@@ -27,3 +27,7 @@ examples/dsv4_decode_tpot_sweep.rs
 /third_party/
 # Local Python virtualenvs (AISim build for step-0 coverage; see tools/coverage/README.md)
 /.venvs/
+
+# Python tooling
+__pycache__/
+.pytest_cache/
