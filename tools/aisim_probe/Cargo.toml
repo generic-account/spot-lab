@@ -1,0 +1,22 @@
+[package]
+name = "aisim_probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "SpotLab step-0 spike: call AISim's compiled timing engine directly from Rust"
+
+# Standalone: not a member of the IL workspace (arch.md §11.3 step 0).
+[workspace]
+
+[dependencies]
+# Fetched and patched (A1) by tools/fetch_aisim.sh. Never enable
+# aisim-core/jemalloc: IL's jemalloc feature already owns #[global_allocator].
+aisim-core = { path = "../../third_party/aisim/crates/core", default-features = false }
+serde_json = "1"
+
+[profile.sim]
+inherits = "release"
+opt-level = 3
+lto = false
+codegen-units = 16
+debug = false
