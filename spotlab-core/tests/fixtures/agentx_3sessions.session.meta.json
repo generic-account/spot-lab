@@ -1,0 +1,18 @@
+{
+ "schema": "workload.session.v2",
+ "source": "agentx",
+ "source_version": "fixture",
+ "adapter": "tools/adapters/agentx.py",
+ "block_size": 64,
+ "hash_scope": "session",
+ "max_context": 1000000000,
+ "context_policy": "none",
+ "idle_gap_policy": {
+  "name": "none",
+  "g_idle_s": null
+ },
+ "model_policy": "serve_all_as_experiment_model",
+ "gap_definition": "t_next - (t + api_time)",
+ "dependency_inference": "aisim-agentx-v1",
+ "time_base": "trace"
+}
