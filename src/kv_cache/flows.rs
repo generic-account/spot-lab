@@ -40,6 +40,9 @@ pub enum Owner {
     /// A write into a store (from a GPU, or a cascade from another store).
     /// Completed inside the memory graph; never surfaces to the engine.
     Write,
+    /// SPOTLAB: patch 4. A flow the engine's driver submitted (a weight
+    /// load `wl:…`, a recovery transfer `rec:…`); its id is the driver's.
+    External,
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +121,8 @@ pub struct Flows {
     pub bytes_submitted_worker: f64,
     pub bytes_submitted_handoff: f64,
     pub bytes_submitted_write: f64,
+    /// SPOTLAB: patch 4. Bytes of driver-submitted flows.
+    pub bytes_submitted_external: f64,
     /// Time of the last `advance`; new edges start their accounting here.
     now: f64,
 }
@@ -213,6 +218,7 @@ impl Flows {
                 self.bytes_submitted_write += bytes as f64;
                 self.submitted_counts.2 += 1;
             }
+            Owner::External => self.bytes_submitted_external += bytes as f64,
         }
         self.in_flight.insert(
             id,
@@ -269,6 +275,54 @@ impl Flows {
             self.rates_dirty = true;
         }
         done
+    }
+
+    /// SPOTLAB: patch 4. [`Self::submit_capped`] that refuses an id
+    /// already in flight, or completed and not yet collected, instead of
+    /// ignoring it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_submit_capped(
+        &mut self,
+        id: String,
+        owner: Owner,
+        path: Vec<EdgeId>,
+        bytes: u64,
+        latency: f64,
+        rate_cap: Option<f64>,
+        now: f64,
+    ) -> Result<(), String> {
+        if self.in_flight.contains_key(&id)
+            || self.completed.get(&owner).is_some_and(|s| s.contains(&id))
+        {
+            return Err(format!("flow {id} is already in flight"));
+        }
+        if rate_cap.is_some_and(|c| !(c > 0.0)) {
+            return Err(format!("flow {id}: rate cap must be > 0"));
+        }
+        self.submit_capped(id, owner, path, bytes, latency, rate_cap, now);
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 4. Set an edge's capacity, from the last advance on
+    /// (advance to the time of the change first); rates are recomputed.
+    pub fn set_capacity(&mut self, edge: EdgeId, bytes_per_sec: f64) {
+        self.edges[edge].capacity = bytes_per_sec;
+        self.rates_dirty = true;
+    }
+
+    /// SPOTLAB: patch 4. Owner of the in-flight transfer `id`.
+    pub fn owner_of(&self, id: &str) -> Option<Owner> {
+        self.in_flight.get(id).map(|t| t.owner)
+    }
+
+    /// SPOTLAB: patch 4. Current max-min rate of the in-flight transfer
+    /// `id`, bytes/s (0 while it pays its latency only if its path has no
+    /// capacity; a transfer holds its share from submission).
+    pub fn rate_of(&mut self, id: &str) -> Option<f64> {
+        let now = self.now;
+        self.drain_to(now);
+        self.ensure_rates();
+        self.in_flight.get(id).map(|t| t.rate)
     }
 
     /// Abandon an in-flight transfer (its bytes so far stay counted on the

@@ -14,7 +14,8 @@ use crate::config::{
     SpeculativeConfig,
 };
 use crate::kv_cache::{
-    KVCacheManager, KvEvent, MemoryGraph, Owner, PrefixCacheStats, SharedMemoryGraph, SharedRadix,
+    EdgeId, Endpoint, KVCacheManager, KvEvent, MemoryGraph, Owner, PrefixCacheStats,
+    SharedMemoryGraph, SharedRadix,
 };
 use crate::request::{Request, SessionStep};
 pub use crate::router::WorkerId;
@@ -901,6 +902,9 @@ pub struct StepOutcome {
     /// SPOTLAB: patch 10. Requests whose cancellation completed since the
     /// previous step ([`Engine::cancel_request`]), in completion order.
     pub cancelled: Vec<String>,
+    /// SPOTLAB: patch 4. Driver flows ([`Engine::submit_flow`]) that
+    /// completed since the previous step, by id, sorted.
+    pub flow_completions: Vec<String>,
 }
 
 impl StepOutcome {
@@ -914,6 +918,7 @@ impl StepOutcome {
             worker_event: None,
             committed: Vec::new(),
             cancelled: Vec::new(),
+            flow_completions: Vec::new(),
         }
     }
 }
@@ -1055,6 +1060,8 @@ pub struct Engine {
     /// cancellations completed since the last step.
     cancelling: HashMap<String, Option<(PoolId, usize)>>,
     cancelled: Vec<String>,
+    /// SPOTLAB: patch 4. Driver flows completed since the last step.
+    flow_completions: Vec<String>,
 }
 
 /// Per-iteration working buffers (see [`Engine::run_iteration`]); empty
@@ -1119,6 +1126,7 @@ impl Engine {
             committed: Vec::new(),
             cancelling: HashMap::new(),
             cancelled: Vec::new(),
+            flow_completions: Vec::new(),
         }
     }
 
@@ -1574,6 +1582,78 @@ impl Engine {
             self.maybe_wake_worker(pool, slot, now);
         }
         self.cancelled.push(id.clone());
+    }
+
+    /// SPOTLAB: patch 4. Start the driver flow `id` (namespaced: `wl:…`
+    /// weight load, `rec:…` recovery) of `bytes` from `src` to `dst` over
+    /// [`MemoryGraph::path`], with an optional per-flow cap (e.g. a
+    /// per-client object-store throughput), at the engine's current time.
+    /// It shares every edge max-min with everything else in flight. The
+    /// graph is first brought to now, and the drain event re-armed, so
+    /// [`Self::next_event_time`] covers its completion; the step at that
+    /// time lists it in [`StepOutcome::flow_completions`]. A duplicate id,
+    /// or no route, is an error. Flows touching a killed worker are the
+    /// driver's to cancel.
+    pub fn submit_flow(
+        &mut self,
+        id: &str,
+        src: Endpoint,
+        dst: Endpoint,
+        bytes: u64,
+        cap_bytes_per_s: Option<f64>,
+    ) -> Result<(), String> {
+        self.submit_flow_via(id, src, dst, bytes, cap_bytes_per_s, None)
+    }
+
+    /// SPOTLAB: patch 4. [`Self::submit_flow`] on an explicit NIC
+    /// `protocol` ([`MemoryGraph::path_via`]).
+    pub fn submit_flow_via(
+        &mut self,
+        id: &str,
+        src: Endpoint,
+        dst: Endpoint,
+        bytes: u64,
+        cap_bytes_per_s: Option<f64>,
+        protocol: Option<&str>,
+    ) -> Result<(), String> {
+        let now = self.current_time;
+        {
+            let mut g = self.topology.memory.lock().unwrap();
+            let path = g.path_via(&src, &dst, protocol)?;
+            g.advance(now);
+            g.submit_external(id, path, bytes, cap_bytes_per_s, now)?;
+        }
+        self.rearm_flows();
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 4. Abandon the driver flow `id` now; the others are
+    /// reallocated. An error if no such driver flow is in flight (unknown,
+    /// completed, or already cancelled).
+    pub fn cancel_flow(&mut self, id: &str) -> Result<(), String> {
+        let now = self.current_time;
+        {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(now);
+            g.cancel_external(id)?;
+        }
+        self.rearm_flows();
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 4. Set memory-graph edge `edge`'s capacity now (a
+    /// driver-scheduled NIC capacity change: a burst ending, a degraded
+    /// link). Flows in flight are reallocated; their bytes up to now moved
+    /// at the old rates.
+    pub fn set_edge_capacity(&mut self, edge: EdgeId, bytes_per_s: f64) -> Result<(), String> {
+        let now = self.current_time;
+        {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(now);
+            g.set_edge_capacity(edge, bytes_per_s)?;
+        }
+        self.rearm_flows();
+        Ok(())
     }
 
     /// SPOTLAB: patch 6. The topology's shared memory graph (for placement
@@ -2512,6 +2592,7 @@ impl Engine {
         outcome.completions.append(&mut self.completed);
         outcome.committed = std::mem::take(&mut self.committed);
         outcome.cancelled = std::mem::take(&mut self.cancelled);
+        outcome.flow_completions = std::mem::take(&mut self.flow_completions);
         Ok(outcome)
     }
 
@@ -2547,6 +2628,20 @@ impl Engine {
                 },
                 // Writes land inside the graph's own `advance`.
                 Owner::Write => {}
+                // SPOTLAB: patch 4. The driver's flows: reported to it.
+                Owner::External => {
+                    let done = self
+                        .topology
+                        .memory
+                        .lock()
+                        .unwrap()
+                        .take_completed(Owner::External);
+                    if let Some(done) = done {
+                        let mut done: Vec<String> = done.into_iter().collect();
+                        done.sort();
+                        self.flow_completions.extend(done);
+                    }
+                }
             }
         }
         self.arm_flow_drain(next);
@@ -2587,6 +2682,12 @@ impl Engine {
     /// collects it.
     fn rearm_flows(&mut self) {
         let now = self.current_time;
+        // Drop the stale drain event too, so `next_event_time` is the new
+        // completion (only here: a step's own re-arm leaves stale events to
+        // pop as no-ops rather than scan the heap).
+        self.events
+            .retain(|e| !matches!(e.kind, EventKind::FlowDrain { .. }));
+        self.flow_due = None;
         let (pending, next) = {
             let mut g = self.topology.memory.lock().unwrap();
             g.advance(now);

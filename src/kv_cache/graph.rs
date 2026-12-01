@@ -39,9 +39,65 @@ use super::radix::{
     TierSourceRange,
 };
 use crate::config::{
-    BackupPolicy, ClusterSpec, EvictionPolicy, HitRefresh, MemoryTemplate, PromoteFill, Scope,
-    StoreKind, WritePolicy,
+    BackupPolicy, ClusterSpec, EvictionPolicy, HitRefresh, MemoryTemplate, NicTemplate,
+    PromoteFill, Scope, StoreKind, WritePolicy,
 };
+
+/// SPOTLAB: patch 4. An end of a driver-submitted flow
+/// ([`MemoryGraph::path`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Endpoint {
+    /// The scale-out network core (non-blocking).
+    Network,
+    /// A graph worker's GPU: its memory-graph id (the engine's
+    /// `WorkerId.0`) — a whole replica, or one DP-attention rank.
+    Gpu(WorkerId),
+    /// An external endpoint added with [`MemoryGraph::add_external`].
+    External(String),
+}
+
+/// SPOTLAB: patch 4. An endpoint outside the instances (an object store,
+/// a registry), reached from the network core.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternalEndpoint {
+    pub name: String,
+    /// Aggregate throughput every flow out of it shares (and, separately,
+    /// every flow into it), bytes/s. A per-client limit is the flow's own
+    /// cap.
+    pub throughput: f64,
+    /// Fixed cost per flow, seconds (first-byte latency).
+    pub latency: f64,
+    /// NIC protocol its flows use (e.g. `ip`); `None`: the NIC's default.
+    pub protocol: Option<String>,
+}
+
+/// SPOTLAB: patch 4. One direction of a node's NIC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NicSide {
+    pub total: EdgeId,
+    /// Per-protocol sub-cap edges.
+    pub protocols: BTreeMap<String, EdgeId>,
+}
+
+/// SPOTLAB: patch 4. A node's shared NIC: `tx` out of the node, `rx` in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeNic {
+    pub tx: NicSide,
+    pub rx: NicSide,
+    pub latency: f64,
+    pub default_protocol: Option<String>,
+    pub handoff_protocol: Option<String>,
+}
+
+/// SPOTLAB: patch 4. An external endpoint's edges.
+#[derive(Debug, Clone)]
+struct External {
+    /// Flows out of it, and into it.
+    egress: EdgeId,
+    ingress: EdgeId,
+    latency: f64,
+    protocol: Option<String>,
+}
 
 pub type StoreId = usize;
 pub type WorkerId = usize;
@@ -238,6 +294,9 @@ pub struct MemoryGraph {
     pub peer_hbm_bytes_promoted: u64,
     /// Promotions whose source no longer covered their whole landing.
     pub partial_landings: u64,
+    /// SPOTLAB: patch 4. Node-shared NICs, by node; external endpoints.
+    nics: BTreeMap<usize, NodeNic>,
+    externals: BTreeMap<String, External>,
 }
 
 /// A graph shared by the topology's workers.
@@ -287,6 +346,8 @@ impl MemoryGraph {
             write_race_waits: 0,
             peer_hbm_bytes_promoted: 0,
             partial_landings: 0,
+            nics: BTreeMap::new(),
+            externals: BTreeMap::new(),
         }
     }
 
@@ -467,6 +528,14 @@ impl MemoryGraph {
         self.write_of.push(policies.write);
         self.evict_backed_first
             .push(policies.hbm_evict_backed_first);
+        if let Some(nic) = cluster
+            .hardware
+            .memory
+            .as_ref()
+            .and_then(|t| t.nic.as_ref())
+        {
+            self.ensure_nic(node, nic);
+        }
         if let Some(t) = cluster.hardware.memory.as_ref() {
             self.instantiate_worker(
                 t,
@@ -1812,8 +1881,21 @@ impl MemoryGraph {
         }
         let (a, b) = (self.gpu_vertex[from], self.gpu_vertex[to]);
         let network = self.vertex_index.get(&VertexKey::Network).copied();
+        // SPOTLAB: patch 4. Opt-in: between nodes whose NICs name a
+        // hand-off protocol, the KV crosses both NICs (and the core).
+        let (nf, nt) = (self.node_of[from], self.node_of[to]);
+        let via_nics = match (self.nics.get(&nf), self.nics.get(&nt)) {
+            (Some(x), Some(_)) if nf != nt => x.handoff_protocol.clone(),
+            _ => None,
+        };
         let path = if from == to {
             Path::default()
+        } else if let Some(proto) = via_nics {
+            let mut p = Path::default();
+            self.nic_leg(nf, Some(&proto), true, &mut p)?;
+            p.edges.extend(self.core_edge);
+            self.nic_leg(nt, Some(&proto), false, &mut p)?;
+            p
         } else {
             match self.shortest_path(a, b) {
                 Some(mut p) => {
@@ -1840,6 +1922,274 @@ impl MemoryGraph {
         };
         self.handoff_paths.insert((from, to), path.clone());
         Ok(path)
+    }
+
+    /// SPOTLAB: patch 4. Give `node` its shared NIC (once).
+    fn ensure_nic(&mut self, node: usize, t: &NicTemplate) {
+        if self.nics.contains_key(&node) {
+            return;
+        }
+        let mut side = |dir: &str| {
+            let total = self.flows.add_edge("node_nic", t.bandwidth);
+            let protocols = t
+                .protocols
+                .iter()
+                .map(|(p, &cap)| {
+                    (
+                        p.clone(),
+                        self.flows.add_edge(format!("node_nic:{p}:{dir}"), cap),
+                    )
+                })
+                .collect();
+            NicSide { total, protocols }
+        };
+        let tx = side("tx");
+        let rx = side("rx");
+        self.nics.insert(
+            node,
+            NodeNic {
+                tx,
+                rx,
+                latency: t.latency,
+                default_protocol: t.default_protocol.clone(),
+                handoff_protocol: t.handoff_protocol.clone(),
+            },
+        );
+    }
+
+    /// SPOTLAB: patch 4. Append to `path` the crossing of `node`'s NIC, out
+    /// of the node (`out`) or into it, on `protocol` (the NIC's default if
+    /// `None`; a NIC with no protocols has only its total edge).
+    fn nic_leg(
+        &self,
+        node: usize,
+        protocol: Option<&str>,
+        out: bool,
+        path: &mut Path,
+    ) -> Result<(), String> {
+        let nic = self
+            .nics
+            .get(&node)
+            .ok_or_else(|| format!("node {node} has no NIC"))?;
+        let side = if out { &nic.tx } else { &nic.rx };
+        let protocol = protocol.or(nic.default_protocol.as_deref());
+        if let (Some(p), false) = (protocol, side.protocols.is_empty()) {
+            let e = side
+                .protocols
+                .get(p)
+                .ok_or_else(|| format!("node {node}'s NIC has no protocol `{p}`"))?;
+            path.edges.push(*e);
+        }
+        path.edges.push(side.total);
+        path.latency += nic.latency;
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 4. Append the leg from `end` to the network core
+    /// (`out`), or from the core to `end`.
+    fn core_leg(
+        &self,
+        end: &Endpoint,
+        protocol: Option<&str>,
+        out: bool,
+        path: &mut Path,
+    ) -> Result<(), String> {
+        match end {
+            Endpoint::Network => Ok(()),
+            Endpoint::External(name) => {
+                let x = self
+                    .externals
+                    .get(name)
+                    .ok_or_else(|| format!("no external endpoint `{name}`"))?;
+                path.edges.push(if out { x.egress } else { x.ingress });
+                path.latency += x.latency;
+                Ok(())
+            }
+            Endpoint::Gpu(w) => {
+                let w = *w;
+                self.check_gpu(w)?;
+                let node = self.node_of[w];
+                if self.nics.contains_key(&node) {
+                    return self.nic_leg(node, protocol, out, path);
+                }
+                // No shared NIC: the template's own links (a per-GPU NIC).
+                let gv = self.gpu_vertex[w];
+                let net = self.vertex_index.get(&VertexKey::Network).copied();
+                let leg = net
+                    .and_then(|n| {
+                        if out {
+                            self.shortest_path(gv, n)
+                        } else {
+                            self.shortest_path(n, gv)
+                        }
+                    })
+                    .ok_or_else(|| format!("worker {w} has no route to the network"))?;
+                path.edges.extend(leg.edges);
+                path.latency += leg.latency;
+                Ok(())
+            }
+        }
+    }
+
+    fn check_gpu(&self, w: WorkerId) -> Result<(), String> {
+        if w >= self.gpu_vertex.len() {
+            return Err(format!("no worker {w} in the memory graph"));
+        }
+        if self.retired.contains(&w) {
+            return Err(format!("worker {w} has left the memory graph"));
+        }
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 4. The route of a driver flow from `src` to `dst`:
+    /// between GPUs of one node the shortest route over the node's links;
+    /// otherwise out of `src` to the (non-blocking) network core and on to
+    /// `dst`. A GPU's leg crosses its node's shared NIC — the protocol's
+    /// sub-cap edge and the total edge — or, on a node without one, the
+    /// template's links to `"network"`; an external endpoint's leg is its
+    /// throughput edge. The protocol is the external endpoint's, else the
+    /// NIC's default.
+    pub fn path(&self, src: &Endpoint, dst: &Endpoint) -> Result<Path, String> {
+        self.path_via(src, dst, None)
+    }
+
+    /// SPOTLAB: patch 4. [`Self::path`] on an explicit NIC `protocol`.
+    pub fn path_via(
+        &self,
+        src: &Endpoint,
+        dst: &Endpoint,
+        protocol: Option<&str>,
+    ) -> Result<Path, String> {
+        let external_protocol = |e: &Endpoint| match e {
+            Endpoint::External(n) => self.externals.get(n).and_then(|x| x.protocol.clone()),
+            _ => None,
+        };
+        let protocol = protocol
+            .map(str::to_string)
+            .or_else(|| external_protocol(src))
+            .or_else(|| external_protocol(dst));
+        let protocol = protocol.as_deref();
+        if let (Endpoint::Gpu(a), Endpoint::Gpu(b)) = (src, dst) {
+            self.check_gpu(*a)?;
+            self.check_gpu(*b)?;
+            if self.node_of[*a] == self.node_of[*b] {
+                return self
+                    .shortest_path(self.gpu_vertex[*a], self.gpu_vertex[*b])
+                    .ok_or_else(|| {
+                        format!("no route from worker {a} to worker {b} in their node")
+                    });
+            }
+        }
+        let mut path = Path::default();
+        self.core_leg(src, protocol, true, &mut path)?;
+        self.core_leg(dst, protocol, false, &mut path)?;
+        Ok(path)
+    }
+
+    /// SPOTLAB: patch 4. Add an external endpoint vertex: its throughput
+    /// edges hang off the network core.
+    pub fn add_external(&mut self, x: ExternalEndpoint) -> Result<(), String> {
+        if self.externals.contains_key(&x.name) {
+            return Err(format!("external endpoint `{}` already exists", x.name));
+        }
+        if !(x.throughput > 0.0) || !(x.latency >= 0.0) {
+            return Err(format!(
+                "external endpoint `{}` needs throughput > 0 and latency >= 0",
+                x.name
+            ));
+        }
+        let egress = self.flows.add_edge(format!("{}:out", x.name), x.throughput);
+        let ingress = self.flows.add_edge(format!("{}:in", x.name), x.throughput);
+        self.externals.insert(
+            x.name,
+            External {
+                egress,
+                ingress,
+                latency: x.latency,
+                protocol: x.protocol,
+            },
+        );
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 4. Node `node`'s shared NIC, if it has one.
+    pub fn nic(&self, node: usize) -> Option<&NodeNic> {
+        self.nics.get(&node)
+    }
+
+    /// SPOTLAB: patch 4. External endpoint `name`'s edges: (out of it, into
+    /// it).
+    pub fn external_edges(&self, name: &str) -> Option<(EdgeId, EdgeId)> {
+        self.externals.get(name).map(|x| (x.egress, x.ingress))
+    }
+
+    /// SPOTLAB: patch 4. Set `edge`'s capacity (a scheduled NIC change, a
+    /// burst ending), from the last advance on: advance to the time of the
+    /// change first ([`crate::simulation::Engine::set_edge_capacity`] does).
+    /// In-flight flows are reallocated.
+    pub fn set_edge_capacity(&mut self, edge: EdgeId, bytes_per_s: f64) -> Result<(), String> {
+        if edge >= self.flows.edges().len() {
+            return Err(format!("no edge {edge}"));
+        }
+        if !(bytes_per_s >= 0.0) {
+            return Err(format!("edge {edge}: capacity must be >= 0"));
+        }
+        self.flows.set_capacity(edge, bytes_per_s);
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 4. Start the driver flow `id` (namespaced, e.g.
+    /// `wl:…`) of `bytes` along `path`, with an optional per-flow cap, at
+    /// `now`. Its completion is queued for [`Owner::External`]. An id
+    /// already in flight is an error.
+    pub fn submit_external(
+        &mut self,
+        id: &str,
+        path: Path,
+        bytes: u64,
+        cap_bytes_per_s: Option<f64>,
+        now: f64,
+    ) -> Result<(), String> {
+        self.flows.try_submit_capped(
+            id.to_string(),
+            Owner::External,
+            path.edges,
+            bytes,
+            path.latency,
+            cap_bytes_per_s,
+            now,
+        )
+    }
+
+    /// SPOTLAB: patch 4. Abandon the driver flow `id`; an error if no such
+    /// driver flow is in flight.
+    pub fn cancel_external(&mut self, id: &str) -> Result<(), String> {
+        if self.flows.owner_of(id) != Some(Owner::External) {
+            return Err(format!("no driver flow {id} in flight"));
+        }
+        self.flows.cancel(id);
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 4. Current rate of the in-flight flow `id`, bytes/s.
+    pub fn flow_rate(&mut self, id: &str) -> Option<f64> {
+        self.flows.rate_of(id)
+    }
+
+    /// SPOTLAB: patch 4. Seconds a new flow of `bytes` from `src` to `dst`
+    /// would take at the share it would get now (an upper bound; exact on
+    /// an idle path).
+    pub fn estimate_flow(
+        &self,
+        src: &Endpoint,
+        dst: &Endpoint,
+        bytes: u64,
+        cap_bytes_per_s: Option<f64>,
+    ) -> Result<f64, String> {
+        let path = self.path(src, dst)?;
+        Ok(self
+            .flows
+            .estimate_new_capped(&path.edges, bytes as f64, path.latency, cap_bytes_per_s))
     }
 
     /// Number of edges of `path` (walked from `start`) traversed before
@@ -1934,6 +2284,7 @@ impl MemoryGraph {
             Owner::Worker(w) => (0, *w),
             Owner::Handoff => (1, 0),
             Owner::Write => (2, 0),
+            Owner::External => (3, 0),
         });
         owners.dedup();
         owners
