@@ -2162,6 +2162,7 @@ latency = 0.25
             num_workers,
             memory: sel,
             step_cost: Default::default(),
+            pricer: None,
         }
     }
 

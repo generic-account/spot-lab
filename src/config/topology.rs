@@ -4,16 +4,18 @@
 //! parallel layout). A `DisaggTopology` is a prefill pool and a decode pool
 //! joined by the KV hand-off link between them.
 
+use std::sync::Arc;
+
 use serde::Deserialize;
 
 use super::{
     HardwareConfig, MemoryConfig, ModelSpec, ParallelConfig, SchedulerConfig, StepCostModel,
 };
-use crate::compute::ComputeEngine;
+use crate::compute::{ComputeEngine, StepPricer};
 
 /// A worker pool: one or more identically-shaped workers running the same
 /// hardware spec and parallelism layout.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClusterSpec {
     /// Per-GPU hardware spec: a catalog name (`hardware = "b200"`) or an
@@ -33,6 +35,25 @@ pub struct ClusterSpec {
     /// fit to a measured engine.
     #[serde(default)]
     pub step_cost: StepCostModel,
+    /// SPOTLAB (patch 2, arch.md §8.5): an external step-time model for
+    /// this pool's workers, overriding `step_cost`. Set programmatically
+    /// (never from TOML); every worker built from this spec, including ones
+    /// added mid-run, shares it.
+    #[serde(skip)]
+    pub pricer: Option<Arc<dyn StepPricer>>,
+}
+
+impl std::fmt::Debug for ClusterSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClusterSpec")
+            .field("hardware", &self.hardware)
+            .field("parallel", &self.parallel)
+            .field("num_workers", &self.num_workers)
+            .field("memory", &self.memory)
+            .field("step_cost", &self.step_cost)
+            .field("pricer", &self.pricer)
+            .finish()
+    }
 }
 
 fn default_num_workers() -> u32 {
@@ -54,10 +75,12 @@ impl ClusterSpec {
 
     /// The cost model for `model` on this cluster: the roofline of its
     /// hardware (including the collective fabric) and parallel layout, with
-    /// step times from its `step_cost` model.
+    /// step times from its `step_cost` model, or from its `pricer` when one
+    /// is set.
     pub fn compute_engine(&self, model: ModelSpec) -> ComputeEngine {
         ComputeEngine::new(self.hardware.clone(), self.parallel.clone(), model)
             .with_step_cost(self.step_cost)
+            .with_pricer(self.pricer.clone())
     }
 
     /// Weights resident on the replica: every stream once, plus the
@@ -100,6 +123,11 @@ impl ClusterSpec {
         }
         self.memory.validate(self.hardware.memory.as_ref())?;
         self.step_cost.validate()?;
+        // SPOTLAB: IL prices a DP-attention replica's ranks as one union
+        // batch; per-rank batches for a pricer need patch 2b.
+        if self.pricer.is_some() && self.kv_ranks() > 1 {
+            return Err("a step pricer cannot price DP-attention replicas (patch 2b)".into());
+        }
         Ok(())
     }
 

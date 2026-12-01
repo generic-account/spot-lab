@@ -550,6 +550,10 @@ impl Topology {
         first_id: usize,
     ) -> Result<Vec<Worker>, String> {
         cluster.step_cost.validate()?;
+        // SPOTLAB (patch 2): DP-attention ranks need per-rank batches (2b).
+        if cluster.pricer.is_some() && cluster.kv_ranks() > 1 {
+            return Err("a step pricer cannot price DP-attention replicas (patch 2b)".into());
+        }
         let n = cluster.num_workers.max(1) as usize;
         let ranks = cluster.kv_ranks() as usize;
         let mut workers = Vec::with_capacity(n * ranks);
@@ -1050,6 +1054,19 @@ impl Engine {
     /// Loads the trace bank / measured cost table the config names; a bad
     /// path is returned as an error.
     pub fn enable_speculative(&mut self, cfg: SpeculativeConfig, seed: u64) -> Result<(), String> {
+        // SPOTLAB (patch 2): a measured step-cost table and an external step
+        // pricer would both claim the step time.
+        if cfg.measured_cost.is_some()
+            && self
+                .topology
+                .pools
+                .iter()
+                .any(|p| p.spec.cluster.pricer.is_some())
+        {
+            return Err(
+                "a speculative measured_cost table and a step pricer are mutually exclusive".into(),
+            );
+        }
         self.spec = Some(SpecPlanner::new(cfg, seed)?);
         Ok(())
     }
@@ -3051,6 +3068,10 @@ impl Engine {
         correction: Option<(f64, f64)>,
     ) -> (f64, bool, f64, f64) {
         let batch_size = batch_refs.len();
+        assert!(
+            ce.pricer().is_none() || spec.and_then(|s| s.measured_cost()).is_none(),
+            "a speculative measured_cost table and a step pricer are mutually exclusive"
+        );
         let measured_time: Option<f64> = spec.and_then(|spec| {
             let table = spec.measured_cost()?;
             let dec_idx: Vec<usize> = (0..batch_size).filter(|&j| !was_prefill[j]).collect();
