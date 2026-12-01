@@ -1,7 +1,7 @@
 //! SPOTLAB: tests for the SpotLab engine patches (arch.md §11.2): 1 (first
 //! token delivery under P/D), 3 (`add_worker_at` / `join_worker_at`), 5
-//! (`take_unstarted`), 6 (`Engine::memory`) and 11 (committed tokens). A
-//! child module of the
+//! (`take_unstarted`), 6 (`Engine::memory`), 10 (`cancel_request`) and 11
+//! (committed tokens). A child module of the
 //! engine, so it can look inside workers' queues.
 
 use super::*;
@@ -812,4 +812,212 @@ fn p11_first_token_commits_with_the_handoff() {
     e.kill_worker(e.entry_pool(), WorkerId(src as u32)).unwrap();
     outcomes.push(e.step().unwrap());
     assert!(committed(&outcomes).is_empty());
+}
+
+// ----------------------------------------------------------------------
+// Patch 10: cancel_request
+
+/// KV blocks held (referenced or reserved) across every live worker.
+fn kv_in_use(e: &Engine) -> usize {
+    e.topology
+        .pools
+        .iter()
+        .flat_map(|p| p.slots.iter().flatten())
+        .map(|w| {
+            let kv = w.scheduler.kv_cache_manager();
+            kv.total_blocks() - kv.num_free_blocks()
+        })
+        .sum()
+}
+
+fn cancelled(outcomes: &[StepOutcome]) -> Vec<String> {
+    outcomes.iter().flat_map(|o| o.cancelled.clone()).collect()
+}
+
+fn held(e: &Engine, id: &str) -> Option<Held> {
+    e.topology
+        .pools
+        .iter()
+        .flat_map(|p| p.slots.iter().flatten())
+        .find_map(|w| w.scheduler.locate(id))
+}
+
+/// Step until `cond` holds (bounded).
+fn step_until(e: &mut Engine, out: &mut Vec<StepOutcome>, cond: impl Fn(&Engine) -> bool) {
+    for _ in 0..10_000 {
+        if cond(e) {
+            return;
+        }
+        out.push(e.step().unwrap());
+    }
+    panic!("condition never held");
+}
+
+/// A pending arrival, a waiting and a refused request go at once; unknown,
+/// repeated and completed ids are errors that change nothing.
+#[test]
+fn p10_cancel_an_arrival_a_waiting_and_a_refused_request() {
+    let mut e = aggregated(1, 1, 1);
+    e.submit(Request::new("a".into(), 0, 0.0, 256, 16));
+    e.submit(Request::new("b".into(), 0, 0.0, 256, 16));
+    e.submit(Request::new("c".into(), 0, 5.0, 256, 16));
+    // Bigger than the whole KV cache: refused at submission.
+    e.submit(Request::new("huge".into(), 0, 0.0, 512 * 16 + 1, 16));
+    assert_eq!(
+        e.cancel_request("c"),
+        Ok(CancelOutcome::Removed(CancelLocation::Arrival))
+    );
+    let mut out = Vec::new();
+    step_until(&mut e, &mut out, |e| {
+        held(e, "b") == Some(Held::Waiting) && held(e, "huge").is_some()
+    });
+    assert_eq!(
+        e.cancel_request("b"),
+        Ok(CancelOutcome::Removed(CancelLocation::Waiting))
+    );
+    assert_eq!(
+        e.cancel_request("huge"),
+        Ok(CancelOutcome::Removed(CancelLocation::Refused))
+    );
+    assert!(e.cancel_request("b").is_err());
+    assert!(e.cancel_request("nope").is_err());
+    out.extend(run(&mut e));
+    let done = completions(&out);
+    assert_eq!(ids_of(&done), vec!["a"]);
+    assert_eq!(cancelled(&out), vec!["c", "b", "huge"]);
+    assert!(e.cancel_request("a").is_err(), "completed");
+    assert_eq!(kv_in_use(&e), 0);
+}
+
+fn ids_of(done: &[RequestTiming]) -> Vec<&str> {
+    done.iter().map(|t| t.request_id.as_str()).collect()
+}
+
+/// A running request leaves at the next pass boundary: the pass in flight
+/// commits nothing for it, it never completes, its KV is freed.
+#[test]
+fn p10_cancel_a_running_request_at_the_next_pass_boundary() {
+    let mut e = aggregated(1, 1, 16);
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 32));
+    e.submit(Request::new("b".into(), 0, 0.0, 512, 32));
+    let mut out = Vec::new();
+    while committed(&out).get("a").map_or(0, |c| sum(c)) < 3 {
+        out.push(e.step().unwrap());
+    }
+    assert_eq!(held(&e, "a"), Some(Held::Running));
+    assert_eq!(
+        e.cancel_request("a"),
+        Ok(CancelOutcome::Deferred(CancelLocation::Running))
+    );
+    assert!(e.cancel_request("a").is_err(), "already being cancelled");
+    let rest = run(&mut e);
+    assert!(!committed(&rest).contains_key("a"), "no further token");
+    assert_eq!(cancelled(&rest), vec!["a"]);
+    let done = completions(&rest);
+    assert_eq!(ids_of(&done), vec!["b"]);
+    assert_eq!(done[0].num_output_tokens, 32);
+    assert_eq!(kv_in_use(&e), 0);
+}
+
+/// A kill before the boundary completes the cancellation: not failed.
+#[test]
+fn p10_a_kill_completes_a_deferred_cancellation() {
+    let mut e = aggregated(1, 1, 16);
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 32));
+    let mut out = Vec::new();
+    step_until(&mut e, &mut out, |e| held(e, "a") == Some(Held::Running));
+    out.push(e.step().unwrap());
+    assert!(e.cancel_request("a").is_ok());
+    e.kill_worker(0, WorkerId(0)).unwrap();
+    let rest = run(&mut e);
+    assert!(rest.iter().all(|o| o.failed.is_empty()));
+    assert_eq!(cancelled(&rest), vec!["a"]);
+    assert!(e.cancel_request("a").is_err());
+}
+
+/// On the link: the transfer is cancelled and both ends let go. With the
+/// prefill pass still running: the source lets the KV go when it ends,
+/// and no hand-off starts.
+#[test]
+fn p10_cancel_mid_handoff_and_with_the_handoff_queued() {
+    let mut e = disagg(1, 1, 5e8, 16);
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 16));
+    let mut out = Vec::new();
+    step_until(&mut e, &mut out, |e| e.handoffs_in_flight() > 0);
+    assert_eq!(
+        e.cancel_request("a"),
+        Ok(CancelOutcome::Removed(CancelLocation::Handoff))
+    );
+    assert_eq!(e.handoffs_in_flight(), 0);
+    assert!(e.handoff_source.is_empty());
+    out.extend(run(&mut e));
+    assert!(completions(&out).is_empty());
+    assert_eq!(cancelled(&out), vec!["a"]);
+    assert!(committed(&out).is_empty());
+    assert_eq!(kv_in_use(&e), 0);
+
+    let mut e = disagg(1, 1, 5e8, 16);
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 16));
+    let mut out = Vec::new();
+    step_until(&mut e, &mut out, |e| e.queued_handoffs.contains_key("a"));
+    assert_eq!(
+        e.cancel_request("a"),
+        Ok(CancelOutcome::Deferred(CancelLocation::QueuedHandoff))
+    );
+    out.extend(run(&mut e));
+    assert!(completions(&out).is_empty());
+    assert_eq!(cancelled(&out), vec!["a"]);
+    assert_eq!(e.handoff_stats().transfers, 0);
+    assert!(e.handoff_source.is_empty() && e.parked.is_empty());
+    assert_eq!(kv_in_use(&e), 0);
+}
+
+/// Parked on a promotion from a slow host tier: it leaves once the
+/// promotion lands, before it runs.
+#[test]
+fn p10_cancel_a_request_parked_on_a_promotion() {
+    const MEM: &str = r#"
+[[stores]]
+name = "host"
+per = "node"
+capacity = 1e12
+[[links]]
+name = "pcie"
+from = "gpu"
+to = "host"
+bandwidth = 1e8
+"#;
+    let mut c = cluster(2, 2);
+    c.hardware.memory = Some(toml::from_str(MEM).unwrap());
+    c.memory = toml::from_str("tiers = [\"host\"]").unwrap();
+    let mut sched = scheduler(16);
+    sched.kv_cache_capacity = 8 * model().kv_storage_bytes(16);
+    let mut e = Engine::new(
+        Topology::aggregated(c, model(), sched)
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    );
+    let req = |id: &str, t: f64, hashes: Vec<u64>| {
+        let mut r = Request::new(id.into(), 0, t, hashes.len() as u32 * 16, 2);
+        r.prompt_block_hashes = hashes;
+        r
+    };
+    e.submit(req("a", 0.0, (1..=4).collect())); // worker 0
+    e.submit(req("x", 0.5, (100..=103).collect())); // worker 1
+    e.submit(req("c", 1.0, (200..=206).collect())); // worker 0: demotes a
+    e.submit(req("b", 2.0, (1..=5).collect())); // worker 1: promotes a's prefix
+    let mut out = Vec::new();
+    step_until(&mut e, &mut out, |e| held(e, "b") == Some(Held::Promoting));
+    assert_eq!(
+        e.cancel_request("b"),
+        Ok(CancelOutcome::Deferred(CancelLocation::Promoting))
+    );
+    out.extend(run(&mut e));
+    assert_eq!(ids_of(&completions(&out)), vec!["a", "c", "x"]);
+    assert_eq!(cancelled(&out), vec!["b"]);
+    assert!(out
+        .iter()
+        .filter_map(|o| o.iteration.as_ref())
+        .all(|i| i.progress.iter().all(|p| p.request_id != "b")));
+    assert_eq!(kv_in_use(&e), 0);
 }
