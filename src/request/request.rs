@@ -174,6 +174,14 @@ pub struct Request {
     /// produced (see [`Request::lose_worker`]).
     pub(crate) last_pass: Option<(f64, u32)>,
 
+    /// SPOTLAB: patch 12. Resuming after a preemption with output already
+    /// generated: as vLLM's resume step (`num_new_tokens = num_tokens -
+    /// num_computed_tokens`), the recompute covers every known token —
+    /// the prompt and all the output — and samples the next token in that
+    /// same pass. Cleared once that pass is recorded, and by
+    /// [`Self::lose_worker`] (a resubmission re-prefills as before).
+    pub(crate) resuming: bool,
+
     /// Speculative decoding with `TraceRounds` acceptance: the full-depth
     /// committed-draft count of the trace round drawn for this request's NEXT
     /// decode step. The verify realises `min(pending_round_commits, draft)`
@@ -264,6 +272,7 @@ impl Request {
             pending_draft_len: 0,
             pending_round_commits: None,
             last_pass: None,
+            resuming: false,
         }
     }
 
@@ -289,7 +298,9 @@ impl Request {
     /// prompt, plus (after a preemption) the already-generated tokens whose
     /// KV has to be rebuilt.
     pub fn prefill_len(&self) -> u32 {
-        self.num_prompt_tokens + self.num_output_tokens.saturating_sub(1)
+        // SPOTLAB: patch 12. A resume after preemption recomputes the last
+        // output token too and samples the next one in the same pass.
+        self.num_prompt_tokens + self.num_output_tokens.saturating_sub(1) + u32::from(self.resuming)
     }
 
     /// Whether the next pass is (re)prefill rather than decode.
@@ -334,6 +345,14 @@ impl Request {
         self.num_computed_tokens += num_new_tokens;
         if self.num_computed_tokens < self.num_prompt_tokens {
             return 0;
+        }
+        // SPOTLAB: patch 12. The resume pass is complete once every known
+        // token is resident; the formula below then yields its sampled
+        // token (computed = prompt + output - 1 holds again).
+        if self.resuming
+            && self.num_computed_tokens >= self.num_prompt_tokens + self.num_output_tokens
+        {
+            self.resuming = false;
         }
         let output =
             (self.num_computed_tokens - self.num_prompt_tokens + 1).min(self.max_output_tokens);
@@ -408,6 +427,8 @@ impl Request {
         }
         self.num_computed_tokens = 0;
         self.num_cached_tokens = 0;
+        // SPOTLAB: patch 12. A resubmission re-prefills as a fresh attempt.
+        self.resuming = false;
         self.kv_blocks.clear();
         self.aux_blocks.clear();
         self.kv_leaf = None;
@@ -440,6 +461,8 @@ impl Request {
     /// The caller frees `kv_blocks`.
     pub fn preempt(&mut self) {
         self.num_preemptions += 1;
+        // SPOTLAB: patch 12.
+        self.resuming = self.num_output_tokens > 0 && !self.is_finished();
         self.num_computed_tokens = 0;
         self.num_cached_tokens = 0;
         self.load_overlap_credit = 0.0;
@@ -557,15 +580,24 @@ mod tests {
         // Tokens already generated survive; their KV must be rebuilt.
         assert_eq!(req.num_output_tokens, 3);
         assert!(req.is_prefill());
-        assert_eq!(req.prefill_len(), 102);
+        // SPOTLAB: patch 12. The resume recomputes all 103 known tokens
+        // and samples the fourth output token in the same pass (vLLM).
+        assert_eq!(req.prefill_len(), 103);
         assert_eq!(req.first_token_time, Some(1.0));
 
-        // Recompute pass produces no new output; decode then continues.
-        assert_eq!(req.record_generated_tokens(102, 4.0), 0);
-        assert_eq!(req.num_output_tokens, 3);
-        assert!(!req.is_prefill());
+        assert_eq!(
+            req.record_generated_tokens(102, 4.0),
+            0,
+            "a chunk short of it"
+        );
+        assert!(req.is_prefill());
         assert_eq!(req.record_generated_tokens(1, 5.0), 1);
         assert_eq!(req.num_output_tokens, 4);
-        assert_eq!(req.tokens_to_process(), 149 - 103);
+        assert_eq!(req.num_computed_tokens, 103);
+        assert!(!req.is_prefill());
+        assert_eq!(req.prefill_len(), 103);
+        assert_eq!(req.record_generated_tokens(1, 6.0), 1);
+        assert_eq!(req.num_output_tokens, 5);
+        assert_eq!(req.tokens_to_process(), 149 - 104);
     }
 }

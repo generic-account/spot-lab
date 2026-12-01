@@ -56,6 +56,12 @@ fn model() -> ModelSpec {
 
 /// Chunked prefill over a small KV cache: prefix hits, evictions and
 /// preemptions all happen.
+///
+/// SPOTLAB: patch 12 re-pinned the aggregated, tiered and dp_attention
+/// fingerprints: their runs preempt decoding requests, whose resume now
+/// samples the next token in the recompute pass (vLLM), finishing a decode
+/// step earlier. Runs without a decode-time preemption (speculative,
+/// disaggregated) are unchanged.
 fn scheduler(kv_blocks: u64) -> SchedulerConfig {
     let m = model();
     SchedulerConfig {
@@ -172,7 +178,7 @@ fn aggregated_kv_aware_replicas_are_unchanged() {
     let topo = Topology::aggregated(cluster(3), model(), scheduler(96))
         .unwrap()
         .with_router(&RouterConfig::KvAware { load_weight: 1.0 });
-    check("aggregated", Engine::new(topo), (120, 7933720976728682643));
+    check("aggregated", Engine::new(topo), (120, 16014108449991987902));
 }
 
 #[test]
@@ -197,7 +203,7 @@ bandwidth = 5e10
         .with_router(&RouterConfig::PrefixAffinity {
             max_load_ratio: Some(1.5),
         });
-    check("tiered", Engine::new(topo), (120, 12333570640610404653));
+    check("tiered", Engine::new(topo), (120, 7988753875509582485));
 }
 
 #[test]
@@ -238,7 +244,7 @@ fn dp_attention_ranks_with_time_correction_are_unchanged() {
         .with_router(&RouterConfig::LeastLoaded {});
     let mut engine = Engine::new(topo);
     engine.set_time_correction(1.3, 0.001);
-    check("dp_attention", engine, (120, 15907054320178273588));
+    check("dp_attention", engine, (120, 1422235514954314074));
 }
 
 #[test]

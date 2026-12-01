@@ -1060,6 +1060,9 @@ pub struct Engine {
     /// cancellations completed since the last step.
     cancelling: HashMap<String, Option<(PoolId, usize)>>,
     cancelled: Vec<String>,
+    /// SPOTLAB: patch 12. Tokens a resumed recompute sampled on the prefill
+    /// pool for a request already streaming, delivered with its hand-off.
+    handoff_carry: HashMap<String, u32>,
     /// SPOTLAB: patch 4. Driver flows completed since the last step.
     flow_completions: Vec<String>,
 }
@@ -1126,6 +1129,7 @@ impl Engine {
             committed: Vec::new(),
             cancelling: HashMap::new(),
             cancelled: Vec::new(),
+            handoff_carry: HashMap::new(),
             flow_completions: Vec::new(),
         }
     }
@@ -1463,6 +1467,7 @@ impl Engine {
         }
         // On the link.
         if let Some((mut req, decode_slot)) = self.parked.remove(id) {
+            self.handoff_carry.remove(id);
             {
                 let mut g = self.topology.memory.lock().unwrap();
                 g.advance(now);
@@ -2555,6 +2560,7 @@ impl Engine {
                 // SPOTLAB: patch 10. A cancelled request's prefill pass is
                 // over: its source lets the KV go instead of sending it.
                 if self.cancelling.remove(&id).is_some() {
+                    self.handoff_carry.remove(&id);
                     let source = self.handoff_source.remove(&id);
                     if let Some((sp, si)) = source.and_then(|g| self.locate_worker(g)) {
                         self.release_handoff_source(sp, si, &mut req);
@@ -2743,11 +2749,21 @@ impl Engine {
     ) {
         // SPOTLAB: patch 10. A request being cancelled is not handed back:
         // its cancellation completes.
+        let carried = self.handoff_carry.remove(&req.request_id);
         if self.cancelling.remove(&req.request_id).is_some() {
             self.cancelled.push(req.request_id);
             return;
         }
+        // SPOTLAB: patch 12. Tokens sampled on the prefill side whose
+        // hand-off never completed never reached the client. A pass still
+        // running is rolled back by `lose_worker` itself.
+        let pass_over = req
+            .last_pass
+            .is_none_or(|(end, _)| end <= self.current_time);
         req.lose_worker(self.current_time);
+        if let (Some(n), true) = (carried, pass_over) {
+            req.num_output_tokens -= n.min(req.num_output_tokens);
+        }
         // SPOTLAB: patch 1. On a disaggregated topology the first token
         // travels with the KV (see `deliver_drained`): until a hand-off of
         // the request has completed, the client has received no token, even
@@ -3372,6 +3388,17 @@ impl Engine {
                     || w.scheduler.running()[idx].is_finished())
             {
                 pass_tokens.push((progress[j].request_id.clone(), progress[j].num_output));
+            } else if progress[j].num_output > 0
+                && w.scheduler.running()[idx].handoff_done_time.is_some()
+            {
+                // SPOTLAB: patch 12. A resubmitted request already streaming
+                // (an earlier hand-off delivered) sampled a token in a
+                // resumed recompute on the prefill pool: it reaches the
+                // client with this hand-off.
+                *self
+                    .handoff_carry
+                    .entry(progress[j].request_id.clone())
+                    .or_default() += progress[j].num_output;
             }
             // A first token: the router hears of it when the pass ends. A
             // prefill pool's hand-offs report theirs as they leave.
@@ -3792,6 +3819,13 @@ impl Engine {
                         t_end: now,
                     });
                 }
+            } else if let Some(tokens) = self.handoff_carry.remove(&request_id) {
+                // SPOTLAB: patch 12. Tokens sampled on the prefill side.
+                self.committed.push(CommittedTokens {
+                    request_id: request_id.clone(),
+                    tokens,
+                    t_end: now,
+                });
             }
             self.deliver_to_worker(decode_pool, worker_idx, req);
         }

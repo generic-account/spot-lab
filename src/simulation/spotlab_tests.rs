@@ -1324,3 +1324,52 @@ fn p4_handoffs_cross_the_nics_when_the_nic_names_a_protocol() {
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].num_output_tokens, 8);
 }
+
+// ----------------------------------------------------------------------
+// Patch 12: a resume after preemption samples in its recompute pass
+
+/// Decode growth over a small KV cache preempts a request. Its resume
+/// recomputes every known token and samples the next one in that pass (as
+/// vLLM): one recompute pass with output, no token produced twice or
+/// missed, commits adding up to the output.
+#[test]
+fn p12_a_resume_samples_the_next_token_in_its_recompute_pass() {
+    let mut sched = scheduler(16);
+    sched.kv_cache_capacity = 36 * model().kv_storage_bytes(16);
+    let mut e = Engine::new(
+        Topology::aggregated(cluster(1, 1), model(), sched)
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    );
+    e.submit(Request::new("a".into(), 0, 0.0, 256, 128));
+    e.submit(Request::new("b".into(), 0, 0.0, 256, 128));
+    let outcomes = run(&mut e);
+    let done = completions(&outcomes);
+    assert_eq!(done.len(), 2);
+    let preempted: Vec<&RequestTiming> = done.iter().filter(|t| t.num_preemptions > 0).collect();
+    assert!(!preempted.is_empty(), "the cache is too small for both");
+    let by = committed(&outcomes);
+    for t in &done {
+        assert_eq!(t.num_output_tokens, 128);
+        assert_eq!(sum(&by[&t.request_id]), 128, "{}", t.request_id);
+        let produced: u32 = iterations(&outcomes)
+            .iter()
+            .flat_map(|i| i.progress.iter())
+            .filter(|p| p.request_id == t.request_id)
+            .map(|p| p.num_output)
+            .sum();
+        assert_eq!(produced, 128, "no token produced twice");
+    }
+    // The resume: a prefill pass over prompt + output that yields a token.
+    let id = &preempted[0].request_id;
+    let resumes: Vec<&RequestProgress> = iterations(&outcomes)
+        .into_iter()
+        .flat_map(|i| i.progress.iter())
+        .filter(|p| &p.request_id == id && p.was_prefill && p.num_output > 0)
+        .skip(1)
+        .collect();
+    assert!(!resumes.is_empty(), "the recompute pass samples");
+    assert!(resumes
+        .iter()
+        .all(|p| p.num_output == 1 && p.context_tokens + p.num_tokens > 256 + 1));
+}
