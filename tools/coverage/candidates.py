@@ -1,0 +1,104 @@
+"""Candidate space for the SpotLab step-0 coverage report (arch.md §4.2 P3, §12.5).
+
+Everything here is data: edit the lists to change the sweep. `coverage.py` reads it.
+"""
+
+from __future__ import annotations
+
+# Backend versions that exist in the pinned AIC systems data (aiconfigurator 6cd6f968)
+# for all four target GPUs. AISim's FPE support matrix lists these versions too.
+BACKENDS = {
+    "vllm": "0.24.0",
+    "sglang": "0.5.14",
+    "trtllm": "1.3.0rc20",
+}
+
+# AISim scheduler block sizes used in the compiled key. Every value divides both
+# Mooncake's 512-token and AgentX's 64-token hash blocks (re-blocking is exact).
+KV_BLOCK_SIZE = {"vllm": 16, "sglang": 16, "trtllm": 32}
+
+TPS = [1, 2, 4, 8]
+
+# GPU -> AWS instance shapes (GPUs per instance). Source: data/raw/awsdocs/ac.txt
+# (AWS "Accelerated computing" instance spec page, captured in the main checkout).
+GPUS = {
+    "h100_sxm": {
+        "hbm_gib": 80,
+        "fabric": "NVLink (900 GB/s per GPU)",
+        "aws": {"p5.4xlarge": 1, "p5.48xlarge": 8},
+    },
+    "h200_sxm": {
+        "hbm_gib": 141,
+        "fabric": "NVLink (900 GB/s per GPU)",
+        "aws": {"p5e.48xlarge": 8, "p5en.48xlarge": 8},
+    },
+    "l40s": {
+        "hbm_gib": 44,  # AWS lists 44 GiB usable; AIC system YAML uses 48.3 GB
+        "fabric": "PCIe Gen4 (no NVLink)",
+        "aws": {
+            "g6e.xlarge": 1, "g6e.2xlarge": 1, "g6e.4xlarge": 1, "g6e.8xlarge": 1,
+            "g6e.16xlarge": 1, "g6e.12xlarge": 4, "g6e.24xlarge": 4, "g6e.48xlarge": 8,
+        },
+    },
+    "rtx_pro_6000_server": {
+        "hbm_gib": 96,
+        "fabric": "PCIe Gen5 (no NVLink)",
+        "aws": {
+            "g7e.2xlarge": 1, "g7e.4xlarge": 1, "g7e.8xlarge": 1,
+            "g7e.12xlarge": 2, "g7e.24xlarge": 4, "g7e.48xlarge": 8,
+        },
+    },
+}
+
+# (label, hf_id, family, extra compile kwargs). Quantization is inferred by AISim from
+# the HF config unless `gemm_quant_mode` / `moe_quant_mode` is given.
+MODELS = [
+    # dense
+    ("llama3.1-8b", "meta-llama/Meta-Llama-3.1-8B", "dense", {}),
+    ("llama3.1-70b", "meta-llama/Meta-Llama-3.1-70B", "dense", {}),
+    ("llama3.1-70b-fp8", "nvidia/Llama-3.1-70B-Instruct-FP8", "dense", {}),  # ModelOpt fp8_static: GEMMs 'estimated'
+    # Same model priced with dynamic/per-token FP8 GEMMs (measured tables exist for this mode)
+    ("llama3.1-70b-fp8dyn", "meta-llama/Meta-Llama-3.1-70B", "dense", {"gemm_quant_mode": "fp8"}),
+    ("llama3.1-8b-fp8dyn", "meta-llama/Meta-Llama-3.1-8B", "dense", {"gemm_quant_mode": "fp8"}),
+    ("qwen3-32b", "Qwen/Qwen3-32B", "dense", {}),
+    ("qwen3-32b-fp8", "Qwen/Qwen3-32B-FP8", "dense", {}),
+    # long-context dense (262k native)
+    ("qwen3.5-27b", "Qwen/Qwen3.5-27B", "dense-hybrid", {}),  # 3:1 Gated-DeltaNet : full attention
+    ("qwen3-vl-32b", "Qwen/Qwen3-VL-32B-Instruct", "dense", {}),  # text path; full attention, 256k
+    # large dense (§8.8)
+    ("llama3.1-405b", "meta-llama/Meta-Llama-3.1-405B", "dense", {}),
+    ("llama3.1-405b-fp8", "meta-llama/Meta-Llama-3.1-405B", "dense", {"gemm_quant_mode": "fp8"}),
+    # MoE
+    ("qwen3-30b-a3b", "Qwen/Qwen3-30B-A3B", "moe", {}),
+    ("qwen3-30b-a3b-fp8", "Qwen/Qwen3-30B-A3B-FP8", "moe", {}),
+    ("qwen3-235b-a22b-fp8", "Qwen/Qwen3-235B-A22B-FP8", "moe", {}),
+    ("qwen3.5-35b-a3b", "Qwen/Qwen3.5-35B-A3B", "moe-hybrid", {}),
+    ("qwen3.5-122b-a10b", "Qwen/Qwen3.5-122B-A10B", "moe-hybrid", {}),
+    ("qwen3.5-397b-a17b", "Qwen/Qwen3.5-397B-A17B", "moe-hybrid", {}),
+    ("gpt-oss-20b", "openai/gpt-oss-20b", "moe", {}),
+    ("gpt-oss-120b", "openai/gpt-oss-120b", "moe", {}),
+    ("deepseek-v3", "deepseek-ai/DeepSeek-V3", "moe-mla", {}),
+    ("deepseek-v4-flash-fp8", "sgl-project/DeepSeek-V4-Flash-FP8", "moe-sparse", {}),
+    ("kimi-k2.5", "moonshotai/Kimi-K2.5", "moe-mla", {}),
+    ("minimax-m2.7", "MiniMaxAI/MiniMax-M2.7", "moe", {}),
+    ("glm-5.2-fp8", "zai-org/GLM-5.2-FP8", "moe-mla", {}),
+]
+
+# Extra keys outside the regular sweep: §8.8 Llama-3.1-405B BF16 on 2 instances,
+# SGLang PP2 disaggregated prefill (the only PP that AISim replay accepts).
+EXTRA = [
+    dict(label="llama3.1-405b", gpu=g, backend="sglang", tp=8, ep=1, pp=2, worker_types=["prefill"])
+    for g in ("h100_sxm", "h200_sxm")
+]
+
+# Optional reference GPU (not swept by default; pass --gpus b200_sxm).
+REFERENCE_GPUS = ["b200_sxm"]
+
+# Representative points (tokens). Prefill points use batch 1; decode points use
+# run_static's generation phase at the given batch and context.
+PREFILL_ISL = [2048, 16384, 65536, 131072, 262144]
+DECODE_POINTS = [(1, 2048), (1, 131072), (32, 8192), (128, 2048), (64, 32768)]
+MIXED_POINT = dict(ctx_tokens=2048, gen_tokens=32, isl=8192, osl=256)
+
+# AgentX: main-turn median input (arch.md §12.1)
+AGENTX_MAIN_TURN_MEDIAN = 254_080
