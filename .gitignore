@@ -25,3 +25,7 @@ examples/dsv4_decode_tpot_sweep.rs
 
 # AISim checkout (tools/fetch_aisim.sh)
 /third_party/
+
+# Python tooling
+__pycache__/
+.pytest_cache/
