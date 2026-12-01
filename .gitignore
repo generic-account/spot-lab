@@ -25,3 +25,5 @@ examples/dsv4_decode_tpot_sweep.rs
 
 # AISim checkout (tools/fetch_aisim.sh)
 /third_party/
+# Local Python virtualenvs (AISim build for step-0 coverage; see tools/coverage/README.md)
+/.venvs/
