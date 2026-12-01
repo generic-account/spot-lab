@@ -1,6 +1,7 @@
 use super::{decision::ScheduleDecision, decision::ScheduledSeq, policy::SchedulingPolicy};
 use crate::config::{
-    LoadOverlap, PrefetchPolicy, PromoteFill, SchedulerConfig, SourcePolicy, StoragePrefetchPolicy,
+    AdmissionRule, LoadOverlap, PrefetchPolicy, PromoteFill, SchedulerConfig, SourcePolicy,
+    StoragePrefetchPolicy,
 };
 use crate::kv_cache::manager::StageStart;
 use crate::kv_cache::{KVCacheManager, PrefixCacheLookup};
@@ -879,9 +880,17 @@ impl Scheduler {
                 // Cached-prefix blocks held by running requests are shared by
                 // reference and cost no free blocks; a promoted request already
                 // holds its own. Same rule as the allocation below.
-                if !self
-                    .kv_cache_manager
-                    .can_grow_to(request, cached_tokens + tokens_to_schedule)
+                // SPOTLAB: under `AdmissionRule::FullSequence` the whole known
+                // sequence must fit before the first chunk is tested (vLLM
+                // >= 0.19 `allocate_slots(full_sequence_must_fit=True)`).
+                // Failing either test leaves the request waiting.
+                let chunk_end = cached_tokens + tokens_to_schedule;
+                let gate_tokens = match self.config.admission {
+                    AdmissionRule::FullSequence => chunk_end.max(Self::known_tokens(request)),
+                    AdmissionRule::FirstChunk => chunk_end,
+                };
+                if !self.kv_cache_manager.can_grow_to(request, gate_tokens)
+                    || !self.kv_cache_manager.can_grow_to(request, chunk_end)
                 {
                     // Nothing runs and nothing is in flight, so no block will
                     // free itself: the KV is held by other waiting requests'
@@ -889,7 +898,7 @@ impl Scheduler {
                     // from the back of the queue until this one fits.
                     let need = self
                         .kv_cache_manager
-                        .blocks_for_context(cached_tokens + tokens_to_schedule)
+                        .blocks_for_context(gate_tokens)
                         .saturating_sub(request.kv_blocks.len() + request.aux_blocks.len());
                     if self.running.is_empty()
                         && self.pending_transfers.is_empty()
@@ -1080,6 +1089,13 @@ impl Scheduler {
             tokens = tokens.min(1 + request.pending_draft_len);
         }
         tokens
+    }
+
+    /// SPOTLAB: the tokens a waiting request already knows: its prompt plus
+    /// the output it generated before a preemption (vLLM's
+    /// `request.num_tokens`, AISim's `sequence.len()`).
+    fn known_tokens(request: &Request) -> u32 {
+        request.num_prompt_tokens + request.num_output_tokens
     }
 
     fn tokens_to_schedule(&self, request: &Request, token_budget: u32) -> u32 {
@@ -2739,6 +2755,114 @@ mod tests {
         config.scheduler.enable_preemption_free = true;
         let kv = kv_manager(&config, config.scheduler.kv_cache_capacity, false);
         scheduler_from(config, kv)
+    }
+
+    /// SPOTLAB: FCFS scheduler over `blocks` KV blocks of 16 tokens, a
+    /// `budget`-token step and the given admission rule.
+    fn scheduler_with_admission(blocks: u64, budget: u32, rule: AdmissionRule) -> Scheduler {
+        let mut config = Config::test_default();
+        config.scheduler.max_num_batched_tokens = budget;
+        config.scheduler.admission = rule;
+        let per_block = config.model.kv_storage_bytes(config.scheduler.block_size);
+        let kv = kv_manager(&config, blocks * per_block, false);
+        scheduler_from(config, kv)
+    }
+
+    #[test]
+    fn admission_defaults_to_full_sequence_and_parses_both_rules() {
+        assert_eq!(
+            Config::test_default().scheduler.admission,
+            AdmissionRule::FullSequence
+        );
+        #[derive(serde::Deserialize)]
+        struct W {
+            admission: AdmissionRule,
+        }
+        let p = |s: &str| toml::from_str::<W>(s).map(|w| w.admission);
+        assert_eq!(
+            p("admission = \"first_chunk\"").unwrap(),
+            AdmissionRule::FirstChunk
+        );
+        assert_eq!(
+            p("admission = \"full_sequence\"").unwrap(),
+            AdmissionRule::FullSequence
+        );
+        assert!(p("admission = \"whole\"").is_err());
+    }
+
+    /// The two rules differ only when the first chunk fits and the whole
+    /// prompt does not: 10 blocks, `a` holds 4 (64-token prompt), and `b`'s
+    /// 128-token prompt needs 8 while its first 63-token chunk needs 4.
+    #[test]
+    fn full_sequence_holds_a_prompt_whose_first_chunk_fits() {
+        for (rule, admitted) in [
+            (AdmissionRule::FirstChunk, true),
+            (AdmissionRule::FullSequence, false),
+        ] {
+            let mut s = scheduler_with_admission(10, 64, rule);
+            s.add_request(create_test_request("a", 64, 20));
+            let d = s.schedule(0.0);
+            apply(&mut s, &d, 1.0);
+            s.add_request(create_test_request("b", 128, 4));
+            let d = s.schedule(1.0);
+            assert_eq!(d.num_preempted, 0);
+            assert_eq!(running_ids(&s).contains(&"b"), admitted, "{rule:?}");
+            if admitted {
+                // a decodes (1 token), b gets the rest of the budget.
+                assert_eq!(d.batch.iter().map(|x| x.num_tokens).sum::<u32>(), 64);
+            } else {
+                assert_eq!(running_ids(&s), vec!["a"]);
+                assert_eq!(s.num_waiting(), 1);
+            }
+        }
+    }
+
+    /// Under KV pressure the first-chunk rule admits `b`, whose next chunk
+    /// then cannot be allocated, and LIFO preempts `b` itself; the
+    /// full-sequence rule keeps `b` waiting until `a` finishes, with no
+    /// preemption, and then runs it.
+    #[test]
+    fn full_sequence_avoids_the_self_preempting_prefill() {
+        let run = |rule| {
+            let mut s = scheduler_with_admission(10, 64, rule);
+            s.add_request(create_test_request("a", 64, 40));
+            s.add_request(create_test_request("b", 128, 4));
+            let mut t = 0.0;
+            while s.num_running() + s.num_waiting() > 0 && t < 500.0 {
+                let d = s.schedule(t);
+                t += 1.0;
+                apply(&mut s, &d, t);
+            }
+            assert_eq!(s.num_running() + s.num_waiting(), 0, "{rule:?} drained");
+            s.num_preemptions()
+        };
+        assert!(run(AdmissionRule::FirstChunk) > 0);
+        assert_eq!(run(AdmissionRule::FullSequence), 0);
+    }
+
+    /// A preempted request's known sequence includes the output it generated
+    /// (vLLM's `num_tokens`): with `a` holding 5 of 10 blocks, 64 prompt + 32
+    /// output = 6 blocks do not fit, although its 31-token first chunk
+    /// (2 blocks) does.
+    #[test]
+    fn full_sequence_counts_output_generated_before_a_preemption() {
+        for (rule, admitted) in [
+            (AdmissionRule::FirstChunk, true),
+            (AdmissionRule::FullSequence, false),
+        ] {
+            let mut s = scheduler_with_admission(10, 32, rule);
+            s.add_request(create_test_request("a", 64, 20));
+            for t in 0..3 {
+                let d = s.schedule(t as f64);
+                apply(&mut s, &d, t as f64 + 1.0);
+            }
+            assert_eq!(s.kv_cache_manager().num_free_blocks(), 5);
+            let mut p = create_test_request("p", 64, 40);
+            p.num_output_tokens = 32;
+            s.add_request(p);
+            s.schedule(3.0);
+            assert_eq!(running_ids(&s).contains(&"p"), admitted, "{rule:?}");
+        }
     }
 
     #[test]
