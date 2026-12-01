@@ -9,6 +9,10 @@ RUN apt-get update && apt-get install -y pkg-config libssl-dev g++ make && rm -r
 # (build.rs embeds catalog/**/*.toml into the crate).
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY catalog/ catalog/
+# SPOTLAB: the image serves IL only. Drop the spotlab workspace member, whose
+# aisim-core path dependency (third_party/, tools/fetch_aisim.sh) is not in
+# the build context.
+RUN sed -i 's/^members = \["spotlab"\]/members = []/' Cargo.toml
 
 # Create dummy source to build dependencies
 RUN mkdir src && echo "fn main() {}" > src/main.rs && echo "" > src/lib.rs

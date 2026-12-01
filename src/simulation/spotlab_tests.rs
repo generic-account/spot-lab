@@ -474,3 +474,203 @@ fn p5_disaggregated_takes_only_from_the_prefill_side() {
     assert!(done.iter().all(|t| t.num_output_tokens == 6));
     assert_eq!(e.kv_cache_util(), 0.0);
 }
+
+// ----------------------------------------------------------------------
+// Patch 2: external step pricer
+
+/// Prices every pass at a fixed time and records the rank batches it saw.
+#[derive(Debug)]
+struct MockPricer {
+    seconds: f64,
+    seen: std::sync::Mutex<Vec<Vec<crate::compute::RankBatch>>>,
+}
+
+impl MockPricer {
+    fn new(seconds: f64) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            seconds,
+            seen: Default::default(),
+        })
+    }
+}
+
+impl crate::compute::StepPricer for MockPricer {
+    fn step_time_s(&self, ranks: &[crate::compute::RankBatch]) -> Result<f64, String> {
+        self.seen.lock().unwrap().push(ranks.to_vec());
+        Ok(self.seconds)
+    }
+}
+
+fn priced_cluster(pricer: Option<std::sync::Arc<MockPricer>>, num_workers: u32) -> ClusterSpec {
+    let mut c = cluster(num_workers, 8);
+    c.pricer = pricer.map(|p| p as std::sync::Arc<dyn crate::compute::StepPricer>);
+    c
+}
+
+fn priced(pricer: Option<std::sync::Arc<MockPricer>>, num_workers: u32) -> Engine {
+    Engine::new(
+        Topology::aggregated(priced_cluster(pricer, num_workers), model(), scheduler(16))
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    )
+}
+
+fn iterations(outcomes: &[StepOutcome]) -> Vec<&IterationInfo> {
+    outcomes
+        .iter()
+        .filter_map(|o| o.iteration.as_ref())
+        .collect()
+}
+
+/// Every pass takes the pricer's time, also under a `time_correction`
+/// (a pricer is a calibrated model), and the rank batches carry new prompt
+/// tokens, then one decode row at the context including the current token.
+#[test]
+fn p2_pricer_time_is_the_step_time() {
+    let pricer = MockPricer::new(0.25);
+    let mut e = priced(Some(pricer.clone()), 1);
+    e.set_time_correction(3.0, 1.0);
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 4));
+    let outcomes = run(&mut e);
+    let iters = iterations(&outcomes);
+    assert_eq!(iters.len(), 4, "one prefill pass + three decodes");
+    for it in &iters {
+        assert_eq!(it.iteration_time, 0.25);
+    }
+    let done = completions(&outcomes);
+    assert_eq!(done[0].first_token_time, 0.25);
+    assert_eq!(done[0].completion_time, 1.0);
+    let seen = pricer.seen.lock().unwrap();
+    assert!(
+        seen.iter().all(|ranks| ranks.len() == 1),
+        "TP attention: one rank"
+    );
+    assert_eq!(
+        seen[0][0],
+        crate::compute::RankBatch {
+            num_prefill_requests: 1,
+            sum_prefill_tokens: 512,
+            sum_prefill_kv_tokens: 0,
+            ..Default::default()
+        }
+    );
+    // After the prefill the request holds 512 positions and its first
+    // token; the first decode consumes that token at context 513.
+    let contexts: Vec<Vec<u32>> = seen[1..]
+        .iter()
+        .map(|r| r[0].decode_contexts.clone())
+        .collect();
+    assert_eq!(contexts, vec![vec![513], vec![514], vec![515]]);
+    assert!(seen[1..]
+        .iter()
+        .all(|r| r[0].num_decode_requests == 1 && r[0].num_prefill_requests == 0));
+}
+
+/// Without a pricer the roofline prices steps exactly as before.
+#[test]
+fn p2_roofline_is_untouched_without_a_pricer() {
+    let mut e = priced(None, 1);
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 2));
+    let outcomes = run(&mut e);
+    let iters = iterations(&outcomes);
+    let ce = cluster(1, 8).compute_engine(model());
+    assert!(!ce.prices_linearly() && ce.pricer().is_none());
+    let fresh = Request::new("a".into(), 0, 0.0, 512, 2);
+    let expected = ce.calculate_iteration_time(&[&fresh], &[512]);
+    assert_eq!(iters[0].iteration_time, expected);
+    assert!(priced_cluster(Some(MockPricer::new(1.0)), 1)
+        .compute_engine(model())
+        .prices_linearly());
+}
+
+/// A cache hit and earlier chunks are prefix KV, not new prefill tokens.
+#[test]
+fn p2_prefix_hits_and_chunks_are_prefill_kv() {
+    let pricer = MockPricer::new(0.01);
+    let mut sched = scheduler(16);
+    sched.enable_chunked_prefill = true;
+    sched.max_num_batched_tokens = 256;
+    sched.long_prefill_token_threshold = 256;
+    let mut e = Engine::new(
+        Topology::aggregated(priced_cluster(Some(pricer.clone()), 1), model(), sched)
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    );
+    // 640 tokens = 40 blocks of 16: chunks of 256, 256, 128.
+    let mut a = Request::new("a".into(), 0, 0.0, 640, 1);
+    a.prompt_block_hashes = (0..40).collect();
+    e.submit(a);
+    run(&mut e);
+    let chunks: Vec<(u32, u32)> = pricer
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| (r[0].sum_prefill_tokens, r[0].sum_prefill_kv_tokens))
+        .collect();
+    assert_eq!(chunks, vec![(256, 0), (256, 256), (128, 512)]);
+    // The same prompt again, after the first finished: its prefix is
+    // resident, so the pass computes only what is not cached.
+    pricer.seen.lock().unwrap().clear();
+    let mut b = Request::new("b".into(), 0, e.current_time(), 640, 1);
+    b.prompt_block_hashes = (0..40).collect();
+    e.submit(b);
+    let done = completions(&run(&mut e));
+    let cached = done[0].num_cached_tokens;
+    assert!(cached > 0 && cached < 640, "{cached}");
+    let seen = pricer.seen.lock().unwrap();
+    assert_eq!(seen[0][0].sum_prefill_kv_tokens, cached);
+    assert_eq!(seen[0][0].sum_prefill_tokens, 640 - cached);
+}
+
+/// Workers added mid-run share the pool's pricer.
+#[test]
+fn p2_added_workers_use_the_pricer() {
+    let pricer = MockPricer::new(0.5);
+    let mut e = priced(Some(pricer.clone()), 1);
+    let pool = e.entry_pool();
+    let w = e
+        .add_worker_at(pool, Placement::FreshNode, Some(0.0))
+        .unwrap();
+    e.drain_worker(pool, WorkerId(0)).unwrap();
+    e.submit(Request::new("a".into(), 0, 0.0, 64, 2));
+    let outcomes = run(&mut e);
+    let iters = iterations(&outcomes);
+    assert_eq!(iters.len(), 2);
+    assert!(iters
+        .iter()
+        .all(|i| i.worker_id == w && i.iteration_time == 0.5));
+}
+
+/// A measured speculative table and a pricer cannot both price steps, and
+/// DP-attention replicas need per-rank batches (patch 2b).
+#[test]
+fn p2_rejects_measured_cost_and_dp_attention() {
+    use crate::config::{AcceptanceModel, GammaPolicy, MeasuredCostConfig, SpeculativeConfig};
+    let mut e = priced(Some(MockPricer::new(0.1)), 1);
+    let spec = SpeculativeConfig {
+        gamma: 2,
+        acceptance: AcceptanceModel::Constant { alpha: 0.5 },
+        policy: GammaPolicy::GoodputBudget,
+        measured_cost: Some(MeasuredCostConfig {
+            path: "unused.csv".into(),
+            ref_seq_len: None,
+        }),
+        switch: Default::default(),
+        drafter: None,
+    };
+    let err = e.enable_speculative(spec, 1).unwrap_err();
+    assert!(err.contains("mutually exclusive"), "{err}");
+
+    let mut c = priced_cluster(Some(MockPricer::new(0.1)), 1);
+    c.parallel = ParallelConfig {
+        tp: 2,
+        ep: 1,
+        dp_attention: true,
+    };
+    assert!(c.validate().unwrap_err().contains("2b"));
+    let err = Topology::aggregated(c, model(), scheduler(16))
+        .err()
+        .unwrap();
+    assert!(err.contains("2b"), "{err}");
+}

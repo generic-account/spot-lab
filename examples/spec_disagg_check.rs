@@ -83,6 +83,7 @@ fn cluster(num_workers: u32) -> ClusterSpec {
         num_workers,
         memory: Default::default(),
         step_cost: Default::default(),
+        pricer: None,
     }
 }
 

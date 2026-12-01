@@ -244,6 +244,7 @@ impl Config {
             num_workers: self.replicas.max(1),
             memory: self.memory.clone(),
             step_cost: self.step_cost,
+            pricer: None,
         }
     }
 
@@ -260,6 +261,7 @@ impl Config {
                 num_workers: p.replicas.max(1),
                 memory: p.memory.clone(),
                 step_cost: p.step_cost.unwrap_or(self.step_cost),
+                pricer: None,
             },
             decode: self.cluster(),
             kv_link_bw: p.kv_link_bw,

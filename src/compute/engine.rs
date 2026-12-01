@@ -7,6 +7,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use super::pricer::{RankBatch, StepPricer};
 use crate::config::{
     HardwareConfig, ModelSpec, ParallelConfig, Precision, StepCostModel, WeightStream,
 };
@@ -23,6 +24,10 @@ pub struct ComputeEngine {
     block_size: u32,
     enable_cascade_attention: bool,
     step_cost: StepCostModel,
+    /// SPOTLAB (patch 2): an external step-time model. When set, it prices
+    /// every step's wall time; the roofline still supplies bytes and FLOPs
+    /// (and so the utilisation figures).
+    pricer: Option<Arc<dyn StepPricer>>,
     /// Weight bytes each stream reads in a step of `t <= WEIGHT_MEMO_TOKENS`
     /// tokens, at `stream * (WEIGHT_MEMO_TOKENS + 1) + t`, filled on first
     /// use: a routed stream's coupon-collector expectation costs a `powf`
@@ -73,6 +78,7 @@ impl ComputeEngine {
             block_size: 0,
             enable_cascade_attention: false,
             step_cost: StepCostModel::Roofline,
+            pricer: None,
             weight_bytes_memo,
         }
     }
@@ -104,10 +110,24 @@ impl ComputeEngine {
         }
     }
 
-    /// Whether step times come from a calibrated linear fit rather than the
-    /// roofline.
+    /// SPOTLAB (patch 2): price step times with an external model instead
+    /// (`None` keeps the roofline or linear fit).
+    pub fn with_pricer(mut self, pricer: Option<Arc<dyn StepPricer>>) -> Self {
+        self.pricer = pricer;
+        self
+    }
+
+    /// The external step pricer, if one prices this engine's steps.
+    pub fn pricer(&self) -> Option<&Arc<dyn StepPricer>> {
+        self.pricer.as_ref()
+    }
+
+    /// Whether step times come from a calibrated model -- a linear fit or
+    /// an external [`StepPricer`] -- rather than the roofline. Calibrated
+    /// steps skip `time_correction`, the DP-attention skew, the drafter
+    /// overhead and the speculative lockstep-verify skew.
     pub fn prices_linearly(&self) -> bool {
-        matches!(self.step_cost, StepCostModel::Linear(_))
+        matches!(self.step_cost, StepCostModel::Linear(_)) || self.pricer.is_some()
     }
 
     fn aggregate_flop_rate(&self, prec: Precision) -> Option<f64> {
@@ -310,6 +330,17 @@ impl ComputeEngine {
         cost.time += self.collective_time(total_tokens);
         if let StepCostModel::Linear(linear) = self.step_cost {
             cost.time = linear.batch_seconds(batch_requests, tokens_per_request);
+        }
+        // SPOTLAB (patch 2): an external pricer overrides the step time. A
+        // TP-attention replica is one rank; DP-attention replicas are
+        // rejected with a pricer (`ClusterSpec::validate`, patch 2b).
+        if let Some(pricer) = &self.pricer {
+            let rank = RankBatch::from_batch(batch_requests, tokens_per_request);
+            if !rank.is_empty() {
+                cost.time = pricer
+                    .step_time_s(std::slice::from_ref(&rank))
+                    .unwrap_or_else(|e| panic!("step pricer failed on {rank:?}: {e}"));
+            }
         }
         cost
     }

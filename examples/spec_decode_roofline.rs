@@ -48,6 +48,7 @@ fn topology() -> Topology {
         num_workers: 1,
         memory: Default::default(),
         step_cost: Default::default(),
+        pricer: None,
     };
     let sched = SchedulerConfig {
         max_num_batched_tokens: 100_000_000, // lift token budget too
