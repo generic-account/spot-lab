@@ -278,7 +278,7 @@ Colors: green CORE, yellow T2, red dashed T3, pink AISim, blue inputs, grey outp
 
 | ID | Artifact | Contents |
 |---|---|---|
-| O1 | Raw run directory | See the field list below. |
+| O1 | Raw run directory | `docs/schemas.md` §6: `manifest.json`, `summary.json` (always), `instances.jsonl`, `instance_events.jsonl` (always), and opt-in `requests` / `sessions` / `flows` as `.jsonl.zst`. Parquet is produced by `analysis/`. The field list below is indicative. |
 | O2 | Ledger | One row per (candidate, component choice, regime, seed, run mode). Columns: costed-window cost and itemized bill, units counted, $/SLO-unit, secondary units, Q, work-weighted completion, latency quantiles, refunded share, realized hazard, and for event-conditioned runs ΔC_k and Δ stall by victim count k. Status: `ok` / `infeasible(reason)` (failure-free runs only, §10.1) / `error`. |
 | O3 | Figures F1–F4, F6, F7 | §3 |
 | O4 | Validation report F5 | §9 |
@@ -411,44 +411,7 @@ The provider model is a bundle of components. AWS is one implementation (§12.4)
 
 ### 5.6 Trait signatures
 
-```rust
-trait EventStream {                 // exogenous; pure function of (spec, seed)
-    type Event;
-    fn peek_time(&self) -> Option<f64>;          // None = exhausted
-    fn next(&mut self) -> Option<Self::Event>;
-}
-enum Peek { At(f64), Blocked, Exhausted }       // Blocked = waiting on completions
-trait SessionSource {               // closed-loop; NOT an EventStream
-    fn peek(&self) -> Peek;
-    fn next_release(&mut self) -> Option<Release>;
-    fn notify(&mut self, c: &Completion);        // simulated completion of a released request
-}
-trait VictimModel  { fn select(&mut self, ev: &PoolEvent, live: &[InstanceSlot]) -> Vec<InstanceId>; }
-trait Availability {
-    fn on_event(&mut self, ev: &PoolEvent);                                  // sees every pool event (hit or not)
-    fn can_launch(&mut self, pool: PoolId, t: f64, launch_key: LaunchKey) -> LaunchDecision;
-}                                   // LaunchKey = (seed, pool, role, slot, attempt); keys the draws for CRN
-trait Provider {
-    fn price(&self, ty: TypeId, market: Market, t: f64) -> f64;
-    fn bill(&self, inst: &PhysicalInstance, window: (f64, f64)) -> Bill;
-    fn notice(&mut self, ev: &PoolEvent, victim: InstanceId) -> Notice;   // lead time, deadline action
-    fn transfer_cost(&self, bytes: u64, class: PathClass) -> f64;
-}
-struct RankBatch {                  // IL-side mirror of AISim's ScheduledRequestMetrics (no AISim types in IL)
-    num_prefill_requests: u32, sum_prefill_tokens: u32, sum_prefill_kv_tokens: u32,
-    num_decode_requests: u32, sum_decode_kv_tokens: u32,
-    decode_contexts: Vec<u32>,     // per-request, for encodings that need them
-}
-trait StepPricer: Send + Sync + std::fmt::Debug { fn step_time_s(&self, ranks: &[RankBatch]) -> Result<f64>; }
-trait RecoveryPolicy {
-    fn on_notice(&mut self, ctx: &mut Ctx, inst: InstanceId, deadline: f64);
-    fn on_kill(&mut self, ctx: &mut Ctx, inst: InstanceId, failed: &[LogicalRequestId], lead_zero: bool);
-    fn on_ready(&mut self, ctx: &mut Ctx, inst: InstanceId);
-    fn on_timer(&mut self, ctx: &mut Ctx, tag: u64) {}
-}
-```
-
-`Ctx` exposes the driver actions and read-only state of §5.5. `Completion`, `Release`, `Notice`, `Bill`, `LaunchDecision` and `InstanceSlot` are defined in §8.1.
+The frozen Rust types and traits, file formats and keyed-randomness functions are specified in **`docs/schemas.md`**. That file is authoritative for names and signatures; this document is authoritative for semantics.
 
 ---
 
@@ -686,7 +649,7 @@ Colors:
 | `Bill` | itemized categories (§7.1) | |
 | IL node | **CORE:** exactly one per instance | Enforced by `add_worker_at` and asserted via `MemoryGraph::node_of` [UP], reached through `Engine::memory()` (patch 6). Relaxed by the §8.8 prerequisite. |
 | `RolePool` | role, instance type, TP, EP, replicas, spot fraction, standby, policy | Every IL pool needs ≥ 1 worker at build time [UP] |
-| `LogicalRequest` | id, arrival, prompt length and block identities, hidden target output, committed tokens, first-token time, attempts with per-attempt cache stats and gap boundaries | Delivered tokens come from completions plus `FailedRequest.request.num_output_tokens` [UP], never from `IterationInfo` (emitted at pass start, rolled back on kill) |
+| `LogicalRequest` | id, arrival, prompt length and block identities, hidden target output, committed tokens, first-token time, attempts with per-attempt cache stats and gap boundaries | Delivered tokens come from completions plus `FailedRequest.request.num_output_tokens` [UP], never from `IterationInfo` (emitted at pass start, rolled back on kill). Under P/D, output counts as delivered only after a completed handoff (patch 1). |
 | `Flow` | class, owner, namespaced id (`wl:` weight load [CORE], `rec:` recovery [T2]), bytes, endpoints, per-class cap, deadline [T2], weight [T2] | |
 
 ### 8.2 Clock loop and ordering
@@ -725,7 +688,7 @@ Ties are broken by (pool, slot, `event_id`) or by logical request id.
 ### 8.3 Routing, admission and buffering
 
 - **Fixed router, recorded in the manifest:** IL's `kv_aware` router for the entry pool (minimizes uncached prompt tokens + load_weight × queued prefill tokens) and `kv_aware_decode` for the decode pool [UP].
-- **On notice,** all unstarted requests on the noticed worker are re-routed immediately as baseline behavior for every policy [PATCH 5].
+- **On notice,** all unstarted requests on the noticed worker are re-routed immediately as baseline behavior for every policy [PATCH 5]. A noticed **decode** worker has no unstarted requests: handoffs bound for it race the kill, and only the kill fails them.
 - **The buffer holds work** when the entry pool **or** (in P/D) the decode pool has no active worker. Otherwise a prefill whose decode pool is empty fails at `start_handoff` [UP].
 - **Timeouts** per §7.2.
 
@@ -781,7 +744,11 @@ pending (unbilled) → running (billed from here) → boot + image pull (const) 
 - Reproduces AISim's decode-KV encoding for the tuple's dispatch kind:
   - Operations: (B · verify_width) requests × integer mean context, including the current token;
   - WholeModel: Σ context − B, clamped to the KV bound.
-- The dispatch kind comes from `coverage.json` (P3; AISim patch A1 or replicated derivation).
+- Prefill: `sum_prefill_kv_tokens` = prefix tokens already in KV (cache hits plus earlier chunks), **not** the new tokens. This matches AISim replay's `rank_query`.
+- The dispatch kind comes from `coverage.json` (P3; AISim patch A1).
+- **Verified (linking spike):** the direct call is bit-identical to AISim's replay iteration predictor on 1,846/1,846 batches. Tuples: Qwen3-8B h100 TP1; Qwen3-32B-FP8 h200 TP1/TP8; Qwen3-30B-A3B h200 TP1; Qwen3-235B-A22B-FP8 h200 TP8 EP8; plus nextn=2. All dispatch kinds observed were Operations.
+- **Cost:** warm calls take 2–44 µs; `Engine: Send + Sync`. The cold build of aisim-core takes about 10.5 min at 2.3 GB peak.
+- **`GridPricer`** is therefore not built unless needed later.
 - AISim's rank memo is keyed on exact metrics and misses on almost every step, so the per-call cost is benchmarked in step 0. If needed, KV totals are quantized, with the resulting error measured.
 
 **`GridPricer`** (fallback): P3 exports AISim predictions over (num_prefill_requests, prefill tokens, prefill KV, decode count, decode KV), interpolated multilinearly. The interpolation error is reported against direct calls.
@@ -792,7 +759,8 @@ pending (unbilled) → running (billed from here) → boot + image pull (const) 
 
 **Runtime data:**
 
-- A compiled spec loads the AIC parquet database from disk lazily (about 0.5 s per engine).
+- A compiled spec loads the AIC parquet database from disk lazily: `from_spec_bytes` takes about 0.1 s, the first-touch table load 0.2–0.4 s, and further engines on the same database about 0.3 ms.
+- Offline compilation must pass the systems path explicitly; `compile_spec.py` then clears it from the spec.
 - The `systems` path is passed at runtime and hashed into the manifest.
 - Run in one process with rayon to share the cache, because about 2 GB of RAM is free on the dev box.
 
@@ -985,7 +953,8 @@ networks_project/            fork of doublewordai/inference-lab (remote `upstrea
 ├── src/ …                   upstream engine; patches marked `// SPOTLAB:`
 ├── spotlab/                 Rust crate: driver, sources, environment, provider, policies, pricers, recorders, sweep
 │   └── Cargo.toml           inference-lab = { path = "..", default-features = false, features = ["jemalloc"] }
-│                            aisim-core = { git, rev = 8d4c500a (+ patch A1 if used), optional, default-features = false }
+│                            aisim-core = { path = "../third_party/aisim/crates/core", optional, default-features = false }
+│                            # third_party/aisim = pinned 8d4c500a + patches/aisim-A1.patch, via tools/fetch_aisim.sh
 ├── tools/                   Python (uv): AISim timing compiler + grid export, adapters, fitting
 ├── analysis/                estimators, regret/Pareto/robustness, figures, validation
 ├── data/                    gitignored
@@ -1006,17 +975,19 @@ networks_project/            fork of doublewordai/inference-lab (remote `upstrea
 
 | # | Patch | Size | Tier |
 |---|---|---|---|
-| 1 | `deliver_drained` (`simulation/engine.rs:3049`): compute `let first = req.handoff_done_time.is_none()` **before** line 3075, and set `first_token_time` (3079) only if `first`. Tests for decode-kill and prefill-kill-mid-handoff. | tiny | [CORE] |
+| 1 | `deliver_drained`: set `first_token_time` only on the first handoff delivery. Plus, in `Engine::fail`: a P/D request whose handoff never completed forgets its undelivered output (`Request::forget_undelivered_output`), because under P/D the first token travels with the KV. Tests for decode-kill, prefill-kill-mid-handoff and empty decode pool. **Done** (merged). | tiny | [CORE] |
 | 2 | `StepPricer` hook (§8.5) | small | [CORE] |
 | 2b | Per-rank `RankBatch` for DP-attention | small–moderate | [T2] |
-| 3 | `add_worker_at(pool, Placement::{FreshNode, Node(n)}, ready_at: Option<f64>)` + `join_worker_at(id, t)` | ~40 LOC | [CORE] |
+| 3 | `add_worker_at(pool, Placement::{FreshNode, Node(n)}, ready_at: Option<f64>)` + `join_worker_at(id, t)`. `FreshNode` never reuses a node; `Node(n)` requires a live worker of the same pool on n and free capacity. **Done** (merged). | ~40 LOC | [CORE] |
 | 4 | Driver flows: `Owner::External` (covers `wl:` and `rec:` ids); `Engine::submit_flow(id, Endpoint, Endpoint, bytes, cap)`, which advances, submits and re-arms the flow-drain event; `cancel_flow`; `StepOutcome.flow_completions`; `MemoryGraph::path(Endpoint::{Network, Gpu(w), External(name)})` + external endpoint vertices; per-protocol NIC sub-cap edges; `set_edge_capacity`, which the driver calls to apply scheduled capacity changes | ~200–300 LOC | [CORE] |
-| 5 | Scheduler accessor `take_unstarted(worker)` for notice re-routing | small | [CORE] |
-| 6 | `Engine::memory()` accessor, delegating to `Topology::memory()`. `MemoryGraph::node_of` is already public. | tiny | [CORE] |
+| 5 | `Engine::take_unstarted(pool, worker)`: requests waiting on the worker that never ran a pass in this attempt and hold no KV. Decode pools return none (everything there arrived via a completed handoff). **Done** (merged). | small | [CORE] |
+| 6 | `Engine::memory()` accessor, delegating to `Topology::memory()`. `MemoryGraph::node_of` is already public. **Done** (merged). | tiny | [CORE] |
 | 7 | Weighted / priority max-min | small–moderate | [T2] |
 | 8 | Decode migration: `Scheduler::take_request`, migration map, delivery on `rec:` completion, destination reservation, source release, kill handling at both ends | ~200 LOC | [T2] |
 | 9 | Multi-instance replicas + PP option A/B/C (§8.8) | prerequisite ~0.5–1 d; A ~0.5 d; B ~3–5 d; C 1.5–3 wk | [DEFER] |
-| A1 | AISim: make `Engine::iteration_dispatch()`, the `IterationDispatch` enum (`runtime.rs:1105`) and `mixed_ops_supported` public. The alternative is replicating `runtime.rs:1711-1734` with a consistency test. | tiny | [CORE] |
+| A1 | AISim: make `Engine::iteration_dispatch()` and the `IterationDispatch` enum public, and add accessors `mixed_ops_supported()` and `nextn()`. Stored as `patches/aisim-A1.patch` and applied by `tools/fetch_aisim.sh`. **Done** (merged). | tiny | [CORE] |
+| 10 | `cancel_request(id)`: remove a request wherever it is in IL (queued, running at the next pass boundary, mid-handoff), releasing its KV. Used for timeouts and abandoned sessions. | small (to verify) | [CORE] |
+| 11 | `StepOutcome.committed: Vec<(request_id, tokens, t_end)>`, emitted when a pass's tokens commit (not rolled back). Source of TPOT, max gap, stall count and the T_gap timeout. | small | [CORE] |
 
 ### 11.3 Build order with cut-line
 
@@ -1174,6 +1145,15 @@ Sources: AWS docs as of 2026-11-30 (URLs in the data report).
 ---
 
 ## 14. Revision log
+
+### Rev 4.2 (Wave 1 results)
+
+- Patches 1, 3, 5, 6 and A1 are implemented and merged; the full suite passes (330 tests).
+- Patch 1 extended with the P/D undelivered-output rule. Patch 5 signature is `(pool, worker)`, and decode pools return none.
+- **AisimPricer verified bit-exact** against AISim replay's iteration predictor. GridPricer is not needed. aisim-core is a path dependency on `third_party/aisim`.
+- Prefill KV encoding specified (prefix tokens only). Measured load times added.
+- Patches 10 (cancel) and 11 (committed tokens) added from `docs/schemas.md`.
+- §5.6 now defers to `docs/schemas.md`. O1 formats aligned with it.
 
 ### Rev 4.1 (verification pass on rev 4)
 
