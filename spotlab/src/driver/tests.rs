@@ -19,7 +19,8 @@ use spotlab_core::{
 
 use super::buffer::Status;
 use super::config::{Lifecycle, SloConfig, TtftSlo};
-use super::doubles::{AlwaysAvailable, KeyedVictim, ScriptedEnvironment, VecSource};
+use super::doubles::{ScriptedEnvironment, VecSource};
+use spotlab_core::env::{AlwaysAvailable, FractionVictim, Windowed, WindowedSpec};
 use super::instances::EndKind;
 use super::*;
 use crate::policy::{Drain, OverprovisionFallback, Replay};
@@ -102,6 +103,7 @@ fn scheduler(max_num_seqs: u32) -> SchedulerConfig {
         enable_preemption_free: false,
         enable_cascade_attention: false,
         balance_set: None,
+        admission: Default::default(),
     }
 }
 
@@ -252,6 +254,10 @@ struct Fx {
     load_s: f64,
     notice: Option<Arc<dyn NoticeModel>>,
     t_abandon: f64,
+    /// Replaces the scripted environment.
+    env: Option<Box<dyn spotlab_core::EnvironmentProcess>>,
+    /// Replaces the fraction victim mapping.
+    victim: Option<Box<dyn spotlab_core::VictimModel>>,
 }
 
 impl Default for Fx {
@@ -272,6 +278,8 @@ impl Default for Fx {
             load_s: 3.0,
             notice: None,
             t_abandon: f64::INFINITY,
+            env: None,
+            victim: None,
         }
     }
 }
@@ -308,10 +316,10 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
     if let Some(n) = fx.notice {
         provider.notice = n;
     }
-    let env = if fx.unsorted_events {
-        ScriptedEnvironment::unsorted(fx.events)
-    } else {
-        ScriptedEnvironment::new(fx.events)
+    let env: Box<dyn spotlab_core::EnvironmentProcess> = match fx.env {
+        Some(e) => e,
+        None if fx.unsorted_events => Box::new(ScriptedEnvironment::unsorted(fx.events)),
+        None => Box::new(ScriptedEnvironment::new(fx.events)),
     };
     let params = DriverParams {
         zone: ZONE.into(),
@@ -348,8 +356,8 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
         engine,
         fleet: fx.fleet,
         provider,
-        env: Box::new(env),
-        victim: Box::new(KeyedVictim),
+        env,
+        victim: fx.victim.unwrap_or_else(|| Box::new(FractionVictim)),
         availability: Box::new(AlwaysAvailable),
         policy,
         workload: Workload::Open(Box::new(VecSource::new(releases(&fx.reqs, fx.t_end)))),
@@ -943,7 +951,7 @@ fn overprovision_fallback_on_demand_when_spot_unavailable() {
         ..Fx::default()
     };
     let mut d = driver(f, Box::new(OverprovisionFallback::new(true)));
-    d.avail = Box::new(super::doubles::WindowedAvailability::new(120.0));
+    d.avail = Box::new(Windowed::new(WindowedSpec { nominal_lead_s: 120.0, fallback: Default::default(), spot: Default::default(), on_demand: Default::default(), respect_cap: true }, 42).unwrap());
     let d = d.run().unwrap().driver;
     let r = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
     assert_eq!(r.phys.market, Market::OnDemand);
@@ -1081,4 +1089,253 @@ fn sessions_release_after_completions_and_count_units() {
     assert_eq!(a.sessions.len(), 2);
     assert_eq!(a.sessions[0]["status"], "completed");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------
+// spotlab_core::env through the driver: trace replay, realized hazard, CRN
+
+use spotlab_core::env::{
+    RegimeChainMode, RegimeCompound, RegimeCompoundSpec, Rho, SeverityByRegime, SeverityDist,
+    Shape, TraceFile, TraceReplay,
+};
+
+/// `(t, event_id, pool, severity)` of every pool event the driver processed.
+fn pool_events_seen(d: &Driver) -> Vec<(f64, u64, String, String)> {
+    d.instance_events()
+        .iter()
+        .filter(|e| e.kind == "pool_event")
+        .map(|e| {
+            (
+                e.t,
+                e.event_id.unwrap().0,
+                e.details["pool"].as_str().unwrap().to_string(),
+                e.details["severity"].to_string(),
+            )
+        })
+        .collect()
+}
+
+/// A replayed trace reaches the driver exactly: every file event (pool mapped) at its time, in
+/// order, and with R1 `count 1` events spaced beyond the recovery time each kills exactly one.
+#[test]
+fn trace_replay_through_driver_reproduces_file_events() {
+    let mut jsonl = String::new();
+    for n in 0..12u64 {
+        let t = 50.0 + 300.0 * n as f64 + 0.25 * n as f64;
+        jsonl += &format!(
+            "{{\"event_id\":{n},\"t_s\":{t},\"pool\":\"src.gpu|zz|spot\",\
+             \"severity\":{{\"kind\":\"count\",\"value\":1}},\"unavailable_s\":null,\"shock_id\":null}}\n"
+        );
+    }
+    let meta = r#"{"schema":"env.pool_events.v2","time_shift_s":120.0,
+        "conversion":{"semantics":"R1","binning":"indep","m_target":4},
+        "pool_map":{"skypilot:src.gpu|zz":"src.gpu|zz|spot"},"duration_s":4000.0,
+        "realized_hazard_per_instance_day":3.0}"#;
+    let tf = TraceFile::from_strs(&jsonl, meta).unwrap();
+    let file_events = tf.events.clone();
+    // Mapped via the meta's source key.
+    let map = [("skypilot:src.gpu|zz".to_string(), spot_pool())]
+        .into_iter()
+        .collect();
+    let tr = TraceReplay::new(vec![(tf, map)]).unwrap();
+    assert_eq!(
+        spotlab_core::EnvironmentProcess::declared_hazard_per_instance_day(&tr, &spot_pool()),
+        Some(3.0)
+    );
+    let fx = Fx {
+        fleet: vec![active(Market::Spot); 4],
+        reqs: busy_reqs(300, 0.0, 10.0),
+        t_end: 4000.0,
+        env: Some(Box::new(tr)),
+        ..Fx::default()
+    };
+    let d = driver(fx, Box::new(Drain::default())).run().unwrap().driver;
+    let seen = pool_events_seen(&d);
+    let want: Vec<_> = file_events
+        .iter()
+        .map(|e| {
+            (
+                e.t,
+                e.id.0,
+                spot_pool().to_string(),
+                serde_json::to_value(&e.severity).unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(seen, want);
+    // One notice per event, caused by it, then a kill 120 s later.
+    let notices: Vec<_> = d
+        .instance_events()
+        .iter()
+        .filter(|e| e.kind == "notice")
+        .map(|e| (e.t, e.event_id.unwrap().0))
+        .collect();
+    assert_eq!(notices, want.iter().map(|w| (w.0, w.1)).collect::<Vec<_>>());
+    let kills = d.instance_events().iter().filter(|e| e.kind == "kill").count();
+    assert_eq!(kills, want.len());
+    assert_no_dup_or_loss(&d);
+    let a = d.artifacts(true);
+    let pp = &a.summary["per_pool"][spot_pool().to_string()];
+    assert_eq!(pp["pool_events"], 12);
+    assert_eq!(pp["provider_losses"], 12);
+}
+
+fn test_shape() -> Shape {
+    let sev = SeverityDist {
+        mean: 0.05,
+        conc: 2.0,
+    };
+    Shape {
+        pi_t: 0.1,
+        kappa: 4.0,
+        tau_t_s: 3600.0,
+        severity: SeverityByRegime { c: sev, t: sev },
+        unavailable: None,
+    }
+}
+
+fn regime(h: f64, seed: u64) -> RegimeCompound {
+    RegimeCompound::new(
+        RegimeCompoundSpec {
+            shape: test_shape(),
+            pool_universe: vec![od_pool(), spot_pool()],
+            h_per_instance_day: h,
+            h_by_pool: Default::default(),
+            regime_chain: RegimeChainMode::Independent,
+            rho: Rho::default(),
+            market_h_per_instance_day: None,
+            shock_severity_shared: false,
+        },
+        seed,
+    )
+    .unwrap()
+}
+
+/// The regime process's realized hazard on the driver's (replaced, standby-free) fleet matches
+/// its declared fully-exposed hazard: ~1200 pool events, ~480 losses over 30 days.
+#[test]
+fn regime_realized_hazard_on_driver_fleet_matches_declared() {
+    let h = 2.0;
+    let env = regime(h, 42);
+    let declared =
+        spotlab_core::EnvironmentProcess::declared_hazard_per_instance_day(&env, &spot_pool())
+            .unwrap();
+    assert!((declared - h).abs() < 1e-9);
+    let days = 30.0;
+    let fx = Fx {
+        fleet: vec![active(Market::Spot); 8],
+        t_end: days * 86400.0,
+        env: Some(Box::new(env)),
+        ..Fx::default()
+    };
+    let mut d = driver(fx, Box::new(Drain::default()));
+    d.p.trace = false;
+    let d = d.run().unwrap().driver;
+    let a = d.artifacts(false);
+    let pp = &a.summary["per_pool"][spot_pool().to_string()];
+    let losses = pp["provider_losses"].as_u64().unwrap() as f64;
+    let exposure = pp["exposure_instance_days"].as_f64().unwrap();
+    let realized = losses / exposure;
+    // Exposure is ~8 instance-days per day less the replacement gaps (133 s per loss).
+    assert!(
+        exposure > 0.99 * 8.0 * days && exposure <= 8.0 * days + 1e-9,
+        "{exposure}"
+    );
+    assert!(losses > 300.0, "{losses}");
+    assert!(
+        (realized / declared - 1.0).abs() < 0.10,
+        "realized {realized} vs declared {declared} ({losses} losses, {exposure} inst-days)"
+    );
+    // Every loss is attributed to a spot-pool event.
+    assert!(d
+        .instances()
+        .filter(|i| i.end.is_some_and(|e| e.1 == EndKind::ProviderKill))
+        .all(|i| i.cause_event_id.is_some()));
+}
+
+type DrawLog = Arc<Mutex<Vec<(u64, String, u32, bool)>>>;
+
+/// Records every exposed slot's outcome per event (CRN check).
+struct RecordingVictim {
+    inner: FractionVictim,
+    log: DrawLog,
+}
+
+impl spotlab_core::VictimModel for RecordingVictim {
+    fn select(&mut self, ev: &PoolEvent, exposed: &[InstanceSlot], seed: u64) -> Vec<InstanceId> {
+        let hit = self.inner.select(ev, exposed, seed);
+        let mut log = self.log.lock().unwrap();
+        for s in exposed {
+            log.push((
+                ev.id.0,
+                s.key_ns.to_string(),
+                s.slot,
+                hit.contains(&s.instance),
+            ));
+        }
+        hit
+    }
+    fn crn_keys(&self) -> &'static str {
+        spotlab_core::VictimModel::crn_keys(&self.inner)
+    }
+}
+
+/// CRN: two candidates (3 spot + 1 on-demand with Drain; 5 spot + a spot standby with Replay)
+/// under the same environment configuration and seed see identical pool events, and every
+/// (event, key_ns, slot) exposed in both gets the same victim outcome.
+#[test]
+fn crn_same_env_same_pool_events_and_victim_draws_on_shared_slots() {
+    let run = |fleet: Vec<FleetEntry>, policy: Box<dyn RecoveryPolicy>| {
+        let log: DrawLog = Arc::default();
+        let fx = Fx {
+            fleet,
+            reqs: busy_reqs(200, 0.0, 30.0),
+            t_end: 3.0 * 86400.0,
+            env: Some(Box::new(regime(20.0, 42))),
+            victim: Some(Box::new(RecordingVictim {
+                inner: FractionVictim,
+                log: log.clone(),
+            })),
+            ..Fx::default()
+        };
+        let mut d = driver(fx, policy);
+        d.p.trace = false;
+        let d = d.run().unwrap().driver;
+        assert_no_dup_or_loss(&d);
+        let draws: std::collections::BTreeMap<(u64, String, u32), bool> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(e, ns, s, h)| ((*e, ns.clone(), *s), *h))
+            .collect();
+        (pool_events_seen(&d), draws)
+    };
+    let (ev_a, dr_a) = run(
+        vec![
+            active(Market::Spot),
+            active(Market::Spot),
+            active(Market::Spot),
+            active(Market::OnDemand),
+        ],
+        Box::new(Drain::default()),
+    );
+    let (ev_b, dr_b) = run(
+        vec![active(Market::Spot); 5]
+            .into_iter()
+            .chain([standby(Market::Spot)])
+            .collect(),
+        Box::new(Replay::default()),
+    );
+    assert!(ev_a.len() > 100, "{}", ev_a.len());
+    assert_eq!(ev_a, ev_b);
+    let shared: Vec<_> = dr_a.keys().filter(|k| dr_b.contains_key(*k)).collect();
+    let hits = shared.iter().filter(|k| dr_a[**k]).count();
+    assert!(
+        shared.len() > 200 && hits > 10,
+        "{} shared, {hits} hits",
+        shared.len()
+    );
+    for k in shared {
+        assert_eq!(dr_a[k], dr_b[k], "draw differs at {k:?}");
+    }
 }

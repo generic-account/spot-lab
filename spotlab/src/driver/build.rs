@@ -6,7 +6,8 @@
 //! come on top. IL's hardware `gpus_per_node` must equal the instance's GPUs, so IL nodes are
 //! instances.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use inference_lab::compute::StepPricer;
@@ -24,8 +25,14 @@ use spotlab_core::{
     PoolKey, ProviderSpec, Role, VictimModel,
 };
 
+use spotlab_core::env::{
+    ec_t0, AlwaysAvailable, CountVictim, EventConditioned, FitV2, FractionVictim,
+    RegimeCompound, RegimeCompoundSpec, Rho, TraceFile, TraceReplay, UnavailFallback, Windowed,
+    WindowedSpec,
+};
+
 use super::config::{resolve, RunConfig};
-use super::doubles::{AlwaysAvailable, KeyedVictim, ScriptedEnvironment, WindowedAvailability};
+use super::doubles::ScriptedEnvironment;
 use super::{Driver, DriverInit, DriverParams, FleetEntry, RoleSpec, Workload};
 use crate::workload::blocks;
 
@@ -41,6 +48,8 @@ pub struct BuildInfo {
     pub workload: Value,
     pub load_s: Vec<(Role, f64)>,
     pub policy: String,
+    /// Resolved environment (process parameters, declared hazards, victim, availability).
+    pub environment: Value,
 }
 
 /// Rep seed (schemas §0.5): `key_hash(seed_base, ["rep", U(i)])`.
@@ -237,25 +246,6 @@ pub fn build_driver(
     } else {
         request_workload(cfg, base, &model, seed, window)?
     };
-    // ---- environment (INTEGRATION TODO: spotlab_core::env processes / victims / availability)
-    let env: Box<dyn EnvironmentProcess> = match cfg.environment.process.name.as_str() {
-        "none" => Box::new(ScriptedEnvironment::new(Vec::new())),
-        "scripted" => Box::new(ScriptedEnvironment::new(cfg.environment.process.events.clone())),
-        other => {
-            return Err(format!(
-                "environment process {other:?}: not wired yet (spotlab_core::env)"
-            ))
-        }
-    };
-    let victim: Box<dyn VictimModel> = match cfg.environment.victim.as_str() {
-        "fraction" | "count" => Box::new(KeyedVictim),
-        v => return Err(format!("victim model {v:?} not supported")),
-    };
-    let availability: Box<dyn Availability> = match cfg.environment.availability.as_str() {
-        "always" => Box::new(AlwaysAvailable),
-        "windowed" => Box::new(WindowedAvailability::new(nominal_lead)),
-        a => return Err(format!("availability model {a:?} not supported")),
-    };
     let policy = crate::policy::by_name(
         &cfg.candidate.policy,
         cfg.lifecycle.standby_weights_resident,
@@ -277,6 +267,15 @@ pub fn build_driver(
     };
     pool_universe.sort();
     pool_universe.dedup();
+    // ---- environment (spotlab_core::env)
+    let first_spot = PoolKey::new(&roles[0].instance_type, cfg.zone.clone(), Market::Spot)
+        .map_err(|e| e.to_string())?;
+    let EnvParts {
+        env,
+        victim,
+        availability,
+        info: env_info,
+    } = build_environment(cfg, base, seed, nominal_lead, &pool_universe, &first_spot)?;
     let params = DriverParams {
         zone: cfg.zone.clone(),
         t_warm: cfg.windows.t_warm_s,
@@ -300,6 +299,7 @@ pub fn build_driver(
         workload: workload_info,
         load_s,
         policy: cfg.candidate.policy.clone(),
+        environment: env_info,
     };
     let driver = Driver::new(DriverInit {
         params,
@@ -313,6 +313,308 @@ pub fn build_driver(
         workload,
     })?;
     Ok((driver, info))
+}
+
+/// The environment components of a run (arch §5.2), all from `spotlab_core::env` except the
+/// test-only `scripted` process.
+pub struct EnvParts {
+    pub env: Box<dyn EnvironmentProcess>,
+    pub victim: Box<dyn VictimModel>,
+    pub availability: Box<dyn Availability>,
+    /// Manifest `components.process` / `components.availability`.
+    pub info: Value,
+}
+
+fn parse_pool(s: &str) -> Result<PoolKey, String> {
+    s.parse::<PoolKey>().map_err(|e| format!("pool {s:?}: {e}"))
+}
+
+fn to_json<T: serde::Serialize>(v: &T) -> Result<Value, String> {
+    serde_json::to_value(v).map_err(|e| e.to_string())
+}
+
+/// Builds the eviction process, victim mapping and availability model of `[environment]`
+/// (see the `run.v2` docs in [`super::config`]). `universe` is the run's sorted pool universe;
+/// `first_spot` the spot pool of the first role (default event-conditioned composition).
+pub fn build_environment(
+    cfg: &RunConfig,
+    base: &Path,
+    seed: u64,
+    nominal_lead_s: f64,
+    universe: &[PoolKey],
+    first_spot: &PoolKey,
+) -> Result<EnvParts, String> {
+    let e = &cfg.environment;
+    let pc = &e.process;
+    let name = pc.name.as_str();
+    // Keys of one process given to another are configuration errors, not silently ignored.
+    let misplaced = |keys_given: bool, owner: &str| -> Result<(), String> {
+        if keys_given && name != owner {
+            return Err(format!(
+                "[environment]: keys of process {owner:?} given with process {name:?}"
+            ));
+        }
+        Ok(())
+    };
+    misplaced(
+        e.h_per_instance_day.is_some()
+            || !e.h_by_pool.is_empty()
+            || e.shape.is_some()
+            || e.regime_chain.is_some()
+            || e.rho.is_some()
+            || e.market_h_per_instance_day.is_some()
+            || e.shock_severity_shared
+            || pc.fit.is_some(),
+        "regime_compound_k2",
+    )?;
+    misplaced(
+        pc.file.is_some()
+            || !pc.pool_map.is_empty()
+            || !pc.files.is_empty()
+            || pc.semantics.is_some()
+            || pc.binning.is_some()
+            || pc.t_offset_s != 0.0,
+        "trace",
+    )?;
+    misplaced(
+        pc.k.is_some() || pc.j != 0 || pc.t0_s.is_some() || !pc.composition.is_empty(),
+        "event_conditioned",
+    )?;
+    misplaced(!pc.events.is_empty(), "scripted")?;
+    if let Some(r) = &e.per_type_hazard_ratio {
+        if r.get("mode").and_then(|m| m.as_str()) != Some("equal") {
+            return Err(format!(
+                "per_type_hazard_ratio {r}: only {{ mode = \"equal\" }}; resolve other ratios \
+                 into h_by_pool"
+            ));
+        }
+    }
+    let in_universe = |p: &PoolKey, what: &str| -> Result<(), String> {
+        if universe.binary_search(p).is_err() {
+            return Err(format!(
+                "{what} pool {p} is not in the pool universe (missing pool_map entry?)"
+            ));
+        }
+        Ok(())
+    };
+
+    let mut fit_unavail: Option<UnavailFallback> = None;
+    let (env, mut pinfo): (Box<dyn EnvironmentProcess>, Value) = match name {
+        "none" => (
+            Box::new(ScriptedEnvironment::new(Vec::new())),
+            json!({ "name": "none" }),
+        ),
+        "scripted" => (
+            Box::new(ScriptedEnvironment::new(pc.events.clone())),
+            json!({ "name": "scripted", "n_events": pc.events.len() }),
+        ),
+        "trace" => {
+            let mut specs: Vec<(PathBuf, BTreeMap<String, String>)> = Vec::new();
+            match &pc.file {
+                Some(f) => specs.push((f.clone(), pc.pool_map.clone())),
+                None if !pc.pool_map.is_empty() => {
+                    return Err("trace: pool_map without file (use files = [...])".into())
+                }
+                None => {}
+            }
+            specs.extend(pc.files.iter().map(|f| (f.file.clone(), f.pool_map.clone())));
+            if specs.is_empty() {
+                return Err("trace process needs file or files".into());
+            }
+            let off = pc.t_offset_s;
+            if !(off >= 0.0 && off.is_finite()) {
+                return Err(format!("trace: t_offset_s {off} must be finite and >= 0"));
+            }
+            let mut loaded = Vec::new();
+            let mut files = Vec::new();
+            for (f, map) in specs {
+                let path = resolve(base, &f);
+                let mut tf = TraceFile::load(&path)
+                    .map_err(|err| format!("{}: {err}", path.display()))?;
+                let conv = tf.meta.conversion.clone().unwrap_or_default();
+                for (want, have, what) in [
+                    (&pc.semantics, &conv.semantics, "semantics"),
+                    (&pc.binning, &conv.binning, "binning"),
+                ] {
+                    if want.is_some() && want != have {
+                        return Err(format!(
+                            "{}: conversion {what} {have:?} != configured {want:?}",
+                            path.display()
+                        ));
+                    }
+                }
+                let n_file = tf.events.len();
+                if off > 0.0 {
+                    tf.events.retain(|ev| ev.t >= off);
+                    for ev in &mut tf.events {
+                        ev.t -= off;
+                    }
+                }
+                let pmap = map
+                    .iter()
+                    .map(|(k, v)| Ok((k.clone(), parse_pool(v)?)))
+                    .collect::<Result<BTreeMap<_, _>, String>>()?;
+                files.push(json!({
+                    "file": f, "pool_map": map, "semantics": conv.semantics,
+                    "binning": conv.binning, "m_target": conv.m_target,
+                    "duration_s": tf.meta.duration_s, "events_in_file": n_file,
+                    "events_replayed": tf.events.len(),
+                    "meta_realized_hazard_per_instance_day": tf.meta.realized_hazard_per_instance_day,
+                }));
+                loaded.push((tf, pmap));
+            }
+            let tr = TraceReplay::new(loaded).map_err(|err| err.to_string())?;
+            for p in tr.pools() {
+                in_universe(p, "trace")?;
+            }
+            (
+                Box::new(tr),
+                json!({ "name": "trace", "t_offset_s": off, "files": files }),
+            )
+        }
+        "regime_compound_k2" => {
+            let fp = pc
+                .fit
+                .as_ref()
+                .ok_or("regime_compound_k2 needs process.fit (an env.fit.v2 file)")?;
+            let path = resolve(base, fp);
+            let fit = FitV2::load(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+            if fit.model != "regime_compound_k2" {
+                return Err(format!("{}: model {:?}", path.display(), fit.model));
+            }
+            let mut spec = RegimeCompoundSpec::from_fit(
+                &fit,
+                universe.to_vec(),
+                &e.shape.clone().unwrap_or_default(),
+                e.h_per_instance_day,
+            )
+            .map_err(|err| err.to_string())?;
+            for (k, v) in &e.h_by_pool {
+                let p = parse_pool(k)?;
+                in_universe(&p, "h_by_pool")?;
+                spec.h_by_pool.insert(p, *v);
+            }
+            if let Some(m) = e.regime_chain {
+                spec.regime_chain = m;
+            }
+            spec.rho = match &e.rho {
+                None => Rho::default(),
+                Some(toml::Value::Float(x)) => Rho::Value(*x),
+                Some(toml::Value::Integer(x)) => Rho::Value(*x as f64),
+                Some(toml::Value::String(s)) if s == "max" => Rho::Max,
+                Some(toml::Value::Table(t)) => Rho::PerPool(
+                    t.iter()
+                        .map(|(k, v)| {
+                            let x = v
+                                .as_float()
+                                .or_else(|| v.as_integer().map(|i| i as f64))
+                                .ok_or_else(|| format!("rho.{k}: not a number"))?;
+                            Ok((parse_pool(k)?, x))
+                        })
+                        .collect::<Result<_, String>>()?,
+                ),
+                Some(v) => return Err(format!("rho {v}: number, \"max\" or a pool table")),
+            };
+            spec.market_h_per_instance_day = e.market_h_per_instance_day;
+            spec.shock_severity_shared = e.shock_severity_shared;
+            let rc = RegimeCompound::new(spec.clone(), seed).map_err(|err| err.to_string())?;
+            fit_unavail = Some(
+                UnavailFallback::from_fit(fit.params.unavailable.as_ref())
+                    .map_err(|err| err.to_string())?,
+            );
+            let info = json!({
+                "name": "regime_compound_k2", "fit": fp, "fitted_on": fit.fitted_on,
+                "h_estimate_per_instance_day_fit": fit.h_estimate_per_instance_day,
+                "spec": to_json(&spec)?,
+                "market_h_per_instance_day": rc.market_hazard_per_instance_day(),
+            });
+            (Box::new(rc), info)
+        }
+        "event_conditioned" => {
+            let k = pc.k.ok_or("event_conditioned needs process.k")?;
+            let comp: BTreeMap<PoolKey, u32> = if pc.composition.is_empty() {
+                [(first_spot.clone(), k)].into_iter().collect()
+            } else {
+                pc.composition
+                    .iter()
+                    .map(|(p, n)| Ok((parse_pool(p)?, *n)))
+                    .collect::<Result<_, String>>()?
+            };
+            for p in comp.keys() {
+                in_universe(p, "event_conditioned composition")?;
+            }
+            let t0 = pc.t0_s.unwrap_or_else(|| {
+                ec_t0(seed, k, pc.j, cfg.windows.t_warm_s, cfg.windows.t_end_s)
+            });
+            let ec = EventConditioned::new(seed, k, pc.j, t0, &comp).map_err(|err| err.to_string())?;
+            let info = json!({
+                "name": "event_conditioned", "k": k, "j": pc.j, "t0_s": t0,
+                "event_id": spotlab_core::env::ec_event_id(seed, k, pc.j),
+                "composition": comp.iter().map(|(p, n)| (p.to_string(), json!(n))).collect::<serde_json::Map<_, _>>(),
+            });
+            (Box::new(ec), info)
+        }
+        other => return Err(format!("environment process {other:?} not supported")),
+    };
+    let declared: serde_json::Map<String, Value> = universe
+        .iter()
+        .map(|p| {
+            (
+                p.to_string(),
+                json!(env.declared_hazard_per_instance_day(p)),
+            )
+        })
+        .collect();
+    pinfo["declared_hazard_per_instance_day"] = Value::Object(declared);
+
+    let victim: Box<dyn VictimModel> = match e.victim.as_str() {
+        "fraction" => Box::new(FractionVictim),
+        "count" => Box::new(CountVictim),
+        v => return Err(format!("victim model {v:?}: expected \"fraction\" or \"count\"")),
+    };
+    let (availability, ainfo): (Box<dyn Availability>, Value) = match e.availability.as_str() {
+        "always" => {
+            if e.unavailable.is_some() || e.launch.is_some() {
+                return Err("availability \"always\" takes no unavailable / launch keys".into());
+            }
+            (Box::new(AlwaysAvailable), json!({ "name": "always" }))
+        }
+        "windowed" => {
+            let fallback = match &e.unavailable {
+                None => UnavailFallback::None,
+                Some(u) => match (u.from_fit, &u.samples_s) {
+                    (true, None) => fit_unavail.clone().ok_or(
+                        "unavailable.from_fit needs a regime_compound_k2 process (its fit)",
+                    )?,
+                    (false, Some(s)) => UnavailFallback::Empirical(s.clone()),
+                    (false, None) => UnavailFallback::None,
+                    (true, Some(_)) => {
+                        return Err("unavailable: from_fit and samples_s are exclusive".into())
+                    }
+                },
+            };
+            let (spot, on_demand, respect_cap) = match &e.launch {
+                Some(l) => (l.spot, l.on_demand, l.respect_cap),
+                None => Default::default(),
+            };
+            let spec = WindowedSpec {
+                nominal_lead_s,
+                fallback,
+                spot,
+                on_demand,
+                respect_cap: e.launch.is_none() || respect_cap,
+            };
+            let w = Windowed::new(spec.clone(), seed).map_err(|err| err.to_string())?;
+            (Box::new(w), json!({ "name": "windowed", "spec": to_json(&spec)? }))
+        }
+        a => return Err(format!("availability model {a:?}: expected \"windowed\" or \"always\"")),
+    };
+    Ok(EnvParts {
+        env,
+        victim,
+        availability,
+        info: json!({ "process": pinfo, "availability": ainfo }),
+    })
 }
 
 fn check_context(max_context: u64, model: &ModelSpec) -> Result<(), String> {
@@ -416,9 +718,9 @@ pub fn manifest(
     let env_id = id_of(&canonical_json(&toml::Value::Table(env)));
     let components = json!({
         "workload": info.workload,
-        "process": cfg.environment.process.name,
+        "process": info.environment["process"],
         "victim": cfg.environment.victim,
-        "availability": { "name": cfg.environment.availability },
+        "availability": info.environment["availability"],
         "provider": { "file": cfg.provider, "discount": cfg.environment.discount,
                       "notice_override": cfg.environment.notice.as_ref().map(|n| json!({"lead_s": n.lead_s, "p_zero": n.p_zero})) },
         "policy": info.policy,

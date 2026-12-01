@@ -63,18 +63,70 @@
 //! deser_gbps = 40
 //!
 //! [environment]
-//! process = { name = "none" }       # or { name = "scripted", events = [ {…env.pool_events.v2…} ] }
-//! victim = "fraction"
-//! availability = "windowed"
+//! process = { name = "none" }       # failure-free; other processes below
+//! victim = "fraction"               # fraction | count (spotlab_core::env)
+//! availability = "windowed"         # windowed | always
+//! notice = { lead_s = 120, p_zero = 0.0 }   # optional; overrides the provider [notice]
 //! discount = 0.6
 //!
 //! [runs]
 //! artifacts = { requests = "full", sessions = "none", flows = "none" }
 //! ```
+//!
+//! ## `[environment]` processes (spotlab_core::env)
+//!
+//! Every process is instantiated over the run's `pool_universe` and keyed only by the rep seed,
+//! so candidates with the same `[environment]` see identical pool events (CRN, schemas §2.3).
+//! Keys belonging to a process other than the configured one are an error.
+//!
+//! ```toml
+//! # Trace replay (TraceReplay). pool_map keys: a pool as written in the file, or a meta
+//! # pool_map source key; values: simulated pools (must be in the pool universe).
+//! process = { name = "trace", file = "data/env/skypilot_us-west-2c_R1_indep.jsonl",
+//!             pool_map = { "skypilot:p3.2xlarge|us-west-2c" = "p5.48xlarge|us-west-2c|spot" },
+//!             semantics = "R1", binning = "indep",   # optional: checked against the meta
+//!             t_offset_s = 0.0 }                      # optional: replay [t_offset, …) at t − t_offset
+//! # several files (at most one per simulated pool):
+//! # process = { name = "trace", files = [ { file = "…", pool_map = { … } }, … ] }
+//!
+//! # Default model (RegimeCompound, arch §12.3) from an env.fit.v2 file plus overrides.
+//! process = { name = "regime_compound_k2", fit = "data/env/fit_pooled.json" }
+//! h_per_instance_day = 1.0          # every spot pool; default: the fit's h estimate
+//! h_by_pool = { "p5.48xlarge|us-west-2c|spot" = 3.0 }    # optional per-pool overrides
+//! shape = { pi_t = 0.1, kappa = 8.0, tau_t_s = 1100, sev_mean = 0.3,
+//!           sev_c = { mean = 0.3, conc = 4 }, sev_t = { mean = 0.5, conc = 2 } }   # all optional
+//! regime_chain = "independent"      # independent | shared
+//! rho = 0.0                         # number | "max" | { "<pool>" = ρ }
+//! market_h_per_instance_day = 2.0   # optional; default the largest spot-pool h
+//! shock_severity_shared = false
+//! per_type_hazard_ratio = { mode = "equal" }   # only "equal"; resolve ratios into h_by_pool
+//!
+//! # One injected k-victim shock (EventConditioned, arch §6.4); the paired base arm is
+//! # process = "none" with the same seed_base / rep.
+//! process = { name = "event_conditioned", k = 2, j = 0,
+//!             t0_s = 3600.0,        # optional; default ec_t0(rep_seed, k, j, t_warm_s, t_end_s)
+//!             composition = { "p5.48xlarge|us-west-2c|spot" = 2 } }   # default: k in the first role's spot pool
+//!
+//! # Test only: inline env.pool_events.v2 events.
+//! process = { name = "scripted", events = [ { event_id = 5, t_s = 20.0, pool = "…", severity = { kind = "fraction", value = 1.0 } } ] }
+//!
+//! # availability = "windowed" (Windowed): windows start at t_s + the nominal notice lead.
+//! unavailable = { from_fit = true }   # duration for unavailable_s = null: the regime fit's
+//!                                     # params.unavailable, or { samples_s = [...] }; absent = none
+//! launch = { spot = { p_available = 1.0, delay_s = 0.0, retry_s = 60.0 },
+//!            on_demand = { p_available = 1.0, delay_s = 0.0, retry_s = 60.0 },
+//!            respect_cap = true }     # optional; this is the default
+//! ```
+//!
+//! The manifest's `components.process` records the resolved process (files and event counts,
+//! the regime spec, the injected event) and `declared_hazard_per_instance_day` per universe pool
+//! (trace: the meta reference-fleet hazard; regime: the fully-exposed h; null when undeclared).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use spotlab_core::env::{LaunchParams, RegimeChainMode, ShapeOverrides};
 use spotlab_core::{PoolEvent, Role};
 
 pub const RUN_SCHEMA: &str = "run.v2";
@@ -375,11 +427,14 @@ impl Default for Network {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnvironmentConfig {
     #[serde(default)]
     pub process: ProcessConfig,
+    /// `fraction` | `count` (spotlab_core::env victim mappings).
     #[serde(default = "d_victim")]
     pub victim: String,
+    /// `windowed` | `always`.
     #[serde(default = "d_avail")]
     pub availability: String,
     /// Overrides the provider `[notice]` (schemas §5 "Notice override").
@@ -387,10 +442,59 @@ pub struct EnvironmentConfig {
     pub notice: Option<NoticeOverride>,
     #[serde(default = "d_discount")]
     pub discount: f64,
-    /// Everything else of experiment §5 `[environment]` (h, shape, rho, …), recorded in the
-    /// manifest and hashed into `env_id`; consumed by `spotlab_core::env` once merged.
-    #[serde(flatten)]
-    pub other: std::collections::BTreeMap<String, toml::Value>,
+    // ---- regime_compound_k2 only (an error for the other processes)
+    /// Fully-exposed per-instance hazard of every spot pool; default: the fit's estimate.
+    #[serde(default)]
+    pub h_per_instance_day: Option<f64>,
+    /// Per-pool hazard overrides (`"type|zone|spot" = h`), e.g. resolved per-type ratios.
+    #[serde(default)]
+    pub h_by_pool: BTreeMap<String, f64>,
+    /// Shape overrides of the fit (a resolved sweep point): `pi_t`, `kappa`, `tau_t_s`,
+    /// `sev_mean`, `sev_c = { mean, conc }`, `sev_t = { mean, conc }`.
+    #[serde(default)]
+    pub shape: Option<ShapeOverrides>,
+    /// `"independent"` (default) | `"shared"`.
+    #[serde(default)]
+    pub regime_chain: Option<RegimeChainMode>,
+    /// Common-shock coupling ρ: a number (every spot pool), `"max"`, or `{ "<pool>" = ρ }`.
+    #[serde(default)]
+    pub rho: Option<toml::Value>,
+    #[serde(default)]
+    pub market_h_per_instance_day: Option<f64>,
+    #[serde(default)]
+    pub shock_severity_shared: bool,
+    /// Only `{ mode = "equal" }` (the default) is accepted here; other ratios are resolved by
+    /// the planner into `h_by_pool`.
+    #[serde(default)]
+    pub per_type_hazard_ratio: Option<toml::Value>,
+    // ---- availability = "windowed"
+    /// Window duration for events with `unavailable_s = null`: `{ from_fit = true }` (the
+    /// regime process's fit `params.unavailable`), `{ samples_s = [...] }`; absent = none.
+    #[serde(default)]
+    pub unavailable: Option<UnavailableConfig>,
+    /// Launch draws per market and the `cap_to` rule; absent = always launch, respect caps.
+    #[serde(default)]
+    pub launch: Option<LaunchConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct UnavailableConfig {
+    #[serde(default)]
+    pub from_fit: bool,
+    #[serde(default)]
+    pub samples_s: Option<Vec<f64>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchConfig {
+    #[serde(default)]
+    pub spot: LaunchParams,
+    #[serde(default)]
+    pub on_demand: LaunchParams,
+    #[serde(default = "d_true")]
+    pub respect_cap: bool,
 }
 
 fn d_victim() -> String {
@@ -411,7 +515,16 @@ impl Default for EnvironmentConfig {
             availability: d_avail(),
             notice: None,
             discount: d_discount(),
-            other: Default::default(),
+            h_per_instance_day: None,
+            h_by_pool: BTreeMap::new(),
+            shape: None,
+            regime_chain: None,
+            rho: None,
+            market_h_per_instance_day: None,
+            shock_severity_shared: false,
+            per_type_hazard_ratio: None,
+            unavailable: None,
+            launch: None,
         }
     }
 }
@@ -424,18 +537,63 @@ pub struct NoticeOverride {
     pub p_zero: f64,
 }
 
+/// One pool-events file of a `trace` process.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TraceFileConfig {
+    pub file: PathBuf,
+    /// Trace pool (as written in the events, or a meta `pool_map` source key such as
+    /// `"skypilot:p3.2xlarge|us-west-2c"`) → simulated pool.
+    #[serde(default)]
+    pub pool_map: BTreeMap<String, String>,
+}
+
 /// `[environment].process`.
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ProcessConfig {
-    /// `none` (failure-free), `scripted` (inline pool events), or a `spotlab_core::env` process
-    /// name (not yet merged).
+    /// `none` (failure-free), `scripted` (inline pool events, tests), `trace`,
+    /// `regime_compound_k2`, `event_conditioned`.
     #[serde(default = "d_none")]
     pub name: String,
     /// `scripted`: events in `env.pool_events.v2` form.
     #[serde(default)]
     pub events: Vec<PoolEvent>,
-    #[serde(flatten)]
-    pub other: std::collections::BTreeMap<String, toml::Value>,
+    // ---- trace
+    /// Single-file shorthand (the experiment.v2 form): `file` + `pool_map`.
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    #[serde(default)]
+    pub pool_map: BTreeMap<String, String>,
+    /// Several files (at most one per simulated pool).
+    #[serde(default)]
+    pub files: Vec<TraceFileConfig>,
+    /// If given, checked against every file's meta `conversion.semantics` / `.binning`.
+    #[serde(default)]
+    pub semantics: Option<String>,
+    #[serde(default)]
+    pub binning: Option<String>,
+    /// Replay window start in trace time: events with `t_s < t_offset_s` are dropped and the
+    /// rest replayed at `t_s − t_offset_s` (default 0).
+    #[serde(default)]
+    pub t_offset_s: f64,
+    // ---- regime_compound_k2
+    /// `env.fit.v2` file.
+    #[serde(default)]
+    pub fit: Option<PathBuf>,
+    // ---- event_conditioned
+    /// Victims of the injected shock.
+    #[serde(default)]
+    pub k: Option<u32>,
+    /// t₀ draw index (keys the event id, and t₀ when `t0_s` is absent).
+    #[serde(default)]
+    pub j: u32,
+    /// Explicit t₀; absent = `ec_t0(rep_seed, k, j, t_warm_s, t_end_s)`.
+    #[serde(default)]
+    pub t0_s: Option<f64>,
+    /// Victims per pool (summing to k); absent = all k in the spot pool of the first role.
+    #[serde(default)]
+    pub composition: BTreeMap<String, u32>,
 }
 
 fn d_none() -> String {
