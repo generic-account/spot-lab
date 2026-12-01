@@ -1,0 +1,245 @@
+//! `env.fit.v2` (schemas §2.2) and the shape of the default model `regime_compound_k2`
+//! (arch §12.3; Python reference `tools/env/model.py`).
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
+
+/// Seconds per day (hazards are per instance-day, §0.1).
+pub const DAY_S: f64 = 86_400.0;
+
+/// Lower bound on a regime's mean severity (`SEV_MEAN_MIN` of `tools/env/fit_regime.py`).
+/// Below ~1/N events act as independent per-instance losses; the bound keeps λ = h / m finite.
+pub const SEV_MEAN_FLOOR: f64 = 0.01;
+
+/// Severity f ~ Beta(mean · conc, (1 − mean) · conc).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SeverityDist {
+    pub mean: f64,
+    pub conc: f64,
+}
+
+impl SeverityDist {
+    pub fn a(&self) -> f64 {
+        self.mean * self.conc
+    }
+
+    pub fn b(&self) -> f64 {
+        (1.0 - self.mean) * self.conc
+    }
+
+    /// E[(1 − f)^k].
+    pub fn psi(&self, k: u32) -> f64 {
+        let (a, b) = (self.a(), self.b());
+        (0..k).fold(1.0, |p, i| p * (b + f64::from(i)) / (a + b + f64::from(i)))
+    }
+
+    fn validate(&self, field: &str) -> Result<(), CoreError> {
+        if !(self.mean >= SEV_MEAN_FLOOR && self.mean <= 1.0) {
+            return Err(CoreError::invalid(
+                format!("{field}.mean"),
+                format!("{} outside [{SEV_MEAN_FLOOR}, 1]", self.mean),
+            ));
+        }
+        if !(self.conc > 0.0 && self.conc.is_finite()) {
+            return Err(CoreError::invalid(
+                format!("{field}.conc"),
+                format!("{} must be finite and > 0", self.conc),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SeverityByRegime {
+    #[serde(rename = "C")]
+    pub c: SeverityDist,
+    #[serde(rename = "T")]
+    pub t: SeverityDist,
+}
+
+/// Unavailability part of the fitted params.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UnavailableParams {
+    /// `"none"` or `"empirical"`.
+    pub dist: String,
+    #[serde(default)]
+    pub samples_s: Vec<f64>,
+}
+
+/// Shape parameters of `regime_compound_k2` (`params` of an `env.fit.v2` file).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Shape {
+    #[serde(rename = "pi_T")]
+    pub pi_t: f64,
+    pub kappa: f64,
+    #[serde(rename = "tau_T_s")]
+    pub tau_t_s: f64,
+    pub severity: SeverityByRegime,
+    #[serde(default)]
+    pub unavailable: Option<UnavailableParams>,
+}
+
+/// Experiment overrides of fitted shape parameters (swept axes). `None` keeps the fit value.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ShapeOverrides {
+    pub pi_t: Option<f64>,
+    pub kappa: Option<f64>,
+    pub tau_t_s: Option<f64>,
+    pub sev_c: Option<SeverityDist>,
+    pub sev_t: Option<SeverityDist>,
+    /// Sets both regimes' severity mean (concentrations kept).
+    pub sev_mean: Option<f64>,
+}
+
+impl Shape {
+    pub fn severity(&self, regime: usize) -> &SeverityDist {
+        if regime == 0 {
+            &self.severity.c
+        } else {
+            &self.severity.t
+        }
+    }
+
+    pub fn pi(&self) -> [f64; 2] {
+        [1.0 - self.pi_t, self.pi_t]
+    }
+
+    /// (q_CT, q_TC) regime switching rates per second (`Model.switch_rates_per_s`).
+    pub fn switch_rates_per_s(&self) -> [f64; 2] {
+        let [pc, pt] = self.pi();
+        let q_tc = 1.0 / self.tau_t_s;
+        let q_ct = if pc > 0.0 {
+            q_tc * pt / pc
+        } else {
+            f64::INFINITY
+        };
+        [q_ct, q_tc]
+    }
+
+    /// (λ_C, λ_T) in pool events per second, matched so that Σ π_r λ_r m_r = h (per day).
+    pub fn lambdas_per_s(&self, h_per_day: f64) -> [f64; 2] {
+        let [pc, pt] = self.pi();
+        let denom = pc * self.severity.c.mean + pt * self.kappa * self.severity.t.mean;
+        let lam_c_day = if h_per_day == 0.0 {
+            0.0
+        } else {
+            h_per_day / denom
+        };
+        [lam_c_day / DAY_S, self.kappa * lam_c_day / DAY_S]
+    }
+
+    /// Fully-exposed per-instance hazard per day of a process with rates `lam` (per s).
+    pub fn hazard_per_day(&self, lam: [f64; 2]) -> f64 {
+        let pi = self.pi();
+        (0..2)
+            .map(|r| pi[r] * lam[r] * self.severity(r).mean)
+            .sum::<f64>()
+            * DAY_S
+    }
+
+    pub fn apply(&mut self, o: &ShapeOverrides) {
+        if let Some(v) = o.pi_t {
+            self.pi_t = v;
+        }
+        if let Some(v) = o.kappa {
+            self.kappa = v;
+        }
+        if let Some(v) = o.tau_t_s {
+            self.tau_t_s = v;
+        }
+        if let Some(m) = o.sev_mean {
+            self.severity.c.mean = m;
+            self.severity.t.mean = m;
+        }
+        if let Some(s) = o.sev_c {
+            self.severity.c = s;
+        }
+        if let Some(s) = o.sev_t {
+            self.severity.t = s;
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if !(0.0..=1.0).contains(&self.pi_t) {
+            return Err(CoreError::invalid(
+                "pi_T",
+                format!("{} outside [0, 1]", self.pi_t),
+            ));
+        }
+        if !(self.kappa > 0.0 && self.kappa.is_finite()) {
+            return Err(CoreError::invalid(
+                "kappa",
+                format!("{} must be > 0", self.kappa),
+            ));
+        }
+        if !(self.tau_t_s > 0.0 && self.tau_t_s.is_finite()) {
+            return Err(CoreError::invalid(
+                "tau_T_s",
+                format!("{} must be > 0", self.tau_t_s),
+            ));
+        }
+        self.severity.c.validate("severity.C")?;
+        self.severity.t.validate("severity.T")
+    }
+}
+
+/// An `env.fit.v2` file (schemas §2.2). Unknown fields are ignored.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FitV2 {
+    pub schema: String,
+    pub model: String,
+    #[serde(default)]
+    pub fitted_on: Vec<String>,
+    pub params: Shape,
+    #[serde(default)]
+    pub m0_mode: Option<String>,
+    pub h_estimate_per_instance_day: f64,
+    #[serde(default)]
+    pub h_by_source: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+pub const FIT_SCHEMA: &str = "env.fit.v2";
+pub const MODEL_REGIME_COMPOUND_K2: &str = "regime_compound_k2";
+
+impl FitV2 {
+    pub fn from_json_str(s: &str) -> Result<Self, CoreError> {
+        let v: serde_json::Value = serde_json::from_str(s)
+            .map_err(|e| CoreError::parse("env.fit.v2 JSON", "", e.to_string()))?;
+        let schema = v
+            .get("schema")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_owned();
+        if schema != FIT_SCHEMA {
+            return Err(CoreError::Schema {
+                expected: FIT_SCHEMA,
+                found: schema,
+            });
+        }
+        let fit: FitV2 = serde_json::from_value(v)
+            .map_err(|e| CoreError::parse("env.fit.v2 JSON", "", e.to_string()))?;
+        if fit.model != MODEL_REGIME_COMPOUND_K2 {
+            return Err(CoreError::UnknownImpl {
+                component: "env.fit.model",
+                name: fit.model,
+            });
+        }
+        fit.params.validate()?;
+        Ok(fit)
+    }
+
+    pub fn load(path: &Path) -> Result<Self, CoreError> {
+        let s = std::fs::read_to_string(path).map_err(|source| CoreError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        Self::from_json_str(&s)
+    }
+}

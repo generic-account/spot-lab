@@ -1,0 +1,51 @@
+{
+  "schema": "env.pool_events.v2",
+  "time_shift_s": 120.0,
+  "conversion": {
+    "semantics": "R2",
+    "binning": "cluster",
+    "m_target": 4
+  },
+  "pool_map": {
+    "skypilot:p3.2xlarge|us-east-2a": "p3.2xlarge|us-east-2a|spot"
+  },
+  "capacity_scale": null,
+  "duration_s": 1539000.0,
+  "clamped": 0,
+  "n_events": 60,
+  "jitter_seed": 0,
+  "jitter_key": "[\"trace_jitter\", <source_pool>, U(tick), U(j)]",
+  "unavailability": "none",
+  "unavailable_s_measured_from": null,
+  "trace_stats": {
+    "ticks": 5131,
+    "gap_s": 300.0,
+    "total_drop_nodes": 75,
+    "drop_bins": 60,
+    "live_node_days": 52.079861111111114,
+    "frac_ticks_at_zero": 0.2508282985772754,
+    "net_loss_rate_per_live_node_day": 1.4400960064004267
+  },
+  "source": {
+    "dataset": "skypilot-org/spot-traces preemption/4-node/aws-08-03-2023",
+    "file": "us-east-2a_v100_1.json",
+    "sha256": "ce9eb00a1c6f49a77c5258e12363a5acc10a2180a793e99c10457fe47d0d7f47"
+  },
+  "realized_hazard_per_instance_day": 1.03859649122807,
+  "reference_fleet": {
+    "n": 4,
+    "assumption": "always-full fleet, instant replacement, all slots exposed at every event; fraction hits use the schema victim key with key_ns 'active:aggregated' and slots 0..n-1",
+    "by_fleet_size": {
+      "4": {
+        "hazard_per_instance_day": 1.03859649122807,
+        "B_120s": 0.6621621621621622,
+        "fano_1h": 2.780757604990675
+      },
+      "16": {
+        "hazard_per_instance_day": 1.0456140350877192,
+        "B_120s": 0.9932885906040269,
+        "fano_1h": 8.948696778371378
+      }
+    }
+  }
+}
