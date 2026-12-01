@@ -2056,6 +2056,7 @@ dependencies = [
  "serde_json",
  "spotlab-core",
  "toml",
+ "zstd",
 ]
 
 [[package]]

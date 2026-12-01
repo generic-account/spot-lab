@@ -1,0 +1,297 @@
+//! The driver's [`Ctx`] (schemas §7): reads reflect state at callback entry; actions are queued
+//! and applied in issue order after the callback returns. Launch ids and slots are allocated
+//! immediately (so a second launch in the same callback gets the next slot), but the instance
+//! only exists once the actions are applied.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::json;
+use spotlab_core::{
+    Ctx, Endpoint, InstanceId, InstanceView, KeyNs, LaunchDecision, LaunchKey, LaunchOutcome,
+    LaunchRequest, Market, PoolKey, RequestId, RequestProgress, Role, Time,
+};
+
+use super::buffer::Status;
+use super::Driver;
+
+/// A launch approved by the availability model.
+#[derive(Clone, Debug)]
+pub struct LaunchAction {
+    pub id: InstanceId,
+    pub pool: PoolKey,
+    pub key_ns: KeyNs,
+    pub slot: u32,
+    pub role: Role,
+    pub market: Market,
+    pub standby: bool,
+    pub weights_resident: bool,
+    /// `None` = now; `Some(t)` = scheduled.
+    pub at: Option<Time>,
+}
+
+/// A deferred policy action.
+#[derive(Clone, Debug)]
+pub enum Action {
+    Drain(InstanceId),
+    KillWorkers(InstanceId),
+    Terminate(InstanceId),
+    Launch(LaunchAction),
+    Promote(InstanceId),
+    /// Buffer indices.
+    Resubmit(Vec<usize>, Time),
+    Drop(Vec<usize>),
+    Timer(Time, u64),
+}
+
+/// The context handed to a policy callback.
+pub struct DriverCtx<'a> {
+    d: &'a mut Driver,
+    actions: Vec<Action>,
+    errors: Vec<String>,
+    /// Failed requests already resubmitted or dropped in this callback.
+    claimed: BTreeSet<usize>,
+    /// Per-worker `(queued, running, kv_used_frac)` at callback entry.
+    load: BTreeMap<u32, (u32, u32, f64)>,
+    subject: Option<InstanceId>,
+}
+
+impl<'a> DriverCtx<'a> {
+    pub fn new(d: &'a mut Driver, subject: Option<InstanceId>) -> Self {
+        let mut load = BTreeMap::new();
+        for pool in d.engine.hbm_pool_stats() {
+            for w in pool.workers {
+                let frac = w.active_or_reserved_bytes as f64 / w.capacity_bytes.max(1) as f64;
+                load.insert(w.worker, (w.waiting as u32, w.running as u32, frac));
+            }
+        }
+        DriverCtx {
+            d,
+            actions: Vec::new(),
+            errors: Vec::new(),
+            claimed: BTreeSet::new(),
+            load,
+            subject,
+        }
+    }
+
+    /// The queued actions and any contract violations.
+    pub fn finish(self) -> (Vec<Action>, Vec<String>) {
+        (self.actions, self.errors)
+    }
+
+    fn view(&self, id: InstanceId) -> Option<InstanceView> {
+        let i = self.d.insts.get(&id)?;
+        let (mut q, mut r, mut kv, mut n) = (0, 0, 0.0, 0);
+        for w in &i.workers {
+            if let Some(&(wq, wr, wk)) = self.load.get(&w.0) {
+                q += wq;
+                r += wr;
+                kv += wk;
+                n += 1;
+            }
+        }
+        Some(InstanceView {
+            id,
+            slot: i.slot_view(self.d.now),
+            market: i.phys.market,
+            state: i.state,
+            notice_deadline: i.noticed.map(|n| n.1),
+            standby: i.standby,
+            weights_resident: i.phys.weights_resident,
+            queued: q,
+            running: r,
+            kv_used_frac: if n > 0 { kv / n as f64 } else { 0.0 },
+        })
+    }
+
+    fn held_failed(&mut self, reqs: &[RequestId], what: &str) -> Option<Vec<usize>> {
+        let mut out = Vec::with_capacity(reqs.len());
+        for r in reqs {
+            match self.d.buf.index.get(r) {
+                Some(&i)
+                    if self.d.buf.reqs[i].status == Status::HeldFailed
+                        && self.claimed.insert(i) =>
+                {
+                    out.push(i)
+                }
+                _ => {
+                    self.errors
+                        .push(format!("{what}({r}): not held failed in the buffer"));
+                    return None;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    fn check_instance(&mut self, id: InstanceId, what: &str) -> bool {
+        if self.d.insts.get(&id).is_some_and(|i| i.alive()) {
+            true
+        } else {
+            self.errors.push(format!("{what}({id}): no live instance"));
+            false
+        }
+    }
+}
+
+impl Ctx for DriverCtx<'_> {
+    fn now(&self) -> Time {
+        self.d.now
+    }
+
+    /// Live (not ended) instances, sorted by id.
+    fn instances(&self) -> Vec<InstanceView> {
+        self.d
+            .insts
+            .values()
+            .filter(|i| i.alive())
+            .filter_map(|i| self.view(i.id()))
+            .collect()
+    }
+
+    /// Any known instance, ended ones included (state `Ended`); `None` for ids launched in this
+    /// callback.
+    fn instance(&self, id: InstanceId) -> Option<InstanceView> {
+        self.view(id)
+    }
+
+    fn request_progress(&self, r: &RequestId) -> Option<RequestProgress> {
+        let q = self.d.buf.get(r)?;
+        Some(RequestProgress {
+            id: q.id.clone(),
+            unit: q.unit.clone(),
+            release_t: q.release_t,
+            input_tokens: q.input_tokens,
+            committed_output_tokens: q.delivered,
+            first_token_t: q.first_token_t,
+            attempts: q.attempts,
+            instance: if q.status == Status::InEngine {
+                q.instance
+            } else {
+                None
+            },
+            buffered_failed: q.status == Status::HeldFailed,
+        })
+    }
+
+    /// INTEGRATION TODO (IL patch 4): flow estimates need driver flows.
+    fn flow_estimate_s(&self, _bytes: u64, _src: &Endpoint, _dst: &Endpoint) -> Option<f64> {
+        None
+    }
+
+    fn drain(&mut self, inst: InstanceId) {
+        if self.check_instance(inst, "drain") {
+            self.actions.push(Action::Drain(inst));
+        }
+    }
+
+    fn kill_workers(&mut self, inst: InstanceId) {
+        if self.check_instance(inst, "kill_workers") {
+            self.actions.push(Action::KillWorkers(inst));
+        }
+    }
+
+    fn terminate(&mut self, inst: InstanceId) {
+        if self.check_instance(inst, "terminate") {
+            self.actions.push(Action::Terminate(inst));
+        }
+    }
+
+    fn launch(&mut self, r: LaunchRequest) -> LaunchOutcome {
+        let now = self.d.now;
+        let Some(spec) = self.d.p.roles.iter().find(|s| s.role == r.role).cloned() else {
+            self.errors
+                .push(format!("launch: role {} not in this candidate", r.role));
+            return LaunchOutcome::Unavailable { until: f64::INFINITY };
+        };
+        if spec.instance_type != r.instance_type {
+            self.errors.push(format!(
+                "launch: role {} runs {}, not {} (CORE: one type per role)",
+                r.role, spec.instance_type, r.instance_type
+            ));
+            return LaunchOutcome::Unavailable { until: f64::INFINITY };
+        }
+        let pool = match PoolKey::new(&r.instance_type, self.d.p.zone.clone(), r.market) {
+            Ok(p) => p,
+            Err(e) => {
+                self.errors.push(format!("launch: {e}"));
+                return LaunchOutcome::Unavailable { until: f64::INFINITY };
+            }
+        };
+        let key_ns = if r.standby {
+            KeyNs::Standby(r.role)
+        } else {
+            KeyNs::Active(r.role)
+        };
+        let slot = self.d.slots.lowest_free(&pool, key_ns);
+        let attempt = self.d.slots.next_attempt(&pool, key_ns, slot);
+        let key = LaunchKey {
+            seed: self.d.p.rep_seed,
+            pool: pool.clone(),
+            key_ns,
+            slot,
+            attempt,
+        };
+        let live = self.d.slots.live_in_pool(&pool);
+        let decision = self.d.avail.can_launch(now, &key, live);
+        let at = match decision {
+            LaunchDecision::Now => None,
+            LaunchDecision::At(t) => Some(spotlab_core::max_time(t, now)),
+            LaunchDecision::Unavailable { until } => {
+                let cause = self.subject;
+                self.d.event(
+                    "launch_unavailable",
+                    None,
+                    None,
+                    json!({ "pool": pool.to_string(), "slot": slot, "attempt": attempt,
+                            "until_s": until, "cause_instance": cause.map(|c| c.0) }),
+                );
+                return LaunchOutcome::Unavailable { until };
+            }
+        };
+        self.d.slots.take(&pool, key_ns, slot);
+        let id = self.d.alloc_id();
+        self.actions.push(Action::Launch(LaunchAction {
+            id,
+            pool,
+            key_ns,
+            slot,
+            role: r.role,
+            market: r.market,
+            standby: r.standby,
+            weights_resident: r.weights_resident,
+            at,
+        }));
+        match at {
+            None => LaunchOutcome::Launched(id),
+            Some(t) => LaunchOutcome::Scheduled { id, at: t },
+        }
+    }
+
+    fn promote_standby(&mut self, inst: InstanceId) {
+        if self.check_instance(inst, "promote_standby") {
+            self.actions.push(Action::Promote(inst));
+        }
+    }
+
+    fn resubmit(&mut self, reqs: &[RequestId], at: Time) {
+        if let Some(idx) = self.held_failed(reqs, "resubmit") {
+            self.actions.push(Action::Resubmit(idx, at));
+        }
+    }
+
+    fn drop_requests(&mut self, reqs: &[RequestId]) {
+        if let Some(idx) = self.held_failed(reqs, "drop_requests") {
+            self.actions.push(Action::Drop(idx));
+        }
+    }
+
+    fn set_timer(&mut self, t: Time, tag: u64) {
+        if t < self.d.now {
+            self.errors
+                .push(format!("set_timer({t}) before now {}", self.d.now));
+            return;
+        }
+        self.actions.push(Action::Timer(t, tag));
+    }
+}
