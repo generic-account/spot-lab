@@ -1,0 +1,48 @@
+# Qwen/Qwen3.5-27B (BF16) served at 1,010,000 tokens with YaRN — the
+# vendor-documented extension ("natively 262,144, extensible up to
+# 1,010,000 tokens"; rope_parameters rope_type "yarn", factor 4.0,
+# original_max_position_embeddings 262144, via --hf-overrides and
+# --max-model-len 1010000). Static YaRN changes no tensor shapes, so the
+# architecture (and AISim's compiled spec) is that of the 262k model; only
+# max_seq_len differs. Quality beyond 262k is the vendor's claim, not
+# measured here.
+#
+# DENSE hybrid (GatedDeltaNet linear + GQA full attention, model_type
+# qwen3_5), from the HF config.json bundled with AISim (text_config):
+#   64 layers, full_attention_interval 4 -> 16 full-attn + 48 linear;
+#   hidden 5120; full attn: 24 q / 4 kv heads, head_dim 256; linear:
+#   16 key / 48 value heads x 128, conv 4; dense MLP inter 17408 every
+#   layer; vocab 248320 (untied); 1 MTP layer (not modelled).
+# Param split (as catalog/models/qwen3.5-27b-fp8.toml, here at bf16):
+#   active = 25_095_045_120; resident = 26_366_443_520 (untied embeddings)
+#   -> 52.7 GB of weights (AISim: 50.1 GiB/rank at TP1).
+#
+# KV: per full layer 2 (K,V) x 4 kv heads x 256 x 2 B = 4,096 B/token;
+#   x 16 full layers = 65,536 B/token (64 KiB), the
+#   same figure AISim reports at TP1 -> 64 GiB for a 1M-token request.
+# GDN state per layer per sequence (bf16 temporal + 4 conv taps, the
+# catalog convention): 48*128*128*2 + (16*128*2 + 48*128)*4*2 = 1,654,784 B
+#   -> 79.4 MB per request over 48 layers.
+
+name = "Qwen3.5-27B-1M"
+hidden_dim = 5120
+max_seq_len = 1010000
+attention_precision = "bf16"
+
+[[weights]]
+precision = "bf16"
+active_params = 25095045120
+resident_params = 26366443520
+
+[[layers]]
+kind = "attention"
+count = 16
+heads = 24
+head_dim = 256
+kv_heads = 4
+kv_precision = "bf16"
+
+[[layers]]
+kind = "linear"
+count = 48
+state_bytes = 1654784

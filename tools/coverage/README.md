@@ -11,6 +11,15 @@ price with AISim, and that produce the early AISim reference runs.
 | `coverage_notes.md` | Hand-written recommendations, validation summary, reference-run summary, discrepancies. |
 | `reference_runs.py` | `aisim predict --stack engine --capture-per-request` runs on Mooncake and an AgentX subset. |
 | `validation_points.json` | Curated published measurements (copied to `data/coverage/`). |
+| `long_context.py` | ≥512k-context candidates (DeepSeek-V4-Flash-FP8, GLM-5.3-Flash, Qwen3.5-27B @1M YaRN; screened: Llama-4-Scout, MiniMax-M3, Kimi-K3): AISim KV curve at 256k/512k/1M, chunked-prefill / decode probes to 1M checked against the family's measured table grid, IL TOML KV comparison. Writes `data/coverage/parts-long/*.jsonl` and `data/coverage/long_context.json`. |
+| `long_context_report.py` | Renders `long_context.json` as the markdown tables appended to `coverage.md`. |
+
+Long-context run (pin-mode env as below, ~4 min, <700 MB RSS):
+
+```bash
+.venvs/aisim/bin/python tools/coverage/long_context.py --out data/coverage
+python3 tools/coverage/long_context_report.py data/coverage/long_context.json
+```
 
 Outputs (gitignored, main checkout): `data/coverage/{coverage.json,coverage.md,validation_points.json,parts-*/}`
 and `data/reference/aisim/<tuple>/<workload>/`.
