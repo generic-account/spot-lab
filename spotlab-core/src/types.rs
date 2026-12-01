@@ -1,0 +1,719 @@
+//! Plain-data core types of schemas §7 that do not depend on IL.
+//!
+//! All derive `Clone`, `Debug`, `Serialize`, `Deserialize`. `PoolKey`, `Role`, `KeyNs` and
+//! `Market` (de)serialize through their canonical `Display`/`FromStr` forms (§0.4).
+
+use std::cmp::Ordering;
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
+
+// ---------------------------------------------------------------------------------------------
+// time
+// ---------------------------------------------------------------------------------------------
+
+/// Simulated time in seconds (§0.1).
+pub type Time = f64;
+
+/// Total order on times (`f64::total_cmp`, §0.1).
+#[inline]
+pub fn cmp_time(a: Time, b: Time) -> Ordering {
+    a.total_cmp(&b)
+}
+
+/// Maximum of two times under [`cmp_time`].
+#[inline]
+pub fn max_time(a: Time, b: Time) -> Time {
+    if cmp_time(a, b) == Ordering::Less {
+        b
+    } else {
+        a
+    }
+}
+
+/// Minimum of two times under [`cmp_time`].
+#[inline]
+pub fn min_time(a: Time, b: Time) -> Time {
+    if cmp_time(b, a) == Ordering::Less {
+        b
+    } else {
+        a
+    }
+}
+
+/// Sorts a slice of times in place under [`cmp_time`].
+pub fn sort_times(ts: &mut [Time]) {
+    ts.sort_by(|a, b| cmp_time(*a, *b));
+}
+
+// ---------------------------------------------------------------------------------------------
+// ids
+// ---------------------------------------------------------------------------------------------
+
+/// Physical instance id (allocated by the driver, increasing in launch order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct InstanceId(pub u64);
+
+/// Pool-event id. Generated ids exceed 2⁵³; always parsed as `u64` (§0.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EventId(pub u64);
+
+/// Runtime request id `"<copy_or_draw_index>/<file request id>"` (§0.4).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RequestId(pub String);
+
+/// Runtime unit id (session or open-loop request), `"<copy_or_draw_index>/<file id>"` (§0.4).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct UnitId(pub String);
+
+impl RequestId {
+    /// Builds `"<index>/<file_id>"`.
+    pub fn new(copy_or_draw_index: u64, file_id: &str) -> Self {
+        RequestId(format!("{copy_or_draw_index}/{file_id}"))
+    }
+}
+
+impl UnitId {
+    /// Builds `"<index>/<file_id>"`.
+    pub fn new(copy_or_draw_index: u64, file_id: &str) -> Self {
+        UnitId(format!("{copy_or_draw_index}/{file_id}"))
+    }
+}
+
+impl fmt::Display for InstanceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+impl fmt::Display for EventId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+impl fmt::Display for RequestId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl fmt::Display for UnitId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// canonical-string enums and keys
+// ---------------------------------------------------------------------------------------------
+
+/// Implements `Serialize`/`Deserialize` through `Display`/`FromStr`.
+macro_rules! serde_via_str {
+    ($t:ty) => {
+        impl Serialize for $t {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.collect_str(self)
+            }
+        }
+        impl<'de> Deserialize<'de> for $t {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let s = std::borrow::Cow::<'de, str>::deserialize(d)?;
+                s.parse().map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
+/// Capacity market of a pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Market {
+    Spot,
+    OnDemand,
+}
+
+impl Market {
+    /// Canonical form: `spot` / `on_demand`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Market::Spot => "spot",
+            Market::OnDemand => "on_demand",
+        }
+    }
+}
+
+impl fmt::Display for Market {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Market {
+    type Err = CoreError;
+    fn from_str(s: &str) -> Result<Self, CoreError> {
+        match s {
+            "spot" => Ok(Market::Spot),
+            "on_demand" => Ok(Market::OnDemand),
+            _ => Err(CoreError::parse(
+                "Market",
+                s,
+                "expected \"spot\" or \"on_demand\"",
+            )),
+        }
+    }
+}
+serde_via_str!(Market);
+
+/// Serving role of an IL pool / instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Role {
+    Aggregated,
+    Prefill,
+    Decode,
+}
+
+impl Role {
+    /// Canonical form: `aggregated` / `prefill` / `decode`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Aggregated => "aggregated",
+            Role::Prefill => "prefill",
+            Role::Decode => "decode",
+        }
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Role {
+    type Err = CoreError;
+    fn from_str(s: &str) -> Result<Self, CoreError> {
+        match s {
+            "aggregated" => Ok(Role::Aggregated),
+            "prefill" => Ok(Role::Prefill),
+            "decode" => Ok(Role::Decode),
+            _ => Err(CoreError::parse(
+                "Role",
+                s,
+                "expected aggregated|prefill|decode",
+            )),
+        }
+    }
+}
+serde_via_str!(Role);
+
+/// CRN key namespace of a slot: active or standby, per role (§5.2). Standby keeps its key
+/// after promotion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KeyNs {
+    Active(Role),
+    Standby(Role),
+}
+
+impl KeyNs {
+    pub fn role(self) -> Role {
+        match self {
+            KeyNs::Active(r) | KeyNs::Standby(r) => r,
+        }
+    }
+
+    pub fn is_standby(self) -> bool {
+        matches!(self, KeyNs::Standby(_))
+    }
+}
+
+impl fmt::Display for KeyNs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            KeyNs::Active(r) => write!(f, "active:{r}"),
+            KeyNs::Standby(r) => write!(f, "standby:{r}"),
+        }
+    }
+}
+
+impl FromStr for KeyNs {
+    type Err = CoreError;
+    fn from_str(s: &str) -> Result<Self, CoreError> {
+        let (ns, role) = s.split_once(':').ok_or_else(|| {
+            CoreError::parse("KeyNs", s, "expected active:<role> or standby:<role>")
+        })?;
+        let role: Role = role
+            .parse()
+            .map_err(|_| CoreError::parse("KeyNs", s, "bad role"))?;
+        match ns {
+            "active" => Ok(KeyNs::Active(role)),
+            "standby" => Ok(KeyNs::Standby(role)),
+            _ => Err(CoreError::parse(
+                "KeyNs",
+                s,
+                "expected active:<role> or standby:<role>",
+            )),
+        }
+    }
+}
+serde_via_str!(KeyNs);
+
+/// Capacity pool: instance type × zone **name** × market. Canonical form
+/// `"<instance_type>|<zone>|spot"` or `"…|on_demand"`.
+///
+/// Ordering (`Ord`) is the byte-wise order of the canonical string, so sorted pool lists agree
+/// with Python's `sorted()` of the canonical strings. Neither `instance_type` nor `zone` may
+/// contain `|` or be empty (use [`PoolKey::new`] or `FromStr` to validate).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PoolKey {
+    pub instance_type: String,
+    pub zone: String,
+    pub market: Market,
+}
+
+impl PoolKey {
+    /// Validated constructor.
+    pub fn new(
+        instance_type: impl Into<String>,
+        zone: impl Into<String>,
+        market: Market,
+    ) -> Result<Self, CoreError> {
+        let k = PoolKey {
+            instance_type: instance_type.into(),
+            zone: zone.into(),
+            market,
+        };
+        for (what, v) in [("instance_type", &k.instance_type), ("zone", &k.zone)] {
+            if v.is_empty() || v.contains('|') {
+                return Err(CoreError::parse(
+                    "PoolKey",
+                    &k.to_string(),
+                    format!("{what} must be non-empty without '|'"),
+                ));
+            }
+        }
+        Ok(k)
+    }
+
+    fn canonical_bytes(&self) -> impl Iterator<Item = u8> + '_ {
+        self.instance_type
+            .bytes()
+            .chain(std::iter::once(b'|'))
+            .chain(self.zone.bytes())
+            .chain(std::iter::once(b'|'))
+            .chain(self.market.as_str().bytes())
+    }
+}
+
+impl Ord for PoolKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.canonical_bytes().cmp(other.canonical_bytes())
+    }
+}
+
+impl PartialOrd for PoolKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for PoolKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}|{}|{}", self.instance_type, self.zone, self.market)
+    }
+}
+
+impl FromStr for PoolKey {
+    type Err = CoreError;
+    fn from_str(s: &str) -> Result<Self, CoreError> {
+        let mut it = s.split('|');
+        let (Some(ty), Some(zone), Some(market), None) =
+            (it.next(), it.next(), it.next(), it.next())
+        else {
+            return Err(CoreError::parse(
+                "PoolKey",
+                s,
+                "expected <instance_type>|<zone>|<market>",
+            ));
+        };
+        let market: Market = market
+            .parse()
+            .map_err(|_| CoreError::parse("PoolKey", s, "bad market"))?;
+        PoolKey::new(ty, zone, market)
+    }
+}
+serde_via_str!(PoolKey);
+
+// ---------------------------------------------------------------------------------------------
+// environment
+// ---------------------------------------------------------------------------------------------
+
+/// Pool-event severity (§2.1). Serialized as `{"kind": "fraction", "value": 0.25}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum Severity {
+    /// Each exposed instance is hit iff U < value.
+    Fraction(f64),
+    /// `value` instances are hit, lowest U first.
+    Count(u32),
+    /// n_hit = max(0, |exposed| − value), lowest U first; exposed excludes noticed instances.
+    CapTo(u32),
+}
+
+/// One pool event (file format `env.pool_events.v2`, §2.1). `t` is the reclaim (notice) epoch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PoolEvent {
+    #[serde(rename = "event_id")]
+    pub id: EventId,
+    #[serde(rename = "t_s")]
+    pub t: Time,
+    pub pool: PoolKey,
+    pub severity: Severity,
+    /// Unavailability duration measured from the kill time (`t + lead`).
+    #[serde(default)]
+    pub unavailable_s: Option<f64>,
+    /// Groups the events of one common shock across pools.
+    #[serde(default)]
+    pub shock_id: Option<u64>,
+}
+
+/// An exposed instance as seen by the victim mapping (§5.2).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InstanceSlot {
+    pub instance: InstanceId,
+    pub pool: PoolKey,
+    pub key_ns: KeyNs,
+    pub slot: u32,
+    /// Age since `running` (billing start).
+    pub age_s: f64,
+}
+
+/// Keys availability draws for CRN: `["launch", pool, key_ns, U(slot), U(attempt)]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchKey {
+    pub seed: u64,
+    pub pool: PoolKey,
+    pub key_ns: KeyNs,
+    pub slot: u32,
+    pub attempt: u32,
+}
+
+/// Availability-model answer to a launch attempt.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchDecision {
+    /// Launch now.
+    Now,
+    /// Launch scheduled at `t`.
+    At(Time),
+    /// Refused; the policy may retry or fall back after `until`.
+    Unavailable { until: Time },
+}
+
+// ---------------------------------------------------------------------------------------------
+// provider / lifecycle / billing
+// ---------------------------------------------------------------------------------------------
+
+/// Action at the notice deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeadlineAction {
+    /// CORE.
+    Terminate,
+    /// T2; rejected in CORE.
+    Stop,
+}
+
+/// Interruption notice drawn by the notice model (§5.3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Notice {
+    pub lead_s: f64,
+    pub action: DeadlineAction,
+    /// [T2] earlier rebalance-style signal lead; `None` in CORE.
+    pub early_signal_s: Option<f64>,
+}
+
+/// Who initiated the end of an instance: `Provider` iff the kill originates from the eviction
+/// process (§5.3); everything else is `User`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Initiator {
+    Provider,
+    User,
+}
+
+/// Physical-instance lifecycle state (arch §8.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleState {
+    Pending,
+    Booting,
+    LoadingWeights,
+    Initializing,
+    Standby,
+    Serving,
+    WorkersKilled,
+    Stopped,
+    Ended,
+}
+
+/// Per-instance timeline; billing is a pure function of it (§7, arch §6.2).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Timeline {
+    /// `(t, state)` transitions in non-decreasing time order. Before the first transition the
+    /// instance is `Pending`.
+    pub transitions: Vec<(Time, LifecycleState)>,
+    /// Billing start. Warm-start fleet: `-(refund_horizon_s + 1)`.
+    pub running_at: Option<Time>,
+    /// `(notice time, deadline)`.
+    pub noticed: Option<(Time, Time)>,
+    /// End time and initiator; may lie after the costed window (refund resolution).
+    pub end: Option<(Time, Initiator)>,
+    /// Event-conditioned runs: overrides `end − running_at` for refund eligibility only.
+    pub refund_age_at_kill: Option<f64>,
+}
+
+impl Timeline {
+    /// Timeline of a warm-start instance (arch §6.2): `running_at = -(refund_horizon_s + 1)`, so it
+    /// is never refund-eligible, and `state` holds from `running_at` on.
+    pub fn warm_start(refund_horizon_s: f64, state: LifecycleState) -> Self {
+        let t = -(refund_horizon_s + 1.0);
+        Timeline {
+            transitions: vec![(t, state)],
+            running_at: Some(t),
+            ..Timeline::default()
+        }
+    }
+
+    /// Appends a transition. Panics if `t` precedes the last transition (invariant violation).
+    pub fn push(&mut self, t: Time, state: LifecycleState) {
+        if let Some(&(last, _)) = self.transitions.last() {
+            assert!(
+                cmp_time(t, last) != Ordering::Less,
+                "timeline transition at {t} precedes {last}"
+            );
+        }
+        self.transitions.push((t, state));
+    }
+
+    /// State at time `t` (the last transition at or before `t`; `Pending` before the first).
+    pub fn state_at(&self, t: Time) -> LifecycleState {
+        let idx = self
+            .transitions
+            .partition_point(|&(tt, _)| cmp_time(tt, t) != Ordering::Greater);
+        if idx == 0 {
+            LifecycleState::Pending
+        } else {
+            self.transitions[idx - 1].1
+        }
+    }
+
+    /// Age used for refund eligibility: `refund_age_at_kill` if set, else `end − running_at`.
+    pub fn age_at_end(&self) -> Option<f64> {
+        if let Some(a) = self.refund_age_at_kill {
+            return Some(a);
+        }
+        match (self.end, self.running_at) {
+            (Some((e, _)), Some(r)) => Some(e - r),
+            _ => None,
+        }
+    }
+}
+
+/// The unit of billing and failure.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PhysicalInstance {
+    pub id: InstanceId,
+    pub slot: InstanceSlot,
+    pub market: Market,
+    pub instance_type: String,
+    pub weights_resident: bool,
+    pub timeline: Timeline,
+}
+
+/// Itemized bill (§7). Category fields are gross and ≥ 0, `refunded` ≥ 0, and
+/// `total = serving + idle + standby + startup + noticed − refunded`. Transfer is billed per flow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Bill {
+    pub serving: f64,
+    pub idle: f64,
+    pub standby: f64,
+    pub startup: f64,
+    pub noticed: f64,
+    pub refunded: f64,
+    pub total: f64,
+}
+
+impl Bill {
+    /// Sum of the gross categories.
+    pub fn gross(&self) -> f64 {
+        self.serving + self.idle + self.standby + self.startup + self.noticed
+    }
+
+    /// Recomputes `total` from the categories.
+    pub fn finalize(&mut self) {
+        self.total = self.gross() - self.refunded;
+    }
+
+    /// Component-wise sum.
+    pub fn add(&mut self, o: &Bill) {
+        self.serving += o.serving;
+        self.idle += o.idle;
+        self.standby += o.standby;
+        self.startup += o.startup;
+        self.noticed += o.noticed;
+        self.refunded += o.refunded;
+        self.total += o.total;
+    }
+}
+
+/// Network path class for transfer pricing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathClass {
+    SameZone,
+    CrossZone,
+    Egress,
+}
+
+// ---------------------------------------------------------------------------------------------
+// workload outcomes
+// ---------------------------------------------------------------------------------------------
+
+/// Closed-loop source peek.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Peek {
+    At(Time),
+    /// Next release waits on an outstanding completion.
+    Blocked,
+    Exhausted,
+}
+
+/// Reason a request failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailKind {
+    WorkerKilled,
+    NoWorker,
+    Rejected,
+    Dropped,
+    SessionDeadline,
+}
+
+/// Final outcome of a request, reported to a `SessionSource` via `notify`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Completed { t: Time, output_tokens: u32 },
+    TimedOut { t: Time },
+    Failed { t: Time, reason: FailKind },
+}
+
+// ---------------------------------------------------------------------------------------------
+// policy
+// ---------------------------------------------------------------------------------------------
+
+/// Owned snapshot of an instance, as seen by a recovery policy.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InstanceView {
+    pub id: InstanceId,
+    pub slot: InstanceSlot,
+    pub market: Market,
+    pub state: LifecycleState,
+    pub notice_deadline: Option<Time>,
+    pub standby: bool,
+    pub weights_resident: bool,
+    pub queued: u32,
+    pub running: u32,
+    pub kv_used_frac: f64,
+}
+
+/// A policy's launch request; the driver picks the pool from the experiment's zone (CORE is
+/// single-zone).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchRequest {
+    pub role: Role,
+    pub instance_type: String,
+    pub market: Market,
+    pub standby: bool,
+    pub weights_resident: bool,
+}
+
+/// Result of `Ctx::launch`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchOutcome {
+    Launched(InstanceId),
+    Scheduled { id: InstanceId, at: Time },
+    Unavailable { until: Time },
+}
+
+/// A failed request held in the driver's buffer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FailedInfo {
+    pub id: RequestId,
+    pub instance: Option<InstanceId>,
+    pub reason: FailKind,
+    pub t: Time,
+}
+
+/// Flow endpoint (spotlab-side); mapped to IL endpoints by patch 4.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Endpoint {
+    Instance(InstanceId),
+    External(String),
+}
+
+/// What a policy may observe about a request's progress (arch §5.5, §8.1 `LogicalRequest`).
+///
+/// Minimal by design: it never exposes the hidden target output length. Fields:
+/// - `committed_output_tokens`: output tokens committed so far across attempts (patch 11 when
+///   present, else completions/`FailedRequest` counts);
+/// - `input_tokens`: prompt length of the current attempt;
+/// - `first_token_t`: time of the first committed token, if any;
+/// - `attempts`: number of submissions so far (1 = original);
+/// - `instance`: instance currently holding the request, if it is inside IL;
+/// - `buffered_failed`: the request is held failed in the driver's buffer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RequestProgress {
+    pub id: RequestId,
+    pub unit: UnitId,
+    pub release_t: Time,
+    pub input_tokens: u32,
+    pub committed_output_tokens: u32,
+    pub first_token_t: Option<Time>,
+    pub attempts: u32,
+    pub instance: Option<InstanceId>,
+    pub buffered_failed: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn total_cmp_helpers() {
+        assert_eq!(max_time(1.0, 2.0), 2.0);
+        assert_eq!(min_time(1.0, 2.0), 1.0);
+        assert_eq!(max_time(-0.0, 0.0).to_bits(), 0.0f64.to_bits());
+        let mut v = vec![3.0, -1.0, 2.5];
+        sort_times(&mut v);
+        assert_eq!(v, vec![-1.0, 2.5, 3.0]);
+    }
+
+    #[test]
+    fn timeline_state_at() {
+        let mut tl = Timeline::default();
+        tl.push(10.0, LifecycleState::Booting);
+        tl.push(20.0, LifecycleState::Serving);
+        assert_eq!(tl.state_at(5.0), LifecycleState::Pending);
+        assert_eq!(tl.state_at(10.0), LifecycleState::Booting);
+        assert_eq!(tl.state_at(19.9), LifecycleState::Booting);
+        assert_eq!(tl.state_at(20.0), LifecycleState::Serving);
+    }
+}
