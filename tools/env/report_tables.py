@@ -99,6 +99,24 @@ def main(d: str) -> None:
                         cells.append(f"{flag}{fmt(v['observed'])} [{fmt(v['sim_q05'])}, {fmt(v['sim_q95'])}]{flag}")
                     print(f"| {name} | {mode} | {var} | {fmt(h)} | " + " | ".join(cells) + " |")
         print()
+    ins = os.path.join(d, "predictive_check_insample.json")
+    if os.path.exists(ins):
+        res = json.load(open(ins))["results"]
+        print("### In-sample check (own-AZ fit; observed [5%, 95%] of 200 sims; ** = outside)\n")
+        stats = ["losses", "loss_rate_per_exposed_node_day", "loss_bins", "bins_ge2", "frac_losses_in_multi_bins",
+                 "fano_1h", "max_hourly", "B_adjacent_bins"]
+        print("| AZ | sim mode | " + " | ".join(stats) + " |")
+        print("|---|---|" + "---|" * len(stats))
+        for name, r in res.items():
+            for mode in ("dynamic", "conditional"):
+                s = r[mode]
+                cells = []
+                for k in stats:
+                    v = s[k]
+                    flag = "**" if (v["observed"] < v["sim_q05"] or v["observed"] > v["sim_q95"]) else ""
+                    cells.append(f"{flag}{fmt(v['observed'])} [{fmt(v['sim_q05'])}, {fmt(v['sim_q95'])}]{flag}")
+                print(f"| {name} | {mode} | " + " | ".join(cells) + " |")
+        print()
 
 
 if __name__ == "__main__":

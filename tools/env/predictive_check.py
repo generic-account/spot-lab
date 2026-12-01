@@ -204,15 +204,45 @@ def run(datasets: List[Dataset], n_sims: int = 300, seed: int = 0, split: bool =
     return out
 
 
+def run_insample(datasets: List[Dataset], fit_paths: Sequence[str], n_sims: int = 200,
+                 seed: int = 7) -> Dict:
+    """Simulate each AZ from its own fit (env.fit.v2) in both modes."""
+    from tools.env.model import Shape
+
+    out = {}
+    rng = np.random.default_rng(seed)
+    for ds, fp in zip(datasets, fit_paths):
+        with open(fp) as f:
+            j = json.load(f)
+        m = Model(j["h_estimate_per_instance_day"], Shape.from_params(j["params"]))
+        mp = np.array([a for a, _ in ds.fit_bins], dtype=np.int64)
+        obs = count_stats(np.array([b for _, b in ds.fit_bins], dtype=np.int64), mp)
+        pr = relaunch_protocol(ds)
+        out[ds.name] = {"fit": os.path.basename(fp),
+                        "conditional": summarize(obs, simulate(m, mp, n_sims, rng)),
+                        "dynamic": summarize(obs, simulate_dynamic(m, len(mp), int(mp[0]), pr, n_sims, rng,
+                                                                   ds.m_max))}
+    return out
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--trace", action="append", required=True, help="NAME=path.json")
     ap.add_argument("--n-sims", type=int, default=200)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--m0", choices=["excise", "evolve"], default="excise")
+    ap.add_argument("--insample-fit", action="append",
+                    help="env.fit.v2 per --trace (same order): run the in-sample check instead of LOAO")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     ds = [load_dataset(p, n, a.m0) for n, p in (s.split("=", 1) for s in a.trace)]
+    if a.insample_fit:
+        res = run_insample(ds, a.insample_fit, a.n_sims)
+        with open(a.out, "w") as f:
+            json.dump({"schema": "env.predictive_check.v1", "kind": "in-sample (own-AZ fit)",
+                       "results": res}, f, indent=2)
+            f.write("\n")
+        return 0
     res = run(ds, a.n_sims, a.seed)
     with open(a.out, "w") as f:
         json.dump({"schema": "env.predictive_check.v1", "results": res}, f, indent=2)

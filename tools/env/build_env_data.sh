@@ -30,3 +30,6 @@ for z in $ZONES; do
 done
 "$PY" tools/env/fit_regime.py "${TR[@]}" --out "$OUT/fit_pooled.json"
 "$PY" tools/env/predictive_check.py "${TR[@]}" --out "$OUT/predictive_check_loao.json"
+INS=()
+for z in $ZONES; do INS+=(--insample-fit "$OUT/fit_${z}.json"); done
+"$PY" tools/env/predictive_check.py "${TR[@]}" "${INS[@]}" --out "$OUT/predictive_check_insample.json"
