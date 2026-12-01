@@ -109,6 +109,8 @@ Test vectors (`U(n)` integer, `"s"` string):
 | Event-conditioned victims | `keyed_uniform(rep_seed, ["ec_victims", U(k), U(j)])` |
 | Event-conditioned victim age | `keyed_uniform(rep_seed, ["ec_age", U(k), U(j), U(v)])` |
 | Injected event id | `key_hash(rep_seed, ["ec", U(k), U(j)])` |
+| Trace jitter (adapters) | `keyed_uniform(seed, ["trace_jitter", source_pool, U(tick), U(j)])` |
+| Environment generator stream | `key_hash(rep_seed, ["envgen", pool])` |
 
 **Seed plumbing.** Every family's `seed` is `rep_seed = key_hash(seed_base, ["rep", U(i)])`, never a run id or candidate id. Selection reps are i ∈ [0, n_selection); held-out reps are [n_selection, n_selection + n_heldout).
 
@@ -256,7 +258,10 @@ Each line is one session. Prefix identities are stored as a **per-session trie**
   - `fraction`: each exposed instance is hit iff U < value.
   - `count`: `value` instances are hit, lowest U first.
   - `cap_to`: n_hit = max(0, |exposed| − value), where exposed excludes noticed instances; lowest U first.
-- **`event_id`:** `key_hash(seed, ["ev", pool, U(n)])` for generated events; trace events use their file value.
+- **`event_id`:** `key_hash(seed, ["ev", pool, U(n)])` for generated events. Trace events use their file value, unique within the file. A run may map **at most one trace file per simulated pool**, which prevents id collisions.
+- **`unavailable_s`** is measured from the kill time (`t_s + lead`).
+- **`cap_to`** values are `floor(capacity_scale · A(t))`. All capacity changes, increases included, get the same time shift. `conversion.binning` is null for capacity series.
+- **`realized_hazard_per_instance_day`** (meta) is reported for an always-full reference fleet of N = m_target, and of N = 16.
 - **`shock_id`:** groups the events of one common shock across pools.
 - **Meta fields:**
   - `schema`, `source`, `time_shift_s`;
@@ -273,8 +278,9 @@ Each line is one session. Prefix identities are stored as a **per-session trie**
 { "schema": "env.fit.v2", "model": "regime_compound_k2", "fitted_on": ["skypilot:us-east-2a"],
   "params": { "pi_T": 0.1, "kappa": 8.0, "tau_T_s": 21600,
               "severity": { "C": {"mean": 0.3, "conc": 4}, "T": {"mean": 0.5, "conc": 2} },
-              "unavailable": { "dist": "empirical", "samples_s": [] } },
-  "h_estimate_per_instance_day": 1.4, "profile_ci": {}, "loglik": 0.0,
+              "unavailable": { "dist": "none | empirical", "samples_s": [] } },
+  "m0_mode": "excise",
+  "h_estimate_per_instance_day": 1.4, "h_by_source": {}, "profile_ci": {}, "loglik": 0.0, "diagnostics": {},
   "notes": "net-count lower bound; relaunches not logged" }
 ```
 

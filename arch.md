@@ -1060,7 +1060,14 @@ networks_project/            fork of doublewordai/inference-lab (remote `upstrea
 - Losses within one 5-min bin are emitted either as d separate events with independent uniform jitter (`-indep`) or as one event (`-cluster`).
 - **Clustering bracket:** R1-indep is the lower clustering bound and R2-cluster the upper.
 - **Jittered time** is the **provider kill time**; the notice comes from the provider model.
-- **Net counts** hide churn within a bin, so loss rates are lower bounds unless the collector's relaunch protocol shows otherwise. Periods below target count as unavailability only where the collector was retrying; this must be documented before conversion.
+- **Net counts** hide churn within a bin, so loss rates are lower bounds.
+- **Collector evidence** (SkyPilot NSDI'24 §2.1, and trace increases equal to drops arriving in single-node steps): the collector relaunched nodes individually. Its retry cadence and launch latency are unknown.
+  - Default converted files carry **no unavailability**.
+  - `*_unavail-below-target` variants are a labeled alternative.
+- **Converted outputs:** `data/env/`.
+  - Realized replay hazard for an always-full 4-node fleet: 1.05 (us-east-2a), 3.8 (us-east-1f), 4.6 (us-west-2c) per instance-day.
+  - Multi-loss 5-min bins occur 4–24× more often than under independence.
+- **SpotServe g4dn** appears to be a real, uncompressed ~11 h trace. Its `_tight` segments are compressed and are not used.
 - **SpotServe:** the availability series A(t) is replayed as a capacity cap s · A(t), with s = N_ours / max A. Drops below our live count kill the excess (lowest U).
 
 ### 12.3 Default environment model
@@ -1076,11 +1083,23 @@ networks_project/            fork of doublewordai/inference-lab (remote `upstrea
 - **Fixed scale:** λ_C and λ_T are solved from h = Σ_r π_r λ_r m_r for the target hazard.
 - **Fitting:**
   - Maximum likelihood of trace counts P(d_t | m_t, regime) under compound events with Binomial(m_t, f) thinning, via the forward algorithm.
-  - Bins with m_t = 0 carry no event information.
+  - Bins with m_t = 0 are **excised**: the regime clock runs on exposed time only. Letting it run through them doubles π_T and h, and over-predicts losses 2–3.5×.
   - If relaunches are not logged, d_t is a lower bound and the fit is labeled as such.
 - **What the fit determines:**
   - Within a bin, only h and the first m_target binomial moments of f are identifiable. Regime parameters are identified only weakly, through clustering across bins.
   - **h is treated as estimated.** Shape parameters are reported with profile-likelihood intervals and then **swept around the fit**.
+- **Fit results** (`data/env/`):
+
+  | Source | Fully-exposed h (per instance-day) | Turbulent sojourn τ_T |
+  |---|---|---|
+  | us-east-2a | 2.3 | 82 min |
+  | us-west-2c | 9.8 | 12 min |
+  | us-east-1f | 19 | 18 min |
+  | Pooled shape | — | 18 min, with π_T ≈ 0.1 |
+
+  - **Severity sits on its floor** (mean 0.01) in every fit. The 4-node traces cannot distinguish within-bin shocks from a fast turbulent regime, so **severity is a pure sweep axis**, not an estimate.
+  - **Shape does not transfer between AZs** (leave-one-AZ-out fails on loss totals), so per-AZ shapes and the pooled shape are **sweep points**, not a universal default.
+- **Hazard used in sweeps:** the sweep's h is always the model's **fully-exposed per-instance hazard**, the rate at which a standing instance is lost. It differs from the trace's per-live-node rate (1.4–11) and from the replay hazard (1.05–4.6).
 - **F2 burstiness axis:** a pre-registered 1-D path indexed by B = P(another loss in a reference fleet of N_ref = 16 within ±120 s | a loss). The Fano factor is computed on reference-fleet loss counts over w = 1 h.
 - **Single-regime case:** pool-event counts have Fano 1, and burstiness enters only through severity. Regime switching also makes pool-event counts overdispersed.
 - **Per-type hazard:** default h_type = h for every spot type. Pre-registered sensitivity: h_type = h · r with r ∈ {1/3, 1, 3}, assigned by Spot Advisor bucket order.
@@ -1138,7 +1157,7 @@ Sources: AWS docs as of 2026-11-30 (URLs in the data report).
 
 ### 12.6 Default sweep ranges and robustness alternatives
 
-- **Hazard:** log-swept from 1e-3 to ~30 per instance-day. Covers the SkyPilot traces' 1.4–11; the gap to Spot Advisor's ">20%/month" band is ~200–1,700×, an upper bound because the band is open-ended.
+- **Hazard** (fully-exposed per-instance h): log-swept from 1e-3 to ~30 per instance-day. Covers the per-AZ fits (2.3–19); the gap to Spot Advisor's ">20%/month" band is ~200–1,700×, an upper bound because the band is open-ended.
 - **Spot discount:** 30–80%.
 - **Notice lead:** 120 s nominal, with probability of 0 s or shorter leads. Robustness: 30 s, 0 s.
 - **Burst duration D:** 5–60 min.
@@ -1171,6 +1190,14 @@ Sources: AWS docs as of 2026-11-30 (URLs in the data report).
 ---
 
 ## 14. Revision log
+
+### Rev 4.4 (data adapters and environment fit)
+
+- AgentX adapter follows AISim's `lower_trace` (exact match).
+- AgentX needs ≥ 262k-context models.
+- Eviction conversion and collector evidence recorded.
+- Fit results: m=0 excised, severity is a sweep axis, per-AZ shapes are sweep points.
+- Hazard notion fixed.
 
 ### Rev 4.3 (step-0 coverage)
 
