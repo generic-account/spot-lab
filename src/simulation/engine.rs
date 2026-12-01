@@ -2156,6 +2156,19 @@ impl Engine {
         reason: FailureReason,
     ) {
         req.lose_worker(self.current_time);
+        // SPOTLAB: patch 1. On a disaggregated topology the first token
+        // travels with the KV (see `deliver_drained`): until a hand-off of
+        // the request has completed, the client has received no token, even
+        // though the prefill pass that produced one ended. So a request
+        // failing before its first hand-off drained (prefill worker killed
+        // with the hand-off queued or on the link, decoder killed while it
+        // was bound for it, or no decoder taking work) hands back no output
+        // and no first-token time; its resubmission regenerates the token.
+        // Once a hand-off has drained, the delivered tokens survive as on an
+        // aggregated topology.
+        if matches!(self.topology.roles, Roles::Disagg { .. }) && req.handoff_done_time.is_none() {
+            req.forget_undelivered_output();
+        }
         self.failed.push(FailedRequest {
             request: req,
             pool,
@@ -3072,11 +3085,18 @@ impl Engine {
                 .locate_worker(source)
                 .ok_or_else(|| format!("hand-off source worker {source} not found"))?;
             self.release_handoff_source(sp, si, &mut req);
+            // SPOTLAB: patch 1. Only the request's first completed hand-off
+            // delivers its first token. A request resubmitted after its
+            // decode worker was killed re-prefills and hands off again, but
+            // the client already holds that token: keep its original time.
+            let first = req.handoff_done_time.is_none();
             req.handoff_done_time = Some(now);
             // The first token travels with the KV: the decode side emits it
             // on receipt (Dynamo / sglang PD), so that is when the client
             // sees it. Decode-side TPOT then runs from here.
-            req.first_token_time = Some(now);
+            if first {
+                req.first_token_time = Some(now);
+            }
             self.deliver_to_worker(decode_pool, worker_idx, req);
         }
         Ok(())

@@ -421,6 +421,21 @@ impl Request {
         self.pending_round_commits = None;
     }
 
+    /// SPOTLAB: patch 1. The output this request produced never reached
+    /// the client (a disaggregated request whose first token was to travel
+    /// with a KV hand-off that never completed): forget it, so the request
+    /// counts no delivered tokens and no first-token time. Call after
+    /// [`Self::lose_worker`]; the request holds no KV. Its next attempt
+    /// re-prefills the prompt and produces the first token again.
+    pub fn forget_undelivered_output(&mut self) {
+        debug_assert!(
+            self.num_output_tokens <= 1,
+            "only a prefill's first token can be undelivered"
+        );
+        self.num_output_tokens = 0;
+        self.first_token_time = None;
+    }
+
     /// Preempt: the resident KV is discarded and must be recomputed on resume.
     /// The caller frees `kv_blocks`.
     pub fn preempt(&mut self) {
