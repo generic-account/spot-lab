@@ -42,7 +42,9 @@ use serde::Deserialize;
 use serde_json::json;
 use spotlab::pricer::{dispatch_name, AisimPricer};
 use spotlab::stats::summarize;
-use spotlab::workload::{blocks, request_form};
+use spotlab::workload::blocks;
+use spotlab_core::workload::sources::{RequestComposition, RequestFile, RequestSource, Window};
+use spotlab_core::EventStream;
 
 /// IL patches compiled into this build (arch.md §11.2).
 const IL_PATCHES: &[&str] = &["1", "2", "3", "5", "6"];
@@ -138,8 +140,17 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     .map_err(|e| format!("{}: {e}", model_path.display()))?;
     model.validate()?;
 
-    let (meta, records) = request_form::read(&resolve(&base, &cfg.workload))?;
-    if meta.max_context != model.max_seq_len {
+    let workload_path = resolve(&base, &cfg.workload);
+    let file = RequestFile::open(&workload_path).map_err(|e| e.to_string())?;
+    let meta = file.meta().clone();
+    // `source_version` is not part of the core sidecar struct; read it for the manifest.
+    let source_version: Option<String> = std::fs::read_to_string(
+        spotlab_core::workload::sources::meta_path(&workload_path),
+    )
+    .ok()
+    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+    .and_then(|v| v.get("source_version").and_then(|x| x.as_str()).map(String::from));
+    if meta.max_context != u64::from(model.max_seq_len) {
         return Err(format!(
             "workload max_context {} != model max context {} (schemas §1.1)",
             meta.max_context, model.max_seq_len
@@ -182,16 +193,18 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
 
     // Submit in file order: equal arrival times keep file order (the
     // engine breaks event ties by insertion).
-    let ns = blocks::namespace(&meta.source, 0, "");
+    let mut source = RequestSource::new(&file, &RequestComposition::Replay, 0, Window::all())
+        .map_err(|e| e.to_string())?;
     let mut line_of: HashMap<String, usize> = HashMap::new();
     let mut submitted = 0usize;
     let mut offered_in = 0u64;
     let mut offered_out = 0u64;
-    for (line, r) in records.iter().enumerate() {
-        if r.arrival_s >= t_end {
-            break;
-        }
-        let req = r.to_il_request(0, ns, meta.block_size, b_kv)?;
+    while source.peek_time().is_some_and(|t| t < t_end) {
+        let r = source.next().expect("peeked release");
+        let req = blocks::to_il_request(&r, b_kv, r.output_tokens)?;
+        // Request-form ids are zero-padded file line indices (schemas §0.4).
+        let line: usize = r.id.0.rsplit('/').next().unwrap_or_default().parse()
+            .map_err(|e| format!("request id {}: {e}", r.id))?;
         line_of.insert(req.request_id.clone(), line);
         offered_in += u64::from(r.input_tokens);
         offered_out += u64::from(r.output_tokens);
@@ -379,7 +392,7 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
         "il_patches": IL_PATCHES,
         "config": cfg_path.display().to_string(),
         "workload": cfg.workload, "workload_source": meta.source,
-        "workload_source_version": meta.source_version,
+        "workload_source_version": source_version,
         "t_end_s": cfg.t_end_s, "model": model.name, "hardware": cfg.hardware,
         "tp": cfg.tp, "replicas": cfg.replicas, "router": format!("{router:?}"),
         "scheduler": format!("{sched:?}"),

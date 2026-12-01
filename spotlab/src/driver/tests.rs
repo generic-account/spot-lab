@@ -1,0 +1,1084 @@
+//! Driver unit tests: one per §8.2 ordering rule and further rule (arch §9), Ctx contract,
+//! the scripted single-event timeline for each CORE policy, and determinism.
+//!
+//! The engine is IL with its roofline step cost (no AISim): a 1B-parameter test model on a
+//! one-GPU test instance type, one replica per instance.
+
+use std::sync::{Arc, Mutex};
+
+use inference_lab::config::{
+    ClusterSpec, LayerClass, ModelSpec, Precision, RouterConfig, SchedulerConfig, WeightStream,
+};
+use inference_lab::scheduler::SchedulingPolicy;
+use inference_lab::simulation::{Engine, Topology};
+use spotlab_core::{
+    BlockPath, Ctx, EventId, FailKind, FailedInfo, InstanceId, InstanceSlot, LifecycleState,
+    Market, Notice, NoticeModel, PoolEvent, PoolKey, ProviderSpec, RecoveryPolicy, Release,
+    RequestId, Role, Severity, Time, UnitId,
+};
+
+use super::buffer::Status;
+use super::config::{Lifecycle, SloConfig, TtftSlo};
+use super::doubles::{AlwaysAvailable, KeyedVictim, ScriptedEnvironment, VecSource};
+use super::instances::EndKind;
+use super::*;
+use crate::policy::{Drain, OverprovisionFallback, Replay};
+
+const TY: &str = "t1.gpu";
+const ZONE: &str = "z1";
+
+const PROVIDER: &str = r#"
+schema = "provider.v2"
+name = "test"
+as_of = "2026-12-01"
+[billing]
+rules = "aws_linux_v1"
+granularity_s = 1
+minimum_s = 60
+refund = { kind = "provider_kill_within", horizon_s = 3600 }
+[notice]
+model = "lead_mixture"
+lead_s = 120
+p_zero = 0.0
+action = "terminate"
+[transfer]
+same_zone_per_gb = 0.0
+cross_zone_per_gb_each_way = 0.01
+[[instance_type]]
+name = "t1.gpu"
+gpu = "test"
+gpus = 1
+hbm_gib_per_gpu = 80
+intra_node = "nvlink"
+nic_total_gbps = 100
+on_demand_per_hour = 3.6
+"#;
+
+fn model() -> ModelSpec {
+    ModelSpec {
+        name: "test-dense".into(),
+        hidden_dim: 1024,
+        max_seq_len: 8192,
+        attention_precision: Precision::Bf16,
+        activation_bytes: 2,
+        weights: vec![WeightStream {
+            scale: None,
+            precision: Precision::Bf16,
+            active_params: 1_000_000_000,
+            resident_params: 1_000_000_000,
+            routing: None,
+        }],
+        layers: vec![LayerClass::Attention {
+            count: 8,
+            heads: 8,
+            head_dim: 128,
+            kv_heads: 8,
+            kv_shared: false,
+            window: 0,
+            kv_precision: Precision::Bf16,
+        }],
+    }
+}
+
+fn scheduler(max_num_seqs: u32) -> SchedulerConfig {
+    SchedulerConfig {
+        max_num_batched_tokens: 8192,
+        max_num_seqs,
+        max_waiting: 0,
+        enable_chunked_prefill: false,
+        mix_prefill_with_decode: true,
+        overlap_schedule: false,
+        prefill_delayer_max_passes: 0,
+        idle_pass_s: 0.0,
+        long_prefill_decode_interval: 0,
+        long_prefill_min_tokens: 262_144,
+        long_prefill_token_threshold: 0,
+        max_num_partial_prefills: 1,
+        block_size: 16,
+        gpu_memory_utilization: 0.9,
+        kv_cache_capacity: 2048 * model().kv_storage_bytes(16),
+        max_model_len: None,
+        policy: SchedulingPolicy::FCFS,
+        enable_preemption_free: false,
+        enable_cascade_attention: false,
+        balance_set: None,
+    }
+}
+
+fn cluster(n: u32) -> ClusterSpec {
+    toml::from_str(&format!(
+        r#"
+num_workers = {n}
+[hardware]
+name = "test"
+flops_bf16 = 1e15
+flops_fp16 = 1e15
+memory_bandwidth = 1e12
+memory_capacity = 80000000000
+[hardware.fabric]
+gpus_per_node = 1
+scale_up = {{ bandwidth = 4e11, latency = 2e-6, in_network_reduction = false }}
+"#
+    ))
+    .unwrap()
+}
+
+/// Shared log of policy callbacks.
+type Log = Arc<Mutex<Vec<String>>>;
+
+/// Wraps a policy and logs every callback (with lead_zero and failure counts).
+struct Logged<P> {
+    inner: P,
+    log: Log,
+    /// Timer to set at every on_kill (tag 7, at now).
+    timer_on_kill: bool,
+}
+
+impl<P: RecoveryPolicy> RecoveryPolicy for Logged<P> {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, deadline: Time) {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("on_notice:{}@{}", inst.0, ctx.now()));
+        self.inner.on_notice(ctx, inst, deadline);
+    }
+    fn on_kill(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, f: &[RequestId], lz: bool) {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("on_kill:{}:{lz}:{}@{}", inst.0, f.len(), ctx.now()));
+        if self.timer_on_kill {
+            let now = ctx.now();
+            ctx.set_timer(now, 7);
+        }
+        self.inner.on_kill(ctx, inst, f, lz);
+    }
+    fn on_failed(&mut self, ctx: &mut dyn Ctx, failed: &[FailedInfo]) {
+        self.log.lock().unwrap().push(format!(
+            "on_failed:{}:{:?}@{}",
+            failed.len(),
+            failed.first().map(|f| f.reason),
+            ctx.now()
+        ));
+        self.inner.on_failed(ctx, failed);
+    }
+    fn on_ready(&mut self, ctx: &mut dyn Ctx, inst: InstanceId) {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("on_ready:{}@{}", inst.0, ctx.now()));
+        self.inner.on_ready(ctx, inst);
+    }
+    fn on_timer(&mut self, ctx: &mut dyn Ctx, tag: u64) {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("on_timer:{tag}@{}", ctx.now()));
+        self.inner.on_timer(ctx, tag);
+    }
+}
+
+/// Notice lead by slot: slot 0 of the active namespace gets lead 0, everything else 120 s.
+struct LeadBySlot;
+impl NoticeModel for LeadBySlot {
+    fn notice(&self, _ev: &PoolEvent, slot: &InstanceSlot, _seed: u64) -> Notice {
+        Notice {
+            lead_s: if slot.slot == 0 && !slot.key_ns.is_standby() {
+                0.0
+            } else {
+                120.0
+            },
+            action: spotlab_core::DeadlineAction::Terminate,
+            early_signal_s: None,
+        }
+    }
+}
+
+fn spot_pool() -> PoolKey {
+    PoolKey::new(TY, ZONE, Market::Spot).unwrap()
+}
+
+fn od_pool() -> PoolKey {
+    PoolKey::new(TY, ZONE, Market::OnDemand).unwrap()
+}
+
+fn ev(id: u64, t: f64, pool: PoolKey, frac: f64) -> PoolEvent {
+    PoolEvent {
+        id: EventId(id),
+        t,
+        pool,
+        severity: Severity::Fraction(frac),
+        unavailable_s: None,
+        shock_id: None,
+    }
+}
+
+/// `(t, input, output)` → releases with distinct block ids (no prefix sharing).
+fn releases(spec: &[(f64, u32, u32)], t_end: f64) -> Vec<Release> {
+    spec.iter()
+        .enumerate()
+        .map(|(k, &(t, input, output))| {
+            let id = format!("{k:08}");
+            let n = input.div_ceil(16) as u64;
+            let blocks: Vec<u64> = (0..n).map(|j| 1000 * k as u64 + j).collect();
+            Release {
+                id: RequestId::new(0, &id),
+                unit: UnitId::new(0, &id),
+                thread: None,
+                t,
+                input_tokens: input,
+                output_tokens: output,
+                model: None,
+                streaming: true,
+                blocks: BlockPath::request(Arc::from(blocks), 16),
+                ns: 5,
+                counted: t < t_end,
+            }
+        })
+        .collect()
+}
+
+struct Fx {
+    fleet: Vec<FleetEntry>,
+    events: Vec<PoolEvent>,
+    unsorted_events: bool,
+    reqs: Vec<(f64, u32, u32)>,
+    t_end: f64,
+    max_num_seqs: u32,
+    lifecycle: Lifecycle,
+    load_s: f64,
+    notice: Option<Arc<dyn NoticeModel>>,
+    t_abandon: f64,
+}
+
+impl Default for Fx {
+    fn default() -> Self {
+        Fx {
+            fleet: vec![active(Market::Spot), active(Market::Spot)],
+            events: Vec::new(),
+            unsorted_events: false,
+            reqs: Vec::new(),
+            t_end: 1000.0,
+            max_num_seqs: 64,
+            lifecycle: Lifecycle {
+                boot_s: 5.0,
+                init_s: 5.0,
+                promotion_latency_s: 30.0,
+                standby_weights_resident: true,
+            },
+            load_s: 3.0,
+            notice: None,
+            t_abandon: f64::INFINITY,
+        }
+    }
+}
+
+fn active(m: Market) -> FleetEntry {
+    FleetEntry {
+        role: Role::Aggregated,
+        market: m,
+        standby: false,
+        weights_resident: true,
+    }
+}
+
+fn standby(m: Market) -> FleetEntry {
+    FleetEntry {
+        role: Role::Aggregated,
+        market: m,
+        standby: true,
+        weights_resident: true,
+    }
+}
+
+fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
+    let n_active = fx.fleet.iter().filter(|f| !f.standby).count() as u32;
+    let engine = Engine::new(
+        Topology::aggregated(cluster(n_active), model(), scheduler(fx.max_num_seqs))
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    );
+    let mut provider = ProviderSpec::from_toml_str(PROVIDER)
+        .unwrap()
+        .build(0.6)
+        .unwrap();
+    if let Some(n) = fx.notice {
+        provider.notice = n;
+    }
+    let env = if fx.unsorted_events {
+        ScriptedEnvironment::unsorted(fx.events)
+    } else {
+        ScriptedEnvironment::new(fx.events)
+    };
+    let params = DriverParams {
+        zone: ZONE.into(),
+        t_warm: 0.0,
+        t_end: fx.t_end,
+        t_sess_max: 3600.0,
+        max_tail: 86400.0,
+        t_abandon: fx.t_abandon,
+        t_gap: f64::INFINITY,
+        lifecycle: fx.lifecycle,
+        rep_seed: 42,
+        roles: vec![RoleSpec {
+            role: Role::Aggregated,
+            il_pool: 0,
+            instance_type: TY.into(),
+            replicas_per_instance: 1,
+            load_s: fx.load_s,
+        }],
+        slos: vec![SloConfig {
+            name: "loose".into(),
+            ttft: TtftSlo {
+                a_s: 1000.0,
+                b_s_per_input_token: 0.0,
+            },
+            tpot_max_s: 10.0,
+            max_gap_g_s: f64::INFINITY,
+        }],
+        pool_universe: vec![od_pool(), spot_pool()],
+        b_kv: 16,
+        trace: true,
+    };
+    Driver::new(DriverInit {
+        params,
+        engine,
+        fleet: fx.fleet,
+        provider,
+        env: Box::new(env),
+        victim: Box::new(KeyedVictim),
+        availability: Box::new(AlwaysAvailable),
+        policy,
+        workload: Workload::Open(Box::new(VecSource::new(releases(&fx.reqs, fx.t_end)))),
+    })
+    .unwrap()
+}
+
+fn logged<P: RecoveryPolicy + 'static>(p: P, timer_on_kill: bool) -> (Box<dyn RecoveryPolicy>, Log) {
+    let log: Log = Arc::default();
+    (
+        Box::new(Logged {
+            inner: p,
+            log: log.clone(),
+            timer_on_kill,
+        }),
+        log,
+    )
+}
+
+fn pos(trace: &[String], pat: &str) -> usize {
+    trace
+        .iter()
+        .position(|s| s.starts_with(pat))
+        .unwrap_or_else(|| panic!("{pat:?} not in trace {trace:#?}"))
+}
+
+/// Every released request completed exactly once with all its output delivered.
+fn assert_no_dup_or_loss(d: &Driver) {
+    for r in d.requests() {
+        assert_eq!(r.status, Status::Completed, "{} {:?}", r.id, r.status);
+        assert_eq!(r.delivered, r.output_tokens, "{} delivered", r.id);
+    }
+}
+
+fn busy_reqs(n: usize, t0: f64, dt: f64) -> Vec<(f64, u32, u32)> {
+    (0..n).map(|k| (t0 + dt * k as f64, 64, 2000)).collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// §8.2 ordering rules
+
+/// Rule 1: engine events at t are processed before external events at t.
+#[test]
+fn rule1_engine_events_before_external_at_equal_t() {
+    // Find an engine event time with a failure-free run, then put a pool event exactly there.
+    let fx = || Fx {
+        reqs: busy_reqs(4, 0.0, 0.5),
+        ..Fx::default()
+    };
+    let out = driver(fx(), Box::new(Drain::default())).run().unwrap();
+    let te: f64 = out
+        .driver
+        .trace
+        .iter()
+        .filter_map(|s| s.strip_prefix("engine:Iteration@"))
+        .nth(20)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut f = fx();
+    f.events = vec![ev(1, te, od_pool(), 1.0)]; // a pool we do not occupy with spot: no victims
+    let out = driver(f, Box::new(Drain::default())).run().unwrap();
+    let tr = &out.driver.trace;
+    let engine_at = tr
+        .iter()
+        .position(|s| *s == format!("engine:Iteration@{te}"))
+        .unwrap();
+    assert!(engine_at < pos(tr, "pool_event:1"), "{tr:#?}");
+}
+
+/// Rule 2: pool events at equal t in event_id order, whatever the stream order.
+#[test]
+fn rule2_pool_events_in_event_id_order() {
+    let f = Fx {
+        events: vec![ev(9, 50.0, spot_pool(), 0.0), ev(4, 50.0, spot_pool(), 0.0)],
+        unsorted_events: true,
+        ..Fx::default()
+    };
+    let out = driver(f, Box::new(Drain::default())).run().unwrap();
+    let tr = &out.driver.trace;
+    assert!(pos(tr, "pool_event:4") < pos(tr, "pool_event:9"));
+}
+
+/// Rule 2a/2b: victims are noticed (phase a) before zero-lead kills (phase b), and the kill
+/// reports are stepped at once, so the failures are in the buffer before the step-3 re-routes.
+#[test]
+fn rule2_two_phases_and_kill_reports_before_reroute() {
+    let (pol, log) = logged(Drain::default(), false);
+    let f = Fx {
+        reqs: busy_reqs(40, 0.0, 0.05),
+        max_num_seqs: 2,
+        events: vec![ev(1, 1.0, spot_pool(), 1.0)],
+        notice: Some(Arc::new(LeadBySlot)),
+        ..Fx::default()
+    };
+    let out = driver(f, pol).run().unwrap();
+    let tr = &out.driver.trace;
+    // Instance 0 (slot 0): zero lead; instance 1: lead 120.
+    let n0 = pos(tr, "notice:0");
+    let n1 = pos(tr, "notice:1");
+    let k0 = pos(tr, "kill:0");
+    let rep = pos(tr, "kill_report@1");
+    let failed = pos(tr, "failed:");
+    let reroute = pos(tr, "reroute:");
+    assert!(n0 < k0 && n1 < k0, "phase a before phase b: {tr:#?}");
+    assert!(k0 < rep && rep < reroute && failed < reroute, "{tr:#?}");
+    let log = log.lock().unwrap();
+    assert!(log[0].starts_with("on_kill:0:true:"), "{log:?}");
+    assert!(log.iter().any(|s| s.starts_with("on_notice:1@1")), "{log:?}");
+    assert_no_dup_or_loss(&out.driver);
+}
+
+/// Rule 3: unstarted requests of a noticed instance are re-routed to instances that are neither
+/// noticed nor killed.
+#[test]
+fn rule3_reroute_targets_live_instances() {
+    let f = Fx {
+        reqs: busy_reqs(30, 0.0, 0.01),
+        max_num_seqs: 2,
+        events: vec![ev(1, 1.0, spot_pool(), 1.0)],
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        ..Fx::default()
+    };
+    let out = driver(f, Box::new(Drain::default())).run().unwrap();
+    let d = &out.driver;
+    let rerouted: Vec<_> = d
+        .requests()
+        .iter()
+        .filter(|r| r.recovery.iter().any(|m| m.kind == "reroute"))
+        .collect();
+    assert!(!rerouted.is_empty());
+    for r in rerouted {
+        assert_eq!(r.instance, Some(InstanceId(1)), "{} served by {:?}", r.id, r.instance);
+    }
+    assert_no_dup_or_loss(d);
+}
+
+/// Rule 4: ready/join stages at t run before on_kill / on_notice at t.
+#[test]
+fn rule4_ready_before_kill_callbacks() {
+    // Instance 0 killed at 10 (zero lead); its replacement (id 2) is ready at 10+5+3+5 = 23,
+    // when a second zero-lead event kills instance 1.
+    let (pol, log) = logged(Drain::default(), false);
+    let f = Fx {
+        events: vec![ev(1, 10.0, spot_pool(), 1.0), ev(2, 23.0, od_pool(), 1.0)],
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        notice: Some(Arc::new(LeadZero)),
+        ..Fx::default()
+    };
+    let out = driver(f, pol).run().unwrap();
+    let log = log.lock().unwrap();
+    let ready = log.iter().position(|s| s == "on_ready:2@23").unwrap();
+    let kill = log.iter().position(|s| s.starts_with("on_kill:1:")).unwrap();
+    assert!(ready < kill, "{log:?}");
+    let tr = &out.driver.trace;
+    assert!(pos(tr, "stage:2:InitDone") < pos(tr, "on_kill:1"), "{tr:#?}");
+}
+
+struct LeadZero;
+impl NoticeModel for LeadZero {
+    fn notice(&self, _: &PoolEvent, _: &InstanceSlot, _: u64) -> Notice {
+        Notice {
+            lead_s: 0.0,
+            action: spotlab_core::DeadlineAction::Terminate,
+            early_signal_s: None,
+        }
+    }
+}
+
+/// Rule 5: for each kill at t (sorted by instance id) on_kill then on_failed with that kill's
+/// failures; then on_notice for live noticed instances. Zero-lead victims get on_kill only.
+#[test]
+fn rule5_on_kill_per_kill_then_on_notice() {
+    let (pol, log) = logged(Drain::default(), false);
+    // Three spot instances; slot 0 zero lead (instance 0); deadline kills of a previous event
+    // coincide: event A at 0.5 notices all (lead 120 except slot 0) → instances 1, 2 killed at
+    // 120.5; event B at 120.5 hits the replacement of instance 0 (slot 0 → zero lead).
+    let f = Fx {
+        reqs: busy_reqs(60, 0.0, 0.5),
+        max_num_seqs: 4,
+        fleet: vec![active(Market::Spot), active(Market::Spot), active(Market::Spot), active(Market::OnDemand)],
+        events: vec![ev(1, 0.5, spot_pool(), 1.0), ev(2, 120.5, spot_pool(), 1.0)],
+        notice: Some(Arc::new(LeadBySlot)),
+        ..Fx::default()
+    };
+    let out = driver(f, pol).run().unwrap();
+    let log = log.lock().unwrap();
+    let at: Vec<&String> = log.iter().filter(|s| s.ends_with("@120.5")).collect();
+    // Kills at 120.5: instances 1, 2 (deadline) and 4 (replacement of 0, zero lead), by id.
+    let kills: Vec<&String> = at.iter().copied().filter(|s| s.starts_with("on_kill")).collect();
+    assert_eq!(kills.len(), 3, "{log:?}");
+    assert!(kills[0].starts_with("on_kill:1:false"));
+    assert!(kills[1].starts_with("on_kill:2:false"));
+    assert!(kills[2].starts_with("on_kill:4:true"), "{kills:?}");
+    // Each on_kill with failures is directly followed by its on_failed.
+    for (k, s) in at.iter().enumerate() {
+        let parts: Vec<&str> = s.split(':').collect();
+        if parts[0] == "on_kill" && parts[3].split('@').next() != Some("0") {
+            assert!(at[k + 1].starts_with("on_failed"), "{at:?}");
+        }
+    }
+    // Event 1 at 0.5: on_kill for 0 (zero lead, no on_notice), on_notice for 1 and 2 after it.
+    let at05: Vec<&String> = log.iter().filter(|s| s.ends_with("@0.5")).collect();
+    assert!(at05[0].starts_with("on_kill:0:true"), "{at05:?}");
+    assert!(!at05.iter().any(|s| s.starts_with("on_notice:0")));
+    let i1 = at05.iter().position(|s| s.starts_with("on_notice:1")).unwrap();
+    let i2 = at05.iter().position(|s| s.starts_with("on_notice:2")).unwrap();
+    assert!(i1 < i2);
+    assert_no_dup_or_loss(&out.driver);
+}
+
+/// Rule 6: timers at t run after the step-5 callbacks and before step-7 submissions.
+#[test]
+fn rule6_timers_after_callbacks_before_arrivals() {
+    let (pol, log) = logged(Drain::default(), true);
+    let f = Fx {
+        reqs: vec![(10.0, 64, 10)],
+        events: vec![ev(1, 10.0, spot_pool(), 1.0)],
+        notice: Some(Arc::new(LeadBySlot)),
+        ..Fx::default()
+    };
+    let out = driver(f, pol).run().unwrap();
+    let log = log.lock().unwrap();
+    let k = log.iter().position(|s| s.starts_with("on_kill:0")).unwrap();
+    let n = log.iter().position(|s| s.starts_with("on_notice:1")).unwrap();
+    let t = log.iter().position(|s| s == "on_timer:7@10").unwrap();
+    assert!(k < t && n < t, "{log:?}");
+    let tr = &out.driver.trace;
+    assert!(pos(tr, "timer:7") < pos(tr, "submit:0/00000000"), "{tr:#?}");
+}
+
+/// Rule 7: arrivals are submitted lazily; an arrival at a worker's join time is not failed with
+/// NoWorker; work arriving while no worker is active is held, not failed.
+#[test]
+fn rule7_lazy_arrivals_at_join_time() {
+    let (pol, log) = logged(Drain::default(), false);
+    // One instance, killed at 10 (zero lead); replacement ready at 23. Arrivals during the gap
+    // and exactly at 23.
+    let f = Fx {
+        fleet: vec![active(Market::Spot)],
+        events: vec![ev(1, 10.0, spot_pool(), 1.0)],
+        notice: Some(Arc::new(LeadZero)),
+        reqs: vec![(12.0, 64, 5), (20.0, 64, 5), (23.0, 64, 5), (30.0, 64, 5)],
+        ..Fx::default()
+    };
+    let out = driver(f, pol).run().unwrap();
+    let log = log.lock().unwrap();
+    assert!(!log.iter().any(|s| s.contains("NoWorker")), "{log:?}");
+    let d = &out.driver;
+    for r in d.requests() {
+        assert_eq!(r.attempts, 1, "{}", r.id);
+    }
+    let at23 = &d.requests()[2];
+    assert!(at23.first_token_t.unwrap() >= 23.0);
+    assert_no_dup_or_loss(d);
+    let tr = &d.trace;
+    assert!(pos(tr, "stage:1:InitDone") < pos(tr, "submit:0/00000000"), "{tr:#?}");
+}
+
+/// Recursion (schemas §7 Ctx): kill_workers in on_notice → kill reports stepped at t →
+/// on_failed with them, before the next ordering step.
+#[test]
+fn recursion_kill_workers_then_on_failed() {
+    let (pol, log) = logged(Replay::default(), false);
+    let f = Fx {
+        reqs: busy_reqs(10, 0.0, 0.01),
+        events: vec![ev(1, 1.0, spot_pool(), 1.0)],
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        ..Fx::default()
+    };
+    let out = driver(f, pol).run().unwrap();
+    let log = log.lock().unwrap();
+    let n = log.iter().position(|s| s == "on_notice:0@1").unwrap();
+    assert!(log[n + 1].starts_with("on_failed:") && log[n + 1].ends_with("@1"), "{log:?}");
+    let tr = &out.driver.trace;
+    let kw = pos(tr, "kill_workers:0");
+    assert!(tr[kw + 1].starts_with("kill_report@1"), "{tr:#?}");
+    // Replay leaves the instance idle (WorkersKilled) until the provider kill at 121.
+    let i0 = out.driver.instances().next().unwrap();
+    assert_eq!(i0.end, Some((121.0, EndKind::ProviderKill)));
+    assert!(i0
+        .phys
+        .timeline
+        .transitions
+        .contains(&(1.0, LifecycleState::WorkersKilled)));
+    assert_no_dup_or_loss(&out.driver);
+}
+
+// ---------------------------------------------------------------------------------------------
+// further rules (§8.2)
+
+/// A pass spanning a kill does not commit: delivered tokens equal the target exactly, with no
+/// duplicates, after a kill mid-decode.
+#[test]
+fn pass_spanning_kill_does_not_commit() {
+    let f = Fx {
+        reqs: busy_reqs(4, 0.0, 0.0),
+        events: vec![ev(1, 1.0, spot_pool(), 1.0)],
+        notice: Some(Arc::new(LeadZero)),
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        ..Fx::default()
+    };
+    let out = driver(f, Box::new(Drain::default())).run().unwrap();
+    let d = &out.driver;
+    let failed: Vec<_> = d.requests().iter().filter(|r| r.attempts > 1).collect();
+    assert!(!failed.is_empty());
+    assert_no_dup_or_loss(d);
+}
+
+/// A notice during boot/loading cancels the weight load: the instance never serves.
+#[test]
+fn notice_during_boot_cancels_load() {
+    // Instance 0 killed at 10 (zero lead) → replacement 2 boots 10..15; noticed at 12 (lead
+    // 120 for slot 0 is zero with LeadBySlot, so use plain 120 s lead from the provider).
+    let f = Fx {
+        events: vec![ev(1, 10.0, spot_pool(), 1.0), ev(2, 12.0, spot_pool(), 1.0)],
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        notice: Some(Arc::new(LeadFirstZero(Mutex::new(true)))),
+        ..Fx::default()
+    };
+    let out = driver(f, Box::new(Drain::default())).run().unwrap();
+    let d = &out.driver;
+    let r = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
+    assert_eq!(r.noticed, Some((12.0, 132.0)));
+    assert!(!r
+        .phys
+        .timeline
+        .transitions
+        .iter()
+        .any(|(_, s)| matches!(s, LifecycleState::LoadingWeights | LifecycleState::Serving)));
+    assert_eq!(r.end, Some((132.0, EndKind::ProviderKill)));
+    assert!(d.trace.iter().all(|s| s != "stage:2:BootDone"));
+}
+
+/// First notice zero lead, later ones 120 s.
+struct LeadFirstZero(Mutex<bool>);
+impl NoticeModel for LeadFirstZero {
+    fn notice(&self, _: &PoolEvent, _: &InstanceSlot, _: u64) -> Notice {
+        let mut first = self.0.lock().unwrap();
+        let lead = if *first { 0.0 } else { 120.0 };
+        *first = false;
+        Notice {
+            lead_s: lead,
+            action: spotlab_core::DeadlineAction::Terminate,
+            early_signal_s: None,
+        }
+    }
+}
+
+/// A notice whose deadline lies past t_end: the simulation continues, the kill resolves in the
+/// refund tail, and a young instance is refunded.
+#[test]
+fn notice_past_t_end_resolves_in_refund_tail() {
+    // t_end = 100. Instance 0 killed at 10 → replacement 2 running from 10; noticed at 90 with
+    // lead 120 → killed at 210 > t_end at age 200 s < 1 h: refunded.
+    let f = Fx {
+        t_end: 100.0,
+        events: vec![ev(1, 10.0, spot_pool(), 1.0), ev(2, 90.0, spot_pool(), 1.0)],
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        notice: Some(Arc::new(LeadFirstZero(Mutex::new(true)))),
+        ..Fx::default()
+    };
+    let out = driver(f, Box::new(Drain::default())).run().unwrap();
+    let d = &out.driver;
+    let r = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
+    assert_eq!(r.end, Some((210.0, EndKind::ProviderKill)));
+    let a = d.artifacts(false);
+    let row = &a.instances[2];
+    assert_eq!(row["id"], 2);
+    let bill = &row["bill"];
+    assert!(bill["refunded"].as_f64().unwrap() > 0.0);
+    assert!(bill["total"].as_f64().unwrap().abs() < 1e-9);
+    // The warm instance 0 (age > 1 h) is not refunded.
+    assert_eq!(a.instances[0]["bill"]["refunded"].as_f64().unwrap(), 0.0);
+}
+
+/// kill_worker is called only after checking worker_state: a noticed instance that drained and
+/// retired before its deadline is killed without error.
+#[test]
+fn kill_after_retire_is_noop() {
+    let f = Fx {
+        events: vec![ev(1, 5.0, spot_pool(), 1.0)],
+        ..Fx::default()
+    };
+    let out = driver(f, Box::new(Drain::default())).run().unwrap();
+    let d = &out.driver;
+    let i0 = d.instances().next().unwrap();
+    assert_eq!(i0.end, Some((125.0, EndKind::ProviderKill)));
+    assert!(i0.workers.is_empty());
+    // No kill reports at 125 (nothing left to kill).
+    assert!(!d.trace.iter().any(|s| s == "kill_report@125"));
+}
+
+/// Advancing the engine past a pending engine event is a bug and is asserted.
+#[test]
+#[should_panic(expected = "advance_to")]
+fn advance_past_pending_engine_event_panics() {
+    let mut d = driver(Fx::default(), Box::new(Drain::default()));
+    let rel = releases(&[(0.0, 64, 5)], 1000.0).pop().unwrap();
+    d.engine
+        .submit(crate::workload::blocks::to_il_request(&rel, 16, 5).unwrap());
+    d.external_step(5.0).unwrap();
+}
+
+/// Every kill at t — deadline kills included — is followed by stepping its reports before
+/// on_kill.
+#[test]
+fn deadline_kill_reports_before_on_kill() {
+    let (pol, log) = logged(Drain::default(), false);
+    let f = Fx {
+        reqs: busy_reqs(10, 0.0, 0.1),
+        max_num_seqs: 4,
+        events: vec![ev(1, 1.0, spot_pool(), 1.0)],
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        notice: Some(Arc::new(FixedLead(2.0))),
+        ..Fx::default()
+    };
+    let out = driver(f, pol).run().unwrap();
+    let tr = &out.driver.trace;
+    let k = pos(tr, "kill:0");
+    let rep = tr[k + 1..].iter().position(|s| s == "kill_report@3").unwrap() + k + 1;
+    let on_kill = pos(tr, "on_kill:0");
+    assert!(rep < on_kill, "{tr:#?}");
+    let log = log.lock().unwrap();
+    let ok = log.iter().position(|s| s.starts_with("on_kill:0:false")).unwrap();
+    assert!(log[ok + 1].starts_with("on_failed:"), "{log:?}");
+    assert_no_dup_or_loss(&out.driver);
+}
+
+struct FixedLead(f64);
+impl NoticeModel for FixedLead {
+    fn notice(&self, _: &PoolEvent, _: &InstanceSlot, _: u64) -> Notice {
+        Notice {
+            lead_s: self.0,
+            action: spotlab_core::DeadlineAction::Terminate,
+            early_signal_s: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ctx contract
+
+struct BadResubmit;
+impl RecoveryPolicy for BadResubmit {
+    fn name(&self) -> &'static str {
+        "bad"
+    }
+    fn on_notice(&mut self, ctx: &mut dyn Ctx, _: InstanceId, _: Time) {
+        ctx.resubmit(&[RequestId("0/00000000".into())], ctx.now());
+    }
+    fn on_kill(&mut self, _: &mut dyn Ctx, _: InstanceId, _: &[RequestId], _: bool) {}
+    fn on_ready(&mut self, _: &mut dyn Ctx, _: InstanceId) {}
+}
+
+#[test]
+fn ctx_resubmit_of_non_failed_request_is_an_error() {
+    let f = Fx {
+        reqs: busy_reqs(1, 0.0, 0.0),
+        events: vec![ev(1, 1.0, spot_pool(), 1.0)],
+        ..Fx::default()
+    };
+    let err = driver(f, Box::new(BadResubmit)).run().err().unwrap();
+    assert!(err.contains("not held failed"), "{err}");
+}
+
+struct Holder;
+impl RecoveryPolicy for Holder {
+    fn name(&self) -> &'static str {
+        "holder"
+    }
+    fn on_notice(&mut self, _: &mut dyn Ctx, _: InstanceId, _: Time) {}
+    fn on_kill(&mut self, _: &mut dyn Ctx, _: InstanceId, _: &[RequestId], _: bool) {}
+    fn on_failed(&mut self, ctx: &mut dyn Ctx, failed: &[FailedInfo]) {
+        // Drop the first, hold the rest (they time out).
+        assert!(failed.iter().all(|f| f.reason == FailKind::WorkerKilled));
+        ctx.drop_requests(&[failed[0].id.clone()]);
+    }
+    fn on_ready(&mut self, _: &mut dyn Ctx, _: InstanceId) {}
+}
+
+#[test]
+fn held_failed_requests_drop_and_t_abandon() {
+    let f = Fx {
+        reqs: busy_reqs(3, 0.0, 0.0),
+        events: vec![ev(1, 0.0005, spot_pool(), 1.0)],
+        notice: Some(Arc::new(LeadZero)),
+        fleet: vec![active(Market::Spot)],
+        t_abandon: 50.0,
+        ..Fx::default()
+    };
+    let out = driver(f, Box::new(Holder)).run().unwrap();
+    let st: Vec<Status> = out.driver.requests().iter().map(|r| r.status).collect();
+    assert_eq!(st.iter().filter(|s| **s == Status::Dropped).count(), 1, "{st:?}");
+    assert_eq!(st.iter().filter(|s| **s == Status::TimedOut).count(), 2, "{st:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// scripted single event: notice → kill → replacement, billing, no duplicate / lost requests
+
+fn scripted(policy: Box<dyn RecoveryPolicy>, fleet: Vec<FleetEntry>) -> Driver {
+    let f = Fx {
+        fleet,
+        reqs: busy_reqs(200, 0.0, 1.0),
+        max_num_seqs: 8,
+        events: vec![ev(11, 100.0, spot_pool(), 1.0)],
+        t_end: 400.0,
+        ..Fx::default()
+    };
+    driver(f, policy).run().unwrap().driver
+}
+
+fn kinds(d: &Driver, inst: u64) -> Vec<(f64, &'static str)> {
+    d.instance_events()
+        .iter()
+        .filter(|e| e.instance == Some(InstanceId(inst)))
+        .map(|e| (e.t, e.kind))
+        .collect()
+}
+
+#[test]
+fn scripted_event_drain() {
+    let d = scripted(
+        Box::new(Drain::default()),
+        vec![active(Market::Spot), active(Market::OnDemand)],
+    );
+    assert_eq!(kinds(&d, 0), vec![(100.0, "notice"), (220.0, "kill")]);
+    // Replacement: launched at 220, ready at 220 + 5 + 3 + 5.
+    assert_eq!(kinds(&d, 2), vec![(220.0, "launch"), (233.0, "ready_join")]);
+    let r = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
+    assert_eq!(r.cause_instance, Some(InstanceId(0)));
+    assert_eq!(r.cause_event_id, Some(EventId(11)));
+    assert_eq!(r.phys.slot.slot, 0);
+    check_bills(&d);
+    assert_no_dup_or_loss(&d);
+}
+
+#[test]
+fn scripted_event_replay() {
+    let d = scripted(
+        Box::new(Replay::default()),
+        vec![active(Market::Spot), active(Market::OnDemand)],
+    );
+    assert_eq!(
+        kinds(&d, 0),
+        vec![(100.0, "notice"), (100.0, "kill_workers"), (220.0, "kill")]
+    );
+    assert_eq!(kinds(&d, 2), vec![(220.0, "launch"), (233.0, "ready_join")]);
+    // Every request that was on instance 0 at the notice was replayed at 100.
+    assert!(d
+        .requests()
+        .iter()
+        .any(|r| r.recovery.iter().any(|m| m.kind == "failed" && m.t == 100.0)));
+    check_bills(&d);
+    assert_no_dup_or_loss(&d);
+}
+
+#[test]
+fn scripted_event_overprovision_fallback() {
+    let d = scripted(
+        Box::new(OverprovisionFallback::new(true)),
+        vec![
+            active(Market::Spot),
+            active(Market::OnDemand),
+            standby(Market::OnDemand),
+        ],
+    );
+    assert_eq!(kinds(&d, 0), vec![(100.0, "notice"), (220.0, "kill")]);
+    // Standby 2 promoted at the notice, serving after the promotion latency (30 s).
+    assert_eq!(kinds(&d, 2), vec![(100.0, "promote"), (130.0, "ready_join")]);
+    let sb = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
+    assert_eq!(sb.promoted_s, Some(130.0));
+    // At the kill, a spot standby replaces the promoted one: boot, load, init → standby.
+    assert_eq!(kinds(&d, 3), vec![(220.0, "launch"), (233.0, "ready_join")]);
+    let r = d.instances().find(|i| i.id() == InstanceId(3)).unwrap();
+    assert!(r.standby && r.state == LifecycleState::Standby);
+    check_bills(&d);
+    assert_no_dup_or_loss(&d);
+}
+
+/// OverprovisionFallback falls back to on-demand when spot is unavailable.
+#[test]
+fn overprovision_fallback_on_demand_when_spot_unavailable() {
+    let f = Fx {
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        reqs: busy_reqs(50, 0.0, 1.0),
+        events: vec![PoolEvent {
+            unavailable_s: Some(1000.0),
+            ..ev(3, 10.0, spot_pool(), 1.0)
+        }],
+        ..Fx::default()
+    };
+    let mut d = driver(f, Box::new(OverprovisionFallback::new(true)));
+    d.avail = Box::new(super::doubles::WindowedAvailability::new(120.0));
+    let d = d.run().unwrap().driver;
+    let r = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
+    assert_eq!(r.phys.market, Market::OnDemand);
+    assert!(d.instance_events().iter().any(|e| e.kind == "launch_unavailable"));
+    assert_no_dup_or_loss(&d);
+}
+
+fn check_bills(d: &Driver) {
+    let a = d.artifacts(true);
+    // Warm instance 0 killed at 220 (age > 1 h): no refund; billed serving [0,100), noticed
+    // [100,220) at the spot price 3.6 · 0.4 / 3600 $/s.
+    let price = 3.6 * 0.4 / 3600.0;
+    let b0 = &a.instances[0]["bill"];
+    assert_eq!(a.instances[0]["end_kind"], "provider_kill");
+    assert!((b0["refunded"].as_f64().unwrap()).abs() < 1e-12);
+    assert!((b0["noticed"].as_f64().unwrap() - 120.0 * price).abs() < 1e-9, "{b0}");
+    let total: f64 = a.instances.iter().map(|i| i["bill"]["total"].as_f64().unwrap()).sum();
+    assert!((a.summary["bill"]["total"].as_f64().unwrap() - total).abs() < 1e-9);
+    let daily: f64 = a.summary["daily"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["cost"].as_f64().unwrap())
+        .sum();
+    assert!((daily - total).abs() < 1e-9);
+    assert_eq!(a.summary["per_pool"][spot_pool().to_string()]["provider_losses"], 1);
+    assert_eq!(a.summary["per_pool"][spot_pool().to_string()]["pool_events"], 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// determinism
+
+#[test]
+fn determinism_same_inputs_same_artifacts() {
+    let run = || {
+        let d = scripted(
+            Box::new(Replay::default()),
+            vec![active(Market::Spot), active(Market::OnDemand)],
+        );
+        let a = d.artifacts(true);
+        (
+            a.summary.to_string(),
+            serde_json::to_string(&a.instances).unwrap(),
+            serde_json::to_string(&a.instance_events).unwrap(),
+            serde_json::to_string(&a.requests).unwrap(),
+        )
+    };
+    assert_eq!(run(), run());
+}
+
+// ---------------------------------------------------------------------------------------------
+// closed loop (spotlab_core::workload::sources::SessionFormSource)
+
+fn session_file(dir: &std::path::Path) -> std::path::PathBuf {
+    let mut text = String::new();
+    for s in 0..2 {
+        let mut reqs = Vec::new();
+        for k in 0..3u32 {
+            let preds = if k == 0 {
+                "[]".to_string()
+            } else {
+                format!("[{{\"id\":\"s{s}:{}\",\"gap_s\":0.5}}]", k - 1)
+            };
+            reqs.push(format!(
+                "{{\"id\":\"s{s}:{k}\",\"thread\":\"main\",\"group\":null,\"model\":\"m\",\"streaming\":true,\
+                 \"input_tokens\":{},\"output_tokens\":300,\"leaf_block\":{k},\"ext_leaf_block\":null,\
+                 \"rec_arrival_s\":{},\"rec_service_s\":1.0,\"rec_ttft_s\":null,\"preds\":{preds},\"anchor\":null}}",
+                64 * (k + 1),
+                2.0 * f64::from(k)
+            ));
+        }
+        text += &format!(
+            "{{\"session\":\"s{s}\",\"hash_ns_key\":\"s{s}\",\"rec_start_offset_s\":{},\
+             \"block_parents\":[-1,0,1],\"block_ids\":[0,1,2],\"requests\":[{}]}}\n",
+            0.5 * f64::from(s),
+            reqs.join(",")
+        );
+    }
+    let p = dir.join("s.jsonl");
+    std::fs::write(&p, text).unwrap();
+    std::fs::write(
+        dir.join("s.meta.json"),
+        r#"{"schema":"workload.session.v2","source":"t","block_size":64,"hash_scope":"session",
+            "max_context":8192,"context_policy":"none"}"#,
+    )
+    .unwrap();
+    p
+}
+
+#[test]
+fn sessions_release_after_completions_and_count_units() {
+    use spotlab_core::workload::sources::{
+        SessionComposition, SessionFile, SessionFormSource, Window,
+    };
+    let dir = std::env::temp_dir().join(format!("spotlab-drv-sess-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = Arc::new(SessionFile::open(&session_file(&dir)).unwrap());
+    let src = SessionFormSource::new(
+        file,
+        SessionComposition::Replay,
+        42,
+        Window::new(0.0, 1000.0),
+    )
+    .unwrap();
+    let mut d = driver(
+        Fx {
+            events: vec![ev(1, 0.3, spot_pool(), 1.0)],
+            notice: Some(Arc::new(LeadZero)),
+            fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+            ..Fx::default()
+        },
+        Box::new(Drain::default()),
+    );
+    d.workload = Workload::Sessions(Box::new(src));
+    let d = d.run().unwrap().driver;
+    assert_eq!(d.requests().len(), 6);
+    assert_no_dup_or_loss(&d);
+    // Each turn is released after its predecessor's completion + gap.
+    for r in d.requests() {
+        let (s, k) = r.id.0.rsplit_once(':').unwrap();
+        let k: u32 = k.parse().unwrap();
+        if k > 0 {
+            let prev = d
+                .requests()
+                .iter()
+                .find(|q| q.id.0 == format!("{s}:{}", k - 1))
+                .unwrap();
+            assert!(r.release_t >= prev.completion_t.unwrap() + 0.5 - 1e-9, "{}", r.id);
+        }
+    }
+    let a = d.artifacts_with(true, true);
+    assert_eq!(a.summary["n_counted"], 2);
+    assert_eq!(a.summary["turns_counted"], 6);
+    assert_eq!(a.summary["slo"]["loose"]["n_slo"], 2);
+    assert_eq!(a.sessions.len(), 2);
+    assert_eq!(a.sessions[0]["status"], "completed");
+    let _ = std::fs::remove_dir_all(&dir);
+}

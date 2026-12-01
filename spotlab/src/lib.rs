@@ -6,5 +6,7 @@
 
 #[cfg(feature = "aisim")]
 pub mod pricer;
+pub mod driver;
+pub mod policy;
 pub mod stats;
 pub mod workload;
