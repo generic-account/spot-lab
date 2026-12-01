@@ -11,6 +11,20 @@ keywords = ["llm", "inference", "simulator", "performance"]
 categories = ["simulation", "wasm"]
 exclude = ["pkg/", ".npmrc", "node_modules/", "calibration/"]
 
+# SPOTLAB: the spotlab crate (arch.md §11.1). Default members keep plain
+# `cargo build`/`test` (and the wasm build) on IL alone; spotlab needs
+# tools/fetch_aisim.sh first, since cargo resolves its aisim-core path
+# dependency for the whole workspace.
+#
+# The root package is a member implicitly. Listing "." in `members` would
+# make every path under the root an explicit member and defeat `exclude`
+# (cargo matches members by path prefix), so aisim-core would inherit
+# `workspace.package` from this manifest instead of AISim's own workspace.
+[workspace]
+members = ["spotlab"]
+default-members = ["."]
+exclude = ["third_party", "tools/aisim_probe"]
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 

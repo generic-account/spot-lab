@@ -1,0 +1,32 @@
+# Qwen/Qwen3-8B (dense GQA), from the HF config.json: 36 layers, hidden
+# 4096, 32 q / 8 kv heads, head_dim 128, MLP intermediate 12288, vocab
+# 151936 (untied embeddings), max_position_embeddings 40960, bf16.
+#
+# With SpotLab's AisimPricer the roofline only supplies utilisation figures;
+# what matters for the run is the KV footprint (36 x 8 x 128 x 2 x 2 B =
+# 147,456 B/token) and max_seq_len (the context policy's max_context).
+#
+# Params (computed):
+#   attn/layer = 4096*4096*2 + 4096*1024*2 = 41_943_040
+#   mlp/layer  = 3*4096*12288           = 150_994_944
+#   lm_head    = 151936*4096            = 622_329_856
+#   active     = 36*(attn+mlp) + lm_head = 7_568_239_360
+#   resident   = active + embeddings     = 8_190_569_216
+
+name = "Qwen3-8B"
+hidden_dim = 4096
+max_seq_len = 40960
+attention_precision = "bf16"
+
+[[weights]]
+precision = "bf16"
+active_params = 7568239360
+resident_params = 8190569216
+
+[[layers]]
+kind = "attention"
+count = 36
+heads = 32
+head_dim = 128
+kv_heads = 8
+kv_precision = "bf16"
