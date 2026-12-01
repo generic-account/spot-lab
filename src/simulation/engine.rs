@@ -3716,3 +3716,8 @@ mod tests {
         assert!((load + after_load - load.max(compute)).abs() < 1e-12);
     }
 }
+
+// SPOTLAB: tests of the SpotLab patches.
+#[cfg(test)]
+#[path = "spotlab_tests.rs"]
+mod spotlab_tests;

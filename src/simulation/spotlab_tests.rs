@@ -1,0 +1,476 @@
+//! SPOTLAB: tests for the SpotLab engine patches (arch.md §11.2): 1 (first
+//! token delivery under P/D), 3 (`add_worker_at` / `join_worker_at`), 5
+//! (`take_unstarted`) and 6 (`Engine::memory`). A child module of the
+//! engine, so it can look inside workers' queues.
+
+use super::*;
+use crate::config::{
+    DisaggTopology, FabricConfig, FabricLink, HardwareConfig, LayerClass, MemoryConfig,
+    ParallelConfig, Precision, WeightStream,
+};
+use crate::scheduler::SchedulingPolicy;
+use std::collections::HashMap;
+
+fn model() -> ModelSpec {
+    ModelSpec {
+        name: "test-dense".into(),
+        hidden_dim: 1024,
+        max_seq_len: 4096,
+        attention_precision: Precision::Bf16,
+        activation_bytes: 2,
+        weights: vec![WeightStream {
+            scale: None,
+            precision: Precision::Bf16,
+            active_params: 1_000_000_000,
+            resident_params: 1_000_000_000,
+            routing: None,
+        }],
+        layers: vec![LayerClass::Attention {
+            count: 8,
+            heads: 8,
+            head_dim: 128,
+            kv_heads: 8,
+            kv_shared: false,
+            window: 0,
+            kv_precision: Precision::Bf16,
+        }],
+    }
+}
+
+fn scheduler(max_num_seqs: u32) -> SchedulerConfig {
+    SchedulerConfig {
+        max_num_batched_tokens: 8192,
+        max_num_seqs,
+        max_waiting: 0,
+        enable_chunked_prefill: false,
+        mix_prefill_with_decode: true,
+        overlap_schedule: false,
+        prefill_delayer_max_passes: 0,
+        idle_pass_s: 0.0,
+        long_prefill_decode_interval: 0,
+        long_prefill_min_tokens: 262_144,
+        long_prefill_token_threshold: 0,
+        max_num_partial_prefills: 1,
+        block_size: 16,
+        gpu_memory_utilization: 0.9,
+        kv_cache_capacity: 512 * model().kv_storage_bytes(16),
+        max_model_len: None,
+        policy: SchedulingPolicy::FCFS,
+        enable_preemption_free: false,
+        enable_cascade_attention: false,
+        balance_set: None,
+    }
+}
+
+/// `num_workers` one-GPU workers on nodes of `gpus_per_node` GPUs.
+fn cluster(num_workers: u32, gpus_per_node: u32) -> ClusterSpec {
+    let mut c: ClusterSpec = toml::from_str("hardware = \"b200\"").unwrap();
+    c.hardware = HardwareConfig {
+        name: "test".into(),
+        flops_fp4: None,
+        flops_fp8: None,
+        flops_bf16: Some(1e15),
+        flops_fp16: Some(1e15),
+        memory_bandwidth: 1e12,
+        memory_capacity: 80_000_000_000,
+        memory: None,
+        fabric: Some(FabricConfig {
+            gpus_per_node,
+            scale_up: FabricLink {
+                bandwidth: 4e11,
+                latency: 2e-6,
+                in_network_reduction: false,
+            },
+            scale_out: None,
+        }),
+    };
+    c.parallel = ParallelConfig::default();
+    c.num_workers = num_workers;
+    c.memory = MemoryConfig::default();
+    c
+}
+
+fn aggregated(num_workers: u32, gpus_per_node: u32, max_num_seqs: u32) -> Engine {
+    Engine::new(
+        Topology::aggregated(
+            cluster(num_workers, gpus_per_node),
+            model(),
+            scheduler(max_num_seqs),
+        )
+        .unwrap()
+        .with_router(&RouterConfig::RoundRobin {}),
+    )
+}
+
+fn disagg(prefill: u32, decode: u32, link_bw: f64, max_num_seqs: u32) -> Engine {
+    let topo = DisaggTopology {
+        prefill: cluster(prefill, 1),
+        decode: cluster(decode, 1),
+        kv_link_bw: Some(link_bw),
+    };
+    Engine::new(
+        Topology::from_disagg(&topo, model(), scheduler(max_num_seqs))
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    )
+}
+
+fn node(e: &Engine, w: WorkerId) -> usize {
+    e.memory().lock().unwrap().node_of(w.0 as usize)
+}
+
+/// Step until idle, collecting every outcome.
+fn run(e: &mut Engine) -> Vec<StepOutcome> {
+    let mut out = Vec::new();
+    while !e.is_idle() {
+        out.push(e.step().unwrap());
+    }
+    out
+}
+
+fn completions(outcomes: &[StepOutcome]) -> Vec<RequestTiming> {
+    let mut done: Vec<RequestTiming> = outcomes
+        .iter()
+        .flat_map(|o| o.completions.iter().cloned())
+        .collect();
+    done.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+    done
+}
+
+fn ids<'a>(reqs: impl IntoIterator<Item = &'a Request>) -> Vec<String> {
+    reqs.into_iter().map(|r| r.request_id.clone()).collect()
+}
+
+// ----------------------------------------------------------------------
+// Patch 1: first token delivery under P/D
+
+/// A decode worker killed after the client got the first token: the
+/// resubmitted request re-prefills, hands off a second time, and finishes
+/// with the original first-token time and exactly its target of tokens.
+#[test]
+fn p1_decode_kill_keeps_the_delivered_first_token() {
+    let fresh = || {
+        let mut e = disagg(1, 2, 1e10, 16);
+        e.submit(Request::new("a".into(), 0, 0.0, 512, 32));
+        e
+    };
+    // Unperturbed run: when the first token reached the client.
+    let mut base = fresh();
+    let done = completions(&run(&mut base));
+    assert_eq!(done.len(), 1);
+    let (first, end) = (done[0].first_token_time, done[0].completion_time);
+    let victim = WorkerId(done[0].worker.unwrap());
+    assert!(first > done[0].prefill_done_time, "it travels with the KV");
+
+    let mut e = fresh();
+    let kill_at = first + (end - first) / 2.0;
+    while e.next_event_time().unwrap() < kill_at {
+        e.step().unwrap();
+    }
+    e.kill_worker(e.decode_pool().unwrap(), victim).unwrap();
+    let out = e.step().unwrap();
+    assert_eq!(out.failed.len(), 1);
+    let failed = out.failed.into_iter().next().unwrap().request;
+    let delivered = failed.num_output_tokens;
+    assert!(delivered > 1 && delivered < 32, "{delivered}");
+    assert_eq!(failed.first_token_time, Some(first));
+    e.submit(failed);
+    let outcomes = run(&mut e);
+    let after: u32 = outcomes
+        .iter()
+        .filter_map(|o| o.iteration.as_ref())
+        .flat_map(|it| it.progress.iter())
+        .filter(|p| p.request_id == "a")
+        .map(|p| p.num_output)
+        .sum();
+    assert_eq!(after, 32 - delivered, "no token produced twice");
+    let done = completions(&outcomes);
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].num_output_tokens, 32);
+    assert_eq!(done[0].first_token_time, first, "not the second hand-off");
+    assert!(done[0].handoff_done_time > kill_at);
+}
+
+/// A prefill worker killed while its hand-off is on the link: the first
+/// token rode with that KV, so the client never got it. The request comes
+/// back with no output and no first-token time; resubmitted, it delivers
+/// its first token on its (first completed) hand-off.
+#[test]
+fn p1_prefill_kill_mid_handoff_forgets_the_undelivered_first_token() {
+    let mut e = disagg(2, 1, 5e8, 16);
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 8));
+    while e.handoffs_in_flight() == 0 {
+        e.step().unwrap();
+    }
+    // The prefill pass is over: the token exists on the prefill side.
+    let src = e.handoff_source["a"];
+    assert_eq!(e.parked["a"].0.num_output_tokens, 1);
+    assert!(e.parked["a"].0.first_token_time.is_some());
+    let kill_at = e.current_time();
+    e.kill_worker(e.entry_pool(), WorkerId(src as u32)).unwrap();
+    let out = e.step().unwrap();
+    assert_eq!(out.failed.len(), 1);
+    let failed = &out.failed[0].request;
+    assert_eq!(failed.num_output_tokens, 0);
+    assert_eq!(failed.first_token_time, None);
+    assert_eq!(failed.handoff_done_time, None);
+    e.submit(out.failed[0].request.clone());
+    let done = completions(&run(&mut e));
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].num_output_tokens, 8);
+    assert!(done[0].first_token_time > kill_at);
+    assert_eq!(done[0].first_token_time, done[0].handoff_done_time);
+}
+
+/// No decoder takes the hand-off: the request fails without the token.
+#[test]
+fn p1_handoff_to_an_empty_decode_pool_hands_back_no_output() {
+    let mut e = disagg(1, 1, 1e10, 16);
+    let decode = e.decode_pool().unwrap();
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 8));
+    e.drain_worker(decode, WorkerId(1)).unwrap();
+    let mut failed = Vec::new();
+    while !e.is_idle() {
+        failed.extend(e.step().unwrap().failed);
+    }
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].reason, FailureReason::NoWorker);
+    assert_eq!(failed[0].request.num_output_tokens, 0);
+    assert_eq!(failed[0].request.first_token_time, None);
+}
+
+// ----------------------------------------------------------------------
+// Patches 3 and 6: placement and deferred join
+
+#[test]
+fn p3_placement_fresh_node_and_existing_node() {
+    let mut e = aggregated(1, 4, 16);
+    assert_eq!(node(&e, WorkerId(0)), 0);
+    let a = e.add_worker_at(0, Placement::FreshNode, Some(0.0)).unwrap();
+    assert_eq!(node(&e, a), 1, "a fresh node, though node 0 has room");
+    let b = e.add_worker_at(0, Placement::FreshNode, None).unwrap();
+    assert_eq!(node(&e, b), 2);
+    let c = e.add_worker_at(0, Placement::Node(1), None).unwrap();
+    assert_eq!(node(&e, c), 1);
+    for _ in 0..2 {
+        let w = e.add_worker_at(0, Placement::Node(1), None).unwrap();
+        assert_eq!(node(&e, w), 1);
+    }
+    let n = e.pool_members(0).len();
+    assert!(
+        e.add_worker_at(0, Placement::Node(1), None).is_err(),
+        "full"
+    );
+    assert!(
+        e.add_worker_at(0, Placement::Node(9), None).is_err(),
+        "unused"
+    );
+    assert!(e.add_worker_at(3, Placement::FreshNode, None).is_err());
+    assert_eq!(
+        e.pool_members(0).len(),
+        n,
+        "a refused placement adds nothing"
+    );
+    // A node whose workers are all gone (its instance was killed) takes
+    // nothing more, and a fresh node never reuses it.
+    e.kill_worker(0, b).unwrap();
+    assert!(e.add_worker_at(0, Placement::Node(2), None).is_err());
+    let d = e.add_worker_at(0, Placement::FreshNode, None).unwrap();
+    assert_eq!(node(&e, d), 3);
+    // `Engine::memory` is the topology's graph.
+    assert!(std::sync::Arc::ptr_eq(e.memory(), e.topology.memory()));
+}
+
+#[test]
+fn p3_node_placement_refuses_another_pools_node() {
+    let mut e = disagg(1, 1, 1e10, 16);
+    let decode = e.decode_pool().unwrap();
+    let (p_node, d_node) = (node(&e, WorkerId(0)), node(&e, WorkerId(1)));
+    assert_ne!(p_node, d_node);
+    assert!(e
+        .add_worker_at(e.entry_pool(), Placement::Node(d_node), None)
+        .is_err());
+    // One GPU per node: the pool's own node is full too.
+    assert!(e
+        .add_worker_at(decode, Placement::Node(d_node), None)
+        .is_err());
+    // A fresh decode worker reaches the prefill pool and serves.
+    let w = e
+        .add_worker_at(decode, Placement::FreshNode, Some(0.0))
+        .unwrap();
+    e.kill_worker(decode, WorkerId(1)).unwrap();
+    e.submit(Request::new("a".into(), 0, 0.0, 256, 8));
+    let done = completions(&run(&mut e));
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].worker, Some(w.0));
+}
+
+#[test]
+fn p3_a_starting_worker_gets_no_work_until_its_deferred_join() {
+    let mut e = aggregated(1, 1, 16);
+    let s = e.add_worker_at(0, Placement::FreshNode, None).unwrap();
+    assert_eq!(e.worker_state(s), Some(WorkerState::Starting));
+    for i in 0..6 {
+        e.submit(Request::new(format!("r{i}"), 0, i as f64 * 0.01, 64, 4));
+    }
+    let outcomes = run(&mut e);
+    assert!(outcomes.iter().all(|o| o.worker_event.is_none()));
+    let done = completions(&outcomes);
+    assert_eq!(done.len(), 6);
+    assert!(done.iter().all(|t| t.worker == Some(0)), "{done:?}");
+    assert_eq!(e.worker_state(s), Some(WorkerState::Starting));
+    assert!(
+        e.join_worker_at(WorkerId(0), 1.0).is_err(),
+        "already active"
+    );
+    assert!(e.join_worker_at(WorkerId(42), 1.0).is_err());
+
+    let t = e.current_time() + 1.0;
+    e.join_worker_at(s, t).unwrap();
+    assert!(e.join_worker_at(s, t + 1.0).is_err(), "already scheduled");
+    // `add_worker` schedules its join itself.
+    let legacy = e.add_worker(0, t + 5.0).unwrap();
+    assert!(e.join_worker_at(legacy, t).is_err());
+    e.kill_worker(0, legacy).unwrap();
+
+    for i in 0..4 {
+        e.submit(Request::new(format!("q{i}"), 0, t + i as f64 * 0.01, 64, 4));
+    }
+    let outcomes = run(&mut e);
+    let joined: Vec<(f64, WorkerEvent)> = outcomes
+        .iter()
+        .filter_map(|o| o.worker_event.map(|w| (o.time, w)))
+        .filter(|(_, w)| matches!(w, WorkerEvent::Joined { .. }))
+        .collect();
+    assert_eq!(
+        joined,
+        vec![(t, WorkerEvent::Joined { pool: 0, worker: s })]
+    );
+    assert_eq!(e.worker_state(s), Some(WorkerState::Active));
+    let done = completions(&outcomes);
+    assert_eq!(done.len(), 4);
+    assert!(done.iter().any(|d| d.worker == Some(s.0)), "{done:?}");
+}
+
+#[test]
+fn p3_killing_a_starting_worker_is_clean() {
+    let mut e = aggregated(1, 1, 16);
+    let s = e.add_worker_at(0, Placement::FreshNode, None).unwrap();
+    e.kill_worker(0, s).unwrap();
+    assert_eq!(e.worker_state(s), None);
+    let out = e.step().unwrap();
+    assert_eq!(out.kind, StepKind::WorkerRemoved);
+    assert_eq!(
+        out.worker_event,
+        Some(WorkerEvent::Removed {
+            pool: 0,
+            worker: s,
+            killed: true
+        })
+    );
+    assert!(out.failed.is_empty());
+    assert!(e.is_idle());
+    assert_eq!(e.current_time(), 0.0);
+    assert!(e.join_worker_at(s, 1.0).is_err());
+    // The pool carries on with the worker it had.
+    e.submit(Request::new("a".into(), 0, 0.0, 64, 4));
+    let done = completions(&run(&mut e));
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].worker, Some(0));
+}
+
+// ----------------------------------------------------------------------
+// Patch 5: take_unstarted
+
+fn queue_ids(e: &Engine, pool: PoolId, slot: usize) -> (Vec<String>, Vec<String>) {
+    let s = &e.topology.pools[pool].worker(slot).scheduler;
+    (ids(s.running()), ids(s.waiting()))
+}
+
+#[test]
+fn p5_unstarted_requests_move_and_finish_exactly_once() {
+    let mut e = aggregated(2, 1, 2);
+    for i in 0..12 {
+        e.submit(Request::new(format!("r{i:02}"), 0, 0.0, 200, 20));
+    }
+    // Run until worker 1 has run a pass and still has a queue.
+    loop {
+        let out = e.step().unwrap();
+        if out.iteration.as_ref().is_some_and(|it| it.worker == 1) {
+            break;
+        }
+    }
+    let (running, waiting) = queue_ids(&e, 0, 1);
+    assert_eq!(running.len(), 2);
+    assert_eq!(waiting.len(), 4);
+    e.drain_worker(0, WorkerId(1)).unwrap();
+    let taken = e.take_unstarted(0, WorkerId(1)).unwrap();
+    assert_eq!(ids(&taken), waiting);
+    for r in &taken {
+        assert_eq!(r.worker, None);
+        assert_eq!(r.num_computed_tokens, 0);
+        assert_eq!(r.num_output_tokens, 0);
+        assert!(r.kv_blocks.is_empty());
+    }
+    let (still_running, still_waiting) = queue_ids(&e, 0, 1);
+    assert_eq!(still_running, running, "started requests are untouched");
+    assert!(still_waiting.is_empty());
+    assert!(e.take_unstarted(0, WorkerId(1)).unwrap().is_empty());
+    assert!(e.take_unstarted(1, WorkerId(1)).is_err(), "no pool 1");
+
+    for r in taken {
+        e.submit(r);
+    }
+    let outcomes = run(&mut e);
+    let done = completions(&outcomes);
+    assert_eq!(done.len(), 12, "each exactly once");
+    let by_id: HashMap<&str, &RequestTiming> =
+        done.iter().map(|t| (t.request_id.as_str(), t)).collect();
+    assert_eq!(by_id.len(), 12);
+    for t in &done {
+        assert_eq!(t.num_output_tokens, 20);
+        if waiting.contains(&t.request_id) {
+            assert_eq!(t.worker, Some(0));
+        }
+        if running.contains(&t.request_id) {
+            assert_eq!(t.worker, Some(1));
+        }
+    }
+    // Drained of what it had started, worker 1 retires.
+    assert!(outcomes.iter().any(|o| o.worker_event
+        == Some(WorkerEvent::Removed {
+            pool: 0,
+            worker: WorkerId(1),
+            killed: false
+        })));
+}
+
+#[test]
+fn p5_disaggregated_takes_only_from_the_prefill_side() {
+    let mut e = disagg(2, 1, 5e8, 2);
+    let decode = e.decode_pool().unwrap();
+    for i in 0..10 {
+        e.submit(Request::new(format!("r{i}"), 0, 0.0, 512, 6));
+    }
+    while e.handoffs_in_flight() < 2 {
+        e.step().unwrap();
+    }
+    let in_flight = e.handoffs_in_flight();
+    let (_, waiting) = queue_ids(&e, 0, 1);
+    assert!(!waiting.is_empty());
+    // Nothing on a decode worker is unstarted.
+    assert!(e.take_unstarted(decode, WorkerId(2)).unwrap().is_empty());
+    e.drain_worker(0, WorkerId(1)).unwrap();
+    let taken = e.take_unstarted(0, WorkerId(1)).unwrap();
+    assert_eq!(ids(&taken), waiting);
+    assert_eq!(e.handoffs_in_flight(), in_flight, "hand-offs untouched");
+    for r in taken {
+        e.submit(r);
+    }
+    let outcomes = run(&mut e);
+    assert!(outcomes.iter().all(|o| o.failed.is_empty()));
+    let done = completions(&outcomes);
+    assert_eq!(done.len(), 10, "each exactly once");
+    assert!(done.iter().all(|t| t.num_output_tokens == 6));
+    assert_eq!(e.kv_cache_util(), 0.0);
+}

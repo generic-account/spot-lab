@@ -2942,4 +2942,42 @@ mod tests {
         assert!(done.kv_blocks.is_empty());
         assert!(scheduler.kv_cache_manager().num_free_blocks() > free_before);
     }
+
+    // SPOTLAB: patch 5.
+    #[test]
+    fn take_unstarted_takes_only_waiting_requests_that_never_ran_here() {
+        let mut s = create_test_scheduler();
+        s.add_request(create_test_request("run", 64, 4));
+        let d = s.schedule(0.0);
+        apply(&mut s, &d, 0.1);
+        assert_eq!(running_ids(&s), vec!["run"]);
+        s.add_request(create_test_request("fresh", 64, 4));
+        // A preempted request waiting to resume ran a pass here.
+        let mut resumed = create_test_request("resumed", 64, 4);
+        resumed.last_pass = Some((0.1, 1));
+        resumed.num_output_tokens = 1;
+        s.waiting.push_back(resumed);
+        // A waiting request holding the blocks a promotion landed in.
+        let mut holding = create_test_request("holding", 64, 4);
+        holding.kv_blocks.extend(2);
+        holding.num_computed_tokens = 32;
+        s.waiting.push_back(holding);
+        // A resubmitted request (lost its worker) is unstarted again.
+        let mut again = create_test_request("again", 64, 4);
+        again.record_generated_tokens(64, 0.05);
+        again.last_pass = Some((0.05, 1));
+        again.lose_worker(0.2);
+        assert_eq!(again.num_output_tokens, 1);
+        s.add_request(again);
+        let taken: Vec<String> = s
+            .take_unstarted()
+            .into_iter()
+            .map(|r| r.request_id)
+            .collect();
+        assert_eq!(taken, vec!["fresh", "again"]);
+        let waiting: Vec<&str> = s.waiting().iter().map(|r| r.request_id.as_str()).collect();
+        assert_eq!(waiting, vec!["resumed", "holding"]);
+        assert_eq!(running_ids(&s), vec!["run"]);
+        assert!(s.take_unstarted().is_empty());
+    }
 }
