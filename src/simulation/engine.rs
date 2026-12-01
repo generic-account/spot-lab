@@ -894,6 +894,9 @@ pub struct StepOutcome {
     pub failed: Vec<FailedRequest>,
     /// The membership change this step made, if any.
     pub worker_event: Option<WorkerEvent>,
+    /// SPOTLAB: patch 11. Output tokens that reached the client since the
+    /// previous step, in commit order (see [`CommittedTokens`]).
+    pub committed: Vec<CommittedTokens>,
 }
 
 impl StepOutcome {
@@ -905,8 +908,40 @@ impl StepOutcome {
             completions: Vec::new(),
             failed: Vec::new(),
             worker_event: None,
+            committed: Vec::new(),
         }
     }
+}
+
+/// SPOTLAB: patch 11. Output tokens of one request that committed at
+/// `t_end`: the end of the pass that produced them, reported once that
+/// pass is over and was not rolled back by a kill. On a disaggregated
+/// topology the first token commits with the request's first completed
+/// hand-off (patch 1), not with the prefill pass. Per request, the
+/// `tokens` of every report sum to the output it delivered: its
+/// [`RequestTiming::num_output_tokens`] when it completes, or a failed
+/// request's [`Request::num_output_tokens`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommittedTokens {
+    pub request_id: String,
+    pub tokens: u32,
+    pub t_end: f64,
+}
+
+/// SPOTLAB: patch 11. The output tokens a pass of the group led by
+/// `(pool, leader)` produces, held until the pass ends (or a kill rolls
+/// them back).
+#[derive(Debug)]
+struct PendingPass {
+    pool: PoolId,
+    leader: usize,
+    t_end: f64,
+    /// `(request id, tokens)` per request that produced output.
+    tokens: Vec<(String, u32)>,
+    /// An overlap scheduler's deferred first token: produced by a pass
+    /// that already ended, so a kill does not take it back (it commits at
+    /// the kill instead).
+    produced: bool,
 }
 
 /// SPOTLAB: patch 3. Where [`Engine::add_worker_at`] puts a new replica's
@@ -971,6 +1006,10 @@ pub struct Engine {
     /// Buffers every iteration fills and empties, kept so a step allocates
     /// only what it hands back.
     scratch: IterationScratch,
+    /// SPOTLAB: patch 11. Passes whose tokens have not committed yet, and
+    /// tokens committed since the last step.
+    pending_passes: Vec<PendingPass>,
+    committed: Vec<CommittedTokens>,
 }
 
 /// Per-iteration working buffers (see [`Engine::run_iteration`]); empty
@@ -1031,6 +1070,8 @@ impl Engine {
             completed: Vec::new(),
             draining: Vec::new(),
             scratch: IterationScratch::default(),
+            pending_passes: Vec::new(),
+            committed: Vec::new(),
         }
     }
 
@@ -1499,6 +1540,9 @@ impl Engine {
     pub fn kill_worker(&mut self, pool: PoolId, worker: WorkerId) -> Result<(), String> {
         let leader = self.lifecycle_slot(pool, worker)?;
         let now = self.current_time;
+        // SPOTLAB: patch 11. Passes ended by now committed; the one still
+        // running never does.
+        self.settle_passes(pool, leader, true);
         let members = self.topology.pools[pool].members_of(leader).to_vec();
         let ranks: Vec<WorkerId> = members
             .iter()
@@ -1721,6 +1765,9 @@ impl Engine {
             self.prefetch_armed[pool][m] = None;
         }
         self.draining.retain(|&d| d != (pool, leader));
+        // SPOTLAB: patch 11. Settled by a kill; a drained replica has none.
+        self.pending_passes
+            .retain(|p| p.pool != pool || p.leader != leader);
         self.events.retain(|e| match &e.kind {
             EventKind::WorkerReady { pool: p, worker: w }
             | EventKind::PrefetchDue { pool: p, worker: w }
@@ -2245,6 +2292,7 @@ impl Engine {
         self.check_draining();
         outcome.failed = std::mem::take(&mut self.failed);
         outcome.completions.append(&mut self.completed);
+        outcome.committed = std::mem::take(&mut self.committed);
         Ok(outcome)
     }
 
@@ -2469,6 +2517,12 @@ impl Engine {
                     for id in &ids {
                         w.scheduler.defer_first_token(id, end);
                     }
+                    // SPOTLAB: patch 11. The first token commits when the
+                    // client sees it.
+                    for id in &ids {
+                        self.defer_commit(pool, worker, id, end);
+                    }
+                    let w = self.topology.pools[pool].worker_mut(m);
                     w.prefilled.extend(ids);
                     w.prefilled_at = end;
                 }
@@ -2558,7 +2612,67 @@ impl Engine {
             }
         }
         self.scratch.group = members;
+        // SPOTLAB: patch 11. The previous pass ended now: its tokens commit.
+        self.settle_passes(pool, worker, false);
         (outcome.iteration, timings)
+    }
+
+    /// SPOTLAB: patch 11. Commit the tokens of the passes of the group led
+    /// by `(pool, leader)` that ended by now. With `killed` (the group is
+    /// gone), take back the rest, as [`Request::lose_worker`] does, except
+    /// an overlap scheduler's deferred first tokens: produced by a pass
+    /// that ended, they commit at the kill.
+    fn settle_passes(&mut self, pool: PoolId, leader: usize, killed: bool) {
+        let now = self.current_time;
+        let mut i = 0;
+        while i < self.pending_passes.len() {
+            let p = &self.pending_passes[i];
+            if p.pool != pool || p.leader != leader || (p.t_end > now && !killed) {
+                i += 1;
+                continue;
+            }
+            let p = self.pending_passes.remove(i);
+            let at = if p.t_end <= now {
+                p.t_end
+            } else if p.produced {
+                now
+            } else {
+                continue;
+            };
+            self.committed
+                .extend(
+                    p.tokens
+                        .into_iter()
+                        .map(|(request_id, tokens)| CommittedTokens {
+                            request_id,
+                            tokens,
+                            t_end: at,
+                        }),
+                );
+        }
+    }
+
+    /// SPOTLAB: patch 11. Under an overlap scheduler, `id`'s first token,
+    /// produced by the group's pass that ended now, reaches the client at
+    /// `at` (see [`Scheduler::defer_first_token`]): commit it then.
+    fn defer_commit(&mut self, pool: PoolId, leader: usize, id: &str, at: f64) {
+        let now = self.current_time;
+        for p in self.pending_passes.iter_mut() {
+            if p.pool != pool || p.leader != leader || p.t_end > now {
+                continue;
+            }
+            if let Some(k) = p.tokens.iter().position(|(r, _)| r == id) {
+                let (request_id, tokens) = p.tokens.remove(k);
+                self.pending_passes.push(PendingPass {
+                    pool,
+                    leader,
+                    t_end: at,
+                    tokens: vec![(request_id, tokens)],
+                    produced: true,
+                });
+                return;
+            }
+        }
     }
 
     /// The step kinds a DP replica tries, in order, for its next lockstep
@@ -2869,6 +2983,9 @@ impl Engine {
         }
         let end_time = now + iter_time;
 
+        // SPOTLAB: patch 11. The output this pass produces, committed when
+        // it ends.
+        let mut pass_tokens: Vec<(String, u32)> = Vec::new();
         for (j, &(m, idx, tokens)) in entries.iter().enumerate() {
             // Decode: advance by the verified tokens (bonus + accepted), NOT
             // the verify width (`num_tokens` = 1 + draft, the cost). Prefill
@@ -2881,6 +2998,15 @@ impl Engine {
             };
             let w = self.topology.pools[pool].worker_mut(m);
             progress[j].num_output = w.scheduler.record_progress(idx, adv, end_time);
+            // SPOTLAB: patch 11. A prefill pool's first token travels with
+            // the hand-off (committed by `deliver_drained`), unless the
+            // request ends here.
+            if progress[j].num_output > 0
+                && (!matches!(role, PoolRole::DisaggPrefill)
+                    || w.scheduler.running()[idx].is_finished())
+            {
+                pass_tokens.push((progress[j].request_id.clone(), progress[j].num_output));
+            }
             // A first token: the router hears of it when the pass ends. A
             // prefill pool's hand-offs report theirs as they leave.
             if progress[j].was_prefill && progress[j].num_output > 0 {
@@ -2894,6 +3020,16 @@ impl Engine {
                     w.prefilled_at = end_time;
                 }
             }
+        }
+
+        if !pass_tokens.is_empty() {
+            self.pending_passes.push(PendingPass {
+                pool,
+                leader: worker,
+                t_end: end_time,
+                tokens: pass_tokens,
+                produced: false,
+            });
         }
 
         // A chunk of a long prompt with chunks left: no rank prefills for the
@@ -3282,6 +3418,14 @@ impl Engine {
             // sees it. Decode-side TPOT then runs from here.
             if first {
                 req.first_token_time = Some(now);
+                // SPOTLAB: patch 11. The first token commits with the KV.
+                if req.num_output_tokens > 0 {
+                    self.committed.push(CommittedTokens {
+                        request_id: request_id.clone(),
+                        tokens: req.num_output_tokens,
+                        t_end: now,
+                    });
+                }
             }
             self.deliver_to_worker(decode_pool, worker_idx, req);
         }

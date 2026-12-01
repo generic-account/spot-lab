@@ -1,6 +1,7 @@
 //! SPOTLAB: tests for the SpotLab engine patches (arch.md §11.2): 1 (first
 //! token delivery under P/D), 3 (`add_worker_at` / `join_worker_at`), 5
-//! (`take_unstarted`) and 6 (`Engine::memory`). A child module of the
+//! (`take_unstarted`), 6 (`Engine::memory`) and 11 (committed tokens). A
+//! child module of the
 //! engine, so it can look inside workers' queues.
 
 use super::*;
@@ -673,4 +674,142 @@ fn p2_rejects_measured_cost_and_dp_attention() {
         .err()
         .unwrap();
     assert!(err.contains("2b"), "{err}");
+}
+
+// ----------------------------------------------------------------------
+// Patch 11: committed tokens
+
+/// Every committed report, grouped by request, in report order.
+fn committed(outcomes: &[StepOutcome]) -> HashMap<String, Vec<CommittedTokens>> {
+    let mut by: HashMap<String, Vec<CommittedTokens>> = HashMap::new();
+    for o in outcomes {
+        for c in &o.committed {
+            assert!(c.t_end <= o.time + 1e-12, "reported once the pass is over");
+            by.entry(c.request_id.clone()).or_default().push(c.clone());
+        }
+    }
+    by
+}
+
+fn sum(cs: &[CommittedTokens]) -> u32 {
+    cs.iter().map(|c| c.tokens).sum()
+}
+
+/// Committed tokens add up to each request's output; the first commits at
+/// its first-token time, the last at completion, in time order between.
+#[test]
+fn p11_committed_tokens_sum_to_the_output_and_bracket_the_request() {
+    let mut e = aggregated(1, 1, 16);
+    for (i, out) in [1u32, 7, 32].iter().enumerate() {
+        e.submit(Request::new(
+            format!("r{i}"),
+            0,
+            i as f64 * 0.003,
+            300,
+            *out,
+        ));
+    }
+    let outcomes = run(&mut e);
+    let by = committed(&outcomes);
+    let done = completions(&outcomes);
+    assert_eq!(done.len(), 3);
+    for t in &done {
+        let cs = &by[&t.request_id];
+        assert_eq!(sum(cs), t.num_output_tokens, "{}", t.request_id);
+        assert_eq!(cs[0].t_end, t.first_token_time);
+        assert_eq!(cs.last().unwrap().t_end, t.completion_time);
+        assert!(cs.windows(2).all(|w| w[0].t_end < w[1].t_end));
+    }
+}
+
+/// Under an overlap scheduler the first token reaches the client a pass
+/// late; it commits then.
+#[test]
+fn p11_overlap_first_token_commits_when_the_client_sees_it() {
+    let mut sched = scheduler(16);
+    sched.overlap_schedule = true;
+    let mut e = Engine::new(
+        Topology::aggregated(cluster(1, 1), model(), sched)
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    );
+    e.submit(Request::new("a".into(), 0, 0.0, 300, 8));
+    e.submit(Request::new("b".into(), 0, 0.001, 300, 8));
+    let outcomes = run(&mut e);
+    let by = committed(&outcomes);
+    for t in completions(&outcomes) {
+        let cs = &by[&t.request_id];
+        assert_eq!(sum(cs), 8);
+        assert_eq!(
+            cs.iter().map(|c| c.t_end).fold(f64::INFINITY, f64::min),
+            t.first_token_time
+        );
+    }
+}
+
+/// A kill rolls back the pass in flight: its tokens never commit. What
+/// committed before is what the failed request carries, and after the
+/// resubmission the request's commits still add up to its target.
+#[test]
+fn p11_a_rolled_back_pass_commits_nothing() {
+    let fresh = || {
+        let mut e = aggregated(2, 1, 16);
+        e.submit(Request::new("a".into(), 0, 0.0, 512, 32));
+        e
+    };
+    let mut base = fresh();
+    let done = completions(&run(&mut base));
+    let (first, end) = (done[0].first_token_time, done[0].completion_time);
+    let victim = WorkerId(done[0].worker.unwrap());
+
+    let mut e = fresh();
+    let kill_at = first + (end - first) / 2.0;
+    let mut before = Vec::new();
+    while e.next_event_time().unwrap() < kill_at {
+        before.push(e.step().unwrap());
+    }
+    // The pass now running on the victim, which the kill interrupts.
+    let doomed = iterations(&before).last().unwrap().end_time;
+    assert!(doomed > e.current_time());
+    e.kill_worker(0, victim).unwrap();
+    let out = e.step().unwrap();
+    let failed = out.failed[0].request.clone();
+    before.push(out);
+    let by = committed(&before);
+    assert_eq!(sum(&by["a"]), failed.num_output_tokens);
+    assert!(by["a"].iter().all(|c| c.t_end <= e.current_time()));
+
+    e.submit(failed);
+    let after = run(&mut e);
+    let by_after = committed(&after);
+    assert!(by_after["a"].iter().all(|c| c.t_end != doomed));
+    assert_eq!(sum(&by["a"]) + sum(&by_after["a"]), 32);
+    assert_eq!(completions(&after)[0].num_output_tokens, 32);
+}
+
+/// Under P/D the first token commits with the completed hand-off, not
+/// with the prefill pass; a prefill killed mid hand-off commits nothing.
+#[test]
+fn p11_first_token_commits_with_the_handoff() {
+    let mut e = disagg(1, 1, 1e9, 16);
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 16));
+    let outcomes = run(&mut e);
+    let done = completions(&outcomes);
+    let cs = &committed(&outcomes)["a"];
+    assert_eq!(cs[0].tokens, 1);
+    assert_eq!(cs[0].t_end, done[0].handoff_done_time);
+    assert_eq!(cs[0].t_end, done[0].first_token_time);
+    assert!(cs[0].t_end > done[0].prefill_done_time);
+    assert_eq!(sum(cs), 16);
+
+    let mut e = disagg(1, 1, 5e8, 16);
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 16));
+    let mut outcomes = Vec::new();
+    while e.handoffs_in_flight() == 0 {
+        outcomes.push(e.step().unwrap());
+    }
+    let src = e.handoff_source["a"];
+    e.kill_worker(e.entry_pool(), WorkerId(src as u32)).unwrap();
+    outcomes.push(e.step().unwrap());
+    assert!(committed(&outcomes).is_empty());
 }
