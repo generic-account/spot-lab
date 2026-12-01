@@ -1,6 +1,16 @@
-# SpotLab schemas and core interfaces (v2)
+# SpotLab schemas and core interfaces (v3)
 
-Status: **v2, revised after adversarial review round 1.** This document makes `arch.md` §5 and §8.1 concrete enough for parallel implementation:
+Status: **v3, revised after adversarial review rounds 1 and 2.**
+
+**Freeze status:**
+
+| Part | Status |
+|---|---|
+| §0, §1.1, §1.2, §1.4 (request form), §4, §6.6 (validation), `StepPricer` / `RankBatch` | **FROZEN** |
+| §1.3 (session form), §2 (environment) | provisional; freeze at build step 3 |
+| §3 (provider), §5 beyond `[timing]`/`[workload]`/`[windows]`, §6.1–6.5, rest of §7 | provisional; freeze at build step 2 |
+
+Provisional parts may change only through coordinator review. Round-2 fixes are already applied. This document makes `arch.md` §5 and §8.1 concrete enough for parallel implementation:
 
 - **This document is authoritative** for file formats and Rust type and trait names.
 - **`arch.md` is authoritative** for semantics.
@@ -37,7 +47,7 @@ Ordering of times uses `f64::total_cmp`.
 
 | Identifier | Rule |
 |---|---|
-| File ids | Unique within their file only |
+| File ids | Unique within their file only. **Request form:** `id` = zero-padded file line index (8 digits). |
 | `RequestId` (runtime) | `"<copy_or_draw_index>/<file request id>"` |
 | `UnitId` (runtime) | `"<copy_or_draw_index>/<file session id>"` for sessions; `"<copy_or_draw_index>/<file request id>"` for open-loop requests |
 
@@ -47,7 +57,9 @@ Ordering of times uses `f64::total_cmp`.
 - the copy index under Splice;
 - the draw index under session composition.
 
-**Canonical string forms**, used in hashing and in files:
+**Ties** at equal time are broken by (copy/draw index, file line order), never by string comparison of ids.
+
+**Canonical string forms**, used in hashing and in files. Zones are zone **names** (e.g. `us-east-1a`). `PoolKey`, `Role`, `KeyNs` and `Market` (de)serialize via `Display`/`FromStr` in these forms.
 
 | Type | Form |
 |---|---|
@@ -83,14 +95,26 @@ Test vectors (`U(n)` integer, `"s"` string):
 
 | Family | Key |
 |---|---|
-| Replication seed | `key_hash(seed_base, ["rep", U(i)])` |
+| Replication seed `rep_seed` | `key_hash(seed_base, ["rep", U(i)])` |
 | Event id | `key_hash(seed, ["ev", pool, U(n)])`, n = per-pool counter |
 | Victim draw | `keyed_uniform(seed, ["victim", pool, key_ns, U(slot), U(event_id)])` |
 | Notice lead | `keyed_uniform(seed, ["notice", pool, key_ns, U(slot), U(event_id)])` |
 | Launch / availability | `keyed_uniform(seed, ["launch", pool, key_ns, U(slot), U(attempt)])` |
 | Hash namespace | §1.4 |
-| Splice offset | `keyed_uniform(seed, ["splice", U(copy)])` |
-| Session draws | `key_hash(seed, ["session", U(draw)])` for both the session choice and its start time |
+| Splice offset | `keyed_uniform(rep_seed, ["splice", U(copy)])` |
+| Session choice | `key_hash(rep_seed, ["session_pick", U(draw)])` |
+| Session inter-start gap | `keyed_uniform(rep_seed, ["session_gap", U(draw)])` |
+| Notice zero-lead draw | `keyed_uniform(rep_seed, ["notice_zero", pool, key_ns, U(slot), U(event_id)])` |
+| Event-conditioned t₀ | `keyed_uniform(rep_seed, ["t0", U(k), U(j)])` |
+| Event-conditioned victims | `keyed_uniform(rep_seed, ["ec_victims", U(k), U(j)])` |
+| Event-conditioned victim age | `keyed_uniform(rep_seed, ["ec_age", U(k), U(j), U(v)])` |
+| Injected event id | `key_hash(rep_seed, ["ec", U(k), U(j)])` |
+
+**Seed plumbing.** Every family's `seed` is `rep_seed = key_hash(seed_base, ["rep", U(i)])`, never a run id or candidate id. Selection reps are i ∈ [0, n_selection); held-out reps are [n_selection, n_selection + n_heldout).
+
+**Splice semantics.** Copy c is the source rotated by o_c = keyed_uniform(rep_seed, ["splice", U(c)]) · D (D = source duration) and shifted by c · D.
+
+**Large ids.** Generated `event_id`s exceed 2^53; readers must parse them as uint64.
 
 ### 0.6 Determinism
 
@@ -136,7 +160,7 @@ Adapters (Python, `tools/adapters/`) write these files once per (dataset, policy
 One line per request, sorted by `arrival_s`:
 
 ```json
-{ "id": "000123", "arrival_s": 27.482, "input_tokens": 6955, "output_tokens": 52, "blocks": [46, 47, 48] }
+{ "id": "00000123", "arrival_s": 27.482, "input_tokens": 6955, "output_tokens": 52, "blocks": [46, 47, 48] }
 ```
 
 - **`blocks`** are prefix-chained identities at `meta.block_size`: equal `blocks[0..=i]` means an equal token prefix through block i.
@@ -148,40 +172,51 @@ Each line is one session. Prefix identities are stored as a **per-session trie**
 
 ```json
 { "session": "7f3a:0", "hash_ns_key": "7f3a", "rec_start_offset_s": 0.0,
-  "block_parents": [-1, 0, 1, 2, 3],
+  "block_parents": [-1, 0, 1, 2, 3], "block_ids": [0, 1, 2, 3, 4],
   "requests": [
     { "id": "7f3a:0:0", "thread": "main", "group": null, "model": "claude-opus-4-8", "streaming": true,
       "input_tokens": 256, "output_tokens": 615, "leaf_block": 3, "ext_leaf_block": 4,
       "rec_arrival_s": 0.0, "rec_service_s": 12.4, "rec_ttft_s": 1.1,
-      "preds": [], "gap_s": 0.0, "anchor": null },
+      "preds": [], "anchor": null },
     { "id": "7f3a:0:1", "thread": "sub:ab12", "group": "ab12", "model": "claude-haiku-4-5", "streaming": false,
       "input_tokens": 320, "output_tokens": 80, "leaf_block": 4, "ext_leaf_block": null,
       "rec_arrival_s": 14.0, "rec_service_s": 3.1, "rec_ttft_s": null,
-      "preds": ["7f3a:0:0"], "gap_s": 1.6, "anchor": null } ] }
+      "preds": [{"id": "7f3a:0:0", "gap_s": 1.6}], "anchor": null } ] }
 ```
 
-- **`block_parents`.** Block node n has parent `block_parents[n]`, with −1 for the root. A request's blocks are the path root → `leaf_block`. The reader validates that the path length equals `ceil(input_tokens / block_size)`.
-- **`ext_leaf_block`** (optional). A trie node that extends this request's path over its own output, when a successor's prefix shows it. The reader appends the extension blocks after the input blocks, mirroring how IL's session workloads extend hashes over output. Without it, hit rates for the next turn's reuse of output are lower bounds.
+- **`block_parents`.** Block node n has parent `block_parents[n]`, with −1 for the root.
+- **`block_ids`** (required). `block_ids[n]` is the source dataset's block id for trie node n (for AgentX, the original session-local `hash_id`). Ids are unique within `hash_ns_key`, and equal ids imply equal prefixes. All parts of a split session use the original ids. A request's blocks are the path root → `leaf_block`. The reader validates that the path length equals `ceil(input_tokens / block_size)`.
+- **`ext_leaf_block`** (optional).
+  - Definition: the node at depth `len(path) + floor(output_tokens / block_size)` on the path of the **next request of the same thread**, if that path contains this request's leaf. Otherwise the deepest such node; null if there is none.
+  - The reader appends the extension blocks after the input blocks (mirroring IL session workloads), and ignores them when `input_tokens % b_kv ≠ 0`.
+  - Without it, hit rates for the next turn's reuse of output are lower bounds.
 - **Release rule:**
 
   ```
-  r_pred   = max over p ∈ preds of sim_completion(p) + gap_s
-             (gap_s = rec_arrival − max_p rec_completion(p) ≥ 0)
+  r_pred   = max over p ∈ preds of (sim_completion(p.id) + p.gap_s)        (each p.gap_s ≥ 0)
   r_anchor = sim_release(anchor.id) + anchor.offset_s
              (offset_s = rec_arrival − rec_arrival(anchor) ≥ 0)
   release  = max of the terms present; if neither: session_start + rec_arrival_s
   ```
 
-- **Adapter rule for preds and anchors.**
-  - A candidate predecessor whose recorded completion is ≤ this request's recorded arrival goes in `preds`.
-  - A candidate whose recorded completion is after the arrival is a concurrent predecessor. The one with the latest `rec_arrival` becomes the `anchor`; the others are dropped.
-  - Every pred and the anchor appear earlier in `requests`.
+- **Adapter `aisim-agentx-v1` (normative; mirrors AISim's agentx client, `docs/replay/workloads.md` §Weka client).**
+  - (a) Threads are `main`, `sub:<agent_id>` and `chain:<k>` (flattened top-level non-streaming chains).
+  - (b) First request of a child thread. Its spawning turn S is the latest main turn listed before the child.
+    - If `rec_completion(S) ≤ rec_arrival(group's earliest child)`: `preds = [{S, gap_s = rec_arrival(child) − rec_arrival(earliest child)}]`.
+    - Otherwise: `anchor = {S, offset_s = rec_arrival(child) − rec_arrival(S)}`.
+  - (c) Later requests of any thread: the pred is the previous request of the same thread, with `gap_s` = its recorded gap. If that gap is negative, use `anchor` = the previous request, with offset.
+  - (d) The joining main turn J of a group (the first main turn listed after the child that starts ≥ the child's recorded end) adds `{last request of each child, gap_s: 0}`.
+  - (e) A subagent preceded by no main turn is dropped. A chain preceded by none is spawned by the first main turn.
+  - (f) `group` = the (spawn id, join id) pair.
+  - `requests` are sorted by (`rec_arrival_s`, file order). Every pred and anchor appears earlier.
+  - **Validation test:** on a 3-session fixture with constant service time, the adapter output must reproduce AISim's agentx release times.
 - **Idle-gap split (`split_idle`).** An idle gap is a recorded interval with **no request in flight on any thread**, longer than G_idle. Splits happen only there, so no pred or anchor crosses a split.
   - Parts get session ids `<orig>:<k>`.
-  - The first request of each part has empty preds, and its `rec_arrival_s` is rebased to 0.
+  - All `rec_arrival_s` of a part are shifted so that its first request is at 0; that request has empty preds.
   - `rec_start_offset_s` records the original offset.
   - All parts keep `hash_ns_key` = the original session id.
 - **`truncate_sessions`.** Drops every request whose `rec_arrival` ≥ that of the session's first over-limit request, on all threads.
+- **Replay of the session form** starts every session at `rec_start_offset_s`. This is for tests only; experiments use the `sessions` composition.
 - **Turn.** Every request of a session, on all threads, is a turn. SLO vectors apply to all turns, including non-streaming ones (an engine-side SLO). A main-thread-only variant is reported as secondary.
 
 ### 1.4 Runtime block hashing (`spotlab::workload::blocks`)
@@ -194,8 +229,9 @@ Each line is one session. Prefix identities are stored as a **per-session trie**
 
   `hash_ns_key_or_empty` is `""` when `hash_scope = global`, and the session's `hash_ns_key` otherwise. This is the **only** namespace; every block hash derives from it.
 - **Splice sharing.** `ns_mode = "shared_prefix_ids:<ids>"` (experiment §5) maps the listed source ids to copy index 0, for the shared-system-prompt sensitivity.
+- **Source id x** is `blocks[i]` for the request form and `block_ids[n]` for the session form.
 - **Mapping to IL hashes.** Blocks at size `b_in` become IL `prompt_block_hashes` (cumulative) at the engine KV block size `b_kv`. `prompt_local_block_hashes` is left **empty**: IL falls back to sequence hashes, and local hashes are used only for KV events.
-  - **`b_in = k · b_kv`:** the sub-block j ∈ [0, k) of source id x is `key_hash(ns, ["b", U(x), U(j)])`. Full sub-blocks are emitted while `(i·k + j + 1)·b_kv ≤ tokens`.
+  - **`b_in = k · b_kv`:** the sub-block j ∈ [0, k) of source id x is `key_hash(ns, ["b", U(x), U(j)])`. Full sub-blocks are emitted while `(i·k + j + 1)·b_kv ≤ tokens`, where tokens = `input_tokens` (or `input_tokens + output_tokens` for `ext_leaf_block` extension blocks).
   - **`b_kv = k · b_in`:** merged block m is `key_hash(ns, ["m", U(x_last_in_group)])`.
   - **Partial final block:** IL convention, `div_ceil`. Its hash is `key_hash(ns, ["partial", runtime RequestId])`, so it is never shared.
   - **Other ratios** are rejected. If `b_kv < 16`, hashing is done at 16 and IL's block size is set to 16; this is recorded in the manifest.
@@ -214,10 +250,12 @@ Each line is one session. Prefix identities are stored as a **per-session trie**
 
 - **`t_s` is the reclaim epoch.** Victims are selected among instances exposed at `t_s`. Each victim is **noticed at `t_s`** and **killed at `t_s + lead`**, where `lead` comes from the notice model (§7); lead 0 means killed at `t_s`.
 - **Trace adapters whose source gives kill times** write `t_s = t_kill − nominal_lead_s` and record `"time_shift_s": nominal_lead_s` in meta.
+  - Kills equal the trace's kill times only at the nominal lead. Under alternative leads, kills move by (lead − nominal).
+  - Events with `t_s < 0` are clamped to 0 and counted in meta `clamped`.
 - **`severity`:**
   - `fraction`: each exposed instance is hit iff U < value.
   - `count`: `value` instances are hit, lowest U first.
-  - `cap_to`: the excess of live instances over `value` is hit, lowest U first.
+  - `cap_to`: n_hit = max(0, |exposed| − value), where exposed excludes noticed instances; lowest U first.
 - **`event_id`:** `key_hash(seed, ["ev", pool, U(n)])` for generated events; trace events use their file value.
 - **`shock_id`:** groups the events of one common shock across pools.
 - **Meta fields:**
@@ -323,13 +361,25 @@ model = "llama-3.1-70b"              # fixed per experiment
 provider = "providers/aws.toml"
 
 [timing]
-backend = "vllm"; backend_version = "…"; precision = "bf16"; database_mode = "SILICON"; nextn = 0
-max_batched_tokens = 8192; chunk_size = 2048; mixed_prefill = true; silicon_frac_min = 0.9
+backend = "vllm"
+backend_version = "…"
+precision = "bf16"
+database_mode = "SILICON"
+nextn = 0
+max_batched_tokens = 8192
+max_num_seqs = 256
+chunk_size = 2048
+kv_block_size = 16
+kv_blocks = 0                        # explicit KV capacity in blocks; 0 = derive (never in validation)
+mixed_prefill = true
+prefix_caching = true
+silicon_frac_min = 0.9
 
 [workload]
 file = "data/workloads/mooncake-conv.request.jsonl.zst"
 form = "request"                     # "request" | "session"
 composition = { op = "splice", copies = 26, random_offset = true, ns_mode = "per_copy" }
+# replay: composition = { op = "replay" }
 # session: composition = { op = "sessions", rate = "calibrate", reference_candidate = "<id>", utilization = 0.7 }
 
 [windows]
@@ -393,23 +443,33 @@ seed_base = 20261201
 n_selection = 10
 n_heldout = 10
 long_horizon = { min_losses = 30, min_regime_cycles = 20, ci_halfwidth = 0.05 }
-event_conditioned = { k = [1, 2, 4], t0_per_k = 30 }
+event_conditioned = { k = [1, 2, 4], t0_per_k = 30, h_rec_s = 3600 }
 artifacts = { requests = "none", flows = "none" }   # "none" | "sample:<frac>" | "full"
 
 [budget]
 cpu_hours = 40
 sec_per_sim_hour = "measured"
-reduction_rules = ["fix pd_ratio", "drop instance_types beyond first 2"]   # applied in order; declared before failure results
+reduction_rules = [{ fix = "pd_ratio", value = "1:1" }, { keep_first = "instance_types", n = 2 }]   # structured; applied in order; declared before failure results
 
 [robustness]
-headline_cells = []                  # filled before failure runs
+headline_cells = []                  # list of axis-value selectors; see rules below
 alternatives = { victim = ["count"], refund = ["none"], notice_lead_s = [30, 0], availability = ["always"], rho = ["max"] }
 ```
 
 - The run planner expands this file into one `run.v2` config per run.
-- **Run id** = `key_hash(0, [canonical_json(config)])`, where the canonical form is sorted-key JSON of the parsed config.
-- **`candidate_id`** = the hash of the deployment-only subset of the config.
-- **`env_id`** = the hash of the environment subset.
+- **Run id** = `key_hash(0, [canonical_json(config)])`, where the canonical form is sorted-key `serde_json` of the parsed config. It is computed **only in Rust**; Python reads it from the manifest.
+- **`candidate_id`** hashes all `[search.*]` choices: role, instance_type, tp, ep, pp, replicas, spot_fraction, standby, policy, pd_ratio.
+- **`env_id`** hashes `[environment]` ∪ `[lifecycle]` ∪ `[network]` ∪ provider alternatives ∪ discount.
+- **`t_end_s = "auto"`.**
+  - Computed once per `env_id` from a reference fleet, namely the largest candidate fleet in the search space, so it is identical across candidates.
+  - Failure-free runs use the same t_end as their paired environment cells.
+  - Validation runs require a number.
+- **`rate = "calibrate"`.**
+  - λ_s = u · X_ref / E[offered tokens per session], where X_ref is the completed-token throughput of `reference_candidate` in a failure-free open-loop saturation run (arrivals = 2× capacity) on rep 0.
+  - λ_s is recorded in the manifest.
+- **`headline_cells`.** The planner refuses robustness runs unless the spec hash recorded when the first failure run was planned has a non-empty `headline_cells`.
+- **Notice override.** Experiment `[environment].notice` overrides the provider `[notice]`.
+- **Optional sections.** For `modes = ["failure_free"]`, `[environment]`, `[robustness]` and `[runs].long_horizon` are optional.
 
 ---
 
@@ -427,7 +487,7 @@ The expanded single-run config.
 { "schema": "run.v2", "run_id": "…", "experiment": "…", "candidate_id": "…", "env_id": "…",
   "mode": "long_horizon", "rep": 3, "split": "selection | heldout",
   "pair": { "pair_id": "…", "arm": "base | event", "k": 2, "t0_s": 0.0, "t0_index": 0, "victim_ages_s": [], "cost_window": [0.0, 0.0] },
-  "commits": { "spotlab": "…", "aisim": "…+A1", "aic": "…" }, "aic_data_hash": "…",
+  "commits": { "spotlab": "…", "aisim": "…+A1", "aic": "…" }, "aic_data_hash": "…", "il_patches": [1, 2, 3, 5, 6],
   "timing_keys": [], "router": { "entry": "kv_aware", "decode": "kv_aware_decode" },
   "components": { "workload": {}, "process": {}, "victim": "fraction", "availability": {}, "provider": {}, "policy": "drain" },
   "pool_universe": [], "seeds": { "run": 0 }, "consumed": { "pool_events": 0, "releases": 0 },
@@ -447,7 +507,25 @@ The expanded single-run config.
 | Daily | `daily: [{ day, cost, n_counted, n_slo_by_L }]`, with sessions assigned by start time |
 | Per pool | `{ exposure_instance_days, provider_losses, pool_events }` |
 | Histograms | Fixed log-bucket, mergeable: TTFT, TPOT, max_gap, E2E |
-| Event-conditioned runs | `recovery_end_s` and Δ fields |
+| Event-conditioned runs | `recovery_end_s` = t₀ + H_rec (pre-registered `h_rec_s`, identical across arms and candidates), plus Δ fields |
+
+Literal skeleton (exact key names):
+
+```json
+{ "schema": "summary.v1", "window": [0.0, 0.0],
+  "bill": { "serving": 0, "idle": 0, "standby": 0, "startup": 0, "noticed": 0, "refunded": 0, "total": 0 }, "transfer_cost": 0,
+  "n_counted": 0, "turns_counted": 0, "offered_tokens": 0, "completed_tokens": 0,
+  "slo": { "<L name>": { "n_slo": 0, "n_slo_turns": 0, "q": 0.0 } },
+  "secondary": { "usd_per_completed_unit": 0, "usd_per_delivered_token": 0 },
+  "daily": [ { "day": 0, "partial": false, "cost": 0, "n_counted": 0, "n_slo": { "<L name>": 0 } } ],
+  "per_pool": { "<PoolKey>": { "exposure_instance_days": 0, "provider_losses": 0, "pool_events": 0 } },
+  "hist": { "ttft": { "counts": [], "under": 0, "over": 0 }, "tpot": {}, "max_gap": {}, "e2e": {} },
+  "event": null }
+```
+
+- **`daily.day`** = floor((t − t_warm) / 86400). The last partial day is flagged `partial`.
+- **Histograms** use log2-spaced buckets, 8 sub-buckets per octave, from 1e-4 s to 1e4 s, plus underflow and overflow counts. They are mergeable across runs.
+- **`event`** is null except in event-conditioned runs.
 
 ### 6.4 Optional JSONL artifacts
 
@@ -456,6 +534,7 @@ Written as `.jsonl.zst`; controlled by `[runs].artifacts` and always on for vali
 - **`requests`:** id, unit, thread, model, streaming, rec_arrival_s, release_s, attempts, ttft_s, tpot_s, max_gap_s, stall_count, e2e_s, status, output_tokens_delivered, input_tokens, cached_tokens_per_attempt, recovery [ {t_s, kind, instance} ], counted, slo_ok_by_L.
   - Status is one of `completed`, `timed_out`, `censored`, `unreleased`, `dropped`, or `rejected` (an assert).
   - `max_gap_s` across a kill is measured from the last committed token before the kill to the next token after resubmission.
+  - `max_gap_s` and `stall_count` are null when patch 11 is absent.
 - **`sessions`:** id, start_s, turns_total, turns_released, turns_completed, status (`completed`/`abandoned`/`censored`), makespan_s, rec_makespan_s, counted, slo_ok_by_L.
 - **`flows`:** id, class (`handoff`/`wl`/`rec`), src, dst, bytes, start_s, end_s, cancelled, deadline_met (T2).
 
@@ -464,11 +543,26 @@ Written as `.jsonl.zst`; controlled by `[runs].artifacts` and always on for vali
 - **`instances.jsonl`:** id, pool, zone, role, key_ns, slot, market, standby, weights_resident, launched_s, running_s, ready_s, promoted_s, noticed_s, deadline_s, ended_s, end_kind (`provider_kill`/`user_terminate`/`censored`), initiator, age_at_kill_s, cause_event_id, cause_instance, bill (costed window), il_workers [ ].
 - **`instance_events.jsonl`:** t_s, kind, instance, event_id, details. `kind` is one of: `pool_event`, `notice`, `kill`, `drain`, `kill_workers`, `launch`, `launch_scheduled`, `launch_unavailable`, `ready_join`, `promote`, `terminate`.
 
+### 6.6 Validation `validation.v1` (FROZEN)
+
+**Config** (TOML): exactly one candidate.
+
+- **Replica:** a single replica (one worker) by default, which excludes router differences.
+- **Workload:** `composition = { op = "replay" }`.
+- **Timing:** the `[timing]` pins, including `kv_blocks` set explicitly on both sides.
+- **Window:** numeric `t_end_s`.
+- **Reference:** the path to the AISim native-replay configuration that mirrors the run.
+
+**Output:**
+
+- `validation.jsonl` joins both sides on file line index. Per side: `ttft_s`, `e2e_s`, `mean_tpot_s`, `cached_tokens`, and status.
+- `validation_summary.json` reports relative errors (mean, p50, p90, p99) for TTFT, TPOT and E2E, plus throughput, prefix hit rate and the count of unmatched requests.
+
 ---
 
 ## 7. Rust core types and traits (`spotlab::core`)
 
-All core types derive `Clone`, `Debug`, `Serialize` and `Deserialize` unless noted. Serde forms:
+All plain-data core types derive `Clone`, `Debug`, `Serialize` and `Deserialize`. **Exceptions** (no serde, no Clone): `ProviderModel`, `Release`, `BlockPath`, `Ctx`, and every trait object. `KeyPart` also derives `Copy`. Serde forms:
 
 - `PoolKey` round-trips via `Display`/`FromStr` in its canonical string.
 - `Severity` is `#[serde(tag = "kind", content = "value", rename_all = "snake_case")]`.
@@ -483,7 +577,7 @@ pub enum Market { Spot, OnDemand }
 pub enum Role { Aggregated, Prefill, Decode }
 pub enum KeyNs { Active(Role), Standby(Role) }
 pub struct PoolKey { pub instance_type: String, pub zone: String, pub market: Market }
-pub enum KeyPart<'a> { U(u64), S(&'a str) }
+#[derive(Copy)] pub enum KeyPart<'a> { U(u64), S(&'a str) }
 pub fn key_hash(seed: u64, parts: &[KeyPart]) -> u64;
 pub fn keyed_uniform(seed: u64, parts: &[KeyPart]) -> f64;
 
@@ -513,8 +607,12 @@ pub trait Availability: Send {
     fn on_event(&mut self, ev: &PoolEvent);
     fn can_launch(&mut self, t: Time, key: &LaunchKey, live_in_pool: u32) -> LaunchDecision;
 }
-// Stationary statistics (r_k, age distribution) come from spotlab::env::reference, an environment-only
-// simulation reusing the same EnvironmentProcess and VictimModel (arch §6.4).
+// Stationary statistics for arch §6.4 come from an environment-only simulation reusing the same components:
+pub struct ReferenceStats { pub r_k: std::collections::BTreeMap<u32, f64>,          // shock-cluster rates by total victims k
+                            pub age_at_kill_s: Vec<f64>,
+                            pub realized_h: std::collections::BTreeMap<PoolKey, f64> }
+pub fn reference_stats(p: &mut dyn EnvironmentProcess, v: &mut dyn VictimModel, fleet: &[InstanceSlot],
+                       replace_delay_s: f64, horizon_s: f64, seed: u64) -> ReferenceStats;   // spotlab::env::reference
 
 // ---- provider (struct of swappable parts) ----
 pub enum DeadlineAction { Terminate /* CORE */, Stop /* T2; rejected in CORE */ }
@@ -526,11 +624,15 @@ pub struct Timeline {
     pub running_at: Option<Time>,                 // billing start; warm-start fleet: -(refund_horizon_s + 1)
     pub noticed: Option<(Time, Time)>,            // (notice time, deadline)
     pub end: Option<(Time, Initiator)>,           // may lie after the costed window (refund resolution)
+    pub refund_age_at_kill: Option<f64>,          // event-conditioned runs: overrides end − running_at for refund eligibility only
 }
 pub struct PhysicalInstance { pub id: InstanceId, pub slot: InstanceSlot, pub market: Market,
                               pub instance_type: String, pub weights_resident: bool, pub timeline: Timeline }
 pub struct Bill { pub serving: f64, pub idle: f64, pub standby: f64, pub startup: f64,
                   pub noticed: f64, pub refunded: f64, pub total: f64 }      // transfer is billed per flow, not per instance
+// Category fields are gross and >= 0; refunded >= 0; total = serving + idle + standby + startup + noticed - refunded.
+// The minimum-charge top-up is added to startup. Promotion latency (Standby -> Serving) is billed as standby.
+// A policy drain without a notice stays Serving.
 // Category mapping: Booting|LoadingWeights|Initializing -> startup; Standby -> standby; Serving -> serving;
 // WorkersKilled -> idle; any time after the notice -> noticed (precedence). Pending is unbilled.
 pub enum PathClass { SameZone, CrossZone, Egress }
@@ -542,8 +644,8 @@ pub trait BillingRules: Send + Sync {
     fn refund_horizon_s(&self) -> f64;
 }
 pub trait NoticeModel: Send + Sync { fn notice(&self, ev: &PoolEvent, slot: &InstanceSlot, seed: u64) -> Notice; }
-pub struct ProviderModel { pub catalog: std::sync::Arc<Catalog>, pub pricing: Box<dyn Pricing>,
-                           pub billing: Box<dyn BillingRules>, pub notice: Box<dyn NoticeModel>,
+pub struct ProviderModel { pub catalog: std::sync::Arc<Catalog>, pub pricing: std::sync::Arc<dyn Pricing>,   // shared across rayon runs
+                           pub billing: std::sync::Arc<dyn BillingRules>, pub notice: std::sync::Arc<dyn NoticeModel>,
                            pub transfer: TransferPricing, pub capacity: CapacityTerms }
 // Catalog::instance_type(&self, name) -> Option<&InstanceTypeSpec>
 
@@ -554,7 +656,7 @@ pub struct Release { pub id: RequestId, pub unit: UnitId, pub thread: Option<Str
                      pub blocks: BlockPath, pub ns: u64, pub counted: bool }
 pub fn to_il_request(r: &Release, b_kv: u32, max_output_tokens: u32) -> il::Request;   // spotlab::workload::blocks
 pub enum Peek { At(Time), Blocked, Exhausted }
-pub enum Outcome { Completed { t: Time, output_tokens: u32 }, TimedOut { t: Time }, Failed { t: Time, reason: &'static str } }
+pub enum Outcome { Completed { t: Time, output_tokens: u32 }, TimedOut { t: Time }, Failed { t: Time, reason: FailKind } }
 pub trait OpenLoopSource: EventStream<Event = Release> {}
 pub trait SessionSource: Send {                                 // closed-loop; NOT an EventStream
     fn peek(&self) -> Peek;
@@ -570,11 +672,20 @@ pub struct InstanceView { pub id: InstanceId, pub slot: InstanceSlot, pub market
                           pub queued: u32, pub running: u32, pub kv_used_frac: f64 }
 pub struct LaunchRequest { pub role: Role, pub instance_type: String, pub market: Market, pub standby: bool, pub weights_resident: bool }
 pub enum LaunchOutcome { Launched(InstanceId), Scheduled { id: InstanceId, at: Time }, Unavailable { until: Time } }
-pub enum FailKind { WorkerKilled, NoWorker }
+pub enum FailKind { WorkerKilled, NoWorker, Rejected, Dropped, SessionDeadline }
 pub struct FailedInfo { pub id: RequestId, pub instance: Option<InstanceId>, pub reason: FailKind, pub t: Time }
 
 /// Reads reflect state at callback entry. Actions are queued and applied in issue order after the callback
-/// returns, at the same t, before the next §8.2 ordering step. Launch ids are allocated immediately.
+/// returns, at the same t, before the next §8.2 ordering step. Launch ids are allocated immediately, but
+/// `instance(id)` for an id launched in the same callback returns None until the actions are applied.
+/// Dispatch order at arch §8.2 step 5: for each kill at t (sorted by instance id): on_kill, then on_failed with
+/// that kill's failures; then on_notice for live noticed instances. After any callback whose applied actions
+/// include kill_workers or terminate, the driver steps the engine through the push_first kill reports at t and
+/// calls on_failed with them (recursively; terminates because a worker can be killed once).
+/// resubmit/drop_requests accept only ids currently held failed in the buffer (otherwise Error). Failed requests
+/// neither resubmitted nor dropped stay buffered and are subject to T_abandon / T_gap. set_timer(t < now) is an Error.
+/// launch: slot = lowest free slot in (pool, key_ns) at call time; Unavailable does not reserve it; attempt =
+/// number of earlier can_launch calls for (pool, key_ns, slot) in this run. CORE is single-zone (zone from the experiment).
 pub trait Ctx {
     fn now(&self) -> Time;
     fn instances(&self) -> Vec<InstanceView>;                   // owned, sorted by id
@@ -605,11 +716,14 @@ pub trait RecoveryPolicy: Send {
 // sum_prefill_tokens = new tokens computed this pass; sum_prefill_kv_tokens = prefix tokens already in KV
 // (cache hits + earlier chunks), matching AISim replay's rank_query. Decode KV per arch §8.5 encoding.
 pub struct RankBatch { pub num_prefill_requests: u32, pub sum_prefill_tokens: u32, pub sum_prefill_kv_tokens: u32,
-                       pub num_decode_requests: u32, pub sum_decode_kv_tokens: u32, pub decode_contexts: Vec<u32> }
+                       pub num_decode_requests: u32, pub sum_decode_kv_tokens: u32,   // authoritative for pricing
+                       pub decode_contexts: Vec<u32> }                               // optional diagnostic; may be empty
 pub trait StepPricer: Send + Sync + std::fmt::Debug { fn step_time_s(&self, ranks: &[RankBatch]) -> Result<f64, String>; }
 ```
 
-**Fields owned by the implementing agent** (reviewed at merge): `InstanceTypeSpec`, `Catalog`, `TransferPricing` and `CapacityTerms` mirror §3. `RequestProgress` and `Endpoint` follow arch §8.1 and patch 4.
+**Fields owned by the implementing agent** (reviewed at merge): `InstanceTypeSpec`, `Catalog`, `TransferPricing` and `CapacityTerms` mirror §3. `RequestProgress` follows arch §8.1.
+
+`Endpoint` is spotlab-side, `pub enum Endpoint { Instance(InstanceId), External(String) }`, and is mapped to IL endpoints by patch 4. Until patch 4 merges, `flow_estimate_s` returns None.
 
 **Shared read-only data** (traces, catalog, timing engines) is passed as `Arc<T: Sync>`, so runs can be built on the planner thread and executed under rayon.
 
@@ -624,7 +738,21 @@ Both are reflected in arch §11.2:
 
 ---
 
-## 9. Changes from v1
+## 9. Changes from v2 (round 2)
+
+- **Session form:** `block_ids` added (fixes false hits across split parts); per-pred `gap_s`; normative `aisim-agentx-v1` adapter rules with a fixture test; `ext_leaf_block` defined; replay of the session form defined.
+- **Ctx:** dispatch order and recursion, buffer ownership rules, launch slot and attempt semantics.
+- **Environment:** trace time-shift under alternative leads; `cap_to` excludes noticed instances.
+- **Seeds:** `rep_seed` plumbing and the full key-family registry; splice semantics.
+- **Billing:** sign convention and categories; `refund_age_at_kill`.
+- **Statistics:** `reference_stats`; `h_rec_s`.
+- **Artifacts:** literal `summary.json` skeleton with fixed histogram buckets.
+- **Experiment spec:** fixes (valid TOML, `t_end` auto, id subsets, calibrate, `headline_cells`, structured reduction rules, replay op, notice override, optional sections, `[timing]` pins).
+- **Serde and ownership:** fixes (no serde on trait objects; `Arc` provider parts; `FailKind` reasons; canonical string forms).
+- **Validation:** spec §6.6; request-form ids are line indices; tie-break by line order.
+- **Freeze status** table added.
+
+## 10. Changes from v1
 
 - **Pool events:** `t_s` is the reclaim (notice) epoch, with a time shift for kill-time traces. `cap_to` severity added. `event_id` keyed per pool. `pool_universe` introduced.
 - **Hashing and ids:**
