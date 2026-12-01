@@ -1,0 +1,400 @@
+//! Provider model (schemas §3, arch §5.3): `provider.v2` TOML loader, catalog, pricing, billing
+//! rules and notice model.
+//!
+//! ```no_run
+//! # use spotlab_core::provider::ProviderSpec;
+//! let spec = ProviderSpec::load("providers/aws.toml").unwrap();
+//! let model = spec.build(0.6).unwrap(); // spot discount 60 %
+//! ```
+
+mod billing;
+mod notice;
+mod pricing;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
+use crate::traits::{BillingRules, NoticeModel, Pricing};
+use crate::types::{DeadlineAction, PathClass};
+
+pub use billing::AwsLinuxV1;
+pub use notice::LeadMixture;
+pub use pricing::CatalogPricing;
+
+/// Schema id accepted by [`ProviderSpec`].
+pub const PROVIDER_SCHEMA: &str = "provider.v2";
+
+/// Bytes per billed GB in transfer pricing. AWS bills data transfer per GB where
+/// 1 GB = 2³⁰ bytes.
+pub const BYTES_PER_GB: f64 = 1_073_741_824.0;
+
+// ---------------------------------------------------------------------------------------------
+// file format
+// ---------------------------------------------------------------------------------------------
+
+/// A whole `provider.v2` file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProviderSpec {
+    pub schema: String,
+    pub name: String,
+    pub as_of: String,
+    pub billing: BillingSpec,
+    pub notice: NoticeSpec,
+    pub transfer: TransferPricing,
+    /// Optional `[capacity]` table (not in the §3 example; defaults apply when absent).
+    #[serde(default)]
+    pub capacity: CapacityTerms,
+    #[serde(rename = "instance_type")]
+    pub instance_types: Vec<InstanceTypeSpec>,
+}
+
+/// `[billing]`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BillingSpec {
+    /// Implementation id; CORE: `aws_linux_v1`.
+    pub rules: String,
+    pub granularity_s: f64,
+    pub minimum_s: f64,
+    pub refund: RefundSpec,
+}
+
+/// Refund condition of the billing rules.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RefundSpec {
+    /// A provider kill at age < `horizon_s` refunds the instance's charges.
+    ProviderKillWithin { horizon_s: f64 },
+    /// Never refunded (robustness alternative).
+    None,
+}
+
+impl RefundSpec {
+    /// Refund horizon; 0 for `none`.
+    pub fn horizon_s(self) -> f64 {
+        match self {
+            RefundSpec::ProviderKillWithin { horizon_s } => horizon_s,
+            RefundSpec::None => 0.0,
+        }
+    }
+}
+
+/// `[notice]`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NoticeSpec {
+    /// Implementation id; CORE: `lead_mixture`.
+    pub model: String,
+    pub lead_s: f64,
+    #[serde(default)]
+    pub p_zero: f64,
+    pub action: DeadlineAction,
+}
+
+/// `[transfer]`: $/GB by path class.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TransferPricing {
+    pub same_zone_per_gb: f64,
+    /// Charged once on each side of a cross-zone transfer.
+    pub cross_zone_per_gb_each_way: f64,
+}
+
+impl TransferPricing {
+    /// Total cost of moving `bytes` over `path`. `None` for `Egress`, which `provider.v2` does not
+    /// price (no CORE flow leaves the provider).
+    pub fn cost_usd(&self, bytes: u64, path: PathClass) -> Option<f64> {
+        let gb = bytes as f64 / BYTES_PER_GB;
+        match path {
+            PathClass::SameZone => Some(gb * self.same_zone_per_gb),
+            PathClass::CrossZone => Some(gb * 2.0 * self.cross_zone_per_gb_each_way),
+            PathClass::Egress => None,
+        }
+    }
+}
+
+/// `[capacity]`: capacity terms consumed by the availability model. Reservations / capacity
+/// blocks are T2.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CapacityTerms {
+    /// Whether on-demand launches are guaranteed (AWS: no, without reservations).
+    #[serde(default)]
+    pub on_demand_guaranteed: bool,
+}
+
+/// Intra-node GPU fabric.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntraNode {
+    Nvlink,
+    Pcie,
+}
+
+/// Per-protocol NIC sub-caps (Gbps) below `nic_total_gbps`. Absent = no documented sub-cap
+/// (consumers fall back to `nic_total_gbps`); for RDMA, check EFA support separately.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProtocolCaps {
+    #[serde(default)]
+    pub ip: Option<f64>,
+    #[serde(default)]
+    pub rdma: Option<f64>,
+}
+
+/// NIC burst terms for "up to" sizes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BurstTerms {
+    pub baseline_gbps: f64,
+    pub burst_gbps: f64,
+    /// Burst duration with full credits; overridable by the experiment.
+    pub burst_s: f64,
+}
+
+/// Single-flow limits (Gbps). Absent = unknown.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SingleFlowLimits {
+    #[serde(default)]
+    pub ip: Option<f64>,
+    #[serde(default)]
+    pub ip_placement_group: Option<f64>,
+    #[serde(default)]
+    pub ip_ena_express: Option<f64>,
+    #[serde(default)]
+    pub rdma: Option<f64>,
+}
+
+/// One `[[instance_type]]` entry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InstanceTypeSpec {
+    pub name: String,
+    /// Must equal an AIC system name (e.g. `h100_sxm`).
+    pub gpu: String,
+    pub gpus: u32,
+    pub hbm_gib_per_gpu: f64,
+    pub intra_node: IntraNode,
+    pub nic_total_gbps: f64,
+    #[serde(default)]
+    pub nic_protocol_cap_gbps: ProtocolCaps,
+    /// Absent = sustained bandwidth (no burst).
+    #[serde(default)]
+    pub burst: Option<BurstTerms>,
+    #[serde(default)]
+    pub single_flow_gbps: SingleFlowLimits,
+    /// Absent = no public on-demand price (e.g. capacity-block-only types); such a type cannot be
+    /// priced and is rejected by [`CatalogPricing::check_priced`].
+    #[serde(default)]
+    pub on_demand_per_hour: Option<f64>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// catalog and model
+// ---------------------------------------------------------------------------------------------
+
+/// Instance catalog keyed by type name.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Catalog {
+    types: BTreeMap<String, InstanceTypeSpec>,
+}
+
+impl Catalog {
+    /// Builds a catalog, rejecting duplicate names.
+    pub fn new(types: impl IntoIterator<Item = InstanceTypeSpec>) -> Result<Self, CoreError> {
+        let mut map = BTreeMap::new();
+        for t in types {
+            let name = t.name.clone();
+            if map.insert(name.clone(), t).is_some() {
+                return Err(CoreError::invalid(
+                    "instance_type.name",
+                    format!("duplicate {name:?}"),
+                ));
+            }
+        }
+        Ok(Catalog { types: map })
+    }
+
+    pub fn instance_type(&self, name: &str) -> Option<&InstanceTypeSpec> {
+        self.types.get(name)
+    }
+
+    /// Instance types in name order.
+    pub fn iter(&self) -> impl Iterator<Item = &InstanceTypeSpec> {
+        self.types.values()
+    }
+
+    pub fn len(&self) -> usize {
+        self.types.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.types.is_empty()
+    }
+}
+
+/// Provider bundle of swappable parts, shared across rayon runs (§7). Not serde, not Clone.
+pub struct ProviderModel {
+    pub catalog: Arc<Catalog>,
+    pub pricing: Arc<dyn Pricing>,
+    pub billing: Arc<dyn BillingRules>,
+    pub notice: Arc<dyn NoticeModel>,
+    pub transfer: TransferPricing,
+    pub capacity: CapacityTerms,
+}
+
+impl std::fmt::Debug for ProviderModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderModel")
+            .field("catalog", &self.catalog)
+            .field("refund_horizon_s", &self.billing.refund_horizon_s())
+            .field("transfer", &self.transfer)
+            .field("capacity", &self.capacity)
+            .finish_non_exhaustive()
+    }
+}
+
+fn check_finite_nonneg(field: &str, v: f64) -> Result<(), CoreError> {
+    if v.is_finite() && v >= 0.0 {
+        Ok(())
+    } else {
+        Err(CoreError::invalid(
+            field,
+            format!("{v} must be finite and >= 0"),
+        ))
+    }
+}
+
+fn check_opt(field: &str, v: Option<f64>) -> Result<(), CoreError> {
+    v.map_or(Ok(()), |v| check_finite_nonneg(field, v))
+}
+
+impl InstanceTypeSpec {
+    fn validate(&self) -> Result<(), CoreError> {
+        let f = |s: &str| format!("instance_type[{}].{s}", self.name);
+        if self.name.is_empty() || self.name.contains('|') {
+            return Err(CoreError::invalid(
+                "instance_type.name",
+                format!("{:?} must be non-empty without '|'", self.name),
+            ));
+        }
+        if self.gpu.is_empty() {
+            return Err(CoreError::invalid(f("gpu"), "empty"));
+        }
+        if self.gpus == 0 {
+            return Err(CoreError::invalid(f("gpus"), "must be >= 1"));
+        }
+        if !(self.hbm_gib_per_gpu.is_finite() && self.hbm_gib_per_gpu > 0.0) {
+            return Err(CoreError::invalid(f("hbm_gib_per_gpu"), "must be > 0"));
+        }
+        if !(self.nic_total_gbps.is_finite() && self.nic_total_gbps > 0.0) {
+            return Err(CoreError::invalid(f("nic_total_gbps"), "must be > 0"));
+        }
+        check_opt(
+            &f("nic_protocol_cap_gbps.ip"),
+            self.nic_protocol_cap_gbps.ip,
+        )?;
+        check_opt(
+            &f("nic_protocol_cap_gbps.rdma"),
+            self.nic_protocol_cap_gbps.rdma,
+        )?;
+        if let Some(b) = &self.burst {
+            check_finite_nonneg(&f("burst.baseline_gbps"), b.baseline_gbps)?;
+            check_finite_nonneg(&f("burst.burst_gbps"), b.burst_gbps)?;
+            check_finite_nonneg(&f("burst.burst_s"), b.burst_s)?;
+            if b.burst_gbps < b.baseline_gbps {
+                return Err(CoreError::invalid(f("burst"), "burst_gbps < baseline_gbps"));
+            }
+        }
+        let sf = &self.single_flow_gbps;
+        check_opt(&f("single_flow_gbps.ip"), sf.ip)?;
+        check_opt(
+            &f("single_flow_gbps.ip_placement_group"),
+            sf.ip_placement_group,
+        )?;
+        check_opt(&f("single_flow_gbps.ip_ena_express"), sf.ip_ena_express)?;
+        check_opt(&f("single_flow_gbps.rdma"), sf.rdma)?;
+        check_opt(&f("on_demand_per_hour"), self.on_demand_per_hour)
+    }
+}
+
+impl ProviderSpec {
+    /// Parses and validates a `provider.v2` TOML document. Unknown fields are ignored; an unknown
+    /// schema major version is rejected (§0.3).
+    pub fn from_toml_str(s: &str) -> Result<Self, CoreError> {
+        #[derive(Deserialize)]
+        struct Head {
+            schema: String,
+        }
+        let head: Head = toml::from_str(s)?;
+        if head.schema != PROVIDER_SCHEMA {
+            return Err(CoreError::Schema {
+                expected: PROVIDER_SCHEMA,
+                found: head.schema,
+            });
+        }
+        let spec: ProviderSpec = toml::from_str(s)?;
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Reads and parses a `provider.v2` file.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        let path = path.as_ref();
+        let s = std::fs::read_to_string(path).map_err(|source| CoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_toml_str(&s)
+    }
+
+    /// Validates value ranges and implementation ids.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.billing.rules != AwsLinuxV1::ID {
+            return Err(CoreError::UnknownImpl {
+                component: "billing.rules",
+                name: self.billing.rules.clone(),
+            });
+        }
+        if !(self.billing.granularity_s.is_finite() && self.billing.granularity_s > 0.0) {
+            return Err(CoreError::invalid("billing.granularity_s", "must be > 0"));
+        }
+        check_finite_nonneg("billing.minimum_s", self.billing.minimum_s)?;
+        if let RefundSpec::ProviderKillWithin { horizon_s } = self.billing.refund {
+            check_finite_nonneg("billing.refund.horizon_s", horizon_s)?;
+        }
+        if self.notice.model != LeadMixture::ID {
+            return Err(CoreError::UnknownImpl {
+                component: "notice.model",
+                name: self.notice.model.clone(),
+            });
+        }
+        // LeadMixture::new validates lead_s, p_zero and the deadline action.
+        LeadMixture::new(self.notice.lead_s, self.notice.p_zero, self.notice.action)?;
+        check_finite_nonneg("transfer.same_zone_per_gb", self.transfer.same_zone_per_gb)?;
+        check_finite_nonneg(
+            "transfer.cross_zone_per_gb_each_way",
+            self.transfer.cross_zone_per_gb_each_way,
+        )?;
+        for t in &self.instance_types {
+            t.validate()?;
+        }
+        Catalog::new(self.instance_types.iter().cloned()).map(|_| ())
+    }
+
+    /// Builds the provider model with spot price = on-demand × (1 − `spot_discount`).
+    pub fn build(&self, spot_discount: f64) -> Result<ProviderModel, CoreError> {
+        self.validate()?;
+        let catalog = Arc::new(Catalog::new(self.instance_types.iter().cloned())?);
+        let pricing = CatalogPricing::new(catalog.clone(), spot_discount)?;
+        Ok(ProviderModel {
+            catalog,
+            pricing: Arc::new(pricing),
+            billing: Arc::new(AwsLinuxV1::from_spec(&self.billing)?),
+            notice: Arc::new(LeadMixture::new(
+                self.notice.lead_s,
+                self.notice.p_zero,
+                self.notice.action,
+            )?),
+            transfer: self.transfer.clone(),
+            capacity: self.capacity.clone(),
+        })
+    }
+}

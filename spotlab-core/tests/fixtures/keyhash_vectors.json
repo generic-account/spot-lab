@@ -1,0 +1,209 @@
+{
+ "source": "tools/common/keyhash.py",
+ "vectors": [
+  {
+   "seed": 0,
+   "parts": [],
+   "key_hash": "0x48218226ff3cd4bf",
+   "keyed_uniform": 0.28176129772258496
+  },
+  {
+   "seed": 18446744073709551615,
+   "parts": [],
+   "key_hash": "0x4dab2c1ce9210c4c",
+   "keyed_uniform": 0.30339313226534526
+  },
+  {
+   "seed": 18446744073709551615,
+   "parts": [
+    {
+     "u": 18446744073709551615
+    }
+   ],
+   "key_hash": "0x0aab9bb8591a14aa",
+   "keyed_uniform": 0.04168103457150374
+  },
+  {
+   "seed": 12345,
+   "parts": [
+    {
+     "s": "rep"
+    },
+    {
+     "u": 0
+    }
+   ],
+   "key_hash": "0x2f4cbb541e79e50c",
+   "keyed_uniform": 0.1847645836228149
+  },
+  {
+   "seed": 12345,
+   "parts": [
+    {
+     "s": "rep"
+    },
+    {
+     "u": 19
+    }
+   ],
+   "key_hash": "0x9b59004a4f1d9726",
+   "keyed_uniform": 0.6068267995279852
+  },
+  {
+   "seed": 9,
+   "parts": [
+    {
+     "s": "ev"
+    },
+    {
+     "s": "p5.48xlarge|us-east-1a|spot"
+    },
+    {
+     "u": 0
+    }
+   ],
+   "key_hash": "0x1fc8649935f4de96",
+   "keyed_uniform": 0.1241515039491391
+  },
+  {
+   "seed": 9,
+   "parts": [
+    {
+     "s": "ev"
+    },
+    {
+     "s": "p5.48xlarge|us-east-1a|spot"
+    },
+    {
+     "u": 1
+    }
+   ],
+   "key_hash": "0xaf0108ee1dcdbd3e",
+   "keyed_uniform": 0.6836095410670201
+  },
+  {
+   "seed": 77,
+   "parts": [
+    {
+     "s": "notice_zero"
+    },
+    {
+     "s": "g6e.xlarge|us-east-1b|on_demand"
+    },
+    {
+     "s": "standby:decode"
+    },
+    {
+     "u": 2
+    },
+    {
+     "u": 9223372036854775813
+    }
+   ],
+   "key_hash": "0x8ab2a6b2cf68efff",
+   "keyed_uniform": 0.5417885004566504
+  },
+  {
+   "seed": 77,
+   "parts": [
+    {
+     "s": "launch"
+    },
+    {
+     "s": "g7e.2xlarge|us-east-1a|spot"
+    },
+    {
+     "s": "active:prefill"
+    },
+    {
+     "u": 0
+    },
+    {
+     "u": 3
+    }
+   ],
+   "key_hash": "0x219e45d6e881f635",
+   "keyed_uniform": 0.13132130142958665
+  },
+  {
+   "seed": 0,
+   "parts": [
+    {
+     "s": "ns"
+    },
+    {
+     "s": "mooncake"
+    },
+    {
+     "u": 4
+    },
+    {
+     "s": ""
+    }
+   ],
+   "key_hash": "0xdeea523f1c63953f",
+   "keyed_uniform": 0.8707629589156467
+  },
+  {
+   "seed": 5,
+   "parts": [
+    {
+     "s": "b"
+    },
+    {
+     "u": 9007199254740993
+    },
+    {
+     "u": 7
+    }
+   ],
+   "key_hash": "0xf0addfd7780d6242",
+   "keyed_uniform": 0.9401531125113727
+  },
+  {
+   "seed": 5,
+   "parts": [
+    {
+     "s": "été"
+    },
+    {
+     "s": "漢字"
+    },
+    {
+     "s": "😀"
+    }
+   ],
+   "key_hash": "0x056e75412034d732",
+   "keyed_uniform": 0.021216705703597016
+  },
+  {
+   "seed": 31,
+   "parts": [
+    {
+     "u": 0
+    },
+    {
+     "s": "0"
+    },
+    {
+     "u": 0
+    }
+   ],
+   "key_hash": "0xf7fe58f8e28d2a4f",
+   "keyed_uniform": 0.9687247855786622
+  },
+  {
+   "seed": 1099511627776,
+   "parts": [
+    {
+     "s": "splice"
+    },
+    {
+     "u": 3
+    }
+   ],
+   "key_hash": "0x04a77d35d8ed0da0",
+   "keyed_uniform": 0.018180680891351497
+  }
+ ]
+}

@@ -1,0 +1,29 @@
+[package]
+name = "spotlab-core"
+version = "0.1.0"
+edition = "2021"
+description = "SpotLab core types, traits, keyed randomness and provider model (no IL/AISim dependency)"
+license = "MIT"
+publish = false
+
+# TEMPORARY: standalone workspace root so the crate builds on its own (cargo otherwise attaches
+# it to an enclosing [workspace]). Remove when the crate is added to the root workspace members.
+[workspace]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+# float_roundtrip: parsed f64s are correctly rounded (keyed_uniform fixtures compare bit-exactly).
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+toml = "0.8"
+thiserror = "2"
+
+# The sim profile mirrors the root Cargo.toml one so that
+# `cargo build --manifest-path spotlab-core/Cargo.toml --profile sim` works standalone.
+# Once the crate is a member of the root workspace, the root profile applies and this
+# block is ignored (cargo warns about profiles in non-root members; delete it then).
+[profile.sim]
+inherits = "release"
+opt-level = 3
+lto = false
+codegen-units = 16
+debug = false

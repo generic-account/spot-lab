@@ -1,0 +1,248 @@
+# AWS provider model (schemas §3 `provider.v2`; facts per arch.md §12.4).
+#
+# Sources (AWS docs as of 2026-11-30; raw copies under data/raw/, gitignored):
+#   - billing / interruption / notice: data/raw/awsdocs/{billing-for-interrupted-spot-instances,
+#     spot-instance-termination-notices,interruption-behavior}.html
+#   - instance shapes and NICs: data/raw/awsdocs/ac.txt (accelerated-computing instance specs)
+#   - on-demand prices: data/raw/awsprice/od.json, us-east-1, Linux, shared tenancy,
+#     published 2026-11-24 (hawkFilePublicationDate 2026-11-24T23:14:17Z)
+#
+# Conventions in this file:
+#   - An omitted optional field means "not documented / unknown", never zero.
+#   - Fields marked UNKNOWN in comments were deliberately left out rather than invented.
+#   - Spot prices are NOT stored: spot = on-demand × (1 − discount), discount swept by the experiment.
+
+schema = "provider.v2"
+name = "aws"
+as_of = "2026-11-30"
+
+[billing]
+rules = "aws_linux_v1"
+granularity_s = 1               # per-second billing (Linux, excluding SUSE)
+minimum_s = 60                  # 60 s minimum from `running`; `pending` unbilled
+refund = { kind = "provider_kill_within", horizon_s = 3600 }   # interrupted by AWS within the first hour: no charge
+# robustness alternative: refund = { kind = "none" }
+
+[notice]
+model = "lead_mixture"
+lead_s = 120                    # two-minute interruption notice (best effort)
+p_zero = 0.0                    # zero-lead share is swept by the experiment (notice override)
+action = "terminate"            # default interruption behavior; "stop" is T2
+
+[transfer]
+same_zone_per_gb = 0.0
+cross_zone_per_gb_each_way = 0.01
+# egress: not priced in provider.v2 (no CORE flow leaves AWS)
+
+[capacity]
+on_demand_guaranteed = false    # on-demand capacity not guaranteed without reservations
+
+# ---------------------------------------------------------------------------------------------
+# Single-flow limits (arch §12.4, EC2-wide): 5 Gbps outside a cluster placement group, 10 Gbps
+# inside, 25 Gbps with ENA Express within one AZ. ENA Express support was verified only for
+# p5.48xlarge (schemas §3 example); for other types `ip_ena_express` is the EC2-wide figure and
+# should be treated as UNVERIFIED for that type.
+# ---------------------------------------------------------------------------------------------
+
+# ---- H100 / H200 (NVLink) -------------------------------------------------------------------
+
+[[instance_type]]
+name = "p5.48xlarge"
+gpu = "h100_sxm"
+gpus = 8
+hbm_gib_per_gpu = 80
+intra_node = "nvlink"
+nic_total_gbps = 3200           # shared by EFA and IP
+nic_protocol_cap_gbps = { ip = 800, rdma = 3200 }   # IP up to 800 Gbps (100 Gbps with one ENA interface)
+burst = { baseline_gbps = 3200, burst_gbps = 3200, burst_s = 0 }
+single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25, rdma = 400 }
+on_demand_per_hour = 55.04
+
+[[instance_type]]
+name = "p5en.48xlarge"
+gpu = "h200_sxm"
+gpus = 8
+hbm_gib_per_gpu = 141           # AWS lists 1128 GiB (8 x 141 GiB)
+intra_node = "nvlink"
+nic_total_gbps = 3200
+# nic_protocol_cap_gbps: UNKNOWN (IP cap for p5en not documented in arch §12.4)
+single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }   # rdma single-flow: UNKNOWN
+on_demand_per_hour = 63.296
+
+[[instance_type]]
+name = "p5e.48xlarge"
+gpu = "h200_sxm"
+gpus = 8
+hbm_gib_per_gpu = 141
+intra_node = "nvlink"
+nic_total_gbps = 3200
+# nic_protocol_cap_gbps: UNKNOWN
+single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
+# on_demand_per_hour: UNKNOWN — p5e has no public on-demand price in od.json (capacity blocks
+# only). Unpriced types are rejected by CatalogPricing::check_priced; use p5en for H200 runs.
+
+# ---- L40S (g6e, PCIe, no NVLink) ------------------------------------------------------------
+# HBM: AWS lists 44 GiB usable per L40S. No 2-GPU g6e shape exists.
+# `burst_s` for the "up to" sizes: AWS says bursts last "typically 5–60 min" (best effort, full
+# credits at launch). 300 s is the LOWER END of that range, not a measured value; the experiment
+# overrides/sweeps it.
+# EFA from g6e.8xlarge; RDMA caps and RDMA single-flow limits are UNKNOWN (left out).
+
+[[instance_type]]
+name = "g6e.xlarge"
+gpu = "l40s"
+gpus = 1
+hbm_gib_per_gpu = 44
+intra_node = "pcie"             # single GPU; no peer fabric
+nic_total_gbps = 20             # "up to 20 Gigabit"
+# nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
+burst = { baseline_gbps = 2.5, burst_gbps = 20, burst_s = 300 }
+single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
+on_demand_per_hour = 1.861
+
+[[instance_type]]
+name = "g6e.2xlarge"
+gpu = "l40s"
+gpus = 1
+hbm_gib_per_gpu = 44
+intra_node = "pcie"
+nic_total_gbps = 20             # "up to 20 Gigabit"
+# nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
+burst = { baseline_gbps = 5, burst_gbps = 20, burst_s = 300 }
+single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
+on_demand_per_hour = 2.24208
+
+[[instance_type]]
+name = "g6e.4xlarge"
+gpu = "l40s"
+gpus = 1
+hbm_gib_per_gpu = 44
+intra_node = "pcie"
+nic_total_gbps = 20             # sustained
+# nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
+single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
+on_demand_per_hour = 3.00424
+
+[[instance_type]]
+name = "g6e.8xlarge"
+gpu = "l40s"
+gpus = 1
+hbm_gib_per_gpu = 44
+intra_node = "pcie"
+nic_total_gbps = 25
+# nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
+single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
+on_demand_per_hour = 4.52856
+
+[[instance_type]]
+name = "g6e.16xlarge"
+gpu = "l40s"
+gpus = 1
+hbm_gib_per_gpu = 44
+intra_node = "pcie"
+nic_total_gbps = 35
+# nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
+single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
+on_demand_per_hour = 7.57719
+
+[[instance_type]]
+name = "g6e.12xlarge"
+gpu = "l40s"
+gpus = 4
+hbm_gib_per_gpu = 44
+intra_node = "pcie"
+nic_total_gbps = 100
+# nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
+single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
+on_demand_per_hour = 10.49264
+
+[[instance_type]]
+name = "g6e.24xlarge"
+gpu = "l40s"
+gpus = 4
+hbm_gib_per_gpu = 44
+intra_node = "pcie"
+nic_total_gbps = 200
+# nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
+single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
+on_demand_per_hour = 15.06559
+
+[[instance_type]]
+name = "g6e.48xlarge"
+gpu = "l40s"
+gpus = 8
+hbm_gib_per_gpu = 44
+intra_node = "pcie"
+nic_total_gbps = 400
+# nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
+single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
+on_demand_per_hour = 30.13118
+
+# ---- RTX PRO 6000 Server 96 GB (g7e, PCIe, no NVLink) ---------------------------------------
+# EFA from g7e.8xlarge; RDMA caps UNKNOWN (left out). All g7e NIC figures are sustained per od.json.
+
+[[instance_type]]
+name = "g7e.2xlarge"
+gpu = "rtx_pro_6000_server"
+gpus = 1
+hbm_gib_per_gpu = 96
+intra_node = "pcie"
+nic_total_gbps = 50
+# nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
+single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
+on_demand_per_hour = 3.36312
+
+[[instance_type]]
+name = "g7e.4xlarge"
+gpu = "rtx_pro_6000_server"
+gpus = 1
+hbm_gib_per_gpu = 96
+intra_node = "pcie"
+nic_total_gbps = 50
+# nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
+single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
+on_demand_per_hour = 3.99816
+
+[[instance_type]]
+name = "g7e.8xlarge"
+gpu = "rtx_pro_6000_server"
+gpus = 1
+hbm_gib_per_gpu = 96
+intra_node = "pcie"
+nic_total_gbps = 100
+# nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
+single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
+on_demand_per_hour = 5.26824
+
+[[instance_type]]
+name = "g7e.12xlarge"
+gpu = "rtx_pro_6000_server"
+gpus = 2
+hbm_gib_per_gpu = 96
+intra_node = "pcie"
+nic_total_gbps = 400
+# nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
+single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
+on_demand_per_hour = 8.28608
+
+[[instance_type]]
+name = "g7e.24xlarge"
+gpu = "rtx_pro_6000_server"
+gpus = 4
+hbm_gib_per_gpu = 96
+intra_node = "pcie"
+nic_total_gbps = 800
+# nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
+single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
+on_demand_per_hour = 16.57216
+
+[[instance_type]]
+name = "g7e.48xlarge"
+gpu = "rtx_pro_6000_server"
+gpus = 8
+hbm_gib_per_gpu = 96
+intra_node = "pcie"
+nic_total_gbps = 1600
+# nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
+single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
+on_demand_per_hour = 33.14432

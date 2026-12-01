@@ -1,0 +1,261 @@
+//! Core traits of schemas §7 (environment, provider, workload sources, policy).
+//!
+//! Trait objects carry no serde. IL-dependent pieces (`to_il_request`, `StepPricer`,
+//! `RankBatch`) live in IL / `spotlab`, not here.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
+use crate::types::{
+    Bill, Endpoint, FailedInfo, InstanceId, InstanceSlot, InstanceView, LaunchDecision, LaunchKey,
+    LaunchOutcome, LaunchRequest, Market, Notice, Outcome, Peek, PhysicalInstance, PoolEvent,
+    PoolKey, RequestId, RequestProgress, Time,
+};
+use crate::workload::Release;
+
+// ---- environment -----------------------------------------------------------------------------
+
+/// Exogenous event stream: a pure function of (spec, seed).
+pub trait EventStream: Send {
+    type Event;
+    /// Time of the next event; `None` = exhausted.
+    fn peek_time(&self) -> Option<Time>;
+    fn next(&mut self) -> Option<Self::Event>;
+}
+
+/// Eviction process (§5.2).
+pub trait EnvironmentProcess: EventStream<Event = PoolEvent> {
+    fn declared_hazard_per_instance_day(&self, pool: &PoolKey) -> Option<f64>;
+    /// `true` if the process reads simulator state (excluded from CRN-paired comparisons).
+    fn endogenous(&self) -> bool {
+        false
+    }
+}
+
+/// Victim mapping (§5.2).
+pub trait VictimModel: Send {
+    /// `exposed` excludes already-noticed instances (driver filters), sorted by instance id.
+    fn select(&mut self, ev: &PoolEvent, exposed: &[InstanceSlot], seed: u64) -> Vec<InstanceId>;
+    /// Describes the CRN keying used (recorded in the manifest).
+    fn crn_keys(&self) -> &'static str;
+}
+
+/// Capacity availability model (§5.2).
+pub trait Availability: Send {
+    fn on_event(&mut self, ev: &PoolEvent);
+    fn can_launch(&mut self, t: Time, key: &LaunchKey, live_in_pool: u32) -> LaunchDecision;
+}
+
+/// Stationary statistics for arch §6.4, from an environment-only simulation.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReferenceStats {
+    /// Shock-cluster rates by total victims k.
+    pub r_k: BTreeMap<u32, f64>,
+    pub age_at_kill_s: Vec<f64>,
+    pub realized_h: BTreeMap<PoolKey, f64>,
+}
+
+/// Signature of the reference-statistics routine implemented in `spotlab::env::reference`.
+pub type ReferenceStatsFn = fn(
+    p: &mut dyn EnvironmentProcess,
+    v: &mut dyn VictimModel,
+    fleet: &[InstanceSlot],
+    replace_delay_s: f64,
+    horizon_s: f64,
+    seed: u64,
+) -> ReferenceStats;
+
+/// Placeholder for `spotlab::env::reference::reference_stats` (same arguments as
+/// [`ReferenceStatsFn`]). spotlab-core has no environment implementation, so this always returns
+/// [`CoreError::Unimplemented`]; callers use the `spotlab::env` version.
+pub fn reference_stats(
+    _p: &mut dyn EnvironmentProcess,
+    _v: &mut dyn VictimModel,
+    _fleet: &[InstanceSlot],
+    _replace_delay_s: f64,
+    _horizon_s: f64,
+    _seed: u64,
+) -> Result<ReferenceStats, CoreError> {
+    Err(CoreError::Unimplemented(
+        "reference_stats lives in spotlab::env::reference",
+    ))
+}
+
+// ---- provider --------------------------------------------------------------------------------
+
+/// Price per instance-second by type and market; may be time-varying.
+pub trait Pricing: Send + Sync {
+    fn price_per_s(&self, instance_type: &str, m: Market, t: Time) -> f64;
+}
+
+/// Provider billing rules (§5.3). Pure.
+pub trait BillingRules: Send + Sync {
+    /// Costs time in `[window.0, window.1)`; refunds use `timeline.end` even if it lies after
+    /// `window.1`.
+    fn bill(&self, inst: &PhysicalInstance, window: (Time, Time), price: &dyn Pricing) -> Bill;
+    fn refund_horizon_s(&self) -> f64;
+}
+
+/// Per provider-initiated loss: notice lead and deadline action (§5.3).
+pub trait NoticeModel: Send + Sync {
+    /// `seed` is the replication seed `rep_seed`.
+    fn notice(&self, ev: &PoolEvent, slot: &InstanceSlot, seed: u64) -> Notice;
+}
+
+// ---- workload --------------------------------------------------------------------------------
+
+/// Open-loop source: an exogenous stream of releases.
+pub trait OpenLoopSource: EventStream<Event = Release> {}
+
+impl<T: EventStream<Event = Release>> OpenLoopSource for T {}
+
+/// Closed-loop source (NOT an `EventStream`): release times depend on simulated completions.
+pub trait SessionSource: Send {
+    fn peek(&self) -> Peek;
+    fn next_release(&mut self) -> Option<Release>;
+    /// `TimedOut` / `Failed` abandon the session.
+    fn notify(&mut self, r: &RequestId, o: &Outcome);
+}
+
+// ---- policy ----------------------------------------------------------------------------------
+
+/// Driver context handed to recovery policies.
+///
+/// Reads reflect state at callback entry. Actions are queued and applied in issue order after the
+/// callback returns, at the same t, before the next §8.2 ordering step. Launch ids are allocated
+/// immediately, but `instance(id)` for an id launched in the same callback returns None until the
+/// actions are applied.
+///
+/// Dispatch order at arch §8.2 step 5: for each kill at t (sorted by instance id): `on_kill`, then
+/// `on_failed` with that kill's failures; then `on_notice` for live noticed instances. After any
+/// callback whose applied actions include `kill_workers` or `terminate`, the driver steps the
+/// engine through the push_first kill reports at t and calls `on_failed` with them (recursively;
+/// terminates because a worker can be killed once).
+///
+/// `resubmit` / `drop_requests` accept only ids currently held failed in the buffer (otherwise
+/// Error). Failed requests neither resubmitted nor dropped stay buffered and are subject to
+/// T_abandon / T_gap. `set_timer(t < now)` is an Error.
+///
+/// `launch`: slot = lowest free slot in (pool, key_ns) at call time; `Unavailable` does not
+/// reserve it; attempt = number of earlier `can_launch` calls for (pool, key_ns, slot) in this run.
+/// CORE is single-zone (zone from the experiment).
+pub trait Ctx {
+    fn now(&self) -> Time;
+    /// Owned, sorted by id.
+    fn instances(&self) -> Vec<InstanceView>;
+    fn instance(&self, id: InstanceId) -> Option<InstanceView>;
+    fn request_progress(&self, r: &RequestId) -> Option<RequestProgress>;
+    /// `None` until IL patch 4 merges.
+    fn flow_estimate_s(&self, bytes: u64, src: &Endpoint, dst: &Endpoint) -> Option<f64>;
+    fn drain(&mut self, inst: InstanceId);
+    /// IL workers only; the instance stays (provider-terminated later).
+    fn kill_workers(&mut self, inst: InstanceId);
+    /// User-initiated (billed; forfeits refund).
+    fn terminate(&mut self, inst: InstanceId);
+    /// Slot freed at kill/terminate; lowest free slot reused.
+    fn launch(&mut self, r: LaunchRequest) -> LaunchOutcome;
+    fn promote_standby(&mut self, inst: InstanceId);
+    fn resubmit(&mut self, reqs: &[RequestId], at: Time);
+    /// Status "dropped".
+    fn drop_requests(&mut self, reqs: &[RequestId]);
+    fn set_timer(&mut self, t: Time, tag: u64);
+}
+
+/// Recovery policy (§5.5).
+pub trait RecoveryPolicy: Send {
+    fn name(&self) -> &'static str;
+    fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, deadline: Time);
+    /// `failed` is informational; the failures arrive via `on_failed`.
+    fn on_kill(
+        &mut self,
+        ctx: &mut dyn Ctx,
+        inst: InstanceId,
+        failed: &[RequestId],
+        lead_zero: bool,
+    );
+    /// Default: resubmit every failed request now.
+    fn on_failed(&mut self, ctx: &mut dyn Ctx, failed: &[FailedInfo]) {
+        let ids: Vec<_> = failed.iter().map(|f| f.id.clone()).collect();
+        let t = ctx.now();
+        ctx.resubmit(&ids, t);
+    }
+    fn on_ready(&mut self, ctx: &mut dyn Ctx, inst: InstanceId);
+    fn on_timer(&mut self, _ctx: &mut dyn Ctx, _tag: u64) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::FailKind;
+
+    #[derive(Default)]
+    struct RecCtx {
+        resubmitted: Vec<(Vec<RequestId>, Time)>,
+    }
+
+    impl Ctx for RecCtx {
+        fn now(&self) -> Time {
+            42.0
+        }
+        fn instances(&self) -> Vec<InstanceView> {
+            Vec::new()
+        }
+        fn instance(&self, _: InstanceId) -> Option<InstanceView> {
+            None
+        }
+        fn request_progress(&self, _: &RequestId) -> Option<RequestProgress> {
+            None
+        }
+        fn flow_estimate_s(&self, _: u64, _: &Endpoint, _: &Endpoint) -> Option<f64> {
+            None
+        }
+        fn drain(&mut self, _: InstanceId) {}
+        fn kill_workers(&mut self, _: InstanceId) {}
+        fn terminate(&mut self, _: InstanceId) {}
+        fn launch(&mut self, _: LaunchRequest) -> LaunchOutcome {
+            LaunchOutcome::Unavailable { until: 0.0 }
+        }
+        fn promote_standby(&mut self, _: InstanceId) {}
+        fn resubmit(&mut self, reqs: &[RequestId], at: Time) {
+            self.resubmitted.push((reqs.to_vec(), at));
+        }
+        fn drop_requests(&mut self, _: &[RequestId]) {}
+        fn set_timer(&mut self, _: Time, _: u64) {}
+    }
+
+    struct Noop;
+    impl RecoveryPolicy for Noop {
+        fn name(&self) -> &'static str {
+            "noop"
+        }
+        fn on_notice(&mut self, _: &mut dyn Ctx, _: InstanceId, _: Time) {}
+        fn on_kill(&mut self, _: &mut dyn Ctx, _: InstanceId, _: &[RequestId], _: bool) {}
+        fn on_ready(&mut self, _: &mut dyn Ctx, _: InstanceId) {}
+    }
+
+    #[test]
+    fn default_on_failed_resubmits_now() {
+        let mut ctx = RecCtx::default();
+        let failed = [
+            FailedInfo {
+                id: RequestId("0/a".into()),
+                instance: Some(InstanceId(1)),
+                reason: FailKind::WorkerKilled,
+                t: 40.0,
+            },
+            FailedInfo {
+                id: RequestId("0/b".into()),
+                instance: None,
+                reason: FailKind::NoWorker,
+                t: 41.0,
+            },
+        ];
+        Noop.on_failed(&mut ctx, &failed);
+        assert_eq!(
+            ctx.resubmitted,
+            vec![(vec![RequestId("0/a".into()), RequestId("0/b".into())], 42.0)]
+        );
+    }
+}
