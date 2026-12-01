@@ -199,23 +199,23 @@ Each line is one session. Prefix identities are stored as a **per-session trie**
   release  = max of the terms present; if neither: session_start + rec_arrival_s
   ```
 
-- **Adapter `aisim-agentx-v1` (normative; mirrors AISim's agentx client, `docs/replay/workloads.md` §Weka client).**
-  - (a) Threads are `main`, `sub:<agent_id>` and `chain:<k>` (flattened top-level non-streaming chains).
-  - (b) First request of a child thread. Its spawning turn S is the latest main turn listed before the child.
-    - If `rec_completion(S) ≤ rec_arrival(group's earliest child)`: `preds = [{S, gap_s = rec_arrival(child) − rec_arrival(earliest child)}]`.
-    - Otherwise: `anchor = {S, offset_s = rec_arrival(child) − rec_arrival(S)}`.
-  - (c) Later requests of any thread: the pred is the previous request of the same thread, with `gap_s` = its recorded gap. If that gap is negative, use `anchor` = the previous request, with offset.
-  - (d) The joining main turn J of a group (the first main turn listed after the child that starts ≥ the child's recorded end) adds `{last request of each child, gap_s: 0}`.
-  - (e) A subagent preceded by no main turn is dropped. A chain preceded by none is spawned by the first main turn.
-  - (f) `group` = the (spawn id, join id) pair.
-  - `requests` are sorted by (`rec_arrival_s`, file order). Every pred and anchor appears earlier.
-  - **Validation test:** on a 3-session fixture with constant service time, the adapter output must reproduce AISim's agentx release times.
-- **Idle-gap split (`split_idle`).** An idle gap is a recorded interval with **no request in flight on any thread**, longer than G_idle. Splits happen only there, so no pred or anchor crosses a split.
+- **Adapter `aisim-agentx-v1`.** The normative reference is **AISim's code**, `crates/core/src/replay/loadgen/weka.rs` `lower_trace` for `client: agentx` at 8d4c500a, not prose. `tools/adapters/agentx.py` reimplements it, and its fixture test reproduces AISim's dispatch times exactly. Mapping:
+  - **Completion edges** become `preds` entries with `gap_s = max(0, recorded delay)`. Negative delays are clamped; there is no anchor.
+  - **Dispatch edges** become `anchor`. This covers a subagent group whose start lies before its spawning turn's recorded end: `offset_s = max(0, t(child) − t(S))`.
+  - **Barrier edges** become zero-gap `preds`: a stream waits for the latest request of each other stream in the same scope that started before it and ended at or before its start.
+  - **Group start** is the earliest subagent marker `t`, or a flattened chain's first request.
+  - **Threads:** `main` (which may absorb AISim's preamble), `chain:<k>`, `sub:<agent_id>` and `sub:<agent_id>:chain:<k>`.
+  - **`group`** = JSON pair `[spawn_id, join_id | null]`. An id is null when that turn lies in another split part.
+  - **Requests** are sorted by (`rec_arrival_s`, file order). Every pred and anchor appears earlier.
+  - **Validation:** a 3-session fixture plus a 40-session check against AISim replay, with 0 mismatches.
+- **Idle-gap split (`split_idle`).** An idle gap is a recorded interval with **no request in flight on any thread**, longer than G_idle. Splits happen only there.
   - Parts get session ids `<orig>:<k>`.
   - All `rec_arrival_s` of a part are shifted so that its first request is at 0; that request has empty preds.
   - `rec_start_offset_s` records the original offset.
   - All parts keep `hash_ns_key` = the original session id.
-- **`truncate_sessions`.** Drops every request whose `rec_arrival` ≥ that of the session's first over-limit request, on all threads.
+  - Order of operations: AISim lowering on the whole source session, then the model policy, then the idle split, then the context policy per part.
+  - Edges that cross a split or point to a removed request are **cut and counted** in meta. Requests left without dependencies fall back to `session_start + rec_arrival_s`.
+- **`truncate_sessions`.** Applied per split part. Drops every request whose `rec_arrival` ≥ that of the part's first over-limit request (`in + out > max_context`), on all threads.
 - **Replay of the session form** starts every session at `rec_start_offset_s`. This is for tests only; experiments use the `sessions` composition.
 - **Turn.** Every request of a session, on all threads, is a turn. SLO vectors apply to all turns, including non-streaming ones (an engine-side SLO). A main-thread-only variant is reported as secondary.
 
