@@ -88,7 +88,7 @@ CANDIDATES = [
         label="qwen3.5-27b-yarn1m", hf="Qwen/Qwen3.5-27B", family="gqa+gdn",
         max_context=1_010_000,
         context_source="vendor-documented YaRN: model card 'native 262,144, extensible up to 1,010,000' "
-                       "(rope_parameters rope_type=yarn, factor 4.0, original 262144). Not native.",
+                       "(rope_parameters rope_type=yarn, factor 4.0, original 262144). Not native",
         extra={}, mem_extra={}, il_toml="spotlab/configs/models/qwen3.5-27b-1m.toml",
         keys=[("h100_sxm", 1, [1]), ("h100_sxm", 2, [1]), ("h100_sxm", 4, [1]), ("h200_sxm", 1, [1]),
               ("h200_sxm", 2, [1]), ("rtx_pro_6000_server", 1, [1]), ("rtx_pro_6000_server", 2, [1])],
@@ -115,6 +115,42 @@ CANDIDATES = [
         extra={}, mem_extra={}, il_toml="catalog/models/kimi-k3.toml",
         keys=[("h200_sxm", 8, [8])], backends=["vllm"], role="screened",
     ),
+]
+
+RECOMMENDATION = {
+    "primary": {"label": "dsv4-flash-fp8", "tuples": [
+        "h100_sxm vllm TP8 EP1 (p5.48xlarge, 1 replica/instance)",
+        "h200_sxm vllm TP4 EP1 (p5e/p5en.48xlarge, 2 replicas/instance)"],
+        "why": "native 1M; DSV4 attention modules measured to prefix 524,288 (8k chunks, batch 1) and decode KV "
+               "1,048,575 (batch 1); prefill 98-100% silicon; 8-16 concurrent 1M requests per replica; IL TOML "
+               "maps the SWA+CSA+HCA layout directly"},
+    "fallback": {"label": "glm-5.3-flash", "tuples": [
+        "h100_sxm vllm TP8 (SILICON)", "h200_sxm vllm TP4 (SILICON)"],
+        "why": "native 1M; glm53 module measured to prefix 1,032,192 (8k chunks) and decode 1,048,575; but only "
+               "vLLM at exactly H100 TP8 / H200 TP4 with bf16 KV is SILICON, and 40-60% of latency is 'mixed' "
+               "(MoE); IL TOML already in catalog"},
+    "dense_alternative": {"label": "qwen3.5-27b-yarn1m", "tuples": ["h200_sxm vllm TP2", "h100_sxm vllm TP4"],
+                          "why": "YaRN 1,010,000 is vendor-documented; architecture identical to the 262k "
+                                 "tuple already in use; but GQA attention is measured only to 16k prefill / "
+                                 "131k decode, so >256k timing is mostly extrapolated"},
+}
+
+VALIDATION = [
+    {"model": "DeepSeek-V4 (Flash, H200 TP4 per Fig. 1 setup)", "metric": "decode tok/s vs context, SGLang",
+     "value": "H200 266 -> 240 tok/s from 4K to ~900K context (<10% drop); B200 199 -> 180",
+     "conditions": "single batch, 1000/TPOT; EAGLE MTP (accept ~2.5) likely on, so absolute TPOT not comparable",
+     "url": "https://lmsys.org/blog/2026-04-25-deepseek-v4/", "use": "context-sensitivity of decode: AISim H200 "
+     "sglang TP4 b1 6.78 ms @64k -> 7.32 ms @1M (+8%)"},
+    {"model": "DeepSeek-V4-Flash", "metric": "KV size at 1M", "value": "10% of DeepSeek-V3.2's KV cache at 1M",
+     "url": "https://recipes.vllm.ai/deepseek-ai/DeepSeek-V4-Flash?variant=fp8",
+     "use": "V3.2 fp8_ds_mla ~ (656 + 132 indexer) B x 61 layers = 48 KB/token -> ~4.8 KB/token; IL 3,786, AISim 3,104"},
+    {"model": "DeepSeek-V4-Flash", "metric": "deployment feasibility",
+     "value": "vLLM recipe 8x H200 TP8+EP, fp8 KV, block 256, 1M; NVIDIA Dynamo recipe 4x H200 DP4+EP at 1,048,576",
+     "url": "https://docs.nvidia.com/dynamo/dev/recipes/deepseek-v4-flash", "use": "memory fit only (no timings published)"},
+    {"model": "GLM-5.3-Flash", "metric": "context / KV", "value": "1M context; KV 4.44x and attention compute 3.01x "
+     "smaller than GLM-5.3", "url": "https://docs.z.ai/guides/llm/glm-5.3-flash", "use": "context source"},
+    {"model": "Qwen3.5-27B", "metric": "context", "value": "native 262,144, extensible to 1,010,000 with YaRN",
+     "url": "https://huggingface.co/Qwen/Qwen3.5-27B", "use": "context source (no long-context timings found)"},
 ]
 
 SOURCE_CATEGORY = {"silicon": "silicon", "empirical": "empirical", "mixed": "mixed",
@@ -559,6 +595,13 @@ def main():
                         "decode_points": DECODE_POINTS, "ttft_lengths": TTFT_LENGTHS},
               "measured_frac_definition": "latency share with source 'silicon' whose op lies inside the measured "
                                           "table grid (attention/linear by family table, GEMM/MoE by m <= gemm max)",
+              "recommendation": RECOMMENDATION, "validation_points": VALIDATION,
+              "agentx_at_1m": {"workload": "data/workloads/agentx/agentx_mc1048576_trunc_split1800_allmodels.jsonl.zst",
+                               "requests_kept_frac": 1.0, "max_input": 989824, "max_input_plus_output": 996579,
+                               "input_p50_p90_p99": [142016, 549504, 863488],
+                               "over_262144": {"requests": 0.3019, "tokens": 0.6717},
+                               "over_524288": {"requests": 0.1122, "tokens": 0.3495},
+                               "over_786432": {"requests": 0.024, "tokens": 0.0938}},
               "candidates": []}
     for cand in CANDIDATES:
         path = parts / f"{cand['label']}.jsonl"
