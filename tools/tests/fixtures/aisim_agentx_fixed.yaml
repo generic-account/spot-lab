@@ -1,0 +1,24 @@
+traffic:
+  source:
+    type: trace
+    format: weka
+    client: agentx
+    nested_timestamp_basis: absolute
+    paths: [agentx_3sessions.jsonl]
+  load: {type: trace_timestamps}
+engine:
+  mode: aggregated
+  model: tiny-model
+  hardware: h200_sxm
+  backend: vllm
+  context_length: 2097152
+  workers:
+    aggregated:
+      parallelism: {replicas: 1, tensor: 1, attention_data: 1}
+      scheduler: {max_batched_tokens: 4194304, max_sequences: 1024}
+      kv_cache:
+        block_size: 64
+        prefix_caching: true
+        bytes_per_token: 1
+        capacity: {type: fixed, blocks: 10000000}
+      timing: {type: fixed, prefill_ms: 500, decode_ms: 0}
