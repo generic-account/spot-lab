@@ -966,7 +966,7 @@ networks_project/            fork of doublewordai/inference-lab (remote `upstrea
 
 **Build hygiene:**
 
-- Root `[workspace] members = [".", "spotlab"]`.
+- Root `[workspace] members = ["spotlab"]`, `default-members = ["."]`, `exclude = ["third_party", "tools/aisim_probe"]`. Listing `"."` breaks the path dependency. Cargo commands at the root require `tools/fetch_aisim.sh` to have run.
 - `[profile.sim] inherits = "release"`, `opt-level = 3`, `lto = false`, `codegen-units = 16`, `debug = false`. The release profile is fat-LTO, `opt-level = "s"`, `codegen-units = 1`.
 - **Never enable `aisim-core/jemalloc`:** IL's `jemalloc` feature already declares a `#[global_allocator]`, and two are a compile error.
 - Pin arrow/parquet with `cargo update --precise`, because a git dependency ignores AISim's lockfile.
@@ -1190,6 +1190,16 @@ Sources: AWS docs as of 2026-11-30 (URLs in the data report).
 ---
 
 ## 14. Revision log
+
+### Rev 4.5 (first failure-free validation)
+
+- Patch 2 and the `spotlab` crate are merged: `AisimPricer`, re-blocking, the request-form reader, the `spotlab-ff` runner, the Mooncake adapter and validation tooling.
+- **IL + AisimPricer vs. AISim replay** (Llama-3.1-8B, H100 TP1, vLLM, Mooncake; `data/validation/ff-llama3.1-8b-h100-vllm-tp1/report.md`):
+  - Aggregates agree within ±0.6% at moderate load.
+  - 88–95% of requests have bit-identical TTFT and E2E.
+  - The **one material difference** is the admission rule under KV pressure: AISim admits on the whole sequence, IL on the first chunk. It causes TPOT +3–9% when overloaded.
+- `spotlab-ff` runs the 1 h, 4-replica trace in 5.4 s and is deterministic.
+- Workspace layout corrected. The pinned-dataset systems root is `data/vendor/aisim_data_cache/systems/local-…`. AISim request ids are 1-based.
 
 ### Rev 4.4 (data adapters and environment fit)
 
