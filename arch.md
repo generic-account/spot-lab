@@ -872,6 +872,8 @@ pending (unbilled) → running (billed from here) → boot + image pull (const) 
 - Models whose weights exceed one instance's HBM at the chosen precision. For example, Llama-3.1-405B in BF16 (~812 GB) exceeds 8×H100 (640 GB) but fits 8×H200; FP8 fits 8×H100.
 - Many small instances vs. few large ones: the failure-domain question.
 
+**Step-0 finding:** PP is not needed for CORE. Llama-3.1-405B fits one instance as FP8 TP8 on 8×H100, or BF16 TP8 on 8×H200. SGLang PP2 TP8 prefill on 2×8×H100 compiles if Option A/B is ever taken.
+
 **Decision point:** after build step 4 (§11.3). Choose none, A, A then B, or later C. Inputs: step-0 coverage, the remaining time, and whether F2 needs multi-instance replicas.
 
 ---
@@ -1107,7 +1109,29 @@ Sources: AWS docs as of 2026-11-30 (URLs in the data report).
   - one or more MoE models;
   - long-context models for workload B.
 - **Final set:** chosen by the step-0 coverage report.
-- **AIC silicon parquet counts:** h100_sxm 106, h200_sxm 105, l40s 53, rtx_pro_6000_server 52.
+- **Op data source:** AISim's own pinned dataset `ai-dynamo/aisim-data@c231f32b` (vLLM 0.32.0, SGLang 0.5.23, TRT-LLM 1.4.0rc2), cached under `data/vendor/aisim_data_cache` and used offline via `AISIM_OP_LATENCY_LOCAL`.
+  - It is the primary source because 33 candidate tuples work only with it.
+  - The AIC 6cd6f968 repo tables (h100_sxm 106, h200_sxm 105, l40s 53, rtx_pro_6000_server 52 parquet files) are a secondary source.
+- **Step-0 coverage** (`data/coverage/coverage.md`):
+  - 1,808 candidates, of which 1,135 are usable; "compiles" is checked by a probe query, not by compiling alone.
+  - **Measured ranges are prefill context ≤ 16,384 and decode KV ≤ 65,535 tokens (batch ≤ 8), the same on every GPU.** Beyond that, timing is extrapolated, though still labeled silicon.
+- **Recommended tuples (vLLM, silicon % prefill/decode):**
+
+  | Use | Tuple | Silicon % |
+  |---|---|---|
+  | Dense baseline | Llama-3.1-70B BF16 on H100 TP4 (p5.48xlarge) | 85/96 |
+  | Small dense | Llama-3.1-8B TP1 | 75/98 |
+  | MoE | gpt-oss-120b TP1 | 86/98 |
+  | MoE exercising EP | Qwen3-235B-A22B-FP8 on H100 TP4 EP4 | ~80/66 |
+  | Long-context | Qwen3.5-27B on H200 TP1 (262k native) | 91/73 |
+  | PCIe | L40S and RTX PRO 6000 variants (see `coverage.md`) | — |
+
+  Llama-3.1-70B-FP8 checkpoints are 50–80% analytical; pricing BF16 as dynamic FP8 is 77–95% silicon. TRT-LLM on PCIe GPUs is HYBRID-only for some models, so use vLLM/SGLang there.
+- **AWS shapes:** no 2-GPU g6e; H200 only in 8-GPU p5e/p5en. The enumerator must use the catalog's real shapes.
+- **Models with sliding-window or recurrent state** (gpt-oss, Qwen3.5): IL's model spec supports sliding-window and hybrid layers (`config/model.rs`, aux blocks). Verify per-model KV accounting before use.
+- **Validation points:** 40 cited points in `data/coverage/validation_points.json`.
+  - Spot checks agree closely where configurations match: Llama-8B H100 ITL 6.5 vs 6.52 ms; L40S 22.0 vs 22.05 ms; Llama-70B H100 TP4 15.3 vs 14.24 ms (FP8 reference).
+  - There are no clean 64k–128k TTFT measurements for H100/H200.
 - **Reference KV size:** Llama-3.1-70B KV is 320 KiB/token at 16-bit.
 - **Validation:** 2–3 published points per kept tuple, chosen at step 0 (I7).
 
@@ -1137,6 +1161,7 @@ Sources: AWS docs as of 2026-11-30 (URLs in the data report).
 - Closed-loop workload B is recorded behavior from a different model family. Think gaps do not react to our latencies, beyond the closed-loop delay.
 - Prefix hit rates are lower bounds where trace block size exceeds the KV block size. Session-local ids remove cross-session sharing.
 - Timing is consistency-checked against AISim. Independent validation covers only the published points used.
+- **Long-context timing is extrapolated.** AISim's measured data stops at 16k-token prefill context and 64k-token decode KV. Mooncake's tail (p90 input ~27k) and essentially all of AgentX (median main turn ~254k) are priced by extrapolation. Results on those workloads are labeled accordingly, and a long-context sensitivity (scaling extrapolated attention cost) is reported.
 - Max-min fairness is optimistic relative to real transport; covered by a sensitivity run.
 - **Price-taker assumption:** our requests don't affect pool capacity. Spot prices are constant at a swept discount.
 - Storage, registry and object-store request costs are excluded.
@@ -1145,6 +1170,14 @@ Sources: AWS docs as of 2026-11-30 (URLs in the data report).
 ---
 
 ## 14. Revision log
+
+### Rev 4.3 (step-0 coverage)
+
+- Pinned AISim dataset adopted as the primary op data.
+- Recommended tuples recorded (§12.5).
+- PP not needed for CORE (§8.8).
+- Long-context extrapolation limitation added (§13).
+- AWS shapes and the sliding-window caveat noted.
 
 ### Rev 4.2 (Wave 1 results)
 
