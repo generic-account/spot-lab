@@ -1,0 +1,50 @@
+diff -ruN a/crates/core/src/perfmodel/engine/mod.rs b/crates/core/src/perfmodel/engine/mod.rs
+--- a/crates/core/src/perfmodel/engine/mod.rs
++++ b/crates/core/src/perfmodel/engine/mod.rs
+@@ -15,5 +15,6 @@
+ pub mod spec;
+ 
+ pub use runtime::{
+-    DEFAULT_STATIC_STRIDE, Engine, PerOpValue, RuntimeConfig, StaticMode, StaticResult,
++    DEFAULT_STATIC_STRIDE, Engine, IterationDispatch, PerOpValue, RuntimeConfig, StaticMode,
++    StaticResult,
+ };
+diff -ruN a/crates/core/src/perfmodel/engine/runtime.rs b/crates/core/src/perfmodel/engine/runtime.rs
+--- a/crates/core/src/perfmodel/engine/runtime.rs
++++ b/crates/core/src/perfmodel/engine/runtime.rs
+@@ -1102,7 +1102,7 @@
+ 
+ /// How [`Engine::iteration_dispatch`] can price one attention-DP iteration.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub(crate) enum IterationDispatch {
++pub enum IterationDispatch {
+     /// No common forward-pass query: a v1 execution profile, or hybrid
+     /// whole-model FPM with operation-level draft tails.
+     Unsupported,
+@@ -1700,6 +1700,17 @@
+         }
+     }
+ 
++    /// Whether one operation-graph rank may compute prefill and decode in a
++    /// single mix step (top-level phase attention ops are separable).
++    pub fn mixed_ops_supported(&self) -> bool {
++        self.mixed_ops_supported
++    }
++
++    /// MTP speculative-decoding depth compiled into this engine.
++    pub fn nextn(&self) -> u32 {
++        self.nextn
++    }
++
+     /// Whether this engine prices measured complete speculative rounds.
+     pub(crate) fn is_measured_speculative_round(&self) -> bool {
+         self.fpm_execution_profile.is_some()
+@@ -1708,7 +1719,7 @@
+     /// How the per-rank `ForwardPassMetrics` dispatch of
+     /// [`Self::forward_pass_time_ms`] can price an attention-DP iteration of
+     /// this engine. Decided from the compiled graph alone.
+-    pub(crate) fn iteration_dispatch(&self) -> IterationDispatch {
++    pub fn iteration_dispatch(&self) -> IterationDispatch {
+         if self.legacy_profile {
+             // v1 execution profiles reject every common forward-pass query.
+             return IterationDispatch::Unsupported;
