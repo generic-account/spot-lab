@@ -1,11 +1,12 @@
 //! SpotLab core: the IL-independent types and traits of `docs/schemas.md` §7, keyed randomness
-//! (§0.5) and the provider model (§3, arch §5.3/§6.2/§12.4).
+//! (§0.5), the provider model (§3, arch §5.3/§6.2/§12.4) and the environment (§2, arch §5.2/§12.3).
 //!
 //! Pure Rust, no dependency on Inference Lab or AISim. IL-dependent items (`to_il_request`,
 //! `StepPricer`, `RankBatch`) live in IL / the `spotlab` crate.
 //!
 //! Determinism (§0.6): no `HashMap`/`HashSet` iteration; maps are `BTreeMap`.
 
+pub mod env;
 pub mod error;
 pub mod keyhash;
 pub mod provider;

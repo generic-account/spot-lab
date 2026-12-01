@@ -1,0 +1,33 @@
+{
+  "schema": "env.pool_events.v2",
+  "time_shift_s": 120.0,
+  "conversion": {
+    "semantics": "cap",
+    "binning": "indep",
+    "m_target": 24
+  },
+  "pool_map": {
+    "spotserve:g4dn.12xlarge": "g4dn.12xlarge|us-east-1a|spot"
+  },
+  "capacity_scale": 1.0,
+  "capacity_rounding": "floor(s*A + 1e-9)",
+  "initial_capacity": 24,
+  "origin_trace_ms": 900000,
+  "skip_initial_ramp": true,
+  "duration_s": 37860.0,
+  "clamped": 0,
+  "n_events": 94,
+  "n_decrease_events": 48,
+  "trace_stats": {
+    "distinct_timestamps": 99,
+    "max_capacity": 24,
+    "min_capacity_after_origin": 2,
+    "span_h": 10.633333333333333,
+    "time_compressed": "no (paper: 'a real 12-hour availability trace'; span 0.13-10.77 h at 1-min resolution); see data/env/README.md"
+  },
+  "source": {
+    "dataset": "SpotServe elastic-switch/trace/trace_full/g4dn.csv",
+    "file": "g4dn.csv",
+    "sha256": "4b3c295630065e2b13851aab1dd7b056a4c470b3ff4bfbb518a8b41ef2c17434"
+  }
+}
