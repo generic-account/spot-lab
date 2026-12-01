@@ -31,3 +31,7 @@ examples/dsv4_decode_tpot_sweep.rs
 # Python tooling
 __pycache__/
 .pytest_cache/
+
+# Shared cargo cache and per-worktree copied binaries (tools/cargo_shared.sh)
+/target-shared/
+/bin/
