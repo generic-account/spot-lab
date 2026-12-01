@@ -22,3 +22,6 @@ examples/dsv4_decode_tpot_sweep.rs
 
 # Experiment data dumps — kept locally, not tracked
 /data/
+
+# AISim checkout (tools/fetch_aisim.sh)
+/third_party/
