@@ -1191,6 +1191,19 @@ Sources: AWS docs as of 2026-11-30 (URLs in the data report).
 
 ## 14. Revision log
 
+### Rev 4.6 (admission rule)
+
+- **Real vLLM admits on the whole sequence.** From v0.19.0 on (including the pinned v0.32.0),
+  `scheduler_reserve_full_isl = True` passes `full_sequence_must_fit` to `allocate_slots`. A waiting
+  or preempted request then needs `ceil(num_tokens/bs)` blocks, less hits held by running requests,
+  free before its first chunk is tested. AISim ports this rule. IL's old first-chunk rule is vLLM ≤ 0.18.
+- New IL option `[scheduler] admission = "full_sequence"` (default) | `"first_chunk"` (`AdmissionRule`,
+  SPOTLAB). The fixed-topology regression fingerprints pin `first_chunk`.
+- With `full_sequence`, the failure-free check agrees within ±0.15% on every aggregate in all four
+  runs (TPOT r1 was +8.8%). Preemptions match AISim request for request.
+- **Residual:** after a decode preemption IL re-prefills to `prompt + output − 1` and needs one extra
+  decode step. vLLM recomputes `num_tokens` in the resume step (`sched/scheduler.py:1129`). Follow-up.
+
 ### Rev 4.5 (first failure-free validation)
 
 - Patch 2 and the `spotlab` crate are merged: `AisimPricer`, re-blocking, the request-form reader, the `spotlab-ff` runner, the Mooncake adapter and validation tooling.
