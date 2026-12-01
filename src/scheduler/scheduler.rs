@@ -1467,6 +1467,47 @@ impl Scheduler {
         self.prefetch_plans.clear();
     }
 
+    /// SPOTLAB: patch 5. Whether `request`, queued here, has not started
+    /// on this worker in its current attempt (since it was last delivered):
+    /// it ran no pass (`last_pass` is cleared by [`Request::lose_worker`]
+    /// on every failure, and set by every pass), has no resident or
+    /// computed positions, and holds no KV blocks (a waiting request that
+    /// holds blocks was promoted into them). Moving it elsewhere loses
+    /// nothing and duplicates nothing.
+    fn is_unstarted(request: &Request) -> bool {
+        request.last_pass.is_none()
+            && request.num_computed_tokens == 0
+            && request.kv_blocks.is_empty()
+            && request.aux_blocks.is_empty()
+            && !request.rejected
+    }
+
+    /// SPOTLAB: patch 5. Remove and return, in queue order, the waiting
+    /// requests that have not started here (see [`Self::is_unstarted`]),
+    /// so a driver can route them elsewhere. Untouched: running requests,
+    /// requests parked on a KV promotion (`pending_transfers`, holding
+    /// HBM) or a storage stage (`pending_storage`, holding store capacity
+    /// and a transfer in flight), preempted requests waiting to resume
+    /// (they ran a pass in this attempt), and refused ones. The returned
+    /// requests still name this worker and keep their per-worker fields;
+    /// the caller resets them (the engine uses [`Request::lose_worker`]).
+    pub fn take_unstarted(&mut self) -> Vec<Request> {
+        if !self.waiting.iter().any(Self::is_unstarted) {
+            return Vec::new();
+        }
+        let mut taken = Vec::new();
+        let mut keep = VecDeque::with_capacity(self.waiting.len());
+        for r in self.waiting.drain(..) {
+            if Self::is_unstarted(&r) {
+                taken.push(r);
+            } else {
+                keep.push_back(r);
+            }
+        }
+        self.waiting = keep;
+        taken
+    }
+
     /// Remove every request this worker holds, in admission order within
     /// each queue (running, waiting, parked on a transfer, parked on a
     /// stage, refused), leaving their KV where it is: the worker is being

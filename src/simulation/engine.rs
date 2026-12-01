@@ -905,6 +905,19 @@ impl StepOutcome {
     }
 }
 
+/// SPOTLAB: patch 3. Where [`Engine::add_worker_at`] puts a new replica's
+/// GPUs in the memory graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// A node no worker has ever used (one instance per node: a freshly
+    /// launched instance). A replica wider than a node spills onto further
+    /// fresh nodes, as [`Engine::add_worker`] would.
+    FreshNode,
+    /// Node `n`, which must hold a live worker of the same pool, none of
+    /// another pool, and room for every rank of the replica.
+    Node(usize),
+}
+
 pub struct Engine {
     topology: Topology,
     events: BinaryHeap<TimedEvent>,
@@ -1178,10 +1191,156 @@ impl Engine {
             .pools
             .get(pool)
             .ok_or_else(|| format!("no pool {pool}"))?;
+        let start = p.last_node;
+        self.add_worker_from(pool, Some(start), Some(ready_at_s))
+    }
+
+    /// SPOTLAB: patch 3. [`Self::add_worker`] with explicit placement and an
+    /// optional ready time. `placement` picks the replica's node (see
+    /// [`Placement`]); `ready_at = Some(t)` schedules its join at `t` (or
+    /// now, if that has passed), and `None` leaves it
+    /// [`WorkerState::Starting`] — no work, invisible to routers — until
+    /// [`Self::join_worker_at`] schedules the join. Errors on an unknown
+    /// pool, or a `Node(n)` that is not this pool's or has too few free
+    /// GPUs; nothing is added then.
+    pub fn add_worker_at(
+        &mut self,
+        pool: PoolId,
+        placement: Placement,
+        ready_at: Option<f64>,
+    ) -> Result<WorkerId, String> {
+        let p = self
+            .topology
+            .pools
+            .get(pool)
+            .ok_or_else(|| format!("no pool {pool}"))?;
+        let start = match placement {
+            Placement::FreshNode => None,
+            Placement::Node(n) => {
+                let ranks = p.spec.cluster.kv_ranks().max(1) as usize;
+                let per_node = p.spec.cluster.graph_workers_per_node();
+                let g = self.topology.memory.lock().unwrap();
+                let on_node = |w: &Worker| g.node_of(w.global_id) == n;
+                let mine = p.live().filter(|w| on_node(w)).count();
+                let foreign = self
+                    .topology
+                    .pools
+                    .iter()
+                    .enumerate()
+                    .any(|(q, other)| q != pool && other.live().any(|w| on_node(w)));
+                if mine == 0 || foreign {
+                    return Err(format!("node {n} holds no live worker of pool {pool} only"));
+                }
+                if mine + ranks > per_node {
+                    return Err(format!(
+                        "node {n} has {} free worker slots, the replica needs {ranks}",
+                        per_node.saturating_sub(mine)
+                    ));
+                }
+                Some((n, mine))
+            }
+        };
+        self.add_worker_from(pool, start, ready_at)
+    }
+
+    /// SPOTLAB: patch 3. Schedule the join of the starting replica `worker`
+    /// names (any of its ranks) at `t` (or now, if that has passed): the
+    /// `WorkerJoined` step. Errors if it is not in the topology, not
+    /// [`WorkerState::Starting`], or already has its join scheduled.
+    pub fn join_worker_at(&mut self, worker: WorkerId, t: f64) -> Result<(), String> {
+        let &(pool, slot) = self
+            .topology
+            .slot_of
+            .get(&worker)
+            .ok_or_else(|| format!("no worker {worker} in the topology"))?;
+        let leader = self.topology.pools[pool].leader_of(slot);
+        let state = self.topology.pools[pool].worker(leader).state;
+        if state != WorkerState::Starting {
+            return Err(format!("worker {worker} is {state:?}, not Starting"));
+        }
+        let scheduled = self.events.iter().any(|e| {
+            matches!(e.kind, EventKind::WorkerJoin { pool: p, worker: w } if p == pool && w == leader)
+        });
+        if scheduled {
+            return Err(format!("worker {worker} already has its join scheduled"));
+        }
+        self.push(
+            t.max(self.current_time),
+            EventKind::WorkerJoin {
+                pool,
+                worker: leader,
+            },
+        );
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 5. Take back from the replica `worker` names (every
+    /// rank of it) the requests queued there that have not started in
+    /// their current attempt — waiting for admission, no pass run, no KV
+    /// held or being promoted or staged for them (see
+    /// [`Scheduler::take_unstarted`]) — so the caller can resubmit them
+    /// elsewhere with [`Self::submit`]. Each comes back as from a kill
+    /// ([`Request::lose_worker`]): holding nothing, its delivered tokens
+    /// and first-token time kept. The pool's router hears each one leave
+    /// ([`Router::on_request_complete`]). Everything else the replica holds
+    /// stays and runs on. Call [`Self::drain_worker`] first, or the router
+    /// may send it new work; a draining replica left with nothing then
+    /// retires as usual.
+    ///
+    /// On the decode pool of a disaggregated topology nothing is
+    /// unstarted: every request there arrived with its KV by a completed
+    /// hand-off (its first token delivered), and a hand-off still on the
+    /// link is held by the engine, not the worker. So this returns none.
+    pub fn take_unstarted(
+        &mut self,
+        pool: PoolId,
+        worker: WorkerId,
+    ) -> Result<Vec<Request>, String> {
+        let leader = self.lifecycle_slot(pool, worker)?;
+        if self.topology.decode_pool() == Some(pool) {
+            return Ok(Vec::new());
+        }
+        let now = self.current_time;
+        let p = &mut self.topology.pools[pool];
+        let mut taken = Vec::new();
+        for m in p.members_of(leader).to_vec() {
+            let w = p.worker_mut(m);
+            let rank = w.id();
+            for mut req in w.scheduler.take_unstarted() {
+                p.router.on_request_complete(&req.request_id, rank, now);
+                req.lose_worker(now);
+                taken.push(req);
+            }
+        }
+        self.check_draining();
+        Ok(taken)
+    }
+
+    /// SPOTLAB: patch 6. The topology's shared memory graph (for placement
+    /// checks through [`MemoryGraph::node_of`], and the driver's flows).
+    pub fn memory(&self) -> &SharedMemoryGraph {
+        self.topology.memory()
+    }
+
+    /// Build and add a replica to `pool`. Its ranks are placed from
+    /// `start` = (node, workers of the pool already on it), spilling onto
+    /// fresh nodes once a node is full; `None` starts on a fresh node. Its
+    /// join is scheduled at `ready_at` if given.
+    fn add_worker_from(
+        &mut self,
+        pool: PoolId,
+        start: Option<(usize, usize)>,
+        ready_at: Option<f64>,
+    ) -> Result<WorkerId, String> {
+        let p = &self.topology.pools[pool];
         let spec = p.spec.clone();
         let ranks = spec.cluster.kv_ranks().max(1) as usize;
         let per_node = spec.cluster.graph_workers_per_node();
-        let mut placement = p.last_node;
+        let last_node = p.last_node;
+        let mut placement = match start {
+            Some(start) => start,
+            None => (self.topology.memory.lock().unwrap().next_node(), 0),
+        };
         // A disaggregated pool's ranks must reach, or be reached from,
         // every live rank of the other pool.
         let role = self.topology.role_for_pool(pool);
@@ -1271,14 +1430,20 @@ impl Engine {
             }
         }
         p.groups.push((first..first + ranks).collect());
-        p.last_node = placement;
-        self.push(
-            ready_at_s.max(self.current_time),
-            EventKind::WorkerJoin {
-                pool,
-                worker: first,
-            },
-        );
+        // SPOTLAB: patch 3. Only a placement at or past the pool's newest
+        // node moves it (`add_worker` alone always does).
+        if placement.0 >= last_node.0 {
+            p.last_node = placement;
+        }
+        if let Some(ready_at) = ready_at {
+            self.push(
+                ready_at.max(self.current_time),
+                EventKind::WorkerJoin {
+                    pool,
+                    worker: first,
+                },
+            );
+        }
         Ok(id)
     }
 

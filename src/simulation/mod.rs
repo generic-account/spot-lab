@@ -16,8 +16,9 @@ pub mod simulator;
 pub mod spec;
 
 pub use engine::{
-    Engine, FailedRequest, FailureReason, HandoffStats, IterationInfo, PoolId, RequestProgress,
-    RequestTiming, StepKind, StepOutcome, Topology, WorkerEvent, WorkerId, WorkerState,
+    Engine, FailedRequest, FailureReason, HandoffStats, IterationInfo, Placement, PoolId,
+    RequestProgress, RequestTiming, StepKind, StepOutcome, Topology, WorkerEvent, WorkerId,
+    WorkerState,
 };
 pub use roofline::{predict_decode_tpot, predict_prefill_time};
 pub use simulator::{ProgressInfo, Simulator, TimeSeriesPoint};
