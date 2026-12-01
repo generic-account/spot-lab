@@ -7,10 +7,9 @@ Status: **v3, revised after adversarial review rounds 1 and 2.**
 | Part | Status |
 |---|---|
 | §0, §1.1, §1.2, §1.4 (request form), §4, §6.6 (validation), `StepPricer` / `RankBatch` | **FROZEN** |
-| §1.3 (session form), §2 (environment) | provisional; freeze at build step 3 |
-| §3 (provider), §5 beyond `[timing]`/`[workload]`/`[windows]`, §6.1–6.5, rest of §7 | provisional; freeze at build step 2 |
+| §1.3 (session form), §2 (environment), §3 (provider), §5, §6, §7 | **FROZEN** at build step 2 (2026-12-01), after two review rounds and implementation in `spotlab-core` |
 
-Provisional parts may change only through coordinator review. Round-2 fixes are already applied. This document makes `arch.md` §5 and §8.1 concrete enough for parallel implementation:
+Changes to any part go through coordinator review. Implementation-driven clarifications are recorded in §9. Round-2 fixes are already applied. This document makes `arch.md` §5 and §8.1 concrete enough for parallel implementation:
 
 - **This document is authoritative** for file formats and Rust type and trait names.
 - **`arch.md` is authoritative** for semantics.
@@ -88,7 +87,7 @@ Test vectors (`U(n)` integer, `"s"` string):
 | 0 | [] | `0x48218226ff3cd4bf` | 0.28176129772258496 |
 | 1 | [U(0)] | `0xc4d96576a90d8f88` | 0.7689422049234534 |
 | 1 | ["a"] | `0xe62b39fab7db2838` | 0.8990970837693167 |
-| 42 | ["victim","p5.48xlarge\|use1-az1\|spot","active:aggregated",U(3),U(17)] | `0x2c365b87ed28d73b` | 0.1727044302798817 |
+| 42 | ["victim","p5.48xlarge\|use1-az1\|spot","active:aggregated",U(3),U(17)] (an arbitrary string; real pools use zone names) | `0x2c365b87ed28d73b` | 0.1727044302798817 |
 | 7 | ["ns","agentx",U(2),"sess-9"] | `0xd0aa8d6ab7bbf194` | 0.8151024232426918 |
 
 **Registered key families.** Every new family must be added here.
@@ -333,6 +332,10 @@ on_demand_per_hour = 55.04
 ```
 
 - Spot prices come from the experiment's `discount` axis (or a T2 price trace).
+- **Optional fields:**
+  - `on_demand_per_hour`, `burst`, `nic_protocol_cap_gbps.*` and `single_flow_gbps.*` may be absent, meaning unknown. A type without a price is rejected at planning time.
+  - An optional `[capacity] on_demand_guaranteed = false` section is accepted.
+  - There is no egress price: `transfer_cost(Egress)` returns None.
 - Fact values are documented in arch §12.4.
 
 ---
@@ -618,7 +621,7 @@ pub struct ReferenceStats { pub r_k: std::collections::BTreeMap<u32, f64>,      
                             pub age_at_kill_s: Vec<f64>,
                             pub realized_h: std::collections::BTreeMap<PoolKey, f64> }
 pub fn reference_stats(p: &mut dyn EnvironmentProcess, v: &mut dyn VictimModel, fleet: &[InstanceSlot],
-                       replace_delay_s: f64, horizon_s: f64, seed: u64) -> ReferenceStats;   // spotlab::env::reference
+                       replace_delay_s: f64, horizon_s: f64, seed: u64) -> Result<ReferenceStats, CoreError>;   // spotlab_core::env
 
 // ---- provider (struct of swappable parts) ----
 pub enum DeadlineAction { Terminate /* CORE */, Stop /* T2; rejected in CORE */ }
@@ -656,7 +659,8 @@ pub struct ProviderModel { pub catalog: std::sync::Arc<Catalog>, pub pricing: st
 // Catalog::instance_type(&self, name) -> Option<&InstanceTypeSpec>
 
 // ---- workload ----
-pub struct BlockPath { /* Arc to a session trie + leaf/ext-leaf, or Arc<[u64]> for request form; plus b_in */ }
+pub struct BlockPath { /* opaque */ }   // BlockPath::request(Arc<[u64]>, b_in) | BlockPath::session(Arc<SessionTrie>, leaf, ext_leaf, b_in);
+                                       // accessors input_ids(), extension_ids(), b_in(). SessionTrie::new(parents: Vec<i32>, block_ids) validates.
 pub struct Release { pub id: RequestId, pub unit: UnitId, pub thread: Option<String>, pub t: Time,
                      pub input_tokens: u32, pub output_tokens: u32, pub model: Option<String>, pub streaming: bool,
                      pub blocks: BlockPath, pub ns: u64, pub counted: bool }
@@ -743,6 +747,14 @@ Both are reflected in arch §11.2:
 - **Patch 11 `StepOutcome.committed: Vec<(request_id, tokens, t_end)>`** [CORE]. Emitted when a pass's tokens commit, i.e. at pass end, and only if not rolled back. TPOT, max gap, stall count and the T_gap timeout are computed from it.
 
 ---
+
+## 9a. Implementation clarifications (from `spotlab-core`)
+
+- `reference_stats` returns `Result`; `BlockPath` has public constructors.
+- Optional provider fields; `[capacity]` section; billing tolerance 1e-9 s; refund strict `age < horizon`.
+- `lead_mixture` draws zero-lead from the `notice_zero` family. The `notice` family is reserved for continuous lead distributions.
+- Unspecified enums (`LaunchDecision`, `Outcome`, `Peek`, `LaunchOutcome`, `Endpoint`) use serde default tagging with snake_case names.
+- 1 GB = 2^30 bytes for transfer pricing.
 
 ## 9. Changes from v2 (round 2)
 
