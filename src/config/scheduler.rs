@@ -129,6 +129,35 @@ pub struct SchedulerConfig {
     /// behaviour).
     #[serde(default)]
     pub balance_set: Option<BalanceSet>,
+
+    /// SPOTLAB: the KV test a waiting (or preempted) request must pass to be
+    /// admitted. See [`AdmissionRule`].
+    #[serde(default)]
+    pub admission: AdmissionRule,
+}
+
+/// SPOTLAB: how much of a waiting request's sequence must fit in the KV cache
+/// before the scheduler admits it (TOML: `admission = "full_sequence"` or
+/// `"first_chunk"`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionRule {
+    /// The blocks of the request's whole known sequence (prompt plus any
+    /// output it generated before a preemption), less its prefix hits on
+    /// blocks other requests hold, must be free (free includes evictable
+    /// cached blocks). The first chunk must then fit too. A request that
+    /// fails waits; it never preempts. This is vLLM's default since v0.19.0
+    /// (`scheduler_reserve_full_isl = True`, `allocate_slots(...,
+    /// full_sequence_must_fit=True)`; v0.32.0 `kv_cache_manager.py:522-539`,
+    /// `sched/scheduler.py:1270`) and AISim's vLLM model
+    /// (`vllm_backend.rs::admission_requirement`).
+    #[default]
+    FullSequence,
+    /// Only the blocks of the first scheduled chunk must fit: vLLM before
+    /// v0.19.0, or `--no-scheduler-reserve-full-isl`. Under KV pressure this
+    /// admits long prompts that then cannot get their next chunk and preempt
+    /// (LIFO) the prefill itself. Inference Lab's original behaviour.
+    FirstChunk,
 }
 
 /// Watermarks for [`SchedulerConfig::balance_set`], as fractions of KV

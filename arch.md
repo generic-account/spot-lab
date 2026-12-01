@@ -1147,6 +1147,15 @@ Sources: AWS docs as of 2026-11-30 (URLs in the data report).
   | PCIe | L40S and RTX PRO 6000 variants (see `coverage.md`) | — |
 
   Llama-3.1-70B-FP8 checkpoints are 50–80% analytical; pricing BF16 as dynamic FP8 is 77–95% silicon. TRT-LLM on PCIe GPUs is HYBRID-only for some models, so use vLLM/SGLang there.
+- **Long-context (≥ 512k) models** (`data/coverage/coverage.md` §Long-context):
+  - **Primary:** DeepSeek-V4-Flash-FP8, vLLM, 1M native context.
+    - Measured to a 524k prefill prefix and 1M decode KV at batch 1.
+    - H100 TP8 holds 8 × 1M requests per replica.
+    - **Inference Lab's KV per token is 22% above AISim's** (3,786 vs 3,104 B), which must be reconciled in its validation run.
+  - **Fallback:** GLM-5.3-Flash. It is fragile: exact TP, bf16 KV only.
+  - **Dense alternative:** Qwen3.5-27B with YaRN to 1M, mostly extrapolated.
+  - AgentX at 1M context keeps all 98,827 requests; 11% exceed the measured 524k prefix.
+  - Model TOMLs are in `spotlab/configs/models/` (not yet parse-tested).
 - **AWS shapes:** no 2-GPU g6e; H200 only in 8-GPU p5e/p5en. The enumerator must use the catalog's real shapes.
 - **Models with sliding-window or recurrent state** (gpt-oss, Qwen3.5): IL's model spec supports sliding-window and hybrid layers (`config/model.rs`, aux blocks). Verify per-model KV accounting before use.
 - **Validation points:** 40 cited points in `data/coverage/validation_points.json`.
@@ -1190,6 +1199,19 @@ Sources: AWS docs as of 2026-11-30 (URLs in the data report).
 ---
 
 ## 14. Revision log
+
+### Rev 4.6 (admission rule)
+
+- **Real vLLM admits on the whole sequence.** From v0.19.0 on (including the pinned v0.32.0),
+  `scheduler_reserve_full_isl = True` passes `full_sequence_must_fit` to `allocate_slots`. A waiting
+  or preempted request then needs `ceil(num_tokens/bs)` blocks, less hits held by running requests,
+  free before its first chunk is tested. AISim ports this rule. IL's old first-chunk rule is vLLM ≤ 0.18.
+- New IL option `[scheduler] admission = "full_sequence"` (default) | `"first_chunk"` (`AdmissionRule`,
+  SPOTLAB). The fixed-topology regression fingerprints pin `first_chunk`.
+- With `full_sequence`, the failure-free check agrees within ±0.15% on every aggregate in all four
+  runs (TPOT r1 was +8.8%). Preemptions match AISim request for request.
+- **Residual:** after a decode preemption IL re-prefills to `prompt + output − 1` and needs one extra
+  decode step. vLLM recomputes `num_tokens` in the resume step (`sched/scheduler.py:1129`). Follow-up.
 
 ### Rev 4.5 (first failure-free validation)
 

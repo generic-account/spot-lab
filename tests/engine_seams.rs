@@ -66,6 +66,7 @@ fn scheduler(kv_blocks: u64, chunked: bool) -> SchedulerConfig {
         enable_preemption_free: false,
         enable_cascade_attention: false,
         balance_set: None,
+        admission: Default::default(),
     }
 }
 

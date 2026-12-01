@@ -65,6 +65,7 @@ pub fn closed_loop_config(
             enable_preemption_free: true,
             enable_cascade_attention: false,
             balance_set: None,
+            admission: Default::default(),
         },
         replicas: 1,
         router: Default::default(),

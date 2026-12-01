@@ -756,6 +756,39 @@ Both are reflected in arch §11.2:
 - Unspecified enums (`LaunchDecision`, `Outcome`, `Peek`, `LaunchOutcome`, `Endpoint`) use serde default tagging with snake_case names.
 - 1 GB = 2^30 bytes for transfer pricing.
 
+### From `spotlab_core::env`
+
+**Key families** (registered):
+
+- `envgen` sub-streams `key_hash(B_p, ["regime"|"arrival"])` with sequential counters;
+- `["sev", U(n)]` and `["shock_sev", U(j)]` per event;
+- pseudo-pools `"@shared_regime"` and `"@market"` (no `|`, so they cannot collide with a PoolKey);
+- `shock_id = key_hash(rep_seed, ["ev","@market",U(j)])`;
+- `["victim_round", pool, U(event_id)]`, for stochastic rounding when `CountVictim` handles fraction events;
+- `["unavail", pool, U(event_id)]`.
+
+**Semantics:**
+
+- `r_k` is per simulated second.
+- A shock cluster is the connected component of (same `shock_id` ∪ same timestamp).
+- The severity floor applies to the regime **mean**; means below 0.01 are rejected.
+- Market process: h_M defaults to the largest spot-pool h, with the same shape as the pools. `Rho::Max` sets ρ_p = min(1, h_p/h_M).
+- **Windowed availability:**
+  - Windows start at t_s + nominal lead.
+  - Every event opens a window, even one that hits no instance of ours.
+  - `cap_to` refuses launches when live ≥ cap.
+- **EventConditioned** emits one `count` event per pool of the composition, sharing the `ec` id.
+- **`reference_stats`:**
+  - Replacements due at or before an event are applied before it.
+  - `realized_h` is per live instance-day.
+  - No burn-in is removed.
+- `.jsonl.zst` trace files are not yet supported by `TraceReplay` (plain JSONL only).
+
+### From the admission investigation
+
+- vLLM ≥ 0.19 (including the pinned 0.32.0) admits waiting and preempted requests only if their **whole known sequence** fits (`scheduler_reserve_full_isl = True`). AISim ports this rule.
+- IL now defaults to `[scheduler] admission = "full_sequence"`. `first_chunk` models vLLM ≤ 0.18.
+
 ## 9. Changes from v2 (round 2)
 
 - **Session form:** `block_ids` added (fixes false hits across split parts); per-pred `gap_s`; normative `aisim-agentx-v1` adapter rules with a fixture test; `ext_leaf_block` defined; replay of the session form defined.

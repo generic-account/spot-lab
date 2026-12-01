@@ -2,9 +2,16 @@
 //!
 //! `to_il_request` (schemas §7, §1.4) needs IL types and therefore lives in
 //! `spotlab::workload::blocks`; it consumes [`BlockPath::input_ids`] /
-//! [`BlockPath::extension_ids`] and [`Release::ns`]. Neither type is `Clone` or serde (§7).
+//! [`BlockPath::extension_ids`] and [`Release::ns`] (per block: [`BlockPath::ns_for`]). Neither
+//! type is `Clone` or serde (§7).
+//!
+//! The workload sources (request-form open loop, session-form closed loop, compositions) are in
+//! [`sources`].
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
+
+pub mod sources;
 
 use crate::error::CoreError;
 use crate::types::{RequestId, Time, UnitId};
@@ -55,6 +62,16 @@ impl SessionTrie {
         self.parents.is_empty()
     }
 
+    /// Parent of node `n` (−1 for a root).
+    pub fn parent(&self, n: u32) -> i32 {
+        self.parents[n as usize]
+    }
+
+    /// Source block id of node `n`.
+    pub fn block_id(&self, n: u32) -> u64 {
+        self.block_ids[n as usize]
+    }
+
     /// Depth of node `n` (a root has depth 1 = path length).
     pub fn depth(&self, n: u32) -> usize {
         let mut d = 0;
@@ -88,6 +105,15 @@ impl SessionTrie {
 pub struct BlockPath {
     repr: Repr,
     b_in: u32,
+    shared: Option<Arc<SharedNs>>,
+}
+
+/// Splice `ns_mode = "shared_prefix_ids:<ids>"` (§1.4): the listed source ids hash in the
+/// namespace `ns` (copy index 0) instead of the release's own namespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedNs {
+    pub ns: u64,
+    pub ids: BTreeSet<u64>,
 }
 
 #[derive(Debug)]
@@ -106,6 +132,23 @@ impl BlockPath {
         BlockPath {
             repr: Repr::Request(blocks),
             b_in,
+            shared: None,
+        }
+    }
+
+    /// Attaches a shared namespace for selected source ids (splice `shared_prefix_ids`).
+    pub fn with_shared_ns(mut self, shared: Arc<SharedNs>) -> Self {
+        self.shared = Some(shared);
+        self
+    }
+
+    /// Namespace in which source id `source_id` is hashed: the shared namespace if the id is
+    /// listed there, else `release_ns` (= [`Release::ns`]). `to_il_request` must use this per
+    /// block for splice sharing to take effect.
+    pub fn ns_for(&self, release_ns: u64, source_id: u64) -> u64 {
+        match &self.shared {
+            Some(s) if s.ids.contains(&source_id) => s.ns,
+            _ => release_ns,
         }
     }
 
@@ -133,6 +176,7 @@ impl BlockPath {
                 ext_leaf,
             },
             b_in,
+            shared: None,
         })
     }
 

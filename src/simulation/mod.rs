@@ -225,6 +225,7 @@ mod tests {
             long_prefill_decode_interval: 0,
             long_prefill_min_tokens: 262_144,
             balance_set: None,
+            admission: Default::default(),
         };
         let cluster = ClusterSpec {
             hardware,

@@ -57,7 +57,7 @@ pub struct ReferenceStats {
     pub realized_h: BTreeMap<PoolKey, f64>,
 }
 
-/// Signature of the reference-statistics routine implemented in `spotlab::env::reference`.
+/// Signature of [`reference_stats`] (implemented in [`crate::env::reference`]).
 pub type ReferenceStatsFn = fn(
     p: &mut dyn EnvironmentProcess,
     v: &mut dyn VictimModel,
@@ -65,23 +65,9 @@ pub type ReferenceStatsFn = fn(
     replace_delay_s: f64,
     horizon_s: f64,
     seed: u64,
-) -> ReferenceStats;
+) -> Result<ReferenceStats, CoreError>;
 
-/// Placeholder for `spotlab::env::reference::reference_stats` (same arguments as
-/// [`ReferenceStatsFn`]). spotlab-core has no environment implementation, so this always returns
-/// [`CoreError::Unimplemented`]; callers use the `spotlab::env` version.
-pub fn reference_stats(
-    _p: &mut dyn EnvironmentProcess,
-    _v: &mut dyn VictimModel,
-    _fleet: &[InstanceSlot],
-    _replace_delay_s: f64,
-    _horizon_s: f64,
-    _seed: u64,
-) -> Result<ReferenceStats, CoreError> {
-    Err(CoreError::Unimplemented(
-        "reference_stats lives in spotlab::env::reference",
-    ))
-}
+pub use crate::env::reference::reference_stats;
 
 // ---- provider --------------------------------------------------------------------------------
 
