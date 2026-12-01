@@ -50,6 +50,8 @@ use spotlab_core::{
     RecoveryPolicy, RequestId, Role, SessionSource, Time, Timeline, VictimModel,
 };
 
+use spotlab_core::workload::sources::{SessionFormSource, SessionRecord};
+
 use buffer::{Buffer, Payload, RecoveryMark, Status};
 use config::{Lifecycle, SloConfig};
 use ctx::{Action, DriverCtx};
@@ -79,7 +81,21 @@ impl Ord for OrdF64 {
 /// The workload source.
 pub enum Workload {
     Open(Box<dyn OpenLoopSource>),
-    Sessions(Box<dyn SessionSource>),
+    Sessions(Box<dyn SessionWorkload>),
+}
+
+/// A closed-loop source that can also report per-session records (sessions.jsonl, unit
+/// counting of arch §7.1).
+pub trait SessionWorkload: SessionSource {
+    fn records(&self) -> Vec<SessionRecord> {
+        Vec::new()
+    }
+}
+
+impl SessionWorkload for SessionFormSource {
+    fn records(&self) -> Vec<SessionRecord> {
+        self.session_records()
+    }
 }
 
 /// Static description of one serving role.
@@ -254,6 +270,14 @@ impl Driver {
     /// Logical requests in release order.
     pub fn requests(&self) -> &[buffer::LReq] {
         &self.buf.reqs
+    }
+
+    /// Per-session records of a closed-loop workload (`None` for open loop).
+    pub fn session_records(&self) -> Option<Vec<SessionRecord>> {
+        match &self.workload {
+            Workload::Open(_) => None,
+            Workload::Sessions(s) => Some(s.records()),
+        }
     }
 
     /// instance_events.jsonl rows.

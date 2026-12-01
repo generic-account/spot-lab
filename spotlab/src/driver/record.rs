@@ -10,6 +10,7 @@ use std::io::Write;
 use std::path::Path;
 
 use serde_json::{json, Value};
+use spotlab_core::workload::sources::{SessionRecord, SessionStatus};
 use spotlab_core::{Bill, Time};
 
 use super::buffer::{LReq, Status};
@@ -116,6 +117,20 @@ pub struct Artifacts {
     pub instances: Vec<Value>,
     pub instance_events: Vec<Value>,
     pub requests: Vec<Value>,
+    pub sessions: Vec<Value>,
+}
+
+/// One counted-or-not unit (arch §7.1).
+struct Unit {
+    start: Time,
+    counted: bool,
+    completed: bool,
+    turns: u64,
+    /// SLO-satisfying per L.
+    ok: Vec<bool>,
+    /// SLO-satisfying turns per L.
+    ok_turns: Vec<u64>,
+    session: Option<SessionRecord>,
 }
 
 impl Driver {
@@ -126,7 +141,70 @@ impl Driver {
     }
 
     /// Builds all artifacts from the finished run.
+    /// Units: one per request (open loop), or one per started session (closed loop). A session
+    /// is SLO-satisfying iff every turn is released and completes by t_end + T_sess_max
+    /// satisfying L; unreleased turns of abandoned sessions are failures.
+    fn units(&self, req_ok: &[Vec<bool>]) -> Vec<Unit> {
+        let n_l = self.p.slos.len();
+        let Some(records) = self.session_records() else {
+            return self
+                .buf
+                .reqs
+                .iter()
+                .zip(req_ok)
+                .map(|(r, ok)| Unit {
+                    start: r.release_t,
+                    counted: r.counted,
+                    completed: r.status == Status::Completed,
+                    turns: 1,
+                    ok: ok.clone(),
+                    ok_turns: ok.iter().map(|&o| u64::from(o)).collect(),
+                    session: None,
+                })
+                .collect();
+        };
+        let deadline = self.p.t_end + self.p.t_sess_max;
+        let mut by_unit: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (i, r) in self.buf.reqs.iter().enumerate() {
+            by_unit.entry(r.unit.0.as_str()).or_default().push(i);
+        }
+        records
+            .into_iter()
+            .map(|rec| {
+                let idx = by_unit.get(rec.unit.0.as_str()).cloned().unwrap_or_default();
+                let mut ok_turns = vec![0u64; n_l];
+                for &i in &idx {
+                    let r = &self.buf.reqs[i];
+                    let in_time = r.completion_t.is_some_and(|c| c <= deadline);
+                    for k in 0..n_l {
+                        if in_time && req_ok[i][k] {
+                            ok_turns[k] += 1;
+                        }
+                    }
+                }
+                let all_released = rec.unreleased.is_empty() && rec.released == rec.n_turns;
+                let ok = (0..n_l)
+                    .map(|k| all_released && ok_turns[k] == u64::from(rec.n_turns))
+                    .collect();
+                Unit {
+                    start: rec.start,
+                    counted: rec.counted,
+                    completed: rec.status == SessionStatus::Completed,
+                    turns: u64::from(rec.n_turns),
+                    ok,
+                    ok_turns,
+                    session: Some(rec),
+                }
+            })
+            .collect()
+    }
+
     pub fn artifacts(&self, with_requests: bool) -> Artifacts {
+        self.artifacts_with(with_requests, false)
+    }
+
+    /// All artifacts; `with_sessions` builds sessions.jsonl rows (closed loop).
+    pub fn artifacts_with(&self, with_requests: bool, with_sessions: bool) -> Artifacts {
         let p = &self.p;
         let window = (p.t_warm, p.t_end);
         // ---- instances and bill
@@ -189,32 +267,20 @@ impl Driver {
             let n = ts.iter().filter(|&&t| p.t_warm <= t && t < p.t_end).count() as u64;
             per_pool.entry(pool.to_string()).or_insert((0.0, 0, 0)).2 += n;
         }
-        // ---- requests (open-loop: unit = request)
+        // ---- requests
         let mut hist: [LogHist; 4] = Default::default(); // ttft, tpot, max_gap, e2e
         let names: Vec<&str> = p.slos.iter().map(|l| l.name.as_str()).collect();
-        let mut n_slo = vec![0u64; names.len()];
-        let mut daily_counted = vec![0u64; n_days];
-        let mut daily_slo = vec![vec![0u64; names.len()]; n_days];
-        let (mut n_counted, mut offered, mut completed_tokens) = (0u64, 0u64, 0u64);
-        let (mut completed_units, mut delivered_counted) = (0u64, 0u64);
+        let (mut offered, mut completed_tokens, mut delivered_counted) = (0u64, 0u64, 0u64);
         let mut requests = Vec::new();
+        // Per request: SLO flags (completion by `turn_deadline` for session turns).
+        let mut req_ok: Vec<Vec<bool>> = Vec::with_capacity(self.buf.reqs.len());
         for r in &self.buf.reqs {
             let m = metrics(r);
             let ok: Vec<bool> = p.slos.iter().map(|l| slo_ok(r, &m, l)).collect();
             if r.counted {
-                n_counted += 1;
                 offered += u64::from(r.input_tokens) + u64::from(r.output_tokens);
-                let d = (((r.release_t - p.t_warm) / day).floor().max(0.0) as usize).min(n_days - 1);
-                daily_counted[d] += 1;
-                for (k, &o) in ok.iter().enumerate() {
-                    if o {
-                        n_slo[k] += 1;
-                        daily_slo[d][k] += 1;
-                    }
-                }
                 delivered_counted += u64::from(r.delivered);
                 if r.status == Status::Completed {
-                    completed_units += 1;
                     completed_tokens += u64::from(r.input_tokens) + u64::from(r.delivered);
                     if let Some(x) = m.ttft {
                         hist[0].add(x);
@@ -248,15 +314,66 @@ impl Driver {
                     "recovery": recovery, "counted": r.counted, "slo_ok_by_L": slo_by,
                 }));
             }
+            req_ok.push(ok);
+        }
+        // ---- units (arch §7.1): requests (open loop) or sessions (closed loop)
+        let units = self.units(&req_ok);
+        let n_l = names.len();
+        let mut n_slo = vec![0u64; n_l];
+        let mut n_slo_turns = vec![0u64; n_l];
+        let mut daily_counted = vec![0u64; n_days];
+        let mut daily_slo = vec![vec![0u64; n_l]; n_days];
+        let (mut n_counted, mut turns_counted, mut completed_units) = (0u64, 0u64, 0u64);
+        let mut sessions = Vec::new();
+        for u in &units {
+            if with_sessions {
+                if let Some(rec) = &u.session {
+                    let slo_by: serde_json::Map<String, Value> = names
+                        .iter()
+                        .zip(&u.ok)
+                        .map(|(n, o)| (n.to_string(), json!(o)))
+                        .collect();
+                    let status = match rec.status {
+                        SessionStatus::Completed => "completed",
+                        SessionStatus::Abandoned => "abandoned",
+                        SessionStatus::Active => "censored",
+                    };
+                    sessions.push(json!({
+                        "id": rec.unit.0, "start_s": rec.start, "turns_total": rec.n_turns,
+                        "turns_released": rec.released, "turns_completed": rec.completed,
+                        "status": status,
+                        "makespan_s": opt(rec.last_outcome_t.filter(|_| rec.status != SessionStatus::Active).map(|t| t - rec.start)),
+                        "rec_makespan_s": rec.rec_makespan_s, "counted": rec.counted,
+                        "slo_ok_by_L": slo_by,
+                    }));
+                }
+            }
+            if !u.counted {
+                continue;
+            }
+            n_counted += 1;
+            turns_counted += u.turns;
+            if u.completed {
+                completed_units += 1;
+            }
+            let d = (((u.start - p.t_warm) / day).floor().max(0.0) as usize).min(n_days - 1);
+            daily_counted[d] += 1;
+            for k in 0..n_l {
+                n_slo_turns[k] += u.ok_turns[k];
+                if u.ok[k] {
+                    n_slo[k] += 1;
+                    daily_slo[d][k] += 1;
+                }
+            }
         }
         let cost = bill.total;
         let ratio = |num: f64, den: u64| if den > 0 { json!(num / den as f64) } else { Value::Null };
         let slo: serde_json::Map<String, Value> = names
             .iter()
-            .zip(&n_slo)
-            .map(|(n, &k)| {
-                let q = if n_counted > 0 { k as f64 / n_counted as f64 } else { 0.0 };
-                (n.to_string(), json!({ "n_slo": k, "n_slo_turns": k, "q": q }))
+            .enumerate()
+            .map(|(k, n)| {
+                let q = if n_counted > 0 { n_slo[k] as f64 / n_counted as f64 } else { 0.0 };
+                (n.to_string(), json!({ "n_slo": n_slo[k], "n_slo_turns": n_slo_turns[k], "q": q }))
             })
             .collect();
         let last_partial = (p.t_end - p.t_warm) % day != 0.0;
@@ -282,7 +399,7 @@ impl Driver {
             "bill": bill_json(&bill),
             // INTEGRATION TODO (IL patch 4): transfer is billed per flow; no driver flows yet.
             "transfer_cost": 0.0,
-            "n_counted": n_counted, "turns_counted": n_counted, "offered_tokens": offered,
+            "n_counted": n_counted, "turns_counted": turns_counted, "offered_tokens": offered,
             "completed_tokens": completed_tokens,
             "slo": slo,
             "secondary": { "usd_per_completed_unit": ratio(cost, completed_units),
@@ -299,6 +416,7 @@ impl Driver {
             instances,
             instance_events,
             requests,
+            sessions,
         }
     }
 }
@@ -333,14 +451,23 @@ pub fn write_json(path: &Path, v: &Value) -> Result<(), String> {
         .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
-/// Writes summary.json, instances.jsonl, instance_events.jsonl and (if built) requests.jsonl.zst.
-pub fn write_artifacts(dir: &Path, a: &Artifacts, with_requests: bool) -> Result<(), String> {
+/// Writes summary.json, instances.jsonl, instance_events.jsonl and (if requested)
+/// requests.jsonl.zst / sessions.jsonl.zst.
+pub fn write_artifacts(
+    dir: &Path,
+    a: &Artifacts,
+    with_requests: bool,
+    with_sessions: bool,
+) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     write_json(&dir.join("summary.json"), &a.summary)?;
     write_jsonl(&dir.join("instances.jsonl"), &a.instances)?;
     write_jsonl(&dir.join("instance_events.jsonl"), &a.instance_events)?;
     if with_requests {
         write_jsonl_zst(&dir.join("requests.jsonl.zst"), &a.requests)?;
+    }
+    if with_sessions {
+        write_jsonl_zst(&dir.join("sessions.jsonl.zst"), &a.sessions)?;
     }
     Ok(())
 }

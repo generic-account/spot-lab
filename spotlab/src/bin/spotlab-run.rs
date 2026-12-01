@@ -64,8 +64,10 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     let out_run = driver.run()?;
     let d = &out_run.driver;
     let with_requests = cfg.runs.artifacts.requests == "full";
-    let art = d.artifacts(with_requests);
-    write_artifacts(out, &art, with_requests)?;
+    let with_sessions =
+        cfg.runs.artifacts.sessions == "full" && cfg.workload.form == "session";
+    let art = d.artifacts_with(with_requests, with_sessions);
+    write_artifacts(out, &art, with_requests, with_sessions)?;
     std::fs::write(out.join("run.toml"), &text).map_err(|e| e.to_string())?;
     let commits = json!({ "spotlab": option_env!("SPOTLAB_GIT_SHA").unwrap_or("unknown"),
                           "timing_model": timing_model });

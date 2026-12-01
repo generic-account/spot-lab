@@ -192,6 +192,12 @@ pub struct Composition {
     pub random_offset: Option<bool>,
     #[serde(default)]
     pub ns_mode: Option<String>,
+    /// `sessions`: session start rate λ_s (1/s). `"calibrate"` must be resolved by the planner.
+    #[serde(default)]
+    pub rate: Option<toml::Value>,
+    /// `sessions`: no session starts at or after this time (default: unbounded).
+    #[serde(default)]
+    pub horizon_s: Option<f64>,
 }
 
 fn d_replay() -> String {
@@ -504,10 +510,9 @@ impl RunConfig {
         if !(w.t_warm_s.is_finite() && w.t_end_s.is_finite() && w.t_warm_s < w.t_end_s) {
             return Err("windows: need finite t_warm_s < t_end_s".into());
         }
-        if self.workload.form != "request" {
+        if self.workload.form != "request" && self.workload.form != "session" {
             return Err(format!(
-                "workload.form {:?}: only \"request\" is wired in spotlab-run (session sources: \
-                 TODO, spotlab_core::workload::sources)",
+                "workload.form {:?}: expected \"request\" or \"session\"",
                 self.workload.form
             ));
         }

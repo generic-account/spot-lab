@@ -993,3 +993,92 @@ fn determinism_same_inputs_same_artifacts() {
     };
     assert_eq!(run(), run());
 }
+
+// ---------------------------------------------------------------------------------------------
+// closed loop (spotlab_core::workload::sources::SessionFormSource)
+
+fn session_file(dir: &std::path::Path) -> std::path::PathBuf {
+    let mut text = String::new();
+    for s in 0..2 {
+        let mut reqs = Vec::new();
+        for k in 0..3u32 {
+            let preds = if k == 0 {
+                "[]".to_string()
+            } else {
+                format!("[{{\"id\":\"s{s}:{}\",\"gap_s\":0.5}}]", k - 1)
+            };
+            reqs.push(format!(
+                "{{\"id\":\"s{s}:{k}\",\"thread\":\"main\",\"group\":null,\"model\":\"m\",\"streaming\":true,\
+                 \"input_tokens\":{},\"output_tokens\":300,\"leaf_block\":{k},\"ext_leaf_block\":null,\
+                 \"rec_arrival_s\":{},\"rec_service_s\":1.0,\"rec_ttft_s\":null,\"preds\":{preds},\"anchor\":null}}",
+                64 * (k + 1),
+                2.0 * f64::from(k)
+            ));
+        }
+        text += &format!(
+            "{{\"session\":\"s{s}\",\"hash_ns_key\":\"s{s}\",\"rec_start_offset_s\":{},\
+             \"block_parents\":[-1,0,1],\"block_ids\":[0,1,2],\"requests\":[{}]}}\n",
+            0.5 * f64::from(s),
+            reqs.join(",")
+        );
+    }
+    let p = dir.join("s.jsonl");
+    std::fs::write(&p, text).unwrap();
+    std::fs::write(
+        dir.join("s.meta.json"),
+        r#"{"schema":"workload.session.v2","source":"t","block_size":64,"hash_scope":"session",
+            "max_context":8192,"context_policy":"none"}"#,
+    )
+    .unwrap();
+    p
+}
+
+#[test]
+fn sessions_release_after_completions_and_count_units() {
+    use spotlab_core::workload::sources::{
+        SessionComposition, SessionFile, SessionFormSource, Window,
+    };
+    let dir = std::env::temp_dir().join(format!("spotlab-drv-sess-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = Arc::new(SessionFile::open(&session_file(&dir)).unwrap());
+    let src = SessionFormSource::new(
+        file,
+        SessionComposition::Replay,
+        42,
+        Window::new(0.0, 1000.0),
+    )
+    .unwrap();
+    let mut d = driver(
+        Fx {
+            events: vec![ev(1, 0.3, spot_pool(), 1.0)],
+            notice: Some(Arc::new(LeadZero)),
+            fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+            ..Fx::default()
+        },
+        Box::new(Drain::default()),
+    );
+    d.workload = Workload::Sessions(Box::new(src));
+    let d = d.run().unwrap().driver;
+    assert_eq!(d.requests().len(), 6);
+    assert_no_dup_or_loss(&d);
+    // Each turn is released after its predecessor's completion + gap.
+    for r in d.requests() {
+        let (s, k) = r.id.0.rsplit_once(':').unwrap();
+        let k: u32 = k.parse().unwrap();
+        if k > 0 {
+            let prev = d
+                .requests()
+                .iter()
+                .find(|q| q.id.0 == format!("{s}:{}", k - 1))
+                .unwrap();
+            assert!(r.release_t >= prev.completion_t.unwrap() + 0.5 - 1e-9, "{}", r.id);
+        }
+    }
+    let a = d.artifacts_with(true, true);
+    assert_eq!(a.summary["n_counted"], 2);
+    assert_eq!(a.summary["turns_counted"], 6);
+    assert_eq!(a.summary["slo"]["loose"]["n_slo"], 2);
+    assert_eq!(a.sessions.len(), 2);
+    assert_eq!(a.sessions[0]["status"], "completed");
+    let _ = std::fs::remove_dir_all(&dir);
+}

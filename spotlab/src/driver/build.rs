@@ -16,7 +16,8 @@ use inference_lab::config::{
 use inference_lab::simulation::{Engine, Topology};
 use serde_json::{json, Value};
 use spotlab_core::workload::sources::{
-    NsMode, RequestComposition, RequestFile, RequestSource, Window,
+    NsMode, RequestComposition, RequestFile, RequestSource, SessionComposition, SessionFile,
+    SessionFormSource, Window,
 };
 use spotlab_core::{
     key_hash, Availability, DeadlineAction, EnvironmentProcess, KeyPart, LeadMixture, Market,
@@ -230,36 +231,12 @@ pub fn build_driver(
     };
     let engine = Engine::new(topology);
     // ---- workload
-    let wpath = resolve(base, &cfg.workload.file);
-    let file = RequestFile::open(&wpath).map_err(|e| e.to_string())?;
-    if file.meta().max_context != u64::from(model.max_seq_len) {
-        return Err(format!(
-            "workload max_context {} != model max context {} (schemas §1.1)",
-            file.meta().max_context,
-            model.max_seq_len
-        ));
-    }
-    let comp = match cfg.workload.composition.op.as_str() {
-        "replay" => RequestComposition::Replay,
-        "splice" => RequestComposition::Splice {
-            copies: cfg.workload.composition.copies.ok_or("splice needs copies")?,
-            random_offset: cfg.workload.composition.random_offset.unwrap_or(true),
-            ns_mode: cfg
-                .workload
-                .composition
-                .ns_mode
-                .as_deref()
-                .unwrap_or("per_copy")
-                .parse::<NsMode>()
-                .map_err(|e| e.to_string())?,
-        },
-        op => return Err(format!("composition op {op:?} not supported for the request form")),
-    };
     let window = Window::new(cfg.windows.t_warm_s, cfg.windows.t_end_s);
-    let source = RequestSource::new(&file, &comp, seed, window).map_err(|e| e.to_string())?;
-    let workload_info = json!({ "file": cfg.workload.file, "form": cfg.workload.form,
-        "source": file.meta().source, "composition": cfg.workload.composition.op,
-        "offsets_s": source.offsets() });
+    let (workload, workload_info) = if cfg.workload.form == "session" {
+        session_workload(cfg, base, &model, seed, window)?
+    } else {
+        request_workload(cfg, base, &model, seed, window)?
+    };
     // ---- environment (INTEGRATION TODO: spotlab_core::env processes / victims / availability)
     let env: Box<dyn EnvironmentProcess> = match cfg.environment.process.name.as_str() {
         "none" => Box::new(ScriptedEnvironment::new(Vec::new())),
@@ -333,9 +310,91 @@ pub fn build_driver(
         victim,
         availability,
         policy,
-        workload: Workload::Open(Box::new(source)),
+        workload,
     })?;
     Ok((driver, info))
+}
+
+fn check_context(max_context: u64, model: &ModelSpec) -> Result<(), String> {
+    if max_context != u64::from(model.max_seq_len) {
+        return Err(format!(
+            "workload max_context {max_context} != model max context {} (schemas §1.1)",
+            model.max_seq_len
+        ));
+    }
+    Ok(())
+}
+
+/// Open-loop request-form source (`replay` / `splice`).
+fn request_workload(
+    cfg: &RunConfig,
+    base: &Path,
+    model: &ModelSpec,
+    seed: u64,
+    window: Window,
+) -> Result<(Workload, Value), String> {
+    let file = RequestFile::open(&resolve(base, &cfg.workload.file)).map_err(|e| e.to_string())?;
+    check_context(file.meta().max_context, model)?;
+    let c = &cfg.workload.composition;
+    let comp = match c.op.as_str() {
+        "replay" => RequestComposition::Replay,
+        "splice" => RequestComposition::Splice {
+            copies: c.copies.ok_or("splice needs copies")?,
+            random_offset: c.random_offset.unwrap_or(true),
+            ns_mode: c
+                .ns_mode
+                .as_deref()
+                .unwrap_or("per_copy")
+                .parse::<NsMode>()
+                .map_err(|e| e.to_string())?,
+        },
+        op => return Err(format!("composition op {op:?} not supported for the request form")),
+    };
+    let source = RequestSource::new(&file, &comp, seed, window).map_err(|e| e.to_string())?;
+    let info = json!({ "file": cfg.workload.file, "form": "request",
+        "source": file.meta().source, "composition": c.op, "offsets_s": source.offsets() });
+    Ok((Workload::Open(Box::new(source)), info))
+}
+
+/// Closed-loop session-form source (`sessions` with a numeric rate, or test-only `replay`).
+fn session_workload(
+    cfg: &RunConfig,
+    base: &Path,
+    model: &ModelSpec,
+    seed: u64,
+    window: Window,
+) -> Result<(Workload, Value), String> {
+    let file = Arc::new(
+        SessionFile::open(&resolve(base, &cfg.workload.file)).map_err(|e| e.to_string())?,
+    );
+    check_context(file.meta().max_context, model)?;
+    let c = &cfg.workload.composition;
+    let (comp, rate) = match c.op.as_str() {
+        "replay" => (SessionComposition::Replay, None),
+        "sessions" => {
+            let rate = match &c.rate {
+                Some(toml::Value::Float(r)) => *r,
+                Some(toml::Value::Integer(r)) => *r as f64,
+                _ => {
+                    return Err("sessions composition needs a numeric rate (the planner resolves \
+                                \"calibrate\")"
+                        .into())
+                }
+            };
+            (
+                SessionComposition::Sessions {
+                    rate_per_s: rate,
+                    horizon_s: c.horizon_s,
+                },
+                Some(rate),
+            )
+        }
+        op => return Err(format!("composition op {op:?} not supported for the session form")),
+    };
+    let source = SessionFormSource::new(file.clone(), comp, seed, window).map_err(|e| e.to_string())?;
+    let info = json!({ "file": cfg.workload.file, "form": "session",
+        "source": file.meta().source, "composition": c.op, "rate_per_s": rate });
+    Ok((Workload::Sessions(Box::new(source)), info))
 }
 
 /// `manifest.json` (schemas §6.2).
