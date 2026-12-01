@@ -2045,6 +2045,17 @@ dependencies = [
  "inference-lab",
  "serde",
  "serde_json",
+ "spotlab-core",
+ "toml",
+]
+
+[[package]]
+name = "spotlab-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
  "toml",
 ]
 

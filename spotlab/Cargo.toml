@@ -16,6 +16,7 @@ required-features = ["aisim"]
 [dependencies]
 # IL's jemalloc feature owns #[global_allocator]; never enable aisim-core/jemalloc.
 inference-lab = { path = "..", default-features = false, features = ["jemalloc"] }
+spotlab-core = { path = "../spotlab-core" }
 # Fetched and patched (A1) by tools/fetch_aisim.sh at 8d4c500a.
 aisim-core = { path = "../third_party/aisim/crates/core", optional = true, default-features = false }
 serde = { version = "1.0", features = ["derive"] }
