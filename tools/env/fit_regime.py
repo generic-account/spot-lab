@@ -179,7 +179,7 @@ class Problem:
 
 
 def _optimize(prob: Problem, x0: np.ndarray, fixed: Optional[Dict[int, float]] = None,
-              maxiter: int = 3000) -> Tuple[np.ndarray, float]:
+              maxiter: int = 3000, polish: bool = True) -> Tuple[np.ndarray, float]:
     free_idx = [i for i in range(len(prob.names)) if not fixed or i not in fixed]
     bounds = []
     for i in free_idx:
@@ -190,13 +190,14 @@ def _optimize(prob: Problem, x0: np.ndarray, fixed: Optional[Dict[int, float]] =
     f = lambda y: prob.nll(y, fixed, free_idx)  # noqa: E731
     best = None
     y = y0
-    for _ in range(3):  # L-BFGS-B (numeric gradient) + Nelder-Mead polish, restarted
+    for _ in range(3 if polish else 1):  # L-BFGS-B (numeric gradient) + Nelder-Mead polish
         r = minimize(f, y, method="L-BFGS-B", bounds=bounds,
                      options={"maxiter": maxiter, "eps": 1e-6})
-        r2 = minimize(f, r.x, method="Nelder-Mead", bounds=bounds,
-                      options={"maxiter": 400, "xatol": 1e-4, "fatol": 1e-6, "adaptive": True})
-        if r2.fun < r.fun:
-            r = r2
+        if polish:
+            r2 = minimize(f, r.x, method="Nelder-Mead", bounds=bounds,
+                          options={"maxiter": 400, "xatol": 1e-4, "fatol": 1e-6, "adaptive": True})
+            if r2.fun < r.fun:
+                r = r2
         if best is None or r.fun < best.fun - 1e-6:
             best = r
             y = r.x
@@ -265,8 +266,15 @@ def profile(prob: Problem, x_hat: np.ndarray, ll_hat: float, name: str,
             v = grid[i]
             fixed = {idx: tr[0](v)}
             x[idx] = tr[0](v)
-            x, ll = _optimize(prob, x, fixed, maxiter=1500)
+            x, ll = _optimize(prob, x, fixed, maxiter=500, polish=False)
+            # second start from the MLE's other coordinates guards against a bad warm start
+            x2 = x_hat.copy()
+            x2[idx] = tr[0](v)
+            x2, ll2 = _optimize(prob, x2, fixed, maxiter=500, polish=False)
+            if ll2 > ll:
+                x, ll = x2, ll2
             pl[v] = max(ll, pl.get(v, -math.inf))
+        print(f"  profile {name}: done direction", file=sys.stderr, flush=True)
     pts = sorted(pl.items())
     vals = [p for p, _ in pts]
     lls = [l for _, l in pts]
@@ -383,6 +391,8 @@ def run_fit(datasets: List[Dataset], *, split: bool, pooled_h: str, do_profiles:
                   "bins_with_m0": sum(1 for m, _ in d.bins if m == 0)} for d in datasets],
         "coincidence_vs_independence": {d.name: stats.coincidence_vs_independence(d.bins)
                                         for d in datasets},
+        "below_target_episodes_s": {d.name: episodes(d.counts, d.m_max, d.gap_s) for d in datasets},
+        "zero_episodes_s": {d.name: episodes(d.counts, 1, d.gap_s) for d in datasets},
     }
     out = build_fit_json(prob, x_hat, ll_hat, fitted_on=[d.name for d in datasets],
                          profiles=profiles, extra=extra)
@@ -396,6 +406,23 @@ def run_fit(datasets: List[Dataset], *, split: bool, pooled_h: str, do_profiles:
         occ[d.name] = float(np.mean(post))
     out["diagnostics"]["posterior_mean_P_T"] = occ
     out["diagnostics"]["identifiability"] = identifiability_notes(out)
+    return out
+
+
+def episodes(counts: Sequence[int], below: int, gap_s: float) -> List[float]:
+    """Durations (tick-resolution) of maximal runs with count < below.
+
+    Candidate unavailability samples; NOT used as params.unavailable (see README)."""
+    out, i, n = [], 0, len(counts)
+    while i < n:
+        if counts[i] < below:
+            j = i
+            while j < n and counts[j] < below:
+                j += 1
+            out.append((j - i) * gap_s)
+            i = j
+        else:
+            i += 1
     return out
 
 

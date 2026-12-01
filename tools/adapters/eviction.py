@@ -200,6 +200,9 @@ def convert_skypilot(
         "jitter_seed": seed,
         "jitter_key": '["trace_jitter", <source_pool>, U(tick), U(j)]',
         "unavailability": unavailability,
+        "unavailable_s_measured_from": ("t_kill = t_s + time_shift_s (window ends at the tick where "
+                                        "the count first regains its pre-drop level)"
+                                        if unavailability == "below_target" else None),
         "trace_stats": {
             "ticks": len(trace.counts),
             "gap_s": gap,
