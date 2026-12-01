@@ -132,3 +132,25 @@ def test_bin_sampler_matches_emission():
     d = simulate_bins_emission(model, np.full(100_000, 4), 300.0, np.random.default_rng(5))
     E = model.emission_table(4, 300.0)[0][4]
     assert np.allclose(np.bincount(d, minlength=5) / len(d), E, atol=3e-3)
+
+
+def test_m0_modes():
+    counts = [4, 3, 0, 0, 0, 2, 4, 4]
+    ex = Dataset("x", counts, m0_mode="excise")
+    ev = Dataset("x", counts, m0_mode="evolve")
+    assert all(m > 0 for m, _ in ex.fit_bins) and len(ex.fit_bins) == 4
+    assert len(ev.fit_bins) == 7
+    model = mk(kappa=1.0 + 1e-12)  # iid bins -> identical likelihoods
+    assert loglik(model, ex.runs) == pytest.approx(loglik(model, ev.runs), rel=1e-9)
+
+
+def test_relaunch_protocol_and_dynamic_sim():
+    from tools.env.predictive_check import relaunch_protocol, simulate_dynamic
+    ds = Dataset("x", [4, 3, 4, 2, 0, 0, 1, 4, 4])
+    pr = relaunch_protocol(ds)
+    # bins with m_prev>0: (4,3):miss1 inc0, (3,4):miss1 inc1, (4,2):miss2 inc0, (2,0):miss4 inc0,
+    # (1,4):miss3 inc3, (4,4):0 -> q = 4/11
+    assert pr["q"] == pytest.approx(4 / 11)
+    assert pr["restart_pmf"][1] == 1.0
+    sims = simulate_dynamic(mk(h=5.0), 500, 4, pr, 3, np.random.default_rng(0))
+    assert len(sims) == 3 and all(s["exposed_bins"] == 500 for s in sims)

@@ -79,21 +79,25 @@ def main(d: str) -> None:
     pc_path = os.path.join(d, "predictive_check_loao.json")
     if os.path.exists(pc_path):
         res = json.load(open(pc_path))["results"]
-        print("### Leave-one-AZ-out predictive check (observed [5%, 95%] of 300 sims, conditional on held-out exposure)\n")
-        stats = ["losses", "loss_bins", "bins_ge2", "frac_losses_in_multi_bins", "fano_1h", "max_hourly", "B_adjacent_bins"]
-        print("| held out | variant | h used | " + " | ".join(stats) + " | held-out loglik |")
-        print("|---|---|---|" + "---|" * len(stats) + "---|")
+        print("### Leave-one-AZ-out predictive check (observed [5%, 95%] of simulations; ** = outside)\n")
+        stats = ["losses", "loss_rate_per_exposed_node_day", "loss_bins", "bins_ge2", "frac_losses_in_multi_bins",
+                 "fano_1h", "max_hourly", "B_adjacent_bins"]
+        print("| held out | sim mode | variant | h used | " + " | ".join(stats) + " |")
+        print("|---|---|---|---|" + "---|" * len(stats))
         for name, r in res.items():
-            for var in ("transfer", "shape_only", "indep"):
-                s = r[var]
-                h = {"transfer": r["h_transfer"], "shape_only": r["h_shape_only_refit"], "indep": None}[var]
-                cells = []
-                for k in stats:
-                    v = s[k]
-                    flag = "**" if (v["observed"] < v["sim_q05"] or v["observed"] > v["sim_q95"]) else ""
-                    cells.append(f"{flag}{fmt(v['observed'])} [{fmt(v['sim_q05'])}, {fmt(v['sim_q95'])}]{flag}")
-                ll = r["heldout_loglik"].get(var)
-                print(f"| {name} | {var} | {fmt(h)} | " + " | ".join(cells) + f" | {fmt(ll, 5) if ll else '-'} |")
+            for mode in ("dynamic", "conditional"):
+                for var in ("transfer", "shape_only", "indep"):
+                    s = r["dynamic"][var] if mode == "dynamic" else r[var]
+                    h = {"transfer": r["h_transfer"], "shape_only": r["h_shape_only_refit"], "indep": None}[var]
+                    cells = []
+                    for k in stats:
+                        if k not in s:
+                            cells.append("-")
+                            continue
+                        v = s[k]
+                        flag = "**" if (v["observed"] < v["sim_q05"] or v["observed"] > v["sim_q95"]) else ""
+                        cells.append(f"{flag}{fmt(v['observed'])} [{fmt(v['sim_q05'])}, {fmt(v['sim_q95'])}]{flag}")
+                    print(f"| {name} | {mode} | {var} | {fmt(h)} | " + " | ".join(cells) + " |")
         print()
 
 

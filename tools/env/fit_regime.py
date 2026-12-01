@@ -53,10 +53,16 @@ class Dataset:
     counts: List[int]
     gap_s: float = 300.0
     m_max: int = 4
+    m0_mode: str = "excise"
 
     def __post_init__(self):
+        if self.m0_mode not in ("excise", "evolve"):
+            raise ValueError("m0_mode must be excise or evolve")
         self.bins = bins_from_counts(self.counts)
-        self.runs = run_length(self.bins)
+        # bins the likelihood sees: m=0 bins are either dropped from the regime clock
+        # ("excise": the chain runs on exposed time) or kept with emission 1 ("evolve")
+        self.fit_bins = [b for b in self.bins if b[0] > 0] if self.m0_mode == "excise" else self.bins
+        self.runs = run_length(self.fit_bins)
 
     @property
     def losses(self) -> int:
@@ -71,11 +77,11 @@ class Dataset:
         return self.losses / self.exposure_days
 
 
-def load_dataset(path: str, name: str) -> Dataset:
+def load_dataset(path: str, name: str, m0_mode: str = "excise") -> Dataset:
     with open(path) as f:
         obj = json.load(f)
     counts = [int(x) for x in obj["data"]]
-    return Dataset(name, counts, float(obj["metadata"]["gap_seconds"]), max(counts))
+    return Dataset(name, counts, float(obj["metadata"]["gap_seconds"]), max(counts), m0_mode)
 
 
 # --------------------------------------------------------------------------------------
@@ -347,8 +353,12 @@ def build_fit_json(prob: Problem, x_hat: np.ndarray, ll_hat: float, *, fitted_on
         "loglik": ll_hat,
         "notes": ("net-count lower bound: d_t = max(0, m_{t-1} - m_t); relaunches within a bin are "
                   "not logged by the collector, so h is a lower bound. Exposure = live nodes at bin "
-                  "start; bins with m=0 carry no event information. Shape weakly identified (see "
-                  "diagnostics.identifiability)."),
+                  "start; bins with m=0 carry no event information and are "
+                  + ("excised from the regime clock (h, pi_T, tau_T refer to exposed time)"
+                     if prob.datasets[0].m0_mode == "excise" else
+                     "kept with emission 1 while the regime chain evolves (biased upward if m=0 "
+                     "periods are turbulence/unavailability)")
+                  + ". Shape weakly identified (see diagnostics.identifiability)."),
         "diagnostics": {
             "derived_at_h_estimate": {
                 "lambda_C_per_day": lam[0] * DAY, "lambda_T_per_day": lam[1] * DAY,
@@ -358,6 +368,7 @@ def build_fit_json(prob: Problem, x_hat: np.ndarray, ll_hat: float, *, fitted_on
             "h_by_source": {n: nat[n] for n in prob.h_names},
             "n_params": len(prob.names),
             "severity_mode": "split" if prob.split else "shared",
+            "m0_mode": prob.datasets[0].m0_mode,
             **extra,
         },
     }
@@ -402,7 +413,7 @@ def run_fit(datasets: List[Dataset], *, split: bool, pooled_h: str, do_profiles:
     # posterior turbulent occupancy (descriptive)
     occ = {}
     for d, mod in zip(datasets, prob.models(nat)):
-        post = posterior_turbulent(mod, d.bins, d.gap_s, d.m_max)
+        post = posterior_turbulent(mod, d.fit_bins, d.gap_s, d.m_max)
         occ[d.name] = float(np.mean(post))
     out["diagnostics"]["posterior_mean_P_T"] = occ
     out["diagnostics"]["identifiability"] = identifiability_notes(out)
@@ -433,8 +444,10 @@ def identifiability_notes(fit: Dict) -> List[str]:
         "off against the event rate (many small events vs. few large ones).",
         "Regime parameters (pi_T, kappa, tau_T) are identified only through clustering of loss "
         "bins across time; kappa -> 1 makes pi_T and tau_T unidentified.",
-        "Bins with m=0 (long in us-east-1f) carry no information, so regime sojourns overlapping "
-        "unexposed periods are poorly constrained.",
+        "Bins with m=0 are informative-missing: the fleet is at 0 mostly after bursts (relaunch "
+        "failing). Letting the regime chain evolve through them (m0_mode=evolve) parks turbulent "
+        "time there for free and inflates pi_T and h (self-simulation over-predicts losses 2-3x); "
+        "the default m0_mode=excise runs the chain on exposed time only.",
     ]
     for k, v in fit.get("profile_ci", {}).items():
         if v.get("lo_at_grid_edge") or v.get("hi_at_grid_edge"):
@@ -452,12 +465,14 @@ def main(argv=None) -> int:
     ap.add_argument("--split-severity", action="store_true")
     ap.add_argument("--pooled-h", choices=["per_source", "shared"], default="per_source")
     ap.add_argument("--no-profiles", action="store_true")
+    ap.add_argument("--m0", choices=["excise", "evolve"], default="excise",
+                    help="m=0 bins: excise from the regime clock (default) or let the chain evolve")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     ds = []
     for spec in a.trace:
         name, path = spec.split("=", 1)
-        ds.append(load_dataset(path, name))
+        ds.append(load_dataset(path, name, a.m0))
     out = run_fit(ds, split=a.split_severity, pooled_h=a.pooled_h, do_profiles=not a.no_profiles)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "w") as f:
