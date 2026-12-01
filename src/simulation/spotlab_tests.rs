@@ -59,6 +59,7 @@ fn scheduler(max_num_seqs: u32) -> SchedulerConfig {
         enable_preemption_free: false,
         enable_cascade_attention: false,
         balance_set: None,
+        admission: Default::default(),
     }
 }
 

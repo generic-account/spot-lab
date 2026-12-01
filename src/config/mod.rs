@@ -22,7 +22,7 @@ pub use model::{
 };
 pub use parallel::ParallelConfig;
 pub use router::RouterConfig;
-pub use scheduler::{BalanceSet, SchedulerConfig};
+pub use scheduler::{AdmissionRule, BalanceSet, SchedulerConfig};
 pub use speculative::{
     AcceptanceModel, DrafterCost, GammaPolicy, MeasuredCostConfig, SpeculativeConfig,
     SwitchConstraints, TraceBank, TraceRound,
@@ -331,6 +331,7 @@ impl Config {
             long_prefill_decode_interval: 0,
             long_prefill_min_tokens: 262_144,
             balance_set: None,
+            admission: Default::default(),
         };
         scheduler.set_default_prefill_threshold(model.max_seq_len);
 

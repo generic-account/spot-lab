@@ -138,6 +138,9 @@ def prepare(run: Path) -> None:
         "long_prefill_token_threshold = 0",
         "max_num_partial_prefills = 1",
         f'block_size = {p["kv_block_size"]}',
+        # SPOTLAB: IL's admission rule ("full_sequence", IL's default, or
+        # "first_chunk"); omitted when params.json leaves it unset.
+        f'admission = "{p["il_admission"]}"' if p.get("il_admission") else None,
     ]
     if p.get("il_router"):
         il += ["", "[router]"] + [f"{k} = {json.dumps(v)}" for k, v in p["il_router"].items()]
