@@ -59,6 +59,7 @@ fn scheduler(max_num_seqs: u32, kv_blocks: u64) -> SchedulerConfig {
         enable_cascade_attention: false,
         balance_set: None,
         admission: Default::default(),
+        enable_prefix_caching: true,
         handoff_bytes: Default::default(),
     }
 }
