@@ -191,6 +191,7 @@ Each line is one session. Prefix identities are stored as a **per-session trie**
   - Definition: the node at depth `len(path) + floor(output_tokens / block_size)` on the path of the **next request of the same thread**, if that path contains this request's leaf. Otherwise the deepest such node; null if there is none.
   - The reader appends the extension blocks after the input blocks (mirroring IL session workloads), and ignores them when `input_tokens % b_kv ≠ 0`.
   - Without it, hit rates for the next turn's reuse of output are lower bounds.
+  - It is an **assumption, not trace identity**: the trace hashes prompts only, so nothing in it says the output was re-sent verbatim (in 17% of AgentX pairs, 13,995 of 83,825, the next prompt grows by fewer tokens than the output). AISim's weka lowering never makes this claim. The AgentX adapter therefore omits it by default; `--ext-leaf` emits it as a sensitivity (output names get the suffix `_extout`). In DeepSeek-V4 state mode it is first-order: on the 4-session AgentX check it raises IL's hit rate from 60% to 73% (`data/validation/ff-dsv4-flash-fp8-h100-vllm-tp8/report-lowering.md`).
 - **Release rule:**
 
   ```
@@ -209,6 +210,7 @@ Each line is one session. Prefix identities are stored as a **per-session trie**
   - **`group`** = JSON pair `[spawn_id, join_id | null]`. An id is null when that turn lies in another split part.
   - **Requests** are sorted by (`rec_arrival_s`, file order). Every pred and anchor appears earlier.
   - **Validation:** a 3-session fixture plus a 40-session check against AISim replay, with 0 mismatches.
+  - **Block identity is not AISim's.** The session trie uses the trace's session-local `hash_ids` (equal ids ⇒ equal prefix, checked). AISim's agentx lowering (`normalized_hashes`, `first_user_message_blocks`) keys a block by its trace id play-wide only inside the stream's first user message and by (stream, id) after it, modelling the AgentX client re-rendering each stream as its own chat. A request re-sent on another stream (a chain fork) therefore shares only that first message there. On the full corpus this breaks a trace-shared prefix for 0.83% of requests (817 of 98,827; 0.32% of trace-shared prompt tokens), all on cross-stream re-sends (`report-lowering.md`). `tools/validation/agentx_lowering.py matched` builds a session file with AISim's identity for engine parity checks.
 - **Idle-gap split (`split_idle`).** An idle gap is a recorded interval with **no request in flight on any thread**, longer than G_idle. Splits happen only there.
   - Parts get session ids `<orig>:<k>`.
   - All `rec_arrival_s` of a part are shifted so that its first request is at 0; that request has empty preds.
