@@ -619,7 +619,7 @@ def f5(ctx: Context, out_dir: Path) -> dict:
         ax.axhline(0, color=S.NEUTRAL, lw=0.7)
         ax.axhspan(-20, 20, color=S.BAND, alpha=0.25, lw=0)
         ax.set_xticks(range(len(cats)))
-        ax.set_xticklabels([f"{mg.replace('throughput', 'thru')}\n{'vLLM' if ec.startswith('vLLM') else 'other'}" for ec, mg in cats],
+        ax.set_xticklabels([f"{mg.replace('throughput', 'thru').replace('TPOT/ITL', 'ITL')}\n{'vLLM' if ec.startswith('vLLM') else 'other'}" for ec, mg in cats],
                            fontsize=5.2, rotation=0)
         ax.set_xlim(-0.6, len(cats) - 0.4)
         ax.set_ylabel("SpotLab error vs published (%)")
@@ -707,12 +707,13 @@ def f6(ctx: Context, out_dir: Path) -> dict:
                 ax.axhline(ctx.q_min, color=S.NEUTRAL, lw=0.8, ls=":")
         for _, r in best.drop_duplicates("trace").iterrows():
             i = traces.index(r["trace"])
-            axs[0, 0].annotate(f"h real {r['realized_hazard']:.1f}\ndecl {r['hazard']:.1f}", (i, 0), xytext=(0, 2),
-                               textcoords="offset points", ha="center", fontsize=5, color="white" if False else S.INK_2,
-                               va="bottom")
+            axs[0, 0].annotate(f"h realized {r['realized_hazard']:.1f} / declared {r['hazard']:.1f}", (i, 0), xytext=(0, -24),
+                               textcoords="offset points", ha="center", fontsize=5, color=S.INK_2, va="top",
+                               xycoords=("data", "axes fraction"))
         axs[0, 0].set_title("(a) trace replay: cost per SLO unit", loc="left")
         axs[0, 1].set_title("(b) trace replay: Q", loc="left")
-        axs[0, 1].legend(fontsize=5.5, loc="lower right")
+        hh, ll = S.unique_legend([axs[0, 0], axs[0, 1]])
+        axs[0, 1].legend(hh, ll, fontsize=5.5, loc="upper left", bbox_to_anchor=(1.01, 1.0))
         st = _ok(f"{len(traces)} traces × {len(pvs)} policies; split {split}")
         panels["a"], panels["b"] = st, st
     else:
