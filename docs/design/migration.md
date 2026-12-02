@@ -171,7 +171,7 @@ At notice, `migrate` every running decode request, per source, in value-density 
 
 - **Inputs:**
   - `g` = the max-gap SLO (arch §7.2);
-  - `itl = decode_step_estimate_s(src)`;
+  - `itl = decode_step_estimate_s(src) / expected_commits_per_pass(src)` (time per committed token);
   - `S(k) = P(L > committed + k | L > committed)` from the fitted survival, truncated at `max_output_tokens`;
   - `D = deadline − now`.
 - **Probabilities:**
@@ -285,7 +285,8 @@ At notice, `migrate` every running decode request, per source, in value-density 
   - `worker_free_seq_slots(w)`: free `max_num_seqs` slots (running + inbound shells count), ledger-adjusted likewise; `begin_migration` refuses `NoCapacity` at 0 and §4.5 `pick_destination` skips such workers;
   - `migration_bytes(req)` at current n;
   - `prefill_estimate_s(tokens, w)`;
-  - `decode_step_estimate_s(w)`: the pricer at the worker's current batch;
+  - `decode_step_estimate_s(w)`: the pricer at the worker's current batch (one pass; under speculation the verify of `gamma + 1` positions plus the drafter);
+  - `expected_commits_per_pass(w)`: 1, or `1 + a1 + a1·a2 + …` from the pool's acceptance; the policies' `itl` (time per committed token, for `p_inplace` and context growth) is the pass over this;
   - `migrate(req, dst) -> MigrationId` (deferred);
   - `cancel_migration(id)`: before the freeze it aborts `Policy`; after the freeze it is an Error;
   - `evict(req)` (deferred).

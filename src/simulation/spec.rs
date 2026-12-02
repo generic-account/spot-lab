@@ -212,6 +212,13 @@ impl SpecPlanner {
         self.lookahead
     }
 
+    /// SPOTLAB: patch 16 (spec). Expected tokens a decode request commits
+    /// per pass at the configured depth: `1 + a1 + a1·a2 + …` (the bonus
+    /// token plus the expected accepted drafts).
+    pub fn expected_commits_per_pass(&self) -> f64 {
+        1.0 + self.acceptance.expected_accepted(self.cfg.gamma)
+    }
+
     /// SPOTLAB: patch 16 (spec). Whether acceptance is drawn at verify time
     /// from position-keyed uniforms (the analytic models) rather than from
     /// a round planned with the draft (`TraceRounds`).

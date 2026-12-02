@@ -1012,26 +1012,62 @@ impl Engine {
         Some(t)
     }
 
-    /// SPOTLAB: patch 8. Seconds of one decode step of worker `w` at its
-    /// current decode batch (one position each; one context-1 sequence when
-    /// it decodes nothing).
+    /// SPOTLAB: patch 8. Seconds of one decode pass of worker `w` at its
+    /// current decode batch (one context-1 sequence when it decodes
+    /// nothing): one position each, or, when its pool speculates (patch 16),
+    /// the verify of `gamma + 1` positions each plus the drafter, priced as
+    /// a pass is. Divide by [`Self::expected_commits_per_pass`] for the
+    /// time per committed token.
     pub fn decode_step_estimate_s(&self, w: WorkerId) -> Option<f64> {
         let &(pool, slot) = self.topology.slot_of.get(&w)?;
         let wk = self.topology.pools[pool].worker(slot);
-        let batch: Vec<&Request> = wk
+        let mut batch: Vec<&Request> = wk
             .scheduler
             .running()
             .iter()
             .filter(|r| !r.is_prefill() && !r.is_finished())
             .collect();
+        let mut probe = Request::new("decode-estimate".into(), 0, 0.0, 1, 2);
+        probe.num_computed_tokens = 1;
+        probe.num_output_tokens = 1;
         if batch.is_empty() {
-            let mut r = Request::new("decode-estimate".into(), 0, 0.0, 1, 2);
-            r.num_computed_tokens = 1;
-            r.num_output_tokens = 1;
-            return Some(wk.compute_engine.calculate_iteration_time(&[&r], &[1]));
+            batch.push(&probe);
         }
-        let ones = vec![1; batch.len()];
-        Some(wk.compute_engine.calculate_iteration_time(&batch, &ones))
+        let ce = &wk.compute_engine;
+        let Some(spec) = self.spec[pool].as_ref() else {
+            let ones = vec![1; batch.len()];
+            return Some(ce.calculate_iteration_time(&batch, &ones));
+        };
+        // Review M3: a speculating pass verifies `gamma + 1` positions.
+        let width = spec.config().gamma + 1;
+        let tokens = vec![width; batch.len()];
+        let was_prefill = vec![false; batch.len()];
+        let (mut t, calibrated, _, _) = Self::price_step(
+            Some(spec),
+            ce,
+            &batch,
+            &tokens,
+            &was_prefill,
+            self.time_correction,
+            None,
+        );
+        if !calibrated && width > 1 {
+            let drafts = vec![width - 1; batch.len()];
+            t += spec.drafter_seconds(&drafts, ce.bf16_peak_flops(), ce.mem_bandwidth(), t);
+        }
+        Some(t)
+    }
+
+    /// SPOTLAB: patch 16 (spec). Expected tokens a decode request on worker
+    /// `w` commits per pass: 1 without speculation, else `1 + a1 + a1·a2 +
+    /// …` from its pool's acceptance (review M3).
+    pub fn expected_commits_per_pass(&self, w: WorkerId) -> Option<f64> {
+        let &(pool, _) = self.topology.slot_of.get(&w)?;
+        Some(
+            self.spec[pool]
+                .as_ref()
+                .map_or(1.0, super::SpecPlanner::expected_commits_per_pass),
+        )
     }
 }
 

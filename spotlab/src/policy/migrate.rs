@@ -288,6 +288,14 @@ pub fn drain_or_replay(
 /// Fallback when [`Ctx::decode_step_estimate_s`] has no answer, s.
 const ITL_FALLBACK_S: f64 = 0.05;
 
+/// Seconds per committed output token on `w`: one decode pass over the expected tokens a pass
+/// commits (> 1 under speculation; review M3). The `itl` of [`p_inplace`] and
+/// [`deadline_schedule`].
+pub fn token_interval_s(ctx: &dyn Ctx, w: WorkerRef) -> f64 {
+    let step = ctx.decode_step_estimate_s(w).unwrap_or(ITL_FALLBACK_S);
+    step / ctx.expected_commits_per_pass(w).unwrap_or(1.0).max(1.0)
+}
+
 /// A request this policy decided about, for re-decisions on migration aborts.
 #[derive(Clone, Debug)]
 struct Placed {
@@ -349,7 +357,7 @@ impl RecoveryPolicy for MigrateAll {
         let now = ctx.now();
         let mut queued: BTreeMap<WorkerRef, u64> = BTreeMap::new();
         for src in ctx.workers(inst) {
-            let itl = ctx.decode_step_estimate_s(src).unwrap_or(ITL_FALLBACK_S);
+            let itl = token_interval_s(&*ctx, src);
             let held = ctx.worker_requests(src);
             let max_out: BTreeMap<RequestId, u32> = held
                 .iter()
@@ -433,7 +441,7 @@ impl RecoveryPolicy for MigrateAll {
                 }
             }
             AbortReason::NoCapacity | AbortReason::Precondition | AbortReason::DestKilled => {
-                let itl = ctx.decode_step_estimate_s(p.src).unwrap_or(ITL_FALLBACK_S);
+                let itl = token_interval_s(&*ctx, p.src);
                 self.fallback(ctx, &ev.req, p.max_output, itl, p.deadline);
             }
             _ => {}

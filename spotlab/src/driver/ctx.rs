@@ -410,6 +410,10 @@ impl Ctx for DriverCtx<'_> {
         self.d.engine.decode_step_estimate_s(WorkerId(w.0))
     }
 
+    fn expected_commits_per_pass(&self, w: WorkerRef) -> Option<f64> {
+        self.d.engine.expected_commits_per_pass(WorkerId(w.0))
+    }
+
     fn migrate(&mut self, req: &RequestId, dst: WorkerRef) -> MigrationId {
         let id = self.d.alloc_mig_id();
         let need = self.d.engine.migration_blocks(&req.0).unwrap_or(0);

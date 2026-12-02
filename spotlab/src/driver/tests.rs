@@ -2186,3 +2186,36 @@ fn migrate_all_skips_a_destination_at_max_num_seqs() {
     assert_eq!(d.mig_stats().succeeded, 1);
     assert_no_dup_or_loss(&d);
 }
+
+/// Review M3: under speculation the migration policies' time per committed token is one
+/// (verify) pass over the expected commits per pass `1 + a1 + a1·a2`, not one pass.
+#[test]
+fn token_interval_divides_the_pass_by_expected_commits_under_spec() {
+    let reqs: Vec<(f64, u32, u32)> = (0..2).map(|k| (0.01 * k as f64, 3000, 4000)).collect();
+    let mut d = driver(mig_fx(1e10, reqs, 3.0), migrate_all());
+    let spec = inference_lab::config::SpeculativeConfig {
+        gamma: 2,
+        acceptance: inference_lab::config::AcceptanceModel::PerPosition { a: vec![0.8, 0.5] },
+        policy: inference_lab::config::GammaPolicy::Fixed,
+        measured_cost: None,
+        switch: Default::default(),
+        drafter: None,
+    };
+    let plain = {
+        let ctx = ctx::DriverCtx::new(&mut d, None);
+        let w = Ctx::workers(&ctx, InstanceId(0))[0];
+        assert_eq!(Ctx::expected_commits_per_pass(&ctx, w), Some(1.0));
+        let step = Ctx::decode_step_estimate_s(&ctx, w).unwrap();
+        assert_eq!(crate::policy::migrate::token_interval_s(&ctx, w), step);
+        step
+    };
+    d.engine.enable_speculative_on(0, spec, 1, 2).unwrap();
+    let ctx = ctx::DriverCtx::new(&mut d, None);
+    let w = Ctx::workers(&ctx, InstanceId(0))[0];
+    let commits = Ctx::expected_commits_per_pass(&ctx, w).unwrap();
+    assert!((commits - 2.2).abs() < 1e-12);
+    let step = Ctx::decode_step_estimate_s(&ctx, w).unwrap();
+    assert!(step > plain, "the verify pass of 3 positions costs more");
+    let itl = crate::policy::migrate::token_interval_s(&ctx, w);
+    assert!((itl - step / 2.2).abs() < 1e-15 && itl < plain, "{itl} vs {plain}");
+}

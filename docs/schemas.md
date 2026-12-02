@@ -844,7 +844,8 @@ fn worker_free_seq_slots(&self, w: WorkerRef) -> Option<u32>;      // max_num_se
 fn migration_blocks(&self, req: &RequestId) -> Option<u64>;        // blocks a migration reserves now
 fn migration_bytes(&self, req: &RequestId) -> Option<u64>;
 fn prefill_estimate_s(&self, tokens: u32, w: WorkerRef) -> Option<f64>;
-fn decode_step_estimate_s(&self, w: WorkerRef) -> Option<f64>;
+fn decode_step_estimate_s(&self, w: WorkerRef) -> Option<f64>;     // one pass (spec: verify of gamma+1 + drafter)
+fn expected_commits_per_pass(&self, w: WorkerRef) -> Option<f64>;  // 1, or 1 + a1 + a1·a2 + … under spec
 fn migrate(&mut self, req: &RequestId, dst: WorkerRef) -> MigrationId;   // deferred
 fn cancel_migration(&mut self, id: MigrationId);                  // after the freeze: Error
 fn evict(&mut self, req: &RequestId);                             // deferred; fails Evicted

@@ -182,6 +182,10 @@ pub trait Ctx {
     fn prefill_estimate_s(&self, tokens: u32, w: WorkerRef) -> Option<f64>;
     /// Seconds of one decode step on `w` at its current batch (its pricer).
     fn decode_step_estimate_s(&self, w: WorkerRef) -> Option<f64>;
+    /// Expected tokens a decode request on `w` commits per pass: 1 without speculation, else
+    /// `1 + a1 + a1·a2 + …` from its pool's acceptance. Time per committed token is
+    /// `decode_step_estimate_s / expected_commits_per_pass`.
+    fn expected_commits_per_pass(&self, w: WorkerRef) -> Option<f64>;
     /// Migrate running decode request `req` to worker `dst` (deferred). The id is allocated now;
     /// a refusal (`Precondition`, `NoCapacity`) is reported to `on_migration` right after this
     /// callback's actions are applied, at the same t.
@@ -280,6 +284,9 @@ mod tests {
             None
         }
         fn decode_step_estimate_s(&self, _: WorkerRef) -> Option<f64> {
+            None
+        }
+        fn expected_commits_per_pass(&self, _: WorkerRef) -> Option<f64> {
             None
         }
         fn migrate(&mut self, _: &RequestId, _: WorkerRef) -> MigrationId {

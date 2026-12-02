@@ -976,3 +976,43 @@ fn spec_a1_shell_covers_the_padded_pass_and_the_landing_is_padded() {
     assert_eq!(done[0].num_output_tokens, 300);
     assert_eq!(committed(&outs, "a"), 300);
 }
+
+/// Review M3: a speculating worker's decode estimate is its verify pass
+/// (`gamma + 1` positions, plus the drafter), equal to the pass it runs, and
+/// it commits `1 + a1 + a1·a2` tokens per pass in expectation; other pools
+/// keep one position and one token.
+#[test]
+fn spec_decode_estimate_prices_the_verify_pass_and_expected_commits() {
+    let mut e = pd(1e9);
+    let decode = e.decode_pool().unwrap();
+    let spec = crate::config::SpeculativeConfig {
+        gamma: 2,
+        acceptance: crate::config::AcceptanceModel::PerPosition { a: vec![0.8, 0.5] },
+        policy: crate::config::GammaPolicy::Fixed,
+        measured_cost: None,
+        switch: Default::default(),
+        drafter: None,
+    };
+    let mut plain = pd(1e9);
+    e.enable_speculative_on(decode, spec, 3, 2).unwrap();
+    for x in [&mut e, &mut plain] {
+        x.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    }
+    decode_until(&mut e, "a", 20);
+    decode_until(&mut plain, "a", 20);
+    let w = e.request_worker("a").unwrap();
+    assert!((e.expected_commits_per_pass(w).unwrap() - (1.0 + 0.8 + 0.8 * 0.5)).abs() < 1e-12);
+    let pw = plain.request_worker("a").unwrap();
+    assert_eq!(plain.expected_commits_per_pass(pw), Some(1.0));
+    let est = e.decode_step_estimate_s(w).unwrap();
+    assert!(est > plain.decode_step_estimate_s(pw).unwrap(), "a verify pass costs more");
+    // The next pass of `a` (verify width 3) takes the estimate.
+    let it = loop {
+        let o = e.step().unwrap();
+        if let Some(it) = o.iteration.filter(|it| it.worker_id == w) {
+            break it;
+        }
+    };
+    assert_eq!(it.progress[0].num_tokens, 3, "{it:?}");
+    assert!((it.iteration_time - est).abs() <= 1e-3 * est, "{} vs {est}", it.iteration_time);
+}
