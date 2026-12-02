@@ -641,6 +641,12 @@ pub struct NicTemplate {
     /// protocol. Unset: hand-offs keep their template-link route.
     #[serde(default)]
     pub handoff_protocol: Option<String>,
+    /// SPOTLAB: patch 15. Per-flow cap of a hand-off that crosses the
+    /// NICs (`handoff_protocol` set), bytes/s: the single-flow limit of the
+    /// protocol × the parallel streams of one hand-off. The source node's
+    /// NIC's value applies. Unset: no private cap (the edges alone).
+    #[serde(default)]
+    pub handoff_flow_cap: Option<f64>,
 }
 
 impl NicTemplate {
@@ -656,6 +662,11 @@ impl NicTemplate {
                 return Err(format!(
                     "[memory.nic] protocol `{name}` needs bandwidth > 0"
                 ));
+            }
+        }
+        if let Some(cap) = self.handoff_flow_cap {
+            if !(cap > 0.0) {
+                return Err("[memory.nic] handoff_flow_cap must be > 0".to_string());
             }
         }
         for p in [&self.default_protocol, &self.handoff_protocol]

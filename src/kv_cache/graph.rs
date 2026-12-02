@@ -87,6 +87,9 @@ pub struct NodeNic {
     pub latency: f64,
     pub default_protocol: Option<String>,
     pub handoff_protocol: Option<String>,
+    /// SPOTLAB: patch 15. Per-flow cap of a hand-off leaving this node
+    /// over the NICs, bytes/s.
+    pub handoff_flow_cap: Option<f64>,
 }
 
 /// SPOTLAB: patch 4. An external endpoint's edges.
@@ -1953,6 +1956,7 @@ impl MemoryGraph {
                 latency: t.latency,
                 default_protocol: t.default_protocol.clone(),
                 handoff_protocol: t.handoff_protocol.clone(),
+                handoff_flow_cap: t.handoff_flow_cap,
             },
         );
     }
@@ -2216,15 +2220,36 @@ impl MemoryGraph {
         now: f64,
     ) -> Result<(), String> {
         let path = self.handoff_path(from, to)?;
-        self.flows.submit(
+        // SPOTLAB: patch 15. A hand-off over the NICs carries the source
+        // NIC's per-flow cap (single-flow limit × streams).
+        let cap = self
+            .handoff_via_nics(from, to)
+            .then(|| self.nics.get(&self.node_of[from]))
+            .flatten()
+            .and_then(|n| n.handoff_flow_cap);
+        self.flows.submit_capped(
             request.to_string(),
             Owner::Handoff,
             path.edges,
             bytes,
             path.latency,
+            cap,
             now,
         );
         Ok(())
+    }
+
+    /// SPOTLAB: patch 15. Whether a hand-off from `from` to `to` crosses
+    /// the NICs: different nodes, both with a shared NIC, and the source's
+    /// NIC names a hand-off protocol (the rule of [`Self::handoff_path`]).
+    pub fn handoff_via_nics(&self, from: WorkerId, to: WorkerId) -> bool {
+        let (nf, nt) = (self.node_of[from], self.node_of[to]);
+        nf != nt
+            && self.nics.contains_key(&nt)
+            && self
+                .nics
+                .get(&nf)
+                .is_some_and(|x| x.handoff_protocol.is_some())
     }
 
     /// Advance every transfer to `now`; completions are queued per owner.

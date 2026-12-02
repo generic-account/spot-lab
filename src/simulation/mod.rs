@@ -16,7 +16,7 @@ pub mod simulator;
 pub mod spec;
 
 pub use engine::{
-    Engine, FailedRequest, FailureReason, HandoffStats, IterationInfo, Placement, PoolId,
+    Engine, FailedRequest, FailureReason, HandoffEnd, HandoffFlow, HandoffStats, IterationInfo, Placement, PoolId,
     RequestProgress, RequestTiming, StepKind, StepOutcome, Topology, WorkerEvent, WorkerId,
     WorkerState,
 };
