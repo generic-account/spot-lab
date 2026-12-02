@@ -4,7 +4,7 @@
     AISIM_OP_LATENCY_LOCAL=... .venvs/aisim/bin/python -I tools/validation/grid_coverage.py \
         STEP_LOG --model HF --gpu h100_sxm --backend vllm --version 0.32.0 --tp 8 --family dsv4|gqa
 
-STEP_LOG is written by ``spotlab-ff`` with ``SPOTLAB_FF_STEP_LOG=<path>``: one
+STEP_LOG is written by ``spotlab-run --mode ff`` with ``SPOTLAB_FF_STEP_LOG=<path>``: one
 line per priced rank, ``prefill_reqs prefill_tokens prefill_kv decode_reqs
 decode_kv decode_max_context``. Each step is checked against the measured grid
 of the family's attention tables (``tools/coverage/long_context.py`` ``Grid``):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Failure-free consistency check (arch.md §9): IL + AisimPricer (``spotlab-ff``)
+"""Failure-free consistency check (arch.md §9): IL + AisimPricer (``spotlab-run --mode ff``)
 vs AISim's native replay (``aisim predict --stack engine``) on the same
 ``workload.request.v2`` slice and pinned scheduler parameters.
 

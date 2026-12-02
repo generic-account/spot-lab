@@ -1,12 +1,13 @@
-//! `spotlab-ff`: failure-free runner (arch.md §9 consistency check, §10.1
-//! runtime feasibility). Drives IL with AISim step timing over a
-//! `workload.request.v2` file and writes per-request results plus a summary.
+//! Failure-free runner, `spotlab-run --mode ff` (arch.md §9 consistency check, §10.1
+//! runtime feasibility; formerly the `spotlab-ff` binary, same config and outputs). Drives IL
+//! with AISim step timing over a `workload.request.v2` file and writes per-request results plus
+//! a summary.
 //!
 //! ```text
-//! spotlab-ff <run.toml> <out_dir>
+//! spotlab-run --mode ff <ff.toml> <out_dir>
 //! ```
 //!
-//! `run.toml`:
+//! `ff.toml` (a flat config, not `run.v2`):
 //!
 //! ```toml
 //! workload = "data/workloads/mooncake-conversation.c40960.jsonl"
@@ -35,7 +36,6 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -47,11 +47,12 @@ use inference_lab::config::{
 use inference_lab::simulation::{Engine, Topology};
 use serde::Deserialize;
 use serde_json::json;
-use spotlab::pricer::{dispatch_name, AisimPricer};
-use spotlab::stats::summarize;
-use spotlab::workload::blocks;
 use spotlab_core::workload::sources::{RequestComposition, RequestFile, RequestSource, Window};
 use spotlab_core::EventStream;
+
+use crate::pricer::{dispatch_name, AisimPricer};
+use crate::stats::summarize;
+use crate::workload::blocks;
 
 /// IL patches compiled into this build (arch.md §11.2).
 const IL_PATCHES: &[&str] = &["1", "2", "2b", "3", "5", "6", "16"];
@@ -86,7 +87,7 @@ struct RunConfig {
     seed: u64,
     /// SPOTLAB: patch 16 (spec). `[roles.aggregated.spec]`.
     #[serde(default)]
-    roles: std::collections::BTreeMap<String, spotlab::driver::config::RoleExtras>,
+    roles: std::collections::BTreeMap<String, crate::driver::config::RoleExtras>,
 }
 
 fn one() -> u32 {
@@ -160,7 +161,8 @@ struct Done {
     admissions: u32,
 }
 
-fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
+/// Runs one `ff.toml` config into `out` (see the module docs).
+pub fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     let wall = Instant::now();
     let text = std::fs::read_to_string(cfg_path)
         .map_err(|e| format!("read {}: {e}", cfg_path.display()))?;
@@ -238,7 +240,7 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     );
     // SPOTLAB: patch 16 (spec).
     if let Some(k) = cfg.roles.keys().find(|k| k.as_str() != "aggregated") {
-        return Err(format!("[roles.{k}]: spotlab-ff runs the aggregated role only"));
+        return Err(format!("[roles.{k}]: --mode ff runs the aggregated role only"));
     }
     let spec_role = cfg.roles.get("aggregated").and_then(|r| r.spec.clone());
     if let Some(s) = &spec_role {
@@ -510,19 +512,4 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
         wall_s
     );
     Ok(())
-}
-
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let [cfg, out] = args.as_slice() else {
-        eprintln!("usage: spotlab-ff <run.toml> <out_dir>");
-        return ExitCode::from(2);
-    };
-    match run(Path::new(cfg), Path::new(out)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::FAILURE
-        }
-    }
 }

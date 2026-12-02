@@ -13,11 +13,11 @@ synthetic workload with fixed ISL/OSL and one of three load shapes:
 - ``closed``  ``{concurrency C, n N}``: a closed loop of C clients, N requests in
   total (``vllm bench serve --max-concurrency C --num-prompts N``). SpotLab side:
   ``workload.session.v2`` with C sessions of chained zero-gap turns, run by
-  ``spotlab-run`` in ``mode = "failure_free"`` (bit-identical to spotlab-ff,
+  ``spotlab-run`` in ``mode = "failure_free"`` (bit-identical to ``spotlab-run --mode ff``,
   arch.md rev 4.6). AISim side: ``traffic.source.type = synthetic`` with
   ``load.type = concurrency``.
 - ``offline`` ``{n N}``: N requests all arriving at t = 0 (MLPerf Offline,
-  trtllm-bench). ``workload.request.v2`` -> spotlab-ff; the same Mooncake trace
+  trtllm-bench). ``workload.request.v2`` -> ``spotlab-run --mode ff``; the same Mooncake trace
   -> AISim.
 - ``poisson`` ``{rate, n, seed}``: open-loop Poisson arrivals at ``rate`` req/s
   (MLPerf Server). Same files as offline.
@@ -311,7 +311,7 @@ def run_one(p: dict) -> str:
     if p["load"]["type"] == "closed":
         cmd = [str(REPO / "bin/spotlab-run"), str(run / "run.toml"), str(run / "il")]
     else:
-        cmd = [str(REPO / "bin/spotlab-ff"), str(run / "il.toml"), str(run / "il")]
+        cmd = [str(REPO / "bin/spotlab-run"), "--mode", "ff", str(run / "il.toml"), str(run / "il")]
     with (run / "il.stderr.log").open("w") as e:
         r = subprocess.run(cmd, stdout=e, stderr=e)
     msgs.append(f"il={r.returncode}")

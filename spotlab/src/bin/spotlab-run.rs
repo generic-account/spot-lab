@@ -1,8 +1,12 @@
 //! `spotlab-run`: one run from a `run.v2` config (schemas §6).
 //!
 //! ```text
-//! spotlab-run <run.toml> <out_dir>
+//! spotlab-run [--mode run] <run.toml> <out_dir>
+//! spotlab-run --mode ff <ff.toml> <out_dir>
 //! ```
+//!
+//! `--mode ff` is the failure-free consistency runner (formerly `spotlab-ff`; flat config, see
+//! `spotlab::ff`; needs the `aisim` feature). It is unrelated to run.v2 `mode = "failure_free"`.
 //!
 //! Writes `run.toml`, `manifest.json`, `timing.json`, `summary.json`, `instances.jsonl`,
 //! `instance_events.jsonl` and, if `[runs].artifacts.requests` / `.sessions` / `.flows` =
@@ -83,13 +87,38 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     Ok(())
 }
 
+const USAGE: &str = "usage: spotlab-run [--mode run|ff] <config.toml> <out_dir>";
+
+#[cfg(feature = "aisim")]
+fn run_ff(cfg: &Path, out: &Path) -> Result<(), String> {
+    spotlab::ff::run(cfg, out)
+}
+
+#[cfg(not(feature = "aisim"))]
+fn run_ff(_cfg: &Path, _out: &Path) -> Result<(), String> {
+    Err("--mode ff needs the `aisim` feature".into())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [cfg, out] = args.as_slice() else {
-        eprintln!("usage: spotlab-run <run.toml> <out_dir>");
+    let (mode, rest) = match args.as_slice() {
+        [flag, mode, rest @ ..] if flag == "--mode" => (mode.as_str(), rest),
+        rest => ("run", rest),
+    };
+    let [cfg, out] = rest else {
+        eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    match run(Path::new(cfg), Path::new(out)) {
+    let (cfg, out) = (Path::new(cfg), Path::new(out));
+    let result = match mode {
+        "run" => run(cfg, out),
+        "ff" => run_ff(cfg, out),
+        _ => {
+            eprintln!("unknown mode {mode:?}; {USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");

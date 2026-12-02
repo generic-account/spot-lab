@@ -1,4 +1,5 @@
-//! Acceptance: a failure-free `spotlab-run` reproduces `spotlab-ff` per-request TTFT/E2E exactly
+//! Acceptance: a run.v2 failure-free `spotlab-run` reproduces `spotlab-run --mode ff` per-request
+//! TTFT/E2E exactly
 //! on a Mooncake slice (AISim timing; same configuration, no environment events).
 //!
 //! Needs the `aisim` feature and the validation data (compiled spec, AIC systems, Mooncake
@@ -131,7 +132,8 @@ artifacts = {{ requests = "full" }}
     .unwrap();
     let ff_out = dir.join("ff");
     let run_out = dir.join("run");
-    assert!(Command::new(env!("CARGO_BIN_EXE_spotlab-ff"))
+    assert!(Command::new(env!("CARGO_BIN_EXE_spotlab-run"))
+        .args(["--mode", "ff"])
         .args([&ff_cfg, &ff_out])
         .status()
         .unwrap()
@@ -163,6 +165,6 @@ artifacts = {{ requests = "full" }}
     }
     assert_eq!(n, ff.len());
     assert!(n > 100, "slice too small: {n}");
-    eprintln!("{n} requests: TTFT and E2E identical to spotlab-ff");
+    eprintln!("{n} requests: TTFT and E2E identical to spotlab-run --mode ff");
     let _ = std::fs::remove_dir_all(&dir);
 }

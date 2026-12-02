@@ -8,7 +8,7 @@
 ``session_workload`` (the same sessions as ``workload.session.v2``),
 ``provider``, ``instance_type`` and optional ``run_kv_blocks`` (the
 ``[engine].kv_blocks`` written to run.toml when spotlab-run's capacity
-formula differs from spotlab-ff's; default ``kv_blocks``).
+formula differs from ``spotlab-run --mode ff``'s; default ``kv_blocks``).
 
 Writes ``aisim.yaml`` (AISim engine replay) and ``run.toml`` (``spotlab-run``,
 mode failure_free, on-demand only, session replay, no timeouts).

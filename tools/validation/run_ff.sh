@@ -2,7 +2,7 @@
 # Run both sides of a failure-free consistency check for one prepared run
 # directory (tools/validation/ff_compare.py prepare <dir>):
 #   run_ff.sh aisim <dir>   AISim native replay -> <dir>/aisim
-#   run_ff.sh il <dir>      spotlab-ff           -> <dir>/il
+#   run_ff.sh il <dir>      spotlab-run --mode ff -> <dir>/il
 # SPOTLAB_FF_TELEMETRY=1 adds AISim telemetry (speculative acceptance per interval).
 # Env: AISim's pinned dataset (tools/coverage/README.md), offline.
 set -euo pipefail
@@ -22,7 +22,7 @@ case "$side" in
   il)
     # Binaries come from tools/cargo_shared.sh (docs/dev.md): <worktree>/bin/.
     # SPOTLAB_FF_STEP_LOG=<path> (optional) logs every priced step.
-    /usr/bin/time -v "$REPO/bin/spotlab-ff" "$dir/il.toml" "$dir/il" 2> "$dir/il.stderr.log"
+    /usr/bin/time -v "$REPO/bin/spotlab-run" --mode ff "$dir/il.toml" "$dir/il" 2> "$dir/il.stderr.log"
     ;;
   ilrun)
     # Session-form (closed-loop) runs: spotlab-run, mode failure_free (agentx_prepare.py).

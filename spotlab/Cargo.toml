@@ -9,11 +9,6 @@ description = "SpotLab: spot-instance LLM serving economics on Inference Lab wit
 path = "src/lib.rs"
 
 [[bin]]
-name = "spotlab-ff"
-path = "src/bin/spotlab-ff.rs"
-required-features = ["aisim"]
-
-[[bin]]
 name = "spotlab-run"
 path = "src/bin/spotlab-run.rs"
 
