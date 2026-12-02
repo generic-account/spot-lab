@@ -11,5 +11,7 @@ pub use graph::{
     promotion_id, promotion_request, Endpoint, ExternalEndpoint, MemoryGraph, NicSide, NodeNic,
     Path, SharedMemoryGraph, Store, StoreId, Tier, WorkerId,
 };
-pub use manager::{KVCacheManager, KvEvent, PrefixCacheLookup, PrefixCacheStats};
+pub use manager::{
+    BoundaryStateStats, KVCacheManager, KvEvent, PrefixCacheLookup, PrefixCacheStats,
+};
 pub use radix::{KvBytesFn, Radix, SharedRadix, Span};

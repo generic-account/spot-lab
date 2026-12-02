@@ -237,6 +237,27 @@ struct WorkerMeta {
     source_version: u64,
     /// Number of node spans currently pinned as peer-fetch sources.
     fetch_pins: u32,
+    /// SPOTLAB: patch 13. Boundary state checkpoints resident here, by the
+    /// cumulative hash of the boundary's last block (see [`StateEntry`]).
+    states: FxHashMap<u64, StateEntry>,
+    /// Their free order, `(key, seq, hash)`: stamped from `seq` like the
+    /// content runs, so recycling interleaves the two by recency.
+    state_order: BTreeSet<(u64, u64, u64)>,
+    /// Sum of the checkpoints' weights: free (evictable) blocks.
+    state_blocks: u32,
+}
+
+/// SPOTLAB: patch 13. One boundary state checkpoint in a worker's HBM:
+/// `weight` blocks cached and unreferenced, recycled whole in free order
+/// with the content runs (AISim's grouped state copy, vLLM's SWA tail and
+/// compressor-state blocks of one boundary).
+#[derive(Debug, Clone, Copy)]
+struct StateEntry {
+    key: u64,
+    seq: u64,
+    weight: u32,
+    /// Scheduler step that published it; lookups in that step miss it.
+    published: u64,
 }
 
 /// Order entry: `(key, seq, range id)`. The range's current tree position is
@@ -494,6 +515,9 @@ impl Radix {
             tiers: Vec::new(),
             source_version: 0,
             fetch_pins: 0,
+            states: FxHashMap::default(),
+            state_order: BTreeSet::new(),
+            state_blocks: 0,
         });
     }
 
@@ -555,6 +579,9 @@ impl Radix {
         m.order.clear();
         m.tiers.clear();
         m.fetch_pins = 0;
+        m.states.clear();
+        m.state_order.clear();
+        m.state_blocks = 0;
         m.source_version = m.source_version.wrapping_add(1);
         self.landing_nodes.retain(|(worker, _), _| *worker != w);
         for node in touched {
@@ -610,10 +637,88 @@ impl Radix {
         self.workers[w].as_mut().expect("registered worker")
     }
 
-    /// Free blocks of worker `w`: never used plus free runs.
+    /// Free blocks of worker `w`: never used plus free runs (plus, SPOTLAB
+    /// patch 13, cached boundary state checkpoints, which are evictable).
     pub fn free_blocks(&self, w: WorkerId) -> u32 {
         let m = self.w(w);
-        m.unused + m.free_in_runs
+        m.unused + m.free_in_runs + m.state_blocks
+    }
+
+    // ------------------------------------------------------------------
+    // SPOTLAB: patch 13. Boundary state checkpoints (HBM only).
+
+    /// Free-order key of a checkpoint: the no-outlook key under the outlook
+    /// policy, else 0 like every LRU content run.
+    fn state_key(&self, w: WorkerId) -> u64 {
+        match self.w(w).policy {
+            HbmEviction::Outlook {} => super::free_queue::outlook_key(None),
+            _ => 0,
+        }
+    }
+
+    /// Cache a `weight`-block state checkpoint at boundary `hash` on worker
+    /// `w`, published in scheduler step `step`, as the most recently freed
+    /// entry; recycles the least recently freed blocks to make room. Skipped
+    /// (`None`) when `hash` already has one or the free blocks cannot hold
+    /// it, as AISim's `publish_window` skips. Returns the content evicted.
+    pub fn state_publish(
+        &mut self,
+        w: WorkerId,
+        hash: u64,
+        weight: u32,
+        step: u64,
+    ) -> Option<Vec<HbmEvicted>> {
+        if weight == 0 || self.w(w).states.contains_key(&hash) || self.free_blocks(w) < weight {
+            return None;
+        }
+        let evicted = self.take_free(w, weight);
+        let key = self.state_key(w);
+        let m = self.wm(w);
+        m.seq += 1;
+        let seq = m.seq;
+        m.states.insert(
+            hash,
+            StateEntry {
+                key,
+                seq,
+                weight,
+                published: step,
+            },
+        );
+        m.state_order.insert((key, seq, hash));
+        m.state_blocks += weight;
+        Some(evicted)
+    }
+
+    /// Whether worker `w` holds the checkpoint at boundary `hash`, visible to
+    /// a lookup in scheduler step `step` (one published in that same step is
+    /// not, as in AISim's `StateCacheManager::visible`).
+    pub fn state_visible(&self, w: WorkerId, hash: u64, step: u64) -> bool {
+        self.w(w)
+            .states
+            .get(&hash)
+            .is_some_and(|e| e.published < step)
+    }
+
+    /// A request resumed from the checkpoint at `hash`: it becomes the most
+    /// recently used (vLLM / AISim release the restore source back to the
+    /// free queue's tail).
+    pub fn state_touch(&mut self, w: WorkerId, hash: u64) {
+        let Some(e) = self.w(w).states.get(&hash).copied() else {
+            return;
+        };
+        let m = self.wm(w);
+        m.seq += 1;
+        let seq = m.seq;
+        m.state_order.remove(&(e.key, e.seq, hash));
+        m.state_order.insert((e.key, seq, hash));
+        m.states.get_mut(&hash).expect("checked above").seq = seq;
+    }
+
+    /// Checkpoints resident on worker `w` and their blocks.
+    pub fn state_count(&self, w: WorkerId) -> (usize, u32) {
+        let m = self.w(w);
+        (m.states.len(), m.state_blocks)
     }
 
     pub fn total_blocks(&self, w: WorkerId) -> u32 {
@@ -2245,7 +2350,23 @@ impl Radix {
                     }
                 }
             }
-            let e = match chosen.or_else(|| self.w(w).order.iter().next().copied()) {
+            let content = chosen.or_else(|| self.w(w).order.iter().next().copied());
+            // SPOTLAB: patch 13. A boundary state checkpoint freed before
+            // the content candidate goes first, whole; blocks it frees past
+            // the need return to the never-used pool.
+            if let Some(&(key, seq, hash)) = self.w(w).state_order.iter().next() {
+                if content.is_none_or(|e| (key, seq) < (e.0, e.1)) {
+                    let m = self.wm(w);
+                    m.state_order.remove(&(key, seq, hash));
+                    let entry = m.states.remove(&hash).expect("ordered checkpoint");
+                    m.state_blocks -= entry.weight;
+                    let take = entry.weight.min(need);
+                    m.unused += entry.weight - take;
+                    need -= take;
+                    continue;
+                }
+            }
+            let e = match content {
                 Some(e) => e,
                 None => break, // caller checked capacity; nothing free
             };

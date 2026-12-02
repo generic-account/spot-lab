@@ -558,6 +558,9 @@ impl Scheduler {
         // Promote any pending KV transfers whose deadline has passed; their
         // KV is now resident in HBM and they can be scheduled normally.
         self.promote_finished_transfers(current_time);
+        // SPOTLAB: patch 13. Boundary state checkpoints published by the
+        // previous step become visible to this step's lookups.
+        self.kv_cache_manager.begin_step();
 
         let mut decision = ScheduleDecision {
             batch: std::mem::take(&mut self.spare_batch),
@@ -705,6 +708,12 @@ impl Scheduler {
                     self.kv_cache_manager
                         .allocate_blocks(&mut request, tokens_to_schedule)
                         .expect("free-block check above guarantees allocation");
+                    // SPOTLAB: patch 13.
+                    self.kv_cache_manager.publish_boundary_states(
+                        &request,
+                        request.num_computed_tokens,
+                        request.num_computed_tokens + tokens_to_schedule,
+                    );
                     decision.batch.push(ScheduledSeq {
                         idx: self.running.len(),
                         num_tokens: tokens_to_schedule,
@@ -930,9 +939,19 @@ impl Scheduler {
                     }
                 }
                 request.num_computed_tokens = cached_tokens;
+                // SPOTLAB: patch 13. The hit resumes from the checkpoint at
+                // its boundary (refreshed before the allocation can recycle
+                // it); the chunk then checkpoints the boundaries it crosses.
+                self.kv_cache_manager
+                    .touch_boundary_state(&request, cached_tokens);
                 self.kv_cache_manager
                     .allocate_blocks(&mut request, tokens_to_schedule)
                     .expect("free-block check above guarantees allocation");
+                self.kv_cache_manager.publish_boundary_states(
+                    &request,
+                    cached_tokens,
+                    cached_tokens + tokens_to_schedule,
+                );
 
                 decision.batch.push(ScheduledSeq {
                     idx: self.running.len(),
@@ -1021,6 +1040,13 @@ impl Scheduler {
                     .allocate_blocks(&mut self.running[idx], tokens_to_schedule)
                     .expect("free-block check above guarantees allocation");
             }
+            // SPOTLAB: patch 13.
+            let before = self.running[idx].num_computed_tokens;
+            self.kv_cache_manager.publish_boundary_states(
+                &self.running[idx],
+                before,
+                before + tokens_to_schedule,
+            );
 
             decision.batch.push(ScheduledSeq {
                 idx,
@@ -1668,6 +1694,44 @@ mod tests {
         let scheduler = create_test_scheduler();
         assert_eq!(scheduler.num_running(), 0);
         assert_eq!(scheduler.num_waiting(), 0);
+    }
+
+    /// SPOTLAB: patch 13. With boundary state checkpoints a prefix hit needs
+    /// the state at its boundary, published by an earlier step: a request
+    /// admitted in the step that computes its prefix hits nothing, one in a
+    /// later step resumes at the deepest checkpoint; without checkpoints the
+    /// same step already hits the content.
+    #[test]
+    fn boundary_state_hits_wait_for_the_publishing_step() {
+        let run = |rows: u32| {
+            let config = Config::test_default();
+            let mut kv = kv_manager(&config, config.scheduler.kv_cache_capacity, true);
+            if rows > 0 {
+                kv = kv.with_boundary_state(rows, None);
+            }
+            let mut s = scheduler_from(config, kv);
+            let mut a = create_test_request("a", 64, 4);
+            a.prompt_block_hashes = vec![1, 2, 3, 4];
+            let mut b = create_test_request("b", 80, 4);
+            b.prompt_block_hashes = vec![1, 2, 3, 4, 5];
+            s.add_request(a);
+            s.add_request(b);
+            let d = s.schedule(0.0);
+            apply(&mut s, &d, 0.1);
+            let same_step = s.running()[1].num_cached_tokens;
+            let mut c = create_test_request("c", 96, 4);
+            c.prompt_block_hashes = vec![1, 2, 3, 4, 5, 6];
+            s.add_request(c);
+            let d = s.schedule(0.1);
+            apply(&mut s, &d, 0.2);
+            let next_step = s.running()[2].num_cached_tokens;
+            let stats = s.kv_cache_manager.boundary_state_stats();
+            (same_step, next_step, stats.published, stats.restored)
+        };
+
+        // a checkpoints 16..64, b adds 80; c resumes at 80 and adds 96.
+        assert_eq!(run(2), (0, 80, 6, 1));
+        assert_eq!(run(0), (64, 80, 0, 0));
     }
 
     #[test]
