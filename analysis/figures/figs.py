@@ -5,6 +5,7 @@ missing is drawn as an explicit "insufficient data" panel and marked so in the s
 from __future__ import annotations
 
 import math
+import textwrap
 from pathlib import Path
 from typing import Callable, Dict, List
 
@@ -12,6 +13,7 @@ import numpy as np
 import pandas as pd
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
+from matplotlib.ticker import NullFormatter
 
 from . import compute as C
 from . import style as S
@@ -70,11 +72,13 @@ def f1(ctx: Context, out_dir: Path) -> dict:
         return _finish(ctx, fig, out_dir, "f1_breakeven", title, {"a": _none(msg)})
     slices = pts.groupby("slice").size().sort_values(ascending=False)
     slices = list(slices.index[:4])
+    slabels = C.slice_labels(ctx, slices)
     ncol = len(slices)
-    fig, axs = plt.subplots(2, ncol, figsize=(min(S.FULL_W, 3.5 * ncol + 0.6), 4.4), sharex="col", squeeze=False,
-                            gridspec_kw={"height_ratios": [3, 1.3], "hspace": 0.08})
+    fig, axs = plt.subplots(2, ncol, figsize=(min(S.FULL_W, 2.6 * ncol + 1.2), 4.2), sharex="col", squeeze=False,
+                            gridspec_kw={"height_ratios": [3, 1.3], "hspace": 0.1, "wspace": 0.32})
     panels = {}
     ondemand = ff[ff["spot_frac"] == 0] if len(ff) else ff
+    any_infeasible = False
     for j, sl in enumerate(slices):
         ax, axq = axs[0, j], axs[1, j]
         sp = pts[pts["slice"] == sl]
@@ -88,69 +92,87 @@ def f1(ctx: Context, out_dir: Path) -> dict:
         hmin, hmax = best["hazard"].min(), best["hazard"].max()
         x_ff = hmin / 4.0
         notes = []
+        ys = list(best["J"]) + list(best["J_gross"].dropna())
         for fam, g in best.groupby("family", sort=True):
             st = pal.style(fam)
             g = g.sort_values(["hazard", "estimator"])
             line = g.drop_duplicates("hazard", keep="first")  # direct sorts before first-order
             ax.plot(line["hazard"], line["J"], color=st["color"], linestyle=st["linestyle"], marker=None, lw=1.4,
                     label=fam, zorder=2)
-            ax.fill_between(line["hazard"], line["J"], line["J_gross"], color=st["color"], alpha=0.16, lw=0, zorder=1)
+            ax.fill_between(line["hazard"], line["J"], line["J_gross"], color=st["color"], alpha=0.2, lw=0, zorder=1)
             for _, r in g.iterrows():
                 fo_pt = r["estimator"] == "first-order"
                 filled = (not fo_pt) and bool(r.get("usable"))
                 _err(ax, [r["hazard"]], [r["J"]], [r["J_lo"]], [r["J_hi"]], fmt="D" if fo_pt else "o",
                      color=st["color"], mfc=st["color"] if filled else "white", mec=st["color"], ms=4.5, lw=0.8, zorder=3)
                 if not r.get("feasible", True):
-                    ax.plot([r["hazard"]], [r["J"]], "x", color=S.INK, ms=4, zorder=4)
+                    any_infeasible = True
+                    ax.plot([r["hazard"]], [r["J"]], "x", color=S.INK, ms=3.5, mew=0.8, zorder=4)
             axq.plot(line["hazard"], line["Q"], color=st["color"], linestyle=st["linestyle"], marker="o", ms=3, lw=1.0)
             fam_ff = ff[(ff["family"] == fam) & (ff["slice"] == sl)] if len(ff) else ff
             if len(fam_ff):
                 b = C.best_per(fam_ff, ["family"], ctx.q_min).iloc[0]
-                ax.plot([x_ff], [b["J"]], marker="<", color=st["color"], ms=5, zorder=3)
-                axq.plot([x_ff], [b["Q"]], marker="<", color=st["color"], ms=4)
+                ax.plot([x_ff], [b["J"]], marker="<", color=st["color"], ms=5, zorder=3, ls="")
+                axq.plot([x_ff], [b["Q"]], marker="<", color=st["color"], ms=4, ls="")
+                ys.append(b["J"])
         od = ondemand[ondemand["slice"] == sl] if len(ondemand) else ondemand
-        od_note = ""
         if not len(od) and len(ondemand):
-            od, od_note = ondemand, "all-on-demand line from another slice"
+            od = ondemand
+            notes.append("all-on-demand reference from another slice")
+        ylo, yhi = np.nanmin(ys), np.nanmax(ys)
+        pad = 0.08 * (yhi - ylo if yhi > ylo else abs(yhi) * 0.2 + 1e-12)
+        ylo, yhi = ylo - pad, yhi + pad
         if len(od):
             b = C.best_per(od, ["spot_frac"], ctx.q_min).iloc[0]
-            ax.axhline(b["J"], color=S.NEUTRAL, lw=1.0, ls=(0, (6, 2)), zorder=1, label="all on-demand (failure-free)")
-            if math.isfinite(b["J_lo"]):
-                ax.axhspan(b["J_lo"], b["J_hi"], color=S.BAND, alpha=0.35, lw=0)
+            if b["J"] <= 1.5 * yhi:
+                ax.axhline(b["J"], color=S.NEUTRAL, lw=1.0, ls=(0, (6, 2)), zorder=1, label="all on-demand (failure-free)")
+                yhi = max(yhi, b["J"] + pad)
+            else:
+                ax.annotate(f"all on-demand: {b['J']:.4g} ↑\n({b['J'] / np.nanmin(best['J']):.1f}× cheapest spot)",
+                            xy=(0.97, 0.97), xycoords="axes fraction", ha="right", va="top", fontsize=6, color=S.INK_2)
+                notes.append(f"all-on-demand J = {b['J']:.4g} is off-scale (annotated)")
         else:
             notes.append("no all-on-demand candidate in the ledger")
-        if od_note:
-            notes.append(od_note)
+        ax.set_ylim(ylo, yhi)
         ax.set_xscale("log")
         ax.set_xlim(x_ff / 1.6, hmax * 1.6)
         axq.axhline(ctx.q_min, color=S.NEUTRAL, lw=0.8, ls=":")
-        axq.set_xlabel("per-instance hazard h (losses / instance-day)")
-        ticks = [t for t in ax.get_xticks() if hmin / 1.01 <= t <= hmax * 1.6]
-        ax.set_xticks([x_ff] + ticks)
+        decades = [10.0 ** e for e in range(int(math.floor(math.log10(hmin))), int(math.ceil(math.log10(hmax))) + 1)]
+        ticks = [t for t in decades if hmin / 1.01 <= t <= hmax * 1.6] or [hmin]
+        for a in (ax, axq):
+            a.xaxis.set_minor_formatter(NullFormatter())
+            a.set_xticks([x_ff] + ticks)
         axq.set_xticklabels(["0\n(ff)"] + [f"{t:g}" for t in ticks])
-        if j == 0:
-            ax.set_ylabel(_slo_unit(ctx))
-            axq.set_ylabel(f"Q({ctx.slo})")
-        lab = str(sl)
-        ax.set_title(f"({chr(97 + j)}) slice {lab[:40]}" if ncol > 1 else "(a) cost and Q vs hazard", loc="left")
+        ax.set_ylabel("$ / SLO-satisfying unit" if j == 0 else "")
+        axq.set_ylabel("Q" if j == 0 else "")
+        qv = best["Q"].dropna().tolist() + [ctx.q_min]
+        axq.set_ylim(min(qv) - max(0.004, 0.1 * (max(qv) - min(qv))), min(1.0005, max(qv) + max(0.004, 0.1 * (max(qv) - min(qv)))))
+        ax.set_title(f"({chr(97 + j)}) {slabels[sl]}", loc="left", fontsize=7.5)
         n_fo = int((best["estimator"] == "first-order").sum())
         n_dir = int((best["estimator"] == "direct").sum())
         n_us = int(best.get("usable", pd.Series(False)).fillna(False).astype(bool).sum())
         st = "ok" if n_us == n_dir and n_dir + n_fo >= 2 * best["family"].nunique() else "partial"
         if n_us < n_dir:
             notes.append(f"{n_dir - n_us} direct points below §6.3 thresholds (hollow)")
-        panels[f"slice{j}"] = {"status": st, "note": "; ".join(notes), "slice": lab, "n_direct": n_dir,
-                               "n_first_order": n_fo, "families": sorted(best["family"].unique())}
+        if best["hazard"].nunique() < 2:
+            notes.append("one hazard only: no curve")
+        panels[f"slice{j}"] = {"status": st, "note": "; ".join(notes), "slice": str(sl), "slice_label": slabels[sl],
+                               "n_direct": n_dir, "n_first_order": n_fo, "families": sorted(best["family"].unique())}
+    fig.supxlabel(f"per-instance hazard h (losses per instance-day, log scale); cost and Q under L = {ctx.slo}", fontsize=7.5, y=0.24)
+    fig.align_ylabels(axs[:, 0])
     h, l = S.unique_legend(axs[0])
     h += [Line2D([], [], marker="o", ls="", color=S.INK, mfc=S.INK, ms=4.5),
           Line2D([], [], marker="o", ls="", color=S.INK, mfc="white", ms=4.5),
           Line2D([], [], marker="D", ls="", color=S.INK, mfc="white", ms=4.5),
           Line2D([], [], marker="<", ls="", color=S.INK, ms=4.5),
-          Patch(color=S.INK, alpha=0.16)]
+          Patch(color=S.INK, alpha=0.2)]
     l += ["direct long-horizon (§6.3 thresholds met)", "direct, below §6.3 thresholds", "first-order (§6.4)",
-          "failure-free (h = 0)", "refunded share (net → gross cost)"]
-    S.legend_below(fig, h, l, ncol=3)
-    fig.subplots_adjust(bottom=0.3)
+          "failure-free (h = 0)", "refunded (net → gross cost)"]
+    if any_infeasible:
+        h.append(Line2D([], [], marker="x", ls="", color=S.INK, ms=4))
+        l.append(f"no family member with Q ≥ {ctx.q_min:g}")
+    S.legend_below(fig, h, l, ncol=2 if ncol < 3 else 3)
+    fig.subplots_adjust(bottom=0.33)
     extra = {"split_used": split, "first_order": fo_note, "curve": "best feasible candidate (min J s.t. Q ≥ q_min) per family and hazard"}
     return _finish(ctx, fig, out_dir, "f1_breakeven", title, panels, extra)
 
@@ -201,8 +223,12 @@ def _pareto_panel(ctx: Context, ax, cell: str, reg: pd.DataFrame, pal: S.Palette
                        linewidth=0.9, zorder=4, label=lab)
     h = t["hazard"].iloc[0]
     ax.set_yscale("log")
-    ax.set_xlabel(_slo_unit(ctx))
-    ax.set_ylabel("TTFT p99 (s, merged histograms)")
+    ys = y[np.isfinite(y) & (y > 0)]
+    if len(ys):
+        ax.set_ylim(ys.min() / 1.25, ys.max() * 1.25)
+    S.plain_log(ax)
+    ax.set_xlabel("$ / SLO-satisfying unit")
+    ax.set_ylabel("TTFT p99 (s)")
     ax.set_title(f"({letter}) Pareto front at h = {h:g}/day", loc="left")
     st = "ok" if len(t) >= 3 and cA is not None and cF is not None else "partial"
     return {"status": st, "note": how if st == "ok" else f"{len(t)} candidates; c_A={cA}, c_F={cF}; {how}", "cell": cell,
@@ -283,7 +309,7 @@ def f2(ctx: Context, out_dir: Path) -> dict:
             panels[letter] = _none(msg)
     # (f) front family over requirement vectors at the highest-hazard cell
     ax = axs[1, 2]
-    panels["f"] = _front_family_panel(ctx, ax, cells[-1] if cells else None)
+    panels["f"] = _front_family_panel(ctx, ax, cells)
     h, l = S.unique_legend([axs[0, 0], axs[1, 0], axs[1, 1]])
     S.legend_below(fig, h, l, ncol=4)
     fig.subplots_adjust(bottom=0.18)
@@ -291,18 +317,24 @@ def f2(ctx: Context, out_dir: Path) -> dict:
                    {"regret_notes": notes, "estimator": "direct (long-horizon) only"})
 
 
-def _front_family_panel(ctx: Context, ax, cell) -> dict:
+def _front_family_panel(ctx: Context, ax, cells) -> dict:
+    """Fronts for every requirement vector (L × latency quantile, Q ≥ q_min) at the highest-hazard
+    Pareto cell that has a feasible candidate."""
     letter = "f"
-    if cell is None:
+    if not cells:
         S.insufficient(ax, "no direct cell", f"({letter}) fronts by requirement")
         return _none("no direct cell")
-    rows, _ = ctx.rows("long_horizon")
-    rows = rows[rows["cell"] == cell]
-    pooled = P.pooled_rows(rows, "cand")
-    slos = P.slo_names(rows)
-    reqs = [P.Requirement(s, ctx.q_min, lat) for s in slos for lat in ("ttft_p99", "e2e_p99")]
-    fam = P.front_family(pooled, reqs)
-    if not len(fam) or not fam["pareto"].any():
+    all_rows, _ = ctx.rows("long_horizon")
+    fam, rows, cell = pd.DataFrame(), all_rows.iloc[:0], None
+    for c in reversed(cells):
+        r = all_rows[all_rows["cell"] == c]
+        slos = P.slo_names(r)
+        reqs = [P.Requirement(s, ctx.q_min, lat) for s in slos for lat in ("ttft_p99", "e2e_p99")]
+        f = P.front_family(P.pooled_rows(r, "cand"), reqs)
+        if len(f) and f["pareto"].any():
+            fam, rows, cell = f, r, c
+            break
+    if cell is None:
         S.insufficient(ax, f"no feasible candidate (Q ≥ {ctx.q_min:g}) for any requirement vector", f"({letter}) fronts by requirement")
         return _none("no feasible candidate")
     for i, (req, g) in enumerate(fam.groupby("requirement", sort=True)):
@@ -313,13 +345,17 @@ def _front_family_panel(ctx: Context, ax, cell) -> dict:
         ax.plot(sx, sy, color=col, lw=1.0, ls=S.LINESTYLES[i % len(S.LINESTYLES)], label=req)
         ax.scatter(f["J"], f["latency"], color=col, marker=S.MARKERS[i % len(S.MARKERS)], s=14, zorder=3)
     ax.set_yscale("log")
-    ax.set_xlabel("$ per SLO-satisfying unit (under each L)")
+    S.plain_log(ax)
+    ax.set_xlabel("$ / SLO-satisfying unit (under each L)")
     ax.set_ylabel("latency quantile (s)")
-    ax.legend(fontsize=5.2, loc="upper right")
+    ax.legend(fontsize=5, loc="best")
     h = rows["hazard"].iloc[0] if len(rows) else math.nan
     ax.set_title(f"({letter}) fronts by requirement, h = {h:g}", loc="left")
     n = int(fam["requirement"].nunique())
-    return _ok(f"{n} requirement vectors", cell=cell) if fam.groupby("requirement")["pareto"].sum().min() >= 1 else _partial("some requirements infeasible")
+    per = fam.groupby("requirement")["pareto"].sum()
+    if per.min() >= 1:
+        return _ok(f"{n} requirement vectors", cell=cell)
+    return _partial(f"{int((per == 0).sum())} of {n} requirement vectors infeasible", cell=cell)
 
 
 # ============================================================================== F3
@@ -329,7 +365,7 @@ def f3(ctx: Context, out_dir: Path) -> dict:
     pr = C.pairs(ctx)
     pk = C.pairs_by_k(pr)
     pal = S.Palette(sorted(set(ctx.df.get("policy_variant", pd.Series(dtype=str)).dropna())))
-    fig, axs = plt.subplots(2, 3, figsize=(S.FULL_W, 4.8), gridspec_kw={"hspace": 0.55, "wspace": 0.4})
+    fig, axs = plt.subplots(2, 3, figsize=(S.FULL_W, 4.9), gridspec_kw={"hspace": 0.6, "wspace": 0.5})
     panels = {}
     rng = np.random.default_rng(0)
     # (a) recovery duration vs k
@@ -348,7 +384,7 @@ def f3(ctx: Context, out_dir: Path) -> dict:
             ax.plot(med.index + off, med.values, color=st["color"], lw=1.0, ls=st["linestyle"])
         ax.axhline(0, color=S.NEUTRAL, lw=0.6)
         ax.set_xlabel("victims per shock cluster k")
-        ax.set_ylabel("capacity-return delay after kill (s)")
+        ax.set_ylabel("kill → capacity back (s)")
         n_c = int(cl["censored"].sum()) if len(cl) else 0
         ax.set_title("(a) recovery duration vs k", loc="left")
         panels["a"] = _ok(f"{len(cv)} clusters from {cv['run'].nunique()} runs; {n_c} censored (excluded); line = median")
@@ -386,8 +422,8 @@ def f3(ctx: Context, out_dir: Path) -> dict:
         for m in bp["medians"]:
             m.set_color(S.INK)
         ax.set_xticks(range(1, len(nvs) + 1))
-        ax.set_xticklabels([v.replace(", ", "\n") for v in nvs], fontsize=5.8)
-        ax.set_ylabel("capacity-return delay (s)")
+        ax.set_xticklabels([textwrap.fill(v.replace("_", " "), 14) for v in nvs], fontsize=5.5)
+        ax.set_ylabel("kill → capacity back (s)")
         ax.set_title("(e) recovery vs weight source", loc="left")
         panels["e"] = _ok() if len(nvs) >= 2 else _partial("one network variant only")
     else:
@@ -402,7 +438,7 @@ def f3(ctx: Context, out_dir: Path) -> dict:
             m = g.groupby("k")["lost_capacity_s"].agg(["mean", "count"])
             ax.plot(m.index, m["mean"] / 3600.0, marker=st["marker"], color=st["color"], ls=st["linestyle"], lw=1.0, ms=4, label=pv)
         ax.set_xlabel("victims per shock cluster k")
-        ax.set_ylabel("lost serving capacity (instance-h)")
+        ax.set_ylabel("lost capacity (instance-h)")
         ax.set_title("(f) capacity lost per cluster (mean)", loc="left")
         panels["f"] = _ok()
     else:
@@ -428,37 +464,42 @@ def f4(ctx: Context, out_dir: Path) -> dict:
     order = order.sort_values(["tr", "h"]).index.tolist()
     pvs = sorted(t["policy_variant"].unique())
     fig, axs = plt.subplots(3, 1, figsize=(S.FULL_W, 5.6), sharex=True, gridspec_kw={"hspace": 0.18})
-    w = 0.8 / len(pvs)
+    w = 0.7 / len(pvs)
     x0 = np.arange(len(order))
-    metrics = (("J", _slo_unit(ctx), "J_lo", "J_hi"), ("Q", f"Q({ctx.slo})", None, None), ("ttft_p99", "TTFT p99 (s)", None, None))
+    metrics = (("J", "$ / SLO-satisfying unit", "J_lo", "J_hi"), ("Q", f"Q (L = {ctx.slo})", None, None),
+               ("ttft_p99", "TTFT p99 (s)", None, None))
     for ax, (m, ylab, lo, hi) in zip(axs, metrics):
         for i, pv in enumerate(pvs):
             g = t[t["policy_variant"] == pv].set_index("regime").reindex(order)
             xs = x0 + (i - (len(pvs) - 1) / 2) * w
             st = pal.style(pv)
-            ax.bar(xs, g[m], width=w * 0.88, color=st["color"], label=pv, edgecolor="white", linewidth=0.4)
-            if lo:
-                ok = g[lo].notna()
-                if ok.any():
-                    _err(ax, xs[ok.to_numpy()], g[m][ok], g[lo][ok], g[hi][ok], fmt="none", ecolor=S.INK, lw=0.7)
-            inf = g.get("feasible")
-            if inf is not None:
-                bad = (inf == False).to_numpy()  # noqa: E712
-                if bad.any():
-                    ax.plot(xs[bad], g[m].to_numpy()[bad], "x", color=S.INK, ms=4)
+            feas = g["feasible"].fillna(True).astype(bool).to_numpy() if "feasible" in g else np.ones(len(g), bool)
+            y = g[m].to_numpy(float)
+            lo_v = g[lo].to_numpy(float) if lo else np.full(len(g), np.nan)
+            hi_v = g[hi].to_numpy(float) if hi else np.full(len(g), np.nan)
+            for mask, mfc in ((feas, st["color"]), (~feas, "white")):
+                if mask.any():
+                    _err(ax, xs[mask], y[mask], lo_v[mask], hi_v[mask], fmt=st["marker"], color=st["color"], mfc=mfc,
+                         mec=st["color"], ms=4.5, lw=0.8, label=pv if mfc != "white" or not feas.any() else None)
         ax.set_ylabel(ylab, fontsize=7)
+        for xb in x0[:-1] + 0.5:
+            ax.axvline(xb, color="#EEEEEE", lw=0.6, zorder=0)
+        ax.grid(axis="x", visible=False)
         if m == "Q":
-            lo_q = np.nanmin(t["Q"]) if len(t) else 0.9
-            ax.set_ylim(max(0.0, lo_q - 0.01), 1.0005)
             ax.axhline(ctx.q_min, color=S.NEUTRAL, lw=0.8, ls=":")
+            qv = t["Q"].dropna()
+            if len(qv):
+                ax.set_ylim(min(qv.min(), ctx.q_min) - 0.004, min(1.0005, qv.max() + 0.003))
         if m == "ttft_p99":
             ax.set_yscale("log")
+            S.plain_log(ax)
     axs[-1].set_xticks(x0)
-    axs[-1].set_xticklabels(order, fontsize=6.3)
-    axs[0].set_title("(a) cost, (b) Q and (c) tail latency per policy (best feasible candidate per policy and regime)", loc="left")
+    axs[-1].set_xticklabels([textwrap.fill(o.replace("\n", ", ").replace("_", " "), 16) for o in order], fontsize=5.6)
+    axs[-1].set_xlim(-0.5, len(order) - 0.5)
+    axs[0].set_title("(a) cost, (b) Q and (c) tail latency per policy (best feasible candidate per policy and regime; 95% CI)", loc="left")
     h, l = S.unique_legend(axs[:1])
-    S.legend_below(fig, h + [Line2D([], [], marker="x", ls="", color=S.INK)], l + [f"no candidate with Q ≥ {ctx.q_min:g}"], ncol=5)
-    fig.subplots_adjust(bottom=0.12)
+    S.legend_below(fig, h + [Line2D([], [], marker="o", ls="", color=S.INK, mfc="white")], l + [f"hollow: no candidate with Q ≥ {ctx.q_min:g}"], ncol=5)
+    fig.subplots_adjust(bottom=0.14)
     n_reg = len(order)
     cover = t.groupby("regime")["policy_variant"].nunique()
     st = "ok" if n_reg >= 2 and (cover >= 2).all() else "partial"

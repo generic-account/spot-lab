@@ -68,6 +68,17 @@ def cand_cell_table(ctx: Context, rows: pd.DataFrame, estimator: str) -> pd.Data
                "tpot_p99": _lat(g, "tpot", 0.99), "max_gap_p99": _lat(g, "max_gap", 0.99),
                "cost_per_rep": float(g["cost"].mean())}
         rec["usable"] = bool(losses >= E.LH_MIN_LOSSES and math.isfinite(cycles) and cycles >= E.LH_MIN_CYCLES)
+        for o in ctx.ttft_overheads:
+            c = f"n_slo__{slo}@ttft+{o:g}s"
+            if o == 0 or c not in g or g[c].isna().any():
+                continue
+            no = float(g[c].sum())
+            rec[f"J@ttft+{o:g}s"] = float(g["cost"].sum()) / no if no > 0 else math.nan
+            rec[f"Q@ttft+{o:g}s"] = no / float(g["n_counted"].sum()) if g["n_counted"].sum() > 0 else math.nan
+        if "ttft_overhead_method" in g:
+            from ..sensitivity import method_label
+
+            rec["ttft_overhead_method"] = method_label(g["ttft_overhead_method"])
         for a in ATTRS:
             rec[a] = _first(g, a)
         out.append(rec)
@@ -125,6 +136,28 @@ def first_order(ctx: Context) -> Tuple[pd.DataFrame, str]:
         fo = fo.rename(columns={"meta_candidate_key": "cand"})
         return fo, f"first-order ({split} split)"
     return _cached(ctx, "fo", f)
+
+
+def slice_labels(ctx: Context, slices) -> dict:
+    """Readable slice names: planner axes whose values differ between the slices (k=v), else the
+    network variant (runs without planner meta), else a short hash."""
+    df = ctx.df[ctx.df["slice"].isin(slices)]
+    axes = [c for c in df.columns if c.startswith("axis_") and not c.startswith("axis_environment.h_")]
+    out = {}
+    if axes and df.get("meta_cell", pd.Series(dtype=object)).notna().any():
+        first = df.groupby("slice")[axes].first()
+        diff = [a for a in axes if first[a].map(str).nunique() > 1]
+        for s in slices:
+            out[s] = ", ".join(f"{a[5:].split('.')[-1]}={first.loc[s, a]}" for a in diff) if s in first.index and diff else "all runs"
+    for s in slices:
+        if s in out:
+            continue
+        g = df[df["slice"] == s]
+        nv = sorted(set(g["net_variant"].dropna())) if "net_variant" in g else []
+        out[s] = (nv[0] if len(nv) == 1 else str(s)[:14]) if len(slices) > 1 else "all runs"
+    if len(set(out.values())) < len(out):
+        out = {s: f"{v} [{str(s)[-6:]}]" for s, v in out.items()}
+    return out
 
 
 def best_per(t: pd.DataFrame, keys: List[str], q_min: float) -> pd.DataFrame:
@@ -379,6 +412,17 @@ def validation(data_root: Optional[Path]) -> pd.DataFrame:
     return pd.DataFrame(out)
 
 
+def metric_group(m: str) -> str:
+    m = str(m).lower()
+    if "ttft" in m:
+        return "TTFT"
+    if "tpot" in m or "itl" in m:
+        return "TPOT/ITL"
+    if "tok_s" in m or "throughput" in m:
+        return "throughput"
+    return "other"
+
+
 def benchmarks(data_root: Optional[Path]) -> Tuple[pd.DataFrame, str]:
     """Independent benchmark points from ``data/validation/benchmarks/*.json`` (another
     agent's output; schema-tolerant). Any dict holding a measured value and a simulated /
@@ -419,13 +463,39 @@ def benchmarks(data_root: Optional[Path]) -> Tuple[pd.DataFrame, str]:
 
     for f in files:
         try:
-            walk(json.loads(f.read_text()), [], f.stem)
+            d = json.loads(f.read_text())
         except (OSError, ValueError):
             continue
+        pts = d.get("points") if isinstance(d, dict) else None
+        if isinstance(pts, list) and pts and isinstance(pts[0], dict) and "published" in pts[0]:
+            # benchmark-validation schema (tools/validation/bench): published vs SpotLab and AISim
+            for p in pts:
+                pub = num(p.get("published"))
+                if pub is None:
+                    continue
+                cls = p.get("class") or []
+                cls = "+".join(cls) if isinstance(cls, list) else str(cls)
+                for engine, key in (("SpotLab", "simulated_spotlab"), ("AISim", "simulated_aisim")):
+                    sim = num(p.get(key))
+                    if sim is None:
+                        continue
+                    out.append({"source": f.stem, "name": p.get("id", ""), "scenario": p.get("scenario"), "tuple": p.get("tuple"),
+                                "metric": p.get("metric", ""), "unit": p.get("unit", ""), "engine": engine,
+                                "class": cls or "none", "uncertain": bool(p.get("uncertain")), "measured": pub,
+                                "simulated": sim})
+            continue
+        walk(d, [], f.stem)
     t = pd.DataFrame(out)
     if len(t):
+        if "engine" not in t:
+            t["engine"] = "SpotLab"
+        t["engine"] = t["engine"].fillna("SpotLab")
+        t["class"] = t.get("class", pd.Series("none", index=t.index)).fillna("none")
         t["rel_err_pct"] = 100 * (t["simulated"] - t["measured"]) / t["measured"].replace(0, np.nan)
-    return t, (f"{len(t)} points from {len(files)} files" if len(t) else f"{len(files)} files, no measured/simulated pairs found")
+        t["metric_group"] = t["metric"].map(metric_group)
+    if not len(t):
+        return t, f"{len(files)} files, no measured/simulated pairs found"
+    return t, f"{t['name'].nunique()} published metric points ({len(t)} engine predictions) from {len(files)} files"
 
 
 def overlap_gap(ctx: Context) -> pd.DataFrame:

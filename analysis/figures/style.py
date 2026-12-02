@@ -105,14 +105,26 @@ def insufficient(ax, message: str, title: str = None) -> None:
         ax.set_title(title, loc="left")
     ax.text(0.5, 0.56, "insufficient data", ha="center", va="center", fontsize=9, color=INK_2,
             fontweight="bold", transform=ax.transAxes)
-    ax.text(0.5, 0.40, _wrap(message, 48), ha="center", va="top", fontsize=6.5, color=INK_2,
+    ax.text(0.5, 0.42, _wrap(message, 40), ha="center", va="top", fontsize=5.8, color=INK_2,
             transform=ax.transAxes)
 
 
 def _wrap(s: str, n: int) -> str:
     import textwrap
 
-    return "\n".join(textwrap.wrap(s, n)[:7])
+    lines = textwrap.wrap(s, n)
+    return "\n".join(lines[:6] + (["…"] if len(lines) > 6 else []))
+
+
+def plain_log(ax, axis: str = "y") -> None:
+    """Log axis with plain-number tick labels (also on minor ticks when the range is < 1 decade)."""
+    from matplotlib.ticker import FuncFormatter, NullFormatter
+
+    a = ax.yaxis if axis == "y" else ax.xaxis
+    lo, hi = ax.get_ylim() if axis == "y" else ax.get_xlim()
+    fmt = FuncFormatter(lambda v, _: f"{v:g}")
+    a.set_major_formatter(fmt)
+    a.set_minor_formatter(fmt if lo > 0 and hi / lo < 10 else NullFormatter())
 
 
 def panel_label(ax, letter: str, title: str) -> None:

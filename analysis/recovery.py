@@ -74,10 +74,14 @@ def clusters_from_instances(instances: List[dict]) -> List[dict]:
         groups.setdefault(round(float(v["ended_s"]), 6), []).append(v)
     out = []
     for t, vs in sorted(groups.items()):
-        rec, n2r, lost, cens = [], [], 0.0, False
+        rec, n2r, lost, cens, victims = [], [], 0.0, False, []
         sv = [v for v in vs if _serving_at_kill(v)]
         for v in sv:
             r = returns(v["id"])
+            n = float(v["noticed_s"]) if v.get("noticed_s") is not None else math.nan
+            victims.append({"id": v["id"], "kill_to_ready_s": r - t if math.isfinite(r) else math.nan,
+                            "notice_to_ready_s": r - n if math.isfinite(r) else math.nan,
+                            "via": "promotion" if promo_of.get(v["id"], math.inf) <= r else "replacement"})
             if not math.isfinite(r):
                 cens = True
                 continue
@@ -94,12 +98,32 @@ def clusters_from_instances(instances: List[dict]) -> List[dict]:
             "k": len(vs),
             "k_serving": len(sv),
             "recovery_s": recovery,
+            "kill_to_ready_s": recovery,
             "notice_to_ready_s": max(n2r) if n2r and not cens else math.nan,
             "lost_capacity_s": lost if not cens else math.nan,
             "censored": cens,
             "pools": sorted({v.get("pool", "") for v in vs}),
+            "victims": victims,
         })
     return out
+
+
+def victim_summary(clusters: List[dict]) -> dict:
+    """Per-run medians / p90 over serving victims of kill→ready and notice→ready (censored
+    victims excluded and counted)."""
+    k2r = [v["kill_to_ready_s"] for c in clusters for v in c.get("victims", []) if math.isfinite(v["kill_to_ready_s"])]
+    n2r = [v["notice_to_ready_s"] for c in clusters for v in c.get("victims", []) if math.isfinite(v["notice_to_ready_s"])]
+    cens = sum(1 for c in clusters for v in c.get("victims", []) if not math.isfinite(v["kill_to_ready_s"]))
+
+    def q(x, p):
+        if not x:
+            return math.nan
+        x = sorted(x)
+        return x[min(len(x) - 1, int(math.ceil(p * len(x))) - 1)] if p > 0 else x[0]
+
+    return {"kill_to_ready_median_s": q(k2r, 0.5), "kill_to_ready_p90_s": q(k2r, 0.9),
+            "notice_to_ready_median_s": q(n2r, 0.5), "notice_to_ready_p90_s": q(n2r, 0.9),
+            "n_victims_recovered": len(k2r), "n_victims_censored": cens}
 
 
 def clusters_for_run(run_dir: Path) -> Optional[List[dict]]:

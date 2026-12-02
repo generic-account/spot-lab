@@ -20,7 +20,7 @@ from typing import Iterable, List, Optional
 
 import pandas as pd
 
-from .recovery import clusters_for_run
+from .recovery import clusters_for_run, victim_summary
 
 HIST_KEYS = ("ttft", "tpot", "max_gap", "e2e")
 BILL_KEYS = ("serving", "idle", "standby", "startup", "noticed", "refunded", "total")
@@ -196,6 +196,7 @@ def row_for_run(run_dir: Path, entry: Optional[dict] = None) -> dict:
             mode=m.get("mode"),
             rep=m.get("rep"),
             split=m.get("split"),
+            timing_model=(m.get("commits") or {}).get("timing_model") or m.get("timing_model"),
         )
         if row["status"] is None:
             row["status"] = m.get("status")
@@ -220,6 +221,8 @@ def row_for_run(run_dir: Path, entry: Optional[dict] = None) -> dict:
         row.update(config_columns(cfg))
     rc = clusters_for_run(run_dir)
     row["recovery"] = json.dumps(rc, separators=(",", ":")) if rc is not None else None
+    if rc is not None:
+        row.update(victim_summary(rc))
     s = _read_json(run_dir / "summary.json")
     if s:
         row.update(summary_columns(s))
@@ -247,6 +250,22 @@ def read_index(runs_dir: Path) -> List[dict]:
     return [latest[k] for k in sorted(latest)]
 
 
+class MixedTimingModelError(ValueError):
+    pass
+
+
+def check_timing_model(df: pd.DataFrame) -> None:
+    """Every run of one experiment must use the same timing model (``manifest.commits.timing_model``):
+    mixing e.g. AISim-priced and analytic runs would make cost/latency comparisons meaningless."""
+    if not len(df) or "timing_model" not in df.columns:
+        return
+    exp = df["experiment"] if "experiment" in df.columns else pd.Series("", index=df.index)
+    for e, g in df.groupby(exp.fillna(""), sort=True):
+        tm = sorted(set(g["timing_model"].dropna().astype(str)))
+        if len(tm) > 1:
+            raise MixedTimingModelError(f"experiment {e!r}: runs use several timing models {tm}")
+
+
 def build(runs_dir: Path) -> pd.DataFrame:
     runs_dir = Path(runs_dir)
     rows = []
@@ -261,6 +280,7 @@ def build(runs_dir: Path) -> pd.DataFrame:
         if mf.parent.resolve() not in seen:
             rows.append(row_for_run(mf.parent))
     df = pd.DataFrame(rows)
+    check_timing_model(df)
     if len(df):
         df = df.sort_values(["planner_key", "run_id"], na_position="last", kind="stable").reset_index(drop=True)
     return df

@@ -36,6 +36,7 @@ import pandas as pd
 
 from .. import estimators as E
 from .. import ledger as L
+from .. import sensitivity as S_
 
 POLICY_SHORT = {"drain": "Drain", "replay": "Replay", "overprovision_fallback": "OPF", "migrate": "Migrate"}
 HAZARD_AXES = ("axis_environment.h_per_instance_day",)
@@ -83,6 +84,7 @@ def load(paths: Sequence[Path]) -> tuple:
         df["source"] = str(p)
         frames.append(df)
     df = pd.concat(frames, ignore_index=True, sort=False) if frames else pd.DataFrame()
+    L.check_timing_model(df)
     return df, sources, plan
 
 
@@ -92,7 +94,7 @@ def ledger_hash(df: pd.DataFrame) -> str:
         return hashlib.sha256(b"").hexdigest()
     cols = sorted(c for c in df.columns if c not in ("source", "wall_s", "sec_per_sim_hour", "sec_per_horizon_hour",
                                                      "peak_rss_kib", "run_dir"))
-    t = df[cols].astype(str)
+    t = df[cols].map(str)
     rows = sorted("\x1f".join(r) for r in t.itertuples(index=False, name=None))
     h = hashlib.sha256("\x1e".join(cols).encode())
     for r in rows:
@@ -149,15 +151,15 @@ def enrich(df: pd.DataFrame) -> pd.DataFrame:
     cid = _col(df, "candidate_id", None)
     df["cand"] = [str(a) if a is not None and str(a) not in ("nan", "None", "") else str(b) for a, b in zip(cand, cid)]
     meta_cell = _col(df, "meta_cell", None)
-    env_cell = "env:" + _col(df, "env_key", "").astype(str)
-    df["cell"] = meta_cell.where(meta_cell.notna() & (meta_cell.astype(str) != ""), env_cell).astype(str)
+    env_cell = "env:" + _col(df, "env_key", "").map(str)
+    df["cell"] = meta_cell.where(meta_cell.notna() & (meta_cell.map(str) != ""), env_cell).map(str)
     axes = [c for c in df.columns if c.startswith("axis_") and c not in HAZARD_AXES and c not in BURST_AXES
             and not c.startswith("axis_environment.")]
     if axes and meta_cell.notna().any():
-        sl = df[axes].astype(str).agg("|".join, axis=1)
-        df["slice"] = sl.where(meta_cell.notna(), "slice:" + _col(df, "slice_key", "").astype(str))
+        sl = df[axes].map(str).agg("|".join, axis=1)
+        df["slice"] = sl.where(meta_cell.notna(), "slice:" + _col(df, "slice_key", "").map(str))
     else:
-        df["slice"] = "slice:" + _col(df, "slice_key", "").astype(str)
+        df["slice"] = "slice:" + _col(df, "slice_key", "").map(str)
     h = pd.Series(np.nan, index=df.index)
     for a in HAZARD_AXES:
         if a in df:
@@ -167,8 +169,8 @@ def enrich(df: pd.DataFrame) -> pd.DataFrame:
     for a in BURST_AXES:
         if a in df:
             df["burstiness"] = df["burstiness"].fillna(_num(df[a]))
-    mode = _col(df, "mode", "").astype(str)
-    proc = _col(df, "process_name", "").astype(str)
+    mode = _col(df, "mode", "").map(str)
+    proc = _col(df, "process_name", "").map(str)
     eff = mode.copy()
     eff[(mode == "long_horizon") & (proc == "none")] = "failure_free"
     eff[(mode == "long_horizon") & (proc == "trace")] = "trace"
@@ -188,8 +190,8 @@ def enrich(df: pd.DataFrame) -> pd.DataFrame:
             sb = sb + _num(df[f"{role}_standby"]).fillna(0.0)
     df["spot_frac"] = (num / den.replace(0, np.nan)).round(3)
     df["standby_n"] = sb.astype(int)
-    pol = _col(df, "policy", "").astype(str).map(lambda p: POLICY_SHORT.get(p, p))
-    ra = _col(df, "replace_at", "").fillna("").astype(str)
+    pol = _col(df, "policy", "").map(str).map(lambda p: POLICY_SHORT.get(p, p))
+    ra = _col(df, "replace_at", "").fillna("").map(str)
     df["policy_variant"] = pol + ra.map(lambda r: f" @{r}" if r else "")
     df["family"] = [
         f"{pv}, spot {s:.0%}, standby {int(b)}" if math.isfinite(s) else f"{pv}, standby {int(b)}"
@@ -204,7 +206,7 @@ def enrich(df: pd.DataFrame) -> pd.DataFrame:
         + (", standby weights not resident" if str(r) == "False" else "")
         for w, l, r in zip(ws, ld, swr)
     ]
-    rd = _col(df, "run_dir", "").astype(str)
+    rd = _col(df, "run_dir", "").map(str)
     df["label"] = [Path(x).name if x else c[:8] for x, c in zip(rd, df["cand"])]
     return df
 
@@ -217,7 +219,7 @@ def apply_filters(df: pd.DataFrame, filters: Sequence[str]) -> pd.DataFrame:
                 col, val = f.split(op, 1)
                 if col not in df.columns:
                     raise KeyError(f"filter {f!r}: no column {col!r}")
-                s = df[col].astype(str)
+                s = df[col].map(str)
                 m = s.ne(val) if op == "!=" else (s.str.contains(val, regex=False) if op == "~" else s.eq(val))
                 df = df[m]
                 break
@@ -246,6 +248,7 @@ class Context:
     resamples: int = 2000
     pareto_hazards: Optional[List[float]] = None
     refstats: Optional[Path] = None
+    ttft_overheads: List[float] = field(default_factory=lambda: [0.0, 0.3])
     analytic_rk: bool = False
     git: dict = field(default_factory=dict)
     ledger_sha256: str = ""
@@ -254,7 +257,7 @@ class Context:
 
     @property
     def ok(self) -> pd.DataFrame:
-        return self.df[self.df["status"].astype(str).eq("ok")] if len(self.df) else self.df
+        return self.df[self.df["status"].map(str).eq("ok")] if len(self.df) else self.df
 
     def rows(self, eff_mode, prefer_split: Optional[str] = "heldout") -> tuple:
         """(ok rows of ``eff_mode`` (str or tuple), split label). Uses ``prefer_split`` when such
@@ -283,6 +286,7 @@ class Context:
             "slo": self.slo,
             "q_min": self.q_min,
             "resamples": self.resamples,
+            "ttft_overheads_s": list(self.ttft_overheads),
             "n_rows": int(len(self.df)),
             "n_ok": int(len(self.ok)),
             "generated_by": "python -m analysis figures",
@@ -295,17 +299,20 @@ class Context:
 
 def build_context(paths: Sequence[Path], *, slo: Optional[str] = None, q_min: float = 0.99, filters=(),
                   resamples: int = 2000, plan_dir: Optional[Path] = None, data_root: Optional[Path] = None,
-                  pareto_hazards=None, refstats=None, analytic_rk: bool = False, ledger_out: Optional[Path] = None) -> Context:
+                  pareto_hazards=None, refstats=None, analytic_rk: bool = False, ledger_out: Optional[Path] = None,
+                  ttft_overheads=(0.0, 0.3)) -> Context:
     raw, sources, plan = load(paths)
     ledger_path = None
     if ledger_out is not None and len(raw):
         L.write(raw, ledger_out)
         ledger_path = str(ledger_out)
-    df = apply_filters(enrich(raw), filters)
+    overheads = sorted({0.0, *map(float, ttft_overheads or ())})
+    frame = S_.add_columns(raw, overheads) if any(o > 0 for o in overheads) else raw
+    df = apply_filters(enrich(frame), filters)
     ctx = Context(df=df, slo=slo or default_slo(df), q_min=q_min, sources=sources, plan_dir=plan_dir or plan,
                   data_root=data_root or find_data_root(paths), filters=list(filters), resamples=resamples,
                   pareto_hazards=list(pareto_hazards) if pareto_hazards else None, refstats=refstats,
-                  analytic_rk=analytic_rk)
+                  analytic_rk=analytic_rk, ttft_overheads=overheads)
     ctx.git = git_info(Path(__file__).resolve().parent)
     ctx.ledger_sha256 = ledger_hash(raw)
     ctx.ledger_path = ledger_path
