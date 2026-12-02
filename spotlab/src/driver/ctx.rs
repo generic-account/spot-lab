@@ -208,13 +208,18 @@ impl Ctx for DriverCtx<'_> {
             }
         };
         let (s, d) = (map(src)?, map(dst)?);
-        self.d
-            .engine
-            .memory()
-            .lock()
-            .unwrap()
-            .estimate_flow(&s, &d, bytes, self.d.p.rec_flow_cap)
-            .ok()
+        let g = self.d.engine.memory();
+        let g = g.lock().unwrap();
+        if let (Endpoint::Worker(a), Endpoint::Worker(b)) = (src, dst) {
+            // A worker-to-worker copy is a decode migration: estimate it on the path
+            // `submit_migration` takes (node NICs, or the hand-off route with its core edge),
+            // with the source's notice deadline (review M1).
+            let (a, b) = (a.0 as usize, b.0 as usize);
+            return g
+                .estimate_migration(a, b, bytes, self.d.p.rec_flow_cap, g.worker_deadline(a))
+                .ok();
+        }
+        g.estimate_flow(&s, &d, bytes, self.d.p.rec_flow_cap).ok()
     }
 
     fn drain(&mut self, inst: InstanceId) {

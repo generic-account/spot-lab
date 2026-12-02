@@ -122,11 +122,12 @@ pub fn build_driver(
     }
     let wsrc = cfg.network.weight_source();
     let aggregate = gbps_to_bytes(wsrc.aggregate_gbps.gbps()) * eff;
-    let mut handoff = handoff_net(&cfg.network.handoff_protocol, &plans, eff)?;
+    let migrates = crate::policy::migrates(cfg.policy_name()?);
+    let mut handoff = handoff_net(&cfg.network.handoff_protocol, &plans, eff, migrates)?;
     warnings.extend(handoff.warnings.iter().cloned());
-    // SPOTLAB: patch 7. Flow sharing; `handoff_flow_cap = "protocol"` keeps the per-flow cap
-    // patch 15 resolved for the hand-off protocol (hand-offs over the NICs, rec flows,
-    // flow_estimate_s), `"none"` (default) unsets it.
+    // SPOTLAB: patch 7. Flow sharing; `handoff_flow_cap = "protocol"` (default) keeps the
+    // per-flow cap patch 15 resolved for the hand-off (or migration) protocol (hand-offs over
+    // the NICs, migration rec flows, flow_estimate_s); `"none"` unsets it.
     let sharing = cfg.network.sharing_policy()?;
     let flow_cap = if cfg.network.protocol_flow_cap()? {
         handoff.cap

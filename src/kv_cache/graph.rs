@@ -90,6 +90,9 @@ pub struct NodeNic {
     /// SPOTLAB: patch 15. Per-flow cap of a hand-off leaving this node
     /// over the NICs, bytes/s.
     pub handoff_flow_cap: Option<f64>,
+    /// SPOTLAB: patch 8. Protocol of decode migrations leaving this node
+    /// over the NICs; `None`: `handoff_protocol` (else the template route).
+    pub migration_protocol: Option<String>,
 }
 
 /// SPOTLAB: patch 4. An external endpoint's edges.
@@ -249,6 +252,8 @@ pub struct MemoryGraph {
     /// (`DisaggTopology.kv_link_bw`).
     core_edge: Option<EdgeId>,
     handoff_paths: HashMap<(WorkerId, WorkerId), Path>,
+    /// SPOTLAB: patch 8. Decode-migration routes (see [`Self::migration_path`]).
+    migration_paths: HashMap<(WorkerId, WorkerId), Path>,
     /// Instantiated `(link name, from vertex)` pairs, to create node-level
     /// links once.
     made_links: HashSet<(String, VertexId)>,
@@ -333,6 +338,7 @@ impl MemoryGraph {
             node_of: Vec::new(),
             core_edge: None,
             handoff_paths: HashMap::new(),
+            migration_paths: HashMap::new(),
             made_links: HashSet::new(),
             write_of: Vec::new(),
             evict_backed_first: Vec::new(),
@@ -1886,15 +1892,66 @@ impl MemoryGraph {
         if let Some(p) = self.handoff_paths.get(&(from, to)) {
             return Ok(p.clone());
         }
-        let (a, b) = (self.gpu_vertex[from], self.gpu_vertex[to]);
-        let network = self.vertex_index.get(&VertexKey::Network).copied();
         // SPOTLAB: patch 4. Opt-in: between nodes whose NICs name a
         // hand-off protocol, the KV crosses both NICs (and the core).
+        let via = self.nic_protocol_between(from, to, |n| n.handoff_protocol.clone());
+        let path = self.route_between(from, to, via)?;
+        self.handoff_paths.insert((from, to), path.clone());
+        Ok(path)
+    }
+
+    /// SPOTLAB: patch 8. The protocol `pick` names on `from`'s NIC when
+    /// `from` and `to` sit on different nodes that both have a shared NIC.
+    fn nic_protocol_between(
+        &self,
+        from: WorkerId,
+        to: WorkerId,
+        pick: impl Fn(&NodeNic) -> Option<String>,
+    ) -> Option<String> {
         let (nf, nt) = (self.node_of[from], self.node_of[to]);
-        let via_nics = match (self.nics.get(&nf), self.nics.get(&nt)) {
-            (Some(x), Some(_)) if nf != nt => x.handoff_protocol.clone(),
+        match (self.nics.get(&nf), self.nics.get(&nt)) {
+            (Some(x), Some(_)) if nf != nt => pick(x),
             _ => None,
-        };
+        }
+    }
+
+    /// SPOTLAB: patch 8. Protocol of a decode migration from `from` to
+    /// `to` over the NICs: the source NIC's `migration_protocol`, else its
+    /// `handoff_protocol`; `None`: the hand-off template route.
+    pub fn migration_protocol(&self, from: WorkerId, to: WorkerId) -> Option<String> {
+        self.nic_protocol_between(from, to, |n| {
+            n.migration_protocol.clone().or_else(|| n.handoff_protocol.clone())
+        })
+    }
+
+    /// SPOTLAB: patch 8. The path a decode migration from `from` to `to`
+    /// takes: through both NICs on [`Self::migration_protocol`] (so it
+    /// contends with every other flow on them), else the hand-off route.
+    pub fn migration_path(&mut self, from: WorkerId, to: WorkerId) -> Result<Path, String> {
+        if let Some(p) = self.migration_paths.get(&(from, to)) {
+            return Ok(p.clone());
+        }
+        let path = self.migration_route(from, to)?;
+        self.migration_paths.insert((from, to), path.clone());
+        Ok(path)
+    }
+
+    /// [`Self::migration_path`] without caching.
+    fn migration_route(&self, from: WorkerId, to: WorkerId) -> Result<Path, String> {
+        if let Some(p) = self.migration_paths.get(&(from, to)) {
+            return Ok(p.clone());
+        }
+        let via = self.migration_protocol(from, to);
+        self.route_between(from, to, via)
+    }
+
+    /// GPU-to-GPU route of a hand-off or migration: across both NICs on
+    /// `via` when set, else the shortest template route through the core.
+    fn route_between(&self, from: WorkerId, to: WorkerId, via: Option<String>) -> Result<Path, String> {
+        let (a, b) = (self.gpu_vertex[from], self.gpu_vertex[to]);
+        let network = self.vertex_index.get(&VertexKey::Network).copied();
+        let (nf, nt) = (self.node_of[from], self.node_of[to]);
+        let via_nics = via;
         let path = if from == to {
             Path::default()
         } else if let Some(proto) = via_nics {
@@ -1927,7 +1984,6 @@ impl MemoryGraph {
                 },
             }
         };
-        self.handoff_paths.insert((from, to), path.clone());
         Ok(path)
     }
 
@@ -1968,6 +2024,7 @@ impl MemoryGraph {
                 default_protocol: t.default_protocol.clone(),
                 handoff_protocol: t.handoff_protocol.clone(),
                 handoff_flow_cap: t.handoff_flow_cap,
+                migration_protocol: t.migration_protocol.clone(),
             },
         );
     }
@@ -2297,7 +2354,7 @@ impl MemoryGraph {
         cap_bytes_per_s: Option<f64>,
         now: f64,
     ) -> Result<(), String> {
-        let path = self.handoff_path(from, to)?;
+        let path = self.migration_path(from, to)?;
         self.flows.try_submit_capped(
             id.to_string(),
             Owner::Migration,
@@ -2311,6 +2368,32 @@ impl MemoryGraph {
         let deadline = self.worker_deadlines.get(&from).copied();
         self.flows.tag(id, Some(from), deadline);
         Ok(())
+    }
+
+    /// SPOTLAB: patch 8. Seconds the flow part of a decode migration of
+    /// `bytes` from `from` to `to` would take now, on the path
+    /// [`Self::submit_migration`] uses, as a `rec` flow with `cap` and
+    /// `deadline` under the active sharing mode (in-flight flows held
+    /// fixed). Excludes the migration's `setup_s`; exact on an idle path.
+    pub fn estimate_migration(
+        &self,
+        from: WorkerId,
+        to: WorkerId,
+        bytes: u64,
+        cap_bytes_per_s: Option<f64>,
+        deadline: Option<f64>,
+    ) -> Result<f64, String> {
+        self.check_gpu(from)?;
+        self.check_gpu(to)?;
+        let path = self.migration_route(from, to)?;
+        Ok(self.flows.estimate_new_alloc(
+            &path.edges,
+            bytes as f64,
+            path.latency,
+            cap_bytes_per_s,
+            FlowClass::Rec,
+            deadline,
+        ))
     }
 
     /// SPOTLAB: patch 8. Abandon decode migration flow `id` (no-op when it

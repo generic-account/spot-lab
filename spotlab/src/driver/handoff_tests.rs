@@ -2,6 +2,7 @@
 //! in process from `run.v2` configs on a small-NIC test instance type (IL roofline timing).
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use inference_lab::kv_cache::Endpoint as IlEndpoint;
 
@@ -9,7 +10,7 @@ use super::build::{build_driver, RolePricers};
 use super::buffer::Status;
 use super::config::RunConfig;
 use super::instances::EndKind;
-use spotlab_core::Role;
+use spotlab_core::{Endpoint, InstanceId, Role};
 use super::{Driver, FlowRec, HandoffRec, WEIGHT_SOURCE};
 
 fn repo() -> PathBuf {
@@ -58,6 +59,17 @@ nic_protocol_cap_gbps = {{ ip = {nic_gbps:?}, rdma = {nic_gbps:?} }}
 single_flow_gbps = {{ ip = 5, rdma = 400 }}
 on_demand_per_hour = 50.0
 weight_source_gbps = 1000
+[[instance_type]]
+name = "t.ip"
+gpu = "h100_sxm"
+gpus = 8
+hbm_gib_per_gpu = 80
+intra_node = "nvlink"
+nic_total_gbps = 100.0
+nic_protocol_cap_gbps = {{ ip = 100.0 }}
+single_flow_gbps = {{ ip = 5 }}
+on_demand_per_hour = 50.0
+weight_source_gbps = 1000
 "#
         ),
     )
@@ -67,13 +79,18 @@ weight_source_gbps = 1000
 
 /// `n` requests of `input` tokens (unique blocks: no prefix reuse) every `dt` s.
 fn workload(dir: &Path, n: u64, input: u32, dt: f64) -> PathBuf {
+    workload_out(dir, n, input, 32, dt)
+}
+
+/// [`workload`] with `output` tokens per request.
+fn workload_out(dir: &Path, n: u64, input: u32, output: u32, dt: f64) -> PathBuf {
     let mut lines = String::new();
     for k in 0..n {
         let blocks: Vec<String> = (0..input.div_ceil(512) as u64)
             .map(|j| (1 + 1000 * k + j).to_string())
             .collect();
         lines += &format!(
-            "{{\"id\":\"{k:08}\",\"arrival_s\":{},\"input_tokens\":{input},\"output_tokens\":32,\"blocks\":[{}]}}\n",
+            "{{\"id\":\"{k:08}\",\"arrival_s\":{},\"input_tokens\":{input},\"output_tokens\":{output},\"blocks\":[{}]}}\n",
             k as f64 * dt,
             blocks.join(",")
         );
@@ -337,4 +354,258 @@ fn noticed_prefill_handoffs_race_the_kill() {
         let n = h.iter().filter(|x| x.request == r.id.0 && x.outcome == Some("delivered")).count();
         assert_eq!(n, 1, "{}", r.id);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Decode migrations of aggregated candidates over the instance NICs (review H2, M1)
+
+/// An aggregated `migrate_all` candidate of two TP-8 instances (one replica each; one spot, one
+/// on-demand) of `ty`, `n` long requests released at once (round robin: half on the spot
+/// instance), the spot pool noticed at t = 2 s with a 20 s lead.
+fn agg_config(dir: &Path, ty: &str, protocol: &str, n: u64) -> RunConfig {
+    let prov = provider(dir, 10.0);
+    let w = workload_out(dir, n, 4000, 4000, 0.01);
+    let text = format!(
+        r#"
+schema = "run.v2"
+experiment = "migration-net-test"
+mode = "long_horizon"
+seed_base = 7
+provider = "{prov}"
+zone = "z1"
+[engine]
+model = "{model}"
+hardware = "auto"
+kv_blocks = 4000
+[engine.scheduler]
+max_num_batched_tokens = 16384
+max_num_seqs = 64
+enable_chunked_prefill = true
+block_size = 64
+policy = "fcfs"
+[workload]
+file = "{w}"
+composition = {{ op = "replay" }}
+[windows]
+t_end_s = 30
+[[slo]]
+name = "loose"
+ttft = {{ a_s = 100.0 }}
+[candidate]
+policy = "migrate_all"
+[candidate.aggregated]
+instance_type = "{ty}"
+tp = 8
+replicas = 2
+spot_fraction = 0.5
+[lifecycle]
+boot_s = 5
+init_s = 5
+promotion_latency_s = 1
+[network]
+handoff_protocol = "{protocol}"
+[runs]
+artifacts = {{ requests = "full", flows = "full" }}
+[environment]
+victim = "fraction"
+availability = "always"
+notice = {{ lead_s = 20 }}
+process = {{ name = "scripted", events = [ {{ event_id = 1, t_s = 2.0, pool = "{ty}|z1|spot", severity = {{ kind = "fraction", value = 1.0 }} }} ] }}
+"#,
+        prov = prov.display(),
+        model = repo().join("catalog/models/llama-3.1-8b-instruct.toml").display(),
+        w = w.display(),
+    );
+    RunConfig::from_toml_str(&text).unwrap()
+}
+
+fn agg_build(dir: &Path, ty: &str, protocol: &str, n: u64) -> (Driver, serde_json::Value) {
+    let cfg = agg_config(dir, ty, protocol, n);
+    let (d, info) = build_driver(&cfg, dir, &RolePricers::new()).unwrap();
+    (d, info.handoff)
+}
+
+/// Pauses of the migrated requests.
+fn pauses(d: &Driver) -> Vec<f64> {
+    d.requests().iter().flat_map(|r| r.migration_pause_s.iter().copied()).collect()
+}
+
+/// H2: an aggregated `migrate_all` run resolves a migration protocol (auto → rdma) and its
+/// `rec` flows cross the node NICs (NIC-seconds > 0); with `"off"` they keep the template route.
+#[test]
+fn aggregated_migrations_cross_the_nics() {
+    let dir = tmp("agg-mig");
+    let (d, info) = agg_build(&dir, "t.pd", "auto", 8);
+    assert!(info["resolved"].is_null(), "no hand-offs: {info}");
+    assert_eq!(info["migration"]["resolved"], "rdma", "{info}");
+    let d = d.run().unwrap().driver;
+    all_completed_once(&d);
+    assert!(d.mig_stats().succeeded >= 1, "{:?}", d.mig_stats());
+    let a = d.artifacts(false);
+    let rec = &a.summary["flows_by_class"]["rec"];
+    assert!(rec["nic_seconds"].as_f64().unwrap() > 0.0, "{rec}");
+
+    let (d, info) = agg_build(&dir, "t.pd", "off", 8);
+    assert!(info["migration"]["resolved"].is_null(), "{info}");
+    let d = d.run().unwrap().driver;
+    assert!(d.mig_stats().succeeded >= 1);
+    let a = d.artifacts(false);
+    assert_eq!(a.summary["flows_by_class"]["rec"]["nic_seconds"].as_f64().unwrap(), 0.0);
+}
+
+/// H2: migration `rec` flows contend with a weight load on the destination's NIC.
+#[test]
+fn aggregated_migrations_contend_with_a_weight_load() {
+    let dir = tmp("agg-contend");
+    let mean = |load: bool| {
+        let (mut d, _) = agg_build(&dir, "t.pd", "rdma", 8);
+        if load {
+            let od = d
+                .instances()
+                .find(|i| i.phys.market == spotlab_core::Market::OnDemand)
+                .unwrap();
+            let (inst, w) = (od.phys.id, od.il_workers[0]);
+            let fid = "wl:test:0".to_string();
+            let bytes = 200_000_000_000;
+            d.engine
+                .submit_flow(
+                    &fid,
+                    IlEndpoint::External(WEIGHT_SOURCE.into()),
+                    IlEndpoint::Gpu(w as usize),
+                    bytes,
+                    None,
+                )
+                .unwrap();
+            d.flow_index.insert(fid.clone(), d.flows.len());
+            d.flows.push(FlowRec {
+                id: fid,
+                class: "wl",
+                instance: inst,
+                src: "external:test".into(),
+                dst: "instance:test".into(),
+                worker: w,
+                bytes,
+                start: 0.0,
+                end: None,
+                cancelled: false,
+                moved: None,
+                deadline_t: None,
+                stat: None,
+            });
+        }
+        let d = d.run().unwrap().driver;
+        let p = pauses(&d);
+        assert!(!p.is_empty());
+        p.iter().sum::<f64>() / p.len() as f64
+    };
+    let (idle, loaded) = (mean(false), mean(true));
+    assert!(loaded > 1.5 * idle, "idle {idle} s, under weight load {loaded} s");
+}
+
+/// Probe for M1: at the notice, migrates the first decode request of the noticed worker to the
+/// other instance, recording `Ctx::flow_estimate_s` of its bytes then; records the freeze (t,
+/// bytes) and completion t.
+struct EstProbe {
+    log: Arc<Mutex<Vec<(String, f64, u64)>>>,
+}
+
+impl spotlab_core::RecoveryPolicy for EstProbe {
+    fn name(&self) -> &'static str {
+        "est_probe"
+    }
+    fn on_notice(&mut self, ctx: &mut dyn spotlab_core::Ctx, inst: InstanceId, _: f64) {
+        let src = ctx.workers(inst)[0];
+        let dst = ctx
+            .instances()
+            .into_iter()
+            .find(|v| v.id != inst)
+            .map(|v| ctx.workers(v.id)[0])
+            .unwrap();
+        let r = ctx
+            .worker_requests(src)
+            .into_iter()
+            .find(|r| r.phase == spotlab_core::Phase::Decode)
+            .expect("a decoding request");
+        let bytes = ctx.migration_bytes(&r.id).unwrap();
+        let est = ctx
+            .flow_estimate_s(bytes, &Endpoint::Worker(src), &Endpoint::Worker(dst))
+            .unwrap();
+        self.log.lock().unwrap().push(("est".into(), est, bytes));
+        ctx.migrate(&r.id, dst);
+    }
+    fn on_migration(&mut self, _: &mut dyn spotlab_core::Ctx, ev: &spotlab_core::MigrationReport) {
+        let row = match ev.kind {
+            spotlab_core::MigrationKind::Frozen { t, bytes } => ("frozen".into(), t, bytes),
+            spotlab_core::MigrationKind::Completed { t } => ("completed".into(), t, 0),
+            spotlab_core::MigrationKind::Aborted { t, .. } => ("aborted".into(), t, 0),
+        };
+        self.log.lock().unwrap().push(row);
+    }
+    fn on_kill(&mut self, _: &mut dyn spotlab_core::Ctx, _: InstanceId, _: &[spotlab_core::RequestId], _: bool) {}
+    fn on_ready(&mut self, _: &mut dyn spotlab_core::Ctx, _: InstanceId) {}
+}
+
+/// Runs [`EstProbe`] on `ty` and returns (estimate scaled to the frozen bytes + setup, actual
+/// transfer time, frozen bytes).
+fn probe_estimate(ty: &str, protocol: &str) -> (f64, f64, u64) {
+    let dir = tmp(&format!("est-{ty}"));
+    let (mut d, _) = agg_build(&dir, ty, protocol, 8);
+    let log: Arc<Mutex<Vec<(String, f64, u64)>>> = Arc::default();
+    d.policy = Some(Box::new(EstProbe { log: log.clone() }));
+    let _ = d.run().unwrap();
+    let log = log.lock().unwrap().clone();
+    let get = |k: &str| log.iter().find(|r| r.0 == k).cloned().unwrap_or_else(|| panic!("{k}: {log:?}"));
+    let (est, est_bytes) = (get("est").1, get("est").2);
+    let (t0, bytes) = (get("frozen").1, get("frozen").2);
+    let t1 = get("completed").1;
+    let setup = crate::policy::MigrateParams::default().migration_setup_s;
+    // Idle path, no NIC latency: the flow time is linear in bytes.
+    (setup + est * bytes as f64 / est_bytes as f64, t1 - t0, bytes)
+}
+
+/// M1: on an otherwise idle network the migration estimate equals the actual transfer time
+/// within 1% (same path and cap as `submit_migration`).
+#[test]
+fn migration_estimate_matches_the_actual_transfer() {
+    let (est, actual, bytes) = probe_estimate("t.pd", "auto");
+    assert!(bytes > 0);
+    assert!((est - actual).abs() <= 0.01 * actual, "estimate {est} s vs actual {actual} s");
+    // The 10 Gbps NIC binds (RDMA per-flow cap 400 Gbps × 8 streams does not).
+    let nic = 10e9 / 8.0;
+    assert!((actual - 0.005 - bytes as f64 / nic).abs() <= 0.01 * actual, "{actual} vs {bytes} B");
+}
+
+/// H2: an IP-only type (no catalog RDMA sub-cap, like g6e) resolves `ip` under auto, and the
+/// catalog IP single-flow limit × TP streams caps one migration (5 Gbps × 8 = 40 Gbps on a
+/// 100 Gbps NIC).
+#[test]
+fn ip_single_flow_cap_applies_to_migrations() {
+    let dir = tmp("agg-ip");
+    let (_, info) = agg_build(&dir, "t.ip", "auto", 8);
+    assert_eq!(info["migration"]["resolved"], "ip", "{info}");
+    let cap = 5e9 * 8.0 / 8.0;
+    assert_eq!(info["flow_cap_bytes_per_s"].as_f64().unwrap(), cap);
+    let (est, actual, bytes) = probe_estimate("t.ip", "auto");
+    assert!((est - actual).abs() <= 0.01 * actual, "estimate {est} s vs actual {actual} s");
+    assert!((actual - 0.005 - bytes as f64 / cap).abs() <= 0.01 * actual, "{actual} vs {bytes} B");
+}
+
+/// H2 with the real catalog: g6e.12xlarge (no RDMA sub-cap) resolves `ip` under auto, with the
+/// catalog 5 Gbps IP single-flow limit × TP 4 as the migration per-flow cap.
+#[test]
+fn g6e_aggregated_migration_resolves_ip_with_the_single_flow_cap() {
+    let dir = tmp("g6e");
+    let mut cfg = agg_config(&dir, "t.pd", "auto", 2);
+    cfg.provider = repo().join("providers/aws.toml");
+    let agg = cfg.candidate.aggregated.as_mut().unwrap();
+    agg.instance_type = "g6e.12xlarge".into();
+    agg.tp = 4;
+    let (_, info) = build_driver(&cfg, &dir, &RolePricers::new()).unwrap();
+    let info = info.handoff;
+    assert_eq!(info["migration"]["resolved"], "ip", "{info}");
+    assert_eq!(info["flow_cap_bytes_per_s"].as_f64().unwrap(), 5e9 * 4.0 / 8.0);
+    // Not migrating: nothing resolved (aggregated runs without migration are unchanged).
+    cfg.candidate.policy = "drain".into();
+    let (_, info) = build_driver(&cfg, &dir, &RolePricers::new()).unwrap();
+    assert!(info.handoff.get("migration").is_none() && info.handoff["flow_cap_bytes_per_s"].is_null());
 }
