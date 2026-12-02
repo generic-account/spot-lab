@@ -1,0 +1,870 @@
+//! SPOTLAB: patch 8 tests (docs/design/migration.md §7): decode migration
+//! (begin, shell accounting, freeze, delivery, aborts, kills, cancels, the
+//! per-source queue, `two_phase`), eviction, and P/D hand-off byte sizing.
+//! A child module of the engine, so it can look inside workers.
+
+use super::*;
+use crate::config::{
+    FabricConfig, FabricLink, HardwareConfig, LayerClass, MemoryConfig, ParallelConfig, Precision,
+    WeightStream,
+};
+use crate::scheduler::SchedulingPolicy;
+
+fn model() -> ModelSpec {
+    ModelSpec {
+        name: "test-dense".into(),
+        hidden_dim: 1024,
+        max_seq_len: 8192,
+        attention_precision: Precision::Bf16,
+        activation_bytes: 2,
+        weights: vec![WeightStream {
+            scale: None,
+            precision: Precision::Bf16,
+            active_params: 1_000_000_000,
+            resident_params: 1_000_000_000,
+            routing: None,
+        }],
+        layers: vec![LayerClass::Attention {
+            count: 8,
+            heads: 8,
+            head_dim: 128,
+            kv_heads: 8,
+            kv_shared: false,
+            window: 0,
+            kv_precision: Precision::Bf16,
+        }],
+    }
+}
+
+fn scheduler(max_num_seqs: u32, kv_blocks: u64) -> SchedulerConfig {
+    SchedulerConfig {
+        max_num_batched_tokens: 8192,
+        max_num_seqs,
+        max_waiting: 0,
+        enable_chunked_prefill: false,
+        mix_prefill_with_decode: true,
+        overlap_schedule: false,
+        prefill_delayer_max_passes: 0,
+        idle_pass_s: 0.0,
+        long_prefill_decode_interval: 0,
+        long_prefill_min_tokens: 262_144,
+        long_prefill_token_threshold: 0,
+        max_num_partial_prefills: 1,
+        block_size: 16,
+        gpu_memory_utilization: 0.9,
+        kv_cache_capacity: kv_blocks * model().kv_storage_bytes(16),
+        max_model_len: None,
+        policy: SchedulingPolicy::FCFS,
+        enable_preemption_free: false,
+        enable_cascade_attention: false,
+        balance_set: None,
+        admission: Default::default(),
+        handoff_bytes: Default::default(),
+    }
+}
+
+fn cluster(num_workers: u32) -> ClusterSpec {
+    let mut c: ClusterSpec = toml::from_str("hardware = \"b200\"").unwrap();
+    c.hardware = HardwareConfig {
+        name: "test".into(),
+        flops_fp4: None,
+        flops_fp8: None,
+        flops_bf16: Some(1e15),
+        flops_fp16: Some(1e15),
+        memory_bandwidth: 1e12,
+        memory_capacity: 80_000_000_000,
+        memory: None,
+        fabric: Some(FabricConfig {
+            gpus_per_node: 1,
+            scale_up: FabricLink {
+                bandwidth: 4e11,
+                latency: 2e-6,
+                in_network_reduction: false,
+            },
+            scale_out: None,
+        }),
+    };
+    c.parallel = ParallelConfig::default();
+    c.num_workers = num_workers;
+    c.memory = MemoryConfig::default();
+    c
+}
+
+/// One prefill worker and `decode` decode workers; migrations run over the
+/// `link_bw` core edge between decode workers.
+fn pd_with(decode: u32, link_bw: f64, sched: SchedulerConfig) -> Engine {
+    let topo = DisaggTopology {
+        prefill: cluster(1),
+        decode: cluster(decode),
+        kv_link_bw: Some(link_bw),
+    };
+    Engine::new(
+        Topology::from_disagg(&topo, model(), sched)
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    )
+}
+
+fn pd(link_bw: f64) -> Engine {
+    pd_with(2, link_bw, scheduler(16, 512))
+}
+
+fn decoders(e: &Engine) -> Vec<WorkerId> {
+    e.pool_members(e.decode_pool().unwrap())
+        .into_iter()
+        .map(|(w, _)| w)
+        .collect()
+}
+
+/// The request as its worker holds it.
+fn held(e: &Engine, id: &str) -> Option<HeldRequest> {
+    let w = e.request_worker(id)?;
+    e.worker_requests(w)?.into_iter().find(|r| r.id == id)
+}
+
+/// Step until `id` decodes on a decode worker with at least `out` tokens.
+fn decode_until(e: &mut Engine, id: &str, out: u32) -> Vec<StepOutcome> {
+    let mut v = Vec::new();
+    loop {
+        let w = e.request_worker(id);
+        if w.is_some_and(|w| decoders(e).contains(&w))
+            && held(e, id).is_some_and(|h| h.output_tokens >= out && !h.prefill)
+        {
+            return v;
+        }
+        v.push(e.step().unwrap());
+    }
+}
+
+fn run(e: &mut Engine) -> Vec<StepOutcome> {
+    let mut out = Vec::new();
+    while !e.is_idle() {
+        out.push(e.step().unwrap());
+    }
+    out
+}
+
+fn migs(outs: &[StepOutcome]) -> Vec<MigrationEvent> {
+    outs.iter().flat_map(|o| o.migrations.iter().cloned()).collect()
+}
+
+fn other(e: &Engine, w: WorkerId) -> WorkerId {
+    decoders(e).into_iter().find(|&d| d != w).unwrap()
+}
+
+fn slot(e: &Engine, w: WorkerId) -> (PoolId, usize) {
+    e.topology.slot_of[&w]
+}
+
+fn inbound(e: &Engine, w: WorkerId) -> usize {
+    let (p, s) = slot(e, w);
+    e.topology.pools[p].worker(s).scheduler.num_inbound()
+}
+
+fn free_blocks(e: &Engine, w: WorkerId) -> u64 {
+    e.worker_free_blocks(w).unwrap()
+}
+
+fn committed(outs: &[StepOutcome], id: &str) -> u32 {
+    outs.iter()
+        .flat_map(|o| o.committed.iter())
+        .filter(|c| c.request_id == id)
+        .map(|c| c.tokens)
+        .sum()
+}
+
+// ----------------------------------------------------------------------
+// The mechanism end to end
+
+/// A migrated request resumes on the destination with no recomputed token:
+/// no prefill pass there, every target token produced exactly once, and
+/// the pause from its last source commit to its first destination commit
+/// ≈ bytes / rate + setup.
+#[test]
+fn stop_and_copy_resumes_without_recompute_and_pauses_bytes_over_rate() {
+    let rate = 1e9;
+    let mut e = pd(rate);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    let mut outs = decode_until(&mut e, "a", 20);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    let shell_blocks = e.migration_blocks("a").unwrap();
+    let free0 = free_blocks(&e, dst);
+    e.begin_migration("a", dst, 7).unwrap();
+    assert_eq!(inbound(&e, dst), 1);
+    assert_eq!(free_blocks(&e, dst), free0 - shell_blocks, "reserved at once");
+    let after = run(&mut e);
+    outs.extend(after);
+    let ev = migs(&outs);
+    assert_eq!(ev.len(), 2, "{ev:?}");
+    let MigrationEventKind::Frozen { t: tf, bytes, .. } = ev[0].kind else {
+        panic!("{ev:?}")
+    };
+    let MigrationEventKind::Completed { t: tc } = ev[1].kind else {
+        panic!("{ev:?}")
+    };
+    assert_eq!((ev[0].src, ev[0].dst, ev[0].mig_id), (src, dst, 7));
+    let n_freeze_bytes = bytes as f64;
+    let expect = n_freeze_bytes / rate + MigrationConfig::default().setup_s;
+    assert!(((tc - tf) - expect).abs() < 1e-6, "{} vs {expect}", tc - tf);
+    // Zero recompute: no prefill pass for `a` after the freeze, and each
+    // output token produced once.
+    let prefill_after: usize = outs
+        .iter()
+        .filter_map(|o| o.iteration.as_ref())
+        .filter(|it| it.start_time >= tf)
+        .flat_map(|it| it.progress.iter())
+        .filter(|p| p.request_id == "a" && p.was_prefill)
+        .count();
+    assert_eq!(prefill_after, 0);
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].num_output_tokens, 300);
+    assert_eq!(done[0].num_preemptions, 0);
+    assert_eq!(done[0].worker, Some(dst.0));
+    assert_eq!(committed(&outs, "a"), 300);
+    // Pause: last commit at or before the freeze, first commit after it.
+    let commits: Vec<f64> = outs
+        .iter()
+        .flat_map(|o| o.committed.iter())
+        .filter(|c| c.request_id == "a")
+        .map(|c| c.t_end)
+        .collect();
+    let last_src = commits.iter().copied().filter(|&t| t <= tf).fold(f64::MIN, f64::max);
+    let first_dst = commits.iter().copied().filter(|&t| t > tf).fold(f64::MAX, f64::min);
+    let pause = first_dst - last_src;
+    assert!(pause >= expect && pause < expect + 0.05, "pause {pause} vs {expect}");
+    // Nothing left behind.
+    assert_eq!(inbound(&e, dst), 0);
+    assert_eq!(e.migrations_in_flight(), 0);
+    let total = e.topology.pools[slot(&e, src).0].worker(slot(&e, src).1).scheduler.kv_cache_manager().total_blocks() as u64;
+    assert_eq!(free_blocks(&e, src), total);
+    assert_eq!(free_blocks(&e, dst), total);
+}
+
+#[test]
+fn begin_refuses_bad_preconditions_and_no_capacity() {
+    let mut e = pd(1e9);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    decode_until(&mut e, "a", 5);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    let pre = MigrationAbortReason::Precondition;
+    assert_eq!(e.begin_migration("nope", dst, 1).unwrap_err().reason, pre);
+    assert_eq!(e.begin_migration("a", src, 1).unwrap_err().reason, pre);
+    assert_eq!(e.begin_migration("a", WorkerId(0), 1).unwrap_err().reason, pre, "prefill pool");
+    // A full destination.
+    let (p, s) = slot(&e, dst);
+    let free = free_blocks(&e, dst) as u32;
+    let mut filler = Request::new("filler".into(), 0, 0.0, free * 16, 1);
+    e.topology.pools[p]
+        .worker_mut(s)
+        .scheduler
+        .kv_cache_manager_mut()
+        .allocate_blocks(&mut filler, free * 16)
+        .unwrap();
+    let r = e.begin_migration("a", dst, 1).unwrap_err();
+    assert_eq!(r.reason, MigrationAbortReason::NoCapacity);
+    assert_eq!(inbound(&e, dst), 0);
+    // Draining destination.
+    e.topology.pools[p]
+        .worker_mut(s)
+        .scheduler
+        .kv_cache_manager_mut()
+        .free_request(&mut filler);
+    e.drain_worker(p, dst).unwrap();
+    assert_eq!(e.begin_migration("a", dst, 1).unwrap_err().reason, pre);
+}
+
+// ----------------------------------------------------------------------
+// Aborts before the freeze
+
+/// The request finishes at the boundary its freeze would take: the
+/// migration aborts `Finished`, the shell goes, and it completes on its
+/// source.
+#[test]
+fn a_request_finishing_before_its_freeze_aborts_finished() {
+    let mut e = pd(1e9);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 21));
+    decode_until(&mut e, "a", 20);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    e.begin_migration("a", dst, 1).unwrap();
+    let outs = run(&mut e);
+    let ev = migs(&outs);
+    assert_eq!(ev.len(), 1);
+    assert!(matches!(
+        ev[0].kind,
+        MigrationEventKind::Aborted { reason: MigrationAbortReason::Finished, .. }
+    ));
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+    assert_eq!(done[0].worker, Some(src.0));
+    assert_eq!(inbound(&e, dst), 0);
+}
+
+/// Preempted (its KV lost) before the freeze: aborts `Preempted`.
+#[test]
+fn a_request_preempted_before_its_freeze_aborts_preempted() {
+    let mut e = pd(1e9);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    decode_until(&mut e, "a", 10);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    e.begin_migration("a", dst, 1).unwrap();
+    // Preempt it by hand, as the scheduler would.
+    let (p, s) = slot(&e, src);
+    let now = e.current_time();
+    let sched = &mut e.topology.pools[p].worker_mut(s).scheduler;
+    let mut r = sched.take_running("a").unwrap();
+    sched.release_handed_off(&mut r);
+    r.preempt();
+    sched.add_request_at(r, now);
+    let outs = run(&mut e);
+    let ev = migs(&outs);
+    assert!(matches!(
+        ev[0].kind,
+        MigrationEventKind::Aborted { reason: MigrationAbortReason::Preempted, .. }
+    ), "{ev:?}");
+    assert_eq!(inbound(&e, dst), 0);
+    assert_eq!(outs.iter().flat_map(|o| o.completions.iter()).count(), 1);
+}
+
+/// Top-up failure at the freeze: aborts `NoCapacity`, the request keeps
+/// decoding on its source. The queue (one head) makes `b` wait while `a`'s
+/// slow copy runs, so `b` grows past its reservation; its destination is
+/// then filled.
+#[test]
+fn top_up_failure_aborts_no_capacity_and_the_request_stays() {
+    let mut e = pd(2e8);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 400));
+    e.submit(Request::new("b".into(), 0, 0.0, 1000, 400));
+    decode_until(&mut e, "b", 2);
+    decode_until(&mut e, "a", 2);
+    let (wa, wb) = (e.request_worker("a").unwrap(), e.request_worker("b").unwrap());
+    // Both on one source.
+    let src = if wa == wb {
+        wa
+    } else {
+        panic!("round robin put a and b on different decoders; adjust the test")
+    };
+    let dst = other(&e, src);
+    e.begin_migration("a", dst, 1).unwrap();
+    e.begin_migration("b", dst, 2).unwrap();
+    // Fill dst once both are reserved.
+    let (p, s) = slot(&e, dst);
+    let free = free_blocks(&e, dst) as u32;
+    let mut filler = Request::new("filler".into(), 0, 0.0, free * 16, 1);
+    e.topology.pools[p]
+        .worker_mut(s)
+        .scheduler
+        .kv_cache_manager_mut()
+        .allocate_blocks(&mut filler, free * 16)
+        .unwrap();
+    let outs = run(&mut e);
+    let ev = migs(&outs);
+    let b: Vec<_> = ev.iter().filter(|m| m.req_id == "b").collect();
+    assert!(matches!(
+        b[0].kind,
+        MigrationEventKind::Aborted { reason: MigrationAbortReason::NoCapacity, .. }
+    ), "{ev:?}");
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+    let db = done.iter().find(|d| d.request_id == "b").unwrap();
+    assert_eq!(db.worker, Some(src.0));
+    assert_eq!(db.num_output_tokens, 400);
+}
+
+// ----------------------------------------------------------------------
+// The per-source queue
+
+/// With one head per source, the second migration freezes only after the
+/// first delivered; with two heads both freeze at the first boundary.
+#[test]
+fn per_source_queue_limits_heads_in_flight() {
+    for (cap, together) in [(Some(1), false), (Some(2), true)] {
+        let mut e = pd(1e9);
+        e.set_migration_config(MigrationConfig {
+            max_concurrent_per_source: cap,
+            ..MigrationConfig::default()
+        });
+        e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+        e.submit(Request::new("b".into(), 0, 0.0, 1000, 300));
+        decode_until(&mut e, "b", 2);
+        decode_until(&mut e, "a", 2);
+        let src = e.request_worker("a").unwrap();
+        assert_eq!(e.request_worker("b"), Some(src));
+        let dst = other(&e, src);
+        e.begin_migration("a", dst, 1).unwrap();
+        e.begin_migration("b", dst, 2).unwrap();
+        assert_eq!(inbound(&e, dst), 2, "both reserved at begin");
+        let ev = migs(&run(&mut e));
+        let t = |id: &str, f: fn(&MigrationEventKind) -> Option<f64>| {
+            ev.iter().filter(|m| m.req_id == id).find_map(|m| f(&m.kind)).unwrap()
+        };
+        let frozen = |k: &MigrationEventKind| match k {
+            MigrationEventKind::Frozen { t, .. } => Some(*t),
+            _ => None,
+        };
+        let completed = |k: &MigrationEventKind| match k {
+            MigrationEventKind::Completed { t } => Some(*t),
+            _ => None,
+        };
+        if together {
+            assert_eq!(t("a", frozen), t("b", frozen));
+        } else {
+            assert!(t("b", frozen) >= t("a", completed));
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// Kills
+
+#[test]
+fn source_killed_before_the_freeze_fails_the_request_normally() {
+    let mut e = pd(1e9);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    decode_until(&mut e, "a", 10);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    e.begin_migration("a", dst, 1).unwrap();
+    let d = e.decode_pool().unwrap();
+    e.kill_worker(d, src).unwrap();
+    assert_eq!(inbound(&e, dst), 0);
+    let out = e.step().unwrap();
+    assert!(matches!(
+        out.migrations[0].kind,
+        MigrationEventKind::Aborted { reason: MigrationAbortReason::SourceKilled, .. }
+    ));
+    assert_eq!(out.failed.len(), 1);
+    assert_eq!(out.failed[0].reason, FailureReason::WorkerKilled);
+}
+
+/// Frozen: the flow is cancelled, the shell released, the request fails
+/// with its progress (its last pass ended at or before the freeze).
+#[test]
+fn source_killed_after_the_freeze_fails_with_progress_kept() {
+    let mut e = pd(1e8);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    decode_until(&mut e, "a", 10);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    e.begin_migration("a", dst, 1).unwrap();
+    let mut out_before = 0;
+    while e.migrations_frozen() == 0 {
+        e.step().unwrap();
+    }
+    if let Some(h) = held(&e, "a") {
+        out_before = h.output_tokens;
+    }
+    let d = e.decode_pool().unwrap();
+    e.kill_worker(d, src).unwrap();
+    assert_eq!(inbound(&e, dst), 0);
+    assert_eq!(e.migrations_in_flight(), 0);
+    let out = e.step().unwrap();
+    assert!(matches!(
+        out.migrations[0].kind,
+        MigrationEventKind::Aborted { reason: MigrationAbortReason::SourceKilled, .. }
+    ));
+    let f = &out.failed[0];
+    assert_eq!(f.reason, FailureReason::WorkerKilled);
+    assert!(f.request.num_output_tokens >= 10.max(out_before));
+    assert!(f.request.kv_blocks.is_empty());
+}
+
+#[test]
+fn destination_killed_before_the_freeze_leaves_the_request_alone() {
+    let mut e = pd(1e9);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    decode_until(&mut e, "a", 10);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    e.begin_migration("a", dst, 1).unwrap();
+    let d = e.decode_pool().unwrap();
+    e.kill_worker(d, dst).unwrap();
+    let outs = run(&mut e);
+    let ev = migs(&outs);
+    assert!(matches!(
+        ev[0].kind,
+        MigrationEventKind::Aborted { reason: MigrationAbortReason::DestKilled, .. }
+    ));
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+    assert_eq!((done[0].worker, done[0].num_output_tokens), (Some(src.0), 300));
+}
+
+/// Frozen: the request returns to its source's running set, still holding
+/// its source KV, and finishes there with nothing recomputed.
+#[test]
+fn destination_killed_while_frozen_readmits_on_the_source() {
+    let mut e = pd(1e8);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    decode_until(&mut e, "a", 10);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    e.begin_migration("a", dst, 1).unwrap();
+    while e.migrations_frozen() == 0 {
+        e.step().unwrap();
+    }
+    let d = e.decode_pool().unwrap();
+    e.kill_worker(d, dst).unwrap();
+    assert_eq!(e.request_worker("a"), Some(src));
+    let outs = run(&mut e);
+    assert!(matches!(
+        migs(&outs)[0].kind,
+        MigrationEventKind::Aborted { reason: MigrationAbortReason::DestKilled, .. }
+    ));
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+    assert_eq!(done.len(), 1);
+    assert_eq!((done[0].worker, done[0].num_output_tokens), (Some(src.0), 300));
+    assert_eq!(done[0].num_preemptions, 0);
+    let prefills = outs
+        .iter()
+        .filter_map(|o| o.iteration.as_ref())
+        .flat_map(|it| it.progress.iter())
+        .filter(|p| p.request_id == "a" && p.was_prefill)
+        .count();
+    assert_eq!(prefills, 0);
+}
+
+/// Delivery and a destination kill at the same t: the engine's events come
+/// first, so the request lands, then fails on the destination normally.
+#[test]
+fn completion_then_kill_at_the_same_t_fails_on_the_destination() {
+    let mut e = pd(1e9);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    decode_until(&mut e, "a", 10);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    e.begin_migration("a", dst, 1).unwrap();
+    loop {
+        let o = e.step().unwrap();
+        if o
+            .migrations
+            .iter()
+            .any(|m| matches!(m.kind, MigrationEventKind::Completed { .. }))
+        {
+            break;
+        }
+    }
+    assert_eq!(e.request_worker("a"), Some(dst));
+    let d = e.decode_pool().unwrap();
+    e.kill_worker(d, dst).unwrap();
+    let out = e.step().unwrap();
+    assert!(out.migrations.is_empty());
+    assert_eq!(out.failed.len(), 1);
+    assert_eq!(out.failed[0].worker, Some(dst));
+}
+
+// ----------------------------------------------------------------------
+// Draining, cancels, cancel_migration
+
+/// A drained source whose last request is frozen is not retired until the
+/// copy delivers; a destination holding a shell is not either.
+#[test]
+fn a_drained_source_is_not_retired_mid_copy() {
+    let mut e = pd(1e8);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    decode_until(&mut e, "a", 10);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    let d = e.decode_pool().unwrap();
+    e.begin_migration("a", dst, 1).unwrap();
+    e.drain_worker(d, src).unwrap();
+    let mut removed_at = None;
+    let mut delivered_at = None;
+    while !e.is_idle() {
+        let o = e.step().unwrap();
+        if let Some(WorkerEvent::Removed { worker, .. }) = o.worker_event {
+            assert_eq!(worker, src);
+            removed_at = Some(o.time);
+        }
+        for m in &o.migrations {
+            if let MigrationEventKind::Completed { t } = m.kind {
+                delivered_at = Some(t);
+            }
+        }
+    }
+    assert!(removed_at.unwrap() >= delivered_at.unwrap());
+}
+
+#[test]
+fn cancel_while_queued_aborts_and_defers_as_usual() {
+    let mut e = pd(1e9);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    decode_until(&mut e, "a", 10);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    e.begin_migration("a", dst, 1).unwrap();
+    assert_eq!(
+        e.cancel_request("a"),
+        Ok(CancelOutcome::Deferred(CancelLocation::Running))
+    );
+    assert_eq!(inbound(&e, dst), 0);
+    let outs = run(&mut e);
+    assert!(matches!(
+        migs(&outs)[0].kind,
+        MigrationEventKind::Aborted { reason: MigrationAbortReason::Cancelled, .. }
+    ));
+    assert!(outs.iter().any(|o| o.cancelled == ["a"]));
+    assert!(outs.iter().all(|o| o.completions.is_empty()));
+}
+
+#[test]
+fn cancel_while_frozen_removes_now_and_frees_both_sides() {
+    let mut e = pd(1e8);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    decode_until(&mut e, "a", 10);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    e.begin_migration("a", dst, 1).unwrap();
+    while e.migrations_frozen() == 0 {
+        e.step().unwrap();
+    }
+    assert_eq!(
+        e.cancel_request("a"),
+        Ok(CancelOutcome::Removed(CancelLocation::Migrating))
+    );
+    assert_eq!(e.migrations_in_flight(), 0);
+    let outs = run(&mut e);
+    assert!(outs.iter().any(|o| o.cancelled == ["a"]));
+    let total = e.topology.pools[slot(&e, src).0]
+        .worker(slot(&e, src).1)
+        .scheduler
+        .kv_cache_manager()
+        .total_blocks() as u64;
+    assert_eq!(free_blocks(&e, src), total);
+    assert_eq!(free_blocks(&e, dst), total);
+}
+
+#[test]
+fn cancel_migration_before_the_freeze_aborts_policy_after_is_an_error() {
+    let mut e = pd(1e8);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    decode_until(&mut e, "a", 10);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    e.begin_migration("a", dst, 1).unwrap();
+    e.cancel_migration(1).unwrap();
+    assert_eq!(inbound(&e, dst), 0);
+    let o = e.step().unwrap();
+    assert!(matches!(
+        o.migrations[0].kind,
+        MigrationEventKind::Aborted { reason: MigrationAbortReason::Policy, .. }
+    ));
+    e.begin_migration("a", dst, 2).unwrap();
+    while e.migrations_frozen() == 0 {
+        e.step().unwrap();
+    }
+    assert!(e.cancel_migration(2).is_err());
+    let outs = run(&mut e);
+    assert_eq!(outs.iter().flat_map(|o| o.completions.iter()).next().unwrap().worker, Some(dst.0));
+}
+
+// ----------------------------------------------------------------------
+// Shell accounting (§3.2)
+
+#[test]
+fn a_shell_counts_toward_max_num_seqs_and_admission_but_is_invisible() {
+    let mut e = pd_with(2, 1e9, scheduler(1, 512));
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    decode_until(&mut e, "a", 5);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    e.begin_migration("a", dst, 1).unwrap();
+    let (p, s) = slot(&e, dst);
+    let sched = &e.topology.pools[p].worker(s).scheduler;
+    // max_num_seqs = 1 is taken by the shell.
+    assert_eq!(sched.seqs_held(), 1);
+    assert_eq!(sched.locate("mig:a"), None);
+    assert_eq!(sched.committed_working_set_blocks(), sched.kv_cache_manager().blocks_for_context(sched.inbound_tokens("a").unwrap()));
+    let mut probe = Request::new("p".into(), 0, 0.0, 100, 10);
+    probe.prompt_block_hashes = vec![1, 2, 3];
+    assert_eq!(sched.kv_cache_manager().peek_prefix_cache(&probe).total_cached_tokens, 0);
+    // Preemption-free admission counts the shell at its peak.
+    let peak = sched.kv_cache_manager().blocks_for_context(1000 + 300);
+    let total = sched.kv_cache_manager().total_blocks();
+    let big = Request::new("big".into(), 0, 0.0, ((total - peak) as u32) * 16, 16);
+    assert!(!sched.can_admit_without_preemption(&big));
+}
+
+/// A waiting request on the destination stays queued while the shell holds
+/// the only `max_num_seqs` slot.
+#[test]
+fn a_shell_holds_back_admission_at_max_num_seqs() {
+    let mut e = pd_with(2, 1e7, scheduler(1, 512));
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    decode_until(&mut e, "a", 5);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    e.begin_migration("a", dst, 1).unwrap();
+    let (p, s) = slot(&e, dst);
+    let now = e.current_time();
+    let mut b = Request::new("b".into(), 0, now, 64, 4);
+    b.mark_prefilled(now);
+    e.topology.pools[p].worker_mut(s).scheduler.add_request_at(b, now);
+    assert!(!e.topology.pools[p].worker(s).scheduler.has_prefill_work());
+}
+
+// ----------------------------------------------------------------------
+// two_phase
+
+/// Phase 1 copies the sequence while the request decodes; the freeze then
+/// moves the delta: the new content blocks plus state (none here).
+#[test]
+fn two_phase_moves_the_delta_after_phase_one() {
+    let mut e = pd(5e8);
+    e.set_migration_config(MigrationConfig {
+        mode: MigrationMode::TwoPhase,
+        ..MigrationConfig::default()
+    });
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 600));
+    decode_until(&mut e, "a", 10);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    let n0 = held(&e, "a").unwrap().context_tokens;
+    let b0 = e.migration_bytes("a").unwrap();
+    e.begin_migration("a", dst, 1).unwrap();
+    let outs = run(&mut e);
+    let ev = migs(&outs);
+    let MigrationEventKind::Frozen { bytes, delta_bytes, .. } = ev[0].kind else {
+        panic!("{ev:?}")
+    };
+    assert_eq!(bytes, b0 + delta_bytes);
+    let bpb = model().kv_storage_bytes(16);
+    assert_eq!(delta_bytes % bpb, 0, "whole blocks, no state for this model");
+    assert!(delta_bytes < b0, "the delta is small");
+    let _ = n0;
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+    assert_eq!((done[0].worker, done[0].num_output_tokens), (Some(dst.0), 600));
+    assert_eq!(committed(&outs, "a"), 600);
+}
+
+/// Finishing during phase 1 cancels its flow and aborts `Finished`.
+#[test]
+fn two_phase_finish_during_phase_one_aborts_finished() {
+    let mut e = pd(1e7);
+    e.set_migration_config(MigrationConfig {
+        mode: MigrationMode::TwoPhase,
+        ..MigrationConfig::default()
+    });
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 15));
+    decode_until(&mut e, "a", 10);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    e.begin_migration("a", dst, 1).unwrap();
+    let outs = run(&mut e);
+    let ev = migs(&outs);
+    assert_eq!(ev.len(), 1);
+    assert!(matches!(
+        ev[0].kind,
+        MigrationEventKind::Aborted { reason: MigrationAbortReason::Finished, .. }
+    ));
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+    assert_eq!(done[0].worker, Some(src.0));
+    assert!(e.memory().lock().unwrap().flow_rate("rec:mig:a:1:p1").is_none());
+}
+
+// ----------------------------------------------------------------------
+// Eviction
+
+/// A running prefill is evicted at its pass boundary: it fails `Evicted`,
+/// its pass in flight never commits, and it holds nothing.
+#[test]
+fn evicting_a_running_prefill_is_deferred_to_its_boundary() {
+    let mut e = Engine::new(
+        Topology::aggregated(cluster(1), model(), scheduler(16, 512))
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    );
+    e.submit(Request::new("a".into(), 0, 0.0, 2000, 10));
+    // Arrival, then the prefill pass starts.
+    while held(&e, "a").is_none_or(|h| !h.running) {
+        e.step().unwrap();
+    }
+    assert_eq!(
+        e.evict_request("a"),
+        Ok(CancelOutcome::Deferred(CancelLocation::Running))
+    );
+    let outs = run(&mut e);
+    let failed: Vec<&FailedRequest> = outs.iter().flat_map(|o| o.failed.iter()).collect();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].reason, FailureReason::Evicted);
+    assert_eq!(failed[0].request.num_output_tokens, 0);
+    assert_eq!(committed(&outs, "a"), 0);
+    assert!(outs.iter().all(|o| o.completions.is_empty()));
+}
+
+/// A waiting request is evicted at once; its failure surfaces in a report
+/// step at the same t.
+#[test]
+fn evicting_a_waiting_request_fails_it_now() {
+    let mut e = Engine::new(
+        Topology::aggregated(cluster(1), model(), scheduler(1, 512))
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    );
+    e.submit(Request::new("a".into(), 0, 0.0, 500, 50));
+    e.submit(Request::new("b".into(), 0, 0.0, 500, 50));
+    while held(&e, "b").is_none() {
+        e.step().unwrap();
+    }
+    assert!(held(&e, "b").is_some_and(|h| !h.running));
+    let t = e.current_time();
+    assert_eq!(
+        e.evict_request("b"),
+        Ok(CancelOutcome::Removed(CancelLocation::Waiting))
+    );
+    assert_eq!(e.next_event_time(), Some(t));
+    let o = e.step().unwrap();
+    assert_eq!(o.kind, StepKind::Report);
+    assert_eq!(o.failed.len(), 1);
+    assert_eq!(o.failed[0].reason, FailureReason::Evicted);
+}
+
+/// A request whose prefill pass runs with its hand-off queued is too late
+/// to evict.
+#[test]
+fn evicting_a_queued_handoff_is_an_error() {
+    let mut e = pd(1e9);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 30));
+    while !e.queued_handoffs.contains_key("a") {
+        e.step().unwrap();
+    }
+    assert!(e.evict_request("a").is_err());
+}
+
+// ----------------------------------------------------------------------
+// Hand-off bytes (§3.3)
+
+/// `sequence` moves whole content blocks (padding included) plus state and
+/// windows; `legacy` the model curve. For this dense model the difference
+/// is the last block's padding.
+#[test]
+fn handoff_bytes_sequence_vs_legacy() {
+    let mut got = Vec::new();
+    for hb in [HandoffBytes::Legacy, HandoffBytes::Sequence] {
+        let mut s = scheduler(16, 512);
+        s.handoff_bytes = hb;
+        let mut e = pd_with(2, 1e9, s);
+        e.submit(Request::new("a".into(), 0, 0.0, 1000, 4));
+        run(&mut e);
+        got.push(e.handoff_stats().bytes);
+    }
+    let m = model();
+    assert_eq!(got[0], m.kv_storage_bytes(1000));
+    assert_eq!(got[1], 1000u64.div_ceil(16) * m.kv_storage_bytes(16));
+}
+
+#[test]
+fn sequence_transfer_bytes_is_content_blocks_plus_windows_plus_state() {
+    let e = pd(1e9);
+    let w = decoders(&e)[0];
+    let (p, s) = slot(&e, w);
+    let mgr = e.topology.pools[p].worker(s).scheduler.kv_cache_manager();
+    let n = 1000;
+    assert_eq!(
+        mgr.sequence_transfer_bytes(n),
+        mgr.content_blocks_for_tokens(n) as u64 * mgr.bytes_per_block()
+            + mgr.window_bytes_at(n)
+            + mgr.per_seq_state_bytes()
+    );
+}

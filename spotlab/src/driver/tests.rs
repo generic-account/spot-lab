@@ -115,8 +115,14 @@ fn cluster(n: u32) -> ClusterSpec {
 /// `n` one-GPU workers; with `nic = Some((total, ip))` each node has a NIC of that total
 /// (bytes/s) and an IP sub-cap.
 fn cluster_nic(n: u32, nic: Option<(f64, f64)>) -> ClusterSpec {
+    cluster_nic_h(n, nic, false)
+}
+
+/// [`cluster_nic`]; with `handoff` worker-to-worker KV copies cross both NICs over RDMA.
+fn cluster_nic_h(n: u32, nic: Option<(f64, f64)>, handoff: bool) -> ClusterSpec {
+    let h = if handoff { "handoff_protocol = \"rdma\"\n" } else { "" };
     let nic = nic.map_or(String::new(), |(total, ip)| {
-        format!("[hardware.memory.nic]\nbandwidth = {total:e}\nprotocols = {{ ip = {ip:e}, rdma = {total:e} }}\n")
+        format!("[hardware.memory.nic]\nbandwidth = {total:e}\nprotocols = {{ ip = {ip:e}, rdma = {total:e} }}\n{h}")
     });
     toml::from_str(&format!(
         r#"
@@ -275,6 +281,10 @@ struct Fx {
     env: Option<Box<dyn spotlab_core::EnvironmentProcess>>,
     /// Replaces the fraction victim mapping.
     victim: Option<Box<dyn spotlab_core::VictimModel>>,
+    /// IL patch 8: worker-to-worker KV copies cross both NICs over RDMA (needs `net`).
+    nic_handoff: bool,
+    /// KV blocks per worker (default 2048).
+    kv_blocks: u64,
 }
 
 impl Default for Fx {
@@ -303,6 +313,8 @@ impl Default for Fx {
             slo_g: f64::INFINITY,
             env: None,
             victim: None,
+            nic_handoff: false,
+            kv_blocks: 2048,
         }
     }
 }
@@ -329,9 +341,13 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
     let n_active = fx.fleet.iter().filter(|f| !f.standby).count() as u32;
     let engine = Engine::new(
         Topology::aggregated(
-            cluster_nic(n_active, fx.net.map(|(t, ip, _)| (t, ip))),
+            cluster_nic_h(n_active, fx.net.map(|(t, ip, _)| (t, ip)), fx.nic_handoff),
             model(),
-            scheduler(fx.max_num_seqs),
+            {
+                let mut s = scheduler(fx.max_num_seqs);
+                s.kv_cache_capacity = fx.kv_blocks * model().kv_block_bytes(16);
+                s
+            },
         )
         .unwrap()
         .with_router(&RouterConfig::RoundRobin {}),
@@ -1843,4 +1859,152 @@ fn backlog_reports_growing_queue() {
     assert_eq!(b["window_arrivals"], 100);
     assert!(b["queued_at_t_end"].as_u64().unwrap() > 10, "{b}");
     assert_eq!(b["growing_last_quarter"], true, "{b}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// IL patch 8: decode migration through the driver (docs/design/migration.md §4.2, §7, §9)
+
+/// Two instances (the spot one noticed, the on-demand one healthy), NICs crossed by worker KV
+/// copies at `nic` bytes/s, `reqs` long-context requests released at once.
+fn mig_fx(nic: f64, reqs: Vec<(f64, u32, u32)>, lead: f64) -> Fx {
+    Fx {
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        events: vec![ev(11, 5.0, spot_pool(), 1.0)],
+        reqs,
+        t_end: 100.0,
+        net: Some((nic, nic, 1e12)),
+        nic_handoff: true,
+        notice: Some(Arc::new(FixedLead(lead))),
+        kv_blocks: 4096,
+        ..Fx::default()
+    }
+}
+
+fn migrate_all() -> Box<dyn RecoveryPolicy> {
+    Box::new(crate::policy::MigrateAll::new(
+        crate::policy::MigrateParams::default(),
+        ReplaceAt::Kill,
+        &crate::policy::PolicyInputs::default(),
+    ))
+}
+
+/// Integration: a noticed decode instance with K long-context requests. Every one is migrated
+/// before the kill and resumes on the healthy instance with zero recomputed tokens (one
+/// attempt, never failed, every output token committed once); each pause ≈ bytes / rate.
+#[test]
+fn migrate_all_moves_long_context_requests_without_recompute() {
+    let nic = 1e10;
+    // Round robin: the even requests land on instance 0 (the noticed one).
+    let reqs: Vec<(f64, u32, u32)> = (0..8).map(|k| (0.01 * k as f64, 3000, 4000)).collect();
+    let d = driver(mig_fx(nic, reqs, 3.0), migrate_all()).run().unwrap().driver;
+    let migrated: Vec<_> = d
+        .requests()
+        .iter()
+        .filter(|r| r.recovery.iter().any(|m| m.kind == "migrated"))
+        .collect();
+    assert_eq!(migrated.len(), 4, "K = 4 on the noticed instance");
+    let setup = crate::policy::MigrateParams::default().migration_setup_s;
+    for r in &migrated {
+        assert_eq!(r.attempts, 1, "{}: never resubmitted", r.id);
+        assert!(r.recovery.iter().all(|m| m.kind != "failed"), "{}", r.id);
+        assert_eq!(r.cached_per_attempt.len(), 1);
+        assert_eq!(r.migration_pause_s.len(), 1);
+        let bytes = r.migration_bytes[0] as f64;
+        let expect = bytes / nic + setup;
+        let pause = r.migration_pause_s[0];
+        // ≈ bytes / rate, plus at most a pass of the destination's decode step.
+        assert!(pause >= expect - 1e-6 && pause < expect + 0.02, "{}: pause {pause} vs {expect}", r.id);
+        assert!(r.migration_queue_s[0] >= 0.0);
+    }
+    assert_no_dup_or_loss(&d);
+    let a = d.artifacts(true);
+    let m = &a.summary["migrations"];
+    assert_eq!(m["attempted"], 4);
+    assert_eq!(m["succeeded"], 4);
+    assert_eq!(m["aborted"], 0);
+    assert_eq!(m["recovery_paths"]["migrated"], 4);
+    let paths: Vec<_> = a.requests.iter().map(|r| r["recovery_path"].clone()).collect();
+    assert_eq!(paths.iter().filter(|p| *p == "migrated").count(), 4);
+    assert!(a.requests.iter().any(|r| r["migration_pause_s"].is_number()));
+}
+
+/// Same K requests, with drain: they finish in place or are recomputed at the kill — the
+/// baseline the migration integration test is compared to.
+#[test]
+fn drain_baseline_recomputes_at_the_kill() {
+    let reqs: Vec<(f64, u32, u32)> = (0..8).map(|k| (0.01 * k as f64, 3000, 4000)).collect();
+    let d = driver(mig_fx(1e10, reqs, 3.0), Box::new(Drain::default())).run().unwrap().driver;
+    let a = d.artifacts(true);
+    assert_eq!(a.summary["migrations"]["recovery_paths"]["recomputed_at_kill"], 4);
+    assert_no_dup_or_loss(&d);
+}
+
+/// Probe: two `migrate` calls to one destination in one callback see the ledger; a refused one
+/// (to its own worker) is reported to `on_migration` at the notice's t, after `on_notice`.
+struct MigProbe {
+    log: Log,
+}
+
+impl RecoveryPolicy for MigProbe {
+    fn name(&self) -> &'static str {
+        "probe"
+    }
+    fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _deadline: Time) {
+        let src = ctx.workers(inst)[0];
+        let dst = ctx
+            .instances()
+            .into_iter()
+            .find(|v| v.id != inst)
+            .map(|v| ctx.workers(v.id)[0])
+            .unwrap();
+        let reqs: Vec<_> = ctx
+            .worker_requests(src)
+            .into_iter()
+            .filter(|r| r.phase == spotlab_core::Phase::Decode)
+            .collect();
+        assert!(reqs.len() >= 2, "{reqs:?}");
+        let f0 = ctx.worker_free_blocks(dst).unwrap();
+        let need = ctx.migration_blocks(&reqs[0].id).unwrap();
+        let a = ctx.migrate(&reqs[0].id, dst);
+        let f1 = ctx.worker_free_blocks(dst).unwrap();
+        let b = ctx.migrate(&reqs[1].id, dst);
+        let c = ctx.migrate(&reqs[0].id, src);
+        assert_eq!(f1, f0 - need, "ledger-adjusted");
+        assert!(a.0 < b.0 && b.0 < c.0, "sequential ids");
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("notice@{}", ctx.now()));
+    }
+    fn on_migration(&mut self, ctx: &mut dyn Ctx, ev: &spotlab_core::MigrationReport) {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("mig:{}:{:?}@{}", ev.id.0, ev.kind, ctx.now()));
+    }
+    fn on_kill(&mut self, _: &mut dyn Ctx, _: InstanceId, _: &[RequestId], _: bool) {}
+    fn on_ready(&mut self, _: &mut dyn Ctx, _: InstanceId) {}
+}
+
+#[test]
+fn ctx_migrate_ledger_and_refusal_at_the_same_t() {
+    let log: Log = Arc::default();
+    let reqs: Vec<(f64, u32, u32)> = (0..8).map(|k| (0.01 * k as f64, 3000, 4000)).collect();
+    let d = driver(
+        mig_fx(1e10, reqs, 3.0),
+        Box::new(MigProbe { log: log.clone() }),
+    )
+    .run()
+    .unwrap()
+    .driver;
+    let log = log.lock().unwrap().clone();
+    assert_eq!(log[0], "notice@5");
+    assert!(
+        log[1].starts_with("mig:2:Aborted { t: 5.0, reason: Precondition }@5"),
+        "{log:?}"
+    );
+    assert!(log.iter().any(|l| l.starts_with("mig:0:Completed")), "{log:?}");
+    assert!(log.iter().any(|l| l.starts_with("mig:1:Completed")), "{log:?}");
+    assert_eq!(d.mig_stats().attempted, 3);
+    assert_eq!(d.mig_stats().succeeded, 2);
 }

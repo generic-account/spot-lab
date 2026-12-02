@@ -37,7 +37,14 @@ MODES = ("failure_free", "long_horizon", "event_conditioned")
 DEFAULT_ZONE = "us-east-1a"
 REPO = Path(__file__).resolve().parents[2]
 REPLACE_AT = ("kill", "notice")
-REPLACE_AT_POLICIES = ("drain", "replay")  # policies with a replace_at choice (run.v2 [candidate])
+REPLACE_AT_POLICIES = ("drain", "replay", "migrate_all")  # policies with a replace_at choice (run.v2 [candidate])
+# Decode-migration policies (IL patch 8, docs/design/migration.md §4) and their parameters, each a
+# sweepable axis in [search] (or every role's table, like policy). A candidate of such a policy
+# carries the chosen values as `policy_params`; run.v2 gets them as a [policy] table.
+MIGRATION_POLICIES = ("migrate_all",)
+MIGRATION_PARAMS = ("max_concurrent_migrations_per_source", "migration_mode", "migration_setup_s",
+                    "safety_s", "p_finish")
+MIGRATION_MODES = ("stop_and_copy", "two_phase")
 
 
 class PlanError(Exception):
@@ -148,6 +155,7 @@ class Candidate:
     def row(self) -> dict:
         r = {"candidate_key": self.key, "policy": self.table["policy"], "pd_ratio": self.table.get("pd_ratio", ""),
              "replace_at": self.table.get("replace_at", ""),
+             "policy_params": canonical_json(self.table["policy_params"]) if "policy_params" in self.table else "",
              "feasible": self.feasible, "reasons": ";".join(self.reasons)}
         for role, rc in self.roles.items():
             for k, v in rc.table().items():
@@ -231,16 +239,54 @@ def _replace_ats(search: dict, roles: List[str]) -> Optional[List[str]]:
     return vals
 
 
+def _migration_axes(search: dict, roles: List[str]) -> Dict[str, list]:
+    """Migration-policy parameter lists ([search] or every role's table, like policy); only the
+    parameters the spec names (absent ones take run.v2's defaults)."""
+    axes = {}
+    for k in MIGRATION_PARAMS:
+        if k in search:
+            vals = _as_list(search[k])
+        else:
+            lists = [tuple(_as_list(search[r][k])) for r in roles if k in search[r]]
+            if not lists:
+                continue
+            if len(lists) != len(roles) or len(set(lists)) != 1:
+                raise PlanError(f"P/D: prefill and decode must declare the same {k} list (it is per candidate)")
+            vals = list(lists[0])
+        if not vals:
+            raise PlanError(f"{k}: empty list")
+        for v in vals:
+            if k == "max_concurrent_migrations_per_source":
+                ok = v == "inf" or (isinstance(v, int) and not isinstance(v, bool) and v >= 1)
+            elif k == "migration_mode":
+                ok = v in MIGRATION_MODES
+            elif k == "p_finish":
+                ok = isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= v <= 1.0
+            else:
+                ok = isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0.0
+            if not ok:
+                raise PlanError(f"{k} {v!r}: invalid value")
+        axes[k] = [float(v) if k in ("migration_setup_s", "safety_s", "p_finish") else v for v in vals]
+    return axes
+
+
 def _policy_tables(search: dict, roles: List[str]) -> List[dict]:
-    """Candidate-level choices: policy × replace_at (replace_at only for drain / replay; absent
-    from the table when the spec does not sweep it, so existing candidate ids are unchanged)."""
+    """Candidate-level choices: policy × replace_at (replace_at only for drain / replay /
+    migrate_all; absent from the table when the spec does not sweep it, so existing candidate ids
+    are unchanged) × the migration-parameter axes (migration policies only, as `policy_params`)."""
     ras = _replace_ats(search, roles)
+    axes = _migration_axes(search, roles)
+    names = sorted(axes)
     out = []
     for pol in _policies(search, roles):
-        if ras is None or pol not in REPLACE_AT_POLICIES:
-            out.append({"policy": pol})
-        else:
-            out.extend({"policy": pol, "replace_at": ra} for ra in ras)
+        base = [{"policy": pol}] if ras is None or pol not in REPLACE_AT_POLICIES else \
+            [{"policy": pol, "replace_at": ra} for ra in ras]
+        if pol not in MIGRATION_POLICIES or not names:
+            out.extend(base)
+            continue
+        for t in base:
+            for combo in itertools.product(*(axes[k] for k in names)):
+                out.append(dict(t, policy_params=dict(zip(names, combo))))
     return out
 
 
@@ -310,6 +356,9 @@ def apply_reduction(cands: List[Candidate], spec: dict, rules: List[dict]) -> Tu
             def match(c: Candidate) -> bool:
                 if f in ("policy", "pd_ratio", "replace_at"):
                     return f not in c.table or c.table.get(f) == v
+                if f in MIGRATION_PARAMS:
+                    pp = c.table.get("policy_params") or {}
+                    return f not in pp or pp[f] == v
                 vals = [rc.table().get(f) for rc in c.roles.values()]
                 return all(x == v for x in vals if x is not None)
 
@@ -809,12 +858,15 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
                     "t_sess_max_s": float(w.get("t_sess_max_s", 3600.0))},
         "slo": [_floats(s) for s in spec.get("slo", [])],
         "timeouts": {k: float(v) for k, v in to.items()},
-        "candidate": cand.table,
+        "candidate": {k: v for k, v in cand.table.items() if k != "policy_params"},
         "lifecycle": cell.lifecycle,
         "network": _candidate_network(spec, cand, cell.network),
         "environment": cell.ff_env_section() if ff else cell.env_section(),
         "runs": {"artifacts": dict(spec["runs"].get("artifacts") or {})},
     }
+    if "policy_params" in cand.table:
+        # run.v2 [policy] (IL patch 8 migration policies).
+        cfg["policy"] = dict(cand.table["policy_params"], name=cand.table["policy"])
     return cfg
 
 

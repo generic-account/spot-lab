@@ -1140,7 +1140,7 @@ impl Scheduler {
     /// Whether admitting `request` keeps every running request able to grow
     /// to its bound (prompt + max output) without preemption. Conservative:
     /// assumes all sequences reach their peak simultaneously.
-    fn can_admit_without_preemption(&self, request: &Request) -> bool {
+    pub(crate) fn can_admit_without_preemption(&self, request: &Request) -> bool {
         // SPOTLAB: patch 8. An inbound migration shell counts at its peak.
         let running_peak: usize = self
             .running
@@ -1159,7 +1159,7 @@ impl Scheduler {
     /// balance set caps this so the recyclable remainder stays populated
     /// with recently-idle sessions' cached prefixes instead of being
     /// thrashed.
-    fn committed_working_set_blocks(&self) -> usize {
+    pub(crate) fn committed_working_set_blocks(&self) -> usize {
         let running: usize = self
             .running
             .iter()
@@ -1179,7 +1179,7 @@ impl Scheduler {
 
     /// SPOTLAB: patch 8. Sequences counted against `max_num_seqs`: the
     /// running set plus inbound migration shells.
-    fn seqs_held(&self) -> usize {
+    pub(crate) fn seqs_held(&self) -> usize {
         self.running.len() + self.inbound.len()
     }
 

@@ -105,6 +105,8 @@ pub struct LReq {
     pub pause_from: Option<Time>,
     /// Evicted (`Ctx::evict`) with no output committed yet.
     pub evicted_prefill: bool,
+    /// Bytes of each delivered migration.
+    pub migration_bytes: Vec<u64>,
 }
 
 /// The buffer.
@@ -174,6 +176,7 @@ impl Buffer {
             migration_pause_s: Vec::new(),
             pause_from: None,
             evicted_prefill: false,
+            migration_bytes: Vec::new(),
         };
         self.index.insert(lr.id.clone(), i);
         self.by_unit.entry(lr.unit.clone()).or_default().push(i);

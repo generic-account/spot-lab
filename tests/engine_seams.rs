@@ -67,6 +67,7 @@ fn scheduler(kv_blocks: u64, chunked: bool) -> SchedulerConfig {
         enable_cascade_attention: false,
         balance_set: None,
         admission: Default::default(),
+        handoff_bytes: Default::default(),
     }
 }
 

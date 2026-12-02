@@ -803,6 +803,7 @@ impl Driver {
                 let inst = self.worker_inst.get(&ev.dst.0).copied();
                 let r = &mut self.buf.reqs[i];
                 r.pause_from = rec.last_commit;
+                r.migration_bytes.push(rec.bytes);
                 if r.status == Status::InEngine {
                     r.instance = inst;
                 }

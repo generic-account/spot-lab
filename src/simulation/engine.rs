@@ -4433,3 +4433,8 @@ mod tests {
 #[cfg(test)]
 #[path = "spotlab_tests.rs"]
 mod spotlab_tests;
+
+// SPOTLAB: patch 8 tests (decode migration, eviction, hand-off bytes).
+#[cfg(test)]
+#[path = "migration_tests.rs"]
+mod migration_tests;

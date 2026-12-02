@@ -1284,7 +1284,17 @@ pub fn manifest(
 ) -> Value {
     let section = |k: &str| raw.get(k).cloned().unwrap_or(toml::Value::Table(Default::default()));
     let run_id = id_of(&canonical_json(raw));
-    let candidate_id = id_of(&canonical_json(&section("candidate")));
+    // IL patch 8: a [policy] table's parameters are part of the candidate (ids of runs without
+    // one are unchanged).
+    let candidate_id = match raw.get("policy") {
+        None => id_of(&canonical_json(&section("candidate"))),
+        Some(p) => {
+            let mut t = toml::map::Map::new();
+            t.insert("candidate".into(), section("candidate"));
+            t.insert("policy".into(), p.clone());
+            id_of(&canonical_json(&toml::Value::Table(t)))
+        }
+    };
     let mut env = toml::map::Map::new();
     for k in ["environment", "lifecycle", "network", "provider"] {
         env.insert(k.into(), section(k));
