@@ -1,0 +1,8 @@
+# tools/planner + analysis (python -m tools.planner / python -m analysis); Python >= 3.11 (tomllib).
+numpy
+scipy
+pandas
+pyarrow
+tomli-w
+zstandard
+pytest

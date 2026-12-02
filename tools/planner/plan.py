@@ -1,0 +1,822 @@
+"""Run planner: `experiment.v2` (schemas §5) → `candidates.parquet` + one `run.v2` TOML per run.
+
+Stages (arch §4.2 P4 + run planner):
+
+1. **Enumerate** `[search.*]` per role (P/D: prefill × decode filtered by `pd_ratio`), apply
+   static feasibility (`feasibility.py`), write `candidates.parquet` with rejection reasons.
+2. **Cells**: cross product of the list-valued `[lifecycle]`, `[network]` and `[environment]`
+   axes (+ robustness alternatives around `headline_cells`).
+3. **t_end = "auto"**: per cell from the reference fleet (largest spot fleet among feasible
+   candidates) and §6.3's thresholds.
+4. **Runs**: candidates × cells × modes × reps (rep i < n_selection → selection, else held-out),
+   keyed by `planner_key` = id of the canonical expanded config (idempotent: re-planning the
+   same spec yields byte-identical outputs).
+
+`rate = "calibrate"` is resolved by `calibrate.py` (it needs spotlab-run) and passed in here.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import itertools
+import json
+import math
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Tuple
+
+import tomli_w
+
+from . import catalog as C
+from .feasibility import Context, RoleChoice, RoleResult, check_pair, check_role
+from .ids import canonical_json, id_of, rep_seed, split_of
+
+MODES = ("failure_free", "long_horizon", "event_conditioned")
+DEFAULT_ZONE = "us-east-1a"
+
+
+class PlanError(Exception):
+    pass
+
+
+@dataclass
+class Options:
+    root: Path  # repo root (catalog/, providers/, spotlab/configs/)
+    data_root: Path  # where data/ lives (gitignored; main checkout)
+    out: Path
+    zone: str = DEFAULT_ZONE
+    coverage: Optional[List[Path]] = None  # default: <data_root>/data/coverage/{coverage,long_context}.json
+    max_horizon_s: float = 30 * 86400.0  # cap for t_end auto; beyond → first-order only (§6.3/§6.4)
+    first_order_window_s: float = 86400.0  # failure-free window for first-order-only cells
+    timing_dir: Optional[Path] = None  # compiled AISim specs <sha>.bin (+ systems) → [engine].spec
+    systems: Optional[Path] = None
+    calibrated_rate: Optional[float] = None
+    # Shape sweep paths: {"<path>": {"<value>": {pi_t, kappa, tau_t_s, sev_mean, sev_c, sev_t}}}.
+    # experiment.v2 names a path ("B") but the repo defines no B → shape mapping (arch §12.3).
+    shape_paths: Optional[dict] = None
+
+
+# ------------------------------------------------------------------------------ spec
+def load_spec(path: Path) -> dict:
+    spec = tomllib.loads(Path(path).read_text())
+    if spec.get("schema") != "experiment.v2":
+        raise PlanError(f"{path}: schema {spec.get('schema')!r} != 'experiment.v2'")
+    for k in ("name", "model", "provider", "timing", "workload", "windows", "search", "runs"):
+        if k not in spec:
+            raise PlanError(f"{path}: missing [{k}]")
+    modes = spec["runs"].get("modes", [])
+    for m in modes:
+        if m not in MODES:
+            raise PlanError(f"unknown run mode {m!r}")
+    failure = [m for m in modes if m != "failure_free"]
+    if failure and "environment" not in spec:
+        raise PlanError("[environment] is required unless modes = ['failure_free']")
+    if failure and "long_horizon" in modes and "long_horizon" not in spec["runs"]:
+        raise PlanError("[runs].long_horizon thresholds are required for long_horizon runs")
+    if spec["search"].get("multi_instance", "none") != "none":
+        raise PlanError("multi_instance != 'none' is DEFER (arch §8.8)")
+    for k in ("requests", "flows", "sessions"):
+        v = (spec["runs"].get("artifacts") or {}).get(k, "none")
+        if v not in ("none", "full"):
+            raise PlanError(f"artifacts.{k} = {v!r}: spotlab-run supports only 'none' | 'full'")
+    return spec
+
+
+def spec_hash(path: Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+
+
+def resolve(opts: Options, p: str) -> Path:
+    q = Path(p)
+    if q.is_absolute():
+        return q
+    for base in (opts.root, opts.data_root):
+        if (base / q).exists():
+            return (base / q).resolve()
+    return (opts.root / q).resolve()
+
+
+def _as_list(v):
+    return list(v) if isinstance(v, list) else [v]
+
+
+# ------------------------------------------------------------------------------ candidates
+@dataclass
+class Candidate:
+    key: str
+    table: dict  # run.v2 [candidate]
+    roles: Dict[str, RoleChoice]
+    results: Dict[str, RoleResult]
+    feasible: bool
+    reasons: List[str]
+
+    def row(self) -> dict:
+        r = {"candidate_key": self.key, "policy": self.table["policy"], "pd_ratio": self.table.get("pd_ratio", ""),
+             "feasible": self.feasible, "reasons": ";".join(self.reasons)}
+        for role, rc in self.roles.items():
+            for k, v in rc.table().items():
+                r[f"{role}_{k}"] = v
+            for k, v in self.results[role].derived.items():
+                r[f"{role}_{k}"] = v
+        return r
+
+    def spot_fleet(self) -> int:
+        """Spot instances incl. spot standby (standby_market defaults to spot)."""
+        n = 0
+        for role, res in self.results.items():
+            n += int(res.derived.get("spot_instances", 0)) + int(res.derived.get("standby_instances", 0))
+        return n
+
+    def pools(self, zone: str) -> List[str]:
+        out = []
+        for rc in self.roles.values():
+            for m in ("spot", "on_demand"):
+                out.append(f"{rc.instance_type}|{zone}|{m}")
+        return out
+
+
+def _role_choices(role: str, s: dict, family: str) -> List[RoleChoice]:
+    out = []
+    tps = _as_list(s.get("tp", [1]))
+    for it, tp in itertools.product(_as_list(s["instance_types"]), tps):
+        ep_spec = s.get("ep", [1])
+        if family == "dense":
+            eps = [1]
+        elif ep_spec == "divisors_of_tp":
+            eps = [d for d in range(1, tp + 1) if tp % d == 0]
+        else:
+            eps = _as_list(ep_spec)
+        for ep, pp, rep, sf, sb in itertools.product(eps, _as_list(s.get("pp", [1])), _as_list(s["replicas"]),
+                                                     _as_list(s.get("spot_fraction", [0.0])),
+                                                     _as_list(s.get("standby", [0]))):
+            out.append(RoleChoice(role, it, int(tp), int(ep), int(pp), int(rep), float(sf), int(sb)))
+    return out
+
+
+def _policies(search: dict, roles: List[str]) -> List[str]:
+    if "policy" in search:
+        return _as_list(search["policy"])
+    lists = [tuple(_as_list(search[r].get("policy", ["drain"]))) for r in roles]
+    if len(set(lists)) != 1:
+        raise PlanError("P/D: prefill and decode must declare the same policy list (policy is per candidate)")
+    return list(lists[0])
+
+
+def _pd_ok(p: RoleChoice, d: RoleChoice, ratio: str) -> bool:
+    a, b = (int(x) for x in ratio.split(":"))
+    return p.replicas * b == d.replicas * a
+
+
+def enumerate_candidates(spec: dict, ctx: Context) -> List[Candidate]:
+    search = spec["search"]
+    family = ctx.model_entry.get("family", "dense")
+    if "aggregated" in search:
+        if "prefill" in search or "decode" in search:
+            raise PlanError("[search]: either aggregated or prefill+decode, not both")
+        role_sets = [("aggregated",)]
+    elif "prefill" in search and "decode" in search:
+        role_sets = [("prefill", "decode")]
+    else:
+        raise PlanError("[search] needs [search.aggregated] or [search.prefill] + [search.decode]")
+    out: List[Candidate] = []
+    cache: Dict[RoleChoice, RoleResult] = {}
+
+    def res(rc):
+        if rc not in cache:
+            cache[rc] = check_role(rc, ctx)
+        return cache[rc]
+
+    for roles in role_sets:
+        policies = _policies(search, list(roles))
+        if roles == ("aggregated",):
+            for rc in _role_choices("aggregated", search["aggregated"], family):
+                for pol in policies:
+                    r = res(rc)
+                    table = {"policy": pol, "aggregated": rc.table()}
+                    out.append(Candidate(id_of(table), table, {"aggregated": rc}, {"aggregated": r}, r.ok,
+                                         [f"aggregated:{x}" for x in r.reasons]))
+        else:
+            ratios = _as_list(search.get("pd_ratio", [])) or [None]
+            ps = _role_choices("prefill", search["prefill"], family)
+            ds = _role_choices("decode", search["decode"], family)
+            for ratio in ratios:
+                for p, d in itertools.product(ps, ds):
+                    if ratio is not None and not _pd_ok(p, d, ratio):
+                        continue
+                    rp, rd = res(p), res(d)
+                    reasons = [f"prefill:{x}" for x in rp.reasons] + [f"decode:{x}" for x in rd.reasons]
+                    reasons += check_pair(p, d, rp, rd)
+                    for pol in policies:
+                        table = {"policy": pol, "prefill": p.table(), "decode": d.table()}
+                        if ratio is not None:
+                            table["pd_ratio"] = ratio
+                        out.append(Candidate(id_of(table), table, {"prefill": p, "decode": d},
+                                             {"prefill": rp, "decode": rd}, not reasons, reasons))
+    out.sort(key=lambda c: c.key)
+    return out
+
+
+def apply_reduction(cands: List[Candidate], spec: dict, rules: List[dict]) -> Tuple[List[Candidate], List[str]]:
+    """Structured budget reduction rules (schemas §5 [budget].reduction_rules), in order."""
+    log = []
+    keep = list(cands)
+    for rule in rules:
+        before = len(keep)
+        if "fix" in rule:
+            f, v = rule["fix"], rule["value"]
+
+            def match(c: Candidate) -> bool:
+                if f in ("policy", "pd_ratio"):
+                    return f not in c.table or c.table.get(f) == v
+                vals = [rc.table().get(f) for rc in c.roles.values()]
+                return all(x == v for x in vals if x is not None)
+
+            keep = [c for c in keep if match(c)]
+        elif "keep_first" in rule:
+            lst, n = rule["keep_first"], int(rule["n"])
+            field_of = {"instance_types": "instance_type", "tp": "tp", "replicas": "replicas",
+                        "spot_fraction": "spot_fraction", "standby": "standby", "ep": "ep"}
+            if lst == "policy":
+                roles = [r for r in ("aggregated", "prefill", "decode") if r in spec["search"]]
+                allowed = _policies(spec["search"], roles)[:n]
+                keep = [c for c in keep if c.table["policy"] in allowed]
+            elif lst == "pd_ratio":
+                allowed = _as_list(spec["search"].get("pd_ratio", []))[:n]
+                keep = [c for c in keep if "pd_ratio" not in c.table or c.table["pd_ratio"] in allowed]
+            else:
+                fld = field_of.get(lst)
+                if fld is None:
+                    raise PlanError(f"reduction rule: unknown list {lst!r}")
+
+                def ok(c: Candidate) -> bool:
+                    for role, rc in c.roles.items():
+                        allowed = _as_list(spec["search"][role].get(lst, []))[:n]
+                        if getattr(rc, fld) not in allowed:
+                            return False
+                    return True
+
+                keep = [c for c in keep if ok(c)]
+        else:
+            raise PlanError(f"unknown reduction rule {rule}")
+        log.append(f"{json.dumps(rule, sort_keys=True)}: {before} -> {len(keep)} candidates")
+    return keep, log
+
+
+# ------------------------------------------------------------------------------ cells
+@dataclass
+class Cell:
+    lifecycle: dict
+    network: dict
+    environment: dict  # experiment-level scalars (incl. discount)
+    provider: str  # provider file (absolute)
+    axes: dict
+    alt: str = ""  # robustness alternative label ("" = baseline)
+    headline: str = ""  # key of the baseline headline cell (for alternatives and the cell itself)
+    t_end_s: float = math.nan
+    regime_cycles: float = math.nan
+    expected_losses: float = math.nan
+    first_order_only: bool = False
+    base_provider: str = ""  # provider before robustness variants (failure-free runs use it)
+
+    def env_section(self) -> dict:
+        """run.v2 [environment] for failure runs (process + all scalar axes)."""
+        return copy.deepcopy(self.environment)
+
+    def ff_env_section(self) -> dict:
+        """Failure-free [environment]: no process; only keys valid for every process."""
+        e = self.environment
+        out = {"process": {"name": "none"}, "discount": float(e.get("discount", 0.6))}
+        for k in ("victim", "availability", "notice"):
+            if k in e:
+                out[k] = copy.deepcopy(e[k])
+        return out
+
+    def ec_env_section(self, k: int, j: int, t0_s: float) -> dict:
+        """Event arm of an event-conditioned pair: one injected k-victim shock at t0."""
+        out = self.ff_env_section()
+        out["process"] = {"name": "event_conditioned", "k": int(k), "j": int(j), "t0_s": float(t0_s)}
+        return out
+
+    def sections(self, ff: bool) -> dict:
+        return {"environment": self.ff_env_section() if ff else self.env_section(), "lifecycle": self.lifecycle,
+                "network": self.network, "provider": self.provider}
+
+    @property
+    def key(self) -> str:
+        return id_of(self.sections(False))
+
+    def ff_key(self, t_end: float) -> str:
+        s = self.sections(True)
+        s["provider"] = self.base_provider or self.provider
+        s["t_end_s"] = float(t_end)
+        return id_of(s)
+
+    @property
+    def ec_key(self) -> str:
+        """Event-conditioned pairs do not depend on the hazard process (only the injected shock,
+        victim mapping, notice, lifecycle, network, provider), so they are shared by every cell
+        with the same failure-free sections; the estimator joins them via ``meta_ec_cell``."""
+        s = self.sections(True)
+        s["provider"] = self.base_provider or self.provider
+        s["ec"] = True
+        return id_of(s)
+
+
+def _axes(table: dict, prefix: str) -> Tuple[List[str], List[list]]:
+    names, vals = [], []
+    for k in sorted(table):
+        v = table[k]
+        if isinstance(v, list):
+            names.append(f"{prefix}{k}")
+            vals.append(v)
+        elif isinstance(v, dict) and isinstance(v.get("values"), list):
+            names.append(f"{prefix}{k}")
+            vals.append(v["values"])
+    return names, vals
+
+
+def _set_axis(table: dict, key: str, v):
+    cur = table.get(key)
+    if isinstance(cur, dict) and "values" in cur:
+        d = {kk: vv for kk, vv in cur.items() if kk != "values"}
+        d["value"] = v
+        table[key] = d
+    else:
+        table[key] = v
+
+
+def _num(v):
+    return float(v) if isinstance(v, int) and not isinstance(v, bool) else v
+
+
+ENV_FLOAT_KEYS = {"h_per_instance_day", "rho", "discount"}
+LIFECYCLE_FLOATS = {"boot_s", "init_s", "promotion_latency_s"}
+NETWORK_FLOATS = {"weight_source_gbps", "deser_gbps", "transport_efficiency"}
+
+
+def expand_cells(spec: dict, opts: Options) -> List[Cell]:
+    lc = spec.get("lifecycle", {})
+    nw = spec.get("network", {})
+    env = copy.deepcopy(spec.get("environment", {}))
+    if "process" in env and isinstance(env["process"], dict):
+        env["process"] = {k: (str(resolve(opts, v)) if k in ("fit", "file") else v) for k, v in env["process"].items()}
+    provider = str(resolve(opts, spec["provider"]))
+    n_l, v_l = _axes(lc, "lifecycle.")
+    n_n, v_n = _axes(nw, "network.")
+    n_e, v_e = _axes(env, "environment.")
+    names = n_l + n_n + n_e
+    cells = []
+    for combo in itertools.product(*(v_l + v_n + v_e)):
+        l2, n2, e2 = copy.deepcopy(lc), copy.deepcopy(nw), copy.deepcopy(env)
+        axes = {}
+        for name, v in zip(names, combo):
+            sect, k = name.split(".", 1)
+            tgt = {"lifecycle": l2, "network": n2, "environment": e2}[sect]
+            _set_axis(tgt, k, v)
+            axes[name] = v
+        for k in LIFECYCLE_FLOATS & set(l2):
+            l2[k] = float(l2[k])
+        for k in NETWORK_FLOATS & set(n2):
+            n2[k] = float(n2[k])
+        for k in ENV_FLOAT_KEYS & set(e2):
+            e2[k] = _num(e2[k])
+        if isinstance(e2.get("notice"), dict):
+            e2["notice"] = {kk: float(vv) for kk, vv in e2["notice"].items()}
+        e2.setdefault("discount", 0.6)
+        _resolve_env(e2, opts)
+        cells.append(Cell(l2, n2, e2, provider, axes, base_provider=provider))
+    return cells
+
+
+SHAPE_KEYS = {"pi_t", "kappa", "tau_t_s", "sev_mean", "sev_c", "sev_t"}
+
+
+def _resolve_env(e: dict, opts: Options) -> None:
+    """experiment.v2 [environment] (one cell) → run.v2 [environment] (spotlab_core::env keys)."""
+    sh = e.get("shape")
+    if isinstance(sh, dict) and not (set(sh) <= SHAPE_KEYS):
+        v = sh.get("value")
+        if isinstance(v, dict):
+            e["shape"] = v
+        elif "path" in sh and v is not None:
+            table = ((opts.shape_paths or {}).get(sh["path"]) or {})
+            key = repr(float(v)) if isinstance(v, (int, float)) else str(v)
+            hit = table.get(key, table.get(str(v)))
+            if hit is None:
+                raise PlanError(f"shape path {sh['path']!r} value {v!r}: no resolved shape overrides "
+                                f"(pass --shape-paths with a {{path: {{value: overrides}}}} table)")
+            e["shape"] = dict(hit)
+        else:
+            raise PlanError(f"[environment].shape {sh!r}: expected overrides {sorted(SHAPE_KEYS)} or path/value")
+        bad = set(e["shape"]) - SHAPE_KEYS
+        if bad:
+            raise PlanError(f"shape overrides: unknown keys {sorted(bad)}")
+    ptr = e.get("per_type_hazard_ratio")
+    if isinstance(ptr, dict) and ptr.get("mode", "equal") != "equal":
+        ratios = ptr.get("ratios")
+        if not isinstance(ratios, dict) or "h_per_instance_day" not in e:
+            raise PlanError("per_type_hazard_ratio: non-'equal' modes need explicit ratios = { <type> = r } and h")
+        h = float(e["h_per_instance_day"])
+        hb = dict(e.get("h_by_pool") or {})
+        for t, r in sorted(ratios.items()):
+            hb[f"{t}|{opts.zone}|spot"] = h * float(r)
+        e["h_by_pool"] = hb
+        e["per_type_hazard_ratio"] = {"mode": "equal"}
+
+
+def _matches(cell: Cell, selector: dict) -> bool:
+    for k, v in selector.items():
+        key = k if "." in k else f"environment.{k}"
+        if cell.axes.get(key, cell.axes.get(k)) != v:
+            return False
+    return True
+
+
+def robustness_cells(spec: dict, cells: List[Cell], opts: Options) -> List[Cell]:
+    rob = spec.get("robustness") or {}
+    heads = rob.get("headline_cells") or []
+    alts = rob.get("alternatives") or {}
+    out = []
+    for sel in heads:
+        for base in [c for c in cells if _matches(c, sel)]:
+            base.headline = base.key
+            for comp in sorted(alts):
+                for v in alts[comp]:
+                    c = copy.deepcopy(base)
+                    c.alt = f"{comp}={v}"
+                    c.headline = base.key
+                    e = c.environment
+                    if comp in ("victim", "availability"):
+                        e[comp] = v
+                    elif comp == "rho":
+                        e["rho"] = _num(v)
+                    elif comp == "notice_lead_s":
+                        n = dict(e.get("notice") or {"p_zero": 0.0})
+                        n["lead_s"] = float(v)
+                        e["notice"] = n
+                    elif comp == "refund":
+                        c.provider = str(provider_variant(Path(base.provider), v, opts.out))
+                    else:
+                        raise PlanError(f"robustness alternative {comp!r} not supported")
+                    c.axes = dict(c.axes, **{f"robustness.{comp}": v})
+                    out.append(c)
+    return out
+
+
+def provider_variant(base: Path, refund_kind: str, out_dir: Path) -> Path:
+    """Copy of the provider TOML with `[billing].refund.kind` replaced (robustness: refund off)."""
+    d = tomllib.loads(base.read_text())
+    d["billing"]["refund"] = {"kind": refund_kind} if refund_kind == "none" else dict(d["billing"]["refund"], kind=refund_kind)
+    p = out_dir / "providers" / f"{base.stem}.refund-{refund_kind}.toml"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data = tomli_w.dumps(d).encode()
+    if not p.exists() or p.read_bytes() != data:
+        p.write_bytes(data)
+    return p.resolve()
+
+
+# ------------------------------------------------------------------------------ t_end
+def regime_cycle_s(cell: Cell) -> float:
+    proc = cell.environment.get("process") or {}
+    fit = proc.get("fit")
+    if not fit or not Path(fit).exists():
+        return math.nan
+    from tools.env.model import Model, Shape
+
+    params = dict(json.loads(Path(fit).read_text())["params"])
+    ov = cell.environment.get("shape") or {}
+    for a, b in (("pi_t", "pi_T"), ("kappa", "kappa"), ("tau_t_s", "tau_T_s")):
+        if a in ov:
+            params[b] = float(ov[a])
+    h = float(cell.environment.get("h_per_instance_day", 1.0))
+    return Model(h, Shape.from_params(params)).mean_cycle_s()
+
+
+def resolve_t_end(spec: dict, cells: List[Cell], cands: List[Candidate], opts: Options) -> None:
+    w = spec["windows"]
+    t_warm = float(w.get("t_warm_s", 0.0))
+    lh = (spec["runs"].get("long_horizon") or {})
+    min_losses = float(lh.get("min_losses", 30))
+    min_cycles = float(lh.get("min_regime_cycles", 20))
+    n_ref = max([c.spot_fleet() for c in cands if c.feasible] or [0])
+    for cell in cells:
+        h = float(cell.environment.get("h_per_instance_day", 0.0) or 0.0)
+        cyc = regime_cycle_s(cell)
+        if w.get("t_end_s") == "auto":
+            need = []
+            if h > 0 and n_ref > 0:
+                need.append(min_losses * 86400.0 / (h * n_ref))
+            if math.isfinite(cyc):
+                need.append(min_cycles * cyc)
+            if not need:
+                raise PlanError("t_end_s = 'auto' needs a hazard and a spot fleet, or a regime fit")
+            T = math.ceil(max(need) / 3600.0) * 3600.0
+            if T > opts.max_horizon_s:
+                cell.first_order_only = True
+                T = opts.first_order_window_s
+            cell.t_end_s = t_warm + T
+        else:
+            cell.t_end_s = float(w["t_end_s"])
+        T = cell.t_end_s - t_warm
+        cell.expected_losses = h * n_ref * T / 86400.0
+        cell.regime_cycles = T / cyc if math.isfinite(cyc) and cyc > 0 else math.nan
+
+
+def refund_horizon_s(provider: Path) -> float:
+    r = (tomllib.loads(Path(provider).read_text()).get("billing") or {}).get("refund") or {}
+    return float(r.get("horizon_s", 0.0)) if r.get("kind", "none") != "none" else 0.0
+
+
+def ec_t0(rep_seed_: int, k: int, j: int, lo: float, hi: float) -> float:
+    """Mirror of spotlab_core::env::conditioned::ec_t0 (schemas §0.5 family "t0")."""
+    from tools.common.keyhash import keyed_uniform
+
+    return lo + keyed_uniform(rep_seed_, ["t0", k, j]) * (hi - lo)
+
+
+# ------------------------------------------------------------------------------ run configs
+def scheduler_section(tm: dict, block_size: int) -> dict:
+    return {
+        "max_num_batched_tokens": int(tm.get("max_batched_tokens", 8192)),
+        "max_num_seqs": int(tm.get("max_num_seqs", 256)),
+        "policy": "fcfs",
+        "enable_chunked_prefill": bool(tm.get("chunk_size", 1)),
+        "mix_prefill_with_decode": bool(tm.get("mixed_prefill", True)),
+        "block_size": int(block_size),
+    }
+
+
+def engine_section(spec: dict, cand: Candidate, opts: Options) -> dict:
+    reg = C.load_registry()
+    entry = reg["models"][spec["model"]]
+    der = [cand.results[r].derived for r in cand.roles]
+    eng = {
+        "model": str(resolve(opts, entry["il_toml"])),
+        "hardware": der[0]["il_hardware"],
+        "kv_blocks": int(min(d["kv_blocks"] for d in der)),
+        "scheduler": scheduler_section(spec["timing"], int(spec["timing"].get("kv_block_size", 16))),
+    }
+    sha = der[0].get("spec_sha")
+    if opts.timing_dir and opts.systems and sha and len(cand.roles) == 1:
+        p = Path(opts.timing_dir) / f"{sha}.bin"
+        if p.exists():
+            eng["spec"] = str(p.resolve())
+            eng["systems"] = str(Path(opts.systems).resolve())
+    return eng
+
+
+def workload_section(spec: dict, opts: Options) -> dict:
+    w = copy.deepcopy(spec["workload"])
+    w["file"] = str(resolve(opts, w["file"]))
+    comp = w.get("composition") or {"op": "replay"}
+    if comp.get("op") == "sessions":
+        if comp.get("rate") == "calibrate":
+            if opts.calibrated_rate is None:
+                raise PlanError("workload rate = 'calibrate': run `python -m tools.planner calibrate` first")
+            comp["rate"] = float(opts.calibrated_rate)
+        comp.pop("reference_candidate", None)
+        comp.pop("utilization", None)
+    w["composition"] = comp
+    return w
+
+
+def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, pool_universe: List[str],
+               opts: Options, t_end: float) -> dict:
+    w = spec["windows"]
+    ff = mode == "failure_free"
+    to = dict(spec.get("timeouts") or {})
+    cfg = {
+        "schema": "run.v2",
+        "experiment": spec["name"],
+        "mode": mode,
+        "rep": int(rep),
+        "split": split_of(rep, int(spec["runs"].get("n_selection", 1))),
+        "seed_base": int(spec["runs"].get("seed_base", 0)),
+        "provider": (cell.base_provider or cell.provider) if ff else cell.provider,
+        "zone": opts.zone,
+        "pool_universe": pool_universe,
+        "engine": engine_section(spec, cand, opts),
+        "workload": workload_section(spec, opts),
+        "windows": {"t_warm_s": float(w.get("t_warm_s", 0.0)), "t_end_s": float(t_end),
+                    "t_sess_max_s": float(w.get("t_sess_max_s", 3600.0))},
+        "slo": [_floats(s) for s in spec.get("slo", [])],
+        "timeouts": {k: float(v) for k, v in to.items()},
+        "candidate": cand.table,
+        "lifecycle": cell.lifecycle,
+        "network": cell.network,
+        "environment": cell.ff_env_section() if ff else cell.env_section(),
+        "runs": {"artifacts": dict(spec["runs"].get("artifacts") or {})},
+    }
+    return cfg
+
+
+def _floats(d):
+    if isinstance(d, dict):
+        return {k: _floats(v) for k, v in d.items()}
+    if isinstance(d, int) and not isinstance(d, bool):
+        return float(d)
+    return d
+
+
+# ------------------------------------------------------------------------------ plan
+@dataclass
+class PlannedRun:
+    planner_key: str
+    status: str  # "planned" | "unsupported"
+    reason: str
+    config: dict
+    meta: dict
+
+    def line(self, toml_rel: str) -> dict:
+        return {"planner_key": self.planner_key, "status": self.status, "reason": self.reason,
+                "toml": toml_rel, "mode": self.meta["mode"], "rep": self.meta["rep"], "split": self.meta["split"],
+                "horizon_s": self.config["windows"]["t_end_s"], "meta": self.meta}
+
+
+def build_context(spec: dict, opts: Options) -> Context:
+    reg = C.load_registry()
+    if spec["model"] not in reg["models"]:
+        raise PlanError(f"model {spec['model']!r} not in tools/planner/registry.toml")
+    entry = reg["models"][spec["model"]]
+    types = C.load_provider(resolve(opts, spec["provider"]))
+    il = C.load_il_model(resolve(opts, entry["il_toml"]))
+    cov_paths = opts.coverage
+    if cov_paths is None:
+        base = opts.data_root / "data" / "coverage"
+        cov_paths = [base / "coverage.json", base / "long_context.json"]
+    tuples = C.load_coverage(cov_paths)
+    cov = C.CoverageIndex(tuples) if tuples else None
+    wl = C.workload_stats(str(resolve(opts, spec["workload"]["file"])))
+    return Context(opts.root, types, il, entry, cov, spec["timing"], wl, reg)
+
+
+def options_dict(opts: Options) -> dict:
+    d = {}
+    for k in ("root", "data_root", "out", "zone", "max_horizon_s", "first_order_window_s", "timing_dir", "systems",
+              "calibrated_rate", "shape_paths"):
+        v = getattr(opts, k)
+        d[k] = str(Path(v).resolve()) if isinstance(v, Path) else v
+    d["coverage"] = [str(Path(p).resolve()) for p in opts.coverage] if opts.coverage else None
+    return d
+
+
+def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = None) -> dict:
+    """Plans an experiment into ``opts.out``. Returns the plan summary (also written)."""
+    spec = load_spec(spec_path)
+    cal = Path(opts.out) / "calibration.json"
+    if opts.calibrated_rate is None and cal.exists():
+        opts.calibrated_rate = json.loads(cal.read_text())["lambda_s"]
+    ctx = build_context(spec, opts)
+    out = Path(opts.out)
+    out.mkdir(parents=True, exist_ok=True)
+    warnings: List[str] = []
+    if ctx.coverage is None:
+        warnings.append("no coverage data found: silicon coverage and AISim memory checks skipped (IL TOML fit only)")
+    cands_all = enumerate_candidates(spec, ctx)
+    _write_candidates(cands_all, out / "candidates.parquet")
+    feasible = [c for c in cands_all if c.feasible]
+    reduction_log: List[str] = []
+    if reduction:
+        feasible, reduction_log = apply_reduction(feasible, spec, reduction)
+    modes = spec["runs"]["modes"]
+    failure_modes = [m for m in modes if m != "failure_free"]
+    cells = expand_cells(spec, opts) if ("environment" in spec or not failure_modes) else []
+    if not cells:
+        cells = expand_cells(dict(spec, environment={}), opts)
+    # Robustness: refused unless the spec hash recorded at the first failure plan had headline_cells.
+    state_p = out / "state.json"
+    state = json.loads(state_p.read_text()) if state_p.exists() else {}
+    rob_cells: List[Cell] = []
+    if failure_modes:
+        heads_now = bool((spec.get("robustness") or {}).get("headline_cells"))
+        if "first_failure_plan" not in state:
+            state["first_failure_plan"] = {"spec_hash": spec_hash(spec_path), "headline_cells_nonempty": heads_now}
+        if (spec.get("robustness") or {}).get("alternatives"):
+            if state["first_failure_plan"]["headline_cells_nonempty"]:
+                rob_cells = robustness_cells(spec, cells, opts)
+            else:
+                warnings.append("robustness runs refused: headline_cells was empty when the first failure run was planned")
+    all_cells = cells + rob_cells
+    # Reference fleet and pool universe span the whole (statically feasible) search space, never
+    # the reduced set: budget reductions must not change t_end or the configs of finished runs.
+    space = [c for c in cands_all if c.feasible]
+    resolve_t_end(spec, all_cells, space, opts)
+    universe = sorted({p for c in space for p in c.pools(opts.zone)})
+    n_sel = int(spec["runs"].get("n_selection", 1))
+    n_ho = int(spec["runs"].get("n_heldout", 0))
+    seed_base = int(spec["runs"].get("seed_base", 0))
+    reps = list(range(n_sel + n_ho))
+    runs: Dict[str, PlannedRun] = {}
+
+    def add(cfg: dict, meta: dict, status="planned", reason=""):
+        k = id_of(cfg)
+        meta = dict(meta, planner_key=k)
+        if k not in runs:
+            runs[k] = PlannedRun(k, status, reason, cfg, meta)
+        else:  # identical config from another cell (e.g. failure-free shared across hazards)
+            runs[k].meta.setdefault("also_cells", []).append(meta.get("paired_cell"))
+
+    def base_meta(cand, cell, mode, rep):
+        return {"experiment": spec["name"], "mode": mode, "rep": rep, "split": split_of(rep, n_sel),
+                "rep_seed": str(rep_seed(seed_base, rep)), "candidate_key": cand.key, "axes": cell.axes,
+                "robustness_alt": cell.alt, "headline_cell": cell.headline,
+                "regime_cycles": cell.regime_cycles, "expected_losses": cell.expected_losses,
+                "first_order_only": cell.first_order_only}
+
+    for cell in all_cells:
+        for cand in feasible:
+            if "failure_free" in modes and not cell.alt:
+                for rep in reps:
+                    cfg = run_config(spec, cand, cell, "failure_free", rep, universe, opts, cell.t_end_s)
+                    m = base_meta(cand, cell, "failure_free", rep)
+                    m.update(cell=cell.ff_key(cell.t_end_s), paired_cell=cell.key if failure_modes else "",
+                             axes={k: v for k, v in cell.axes.items() if not k.startswith("environment.") or k == "environment.discount"})
+                    add(cfg, m)
+            if "long_horizon" in modes and not cell.first_order_only:
+                for rep in reps:
+                    cfg = run_config(spec, cand, cell, "long_horizon", rep, universe, opts, cell.t_end_s)
+                    m = base_meta(cand, cell, "long_horizon", rep)
+                    m.update(cell=cell.key, ff_cell=cell.ff_key(cell.t_end_s), ec_cell=cell.ec_key)
+                    add(cfg, m)
+            if "event_conditioned" in modes and not cell.alt:
+                ec = spec["runs"].get("event_conditioned") or {}
+                t0_per_k = int(ec.get("t0_per_k", 30))
+                half = t0_per_k // 2
+                h_rec = float(ec.get("h_rec_s", 3600))
+                h_ref = refund_horizon_s(Path(cell.provider))
+                period = float(ctx.workload.get("duration_s") or 86400.0)
+                lo = float(spec["windows"].get("t_warm_s", 0.0)) + h_ref
+                for k in _as_list(ec.get("k", [1])):
+                    for j in range(t0_per_k):
+                        split = "selection" if j < half else "heldout"
+                        rep = (j % max(n_sel, 1)) if split == "selection" else n_sel + ((j - half) % max(n_ho, 1))
+                        t0 = ec_t0(rep_seed(seed_base, rep), int(k), j, lo, lo + period)
+                        window = (t0 - h_ref, t0 + h_rec)  # arch §6.4 cost window
+                        pair_id = id_of({"cand": cand.key, "cell": cell.key, "k": int(k), "j": j})
+                        for arm in ("base", "event"):
+                            cfg = run_config(spec, cand, cell, "event_conditioned", rep, universe, opts, window[1])
+                            cfg["split"] = split
+                            cfg["windows"]["t_warm_s"] = float(window[0])
+                            cfg["environment"] = cell.ff_env_section() if arm == "base" else cell.ec_env_section(k, j, t0)
+                            m = base_meta(cand, cell, "event_conditioned", rep)
+                            m.update(cell=cell.ec_key, ff_cell=cell.ff_key(cell.t_end_s), split=split,
+                                     pair={"pair_id": pair_id, "arm": arm, "k": int(k), "t0_index": j, "t0_s": t0,
+                                           "h_rec_s": h_rec, "cost_window": list(window)})
+                            add(cfg, m)
+    # ---- write
+    rdir = out / "runs"
+    rdir.mkdir(exist_ok=True)
+    lines = []
+    for k in sorted(runs, key=lambda k: (MODES.index(runs[k].meta["mode"]), runs[k].meta["cell"], runs[k].meta["candidate_key"], runs[k].meta["rep"], k)):
+        r = runs[k]
+        r.meta.pop("config_key_extra", None)
+        if "also_cells" in r.meta:
+            r.meta["also_cells"] = sorted(set(x for x in r.meta["also_cells"] if x))
+        cfg = {kk: vv for kk, vv in r.config.items() if not kk.startswith("_")}
+        p = rdir / f"{k}.toml"
+        data = tomli_w.dumps(cfg).encode()
+        if not p.exists() or p.read_bytes() != data:
+            p.write_bytes(data)
+        lines.append(r.line(f"runs/{k}.toml"))
+    keep = {f"{k}.toml" for k in runs}
+    for stale in rdir.glob("*.toml"):  # runs dropped by a reduction rule or a spec edit
+        if stale.name not in keep:
+            stale.unlink()
+    (out / "plan.jsonl").write_text("".join(json.dumps(l, sort_keys=True) + "\n" for l in lines))
+    summary = {
+        "schema": "spotlab.plan.v1",
+        "experiment": spec["name"],
+        "spec": str(Path(spec_path)),
+        "spec_hash": spec_hash(spec_path),
+        "n_candidates": len(cands_all),
+        "n_feasible": sum(c.feasible for c in cands_all),
+        "n_after_reduction": len(feasible),
+        "reduction": reduction_log,
+        "n_runs": len(lines),
+        "n_runs_by_mode": {m: sum(1 for l in lines if l["mode"] == m) for m in MODES},
+        "n_unsupported": sum(1 for l in lines if l["status"] == "unsupported"),
+        "cells": [{"key": c.key, "axes": c.axes, "alt": c.alt, "t_end_s": c.t_end_s,
+                   "expected_losses": c.expected_losses, "regime_cycles": c.regime_cycles,
+                   "first_order_only": c.first_order_only, "ff_cell": c.ff_key(c.t_end_s), "ec_cell": c.ec_key,
+                   "h_per_instance_day": c.environment.get("h_per_instance_day"),
+                   "fit": (c.environment.get("process") or {}).get("fit"),
+                   "shape": c.environment.get("shape")} for c in all_cells],
+        "pool_universe": universe,
+        "calibrated_rate": opts.calibrated_rate,
+        "budget": spec.get("budget") or {},
+        "options": options_dict(opts),
+        "warnings": warnings,
+    }
+    (out / "plan.json").write_text(json.dumps(summary, indent=1, sort_keys=True) + "\n")
+    state_p.write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
+    return summary
+
+
+def _write_candidates(cands: List[Candidate], path: Path) -> None:
+    import pandas as pd
+
+    df = pd.DataFrame([c.row() for c in cands])
+    if len(df):
+        df = df.sort_values("candidate_key", kind="stable").reset_index(drop=True)
+    df.to_parquet(path, index=False)

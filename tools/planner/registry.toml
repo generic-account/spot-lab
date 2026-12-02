@@ -1,0 +1,48 @@
+# Planner registry: maps the experiment's `model` id and AIC GPU names to the files the run
+# config needs. Not part of experiment.v2 (FROZEN); extend here when a model is added.
+#
+# [models.<experiment model id>]
+#   coverage_label = label in data/coverage/{coverage,long_context}.json
+#   il_toml        = IL ModelSpec TOML ([engine].model)
+#   precision      = experiment [timing].precision -> coverage tuple "precision"
+#                    (coverage.json uses "checkpoint" for the checkpoint's native dtype)
+#   family         = "dense" | "moe" (dense forces ep = 1)
+
+[models."llama-3.1-8b"]
+coverage_label = "llama3.1-8b"
+il_toml = "catalog/models/llama-3.1-8b-instruct.toml"
+precision = { bf16 = "checkpoint", fp8 = "fp8" }
+family = "dense"
+
+[models."llama-3.1-70b"]
+coverage_label = "llama3.1-70b"
+il_toml = "catalog/models/llama-3-70b.toml"   # 8k context in IL: needs a 131k TOML (arch §12.5)
+precision = { bf16 = "checkpoint" }
+family = "dense"
+
+[models."gpt-oss-120b"]
+coverage_label = "gpt-oss-120b"
+il_toml = "catalog/models/gpt-oss-120b.toml"
+precision = { mxfp4 = "checkpoint", bf16 = "checkpoint" }
+family = "moe"
+
+[models."qwen3.5-27b"]
+coverage_label = "qwen3.5-27b"
+il_toml = "spotlab/configs/models/qwen3.5-27b-1m.toml"
+precision = { bf16 = "checkpoint" }
+family = "dense"
+
+[models."dsv4-flash-fp8"]
+coverage_label = "dsv4-flash-fp8"
+il_toml = "spotlab/configs/models/deepseek-v4-flash-fp8.toml"
+precision = { fp8 = "checkpoint" }
+family = "moe"
+
+# AIC system name (provider `gpu`) -> IL hardware catalog name ([engine].hardware).
+# spotlab-run requires the IL hardware's gpus_per_node to equal the instance's GPU count.
+[il_hardware]
+h100_sxm = "h100"
+h200_sxm = "h200"
+b200_sxm = "b200"
+rtx_pro_6000_server = "rtx-pro-6000"
+# l40s: no IL hardware TOML yet

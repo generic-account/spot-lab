@@ -1,0 +1,143 @@
+"""CLI: python -m analysis {ledger,report} <runs/<experiment>> ...
+
+`report` writes <runs>/report/{failure_free,long_horizon,regret,pareto,cvar,robustness}.csv and
+report.json (whatever the ledger supports: failure-free tables always; regret, Pareto, CVaR and
+robustness once failure-run modes exist).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+import pandas as pd
+
+from . import estimators as E
+from . import hist as H
+from . import ledger as L
+from .stats import ratio_ci_delta
+
+
+def ff_table(df: pd.DataFrame, slo: str, split: str = "selection") -> pd.DataFrame:
+    cc = E.cand_col(df)
+    rows = E.ok_rows(df, "failure_free", split)
+    out = []
+    for (c, cell), g in rows.groupby([cc, "meta_cell"], sort=True):
+        est = ratio_ci_delta(g["cost"], g[f"n_slo__{slo}"])
+        rec = {cc: c, "cell": cell, "n_reps": len(g), "J": est.value, "J_lo": est.lo, "J_hi": est.hi,
+               "Q": E.Q_of(g, slo), "cost_per_rep": g["cost"].mean()}
+        for m, q in (("ttft", 0.5), ("ttft", 0.99), ("e2e", 0.99)):
+            rec[f"{m}_p{int(q * 100)}"] = H.quantile(H.merge(json.loads(s) for s in g[f"hist_{m}"]), q)
+        for k in [c for c in g.columns if c.startswith("aggregated_") or c.startswith("prefill_") or c.startswith("decode_")]:
+            rec[k] = g[k].iloc[0]
+        out.append(rec)
+    return pd.DataFrame(out)
+
+
+def _rk_lookup(plan_dir: Path, refstats, analytic_rk: bool):
+    """r_k per (candidate, cell): from a reference-stats JSON {cell: {candidate_key: {"r_k": {k: rate}}}}
+    (the output of the needed Rust CLI, see estimators.REFERENCE_STATS_CLI), or — labeled
+    approximation — the analytic single-pool rates for the candidate's spot fleet."""
+    if refstats is not None:
+        table = json.loads(Path(refstats).read_text())
+
+        def f(cand, cell):
+            e = (table.get(cell["key"]) or {}).get(cand)
+            return {int(k): float(v) for k, v in e["r_k"].items()} if e else None
+
+        return f
+    if analytic_rk:
+        cands = pd.read_parquet(plan_dir / "candidates.parquet").set_index("candidate_key")
+
+        def g(cand, cell):
+            if not cell.get("fit") or cell.get("h_per_instance_day") is None:
+                return None
+            params = dict(json.loads(Path(cell["fit"]).read_text())["params"])
+            for a, b in (("pi_t", "pi_T"), ("kappa", "kappa"), ("tau_t_s", "tau_T_s")):
+                if a in (cell.get("shape") or {}):
+                    params[b] = float(cell["shape"][a])
+            row = cands.loc[cand]
+            cols = [f"{r}_spot_instances" for r in ("aggregated", "prefill", "decode")]
+            n = int(sum(row[c] for c in cols if c in row.index and pd.notna(row[c])))
+            return E.analytic_r_k(params, float(cell["h_per_instance_day"]), max(n, 1))
+
+        return g
+    return lambda cand, cell: E.run_reference_stats()
+
+
+def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = None, refstats=None,
+           analytic_rk: bool = False) -> dict:
+    lp = runs / "ledger.parquet"
+    df = L.build(runs)
+    L.write(df, lp)
+    out = runs / "report"
+    out.mkdir(exist_ok=True)
+    res = {"ledger_rows": len(df), "status": df["status"].value_counts().to_dict() if len(df) else {}}
+    ff = ff_table(df, slo)
+    ff.to_csv(out / "failure_free.csv", index=False)
+    cc = E.cand_col(df)
+    res["failure_free"] = ff.to_dict("records")
+    for cell, g in E.ok_rows(df, "failure_free", "selection").groupby("meta_cell"):
+        pr = E._per_rep(g, slo, cc)
+        res.setdefault("c_A", {})[cell] = E.argmin_J(pr, slo, q_min)
+    if (df.get("mode") == "long_horizon").any():
+        lh = E.long_horizon_table(df, slo, resamples=resamples)
+        lh.to_csv(out / "long_horizon.csv", index=False)
+        cells = sorted(E.ok_rows(df, "long_horizon")["meta_cell"].unique())
+        reg = [E.regret(df, c, slo, q_min, resamples=resamples).as_dict() for c in cells]
+        pd.DataFrame(reg).to_csv(out / "regret.csv", index=False)
+        res["regret"] = reg
+        par = []
+        cv = []
+        for c in cells:
+            t = E.pareto(E.pooled_table(df, c, slo), "ttft_p99")
+            t["cell"] = c
+            par.append(t)
+            for cand, g in E.ok_rows(df, "long_horizon", "heldout").query("meta_cell == @c").groupby(cc):
+                est = E.cvar90(g, slo, resamples=resamples)
+                cv.append({"cell": c, cc: cand, "cvar90": est.value, "lo": est.lo, "hi": est.hi})
+        if par:
+            pd.concat(par).to_csv(out / "pareto.csv", index=False)
+        pd.DataFrame(cv).to_csv(out / "cvar.csv", index=False)
+        rob = E.robustness_table(df, slo, q_min, resamples=min(resamples, 1000))
+        if len(rob):
+            rob.to_csv(out / "robustness.csv", index=False)
+    if plan_dir is not None and (df.get("mode") == "event_conditioned").any():
+        cells = json.loads((plan_dir / "plan.json").read_text())["cells"]
+        rk_of = _rk_lookup(plan_dir, refstats, analytic_rk)
+        fo = E.first_order_table(df, cells, rk_of, slo, resamples=resamples)
+        fo.to_csv(out / "first_order.csv", index=False)
+        res["first_order"] = fo.to_dict("records")
+    (out / "report.json").write_text(json.dumps(res, indent=1, default=lambda x: None if isinstance(x, float) and math.isnan(x) else str(x)) + "\n")
+    return res
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="python -m analysis")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("ledger")
+    p.add_argument("runs", type=Path)
+    p.add_argument("--out", type=Path)
+    p = sub.add_parser("report")
+    p.add_argument("runs", type=Path)
+    p.add_argument("--slo", required=True)
+    p.add_argument("--q-min", type=float, required=True)
+    p.add_argument("--resamples", type=int, default=2000)
+    p.add_argument("--plan", type=Path, help="plan dir (plan.json cells) for first-order estimates")
+    p.add_argument("--refstats", type=Path, help="reference stats JSON {cell: {candidate: {r_k}}}")
+    p.add_argument("--analytic-rk", action="store_true", help="labeled approximation of r_k (no Rust refstats)")
+    a = ap.parse_args(argv)
+    if a.cmd == "ledger":
+        return L.main([str(a.runs)] + (["--out", str(a.out)] if a.out else []))
+    r = report(a.runs, a.slo, a.q_min, a.resamples, a.plan, a.refstats, a.analytic_rk)
+    pd.set_option("display.width", 200)
+    print(pd.DataFrame(r["failure_free"]).to_string(max_colwidth=20))
+    print("c_A per failure-free cell:", json.dumps(r.get("c_A", {})))
+    if "regret" in r:
+        print(pd.DataFrame(r["regret"]).to_string())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

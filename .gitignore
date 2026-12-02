@@ -35,3 +35,6 @@ __pycache__/
 # Shared cargo cache and per-worktree copied binaries (tools/cargo_shared.sh)
 /target-shared/
 /bin/
+# Planner outputs and run artifacts (python -m tools.planner)
+/plans/
+/runs/
