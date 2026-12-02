@@ -48,9 +48,12 @@ class RoleChoice:
                           self.variant, self.scheduler_profile, self.spec)
 
     def shape_table(self) -> dict:
-        return {"instance_type": self.instance_type, "tp": int(self.tp), "ep": int(self.ep), "pp": int(self.pp),
-                "dp_attention": bool(self.dp_attention), "variant": self.variant,
-                "scheduler_profile": self.scheduler_profile or "vllm_default"}
+        t = {"instance_type": self.instance_type, "tp": int(self.tp), "ep": int(self.ep), "pp": int(self.pp),
+             "dp_attention": bool(self.dp_attention), "variant": self.variant,
+             "scheduler_profile": self.scheduler_profile or "vllm_default"}
+        if self.spec != "off":  # absent when off: existing shape keys are unchanged
+            t["spec"] = self.spec
+        return t
 
     def table(self) -> dict:
         """The run.v2 `[candidate.<role>]` table (floats stay floats for stable ids). `dp_attention`

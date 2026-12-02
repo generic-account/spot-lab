@@ -460,7 +460,8 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
             if ratio is not None:
                 table["pd_ratio"] = ratio
             sc = scope
-            out.append(Candidate(id_of(table), table, dict(rcs), dict(rr), not reasons, list(reasons), sc, dict(ex)))
+            out.append(Candidate(id_of(_id_table(table, rcs)), table, dict(rcs), dict(rr), not reasons,
+                                 list(reasons), sc, dict(ex)))
 
     if not headroom:
         if roles == ["aggregated"]:

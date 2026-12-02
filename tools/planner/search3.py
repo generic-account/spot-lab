@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import catalog as C
+from . import speculation as SP
 from .feasibility import KV_DERIVED, VLLM_DEFAULT, Context, RoleChoice, RoleResult, Variant, check_shape, round_half_away
 from .ids import canonical_json, id_of
 
@@ -258,11 +259,12 @@ def enumerate_shapes(spec: dict, ctx: Context, variants: Sequence[str], profiles
         s = search[role]
         for it in as_list(s["instance_types"]):
             for tp in tp_list(s, it):
-                for ep, pp, dpa, var, prof in itertools.product(eps_for(s, it, tp), as_list(s.get("pp", [1])),
-                                                                as_list(s.get("dp_attention", [False])),
-                                                                variants, profiles):
+                # Speculative decoding: per-role `spec` axis (specdec §4 "Planner"; "off" when absent).
+                for ep, pp, dpa, var, prof, sp in itertools.product(eps_for(s, it, tp), as_list(s.get("pp", [1])),
+                                                                    as_list(s.get("dp_attention", [False])),
+                                                                    variants, profiles, SP.values(s)):
                     rc = RoleChoice(role, it, int(tp), int(ep), int(pp), 0, 0.0, 0, bool(dpa), var,
-                                    "" if prof == VLLM_DEFAULT else prof)
+                                    "" if prof == VLLM_DEFAULT else prof, str(sp))
                     k = shape_key(rc)
                     if (role, k) in seen:
                         continue
@@ -311,7 +313,7 @@ def apply_dominance(shapes: List[Shape], spec: dict, types: Dict[str, C.Instance
     def sig(s: Shape):
         t = types[s.rc.instance_type]
         return (s.role, t.gpu, t.gpus, s.rc.tp, s.rc.ep, s.rc.pp, s.rc.dp_attention, s.rc.variant,
-                s.rc.scheduler_profile, t.nic_key(), weight_source_rate(spec, t))
+                s.rc.scheduler_profile, s.rc.spec, t.nic_key(), weight_source_rate(spec, t))
 
     groups: Dict[tuple, List[Shape]] = {}
     for s in ok:

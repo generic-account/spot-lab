@@ -104,3 +104,12 @@ def test_candidate_ids_unchanged_without_spec_and_distinct_with():
                                              "spec": ["off", "ngram-3"]}, "dense")
     assert [c.spec for c in choices] == ["off", "ngram-3"]
     assert json.dumps(choices[0].table()) == json.dumps(choices[1].table())
+
+
+def test_v3_shapes_carry_the_spec_axis():
+    from tools.planner import search3 as S3
+    a, b = RoleChoice("aggregated", "p5.48xlarge", 1, 1, 1, 0, 0.0, 0), \
+        RoleChoice("aggregated", "p5.48xlarge", 1, 1, 1, 0, 0.0, 0, spec="ngram-3")
+    assert "spec" not in a.shape_table() and b.shape_table()["spec"] == "ngram-3"
+    assert S3.shape_key(a) != S3.shape_key(b)
+    assert b.shape().spec == "ngram-3"
