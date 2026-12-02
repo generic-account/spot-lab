@@ -256,5 +256,7 @@ fn speculative_replicas_are_unchanged() {
     let spec: inference_lab::config::SpeculativeConfig =
         toml::from_str("gamma = 3\n[acceptance]\nkind = \"constant\"\nalpha = 0.7\n").unwrap();
     engine.enable_speculative(spec, 7).unwrap();
-    check("speculative", engine, (120, 2450992995670437319));
+    // SPOTLAB: patch 16 (spec): uncapped verify widths, capped commits and
+    // position-keyed acceptance draws change the speculative fingerprint.
+    check("speculative", engine, (120, 9362890903510206785));
 }
