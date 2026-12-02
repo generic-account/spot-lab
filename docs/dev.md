@@ -3,8 +3,10 @@
 ## Building Rust: always use the shared cache
 
 - Use `tools/cargo_shared.sh` instead of `cargo`. All worktrees then share one target directory, `target-shared/` in the main checkout.
-- **Dependencies are built once.** aisim-core, arrow and parquet are not rebuilt per worktree.
-- **No thrashing.** Each worktree's own crates get distinct artifact hashes (different source paths), so builds coexist without eviction.
+- **What is shared:** registry dependencies (arrow, parquet, …) and aisim-core are built once and reused.
+  - aisim-core is reused because `spotlab/Cargo.toml` names it by an **absolute** path into the main checkout.
+  - aisim-core's `build.rs` records `CARGO_MANIFEST_DIR` in `rerun-if-changed`, so a per-worktree path would force a rebuild of roughly 15 minutes each time a different worktree built last.
+- **What is not shared:** path-dependency artifact hashes do not include the path, so the workspace crates (inference-lab, spotlab, spotlab-core) occupy the same artifact slots for every worktree. They **rebuild when a different worktree built last** (a few minutes). This is accepted.
 - **Builds:** `tools/cargo_shared.sh build --profile sim -p spotlab --bin spotlab-run`.
   - It holds a lock for the duration of the build.
   - It copies the built executables to `<worktree>/bin/`.
