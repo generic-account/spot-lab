@@ -2,7 +2,10 @@
 
 * ``ledger <runs>``: build ledger.parquet.
 * ``report <runs>`` (legacy CSV mode, ``--slo``/``--q-min`` required, no ``--out``): writes
-  <runs>/report/{failure_free,long_horizon,regret,pareto,cvar,robustness}.csv and report.json.
+  <runs>/report/{failure_free,long_horizon,regret,pareto,cvar,robustness,first_order,
+  regret_first_order}.csv and report.json (whatever the ledger supports).
+* Every report / figure path refuses an experiment that mixes timing models
+  (``analysis.ledger.check_timing_model``).
 * ``report <ledger.parquet | runs dir>... --out <dir>``: Markdown report ``<dir>/report.md``
   with tables (``<dir>/tables/*.csv``), key numbers, estimator / extrapolation labels and the
   figures (``<dir>/figures``) linked in.
@@ -34,7 +37,8 @@ def ff_table(df: pd.DataFrame, slo: str, split: str = "selection") -> pd.DataFra
                "Q": E.Q_of(g, slo), "cost_per_rep": g["cost"].mean()}
         for m, q in (("ttft", 0.5), ("ttft", 0.99), ("e2e", 0.99)):
             rec[f"{m}_p{int(q * 100)}"] = H.quantile(H.merge(json.loads(s) for s in g[f"hist_{m}"]), q)
-        for k in [c for c in g.columns if c.startswith("aggregated_") or c.startswith("prefill_") or c.startswith("decode_")]:
+        for k in [c for c in g.columns if c in ("policy", "replace_at", "pd_ratio") or c.startswith("aggregated_")
+                  or c.startswith("prefill_") or c.startswith("decode_")]:
             rec[k] = g[k].iloc[0]
         out.append(rec)
     return pd.DataFrame(out)
@@ -92,11 +96,21 @@ def _rk_lookup(plan_dir: Path, refstats, analytic_rk: bool):
     return missing
 
 
+# One timing-model check, shared with the figure / Markdown-report paths (analysis.ledger).
+MixedTimingModel = L.MixedTimingModelError
+check_timing_model = L.check_timing_model
+
+
 def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = None, refstats=None,
            analytic_rk: bool = False) -> dict:
     lp = runs / "ledger.parquet"
     df = L.build(runs)
+    check_timing_model(df)
     L.write(df, lp)
+    if len(df) and "meta_cell" not in df.columns:
+        raise SystemExit(f"{runs}: no planner metadata (index.jsonl meta); the legacy CSV report needs a planner "
+                         "runs dir. Use the Markdown report instead: python -m analysis report <runs> --out <dir>")
+    df = E.with_spot_free(df)  # all-on-demand candidates: failure-free rows stand in (no failure runs)
     out = runs / "report"
     out.mkdir(exist_ok=True)
     res = {"ledger_rows": len(df), "status": df["status"].value_counts().to_dict() if len(df) else {}}
@@ -135,6 +149,16 @@ def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = 
         fo = E.first_order_table(df, cells, rk_of, slo, resamples=resamples)
         fo.to_csv(out / "first_order.csv", index=False)
         res["first_order"] = fo.to_dict("records")
+        reg_fo = []
+        for cell in cells:
+            if cell.get("alt"):
+                continue
+            try:
+                reg_fo.append(E.first_order_regret(df, cell, rk_of, slo, q_min, resamples=resamples).as_dict())
+            except E.RefStatsError:
+                continue
+        pd.DataFrame(reg_fo).to_csv(out / "regret_first_order.csv", index=False)
+        res["regret_first_order"] = reg_fo
     (out / "report.json").write_text(json.dumps(res, indent=1, default=lambda x: None if isinstance(x, float) and math.isnan(x) else str(x)) + "\n")
     return res
 

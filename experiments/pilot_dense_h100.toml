@@ -1,0 +1,101 @@
+# Timing pilot for the dense baseline (arch §10.2 "measured seconds per simulated hour"):
+# Llama-3.1-70B BF16, vLLM 0.32.0, p5.48xlarge (H100) TP4/TP8, Mooncake conversation splice.
+# Measures wall seconds per simulated hour and peak RSS for failure-free and eviction-heavy
+# (regime_compound_k2, pooled fit, h = 10 per instance-day) runs at 3 concurrent workers.
+#
+#   python -m tools.planner plan experiments/pilot_dense_h100.toml --out <data>/data/runs/pilot-dense-h100/plan \
+#       --timing-dir <data>/data/timing/specs --systems <data>/data/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f
+#   python -m tools.planner run <plan> --runs <data>/data/runs/pilot-dense-h100/runs --workers 3 --mem-cap-mb 2700
+#
+# <data>/data/timing/specs/<sha16>.bin are AISim specs compiled with tools/aisim_probe/compile_spec.py
+# (kv_block_size 16, SILICON, pinned dataset c231f32b); <sha16> = the coverage tuple's spec_sha256.
+schema = "experiment.v2"
+name = "pilot-dense-h100"
+model = "llama-3.1-70b"
+provider = "providers/aws.toml"
+defaults = "experiments/defaults.toml"
+
+[timing]
+backend = "vllm"
+backend_version = "0.32.0"
+precision = "bf16"
+database_mode = "SILICON"
+nextn = 0
+max_batched_tokens = 8192
+max_num_seqs = 256
+chunk_size = 2048
+kv_block_size = 16
+kv_blocks = 0
+mixed_prefill = true
+prefix_caching = true
+silicon_frac_min = 0.0
+
+[workload]
+file = "data/workloads/mooncake-conversation.c131072.jsonl"
+form = "request"
+composition = { op = "splice", copies = "auto", random_offset = true, ns_mode = "per_copy" }
+
+[windows]
+t_warm_s = 7200
+t_end_s = 50400                       # 12 costed hours
+t_sess_max_s = 3600
+
+# Pre-declared in data/runs/first-eviction (report.md "Pre-declared SLOs").
+[[slo]]
+name = "interactive"
+ttft = { a_s = 2.0, b_s_per_input_token = 1.5e-4 }
+tpot_max_s = 0.1
+
+[[slo]]
+name = "relaxed"
+ttft = { a_s = 10.0, b_s_per_input_token = 3e-4 }
+tpot_max_s = 0.2
+
+[timeouts]
+t_abandon_s = 600
+q_min = 0.95
+
+[search]
+multi_instance = "none"
+[search.aggregated]
+instance_types = ["p5.48xlarge"]
+tp = [4, 8]
+ep = "divisors_of_tp"
+pp = [1]
+replicas = [6, 12]
+spot_fraction = [1.0]
+standby = [0]
+policy = ["drain"]
+
+[lifecycle]
+pending_s = ["default"]
+boot_s = ["default"]
+init_s = ["warm"]
+promotion_latency_s = ["default"]
+standby_weights_resident = [true]
+
+[network]
+weight_source_per_client_gbps = ["per_instance"]
+weight_source_aggregate_gbps = ["inf"]
+deser_gbps = ["default"]
+
+[environment]
+process = { name = "regime_compound_k2", fit = "data/env/fit_pooled.json" }
+h_per_instance_day = [10]
+victim = "fraction"
+availability = "windowed"
+notice = { lead_s = 120, p_zero = 0.0 }
+discount = [0.6]
+
+[runs]
+modes = ["failure_free", "long_horizon"]
+long_horizon = { min_losses = 30, min_regime_cycles = 20 }
+seed_base = 20261201
+n_selection = 1
+n_heldout = 1
+artifacts = { requests = "none", flows = "none" }
+
+[budget]
+cpu_hours = 3
+sec_per_sim_hour = "measured"
+reduction_rules = []

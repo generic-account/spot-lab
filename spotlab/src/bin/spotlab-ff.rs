@@ -14,8 +14,10 @@
 //! model = "spotlab/configs/models/qwen3-8b.toml"   # IL ModelSpec TOML
 //! hardware = "h100"           # IL catalog hardware
 //! tp = 1
+//! dp_attention = false        # attention data-parallel over the tp ranks (patch 2b)
 //! replicas = 1
 //! kv_blocks = 20000           # KV capacity per replica, in scheduler blocks
+//!                             # (DP-attention: all ranks together, split evenly)
 //! spec = "qwen3_8b_h100_vllm_tp1.bin"   # compiled AISim spec
 //! systems = ".../aiconfigurator_core/systems"
 //! [scheduler]                 # IL SchedulerConfig
@@ -47,7 +49,7 @@ use spotlab_core::workload::sources::{RequestComposition, RequestFile, RequestSo
 use spotlab_core::EventStream;
 
 /// IL patches compiled into this build (arch.md §11.2).
-const IL_PATCHES: &[&str] = &["1", "2", "3", "5", "6"];
+const IL_PATCHES: &[&str] = &["1", "2", "2b", "3", "5", "6"];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,6 +61,10 @@ struct RunConfig {
     hardware: String,
     #[serde(default = "one")]
     tp: u32,
+    /// Attention data-parallel over the `tp` ranks (IL `ParallelConfig`),
+    /// each rank priced from its own batch (patch 2b).
+    #[serde(default)]
+    dp_attention: bool,
     #[serde(default = "one")]
     replicas: u32,
     kv_blocks: u64,
@@ -210,7 +216,7 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     cluster.parallel = ParallelConfig {
         tp: cfg.tp,
         ep: 1,
-        dp_attention: false,
+        dp_attention: cfg.dp_attention,
     };
     cluster.num_workers = cfg.replicas;
     cluster.pricer = Some(pricer.clone());
@@ -429,7 +435,7 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
         "workload": cfg.workload, "workload_source": meta.source,
         "workload_source_version": source_version,
         "t_end_s": cfg.t_end_s, "model": model.name, "hardware": cfg.hardware,
-        "tp": cfg.tp, "replicas": cfg.replicas, "router": format!("{router:?}"),
+        "tp": cfg.tp, "dp_attention": cfg.dp_attention, "replicas": cfg.replicas, "router": format!("{router:?}"),
         "scheduler": format!("{sched:?}"),
         "spec": cfg.spec, "systems": cfg.systems,
         "composition": "replay", "copy_index": 0,

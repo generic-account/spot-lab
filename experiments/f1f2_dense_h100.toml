@@ -1,0 +1,107 @@
+# F1 (break-even map) / F2 (regret of the failure-agnostic choice) for the dense baseline:
+# Llama-3.1-70B BF16, vLLM 0.32.0, p5.48xlarge (H100) TP4, Mooncake conversation splice.
+# LONG-HORIZON + FAILURE-FREE ONLY (coordinator decision 2026-12-01): event-conditioned /
+# first-order cells are excluded until the EC refund and victim-composition fixes land.
+# Design, budget arithmetic and exclusions: experiments/f1f2_dense_h100.design.md.
+#
+#   D=/home/generic-account/Documents/networks_project/data
+#   python -m tools.planner plan experiments/f1f2_dense_h100.toml --out $D/runs/f1f2-dense-h100/plan \
+#       --timing-dir $D/timing/specs --systems $D/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f --no-refstats
+#   python -m tools.planner run $D/runs/f1f2-dense-h100/plan --runs $D/runs/f1f2-dense-h100/runs --workers 3
+#   python -m analysis report $D/runs/f1f2-dense-h100/runs --slo interactive --q-min 0.95
+schema = "experiment.v2"
+name = "f1f2-dense-h100"
+model = "llama-3.1-70b"
+provider = "providers/aws.toml"
+defaults = "experiments/defaults.toml"
+
+[timing]
+backend = "vllm"
+backend_version = "0.32.0"
+precision = "bf16"
+database_mode = "SILICON"
+nextn = 0
+max_batched_tokens = 8192
+max_num_seqs = 256
+chunk_size = 2048
+kv_block_size = 16                    # matches the coverage tuples / compiled specs (data/timing/specs)
+kv_blocks = 0
+mixed_prefill = true
+prefix_caching = true
+silicon_frac_min = 0.0
+
+[workload]
+file = "data/workloads/mooncake-conversation.c131072.jsonl"
+form = "request"
+composition = { op = "splice", copies = "auto", random_offset = true, ns_mode = "per_copy" }
+
+[windows]
+t_warm_s = 3600                       # = AWS refund horizon (arch §6.2 minimum)
+t_end_s = 46800                       # explicit: 12 costed hours (budget; see design.md)
+t_sess_max_s = 3600
+
+# Pre-declared in data/runs/first-eviction/report.md ("Pre-declared SLOs"); headline = interactive.
+[[slo]]
+name = "interactive"
+ttft = { a_s = 2.0, b_s_per_input_token = 1.5e-4 }
+tpot_max_s = 0.1
+
+[[slo]]
+name = "relaxed"
+ttft = { a_s = 10.0, b_s_per_input_token = 3e-4 }
+tpot_max_s = 0.2
+
+[timeouts]
+t_abandon_s = 600
+q_min = 0.95                          # on "interactive" (headline); relaxed reported alongside
+
+[search]
+multi_instance = "none"
+_drop_opf_without_standby = true      # OPF with no standby == drain at the kill (spot always available)
+[search.aggregated]
+instance_types = ["p5.48xlarge"]
+tp = [4]
+ep = "divisors_of_tp"
+pp = [1]
+replicas = [12, 16, 8]                # first-eviction sizes; order = reduction priority (keep_first)
+spot_fraction = [0.0, 1.0, 0.5]       # 0.0 = all-on-demand line (failure-free only, one policy)
+standby = [0, 1]                      # standby only with OPF on spot actives (planner drops the rest)
+policy = ["drain", "replay", "overprovision_fallback"]
+replace_at = ["kill", "notice"]       # drain / replay
+
+[lifecycle]
+pending_s = ["default"]
+boot_s = ["default"]
+init_s = ["warm"]
+promotion_latency_s = ["default"]
+standby_weights_resident = [true]
+
+[network]
+weight_source_per_client_gbps = ["per_instance"]   # S3-like: p5 48 Gbps per client
+weight_source_aggregate_gbps = ["inf"]
+deser_gbps = ["default"]
+
+[environment]
+process = { name = "regime_compound_k2", fit = "data/env/fit_pooled.json" }   # pooled shape
+h_per_instance_day = [3, 10, 30]      # fully-exposed hazard; h = 1 excluded (too few losses in 12 h)
+victim = "fraction"
+availability = "windowed"
+notice = { lead_s = 120, p_zero = 0.0 }
+discount = [0.6]
+
+[runs]
+modes = ["failure_free", "long_horizon"]
+long_horizon = { min_losses = 30, min_regime_cycles = 20, ci_halfwidth = 0.05 }
+seed_base = 20261201
+n_selection = 2
+n_heldout = 2
+artifacts = { requests = "none", flows = "none" }
+
+[budget]
+cpu_hours = 30
+sec_per_sim_hour = "measured"
+# Pre-declared before any failure result: drop the 8-replica fleet, then the 16-replica fleet.
+reduction_rules = [{ keep_first = "replicas", n = 2 }, { keep_first = "replicas", n = 1 }]
+
+[robustness]
+headline_cells = [{ h_per_instance_day = 10 }]

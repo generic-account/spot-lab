@@ -256,14 +256,17 @@ class MixedTimingModelError(ValueError):
 
 def check_timing_model(df: pd.DataFrame) -> None:
     """Every run of one experiment must use the same timing model (``manifest.commits.timing_model``):
-    mixing e.g. AISim-priced and analytic runs would make cost/latency comparisons meaningless."""
+    a run that silently fell back to roofline timing must not be compared with AISim-priced runs.
+    Called by every report / figure path (not by ``build``: the ledger of a mixed experiment can
+    still be built and inspected)."""
     if not len(df) or "timing_model" not in df.columns:
         return
     exp = df["experiment"] if "experiment" in df.columns else pd.Series("", index=df.index)
     for e, g in df.groupby(exp.fillna(""), sort=True):
         tm = sorted(set(g["timing_model"].dropna().astype(str)))
         if len(tm) > 1:
-            raise MixedTimingModelError(f"experiment {e!r}: runs use several timing models {tm}")
+            raise MixedTimingModelError(f"experiment {e!r}: runs with timing models {tm} "
+                                        f"({g['timing_model'].value_counts().to_dict()})")
 
 
 def build(runs_dir: Path) -> pd.DataFrame:
@@ -280,7 +283,6 @@ def build(runs_dir: Path) -> pd.DataFrame:
         if mf.parent.resolve() not in seen:
             rows.append(row_for_run(mf.parent))
     df = pd.DataFrame(rows)
-    check_timing_model(df)
     if len(df):
         df = df.sort_values(["planner_key", "run_id"], na_position="last", kind="stable").reset_index(drop=True)
     return df

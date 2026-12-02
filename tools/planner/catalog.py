@@ -57,6 +57,9 @@ class ILModel:
     # (count, kv_heads, head_dim, bytes, window or None) per attention layer group
     kv_layers: List[Tuple[int, int, int, float, Optional[int]]]
     has_non_attention_kv: bool = False
+    # Attention projection bytes (Q, K, V, O of the GQA layers), replicated per rank under
+    # DP-attention; at the first weight stream's precision.
+    attn_weight_bytes: float = 0.0
 
     def kv_bytes(self, tokens: int) -> float:
         """KV bytes of one sequence of ``tokens`` tokens (all ranks)."""
@@ -78,17 +81,23 @@ def load_il_model(path: Path) -> ILModel:
             experts = int(r["routed_experts"])
     heads, kvh, kvl = [], [], []
     other = False
+    hidden = int(d.get("hidden_dim", 0))
+    wprec = BYTES_PER.get((d.get("weights") or [{}])[0].get("precision", "bf16"), 2.0)
+    attn_wb = 0.0
     for layer in d.get("layers", []):
         if layer.get("kind") == "attention" and "kv_heads" in layer:
             heads.append(int(layer["heads"]))
             kvh.append(int(layer["kv_heads"]))
             kvl.append((int(layer.get("count", 1)), int(layer["kv_heads"]), int(layer["head_dim"]),
                         BYTES_PER.get(layer.get("kv_precision", "bf16"), 2.0), layer.get("window")))
+            attn_wb += (int(layer.get("count", 1)) * hidden * int(layer["head_dim"])
+                        * (2 * int(layer["heads"]) + 2 * int(layer["kv_heads"])) * wprec)
         else:
             other = True
             if "heads" in layer:
                 heads.append(int(layer["heads"]))
-    return ILModel(d.get("name", Path(path).stem), int(d["max_seq_len"]), wb, heads, kvh, experts, kvl, other)
+    return ILModel(d.get("name", Path(path).stem), int(d["max_seq_len"]), wb, heads, kvh, experts, kvl, other,
+                   attn_wb)
 
 
 def il_gpus_per_node(root: Path, il_hw: str) -> Optional[int]:

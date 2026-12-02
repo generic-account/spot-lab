@@ -540,6 +540,10 @@ pub struct RoleConfig {
     pub tp: u32,
     #[serde(default = "one")]
     pub ep: u32,
+    /// Attention data-parallel over the `tp` ranks (IL `ParallelConfig`; patch 2b prices each
+    /// rank from its own batch). The spec must be compiled with `attention_dp_size = tp`.
+    #[serde(default)]
+    pub dp_attention: bool,
     #[serde(default = "one")]
     pub pp: u32,
     /// Replicas (IL workers) of this role.

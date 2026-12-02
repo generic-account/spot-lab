@@ -1,0 +1,27 @@
+# Qwen/Qwen3-235B-A22B-FP8 (MoE, GQA), from the HF config.json: 94 layers,
+# hidden 4096, 64 q / 4 kv heads, head_dim 128, 128 experts (8 active),
+# moe_intermediate 1536, vocab 151936; FP8 weights, bf16 KV. Served at a
+# 131,072-token context (YaRN), matching the Mooncake c131072 workload.
+#
+# With SpotLab's AisimPricer the roofline only supplies utilisation figures;
+# what matters for the run is the KV footprint (94 x 4 x 128 x 2 x 2 B =
+# 192,512 B/token) and max_seq_len. Weights are one FP8 stream (~22B active,
+# ~235B resident); expert routing is not modelled here.
+
+name = "Qwen3-235B-A22B-FP8"
+hidden_dim = 4096
+max_seq_len = 131072
+attention_precision = "bf16"
+
+[[weights]]
+precision = "fp8"
+active_params = 22000000000
+resident_params = 235000000000
+
+[[layers]]
+kind = "attention"
+count = 94
+heads = 64
+head_dim = 128
+kv_heads = 4
+kv_precision = "bf16"

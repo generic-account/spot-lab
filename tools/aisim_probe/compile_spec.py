@@ -33,11 +33,13 @@ def compile_spec(
     *,
     backend_version: str | None = None,
     tp: int = 1,
+    attention_dp: int = 1,
     moe_tp: int | None = None,
     moe_ep: int | None = None,
     nextn: int = 0,
     kv_block_size: int | None = None,
     systems_path: str | None = None,
+    gemm_quant_mode: str | None = None,
 ) -> tuple[bytes, dict]:
     """Return (bincode spec bytes with systems_path cleared, metadata)."""
     import aisim_core
@@ -62,11 +64,14 @@ def compile_spec(
             backend,
             backend_version,
             tp_size=tp,
+            attention_dp_size=attention_dp,
             moe_tp_size=moe_tp,
             moe_ep_size=moe_ep,
             nextn=nextn,
             kv_block_size=kv_block_size,
             systems_path=systems_path,
+            # e.g. "fp8": dynamic FP8 GEMMs on a BF16 checkpoint (coverage label *-fp8dyn).
+            **({"gemm_quant_mode": gemm_quant_mode} if gemm_quant_mode else {}),
         )
     finally:
         aisim_core.engine_spec_bincode_from_json = encode
@@ -77,10 +82,12 @@ def compile_spec(
         "system": system,
         "backend": backend,
         "tp": tp,
+        "attention_dp": attention_dp,
         "moe_tp": moe_tp,
         "moe_ep": moe_ep,
         "nextn": nextn,
         "kv_block_size": kv_block_size,
+        "gemm_quant_mode": gemm_quant_mode,
         **captured,
         "spec_sha256": hashlib.sha256(spec).hexdigest(),
         "spec_bytes": len(spec),
@@ -95,6 +102,7 @@ def main() -> int:
     parser.add_argument("--backend", required=True)
     parser.add_argument("--backend-version")
     parser.add_argument("--tp", type=int, default=1)
+    parser.add_argument("--attention-dp", type=int, default=1, help="attention data-parallel ranks (IL dp_attention: tp=1 here, IL tp = this)")
     parser.add_argument("--moe-tp", type=int)
     parser.add_argument("--moe-ep", type=int)
     parser.add_argument("--nextn", type=int, default=0)
@@ -104,6 +112,7 @@ def main() -> int:
         default=os.environ.get("AICONFIGURATOR_SYSTEMS_PATH"),
         help="AIC systems root used to compile (default: $AICONFIGURATOR_SYSTEMS_PATH); cleared in the spec",
     )
+    parser.add_argument("--gemm-quant-mode", help='GEMM precision override, e.g. "fp8" (dynamic FP8)')
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
@@ -113,11 +122,13 @@ def main() -> int:
         args.backend,
         backend_version=args.backend_version,
         tp=args.tp,
+        attention_dp=args.attention_dp,
         moe_tp=args.moe_tp,
         moe_ep=args.moe_ep,
         nextn=args.nextn,
         kv_block_size=args.kv_block_size,
         systems_path=args.systems_path,
+        gemm_quant_mode=args.gemm_quant_mode,
     )
     args.out.write_bytes(spec)
     args.out.with_suffix(args.out.suffix + ".json").write_text(json.dumps(meta, indent=2) + "\n")

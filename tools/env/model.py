@@ -148,6 +148,31 @@ class Model:
                 out[k] += self.pi[r] * lam[r] * DAY * betabinom_pmf(k, n_ref, sev.a, sev.b)
         return out
 
+    def burstiness_B(self, n_ref: int = 16, window_s: float = 120.0) -> float:
+        """Analytic B = P(another loss in a fully exposed reference fleet of ``n_ref`` within
+        ±``window_s`` | a loss) (arch §12.3 F2 burstiness axis; empirical counterpart:
+        ``tools.env.stats.burstiness_B``).
+
+        A loss comes from regime r with probability ∝ π_r λ_r E[K_r] (K_r ~ beta-binomial victims
+        of one pool event). Given the loss, its event's size is size-biased, so no other victim
+        in the same event has probability p_r(1)/E[K_r]; other loss-producing events arrive at
+        ν_r = λ_r (1 − p_r(0)). Approximation (labelled): the regime is held fixed over the
+        ±window (window ≪ τ_T), so P(no other | r) = p_r(1)/E[K_r] · exp(−2 w ν_r)."""
+        lam = self.lambdas_per_s()
+        num = den = 0.0
+        for r in (0, 1):
+            sev = self.severity(r)
+            p0 = betabinom_pmf(0, n_ref, sev.a, sev.b)
+            p1 = betabinom_pmf(1, n_ref, sev.a, sev.b)
+            ek = n_ref * sev.mean
+            w = self.pi[r] * lam[r] * ek
+            if w <= 0 or ek <= 0:
+                continue
+            nu = lam[r] * (1.0 - p0)
+            num += w * (p1 / ek) * math.exp(-2.0 * window_s * nu)
+            den += w
+        return 1.0 - num / den if den > 0 else math.nan
+
 
 def betabinom_pmf(k: int, n: int, a: float, b: float) -> float:
     return math.exp(math.lgamma(n + 1) - math.lgamma(k + 1) - math.lgamma(n - k + 1)
