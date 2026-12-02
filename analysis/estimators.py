@@ -786,3 +786,100 @@ def robustness_table(df: pd.DataFrame, slo: str, q_min: float, *, failure_mode: 
             x["robust"] = robust
         rows.extend(recs)
     return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------- search-v3 §3.12
+FP8_EQUIVALENCE_LABEL = "assumes FP8 accuracy equivalence"
+SENSITIVITY_VARIANTS = ("fp8",)  # registry role = "sensitivity" (tools/planner/registry.toml)
+
+
+def variant_classes(df: pd.DataFrame) -> pd.Series:
+    """Variant class per row: the [candidate] variant ("" = the model's default variant)."""
+    if "variant" not in df.columns:
+        return pd.Series("", index=df.index)
+    return df["variant"].fillna("").astype(str)
+
+
+def regret_by_variant(df: pd.DataFrame, cell: str, slo: str, q_min: float, *, failure_mode: str = "long_horizon",
+                      resamples: int = 2000, seed: int = 0,
+                      sensitivity: Sequence[str] = SENSITIVITY_VARIANTS) -> pd.DataFrame:
+    """F2 per variant class (search-v3 §3.12): c_A, c_F, regret and P(c_A ≠ c_F) within each
+    variant; a pooled cross-variant row over the headline variants (labeled "assumes FP8
+    accuracy equivalence") when there is more than one; sensitivity variants (``fp8``) get their
+    own rows with ``table = "sensitivity"`` and are never pooled."""
+    cls = variant_classes(df)
+    out = []
+    names = sorted(set(cls))
+    for v in names:
+        r = regret(df[cls == v], cell, slo, q_min, failure_mode=failure_mode, resamples=resamples, seed=seed).as_dict()
+        r.update(variant=v or "default", table="sensitivity" if v in sensitivity else "headline", label="")
+        out.append(r)
+    head = [v for v in names if v not in sensitivity]
+    if len(head) > 1:
+        r = regret(df[cls.isin(head)], cell, slo, q_min, failure_mode=failure_mode, resamples=resamples,
+                   seed=seed).as_dict()
+        r.update(variant="+".join(v or "default" for v in head), table="pooled", label=FP8_EQUIVALENCE_LABEL)
+        out.append(r)
+    return pd.DataFrame(out)
+
+
+def spot_class(df: pd.DataFrame) -> pd.Series:
+    """'0' (all on-demand), '1' (all spot) or 'mixed', from the realized role spot fractions."""
+    sf = [df[f"{r}_spot_fraction"] for r in ("aggregated", "prefill", "decode") if f"{r}_spot_fraction" in df.columns]
+    if not sf:
+        return pd.Series("", index=df.index)
+    m = pd.concat(sf, axis=1).astype(float)
+    lo, hi = m.min(axis=1, skipna=True), m.max(axis=1, skipna=True)
+    return pd.Series(np.where(hi <= 0, "0", np.where(lo >= 1, "1", "mixed")), index=df.index)
+
+
+def envelope_classes(df: pd.DataFrame) -> pd.DataFrame:
+    """(spot class, standby, policy label) of each row: the F1 envelope families."""
+    sb = pd.Series(0, index=df.index)
+    for r in ("aggregated", "prefill", "decode"):
+        if f"{r}_standby" in df.columns:
+            sb = sb + df[f"{r}_standby"].fillna(0).astype(int)
+    pol = df["policy"].astype(str)
+    if "replace_at" in df.columns:
+        ra = df["replace_at"].fillna("").astype(str)
+        pol = pd.Series(np.where(ra != "", pol + "@" + ra, pol), index=df.index)
+    return pd.DataFrame({"spot_class": spot_class(df), "standby_n": sb, "policy_label": pol}, index=df.index)
+
+
+def f1_envelope(df: pd.DataFrame, slo: str, q_min: float, *, failure_mode: str = "long_horizon") -> pd.DataFrame:
+    """F1 envelopes (search-v3 §3.12): per (cell, spot class, standby, policy) the envelope point
+    is **chosen on the selection reps** (argmin_J with Q ≥ q_min, the c_F rule) and **evaluated
+    on the held-out reps** (a min over held-out estimates would be a winner's curse). The
+    all-on-demand line uses the same procedure on the failure-free rows of spot-free candidates
+    (one row per failure-free cell, policy_label "all_on_demand")."""
+    cc = cand_col(df)
+    out = []
+
+    def one(rows: pd.DataFrame, keys: dict, mode: str):
+        ex = incomplete_candidates(df, mode, list(rows["meta_cell"].unique()))
+        sel = _per_rep(rows[rows["split"] == "selection"], slo, cc)
+        c = argmin_J(sel, slo, q_min, exclude=ex) if len(sel) else None
+        rec = dict(keys, mode=mode, chosen=c, n_candidates=int(rows[cc].nunique()))
+        if c is None:
+            rec.update(J_sel=math.nan, J=math.nan, J_lo=math.nan, J_hi=math.nan, Q=math.nan, n_heldout=0,
+                       feasible=False)
+        else:
+            s = rows[(rows[cc] == c) & (rows["split"] == "selection")]
+            h = rows[(rows[cc] == c) & (rows["split"] == "heldout")]
+            est = ratio_ci_delta(h["cost"], h[f"n_slo__{slo}"]) if len(h) else None
+            rec.update(J_sel=J_of(s, slo), J=est.value if est else math.nan, J_lo=est.lo if est else math.nan,
+                       J_hi=est.hi if est else math.nan, Q=Q_of(h, slo) if len(h) else math.nan, n_heldout=len(h),
+                       feasible=True)
+        out.append(rec)
+
+    fail = ok_rows(df, failure_mode)
+    if len(fail):
+        f2 = pd.concat([fail, envelope_classes(fail)], axis=1)
+        for (cell, sc, sb, pl), g in f2.groupby(["meta_cell", "spot_class", "standby_n", "policy_label"], sort=True):
+            one(g, {"cell": cell, "spot_class": sc, "standby_n": int(sb), "policy_label": pl}, failure_mode)
+    ff = ok_rows(df, "failure_free")
+    if len(ff):
+        ff = ff[spot_free_mask(ff)]
+        for cell, g in ff.groupby("meta_cell", sort=True):
+            one(g, {"cell": cell, "spot_class": "0", "standby_n": 0, "policy_label": "all_on_demand"}, "failure_free")
+    return pd.DataFrame(out)

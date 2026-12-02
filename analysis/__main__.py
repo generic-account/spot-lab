@@ -131,6 +131,16 @@ def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = 
         reg = [E.regret(df, c, slo, q_min, resamples=resamples).as_dict() for c in cells]
         pd.DataFrame(reg).to_csv(out / "regret.csv", index=False)
         res["regret"] = reg
+        # search-v3 §3.12: F2 per variant class (+ pooled, labeled) and F1 envelopes chosen on
+        # selection reps, evaluated on held-out reps.
+        if (E.variant_classes(df) != "").any():
+            rv = pd.concat([E.regret_by_variant(df, c, slo, q_min, resamples=resamples) for c in cells],
+                           ignore_index=True)
+            rv.to_csv(out / "regret_by_variant.csv", index=False)
+            res["regret_by_variant"] = rv.to_dict("records")
+        env = E.f1_envelope(df, slo, q_min)
+        env.to_csv(out / "f1_envelope.csv", index=False)
+        res["f1_envelope"] = env.to_dict("records")
         par = []
         cv = []
         for c in cells:

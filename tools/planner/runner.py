@@ -288,7 +288,8 @@ class Runner:
         r.err_f.close()
         line, key = r.line, r.line["planner_key"]
         meta = line["meta"]
-        entry = {"planner_key": key, "meta": meta, "wall_s": time.time() - r.t0}
+        entry = {"planner_key": key, "meta": meta, "wall_s": time.time() - r.t0,
+                 "plan_dir": str(Path(self.o.plan_dir).resolve())}
         stderr = (r.work / "stderr.log").read_text(errors="replace")
         if rc == 0 and (r.work / "manifest.json").exists():
             m = json.loads((r.work / "manifest.json").read_text())
