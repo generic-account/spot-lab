@@ -36,17 +36,34 @@ def ff_table(df: pd.DataFrame, slo: str, split: str = "selection") -> pd.DataFra
 
 
 def _rk_lookup(plan_dir: Path, refstats, analytic_rk: bool):
-    """r_k per (candidate, cell): from a reference-stats JSON {cell: {candidate_key: {"r_k": {k: rate}}}}
-    (the output of the needed Rust CLI, see estimators.REFERENCE_STATS_CLI), or — labeled
-    approximation — the analytic single-pool rates for the candidate's spot fleet."""
-    if refstats is not None:
-        table = json.loads(Path(refstats).read_text())
+    """r_k per (candidate, cell), in order of precedence:
+
+    * ``refstats``: a JSON {cell: {candidate_key: <refstats.v1 path> | {"r_k": {k: rate}}}};
+    * the plan's own reference statistics (``plan.json`` "refstats", written by the planner with
+      ``--refstats-bin``: spotlab-refstats per candidate fleet and hazard cell);
+    * ``analytic_rk``: labeled approximation, the analytic single-pool rates for the spot fleet.
+    """
+    def from_table(table: dict, base: Path):
+        cache = {}
 
         def f(cand, cell):
             e = (table.get(cell["key"]) or {}).get(cand)
-            return {int(k): float(v) for k, v in e["r_k"].items()} if e else None
+            if e is None:
+                return None
+            if isinstance(e, str):
+                p = Path(e) if Path(e).is_absolute() else base / e
+                if p not in cache:
+                    cache[p] = E.load_reference_stats(p)["r_k"]
+                return cache[p]
+            return {int(k): float(v) for k, v in (e.get("r_k_per_s") or e["r_k"]).items()}
 
         return f
+
+    if refstats is not None:
+        return from_table(json.loads(Path(refstats).read_text()), Path(refstats).parent)
+    plan_refstats = json.loads((plan_dir / "plan.json").read_text()).get("refstats") or {}
+    if plan_refstats and not analytic_rk:
+        return from_table(plan_refstats, plan_dir)
     if analytic_rk:
         cands = pd.read_parquet(plan_dir / "candidates.parquet").set_index("candidate_key")
 
@@ -63,7 +80,11 @@ def _rk_lookup(plan_dir: Path, refstats, analytic_rk: bool):
             return E.analytic_r_k(params, float(cell["h_per_instance_day"]), max(n, 1))
 
         return g
-    return lambda cand, cell: E.run_reference_stats()
+    def missing(cand, cell):
+        raise E.RefStatsError("no r_k: plan without reference statistics (re-plan with --refstats-bin), "
+                              "or pass --refstats / --analytic-rk\n" + E.REFERENCE_STATS_CLI)
+
+    return missing
 
 
 def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = None, refstats=None,
@@ -125,7 +146,8 @@ def main(argv=None) -> int:
     p.add_argument("--q-min", type=float, required=True)
     p.add_argument("--resamples", type=int, default=2000)
     p.add_argument("--plan", type=Path, help="plan dir (plan.json cells) for first-order estimates")
-    p.add_argument("--refstats", type=Path, help="reference stats JSON {cell: {candidate: {r_k}}}")
+    p.add_argument("--refstats", type=Path, help="reference stats JSON {cell: {candidate: <refstats.v1 path> | {r_k}}} "
+                                                  "(default: the plan's own, plan.json 'refstats')")
     p.add_argument("--analytic-rk", action="store_true", help="labeled approximation of r_k (no Rust refstats)")
     a = ap.parse_args(argv)
     if a.cmd == "ledger":

@@ -42,7 +42,7 @@ def binary_run_fn(bin_path: Path, work: Path, cwd: Optional[Path] = None) -> Cal
 
 def calibrate(spec_path: Path, opts: P.Options, run_fn: Callable[[dict, int], dict], *,
               initial_rate: float = 0.01, max_iter: int = 10) -> dict:
-    spec = P.load_spec(spec_path)
+    spec = P.load_spec(spec_path, opts.root)
     comp = spec["workload"].get("composition") or {}
     if comp.get("op") != "sessions" or comp.get("rate") != "calibrate":
         raise P.PlanError("calibrate: workload composition is not sessions with rate = 'calibrate'")

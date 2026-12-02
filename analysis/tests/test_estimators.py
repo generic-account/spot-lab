@@ -1,6 +1,7 @@
 """Estimator math on synthetic ledgers with known answers."""
 import json
 import math
+import sys
 
 import numpy as np
 import pandas as pd
@@ -155,9 +156,48 @@ def test_first_order_known_answer():
     assert fo.tail_rate_uncovered == pytest.approx(1e-6) and fo.label == "first-order"
 
 
-def test_reference_stats_stub():
-    with pytest.raises(NotImplementedError, match="spotlab-refstats"):
-        E.run_reference_stats()
+FAKE_REFSTATS = r'''
+import json, sys
+a = sys.argv[1:]
+toml, h, d, out = a[0], float(a[a.index("--horizon-s") + 1]), float(a[a.index("--replace-delay-s") + 1]), a[a.index("--out") + 1]
+open(__file__ + ".log", "a").write(toml + "\n")
+if "FAIL" in open(toml).read():
+    sys.stderr.write("boom\n"); sys.exit(2)
+json.dump({"schema": "refstats.v1", "run_config_hash": "0123456789abcdef", "horizon_s": h, "replace_delay_s": d,
+           "fleet": [{"pool": "p5.48xlarge|us-east-1a|spot", "key_ns": 0, "slot": 0}],
+           "r_k_per_s": {"1": 1e-4, "2": 2e-5}, "age_at_kill_s": [10.0, 5000.0, 20.0],
+           "realized_h_per_instance_day": {"p5.48xlarge|us-east-1a|spot": 3.0}}, open(out, "w"))
+'''
+
+
+def fake_refstats_bin(dir_) -> "Path":
+    from pathlib import Path
+
+    p = Path(dir_) / "spotlab-refstats"
+    p.write_text(f"#!{sys.executable}\n" + FAKE_REFSTATS)
+    p.chmod(0o755)
+    return p
+
+
+def test_run_reference_stats_fake_bin(tmp_path):
+    exe = fake_refstats_bin(tmp_path)
+    run = tmp_path / "run.toml"
+    run.write_text('schema = "run.v2"\n')
+    d = E.run_reference_stats(run, 86400.0, 300.0, tmp_path / "s.json", bin=exe)
+    assert d["r_k"] == {1: 1e-4, 2: 2e-5} and d["schema"] == "refstats.v1" and d["replace_delay_s"] == 300.0
+    assert E.load_reference_stats(tmp_path / "s.json")["age_at_kill_s"] == [10.0, 5000.0, 20.0]
+    run.write_text("FAIL\n")
+    with pytest.raises(E.RefStatsError, match="exit 2: boom"):
+        E.run_reference_stats(run, 1.0, 1.0, tmp_path / "t.json", bin=exe)
+    with pytest.raises(E.RefStatsError, match="spotlab-refstats <run.toml>"):
+        E.run_reference_stats(run, 1.0, 1.0, tmp_path / "t.json", bin=tmp_path / "missing")
+
+
+def test_default_refstats_bin(monkeypatch):
+    monkeypatch.setenv("SPOTLAB_REFSTATS", "/x/y")
+    assert str(E.default_refstats_bin()) == "/x/y"
+    monkeypatch.delenv("SPOTLAB_REFSTATS")
+    assert E.default_refstats_bin().parts[-2:] == ("bin", "spotlab-refstats")
 
 
 def test_cvar90_daily_blocks_and_pareto_table():

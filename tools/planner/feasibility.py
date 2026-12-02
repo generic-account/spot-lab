@@ -52,6 +52,10 @@ class Context:
     workload: dict  # catalog.workload_stats
     registry: dict
     workspace_frac: float = 0.10  # IL fallback only: 1 − gpu_memory_utilization
+    # "auto": [engine].hardware = "auto" (spotlab-run derives the IL hardware from the provider
+    # catalog + GPU spec; no per-shape IL hardware TOML). "registry": the registry's IL hardware
+    # name is written and its gpus_per_node must equal the instance's GPUs.
+    il_hardware_mode: str = "auto"
 
 
 @dataclass
@@ -111,15 +115,20 @@ def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
             der["gpus_total"] = (n + rc.standby) * t.gpus
             if t.on_demand_per_hour is not None:
                 der["on_demand_usd_per_hour"] = (n + rc.standby) * t.on_demand_per_hour
-    # --- IL hardware (spotlab-run: IL gpus_per_node must equal the instance's GPUs)
+    # --- IL hardware. "auto": spotlab-run derives it (GPU spec must exist). Explicit hardware:
+    # the IL hardware's gpus_per_node must equal the instance's GPUs.
     il_hw = (ctx.registry.get("il_hardware") or {}).get(t.gpu)
     if il_hw is None:
         reasons.append(f"no_il_hardware:{t.gpu}")
-    else:
+    elif ctx.il_hardware_mode == "auto":
+        der["il_hardware"] = "auto"
+    elif ctx.il_hardware_mode == "registry":
         der["il_hardware"] = il_hw
         gpn = il_gpus_per_node(ctx.root, il_hw)
         if gpn is not None and gpn != t.gpus:
             reasons.append(f"il_hardware_gpus_per_node:{il_hw}={gpn}!={t.gpus}")
+    else:
+        raise ValueError(f"il_hardware_mode {ctx.il_hardware_mode!r}: 'auto' | 'registry'")
     # --- context (spotlab-run refuses meta.max_context != model.max_seq_len)
     meta_ctx = (ctx.workload.get("meta") or {}).get("max_context")
     if meta_ctx is not None and int(meta_ctx) != ctx.model.max_seq_len:
@@ -181,10 +190,10 @@ def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
 
 
 def check_pair(p: RoleChoice, d: RoleChoice, rp: RoleResult, rd: RoleResult) -> List[str]:
-    """P/D pair rules. spotlab-run has one [engine] (hardware, spec, KV block size) per run, so
-    both roles must run on the same IL hardware; KV layouts are compatible when the model, KV
-    precision and block size are shared (always true here) — TP may differ."""
+    """P/D pair rules. Roles may differ in hardware, TP and KV capacity: the planner writes
+    per-role `[engine.prefill]` / `[engine.decode]` tables. KV layouts are compatible when the
+    model, KV precision and block size are shared (always true here)."""
     reasons = []
-    if rp.derived.get("il_hardware") != rd.derived.get("il_hardware"):
-        reasons.append("pd_hardware_mismatch(single [engine].hardware)")
+    if rp.derived.get("block_size") != rd.derived.get("block_size"):
+        reasons.append("pd_block_size_mismatch")
     return reasons

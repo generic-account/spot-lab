@@ -7,7 +7,7 @@
 #   python -m analysis report      runs/ff_tiny --slo interactive --q-min 0.0
 #
 # The search also lists shapes that static feasibility rejects (TP 3 does not divide 8 GPUs or
-# the 32 attention heads; g6e/L40S has no IL hardware TOML), so candidates.parquet shows reasons.
+# the 32 attention heads; g6e/L40S has no GPU spec for hardware = "auto"), so candidates.parquet shows reasons.
 # silicon_frac_min is 0 (default): extrapolation is labeled, not rejected. Every run's plan.jsonl
 # meta carries `measured_frac` (workload-weighted share of work inside AISim's measured ranges),
 # which the ledger keeps as the `measured_frac` column; set silicon_frac_min > 0 only as a
@@ -16,6 +16,7 @@ schema = "experiment.v2"
 name = "ff-tiny"
 model = "llama-3.1-8b"
 provider = "providers/aws.toml"
+defaults = "experiments/defaults.toml"   # lifecycle defaults (data/lifecycle/lifecycle_constants.json)
 
 [timing]
 backend = "vllm"
@@ -65,15 +66,13 @@ spot_fraction = [1.0]
 standby = [0]
 policy = ["drain"]
 
-[lifecycle]
-boot_s = [120]
-init_s = [90]
-promotion_latency_s = [30]
+[lifecycle]                          # omitted keys come from experiments/defaults.toml:
+                                     # pending_s 15, boot_s 120 (vllm), init_s 35 (llama-3.1-8b,
+                                     # warm), promotion_latency_s 5
 standby_weights_resident = [true]
 
-[network]
-weight_source_gbps = [10]
-deser_gbps = [40]
+[network]                            # defaults: weight_source_per_client_gbps = ["catalog"],
+                                     # weight_source_aggregate_gbps = ["inf"], deser_gbps = [40]
 
 [environment]
 discount = [0.6]

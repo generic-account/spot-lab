@@ -423,15 +423,19 @@ replicas = [1, 2, 4, 8, 16]
 spot_fraction = [0.0, 0.5, 1.0]
 standby = [0, 1]
 policy = ["drain", "replay", "overprovision_fallback"]
+replace_at = ["kill", "notice"]      # optional candidate dimension; drain / replay only
 
 [lifecycle]                          # each list is a sweep axis
+pending_s = [15]
 boot_s = [120]
 init_s = [90]
 promotion_latency_s = [30]
 standby_weights_resident = [true]
 
 [network]
-weight_source_gbps = [10]
+weight_source_per_client_gbps = ["catalog"]   # default; number | "catalog" | "per_instance"
+weight_source_aggregate_gbps = ["inf"]        # default; number | "inf"
+# deprecated: weight_source_gbps = [10]  (= per-client 10, aggregate "inf")
 deser_gbps = [40]
 parallel_streams = [8]
 burst_s = ["catalog"]
@@ -483,6 +487,10 @@ alternatives = { victim = ["count"], refund = ["none"], notice_lead_s = [30, 0],
   - λ_s is recorded in the manifest.
 - **`headline_cells`.** The planner refuses robustness runs unless the spec hash recorded when the first failure run was planned has a non-empty `headline_cells`.
 - **Notice override.** Experiment `[environment].notice` overrides the provider `[notice]`.
+- **Lifecycle defaults.** A top-level `defaults = "experiments/defaults.toml"` (generated from `data/lifecycle/lifecycle_constants.json` by `python -m tools.planner.defaults`) fills omitted `[lifecycle]` / `[network]` axes and resolves the tokens `"default"`, `"low"`, `"high"`, `"warm"`, `"cold"`, `"untuned"` and `"sweep"` (= low, default, high); `init_s` resolves by model id, `boot_s` by `[timing].backend`, `"per_instance"` per candidate instance type.
+- **Weight source.** The planner writes run.v2 `[network] weight_source = { per_client_gbps, aggregate_gbps }`.
+- **Engines.** The planner writes `[engine].hardware = "auto"` by default; P/D roles that differ get `[engine.prefill]` / `[engine.decode]` (hardware, spec, kv_blocks, scheduler).
+- **Event-conditioned runs.** Both arms carry `[pair]` (pair_id, arm, k, t0_index, t0_s, h_rec_s). With `spotlab-refstats`, the planner computes reference statistics once per (candidate fleet, hazard cell) and points the event arm's `process.age_file` at them.
 - **Optional sections.** For `modes = ["failure_free"]`, `[environment]`, `[robustness]` and `[runs].long_horizon` are optional.
 
 ---
