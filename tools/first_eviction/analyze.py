@@ -79,15 +79,25 @@ def analyze(d: Path) -> dict:
             repl.setdefault(i["cause_instance"], []).append(i)
     promotes = {e["instance"]: e["t_s"] for e in evs if e["kind"] == "promote"}
     timelines = []
-    for i in insts:
+    used: set[int] = set()
+    for i in sorted(insts, key=lambda x: x["id"]):
         if i["end_kind"] != "provider_kill":
             continue
         rs = sorted(repl.get(i["id"], []), key=lambda x: x["launched_s"])
         r = rs[0] if rs else None
-        # Capacity back = earliest of a replacement's ready and a standby promoted for it.
-        ready = r["ready_s"] if r else None
-        if r is not None and r["id"] in promotes:
-            ready = r["promoted_s"] if r["promoted_s"] is not None else ready
+        # Capacity back: a standby promoted at this instance's notice (OverprovisionFallback)
+        # serves from its promoted_s; otherwise the replacement's first ready (a replacement
+        # standby's ready is not serving capacity and is ignored).
+        ready = None
+        # One promotion covers one noticed active instance (lowest id first).
+        cover = [p for p, t in promotes.items()
+                 if i["noticed_s"] is not None and t == i["noticed_s"] and p not in used
+                 and by_id[p]["promoted_s"] is not None]
+        if cover and not i["standby"]:
+            used.add(cover[0])
+            ready = by_id[cover[0]]["promoted_s"]
+        elif r is not None and not r["standby"]:
+            ready = r["ready_s"]
         timelines.append({
             "inst": i["id"], "slot": i["slot"], "standby": i["standby"],
             "notice_s": i["noticed_s"], "kill_s": i["ended_s"],
