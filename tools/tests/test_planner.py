@@ -523,6 +523,33 @@ def test_event_conditioned_refstats_age_files_and_pair(tmp_path):
     assert f(cand, cell) == {1: 1e-4, 2: 2e-5}
 
 
+def test_robustness_alternatives_pair_with_baseline_failure_free(tmp_path):
+    """Finding 4: alternative cells (victim=count changes the ff [environment]) point at the
+    baseline's failure-free cell, which has runs."""
+    s = P.plan(_fail_spec(tmp_path), _opts(tmp_path / "plan"))
+    lines = [json.loads(l) for l in (tmp_path / "plan/plan.jsonl").read_text().splitlines()]
+    ffk = {l["meta"]["cell"] for l in lines if l["mode"] == "failure_free"}
+    alt = [l for l in lines if l["mode"] == "long_horizon" and l["meta"]["robustness_alt"]]
+    assert {l["meta"]["robustness_alt"] for l in alt} == {"victim=count", "refund=none"}
+    assert all(l["meta"]["ff_cell"] in ffk for l in alt)
+
+
+def test_event_conditioned_default_k_covers_rate_mass(tmp_path):
+    """Finding 6: without an explicit k, every k with ≥ 1% of Σ r_k is planned (fake refstats:
+    r_1 = 1e-4, r_2 = 2e-5); an explicit k = [1] leaves 17% uncovered and warns."""
+    exe = _fake_bin(tmp_path)
+    spec = _fail_spec(tmp_path, heads="[]")
+    s = P.plan(spec, _opts(tmp_path / "p1", refstats_bin=exe))
+    assert any("uncovered cluster-rate share" in w for w in s["warnings"])
+    spec.write_text(spec.read_text().replace("k = [1], ", ""))
+    s = P.plan(spec, _opts(tmp_path / "p2", refstats_bin=exe))
+    lines = [json.loads(l) for l in (tmp_path / "p2/plan.jsonl").read_text().splitlines()]
+    assert {l["meta"]["pair"]["k"] for l in lines if l["mode"] == "event_conditioned"} == {1, 2}
+    assert not any("uncovered" in w for w in s["warnings"])
+    assert P.ec_k_set({"k_min_rate_share": 0.2}, Path(s["refstats"][s["cells"][0]["key"]].popitem()[1]))[0] == [1]
+    assert P.ec_k_set({}, None) == ([1], "")
+
+
 def test_refstats_failure_is_a_plan_error(tmp_path):
     exe = _fake_bin(tmp_path)
     spec = _fail_spec(tmp_path, heads="[]")

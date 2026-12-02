@@ -179,6 +179,15 @@ class Candidate:
             n += int(res.derived.get("spot_instances", 0)) + int(res.derived.get("standby_instances", 0))
         return n
 
+    def spot_types(self) -> List[str]:
+        """Instance types with ≥ 1 spot (or standby) instance: one spot pool each."""
+        out = set()
+        for role, res in self.results.items():
+            n = int(res.derived.get("spot_instances", 0)) + int(res.derived.get("standby_instances", 0))
+            if n > 0 and role in self.roles:
+                out.add(self.roles[role].instance_type)
+        return sorted(out)
+
     def pools(self, zone: str) -> List[str]:
         out = []
         for rc in self.roles.values():
@@ -396,14 +405,18 @@ class Cell:
     # Event arms carry a hazard-dependent age sample (refstats age_at_kill_s): pairs are then
     # per hazard cell instead of shared across cells with equal failure-free sections.
     ec_hazard: bool = False
+    # Robustness alternatives: the baseline cell's environment for the failure-free sections.
+    ff_environment: Optional[dict] = None
 
     def env_section(self) -> dict:
         """run.v2 [environment] for failure runs (process + all scalar axes)."""
         return copy.deepcopy(self.environment)
 
     def ff_env_section(self) -> dict:
-        """Failure-free [environment]: no process; only keys valid for every process."""
-        e = self.environment
+        """Failure-free [environment]: no process; only keys valid for every process. A
+        robustness alternative uses its baseline's (``ff_environment``): c_A is
+        failure-agnostic, so it pairs with the baseline's failure-free runs (finding 4)."""
+        e = self.ff_environment if self.ff_environment is not None else self.environment
         out = {"process": {"name": "none"}, "discount": float(e.get("discount", 0.6))}
         for k in ("victim", "availability", "notice"):
             if k in e:
@@ -610,6 +623,7 @@ def robustness_cells(spec: dict, cells: List[Cell], opts: Options) -> List[Cell]
             for comp in sorted(alts):
                 for v in alts[comp]:
                     c = copy.deepcopy(base)
+                    c.ff_environment = copy.deepcopy(base.environment)
                     c.alt = f"{comp}={v}"
                     c.headline = base.key
                     e = c.environment
@@ -753,6 +767,39 @@ def ensure_refstats(cfg: dict, out: Path, opts: Options, weight_bytes: float) ->
     except E.RefStatsError as e:
         raise PlanError(str(e)) from e
     return js.resolve()
+
+
+K_COVERAGE_MIN_SHARE = 0.01
+
+
+def ec_k_set(ec: dict, age_file) -> Tuple[List[int], str]:
+    """Event-conditioned k values (arch §6.4; finding 6). Explicit ``k`` is used as given, minus
+    k values the reference statistics never observed (their victim composition is undefined).
+    By default, every k whose cluster rate is ≥ ``k_min_rate_share`` (default 1%) of the total
+    rate Σ r_k, so the uncovered tail stays below that share; without reference statistics, [1].
+    Returns (ks, warning or "")."""
+    share = float(ec.get("k_min_rate_share", K_COVERAGE_MIN_SHARE))
+    r_k: Dict[int, float] = {}
+    if age_file is not None:
+        d = json.loads(Path(age_file).read_text())
+        r_k = {int(k): float(v) for k, v in (d.get("r_k_per_s") or {}).items() if float(v) > 0}
+    total = sum(r_k.values())
+    if "k" in ec:
+        ks = [int(k) for k in _as_list(ec["k"])]
+        if not r_k:
+            return ks, ""
+        drop = [k for k in ks if k not in r_k]
+        ks = [k for k in ks if k in r_k]
+        unc = sum(v for k, v in r_k.items() if k not in ks) / total
+        msgs = []
+        if drop:
+            msgs.append(f"k {drop} never observed in the reference statistics: dropped")
+        if unc > share:
+            msgs.append(f"uncovered cluster-rate share {unc:.3g} > {share:g}: first-order J is a lower bound")
+        return ks, "; ".join(msgs)
+    if not r_k:
+        return [1], ""
+    return sorted(k for k, v in r_k.items() if v >= share * total), ""
 
 
 HAZARD_FREE_PROCESSES = ("none", "event_conditioned", "scripted")
@@ -1059,7 +1106,14 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                 h_ref = refund_horizon_s(Path(cell.provider))
                 period = float(ctx.workload.get("duration_s") or 86400.0)
                 lo = float(spec["windows"].get("t_warm_s", 0.0)) + h_ref
-                for k in _as_list(ec.get("k", [1])):
+                ks, why = ec_k_set(ec, age_file)
+                if why:
+                    warnings.append(f"event_conditioned {cand.key} cell {cell.key}: {why}")
+                ec_unsupported = ""
+                if age_file is None and len(cand.spot_types()) > 1:
+                    ec_unsupported = ("event_conditioned: victim composition undefined without reference "
+                                      "statistics for a fleet with several spot pools (finding 2)")
+                for k in ks:
                     for j in range(t0_per_k):
                         split = "selection" if j < half else "heldout"
                         rep = (j % max(n_sel, 1)) if split == "selection" else n_sel + ((j - half) % max(n_ho, 1))
@@ -1082,7 +1136,10 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                                      pair=dict(pair, cost_window=list(window)))
                             if age_file is not None:
                                 m["refstats"] = str(age_file)
-                            add(cfg, m)
+                            if ec_unsupported:
+                                add(cfg, m, "unsupported", ec_unsupported)
+                            else:
+                                add(cfg, m)
     # Spliced workloads must cover every run's horizon (else the fleet idles after the last copy).
     dur = ctx.workload.get("duration_s")
     short = [r for r in runs.values() if (r.config["workload"].get("composition") or {}).get("op") == "splice"

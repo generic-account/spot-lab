@@ -462,7 +462,7 @@ seed_base = 20261201
 n_selection = 10
 n_heldout = 10
 long_horizon = { min_losses = 30, min_regime_cycles = 20, ci_halfwidth = 0.05 }
-event_conditioned = { k = [1, 2, 4], t0_per_k = 30, h_rec_s = 3600 }
+event_conditioned = { k = [1, 2, 4], t0_per_k = 30, h_rec_s = 3600 }   # k optional: default every k with r_k ≥ k_min_rate_share (0.01) of Σ r_k (refstats), else [1]
 artifacts = { requests = "none", flows = "none" }   # "none" | "sample:<frac>" | "full"
 
 [budget]
