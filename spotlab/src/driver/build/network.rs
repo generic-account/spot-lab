@@ -1,0 +1,143 @@
+//! Instance NICs and the P/D hand-off network.
+
+use super::*;
+
+/// The NIC of `ty` as IL's node-shared `[memory.nic]` (arch §8.6), in bytes/s scaled by the
+/// transport efficiency: a total edge at the sustained rate (burstable types: the baseline), and
+/// IP / RDMA sub-cap edges when the catalog gives either cap (an unknown one defaults to the
+/// total). Burstable types (`burst_gbps > baseline_gbps`, `burst_s > 0`; `[network].burst_s`
+/// overrides the catalog duration) also get the burst terms the driver applies at launch.
+///
+/// With P/D hand-offs over the NICs (`handoff.protocol`), the NIC names the hand-off protocol
+/// and per-flow cap, and always has both sub-caps (an unknown one at the NIC total).
+pub(super) fn nic_of(
+    ty: &spotlab_core::InstanceTypeSpec,
+    cfg: &RunConfig,
+    eff: f64,
+    handoff: &HandoffNet,
+) -> Result<(NicTemplate, Option<NicBurst>), String> {
+    let b = |g: f64| gbps_to_bytes(g) * eff;
+    let burst_s = match &cfg.network.burst_s {
+        None => None,
+        Some(toml::Value::String(s)) if s == "catalog" => None,
+        Some(toml::Value::Float(x)) => Some(*x),
+        Some(toml::Value::Integer(x)) => Some(*x as f64),
+        Some(v) => return Err(format!("network.burst_s {v}: a number of seconds or \"catalog\"")),
+    };
+    let burst = ty.burst.as_ref().and_then(|t| {
+        let d = burst_s.unwrap_or(t.burst_s);
+        (t.burst_gbps > t.baseline_gbps && d > 0.0).then(|| NicBurst {
+            burst_bytes_per_s: b(t.burst_gbps),
+            baseline_bytes_per_s: b(t.baseline_gbps),
+            burst_s: d,
+        })
+    });
+    let total = ty
+        .burst
+        .as_ref()
+        .map_or(ty.nic_total_gbps, |t| t.baseline_gbps.min(ty.nic_total_gbps));
+    let caps = &ty.nic_protocol_cap_gbps;
+    let mut protocols = BTreeMap::new();
+    if caps.ip.is_some() || caps.rdma.is_some() || handoff.protocol.is_some() {
+        protocols.insert("ip".to_string(), b(caps.ip.unwrap_or(ty.nic_total_gbps)));
+        protocols.insert("rdma".to_string(), b(caps.rdma.unwrap_or(ty.nic_total_gbps)));
+    }
+    let nic = NicTemplate {
+        bandwidth: b(total),
+        latency: 0.0,
+        protocols,
+        default_protocol: None,
+        handoff_protocol: handoff.protocol.clone(),
+        handoff_flow_cap: handoff.protocol.as_ref().and(handoff.cap),
+    };
+    nic.validate()?;
+    Ok((nic, burst))
+}
+
+/// Resolved `[network].handoff_protocol` of a run (see the config module docs).
+#[derive(Clone, Debug)]
+pub struct HandoffNet {
+    /// NIC protocol of P/D hand-offs; `None` = off (IL's template-link route).
+    pub protocol: Option<String>,
+    /// Per-flow cap of one hand-off, bytes/s (× transport efficiency); `None` = uncapped.
+    pub cap: Option<f64>,
+    /// Manifest `components.handoff`.
+    pub info: Value,
+    pub warnings: Vec<String>,
+}
+
+/// Resolves `[network].handoff_protocol` for the candidate's roles: off for an aggregated
+/// candidate or `"off"`; `"auto"` = `"rdma"` when every role's type has a catalog RDMA sub-cap
+/// (EFA), else `"ip"`. The per-flow cap is min over roles of TP × the per-stream limit: IP the
+/// catalog single-flow limit outside a placement group; RDMA the catalog single-flow RDMA limit,
+/// else the per-GPU share of the RDMA sub-cap (or NIC total).
+pub fn handoff_net(requested: &str, plans: &[RolePlan], eff: f64) -> Result<HandoffNet, String> {
+    let pd = plans.iter().any(|p| p.role == Role::Prefill);
+    let mut warnings = Vec::new();
+    let (protocol, why) = match requested {
+        "off" => (None, "off".to_string()),
+        _ if !pd => (None, "aggregated candidate: no hand-offs".to_string()),
+        "auto" => {
+            if plans.iter().all(|p| p.ty.nic_protocol_cap_gbps.rdma.is_some()) {
+                (Some("rdma"), "auto: every role's type has a catalog RDMA (EFA) sub-cap".into())
+            } else {
+                (Some("ip"), "auto: a role's type has no catalog RDMA sub-cap".into())
+            }
+        }
+        "ip" | "rdma" => (Some(requested), "config".to_string()),
+        x => {
+            return Err(format!(
+                "network.handoff_protocol {x:?}: \"auto\", \"ip\", \"rdma\" or \"off\""
+            ))
+        }
+    };
+    let mut roles = Vec::new();
+    let mut cap: Option<f64> = None;
+    if let Some(proto) = protocol {
+        for p in plans {
+            let ty = &p.ty;
+            let caps = &ty.nic_protocol_cap_gbps;
+            let (sub_cap, per_stream, from) = if proto == "rdma" {
+                if caps.rdma.is_none() {
+                    warnings.push(format!(
+                        "network.handoff_protocol = \"rdma\": {} has no catalog RDMA sub-cap \
+                         (assumed the NIC total)",
+                        ty.name
+                    ));
+                }
+                let sub = caps.rdma.unwrap_or(ty.nic_total_gbps);
+                match ty.single_flow_gbps.rdma {
+                    Some(g) => (sub, Some(g), "catalog single_flow_gbps.rdma"),
+                    None => (sub, Some(sub / f64::from(ty.gpus)), "per-GPU share of the RDMA sub-cap"),
+                }
+            } else {
+                let sub = caps.ip.unwrap_or(ty.nic_total_gbps);
+                match ty.single_flow_gbps.ip {
+                    Some(g) => (sub, Some(g), "catalog single_flow_gbps.ip"),
+                    None => (sub, None, "none (no catalog IP single-flow limit)"),
+                }
+            };
+            let streams = p.cfg.tp;
+            let role_cap = per_stream.map(|g| gbps_to_bytes(g * f64::from(streams)) * eff);
+            if let Some(c) = role_cap {
+                cap = Some(cap.map_or(c, |x: f64| x.min(c)));
+            }
+            roles.push(json!({
+                "role": p.role.to_string(), "instance_type": ty.name,
+                "protocol_sub_cap_bytes_per_s": gbps_to_bytes(sub_cap) * eff,
+                "per_stream_gbps": per_stream, "per_stream_from": from, "streams": streams,
+                "flow_cap_bytes_per_s": role_cap,
+            }));
+        }
+    }
+    let info = json!({
+        "requested": requested, "resolved": protocol, "why": why,
+        "flow_cap_bytes_per_s": cap, "roles": roles,
+    });
+    Ok(HandoffNet {
+        protocol: protocol.map(str::to_string),
+        cap,
+        info,
+        warnings,
+    })
+}

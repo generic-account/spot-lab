@@ -1,0 +1,160 @@
+//! Provider, per-role packing (instances, spot / standby split), fleet and pool universe, and
+//! the warm-start slots shared with `spotlab-refstats`.
+
+use super::*;
+
+/// The provider model of a run (with the `[environment].notice` override) and its nominal
+/// notice lead.
+pub fn provider_of(cfg: &RunConfig, base: &Path) -> Result<(ProviderModel, f64), String> {
+    let pspec = ProviderSpec::load(resolve(base, &cfg.provider)).map_err(|e| e.to_string())?;
+    let mut provider = pspec
+        .build(cfg.environment.discount)
+        .map_err(|e| e.to_string())?;
+    let mut nominal_lead = pspec.notice.lead_s;
+    if let Some(n) = &cfg.environment.notice {
+        provider.notice = Arc::new(
+            LeadMixture::new(n.lead_s, n.p_zero, DeadlineAction::Terminate)
+                .map_err(|e| e.to_string())?,
+        );
+        nominal_lead = n.lead_s;
+    }
+    Ok((provider, nominal_lead))
+}
+
+/// One role's packing (arch §10.1).
+#[derive(Clone, Debug)]
+pub struct RolePlan {
+    pub role: Role,
+    pub ty: InstanceTypeSpec,
+    pub cfg: RoleConfig,
+    /// Replicas per instance.
+    pub rpi: u32,
+    /// Active instances, of which the first `n_spot` are spot.
+    pub n_inst: u32,
+    pub n_spot: u32,
+}
+
+/// Packs every role of the candidate onto its instance type (see the module docs).
+pub fn plan_roles(cfg: &RunConfig, catalog: &Catalog) -> Result<Vec<RolePlan>, String> {
+    let mut out = Vec::new();
+    for (role, rc) in cfg.candidate.roles()? {
+        let ty = catalog
+            .instance_type(&rc.instance_type)
+            .ok_or_else(|| format!("instance type {} not in the catalog", rc.instance_type))?
+            .clone();
+        if rc.tp == 0 || ty.gpus % rc.tp != 0 {
+            return Err(format!("tp {} must divide {} GPUs", rc.tp, ty.gpus));
+        }
+        let rpi = rc.replicas_per_instance.unwrap_or(ty.gpus / rc.tp);
+        if rpi == 0 || rpi > ty.gpus / rc.tp || rc.replicas % rpi != 0 || rc.replicas == 0 {
+            return Err(format!(
+                "role {role}: {} replicas do not pack into instances of {rpi} replicas",
+                rc.replicas
+            ));
+        }
+        let n_inst = rc.replicas / rpi;
+        let n_spot = (rc.spot_fraction * f64::from(n_inst)).round() as u32;
+        out.push(RolePlan {
+            role,
+            ty,
+            cfg: rc.clone(),
+            rpi,
+            n_inst,
+            n_spot,
+        });
+    }
+    Ok(out)
+}
+
+/// The warm-start fleet of `plans`: per role, its active instances (spot first) then its
+/// standby instances.
+pub fn fleet_of(cfg: &RunConfig, plans: &[RolePlan]) -> Result<Vec<FleetEntry>, String> {
+    let mut fleet = Vec::new();
+    for p in plans {
+        for j in 0..p.n_inst {
+            fleet.push(FleetEntry {
+                role: p.role,
+                market: if j < p.n_spot { Market::Spot } else { Market::OnDemand },
+                standby: false,
+                weights_resident: true,
+            });
+        }
+        let sb_market = match p.cfg.standby_market.as_deref() {
+            None | Some("spot") => Market::Spot,
+            Some("on_demand") => Market::OnDemand,
+            Some(m) => return Err(format!("standby_market {m:?}")),
+        };
+        for _ in 0..p.cfg.standby {
+            fleet.push(FleetEntry {
+                role: p.role,
+                market: sb_market,
+                standby: true,
+                weights_resident: cfg.lifecycle.standby_weights_resident,
+            });
+        }
+    }
+    Ok(fleet)
+}
+
+/// The run's sorted pool universe: `pool_universe`, or the spot and on-demand pools of every
+/// role's type.
+pub fn pool_universe_of(cfg: &RunConfig, plans: &[RolePlan]) -> Result<Vec<PoolKey>, String> {
+    let mut pool_universe: Vec<PoolKey> = if cfg.pool_universe.is_empty() {
+        let mut v = Vec::new();
+        for p in plans {
+            for m in [Market::Spot, Market::OnDemand] {
+                v.push(PoolKey::new(&p.ty.name, cfg.zone.clone(), m).map_err(|e| e.to_string())?);
+            }
+        }
+        v
+    } else {
+        cfg.pool_universe
+            .iter()
+            .map(|s| s.parse::<PoolKey>().map_err(|e| e.to_string()))
+            .collect::<Result<_, _>>()?
+    };
+    pool_universe.sort();
+    pool_universe.dedup();
+    Ok(pool_universe)
+}
+
+/// Ids and CRN slots of the warm-start fleet, in fleet order, as [`Driver::new`] assigns them:
+/// ids 0, 1, …; slot = the lowest free one of `(pool, key_ns)`. `type_of(role)` gives a role's
+/// instance type; every slot gets age `age_s`.
+pub fn warm_slots(
+    fleet: &[FleetEntry],
+    type_of: impl Fn(Role) -> Option<String>,
+    zone: &str,
+    age_s: f64,
+) -> Result<Vec<InstanceSlot>, String> {
+    let mut next: BTreeMap<(PoolKey, KeyNs), u32> = BTreeMap::new();
+    let mut out = Vec::with_capacity(fleet.len());
+    for (i, f) in fleet.iter().enumerate() {
+        let ty = type_of(f.role).ok_or_else(|| format!("fleet role {} has no spec", f.role))?;
+        let pool = PoolKey::new(&ty, zone.to_string(), f.market).map_err(|e| e.to_string())?;
+        let ns = if f.standby {
+            KeyNs::Standby(f.role)
+        } else {
+            KeyNs::Active(f.role)
+        };
+        let n = next.entry((pool.clone(), ns)).or_insert(0);
+        out.push(InstanceSlot {
+            instance: spotlab_core::InstanceId(i as u64),
+            pool,
+            key_ns: ns,
+            slot: *n,
+            age_s,
+        });
+        *n += 1;
+    }
+    Ok(out)
+}
+
+/// Warm-start fleet slots per pool (active and standby; all exposed to the victim mapping).
+pub fn pool_counts(slots: &[InstanceSlot]) -> BTreeMap<PoolKey, u32> {
+    let mut m = BTreeMap::new();
+    for s in slots {
+        *m.entry(s.pool.clone()).or_default() += 1;
+    }
+    m
+}

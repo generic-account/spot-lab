@@ -1,0 +1,538 @@
+//! Builds a [`Driver`] from a `run.v2` config, and the run's `manifest.json`.
+//!
+//! Packing (arch §10.1): each instance of a role hosts `GPUs / TP` replicas (or the validation
+//! override `replicas_per_instance`); instances = replicas ÷ replicas-per-instance (an integer);
+//! spot instances = round(spot_fraction × instances), the first ones by id; standby instances
+//! come on top. IL's hardware `gpus_per_node` must equal the instance's GPUs, so IL nodes are
+//! instances (`hardware = "auto"` derives it from the provider catalog: [`auto_hardware`]).
+//!
+//! Each role gets its own engine ([`super::config::EngineConfig::for_role`]): hardware, KV
+//! capacity, scheduler and AISim pricer; P/D pools are built with
+//! `Topology::from_disagg_per_pool` (IL patch 14). [`refstats`] reuses the provider, packing,
+//! fleet and environment builders for `spotlab-refstats`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use inference_lab::compute::StepPricer;
+use inference_lab::config::{
+    ClusterSpec, DisaggTopology, FabricConfig, FabricLink, HardwareConfig, LinkTemplate,
+    ModelSpec, NicTemplate, ParallelConfig, RouterConfig,
+};
+use inference_lab::simulation::{Engine, MigrationConfig, MigrationMode, Topology};
+use serde_json::{json, Value};
+use spotlab_core::workload::sources::{
+    NsMode, RequestComposition, RequestFile, RequestSource, SessionComposition, SessionFile,
+    SessionFormSource, Window,
+};
+use spotlab_core::{
+    key_hash, Availability, Catalog, DeadlineAction, EnvironmentProcess, InstanceSlot,
+    InstanceTypeSpec, IntraNode, KeyNs, KeyPart, LeadMixture, Market, PoolKey, ProviderModel,
+    ProviderSpec, Role, VictimModel,
+};
+
+use spotlab_core::env::{
+    ec_t0, AlwaysAvailable, CountVictim, EventConditioned, FitV2, FractionVictim,
+    RegimeCompound, RegimeCompoundSpec, Rho, TraceFile, TraceReplay, UnavailFallback, WindowStart,
+    Windowed, WindowedSpec,
+};
+
+use super::config::{resolve, RoleConfig, RunConfig};
+use super::doubles::ScriptedEnvironment;
+use super::{
+    add_weight_source, Driver, DriverInit, DriverParams, EcAges, FleetEntry, NicBurst, RoleSpec,
+    WeightLoad, Workload,
+};
+use crate::workload::blocks;
+
+mod engine;
+mod env;
+mod fleet;
+mod hardware;
+mod manifest;
+mod network;
+mod workload;
+
+pub use engine::*;
+pub use env::*;
+pub use fleet::*;
+pub use hardware::*;
+pub use manifest::*;
+pub use network::*;
+use workload::*;
+
+/// IL patches compiled into this build and used by the driver (arch §11.2).
+pub const IL_PATCHES: &[u32] = &[1, 2, 3, 4, 5, 6, 10, 11, 12, 14, 15, 16];
+
+/// Gbit/s → bytes/s.
+fn gbps_to_bytes(gbps: f64) -> f64 {
+    gbps * 1e9 / 8.0
+}
+
+/// What the manifest needs besides the config.
+#[derive(Clone, Debug)]
+pub struct BuildInfo {
+    pub rep_seed: u64,
+    pub pool_universe: Vec<PoolKey>,
+    pub router: Value,
+    pub workload: Value,
+    /// Per role: the weight-load model (manifest `components.weight_load`).
+    pub weight_load: Vec<Value>,
+    /// Per role: the resolved engine (manifest `components.engine`).
+    pub engines: Vec<Value>,
+    /// Configuration warnings (manifest `warnings`).
+    pub warnings: Vec<String>,
+    /// Resolved P/D hand-off routing (manifest `components.handoff`).
+    pub handoff: Value,
+    pub policy: String,
+    /// Resolved environment (process parameters, declared hazards, victim, availability).
+    pub environment: Value,
+    /// SPOTLAB: patch 7. Flow sharing: mode, class weights / priorities, per-flow cap of
+    /// hand-off and rec flows (manifest `components.flow_sharing`).
+    pub flow_sharing: Value,
+}
+
+/// Builds the driver. `base` resolves relative paths; `pricers` (AISim, per role) are optional —
+/// a role without one is priced by IL's roofline (bounds and tests only).
+pub fn build_driver(
+    cfg: &RunConfig,
+    base: &Path,
+    pricers: &RolePricers,
+) -> Result<(Driver, BuildInfo), String> {
+    let seed = rep_seed(cfg.seed_base, cfg.rep);
+    let mut warnings = Vec::new();
+    // ---- provider (+ experiment notice override)
+    let (provider, nominal_lead) = provider_of(cfg, base)?;
+    // ---- model
+    let model = load_model(&resolve(base, &cfg.engine.model))?;
+    // ---- roles, packing, fleet
+    let plans = plan_roles(cfg, &provider.catalog)?;
+    let mut clusters = Vec::new();
+    let mut scheds = Vec::new();
+    let mut roles = Vec::new();
+    let mut weight_load = Vec::new();
+    let mut engines = Vec::new();
+    let eff = cfg.network.transport_efficiency;
+    if !(eff > 0.0 && eff <= 1.0) {
+        return Err(format!("network.transport_efficiency {eff} must lie in (0, 1]"));
+    }
+    if !(cfg.network.deser_gbps > 0.0) {
+        return Err("network.deser_gbps must be > 0".into());
+    }
+    let wsrc = cfg.network.weight_source();
+    let aggregate = gbps_to_bytes(wsrc.aggregate_gbps.gbps()) * eff;
+    let mut handoff = handoff_net(&cfg.network.handoff_protocol, &plans, eff)?;
+    warnings.extend(handoff.warnings.iter().cloned());
+    // SPOTLAB: patch 7. Flow sharing; `handoff_flow_cap = "protocol"` keeps the per-flow cap
+    // patch 15 resolved for the hand-off protocol (hand-offs over the NICs, rec flows,
+    // flow_estimate_s), `"none"` (default) unsets it.
+    let sharing = cfg.network.sharing_policy()?;
+    let flow_cap = if cfg.network.protocol_flow_cap()? {
+        handoff.cap
+    } else {
+        None
+    };
+    handoff.cap = flow_cap;
+    for (k, p) in plans.iter().enumerate() {
+        let (role, rc, ty) = (p.role, &p.cfg, &p.ty);
+        let re = cfg.engine.for_role(role)?;
+        let mut sched = re.scheduler.clone();
+        let b_kv = blocks::hashing_block_size(sched.block_size);
+        sched.block_size = b_kv;
+        sched.max_model_len = Some(model.max_seq_len);
+        sched.kv_cache_capacity = kv_capacity_bytes(&model, re.kv_blocks, b_kv);
+        let hardware = resolve_hardware(&re.hardware, ty, base, eff)
+            .map_err(|e| format!("role {role}: {e}"))?;
+        // SPOTLAB: patch 16 (spec). `[roles.<role>.spec]`, labeled in the manifest.
+        let spec_role = role_spec(cfg, role)?;
+        engines.push(json!({
+            "role": role.to_string(), "hardware": re.hardware, "il_hardware": hardware.name,
+            "gpus_per_node": hardware.gpus_per_node(), "memory_capacity": hardware.memory_capacity,
+            "kv_blocks": re.kv_blocks, "spec": re.spec, "block_size": b_kv,
+            "max_num_seqs": sched.max_num_seqs,
+            "speculation": spec_role.as_ref().map(|s| json!({
+                "method": s.method, "nextn": s.nextn, "acceptance": s.to_il().ok().map(|(c, _)| {
+                    (0..c.gamma as usize).map(|d| c.acceptance.a_d(d)).collect::<Vec<_>>()
+                }),
+                "draft_checkpoint": s.draft_checkpoint, "drafter_kv": s.drafter_kv,
+            })),
+        }));
+        let mut cluster = ClusterSpec {
+            hardware,
+            parallel: ParallelConfig {
+                tp: rc.tp,
+                ep: rc.ep,
+                dp_attention: rc.dp_attention,
+            },
+            num_workers: rc.replicas,
+            memory: Default::default(),
+            step_cost: Default::default(),
+            pricer: pricers.get(&role).cloned(),
+        };
+        // The instance NIC (arch §8.6) in IL's memory graph: one per node = instance.
+        let (nic, nic_burst) = nic_of(ty, cfg, eff, &handoff)?;
+        cluster
+            .hardware
+            .memory
+            .get_or_insert_with(Default::default)
+            .nic = Some(nic.clone());
+        cluster.validate()?;
+        // Weight load: ONE fetch per instance (one replica's resident weights, shared by every
+        // replica on it), capped per flow by the per-client source rate and the single-flow
+        // limit × parallel streams, then deserialization.
+        let bytes = cluster.resident_weight_bytes(&model);
+        let streams = cfg.network.parallel_streams.resolve(bytes);
+        let (per_client_gbps, per_client_from) =
+            wsrc.per_client_gbps.resolve(ty.weight_source_gbps);
+        let per_client = gbps_to_bytes(per_client_gbps) * eff;
+        let mut cap = per_client;
+        if let Some(sf) = ty.single_flow_gbps.ip {
+            cap = cap.min(gbps_to_bytes(sf * f64::from(streams)) * eff);
+        }
+        let deser_rate = gbps_to_bytes(cfg.network.deser_gbps);
+        let deser_s = match cfg.network.loader.as_str() {
+            // Download and host→GPU copy overlap: the load runs at min(network, deser).
+            "streaming" => {
+                cap = cap.min(deser_rate);
+                0.0
+            }
+            "download_then_deser" => bytes as f64 / deser_rate,
+            l => {
+                return Err(format!(
+                    "network.loader {l:?}: \"streaming\" or \"download_then_deser\""
+                ))
+            }
+        };
+        // An idle network at launch: the per-flow cap, the shared store, the NIC total (burst
+        // rate if burstable) and its IP sub-cap.
+        let nic_at_launch = nic_burst.as_ref().map_or(nic.bandwidth, |b| b.burst_bytes_per_s);
+        let ip_cap = nic.protocols.get("ip").copied().unwrap_or(f64::INFINITY);
+        let idle_rate = cap.min(aggregate).min(nic_at_launch).min(ip_cap);
+        weight_load.push(json!({
+            "role": role.to_string(), "bytes": bytes, "loader": cfg.network.loader,
+            "parallel_streams": streams, "flow_cap_bytes_per_s": cap,
+            "per_client_bytes_per_s": per_client, "per_client_from": per_client_from,
+            // null = no shared store edge ("inf").
+            "aggregate_bytes_per_s": aggregate.is_finite().then_some(aggregate),
+            "nic_bytes_per_s": nic.bandwidth,
+            "nic_protocols_bytes_per_s": nic.protocols,
+            "nic_burst": nic_burst.as_ref().map(|b| json!({ "burst_bytes_per_s": b.burst_bytes_per_s,
+                "baseline_bytes_per_s": b.baseline_bytes_per_s, "burst_s": b.burst_s })),
+            "deser_s": deser_s,
+            // Launch-to-loaded on an otherwise idle network (fetch + deserialization).
+            "idle_load_s": bytes as f64 / idle_rate + deser_s,
+        }));
+        roles.push(RoleSpec {
+            role,
+            il_pool: k,
+            instance_type: ty.name.clone(),
+            replicas_per_instance: p.rpi,
+            load: WeightLoad::Flow {
+                bytes,
+                cap_bytes_per_s: Some(cap),
+                deser_s,
+            },
+            nic_burst,
+        });
+        clusters.push(cluster);
+        scheds.push(sched);
+    }
+    let fleet = fleet_of(cfg, &plans)?;
+    let b_kv = scheds[0].block_size;
+    if scheds.iter().any(|s| s.block_size != b_kv) {
+        return Err(format!(
+            "P/D roles need one KV block size (got {:?})",
+            scheds.iter().map(|s| s.block_size).collect::<Vec<_>>()
+        ));
+    }
+    // ---- engine
+    let entry_router = cfg
+        .engine
+        .router
+        .clone()
+        .unwrap_or(RouterConfig::KvAware { load_weight: 1.0 });
+    let (topology, router) = if clusters.len() == 1 {
+        let c = clusters.pop().unwrap();
+        let s = scheds.pop().unwrap();
+        (
+            Topology::aggregated(c, model.clone(), s)?.with_router(&entry_router),
+            json!({ "entry": format!("{entry_router:?}") }),
+        )
+    } else {
+        let decode = clusters.pop().unwrap();
+        let prefill = clusters.pop().unwrap();
+        let d_sched = scheds.pop().unwrap();
+        let p_sched = scheds.pop().unwrap();
+        let decode_router = cfg
+            .engine
+            .decode_router
+            .clone()
+            .unwrap_or(RouterConfig::KvAwareDecode { load_weight: 1.0 });
+        let topo = DisaggTopology {
+            prefill,
+            decode,
+            kv_link_bw: cfg.engine.kv_link_bw,
+        };
+        (
+            Topology::from_disagg_per_pool(&topo, model.clone(), p_sched, d_sched)?
+                .with_routers(&entry_router, &decode_router),
+            json!({ "entry": format!("{entry_router:?}"), "decode": format!("{decode_router:?}") }),
+        )
+    };
+    let mut engine = Engine::new(topology);
+    // SPOTLAB: patch 16 (spec). Aggregated and decode roles speculate (acceptance keyed by the
+    // rep seed); a prefill role's spec only selects its compiled pricer. Setup fails unless
+    // every decode-capable pool's pricer verifies at nextn + 1 (1 without speculation).
+    for (k, p) in plans.iter().enumerate() {
+        if let (Some(s), false) = (role_spec(cfg, p.role)?, p.role == Role::Prefill) {
+            let (il, lookahead) = s.to_il().map_err(|e| format!("[roles.{}.spec] {e}", p.role))?;
+            engine
+                .enable_speculative_on(k, il, seed, lookahead)
+                .map_err(|e| format!("[roles.{}.spec] {e}", p.role))?;
+        }
+    }
+    engine.check_speculation_setup()?;
+    add_weight_source(&engine, aggregate)?;
+    // SPOTLAB: patch 7.
+    engine.set_flow_sharing(sharing.clone())?;
+    let flow_sharing = json!({
+        "sharing": sharing.mode.name(),
+        "class_weights": inference_lab::kv_cache::FlowClass::ALL
+            .iter().map(|c| (c.name().to_string(), json!(sharing.weights[c.idx()])))
+            .collect::<serde_json::Map<_, _>>(),
+        "class_priority": inference_lab::kv_cache::FlowClass::ALL
+            .iter().map(|c| (c.name().to_string(), json!(sharing.priority[c.idx()])))
+            .collect::<serde_json::Map<_, _>>(),
+        "handoff_flow_cap": cfg.network.handoff_flow_cap,
+        "flow_cap_bytes_per_s": flow_cap,
+    });
+    // ---- workload
+    let window = Window::new(cfg.windows.t_warm_s, cfg.windows.t_end_s);
+    let (workload, workload_info) = if cfg.workload.form == "session" {
+        session_workload(cfg, base, &model, seed, window)?
+    } else {
+        request_workload(cfg, base, &model, seed, window)?
+    };
+    let stall_g_s = cfg
+        .slo
+        .iter()
+        .map(|l| l.max_gap_g_s)
+        .filter(|g| g.is_finite())
+        .fold(f64::INFINITY, f64::min);
+    let ec_ages = ec_ages(cfg, base, seed)?;
+    let replace_at = cfg
+        .candidate
+        .replace_at
+        .as_deref()
+        .map(str::parse::<crate::policy::ReplaceAt>)
+        .transpose()?;
+    let policy_name = cfg.policy_name()?.to_string();
+    let migrate = cfg.migrate_params()?;
+    // IL patch 8: a migrating policy configures IL's migration mechanism.
+    if crate::policy::migrates(&policy_name) {
+        engine.set_migration_config(MigrationConfig {
+            max_concurrent_per_source: migrate
+                .max_concurrent_migrations_per_source
+                .map(|n| n as usize),
+            mode: migrate.migration_mode.parse::<MigrationMode>()?,
+            setup_s: migrate.migration_setup_s,
+            flow_cap_bytes_per_s: None,
+        });
+    }
+    let inputs = crate::policy::PolicyInputs {
+        output_survival: if crate::policy::migrates(&policy_name) {
+            output_survival(cfg, base, &model, window)?
+        } else {
+            Default::default()
+        },
+    };
+    let policy = crate::policy::by_name(
+        &policy_name,
+        &crate::policy::PolicyParams {
+            standby_weights_resident: cfg.lifecycle.standby_weights_resident,
+            replace_at,
+            migrate,
+        },
+        &inputs,
+    )?;
+    // ---- pool universe
+    let pool_universe = pool_universe_of(cfg, &plans)?;
+    // ---- environment (spotlab_core::env)
+    let fleet_pools = pool_counts(&warm_slots(
+        &fleet,
+        |r| plans.iter().find(|p| p.role == r).map(|p| p.ty.name.clone()),
+        &cfg.zone,
+        0.0,
+    )?);
+    let EnvParts {
+        env,
+        victim,
+        availability,
+        info: env_info,
+    } = build_environment(cfg, base, seed, nominal_lead, &pool_universe, &fleet_pools)?;
+    let params = DriverParams {
+        zone: cfg.zone.clone(),
+        t_warm: cfg.windows.t_warm_s,
+        t_end: cfg.windows.t_end_s,
+        t_sess_max: cfg.windows.t_sess_max_s,
+        max_tail: cfg.windows.max_tail_s,
+        t_abandon: cfg.timeouts.t_abandon_s,
+        t_gap: cfg.timeouts.t_gap_s,
+        stall_g_s,
+        lifecycle: cfg.lifecycle.clone(),
+        rep_seed: seed,
+        roles,
+        slos: cfg.slo.clone(),
+        pool_universe: pool_universe.clone(),
+        b_kv,
+        trace: false,
+        ec_ages,
+        rec_flow_cap: flow_cap,
+    };
+    let info = BuildInfo {
+        rep_seed: seed,
+        pool_universe,
+        router,
+        workload: workload_info,
+        weight_load,
+        engines,
+        policy: policy_name,
+        environment: env_info,
+        flow_sharing,
+        warnings,
+        handoff: handoff.info,
+    };
+    let mut driver = Driver::new(DriverInit {
+        params,
+        engine,
+        fleet,
+        provider,
+        env,
+        victim,
+        availability,
+        policy,
+        workload,
+    })?;
+    driver.set_record_handoffs(cfg.runs.artifacts.flows == "full");
+    Ok((driver, info))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(window_layers: &str) -> ModelSpec {
+        let m: ModelSpec = toml::from_str(&format!(
+            r#"
+name = "kv-test"
+hidden_dim = 4096
+max_seq_len = 131072
+attention_precision = "bf16"
+[[weights]]
+precision = "bf16"
+active_params = 8000000000
+resident_params = 8000000000
+[[layers]]
+kind = "attention"
+count = 8
+heads = 32
+head_dim = 128
+kv_heads = 8
+kv_precision = "bf16"
+{window_layers}
+"#
+        ))
+        .unwrap();
+        m.validate().unwrap();
+        m
+    }
+
+    fn aws() -> ProviderModel {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../providers/aws.toml");
+        ProviderSpec::load(p).unwrap().build(0.6).unwrap()
+    }
+
+    /// `hardware = "auto"`: every catalog shape gets IL hardware with its GPU count, HBM, fabric
+    /// kind and NIC share; g6e (L40S) and g7e (RTX PRO 6000) in all their shapes.
+    #[test]
+    fn auto_hardware_from_the_provider_catalog() {
+        let pm = aws();
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for ty in pm.catalog.iter() {
+            let hw = resolve_hardware("auto", ty, base, 1.0)
+                .unwrap_or_else(|e| panic!("{}: {e}", ty.name));
+            assert_eq!(hw.gpus_per_node(), ty.gpus, "{}", ty.name);
+            let f = hw.fabric.unwrap();
+            assert_eq!(f.gpus_per_node, ty.gpus);
+            assert_eq!(
+                hw.memory_capacity,
+                (ty.hbm_gib_per_gpu * 1_073_741_824.0) as u64,
+                "{}",
+                ty.name
+            );
+            let mem = hw.memory.as_ref().unwrap();
+            assert!(mem.gpu_reaches("network"), "{}", ty.name);
+            match ty.intra_node {
+                IntraNode::Nvlink => assert!(f.scale_up.bandwidth >= 4e11, "{}", ty.name),
+                IntraNode::Pcie => {
+                    assert!(!f.scale_up.in_network_reduction);
+                    assert!(f.scale_up.bandwidth <= 6.4e10, "{}", ty.name);
+                }
+            }
+        }
+        let g = |n: &str| pm.catalog.instance_type(n).unwrap().clone();
+        let l40s = resolve_hardware("auto", &g("g6e.12xlarge"), base, 1.0).unwrap();
+        assert!(l40s.name.starts_with("L40S"), "{}", l40s.name);
+        assert_eq!(l40s.flops_bf16, Some(3.6205e14));
+        let f = l40s.fabric.unwrap();
+        assert_eq!(f.scale_up.bandwidth, 3.2e10);
+        // 100 Gbps NIC over 4 GPUs = 3.125 GB/s each.
+        assert!((f.scale_out.unwrap().bandwidth - 3.125e9).abs() < 1.0);
+        // g6e.xlarge is burstable: the per-GPU share is of the 2.5 Gbps baseline.
+        let x = resolve_hardware("auto", &g("g6e.xlarge"), base, 0.5).unwrap();
+        assert!((x.fabric.unwrap().scale_out.unwrap().bandwidth - 2.5e9 / 8.0 * 0.5).abs() < 1.0);
+        let rtx = resolve_hardware("auto", &g("g7e.12xlarge"), base, 1.0).unwrap();
+        assert!(rtx.name.starts_with("RTX PRO 6000"));
+        assert_eq!(rtx.gpus_per_node(), 2);
+        let h100 = resolve_hardware("auto", &g("p5.48xlarge"), base, 1.0).unwrap();
+        assert!(h100.fabric.unwrap().scale_up.in_network_reduction);
+        assert_eq!(il_gpu_name("h200_sxm"), "h200");
+        assert_eq!(il_gpu_name("rtx_pro_6000_server"), "rtx-pro-6000");
+        assert_eq!(il_gpu_name("l40s"), "l40s");
+        // Explicit names still work and are checked against the instance's GPUs.
+        assert!(resolve_hardware("h100", &g("p5.48xlarge"), base, 1.0).is_ok());
+        let e = resolve_hardware("h100", &g("g6e.12xlarge"), base, 1.0).unwrap_err();
+        assert!(e.contains("GPUs per node"), "{e}");
+        assert!(resolve_hardware("l40s", &g("g6e.12xlarge"), base, 1.0).is_ok());
+        // A path to an IL hardware TOML.
+        let path = base.join("../catalog/hardware/h200.toml");
+        let hw = resolve_hardware(path.to_str().unwrap(), &g("p5en.48xlarge"), base, 1.0).unwrap();
+        assert_eq!(hw.name, "H200");
+        assert!(resolve_hardware("nope.toml", &g("p5en.48xlarge"), base, 1.0).is_err());
+        // An NVLink type on a PCIe-only GPU is inconsistent.
+        let mut bad = g("g6e.12xlarge");
+        bad.intra_node = IntraNode::Nvlink;
+        assert!(auto_hardware(&bad, 1.0).is_err());
+    }
+
+    /// Capacity counts blocks of content KV only: sliding-window layers hold per-request window
+    /// state that must not be charged to every block (the 4.1x oversizing bug).
+    #[test]
+    fn kv_capacity_uses_block_bytes_not_storage_bytes() {
+        // Full-context only: both definitions agree (Llama-style GQA).
+        let full = model("");
+        let per_token = 2 * 8 * 8 * 128 * 2; // K+V · layers · kv_heads · head_dim · bf16
+        assert_eq!(full.kv_block_bytes(64), 64 * per_token);
+        assert_eq!(kv_capacity_bytes(&full, 1000, 64), 1000 * 64 * per_token);
+        assert_eq!(full.kv_storage_bytes(64), full.kv_block_bytes(64));
+        // Plus 24 sliding-window layers (window 1024): a 64-token block still holds only the 8
+        // full layers' content; storage at 64 tokens would also count 24 window layers (4x).
+        let swa = model(
+            "[[layers]]\nkind = \"attention\"\ncount = 24\nheads = 32\nhead_dim = 128\n\
+             kv_heads = 8\nwindow = 1024\nkv_precision = \"bf16\"",
+        );
+        assert_eq!(kv_capacity_bytes(&swa, 1000, 64), 1000 * 64 * per_token);
+        assert_eq!(swa.kv_storage_bytes(64), 4 * swa.kv_block_bytes(64));
+    }
+}
