@@ -45,6 +45,7 @@
 //!
 //! [candidate]
 //! policy = "drain"
+//! replace_at = "kill"              # drain / replay: "kill" (default) | "notice"
 //! [candidate.aggregated]
 //! instance_type = "p5.48xlarge"
 //! tp = 1
@@ -53,14 +54,20 @@
 //! standby = 0
 //!
 //! [lifecycle]
+//! pending_s = 0                    # launch request -> running (Pending, unbilled); default 0
 //! boot_s = 120
 //! init_s = 90
 //! promotion_latency_s = 30
 //! standby_weights_resident = true
 //!
 //! [network]
-//! weight_source_gbps = 10
+//! weight_source_gbps = 10          # object-store aggregate throughput shared by all wl: flows
 //! deser_gbps = 40
+//! parallel_streams = "auto"        # or an integer; auto = ceil(model GB / 4); per-flow cap =
+//!                                  # catalog single_flow_gbps.ip × streams
+//! loader = "streaming"             # | "download_then_deser"
+//! burst_s = "catalog"              # or seconds: burstable NICs run at burst_gbps this long
+//! transport_efficiency = 1.0       # scales every network capacity
 //!
 //! [environment]
 //! process = { name = "none" }       # failure-free; other processes below
@@ -105,7 +112,9 @@
 //! # process = "none" with the same seed_base / rep.
 //! process = { name = "event_conditioned", k = 2, j = 0,
 //!             t0_s = 3600.0,        # optional; default ec_t0(rep_seed, k, j, t_warm_s, t_end_s)
-//!             composition = { "p5.48xlarge|us-west-2c|spot" = 2 } }   # default: k in the first role's spot pool
+//!             composition = { "p5.48xlarge|us-west-2c|spot" = 2 },   # default: k in the first role's spot pool
+//!             age_file = "data/env/ref_stats.json" }   # or age_samples_s = [...]: victim refund ages
+//! # Both arms may carry [pair] (pair_id, arm, k, t0_index, t0_s, h_rec_s) for the manifest.
 //!
 //! # Test only: inline env.pool_events.v2 events.
 //! process = { name = "scripted", events = [ { event_id = 5, t_s = 20.0, pool = "…", severity = { kind = "fraction", value = 1.0 } } ] }
@@ -186,6 +195,30 @@ pub struct RunConfig {
     pub environment: EnvironmentConfig,
     #[serde(default)]
     pub runs: Runs,
+    /// Event-conditioned runs: the pair this arm belongs to (manifest `pair`, schemas §6.2).
+    #[serde(default)]
+    pub pair: Option<PairConfig>,
+}
+
+/// `[pair]`: identity of an event-conditioned arm. Every key is optional; missing ones are
+/// derived from the run (see [`super::build::pair_block`]).
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct PairConfig {
+    #[serde(default)]
+    pub pair_id: Option<String>,
+    /// `"base"` | `"event"`.
+    #[serde(default)]
+    pub arm: Option<String>,
+    #[serde(default)]
+    pub k: Option<u32>,
+    #[serde(default)]
+    pub t0_index: Option<u32>,
+    #[serde(default)]
+    pub t0_s: Option<f64>,
+    /// Pre-registered recovery horizon: `recovery_end_s = t0_s + h_rec_s`.
+    #[serde(default)]
+    pub h_rec_s: Option<f64>,
 }
 
 fn d_mode() -> String {
@@ -319,6 +352,9 @@ pub struct CandidateConfig {
     pub pd_ratio: Option<String>,
     #[serde(default)]
     pub multi_instance: Option<String>,
+    /// `drain` / `replay`: launch the replacement at the `"kill"` (default) or the `"notice"`.
+    #[serde(default)]
+    pub replace_at: Option<String>,
     #[serde(default)]
     pub aggregated: Option<RoleConfig>,
     #[serde(default)]
@@ -355,6 +391,10 @@ pub struct RoleConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lifecycle {
+    /// Provisioning delay from a launch request (or a scheduled `LaunchDecision::At`) to
+    /// `running`: the instance is `Pending`, unbilled and not exposed to evictions.
+    #[serde(default)]
+    pub pending_s: f64,
     #[serde(default = "d_boot")]
     pub boot_s: f64,
     #[serde(default = "d_init")]
@@ -378,6 +418,7 @@ fn d_promo() -> f64 {
 impl Default for Lifecycle {
     fn default() -> Self {
         Lifecycle {
+            pending_s: 0.0,
             boot_s: d_boot(),
             init_s: d_init(),
             promotion_latency_s: d_promo(),
@@ -393,12 +434,59 @@ pub struct Network {
     pub weight_source_gbps: f64,
     #[serde(default = "d_deser")]
     pub deser_gbps: f64,
+    /// Parallel streams of a weight-load flow: an integer, or `"auto"` (default) =
+    /// ceil(model GB / 4) (one stream per ~4 GB shard).
     #[serde(default = "d_streams")]
-    pub parallel_streams: u32,
+    pub parallel_streams: Streams,
     #[serde(default)]
     pub burst_s: Option<toml::Value>,
     #[serde(default = "d_eff")]
     pub transport_efficiency: f64,
+    /// `"streaming"` (default; Run:ai Model Streamer, fastsafetensors: download overlaps the
+    /// host→GPU copy, so the flow is capped at the deserialization rate and nothing follows) or
+    /// `"download_then_deser"` (fetch, then deserialize: the sum).
+    #[serde(default = "d_loader")]
+    pub loader: String,
+}
+
+/// `[network].parallel_streams`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Streams {
+    Auto,
+    N(u32),
+}
+
+impl<'de> Deserialize<'de> for Streams {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            N(u32),
+            S(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::N(0) => Err(serde::de::Error::custom("parallel_streams must be >= 1")),
+            Raw::N(n) => Ok(Streams::N(n)),
+            Raw::S(s) if s == "auto" => Ok(Streams::Auto),
+            Raw::S(s) => Err(serde::de::Error::custom(format!(
+                "parallel_streams {s:?}: an integer or \"auto\""
+            ))),
+        }
+    }
+}
+
+impl Streams {
+    /// Streams for a load of `bytes`: `Auto` = ceil(GB / 4), at least 1.
+    pub fn resolve(self, bytes: u64) -> u32 {
+        match self {
+            Streams::N(n) => n,
+            Streams::Auto => ((bytes as f64 / 1e9 / 4.0).ceil() as u32).max(1),
+        }
+    }
+}
+
+fn d_loader() -> String {
+    "streaming".into()
 }
 
 fn d_wsrc() -> f64 {
@@ -407,8 +495,8 @@ fn d_wsrc() -> f64 {
 fn d_deser() -> f64 {
     40.0
 }
-fn d_streams() -> u32 {
-    8
+fn d_streams() -> Streams {
+    Streams::Auto
 }
 fn d_eff() -> f64 {
     1.0
@@ -422,6 +510,7 @@ impl Default for Network {
             parallel_streams: d_streams(),
             burst_s: None,
             transport_efficiency: d_eff(),
+            loader: d_loader(),
         }
     }
 }
@@ -594,6 +683,13 @@ pub struct ProcessConfig {
     /// Victims per pool (summing to k); absent = all k in the spot pool of the first role.
     #[serde(default)]
     pub composition: BTreeMap<String, u32>,
+    /// Stationary age-at-kill sample the victims' refund ages are drawn from (arch §6.4,
+    /// `ec_age` family); absent (with no `age_file`) = no draw (warm-start ages).
+    #[serde(default)]
+    pub age_samples_s: Vec<f64>,
+    /// The same sample from a JSON file: a list, or an object with `age_at_kill_s`.
+    #[serde(default)]
+    pub age_file: Option<PathBuf>,
 }
 
 fn d_none() -> String {
@@ -668,6 +764,17 @@ impl RunConfig {
         if !(w.t_warm_s.is_finite() && w.t_end_s.is_finite() && w.t_warm_s < w.t_end_s) {
             return Err("windows: need finite t_warm_s < t_end_s".into());
         }
+        let lc = &self.lifecycle;
+        for (k, v) in [
+            ("pending_s", lc.pending_s),
+            ("boot_s", lc.boot_s),
+            ("init_s", lc.init_s),
+            ("promotion_latency_s", lc.promotion_latency_s),
+        ] {
+            if !(v.is_finite() && v >= 0.0) {
+                return Err(format!("lifecycle.{k} {v} must be finite and >= 0"));
+            }
+        }
         if self.workload.form != "request" && self.workload.form != "session" {
             return Err(format!(
                 "workload.form {:?}: expected \"request\" or \"session\"",
@@ -682,7 +789,11 @@ impl RunConfig {
                 return Err("pp > 1 is DEFER (arch §8.8)".into());
             }
         }
-        for a in [&self.runs.artifacts.requests, &self.runs.artifacts.sessions] {
+        for a in [
+            &self.runs.artifacts.requests,
+            &self.runs.artifacts.sessions,
+            &self.runs.artifacts.flows,
+        ] {
             if a != "none" && a != "full" {
                 return Err(format!(
                     "artifacts {a:?}: only \"none\" and \"full\" are supported (sampling needs a \
@@ -700,5 +811,26 @@ pub fn resolve(base: &Path, p: &Path) -> PathBuf {
         p.to_path_buf()
     } else {
         base.join(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_streams_and_loader() {
+        let n: Network = toml::from_str("").unwrap();
+        assert_eq!(n.parallel_streams, Streams::Auto);
+        assert_eq!(n.loader, "streaming");
+        // 141 GB of Llama-3.1-70B BF16 -> 36 streams; 16 GB -> 4; tiny -> 1.
+        assert_eq!(Streams::Auto.resolve(141_000_000_000), 36);
+        assert_eq!(Streams::Auto.resolve(16_000_000_000), 4);
+        assert_eq!(Streams::Auto.resolve(1), 1);
+        let n: Network = toml::from_str("parallel_streams = 16").unwrap();
+        assert_eq!(n.parallel_streams.resolve(1), 16);
+        assert!(toml::from_str::<Network>("parallel_streams = \"many\"").is_err());
+        assert!(toml::from_str::<Network>("parallel_streams = 0").is_err());
+        assert!(toml::from_str::<Network>("loader_x = 1").is_err());
     }
 }

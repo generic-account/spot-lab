@@ -170,7 +170,7 @@ fn artifacts_and_determinism() {
             serde_json::from_slice(&std::fs::read(a.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(m["schema"], "run.v2");
         assert_eq!(m["consumed"]["pool_events"], 1);
-        assert_eq!(m["il_patches"], serde_json::json!([1, 2, 3, 5, 6]));
+        assert_eq!(m["il_patches"], serde_json::json!(spotlab::driver::build::IL_PATCHES));
         // 2 instances of 2 replicas (TP4 on 8 GPUs): instance 0 spot, killed at 50.
         let inst = std::fs::read_to_string(a.join("instances.jsonl")).unwrap();
         let first: serde_json::Value = serde_json::from_str(inst.lines().next().unwrap()).unwrap();

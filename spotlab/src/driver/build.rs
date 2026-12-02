@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use inference_lab::compute::StepPricer;
 use inference_lab::config::{
-    ClusterSpec, DisaggTopology, ModelSpec, ParallelConfig, RouterConfig,
+    ClusterSpec, DisaggTopology, ModelSpec, NicTemplate, ParallelConfig, RouterConfig,
 };
 use inference_lab::simulation::{Engine, Topology};
 use serde_json::{json, Value};
@@ -22,7 +22,7 @@ use spotlab_core::workload::sources::{
 };
 use spotlab_core::{
     key_hash, Availability, DeadlineAction, EnvironmentProcess, KeyPart, LeadMixture, Market,
-    PoolKey, ProviderSpec, Role, VictimModel,
+    PoolKey, ProviderSpec, VictimModel,
 };
 
 use spotlab_core::env::{
@@ -33,11 +33,19 @@ use spotlab_core::env::{
 
 use super::config::{resolve, RunConfig};
 use super::doubles::ScriptedEnvironment;
-use super::{Driver, DriverInit, DriverParams, FleetEntry, RoleSpec, Workload};
+use super::{
+    add_weight_source, Driver, DriverInit, DriverParams, EcAges, FleetEntry, NicBurst, RoleSpec,
+    WeightLoad, Workload,
+};
 use crate::workload::blocks;
 
-/// IL patches compiled into this build (arch §11.2).
-pub const IL_PATCHES: &[u32] = &[1, 2, 3, 5, 6];
+/// IL patches compiled into this build and used by the driver (arch §11.2).
+pub const IL_PATCHES: &[u32] = &[1, 2, 3, 4, 5, 6, 10, 11, 12];
+
+/// Gbit/s → bytes/s.
+fn gbps_to_bytes(gbps: f64) -> f64 {
+    gbps * 1e9 / 8.0
+}
 
 /// What the manifest needs besides the config.
 #[derive(Clone, Debug)]
@@ -46,7 +54,8 @@ pub struct BuildInfo {
     pub pool_universe: Vec<PoolKey>,
     pub router: Value,
     pub workload: Value,
-    pub load_s: Vec<(Role, f64)>,
+    /// Per role: the weight-load model (manifest `components.weight_load`).
+    pub weight_load: Vec<Value>,
     pub policy: String,
     /// Resolved environment (process parameters, declared hazards, victim, availability).
     pub environment: Value,
@@ -136,7 +145,14 @@ pub fn build_driver(
     let mut clusters = Vec::new();
     let mut roles = Vec::new();
     let mut fleet = Vec::new();
-    let mut load_s = Vec::new();
+    let mut weight_load = Vec::new();
+    let eff = cfg.network.transport_efficiency;
+    if !(eff > 0.0 && eff <= 1.0) {
+        return Err(format!("network.transport_efficiency {eff} must lie in (0, 1]"));
+    }
+    if !(cfg.network.weight_source_gbps > 0.0 && cfg.network.deser_gbps > 0.0) {
+        return Err("network.weight_source_gbps and deser_gbps must be > 0".into());
+    }
     for (k, (role, rc)) in roles_cfg.iter().enumerate() {
         let ty = provider
             .catalog
@@ -174,23 +190,69 @@ pub fn build_driver(
         };
         cluster.num_workers = rc.replicas;
         cluster.pricer = pricer.clone();
+        // The instance NIC (arch §8.6) in IL's memory graph: one per node = instance.
+        let (nic, nic_burst) = nic_of(&ty, cfg, eff)?;
+        cluster
+            .hardware
+            .memory
+            .get_or_insert_with(Default::default)
+            .nic = Some(nic.clone());
         cluster.validate()?;
-        // Weight load (until IL patch 4: a fixed duration).
-        let bytes = f64::from(rpi) * cluster.resident_weight_bytes(&model) as f64;
-        let mut gbps = cfg.network.weight_source_gbps;
-        if let Some(sf) = ty.single_flow_gbps.ip {
-            gbps = gbps.min(sf * f64::from(cfg.network.parallel_streams.max(1)));
-        }
-        gbps = gbps.min(ty.nic_protocol_cap_gbps.ip.unwrap_or(ty.nic_total_gbps));
-        gbps *= cfg.network.transport_efficiency;
-        let l = bytes * 8.0 / (gbps * 1e9) + bytes * 8.0 / (cfg.network.deser_gbps * 1e9);
-        load_s.push((*role, l));
+        // Weight load: ONE fetch per instance (one replica's resident weights, shared by every
+        // replica on it), capped per flow by the single-flow limit × parallel streams, then
+        // deserialization.
+        let bytes = cluster.resident_weight_bytes(&model);
+        let streams = cfg.network.parallel_streams.resolve(bytes);
+        let mut cap = ty
+            .single_flow_gbps
+            .ip
+            .map(|sf| gbps_to_bytes(sf * f64::from(streams)) * eff);
+        let deser_rate = gbps_to_bytes(cfg.network.deser_gbps);
+        let deser_s = match cfg.network.loader.as_str() {
+            // Download and host→GPU copy overlap: the load runs at min(network, deser).
+            "streaming" => {
+                cap = Some(cap.map_or(deser_rate, |c| c.min(deser_rate)));
+                0.0
+            }
+            "download_then_deser" => bytes as f64 / deser_rate,
+            l => {
+                return Err(format!(
+                    "network.loader {l:?}: \"streaming\" or \"download_then_deser\""
+                ))
+            }
+        };
+        let source = gbps_to_bytes(cfg.network.weight_source_gbps) * eff;
+        // An idle network at launch: the per-flow cap, the source, the NIC total (burst rate if
+        // burstable) and its IP sub-cap.
+        let nic_at_launch = nic_burst.as_ref().map_or(nic.bandwidth, |b| b.burst_bytes_per_s);
+        let ip_cap = nic.protocols.get("ip").copied().unwrap_or(f64::INFINITY);
+        let idle_rate = cap
+            .unwrap_or(f64::INFINITY)
+            .min(source)
+            .min(nic_at_launch)
+            .min(ip_cap);
+        weight_load.push(json!({
+            "role": role.to_string(), "bytes": bytes, "loader": cfg.network.loader,
+            "parallel_streams": streams, "flow_cap_bytes_per_s": cap,
+            "source_bytes_per_s": source, "nic_bytes_per_s": nic.bandwidth,
+            "nic_protocols_bytes_per_s": nic.protocols,
+            "nic_burst": nic_burst.as_ref().map(|b| json!({ "burst_bytes_per_s": b.burst_bytes_per_s,
+                "baseline_bytes_per_s": b.baseline_bytes_per_s, "burst_s": b.burst_s })),
+            "deser_s": deser_s,
+            // Launch-to-loaded on an otherwise idle network (fetch + deserialization).
+            "idle_load_s": bytes as f64 / idle_rate + deser_s,
+        }));
         roles.push(RoleSpec {
             role: *role,
             il_pool: k,
             instance_type: ty.name.clone(),
             replicas_per_instance: rpi,
-            load_s: l,
+            load: WeightLoad::Flow {
+                bytes,
+                cap_bytes_per_s: cap,
+                deser_s,
+            },
+            nic_burst,
         });
         for j in 0..n_inst {
             fleet.push(FleetEntry {
@@ -247,6 +309,10 @@ pub fn build_driver(
         )
     };
     let engine = Engine::new(topology);
+    add_weight_source(
+        &engine,
+        gbps_to_bytes(cfg.network.weight_source_gbps) * eff,
+    )?;
     // ---- workload
     let window = Window::new(cfg.windows.t_warm_s, cfg.windows.t_end_s);
     let (workload, workload_info) = if cfg.workload.form == "session" {
@@ -254,9 +320,23 @@ pub fn build_driver(
     } else {
         request_workload(cfg, base, &model, seed, window)?
     };
+    let stall_g_s = cfg
+        .slo
+        .iter()
+        .map(|l| l.max_gap_g_s)
+        .filter(|g| g.is_finite())
+        .fold(f64::INFINITY, f64::min);
+    let ec_ages = ec_ages(cfg, base, seed)?;
+    let replace_at = cfg
+        .candidate
+        .replace_at
+        .as_deref()
+        .map(str::parse::<crate::policy::ReplaceAt>)
+        .transpose()?;
     let policy = crate::policy::by_name(
         &cfg.candidate.policy,
         cfg.lifecycle.standby_weights_resident,
+        replace_at,
     )?;
     // ---- pool universe
     let mut pool_universe: Vec<PoolKey> = if cfg.pool_universe.is_empty() {
@@ -292,6 +372,7 @@ pub fn build_driver(
         max_tail: cfg.windows.max_tail_s,
         t_abandon: cfg.timeouts.t_abandon_s,
         t_gap: cfg.timeouts.t_gap_s,
+        stall_g_s,
         lifecycle: cfg.lifecycle.clone(),
         rep_seed: seed,
         roles,
@@ -299,13 +380,14 @@ pub fn build_driver(
         pool_universe: pool_universe.clone(),
         b_kv,
         trace: false,
+        ec_ages,
     };
     let info = BuildInfo {
         rep_seed: seed,
         pool_universe,
         router,
         workload: workload_info,
-        load_s,
+        weight_load,
         policy: cfg.candidate.policy.clone(),
         environment: env_info,
     };
@@ -321,6 +403,93 @@ pub fn build_driver(
         workload,
     })?;
     Ok((driver, info))
+}
+
+/// The NIC of `ty` as IL's node-shared `[memory.nic]` (arch §8.6), in bytes/s scaled by the
+/// transport efficiency: a total edge at the sustained rate (burstable types: the baseline), and
+/// IP / RDMA sub-cap edges when the catalog gives either cap (an unknown one defaults to the
+/// total). Burstable types (`burst_gbps > baseline_gbps`, `burst_s > 0`; `[network].burst_s`
+/// overrides the catalog duration) also get the burst terms the driver applies at launch.
+fn nic_of(
+    ty: &spotlab_core::InstanceTypeSpec,
+    cfg: &RunConfig,
+    eff: f64,
+) -> Result<(NicTemplate, Option<NicBurst>), String> {
+    let b = |g: f64| gbps_to_bytes(g) * eff;
+    let burst_s = match &cfg.network.burst_s {
+        None => None,
+        Some(toml::Value::String(s)) if s == "catalog" => None,
+        Some(toml::Value::Float(x)) => Some(*x),
+        Some(toml::Value::Integer(x)) => Some(*x as f64),
+        Some(v) => return Err(format!("network.burst_s {v}: a number of seconds or \"catalog\"")),
+    };
+    let burst = ty.burst.as_ref().and_then(|t| {
+        let d = burst_s.unwrap_or(t.burst_s);
+        (t.burst_gbps > t.baseline_gbps && d > 0.0).then(|| NicBurst {
+            burst_bytes_per_s: b(t.burst_gbps),
+            baseline_bytes_per_s: b(t.baseline_gbps),
+            burst_s: d,
+        })
+    });
+    let total = ty
+        .burst
+        .as_ref()
+        .map_or(ty.nic_total_gbps, |t| t.baseline_gbps.min(ty.nic_total_gbps));
+    let caps = &ty.nic_protocol_cap_gbps;
+    let mut protocols = BTreeMap::new();
+    if caps.ip.is_some() || caps.rdma.is_some() {
+        protocols.insert("ip".to_string(), b(caps.ip.unwrap_or(ty.nic_total_gbps)));
+        protocols.insert("rdma".to_string(), b(caps.rdma.unwrap_or(ty.nic_total_gbps)));
+    }
+    let nic = NicTemplate {
+        bandwidth: b(total),
+        latency: 0.0,
+        protocols,
+        default_protocol: None,
+        handoff_protocol: None,
+    };
+    nic.validate()?;
+    Ok((nic, burst))
+}
+
+/// Event-conditioned runs (`process = event_conditioned`): the injected shock and the sorted
+/// stationary age-at-kill sample (`age_samples_s`, or `age_file`: a JSON list or an object with
+/// `age_at_kill_s`, e.g. `reference_stats` output). `None` without a sample: victims keep their
+/// warm-start age (never refund-eligible).
+fn ec_ages(cfg: &RunConfig, base: &Path, seed: u64) -> Result<Option<EcAges>, String> {
+    let pc = &cfg.environment.process;
+    if pc.name != "event_conditioned" {
+        return Ok(None);
+    }
+    let mut ages = pc.age_samples_s.clone();
+    if let Some(f) = &pc.age_file {
+        let path = resolve(base, f);
+        let v: Value = serde_json::from_str(
+            &std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?,
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        let list = v.get("age_at_kill_s").unwrap_or(&v);
+        let list = list
+            .as_array()
+            .ok_or_else(|| format!("{}: expected a list of ages or age_at_kill_s", path.display()))?;
+        for x in list {
+            ages.push(x.as_f64().ok_or_else(|| format!("{}: age {x} is not a number", path.display()))?);
+        }
+    }
+    if ages.is_empty() {
+        return Ok(None);
+    }
+    if ages.iter().any(|a| !(a.is_finite() && *a >= 0.0)) {
+        return Err("event_conditioned ages must be finite and >= 0".into());
+    }
+    ages.sort_by(f64::total_cmp);
+    let k = pc.k.ok_or("event_conditioned needs process.k")?;
+    Ok(Some(EcAges {
+        event_id: spotlab_core::EventId(spotlab_core::env::ec_event_id(seed, k, pc.j)),
+        k,
+        j: pc.j,
+        sorted_ages: ages,
+    }))
 }
 
 /// The environment components of a run (arch §5.2), all from `spotlab_core::env` except the
@@ -385,7 +554,12 @@ pub fn build_environment(
         "trace",
     )?;
     misplaced(
-        pc.k.is_some() || pc.j != 0 || pc.t0_s.is_some() || !pc.composition.is_empty(),
+        pc.k.is_some()
+            || pc.j != 0
+            || pc.t0_s.is_some()
+            || !pc.composition.is_empty()
+            || !pc.age_samples_s.is_empty()
+            || pc.age_file.is_some(),
         "event_conditioned",
     )?;
     misplaced(!pc.events.is_empty(), "scripted")?;
@@ -715,6 +889,7 @@ pub fn manifest(
     commits: Value,
     consumed: (u64, u64),
     status: &str,
+    pair: Option<&Value>,
 ) -> Value {
     let section = |k: &str| raw.get(k).cloned().unwrap_or(toml::Value::Table(Default::default()));
     let run_id = id_of(&canonical_json(raw));
@@ -732,9 +907,10 @@ pub fn manifest(
         "provider": { "file": cfg.provider, "discount": cfg.environment.discount,
                       "notice_override": cfg.environment.notice.as_ref().map(|n| json!({"lead_s": n.lead_s, "p_zero": n.p_zero})) },
         "policy": info.policy,
-        "weight_load_s": info.load_s.iter().map(|(r, s)| json!({"role": r.to_string(), "s": s})).collect::<Vec<_>>(),
+        "replace_at": cfg.candidate.replace_at,
+        "weight_load": info.weight_load,
     });
-    json!({
+    let mut m = json!({
         "schema": "run.v2", "run_id": run_id, "experiment": cfg.experiment,
         "candidate_id": candidate_id, "env_id": env_id, "mode": cfg.mode, "rep": cfg.rep,
         "split": cfg.split, "commits": commits, "il_patches": IL_PATCHES,
@@ -743,6 +919,75 @@ pub fn manifest(
         "seeds": { "run": info.rep_seed, "seed_base": cfg.seed_base },
         "consumed": { "pool_events": consumed.0, "releases": consumed.1 },
         "status": status,
+    });
+    if let Some(p) = pair {
+        m["pair"] = p.clone();
+    }
+    m
+}
+
+/// The manifest `pair` block of an event-conditioned run (schemas §6.2), or `None` for other
+/// modes. Values come from `[pair]` where given, else from the run: the arm is `event` iff the
+/// process is `event_conditioned`; `k`, `t0_index` (= j) and `t0_s` from the injected shock;
+/// `cost_window` = the run's costed window `[t_warm, t_end)` (the planner sets it to
+/// `[t₀ − H_refund, t₀ + h_rec]`); `victim_ages_s` = the ages drawn for the shock's victims.
+pub fn pair_block(cfg: &RunConfig, info: &BuildInfo, victim_ages: &[f64]) -> Result<Option<Value>, String> {
+    if cfg.mode != "event_conditioned" {
+        if cfg.pair.is_some() {
+            return Err(format!("[pair] given in mode {:?}", cfg.mode));
+        }
+        return Ok(None);
+    }
+    let p = cfg.pair.clone().unwrap_or_default();
+    let pc = &cfg.environment.process;
+    let is_event = pc.name == "event_conditioned";
+    let arm = p.arm.clone().unwrap_or_else(|| if is_event { "event" } else { "base" }.into());
+    match (arm.as_str(), is_event) {
+        ("event", true) | ("base", false) => {}
+        ("event", false) => return Err("[pair].arm = \"event\" needs process event_conditioned".into()),
+        ("base", true) => return Err("[pair].arm = \"base\" with an injected event".into()),
+        (a, _) => return Err(format!("[pair].arm {a:?}: expected \"base\" or \"event\"")),
+    }
+    let proc_t0 = info.environment["process"]["t0_s"].as_f64();
+    if is_event {
+        let clash = |what: &str, a: Option<f64>, b: Option<f64>| match (a, b) {
+            (Some(x), Some(y)) if x.total_cmp(&y) != std::cmp::Ordering::Equal => {
+                Err(format!("[pair].{what} {x} != process {what} {y}"))
+            }
+            _ => Ok(()),
+        };
+        clash("k", p.k.map(f64::from), pc.k.map(f64::from))?;
+        clash("t0_index", p.t0_index.map(f64::from), Some(f64::from(pc.j)))?;
+        clash("t0_s", p.t0_s, proc_t0)?;
+    }
+    let k = p.k.or(if is_event { pc.k } else { None });
+    let t0_index = p.t0_index.or(if is_event { Some(pc.j) } else { None });
+    let t0 = p.t0_s.or(if is_event { proc_t0 } else { None });
+    let h_rec = p.h_rec_s.or(t0.map(|t| cfg.windows.t_end_s - t));
+    Ok(Some(json!({
+        "pair_id": p.pair_id, "arm": arm, "k": k, "t0_s": t0, "t0_index": t0_index,
+        "victim_ages_s": victim_ages, "cost_window": [cfg.windows.t_warm_s, cfg.windows.t_end_s],
+        "h_rec_s": h_rec, "recovery_end_s": t0.zip(h_rec).map(|(t, h)| t + h),
+    })))
+}
+
+/// `summary.json` `event` object of an event-conditioned run: this arm's data for the planner's
+/// paired ΔC / Δmetrics (arch §6.4) — the pair block, the injected shock's victims, and the
+/// arm's additive components over the cost window (= the run's costed window).
+pub fn event_summary(pair: &Value, summary: &Value, victims: &[(spotlab_core::InstanceId, f64)]) -> Value {
+    let n_slo: serde_json::Map<String, Value> = summary["slo"]
+        .as_object()
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v["n_slo"].clone())).collect())
+        .unwrap_or_default();
+    json!({
+        "pair_id": pair["pair_id"], "arm": pair["arm"], "k": pair["k"], "t0_s": pair["t0_s"],
+        "t0_index": pair["t0_index"], "cost_window": pair["cost_window"],
+        "recovery_end_s": pair["recovery_end_s"],
+        "victims": victims.iter().map(|(i, a)| json!({ "instance": i.0, "age_s": a })).collect::<Vec<_>>(),
+        "cost": summary["bill"]["total"], "bill": summary["bill"],
+        "n_counted": summary["n_counted"], "n_slo": n_slo,
+        "completed_units": summary["completed_units"], "delivered_tokens": summary["delivered_tokens"],
+        "completed_tokens": summary["completed_tokens"],
     })
 }
 

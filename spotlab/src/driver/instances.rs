@@ -35,6 +35,8 @@ pub struct Inst {
     /// Workers whose join is scheduled but not yet reported.
     pub joining: BTreeSet<WorkerId>,
     pub launched_s: Time,
+    /// Provisioning (`Pending`) start: the launch, or the `LaunchDecision::At` time.
+    pub pending_start_s: Option<Time>,
     pub running_s: Option<Time>,
     pub ready_s: Option<Time>,
     pub promoted_s: Option<Time>,
@@ -42,6 +44,11 @@ pub struct Inst {
     pub end: Option<(Time, EndKind)>,
     pub cause_event_id: Option<EventId>,
     pub cause_instance: Option<InstanceId>,
+    /// Cause of the standby promotion (the instance whose loss it covers, and its event).
+    pub promote_cause_instance: Option<InstanceId>,
+    pub promote_cause_event_id: Option<EventId>,
+    /// In-flight weight-load flow id.
+    pub load_flow: Option<String>,
     /// Bumped to invalidate scheduled lifecycle stages (kill, notice during startup).
     pub gen: u64,
 }
@@ -135,6 +142,7 @@ impl Inst {
             il_workers: Vec::new(),
             joining: BTreeSet::new(),
             launched_s: n.launched_s,
+            pending_start_s: None,
             running_s: None,
             ready_s: None,
             promoted_s: None,
@@ -142,6 +150,9 @@ impl Inst {
             end: None,
             cause_event_id: None,
             cause_instance: None,
+            promote_cause_instance: None,
+            promote_cause_event_id: None,
+            load_flow: None,
             gen: 0,
         }
     }

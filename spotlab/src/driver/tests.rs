@@ -23,7 +23,7 @@ use super::doubles::{ScriptedEnvironment, VecSource};
 use spotlab_core::env::{AlwaysAvailable, FractionVictim, Windowed, WindowedSpec};
 use super::instances::EndKind;
 use super::*;
-use crate::policy::{Drain, OverprovisionFallback, Replay};
+use crate::policy::{Drain, OverprovisionFallback, ReplaceAt, Replay};
 
 const TY: &str = "t1.gpu";
 const ZONE: &str = "z1";
@@ -108,6 +108,15 @@ fn scheduler(max_num_seqs: u32) -> SchedulerConfig {
 }
 
 fn cluster(n: u32) -> ClusterSpec {
+    cluster_nic(n, None)
+}
+
+/// `n` one-GPU workers; with `nic = Some((total, ip))` each node has a NIC of that total
+/// (bytes/s) and an IP sub-cap.
+fn cluster_nic(n: u32, nic: Option<(f64, f64)>) -> ClusterSpec {
+    let nic = nic.map_or(String::new(), |(total, ip)| {
+        format!("[hardware.memory.nic]\nbandwidth = {total:e}\nprotocols = {{ ip = {ip:e}, rdma = {total:e} }}\n")
+    });
     toml::from_str(&format!(
         r#"
 num_workers = {n}
@@ -120,7 +129,7 @@ memory_capacity = 80000000000
 [hardware.fabric]
 gpus_per_node = 1
 scale_up = {{ bandwidth = 4e11, latency = 2e-6, in_network_reduction = false }}
-"#
+{nic}"#
     ))
     .unwrap()
 }
@@ -251,9 +260,16 @@ struct Fx {
     t_end: f64,
     max_num_seqs: u32,
     lifecycle: Lifecycle,
-    load_s: f64,
+    load: WeightLoad,
+    nic_burst: Option<NicBurst>,
+    /// Network for flow-based weight loads: `(NIC total, IP sub-cap, weight source)`, bytes/s.
+    net: Option<(f64, f64, f64)>,
     notice: Option<Arc<dyn NoticeModel>>,
     t_abandon: f64,
+    t_gap: f64,
+    stall_g: f64,
+    /// SLO `max_gap_g_s`.
+    slo_g: f64,
     /// Replaces the scripted environment.
     env: Option<Box<dyn spotlab_core::EnvironmentProcess>>,
     /// Replaces the fraction victim mapping.
@@ -270,14 +286,20 @@ impl Default for Fx {
             t_end: 1000.0,
             max_num_seqs: 64,
             lifecycle: Lifecycle {
+                pending_s: 0.0,
                 boot_s: 5.0,
                 init_s: 5.0,
                 promotion_latency_s: 30.0,
                 standby_weights_resident: true,
             },
-            load_s: 3.0,
+            load: WeightLoad::Fixed { s: 3.0 },
+            nic_burst: None,
+            net: None,
             notice: None,
             t_abandon: f64::INFINITY,
+            t_gap: f64::INFINITY,
+            stall_g: f64::INFINITY,
+            slo_g: f64::INFINITY,
             env: None,
             victim: None,
         }
@@ -305,10 +327,17 @@ fn standby(m: Market) -> FleetEntry {
 fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
     let n_active = fx.fleet.iter().filter(|f| !f.standby).count() as u32;
     let engine = Engine::new(
-        Topology::aggregated(cluster(n_active), model(), scheduler(fx.max_num_seqs))
-            .unwrap()
-            .with_router(&RouterConfig::RoundRobin {}),
+        Topology::aggregated(
+            cluster_nic(n_active, fx.net.map(|(t, ip, _)| (t, ip))),
+            model(),
+            scheduler(fx.max_num_seqs),
+        )
+        .unwrap()
+        .with_router(&RouterConfig::RoundRobin {}),
     );
+    if let Some((_, _, src)) = fx.net {
+        add_weight_source(&engine, src).unwrap();
+    }
     let mut provider = ProviderSpec::from_toml_str(PROVIDER)
         .unwrap()
         .build(0.6)
@@ -328,7 +357,8 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
         t_sess_max: 3600.0,
         max_tail: 86400.0,
         t_abandon: fx.t_abandon,
-        t_gap: f64::INFINITY,
+        t_gap: fx.t_gap,
+        stall_g_s: fx.stall_g,
         lifecycle: fx.lifecycle,
         rep_seed: 42,
         roles: vec![RoleSpec {
@@ -336,7 +366,8 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
             il_pool: 0,
             instance_type: TY.into(),
             replicas_per_instance: 1,
-            load_s: fx.load_s,
+            load: fx.load.clone(),
+            nic_burst: fx.nic_burst.clone(),
         }],
         slos: vec![SloConfig {
             name: "loose".into(),
@@ -345,11 +376,12 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
                 b_s_per_input_token: 0.0,
             },
             tpot_max_s: 10.0,
-            max_gap_g_s: f64::INFINITY,
+            max_gap_g_s: fx.slo_g,
         }],
         pool_universe: vec![od_pool(), spot_pool()],
         b_kv: 16,
         trace: true,
+        ec_ages: None,
     };
     Driver::new(DriverInit {
         params,
@@ -389,6 +421,19 @@ fn assert_no_dup_or_loss(d: &Driver) {
     for r in d.requests() {
         assert_eq!(r.status, Status::Completed, "{} {:?}", r.id, r.status);
         assert_eq!(r.delivered, r.output_tokens, "{} delivered", r.id);
+        // Patch 11: committed tokens sum to the delivered output, first commit = first token.
+        assert_eq!(r.committed, r.delivered, "{} committed", r.id);
+        assert_eq!(r.first_commit_t, r.first_token_t, "{} first commit", r.id);
+        assert!(!r.cancel_pending, "{}", r.id);
+    }
+}
+
+/// Nothing is left inside IL: no request waiting or running on any worker.
+fn assert_engine_empty(d: &Driver) {
+    for pool in d.engine.hbm_pool_stats() {
+        for w in pool.workers {
+            assert_eq!((w.waiting, w.running), (0, 0), "worker {} holds requests", w.worker);
+        }
     }
 }
 
@@ -1338,4 +1383,441 @@ fn crn_same_env_same_pool_events_and_victim_draws_on_shared_slots() {
     for k in shared {
         assert_eq!(dr_a[k], dr_b[k], "draw differs at {k:?}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// driver v2: replace_at, causes, weight-load flows, committed tokens, cancellation, pending
+
+/// `replace_at = "notice"`: Drain and Replay launch the replacement at the notice (it serves
+/// before the kill when boot + load + init < lead); a zero-lead loss is still replaced at its
+/// kill, and no instance is replaced twice.
+#[test]
+fn replace_at_notice_launches_at_the_notice() {
+    for policy in [
+        Box::new(Drain::new(ReplaceAt::Notice)) as Box<dyn RecoveryPolicy>,
+        Box::new(Replay::new(ReplaceAt::Notice)),
+    ] {
+        let d = scripted(policy, vec![active(Market::Spot), active(Market::OnDemand)]);
+        assert_eq!(kinds(&d, 2), vec![(100.0, "launch"), (113.0, "ready_join")]);
+        let r = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
+        assert_eq!(r.cause_instance, Some(InstanceId(0)));
+        assert_eq!(r.cause_event_id, Some(EventId(11)));
+        // The noticed instance still holds slot 0 until its kill: the replacement takes slot 1.
+        assert_eq!(r.phys.slot.slot, 1);
+        assert_eq!(d.instances().count(), 3, "replaced once");
+        assert_no_dup_or_loss(&d);
+    }
+    // Zero lead: no notice, replaced at the kill.
+    let f = Fx {
+        events: vec![ev(1, 10.0, spot_pool(), 1.0)],
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        notice: Some(Arc::new(LeadZero)),
+        ..Fx::default()
+    };
+    let d = driver(f, Box::new(Drain::new(ReplaceAt::Notice))).run().unwrap().driver;
+    assert_eq!(kinds(&d, 2), vec![(10.0, "launch"), (23.0, "ready_join")]);
+    assert_eq!(d.instances().count(), 3);
+}
+
+/// Causes: launch / promote events carry the cause event id and instance; a launch retried by
+/// a timer after `Unavailable` keeps the cause of the callback that set the timer.
+#[test]
+fn causes_on_launch_promote_and_retried_launch() {
+    let d = scripted(
+        Box::new(OverprovisionFallback::new(true)),
+        vec![active(Market::Spot), active(Market::OnDemand), standby(Market::OnDemand)],
+    );
+    let promote = d.instance_events().iter().find(|e| e.kind == "promote").unwrap();
+    assert_eq!(promote.event_id, Some(EventId(11)));
+    assert_eq!(promote.details["cause_instance"], 0);
+    let sb = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
+    assert_eq!(sb.promote_cause_instance, Some(InstanceId(0)));
+    assert_eq!(sb.promote_cause_event_id, Some(EventId(11)));
+    let launch = d.instance_events().iter().find(|e| e.kind == "launch").unwrap();
+    assert_eq!(launch.event_id, Some(EventId(11)));
+    assert_eq!(launch.details["cause_instance"], 0);
+    let a = d.artifacts(false);
+    assert_eq!(a.instances[2]["promote_cause_event_id"], 11);
+
+    // Drain under a spot outage: the replacement is refused at the kill and retried later.
+    let f = Fx {
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        events: vec![PoolEvent {
+            unavailable_s: Some(300.0),
+            ..ev(3, 10.0, spot_pool(), 1.0)
+        }],
+        ..Fx::default()
+    };
+    let mut d = driver(f, Box::new(Drain::default()));
+    d.avail = Box::new(Windowed::new(WindowedSpec { nominal_lead_s: 120.0, fallback: Default::default(), spot: Default::default(), on_demand: Default::default(), respect_cap: true }, 42).unwrap());
+    let d = d.run().unwrap().driver;
+    let refused = d.instance_events().iter().find(|e| e.kind == "launch_unavailable").unwrap();
+    assert_eq!(refused.event_id, Some(EventId(3)));
+    let r = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
+    assert!(r.launched_s > 130.0, "retried later: {}", r.launched_s);
+    assert_eq!(r.cause_instance, Some(InstanceId(0)));
+    assert_eq!(r.cause_event_id, Some(EventId(3)));
+}
+
+/// Flow fixture: weight load of 10 GB, IP sub-cap 10 GB/s, source 5 GB/s, deser 1 s.
+fn flow_fx(fleet: Vec<FleetEntry>, events: Vec<PoolEvent>) -> Fx {
+    Fx {
+        fleet,
+        events,
+        notice: Some(Arc::new(LeadZero)),
+        load: WeightLoad::Flow {
+            bytes: 10_000_000_000,
+            cap_bytes_per_s: None,
+            deser_s: 1.0,
+        },
+        net: Some((100e9, 10e9, 5e9)),
+        ..Fx::default()
+    }
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-6
+}
+
+/// A replacement's weights come in one `wl:` flow from the weight source to its GPU: boot 5 s,
+/// fetch 10 GB at the source's 5 GB/s (2 s), deserialize 1 s, init 5 s.
+#[test]
+fn weight_load_is_one_flow_then_deserialization() {
+    let f = flow_fx(
+        vec![active(Market::Spot), active(Market::OnDemand)],
+        vec![ev(1, 10.0, spot_pool(), 1.0)],
+    );
+    let d = driver(f, Box::new(Drain::default())).run().unwrap().driver;
+    let fl = d.flows();
+    assert_eq!(fl.len(), 1);
+    assert_eq!(fl[0].class, "wl");
+    assert_eq!(fl[0].instance, InstanceId(2));
+    assert!(close(fl[0].start, 15.0) && close(fl[0].end.unwrap(), 17.0), "{fl:?}");
+    assert!(!fl[0].cancelled);
+    let r = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
+    assert!(close(r.ready_s.unwrap(), 23.0), "{:?}", r.ready_s);
+    let rows = d.artifacts(false).flows;
+    assert_eq!(rows[0]["class"], "wl");
+    assert_eq!(rows[0]["bytes"], 10_000_000_000u64);
+    // A per-flow cap below the source binds: 10 GB at 1 GB/s.
+    let mut f = flow_fx(
+        vec![active(Market::Spot), active(Market::OnDemand)],
+        vec![ev(1, 10.0, spot_pool(), 1.0)],
+    );
+    f.load = WeightLoad::Flow {
+        bytes: 10_000_000_000,
+        cap_bytes_per_s: Some(1e9),
+        deser_s: 1.0,
+    };
+    let d = driver(f, Box::new(Drain::default())).run().unwrap().driver;
+    assert!(close(d.flows()[0].end.unwrap(), 25.0), "{:?}", d.flows());
+}
+
+/// Concurrent replacements contend on the shared weight-source edge: two loads at once each
+/// get half of 5 GB/s (4 s instead of 2 s).
+#[test]
+fn concurrent_weight_loads_share_the_source() {
+    let f = flow_fx(
+        vec![active(Market::Spot), active(Market::Spot), active(Market::OnDemand)],
+        vec![ev(1, 10.0, spot_pool(), 1.0)],
+    );
+    let d = driver(f, Box::new(Drain::default())).run().unwrap().driver;
+    let fl = d.flows();
+    assert_eq!(fl.len(), 2);
+    for x in fl {
+        assert!(close(x.start, 15.0) && close(x.end.unwrap(), 19.0), "{fl:?}");
+    }
+    // The IP sub-cap of the node NIC binds when the source does not: 10 GB at 10 GB/s.
+    let mut f = flow_fx(
+        vec![active(Market::Spot), active(Market::OnDemand)],
+        vec![ev(1, 10.0, spot_pool(), 1.0)],
+    );
+    f.net = Some((100e9, 10e9, 1e12));
+    let d = driver(f, Box::new(Drain::default())).run().unwrap().driver;
+    assert!(close(d.flows()[0].end.unwrap(), 16.0), "{:?}", d.flows());
+}
+
+/// A notice during the weight load cancels its flow; the instance never serves.
+#[test]
+fn notice_during_weight_load_cancels_the_flow() {
+    let mut f = flow_fx(
+        vec![active(Market::Spot), active(Market::OnDemand)],
+        vec![ev(1, 10.0, spot_pool(), 1.0), ev(2, 16.0, spot_pool(), 1.0)],
+    );
+    f.notice = Some(Arc::new(LeadFirstZero(Mutex::new(true))));
+    let d = driver(f, Box::new(Drain::default())).run().unwrap().driver;
+    let x = &d.flows()[0];
+    assert_eq!(x.instance, InstanceId(2));
+    assert!(x.cancelled && close(x.end.unwrap(), 16.0), "{x:?}");
+    let r = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
+    assert!(r.ready_s.is_none());
+    assert!(d.trace.iter().any(|s| s.starts_with("flow_cancel:wl:2:")));
+}
+
+/// Burstable NIC: the replacement's node NIC runs at the burst rate from launch for burst_s,
+/// then at the baseline (a scheduled set_edge_capacity). Launch 10, burst to 16; the load
+/// starts at 15: 10 GB/s for 1 s, then the rest (10 GB) at 1 GB/s, done at 26.
+#[test]
+fn burst_nic_drops_to_baseline_after_burst_s() {
+    let mut f = flow_fx(
+        vec![active(Market::Spot), active(Market::OnDemand)],
+        vec![ev(1, 10.0, spot_pool(), 1.0)],
+    );
+    f.net = Some((1e9, 100e9, 100e9));
+    f.load = WeightLoad::Flow {
+        bytes: 20_000_000_000,
+        cap_bytes_per_s: None,
+        deser_s: 0.0,
+    };
+    f.nic_burst = Some(NicBurst {
+        burst_bytes_per_s: 10e9,
+        baseline_bytes_per_s: 1e9,
+        burst_s: 6.0,
+    });
+    let d = driver(f, Box::new(Drain::default())).run().unwrap().driver;
+    assert!(close(d.flows()[0].end.unwrap(), 26.0), "{:?}", d.flows());
+    assert!(d.trace.iter().any(|s| s == "nic_cap:2"));
+}
+
+/// Ctx::flow_estimate_s maps an instance to its GPU and asks IL's memory graph.
+#[test]
+fn ctx_flow_estimate_uses_the_memory_graph() {
+    let f = flow_fx(vec![active(Market::Spot)], Vec::new());
+    let mut d = driver(f, Box::new(Drain::default()));
+    let ctx = ctx::DriverCtx::new(&mut d, None);
+    let src = spotlab_core::Endpoint::External(WEIGHT_SOURCE.into());
+    let est = spotlab_core::Ctx::flow_estimate_s(
+        &ctx,
+        10_000_000_000,
+        &src,
+        &spotlab_core::Endpoint::Instance(InstanceId(0)),
+    );
+    assert!(close(est.unwrap(), 2.0), "{est:?}");
+    let none = spotlab_core::Ctx::flow_estimate_s(
+        &ctx,
+        1,
+        &src,
+        &spotlab_core::Endpoint::Instance(InstanceId(9)),
+    );
+    assert!(none.is_none());
+}
+
+/// Committed tokens (patch 11): a request killed mid-decode and resumed elsewhere has its max
+/// gap measured across the kill, counts a stall (gap > g), and fails an SLO bounding the gap;
+/// requests.jsonl and the max_gap histogram are filled.
+#[test]
+fn committed_tokens_give_max_gap_stalls_and_slo() {
+    let f = Fx {
+        reqs: busy_reqs(4, 0.0, 0.0),
+        events: vec![ev(1, 1.0, spot_pool(), 1.0)],
+        notice: Some(Arc::new(LeadZero)),
+        fleet: vec![active(Market::Spot)],
+        stall_g: 1.0,
+        slo_g: 1.0,
+        ..Fx::default()
+    };
+    let d = driver(f, Box::new(Drain::default())).run().unwrap().driver;
+    assert_no_dup_or_loss(&d);
+    for r in d.requests() {
+        // Down from the kill at 1 until the replacement serves at 14.
+        assert!(r.max_gap > 12.0, "{} {}", r.id, r.max_gap);
+        assert!(r.stall_count >= 1);
+    }
+    let a = d.artifacts(true);
+    assert_eq!(a.summary["slo"]["loose"]["n_slo"], 0);
+    let row = &a.requests[0];
+    assert!(row["max_gap_s"].as_f64().unwrap() > 12.0);
+    assert!(row["stall_count"].as_u64().unwrap() >= 1);
+    let h: u64 = a.summary["hist"]["max_gap"]["counts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_u64().unwrap())
+        .sum();
+    assert_eq!(h, 4);
+    assert_eq!(a.summary["completed_units"], 4);
+    assert_eq!(a.summary["delivered_tokens"], 4 * 2000);
+    // Without a gap bound: SLO met, stall_count null.
+    let f = Fx {
+        reqs: busy_reqs(4, 0.0, 0.0),
+        ..Fx::default()
+    };
+    let d = driver(f, Box::new(Drain::default())).run().unwrap().driver;
+    let a = d.artifacts(true);
+    assert_eq!(a.summary["slo"]["loose"]["n_slo"], 4);
+    assert!(a.requests[0]["stall_count"].is_null());
+    assert!(a.requests[0]["max_gap_s"].as_f64().unwrap() < 1.0);
+}
+
+/// T_abandon inside IL (patch 10): requests still waiting for their first token are cancelled
+/// where they wait, releasing their slots; nothing leaks and the rest complete.
+#[test]
+fn t_abandon_cancels_inside_il_without_leaks() {
+    let f = Fx {
+        reqs: vec![(0.0, 64, 3000), (0.0, 64, 50), (0.0, 64, 50)],
+        max_num_seqs: 1,
+        fleet: vec![active(Market::OnDemand)],
+        t_abandon: 2.0,
+        ..Fx::default()
+    };
+    let d = driver(f, Box::new(Drain::default())).run().unwrap().driver;
+    let st: Vec<Status> = d.requests().iter().map(|r| r.status).collect();
+    assert_eq!(st, vec![Status::Completed, Status::TimedOut, Status::TimedOut]);
+    for r in &d.requests()[1..] {
+        assert_eq!(r.timed_out_t, Some(2.0));
+        assert!(!r.cancel_pending);
+        assert_eq!(r.committed, 0);
+    }
+    assert!(d.trace.iter().any(|s| s == "cancel:0/00000001"));
+    assert_engine_empty(&d);
+    assert_eq!(d.artifacts(true).summary["backlog"]["queued_at_t_end"], 0);
+}
+
+/// T_gap (patch 11 + 10): a request that got tokens, was replayed at the notice, and then
+/// waits in a busy worker's queue longer than T_gap times out there and is cancelled.
+#[test]
+fn t_gap_times_out_a_stalled_request_inside_il() {
+    let f = Fx {
+        reqs: vec![(0.0, 64, 3000), (0.0, 64, 3000)],
+        max_num_seqs: 1,
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        events: vec![ev(1, 1.0, spot_pool(), 1.0)],
+        t_gap: 5.0,
+        ..Fx::default()
+    };
+    let d = driver(f, Box::new(Replay::default())).run().unwrap().driver;
+    let a = &d.requests()[0];
+    assert_eq!(a.status, Status::TimedOut, "{:?}", a.status);
+    let to = a.timed_out_t.unwrap();
+    assert!(close(to, a.last_commit_t.unwrap() + 5.0), "{to} {:?}", a.last_commit_t);
+    assert!(a.attempts == 2 && a.delivered == a.committed && a.committed > 0);
+    assert_eq!(d.requests()[1].status, Status::Completed);
+    assert_engine_empty(&d);
+}
+
+/// `pending_s`: a launch is Pending (unbilled, not exposed) for pending_s before running; the
+/// launch-to-ready time includes it; instances.jsonl records it.
+#[test]
+fn pending_delay_is_unbilled_and_delays_ready() {
+    let mut f = Fx {
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        reqs: busy_reqs(200, 0.0, 1.0),
+        max_num_seqs: 8,
+        events: vec![ev(11, 100.0, spot_pool(), 1.0)],
+        t_end: 400.0,
+        ..Fx::default()
+    };
+    f.lifecycle.pending_s = 7.0;
+    let d = driver(f, Box::new(Drain::default())).run().unwrap().driver;
+    assert_eq!(kinds(&d, 2), vec![(220.0, "launch"), (240.0, "ready_join")]);
+    let r = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
+    assert_eq!(r.phys.timeline.running_at, Some(227.0));
+    let a = d.artifacts(false);
+    let row = &a.instances[2];
+    assert_eq!(row["pending_start_s"], 220.0);
+    assert_eq!(row["pending_end_s"], 227.0);
+    assert_eq!(row["running_s"], 227.0);
+    let price = 3.6 * 0.4 / 3600.0;
+    // Startup = boot + load + init (13 s) from 227; serving [240, 400). Pending is not billed.
+    let b = &row["bill"];
+    assert!((b["startup"].as_f64().unwrap() - 13.0 * price).abs() < 1e-9, "{b}");
+    assert!((b["serving"].as_f64().unwrap() - 160.0 * price).abs() < 1e-9, "{b}");
+    assert_no_dup_or_loss(&d);
+}
+
+/// Terminates whatever it launched one second later (an abandoned launch).
+struct LaunchThenTerminate {
+    launched: Vec<InstanceId>,
+}
+impl RecoveryPolicy for LaunchThenTerminate {
+    fn name(&self) -> &'static str {
+        "launch_then_terminate"
+    }
+    fn on_notice(&mut self, _: &mut dyn Ctx, _: InstanceId, _: Time) {}
+    fn on_kill(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _: &[RequestId], _: bool) {
+        let v = ctx.instance(inst).unwrap();
+        if let spotlab_core::LaunchOutcome::Launched(id) = ctx.launch(spotlab_core::LaunchRequest {
+            role: Role::Aggregated,
+            instance_type: v.slot.pool.instance_type.clone(),
+            market: v.market,
+            standby: false,
+            weights_resident: false,
+        }) {
+            self.launched.push(id);
+            let t = ctx.now() + 1.0;
+            ctx.set_timer(t, 0);
+        }
+    }
+    fn on_ready(&mut self, _: &mut dyn Ctx, _: InstanceId) {}
+    fn on_timer(&mut self, ctx: &mut dyn Ctx, _: u64) {
+        for id in self.launched.drain(..) {
+            ctx.terminate(id);
+        }
+    }
+}
+
+/// A launch abandoned while Pending ends unbilled, never running.
+#[test]
+fn pending_launch_can_be_abandoned_unbilled() {
+    let mut f = Fx {
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        events: vec![ev(1, 10.0, spot_pool(), 1.0)],
+        notice: Some(Arc::new(LeadZero)),
+        ..Fx::default()
+    };
+    f.lifecycle.pending_s = 30.0;
+    let d = driver(f, Box::new(LaunchThenTerminate { launched: Vec::new() }))
+        .run()
+        .unwrap()
+        .driver;
+    let r = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
+    assert_eq!(r.end, Some((11.0, EndKind::UserTerminate)));
+    assert_eq!(r.running_s, None);
+    let a = d.artifacts(false);
+    assert_eq!(a.instances[2]["bill"]["total"], 0.0);
+    assert!(a.instances[2]["pending_end_s"].is_null());
+}
+
+/// Event-conditioned victim ages (`ec_age`): the injected shock's victim gets a refund age
+/// from the stationary sample, so a young victim is refunded.
+#[test]
+fn ec_victim_age_drives_the_refund() {
+    let mut d = driver(
+        Fx {
+            fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+            events: vec![ev(11, 100.0, spot_pool(), 1.0)],
+            ..Fx::default()
+        },
+        Box::new(Drain::default()),
+    );
+    d.p.ec_ages = Some(EcAges {
+        event_id: EventId(11),
+        k: 1,
+        j: 0,
+        sorted_ages: vec![500.0],
+    });
+    let d = d.run().unwrap().driver;
+    assert_eq!(d.ec_victim_ages(), &[(InstanceId(0), 500.0)]);
+    let a = d.artifacts(false);
+    assert_eq!(a.instances[0]["age_at_kill_s"], 500.0);
+    assert!(a.instances[0]["bill"]["refunded"].as_f64().unwrap() > 0.0);
+    assert!(a.instances[0]["bill"]["total"].as_f64().unwrap().abs() < 1e-9);
+}
+
+/// arch §10.1 backlog: an overloaded single worker leaves counted work queued at t_end, more
+/// than at the start of the last quarter.
+#[test]
+fn backlog_reports_growing_queue() {
+    let f = Fx {
+        reqs: busy_reqs(100, 0.0, 1.0),
+        max_num_seqs: 1,
+        t_end: 100.0,
+        fleet: vec![active(Market::OnDemand)],
+        ..Fx::default()
+    };
+    let d = driver(f, Box::new(Drain::default())).run().unwrap().driver;
+    let b = &d.artifacts(false).summary["backlog"];
+    assert_eq!(b["window_arrivals"], 100);
+    assert!(b["queued_at_t_end"].as_u64().unwrap() > 10, "{b}");
+    assert_eq!(b["growing_last_quarter"], true, "{b}");
 }

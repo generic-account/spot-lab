@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use inference_lab::kv_cache::Endpoint as IlEndpoint;
 use serde_json::json;
 use spotlab_core::{
     Ctx, Endpoint, InstanceId, InstanceView, KeyNs, LaunchDecision, LaunchKey, LaunchOutcome,
@@ -174,9 +175,27 @@ impl Ctx for DriverCtx<'_> {
         })
     }
 
-    /// INTEGRATION TODO (IL patch 4): flow estimates need driver flows.
-    fn flow_estimate_s(&self, _bytes: u64, _src: &Endpoint, _dst: &Endpoint) -> Option<f64> {
-        None
+    /// IL's estimate (patch 4 `MemoryGraph::estimate_flow`) for a new flow at the share it would
+    /// get now: an instance maps to the GPU of its first live IL replica (`None` without one),
+    /// an external endpoint to IL's external vertex of that name (`None` if unknown).
+    fn flow_estimate_s(&self, bytes: u64, src: &Endpoint, dst: &Endpoint) -> Option<f64> {
+        let map = |e: &Endpoint| -> Option<IlEndpoint> {
+            match e {
+                Endpoint::Instance(id) => {
+                    let i = self.d.insts.get(id).filter(|i| i.alive())?;
+                    i.workers.first().map(|w| IlEndpoint::Gpu(w.0 as usize))
+                }
+                Endpoint::External(name) => Some(IlEndpoint::External(name.clone())),
+            }
+        };
+        let (s, d) = (map(src)?, map(dst)?);
+        self.d
+            .engine
+            .memory()
+            .lock()
+            .unwrap()
+            .estimate_flow(&s, &d, bytes, None)
+            .ok()
     }
 
     fn drain(&mut self, inst: InstanceId) {
@@ -238,11 +257,11 @@ impl Ctx for DriverCtx<'_> {
             LaunchDecision::Now => None,
             LaunchDecision::At(t) => Some(spotlab_core::max_time(t, now)),
             LaunchDecision::Unavailable { until } => {
-                let cause = self.subject;
+                let (cause, ev) = self.d.cause_of(self.subject);
                 self.d.event(
                     "launch_unavailable",
                     None,
-                    None,
+                    ev,
                     json!({ "pool": pool.to_string(), "slot": slot, "attempt": attempt,
                             "until_s": until, "cause_instance": cause.map(|c| c.0) }),
                 );

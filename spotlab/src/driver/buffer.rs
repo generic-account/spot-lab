@@ -1,5 +1,5 @@
 //! Request buffer (arch §8.3, §5.5): logical requests, pending (gated) submissions, failed
-//! requests held for the policy, and the T_abandon timeout.
+//! requests held for the policy, and the T_abandon / T_gap timeouts (arch §7.2).
 //!
 //! The buffer owns failed requests: a request the engine hands back sits here, `HeldFailed`,
 //! until the policy resubmits or drops it, or it times out.
@@ -73,11 +73,23 @@ pub struct LReq {
     pub instance: Option<InstanceId>,
     /// Confirmed first-token time (from a completion or a failure report).
     pub first_token_t: Option<Time>,
-    /// Pass-end time of the pass that produces the first token, from `IterationInfo` (rolled
-    /// back by a failure report). Used only for the T_abandon check, never for delivered tokens.
-    pub tentative_first: Option<Time>,
     pub completion_t: Option<Time>,
     pub timed_out_t: Option<Time>,
+    /// Time the request reached its final status.
+    pub final_t: Option<Time>,
+    /// Output tokens committed to the client (IL patch 11 `StepOutcome.committed`), all attempts.
+    pub committed: u32,
+    /// Commit time of the first and of the latest committed token.
+    pub first_commit_t: Option<Time>,
+    pub last_commit_t: Option<Time>,
+    /// Largest gap between consecutive commits (across kills and resubmissions), s.
+    pub max_gap: f64,
+    /// Gaps longer than the stall threshold `g` ([`super::DriverParams::stall_g_s`]).
+    pub stall_count: u32,
+    /// Current T_gap deadline (key in [`Buffer::gap`]).
+    pub gap_deadline: Option<Time>,
+    /// `cancel_request` was deferred to a pass boundary; cleared by `StepOutcome.cancelled`.
+    pub cancel_pending: bool,
     /// Delivered output tokens: completions plus `FailedRequest.request.num_output_tokens`.
     pub delivered: u32,
     pub cached_per_attempt: Vec<u32>,
@@ -95,6 +107,10 @@ pub struct Buffer {
     pub pending: BTreeMap<(OrdF64, u64), usize>,
     /// T_abandon checks by `(deadline, idx)`.
     pub abandon: BTreeMap<(OrdF64, usize), ()>,
+    /// T_gap checks by `(last commit + T_gap, idx)`; one entry per request at most.
+    pub gap: BTreeMap<(OrdF64, usize), ()>,
+    /// Requests by unit (closed loop: a session's turns), in release order.
+    pub by_unit: BTreeMap<UnitId, Vec<usize>>,
     seq: u64,
 }
 
@@ -130,9 +146,16 @@ impl Buffer {
             attempts: 0,
             instance: None,
             first_token_t: None,
-            tentative_first: None,
             completion_t: None,
             timed_out_t: None,
+            final_t: None,
+            committed: 0,
+            first_commit_t: None,
+            last_commit_t: None,
+            max_gap: 0.0,
+            stall_count: 0,
+            gap_deadline: None,
+            cancel_pending: false,
             delivered: 0,
             cached_per_attempt: Vec::new(),
             recovery: Vec::new(),
@@ -140,6 +163,7 @@ impl Buffer {
             seq: self.seq,
         };
         self.index.insert(lr.id.clone(), i);
+        self.by_unit.entry(lr.unit.clone()).or_default().push(i);
         self.pending.insert((OrdF64(due), self.seq), i);
         if t_abandon.is_finite() {
             self.abandon.insert((OrdF64(lr.release_t + t_abandon), i), ());
@@ -168,13 +192,52 @@ impl Buffer {
         self.pending.keys().next().map(|k| k.0 .0)
     }
 
-    pub fn next_abandon(&self) -> Option<Time> {
-        self.abandon.keys().next().map(|k| k.0 .0)
+    /// Earliest T_abandon or T_gap deadline.
+    pub fn next_timeout(&self) -> Option<Time> {
+        let a = self.abandon.keys().next().map(|k| k.0 .0);
+        let g = self.gap.keys().next().map(|k| k.0 .0);
+        match (a, g) {
+            (Some(a), Some(g)) => Some(spotlab_core::min_time(a, g)),
+            (x, None) | (None, x) => x,
+        }
     }
 
-    /// Whether the request has its first token at or before `t`.
+    /// Whether the request has its first token at or before `t` (a committed token, or a
+    /// completion / failure report).
     pub fn has_first_token(&self, i: usize, t: Time) -> bool {
         let r = &self.reqs[i];
-        r.first_token_t.is_some_and(|f| f <= t) || r.tentative_first.is_some_and(|f| f <= t)
+        r.first_token_t.is_some_and(|f| f <= t) || r.first_commit_t.is_some_and(|f| f <= t)
+    }
+
+    /// Records a commit of `tokens` at `t` (IL patch 11): gap statistics against the previous
+    /// commit (stall threshold `g`), and the T_gap deadline moved to `t + t_gap`.
+    pub fn commit(&mut self, i: usize, tokens: u32, t: Time, g: f64, t_gap: f64) {
+        let r = &mut self.reqs[i];
+        match r.last_commit_t {
+            Some(last) => {
+                let gap = t - last;
+                r.max_gap = r.max_gap.max(gap);
+                if gap > g {
+                    r.stall_count += 1;
+                }
+            }
+            None => r.first_commit_t = Some(t),
+        }
+        r.last_commit_t = Some(t);
+        r.committed += tokens;
+        if t_gap.is_finite() {
+            self.set_gap_deadline(i, Some(t + t_gap));
+        }
+    }
+
+    /// Moves (or with `None` clears) request `i`'s T_gap deadline.
+    pub fn set_gap_deadline(&mut self, i: usize, dl: Option<Time>) {
+        if let Some(old) = self.reqs[i].gap_deadline.take() {
+            self.gap.remove(&(OrdF64(old), i));
+        }
+        if let Some(d) = dl {
+            self.gap.insert((OrdF64(d), i), ());
+            self.reqs[i].gap_deadline = Some(d);
+        }
     }
 }
