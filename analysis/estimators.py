@@ -883,3 +883,21 @@ def f1_envelope(df: pd.DataFrame, slo: str, q_min: float, *, failure_mode: str =
         for cell, g in ff.groupby("meta_cell", sort=True):
             one(g, {"cell": cell, "spot_class": "0", "standby_n": 0, "policy_label": "all_on_demand"}, "failure_free")
     return pd.DataFrame(out)
+
+
+def flag_headroom_boundary(regret_rows: List[dict], candidates: pd.DataFrame) -> List[dict]:
+    """search-v3 §3.5: c_F at its shape's largest evaluated fleet size (headroom label) means
+    the grid may have cut off a cheaper-under-evictions larger fleet: flagged "c_F at headroom
+    boundary; regret is a lower bound" (the grid is never extended adaptively). Mutates and
+    returns ``regret_rows``. No-op for plans without headroom sizing (no ``fleet_n`` column)."""
+    if "fleet_n" not in candidates.columns or "unit_key" not in candidates.columns:
+        return regret_rows
+    c = candidates.set_index("candidate_key")
+    top = candidates.groupby("unit_key")["fleet_n"].max()
+    for r in regret_rows:
+        cf = r.get("c_F")
+        flag = bool(cf in c.index and c.loc[cf, "fleet_n"] == top.get(c.loc[cf, "unit_key"]))
+        r["cF_at_headroom_boundary"] = flag
+        if flag:
+            r["notes"] = "; ".join(x for x in (r.get("notes"), "c_F at headroom boundary; regret is a lower bound") if x)
+    return regret_rows

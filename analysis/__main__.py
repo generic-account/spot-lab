@@ -129,6 +129,9 @@ def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = 
         lh.to_csv(out / "long_horizon.csv", index=False)
         cells = sorted(E.ok_rows(df, "long_horizon")["meta_cell"].unique())
         reg = [E.regret(df, c, slo, q_min, resamples=resamples).as_dict() for c in cells]
+        pdir = plan_dir or L.find_plan_dir(runs, L.read_index(runs))
+        if pdir is not None and (Path(pdir) / "candidates.parquet").exists():
+            E.flag_headroom_boundary(reg, pd.read_parquet(Path(pdir) / "candidates.parquet"))
         pd.DataFrame(reg).to_csv(out / "regret.csv", index=False)
         res["regret"] = reg
         # search-v3 §3.12: F2 per variant class (+ pooled, labeled) and F1 envelopes chosen on

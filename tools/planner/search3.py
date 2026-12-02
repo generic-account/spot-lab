@@ -266,12 +266,23 @@ def equal_hazard_ratio(spec: dict) -> bool:
     return not env.get("h_by_pool")
 
 
-def weight_source_rate(spec: dict, t: C.InstanceType):
-    """The per-instance weight-source rate a run of this type gets (per_instance table, else the
-    catalog rate)."""
+def weight_source_rate(spec: dict, t: C.InstanceType) -> tuple:
+    """The per-client weight-source rate(s) a run of this type gets, one per value of the
+    [network] axis: "per_instance" → the defaults' per-instance table (else the catalog),
+    "catalog" → the provider catalog rate, a number → that number."""
     by = (((spec.get("_defaults_doc") or {}).get("network") or {}).get("weight_source_per_client_gbps") or {}) \
         .get("by_instance") or {}
-    return (by.get(t.name), t.weight_source_gbps)
+    nw = spec.get("network") or {}
+    vals = nw.get("weight_source_per_client_gbps", nw.get("weight_source_gbps", ["catalog"]))
+    out = []
+    for v in as_list(vals if vals is not None else ["catalog"]):
+        if v == "per_instance":
+            out.append(by.get(t.name, ("catalog", t.weight_source_gbps)))
+        elif v == "catalog":
+            out.append(("catalog", t.weight_source_gbps))
+        else:
+            out.append(v)
+    return tuple(out)
 
 
 def apply_dominance(shapes: List[Shape], spec: dict, types: Dict[str, C.InstanceType]) -> List[str]:
