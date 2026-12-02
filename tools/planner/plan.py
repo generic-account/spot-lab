@@ -412,6 +412,17 @@ class Cell:
         s["ec"] = True
         return id_of(s)
 
+    @property
+    def ec_base_key(self) -> str:
+        """Cell key of base arms: hazard-free even with reference statistics (a base arm has no
+        environment process, so it is shared by every hazard cell with the same failure-free
+        sections; pair ids use this key and the estimator joins event arms to base arms by
+        pair_id). Equals ``ec_key`` without reference statistics."""
+        s = self.sections(True)
+        s["provider"] = self.base_provider or self.provider
+        s["ec"] = True
+        return id_of(s)
+
 
 def _axes(table: dict, prefix: str) -> Tuple[List[str], List[list]]:
     names, vals = [], []
@@ -999,7 +1010,7 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                         rep = (j % max(n_sel, 1)) if split == "selection" else n_sel + ((j - half) % max(n_ho, 1))
                         t0 = ec_t0(rep_seed(seed_base, rep), int(k), j, lo, lo + period)
                         window = (t0 - h_ref, t0 + h_rec)  # arch §6.4 cost window
-                        pair_id = id_of({"cand": cand.key, "cell": cell.ec_key, "k": int(k), "j": j})
+                        pair_id = id_of({"cand": cand.key, "cell": cell.ec_base_key, "k": int(k), "j": j})
                         for arm in ("base", "event"):
                             cfg = run_config(spec, cand, cell, "event_conditioned", rep, universe, opts, window[1])
                             cfg["split"] = split
@@ -1011,7 +1022,8 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                                     "h_rec_s": h_rec}
                             cfg["pair"] = dict(pair)  # run.v2 [pair] → manifest.pair
                             m = base_meta(cand, cell, "event_conditioned", rep)
-                            m.update(cell=cell.ec_key, ff_cell=cell.ff_key(cell.t_end_s), split=split,
+                            m.update(cell=cell.ec_key if arm == "event" else cell.ec_base_key,
+                                     ff_cell=cell.ff_key(cell.t_end_s), split=split,
                                      pair=dict(pair, cost_window=list(window)))
                             if age_file is not None:
                                 m["refstats"] = str(age_file)
@@ -1060,6 +1072,7 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
         "cells": [{"key": c.key, "axes": c.axes, "alt": c.alt, "t_end_s": c.t_end_s,
                    "expected_losses": c.expected_losses, "regime_cycles": c.regime_cycles,
                    "first_order_only": c.first_order_only, "ff_cell": c.ff_key(c.t_end_s), "ec_cell": c.ec_key,
+                   "ec_base_cell": c.ec_base_key,
                    "h_per_instance_day": c.environment.get("h_per_instance_day"),
                    "fit": (c.environment.get("process") or {}).get("fit"),
                    "shape": c.environment.get("shape")} for c in all_cells],

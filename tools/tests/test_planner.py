@@ -487,8 +487,13 @@ def test_event_conditioned_refstats_age_files_and_pair(tmp_path):
     assert set(s["refstats"]) == {c["key"] for c in s["cells"]}
     lines = [json.loads(l) for l in (out / "plan.jsonl").read_text().splitlines()]
     ec = [l for l in lines if l["mode"] == "event_conditioned"]
-    # Pairs are per hazard cell now (the event arm's victim ages depend on the hazard).
-    assert len(ec) == 8 * 4 * 2 * 2
+    # Event arms are per hazard cell (victim ages depend on the hazard); base arms have no
+    # process and are shared across the 2 hazard cells: 8 cands x 4 pairs x (2 event + 1 base).
+    assert len(ec) == 8 * 4 * (2 + 1)
+    base = [l for l in ec if l["meta"]["pair"]["arm"] == "base"]
+    assert {l["meta"]["cell"] for l in base} == {c["ec_base_cell"] for c in s["cells"]}
+    evp = {l["meta"]["pair"]["pair_id"] for l in ec if l["meta"]["pair"]["arm"] == "event"}
+    assert evp == {l["meta"]["pair"]["pair_id"] for l in base}
     for l in ec:
         cfg = tomllib.loads((out / l["toml"]).read_text())
         assert cfg["pair"]["arm"] == l["meta"]["pair"]["arm"] and cfg["pair"]["pair_id"] == l["meta"]["pair"]["pair_id"]

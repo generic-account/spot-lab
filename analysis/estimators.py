@@ -272,6 +272,16 @@ def first_order(
     return FirstOrder(Estimate(J, lo, hi, len(ffC), "stratified-bootstrap"), C, N, T, tail)
 
 
+def ec_rows_of_cell(ec: pd.DataFrame, cell: Mapping) -> pd.DataFrame:
+    """Event-conditioned rows of one plan cell: event arms carry the cell's ``ec_cell``; base
+    arms carry ``ec_base_cell`` (hazard-free, shared across hazard cells; older plans: the same
+    key) and are matched to the cell's event arms by pair_id."""
+    ev = ec[(ec["meta_cell"] == cell["ec_cell"]) & (ec["arm"] == "event")]
+    base_cell = cell.get("ec_base_cell") or cell["ec_cell"]
+    base = ec[(ec["meta_cell"] == base_cell) & (ec["arm"] == "base") & ec["pair_id"].isin(ev["pair_id"])]
+    return pd.concat([base, ev])
+
+
 def first_order_table(df: pd.DataFrame, cells: Sequence[Mapping], r_k_of, slo: str, *, split: str = "heldout",
                       resamples: int = 2000, seed: int = 0) -> pd.DataFrame:
     """First-order estimates per (cell, candidate) for the plan's cells (``plan.json`` "cells":
@@ -285,7 +295,7 @@ def first_order_table(df: pd.DataFrame, cells: Sequence[Mapping], r_k_of, slo: s
         if cell.get("alt"):
             continue
         ff_c = ff_all[ff_all["meta_cell"] == cell["ff_cell"]]
-        ec_c = ec_all[ec_all["meta_cell"] == cell["ec_cell"]]
+        ec_c = ec_rows_of_cell(ec_all, cell)
         for cand, ff in ff_c.groupby(cc, sort=True):
             pairs = ec_c[ec_c[cc] == cand]
             rk = r_k_of(cand, cell)
@@ -462,8 +472,7 @@ def first_order_regret(df: pd.DataFrame, cell: Mapping, r_k_of, slo: str, q_min:
     for split in parts:
         ff = ok_rows(df, "failure_free", split)
         ff = ff[ff["meta_cell"] == cell["ff_cell"]]
-        ec = ok_rows(df, "event_conditioned", split)
-        ec = ec[ec["meta_cell"] == cell["ec_cell"]]
+        ec = ec_rows_of_cell(ok_rows(df, "event_conditioned", split), cell)
         for cand, g in ff.groupby(cc, sort=True):
             rk = r_k_of(cand, cell)
             if rk is None:
