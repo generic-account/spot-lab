@@ -1,6 +1,6 @@
 {
  "model_hf": "meta-llama/Meta-Llama-3.1-70B",
- "il_model": "/home/generic-account/Documents/networks_project/.claude/worktrees/agent-a4d9efe838dbd9b4c/spotlab/configs/models/llama-3.1-70b.toml",
+ "il_model": "/home/generic-account/Documents/networks_project/spotlab/configs/models/llama-3.1-70b.toml",
  "aic_system": "h100_sxm",
  "il_hardware": "h100",
  "backend": "vllm",

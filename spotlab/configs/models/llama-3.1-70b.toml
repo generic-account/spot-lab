@@ -4,7 +4,8 @@
 # Params 70,553,706,496 (bf16). KV = 2 * 80 * 8 * 128 * 2 B = 327,680 B/token
 # for the whole model (81,920 B/token per rank at TP4; kv heads shard 8/4).
 # Timing comes from AisimPricer in failure-free validation; this file only
-# sets KV geometry and memory.
+# sets KV geometry and memory. The single copy of this model (also used by the
+# first-eviction runs and the planner registry id "llama-3.1-70b").
 
 name = "Llama-3.1-70B"
 hidden_dim = 8192

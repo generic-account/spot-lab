@@ -1,6 +1,6 @@
 {
  "model_hf": "sgl-project/DeepSeek-V4-Flash-FP8",
- "il_model": "/home/generic-account/Documents/networks_project/.claude/worktrees/agent-a4d9efe838dbd9b4c/spotlab/configs/models/deepseek-v4-flash-fp8.toml",
+ "il_model": "/home/generic-account/Documents/networks_project/spotlab/configs/models/deepseek-v4-flash-fp8.toml",
  "aic_system": "h200_sxm",
  "il_hardware": "h200",
  "backend": "vllm",

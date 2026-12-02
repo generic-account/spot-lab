@@ -40,7 +40,7 @@ provider = "{ROOT}/providers/aws.toml"
 zone = "{ZONE}"
 
 [engine]
-model = "{OUT}/model/llama-3.1-70b-instruct.toml"
+model = "{ROOT}/spotlab/configs/models/llama-3.1-70b.toml"
 hardware = "h100"
 kv_blocks = 7000
 spec = "{OUT}/spec/llama3.1_70b_h100_vllm_tp4_kv64.bin"
