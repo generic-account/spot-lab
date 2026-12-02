@@ -1172,7 +1172,21 @@ Sources: AWS docs as of 2026-11-30 (URLs in the data report).
 - **Notice lead:** 120 s nominal, with probability of 0 s or shorter leads. Robustness: 30 s, 0 s.
 - **Burst duration D:** 5–60 min.
 - **Weight-source throughput:** 1–10 GB/s per client. Deserialization rate swept.
-- **Boot + image pull and engine init constants:** swept around values reported by ShuntServe and SpotServe.
+- **Lifecycle constants:** evidence-based defaults and ranges are in `data/lifecycle/lifecycle_constants.json`, with sources and evidence classes.
+
+  | Phase | Default | Sweep range |
+  |---|---|---|
+  | Pending (unbilled) | 15 s | 6–120 s |
+  | Boot + image pull | 120 s (vLLM), 190 s (SGLang) | 30–300 s |
+  | Weight source | 5–6 GB/s (p5/g7e), 2.1 GB/s (g6e.4xl) | 0.5–12.5 GB/s |
+  | Deserialization | 5 GB/s | — |
+  | Engine init, warm cache | 35 s (8B), 60 s (70B), 140 s (235B FP8), 200 s (DSV4-Flash), 90 s (405B) | cold-cache values up to 900 s are the high end |
+  | Standby promotion (sleep mode) | 5 s | 0.5–45 s |
+
+  - Streaming loaders overlap download and deserialization, so load time is `bytes / min(net, deser)`.
+  - A standby without resident weights costs weight load + init, not promotion latency.
+  - End-to-end figures (SkyServe 183 s, ShuntServe ≈ 111 s for 70B, InstantInfer 50–300 s) are consistent with these sums.
+  - **Open:** the DeepSeek-V4-Flash checkpoint size. NVIDIA lists DSV4.1-Flash at 510 GB; our model TOML assumes about 284 GB.
 - **Cross-pool correlation ρ:** 0 to its maximum at fixed h.
 - **Unavailability window:** fitted where trace evidence exists, otherwise swept.
 - **Robustness alternatives (F7):**
