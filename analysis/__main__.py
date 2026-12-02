@@ -101,7 +101,10 @@ def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = 
     res["failure_free"] = ff.to_dict("records")
     for cell, g in E.ok_rows(df, "failure_free", "selection").groupby("meta_cell"):
         pr = E._per_rep(g, slo, cc)
-        res.setdefault("c_A", {})[cell] = E.argmin_J(pr, slo, q_min)
+        ex = E.incomplete_candidates(df, "failure_free", [cell])
+        res.setdefault("c_A", {})[cell] = E.argmin_J(pr, slo, q_min, exclude=ex)
+        if ex:
+            res.setdefault("incomplete_reps", {})[cell] = ex
     if (df.get("mode") == "long_horizon").any():
         lh = E.long_horizon_table(df, slo, resamples=resamples)
         lh.to_csv(out / "long_horizon.csv", index=False)

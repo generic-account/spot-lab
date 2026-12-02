@@ -191,6 +191,15 @@ def build(runs_dir: Path) -> pd.DataFrame:
     for e in read_index(runs_dir):
         d = runs_dir / e["dir"] if e.get("dir") else None
         if d is None:
+            # Never launched (e.g. skipped: failure-free infeasible). Kept as a non-ok row so the
+            # estimators see the candidate's missing replication (no survivorship bias).
+            row = {"planner_key": e.get("planner_key"), "status": e.get("status"),
+                   "reason": e.get("reason") or "", "run_dir": None, "run_id": None}
+            meta = e.get("meta") or {}
+            row.update(_meta_columns(meta))
+            for k in ("experiment", "mode", "rep", "split"):
+                row[k] = meta.get(k)
+            rows.append(row)
             continue
         rows.append(row_for_run(d, e))
         seen.add(d.resolve())

@@ -228,3 +228,60 @@ def test_robustness_table():
     assert len(t) == 3 and not t.robust.any()
     assert t.set_index("alternative").loc["victim=count", "decision_agrees"]
     assert not t.set_index("alternative").loc["notice_lead_s=0", "decision_agrees"]
+
+
+def test_robustness_alternative_reuses_baseline_failure_free():
+    """Finding 4: alternative cells have no failure-free runs of their own (their meta_ff_cell
+    has none); c_A must come from the baseline's failure-free cell."""
+    base = _ledger({"a": 100.0, "b": 110.0}, {"a": 150.0, "b": 120.0})
+    alt = _ledger({}, {"a": 160.0, "b": 125.0})
+    alt["meta_cell"] = "E_alt"
+    alt["meta_ff_cell"] = "FF_alt"  # the planner's alt ff key: no runs exist there
+    df = pd.concat([base, alt], ignore_index=True)
+    fail = df["mode"] == "long_horizon"
+    df.loc[fail, "meta_headline_cell"] = "E"
+    df.loc[fail, "meta_robustness_alt"] = df.loc[fail, "meta_cell"].map({"E": "", "E_alt": "victim=count"})
+    assert E.regret(df, "E_alt", SLO, 0.9, resamples=50).c_A is None  # the bug without ff_cells
+    t = E.robustness_table(df, SLO, 0.9, resamples=100).set_index("alternative")
+    assert t.loc["victim=count", "c_A"] == "a" and t.loc["victim=count", "c_F"] == "b"
+    assert t.loc["victim=count", "regret"] > 0 and t.robust.all()
+
+
+def test_incomplete_candidate_excluded_and_flagged():
+    """Finding 5: b is cheapest under failures on its surviving reps, but one selection rep
+    errored; it must not be c_F (no ratio over survivors) and is flagged."""
+    df = _ledger({"a": 100.0, "b": 110.0, "c": 105.0}, {"a": 150.0, "b": 100.0, "c": 140.0})
+    bad = (df.meta_candidate_key == "b") & (df["mode"] == "long_horizon") & (df.rep == 3)
+    df.loc[bad, "status"] = "error"
+    r = E.regret(df, "E", SLO, 0.9, resamples=100)
+    assert r.c_F == "c" and r.c_A == "a"
+    assert "b" in r.incomplete_reps and "error" in r.incomplete_reps["b"]
+    assert "b:" in r.as_dict()["incomplete_reps"]
+    # A missing (never-run) replication counts as incomplete too.
+    df2 = df[~bad]
+    assert "missing" in E.regret(df2, "E", SLO, 0.9, resamples=50).incomplete_reps["b"]
+    # The bootstrap argmin never sums over survivors.
+    lh = df2[df2["mode"] == "long_horizon"]
+    cands, M = E._matrix(E._per_rep(lh, SLO, "meta_candidate_key"), SLO, list(range(10)))
+    assert E._argmin_matrix(cands, M, np.arange(10), 0.9) == "c"
+
+
+def test_first_order_uncovered_tail_is_lower_bound():
+    """Finding 6: uncovered r_k mass above the threshold flags J a lower bound."""
+    ff = pd.DataFrame([_row("a", r, "failure_free", 100.0, 1000, 1000, "FF") for r in range(4)])
+    pairs = []
+    for j in range(4):
+        pairs.append(dict(pair_id=j, arm="base", k=1, cost=50.0, **{f"n_slo__{SLO}": 500}))
+        pairs.append(dict(pair_id=j, arm="event", k=1, cost=52.0, **{f"n_slo__{SLO}": 490}))
+    pairs = pd.DataFrame(pairs)
+    fo = E.first_order(ff, pairs, {1: 9e-5, 2: 1e-5}, SLO, resamples=20)
+    assert fo.tail_share_uncovered == pytest.approx(0.1) and fo.lower_bound
+    fo = E.first_order(ff, pairs, {1: 1e-4, 2: 5e-7}, SLO, resamples=20)
+    assert fo.tail_share_uncovered < 0.01 and not fo.lower_bound
+    fo = E.first_order(ff, pairs, {1: 9e-5, 2: 1e-5}, SLO, resamples=20, uncovered_threshold=0.2)
+    assert not fo.lower_bound
+    ec = pairs.assign(status="ok", mode="event_conditioned", split="selection", meta_cell="EC", meta_candidate_key="a")
+    df = pd.concat([ff, ec], ignore_index=True)
+    t = E.first_order_table(df, [{"key": "E", "ff_cell": "FF", "ec_cell": "EC"}],
+                            lambda c, cell: {1: 9e-5, 2: 1e-5}, SLO, split="selection", resamples=20)
+    assert t.iloc[0].J_bound == "lower_bound" and t.iloc[0].flag_uncovered_tail
