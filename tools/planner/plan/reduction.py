@@ -12,6 +12,12 @@ from .common import MIGRATION_PARAMS, PlanError, _as_list
 from .candidates import Candidate, _policies, _policy_index, _replace_ats
 
 
+def role_spec(c: Candidate) -> Dict[str, str]:
+    """Per-role speculation of a candidate (roles that speculate only; {} when none does). It is
+    not in ``c.table`` (it becomes [roles.<role>.spec]), so fleet identities must add it."""
+    return {r: rc.spec for r, rc in c.roles.items() if rc.spec != "off"}
+
+
 def dedup_on_demand(cands: List[Candidate], drop_opf_without_standby: bool = False) -> Tuple[List[Candidate], List[str]]:
     """Spot-free candidates (no spot instances, no spot standby) behave identically under every
     recovery policy: keep the first policy table (candidate key order) per fleet."""
@@ -33,7 +39,7 @@ def dedup_on_demand(cands: List[Candidate], drop_opf_without_standby: bool = Fal
             # The fleet includes the engine identity (variant, scheduler profile: search-v3 §3.0).
             fleet = canonical_json({r: c.table[r] for r in ("aggregated", "prefill", "decode", "variant",
                                                              "scheduler_profile") if r in c.table}
-                                   | {"pd_ratio": c.table.get("pd_ratio", "")})
+                                   | {"pd_ratio": c.table.get("pd_ratio", ""), "spec": role_spec(c)})
             if fleet in seen:
                 log.append(f"on_demand_duplicate: {c.key} ({c.table['policy']}"
                            f"{'@' + c.table['replace_at'] if c.table.get('replace_at') else ''})")
@@ -144,7 +150,7 @@ def ff_rebill_groups(spec: dict, cands: List[Candidate]) -> Tuple[Dict[str, str]
     order = _policy_index(spec)
     groups: Dict[str, List[Candidate]] = {}
     for c in cands:
-        groups.setdefault(S3.serving_key(c.table), []).append(c)
+        groups.setdefault(S3.serving_key(c.table, role_spec(c)), []).append(c)
     rep_of: Dict[str, str] = {}
     sibs: Dict[str, List[Candidate]] = {}
     for g in groups.values():

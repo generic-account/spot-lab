@@ -418,11 +418,16 @@ def unit_key_pd(p: Shape, d: Shape, ratio: str) -> str:
 
 
 # ------------------------------------------------------------------------------ ff re-billing
-def serving_key(table: dict) -> str:
+def serving_key(table: dict, spec: Optional[dict] = None) -> str:
     """Failure-free serving identity of a candidate (search-v3 §3.10 lever 1): its table without
     policy, replace_at and spot fractions. In a failure-free run nothing is noticed or killed,
-    so only the bill differs between candidates with the same serving key."""
+    so only the bill differs between candidates with the same serving key.
+
+    ``spec`` is the per-role speculation ({role: "eagle3-3", ...}, roles that speculate only). It
+    lives in RoleChoice.spec, not in the table, and changes serving, so it is part of the key."""
     t = {k: v for k, v in table.items() if k not in ("policy", "replace_at")}
+    if spec:
+        t["spec"] = dict(spec)
     for r in ROLES:
         if r in t:
             t[r] = {k: v for k, v in t[r].items() if k != "spot_fraction"}
