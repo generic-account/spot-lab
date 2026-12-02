@@ -35,7 +35,15 @@ fn write_workload(dir: &Path) -> PathBuf {
     path
 }
 
+const SCRIPTED_ENV: &str = r#"availability = "windowed"
+process = { name = "scripted", events = [ { event_id = 5, t_s = 20.0, pool = "p5.48xlarge|us-east-1a|spot", severity = { kind = "fraction", value = 1.0 } } ] }"#;
+
 fn config(dir: &Path, policy: &str) -> PathBuf {
+    config_env(dir, policy, SCRIPTED_ENV)
+}
+
+/// `env`: the rest of `[environment]` (process, availability, process-specific keys).
+fn config_env(dir: &Path, policy: &str, env: &str) -> PathBuf {
     let w = write_workload(dir);
     let r = repo();
     let text = format!(
@@ -90,15 +98,14 @@ boot_s = 10
 init_s = 5
 promotion_latency_s = 3
 
-[environment]
-process = {{ name = "scripted", events = [ {{ event_id = 5, t_s = 20.0, pool = "p5.48xlarge|us-east-1a|spot", severity = {{ kind = "fraction", value = 1.0 }} }} ] }}
-victim = "fraction"
-availability = "windowed"
-notice = {{ lead_s = 30 }}
-discount = 0.6
-
 [runs]
 artifacts = {{ requests = "full" }}
+
+[environment]
+victim = "fraction"
+notice = {{ lead_s = 30 }}
+discount = 0.6
+{env}
 "#,
         prov = r.join("providers/aws.toml").display(),
         model = r.join("catalog/models/llama-3.1-8b-instruct.toml").display(),
@@ -173,4 +180,150 @@ fn artifacts_and_determinism() {
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
+}
+
+fn json(path: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn jsonl(path: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// `(t_s, event_id)` of the pool events and notices in instance_events.jsonl.
+fn seen(out: &Path, kind: &str) -> Vec<(f64, u64)> {
+    jsonl(&out.join("instance_events.jsonl"))
+        .iter()
+        .filter(|e| e["kind"] == kind)
+        .map(|e| (e["t_s"].as_f64().unwrap(), e["event_id"].as_u64().unwrap()))
+        .collect()
+}
+
+/// `process = "trace"` from a run.v2 config: pool_map (meta source key), t_offset_s window,
+/// conversion check; the driver sees exactly the windowed file events.
+#[test]
+fn trace_process_from_config() {
+    let dir = tmp("trace");
+    let mut lines = String::new();
+    for (n, t) in [(0u64, 10.0), (1, 100.0), (2, 130.0), (3, 135.0)] {
+        lines += &format!(
+            "{{\"event_id\":{n},\"t_s\":{t},\"pool\":\"src.gpu|zz|spot\",\
+             \"severity\":{{\"kind\":\"count\",\"value\":1}},\"unavailable_s\":null,\"shock_id\":null}}\n"
+        );
+    }
+    std::fs::write(dir.join("tr.jsonl"), lines).unwrap();
+    std::fs::write(
+        dir.join("tr.meta.json"),
+        r#"{"schema":"env.pool_events.v2","time_shift_s":120.0,
+            "conversion":{"semantics":"R1","binning":"indep","m_target":4},
+            "pool_map":{"skypilot:src.gpu|zz":"src.gpu|zz|spot"},"duration_s":200.0,
+            "realized_hazard_per_instance_day":4.5}"#,
+    )
+    .unwrap();
+    let env = format!(
+        r#"availability = "windowed"
+process = {{ name = "trace", file = "{}", semantics = "R1", binning = "indep", t_offset_s = 60.0, pool_map = {{ "skypilot:src.gpu|zz" = "p5.48xlarge|us-east-1a|spot" }} }}"#,
+        dir.join("tr.jsonl").display()
+    );
+    let cfg = config_env(&dir, "drain", &env);
+    let out = dir.join("out");
+    run(&cfg, &out);
+    // Event 0 (t = 10) precedes the window; the rest replay at t − 60.
+    assert_eq!(seen(&out, "pool_event"), vec![(40.0, 1), (70.0, 2), (75.0, 3)]);
+    // One spot instance: noticed by event 1 (t = 40), killed at 70 (lead 30) before event 2 is
+    // processed (no exposed instance: the Drain replacement launches in on_kill, after pool
+    // events), and the replacement is billable (exposed) by event 3 at 75.
+    assert_eq!(seen(&out, "notice"), vec![(40.0, 1), (75.0, 3)]);
+    let m = json(&out.join("manifest.json"));
+    assert_eq!(m["components"]["process"]["name"], "trace");
+    assert_eq!(
+        m["components"]["process"]["declared_hazard_per_instance_day"]
+            ["p5.48xlarge|us-east-1a|spot"],
+        4.5
+    );
+    assert_eq!(m["components"]["process"]["files"][0]["events_replayed"], 3);
+    assert_eq!(m["components"]["availability"]["name"], "windowed");
+    assert_eq!(m["consumed"]["pool_events"], 3);
+    // Wrong conversion and unmapped pools are configuration errors.
+    let bad = env.replace("\"R1\"", "\"R2\"");
+    assert!(!try_run(&config_env(&dir, "drain", &bad), &dir.join("bad1")));
+    let unmapped = env.replace("\"skypilot:src.gpu|zz\" = ", "\"skypilot:other|zz\" = ");
+    assert!(!try_run(&config_env(&dir, "drain", &unmapped), &dir.join("bad2")));
+    if std::env::var_os("SPOTLAB_KEEP").is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// `regime_compound_k2` (fit + overrides) and `event_conditioned` from a run.v2 config, and
+/// misplaced process keys rejected.
+#[test]
+fn regime_and_event_conditioned_from_config() {
+    let dir = tmp("regime");
+    let fit = dir.join("fit.json");
+    std::fs::write(
+        &fit,
+        r#"{"schema":"env.fit.v2","model":"regime_compound_k2","fitted_on":["test"],
+            "params":{"pi_T":0.1,"kappa":8.0,"tau_T_s":3600.0,
+              "severity":{"C":{"mean":0.3,"conc":4.0},"T":{"mean":0.5,"conc":2.0}},
+              "unavailable":{"dist":"empirical","samples_s":[100.0, 200.0]}},
+            "h_estimate_per_instance_day":1.4}"#,
+    )
+    .unwrap();
+    let env = format!(
+        r#"availability = "windowed"
+process = {{ name = "regime_compound_k2", fit = "{}" }}
+h_per_instance_day = 400.0
+shape = {{ sev_mean = 0.5, tau_t_s = 600.0 }}
+regime_chain = "shared"
+rho = "max"
+per_type_hazard_ratio = {{ mode = "equal" }}
+unavailable = {{ from_fit = true }}
+launch = {{ spot = {{ p_available = 0.9, delay_s = 0.0, retry_s = 30.0 }} }}"#,
+        fit.display()
+    );
+    let out = dir.join("regime");
+    run(&config_env(&dir, "drain", &env), &out);
+    let m = json(&out.join("manifest.json"));
+    let p = &m["components"]["process"];
+    assert_eq!(p["name"], "regime_compound_k2");
+    let d = &p["declared_hazard_per_instance_day"];
+    assert_eq!(d["p5.48xlarge|us-east-1a|spot"], 400.0);
+    assert_eq!(d["p5.48xlarge|us-east-1a|on_demand"], 0.0);
+    assert_eq!(p["spec"]["shape"]["tau_T_s"], 600.0);
+    assert_eq!(p["spec"]["regime_chain"], "shared");
+    assert_eq!(
+        m["components"]["availability"]["spec"]["fallback"]["empirical"],
+        serde_json::json!([100.0, 200.0])
+    );
+    // h = 400 / day at mean severity 0.5: ~0.8 pool events in 90 s + tail; it runs to the end.
+    assert!(m["status"] == "ok");
+
+    let ec = r#"availability = "always"
+process = { name = "event_conditioned", k = 1, j = 3, t0_s = 25.0 }"#;
+    let out = dir.join("ec");
+    run(&config_env(&dir, "drain", ec), &out);
+    let m = json(&out.join("manifest.json"));
+    let id = m["components"]["process"]["event_id"].as_u64().unwrap();
+    assert_eq!(seen(&out, "pool_event"), vec![(25.0, id)]);
+    assert_eq!(seen(&out, "notice"), vec![(25.0, id)]);
+
+    let misplaced = format!("{ec}\nh_per_instance_day = 1.0");
+    assert!(!try_run(&config_env(&dir, "drain", &misplaced), &dir.join("bad")));
+    if std::env::var_os("SPOTLAB_KEEP").is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn try_run(cfg: &Path, out: &Path) -> bool {
+    Command::new(env!("CARGO_BIN_EXE_spotlab-run"))
+        .arg(cfg)
+        .arg(out)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
 }
