@@ -37,6 +37,7 @@ fn scheduler(block_size: u32, model: &ModelSpec, hb: HandoffBytes) -> SchedulerC
         enable_cascade_attention: false,
         balance_set: None,
         admission: Default::default(),
+        enable_prefix_caching: true,
         handoff_bytes: hb,
     }
 }
