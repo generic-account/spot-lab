@@ -23,7 +23,7 @@ import pandas as pd
 from .recovery import clusters_for_run, victim_summary
 
 HIST_KEYS = ("ttft", "tpot", "max_gap", "e2e")
-BILL_KEYS = ("serving", "idle", "standby", "startup", "noticed", "refunded", "total")
+BILL_KEYS = ("serving", "idle", "standby", "startup", "noticed", "refunded", "transfer", "total")
 
 
 def _read_json(p: Path):
@@ -62,8 +62,10 @@ def summary_columns(s: dict) -> dict:
     bill = s.get("bill") or {}
     for k in BILL_KEYS:
         out[f"bill_{k}"] = float(bill.get(k, 0.0) or 0.0)
-    out["cost"] = out["bill_total"]
     out["transfer_cost"] = float(s.get("transfer_cost", 0.0) or 0.0)
+    # Transfer is part of the cost (finding 8). bill.total includes it when the bill itemizes
+    # `transfer`; older summaries billed it apart (transfer_cost only).
+    out["cost"] = out["bill_total"] if "transfer" in bill else out["bill_total"] + out["transfer_cost"]
     for k in ("n_counted", "turns_counted", "offered_tokens", "completed_tokens"):
         out[k] = int(s.get(k, 0) or 0)
     for name, v in (s.get("slo") or {}).items():
@@ -196,7 +198,7 @@ def row_for_run(run_dir: Path, entry: Optional[dict] = None) -> dict:
             mode=m.get("mode"),
             rep=m.get("rep"),
             split=m.get("split"),
-            timing_model=(m.get("commits") or {}).get("timing_model") or m.get("timing_model"),
+            timing_model=m.get("timing_model") or (m.get("commits") or {}).get("timing_model"),  # top level; commits (old)
         )
         if row["status"] is None:
             row["status"] = m.get("status")
@@ -276,6 +278,15 @@ def build(runs_dir: Path) -> pd.DataFrame:
     for e in read_index(runs_dir):
         d = runs_dir / e["dir"] if e.get("dir") else None
         if d is None:
+            # Never launched (e.g. skipped: failure-free infeasible). Kept as a non-ok row so the
+            # estimators see the candidate's missing replication (no survivorship bias).
+            row = {"planner_key": e.get("planner_key"), "status": e.get("status"),
+                   "reason": e.get("reason") or "", "run_dir": None, "run_id": None}
+            meta = e.get("meta") or {}
+            row.update(_meta_columns(meta))
+            for k in ("experiment", "mode", "rep", "split"):
+                row[k] = meta.get(k)
+            rows.append(row)
             continue
         rows.append(row_for_run(d, e))
         seen.add(d.resolve())

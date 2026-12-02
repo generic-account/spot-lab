@@ -2171,6 +2171,14 @@ impl MemoryGraph {
         Ok(())
     }
 
+    /// SPOTLAB: [`Self::cancel_external`] returning the bytes still unsent.
+    pub fn cancel_external_remaining(&mut self, id: &str) -> Result<f64, String> {
+        if self.flows.owner_of(id) != Some(Owner::External) {
+            return Err(format!("no driver flow {id} in flight"));
+        }
+        Ok(self.flows.cancel_remaining(id).unwrap_or(0.0))
+    }
+
     /// SPOTLAB: patch 4. Current rate of the in-flight flow `id`, bytes/s.
     pub fn flow_rate(&mut self, id: &str) -> Option<f64> {
         self.flows.rate_of(id)

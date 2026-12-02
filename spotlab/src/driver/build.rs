@@ -34,8 +34,8 @@ use spotlab_core::{
 
 use spotlab_core::env::{
     ec_t0, AlwaysAvailable, CountVictim, EventConditioned, FitV2, FractionVictim,
-    RegimeCompound, RegimeCompoundSpec, Rho, TraceFile, TraceReplay, UnavailFallback, Windowed,
-    WindowedSpec,
+    RegimeCompound, RegimeCompoundSpec, Rho, TraceFile, TraceReplay, UnavailFallback, WindowStart,
+    Windowed, WindowedSpec,
 };
 
 use super::config::{resolve, RoleConfig, RunConfig};
@@ -563,14 +563,18 @@ pub fn build_driver(
     // ---- pool universe
     let pool_universe = pool_universe_of(cfg, &plans)?;
     // ---- environment (spotlab_core::env)
-    let first_spot = PoolKey::new(&roles[0].instance_type, cfg.zone.clone(), Market::Spot)
-        .map_err(|e| e.to_string())?;
+    let fleet_pools = pool_counts(&warm_slots(
+        &fleet,
+        |r| plans.iter().find(|p| p.role == r).map(|p| p.ty.name.clone()),
+        &cfg.zone,
+        0.0,
+    )?);
     let EnvParts {
         env,
         victim,
         availability,
         info: env_info,
-    } = build_environment(cfg, base, seed, nominal_lead, &pool_universe, &first_spot)?;
+    } = build_environment(cfg, base, seed, nominal_lead, &pool_universe, &fleet_pools)?;
     let params = DriverParams {
         zone: cfg.zone.clone(),
         t_warm: cfg.windows.t_warm_s,
@@ -709,13 +713,6 @@ pub fn refstats(
     let plans = plan_roles(cfg, &provider.catalog)?;
     let fleet = fleet_of(cfg, &plans)?;
     let universe = pool_universe_of(cfg, &plans)?;
-    let first_spot =
-        PoolKey::new(&plans[0].ty.name, cfg.zone.clone(), Market::Spot).map_err(|e| e.to_string())?;
-    let EnvParts {
-        mut env,
-        mut victim,
-        ..
-    } = build_environment(cfg, base, seed, nominal_lead, &universe, &first_spot)?;
     let age = provider.billing.refund_horizon_s() + 1.0;
     let slots = warm_slots(
         &fleet,
@@ -723,6 +720,11 @@ pub fn refstats(
         &cfg.zone,
         age,
     )?;
+    let EnvParts {
+        mut env,
+        mut victim,
+        ..
+    } = build_environment(cfg, base, seed, nominal_lead, &universe, &pool_counts(&slots))?;
     let st = spotlab_core::env::reference_stats(
         env.as_mut(),
         victim.as_mut(),
@@ -742,6 +744,10 @@ pub fn refstats(
         })).collect::<Vec<_>>(),
         "r_k_per_s": st.r_k.iter().map(|(k, r)| (k.to_string(), json!(r))).collect::<serde_json::Map<_, _>>(),
         "age_at_kill_s": st.age_at_kill_s,
+        "compositions_by_k": st.compositions.iter().map(|(k, v)| (k.to_string(), json!(v.iter().map(|c| json!({
+            "composition": c.pools.iter().map(|(p, n)| (p.to_string(), json!(n))).collect::<serde_json::Map<_, _>>(),
+            "count": c.count,
+        })).collect::<Vec<_>>()))).collect::<serde_json::Map<_, _>>(),
         "realized_h_per_instance_day": st.realized_h.iter().map(|(p, h)| (p.to_string(), json!(h))).collect::<serde_json::Map<_, _>>(),
     }))
 }
@@ -833,6 +839,50 @@ fn ec_ages(cfg: &RunConfig, base: &Path, seed: u64) -> Result<Option<EcAges>, St
     }))
 }
 
+/// Warm-start fleet slots per pool (active and standby; all exposed to the victim mapping).
+pub fn pool_counts(slots: &[InstanceSlot]) -> BTreeMap<PoolKey, u32> {
+    let mut m = BTreeMap::new();
+    for s in slots {
+        *m.entry(s.pool.clone()).or_default() += 1;
+    }
+    m
+}
+
+/// Observed victim compositions given k from the event arm's reference statistics
+/// (`process.age_file` with `compositions_by_k`, refstats.v1): `(composition, count)` in file
+/// order. `None` when there is no file or it carries no compositions.
+fn ec_observed_compositions(
+    age_file: Option<&Path>,
+    base: &Path,
+    k: u32,
+) -> Result<Option<Vec<(BTreeMap<PoolKey, u32>, f64)>>, String> {
+    let Some(f) = age_file else { return Ok(None) };
+    let path = resolve(base, f);
+    let v: Value = serde_json::from_str(
+        &std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?,
+    )
+    .map_err(|e| format!("{}: {e}", path.display()))?;
+    let Some(by_k) = v.get("compositions_by_k").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for c in by_k.get(&k.to_string()).and_then(Value::as_array).into_iter().flatten() {
+        let comp = c
+            .get("composition")
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("{}: composition entry {c} malformed", path.display()))?
+            .iter()
+            .map(|(p, n)| {
+                let n = n.as_u64().ok_or_else(|| format!("{}: count {n}", path.display()))?;
+                Ok((parse_pool(p)?, n as u32))
+            })
+            .collect::<Result<BTreeMap<_, _>, String>>()?;
+        let w = c.get("count").and_then(Value::as_f64).unwrap_or(0.0);
+        out.push((comp, w));
+    }
+    Ok(Some(out))
+}
+
 /// The environment components of a run (arch §5.2), all from `spotlab_core::env` except the
 /// test-only `scripted` process.
 pub struct EnvParts {
@@ -853,14 +903,14 @@ fn to_json<T: serde::Serialize>(v: &T) -> Result<Value, String> {
 
 /// Builds the eviction process, victim mapping and availability model of `[environment]`
 /// (see the `run.v2` docs in [`super::config`]). `universe` is the run's sorted pool universe;
-/// `first_spot` the spot pool of the first role (default event-conditioned composition).
+/// `fleet_pools` the warm-start fleet slots per pool (event-conditioned composition checks).
 pub fn build_environment(
     cfg: &RunConfig,
     base: &Path,
     seed: u64,
     nominal_lead_s: f64,
     universe: &[PoolKey],
-    first_spot: &PoolKey,
+    fleet_pools: &BTreeMap<PoolKey, u32>,
 ) -> Result<EnvParts, String> {
     let e = &cfg.environment;
     let pc = &e.process;
@@ -1055,16 +1105,55 @@ pub fn build_environment(
         }
         "event_conditioned" => {
             let k = pc.k.ok_or("event_conditioned needs process.k")?;
-            let comp: BTreeMap<PoolKey, u32> = if pc.composition.is_empty() {
-                [(first_spot.clone(), k)].into_iter().collect()
-            } else {
-                pc.composition
+            // Victim composition given k (arch §6.4; review finding 2): explicit, else drawn
+            // (keyed `ec_victims`, CRN per (k, j)) from the reference statistics' observed
+            // cluster compositions, else, with a single exposed spot pool, all k there.
+            let (comp, comp_from): (BTreeMap<PoolKey, u32>, &str) = if !pc.composition.is_empty() {
+                let c = pc
+                    .composition
                     .iter()
                     .map(|(p, n)| Ok((parse_pool(p)?, *n)))
-                    .collect::<Result<_, String>>()?
+                    .collect::<Result<_, String>>()?;
+                (c, "config")
+            } else if let Some(opts) = ec_observed_compositions(pc.age_file.as_deref(), base, k)? {
+                let c = spotlab_core::env::ec_pick_composition(seed, k, pc.j, &opts).ok_or_else(|| {
+                    format!(
+                        "event_conditioned k = {k}: the reference statistics observed no shock \
+                         cluster with k victims"
+                    )
+                })?;
+                (c.clone(), "refstats")
+            } else {
+                let spot: Vec<&PoolKey> = fleet_pools
+                    .keys()
+                    .filter(|p| p.market == Market::Spot)
+                    .collect();
+                match spot.as_slice() {
+                    [p] => ([((*p).clone(), k)].into_iter().collect(), "single_spot_pool"),
+                    _ => {
+                        return Err(format!(
+                            "event_conditioned k = {k}: the fleet has {} spot pools; give \
+                             process.composition or an age_file with compositions_by_k \
+                             (spotlab-refstats)",
+                            spot.len()
+                        ))
+                    }
+                }
             };
-            for p in comp.keys() {
+            for (p, n) in &comp {
                 in_universe(p, "event_conditioned composition")?;
+                if p.market != Market::Spot {
+                    return Err(format!(
+                        "event_conditioned composition: pool {p} is not a spot pool"
+                    ));
+                }
+                let have = fleet_pools.get(p).copied().unwrap_or(0);
+                if *n > have {
+                    return Err(format!(
+                        "event_conditioned composition: pool {p} has {have} exposed spot \
+                         instances, fewer than its {n} victims (k = {k})"
+                    ));
+                }
             }
             let t0 = pc.t0_s.unwrap_or_else(|| {
                 ec_t0(seed, k, pc.j, cfg.windows.t_warm_s, cfg.windows.t_end_s)
@@ -1074,6 +1163,7 @@ pub fn build_environment(
                 "name": "event_conditioned", "k": k, "j": pc.j, "t0_s": t0,
                 "event_id": spotlab_core::env::ec_event_id(seed, k, pc.j),
                 "composition": comp.iter().map(|(p, n)| (p.to_string(), json!(n))).collect::<serde_json::Map<_, _>>(),
+                "composition_from": comp_from,
             });
             (Box::new(ec), info)
         }
@@ -1097,8 +1187,11 @@ pub fn build_environment(
     };
     let (availability, ainfo): (Box<dyn Availability>, Value) = match e.availability.as_str() {
         "always" => {
-            if e.unavailable.is_some() || e.launch.is_some() {
-                return Err("availability \"always\" takes no unavailable / launch keys".into());
+            if e.unavailable.is_some() || e.launch.is_some() || e.availability_window_start.is_some() {
+                return Err(
+                    "availability \"always\" takes no unavailable / launch / availability_window_start keys"
+                        .into(),
+                );
             }
             (Box::new(AlwaysAvailable), json!({ "name": "always" }))
         }
@@ -1120,15 +1213,25 @@ pub fn build_environment(
                 Some(l) => (l.spot, l.on_demand, l.respect_cap),
                 None => Default::default(),
             };
+            let window_start = e
+                .availability_window_start
+                .as_deref()
+                .map(str::parse::<WindowStart>)
+                .transpose()?
+                .unwrap_or_default();
             let spec = WindowedSpec {
                 nominal_lead_s,
+                window_start,
                 fallback,
                 spot,
                 on_demand,
                 respect_cap: e.launch.is_none() || respect_cap,
             };
             let w = Windowed::new(spec.clone(), seed).map_err(|err| err.to_string())?;
-            (Box::new(w), json!({ "name": "windowed", "spec": to_json(&spec)? }))
+            (
+                Box::new(w),
+                json!({ "name": "windowed", "window_start": to_json(&window_start)?, "spec": to_json(&spec)? }),
+            )
         }
         a => return Err(format!("availability model {a:?}: expected \"windowed\" or \"always\"")),
     };

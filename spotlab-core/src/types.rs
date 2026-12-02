@@ -534,8 +534,9 @@ pub struct PhysicalInstance {
     pub timeline: Timeline,
 }
 
-/// Itemized bill (§7). Category fields are gross and ≥ 0, `refunded` ≥ 0, and
-/// `total = serving + idle + standby + startup + noticed − refunded`. Transfer is billed per flow.
+/// Itemized bill (§7). Category fields are gross and ≥ 0, `refunded` ≥ 0, `transfer` ≥ 0 and
+/// `total = serving + idle + standby + startup + noticed − refunded + transfer`. Transfer is
+/// billed per flow (0 on per-instance bills; the run bill carries the flows' cost).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Bill {
     pub serving: f64,
@@ -544,6 +545,8 @@ pub struct Bill {
     pub startup: f64,
     pub noticed: f64,
     pub refunded: f64,
+    #[serde(default)]
+    pub transfer: f64,
     pub total: f64,
 }
 
@@ -555,7 +558,7 @@ impl Bill {
 
     /// Recomputes `total` from the categories.
     pub fn finalize(&mut self) {
-        self.total = self.gross() - self.refunded;
+        self.total = self.gross() - self.refunded + self.transfer;
     }
 
     /// Component-wise sum.
@@ -566,6 +569,7 @@ impl Bill {
         self.startup += o.startup;
         self.noticed += o.noticed;
         self.refunded += o.refunded;
+        self.transfer += o.transfer;
         self.total += o.total;
     }
 }

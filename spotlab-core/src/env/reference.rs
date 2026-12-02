@@ -12,6 +12,8 @@
 //! * `r_k`: rate **per simulated second** of shock clusters whose total victims (across pools
 //!   and roles) is k ≥ 1. A cluster is the connected component of "same `shock_id`" ∪ "same
 //!   timestamp". Per second because arch §6.4 combines `T · Σ_k r_k ΔC_k` with T in seconds.
+//! * `compositions`: per k, the observed victims-per-pool compositions of those clusters with
+//!   their counts (the event-conditioned victim mapping given k, arch §6.4).
 //! * `age_at_kill_s`: age (since `running`) of every killed instance, in kill order.
 //! * `realized_h`: per pool, kills per instance-day of exposed (live) time — the fully-exposed
 //!   per-instance hazard when `replace_delay_s` is small.
@@ -20,7 +22,7 @@ use std::collections::BTreeMap;
 
 use super::fit::DAY_S;
 use crate::error::CoreError;
-use crate::traits::{EnvironmentProcess, ReferenceStats, VictimModel};
+use crate::traits::{ClusterComposition, EnvironmentProcess, ReferenceStats, VictimModel};
 use crate::types::{InstanceId, InstanceSlot, PoolKey};
 
 struct SlotState {
@@ -108,8 +110,9 @@ pub fn reference_stats(
     let mut exposure: BTreeMap<PoolKey, f64> = by_pool.keys().map(|k| (k.clone(), 0.0)).collect();
     let mut kills: BTreeMap<PoolKey, u64> = by_pool.keys().map(|k| (k.clone(), 0)).collect();
     let mut ages = Vec::new();
-    // (t, shock_id, victims) of events that can matter for clusters.
+    // (t, shock_id, victims) of events that can matter for clusters, and the event's pool.
     let mut cl: Vec<(f64, Option<u64>, u32)> = Vec::new();
+    let mut cl_pool: Vec<PoolKey> = Vec::new();
 
     while let Some(t) = p.peek_time() {
         if t >= horizon_s || t.is_nan() {
@@ -160,6 +163,7 @@ pub fn reference_stats(
         }
         if n_victims > 0 || ev.shock_id.is_some() {
             cl.push((ev.t, ev.shock_id, n_victims));
+            cl_pool.push(ev.pool.clone());
         }
     }
 
@@ -180,15 +184,36 @@ pub fn reference_stats(
         .map(|(k, &e)| (k.clone(), kills[k] as f64 / (e / DAY_S)))
         .collect();
 
+    let clusters = cluster_compositions(&cl, &cl_pool);
+    let mut compositions: BTreeMap<u32, BTreeMap<BTreeMap<PoolKey, u32>, u64>> = BTreeMap::new();
+    for comp in clusters {
+        let k: u32 = comp.values().sum();
+        *compositions.entry(k).or_default().entry(comp).or_default() += 1;
+    }
+    let r_k = compositions
+        .iter()
+        .map(|(&k, m)| (k, m.values().sum::<u64>() as f64 / horizon_s))
+        .collect();
     Ok(ReferenceStats {
-        r_k: cluster_rates(&cl, horizon_s),
+        r_k,
+        compositions: compositions
+            .into_iter()
+            .map(|(k, m)| {
+                let v = m
+                    .into_iter()
+                    .map(|(pools, count)| ClusterComposition { pools, count })
+                    .collect();
+                (k, v)
+            })
+            .collect(),
         age_at_kill_s: ages,
         realized_h,
     })
 }
 
-/// Cluster totals: union of "same shock_id" and "same timestamp" components.
-fn cluster_rates(cl: &[(f64, Option<u64>, u32)], horizon_s: f64) -> BTreeMap<u32, f64> {
+/// Cluster roots: union of "same shock_id" and "same timestamp" components; returns the root
+/// index of every entry.
+fn cluster_roots(cl: &[(f64, Option<u64>, u32)]) -> Vec<usize> {
     let n = cl.len();
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(p: &mut [usize], mut x: usize) -> usize {
@@ -219,10 +244,32 @@ fn cluster_rates(cl: &[(f64, Option<u64>, u32)], horizon_s: f64) -> BTreeMap<u32
             first_s.entry(*s).or_insert(i);
         }
     }
+    (0..n).map(|i| find(&mut parent, i)).collect()
+}
+
+/// Per cluster with ≥ 1 victim: victims per pool (`pools[i]` is the pool of entry i).
+fn cluster_compositions(
+    cl: &[(f64, Option<u64>, u32)],
+    pools: &[PoolKey],
+) -> Vec<BTreeMap<PoolKey, u32>> {
+    let roots = cluster_roots(cl);
+    let mut by_root: BTreeMap<usize, BTreeMap<PoolKey, u32>> = BTreeMap::new();
+    for (i, (_, _, k)) in cl.iter().enumerate() {
+        let c = by_root.entry(roots[i]).or_default();
+        if *k > 0 {
+            *c.entry(pools[i].clone()).or_default() += k;
+        }
+    }
+    by_root.into_values().filter(|c| !c.is_empty()).collect()
+}
+
+/// Cluster totals: rate per second of clusters with k ≥ 1 total victims.
+#[cfg(test)]
+fn cluster_rates(cl: &[(f64, Option<u64>, u32)], horizon_s: f64) -> BTreeMap<u32, f64> {
+    let roots = cluster_roots(cl);
     let mut tot: BTreeMap<usize, u32> = BTreeMap::new();
     for (i, (_, _, k)) in cl.iter().enumerate() {
-        let r = find(&mut parent, i);
-        *tot.entry(r).or_default() += k;
+        *tot.entry(roots[i]).or_default() += k;
     }
     let mut counts: BTreeMap<u32, u64> = BTreeMap::new();
     for k in tot.into_values().filter(|&k| k > 0) {
@@ -251,5 +298,21 @@ mod tests {
         let r = cluster_rates(&cl, 10.0);
         // {1,2,2} -> 3 ; {5,5} -> 2 ; {9} -> 3
         assert_eq!(r, [(2, 0.1), (3, 0.2)].into_iter().collect());
+    }
+
+    #[test]
+    fn cluster_compositions_split_by_pool() {
+        let a: PoolKey = "p5.48xlarge|z|spot".parse().unwrap();
+        let b: PoolKey = "p4d.24xlarge|z|spot".parse().unwrap();
+        let cl = vec![(1.0, Some(7), 1), (1.0, Some(7), 2), (5.0, None, 1), (6.0, None, 0)];
+        let pools = vec![a.clone(), b.clone(), a.clone(), b.clone()];
+        let got = cluster_compositions(&cl, &pools);
+        assert_eq!(
+            got,
+            vec![
+                BTreeMap::from([(a.clone(), 1), (b, 2)]),
+                BTreeMap::from([(a, 1)]),
+            ]
+        );
     }
 }
