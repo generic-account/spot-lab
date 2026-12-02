@@ -250,7 +250,7 @@ class Context:
     refstats: Optional[Path] = None
     ttft_overheads: List[float] = field(default_factory=lambda: [0.0, 0.3])
     analytic_rk: bool = False
-    git: dict = field(default_factory=dict)
+    git: dict = field(default_factory=lambda: {"git_sha": None, "git_dirty": None})
     ledger_sha256: str = ""
     ledger_path: Optional[str] = None
     _cache: Dict[str, object] = field(default_factory=dict)

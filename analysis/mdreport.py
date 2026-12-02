@@ -45,7 +45,7 @@ def md_table(df: pd.DataFrame, cols: Sequence[str], headers: Optional[Sequence[s
         return "_(none)_\n"
     cols = [c for c, _ in pairs]
     lines = ["| " + " | ".join(h for _, h in pairs) + " |",
-             "|" + "|".join("---" if df[c].dtype == object else "---:" for c in cols) + "|"]
+             "|" + "|".join("---:" if pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c]) else "---" for c in cols) + "|"]
     for _, r in df.head(max_rows).iterrows():
         lines.append("| " + " | ".join(_fmt(r[c], nd) for c in cols) + " |")
     if len(df) > max_rows:
@@ -69,6 +69,26 @@ def _extrapolation(mf) -> str:
     if mf is None or not isinstance(mf, (float, int)) or not math.isfinite(mf):
         return "unknown"
     return "measured" if mf >= 0.999 else f"extrapolated ({1 - mf:.0%} of work outside AISim's measured ranges)"
+
+
+def _oh(ctx: Context):
+    """Columns / headers of the TTFT-overhead sensitivity (overheads > 0)."""
+    cols, heads = [], []
+    for o in ctx.ttft_overheads:
+        if o > 0:
+            cols += [f"J@ttft+{o:g}s", f"Q@ttft+{o:g}s"]
+            heads += [f"$/SLO-unit, TTFT +{o:g} s", f"Q, TTFT +{o:g} s"]
+    return cols, heads
+
+
+def _oh_note(ctx: Context, t: pd.DataFrame) -> str:
+    if not any(o > 0 for o in ctx.ttft_overheads):
+        return ""
+    m = C.overhead_method(t)
+    extra = (" The histogram method shifts merged TTFT histograms across the constant TTFT bound (per-token term "
+             "ignored) and is **approximate**." if "approx" in m else "")
+    return (f"\nTTFT-overhead sensitivity: SLO satisfaction re-checked with ttft + o ≤ TTFT_max for o ∈ "
+            f"{[o for o in ctx.ttft_overheads if o > 0]} s, same bills; method: **{m}**.{extra}\n")
 
 
 def write(ctx: Context, out: Path, figures: Optional[Dict[str, dict]] = None, fig_dir: str = "figures") -> Path:
@@ -113,8 +133,10 @@ def write(ctx: Context, out: Path, figures: Optional[Dict[str, dict]] = None, fi
         t = _with_ci(ff.sort_values(["slice", "J"]))
         t["timing"] = t["measured_frac"].map(_extrapolation)
         L.append(f"Split: {ff_split}.\n")
-        L.append(md_table(t, ["label", "family", "n_reps", "J (95% CI)", "Q", "ttft_p50", "ttft_p99", "e2e_p99", "timing"],
-                          ["run / candidate", "family", "reps", f"$/SLO-unit ({ctx.slo})", "Q", "TTFT p50 s", "TTFT p99 s", "E2E p99 s", "timing"]))
+        oc, oh = _oh(ctx)
+        L.append(md_table(t, ["label", "family", "n_reps", "J (95% CI)", "Q", *oc, "ttft_p50", "ttft_p99", "e2e_p99", "timing"],
+                          ["run / candidate", "family", "reps", f"$/SLO-unit ({ctx.slo})", "Q", *oh, "TTFT p50 s", "TTFT p99 s", "E2E p99 s", "timing"]))
+        L.append(_oh_note(ctx, ff))
         od = ff[ff["spot_frac"] == 0]
         sp = ff[ff["spot_frac"] > 0]
         if len(od) and len(sp):
@@ -131,10 +153,12 @@ def write(ctx: Context, out: Path, figures: Optional[Dict[str, dict]] = None, fi
         t = _with_ci(d.sort_values(["slice", "hazard", "J"]))
         t["refund %"] = 100 * t["refunded_share"]
         L.append(f"Split: {split}. Estimator: **direct** (§6.3).\n")
-        L.append(md_table(t, ["label", "family", "hazard", "realized_hazard", "n_reps", "J (95% CI)", "refund %", "Q", "ttft_p99",
+        oc, oh = _oh(ctx)
+        L.append(md_table(t, ["label", "family", "hazard", "realized_hazard", "n_reps", "J (95% CI)", "refund %", "Q", *oc, "ttft_p99",
                               "max_gap_p99", "losses_per_rep", "usable", "measured_frac"],
                           ["run / candidate", "family", "h declared", "h realized", "reps", f"$/SLO-unit ({ctx.slo})", "refunded %",
-                           "Q", "TTFT p99 s", "max-gap p99 s", "losses/rep", "§6.3 usable", "measured_frac"]))
+                           "Q", *oh, "TTFT p99 s", "max-gap p99 s", "losses/rep", "§6.3 usable", "measured_frac"]))
+        L.append(_oh_note(ctx, d))
         nu = int((~d["usable"]).sum())
         if nu:
             L.append(f"\n> **Caveat:** {nu} of {len(d)} direct estimates are below the §6.3 thresholds (too few losses or "
@@ -214,8 +238,10 @@ def write(ctx: Context, out: Path, figures: Optional[Dict[str, dict]] = None, fi
     if len(pt):
         t = _with_ci(pt.sort_values(["regime", "policy_variant"]))
         t["regime"] = t["regime"].str.replace("\n", " ")
-        L.append(md_table(t, ["regime", "policy_variant", "J (95% CI)", "Q", "ttft_p99", "e2e_p99", "n_reps", "feasible", "estimator"],
-                          ["regime", "policy", f"$/SLO-unit ({ctx.slo})", "Q", "TTFT p99 s", "E2E p99 s", "reps", "Q ≥ q_min", "estimator"]))
+        oc, oh = _oh(ctx)
+        L.append(md_table(t, ["regime", "policy_variant", "J (95% CI)", "Q", *oc, "ttft_p99", "e2e_p99", "n_reps", "feasible", "estimator"],
+                          ["regime", "policy", f"$/SLO-unit ({ctx.slo})", "Q", *oh, "TTFT p99 s", "E2E p99 s", "reps", "Q ≥ q_min", "estimator"]))
+        L.append(_oh_note(ctx, pt))
         pt.to_csv(tables / "policy.csv", index=False)
     cl = C.clusters(ctx)
     L.append("## Event severity and recovery (F3)\n")
@@ -244,20 +270,31 @@ def write(ctx: Context, out: Path, figures: Optional[Dict[str, dict]] = None, fi
     L.append("## Validation (F5) and AISim-consistency caveats\n")
     v = C.validation(ctx.data_root)
     if len(v):
-        L.append(md_table(v, ["tuple", "run", "ttft_mean_pct", "tpot_mean_pct", "e2e_mean_pct", "e2e_p99_pct", "verdict"],
-                          ["tuple", "run", "TTFT mean Δ%", "TPOT mean Δ%", "E2E mean Δ%", "E2E p99 Δ%", "verdict (SUMMARY.md)"], nd=3))
-        gaps = v[v["verdict"].str.contains("gap", case=False)]
+        L.append(md_table(v, ["tuple", "run", "ttft_mean_pct", "tpot_mean_pct", "e2e_mean_pct", "e2e_p99_pct", "consistency", "verdict"],
+                          ["tuple", "run", "TTFT mean Δ%", "TPOT mean Δ%", "E2E mean Δ%", "E2E p99 Δ%", "consistency (computed)", "verdict (SUMMARY.md, base runs)"], nd=3))
+        gaps = v[v["consistency"] == "gap (>5%)"]
         if len(gaps):
             L.append(f"\n> **AISim-consistency caveat:** {len(gaps)} validation runs ({', '.join(sorted(gaps['tuple'].unique()))}, "
-                     "state mode) show an IL modelling gap: IL's prefix cache does not charge sliding-window state retention, so "
-                     "TTFT/E2E for those tuples are optimistic. Results for tuples validated only in plain mode are consistent "
-                     "within 0.1%; consistency means IL reproduces AISim, not real hardware.\n")
+                     "mostly DSV4 state mode) differ from AISim by more than 5% (mean TTFT/TPOT/E2E). Per SUMMARY.md the cause is an IL modelling gap: IL's prefix cache does not charge sliding-window state retention, so "
+                     "TTFT/E2E for those tuples are optimistic unless a patched variant (`-p13`) is used. Plain-mode runs agree "
+                     "within about 1% (see the table); consistency means IL reproduces AISim, not real hardware (see the benchmarks below).\n")
     else:
         L.append("_No validation comparisons found._\n")
     b, bnote = C.benchmarks(ctx.data_root)
     L.append(f"Independent benchmarks: {bnote}.\n")
     if len(b):
-        L.append(md_table(b, ["source", "name", "metric", "measured", "simulated", "rel_err_pct"]))
+        sl = b[b["engine"] == "SpotLab"].copy()
+        sl["engine class"] = np.where(sl["class"].str.contains("engine"), "other engine", "vLLM-published")
+        sl["abs_err"] = sl["rel_err_pct"].abs()
+        summ = sl.groupby(["metric_group", "engine class"]).agg(n=("rel_err_pct", "size"), median_abs=("abs_err", "median"),
+                                                               mean=("rel_err_pct", "mean"), lo=("rel_err_pct", "min"),
+                                                               hi=("rel_err_pct", "max")).reset_index()
+        L.append("SpotLab error vs published (%), by metric group and engine class (class `engine` = published on a "
+                 "different engine than the simulated vLLM):\n")
+        L.append(md_table(summ, ["metric_group", "engine class", "n", "median_abs", "mean", "lo", "hi"],
+                          ["metric", "engine class", "n", "median |err| %", "mean %", "min %", "max %"], nd=3))
+        b.to_csv(tables / "benchmarks.csv", index=False)
+        L.append("All points: `tables/benchmarks.csv`.\n")
     gap = C.overlap_gap(ctx)
     L.append("First-order vs direct (overlap band): " + (f"{len(gap)} overlaps, mean relative gap {_fmt(gap['gap_rel'].mean())}." if len(gap)
                                                         else "no overlap (needs both estimators at the same cell and candidate).") + "\n")

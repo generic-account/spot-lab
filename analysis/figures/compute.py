@@ -138,6 +138,20 @@ def first_order(ctx: Context) -> Tuple[pd.DataFrame, str]:
     return _cached(ctx, "fo", f)
 
 
+def overhead_method(t: pd.DataFrame) -> str:
+    """Combined label of the TTFT-overhead method over a table's rows (exact / approximate)."""
+    from ..sensitivity import method_label
+
+    if "ttft_overhead_method" not in t:
+        return "unavailable"
+    labels = set(t["ttft_overhead_method"].dropna())
+    if not labels or labels == {"unavailable"}:
+        return "unavailable"
+    if len(labels) == 1:
+        return labels.pop()
+    return method_label(["per-request", "histogram (approximate)"])
+
+
 def slice_labels(ctx: Context, slices) -> dict:
     """Readable slice names: planner axes whose values differ between the slices (k=v), else the
     network variant (runs without planner meta), else a short hash."""
@@ -402,12 +416,19 @@ def validation(data_root: Optional[Path]) -> pd.DataFrame:
             continue
         tup, run = cj.parent.parent.name, cj.parent.name
         code = run.split("-")[0]
+        canonical = not re.search(r"-(p\d+|fullseq|retain\d+)$", run)  # SUMMARY.md rows name the base runs
         rec = {"tuple": tup, "run": run, "requests": c.get("requests"),
-               "verdict": verdicts.get((tup, code), ""), "mode": "state" if "state" in run or code in ("d1", "d2", "x1", "e1") else "plain"}
+               "verdict": verdicts.get((tup, code), "") if canonical else "",
+               "mode": "state" if "state" in run or code in ("d1", "d2", "x1", "e1") else "plain"}
         for m in ("ttft_s", "tpot_s", "e2e_s"):
             a, i = (c.get("aisim") or {}).get(m) or {}, (c.get("il") or {}).get(m) or {}
             rec[f"{m[:-2]}_mean_pct"] = 100 * _rel(i.get("mean", math.nan), a.get("mean", math.nan))
             rec[f"{m[:-2]}_p99_pct"] = 100 * _rel(i.get("p99", math.nan), a.get("p99", math.nan))
+        means = [abs(rec[f"{m}_mean_pct"]) for m in ("ttft", "tpot", "e2e") if math.isfinite(rec[f"{m}_mean_pct"])]
+        if not means:
+            continue  # comparison without per-metric summaries (e.g. session-level runs)
+        rec["max_abs_mean_pct"] = max(means)
+        rec["consistency"] = "consistent (≤1%)" if max(means) <= 1.0 else ("small gap (≤5%)" if max(means) <= 5.0 else "gap (>5%)")
         out.append(rec)
     return pd.DataFrame(out)
 
@@ -535,9 +556,6 @@ def invariants(ctx: Context) -> pd.DataFrame:
     if "daily" in r:
         dsum = r["daily"].map(lambda s: sum(b.get("cost", 0.0) for b in json.loads(s)) if isinstance(s, str) else math.nan)
         add("Σ daily cost = window cost", (dsum - r["cost"]).abs() <= 1e-6 * r["cost"].abs() + 1e-9)
-    if "hist_ttft" in r:
-        ht = r["hist_ttft"].map(lambda s: H.total(json.loads(s)) if isinstance(s, str) else math.nan)
-        add("TTFT histogram mass ≤ counted units + uncounted", ht >= 0)
     ff = r[r["eff_mode"] == "failure_free"]
     if len(ff) and "provider_losses" in ff:
         rows.append({"invariant": "failure-free runs have no provider losses", "runs": len(ff),

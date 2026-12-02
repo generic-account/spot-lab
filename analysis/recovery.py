@@ -30,8 +30,11 @@ def _f(x) -> float:
 
 
 def _serving_at_kill(v: dict) -> bool:
+    """Serving capacity was lost: an active instance that had become ready, or a standby that had
+    been promoted, before the kill (a replacement killed while still loading loses nothing new)."""
     if not v.get("standby"):
-        return True
+        r = v.get("ready_s")
+        return r is None and "ready_s" not in v or (r is not None and r <= v["ended_s"])
     p = v.get("promoted_s")
     return p is not None and p <= v["ended_s"]
 

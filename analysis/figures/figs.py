@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
-from matplotlib.ticker import NullFormatter
+from matplotlib.ticker import FuncFormatter, NullFormatter
 
 from . import compute as C
 from . import style as S
@@ -79,6 +79,9 @@ def f1(ctx: Context, out_dir: Path) -> dict:
     panels = {}
     ondemand = ff[ff["spot_frac"] == 0] if len(ff) else ff
     any_infeasible = False
+    o_max = max(ctx.ttft_overheads or [0.0])
+    oc = (f"J@ttft+{o_max:g}s", f"Q@ttft+{o_max:g}s") if o_max > 0 else None
+    overhead_drawn = False
     for j, sl in enumerate(slices):
         ax, axq = axs[0, j], axs[1, j]
         sp = pts[pts["slice"] == sl]
@@ -109,6 +112,12 @@ def f1(ctx: Context, out_dir: Path) -> dict:
                     any_infeasible = True
                     ax.plot([r["hazard"]], [r["J"]], "x", color=S.INK, ms=3.5, mew=0.8, zorder=4)
             axq.plot(line["hazard"], line["Q"], color=st["color"], linestyle=st["linestyle"], marker="o", ms=3, lw=1.0)
+            if oc and oc[0] in line and line[oc[0]].notna().any():
+                # TTFT-overhead sensitivity: same candidates, SLO re-checked with ttft + o
+                ax.plot(line["hazard"], line[oc[0]], color=st["color"], ls=":", lw=0.9, marker="_", ms=6, zorder=2)
+                axq.plot(line["hazard"], line[oc[1]], color=st["color"], ls=":", lw=0.9, marker="_", ms=6)
+                ys += list(line[oc[0]].dropna())
+                overhead_drawn = True
             fam_ff = ff[(ff["family"] == fam) & (ff["slice"] == sl)] if len(ff) else ff
             if len(fam_ff):
                 b = C.best_per(fam_ff, ["family"], ctx.q_min).iloc[0]
@@ -171,9 +180,14 @@ def f1(ctx: Context, out_dir: Path) -> dict:
     if any_infeasible:
         h.append(Line2D([], [], marker="x", ls="", color=S.INK, ms=4))
         l.append(f"no family member with Q ≥ {ctx.q_min:g}")
+    meth = C.overhead_method(pts)
+    if overhead_drawn:
+        h.append(Line2D([], [], marker="_", ls=":", color=S.INK, ms=6, lw=0.9))
+        l.append(f"TTFT +{o_max:g} s overhead ({meth})")
     S.legend_below(fig, h, l, ncol=2 if ncol < 3 else 3)
     fig.subplots_adjust(bottom=0.33)
-    extra = {"split_used": split, "first_order": fo_note, "curve": "best feasible candidate (min J s.t. Q ≥ q_min) per family and hazard"}
+    extra = {"split_used": split, "first_order": fo_note, "curve": "best feasible candidate (min J s.t. Q ≥ q_min) per family and hazard",
+             "ttft_overhead": {"overheads_s": list(ctx.ttft_overheads), "drawn_s": o_max if overhead_drawn else None, "method": meth}}
     return _finish(ctx, fig, out_dir, "f1_breakeven", title, panels, extra)
 
 
@@ -466,6 +480,8 @@ def f4(ctx: Context, out_dir: Path) -> dict:
     fig, axs = plt.subplots(3, 1, figsize=(S.FULL_W, 5.6), sharex=True, gridspec_kw={"hspace": 0.18})
     w = 0.7 / len(pvs)
     x0 = np.arange(len(order))
+    o_max = max(ctx.ttft_overheads or [0.0])
+    overhead_drawn = False
     metrics = (("J", "$ / SLO-satisfying unit", "J_lo", "J_hi"), ("Q", f"Q (L = {ctx.slo})", None, None),
                ("ttft_p99", "TTFT p99 (s)", None, None))
     for ax, (m, ylab, lo, hi) in zip(axs, metrics):
@@ -481,6 +497,11 @@ def f4(ctx: Context, out_dir: Path) -> dict:
                 if mask.any():
                     _err(ax, xs[mask], y[mask], lo_v[mask], hi_v[mask], fmt=st["marker"], color=st["color"], mfc=mfc,
                          mec=st["color"], ms=4.5, lw=0.8, label=pv if mfc != "white" or not feas.any() else None)
+            oc = f"{m}@ttft+{o_max:g}s"
+            if o_max > 0 and oc in g and g[oc].notna().any():
+                ax.plot(xs, g[oc].to_numpy(float), ls="", marker="_", ms=7, mew=1.2, color=st["color"], zorder=4)
+                ax.vlines(xs, y, g[oc].to_numpy(float), color=st["color"], lw=0.6, ls=":")
+                overhead_drawn = True
         ax.set_ylabel(ylab, fontsize=7)
         for xb in x0[:-1] + 0.5:
             ax.axvline(xb, color="#EEEEEE", lw=0.6, zorder=0)
@@ -498,7 +519,12 @@ def f4(ctx: Context, out_dir: Path) -> dict:
     axs[-1].set_xlim(-0.5, len(order) - 0.5)
     axs[0].set_title("(a) cost, (b) Q and (c) tail latency per policy (best feasible candidate per policy and regime; 95% CI)", loc="left")
     h, l = S.unique_legend(axs[:1])
-    S.legend_below(fig, h + [Line2D([], [], marker="o", ls="", color=S.INK, mfc="white")], l + [f"hollow: no candidate with Q ≥ {ctx.q_min:g}"], ncol=5)
+    h += [Line2D([], [], marker="o", ls="", color=S.INK, mfc="white")]
+    l += [f"hollow: no candidate with Q ≥ {ctx.q_min:g}"]
+    if overhead_drawn:
+        h.append(Line2D([], [], marker="_", ls="", color=S.INK, ms=7, mew=1.2))
+        l.append(f"TTFT +{o_max:g} s overhead ({C.overhead_method(t)})")
+    S.legend_below(fig, h, l, ncol=4)
     fig.subplots_adjust(bottom=0.14)
     n_reg = len(order)
     cover = t.groupby("regime")["policy_variant"].nunique()
@@ -514,10 +540,10 @@ def f4(ctx: Context, out_dir: Path) -> dict:
 # ============================================================================== F5
 def f5(ctx: Context, out_dir: Path) -> dict:
     title = "F5 Validation: IL vs AISim, benchmarks, first-order vs direct, invariants"
-    fig, axs = plt.subplots(2, 2, figsize=(S.FULL_W, 5.6), gridspec_kw={"hspace": 0.5, "wspace": 0.55})
+    fig, axs = plt.subplot_mosaic("abc;dee", figsize=(S.FULL_W, 5.8), gridspec_kw={"hspace": 0.55, "wspace": 0.55})
     panels = {}
     # (a) IL vs AISim
-    ax = axs[0, 0]
+    ax = axs["a"]
     v = C.validation(ctx.data_root)
     if len(v):
         v = v.sort_values(["tuple", "run"]).reset_index(drop=True)
@@ -528,42 +554,86 @@ def f5(ctx: Context, out_dir: Path) -> dict:
         ax.axvline(0, color=S.NEUTRAL, lw=0.7)
         ax.axvspan(-1, 1, color=S.BAND, alpha=0.3, lw=0)
         ax.set_xscale("symlog", linthresh=1.0)
+        ax.set_xticks([-20, -5, -1, 0, 1, 5, 20])
+        ax.xaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{x:g}"))
+        ax.xaxis.set_minor_formatter(NullFormatter())
         ax.set_yticks(ys)
-        labs = [f"{r.tuple.replace('ff-', '').replace('-vllm', '')} {r.run.split('-')[0]}{' (state)' if r.mode == 'state' else ''}" for r in v.itertuples()]
+        labs = [f"{r.tuple.replace('ff-', '').replace('-vllm', '')} {r.run[:22]}" for r in v.itertuples()]
         ax.set_yticklabels(labs, fontsize=4.6)
         ax.set_xlabel("(IL − AISim) / AISim (%)  [band ±1%]")
         ax.legend(fontsize=5.2, loc="lower left")
         ax.grid(axis="y", visible=False)
         ax.set_title("(a) IL vs AISim consistency", loc="left")
-        n_gap = int(v["verdict"].str.contains("gap", case=False).sum())
-        panels["a"] = _ok(f"{len(v)} validation runs; {n_gap} flagged as IL modelling gap in SUMMARY.md")
+        n_gap = int((v["consistency"] == "gap (>5%)").sum())
+        panels["a"] = _ok(f"{len(v)} validation runs; {n_gap} with a mean TTFT/TPOT/E2E gap > 5% (state-mode IL modelling gap)")
     else:
         S.insufficient(ax, f"no data/validation/*/*/comparison.json under {ctx.data_root}", "(a) IL vs AISim")
         panels["a"] = _none("no validation comparisons")
-    # (b) benchmarks
-    ax = axs[0, 1]
+    # (b) benchmarks: predicted vs published; (c) relative error by mismatch class
+    ax = axs["b"]
     b, note = C.benchmarks(ctx.data_root)
+    groups = ["throughput", "TPOT/ITL", "TTFT", "other"]
     if len(b):
-        for i, (metric, g) in enumerate(b.groupby("metric")):
-            ax.scatter(g["measured"], g["simulated"], s=14, color=S.CATEGORICAL[i % 6], marker=S.MARKERS[i % 10], label=metric[:24])
-        lo = np.nanmin(b[["measured", "simulated"]].to_numpy()) * 0.8
-        hi = np.nanmax(b[["measured", "simulated"]].to_numpy()) * 1.25
-        xx = np.array([lo, hi])
-        ax.plot(xx, xx, color=S.NEUTRAL, lw=0.8)
-        ax.fill_between(xx, xx * 0.9, xx * 1.1, color=S.BAND, alpha=0.3, lw=0, label="±10%")
-        if lo > 0:
-            ax.set_xscale("log")
-            ax.set_yscale("log")
-        ax.set_xlabel("measured (benchmark)")
-        ax.set_ylabel("simulated (SpotLab)")
-        ax.legend(fontsize=5.2)
-        ax.set_title("(b) independent benchmark points", loc="left")
+        for i, mg in enumerate(groups):
+            for engine, filled in (("SpotLab", True), ("AISim", False)):
+                g = b[(b["metric_group"] == mg) & (b["engine"] == engine)]
+                if not len(g):
+                    continue
+                col = S.CATEGORICAL[i]
+                ax.scatter(g["measured"], g["simulated"], s=13 if filled else 22, marker=S.MARKERS[i],
+                           facecolor=col if filled else "none", edgecolor=col, lw=0.7, zorder=3 if filled else 2,
+                           label=f"{mg}" if filled else None)
+        vals = b[["measured", "simulated"]].to_numpy(float)
+        vals = vals[np.isfinite(vals) & (vals > 0)]
+        lo, hi = vals.min() / 1.5, vals.max() * 1.5
+        xx = np.geomspace(lo, hi, 50)
+        ax.plot(xx, xx, color=S.NEUTRAL, lw=0.8, zorder=1)
+        ax.fill_between(xx, xx * 0.8, xx * 1.2, color=S.BAND, alpha=0.35, lw=0, label="±20%")
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set_xlim(lo, hi)
+        ax.set_ylim(lo, hi)
+        ax.set_xlabel("published (metric's own unit)")
+        ax.set_ylabel("predicted")
+        h, l = ax.get_legend_handles_labels()
+        h += [Line2D([], [], marker="o", ls="", color=S.INK, mfc=S.INK, ms=4), Line2D([], [], marker="o", ls="", color=S.INK, mfc="none", ms=4)]
+        l += ["SpotLab", "AISim"]
+        ax.legend(h, l, fontsize=5, loc="upper left")
+        ax.set_title("(b) benchmarks vs published", loc="left")
         panels["b"] = _ok(note)
+        ax = axs["c"]
+        sl = b[b["engine"] == "SpotLab"].copy()
+        sl["engine_class"] = np.where(sl["class"].str.contains("engine"), "other engine", "vLLM-published")
+        cats = [(ec, mg) for ec in ("vLLM-published", "other engine") for mg in groups if ((sl["engine_class"] == ec) & (sl["metric_group"] == mg)).any()]
+        rng = np.random.default_rng(1)
+        for xi, (ec, mg) in enumerate(cats):
+            g = sl[(sl["engine_class"] == ec) & (sl["metric_group"] == mg)]
+            i = groups.index(mg)
+            col = S.CATEGORICAL[i]
+            unc = g["uncertain"].to_numpy(bool)
+            xs = xi + rng.uniform(-0.18, 0.18, len(g))
+            ax.scatter(xs[~unc], g["rel_err_pct"][~unc], s=10, color=col, marker=S.MARKERS[i], lw=0, zorder=3)
+            ax.scatter(xs[unc], g["rel_err_pct"][unc], s=12, facecolor="none", edgecolor=col, marker=S.MARKERS[i], lw=0.7, zorder=3)
+            med = float(np.median(g["rel_err_pct"]))
+            ax.plot([xi - 0.3, xi + 0.3], [med, med], color=S.INK, lw=1.1, zorder=4)
+        ax.axhline(0, color=S.NEUTRAL, lw=0.7)
+        ax.axhspan(-20, 20, color=S.BAND, alpha=0.25, lw=0)
+        ax.set_xticks(range(len(cats)))
+        ax.set_xticklabels([f"{mg.replace('throughput', 'thru')}\n{'vLLM' if ec.startswith('vLLM') else 'other'}" for ec, mg in cats],
+                           fontsize=5.2, rotation=0)
+        ax.set_xlim(-0.6, len(cats) - 0.4)
+        ax.set_ylabel("SpotLab error vs published (%)")
+        ax.grid(axis="x", visible=False)
+        ax.set_title("(c) error by metric, engine", loc="left")
+        n_vllm = int((sl["engine_class"] == "vLLM-published").sum())
+        panels["c"] = _ok(f"bar = median; hollow = flagged uncertain; {n_vllm} vLLM-published, {len(sl) - n_vllm} other-engine points")
     else:
         S.insufficient(ax, note, "(b) independent benchmarks")
+        S.insufficient(axs["c"], note, "(c) error by class")
         panels["b"] = _none(note)
-    # (c) first-order vs direct
-    ax = axs[1, 0]
+        panels["c"] = _none(note)
+    # (d) first-order vs direct
+    ax = axs["d"]
     gap = C.overlap_gap(ctx)
     if len(gap):
         g = gap.sort_values("hazard")
@@ -572,15 +642,15 @@ def f5(ctx: Context, out_dir: Path) -> dict:
         ax.set_xscale("log")
         ax.set_xlabel("per-instance hazard h (/instance-day)")
         ax.set_ylabel("J_direct − J_first-order ($/SLO unit)")
-        ax.set_title("(c) timing-interaction gap (overlap band)", loc="left")
-        panels["c"] = _ok(f"{len(g)} (cell, candidate) overlaps; CI: quadrature of independent CIs (approximate)")
+        ax.set_title("(d) timing-interaction gap (overlap band)", loc="left")
+        panels["d"] = _ok(f"{len(g)} (cell, candidate) overlaps; CI: quadrature of independent CIs (approximate)")
     else:
         fo, fo_note = C.first_order(ctx)
         msg = f"needs both direct and first-order estimates at the same (cell, candidate): {fo_note}"
-        S.insufficient(ax, msg, "(c) first-order vs direct")
-        panels["c"] = _none(msg)
-    # (d) invariants table
-    ax = axs[1, 1]
+        S.insufficient(ax, msg, "(d) first-order vs direct")
+        panels["d"] = _none(msg)
+    # (e) invariants table
+    ax = axs["e"]
     inv = C.invariants(ctx)
     if len(inv):
         ax.axis("off")
@@ -594,12 +664,12 @@ def f5(ctx: Context, out_dir: Path) -> dict:
             cell.set_edgecolor("#DDDDDD")
             if r == 0:
                 cell.set_text_props(fontweight="bold")
-        ax.set_title("(d) accounting invariants", loc="left")
+        ax.set_title("(e) accounting invariants", loc="left")
         fails = int(inv["fail"].sum())
-        panels["d"] = _ok(f"{fails} failures") if fails == 0 else _partial(f"{fails} invariant failures")
+        panels["e"] = _ok(f"{fails} failures") if fails == 0 else _partial(f"{fails} invariant failures")
     else:
-        S.insufficient(ax, "no ok runs", "(d) invariants")
-        panels["d"] = _none("no ok runs")
+        S.insufficient(ax, "no ok runs", "(e) invariants")
+        panels["e"] = _none("no ok runs")
     return _finish(ctx, fig, out_dir, "f5_validation", title, panels)
 
 
