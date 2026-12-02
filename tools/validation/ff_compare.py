@@ -15,6 +15,14 @@ One ``params.json`` drives both sides so every pinned knob is written once:
      "spec": ".../qwen3_8b_h100_vllm0.24.0_tp1_kv64.bin", "systems": ".../systems",
      "aisim_router": null, "il_router": null}
 
+SPOTLAB: patch 16 (spec). Optional ``"speculation": {"method": "mtp" | "eagle3" | "ngram",
+"nextn": n, "acceptance": [a1..an], "seed": s, "draft_checkpoint": id, "draft_config": path}``
+configures both sides: AISim's engine ``speculation`` block (MTP and EAGLE-3 take an expected
+accepted count, so their acceptance must be of the form ``[1, .., 1, f, 0, ..]``, lowered by AISim
+to exactly those conditional rates; ``disable_eagle_block_drop`` on), and IL's
+``[roles.aggregated.spec]`` with ``drafter_kv = "ignored"`` (``kv_blocks`` is pinned) and the
+keyed-draw ``seed``.
+
 Subcommands (all take the run directory, which holds ``params.json``):
 
     prepare DIR   write trace.mooncake.jsonl (the slice), aisim.yaml, il.toml
@@ -44,10 +52,47 @@ def read_jsonl(path: Path) -> list[dict]:
 def workload_path(run: Path, p: dict) -> Path:
     """The workload both sides read: the source file, or with
     ``time_scale`` != 1 a copy whose arrivals are multiplied by it (a load
-    change applied identically to both simulators)."""
-    if p.get("time_scale", 1.0) == 1.0:
+    change applied identically to both simulators). ``unique_blocks``: a copy whose prompt blocks
+    are unique per request (no prefix reuse; specdec §4 non-binding pricing checks)."""
+    if p.get("time_scale", 1.0) == 1.0 and not p.get("unique_blocks"):
         return Path(p["workload"])
     return run / "workload.scaled.jsonl"
+
+
+def expected_from_rates(rates: list) -> float:
+    """AISim lowers an expected accepted count e to rates [1]*floor(e) + [frac] + [0]*...; invert
+    it for rates of that form (anything else is not expressible for MTP/EAGLE-3 replay)."""
+    e = 0.0
+    for i, a in enumerate(rates):
+        if a == 1.0 and e == i:
+            e += 1.0
+        elif a == 0.0:
+            continue
+        elif e == i and all(x == 0.0 for x in rates[i + 1:]):
+            e += a
+        else:
+            raise SystemExit(f"acceptance {rates} is not AISim-expressible for MTP/EAGLE-3 ([1,..,1,f,0,..])")
+    return e
+
+
+def aisim_speculation(s: dict) -> dict:
+    method, n = s["method"], int(s["nextn"])
+    rates = [float(x) for x in (list(s.get("acceptance") or [0.85, 0.3]) + [0.0] * n)[:n]]
+    seed = int(s.get("seed", 42))
+    if method == "ngram":
+        return {"kind": "ngram", "num_speculative_tokens": n, "acceptance_rates": rates, "seed": seed}
+    out = {"kind": method, "expected_accepted_tokens": expected_from_rates(rates), "seed": seed,
+           "disable_eagle_block_drop": True}
+    if method == "mtp":
+        out["params"] = {"depth": n}
+    elif method == "eagle3":
+        out["params"] = {"num_speculative_tokens": n}
+        out["draft_model_path"] = s["draft_checkpoint"]
+        if s.get("draft_config"):
+            out["draft_config"] = json.loads(Path(s["draft_config"]).read_text())
+    else:
+        raise SystemExit(f"speculation method {method!r}")
+    return out
 
 
 def prepare(run: Path) -> None:
@@ -60,11 +105,17 @@ def prepare(run: Path) -> None:
         raise SystemExit("attention_dp > 1 needs tp = 1 (IL DP-attention ranks are one GPU each)")
     reqs = read_jsonl(Path(p["workload"]))
     scale = p.get("time_scale", 1.0)
-    if scale != 1.0:
+    if p.get("unique_blocks"):
+        nxt = 0
+        for r in reqs:
+            r["blocks"] = list(range(nxt, nxt + len(r["blocks"])))
+            nxt += len(r["blocks"])
+    if scale != 1.0 or p.get("unique_blocks"):
         src = Path(p["workload"])
         meta = json.loads(src.with_name(src.name.removesuffix(".jsonl") + ".meta.json").read_text())
         meta["duration_s"] *= scale
         meta["time_scale"] = scale
+        meta["unique_blocks"] = bool(p.get("unique_blocks"))
         meta["derived_from"] = str(src)
         for r in reqs:
             # Integer milliseconds, so the Mooncake copy for AISim is exact.
@@ -124,6 +175,9 @@ def prepare(run: Path) -> None:
     aisim["engine"]["workers"]["aggregated"]["kv_cache"].update(p.get("aisim_kv_cache_extra") or {})
     if p.get("aisim_moe"):
         aisim["engine"]["workers"]["aggregated"]["parallelism"].update(p["aisim_moe"])
+    spec = p.get("speculation")
+    if spec:
+        aisim["engine"]["speculation"] = aisim_speculation(spec)
     # JSON is valid YAML; AISim reads either.
     (run / "aisim.yaml").write_text(json.dumps(aisim, indent=2) + "\n")
 
@@ -154,8 +208,17 @@ def prepare(run: Path) -> None:
         # "first_chunk"); omitted when params.json leaves it unset.
         f'admission = "{p["il_admission"]}"' if p.get("il_admission") else None,
     ]
+    if spec:
+        il.insert(il.index(""), f"seed = {int(spec.get('seed', 42))}")
     if p.get("il_router"):
         il += ["", "[router]"] + [f"{k} = {json.dumps(v)}" for k, v in p["il_router"].items()]
+    if spec:
+        n = int(spec["nextn"])
+        rates = [float(x) for x in (list(spec.get("acceptance") or [0.85, 0.3]) + [0.0] * n)[:n]]
+        il += ["", "[roles.aggregated.spec]", f'method = "{spec["method"]}"', f"nextn = {n}",
+               f"acceptance = {json.dumps(rates)}", 'drafter_kv = "ignored"']
+        if spec.get("draft_checkpoint"):
+            il.append(f'draft_checkpoint = "{spec["draft_checkpoint"]}"')
     (run / "il.toml").write_text("\n".join(x for x in il if x is not None) + "\n")
     print(f"{len(sliced)} requests in slice (t_end={t_end})")
 
@@ -267,6 +330,13 @@ def join(run: Path) -> None:
         "aisim_readmissions": sum(o["aisim"]["readmissions"] for o in out),
         "aisim_first_admission_hit_rate": sum((o["aisim"]["first_admission_cached"] or 0) for o in out)
         / sum(o["input_tokens"] for o in out),
+        # Share of requests whose TTFT and E2E agree within 1 us, and within 1e-4 relative
+        # (specdec §4 exact checks).
+        "exact_1us_frac": sum(abs(o["il"]["ttft_s"] - o["aisim"]["ttft_s"]) <= 1e-6
+                              and abs(o["il"]["e2e_s"] - o["aisim"]["e2e_s"]) <= 1e-6 for o in out) / len(out),
+        "exact_rel1e-4_frac": sum(abs(o["il"]["ttft_s"] - o["aisim"]["ttft_s"]) <= 1e-4 * o["aisim"]["ttft_s"]
+                                  and abs(o["il"]["e2e_s"] - o["aisim"]["e2e_s"]) <= 1e-4 * o["aisim"]["e2e_s"]
+                                  for o in out) / len(out),
     }
     for extra in ("summary.json",):
         f = run / "il" / extra

@@ -11,6 +11,8 @@
 //!     pareto-sweep example for steady-state runs.
 
 pub mod engine;
+// SPOTLAB: patch 16 (spec).
+pub mod keyed;
 pub mod roofline;
 pub mod simulator;
 pub mod spec;

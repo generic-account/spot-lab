@@ -23,6 +23,8 @@ use crate::config::{
 };
 use crate::request::Request;
 
+use super::keyed::{keyed_uniform, KeyPart};
+
 /// One drawn draft round for a decode sequence.
 #[derive(Debug, Clone)]
 pub struct Round {
@@ -136,6 +138,11 @@ pub struct SpecPlanner {
     /// they accumulate here rather than each searching the map.
     depth_current: Option<(u64, (u64, u64, u64))>,
     agg_switch: HashMap<WorkerKey, AggSwitchState>,
+    /// SPOTLAB: patch 16 (spec). Seed of the position-keyed acceptance
+    /// draws (SpotLab's `rep_seed`; standalone IL the workload seed).
+    seed: u64,
+    /// SPOTLAB: patch 16 (spec). KV slots reserved past every pass.
+    lookahead: u32,
 }
 
 /// Cost inputs for one planning decision.
@@ -188,7 +195,60 @@ impl SpecPlanner {
             depth_buckets: BTreeMap::new(),
             depth_current: None,
             agg_switch: HashMap::new(),
+            seed,
+            lookahead: 0,
         })
+    }
+
+    /// SPOTLAB: patch 16 (spec). KV slots reserved past every pass: `nextn`
+    /// for drafters with their own forward (MTP, EAGLE-3), 0 for n-gram and
+    /// by default.
+    pub fn with_lookahead(mut self, lookahead: u32) -> Self {
+        self.lookahead = lookahead;
+        self
+    }
+
+    pub fn lookahead(&self) -> u32 {
+        self.lookahead
+    }
+
+    /// SPOTLAB: patch 16 (spec). Whether acceptance is drawn at verify time
+    /// from position-keyed uniforms (the analytic models) rather than from
+    /// a round planned with the draft (`TraceRounds`).
+    pub fn keyed_acceptance(&self) -> bool {
+        matches!(self.acceptance, Acceptance::Analytic { .. })
+    }
+
+    /// SPOTLAB: patch 16 (spec). Drafts accepted by the verify of
+    /// `valid` drafts of `request_id`, which had `n_out` output tokens
+    /// before the pass: the first `i < valid` whose draw
+    /// `keyed_uniform(seed, ["spec", id, n_out, i])` is `>= a_i`, else
+    /// `valid` (docs/design/specdec.md §3.4). A `TraceRounds` source
+    /// realises its planned round instead: `min(commits, valid)`.
+    pub fn verify_accepted(
+        &self,
+        request_id: &str,
+        n_out: u32,
+        valid: u32,
+        round_commits: Option<u32>,
+    ) -> u32 {
+        match &self.acceptance {
+            Acceptance::Analytic { model, .. } => (0..valid)
+                .find(|&i| {
+                    let u = keyed_uniform(
+                        self.seed,
+                        &[
+                            KeyPart::S("spec"),
+                            KeyPart::S(request_id),
+                            KeyPart::U(u64::from(n_out)),
+                            KeyPart::U(u64::from(i)),
+                        ],
+                    );
+                    u >= model.a_d(i as usize)
+                })
+                .unwrap_or(valid),
+            Acceptance::Trace(_) => Self::accepted(valid, round_commits),
+        }
     }
 
     pub fn config(&self) -> &SpeculativeConfig {
@@ -285,8 +345,15 @@ impl SpecPlanner {
         if self.cfg.policy == GammaPolicy::Fixed {
             // Every sequence drafts `gamma`; only the outcomes are drawn.
             let gamma = self.cfg.gamma;
+            // SPOTLAB: patch 16 (spec). Analytic acceptance is drawn at
+            // verify time (`verify_accepted`); no round is planned.
+            let keyed = self.keyed_acceptance();
             for _ in 0..n {
-                let commits = self.acceptance.draw_commits(&mut self.rng);
+                let commits = if keyed {
+                    0
+                } else {
+                    self.acceptance.draw_commits(&mut self.rng)
+                };
                 plans.push(DraftPlan {
                     draft_len: gamma,
                     commits,
@@ -810,13 +877,17 @@ mod tests {
         let dec: Vec<&Request> = reqs.iter().collect();
         let plans = p.plan((0, 0), &dec, &costs(&|_| 1.0), 0.0);
         assert_eq!(plans.len(), 3);
-        // alpha = 1: every draft token commits, at full depth.
+        // SPOTLAB: patch 16 (spec). Analytic acceptance plans no round: it
+        // is drawn at verify time, keyed by position. alpha = 1: every
+        // valid draft token commits; a scheduler-trimmed verify realises
+        // only its valid drafts.
         for pl in &plans {
             assert_eq!(pl.draft_len, 4);
-            assert_eq!(pl.commits, 4);
+            assert_eq!(pl.commits, 0);
         }
-        // A scheduler-trimmed verify realises min(commits, draft).
-        assert_eq!(SpecPlanner::accepted(2, Some(plans[0].commits)), 2);
+        assert_eq!(p.verify_accepted("r0", 1, 4, None), 4);
+        assert_eq!(p.verify_accepted("r0", 1, 2, None), 2);
+        assert_eq!(SpecPlanner::accepted(2, Some(4)), 2);
         assert_eq!(SpecPlanner::accepted(4, None), 0);
         assert_eq!(
             p.depth_series(),

@@ -288,6 +288,107 @@ pub struct RunConfig {
     /// Event-conditioned runs: the pair this arm belongs to (manifest `pair`, schemas §6.2).
     #[serde(default)]
     pub pair: Option<PairConfig>,
+    /// SPOTLAB: patch 16 (spec). Per-role extras, keyed by role name (`aggregated` / `prefill`
+    /// / `decode`): `[roles.<role>.spec]` (docs/design/specdec.md §3.1).
+    #[serde(default)]
+    pub roles: BTreeMap<String, RoleExtras>,
+}
+
+/// `[roles.<role>]`.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RoleExtras {
+    #[serde(default)]
+    pub spec: Option<SpecRole>,
+}
+
+/// Conditional acceptance per draft position: one rate for every position (IL `Constant`,
+/// expanded to per-position) or a list (zero-filled / truncated to `nextn`).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum SpecAcceptance {
+    Constant(f64),
+    PerPosition(Vec<f64>),
+}
+
+/// AISim's default conditional acceptance rates (zero-filled to `nextn`).
+pub const AISIM_DEFAULT_ACCEPTANCE: [f64; 2] = [0.85, 0.3];
+
+/// `[roles.<role>.spec]`: fixed-width speculative decoding of one role (specdec.md §3).
+///
+/// ```toml
+/// [roles.aggregated.spec]
+/// method = "mtp"              # "mtp" | "eagle3" | "ngram"
+/// nextn = 2                   # 1..=3
+/// acceptance = [0.85, 0.3]    # conditional per position; default AISim's [0.85, 0.3, 0, …]
+/// draft_checkpoint = "…"      # eagle3: the draft checkpoint id (part of the timing key)
+/// drafter_kv = "counted"      # | "ignored" (exact-check runs): drafter KV/weights in capacity
+/// ```
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SpecRole {
+    pub method: String,
+    pub nextn: u32,
+    #[serde(default)]
+    pub acceptance: Option<SpecAcceptance>,
+    #[serde(default)]
+    pub draft_checkpoint: Option<String>,
+    #[serde(default = "d_counted")]
+    pub drafter_kv: String,
+}
+
+fn d_counted() -> String {
+    "counted".into()
+}
+
+impl SpecRole {
+    /// Validate, and map to IL: `SpeculativeConfig { gamma: nextn, acceptance: PerPosition{a},
+    /// policy: Fixed, drafter: None, measured_cost: None }` plus the lookahead KV slots (`nextn`
+    /// for drafters with their own forward, 0 for n-gram).
+    pub fn to_il(&self) -> Result<(inference_lab::config::SpeculativeConfig, u32), String> {
+        use inference_lab::config::{AcceptanceModel, GammaPolicy, SpeculativeConfig};
+        let lookahead = match self.method.as_str() {
+            "mtp" => self.nextn,
+            "eagle3" => {
+                if self.draft_checkpoint.is_none() {
+                    return Err("spec method \"eagle3\" needs draft_checkpoint".into());
+                }
+                self.nextn
+            }
+            "ngram" => 0,
+            m => return Err(format!("spec method {m:?}: \"mtp\" | \"eagle3\" | \"ngram\"")),
+        };
+        if !(1..=3).contains(&self.nextn) {
+            return Err(format!("spec nextn {} outside 1..=3", self.nextn));
+        }
+        if !matches!(self.drafter_kv.as_str(), "counted" | "ignored") {
+            return Err(format!(
+                "spec drafter_kv {:?}: \"counted\" | \"ignored\"",
+                self.drafter_kv
+            ));
+        }
+        let n = self.nextn as usize;
+        let mut a: Vec<f64> = match &self.acceptance {
+            None => AISIM_DEFAULT_ACCEPTANCE.to_vec(),
+            Some(SpecAcceptance::Constant(x)) => vec![*x; n],
+            Some(SpecAcceptance::PerPosition(v)) => v.clone(),
+        };
+        if a.iter().any(|x| !(0.0..=1.0).contains(x)) {
+            return Err(format!("spec acceptance {a:?} outside [0, 1]"));
+        }
+        a.resize(n, 0.0);
+        Ok((
+            SpeculativeConfig {
+                gamma: self.nextn,
+                acceptance: AcceptanceModel::PerPosition { a },
+                policy: GammaPolicy::Fixed,
+                measured_cost: None,
+                switch: Default::default(),
+                drafter: None,
+            },
+            lookahead,
+        ))
+    }
 }
 
 /// `[pair]`: identity of an event-conditioned arm. Every key is optional; missing ones are
@@ -1249,5 +1350,38 @@ mod tests {
         assert!(toml::from_str::<EngineConfig>("model = \"m\"\n[prefill]\nrouter = 1").is_err());
         let e = engine(&format!("hardware = \"h100\"\nkv_blocks = 1\n{SCHED}max_num_seqz = 1\n"));
         assert!(e.for_role(Role::Aggregated).is_err(), "unknown scheduler key");
+    }
+
+    /// SPOTLAB: patch 16 (spec). `[roles.<role>.spec]` maps to a fixed-width IL config.
+    #[test]
+    fn spec_role_maps_to_il() {
+        use inference_lab::config::{AcceptanceModel, GammaPolicy};
+        let r: std::collections::BTreeMap<String, RoleExtras> = toml::from_str(
+            "[aggregated.spec]\nmethod = \"mtp\"\nnextn = 3\n\
+             [decode.spec]\nmethod = \"ngram\"\nnextn = 2\nacceptance = 0.6\n\
+             [prefill.spec]\nmethod = \"eagle3\"\nnextn = 3\nacceptance = [1.0]\n\
+             draft_checkpoint = \"d\"\ndrafter_kv = \"ignored\"\n",
+        )
+        .unwrap();
+        let (c, l) = r["aggregated"].spec.as_ref().unwrap().to_il().unwrap();
+        assert_eq!((c.gamma, l, c.policy), (3, 3, GammaPolicy::Fixed));
+        assert!(matches!(&c.acceptance, AcceptanceModel::PerPosition { a } if a == &vec![0.85, 0.3, 0.0]));
+        assert!(c.drafter.is_none() && c.measured_cost.is_none());
+        let (c, l) = r["decode"].spec.as_ref().unwrap().to_il().unwrap();
+        assert_eq!(l, 0, "n-gram reserves no lookahead");
+        assert!(matches!(&c.acceptance, AcceptanceModel::PerPosition { a } if a == &vec![0.6, 0.6]));
+        let (c, _) = r["prefill"].spec.as_ref().unwrap().to_il().unwrap();
+        assert!(matches!(&c.acceptance, AcceptanceModel::PerPosition { a } if a == &vec![1.0, 0.0, 0.0]));
+        let bad = |t: &str| {
+            toml::from_str::<SpecRole>(t)
+                .map_err(|e| e.to_string())
+                .and_then(|s| s.to_il().map(|_| ()))
+                .is_err()
+        };
+        assert!(bad("method = \"medusa\"\nnextn = 2"));
+        assert!(bad("method = \"mtp\"\nnextn = 4"));
+        assert!(bad("method = \"eagle3\"\nnextn = 2"), "eagle3 needs its draft checkpoint");
+        assert!(bad("method = \"mtp\"\nnextn = 2\nacceptance = [1.5]"));
+        assert!(bad("method = \"mtp\"\nnextn = 2\ndrafter_kv = \"maybe\""));
     }
 }

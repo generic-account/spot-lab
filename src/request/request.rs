@@ -188,6 +188,18 @@ pub struct Request {
     /// accepted tokens, so a scheduler-trimmed draft stays consistent. `None`
     /// when no round is pending (non-trace acceptance, or prefill).
     pub pending_round_commits: Option<u32>,
+
+    /// SPOTLAB: patch 16 (spec). A request delivered with exactly one known
+    /// token left to compute (a P/D decode arrival, a migrated request): its
+    /// first speculative schedule is padded to `1 + nextn` positions with no
+    /// valid draft (vLLM 0.32 / AISim native MTP). Set by the engine at
+    /// delivery, consumed by the first schedule.
+    pub spec_pad: bool,
+    /// SPOTLAB: patch 16 (spec). Of the positions scheduled for the pass in
+    /// flight: those past the known sequence (valid drafts plus padding),
+    /// and of those the drafts verification may accept.
+    pub(crate) spec_extra: u32,
+    pub(crate) spec_valid_drafts: u32,
 }
 
 /// What a request holds of its worker's KV: a block count. Blocks are
@@ -271,6 +283,9 @@ impl Request {
             storage_prefetch_abandoned: false,
             pending_draft_len: 0,
             pending_round_commits: None,
+            spec_pad: false,
+            spec_extra: 0,
+            spec_valid_drafts: 0,
             last_pass: None,
             resuming: false,
         }
@@ -440,6 +455,10 @@ impl Request {
         self.storage_prefetch_abandoned = false;
         self.pending_draft_len = 0;
         self.pending_round_commits = None;
+        // SPOTLAB: patch 16 (spec).
+        self.spec_pad = false;
+        self.spec_extra = 0;
+        self.spec_valid_drafts = 0;
     }
 
     /// SPOTLAB: patch 1. The output this request produced never reached
@@ -469,6 +488,10 @@ impl Request {
         self.load_started_at = None;
         self.pending_draft_len = 0;
         self.pending_round_commits = None;
+        // SPOTLAB: patch 16 (spec).
+        self.spec_pad = false;
+        self.spec_extra = 0;
+        self.spec_valid_drafts = 0;
     }
 }
 

@@ -10,8 +10,8 @@ use std::collections::{BinaryHeap, HashMap};
 use super::spec::{DepthSample, DraftPlan, PlanCosts, SpecPlanner};
 use crate::compute::ComputeEngine;
 use crate::config::{
-    ClusterSpec, DisaggTopology, ModelSpec, RouterConfig, SchedulerConfig, SourcePolicy,
-    SpeculativeConfig,
+    AcceptanceModel, ClusterSpec, DisaggTopology, GammaPolicy, ModelSpec, RouterConfig,
+    SchedulerConfig, SourcePolicy, SpeculativeConfig,
 };
 use crate::kv_cache::{
     EdgeId, Endpoint, KVCacheManager, KvEvent, MemoryGraph, Owner, PrefixCacheStats,
@@ -1054,7 +1054,8 @@ pub struct Engine {
     current_time: f64,
     seq_counter: u64,
     /// Speculative decoding planner. `None` = no speculation.
-    spec: Option<SpecPlanner>,
+    /// SPOTLAB: patch 16 (spec). One per pool (a role speculates or not).
+    spec: Vec<Option<SpecPlanner>>,
     /// Optional affine step-time correction (alpha, beta seconds).
     time_correction: Option<(f64, f64)>,
     /// Requests handed back unfinished, and requests that completed outside
@@ -1105,6 +1106,9 @@ struct IterationScratch {
     decode_counts: Vec<usize>,
     draft_plans: Vec<DraftPlan>,
     plans: Vec<(u32, Option<u32>)>,
+    /// SPOTLAB: patch 16 (spec). Per batch entry: positions past the known
+    /// sequence, valid drafts, and output tokens before the pass.
+    spec_work: Vec<(u32, u32, u32)>,
 }
 
 impl Engine {
@@ -1116,6 +1120,7 @@ impl Engine {
             prefetch_armed.push(vec![None; pool.slots.len()]);
         }
         let pool_batch_acc = vec![(0.0_f64, 0.0_f64); topology.pools.len()];
+        let n_pools = topology.pools.len();
         let decode_workers = match topology.roles {
             Roles::Disagg { decode, .. } => topology.pools[decode].slots.len(),
             Roles::Aggregated { .. } => 0,
@@ -1136,7 +1141,7 @@ impl Engine {
             pool_batch_acc,
             current_time: 0.0,
             seq_counter: 0,
-            spec: None,
+            spec: (0..n_pools).map(|_| None).collect(),
             time_correction: None,
             failed: Vec::new(),
             completed: Vec::new(),
@@ -1184,7 +1189,90 @@ impl Engine {
                 "a speculative measured_cost table and a step pricer are mutually exclusive".into(),
             );
         }
-        self.spec = Some(SpecPlanner::new(cfg, seed)?);
+        // SPOTLAB: patch 16 (spec). Every pool speculates alike, with no
+        // lookahead KV (IL's standalone behavior).
+        for pool in 0..self.topology.pools.len() {
+            self.enable_speculative_on(pool, cfg.clone(), seed, 0)?;
+        }
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 16 (spec). Enable speculative decoding on `pool`
+    /// alone, drawing acceptance keyed by `seed` and reserving `lookahead`
+    /// KV slots past every pass (docs/design/specdec.md §3). Under a step
+    /// pricer only fixed-width speculation with an analytic acceptance
+    /// model is priceable: adaptive policies, `TraceRounds`, a measured
+    /// table and an IL drafter model are rejected here, before any step;
+    /// so is a decode-capable pool whose pricer verifies at another width.
+    pub fn enable_speculative_on(
+        &mut self,
+        pool: PoolId,
+        cfg: SpeculativeConfig,
+        seed: u64,
+        lookahead: u32,
+    ) -> Result<(), String> {
+        let p = self
+            .topology
+            .pools
+            .get(pool)
+            .ok_or_else(|| format!("no pool {pool}"))?;
+        if p.spec.cluster.pricer.is_some() {
+            if cfg.measured_cost.is_some() {
+                return Err(
+                    "a speculative measured_cost table and a step pricer are mutually exclusive"
+                        .into(),
+                );
+            }
+            if cfg.policy != GammaPolicy::Fixed {
+                return Err(format!(
+                    "speculative policy {:?} is not priceable under a step pricer (fixed width only)",
+                    cfg.policy
+                ));
+            }
+            if matches!(cfg.acceptance, AcceptanceModel::TraceRounds { .. }) {
+                return Err("TraceRounds acceptance is not supported under a step pricer".into());
+            }
+            if cfg.drafter.is_some() {
+                return Err(
+                    "an IL drafter model is not supported under a step pricer (the compiled spec prices the drafter)"
+                        .into(),
+                );
+            }
+        }
+        let gamma = cfg.gamma;
+        let planner = SpecPlanner::new(cfg, seed)?.with_lookahead(lookahead);
+        self.spec[pool] = Some(planner);
+        for w in self.topology.pools[pool].slots.iter_mut().flatten() {
+            w.scheduler.set_speculation(gamma, lookahead);
+        }
+        self.check_speculation_setup()
+    }
+
+    /// SPOTLAB: patch 16 (spec). Every decode-capable pool's step pricer
+    /// that fixes a verify width must verify at `nextn + 1` (1 without
+    /// speculation): AISim prices every decode request at the width its
+    /// spec was compiled for.
+    pub fn check_speculation_setup(&self) -> Result<(), String> {
+        for (pool, p) in self.topology.pools.iter().enumerate() {
+            if matches!(self.topology.role_for_pool(pool), PoolRole::DisaggPrefill) {
+                continue;
+            }
+            let want = self.spec[pool].as_ref().map_or(1, |s| s.config().gamma + 1);
+            if let Some(v) = p
+                .spec
+                .cluster
+                .pricer
+                .as_ref()
+                .and_then(|pr| pr.verify_width())
+            {
+                if v != want {
+                    return Err(format!(
+                        "pool {pool}: the step pricer verifies {v} positions per decode request, \
+                         the pool's speculation {want} (nextn + 1)"
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1791,8 +1879,13 @@ impl Engine {
         let kv_events = p.router.wants_kv_events();
         let first = p.slots.len();
         let group = p.groups.len();
+        // SPOTLAB: patch 16 (spec).
+        let spec = self.spec[pool]
+            .as_ref()
+            .map_or((0, 0), |s| (s.config().gamma, s.lookahead()));
         for mut w in workers {
             w.scheduler.kv_cache_manager_mut().set_kv_events(kv_events);
+            w.scheduler.set_speculation(spec.0, spec.1);
             self.topology.slot_of.insert(w.id(), (pool, p.slots.len()));
             p.slots.push(Some(w));
             p.group_of.push(group);
@@ -2290,10 +2383,16 @@ impl Engine {
     /// Per-second speculative draft-depth series; empty when speculation is
     /// off.
     pub fn spec_depth_series(&self) -> Vec<DepthSample> {
-        self.spec
-            .as_ref()
-            .map(|s| s.depth_series())
-            .unwrap_or_default()
+        // SPOTLAB: patch 16 (spec). Planners are per pool; only decode-
+        // capable pools decide drafts, so the series are concatenated.
+        let mut out: Vec<DepthSample> = self
+            .spec
+            .iter()
+            .flatten()
+            .flat_map(|s| s.depth_series())
+            .collect();
+        out.sort_by_key(|d| d.second);
+        out
     }
 
     /// Routing statistics for the pool arrivals enter (the prefill pool on
@@ -2762,6 +2861,14 @@ impl Engine {
     }
 
     fn deliver_to_worker(&mut self, pool_id: PoolId, worker_idx: usize, mut req: Request) {
+        // SPOTLAB: patch 16 (spec). A request delivered with its context
+        // resident (a P/D decode arrival) is padded on its first
+        // speculative schedule; it carries no drafts from elsewhere.
+        if req.num_computed_tokens > 0 && self.spec[pool_id].is_some() {
+            req.spec_pad = true;
+            req.pending_draft_len = 0;
+            req.pending_round_commits = None;
+        }
         let worker = self.topology.pools[pool_id].worker_mut(worker_idx);
         req.worker = Some(worker.global_id as u32);
         worker.scheduler.add_request_at(req, self.current_time);
@@ -3188,6 +3295,7 @@ impl Engine {
             decode_counts,
             draft_plans,
             plans,
+            spec_work,
             ..
         } = scratch;
         let correction = self.time_correction;
@@ -3265,6 +3373,7 @@ impl Engine {
         // Capture per-request progress (and was_prefill) before mutating.
         let mut progress = Vec::with_capacity(batch_size);
         round_commits.clear();
+        spec_work.clear();
         {
             let ws = &self.topology.pools[pool];
             for &(m, idx, tokens) in entries.iter() {
@@ -3277,6 +3386,12 @@ impl Engine {
                     num_output: 0,
                 });
                 round_commits.push(req.pending_round_commits);
+                // SPOTLAB: patch 16 (spec).
+                spec_work.push((
+                    req.spec_extra.min(tokens),
+                    req.spec_valid_drafts,
+                    req.num_output_tokens,
+                ));
             }
         }
 
@@ -3297,14 +3412,18 @@ impl Engine {
         accepted_extra.clear();
         accepted_extra.resize(batch_size, 0);
         draft_widths.clear(); // decode sequences only
-        if self.spec.is_some() {
+        if let Some(spec) = &self.spec[pool] {
             for j in 0..batch_size {
                 if progress[j].was_prefill {
                     continue;
                 }
-                let draft = cost_tokens[j].saturating_sub(1);
-                draft_widths.push(draft);
-                accepted_extra[j] = SpecPlanner::accepted(draft, round_commits[j]);
+                // SPOTLAB: patch 16 (spec). Only valid drafts (trimmed to
+                // the budget; none when padded) can be accepted, drawn
+                // keyed by position.
+                let (_, valid, n_out) = spec_work[j];
+                draft_widths.push(cost_tokens[j].saturating_sub(1));
+                accepted_extra[j] =
+                    spec.verify_accepted(&progress[j].request_id, n_out, valid, round_commits[j]);
             }
         }
 
@@ -3335,7 +3454,7 @@ impl Engine {
             };
             let ranks = (!rank_of.is_empty()).then_some((rank_of.as_slice(), members.len()));
             let (mut t, calibrated, bw_util, fl_util) = Self::price_step(
-                self.spec.as_ref(),
+                self.spec[pool].as_ref(),
                 ce,
                 &batch_refs,
                 cost_tokens,
@@ -3394,7 +3513,7 @@ impl Engine {
             }
             (t, calibrated, bw_util, fl_util)
         };
-        if let Some(spec) = &mut self.spec {
+        if let Some(spec) = &mut self.spec[pool] {
             let ce = &self.topology.pools[pool].worker(worker).compute_engine;
             // Drafter overhead on roofline-priced speculated steps, for the
             // whole batch on the replica's GPUs (every rank's drafts, under
@@ -3421,12 +3540,18 @@ impl Engine {
             // the verify width (`num_tokens` = 1 + draft, the cost). Prefill
             // (including chunked continuations and recompute after
             // preemption): advance by the scheduled chunk.
-            let adv = if progress[j].was_prefill {
-                tokens
-            } else {
-                1 + accepted_extra[j]
-            };
+            // SPOTLAB: patch 16 (spec). Positions past the known sequence
+            // (drafts, padding) never advance a pass by themselves; a decode
+            // commits its bonus token plus the accepted drafts, capped at
+            // the output still to produce.
+            let (extra, _, n_out) = spec_work[j];
             let w = self.topology.pools[pool].worker_mut(m);
+            let adv = if progress[j].was_prefill {
+                tokens - extra
+            } else {
+                let target = w.scheduler.running()[idx].target_output_tokens;
+                (tokens - extra + accepted_extra[j]).min(target.saturating_sub(n_out).max(1))
+            };
             progress[j].num_output = w.scheduler.record_progress(idx, adv, end_time);
             // SPOTLAB: patch 11. A prefill pool's first token travels with
             // the hand-off (committed by `deliver_drained`), unless the
@@ -3522,7 +3647,7 @@ impl Engine {
         // member: the replica drafts and verifies them in one lockstep step,
         // so its depths are planned over the whole batch and handed back to
         // each rank for its own requests.
-        if let Some(spec) = &mut self.spec {
+        if let Some(spec) = &mut self.spec[pool] {
             let p = &self.topology.pools[pool];
             // The decode set, member by member, and how many each holds.
             let mut dec: Vec<&Request> = Vec::new();

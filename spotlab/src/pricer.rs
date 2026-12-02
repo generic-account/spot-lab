@@ -65,6 +65,10 @@ impl AisimPricer {
     /// * Decode, Operations: `B · v` rows at the integer mean context
     ///   (including the current token). `B` is the decode request count
     ///   (`decode_contexts.len()` when given, else `num_decode_requests / v`).
+    ///   SPOTLAB: patch 16 (spec). AISim prices every decode request at the
+    ///   compiled width whatever its scheduled width (trimmed drafts, an
+    ///   unpadded hand-off), so only `B ≤ num_decode_requests ≤ B · v` is
+    ///   checked.
     /// * Decode, WholeModel: `B` requests reading `Σ context − B`. Replay also
     ///   clamps this to the rank's KV bound, which IL does not expose; the
     ///   clamp is omitted (every tuple verified so far dispatches Operations).
@@ -86,9 +90,9 @@ impl AisimPricer {
                     let rows = b
                         .checked_mul(verify_width)
                         .ok_or("decode rows overflow u32")?;
-                    if b == 0 || rows != rank.num_decode_requests {
+                    if b == 0 || rank.num_decode_requests < b || rank.num_decode_requests > rows {
                         return Err(format!(
-                            "decode rows {} are not {b} requests x verify width {verify_width}",
+                            "decode rows {} are outside {b} requests x verify width 1..={verify_width}",
                             rank.num_decode_requests
                         ));
                     }
@@ -143,6 +147,15 @@ impl AisimPricer {
 impl StepPricer for AisimPricer {
     fn step_time_s(&self, ranks: &[RankBatch]) -> Result<f64, String> {
         Ok(self.price_ms(ranks)? / 1000.0)
+    }
+
+    /// SPOTLAB: patch 16 (spec). Operations dispatch prices `nextn + 1`
+    /// rows per decode request.
+    fn verify_width(&self) -> Option<u32> {
+        match self.dispatch {
+            IterationDispatch::Operations { verify_width, .. } => Some(verify_width),
+            _ => None,
+        }
     }
 }
 
@@ -218,7 +231,8 @@ mod tests {
             num_decode_requests: 4,
             ..rank
         };
-        assert!(p.encode(&bad).is_err(), "rows != contexts x verify width");
+        assert!(p.encode(&bad).is_err(), "rows > contexts x verify width");
+        assert_eq!(p.verify_width(), Some(1));
     }
 
     /// Patch 2b: a DP-attention pass hands AISim one metrics entry per rank,

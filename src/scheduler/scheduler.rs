@@ -107,6 +107,12 @@ pub struct Scheduler {
     /// A spent batch handed back by [`Self::recycle_batch`], reused by the
     /// next pass so a steady decode loop does not allocate one per step.
     spare_batch: Vec<ScheduledSeq>,
+
+    /// SPOTLAB: patch 16 (spec). Speculation depth `nextn` (0 = off) and
+    /// the lookahead KV slots every pass reserves past its scheduled
+    /// positions (vLLM `num_lookahead_tokens`, AISim `slot_end`).
+    spec_nextn: u32,
+    spec_lookahead: u32,
 }
 
 /// `(request, from, tokens) -> seconds`.
@@ -168,7 +174,48 @@ impl Scheduler {
             rejected: Vec::new(),
             gated: false,
             spare_batch: Vec::new(),
+            spec_nextn: 0,
+            spec_lookahead: 0,
         }
+    }
+
+    /// SPOTLAB: patch 16 (spec). Speculate `nextn` drafts per decode pass
+    /// (0 = off), reserving `lookahead` KV slots past every pass.
+    pub fn set_speculation(&mut self, nextn: u32, lookahead: u32) {
+        self.spec_nextn = nextn;
+        self.spec_lookahead = if nextn > 0 { lookahead } else { 0 };
+    }
+
+    /// SPOTLAB: patch 16 (spec). Whether `request`, admitted from
+    /// `waiting` with `computed` positions resident after cache hits, is
+    /// padded to `1 + nextn` positions with no valid draft (vLLM 0.32 /
+    /// AISim `plan_mtp_work`): exactly one known token left, no prefill
+    /// scheduled yet this pass, and something already scheduled or
+    /// computed.
+    fn spec_pads(
+        &self,
+        request: &Request,
+        computed: u32,
+        decision: &ScheduleDecision,
+        running_scheduled: bool,
+    ) -> bool {
+        self.spec_nextn > 0
+            && Self::known_tokens(request).saturating_sub(computed) == 1
+            && (computed > 0 || running_scheduled)
+            && !decision.batch.iter().any(|s| {
+                let r = &self.running[s.idx];
+                r.num_computed_tokens < r.num_prompt_tokens
+            })
+    }
+
+    /// SPOTLAB: patch 16 (spec). Record what `running[idx]`'s pass computes
+    /// past its known sequence: `extra` positions, of which `valid` are
+    /// drafts verification may accept.
+    fn set_spec_work(&mut self, idx: usize, extra: u32, valid: u32) {
+        let r = &mut self.running[idx];
+        r.spec_extra = extra;
+        r.spec_valid_drafts = valid;
+        r.spec_pad = false;
     }
 
     /// Set the prefetch policy.
@@ -605,6 +652,9 @@ impl Scheduler {
             StepPlan::Decode => RunningPass::Decode,
         };
         self.schedule_running(current_time, &mut decision, &mut token_budget, pass);
+        // SPOTLAB: patch 16 (spec). Whether a running request is scheduled
+        // (padding of a waiting request needs one, or computed positions).
+        let running_scheduled = !decision.batch.is_empty();
         let admit = match plan {
             StepPlan::Auto => true,
             StepPlan::Prefill { admit } => admit,
@@ -690,13 +740,26 @@ impl Scheduler {
                 // `num_computed_tokens`); a request parked on a tier
                 // promotion holds its reserved blocks so it doesn't either.
                 if request.num_computed_tokens > 0 && request.kv_blocks.is_empty() {
-                    let tokens_to_schedule = self.tokens_to_schedule(request, token_budget);
+                    // SPOTLAB: patch 16 (spec). A delivered request with one
+                    // known token left is padded to `1 + nextn` positions,
+                    // no valid draft; short of that budget, admission stops.
+                    let computed = request.num_computed_tokens;
+                    let pad = self.spec_pads(request, computed, &decision, running_scheduled);
+                    if pad && token_budget < 1 + self.spec_nextn {
+                        break;
+                    }
+                    let tokens_to_schedule = if pad {
+                        1 + self.spec_nextn
+                    } else {
+                        self.tokens_to_schedule(request, token_budget)
+                    };
                     if tokens_to_schedule == 0 {
                         break;
                     }
+                    let extra = if pad { self.spec_nextn } else { 0 };
                     if !self
                         .kv_cache_manager
-                        .can_grow_to(request, request.num_computed_tokens + tokens_to_schedule)
+                        .can_grow_to(request, computed + tokens_to_schedule + self.spec_lookahead)
                     {
                         break;
                     }
@@ -706,13 +769,13 @@ impl Scheduler {
                     // reference (they were skipped by the transfer); the
                     // rest are fresh and publish the prompt's hashes here.
                     self.kv_cache_manager
-                        .allocate_blocks(&mut request, tokens_to_schedule)
+                        .allocate_blocks(&mut request, tokens_to_schedule + self.spec_lookahead)
                         .expect("free-block check above guarantees allocation");
                     // SPOTLAB: patch 13.
                     self.kv_cache_manager.publish_boundary_states(
                         &request,
-                        request.num_computed_tokens,
-                        request.num_computed_tokens + tokens_to_schedule,
+                        computed,
+                        computed + tokens_to_schedule - extra,
                     );
                     decision.batch.push(ScheduledSeq {
                         idx: self.running.len(),
@@ -720,6 +783,7 @@ impl Scheduler {
                     });
                     token_budget -= tokens_to_schedule;
                     self.running.push(request);
+                    self.set_spec_work(self.running.len() - 1, extra, 0);
                     continue;
                 }
 
@@ -881,8 +945,18 @@ impl Scheduler {
                 // Cached prefix already resident in HBM: skip its compute.
                 // The blocks are still allocated (by reference) so the
                 // request holds them for its lifetime.
-                let tokens_to_schedule =
-                    self.tokens_to_schedule_from(request, cached_tokens, token_budget);
+                // SPOTLAB: patch 16 (spec). A fully cached prompt with one
+                // known token left is padded like a delivered request.
+                let pad = self.spec_pads(request, cached_tokens, &decision, running_scheduled);
+                if pad && token_budget < 1 + self.spec_nextn {
+                    break;
+                }
+                let extra = if pad { self.spec_nextn } else { 0 };
+                let tokens_to_schedule = if pad {
+                    1 + self.spec_nextn
+                } else {
+                    self.tokens_to_schedule_from(request, cached_tokens, token_budget)
+                };
                 if tokens_to_schedule == 0 {
                     break;
                 }
@@ -893,13 +967,17 @@ impl Scheduler {
                 // sequence must fit before the first chunk is tested (vLLM
                 // >= 0.19 `allocate_slots(full_sequence_must_fit=True)`).
                 // Failing either test leaves the request waiting.
-                let chunk_end = cached_tokens + tokens_to_schedule;
+                let chunk_end = cached_tokens + tokens_to_schedule - extra;
                 let gate_tokens = match self.config.admission {
                     AdmissionRule::FullSequence => chunk_end.max(Self::known_tokens(request)),
                     AdmissionRule::FirstChunk => chunk_end,
                 };
+                // SPOTLAB: patch 16 (spec). The pass's positions plus its
+                // lookahead slots must fit (AISim `allocate_native_with_slots`;
+                // a waiting request never preempts for them).
+                let slot_end = cached_tokens + tokens_to_schedule + self.spec_lookahead;
                 if !self.kv_cache_manager.can_grow_to(request, gate_tokens)
-                    || !self.kv_cache_manager.can_grow_to(request, chunk_end)
+                    || !self.kv_cache_manager.can_grow_to(request, slot_end)
                 {
                     // Nothing runs and nothing is in flight, so no block will
                     // free itself: the KV is held by other waiting requests'
@@ -945,13 +1023,10 @@ impl Scheduler {
                 self.kv_cache_manager
                     .touch_boundary_state(&request, cached_tokens);
                 self.kv_cache_manager
-                    .allocate_blocks(&mut request, tokens_to_schedule)
+                    .allocate_blocks(&mut request, tokens_to_schedule + self.spec_lookahead)
                     .expect("free-block check above guarantees allocation");
-                self.kv_cache_manager.publish_boundary_states(
-                    &request,
-                    cached_tokens,
-                    cached_tokens + tokens_to_schedule,
-                );
+                self.kv_cache_manager
+                    .publish_boundary_states(&request, cached_tokens, chunk_end);
 
                 decision.batch.push(ScheduledSeq {
                     idx: self.running.len(),
@@ -959,6 +1034,7 @@ impl Scheduler {
                 });
                 token_budget -= tokens_to_schedule;
                 self.running.push(request);
+                self.set_spec_work(self.running.len() - 1, extra, 0);
             }
         }
 
@@ -991,9 +1067,10 @@ impl Scheduler {
                 continue;
             }
             let tokens_to_schedule = self.tokens_to_schedule(&self.running[idx], *token_budget);
+            // SPOTLAB: patch 16 (spec). Lookahead slots past the pass.
             let blocks_needed = self
                 .kv_cache_manager
-                .blocks_needed(&self.running[idx], tokens_to_schedule);
+                .blocks_needed(&self.running[idx], tokens_to_schedule + self.spec_lookahead);
 
             // A running request outranks the prefixes waiting requests hold
             // from earlier promotions (their tier copies stay): give those
@@ -1037,15 +1114,26 @@ impl Scheduler {
 
             if blocks_needed > 0 {
                 self.kv_cache_manager
-                    .allocate_blocks(&mut self.running[idx], tokens_to_schedule)
+                    .allocate_blocks(
+                        &mut self.running[idx],
+                        tokens_to_schedule + self.spec_lookahead,
+                    )
                     .expect("free-block check above guarantees allocation");
             }
+            // SPOTLAB: patch 16 (spec). A decode pass verifies its bonus
+            // position plus the (possibly trimmed) drafts.
+            let drafts = if self.running[idx].is_prefill() {
+                0
+            } else {
+                tokens_to_schedule.saturating_sub(1)
+            };
+            self.set_spec_work(idx, drafts, drafts);
             // SPOTLAB: patch 13.
             let before = self.running[idx].num_computed_tokens;
             self.kv_cache_manager.publish_boundary_states(
                 &self.running[idx],
                 before,
-                before + tokens_to_schedule,
+                before + tokens_to_schedule - drafts,
             );
 
             decision.batch.push(ScheduledSeq {
@@ -1110,9 +1198,11 @@ impl Scheduler {
         } else {
             // `pending_draft_len` (decided last iteration; 0 if speculation
             // is off) makes the step process `1 + draft` positions, so the
-            // token budget and KV are reserved for the verify cost. The
-            // `.min(token_budget)` above already trims `draft` to fit.
-            tokens = tokens.min(1 + request.pending_draft_len);
+            // token budget and KV are reserved for the verify cost; a short
+            // budget trims `draft`.
+            // SPOTLAB: patch 16 (spec). The width is not capped by the
+            // remaining output (vLLM, AISim): the commit is.
+            tokens = (1 + request.pending_draft_len).min(token_budget);
         }
         tokens
     }
@@ -1225,9 +1315,10 @@ impl Scheduler {
     pub fn add_request_at(&mut self, mut request: Request, current_time: f64) {
         // A context that can never fit in this worker's KV cache would
         // wait forever (admitted, preempted, re-queued): refuse it now.
-        let needed = self
-            .kv_cache_manager
-            .blocks_for_context(request.planned_positions());
+        // SPOTLAB: patch 16 (spec): the last pass's drafts and lookahead.
+        let needed = self.kv_cache_manager.blocks_for_context(
+            request.planned_positions() + self.spec_nextn + self.spec_lookahead,
+        );
         if needed > self.kv_cache_manager.total_blocks() {
             request.rejected = true;
             self.rejected.push(request);
@@ -2670,11 +2761,12 @@ mod tests {
         scheduler.add_request(create_test_request("req-1", 16, 4));
         let d = scheduler.schedule(0.0);
         apply(&mut scheduler, &d, 1.0);
-        // Plan a 5-token draft: the verify width is 1 + 5, trimmed to the
-        // three positions still needed.
+        // Plan a 5-token draft: the verify width is 1 + 5, not capped by
+        // the three positions still needed (SPOTLAB: patch 16 (spec): the
+        // commit is capped instead).
         scheduler.set_draft_plans(&[(5, None)]);
         let d = scheduler.schedule(1.0);
-        assert_eq!(d.batch[0].num_tokens, 3);
+        assert_eq!(d.batch[0].num_tokens, 6);
     }
 
     #[test]

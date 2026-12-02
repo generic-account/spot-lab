@@ -22,7 +22,12 @@
 //! systems = ".../aiconfigurator_core/systems"
 //! [scheduler]                 # IL SchedulerConfig
 //! [router]                    # IL RouterConfig (default round_robin)
+//! seed = 0                    # keyed speculative acceptance draws (patch 16)
+//! [roles.aggregated.spec]     # optional speculative decoding (driver config `SpecRole`)
 //! ```
+//!
+//! `SPOTLAB_FF_PASS_LOG=<path>` (optional) logs every decode entry of every pass:
+//! `end_s request width committed terminal`.
 //!
 //! Outputs in `<out_dir>`: `requests.jsonl` (one line per completed request,
 //! in file order), `summary.json`, `manifest.json`.
@@ -49,7 +54,7 @@ use spotlab_core::workload::sources::{RequestComposition, RequestFile, RequestSo
 use spotlab_core::EventStream;
 
 /// IL patches compiled into this build (arch.md §11.2).
-const IL_PATCHES: &[&str] = &["1", "2", "2b", "3", "5", "6"];
+const IL_PATCHES: &[&str] = &["1", "2", "2b", "3", "5", "6", "16"];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,6 +81,12 @@ struct RunConfig {
     /// Seconds of simulated time between KV-usage samples.
     #[serde(default = "default_sample_s")]
     kv_sample_s: f64,
+    /// SPOTLAB: patch 16 (spec). Seed of the keyed acceptance draws.
+    #[serde(default)]
+    seed: u64,
+    /// SPOTLAB: patch 16 (spec). `[roles.aggregated.spec]`.
+    #[serde(default)]
+    roles: std::collections::BTreeMap<String, spotlab::driver::config::RoleExtras>,
 }
 
 fn one() -> u32 {
@@ -225,6 +236,24 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     let mut engine = Engine::new(
         Topology::aggregated(cluster, model.clone(), sched.clone())?.with_router(&router),
     );
+    // SPOTLAB: patch 16 (spec).
+    if let Some(k) = cfg.roles.keys().find(|k| k.as_str() != "aggregated") {
+        return Err(format!("[roles.{k}]: spotlab-ff runs the aggregated role only"));
+    }
+    let spec_role = cfg.roles.get("aggregated").and_then(|r| r.spec.clone());
+    if let Some(s) = &spec_role {
+        let (il, lookahead) = s.to_il().map_err(|e| format!("[roles.aggregated.spec] {e}"))?;
+        engine.enable_speculative_on(0, il, cfg.seed, lookahead)?;
+    }
+    engine.check_speculation_setup()?;
+    let mut pass_log = match std::env::var_os("SPOTLAB_FF_PASS_LOG") {
+        Some(p) => Some(std::io::BufWriter::new(
+            std::fs::File::create(&p).map_err(|e| format!("pass log: {e}"))?,
+        )),
+        None => None,
+    };
+    // Accepted tokens (bonus + drafts) per non-terminal decode pass.
+    let (mut acc_tokens, mut acc_passes) = (0u64, 0u64);
 
     // Submit in file order: equal arrival times keep file order (the
     // engine breaks event ties by insertion).
@@ -285,6 +314,23 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
         if let Some(it) = &o.iteration {
             iterations += 1;
             busy_s += it.iteration_time;
+            let finished: std::collections::HashSet<&str> =
+                o.completions.iter().map(|c| c.request_id.as_str()).collect();
+            for p in it.progress.iter().filter(|p| !p.was_prefill) {
+                let terminal = finished.contains(p.request_id.as_str());
+                if !terminal {
+                    acc_tokens += u64::from(p.num_output);
+                    acc_passes += 1;
+                }
+                if let Some(log) = pass_log.as_mut() {
+                    writeln!(
+                        log,
+                        "{:.9} {} {} {} {}",
+                        it.end_time, p.request_id, p.num_tokens, p.num_output, u8::from(terminal)
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
             for p in &it.progress {
                 if p.num_output == 0 {
                     continue;
@@ -422,7 +468,16 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
             "load_s": load_s,
         },
         "wall_s": wall_s,
+        // SPOTLAB: patch 16 (spec).
+        "speculation": spec_role.as_ref().map(|s| json!({
+            "method": s.method, "nextn": s.nextn, "seed": cfg.seed,
+            "mean_accepted_per_decode_pass": acc_tokens as f64 / acc_passes.max(1) as f64,
+            "decode_passes": acc_passes,
+        })),
     });
+    if let Some(log) = pass_log.as_mut() {
+        log.flush().map_err(|e| e.to_string())?;
+    }
     std::fs::write(
         out.join("summary.json"),
         serde_json::to_string_pretty(&summary).unwrap() + "\n",

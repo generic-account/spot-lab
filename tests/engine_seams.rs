@@ -1582,7 +1582,15 @@ fn killing_a_speculating_dp_replica_unwinds_its_verify_passes() {
     let killed_at = e.current_time();
     e.kill_worker(0, WorkerId(2)).unwrap();
     let out = e.step().unwrap();
-    assert_eq!(out.failed.len(), 8);
+    // SPOTLAB: patch 16 (spec). Verify widths are no longer capped by the
+    // remaining output, so a request of the killed rank may have finished
+    // by now: up to its 8 requests fail.
+    assert!(
+        (1..=8).contains(&out.failed.len()),
+        "{} failed",
+        out.failed.len()
+    );
+    done.extend(out.completions.iter().cloned());
     // Each failed request keeps the tokens of the passes that ended by the
     // kill, and none of the verify still running.
     let mut unwound = 0;

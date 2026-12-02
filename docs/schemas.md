@@ -108,6 +108,7 @@ Test vectors (`U(n)` integer, `"s"` string):
 | Event-conditioned victims | `keyed_uniform(rep_seed, ["ec_victims", U(k), U(j)])` |
 | Event-conditioned victim age | `keyed_uniform(rep_seed, ["ec_age", U(k), U(j), U(v)])` |
 | Injected event id | `key_hash(rep_seed, ["ec", U(k), U(j)])` |
+| Speculative acceptance | `keyed_uniform(rep_seed, ["spec", S(request_id), U(n_out), U(i)])`: draft `i` of the pass verified when the request had `n_out` output tokens; accepted while the draw is `< a_i` (docs/design/specdec.md §3.4). IL ports the functions in `src/simulation/keyed.rs`. |
 | Trace jitter (adapters) | `keyed_uniform(seed, ["trace_jitter", source_pool, U(tick), U(j)])` |
 | Environment generator stream | `key_hash(rep_seed, ["envgen", pool])` |
 

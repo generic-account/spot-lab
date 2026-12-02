@@ -105,6 +105,13 @@ pub trait StepPricer: Send + Sync + std::fmt::Debug {
     /// slowest rank). An `Err` is a modelling failure the
     /// run cannot recover from (IL panics with its message).
     fn step_time_s(&self, ranks: &[RankBatch]) -> Result<f64, String>;
+
+    /// SPOTLAB: patch 16 (spec). The verify width every decode request is
+    /// priced at (`nextn + 1`; 1 without speculation), if the pricer fixes
+    /// one. Engine setup checks it against the pool's speculation.
+    fn verify_width(&self) -> Option<u32> {
+        None
+    }
 }
 
 #[cfg(test)]

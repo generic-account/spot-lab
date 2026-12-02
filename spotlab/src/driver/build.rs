@@ -47,7 +47,7 @@ use super::{
 use crate::workload::blocks;
 
 /// IL patches compiled into this build and used by the driver (arch §11.2).
-pub const IL_PATCHES: &[u32] = &[1, 2, 3, 4, 5, 6, 10, 11, 12, 14];
+pub const IL_PATCHES: &[u32] = &[1, 2, 3, 4, 5, 6, 10, 11, 12, 14, 16];
 
 /// Gbit/s → bytes/s.
 fn gbps_to_bytes(gbps: f64) -> f64 {
@@ -365,6 +365,23 @@ pub fn resolve_hardware(
     Ok(hw)
 }
 
+/// SPOTLAB: patch 16 (spec). `[roles.<role>.spec]` of `role`, validated; unknown role keys are
+/// an error.
+pub fn role_spec(cfg: &RunConfig, role: Role) -> Result<Option<super::config::SpecRole>, String> {
+    if let Some(k) = cfg
+        .roles
+        .keys()
+        .find(|k| !matches!(k.as_str(), "aggregated" | "prefill" | "decode"))
+    {
+        return Err(format!("[roles.{k}]: aggregated | prefill | decode"));
+    }
+    let Some(s) = cfg.roles.get(&role.to_string()).and_then(|r| r.spec.clone()) else {
+        return Ok(None);
+    };
+    s.to_il().map_err(|e| format!("[roles.{role}.spec] {e}"))?;
+    Ok(Some(s))
+}
+
 /// Builds the driver. `base` resolves relative paths; `pricers` (AISim, per role) are optional —
 /// a role without one is priced by IL's roofline (bounds and tests only).
 pub fn build_driver(
@@ -405,11 +422,19 @@ pub fn build_driver(
         sched.kv_cache_capacity = kv_capacity_bytes(&model, re.kv_blocks, b_kv);
         let hardware = resolve_hardware(&re.hardware, ty, base, eff)
             .map_err(|e| format!("role {role}: {e}"))?;
+        // SPOTLAB: patch 16 (spec). `[roles.<role>.spec]`, labeled in the manifest.
+        let spec_role = role_spec(cfg, role)?;
         engines.push(json!({
             "role": role.to_string(), "hardware": re.hardware, "il_hardware": hardware.name,
             "gpus_per_node": hardware.gpus_per_node(), "memory_capacity": hardware.memory_capacity,
             "kv_blocks": re.kv_blocks, "spec": re.spec, "block_size": b_kv,
             "max_num_seqs": sched.max_num_seqs,
+            "speculation": spec_role.as_ref().map(|s| json!({
+                "method": s.method, "nextn": s.nextn, "acceptance": s.to_il().ok().map(|(c, _)| {
+                    (0..c.gamma as usize).map(|d| c.acceptance.a_d(d)).collect::<Vec<_>>()
+                }),
+                "draft_checkpoint": s.draft_checkpoint, "drafter_kv": s.drafter_kv,
+            })),
         }));
         let mut cluster = ClusterSpec {
             hardware,
@@ -533,7 +558,19 @@ pub fn build_driver(
             json!({ "entry": format!("{entry_router:?}"), "decode": format!("{decode_router:?}") }),
         )
     };
-    let engine = Engine::new(topology);
+    let mut engine = Engine::new(topology);
+    // SPOTLAB: patch 16 (spec). Aggregated and decode roles speculate (acceptance keyed by the
+    // rep seed); a prefill role's spec only selects its compiled pricer. Setup fails unless
+    // every decode-capable pool's pricer verifies at nextn + 1 (1 without speculation).
+    for (k, p) in plans.iter().enumerate() {
+        if let (Some(s), false) = (role_spec(cfg, p.role)?, p.role == Role::Prefill) {
+            let (il, lookahead) = s.to_il().map_err(|e| format!("[roles.{}.spec] {e}", p.role))?;
+            engine
+                .enable_speculative_on(k, il, seed, lookahead)
+                .map_err(|e| format!("[roles.{}.spec] {e}", p.role))?;
+        }
+    }
+    engine.check_speculation_setup()?;
     add_weight_source(&engine, aggregate)?;
     // ---- workload
     let window = Window::new(cfg.windows.t_warm_s, cfg.windows.t_end_s);

@@ -3,6 +3,7 @@
 # directory (tools/validation/ff_compare.py prepare <dir>):
 #   run_ff.sh aisim <dir>   AISim native replay -> <dir>/aisim
 #   run_ff.sh il <dir>      spotlab-ff           -> <dir>/il
+# SPOTLAB_FF_TELEMETRY=1 adds AISim telemetry (speculative acceptance per interval).
 # Env: AISim's pinned dataset (tools/coverage/README.md), offline.
 set -euo pipefail
 ROOT="${SPOTLAB_ROOT:-/home/generic-account/Documents/networks_project}"
@@ -15,7 +16,7 @@ side="$1"; dir="$(cd "$2" && pwd)"
 case "$side" in
   aisim)
     /usr/bin/time -v "$ROOT/.venvs/aisim/bin/aisim" predict -c "$dir/aisim.yaml" --stack engine \
-      --capture-per-request --output-dir "$dir/aisim" --overwrite --format json \
+      --capture-per-request ${SPOTLAB_FF_TELEMETRY:+--capture-telemetry} --output-dir "$dir/aisim" --overwrite --format json \
       > "$dir/aisim.stdout.json" 2> "$dir/aisim.stderr.log"
     ;;
   il)

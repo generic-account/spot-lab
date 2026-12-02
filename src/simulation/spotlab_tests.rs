@@ -2,8 +2,9 @@
 //! token delivery under P/D), 3 (`add_worker_at` / `join_worker_at`), 5
 //! (`take_unstarted`), 4 (driver flows), 6 (`Engine::memory`), 10 (`cancel_request`) and 11
 //! (committed tokens), 2 and 2b (step pricer; per-rank DP-attention
-//! batches), 14 (per-pool P/D scheduler configs). A child module of the
-//! engine, so it can look inside workers' queues.
+//! batches), 14 (per-pool P/D scheduler configs), 16 (speculative
+//! decoding). A child module of the engine, so it can look inside workers'
+//! queues.
 
 use super::*;
 use crate::config::{
@@ -775,7 +776,8 @@ fn p2b_dp_attention_speculative_steps_take_the_pricer_time() {
         SpeculativeConfig {
             gamma: 3,
             acceptance: AcceptanceModel::Constant { alpha: 0.6 },
-            policy: GammaPolicy::GoodputBudget,
+            // SPOTLAB: patch 16 (spec): fixed width only under a pricer.
+            policy: GammaPolicy::Fixed,
             measured_cost: None,
             switch: Default::default(),
             drafter: None,
@@ -1537,4 +1539,231 @@ fn disagg_pools_keep_their_own_scheduler_configs() {
     let mut bad = d;
     bad.block_size = 32;
     assert!(Topology::from_disagg_per_pool(&topo, model(), p, bad).is_err());
+}
+
+// ----------------------------------------------------------------------
+// SPOTLAB: patch 16 (spec): speculative decoding semantics
+// (docs/design/specdec.md §3)
+
+/// A pricer verifying `width` positions per decode request.
+#[derive(Debug)]
+struct WidthPricer {
+    width: Option<u32>,
+    seen: std::sync::Mutex<Vec<crate::compute::RankBatch>>,
+}
+
+impl crate::compute::StepPricer for WidthPricer {
+    fn step_time_s(&self, ranks: &[crate::compute::RankBatch]) -> Result<f64, String> {
+        self.seen.lock().unwrap().extend(ranks.iter().cloned());
+        Ok(0.01)
+    }
+    fn verify_width(&self) -> Option<u32> {
+        self.width
+    }
+}
+
+fn spec_fixed(gamma: u32, a: Vec<f64>) -> crate::config::SpeculativeConfig {
+    crate::config::SpeculativeConfig {
+        gamma,
+        acceptance: crate::config::AcceptanceModel::PerPosition { a },
+        policy: crate::config::GammaPolicy::Fixed,
+        measured_cost: None,
+        switch: Default::default(),
+        drafter: None,
+    }
+}
+
+fn width_priced(width: Option<u32>, sched: SchedulerConfig) -> (Engine, std::sync::Arc<WidthPricer>) {
+    let pricer = std::sync::Arc::new(WidthPricer {
+        width,
+        seen: Default::default(),
+    });
+    let mut c = cluster(1, 8);
+    c.pricer = Some(pricer.clone() as std::sync::Arc<dyn crate::compute::StepPricer>);
+    let e = Engine::new(
+        Topology::aggregated(c, model(), sched)
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    );
+    (e, pricer)
+}
+
+/// Setup fails unless a decode-capable pool's pricer verifies at nextn + 1
+/// (1 without speculation); unpriceable speculation is rejected at enable.
+#[test]
+fn p16_verify_width_setup_check_and_rejections() {
+    let (mut e, _) = width_priced(Some(3), scheduler(16));
+    assert!(e.check_speculation_setup().is_err(), "spec off, pricer width 3");
+    let err = e.enable_speculative_on(0, spec_fixed(1, vec![1.0]), 1, 1).unwrap_err();
+    assert!(err.contains("verifies 3"), "{err}");
+    e.enable_speculative_on(0, spec_fixed(2, vec![1.0, 1.0]), 1, 2)
+        .unwrap();
+    e.check_speculation_setup().unwrap();
+    let (mut e, _) = width_priced(Some(1), scheduler(16));
+    e.check_speculation_setup().unwrap();
+    let mut adaptive = spec_fixed(2, vec![0.5, 0.5]);
+    adaptive.policy = crate::config::GammaPolicy::GoodputBudget;
+    assert!(e.enable_speculative_on(0, adaptive, 1, 2).unwrap_err().contains("fixed width"));
+    let mut trace = spec_fixed(2, vec![0.5, 0.5]);
+    trace.acceptance = crate::config::AcceptanceModel::TraceRounds {
+        path: "unused.csv".into(),
+    };
+    assert!(e.enable_speculative_on(0, trace, 1, 2).unwrap_err().contains("TraceRounds"));
+    let mut drafter = spec_fixed(2, vec![0.5, 0.5]);
+    drafter.drafter = Some(crate::config::DrafterCost::Fraction { frac: 0.1 });
+    assert!(e.enable_speculative_on(0, drafter, 1, 2).unwrap_err().contains("drafter"));
+}
+
+/// The width is not capped by the remaining output; the commit is. All
+/// drafts accepted: 10 tokens = prefill (1) + 3 passes of 1 + 2 drafts, the
+/// last pass verifying 3 positions but committing 0 + ... capped to what is
+/// left. Every decode row is priced at the full width.
+#[test]
+fn p16_width_uncapped_commit_capped_all_accepted() {
+    let (mut e, pricer) = width_priced(Some(3), scheduler(16));
+    e.enable_speculative_on(0, spec_fixed(2, vec![1.0, 1.0]), 7, 2)
+        .unwrap();
+    e.submit(Request::new("a".into(), 0, 0.0, 100, 8));
+    let out = run(&mut e);
+    let its = iterations(&out);
+    let dec: Vec<(u32, u32)> = its
+        .iter()
+        .flat_map(|i| i.progress.iter())
+        .filter(|p| !p.was_prefill)
+        .map(|p| (p.num_tokens, p.num_output))
+        .collect();
+    // 1 (prefill) + 3 + 3 + 1 (capped: one token left) = 8.
+    assert_eq!(dec, vec![(3, 3), (3, 3), (3, 1)]);
+    let done = completions(&out);
+    assert_eq!(done[0].num_output_tokens, 8);
+    let seen = pricer.seen.lock().unwrap();
+    assert!(seen
+        .iter()
+        .filter(|r| r.num_decode_requests > 0)
+        .all(|r| r.num_decode_requests == 3 && r.decode_contexts.len() == 1));
+}
+
+/// All drafts rejected: every decode pass verifies 1 + nextn and commits 1.
+#[test]
+fn p16_all_rejected_commits_one_per_pass() {
+    let (mut e, _) = width_priced(Some(3), scheduler(16));
+    e.enable_speculative_on(0, spec_fixed(2, vec![0.0, 0.0]), 7, 2)
+        .unwrap();
+    e.submit(Request::new("a".into(), 0, 0.0, 100, 5));
+    let out = run(&mut e);
+    let dec: Vec<(u32, u32)> = iterations(&out)
+        .iter()
+        .flat_map(|i| i.progress.iter())
+        .filter(|p| !p.was_prefill)
+        .map(|p| (p.num_tokens, p.num_output))
+        .collect();
+    assert_eq!(dec, vec![(3, 1); 4]);
+}
+
+/// A short token budget trims the drafts to `budget - 1`; trimmed drafts
+/// cannot be accepted.
+#[test]
+fn p16_budget_trims_drafts() {
+    let mut s = scheduler(16);
+    s.max_num_batched_tokens = 2;
+    s.enable_chunked_prefill = true;
+    let (mut e, _) = width_priced(Some(4), s);
+    e.enable_speculative_on(0, spec_fixed(3, vec![1.0, 1.0, 1.0]), 7, 3)
+        .unwrap();
+    e.submit(Request::new("a".into(), 0, 0.0, 4, 6));
+    let out = run(&mut e);
+    let dec: Vec<(u32, u32)> = iterations(&out)
+        .iter()
+        .flat_map(|i| i.progress.iter())
+        .filter(|p| !p.was_prefill)
+        .map(|p| (p.num_tokens, p.num_output))
+        .collect();
+    assert!(dec.iter().all(|&(w, c)| w == 2 && c <= 2), "{dec:?}");
+    assert_eq!(completions(&out)[0].num_output_tokens, 6);
+}
+
+/// Acceptance is keyed by (request, output position, draft index):
+/// independent of batching and repeatable; a per-position rate of 0 or 1 is
+/// exact.
+#[test]
+fn p16_acceptance_is_position_keyed() {
+    let planner = SpecPlanner::new(spec_fixed(3, vec![0.85, 0.3, 0.0]), 42).unwrap();
+    let a = planner.verify_accepted("r", 17, 3, None);
+    assert_eq!(a, planner.verify_accepted("r", 17, 3, None));
+    assert!(a <= 2, "a_2 = 0 never accepts the third draft");
+    // Trimming drafts never changes the earlier draws.
+    assert_eq!(planner.verify_accepted("r", 17, 1, None), a.min(1));
+    let n = 20_000u32;
+    let mean = (0..n)
+        .map(|i| planner.verify_accepted("r", i, 2, None) as f64)
+        .sum::<f64>()
+        / f64::from(n);
+    let want = 0.85 + 0.85 * 0.3;
+    assert!((mean - want).abs() < 0.02, "{mean} vs {want}");
+    let ones = SpecPlanner::new(spec_fixed(2, vec![1.0, 1.0]), 1).unwrap();
+    let zeros = SpecPlanner::new(spec_fixed(2, vec![0.0, 0.0]), 1).unwrap();
+    assert!((0..100).all(|i| ones.verify_accepted("x", i, 2, None) == 2));
+    assert!((0..100).all(|i| zeros.verify_accepted("x", i, 2, None) == 0));
+    assert!(ones.keyed_acceptance());
+}
+
+/// Lookahead KV: a decode pass holds `computed + w + L_ahead` positions'
+/// blocks; rejected positions stay held.
+#[test]
+fn p16_lookahead_slots_are_held() {
+    let (mut e, _) = width_priced(Some(3), scheduler(16));
+    e.enable_speculative_on(0, spec_fixed(2, vec![0.0, 0.0]), 7, 2)
+        .unwrap();
+    // 16-token blocks: prompt 28, prefill to 28 (+2 lookahead: 2 blocks);
+    // the first decode pass verifies 3 positions and reserves 2 more: 33
+    // positions, 3 blocks (2 without the lookahead), held although every
+    // draft is rejected (computed 29).
+    e.submit(Request::new("a".into(), 0, 0.0, 28, 50));
+    let mut out = Vec::new();
+    step_until(&mut e, &mut out, |e| {
+        e.topology.pools[0]
+            .worker(0)
+            .scheduler
+            .running()
+            .first()
+            .is_some_and(|r| r.num_output_tokens >= 2)
+    });
+    let r = &e.topology.pools[0].worker(0).scheduler.running()[0];
+    assert_eq!(r.num_computed_tokens, 29);
+    assert_eq!(r.kv_blocks.len(), 3);
+}
+
+/// A P/D decode arrival is padded: its first decode pass verifies
+/// `1 + nextn` positions with no valid draft and commits 1.
+#[test]
+fn p16_pd_arrival_is_padded() {
+    let mut e = disagg(1, 1, 1e12, 16);
+    let decode = e.topology.decode_pool().unwrap();
+    e.enable_speculative_on(decode, spec_fixed(2, vec![1.0, 1.0]), 3, 2)
+        .unwrap();
+    e.submit(Request::new("a".into(), 0, 0.0, 64, 10));
+    let out = run(&mut e);
+    let dec: Vec<(u32, u32)> = iterations(&out)
+        .iter()
+        .filter(|i| i.pool == decode)
+        .flat_map(|i| i.progress.iter())
+        .map(|p| (p.num_tokens, p.num_output))
+        .collect();
+    // Padded (3, 1), then full acceptance (3, 3) x2, then the cap.
+    assert_eq!(dec[0], (3, 1), "{dec:?}");
+    assert_eq!(dec[1], (3, 3), "{dec:?}");
+    assert_eq!(completions(&out)[0].num_output_tokens, 10);
+}
+
+/// Preemption clears the drafts: the resume pass is a recompute prefill
+/// without drafts, and the end-of-step plan then gives valid drafts.
+#[test]
+fn p16_resume_recomputes_without_drafts() {
+    let mut r = Request::new("a".into(), 0, 0.0, 10, 20);
+    r.record_generated_tokens(12, 0.0);
+    r.pending_draft_len = 2;
+    r.spec_pad = true;
+    r.preempt();
+    assert_eq!((r.pending_draft_len, r.spec_pad), (0, false));
+    assert!(r.is_prefill());
 }
