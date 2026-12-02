@@ -60,4 +60,4 @@ h100_sxm = "h100"
 h200_sxm = "h200"
 b200_sxm = "b200"
 rtx_pro_6000_server = "rtx-pro-6000"
-# l40s: no IL hardware TOML yet
+l40s = "l40s"   # catalog/hardware/l40s.toml; gpus_per_node = 4 (g6e.12xl/24xl), so g6e needs hardware = "auto"

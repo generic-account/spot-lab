@@ -90,9 +90,15 @@ def test_il_hardware_gpus_per_node():
     # hardware = "auto" (default): spotlab-run derives the IL hardware, no per-shape TOML needed.
     r = check_role(rc("g7e.2xlarge", replicas=1), ctx())
     assert not any("il_hardware" in x for x in r.reasons) and r.derived["il_hardware"] == "auto"
+    # L40S (g6e) has an IL GPU spec: feasible under "auto"; the 4-GPU l40s.toml does not match a
+    # 1-GPU g6e.xlarge with explicit (registry) hardware.
+    r = check_role(rc("g6e.xlarge", replicas=1), ctx())
+    assert r.ok and r.derived["il_hardware"] == "auto"
+    assert "il_hardware_gpus_per_node:l40s=4!=1" in reasons(check_role(rc("g6e.xlarge", replicas=1), reg))
     # A GPU without a GPU spec is still rejected in both modes.
-    assert "no_il_hardware:l40s" in reasons(check_role(rc("g6e.xlarge", replicas=1), ctx()))
-    assert "no_il_hardware:l40s" in reasons(check_role(rc("g6e.xlarge", replicas=1), reg))
+    for c in (ctx(), reg):
+        c.registry = {**c.registry, "il_hardware": {k: v for k, v in c.registry["il_hardware"].items() if k != "l40s"}}
+        assert "no_il_hardware:l40s" in reasons(check_role(rc("g6e.xlarge", replicas=1), c))
 
 
 def test_registry_models():
@@ -199,7 +205,7 @@ def _opts(out, **kw):
 def test_plan_example_and_determinism(tmp_path):
     s1 = P.plan(EXAMPLE, _opts(tmp_path / "a"))
     s2 = P.plan(EXAMPLE, _opts(tmp_path / "b"))
-    assert s1["n_candidates"] == 6 and s1["n_feasible"] == 2 and s1["n_runs"] == 4
+    assert s1["n_candidates"] == 6 and s1["n_feasible"] == 3 and s1["n_runs"] == 6
     assert (tmp_path / "a/plan.jsonl").read_bytes() == (tmp_path / "b/plan.jsonl").read_bytes()
     for p in (tmp_path / "a/runs").iterdir():
         assert p.read_bytes() == (tmp_path / "b/runs" / p.name).read_bytes()
@@ -207,7 +213,7 @@ def test_plan_example_and_determinism(tmp_path):
     P.plan(EXAMPLE, _opts(tmp_path / "a"))  # idempotent: unchanged files are not rewritten
     assert before == {p.name: p.stat().st_mtime_ns for p in (tmp_path / "a/runs").iterdir()}
     lines = [json.loads(l) for l in (tmp_path / "a/plan.jsonl").read_text().splitlines()]
-    assert sorted((l["meta"]["rep"], l["split"]) for l in lines) == [(0, "selection")] * 2 + [(1, "heldout")] * 2
+    assert sorted((l["meta"]["rep"], l["split"]) for l in lines) == [(0, "selection")] * 3 + [(1, "heldout")] * 3
     for l in lines:
         assert l["planner_key"] == Path(l["toml"]).stem
         assert "measured_frac" in l["meta"] and l["meta"]["measured_frac"] is None  # coverage=[]: unknown
@@ -215,7 +221,7 @@ def test_plan_example_and_determinism(tmp_path):
     import pandas as pd
 
     cands = pd.read_parquet(tmp_path / "a/candidates.parquet")
-    assert cands.feasible.sum() == 2 and (cands[~cands.feasible].reasons != "").all()
+    assert cands.feasible.sum() == 3 and (cands[~cands.feasible].reasons != "").all()
 
 
 FAIL_SPEC = """
@@ -447,7 +453,7 @@ def test_weight_source_axes_in_plan(tmp_path):
     spec = _spec_with(tmp_path, "[network]", '[network]\nweight_source_per_client_gbps = ["catalog", 48]\n'
                                              'weight_source_aggregate_gbps = ["inf", 80]')
     s = P.plan(spec, _opts(tmp_path / "plan"))
-    assert s["n_runs"] == 4 * 4
+    assert s["n_runs"] == 6 * 4
     seen = set()
     for l, cfg in _plan_cfgs(tmp_path / "plan"):
         ws = cfg["network"]["weight_source"]
@@ -586,13 +592,13 @@ def test_replace_at_candidate_dimension(tmp_path):
     sp = P.load_spec(spec)
     cands = [c for c in P.enumerate_candidates(sp, P.build_context(sp, _opts(tmp_path))) if c.feasible]
     tables = sorted((c.table["policy"], c.table.get("replace_at", "")) for c in cands)
-    assert tables == sorted([("drain", "kill"), ("drain", "notice"), ("overprovision_fallback", "")] * 2)
+    assert tables == sorted([("drain", "kill"), ("drain", "notice"), ("overprovision_fallback", "")] * 3)
     kept, _ = P.apply_reduction(cands, sp, [{"fix": "replace_at", "value": "notice"}])
     assert {(c.table["policy"], c.table.get("replace_at")) for c in kept} == {("drain", "notice"), ("overprovision_fallback", None)}
     kept, _ = P.apply_reduction(cands, sp, [{"keep_first": "replace_at", "n": 1}])
     assert {c.table.get("replace_at") for c in kept} == {"kill", None}
     s = P.plan(spec, _opts(tmp_path / "plan"))
-    assert s["n_runs"] == 6 * 2
+    assert s["n_runs"] == 9 * 2
     assert {cfg["candidate"].get("replace_at") for _, cfg in _plan_cfgs(tmp_path / "plan")} == {"kill", "notice", None}
     bad = _spec_with(tmp_path, 'policy = ["drain"]', 'policy = ["drain"]\nreplace_at = ["deadline"]', name="bad.toml")
     sb = P.load_spec(bad)
