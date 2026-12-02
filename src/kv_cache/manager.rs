@@ -270,6 +270,33 @@ pub struct KVCacheManager {
     /// Prefix-cache changes not yet taken (see [`KvEvent`]); `None` while
     /// nobody listens.
     kv_events: Option<Vec<KvEvent>>,
+
+    /// SPOTLAB: patch 13. Per-boundary state checkpoints (`None`: the model
+    /// has none and nothing below runs), and the scheduler step counter that
+    /// hides a checkpoint from lookups in the step that published it.
+    boundary_state: Option<BoundaryStateCache>,
+    state_step: u64,
+    state_stats: BoundaryStateStats,
+}
+
+/// SPOTLAB: patch 13. The resolved [`BoundaryState`](crate::config::BoundaryState) of a manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BoundaryStateCache {
+    /// Blocks per checkpoint.
+    rows: u32,
+    /// See [`BoundaryState::retention_interval`](crate::config::BoundaryState::retention_interval).
+    retention_interval: Option<u32>,
+}
+
+/// Counters of the boundary state checkpoints (SPOTLAB patch 13).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BoundaryStateStats {
+    /// Checkpoints cached.
+    pub published: u64,
+    /// Checkpoints skipped: no room left for them.
+    pub skipped_full: u64,
+    /// Requests admitted with a prefix hit resumed from a checkpoint.
+    pub restored: u64,
 }
 
 impl KVCacheManager {
@@ -315,6 +342,9 @@ impl KVCacheManager {
             hbm_eviction: HbmEviction::Lru {},
             backed_first: false,
             kv_events: None,
+            boundary_state: None,
+            state_step: 0,
+            state_stats: BoundaryStateStats::default(),
         }
     }
 
@@ -357,6 +387,19 @@ impl KVCacheManager {
         if model.kv_content_bytes(block_size) == 0 {
             return m;
         }
+        // SPOTLAB: patch 13. A checkpoint is the request's whole state once
+        // its windows are full, unless the model gives its size.
+        let m = match model.boundary_state() {
+            Some(b) => {
+                let full = model.kv_window_bytes(model.kv_window_saturation());
+                let bytes_per_block = model.kv_content_bytes(block_size);
+                let rows = b
+                    .rows
+                    .unwrap_or_else(|| (state + full).div_ceil(bytes_per_block.max(1)) as u32);
+                m.with_boundary_state(rows, b.retention_interval)
+            }
+            None => m,
+        };
         // Every window is full from the longest one on: the bytes stop
         // changing there, so answer those lengths without the layer sum.
         let window = model.clone();
@@ -369,6 +412,17 @@ impl KVCacheManager {
                 window.kv_window_bytes(t)
             }
         })
+    }
+
+    /// SPOTLAB: patch 13. Keep a `rows`-block state checkpoint at every
+    /// retained block boundary a request computes past (see
+    /// [`BoundaryState`](crate::config::BoundaryState)); prefix hits then need one at their boundary.
+    pub fn with_boundary_state(mut self, rows: u32, retention_interval: Option<u32>) -> Self {
+        self.boundary_state = (rows > 0).then_some(BoundaryStateCache {
+            rows,
+            retention_interval,
+        });
+        self
     }
 
     /// Sliding-window KV bytes of a `t`-token sequence, held per request in
@@ -856,12 +910,159 @@ impl KVCacheManager {
         let usable = ((request.num_prompt_tokens.saturating_sub(1) / self.block_size.max(1))
             as usize)
             .min(request.prompt_block_hashes.len());
-        let lk = self
-            .radix
+        let r = self.radix.lock().unwrap();
+        let lk = r.lookup(self.worker, &request.prompt_block_hashes[..usable]);
+        let mut lookup = self.lookup_from(lk);
+        // SPOTLAB: patch 13.
+        if self.boundary_state.is_some() {
+            self.truncate_to_state(&r, request, &mut lookup);
+        }
+        lookup
+    }
+
+    // ------------------------------------------------------------------
+    // SPOTLAB: patch 13. Boundary state checkpoints.
+
+    /// Whether this manager keeps per-boundary state checkpoints.
+    pub fn has_boundary_state(&self) -> bool {
+        self.boundary_state.is_some()
+    }
+
+    /// Checkpoint counters.
+    pub fn boundary_state_stats(&self) -> BoundaryStateStats {
+        self.state_stats
+    }
+
+    /// Checkpoints resident now and the blocks they hold.
+    pub fn boundary_states_resident(&self) -> (usize, u32) {
+        if self.boundary_state.is_none() {
+            return (0, 0);
+        }
+        self.radix.lock().unwrap().state_count(self.worker)
+    }
+
+    /// A scheduler step begins: checkpoints published in earlier steps are
+    /// visible to its lookups, its own are not (AISim `begin_step`).
+    pub fn begin_step(&mut self) {
+        if self.boundary_state.is_some() {
+            self.state_step += 1;
+        }
+    }
+
+    /// The identity of `request`'s checkpoint at the end of its first `k`
+    /// blocks: that block's cumulative hash, or — past the hashes the
+    /// request carries (an output block nothing can look up) — a key unique
+    /// to the request and position, so the checkpoint still takes room.
+    fn state_hash(request: &Request, k: u32) -> u64 {
+        if let Some(&h) = request.prompt_block_hashes.get(k as usize - 1) {
+            return h;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        ("spotlab-boundary-state", &request.request_id, k).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// The deepest `k <= upto` whose checkpoint a lookup now sees.
+    fn state_hit_blocks(&self, r: &Radix, request: &Request, upto: u32) -> u32 {
+        (1..=upto)
+            .rev()
+            .find(|&k| r.state_visible(self.worker, Self::state_hash(request, k), self.state_step))
+            .unwrap_or(0)
+    }
+
+    /// Cut a lookup back to the deepest HBM-resident boundary that still has
+    /// its checkpoint: without the state there the prefix cannot resume
+    /// (vLLM's hybrid `find_longest_cache_hit`; AISim's `has_snapshot`
+    /// scan). Checkpoints live in HBM only, so in-flight and tier-held
+    /// blocks past it cannot be used either.
+    fn truncate_to_state(&self, r: &Radix, request: &Request, lookup: &mut PrefixCacheLookup) {
+        let bs = self.block_size;
+        let k = self.state_hit_blocks(r, request, lookup.hbm_tokens / bs.max(1));
+        lookup.total_cached_tokens = k * bs;
+        lookup.hbm_tokens = k * bs;
+        lookup.in_flight_tokens = 0;
+        lookup
+            .promote_tokens_per_tier
+            .iter_mut()
+            .for_each(|t| *t = 0);
+        lookup
+            .promote_bytes_per_tier
+            .iter_mut()
+            .for_each(|b| *b = 0);
+        lookup.join_leader = None;
+        lookup.tier_spans.clear();
+    }
+
+    /// `request` will compute positions `[before, after)` this step: cache a
+    /// checkpoint at each retained block boundary in `(before, after]`
+    /// (AISim `sliding_window_boundaries` + `publish_window`, called where
+    /// vLLM's `allocate_slots` caches the step's blocks). Each takes `rows`
+    /// blocks, recycling the least recently freed; a boundary already
+    /// checkpointed, or with no room left, is skipped.
+    pub fn publish_boundary_states(&mut self, request: &Request, before: u32, after: u32) {
+        let Some(cfg) = self.boundary_state else {
+            return;
+        };
+        let bs = self.block_size.max(1);
+        if !self.enable_prefix_caching || after / bs <= before / bs {
+            return;
+        }
+        // A resend of the prompt resumes at its last full block short of the
+        // final token (vLLM `replay_boundaries`, no EAGLE).
+        let resend = request.num_prompt_tokens.saturating_sub(1) / bs * bs;
+        let mut evicted = Vec::new();
+        let mut r = self.radix.lock().unwrap();
+        for k in before / bs + 1..=after / bs {
+            let boundary = k * bs;
+            let kept = match cfg.retention_interval {
+                None => true,
+                Some(i) => boundary == resend || (i > 0 && boundary.is_multiple_of(i)),
+            };
+            if !kept {
+                continue;
+            }
+            let hash = Self::state_hash(request, k);
+            match r.state_publish(self.worker, hash, cfg.rows, self.state_step) {
+                Some(mut ev) => {
+                    self.state_stats.published += 1;
+                    evicted.append(&mut ev);
+                }
+                None if r.free_blocks(self.worker) < cfg.rows => self.state_stats.skipped_full += 1,
+                None => {}
+            }
+        }
+        if evicted.is_empty() {
+            return;
+        }
+        if let Some(events) = self.kv_events.as_mut() {
+            record_removed(&r, &evicted, events);
+        }
+        self.hbm_eviction_events += 1;
+        self.hbm_evicted_blocks += evicted.iter().map(|e| e.span.len() as u64).sum::<u64>();
+        for e in &evicted {
+            r.prune_if_empty(e.span.node);
+        }
+        drop(r);
+        if let Some((g, w)) = &self.memory {
+            g.lock().unwrap().demote_batch(*w, &evicted);
+        }
+    }
+
+    /// `request` is admitted resuming from its `cached_tokens`-token prefix
+    /// hit: the checkpoint there becomes the most recently used (the
+    /// restore source returns to the free queue's tail). Call before the
+    /// request's allocation so that allocation cannot recycle it.
+    pub fn touch_boundary_state(&mut self, request: &Request, cached_tokens: u32) {
+        if self.boundary_state.is_none() || cached_tokens < self.block_size {
+            return;
+        }
+        let k = cached_tokens / self.block_size;
+        self.radix
             .lock()
             .unwrap()
-            .lookup(self.worker, &request.prompt_block_hashes[..usable]);
-        self.lookup_from(lk)
+            .state_touch(self.worker, Self::state_hash(request, k));
+        self.state_stats.restored += 1;
     }
 
     fn lookup_from(&self, lk: HbmLookup) -> PrefixCacheLookup {
@@ -883,12 +1084,17 @@ impl KVCacheManager {
         if !self.enable_prefix_caching || hashes.is_empty() {
             return 0;
         }
-        self.radix
-            .lock()
-            .unwrap()
-            .lookup(self.worker, hashes)
-            .cached()
-            * self.block_size
+        let r = self.radix.lock().unwrap();
+        let lk = r.lookup(self.worker, hashes);
+        // SPOTLAB: patch 13. Only a prefix with its checkpoint resumes.
+        if self.boundary_state.is_some() {
+            let k = (1..=lk.hbm)
+                .rev()
+                .find(|&k| r.state_visible(self.worker, hashes[k as usize - 1], self.state_step))
+                .unwrap_or(0);
+            return k * self.block_size;
+        }
+        lk.cached() * self.block_size
     }
 
     /// Contiguous prompt prefix already resident in HBM, in tokens: the part
@@ -2015,5 +2221,219 @@ mod landing_tests {
         assert_eq!(n, 1);
         m.free_request(&mut r);
         assert_eq!(m.num_free_blocks(), 16);
+    }
+
+    // ------------------------------------------------------------------
+    // SPOTLAB: patch 13. Boundary state checkpoints.
+
+    /// `blocks` 16-token blocks of 1,600 B, prefix caching on, `rows`-block
+    /// checkpoints at the boundaries `retention` keeps.
+    fn state_manager(blocks: u64, rows: u32, retention: Option<u32>) -> KVCacheManager {
+        KVCacheManager::new(blocks * 1600, 16, |t| 100 * t as u64, 0, true)
+            .with_boundary_state(rows, retention)
+    }
+
+    fn hashed_request(id: &str, hashes: &[u64], prompt_tokens: u32) -> Request {
+        let mut r = Request::new(id.to_string(), 0, 0.0, prompt_tokens, 50);
+        r.prompt_block_hashes = hashes.to_vec();
+        r
+    }
+
+    /// Admit `r` at `cached` tokens and compute `tokens` more, as the
+    /// scheduler does.
+    fn run_chunk(m: &mut KVCacheManager, r: &mut Request, cached: u32, tokens: u32) {
+        r.num_computed_tokens = cached;
+        m.touch_boundary_state(r, cached);
+        m.allocate_blocks(r, tokens).unwrap();
+        m.publish_boundary_states(r, cached, cached + tokens);
+        r.num_computed_tokens = cached + tokens;
+    }
+
+    #[test]
+    fn checkpoints_publish_per_boundary_and_show_from_the_next_step() {
+        let mut m = state_manager(100, 3, None);
+        m.begin_step();
+        let mut a = hashed_request("a", &[1, 2, 3, 4], 64);
+        run_chunk(&mut m, &mut a, 0, 64);
+        // Four boundaries (16, 32, 48, 64), three blocks each, all free
+        // (evictable): only a's four content blocks are in use.
+        assert_eq!(m.boundary_states_resident(), (4, 12));
+        assert_eq!(m.boundary_state_stats().published, 4);
+        assert_eq!(m.num_free_blocks(), 96);
+        // A lookup in the publishing step sees the content but no state.
+        let b = hashed_request("b", &[1, 2, 3, 4, 5], 80);
+        assert_eq!(m.peek_prefix_cache(&b).total_cached_tokens, 0);
+        assert_eq!(m.cached_prefix_tokens_estimate(&[1, 2, 3, 4]), 0);
+        m.begin_step();
+        let lookup = m.peek_prefix_cache(&b);
+        assert_eq!(lookup.total_cached_tokens, 64);
+        assert_eq!(lookup.hbm_tokens, 64);
+        assert_eq!(m.cached_prefix_tokens_estimate(&[1, 2, 3, 4]), 64);
+        // Re-crossing a checkpointed boundary does not cache it twice.
+        let mut c = hashed_request("c", &[1, 2, 3, 4, 5], 80);
+        run_chunk(&mut m, &mut c, 64, 16);
+        assert_eq!(m.boundary_states_resident(), (5, 15));
+    }
+
+    #[test]
+    fn a_hit_is_cut_back_to_the_deepest_boundary_with_its_state() {
+        // Retention 0: only the replay boundary, (80 - 1) / 16 * 16 = 64.
+        let mut m = state_manager(100, 2, Some(0));
+        m.begin_step();
+        let mut a = hashed_request("a", &[1, 2, 3, 4, 5], 80);
+        run_chunk(&mut m, &mut a, 0, 80);
+        assert_eq!(m.boundary_states_resident(), (1, 2));
+        m.begin_step();
+        // Diverging at block 4: three content blocks hit, no state at 48.
+        let b = hashed_request("b", &[1, 2, 3, 9, 10], 80);
+        assert_eq!(m.peek_prefix_cache(&b).total_cached_tokens, 0);
+        // Sharing the first four blocks: resumes at 64.
+        let c = hashed_request("c", &[1, 2, 3, 4, 7, 8], 96);
+        assert_eq!(m.peek_prefix_cache(&c).total_cached_tokens, 64);
+        // A positive interval also keeps its multiples: 32 and 64.
+        let mut m = state_manager(100, 2, Some(32));
+        m.begin_step();
+        let mut a2 = hashed_request("a2", &[1, 2, 3, 4, 5], 80);
+        run_chunk(&mut m, &mut a2, 0, 80);
+        m.begin_step();
+        assert_eq!(m.boundary_states_resident(), (2, 4));
+        assert_eq!(m.peek_prefix_cache(&b).total_cached_tokens, 32);
+        // A decode past the prompt checkpoints its output boundaries too,
+        // under a key no lookup can produce: room taken, never a hit.
+        let mut m = state_manager(100, 2, None);
+        m.begin_step();
+        let mut d = hashed_request("d", &[1], 16);
+        run_chunk(&mut m, &mut d, 0, 16);
+        run_chunk(&mut m, &mut d, 16, 16);
+        assert_eq!(m.boundary_states_resident(), (2, 4));
+    }
+
+    #[test]
+    fn checkpoints_and_content_recycle_in_one_free_order() {
+        // 10 blocks, 3-block checkpoints.
+        let mut m = state_manager(10, 3, None);
+        m.begin_step();
+        let mut a = hashed_request("a", &[1, 2], 32);
+        run_chunk(&mut m, &mut a, 0, 32);
+        // States at 16 then 32 were freed (published) before a's content.
+        m.free_request(&mut a);
+        assert_eq!(m.num_free_blocks(), 10);
+        m.begin_step();
+        let probe = hashed_request("p", &[1, 2, 3], 48);
+        assert_eq!(m.peek_prefix_cache(&probe).total_cached_tokens, 32);
+        // Five fresh blocks: two never used, then the oldest entry, the
+        // checkpoint at 16 (all three of its blocks; one goes back unused).
+        let mut x = hashed_request("x", &[7, 8, 9, 10, 11], 80);
+        m.allocate_blocks(&mut x, 80).unwrap();
+        assert_eq!(m.boundary_states_resident(), (1, 3));
+        assert!(m.hbm_contains(1) && m.hbm_contains(2));
+        assert_eq!(m.peek_prefix_cache(&probe).total_cached_tokens, 32);
+        assert_eq!(m.num_free_blocks(), 5);
+        // The next entry is the checkpoint at 32: the content stays, but
+        // without a state at any of its boundaries it no longer resumes.
+        let mut y = hashed_request("y", &[20], 16);
+        m.allocate_blocks(&mut y, 16).unwrap();
+        assert_eq!(m.boundary_states_resident(), (0, 0));
+        assert!(m.hbm_contains(1) && m.hbm_contains(2));
+        assert_eq!(m.peek_prefix_cache(&probe).total_cached_tokens, 0);
+        assert_eq!(m.num_free_blocks(), 4);
+    }
+
+    #[test]
+    fn a_restored_checkpoint_becomes_most_recently_used() {
+        let mut m = state_manager(20, 4, None);
+        m.begin_step();
+        let mut a = hashed_request("a", &[1], 16);
+        run_chunk(&mut m, &mut a, 0, 16);
+        let mut b = hashed_request("b", &[2], 16);
+        run_chunk(&mut m, &mut b, 0, 16);
+        m.begin_step();
+        // c resumes from a's checkpoint (16 = its prompt's first block,
+        // short of the final token of a 17-token prompt).
+        let mut c = hashed_request("c", &[1, 5], 17);
+        assert_eq!(m.peek_prefix_cache(&c).total_cached_tokens, 16);
+        run_chunk(&mut m, &mut c, 16, 1);
+        assert_eq!(m.boundary_state_stats().restored, 1);
+        // 20 blocks: a, b, c hold 3; checkpoints 8; unused 9. Ten fresh
+        // blocks take the unused nine and then b's checkpoint, now the
+        // least recently used.
+        let mut x = hashed_request("x", &[30, 31, 32, 33, 34, 35, 36, 37, 38, 39], 160);
+        m.allocate_blocks(&mut x, 160).unwrap();
+        m.begin_step();
+        let probe_a = hashed_request("pa", &[1, 9], 32);
+        let probe_b = hashed_request("pb", &[2, 9], 32);
+        assert_eq!(m.peek_prefix_cache(&probe_a).total_cached_tokens, 16);
+        assert_eq!(m.peek_prefix_cache(&probe_b).total_cached_tokens, 0);
+    }
+
+    #[test]
+    fn a_full_pool_skips_the_checkpoint() {
+        // 4 blocks, 3-block checkpoints: a holds 2, 2 free.
+        let mut m = state_manager(4, 3, None);
+        m.begin_step();
+        let mut a = hashed_request("a", &[1, 2], 32);
+        run_chunk(&mut m, &mut a, 0, 32);
+        assert_eq!(m.boundary_states_resident(), (0, 0));
+        assert_eq!(m.boundary_state_stats().skipped_full, 2);
+        assert_eq!(m.num_free_blocks(), 2);
+    }
+
+    #[test]
+    fn only_a_model_that_declares_boundary_state_keeps_checkpoints() {
+        let dense = crate::config::Config::test_default().model;
+        let m = KVCacheManager::for_model(1 << 30, 16, &dense, true);
+        assert!(!m.has_boundary_state());
+        // A DeepSeek-V4-like layout: 64-token windows on a compressed
+        // history, plus fixed state on a `linear` class that declares it.
+        let spec = |boundary: &str| -> ModelSpec {
+            toml::from_str(&format!(
+                r#"
+                name = "w"
+                hidden_dim = 1024
+                max_seq_len = 65536
+                [[weights]]
+                precision = "fp8"
+                active_params = 1000
+                resident_params = 1000
+                [[layers]]
+                kind = "mla"
+                count = 2
+                latent_dim = 448
+                rope_dim = 64
+                kv_precision = "fp8"
+                window = 64
+                history = {{ compress_ratio = 4 }}
+                [[layers]]
+                kind = "linear"
+                count = 1
+                state_bytes = 100000
+                {boundary}
+                "#
+            ))
+            .unwrap()
+        };
+        let plain = spec("");
+        assert!(plain.boundary_state().is_none());
+        assert!(!KVCacheManager::for_model(1 << 30, 64, &plain, true).has_boundary_state());
+        let model = spec("boundary_state = {}");
+        assert_eq!(
+            model.boundary_state(),
+            Some(crate::config::BoundaryState::default())
+        );
+        let m = KVCacheManager::for_model(1 << 30, 64, &model, true);
+        // Block: 2 x 16 entries x 512 B = 16,384 B. Checkpoint: 100,000 B
+        // state + 2 x 64 x 512 B windows = 165,536 B -> 11 blocks, the
+        // request's own auxiliary blocks at full windows.
+        assert_eq!(m.boundary_state.map(|b| b.rows), Some(11));
+        assert_eq!(m.aux_blocks_for_tokens(1000), 11);
+        let model = spec("boundary_state = { retention_interval = 0, rows = 5 }");
+        let m = KVCacheManager::for_model(1 << 30, 64, &model, true);
+        assert_eq!(
+            m.boundary_state,
+            Some(BoundaryStateCache {
+                rows: 5,
+                retention_interval: Some(0)
+            })
+        );
     }
 }

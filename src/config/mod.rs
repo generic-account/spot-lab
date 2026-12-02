@@ -19,7 +19,8 @@ pub use memory::{
     StoreTemplate, WritePolicy,
 };
 pub use model::{
-    expected_distinct_experts, History, Indexer, LayerClass, ModelSpec, Routing, WeightStream,
+    expected_distinct_experts, BoundaryState, History, Indexer, LayerClass, ModelSpec, Routing,
+    WeightStream,
 };
 pub use parallel::ParallelConfig;
 pub use router::RouterConfig;

@@ -191,7 +191,45 @@ pub enum LayerClass {
         /// State bytes per layer per sequence (recurrent + conv state at
         /// its stored precision).
         state_bytes: u64,
+        /// SPOTLAB: patch 13. The serving engine checkpoints the request's
+        /// whole per-sequence state (this class and the sliding windows) at
+        /// cached prefix boundaries, so a later request can resume there
+        /// (see [`BoundaryState`]). Absent = state is per request only.
+        #[serde(default)]
+        boundary_state: Option<BoundaryState>,
     },
+}
+
+/// SPOTLAB: patch 13. Per-boundary evictable state checkpoints in the prefix
+/// cache, as vLLM v0.32.0's hybrid allocator keeps them for a model with
+/// sliding-window and compressor-state groups (DeepSeek-V4): every retained
+/// block boundary a request computes past leaves a copy of its state rows
+/// (the SWA tails and compressor states that `SlidingWindowManager.
+/// reachable_block_mask` keeps cached) as evictable blocks in the same LRU as
+/// the content blocks, and a prefix hit needs the state at its boundary: the
+/// hit is truncated to the deepest boundary whose state is still cached.
+/// Modelled as AISim's `state_cache.sliding_window` does
+/// (`state_cache_manager.rs`: `sliding_window_boundaries`, `publish_window`).
+///
+/// In a model TOML, on the `linear` class that carries the state:
+/// `boundary_state = {}` (every block boundary, vLLM's default) or
+/// `boundary_state = { retention_interval = 0 }`.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BoundaryState {
+    /// vLLM's `prefix_cache_retention_interval`
+    /// (`VLLM_PREFIX_CACHE_RETENTION_INTERVAL`), in tokens: absent keeps a
+    /// checkpoint at every block boundary; `0` only at the prompt's replay
+    /// boundary (`(prompt - 1)` rounded down to a block); a positive multiple
+    /// of the block size also at every multiple of it.
+    #[serde(default)]
+    pub retention_interval: Option<u32>,
+    /// KV blocks one checkpoint occupies. Absent = the blocks a request's
+    /// state takes once its windows are full (fixed state plus windows,
+    /// rounded up to whole blocks), as in vLLM where each checkpoint is one
+    /// pool row per state-group block.
+    #[serde(default)]
+    pub rows: Option<u32>,
 }
 
 /// Expected number of distinct experts touched when `draws` independent
@@ -688,6 +726,15 @@ impl ModelSpec {
         }
     }
 
+    /// SPOTLAB: patch 13. The model's per-boundary state checkpoints, if a
+    /// `linear` class declares them (the first one that does).
+    pub fn boundary_state(&self) -> Option<BoundaryState> {
+        self.layers.iter().find_map(|l| match l {
+            LayerClass::Linear { boundary_state, .. } => *boundary_state,
+            _ => None,
+        })
+    }
+
     /// Fixed per-sequence state bytes (linear / SSM layers), independent of
     /// context length: reserved for the sequence's lifetime and read once
     /// per sequence per step.
@@ -1145,6 +1192,7 @@ mod tests {
             LayerClass::Linear {
                 count: 30,
                 state_bytes: 1_000_000,
+                boundary_state: None,
             },
         ];
         assert_eq!(m.per_sequence_state_bytes(), 30_000_000);
@@ -1203,6 +1251,7 @@ mod tests {
         m.layers = vec![LayerClass::Linear {
             count: 0,
             state_bytes: 1,
+            boundary_state: None,
         }];
         assert!(m.validate().is_err());
         let mut m = ok.clone();
