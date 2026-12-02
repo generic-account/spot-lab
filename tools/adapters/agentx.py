@@ -588,6 +588,10 @@ class Config:
     g_idle_s: float = 1800.0
     model_policy: str = "serve_all_as_experiment_model"
     experiment_model: Optional[str] = None
+    # Emit ``ext_leaf_block`` (the request's output = the next same-thread prompt's blocks after
+    # its input). The trace records no output content, so this is an assumption, not trace
+    # identity; AISim's weka lowering never makes it. Off by default (sensitivity knob).
+    ext_leaf: bool = False
 
 
 def _r9(x: float) -> float:
@@ -784,7 +788,7 @@ def build_session(trace: dict, cfg: Config, stats: Optional[Stats] = None,
 
     lines = []
     for k, part in out_parts:
-        lines.append(_emit_part(lw, sid0, k, part, W, st, id_map))
+        lines.append(_emit_part(lw, sid0, k, part, W, st, id_map, ext_leaf=cfg.ext_leaf))
     return lines
 
 
@@ -818,7 +822,7 @@ def _toposort(part: List[Req], deps_in: Dict[str, List[str]]) -> Tuple[List[Req]
 
 
 def _emit_part(lw: Lowered, sid0: str, k: int, part: List[Req], W, st: Stats,
-               id_map: Optional[dict] = None) -> dict:
+               id_map: Optional[dict] = None, ext_leaf: bool = False) -> dict:
     in_part = {r.sid for r in part}
     # Effective edges within the part.
     deps_in: Dict[str, List[str]] = {}
@@ -876,11 +880,12 @@ def _emit_part(lw: Lowered, sid0: str, k: int, part: List[Req], W, st: Stats,
     for r in order:
         n = len(r.hashes)
         ext = None
-        nr = nxt.get(r.sid)
+        nr = nxt.get(r.sid) if ext_leaf else None
         if nr is not None and len(nr.hashes) >= n and nr.hashes[n - 1] == r.hashes[-1]:
             d = min(n + r.out // BLOCK_SIZE, len(nr.hashes))
             if d > n:
                 ext = int(node_of[nr.hashes[d - 1]])
+                st.c["ext_leaf_blocks"] += 1
         preds = {}
         anchor = None
         for e in eff[r.sid]:
@@ -957,7 +962,7 @@ def default_name(cfg: Config) -> str:
     ig = {"split_idle": f"split{int(cfg.g_idle_s)}", "cap_idle": f"cap{int(cfg.g_idle_s)}",
           "none": "noidle"}[cfg.idle_gap]
     mp = {"serve_all_as_experiment_model": "allmodels", "drop_other_models": "onlymodel"}[cfg.model_policy]
-    return f"agentx_mc{cfg.max_context}_{cp}_{ig}_{mp}"
+    return f"agentx_mc{cfg.max_context}_{cp}_{ig}_{mp}" + ("_extout" if cfg.ext_leaf else "")
 
 
 def run(cfg: Config, input_path: str, out_dir: Optional[str], name: Optional[str] = None,
@@ -997,6 +1002,8 @@ def run(cfg: Config, input_path: str, out_dir: Optional[str], name: Optional[str
         "model_policy": cfg.model_policy,
         "gap_definition": "t_next - (t + api_time)",
         "dependency_inference": "aisim-agentx-v1",
+        "block_identity": "trace_session_local_hash_ids",
+        "ext_leaf_block": "next_thread_prompt_after_input" if cfg.ext_leaf else None,
         "time_base": "trace",
         "counts": {"units_in": c["units_in"], "units_out": c["units_out"],
                    "requests_in": req_in, "requests_out": req_out},
@@ -1041,11 +1048,13 @@ def main(argv=None):
                     choices=["serve_all_as_experiment_model", "drop_other_models"])
     ap.add_argument("--experiment-model", default=None,
                     help="source model kept by drop_other_models (e.g. claude-opus-4-8)")
+    ap.add_argument("--ext-leaf", action="store_true",
+                    help="emit ext_leaf_block (output reused by the next turn; not in the trace)")
     ap.add_argument("--sessions", default=None, help="comma-separated source session ids")
     ap.add_argument("--limit", type=int, default=None)
     a = ap.parse_args(argv)
     cfg = Config(a.max_context, a.context_policy, a.idle_gap, a.g_idle_s, a.model_policy,
-                 a.experiment_model)
+                 a.experiment_model, ext_leaf=a.ext_leaf)
     only = set(a.sessions.split(",")) if a.sessions else None
     meta = run(cfg, a.input, a.out_dir, a.name, only=only, limit=a.limit)
     view = {k: meta[k] for k in ("counts", "removed", "duration_s", "run_time_s")}

@@ -22,6 +22,7 @@ AISIM_TIMES = os.path.join(HERE, "fixtures", "agentx_3sessions.aisim_times.json"
 RAW = agentx.DEFAULT_INPUT
 
 NOPOLICY = Config(max_context=10**9, context_policy="none", idle_gap="none")
+NOPOLICY_EXT = Config(max_context=10**9, context_policy="none", idle_gap="none", ext_leaf=True)
 
 
 def load_fixture():
@@ -188,11 +189,11 @@ def test_warp_compresses_idle_intervals():
 # ------------------------------------------------------------------ trie
 
 
-def _trie_roundtrip(traces):
+def _trie_roundtrip(traces, cfg=NOPOLICY_EXT):
     n_req = 0
     for trace in traces:
         id_map = {}
-        lines = build_session(trace, NOPOLICY, id_map=id_map)
+        lines = build_session(trace, cfg, id_map=id_map)
         lw = agentx.lower_agentx(trace)
         for line in lines:
             assert len(line["block_ids"]) == len(line["block_parents"])
@@ -215,6 +216,28 @@ def _trie_roundtrip(traces):
 
 def test_trie_roundtrip_fixture():
     assert _trie_roundtrip(load_fixture()) == 78
+    assert _trie_roundtrip(load_fixture(), NOPOLICY) == 78
+
+
+def test_ext_leaf_is_opt_in():
+    """Default lowering is the trace's block identity only: no request claims that its output
+    equals the next prompt (the trace has no output content; AISim never shares it either).
+    ``ext_leaf=True`` restores the extension, and only changes ``ext_leaf_block``."""
+    n_ext = 0
+    for trace in load_fixture():
+        plain = build_session(trace, NOPOLICY)
+        ext = build_session(trace, NOPOLICY_EXT)
+        assert len(plain) == len(ext)
+        for a, b in zip(plain, ext):
+            assert all(r["ext_leaf_block"] is None for r in a["requests"])
+            assert a["block_parents"] == b["block_parents"] and a["block_ids"] == b["block_ids"]
+            for ra, rb in zip(a["requests"], b["requests"]):
+                n_ext += rb["ext_leaf_block"] is not None
+                rb = dict(rb, ext_leaf_block=None)
+                assert ra == rb
+    assert n_ext > 0
+    assert agentx.default_name(NOPOLICY_EXT).endswith("_extout")
+    assert not agentx.default_name(NOPOLICY).endswith("_extout")
 
 
 @pytest.mark.skipif(not os.path.exists(RAW), reason="raw AgentX trace not present")
