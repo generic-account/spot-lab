@@ -812,7 +812,7 @@ HANDOFF_FLOW_CAPS = ("none", "protocol")
 def _flow_sharing(n: dict) -> None:
     """Validate (and normalize) `sharing`, `class_weights`, `class_priority`, `handoff_flow_cap`
     in one cell's [network]; absent keys keep the driver defaults (max_min, weights 1,
-    priorities handoff 0 < rec 1 < wl 2 < offload 3, handoff_flow_cap "none")."""
+    priorities handoff 0 < rec 1 < wl 2 < offload 3, handoff_flow_cap "protocol", the driver default)."""
     if "sharing" in n and n["sharing"] not in SHARING_MODES:
         raise PlanError(f"[network].sharing = {n['sharing']!r}: one of {list(SHARING_MODES)}")
     if "handoff_flow_cap" in n and n["handoff_flow_cap"] not in HANDOFF_FLOW_CAPS:

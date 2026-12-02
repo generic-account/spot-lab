@@ -74,7 +74,8 @@
 //! sharing = "max_min"              # | "weighted" | "strict_priority" | "edf_within_class"
 //! class_weights = { handoff = 1, rec = 1, wl = 1, offload = 1 }      # the defaults (weighted)
 //! class_priority = { handoff = 0, rec = 1, wl = 2, offload = 3 }     # the defaults (lower first)
-//! handoff_flow_cap = "none"        # | "protocol": hand-off + rec flows capped per flow
+//! handoff_flow_cap = "protocol"    # | "none": hand-off + rec flows capped per flow (realistic default;
+//!                                  #   "none" only for the IL bit-identity regression / ablations)
 //! handoff_protocol = "auto"        # P/D: "auto" | "ip" | "rdma" | "off" (see below)
 //!
 //! [environment]
@@ -740,7 +741,7 @@ fn d_sharing() -> String {
 }
 
 fn d_handoff_flow_cap() -> String {
-    "none".into()
+    "protocol".into()
 }
 
 impl Network {
@@ -1348,7 +1349,7 @@ mod tests {
     fn network_flow_sharing() {
         let n: Network = toml::from_str("").unwrap();
         assert_eq!(n.sharing_policy().unwrap(), SharingPolicy::default());
-        assert!(!n.protocol_flow_cap().unwrap());
+        assert!(n.protocol_flow_cap().unwrap()); // default is "protocol" (realistic per-flow cap)
         let n: Network = toml::from_str(
             "sharing = \"weighted\"\nclass_weights = { rec = 3, wl = 0.5 }\n\
              class_priority = { rec = 0, handoff = 1 }\nhandoff_flow_cap = \"protocol\"",
