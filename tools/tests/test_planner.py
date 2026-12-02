@@ -746,6 +746,36 @@ def test_examples_use_lifecycle_defaults(tmp_path):
     assert cfg["network"]["weight_source"] == {"per_client_gbps": 48.0, "aggregate_gbps": "inf"}
 
 
+# ----------------------------------------------------------------- IL patch 8: migrate_all axes
+def test_migrate_all_params_are_candidate_axes(tmp_path):
+    spec = _spec_with(tmp_path, 'policy = ["drain"]',
+                      'policy = ["drain", "migrate_all"]\n'
+                      'max_concurrent_migrations_per_source = [1, "inf"]\n'
+                      'migration_mode = ["stop_and_copy", "two_phase"]\np_finish = [0.5]')
+    sp = P.load_spec(spec)
+    cands = [c for c in P.enumerate_candidates(sp, P.build_context(sp, _opts(tmp_path))) if c.feasible]
+    mig = [c for c in cands if c.table["policy"] == "migrate_all"]
+    drain = [c for c in cands if c.table["policy"] == "drain"]
+    assert drain and len(mig) == 4 * len(drain) and all("policy_params" not in c.table for c in drain)
+    assert {(c.table["policy_params"]["max_concurrent_migrations_per_source"],
+             c.table["policy_params"]["migration_mode"]) for c in mig} == \
+        {(1, "stop_and_copy"), (1, "two_phase"), ("inf", "stop_and_copy"), ("inf", "two_phase")}
+    assert len({c.key for c in mig}) == len(mig)
+    kept, _ = P.apply_reduction(cands, sp, [{"fix": "migration_mode", "value": "two_phase"}])
+    assert {c.table.get("policy_params", {}).get("migration_mode") for c in kept} == {"two_phase", None}
+    P.plan(spec, _opts(tmp_path / "plan"))
+    cfgs = [cfg for _, cfg in _plan_cfgs(tmp_path / "plan")]
+    pol = [cfg["policy"] for cfg in cfgs if cfg["candidate"]["policy"] == "migrate_all"]
+    assert pol and all(p["name"] == "migrate_all" and p["p_finish"] == 0.5 for p in pol)
+    assert all("policy_params" not in cfg["candidate"] for cfg in cfgs)
+    assert all("policy" not in cfg for cfg in cfgs if cfg["candidate"]["policy"] == "drain")
+    bad = _spec_with(tmp_path, 'policy = ["drain"]', 'policy = ["migrate_all"]\nmigration_mode = ["live"]',
+                     name="bad.toml")
+    sb = P.load_spec(bad)
+    with pytest.raises(P.PlanError, match="migration_mode"):
+        P.enumerate_candidates(sb, P.build_context(sb, _opts(tmp_path)))
+
+
 # ----------------------------------------------------------------- splice copies = "auto"
 def test_splice_copies_auto(tmp_path):
     assert P.splice_copies(120.0, 600.0, 3600.0) == 35

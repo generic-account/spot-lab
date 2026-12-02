@@ -43,6 +43,9 @@ pub enum Owner {
     /// SPOTLAB: patch 4. A flow the engine's driver submitted (a weight
     /// load `wl:…`, a recovery transfer `rec:…`); its id is the driver's.
     External,
+    /// SPOTLAB: patch 8. An engine-owned decode migration's KV copy
+    /// (`rec:mig:…`), class `rec`.
+    Migration,
 }
 
 #[derive(Debug, Clone)]
@@ -135,6 +138,8 @@ pub struct Flows {
     pub bytes_submitted_write: f64,
     /// SPOTLAB: patch 4. Bytes of driver-submitted flows.
     pub bytes_submitted_external: f64,
+    /// SPOTLAB: patch 8. Bytes of decode-migration flows.
+    pub bytes_submitted_migration: f64,
     /// Time of the last `advance`; new edges start their accounting here.
     now: f64,
     /// SPOTLAB: patch 7. How edges are shared among classes.
@@ -245,9 +250,8 @@ impl Flows {
                 self.submitted_counts.2 += 1;
             }
             Owner::External => self.bytes_submitted_external += bytes as f64,
-            // SPOTLAB: patch 7. Extension point (patch 8): an
-            // `Owner::Migration` arm (its own byte counter) goes here; its
-            // class is `FlowClass::Rec` (see `FlowClass::of`).
+            // SPOTLAB: patch 8
+            Owner::Migration => self.bytes_submitted_migration += bytes as f64,
         }
         // SPOTLAB: patch 7. Class, and the time alone on the path.
         let class = FlowClass::of(owner, &id);
@@ -877,6 +881,8 @@ impl FlowClass {
             Owner::Worker(_) | Owner::Write => FlowClass::Offload,
             Owner::External if id.starts_with("rec:") => FlowClass::Rec,
             Owner::External => FlowClass::Wl,
+            // SPOTLAB: patch 8. Engine-owned decode migrations.
+            Owner::Migration => FlowClass::Rec,
         }
     }
 

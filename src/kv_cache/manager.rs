@@ -534,6 +534,29 @@ impl KVCacheManager {
             as usize
     }
 
+    /// SPOTLAB: patch 8. Bytes that move when an `n`-token sequence's KV
+    /// is copied to another worker (a decode migration, or a P/D hand-off
+    /// before its resident-prefix skip): its content blocks, whole (block
+    /// padding included), plus its sliding windows and fixed per-sequence
+    /// state. Patch-13 boundary checkpoints are not part of it. For an
+    /// all-window model the content curve holds the whole footprint and
+    /// the windows are zero.
+    pub fn sequence_transfer_bytes(&self, n: u32) -> u64 {
+        self.content_blocks_for_tokens(n) as u64 * self.bytes_per_block
+            + (self.window_bytes_at)(n)
+            + self.per_seq_state_bytes
+    }
+
+    /// SPOTLAB: patch 8. Sliding-window bytes of an `n`-token sequence.
+    pub fn window_bytes_at(&self, n: u32) -> u64 {
+        (self.window_bytes_at)(n)
+    }
+
+    /// SPOTLAB: patch 8. Fixed per-sequence state bytes.
+    pub fn per_seq_state_bytes(&self) -> u64 {
+        self.per_seq_state_bytes
+    }
+
     /// Block size in tokens.
     pub fn block_size(&self) -> u32 {
         self.block_size
@@ -2273,6 +2296,25 @@ mod landing_tests {
         let mut c = hashed_request("c", &[1, 2, 3, 4, 5], 80);
         run_chunk(&mut m, &mut c, 64, 16);
         assert_eq!(m.boundary_states_resident(), (5, 15));
+    }
+
+    /// SPOTLAB: patch 8. A migrated request lands as delivery does it
+    /// (`allocate_blocks(req, 1)` at its context, publishing its hashes):
+    /// no boundary checkpoint moves with it, so a later hit on that content
+    /// on the destination is cut back to the deepest checkpointed boundary
+    /// (none here) and recomputes.
+    #[test]
+    fn migrated_content_without_checkpoints_is_cut_back() {
+        let mut m = state_manager(100, 2, None);
+        m.begin_step();
+        let mut a = hashed_request("a", &[1, 2, 3, 4], 64);
+        a.num_computed_tokens = 64;
+        m.allocate_blocks(&mut a, 1).unwrap();
+        m.begin_step();
+        let b = hashed_request("b", &[1, 2, 3, 4, 5], 80);
+        let lk = m.peek_prefix_cache(&b);
+        assert_eq!(m.boundary_states_resident(), (0, 0));
+        assert_eq!(lk.total_cached_tokens, 0, "no checkpoint at any boundary");
     }
 
     #[test]

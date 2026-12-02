@@ -10,8 +10,8 @@ use std::collections::{BinaryHeap, HashMap};
 use super::spec::{DepthSample, DraftPlan, PlanCosts, SpecPlanner};
 use crate::compute::ComputeEngine;
 use crate::config::{
-    AcceptanceModel, ClusterSpec, DisaggTopology, GammaPolicy, ModelSpec, RouterConfig,
-    SchedulerConfig, SourcePolicy, SpeculativeConfig,
+    AcceptanceModel, ClusterSpec, DisaggTopology, GammaPolicy, HandoffBytes, ModelSpec,
+    RouterConfig, SchedulerConfig, SourcePolicy, SpeculativeConfig,
 };
 use crate::kv_cache::{
     ClassStats, EdgeId, Endpoint, FlowClass, FlowStat, KVCacheManager, KvEvent, MemoryGraph, Owner,
@@ -24,6 +24,16 @@ use crate::scheduler::scheduler::Held;
 use crate::scheduler::{RecomputeFn, Scheduler, StepPlan};
 
 pub type PoolId = usize;
+
+// SPOTLAB: patch 8
+mod migration;
+pub use migration::{
+    MigrationAbortReason, MigrationConfig, MigrationEvent, MigrationEventKind, MigrationMode,
+    HeldRequest, MigrationRefused,
+};
+
+/// SPOTLAB: patch 8. What [`Engine::evict_request`] did.
+pub type EvictOutcome = CancelOutcome;
 
 /// Per-request timing breakdown produced when a request completes.
 #[derive(Debug, Clone)]
@@ -442,7 +452,8 @@ impl WorkerPool {
                     worker: w.id(),
                     replica,
                     rank: w.rank as u32,
-                    running: sched.num_running(),
+                    // SPOTLAB: patch 8. Inbound migration shells count.
+                    running: sched.num_running() + sched.num_inbound(),
                     waiting: sched.num_waiting(),
                     queued_prefill_tokens: sched.queued_prefill_tokens(),
                     kv_util: mgr.utilization(),
@@ -767,6 +778,9 @@ enum EventKind {
         pool: PoolId,
         worker: WorkerId,
     },
+    /// SPOTLAB: patch 8. A change the caller made between steps (an
+    /// eviction) to report in a step at the current time.
+    Report,
 }
 
 #[derive(Debug)]
@@ -852,6 +866,9 @@ pub enum StepKind {
     WorkerJoined,
     /// A replica left its pool: drained, or killed.
     WorkerRemoved,
+    /// SPOTLAB: patch 8. A report of a change made between steps (an
+    /// eviction's failure).
+    Report,
 }
 
 /// Where a replica (and so each of its ranks) is in its life in a pool.
@@ -890,6 +907,8 @@ pub enum FailureReason {
     WorkerKilled,
     /// The pool it had to enter had no worker taking new work.
     NoWorker,
+    /// SPOTLAB: patch 8. [`Engine::evict_request`] took it out.
+    Evicted,
 }
 
 /// A request the engine handed back unfinished.
@@ -965,6 +984,9 @@ pub struct StepOutcome {
     /// SPOTLAB: patch 4. Driver flows ([`Engine::submit_flow`]) that
     /// completed since the previous step, by id, sorted.
     pub flow_completions: Vec<String>,
+    /// SPOTLAB: patch 8. Decode migrations' freezes, deliveries and aborts
+    /// since the previous step, in the order they happened.
+    pub migrations: Vec<MigrationEvent>,
     /// SPOTLAB: patch 15. P/D hand-off flows that ended since the previous
     /// step, in end order.
     pub handoffs: Vec<HandoffFlow>,
@@ -982,6 +1004,7 @@ impl StepOutcome {
             committed: Vec::new(),
             cancelled: Vec::new(),
             flow_completions: Vec::new(),
+            migrations: Vec::new(),
             handoffs: Vec::new(),
         }
     }
@@ -1008,6 +1031,8 @@ pub enum CancelLocation {
     QueuedHandoff,
     /// Its KV is on the link from the P pool to the D pool.
     Handoff,
+    /// SPOTLAB: patch 8. Frozen in a decode migration (in no queue).
+    Migrating,
 }
 
 /// SPOTLAB: patch 10. What [`Engine::cancel_request`] did.
@@ -1134,6 +1159,8 @@ pub struct Engine {
     handoff_carry: HashMap<String, u32>,
     /// SPOTLAB: patch 4. Driver flows completed since the last step.
     flow_completions: Vec<String>,
+    /// SPOTLAB: patch 8. Decode migrations.
+    mig: migration::MigrationState,
 }
 
 /// Per-iteration working buffers (see [`Engine::run_iteration`]); empty
@@ -1206,6 +1233,7 @@ impl Engine {
             cancelled: Vec::new(),
             handoff_carry: HashMap::new(),
             flow_completions: Vec::new(),
+            mig: migration::MigrationState::default(),
         }
     }
 
@@ -1609,6 +1637,11 @@ impl Engine {
         if self.cancelling.contains_key(id) {
             return Err(format!("request {id} is already being cancelled"));
         }
+        // SPOTLAB: patch 8. A migrating request: checked before `locate`
+        // (a frozen request is in no queue).
+        if let Some(done) = self.cancel_migrating(id) {
+            return Ok(done);
+        }
         let now = self.current_time;
         // A pending arrival.
         let before = self.events.len();
@@ -1690,7 +1723,7 @@ impl Engine {
             .scheduler
             .cancel_request(id, now)
             .ok_or_else(|| format!("request {id} could not be removed"))?;
-        self.forget_cancelled(pool, slot, &req, true);
+        self.forget_removed(pool, slot, &req, true, true);
         self.check_draining();
         Ok(CancelOutcome::Removed(location))
     }
@@ -1714,21 +1747,36 @@ impl Engine {
         due.sort();
         for (id, slot) in due {
             let w = self.topology.pools[pool].worker_mut(slot);
+            let rank = w.id();
             let Some(req) = w.scheduler.cancel_request(&id, now) else {
                 continue;
             };
+            // SPOTLAB: patch 8. An eviction fails the request instead.
+            if self.mig.evicting.contains_key(&id) {
+                self.forget_removed(pool, slot, &req, false, false);
+                self.fail(req, pool, Some(rank), FailureReason::Evicted);
+                continue;
+            }
             self.cancelling.remove(&id);
             // The group is about to schedule: no wake.
-            self.forget_cancelled(pool, slot, &req, false);
+            self.forget_removed(pool, slot, &req, false, true);
         }
         self.check_draining();
     }
 
     /// SPOTLAB: patch 10. `req`, just taken off `(pool, slot)`, is
-    /// cancelled: the router forgets it, nothing more is reported for it,
-    /// and with `wake` the worker is woken in case the KV it freed lets
-    /// others in.
-    fn forget_cancelled(&mut self, pool: PoolId, slot: usize, req: &Request, wake: bool) {
+    /// cancelled (or, patch 8, evicted): the router forgets it, nothing
+    /// more is committed for it, and with `wake` the worker is woken in
+    /// case the KV it freed lets others in. With `cancelled` it is listed
+    /// as cancelled.
+    fn forget_removed(
+        &mut self,
+        pool: PoolId,
+        slot: usize,
+        req: &Request,
+        wake: bool,
+        cancelled: bool,
+    ) {
         let now = self.current_time;
         let id = &req.request_id;
         let p = &mut self.topology.pools[pool];
@@ -1745,7 +1793,9 @@ impl Engine {
         if wake && (sched.num_waiting() > 0 || sched.num_running() > 0) {
             self.maybe_wake_worker(pool, slot, now);
         }
-        self.cancelled.push(id.clone());
+        if cancelled {
+            self.cancelled.push(id.clone());
+        }
     }
 
     /// SPOTLAB: patch 4. Start the driver flow `id` (namespaced: `wl:…`
@@ -2071,6 +2121,8 @@ impl Engine {
             .iter()
             .map(|&m| self.topology.pools[pool].worker(m).id())
             .collect();
+        // SPOTLAB: patch 8. Migrations touching its ranks first.
+        self.migrations_on_kill(pool, &ranks);
         for (&m, &rank) in members.iter().zip(&ranks) {
             // First tokens of an iteration that ended by now were produced.
             self.report_first_tokens(pool, m);
@@ -2082,12 +2134,19 @@ impl Engine {
                 // refused) before the kill, its completion merely not yet
                 // collected: it completes. The rest fail.
                 let finished = req.is_finished() && req.last_pass.is_none_or(|(end, _)| end <= now);
-                // SPOTLAB: patch 10. One being cancelled is gone either way.
-                if self.cancelling.remove(&req.request_id).is_some() {
+                // SPOTLAB: patch 10. One being cancelled is gone either way
+                // (patch 8: one being evicted fails, as evicted).
+                if !self.mig.evicting.contains_key(&req.request_id)
+                    && self.cancelling.remove(&req.request_id).is_some()
+                {
                     self.cancelled.push(req.request_id);
                     continue;
                 }
                 if req.rejected || finished {
+                    // SPOTLAB: patch 8.
+                    if self.mig.evicting.remove(&req.request_id).is_some() {
+                        self.cancelling.remove(&req.request_id);
+                    }
                     req.last_pass = None;
                     self.topology.pools[pool].router.on_request_complete(
                         &req.request_id,
@@ -2221,6 +2280,8 @@ impl Engine {
             let w = p.worker(m);
             let gid = w.global_id;
             w.scheduler.is_drained()
+                // SPOTLAB: patch 8. Its KV is still being copied out.
+                && !self.mig.frozen_from(w.id())
                 && !(decode && self.parked.values().any(|&(_, s)| s == m))
                 && !self.handoff_source.values().any(|&g| g == gid)
         })
@@ -2735,6 +2796,7 @@ impl Engine {
     pub fn is_idle(&self) -> bool {
         self.events.is_empty()
             && self.parked.is_empty()
+            && self.mig.is_empty()
             && self.aggregate_running() == 0
             && self.aggregate_waiting() == 0
     }
@@ -2824,6 +2886,7 @@ impl Engine {
                 worker_event: self.retire_drained_worker(pool, worker),
                 ..StepOutcome::new(now, StepKind::WorkerRemoved)
             },
+            EventKind::Report => StepOutcome::new(now, StepKind::Report),
             EventKind::WorkerKilled { pool, worker } => StepOutcome {
                 worker_event: Some(WorkerEvent::Removed {
                     pool,
@@ -2843,6 +2906,7 @@ impl Engine {
         outcome.committed = std::mem::take(&mut self.committed);
         outcome.cancelled = std::mem::take(&mut self.cancelled);
         outcome.flow_completions = std::mem::take(&mut self.flow_completions);
+        outcome.migrations = std::mem::take(&mut self.mig.events);
         outcome.handoffs = std::mem::take(&mut self.handoffs_ended);
         Ok(outcome)
     }
@@ -2893,8 +2957,29 @@ impl Engine {
                         self.flow_completions.extend(done);
                     }
                 }
+                // SPOTLAB: patch 8. Decode migrations' copies.
+                Owner::Migration => {
+                    let done = self
+                        .topology
+                        .memory
+                        .lock()
+                        .unwrap()
+                        .take_completed(Owner::Migration);
+                    if let Some(done) = done {
+                        self.migration_flows_done(done.into_iter().collect());
+                    }
+                }
             }
         }
+        // SPOTLAB: patch 8. A migration flow started or stopped since
+        // `next` was read: read it again.
+        let next = if std::mem::take(&mut self.mig.flows_changed) {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(now);
+            g.next_completion_delay()
+        } else {
+            next
+        };
         self.arm_flow_drain(next);
         Ok(())
     }
@@ -3003,7 +3088,14 @@ impl Engine {
         // SPOTLAB: patch 10. A request being cancelled is not handed back:
         // its cancellation completes.
         let carried = self.handoff_carry.remove(&req.request_id);
-        if self.cancelling.remove(&req.request_id).is_some() {
+        // SPOTLAB: patch 8. An eviction fails the request as evicted; the
+        // pass it was in when evicted never commits.
+        let mut reason = reason;
+        if let Some(at) = self.mig.evicting.remove(&req.request_id) {
+            self.cancelling.remove(&req.request_id);
+            req.lose_worker(at);
+            reason = FailureReason::Evicted;
+        } else if self.cancelling.remove(&req.request_id).is_some() {
             self.cancelled.push(req.request_id);
             return;
         }
@@ -3110,6 +3202,10 @@ impl Engine {
         if !self.cancelling.is_empty() {
             self.remove_cancelled(pool, &members);
         }
+        // SPOTLAB: patch 8. Then migration freezes, before the schedule.
+        if !self.mig.is_empty() {
+            self.migration_boundary(pool, &members);
+        }
 
         // Under an overlap scheduler the previous iteration's first tokens
         // wait for this iteration (below); the rest are out now.
@@ -3137,7 +3233,14 @@ impl Engine {
             self.report_first_tokens(pool, m);
         }
 
+        // SPOTLAB: patch 8. Preemptions while holding an inbound shell.
+        let shell_preemptions = (!self.mig.is_empty()
+            && self.mig.shells_on(pool, &members))
+        .then(|| self.group_preemptions(pool, &members));
         let outcome = self.run_iteration(pool, worker, role, now);
+        if let Some(before) = shell_preemptions {
+            self.mig.dst_preemptions += self.group_preemptions(pool, &members) - before;
+        }
         // An overlap scheduler emits the last iteration's first tokens once
         // it has launched this one, which a busy engine has done when this
         // one ends; an idle engine emits them now.
@@ -3250,6 +3353,14 @@ impl Engine {
         // SPOTLAB: patch 11. The previous pass ended now: its tokens commit.
         self.settle_passes(pool, worker, false);
         (outcome.iteration, timings)
+    }
+
+    /// SPOTLAB: patch 8. Preemptions so far on the group `members`.
+    fn group_preemptions(&self, pool: PoolId, members: &[usize]) -> u64 {
+        members
+            .iter()
+            .map(|&m| self.topology.pools[pool].worker(m).scheduler.num_preemptions())
+            .sum()
     }
 
     /// SPOTLAB: patch 11. Commit the tokens of the passes of the group led
@@ -4032,11 +4143,26 @@ impl Engine {
                 },
             );
         }
-        let full_bytes = self
-            .topology
-            .model
-            .kv_storage_bytes(req.num_computed_tokens);
-        let kv_bytes = full_bytes.saturating_sub(self.topology.model.kv_storage_bytes(resident));
+        // SPOTLAB: patch 8. Sized per the prefill worker's `handoff_bytes`.
+        let src_sched = &self.topology.pools[sp].worker(si).scheduler;
+        let (full_bytes, kv_bytes) = match src_sched.config().handoff_bytes {
+            HandoffBytes::Sequence => {
+                let mgr = src_sched.kv_cache_manager();
+                let full = mgr.sequence_transfer_bytes(req.num_computed_tokens);
+                let skip = mgr.content_blocks_for_tokens(resident) as u64 * mgr.bytes_per_block();
+                (full, full.saturating_sub(skip))
+            }
+            HandoffBytes::Legacy => {
+                let full = self
+                    .topology
+                    .model
+                    .kv_storage_bytes(req.num_computed_tokens);
+                (
+                    full,
+                    full.saturating_sub(self.topology.model.kv_storage_bytes(resident)),
+                )
+            }
+        };
         self.handoff_stats.transfers += 1;
         self.handoff_stats.bytes += kv_bytes;
         self.handoff_stats.bytes_skipped += full_bytes - kv_bytes;
@@ -4644,3 +4770,8 @@ mod tests {
 #[cfg(test)]
 #[path = "spotlab_tests.rs"]
 mod spotlab_tests;
+
+// SPOTLAB: patch 8 tests (decode migration, eviction, hand-off bytes).
+#[cfg(test)]
+#[path = "migration_tests.rs"]
+mod migration_tests;

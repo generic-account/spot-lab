@@ -96,6 +96,17 @@ pub struct LReq {
     pub recovery: Vec<RecoveryMark>,
     pub due: Time,
     pub seq: u64,
+    /// IL patch 8: begin → freeze of each migration that froze, s.
+    pub migration_queue_s: Vec<f64>,
+    /// IL patch 8: first commit after a migration's delivery (or its post-freeze abort) − last
+    /// commit before its freeze, s.
+    pub migration_pause_s: Vec<f64>,
+    /// Last commit before a freeze whose pause is still open.
+    pub pause_from: Option<Time>,
+    /// Evicted (`Ctx::evict`) with no output committed yet.
+    pub evicted_prefill: bool,
+    /// Bytes of each delivered migration.
+    pub migration_bytes: Vec<u64>,
 }
 
 /// The buffer.
@@ -161,6 +172,11 @@ impl Buffer {
             recovery: Vec::new(),
             due,
             seq: self.seq,
+            migration_queue_s: Vec::new(),
+            migration_pause_s: Vec::new(),
+            pause_from: None,
+            evicted_prefill: false,
+            migration_bytes: Vec::new(),
         };
         self.index.insert(lr.id.clone(), i);
         self.by_unit.entry(lr.unit.clone()).or_default().push(i);
@@ -225,6 +241,9 @@ impl Buffer {
         }
         r.last_commit_t = Some(t);
         r.committed += tokens;
+        if let Some(from) = r.pause_from.take() {
+            r.migration_pause_s.push(t - from);
+        }
         if t_gap.is_finite() {
             self.set_gap_deadline(i, Some(t + t_gap));
         }
