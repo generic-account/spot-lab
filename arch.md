@@ -819,7 +819,7 @@ pending (unbilled) → running (billed from here) → boot + image pull (const) 
 
 | Class | Tier | Note |
 |---|---|---|
-| P/D KV handoff | [UP] | Includes handoffs from **noticed** prefill workers racing the kill |
+| P/D KV handoff | [UP] | Includes handoffs from **noticed** prefill workers racing the kill. With `[network].handoff_protocol` ≠ `"off"` (default `"auto"`: RDMA if every role's type has a catalog RDMA sub-cap, else IP) a hand-off between instances crosses source NIC egress (protocol sub-cap + total), the core and destination NIC ingress, capped per flow at TP × the protocol's single-flow limit (patch 15); flows.jsonl class `handoff`. Same-node hand-offs stay intra-node. |
 | Replacement weight loading (`wl:`) | [CORE] | |
 | KV evacuation / decode migration (`rec:`) | [T2] | Needs patch 8. Without migration, evacuated KV could not be consumed (resubmitted requests re-prefill), so it is not modeled in CORE. |
 | Offload tiers | [UP] | |
@@ -1000,6 +1000,7 @@ networks_project/            fork of doublewordai/inference-lab (remote `upstrea
 | 11 | `StepOutcome.committed: Vec<(request_id, tokens, t_end)>`, emitted when a pass's tokens commit (not rolled back). Source of TPOT, max gap, stall count and the T_gap timeout. **Done** (merged). | small | [CORE] |
 | 12 | A resume after preemption recomputes prompt + output and samples the next token in the same pass, as vLLM 0.32 does. **Done** (merged). The overload validation run now matches AISim on 100% of requests (TTFT and E2E within 1e-4). | small | [CORE] |
 | 14 | `Topology::from_disagg_per_pool(topology, model, prefill_sched, decode_sched)`: a scheduler config per P/D pool (KV capacity, batching pins), so prefill and decode can run different engines (GPU type, TP, KV blocks). Both pools share one memory graph, so `block_size` must agree. `from_disagg` delegates to it. **Done**. | tiny | [CORE] |
+| 15 | P/D hand-offs over the NICs: `[memory.nic] handoff_flow_cap` (per-flow cap of a hand-off that crosses the NICs, applied only with `handoff_protocol`); hand-off flow records `StepOutcome.handoffs: Vec<HandoffFlow>` (request, from/to worker, bytes, via_nics, start, end, `HandoffEnd::{Delivered, Cancelled, SourceKilled, DestinationKilled}`) and `Engine::handoff_flows_in_flight()`. Default IL behavior unchanged without `handoff_protocol`. **Done**. | small | [CORE] |
 
 ### 11.3 Build order with cut-line
 

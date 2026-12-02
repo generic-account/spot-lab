@@ -903,6 +903,36 @@ pub struct FailedRequest {
     pub time: f64,
 }
 
+/// SPOTLAB: patch 15. How a P/D hand-off flow ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffEnd {
+    /// Drained; the request went on to its decode worker.
+    Delivered,
+    /// Removed by [`Engine::cancel_request`] while on the link.
+    Cancelled,
+    /// Its prefill (source) worker was killed mid-transfer.
+    SourceKilled,
+    /// Its decode (destination) worker was killed mid-transfer.
+    DestinationKilled,
+}
+
+/// SPOTLAB: patch 15. One P/D hand-off flow (the KV of `request_id` from
+/// prefill worker `from` to decode worker `to`, memory-graph ids). Reported
+/// in [`StepOutcome::handoffs`] when it ends; [`Engine::handoff_flows_in_flight`]
+/// lists the open ones (`end`, `outcome` = `None`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HandoffFlow {
+    pub request_id: String,
+    pub from: usize,
+    pub to: usize,
+    pub bytes: u64,
+    /// The flow crosses both nodes' NICs ([`crate::kv_cache::MemoryGraph::handoff_via_nics`]).
+    pub via_nics: bool,
+    pub start: f64,
+    pub end: Option<f64>,
+    pub outcome: Option<HandoffEnd>,
+}
+
 #[derive(Debug)]
 pub struct StepOutcome {
     pub time: f64,
@@ -922,6 +952,9 @@ pub struct StepOutcome {
     /// SPOTLAB: patch 4. Driver flows ([`Engine::submit_flow`]) that
     /// completed since the previous step, by id, sorted.
     pub flow_completions: Vec<String>,
+    /// SPOTLAB: patch 15. P/D hand-off flows that ended since the previous
+    /// step, in end order.
+    pub handoffs: Vec<HandoffFlow>,
 }
 
 impl StepOutcome {
@@ -936,6 +969,7 @@ impl StepOutcome {
             committed: Vec::new(),
             cancelled: Vec::new(),
             flow_completions: Vec::new(),
+            handoffs: Vec::new(),
         }
     }
 }
@@ -1031,6 +1065,10 @@ pub struct Engine {
     parked: HashMap<String, (Request, usize)>,
     /// Memory-graph id of the prefill worker each in-flight hand-off left.
     handoff_source: HashMap<String, usize>,
+    /// SPOTLAB: patch 15. In-flight hand-off flows, by request; and those
+    /// that ended since the previous step.
+    handoff_flows: HashMap<String, HandoffFlow>,
+    handoffs_ended: Vec<HandoffFlow>,
     /// Generation of the scheduled `FlowDrain` event and the time it is
     /// due; only the event carrying the current generation is acted on.
     flow_generation: u64,
@@ -1126,6 +1164,8 @@ impl Engine {
             queued_handoffs: HashMap::new(),
             parked: HashMap::new(),
             handoff_source: HashMap::new(),
+            handoff_flows: HashMap::new(),
+            handoffs_ended: Vec::new(),
             flow_generation: 0,
             flow_due: None,
             worker_busy,
@@ -1485,6 +1525,7 @@ impl Engine {
         // On the link.
         if let Some((mut req, decode_slot)) = self.parked.remove(id) {
             self.handoff_carry.remove(id);
+            self.end_handoff_flow(id, HandoffEnd::Cancelled);
             {
                 let mut g = self.topology.memory.lock().unwrap();
                 g.advance(now);
@@ -1910,6 +1951,7 @@ impl Engine {
             for (id, rank) in bound {
                 let (mut req, _) = self.parked.remove(&id).expect("parked");
                 self.topology.memory.lock().unwrap().cancel_handoff(&id);
+                self.end_handoff_flow(&id, HandoffEnd::DestinationKilled);
                 if let Some(source) = self.handoff_source.remove(&id) {
                     if let Some((sp, si)) = self.locate_worker(source) {
                         self.release_handoff_source(sp, si, &mut req);
@@ -1949,6 +1991,7 @@ impl Engine {
             let (req, decode_slot) = self.parked.remove(&id).expect("parked");
             self.handoff_source.remove(&id);
             self.topology.memory.lock().unwrap().cancel_handoff(&id);
+            self.end_handoff_flow(&id, HandoffEnd::SourceKilled);
             if let Some(decode) = self.topology.decode_pool() {
                 let d = &mut self.topology.pools[decode];
                 if let Some(target) = d.slots[decode_slot].as_ref().map(Worker::id) {
@@ -2629,6 +2672,7 @@ impl Engine {
         outcome.committed = std::mem::take(&mut self.committed);
         outcome.cancelled = std::mem::take(&mut self.cancelled);
         outcome.flow_completions = std::mem::take(&mut self.flow_completions);
+        outcome.handoffs = std::mem::take(&mut self.handoffs_ended);
         Ok(outcome)
     }
 
@@ -3800,15 +3844,43 @@ impl Engine {
         self.handoff_stats.bytes += kv_bytes;
         self.handoff_stats.bytes_skipped += full_bytes - kv_bytes;
         let to = self.topology.pools[decode].worker(worker_idx).global_id;
-        self.topology.memory.lock().unwrap().submit_handoff(
-            &id,
-            from,
-            to,
-            kv_bytes,
-            prefill_done_at,
-        )?;
+        let via_nics = {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.submit_handoff(&id, from, to, kv_bytes, prefill_done_at)?;
+            g.handoff_via_nics(from, to)
+        };
+        // SPOTLAB: patch 15. Open its flow record.
+        self.handoff_flows.insert(
+            id.clone(),
+            HandoffFlow {
+                request_id: id.clone(),
+                from,
+                to,
+                bytes: kv_bytes,
+                via_nics,
+                start: prefill_done_at,
+                end: None,
+                outcome: None,
+            },
+        );
         self.parked.insert(id, (req, worker_idx));
         Ok(())
+    }
+
+    /// SPOTLAB: patch 15. Close `id`'s hand-off flow record now.
+    fn end_handoff_flow(&mut self, id: &str, outcome: HandoffEnd) {
+        if let Some(mut f) = self.handoff_flows.remove(id) {
+            f.end = Some(self.current_time);
+            f.outcome = Some(outcome);
+            self.handoffs_ended.push(f);
+        }
+    }
+
+    /// SPOTLAB: patch 15. The hand-off flows on the link now, by request id.
+    pub fn handoff_flows_in_flight(&self) -> Vec<HandoffFlow> {
+        let mut v: Vec<HandoffFlow> = self.handoff_flows.values().cloned().collect();
+        v.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+        v
     }
 
     /// The prefill worker in `(pool, slot)` lets go of the KV it held for
@@ -3848,6 +3920,7 @@ impl Engine {
                 .parked
                 .remove(&request_id)
                 .ok_or_else(|| format!("hand-off complete for unknown request {request_id}"))?;
+            self.end_handoff_flow(&request_id, HandoffEnd::Delivered);
             // The prefill worker held the request's KV for the transfer;
             // release it there now.
             let source = self

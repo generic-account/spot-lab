@@ -48,6 +48,8 @@ pub mod record;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod handoff_tests;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,7 +57,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use inference_lab::kv_cache::{Endpoint as IlEndpoint, ExternalEndpoint};
 use inference_lab::simulation::engine::CancelOutcome;
 use inference_lab::simulation::{
-    Engine, FailedRequest, FailureReason, Placement, PoolId, StepKind, StepOutcome, WorkerEvent,
+    Engine, FailedRequest, FailureReason, HandoffEnd, HandoffFlow, Placement, PoolId, StepKind, StepOutcome, WorkerEvent,
     WorkerId, WorkerState,
 };
 use serde_json::json;
@@ -318,6 +320,28 @@ pub struct Driver {
     flow_index: BTreeMap<String, usize>,
     /// Victims of the injected event-conditioned shock and their drawn refund ages.
     pub(crate) ec_victim_ages: Vec<(InstanceId, f64)>,
+    /// Record P/D hand-off flows (flows.jsonl `handoff` lines; `artifacts.flows = "full"`).
+    record_handoffs: bool,
+    /// Ended P/D hand-off flows (IL patch 15), in end order, when recorded.
+    pub(crate) handoff_flows: Vec<HandoffRec>,
+}
+
+/// A P/D KV hand-off flow (flows.jsonl class `handoff`), from IL patch 15's records.
+#[derive(Clone, Debug)]
+pub struct HandoffRec {
+    pub request: String,
+    /// Source (prefill) and destination (decode) instances and IL workers.
+    pub src: Option<InstanceId>,
+    pub dst: Option<InstanceId>,
+    pub src_worker: u32,
+    pub dst_worker: u32,
+    pub bytes: u64,
+    /// Crossed both instances' NICs (`[network].handoff_protocol` not off).
+    pub via_nics: bool,
+    pub start: Time,
+    pub end: Option<Time>,
+    /// `delivered` | `cancelled` | `source_killed` | `destination_killed`; `None` in flight.
+    pub outcome: Option<&'static str>,
 }
 
 /// Result of a run.
@@ -356,9 +380,46 @@ impl Driver {
             flows: Vec::new(),
             flow_index: BTreeMap::new(),
             ec_victim_ages: Vec::new(),
+            record_handoffs: false,
+            handoff_flows: Vec::new(),
         };
         d.setup_fleet(&init.fleet)?;
         Ok(d)
+    }
+
+    /// Record P/D hand-off flows for flows.jsonl (off by default: one line per hand-off).
+    pub fn set_record_handoffs(&mut self, on: bool) {
+        self.record_handoffs = on;
+    }
+
+    /// Recorded hand-off flows: those that ended, in end order, then those still in flight.
+    pub fn handoff_flows(&self) -> Vec<HandoffRec> {
+        let mut v = self.handoff_flows.clone();
+        if self.record_handoffs {
+            v.extend(self.engine.handoff_flows_in_flight().iter().map(|h| self.handoff_rec(h)));
+        }
+        v
+    }
+
+    fn handoff_rec(&self, h: &HandoffFlow) -> HandoffRec {
+        let (from, to) = (h.from as u32, h.to as u32);
+        HandoffRec {
+            request: h.request_id.clone(),
+            src: self.worker_inst.get(&from).copied(),
+            dst: self.worker_inst.get(&to).copied(),
+            src_worker: from,
+            dst_worker: to,
+            bytes: h.bytes,
+            via_nics: h.via_nics,
+            start: h.start,
+            end: h.end,
+            outcome: h.outcome.map(|o| match o {
+                HandoffEnd::Delivered => "delivered",
+                HandoffEnd::Cancelled => "cancelled",
+                HandoffEnd::SourceKilled => "source_killed",
+                HandoffEnd::DestinationKilled => "destination_killed",
+            }),
+        }
     }
 
     pub fn consumed_pool_events(&self) -> u64 {
@@ -766,6 +827,12 @@ impl Driver {
         }
         for fid in &o.flow_completions {
             self.on_flow_done(fid)?;
+        }
+        if self.record_handoffs {
+            for h in &o.handoffs {
+                let r = self.handoff_rec(h);
+                self.handoff_flows.push(r);
+            }
         }
         match o.worker_event {
             Some(WorkerEvent::Joined { worker, .. }) => {

@@ -440,7 +440,8 @@ def _spec_with(tmp_path, old, new, base=EXAMPLE, name="s.toml"):
 
 def test_network_weight_source_section():
     ns = P.network_section
-    assert ns({"deser_gbps": 40}) == {"deser_gbps": 40.0, "weight_source": {"per_client_gbps": "catalog", "aggregate_gbps": "inf"}}
+    assert ns({"deser_gbps": 40}) == {"deser_gbps": 40.0, "handoff_protocol": "auto",
+                                      "weight_source": {"per_client_gbps": "catalog", "aggregate_gbps": "inf"}}
     # Deprecated alias: per-client value, unbounded aggregate.
     assert ns({"weight_source_gbps": 10})["weight_source"] == {"per_client_gbps": 10.0, "aggregate_gbps": "inf"}
     assert ns({"weight_source_per_client_gbps": 48, "weight_source_aggregate_gbps": 80})["weight_source"] == \
@@ -467,6 +468,23 @@ def test_weight_source_axes_in_plan(tmp_path):
         assert ws["aggregate_gbps"] == l["meta"]["axes"]["network.weight_source_aggregate_gbps"]
         seen.add((ws["per_client_gbps"], ws["aggregate_gbps"]))
     assert seen == {("catalog", "inf"), ("catalog", 80.0), (48.0, "inf"), (48.0, 80.0)}
+
+
+def test_handoff_protocol_axis(tmp_path):
+    ns = P.network_section
+    assert ns({})["handoff_protocol"] == "auto"
+    assert ns({"handoff_protocol": "off"})["handoff_protocol"] == "off"
+    with pytest.raises(P.PlanError, match="handoff_protocol"):
+        ns({"handoff_protocol": "tcp"})
+    # Default: every run carries "auto".
+    s = P.plan(_spec_with(tmp_path, "[network]", "[network]"), _opts(tmp_path / "p0"))
+    assert {cfg["network"]["handoff_protocol"] for _, cfg in _plan_cfgs(tmp_path / "p0")} == {"auto"}
+    # Swept: one cell per value, recorded as an axis.
+    spec = _spec_with(tmp_path, "[network]", '[network]\nhandoff_protocol = ["off", "auto"]', name="s2.toml")
+    s2 = P.plan(spec, _opts(tmp_path / "p1"))
+    assert s2["n_runs"] == 2 * s["n_runs"]
+    for l, cfg in _plan_cfgs(tmp_path / "p1"):
+        assert cfg["network"]["handoff_protocol"] == l["meta"]["axes"]["network.handoff_protocol"]
 
 
 # ----------------------------------------------------------------- C: [pair] / B: refstats
@@ -685,7 +703,7 @@ def test_examples_use_lifecycle_defaults(tmp_path):
     for _, cfg in _plan_cfgs(tmp_path / "ff"):
         assert cfg["lifecycle"] == {"pending_s": 15.0, "boot_s": 120.0, "init_s": 35.0, "promotion_latency_s": 5.0,
                                     "standby_weights_resident": True}
-        assert cfg["network"] == {"deser_gbps": 40.0, "weight_source": {"per_client_gbps": "catalog", "aggregate_gbps": "inf"}}
+        assert cfg["network"] == {"deser_gbps": 40.0, "handoff_protocol": "auto", "weight_source": {"per_client_gbps": "catalog", "aggregate_gbps": "inf"}}
     lh = P.load_spec(ROOT / "experiments/examples/lh_tiny.toml")
     assert lh["lifecycle"]["init_s"] == [35.0] and lh["network"]["weight_source_per_client_gbps"] == ["per_instance"]
     cx = P.build_context(lh, _opts(tmp_path))

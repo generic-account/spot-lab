@@ -69,6 +69,7 @@
 //! loader = "streaming"             # | "download_then_deser"
 //! burst_s = "catalog"              # or seconds: burstable NICs run at burst_gbps this long
 //! transport_efficiency = 1.0       # scales every network capacity
+//! handoff_protocol = "auto"        # P/D: "auto" | "ip" | "rdma" | "off" (see below)
 //!
 //! [environment]
 //! process = { name = "none" }       # failure-free; other processes below
@@ -152,6 +153,39 @@
 //! The manifest's `components.weight_load` gives per role `per_client_bytes_per_s`,
 //! `per_client_from` (`"config"` | `"catalog"` | `"default"`), `aggregate_bytes_per_s` (null =
 //! `"inf"`) and `flow_cap_bytes_per_s`.
+//!
+//! ## `[network].handoff_protocol` (P/D KV hand-offs over the instance NICs)
+//!
+//! With a P/D candidate and `handoff_protocol` other than `"off"`, every KV hand-off between two
+//! instances crosses the source instance's NIC egress (the protocol's sub-cap edge and the total
+//! edge), the network core (`[engine].kv_link_bw` if given, else non-blocking) and the
+//! destination's NIC ingress (sub-cap and total) — IL `[memory.nic] handoff_protocol` (patch 4)
+//! — so hand-offs share those edges max-min with each other and with weight-load (`wl:`) flows
+//! of the same instances. Hand-offs between GPUs of one instance stay on the node's links (IL
+//! pools never share a node today, so P/D hand-offs always cross instances).
+//!
+//! * `"auto"` (default): `"rdma"` when every role's instance type has an RDMA sub-cap
+//!   (`nic_protocol_cap_gbps.rdma`, i.e. EFA) in the provider catalog, else `"ip"`.
+//! * `"ip"` / `"rdma"`: that protocol. A NIC whose catalog entry gives no sub-caps gets both at
+//!   the NIC total (so they bind only through the total).
+//! * `"off"`: hand-offs keep IL's template-link route (GPU → `nic` link → core), as before.
+//!
+//! Per-flow cap of one hand-off (IL patch 15 `[memory.nic] handoff_flow_cap`), × transport
+//! efficiency: min over the two roles of `streams × per-stream limit`, where `streams` = the
+//! role's TP (each TP rank moves its KV shard on its own connection / NIC rail) and the
+//! per-stream limit is
+//!
+//! * `ip`: the catalog `single_flow_gbps.ip` (EC2: 5 Gbps per flow outside a cluster placement
+//!   group — the conservative default; placement groups / ENA Express are not modeled here);
+//!   none if the catalog has no IP single-flow limit;
+//! * `rdma`: the catalog `single_flow_gbps.rdma` (p5.48xlarge: 400 Gbps = one EFA rail per
+//!   GPU), else the per-GPU share of the RDMA sub-cap (or NIC total) — arch §8.6 "RDMA transfers
+//!   are capped at the per-GPU share".
+//!
+//! The manifest's `components.handoff` records `requested`, `resolved` (`null` = off), `why`,
+//! `flow_cap_bytes_per_s` and per role the protocol's sub-cap, per-stream limit (and its
+//! source) and streams. With `[runs].artifacts.flows = "full"`, flows.jsonl also holds one line
+//! per hand-off flow (class `"handoff"`; see `record.rs`).
 //!
 //! ## `spotlab-refstats`
 //!
@@ -632,6 +666,13 @@ pub struct Network {
     /// `"download_then_deser"` (fetch, then deserialize: the sum).
     #[serde(default = "d_loader")]
     pub loader: String,
+    /// P/D KV hand-offs between instances: `"auto"` (default; `"rdma"` when every role's
+    /// instance type has an RDMA sub-cap in the provider catalog, else `"ip"`), `"ip"`, `"rdma"`
+    /// (cross both instances' NICs on that protocol, with its per-flow cap), or `"off"` (IL's
+    /// template-link route, the behavior before hand-offs crossed the NICs). Ignored (resolved
+    /// `"off"`) for an aggregated candidate.
+    #[serde(default = "d_handoff_protocol")]
+    pub handoff_protocol: String,
 }
 
 /// `[network].weight_source`: where replacement weights come from (arch §8.6 "Weight source").
@@ -801,6 +842,10 @@ fn d_loader() -> String {
     "streaming".into()
 }
 
+fn d_handoff_protocol() -> String {
+    "auto".into()
+}
+
 fn d_deser() -> f64 {
     40.0
 }
@@ -821,6 +866,7 @@ impl Default for Network {
             burst_s: None,
             transport_efficiency: d_eff(),
             loader: d_loader(),
+            handoff_protocol: d_handoff_protocol(),
         }
     }
 }
