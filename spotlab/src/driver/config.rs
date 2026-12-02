@@ -47,6 +47,8 @@
 //! [candidate]
 //! policy = "drain"
 //! replace_at = "kill"              # drain / replay: "kill" (default) | "notice"
+//! variant = "fp8dyn"               # optional: planner registry engine variant (omitted = default)
+//! scheduler_profile = "kv_derived"  # optional: omitted = vllm_default
 //! [candidate.aggregated]
 //! instance_type = "p5.48xlarge"
 //! tp = 1
@@ -565,6 +567,15 @@ pub struct CandidateConfig {
     /// `drain` / `replay`: launch the replacement at the `"kill"` (default) or the `"notice"`.
     #[serde(default)]
     pub replace_at: Option<String>,
+    /// Engine variant (planner registry `[models.<id>.variants.<name>]`, e.g. `"fp8dyn"`);
+    /// identity only: the variant's model TOML is `[engine].model`. Omitted for the model's
+    /// default variant, so existing candidate ids are unchanged (search-v3 §3.0).
+    #[serde(default)]
+    pub variant: Option<String>,
+    /// Scheduler-limit profile: `"kv_derived"` (max_num_seqs capped by KV capacity); omitted for
+    /// `vllm_default`. Identity only: the limits themselves are in `[engine.scheduler]`.
+    #[serde(default)]
+    pub scheduler_profile: Option<String>,
     #[serde(default)]
     pub aggregated: Option<RoleConfig>,
     #[serde(default)]
@@ -1144,6 +1155,16 @@ impl RunConfig {
             ));
         }
         self.network.weight_source()?;
+        if let Some(p) = &self.candidate.scheduler_profile {
+            if p != "kv_derived" {
+                return Err(format!(
+                    "candidate.scheduler_profile {p:?}: \"kv_derived\" or omitted (vllm_default)"
+                ));
+            }
+        }
+        if self.candidate.variant.as_deref() == Some("") {
+            return Err("candidate.variant must be non-empty when given".into());
+        }
         let roles = self.candidate.roles()?;
         if roles.len() == 1 && (self.engine.prefill.is_some() || self.engine.decode.is_some()) {
             return Err("[engine.prefill] / [engine.decode] need a P/D candidate".into());
@@ -1187,6 +1208,21 @@ pub fn resolve(base: &Path, p: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_variant_and_scheduler_profile_are_optional_identity_keys() {
+        let base = "policy = \"drain\"\n[aggregated]\ninstance_type = \"p5.48xlarge\"\n\
+                    replicas = 2\nspot_fraction = 1.0\n";
+        let c: CandidateConfig = toml::from_str(base).unwrap();
+        assert!(c.variant.is_none() && c.scheduler_profile.is_none());
+        let c: CandidateConfig = toml::from_str(&format!(
+            "variant = \"fp8dyn\"\nscheduler_profile = \"kv_derived\"\n{base}"
+        ))
+        .unwrap();
+        assert_eq!(c.variant.as_deref(), Some("fp8dyn"));
+        assert_eq!(c.scheduler_profile.as_deref(), Some("kv_derived"));
+        assert!(toml::from_str::<CandidateConfig>(&format!("variantx = \"a\"\n{base}")).is_err());
+    }
 
     #[test]
     fn network_streams_and_loader() {

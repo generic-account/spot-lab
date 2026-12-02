@@ -226,6 +226,7 @@ mod tests {
             long_prefill_min_tokens: 262_144,
             balance_set: None,
             admission: Default::default(),
+            enable_prefix_caching: true,
         };
         let cluster = ClusterSpec {
             hardware,

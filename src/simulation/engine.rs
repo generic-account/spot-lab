@@ -145,9 +145,13 @@ impl Worker {
                 scheduler_config.idle_pass_s
             ));
         }
-        let mut kv_cache_manager =
-            KVCacheManager::for_model(kv_capacity, scheduler_config.block_size, &model, true)
-                .with_hbm_eviction(policies.hbm_eviction);
+        let mut kv_cache_manager = KVCacheManager::for_model(
+            kv_capacity,
+            scheduler_config.block_size,
+            &model,
+            scheduler_config.enable_prefix_caching,
+        )
+        .with_hbm_eviction(policies.hbm_eviction);
         if graph.lock().unwrap().num_tiers(global_id) > 0 {
             kv_cache_manager = kv_cache_manager.with_memory(graph.clone(), global_id);
         }
