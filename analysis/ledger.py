@@ -20,6 +20,8 @@ from typing import Iterable, List, Optional
 
 import pandas as pd
 
+from .recovery import clusters_for_run
+
 HIST_KEYS = ("ttft", "tpot", "max_gap", "e2e")
 BILL_KEYS = ("serving", "idle", "standby", "startup", "noticed", "refunded", "total")
 
@@ -41,7 +43,8 @@ def _read_toml(p: Path):
 
 
 def candidate_columns(cand: dict) -> dict:
-    out = {"policy": cand.get("policy"), "pd_ratio": cand.get("pd_ratio") or ""}
+    out = {"policy": cand.get("policy"), "pd_ratio": cand.get("pd_ratio") or "",
+           "replace_at": cand.get("replace_at") or ("kill" if cand.get("policy") in ("drain", "replay") else "")}
     for role in ("aggregated", "prefill", "decode"):
         rc = cand.get(role)
         if not rc:
@@ -105,6 +108,61 @@ def summary_columns(s: dict) -> dict:
     return out
 
 
+def component_columns(m: dict) -> dict:
+    """Environment / provider descriptors from ``manifest.components`` (needed to place runs that
+    have no planner meta, e.g. hand-made run directories, on F1/F4/F6 axes)."""
+    comp = m.get("components") or {}
+    proc = comp.get("process") or {}
+    spec = proc.get("spec") or {}
+    h = spec.get("h_per_instance_day")
+    if h is None:
+        h = proc.get("market_h_per_instance_day")
+    if h is None:
+        vals = [v for k, v in (proc.get("declared_hazard_per_instance_day") or {}).items()
+                if k.endswith("|spot") and v is not None]
+        h = max(vals) if vals else None
+    files = proc.get("files") or []
+    prov = comp.get("provider") or {}
+    avail = comp.get("availability") or {}
+    out = {
+        "process_name": proc.get("name"),
+        "h_declared": float(h) if h is not None else (0.0 if proc.get("name") == "none" else math.nan),
+        "trace_file": Path(files[0]["file"]).stem if files and files[0].get("file") else None,
+        "trace_semantics": files[0].get("semantics") if files else None,
+        "victim_model": comp.get("victim"),
+        "availability_name": avail.get("name") if isinstance(avail, dict) else avail,
+        "notice_lead_s": (avail.get("spec") or {}).get("nominal_lead_s") if isinstance(avail, dict) else None,
+        "provider_discount": prov.get("discount"),
+        "notice_override": json.dumps(prov.get("notice_override")) if prov.get("notice_override") is not None else None,
+        "provider_file": Path(prov["file"]).stem if prov.get("file") else None,
+    }
+    return out
+
+
+def config_columns(cfg: dict) -> dict:
+    """Network / lifecycle descriptors and ``env_key``: a hash of the run config without the
+    candidate, engine, replication and bookkeeping fields (the cell of a run without planner
+    meta); ``slice_key`` additionally drops the ``[environment]`` section."""
+    import hashlib
+
+    net = cfg.get("network") or {}
+    lc = cfg.get("lifecycle") or {}
+    wsrc = net.get("weight_source_per_client_gbps", net.get("weight_source_gbps"))
+    rest = {k: v for k, v in cfg.items() if k not in ("candidate", "rep", "split", "seed_base", "experiment", "mode",
+                                                      "runs", "pair", "schema", "engine", "timing")}
+    return {
+        "weight_source_gbps": float(wsrc) if isinstance(wsrc, (int, float)) else (str(wsrc) if wsrc is not None else None),
+        "weight_source_aggregate_gbps": str(net.get("weight_source_aggregate_gbps")) if net.get("weight_source_aggregate_gbps") is not None else None,
+        "loader": net.get("loader"),
+        "standby_weights_resident": lc.get("standby_weights_resident"),
+        "env_key": hashlib.sha256(json.dumps(rest, sort_keys=True, default=str).encode()).hexdigest()[:16],
+        # env_key without the environment (process) section: runs that differ only in the
+        # environment model share a slice (one F1 curve family per slice)
+        "slice_key": hashlib.sha256(json.dumps({k: v for k, v in rest.items() if k != "environment"},
+                                               sort_keys=True, default=str).encode()).hexdigest()[:16],
+    }
+
+
 def _meta_columns(meta: dict) -> dict:
     out = {}
     for k, v in (meta or {}).items():
@@ -147,6 +205,7 @@ def row_for_run(run_dir: Path, entry: Optional[dict] = None) -> dict:
         cw = pair.get("cost_window")
         row["cost_window"] = json.dumps(cw) if cw is not None else None
         row["rep_seed"] = str((m.get("seeds") or {}).get("run", ""))
+        row.update(component_columns(m))
     else:
         for k in ("experiment", "mode", "rep", "split", "candidate_id", "env_id"):
             row.setdefault(k, meta.get(k))
@@ -157,6 +216,10 @@ def row_for_run(run_dir: Path, entry: Optional[dict] = None) -> dict:
     cfg = _read_toml(run_dir / "run.toml") or {}
     if cfg.get("candidate"):
         row.update(candidate_columns(cfg["candidate"]))
+    if cfg:
+        row.update(config_columns(cfg))
+    rc = clusters_for_run(run_dir)
+    row["recovery"] = json.dumps(rc, separators=(",", ":")) if rc is not None else None
     s = _read_json(run_dir / "summary.json")
     if s:
         row.update(summary_columns(s))

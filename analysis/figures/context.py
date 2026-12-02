@@ -1,0 +1,330 @@
+"""Inputs, derived columns and provenance shared by every figure and the Markdown report.
+
+``load(paths)`` accepts ledger Parquet files, ``runs/<experiment>`` directories (with or without
+the runner's ``index.jsonl``) and experiment directories holding ``runs/`` and ``plan/``. Every
+figure records a sidecar JSON with the ledger hash, git SHA, filters, SLO, q_min and the
+per-panel status (``ok`` / ``partial`` / ``insufficient``) with notes.
+
+Derived columns (``enrich``):
+
+* ``cand``: planner candidate key, else Rust ``candidate_id``.
+* ``cell``: planner ``meta_cell``, else ``env:<env_key>`` (hash of the run config without the
+  candidate and bookkeeping; runs without planner meta).
+* ``slice``: planner axes other than hazard / burstiness, else ``slice_key`` (config without the
+  environment section). F1 draws one panel per slice.
+* ``hazard``: ``axis_environment.h_per_instance_day``, else the manifest's declared hazard
+  (failure-free = 0).
+* ``eff_mode``: ``mode``, except a long-horizon run with process ``none`` is ``failure_free``,
+  one replaying a trace is ``trace``, and an event-conditioned process without a pair block is
+  ``event_unpaired``.
+* ``spot_frac``, ``standby_n``, ``family`` (policy, replace_at, spot fraction, standby: one F1
+  curve), ``policy_variant`` (policy × replace_at: F4), ``net_variant`` (weight source, loader,
+  standby weights: F3).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence
+
+import numpy as np
+import pandas as pd
+
+from .. import estimators as E
+from .. import ledger as L
+
+POLICY_SHORT = {"drain": "Drain", "replay": "Replay", "overprovision_fallback": "OPF", "migrate": "Migrate"}
+HAZARD_AXES = ("axis_environment.h_per_instance_day",)
+BURST_AXES = ("axis_environment.B", "axis_environment.burstiness", "meta_B", "meta_burstiness_B", "burstiness_B")
+
+
+# ------------------------------------------------------------------------------ loading
+def _sha256(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def resolve_runs_dir(p: Path) -> Path:
+    """An experiment dir with ``runs/index.jsonl`` resolves to its ``runs/``."""
+    if (p / "runs" / "index.jsonl").exists() and not (p / "index.jsonl").exists():
+        return p / "runs"
+    return p
+
+
+def find_plan_dir(p: Path) -> Optional[Path]:
+    for c in (p / "plan", p.parent / "plan", p):
+        if (c / "plan.json").exists():
+            return c
+    return None
+
+
+def load(paths: Sequence[Path]) -> tuple:
+    """(ledger DataFrame, sources [{path, kind, sha256|n_rows}], plan_dir or None)."""
+    frames, sources, plan = [], [], None
+    for p in map(Path, paths):
+        if p.is_file() and p.suffix == ".parquet":
+            df = pd.read_parquet(p)
+            sources.append({"path": str(p), "kind": "ledger", "sha256": _sha256(p), "n_rows": len(df)})
+            plan = plan or find_plan_dir(p.parent)
+        elif p.is_dir():
+            rd = resolve_runs_dir(p)
+            df = L.build(rd)
+            sources.append({"path": str(rd), "kind": "runs_dir", "n_rows": len(df)})
+            plan = plan or find_plan_dir(p)
+        else:
+            raise FileNotFoundError(f"{p}: not a ledger .parquet or runs directory")
+        df["source"] = str(p)
+        frames.append(df)
+    df = pd.concat(frames, ignore_index=True, sort=False) if frames else pd.DataFrame()
+    return df, sources, plan
+
+
+def ledger_hash(df: pd.DataFrame) -> str:
+    """Content hash of the (combined) ledger: stable over row order and column order."""
+    if not len(df):
+        return hashlib.sha256(b"").hexdigest()
+    cols = sorted(c for c in df.columns if c not in ("source", "wall_s", "sec_per_sim_hour", "sec_per_horizon_hour",
+                                                     "peak_rss_kib", "run_dir"))
+    t = df[cols].astype(str)
+    rows = sorted("\x1f".join(r) for r in t.itertuples(index=False, name=None))
+    h = hashlib.sha256("\x1e".join(cols).encode())
+    for r in rows:
+        h.update(r.encode())
+        h.update(b"\x1e")
+    return h.hexdigest()
+
+
+def git_info(start: Path) -> dict:
+    try:
+        sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=start, capture_output=True, text=True, timeout=10).stdout.strip()
+        dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=start, capture_output=True,
+                               text=True, timeout=10).stdout.strip()
+        return {"git_sha": sha or None, "git_dirty": bool(dirty)}
+    except (OSError, subprocess.SubprocessError):
+        return {"git_sha": None, "git_dirty": None}
+
+
+def find_data_root(paths: Sequence[Path]) -> Optional[Path]:
+    """Nearest ancestor ``data/`` (holding ``validation`` or ``env``) of the inputs, else the
+    repository's (for a worktree: the main checkout's)."""
+    cands = []
+    for p in map(lambda x: Path(x).resolve(), paths):
+        for a in [p, *p.parents]:
+            if a.name == "data" and ((a / "validation").exists() or (a / "env").exists()):
+                cands.append(a)
+                break
+    root = Path(__file__).resolve().parents[2]
+    cands += [root / "data"]
+    if root.parent.name == "worktrees":
+        cands.append(root.parents[2] / "data")
+    for c in cands:
+        if (c / "validation").exists() or (c / "env").exists():
+            return c
+    return None
+
+
+# ------------------------------------------------------------------------------ enrichment
+def _num(s) -> pd.Series:
+    return pd.to_numeric(s, errors="coerce")
+
+
+def _col(df, name, default=np.nan) -> pd.Series:
+    return df[name] if name in df.columns else pd.Series(default, index=df.index)
+
+
+def enrich(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    if not len(df):
+        for c in ("cand", "cell", "slice", "hazard", "eff_mode", "family", "policy_variant", "net_variant", "label"):
+            df[c] = pd.Series(dtype=object)
+        return df
+    cand = _col(df, "meta_candidate_key", None)
+    cid = _col(df, "candidate_id", None)
+    df["cand"] = [str(a) if a is not None and str(a) not in ("nan", "None", "") else str(b) for a, b in zip(cand, cid)]
+    meta_cell = _col(df, "meta_cell", None)
+    env_cell = "env:" + _col(df, "env_key", "").astype(str)
+    df["cell"] = meta_cell.where(meta_cell.notna() & (meta_cell.astype(str) != ""), env_cell).astype(str)
+    axes = [c for c in df.columns if c.startswith("axis_") and c not in HAZARD_AXES and c not in BURST_AXES
+            and not c.startswith("axis_environment.")]
+    if axes and meta_cell.notna().any():
+        sl = df[axes].astype(str).agg("|".join, axis=1)
+        df["slice"] = sl.where(meta_cell.notna(), "slice:" + _col(df, "slice_key", "").astype(str))
+    else:
+        df["slice"] = "slice:" + _col(df, "slice_key", "").astype(str)
+    h = pd.Series(np.nan, index=df.index)
+    for a in HAZARD_AXES:
+        if a in df:
+            h = h.fillna(_num(df[a]))
+    df["hazard"] = h.fillna(_num(_col(df, "h_declared")))
+    df["burstiness"] = np.nan
+    for a in BURST_AXES:
+        if a in df:
+            df["burstiness"] = df["burstiness"].fillna(_num(df[a]))
+    mode = _col(df, "mode", "").astype(str)
+    proc = _col(df, "process_name", "").astype(str)
+    eff = mode.copy()
+    eff[(mode == "long_horizon") & (proc == "none")] = "failure_free"
+    eff[(mode == "long_horizon") & (proc == "trace")] = "trace"
+    eff[(mode == "long_horizon") & (proc == "event_conditioned")] = "event_unpaired"
+    df["eff_mode"] = eff
+    df.loc[df["eff_mode"] == "failure_free", "hazard"] = 0.0
+    num = pd.Series(0.0, index=df.index)
+    den = pd.Series(0.0, index=df.index)
+    sb = pd.Series(0.0, index=df.index)
+    for role in ("aggregated", "prefill", "decode"):
+        if f"{role}_spot_fraction" in df:
+            r = _num(_col(df, f"{role}_replicas")).fillna(1.0)
+            f = _num(df[f"{role}_spot_fraction"])
+            num = num + (f * r).fillna(0.0)
+            den = den + r.where(f.notna(), 0.0)
+        if f"{role}_standby" in df:
+            sb = sb + _num(df[f"{role}_standby"]).fillna(0.0)
+    df["spot_frac"] = (num / den.replace(0, np.nan)).round(3)
+    df["standby_n"] = sb.astype(int)
+    pol = _col(df, "policy", "").astype(str).map(lambda p: POLICY_SHORT.get(p, p))
+    ra = _col(df, "replace_at", "").fillna("").astype(str)
+    df["policy_variant"] = pol + ra.map(lambda r: f" @{r}" if r else "")
+    df["family"] = [
+        f"{pv}, spot {s:.0%}, standby {int(b)}" if math.isfinite(s) else f"{pv}, standby {int(b)}"
+        for pv, s, b in zip(df["policy_variant"], df["spot_frac"].astype(float), df["standby_n"])
+    ]
+    ws = _col(df, "weight_source_gbps", None)
+    ld = _col(df, "loader", None)
+    swr = _col(df, "standby_weights_resident", None)
+    df["net_variant"] = [
+        (f"{w} Gb/s" if w is not None and str(w) not in ("nan", "None") else "fixed load time")
+        + (f", {l}" if l is not None and str(l) not in ("nan", "None") else "")
+        + (", standby weights not resident" if str(r) == "False" else "")
+        for w, l, r in zip(ws, ld, swr)
+    ]
+    rd = _col(df, "run_dir", "").astype(str)
+    df["label"] = [Path(x).name if x else c[:8] for x, c in zip(rd, df["cand"])]
+    return df
+
+
+def apply_filters(df: pd.DataFrame, filters: Sequence[str]) -> pd.DataFrame:
+    """``col=value`` (string compare), ``col!=value``, ``col~substring``."""
+    for f in filters or []:
+        for op in ("!=", "~", "="):
+            if op in f:
+                col, val = f.split(op, 1)
+                if col not in df.columns:
+                    raise KeyError(f"filter {f!r}: no column {col!r}")
+                s = df[col].astype(str)
+                m = s.ne(val) if op == "!=" else (s.str.contains(val, regex=False) if op == "~" else s.eq(val))
+                df = df[m]
+                break
+        else:
+            raise ValueError(f"filter {f!r}: expected col=value, col!=value or col~substr")
+    return df
+
+
+def default_slo(df: pd.DataFrame) -> Optional[str]:
+    names = sorted(c[len("n_slo__"):] for c in df.columns if c.startswith("n_slo__"))
+    if not names:
+        return None
+    return "interactive" if "interactive" in names else names[0]
+
+
+# ------------------------------------------------------------------------------ context
+@dataclass
+class Context:
+    df: pd.DataFrame  # enriched, filtered, all statuses
+    slo: Optional[str]
+    q_min: float
+    sources: List[dict]
+    plan_dir: Optional[Path] = None
+    data_root: Optional[Path] = None
+    filters: List[str] = field(default_factory=list)
+    resamples: int = 2000
+    pareto_hazards: Optional[List[float]] = None
+    refstats: Optional[Path] = None
+    analytic_rk: bool = False
+    git: dict = field(default_factory=dict)
+    ledger_sha256: str = ""
+    ledger_path: Optional[str] = None
+    _cache: Dict[str, object] = field(default_factory=dict)
+
+    @property
+    def ok(self) -> pd.DataFrame:
+        return self.df[self.df["status"].astype(str).eq("ok")] if len(self.df) else self.df
+
+    def rows(self, eff_mode, prefer_split: Optional[str] = "heldout") -> tuple:
+        """(ok rows of ``eff_mode`` (str or tuple), split label). Uses ``prefer_split`` when such
+        rows exist, else every split (labelled as a fallback: there is no held-out set)."""
+        modes = (eff_mode,) if isinstance(eff_mode, str) else tuple(eff_mode)
+        r = self.ok[self.ok["eff_mode"].isin(modes)] if len(self.ok) else self.ok
+        if prefer_split and len(r) and (r["split"] == prefer_split).any():
+            return r[r["split"] == prefer_split], prefer_split
+        return r, ("all splits (no held-out replications)" if prefer_split else "all splits")
+
+    def provenance(self, figure: str, title: str, panels: Dict[str, dict], extra: dict = None) -> dict:
+        st = [p.get("status") for p in panels.values()]
+        status = "ok" if st and all(s == "ok" for s in st) else ("insufficient" if all(s == "insufficient" for s in st) else "partial")
+        d = {
+            "schema": "figure_provenance.v1",
+            "figure": figure,
+            "title": title,
+            "status": status,
+            "panels": panels,
+            "ledger_sha256": self.ledger_sha256,
+            "ledger_path": self.ledger_path,
+            "sources": self.sources,
+            "plan_dir": str(self.plan_dir) if self.plan_dir else None,
+            "data_root": str(self.data_root) if self.data_root else None,
+            "filters": list(self.filters),
+            "slo": self.slo,
+            "q_min": self.q_min,
+            "resamples": self.resamples,
+            "n_rows": int(len(self.df)),
+            "n_ok": int(len(self.ok)),
+            "generated_by": "python -m analysis figures",
+            **self.git,
+        }
+        if extra:
+            d.update(extra)
+        return d
+
+
+def build_context(paths: Sequence[Path], *, slo: Optional[str] = None, q_min: float = 0.99, filters=(),
+                  resamples: int = 2000, plan_dir: Optional[Path] = None, data_root: Optional[Path] = None,
+                  pareto_hazards=None, refstats=None, analytic_rk: bool = False, ledger_out: Optional[Path] = None) -> Context:
+    raw, sources, plan = load(paths)
+    ledger_path = None
+    if ledger_out is not None and len(raw):
+        L.write(raw, ledger_out)
+        ledger_path = str(ledger_out)
+    df = apply_filters(enrich(raw), filters)
+    ctx = Context(df=df, slo=slo or default_slo(df), q_min=q_min, sources=sources, plan_dir=plan_dir or plan,
+                  data_root=data_root or find_data_root(paths), filters=list(filters), resamples=resamples,
+                  pareto_hazards=list(pareto_hazards) if pareto_hazards else None, refstats=refstats,
+                  analytic_rk=analytic_rk)
+    ctx.git = git_info(Path(__file__).resolve().parent)
+    ctx.ledger_sha256 = ledger_hash(raw)
+    ctx.ledger_path = ledger_path
+    return ctx
+
+
+def write_sidecar(out_dir: Path, name: str, prov: dict) -> Path:
+    p = out_dir / f"{name}.json"
+    p.write_text(json.dumps(prov, indent=1, sort_keys=True, default=_jsonable) + "\n")
+    return p
+
+
+def _jsonable(x):
+    if isinstance(x, (np.integer,)):
+        return int(x)
+    if isinstance(x, (np.floating,)):
+        return None if not np.isfinite(x) else float(x)
+    if isinstance(x, (np.bool_,)):
+        return bool(x)
+    if isinstance(x, Path):
+        return str(x)
+    return str(x)
