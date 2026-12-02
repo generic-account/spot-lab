@@ -34,7 +34,7 @@ Read `CLAUDE.md` first: it covers how the user wants work run, and the binding s
 
   ```
   python -m tools.planner plan  experiments/f1f2_v3_llama70b_bf16.toml --stage shapes --out <D>/plan ...
-  python -m tools.planner size  <D>/plan --runs <D>/runs --workers N            # writes sizing.json
+  python -m tools.planner size  experiments/f1f2_v3_llama70b_bf16.toml --out <D>/plan --runs <D>/runs ...   # writes sizing.json
   python -m tools.planner plan  experiments/f1f2_v3_llama70b_bf16.toml --stage main --sizing <D>/plan/sizing.json --out <D>/plan ...
   python -m tools.planner run   <D>/plan --runs <D>/runs --workers N            # detached: setsid nohup … (may need user permission)
   python -m analysis report  <D>/runs --out <D>/report
