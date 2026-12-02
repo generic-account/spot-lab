@@ -42,8 +42,8 @@ fn scheduler(block_size: u32, model: &ModelSpec, hb: HandoffBytes) -> SchedulerC
     }
 }
 
-fn cluster(tp: u32) -> ClusterSpec {
-    let mut c: ClusterSpec = toml::from_str("hardware = \"h100\"").unwrap();
+fn cluster(tp: u32, hw: &str) -> ClusterSpec {
+    let mut c: ClusterSpec = toml::from_str(&format!("hardware = \"{hw}\"")).unwrap();
     c.parallel = ParallelConfig {
         tp,
         ..ParallelConfig::default()
@@ -52,10 +52,10 @@ fn cluster(tp: u32) -> ClusterSpec {
     c
 }
 
-fn handoff_bytes(model: &ModelSpec, tp: u32, block: u32, prompt: u32, hb: HandoffBytes) -> u64 {
+fn handoff_bytes(model: &ModelSpec, hw: &str, tp: u32, block: u32, prompt: u32, hb: HandoffBytes) -> u64 {
     let topo = DisaggTopology {
-        prefill: cluster(tp),
-        decode: cluster(tp),
+        prefill: cluster(tp, hw),
+        decode: cluster(tp, hw),
         kv_link_bw: Some(5e10),
     };
     let mut e = Engine::new(
@@ -72,11 +72,11 @@ fn handoff_bytes(model: &ModelSpec, tp: u32, block: u32, prompt: u32, hb: Handof
 
 fn main() {
     println!("model,block,prompt,legacy_bytes,sequence_bytes,delta_bytes,delta_pct");
-    for (name, tp, block) in [("llama-3-70b", 8, 16), ("deepseek-v4-flash", 8, 64)] {
+    for (name, hw, tp, block) in [("llama-3-70b", "h100", 8, 16), ("deepseek-v4-flash", "b200", 8, 64)] {
         let model = catalog::model(name).expect("catalog model");
         for prompt in [1000u32, 8000, 32000, 128000] {
-            let l = handoff_bytes(&model, tp, block, prompt, HandoffBytes::Legacy);
-            let s = handoff_bytes(&model, tp, block, prompt, HandoffBytes::Sequence);
+            let l = handoff_bytes(&model, hw, tp, block, prompt, HandoffBytes::Legacy);
+            let s = handoff_bytes(&model, hw, tp, block, prompt, HandoffBytes::Sequence);
             let d = s as i64 - l as i64;
             println!(
                 "{name},{block},{prompt},{l},{s},{d},{:.2}",
