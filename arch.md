@@ -988,8 +988,9 @@ networks_project/            fork of doublewordai/inference-lab (remote `upstrea
 | 8 | Decode migration: `Scheduler::take_request`, migration map, delivery on `rec:` completion, destination reservation, source release, kill handling at both ends | ~200 LOC | [T2] |
 | 9 | Multi-instance replicas + PP option A/B/C (§8.8) | prerequisite ~0.5–1 d; A ~0.5 d; B ~3–5 d; C 1.5–3 wk | [DEFER] |
 | A1 | AISim: make `Engine::iteration_dispatch()` and the `IterationDispatch` enum public, and add accessors `mixed_ops_supported()` and `nextn()`. Stored as `patches/aisim-A1.patch` and applied by `tools/fetch_aisim.sh`. **Done** (merged). | tiny | [CORE] |
-| 10 | `cancel_request(id)`: remove a request wherever it is in IL (queued, running at the next pass boundary, mid-handoff), releasing its KV. Used for timeouts and abandoned sessions. | small (to verify) | [CORE] |
-| 11 | `StepOutcome.committed: Vec<(request_id, tokens, t_end)>`, emitted when a pass's tokens commit (not rolled back). Source of TPOT, max gap, stall count and the T_gap timeout. | small | [CORE] |
+| 10 | `cancel_request(id)`: remove a request wherever it is in IL (queued, running at the next pass boundary, mid-handoff), releasing its KV. Used for timeouts and abandoned sessions. **Done** (merged): `CancelOutcome::{Removed, Deferred}`, plus `StepOutcome.cancelled`. | small | [CORE] |
+| 11 | `StepOutcome.committed: Vec<(request_id, tokens, t_end)>`, emitted when a pass's tokens commit (not rolled back). Source of TPOT, max gap, stall count and the T_gap timeout. **Done** (merged). | small | [CORE] |
+| 12 | A resume after preemption recomputes prompt + output and samples the next token in the same pass, as vLLM 0.32 does. **Done** (merged). The overload validation run now matches AISim on 100% of requests (TTFT and E2E within 1e-4). | small | [CORE] |
 
 ### 11.3 Build order with cut-line
 
@@ -1212,6 +1213,15 @@ Sources: AWS docs as of 2026-11-30 (URLs in the data report).
   runs (TPOT r1 was +8.8%). Preemptions match AISim request for request.
 - **Residual:** after a decode preemption IL re-prefills to `prompt + output − 1` and needs one extra
   decode step. vLLM recomputes `num_tokens` in the resume step (`sched/scheduler.py:1129`). Follow-up.
+
+### Rev 4.6 (Wave 2 merged)
+
+- **Merged into IL:** admission `full_sequence` default (vLLM ≥ 0.19 rule, which AISim ports), patch 4 (driver flows, NIC protocol sub-caps, `set_edge_capacity`, external endpoints), patch 10 (cancel), patch 11 (committed tokens), patch 12 (resume step). The IL suite has 357 tests.
+- **Merged into spotlab-core:** environment components and workload sources.
+- **Merged into spotlab:** the driver, the three CORE policies and `spotlab-run`. Its failure-free output is bit-identical to `spotlab-ff`.
+- **Pending:** wiring patches 4/10/11 into the driver (weight-load flows, timeout cancellation, TPOT/max-gap/T_gap).
+- **Deviation from §10.2:** the sweep runner is a Python process pool around `spotlab-run`, not in-process rayon. It is simpler and isolates failures, and AIC data loads in about 0.5 s per run, which is negligible against run length.
+- **Build:** a shared Cargo target directory via `tools/cargo_shared.sh` (see `docs/dev.md`).
 
 ### Rev 4.5 (first failure-free validation)
 
