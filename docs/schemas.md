@@ -357,7 +357,9 @@ on_demand_per_hour = 55.04
 ```
 
 - `dispatch_kind` and `mixed_ops_supported` are filled by the Rust probe (patch A1).
-- A tuple is usable for a workload iff it `compiles`, and every context bucket the workload reaches has `silicon_frac ≥ timing.silicon_frac_min` (§5).
+- A tuple is usable iff it compiles **and passes the probe queries**.
+- **Extrapolation is accepted and labeled** (user decision, 2026-12-01). The planner records, per run, the workload-weighted measured-data fraction: the share of priced work inside AISim's measured ranges.
+- `timing.silicon_frac_min` defaults to **0**. It is a sensitivity filter only, never a CORE rejection rule.
 
 ---
 
@@ -382,7 +384,7 @@ kv_block_size = 16
 kv_blocks = 0                        # explicit KV capacity in blocks; 0 = derive (never in validation)
 mixed_prefill = true
 prefix_caching = true
-silicon_frac_min = 0.9
+silicon_frac_min = 0.0               # sensitivity filter only; extrapolation is labeled, not rejected
 
 [workload]
 file = "data/workloads/mooncake-conv.request.jsonl.zst"
