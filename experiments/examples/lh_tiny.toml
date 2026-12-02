@@ -28,7 +28,7 @@ kv_block_size = 16
 kv_blocks = 0
 mixed_prefill = true
 prefix_caching = true
-silicon_frac_min = 0.2
+silicon_frac_min = 0.0
 
 [workload]
 file = "experiments/examples/data/mooncake-conversation-slice120.c131072.jsonl"

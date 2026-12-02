@@ -116,6 +116,28 @@ def test_silicon_coverage_over_context_range():
     assert "no_coverage_tuple" in reasons(check_role(rc(tp=2, replicas=4), ctx(coverage=_cov(), timing=tm)))
 
 
+def test_extrapolation_labeled_not_rejected():
+    # default silicon_frac_min = 0: low-silicon long context is accepted and labeled.
+    work = {("prefill", 1024 + 512): 1000.0, ("prefill", 100_000 + 512 - 512 % 1024): 1000.0, ("decode", 1536): 500.0}
+    r = check_role(rc(), ctx(coverage=_cov(), timing={"silicon_frac_min": 0.0}, max_unit=100_000))
+    assert r.ok and r.derived["silicon_min"] == pytest.approx(0.3)
+    cov = _cov().by_key[next(iter(_cov().by_key))]
+    # prefill: 1000 @0.82 + 1000 @0.3 ; decode: 500 @0.95  -> (820+300+475)/2500
+    assert cov.measured_frac(work) == pytest.approx((820 + 300 + 475) / 2500)
+    assert cov.measured_frac(work, ("prefill",)) == pytest.approx(0.56)
+    assert cov.measured_frac({("prefill", 200_000): 10.0}) == 0.0  # beyond every bucket: extrapolated
+    assert cov.measured_frac({}) is None
+    wl = dict(ctx(coverage=_cov()).workload, work=work)
+    c2 = ctx(coverage=_cov(), timing={"silicon_frac_min": 0.0}, max_unit=100_000)
+    c2.workload = wl
+    assert check_role(rc(), c2).derived["measured_frac"] == pytest.approx((820 + 300 + 475) / 2500)
+
+
+def test_workload_work_histogram():
+    w = C.workload_stats(str(EXAMPLE.parent / "data/mooncake-conversation-slice120.c131072.jsonl"))["work"]
+    assert w and {ph for ph, _ in w} == {"prefill", "decode"}
+
+
 def test_mixed_ops_and_coverage_memory():
     tm = {"silicon_frac_min": 0.0}
     assert "mixed_ops_unsupported" in reasons(check_role(rc(), ctx(coverage=_cov(mixed=False), timing=tm)))
@@ -168,6 +190,7 @@ def test_plan_example_and_determinism(tmp_path):
     assert sorted((l["meta"]["rep"], l["split"]) for l in lines) == [(0, "selection")] * 2 + [(1, "heldout")] * 2
     for l in lines:
         assert l["planner_key"] == Path(l["toml"]).stem
+        assert "measured_frac" in l["meta"] and l["meta"]["measured_frac"] is None  # coverage=[]: unknown
         assert l["meta"]["rep_seed"] == str(rep_seed(20261201, l["meta"]["rep"]))
     import pandas as pd
 

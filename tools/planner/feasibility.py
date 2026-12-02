@@ -147,7 +147,11 @@ def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
             smin = float(tm.get("silicon_frac_min", 0.0))
             worst, which = cov.silicon_over(max_unit)
             der["silicon_min"] = worst
-            if not (worst >= smin):
+            # Extrapolation is labeled (measured_frac), not rejected: silicon_frac_min > 0 is an
+            # opt-in sensitivity filter only (docs/schemas.md §4/§5).
+            phases = {"prefill": ("prefill",), "decode": ("decode",)}.get(rc.role, ("prefill", "decode"))
+            der["measured_frac"] = cov.measured_frac(ctx.workload.get("work") or {}, phases)
+            if smin > 0 and not (worst >= smin):
                 reasons.append(f"silicon_coverage:{worst:.3f}<{smin}")
             if tm.get("mixed_prefill", False) and cov.mixed_supported is False:
                 reasons.append("mixed_ops_unsupported")

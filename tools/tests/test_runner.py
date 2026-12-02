@@ -81,7 +81,11 @@ def test_budget_reduction_infeasible_skip_errors_and_resume(tmp_path, fake_bin):
     # FF spent = 16×5 + 16×500 − (4 infeasible tp1 runs × 5) = 8060 s; all LH would add 32 000 s.
     # Budget 2.5 h = 9000 s: reduction rule 1 (fix tp = 1) leaves 24 runnable LH runs × 5 s.
     spec = _spec(tmp_path, 2.5)
-    P.plan(spec, P.Options(root=ROOT, data_root=ROOT, out=tmp_path / "plan", coverage=[], shape_paths=SHAPES))
+    # Hermetic: no coverage (IL TOML fit only) and an empty data_root, so neither the checkout's
+    # data/coverage nor any other data/ can change feasibility. The runner re-plans for budget
+    # reduction from plan.json's options; coverage=[] must survive that round trip.
+    P.plan(spec, P.Options(root=ROOT, data_root=tmp_path / "nodata", out=tmp_path / "plan", coverage=[], shape_paths=SHAPES))
+    assert json.loads((tmp_path / "plan/plan.json").read_text())["options"]["coverage"] == []
     res = _runner(tmp_path, fake_bin).run()
     plan = json.loads((tmp_path / "plan/plan.json").read_text())
     assert plan["n_after_reduction"] == 4 and len(plan["reduction"]) == 1

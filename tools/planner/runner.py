@@ -251,7 +251,7 @@ class Runner:
         for i in range(1, len(rules) + 1):
             opts = P.Options(**{k: (Path(v) if k in ("root", "data_root", "out", "timing_dir", "systems") and v else v)
                                 for k, v in po.items() if k != "coverage"},
-                             coverage=[Path(p) for p in po["coverage"]] if po.get("coverage") else None)
+                             coverage=[Path(p) for p in po["coverage"]] if po.get("coverage") is not None else None)
             P.plan(Path(self.plan_summary["spec"]), opts, reduction=rules[:i])
             self.plan_summary = json.loads((Path(self.o.plan_dir) / "plan.json").read_text())
             lines = load_plan(self.o.plan_dir)

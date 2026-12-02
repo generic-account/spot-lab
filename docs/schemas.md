@@ -359,6 +359,7 @@ on_demand_per_hour = 55.04
 - `dispatch_kind` and `mixed_ops_supported` are filled by the Rust probe (patch A1).
 - A tuple is usable iff it compiles **and passes the probe queries**.
 - **Extrapolation is accepted and labeled** (user decision, 2026-12-01). The planner records, per run, the workload-weighted measured-data fraction: the share of priced work inside AISim's measured ranges.
+- `measured_frac` is written to every run's `plan.jsonl` meta and to the ledger column of the same name (null when no coverage tuple or no per-request lengths, e.g. session-form workloads). It is an **approximation**: priced work is token-weighted (prefill = input tokens at context ≈ input; decode = output tokens at context ≈ input + output/2), binned to 1024-token contexts, and each bin takes the `silicon_frac` of the coverage context bucket containing it (minimum over overlapping buckets; 0 beyond the last bucket). Batch composition and per-step time are ignored. P/D candidates weight the prefill role's value and the decode role's value by the workload's prefill/decode token totals.
 - `timing.silicon_frac_min` defaults to **0**. It is a sensitivity filter only, never a CORE rejection rule.
 
 ---

@@ -127,6 +127,7 @@ def row_for_run(run_dir: Path, entry: Optional[dict] = None) -> dict:
     }
     meta = entry.get("meta") or {}
     row.update(_meta_columns(meta))
+    row["measured_frac"] = meta.get("measured_frac")  # extrapolation label (null = unknown)
     m = _read_json(run_dir / "manifest.json")
     if m:
         row.update(

@@ -8,8 +8,10 @@
 #
 # The search also lists shapes that static feasibility rejects (TP 3 does not divide 8 GPUs or
 # the 32 attention heads; g6e/L40S has no IL hardware TOML), so candidates.parquet shows reasons.
-# silicon_frac_min is 0.2: under the per-bucket reading of schemas §4 the Llama-3.1-8B prefill
-# tuples fall to 0.23-0.35 silicon at 131k context (coverage.json), so 0.9 would reject all.
+# silicon_frac_min is 0 (default): extrapolation is labeled, not rejected. Every run's plan.jsonl
+# meta carries `measured_frac` (workload-weighted share of work inside AISim's measured ranges),
+# which the ledger keeps as the `measured_frac` column; set silicon_frac_min > 0 only as a
+# sensitivity filter.
 schema = "experiment.v2"
 name = "ff-tiny"
 model = "llama-3.1-8b"
@@ -28,7 +30,7 @@ kv_block_size = 16
 kv_blocks = 0
 mixed_prefill = true
 prefix_caching = true
-silicon_frac_min = 0.2
+silicon_frac_min = 0.0
 
 [workload]
 file = "experiments/examples/data/mooncake-conversation-slice120.c131072.jsonl"

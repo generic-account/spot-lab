@@ -133,6 +133,29 @@ class CovTuple:
                 which.append(f"{ph}[{lo},{hi}]={s:.3f}")
         return (worst if math.isfinite(worst) else math.nan), which
 
+    def measured_at(self, phase: str, ctx: int) -> float:
+        """Silicon (measured) fraction of the coverage bucket containing context ``ctx`` for ``phase``.
+
+        Several buckets may overlap (long_context.json lists one per batch range): take the
+        minimum. A context beyond every bucket of the phase is pure extrapolation: 0.0."""
+        vals = [s for ph, lo, hi, s in self.buckets if ph == phase and lo <= ctx <= hi]
+        return min(vals) if vals else 0.0
+
+    def measured_frac(self, work: Dict[Tuple[str, int], float], phases=("prefill", "decode")) -> Optional[float]:
+        """Workload-weighted share of priced work inside AISim's measured ranges (APPROXIMATION).
+
+        ``work`` maps (phase, context-bin centre) -> token weight (``workload_stats()["work"]``).
+        Each bin is scored with the silicon fraction of the coverage bucket that contains it, so
+        the result is only as fine as the coverage context buckets (and the 1024-token work bins);
+        it ignores batch composition, the interp/analytical split inside a bucket, and per-step
+        time (work is weighted by tokens, not seconds). ``phases`` restricts the roles served."""
+        num = den = 0.0
+        for (ph, c), w in work.items():
+            if ph in phases:
+                num += w * self.measured_at(ph, c)
+                den += w
+        return num / den if den > 0 else None
+
 
 def _buckets_from_points(points, ctx_key, phase, batch1_only=False):
     by_ctx: Dict[int, float] = {}
@@ -205,6 +228,9 @@ class CoverageIndex:
 
 
 # ------------------------------------------------------------------------------ workload
+WORK_BIN = 1024  # context bin width (tokens) of the work histogram behind measured_frac
+
+
 @lru_cache(maxsize=32)
 def workload_stats(path: str) -> dict:
     """meta + max unit tokens (max input+output over request-form lines; session form: meta
@@ -213,6 +239,7 @@ def workload_stats(path: str) -> dict:
     meta_p = _meta_path(p)
     meta = json.loads(meta_p.read_text()) if meta_p.exists() else {}
     max_unit = None
+    work: Dict[Tuple[str, int], float] = {}
     if meta.get("schema", "").startswith("workload.request") and p.exists():
         opener = _open_text(p)
         mx = 0
@@ -220,11 +247,18 @@ def workload_stats(path: str) -> dict:
             for line in f:
                 if line.strip():
                     r = json.loads(line)
-                    mx = max(mx, int(r["input_tokens"]) + int(r["output_tokens"]))
+                    i, o = int(r["input_tokens"]), int(r["output_tokens"])
+                    mx = max(mx, i + o)
+                    # prefill work: input tokens at context ~input; decode work: output tokens at
+                    # mean context input + output/2. Binned to WORK_BIN tokens (bin centre).
+                    for ph, c, w in (("prefill", i, i), ("decode", i + o // 2, o)):
+                        k = (ph, (c // WORK_BIN) * WORK_BIN + WORK_BIN // 2)
+                        work[k] = work.get(k, 0.0) + w
         max_unit = mx
     if max_unit is None:
         max_unit = int(meta.get("max_context", 0)) or None
-    return {"meta": meta, "max_unit_tokens": max_unit, "duration_s": meta.get("duration_s")}
+    # work is empty for session-form workloads (no per-request lengths): measured_frac is then null.
+    return {"meta": meta, "max_unit_tokens": max_unit, "duration_s": meta.get("duration_s"), "work": work}
 
 
 def _meta_path(p: Path) -> Path:

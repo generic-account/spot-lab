@@ -121,6 +121,22 @@ class Candidate:
                 r[f"{role}_{k}"] = v
         return r
 
+    def measured_frac(self, work: dict) -> Optional[float]:
+        """Workload-weighted share of priced work inside AISim's measured ranges (extrapolation
+        label, catalog.CovTuple.measured_frac). Prefill work is scored by the prefill role,
+        decode work by the decode role (aggregated: one role does both); the per-role values
+        are token-weighted by the workload. None when coverage or per-request lengths are missing."""
+        per = {r: res.derived.get("measured_frac") for r, res in self.results.items()}
+        if any(v is None for v in per.values()):
+            return None
+        if "aggregated" in per:
+            return round(float(per["aggregated"]), 4)
+        pre = sum(w for (ph, _), w in work.items() if ph == "prefill")
+        dec = sum(w for (ph, _), w in work.items() if ph == "decode")
+        if pre + dec <= 0:
+            return round((per["prefill"] + per["decode"]) / 2, 4)
+        return round((per["prefill"] * pre + per["decode"] * dec) / (pre + dec), 4)
+
     def spot_fleet(self) -> int:
         """Spot instances incl. spot standby (standby_market defaults to spot)."""
         n = 0
@@ -657,7 +673,7 @@ def options_dict(opts: Options) -> dict:
               "calibrated_rate", "shape_paths"):
         v = getattr(opts, k)
         d[k] = str(Path(v).resolve()) if isinstance(v, Path) else v
-    d["coverage"] = [str(Path(p).resolve()) for p in opts.coverage] if opts.coverage else None
+    d["coverage"] = [str(Path(p).resolve()) for p in opts.coverage] if opts.coverage is not None else None
     return d
 
 
@@ -718,7 +734,7 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
             runs[k].meta.setdefault("also_cells", []).append(meta.get("paired_cell"))
 
     def base_meta(cand, cell, mode, rep):
-        return {"experiment": spec["name"], "mode": mode, "rep": rep, "split": split_of(rep, n_sel),
+        return {"measured_frac": cand.measured_frac(ctx.workload.get("work") or {}), "experiment": spec["name"], "mode": mode, "rep": rep, "split": split_of(rep, n_sel),
                 "rep_seed": str(rep_seed(seed_base, rep)), "candidate_key": cand.key, "axes": cell.axes,
                 "robustness_alt": cell.alt, "headline_cell": cell.headline,
                 "regime_cycles": cell.regime_cycles, "expected_losses": cell.expected_losses,
