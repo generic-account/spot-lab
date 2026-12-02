@@ -113,3 +113,20 @@ def test_v3_shapes_carry_the_spec_axis():
     assert "spec" not in a.shape_table() and b.shape_table()["spec"] == "ngram-3"
     assert S3.shape_key(a) != S3.shape_key(b)
     assert b.shape().spec == "ngram-3"
+
+
+def test_ledger_candidate_columns_carry_role_spec():
+    """Review M4: the ledger's candidate columns name each role's speculation, and the planner
+    key of a spec candidate equals the Rust manifest's candidate_id rule (pinned values shared
+    with spotlab driver::build::manifest tests)."""
+    from analysis.ledger import candidate_columns
+    from tools.planner.ids import id_of
+    cand = {"policy": "drain", "aggregated": {"instance_type": "p5.48xlarge", "tp": 1, "replicas": 8,
+                                              "spot_fraction": 1.0}}
+    roles = {"aggregated": {"spec": {"method": "eagle3", "nextn": 3, "acceptance": [0.8, 0.5, 0.3]}}}
+    assert candidate_columns(cand, roles)["aggregated_spec"] == "eagle3-3"
+    assert candidate_columns(cand, {})["aggregated_spec"] == "off"
+    assert "aggregated_spec" not in candidate_columns(cand)
+    assert id_of(cand) == "895cd94d0623725c"
+    rcs = {"aggregated": RoleChoice("aggregated", "p5.48xlarge", 1, 1, 1, 8, 1.0, 0, False, spec="eagle3-3")}
+    assert id_of(P._id_table(cand, rcs)) == "4b21406856afd1c5"

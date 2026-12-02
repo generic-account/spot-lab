@@ -588,7 +588,7 @@ The expanded single-run config (`schema = "run.v2"`). Its keys, defaults and val
   "status": "ok | infeasible(<reason>) | error", "warnings": [] }
 ```
 
-`pair` is present only for event-conditioned runs. `commits` currently records only the spotlab build (`SPOTLAB_GIT_SHA`); AISim and AIC provenance come from the compiled spec and its sidecar. `candidate_id` hashes `[candidate]`, plus `[policy]` when present (migration parameters); `env_id` hashes `[environment]`, `[lifecycle]`, `[network]` and `provider`. `il_patches` is the driver's `IL_PATCHES` list. `timing.json` holds `wall_s`, `sim_s` and peak RSS, and is excluded from determinism checks.
+`pair` is present only for event-conditioned runs. `commits` currently records only the spotlab build (`SPOTLAB_GIT_SHA`); AISim and AIC provenance come from the compiled spec and its sidecar. `candidate_id` hashes `[candidate]`, plus `[policy]` when present (migration parameters), plus `candidate.spec = {role: "<method>-<nextn>"}` for roles with `[roles.<role>.spec]` (the planner's `spec` axis value; ids without speculation are unchanged); the ledger has a `<role>_spec` column; `env_id` hashes `[environment]`, `[lifecycle]`, `[network]` and `provider`. `il_patches` is the driver's `IL_PATCHES` list. `timing.json` holds `wall_s`, `sim_s` and peak RSS, and is excluded from determinism checks.
 
 ### 6.3 `summary.json` (always written; the estimator input)
 
