@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compile an AISim EngineSpec (bincode bytes) for one (model, system, backend,
-parallelism) tuple, for `aisim_probe` / `AisimPricer` (arch.md §8.5).
+parallelism) tuple, for `AisimPricer` (arch.md §8.5; the step-0 probe crate is archived).
 
 Run inside a venv with AISim installed at the pinned commit, e.g.
 
