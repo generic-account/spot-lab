@@ -97,7 +97,7 @@ fn scheduler(max_num_seqs: u32) -> SchedulerConfig {
         max_num_partial_prefills: 1,
         block_size: 16,
         gpu_memory_utilization: 0.9,
-        kv_cache_capacity: 2048 * model().kv_storage_bytes(16),
+        kv_cache_capacity: 2048 * model().kv_block_bytes(16),
         max_model_len: None,
         policy: SchedulingPolicy::FCFS,
         enable_preemption_free: false,

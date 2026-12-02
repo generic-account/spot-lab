@@ -86,6 +86,14 @@ fn id_of(s: &str) -> String {
     format!("{:016x}", key_hash(0, &[KeyPart::S(s)]))
 }
 
+/// KV capacity of `kv_blocks` scheduler blocks of `block_size` tokens: blocks are counted in
+/// [`ModelSpec::kv_block_bytes`] (the content KV of a block), the unit IL's KV manager uses.
+/// `kv_storage_bytes(block_size)` would add each windowed layer's per-request window state to
+/// every block and oversize capacity for sliding-window / auxiliary-state models.
+pub fn kv_capacity_bytes(model: &ModelSpec, kv_blocks: u64, block_size: u32) -> u64 {
+    kv_blocks * model.kv_block_bytes(block_size)
+}
+
 fn load_model(path: &Path) -> Result<ModelSpec, String> {
     let model: ModelSpec = toml::from_str(
         &std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?,
@@ -122,7 +130,7 @@ pub fn build_driver(
     let b_kv = blocks::hashing_block_size(sched.block_size);
     sched.block_size = b_kv;
     sched.max_model_len = Some(model.max_seq_len);
-    sched.kv_cache_capacity = cfg.engine.kv_blocks * model.kv_storage_bytes(b_kv);
+    sched.kv_cache_capacity = kv_capacity_bytes(&model, cfg.engine.kv_blocks, b_kv);
     // ---- roles, packing, fleet
     let roles_cfg = cfg.candidate.roles()?;
     let mut clusters = Vec::new();
@@ -736,4 +744,55 @@ pub fn manifest(
         "consumed": { "pool_events": consumed.0, "releases": consumed.1 },
         "status": status,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(window_layers: &str) -> ModelSpec {
+        let m: ModelSpec = toml::from_str(&format!(
+            r#"
+name = "kv-test"
+hidden_dim = 4096
+max_seq_len = 131072
+attention_precision = "bf16"
+[[weights]]
+precision = "bf16"
+active_params = 8000000000
+resident_params = 8000000000
+[[layers]]
+kind = "attention"
+count = 8
+heads = 32
+head_dim = 128
+kv_heads = 8
+kv_precision = "bf16"
+{window_layers}
+"#
+        ))
+        .unwrap();
+        m.validate().unwrap();
+        m
+    }
+
+    /// Capacity counts blocks of content KV only: sliding-window layers hold per-request window
+    /// state that must not be charged to every block (the 4.1x oversizing bug).
+    #[test]
+    fn kv_capacity_uses_block_bytes_not_storage_bytes() {
+        // Full-context only: both definitions agree (Llama-style GQA).
+        let full = model("");
+        let per_token = 2 * 8 * 8 * 128 * 2; // K+V · layers · kv_heads · head_dim · bf16
+        assert_eq!(full.kv_block_bytes(64), 64 * per_token);
+        assert_eq!(kv_capacity_bytes(&full, 1000, 64), 1000 * 64 * per_token);
+        assert_eq!(full.kv_storage_bytes(64), full.kv_block_bytes(64));
+        // Plus 24 sliding-window layers (window 1024): a 64-token block still holds only the 8
+        // full layers' content; storage at 64 tokens would also count 24 window layers (4x).
+        let swa = model(
+            "[[layers]]\nkind = \"attention\"\ncount = 24\nheads = 32\nhead_dim = 128\n\
+             kv_heads = 8\nwindow = 1024\nkv_precision = \"bf16\"",
+        );
+        assert_eq!(kv_capacity_bytes(&swa, 1000, 64), 1000 * 64 * per_token);
+        assert_eq!(swa.kv_storage_bytes(64), 4 * swa.kv_block_bytes(64));
+    }
 }
