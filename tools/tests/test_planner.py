@@ -676,3 +676,21 @@ def test_splice_copies_auto(tmp_path):
         cfg = P.run_config(lh, cand, cell, "failure_free", 0, [], _opts(tmp_path), t_end)
         # 120 s slice; covers t_end + the AWS refund horizon (3600 s)
         assert cfg["workload"]["composition"]["copies"] == P.splice_copies(120.0, t_end, 3600.0)
+
+
+# ----------------------------------------------------------------- spot-free candidates
+def test_spot_free_candidates_failure_free_only(tmp_path):
+    spec = _fail_spec(tmp_path)
+    txt = spec.read_text().replace("spot_fraction = [0.5, 1.0]", "spot_fraction = [0.0, 1.0]")
+    txt = txt.replace('policy = ["drain"]', 'policy = ["drain", "replay"]')
+    spec.write_text(txt)
+    s = P.plan(spec, _opts(tmp_path / "plan"))
+    # 4 fleets (tp x replicas) x spot {0, 1} x 2 policies = 16 feasible; per fleet the two
+    # spot-free candidates collapse to one policy.
+    assert sum("on_demand_duplicate" in r for r in s["reduction"]) == 4 and s["n_after_reduction"] == 12
+    lines = [json.loads(l) for l in (tmp_path / "plan/plan.jsonl").read_text().splitlines()]
+    cands = {c.candidate_key: c for c in __import__("pandas").read_parquet(tmp_path / "plan/candidates.parquet").itertuples()}
+    for l in lines:
+        free = cands[l["meta"]["candidate_key"]].aggregated_spot_fraction == 0.0
+        assert not (free and l["mode"] in ("long_horizon", "event_conditioned"))
+    assert any(cands[l["meta"]["candidate_key"]].aggregated_spot_fraction == 0.0 for l in lines if l["mode"] == "failure_free")

@@ -94,6 +94,7 @@ def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = 
     lp = runs / "ledger.parquet"
     df = L.build(runs)
     L.write(df, lp)
+    df = E.with_spot_free(df)  # all-on-demand candidates: failure-free rows stand in (no failure runs)
     out = runs / "report"
     out.mkdir(exist_ok=True)
     res = {"ledger_rows": len(df), "status": df["status"].value_counts().to_dict() if len(df) else {}}

@@ -298,6 +298,24 @@ def enumerate_candidates(spec: dict, ctx: Context) -> List[Candidate]:
     return out
 
 
+def dedup_on_demand(cands: List[Candidate]) -> Tuple[List[Candidate], List[str]]:
+    """Spot-free candidates (no spot instances, no spot standby) behave identically under every
+    recovery policy: keep the first policy table (candidate key order) per fleet."""
+    keep, seen, log = [], set(), []
+    for c in sorted(cands, key=lambda c: c.key):
+        if c.spot_fleet() == 0:
+            fleet = canonical_json({r: c.table[r] for r in ("aggregated", "prefill", "decode") if r in c.table}
+                                   | {"pd_ratio": c.table.get("pd_ratio", "")})
+            if fleet in seen:
+                log.append(f"on_demand_duplicate: {c.key} ({c.table['policy']}"
+                           f"{'@' + c.table['replace_at'] if c.table.get('replace_at') else ''})")
+                continue
+            seen.add(fleet)
+        keep.append(c)
+    order = {c.key: i for i, c in enumerate(cands)}
+    return sorted(keep, key=lambda c: order[c.key]), log
+
+
 def apply_reduction(cands: List[Candidate], spec: dict, rules: List[dict]) -> Tuple[List[Candidate], List[str]]:
     """Structured budget reduction rules (schemas §5 [budget].reduction_rules), in order."""
     log = []
@@ -923,6 +941,8 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
     reduction_log: List[str] = []
     if reduction:
         feasible, reduction_log = apply_reduction(feasible, spec, reduction)
+    feasible, od_log = dedup_on_demand(feasible)
+    reduction_log += od_log
     modes = spec["runs"]["modes"]
     failure_modes = [m for m in modes if m != "failure_free"]
     cells = expand_cells(spec, opts) if ("environment" in spec or not failure_modes) else []
@@ -985,13 +1005,16 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                     m.update(cell=cell.ff_key(cell.t_end_s), paired_cell=cell.key if failure_modes else "",
                              axes={k: v for k, v in cell.axes.items() if not k.startswith("environment.") or k == "environment.discount"})
                     add(cfg, m)
-            if "long_horizon" in modes and not cell.first_order_only:
+            # Spot-free candidates cannot be hit: their failure-mode runs equal the failure-free
+            # runs of the paired cell (same t_end and seeds); the estimators substitute those.
+            spot_free = cand.spot_fleet() == 0
+            if "long_horizon" in modes and not cell.first_order_only and not spot_free:
                 for rep in reps:
                     cfg = run_config(spec, cand, cell, "long_horizon", rep, universe, opts, cell.t_end_s)
                     m = base_meta(cand, cell, "long_horizon", rep)
                     m.update(cell=cell.key, ff_cell=cell.ff_key(cell.t_end_s), ec_cell=cell.ec_key)
                     add(cfg, m)
-            if "event_conditioned" in modes and not cell.alt:
+            if "event_conditioned" in modes and not cell.alt and not spot_free:
                 age_file = None
                 if cell.ec_hazard:
                     ref_cfg = run_config(spec, cand, cell, "long_horizon", 0, universe, opts, cell.t_end_s)

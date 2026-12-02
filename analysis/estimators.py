@@ -55,6 +55,53 @@ def ok_rows(df: pd.DataFrame, mode: Optional[str] = None, split: Optional[str] =
     return df[m]
 
 
+def spot_free_mask(df: pd.DataFrame) -> pd.Series:
+    """Rows of spot-free candidates (no spot instances, no spot standby in any role): the
+    environment cannot touch them, so the planner plans no failure-mode runs for them."""
+    m = pd.Series(True, index=df.index)
+    any_role = pd.Series(False, index=df.index)
+    for role in ("aggregated", "prefill", "decode"):
+        sf = f"{role}_spot_fraction"
+        if sf not in df.columns:
+            continue
+        has = df[sf].notna()
+        any_role |= has
+        sb = df[f"{role}_standby"].fillna(0) if f"{role}_standby" in df.columns else 0
+        mk = df[f"{role}_standby_market"].fillna("spot") if f"{role}_standby_market" in df.columns else "spot"
+        hit = (df[sf].fillna(0) > 0) | ((sb > 0) & (mk != "on_demand"))
+        m &= ~(has & hit)
+    return m & any_role
+
+
+def with_spot_free(df: pd.DataFrame) -> pd.DataFrame:
+    """Adds, for every long-horizon cell, the failure-free rows of spot-free candidates from its
+    paired failure-free cell as long-horizon rows (identical runs: same t_end and seeds, nothing
+    to kill), so c_F, regret, Pareto and CVaR include the all-on-demand option. Marked
+    ``spot_free_substitute``."""
+    if "mode" not in df.columns or not (df["mode"] == "long_horizon").any():
+        return df
+    lh = df[df["mode"] == "long_horizon"]
+    ff = df[(df["mode"] == "failure_free") & spot_free_mask(df)]
+    have = set(zip(lh["meta_cell"], lh[cand_col(df)]))
+    extra = []
+    for (cell, ff_cell), g in lh.groupby(["meta_cell", "meta_ff_cell"]):
+        rows = ff[ff["meta_cell"] == ff_cell].copy()
+        rows = rows[[(cell, c) not in have for c in rows[cand_col(df)]]]
+        if not len(rows):
+            continue
+        rows["mode"] = "long_horizon"
+        rows["meta_mode"] = "long_horizon"
+        rows["meta_cell"] = cell
+        rows["meta_ff_cell"] = ff_cell
+        for col in ("meta_regime_cycles", "meta_expected_losses", "meta_axes"):
+            if col in g.columns:
+                rows[col] = g[col].iloc[0]
+        rows["provider_losses"] = 0.0
+        rows["spot_free_substitute"] = True
+        extra.append(rows)
+    return pd.concat([df, *extra], ignore_index=True) if extra else df
+
+
 def J_of(rows: pd.DataFrame, slo: str) -> float:
     return ratio_of_sums(rows["cost"], rows[f"n_slo__{slo}"])
 
@@ -229,6 +276,8 @@ def first_order(
     """
     n_col = f"n_slo__{slo}"
     T = float((ff["t_end_s"] - ff["t_warm_s"]).iloc[0])
+    if not len(pairs):
+        pairs = pd.DataFrame(columns=["pair_id", "arm", "k", "cost", n_col])
     base = pairs[pairs["arm"] == "base"].set_index("pair_id")
     ev = pairs[pairs["arm"] == "event"].set_index("pair_id")
     common = base.index.intersection(ev.index)
@@ -296,10 +345,11 @@ def first_order_table(df: pd.DataFrame, cells: Sequence[Mapping], r_k_of, slo: s
             continue
         ff_c = ff_all[ff_all["meta_cell"] == cell["ff_cell"]]
         ec_c = ec_rows_of_cell(ec_all, cell)
+        free = set(ff_c.loc[spot_free_mask(ff_c), cc])
         for cand, ff in ff_c.groupby(cc, sort=True):
             pairs = ec_c[ec_c[cc] == cand]
-            rk = r_k_of(cand, cell)
-            if len(pairs) == 0 or rk is None:
+            rk = {} if cand in free else r_k_of(cand, cell)
+            if (len(pairs) == 0 and cand not in free) or rk is None:
                 continue
             fo = first_order(ff, pairs, rk, slo, resamples=resamples, seed=seed)
             out.append({"cell": cell["key"], cc: cand, "J": fo.J.value, "J_lo": fo.J.lo, "J_hi": fo.J.hi,
@@ -473,9 +523,10 @@ def first_order_regret(df: pd.DataFrame, cell: Mapping, r_k_of, slo: str, q_min:
         ff = ok_rows(df, "failure_free", split)
         ff = ff[ff["meta_cell"] == cell["ff_cell"]]
         ec = ec_rows_of_cell(ok_rows(df, "event_conditioned", split), cell)
+        free = set(ff.loc[spot_free_mask(ff), cc])
         for cand, g in ff.groupby(cc, sort=True):
-            rk = r_k_of(cand, cell)
-            if rk is None:
+            rk = {} if cand in free else r_k_of(cand, cell)
+            if rk is None or (cand not in free and not (ec[cc] == cand).any()):
                 continue
             rks[cand] = rk
             parts[split][cand] = _fo_parts(g, ec[ec[cc] == cand], slo)
@@ -486,7 +537,8 @@ def first_order_regret(df: pd.DataFrame, cell: Mapping, r_k_of, slo: str, q_min:
     def all_idx(pp):
         reps = sorted(set.intersection(*[set(p[0]) for p in pp.values()])) if pp else []
         ks = sorted(set().union(*[set(p[1]) for p in pp.values()])) if pp else []
-        js = {k: sorted(set.intersection(*[set((p[1].get(k) or {})) for p in pp.values()])) for k in ks}
+        # pair indices common to every candidate that has pairs at k (spot-free ones have none)
+        js = {k: sorted(set.intersection(*[set(p[1][k]) for p in pp.values() if p[1].get(k)])) for k in ks}
         return reps, js
 
     s_reps, s_js = all_idx(parts["selection"])
