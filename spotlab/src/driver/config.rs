@@ -195,8 +195,13 @@
 //! # process = "none" with the same seed_base / rep.
 //! process = { name = "event_conditioned", k = 2, j = 0,
 //!             t0_s = 3600.0,        # optional; default ec_t0(rep_seed, k, j, t_warm_s, t_end_s)
-//!             composition = { "p5.48xlarge|us-west-2c|spot" = 2 },   # default: k in the first role's spot pool
+//!             composition = { "p5.48xlarge|us-west-2c|spot" = 2 },   # optional, see below
 //!             age_file = "data/env/ref_stats.json" }   # or age_samples_s = [...]: victim refund ages
+//! # Composition default: drawn (keyed "ec_victims", per (k, j)) from the age_file's
+//! # compositions_by_k (spotlab-refstats' observed shock-cluster compositions); without them,
+//! # k in the fleet's only spot pool (more than one spot pool is an error). A pool with fewer
+//! # warm-start fleet slots than its victims is an error. The manifest records composition_from
+//! # ("config" | "refstats" | "single_spot_pool").
 //! # Both arms may carry [pair] (pair_id, arm, k, t0_index, t0_s, h_rec_s) for the manifest.
 //!
 //! # Test only: inline env.pool_events.v2 events.

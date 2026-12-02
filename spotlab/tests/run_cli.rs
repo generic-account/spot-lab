@@ -318,6 +318,60 @@ process = { name = "event_conditioned", k = 1, j = 3, t0_s = 25.0 }"#;
     }
 }
 
+/// Review finding 2: the event-conditioned victim composition is drawn from the reference
+/// statistics' observed cluster compositions (keyed per (k, j)), falls back to the fleet's only
+/// spot pool, and a pool with fewer exposed spot instances than its victims is an error.
+#[test]
+fn event_conditioned_composition_from_refstats() {
+    let dir = tmp("ec-comp");
+    let spot = "p5.48xlarge|us-east-1a|spot";
+    let comp = |out: &Path| {
+        let m = json(&out.join("manifest.json"));
+        let p = m["components"]["process"].clone();
+        (p["composition"].clone(), p["composition_from"].clone())
+    };
+    // No refstats, one spot pool (the fleet has 1 spot + 1 on-demand instance): k there.
+    let ec = r#"availability = "always"
+process = { name = "event_conditioned", k = 1, j = 0, t0_s = 25.0 }"#;
+    let out = dir.join("single");
+    run(&config_env(&dir, "drain", ec), &out);
+    assert_eq!(comp(&out), (serde_json::json!({ spot: 1 }), serde_json::json!("single_spot_pool")));
+
+    // refstats with observed compositions for k = 1: drawn from them.
+    let rs = dir.join("rs.json");
+    std::fs::write(
+        &rs,
+        format!(
+            r#"{{"schema":"refstats.v1","age_at_kill_s":[1800.0],
+               "compositions_by_k":{{"1":[{{"composition":{{"{spot}":1}},"count":3}}]}}}}"#
+        ),
+    )
+    .unwrap();
+    let ec = format!(
+        r#"availability = "always"
+process = {{ name = "event_conditioned", k = 1, j = 0, t0_s = 25.0, age_file = "{}" }}"#,
+        rs.display()
+    );
+    let out = dir.join("refstats");
+    run(&config_env(&dir, "drain", &ec), &out);
+    assert_eq!(comp(&out), (serde_json::json!({ spot: 1 }), serde_json::json!("refstats")));
+
+    // k with no observed cluster: error.
+    let ec2 = ec.replace("k = 1", "k = 2");
+    assert!(!try_run(&config_env(&dir, "drain", &ec2), &dir.join("bad-k")));
+    // k larger than the pool's exposed spot instances: error (no silent clipping).
+    let ec3 = r#"availability = "always"
+process = { name = "event_conditioned", k = 2, j = 0, t0_s = 25.0 }"#;
+    assert!(!try_run(&config_env(&dir, "drain", ec3), &dir.join("bad-n")));
+    // An on-demand pool in an explicit composition: error.
+    let ec4 = r#"availability = "always"
+process = { name = "event_conditioned", k = 1, j = 0, t0_s = 25.0, composition = { "p5.48xlarge|us-east-1a|on_demand" = 1 } }"#;
+    assert!(!try_run(&config_env(&dir, "drain", ec4), &dir.join("bad-od")));
+    if std::env::var_os("SPOTLAB_KEEP").is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 fn try_run(cfg: &Path, out: &Path) -> bool {
     Command::new(env!("CARGO_BIN_EXE_spotlab-run"))
         .arg(cfg)
