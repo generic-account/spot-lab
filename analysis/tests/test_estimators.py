@@ -156,6 +156,34 @@ def test_first_order_known_answer():
     assert fo.tail_rate_uncovered == pytest.approx(1e-6) and fo.label == "first-order"
 
 
+def _fo_ledger(dc_by_cand, ff_cost_by_cand, n_reps=4, n_pairs=6):
+    rows = []
+    for c, base in ff_cost_by_cand.items():
+        for r in range(n_reps):
+            rows.append(_row(c, r, "failure_free", base, 1000, 1000, "FF",
+                             split="selection" if r < n_reps // 2 else "heldout"))
+        for j in range(n_pairs):
+            split = "selection" if j < n_pairs // 2 else "heldout"
+            for arm, cost, n in (("base", 50.0, 500), ("event", 50.0 + dc_by_cand[c], 490)):
+                rows.append(_row(c, j, "event_conditioned", cost, n, 500, "EC", split=split, pair_id=f"{c}-1-{j}",
+                                 arm=arm, k=1, t0_index=j))
+    return pd.DataFrame(rows)
+
+
+def test_first_order_regret():
+    # Failure-free a is cheaper (100 vs 110); each k=1 event costs a +40 and b +1; at r_1 T = 1
+    # event per window: J_a = 140/990, J_b = 111/990 → c_A = a, c_F = b, regret = 29/990.
+    df = _fo_ledger({"a": 40.0, "b": 1.0}, {"a": 100.0, "b": 110.0})
+    cell = {"key": "E", "ff_cell": "FF", "ec_cell": "EC"}
+    r = E.first_order_regret(df, cell, lambda c, cl: {1: 1.0 / 86400.0}, SLO, 0.9, resamples=200)
+    assert r.c_A == "a" and r.c_F == "b" and r.estimator == "first-order"
+    assert r.regret.value == pytest.approx(29.0 / 990.0)
+    assert r.p_differ == pytest.approx(1.0) and not r.cA_violates_qmin
+    # Low hazard: the failure-free choice stands, zero regret.
+    r = E.first_order_regret(df, cell, lambda c, cl: {1: 1e-3 / 86400.0}, SLO, 0.9, resamples=50)
+    assert r.c_A == r.c_F == "a" and r.regret.value == 0.0
+
+
 FAKE_REFSTATS = r'''
 import json, sys
 a = sys.argv[1:]

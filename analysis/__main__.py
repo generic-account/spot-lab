@@ -1,6 +1,7 @@
 """CLI: python -m analysis {ledger,report} <runs/<experiment>> ...
 
-`report` writes <runs>/report/{failure_free,long_horizon,regret,pareto,cvar,robustness}.csv and
+`report` writes <runs>/report/{failure_free,long_horizon,regret,pareto,cvar,robustness,first_order,
+regret_first_order}.csv and
 report.json (whatever the ledger supports: failure-free tables always; regret, Pareto, CVaR and
 robustness once failure-run modes exist).
 """
@@ -131,6 +132,16 @@ def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = 
         fo = E.first_order_table(df, cells, rk_of, slo, resamples=resamples)
         fo.to_csv(out / "first_order.csv", index=False)
         res["first_order"] = fo.to_dict("records")
+        reg_fo = []
+        for cell in cells:
+            if cell.get("alt"):
+                continue
+            try:
+                reg_fo.append(E.first_order_regret(df, cell, rk_of, slo, q_min, resamples=resamples).as_dict())
+            except E.RefStatsError:
+                continue
+        pd.DataFrame(reg_fo).to_csv(out / "regret_first_order.csv", index=False)
+        res["regret_first_order"] = reg_fo
     (out / "report.json").write_text(json.dumps(res, indent=1, default=lambda x: None if isinstance(x, float) and math.isnan(x) else str(x)) + "\n")
     return res
 
