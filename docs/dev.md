@@ -1,20 +1,19 @@
 # SpotLab development conventions (agents and humans)
 
-## Building Rust: always use the shared cache
+## Building Rust: use tools/cargo_shared.sh (per-worktree target + shared sccache)
 
-- Use `tools/cargo_shared.sh` instead of `cargo`. All worktrees then share one target directory, `target-shared/` in the main checkout.
-- **What is shared:** registry dependencies (arrow, parquet, …) and aisim-core are built once and reused.
-  - aisim-core is reused because `spotlab/Cargo.toml` names it by an **absolute** path into the main checkout.
-  - aisim-core's `build.rs` records `CARGO_MANIFEST_DIR` in `rerun-if-changed`, so a per-worktree path would force a rebuild of roughly 15 minutes each time a different worktree built last.
-- **What is not shared:** path-dependency artifact hashes do not include the path, so the workspace crates (inference-lab, spotlab, spotlab-core) occupy the same artifact slots for every worktree. They **rebuild when a different worktree built last** (a few minutes). This is accepted.
-- **Builds:** `tools/cargo_shared.sh build --profile sim -p spotlab --bin spotlab-run`.
-  - It holds a lock for the duration of the build.
-  - It copies the built executables to `<worktree>/bin/`.
-  - **Run binaries from `<worktree>/bin/`, never from `target-shared/sim/`.** The unhashed paths there are overwritten by whichever worktree built last.
-- **Tests and other subcommands:** `tools/cargo_shared.sh test --profile sim -p spotlab-core`. Cargo's own lock on the target directory serializes concurrent invocations; that is expected and protects RAM.
-- **`third_party/`:** the script symlinks `third_party` to the main checkout's copy, so every worktree resolves aisim-core to the same path. Run `tools/fetch_aisim.sh` in the main checkout if it is missing.
-- **Settings:** always `--profile sim` and `-j 2` (the default via `CARGO_BUILD_JOBS`). The machine has about 15 GB RAM shared with other work, and a cold aisim-core build peaks around 2.3 GB.
-- **Cleanup:** `target-shared/` only grows. The coordinator prunes it occasionally with `cargo clean --profile sim` when idle.
+- Use `tools/cargo_shared.sh` instead of `cargo`. Each worktree builds into its own `<worktree>/target-sim/` (gitignored), so worktrees can never see each other's stale artifacts.
+- **Compile cache:** every rustc call goes through `sccache` (`~/.cargo/bin/sccache`, `cargo install sccache --locked`) with a cache shared by all worktrees at `<main checkout>/.sccache/` (gitignored, 30 GB cap). A fresh worktree therefore gets mostly cache hits (arrow/parquet/aisim-core etc.) instead of a 9-18 min cold build. Changed crates miss and recompile, so builds are never stale.
+  - The script starts the sccache server with the right env and restarts it if it was running against a different cache dir.
+  - aisim-core is a path dependency named by an **absolute** path into the main checkout (`third_party/` is symlinked into each worktree), so its cache key is identical across worktrees.
+- **Builds:** `tools/cargo_shared.sh build --profile sim -p spotlab --bin spotlab-run`. It copies built executables to `<worktree>/bin/`; run binaries from there.
+- **Tests and other subcommands:** `tools/cargo_shared.sh test --profile sim -p spotlab-core`.
+- **Concurrency:** at most 2 cargo invocations run at once across all worktrees (two flock slot files in `.sccache/locks/`); a third waits for a free slot. This protects RAM (about 15 GB shared; a cold aisim-core build peaks near 2.3 GB).
+- **Settings:** always `--profile sim` and `-j 2` (default via `CARGO_BUILD_JOBS`). The sim profile has `incremental = false` (incremental builds are not cacheable by sccache).
+- **Disk use:** each worktree's `target-sim/` is a full build tree (several GB). `.sccache/` is capped at 30 GB.
+- **Pruning:** `rm -rf <worktree>/target-sim` for a worktree you no longer need (a rebuild is fast thanks to sccache). Inspect the cache with `~/.cargo/bin/sccache --show-stats`; `sccache --zero-stats` resets counters; deleting `.sccache/` empties the cache.
+- **Fallback:** if sccache is not installed the script warns and uses the legacy scheme (shared `target-shared/`, global lock, clean on worktree switch).
+- **`target-shared/` is obsolete.** The coordinator will remove it once no worktree still uses the old script. Do not use it.
 
 ## Python
 

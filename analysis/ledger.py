@@ -45,6 +45,9 @@ def _read_toml(p: Path):
 def candidate_columns(cand: dict) -> dict:
     out = {"policy": cand.get("policy"), "pd_ratio": cand.get("pd_ratio") or "",
            "replace_at": cand.get("replace_at") or ("kill" if cand.get("policy") in ("drain", "replay") else "")}
+    # experiment.v3 identity keys (search-v3 §3.0); omitted at their defaults.
+    out["variant"] = cand.get("variant") or ""
+    out["scheduler_profile"] = cand.get("scheduler_profile") or "vllm_default"
     for role in ("aggregated", "prefill", "decode"):
         rc = cand.get(role)
         if not rc:
@@ -271,11 +274,57 @@ def check_timing_model(df: pd.DataFrame) -> None:
                                         f"({g['timing_model'].value_counts().to_dict()})")
 
 
-def build(runs_dir: Path) -> pd.DataFrame:
+def find_plan_dir(runs_dir: Path, entries: List[dict]) -> Optional[Path]:
+    """The main plan of a runs dir: the runner records ``plan_dir`` in each index entry; else
+    the conventional sibling ``<runs>/../plan``."""
+    for e in reversed(entries):
+        p = e.get("plan_dir")
+        if p and (Path(p) / "plan.jsonl").exists():
+            return Path(p)
+    p = Path(runs_dir).parent / "plan"
+    return p if (p / "plan.jsonl").exists() else None
+
+
+def plan_meta(plan_dir: Optional[Path]) -> Optional[dict]:
+    if plan_dir is None or not (Path(plan_dir) / "plan.jsonl").exists():
+        return None
+    out = {}
+    for l in (Path(plan_dir) / "plan.jsonl").read_text().splitlines():
+        if l.strip():
+            d = json.loads(l)
+            out[d["planner_key"]] = d.get("meta") or {}
+    return out
+
+
+def rejoin_meta(entries: List[dict], meta: Optional[dict]) -> List[dict]:
+    """search-v3 §3.11.4: meta comes from the main plan.jsonl by planner_key, not from the
+    executing index entry (a sizing probe that coincides with a main failure-free run gets the
+    main run's meta). Sizing probes not in the main plan are dropped: an N_min − 1 probe must not
+    become a candidate (e.g. pass the relaxed SLO and become c_A). Without a main plan, sizing
+    rows are dropped and other entries keep their own meta."""
+    out = []
+    for e in entries:
+        k = e.get("planner_key")
+        if meta is not None and k in meta:
+            e = dict(e, meta=meta[k])
+        elif (e.get("meta") or {}).get("stage") == "sizing":
+            continue
+        out.append(e)
+    return out
+
+
+def build(runs_dir: Path, plan_dir: Optional[Path] = None, *, rebill: bool = True) -> pd.DataFrame:
+    """Ledger rows of a runs dir. ``plan_dir``: the main plan whose meta the rows carry (default:
+    found from the index, `find_plan_dir`). ``rebill``: add the failure-free re-billed rows of
+    ff_rebill siblings (analysis.ff_rebill)."""
     runs_dir = Path(runs_dir)
     rows = []
     seen = set()
-    for e in read_index(runs_dir):
+    entries = read_index(runs_dir)
+    meta = plan_meta(plan_dir if plan_dir is not None else find_plan_dir(runs_dir, entries))
+    sizing_dirs = {(runs_dir / e["dir"]).resolve() for e in entries
+                   if e.get("dir") and (e.get("meta") or {}).get("stage") == "sizing"}
+    for e in rejoin_meta(entries, meta):
         d = runs_dir / e["dir"] if e.get("dir") else None
         if d is None:
             # Never launched (e.g. skipped: failure-free infeasible). Kept as a non-ok row so the
@@ -291,11 +340,15 @@ def build(runs_dir: Path) -> pd.DataFrame:
         rows.append(row_for_run(d, e))
         seen.add(d.resolve())
     for mf in sorted(runs_dir.glob("*/manifest.json")):
-        if mf.parent.resolve() not in seen:
+        if mf.parent.resolve() not in seen and mf.parent.resolve() not in sizing_dirs:
             rows.append(row_for_run(mf.parent))
     df = pd.DataFrame(rows)
     if len(df):
         df = df.sort_values(["planner_key", "run_id"], na_position="last", kind="stable").reset_index(drop=True)
+    if rebill and len(df):
+        from .ff_rebill import expand
+
+        df = expand(df)
     return df
 
 

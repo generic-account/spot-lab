@@ -18,7 +18,7 @@ pub mod simulator;
 pub mod spec;
 
 pub use engine::{
-    Engine, FailedRequest, FailureReason, HandoffStats, IterationInfo, Placement, PoolId,
+    Engine, FailedRequest, FailureReason, HandoffEnd, HandoffFlow, HandoffStats, IterationInfo, Placement, PoolId,
     RequestProgress, RequestTiming, StepKind, StepOutcome, Topology, WorkerEvent, WorkerId,
     WorkerState,
 };
@@ -228,6 +228,7 @@ mod tests {
             long_prefill_min_tokens: 262_144,
             balance_set: None,
             admission: Default::default(),
+            enable_prefix_caching: true,
         };
         let cluster = ClusterSpec {
             hardware,

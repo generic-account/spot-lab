@@ -2,16 +2,16 @@
 //! token delivery under P/D), 3 (`add_worker_at` / `join_worker_at`), 5
 //! (`take_unstarted`), 4 (driver flows), 6 (`Engine::memory`), 10 (`cancel_request`) and 11
 //! (committed tokens), 2 and 2b (step pricer; per-rank DP-attention
-//! batches), 14 (per-pool P/D scheduler configs), 16 (speculative
-//! decoding). A child module of the engine, so it can look inside workers'
-//! queues.
+//! batches), 14 (per-pool P/D scheduler configs), 15 (hand-off flow records,
+//! NIC hand-off per-flow cap), 16 (speculative decoding). A child module of
+//! the engine, so it can look inside workers' queues.
 
 use super::*;
 use crate::config::{
     DisaggTopology, FabricConfig, FabricLink, HardwareConfig, LayerClass, MemoryConfig,
     ParallelConfig, Precision, WeightStream,
 };
-use crate::kv_cache::ExternalEndpoint;
+use crate::kv_cache::{ExternalEndpoint, SharingMode};
 use crate::scheduler::SchedulingPolicy;
 use std::collections::HashMap;
 
@@ -64,6 +64,7 @@ fn scheduler(max_num_seqs: u32) -> SchedulerConfig {
         enable_cascade_attention: false,
         balance_set: None,
         admission: Default::default(),
+        enable_prefix_caching: true,
     }
 }
 
@@ -1374,7 +1375,9 @@ fn p4_external_endpoint_throughput_caps_its_flows() {
         .unwrap()
         .estimate_flow(&s3(), &Endpoint::Gpu(0), 1_000_000_000, None)
         .unwrap();
-    assert!(close(est, 1e9 / (2e9 / 4.0)), "{est}");
+    // SPOTLAB: patch 7. The estimate runs the allocator with the new flow
+    // added: wl:2 stays at its 0.2e9 cap and the other three share 1.8e9.
+    assert!(close(est, 1e9 / (1.8e9 / 3.0)), "{est}");
 }
 
 /// Flows share the engine's clock with requests: a weight load running
@@ -1445,6 +1448,182 @@ fn p4_handoffs_cross_the_nics_when_the_nic_names_a_protocol() {
     let done = completions(&run(&mut e));
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].num_output_tokens, 8);
+}
+
+// ----------------------------------------------------------------------
+// Patch 15: hand-off flow records and the NIC hand-off per-flow cap
+
+/// A P/D engine (one prefill, one decode worker, one GPU per node) whose
+/// NICs carry `extra` (e.g. a hand-off protocol and cap).
+fn disagg_nic(extra: &str) -> Engine {
+    let nic = format!("{NIC}{extra}");
+    let mut c = cluster(1, 1);
+    c.hardware.memory = Some(toml::from_str(&nic).unwrap());
+    let topo = DisaggTopology {
+        prefill: c.clone(),
+        decode: c,
+        kv_link_bw: Some(1e12),
+    };
+    Engine::new(
+        Topology::from_disagg(&topo, model(), scheduler(16))
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    )
+}
+
+/// `set_worker_deadline` tags hand-offs leaving a noticed worker; under
+/// `edf_within_class` the run completes and the deadline is accounted.
+#[test]
+fn p7_worker_deadline_tags_hand_offs_and_every_mode_runs() {
+    for mode in ["max_min", "weighted", "strict_priority", "edf_within_class"] {
+        let mut e = disagg_nic("handoff_protocol = \"rdma\"\n");
+        e.set_flow_sharing(SharingPolicy {
+            mode: SharingMode::parse(mode).unwrap(),
+            ..SharingPolicy::default()
+        })
+        .unwrap();
+        e.set_worker_deadline(0, 1e6);
+        e.submit(Request::new("a".into(), 0, 0.0, 512, 8));
+        e.submit(Request::new("b".into(), 0, 0.0, 256, 8));
+        let outcomes = run(&mut e);
+        let done = completions(&outcomes);
+        assert_eq!(done.len(), 2, "{mode}");
+        let s = e.flow_class_stats()[FlowClass::Handoff.idx()].1;
+        assert_eq!((s.completed, s.with_deadline, s.deadline_met), (2, 2, 2), "{mode}");
+        // Patch 15's hand-off records carry the deadline outcome and slowdown.
+        let h = handoffs(&outcomes);
+        assert_eq!(h.len(), 2, "{mode}");
+        for f in &h {
+            assert_eq!((f.deadline_t, f.deadline_met), (Some(1e6), Some(true)), "{f:?}");
+            assert!(close(f.slack_at_completion.unwrap(), 1e6 - f.end.unwrap()));
+            assert!(f.slowdown.unwrap() >= 1.0 - 1e-9, "{f:?}");
+        }
+    }
+}
+
+/// Driver flows report their class, deadline outcome and slowdown.
+#[test]
+fn p7_driver_flow_completion_records() {
+    let mut e = networked(2, 1, 2e9);
+    e.submit_flow("rec:a", s3(), Endpoint::Gpu(0), 1_000_000_000, None)
+        .unwrap();
+    e.submit_flow("wl:b", s3(), Endpoint::Gpu(1), 1_000_000_000, None)
+        .unwrap();
+    e.set_flow_deadline("rec:a", 0.75).unwrap();
+    assert!(e.set_flow_deadline("nope", 1.0).is_err());
+    let done = flow_done(&mut e);
+    assert_eq!(done.len(), 2);
+    let a = e.take_flow_stat("rec:a").unwrap();
+    assert_eq!(a.class, FlowClass::Rec);
+    // Two flows share the 2e9 store: 1 s each instead of 0.5 s alone.
+    assert!(close(a.slowdown, 2.0), "{a:?}");
+    assert_eq!(a.deadline_met, Some(false));
+    assert!(close(a.slack_at_completion.unwrap(), -0.25));
+    let b = e.take_flow_stat("wl:b").unwrap();
+    assert_eq!((b.class, b.deadline_met), (FlowClass::Wl, None));
+}
+
+fn handoffs(outcomes: &[StepOutcome]) -> Vec<HandoffFlow> {
+    outcomes.iter().flat_map(|o| o.handoffs.iter().cloned()).collect()
+}
+
+/// Over the NICs a hand-off runs at the source NIC's per-flow cap; its
+/// flow record (start, end, bytes, outcome) is reported when it drains.
+#[test]
+fn p15_nic_handoff_is_capped_and_recorded() {
+    let mut e = disagg_nic("handoff_protocol = \"rdma\"\nhandoff_flow_cap = 1e8\n");
+    assert!(e.memory().lock().unwrap().handoff_via_nics(0, 1));
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 8));
+    let outcomes = run(&mut e);
+    let done = completions(&outcomes);
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].num_output_tokens, 8);
+    let h = handoffs(&outcomes);
+    assert_eq!(h.len(), 1);
+    let f = &h[0];
+    assert_eq!((f.request_id.as_str(), f.from, f.to), ("a", 0, 1));
+    assert!(f.via_nics);
+    assert_eq!(f.outcome, Some(HandoffEnd::Delivered));
+    assert_eq!(f.bytes, model().kv_storage_bytes(512));
+    assert_eq!(f.bytes, e.handoff_stats().bytes);
+    let end = f.end.unwrap();
+    assert!(close(end - f.start, f.bytes as f64 / 1e8), "{f:?}");
+    assert!(close(end, done[0].first_token_time));
+    assert!(e.handoff_flows_in_flight().is_empty());
+}
+
+/// Default behavior: without a NIC hand-off protocol the cap is ignored
+/// and the hand-off keeps its template route (records are still made).
+#[test]
+fn p15_cap_without_handoff_protocol_changes_nothing() {
+    let mut capped = disagg_nic("handoff_flow_cap = 1e3\n");
+    let mut plain = disagg_nic("");
+    for e in [&mut capped, &mut plain] {
+        e.submit(Request::new("a".into(), 0, 0.0, 512, 8));
+    }
+    let (oc, op) = (run(&mut capped), run(&mut plain));
+    let (hc, hp) = (handoffs(&oc), handoffs(&op));
+    assert_eq!(hc.len(), 1);
+    assert!(!hc[0].via_nics);
+    assert_eq!(hc, hp);
+    assert!(hc[0].end.unwrap() - hc[0].start < 1.0);
+    assert_eq!(
+        completions(&oc)[0].completion_time,
+        completions(&op)[0].completion_time
+    );
+}
+
+/// The source killed mid-transfer: the flow record ends `SourceKilled`
+/// at the kill and the request fails without its first token.
+#[test]
+fn p15_source_kill_ends_the_handoff_record() {
+    let mut e = disagg_nic("handoff_protocol = \"rdma\"\nhandoff_flow_cap = 1e6\n");
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 8));
+    while e.handoffs_in_flight() == 0 {
+        e.step().unwrap();
+    }
+    let open = e.handoff_flows_in_flight();
+    assert_eq!(open.len(), 1);
+    assert_eq!((open[0].end, open[0].outcome), (None, None));
+    let kill_at = e.current_time();
+    e.kill_worker(e.entry_pool(), WorkerId(0)).unwrap();
+    let out = e.step().unwrap();
+    assert_eq!(out.failed.len(), 1);
+    assert_eq!(out.failed[0].request.num_output_tokens, 0);
+    assert_eq!(out.handoffs.len(), 1);
+    assert_eq!(out.handoffs[0].outcome, Some(HandoffEnd::SourceKilled));
+    assert!(close(out.handoffs[0].end.unwrap(), kill_at));
+    assert!(e.handoff_flows_in_flight().is_empty());
+}
+
+/// Hand-offs between GPUs of one node stay on the node's links even when
+/// its NIC names a hand-off protocol.
+#[test]
+fn p15_same_node_handoff_stays_intra_node() {
+    let mut c = cluster(2, 2);
+    c.hardware.memory = Some(
+        toml::from_str(&format!(
+            "{NIC}handoff_protocol = \"rdma\"\nhandoff_flow_cap = 1e3\n\
+             [[links]]\nname = \"nvlink\"\nfrom = \"gpu\"\nto = \"switch\"\nbandwidth = 4.5e11\n"
+        ))
+        .unwrap(),
+    );
+    let e = Engine::new(
+        Topology::aggregated(c, model(), scheduler(16))
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    );
+    let mut g = e.memory().lock().unwrap();
+    assert_eq!(g.node_of(0), g.node_of(1));
+    assert!(!g.handoff_via_nics(0, 1));
+    let nic = g.nic(0).unwrap().clone();
+    let nic_edges: Vec<_> = [&nic.tx, &nic.rx]
+        .iter()
+        .flat_map(|s| s.protocols.values().copied().chain([s.total]))
+        .collect();
+    let path = g.handoff_path(0, 1).unwrap();
+    assert!(!path.edges.is_empty());
+    assert!(path.edges.iter().all(|x| !nic_edges.contains(x)), "{path:?}");
 }
 
 // ----------------------------------------------------------------------

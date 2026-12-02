@@ -32,10 +32,25 @@ class RoleChoice:
     # IL ParallelConfig.dp_attention: attention data-parallel over the `tp` GPUs (tp ranks, each
     # holding its own sequences' full-head KV); experts still shard by `ep` | `tp` (patch 2b).
     dp_attention: bool = False
+    # experiment.v3 candidate-level shape axes (search-v3 §3.3/§3.1): engine variant ("" = the
+    # model's default / v2) and scheduler profile ("" = vllm_default / v2 explicit limits).
+    # Not part of the role table: they go to [candidate].variant / .scheduler_profile.
+    variant: str = ""
+    scheduler_profile: str = ""
     # Speculative decoding (planner `spec` axis, docs/design/specdec.md): "off" | "mtp-<n>" |
     # "eagle3-<n>" | "ngram-<n>". Not part of `[candidate.<role>]`: the run gets
     # `[roles.<role>.spec]` instead.
     spec: str = "off"
+
+    def shape(self) -> "RoleChoice":
+        """The replica-count-independent shape of this choice (search-v3 §3.4)."""
+        return RoleChoice(self.role, self.instance_type, self.tp, self.ep, self.pp, 0, 0.0, 0, self.dp_attention,
+                          self.variant, self.scheduler_profile, self.spec)
+
+    def shape_table(self) -> dict:
+        return {"instance_type": self.instance_type, "tp": int(self.tp), "ep": int(self.ep), "pp": int(self.pp),
+                "dp_attention": bool(self.dp_attention), "variant": self.variant,
+                "scheduler_profile": self.scheduler_profile or "vllm_default"}
 
     def table(self) -> dict:
         """The run.v2 `[candidate.<role>]` table (floats stay floats for stable ids). `dp_attention`
@@ -68,10 +83,38 @@ class Context:
     # catalog + GPU spec; no per-shape IL hardware TOML). "registry": the registry's IL hardware
     # name is written and its gpus_per_node must equal the instance's GPUs.
     il_hardware_mode: str = "auto"
+    # experiment.v3: engine variants by name (search-v3 §3.3); None = v2 (one model per experiment).
+    variants: Optional[Dict[str, "Variant"]] = None
+    v3: bool = False
     # experiment `[speculation]` (acceptance table, drafter_kv) and the model's EAGLE-3 draft
     # checkpoint config.json (registry `eagle3_draft_config`), if any.
     speculation: dict = field(default_factory=dict)
     eagle3_draft_config: Optional[dict] = None
+
+    def variant_of(self, name: str) -> "Variant":
+        if self.variants is not None and name in self.variants:
+            return self.variants[name]
+        if name:
+            raise KeyError(f"unknown variant {name!r}")
+        tm = self.timing
+        prec = (self.model_entry.get("precision") or {}).get(tm.get("precision", "bf16"), tm.get("precision", "bf16"))
+        return Variant("", self.model, self.model_entry.get("coverage_label"), prec,
+                       str(self.model_entry.get("il_toml", "")), "", self.model_entry.get("lifecycle_key"), "",
+                       "headline")
+
+
+@dataclass
+class Variant:
+    """One engine variant of a model (registry [models.<id>.variants.<name>])."""
+    name: str
+    model: ILModel
+    coverage_label: Optional[str]
+    coverage_precision: str
+    il_toml: str
+    kv_dtype: str
+    lifecycle_key: Optional[str]
+    checkpoint: str
+    role: str  # "headline" | "sensitivity"
 
 
 @dataclass
@@ -82,11 +125,82 @@ class RoleResult:
 
 
 def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
+    """Shape rules (`check_shape`) plus the replica-count rules (fleet ranges, packing)."""
+    sh = check_shape(rc.shape(), ctx)
+    if sh.derived.get("type_missing"):
+        return RoleResult(False, list(sh.reasons), {})
+    reasons = list(sh.reasons)
+    der = dict(sh.derived)
+    t = ctx.types[rc.instance_type]
+    if not 0.0 <= rc.spot_fraction <= 1.0:
+        reasons.append(f"spot_fraction_range:{rc.spot_fraction}")
+    if rc.standby < 0:
+        reasons.append("standby_negative")
+    # --- packing
+    if rc.tp >= 1 and t.gpus % rc.tp == 0:
+        rpi = t.gpus // rc.tp
+        der["replicas_per_instance"] = rpi
+        if rc.replicas < 1 or rc.replicas % rpi != 0:
+            reasons.append(f"packing:{rc.replicas}_replicas_not_multiple_of_{rpi}_per_instance")
+        else:
+            n = rc.replicas // rpi
+            der["instances"] = n
+            der["spot_instances"] = round_half_away(rc.spot_fraction * n)
+            der["standby_instances"] = rc.standby
+            der["gpus_total"] = (n + rc.standby) * t.gpus
+            if t.on_demand_per_hour is not None:
+                der["on_demand_usd_per_hour"] = (n + rc.standby) * t.on_demand_per_hour
+    # Shape-level derived values first, then the replica-level ones (v2 column order).
+    order = ["gpu", "gpus_per_instance", "replicas_per_instance", "instances", "spot_instances",
+             "standby_instances", "gpus_total", "on_demand_usd_per_hour"]
+    out = {k: der[k] for k in order if k in der}
+    out.update({k: v for k, v in der.items() if k not in out})
+    return RoleResult(not reasons, reasons, out)
+
+
+VLLM_DEFAULT = "vllm_default"
+KV_DERIVED = "kv_derived"
+BATCHED_DP_ALL2ALL = ("deepep_low_latency", "nixl_ep")
+
+
+def vllm_batch_defaults(ctx: Context, gpu: str, *, max_model_len: int, dp_attention: bool, ep: int,
+                        tp: int) -> dict:
+    """vLLM `EngineArgs.get_batch_defaults` at the experiment's backend_version (search-v3 §3.1):
+    {max_num_seqs, max_num_batched_tokens, batch_tier, vllm_version}. Raises KeyError when the
+    version or GPU has no tier entry in the registry. The limits are per DP rank (IL schedules each
+    DP-attention rank as its own worker with these limits)."""
+    tm = ctx.timing
+    ver = str(tm.get("backend_version", ""))
+    table = (ctx.registry.get("vllm_batch_tier") or {}).get(ver)
+    if table is None:
+        raise KeyError(f"no_tier_for_backend_version:{ver}")
+    tier = (table.get("gpu") or {}).get(gpu)
+    if tier is None:
+        raise KeyError(f"no_tier_for_gpu:{gpu}@{ver}")
+    v = table["tiers"][tier]
+    seqs, tokens = int(v["max_num_seqs"]), int(v["max_num_batched_tokens"])
+    if tm.get("performance_mode") == "throughput":
+        seqs, tokens = 2 * seqs, 2 * tokens
+    if dp_attention and ep > 1 and tp > 1 and tm.get("all2all_backend") in BATCHED_DP_ALL2ALL:
+        tokens = 256  # use_batched_dp_moe (v0.32.0 config/parallel.py)
+    tokens = min(seqs * int(max_model_len), tokens)
+    seqs = min(seqs, tokens)
+    return {"max_num_seqs": seqs, "max_num_batched_tokens": tokens, "batch_tier": tier, "vllm_version": ver}
+
+
+def check_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
+    """Replica-count-independent rules of one shape (search-v3 §3.4): TP vs heads and GPUs, EP,
+    HBM fit of one max unit, coverage tuple and measured_frac, IL hardware, scheduler limits (v3)."""
     reasons: List[str] = []
     der: dict = {}
     t = ctx.types.get(rc.instance_type)
     if t is None:
-        return RoleResult(False, [f"type_not_in_catalog:{rc.instance_type}"])
+        return RoleResult(False, [f"type_not_in_catalog:{rc.instance_type}"], {"type_missing": True})
+    try:
+        var = ctx.variant_of(rc.variant)
+    except KeyError:
+        return RoleResult(False, [f"unknown_variant:{rc.variant}"], {"type_missing": True})
+    model = var.model
     der["gpu"] = t.gpu
     der["gpus_per_instance"] = t.gpus
     # --- speculative decoding: model support (coverage gating below)
@@ -102,10 +216,6 @@ def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
         reasons.append("type_has_no_price")
     if rc.pp != 1:
         reasons.append(f"pp_deferred:{rc.pp}")
-    if not 0.0 <= rc.spot_fraction <= 1.0:
-        reasons.append(f"spot_fraction_range:{rc.spot_fraction}")
-    if rc.standby < 0:
-        reasons.append("standby_negative")
     # --- TP / EP
     if rc.tp < 1 or rc.tp > t.gpus:
         reasons.append(f"tp_exceeds_gpus:{rc.tp}>{t.gpus}")
@@ -115,36 +225,29 @@ def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
         # tp ranks of one GPU each, attention unsharded: heads need not divide tp.
         if rc.tp < 2:
             reasons.append(f"dp_attention_needs_tp:{rc.tp}")
+        if model.has_non_attention_kv:
+            # search-v3 §3.8: the DP-attention KV accounting below is GQA-only; models with
+            # compressed / MLA / state KV would get a vacuous fit. Rejected until the planner
+            # reads the IL TOML's full per-token KV bytes.
+            reasons.append("dp_attention_non_gqa_kv")
     else:
-        for h in sorted(set(ctx.model.attn_heads)):
+        for h in sorted(set(model.attn_heads)):
             if h % rc.tp != 0:
                 reasons.append(f"tp_not_divide_heads:{rc.tp}∤{h}")
-        for h in sorted(set(ctx.model.kv_heads)):
+        for h in sorted(set(model.kv_heads)):
             if h % rc.tp != 0:
                 reasons.append(f"tp_not_divide_kv_heads:{rc.tp}∤{h}")
-    dense = ctx.model_entry.get("family", "dense") == "dense" or not ctx.model.routed_experts
+    dense = ctx.model_entry.get("family", "dense") == "dense" or not model.routed_experts
     if dense:
         if rc.ep != 1:
             reasons.append(f"ep_on_dense:{rc.ep}")
     else:
         if rc.ep < 1 or rc.tp % rc.ep != 0:
             reasons.append(f"ep_not_divide_tp:{rc.ep}∤{rc.tp}")
-        if ctx.model.routed_experts % max(rc.ep, 1) != 0:
-            reasons.append(f"experts_not_divide_ep:{ctx.model.routed_experts}∤{rc.ep}")
-    # --- packing
+        if model.routed_experts % max(rc.ep, 1) != 0:
+            reasons.append(f"experts_not_divide_ep:{model.routed_experts}∤{rc.ep}")
     if rc.tp >= 1 and t.gpus % rc.tp == 0:
-        rpi = t.gpus // rc.tp
-        der["replicas_per_instance"] = rpi
-        if rc.replicas < 1 or rc.replicas % rpi != 0:
-            reasons.append(f"packing:{rc.replicas}_replicas_not_multiple_of_{rpi}_per_instance")
-        else:
-            n = rc.replicas // rpi
-            der["instances"] = n
-            der["spot_instances"] = round_half_away(rc.spot_fraction * n)
-            der["standby_instances"] = rc.standby
-            der["gpus_total"] = (n + rc.standby) * t.gpus
-            if t.on_demand_per_hour is not None:
-                der["on_demand_usd_per_hour"] = (n + rc.standby) * t.on_demand_per_hour
+        der["replicas_per_instance"] = t.gpus // rc.tp
     # --- IL hardware. "auto": spotlab-run derives it (GPU spec must exist). Explicit hardware:
     # the IL hardware's gpus_per_node must equal the instance's GPUs.
     il_hw = (ctx.registry.get("il_hardware") or {}).get(t.gpu)
@@ -161,21 +264,22 @@ def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
         raise ValueError(f"il_hardware_mode {ctx.il_hardware_mode!r}: 'auto' | 'registry'")
     # --- context (spotlab-run refuses meta.max_context != model.max_seq_len)
     meta_ctx = (ctx.workload.get("meta") or {}).get("max_context")
-    if meta_ctx is not None and int(meta_ctx) != ctx.model.max_seq_len:
-        reasons.append(f"workload_max_context:{meta_ctx}!={ctx.model.max_seq_len}")
-    max_unit = int(ctx.workload.get("max_unit_tokens") or ctx.model.max_seq_len)
+    if meta_ctx is not None and int(meta_ctx) != model.max_seq_len:
+        reasons.append(f"workload_max_context:{meta_ctx}!={model.max_seq_len}")
+    max_unit = int(ctx.workload.get("max_unit_tokens") or model.max_seq_len)
     der["max_unit_tokens"] = max_unit
     # --- coverage tuple, HBM fit, silicon coverage, mixed ops
     tm = ctx.timing
     b_kv = max(int(tm.get("kv_block_size", 16)), 16)
     der["block_size"] = b_kv
-    prec = (ctx.model_entry.get("precision") or {}).get(tm.get("precision", "bf16"), tm.get("precision", "bf16"))
+    prec = var.coverage_precision
+    label = var.coverage_label
     cov = None
     if ctx.coverage is not None:
-        cov = ctx.coverage.find(ctx.model_entry.get("coverage_label"), t.gpu, tm.get("backend", "vllm"), prec,
+        cov = ctx.coverage.find(label, t.gpu, tm.get("backend", "vllm"), prec,
                                 rc.tp, rc.ep, tm.get("backend_version"), tm.get("kv_block_size"), spec=spec_key)
         if cov is None:
-            reasons.append(f"no_coverage_tuple:{ctx.model_entry.get('coverage_label')}/{t.gpu}/tp{rc.tp}/ep{rc.ep}/{prec}"
+            reasons.append(f"no_coverage_tuple:{label}/{t.gpu}/tp{rc.tp}/ep{rc.ep}/{prec}"
                            + (f"/{rc.spec}" if spec_key[0] else ""))
         else:
             der["coverage_source"] = cov.source
@@ -207,12 +311,12 @@ def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
         # IL memory under DP-attention (ClusterSpec::resident_weight_bytes): weights once plus
         # the attention projections on every further rank; each rank holds whole sequences.
         tp = max(rc.tp, 1)
-        free = hbm * (1 - ctx.workspace_frac) - (ctx.model.weight_bytes
-                                                  + (tp - 1) * ctx.model.attn_weight_bytes) / tp
+        free = hbm * (1 - ctx.workspace_frac) - (model.weight_bytes
+                                                  + (tp - 1) * model.attn_weight_bytes) / tp
         der["fit_source"] = "il_toml_dp_attention"
-        per_tok = ctx.model.kv_bytes(1)
+        per_tok = model.kv_bytes(1)
         der["kv_tokens_per_replica"] = tp * int(max(free, 0) / per_tok) if per_tok > 0 else 0
-        need = ctx.model.kv_bytes(max_unit)
+        need = model.kv_bytes(max_unit)
         if free <= 0:
             reasons.append("hbm_fit:weights")
         elif need > free:
@@ -226,10 +330,10 @@ def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
             reasons.append(f"hbm_fit:kv_one_max_unit:{cov.kv_tokens_per_replica}<{max_unit}")
     else:
         tp = max(rc.tp, 1)
-        free = hbm * (1 - ctx.workspace_frac) - ctx.model.weight_bytes / tp
-        need = ctx.model.kv_bytes(max_unit) / tp
+        free = hbm * (1 - ctx.workspace_frac) - model.weight_bytes / tp
+        need = model.kv_bytes(max_unit) / tp
         der["fit_source"] = "il_toml"
-        per_tok = ctx.model.kv_bytes(1) / tp
+        per_tok = model.kv_bytes(1) / tp
         der["kv_tokens_per_replica"] = int(max(free, 0) / per_tok) if per_tok > 0 else 0
         if free <= 0:
             reasons.append("hbm_fit:weights")
@@ -244,16 +348,50 @@ def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
             if spec_key[0] == "eagle3" and dcfg is None:
                 reasons.append("spec_unsupported:eagle3_no_draft_config")
             else:
-                kv_extra, wbytes = S.drafter_bytes(ctx.model, spec_key[0], dcfg)
+                kv_extra, wbytes = S.drafter_bytes(model, spec_key[0], dcfg)
                 tp = max(rc.tp, 1)
-                per_tok = ctx.model.kv_bytes(1) / (1 if rc.dp_attention else tp)
+                per_tok = model.kv_bytes(1) / (1 if rc.dp_attention else tp)
                 der["drafter_kv_bytes_per_token"] = kv_extra
                 der["drafter_weight_bytes"] = wbytes
                 der["kv_tokens_per_replica"] = S.adjust_capacity(
                     int(der["kv_tokens_per_replica"]), per_tok, 1 if rc.dp_attention else tp, kv_extra, wbytes)
     kvb = int(tm.get("kv_blocks", 0) or 0)
     der["kv_blocks"] = kvb if kvb > 0 else int(der.get("kv_tokens_per_replica", 0)) // b_kv
+    if ctx.v3:
+        _scheduler_limits(rc, ctx, t.gpu, model, der, reasons)
     return RoleResult(not reasons, reasons, der)
+
+
+def _scheduler_limits(rc: RoleChoice, ctx: Context, gpu: str, model: ILModel, der: dict, reasons: List[str]) -> None:
+    """experiment.v3 scheduler limits per shape (search-v3 §3.1): integer [timing] overrides,
+    else vLLM's per-hardware defaults; `kv_derived` caps max_num_seqs at KV capacity / the mean
+    reserved footprint (input + output tokens per request, vLLM full-sequence admission)."""
+    tm = ctx.timing
+    seqs_t = tm.get("max_num_seqs", VLLM_DEFAULT)
+    tok_t = tm.get("max_batched_tokens", VLLM_DEFAULT)
+    d = None
+    if VLLM_DEFAULT in (seqs_t, tok_t) or rc.scheduler_profile == KV_DERIVED:
+        try:
+            d = vllm_batch_defaults(ctx, gpu, max_model_len=model.max_seq_len, dp_attention=rc.dp_attention,
+                                    ep=rc.ep, tp=rc.tp)
+        except KeyError as e:
+            reasons.append(f"vllm_default:{e.args[0]}")
+            return
+        der["batch_tier"] = d["batch_tier"]
+        der["vllm_version"] = d["vllm_version"]
+    seqs = d["max_num_seqs"] if seqs_t == VLLM_DEFAULT else int(seqs_t)
+    tokens = d["max_num_batched_tokens"] if tok_t == VLLM_DEFAULT else int(tok_t)
+    if rc.scheduler_profile == KV_DERIVED:
+        foot = ctx.workload.get("mean_unit_tokens")
+        if not foot:
+            reasons.append("kv_derived_needs_request_lengths")
+            return
+        kv = int(der.get("kv_tokens_per_replica", 0))
+        if rc.dp_attention:
+            kv //= max(rc.tp, 1)  # the limits apply per DP rank
+        seqs = max(1, min(seqs, int(kv // float(foot))))
+    der["max_num_seqs"] = int(seqs)
+    der["max_num_batched_tokens"] = int(tokens)
 
 
 def check_pair(p: RoleChoice, d: RoleChoice, rp: RoleResult, rd: RoleResult) -> List[str]:

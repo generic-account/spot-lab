@@ -1,4 +1,11 @@
-"""CLI: python -m tools.planner {plan,calibrate,run,budget} ..."""
+"""CLI: python -m tools.planner {plan,calibrate,size,run,budget} ...
+
+experiment.v3 staging (docs/design/search-v3.md §3.11):
+
+    plan <spec> --out <plan> --stage shapes          shapes.parquet + shapes.json (prints the table)
+    size <spec> --out <plan> --runs <runs>           failure-free N_min probes -> <plan>/sizing.json
+    plan <spec> --out <plan> --stage main --sizing <plan>/sizing.json
+"""
 from __future__ import annotations
 
 import argparse
@@ -48,6 +55,8 @@ def _plan_opts(a) -> P.Options:
         shape_paths=json.loads(Path(a.shape_paths).read_text()) if a.shape_paths else None,
         il_hardware=a.il_hardware, refstats_bin=_refstats_bin(a),
         refstats_horizon_s=a.refstats_horizon_days * 86400.0,
+        stage=getattr(a, "stage", "main"), sizing=Path(a.sizing).resolve() if getattr(a, "sizing", None) else None,
+        spotlab_bin=Path(a.spotlab_bin).resolve() if getattr(a, "spotlab_bin", None) else None,
     )
 
 
@@ -61,6 +70,41 @@ def _refstats_bin(a):
 
     b = default_refstats_bin()
     return b.resolve() if b.exists() else None
+
+
+def shape_table_text(doc: dict) -> str:
+    """The shapes stage as a fixed-width table (one row per role x shape)."""
+    cols = [("role", "role"), ("instance_type", "type"), ("tp", "tp"), ("ep", "ep"), ("dp_attention", "dpa"),
+            ("variant", "variant"), ("scheduler_profile", "profile"), ("feasible", "ok"),
+            ("max_num_seqs", "seqs"), ("max_num_batched_tokens", "tokens"), ("batch_tier", "tier"),
+            ("kv_tokens_per_replica", "kv_tok/repl"), ("measured_frac", "meas"), ("on_demand_per_hour", "$/h"),
+            ("shape_key", "shape_key"), ("reasons", "reasons / dominated_by")]
+
+    def fmt(r, k):
+        v = r.get(k)
+        if k == "reasons":
+            v = ";".join(x for x in (r.get("reasons") or "",
+                                     f"dominated_by:{r['dominated_by']}" if r.get("dominated_by") else "") if x)
+        if v is None or (isinstance(v, float) and v != v) or v == "":
+            return "-"
+        if isinstance(v, bool):
+            return "yes" if v else "no"
+        if isinstance(v, float):
+            return f"{v:.3g}" if k == "measured_frac" else f"{v:g}"
+        return str(v)
+
+    rows = [[fmt(r, k) for k, _ in cols] for r in doc["rows"]]
+    w = [max([len(h)] + [len(x[i]) for x in rows]) for i, (_, h) in enumerate(cols)]
+    lines = ["  ".join(h.ljust(w[i]) for i, (_, h) in enumerate(cols)).rstrip()]
+    lines += ["  ".join(x[i].ljust(w[i]) for i in range(len(cols))).rstrip() for x in rows]
+    lines.append(f"\n{doc['n_shapes']} shapes, {doc['n_statically_feasible']} statically feasible, "
+                 f"{doc['n_feasible']} after exact dominance; pool universe {len(doc['pool_universe'])} pools; "
+                 f"{len(doc['cells'])} cells (t_end_s {sorted({c['t_end_s'] for c in doc['cells']})})")
+    for x in doc.get("dominance") or []:
+        lines.append(f"  {x}")
+    for x in doc.get("warnings") or []:
+        lines.append(f"  warning: {x}")
+    return "\n".join(lines)
 
 
 def main(argv=None) -> int:
@@ -84,9 +128,20 @@ def main(argv=None) -> int:
         p.add_argument("--refstats-bin", help="spotlab-refstats (default: $SPOTLAB_REFSTATS or <checkout>/bin/, if present)")
         p.add_argument("--no-refstats", action="store_true", help="no reference statistics / victim age files")
         p.add_argument("--refstats-horizon-days", type=float, default=365.0)
+        p.add_argument("--spotlab-bin", help="spotlab-run whose sha256 sizing.json records / must match "
+                                             "(default: <checkout>/bin/spotlab-run)")
 
-    p = sub.add_parser("plan", help="experiment.v2 → candidates.parquet + run.v2 TOMLs")
+    p = sub.add_parser("plan", help="experiment.v2/v3 → candidates.parquet + run.v2 TOMLs")
     plan_args(p)
+    p.add_argument("--stage", choices=("shapes", "main"), default="main",
+                   help="v3: 'shapes' writes shapes.parquet/shapes.json only (no runs)")
+    p.add_argument("--sizing", help="v3 fleet.mode = 'headroom': sizing.json from `size`")
+    p = sub.add_parser("size", help="v3: failure-free N_min per shape -> <out>/sizing.json (runs spotlab-run)")
+    plan_args(p)
+    p.add_argument("--runs", type=Path, required=True, help="the experiment's runs dir (probes are reused)")
+    p.add_argument("--bin", default=str(_default_bin()))
+    p.add_argument("--workers", type=int, default=3)
+    p.add_argument("--capacity-probe-units", type=int, default=1)
     p = sub.add_parser("calibrate", help="resolve rate = 'calibrate' with saturation runs")
     plan_args(p)
     p.add_argument("--bin", default=str(_default_bin()))
@@ -110,8 +165,20 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if a.cmd == "plan":
         s = P.plan(a.spec, _plan_opts(a))
+        if a.stage == "shapes":
+            print(shape_table_text(s))
+            return 0
         print(json.dumps({k: s[k] for k in ("experiment", "n_candidates", "n_feasible", "n_runs", "n_runs_by_mode",
                                             "n_unsupported", "warnings")}, indent=1))
+    elif a.cmd == "size":
+        from . import sizing as SZ
+
+        o = _plan_opts(a)
+        o.spotlab_bin = o.spotlab_bin or Path(a.bin).resolve()
+        fn = SZ.runner_run_fn(o.out, a.runs, Path(a.bin), workers=a.workers)
+        r = SZ.size(a.spec, o, fn, n_cap=a.capacity_probe_units)
+        print(json.dumps({k: {kk: vv for kk, vv in u.items() if kk != "probes"} for k, u in r["units"].items()},
+                         indent=1))
     elif a.cmd == "calibrate":
         o = _plan_opts(a)
         fn = CAL.binary_run_fn(Path(a.bin), o.out / "calibration_runs")

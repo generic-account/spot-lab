@@ -1,42 +1,87 @@
 #!/usr/bin/env bash
-# Shared Cargo build cache for all SpotLab worktrees (see docs/dev.md).
+# Per-worktree cargo target dirs + shared sccache (see docs/dev.md).
 #
-# Usage:  tools/cargo_shared.sh build <cargo build args...>   # locked build, binaries copied to <worktree>/bin/
-#         tools/cargo_shared.sh <any other cargo subcommand> ... # plain cargo with the shared target dir
+# Usage:  tools/cargo_shared.sh build <cargo build args...>   # build, binaries copied to <worktree>/bin/
+#         tools/cargo_shared.sh <any other cargo subcommand> ... # cargo with the same env and RAM slots
 #
-# Why: every worktree used to cold-build aisim-core + arrow/parquet (9-18 min, ~2.3 GB RAM). A shared
-# CARGO_TARGET_DIR builds dependencies once. Artifacts are keyed by package id/features/profile, so
-# different worktrees' versions of inference-lab/spotlab coexist without eviction. Only the unhashed
-# "uplifted" binaries (target/<profile>/<bin>) are shared names, so `build` holds a lock while it builds
-# and copies this build's executables into the worktree's own bin/ - always run binaries from there.
+# Each worktree builds into its own <worktree>/target-sim. rustc invocations go through sccache with a
+# cache shared by all worktrees (<main>/.sccache), so a fresh worktree gets mostly cache hits instead of
+# a 9-18 min cold build. At most 2 cargo invocations run concurrently (RAM), via two flock slot files.
+# If sccache is missing, falls back to the old scheme (one shared target-shared/ + global lock + clean).
 set -euo pipefail
 
 MAIN=/home/generic-account/Documents/networks_project
-export CARGO_TARGET_DIR="${SPOTLAB_TARGET_DIR:-$MAIN/target-shared}"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 WT="$(git rev-parse --show-toplevel)"
+SCCACHE="${SCCACHE_BIN:-$HOME/.cargo/bin/sccache}"
+[ -x "$SCCACHE" ] || SCCACHE="$(command -v sccache || true)"
 
-# Same real AISim path in every worktree -> identical package id -> aisim-core is built once.
+# Same real AISim path in every worktree -> identical package id/path -> good cache keys.
 if [ ! -e "$WT/third_party" ]; then ln -s "$MAIN/third_party" "$WT/third_party"; fi
-mkdir -p "$CARGO_TARGET_DIR" "$WT/bin"
+mkdir -p "$WT/bin"
 
-if [ "${1:-}" != "build" ]; then
-  exec cargo "$@"
+if [ -n "$SCCACHE" ] && [ -x "$SCCACHE" ]; then
+  MODE=sccache
+  export CARGO_TARGET_DIR="${SPOTLAB_TARGET_DIR:-$WT/target-sim}"
+  export RUSTC_WRAPPER="$SCCACHE"
+  export SCCACHE_DIR="$MAIN/.sccache"
+  export SCCACHE_CACHE_SIZE="30G"
+  export CARGO_INCREMENTAL=0
+  mkdir -p "$SCCACHE_DIR/locks"
+  # Server keeps the env it was started with; restart if it points at a different cache dir.
+  if loc="$("$SCCACHE" --show-stats 2>/dev/null | grep -i '^Cache location' || true)" && [ -n "$loc" ]; then
+    case "$loc" in *"$SCCACHE_DIR"*) ;; *)
+      echo "cargo_shared: sccache server uses a different dir ($loc); restarting" >&2
+      "$SCCACHE" --stop-server >/dev/null 2>&1 || true ;;
+    esac
+  fi
+  "$SCCACHE" --start-server >/dev/null 2>&1 || true
+else
+  MODE=legacy
+  echo "cargo_shared: WARNING sccache not found (cargo install sccache --locked); using legacy shared target-shared/ with global lock" >&2
+  export CARGO_TARGET_DIR="${SPOTLAB_TARGET_DIR:-$MAIN/target-shared}"
 fi
-shift
-exec flock "$CARGO_TARGET_DIR/.spotlab-build.lock" bash -c '
-  set -euo pipefail
-  wt="$1"; shift
+mkdir -p "$CARGO_TARGET_DIR"
+
+run_cargo() {  # $@ = cargo args; for "build", copies executables to $WT/bin
+  if [ "${1:-}" != "build" ]; then cargo "$@"; return; fi
+  shift
   cargo build --message-format=json-render-diagnostics "$@" \
-    | python3 -I -c "
+    | python3 -I -c '
 import json, shutil, sys, os
 dst = sys.argv[1]
 for line in sys.stdin:
     try: m = json.loads(line)
     except ValueError: continue
-    exe = m.get(\"executable\") if m.get(\"reason\") == \"compiler-artifact\" else None
+    exe = m.get("executable") if m.get("reason") == "compiler-artifact" else None
     if exe:
         shutil.copy2(exe, os.path.join(dst, os.path.basename(exe)))
-        print(\"copied\", os.path.basename(exe), \"->\", dst, file=sys.stderr)
-" "$wt/bin"
-' _ "$WT" "$@"
+        print("copied", os.path.basename(exe), "->", dst, file=sys.stderr)
+' "$WT/bin"
+}
+
+if [ "$MODE" = legacy ]; then
+  # Old behavior: one global lock; clean workspace crates when a different worktree built last.
+  exec 9>"$CARGO_TARGET_DIR/.spotlab-build.lock"
+  flock 9
+  marker="$CARGO_TARGET_DIR/.last_builder"
+  if [ "$(cat "$marker" 2>/dev/null || true)" != "$WT" ]; then
+    echo "cargo_shared: last builder was $(cat "$marker" 2>/dev/null || echo none), now $WT; cleaning workspace crates" >&2
+    cargo clean --profile sim -p inference-lab -p spotlab-core -p spotlab
+  fi
+  printf "%s\n" "$WT" > "$marker"
+  run_cargo "$@"
+  exit
+fi
+
+# 2-slot limit on concurrent cargo invocations: take the first free slot lock, else poll.
+SLOT_DIR="$SCCACHE_DIR/locks"
+while :; do
+  for i in 0 1; do
+    exec 9>"$SLOT_DIR/slot$i.lock"
+    if flock -n 9; then break 2; fi
+    exec 9>&-
+  done
+  sleep 2
+done
+run_cargo "$@"

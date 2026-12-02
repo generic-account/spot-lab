@@ -1,0 +1,43 @@
+# nvidia/Llama-3.1-70B-Instruct-FP8 (TensorRT Model Optimizer, static FP8: per-tensor FP32
+# weight and input scales, FP8 KV cache with per-layer k/v scales; lm_head excluded).
+# Planner registry variant "fp8" (sensitivity; docs/design/search-v3.md §3.3). vLLM v0.32.0
+# resolves `--kv-cache-dtype auto` from the checkpoint's kv_cache_quant_algo = FP8: KV is FP8,
+# 2 x 80 x 8 x 128 x 1 B = 163,840 B/token.
+#
+# Bytes (= resident bytes = bytes fetched at launch):
+#   FP8 Linear layers: 80 x (2 x 8192^2 + 2 x 8192 x 1024 + 3 x 8192 x 28672)
+#     = 68,451,041,280 params x 1 B
+#   BF16: embed_tokens + lm_head 2 x 128,256 x 8,192 + RMSNorms 1,318,912
+#     = 2,102,665,216 params x 2 B
+#   FP32 scales: weight + input scale per Linear (80 x 7 x 2) + k/v scale per layer (80 x 2)
+#     = 1,280 values x 4 B = 5,120 B
+#   total 72,656,376,832 B.
+# Replaces catalog/models/llama-3-70b-fp8.toml for planning: that file has max_seq_len 8192.
+
+name = "Llama-3.1-70B-FP8"
+hidden_dim = 8192
+max_seq_len = 131072
+attention_precision = "fp8"
+
+[[weights]]
+precision = "fp8"
+active_params = 68451041280
+resident_params = 68451041280
+
+[[weights]]
+precision = "bf16"
+active_params = 2102665216
+resident_params = 2102665216
+
+[[weights]]
+precision = "fp32"      # per-tensor weight / input / KV scales
+active_params = 1280
+resident_params = 1280
+
+[[layers]]
+kind = "attention"
+count = 80
+heads = 64
+head_dim = 128
+kv_heads = 8
+kv_precision = "fp8"

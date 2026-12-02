@@ -14,8 +14,8 @@ use crate::config::{
     SchedulerConfig, SourcePolicy, SpeculativeConfig,
 };
 use crate::kv_cache::{
-    EdgeId, Endpoint, KVCacheManager, KvEvent, MemoryGraph, Owner, PrefixCacheStats,
-    SharedMemoryGraph, SharedRadix,
+    ClassStats, EdgeId, Endpoint, FlowClass, FlowStat, KVCacheManager, KvEvent, MemoryGraph, Owner,
+    PrefixCacheStats, SharedMemoryGraph, SharedRadix, SharingPolicy,
 };
 use crate::request::{Request, SessionStep};
 pub use crate::router::WorkerId;
@@ -145,9 +145,13 @@ impl Worker {
                 scheduler_config.idle_pass_s
             ));
         }
-        let mut kv_cache_manager =
-            KVCacheManager::for_model(kv_capacity, scheduler_config.block_size, &model, true)
-                .with_hbm_eviction(policies.hbm_eviction);
+        let mut kv_cache_manager = KVCacheManager::for_model(
+            kv_capacity,
+            scheduler_config.block_size,
+            &model,
+            scheduler_config.enable_prefix_caching,
+        )
+        .with_hbm_eviction(policies.hbm_eviction);
         if graph.lock().unwrap().num_tiers(global_id) > 0 {
             kv_cache_manager = kv_cache_manager.with_memory(graph.clone(), global_id);
         }
@@ -903,6 +907,45 @@ pub struct FailedRequest {
     pub time: f64,
 }
 
+/// SPOTLAB: patch 15. How a P/D hand-off flow ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffEnd {
+    /// Drained; the request went on to its decode worker.
+    Delivered,
+    /// Removed by [`Engine::cancel_request`] while on the link.
+    Cancelled,
+    /// Its prefill (source) worker was killed mid-transfer.
+    SourceKilled,
+    /// Its decode (destination) worker was killed mid-transfer.
+    DestinationKilled,
+}
+
+/// SPOTLAB: patch 15. One P/D hand-off flow (the KV of `request_id` from
+/// prefill worker `from` to decode worker `to`, memory-graph ids). Reported
+/// in [`StepOutcome::handoffs`] when it ends; [`Engine::handoff_flows_in_flight`]
+/// lists the open ones (`end`, `outcome` = `None`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HandoffFlow {
+    pub request_id: String,
+    pub from: usize,
+    pub to: usize,
+    pub bytes: u64,
+    /// The flow crosses both nodes' NICs ([`crate::kv_cache::MemoryGraph::handoff_via_nics`]).
+    pub via_nics: bool,
+    pub start: f64,
+    pub end: Option<f64>,
+    pub outcome: Option<HandoffEnd>,
+    /// SPOTLAB: patch 7. The deadline of a noticed source worker
+    /// ([`Engine::set_worker_deadline`]) as of the end; `None` = none.
+    pub deadline_t: Option<f64>,
+    /// SPOTLAB: patch 7. For a delivered hand-off: deadline met and slack
+    /// (`deadline_t − end`; `None` without a deadline), and slowdown
+    /// (actual ÷ alone-on-path at submission). `None` otherwise.
+    pub deadline_met: Option<bool>,
+    pub slack_at_completion: Option<f64>,
+    pub slowdown: Option<f64>,
+}
+
 #[derive(Debug)]
 pub struct StepOutcome {
     pub time: f64,
@@ -922,6 +965,9 @@ pub struct StepOutcome {
     /// SPOTLAB: patch 4. Driver flows ([`Engine::submit_flow`]) that
     /// completed since the previous step, by id, sorted.
     pub flow_completions: Vec<String>,
+    /// SPOTLAB: patch 15. P/D hand-off flows that ended since the previous
+    /// step, in end order.
+    pub handoffs: Vec<HandoffFlow>,
 }
 
 impl StepOutcome {
@@ -936,6 +982,7 @@ impl StepOutcome {
             committed: Vec::new(),
             cancelled: Vec::new(),
             flow_completions: Vec::new(),
+            handoffs: Vec::new(),
         }
     }
 }
@@ -1031,6 +1078,10 @@ pub struct Engine {
     parked: HashMap<String, (Request, usize)>,
     /// Memory-graph id of the prefill worker each in-flight hand-off left.
     handoff_source: HashMap<String, usize>,
+    /// SPOTLAB: patch 15. In-flight hand-off flows, by request; and those
+    /// that ended since the previous step.
+    handoff_flows: HashMap<String, HandoffFlow>,
+    handoffs_ended: Vec<HandoffFlow>,
     /// Generation of the scheduled `FlowDrain` event and the time it is
     /// due; only the event carrying the current generation is acted on.
     flow_generation: u64,
@@ -1131,6 +1182,8 @@ impl Engine {
             queued_handoffs: HashMap::new(),
             parked: HashMap::new(),
             handoff_source: HashMap::new(),
+            handoff_flows: HashMap::new(),
+            handoffs_ended: Vec::new(),
             flow_generation: 0,
             flow_due: None,
             worker_busy,
@@ -1573,6 +1626,7 @@ impl Engine {
         // On the link.
         if let Some((mut req, decode_slot)) = self.parked.remove(id) {
             self.handoff_carry.remove(id);
+            self.end_handoff_flow(id, HandoffEnd::Cancelled);
             {
                 let mut g = self.topology.memory.lock().unwrap();
                 g.advance(now);
@@ -1777,6 +1831,65 @@ impl Engine {
         }
         self.rearm_flows();
         Ok(())
+    }
+
+    /// SPOTLAB: patch 7. Set the flow-sharing policy (`[network] sharing`)
+    /// now; flows in flight are reallocated, their bytes up to now moved at
+    /// the old rates.
+    pub fn set_flow_sharing(&mut self, sharing: SharingPolicy) -> Result<(), String> {
+        let now = self.current_time;
+        {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(now);
+            g.set_sharing(sharing)?;
+        }
+        self.rearm_flows();
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 7. Worker `worker` (global id) is noticed and must be
+    /// empty by `t`: KV hand-offs leaving it, in flight and future, carry
+    /// `deadline_t = t` (used by `edf_within_class`, and their
+    /// deadline_met / slack accounting).
+    pub fn set_worker_deadline(&mut self, worker: usize, t: f64) {
+        let now = self.current_time;
+        {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(now);
+            g.set_worker_deadline(worker, t);
+        }
+        self.rearm_flows();
+    }
+
+    /// SPOTLAB: patch 7. Give the in-flight flow `id` the deadline `t`
+    /// (the earlier one if already tagged).
+    pub fn set_flow_deadline(&mut self, id: &str, t: f64) -> Result<(), String> {
+        let now = self.current_time;
+        {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(now);
+            g.set_flow_deadline(id, t)?;
+        }
+        self.rearm_flows();
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 7. The completion record (class, deadline, slowdown,
+    /// slack) of the completed driver flow `id`, drained.
+    pub fn take_flow_stat(&mut self, id: &str) -> Option<FlowStat> {
+        self.topology
+            .memory
+            .lock()
+            .unwrap()
+            .flows_mut()
+            .take_flow_stat(id)
+    }
+
+    /// SPOTLAB: patch 7. Per-class flow accounting (NIC-seconds,
+    /// starvation, slowdown) up to the graph's last advance (the last step
+    /// or flow call).
+    pub fn flow_class_stats(&self) -> [(FlowClass, ClassStats); FlowClass::COUNT] {
+        self.topology.memory.lock().unwrap().flows().class_stats()
     }
 
     /// SPOTLAB: patch 6. The topology's shared memory graph (for placement
@@ -2003,6 +2116,7 @@ impl Engine {
             for (id, rank) in bound {
                 let (mut req, _) = self.parked.remove(&id).expect("parked");
                 self.topology.memory.lock().unwrap().cancel_handoff(&id);
+                self.end_handoff_flow(&id, HandoffEnd::DestinationKilled);
                 if let Some(source) = self.handoff_source.remove(&id) {
                     if let Some((sp, si)) = self.locate_worker(source) {
                         self.release_handoff_source(sp, si, &mut req);
@@ -2042,6 +2156,7 @@ impl Engine {
             let (req, decode_slot) = self.parked.remove(&id).expect("parked");
             self.handoff_source.remove(&id);
             self.topology.memory.lock().unwrap().cancel_handoff(&id);
+            self.end_handoff_flow(&id, HandoffEnd::SourceKilled);
             if let Some(decode) = self.topology.decode_pool() {
                 let d = &mut self.topology.pools[decode];
                 if let Some(target) = d.slots[decode_slot].as_ref().map(Worker::id) {
@@ -2728,6 +2843,7 @@ impl Engine {
         outcome.committed = std::mem::take(&mut self.committed);
         outcome.cancelled = std::mem::take(&mut self.cancelled);
         outcome.flow_completions = std::mem::take(&mut self.flow_completions);
+        outcome.handoffs = std::mem::take(&mut self.handoffs_ended);
         Ok(outcome)
     }
 
@@ -3925,15 +4041,60 @@ impl Engine {
         self.handoff_stats.bytes += kv_bytes;
         self.handoff_stats.bytes_skipped += full_bytes - kv_bytes;
         let to = self.topology.pools[decode].worker(worker_idx).global_id;
-        self.topology.memory.lock().unwrap().submit_handoff(
-            &id,
-            from,
-            to,
-            kv_bytes,
-            prefill_done_at,
-        )?;
+        let via_nics = {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.submit_handoff(&id, from, to, kv_bytes, prefill_done_at)?;
+            g.handoff_via_nics(from, to)
+        };
+        // SPOTLAB: patch 15. Open its flow record.
+        self.handoff_flows.insert(
+            id.clone(),
+            HandoffFlow {
+                request_id: id.clone(),
+                from,
+                to,
+                bytes: kv_bytes,
+                via_nics,
+                start: prefill_done_at,
+                end: None,
+                outcome: None,
+                deadline_t: None,
+                deadline_met: None,
+                slack_at_completion: None,
+                slowdown: None,
+            },
+        );
         self.parked.insert(id, (req, worker_idx));
         Ok(())
+    }
+
+    /// SPOTLAB: patch 15. Close `id`'s hand-off flow record now.
+    fn end_handoff_flow(&mut self, id: &str, outcome: HandoffEnd) {
+        if let Some(mut f) = self.handoff_flows.remove(id) {
+            f.end = Some(self.current_time);
+            f.outcome = Some(outcome);
+            // SPOTLAB: patch 7. Deadline outcome and slowdown from the
+            // flow allocator's completion record (delivered hand-offs).
+            let mut g = self.topology.memory.lock().unwrap();
+            f.deadline_t = g.worker_deadline(f.from);
+            if let Some(s) = g.flows_mut().take_flow_stat(id) {
+                if outcome == HandoffEnd::Delivered {
+                    f.deadline_t = s.deadline_t.or(f.deadline_t);
+                    f.deadline_met = s.deadline_met;
+                    f.slack_at_completion = s.slack_at_completion;
+                    f.slowdown = Some(s.slowdown);
+                }
+            }
+            drop(g);
+            self.handoffs_ended.push(f);
+        }
+    }
+
+    /// SPOTLAB: patch 15. The hand-off flows on the link now, by request id.
+    pub fn handoff_flows_in_flight(&self) -> Vec<HandoffFlow> {
+        let mut v: Vec<HandoffFlow> = self.handoff_flows.values().cloned().collect();
+        v.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+        v
     }
 
     /// The prefill worker in `(pool, slot)` lets go of the KV it held for
@@ -3973,6 +4134,7 @@ impl Engine {
                 .parked
                 .remove(&request_id)
                 .ok_or_else(|| format!("hand-off complete for unknown request {request_id}"))?;
+            self.end_handoff_flow(&request_id, HandoffEnd::Delivered);
             // The prefill worker held the request's KV for the transfer;
             // release it there now.
             let source = self

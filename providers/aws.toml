@@ -75,7 +75,12 @@ gpus = 8
 hbm_gib_per_gpu = 141           # AWS lists 1128 GiB (8 x 141 GiB)
 intra_node = "nvlink"
 nic_total_gbps = 3200
-# nic_protocol_cap_gbps: UNKNOWN (IP cap for p5en not documented in arch §12.4)
+# RDMA: 3,200 Gbps of EFA (third-generation EFA, "EFAv3", on Nitro v5): AWS P5 product page
+# (aws.amazon.com/ec2/instance-types/p5/, fetched 2026-12-02: p5en.48xlarge "3200 Gbps EFA",
+# "third generation of EFA using Nitro v5"); data/raw/awsdocs/ac.txt lists p5en.48xlarge at
+# "3200 Gigabit" with EFA "Yes" and 16 network cards. IP sub-cap: UNKNOWN (the EC2 user guide's
+# "up to 800 Gbps ... IP" statement covers p5/p5e only; left out rather than assumed).
+nic_protocol_cap_gbps = { rdma = 3200 }
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }   # rdma single-flow: UNKNOWN
 on_demand_per_hour = 63.296
 weight_source_gbps = 48

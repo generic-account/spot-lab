@@ -27,7 +27,7 @@ def ctx(model="llama-3.1-8b", coverage=None, speculation=None, draft=EAGLE_CFG):
 
 
 def rc(spec="off", role="aggregated"):
-    return RoleChoice(role, "p5.48xlarge", 1, 1, 1, 8, 1.0, 0, False, spec)
+    return RoleChoice(role, "p5.48xlarge", 1, 1, 1, 8, 1.0, 0, False, spec=spec)
 
 
 def cov(*specs):

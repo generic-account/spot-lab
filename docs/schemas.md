@@ -478,7 +478,7 @@ alternatives = { victim = ["count"], refund = ["none"], notice_lead_s = [30, 0],
 
 - The run planner expands this file into one `run.v2` config per run.
 - **Run id** = `key_hash(0, [canonical_json(config)])`, where the canonical form is sorted-key `serde_json` of the parsed config. It is computed **only in Rust**; Python reads it from the manifest.
-- **`candidate_id`** hashes all `[search.*]` choices: role, instance_type, tp, ep, pp, replicas, spot_fraction, standby, policy, pd_ratio.
+- **`candidate_id`** hashes all `[search.*]` choices: role, instance_type, tp, ep, pp, dp_attention, replicas, spot_fraction, standby, policy, replace_at, pd_ratio, **variant, scheduler_profile** (the last two are run.v2 `[candidate]` keys omitted at their defaults, so v2 ids are unchanged; search-v3 §3.0).
 - **`env_id`** hashes `[environment]` ∪ `[lifecycle]` ∪ `[network]` ∪ provider alternatives ∪ discount.
 - **`t_end_s = "auto"`.**
   - Computed once per `env_id` from a reference fleet, namely the largest candidate fleet in the search space, so it is identical across candidates.
@@ -495,6 +495,53 @@ alternatives = { victim = ["count"], refund = ["none"], notice_lead_s = [30, 0],
 - **Engines.** The planner writes `[engine].hardware = "auto"` by default; P/D roles that differ get `[engine.prefill]` / `[engine.decode]` (hardware, spec, kv_blocks, scheduler).
 - **Event-conditioned runs.** Both arms carry `[pair]` (pair_id, arm, k, t0_index, t0_s, h_rec_s). With `spotlab-refstats`, the planner computes reference statistics once per (candidate fleet, hazard cell) and points the event arm's `process.age_file` at them.
 - **Optional sections.** For `modes = ["failure_free"]`, `[environment]`, `[robustness]` and `[runs].long_horizon` are optional.
+
+### 5.1 `experiment.v3` (planner search v3; docs/design/search-v3.md)
+
+`schema = "experiment.v3"` accepts everything above plus the optional keys below. Absent keys mean
+v2 behaviour, except the scheduler limits (absent = `"vllm_default"`). A v2 spec plans
+byte-identically and is refused if it uses any v3 key.
+
+```toml
+[timing]
+# max_num_seqs / max_batched_tokens: integer override or "vllm_default" (absent = "vllm_default"):
+# vLLM get_batch_defaults at backend_version, tier per GPU (registry [vllm_batch_tier."<version>"]).
+# performance_mode = "throughput" doubles both; all2all_backend selects the MoE batched-DP 256 rule.
+# chunk_size: absent = long_prefill_token_threshold 0 (chunk = token budget); integer = threshold.
+# prefix_caching = false is honored (IL enable_prefix_caching).
+
+[search]
+variant = ["bf16", "fp8dyn"]          # registry [models.<id>.variants.<name>]; candidate-level
+concurrency = ["vllm_default"]        # + "kv_derived" (sensitivity only)
+ff_rebill = true                      # one failure-free run per serving group, re-billed
+policy_scope = { fix_policies = ["drain@notice", "overprovision_fallback"], except = "headline" }
+shape_screen = { enabled = false }    # §3.6 DEFERRED; only enabled = false is accepted
+pd_pairs = "same_type"                # or [{ prefill = <shape key | table>, decode = ... }]
+spot_fraction_coupling = "same"       # "independent" opt-in (P/D)
+
+[search.aggregated]
+tp = { default = [1, 2, 4, 8], "g7e.12xlarge" = [1, 2] }    # list, or per-type table
+fleet = { mode = "headroom", headroom = ["+0", "+1", "+2", "x1.25", "x1.5"] }   # x-labels: headline cells only
+max_instances = 24
+on_demand_base = ["n_min"]            # N_min on-demand + headroom on spot
+
+[runs]
+long_horizon = { min_losses = 30, min_regime_cycles = 20, n_ref_instances = 12 }   # t_end "auto" with sizing
+
+[budget]
+reduction_rules = [{ keep_first = "headroom", n = 2 }, { fix = "variant", value = "bf16" },
+                   { drop_types = ["g6e.12xlarge"] }, { fix_policies = [...], except = "headline" }]
+```
+
+- **Staging.** `plan --stage shapes` writes `shapes.parquet` (every shape with all rejection reasons
+  and `dominated_by`) and `shapes.json` (pool universe, cells, failure-free cell keys, t_end);
+  `size` writes `sizing.json` (`spotlab.sizing.v1`); `plan --stage main --sizing sizing.json`
+  refuses any spec / shapes / commit / spotlab-run / option mismatch.
+- **run.v2 `[candidate]`** gains optional `variant` and `scheduler_profile = "kv_derived"`.
+- **`[engine.scheduler]`** (v3): the resolved `max_num_seqs` / `max_num_batched_tokens`,
+  `long_prefill_token_threshold`, and `enable_prefix_caching = false` when prefix caching is off.
+  The tier and vLLM version are in `candidates.parquet`.
+- `keep_first = "replicas"` is invalid with `fleet.mode = "headroom"`.
 
 ---
 
@@ -551,6 +598,7 @@ Literal skeleton (exact key names):
 - **`daily.day`** = floor((t − t_warm) / 86400). The last partial day is flagged `partial`.
 - **Histograms** use log2-spaced buckets, 8 sub-buckets per octave, from 1e-4 s to 1e4 s, plus underflow and overflow counts. They are mergeable across runs.
 - **`event`** is null except in event-conditioned runs.
+- **`flows_by_class`** (optional, patch 7): per flow class (`handoff`, `rec`, `wl`, `offload`) over the whole run, all flows including IL hand-offs and offload transfers: `nic_seconds` (bytes over node-NIC edges ÷ edge capacity), `starved_s` (time some backlogged flow of the class got no bandwidth), `mean_slowdown` (null without completions), `completed`, `with_deadline`, `deadline_met`.
 
 ### 6.4 Optional JSONL artifacts
 
@@ -561,7 +609,8 @@ Written as `.jsonl.zst`; controlled by `[runs].artifacts` and always on for vali
   - `max_gap_s` across a kill is measured from the last committed token before the kill to the next token after resubmission.
   - `max_gap_s` and `stall_count` are null when patch 11 is absent.
 - **`sessions`:** id, start_s, turns_total, turns_released, turns_completed, status (`completed`/`abandoned`/`censored`), makespan_s, rec_makespan_s, counted, slo_ok_by_L.
-- **`flows`:** id, class (`handoff`/`wl`/`rec`), src, dst, bytes, start_s, end_s, cancelled, deadline_met (T2).
+- **`flows`:** id, class (`handoff`/`wl`/`rec`), src, dst, bytes, start_s, end_s, cancelled, and (patch 7) deadline_t, deadline_met, slack_at_completion (deadline − end), slowdown (actual ÷ alone-on-path at submission). The last four are null until completion; the deadline ones are also null without a deadline.
+  - `handoff` lines (P/D, IL patch 15) add request, src_worker, dst_instance, via_nics and outcome (`delivered`/`cancelled`/`source_killed`/`destination_killed`; null while in flight at the run end, then end_s is null); `instance` is the source instance, `worker` the destination IL worker. `cancelled` = the flow was cut (outcome ≠ delivered).
 
 ### 6.5 Always-written JSONL artifacts
 
