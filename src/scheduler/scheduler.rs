@@ -1074,7 +1074,21 @@ impl Scheduler {
                 idx += 1;
                 continue;
             }
-            let tokens_to_schedule = self.tokens_to_schedule(&self.running[idx], *token_budget);
+            // SPOTLAB: patch 16 (spec). A migrated request lands straight in
+            // `running` (patch 8) flagged `spec_pad` (Amendment A1): its first
+            // decode pass is padded to `1 + nextn` positions, no valid draft,
+            // when the budget allows it.
+            let r = &self.running[idx];
+            let landing_pad = self.spec_nextn > 0
+                && r.spec_pad
+                && !r.is_prefill()
+                && Self::known_tokens(r).saturating_sub(r.num_computed_tokens) == 1
+                && *token_budget >= 1 + self.spec_nextn;
+            let tokens_to_schedule = if landing_pad {
+                1 + self.spec_nextn
+            } else {
+                self.tokens_to_schedule(&self.running[idx], *token_budget)
+            };
             // SPOTLAB: patch 16 (spec). Lookahead slots past the pass.
             let blocks_needed = self
                 .kv_cache_manager
@@ -1135,7 +1149,7 @@ impl Scheduler {
             } else {
                 tokens_to_schedule.saturating_sub(1)
             };
-            self.set_spec_work(idx, drafts, drafts);
+            self.set_spec_work(idx, drafts, if landing_pad { 0 } else { drafts });
             // SPOTLAB: patch 13.
             let before = self.running[idx].num_computed_tokens;
             self.kv_cache_manager.publish_boundary_states(
