@@ -85,7 +85,9 @@ pub struct Shape {
 }
 
 /// Experiment overrides of fitted shape parameters (swept axes). `None` keeps the fit value.
+/// Unknown keys are rejected (a misspelt axis must not silently keep the fit value).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShapeOverrides {
     pub pi_t: Option<f64>,
     pub kappa: Option<f64>,
@@ -241,5 +243,22 @@ impl FitV2 {
             source,
         })?;
         Self::from_json_str(&s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shape_overrides_reject_unknown_fields() {
+        let ok: ShapeOverrides =
+            toml::from_str("pi_t = 0.2\nsev_c = { mean = 0.3, conc = 4.0 }").unwrap();
+        assert_eq!(ok.pi_t, Some(0.2));
+        assert_eq!(ok.sev_c.map(|s| s.mean), Some(0.3));
+        // A misspelt axis is an error, not a silent no-op.
+        let err = toml::from_str::<ShapeOverrides>("pi_T = 0.2").unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+        assert!(serde_json::from_str::<ShapeOverrides>(r#"{"tau_t": 10}"#).is_err());
     }
 }
