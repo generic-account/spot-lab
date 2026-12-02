@@ -239,6 +239,35 @@ def aisim_yaml(run: Path, p: dict, info: dict) -> dict:
     return {"engine": eng, "traffic": traffic}
 
 
+def bench_provider() -> Path:
+    """aws.toml plus synthetic single-replica instance types ``bench-<gpu>-x<n>``
+    (n = 1, 2, 4, 8 GPUs, on-demand price prorated from the 8-GPU or largest
+    shape). spotlab-run packs replicas into whole instances, so a TP1 closed
+    loop on a p5.48xlarge would need 8 replicas; cost is irrelevant here."""
+    base = (REPO / "providers/aws.toml").read_text()
+    extra = []
+    for gpu, (_, hbm, _) in GPUS.items():
+        for n in (1, 2, 4, 8):
+            extra += ["", "[[instance_type]]", f'name = "bench-{gpu}-x{n}"', f'gpu = "{gpu}"', f"gpus = {n}",
+                      f"hbm_gib_per_gpu = {hbm}", 'intra_node = "nvlink"', "nic_total_gbps = 100",
+                      "single_flow_gbps = { ip = 5 }", f"on_demand_per_hour = {n * 7.0}", "weight_source_gbps = 48"]
+    out = OUT / "bench_provider.toml"
+    out.write_text(base + "\n# ---- synthetic shapes for tools/validation/bench (not real AWS types)" + "\n".join(extra) + "\n")
+    return out
+
+
+def bench_hardware(hw: str, n: int) -> Path:
+    """IL catalog hardware with ``gpus_per_node = n``, so one TP-n replica fills
+    one synthetic instance (timing comes from the AISim spec, not from this)."""
+    import re
+
+    src = (REPO / "catalog/hardware" / f"{hw}.toml").read_text()
+    dst = OUT / "hw" / f"{hw}-x{n}.toml"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(re.sub(r"(?m)^gpus_per_node = \d+", f"gpus_per_node = {n}", src))
+    return dst
+
+
 def prepare(p: dict) -> None:
     info = prepare_tuple(p)
     _, il_model, block, _ = MODELS[p["model"]]
@@ -252,9 +281,10 @@ def prepare(p: dict) -> None:
               f'spec = "{info["spec"]}"', f'systems = "{SYSTEMS}"']
     if p["load"]["type"] == "closed":
         write_session_form(run, p, block, max_ctx)
+        common[1] = f'hardware = "{bench_hardware(hw, p["tp"])}"'
         big = 1.0e9
         lines = ['schema = "run.v2"', f'experiment = "bench-{p["id"]}"', 'mode = "failure_free"', "rep = 0",
-                 "seed_base = 1", f'provider = "{REPO / "providers/aws.toml"}"', 'zone = "us-east-1a"', "",
+                 "seed_base = 1", f'provider = "{bench_provider()}"', 'zone = "us-east-1a"', "",
                  "[engine]", *common, "[engine.scheduler]", *sched_lines(p, block),
                  "[engine.router]", 'policy = "round_robin"', "",
                  "[workload]", f'file = "{run / "workload.session.jsonl"}"', 'form = "session"',
@@ -263,7 +293,7 @@ def prepare(p: dict) -> None:
                  "[[slo]]", 'name = "loose"', "ttft = { a_s = 1.0e9, b_s_per_input_token = 0.0 }",
                  "tpot_max_s = 1.0e9", "", "[timeouts]", f"t_abandon_s = {big}", f"t_gap_s = {big}", "",
                  "[candidate]", 'policy = "drain"', "[candidate.aggregated]",
-                 f'instance_type = "{inst[p["tp"]]}"', f'tp = {p["tp"]}', "replicas = 1", "spot_fraction = 0.0",
+                 f'instance_type = "bench-{p["gpu"]}-x{p["tp"]}"', f'tp = {p["tp"]}', "replicas = 1", "spot_fraction = 0.0",
                  "standby = 0", "", "[environment]", 'process = { name = "none" }', 'victim = "fraction"',
                  'availability = "always"', "", "[runs]", 'artifacts = { requests = "full", sessions = "full" }']
         (run / "run.toml").write_text("\n".join(lines) + "\n")
