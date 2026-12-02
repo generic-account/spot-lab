@@ -478,7 +478,43 @@ def network_section(n: dict) -> dict:
                           "aggregate_gbps": _rate("inf" if ag is None else ag, AGGREGATE_WORDS, "weight_source_aggregate_gbps")}
     for k in NETWORK_FLOATS & set(n):
         n[k] = float(n[k])
+    _flow_sharing(n)
     return n
+
+
+# Patch 7 flow sharing (docs/design/migration.md §5): passed through to run.v2 [network].
+SHARING_MODES = ("max_min", "weighted", "strict_priority", "edf_within_class")
+FLOW_CLASSES = ("handoff", "rec", "wl", "offload")
+HANDOFF_FLOW_CAPS = ("none", "protocol")
+
+
+def _flow_sharing(n: dict) -> None:
+    """Validate (and normalize) `sharing`, `class_weights`, `class_priority`, `handoff_flow_cap`
+    in one cell's [network]; absent keys keep the driver defaults (max_min, weights 1,
+    priorities handoff 0 < rec 1 < wl 2 < offload 3, handoff_flow_cap "none")."""
+    if "sharing" in n and n["sharing"] not in SHARING_MODES:
+        raise PlanError(f"[network].sharing = {n['sharing']!r}: one of {list(SHARING_MODES)}")
+    if "handoff_flow_cap" in n and n["handoff_flow_cap"] not in HANDOFF_FLOW_CAPS:
+        raise PlanError(f"[network].handoff_flow_cap = {n['handoff_flow_cap']!r}: one of {list(HANDOFF_FLOW_CAPS)}")
+    for key in ("class_weights", "class_priority"):
+        if key not in n:
+            continue
+        t = n[key]
+        if not isinstance(t, dict) or any(c not in FLOW_CLASSES for c in t):
+            raise PlanError(f"[network].{key} = {t!r}: a table over classes {list(FLOW_CLASSES)}")
+        out = {}
+        for c, v in t.items():
+            if key == "class_weights":
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not (v >= 0 and math.isfinite(v)):
+                    raise PlanError(f"[network].class_weights.{c} = {v!r}: must be finite and >= 0")
+                out[c] = float(v)
+            else:
+                if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                    raise PlanError(f"[network].class_priority.{c} = {v!r}: an integer >= 0")
+                out[c] = v
+        if key == "class_weights" and out and all(w == 0 for w in out.values()) and len(out) == len(FLOW_CLASSES):
+            raise PlanError("[network].class_weights: not all 0")
+        n[key] = out
 
 
 def expand_cells(spec: dict, opts: Options) -> List[Cell]:

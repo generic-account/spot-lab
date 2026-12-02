@@ -9,7 +9,7 @@ use crate::config::{
     DisaggTopology, FabricConfig, FabricLink, HardwareConfig, LayerClass, MemoryConfig,
     ParallelConfig, Precision, WeightStream,
 };
-use crate::kv_cache::ExternalEndpoint;
+use crate::kv_cache::{ExternalEndpoint, SharingMode};
 use crate::scheduler::SchedulingPolicy;
 use std::collections::HashMap;
 
@@ -1252,7 +1252,9 @@ fn p4_external_endpoint_throughput_caps_its_flows() {
         .unwrap()
         .estimate_flow(&s3(), &Endpoint::Gpu(0), 1_000_000_000, None)
         .unwrap();
-    assert!(close(est, 1e9 / (2e9 / 4.0)), "{est}");
+    // SPOTLAB: patch 7. The estimate runs the allocator with the new flow
+    // added: wl:2 stays at its 0.2e9 cap and the other three share 1.8e9.
+    assert!(close(est, 1e9 / (1.8e9 / 3.0)), "{est}");
 }
 
 /// Flows share the engine's clock with requests: a weight load running
@@ -1323,6 +1325,92 @@ fn p4_handoffs_cross_the_nics_when_the_nic_names_a_protocol() {
     let done = completions(&run(&mut e));
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].num_output_tokens, 8);
+}
+
+// ----------------------------------------------------------------------
+// Patch 7: class-aware flow sharing
+
+/// A P/D engine whose hand-offs cross both nodes' NICs (rdma).
+fn pd_over_nics() -> Engine {
+    let nic = format!("{NIC}handoff_protocol = \"rdma\"\n");
+    let mut c = cluster(1, 1);
+    c.hardware.memory = Some(toml::from_str(&nic).unwrap());
+    let topo = DisaggTopology {
+        prefill: c.clone(),
+        decode: c,
+        kv_link_bw: Some(1e12),
+    };
+    Engine::new(
+        Topology::from_disagg(&topo, model(), scheduler(16))
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    )
+}
+
+/// `handoff_flow_cap`: a protocol cap slows a NIC-crossing hand-off by
+/// exactly bytes ÷ cap; uncapped (the default) is unchanged.
+#[test]
+fn p7_handoff_flow_cap_binds_hand_offs_over_nics() {
+    let one = |cap: Option<f64>| {
+        let mut e = pd_over_nics();
+        e.set_handoff_flow_cap(cap).unwrap();
+        e.submit(Request::new("a".into(), 0, 0.0, 512, 8));
+        let done = completions(&run(&mut e));
+        assert_eq!(done.len(), 1);
+        let d = &done[0];
+        let stats = e.flow_class_stats()[FlowClass::Handoff.idx()].1;
+        assert_eq!(stats.completed, 1);
+        assert!(stats.nic_seconds > 0.0);
+        d.handoff_done_time - d.prefill_done_time
+    };
+    let free = one(None);
+    let capped = one(Some(1e6));
+    let bytes = model().kv_storage_bytes(512) as f64;
+    assert!(capped > free && capped >= bytes / 1e6 * 0.99, "{free} {capped}");
+    assert!(pd_over_nics().set_handoff_flow_cap(Some(0.0)).is_err());
+}
+
+/// `set_worker_deadline` tags hand-offs leaving a noticed worker; under
+/// `edf_within_class` the run completes and the deadline is accounted.
+#[test]
+fn p7_worker_deadline_tags_hand_offs_and_every_mode_runs() {
+    for mode in ["max_min", "weighted", "strict_priority", "edf_within_class"] {
+        let mut e = pd_over_nics();
+        e.set_flow_sharing(SharingPolicy {
+            mode: SharingMode::parse(mode).unwrap(),
+            ..SharingPolicy::default()
+        })
+        .unwrap();
+        e.set_worker_deadline(0, 1e6);
+        e.submit(Request::new("a".into(), 0, 0.0, 512, 8));
+        e.submit(Request::new("b".into(), 0, 0.0, 256, 8));
+        let done = completions(&run(&mut e));
+        assert_eq!(done.len(), 2, "{mode}");
+        let s = e.flow_class_stats()[FlowClass::Handoff.idx()].1;
+        assert_eq!((s.completed, s.with_deadline, s.deadline_met), (2, 2, 2), "{mode}");
+    }
+}
+
+/// Driver flows report their class, deadline outcome and slowdown.
+#[test]
+fn p7_driver_flow_completion_records() {
+    let mut e = networked(2, 1, 2e9);
+    e.submit_flow("rec:a", s3(), Endpoint::Gpu(0), 1_000_000_000, None)
+        .unwrap();
+    e.submit_flow("wl:b", s3(), Endpoint::Gpu(1), 1_000_000_000, None)
+        .unwrap();
+    e.set_flow_deadline("rec:a", 0.75).unwrap();
+    assert!(e.set_flow_deadline("nope", 1.0).is_err());
+    let done = flow_done(&mut e);
+    assert_eq!(done.len(), 2);
+    let a = e.take_flow_stat("rec:a").unwrap();
+    assert_eq!(a.class, FlowClass::Rec);
+    // Two flows share the 2e9 store: 1 s each instead of 0.5 s alone.
+    assert!(close(a.slowdown, 2.0), "{a:?}");
+    assert_eq!(a.deadline_met, Some(false));
+    assert!(close(a.slack_at_completion.unwrap(), -0.25));
+    let b = e.take_flow_stat("wl:b").unwrap();
+    assert_eq!((b.class, b.deadline_met), (FlowClass::Wl, None));
 }
 
 // ----------------------------------------------------------------------

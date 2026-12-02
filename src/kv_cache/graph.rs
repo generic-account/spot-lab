@@ -2296,6 +2296,11 @@ impl MemoryGraph {
         self.flows.set_deadline_by_origin(worker, d);
     }
 
+    /// SPOTLAB: patch 7. The deadline set on `worker`, if noticed.
+    pub fn worker_deadline(&self, worker: WorkerId) -> Option<f64> {
+        self.worker_deadlines.get(&worker).copied()
+    }
+
     /// SPOTLAB: patch 7. Set the flow-sharing policy.
     pub fn set_sharing(&mut self, sharing: SharingPolicy) -> Result<(), String> {
         self.flows.set_sharing(sharing)

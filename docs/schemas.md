@@ -549,6 +549,7 @@ Literal skeleton (exact key names):
 - **`daily.day`** = floor((t − t_warm) / 86400). The last partial day is flagged `partial`.
 - **Histograms** use log2-spaced buckets, 8 sub-buckets per octave, from 1e-4 s to 1e4 s, plus underflow and overflow counts. They are mergeable across runs.
 - **`event`** is null except in event-conditioned runs.
+- **`flows_by_class`** (optional, patch 7): per flow class (`handoff`, `rec`, `wl`, `offload`) over the whole run, all flows including IL hand-offs and offload transfers: `nic_seconds` (bytes over node-NIC edges ÷ edge capacity), `starved_s` (time some backlogged flow of the class got no bandwidth), `mean_slowdown` (null without completions), `completed`, `with_deadline`, `deadline_met`.
 
 ### 6.4 Optional JSONL artifacts
 
@@ -559,7 +560,7 @@ Written as `.jsonl.zst`; controlled by `[runs].artifacts` and always on for vali
   - `max_gap_s` across a kill is measured from the last committed token before the kill to the next token after resubmission.
   - `max_gap_s` and `stall_count` are null when patch 11 is absent.
 - **`sessions`:** id, start_s, turns_total, turns_released, turns_completed, status (`completed`/`abandoned`/`censored`), makespan_s, rec_makespan_s, counted, slo_ok_by_L.
-- **`flows`:** id, class (`handoff`/`wl`/`rec`), src, dst, bytes, start_s, end_s, cancelled, deadline_met (T2).
+- **`flows`:** id, class (`handoff`/`wl`/`rec`), src, dst, bytes, start_s, end_s, cancelled, and (patch 7) deadline_t, deadline_met, slack_at_completion (deadline − end), slowdown (actual ÷ alone-on-path at submission). The last four are null until completion; the deadline ones are also null without a deadline.
 
 ### 6.5 Always-written JSONL artifacts
 

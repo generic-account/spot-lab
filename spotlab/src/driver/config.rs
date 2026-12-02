@@ -1243,6 +1243,31 @@ mod tests {
         assert!(toml::from_str::<Network>("loader_x = 1").is_err());
     }
 
+    /// SPOTLAB: patch 7. `[network] sharing`, class tables, handoff_flow_cap.
+    #[test]
+    fn network_flow_sharing() {
+        let n: Network = toml::from_str("").unwrap();
+        assert_eq!(n.sharing_policy().unwrap(), SharingPolicy::default());
+        assert!(!n.protocol_flow_cap().unwrap());
+        let n: Network = toml::from_str(
+            "sharing = \"weighted\"\nclass_weights = { rec = 3, wl = 0.5 }\n\
+             class_priority = { rec = 0, handoff = 1 }\nhandoff_flow_cap = \"protocol\"",
+        )
+        .unwrap();
+        let p = n.sharing_policy().unwrap();
+        assert_eq!(p.mode, SharingMode::Weighted);
+        assert_eq!(p.weights, [1.0, 3.0, 0.5, 1.0]);
+        assert_eq!(p.priority, [1, 0, 2, 3]);
+        assert!(n.protocol_flow_cap().unwrap());
+        let bad = |s: &str| toml::from_str::<Network>(s).unwrap().sharing_policy().is_err();
+        assert!(bad("sharing = \"fair\""));
+        assert!(bad("class_weights = { video = 1 }"));
+        assert!(bad("class_weights = { handoff = 0, rec = 0, wl = 0, offload = 0 }"));
+        assert!(bad("class_priority = { gpu = 1 }"));
+        let n: Network = toml::from_str("handoff_flow_cap = \"rdma\"").unwrap();
+        assert!(n.protocol_flow_cap().is_err());
+    }
+
     fn ws(s: &str) -> Result<(WeightSource, Option<String>), String> {
         toml::from_str::<Network>(s)
             .map_err(|e| e.to_string())
