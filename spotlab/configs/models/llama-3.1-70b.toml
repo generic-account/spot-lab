@@ -1,0 +1,25 @@
+# meta-llama/Meta-Llama-3.1-70B (BF16): the dense-baseline tuple (h100_sxm TP4, vLLM).
+# HF config: 80 layers, hidden 8192, 64 q / 8 kv heads, head_dim 128,
+# max_position_embeddings 131072 (llama3 RoPE scaling, native 128k).
+# Params 70,553,706,496 (bf16). KV = 2 * 80 * 8 * 128 * 2 B = 327,680 B/token
+# for the whole model (81,920 B/token per rank at TP4; kv heads shard 8/4).
+# Timing comes from AisimPricer in failure-free validation; this file only
+# sets KV geometry and memory.
+
+name = "Llama-3.1-70B"
+hidden_dim = 8192
+max_seq_len = 131072
+attention_precision = "bf16"
+
+[[weights]]
+precision = "bf16"
+active_params = 70553706496
+resident_params = 70553706496
+
+[[layers]]
+kind = "attention"
+count = 80
+heads = 64
+head_dim = 128
+kv_heads = 8
+kv_precision = "bf16"

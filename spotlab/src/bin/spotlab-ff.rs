@@ -30,7 +30,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use inference_lab::compute::{RankBatch, StepPricer};
@@ -85,12 +85,32 @@ struct Counting {
     inner: AisimPricer,
     calls: AtomicU64,
     nanos: AtomicU64,
+    /// Diagnostic: with `SPOTLAB_FF_STEP_LOG=<path>`, one line per priced
+    /// rank: `prefill_reqs prefill_tokens prefill_kv decode_reqs decode_kv
+    /// decode_max_context` (for measured-grid coverage checks).
+    step_log: Option<Mutex<std::io::BufWriter<std::fs::File>>>,
 }
 
 impl StepPricer for Counting {
     fn step_time_s(&self, ranks: &[RankBatch]) -> Result<f64, String> {
         let t = Instant::now();
         let r = self.inner.step_time_s(ranks);
+        if let Some(log) = &self.step_log {
+            let mut w = log.lock().expect("step log lock");
+            for k in ranks {
+                let max_ctx = k.decode_contexts.iter().copied().max().unwrap_or(0);
+                let _ = writeln!(
+                    w,
+                    "{} {} {} {} {} {}",
+                    k.num_prefill_requests,
+                    k.sum_prefill_tokens,
+                    k.sum_prefill_kv_tokens,
+                    k.num_decode_requests,
+                    k.sum_decode_kv_tokens,
+                    max_ctx
+                );
+            }
+        }
         self.nanos
             .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         self.calls.fetch_add(1, Ordering::Relaxed);
@@ -166,6 +186,12 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
         inner: aisim,
         calls: AtomicU64::new(0),
         nanos: AtomicU64::new(0),
+        step_log: match std::env::var_os("SPOTLAB_FF_STEP_LOG") {
+            Some(p) => Some(Mutex::new(std::io::BufWriter::new(
+                std::fs::File::create(&p).map_err(|e| format!("step log: {e}"))?,
+            ))),
+            None => None,
+        },
     });
     let load_s = t_load.elapsed().as_secs_f64();
 
@@ -173,7 +199,10 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     let b_kv = blocks::hashing_block_size(sched.block_size);
     sched.block_size = b_kv;
     sched.max_model_len = Some(model.max_seq_len);
-    let kv_block_bytes = model.kv_storage_bytes(b_kv);
+    // The KV manager counts blocks of `kv_block_bytes` (content KV of a
+    // block); `kv_storage_bytes` adds the sliding-window bytes and would
+    // over-size capacity for windowed models (DeepSeek-V4: 4.1x).
+    let kv_block_bytes = model.kv_block_bytes(b_kv);
     sched.kv_cache_capacity = cfg.kv_blocks * kv_block_bytes;
 
     let mut cluster: ClusterSpec = toml::from_str(&format!("hardware = {:?}", cfg.hardware))
@@ -301,6 +330,12 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
         }
     }
     let sim_s = engine.current_time();
+    if let Some(log) = &pricer.step_log {
+        log.lock()
+            .expect("step log lock")
+            .flush()
+            .map_err(|e| format!("step log: {e}"))?;
+    }
     done.sort_by_key(|d| d.line);
     if done.len() != submitted {
         return Err(format!("{} of {submitted} requests completed", done.len()));
