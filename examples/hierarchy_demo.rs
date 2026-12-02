@@ -40,6 +40,7 @@ fn run_for_batch(num_concurrent: usize, share_prefix: bool) -> Vec<f64> {
         balance_set: None,
         admission: Default::default(),
         handoff_bytes: Default::default(),
+        enable_prefix_caching: true,
     };
     let config_model = model.clone();
     let config_scheduler = scheduler_cfg.clone();

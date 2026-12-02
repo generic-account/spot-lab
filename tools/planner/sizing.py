@@ -1,0 +1,363 @@
+"""`python -m tools.planner size`: failure-free N_min per shape (docs/design/search-v3.md §3.5, §3.11).
+
+Follows the `calibrate` precedent: a tool runs spotlab-run and writes a JSON (`sizing.json`,
+`spotlab.sizing.v1`) that `plan --stage main --sizing` reads.
+
+* **Probes** are failure-free runs built by the planner's own `run_config`, with the
+  representative candidate table of the size (first policy table in spec order, the largest spot
+  fraction, standby 0) at the frozen failure-free cell, t_end, seeds and pool universe of the
+  shapes stage. A probe that coincides with a main-plan failure-free run has its planner_key, so
+  the runner skips it later. Probes carry ``meta.stage = "sizing"`` and ``meta.shape_key``.
+* **Rule** (``smallest_passing_with_failing_predecessor`` v1): per SLO, N_min is the smallest
+  evaluated N whose pooled (ratio-of-sums over the selection reps) failure-free Q ≥ q_min and
+  whose N − 1 was evaluated and fails (N = 1 needs no predecessor). Q is not assumed monotone in N.
+* **Search**: one capacity probe at ``n_cap`` units (default 1, saturated) gives
+  N₀ = ⌈offered token rate / per-unit completed token rate⌉; then N₀ − 1, N₀, N₀ + 1, stepping
+  outward until every SLO's boundary is bracketed. All units advance in lock-step rounds so the
+  runner executes each round's probes in parallel.
+* A unit is an aggregated shape (N = instances) or a P/D (prefill shape, decode shape, ratio)
+  triple (N = the scale k of §3.7).
+
+Every decision is a pure function of the probes' failure-free summaries (deterministic given
+seeds and binaries); sizing.json records spec / shapes hashes, commits, the spotlab-run sha256
+and the planner options, and the main plan refuses any mismatch.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+from . import plan as P
+from . import search3 as S3
+from .ids import id_of, split_of
+
+SCHEMA = "spotlab.sizing.v1"
+RULE = {"name": "smallest_passing_with_failing_predecessor", "version": 1}
+
+
+# ------------------------------------------------------------------------------ provenance
+def file_sha256(p: Optional[Path]) -> Optional[str]:
+    if p is None or not Path(p).exists():
+        return None
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _git_head(d: Path) -> Optional[str]:
+    try:
+        r = subprocess.run(["git", "-C", str(d), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (r.stdout.strip() or None) if r.returncode == 0 else None
+
+
+def current_commits(root: Path) -> dict:
+    """spotlab (and the in-tree IL) commit of ``root``; AISim's from third_party/aisim."""
+    root = Path(root)
+    aisim = root / "third_party" / "aisim"
+    return {"spotlab": _git_head(root), "il": "in-tree (= spotlab)", "aisim": _git_head(aisim) if aisim.exists() else None}
+
+
+def default_bin(opts: P.Options) -> Path:
+    if opts.spotlab_bin is not None:
+        return Path(opts.spotlab_bin)
+    from .runner import DEFAULT_BIN
+
+    return Path(opts.root) / DEFAULT_BIN
+
+
+def load_checked(path: Path, spec_path: Path, shapes_hash: str, opts: P.Options) -> dict:
+    """sizing.json, refused on any spec / shapes / commit / binary / option mismatch (§3.11.3)."""
+    raw = Path(path).read_bytes()
+    d = json.loads(raw)
+    if d.get("schema") != SCHEMA:
+        raise P.PlanError(f"{path}: schema {d.get('schema')!r} != {SCHEMA!r}")
+    bad = []
+    if d.get("spec_hash") != P.spec_hash(spec_path):
+        bad.append("spec hash")
+    if d.get("shapes_hash") != shapes_hash:
+        bad.append("shapes hash")
+    if d.get("commits") != current_commits(opts.root):
+        bad.append(f"commits ({d.get('commits')} != {current_commits(opts.root)})")
+    if d.get("spotlab_run_sha256") != file_sha256(default_bin(opts)):
+        bad.append(f"spotlab-run sha256 ({default_bin(opts)})")
+    if d.get("planner_options") != P.sizing_options(opts):
+        diff = sorted(k for k in set(d.get("planner_options") or {}) | set(P.sizing_options(opts))
+                      if (d.get("planner_options") or {}).get(k) != P.sizing_options(opts).get(k))
+        bad.append(f"planner options {diff}")
+    if d.get("rule") != RULE:
+        bad.append("rule")
+    if bad:
+        raise P.PlanError(f"{path}: sizing.json does not match this plan: {'; '.join(bad)} (re-run `size`)")
+    d["_hash"] = hashlib.sha256(raw).hexdigest()[:16]
+    return d
+
+
+# ------------------------------------------------------------------------------ units
+@dataclass
+class Unit:
+    key: str
+    kind: str  # "aggregated" | "pd"
+    shapes: Dict[str, S3.Shape]
+    ratio: Optional[str] = None
+    max_n: int = 1
+    evaluated: Dict[int, Dict[str, float]] = field(default_factory=dict)  # n -> slo -> pooled Q
+    probes: List[dict] = field(default_factory=list)
+    n0: Optional[int] = None
+    n_min: Dict[str, int] = field(default_factory=dict)
+    infeasible_slos: List[str] = field(default_factory=list)
+    done: bool = False
+
+
+def sizing_units(spec: dict, shapes: List[S3.Shape]) -> List[Unit]:
+    search = spec["search"]
+    out = []
+    if "aggregated" in search:
+        mx = int(search["aggregated"]["max_instances"])
+        for sh in shapes:
+            if sh.role == "aggregated" and sh.feasible:
+                out.append(Unit(sh.key, "aggregated", {"aggregated": sh}, max_n=mx))
+        return out
+    ps = [s for s in shapes if s.role == "prefill" and s.feasible]
+    ds = [s for s in shapes if s.role == "decode" and s.feasible]
+    for ratio in S3.as_list(search.get("pd_ratio", [])):
+        for p in ps:
+            for d in ds:
+                if not S3.pair_allowed(spec, p, d):
+                    continue
+                if p.result.derived.get("block_size") != d.result.derived.get("block_size"):
+                    continue
+                a, b, up, ud = S3.pd_units(int(p.result.derived["replicas_per_instance"]),
+                                            int(d.result.derived["replicas_per_instance"]), ratio)
+                mx = min(int(search["prefill"]["max_instances"]) // (a * up),
+                         int(search["decode"]["max_instances"]) // (b * ud))
+                out.append(Unit(S3.unit_key_pd(p, d, ratio), "pd", {"prefill": p, "decode": d}, ratio, max(mx, 0)))
+    return out
+
+
+def representative(spec: dict, ctx, unit: Unit, n: int) -> P.Candidate:
+    """The probe candidate at size n: first policy table in spec order, largest spot fraction,
+    standby 0 (search-v3 §3.11; the ff_rebill representative uses the same rule)."""
+    search = spec["search"]
+    roles = list(unit.shapes)
+    pol = P._policy_tables(search, roles)[0]
+    rcs = {}
+    if unit.kind == "aggregated":
+        sh = unit.shapes["aggregated"]
+        rpi = int(sh.result.derived["replicas_per_instance"])
+        sf = max(float(x) for x in S3.as_list(search["aggregated"].get("spot_fraction", [0.0])))
+        rcs["aggregated"] = P._v3_role_choice(sh, n * rpi, S3.spot_fraction_of(S3.realized_spot(n, sf), n), 0)
+    else:
+        p, d = unit.shapes["prefill"], unit.shapes["decode"]
+        rpi_p, rpi_d = int(p.result.derived["replicas_per_instance"]), int(d.result.derived["replicas_per_instance"])
+        a, b, up, ud = S3.pd_units(rpi_p, rpi_d, unit.ratio)
+        for role, sh, ni, rpi in (("prefill", p, n * a * up, rpi_p), ("decode", d, n * b * ud, rpi_d)):
+            sf = max(float(x) for x in S3.as_list(search[role].get("spot_fraction", [0.0])))
+            rcs[role] = P._v3_role_choice(sh, ni * rpi, S3.spot_fraction_of(S3.realized_spot(ni, sf), ni), 0)
+    first = next(iter(rcs.values()))
+    table = dict(pol, **S3.candidate_extra(first.variant, first.scheduler_profile, ctx.model_entry))
+    for r, rc in rcs.items():
+        table[r] = rc.table()
+    if unit.ratio is not None:
+        table["pd_ratio"] = unit.ratio
+    res = {r: P.check_role(rc, ctx) for r, rc in rcs.items()}
+    reasons = [f"{r}:{x}" for r, rr in res.items() for x in rr.reasons]
+    return P.Candidate(id_of(table), table, rcs, res, not reasons, reasons)
+
+
+def next_needed(unit: Unit, slos: List[str], q_min: float, n_cap: int) -> List[int]:
+    """Sizes still to evaluate for ``unit`` (empty = decided). Pure function of ``unit.evaluated``."""
+    ev = unit.evaluated
+    if unit.max_n < 1:
+        return []
+    if unit.n0 is None:
+        return [min(n_cap, unit.max_n)]
+    need = set()
+    start = [n for n in (unit.n0 - 1, unit.n0, unit.n0 + 1) if 1 <= n <= unit.max_n]
+    need |= {n for n in start if n not in ev}
+    if need:
+        return sorted(need)
+    for slo in slos:
+        passing = sorted(n for n, q in ev.items() if q.get(slo, 0.0) >= q_min)
+        if not passing:
+            nxt = max(ev) + 1
+            if nxt <= unit.max_n:
+                need.add(nxt)
+            continue
+        p = passing[0]
+        if p > 1 and (p - 1) not in ev:
+            need.add(p - 1)
+    return sorted(need)
+
+
+def decide(unit: Unit, slos: List[str], q_min: float) -> None:
+    ev = unit.evaluated
+    unit.n_min, unit.infeasible_slos = {}, []
+    for slo in slos:
+        passing = sorted(n for n, q in ev.items() if q.get(slo, 0.0) >= q_min)
+        if passing and (passing[0] == 1 or (passing[0] - 1) in ev):
+            unit.n_min[slo] = passing[0]
+        else:
+            unit.infeasible_slos.append(slo)
+    unit.done = True
+
+
+# run_fn(probes) -> {planner_key: {"status", "run_id", "summary"}}; each probe has keys
+# planner_key, config, meta.
+RunFn = Callable[[List[dict]], Dict[str, dict]]
+
+
+def size(spec_path: Path, opts: P.Options, run_fn: RunFn, *, n_cap: int = 1, max_rounds: int = 64) -> dict:
+    """Runs the sizing loop and writes ``<opts.out>/sizing.json``."""
+    o = P.Options(**{**opts.__dict__, "stage": "shapes", "sizing": None})
+    doc = P.plan(spec_path, o)
+    spec = P.load_spec(spec_path, opts.root)
+    ctx = P.build_context(spec, opts)
+    shapes, _ = P.shape_table(spec, ctx)
+    if S3.shapes_hash([sh.row(ctx.types) for sh in shapes]) != doc["shapes_hash"]:
+        raise P.PlanError("shapes changed between the shapes stage and sizing")
+    cells = P.expand_cells(spec, opts) if "environment" in spec else P.expand_cells(dict(spec, environment={}), opts)
+    P.mark_headline(spec, cells)
+    P.resolve_t_end(spec, cells, [], opts)
+    base = [c for c in cells if c.headline] or cells
+    cell = base[0]
+    universe = doc["pool_universe"]
+    slos = [s["name"] for s in spec.get("slo", [])]
+    q_min = float((spec.get("timeouts") or {}).get("q_min", 0.95))
+    n_sel = int(spec["runs"].get("n_selection", 1))
+    units = sizing_units(spec, shapes)
+    for rnd in range(max_rounds):
+        todo: List[Tuple[Unit, int]] = []
+        for u in units:
+            if u.done:
+                continue
+            need = next_needed(u, slos, q_min, n_cap)
+            if not need:
+                decide(u, slos, q_min)
+                continue
+            todo += [(u, n) for n in need]
+        if not todo:
+            break
+        probes = []
+        for u, n in todo:
+            cand = representative(spec, ctx, u, n)
+            for rep in range(n_sel):
+                cfg = P.run_config(spec, cand, cell, "failure_free", rep, universe, opts, cell.t_end_s)
+                key = id_of(cfg)
+                meta = {"stage": "sizing", "shape_key": u.key, "n": n, "experiment": spec["name"],
+                        "mode": "failure_free", "rep": rep, "split": split_of(rep, n_sel), "candidate_key": cand.key,
+                        "cell": cell.ff_key(cell.t_end_s), "planner_key": key}
+                probes.append({"planner_key": key, "config": cfg, "meta": meta, "unit": u, "n": n})
+        results = run_fn([{k: v for k, v in p.items() if k not in ("unit", "n")} for p in probes])
+        by_un: Dict[Tuple[str, int], List[dict]] = {}
+        for p in probes:
+            r = results.get(p["planner_key"]) or {"status": "missing"}
+            s = r.get("summary") if r.get("status") == "ok" else None
+            rec = {"n": p["n"], "rep": p["meta"]["rep"], "planner_key": p["planner_key"], "run_id": r.get("run_id"),
+                   "status": r.get("status")}
+            if s:
+                rec["q"] = {slo: float(((s.get("slo") or {}).get(slo) or {}).get("q", 0.0)) for slo in slos}
+                rec["n_slo"] = {slo: int(((s.get("slo") or {}).get(slo) or {}).get("n_slo", 0)) for slo in slos}
+                rec["n_counted"] = int(s.get("n_counted", 0) or 0)
+                w = s.get("window") or [0.0, 1.0]
+                T = float(w[1]) - float(w[0])
+                rec["completed_tok_s"] = float(s.get("completed_tokens", 0) or 0) / T if T > 0 else 0.0
+                rec["offered_tok_s"] = float(s.get("offered_tokens", 0) or 0) / T if T > 0 else 0.0
+            p["unit"].probes.append(rec)
+            by_un.setdefault((p["unit"].key, p["n"]), []).append(rec)
+        umap = {u.key: u for u in units}
+        for (uk, n), recs in by_un.items():
+            u = umap[uk]
+            pooled = {}
+            for slo in slos:
+                num = sum(r.get("n_slo", {}).get(slo, 0) for r in recs)
+                den = sum(r.get("n_counted", 0) for r in recs)
+                # A failed / infeasible probe counts as failing (Q = 0).
+                pooled[slo] = (num / den) if den > 0 and all(r.get("status") == "ok" for r in recs) else 0.0
+            u.evaluated[n] = pooled
+            if u.n0 is None:
+                r0 = [r for r in recs if r["rep"] == 0 and r.get("status") == "ok"]
+                if r0 and r0[0]["completed_tok_s"] > 0:
+                    per_unit = r0[0]["completed_tok_s"] / n
+                    u.n0 = max(1, min(u.max_n, int(math.ceil(r0[0]["offered_tok_s"] / per_unit - 1e-9))))
+                else:
+                    u.n0 = u.max_n
+    else:
+        raise P.PlanError(f"sizing did not converge in {max_rounds} rounds")
+    out = {
+        "schema": SCHEMA,
+        "experiment": spec["name"],
+        "spec_hash": P.spec_hash(spec_path),
+        "shapes_hash": doc["shapes_hash"],
+        "commits": current_commits(opts.root),
+        "spotlab_run_sha256": file_sha256(default_bin(opts)),
+        "planner_options": P.sizing_options(opts),
+        "rule": RULE,
+        "q_min": q_min,
+        "slos": slos,
+        "n_selection": n_sel,
+        "capacity_probe_units": n_cap,
+        "ff_cell": cell.ff_key(cell.t_end_s),
+        "t_end_s": cell.t_end_s,
+        "units": {u.key: {"kind": u.kind, "shapes": {r: s.key for r, s in u.shapes.items()}, "pd_ratio": u.ratio,
+                          "max_n": u.max_n, "n0": u.n0,
+                          "status": "ok" if u.n_min else "infeasible",
+                          "reason": "" if u.n_min else "fleet:n_min_exceeds_max",
+                          "n_min": dict(sorted(u.n_min.items())), "infeasible_slos": u.infeasible_slos,
+                          "n_min_at_max": sorted(s for s, v in u.n_min.items() if v == u.max_n),
+                          "pooled_q": {str(n): q for n, q in sorted(u.evaluated.items())},
+                          "probes": sorted(u.probes, key=lambda r: (r["n"], r["rep"]))}
+                  for u in sorted(units, key=lambda u: u.key)},
+    }
+    p = Path(opts.out) / "sizing.json"
+    p.write_text(json.dumps(out, indent=1, sort_keys=True) + "\n")
+    return out
+
+
+def runner_run_fn(plan_dir: Path, runs_dir: Path, bin_path: Path, workers: int = 3, **kw) -> RunFn:
+    """Executes probes with `Runner._execute` into the main ``runs_dir`` (same index; probes
+    already ok there are reused)."""
+    import tomli_w
+
+    from . import runner as R
+
+    def run(probes: List[dict]) -> Dict[str, dict]:
+        d = Path(plan_dir) / "sizing_runs"
+        d.mkdir(parents=True, exist_ok=True)
+        ro = R.RunnerOptions(plan_dir=Path(plan_dir), runs_dir=Path(runs_dir), bin=Path(bin_path), workers=workers, **kw)
+        rn = R.Runner(ro)
+        index = R.read_index(runs_dir)
+        lines = []
+        for pr in probes:
+            k = pr["planner_key"]
+            tp = d / f"{k}.toml"
+            data = tomli_w.dumps(pr["config"]).encode()
+            if not tp.exists() or tp.read_bytes() != data:
+                tp.write_bytes(data)
+            lines.append({"planner_key": k, "status": "planned", "reason": "", "toml": f"sizing_runs/{k}.toml",
+                          "mode": "failure_free", "rep": pr["meta"]["rep"], "split": pr["meta"]["split"],
+                          "horizon_s": pr["config"]["windows"]["t_end_s"], "meta": pr["meta"]})
+        todo = [l for l in lines if not R.is_done(index.get(l["planner_key"]), False)]
+        if todo:
+            rn._execute(todo, index)
+        out = {}
+        for l in lines:
+            e = index.get(l["planner_key"]) or {}
+            s = None
+            if e.get("status") == "ok" and e.get("dir"):
+                try:
+                    s = json.loads((Path(runs_dir) / e["dir"] / "summary.json").read_text())
+                except (OSError, ValueError):
+                    s = None
+            out[l["planner_key"]] = {"status": e.get("status"), "run_id": e.get("run_id"), "summary": s}
+        return out
+
+    return run

@@ -1,0 +1,44 @@
+# Llama-3.1-70B, pre-quantized FP8-DYNAMIC checkpoint (llm-compressor scheme FP8_DYNAMIC:
+# FP8 E4M3 weights with one BF16 scale per output channel on disk, dynamic per-token FP8
+# activations, no KV scheme). Planner registry variant "fp8dyn" (docs/design/search-v3.md §3.3).
+# vLLM v0.32.0 resolves `--kv-cache-dtype auto` to the model dtype for this checkpoint (no KV
+# quant algo): KV stays BF16, 327,680 B/token as the BF16 model.
+#
+# Bytes (= resident bytes = bytes fetched at launch; spotlab-run loads resident_weight_bytes):
+#   quantized Linear layers (q, k, v, o, gate, up, down; 80 layers; lm_head is in the
+#   llm-compressor ignore list):
+#     80 x (2 x 8192^2 + 2 x 8192 x 1024 + 3 x 8192 x 28672) = 68,451,041,280 params x 1 B
+#   unquantized BF16: embed_tokens + lm_head (untied) 2 x 128,256 x 8,192 = 2,101,346,304 and
+#     RMSNorms 80 x 2 x 8192 + 8192 = 1,318,912 -> 2,102,665,216 params x 2 B
+#   per-output-channel weight scales (BF16): 80 x (8192 + 1024 + 1024 + 8192 + 2 x 28672 + 8192)
+#     = 6,717,440 values x 2 B = 13,434,880 B
+#   total 72,669,806,592 B (~72.7 GB, vs 141.1 GB for BF16).
+# max_seq_len 131072 as the BF16 model (the planner's workload_max_context check).
+
+name = "Llama-3.1-70B-FP8-dynamic"
+hidden_dim = 8192
+max_seq_len = 131072
+attention_precision = "bf16"
+
+[[weights]]
+precision = "fp8"
+active_params = 68451041280
+resident_params = 68451041280
+
+[[weights]]
+precision = "bf16"
+active_params = 2102665216
+resident_params = 2102665216
+
+[[weights]]
+precision = "bf16"      # per-output-channel weight scales
+active_params = 6717440
+resident_params = 6717440
+
+[[layers]]
+kind = "attention"
+count = 80
+heads = 64
+head_dim = 128
+kv_heads = 8
+kv_precision = "bf16"

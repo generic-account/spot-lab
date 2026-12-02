@@ -6,7 +6,9 @@ pub mod manager;
 pub mod radix;
 
 pub use block::Block;
-pub use flows::{Edge, EdgeId, Flows, Owner};
+pub use flows::{
+    ClassStats, Edge, EdgeId, FlowClass, FlowStat, Flows, Owner, SharingMode, SharingPolicy,
+};
 pub use graph::{
     promotion_id, promotion_request, Endpoint, ExternalEndpoint, MemoryGraph, NicSide, NodeNic,
     Path, SharedMemoryGraph, Store, StoreId, Tier, WorkerId,

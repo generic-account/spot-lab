@@ -335,6 +335,7 @@ impl Config {
             balance_set: None,
             admission: Default::default(),
             handoff_bytes: Default::default(),
+            enable_prefix_caching: true,
         };
         scheduler.set_default_prefill_threshold(model.max_seq_len);
 

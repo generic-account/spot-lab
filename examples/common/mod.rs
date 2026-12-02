@@ -67,6 +67,7 @@ pub fn closed_loop_config(
             balance_set: None,
             admission: Default::default(),
             handoff_bytes: Default::default(),
+            enable_prefix_caching: true,
         },
         replicas: 1,
         router: Default::default(),

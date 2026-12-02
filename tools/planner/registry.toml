@@ -23,6 +23,39 @@ il_toml = "spotlab/configs/models/llama-3.1-70b.toml"   # 128k context (arch §1
 precision = { bf16 = "checkpoint" }
 family = "dense"
 lifecycle_key = "llama3_70b_bf16_tp8"
+default_variant = "bf16"
+
+# Engine variants (experiment.v3 [search].variant; docs/design/search-v3.md §3.3). Each variant
+# applies to every role of a candidate. kv_dtype: vLLM v0.32.0 `--kv-cache-dtype auto` for the
+# checkpoint (its KV quant algo, else the model dtype). il_toml bytes = resident = fetched bytes.
+# lifecycle_key: init_s resolves by model id at the cell level, so it is equal across variants
+# (stated assumption, search-v3 §3.3).
+[models."llama-3.1-70b".variants.bf16]
+checkpoint = "meta-llama/Llama-3.1-70B"
+coverage_label = "llama3.1-70b"
+coverage_precision = "checkpoint"
+il_toml = "spotlab/configs/models/llama-3.1-70b.toml"
+kv_dtype = "bf16"
+lifecycle_key = "llama3_70b_bf16_tp8"
+role = "headline"
+
+[models."llama-3.1-70b".variants.fp8dyn]
+checkpoint = "RedHatAI/Meta-Llama-3.1-70B-Instruct-FP8-dynamic"   # llm-compressor FP8_DYNAMIC, pre-quantized
+coverage_label = "llama3.1-70b-fp8dyn"
+coverage_precision = "fp8"
+il_toml = "spotlab/configs/models/llama-3.1-70b-fp8dyn.toml"
+kv_dtype = "bf16"
+lifecycle_key = "llama3_70b_bf16_tp8"
+role = "headline"   # reported separately (F2 per variant class)
+
+[models."llama-3.1-70b".variants.fp8]
+checkpoint = "nvidia/Llama-3.1-70B-Instruct-FP8"   # ModelOpt static FP8, FP8 KV
+coverage_label = "llama3.1-70b-fp8"
+coverage_precision = "checkpoint"
+il_toml = "spotlab/configs/models/llama-3.1-70b-fp8.toml"
+kv_dtype = "fp8"
+lifecycle_key = "llama3_70b_bf16_tp8"
+role = "sensitivity"
 
 [models."gpt-oss-120b"]
 coverage_label = "gpt-oss-120b"
@@ -61,3 +94,31 @@ h200_sxm = "h200"
 b200_sxm = "b200"
 rtx_pro_6000_server = "rtx-pro-6000"
 l40s = "l40s"   # catalog/hardware/l40s.toml; gpus_per_node = 4 (g6e.12xl/24xl), so g6e needs hardware = "auto"
+
+# vLLM EngineArgs.get_batch_defaults (usage context OPENAI_API_SERVER = `vllm serve`,
+# performance_mode != "throughput"; "throughput" doubles both values), keyed by the
+# experiment's [timing].backend_version (search-v3 §3.1). [vllm_batch_tier."<version>".gpu]
+# maps the provider GPU to a tier; a GPU missing there has no vllm_default.
+# v0.32.0 (tag 5df63a72), vllm/engine/arg_utils.py: device memory >= 160 GiB -> 16384 / 1024,
+# >= 70 GiB (not A100) -> 8192 / 1024, else 2048 / 256.
+[vllm_batch_tier."0.32.0".tiers]
+ge160 = { max_num_batched_tokens = 16384, max_num_seqs = 1024 }
+ge70 = { max_num_batched_tokens = 8192, max_num_seqs = 1024 }
+small = { max_num_batched_tokens = 2048, max_num_seqs = 256 }
+[vllm_batch_tier."0.32.0".gpu]
+b200_sxm = "ge160"
+h100_sxm = "ge70"
+h200_sxm = "ge70"
+rtx_pro_6000_server = "ge70"
+l40s = "small"
+
+# v0.19.0: no ge160 tier (B200 falls in ge70).
+[vllm_batch_tier."0.19.0".tiers]
+ge70 = { max_num_batched_tokens = 8192, max_num_seqs = 1024 }
+small = { max_num_batched_tokens = 2048, max_num_seqs = 256 }
+[vllm_batch_tier."0.19.0".gpu]
+b200_sxm = "ge70"
+h100_sxm = "ge70"
+h200_sxm = "ge70"
+rtx_pro_6000_server = "ge70"
+l40s = "small"

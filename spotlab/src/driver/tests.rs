@@ -105,6 +105,7 @@ fn scheduler(max_num_seqs: u32) -> SchedulerConfig {
         balance_set: None,
         admission: Default::default(),
         handoff_bytes: Default::default(),
+        enable_prefix_caching: true,
     }
 }
 
@@ -403,6 +404,7 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
         b_kv: 16,
         trace: true,
         ec_ages: None,
+        rec_flow_cap: None,
     };
     Driver::new(DriverInit {
         params,
@@ -1630,6 +1632,17 @@ fn concurrent_weight_loads_share_the_source() {
     for x in fl {
         assert!(close(x.start, 15.0) && close(x.end.unwrap(), 19.0), "{fl:?}");
     }
+    // SPOTLAB: patch 7. Each took 4 s against 2 s alone: slowdown 2, no deadline.
+    let a = d.artifacts(false);
+    for row in &a.flows {
+        assert!(close(row["slowdown"].as_f64().unwrap(), 2.0), "{row}");
+        assert!(row["deadline_t"].is_null() && row["deadline_met"].is_null());
+        assert!(row["slack_at_completion"].is_null());
+    }
+    let wl = &a.summary["flows_by_class"]["wl"];
+    assert_eq!(wl["completed"], 2);
+    assert!(close(wl["mean_slowdown"].as_f64().unwrap(), 2.0), "{wl}");
+    assert_eq!(a.summary["flows_by_class"]["handoff"]["completed"], 0);
     // The IP sub-cap of the node NIC binds when the source does not: 10 GB at 10 GB/s.
     let mut f = flow_fx(
         vec![active(Market::Spot), active(Market::OnDemand)],
@@ -1677,6 +1690,14 @@ fn notice_during_weight_load_cancels_the_flow() {
     let r = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
     assert!(r.ready_s.is_none());
     assert!(d.trace.iter().any(|s| s.starts_with("flow_cancel:wl:2:")));
+    // SPOTLAB: patch 7. The notice tagged the instance's workers with its kill deadline
+    // (hand-offs leaving them carry it).
+    let i = &d.insts[&InstanceId(2)];
+    let deadline = i.noticed.unwrap().1;
+    let g = d.engine.memory().lock().unwrap();
+    for w in &i.workers {
+        assert_eq!(g.worker_deadline(w.0 as usize), Some(deadline));
+    }
 }
 
 /// Review finding 8: transfer is part of bill.total (and so of J); a completed weight load

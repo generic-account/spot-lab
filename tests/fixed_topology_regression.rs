@@ -92,6 +92,7 @@ fn scheduler(kv_blocks: u64) -> SchedulerConfig {
         // SPOTLAB: patch 8. The disaggregated fingerprint was recorded with
         // the original hand-off sizing.
         handoff_bytes: HandoffBytes::Legacy,
+        enable_prefix_caching: true,
     }
 }
 

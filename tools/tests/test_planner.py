@@ -470,6 +470,39 @@ def test_weight_source_axes_in_plan(tmp_path):
     assert seen == {("catalog", "inf"), ("catalog", 80.0), (48.0, "inf"), (48.0, 80.0)}
 
 
+def test_network_flow_sharing_section():
+    ns = P.network_section
+    n = ns({"sharing": "weighted", "class_weights": {"handoff": 3, "rec": 1}, "class_priority": {"rec": 0},
+            "handoff_flow_cap": "protocol"})
+    assert n["sharing"] == "weighted" and n["handoff_flow_cap"] == "protocol"
+    assert n["class_weights"] == {"handoff": 3.0, "rec": 1.0} and isinstance(n["class_weights"]["rec"], float)
+    assert n["class_priority"] == {"rec": 0}
+    assert "sharing" not in ns({})  # driver default (max_min)
+    with pytest.raises(P.PlanError, match="sharing"):
+        ns({"sharing": "fair"})
+    with pytest.raises(P.PlanError, match="classes"):
+        ns({"class_weights": {"video": 1}})
+    with pytest.raises(P.PlanError, match=">= 0"):
+        ns({"class_weights": {"rec": -1}})
+    with pytest.raises(P.PlanError, match="integer"):
+        ns({"class_priority": {"rec": 1.5}})
+    with pytest.raises(P.PlanError, match="handoff_flow_cap"):
+        ns({"handoff_flow_cap": "rdma"})
+
+
+def test_sharing_axis_in_plan(tmp_path):
+    spec = _spec_with(tmp_path, "[network]", '[network]\nsharing = ["max_min", "strict_priority"]\n'
+                                             'class_priority = { rec = 0, handoff = 1 }')
+    s = P.plan(spec, _opts(tmp_path / "plan"))
+    assert s["n_runs"] == 6 * 2  # 6 runs per cell in the fixture, x 2 sharing modes
+    seen = set()
+    for l, cfg in _plan_cfgs(tmp_path / "plan"):
+        assert cfg["network"]["sharing"] == l["meta"]["axes"]["network.sharing"]
+        assert cfg["network"]["class_priority"] == {"rec": 0, "handoff": 1}
+        seen.add(cfg["network"]["sharing"])
+    assert seen == {"max_min", "strict_priority"}
+
+
 def test_handoff_protocol_axis(tmp_path):
     ns = P.network_section
     assert ns({})["handoff_protocol"] == "auto"

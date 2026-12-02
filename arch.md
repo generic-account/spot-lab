@@ -945,6 +945,7 @@ pending (unbilled) → running (billed from here) → boot + image pull (const) 
 | S2 | Multi-fidelity: failure-free screen, then failure runs **without** pruning candidates dominated only in the failure-free case. Report search gap and speedup vs. S0. | [T2] |
 | S3 | AISim Sweeper recommendation mapped into our space, as a sanity reference (objectives not commensurable) | [T2] |
 | S4 | Bayesian / successive halving if S0/S2 do not fit the budget | [T3] |
+| S5 | **Thin analysis layer (deferred to the analysis phase, 2026-12-02).** Items: (1) `load_ledger(runs)` returning a tidy DataFrame; (2) `frontier` / `pareto` / facet plotting helpers, which F1–F7 would reuse; (3) `spec_with(base.toml, overrides)`, a Hydra-style dict merge that writes a new TOML and its hash; (4) one example notebook. Specs stay TOML and planning and running stay on the CLI, the common pattern in AIConfigurator, Hydra and W&B sweeps. A typed Python spec builder is rejected because it would track every schema change. | [T2, deferred] |
 
 **Budget rule (pre-declared):**
 
@@ -1015,6 +1016,8 @@ networks_project/            fork of doublewordai/inference-lab (remote `upstrea
 | 5 | Estimators (§6.3, §6.4, overlap band), regret/Pareto/CVaR, robustness, F1–F7 | CORE |
 | — | *cut-line: everything below is T2* | |
 | 6 | Patch 8 + per-request hybrid policy (enables recovery-vs-inference contention claims) | T2 |
+| 6.5 | **Simplification and review pass (planned 2026-12-02).** Starts after the current batch (patches 7, 8 and 16 spec-decoding, plus search v3) merges, and before PP / frontier mode / AWS pricing begin. Scope: (a) archive or fold one-off tooling (first_eviction, aisim_probe, lowering audits, superseded validation scripts); make `spotlab-ff` a mode of `spotlab-run`; drop deprecated config aliases; split `driver/build.rs` and `tools/planner/plan.py` by concern. (b) An independent adversarial review of the merged batch for semantic merge bugs. (c) Condense this document: fold the frozen `docs/design/*.md` in as short "how it works" sections, keep only the decisions that still constrain, and replace the §14 revision log with a one-paragraph history. | CORE |
+| 9 | **README rewrite (end of project).** Replace the inherited Inference Lab README with a SpotLab README covering: what it is; an architecture sketch; quick start (build via `tools/cargo_shared.sh`, data fetch, plan/run/report); a link to the course report and key results; validation status; and attribution to Inference Lab (fork), AISim and the data sources (Mooncake, AgentX, SkyPilot/SpotServe traces). Keep upstream credit and licenses. | CORE (final) |
 | 7 | Stratified windows (§6.5); patch 2b + DP-attention; patch 7 + deadline-aware handoff; SpotServe-lite; Hawkes / renewal / block-bootstrap / age-dependent environment sources; resampling and rate modulation of workloads; `compact` context policy; token-bucket NIC refill; peer weight loading; early notice signal; two zones; speculative decoding; S2 multi-fidelity; S3 Sweeper reference; oldest/newest-first and age-dependent victim mappings; spot/on-demand availability coupling; reservations and capacity blocks; `--dump-events` (debug dump of consumed stream events) | T2 |
 
 ---

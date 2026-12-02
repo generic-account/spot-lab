@@ -1,4 +1,10 @@
-"""Run planner: `experiment.v2` (schemas §5) → `candidates.parquet` + one `run.v2` TOML per run.
+"""Run planner: `experiment.v2` / `experiment.v3` (schemas §5, docs/design/search-v3.md) →
+`candidates.parquet` + one `run.v2` TOML per run.
+
+experiment.v3 (tools/planner/search3.py) adds engine variants, per-hardware vLLM scheduler
+defaults, per-type TP, shape-level feasibility (`plan --stage shapes` → shapes.parquet), exact
+dominance, headroom fleet sizing (`size` → sizing.json → `plan --stage main --sizing`), P/D
+k-scaling, failure-free re-billing and cell-scoped policy reduction. A v2 spec plans as before.
 
 Stages (arch §4.2 P4 + run planner):
 
@@ -30,7 +36,8 @@ import tomli_w
 
 from . import catalog as C
 from . import defaults as DF
-from .feasibility import Context, RoleChoice, RoleResult, check_pair, check_role
+from . import search3 as S3
+from .feasibility import KV_DERIVED, VLLM_DEFAULT, Context, RoleChoice, RoleResult, check_pair, check_role
 from .ids import canonical_json, id_of, rep_seed, split_of
 
 MODES = ("failure_free", "long_horizon", "event_conditioned")
@@ -74,6 +81,12 @@ class Options:
     # age-at-kill sample for the event arm's process.age_file). None = off (no age files).
     refstats_bin: Optional[Path] = None
     refstats_horizon_s: float = 365 * 86400.0
+    # experiment.v3 staging (search-v3 §3.11): "shapes" writes shapes.parquet / shapes.json only;
+    # "main" plans runs. `sizing` = sizing.json (spotlab.sizing.v1) for fleet.mode = "headroom";
+    # `spotlab_bin` = the spotlab-run whose sha256 sizing.json must match.
+    stage: str = "main"
+    sizing: Optional[Path] = None
+    spotlab_bin: Optional[Path] = None
 
 
 # ------------------------------------------------------------------------------ spec
@@ -83,8 +96,12 @@ def load_spec(path: Path, root: Optional[Path] = None) -> dict:
     [network] from the lifecycle defaults (tools/planner/defaults.py); the parsed defaults
     document is kept as ``spec["_defaults_doc"]`` (``per_instance`` weight-source rates)."""
     spec = tomllib.loads(Path(path).read_text())
-    if spec.get("schema") != "experiment.v2":
-        raise PlanError(f"{path}: schema {spec.get('schema')!r} != 'experiment.v2'")
+    if spec.get("schema") not in (S3.V2_SCHEMA, S3.V3_SCHEMA):
+        raise PlanError(f"{path}: schema {spec.get('schema')!r} not in ('experiment.v2', 'experiment.v3')")
+    try:
+        spec["_v3"] = S3.check_spec(spec)
+    except S3.SpecError as e:
+        raise PlanError(f"{path}: {e}") from e
     if "defaults" in spec:
         dp = _find(spec["defaults"], [root, REPO, Path(path).resolve().parent])
         try:
@@ -151,6 +168,13 @@ class Candidate:
     results: Dict[str, RoleResult]
     feasible: bool
     reasons: List[str]
+    # experiment.v3: "all" cells, or "headline" (cell-scoped: x-headroom sizes, policy scope).
+    scope: str = "all"
+    extra: dict = field(default_factory=dict)  # v3 columns (variant, n_min_<slo>, headroom labels, ...)
+
+    @property
+    def variant(self) -> str:
+        return next(iter(self.roles.values())).variant
 
     def row(self) -> dict:
         r = {"candidate_key": self.key, "policy": self.table["policy"], "pd_ratio": self.table.get("pd_ratio", ""),
@@ -162,6 +186,9 @@ class Candidate:
                 r[f"{role}_{k}"] = v
             for k, v in self.results[role].derived.items():
                 r[f"{role}_{k}"] = v
+        if self.extra:
+            r.update(self.extra)
+            r["scope"] = self.scope
         return r
 
     def measured_frac(self, work: dict) -> Optional[float]:
@@ -305,7 +332,12 @@ def _pd_ok(p: RoleChoice, d: RoleChoice, ratio: str) -> bool:
     return p.replicas * b == d.replicas * a
 
 
-def enumerate_candidates(spec: dict, ctx: Context) -> List[Candidate]:
+def enumerate_candidates(spec: dict, ctx: Context, *, shapes: Optional[List[S3.Shape]] = None,
+                         sizing: Optional[dict] = None) -> List[Candidate]:
+    if spec.get("_v3"):
+        out = enumerate_v3(spec, ctx, shapes if shapes is not None else shape_table(spec, ctx)[0], sizing)
+        assert_candidate_identity(out)
+        return out
     search = spec["search"]
     family = ctx.model_entry.get("family", "dense")
     if "aggregated" in search:
@@ -354,10 +386,196 @@ def enumerate_candidates(spec: dict, ctx: Context) -> List[Candidate]:
     return out
 
 
+def _policy_index(spec: dict) -> Dict[str, int]:
+    roles = [r for r in S3.ROLES if r in spec["search"]]
+    return {S3.policy_label(t): i for i, t in enumerate(_policy_tables(spec["search"], roles))}
+
+
+def shape_table(spec: dict, ctx: Context) -> Tuple[List[S3.Shape], List[str]]:
+    """Every shape of the v3 search space, checked once, with exact dominance applied."""
+    variants = S3.variant_names(spec, ctx.model_entry)
+    profiles = S3.as_list(spec["search"].get("concurrency", [VLLM_DEFAULT]))
+    shapes = S3.enumerate_shapes(spec, ctx, variants, profiles)
+    log = S3.apply_dominance(shapes, spec, ctx.types)
+    return shapes, log
+
+
+def _v3_role_choice(sh: S3.Shape, replicas: int, sf: float, standby: int) -> RoleChoice:
+    r = sh.rc
+    return RoleChoice(r.role, r.instance_type, r.tp, r.ep, r.pp, int(replicas), float(sf), int(standby),
+                      r.dp_attention, r.variant, r.scheduler_profile)
+
+
+def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optional[dict]) -> List[Candidate]:
+    """experiment.v3 candidates (search-v3 §3.3–§3.5, §3.7). Roles with `replicas` lists expand as
+    in v2 (over v3 shapes); fleet.mode = "headroom" takes the fleet sizes from ``sizing``."""
+    search = spec["search"]
+    entry = ctx.model_entry
+    roles = [r for r in S3.ROLES if r in search]
+    if "aggregated" in search and ("prefill" in search or "decode" in search):
+        raise PlanError("[search]: either aggregated or prefill+decode, not both")
+    if roles not in (["aggregated"], ["prefill", "decode"]):
+        raise PlanError("[search] needs [search.aggregated] or [search.prefill] + [search.decode]")
+    policies = _policy_tables(search, roles)
+    headroom = S3.fleet_mode(search, roles[0]) == "headroom"
+    if headroom and sizing is None:
+        raise PlanError("fleet.mode = 'headroom': plan --stage main needs --sizing sizing.json "
+                        "(run `plan --stage shapes` then `size` first)")
+    cache: Dict[RoleChoice, RoleResult] = {}
+
+    def res(rc):
+        if rc not in cache:
+            cache[rc] = check_role(rc, ctx)
+        return cache[rc]
+
+    by_role = {r: [s for s in shapes if s.role == r] for r in roles}
+    out: List[Candidate] = []
+
+    def make(rcs: Dict[str, RoleChoice], shs: Dict[str, S3.Shape], ratio: Optional[str], scope: str, extra: dict):
+        rr = {r: res(rc) for r, rc in rcs.items()}
+        reasons = [f"{r}:{x}" for r, x2 in rr.items() for x in x2.reasons]
+        reasons += [f"{r}:dominated_by:{sh.dominated_by}" for r, sh in shs.items() if sh.dominated_by]
+        if ratio is not None:
+            reasons += check_pair(rcs["prefill"], rcs["decode"], rr["prefill"], rr["decode"])
+        first = next(iter(rcs.values()))
+        cx = S3.candidate_extra(first.variant, first.scheduler_profile, entry)
+        ex = {"variant": first.variant, "scheduler_profile": first.scheduler_profile or VLLM_DEFAULT,
+              **{f"{r}_shape_key": sh.key for r, sh in shs.items()}, **extra}
+        for pol in policies:
+            table = dict(pol, **cx)
+            for r, rc in rcs.items():
+                table[r] = rc.table()
+            if ratio is not None:
+                table["pd_ratio"] = ratio
+            sc = scope
+            out.append(Candidate(id_of(table), table, dict(rcs), dict(rr), not reasons, list(reasons), sc, dict(ex)))
+
+    if not headroom:
+        if roles == ["aggregated"]:
+            s = search["aggregated"]
+            for sh in by_role["aggregated"]:
+                for rep, sf, sb in itertools.product(S3.as_list(s["replicas"]), S3.as_list(s.get("spot_fraction", [0.0])),
+                                                     S3.as_list(s.get("standby", [0]))):
+                    make({"aggregated": _v3_role_choice(sh, rep, sf, sb)}, {"aggregated": sh}, None, "all", {})
+        else:
+            for ratio in (S3.as_list(search.get("pd_ratio", [])) or [None]):
+                for p, d in itertools.product(by_role["prefill"], by_role["decode"]):
+                    if not S3.pair_allowed(spec, p, d):
+                        continue
+                    ps, ds = search["prefill"], search["decode"]
+                    for rp, sfp, sbp, rd, sfd, sbd in itertools.product(
+                            S3.as_list(ps["replicas"]), S3.as_list(ps.get("spot_fraction", [0.0])), S3.as_list(ps.get("standby", [0])),
+                            S3.as_list(ds["replicas"]), S3.as_list(ds.get("spot_fraction", [0.0])), S3.as_list(ds.get("standby", [0]))):
+                        pc, dc = _v3_role_choice(p, rp, sfp, sbp), _v3_role_choice(d, rd, sfd, sbd)
+                        if ratio is not None and not _pd_ok(pc, dc, ratio):
+                            continue
+                        make({"prefill": pc, "decode": dc}, {"prefill": p, "decode": d}, ratio, "all", {})
+        out.sort(key=lambda c: c.key)
+        return out
+    units = (sizing or {}).get("units") or {}
+    if roles == ["aggregated"]:
+        s = search["aggregated"]
+        fl = s["fleet"]
+        heads = S3.as_list(fl.get("headroom", ["+0", "+1", "+2"]))
+        for sh in by_role["aggregated"]:
+            if not sh.feasible:
+                continue
+            u = units.get(sh.key)
+            if u is None:
+                raise PlanError(f"sizing.json has no entry for shape {sh.key} (re-run `size`)")
+            if u.get("status") != "ok":
+                continue
+            n_min = {k: int(v) for k, v in u["n_min"].items()}
+            rpi = int(sh.result.derived["replicas_per_instance"])
+            for sc in S3.fleet_grid(n_min, heads, int(s["max_instances"])):
+                for spot in S3.spot_counts(sc.n, n_min.values(), S3.as_list(s.get("spot_fraction", [0.0])),
+                                           S3.as_list(s.get("on_demand_base", []))):
+                    for sb in S3.as_list(s.get("standby", [0])):
+                        rc = _v3_role_choice(sh, sc.n * rpi, S3.spot_fraction_of(spot, sc.n), sb)
+                        ex = {"unit_key": sh.key, "fleet_n": sc.n, "headroom_labels": ";".join(sc.labels),
+                              "aggregated_spot_count": spot,
+                              "n_min_at_max": any(v == int(s["max_instances"]) for v in n_min.values()),
+                              **{f"n_min_{k}": v for k, v in sorted(n_min.items())}}
+                        make({"aggregated": rc}, {"aggregated": sh}, None, "headline" if sc.headline_only else "all", ex)
+    else:
+        ps, ds = search["prefill"], search["decode"]
+        fl = ps.get("fleet") or ds.get("fleet")
+        heads = S3.as_list(fl.get("headroom", ["+0", "+1", "+2"]))
+        coupling = search.get("spot_fraction_coupling", "same")
+        for ratio in S3.as_list(search.get("pd_ratio", [])):
+            for p, d in itertools.product(by_role["prefill"], by_role["decode"]):
+                if not (p.feasible and d.feasible and S3.pair_allowed(spec, p, d)):
+                    continue
+                if p.result.derived.get("block_size") != d.result.derived.get("block_size"):
+                    continue
+                uk = S3.unit_key_pd(p, d, ratio)
+                u = units.get(uk)
+                if u is None:
+                    raise PlanError(f"sizing.json has no entry for P/D unit {uk} (re-run `size`)")
+                if u.get("status") != "ok":
+                    continue
+                k_min = {k: int(v) for k, v in u["n_min"].items()}
+                rpi_p = int(p.result.derived["replicas_per_instance"])
+                rpi_d = int(d.result.derived["replicas_per_instance"])
+                a, b, up, ud = S3.pd_units(rpi_p, rpi_d, ratio)
+                for sc in S3.fleet_grid(k_min, heads, 10 ** 9):
+                    n_p, n_d = sc.n * a * up, sc.n * b * ud
+                    if n_p > int(ps["max_instances"]) or n_d > int(ds["max_instances"]):
+                        continue
+                    min_p = [km * a * up for km in k_min.values()]
+                    min_d = [km * b * ud for km in k_min.values()]
+                    sfp, sfd = S3.as_list(ps.get("spot_fraction", [0.0])), S3.as_list(ds.get("spot_fraction", [0.0]))
+                    odp, odd = S3.as_list(ps.get("on_demand_base", [])), S3.as_list(ds.get("on_demand_base", []))
+                    if coupling == "same":
+                        pairs = {(S3.realized_spot(n_p, f), S3.realized_spot(n_d, f)) for f in sfp}
+                        if "n_min" in odp or "n_min" in odd:
+                            pairs |= {(n_p - mp, n_d - md) for mp, md in zip(min_p, min_d) if mp <= n_p and md <= n_d}
+                        spot_pairs = sorted(pairs)
+                    else:
+                        spot_pairs = list(itertools.product(S3.spot_counts(n_p, min_p, sfp, odp),
+                                                            S3.spot_counts(n_d, min_d, sfd, odd)))
+                    for (sp, sd), sbp, sbd in itertools.product(spot_pairs, S3.as_list(ps.get("standby", [0])),
+                                                                S3.as_list(ds.get("standby", [0]))):
+                        pc = _v3_role_choice(p, n_p * rpi_p, S3.spot_fraction_of(sp, n_p), sbp)
+                        dc = _v3_role_choice(d, n_d * rpi_d, S3.spot_fraction_of(sd, n_d), sbd)
+                        ex = {"unit_key": uk, "fleet_n": sc.n, "headroom_labels": ";".join(sc.labels),
+                              "prefill_spot_count": sp, "decode_spot_count": sd,
+                              **{f"n_min_{k}": v for k, v in sorted(k_min.items())}}
+                        make({"prefill": pc, "decode": dc}, {"prefill": p, "decode": d}, ratio,
+                             "headline" if sc.headline_only else "all", ex)
+    out.sort(key=lambda c: c.key)
+    return out
+
+
+def _engine_signature(c: Candidate) -> str:
+    """Everything of a candidate's run configs outside [environment]/[lifecycle]/[network]/seeds
+    that the planner derives from it (model TOML, scheduler limits, KV capacity, hardware, AISim
+    spec)."""
+    eng = {}
+    for r, rc in c.roles.items():
+        d = c.results[r].derived
+        eng[r] = {"variant": rc.variant, "profile": rc.scheduler_profile,
+                  **{k: d.get(k) for k in ("max_num_seqs", "max_num_batched_tokens", "kv_blocks", "il_hardware",
+                                           "spec_sha") if d.get(k) is not None}}
+    return canonical_json({"table": c.table, "engine": eng})
+
+
+def assert_candidate_identity(cands: List[Candidate]) -> None:
+    """search-v3 §3.0 invariant: candidates whose run configs differ outside
+    [environment]/[lifecycle]/[network]/seeds have different candidate keys. Refuses to plan
+    otherwise (variants would silently merge in argmin_J, per-rep pooling and dedup)."""
+    seen: Dict[str, str] = {}
+    for c in cands:
+        sig = _engine_signature(c)
+        if seen.setdefault(c.key, sig) != sig:
+            raise PlanError(f"candidate identity collision: {c.key} names two different engine configs "
+                            "(variant / scheduler_profile missing from [candidate]?)")
+
+
 def dedup_on_demand(cands: List[Candidate], drop_opf_without_standby: bool = False) -> Tuple[List[Candidate], List[str]]:
     """Spot-free candidates (no spot instances, no spot standby) behave identically under every
     recovery policy: keep the first policy table (candidate key order) per fleet."""
-    keep, seen, log = [], set(), []
+    keep, seen, log = [], {}, []
     for c in sorted(cands, key=lambda c: c.key):
         sb = sum(int(rc.standby) for rc in c.roles.values())
         spot_active = sum(int(r.derived.get("spot_instances", 0)) for r in c.results.values())
@@ -372,13 +590,17 @@ def dedup_on_demand(cands: List[Candidate], drop_opf_without_standby: bool = Fal
             log.append(f"opf_without_standby: {c.key}")
             continue
         if c.spot_fleet() == 0:
-            fleet = canonical_json({r: c.table[r] for r in ("aggregated", "prefill", "decode") if r in c.table}
+            # The fleet includes the engine identity (variant, scheduler profile: search-v3 §3.0).
+            fleet = canonical_json({r: c.table[r] for r in ("aggregated", "prefill", "decode", "variant",
+                                                             "scheduler_profile") if r in c.table}
                                    | {"pd_ratio": c.table.get("pd_ratio", "")})
             if fleet in seen:
                 log.append(f"on_demand_duplicate: {c.key} ({c.table['policy']}"
                            f"{'@' + c.table['replace_at'] if c.table.get('replace_at') else ''})")
+                if c.scope == "all":  # the kept table stands in for every cell the duplicate had
+                    seen[fleet].scope = "all"
                 continue
-            seen.add(fleet)
+            seen[fleet] = c
         keep.append(c)
     order = {c.key: i for i, c in enumerate(cands)}
     return sorted(keep, key=lambda c: order[c.key]), log
@@ -388,9 +610,37 @@ def apply_reduction(cands: List[Candidate], spec: dict, rules: List[dict]) -> Tu
     """Structured budget reduction rules (schemas §5 [budget].reduction_rules), in order."""
     log = []
     keep = list(cands)
+    headroom = any(S3.fleet_mode(spec["search"], r) for r in S3.ROLES if r in spec["search"])
     for rule in rules:
         before = len(keep)
-        if "fix" in rule:
+        n_scoped = None
+        if "fix_policies" in rule:
+            # Cell-scoped static policy reduction (search-v3 §3.10 lever 2): other policy tables
+            # run at headline cells only.
+            S3._check_fix_policies(rule, "reduction rule")
+            allowed = set(rule["fix_policies"])
+            out = []
+            for c in keep:
+                if S3.policy_label(c.table) not in allowed and c.scope != "headline":
+                    c = copy.copy(c)
+                    c.scope = "headline"
+                out.append(c)
+            n_scoped = sum(1 for c in out if c.scope == "headline")
+            keep = out
+        elif "drop_types" in rule:
+            bad = set(S3.as_list(rule["drop_types"]))
+            keep = [c for c in keep if not any(rc.instance_type in bad for rc in c.roles.values())]
+        elif "fix" in rule and rule["fix"] == "variant":
+            keep = [c for c in keep if c.variant == rule["value"]]
+        elif "keep_first" in rule and rule["keep_first"] == "headroom":
+            roles = [r for r in S3.ROLES if r in spec["search"]]
+            fl = next((spec["search"][r].get("fleet") for r in roles if spec["search"][r].get("fleet")), None)
+            if fl is None:
+                raise PlanError("reduction rule keep_first = 'headroom' needs fleet.mode = 'headroom'")
+            allowed = set(S3.as_list(fl.get("headroom", ["+0", "+1", "+2"]))[:int(rule["n"])])
+            keep = [c for c in keep if any(l.split(":", 1)[1] in allowed
+                                           for l in str(c.extra.get("headroom_labels", "")).split(";") if l)]
+        elif "fix" in rule:
             f, v = rule["fix"], rule["value"]
 
             def match(c: Candidate) -> bool:
@@ -405,6 +655,8 @@ def apply_reduction(cands: List[Candidate], spec: dict, rules: List[dict]) -> Tu
             keep = [c for c in keep if match(c)]
         elif "keep_first" in rule:
             lst, n = rule["keep_first"], int(rule["n"])
+            if lst == "replicas" and headroom:
+                raise PlanError("reduction rule keep_first = 'replicas' is invalid with fleet.mode = 'headroom'")
             field_of = {"instance_types": "instance_type", "tp": "tp", "replicas": "replicas",
                         "spot_fraction": "spot_fraction", "standby": "standby", "ep": "ep",
                         "dp_attention": "dp_attention"}
@@ -426,7 +678,10 @@ def apply_reduction(cands: List[Candidate], spec: dict, rules: List[dict]) -> Tu
 
                 def ok(c: Candidate) -> bool:
                     for role, rc in c.roles.items():
-                        allowed = _as_list(spec["search"][role].get(lst, []))[:n]
+                        if lst == "tp" and isinstance(spec["search"][role].get("tp"), dict):
+                            allowed = S3.tp_list(spec["search"][role], rc.instance_type)[:n]
+                        else:
+                            allowed = _as_list(spec["search"][role].get(lst, []))[:n]
                         if getattr(rc, fld) not in allowed:
                             return False
                     return True
@@ -434,7 +689,10 @@ def apply_reduction(cands: List[Candidate], spec: dict, rules: List[dict]) -> Tu
                 keep = [c for c in keep if ok(c)]
         else:
             raise PlanError(f"unknown reduction rule {rule}")
-        log.append(f"{json.dumps(rule, sort_keys=True)}: {before} -> {len(keep)} candidates")
+        msg = f"{json.dumps(rule, sort_keys=True)}: {before} -> {len(keep)} candidates"
+        if n_scoped is not None:
+            msg += f" ({n_scoped} headline-only)"
+        log.append(msg)
     return keep, log
 
 
@@ -587,10 +845,46 @@ def network_section(n: dict) -> dict:
                           "aggregate_gbps": _rate("inf" if ag is None else ag, AGGREGATE_WORDS, "weight_source_aggregate_gbps")}
     for k in NETWORK_FLOATS & set(n):
         n[k] = float(n[k])
+    _flow_sharing(n)
     hp = n.setdefault("handoff_protocol", "auto")
     if hp not in HANDOFF_PROTOCOLS:
         raise PlanError(f"[network].handoff_protocol = {hp!r}: one of {list(HANDOFF_PROTOCOLS)}")
     return n
+
+
+# Patch 7 flow sharing (docs/design/migration.md §5): passed through to run.v2 [network].
+SHARING_MODES = ("max_min", "weighted", "strict_priority", "edf_within_class")
+FLOW_CLASSES = ("handoff", "rec", "wl", "offload")
+HANDOFF_FLOW_CAPS = ("none", "protocol")
+
+
+def _flow_sharing(n: dict) -> None:
+    """Validate (and normalize) `sharing`, `class_weights`, `class_priority`, `handoff_flow_cap`
+    in one cell's [network]; absent keys keep the driver defaults (max_min, weights 1,
+    priorities handoff 0 < rec 1 < wl 2 < offload 3, handoff_flow_cap "none")."""
+    if "sharing" in n and n["sharing"] not in SHARING_MODES:
+        raise PlanError(f"[network].sharing = {n['sharing']!r}: one of {list(SHARING_MODES)}")
+    if "handoff_flow_cap" in n and n["handoff_flow_cap"] not in HANDOFF_FLOW_CAPS:
+        raise PlanError(f"[network].handoff_flow_cap = {n['handoff_flow_cap']!r}: one of {list(HANDOFF_FLOW_CAPS)}")
+    for key in ("class_weights", "class_priority"):
+        if key not in n:
+            continue
+        t = n[key]
+        if not isinstance(t, dict) or any(c not in FLOW_CLASSES for c in t):
+            raise PlanError(f"[network].{key} = {t!r}: a table over classes {list(FLOW_CLASSES)}")
+        out = {}
+        for c, v in t.items():
+            if key == "class_weights":
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not (v >= 0 and math.isfinite(v)):
+                    raise PlanError(f"[network].class_weights.{c} = {v!r}: must be finite and >= 0")
+                out[c] = float(v)
+            else:
+                if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                    raise PlanError(f"[network].class_priority.{c} = {v!r}: an integer >= 0")
+                out[c] = v
+        if key == "class_weights" and out and all(w == 0 for w in out.values()) and len(out) == len(FLOW_CLASSES):
+            raise PlanError("[network].class_weights: not all 0")
+        n[key] = out
 
 
 def expand_cells(spec: dict, opts: Options) -> List[Cell]:
@@ -759,7 +1053,10 @@ def resolve_t_end(spec: dict, cells: List[Cell], cands: List[Candidate], opts: O
     lh = (spec["runs"].get("long_horizon") or {})
     min_losses = float(lh.get("min_losses", 30))
     min_cycles = float(lh.get("min_regime_cycles", 20))
-    n_ref = max([c.spot_fleet() for c in cands if c.feasible] or [0])
+    if "n_ref_instances" in lh:  # experiment.v3: independent of sizing (search-v3 §3.5)
+        n_ref = int(lh["n_ref_instances"])
+    else:
+        n_ref = max([c.spot_fleet() for c in cands if c.feasible] or [0])
     for cell in cells:
         h = float(cell.environment.get("h_per_instance_day", 0.0) or 0.0)
         cyc = regime_cycle_s(cell)
@@ -900,15 +1197,33 @@ def mixed_prefill(tm: dict) -> bool:
     return bool(tm.get("mixed_prefill", True))
 
 
-def scheduler_section(tm: dict, block_size: int) -> dict:
-    return {
-        "max_num_batched_tokens": int(tm.get("max_batched_tokens", 8192)),
-        "max_num_seqs": int(tm.get("max_num_seqs", 256)),
-        "policy": "fcfs",
-        "enable_chunked_prefill": bool(tm.get("chunk_size", 1)),
-        "mix_prefill_with_decode": mixed_prefill(tm),
-        "block_size": int(block_size),
-    }
+def scheduler_section(tm: dict, block_size: int, derived: Optional[dict] = None, v3: bool = False) -> dict:
+    """[engine.scheduler]. v2: the [timing] limits as given. v3 (search-v3 §3.1/§3.2): the
+    per-shape resolved limits (``derived``), chunk = token budget unless ``chunk_size`` sets IL's
+    long_prefill_token_threshold. Both honor ``prefix_caching = false``."""
+    if not v3:
+        out = {
+            "max_num_batched_tokens": int(tm.get("max_batched_tokens", 8192)),
+            "max_num_seqs": int(tm.get("max_num_seqs", 256)),
+            "policy": "fcfs",
+            "enable_chunked_prefill": bool(tm.get("chunk_size", 1)),
+            "mix_prefill_with_decode": mixed_prefill(tm),
+            "block_size": int(block_size),
+        }
+    else:
+        d = derived or {}
+        out = {
+            "max_num_batched_tokens": int(d["max_num_batched_tokens"]),
+            "max_num_seqs": int(d["max_num_seqs"]),
+            "policy": "fcfs",
+            "enable_chunked_prefill": True,
+            "long_prefill_token_threshold": int(tm.get("chunk_size", 0) or 0),
+            "mix_prefill_with_decode": mixed_prefill(tm),
+            "block_size": int(block_size),
+        }
+    if not bool(tm.get("prefix_caching", True)):
+        out["enable_prefix_caching"] = False
+    return out
 
 
 ROLE_ENGINE_KEYS = ("hardware", "spec", "kv_blocks", "scheduler")
@@ -919,7 +1234,8 @@ def _role_engine(spec: dict, cand: Candidate, role: str, opts: Options) -> dict:
     e = {
         "hardware": d["il_hardware"],
         "kv_blocks": int(d["kv_blocks"]),
-        "scheduler": scheduler_section(spec["timing"], int(spec["timing"].get("kv_block_size", 16))),
+        "scheduler": scheduler_section(spec["timing"], int(spec["timing"].get("kv_block_size", 16)), d,
+                                       bool(spec.get("_v3"))),
     }
     sha = d.get("spec_sha")
     if opts.timing_dir or opts.systems:
@@ -946,7 +1262,9 @@ def engine_section(spec: dict, cand: Candidate, opts: Options) -> dict:
     roles = list(cand.roles)
     per = {r: _role_engine(spec, cand, r, opts) for r in roles}
     first = per[roles[0]]
-    eng = {"model": str(resolve(opts, entry["il_toml"]))}
+    var = cand.variant
+    il_toml = entry["variants"][var]["il_toml"] if var else entry["il_toml"]
+    eng = {"model": str(resolve(opts, il_toml))}
     eng.update(copy.deepcopy(first))
     if any("spec" in e for e in per.values()):
         eng["systems"] = str(Path(opts.systems).resolve())
@@ -1073,7 +1391,21 @@ def build_context(spec: dict, opts: Options) -> Context:
     tuples = C.load_coverage(cov_paths)
     cov = C.CoverageIndex(tuples) if tuples else None
     wl = C.workload_stats(str(resolve(opts, spec["workload"]["file"])))
-    return Context(opts.root, types, il, entry, cov, spec["timing"], wl, reg, il_hardware_mode=opts.il_hardware)
+    ctx = Context(opts.root, types, il, entry, cov, spec["timing"], wl, reg, il_hardware_mode=opts.il_hardware)
+    if spec.get("_v3"):
+        ctx.v3 = True
+        if entry.get("variants"):
+            try:
+                ctx.variants = S3.load_variants(entry, lambda p: resolve(opts, p))
+                S3.variant_names(spec, entry)
+            except S3.SpecError as e:
+                raise PlanError(str(e)) from e
+            dv = entry.get("default_variant")
+            if dv:
+                ctx.model = ctx.variants[dv].model
+        elif "variant" in spec["search"]:
+            raise PlanError(f"[search].variant: model {spec['model']!r} has no registry variants")
+    return ctx
 
 
 def options_dict(opts: Options) -> dict:
@@ -1083,7 +1415,23 @@ def options_dict(opts: Options) -> dict:
         v = getattr(opts, k)
         d[k] = str(Path(v).resolve()) if isinstance(v, Path) else v
     d["coverage"] = [str(Path(p).resolve()) for p in opts.coverage] if opts.coverage is not None else None
+    # v3 staging (absent for v2 plans: their plan.json is unchanged). The sizing path is persisted
+    # so the runner's budget re-plan reuses it instead of re-sizing (search-v3 §3.11).
+    for k in ("sizing", "spotlab_bin"):
+        v = getattr(opts, k)
+        if v is not None:
+            d[k] = str(Path(v).resolve())
     return d
+
+
+# Planner options that change what sizing probes are (sizing.json must match them).
+SIZING_OPTION_KEYS = ("root", "data_root", "zone", "coverage", "max_horizon_s", "first_order_window_s", "timing_dir",
+                      "systems", "calibrated_rate", "shape_paths", "il_hardware")
+
+
+def sizing_options(opts: Options) -> dict:
+    d = options_dict(opts)
+    return {k: d.get(k) for k in SIZING_OPTION_KEYS}
 
 
 def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = None) -> dict:
@@ -1098,12 +1446,35 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
     warnings: List[str] = []
     if ctx.coverage is None:
         warnings.append("no coverage data found: silicon coverage and AISim memory checks skipped (IL TOML fit only)")
-    cands_all = enumerate_candidates(spec, ctx)
+    v3 = bool(spec.get("_v3"))
+    if opts.stage not in ("main", "shapes"):
+        raise PlanError(f"stage {opts.stage!r}: 'shapes' | 'main'")
+    if opts.stage == "shapes" and not v3:
+        raise PlanError("plan --stage shapes needs an experiment.v3 spec")
+    shapes: Optional[List[S3.Shape]] = None
+    dom_log: List[str] = []
+    sizing = None
+    if v3:
+        shapes, dom_log = shape_table(spec, ctx)
+        shape_rows = [sh.row(ctx.types) for sh in shapes]
+        _write_rows(shape_rows, out / "shapes.parquet")
+        if opts.stage == "shapes":
+            return plan_shapes_stage(spec_path, spec, ctx, opts, shapes, shape_rows, dom_log, warnings)
+        if opts.sizing is not None:
+            from . import sizing as SZ
+
+            sizing = SZ.load_checked(Path(opts.sizing), spec_path, S3.shapes_hash(shape_rows), opts)
+    cands_all = enumerate_candidates(spec, ctx, shapes=shapes, sizing=sizing)
     _write_candidates(cands_all, out / "candidates.parquet")
     feasible = [c for c in cands_all if c.feasible]
     reduction_log: List[str] = []
+    if v3 and spec["search"].get("policy_scope"):
+        # Lever 2 (search-v3 §3.10): static, part of the design, not a budget reduction.
+        feasible, scope_log = apply_reduction(feasible, spec, [spec["search"]["policy_scope"]])
+        reduction_log += [f"policy_scope {x}" for x in scope_log]
     if reduction:
-        feasible, reduction_log = apply_reduction(feasible, spec, reduction)
+        feasible, red_log = apply_reduction(feasible, spec, reduction)
+        reduction_log += red_log
     feasible, od_log = dedup_on_demand(feasible, bool((spec.get("search") or {}).get("_drop_opf_without_standby", False)))
     reduction_log += od_log
     modes = spec["runs"]["modes"]
@@ -1125,6 +1496,8 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
             else:
                 warnings.append("robustness runs refused: headline_cells was empty when the first failure run was planned")
     all_cells = cells + rob_cells
+    if v3:
+        mark_headline(spec, all_cells)
     if "event_conditioned" in modes:
         if opts.refstats_bin is None:
             warnings.append("refstats off: event arms carry no victim age sample (process.age_file) and the "
@@ -1136,7 +1509,10 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
     # the reduced set: budget reductions must not change t_end or the configs of finished runs.
     space = [c for c in cands_all if c.feasible]
     resolve_t_end(spec, all_cells, space, opts)
-    universe = sorted({p for c in space for p in c.pools(opts.zone)})
+    if v3:  # statically feasible shapes, before sizing and any reduction (search-v3 §3.5)
+        universe = shape_universe(shapes, opts.zone)
+    else:
+        universe = sorted({p for c in space for p in c.pools(opts.zone)})
     n_sel = int(spec["runs"].get("n_selection", 1))
     n_ho = int(spec["runs"].get("n_heldout", 0))
     seed_base = int(spec["runs"].get("seed_base", 0))
@@ -1160,15 +1536,27 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                 "B": cell.burstiness_B,
                 "first_order_only": cell.first_order_only}
 
+    ff_rep, ff_sibs = ff_rebill_groups(spec, feasible) if (v3 and spec["search"].get("ff_rebill")) else ({}, {})
     for cell in all_cells:
         for cand in feasible:
-            if "failure_free" in modes and not cell.alt:
+            in_scope = cand.scope != "headline" or bool(cell.headline)
+            ff_here = in_scope
+            if ff_rep:
+                # Lever 1 (search-v3 §3.10): one failure-free run per serving group, planned on
+                # its representative when any member is in scope at this cell.
+                ff_here = ff_rep.get(cand.key) == cand.key and any(
+                    m.scope != "headline" or bool(cell.headline) for m in ff_sibs[cand.key] + [cand])
+            if "failure_free" in modes and not cell.alt and ff_here:
                 for rep in reps:
                     cfg = run_config(spec, cand, cell, "failure_free", rep, universe, opts, cell.t_end_s)
                     m = base_meta(cand, cell, "failure_free", rep)
                     m.update(cell=cell.ff_key(cell.t_end_s), paired_cell=cell.key if failure_modes else "",
                              axes={k: v for k, v in cell.axes.items() if not k.startswith("environment.") or k == "environment.discount"})
+                    if ff_rep:
+                        m["ff_siblings"] = [{"candidate_key": x.key, "table": x.table} for x in ff_sibs[cand.key]]
                     add(cfg, m)
+            if not in_scope:
+                continue
             # Spot-free candidates cannot be hit: their failure-mode runs equal the failure-free
             # runs of the paired cell (same t_end and seeds); the estimators substitute those.
             spot_free = cand.spot_fleet() == 0
@@ -1182,7 +1570,7 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                 age_file = None
                 if cell.ec_hazard:
                     ref_cfg = run_config(spec, cand, cell, "long_horizon", 0, universe, opts, cell.t_end_s)
-                    age_file = ensure_refstats(ref_cfg, out, opts, ctx.model.weight_bytes)
+                    age_file = ensure_refstats(ref_cfg, out, opts, ctx.variant_of(cand.variant).model.weight_bytes)
                     refstats.setdefault(cell.key, {})[cand.key] = str(age_file)
                 ec = spec["runs"].get("event_conditioned") or {}
                 t0_per_k = int(ec.get("t0_per_k", 30))
@@ -1280,6 +1668,13 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
         "options": options_dict(opts),
         "warnings": warnings,
     }
+    if v3:
+        summary.update(schema_in=S3.V3_SCHEMA, stage="main", dominance=dom_log,
+                       n_shapes=len(shapes), n_shapes_feasible=sum(sh.feasible for sh in shapes),
+                       sizing_hash=(sizing or {}).get("_hash"), ff_rebill=bool(ff_rep),
+                       n_headline_only=sum(1 for c in feasible if c.scope == "headline"))
+        if pd_per_instance_note(spec, feasible):
+            warnings.append(pd_per_instance_note(spec, feasible))
     (out / "plan.json").write_text(json.dumps(summary, indent=1, sort_keys=True) + "\n")
     state_p.write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
     return summary
@@ -1292,3 +1687,88 @@ def _write_candidates(cands: List[Candidate], path: Path) -> None:
     if len(df):
         df = df.sort_values("candidate_key", kind="stable").reset_index(drop=True)
     df.to_parquet(path, index=False)
+
+
+def _write_rows(rows: List[dict], path: Path) -> None:
+    import pandas as pd
+
+    pd.DataFrame(rows).to_parquet(path, index=False)
+
+
+# ------------------------------------------------------------------------------ v3 helpers
+def mark_headline(spec: dict, cells: List[Cell]) -> None:
+    """experiment.v3: headline cells carry their own key in ``headline`` (cell-scoped candidates
+    run there only); alternatives already carry their baseline's."""
+    for sel in ((spec.get("robustness") or {}).get("headline_cells") or []):
+        for c in cells:
+            if not c.alt and _matches(c, sel):
+                c.headline = c.key
+
+
+def shape_universe(shapes: List[S3.Shape], zone: str) -> List[str]:
+    types = sorted({sh.rc.instance_type for sh in shapes if sh.result.ok})
+    return sorted(f"{t}|{zone}|{m}" for t in types for m in ("spot", "on_demand"))
+
+
+def ff_rebill_groups(spec: dict, cands: List[Candidate]) -> Tuple[Dict[str, str], Dict[str, List[Candidate]]]:
+    """Serving groups (search-v3 §3.10 lever 1): candidates equal up to policy, replace_at and
+    spot fractions share one failure-free run. Representative: most spot instances, then the
+    first policy table in spec order, then candidate key (sizing probes use the same rule).
+    Returns (candidate key → representative key, representative key → other members)."""
+    order = _policy_index(spec)
+    groups: Dict[str, List[Candidate]] = {}
+    for c in cands:
+        groups.setdefault(S3.serving_key(c.table), []).append(c)
+    rep_of: Dict[str, str] = {}
+    sibs: Dict[str, List[Candidate]] = {}
+    for g in groups.values():
+        spot = lambda c: sum(int(r.derived.get("spot_instances", 0)) for r in c.results.values())
+        r = min(g, key=lambda c: (-spot(c), order.get(S3.policy_label(c.table), 1 << 30), c.key))
+        sibs[r.key] = sorted((c for c in g if c.key != r.key), key=lambda c: c.key)
+        for c in g:
+            rep_of[c.key] = r.key
+    return rep_of, sibs
+
+
+def pd_per_instance_note(spec: dict, cands: List[Candidate]) -> str:
+    """search-v3 §3.7: per-role weight-source rates need per-role run.v2 [network] values, which
+    spotlab-run does not have yet; the min over roles is used (conservative for the faster role)."""
+    if "prefill" not in spec["search"]:
+        return ""
+    ws = (spec.get("network") or {}).get("weight_source_per_client_gbps")
+    if "per_instance" not in S3.as_list(ws if ws is not None else []):
+        return ""
+    n = sum(1 for c in cands if len({rc.instance_type for rc in c.roles.values()}) > 1)
+    return (f"{n} P/D candidates mix instance types: per_instance weight source uses the min over roles "
+            "(per-role [network] is not in run.v2 yet)") if n else ""
+
+
+def plan_shapes_stage(spec_path: Path, spec: dict, ctx: Context, opts: Options, shapes: List[S3.Shape],
+                      shape_rows: List[dict], dom_log: List[str], warnings: List[str]) -> dict:
+    """`plan --stage shapes` (search-v3 §3.11): shapes.parquet (written by the caller) and
+    shapes.json, which freezes the pool universe, cells, failure-free cell keys and t_end. Nothing
+    here depends on sizing."""
+    out = Path(opts.out)
+    cells = expand_cells(spec, opts) if "environment" in spec else expand_cells(dict(spec, environment={}), opts)
+    mark_headline(spec, cells)
+    resolve_t_end(spec, cells, [], opts)
+    universe = shape_universe(shapes, opts.zone)
+    doc = {
+        "schema": "spotlab.shapes.v1",
+        "experiment": spec["name"],
+        "spec": str(Path(spec_path)),
+        "spec_hash": spec_hash(spec_path),
+        "shapes_hash": S3.shapes_hash(shape_rows),
+        "n_shapes": len(shapes),
+        "n_statically_feasible": sum(1 for sh in shapes if sh.result.ok),
+        "n_feasible": sum(1 for sh in shapes if sh.feasible),
+        "dominance": dom_log,
+        "pool_universe": universe,
+        "cells": [{"key": c.key, "ff_cell": c.ff_key(c.t_end_s), "t_end_s": c.t_end_s, "axes": c.axes,
+                   "headline": bool(c.headline)} for c in cells],
+        "options": options_dict(opts),
+        "warnings": warnings,
+    }
+    (out / "shapes.json").write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n")
+    doc["rows"] = shape_rows
+    return doc

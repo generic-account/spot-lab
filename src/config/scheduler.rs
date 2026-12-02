@@ -135,6 +135,11 @@ pub struct SchedulerConfig {
     #[serde(default)]
     pub admission: AdmissionRule,
 
+    /// SPOTLAB: automatic prefix caching (vLLM `--enable-prefix-caching`,
+    /// on by default in V1). Off: no request reuses another's cached blocks.
+    #[serde(default = "default_true")]
+    pub enable_prefix_caching: bool,
+
     /// SPOTLAB: patch 8. How a P/D hand-off's bytes are sized (TOML:
     /// `handoff_bytes = "sequence"` (default) or `"legacy"`). Read from the
     /// prefill (source) worker's scheduler.
@@ -251,5 +256,22 @@ impl SchedulerConfig {
         {
             self.long_prefill_token_threshold = (max_model_len as f64 * 0.04) as u32;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = "max_num_batched_tokens = 8192\nmax_num_seqs = 256\npolicy = \"fcfs\"\n\
+                        enable_chunked_prefill = true\nblock_size = 16\n";
+
+    #[test]
+    fn prefix_caching_defaults_on_and_can_be_disabled() {
+        let c: SchedulerConfig = toml::from_str(BASE).unwrap();
+        assert!(c.enable_prefix_caching, "vLLM V1 default");
+        let c: SchedulerConfig =
+            toml::from_str(&format!("{BASE}enable_prefix_caching = false\n")).unwrap();
+        assert!(!c.enable_prefix_caching);
     }
 }

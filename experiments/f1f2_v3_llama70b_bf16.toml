@@ -1,0 +1,130 @@
+# F1 (break-even map) / F2 (regret of the failure-agnostic choice), search v3
+# (docs/design/search-v3.md): Llama-3.1-70B BF16 over 8 AWS instance types, every feasible shape,
+# per-hardware vLLM 0.32.0 scheduler defaults, headroom fleet sizing, levers on (§3.10):
+#   1. failure-free re-billing ([search].ff_rebill)
+#   2. cell-scoped static policy reduction ([search].policy_scope)
+#   3. exact shape dominance (always on)
+#   4. headroom {+0, +1, +2} everywhere; x1.25 / x1.5 at the headline cell only
+# The F1/F2 v2 experiment (f1f2_dense_h100) stays valid as a v2 experiment; this is a new one.
+#
+#   D=/home/generic-account/Documents/networks_project/data
+#   P=$D/runs/f1f2-v3-llama70b-bf16
+#   python -m tools.planner plan experiments/f1f2_v3_llama70b_bf16.toml --out $P/plan --stage shapes \
+#       --timing-dir $D/timing/specs --systems $D/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f --no-refstats
+#   python -m tools.planner size experiments/f1f2_v3_llama70b_bf16.toml --out $P/plan --runs $P/runs \
+#       --timing-dir ... --systems ... --no-refstats
+#   python -m tools.planner plan experiments/f1f2_v3_llama70b_bf16.toml --out $P/plan --stage main \
+#       --sizing $P/plan/sizing.json --timing-dir ... --systems ... --no-refstats
+#   python -m tools.planner run $P/plan --runs $P/runs --workers 3
+schema = "experiment.v3"
+name = "f1f2-v3-llama70b-bf16"
+model = "llama-3.1-70b"
+provider = "providers/aws.toml"
+defaults = "experiments/defaults.toml"
+
+[timing]
+backend = "vllm"
+backend_version = "0.32.0"
+precision = "bf16"
+database_mode = "SILICON"
+nextn = 0
+# max_num_seqs / max_batched_tokens absent = "vllm_default" per GPU tier (search-v3 §3.1).
+# chunk_size absent = vLLM V1 default (chunk = token budget, long_prefill_token_threshold 0).
+kv_block_size = 16                    # matches the coverage tuples / compiled specs
+kv_blocks = 0
+mixed_prefill = true
+prefix_caching = true
+silicon_frac_min = 0.0
+
+[workload]
+file = "data/workloads/mooncake-conversation.c131072.jsonl"
+form = "request"
+composition = { op = "splice", copies = "auto", random_offset = true, ns_mode = "per_copy" }
+
+[windows]
+t_warm_s = 3600                       # = AWS refund horizon (arch §6.2 minimum)
+t_end_s = 46800                       # numeric: t_end must not depend on sizing (search-v3 §3.5)
+t_sess_max_s = 3600
+
+# Pre-declared in data/runs/first-eviction/report.md ("Pre-declared SLOs"); headline = interactive.
+[[slo]]
+name = "interactive"
+ttft = { a_s = 2.0, b_s_per_input_token = 1.5e-4 }
+tpot_max_s = 0.1
+
+[[slo]]
+name = "relaxed"
+ttft = { a_s = 10.0, b_s_per_input_token = 3e-4 }
+tpot_max_s = 0.2
+
+[timeouts]
+t_abandon_s = 600
+q_min = 0.95
+
+[search]
+multi_instance = "none"
+_drop_opf_without_standby = true      # OPF with no standby == drain at the kill (spot always available)
+variant = ["bf16"]                    # BF16 only (fp8dyn / fp8 are separate experiments)
+concurrency = ["vllm_default"]
+ff_rebill = true                      # lever 1: one failure-free run per serving group, re-billed
+policy_scope = { fix_policies = ["drain@notice", "overprovision_fallback"], except = "headline" }   # lever 2
+shape_screen = { enabled = false }    # §3.6 DEFERRED: every feasible shape is searched
+
+[search.aggregated]
+instance_types = ["p5.48xlarge", "p5en.48xlarge", "g6e.12xlarge", "g6e.24xlarge", "g6e.48xlarge",
+                  "g7e.12xlarge", "g7e.24xlarge", "g7e.48xlarge"]
+ep = [1]
+pp = [1]
+fleet = { mode = "headroom", headroom = ["+0", "+1", "+2", "x1.25", "x1.5"] }   # lever 4: x-labels headline-only
+max_instances = 24
+spot_fraction = [0.0, 0.5, 1.0]       # 0.0 = all-on-demand line (failure-free only, one policy)
+on_demand_base = ["n_min"]            # N_min on-demand + headroom on spot (ASG OnDemandBaseCapacity)
+standby = [0, 1]                      # standby only with OPF on spot actives (planner drops the rest)
+policy = ["drain", "replay", "overprovision_fallback"]
+replace_at = ["kill", "notice"]       # drain / replay
+
+[search.aggregated.tp]                # per-instance-type TP lists (search-v3 §3.4): divisors of the GPU count
+default = [1, 2, 4, 8]
+"g6e.12xlarge" = [1, 2, 4]
+"g6e.24xlarge" = [1, 2, 4]
+"g7e.12xlarge" = [1, 2]
+"g7e.24xlarge" = [1, 2, 4]
+
+[lifecycle]
+pending_s = ["default"]
+boot_s = ["default"]
+init_s = ["warm"]
+promotion_latency_s = ["default"]
+standby_weights_resident = [true]
+
+[network]
+weight_source_per_client_gbps = ["per_instance"]
+weight_source_aggregate_gbps = ["inf"]
+deser_gbps = ["default"]
+
+[environment]
+process = { name = "regime_compound_k2", fit = "data/env/fit_pooled.json" }   # pooled shape
+h_per_instance_day = [3, 10, 30]
+victim = "fraction"
+availability = "windowed"
+notice = { lead_s = 120, p_zero = 0.0 }
+discount = [0.6]
+
+[runs]
+modes = ["failure_free", "long_horizon"]
+long_horizon = { min_losses = 30, min_regime_cycles = 20, ci_halfwidth = 0.05 }
+seed_base = 20261201
+n_selection = 2
+n_heldout = 2
+artifacts = { requests = "none", flows = "none" }
+
+[budget]
+cpu_hours = 200                       # search-v3 §4: bf16 only, with levers, ~178 CPU-h (estimate)
+sec_per_sim_hour = "measured"
+# Pre-declared before any failure result (static; never ranked on outcomes): drop the +2
+# headroom size, then the +1 size, then the L40S types.
+reduction_rules = [{ keep_first = "headroom", n = 2 }, { keep_first = "headroom", n = 1 },
+                   { drop_types = ["g6e.12xlarge", "g6e.24xlarge", "g6e.48xlarge"] }]
+
+[robustness]
+headline_cells = [{ h_per_instance_day = 10 }]

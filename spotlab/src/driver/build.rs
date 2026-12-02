@@ -72,6 +72,9 @@ pub struct BuildInfo {
     pub policy: String,
     /// Resolved environment (process parameters, declared hazards, victim, availability).
     pub environment: Value,
+    /// SPOTLAB: patch 7. Flow sharing: mode, class weights / priorities, per-flow cap of
+    /// hand-off and rec flows (manifest `components.flow_sharing`).
+    pub flow_sharing: Value,
 }
 
 /// Rep seed (schemas §0.5): `key_hash(seed_base, ["rep", U(i)])`.
@@ -397,8 +400,18 @@ pub fn build_driver(
     let (wsrc, wsrc_warning) = cfg.network.weight_source()?;
     warnings.extend(wsrc_warning);
     let aggregate = gbps_to_bytes(wsrc.aggregate_gbps.gbps()) * eff;
-    let handoff = handoff_net(&cfg.network.handoff_protocol, &plans, eff)?;
+    let mut handoff = handoff_net(&cfg.network.handoff_protocol, &plans, eff)?;
     warnings.extend(handoff.warnings.iter().cloned());
+    // SPOTLAB: patch 7. Flow sharing; `handoff_flow_cap = "protocol"` keeps the per-flow cap
+    // patch 15 resolved for the hand-off protocol (hand-offs over the NICs, rec flows,
+    // flow_estimate_s), `"none"` (default) unsets it.
+    let sharing = cfg.network.sharing_policy()?;
+    let flow_cap = if cfg.network.protocol_flow_cap()? {
+        handoff.cap
+    } else {
+        None
+    };
+    handoff.cap = flow_cap;
     for (k, p) in plans.iter().enumerate() {
         let (role, rc, ty) = (p.role, &p.cfg, &p.ty);
         let re = cfg.engine.for_role(role)?;
@@ -539,6 +552,19 @@ pub fn build_driver(
     };
     let mut engine = Engine::new(topology);
     add_weight_source(&engine, aggregate)?;
+    // SPOTLAB: patch 7.
+    engine.set_flow_sharing(sharing.clone())?;
+    let flow_sharing = json!({
+        "sharing": sharing.mode.name(),
+        "class_weights": inference_lab::kv_cache::FlowClass::ALL
+            .iter().map(|c| (c.name().to_string(), json!(sharing.weights[c.idx()])))
+            .collect::<serde_json::Map<_, _>>(),
+        "class_priority": inference_lab::kv_cache::FlowClass::ALL
+            .iter().map(|c| (c.name().to_string(), json!(sharing.priority[c.idx()])))
+            .collect::<serde_json::Map<_, _>>(),
+        "handoff_flow_cap": cfg.network.handoff_flow_cap,
+        "flow_cap_bytes_per_s": flow_cap,
+    });
     // ---- workload
     let window = Window::new(cfg.windows.t_warm_s, cfg.windows.t_end_s);
     let (workload, workload_info) = if cfg.workload.form == "session" {
@@ -620,6 +646,7 @@ pub fn build_driver(
         b_kv,
         trace: false,
         ec_ages,
+        rec_flow_cap: flow_cap,
     };
     let info = BuildInfo {
         rep_seed: seed,
@@ -630,6 +657,7 @@ pub fn build_driver(
         engines,
         policy: policy_name,
         environment: env_info,
+        flow_sharing,
         warnings,
         handoff: handoff.info,
     };
@@ -1513,6 +1541,7 @@ pub fn manifest(
         "replace_at": cfg.candidate.replace_at,
         "weight_load": info.weight_load,
         "engine": info.engines,
+        "flow_sharing": info.flow_sharing,
         "handoff": info.handoff,
     });
     let mut m = json!({

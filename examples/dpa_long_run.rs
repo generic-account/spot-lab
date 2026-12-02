@@ -147,6 +147,7 @@ fn scheduler() -> SchedulerConfig {
         admission: Default::default(),
         handoff_bytes: Default::default(),
         max_waiting: 0,
+        enable_prefix_caching: true,
     }
 }
 

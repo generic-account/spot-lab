@@ -213,7 +213,7 @@ impl Ctx for DriverCtx<'_> {
             .memory()
             .lock()
             .unwrap()
-            .estimate_flow(&s, &d, bytes, None)
+            .estimate_flow(&s, &d, bytes, self.d.p.rec_flow_cap)
             .ok()
     }
 

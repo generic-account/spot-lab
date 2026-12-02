@@ -1,0 +1,183 @@
+"""Failure-free serving-equivalence re-billing (docs/design/search-v3.md §3.10, lever 1).
+
+In a failure-free run nothing is noticed or killed, so policy, ``replace_at`` and spot fractions
+do not change serving: candidates equal up to those share one failure-free run (the planner's
+representative, ``meta.ff_siblings`` lists the others). This step derives each sibling's
+failure-free ledger row from the representative's: same serving columns (n_slo, n_counted,
+tokens, histograms), bill re-priced per instance class:
+
+* active instances (bill items serving, idle, startup, noticed, refunded): scaled by
+  Σ_sibling active price / Σ_representative active price, where an on-demand instance costs the
+  type's on-demand price and a spot instance on-demand × (1 − discount);
+* standby instances (bill item ``standby``): scaled by the standby price ratio (standby market
+  ``spot`` by default; the standby count and market are part of the serving identity);
+* transfer: unchanged (same flows).
+
+Every billed instance of a failure-free run is billed over the same window, so the ratio is exact
+up to floating-point summation order (acceptance test: tools/tests/test_search_v3.py runs one
+sibling for real and compares).
+"""
+from __future__ import annotations
+
+import json
+import math
+import tomllib
+from functools import lru_cache
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import pandas as pd
+
+ACTIVE_ITEMS = ("serving", "idle", "startup", "noticed", "refunded")
+ROLES = ("aggregated", "prefill", "decode")
+
+
+@lru_cache(maxsize=16)
+def _prices(provider: str) -> Dict[str, float]:
+    d = tomllib.loads(Path(provider).read_text())
+    return {t["name"]: float(t["on_demand_per_hour"]) for t in d.get("instance_type", []) if t.get("on_demand_per_hour")}
+
+
+def _instances(role: dict) -> int:
+    return int(role["replicas"]) // int(role.get("replicas_per_instance") or 1)
+
+
+def price_sums(table: dict, prices: Dict[str, float], discount: float, rpi: Dict[str, int]) -> tuple:
+    """(active $/h, standby $/h, active instances, standby instances) of a candidate table.
+    ``rpi``: replicas per instance by role (GPUs / TP)."""
+    act = sb = 0.0
+    n_act = n_sb = 0
+    for r in ROLES:
+        rc = table.get(r)
+        if not rc:
+            continue
+        p = prices[rc["instance_type"]]
+        n = int(rc["replicas"]) // int(rpi[r])
+        spot = _round_half_away(float(rc["spot_fraction"]) * n)
+        act += (n - spot) * p + spot * p * (1.0 - discount)
+        s = int(rc.get("standby", 0))
+        sm = rc.get("standby_market", "spot")
+        sb += s * (p * (1.0 - discount) if sm != "on_demand" else p)
+        n_act += n
+        n_sb += s
+    return act, sb, n_act, n_sb
+
+
+def _round_half_away(x: float) -> int:
+    return int(math.floor(x + 0.5)) if x >= 0 else -int(math.floor(-x + 0.5))
+
+
+def _rpi(cfg: dict, table: dict, gpus: Dict[str, int]) -> Dict[str, int]:
+    out = {}
+    for r in ROLES:
+        rc = table.get(r)
+        if rc:
+            out[r] = int(rc.get("replicas_per_instance") or gpus[rc["instance_type"]] // int(rc.get("tp", 1)))
+    return out
+
+
+@lru_cache(maxsize=16)
+def _gpus(provider: str) -> Dict[str, int]:
+    d = tomllib.loads(Path(provider).read_text())
+    return {t["name"]: int(t["gpus"]) for t in d.get("instance_type", [])}
+
+
+def rebill_row(row: pd.Series, cfg: dict, sib_key: str, sib_table: dict) -> dict:
+    """The sibling's failure-free ledger row derived from the representative's ``row`` (whose
+    run config is ``cfg``)."""
+    from .ledger import BILL_KEYS, candidate_columns
+
+    prov = cfg["provider"]
+    prices = _prices(prov)
+    disc = float((cfg.get("environment") or {}).get("discount", 0.6))
+    rep_table = cfg["candidate"]
+    rpi = _rpi(cfg, rep_table, _gpus(prov))
+    a0, s0, n_a, n_s = price_sums(rep_table, prices, disc, rpi)
+    a1, s1, _, _ = price_sums(sib_table, prices, disc, rpi)
+    fa = a1 / a0 if a0 > 0 else (1.0 if a1 == 0 else math.nan)
+    fs = s1 / s0 if s0 > 0 else (1.0 if s1 == 0 else math.nan)
+    out = row.to_dict()
+    for k in ACTIVE_ITEMS:
+        if f"bill_{k}" in out:
+            out[f"bill_{k}"] = float(row[f"bill_{k}"]) * fa
+    if "bill_standby" in out:
+        out["bill_standby"] = float(row["bill_standby"]) * fs
+    items = [k for k in BILL_KEYS if k != "total"]
+    out["bill_total"] = sum(float(out.get(f"bill_{k}", 0.0) or 0.0) for k in items)
+    # bill.total includes transfer when itemized (ledger.summary_columns rule).
+    itemized = bool(row.get("bill_transfer", 0.0)) or float(row.get("cost", 0.0)) == float(row.get("bill_total", 0.0))
+    out["cost"] = out["bill_total"] if itemized else out["bill_total"] + float(row.get("transfer_cost", 0.0) or 0.0)
+    for key, col in (("usd_per_completed_unit", "completed_units"), ("usd_per_delivered_token", "delivered_tokens")):
+        if col in out and out[col]:
+            out[key] = out["cost"] / float(out[col])
+    # Exposure: identical per instance; moved between the on-demand and spot pools.
+    pools = json.loads(row["per_pool"]) if isinstance(row.get("per_pool"), str) else {}
+    if pools and (n_a + n_s) > 0:
+        days = sum(float(v.get("exposure_instance_days", 0.0)) for v in pools.values()) / (n_a + n_s)
+        new = {}
+        spot_exp = 0.0
+        for r in ROLES:
+            rc = sib_table.get(r)
+            if not rc:
+                continue
+            n = int(rc["replicas"]) // rpi[r]
+            spot = _round_half_away(float(rc["spot_fraction"]) * n)
+            sbm = rc.get("standby_market", "spot")
+            s = int(rc.get("standby", 0))
+            zone = next(iter(pools)).split("|")[1]
+            for m, cnt in (("spot", spot + (s if sbm != "on_demand" else 0)),
+                           ("on_demand", n - spot + (s if sbm == "on_demand" else 0))):
+                k = f"{rc['instance_type']}|{zone}|{m}"
+                e = new.setdefault(k, {"exposure_instance_days": 0.0, "pool_events": 0, "provider_losses": 0})
+                e["exposure_instance_days"] += cnt * days
+                if m == "spot":
+                    spot_exp += cnt * days
+        for k in pools:
+            new.setdefault(k, {"exposure_instance_days": 0.0, "pool_events": 0, "provider_losses": 0})
+        out["per_pool"] = json.dumps(dict(sorted(new.items())), separators=(",", ":"), sort_keys=True)
+        out["spot_exposure_instance_days"] = spot_exp
+    for k in [k for k in out if k.startswith(("aggregated_", "prefill_", "decode_"))
+              and k.split("_", 1)[1] in ("instance_type", "tp", "ep", "replicas", "spot_fraction", "standby",
+                                         "standby_market")]:
+        out[k] = None
+    out.update(candidate_columns(sib_table))
+    for k in ("variant", "scheduler_profile"):
+        if k in sib_table or k in out:
+            out[k] = sib_table.get(k)
+    out["meta_candidate_key"] = sib_key
+    out["candidate_id"] = sib_key
+    out["rebilled_from"] = row.get("planner_key")
+    out["planner_key"] = f"{row.get('planner_key')}+rebill:{sib_key}"
+    out["run_id"] = None
+    out["meta_ff_siblings"] = None
+    return out
+
+
+def expand(df: pd.DataFrame) -> pd.DataFrame:
+    """Adds the re-billed sibling rows of every failure-free row with ``meta_ff_siblings``
+    (statuses other than ok are copied as is: a sibling of an infeasible run is infeasible)."""
+    if "meta_ff_siblings" not in df.columns or not df["meta_ff_siblings"].notna().any():
+        return df
+    extra: List[dict] = []
+    for _, row in df[df["meta_ff_siblings"].notna()].iterrows():
+        sibs = json.loads(row["meta_ff_siblings"]) if isinstance(row["meta_ff_siblings"], str) else row["meta_ff_siblings"]
+        if not sibs:
+            continue
+        cfg = None
+        if row.get("run_dir"):
+            p = Path(row["run_dir"]) / "run.toml"
+            if p.exists():
+                cfg = tomllib.loads(p.read_text())
+        for s in sibs:
+            if str(row.get("status")) == "ok" and cfg is not None:
+                extra.append(rebill_row(row, cfg, s["candidate_key"], s["table"]))
+            else:
+                r = row.to_dict()
+                r.update(meta_candidate_key=s["candidate_key"], candidate_id=s["candidate_key"],
+                         rebilled_from=row.get("planner_key"), planner_key=f"{row.get('planner_key')}+rebill:{s['candidate_key']}",
+                         meta_ff_siblings=None)
+                extra.append(r)
+    if not extra:
+        return df
+    out = pd.concat([df, pd.DataFrame(extra)], ignore_index=True)
+    return out.sort_values(["planner_key", "run_id"], na_position="last", kind="stable").reset_index(drop=True)
