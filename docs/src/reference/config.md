@@ -152,11 +152,12 @@ GPU; hand-offs run GPU → network → GPU (see `kv_link_bw`).
 
 Shipped presets, at datasheet figures: `b200` (192 GB / 8 TB/s), `b300`
 (288 GB / 8 TB/s), `gh200` (96 GB / 4 TB/s), `h100` (80 GB / 3.35 TB/s),
-`h200` (141 GB / 4.8 TB/s), `mi355x` (288 GB / 8 TB/s), `rtx-pro-6000`
-(96 GB / 1.6 TB/s); each carries its node's fabric (8-GPU NVSwitch +
+`h200` (141 GB / 4.8 TB/s), `l40s` (48 GB / 864 GB/s), `mi355x` (288 GB / 8 TB/s),
+`rtx-pro-6000` (96 GB / 1.6 TB/s); each carries its node's fabric (8-GPU NVSwitch +
 CX-7/CX-8 for the HGX boxes, 8-GPU NVSwitch + 400 Gb/s per GPU for H200,
 4-GPU NVLink + Slingshot for GH200, 8-GPU Infinity Fabric mesh for
-MI355X, 2 GPUs over PCIe for the RTX PRO 6000 box).
+MI355X, 2 GPUs over PCIe for the RTX PRO 6000 box, 4 GPUs over PCIe for the
+L40S box).
 
 ---
 

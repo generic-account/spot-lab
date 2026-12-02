@@ -184,6 +184,11 @@ pub struct InstanceTypeSpec {
     /// priced and is rejected by [`CatalogPricing::check_priced`].
     #[serde(default)]
     pub on_demand_per_hour: Option<f64>,
+    /// Per-client weight-source throughput of this type (Gbps): the measured object-store →
+    /// instance rate of one instance's weight load (e.g. S3 with a tuned streaming loader).
+    /// Absent = unknown (the driver's `per_client_gbps = "catalog"` then uses a 48 Gbps default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_source_gbps: Option<f64>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -311,7 +316,13 @@ impl InstanceTypeSpec {
         )?;
         check_opt(&f("single_flow_gbps.ip_ena_express"), sf.ip_ena_express)?;
         check_opt(&f("single_flow_gbps.rdma"), sf.rdma)?;
-        check_opt(&f("on_demand_per_hour"), self.on_demand_per_hour)
+        check_opt(&f("on_demand_per_hour"), self.on_demand_per_hour)?;
+        if let Some(w) = self.weight_source_gbps {
+            if !(w.is_finite() && w > 0.0) {
+                return Err(CoreError::invalid(f("weight_source_gbps"), "must be > 0"));
+            }
+        }
+        Ok(())
     }
 }
 

@@ -998,6 +998,7 @@ networks_project/            fork of doublewordai/inference-lab (remote `upstrea
 | 10 | `cancel_request(id)`: remove a request wherever it is in IL (queued, running at the next pass boundary, mid-handoff), releasing its KV. Used for timeouts and abandoned sessions. **Done** (merged): `CancelOutcome::{Removed, Deferred}`, plus `StepOutcome.cancelled`. | small | [CORE] |
 | 11 | `StepOutcome.committed: Vec<(request_id, tokens, t_end)>`, emitted when a pass's tokens commit (not rolled back). Source of TPOT, max gap, stall count and the T_gap timeout. **Done** (merged). | small | [CORE] |
 | 12 | A resume after preemption recomputes prompt + output and samples the next token in the same pass, as vLLM 0.32 does. **Done** (merged). The overload validation run now matches AISim on 100% of requests (TTFT and E2E within 1e-4). | small | [CORE] |
+| 14 | `Topology::from_disagg_per_pool(topology, model, prefill_sched, decode_sched)`: a scheduler config per P/D pool (KV capacity, batching pins), so prefill and decode can run different engines (GPU type, TP, KV blocks). Both pools share one memory graph, so `block_size` must agree. `from_disagg` delegates to it. **Done**. | tiny | [CORE] |
 
 ### 11.3 Build order with cut-line
 

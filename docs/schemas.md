@@ -331,11 +331,12 @@ nic_protocol_cap_gbps = { ip = 800, rdma = 3200 }
 burst = { baseline_gbps = 3200, burst_gbps = 3200, burst_s = 0 }   # burst_s overridable by experiment
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25, rdma = 400 }
 on_demand_per_hour = 55.04
+weight_source_gbps = 48         # optional: per-client weight-source throughput (run.v2 per_client_gbps = "catalog")
 ```
 
 - Spot prices come from the experiment's `discount` axis (or a T2 price trace).
 - **Optional fields:**
-  - `on_demand_per_hour`, `burst`, `nic_protocol_cap_gbps.*` and `single_flow_gbps.*` may be absent, meaning unknown. A type without a price is rejected at planning time.
+  - `on_demand_per_hour`, `burst`, `nic_protocol_cap_gbps.*`, `single_flow_gbps.*` and `weight_source_gbps` may be absent, meaning unknown (the driver's `"catalog"` weight source then falls back to 48 Gbps). A type without a price is rejected at planning time.
   - An optional `[capacity] on_demand_guaranteed = false` section is accepted.
   - There is no egress price: `transfer_cost(Egress)` returns None.
 - Fact values are documented in arch §12.4.

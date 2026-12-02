@@ -41,6 +41,13 @@ fn loads_providers_aws_toml() {
     assert_eq!(p5.nic_protocol_cap_gbps.ip, Some(800.0));
     assert_eq!(p5.single_flow_gbps.rdma, Some(400.0));
     assert_eq!(p5.on_demand_per_hour, Some(55.04));
+    // Optional per-client weight-source throughput: measured where known, else absent.
+    assert_eq!(p5.weight_source_gbps, Some(48.0));
+    assert_eq!(
+        model.catalog.instance_type("g6e.4xlarge").unwrap().weight_source_gbps,
+        Some(16.8)
+    );
+    assert_eq!(model.catalog.instance_type("g6e.xlarge").unwrap().weight_source_gbps, None);
 
     // Shapes from arch §12.4: g6e 1/4/8 GPUs (no 2-GPU), g7e 1/2/4/8.
     let gpus = |n: &str| model.catalog.instance_type(n).unwrap().gpus;

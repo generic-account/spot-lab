@@ -60,7 +60,7 @@ use inference_lab::simulation::{
 };
 use serde_json::json;
 use spotlab_core::{
-    Availability, EnvironmentProcess, EventId, FailKind, FailedInfo, InstanceId, KeyNs,
+    Availability, EnvironmentProcess, EventId, FailKind, FailedInfo, InstanceId,
     LifecycleState, Market, OpenLoopSource, Outcome, Peek, PoolEvent, PoolKey, ProviderModel,
     RecoveryPolicy, RequestId, Role, SessionSource, Time, Timeline, VictimModel,
 };
@@ -401,10 +401,6 @@ impl Driver {
         self.p.roles.iter().find(|r| r.role == role)
     }
 
-    fn pool_key(&self, ty: &str, market: Market) -> Result<PoolKey, String> {
-        PoolKey::new(ty, self.p.zone.clone(), market).map_err(|e| e.to_string())
-    }
-
     pub(crate) fn alloc_id(&mut self) -> InstanceId {
         let id = InstanceId(self.next_inst);
         self.next_inst += 1;
@@ -452,20 +448,21 @@ impl Driver {
         let h = self.refund_horizon();
         let warm = -(h + 1.0);
         let mut by_role: BTreeMap<Role, Vec<InstanceId>> = BTreeMap::new();
-        for f in fleet {
-            let spec = self
-                .role_spec(f.role)
-                .ok_or_else(|| format!("fleet role {} has no spec", f.role))?
-                .clone();
-            let pool = self.pool_key(&spec.instance_type, f.market)?;
-            let ns = if f.standby {
-                KeyNs::Standby(f.role)
-            } else {
-                KeyNs::Active(f.role)
-            };
-            let slot = self.slots.lowest_free(&pool, ns);
+        // Ids and slots as `spotlab-refstats` sees them (one definition: build::warm_slots).
+        let warm_slots = build::warm_slots(
+            fleet,
+            |r| self.role_spec(r).map(|s| s.instance_type.clone()),
+            &self.p.zone,
+            h + 1.0,
+        )?;
+        for (f, ws) in fleet.iter().zip(warm_slots) {
+            let spec = self.role_spec(f.role).unwrap().clone();
+            let (pool, ns, slot) = (ws.pool, ws.key_ns, ws.slot);
             self.slots.take(&pool, ns, slot);
             let id = self.alloc_id();
+            if id != ws.instance {
+                return Err(format!("warm-start id {id} != {}", ws.instance));
+            }
             let mut inst = Inst::new(NewInst {
                 id,
                 pool,

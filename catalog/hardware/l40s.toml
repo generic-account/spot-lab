@@ -1,0 +1,52 @@
+# NVIDIA L40S (Ada Lovelace, PCIe card), dense datasheet peaks; 48 GB GDDR6 with ECC, 864 GB/s.
+# Source: NVIDIA L40S product brief / datasheet (nvidia.com/en-us/data-center/l40s): FP8 Tensor Core
+# 733 | 1,466* TFLOPS, BF16 and FP16 Tensor Core 362.05 | 733* TFLOPS (* = with sparsity), GPU memory
+# 48 GB GDDR6, memory bandwidth 864 GB/s, interconnect PCIe Gen4 x16 64 GB/s bidirectional, no NVLink.
+# The dense (non-sparse) rates are used below.
+# Ada has no FP4 tensor rate: as in h200.toml, FP4 weights run at the FP8 rate.
+
+name = "L40S"
+# = flops_fp8 (no FP4 tensor rate on Ada; fp4 weights dequantised to the fp8 path).
+flops_fp4 = 7.33e14
+# FP8 Tensor Core 1,466 TFLOPS with sparsity -> 733 dense.
+flops_fp8 = 7.33e14
+# BF16 Tensor Core 733 TFLOPS with sparsity -> 362.05 dense.
+flops_bf16 = 3.6205e14
+# FP16 Tensor Core 733 TFLOPS with sparsity -> 362.05 dense.
+flops_fp16 = 3.6205e14
+# Memory bandwidth 864 GB/s.
+memory_bandwidth = 8.64e11
+# 48 GB GDDR6 (AWS reports 44 GiB usable per GPU on g6e; SpotLab's hardware = "auto" uses that).
+memory_capacity = 48000000000
+
+# Fabric: no NVLink; GPUs reach each other only over their PCIe Gen4 x16 host interface, 64 GB/s both
+# ways = 32 GB/s per direction, through the host (no in-network reduction). gpus_per_node is an AWS
+# g6e.12xlarge / g6e.24xlarge (4 GPUs; g6e also comes with 1 or 8, and SpotLab's hardware = "auto"
+# sets the instance's count). scale_out: g6e.12xlarge's 100 Gbps NIC shared by its 4 GPUs = 25 Gb/s =
+# 3.125 GB/s per direction per GPU. Per-call latencies are the h100 preset's values, not measured on
+# this card.
+[fabric]
+gpus_per_node = 4
+scale_up = { bandwidth = 3.2e10, latency = 5e-6 }
+scale_out = { bandwidth = 3.125e9, latency = 2e-5 }
+
+# KV memory beyond HBM (see docs: [memory]). Host DRAM: g6e.12xlarge's 384 GiB, one pool for the node,
+# reached over each GPU's PCIe Gen4 x16 port (32 GB/s per direction, as above). The instance NVMe's
+# throughput is not documented, so no NVMe store. `nic` restates scale_out for the memory graph.
+[memory]
+[[memory.stores]]
+name = "host_dram"
+per = "node"
+capacity = 4.12316860416e11
+
+[[memory.links]]
+name = "pcie"
+from = "gpu"
+to = "host_dram"
+bandwidth = 3.2e10
+
+[[memory.links]]
+name = "nic"
+from = "gpu"
+to = "network"
+bandwidth = 3.125e9

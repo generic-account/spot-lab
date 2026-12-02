@@ -580,19 +580,40 @@ impl Topology {
         model: ModelSpec,
         scheduler_config: SchedulerConfig,
     ) -> Result<Self, String> {
+        Self::from_disagg_per_pool(topology, model, scheduler_config.clone(), scheduler_config)
+    }
+
+    /// SPOTLAB: patch 14. [`Topology::from_disagg`] with a scheduler config
+    /// per pool (prefill and decode engines with their own KV capacity and
+    /// batching pins). Both pools share one memory graph, so their
+    /// `block_size` must agree.
+    pub fn from_disagg_per_pool(
+        topology: &DisaggTopology,
+        model: ModelSpec,
+        prefill_scheduler: SchedulerConfig,
+        decode_scheduler: SchedulerConfig,
+    ) -> Result<Self, String> {
+        if prefill_scheduler.block_size != decode_scheduler.block_size {
+            return Err(format!(
+                "prefill and decode block_size differ ({} vs {})",
+                prefill_scheduler.block_size, decode_scheduler.block_size
+            ));
+        }
+        let block_size = prefill_scheduler.block_size;
         let memory = MemoryGraph::build(
             &[&topology.prefill, &topology.decode],
-            scheduler_config.block_size,
-            KVCacheManager::content_curve(&model, scheduler_config.block_size),
+            block_size,
+            KVCacheManager::content_curve(&model, block_size),
             topology.kv_link_bw,
         )?
         .shared_handle();
         let p_count = topology.prefill.graph_workers().0;
-        let p_workers = Self::build_pool(&topology.prefill, &model, &scheduler_config, &memory, 0)?;
+        let p_workers =
+            Self::build_pool(&topology.prefill, &model, &prefill_scheduler, &memory, 0)?;
         let d_workers = Self::build_pool(
             &topology.decode,
             &model,
-            &scheduler_config,
+            &decode_scheduler,
             &memory,
             p_count,
         )?;
@@ -606,13 +627,13 @@ impl Topology {
                     g.handoff_path(p, p_count + d)?;
                 }
             }
-            let spec = |cluster: &ClusterSpec| PoolSpec {
+            let spec = |cluster: &ClusterSpec, scheduler: SchedulerConfig| PoolSpec {
                 cluster: cluster.clone(),
-                scheduler: scheduler_config.clone(),
+                scheduler,
             };
             vec![
-                WorkerPool::new(p_workers, spec(&topology.prefill), &g),
-                WorkerPool::new(d_workers, spec(&topology.decode), &g),
+                WorkerPool::new(p_workers, spec(&topology.prefill, prefill_scheduler), &g),
+                WorkerPool::new(d_workers, spec(&topology.decode, decode_scheduler), &g),
             ]
         };
         Ok(Self::new(

@@ -17,12 +17,13 @@
 //!
 //! [engine]
 //! model = "catalog/models/llama-3.1-8b-instruct.toml"
-//! hardware = "h100"
+//! hardware = "h100"                # "auto" | IL catalog name | path to an IL hardware TOML (*.toml)
 //! kv_blocks = 6000
 //! spec = "…/llama3.1_8b_h100_vllm_tp1_kv64.bin"   # optional (aisim feature); absent = IL roofline
 //! systems = "…/systems"
 //! [engine.scheduler]                # IL SchedulerConfig
 //! [engine.router]                   # optional; default kv_aware (entry) / kv_aware_decode (decode)
+//! # [engine.decode_router], kv_link_bw: P/D only (see below)
 //!
 //! [workload]
 //! file = "data/workloads/x.jsonl"
@@ -61,7 +62,7 @@
 //! standby_weights_resident = true
 //!
 //! [network]
-//! weight_source_gbps = 10          # object-store aggregate throughput shared by all wl: flows
+//! weight_source = { per_client_gbps = "catalog", aggregate_gbps = "inf" }   # the default; below
 //! deser_gbps = 40
 //! parallel_streams = "auto"        # or an integer; auto = ceil(model GB / 4); per-flow cap =
 //!                                  # catalog single_flow_gbps.ip × streams
@@ -79,6 +80,88 @@
 //! [runs]
 //! artifacts = { requests = "full", sessions = "none", flows = "none" }
 //! ```
+//!
+//! ## `[engine]` per P/D role
+//!
+//! A P/D candidate may give `[engine.prefill]` and/or `[engine.decode]`, each with any of the
+//! per-role keys `hardware`, `kv_blocks`, `spec`, `systems` and `[engine.<role>.scheduler]`. A key
+//! given there overrides `[engine]`'s for that role; scheduler keys merge one by one into
+//! `[engine.scheduler]`. Without the subtables `[engine]` applies to every role (backward
+//! compatible). `model`, `router`, `decode_router` and `kv_link_bw` stay in `[engine]` (one model;
+//! KV hand-off bytes follow IL's P/D path). Both roles must end with the same KV block size (one
+//! memory graph). A role that changes `hardware` should also set its own `spec` (a spec is
+//! inherited like any other key). Either every role has `spec` + `systems` or none (roofline).
+//! Subtables with an aggregated candidate are an error.
+//!
+//! ```toml
+//! [engine]
+//! model = "catalog/models/llama-3.1-8b-instruct.toml"
+//! hardware = "auto"
+//! kv_blocks = 6000
+//! [engine.scheduler]
+//! max_num_batched_tokens = 8192
+//! max_num_seqs = 64
+//! block_size = 64
+//! [engine.prefill]                  # p5.48xlarge (H100) prefill
+//! spec = "…/llama3.1_8b_h100_vllm_tp1_kv64.bin"
+//! [engine.decode]                   # p5en.48xlarge (H200) decode, more KV, larger batches
+//! kv_blocks = 12000
+//! spec = "…/llama3.1_8b_h200_vllm_tp1_kv64.bin"
+//! scheduler = { max_num_seqs = 256 }
+//! ```
+//!
+//! ## `[engine].hardware`
+//!
+//! * an IL catalog name (`"h100"`, `"h200"`, `"l40s"`, `"rtx-pro-6000"`, …) or a path ending in
+//!   `.toml` to an IL `HardwareConfig` file: used as is; its `gpus_per_node` must equal the
+//!   instance type's GPUs (IL nodes are instances).
+//! * `"auto"`: derived per role from the provider catalog entry of the role's instance type —
+//!   `gpus` (= `gpus_per_node`), `hbm_gib_per_gpu` (HBM capacity, GiB), `intra_node` (NVLink:
+//!   the IL entry's scale-up fabric; PCIe: the IL entry's GPU→PCIe link bandwidth, no
+//!   in-network reduction), and the NIC (scale-out and the GPU→network `nic` link at each GPU's
+//!   share of the sustained NIC total, RDMA sub-cap for scale-out if given, × transport
+//!   efficiency) — plus the GPU compute spec (FLOP rates, memory bandwidth, latencies, host
+//!   memory stores) from IL's catalog by GPU name (`h100_sxm` → `h100`, `h200_sxm` → `h200`,
+//!   `l40s` → `l40s`, `rtx_pro_6000_server` → `rtx-pro-6000`). So every g6e (1/4/8 GPU) and
+//!   g7e (1/2/4/8 GPU) shape runs without a hand-written hardware TOML.
+//!
+//! For every hardware choice the driver adds the instance's node-shared NIC from the catalog
+//! (total, IP / RDMA sub-caps, burst; arch §8.6). The manifest's `components.engine` lists each
+//! role's resolved engine (hardware spec, IL hardware name, GPUs per node, HBM bytes, KV
+//! blocks, AISim spec, block size).
+//!
+//! ## `[network].weight_source`
+//!
+//! ```toml
+//! weight_source = { per_client_gbps = "catalog",   # number | "catalog" (default)
+//!                   aggregate_gbps = "inf" }        # number | "inf" (default)
+//! ```
+//!
+//! * `per_client_gbps`: cap on each instance's weight-load (`wl:`) flow. `"catalog"` reads the
+//!   instance type's optional provider-catalog `weight_source_gbps`, else 48 Gbps
+//!   ([`DEFAULT_WEIGHT_SOURCE_GBPS`]). The flow's cap is min(per-client, catalog
+//!   `single_flow_gbps.ip` × parallel streams, deser rate if streaming), × transport efficiency;
+//!   the node NIC's total and IP sub-cap edges bound it further.
+//! * `aggregate_gbps`: capacity of one shared store edge every `wl:` flow crosses. `"inf"` = no
+//!   shared bottleneck (S3-like object store); a number models a provisioned shared store
+//!   (FSx / EFS / NFS / registry), so concurrent replacements contend.
+//! * DEPRECATED: `weight_source_gbps = X` is accepted as
+//!   `weight_source = { per_client_gbps = X, aggregate_gbps = "inf" }` and adds a warning to the
+//!   manifest's `warnings` (and stderr). Giving both keys is an error.
+//!
+//! The manifest's `components.weight_load` gives per role `per_client_bytes_per_s`,
+//! `per_client_from` (`"config"` | `"catalog"` | `"default"`), `aggregate_bytes_per_s` (null =
+//! `"inf"`) and `flow_cap_bytes_per_s`.
+//!
+//! ## `spotlab-refstats`
+//!
+//! `spotlab-refstats <run.toml> --horizon-s <H> --replace-delay-s <D> --out <stats.json>` runs
+//! `spotlab_core::env::reference_stats` (environment only) on this file's environment process,
+//! victim model and warm-start fleet slots (as `spotlab-run` builds them) and writes
+//! `{ "schema": "refstats.v1", "run_config_hash", "horizon_s", "replace_delay_s",
+//! "fleet": [{ "pool", "key_ns", "slot" }], "r_k_per_s": { "1": … }, "age_at_kill_s": [...],
+//! "realized_h_per_instance_day": { "<pool>": … } }`; `run_config_hash` is the manifest
+//! `run_id` of the same file. See `src/bin/spotlab-refstats.rs`.
 //!
 //! ## `[environment]` processes (spotlab_core::env)
 //!
@@ -225,22 +308,29 @@ fn d_mode() -> String {
     "failure_free".into()
 }
 
-/// IL-specific pins (the fields `spotlab-ff` reads).
+/// IL-specific pins (the fields `spotlab-ff` reads). `hardware`, `kv_blocks`, `spec`, `systems`
+/// and `scheduler` may be overridden per P/D role by `[engine.prefill]` / `[engine.decode]` (see
+/// [`EngineConfig::for_role`]); the effective per-role values are a [`RoleEngine`].
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineConfig {
-    /// IL `ModelSpec` TOML.
+    /// IL `ModelSpec` TOML (one model for every role).
     pub model: PathBuf,
-    /// IL hardware catalog name (or `ClusterSpec` hardware ref).
-    pub hardware: String,
+    /// `"auto"` (derived from the provider catalog), an IL hardware catalog name, or a path to
+    /// an IL `HardwareConfig` TOML (ends in `.toml`).
+    #[serde(default)]
+    pub hardware: Option<String>,
     /// KV capacity per replica, in scheduler blocks.
-    pub kv_blocks: u64,
+    #[serde(default)]
+    pub kv_blocks: Option<u64>,
     /// Compiled AISim spec; absent = IL's roofline (labeled, for bounds and tests only).
     #[serde(default)]
     pub spec: Option<PathBuf>,
     #[serde(default)]
     pub systems: Option<PathBuf>,
-    pub scheduler: inference_lab::config::SchedulerConfig,
+    /// IL `SchedulerConfig` keys (parsed per role after merging `[engine.<role>.scheduler]`).
+    #[serde(default)]
+    pub scheduler: Option<toml::Table>,
     /// Entry-pool router; default `kv_aware` (arch §8.3).
     #[serde(default)]
     pub router: Option<inference_lab::config::RouterConfig>,
@@ -250,6 +340,85 @@ pub struct EngineConfig {
     /// P/D: capacity of the network core between pools, bytes/s.
     #[serde(default)]
     pub kv_link_bw: Option<f64>,
+    /// P/D: prefill-role overrides of the per-role keys.
+    #[serde(default)]
+    pub prefill: Option<EnginePins>,
+    /// P/D: decode-role overrides of the per-role keys.
+    #[serde(default)]
+    pub decode: Option<EnginePins>,
+}
+
+/// `[engine.prefill]` / `[engine.decode]`: the per-role keys of `[engine]`. A key given here
+/// overrides `[engine]`'s; `scheduler` keys merge key by key into `[engine.scheduler]`.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct EnginePins {
+    #[serde(default)]
+    pub hardware: Option<String>,
+    #[serde(default)]
+    pub kv_blocks: Option<u64>,
+    #[serde(default)]
+    pub spec: Option<PathBuf>,
+    #[serde(default)]
+    pub systems: Option<PathBuf>,
+    #[serde(default)]
+    pub scheduler: Option<toml::Table>,
+}
+
+/// The effective engine of one role.
+#[derive(Debug, Clone)]
+pub struct RoleEngine {
+    pub hardware: String,
+    pub kv_blocks: u64,
+    pub spec: Option<PathBuf>,
+    pub systems: Option<PathBuf>,
+    pub scheduler: inference_lab::config::SchedulerConfig,
+}
+
+impl EngineConfig {
+    /// The effective engine of `role`: `[engine.<role>]` keys over `[engine]` keys (scheduler
+    /// keys merged one by one). `[engine.prefill]` / `[engine.decode]` with an aggregated role
+    /// are an error.
+    pub fn for_role(&self, role: Role) -> Result<RoleEngine, String> {
+        let pins = match role {
+            Role::Aggregated => {
+                if self.prefill.is_some() || self.decode.is_some() {
+                    return Err("[engine.prefill] / [engine.decode] need a P/D candidate".into());
+                }
+                None
+            }
+            Role::Prefill => self.prefill.as_ref(),
+            Role::Decode => self.decode.as_ref(),
+        };
+        let empty = EnginePins::default();
+        let pins = pins.unwrap_or(&empty);
+        let hardware = pins
+            .hardware
+            .clone()
+            .or_else(|| self.hardware.clone())
+            .ok_or_else(|| format!("[engine] role {role}: no hardware"))?;
+        let kv_blocks = pins
+            .kv_blocks
+            .or(self.kv_blocks)
+            .ok_or_else(|| format!("[engine] role {role}: no kv_blocks"))?;
+        let mut sched = self.scheduler.clone().unwrap_or_default();
+        for (k, v) in pins.scheduler.clone().unwrap_or_default() {
+            sched.insert(k, v);
+        }
+        if sched.is_empty() {
+            return Err(format!("[engine] role {role}: no [engine.scheduler]"));
+        }
+        let scheduler = toml::Value::Table(sched)
+            .try_into()
+            .map_err(|e| format!("[engine] role {role} scheduler: {e}"))?;
+        Ok(RoleEngine {
+            hardware,
+            kv_blocks,
+            spec: pins.spec.clone().or_else(|| self.spec.clone()),
+            systems: pins.systems.clone().or_else(|| self.systems.clone()),
+            scheduler,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -430,8 +599,13 @@ impl Default for Lifecycle {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Network {
-    #[serde(default = "d_wsrc")]
-    pub weight_source_gbps: f64,
+    /// Weight source: per-client cap and optional shared-store aggregate (see [`WeightSource`]).
+    #[serde(default)]
+    pub weight_source: Option<WeightSource>,
+    /// DEPRECATED alias: `weight_source_gbps = X` means
+    /// `weight_source = { per_client_gbps = X, aggregate_gbps = "inf" }` (manifest warning).
+    #[serde(default)]
+    pub weight_source_gbps: Option<f64>,
     #[serde(default = "d_deser")]
     pub deser_gbps: f64,
     /// Parallel streams of a weight-load flow: an integer, or `"auto"` (default) =
@@ -447,6 +621,133 @@ pub struct Network {
     /// `"download_then_deser"` (fetch, then deserialize: the sum).
     #[serde(default = "d_loader")]
     pub loader: String,
+}
+
+/// `[network].weight_source`: where replacement weights come from (arch §8.6 "Weight source").
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct WeightSource {
+    /// Cap on each instance's weight-load flow: Gbps, or `"catalog"` (default) = the instance
+    /// type's provider-catalog `weight_source_gbps`, else [`DEFAULT_WEIGHT_SOURCE_GBPS`].
+    #[serde(default)]
+    pub per_client_gbps: PerClient,
+    /// Capacity of a shared store edge every `wl:` flow crosses: Gbps (FSx / EFS / NFS /
+    /// self-hosted registry), or `"inf"` (default) = no shared edge (S3-like).
+    #[serde(default)]
+    pub aggregate_gbps: Aggregate,
+}
+
+/// Per-client weight-source throughput when the catalog has none (6 GB/s, the measured p5 /
+/// g7e figure of `data/lifecycle/lifecycle_constants.json`).
+pub const DEFAULT_WEIGHT_SOURCE_GBPS: f64 = 48.0;
+
+/// `weight_source.per_client_gbps`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum PerClient {
+    #[default]
+    Catalog,
+    Gbps(f64),
+}
+
+/// `weight_source.aggregate_gbps`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Aggregate {
+    #[default]
+    Inf,
+    Gbps(f64),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum NumOrStr {
+    I(i64),
+    N(f64),
+    S(String),
+}
+
+fn positive(key: &str, x: f64) -> Result<f64, String> {
+    if x.is_finite() && x > 0.0 {
+        Ok(x)
+    } else {
+        Err(format!("{key} {x} must be finite and > 0"))
+    }
+}
+
+impl<'de> Deserialize<'de> for PerClient {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let key = "weight_source.per_client_gbps";
+        match NumOrStr::deserialize(d)? {
+            NumOrStr::N(x) => positive(key, x).map(PerClient::Gbps),
+            NumOrStr::I(x) => positive(key, x as f64).map(PerClient::Gbps),
+            NumOrStr::S(s) if s == "catalog" => Ok(PerClient::Catalog),
+            NumOrStr::S(s) => Err(format!("{key} {s:?}: a number or \"catalog\"")),
+        }
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+impl<'de> Deserialize<'de> for Aggregate {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let key = "weight_source.aggregate_gbps";
+        match NumOrStr::deserialize(d)? {
+            NumOrStr::N(x) if x == f64::INFINITY => Ok(Aggregate::Inf),
+            NumOrStr::N(x) => positive(key, x).map(Aggregate::Gbps),
+            NumOrStr::I(x) => positive(key, x as f64).map(Aggregate::Gbps),
+            NumOrStr::S(s) if s == "inf" => Ok(Aggregate::Inf),
+            NumOrStr::S(s) => Err(format!("{key} {s:?}: a number or \"inf\"")),
+        }
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+impl PerClient {
+    /// Gbps for an instance type whose catalog entry gives `catalog_gbps`, and where it came
+    /// from (`"config"`, `"catalog"`, `"default"`).
+    pub fn resolve(self, catalog_gbps: Option<f64>) -> (f64, &'static str) {
+        match (self, catalog_gbps) {
+            (PerClient::Gbps(x), _) => (x, "config"),
+            (PerClient::Catalog, Some(x)) => (x, "catalog"),
+            (PerClient::Catalog, None) => (DEFAULT_WEIGHT_SOURCE_GBPS, "default"),
+        }
+    }
+}
+
+impl Aggregate {
+    /// Gbps; `f64::INFINITY` for `"inf"`.
+    pub fn gbps(self) -> f64 {
+        match self {
+            Aggregate::Inf => f64::INFINITY,
+            Aggregate::Gbps(x) => x,
+        }
+    }
+}
+
+impl Network {
+    /// The effective weight source, and a deprecation warning when the `weight_source_gbps`
+    /// alias was used. Both keys at once are an error.
+    pub fn weight_source(&self) -> Result<(WeightSource, Option<String>), String> {
+        match (self.weight_source, self.weight_source_gbps) {
+            (Some(_), Some(_)) => Err(
+                "network: weight_source and the deprecated weight_source_gbps are exclusive"
+                    .into(),
+            ),
+            (Some(w), None) => Ok((w, None)),
+            (None, None) => Ok((WeightSource::default(), None)),
+            (None, Some(x)) => {
+                positive("network.weight_source_gbps", x)?;
+                Ok((
+                    WeightSource {
+                        per_client_gbps: PerClient::Gbps(x),
+                        aggregate_gbps: Aggregate::Inf,
+                    },
+                    Some(format!(
+                        "network.weight_source_gbps is deprecated: read as weight_source = \
+                         {{ per_client_gbps = {x}, aggregate_gbps = \"inf\" }}"
+                    )),
+                ))
+            }
+        }
+    }
 }
 
 /// `[network].parallel_streams`.
@@ -489,9 +790,6 @@ fn d_loader() -> String {
     "streaming".into()
 }
 
-fn d_wsrc() -> f64 {
-    10.0
-}
 fn d_deser() -> f64 {
     40.0
 }
@@ -505,7 +803,8 @@ fn d_eff() -> f64 {
 impl Default for Network {
     fn default() -> Self {
         Network {
-            weight_source_gbps: d_wsrc(),
+            weight_source: None,
+            weight_source_gbps: None,
             deser_gbps: d_deser(),
             parallel_streams: d_streams(),
             burst_s: None,
@@ -781,7 +1080,15 @@ impl RunConfig {
                 self.workload.form
             ));
         }
-        for (_, r) in self.candidate.roles()? {
+        self.network.weight_source()?;
+        let roles = self.candidate.roles()?;
+        if roles.len() == 1 && (self.engine.prefill.is_some() || self.engine.decode.is_some()) {
+            return Err("[engine.prefill] / [engine.decode] need a P/D candidate".into());
+        }
+        for (role, _) in &roles {
+            self.engine.for_role(*role)?;
+        }
+        for (_, r) in roles {
             if !(0.0..=1.0).contains(&r.spot_fraction) {
                 return Err("spot_fraction must lie in [0, 1]".into());
             }
@@ -832,5 +1139,98 @@ mod tests {
         assert!(toml::from_str::<Network>("parallel_streams = \"many\"").is_err());
         assert!(toml::from_str::<Network>("parallel_streams = 0").is_err());
         assert!(toml::from_str::<Network>("loader_x = 1").is_err());
+    }
+
+    fn ws(s: &str) -> Result<(WeightSource, Option<String>), String> {
+        toml::from_str::<Network>(s)
+            .map_err(|e| e.to_string())
+            .and_then(|n| n.weight_source())
+    }
+
+    #[test]
+    fn weight_source_forms_and_deprecated_alias() {
+        // Default: catalog per-client, no shared edge.
+        let (w, warn) = ws("").unwrap();
+        assert_eq!(
+            w,
+            WeightSource {
+                per_client_gbps: PerClient::Catalog,
+                aggregate_gbps: Aggregate::Inf
+            }
+        );
+        assert!(warn.is_none());
+        let (w, _) = ws("weight_source = { per_client_gbps = 40, aggregate_gbps = 200.5 }").unwrap();
+        assert_eq!(w.per_client_gbps, PerClient::Gbps(40.0));
+        assert_eq!(w.aggregate_gbps, Aggregate::Gbps(200.5));
+        let (w, _) =
+            ws("weight_source = { per_client_gbps = \"catalog\", aggregate_gbps = \"inf\" }").unwrap();
+        assert_eq!(w, WeightSource::default());
+        let (w, _) = ws("weight_source = { aggregate_gbps = inf }").unwrap();
+        assert_eq!(w.aggregate_gbps.gbps(), f64::INFINITY);
+        // The alias is per-client with no aggregate, and warns.
+        let (w, warn) = ws("weight_source_gbps = 80").unwrap();
+        assert_eq!(w.per_client_gbps, PerClient::Gbps(80.0));
+        assert_eq!(w.aggregate_gbps, Aggregate::Inf);
+        assert!(warn.unwrap().contains("deprecated"));
+        for bad in [
+            "weight_source_gbps = 80\nweight_source = { per_client_gbps = 1 }",
+            "weight_source = { per_client_gbps = \"inf\" }",
+            "weight_source = { aggregate_gbps = \"catalog\" }",
+            "weight_source = { per_client_gbps = 0 }",
+            "weight_source = { aggregate_gbps = -1 }",
+            "weight_source = { per_client = 1 }",
+            "weight_source_gbps = 0",
+        ] {
+            assert!(ws(bad).is_err(), "{bad}");
+        }
+        assert_eq!(PerClient::Catalog.resolve(Some(16.8)), (16.8, "catalog"));
+        assert_eq!(
+            PerClient::Catalog.resolve(None),
+            (DEFAULT_WEIGHT_SOURCE_GBPS, "default")
+        );
+        assert_eq!(PerClient::Gbps(3.0).resolve(Some(16.8)), (3.0, "config"));
+    }
+
+    fn engine(s: &str) -> EngineConfig {
+        toml::from_str(&format!("model = \"m.toml\"\n{s}")).unwrap()
+    }
+
+    const SCHED: &str = "[scheduler]\nmax_num_batched_tokens = 8192\nmax_num_seqs = 64\n\
+                         block_size = 64\npolicy = \"fcfs\"\nenable_chunked_prefill = true\n";
+
+    #[test]
+    fn engine_role_subtables_override_and_merge() {
+        // No subtables: [engine] applies to every role.
+        let e = engine(&format!("hardware = \"h100\"\nkv_blocks = 100\n{SCHED}"));
+        for r in [Role::Aggregated, Role::Prefill, Role::Decode] {
+            let re = e.for_role(r).unwrap();
+            assert_eq!((re.hardware.as_str(), re.kv_blocks), ("h100", 100));
+            assert_eq!(re.scheduler.max_num_seqs, 64);
+        }
+        let e = engine(&format!(
+            "hardware = \"h100\"\nkv_blocks = 100\nspec = \"a.bin\"\nsystems = \"s\"\n{SCHED}\
+             [decode]\nhardware = \"h200\"\nkv_blocks = 300\nspec = \"b.bin\"\n\
+             scheduler = {{ max_num_seqs = 256 }}\n"
+        ));
+        let p = e.for_role(Role::Prefill).unwrap();
+        let d = e.for_role(Role::Decode).unwrap();
+        assert_eq!((p.hardware.as_str(), p.kv_blocks), ("h100", 100));
+        assert_eq!((d.hardware.as_str(), d.kv_blocks), ("h200", 300));
+        assert_eq!(p.spec, Some(PathBuf::from("a.bin")));
+        assert_eq!(d.spec, Some(PathBuf::from("b.bin")));
+        assert_eq!(d.systems, Some(PathBuf::from("s")));
+        assert_eq!((p.scheduler.max_num_seqs, d.scheduler.max_num_seqs), (64, 256));
+        assert_eq!(d.scheduler.max_num_batched_tokens, 8192, "merged key by key");
+        // Subtables need a P/D role; keys must resolve somewhere.
+        assert!(e.for_role(Role::Aggregated).is_err());
+        let e = engine(&format!("kv_blocks = 1\n{SCHED}[prefill]\nhardware = \"h100\"\n"));
+        assert!(e.for_role(Role::Prefill).is_ok());
+        assert!(e.for_role(Role::Decode).is_err(), "decode has no hardware");
+        assert!(engine("hardware = \"h100\"\nkv_blocks = 1")
+            .for_role(Role::Aggregated)
+            .is_err());
+        assert!(toml::from_str::<EngineConfig>("model = \"m\"\n[prefill]\nrouter = 1").is_err());
+        let e = engine(&format!("hardware = \"h100\"\nkv_blocks = 1\n{SCHED}max_num_seqz = 1\n"));
+        assert!(e.for_role(Role::Aggregated).is_err(), "unknown scheduler key");
     }
 }

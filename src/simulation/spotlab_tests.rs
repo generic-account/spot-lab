@@ -1,7 +1,7 @@
 //! SPOTLAB: tests for the SpotLab engine patches (arch.md §11.2): 1 (first
 //! token delivery under P/D), 3 (`add_worker_at` / `join_worker_at`), 5
 //! (`take_unstarted`), 4 (driver flows), 6 (`Engine::memory`), 10 (`cancel_request`) and 11
-//! (committed tokens). A child module of the
+//! (committed tokens), 14 (per-pool P/D scheduler configs). A child module of the
 //! engine, so it can look inside workers' queues.
 
 use super::*;
@@ -1372,4 +1372,49 @@ fn p12_a_resume_samples_the_next_token_in_its_recompute_pass() {
     assert!(resumes
         .iter()
         .all(|p| p.num_output == 1 && p.context_tokens + p.num_tokens > 256 + 1));
+}
+
+/// Patch 14: each P/D pool runs its own scheduler config (KV capacity and
+/// batching pins), also for workers added mid-run; differing block sizes are
+/// rejected (one memory graph).
+#[test]
+fn disagg_pools_keep_their_own_scheduler_configs() {
+    let topo = DisaggTopology {
+        prefill: cluster(1, 1),
+        decode: cluster(1, 1),
+        kv_link_bw: Some(1e10),
+    };
+    let mut p = scheduler(8);
+    p.kv_cache_capacity = 128 * model().kv_block_bytes(16);
+    let d = scheduler(32);
+    let mut e = Engine::new(
+        Topology::from_disagg_per_pool(&topo, model(), p.clone(), d.clone())
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    );
+    let blocks = |e: &Engine, pool: usize| -> Vec<(u32, usize)> {
+        e.topology.pools[pool]
+            .live()
+            .map(|w| {
+                (
+                    w.scheduler.max_num_seqs(),
+                    w.scheduler.kv_cache_manager().total_blocks(),
+                )
+            })
+            .collect()
+    };
+    let (p0, d0) = (blocks(&e, 0), blocks(&e, 1));
+    assert_eq!(p0.len(), 1);
+    assert_eq!(p0[0].0, 8);
+    assert_eq!(d0[0].0, 32);
+    assert!(p0[0].1 < d0[0].1, "prefill KV {p0:?} < decode KV {d0:?}");
+    let w = e.add_worker_at(1, Placement::FreshNode, None).unwrap();
+    let added = e.topology.pools[1]
+        .live()
+        .find(|x| x.id() == w)
+        .map(|x| x.scheduler.max_num_seqs());
+    assert_eq!(added, Some(32));
+    let mut bad = d;
+    bad.block_size = 32;
+    assert!(Topology::from_disagg_per_pool(&topo, model(), p, bad).is_err());
 }
