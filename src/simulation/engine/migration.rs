@@ -1,0 +1,1027 @@
+//! SPOTLAB: patch 8. Engine-owned decode migration (docs/design/migration.md
+//! §3): a running decode request's KV moves from its worker to a healthy
+//! replica of the same pool, so it resumes there without recomputing.
+//!
+//! Life of a migration (`Engine::begin_migration` → delivery):
+//!
+//! 1. **Begin.** A shell `mig:{req}` reserving `blocks_for_context(n + 1)`
+//!    blocks is created in the destination scheduler's `inbound`; the
+//!    migration joins its source replica's FIFO queue.
+//! 2. **Head.** The first `max_concurrent_per_source` entries are heads.
+//!    Under `two_phase` a head starts its phase-1 copy (the request keeps
+//!    decoding).
+//! 3. **Freeze** at the source's next pass boundary at which it is a head
+//!    (`two_phase`: once phase 1 drained): the shell is topped up, the
+//!    request leaves the source's running set keeping its source KV, and
+//!    the (delta) flow `rec:mig:{req}:{attempt}` starts.
+//! 4. **Delivery** when the flow drains: the source hold is freed, the
+//!    shell released, and the request admitted on the destination into the
+//!    blocks the shell held.
+//!
+//! Aborts (finished, preempted, cancelled, killed, refused) release the
+//! shell; each step reports what happened in `StepOutcome::migrations`.
+
+use std::collections::{BTreeMap, HashMap};
+
+use super::{CancelLocation, CancelOutcome, Engine, EventKind, FailureReason, PoolId, WorkerId};
+use crate::request::Request;
+use crate::scheduler::scheduler::Held;
+
+/// SPOTLAB: patch 8. How a migration copies the KV (§3.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MigrationMode {
+    /// Freeze at a pass boundary, then copy the whole sequence.
+    #[default]
+    StopAndCopy,
+    /// Copy the sequence while the request keeps decoding (phase 1), then
+    /// freeze and copy the delta: the new content blocks plus the windows
+    /// and per-sequence state, resent whole.
+    TwoPhase,
+}
+
+impl std::str::FromStr for MigrationMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "stop_and_copy" => Ok(Self::StopAndCopy),
+            "two_phase" => Ok(Self::TwoPhase),
+            _ => Err(format!(
+                "migration_mode {s:?}: expected \"stop_and_copy\" or \"two_phase\""
+            )),
+        }
+    }
+}
+
+/// SPOTLAB: patch 8. Engine-wide migration settings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MigrationConfig {
+    /// Heads in flight per source replica; `None` = unbounded.
+    pub max_concurrent_per_source: Option<usize>,
+    pub mode: MigrationMode,
+    /// Control latency added to each migration flow, s.
+    pub setup_s: f64,
+    /// Per-flow cap, bytes/s (patch 7 `handoff_flow_cap`); `None` = uncapped.
+    pub flow_cap_bytes_per_s: Option<f64>,
+}
+
+impl Default for MigrationConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_per_source: Some(1),
+            mode: MigrationMode::StopAndCopy,
+            setup_s: 0.005,
+            flow_cap_bytes_per_s: None,
+        }
+    }
+}
+
+/// SPOTLAB: patch 8. Why a migration ended without delivering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MigrationAbortReason {
+    /// The destination could not hold the request (at begin, or at the
+    /// freeze's top-up).
+    NoCapacity,
+    /// `begin_migration`'s preconditions failed.
+    Precondition,
+    SourceKilled,
+    DestKilled,
+    /// The request finished before its freeze.
+    Finished,
+    /// The request was preempted (lost its KV) before its freeze.
+    Preempted,
+    /// The request was cancelled.
+    Cancelled,
+    /// The driver withdrew it ([`Engine::cancel_migration`], an eviction).
+    Policy,
+}
+
+impl MigrationAbortReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoCapacity => "no_capacity",
+            Self::Precondition => "precondition",
+            Self::SourceKilled => "source_killed",
+            Self::DestKilled => "dest_killed",
+            Self::Finished => "finished",
+            Self::Preempted => "preempted",
+            Self::Cancelled => "cancelled",
+            Self::Policy => "policy",
+        }
+    }
+}
+
+/// SPOTLAB: patch 8. What happened to a migration.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MigrationEventKind {
+    /// The request froze at `t` and its final flow started. `bytes` is the
+    /// migration's total: the whole sequence (stop-and-copy), or phase 1
+    /// plus the delta (`two_phase`, whose delta alone is `delta_bytes`).
+    Frozen { t: f64, bytes: u64, delta_bytes: u64 },
+    Completed { t: f64 },
+    Aborted { t: f64, reason: MigrationAbortReason },
+}
+
+/// SPOTLAB: patch 8. One report in [`super::StepOutcome::migrations`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MigrationEvent {
+    pub mig_id: u64,
+    pub req_id: String,
+    pub src: WorkerId,
+    pub dst: WorkerId,
+    pub kind: MigrationEventKind,
+}
+
+/// SPOTLAB: patch 8. A `begin_migration` the engine refused (nothing held).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MigrationRefused {
+    /// `Precondition` or `NoCapacity`.
+    pub reason: MigrationAbortReason,
+    pub message: String,
+}
+
+impl std::fmt::Display for MigrationRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.reason.as_str(), self.message)
+    }
+}
+
+/// SPOTLAB: patch 8. The context a migration's destination shell is sized
+/// for, at begin and at the freeze's top-up, for a request with `n`
+/// computed positions: its context plus the next decode position. The one
+/// place a later patch extends (migration.md Amendment A1: `+ nextn +
+/// L_ahead` for speculative decoding).
+pub(crate) fn shell_tokens(n: u32) -> u32 {
+    n + 1
+}
+
+/// SPOTLAB: patch 8. Delivery step 3: the per-request state reset before a
+/// migrated request lands on its destination (no draft pending there). The
+/// one place a later patch sets a landing flag (Amendment A1 `spec_pad`).
+fn prepare_landing(req: &mut Request) {
+    req.pending_draft_len = 0;
+    req.pending_round_commits = None;
+}
+
+#[derive(Debug)]
+enum Stage {
+    /// Shell held; the request decodes on its source.
+    Queued,
+    /// `two_phase`: the phase-1 copy of `n0` tokens is in flight.
+    Phase1 { flow: String, n0: u32, bytes: u64 },
+    /// `two_phase`: phase 1 drained; freezes at the next boundary.
+    Phase1Done { n0: u32, bytes: u64 },
+    /// Off its source's running set (still holding its source KV); the
+    /// final flow is in flight.
+    Frozen { flow: String, req: Box<Request> },
+}
+
+#[derive(Debug)]
+struct Migration {
+    req_id: String,
+    pool: PoolId,
+    src_slot: usize,
+    src_leader: usize,
+    src: WorkerId,
+    dst_slot: usize,
+    dst: WorkerId,
+    attempt: u32,
+    preemptions_at_begin: u32,
+    stage: Stage,
+}
+
+/// SPOTLAB: patch 8. The engine's migration bookkeeping.
+#[derive(Debug, Default)]
+pub(crate) struct MigrationState {
+    pub(crate) cfg: MigrationConfig,
+    by_id: BTreeMap<u64, Migration>,
+    by_req: HashMap<String, u64>,
+    /// Per source replica `(pool, leader slot)`: migration ids, FIFO in
+    /// `begin_migration` call order.
+    queues: BTreeMap<(PoolId, usize), Vec<u64>>,
+    /// Flow id → migration id.
+    flows: HashMap<String, u64>,
+    /// Migrations begun per request (the flow id's attempt).
+    attempts: HashMap<String, u32>,
+    pub(crate) events: Vec<MigrationEvent>,
+    /// A migration flow was submitted or cancelled during a step.
+    pub(crate) flows_changed: bool,
+    /// Requests being evicted at their next pass boundary, with the time
+    /// of the eviction (their pass in flight then never commits).
+    pub(crate) evicting: HashMap<String, f64>,
+    /// Preemptions on workers holding an inbound shell.
+    pub(crate) dst_preemptions: u64,
+}
+
+impl MigrationState {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+
+    /// Whether a frozen migration's source is the worker `gid`.
+    pub(crate) fn frozen_from(&self, gid: WorkerId) -> bool {
+        self.by_id
+            .values()
+            .any(|m| m.src == gid && matches!(m.stage, Stage::Frozen { .. }))
+    }
+
+    /// Whether any live migration's shell is on a worker of `pool` in
+    /// `slots`.
+    pub(crate) fn shells_on(&self, pool: PoolId, slots: &[usize]) -> bool {
+        self.by_id
+            .values()
+            .any(|m| m.pool == pool && slots.contains(&m.dst_slot))
+    }
+
+    pub(crate) fn num_frozen(&self) -> usize {
+        self.by_id
+            .values()
+            .filter(|m| matches!(m.stage, Stage::Frozen { .. }))
+            .count()
+    }
+
+    fn heads(&self, key: (PoolId, usize)) -> Vec<u64> {
+        let q = self.queues.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+        let k = self.cfg.max_concurrent_per_source.unwrap_or(usize::MAX);
+        q.iter().take(k).copied().collect()
+    }
+}
+
+impl Engine {
+    /// SPOTLAB: patch 8. Set the migration mechanism's settings.
+    pub fn set_migration_config(&mut self, cfg: MigrationConfig) {
+        self.mig.cfg = cfg;
+    }
+
+    pub fn migration_config(&self) -> MigrationConfig {
+        self.mig.cfg
+    }
+
+    /// SPOTLAB: patch 8. Migrations begun and not yet delivered or aborted.
+    pub fn migrations_in_flight(&self) -> usize {
+        self.mig.by_id.len()
+    }
+
+    /// SPOTLAB: patch 8. Bytes a migration of `req_id` would move now
+    /// (`sequence_transfer_bytes` at its current context on its worker);
+    /// `None` unless it is running on a live worker.
+    pub fn migration_bytes(&self, req_id: &str) -> Option<u64> {
+        let (pool, slot) = self.find_running(req_id)?;
+        let w = self.topology.pools[pool].worker(slot);
+        let r = w.scheduler.running().iter().find(|r| r.request_id == req_id)?;
+        Some(
+            w.scheduler
+                .kv_cache_manager()
+                .sequence_transfer_bytes(r.num_computed_tokens),
+        )
+    }
+
+    /// SPOTLAB: patch 8. The worker whose running set holds `req_id`, or
+    /// that a frozen migration of it is leaving.
+    pub fn request_worker(&self, req_id: &str) -> Option<WorkerId> {
+        if let Some(m) = self.mig.by_req.get(req_id).map(|id| &self.mig.by_id[id]) {
+            return Some(m.src);
+        }
+        let (pool, slot) = self.find_running(req_id)?;
+        Some(self.topology.pools[pool].worker(slot).id())
+    }
+
+    /// `(pool, slot)` of the live worker whose running set holds `req_id`.
+    fn find_running(&self, req_id: &str) -> Option<(PoolId, usize)> {
+        self.topology
+            .pools
+            .iter()
+            .enumerate()
+            .find_map(|(p, pool)| {
+                pool.slots.iter().enumerate().find_map(|(s, w)| {
+                    w.as_ref()
+                        .filter(|w| w.scheduler.running().iter().any(|r| r.request_id == req_id))
+                        .map(|_| (p, s))
+                })
+            })
+    }
+
+    /// SPOTLAB: patch 8. Begin migrating running decode request `req_id`
+    /// to worker `dst` (a rank of another replica of the same pool, which
+    /// must be `Active`), as migration `mig_id` (the driver's). Reserves
+    /// the destination shell now, sized for `num_computed_tokens + 1`
+    /// positions; the request freezes at its source's next pass boundary
+    /// at which it heads its source's queue (§3.4). Refused, holding
+    /// nothing, with `Precondition` or `NoCapacity`.
+    pub fn begin_migration(
+        &mut self,
+        req_id: &str,
+        dst: WorkerId,
+        mig_id: u64,
+    ) -> Result<(), MigrationRefused> {
+        let pre = |message: String| MigrationRefused {
+            reason: MigrationAbortReason::Precondition,
+            message,
+        };
+        if self.mig.by_id.contains_key(&mig_id) {
+            return Err(pre(format!("migration id {mig_id} already in use")));
+        }
+        if self.mig.by_req.contains_key(req_id) {
+            return Err(pre(format!("{req_id} is already migrating")));
+        }
+        if self.cancelling.contains_key(req_id) {
+            return Err(pre(format!("{req_id} is being cancelled or evicted")));
+        }
+        let (pool, src_slot) = self
+            .find_running(req_id)
+            .ok_or_else(|| pre(format!("{req_id} is not running on a live worker")))?;
+        let &(dpool, dst_slot) = self
+            .topology
+            .slot_of
+            .get(&dst)
+            .ok_or_else(|| pre(format!("no live worker {dst}")))?;
+        let p = &self.topology.pools[pool];
+        let src_leader = p.leader_of(src_slot);
+        if dpool != pool {
+            return Err(pre(format!("{dst} is not in {req_id}'s pool {pool}")));
+        }
+        if p.leader_of(dst_slot) == src_leader {
+            return Err(pre(format!("{dst} is on {req_id}'s own replica")));
+        }
+        if p.worker(dst_slot).state != super::WorkerState::Active {
+            return Err(pre(format!("{dst} is not active")));
+        }
+        let src_w = p.worker(src_slot);
+        let src = src_w.id();
+        let req = src_w
+            .scheduler
+            .running()
+            .iter()
+            .find(|r| r.request_id == req_id)
+            .expect("found running");
+        if req.is_prefill() || req.is_finished() {
+            return Err(pre(format!("{req_id} is not a decoding request")));
+        }
+        let n_begin = req.num_computed_tokens;
+        let preemptions_at_begin = req.num_preemptions;
+        let req = req.clone();
+        let now = self.current_time;
+        let d = &mut self.topology.pools[pool];
+        if !d
+            .worker_mut(dst_slot)
+            .scheduler
+            .reserve_inbound(&req, shell_tokens(n_begin))
+        {
+            return Err(MigrationRefused {
+                reason: MigrationAbortReason::NoCapacity,
+                message: format!(
+                    "{dst} cannot hold {req_id}'s {} positions",
+                    shell_tokens(n_begin)
+                ),
+            });
+        }
+        d.router.on_routed(&req, dst, now);
+        self.flush_kv_events(pool, dst_slot);
+        let attempt = {
+            let a = self.mig.attempts.entry(req_id.to_string()).or_insert(0);
+            *a += 1;
+            *a
+        };
+        self.mig.by_id.insert(
+            mig_id,
+            Migration {
+                req_id: req_id.to_string(),
+                pool,
+                src_slot,
+                src_leader,
+                src,
+                dst_slot,
+                dst,
+                attempt,
+                preemptions_at_begin,
+                stage: Stage::Queued,
+            },
+        );
+        self.mig.by_req.insert(req_id.to_string(), mig_id);
+        self.mig
+            .queues
+            .entry((pool, src_leader))
+            .or_default()
+            .push(mig_id);
+        self.advance_migration_queue((pool, src_leader));
+        self.rearm_flows();
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 8. Withdraw migration `mig_id` before its freeze
+    /// (aborts `Policy`). An error once frozen, or for an unknown id.
+    pub fn cancel_migration(&mut self, mig_id: u64) -> Result<(), String> {
+        let m = self
+            .mig
+            .by_id
+            .get(&mig_id)
+            .ok_or_else(|| format!("no migration {mig_id} in flight"))?;
+        if matches!(m.stage, Stage::Frozen { .. }) {
+            return Err(format!("migration {mig_id} is frozen: too late"));
+        }
+        self.abort_migration(mig_id, MigrationAbortReason::Policy, false);
+        self.rearm_flows();
+        Ok(())
+    }
+
+    /// Heads of `key`'s queue start what they can: under `two_phase` their
+    /// phase-1 copy; either way the source is woken so a stop-and-copy head
+    /// freezes at its next boundary.
+    fn advance_migration_queue(&mut self, key: (PoolId, usize)) {
+        let (pool, leader) = key;
+        if !self.topology.pools[pool].is_live(leader) {
+            return;
+        }
+        if self.mig.cfg.mode == MigrationMode::TwoPhase {
+            for id in self.mig.heads(key) {
+                if matches!(self.mig.by_id[&id].stage, Stage::Queued) {
+                    self.start_phase1(id);
+                }
+            }
+        }
+        if !self.mig.heads(key).is_empty() {
+            let now = self.current_time;
+            self.maybe_wake_worker(pool, leader, now);
+        }
+    }
+
+    fn start_phase1(&mut self, id: u64) {
+        let now = self.current_time;
+        let m = &self.mig.by_id[&id];
+        let w = self.topology.pools[m.pool].worker(m.src_slot);
+        let Some(n0) = w
+            .scheduler
+            .running()
+            .iter()
+            .find(|r| r.request_id == m.req_id)
+            .map(|r| r.num_computed_tokens)
+        else {
+            // Not running (preempted): the next boundary aborts it.
+            return;
+        };
+        let bytes = w.scheduler.kv_cache_manager().sequence_transfer_bytes(n0);
+        let flow = format!("rec:mig:{}:{}:p1", m.req_id, m.attempt);
+        let (src, dst) = (m.src.0 as usize, m.dst.0 as usize);
+        let cfg = self.mig.cfg;
+        let submitted = {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(now);
+            g.submit_migration(
+                &flow,
+                src,
+                dst,
+                bytes,
+                cfg.setup_s,
+                cfg.flow_cap_bytes_per_s,
+                now,
+            )
+        };
+        if submitted.is_err() {
+            self.abort_migration(id, MigrationAbortReason::Precondition, false);
+            return;
+        }
+        self.mig.flows.insert(flow.clone(), id);
+        self.mig.flows_changed = true;
+        self.mig.by_id.get_mut(&id).unwrap().stage = Stage::Phase1 { flow, n0, bytes };
+    }
+
+    /// End migration `id` with `reason`: its flow is cancelled, its shell
+    /// released (unless `dst_gone`: it dies with the worker), and the
+    /// abort reported; the source queue moves on. Returns the request when
+    /// the migration was frozen: the caller decides its fate.
+    fn abort_migration(
+        &mut self,
+        id: u64,
+        reason: MigrationAbortReason,
+        dst_gone: bool,
+    ) -> Option<Request> {
+        let now = self.current_time;
+        let m = self.mig.by_id.remove(&id)?;
+        self.mig.by_req.remove(&m.req_id);
+        let key = (m.pool, m.src_leader);
+        if let Some(q) = self.mig.queues.get_mut(&key) {
+            q.retain(|&x| x != id);
+            if q.is_empty() {
+                self.mig.queues.remove(&key);
+            }
+        }
+        let (flow, req) = match m.stage {
+            Stage::Queued | Stage::Phase1Done { .. } => (None, None),
+            Stage::Phase1 { flow, .. } => (Some(flow), None),
+            Stage::Frozen { flow, req } => (Some(flow), Some(*req)),
+        };
+        if let Some(flow) = flow {
+            self.mig.flows.remove(&flow);
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(now);
+            g.cancel_migration(&flow);
+            self.mig.flows_changed = true;
+        }
+        if !dst_gone && self.topology.pools[m.pool].is_live(m.dst_slot) {
+            let p = &mut self.topology.pools[m.pool];
+            p.worker_mut(m.dst_slot)
+                .scheduler
+                .release_inbound(&m.req_id);
+            p.router.on_request_complete(&m.req_id, m.dst, now);
+            let sched = &p.worker(m.dst_slot).scheduler;
+            let wake = sched.num_waiting() > 0;
+            self.flush_kv_events(m.pool, m.dst_slot);
+            if wake {
+                self.maybe_wake_worker(m.pool, m.dst_slot, now);
+            }
+        }
+        self.mig.events.push(MigrationEvent {
+            mig_id: id,
+            req_id: m.req_id,
+            src: m.src,
+            dst: m.dst,
+            kind: MigrationEventKind::Aborted { t: now, reason },
+        });
+        self.advance_migration_queue(key);
+        req
+    }
+
+    /// SPOTLAB: patch 8. A pass boundary of the group `members` (led by
+    /// `members[0]`) of `pool`, after cancelled requests left and before
+    /// the next schedule: queued migrations whose request finished or was
+    /// preempted abort, then the heads freeze.
+    pub(super) fn migration_boundary(&mut self, pool: PoolId, members: &[usize]) {
+        let key = (pool, members[0]);
+        let Some(queue) = self.mig.queues.get(&key).cloned() else {
+            return;
+        };
+        for id in queue {
+            let m = &self.mig.by_id[&id];
+            if matches!(m.stage, Stage::Frozen { .. }) {
+                continue;
+            }
+            let sched = &self.topology.pools[pool].worker(m.src_slot).scheduler;
+            let reason = match sched.locate(&m.req_id) {
+                Some(Held::Running) => {
+                    let r = sched
+                        .running()
+                        .iter()
+                        .find(|r| r.request_id == m.req_id)
+                        .expect("located");
+                    if r.is_finished() {
+                        Some(MigrationAbortReason::Finished)
+                    } else if r.num_preemptions != m.preemptions_at_begin || r.is_prefill() {
+                        Some(MigrationAbortReason::Preempted)
+                    } else {
+                        None
+                    }
+                }
+                Some(_) => Some(MigrationAbortReason::Preempted),
+                // Gone without a migration abort (should not happen).
+                None => Some(MigrationAbortReason::Finished),
+            };
+            if let Some(reason) = reason {
+                self.abort_migration(id, reason, false);
+            }
+        }
+        let two_phase = self.mig.cfg.mode == MigrationMode::TwoPhase;
+        for id in self.mig.heads(key) {
+            let ready = match self.mig.by_id[&id].stage {
+                Stage::Queued => !two_phase,
+                Stage::Phase1Done { .. } => true,
+                _ => false,
+            };
+            if ready {
+                self.freeze_migration(id);
+            }
+        }
+    }
+
+    /// Freeze migration `id` (its request is running on its source, at a
+    /// pass boundary): top up the shell, take the request off the source's
+    /// running set, and start its final flow.
+    fn freeze_migration(&mut self, id: u64) {
+        let now = self.current_time;
+        let (pool, src_slot, dst_slot, req_id) = {
+            let m = &self.mig.by_id[&id];
+            (m.pool, m.src_slot, m.dst_slot, m.req_id.clone())
+        };
+        let n = self.topology.pools[pool]
+            .worker(src_slot)
+            .scheduler
+            .running()
+            .iter()
+            .find(|r| r.request_id == req_id)
+            .map(|r| r.num_computed_tokens)
+            .expect("a head freezes while running");
+        // Top-up: the shell grows to the context at the freeze.
+        let grown = self.topology.pools[pool]
+            .worker_mut(dst_slot)
+            .scheduler
+            .top_up_inbound(&req_id, shell_tokens(n));
+        self.flush_kv_events(pool, dst_slot);
+        if !grown {
+            self.abort_migration(id, MigrationAbortReason::NoCapacity, false);
+            return;
+        }
+        let p = &mut self.topology.pools[pool];
+        let w = p.worker_mut(src_slot);
+        let src = w.id();
+        let req = w
+            .scheduler
+            .take_running(&req_id)
+            .expect("a head freezes while running");
+        // An overlap scheduler's deferred first token goes out now.
+        if let Some(k) = w.overlap_first_tokens.iter().position(|r| *r == req_id) {
+            w.overlap_first_tokens.remove(k);
+            w.prefilled.retain(|r| *r != req_id);
+            p.router.on_prefill_complete(&req_id, src, now);
+        }
+        let mgr = p.worker(src_slot).scheduler.kv_cache_manager();
+        let (bytes, total) = match self.mig.by_id[&id].stage {
+            Stage::Phase1Done { n0, bytes: b1 } => {
+                let content = (mgr.content_blocks_for_tokens(n) as u64)
+                    .saturating_sub(mgr.content_blocks_for_tokens(n0) as u64)
+                    * mgr.bytes_per_block();
+                let delta = content + mgr.window_bytes_at(n) + mgr.per_seq_state_bytes();
+                (delta, b1 + delta)
+            }
+            _ => {
+                let b = mgr.sequence_transfer_bytes(n);
+                (b, b)
+            }
+        };
+        let m = &self.mig.by_id[&id];
+        let flow = format!("rec:mig:{}:{}", req_id, m.attempt);
+        let (sg, dg, dst) = (m.src.0 as usize, m.dst.0 as usize, m.dst);
+        let cfg = self.mig.cfg;
+        {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(now);
+            g.submit_migration(&flow, sg, dg, bytes, cfg.setup_s, cfg.flow_cap_bytes_per_s, now)
+                .expect("migration flow id is unique per attempt");
+        }
+        self.mig.flows.insert(flow.clone(), id);
+        self.mig.flows_changed = true;
+        self.mig.by_id.get_mut(&id).unwrap().stage = Stage::Frozen {
+            flow,
+            req: Box::new(req),
+        };
+        self.mig.events.push(MigrationEvent {
+            mig_id: id,
+            req_id,
+            src,
+            dst,
+            kind: MigrationEventKind::Frozen {
+                t: now,
+                bytes: total,
+                delta_bytes: bytes,
+            },
+        });
+    }
+
+    /// SPOTLAB: patch 8. Migration flows that drained now, sorted.
+    pub(super) fn migration_flows_done(&mut self, mut done: Vec<String>) {
+        done.sort();
+        for flow in done {
+            // A flow cancelled in the instant it completed is unknown here.
+            let Some(id) = self.mig.flows.remove(&flow) else {
+                continue;
+            };
+            match self.mig.by_id[&id].stage {
+                Stage::Phase1 { n0, bytes, .. } => {
+                    let m = self.mig.by_id.get_mut(&id).unwrap();
+                    m.stage = Stage::Phase1Done { n0, bytes };
+                    let (pool, slot) = (m.pool, m.src_slot);
+                    let now = self.current_time;
+                    self.maybe_wake_worker(pool, slot, now);
+                }
+                Stage::Frozen { .. } => self.deliver_migrated(id),
+                _ => {}
+            }
+        }
+    }
+
+    /// §3.1 delivery, strictly in order: free the source hold, release the
+    /// shell, admit the request into the blocks the shell held.
+    fn deliver_migrated(&mut self, id: u64) {
+        let now = self.current_time;
+        let m = self.mig.by_id.remove(&id).expect("delivered migration");
+        self.mig.by_req.remove(&m.req_id);
+        let key = (m.pool, m.src_leader);
+        if let Some(q) = self.mig.queues.get_mut(&key) {
+            q.retain(|&x| x != id);
+            if q.is_empty() {
+                self.mig.queues.remove(&key);
+            }
+        }
+        let Stage::Frozen { req, .. } = m.stage else {
+            unreachable!("delivered before its freeze")
+        };
+        let mut req = *req;
+        let p = &mut self.topology.pools[m.pool];
+        // 1. The source lets its KV go (its hashes stay hittable there).
+        p.worker_mut(m.src_slot)
+            .scheduler
+            .release_handed_off(&mut req);
+        // 2. The shell goes.
+        p.worker_mut(m.dst_slot)
+            .scheduler
+            .release_inbound(&m.req_id);
+        // 3. The request lands in what the shell held.
+        req.worker = Some(m.dst.0);
+        prepare_landing(&mut req);
+        let got = p
+            .worker_mut(m.dst_slot)
+            .scheduler
+            .kv_cache_manager_mut()
+            .allocate_blocks(&mut req, 1);
+        debug_assert!(got.is_some(), "a migrated request fits its shell's blocks");
+        // 4. Appended to the destination's running set.
+        p.worker_mut(m.dst_slot).scheduler.readmit_running(req);
+        p.router.on_request_complete(&m.req_id, m.src, now);
+        self.flush_kv_events(m.pool, m.src_slot);
+        self.flush_kv_events(m.pool, m.dst_slot);
+        self.maybe_wake_worker(m.pool, m.src_slot, now);
+        self.maybe_wake_worker(m.pool, m.dst_slot, now);
+        self.mig.events.push(MigrationEvent {
+            mig_id: id,
+            req_id: m.req_id,
+            src: m.src,
+            dst: m.dst,
+            kind: MigrationEventKind::Completed { t: now },
+        });
+        self.advance_migration_queue(key);
+    }
+
+    /// SPOTLAB: patch 8. Replica `ranks` of `pool` is being killed (before
+    /// its requests are taken): settle the migrations touching it, per the
+    /// §3.1 kill-case table.
+    pub(super) fn migrations_on_kill(&mut self, pool: PoolId, ranks: &[WorkerId]) {
+        if self.mig.is_empty() {
+            return;
+        }
+        let touched: Vec<u64> = self
+            .mig
+            .by_id
+            .iter()
+            .filter(|(_, m)| m.pool == pool && (ranks.contains(&m.src) || ranks.contains(&m.dst)))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in touched {
+            let m = &self.mig.by_id[&id];
+            let (src_slot, src) = (m.src_slot, m.src);
+            if ranks.contains(&m.src) {
+                if let Some(req) = self.abort_migration(id, MigrationAbortReason::SourceKilled, false)
+                {
+                    // Frozen: its KV is gone with the source; its last
+                    // pass ended at or before the freeze, so its progress
+                    // stays.
+                    self.fail(req, pool, Some(src), FailureReason::WorkerKilled);
+                }
+            } else if let Some(req) =
+                self.abort_migration(id, MigrationAbortReason::DestKilled, true)
+            {
+                // Frozen: back to its source, which still holds its KV.
+                let now = self.current_time;
+                self.topology.pools[pool]
+                    .worker_mut(src_slot)
+                    .scheduler
+                    .readmit_running(req);
+                self.maybe_wake_worker(pool, src_slot, now);
+            }
+        }
+    }
+
+    /// SPOTLAB: patch 8 / patch 10. `cancel_request` meets a migrating
+    /// request first: before its freeze the migration aborts `Cancelled`
+    /// and the cancel goes on as usual (`None`); once frozen the flow,
+    /// shell and source hold are released and it is removed now.
+    pub(super) fn cancel_migrating(&mut self, id: &str) -> Option<CancelOutcome> {
+        let &mig = self.mig.by_req.get(id)?;
+        let (pool, src_slot, src) = {
+            let m = &self.mig.by_id[&mig];
+            (m.pool, m.src_slot, m.src)
+        };
+        let req = self.abort_migration(mig, MigrationAbortReason::Cancelled, false);
+        self.rearm_flows();
+        let mut req = req?;
+        let now = self.current_time;
+        let p = &mut self.topology.pools[pool];
+        p.worker_mut(src_slot)
+            .scheduler
+            .release_handed_off(&mut req);
+        p.router.on_request_complete(id, src, now);
+        self.flush_kv_events(pool, src_slot);
+        let sched = &self.topology.pools[pool].worker(src_slot).scheduler;
+        if sched.num_waiting() > 0 || sched.num_running() > 0 {
+            self.maybe_wake_worker(pool, src_slot, now);
+        }
+        self.cancelled.push(id.to_string());
+        self.check_draining();
+        Some(CancelOutcome::Removed(CancelLocation::Migrating))
+    }
+
+    /// SPOTLAB: patch 8. Evict request `id` so the driver can route it
+    /// elsewhere: it fails with [`FailureReason::Evicted`], holding no KV.
+    ///
+    /// | Where | What happens |
+    /// |---|---|
+    /// | pending arrival, waiting, staging, refused | removed now (its KV freed); the failure surfaces in the next step at the current time |
+    /// | running, promoting | at its worker's next pass boundary, like a cancel; the pass in flight never commits for it |
+    /// | queued hand-off, hand-off, frozen migration | `Err`: too late |
+    ///
+    /// A queued (not frozen) migration of the request is withdrawn
+    /// (`Policy`) first.
+    pub fn evict_request(&mut self, id: &str) -> Result<CancelOutcome, String> {
+        if self.cancelling.contains_key(id) {
+            return Err(format!("request {id} is already being cancelled or evicted"));
+        }
+        if self.queued_handoffs.contains_key(id) || self.parked.contains_key(id) {
+            return Err(format!("request {id} is in a hand-off: too late to evict"));
+        }
+        if let Some(&mig) = self.mig.by_req.get(id) {
+            if matches!(self.mig.by_id[&mig].stage, Stage::Frozen { .. }) {
+                return Err(format!("request {id} is migrating: too late to evict"));
+            }
+            self.abort_migration(mig, MigrationAbortReason::Policy, false);
+            self.rearm_flows();
+        }
+        let now = self.current_time;
+        // A pending arrival.
+        let mut taken = None;
+        let mut kept = Vec::with_capacity(self.events.len());
+        for e in std::mem::take(&mut self.events).into_vec() {
+            match e.kind {
+                EventKind::Arrival(r) if taken.is_none() && r.request_id == id => taken = Some(*r),
+                kind => kept.push(super::TimedEvent { kind, ..e }),
+            }
+        }
+        self.events = kept.into();
+        if let Some(req) = taken {
+            let entry = self.topology.entry_pool();
+            self.fail(req, entry, None, FailureReason::Evicted);
+            self.push_first(EventKind::Report);
+            return Ok(CancelOutcome::Removed(CancelLocation::Arrival));
+        }
+        let found = self
+            .topology
+            .pools
+            .iter()
+            .enumerate()
+            .find_map(|(p, pool)| {
+                pool.slots.iter().enumerate().find_map(|(s, w)| {
+                    w.as_ref()
+                        .and_then(|w| w.scheduler.locate(id))
+                        .map(|held| (p, s, held))
+                })
+            });
+        let Some((pool, slot, held)) = found else {
+            return Err(format!("no request {id} in the engine"));
+        };
+        let location = match held {
+            Held::Waiting => CancelLocation::Waiting,
+            Held::Running => CancelLocation::Running,
+            Held::Promoting => CancelLocation::Promoting,
+            Held::Staging => CancelLocation::Staging,
+            Held::Refused => CancelLocation::Refused,
+        };
+        if matches!(held, Held::Running | Held::Promoting) {
+            self.cancelling.insert(id.to_string(), Some((pool, slot)));
+            self.mig.evicting.insert(id.to_string(), now);
+            for p in self.pending_passes.iter_mut().filter(|p| p.t_end > now) {
+                p.tokens.retain(|(r, _)| r != id);
+            }
+            if held == Held::Running {
+                self.maybe_wake_worker(pool, slot, now);
+            }
+            return Ok(CancelOutcome::Deferred(location));
+        }
+        let w = self.topology.pools[pool].worker_mut(slot);
+        let rank = w.id();
+        let req = w
+            .scheduler
+            .cancel_request(id, now)
+            .ok_or_else(|| format!("request {id} could not be removed"))?;
+        self.forget_removed(pool, slot, &req, true, false);
+        self.fail(req, pool, Some(rank), FailureReason::Evicted);
+        self.push_first(EventKind::Report);
+        self.check_draining();
+        Ok(CancelOutcome::Removed(location))
+    }
+
+    /// SPOTLAB: patch 8. Migrations frozen (their final flow in flight).
+    pub fn migrations_frozen(&self) -> usize {
+        self.mig.num_frozen()
+    }
+
+    /// SPOTLAB: patch 8. Destination preemptions observed while the
+    /// preempting worker held an inbound migration shell.
+    pub fn migration_dst_preemptions(&self) -> u64 {
+        self.mig.dst_preemptions
+    }
+
+    /// SPOTLAB: patch 8. The requests worker `w` holds — running (in
+    /// order), then waiting, parked on a promotion or a stage — as a policy
+    /// may see them; `None` for a worker not in the topology.
+    pub fn worker_requests(&self, w: WorkerId) -> Option<Vec<HeldRequest>> {
+        let &(pool, slot) = self.topology.slot_of.get(&w)?;
+        let sched = &self.topology.pools[pool].worker(slot).scheduler;
+        let view = |r: &Request, running: bool| HeldRequest {
+            id: r.request_id.clone(),
+            context_tokens: r.num_computed_tokens,
+            output_tokens: r.num_output_tokens,
+            max_output_tokens: r.max_output_tokens,
+            prompt_tokens: r.num_prompt_tokens,
+            running,
+            prefill: r.is_prefill(),
+            holds_kv: !r.kv_blocks.is_empty(),
+            migrating: self.mig.by_req.contains_key(&r.request_id),
+        };
+        let mut out: Vec<HeldRequest> = sched.running().iter().map(|r| view(r, true)).collect();
+        out.extend(
+            sched
+                .waiting()
+                .iter()
+                .chain(sched.pending_transfers())
+                .chain(sched.pending_storage())
+                .map(|r| view(r, false)),
+        );
+        Some(out)
+    }
+
+    /// SPOTLAB: patch 8. Free KV blocks of worker `w`.
+    pub fn worker_free_blocks(&self, w: WorkerId) -> Option<u64> {
+        let &(pool, slot) = self.topology.slot_of.get(&w)?;
+        Some(
+            self.topology.pools[pool]
+                .worker(slot)
+                .scheduler
+                .kv_cache_manager()
+                .num_free_blocks() as u64,
+        )
+    }
+
+    /// SPOTLAB: patch 8. Blocks a migration of running `req_id` would
+    /// reserve at its destination now: `blocks_for_context(n + 1)`.
+    pub fn migration_blocks(&self, req_id: &str) -> Option<u64> {
+        let (pool, slot) = self.find_running(req_id)?;
+        let s = &self.topology.pools[pool].worker(slot).scheduler;
+        let r = s.running().iter().find(|r| r.request_id == req_id)?;
+        Some(
+            s.kv_cache_manager()
+                .blocks_for_context(shell_tokens(r.num_computed_tokens)) as u64,
+        )
+    }
+
+    /// SPOTLAB: patch 8. Seconds worker `w` would take to prefill `tokens`
+    /// positions alone, in chunks of its `max_num_batched_tokens` (its step
+    /// pricer: roofline, linear fit or AISim).
+    pub fn prefill_estimate_s(&self, tokens: u32, w: WorkerId) -> Option<f64> {
+        let &(pool, slot) = self.topology.slot_of.get(&w)?;
+        let wk = self.topology.pools[pool].worker(slot);
+        let chunk = wk.scheduler.config().max_num_batched_tokens.max(1);
+        let mut r = Request::new("prefill-estimate".into(), 0, 0.0, tokens.max(1), 1);
+        let mut t = 0.0;
+        while r.num_computed_tokens < tokens {
+            let n = chunk.min(tokens - r.num_computed_tokens);
+            t += wk.compute_engine.calculate_iteration_time(&[&r], &[n]);
+            r.num_computed_tokens += n;
+        }
+        Some(t)
+    }
+
+    /// SPOTLAB: patch 8. Seconds of one decode step of worker `w` at its
+    /// current decode batch (one position each; one context-1 sequence when
+    /// it decodes nothing).
+    pub fn decode_step_estimate_s(&self, w: WorkerId) -> Option<f64> {
+        let &(pool, slot) = self.topology.slot_of.get(&w)?;
+        let wk = self.topology.pools[pool].worker(slot);
+        let batch: Vec<&Request> = wk
+            .scheduler
+            .running()
+            .iter()
+            .filter(|r| !r.is_prefill() && !r.is_finished())
+            .collect();
+        if batch.is_empty() {
+            let mut r = Request::new("decode-estimate".into(), 0, 0.0, 1, 2);
+            r.num_computed_tokens = 1;
+            r.num_output_tokens = 1;
+            return Some(wk.compute_engine.calculate_iteration_time(&[&r], &[1]));
+        }
+        let ones = vec![1; batch.len()];
+        Some(wk.compute_engine.calculate_iteration_time(&batch, &ones))
+    }
+}
+
+/// SPOTLAB: patch 8. A request held by a worker ([`Engine::worker_requests`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeldRequest {
+    pub id: String,
+    /// Positions resident.
+    pub context_tokens: u32,
+    pub output_tokens: u32,
+    pub max_output_tokens: u32,
+    pub prompt_tokens: u32,
+    /// In the running set (else queued).
+    pub running: bool,
+    /// Its next pass is (re)prefill.
+    pub prefill: bool,
+    pub holds_kv: bool,
+    /// A migration of it is in flight.
+    pub migrating: bool,
+}

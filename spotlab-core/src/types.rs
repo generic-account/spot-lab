@@ -606,6 +606,8 @@ pub enum FailKind {
     Rejected,
     Dropped,
     SessionDeadline,
+    /// The policy evicted it (`Ctx::evict`, IL patch 8) to reroute it.
+    Evicted,
 }
 
 /// Final outcome of a request, reported to a `SessionSource` via `notify`.
@@ -671,6 +673,8 @@ pub struct FailedInfo {
 pub enum Endpoint {
     Instance(InstanceId),
     External(String),
+    /// One IL worker (patch 8); mapped to its GPU.
+    Worker(WorkerRef),
 }
 
 /// What a policy may observe about a request's progress (arch §5.5, §8.1 `LogicalRequest`).
@@ -694,6 +698,101 @@ pub struct RequestProgress {
     pub attempts: u32,
     pub instance: Option<InstanceId>,
     pub buffered_failed: bool,
+    /// Time of the latest committed output token, any attempt (IL patch 11).
+    #[serde(default)]
+    pub last_commit_t: Option<Time>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// decode migration (IL patch 8; docs/design/migration.md §9)
+// ---------------------------------------------------------------------------------------------
+
+/// An IL worker: its global rank id (memory-graph id).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct WorkerRef(pub u32);
+
+impl fmt::Display for WorkerRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "w{}", self.0)
+    }
+}
+
+/// A migration, allocated by the driver: sequential per run, deterministic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct MigrationId(pub u64);
+
+/// Why a migration ended without delivering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AbortReason {
+    NoCapacity,
+    Precondition,
+    SourceKilled,
+    DestKilled,
+    Finished,
+    Preempted,
+    Cancelled,
+    Policy,
+}
+
+impl AbortReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AbortReason::NoCapacity => "no_capacity",
+            AbortReason::Precondition => "precondition",
+            AbortReason::SourceKilled => "source_killed",
+            AbortReason::DestKilled => "dest_killed",
+            AbortReason::Finished => "finished",
+            AbortReason::Preempted => "preempted",
+            AbortReason::Cancelled => "cancelled",
+            AbortReason::Policy => "policy",
+        }
+    }
+}
+
+/// What happened to a migration.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationKind {
+    /// The request froze at `t`; `bytes` = the migration's total bytes.
+    Frozen { t: Time, bytes: u64 },
+    Completed { t: Time },
+    Aborted { t: Time, reason: AbortReason },
+}
+
+/// A migration event reported to `RecoveryPolicy::on_migration`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MigrationReport {
+    pub id: MigrationId,
+    pub req: RequestId,
+    pub src: WorkerRef,
+    pub dst: WorkerRef,
+    pub kind: MigrationKind,
+}
+
+/// Where a request on a worker is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    /// Computing its prompt (or recomputing after a preemption) in the running set.
+    Prefill,
+    /// Decoding in the running set.
+    Decode,
+    /// Queued without KV (waiting, never admitted or preempted).
+    WaitingNoKv,
+}
+
+/// A request held by a worker, as a policy may observe it (no target length).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunningView {
+    pub id: RequestId,
+    /// Positions resident (the context the next pass attends).
+    pub context_tokens: u32,
+    /// Output tokens committed so far, all attempts.
+    pub committed_output: u32,
+    pub last_commit_t: Option<Time>,
+    pub phase: Phase,
+    pub max_output_tokens: u32,
 }
 
 #[cfg(test)]

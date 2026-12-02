@@ -6,7 +6,7 @@
 //! on the engine as it was before the runtime lifecycle and router hooks.
 
 use inference_lab::config::{
-    AdmissionRule, ClusterSpec, DisaggTopology, FabricConfig, FabricLink, HardwareConfig,
+    AdmissionRule, ClusterSpec, HandoffBytes, DisaggTopology, FabricConfig, FabricLink, HardwareConfig,
     LayerClass, MemoryConfig, ModelSpec, ParallelConfig, Precision, RouterConfig, SchedulerConfig,
     WeightStream,
 };
@@ -89,6 +89,9 @@ fn scheduler(kv_blocks: u64) -> SchedulerConfig {
         // (IL's rule before `AdmissionRule` existed); pin it so they keep
         // testing the runtime-lifecycle hooks, not the admission default.
         admission: AdmissionRule::FirstChunk,
+        // SPOTLAB: patch 8. The disaggregated fingerprint was recorded with
+        // the original hand-off sizing.
+        handoff_bytes: HandoffBytes::Legacy,
         enable_prefix_caching: true,
     }
 }

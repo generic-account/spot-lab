@@ -2281,6 +2281,46 @@ impl MemoryGraph {
         Ok(())
     }
 
+    /// SPOTLAB: patch 8. Start decode migration `id`'s KV copy of `bytes`
+    /// from worker `from` to worker `to` over the hand-off path, paying
+    /// `setup_s` of control latency on top of the path's own, with an
+    /// optional per-flow cap. Its completion is queued for
+    /// [`Owner::Migration`]. An id already in flight is an error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_migration(
+        &mut self,
+        id: &str,
+        from: WorkerId,
+        to: WorkerId,
+        bytes: u64,
+        setup_s: f64,
+        cap_bytes_per_s: Option<f64>,
+        now: f64,
+    ) -> Result<(), String> {
+        let path = self.handoff_path(from, to)?;
+        self.flows.try_submit_capped(
+            id.to_string(),
+            Owner::Migration,
+            path.edges,
+            bytes,
+            path.latency + setup_s.max(0.0),
+            cap_bytes_per_s,
+            now,
+        )?;
+        // Leaving a noticed worker: the worker's deadline (patch 7).
+        let deadline = self.worker_deadlines.get(&from).copied();
+        self.flows.tag(id, Some(from), deadline);
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 8. Abandon decode migration flow `id` (no-op when it
+    /// is not in flight).
+    pub fn cancel_migration(&mut self, id: &str) {
+        if self.flows.owner_of(id) == Some(Owner::Migration) {
+            self.flows.cancel(id);
+        }
+    }
+
     /// SPOTLAB: patch 7. Worker `worker` must be empty by `t` (a notice):
     /// hand-offs leaving it, in flight and future, carry deadline `t` (the
     /// earliest if set twice).
@@ -2386,9 +2426,8 @@ impl MemoryGraph {
             Owner::Handoff => (1, 0),
             Owner::Write => (2, 0),
             Owner::External => (3, 0),
-            // SPOTLAB: patch 7. Extension point (patch 8): add
-            // `Owner::Migration => (4, 0)` (engine-owned flows after the
-            // driver's) and map it to `FlowClass::Rec` in `FlowClass::of`.
+            // SPOTLAB: patch 8
+            Owner::Migration => (4, 0),
         });
         owners.dedup();
         owners

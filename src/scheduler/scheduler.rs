@@ -107,6 +107,14 @@ pub struct Scheduler {
     /// A spent batch handed back by [`Self::recycle_batch`], reused by the
     /// next pass so a steady decode loop does not allocate one per step.
     spare_batch: Vec<ScheduledSeq>,
+
+    /// SPOTLAB: patch 8. Reservation shells of decode migrations inbound
+    /// to this worker (id `mig:{req}`): they hold the KV blocks the
+    /// migrated request will land in, count toward `max_num_seqs`, the
+    /// balance set and preemption-free admission, and are invisible to
+    /// `locate`, the prefix cache and preemption. `num_computed_tokens`
+    /// is the context the shell is sized for.
+    inbound: Vec<Request>,
 }
 
 /// `(request, from, tokens) -> seconds`.
@@ -168,6 +176,7 @@ impl Scheduler {
             rejected: Vec::new(),
             gated: false,
             spare_batch: Vec::new(),
+            inbound: Vec::new(),
         }
     }
 
@@ -617,7 +626,7 @@ impl Scheduler {
         // closer prefix has already landed.
         if decision.num_preempted == 0
             && token_budget > 0
-            && self.running.len() < self.config.max_num_seqs as usize
+            && self.seqs_held() < self.config.max_num_seqs as usize
             && matches!(self.storage_prefetch, StoragePrefetchPolicy::BestEffort {})
             && !self.pending_storage.is_empty()
         {
@@ -647,7 +656,7 @@ impl Scheduler {
         // again).
         if admit && decision.num_preempted == 0 {
             while !self.waiting.is_empty() && token_budget > 0 {
-                if self.running.len() >= self.config.max_num_seqs as usize {
+                if self.seqs_held() >= self.config.max_num_seqs as usize {
                     break;
                 }
 
@@ -1131,10 +1140,12 @@ impl Scheduler {
     /// Whether admitting `request` keeps every running request able to grow
     /// to its bound (prompt + max output) without preemption. Conservative:
     /// assumes all sequences reach their peak simultaneously.
-    fn can_admit_without_preemption(&self, request: &Request) -> bool {
+    pub(crate) fn can_admit_without_preemption(&self, request: &Request) -> bool {
+        // SPOTLAB: patch 8. An inbound migration shell counts at its peak.
         let running_peak: usize = self
             .running
             .iter()
+            .chain(&self.inbound)
             .map(|r| self.kv_cache_manager.blocks_for_context(r.total_tokens()))
             .sum();
         let new_peak = self
@@ -1148,14 +1159,28 @@ impl Scheduler {
     /// balance set caps this so the recyclable remainder stays populated
     /// with recently-idle sessions' cached prefixes instead of being
     /// thrashed.
-    fn committed_working_set_blocks(&self) -> usize {
-        self.running
+    pub(crate) fn committed_working_set_blocks(&self) -> usize {
+        let running: usize = self
+            .running
             .iter()
             .map(|r| {
                 self.kv_cache_manager
                     .blocks_for_context(r.num_computed_tokens.max(r.num_prompt_tokens))
             })
-            .sum()
+            .sum();
+        // SPOTLAB: patch 8. A shell counts at the context it is sized for.
+        running
+            + self
+                .inbound
+                .iter()
+                .map(|r| self.kv_cache_manager.blocks_for_context(r.num_computed_tokens))
+                .sum::<usize>()
+    }
+
+    /// SPOTLAB: patch 8. Sequences counted against `max_num_seqs`: the
+    /// running set plus inbound migration shells.
+    pub(crate) fn seqs_held(&self) -> usize {
+        self.running.len() + self.inbound.len()
     }
 
     /// Index into `waiting` of the request the policy admits next.
@@ -1422,7 +1447,7 @@ impl Scheduler {
         self.running
             .iter()
             .any(|r| r.is_prefill() && !r.is_finished())
-            || (!self.waiting.is_empty() && self.running.len() < self.config.max_num_seqs as usize)
+            || (!self.waiting.is_empty() && self.seqs_held() < self.config.max_num_seqs as usize)
     }
 
     /// Whether this worker has a request past its prompt to decode.
@@ -1485,7 +1510,9 @@ impl Scheduler {
     /// Whether this worker holds no request at all: none running, queued,
     /// parked on a transfer or a stage, or refused and not yet handed back.
     pub(crate) fn is_drained(&self) -> bool {
-        self.running.is_empty()
+        // SPOTLAB: patch 8. Never retired mid-copy.
+        self.inbound.is_empty()
+            && self.running.is_empty()
             && self.waiting.is_empty()
             && self.pending_transfers.is_empty()
             && self.pending_storage.is_empty()
@@ -1579,6 +1606,94 @@ impl Scheduler {
         } else {
             None
         }
+    }
+
+    /// SPOTLAB: patch 8. Inbound migration shells.
+    pub fn num_inbound(&self) -> usize {
+        self.inbound.len()
+    }
+
+    /// SPOTLAB: patch 8. Reserve, for the decode migration of `req`, a
+    /// shell `mig:{req}` holding `blocks_for_context(tokens)` blocks here
+    /// (content as an anonymous tail, plus auxiliary blocks; no hashes, so
+    /// never a prefix-cache landing). `false`, nothing held, when the free
+    /// blocks cannot cover it.
+    pub fn reserve_inbound(&mut self, req: &Request, tokens: u32) -> bool {
+        let mut shell = Request::new_with_target(
+            format!("mig:{}", req.request_id),
+            req.priority,
+            req.arrival_time,
+            req.num_prompt_tokens,
+            req.max_output_tokens,
+            req.max_output_tokens,
+        );
+        if self.kv_cache_manager.allocate_blocks(&mut shell, tokens).is_none() {
+            return false;
+        }
+        shell.num_computed_tokens = tokens;
+        self.inbound.push(shell);
+        true
+    }
+
+    /// SPOTLAB: patch 8. Grow `req`'s shell to `tokens` of context.
+    /// `false` (the shell unchanged) when the free blocks cannot cover it.
+    pub fn top_up_inbound(&mut self, request_id: &str, tokens: u32) -> bool {
+        let id = format!("mig:{request_id}");
+        let Some(i) = self.inbound.iter().position(|r| r.request_id == id) else {
+            return false;
+        };
+        let shell = &mut self.inbound[i];
+        let have = shell.num_computed_tokens;
+        if tokens <= have {
+            return true;
+        }
+        if self
+            .kv_cache_manager
+            .allocate_blocks(shell, tokens - have)
+            .is_none()
+        {
+            return false;
+        }
+        shell.num_computed_tokens = tokens;
+        true
+    }
+
+    /// SPOTLAB: patch 8. Free `req`'s shell; `false` if there is none.
+    pub fn release_inbound(&mut self, request_id: &str) -> bool {
+        let id = format!("mig:{request_id}");
+        let Some(i) = self.inbound.iter().position(|r| r.request_id == id) else {
+            return false;
+        };
+        let mut shell = self.inbound.remove(i);
+        self.kv_cache_manager.free_request(&mut shell);
+        true
+    }
+
+    /// SPOTLAB: patch 8. The context `req`'s shell is sized for.
+    pub fn inbound_tokens(&self, request_id: &str) -> Option<u32> {
+        let id = format!("mig:{request_id}");
+        self.inbound
+            .iter()
+            .find(|r| r.request_id == id)
+            .map(|r| r.num_computed_tokens)
+    }
+
+    /// SPOTLAB: patch 8. Remove running request `request_id` (at a pass
+    /// boundary: the caller's to ensure), keeping the KV it holds here.
+    pub fn take_running(&mut self, request_id: &str) -> Option<Request> {
+        let i = self
+            .running
+            .iter()
+            .position(|r| r.request_id == request_id)?;
+        Some(self.running.remove(i))
+    }
+
+    /// SPOTLAB: patch 8. Append `req` to the running set as it is (a
+    /// migrated request landing here, or one whose migration was aborted
+    /// after its freeze returning to its source with its KV). Appended, so
+    /// it is the FCFS preemption victim, as on admission.
+    pub fn readmit_running(&mut self, req: Request) {
+        self.running.push(req);
     }
 
     /// SPOTLAB: patch 10. Remove `request_id` from this worker, releasing

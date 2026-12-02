@@ -597,13 +597,15 @@ Literal skeleton (exact key names):
 - **`daily.day`** = floor((t − t_warm) / 86400). The last partial day is flagged `partial`.
 - **Histograms** use log2-spaced buckets, 8 sub-buckets per octave, from 1e-4 s to 1e4 s, plus underflow and overflow counts. They are mergeable across runs.
 - **`event`** is null except in event-conditioned runs.
+- **`migrations`** (IL patch 8, docs/design/migration.md §6): `{ attempted, succeeded, aborted, aborted_by_reason: { <reason>: n }, bytes_migrated, bytes_aborted, evictions, dst_preemptions_while_shells_held, recovery_paths: { <recovery_path>: n counted requests } }`. All zero for policies that do not migrate. `transfer_cost` includes `bytes_migrated` (same-zone).
 - **`flows_by_class`** (optional, patch 7): per flow class (`handoff`, `rec`, `wl`, `offload`) over the whole run, all flows including IL hand-offs and offload transfers: `nic_seconds` (bytes over node-NIC edges ÷ edge capacity), `starved_s` (time some backlogged flow of the class got no bandwidth), `mean_slowdown` (null without completions), `completed`, `with_deadline`, `deadline_met`.
 
 ### 6.4 Optional JSONL artifacts
 
 Written as `.jsonl.zst`; controlled by `[runs].artifacts` and always on for validation and F3 runs.
 
-- **`requests`:** id, unit, thread, model, streaming, rec_arrival_s, release_s, attempts, ttft_s, tpot_s, max_gap_s, stall_count, e2e_s, status, output_tokens_delivered, input_tokens, cached_tokens_per_attempt, recovery [ {t_s, kind, instance} ], counted, slo_ok_by_L.
+- **`requests`:** id, unit, thread, model, streaming, rec_arrival_s, release_s, attempts, ttft_s, tpot_s, max_gap_s, stall_count, e2e_s, status, output_tokens_delivered, input_tokens, cached_tokens_per_attempt, recovery [ {t_s, kind, instance} ], counted, slo_ok_by_L, recovery_path, migration_queue_s, migration_pause_s.
+  - IL patch 8: `recovery_path` ∈ {`in_place`, `migrated`, `recomputed_at_notice`, `recomputed_at_kill`, `evicted_prefill`}, null when no notice touched the request. `migration_queue_s` (begin → freeze) and `migration_pause_s` (first commit on the destination − last commit on the source before the freeze) are summed over the request's migrations, null without one. Recovery kinds add `noticed`, `migrated`, `evicted`.
   - Status is one of `completed`, `timed_out`, `censored`, `unreleased`, `dropped`, or `rejected` (an assert).
   - `max_gap_s` across a kill is measured from the last committed token before the kill to the next token after resubmission.
   - `max_gap_s` and `stall_count` are null when patch 11 is absent.
@@ -797,7 +799,36 @@ pub trait StepPricer: Send + Sync + std::fmt::Debug { fn step_time_s(&self, rank
 
 **Fields owned by the implementing agent** (reviewed at merge): `InstanceTypeSpec`, `Catalog`, `TransferPricing` and `CapacityTerms` mirror §3. `RequestProgress` follows arch §8.1.
 
-`Endpoint` is spotlab-side, `pub enum Endpoint { Instance(InstanceId), External(String) }`, and is mapped to IL endpoints by patch 4. Until patch 4 merges, `flow_estimate_s` returns None.
+`Endpoint` is spotlab-side, `pub enum Endpoint { Instance(InstanceId), External(String), Worker(WorkerRef) }`, and is mapped to IL endpoints by patch 4 (`Worker` → that worker's GPU, IL patch 8). Until patch 4 merges, `flow_estimate_s` returns None.
+
+**IL patch 8 additions** (docs/design/migration.md §9; as implemented in `spotlab-core`):
+
+```rust
+pub struct WorkerRef(pub u32);                 // IL global rank id
+pub struct MigrationId(pub u64);               // driver-allocated, sequential per run
+pub enum AbortReason { NoCapacity, Precondition, SourceKilled, DestKilled, Finished, Preempted, Cancelled, Policy }
+pub enum MigrationKind { Frozen { t: Time, bytes: u64 }, Completed { t: Time }, Aborted { t: Time, reason: AbortReason } }
+pub struct MigrationReport { pub id: MigrationId, pub req: RequestId, pub src: WorkerRef, pub dst: WorkerRef, pub kind: MigrationKind }
+pub enum Phase { Prefill, Decode, WaitingNoKv }
+pub struct RunningView { pub id: RequestId, pub context_tokens: u32, pub committed_output: u32,
+                         pub last_commit_t: Option<Time>, pub phase: Phase, pub max_output_tokens: u32 }
+// FailKind gains Evicted; RequestProgress gains last_commit_t: Option<Time>.
+// Ctx gains:
+fn workers(&self, inst: InstanceId) -> Vec<WorkerRef>;
+fn worker_requests(&self, w: WorkerRef) -> Vec<RunningView>;      // sorted by id
+fn worker_free_blocks(&self, w: WorkerRef) -> Option<u64>;         // less this callback's migrate reservations
+fn migration_blocks(&self, req: &RequestId) -> Option<u64>;        // blocks a migration reserves now
+fn migration_bytes(&self, req: &RequestId) -> Option<u64>;
+fn prefill_estimate_s(&self, tokens: u32, w: WorkerRef) -> Option<f64>;
+fn decode_step_estimate_s(&self, w: WorkerRef) -> Option<f64>;
+fn migrate(&mut self, req: &RequestId, dst: WorkerRef) -> MigrationId;   // deferred
+fn cancel_migration(&mut self, id: MigrationId);                  // after the freeze: Error
+fn evict(&mut self, req: &RequestId);                             // deferred; fails Evicted
+// RecoveryPolicy gains (default no-op):
+fn on_migration(&mut self, _ctx: &mut dyn Ctx, _ev: &MigrationReport) {}
+```
+
+Engine reports are dispatched to `on_migration` after the engine step (after that step's `on_failed`); refusals (`Precondition`, `NoCapacity` at `begin_migration`, or a noticed destination) right after the issuing callback's actions, at the same t. `MigrationKind::Frozen.bytes` is the migration's total (phase 1 + delta under `two_phase`). `spotlab::policy::by_name(name, &PolicyParams, &PolicyInputs)`; `PolicyInputs.output_survival` is the empirical output-length distribution of one request-form draw at `[policy] survival_seed_base` (default `seed_base`).
 
 **Shared read-only data** (traces, catalog, timing engines) is passed as `Arc<T: Sync>`, so runs can be built on the planner thread and executed under rayon.
 

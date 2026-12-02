@@ -6,10 +6,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use inference_lab::kv_cache::Endpoint as IlEndpoint;
+use inference_lab::simulation::WorkerId;
 use serde_json::json;
 use spotlab_core::{
     Ctx, Endpoint, InstanceId, InstanceView, KeyNs, LaunchDecision, LaunchKey, LaunchOutcome,
-    LaunchRequest, Market, PoolKey, RequestId, RequestProgress, Role, Time,
+    LaunchRequest, Market, MigrationId, Phase, PoolKey, RequestId, RequestProgress, Role,
+    RunningView, Time, WorkerRef,
 };
 
 use super::buffer::Status;
@@ -42,6 +44,14 @@ pub enum Action {
     Resubmit(Vec<usize>, Time),
     Drop(Vec<usize>),
     Timer(Time, u64),
+    /// IL patch 8: `begin_migration` of `req` to `dst` as `id`.
+    Migrate {
+        id: MigrationId,
+        req: RequestId,
+        dst: WorkerRef,
+    },
+    CancelMigration(MigrationId),
+    Evict(RequestId),
 }
 
 /// The context handed to a policy callback.
@@ -54,6 +64,8 @@ pub struct DriverCtx<'a> {
     /// Per-worker `(queued, running, kv_used_frac)` at callback entry.
     load: BTreeMap<u32, (u32, u32, f64)>,
     subject: Option<InstanceId>,
+    /// KV blocks `migrate` calls of this callback reserve, per destination worker.
+    ledger: BTreeMap<u32, u64>,
 }
 
 impl<'a> DriverCtx<'a> {
@@ -72,6 +84,7 @@ impl<'a> DriverCtx<'a> {
             claimed: BTreeSet::new(),
             load,
             subject,
+            ledger: BTreeMap::new(),
         }
     }
 
@@ -172,6 +185,7 @@ impl Ctx for DriverCtx<'_> {
                 None
             },
             buffered_failed: q.status == Status::HeldFailed,
+            last_commit_t: q.last_commit_t,
         })
     }
 
@@ -186,6 +200,11 @@ impl Ctx for DriverCtx<'_> {
                     i.workers.first().map(|w| IlEndpoint::Gpu(w.0 as usize))
                 }
                 Endpoint::External(name) => Some(IlEndpoint::External(name.clone())),
+                Endpoint::Worker(w) => self
+                    .d
+                    .engine
+                    .worker_state(WorkerId(w.0))
+                    .map(|_| IlEndpoint::Gpu(w.0 as usize)),
             }
         };
         let (s, d) = (map(src)?, map(dst)?);
@@ -312,5 +331,89 @@ impl Ctx for DriverCtx<'_> {
             return;
         }
         self.actions.push(Action::Timer(t, tag));
+    }
+
+    fn workers(&self, inst: InstanceId) -> Vec<WorkerRef> {
+        let Some(i) = self.d.insts.get(&inst).filter(|i| i.alive()) else {
+            return Vec::new();
+        };
+        let mut out: Vec<WorkerRef> = i
+            .workers
+            .iter()
+            .filter(|w| self.d.engine.worker_state(**w).is_some())
+            .map(|w| WorkerRef(w.0))
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn worker_requests(&self, w: WorkerRef) -> Vec<RunningView> {
+        let Some(held) = self.d.engine.worker_requests(WorkerId(w.0)) else {
+            return Vec::new();
+        };
+        let mut out: Vec<RunningView> = held
+            .into_iter()
+            .map(|h| {
+                let q = self.d.buf.get(&RequestId(h.id.clone()));
+                let phase = if h.running && !h.prefill {
+                    Phase::Decode
+                } else if h.running || h.holds_kv {
+                    Phase::Prefill
+                } else {
+                    Phase::WaitingNoKv
+                };
+                RunningView {
+                    id: RequestId(h.id),
+                    context_tokens: h.context_tokens,
+                    committed_output: q.map_or(0, |q| q.committed),
+                    last_commit_t: q.and_then(|q| q.last_commit_t),
+                    phase,
+                    max_output_tokens: h.max_output_tokens,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    fn worker_free_blocks(&self, w: WorkerRef) -> Option<u64> {
+        let free = self.d.engine.worker_free_blocks(WorkerId(w.0))?;
+        Some(free.saturating_sub(self.ledger.get(&w.0).copied().unwrap_or(0)))
+    }
+
+    fn migration_blocks(&self, req: &RequestId) -> Option<u64> {
+        self.d.engine.migration_blocks(&req.0)
+    }
+
+    fn migration_bytes(&self, req: &RequestId) -> Option<u64> {
+        self.d.engine.migration_bytes(&req.0)
+    }
+
+    fn prefill_estimate_s(&self, tokens: u32, w: WorkerRef) -> Option<f64> {
+        self.d.engine.prefill_estimate_s(tokens, WorkerId(w.0))
+    }
+
+    fn decode_step_estimate_s(&self, w: WorkerRef) -> Option<f64> {
+        self.d.engine.decode_step_estimate_s(WorkerId(w.0))
+    }
+
+    fn migrate(&mut self, req: &RequestId, dst: WorkerRef) -> MigrationId {
+        let id = self.d.alloc_mig_id();
+        let need = self.d.engine.migration_blocks(&req.0).unwrap_or(0);
+        *self.ledger.entry(dst.0).or_default() += need;
+        self.actions.push(Action::Migrate {
+            id,
+            req: req.clone(),
+            dst,
+        });
+        id
+    }
+
+    fn cancel_migration(&mut self, id: MigrationId) {
+        self.actions.push(Action::CancelMigration(id));
+    }
+
+    fn evict(&mut self, req: &RequestId) {
+        self.actions.push(Action::Evict(req.clone()));
     }
 }
