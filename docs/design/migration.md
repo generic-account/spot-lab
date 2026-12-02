@@ -150,7 +150,7 @@ F4 conclusions that hinge on max-gap must hold under `two_phase`.
 
 ### 4.2 `migrate_all`
 
-At notice, `migrate` every running decode request, per source, in value-density order (§4.4 with λ = ∞). Prune with the §4.3 schedule. Pruned requests take the §4.4 drain/replay rule.
+At notice, `migrate` every running decode request of the instance, in value-density order (§4.4 with λ = ∞) (each source replica's queue keeps that order). Prune with the §4.3 schedule, one serial schedule over all the instance's sources: they share its NIC (review M5). Pruned requests take the §4.4 drain/replay rule.
 
 ### 4.3 `jit_hybrid` (deadline-scheduled)
 

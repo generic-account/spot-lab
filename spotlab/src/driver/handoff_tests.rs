@@ -363,8 +363,14 @@ fn noticed_prefill_handoffs_race_the_kill() {
 /// on-demand) of `ty`, `n` long requests released at once (round robin: half on the spot
 /// instance), the spot pool noticed at t = 2 s with a 20 s lead.
 fn agg_config(dir: &Path, ty: &str, protocol: &str, n: u64) -> RunConfig {
+    agg_config_with(dir, ty, protocol, n, 8, 20.0)
+}
+
+/// [`agg_config`] with `tp` (8 / tp replicas per instance) and the notice lead.
+fn agg_config_with(dir: &Path, ty: &str, protocol: &str, n: u64, tp: u32, lead: f64) -> RunConfig {
     let prov = provider(dir, 10.0);
     let w = workload_out(dir, n, 4000, 4000, 0.01);
+    let replicas = 2 * 8 / tp;
     let text = format!(
         r#"
 schema = "run.v2"
@@ -395,8 +401,8 @@ ttft = {{ a_s = 100.0 }}
 policy = "migrate_all"
 [candidate.aggregated]
 instance_type = "{ty}"
-tp = 8
-replicas = 2
+tp = {tp}
+replicas = {replicas}
 spot_fraction = 0.5
 [lifecycle]
 boot_s = 5
@@ -409,7 +415,7 @@ artifacts = {{ requests = "full", flows = "full" }}
 [environment]
 victim = "fraction"
 availability = "always"
-notice = {{ lead_s = 20 }}
+notice = {{ lead_s = {lead:?} }}
 process = {{ name = "scripted", events = [ {{ event_id = 1, t_s = 2.0, pool = "{ty}|z1|spot", severity = {{ kind = "fraction", value = 1.0 }} }} ] }}
 "#,
         prov = prov.display(),
@@ -608,4 +614,36 @@ fn g6e_aggregated_migration_resolves_ip_with_the_single_flow_cap() {
     cfg.candidate.policy = "drain".into();
     let (_, info) = build_driver(&cfg, &dir, &RolePricers::new()).unwrap();
     assert!(info.handoff.get("migration").is_none() && info.handoff["flow_cap_bytes_per_s"].is_null());
+}
+
+
+/// Review M5: two sources (TP-4 replicas) on one noticed instance share its NIC. `migrate_all`
+/// prunes against one serial schedule of their bytes on that NIC, so every migration it issues
+/// lands before the kill (none is cut), and the rest take the drain / replay fallback.
+#[test]
+fn migrate_all_prunes_two_sources_against_the_shared_nic() {
+    let dir = tmp("m5");
+    let cfg = agg_config_with(&dir, "t.pd", "rdma", 16, 4, 3.0);
+    let (mut d, _) = build_driver(&cfg, &dir, &RolePricers::new()).unwrap();
+    let noticed: Vec<u32> = d
+        .instances()
+        .find(|i| i.phys.market == spotlab_core::Market::Spot)
+        .unwrap()
+        .il_workers
+        .clone();
+    assert_eq!(noticed.len(), 2, "two sources on the noticed instance");
+    d.p.trace = true;
+    let d = d.run().unwrap().driver;
+    all_completed_once(&d);
+    let m = d.mig_stats();
+    assert!(m.succeeded >= 1, "{m:?}");
+    assert_eq!(m.attempted, m.succeeded, "every issued migration lands before the kill: {m:?}");
+    assert!(m.aborted.is_empty(), "{m:?}");
+    // Some requests on the noticed instance were not migrated (pruned to fit the NIC).
+    let on_noticed = d
+        .requests()
+        .iter()
+        .filter(|r| r.recovery.iter().any(|x| x.kind == "noticed"))
+        .count() as u64;
+    assert!(m.succeeded < on_noticed, "{} of {on_noticed} migrated", m.succeeded);
 }

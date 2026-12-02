@@ -1,9 +1,10 @@
 //! Decode-migration policies (docs/design/migration.md §4) and their shared pieces.
 //!
 //! * [`MigrateAll`] (§4.2): at a notice, migrate every running decode request of the noticed
-//!   instance, per source worker in value-density order (λ = ∞: recompute GPU-seconds avoided per
-//!   byte), pruned with the §4.3 deadline schedule; pruned requests, and those no destination can
-//!   hold, take the §4.4 drain / replay rule with `p_finish`.
+//!   instance in value-density order (λ = ∞: recompute GPU-seconds avoided per byte), pruned with
+//!   the §4.3 deadline schedule (one serial schedule over all its source workers: they share the
+//!   instance NIC); pruned requests, and those no destination can hold, take the §4.4 drain /
+//!   replay rule with `p_finish`.
 //!
 //! The pieces a later `jit_hybrid` / `admission_hybrid` / `oracle_admission` reuse are public:
 //! [`OutputSurvival`] (the fitted output-length survival of [`PolicyInputs`]),
@@ -101,6 +102,8 @@ impl Default for MigrateParams {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Candidate {
     pub id: RequestId,
+    /// The worker it runs on.
+    pub src: WorkerRef,
     pub context_tokens: u32,
     pub bytes: u64,
     pub need_blocks: u64,
@@ -130,6 +133,7 @@ pub fn candidates(ctx: &dyn Ctx, src: WorkerRef) -> Vec<Candidate> {
                 .unwrap_or(f64::from(r.context_tokens));
             Some(Candidate {
                 id: r.id,
+                src,
                 context_tokens: r.context_tokens,
                 bytes,
                 need_blocks,
@@ -158,9 +162,23 @@ pub fn deadline_schedule(
     itl: f64,
     est: &dyn Fn(u64) -> f64,
 ) -> Vec<Time> {
+    deadline_schedule_by(cands, now, deadline, safety_s, &|_| itl, &|_, b| est(b))
+}
+
+/// [`deadline_schedule`] with a per-candidate `itl` and estimate: one serial schedule of
+/// candidates from several sources whose copies share a bottleneck (their instance's NIC).
+pub fn deadline_schedule_by(
+    cands: &[Candidate],
+    now: Time,
+    deadline: Time,
+    safety_s: f64,
+    itl_of: &dyn Fn(&Candidate) -> f64,
+    est: &dyn Fn(&Candidate, u64) -> f64,
+) -> Vec<Time> {
     let mut starts = vec![0.0; cands.len()];
     let mut end = deadline - safety_s;
     for (k, c) in cands.iter().enumerate().rev() {
+        let itl = itl_of(c);
         let grown = |start: Time| -> u64 {
             let dn = if itl > 0.0 {
                 ((start - now).max(0.0) / itl).ceil()
@@ -170,8 +188,8 @@ pub fn deadline_schedule(
             let n = f64::from(c.context_tokens.max(1));
             (c.bytes as f64 * (n + dn) / n) as u64
         };
-        let first = end - est(grown(end));
-        let start = end - est(grown(first));
+        let first = end - est(c, grown(end));
+        let start = end - est(c, grown(first));
         starts[k] = start;
         end = start;
     }
@@ -181,16 +199,28 @@ pub fn deadline_schedule(
 /// Prune `cands` (descending density) from the low-density end until the schedule's first start
 /// is not in the past. Returns (kept, pruned).
 pub fn prune_to_deadline(
-    mut cands: Vec<Candidate>,
+    cands: Vec<Candidate>,
     now: Time,
     deadline: Time,
     safety_s: f64,
     itl: f64,
     est: &dyn Fn(u64) -> f64,
 ) -> (Vec<Candidate>, Vec<Candidate>) {
+    prune_to_deadline_by(cands, now, deadline, safety_s, &|_| itl, &|_, b| est(b))
+}
+
+/// [`prune_to_deadline`] over [`deadline_schedule_by`].
+pub fn prune_to_deadline_by(
+    mut cands: Vec<Candidate>,
+    now: Time,
+    deadline: Time,
+    safety_s: f64,
+    itl_of: &dyn Fn(&Candidate) -> f64,
+    est: &dyn Fn(&Candidate, u64) -> f64,
+) -> (Vec<Candidate>, Vec<Candidate>) {
     let mut pruned = Vec::new();
     while !cands.is_empty() {
-        let starts = deadline_schedule(&cands, now, deadline, safety_s, itl, est);
+        let starts = deadline_schedule_by(&cands, now, deadline, safety_s, itl_of, est);
         if starts[0] >= now {
             break;
         }
@@ -356,13 +386,14 @@ impl RecoveryPolicy for MigrateAll {
         let role = v.slot.key_ns.role();
         let now = ctx.now();
         let mut queued: BTreeMap<WorkerRef, u64> = BTreeMap::new();
+        let mut itl: BTreeMap<WorkerRef, f64> = BTreeMap::new();
+        let mut probe: BTreeMap<WorkerRef, Option<WorkerRef>> = BTreeMap::new();
+        let mut max_out: BTreeMap<RequestId, u32> = BTreeMap::new();
+        let mut cands: Vec<Candidate> = Vec::new();
         for src in ctx.workers(inst) {
-            let itl = token_interval_s(&*ctx, src);
+            itl.insert(src, token_interval_s(&*ctx, src));
             let held = ctx.worker_requests(src);
-            let max_out: BTreeMap<RequestId, u32> = held
-                .iter()
-                .map(|r| (r.id.clone(), r.max_output_tokens))
-                .collect();
+            max_out.extend(held.iter().map(|r| (r.id.clone(), r.max_output_tokens)));
             // Prefill-phase requests finish if they can before the deadline, else go now;
             // KV-less queued requests go now.
             for r in &held {
@@ -385,34 +416,46 @@ impl RecoveryPolicy for MigrateAll {
                     }
                 }
             }
-            let cands = candidates(ctx, src);
-            let probe = pick_destination(ctx, src, role, 0, 0, &queued);
-            let est = |b: u64| self.estimate(&*ctx, src, probe, b);
-            let (kept, pruned) =
-                prune_to_deadline(cands, now, deadline, self.p.safety_s, itl, &est);
-            let mut leftover = pruned;
-            for c in kept {
-                match pick_destination(ctx, src, role, c.bytes, c.need_blocks, &queued) {
-                    Some(d) => {
-                        *queued.entry(d).or_default() += c.bytes;
-                        ctx.migrate(&c.id, d);
-                        self.placed.insert(
-                            c.id.clone(),
-                            Placed {
-                                src,
-                                src_inst: inst,
-                                deadline,
-                                max_output: max_out.get(&c.id).copied().unwrap_or(u32::MAX),
-                            },
-                        );
-                    }
-                    None => leftover.push(c),
+            cands.extend(candidates(ctx, src));
+            probe.insert(src, pick_destination(ctx, src, role, 0, 0, &queued));
+        }
+        // Review M5: the sources share the instance's NIC, so their copies form one serial
+        // schedule on it: prune all of them together, in global value-density order (each
+        // source's queue keeps its own density order).
+        cands.sort_by(|a, b| {
+            b.density()
+                .total_cmp(&a.density())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let itl_of = |c: &Candidate| itl.get(&c.src).copied().unwrap_or(ITL_FALLBACK_S);
+        let est = |c: &Candidate, b: u64| {
+            self.estimate(&*ctx, c.src, probe.get(&c.src).copied().flatten(), b)
+        };
+        let (kept, pruned) =
+            prune_to_deadline_by(cands, now, deadline, self.p.safety_s, &itl_of, &est);
+        let mut leftover = pruned;
+        for c in kept {
+            match pick_destination(ctx, c.src, role, c.bytes, c.need_blocks, &queued) {
+                Some(d) => {
+                    *queued.entry(d).or_default() += c.bytes;
+                    ctx.migrate(&c.id, d);
+                    self.placed.insert(
+                        c.id.clone(),
+                        Placed {
+                            src: c.src,
+                            src_inst: inst,
+                            deadline,
+                            max_output: max_out.get(&c.id).copied().unwrap_or(u32::MAX),
+                        },
+                    );
                 }
+                None => leftover.push(c),
             }
-            for c in leftover {
-                let m = max_out.get(&c.id).copied().unwrap_or(u32::MAX);
-                self.fallback(ctx, &c.id, m, itl, deadline);
-            }
+        }
+        for c in leftover {
+            let m = max_out.get(&c.id).copied().unwrap_or(u32::MAX);
+            let i = itl.get(&c.src).copied().unwrap_or(ITL_FALLBACK_S);
+            self.fallback(ctx, &c.id, m, i, deadline);
         }
     }
 
@@ -479,6 +522,7 @@ mod tests {
     fn cand(id: &str, n: u32, bytes: u64, value: f64) -> Candidate {
         Candidate {
             id: RequestId(id.into()),
+            src: WorkerRef(0),
             context_tokens: n,
             bytes,
             need_blocks: 1,
