@@ -96,7 +96,7 @@ promotion_latency_s = 30.0
 standby_weights_resident = true
 
 [network]
-weight_source_gbps = 80.0
+weight_source = {{ per_client_gbps = "catalog", aggregate_gbps = 80.0 }}
 deser_gbps = 40.0
 parallel_streams = 16
 transport_efficiency = 1.0
