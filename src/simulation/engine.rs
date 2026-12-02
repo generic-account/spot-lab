@@ -14,8 +14,8 @@ use crate::config::{
     SpeculativeConfig,
 };
 use crate::kv_cache::{
-    EdgeId, Endpoint, KVCacheManager, KvEvent, MemoryGraph, Owner, PrefixCacheStats,
-    SharedMemoryGraph, SharedRadix,
+    ClassStats, EdgeId, Endpoint, FlowClass, FlowStat, KVCacheManager, KvEvent, MemoryGraph, Owner,
+    PrefixCacheStats, SharedMemoryGraph, SharedRadix, SharingPolicy,
 };
 use crate::request::{Request, SessionStep};
 pub use crate::router::WorkerId;
@@ -1680,6 +1680,76 @@ impl Engine {
         }
         self.rearm_flows();
         Ok(())
+    }
+
+    /// SPOTLAB: patch 7. Set the flow-sharing policy (`[network] sharing`)
+    /// now; flows in flight are reallocated, their bytes up to now moved at
+    /// the old rates.
+    pub fn set_flow_sharing(&mut self, sharing: SharingPolicy) -> Result<(), String> {
+        let now = self.current_time;
+        {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(now);
+            g.set_sharing(sharing)?;
+        }
+        self.rearm_flows();
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 7. Per-flow cap of P/D hand-offs that cross a NIC
+    /// (`[network] handoff_flow_cap = "protocol"`); `None` = uncapped (the
+    /// default). Applies to hand-offs submitted from now on.
+    pub fn set_handoff_flow_cap(&mut self, cap: Option<f64>) -> Result<(), String> {
+        self.topology
+            .memory
+            .lock()
+            .unwrap()
+            .set_handoff_flow_cap(cap)
+    }
+
+    /// SPOTLAB: patch 7. Worker `worker` (global id) is noticed and must be
+    /// empty by `t`: KV hand-offs leaving it, in flight and future, carry
+    /// `deadline_t = t` (used by `edf_within_class`, and their
+    /// deadline_met / slack accounting).
+    pub fn set_worker_deadline(&mut self, worker: usize, t: f64) {
+        let now = self.current_time;
+        {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(now);
+            g.set_worker_deadline(worker, t);
+        }
+        self.rearm_flows();
+    }
+
+    /// SPOTLAB: patch 7. Give the in-flight flow `id` the deadline `t`
+    /// (the earlier one if already tagged).
+    pub fn set_flow_deadline(&mut self, id: &str, t: f64) -> Result<(), String> {
+        let now = self.current_time;
+        {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(now);
+            g.set_flow_deadline(id, t)?;
+        }
+        self.rearm_flows();
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 7. The completion record (class, deadline, slowdown,
+    /// slack) of the completed driver flow `id`, drained.
+    pub fn take_flow_stat(&mut self, id: &str) -> Option<FlowStat> {
+        self.topology
+            .memory
+            .lock()
+            .unwrap()
+            .flows_mut()
+            .take_flow_stat(id)
+    }
+
+    /// SPOTLAB: patch 7. Per-class flow accounting (NIC-seconds,
+    /// starvation, slowdown) up to the graph's last advance (the last step
+    /// or flow call).
+    pub fn flow_class_stats(&self) -> [(FlowClass, ClassStats); FlowClass::COUNT] {
+        self.topology.memory.lock().unwrap().flows().class_stats()
     }
 
     /// SPOTLAB: patch 6. The topology's shared memory graph (for placement

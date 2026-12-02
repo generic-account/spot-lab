@@ -70,6 +70,9 @@ pub struct BuildInfo {
     pub policy: String,
     /// Resolved environment (process parameters, declared hazards, victim, availability).
     pub environment: Value,
+    /// SPOTLAB: patch 7. Flow sharing: mode, class weights / priorities, per-flow cap of
+    /// hand-off and rec flows (manifest `components.flow_sharing`).
+    pub flow_sharing: Value,
 }
 
 /// Rep seed (schemas §0.5): `key_hash(seed_base, ["rep", U(i)])`.
@@ -395,6 +398,12 @@ pub fn build_driver(
     let (wsrc, wsrc_warning) = cfg.network.weight_source()?;
     warnings.extend(wsrc_warning);
     let aggregate = gbps_to_bytes(wsrc.aggregate_gbps.gbps()) * eff;
+    // SPOTLAB: patch 7. Flow sharing, and the protocol's per-flow cap of hand-off / rec flows
+    // (the smallest over the roles' instance types).
+    let sharing = cfg.network.sharing_policy()?;
+    let protocol_cap = cfg.network.protocol_flow_cap()?;
+    let mut flow_cap: Option<f64> = None;
+    let mut flow_cap_from: Vec<Value> = Vec::new();
     for (k, p) in plans.iter().enumerate() {
         let (role, rc, ty) = (p.role, &p.cfg, &p.ty);
         let re = cfg.engine.for_role(role)?;
@@ -425,6 +434,22 @@ pub fn build_driver(
         };
         // The instance NIC (arch §8.6) in IL's memory graph: one per node = instance.
         let (nic, nic_burst) = nic_of(ty, cfg, eff)?;
+        if protocol_cap {
+            let (proto, gbps) = handoff_single_flow(ty, nic.handoff_protocol.as_deref());
+            match gbps {
+                Some(g) => {
+                    let cap = gbps_to_bytes(g) * eff;
+                    flow_cap = Some(flow_cap.map_or(cap, |c: f64| c.min(cap)));
+                }
+                None => warnings.push(format!(
+                    "network.handoff_flow_cap = \"protocol\": {} has no single_flow_gbps.{proto}; \
+                     its hand-offs stay uncapped",
+                    ty.name
+                )),
+            }
+            flow_cap_from.push(json!({ "role": role.to_string(), "instance_type": ty.name,
+                                       "protocol": proto, "single_flow_gbps": gbps }));
+        }
         cluster
             .hardware
             .memory
@@ -533,8 +558,23 @@ pub fn build_driver(
             json!({ "entry": format!("{entry_router:?}"), "decode": format!("{decode_router:?}") }),
         )
     };
-    let engine = Engine::new(topology);
+    let mut engine = Engine::new(topology);
     add_weight_source(&engine, aggregate)?;
+    // SPOTLAB: patch 7.
+    engine.set_flow_sharing(sharing.clone())?;
+    engine.set_handoff_flow_cap(flow_cap)?;
+    let flow_sharing = json!({
+        "sharing": sharing.mode.name(),
+        "class_weights": inference_lab::kv_cache::FlowClass::ALL
+            .iter().map(|c| (c.name().to_string(), json!(sharing.weights[c.idx()])))
+            .collect::<serde_json::Map<_, _>>(),
+        "class_priority": inference_lab::kv_cache::FlowClass::ALL
+            .iter().map(|c| (c.name().to_string(), json!(sharing.priority[c.idx()])))
+            .collect::<serde_json::Map<_, _>>(),
+        "handoff_flow_cap": cfg.network.handoff_flow_cap,
+        "flow_cap_bytes_per_s": flow_cap,
+        "flow_cap_from": flow_cap_from,
+    });
     // ---- workload
     let window = Window::new(cfg.windows.t_warm_s, cfg.windows.t_end_s);
     let (workload, workload_info) = if cfg.workload.form == "session" {
@@ -588,6 +628,7 @@ pub fn build_driver(
         b_kv,
         trace: false,
         ec_ages,
+        rec_flow_cap: flow_cap,
     };
     let info = BuildInfo {
         rep_seed: seed,
@@ -598,6 +639,7 @@ pub fn build_driver(
         engines,
         policy: cfg.candidate.policy.clone(),
         environment: env_info,
+        flow_sharing,
         warnings,
     };
     let driver = Driver::new(DriverInit {
@@ -744,6 +786,27 @@ pub fn refstats(
         "age_at_kill_s": st.age_at_kill_s,
         "realized_h_per_instance_day": st.realized_h.iter().map(|(p, h)| (p.to_string(), json!(h))).collect::<serde_json::Map<_, _>>(),
     }))
+}
+
+/// SPOTLAB: patch 7. The hand-off protocol of `ty` (the NIC's `handoff_protocol` if set, else
+/// `rdma` when the catalog gives its single-flow limit, else `ip`) and its catalog
+/// `single_flow_gbps` (`None` = unknown).
+fn handoff_single_flow(
+    ty: &spotlab_core::InstanceTypeSpec,
+    nic_protocol: Option<&str>,
+) -> (String, Option<f64>) {
+    let sf = &ty.single_flow_gbps;
+    let proto = nic_protocol
+        .map(str::to_string)
+        .unwrap_or_else(|| if sf.rdma.is_some() { "rdma" } else { "ip" }.to_string());
+    let gbps = match proto.as_str() {
+        "rdma" => sf.rdma,
+        "ip" => sf.ip,
+        "ip_placement_group" => sf.ip_placement_group,
+        "ip_ena_express" => sf.ip_ena_express,
+        _ => None,
+    };
+    (proto, gbps)
 }
 
 /// The NIC of `ty` as IL's node-shared `[memory.nic]` (arch §8.6), in bytes/s scaled by the
@@ -1251,6 +1314,7 @@ pub fn manifest(
         "replace_at": cfg.candidate.replace_at,
         "weight_load": info.weight_load,
         "engine": info.engines,
+        "flow_sharing": info.flow_sharing,
     });
     let mut m = json!({
         "schema": "run.v2", "run_id": run_id, "experiment": cfg.experiment,

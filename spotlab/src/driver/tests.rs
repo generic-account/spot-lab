@@ -382,6 +382,7 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
         b_kv: 16,
         trace: true,
         ec_ages: None,
+        rec_flow_cap: None,
     };
     Driver::new(DriverInit {
         params,

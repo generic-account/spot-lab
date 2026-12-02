@@ -33,7 +33,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use super::flows::{EdgeId, Flows, Owner};
+use super::flows::{EdgeId, FlowClass, Flows, Owner, SharingPolicy};
 use super::radix::{
     HbmEvicted, KvBytesFn, NodeId, Radix, RadixTier, SharedRadix, Span, TierEvicted, TierSource,
     TierSourceRange,
@@ -297,6 +297,12 @@ pub struct MemoryGraph {
     /// SPOTLAB: patch 4. Node-shared NICs, by node; external endpoints.
     nics: BTreeMap<usize, NodeNic>,
     externals: BTreeMap<String, External>,
+    /// SPOTLAB: patch 7. Per-flow cap of hand-offs (`[network]
+    /// handoff_flow_cap`; `None` = uncapped, the default).
+    handoff_flow_cap: Option<f64>,
+    /// SPOTLAB: patch 7. Deadlines of noticed workers: hand-offs leaving
+    /// them are tagged with it.
+    worker_deadlines: HashMap<WorkerId, f64>,
 }
 
 /// A graph shared by the topology's workers.
@@ -348,6 +354,8 @@ impl MemoryGraph {
             partial_landings: 0,
             nics: BTreeMap::new(),
             externals: BTreeMap::new(),
+            handoff_flow_cap: None,
+            worker_deadlines: HashMap::new(),
         }
     }
 
@@ -1945,6 +1953,13 @@ impl MemoryGraph {
         };
         let tx = side("tx");
         let rx = side("rx");
+        // SPOTLAB: patch 7. NIC edges: per-class split under `weighted`.
+        for s in [&tx, &rx] {
+            self.flows.mark_nic(s.total);
+            for &e in s.protocols.values() {
+                self.flows.mark_nic(e);
+            }
+        }
         self.nics.insert(
             node,
             NodeNic {
@@ -2186,10 +2201,31 @@ impl MemoryGraph {
         bytes: u64,
         cap_bytes_per_s: Option<f64>,
     ) -> Result<f64, String> {
+        self.estimate_flow_as(src, dst, bytes, cap_bytes_per_s, FlowClass::Rec, None)
+    }
+
+    /// SPOTLAB: patch 7. Seconds a new flow of `class` (and `deadline`) of
+    /// `bytes` from `src` to `dst` would take at the rate the active sharing
+    /// mode gives it now, with the in-flight flows held fixed
+    /// ([`Flows::estimate_new_alloc`]); honors `cap_bytes_per_s`.
+    pub fn estimate_flow_as(
+        &self,
+        src: &Endpoint,
+        dst: &Endpoint,
+        bytes: u64,
+        cap_bytes_per_s: Option<f64>,
+        class: FlowClass,
+        deadline: Option<f64>,
+    ) -> Result<f64, String> {
         let path = self.path(src, dst)?;
-        Ok(self
-            .flows
-            .estimate_new_capped(&path.edges, bytes as f64, path.latency, cap_bytes_per_s))
+        Ok(self.flows.estimate_new_alloc(
+            &path.edges,
+            bytes as f64,
+            path.latency,
+            cap_bytes_per_s,
+            class,
+            deadline,
+        ))
     }
 
     /// Number of edges of `path` (walked from `start`) traversed before
@@ -2216,15 +2252,67 @@ impl MemoryGraph {
         now: f64,
     ) -> Result<(), String> {
         let path = self.handoff_path(from, to)?;
-        self.flows.submit(
+        // SPOTLAB: patch 7. The protocol's per-flow cap binds hand-offs
+        // that cross a NIC (opt-in: `[network] handoff_flow_cap`).
+        let cap = self
+            .handoff_flow_cap
+            .filter(|_| path.edges.iter().any(|&e| self.flows.edges()[e].nic));
+        self.flows.submit_capped(
             request.to_string(),
             Owner::Handoff,
             path.edges,
             bytes,
             path.latency,
+            cap,
             now,
         );
+        let deadline = self.worker_deadlines.get(&from).copied();
+        self.flows.tag(request, Some(from), deadline);
         Ok(())
+    }
+
+    /// SPOTLAB: patch 7. Hand-offs crossing a NIC get this per-flow cap
+    /// (bytes/s; `None` = uncapped, the default).
+    pub fn set_handoff_flow_cap(&mut self, cap: Option<f64>) -> Result<(), String> {
+        if cap.is_some_and(|c| !(c > 0.0)) {
+            return Err("hand-off flow cap must be > 0".into());
+        }
+        self.handoff_flow_cap = cap;
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 7. Per-flow cap of hand-offs crossing a NIC.
+    pub fn handoff_flow_cap(&self) -> Option<f64> {
+        self.handoff_flow_cap
+    }
+
+    /// SPOTLAB: patch 7. Worker `worker` must be empty by `t` (a notice):
+    /// hand-offs leaving it, in flight and future, carry deadline `t` (the
+    /// earliest if set twice).
+    pub fn set_worker_deadline(&mut self, worker: WorkerId, t: f64) {
+        let d = self.worker_deadlines.entry(worker).or_insert(t);
+        *d = d.min(t);
+        let d = *d;
+        self.flows.set_deadline_by_origin(worker, d);
+    }
+
+    /// SPOTLAB: patch 7. Set the flow-sharing policy.
+    pub fn set_sharing(&mut self, sharing: SharingPolicy) -> Result<(), String> {
+        self.flows.set_sharing(sharing)
+    }
+
+    /// SPOTLAB: patch 7. Tag the in-flight flow `id` with a deadline.
+    pub fn set_flow_deadline(&mut self, id: &str, t: f64) -> Result<(), String> {
+        if !self.flows.contains(id) {
+            return Err(format!("no flow {id} in flight"));
+        }
+        self.flows.tag(id, None, Some(t));
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 7. Mutable access to the flows (completion records).
+    pub fn flows_mut(&mut self) -> &mut Flows {
+        &mut self.flows
     }
 
     /// Advance every transfer to `now`; completions are queued per owner.
@@ -2285,6 +2373,9 @@ impl MemoryGraph {
             Owner::Handoff => (1, 0),
             Owner::Write => (2, 0),
             Owner::External => (3, 0),
+            // SPOTLAB: patch 7. Extension point (patch 8): add
+            // `Owner::Migration => (4, 0)` (engine-owned flows after the
+            // driver's) and map it to `FlowClass::Rec` in `FlowClass::of`.
         });
         owners.dedup();
         owners

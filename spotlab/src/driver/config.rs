@@ -69,6 +69,10 @@
 //! loader = "streaming"             # | "download_then_deser"
 //! burst_s = "catalog"              # or seconds: burstable NICs run at burst_gbps this long
 //! transport_efficiency = 1.0       # scales every network capacity
+//! sharing = "max_min"              # | "weighted" | "strict_priority" | "edf_within_class"
+//! class_weights = { handoff = 1, rec = 1, wl = 1, offload = 1 }      # the defaults (weighted)
+//! class_priority = { handoff = 0, rec = 1, wl = 2, offload = 3 }     # the defaults (lower first)
+//! handoff_flow_cap = "none"        # | "protocol": hand-off + rec flows capped per flow
 //!
 //! [environment]
 //! process = { name = "none" }       # failure-free; other processes below
@@ -129,6 +133,32 @@
 //! (total, IP / RDMA sub-caps, burst; arch §8.6). The manifest's `components.engine` lists each
 //! role's resolved engine (hardware spec, IL hardware name, GPUs per node, HBM bytes, KV
 //! blocks, AISim spec, block size).
+//!
+//! ## `[network].sharing` (patch 7, design migration.md §5)
+//!
+//! Every flow has a class: P/D hand-offs `handoff`, recovery traffic (`rec:` driver flows,
+//! migrations) `rec`, weight loads (`wl:` and other driver flows) `wl`, tier promotions and
+//! writes `offload`.
+//!
+//! * `max_min` (default): per-flow max-min fairness, bit-identical to the pre-patch-7 allocator.
+//! * `weighted`: ETS-like. Each node-NIC edge is split into per-class virtual capacities
+//!   `w_c/Σw × C` (Σ over all four classes; non-NIC edges shared), then the residual is shared
+//!   max-min across classes. Work-conserving, starvation-free. `class_weights` (default all 1).
+//! * `strict_priority`: classes filled one after another in `class_priority` order (lower
+//!   first; default handoff 0, rec 1, wl 2, offload 3), max-min within a class. May starve;
+//!   `starved_s` per class is reported.
+//! * `edf_within_class`: classes in `class_priority` order; inside a class, flows take all they
+//!   can in (`deadline_t`, id) order (no deadline = +∞). Hand-offs leaving a noticed instance
+//!   carry its kill deadline.
+//!
+//! `handoff_flow_cap = "protocol"` caps hand-offs that cross a NIC, and `rec` flows (and
+//! `Ctx::flow_estimate_s`), at the hand-off protocol's catalog `single_flow_gbps` (the NIC's
+//! hand-off protocol, else `rdma` if the catalog gives it, else `ip`) × transport efficiency.
+//! `"none"` (default) leaves them uncapped.
+//!
+//! flows.jsonl gains `class`, `deadline_t`, `deadline_met`, `slack_at_completion` and
+//! `slowdown` (actual ÷ alone-on-path at submission); summary.json gains `flows_by_class`
+//! {`nic_seconds`, `starved_s`, `mean_slowdown`} per class.
 //!
 //! ## `[network].weight_source`
 //!
@@ -217,6 +247,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use inference_lab::kv_cache::{FlowClass, SharingMode, SharingPolicy};
 use serde::Deserialize;
 use spotlab_core::env::{LaunchParams, RegimeChainMode, ShapeOverrides};
 use spotlab_core::{PoolEvent, Role};
@@ -621,6 +652,73 @@ pub struct Network {
     /// `"download_then_deser"` (fetch, then deserialize: the sum).
     #[serde(default = "d_loader")]
     pub loader: String,
+    /// SPOTLAB: patch 7. How flows share edges: `"max_min"` (default) | `"weighted"` |
+    /// `"strict_priority"` | `"edf_within_class"` (design migration.md §5).
+    #[serde(default = "d_sharing")]
+    pub sharing: String,
+    /// SPOTLAB: patch 7. `weighted`: per-class weights, keys `handoff` / `rec` / `wl` /
+    /// `offload`; a class not given keeps weight 1.
+    #[serde(default)]
+    pub class_weights: BTreeMap<String, f64>,
+    /// SPOTLAB: patch 7. `strict_priority` / `edf_within_class`: per-class priority, lower
+    /// first; defaults handoff 0, rec 1, wl 2, offload 3.
+    #[serde(default)]
+    pub class_priority: BTreeMap<String, u32>,
+    /// SPOTLAB: patch 7. `"none"` (default: hand-offs uncapped, as before) | `"protocol"`:
+    /// hand-offs crossing a NIC and `rec` flows get the hand-off protocol's catalog
+    /// `single_flow_gbps` × transport efficiency as a per-flow cap.
+    #[serde(default = "d_handoff_flow_cap")]
+    pub handoff_flow_cap: String,
+}
+
+fn d_sharing() -> String {
+    "max_min".into()
+}
+
+fn d_handoff_flow_cap() -> String {
+    "none".into()
+}
+
+impl Network {
+    /// SPOTLAB: patch 7. The flow-sharing policy of `sharing`, `class_weights` and
+    /// `class_priority`.
+    pub fn sharing_policy(&self) -> Result<SharingPolicy, String> {
+        let mode = SharingMode::parse(&self.sharing).ok_or_else(|| {
+            format!(
+                "network.sharing {:?}: \"max_min\", \"weighted\", \"strict_priority\" or \
+                 \"edf_within_class\"",
+                self.sharing
+            )
+        })?;
+        let class = |k: &str, key: &str| {
+            FlowClass::parse(k).ok_or_else(|| {
+                format!("network.{key}: unknown class {k:?} (handoff, rec, wl, offload)")
+            })
+        };
+        let mut p = SharingPolicy {
+            mode,
+            ..SharingPolicy::default()
+        };
+        for (k, &w) in &self.class_weights {
+            p.weights[class(k, "class_weights")?.idx()] = w;
+        }
+        for (k, &r) in &self.class_priority {
+            p.priority[class(k, "class_priority")?.idx()] = r;
+        }
+        p.validate().map_err(|e| format!("network.class_weights: {e}"))?;
+        Ok(p)
+    }
+
+    /// SPOTLAB: patch 7. Whether hand-off and `rec` flows get the protocol's per-flow cap.
+    pub fn protocol_flow_cap(&self) -> Result<bool, String> {
+        match self.handoff_flow_cap.as_str() {
+            "none" => Ok(false),
+            "protocol" => Ok(true),
+            s => Err(format!(
+                "network.handoff_flow_cap {s:?}: \"none\" or \"protocol\""
+            )),
+        }
+    }
 }
 
 /// `[network].weight_source`: where replacement weights come from (arch §8.6 "Weight source").
@@ -810,6 +908,10 @@ impl Default for Network {
             burst_s: None,
             transport_efficiency: d_eff(),
             loader: d_loader(),
+            sharing: d_sharing(),
+            class_weights: BTreeMap::new(),
+            class_priority: BTreeMap::new(),
+            handoff_flow_cap: d_handoff_flow_cap(),
         }
     }
 }

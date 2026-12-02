@@ -117,6 +117,27 @@ fn opt(x: Option<f64>) -> Value {
     x.map_or(Value::Null, |v| json!(v))
 }
 
+/// SPOTLAB: patch 7. summary.json `flows_by_class`: per class, NIC-seconds (bytes over NIC
+/// edges ÷ edge capacity), `starved_s` (time some backlogged flow of the class got no
+/// bandwidth), mean slowdown (actual ÷ alone-on-path; null without completions), completions
+/// and deadline outcomes.
+fn flows_by_class_json(
+    stats: &[(inference_lab::kv_cache::FlowClass, inference_lab::kv_cache::ClassStats)],
+) -> Value {
+    stats
+        .iter()
+        .map(|(c, s)| {
+            (
+                c.name().to_string(),
+                json!({ "nic_seconds": s.nic_seconds, "starved_s": s.starved_s,
+                        "mean_slowdown": opt(s.mean_slowdown()), "completed": s.completed,
+                        "with_deadline": s.with_deadline, "deadline_met": s.deadline_met }),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
 fn bill_json(b: &Bill) -> Value {
     json!({ "serving": b.serving, "idle": b.idle, "standby": b.standby, "startup": b.startup,
             "noticed": b.noticed, "refunded": b.refunded, "total": b.total })
@@ -446,6 +467,9 @@ impl Driver {
             "hist": { "ttft": hist[0].to_json(), "tpot": hist[1].to_json(),
                       "max_gap": hist[2].to_json(), "e2e": hist[3].to_json() },
             "event": Value::Null,
+            // SPOTLAB: patch 7. Optional: per flow class over the whole run (all flows, IL's
+            // hand-offs and offload transfers included).
+            "flows_by_class": flows_by_class_json(&self.engine.flow_class_stats()),
         });
         let instance_events = self.events.iter().map(event_json).collect();
         let flows = self
@@ -455,7 +479,11 @@ impl Driver {
                 json!({ "id": f.id, "class": f.class, "src": f.src, "dst": f.dst,
                         "instance": f.instance.0, "worker": f.worker, "bytes": f.bytes,
                         "start_s": f.start, "end_s": opt(f.end), "cancelled": f.cancelled,
-                        "deadline_met": Value::Null })
+                        // SPOTLAB: patch 7 (null until completed / without a deadline).
+                        "deadline_t": opt(f.deadline_t),
+                        "deadline_met": f.stat.and_then(|s| s.deadline_met),
+                        "slack_at_completion": f.stat.and_then(|s| s.slack_at_completion),
+                        "slowdown": f.stat.map(|s| s.slowdown) })
             })
             .collect();
         Artifacts {
