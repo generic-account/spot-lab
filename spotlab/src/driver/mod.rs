@@ -59,10 +59,12 @@ use inference_lab::simulation::{
     WorkerId, WorkerState,
 };
 use serde_json::json;
+use inference_lab::simulation::{MigrationAbortReason, MigrationEventKind};
 use spotlab_core::{
-    Availability, EnvironmentProcess, EventId, FailKind, FailedInfo, InstanceId,
-    LifecycleState, Market, OpenLoopSource, Outcome, Peek, PoolEvent, PoolKey, ProviderModel,
-    RecoveryPolicy, RequestId, Role, SessionSource, Time, Timeline, VictimModel,
+    AbortReason, Availability, EnvironmentProcess, EventId, FailKind, FailedInfo, InstanceId,
+    LifecycleState, Market, MigrationId, MigrationKind, MigrationReport, OpenLoopSource, Outcome,
+    Peek, PoolEvent, PoolKey, ProviderModel, RecoveryPolicy, RequestId, Role, SessionSource,
+    Time, Timeline, VictimModel, WorkerRef,
 };
 
 use spotlab_core::workload::sources::{SessionFormSource, SessionRecord};
@@ -275,6 +277,45 @@ pub struct InstanceEvent {
     pub details: serde_json::Value,
 }
 
+/// IL patch 8: a migration begun and not yet ended.
+#[derive(Clone, Debug)]
+struct MigRec {
+    req: usize,
+    begin_t: Time,
+    frozen: bool,
+    bytes: u64,
+    /// The request's last commit before the freeze.
+    last_commit: Option<Time>,
+}
+
+/// IL patch 8: migration counters for summary.json (§6).
+#[derive(Clone, Debug, Default)]
+pub struct MigStats {
+    /// `migrate` actions applied (refusals included).
+    pub attempted: u64,
+    pub succeeded: u64,
+    /// Aborts and refusals, by reason.
+    pub aborted: BTreeMap<&'static str, u64>,
+    /// Bytes of delivered migrations.
+    pub bytes_migrated: u64,
+    /// Bytes of migrations aborted after their freeze.
+    pub bytes_aborted: u64,
+    pub evictions: u64,
+}
+
+fn abort_reason(r: MigrationAbortReason) -> AbortReason {
+    match r {
+        MigrationAbortReason::NoCapacity => AbortReason::NoCapacity,
+        MigrationAbortReason::Precondition => AbortReason::Precondition,
+        MigrationAbortReason::SourceKilled => AbortReason::SourceKilled,
+        MigrationAbortReason::DestKilled => AbortReason::DestKilled,
+        MigrationAbortReason::Finished => AbortReason::Finished,
+        MigrationAbortReason::Preempted => AbortReason::Preempted,
+        MigrationAbortReason::Cancelled => AbortReason::Cancelled,
+        MigrationAbortReason::Policy => AbortReason::Policy,
+    }
+}
+
 /// A kill processed at the current time, for step-5 dispatch.
 struct KillRec {
     inst: InstanceId,
@@ -314,6 +355,13 @@ pub struct Driver {
     flow_index: BTreeMap<String, usize>,
     /// Victims of the injected event-conditioned shock and their drawn refund ages.
     pub(crate) ec_victim_ages: Vec<(InstanceId, f64)>,
+    /// IL patch 8: next migration id, migrations in flight, reports awaiting `on_migration`,
+    /// whether they are being dispatched, and the run's counters.
+    next_mig: u64,
+    migs: BTreeMap<MigrationId, MigRec>,
+    mig_reports: std::collections::VecDeque<MigrationReport>,
+    mig_dispatching: bool,
+    pub(crate) mig_stats: MigStats,
 }
 
 /// Result of a run.
@@ -351,6 +399,11 @@ impl Driver {
             flows: Vec::new(),
             flow_index: BTreeMap::new(),
             ec_victim_ages: Vec::new(),
+            next_mig: 0,
+            migs: BTreeMap::new(),
+            mig_reports: std::collections::VecDeque::new(),
+            mig_dispatching: false,
+            mig_stats: MigStats::default(),
         };
         d.setup_fleet(&init.fleet)?;
         Ok(d)
@@ -399,6 +452,18 @@ impl Driver {
 
     fn role_spec(&self, role: Role) -> Option<&RoleSpec> {
         self.p.roles.iter().find(|r| r.role == role)
+    }
+
+    /// IL patch 8: the next migration id (sequential per run).
+    pub(crate) fn alloc_mig_id(&mut self) -> MigrationId {
+        let id = MigrationId(self.next_mig);
+        self.next_mig += 1;
+        id
+    }
+
+    /// IL patch 8: migration counters.
+    pub fn mig_stats(&self) -> &MigStats {
+        &self.mig_stats
     }
 
     pub(crate) fn alloc_id(&mut self) -> InstanceId {
@@ -691,6 +756,85 @@ impl Driver {
         if !infos.is_empty() {
             self.dispatch(None, |p, c| p.on_failed(c, &infos))?;
         }
+        self.flush_mig_reports()
+    }
+
+    /// IL patch 8: dispatches every pending migration report to `on_migration`, in order (each
+    /// callback's own refusals and kill reports join the queue; not re-entrant).
+    fn flush_mig_reports(&mut self) -> Result<(), String> {
+        if self.mig_dispatching {
+            return Ok(());
+        }
+        self.mig_dispatching = true;
+        let mut res = Ok(());
+        while let Some(r) = self.mig_reports.pop_front() {
+            let subject = self.worker_inst.get(&r.src.0).copied();
+            self.tr(|| format!("on_migration:{}:{:?}", r.id.0, r.kind));
+            res = self.dispatch(subject, |p, c| p.on_migration(c, &r));
+            if res.is_err() {
+                break;
+            }
+        }
+        self.mig_dispatching = false;
+        res
+    }
+
+    /// IL patch 8: records one engine migration event and queues its report.
+    fn absorb_migration(&mut self, ev: inference_lab::simulation::MigrationEvent) -> Result<(), String> {
+        let id = MigrationId(ev.mig_id);
+        let rec = self
+            .migs
+            .get_mut(&id)
+            .ok_or_else(|| format!("report of unknown migration {}", ev.mig_id))?;
+        let i = rec.req;
+        let kind = match ev.kind {
+            MigrationEventKind::Frozen { t, bytes, .. } => {
+                rec.frozen = true;
+                rec.bytes = bytes;
+                rec.last_commit = self.buf.reqs[i].last_commit_t;
+                let q = t - rec.begin_t;
+                self.buf.reqs[i].migration_queue_s.push(q);
+                MigrationKind::Frozen { t, bytes }
+            }
+            MigrationEventKind::Completed { t } => {
+                let rec = self.migs.remove(&id).expect("present");
+                self.mig_stats.succeeded += 1;
+                self.mig_stats.bytes_migrated += rec.bytes;
+                let inst = self.worker_inst.get(&ev.dst.0).copied();
+                let r = &mut self.buf.reqs[i];
+                r.pause_from = rec.last_commit;
+                if r.status == Status::InEngine {
+                    r.instance = inst;
+                }
+                r.recovery.push(RecoveryMark {
+                    t,
+                    kind: "migrated",
+                    instance: inst,
+                });
+                self.tr(|| format!("migrated:{}", ev.req_id));
+                MigrationKind::Completed { t }
+            }
+            MigrationEventKind::Aborted { t, reason } => {
+                let rec = self.migs.remove(&id).expect("present");
+                let reason = abort_reason(reason);
+                *self.mig_stats.aborted.entry(reason.as_str()).or_default() += 1;
+                if rec.frozen {
+                    self.mig_stats.bytes_aborted += rec.bytes;
+                    // Back on its source after its freeze: the pause counts.
+                    if reason == AbortReason::DestKilled {
+                        self.buf.reqs[i].pause_from = rec.last_commit;
+                    }
+                }
+                MigrationKind::Aborted { t, reason }
+            }
+        };
+        self.mig_reports.push_back(MigrationReport {
+            id,
+            req: RequestId(ev.req_id),
+            src: WorkerRef(ev.src.0),
+            dst: WorkerRef(ev.dst.0),
+            kind,
+        });
         Ok(())
     }
 
@@ -744,6 +888,9 @@ impl Driver {
         }
         for fid in &o.flow_completions {
             self.on_flow_done(fid)?;
+        }
+        for ev in o.migrations {
+            self.absorb_migration(ev)?;
         }
         match o.worker_event {
             Some(WorkerEvent::Joined { worker, .. }) => {
@@ -831,6 +978,7 @@ impl Driver {
             let reason = match f.reason {
                 FailureReason::WorkerKilled => FailKind::WorkerKilled,
                 FailureReason::NoWorker => FailKind::NoWorker,
+                FailureReason::Evicted => FailKind::Evicted,
             };
             r.status = Status::HeldFailed;
             r.payload = Payload::Il(f.request);
@@ -1067,7 +1215,7 @@ impl Driver {
         self.check_timeouts(t)?;
         self.pull_sources(t)?;
         self.flush_pending()?;
-        Ok(())
+        self.flush_mig_reports()
     }
 
     fn pool_event(
@@ -1120,6 +1268,16 @@ impl Driver {
                 i.cause_event_id = Some(ev.id);
             }
             self.draw_ec_age(v, ev.id);
+            // IL patch 8: requests on it at its notice (recovery_path `in_place` unless moved).
+            for r in self.buf.reqs.iter_mut() {
+                if r.status == Status::InEngine && r.instance == Some(v) {
+                    r.recovery.push(RecoveryMark {
+                        t,
+                        kind: "noticed",
+                        instance: Some(v),
+                    });
+                }
+            }
             self.event(
                 "notice",
                 Some(v),
@@ -1622,6 +1780,62 @@ impl Driver {
             self.tr(|| format!("on_failed:{}", failures.len()));
             self.dispatch_dyn(subject, &mut |p, c| p.on_failed(c, &failures))?;
         }
+        // IL patch 8: refusals (and kill reports' migration aborts) at the same t.
+        self.flush_mig_reports()
+    }
+
+    /// IL patch 8: applies a policy's `migrate`; a refusal is queued for `on_migration`.
+    fn apply_migrate(&mut self, id: MigrationId, req: RequestId, dst: WorkerRef) -> Result<(), String> {
+        let now = self.now;
+        self.mig_stats.attempted += 1;
+        let i = self.buf.idx(&req.0);
+        let in_engine = i.is_some_and(|i| self.buf.reqs[i].status == Status::InEngine);
+        let src = self
+            .engine
+            .request_worker(&req.0)
+            .map_or(WorkerRef(u32::MAX), |w| WorkerRef(w.0));
+        // The driver rejects noticed (or ended) destinations: IL knows no notices.
+        let dst_ok = self
+            .worker_inst
+            .get(&dst.0)
+            .and_then(|d| self.insts.get(d))
+            .is_some_and(|d| d.alive() && d.noticed.is_none());
+        let refused = if !in_engine {
+            Some((AbortReason::Precondition, format!("{req} is not in the engine")))
+        } else if !dst_ok {
+            Some((AbortReason::Precondition, format!("{dst} is on a noticed or ended instance")))
+        } else {
+            match self.engine.begin_migration(&req.0, WorkerId(dst.0), id.0) {
+                Ok(()) => None,
+                Err(e) => Some((abort_reason(e.reason), e.message)),
+            }
+        };
+        match refused {
+            None => {
+                self.migs.insert(
+                    id,
+                    MigRec {
+                        req: i.expect("in engine"),
+                        begin_t: now,
+                        frozen: false,
+                        bytes: 0,
+                        last_commit: None,
+                    },
+                );
+                self.tr(|| format!("migrate:{}:{req}->{}", id.0, dst.0));
+            }
+            Some((reason, msg)) => {
+                *self.mig_stats.aborted.entry(reason.as_str()).or_default() += 1;
+                self.tr(|| format!("migrate_refused:{}:{msg}", id.0));
+                self.mig_reports.push_back(MigrationReport {
+                    id,
+                    req,
+                    src,
+                    dst,
+                    kind: MigrationKind::Aborted { t: now, reason },
+                });
+            }
+        }
         Ok(())
     }
 
@@ -1776,6 +1990,35 @@ impl Driver {
                 }
                 Action::Timer(t, tag) => {
                     self.ext_push(t, C_TIMER, 0, Ext::Timer { tag, subject });
+                }
+                Action::Migrate { id, req, dst } => self.apply_migrate(id, req, dst)?,
+                Action::CancelMigration(id) => {
+                    if !self.migs.contains_key(&id) {
+                        return Err(format!("policy error: cancel_migration({}): not in flight", id.0));
+                    }
+                    self.engine
+                        .cancel_migration(id.0)
+                        .map_err(|e| format!("policy error: cancel_migration: {e}"))?;
+                }
+                Action::Evict(req) => {
+                    let i = self
+                        .buf
+                        .idx(&req.0)
+                        .filter(|&i| self.buf.reqs[i].status == Status::InEngine)
+                        .ok_or_else(|| format!("policy error: evict({req}): not in the engine"))?;
+                    self.engine
+                        .evict_request(&req.0)
+                        .map_err(|e| format!("policy error: evict({req}): {e}"))?;
+                    self.mig_stats.evictions += 1;
+                    let r = &mut self.buf.reqs[i];
+                    r.evicted_prefill = r.committed == 0;
+                    let inst = r.instance;
+                    r.recovery.push(RecoveryMark {
+                        t: now,
+                        kind: "evicted",
+                        instance: inst,
+                    });
+                    self.tr(|| format!("evict:{req}"));
                 }
             }
         }

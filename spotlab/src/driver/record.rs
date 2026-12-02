@@ -113,6 +113,36 @@ fn status_str(r: &LReq) -> &'static str {
     }
 }
 
+/// IL patch 8 (docs/design/migration.md §6): how a request got past the notices that touched it:
+/// `migrated` (a delivered migration), `evicted_prefill` (evicted before its first token),
+/// `recomputed_at_notice` (failed or evicted before its instance's deadline: killed workers,
+/// evicted decode), `recomputed_at_kill` (failed at the kill), `in_place` (on a noticed instance
+/// and none of the above); `None` when no notice touched it.
+fn recovery_path(r: &LReq, insts: &BTreeMap<spotlab_core::InstanceId, Inst>) -> Option<&'static str> {
+    let has = |k: &str| r.recovery.iter().any(|m| m.kind == k);
+    if has("migrated") {
+        return Some("migrated");
+    }
+    if has("evicted") {
+        return Some(if r.evicted_prefill {
+            "evicted_prefill"
+        } else {
+            "recomputed_at_notice"
+        });
+    }
+    if let Some(f) = r.recovery.iter().find(|m| m.kind == "failed") {
+        let deadline = f
+            .instance
+            .and_then(|i| insts.get(&i))
+            .and_then(|i| i.noticed.map(|n| n.1));
+        return Some(match deadline {
+            Some(d) if f.t < d => "recomputed_at_notice",
+            _ => "recomputed_at_kill",
+        });
+    }
+    has("noticed").then_some("in_place")
+}
+
 fn opt(x: Option<f64>) -> Value {
     x.map_or(Value::Null, |v| json!(v))
 }
@@ -333,6 +363,11 @@ impl Driver {
                     "status": status_str(r), "output_tokens_delivered": r.delivered,
                     "input_tokens": r.input_tokens, "cached_tokens_per_attempt": r.cached_per_attempt,
                     "recovery": recovery, "counted": r.counted, "slo_ok_by_L": slo_by,
+                    "recovery_path": recovery_path(r, &self.insts),
+                    "migration_queue_s": if r.migration_queue_s.is_empty() { Value::Null }
+                        else { json!(r.migration_queue_s.iter().sum::<f64>()) },
+                    "migration_pause_s": if r.migration_pause_s.is_empty() { Value::Null }
+                        else { json!(r.migration_pause_s.iter().sum::<f64>()) },
                 }));
             }
             req_ok.push(ok);
@@ -428,6 +463,28 @@ impl Driver {
                     .cost_usd(f.bytes, spotlab_core::PathClass::SameZone)
             })
             .sum();
+        // IL patch 8: delivered migrations' `rec` bytes, priced like the weight loads.
+        let ms = &self.mig_stats;
+        let transfer_cost = transfer_cost
+            + self
+                .provider
+                .transfer
+                .cost_usd(ms.bytes_migrated, spotlab_core::PathClass::SameZone)
+                .unwrap_or(0.0);
+        let mut paths: BTreeMap<&str, u64> = BTreeMap::new();
+        for r in self.buf.reqs.iter().filter(|r| r.counted) {
+            if let Some(k) = recovery_path(r, &self.insts) {
+                *paths.entry(k).or_default() += 1;
+            }
+        }
+        let aborted_total: u64 = ms.aborted.values().sum();
+        let migrations = json!({
+            "attempted": ms.attempted, "succeeded": ms.succeeded, "aborted": aborted_total,
+            "aborted_by_reason": ms.aborted, "bytes_migrated": ms.bytes_migrated,
+            "bytes_aborted": ms.bytes_aborted, "evictions": ms.evictions,
+            "dst_preemptions_while_shells_held": self.engine.migration_dst_preemptions(),
+            "recovery_paths": paths,
+        });
         let summary = json!({
             "schema": "summary.v1", "window": [p.t_warm, p.t_end],
             "bill": bill_json(&bill),
@@ -446,6 +503,7 @@ impl Driver {
             "hist": { "ttft": hist[0].to_json(), "tpot": hist[1].to_json(),
                       "max_gap": hist[2].to_json(), "e2e": hist[3].to_json() },
             "event": Value::Null,
+            "migrations": migrations,
         });
         let instance_events = self.events.iter().map(event_json).collect();
         let flows = self

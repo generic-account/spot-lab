@@ -20,7 +20,7 @@ use inference_lab::config::{
     ClusterSpec, DisaggTopology, FabricConfig, FabricLink, HardwareConfig, LinkTemplate,
     ModelSpec, NicTemplate, ParallelConfig, RouterConfig,
 };
-use inference_lab::simulation::{Engine, Topology};
+use inference_lab::simulation::{Engine, MigrationConfig, MigrationMode, Topology};
 use serde_json::{json, Value};
 use spotlab_core::workload::sources::{
     NsMode, RequestComposition, RequestFile, RequestSource, SessionComposition, SessionFile,
@@ -533,7 +533,7 @@ pub fn build_driver(
             json!({ "entry": format!("{entry_router:?}"), "decode": format!("{decode_router:?}") }),
         )
     };
-    let engine = Engine::new(topology);
+    let mut engine = Engine::new(topology);
     add_weight_source(&engine, aggregate)?;
     // ---- workload
     let window = Window::new(cfg.windows.t_warm_s, cfg.windows.t_end_s);
@@ -555,10 +555,34 @@ pub fn build_driver(
         .as_deref()
         .map(str::parse::<crate::policy::ReplaceAt>)
         .transpose()?;
+    let policy_name = cfg.policy_name()?.to_string();
+    let migrate = cfg.migrate_params()?;
+    // IL patch 8: a migrating policy configures IL's migration mechanism.
+    if crate::policy::migrates(&policy_name) {
+        engine.set_migration_config(MigrationConfig {
+            max_concurrent_per_source: migrate
+                .max_concurrent_migrations_per_source
+                .map(|n| n as usize),
+            mode: migrate.migration_mode.parse::<MigrationMode>()?,
+            setup_s: migrate.migration_setup_s,
+            flow_cap_bytes_per_s: None,
+        });
+    }
+    let inputs = crate::policy::PolicyInputs {
+        output_survival: if crate::policy::migrates(&policy_name) {
+            output_survival(cfg, base, &model, window)?
+        } else {
+            Default::default()
+        },
+    };
     let policy = crate::policy::by_name(
-        &cfg.candidate.policy,
-        cfg.lifecycle.standby_weights_resident,
-        replace_at,
+        &policy_name,
+        &crate::policy::PolicyParams {
+            standby_weights_resident: cfg.lifecycle.standby_weights_resident,
+            replace_at,
+            migrate,
+        },
+        &inputs,
     )?;
     // ---- pool universe
     let pool_universe = pool_universe_of(cfg, &plans)?;
@@ -596,7 +620,7 @@ pub fn build_driver(
         workload: workload_info,
         weight_load,
         engines,
-        policy: cfg.candidate.policy.clone(),
+        policy: policy_name,
         environment: env_info,
         warnings,
     };
@@ -1179,6 +1203,32 @@ fn request_workload(
     let info = json!({ "file": cfg.workload.file, "form": "request",
         "source": file.meta().source, "composition": c.op, "offsets_s": source.offsets() });
     Ok((Workload::Open(Box::new(source)), info))
+}
+
+/// IL patch 8: the workload-level output-length survival a migration policy reads (§4): the
+/// empirical distribution of output lengths of one draw of the request-form source at
+/// `[policy] survival_seed_base` (default `seed_base`; the planner points it at the selection
+/// split's seeds), never the run's own requests' hidden lengths. Empty for the session form
+/// (the policy then takes requests to continue).
+fn output_survival(
+    cfg: &RunConfig,
+    base: &Path,
+    model: &ModelSpec,
+    window: Window,
+) -> Result<crate::policy::OutputSurvival, String> {
+    if cfg.workload.form == "session" {
+        return Ok(Default::default());
+    }
+    let seed_base = cfg.policy.survival_seed_base.unwrap_or(cfg.seed_base);
+    let seed = key_hash(seed_base, &[KeyPart::S("survival_fit"), KeyPart::U(0)]);
+    let Workload::Open(mut src) = request_workload(cfg, base, model, seed, window)?.0 else {
+        unreachable!("request form")
+    };
+    let mut lengths = Vec::new();
+    while let Some(r) = src.next() {
+        lengths.push(r.output_tokens);
+    }
+    Ok(crate::policy::OutputSurvival::from_lengths(lengths))
 }
 
 /// Closed-loop session-form source (`sessions` with a numeric rate, or test-only `replay`).

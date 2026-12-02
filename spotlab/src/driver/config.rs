@@ -45,8 +45,17 @@
 //! t_gap_s = 30
 //!
 //! [candidate]
-//! policy = "drain"
-//! replace_at = "kill"              # drain / replay: "kill" (default) | "notice"
+//! policy = "drain"                 # or give [policy] name (below); both must agree
+//! replace_at = "kill"              # drain / replay / migrate_all: "kill" (default) | "notice"
+//!
+//! [policy]                         # optional; decode migration (docs/design/migration.md §4)
+//! name = "migrate_all"
+//! max_concurrent_migrations_per_source = 1   # or "inf"
+//! migration_mode = "stop_and_copy" # | "two_phase"
+//! migration_setup_s = 0.005
+//! safety_s = 1.0
+//! p_finish = 0.5
+//! survival_seed_base = 20261201    # output-length survival fit draw (default seed_base)
 //! [candidate.aggregated]
 //! instance_type = "p5.48xlarge"
 //! tp = 1
@@ -270,6 +279,9 @@ pub struct RunConfig {
     #[serde(default)]
     pub timeouts: Timeouts,
     pub candidate: CandidateConfig,
+    /// `[policy]`: policy name and parameters (IL patch 8 migration policies).
+    #[serde(default)]
+    pub policy: PolicySection,
     #[serde(default)]
     pub lifecycle: Lifecycle,
     #[serde(default)]
@@ -516,6 +528,8 @@ impl Default for Timeouts {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CandidateConfig {
+    /// The policy name; may instead come from `[policy] name` (see [`RunConfig::policy_name`]).
+    #[serde(default)]
     pub policy: String,
     #[serde(default)]
     pub pd_ratio: Option<String>,
@@ -1040,7 +1054,89 @@ impl CandidateConfig {
     }
 }
 
+/// `max_concurrent_migrations_per_source`: a count or `"inf"`.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum CountOrInf {
+    N(u32),
+    S(String),
+}
+
+impl CountOrInf {
+    /// `None` = unbounded.
+    pub fn get(&self) -> Result<Option<u32>, String> {
+        match self {
+            CountOrInf::N(0) => Err("max_concurrent_migrations_per_source must be >= 1".into()),
+            CountOrInf::N(n) => Ok(Some(*n)),
+            CountOrInf::S(s) if s == "inf" => Ok(None),
+            CountOrInf::S(s) => Err(format!(
+                "max_concurrent_migrations_per_source {s:?}: expected an integer or \"inf\""
+            )),
+        }
+    }
+}
+
+/// `[policy]` (IL patch 8; docs/design/migration.md §4): the policy name (alternative to
+/// `[candidate] policy`) and migration-policy parameters; absent keys take their defaults.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct PolicySection {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub max_concurrent_migrations_per_source: Option<CountOrInf>,
+    #[serde(default)]
+    pub migration_mode: Option<String>,
+    #[serde(default)]
+    pub migration_setup_s: Option<f64>,
+    #[serde(default)]
+    pub safety_s: Option<f64>,
+    #[serde(default)]
+    pub p_finish: Option<f64>,
+    /// Seed base of the draw the output-length survival is fitted on (default `seed_base`).
+    #[serde(default)]
+    pub survival_seed_base: Option<u64>,
+}
+
 impl RunConfig {
+    /// The policy name: `[policy] name` or `[candidate] policy` (equal if both are given).
+    pub fn policy_name(&self) -> Result<&str, String> {
+        match (self.policy.name.as_deref(), self.candidate.policy.as_str()) {
+            (Some(a), "") => Ok(a),
+            (None, "") => Err("no policy: set [candidate] policy or [policy] name".into()),
+            (None, b) => Ok(b),
+            (Some(a), b) if a == b => Ok(a),
+            (Some(a), b) => Err(format!("[policy] name {a:?} != [candidate] policy {b:?}")),
+        }
+    }
+
+    /// Migration-policy parameters with defaults applied, validated.
+    pub fn migrate_params(&self) -> Result<crate::policy::MigrateParams, String> {
+        let d = crate::policy::MigrateParams::default();
+        let p = &self.policy;
+        let m = crate::policy::MigrateParams {
+            max_concurrent_migrations_per_source: match &p.max_concurrent_migrations_per_source {
+                Some(c) => c.get()?,
+                None => d.max_concurrent_migrations_per_source,
+            },
+            migration_mode: p.migration_mode.clone().unwrap_or(d.migration_mode),
+            migration_setup_s: p.migration_setup_s.unwrap_or(d.migration_setup_s),
+            safety_s: p.safety_s.unwrap_or(d.safety_s),
+            p_finish: p.p_finish.unwrap_or(d.p_finish),
+        };
+        m.migration_mode
+            .parse::<inference_lab::simulation::MigrationMode>()?;
+        for (k, v) in [("migration_setup_s", m.migration_setup_s), ("safety_s", m.safety_s)] {
+            if !(v.is_finite() && v >= 0.0) {
+                return Err(format!("[policy] {k} {v} must be finite and >= 0"));
+            }
+        }
+        if !(0.0..=1.0).contains(&m.p_finish) {
+            return Err(format!("[policy] p_finish {} must be in [0, 1]", m.p_finish));
+        }
+        Ok(m)
+    }
+
     pub fn from_toml_str(s: &str) -> Result<Self, String> {
         let cfg: RunConfig = toml::from_str(s).map_err(|e| e.to_string())?;
         if cfg.schema != RUN_SCHEMA {
@@ -1059,6 +1155,8 @@ impl RunConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        self.policy_name()?;
+        self.migrate_params()?;
         let w = &self.windows;
         if !(w.t_warm_s.is_finite() && w.t_end_s.is_finite() && w.t_warm_s < w.t_end_s) {
             return Err("windows: need finite t_warm_s < t_end_s".into());

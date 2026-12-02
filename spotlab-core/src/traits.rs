@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::types::{
     Bill, Endpoint, FailedInfo, InstanceId, InstanceSlot, InstanceView, LaunchDecision, LaunchKey,
-    LaunchOutcome, LaunchRequest, Market, Notice, Outcome, Peek, PhysicalInstance, PoolEvent,
-    PoolKey, RequestId, RequestProgress, Time,
+    LaunchOutcome, LaunchRequest, Market, MigrationId, MigrationReport, Notice, Outcome, Peek,
+    PhysicalInstance, PoolEvent, PoolKey, RequestId, RequestProgress, RunningView, Time, WorkerRef,
 };
 use crate::workload::Release;
 
@@ -147,6 +147,35 @@ pub trait Ctx {
     /// Status "dropped".
     fn drop_requests(&mut self, reqs: &[RequestId]);
     fn set_timer(&mut self, t: Time, tag: u64);
+
+    // ---- decode migration (IL patch 8; docs/design/migration.md §9) ----
+
+    /// The live IL workers (ranks) of `inst`, sorted.
+    fn workers(&self, inst: InstanceId) -> Vec<WorkerRef>;
+    /// Requests held by worker `w` (running, then waiting), sorted by id.
+    fn worker_requests(&self, w: WorkerRef) -> Vec<RunningView>;
+    /// Free KV blocks of `w`, less the blocks `migrate` calls earlier in this callback reserve
+    /// there; `None` for an unknown worker.
+    fn worker_free_blocks(&self, w: WorkerRef) -> Option<u64>;
+    /// Blocks a migration of `req` would reserve at its destination now.
+    fn migration_blocks(&self, req: &RequestId) -> Option<u64>;
+    /// Bytes a migration of `req` would move now (IL `sequence_transfer_bytes` at its current
+    /// context); `None` unless it is running on a live worker.
+    fn migration_bytes(&self, req: &RequestId) -> Option<u64>;
+    /// Seconds to prefill `tokens` positions alone on `w` (its pricer); `None` if unknown.
+    fn prefill_estimate_s(&self, tokens: u32, w: WorkerRef) -> Option<f64>;
+    /// Seconds of one decode step on `w` at its current batch (its pricer).
+    fn decode_step_estimate_s(&self, w: WorkerRef) -> Option<f64>;
+    /// Migrate running decode request `req` to worker `dst` (deferred). The id is allocated now;
+    /// a refusal (`Precondition`, `NoCapacity`) is reported to `on_migration` right after this
+    /// callback's actions are applied, at the same t.
+    fn migrate(&mut self, req: &RequestId, dst: WorkerRef) -> MigrationId;
+    /// Withdraw migration `id` before its freeze (aborts `Policy`); after the freeze an Error.
+    fn cancel_migration(&mut self, id: MigrationId);
+    /// Evict `req` from its worker (deferred): it fails with `FailKind::Evicted` (at once, or at
+    /// its worker's next pass boundary) and reaches `on_failed` to be rerouted. Too late in a
+    /// hand-off or a frozen migration: an Error.
+    fn evict(&mut self, req: &RequestId);
 }
 
 /// Recovery policy (§5.5).
@@ -169,6 +198,10 @@ pub trait RecoveryPolicy: Send {
     }
     fn on_ready(&mut self, ctx: &mut dyn Ctx, inst: InstanceId);
     fn on_timer(&mut self, _ctx: &mut dyn Ctx, _tag: u64) {}
+    /// A migration froze, completed or aborted. Engine-produced reports are dispatched after the
+    /// engine step that produced them (arch §8.2 step 1); refusals detected while applying a
+    /// callback's actions are dispatched right after those actions, at the same t.
+    fn on_migration(&mut self, _ctx: &mut dyn Ctx, _ev: &MigrationReport) {}
 }
 
 #[cfg(test)]
@@ -209,6 +242,32 @@ mod tests {
         }
         fn drop_requests(&mut self, _: &[RequestId]) {}
         fn set_timer(&mut self, _: Time, _: u64) {}
+        fn workers(&self, _: InstanceId) -> Vec<WorkerRef> {
+            Vec::new()
+        }
+        fn worker_requests(&self, _: WorkerRef) -> Vec<RunningView> {
+            Vec::new()
+        }
+        fn worker_free_blocks(&self, _: WorkerRef) -> Option<u64> {
+            None
+        }
+        fn migration_blocks(&self, _: &RequestId) -> Option<u64> {
+            None
+        }
+        fn migration_bytes(&self, _: &RequestId) -> Option<u64> {
+            None
+        }
+        fn prefill_estimate_s(&self, _: u32, _: WorkerRef) -> Option<f64> {
+            None
+        }
+        fn decode_step_estimate_s(&self, _: WorkerRef) -> Option<f64> {
+            None
+        }
+        fn migrate(&mut self, _: &RequestId, _: WorkerRef) -> MigrationId {
+            MigrationId(0)
+        }
+        fn cancel_migration(&mut self, _: MigrationId) {}
+        fn evict(&mut self, _: &RequestId) {}
     }
 
     struct Noop;

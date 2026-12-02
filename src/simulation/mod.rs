@@ -16,7 +16,9 @@ pub mod simulator;
 pub mod spec;
 
 pub use engine::{
-    Engine, FailedRequest, FailureReason, HandoffStats, IterationInfo, Placement, PoolId,
+    Engine, EvictOutcome, FailedRequest, FailureReason, HandoffStats, IterationInfo,
+    MigrationAbortReason, MigrationConfig, MigrationEvent, MigrationEventKind, MigrationMode,
+    HeldRequest, MigrationRefused, Placement, PoolId,
     RequestProgress, RequestTiming, StepKind, StepOutcome, Topology, WorkerEvent, WorkerId,
     WorkerState,
 };
@@ -226,6 +228,7 @@ mod tests {
             long_prefill_min_tokens: 262_144,
             balance_set: None,
             admission: Default::default(),
+            handoff_bytes: Default::default(),
         };
         let cluster = ClusterSpec {
             hardware,

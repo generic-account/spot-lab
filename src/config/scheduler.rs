@@ -134,6 +134,29 @@ pub struct SchedulerConfig {
     /// admitted. See [`AdmissionRule`].
     #[serde(default)]
     pub admission: AdmissionRule,
+
+    /// SPOTLAB: patch 8. How a P/D hand-off's bytes are sized (TOML:
+    /// `handoff_bytes = "sequence"` (default) or `"legacy"`). Read from the
+    /// prefill (source) worker's scheduler.
+    #[serde(default)]
+    pub handoff_bytes: HandoffBytes,
+}
+
+/// SPOTLAB: patch 8. Sizing of a P/D hand-off transfer of an `n`-token
+/// context of which `resident` prompt tokens are already on the decoder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffBytes {
+    /// `sequence_transfer_bytes(n) − content_blocks_for_tokens(resident) ×
+    /// bytes_per_block` on the prefill worker's KV manager: whole content
+    /// blocks, sliding windows and per-sequence state, less the decoder's
+    /// resident prefix blocks.
+    #[default]
+    Sequence,
+    /// `kv_storage_bytes(n) − kv_storage_bytes(resident)` (the model curve):
+    /// no state or block padding, and window bytes wrongly subtracted.
+    /// Kept for the original IL hand-off timing tests.
+    Legacy,
 }
 
 /// SPOTLAB: how much of a waiting request's sequence must fit in the KV cache
