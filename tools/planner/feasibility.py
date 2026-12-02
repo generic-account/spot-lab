@@ -1,0 +1,186 @@
+"""Static feasibility (arch §10.1): configuration-level rules, evaluated per role and per pair.
+
+Every rule appends a short machine-readable reason (`rule:detail`) instead of stopping at the
+first failure, so `candidates.parquet` shows all reasons for a rejection.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional
+
+from .catalog import GIB, CoverageIndex, ILModel, InstanceType, il_gpus_per_node
+
+
+def round_half_away(x: float) -> int:
+    """Rust `f64::round` (half away from zero); Python's round() is banker's rounding."""
+    return int(math.floor(x + 0.5)) if x >= 0 else -int(math.floor(-x + 0.5))
+
+
+@dataclass(frozen=True)
+class RoleChoice:
+    role: str
+    instance_type: str
+    tp: int
+    ep: int
+    pp: int
+    replicas: int
+    spot_fraction: float
+    standby: int
+
+    def table(self) -> dict:
+        """The run.v2 `[candidate.<role>]` table (floats stay floats for stable ids)."""
+        return {
+            "instance_type": self.instance_type,
+            "tp": int(self.tp),
+            "ep": int(self.ep),
+            "replicas": int(self.replicas),
+            "spot_fraction": float(self.spot_fraction),
+            "standby": int(self.standby),
+        }
+
+
+@dataclass
+class Context:
+    root: Path
+    types: Dict[str, InstanceType]
+    model: ILModel
+    model_entry: dict
+    coverage: Optional[CoverageIndex]
+    timing: dict
+    workload: dict  # catalog.workload_stats
+    registry: dict
+    workspace_frac: float = 0.10  # IL fallback only: 1 − gpu_memory_utilization
+
+
+@dataclass
+class RoleResult:
+    ok: bool
+    reasons: List[str] = field(default_factory=list)
+    derived: dict = field(default_factory=dict)
+
+
+def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
+    reasons: List[str] = []
+    der: dict = {}
+    t = ctx.types.get(rc.instance_type)
+    if t is None:
+        return RoleResult(False, [f"type_not_in_catalog:{rc.instance_type}"])
+    der["gpu"] = t.gpu
+    der["gpus_per_instance"] = t.gpus
+    if t.on_demand_per_hour is None:
+        reasons.append("type_has_no_price")
+    if rc.pp != 1:
+        reasons.append(f"pp_deferred:{rc.pp}")
+    if not 0.0 <= rc.spot_fraction <= 1.0:
+        reasons.append(f"spot_fraction_range:{rc.spot_fraction}")
+    if rc.standby < 0:
+        reasons.append("standby_negative")
+    # --- TP / EP
+    if rc.tp < 1 or rc.tp > t.gpus:
+        reasons.append(f"tp_exceeds_gpus:{rc.tp}>{t.gpus}")
+    elif t.gpus % rc.tp != 0:
+        reasons.append(f"tp_not_divide_gpus:{rc.tp}∤{t.gpus}")
+    for h in sorted(set(ctx.model.attn_heads)):
+        if h % rc.tp != 0:
+            reasons.append(f"tp_not_divide_heads:{rc.tp}∤{h}")
+    for h in sorted(set(ctx.model.kv_heads)):
+        if h % rc.tp != 0:
+            reasons.append(f"tp_not_divide_kv_heads:{rc.tp}∤{h}")
+    dense = ctx.model_entry.get("family", "dense") == "dense" or not ctx.model.routed_experts
+    if dense:
+        if rc.ep != 1:
+            reasons.append(f"ep_on_dense:{rc.ep}")
+    else:
+        if rc.ep < 1 or rc.tp % rc.ep != 0:
+            reasons.append(f"ep_not_divide_tp:{rc.ep}∤{rc.tp}")
+        if ctx.model.routed_experts % max(rc.ep, 1) != 0:
+            reasons.append(f"experts_not_divide_ep:{ctx.model.routed_experts}∤{rc.ep}")
+    # --- packing
+    if rc.tp >= 1 and t.gpus % rc.tp == 0:
+        rpi = t.gpus // rc.tp
+        der["replicas_per_instance"] = rpi
+        if rc.replicas < 1 or rc.replicas % rpi != 0:
+            reasons.append(f"packing:{rc.replicas}_replicas_not_multiple_of_{rpi}_per_instance")
+        else:
+            n = rc.replicas // rpi
+            der["instances"] = n
+            der["spot_instances"] = round_half_away(rc.spot_fraction * n)
+            der["standby_instances"] = rc.standby
+            der["gpus_total"] = (n + rc.standby) * t.gpus
+            if t.on_demand_per_hour is not None:
+                der["on_demand_usd_per_hour"] = (n + rc.standby) * t.on_demand_per_hour
+    # --- IL hardware (spotlab-run: IL gpus_per_node must equal the instance's GPUs)
+    il_hw = (ctx.registry.get("il_hardware") or {}).get(t.gpu)
+    if il_hw is None:
+        reasons.append(f"no_il_hardware:{t.gpu}")
+    else:
+        der["il_hardware"] = il_hw
+        gpn = il_gpus_per_node(ctx.root, il_hw)
+        if gpn is not None and gpn != t.gpus:
+            reasons.append(f"il_hardware_gpus_per_node:{il_hw}={gpn}!={t.gpus}")
+    # --- context (spotlab-run refuses meta.max_context != model.max_seq_len)
+    meta_ctx = (ctx.workload.get("meta") or {}).get("max_context")
+    if meta_ctx is not None and int(meta_ctx) != ctx.model.max_seq_len:
+        reasons.append(f"workload_max_context:{meta_ctx}!={ctx.model.max_seq_len}")
+    max_unit = int(ctx.workload.get("max_unit_tokens") or ctx.model.max_seq_len)
+    der["max_unit_tokens"] = max_unit
+    # --- coverage tuple, HBM fit, silicon coverage, mixed ops
+    tm = ctx.timing
+    b_kv = max(int(tm.get("kv_block_size", 16)), 16)
+    der["block_size"] = b_kv
+    prec = (ctx.model_entry.get("precision") or {}).get(tm.get("precision", "bf16"), tm.get("precision", "bf16"))
+    cov = None
+    if ctx.coverage is not None:
+        cov = ctx.coverage.find(ctx.model_entry.get("coverage_label"), t.gpu, tm.get("backend", "vllm"), prec,
+                                rc.tp, rc.ep, tm.get("backend_version"), tm.get("kv_block_size"))
+        if cov is None:
+            reasons.append(f"no_coverage_tuple:{ctx.model_entry.get('coverage_label')}/{t.gpu}/tp{rc.tp}/ep{rc.ep}/{prec}")
+        else:
+            der["coverage_source"] = cov.source
+            der["spec_sha"] = cov.spec_sha
+            if not cov.usable:
+                reasons.append("coverage_not_usable")
+            if cov.worker_types is not None and rc.role not in cov.worker_types:
+                reasons.append(f"worker_type_unsupported:{rc.role}")
+            smin = float(tm.get("silicon_frac_min", 0.0))
+            worst, which = cov.silicon_over(max_unit)
+            der["silicon_min"] = worst
+            if not (worst >= smin):
+                reasons.append(f"silicon_coverage:{worst:.3f}<{smin}")
+            if tm.get("mixed_prefill", False) and cov.mixed_supported is False:
+                reasons.append("mixed_ops_unsupported")
+    # HBM fit: coverage (AISim) memory when available, else IL TOML math.
+    hbm = t.hbm_gib_per_gpu * GIB
+    if cov is not None and cov.kv_tokens_per_replica is not None:
+        if cov.fits is False:
+            reasons.append("hbm_fit:weights")
+        der["kv_tokens_per_replica"] = int(cov.kv_tokens_per_replica)
+        der["fit_source"] = "coverage"
+        if cov.kv_tokens_per_replica < max_unit:
+            reasons.append(f"hbm_fit:kv_one_max_unit:{cov.kv_tokens_per_replica}<{max_unit}")
+    else:
+        tp = max(rc.tp, 1)
+        free = hbm * (1 - ctx.workspace_frac) - ctx.model.weight_bytes / tp
+        need = ctx.model.kv_bytes(max_unit) / tp
+        der["fit_source"] = "il_toml"
+        per_tok = ctx.model.kv_bytes(1) / tp
+        der["kv_tokens_per_replica"] = int(max(free, 0) / per_tok) if per_tok > 0 else 0
+        if free <= 0:
+            reasons.append("hbm_fit:weights")
+        elif need > free:
+            reasons.append(f"hbm_fit:kv_one_max_unit:{need / GIB:.1f}GiB>{free / GIB:.1f}GiB")
+    kvb = int(tm.get("kv_blocks", 0) or 0)
+    der["kv_blocks"] = kvb if kvb > 0 else int(der.get("kv_tokens_per_replica", 0)) // b_kv
+    return RoleResult(not reasons, reasons, der)
+
+
+def check_pair(p: RoleChoice, d: RoleChoice, rp: RoleResult, rd: RoleResult) -> List[str]:
+    """P/D pair rules. spotlab-run has one [engine] (hardware, spec, KV block size) per run, so
+    both roles must run on the same IL hardware; KV layouts are compatible when the model, KV
+    precision and block size are shared (always true here) — TP may differ."""
+    reasons = []
+    if rp.derived.get("il_hardware") != rd.derived.get("il_hardware"):
+        reasons.append("pd_hardware_mismatch(single [engine].hardware)")
+    return reasons

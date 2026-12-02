@@ -1,0 +1,85 @@
+"""`rate = "calibrate"` (schemas §5): λ_s = u · X_ref / E[offered tokens per session].
+
+X_ref is the completed-token throughput of `reference_candidate` in a failure-free saturation
+run (arrivals ≈ 2× capacity) on rep 0. Capacity is unknown up front, so the stage iterates:
+
+    run at λ → X = completed_tokens / (t_end − t_warm), E = offered_tokens / n_counted
+    saturated iff offered rate λ·E ≥ 1.9 X  → X_ref = X, done
+    else λ ← max(2 X / E, 4 λ)                (below capacity: grow fast)
+
+The saturation runs use the session composition itself (closed-loop releases at rate λ);
+spotlab-run has no open-loop mode for the session form (reported as a spec ambiguity).
+Result: `<plan out>/calibration.json`, read by `plan()`.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Callable, Optional
+
+import tomli_w
+
+from . import plan as P
+
+
+def binary_run_fn(bin_path: Path, work: Path, cwd: Optional[Path] = None) -> Callable[[dict, int], dict]:
+    def run(cfg: dict, it: int) -> dict:
+        d = Path(work) / f"iter{it}"
+        if d.exists():
+            shutil.rmtree(d)
+        d.mkdir(parents=True)
+        (d / "in.toml").write_text(tomli_w.dumps(cfg))
+        r = subprocess.run([str(bin_path), str(d / "in.toml"), str(d)], capture_output=True, text=True,
+                           cwd=str(cwd or Path.cwd()))
+        if r.returncode != 0:
+            raise RuntimeError(f"calibration run {it} failed: {r.stderr[-2000:]}")
+        return json.loads((d / "summary.json").read_text())
+
+    return run
+
+
+def calibrate(spec_path: Path, opts: P.Options, run_fn: Callable[[dict, int], dict], *,
+              initial_rate: float = 0.01, max_iter: int = 10) -> dict:
+    spec = P.load_spec(spec_path)
+    comp = spec["workload"].get("composition") or {}
+    if comp.get("op") != "sessions" or comp.get("rate") != "calibrate":
+        raise P.PlanError("calibrate: workload composition is not sessions with rate = 'calibrate'")
+    u = float(comp.get("utilization", 0.7))
+    ref = comp.get("reference_candidate")
+    ctx = P.build_context(spec, opts)
+    cands = [c for c in P.enumerate_candidates(spec, ctx) if c.feasible]
+    match = [c for c in cands if c.key == ref]
+    if not match:
+        raise P.PlanError(f"reference_candidate {ref!r} is not a feasible candidate_key (see candidates.parquet)")
+    cand = match[0]
+    cell = P.expand_cells(dict(spec, environment=spec.get("environment", {})), opts)[0]
+    w = spec["windows"]
+    t_warm = float(w.get("t_warm_s", 0.0))
+    t_end = float(w["t_end_s"]) if w.get("t_end_s") != "auto" else t_warm + opts.first_order_window_s
+    universe = sorted(cand.pools(opts.zone))
+    lam = float(initial_rate)
+    iters = []
+    for it in range(max_iter):
+        o = P.Options(**{**opts.__dict__, "calibrated_rate": lam})
+        cfg = P.run_config(spec, cand, cell, "failure_free", 0, universe, o, t_end)
+        s = run_fn(cfg, it)
+        T = s["window"][1] - s["window"][0]
+        X = s["completed_tokens"] / T
+        E = s["offered_tokens"] / s["n_counted"] if s["n_counted"] else float("nan")
+        offered_rate = lam * E
+        sat = offered_rate >= 1.9 * X
+        iters.append({"lambda": lam, "X_tok_s": X, "E_tok_per_session": E, "offered_tok_s": offered_rate, "saturated": sat})
+        if sat and offered_rate > 2.5 * X and not any(i.get("refine") for i in iters):
+            iters[-1]["refine"] = True  # far past saturation: rerun at exactly 2× capacity
+            lam = 2.0 * X / E
+            continue
+        if sat:
+            out = {"schema": "spotlab.calibration.v1", "reference_candidate": ref, "utilization": u, "X_ref_tok_s": X,
+                   "E_tok_per_session": E, "lambda_s": u * X / E, "iterations": iters}
+            Path(opts.out).mkdir(parents=True, exist_ok=True)
+            (Path(opts.out) / "calibration.json").write_text(json.dumps(out, indent=1) + "\n")
+            return out
+        lam = max(2.0 * X / E, 4.0 * lam)
+    raise RuntimeError(f"calibration did not saturate in {max_iter} iterations: {iters}")

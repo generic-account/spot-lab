@@ -1,0 +1,137 @@
+"""Runner with a fake spotlab-run: resumability, failure classification, infeasibility
+propagation, memory admission and budget reduction rules."""
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+
+import pytest
+
+from tools.planner import plan as P
+from tools.planner import runner as R
+from tools.tests.test_planner import FAIL_SPEC, ROOT, SHAPES
+
+FAKE = r'''#!{py}
+import json, os, sys, time, tomllib
+sys.path.insert(0, {root!r})
+from tools.planner.ids import id_of
+cfg_path, out = sys.argv[1], sys.argv[2]
+cfg = tomllib.loads(open(cfg_path).read())
+log = os.environ["FAKE_LOG"]
+a = cfg["candidate"]["aggregated"]
+with open(log, "a") as f:
+    f.write(json.dumps({{"ev": "start", "t": time.time(), "mode": cfg["mode"]}}) + "\n")
+time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
+if cfg["mode"] == "failure_free" and a["replicas"] == 16 and a["spot_fraction"] == 0.5 and a["tp"] == 1:
+    print("error: role aggregated: 16 replicas do not pack into instances", file=sys.stderr); sys.exit(1)
+if cfg["mode"] == "long_horizon" and a["tp"] == 1 and a["replicas"] == 8 and cfg["rep"] == 3:
+    print("thread 'main' panicked at invariant", file=sys.stderr); sys.exit(101)
+os.makedirs(out, exist_ok=True)
+h = cfg["windows"]["t_end_s"]
+spsh = 1.0 if a["tp"] == 1 else 100.0
+json.dump({{"schema": "run.v2", "run_id": id_of(cfg), "candidate_id": id_of(cfg["candidate"]), "env_id": "e",
+           "mode": cfg["mode"], "rep": cfg["rep"], "split": cfg["split"], "status": "ok", "seeds": {{"run": 0}}}},
+          open(os.path.join(out, "manifest.json"), "w"))
+json.dump({{"schema": "summary.v1", "window": [cfg["windows"]["t_warm_s"], h], "bill": {{"total": 1.0}},
+           "n_counted": 10, "slo": {{"L": {{"n_slo": 9, "n_slo_turns": 9, "q": 0.9}}}}, "hist": {{}}, "daily": [],
+           "per_pool": {{}}, "secondary": {{}}, "event": None}}, open(os.path.join(out, "summary.json"), "w"))
+json.dump({{"wall_s": h / 3600 * spsh, "sim_s": h + 3600, "peak_rss_kib": int(os.environ.get("FAKE_RSS_KIB", "100000"))}},
+          open(os.path.join(out, "timing.json"), "w"))
+open(os.path.join(out, "run.toml"), "w").write(open(cfg_path).read())
+with open(log, "a") as f:
+    f.write(json.dumps({{"ev": "end", "t": time.time()}}) + "\n")
+'''
+
+
+@pytest.fixture
+def fake_bin(tmp_path, monkeypatch):
+    p = tmp_path / "fake-spotlab-run"
+    p.write_text(FAKE.format(py=sys.executable, root=str(ROOT)))
+    p.chmod(p.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("FAKE_LOG", str(tmp_path / "calls.jsonl"))
+    return p
+
+
+def _spec(tmp_path, cpu_hours):
+    fit = {"schema": "env.fit.v2", "params": {"pi_T": 0.1, "kappa": 10.0, "tau_T_s": 1800.0,
+                                              "severity": {"C": {"mean": 0.1, "conc": 2.0}, "T": {"mean": 0.1, "conc": 2.0}}}}
+    (tmp_path / "fit.json").write_text(json.dumps(fit))
+    text = (FAIL_SPEC.replace("FIT", str(tmp_path / "fit.json")).replace("HEADS", "[]")
+            .replace('t_end_s = "auto"', "t_end_s = 18000")
+            .replace('modes = ["failure_free", "long_horizon", "event_conditioned"]', 'modes = ["failure_free", "long_horizon"]')
+            .replace("cpu_hours = 1", f"cpu_hours = {cpu_hours}"))
+    p = tmp_path / "spec.toml"
+    p.write_text(text)
+    return p
+
+
+def _calls(tmp_path):
+    f = tmp_path / "calls.jsonl"
+    return [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
+
+
+def _runner(tmp_path, fake_bin, **kw):
+    return R.Runner(R.RunnerOptions(plan_dir=tmp_path / "plan", runs_dir=tmp_path / "runs", bin=fake_bin,
+                                    poll_s=0.01, log=lambda s: None, **kw))
+
+
+def test_budget_reduction_infeasible_skip_errors_and_resume(tmp_path, fake_bin):
+    # 8 candidates; horizon 5 h; FF: 32 runs; LH: 2 cells × 32 runs. tp1 costs 1 s/h, tp2 100 s/h.
+    # FF spent = 16×5 + 16×500 − (4 infeasible tp1 runs × 5) = 8060 s; all LH would add 32 000 s.
+    # Budget 2.5 h = 9000 s: reduction rule 1 (fix tp = 1) leaves 24 runnable LH runs × 5 s.
+    spec = _spec(tmp_path, 2.5)
+    P.plan(spec, P.Options(root=ROOT, data_root=ROOT, out=tmp_path / "plan", coverage=[], shape_paths=SHAPES))
+    res = _runner(tmp_path, fake_bin).run()
+    plan = json.loads((tmp_path / "plan/plan.json").read_text())
+    assert plan["n_after_reduction"] == 4 and len(plan["reduction"]) == 1
+    idx = R.read_index(tmp_path / "runs")
+    ff_inf = [e for e in idx.values() if e["meta"]["mode"] == "failure_free" and e["status"] == "infeasible(packing)"]
+    assert len(ff_inf) == 4  # 4 reps of the bad candidate
+    lh_inf = [e for e in idx.values() if e["meta"]["mode"] == "long_horizon" and e["status"].startswith("infeasible")]
+    assert len(lh_inf) == 8 and all(e["reason"] == "failure-free run infeasible" for e in lh_inf)
+    errors = [e for e in idx.values() if e["status"] == "error"]
+    assert len(errors) == 4 and all(e["meta"]["rep"] == 3 for e in errors)  # 2 cands × 2 cells; panics are errors
+    assert (tmp_path / "runs/failed" / errors[0]["planner_key"] / "status.json").exists()
+    assert res["budget"]["fits"]
+    ok = [e for e in idx.values() if e["status"] == "ok"]
+    for e in ok:
+        assert (tmp_path / "runs" / e["run_id"] / "manifest.json").exists() and "warning" not in e
+    n = len(_calls(tmp_path))
+    _runner(tmp_path, fake_bin).run()  # resume: nothing to do
+    assert len(_calls(tmp_path)) == n
+    _runner(tmp_path, fake_bin, retry_errors=True).run()
+    assert len(_calls(tmp_path)) == n + 4  # only the 4 errored runs restart (failing runs log no "end")
+
+
+def test_over_budget_after_all_rules_refuses_failure_runs(tmp_path, fake_bin):
+    spec = _spec(tmp_path, 1.0)  # FF alone exceeds 3600 s
+    P.plan(spec, P.Options(root=ROOT, data_root=ROOT, out=tmp_path / "plan", coverage=[], shape_paths=SHAPES))
+    with pytest.raises(R.BudgetExceeded):
+        _runner(tmp_path, fake_bin).run()
+    idx = R.read_index(tmp_path / "runs")
+    assert all(e["meta"]["mode"] == "failure_free" for e in idx.values())
+
+
+def test_memory_admission_serializes_large_runs(tmp_path, fake_bin, monkeypatch):
+    monkeypatch.setenv("FAKE_SLEEP", "0.2")
+    monkeypatch.setenv("FAKE_RSS_KIB", str(800 * 1024))
+    P.plan(ROOT / "experiments/examples/ff_tiny.toml", P.Options(root=ROOT, data_root=ROOT, out=tmp_path / "plan", coverage=[], shape_paths=SHAPES))
+    # default_rss_mb 600 → two may start together; once 800 MB is measured (×1.1), one at a time.
+    _runner(tmp_path, fake_bin, workers=3, mem_cap_mb=1500, default_rss_mb=1000).run()
+    ev = _calls(tmp_path)
+    running, peak = 0, 0
+    for e in sorted(ev, key=lambda e: (e["t"], e["ev"] == "start")):
+        running += 1 if e["ev"] == "start" else -1
+        peak = max(peak, running)
+    assert peak == 1 and len([e for e in ev if e["ev"] == "start"]) == 4
+
+
+def test_est_rss_and_spsh_defaults():
+    assert R.est_rss({}, "c", 600.0) == 600.0
+    m = {"a": {"spsh": [2.0, 4.0], "rss_mb": [100.0]}, "b": {"spsh": [10.0], "rss_mb": [300.0]}}
+    assert R.est_rss(m, "a", 600.0) == pytest.approx(110.0)
+    assert R.est_rss(m, "z", 600.0) == pytest.approx(330.0)
+    assert R.est_spsh(m, "a", None) == 3.0 and R.est_spsh(m, "z", None) == 10.0 and R.est_spsh({}, "z", 7.0) == 7.0
+    assert R.classify_failure("x does not fit in HBM", "failure_free") == "infeasible(oom)"
+    assert R.classify_failure("x does not fit in HBM", "long_horizon") == "error"

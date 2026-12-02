@@ -1,0 +1,190 @@
+"""Estimator math on synthetic ledgers with known answers."""
+import json
+import math
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from analysis import estimators as E
+from analysis import hist as H
+from analysis.stats import (
+    bootstrap,
+    cvar,
+    pareto_front,
+    ratio_ci_bootstrap,
+    ratio_ci_delta,
+    ratio_of_sums,
+)
+
+SLO = "L"
+
+
+def test_ratio_of_sums_not_mean_of_ratios():
+    cost, n = [10.0, 90.0], [10, 30]
+    assert ratio_of_sums(cost, n) == pytest.approx(2.5)
+    assert np.mean(np.divide(cost, n)) == pytest.approx(2.0)  # what it must not be
+    assert math.isnan(ratio_of_sums([1.0], [0]))
+
+
+def _coverage(make_ci, true, trials=300, n=15, seed=0):
+    rng = np.random.default_rng(seed)
+    hits = 0
+    for _ in range(trials):
+        y = rng.poisson(1000, n).astype(float)
+        x = true * y + rng.normal(0, 40, n)
+        e = make_ci(x, y)
+        hits += e.lo <= true <= e.hi
+    return hits / trials
+
+
+def test_delta_ci_coverage_sanity():
+    cov = _coverage(lambda x, y: ratio_ci_delta(x, y), 2.0)
+    assert 0.88 <= cov <= 0.99
+
+
+def test_bootstrap_ci_coverage_sanity():
+    cov = _coverage(lambda x, y: ratio_ci_bootstrap(x, y, resamples=400, seed=1, method="percentile"), 2.0, trials=150)
+    assert 0.80 <= cov <= 0.995
+
+
+def test_bca_used_below_20_reps():
+    e = bootstrap(lambda i: float(np.mean(np.arange(10.0)[i])), 10, resamples=500, seed=0)
+    assert e.method == "bootstrap-bca" and e.lo < 4.5 < e.hi
+    e = bootstrap(lambda i: float(np.mean(np.arange(30.0)[i])), 30, resamples=500, seed=0)
+    assert e.method == "bootstrap-percentile"
+
+
+def test_cvar_exact():
+    v = list(range(1, 11))  # 1..10
+    assert cvar(v, 0.9) == pytest.approx(10.0)
+    assert cvar(v, 0.8) == pytest.approx(9.5)
+    assert cvar(v, 0.75) == pytest.approx((10 + 9 + 0.5 * 8) / 2.5)  # fractional boundary atom
+    assert cvar([5.0] * 7, 0.9) == pytest.approx(5.0)
+
+
+def test_pareto_front():
+    pts = np.array([[1, 5, 0.9], [2, 1, 0.9], [2, 5, 0.9], [3, 3, 0.99], [1, 5, 0.8], [np.nan, 1, 1]])
+    m = pareto_front(pts, ["min", "min", "max"])
+    assert m.tolist() == [True, True, False, True, False, False]
+
+
+# ------------------------------------------------------------------ synthetic ledgers
+def _row(cand, rep, mode, cost, n_slo, n_counted, cell, ff_cell=None, split=None, n_sel=10, daily=None, ttft=0.5, **kw):
+    r = {
+        "status": "ok", "mode": mode, "rep": rep, "split": split or ("selection" if rep < n_sel else "heldout"),
+        "meta_candidate_key": cand, "meta_cell": cell, "meta_ff_cell": ff_cell, "cost": cost,
+        f"n_slo__{SLO}": n_slo, "n_counted": n_counted, "completed_tokens": n_counted * 100,
+        "offered_tokens": n_counted * 100, "provider_losses": 40.0, "meta_regime_cycles": 25.0,
+        "bill_refunded": 0.0, "completed_units": n_counted, "t_warm_s": 0.0, "t_end_s": 86400.0,
+        "daily": json.dumps(daily or [{"day": 0, "partial": False, "cost": cost, "n_slo": {SLO: n_slo}}]),
+    }
+    for m in ("ttft", "tpot", "max_gap", "e2e"):
+        r[f"hist_{m}"] = json.dumps(H.from_samples([ttft] * 10))
+    r.update(kw)
+    return r
+
+
+def _ledger(ff_costs, fail_costs, n_sel=10, n_ho=10, noise=0.0, seed=0, n=1000):
+    """ff_costs/fail_costs: {cand: cost per rep}; n SLO units per rep, all counted satisfied."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for rep in range(n_sel + n_ho):
+        for c, base in ff_costs.items():
+            rows.append(_row(c, rep, "failure_free", base * (1 + noise * rng.normal()), n, n, "FF", n_sel=n_sel))
+        for c, base in fail_costs.items():
+            rows.append(_row(c, rep, "long_horizon", base * (1 + noise * rng.normal()), n, n, "E", "FF", n_sel=n_sel))
+    return pd.DataFrame(rows)
+
+
+def test_regret_sign_and_choices():
+    # Failure-free: a is cheaper; under failures b is cheaper → c_A = a, c_F = b, regret > 0.
+    df = _ledger({"a": 100.0, "b": 110.0}, {"a": 150.0, "b": 120.0}, noise=0.01)
+    r = E.regret(df, "E", SLO, 0.9, resamples=500)
+    assert (r.c_A, r.c_F) == ("a", "b")
+    assert r.regret.value == pytest.approx(0.03, rel=0.05)
+    assert r.regret.lo > 0 and r.n_heldout == 10 and r.regret.method == "bootstrap-bca"
+    assert r.p_differ > 0.9
+    # Same choice → zero regret exactly.
+    df = _ledger({"a": 100.0, "b": 110.0}, {"a": 120.0, "b": 150.0}, noise=0.01)
+    r = E.regret(df, "E", SLO, 0.9, resamples=200)
+    assert r.c_A == r.c_F == "a" and r.regret.value == 0.0
+
+
+def test_regret_respects_qmin():
+    df = _ledger({"a": 100.0, "b": 110.0}, {"a": 150.0, "b": 120.0})
+    # a is cheapest failure-free but violates q_min there → c_A = b = c_F, regret 0.
+    df.loc[(df.meta_candidate_key == "a") & (df["mode"] == "failure_free"), f"n_slo__{SLO}"] = 500
+    r = E.regret(df, "E", SLO, 0.9, resamples=200)
+    assert r.c_A == "b" and r.c_F == "b" and r.regret.value == 0.0
+
+
+def test_regret_can_be_negative():
+    # Selection replications prefer b under failures, held-out ones prefer a (= c_A).
+    df = _ledger({"a": 90.0, "b": 100.0}, {"a": 120.0, "b": 150.0})
+    sel = (df.meta_candidate_key == "b") & (df["mode"] == "long_horizon") & (df.split == "selection")
+    df.loc[sel, "cost"] = 100.0
+    r = E.regret(df, "E", SLO, 0.9, resamples=200)
+    assert (r.c_A, r.c_F) == ("a", "b")
+    assert r.regret.value == pytest.approx(-0.03) and r.regret.hi <= 0
+
+
+def test_long_horizon_table_flags():
+    df = _ledger({}, {"a": 100.0}, noise=0.01)
+    t = E.long_horizon_table(df, SLO, resamples=200)
+    row = t.iloc[0]
+    assert row.J == pytest.approx(0.1, rel=0.02) and row.flag_losses_ok and row.flag_cycles_ok and row.flag_ci_ok
+    assert row.usable and row.n_reps == 10
+
+
+def test_first_order_known_answer():
+    ff = pd.DataFrame([_row("a", r, "failure_free", 100.0, 1000, 1000, "FF") for r in range(4)])
+    pairs = []
+    for j in range(6):
+        for k, dc, dn in ((1, 2.0, -10), (2, 5.0, -30)):
+            pid = f"{k}-{j}"
+            pairs.append(dict(pair_id=pid, arm="base", k=k, cost=50.0, **{f"n_slo__{SLO}": 500}))
+            pairs.append(dict(pair_id=pid, arm="event", k=k, cost=50.0 + dc, **{f"n_slo__{SLO}": 500 + dn}))
+    pairs = pd.DataFrame(pairs)
+    r_k = {1: 1e-4, 2: 2e-5, 3: 1e-6}
+    T = 86400.0
+    fo = E.first_order(ff, pairs, r_k, SLO, resamples=100)
+    C = 100 + T * (1e-4 * 2 + 2e-5 * 5)
+    N = 1000 + T * (1e-4 * -10 + 2e-5 * -30)
+    assert fo.C == pytest.approx(C) and fo.N == pytest.approx(N) and fo.J.value == pytest.approx(C / N)
+    assert fo.tail_rate_uncovered == pytest.approx(1e-6) and fo.label == "first-order"
+
+
+def test_reference_stats_stub():
+    with pytest.raises(NotImplementedError, match="spotlab-refstats"):
+        E.run_reference_stats()
+
+
+def test_cvar90_daily_blocks_and_pareto_table():
+    rows = []
+    for rep in range(10, 20):
+        daily = [{"day": d, "partial": d == 3, "cost": 100.0 + 10 * d, "n_slo": {SLO: 100}} for d in range(4)]
+        rows.append(_row("a", rep, "long_horizon", 400.0, 400, 400, "E", "FF", daily=daily, ttft=0.2))
+        rows.append(_row("b", rep, "long_horizon", 300.0, 380, 400, "E", "FF", daily=daily, ttft=2.0))
+        rows.append(_row("c", rep, "long_horizon", 500.0, 380, 400, "E", "FF", daily=daily, ttft=3.0))
+    df = pd.DataFrame(rows)
+    est = E.cvar90(df[df.meta_candidate_key == "a"], SLO, resamples=100)
+    assert est.value == pytest.approx(1.2)  # worst full day (day 2) = 120/100; partial day 3 excluded
+    t = E.pareto(E.pooled_table(df, "E", SLO), "ttft_p99")
+    assert dict(zip(t.meta_candidate_key, t.pareto)) == {"a": True, "b": True, "c": False}
+
+
+def test_robustness_table():
+    base = _ledger({"a": 100.0, "b": 110.0}, {"a": 150.0, "b": 120.0}, noise=0.0)
+    alt = _ledger({}, {"a": 160.0, "b": 125.0})
+    alt["meta_cell"] = "E_alt"
+    flip = _ledger({}, {"a": 110.0, "b": 125.0})
+    flip["meta_cell"] = "E_flip"
+    df = pd.concat([base, alt, flip], ignore_index=True)
+    fail = df["mode"] == "long_horizon"
+    df.loc[fail, "meta_headline_cell"] = "E"
+    df.loc[fail, "meta_robustness_alt"] = df.loc[fail, "meta_cell"].map({"E": "", "E_alt": "victim=count", "E_flip": "notice_lead_s=0"})
+    t = E.robustness_table(df, SLO, 0.9, resamples=100)
+    assert len(t) == 3 and not t.robust.any()
+    assert t.set_index("alternative").loc["victim=count", "decision_agrees"]
+    assert not t.set_index("alternative").loc["notice_lead_s=0", "decision_agrees"]

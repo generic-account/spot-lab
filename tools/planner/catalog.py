@@ -1,0 +1,245 @@
+"""Planner inputs: provider catalog, model registry, IL model math, timing coverage, workload stats."""
+from __future__ import annotations
+
+import json
+import math
+import tomllib
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+REGISTRY = Path(__file__).with_name("registry.toml")
+GIB = float(1 << 30)
+
+BYTES_PER = {
+    "fp32": 4.0, "bf16": 2.0, "fp16": 2.0, "fp8": 1.0, "int8": 1.0,
+    "fp4": 0.5, "mxfp4": 0.5, "nvfp4": 0.5, "int4": 0.5,
+}
+
+
+# ------------------------------------------------------------------------------ provider
+@dataclass(frozen=True)
+class InstanceType:
+    name: str
+    gpu: str
+    gpus: int
+    hbm_gib_per_gpu: float
+    intra_node: str
+    on_demand_per_hour: Optional[float]
+
+
+def load_provider(path: Path) -> Dict[str, InstanceType]:
+    d = tomllib.loads(Path(path).read_text())
+    out = {}
+    for t in d.get("instance_type", []):
+        out[t["name"]] = InstanceType(
+            t["name"], t["gpu"], int(t["gpus"]), float(t["hbm_gib_per_gpu"]), t.get("intra_node", ""),
+            t.get("on_demand_per_hour"),
+        )
+    return out
+
+
+# ------------------------------------------------------------------------------ registry
+def load_registry(path: Path = REGISTRY) -> dict:
+    return tomllib.loads(Path(path).read_text())
+
+
+# ------------------------------------------------------------------------------ IL model
+@dataclass
+class ILModel:
+    name: str
+    max_seq_len: int
+    weight_bytes: float
+    attn_heads: List[int]
+    kv_heads: List[int]
+    routed_experts: Optional[int]
+    # (count, kv_heads, head_dim, bytes, window or None) per attention layer group
+    kv_layers: List[Tuple[int, int, int, float, Optional[int]]]
+    has_non_attention_kv: bool = False
+
+    def kv_bytes(self, tokens: int) -> float:
+        """KV bytes of one sequence of ``tokens`` tokens (all ranks)."""
+        b = 0.0
+        for count, kvh, hd, by, win in self.kv_layers:
+            t = min(tokens, win) if win else tokens
+            b += count * 2 * kvh * hd * by * t
+        return b
+
+
+def load_il_model(path: Path) -> ILModel:
+    d = tomllib.loads(Path(path).read_text())
+    wb = 0.0
+    experts = None
+    for w in d.get("weights", []):
+        wb += float(w.get("resident_params", 0)) * BYTES_PER.get(w.get("precision", "bf16"), 2.0)
+        r = w.get("routing")
+        if r and r.get("routed_experts"):
+            experts = int(r["routed_experts"])
+    heads, kvh, kvl = [], [], []
+    other = False
+    for layer in d.get("layers", []):
+        if layer.get("kind") == "attention" and "kv_heads" in layer:
+            heads.append(int(layer["heads"]))
+            kvh.append(int(layer["kv_heads"]))
+            kvl.append((int(layer.get("count", 1)), int(layer["kv_heads"]), int(layer["head_dim"]),
+                        BYTES_PER.get(layer.get("kv_precision", "bf16"), 2.0), layer.get("window")))
+        else:
+            other = True
+            if "heads" in layer:
+                heads.append(int(layer["heads"]))
+    return ILModel(d.get("name", Path(path).stem), int(d["max_seq_len"]), wb, heads, kvh, experts, kvl, other)
+
+
+def il_gpus_per_node(root: Path, il_hw: str) -> Optional[int]:
+    p = Path(root) / "catalog" / "hardware" / f"{il_hw}.toml"
+    if not p.exists():
+        return None
+    d = tomllib.loads(p.read_text())
+    return (d.get("fabric") or {}).get("gpus_per_node")
+
+
+# ------------------------------------------------------------------------------ coverage
+@dataclass
+class CovTuple:
+    label: str
+    gpu: str
+    backend: str
+    backend_version: str
+    precision: str
+    tp: int
+    ep: int
+    kv_block_size: int
+    usable: bool
+    worker_types: Optional[List[str]]
+    mixed_supported: Optional[bool]
+    fits: Optional[bool]
+    gpu_capacity_gib: Optional[float]
+    weights_gib_per_rank: Optional[float]
+    kv_tokens_per_replica: Optional[int]
+    model_max_context: Optional[int]
+    # (phase, ctx_lo, ctx_hi, silicon_frac); phase "prefill" | "decode"
+    buckets: List[Tuple[str, int, int, float]] = field(default_factory=list)
+    source: str = ""
+    spec_sha: Optional[str] = None
+
+    def silicon_over(self, max_ctx: int) -> Tuple[float, List[str]]:
+        """Min silicon fraction over the buckets the context range [1, max_ctx] reaches."""
+        worst, which = math.inf, []
+        for ph, lo, hi, s in self.buckets:
+            if lo <= max_ctx:
+                if s < worst:
+                    worst = s
+                which.append(f"{ph}[{lo},{hi}]={s:.3f}")
+        return (worst if math.isfinite(worst) else math.nan), which
+
+
+def _buckets_from_points(points, ctx_key, phase, batch1_only=False):
+    by_ctx: Dict[int, float] = {}
+    for p in points or []:
+        if batch1_only and p.get("batch", 1) != 1:
+            continue
+        s = (p.get("fractions") or {}).get("silicon", 0.0)
+        c = int(p[ctx_key])
+        by_ctx[c] = min(by_ctx.get(c, 1.0), s)
+    out, prev = [], 0
+    for c in sorted(by_ctx):
+        out.append((phase, prev + 1, c, by_ctx[c]))
+        prev = c
+    return out
+
+
+def load_coverage(paths: List[Path]) -> List[CovTuple]:
+    out: List[CovTuple] = []
+    for path in paths:
+        path = Path(path)
+        if not path.exists():
+            continue
+        d = json.loads(path.read_text())
+        for t in d.get("tuples", []):  # coverage.json (spotlab.coverage/1)
+            mem = t.get("memory") or {}
+            b = _buckets_from_points(t.get("prefill_points"), "isl", "prefill", batch1_only=True)
+            b += _buckets_from_points(t.get("decode_points"), "context", "decode")
+            out.append(CovTuple(
+                t["label"], t["gpu"], t["backend"], str(t["backend_version"]), t["precision"], int(t["tp"]),
+                int(t["ep"] or 1), int(t["kv_block_size"]), bool(t.get("usable")), t.get("worker_types"),
+                (t.get("mixed") or {}).get("supported"), mem.get("fits"), mem.get("gpu_capacity_gib"),
+                mem.get("weights_gib_per_rank"), mem.get("kv_tokens_per_replica"), t.get("model_max_context"),
+                b, f"{path.name}", (t.get("compile") or {}).get("spec_sha256")))
+        for cand in d.get("candidates", []):  # long_context.json
+            for e in cand.get("entries", []):
+                mem = e.get("memory") or {}
+                b = []
+                for pb in e.get("provenance_by_context", []):
+                    ph = "prefill" if pb["phase"].startswith("prefill") else "decode"
+                    b.append((ph, int(pb["context"][0]), int(pb["context"][1]), float(pb["silicon_frac"])))
+                out.append(CovTuple(
+                    e["label"], e["gpu"], e["backend"], str(e["backend_version"]), "checkpoint", int(e["tp"]),
+                    int(e.get("ep") or 1), int(e["kv_block_size"]), bool(e.get("usable")), None,
+                    None, mem.get("fits"), mem.get("gpu_capacity_gib"), mem.get("weights_gib_per_rank"),
+                    mem.get("kv_tokens_per_replica"), e.get("model_max_context"), b, f"{path.name}"))
+    return out
+
+
+class CoverageIndex:
+    def __init__(self, tuples: List[CovTuple]):
+        self.by_key: Dict[tuple, CovTuple] = {}
+        for t in tuples:
+            k = (t.label, t.gpu, t.backend, t.precision, t.tp, t.ep)
+            # Prefer the first usable entry per key (coverage.json before long_context.json).
+            if k not in self.by_key or (t.usable and not self.by_key[k].usable):
+                self.by_key[k] = t
+
+    def find(self, label, gpu, backend, precision, tp, ep, backend_version=None, kv_block_size=None):
+        t = self.by_key.get((label, gpu, backend, precision, tp, ep))
+        if t is None:
+            return None
+        if backend_version and backend_version not in ("…", "") and t.backend_version != backend_version:
+            return None
+        if kv_block_size and t.kv_block_size != kv_block_size:
+            return None
+        return t
+
+    def __len__(self):
+        return len(self.by_key)
+
+
+# ------------------------------------------------------------------------------ workload
+@lru_cache(maxsize=32)
+def workload_stats(path: str) -> dict:
+    """meta + max unit tokens (max input+output over request-form lines; session form: meta
+    max_context as an upper bound) + duration."""
+    p = Path(path)
+    meta_p = _meta_path(p)
+    meta = json.loads(meta_p.read_text()) if meta_p.exists() else {}
+    max_unit = None
+    if meta.get("schema", "").startswith("workload.request") and p.exists():
+        opener = _open_text(p)
+        mx = 0
+        with opener as f:
+            for line in f:
+                if line.strip():
+                    r = json.loads(line)
+                    mx = max(mx, int(r["input_tokens"]) + int(r["output_tokens"]))
+        max_unit = mx
+    if max_unit is None:
+        max_unit = int(meta.get("max_context", 0)) or None
+    return {"meta": meta, "max_unit_tokens": max_unit, "duration_s": meta.get("duration_s")}
+
+
+def _meta_path(p: Path) -> Path:
+    name = p.name
+    for suf in (".jsonl.zst", ".jsonl"):
+        if name.endswith(suf):
+            return p.with_name(name[: -len(suf)] + ".meta.json")
+    return p.with_suffix(".meta.json")
+
+
+def _open_text(p: Path):
+    if p.name.endswith(".zst"):
+        import io
+
+        import zstandard
+
+        return io.TextIOWrapper(zstandard.ZstdDecompressor().stream_reader(open(p, "rb")), encoding="utf-8")
+    return open(p, encoding="utf-8")
