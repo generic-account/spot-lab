@@ -173,7 +173,7 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     let b_kv = blocks::hashing_block_size(sched.block_size);
     sched.block_size = b_kv;
     sched.max_model_len = Some(model.max_seq_len);
-    let kv_block_bytes = model.kv_storage_bytes(b_kv);
+    let kv_block_bytes = model.kv_block_bytes(b_kv);
     sched.kv_cache_capacity = cfg.kv_blocks * kv_block_bytes;
 
     let mut cluster: ClusterSpec = toml::from_str(&format!("hardware = {:?}", cfg.hardware))
