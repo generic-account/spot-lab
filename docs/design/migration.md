@@ -58,7 +58,7 @@ F4 conclusions that hinge on max-gap must hold under `two_phase`.
     1. If `req.is_finished()`: aborts `Finished`, releases the shell, and leaves the request for this boundary's schedule to complete.
     2. **Tops up** the shell to `blocks_for_context(n_freeze + 1)`: set `shell.num_computed_tokens = n_begin + 1`, then `allocate_blocks(shell, n_freeze − n_begin)`. On failure it aborts `NoCapacity`, releases the shell, and the request keeps decoding at the source.
     3. Removes the request from source `running` (new `Scheduler::take_running(id)`), keeping its source KV hold in the request. Emits any overlap-deferred first token (`overlap_first_tokens`/`prefilled`) now.
-    4. Computes `migration_bytes(n_freeze)` (§3.3) and submits the flow: `Owner::Migration`, class `rec`, id `rec:mig:{req}:{attempt}`, path `handoff_path(src, dst)`, latency `migration_setup_s`, and the per-flow cap per §5 (`handoff_flow_cap`; `None` when "none").
+    4. Computes `migration_bytes(n_freeze)` (§3.3) and submits the flow: `Owner::Migration`, class `rec`, id `rec:mig:{req}:{attempt}`, path `migration_path(src, dst)` (both node NICs on the migration protocol: the hand-off protocol in P/D, the auto-resolved one for a migrating aggregated candidate; else the hand-off route), latency `migration_setup_s`, and the per-flow cap per §5 (`handoff_flow_cap`, default `"protocol"`; `None` when `"none"`).
 - **Delivery** (`deliver_migrated`, in the same step as the flow drain), strictly in this order:
   1. `src.scheduler.release_handed_off(&mut req)`: frees the source hold and resets `kv_leaf`.
   2. Release the dst shell (`free_request(shell)`; remove it from `inbound`).
@@ -198,7 +198,7 @@ At notice, `migrate` every running decode request of the instance, in value-dens
 
 - **Class of each flow:** `Owner::Handoff → handoff`, `Owner::Migration → rec`, `Owner::Worker/Write → offload`, `External` by id prefix (`wl:` / `rec:`).
 - **`Engine::set_worker_deadline`** tags hand-offs leaving a noticed worker.
-- **Per-flow caps:** `[network] handoff_flow_cap = "none" | "protocol"`, default `"none"` (today's behavior). With `"protocol"`, hand-off and `rec` flows get the protocol's single-flow cap.
+- **Per-flow caps:** `[network] handoff_flow_cap = "protocol" | "none"`, default `"protocol"` (realistic): hand-off and `rec` flows get the protocol's single-flow cap (× TP streams). `"none"` (uncapped per flow) is for the IL bit-identity regression and ablations.
 - **Modes** (`[network] sharing`):
 
   | Mode | Behavior |

@@ -206,7 +206,8 @@ pub struct DriverParams {
     /// victims' refund ages are drawn from (schemas §0.5 `ec_age`).
     pub ec_ages: Option<EcAges>,
     /// SPOTLAB: patch 7. Per-flow cap of `rec` flows and of [`Ctx::flow_estimate_s`]
-    /// (`[network] handoff_flow_cap = "protocol"`: the hand-off protocol's single-flow limit),
+    /// (`[network] handoff_flow_cap = "protocol"`, the default: the hand-off or migration protocol's
+    /// single-flow limit × streams),
     /// bytes/s; `None` = uncapped.
     pub rec_flow_cap: Option<f64>,
 }
