@@ -1,5 +1,7 @@
 # Design: planner search v3 (deployment-parameter coverage)
 
+Status: folded into arch.md §10.2 ("Search v3"); kept as reference. Implemented (`tools/planner/search3.py`, `sizing.py`); the shape screen stays deferred.
+
 Status: **v2, FROZEN** (coordinator read 2026-12-02).
 
 - **Inputs:**

@@ -1,5 +1,7 @@
 # Design: speculative decoding / MTP with AISim timing (Tier 2)
 
+Status: folded into arch.md §8.5 ("Speculative decoding"); kept as reference. Implemented as IL patch 16.
+
 Status: **v2, FROZEN.** Review round 1 found 4 critical and 6 major issues; all are folded in.
 
 - **Coordinator decision (M3c):** drafter KV and weights count in capacity by default, labeled. They are off only in exact-check runs.

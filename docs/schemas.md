@@ -211,7 +211,7 @@ Each line is one session. Prefix identities are stored as a **per-session trie**
   - **`group`** = JSON pair `[spawn_id, join_id | null]`. An id is null when that turn lies in another split part.
   - **Requests** are sorted by (`rec_arrival_s`, file order). Every pred and anchor appears earlier.
   - **Validation:** a 3-session fixture plus a 40-session check against AISim replay, with 0 mismatches.
-  - **Block identity is not AISim's.** The session trie uses the trace's session-local `hash_ids` (equal ids ⇒ equal prefix, checked). AISim's agentx lowering (`normalized_hashes`, `first_user_message_blocks`) keys a block by its trace id play-wide only inside the stream's first user message and by (stream, id) after it, modelling the AgentX client re-rendering each stream as its own chat. A request re-sent on another stream (a chain fork) therefore shares only that first message there. On the full corpus this breaks a trace-shared prefix for 0.83% of requests (817 of 98,827; 0.32% of trace-shared prompt tokens), all on cross-stream re-sends (`report-lowering.md`). `tools/validation/agentx_lowering.py matched` builds a session file with AISim's identity for engine parity checks.
+  - **Block identity is not AISim's.** The session trie uses the trace's session-local `hash_ids` (equal ids ⇒ equal prefix, checked). AISim's agentx lowering (`normalized_hashes`, `first_user_message_blocks`) keys a block by its trace id play-wide only inside the stream's first user message and by (stream, id) after it, modelling the AgentX client re-rendering each stream as its own chat. A request re-sent on another stream (a chain fork) therefore shares only that first message there. On the full corpus this breaks a trace-shared prefix for 0.83% of requests (817 of 98,827; 0.32% of trace-shared prompt tokens), all on cross-stream re-sends (`report-lowering.md`). `tools/archive/lowering_audit/agentx_lowering.py matched` (archived) builds a session file with AISim's identity for engine parity checks.
 - **Idle-gap split (`split_idle`).** An idle gap is a recorded interval with **no request in flight on any thread**, longer than G_idle. Splits happen only there.
   - Parts get session ids `<orig>:<k>`.
   - All `rec_arrival_s` of a part are shifted so that its first request is at 0; that request has empty preds.
@@ -380,8 +380,8 @@ provider = "providers/aws.toml"
 backend = "vllm"
 backend_version = "…"
 precision = "bf16"
-database_mode = "SILICON"
-nextn = 0
+database_mode = "SILICON"            # informational (coverage key); the planner does not read it
+nextn = 0                            # informational; speculation is the per-role `spec` axis below
 max_batched_tokens = 8192
 max_num_seqs = 256
 chunk_size = 2048
@@ -424,8 +424,21 @@ pp = [1]
 replicas = [1, 2, 4, 8, 16]
 spot_fraction = [0.0, 0.5, 1.0]
 standby = [0, 1]
-policy = ["drain", "replay", "overprovision_fallback"]
-replace_at = ["kill", "notice"]      # optional candidate dimension; drain / replay only
+dp_attention = [false]               # optional; [false, true] searches DP-attention (patch 2b)
+spec = ["off"]                       # optional speculation axis: "off" | "mtp-<n>" | "eagle3-<n>" | "ngram-<n>" (n 1..3)
+policy = ["drain", "replay", "overprovision_fallback"]   # + "migrate_all" (decode migration, IL patch 8)
+replace_at = ["kill", "notice"]      # optional candidate dimension; drain / replay / migrate_all only
+# migrate_all parameters, each an optional per-candidate axis ([search] or every role's table; absent = run.v2 defaults):
+# max_concurrent_migrations_per_source = [1]   # integer >= 1 | "inf"
+# migration_mode = ["stop_and_copy"]           # | "two_phase"
+# migration_setup_s = [0.005]
+# safety_s = [1.0]
+# p_finish = [0.5]
+
+[speculation]                        # optional; used by roles whose spec != "off"
+acceptance = { mtp = [0.85, 0.3] }   # per method, per position (conditional); default AISim's [0.85, 0.3]
+# acceptance_by_class = { <class> = { <method> = [...] } }, workload_class = "<class>"
+drafter_kv = "counted"               # | "ignored" (exact-check runs only)
 
 [lifecycle]                          # each list is a sweep axis
 pending_s = [15]
@@ -437,11 +450,16 @@ standby_weights_resident = [true]
 [network]
 weight_source_per_client_gbps = ["catalog"]   # default; number | "catalog" | "per_instance"
 weight_source_aggregate_gbps = ["inf"]        # default; number | "inf"
-# deprecated: weight_source_gbps = [10]  (= per-client 10, aggregate "inf")
 deser_gbps = [40]
-parallel_streams = [8]
+parallel_streams = [8]               # integer | "auto" (run.v2 default: ceil(model GB / 4))
+loader = ["streaming"]               # | "download_then_deser"
 burst_s = ["catalog"]
 transport_efficiency = [1.0]
+handoff_protocol = ["auto"]          # P/D hand-offs over the NICs: "auto" | "ip" | "rdma" | "off"
+sharing = ["max_min"]                # patch 7: | "weighted" | "strict_priority" | "edf_within_class"
+# class_weights = { handoff = 1, rec = 1, wl = 1, offload = 1 }   # weighted (defaults shown)
+# class_priority = { handoff = 0, rec = 1, wl = 2, offload = 3 }  # strict_priority / edf (lower first)
+# handoff_flow_cap = "protocol"      # driver default; "none" only for regression / ablations
 
 [environment]
 process = { name = "regime_compound_k2", fit = "data/env/fit.json" }
@@ -491,7 +509,8 @@ alternatives = { victim = ["count"], refund = ["none"], notice_lead_s = [30, 0],
 - **`headline_cells`.** The planner refuses robustness runs unless the spec hash recorded when the first failure run was planned has a non-empty `headline_cells`.
 - **Notice override.** Experiment `[environment].notice` overrides the provider `[notice]`.
 - **Lifecycle defaults.** A top-level `defaults = "experiments/defaults.toml"` (generated from `data/lifecycle/lifecycle_constants.json` by `python -m tools.planner.defaults`) fills omitted `[lifecycle]` / `[network]` axes and resolves the tokens `"default"`, `"low"`, `"high"`, `"warm"`, `"cold"`, `"untuned"` and `"sweep"` (= low, default, high); `init_s` resolves by model id, `boot_s` by `[timing].backend`, `"per_instance"` per candidate instance type.
-- **Weight source.** The planner writes run.v2 `[network] weight_source = { per_client_gbps, aggregate_gbps }`.
+- **Weight source.** The planner writes run.v2 `[network] weight_source = { per_client_gbps, aggregate_gbps }` from `weight_source_per_client_gbps` / `weight_source_aggregate_gbps` (or a run-form `weight_source` table). The former alias `weight_source_gbps` is removed in both experiment specs and run.v2 (an error); the provider-catalog per-type `weight_source_gbps` (§3) is unaffected.
+- **Migration and speculation.** A `migrate_all` candidate carries its parameter values as run.v2 `[policy]`; a role with `spec ≠ "off"` gets `[roles.<role>.spec] { method, nextn, acceptance, drafter_kv }`. A spec value is searched only where the model (registry `mtp_heads`, or LLAMA + `eagle3_draft`) and a coverage tuple support it; otherwise the role is rejected with a `spec_*` reason.
 - **Engines.** The planner writes `[engine].hardware = "auto"` by default; P/D roles that differ get `[engine.prefill]` / `[engine.decode]` (hardware, spec, kv_blocks, scheduler).
 - **Event-conditioned runs.** Both arms carry `[pair]` (pair_id, arm, k, t0_index, t0_s, h_rec_s). With `spotlab-refstats`, the planner computes reference statistics once per (candidate fleet, hazard cell) and points the event arm's `process.age_file` at them.
 - **Optional sections.** For `modes = ["failure_free"]`, `[environment]`, `[robustness]` and `[runs].long_horizon` are optional.
@@ -551,7 +570,9 @@ One directory per run: `runs/<experiment>/<run_id>/`.
 
 ### 6.1 `run.toml`
 
-The expanded single-run config.
+The expanded single-run config (`schema = "run.v2"`). Its keys, defaults and validation are documented in the module doc of `spotlab/src/driver/config.rs` (serde, `deny_unknown_fields`): sections `[engine]` (+ per-role `[engine.prefill]` / `[engine.decode]`), `[workload]`, `[windows]`, `[[slo]]`, `[timeouts]`, `[candidate]` (+ role tables, optional `variant`, `scheduler_profile`), optional `[policy]` (migration parameters), `[lifecycle]`, `[network]` (`weight_source`, `deser_gbps`, `parallel_streams`, `loader`, `burst_s`, `transport_efficiency`, `sharing`, `class_weights`, `class_priority`, `handoff_flow_cap`, `handoff_protocol`), `[environment]`, `[runs]`, optional `[pair]` and `[roles.<role>.spec]`.
+
+`spotlab-run --mode ff <ff.toml> <out_dir>` is a separate, flat failure-free consistency config (workload file, model TOML, IL hardware, tp, dp_attention, replicas, kv_blocks, spec, systems, `[scheduler]`, `[router]`) used by `tools/validation/`; it writes `requests.jsonl`, `summary.json` (`spotlab.ff_summary.v1`) and `manifest.json` (`spotlab.ff_manifest.v1`).
 
 ### 6.2 `manifest.json` and `timing.json`
 
@@ -559,14 +580,15 @@ The expanded single-run config.
 { "schema": "run.v2", "run_id": "…", "experiment": "…", "candidate_id": "…", "env_id": "…",
   "mode": "long_horizon", "rep": 3, "split": "selection | heldout",
   "pair": { "pair_id": "…", "arm": "base | event", "k": 2, "t0_s": 0.0, "t0_index": 0, "victim_ages_s": [], "cost_window": [0.0, 0.0] },
-  "commits": { "spotlab": "…", "aisim": "…+A1", "aic": "…" }, "aic_data_hash": "…", "il_patches": [1, 2, 3, 5, 6], "timing_model": "…",
+  "commits": { "spotlab": "…" }, "il_patches": [1, 2, 3, 4, 5, 6, 10, 11, 12, 14, 15, 16], "timing_model": "aisim | roofline",
   "timing_keys": [], "router": { "entry": "kv_aware", "decode": "kv_aware_decode" },
-  "components": { "workload": {}, "process": {}, "victim": "fraction", "availability": {}, "provider": {}, "policy": "drain" },
-  "pool_universe": [], "seeds": { "run": 0 }, "consumed": { "pool_events": 0, "releases": 0 },
-  "status": "ok | infeasible(<reason>) | error" }
+  "components": { "workload": {}, "process": {}, "victim": "fraction", "availability": {}, "provider": {}, "policy": "drain",
+                  "replace_at": null, "weight_load": {}, "engine": {}, "flow_sharing": {}, "handoff": {} },
+  "pool_universe": [], "seeds": { "run": 0, "seed_base": 0 }, "consumed": { "pool_events": 0, "releases": 0 },
+  "status": "ok | infeasible(<reason>) | error", "warnings": [] }
 ```
 
-`pair` is present only for event-conditioned runs. `timing.json` holds `wall_s`, `sim_s` and peak RSS, and is excluded from determinism checks.
+`pair` is present only for event-conditioned runs. `commits` currently records only the spotlab build (`SPOTLAB_GIT_SHA`); AISim and AIC provenance come from the compiled spec and its sidecar. `candidate_id` hashes `[candidate]`, plus `[policy]` when present (migration parameters); `env_id` hashes `[environment]`, `[lifecycle]`, `[network]` and `provider`. `il_patches` is the driver's `IL_PATCHES` list. `timing.json` holds `wall_s`, `sim_s` and peak RSS, and is excluded from determinism checks.
 
 ### 6.3 `summary.json` (always written; the estimator input)
 

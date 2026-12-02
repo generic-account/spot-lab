@@ -13,7 +13,6 @@
 - **Disk use:** each worktree's `target-sim/` is a full build tree (several GB). `.sccache/` is capped at 30 GB.
 - **Pruning:** `rm -rf <worktree>/target-sim` for a worktree you no longer need (a rebuild is fast thanks to sccache). Inspect the cache with `~/.cargo/bin/sccache --show-stats`; `sccache --zero-stats` resets counters; deleting `.sccache/` empties the cache.
 - **Fallback:** if sccache is not installed the script warns and uses the legacy scheme (shared `target-shared/`, global lock, clean on worktree switch).
-- **`target-shared/` is obsolete.** The coordinator will remove it once no worktree still uses the old script. Do not use it.
 
 ## Python
 
