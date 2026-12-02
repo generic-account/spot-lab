@@ -27,7 +27,7 @@ use spotlab_core::workload::sources::{
     SessionFormSource, Window,
 };
 use spotlab_core::{
-    key_hash, Availability, Catalog, DeadlineAction, EnvironmentProcess, EventStream, InstanceSlot,
+    key_hash, Availability, Catalog, DeadlineAction, EnvironmentProcess, InstanceSlot,
     InstanceTypeSpec, IntraNode, KeyNs, KeyPart, LeadMixture, Market, PoolKey, ProviderModel,
     ProviderSpec, Role, VictimModel,
 };

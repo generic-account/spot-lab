@@ -279,28 +279,43 @@ fn begin_refuses_bad_preconditions_and_no_capacity() {
 // ----------------------------------------------------------------------
 // Aborts before the freeze
 
-/// The request finishes at the boundary its freeze would take: the
-/// migration aborts `Finished`, the shell goes, and it completes on its
-/// source.
+/// A queued request finishes while it waits behind its source's head: at
+/// the next boundary its migration aborts `Finished`, the shell goes, and it
+/// completes on its source. (A request whose final pass is in flight is not
+/// a decoding request any more: `begin_migration` refuses it.)
 #[test]
 fn a_request_finishing_before_its_freeze_aborts_finished() {
-    let mut e = pd(1e9);
-    e.submit(Request::new("a".into(), 0, 0.0, 1000, 21));
-    // Its last token's pass is in flight: it is finished at the next boundary.
-    decode_until(&mut e, "a", 21);
+    let mut e = pd(1e8);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 400));
+    e.submit(Request::new("x".into(), 0, 0.0, 1000, 2));
+    e.submit(Request::new("b".into(), 0, 0.0, 1000, 40));
+    decode_until(&mut e, "b", 5);
     let src = e.request_worker("a").unwrap();
+    assert_eq!(e.request_worker("b"), Some(src));
     let dst = other(&e, src);
     e.begin_migration("a", dst, 1).unwrap();
+    e.begin_migration("b", dst, 2).unwrap();
     let outs = run(&mut e);
-    let ev = migs(&outs);
-    assert_eq!(ev.len(), 1);
+    let ev: Vec<_> = migs(&outs).into_iter().filter(|m| m.req_id == "b").collect();
+    assert_eq!(ev.len(), 1, "{ev:?}");
     assert!(matches!(
         ev[0].kind,
         MigrationEventKind::Aborted { reason: MigrationAbortReason::Finished, .. }
     ));
     let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
-    assert_eq!(done[0].worker, Some(src.0));
+    let b = done.iter().find(|d| d.request_id == "b").unwrap();
+    assert_eq!((b.worker, b.num_output_tokens), (Some(src.0), 40));
     assert_eq!(inbound(&e, dst), 0);
+}
+
+#[test]
+fn begin_refuses_a_request_whose_final_pass_is_in_flight() {
+    let mut e = pd(1e9);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 21));
+    decode_until(&mut e, "a", 21);
+    let src = e.request_worker("a").unwrap();
+    let r = e.begin_migration("a", other(&e, src), 1).unwrap_err();
+    assert_eq!(r.reason, MigrationAbortReason::Precondition);
 }
 
 /// Preempted (its KV lost) before the freeze: aborts `Preempted`.
@@ -338,7 +353,7 @@ fn a_request_preempted_before_its_freeze_aborts_preempted() {
 fn top_up_failure_aborts_no_capacity_and_the_request_stays() {
     let mut e = pd(2e8);
     e.submit(Request::new("a".into(), 0, 0.0, 1000, 400));
-    e.submit(Request::new("x".into(), 0, 0.0, 1000, 400));
+    e.submit(Request::new("x".into(), 0, 0.0, 1000, 2));
     e.submit(Request::new("b".into(), 0, 0.0, 1000, 400));
     decode_until(&mut e, "b", 2);
     decode_until(&mut e, "a", 2);

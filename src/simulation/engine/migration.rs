@@ -145,6 +145,23 @@ impl std::fmt::Display for MigrationRefused {
     }
 }
 
+/// SPOTLAB: patch 8. The context a migration's destination shell is sized
+/// for, at begin and at the freeze's top-up, for a request with `n`
+/// computed positions: its context plus the next decode position. The one
+/// place a later patch extends (migration.md Amendment A1: `+ nextn +
+/// L_ahead` for speculative decoding).
+pub(crate) fn shell_tokens(n: u32) -> u32 {
+    n + 1
+}
+
+/// SPOTLAB: patch 8. Delivery step 3: the per-request state reset before a
+/// migrated request lands on its destination (no draft pending there). The
+/// one place a later patch sets a landing flag (Amendment A1 `spec_pad`).
+fn prepare_landing(req: &mut Request) {
+    req.pending_draft_len = 0;
+    req.pending_round_commits = None;
+}
+
 #[derive(Debug)]
 enum Stage {
     /// Shell held; the request decodes on its source.
@@ -347,11 +364,14 @@ impl Engine {
         if !d
             .worker_mut(dst_slot)
             .scheduler
-            .reserve_inbound(&req, n_begin + 1)
+            .reserve_inbound(&req, shell_tokens(n_begin))
         {
             return Err(MigrationRefused {
                 reason: MigrationAbortReason::NoCapacity,
-                message: format!("{dst} cannot hold {req_id}'s {} positions", n_begin + 1),
+                message: format!(
+                    "{dst} cannot hold {req_id}'s {} positions",
+                    shell_tokens(n_begin)
+                ),
             });
         }
         d.router.on_routed(&req, dst, now);
@@ -592,7 +612,7 @@ impl Engine {
         let grown = self.topology.pools[pool]
             .worker_mut(dst_slot)
             .scheduler
-            .top_up_inbound(&req_id, n + 1);
+            .top_up_inbound(&req_id, shell_tokens(n));
         self.flush_kv_events(pool, dst_slot);
         if !grown {
             self.abort_migration(id, MigrationAbortReason::NoCapacity, false);
@@ -704,8 +724,7 @@ impl Engine {
             .release_inbound(&m.req_id);
         // 3. The request lands in what the shell held.
         req.worker = Some(m.dst.0);
-        req.pending_draft_len = 0;
-        req.pending_round_commits = None;
+        prepare_landing(&mut req);
         let got = p
             .worker_mut(m.dst_slot)
             .scheduler
@@ -945,7 +964,7 @@ impl Engine {
         let r = s.running().iter().find(|r| r.request_id == req_id)?;
         Some(
             s.kv_cache_manager()
-                .blocks_for_context(r.num_computed_tokens + 1) as u64,
+                .blocks_for_context(shell_tokens(r.num_computed_tokens)) as u64,
         )
     }
 

@@ -341,7 +341,11 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
     let n_active = fx.fleet.iter().filter(|f| !f.standby).count() as u32;
     let engine = Engine::new(
         Topology::aggregated(
-            cluster_nic_h(n_active, fx.net.map(|(t, ip, _)| (t, ip)), fx.nic_handoff),
+            if fx.nic_handoff {
+                cluster_nic_h(n_active, fx.net.map(|(t, ip, _)| (t, ip)), true)
+            } else {
+                cluster_nic(n_active, fx.net.map(|(t, ip, _)| (t, ip)))
+            },
             model(),
             {
                 let mut s = scheduler(fx.max_num_seqs);
