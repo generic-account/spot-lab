@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from . import speculation as S
 from .catalog import GIB, CoverageIndex, ILModel, InstanceType, il_gpus_per_node
 
 
@@ -31,6 +32,10 @@ class RoleChoice:
     # IL ParallelConfig.dp_attention: attention data-parallel over the `tp` GPUs (tp ranks, each
     # holding its own sequences' full-head KV); experts still shard by `ep` | `tp` (patch 2b).
     dp_attention: bool = False
+    # Speculative decoding (planner `spec` axis, docs/design/specdec.md): "off" | "mtp-<n>" |
+    # "eagle3-<n>" | "ngram-<n>". Not part of `[candidate.<role>]`: the run gets
+    # `[roles.<role>.spec]` instead.
+    spec: str = "off"
 
     def table(self) -> dict:
         """The run.v2 `[candidate.<role>]` table (floats stay floats for stable ids). `dp_attention`
@@ -63,6 +68,10 @@ class Context:
     # catalog + GPU spec; no per-shape IL hardware TOML). "registry": the registry's IL hardware
     # name is written and its gpus_per_node must equal the instance's GPUs.
     il_hardware_mode: str = "auto"
+    # experiment `[speculation]` (acceptance table, drafter_kv) and the model's EAGLE-3 draft
+    # checkpoint config.json (registry `eagle3_draft_config`), if any.
+    speculation: dict = field(default_factory=dict)
+    eagle3_draft_config: Optional[dict] = None
 
 
 @dataclass
@@ -80,6 +89,15 @@ def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
         return RoleResult(False, [f"type_not_in_catalog:{rc.instance_type}"])
     der["gpu"] = t.gpu
     der["gpus_per_instance"] = t.gpus
+    # --- speculative decoding: model support (coverage gating below)
+    spec_key = S.coverage_key(rc.spec)
+    if spec_key[0] is not None:
+        der["spec"] = rc.spec
+        why = S.unsupported(ctx.model_entry, rc.spec)
+        if why:
+            reasons.append(why)
+        if rc.role == "prefill" and spec_key[0] == "ngram":
+            reasons.append("spec_unsupported:ngram_on_prefill")
     if t.on_demand_per_hour is None:
         reasons.append("type_has_no_price")
     if rc.pp != 1:
@@ -155,9 +173,10 @@ def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
     cov = None
     if ctx.coverage is not None:
         cov = ctx.coverage.find(ctx.model_entry.get("coverage_label"), t.gpu, tm.get("backend", "vllm"), prec,
-                                rc.tp, rc.ep, tm.get("backend_version"), tm.get("kv_block_size"))
+                                rc.tp, rc.ep, tm.get("backend_version"), tm.get("kv_block_size"), spec=spec_key)
         if cov is None:
-            reasons.append(f"no_coverage_tuple:{ctx.model_entry.get('coverage_label')}/{t.gpu}/tp{rc.tp}/ep{rc.ep}/{prec}")
+            reasons.append(f"no_coverage_tuple:{ctx.model_entry.get('coverage_label')}/{t.gpu}/tp{rc.tp}/ep{rc.ep}/{prec}"
+                           + (f"/{rc.spec}" if spec_key[0] else ""))
         else:
             der["coverage_source"] = cov.source
             der["spec_sha"] = cov.spec_sha
@@ -216,6 +235,22 @@ def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
             reasons.append("hbm_fit:weights")
         elif need > free:
             reasons.append(f"hbm_fit:kv_one_max_unit:{need / GIB:.1f}GiB>{free / GIB:.1f}GiB")
+    # --- drafter KV and weights in the capacity (specdec §3.7; labeled `drafter_kv`)
+    if spec_key[0] is not None and der.get("kv_tokens_per_replica") is not None:
+        mode = S.drafter_kv_mode({"speculation": ctx.speculation})
+        der["drafter_kv"] = mode
+        if mode == "counted":
+            dcfg = ctx.eagle3_draft_config if spec_key[0] == "eagle3" else None
+            if spec_key[0] == "eagle3" and dcfg is None:
+                reasons.append("spec_unsupported:eagle3_no_draft_config")
+            else:
+                kv_extra, wbytes = S.drafter_bytes(ctx.model, spec_key[0], dcfg)
+                tp = max(rc.tp, 1)
+                per_tok = ctx.model.kv_bytes(1) / (1 if rc.dp_attention else tp)
+                der["drafter_kv_bytes_per_token"] = kv_extra
+                der["drafter_weight_bytes"] = wbytes
+                der["kv_tokens_per_replica"] = S.adjust_capacity(
+                    int(der["kv_tokens_per_replica"]), per_tok, 1 if rc.dp_attention else tp, kv_extra, wbytes)
     kvb = int(tm.get("kv_blocks", 0) or 0)
     der["kv_blocks"] = kvb if kvb > 0 else int(der.get("kv_tokens_per_replica", 0)) // b_kv
     return RoleResult(not reasons, reasons, der)

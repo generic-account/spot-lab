@@ -9,6 +9,11 @@
 #   family         = "dense" | "moe" (dense forces ep = 1)
 #   lifecycle_key  = per_model_vllm key in data/lifecycle/lifecycle_constants.json (init_s by
 #                    model, experiments/defaults.toml); absent = the generic init_s default
+#   Speculative decoding (planner `spec` axis, docs/design/specdec.md):
+#   mtp_heads      = MTP modules in the checkpoint (absent/0: no mtp-<n> candidates)
+#   arch           = AISim model family; EAGLE-3 is priceable for "LLAMA" only
+#   eagle3_draft   = EAGLE-3 draft checkpoint id; eagle3_draft_config = its config.json
+#                    (relative to the data root), for the drafter's KV and weights
 
 [models."llama-3.1-8b"]
 coverage_label = "llama3.1-8b"
@@ -16,6 +21,9 @@ il_toml = "catalog/models/llama-3.1-8b-instruct.toml"
 precision = { bf16 = "checkpoint", fp8 = "fp8" }
 family = "dense"
 lifecycle_key = "llama3_8b_bf16_tp1"
+arch = "LLAMA"
+eagle3_draft = "yuhuili/EAGLE3-LLaMA3.1-Instruct-8B"
+eagle3_draft_config = "data/vendor/eagle3/llama3.1-8b-eagle3.config.json"
 
 [models."llama-3.1-70b"]
 coverage_label = "llama3.1-70b"
@@ -23,6 +31,7 @@ il_toml = "spotlab/configs/models/llama-3.1-70b.toml"   # 128k context (arch §1
 precision = { bf16 = "checkpoint" }
 family = "dense"
 lifecycle_key = "llama3_70b_bf16_tp8"
+arch = "LLAMA"
 
 [models."gpt-oss-120b"]
 coverage_label = "gpt-oss-120b"
@@ -42,6 +51,7 @@ il_toml = "spotlab/configs/models/deepseek-v4-flash-fp8.toml"
 precision = { fp8 = "checkpoint" }
 family = "moe"
 lifecycle_key = "deepseek_v4_flash_fp8_tp8"
+mtp_heads = 1
 
 [models."deepseek-v4-flash"]   # alias of dsv4-flash-fp8 (DeepSeek-V4-Flash, FP8 checkpoint)
 coverage_label = "dsv4-flash-fp8"
@@ -49,6 +59,7 @@ il_toml = "spotlab/configs/models/deepseek-v4-flash-fp8.toml"
 precision = { fp8 = "checkpoint" }
 family = "moe"
 lifecycle_key = "deepseek_v4_flash_fp8_tp8"
+mtp_heads = 1
 
 # AIC system name (provider `gpu`) -> IL hardware catalog name. GPUs listed here have a GPU spec,
 # so [engine].hardware = "auto" (the planner default) lets spotlab-run derive the IL hardware from

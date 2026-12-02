@@ -131,6 +131,11 @@ class CovTuple:
     buckets: List[Tuple[str, int, int, float]] = field(default_factory=list)
     source: str = ""
     spec_sha: Optional[str] = None
+    # Speculative decoding of the compiled spec (specdec §3.3: the timing key gains spec_method and
+    # the draft checkpoint id next to nextn). nextn 0 = none.
+    nextn: int = 0
+    spec_method: Optional[str] = None
+    draft_checkpoint: Optional[str] = None
 
     def silicon_over(self, max_ctx: int) -> Tuple[float, List[str]]:
         """Min silicon fraction over the buckets the context range [1, max_ctx] reaches."""
@@ -181,6 +186,13 @@ def _buckets_from_points(points, ctx_key, phase, batch1_only=False):
     return out
 
 
+def _spec_fields(t: dict) -> dict:
+    nextn = int(t.get("nextn") or (t.get("key") or {}).get("nextn") or 0)
+    method = t.get("spec_method") or (t.get("key") or {}).get("spec_method")
+    return {"nextn": nextn, "spec_method": (method or "mtp") if nextn else None,
+            "draft_checkpoint": t.get("draft_checkpoint") or (t.get("key") or {}).get("draft_checkpoint")}
+
+
 def load_coverage(paths: List[Path]) -> List[CovTuple]:
     out: List[CovTuple] = []
     for path in paths:
@@ -197,7 +209,8 @@ def load_coverage(paths: List[Path]) -> List[CovTuple]:
                 int(t["ep"] or 1), int(t["kv_block_size"]), bool(t.get("usable")), t.get("worker_types"),
                 (t.get("mixed") or {}).get("supported"), mem.get("fits"), mem.get("gpu_capacity_gib"),
                 mem.get("weights_gib_per_rank"), mem.get("kv_tokens_per_replica"), t.get("model_max_context"),
-                b, f"{path.name}", (t.get("compile") or {}).get("spec_sha256")))
+                b, f"{path.name}", (t.get("compile") or {}).get("spec_sha256"),
+                **_spec_fields(t)))
         for cand in d.get("candidates", []):  # long_context.json
             for e in cand.get("entries", []):
                 mem = e.get("memory") or {}
@@ -217,13 +230,15 @@ class CoverageIndex:
     def __init__(self, tuples: List[CovTuple]):
         self.by_key: Dict[tuple, CovTuple] = {}
         for t in tuples:
-            k = (t.label, t.gpu, t.backend, t.precision, t.tp, t.ep)
+            k = (t.label, t.gpu, t.backend, t.precision, t.tp, t.ep, t.spec_method, t.nextn)
             # Prefer the first usable entry per key (coverage.json before long_context.json).
             if k not in self.by_key or (t.usable and not self.by_key[k].usable):
                 self.by_key[k] = t
 
-    def find(self, label, gpu, backend, precision, tp, ep, backend_version=None, kv_block_size=None):
-        t = self.by_key.get((label, gpu, backend, precision, tp, ep))
+    def find(self, label, gpu, backend, precision, tp, ep, backend_version=None, kv_block_size=None,
+             spec=(None, 0)):
+        """`spec` = (spec_method, nextn); (None, 0) = no speculation."""
+        t = self.by_key.get((label, gpu, backend, precision, tp, ep, spec[0], int(spec[1])))
         if t is None:
             return None
         if backend_version and backend_version not in ("…", "") and t.backend_version != backend_version:

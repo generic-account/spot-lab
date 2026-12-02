@@ -30,6 +30,7 @@ import tomli_w
 
 from . import catalog as C
 from . import defaults as DF
+from . import speculation as SP
 from .feasibility import Context, RoleChoice, RoleResult, check_pair, check_role
 from .ids import canonical_json, id_of, rep_seed, split_of
 
@@ -198,6 +199,7 @@ class Candidate:
 
 def _role_choices(role: str, s: dict, family: str) -> List[RoleChoice]:
     out = []
+    specs = SP.values(s)
     tps = _as_list(s.get("tp", [1]))
     for it, tp in itertools.product(_as_list(s["instance_types"]), tps):
         ep_spec = s.get("ep", [1])
@@ -207,11 +209,13 @@ def _role_choices(role: str, s: dict, family: str) -> List[RoleChoice]:
             eps = [d for d in range(1, tp + 1) if tp % d == 0]
         else:
             eps = _as_list(ep_spec)
-        for ep, pp, rep, sf, sb, dpa in itertools.product(eps, _as_list(s.get("pp", [1])), _as_list(s["replicas"]),
-                                                          _as_list(s.get("spot_fraction", [0.0])),
-                                                          _as_list(s.get("standby", [0])),
-                                                          _as_list(s.get("dp_attention", [False]))):
-            out.append(RoleChoice(role, it, int(tp), int(ep), int(pp), int(rep), float(sf), int(sb), bool(dpa)))
+        for ep, pp, rep, sf, sb, dpa, sp in itertools.product(eps, _as_list(s.get("pp", [1])),
+                                                              _as_list(s["replicas"]),
+                                                              _as_list(s.get("spot_fraction", [0.0])),
+                                                              _as_list(s.get("standby", [0])),
+                                                              _as_list(s.get("dp_attention", [False])), specs):
+            out.append(RoleChoice(role, it, int(tp), int(ep), int(pp), int(rep), float(sf), int(sb), bool(dpa),
+                                  str(sp)))
     return out
 
 
@@ -259,6 +263,13 @@ def _pd_ok(p: RoleChoice, d: RoleChoice, ratio: str) -> bool:
     return p.replicas * b == d.replicas * a
 
 
+def _id_table(table: dict, roles: Dict[str, RoleChoice]) -> dict:
+    """The table a candidate id hashes: `[candidate]`, plus the speculation of each role that
+    speculates (absent when none does, so existing ids are unchanged)."""
+    spec = {r: rc.spec for r, rc in roles.items() if rc.spec != "off"}
+    return dict(table, spec=spec) if spec else table
+
+
 def enumerate_candidates(spec: dict, ctx: Context) -> List[Candidate]:
     search = spec["search"]
     family = ctx.model_entry.get("family", "dense")
@@ -285,7 +296,7 @@ def enumerate_candidates(spec: dict, ctx: Context) -> List[Candidate]:
                 for pol in policies:
                     r = res(rc)
                     table = dict(pol, aggregated=rc.table())
-                    out.append(Candidate(id_of(table), table, {"aggregated": rc}, {"aggregated": r}, r.ok,
+                    out.append(Candidate(id_of(_id_table(table, {"aggregated": rc})), table, {"aggregated": rc}, {"aggregated": r}, r.ok,
                                          [f"aggregated:{x}" for x in r.reasons]))
         else:
             ratios = _as_list(search.get("pd_ratio", [])) or [None]
@@ -302,7 +313,8 @@ def enumerate_candidates(spec: dict, ctx: Context) -> List[Candidate]:
                         table = dict(pol, prefill=p.table(), decode=d.table())
                         if ratio is not None:
                             table["pd_ratio"] = ratio
-                        out.append(Candidate(id_of(table), table, {"prefill": p, "decode": d},
+                        out.append(Candidate(id_of(_id_table(table, {"prefill": p, "decode": d})), table,
+                                             {"prefill": p, "decode": d},
                                              {"prefill": rp, "decode": rd}, not reasons, reasons))
     out.sort(key=lambda c: c.key)
     return out
@@ -963,6 +975,11 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
         "environment": cell.ff_env_section() if ff else cell.env_section(),
         "runs": {"artifacts": dict(spec["runs"].get("artifacts") or {})},
     }
+    # Speculative decoding: run.v2 `[roles.<role>.spec]` (specdec §3.1).
+    entry = C.load_registry()["models"][spec["model"]]
+    roles = {r: {"spec": SP.role_table(spec, entry, rc.spec)} for r, rc in cand.roles.items() if rc.spec != "off"}
+    if roles:
+        cfg["roles"] = roles
     return cfg
 
 
@@ -1015,7 +1032,13 @@ def build_context(spec: dict, opts: Options) -> Context:
     tuples = C.load_coverage(cov_paths)
     cov = C.CoverageIndex(tuples) if tuples else None
     wl = C.workload_stats(str(resolve(opts, spec["workload"]["file"])))
-    return Context(opts.root, types, il, entry, cov, spec["timing"], wl, reg, il_hardware_mode=opts.il_hardware)
+    draft_cfg = None
+    if entry.get("eagle3_draft_config"):
+        p = Path(entry["eagle3_draft_config"])
+        p = p if p.is_absolute() else opts.data_root / p
+        draft_cfg = json.loads(p.read_text()) if p.exists() else None
+    return Context(opts.root, types, il, entry, cov, spec["timing"], wl, reg, il_hardware_mode=opts.il_hardware,
+                   speculation=dict(spec.get("speculation") or {}), eagle3_draft_config=draft_cfg)
 
 
 def options_dict(opts: Options) -> dict:

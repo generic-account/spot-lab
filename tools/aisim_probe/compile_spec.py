@@ -14,6 +14,14 @@ The spec's ``engine.systems_path`` is cleared before encoding so that the
 authoritative (a set ``systems_path`` would silently override it). A JSON
 sidecar ``<out>.json`` records the tuple, the resolved backend version, the
 spec's SHA-256 and the systems_path that was cleared.
+
+SPOTLAB: patch 16 (spec). Speculative schemes (docs/design/specdec.md §3.3):
+``--spec-method mtp`` compiles ``nextn`` (the MTP module inside the generation
+ops); ``eagle3`` and ``ngram`` compile AISim's canonical ``speculation`` cost
+identity (``{"kind", "params": {"num_speculative_tokens": nextn}}``, plus the
+draft checkpoint id and its parsed ``config.json`` for EAGLE-3), exactly as
+``aisim predict`` builds it from an engine ``speculation`` block. The timing
+key gains ``spec_method`` and ``draft_checkpoint`` next to ``nextn``.
 """
 
 from __future__ import annotations
@@ -40,8 +48,13 @@ def compile_spec(
     kv_block_size: int | None = None,
     systems_path: str | None = None,
     gemm_quant_mode: str | None = None,
+    spec_method: str | None = None,
+    draft_checkpoint: str | None = None,
+    draft_config: dict | None = None,
 ) -> tuple[bytes, dict]:
     """Return (bincode spec bytes with systems_path cleared, metadata)."""
+    speculation = speculation_cost_config(spec_method, nextn, draft_checkpoint, draft_config)
+    compile_nextn = nextn if speculation is None else 0
     import aisim_core
     from aisim_core.sdk.engine import compile_engine
 
@@ -67,7 +80,8 @@ def compile_spec(
             attention_dp_size=attention_dp,
             moe_tp_size=moe_tp,
             moe_ep_size=moe_ep,
-            nextn=nextn,
+            nextn=compile_nextn,
+            **({"speculation": speculation} if speculation is not None else {}),
             kv_block_size=kv_block_size,
             systems_path=systems_path,
             # e.g. "fp8": dynamic FP8 GEMMs on a BF16 checkpoint (coverage label *-fp8dyn).
@@ -86,6 +100,9 @@ def compile_spec(
         "moe_tp": moe_tp,
         "moe_ep": moe_ep,
         "nextn": nextn,
+        "spec_method": spec_method if nextn else None,
+        "draft_checkpoint": draft_checkpoint,
+        "speculation": speculation,
         "kv_block_size": kv_block_size,
         "gemm_quant_mode": gemm_quant_mode,
         **captured,
@@ -93,6 +110,30 @@ def compile_spec(
         "spec_bytes": len(spec),
     }
     return bytes(spec), meta
+
+
+def speculation_cost_config(
+    spec_method: str | None, nextn: int, draft_checkpoint: str | None, draft_config: dict | None
+) -> dict | None:
+    """AISim's canonical speculation cost identity for a non-MTP scheme (None for MTP / none)."""
+    if spec_method in (None, "none", "mtp"):
+        if draft_checkpoint is not None:
+            raise ValueError("draft_checkpoint needs spec_method eagle3")
+        return None
+    if not 1 <= nextn <= 5:
+        raise ValueError(f"spec_method {spec_method} needs nextn in 1..=5, got {nextn}")
+    if spec_method == "ngram":
+        if draft_checkpoint is not None:
+            raise ValueError("ngram has no draft checkpoint")
+        return {"kind": "ngram", "params": {"num_speculative_tokens": nextn}}
+    if spec_method == "eagle3":
+        if draft_checkpoint is None:
+            raise ValueError("eagle3 needs draft_checkpoint")
+        out = {"kind": "eagle3", "params": {"num_speculative_tokens": nextn}, "draft_model_path": draft_checkpoint}
+        if draft_config is not None:
+            out["draft_config"] = draft_config
+        return out
+    raise ValueError(f"spec_method {spec_method!r}: mtp | eagle3 | ngram")
 
 
 def main() -> int:
@@ -113,6 +154,9 @@ def main() -> int:
         help="AIC systems root used to compile (default: $AICONFIGURATOR_SYSTEMS_PATH); cleared in the spec",
     )
     parser.add_argument("--gemm-quant-mode", help='GEMM precision override, e.g. "fp8" (dynamic FP8)')
+    parser.add_argument("--spec-method", choices=["mtp", "eagle3", "ngram"], help="speculative scheme (with --nextn)")
+    parser.add_argument("--draft-checkpoint", help="eagle3: draft checkpoint id (HF repo id)")
+    parser.add_argument("--draft-config", type=Path, help="eagle3: the draft checkpoint's config.json (offline)")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
@@ -129,6 +173,9 @@ def main() -> int:
         kv_block_size=args.kv_block_size,
         systems_path=args.systems_path,
         gemm_quant_mode=args.gemm_quant_mode,
+        spec_method=args.spec_method,
+        draft_checkpoint=args.draft_checkpoint,
+        draft_config=json.loads(args.draft_config.read_text()) if args.draft_config else None,
     )
     args.out.write_bytes(spec)
     args.out.with_suffix(args.out.suffix + ".json").write_text(json.dumps(meta, indent=2) + "\n")
