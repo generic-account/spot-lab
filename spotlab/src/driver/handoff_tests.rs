@@ -274,6 +274,7 @@ fn handoffs_contend_with_a_weight_load_on_the_same_nic() {
                     start: 0.0,
                     end: None,
                     cancelled: false,
+                    moved: None,
                 });
             }
         }
