@@ -134,7 +134,7 @@ def analyze(d: Path) -> dict:
         "bill_check": {"summary": cost, "sum_instances": inst_total, "sum_daily": daily_total},
         "instances": len(insts),
         "timelines": timelines,
-        "weight_load_s": m["components"]["weight_load_s"],
+        "weight_load": m["components"].get("weight_load", m["components"].get("weight_load_s")),
         "wall_s": t["wall_s"], "sim_s": t["sim_s"], "peak_rss_kib": t["peak_rss_kib"],
         "window": [w0, w1],
     }

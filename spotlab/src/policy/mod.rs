@@ -11,14 +11,43 @@ use spotlab_core::{
     RecoveryPolicy, RequestId, Time,
 };
 
-/// Builds a policy by its experiment name.
-pub fn by_name(name: &str, standby_weights_resident: bool) -> Result<Box<dyn RecoveryPolicy>, String> {
-    match name {
-        "drain" => Ok(Box::new(Drain::default())),
-        "replay" => Ok(Box::new(Replay::default())),
-        "overprovision_fallback" => Ok(Box::new(OverprovisionFallback::new(
+/// When `Drain` and `Replay` launch the replacement of a lost instance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReplaceAt {
+    /// At the provider's kill (the original behavior).
+    #[default]
+    Kill,
+    /// At the notice, so the replacement boots and loads during the lead; a zero-lead loss is
+    /// still replaced at its kill.
+    Notice,
+}
+
+impl std::str::FromStr for ReplaceAt {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "kill" => Ok(ReplaceAt::Kill),
+            "notice" => Ok(ReplaceAt::Notice),
+            _ => Err(format!("replace_at {s:?}: expected \"kill\" or \"notice\"")),
+        }
+    }
+}
+
+/// Builds a policy by its experiment name. `replace_at` applies to `drain` and `replay` only.
+pub fn by_name(
+    name: &str,
+    standby_weights_resident: bool,
+    replace_at: Option<ReplaceAt>,
+) -> Result<Box<dyn RecoveryPolicy>, String> {
+    match (name, replace_at) {
+        ("drain", r) => Ok(Box::new(Drain::new(r.unwrap_or_default()))),
+        ("replay", r) => Ok(Box::new(Replay::new(r.unwrap_or_default()))),
+        ("overprovision_fallback", None) => Ok(Box::new(OverprovisionFallback::new(
             standby_weights_resident,
         ))),
+        ("overprovision_fallback", Some(_)) => {
+            Err("replace_at applies to the drain and replay policies only".into())
+        }
         _ => Err(format!("unknown policy {name:?}")),
     }
 }
@@ -66,25 +95,35 @@ fn launch_or_retry(ctx: &mut dyn Ctx, retries: &mut Retries, req: LaunchRequest)
     }
 }
 
-/// `Drain`: finish in-flight work until the kill (the driver already stopped admission and
-/// re-routed unstarted requests at the notice); the remainder is replayed by the buffer. A
-/// replacement is launched at the kill.
+/// One-for-one replacement of lost instances at the kill or at the notice ([`ReplaceAt`]);
+/// shared by [`Drain`] and [`Replay`].
 #[derive(Default)]
-pub struct Drain {
+struct Replacer {
+    at: ReplaceAt,
     retries: Retries,
+    /// Noticed instances already replaced at their notice.
+    replaced: BTreeSet<InstanceId>,
 }
 
-impl RecoveryPolicy for Drain {
-    fn name(&self) -> &'static str {
-        "drain"
-    }
-    fn on_notice(&mut self, _ctx: &mut dyn Ctx, _inst: InstanceId, _deadline: Time) {}
-    fn on_kill(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _f: &[RequestId], _lz: bool) {
+impl Replacer {
+    fn replace(&mut self, ctx: &mut dyn Ctx, inst: InstanceId) {
         if let Some(v) = ctx.instance(inst) {
             launch_or_retry(ctx, &mut self.retries, replacement_of(&v, false, false));
         }
     }
-    fn on_ready(&mut self, _ctx: &mut dyn Ctx, _inst: InstanceId) {}
+
+    fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId) {
+        if self.at == ReplaceAt::Notice && self.replaced.insert(inst) {
+            self.replace(ctx, inst);
+        }
+    }
+
+    fn on_kill(&mut self, ctx: &mut dyn Ctx, inst: InstanceId) {
+        if !self.replaced.remove(&inst) {
+            self.replace(ctx, inst);
+        }
+    }
+
     fn on_timer(&mut self, ctx: &mut dyn Ctx, tag: u64) {
         if let Some(req) = self.retries.pending.remove(&tag) {
             launch_or_retry(ctx, &mut self.retries, req);
@@ -92,12 +131,59 @@ impl RecoveryPolicy for Drain {
     }
 }
 
+/// `Drain`: finish in-flight work until the kill (the driver already stopped admission and
+/// re-routed unstarted requests at the notice); the remainder is replayed by the buffer. A
+/// replacement is launched at the kill, or at the notice with [`ReplaceAt::Notice`].
+#[derive(Default)]
+pub struct Drain {
+    r: Replacer,
+}
+
+impl Drain {
+    pub fn new(replace_at: ReplaceAt) -> Self {
+        Drain {
+            r: Replacer {
+                at: replace_at,
+                ..Replacer::default()
+            },
+        }
+    }
+}
+
+impl RecoveryPolicy for Drain {
+    fn name(&self) -> &'static str {
+        "drain"
+    }
+    fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _deadline: Time) {
+        self.r.on_notice(ctx, inst);
+    }
+    fn on_kill(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _f: &[RequestId], _lz: bool) {
+        self.r.on_kill(ctx, inst);
+    }
+    fn on_ready(&mut self, _ctx: &mut dyn Ctx, _inst: InstanceId) {}
+    fn on_timer(&mut self, ctx: &mut dyn Ctx, tag: u64) {
+        self.r.on_timer(ctx, tag);
+    }
+}
+
 /// `Replay`: at the notice, kill the IL workers (not the instance) so their requests are
 /// resubmitted elsewhere at once; the instance idles until the provider's kill, staying
-/// provider-terminated and refund-eligible. A replacement is launched at the kill.
+/// provider-terminated and refund-eligible. A replacement is launched at the kill, or at the
+/// notice with [`ReplaceAt::Notice`].
 #[derive(Default)]
 pub struct Replay {
-    retries: Retries,
+    r: Replacer,
+}
+
+impl Replay {
+    pub fn new(replace_at: ReplaceAt) -> Self {
+        Replay {
+            r: Replacer {
+                at: replace_at,
+                ..Replacer::default()
+            },
+        }
+    }
 }
 
 impl RecoveryPolicy for Replay {
@@ -106,17 +192,14 @@ impl RecoveryPolicy for Replay {
     }
     fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _deadline: Time) {
         ctx.kill_workers(inst);
+        self.r.on_notice(ctx, inst);
     }
     fn on_kill(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _f: &[RequestId], _lz: bool) {
-        if let Some(v) = ctx.instance(inst) {
-            launch_or_retry(ctx, &mut self.retries, replacement_of(&v, false, false));
-        }
+        self.r.on_kill(ctx, inst);
     }
     fn on_ready(&mut self, _ctx: &mut dyn Ctx, _inst: InstanceId) {}
     fn on_timer(&mut self, ctx: &mut dyn Ctx, tag: u64) {
-        if let Some(req) = self.retries.pending.remove(&tag) {
-            launch_or_retry(ctx, &mut self.retries, req);
-        }
+        self.r.on_timer(ctx, tag);
     }
 }
 

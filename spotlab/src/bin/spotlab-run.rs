@@ -5,7 +5,9 @@
 //! ```
 //!
 //! Writes `run.toml`, `manifest.json`, `timing.json`, `summary.json`, `instances.jsonl`,
-//! `instance_events.jsonl` and, if `[runs].artifacts.requests = "full"`, `requests.jsonl.zst`.
+//! `instance_events.jsonl` and, if `[runs].artifacts.requests` / `.sessions` / `.flows` =
+//! `"full"`, `requests.jsonl.zst` / `sessions.jsonl.zst` / `flows.jsonl.zst`. Event-conditioned
+//! runs also get the manifest `pair` block and the summary `event` object.
 //! Paths in the config are relative to the current directory. With the `aisim` feature and
 //! `[engine].spec` set, steps are priced by AISim; otherwise by IL's roofline (labeled in the
 //! manifest; bounds and tests only).
@@ -17,7 +19,7 @@ use std::time::Instant;
 
 use inference_lab::compute::StepPricer;
 use serde_json::json;
-use spotlab::driver::build::{build_driver, manifest};
+use spotlab::driver::build::{build_driver, event_summary, manifest, pair_block};
 use spotlab::driver::config::RunConfig;
 use spotlab::driver::record::{write_artifacts, write_json};
 
@@ -66,8 +68,14 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     let with_requests = cfg.runs.artifacts.requests == "full";
     let with_sessions =
         cfg.runs.artifacts.sessions == "full" && cfg.workload.form == "session";
-    let art = d.artifacts_with(with_requests, with_sessions);
-    write_artifacts(out, &art, with_requests, with_sessions)?;
+    let with_flows = cfg.runs.artifacts.flows == "full";
+    let mut art = d.artifacts_with(with_requests, with_sessions);
+    let ages: Vec<f64> = d.ec_victim_ages().iter().map(|(_, a)| *a).collect();
+    let pair = pair_block(&cfg, &info, &ages)?;
+    if let Some(p) = &pair {
+        art.summary["event"] = event_summary(p, &art.summary, d.ec_victim_ages());
+    }
+    write_artifacts(out, &art, with_requests, with_sessions, with_flows)?;
     std::fs::write(out.join("run.toml"), &text).map_err(|e| e.to_string())?;
     let commits = json!({ "spotlab": option_env!("SPOTLAB_GIT_SHA").unwrap_or("unknown"),
                           "timing_model": timing_model });
@@ -78,6 +86,7 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
         commits,
         (d.consumed_pool_events(), d.consumed_releases()),
         "ok",
+        pair.as_ref(),
     );
     write_json(&out.join("manifest.json"), &m)?;
     write_json(

@@ -65,31 +65,42 @@ impl LogHist {
     }
 }
 
-/// Per-request derived metrics.
+/// Per-request derived metrics (arch §7.2), from committed-token times (IL patch 11).
 struct Metrics {
     ttft: Option<f64>,
     tpot: Option<f64>,
     e2e: Option<f64>,
+    /// Largest gap between consecutive committed tokens (`None` before the first token).
+    max_gap: Option<f64>,
 }
 
 fn metrics(r: &LReq) -> Metrics {
-    let ttft = r.first_token_t.map(|f| f - r.release_t);
+    let first = r.first_commit_t.or(r.first_token_t);
+    let ttft = first.map(|f| f - r.release_t);
     let e2e = r.completion_t.map(|c| c - r.release_t);
-    let tpot = match (r.first_token_t, r.completion_t) {
-        (Some(f), Some(c)) if r.delivered > 1 => Some((c - f) / f64::from(r.delivered - 1)),
+    // Mean time per output token after the first: (last commit − first commit) / (n − 1).
+    let tpot = match (r.first_commit_t, r.last_commit_t, r.completion_t) {
+        (Some(f), Some(l), Some(_)) if r.committed > 1 => Some((l - f) / f64::from(r.committed - 1)),
         _ => None,
     };
-    Metrics { ttft, tpot, e2e }
+    let max_gap = r.first_commit_t.map(|_| r.max_gap);
+    Metrics {
+        ttft,
+        tpot,
+        e2e,
+        max_gap,
+    }
 }
 
-/// Whether a completed request satisfies L. `max_gap_g_s` needs IL patch 11 (per-token
-/// commits); until then it is not checked (INTEGRATION TODO).
+/// Whether a completed request satisfies L = (TTFT_max, TPOT_max, g).
 fn slo_ok(r: &LReq, m: &Metrics, l: &SloConfig) -> bool {
     if r.status != Status::Completed {
         return false;
     }
     let ttft_max = l.ttft.a_s + l.ttft.b_s_per_input_token * f64::from(r.input_tokens);
-    m.ttft.is_some_and(|t| t <= ttft_max) && m.tpot.is_none_or(|t| t <= l.tpot_max_s)
+    m.ttft.is_some_and(|t| t <= ttft_max)
+        && m.tpot.is_none_or(|t| t <= l.tpot_max_s)
+        && m.max_gap.is_none_or(|g| g <= l.max_gap_g_s)
 }
 
 fn status_str(r: &LReq) -> &'static str {
@@ -118,6 +129,7 @@ pub struct Artifacts {
     pub instance_events: Vec<Value>,
     pub requests: Vec<Value>,
     pub sessions: Vec<Value>,
+    pub flows: Vec<Value>,
 }
 
 /// One counted-or-not unit (arch §7.1).
@@ -254,12 +266,16 @@ impl Driver {
                 "key_ns": i.key_ns().to_string(), "slot": i.phys.slot.slot,
                 "market": i.phys.market.to_string(), "standby": i.launched_standby,
                 "weights_resident": i.phys.weights_resident, "launched_s": i.launched_s,
+                "pending_start_s": opt(i.pending_start_s),
+                "pending_end_s": opt(i.pending_start_s.and(i.running_s)),
                 "running_s": opt(i.running_s), "ready_s": opt(i.ready_s),
                 "promoted_s": opt(i.promoted_s), "noticed_s": opt(i.noticed.map(|n| n.0)),
                 "deadline_s": opt(i.noticed.map(|n| n.1)), "ended_s": opt(i.end.map(|e| e.0)),
                 "end_kind": end_kind, "initiator": initiator, "age_at_kill_s": opt(age),
                 "cause_event_id": i.cause_event_id.map(|e| e.0),
                 "cause_instance": i.cause_instance.map(|c| c.0),
+                "promote_cause_event_id": i.promote_cause_event_id.map(|e| e.0),
+                "promote_cause_instance": i.promote_cause_instance.map(|c| c.0),
                 "bill": bill_json(&b), "il_workers": i.il_workers,
             }));
         }
@@ -288,6 +304,9 @@ impl Driver {
                     if let Some(x) = m.tpot {
                         hist[1].add(x);
                     }
+                    if let Some(x) = m.max_gap {
+                        hist[2].add(x);
+                    }
                     if let Some(x) = m.e2e {
                         hist[3].add(x);
                     }
@@ -308,7 +327,9 @@ impl Driver {
                     "id": r.id.0, "unit": r.unit.0, "thread": r.thread, "model": r.model,
                     "streaming": r.streaming, "rec_arrival_s": r.release_t, "release_s": r.release_t,
                     "attempts": r.attempts, "ttft_s": opt(m.ttft), "tpot_s": opt(m.tpot),
-                    "max_gap_s": Value::Null, "stall_count": Value::Null, "e2e_s": opt(m.e2e),
+                    "max_gap_s": opt(m.max_gap),
+                    "stall_count": if p.stall_g_s.is_finite() { json!(r.stall_count) } else { Value::Null },
+                    "e2e_s": opt(m.e2e),
                     "status": status_str(r), "output_tokens_delivered": r.delivered,
                     "input_tokens": r.input_tokens, "cached_tokens_per_attempt": r.cached_per_attempt,
                     "recovery": recovery, "counted": r.counted, "slo_ok_by_L": slo_by,
@@ -366,6 +387,7 @@ impl Driver {
                 }
             }
         }
+        let backlog = self.backlog();
         let cost = bill.total;
         let ratio = |num: f64, den: u64| if den > 0 { json!(num / den as f64) } else { Value::Null };
         let slo: serde_json::Map<String, Value> = names
@@ -394,13 +416,28 @@ impl Driver {
                 (k, json!({ "exposure_instance_days": exp, "provider_losses": losses, "pool_events": evs }))
             })
             .collect();
+        // Transfer is billed per flow (schemas §7 Bill): completed weight loads that started in
+        // the window, priced as same-zone (object store and instance in one zone).
+        let transfer_cost: f64 = self
+            .flows
+            .iter()
+            .filter(|f| !f.cancelled && f.end.is_some() && p.t_warm <= f.start && f.start < p.t_end)
+            .filter_map(|f| {
+                self.provider
+                    .transfer
+                    .cost_usd(f.bytes, spotlab_core::PathClass::SameZone)
+            })
+            .sum();
         let summary = json!({
             "schema": "summary.v1", "window": [p.t_warm, p.t_end],
             "bill": bill_json(&bill),
-            // INTEGRATION TODO (IL patch 4): transfer is billed per flow; no driver flows yet.
-            "transfer_cost": 0.0,
+            "transfer_cost": transfer_cost,
             "n_counted": n_counted, "turns_counted": turns_counted, "offered_tokens": offered,
             "completed_tokens": completed_tokens,
+            // Optional (non-breaking) keys for the planner: counted units completed, delivered
+            // output tokens of counted requests, and the arch §10.1 instability inputs.
+            "completed_units": completed_units, "delivered_tokens": delivered_counted,
+            "backlog": backlog,
             "slo": slo,
             "secondary": { "usd_per_completed_unit": ratio(cost, completed_units),
                            "usd_per_delivered_token": ratio(cost, delivered_counted) },
@@ -411,13 +448,51 @@ impl Driver {
             "event": Value::Null,
         });
         let instance_events = self.events.iter().map(event_json).collect();
+        let flows = self
+            .flows
+            .iter()
+            .map(|f| {
+                json!({ "id": f.id, "class": f.class, "src": f.src, "dst": f.dst,
+                        "instance": f.instance.0, "worker": f.worker, "bytes": f.bytes,
+                        "start_s": f.start, "end_s": opt(f.end), "cancelled": f.cancelled,
+                        "deadline_met": Value::Null })
+            })
+            .collect();
         Artifacts {
             summary,
             instances,
             instance_events,
             requests,
             sessions,
+            flows,
         }
+    }
+
+    /// Requests (turns) counted, released before `t` and not resolved by `t`.
+    fn queued_at(&self, t: Time) -> u64 {
+        self.buf
+            .reqs
+            .iter()
+            .filter(|r| r.counted && r.release_t < t && r.final_t.is_none_or(|f| f > t))
+            .count() as u64
+    }
+
+    /// arch §10.1 instability inputs: `queued_at_t_end` (counted requests released before t_end
+    /// and unresolved at t_end), `window_arrivals` (counted requests released in the window) and
+    /// `growing_last_quarter` (more queued at t_end than at the start of the window's last
+    /// quarter). Unstable iff queued > 10% of arrivals and growing (decided by the planner).
+    fn backlog(&self) -> Value {
+        let p = &self.p;
+        let window_arrivals = self
+            .buf
+            .reqs
+            .iter()
+            .filter(|r| r.counted && p.t_warm <= r.release_t && r.release_t < p.t_end)
+            .count();
+        let q_end = self.queued_at(p.t_end);
+        let q_3 = self.queued_at(p.t_end - 0.25 * (p.t_end - p.t_warm));
+        json!({ "queued_at_t_end": q_end, "window_arrivals": window_arrivals,
+                "queued_at_last_quarter_start": q_3, "growing_last_quarter": q_end > q_3 })
     }
 }
 
@@ -452,12 +527,13 @@ pub fn write_json(path: &Path, v: &Value) -> Result<(), String> {
 }
 
 /// Writes summary.json, instances.jsonl, instance_events.jsonl and (if requested)
-/// requests.jsonl.zst / sessions.jsonl.zst.
+/// requests.jsonl.zst / sessions.jsonl.zst / flows.jsonl.zst.
 pub fn write_artifacts(
     dir: &Path,
     a: &Artifacts,
     with_requests: bool,
     with_sessions: bool,
+    with_flows: bool,
 ) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     write_json(&dir.join("summary.json"), &a.summary)?;
@@ -468,6 +544,9 @@ pub fn write_artifacts(
     }
     if with_sessions {
         write_jsonl_zst(&dir.join("sessions.jsonl.zst"), &a.sessions)?;
+    }
+    if with_flows {
+        write_jsonl_zst(&dir.join("flows.jsonl.zst"), &a.flows)?;
     }
     Ok(())
 }

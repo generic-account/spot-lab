@@ -20,7 +20,20 @@
 //! 4. ready/join lifecycle stages (and `on_ready`);
 //! 5. `on_kill` + `on_failed` per kill (sorted by instance id), then `on_notice`;
 //! 6. timers;
-//! 7. T_abandon checks, then lazy arrivals / releases / resubmissions; re-peek.
+//! 7. T_abandon / T_gap checks, then lazy arrivals / releases / resubmissions; re-peek.
+//!
+//! **Weight loading (arch §8.4, §8.6).** After boot, an instance fetches its model weights once
+//! (shared by all its replicas) as a `wl:` flow from the external weight source to its first GPU
+//! (IL patch 4); the flow shares the node NIC (total and IP sub-cap edges) and the source's
+//! aggregate edge with every other flow in flight, so concurrent replacements contend.
+//! Deserialization follows, then engine init. Burstable NICs start at their burst rate and drop
+//! to the baseline `burst_s` after launch (a driver-scheduled `set_edge_capacity`, step 4). A
+//! notice or kill during loading cancels the flow.
+//!
+//! **Tokens and timeouts (arch §7.2).** Committed tokens (IL patch 11) give each request's
+//! TPOT, max inter-token gap and stall count, and drive the T_gap timeout; T_abandon / T_gap
+//! timeouts and the in-flight turns of an abandoned session are cancelled inside IL (patch 10),
+//! releasing their KV.
 //!
 //! Policy actions are deferred and applied after each callback; actions that kill IL workers
 //! trigger a recursive `on_failed` with the kill reports (schemas §7 `Ctx` doc comment).
@@ -39,6 +52,8 @@ mod tests;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
+use inference_lab::kv_cache::{Endpoint as IlEndpoint, ExternalEndpoint};
+use inference_lab::simulation::engine::CancelOutcome;
 use inference_lab::simulation::{
     Engine, FailedRequest, FailureReason, Placement, PoolId, StepKind, StepOutcome, WorkerEvent,
     WorkerId, WorkerState,
@@ -98,6 +113,48 @@ impl SessionWorkload for SessionFormSource {
     }
 }
 
+/// Name of the external weight-source endpoint (an object store) in IL's memory graph.
+pub const WEIGHT_SOURCE: &str = "weights";
+
+/// Adds the external weight source to `engine`'s memory graph: an aggregate throughput every
+/// `wl:` flow shares, reached over IP (arch §8.6 "Weight source").
+pub fn add_weight_source(engine: &Engine, throughput_bytes_per_s: f64) -> Result<(), String> {
+    engine
+        .memory()
+        .lock()
+        .unwrap()
+        .add_external(ExternalEndpoint {
+            name: WEIGHT_SOURCE.into(),
+            throughput: throughput_bytes_per_s,
+            latency: 0.0,
+            protocol: Some("ip".into()),
+        })
+}
+
+/// How an instance's weights are loaded (arch §8.4).
+#[derive(Clone, Debug, PartialEq)]
+pub enum WeightLoad {
+    /// A fixed duration, no flow (driver unit tests).
+    Fixed { s: f64 },
+    /// One shared fetch per instance: a `wl:` flow of `bytes` (one replica's resident weights)
+    /// from [`WEIGHT_SOURCE`] to the instance's first GPU with an optional per-flow cap
+    /// (single-flow limit × parallel streams), then `deser_s` of deserialization.
+    Flow {
+        bytes: u64,
+        cap_bytes_per_s: Option<f64>,
+        deser_s: f64,
+    },
+}
+
+/// Burstable NIC terms of a role's instance type (arch §8.6): the node NIC's total edges run at
+/// the burst rate from launch for `burst_s`, then at the baseline (bytes/s).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NicBurst {
+    pub burst_bytes_per_s: f64,
+    pub baseline_bytes_per_s: f64,
+    pub burst_s: f64,
+}
+
 /// Static description of one serving role.
 #[derive(Clone, Debug)]
 pub struct RoleSpec {
@@ -106,8 +163,8 @@ pub struct RoleSpec {
     pub il_pool: PoolId,
     pub instance_type: String,
     pub replicas_per_instance: u32,
-    /// Weight-load duration of one instance (all its replicas), s.
-    pub load_s: f64,
+    pub load: WeightLoad,
+    pub nic_burst: Option<NicBurst>,
 }
 
 /// One instance of the warm-start fleet.
@@ -129,6 +186,9 @@ pub struct DriverParams {
     pub max_tail: Time,
     pub t_abandon: f64,
     pub t_gap: f64,
+    /// Stall threshold g of `stall_count` (arch §7.2): the smallest finite `max_gap_g_s` of the
+    /// SLOs; infinite = no SLO bounds the gap (`stall_count` is then null).
+    pub stall_g_s: f64,
     pub lifecycle: Lifecycle,
     pub rep_seed: u64,
     pub roles: Vec<RoleSpec>,
@@ -138,6 +198,19 @@ pub struct DriverParams {
     pub b_kv: u32,
     /// Record an ordering trace (tests).
     pub trace: bool,
+    /// Event-conditioned runs: the injected shock and the stationary age-at-kill sample its
+    /// victims' refund ages are drawn from (schemas §0.5 `ec_age`).
+    pub ec_ages: Option<EcAges>,
+}
+
+/// Victim-age draws of an event-conditioned run (arch §6.4).
+#[derive(Clone, Debug)]
+pub struct EcAges {
+    pub event_id: EventId,
+    pub k: u32,
+    pub j: u32,
+    /// Sorted stationary age-at-kill sample, s.
+    pub sorted_ages: Vec<f64>,
 }
 
 /// Everything [`Driver::new`] consumes.
@@ -164,12 +237,33 @@ enum Ext {
         stage: Stage,
         gen: u64,
     },
-    Timer(u64),
+    /// A policy timer; `subject` is the instance whose callback set it (the cause of what the
+    /// timer's callback launches).
+    Timer { tag: u64, subject: Option<InstanceId> },
+    /// A scheduled NIC capacity change (burst end), §8.2 step 4.
+    NicCap { edges: Vec<usize>, bytes_per_s: f64 },
 }
 
 const C_KILL: u8 = 0;
 const C_STAGE: u8 = 1;
 const C_TIMER: u8 = 2;
+const C_NIC: u8 = 3;
+
+/// A driver flow (flows.jsonl, schemas §6.4).
+#[derive(Clone, Debug)]
+pub struct FlowRec {
+    pub id: String,
+    pub class: &'static str,
+    pub instance: InstanceId,
+    pub src: String,
+    pub dst: String,
+    /// IL worker (memory-graph GPU) at the destination.
+    pub worker: u32,
+    pub bytes: u64,
+    pub start: Time,
+    pub end: Option<Time>,
+    pub cancelled: bool,
+}
 
 /// One line of instance_events.jsonl.
 #[derive(Clone, Debug)]
@@ -215,6 +309,11 @@ pub struct Driver {
     pub(crate) consumed_releases: u64,
     counted_unresolved: u64,
     source_done: bool,
+    /// Driver flows, in submission order, and their index by id.
+    pub(crate) flows: Vec<FlowRec>,
+    flow_index: BTreeMap<String, usize>,
+    /// Victims of the injected event-conditioned shock and their drawn refund ages.
+    pub(crate) ec_victim_ages: Vec<(InstanceId, f64)>,
 }
 
 /// Result of a run.
@@ -249,6 +348,9 @@ impl Driver {
             consumed_releases: 0,
             counted_unresolved: 0,
             source_done: false,
+            flows: Vec::new(),
+            flow_index: BTreeMap::new(),
+            ec_victim_ages: Vec::new(),
         };
         d.setup_fleet(&init.fleet)?;
         Ok(d)
@@ -285,6 +387,16 @@ impl Driver {
         &self.events
     }
 
+    /// Driver flows (weight loads), in submission order.
+    pub fn flows(&self) -> &[FlowRec] {
+        &self.flows
+    }
+
+    /// Victims of the injected event-conditioned shock and their drawn refund ages.
+    pub fn ec_victim_ages(&self) -> &[(InstanceId, f64)] {
+        &self.ec_victim_ages
+    }
+
     fn role_spec(&self, role: Role) -> Option<&RoleSpec> {
         self.p.roles.iter().find(|r| r.role == role)
     }
@@ -319,6 +431,12 @@ impl Driver {
             event_id,
             details,
         });
+    }
+
+    /// Cause of an action taken in a callback about `subject`: the subject instance and the pool
+    /// event that noticed or killed it (`None` for a subject no event touched).
+    pub(crate) fn cause_of(&self, subject: Option<InstanceId>) -> (Option<InstanceId>, Option<EventId>) {
+        (subject, subject.and_then(|s| self.insts.get(&s).and_then(|i| i.cause_event_id)))
     }
 
     fn refund_horizon(&self) -> f64 {
@@ -480,7 +598,7 @@ impl Driver {
         if self.gate_open() {
             m(self.buf.next_due());
         }
-        m(self.buf.next_abandon());
+        m(self.buf.next_timeout());
         t.map(|x| spotlab_core::max_time(x, self.now))
     }
 
@@ -591,18 +709,45 @@ impl Driver {
                 if let Some(i) = self.buf.idx(&p.request_id) {
                     let r = &mut self.buf.reqs[i];
                     if r.status == Status::InEngine {
-                        if r.tentative_first.is_none() && r.first_token_t.is_none() {
-                            r.tentative_first = Some(it.end_time);
-                        }
                         r.instance = inst;
                     }
                 }
             }
         }
+        // Committed tokens first: a request's last commit precedes its completion.
+        let (g, t_gap) = (self.p.stall_g_s, self.p.t_gap);
+        for c in &o.committed {
+            let i = self
+                .buf
+                .idx(&c.request_id)
+                .ok_or_else(|| format!("commit of unknown request {}", c.request_id))?;
+            if self.buf.reqs[i].status.is_final() {
+                return Err(format!(
+                    "commit of {} in final state {:?}",
+                    c.request_id, self.buf.reqs[i].status
+                ));
+            }
+            self.buf.commit(i, c.tokens, c.t_end, g, t_gap);
+        }
         for c in o.completions {
             self.on_completion(c)?;
         }
         let infos = self.absorb_failures(o.failed)?;
+        for id in &o.cancelled {
+            let i = self
+                .buf
+                .idx(id)
+                .ok_or_else(|| format!("cancellation of unknown request {id}"))?;
+            let r = &mut self.buf.reqs[i];
+            // Reported for immediate removals too; only the driver cancels, ending the request.
+            if !matches!(r.status, Status::TimedOut | Status::Dropped) {
+                return Err(format!("unexpected cancellation of {id} ({:?})", r.status));
+            }
+            r.cancel_pending = false;
+        }
+        for fid in &o.flow_completions {
+            self.on_flow_done(fid)?;
+        }
         match o.worker_event {
             Some(WorkerEvent::Joined { worker, .. }) => {
                 if let Some(&id) = self.worker_inst.get(&worker.0) {
@@ -632,6 +777,7 @@ impl Driver {
             .idx(&c.request_id)
             .ok_or_else(|| format!("completion of unknown request {}", c.request_id))?;
         let now = self.now;
+        self.buf.set_gap_deadline(i, None);
         let r = &mut self.buf.reqs[i];
         r.delivered = c.num_output_tokens;
         r.first_token_t = Some(c.first_token_time);
@@ -662,8 +808,6 @@ impl Driver {
                     },
                 );
             }
-            // Timed out while inside IL (no patch 10): ran to completion, recorded, status kept.
-            Status::TimedOut => {}
             s => return Err(format!("completion of {} in state {s:?}", c.request_id)),
         }
         Ok(())
@@ -681,16 +825,10 @@ impl Driver {
             let r = &mut self.buf.reqs[i];
             r.delivered = f.request.num_output_tokens;
             r.first_token_t = f.request.first_token_time;
-            r.tentative_first = f.request.first_token_time;
             r.cached_per_attempt
                 .push(f.request.lookup.as_ref().map_or(0, |l| l.hbm_tokens + l.tier_tokens));
             match r.status {
                 Status::InEngine => {}
-                // Timed out inside IL: the failure ends its last attempt; nothing to recover.
-                Status::TimedOut => {
-                    r.payload = Payload::None;
-                    continue;
-                }
                 s => return Err(format!("failure of {id} in state {s:?}")),
             }
             let reason = match f.reason {
@@ -725,9 +863,61 @@ impl Driver {
         if status == Status::Pending {
             self.buf.unschedule(i);
         }
+        self.buf.set_gap_deadline(i, None);
+        let now = self.now;
         let r = &mut self.buf.reqs[i];
         r.status = s;
         r.payload = Payload::None;
+        r.final_t = Some(now);
+    }
+
+    /// Ends request `i` with a final `s` (timed out, dropped) wherever it is: inside IL it is
+    /// cancelled (patch 10), releasing its KV — at once, or at its worker's next pass boundary
+    /// (`cancel_pending` until `StepOutcome.cancelled` reports it).
+    fn end_request(&mut self, i: usize, s: Status) -> Result<(), String> {
+        if self.buf.reqs[i].status == Status::InEngine {
+            let id = self.buf.reqs[i].id.0.clone();
+            if let CancelOutcome::Deferred(_) = self.engine.cancel_request(&id)? {
+                self.buf.reqs[i].cancel_pending = true;
+            }
+            self.tr(|| format!("cancel:{id}"));
+        }
+        self.set_final(i, s);
+        let r = &mut self.buf.reqs[i];
+        // Output the client already received counts as delivered.
+        r.delivered = r.delivered.max(r.committed);
+        Ok(())
+    }
+
+    /// A request timed out at `t` (T_abandon or T_gap): cancelled wherever it is; under closed
+    /// loop its session is abandoned (by the source) and the session's other unfinished turns
+    /// are cancelled and dropped.
+    fn time_out(&mut self, i: usize, t: Time) -> Result<(), String> {
+        self.end_request(i, Status::TimedOut)?;
+        self.buf.reqs[i].timed_out_t = Some(t);
+        self.notify(i, Outcome::TimedOut { t });
+        let id = self.buf.reqs[i].id.clone();
+        self.tr(|| format!("timed_out:{id}"));
+        if matches!(self.workload, Workload::Sessions(_)) {
+            let unit = self.buf.reqs[i].unit.clone();
+            let siblings = self.buf.by_unit.get(&unit).cloned().unwrap_or_default();
+            for k in siblings {
+                if k == i || self.buf.reqs[k].status.is_final() {
+                    continue;
+                }
+                self.end_request(k, Status::Dropped)?;
+                self.notify(
+                    k,
+                    Outcome::Failed {
+                        t,
+                        reason: FailKind::SessionDeadline,
+                    },
+                );
+                let sid = self.buf.reqs[k].id.clone();
+                self.tr(|| format!("abandoned:{sid}"));
+            }
+        }
+        Ok(())
     }
 
     fn notify(&mut self, i: usize, o: Outcome) {
@@ -742,6 +932,8 @@ impl Driver {
     /// Kills every live IL worker of `id` (checking `worker_state` first: a worker that already
     /// drained and retired is a no-op). Returns the number of kill reports to step.
     fn kill_il_workers(&mut self, id: InstanceId) -> Result<usize, String> {
+        // The driver's own flows touching the instance go first (arch §8.4 "Kill").
+        self.cancel_load(id)?;
         let (pool, workers) = {
             let i = &self.insts[&id];
             (i.pool_id, i.workers.clone())
@@ -870,12 +1062,12 @@ impl Driver {
                 break;
             }
             let (_, e) = self.ext.pop_first().unwrap();
-            let Ext::Timer(tag) = e else { unreachable!() };
+            let Ext::Timer { tag, subject } = e else { unreachable!() };
             self.tr(|| format!("timer:{tag}"));
-            self.dispatch(None, |p, c| p.on_timer(c, tag))?;
+            self.dispatch(subject, |p, c| p.on_timer(c, tag))?;
         }
         // Step 7: timeouts, then lazy arrivals / releases / resubmissions.
-        self.check_abandon(t);
+        self.check_timeouts(t)?;
         self.pull_sources(t)?;
         self.flush_pending()?;
         Ok(())
@@ -930,6 +1122,7 @@ impl Driver {
                 i.phys.timeline.noticed = Some((t, deadline));
                 i.cause_event_id = Some(ev.id);
             }
+            self.draw_ec_age(v, ev.id);
             self.event(
                 "notice",
                 Some(v),
@@ -954,6 +1147,7 @@ impl Driver {
                     (i.pool_id, i.workers.clone(), starting)
                 };
                 if starting {
+                    self.cancel_load(v)?;
                     self.event("drain", Some(v), Some(ev.id), json!({ "cancelled_startup": true }));
                 }
                 for w in workers {
@@ -1023,6 +1217,23 @@ impl Driver {
     /// Step 4: lifecycle stages due at or before t, then `on_ready` for instances that became
     /// ready (sorted by instance id).
     fn process_stages(&mut self, t: Time) -> Result<(), String> {
+        // NIC capacity changes (burst ends).
+        loop {
+            let key = self
+                .ext
+                .keys()
+                .find(|k| k.1 == C_NIC)
+                .copied()
+                .filter(|k| k.0 .0 <= t);
+            let Some(key) = key else { break };
+            let Ext::NicCap { edges, bytes_per_s } = self.ext.remove(&key).unwrap() else {
+                unreachable!()
+            };
+            for e in edges {
+                self.engine.set_edge_capacity(e, bytes_per_s)?;
+            }
+            self.tr(|| format!("nic_cap:{}", key.2));
+        }
         let mut ready = Vec::new();
         loop {
             let key = self
@@ -1066,11 +1277,10 @@ impl Driver {
         t: Time,
     ) -> Result<Option<InstanceId>, String> {
         let lc = self.p.lifecycle.clone();
-        let (role, standby, resident) = {
+        let (standby, resident) = {
             let i = &self.insts[&id];
-            (i.role, i.standby, i.phys.weights_resident)
+            (i.standby, i.phys.weights_resident)
         };
-        let load_s = self.role_spec(role).unwrap().load_s;
         self.tr(|| format!("stage:{}:{stage:?}", id.0));
         match stage {
             Stage::LaunchStart => self.start_running(id, t)?,
@@ -1081,13 +1291,7 @@ impl Driver {
                     i.ready_s = Some(t);
                     self.event("ready_join", Some(id), None, json!({ "standby": true }));
                 } else {
-                    self.insts
-                        .get_mut(&id)
-                        .unwrap()
-                        .set_state(t, LifecycleState::LoadingWeights);
-                    // INTEGRATION TODO (IL patch 4): a `wl:` flow via Engine::submit_flow; its
-                    // completion replaces this fixed-duration stage.
-                    self.schedule_stage(id, Stage::LoadDone, t + load_s);
+                    self.start_load(id, t)?;
                 }
             }
             Stage::LoadDone => {
@@ -1124,9 +1328,146 @@ impl Driver {
             i.set_state(t, LifecycleState::Booting);
         }
         self.add_workers(id)?;
+        let role = self.insts[&id].role;
+        if let Some(b) = self.role_spec(role).unwrap().nic_burst.clone() {
+            let edges = self.nic_total_edges(id)?;
+            for &e in &edges {
+                self.engine.set_edge_capacity(e, b.burst_bytes_per_s)?;
+            }
+            self.ext_push(
+                t + b.burst_s,
+                C_NIC,
+                id.0,
+                Ext::NicCap {
+                    edges,
+                    bytes_per_s: b.baseline_bytes_per_s,
+                },
+            );
+        }
         let boot = self.p.lifecycle.boot_s;
         self.schedule_stage(id, Stage::BootDone, t + boot);
         Ok(())
+    }
+
+    /// The total-capacity edges (tx, rx) of the NIC of `id`'s node.
+    fn nic_total_edges(&self, id: InstanceId) -> Result<Vec<usize>, String> {
+        let w = *self.insts[&id]
+            .workers
+            .first()
+            .ok_or_else(|| format!("instance {id} has no worker"))?;
+        let g = self.engine.memory().lock().unwrap();
+        let node = g.node_of(w.0 as usize);
+        let nic = g
+            .nic(node)
+            .ok_or_else(|| format!("instance {id}: node {node} has no NIC ([memory.nic])"))?;
+        Ok(vec![nic.tx.total, nic.rx.total])
+    }
+
+    /// Starts loading `id`'s weights at `t` (state `LoadingWeights`): a fixed duration, or the
+    /// instance's one shared `wl:` flow.
+    fn start_load(&mut self, id: InstanceId, t: Time) -> Result<(), String> {
+        let role = self.insts[&id].role;
+        let load = self.role_spec(role).unwrap().load.clone();
+        self.insts
+            .get_mut(&id)
+            .unwrap()
+            .set_state(t, LifecycleState::LoadingWeights);
+        match load {
+            WeightLoad::Fixed { s } => self.schedule_stage(id, Stage::LoadDone, t + s),
+            WeightLoad::Flow {
+                bytes,
+                cap_bytes_per_s,
+                ..
+            } => {
+                let w = *self.insts[&id]
+                    .workers
+                    .first()
+                    .ok_or_else(|| format!("instance {id} loads weights without a worker"))?;
+                let fid = format!("wl:{}:{}", id.0, self.flows.len());
+                self.engine.submit_flow(
+                    &fid,
+                    IlEndpoint::External(WEIGHT_SOURCE.into()),
+                    IlEndpoint::Gpu(w.0 as usize),
+                    bytes,
+                    cap_bytes_per_s,
+                )?;
+                self.tr(|| format!("flow_start:{fid}"));
+                self.flow_index.insert(fid.clone(), self.flows.len());
+                self.flows.push(FlowRec {
+                    id: fid.clone(),
+                    class: "wl",
+                    instance: id,
+                    src: format!("external:{WEIGHT_SOURCE}"),
+                    dst: format!("instance:{}", id.0),
+                    worker: w.0,
+                    bytes,
+                    start: t,
+                    end: None,
+                    cancelled: false,
+                });
+                self.insts.get_mut(&id).unwrap().load_flow = Some(fid);
+            }
+        }
+        Ok(())
+    }
+
+    /// A driver flow completed now: a weight load moves on to deserialization (then init).
+    fn on_flow_done(&mut self, fid: &str) -> Result<(), String> {
+        let k = *self
+            .flow_index
+            .get(fid)
+            .ok_or_else(|| format!("completion of unknown flow {fid}"))?;
+        if self.flows[k].end.is_some() {
+            // Cancelled in the instant it completed.
+            return Ok(());
+        }
+        self.flows[k].end = Some(self.now);
+        let id = self.flows[k].instance;
+        self.tr(|| format!("flow_done:{fid}"));
+        let i = &self.insts[&id];
+        if !i.alive() || i.load_flow.as_deref() != Some(fid) {
+            return Ok(());
+        }
+        let deser = match &self.role_spec(i.role).unwrap().load {
+            WeightLoad::Flow { deser_s, .. } => *deser_s,
+            WeightLoad::Fixed { .. } => 0.0,
+        };
+        self.insts.get_mut(&id).unwrap().load_flow = None;
+        let t = self.now + deser;
+        self.schedule_stage(id, Stage::LoadDone, t);
+        Ok(())
+    }
+
+    /// Cancels `id`'s weight-load flow, if one is in flight (notice or kill during loading).
+    fn cancel_load(&mut self, id: InstanceId) -> Result<(), String> {
+        let Some(fid) = self.insts.get_mut(&id).unwrap().load_flow.take() else {
+            return Ok(());
+        };
+        let k = self.flow_index[&fid];
+        if self.flows[k].end.is_none() {
+            // An error means it finished in the graph and awaits its report: ignored then.
+            let _ = self.engine.cancel_flow(&fid);
+            self.flows[k].end = Some(self.now);
+            self.flows[k].cancelled = true;
+            self.tr(|| format!("flow_cancel:{fid}"));
+        }
+        Ok(())
+    }
+
+    /// Event-conditioned runs: a victim of the injected shock gets a refund age drawn from the
+    /// stationary age-at-kill sample (`ec_age` family; victim index v in notice order).
+    fn draw_ec_age(&mut self, v: InstanceId, ev: EventId) {
+        let Some(ec) = &self.p.ec_ages else { return };
+        if ec.event_id != ev {
+            return;
+        }
+        let idx = self.ec_victim_ages.len() as u32;
+        if let Some(age) =
+            spotlab_core::env::ec_age(self.p.rep_seed, ec.k, ec.j, idx, &ec.sorted_ages)
+        {
+            self.insts.get_mut(&v).unwrap().phys.timeline.refund_age_at_kill = Some(age);
+            self.ec_victim_ages.push((v, age));
+        }
     }
 
     /// Schedules the join of every replica of `id` at t; the instance serves from t.
@@ -1148,26 +1489,37 @@ impl Driver {
         Ok(())
     }
 
-    /// Step 7a: T_abandon (from original arrival to first token; not reset by resubmission).
-    fn check_abandon(&mut self, t: Time) {
-        while let Some((&(OrdF64(dl), i), _)) = self.buf.abandon.first_key_value() {
+    /// Step 7a: T_abandon (from original arrival to first token; not reset by resubmission)
+    /// and T_gap (after the first token, no commit for longer than T_gap), in deadline order.
+    fn check_timeouts(&mut self, t: Time) -> Result<(), String> {
+        loop {
+            let a = self.buf.abandon.first_key_value().map(|(k, _)| *k);
+            let g = self.buf.gap.first_key_value().map(|(k, _)| *k);
+            let (key, from_gap) = match (a, g) {
+                (Some(a), Some(g)) if g < a => (g, true),
+                (Some(a), _) => (a, false),
+                (None, Some(g)) => (g, true),
+                (None, None) => break,
+            };
+            let (OrdF64(dl), i) = key;
             if dl > t {
                 break;
             }
-            self.buf.abandon.pop_first();
-            if self.buf.reqs[i].status.is_final() || self.buf.has_first_token(i, dl) {
+            if from_gap {
+                self.buf.gap.remove(&key);
+                self.buf.reqs[i].gap_deadline = None;
+            } else {
+                self.buf.abandon.remove(&key);
+                if self.buf.has_first_token(i, dl) {
+                    continue;
+                }
+            }
+            if self.buf.reqs[i].status.is_final() {
                 continue;
             }
-            // INTEGRATION TODO (IL patch 10): cancel_request(id) for a request inside IL; until
-            // then it runs to completion and is recorded, status timed_out.
-            self.set_final(i, Status::TimedOut);
-            self.buf.reqs[i].timed_out_t = Some(dl);
-            self.notify(i, Outcome::TimedOut { t: dl });
-            let id = self.buf.reqs[i].id.clone();
-            self.tr(|| format!("timed_out:{id}"));
+            self.time_out(i, dl)?;
         }
-        // INTEGRATION TODO (IL patch 11): T_gap after the first token needs per-token commits
-        // (StepOutcome.committed); not implemented.
+        Ok(())
     }
 
     /// Step 7b: releases due at or before t enter the buffer (pending at their release time).
@@ -1301,7 +1653,8 @@ impl Driver {
                             self.engine.drain_worker(pool, w)?;
                         }
                     }
-                    self.event("drain", Some(id), None, json!({}));
+                    let ev = self.insts[&id].cause_event_id;
+                    self.event("drain", Some(id), ev, json!({}));
                 }
                 Action::KillWorkers(id) => {
                     if !self.insts[&id].alive() {
@@ -1311,7 +1664,8 @@ impl Driver {
                     let i = self.insts.get_mut(&id).unwrap();
                     i.set_state(now, LifecycleState::WorkersKilled);
                     i.gen += 1;
-                    self.event("kill_workers", Some(id), None, json!({ "workers": n }));
+                    let ev = self.insts[&id].cause_event_id;
+                    self.event("kill_workers", Some(id), ev, json!({ "workers": n }));
                     self.tr(|| format!("kill_workers:{}", id.0));
                     failures.extend(self.drain_kill_reports(n)?);
                 }
@@ -1336,28 +1690,39 @@ impl Driver {
                         weights_resident: l.weights_resident,
                         launched_s: now,
                     });
-                    inst.cause_instance = subject;
-                    inst.cause_event_id = subject.and_then(|s| self.insts[&s].cause_event_id);
+                    let (cause_inst, cause_ev) = self.cause_of(subject);
+                    inst.cause_instance = cause_inst;
+                    inst.cause_event_id = cause_ev;
                     self.insts.insert(l.id, inst);
+                    // Provisioning: an availability delay (`At`), then `pending_s` Pending.
+                    let pending_start = l.at.unwrap_or(now);
+                    let running_at = pending_start + self.p.lifecycle.pending_s;
+                    self.insts.get_mut(&l.id).unwrap().pending_start_s = Some(pending_start);
                     match l.at {
                         None => {
                             self.event(
                                 "launch",
                                 Some(l.id),
-                                None,
-                                json!({ "pool": l.pool.to_string(), "slot": l.slot, "standby": l.standby }),
+                                cause_ev,
+                                json!({ "pool": l.pool.to_string(), "slot": l.slot, "standby": l.standby,
+                                        "cause_instance": cause_inst.map(|c| c.0) }),
                             );
                             self.tr(|| format!("launch:{}", l.id.0));
-                            self.start_running(l.id, now)?;
+                            if running_at > now {
+                                self.schedule_stage(l.id, Stage::LaunchStart, running_at);
+                            } else {
+                                self.start_running(l.id, now)?;
+                            }
                         }
                         Some(at) => {
                             self.event(
                                 "launch_scheduled",
                                 Some(l.id),
-                                None,
-                                json!({ "pool": l.pool.to_string(), "slot": l.slot, "at_s": at }),
+                                cause_ev,
+                                json!({ "pool": l.pool.to_string(), "slot": l.slot, "at_s": at,
+                                        "cause_instance": cause_inst.map(|c| c.0) }),
                             );
-                            self.schedule_stage(l.id, Stage::LaunchStart, at);
+                            self.schedule_stage(l.id, Stage::LaunchStart, running_at);
                         }
                     }
                 }
@@ -1373,19 +1738,25 @@ impl Driver {
                     if !ok {
                         return Err(format!("promote_standby({id}): not a ready standby"));
                     }
-                    self.insts.get_mut(&id).unwrap().standby = false;
-                    self.event("promote", Some(id), None, json!({ "weights_resident": resident }));
+                    let (cause_inst, cause_ev) = self.cause_of(subject);
+                    {
+                        let i = self.insts.get_mut(&id).unwrap();
+                        i.standby = false;
+                        i.promote_cause_instance = cause_inst;
+                        i.promote_cause_event_id = cause_ev;
+                    }
+                    self.event(
+                        "promote",
+                        Some(id),
+                        cause_ev,
+                        json!({ "weights_resident": resident, "cause_instance": cause_inst.map(|c| c.0) }),
+                    );
                     self.tr(|| format!("promote:{}", id.0));
                     if resident {
                         // Promotion latency is billed as standby (timeline stays Standby).
                         self.schedule_stage(id, Stage::PromoteDone, now + lat);
                     } else {
-                        let load_s = self.role_spec(self.insts[&id].role).unwrap().load_s;
-                        self.insts
-                            .get_mut(&id)
-                            .unwrap()
-                            .set_state(now, LifecycleState::LoadingWeights);
-                        self.schedule_stage(id, Stage::LoadDone, now + load_s);
+                        self.start_load(id, now)?;
                     }
                 }
                 Action::Resubmit(idxs, at) => {
@@ -1396,7 +1767,7 @@ impl Driver {
                 }
                 Action::Drop(idxs) => {
                     for i in idxs {
-                        self.set_final(i, Status::Dropped);
+                        self.end_request(i, Status::Dropped)?;
                         self.notify(
                             i,
                             Outcome::Failed {
@@ -1407,7 +1778,7 @@ impl Driver {
                     }
                 }
                 Action::Timer(t, tag) => {
-                    self.ext_push(t, C_TIMER, 0, Ext::Timer(tag));
+                    self.ext_push(t, C_TIMER, 0, Ext::Timer { tag, subject });
                 }
             }
         }
