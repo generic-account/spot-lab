@@ -19,6 +19,10 @@
 //!    (`refund_age_at_kill` if set, else `t_end − running_at`) is `< horizon_s`, and
 //!    `t_end < w1 + horizon_s`, every in-window charge is refunded (`refunded = gross`). This
 //!    applies also when the kill lies after `w1` (refund resolution of a censored instance).
+//!    With `refund_age_at_kill = a` set (event-conditioned victim of a warm-start instance whose
+//!    real `running_at` predates the drawn age), only the charges in `[t_end − a, t_end) ∩ window`
+//!    are refunded: the instance is treated as launched at `t_end − a`, so time before that
+//!    belongs to an earlier, non-refundable instance (review finding 1).
 //!    Eligibility is evaluated at the kill time, never at the notice. User-initiated ends are
 //!    never refunded. With `refund = { kind = "none" }` nothing is refunded.
 //!
@@ -148,6 +152,12 @@ impl BillingRules for AwsLinuxV1 {
         let hi = min_time(t_end.unwrap_or(f64::INFINITY), w1);
         let notice_t = tl.noticed.map(|(t, _)| t);
         let rate = |t: Time| price.price_per_s(&inst.instance_type, inst.market, t);
+        // Start of the refundable span: `t_end − refund_age_at_kill` when the age is overridden.
+        let refund_from = match (tl.refund_age_at_kill, t_end) {
+            (Some(a), Some(te)) => Some(te - a),
+            _ => None,
+        };
+        let mut refundable = 0.0;
 
         // 1. in-window time, split at transitions and the notice.
         if cmp_time(lo, hi) == Ordering::Less {
@@ -162,6 +172,7 @@ impl BillingRules for AwsLinuxV1 {
                     .filter(|&t| inside(t)),
             );
             cuts.extend(notice_t.filter(|&t| inside(t)));
+            cuts.extend(refund_from.filter(|&t| inside(t)));
             cuts.push(hi);
             cuts.sort_by(|a, b| cmp_time(*a, *b));
             cuts.dedup_by(|a, b| cmp_time(*a, *b) == Ordering::Equal);
@@ -172,7 +183,11 @@ impl BillingRules for AwsLinuxV1 {
                 };
                 let noticed = notice_t.is_some_and(|n| cmp_time(n, a) != Ordering::Greater);
                 let c = if noticed { Category::Noticed } else { base };
-                *slot(&mut bill, c) += rate(a) * (b - a);
+                let amount = rate(a) * (b - a);
+                *slot(&mut bill, c) += amount;
+                if refund_from.is_none_or(|r| cmp_time(r, a) != Ordering::Greater) {
+                    refundable += amount;
+                }
             }
         }
 
@@ -185,13 +200,16 @@ impl BillingRules for AwsLinuxV1 {
                 let top_up = self.billed_lifetime(lifetime) - lifetime;
                 if top_up > 0.0 {
                     bill.startup += rate(run) * top_up;
+                    if refund_from.is_none_or(|r| cmp_time(r, run) != Ordering::Greater) {
+                        refundable += rate(run) * top_up;
+                    }
                 }
             }
         }
 
         // 3. refund.
         if self.refund_eligible(inst, w1) {
-            bill.refunded = bill.gross();
+            bill.refunded = refundable;
         }
         bill.finalize();
         bill

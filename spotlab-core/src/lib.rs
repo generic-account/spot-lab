@@ -23,7 +23,7 @@ pub use provider::{
 };
 pub use traits::{
     reference_stats, Availability, BillingRules, Ctx, EnvironmentProcess, EventStream, NoticeModel,
-    OpenLoopSource, Pricing, RecoveryPolicy, ReferenceStats, ReferenceStatsFn, SessionSource,
+    OpenLoopSource, Pricing, RecoveryPolicy, ReferenceStats, ClusterComposition, ReferenceStatsFn, SessionSource,
     VictimModel,
 };
 pub use types::*;

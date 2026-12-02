@@ -81,6 +81,7 @@ fn b(serving: f64, idle: f64, standby: f64, startup: f64, noticed: f64, refunded
         startup,
         noticed,
         refunded,
+        transfer: 0.0,
         total: 0.0,
     };
     x.finalize();
@@ -231,9 +232,10 @@ fn refund_age_at_kill_override() {
     let mut tl = Timeline::warm_start(H, S::Serving);
     tl.end = Some((500.0, Initiator::Provider));
     tl.refund_age_at_kill = Some(100.0);
+    // Only [500 − 100, 500) is refunded (review finding 1).
     assert_bill(
         bill(tl.clone(), (0.0, 1000.0)),
-        b(500.0, 0.0, 0.0, 0.0, 0.0, 500.0),
+        b(500.0, 0.0, 0.0, 0.0, 0.0, 100.0),
     );
     tl.refund_age_at_kill = Some(4000.0);
     assert_bill(bill(tl, (0.0, 1000.0)), b(500.0, 0.0, 0.0, 0.0, 0.0, 0.0));
@@ -316,4 +318,24 @@ fn windowed_slice_and_unlaunched() {
     tl.push(0.0, S::Pending);
     tl.end = Some((10.0, Initiator::User));
     assert_bill(bill(tl, BIG), Bill::default());
+}
+
+/// Review finding 1: an event-conditioned warm-start victim of age a = 1800 s < H, killed at
+/// t_kill = t0 + lead, is refunded (a)·p of in-window time, not (H + lead)·p.
+#[test]
+fn ec_refund_covers_only_drawn_age() {
+    let (t0, lead) = (10_000.0, 120.0);
+    let t_kill = t0 + lead;
+    let a = 1800.0;
+    let mut tl = Timeline::warm_start(H, S::Serving);
+    tl.noticed = Some((t0, t_kill));
+    tl.end = Some((t_kill, Initiator::Provider));
+    tl.refund_age_at_kill = Some(a);
+    // EC costing window [t0 − H, t0 + h_rec).
+    let w = (t0 - H, t0 + 900.0);
+    let got = bill(tl, w);
+    // Billed: serving [t0 − H, t0) = H, noticed [t0, t_kill) = lead.
+    // Refunded: [t_kill − a, t_kill) = a (1680 serving + 120 noticed).
+    assert_bill(got, b(H, 0.0, 0.0, 0.0, lead, a));
+    assert!((got.total - (H + lead - a)).abs() < 1e-9);
 }

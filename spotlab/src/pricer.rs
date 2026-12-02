@@ -116,12 +116,24 @@ impl AisimPricer {
         })
     }
 
+    /// The ranks' metrics in rank order, each carrying its attention-DP rank
+    /// as `dp_rank` (patch 2b: a DP-attention replica passes every rank,
+    /// idle ones empty), as an attention-DP group's telemetry does.
+    pub fn encode_ranks(&self, ranks: &[RankBatch]) -> Result<Vec<ForwardPassMetrics>, String> {
+        ranks
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let mut m = self.encode(r)?;
+                m.dp_rank = u32::try_from(i).map_err(|_| "rank index overflows u32")?;
+                Ok(m)
+            })
+            .collect()
+    }
+
     /// Milliseconds for the ranks, as AISim returns them (rank maximum).
     pub fn price_ms(&self, ranks: &[RankBatch]) -> Result<f64, String> {
-        let metrics = ranks
-            .iter()
-            .map(|r| self.encode(r))
-            .collect::<Result<Vec<_>, _>>()?;
+        let metrics = self.encode_ranks(ranks)?;
         self.engine
             .forward_pass_time_ms(&metrics)
             .map_err(|e| e.to_string())
@@ -207,5 +219,37 @@ mod tests {
             ..rank
         };
         assert!(p.encode(&bad).is_err(), "rows != contexts x verify width");
+    }
+
+    /// Patch 2b: a DP-attention pass hands AISim one metrics entry per rank,
+    /// `dp_rank` set, idle ranks included, and AISim prices the slowest rank.
+    #[test]
+    fn prices_attention_dp_ranks_as_their_maximum() {
+        let Some(p) = pricer() else {
+            eprintln!("skipped: SPOTLAB_TEST_SPEC / SPOTLAB_TEST_SYSTEMS unset");
+            return;
+        };
+        let prefill = RankBatch {
+            num_prefill_requests: 1,
+            sum_prefill_tokens: 3000,
+            sum_prefill_kv_tokens: 1024,
+            ..Default::default()
+        };
+        let decode = RankBatch {
+            num_decode_requests: 2,
+            sum_decode_kv_tokens: 800 + 1201,
+            decode_contexts: vec![800, 1201],
+            ..Default::default()
+        };
+        let ranks = [prefill.clone(), RankBatch::default(), decode.clone()];
+        let metrics = p.encode_ranks(&ranks).unwrap();
+        assert_eq!(
+            metrics.iter().map(|m| m.dp_rank).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        let one = |r: &RankBatch| p.price_ms(std::slice::from_ref(r)).unwrap();
+        let (a, b) = (one(&prefill), one(&decode));
+        assert!(a > 0.0 && b > 0.0);
+        assert_eq!(p.price_ms(&ranks).unwrap(), a.max(b));
     }
 }

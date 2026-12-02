@@ -143,7 +143,7 @@ fn bill_keys_match_summary_skeleton() {
     let v = serde_json::to_value(Bill::default()).unwrap();
     let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     let mut want = vec![
-        "serving", "idle", "standby", "startup", "noticed", "refunded", "total",
+        "serving", "idle", "standby", "startup", "noticed", "refunded", "transfer", "total",
     ];
     want.sort();
     let mut got = keys.clone();
@@ -162,6 +162,7 @@ fn pool_keyed_maps_serialize_with_canonical_keys() {
         r_k: BTreeMap::from([(1, 0.2), (2, 0.05)]),
         age_at_kill_s: vec![10.0],
         realized_h,
+        compositions: BTreeMap::new(),
     };
     let v = serde_json::to_value(&rs).unwrap();
     assert_eq!(v["realized_h"]["p5.48xlarge|us-east-1a|spot"], json!(1.5));

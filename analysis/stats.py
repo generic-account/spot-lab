@@ -116,9 +116,10 @@ def bootstrap(
         jack = np.array([stat(np.delete(idx0, i)) for i in range(n)], float)
         lo, hi = _bca_interval(theta, boot, jack, level)
     else:
-        b = boot[np.isfinite(boot)]
+        b = boot[~np.isnan(boot)]  # +inf resamples are kept (e.g. CVaR with a no-SLO day)
         a = (1 - level) / 2
-        lo, hi = (float(np.quantile(b, a)), float(np.quantile(b, 1 - a))) if len(b) else (math.nan, math.nan)
+        qm = "inverted_cdf" if np.isinf(b).any() else "linear"
+        lo, hi = (float(np.quantile(b, a, method=qm)), float(np.quantile(b, 1 - a, method=qm))) if len(b) else (math.nan, math.nan)
     return Estimate(theta, lo, hi, n, f"bootstrap-{method}")
 
 
@@ -130,10 +131,11 @@ def ratio_ci_bootstrap(num, den, **kw) -> Estimate:
 
 def cvar(values: Sequence[float], alpha: float = 0.9, weights: Optional[Sequence[float]] = None) -> float:
     """Upper-tail CVaR_α (mean of the worst 1−α mass; high = bad), exact for discrete samples:
-    the boundary atom is split fractionally (Rockafellar–Uryasev)."""
+    the boundary atom is split fractionally (Rockafellar–Uryasev). +inf values are kept (a day
+    with cost and no SLO unit): if any reaches the tail, CVaR is +inf. NaN values are dropped."""
     v = np.asarray(values, float)
     w = np.ones_like(v) if weights is None else np.asarray(weights, float)
-    keep = np.isfinite(v) & (w > 0)
+    keep = ~np.isnan(v) & ~np.isneginf(v) & (w > 0)
     v, w = v[keep], w[keep]
     if len(v) == 0:
         return math.nan

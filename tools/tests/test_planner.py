@@ -90,9 +90,15 @@ def test_il_hardware_gpus_per_node():
     # hardware = "auto" (default): spotlab-run derives the IL hardware, no per-shape TOML needed.
     r = check_role(rc("g7e.2xlarge", replicas=1), ctx())
     assert not any("il_hardware" in x for x in r.reasons) and r.derived["il_hardware"] == "auto"
+    # L40S (g6e) has an IL GPU spec: feasible under "auto"; the 4-GPU l40s.toml does not match a
+    # 1-GPU g6e.xlarge with explicit (registry) hardware.
+    r = check_role(rc("g6e.xlarge", replicas=1), ctx())
+    assert r.ok and r.derived["il_hardware"] == "auto"
+    assert "il_hardware_gpus_per_node:l40s=4!=1" in reasons(check_role(rc("g6e.xlarge", replicas=1), reg))
     # A GPU without a GPU spec is still rejected in both modes.
-    assert "no_il_hardware:l40s" in reasons(check_role(rc("g6e.xlarge", replicas=1), ctx()))
-    assert "no_il_hardware:l40s" in reasons(check_role(rc("g6e.xlarge", replicas=1), reg))
+    for c in (ctx(), reg):
+        c.registry = {**c.registry, "il_hardware": {k: v for k, v in c.registry["il_hardware"].items() if k != "l40s"}}
+        assert "no_il_hardware:l40s" in reasons(check_role(rc("g6e.xlarge", replicas=1), c))
 
 
 def test_registry_models():
@@ -199,7 +205,7 @@ def _opts(out, **kw):
 def test_plan_example_and_determinism(tmp_path):
     s1 = P.plan(EXAMPLE, _opts(tmp_path / "a"))
     s2 = P.plan(EXAMPLE, _opts(tmp_path / "b"))
-    assert s1["n_candidates"] == 6 and s1["n_feasible"] == 2 and s1["n_runs"] == 4
+    assert s1["n_candidates"] == 6 and s1["n_feasible"] == 3 and s1["n_runs"] == 6
     assert (tmp_path / "a/plan.jsonl").read_bytes() == (tmp_path / "b/plan.jsonl").read_bytes()
     for p in (tmp_path / "a/runs").iterdir():
         assert p.read_bytes() == (tmp_path / "b/runs" / p.name).read_bytes()
@@ -207,7 +213,7 @@ def test_plan_example_and_determinism(tmp_path):
     P.plan(EXAMPLE, _opts(tmp_path / "a"))  # idempotent: unchanged files are not rewritten
     assert before == {p.name: p.stat().st_mtime_ns for p in (tmp_path / "a/runs").iterdir()}
     lines = [json.loads(l) for l in (tmp_path / "a/plan.jsonl").read_text().splitlines()]
-    assert sorted((l["meta"]["rep"], l["split"]) for l in lines) == [(0, "selection")] * 2 + [(1, "heldout")] * 2
+    assert sorted((l["meta"]["rep"], l["split"]) for l in lines) == [(0, "selection")] * 3 + [(1, "heldout")] * 3
     for l in lines:
         assert l["planner_key"] == Path(l["toml"]).stem
         assert "measured_frac" in l["meta"] and l["meta"]["measured_frac"] is None  # coverage=[]: unknown
@@ -215,7 +221,7 @@ def test_plan_example_and_determinism(tmp_path):
     import pandas as pd
 
     cands = pd.read_parquet(tmp_path / "a/candidates.parquet")
-    assert cands.feasible.sum() == 2 and (cands[~cands.feasible].reasons != "").all()
+    assert cands.feasible.sum() == 3 and (cands[~cands.feasible].reasons != "").all()
 
 
 FAIL_SPEC = """
@@ -292,6 +298,11 @@ def test_t_end_auto_robustness_and_unsupported_event_runs(tmp_path):
     need = max(30 * 86400 / (10 * 4), 20 * 1800 / 0.1)  # cycle = τ_T + τ_C = τ_T / π_T
     assert hi["t_end_s"] == 7200 + math.ceil(need / 3600) * 3600
     assert hi["expected_losses"] >= 30 and hi["regime_cycles"] >= 20
+    # analytic burstiness B (arch §12.3) per cell and in every failure run's meta (F2 axis)
+    assert 0 < cells[(0.001, "")]["B"] < hi["B"] < 1
+    lines0 = [json.loads(l) for l in (tmp_path / "plan/plan.jsonl").read_text().splitlines()]
+    lh = [l for l in lines0 if l["mode"] == "long_horizon" and l["meta"]["cell"] == hi["key"]]
+    assert lh and all(l["meta"]["B"] == hi["B"] for l in lh)
     lo = cells[(0.001, "")]
     assert lo["first_order_only"] and lo["t_end_s"] == 7200 + 86400
     assert {c["alt"] for c in s["cells"]} == {"", "victim=count", "refund=none"}
@@ -352,7 +363,7 @@ def test_run_env_section_is_spotlab_core_form(tmp_path):
     env = tomllib.loads((tmp_path / "plan" / lh["toml"]).read_text())["environment"]
     assert env["shape"] == SHAPES["B"]["0.1"] and env["process"]["name"] == "regime_compound_k2"
     assert set(env) <= {"process", "h_per_instance_day", "shape", "victim", "availability", "discount",
-                        "regime_chain", "rho", "per_type_hazard_ratio", "unavailable", "notice", "h_by_pool"}
+                        "regime_chain", "rho", "per_type_hazard_ratio", "unavailable", "notice", "h_by_pool", "availability_window_start"}
 
 
 def test_robustness_refused_without_headline_at_first_failure_plan(tmp_path):
@@ -447,7 +458,7 @@ def test_weight_source_axes_in_plan(tmp_path):
     spec = _spec_with(tmp_path, "[network]", '[network]\nweight_source_per_client_gbps = ["catalog", 48]\n'
                                              'weight_source_aggregate_gbps = ["inf", 80]')
     s = P.plan(spec, _opts(tmp_path / "plan"))
-    assert s["n_runs"] == 4 * 4
+    assert s["n_runs"] == 6 * 4
     seen = set()
     for l, cfg in _plan_cfgs(tmp_path / "plan"):
         ws = cfg["network"]["weight_source"]
@@ -514,8 +525,13 @@ def test_event_conditioned_refstats_age_files_and_pair(tmp_path):
     assert set(s["refstats"]) == {c["key"] for c in s["cells"]}
     lines = [json.loads(l) for l in (out / "plan.jsonl").read_text().splitlines()]
     ec = [l for l in lines if l["mode"] == "event_conditioned"]
-    # Pairs are per hazard cell now (the event arm's victim ages depend on the hazard).
-    assert len(ec) == 8 * 4 * 2 * 2
+    # Event arms are per hazard cell (victim ages depend on the hazard); base arms have no
+    # process and are shared across the 2 hazard cells: 8 cands x 4 pairs x (2 event + 1 base).
+    assert len(ec) == 8 * 4 * (2 + 1)
+    base = [l for l in ec if l["meta"]["pair"]["arm"] == "base"]
+    assert {l["meta"]["cell"] for l in base} == {c["ec_base_cell"] for c in s["cells"]}
+    evp = {l["meta"]["pair"]["pair_id"] for l in ec if l["meta"]["pair"]["arm"] == "event"}
+    assert evp == {l["meta"]["pair"]["pair_id"] for l in base}
     for l in ec:
         cfg = tomllib.loads((out / l["toml"]).read_text())
         assert cfg["pair"]["arm"] == l["meta"]["pair"]["arm"] and cfg["pair"]["pair_id"] == l["meta"]["pair"]["pair_id"]
@@ -543,6 +559,33 @@ def test_event_conditioned_refstats_age_files_and_pair(tmp_path):
     cell = s["cells"][0]
     cand = next(iter(s["refstats"][cell["key"]]))
     assert f(cand, cell) == {1: 1e-4, 2: 2e-5}
+
+
+def test_robustness_alternatives_pair_with_baseline_failure_free(tmp_path):
+    """Finding 4: alternative cells (victim=count changes the ff [environment]) point at the
+    baseline's failure-free cell, which has runs."""
+    s = P.plan(_fail_spec(tmp_path), _opts(tmp_path / "plan"))
+    lines = [json.loads(l) for l in (tmp_path / "plan/plan.jsonl").read_text().splitlines()]
+    ffk = {l["meta"]["cell"] for l in lines if l["mode"] == "failure_free"}
+    alt = [l for l in lines if l["mode"] == "long_horizon" and l["meta"]["robustness_alt"]]
+    assert {l["meta"]["robustness_alt"] for l in alt} == {"victim=count", "refund=none"}
+    assert all(l["meta"]["ff_cell"] in ffk for l in alt)
+
+
+def test_event_conditioned_default_k_covers_rate_mass(tmp_path):
+    """Finding 6: without an explicit k, every k with ≥ 1% of Σ r_k is planned (fake refstats:
+    r_1 = 1e-4, r_2 = 2e-5); an explicit k = [1] leaves 17% uncovered and warns."""
+    exe = _fake_bin(tmp_path)
+    spec = _fail_spec(tmp_path, heads="[]")
+    s = P.plan(spec, _opts(tmp_path / "p1", refstats_bin=exe))
+    assert any("uncovered cluster-rate share" in w for w in s["warnings"])
+    spec.write_text(spec.read_text().replace("k = [1], ", ""))
+    s = P.plan(spec, _opts(tmp_path / "p2", refstats_bin=exe))
+    lines = [json.loads(l) for l in (tmp_path / "p2/plan.jsonl").read_text().splitlines()]
+    assert {l["meta"]["pair"]["k"] for l in lines if l["mode"] == "event_conditioned"} == {1, 2}
+    assert not any("uncovered" in w for w in s["warnings"])
+    assert P.ec_k_set({"k_min_rate_share": 0.2}, Path(s["refstats"][s["cells"][0]["key"]].popitem()[1]))[0] == [1]
+    assert P.ec_k_set({}, None) == ([1], "")
 
 
 def test_refstats_failure_is_a_plan_error(tmp_path):
@@ -619,13 +662,13 @@ def test_replace_at_candidate_dimension(tmp_path):
     sp = P.load_spec(spec)
     cands = [c for c in P.enumerate_candidates(sp, P.build_context(sp, _opts(tmp_path))) if c.feasible]
     tables = sorted((c.table["policy"], c.table.get("replace_at", "")) for c in cands)
-    assert tables == sorted([("drain", "kill"), ("drain", "notice"), ("overprovision_fallback", "")] * 2)
+    assert tables == sorted([("drain", "kill"), ("drain", "notice"), ("overprovision_fallback", "")] * 3)
     kept, _ = P.apply_reduction(cands, sp, [{"fix": "replace_at", "value": "notice"}])
     assert {(c.table["policy"], c.table.get("replace_at")) for c in kept} == {("drain", "notice"), ("overprovision_fallback", None)}
     kept, _ = P.apply_reduction(cands, sp, [{"keep_first": "replace_at", "n": 1}])
     assert {c.table.get("replace_at") for c in kept} == {"kill", None}
     s = P.plan(spec, _opts(tmp_path / "plan"))
-    assert s["n_runs"] == 6 * 2
+    assert s["n_runs"] == 9 * 2
     assert {cfg["candidate"].get("replace_at") for _, cfg in _plan_cfgs(tmp_path / "plan")} == {"kill", "notice", None}
     bad = _spec_with(tmp_path, 'policy = ["drain"]', 'policy = ["drain"]\nreplace_at = ["deadline"]', name="bad.toml")
     sb = P.load_spec(bad)
@@ -683,3 +726,138 @@ def test_examples_use_lifecycle_defaults(tmp_path):
     cell = P.expand_cells(dict(lh, environment={}), _opts(tmp_path))[0]
     cfg = P.run_config(lh, cand, cell, "failure_free", 0, [], _opts(tmp_path), 600.0)
     assert cfg["network"]["weight_source"] == {"per_client_gbps": 48.0, "aggregate_gbps": "inf"}
+
+
+# ----------------------------------------------------------------- splice copies = "auto"
+def test_splice_copies_auto(tmp_path):
+    assert P.splice_copies(120.0, 600.0, 3600.0) == 35
+    assert P.splice_copies(3537.0, 3537.0, 0.0) == 1
+    lh = P.load_spec(ROOT / "experiments/examples/lh_tiny.toml")
+    assert lh["workload"]["composition"]["copies"] == "auto"
+    cx = P.build_context(lh, _opts(tmp_path))
+    cand = next(c for c in P.enumerate_candidates(lh, cx) if c.feasible)
+    cell = P.expand_cells(dict(lh, environment={}), _opts(tmp_path))[0]
+    for t_end in (600.0, 4000.0):
+        cfg = P.run_config(lh, cand, cell, "failure_free", 0, [], _opts(tmp_path), t_end)
+        # 120 s slice; covers t_end + the AWS refund horizon (3600 s)
+        assert cfg["workload"]["composition"]["copies"] == P.splice_copies(120.0, t_end, 3600.0)
+
+
+# ----------------------------------------------------------------- spot-free candidates
+def test_spot_free_candidates_failure_free_only(tmp_path):
+    spec = _fail_spec(tmp_path)
+    txt = spec.read_text().replace("spot_fraction = [0.5, 1.0]", "spot_fraction = [0.0, 1.0]")
+    txt = txt.replace('policy = ["drain"]', 'policy = ["drain", "replay"]')
+    spec.write_text(txt)
+    s = P.plan(spec, _opts(tmp_path / "plan"))
+    # 4 fleets (tp x replicas) x spot {0, 1} x 2 policies = 16 feasible; per fleet the two
+    # spot-free candidates collapse to one policy.
+    assert sum("on_demand_duplicate" in r for r in s["reduction"]) == 4 and s["n_after_reduction"] == 12
+    lines = [json.loads(l) for l in (tmp_path / "plan/plan.jsonl").read_text().splitlines()]
+    cands = {c.candidate_key: c for c in __import__("pandas").read_parquet(tmp_path / "plan/candidates.parquet").itertuples()}
+    for l in lines:
+        free = cands[l["meta"]["candidate_key"]].aggregated_spot_fraction == 0.0
+        assert not (free and l["mode"] in ("long_horizon", "event_conditioned"))
+    assert any(cands[l["meta"]["candidate_key"]].aggregated_spot_fraction == 0.0 for l in lines if l["mode"] == "failure_free")
+
+
+# ----------------------------------------------------------------- review fixes
+def test_missing_aisim_spec_is_an_error(tmp_path):
+    """A missing compiled spec must not silently fall back to roofline timing."""
+    cov = _cov()
+    t = next(iter(cov.by_key.values()))
+    t.spec_sha = "00112233aabbccdd"
+    spec = P.load_spec(EXAMPLE)
+    td = tmp_path / "specs"
+    td.mkdir()
+    o = _opts(tmp_path / "p", timing_dir=td, systems=tmp_path)
+    cx = P.build_context(spec, o)
+    cx.coverage = cov
+    cand = next(c for c in P.enumerate_candidates(spec, cx)
+                if c.feasible and c.roles["aggregated"].instance_type == "p5.48xlarge" and c.roles["aggregated"].tp == 1)
+    with pytest.raises(P.PlanError, match="missing"):
+        P.engine_section(spec, cand, o)
+    (td / "00112233aabbccdd.bin").write_bytes(b"x")
+    assert P.engine_section(spec, cand, o)["spec"] == str((td / "00112233aabbccdd.bin").resolve())
+    with pytest.raises(P.PlanError, match="go together"):
+        P.engine_section(spec, cand, _opts(tmp_path / "p", timing_dir=td))
+    # Without AISim timing options the engine has no spec (roofline), as before.
+    assert "spec" not in P.engine_section(spec, cand, _opts(tmp_path / "p"))
+
+
+def test_mixed_prefill_default_is_shared():
+    # Omitted [timing].mixed_prefill: the scheduler mixes (default true) and feasibility rejects
+    # tuples without mixed-op coverage instead of failing at run time.
+    assert P.mixed_prefill({}) is True and P.scheduler_section({}, 16)["mix_prefill_with_decode"] is True
+    c = ctx(coverage=_cov(mixed=False), timing={"silicon_frac_min": 0.0})
+    del c.timing["mixed_prefill"]
+    assert "mixed_ops_unsupported" in reasons(check_role(rc(), c))
+    c.timing["mixed_prefill"] = False
+    assert "mixed_ops_unsupported" not in reasons(check_role(rc(), c))
+
+
+def test_workload_must_cover_t_end_plus_session_tail(tmp_path):
+    lh = P.load_spec(ROOT / "experiments/examples/lh_tiny.toml")
+    cx = P.build_context(lh, _opts(tmp_path))
+    cand = next(c for c in P.enumerate_candidates(lh, cx) if c.feasible)
+    cell = P.expand_cells(dict(lh, environment={}), _opts(tmp_path))[0]
+    lh["windows"]["t_sess_max_s"] = 7200
+    cfg = P.run_config(lh, cand, cell, "failure_free", 0, [], _opts(tmp_path), 600.0)
+    assert cfg["workload"]["composition"]["copies"] * 120.0 >= 600.0 + 7200.0  # tail = max(refund, t_sess_max)
+    lh["workload"]["composition"]["copies"] = 10  # 1200 s < 600 + 7200
+    with pytest.raises(P.PlanError, match="does not cover"):
+        P.run_config(lh, cand, cell, "failure_free", 0, [], _opts(tmp_path), 600.0)
+
+# ----------------------------------------------------------------- DP-attention (patch 2b)
+def dpa_rc(tp, ep, replicas, it="p5.48xlarge"):
+    return RoleChoice("aggregated", it, tp, ep, 1, replicas, 1.0, 0, True)
+
+
+def test_dp_attention_candidates():
+    moe = ctx("gpt-oss-120b", max_unit=1000)
+    il = moe.model
+    assert il.attn_weight_bytes > 0
+    # Heads need not divide tp under DP-attention (attention is unsharded); EP | TP still holds.
+    tp3 = check_role(dpa_rc(3, 3, 6), moe)
+    assert not any(x.startswith("tp_not_divide_heads") for x in tp3.reasons)
+    assert "tp_not_divide_heads:3∤64" in reasons(check_role(rc(tp=3, ep=3, replicas=6), moe))
+    assert "ep_not_divide_tp:3∤4" in reasons(check_role(dpa_rc(4, 3, 2), moe))
+    assert "tp_exceeds_gpus:16>8" in reasons(check_role(dpa_rc(16, 4, 1), moe))
+    assert "dp_attention_needs_tp:1" in reasons(check_role(dpa_rc(1, 1, 8), moe))
+    ok = check_role(dpa_rc(8, 8, 1), moe)
+    assert ok.derived["fit_source"] == "il_toml_dp_attention"
+    assert not any("hbm_fit" in x for x in ok.reasons), ok.reasons
+    # tp ranks of whole-head KV; the weights add the attention copies on the other tp-1 ranks.
+    hbm = PROVIDER["p5.48xlarge"].hbm_gib_per_gpu * C.GIB
+    free = hbm * (1 - moe.workspace_frac) - (il.weight_bytes + 7 * il.attn_weight_bytes) / 8
+    assert ok.derived["kv_tokens_per_replica"] == 8 * int(free / il.kv_bytes(1))
+    # The table names dp_attention only when set: TP-attention candidate ids are unchanged.
+    assert "dp_attention" not in rc(tp=8, ep=8, replicas=1).table()
+    assert dpa_rc(8, 8, 1).table()["dp_attention"] is True
+    # The search axis.
+    s = {"instance_types": ["p5.48xlarge"], "tp": [8], "ep": [8], "replicas": [1]}
+    assert [c.dp_attention for c in P._role_choices("aggregated", dict(s, dp_attention=[False, True]), "moe")] \
+        == [False, True]
+    assert [c.dp_attention for c in P._role_choices("aggregated", s, "moe")] == [False]
+
+
+def test_dp_attention_spec_from_coverage_proxy():
+    class Cov:
+        source, spec_sha, usable, worker_types, mixed_supported = "pin", "abc", True, None, True
+        fits, kv_tokens_per_replica = True, 10 ** 7
+
+        def silicon_over(self, _):
+            return 0.9, "x"
+
+        def measured_frac(self, *_):
+            return 1.0
+
+    class Index:
+        def find(self, *a, **k):
+            return Cov()
+
+    moe = ctx("gpt-oss-120b", max_unit=1000, coverage=Index())
+    r = check_role(dpa_rc(8, 8, 1), moe)
+    assert r.derived["spec_sha"] == "abc.adp8" and r.derived["coverage_proxy"] == "tp_attention"
+    assert r.derived["fit_source"] == "il_toml_dp_attention"
+    assert check_role(rc(tp=8, ep=8, replicas=1), moe).derived["spec_sha"] == "abc"

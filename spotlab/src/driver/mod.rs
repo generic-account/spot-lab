@@ -271,6 +271,8 @@ pub struct FlowRec {
     /// met, slack, slowdown), once completed.
     pub deadline_t: Option<Time>,
     pub stat: Option<inference_lab::kv_cache::FlowStat>,
+    /// Bytes moved before a cancel (billed as transfer); `None` unless cancelled.
+    pub moved: Option<u64>,
 }
 
 /// One line of instance_events.jsonl.
@@ -305,6 +307,8 @@ pub struct Driver {
     next_inst: u64,
     worker_inst: BTreeMap<u32, InstanceId>,
     ext: BTreeMap<(OrdF64, u8, u64, u64), Ext>,
+    /// Stop at t_end when no provider kill can occur in the refund tail (see `tail_end`).
+    pub(crate) skip_idle_tail: bool,
     ext_seq: u64,
     pub(crate) buf: Buffer,
     pub(crate) events: Vec<InstanceEvent>,
@@ -346,6 +350,7 @@ impl Driver {
             next_inst: 0,
             worker_inst: BTreeMap::new(),
             ext: BTreeMap::new(),
+            skip_idle_tail: true,
             ext_seq: 0,
             buf: Buffer::default(),
             events: Vec::new(),
@@ -631,7 +636,7 @@ impl Driver {
         if t_next > p.t_end + p.max_tail {
             return true;
         }
-        let base = p.t_end + self.refund_horizon();
+        let base = self.tail_end();
         match self.workload {
             Workload::Sessions(_) => t_next > base.max(p.t_end + p.t_sess_max),
             Workload::Open(_) => {
@@ -639,6 +644,23 @@ impl Driver {
                     && self.counted_unresolved == 0
                     && self.source_peek().is_none_or(|s| s >= p.t_end)
             }
+        }
+    }
+
+    /// End of the refund-resolution tail: `t_end + refund horizon`, or `t_end` when no provider
+    /// kill can occur in `[t_end, t_end + horizon)`: no pending (noticed) kill and no
+    /// environment event before `t_end + horizon` (e.g. processes `none`, `event_conditioned`
+    /// once their shock has passed). Then no refund can resolve in the tail and the bills are
+    /// identical without simulating it.
+    fn tail_end(&self) -> Time {
+        let p = &self.p;
+        let full = p.t_end + self.refund_horizon();
+        let kill_pending = self.ext.values().any(|e| matches!(e, Ext::Kill(_)));
+        let env_in_tail = self.env.peek_time().is_some_and(|t| t < full);
+        if self.skip_idle_tail && !kill_pending && !env_in_tail {
+            p.t_end
+        } else {
+            full
         }
     }
 
@@ -669,7 +691,7 @@ impl Driver {
                 self.external_step(t_ext.expect("external time"))?;
             }
         }
-        let sim_end = spotlab_core::max_time(self.now, self.p.t_end + self.refund_horizon());
+        let sim_end = spotlab_core::max_time(self.now, self.tail_end());
         Ok(RunOutput {
             driver: self,
             sim_end,
@@ -1146,7 +1168,10 @@ impl Driver {
                             | LifecycleState::Initializing
                             | LifecycleState::Pending
                     );
-                    if starting {
+                    // Any pending stage of a non-serving instance is void after the notice,
+                    // including a standby's PromoteDone during the promotion latency (its
+                    // timeline stays Standby), so it never joins (review finding 7).
+                    if i.state != LifecycleState::Serving {
                         i.gen += 1;
                     }
                     (i.pool_id, i.workers.clone(), starting)
@@ -1414,6 +1439,7 @@ impl Driver {
                     cancelled: false,
                     deadline_t: None,
                     stat: None,
+                    moved: None,
                 });
                 self.insts.get_mut(&id).unwrap().load_flow = Some(fid);
             }
@@ -1461,8 +1487,10 @@ impl Driver {
         };
         let k = self.flow_index[&fid];
         if self.flows[k].end.is_none() {
-            // An error means it finished in the graph and awaits its report: ignored then.
-            let _ = self.engine.cancel_flow(&fid);
+            // An error means it finished in the graph and awaits its report: all bytes moved.
+            let rem = self.engine.cancel_flow_remaining(&fid).unwrap_or(0.0);
+            let bytes = self.flows[k].bytes;
+            self.flows[k].moved = Some(bytes - (rem.round() as u64).min(bytes));
             self.flows[k].end = Some(self.now);
             self.flows[k].cancelled = true;
             self.tr(|| format!("flow_cancel:{fid}"));

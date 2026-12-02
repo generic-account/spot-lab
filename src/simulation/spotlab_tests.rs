@@ -1,7 +1,8 @@
 //! SPOTLAB: tests for the SpotLab engine patches (arch.md §11.2): 1 (first
 //! token delivery under P/D), 3 (`add_worker_at` / `join_worker_at`), 5
 //! (`take_unstarted`), 4 (driver flows), 6 (`Engine::memory`), 10 (`cancel_request`) and 11
-//! (committed tokens), 14 (per-pool P/D scheduler configs). A child module of the
+//! (committed tokens), 2 and 2b (step pricer; per-rank DP-attention
+//! batches), 14 (per-pool P/D scheduler configs). A child module of the
 //! engine, so it can look inside workers' queues.
 
 use super::*;
@@ -645,10 +646,9 @@ fn p2_added_workers_use_the_pricer() {
         .all(|i| i.worker_id == w && i.iteration_time == 0.5));
 }
 
-/// A measured speculative table and a pricer cannot both price steps, and
-/// DP-attention replicas need per-rank batches (patch 2b).
+/// A measured speculative table and a pricer cannot both price steps.
 #[test]
-fn p2_rejects_measured_cost_and_dp_attention() {
+fn p2_rejects_measured_cost() {
     use crate::config::{AcceptanceModel, GammaPolicy, MeasuredCostConfig, SpeculativeConfig};
     let mut e = priced(Some(MockPricer::new(0.1)), 1);
     let spec = SpeculativeConfig {
@@ -664,18 +664,138 @@ fn p2_rejects_measured_cost_and_dp_attention() {
     };
     let err = e.enable_speculative(spec, 1).unwrap_err();
     assert!(err.contains("mutually exclusive"), "{err}");
+}
 
-    let mut c = priced_cluster(Some(MockPricer::new(0.1)), 1);
+// ----------------------------------------------------------------------
+// Patch 2b: per-rank batches for DP-attention replicas
+
+/// A rank-aware pricer: each rank costs `base + per_prefill_token × new
+/// prompt tokens + per_decode_row × decode rows` (an idle rank nothing),
+/// and the lockstep pass the slowest rank, as AISim prices an attention-DP
+/// group.
+#[derive(Debug, Default)]
+struct RankPricer {
+    seen: std::sync::Mutex<Vec<Vec<crate::compute::RankBatch>>>,
+}
+
+impl RankPricer {
+    fn rank_s(r: &crate::compute::RankBatch) -> f64 {
+        if r.is_empty() {
+            return 0.0;
+        }
+        0.01 + 1e-5 * r.sum_prefill_tokens as f64 + 1e-3 * r.num_decode_requests as f64
+    }
+}
+
+impl crate::compute::StepPricer for RankPricer {
+    fn step_time_s(&self, ranks: &[crate::compute::RankBatch]) -> Result<f64, String> {
+        self.seen.lock().unwrap().push(ranks.to_vec());
+        Ok(ranks.iter().map(Self::rank_s).fold(0.0, f64::max))
+    }
+}
+
+/// A `tp`-rank DP-attention replica priced by `pricer`.
+fn dp_priced(pricer: std::sync::Arc<dyn crate::compute::StepPricer>, tp: u32) -> Engine {
+    let mut c = cluster(1, 8);
     c.parallel = ParallelConfig {
-        tp: 2,
+        tp,
         ep: 1,
         dp_attention: true,
     };
-    assert!(c.validate().unwrap_err().contains("2b"));
-    let err = Topology::aggregated(c, model(), scheduler(16))
-        .err()
-        .unwrap();
-    assert!(err.contains("2b"), "{err}");
+    c.pricer = Some(pricer);
+    c.validate().unwrap();
+    Engine::new(
+        Topology::aggregated(c, model(), scheduler(16))
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    )
+}
+
+/// Each rank's batch holds only the requests that rank scheduled; every
+/// rank gets an entry, idle ones empty, in one call per lockstep pass, and
+/// the pass takes the pricer's time (its max over ranks), with no
+/// roofline attention skew on top.
+#[test]
+fn p2b_dp_attention_prices_each_rank_from_its_own_batch() {
+    let pricer = std::sync::Arc::new(RankPricer::default());
+    let mut e = dp_priced(pricer.clone(), 2);
+    // Round-robin over the ranks: a and c on rank 0, b on rank 1.
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 3));
+    e.submit(Request::new("b".into(), 0, 0.0, 128, 3));
+    e.submit(Request::new("c".into(), 0, 0.0, 256, 3));
+    let outcomes = run(&mut e);
+    let iters = iterations(&outcomes);
+    let seen = pricer.seen.lock().unwrap();
+    assert!(seen.iter().all(|ranks| ranks.len() == 2), "one entry per rank");
+    // The first pass prefills every prompt on its own rank.
+    assert_eq!(
+        (seen[0][0].num_prefill_requests, seen[0][0].sum_prefill_tokens),
+        (2, 512 + 256)
+    );
+    assert_eq!(
+        (seen[0][1].num_prefill_requests, seen[0][1].sum_prefill_tokens),
+        (1, 128)
+    );
+    // Then the decodes: two rows on rank 0, one on rank 1.
+    assert_eq!(seen[1][0].decode_contexts, vec![513, 257]);
+    assert_eq!(seen[1][1].decode_contexts, vec![129]);
+    // The pass is the pricer's answer: the slowest rank, nothing added.
+    assert_eq!(iters.len(), seen.len());
+    for (it, ranks) in iters.iter().zip(seen.iter()) {
+        let expected = ranks.iter().map(RankPricer::rank_s).fold(0.0, f64::max);
+        assert_eq!(it.iteration_time, expected);
+    }
+    assert_eq!(iters[0].iteration_time, 0.01 + 1e-5 * 768.0);
+    assert_eq!(completions(&outcomes).len(), 3);
+    drop(seen);
+
+    // One request: rank 1 idles, and is still priced as a rank.
+    let pricer = std::sync::Arc::new(RankPricer::default());
+    let mut e = dp_priced(pricer.clone(), 4);
+    e.submit(Request::new("a".into(), 0, 0.0, 64, 2));
+    run(&mut e);
+    let seen = pricer.seen.lock().unwrap();
+    assert!(!seen.is_empty());
+    for ranks in seen.iter() {
+        assert_eq!(ranks.len(), 4);
+        assert!(!ranks[0].is_empty());
+        assert!(ranks[1..].iter().all(|r| r.is_empty()));
+    }
+}
+
+/// Under speculation the pricer's time stands: no drafter overhead and no
+/// lockstep attention skew (`prices_linearly`), and the draft planner's
+/// verify costs are priced per rank too.
+#[test]
+fn p2b_dp_attention_speculative_steps_take_the_pricer_time() {
+    use crate::config::{AcceptanceModel, GammaPolicy, SpeculativeConfig};
+    let pricer = MockPricer::new(0.125);
+    let mut e = dp_priced(pricer.clone(), 2);
+    e.enable_speculative(
+        SpeculativeConfig {
+            gamma: 3,
+            acceptance: AcceptanceModel::Constant { alpha: 0.6 },
+            policy: GammaPolicy::GoodputBudget,
+            measured_cost: None,
+            switch: Default::default(),
+            drafter: None,
+        },
+        7,
+    )
+    .unwrap();
+    for (i, prompt) in [300u32, 900, 40].iter().enumerate() {
+        e.submit(Request::new(format!("r{i}"), 0, 0.0, *prompt, 24));
+    }
+    let outcomes = run(&mut e);
+    let iters = iterations(&outcomes);
+    assert!(iters.len() > 2);
+    assert!(iters.iter().all(|it| it.iteration_time == 0.125));
+    let seen = pricer.seen.lock().unwrap();
+    assert!(seen.iter().all(|ranks| ranks.len() == 2));
+    // Some pass verified drafts: decode rows beyond one per request.
+    assert!(seen.iter().flatten().any(|r| {
+        r.num_decode_requests as usize > r.decode_contexts.len()
+    }));
 }
 
 // ----------------------------------------------------------------------

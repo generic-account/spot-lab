@@ -552,10 +552,6 @@ impl Topology {
         first_id: usize,
     ) -> Result<Vec<Worker>, String> {
         cluster.step_cost.validate()?;
-        // SPOTLAB (patch 2): DP-attention ranks need per-rank batches (2b).
-        if cluster.pricer.is_some() && cluster.kv_ranks() > 1 {
-            return Err("a step pricer cannot price DP-attention replicas (patch 2b)".into());
-        }
         let n = cluster.num_workers.max(1) as usize;
         let ranks = cluster.kv_ranks() as usize;
         let mut workers = Vec::with_capacity(n * ranks);
@@ -1665,6 +1661,19 @@ impl Engine {
         }
         self.rearm_flows();
         Ok(())
+    }
+
+    /// SPOTLAB: [`Self::cancel_flow`] returning the bytes the flow had not
+    /// yet moved (bytes moved = submitted − returned), for transfer billing.
+    pub fn cancel_flow_remaining(&mut self, id: &str) -> Result<f64, String> {
+        let now = self.current_time;
+        let rem = {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(now);
+            g.cancel_external_remaining(id)?
+        };
+        self.rearm_flows();
+        Ok(rem)
     }
 
     /// SPOTLAB: patch 4. Set memory-graph edge `edge`'s capacity now (a
@@ -3378,6 +3387,23 @@ impl Engine {
             was_prefill.clear();
             was_prefill.extend(progress.iter().map(|p| p.was_prefill));
             let ce = &ws.worker(worker).compute_engine;
+            // SPOTLAB: patch 2b. A step pricer prices a DP-attention
+            // replica's pass from each rank's own batch (`members` are the
+            // ranks in rank order), idle ranks included.
+            let rank_of: Vec<usize> = if grouped && ce.pricer().is_some() {
+                entries
+                    .iter()
+                    .map(|e| {
+                        members
+                            .iter()
+                            .position(|&m| m == e.0)
+                            .expect("a batch entry's member is in its group")
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let ranks = (!rank_of.is_empty()).then_some((rank_of.as_slice(), members.len()));
             let (mut t, calibrated, bw_util, fl_util) = Self::price_step(
                 self.spec.as_ref(),
                 ce,
@@ -3385,6 +3411,7 @@ impl Engine {
                 cost_tokens,
                 was_prefill,
                 correction,
+                ranks,
             );
             if grouped && !calibrated {
                 // Attention skew across the ranks: max own-GPU attention
@@ -3419,7 +3446,7 @@ impl Engine {
             // pure prefill, no rank over the graph's size.
             if let Some(lin) = ce
                 .linear_step_cost()
-                .filter(|l| l.graph_prefill_max_tokens > 0)
+                .filter(|l| l.graph_prefill_max_tokens > 0 && ce.pricer().is_none())
             {
                 if grouped && calibrated && was_prefill.iter().all(|&p| p) {
                     let per_member = |m: usize| -> u32 {
@@ -3679,6 +3706,10 @@ impl Engine {
     /// Returns `(iteration_time, calibrated, bandwidth_util, flops_util)`,
     /// `calibrated` when the price came from a measured table or a fit and
     /// so already embodies the engine's overheads.
+    ///
+    /// SPOTLAB: patch 2b. `ranks` (`rank_of` per batch entry, rank count)
+    /// names each request's attention rank in a DP-attention replica's
+    /// lockstep pass: an external step pricer then gets one batch per rank.
     fn price_step(
         spec: Option<&SpecPlanner>,
         ce: &ComputeEngine,
@@ -3686,7 +3717,17 @@ impl Engine {
         cost_tokens: &[u32],
         was_prefill: &[bool],
         correction: Option<(f64, f64)>,
+        ranks: Option<(&[usize], usize)>,
     ) -> (f64, bool, f64, f64) {
+        // The step time of the batch entries `idx`, on their own ranks.
+        let time_of = |idx: &[usize]| -> f64 {
+            let refs: Vec<&Request> = idx.iter().map(|&i| batch_refs[i]).collect();
+            let tokens: Vec<u32> = idx.iter().map(|&i| cost_tokens[i]).collect();
+            let rank_of: Option<Vec<usize>> =
+                ranks.map(|(rank_of, _)| idx.iter().map(|&i| rank_of[i]).collect());
+            let sub = rank_of.as_deref().zip(ranks.map(|r| r.1));
+            ce.step_cost_ranked(&refs, &tokens, sub).time
+        };
         let batch_size = batch_refs.len();
         assert!(
             ce.pricer().is_none() || spec.and_then(|s| s.measured_cost()).is_none(),
@@ -3724,7 +3765,7 @@ impl Engine {
             };
             Some(t_dec + t_pre)
         });
-        let cost = ce.step_cost(batch_refs, cost_tokens);
+        let cost = ce.step_cost_ranked(batch_refs, cost_tokens, ranks);
         // A measured table or a linear fit already embodies the engine's
         // overheads; the correction calibrates roofline-priced steps only.
         let linear = ce.prices_linearly();
@@ -3742,16 +3783,12 @@ impl Engine {
             .fold(0.0_f64, f64::max);
         if overlap_credit > 0.0 {
             let pre_idx: Vec<usize> = (0..batch_size).filter(|&i| was_prefill[i]).collect();
-            let pre_refs: Vec<&Request> = pre_idx.iter().map(|&i| batch_refs[i]).collect();
-            let pre_tokens: Vec<u32> = pre_idx.iter().map(|&i| cost_tokens[i]).collect();
-            let pre_time = ce.calculate_iteration_time(&pre_refs, &pre_tokens);
+            let pre_time = time_of(&pre_idx);
             let dec_idx: Vec<usize> = (0..batch_size).filter(|&i| !was_prefill[i]).collect();
             let decode_floor = if dec_idx.is_empty() {
                 0.0
             } else {
-                let refs: Vec<&Request> = dec_idx.iter().map(|&i| batch_refs[i]).collect();
-                let tokens: Vec<u32> = dec_idx.iter().map(|&i| cost_tokens[i]).collect();
-                ce.calculate_iteration_time(&refs, &tokens)
+                time_of(&dec_idx)
             };
             iter_time = (iter_time - overlap_credit.min(pre_time)).max(decode_floor);
         }
@@ -4100,10 +4137,23 @@ fn classify_reusable_kv(model: &ModelSpec, observation: ReusableKvObservation) -
 /// roofline, the attention skew — the slowest rank's own-GPU attention over
 /// the mean rank's — as [`Engine::run_iteration`] charges it. One part is a
 /// replica without DP-attention. What the draft planner weighs each
-/// candidate depth by.
+/// candidate depth by. SPOTLAB: patch 2b. A step pricer prices the parts
+/// as the replica's ranks, one batch each.
 fn lockstep_verify_seconds(ce: &ComputeEngine, parts: &[&[&Request]], width: u32) -> f64 {
     let all: Vec<&Request> = parts.iter().flat_map(|p| p.iter().copied()).collect();
-    let mut seconds = ce.calculate_iteration_time(&all, &vec![width; all.len()]);
+    let rank_of: Vec<usize> = if parts.len() > 1 && ce.pricer().is_some() {
+        parts
+            .iter()
+            .enumerate()
+            .flat_map(|(r, p)| std::iter::repeat_n(r, p.len()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let ranks = (!rank_of.is_empty()).then_some((rank_of.as_slice(), parts.len()));
+    let mut seconds = ce
+        .step_cost_ranked(&all, &vec![width; all.len()], ranks)
+        .time;
     if parts.len() > 1 && !ce.prices_linearly() {
         let (mut max, mut sum) = (0.0_f64, 0.0_f64);
         for part in parts.iter().filter(|p| !p.is_empty()) {
@@ -4362,12 +4412,12 @@ mod tests {
 
         let load = compute * 0.4;
         request.load_overlap_credit = load;
-        let (after_load, ..) = Engine::price_step(None, &ce, &[&request], &[tokens], &[true], None);
+        let (after_load, ..) = Engine::price_step(None, &ce, &[&request], &[tokens], &[true], None, None);
         assert!((load + after_load - compute).abs() < 1e-12);
 
         let load = compute * 2.0;
         request.load_overlap_credit = load;
-        let (after_load, ..) = Engine::price_step(None, &ce, &[&request], &[tokens], &[true], None);
+        let (after_load, ..) = Engine::price_step(None, &ce, &[&request], &[tokens], &[true], None, None);
         assert!(after_load.abs() < 1e-12);
         assert!((load + after_load - load.max(compute)).abs() < 1e-12);
     }

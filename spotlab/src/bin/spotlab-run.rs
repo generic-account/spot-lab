@@ -55,9 +55,8 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     }
     write_artifacts(out, &art, with_requests, with_sessions, with_flows)?;
     std::fs::write(out.join("run.toml"), &text).map_err(|e| e.to_string())?;
-    let commits = json!({ "spotlab": option_env!("SPOTLAB_GIT_SHA").unwrap_or("unknown"),
-                          "timing_model": timing_model });
-    let m = manifest(
+    let commits = json!({ "spotlab": option_env!("SPOTLAB_GIT_SHA").unwrap_or("unknown") });
+    let mut m = manifest(
         &cfg,
         &raw,
         &info,
@@ -66,6 +65,8 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
         "ok",
         pair.as_ref(),
     );
+    // The timing model is a run property, not a commit: top level (analysis reads both).
+    m["timing_model"] = json!(timing_model);
     write_json(&out.join("manifest.json"), &m)?;
     write_json(
         &out.join("timing.json"),
