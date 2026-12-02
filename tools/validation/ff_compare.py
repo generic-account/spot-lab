@@ -52,6 +52,12 @@ def workload_path(run: Path, p: dict) -> Path:
 
 def prepare(run: Path) -> None:
     p = load_params(run)
+    # Attention DP (IL patch 2b): AISim `attention_data` ranks of `tensor` = 1 GPU each, with
+    # `kv_blocks` per rank; IL a dp_attention replica of tp = attention_dp ranks whose
+    # `kv_blocks` is the replica total (split evenly over the ranks).
+    adp = int(p.get("attention_dp", 1))
+    if adp > 1 and p["tp"] != 1:
+        raise SystemExit("attention_dp > 1 needs tp = 1 (IL DP-attention ranks are one GPU each)")
     reqs = read_jsonl(Path(p["workload"]))
     scale = p.get("time_scale", 1.0)
     if scale != 1.0:
@@ -95,7 +101,7 @@ def prepare(run: Path) -> None:
             "enable_chunked_prefill": p["chunked_prefill"],
             "workers": {
                 "aggregated": {
-                    "parallelism": {"replicas": p["replicas"], "tensor": p["tp"]},
+                    "parallelism": {"replicas": p["replicas"], "tensor": p["tp"], "attention_data": adp},
                     "scheduler": sched,
                     "kv_cache": {
                         "block_size": p["kv_block_size"],
@@ -128,9 +134,10 @@ def prepare(run: Path) -> None:
         f't_end_s = {float(p["t_end_s"])!r}' if p.get("t_end_s") else "",
         f'model = "{p["il_model"]}"',
         f'hardware = "{p["il_hardware"]}"',
-        f'tp = {p["tp"]}',
+        f'tp = {p["tp"] * adp}',
+        "dp_attention = true" if adp > 1 else None,
         f'replicas = {p["replicas"]}',
-        f'kv_blocks = {p["kv_blocks"]}',
+        f'kv_blocks = {p["kv_blocks"] * adp}',
         f'spec = "{p["spec"]}"',
         f'systems = "{p["systems"]}"',
         "",
