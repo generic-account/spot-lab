@@ -207,10 +207,11 @@ def _role_choices(role: str, s: dict, family: str) -> List[RoleChoice]:
             eps = [d for d in range(1, tp + 1) if tp % d == 0]
         else:
             eps = _as_list(ep_spec)
-        for ep, pp, rep, sf, sb in itertools.product(eps, _as_list(s.get("pp", [1])), _as_list(s["replicas"]),
-                                                     _as_list(s.get("spot_fraction", [0.0])),
-                                                     _as_list(s.get("standby", [0]))):
-            out.append(RoleChoice(role, it, int(tp), int(ep), int(pp), int(rep), float(sf), int(sb)))
+        for ep, pp, rep, sf, sb, dpa in itertools.product(eps, _as_list(s.get("pp", [1])), _as_list(s["replicas"]),
+                                                          _as_list(s.get("spot_fraction", [0.0])),
+                                                          _as_list(s.get("standby", [0])),
+                                                          _as_list(s.get("dp_attention", [False]))):
+            out.append(RoleChoice(role, it, int(tp), int(ep), int(pp), int(rep), float(sf), int(sb), bool(dpa)))
     return out
 
 
@@ -356,7 +357,8 @@ def apply_reduction(cands: List[Candidate], spec: dict, rules: List[dict]) -> Tu
         elif "keep_first" in rule:
             lst, n = rule["keep_first"], int(rule["n"])
             field_of = {"instance_types": "instance_type", "tp": "tp", "replicas": "replicas",
-                        "spot_fraction": "spot_fraction", "standby": "standby", "ep": "ep"}
+                        "spot_fraction": "spot_fraction", "standby": "standby", "ep": "ep",
+                        "dp_attention": "dp_attention"}
             if lst == "policy":
                 roles = [r for r in ("aggregated", "prefill", "decode") if r in spec["search"]]
                 allowed = _policies(spec["search"], roles)[:n]
@@ -400,6 +402,7 @@ class Cell:
     t_end_s: float = math.nan
     regime_cycles: float = math.nan
     expected_losses: float = math.nan
+    burstiness_B: Optional[float] = None  # analytic B (arch §12.3), F2 burstiness axis
     first_order_only: bool = False
     base_provider: str = ""  # provider before robustness variants (failure-free runs use it)
     # Event arms carry a hazard-dependent age sample (refstats age_at_kill_s): pairs are then
@@ -660,11 +663,12 @@ def provider_variant(base: Path, refund_kind: str, out_dir: Path) -> Path:
 
 
 # ------------------------------------------------------------------------------ t_end
-def regime_cycle_s(cell: Cell) -> float:
+def cell_model(cell: Cell):
+    """The fitted regime model of a cell (fit + shape overrides at the cell's hazard), or None."""
     proc = cell.environment.get("process") or {}
     fit = proc.get("fit")
     if not fit or not Path(fit).exists():
-        return math.nan
+        return None
     from tools.env.model import Model, Shape
 
     params = dict(json.loads(Path(fit).read_text())["params"])
@@ -673,7 +677,25 @@ def regime_cycle_s(cell: Cell) -> float:
         if a in ov:
             params[b] = float(ov[a])
     h = float(cell.environment.get("h_per_instance_day", 1.0))
-    return Model(h, Shape.from_params(params)).mean_cycle_s()
+    return Model(h, Shape.from_params(params))
+
+
+def regime_cycle_s(cell: Cell) -> float:
+    m = cell_model(cell)
+    return m.mean_cycle_s() if m is not None else math.nan
+
+
+B_N_REF = 16  # arch §12.3: reference fleet for the burstiness axis
+B_WINDOW_S = 120.0
+
+
+def burstiness_B(cell: Cell) -> Optional[float]:
+    """Analytic burstiness B of the cell's environment (arch §12.3; None without a regime fit)."""
+    m = cell_model(cell)
+    if m is None or not (float(cell.environment.get("h_per_instance_day", 0.0) or 0.0) > 0):
+        return None
+    b = m.burstiness_B(B_N_REF, B_WINDOW_S)
+    return float(b) if math.isfinite(b) else None
 
 
 def resolve_t_end(spec: dict, cells: List[Cell], cands: List[Candidate], opts: Options) -> None:
@@ -704,6 +726,7 @@ def resolve_t_end(spec: dict, cells: List[Cell], cands: List[Candidate], opts: O
         T = cell.t_end_s - t_warm
         cell.expected_losses = h * n_ref * T / 86400.0
         cell.regime_cycles = T / cyc if math.isfinite(cyc) and cyc > 0 else math.nan
+        cell.burstiness_B = burstiness_B(cell)
 
 
 def refund_horizon_s(provider: Path) -> float:
@@ -1076,6 +1099,7 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                 "rep_seed": str(rep_seed(seed_base, rep)), "candidate_key": cand.key, "axes": cell.axes,
                 "robustness_alt": cell.alt, "headline_cell": cell.headline,
                 "regime_cycles": cell.regime_cycles, "expected_losses": cell.expected_losses,
+                "B": cell.burstiness_B,
                 "first_order_only": cell.first_order_only}
 
     for cell in all_cells:
@@ -1185,7 +1209,7 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
         "n_runs_by_mode": {m: sum(1 for l in lines if l["mode"] == m) for m in MODES},
         "n_unsupported": sum(1 for l in lines if l["status"] == "unsupported"),
         "cells": [{"key": c.key, "axes": c.axes, "alt": c.alt, "t_end_s": c.t_end_s,
-                   "expected_losses": c.expected_losses, "regime_cycles": c.regime_cycles,
+                   "expected_losses": c.expected_losses, "regime_cycles": c.regime_cycles, "B": c.burstiness_B,
                    "first_order_only": c.first_order_only, "ff_cell": c.ff_key(c.t_end_s), "ec_cell": c.ec_key,
                    "ec_base_cell": c.ec_base_key,
                    "h_per_instance_day": c.environment.get("h_per_instance_day"),

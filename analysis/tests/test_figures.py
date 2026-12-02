@@ -1,0 +1,345 @@
+"""Pareto utilities, histogram quantiles, regret/CVaR plumbing into the figures, recovery
+timelines, TTFT-overhead sensitivity and graceful degradation of the figure pipeline."""
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from analysis import estimators as E
+from analysis import hist as H
+from analysis import ledger as Lg
+from analysis import pareto as P
+from analysis import recovery as R
+from analysis import sensitivity as Sx
+from analysis.figures import compute as C
+from analysis.figures import figs as F
+from analysis.figures.context import Context, enrich
+from analysis.stats import cvar
+
+SLO = "interactive"
+
+
+# ------------------------------------------------------------------ Pareto
+def test_nondominated_known_2d_front():
+    pts = np.array([[1, 9], [2, 7], [3, 8], [4, 4], [5, 5], [6, 1], [7, 1]], float)
+    m = P.nondominated(pts, ["min", "min"])
+    assert m.tolist() == [True, True, False, True, False, True, False]
+
+
+def test_nondominated_3d_mixed_sense_and_nan():
+    # (cost min, latency min, Q max)
+    pts = np.array([[1, 5, 0.90], [2, 1, 0.90], [2, 5, 0.90], [3, 3, 0.99], [1, 5, 0.80], [np.nan, 1, 1.0], [4, 4, 0.995]])
+    assert P.nondominated(pts, ["min", "min", "max"]).tolist() == [True, True, False, True, False, False, True]
+
+
+def test_nondominated_constraints_exclude_and_cannot_dominate():
+    pts = np.array([[1, 1], [2, 2], [3, 0.5]], float)
+    feas = np.array([False, True, True])
+    # the infeasible point (1, 1) would dominate (2, 2); excluded, it cannot
+    assert P.nondominated(pts, ["min", "min"], feas).tolist() == [False, True, True]
+
+
+def test_nondominated_eps_ties_and_duplicates_and_inf():
+    pts = np.array([[1.0, 1.0], [1.0, 1.0], [1.005, 1.0], [np.inf, 0.5]])
+    assert P.nondominated(pts, ["min", "min"]).tolist() == [True, True, False, True]
+    assert P.nondominated(pts, ["min", "min"], eps=0.01).tolist() == [True, True, True, True]
+    # +inf latency on a min objective can only be dominated
+    assert P.nondominated(np.array([[1.0, np.inf], [1.0, 2.0]]), ["min", "min"]).tolist() == [False, True]
+
+
+def test_front_with_constraints_and_staircase():
+    t = pd.DataFrame({"J": [1.0, 2.0, 3.0, 0.5], "lat": [3.0, 2.0, 1.0, 0.1], "Q": [0.99, 0.995, 0.999, 0.5]})
+    f = P.front(t, {"J": "min", "lat": "min", "Q": "max"}, {"Q": (">=", 0.99)})
+    assert f["feasible"].tolist() == [True, True, True, False]
+    assert f["pareto"].tolist() == [True, True, True, False]
+    xs, ys = P.staircase([3, 1, 2], [1, 3, 2])
+    assert xs.tolist() == [1, 2, 2, 3, 3] and ys.tolist() == [3, 3, 2, 2, 1]
+
+
+def _hist_rows(cands_lat_q):
+    rows = []
+    for c, (cost, lat, q, lat2) in cands_lat_q.items():
+        n = 1000
+        rows.append({"cand": c, "cost": cost, "n_counted": n, f"n_slo__{SLO}": int(q * n), "n_slo__relaxed": n,
+                     "bill_refunded": 0.0, "hist_ttft": json.dumps(H.from_samples([lat] * 100)),
+                     "hist_e2e": json.dumps(H.from_samples([lat2] * 100))})
+    return pd.DataFrame(rows)
+
+
+def test_front_family_per_requirement():
+    df = _hist_rows({"a": (100.0, 1.0, 0.999, 10.0), "b": (80.0, 3.0, 0.995, 5.0), "c": (60.0, 0.5, 0.9, 1.0)})
+    pooled = P.pooled_rows(df, "cand", latency=(("ttft", 0.99), ("e2e", 0.99)))
+    assert pooled.set_index("cand").loc["c", f"Q__{SLO}"] == pytest.approx(0.9)
+    fam = P.front_family(pooled, [P.Requirement(SLO, 0.99, "ttft_p99"), P.Requirement("relaxed", 0.99, "ttft_p99"),
+                                  P.Requirement(SLO, 0.99, "e2e_p99"), P.Requirement(SLO, 0.99, "ttft_p99", latency_max=2.0)])
+    by = {r: set(g.loc[g["pareto"], "cand"]) for r, g in fam.groupby("requirement")}
+    assert by[f"L={SLO}, Q≥0.99, ttft_p99"] == {"a", "b"}            # c infeasible under L=interactive
+    assert by["L=relaxed, Q≥0.99, ttft_p99"] == {"c"}                 # c dominates under relaxed (cheapest, fastest)
+    assert by[f"L={SLO}, Q≥0.99, e2e_p99"] == {"a", "b"}
+    assert by[f"L={SLO}, Q≥0.99, ttft_p99, ttft_p99≤2s"] == {"a"}     # latency cap removes b
+
+
+# ------------------------------------------------------------------ histograms
+def test_hist_quantiles_from_merged_histograms():
+    rng = np.random.default_rng(0)
+    xs = rng.lognormal(0.0, 1.0, 20000)
+    h1, h2 = H.from_samples(xs[:7000]), H.from_samples(xs[7000:])
+    m = H.merge([h1, h2])
+    width = 2 ** (1 / 8)  # bucket ratio
+    for q in (0.5, 0.9, 0.99):
+        assert H.quantile(m, q) / np.quantile(xs, q) == pytest.approx(1.0, abs=width - 1)
+    # merged quantile ≠ mean of per-run quantiles in general; merged equals the pooled sample's
+    assert H.quantile(m, 0.99) == pytest.approx(H.quantile(H.from_samples(xs), 0.99))
+    assert math.isinf(H.quantile(H.from_samples([1.0, 2e4]), 0.99))  # overflow tail never looks fast
+
+
+def test_hist_mass_between_used_by_overhead_shift():
+    h = H.from_samples([1.0] * 50 + [3.0] * 50)
+    assert Sx._mass_between(h, 0.5, 10.0) == pytest.approx(100.0)
+    assert Sx._mass_between(h, 2.0, 10.0) == pytest.approx(50.0)
+    assert Sx._mass_between(h, 10.0, 2.0) == 0.0
+
+
+# ------------------------------------------------------------------ CVaR
+def test_cvar_keeps_zero_slo_days_as_inf():
+    rows = pd.DataFrame({"rep": [0, 1], "daily": [
+        json.dumps([{"day": 0, "partial": False, "cost": 100.0, "n_counted": 10, "n_slo": {SLO: 100}},
+                    {"day": 1, "partial": False, "cost": 100.0, "n_counted": 10, "n_slo": {SLO: 0}}]),
+        json.dumps([{"day": 0, "partial": False, "cost": 100.0, "n_counted": 10, "n_slo": {SLO: 50}},
+                    {"day": 1, "partial": False, "cost": 0.0, "n_counted": 0, "n_slo": {SLO: 0}}])]})
+    blocks = E.daily_blocks(rows, SLO)
+    assert sorted(v for _, v in blocks) == [1.0, 2.0, math.inf]  # empty day (no cost, no units) skipped
+    assert math.isinf(cvar([v for _, v in blocks], 0.9))
+    assert cvar([1.0, 2.0, 3.0, 4.0], 0.5) == pytest.approx(3.5)
+    est = E.cvar90(rows, SLO, resamples=50)
+    assert math.isinf(est.value)
+
+
+# ------------------------------------------------------------------ synthetic planner ledger
+def _row(cand, rep, mode, cost, n_slo, cell, h, ff_cell=None, n_sel=10, policy="drain", spot=1.0, ttft=0.5, daily=None, **kw):
+    n = 1000
+    r = {"status": "ok", "mode": mode, "rep": rep, "split": "selection" if rep < n_sel else "heldout",
+         "meta_candidate_key": cand, "meta_cell": cell, "meta_ff_cell": ff_cell, "cost": cost, f"n_slo__{SLO}": n_slo,
+         "n_counted": n, "completed_tokens": n * 100, "offered_tokens": n * 100, "provider_losses": 40.0 if mode != "failure_free" else 0.0,
+         "meta_regime_cycles": 25.0, "bill_refunded": 0.02 * cost, "bill_serving": 1.02 * cost, "bill_total": cost,
+         "completed_units": n, "t_warm_s": 0.0, "t_end_s": 86400.0, "policy": policy, "replace_at": "kill",
+         "aggregated_spot_fraction": spot, "aggregated_replicas": 4, "aggregated_standby": 0,
+         "axis_environment.h_per_instance_day": h, "axis_lifecycle.boot_s": 120.0, "process_name": "regime" if h else "none",
+         "measured_frac": 0.9, "experiment": "x", "timing_model": "aisim",
+         "daily": json.dumps(daily or [{"day": 0, "partial": False, "cost": cost, "n_counted": n, "n_slo": {SLO: n_slo}}])}
+    for m in ("ttft", "tpot", "max_gap", "e2e"):
+        r[f"hist_{m}"] = json.dumps(H.from_samples([ttft] * 10))
+    r.update(kw)
+    return r
+
+
+def _sweep(n_sel=10, n_ho=10, seed=0):
+    """Candidates a (cheap failure-free, fragile) and b (robust); od = all on-demand. Two hazards."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for rep in range(n_sel + n_ho):
+        for c, base, spot in (("a", 100.0, 1.0), ("b", 110.0, 1.0), ("od", 250.0, 0.0)):
+            rows.append(_row(c, rep, "failure_free", base * (1 + 0.01 * rng.normal()), 1000, "FF", 0.0, spot=spot, n_sel=n_sel,
+                             policy="drain" if c != "b" else "replay"))
+        for cell, h, fail in (("E1", 1.0, {"a": 105.0, "b": 112.0}), ("E10", 10.0, {"a": 160.0, "b": 125.0})):
+            for c, cost in fail.items():
+                rows.append(_row(c, rep, "long_horizon", cost * (1 + 0.01 * rng.normal()), 995, cell, h, ff_cell="FF",
+                                 n_sel=n_sel, policy="drain" if c == "a" else "replay", ttft=0.4 if c == "a" else 0.8))
+    return pd.DataFrame(rows)
+
+
+def _ctx(df, q_min=0.99, **kw):
+    return Context(df=enrich(df), slo=SLO, q_min=q_min, sources=[], resamples=200, **kw)
+
+
+def test_regret_plumbing_into_tables_and_figure(tmp_path):
+    ctx = _ctx(_sweep())
+    reg, notes = C.regret(ctx)
+    r = reg.set_index("cell")
+    assert (r.loc["E10", "c_A"], r.loc["E10", "c_F"]) == ("a", "b")
+    assert r.loc["E10", "regret_value"] == pytest.approx(160 / 995 - 125 / 995, rel=0.05)
+    assert r.loc["E10", "regret_lo"] > 0
+    assert r.loc["E1", "regret_value"] == 0.0  # same choice at low hazard
+    assert set(r["hazard"]) == {1.0, 10.0}
+    prov = F.f2(ctx, tmp_path)
+    assert prov["panels"]["a"]["status"] == "ok" and prov["panels"]["b"]["status"] == "ok"
+    assert prov["panels"]["c"]["status"] == "insufficient"  # no burstiness axis in the synthetic ledger
+    assert prov["panels"]["e"]["c_A"] == "a" and prov["panels"]["e"]["c_F"] == "b"
+    side = json.loads((tmp_path / "f2_regret_pareto.json").read_text())
+    assert side["slo"] == SLO and side["q_min"] == 0.99 and "git_sha" in side and "ledger_sha256" in side
+    assert (tmp_path / "f2_regret_pareto.pdf").exists() and (tmp_path / "f2_regret_pareto.png").exists()
+
+
+def test_f1_direct_points_usable_and_ondemand(tmp_path):
+    ctx = _ctx(_sweep())
+    d, split = C.direct(ctx)
+    assert split == "heldout" and d["usable"].all()
+    assert set(d["estimator"]) == {"direct"}
+    a10 = d[(d.cand == "a") & (d.cell == "E10")].iloc[0]
+    assert a10["refunded_share"] == pytest.approx(0.02 / 1.02, rel=1e-6)
+    assert a10["J_gross"] > a10["J"]
+    prov = F.f1(ctx, tmp_path)
+    assert prov["status"] in ("ok", "partial") and prov["panels"]["slice0"]["n_direct"] == 4
+
+
+def test_cvar_in_report_tables(tmp_path):
+    from analysis import mdreport
+
+    df = _sweep(n_sel=2, n_ho=2)
+    bad = (df.meta_candidate_key == "a") & (df["mode"] == "long_horizon") & (df.rep == 3)
+    df.loc[bad, "daily"] = json.dumps([{"day": 0, "partial": False, "cost": 50.0, "n_counted": 10, "n_slo": {SLO: 0}},
+                                       {"day": 1, "partial": False, "cost": 50.0, "n_counted": 10, "n_slo": {SLO: 10}}])
+    p = mdreport.write(_ctx(df), tmp_path)
+    cv = pd.read_csv(tmp_path / "tables" / "cvar.csv")
+    a = cv[(cv.cand == "a") & (cv.cell == "E10")].iloc[0]
+    assert math.isinf(a["cvar90"])
+    assert "CVaR" in p.read_text()
+
+
+# ------------------------------------------------------------------ graceful degradation
+def test_all_figures_degrade_on_empty_and_failure_free_only(tmp_path):
+    for name, df in (("empty", pd.DataFrame({"status": pd.Series(dtype=str)})),
+                     ("ff", _sweep(2, 2).query("mode == 'failure_free'"))):
+        ctx = _ctx(df.reset_index(drop=True), data_root=tmp_path / "nodata")
+        res = F.run(ctx, tmp_path / name)
+        assert set(res) == {"F1", "F2", "F3", "F4", "F5", "F6", "F7"}
+        for k, prov in res.items():
+            assert "error" not in prov, (name, k, prov.get("error"))
+            assert prov["status"] in ("ok", "partial", "insufficient")
+            for f in prov["files"]:
+                assert (tmp_path / name / f).exists()
+        assert res["F7"]["status"] == "insufficient"
+        assert res["F2"]["panels"]["a"]["status"] == "insufficient"
+
+
+def test_figure_exception_becomes_insufficient_panel(tmp_path, monkeypatch):
+    def boom(ctx, out):
+        raise RuntimeError("synthetic failure")
+
+    monkeypatch.setitem(F.FIGURES, "F3", boom)
+    res = F.run(_ctx(_sweep(2, 2)), tmp_path, ["F3"])
+    assert res["F3"]["status"] == "insufficient" and "synthetic failure" in res["F3"]["error"]
+
+
+def test_benchmarks_schema(tmp_path):
+    d = tmp_path / "validation" / "benchmarks"
+    d.mkdir(parents=True)
+    (d / "results.json").write_text(json.dumps({"points": [
+        {"id": "x:out_tok_s", "metric": "out_tok_s", "published": 100.0, "simulated_spotlab": 110.0, "simulated_aisim": 108.0,
+         "class": ["engine", "precision"], "uncertain": False},
+        {"id": "y:ttft_mean_ms", "metric": "ttft_mean_ms", "published": 50.0, "simulated_spotlab": 25.0, "simulated_aisim": None,
+         "class": ["config"]}]}))
+    b, note = C.benchmarks(tmp_path)
+    assert len(b) == 3 and set(b["engine"]) == {"SpotLab", "AISim"}
+    s = b[b.engine == "SpotLab"].set_index("metric")
+    assert s.loc["out_tok_s", "rel_err_pct"] == pytest.approx(10.0)
+    assert s.loc["ttft_mean_ms", "metric_group"] == "TTFT" and s.loc["out_tok_s", "class"] == "engine+precision"
+    assert "2 published metric points" in note
+    b2, note2 = C.benchmarks(tmp_path / "missing")
+    assert not len(b2) and "no benchmark files" in note2
+
+
+# ------------------------------------------------------------------ recovery
+def test_recovery_chain_and_promotion():
+    inst = [
+        # victim 0 killed at 1000 (noticed 880): a standby promoted at 890 restores its capacity
+        {"id": 0, "standby": False, "ready_s": 0.0, "end_kind": "provider_kill", "ended_s": 1000.0, "noticed_s": 880.0, "pool": "p"},
+        {"id": 5, "standby": True, "ready_s": 0.0, "promoted_s": 890.0, "end_kind": "censored", "ended_s": None},
+        # victim 1 killed at 1000 (noticed 900, after the promotion): replacement 2 is killed while loading,
+        # its own replacement 3 is ready at 1500
+        {"id": 1, "standby": False, "ready_s": 0.0, "end_kind": "provider_kill", "ended_s": 1000.0, "noticed_s": 900.0, "pool": "p"},
+        {"id": 2, "standby": False, "cause_instance": 1, "ready_s": None, "end_kind": "provider_kill", "ended_s": 1100.0,
+         "noticed_s": 1050.0, "pool": "p"},
+        {"id": 3, "standby": False, "cause_instance": 2, "ready_s": 1500.0, "end_kind": "censored", "ended_s": None},
+        # a never-promoted standby killed: no serving capacity lost
+        {"id": 6, "standby": True, "ready_s": 0.0, "end_kind": "provider_kill", "ended_s": 3000.0, "noticed_s": 2880.0, "pool": "p"},
+    ]
+    cl = R.clusters_from_instances(inst)
+    c0 = cl[0]
+    assert c0["k"] == 2 and c0["k_serving"] == 2
+    v = {x["id"]: x for x in c0["victims"]}
+    assert v[0]["kill_to_ready_s"] == pytest.approx(-110.0) and v[0]["via"] == "promotion"
+    assert v[1]["kill_to_ready_s"] == pytest.approx(500.0) and v[1]["notice_to_ready_s"] == pytest.approx(600.0)
+    assert v[1]["via"] == "replacement"
+    assert c0["recovery_s"] == pytest.approx(500.0) and c0["lost_capacity_s"] == pytest.approx(500.0)
+    assert c0["notice_to_ready_s"] == pytest.approx(600.0)
+    # the replacement killed while loading (1100) and the idle standby (3000) lose no serving capacity
+    assert cl[1]["k"] == 1 and cl[1]["k_serving"] == 0 and cl[1]["recovery_s"] == 0.0
+    assert cl[2]["k_serving"] == 0
+    s = R.victim_summary(cl)
+    assert s["n_victims_recovered"] == 2 and s["n_victims_censored"] == 0
+    assert s["kill_to_ready_median_s"] == pytest.approx(-110.0)  # lower median of {-110, 500}
+
+
+def test_recovery_censored():
+    cl = R.clusters_from_instances([{"id": 0, "standby": False, "end_kind": "provider_kill", "ended_s": 10.0, "noticed_s": 0.0}])
+    assert cl[0]["censored"] and math.isnan(cl[0]["recovery_s"])
+
+
+# ------------------------------------------------------------------ TTFT overhead sensitivity
+def _run_dir(tmp_path, reqs, n_slo):
+    d = tmp_path / "run"
+    d.mkdir()
+    (d / "run.toml").write_text('[[slo]]\nname = "interactive"\nttft = { a_s = 1.0, b_s_per_input_token = 0.001 }\ntpot_max_s = 0.1\n')
+    (d / "requests.jsonl").write_text("\n".join(json.dumps(r) for r in reqs) + "\n")
+    return {"status": "ok", "run_dir": str(d), f"n_slo__{SLO}": n_slo, "n_counted": 3,
+            "hist_ttft": json.dumps(H.from_samples([r["ttft_s"] for r in reqs if r["ttft_s"] is not None]))}
+
+
+def test_ttft_overhead_per_request_and_histogram(tmp_path):
+    reqs = [  # bounds: 1 + 0.001 * input
+        {"unit": "u1", "counted": True, "ttft_s": 0.5, "input_tokens": 0, "slo_ok_by_L": {SLO: True}},
+        {"unit": "u2", "counted": True, "ttft_s": 0.9, "input_tokens": 0, "slo_ok_by_L": {SLO: True}},     # fails at +0.3
+        {"unit": "u3", "counted": True, "ttft_s": 0.9, "input_tokens": 500, "slo_ok_by_L": {SLO: True}},   # bound 1.5: ok
+        {"unit": "u4", "counted": False, "ttft_s": 0.1, "input_tokens": 0, "slo_ok_by_L": {SLO: True}},    # not counted
+    ]
+    row = _run_dir(tmp_path, reqs, 3)
+    out = Sx.add_columns(pd.DataFrame([row]), [0.0, 0.3])
+    assert out.loc[0, "ttft_overhead_method"] == Sx.EXACT and out.loc[0, "ttft_overhead_check"] == "ok"
+    assert out.loc[0, Sx.col(SLO, 0.0)] == 3 and out.loc[0, Sx.col(SLO, 0.3)] == 2
+    # histogram fallback: shortest bound (a = 1 s) → both 0.9 s requests lost (approximate, per-token term ignored)
+    approx = Sx.from_histogram(row, [0.0, 0.3], {SLO: (1.0, 0.001)})
+    assert approx[SLO][0.0] == 3 and approx[SLO][0.3] == pytest.approx(1.0, abs=1e-9)
+    # session units: one failing turn fails the session
+    reqs2 = [dict(reqs[0], unit="s"), dict(reqs[1], unit="s"), dict(reqs[2], unit="t")]
+    (tmp_path / "run" / "requests.jsonl").write_text("\n".join(json.dumps(r) for r in reqs2) + "\n")
+    res = Sx.per_request(tmp_path / "run", [0.0, 0.3], {SLO: (1.0, 0.001)})
+    assert res[SLO] == {0.0: 2, 0.3: 1}
+
+
+def test_overhead_columns_reach_tables():
+    df = _sweep(2, 2)
+    df[Sx.col(SLO, 0.0)] = df[f"n_slo__{SLO}"]
+    df[Sx.col(SLO, 0.3)] = df[f"n_slo__{SLO}"] - 5
+    df["ttft_overhead_method"] = Sx.APPROX
+    ctx = _ctx(df, ttft_overheads=[0.0, 0.3])
+    d, _ = C.direct(ctx)
+    r = d[(d.cand == "a") & (d.cell == "E10")].iloc[0]
+    assert r["Q@ttft+0.3s"] == pytest.approx(0.990) and r["J@ttft+0.3s"] > r["J"]
+    assert C.overhead_method(d) == Sx.APPROX
+
+
+# ------------------------------------------------------------------ timing model, CLI
+def test_mixed_timing_models_rejected():
+    df = pd.DataFrame({"experiment": ["x", "x", "y"], "timing_model": ["aisim", "analytic", "analytic"]})
+    with pytest.raises(Lg.MixedTimingModelError):
+        Lg.check_timing_model(df)
+    Lg.check_timing_model(df[df.experiment != "x"])
+
+
+def test_cli_figures_and_report_from_ledger(tmp_path):
+    from analysis.__main__ import main
+
+    p = tmp_path / "ledger.parquet"
+    _sweep(3, 3).to_parquet(p, index=False)
+    assert main(["figures", str(p), "--out", str(tmp_path / "figs"), "--q-min", "0.99", "--only", "F1,F2,F7",
+                 "--resamples", "100", "--data-root", str(tmp_path)]) == 0
+    side = json.loads((tmp_path / "figs" / "f1_breakeven.json").read_text())
+    assert side["sources"][0]["sha256"] and side["ttft_overheads_s"] == [0.0, 0.3]
+    assert main(["report", str(p), "--out", str(tmp_path / "rep"), "--resamples", "100", "--no-figures",
+                 "--filter", "meta_cell!=E1", "--data-root", str(tmp_path)]) == 0
+    text = (tmp_path / "rep" / "report.md").read_text()
+    assert "Regret of the failure-agnostic choice" in text and "E10" in text and "| E1 |" not in text

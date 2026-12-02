@@ -45,21 +45,46 @@ impl RankBatch {
         debug_assert_eq!(batch.len(), tokens.len(), "one token count per request");
         let mut rank = RankBatch::default();
         for (req, &n) in batch.iter().zip(tokens) {
-            if n == 0 {
-                continue;
-            }
-            if req.is_prefill() {
-                rank.num_prefill_requests += 1;
-                rank.sum_prefill_tokens += n;
-                rank.sum_prefill_kv_tokens += req.num_computed_tokens;
-            } else {
-                let context = req.num_computed_tokens + 1;
-                rank.num_decode_requests += n;
-                rank.sum_decode_kv_tokens += context;
-                rank.decode_contexts.push(context);
-            }
+            rank.push(req, n);
         }
         rank
+    }
+
+    /// SPOTLAB: patch 2b. The `ranks` rank batches of a DP-attention
+    /// replica's lockstep pass: `batch[i]` computes `tokens[i]` positions on
+    /// attention rank `rank_of[i]`. Every rank gets an entry, in rank order,
+    /// an idle one empty (it still runs the pass: AISim replay prices an
+    /// attention-DP group with its idle ranks included).
+    pub fn per_rank(
+        batch: &[&Request],
+        tokens: &[u32],
+        rank_of: &[usize],
+        ranks: usize,
+    ) -> Vec<Self> {
+        debug_assert_eq!(batch.len(), tokens.len(), "one token count per request");
+        debug_assert_eq!(batch.len(), rank_of.len(), "one rank per request");
+        let mut out = vec![RankBatch::default(); ranks.max(1)];
+        for ((req, &n), &r) in batch.iter().zip(tokens).zip(rank_of) {
+            out[r].push(req, n);
+        }
+        out
+    }
+
+    /// Add `req` computing `n` positions this pass.
+    fn push(&mut self, req: &Request, n: u32) {
+        if n == 0 {
+            return;
+        }
+        if req.is_prefill() {
+            self.num_prefill_requests += 1;
+            self.sum_prefill_tokens += n;
+            self.sum_prefill_kv_tokens += req.num_computed_tokens;
+        } else {
+            let context = req.num_computed_tokens + 1;
+            self.num_decode_requests += n;
+            self.sum_decode_kv_tokens += context;
+            self.decode_contexts.push(context);
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -74,7 +99,10 @@ impl RankBatch {
 /// worker of a pool and across simulation threads.
 pub trait StepPricer: Send + Sync + std::fmt::Debug {
     /// Wall seconds of the pass. `ranks` holds one entry per attention rank
-    /// (one for a TP-attention replica). An `Err` is a modelling failure the
+    /// in rank order: one for a TP-attention replica; under DP-attention
+    /// (patch 2b) every rank of the replica, idle ones empty. The ranks run
+    /// in lockstep, so the pricer decides how they combine (AISim: the
+    /// slowest rank). An `Err` is a modelling failure the
     /// run cannot recover from (IL panics with its message).
     fn step_time_s(&self, ranks: &[RankBatch]) -> Result<f64, String>;
 }
@@ -111,5 +139,26 @@ mod tests {
             }
         );
         assert!(RankBatch::from_batch(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn per_rank_splits_by_rank_and_keeps_idle_ranks() {
+        let fresh = Request::new("f".into(), 0, 0.0, 300, 8);
+        let mut d1 = Request::new("d1".into(), 0, 0.0, 400, 200);
+        d1.record_generated_tokens(500, 0.0);
+        let mut d2 = Request::new("d2".into(), 0, 0.0, 900, 200);
+        d2.record_generated_tokens(1000, 0.0);
+        let batch = [&fresh, &d1, &d2];
+        let tokens = [300, 1, 1];
+        let ranks = RankBatch::per_rank(&batch, &tokens, &[2, 0, 2], 4);
+        assert_eq!(ranks.len(), 4);
+        assert_eq!(ranks[0], RankBatch::from_batch(&[&d1], &[1]));
+        assert!(ranks[1].is_empty() && ranks[3].is_empty());
+        assert_eq!(ranks[2], RankBatch::from_batch(&[&fresh, &d2], &[300, 1]));
+        // One rank is the union batch.
+        assert_eq!(
+            RankBatch::per_rank(&batch, &tokens, &[0, 0, 0], 1),
+            vec![RankBatch::from_batch(&batch, &tokens)]
+        );
     }
 }

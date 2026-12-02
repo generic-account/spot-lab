@@ -715,15 +715,20 @@ def pareto(table: pd.DataFrame, latency_col: str) -> pd.DataFrame:
 
 
 def daily_blocks(rows: pd.DataFrame, slo: str, include_partial: bool = False) -> List[tuple]:
-    """(rep, $/SLO-unit) per daily block; blocks with no SLO unit are skipped (counted apart)."""
+    """(rep, $/SLO-unit) per daily block. A day with cost but **no** SLO-satisfying unit is kept
+    as +inf (the worst possible day: it must not be dropped from the CVaR tail). Only a day with
+    neither cost nor counted units carries no information and is skipped."""
     out = []
     for rep, s in zip(rows["rep"], rows["daily"]):
         for b in json.loads(s):
             if b.get("partial") and not include_partial:
                 continue
             n = (b.get("n_slo") or {}).get(slo, 0)
+            c = float(b.get("cost", 0.0) or 0.0)
             if n > 0:
-                out.append((rep, b["cost"] / n))
+                out.append((rep, c / n))
+            elif c > 0 or (b.get("n_counted") or 0) > 0:
+                out.append((rep, math.inf))
     return out
 
 

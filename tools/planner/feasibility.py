@@ -28,10 +28,14 @@ class RoleChoice:
     replicas: int
     spot_fraction: float
     standby: int
+    # IL ParallelConfig.dp_attention: attention data-parallel over the `tp` GPUs (tp ranks, each
+    # holding its own sequences' full-head KV); experts still shard by `ep` | `tp` (patch 2b).
+    dp_attention: bool = False
 
     def table(self) -> dict:
-        """The run.v2 `[candidate.<role>]` table (floats stay floats for stable ids)."""
-        return {
+        """The run.v2 `[candidate.<role>]` table (floats stay floats for stable ids). `dp_attention`
+        appears only when set, so TP-attention candidates keep their ids."""
+        t = {
             "instance_type": self.instance_type,
             "tp": int(self.tp),
             "ep": int(self.ep),
@@ -39,6 +43,9 @@ class RoleChoice:
             "spot_fraction": float(self.spot_fraction),
             "standby": int(self.standby),
         }
+        if self.dp_attention:
+            t["dp_attention"] = True
+        return t
 
 
 @dataclass
@@ -86,12 +93,17 @@ def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
         reasons.append(f"tp_exceeds_gpus:{rc.tp}>{t.gpus}")
     elif t.gpus % rc.tp != 0:
         reasons.append(f"tp_not_divide_gpus:{rc.tp}∤{t.gpus}")
-    for h in sorted(set(ctx.model.attn_heads)):
-        if h % rc.tp != 0:
-            reasons.append(f"tp_not_divide_heads:{rc.tp}∤{h}")
-    for h in sorted(set(ctx.model.kv_heads)):
-        if h % rc.tp != 0:
-            reasons.append(f"tp_not_divide_kv_heads:{rc.tp}∤{h}")
+    if rc.dp_attention:
+        # tp ranks of one GPU each, attention unsharded: heads need not divide tp.
+        if rc.tp < 2:
+            reasons.append(f"dp_attention_needs_tp:{rc.tp}")
+    else:
+        for h in sorted(set(ctx.model.attn_heads)):
+            if h % rc.tp != 0:
+                reasons.append(f"tp_not_divide_heads:{rc.tp}∤{h}")
+        for h in sorted(set(ctx.model.kv_heads)):
+            if h % rc.tp != 0:
+                reasons.append(f"tp_not_divide_kv_heads:{rc.tp}∤{h}")
     dense = ctx.model_entry.get("family", "dense") == "dense" or not ctx.model.routed_experts
     if dense:
         if rc.ep != 1:
@@ -149,6 +161,12 @@ def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
         else:
             der["coverage_source"] = cov.source
             der["spec_sha"] = cov.spec_sha
+            if rc.dp_attention:
+                # coverage.json has no attention-DP axis: the TP-attention tuple of the same
+                # (tp, ep) stands in for silicon coverage of the expert sharding; the AISim spec
+                # must be compiled with attention_dp_size = tp (`<sha>.adp<tp>.bin` in timing_dir).
+                der["coverage_proxy"] = "tp_attention"
+                der["spec_sha"] = f"{cov.spec_sha}.adp{rc.tp}"
             if not cov.usable:
                 reasons.append("coverage_not_usable")
             if cov.worker_types is not None and rc.role not in cov.worker_types:
@@ -166,7 +184,21 @@ def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
                 reasons.append("mixed_ops_unsupported")
     # HBM fit: coverage (AISim) memory when available, else IL TOML math.
     hbm = t.hbm_gib_per_gpu * GIB
-    if cov is not None and cov.kv_tokens_per_replica is not None:
+    if rc.dp_attention:
+        # IL memory under DP-attention (ClusterSpec::resident_weight_bytes): weights once plus
+        # the attention projections on every further rank; each rank holds whole sequences.
+        tp = max(rc.tp, 1)
+        free = hbm * (1 - ctx.workspace_frac) - (ctx.model.weight_bytes
+                                                  + (tp - 1) * ctx.model.attn_weight_bytes) / tp
+        der["fit_source"] = "il_toml_dp_attention"
+        per_tok = ctx.model.kv_bytes(1)
+        der["kv_tokens_per_replica"] = tp * int(max(free, 0) / per_tok) if per_tok > 0 else 0
+        need = ctx.model.kv_bytes(max_unit)
+        if free <= 0:
+            reasons.append("hbm_fit:weights")
+        elif need > free:
+            reasons.append(f"hbm_fit:kv_one_max_unit:{need / GIB:.1f}GiB>{free / GIB:.1f}GiB")
+    elif cov is not None and cov.kv_tokens_per_replica is not None:
         if cov.fits is False:
             reasons.append("hbm_fit:weights")
         der["kv_tokens_per_replica"] = int(cov.kv_tokens_per_replica)

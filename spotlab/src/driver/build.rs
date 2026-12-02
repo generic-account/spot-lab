@@ -416,7 +416,7 @@ pub fn build_driver(
             parallel: ParallelConfig {
                 tp: rc.tp,
                 ep: rc.ep,
-                dp_attention: false,
+                dp_attention: rc.dp_attention,
             },
             num_workers: rc.replicas,
             memory: Default::default(),
