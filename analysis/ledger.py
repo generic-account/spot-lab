@@ -41,7 +41,8 @@ def _read_toml(p: Path):
 
 
 def candidate_columns(cand: dict) -> dict:
-    out = {"policy": cand.get("policy"), "pd_ratio": cand.get("pd_ratio") or ""}
+    out = {"policy": cand.get("policy"), "pd_ratio": cand.get("pd_ratio") or "",
+           "replace_at": cand.get("replace_at") or ""}
     for role in ("aggregated", "prefill", "decode"):
         rc = cand.get(role)
         if not rc:

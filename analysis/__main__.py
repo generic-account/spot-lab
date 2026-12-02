@@ -29,7 +29,8 @@ def ff_table(df: pd.DataFrame, slo: str, split: str = "selection") -> pd.DataFra
                "Q": E.Q_of(g, slo), "cost_per_rep": g["cost"].mean()}
         for m, q in (("ttft", 0.5), ("ttft", 0.99), ("e2e", 0.99)):
             rec[f"{m}_p{int(q * 100)}"] = H.quantile(H.merge(json.loads(s) for s in g[f"hist_{m}"]), q)
-        for k in [c for c in g.columns if c.startswith("aggregated_") or c.startswith("prefill_") or c.startswith("decode_")]:
+        for k in [c for c in g.columns if c in ("policy", "replace_at", "pd_ratio") or c.startswith("aggregated_")
+                  or c.startswith("prefill_") or c.startswith("decode_")]:
             rec[k] = g[k].iloc[0]
         out.append(rec)
     return pd.DataFrame(out)
