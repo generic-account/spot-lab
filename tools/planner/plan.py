@@ -298,11 +298,23 @@ def enumerate_candidates(spec: dict, ctx: Context) -> List[Candidate]:
     return out
 
 
-def dedup_on_demand(cands: List[Candidate]) -> Tuple[List[Candidate], List[str]]:
+def dedup_on_demand(cands: List[Candidate], drop_opf_without_standby: bool = False) -> Tuple[List[Candidate], List[str]]:
     """Spot-free candidates (no spot instances, no spot standby) behave identically under every
     recovery policy: keep the first policy table (candidate key order) per fleet."""
     keep, seen, log = [], set(), []
     for c in sorted(cands, key=lambda c: c.key):
+        sb = sum(int(rc.standby) for rc in c.roles.values())
+        spot_active = sum(int(r.derived.get("spot_instances", 0)) for r in c.results.values())
+        # Standby is promoted only by overprovision_fallback, and only when spot actives can be
+        # noticed: elsewhere it is billed and never used (spotlab/src/policy/mod.rs).
+        if sb > 0 and (c.table["policy"] != "overprovision_fallback" or spot_active == 0):
+            log.append(f"standby_unused: {c.key} ({c.table['policy']}, standby {sb}, spot actives {spot_active})")
+            continue
+        if drop_opf_without_standby and sb == 0 and spot_active > 0 and c.table["policy"] == "overprovision_fallback":
+            # Without standby and with spot always available, OPF launches a spot replacement at
+            # the kill: identical to drain at the kill.
+            log.append(f"opf_without_standby: {c.key}")
+            continue
         if c.spot_fleet() == 0:
             fleet = canonical_json({r: c.table[r] for r in ("aggregated", "prefill", "decode") if r in c.table}
                                    | {"pd_ratio": c.table.get("pd_ratio", "")})
@@ -941,7 +953,7 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
     reduction_log: List[str] = []
     if reduction:
         feasible, reduction_log = apply_reduction(feasible, spec, reduction)
-    feasible, od_log = dedup_on_demand(feasible)
+    feasible, od_log = dedup_on_demand(feasible, bool((spec.get("search") or {}).get("_drop_opf_without_standby", False)))
     reduction_log += od_log
     modes = spec["runs"]["modes"]
     failure_modes = [m for m in modes if m != "failure_free"]
