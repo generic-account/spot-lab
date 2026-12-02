@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-DEFAULT_BIN = "bin/spotlab-run"  # relative to a checkout (docs/dev.md: never target-shared/sim/)
+DEFAULT_BIN = "bin/spotlab-run"  # relative to a checkout (tools/cargo_shared.sh copies builds there)
 
 INFEASIBLE_PATTERNS = [
     (re.compile(r"do not pack|must divide", re.I), "packing"),

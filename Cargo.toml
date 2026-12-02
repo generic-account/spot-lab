@@ -23,7 +23,7 @@ exclude = ["pkg/", ".npmrc", "node_modules/", "calibration/"]
 [workspace]
 members = ["spotlab", "spotlab-core"]
 default-members = ["."]
-exclude = ["third_party", "tools/aisim_probe"]
+exclude = ["third_party", "tools/archive/aisim_probe"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]

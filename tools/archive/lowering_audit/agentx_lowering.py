@@ -45,7 +45,7 @@ from pathlib import Path
 import numpy as np
 import orjson
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "adapters"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "adapters"))
 import agentx as ax  # noqa: E402
 
 B = ax.BLOCK_SIZE
