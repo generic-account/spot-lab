@@ -119,7 +119,7 @@ fn opt(x: Option<f64>) -> Value {
 
 fn bill_json(b: &Bill) -> Value {
     json!({ "serving": b.serving, "idle": b.idle, "standby": b.standby, "startup": b.startup,
-            "noticed": b.noticed, "refunded": b.refunded, "total": b.total })
+            "noticed": b.noticed, "refunded": b.refunded, "transfer": b.transfer, "total": b.total })
 }
 
 /// Everything a run writes besides manifest/timing.
@@ -387,6 +387,27 @@ impl Driver {
                 }
             }
         }
+        // Transfer is billed per flow (schemas §7 Bill) and is part of bill.total (review finding
+        // 8): weight loads that started in the window, priced as same-zone (object store and
+        // instance in one zone); a cancelled flow bills the bytes it moved. Charged to the day
+        // the flow started.
+        for f in &self.flows {
+            if !(p.t_warm <= f.start && f.start < p.t_end) {
+                continue;
+            }
+            let bytes = match (f.cancelled, f.end) {
+                (true, _) => f.moved.unwrap_or(0),
+                (false, Some(_)) => f.bytes,
+                (false, None) => continue, // still in flight at the end of the simulation
+            };
+            if let Some(c) = self.provider.transfer.cost_usd(bytes, spotlab_core::PathClass::SameZone) {
+                bill.transfer += c;
+                bill.total += c;
+                let d = (((f.start - p.t_warm) / day) as usize).min(n_days - 1);
+                daily_cost[d] += c;
+            }
+        }
+        let transfer_cost = bill.transfer;
         let backlog = self.backlog();
         let cost = bill.total;
         let ratio = |num: f64, den: u64| if den > 0 { json!(num / den as f64) } else { Value::Null };
@@ -416,18 +437,6 @@ impl Driver {
                 (k, json!({ "exposure_instance_days": exp, "provider_losses": losses, "pool_events": evs }))
             })
             .collect();
-        // Transfer is billed per flow (schemas §7 Bill): completed weight loads that started in
-        // the window, priced as same-zone (object store and instance in one zone).
-        let transfer_cost: f64 = self
-            .flows
-            .iter()
-            .filter(|f| !f.cancelled && f.end.is_some() && p.t_warm <= f.start && f.start < p.t_end)
-            .filter_map(|f| {
-                self.provider
-                    .transfer
-                    .cost_usd(f.bytes, spotlab_core::PathClass::SameZone)
-            })
-            .sum();
         let summary = json!({
             "schema": "summary.v1", "window": [p.t_warm, p.t_end],
             "bill": bill_json(&bill),
@@ -454,6 +463,7 @@ impl Driver {
             .map(|f| {
                 json!({ "id": f.id, "class": f.class, "src": f.src, "dst": f.dst,
                         "instance": f.instance.0, "worker": f.worker, "bytes": f.bytes,
+                        "bytes_moved": f.moved.or(f.end.map(|_| f.bytes)),
                         "start_s": f.start, "end_s": opt(f.end), "cancelled": f.cancelled,
                         "deadline_met": Value::Null })
             })

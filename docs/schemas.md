@@ -511,7 +511,7 @@ The expanded single-run config.
 { "schema": "run.v2", "run_id": "…", "experiment": "…", "candidate_id": "…", "env_id": "…",
   "mode": "long_horizon", "rep": 3, "split": "selection | heldout",
   "pair": { "pair_id": "…", "arm": "base | event", "k": 2, "t0_s": 0.0, "t0_index": 0, "victim_ages_s": [], "cost_window": [0.0, 0.0] },
-  "commits": { "spotlab": "…", "aisim": "…+A1", "aic": "…" }, "aic_data_hash": "…", "il_patches": [1, 2, 3, 5, 6],
+  "commits": { "spotlab": "…", "aisim": "…+A1", "aic": "…" }, "aic_data_hash": "…", "il_patches": [1, 2, 3, 5, 6], "timing_model": "…",
   "timing_keys": [], "router": { "entry": "kv_aware", "decode": "kv_aware_decode" },
   "components": { "workload": {}, "process": {}, "victim": "fraction", "availability": {}, "provider": {}, "policy": "drain" },
   "pool_universe": [], "seeds": { "run": 0 }, "consumed": { "pool_events": 0, "releases": 0 },
@@ -537,7 +537,7 @@ Literal skeleton (exact key names):
 
 ```json
 { "schema": "summary.v1", "window": [0.0, 0.0],
-  "bill": { "serving": 0, "idle": 0, "standby": 0, "startup": 0, "noticed": 0, "refunded": 0, "total": 0 }, "transfer_cost": 0,
+  "bill": { "serving": 0, "idle": 0, "standby": 0, "startup": 0, "noticed": 0, "refunded": 0, "transfer": 0, "total": 0 }, "transfer_cost": 0,
   "n_counted": 0, "turns_counted": 0, "offered_tokens": 0, "completed_tokens": 0,
   "slo": { "<L name>": { "n_slo": 0, "n_slo_turns": 0, "q": 0.0 } },
   "secondary": { "usd_per_completed_unit": 0, "usd_per_delivered_token": 0 },
@@ -653,8 +653,8 @@ pub struct Timeline {
 pub struct PhysicalInstance { pub id: InstanceId, pub slot: InstanceSlot, pub market: Market,
                               pub instance_type: String, pub weights_resident: bool, pub timeline: Timeline }
 pub struct Bill { pub serving: f64, pub idle: f64, pub standby: f64, pub startup: f64,
-                  pub noticed: f64, pub refunded: f64, pub total: f64 }      // transfer is billed per flow, not per instance
-// Category fields are gross and >= 0; refunded >= 0; total = serving + idle + standby + startup + noticed - refunded.
+                  pub noticed: f64, pub refunded: f64, pub transfer: f64, pub total: f64 }   // total = gross − refunded + transfer; transfer is per flow (0 on instance bills)
+// Category fields are gross and >= 0; refunded >= 0; total = serving + idle + standby + startup + noticed - refunded + transfer.
 // The minimum-charge top-up is added to startup. Promotion latency (Standby -> Serving) is billed as standby.
 // A policy drain without a notice stays Serving.
 // Category mapping: Booting|LoadingWeights|Initializing -> startup; Standby -> standby; Serving -> serving;
@@ -789,7 +789,7 @@ Both are reflected in arch §11.2:
 - The severity floor applies to the regime **mean**; means below 0.01 are rejected.
 - Market process: h_M defaults to the largest spot-pool h, with the same shape as the pools. `Rho::Max` sets ρ_p = min(1, h_p/h_M).
 - **Windowed availability:**
-  - Windows start at t_s + nominal lead.
+  - Windows end at t_s + nominal lead + d. They start at t_s (`availability_window_start = "event"`, default: launches during the notice are refused) or at t_s + nominal lead (`"kill"`); the manifest records it in `components.availability.window_start`.
   - Every event opens a window, even one that hits no instance of ours.
   - `cap_to` refuses launches when live ≥ cap.
 - **EventConditioned** emits one `count` event per pool of the composition, sharing the `ec` id.

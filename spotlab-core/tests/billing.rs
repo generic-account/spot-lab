@@ -81,6 +81,7 @@ fn b(serving: f64, idle: f64, standby: f64, startup: f64, noticed: f64, refunded
         startup,
         noticed,
         refunded,
+        transfer: 0.0,
         total: 0.0,
     };
     x.finalize();

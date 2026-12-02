@@ -1667,6 +1667,19 @@ impl Engine {
         Ok(())
     }
 
+    /// SPOTLAB: [`Self::cancel_flow`] returning the bytes the flow had not
+    /// yet moved (bytes moved = submitted − returned), for transfer billing.
+    pub fn cancel_flow_remaining(&mut self, id: &str) -> Result<f64, String> {
+        let now = self.current_time;
+        let rem = {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(now);
+            g.cancel_external_remaining(id)?
+        };
+        self.rearm_flows();
+        Ok(rem)
+    }
+
     /// SPOTLAB: patch 4. Set memory-graph edge `edge`'s capacity now (a
     /// driver-scheduled NIC capacity change: a burst ending, a degraded
     /// link). Flows in flight are reallocated; their bytes up to now moved
