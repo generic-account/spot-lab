@@ -493,7 +493,7 @@ def test_sharing_axis_in_plan(tmp_path):
     spec = _spec_with(tmp_path, "[network]", '[network]\nsharing = ["max_min", "strict_priority"]\n'
                                              'class_priority = { rec = 0, handoff = 1 }')
     s = P.plan(spec, _opts(tmp_path / "plan"))
-    assert s["n_runs"] == 4 * 2
+    assert s["n_runs"] == 6 * 2  # 6 runs per cell in the fixture, x 2 sharing modes
     seen = set()
     for l, cfg in _plan_cfgs(tmp_path / "plan"):
         assert cfg["network"]["sharing"] == l["meta"]["axes"]["network.sharing"]
