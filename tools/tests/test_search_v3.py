@@ -802,3 +802,22 @@ def test_headroom_boundary_flag():
     rows = E.flag_headroom_boundary([{"c_F": "b", "notes": ""}, {"c_F": "a", "notes": ""}, {"c_F": None}], cands)
     assert [r["cF_at_headroom_boundary"] for r in rows] == [True, False, False]
     assert "lower bound" in rows[0]["notes"]
+
+
+def test_moe_ep_enumerated_only_at_coverage_values():
+    c = ctx3("gpt-oss-120b", timing={"precision": "mxfp4"}, variants=False)
+    sp = {"model": "gpt-oss-120b", "search": {"aggregated": {"instance_types": ["p5.48xlarge"], "tp": [4],
+                                                              "ep": "divisors_of_tp"}}}
+    shapes = S3.enumerate_shapes(sp, c, [""], ["vllm_default"])
+    assert sorted(s.rc.ep for s in shapes) == [1, 4]
+    # Dense models never expand EP.
+    sp["search"]["aggregated"]["ep"] = "divisors_of_tp"
+    assert [s.rc.ep for s in S3.enumerate_shapes(sp, ctx3(), ["bf16"], ["vllm_default"])] == [1]
+
+
+def test_v2_run_configs_have_no_v3_keys(tmp_path):
+    P.plan(EXAMPLE, opts(tmp_path / "o"))
+    for f in (tmp_path / "o/runs").iterdir():
+        cfg = tomllib.loads(f.read_text())
+        assert not {"variant", "scheduler_profile"} & set(cfg["candidate"])
+        assert not {"long_prefill_token_threshold", "enable_prefix_caching"} & set(cfg["engine"]["scheduler"])

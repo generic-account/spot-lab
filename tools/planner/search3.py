@@ -241,11 +241,24 @@ def enumerate_shapes(spec: dict, ctx: Context, variants: Sequence[str], profiles
     search = spec["search"]
     out: List[Shape] = []
     seen = set()
+    def eps_for(s: dict, it: str, tp: int) -> List[int]:
+        eps = ep_list(s, tp, family)
+        if family == "dense" or s.get("ep", [1]) != "divisors_of_tp":
+            return eps
+        # search-v3 §3.4: MoE EP only at values present in coverage (EP ∈ {1, TP} today); other
+        # divisors are not enumerated.
+        t = ctx.types.get(it)
+        labels = {ctx.variant_of(v).coverage_label for v in variants}
+        cov = set()
+        if ctx.coverage is not None and t is not None:
+            cov = {k[6] for k in ctx.coverage.by_key if k[0] in labels and k[1] == t.gpu and k[5] == tp}
+        return [e for e in eps if e in (1, tp) or e in cov]
+
     for role in [r for r in ROLES if r in search]:
         s = search[role]
         for it in as_list(s["instance_types"]):
             for tp in tp_list(s, it):
-                for ep, pp, dpa, var, prof in itertools.product(ep_list(s, tp, family), as_list(s.get("pp", [1])),
+                for ep, pp, dpa, var, prof in itertools.product(eps_for(s, it, tp), as_list(s.get("pp", [1])),
                                                                 as_list(s.get("dp_attention", [False])),
                                                                 variants, profiles):
                     rc = RoleChoice(role, it, int(tp), int(ep), int(pp), 0, 0.0, 0, bool(dpa), var,
