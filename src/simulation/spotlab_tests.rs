@@ -11,7 +11,7 @@ use crate::config::{
     DisaggTopology, FabricConfig, FabricLink, HardwareConfig, LayerClass, MemoryConfig,
     ParallelConfig, Precision, WeightStream,
 };
-use crate::kv_cache::ExternalEndpoint;
+use crate::kv_cache::{ExternalEndpoint, SharingMode};
 use crate::scheduler::SchedulingPolicy;
 use std::collections::HashMap;
 
@@ -1374,7 +1374,9 @@ fn p4_external_endpoint_throughput_caps_its_flows() {
         .unwrap()
         .estimate_flow(&s3(), &Endpoint::Gpu(0), 1_000_000_000, None)
         .unwrap();
-    assert!(close(est, 1e9 / (2e9 / 4.0)), "{est}");
+    // SPOTLAB: patch 7. The estimate runs the allocator with the new flow
+    // added: wl:2 stays at its 0.2e9 cap and the other three share 1.8e9.
+    assert!(close(est, 1e9 / (1.8e9 / 3.0)), "{est}");
 }
 
 /// Flows share the engine's clock with requests: a weight load running
@@ -1466,6 +1468,58 @@ fn disagg_nic(extra: &str) -> Engine {
             .unwrap()
             .with_router(&RouterConfig::RoundRobin {}),
     )
+}
+
+/// `set_worker_deadline` tags hand-offs leaving a noticed worker; under
+/// `edf_within_class` the run completes and the deadline is accounted.
+#[test]
+fn p7_worker_deadline_tags_hand_offs_and_every_mode_runs() {
+    for mode in ["max_min", "weighted", "strict_priority", "edf_within_class"] {
+        let mut e = disagg_nic("handoff_protocol = \"rdma\"\n");
+        e.set_flow_sharing(SharingPolicy {
+            mode: SharingMode::parse(mode).unwrap(),
+            ..SharingPolicy::default()
+        })
+        .unwrap();
+        e.set_worker_deadline(0, 1e6);
+        e.submit(Request::new("a".into(), 0, 0.0, 512, 8));
+        e.submit(Request::new("b".into(), 0, 0.0, 256, 8));
+        let outcomes = run(&mut e);
+        let done = completions(&outcomes);
+        assert_eq!(done.len(), 2, "{mode}");
+        let s = e.flow_class_stats()[FlowClass::Handoff.idx()].1;
+        assert_eq!((s.completed, s.with_deadline, s.deadline_met), (2, 2, 2), "{mode}");
+        // Patch 15's hand-off records carry the deadline outcome and slowdown.
+        let h = handoffs(&outcomes);
+        assert_eq!(h.len(), 2, "{mode}");
+        for f in &h {
+            assert_eq!((f.deadline_t, f.deadline_met), (Some(1e6), Some(true)), "{f:?}");
+            assert!(close(f.slack_at_completion.unwrap(), 1e6 - f.end.unwrap()));
+            assert!(f.slowdown.unwrap() >= 1.0 - 1e-9, "{f:?}");
+        }
+    }
+}
+
+/// Driver flows report their class, deadline outcome and slowdown.
+#[test]
+fn p7_driver_flow_completion_records() {
+    let mut e = networked(2, 1, 2e9);
+    e.submit_flow("rec:a", s3(), Endpoint::Gpu(0), 1_000_000_000, None)
+        .unwrap();
+    e.submit_flow("wl:b", s3(), Endpoint::Gpu(1), 1_000_000_000, None)
+        .unwrap();
+    e.set_flow_deadline("rec:a", 0.75).unwrap();
+    assert!(e.set_flow_deadline("nope", 1.0).is_err());
+    let done = flow_done(&mut e);
+    assert_eq!(done.len(), 2);
+    let a = e.take_flow_stat("rec:a").unwrap();
+    assert_eq!(a.class, FlowClass::Rec);
+    // Two flows share the 2e9 store: 1 s each instead of 0.5 s alone.
+    assert!(close(a.slowdown, 2.0), "{a:?}");
+    assert_eq!(a.deadline_met, Some(false));
+    assert!(close(a.slack_at_completion.unwrap(), -0.25));
+    let b = e.take_flow_stat("wl:b").unwrap();
+    assert_eq!((b.class, b.deadline_met), (FlowClass::Wl, None));
 }
 
 fn handoffs(outcomes: &[StepOutcome]) -> Vec<HandoffFlow> {

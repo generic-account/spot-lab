@@ -14,8 +14,8 @@ use crate::config::{
     SpeculativeConfig,
 };
 use crate::kv_cache::{
-    EdgeId, Endpoint, KVCacheManager, KvEvent, MemoryGraph, Owner, PrefixCacheStats,
-    SharedMemoryGraph, SharedRadix,
+    ClassStats, EdgeId, Endpoint, FlowClass, FlowStat, KVCacheManager, KvEvent, MemoryGraph, Owner,
+    PrefixCacheStats, SharedMemoryGraph, SharedRadix, SharingPolicy,
 };
 use crate::request::{Request, SessionStep};
 pub use crate::router::WorkerId;
@@ -935,6 +935,15 @@ pub struct HandoffFlow {
     pub start: f64,
     pub end: Option<f64>,
     pub outcome: Option<HandoffEnd>,
+    /// SPOTLAB: patch 7. The deadline of a noticed source worker
+    /// ([`Engine::set_worker_deadline`]) as of the end; `None` = none.
+    pub deadline_t: Option<f64>,
+    /// SPOTLAB: patch 7. For a delivered hand-off: deadline met and slack
+    /// (`deadline_t − end`; `None` without a deadline), and slowdown
+    /// (actual ÷ alone-on-path at submission). `None` otherwise.
+    pub deadline_met: Option<bool>,
+    pub slack_at_completion: Option<f64>,
+    pub slowdown: Option<f64>,
 }
 
 #[derive(Debug)]
@@ -1734,6 +1743,65 @@ impl Engine {
         }
         self.rearm_flows();
         Ok(())
+    }
+
+    /// SPOTLAB: patch 7. Set the flow-sharing policy (`[network] sharing`)
+    /// now; flows in flight are reallocated, their bytes up to now moved at
+    /// the old rates.
+    pub fn set_flow_sharing(&mut self, sharing: SharingPolicy) -> Result<(), String> {
+        let now = self.current_time;
+        {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(now);
+            g.set_sharing(sharing)?;
+        }
+        self.rearm_flows();
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 7. Worker `worker` (global id) is noticed and must be
+    /// empty by `t`: KV hand-offs leaving it, in flight and future, carry
+    /// `deadline_t = t` (used by `edf_within_class`, and their
+    /// deadline_met / slack accounting).
+    pub fn set_worker_deadline(&mut self, worker: usize, t: f64) {
+        let now = self.current_time;
+        {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(now);
+            g.set_worker_deadline(worker, t);
+        }
+        self.rearm_flows();
+    }
+
+    /// SPOTLAB: patch 7. Give the in-flight flow `id` the deadline `t`
+    /// (the earlier one if already tagged).
+    pub fn set_flow_deadline(&mut self, id: &str, t: f64) -> Result<(), String> {
+        let now = self.current_time;
+        {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(now);
+            g.set_flow_deadline(id, t)?;
+        }
+        self.rearm_flows();
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 7. The completion record (class, deadline, slowdown,
+    /// slack) of the completed driver flow `id`, drained.
+    pub fn take_flow_stat(&mut self, id: &str) -> Option<FlowStat> {
+        self.topology
+            .memory
+            .lock()
+            .unwrap()
+            .flows_mut()
+            .take_flow_stat(id)
+    }
+
+    /// SPOTLAB: patch 7. Per-class flow accounting (NIC-seconds,
+    /// starvation, slowdown) up to the graph's last advance (the last step
+    /// or flow call).
+    pub fn flow_class_stats(&self) -> [(FlowClass, ClassStats); FlowClass::COUNT] {
+        self.topology.memory.lock().unwrap().flows().class_stats()
     }
 
     /// SPOTLAB: patch 6. The topology's shared memory graph (for placement
@@ -3865,6 +3933,10 @@ impl Engine {
                 start: prefill_done_at,
                 end: None,
                 outcome: None,
+                deadline_t: None,
+                deadline_met: None,
+                slack_at_completion: None,
+                slowdown: None,
             },
         );
         self.parked.insert(id, (req, worker_idx));
@@ -3876,6 +3948,19 @@ impl Engine {
         if let Some(mut f) = self.handoff_flows.remove(id) {
             f.end = Some(self.current_time);
             f.outcome = Some(outcome);
+            // SPOTLAB: patch 7. Deadline outcome and slowdown from the
+            // flow allocator's completion record (delivered hand-offs).
+            let mut g = self.topology.memory.lock().unwrap();
+            f.deadline_t = g.worker_deadline(f.from);
+            if let Some(s) = g.flows_mut().take_flow_stat(id) {
+                if outcome == HandoffEnd::Delivered {
+                    f.deadline_t = s.deadline_t.or(f.deadline_t);
+                    f.deadline_met = s.deadline_met;
+                    f.slack_at_completion = s.slack_at_completion;
+                    f.slowdown = Some(s.slowdown);
+                }
+            }
+            drop(g);
             self.handoffs_ended.push(f);
         }
     }

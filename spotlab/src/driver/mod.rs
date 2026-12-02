@@ -203,6 +203,10 @@ pub struct DriverParams {
     /// Event-conditioned runs: the injected shock and the stationary age-at-kill sample its
     /// victims' refund ages are drawn from (schemas §0.5 `ec_age`).
     pub ec_ages: Option<EcAges>,
+    /// SPOTLAB: patch 7. Per-flow cap of `rec` flows and of [`Ctx::flow_estimate_s`]
+    /// (`[network] handoff_flow_cap = "protocol"`: the hand-off protocol's single-flow limit),
+    /// bytes/s; `None` = uncapped.
+    pub rec_flow_cap: Option<f64>,
 }
 
 /// Victim-age draws of an event-conditioned run (arch §6.4).
@@ -265,6 +269,10 @@ pub struct FlowRec {
     pub start: Time,
     pub end: Option<Time>,
     pub cancelled: bool,
+    /// SPOTLAB: patch 7. Deadline (a notice's kill time) and IL's completion record (deadline
+    /// met, slack, slowdown), once completed.
+    pub deadline_t: Option<Time>,
+    pub stat: Option<inference_lab::kv_cache::FlowStat>,
     /// Bytes moved before a cancel (billed as transfer); `None` unless cancelled.
     pub moved: Option<u64>,
 }
@@ -342,6 +350,12 @@ pub struct HandoffRec {
     pub end: Option<Time>,
     /// `delivered` | `cancelled` | `source_killed` | `destination_killed`; `None` in flight.
     pub outcome: Option<&'static str>,
+    /// SPOTLAB: patch 7. Deadline of the noticed source, its outcome and slack, and slowdown
+    /// (delivered hand-offs; see IL `HandoffFlow`).
+    pub deadline_t: Option<Time>,
+    pub deadline_met: Option<bool>,
+    pub slack_at_completion: Option<f64>,
+    pub slowdown: Option<f64>,
 }
 
 /// Result of a run.
@@ -419,6 +433,10 @@ impl Driver {
                 HandoffEnd::SourceKilled => "source_killed",
                 HandoffEnd::DestinationKilled => "destination_killed",
             }),
+            deadline_t: h.deadline_t,
+            deadline_met: h.deadline_met,
+            slack_at_completion: h.slack_at_completion,
+            slowdown: h.slowdown,
         }
     }
 
@@ -1240,6 +1258,9 @@ impl Driver {
                     self.event("drain", Some(v), Some(ev.id), json!({ "cancelled_startup": true }));
                 }
                 for w in workers {
+                    // SPOTLAB: patch 7. Hand-offs leaving the noticed instance carry its kill
+                    // time as `deadline_t` (EDF, deadline accounting).
+                    self.engine.set_worker_deadline(w.0 as usize, deadline);
                     if matches!(
                         self.engine.worker_state(w),
                         Some(WorkerState::Active | WorkerState::Starting)
@@ -1493,6 +1514,8 @@ impl Driver {
                     start: t,
                     end: None,
                     cancelled: false,
+                    deadline_t: None,
+                    stat: None,
                     moved: None,
                 });
                 self.insts.get_mut(&id).unwrap().load_flow = Some(fid);
@@ -1512,6 +1535,12 @@ impl Driver {
             return Ok(());
         }
         self.flows[k].end = Some(self.now);
+        // SPOTLAB: patch 7. IL's completion record: class, deadline, slack, slowdown.
+        let stat = self.engine.take_flow_stat(fid);
+        if let Some(s) = &stat {
+            self.flows[k].deadline_t = s.deadline_t;
+        }
+        self.flows[k].stat = stat;
         let id = self.flows[k].instance;
         self.tr(|| format!("flow_done:{fid}"));
         let i = &self.insts[&id];

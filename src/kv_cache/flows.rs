@@ -55,6 +55,9 @@ pub struct Edge {
     pub bytes_moved: f64,
     /// Integral of in-flight transfer count over time (for mean load).
     busy_transfer_seconds: f64,
+    /// SPOTLAB: patch 7. A node-NIC edge: split per class under
+    /// [`SharingMode::Weighted`], counted in per-class NIC-seconds.
+    pub nic: bool,
 }
 
 impl Edge {
@@ -64,6 +67,7 @@ impl Edge {
             capacity,
             bytes_moved: 0.0,
             busy_transfer_seconds: 0.0,
+            nic: false,
         }
     }
 
@@ -89,6 +93,14 @@ struct Transfer {
     /// when the path has no capacity).
     rate: f64,
     last_update: f64,
+    /// SPOTLAB: patch 7. Traffic class, deadline (absolute s; `None` =
+    /// +∞), the worker a hand-off leaves (for deadline tagging), the
+    /// submission time and the time it would take alone on its path.
+    class: FlowClass,
+    deadline: Option<f64>,
+    origin: Option<usize>,
+    submitted_at: f64,
+    alone_s: f64,
 }
 
 #[derive(Debug, Default)]
@@ -125,6 +137,20 @@ pub struct Flows {
     pub bytes_submitted_external: f64,
     /// Time of the last `advance`; new edges start their accounting here.
     now: f64,
+    /// SPOTLAB: patch 7. How edges are shared among classes.
+    sharing: SharingPolicy,
+    /// SPOTLAB: patch 7. Per-class accounting, indexed by [`FlowClass::idx`].
+    class_stats: [ClassStats; FlowClass::COUNT],
+    /// SPOTLAB: patch 7. Classes with a starved backlogged flow under the
+    /// current rates (valid while `rates_dirty` is false).
+    starved_now: [bool; FlowClass::COUNT],
+    /// SPOTLAB: patch 7. Completion records of driver (`External`) flows and
+    /// hand-offs, until collected with [`Flows::take_flow_stat`] (the engine
+    /// collects each hand-off's when it is delivered).
+    flow_stats: HashMap<String, FlowStat>,
+    /// SPOTLAB: patch 7 (tests). Use the frozen pre-patch-7 allocator.
+    #[cfg(test)]
+    legacy_allocator: bool,
 }
 
 impl Flows {
@@ -219,7 +245,25 @@ impl Flows {
                 self.submitted_counts.2 += 1;
             }
             Owner::External => self.bytes_submitted_external += bytes as f64,
+            // SPOTLAB: patch 7. Extension point (patch 8): an
+            // `Owner::Migration` arm (its own byte counter) goes here; its
+            // class is `FlowClass::Rec` (see `FlowClass::of`).
         }
+        // SPOTLAB: patch 7. Class, and the time alone on the path.
+        let class = FlowClass::of(owner, &id);
+        let alone_rate = path
+            .iter()
+            .map(|&e| self.edges[e].capacity)
+            .chain(rate_cap)
+            .fold(f64::INFINITY, f64::min);
+        let alone_s = latency.max(0.0)
+            + if bytes == 0 || alone_rate == f64::INFINITY {
+                0.0
+            } else if alone_rate > 0.0 {
+                bytes as f64 / alone_rate
+            } else {
+                f64::INFINITY
+            };
         self.in_flight.insert(
             id,
             Transfer {
@@ -230,6 +274,11 @@ impl Flows {
                 rate_cap,
                 rate: 0.0,
                 last_update: now,
+                class,
+                deadline: None,
+                origin: None,
+                submitted_at: now,
+                alone_s,
             },
         );
         self.peak_in_flight = self.peak_in_flight.max(self.in_flight.len());
@@ -253,6 +302,7 @@ impl Flows {
                 for &(e, c) in &self.loaded_edges {
                     self.edges[e].busy_transfer_seconds += c as f64 * dt;
                 }
+                self.add_starved(dt);
                 self.now = now;
             }
             return Vec::new();
@@ -268,7 +318,9 @@ impl Flows {
             .collect();
         done.sort_by(|a, b| a.1.cmp(&b.1));
         for (owner, id) in &done {
-            self.in_flight.remove(id);
+            if let Some(t) = self.in_flight.remove(id) {
+                self.record_completion(id, &t);
+            }
             self.completed.entry(*owner).or_default().insert(id.clone());
         }
         if !done.is_empty() {
@@ -483,13 +535,20 @@ impl Flows {
             if dt > 0.0 && t.rate > 0.0 && t.bytes_remaining > 0.0 {
                 let moved = (t.rate * dt).min(t.bytes_remaining);
                 t.bytes_remaining -= moved;
+                let stats = &mut self.class_stats[t.class.idx()];
                 for &e in &t.path {
-                    self.edges[e].bytes_moved += moved;
+                    let edge = &mut self.edges[e];
+                    edge.bytes_moved += moved;
+                    // SPOTLAB: patch 7. NIC-seconds: share of the NIC used.
+                    if edge.nic && edge.capacity > 0.0 {
+                        stats.nic_seconds += moved / edge.capacity;
+                    }
                 }
             }
         }
         let dt = now - self.now;
         if dt > 0.0 {
+            self.add_starved(dt);
             // Edge load: transfers holding a share of the edge. Only edges
             // on some transfer's path have any; the rest would add zero.
             self.drain_count.resize(self.edges.len(), 0);
@@ -528,6 +587,12 @@ impl Flows {
                     load[e] += 1;
                 }
             }
+            self.starved_now = [false; FlowClass::COUNT];
+            for t in self.in_flight.values() {
+                if t.bytes_remaining > DONE_EPSILON_BYTES && t.rate < STARVED_RATE {
+                    self.starved_now[t.class.idx()] = true;
+                }
+            }
             self.loaded_edges.clear();
             self.loaded_edges.extend(
                 load.iter()
@@ -539,29 +604,645 @@ impl Flows {
         }
     }
 
-    /// Max-min fair rates by progressive filling over every in-flight
-    /// transfer. A transfer still paying its latency holds its share from
-    /// submission (it moves no bytes until the latency is paid, so the
+    /// Rates of every in-flight transfer under the sharing policy (see
+    /// [`allocate`]). A transfer still paying its latency holds its share
+    /// from submission (it moves no bytes until the latency is paid, so the
     /// share is reserved rather than used for those microseconds).
-    /// Transfers are bucketed by edge and private caps are ordered once;
-    /// each transfer is frozen exactly once.
+    ///
+    /// SPOTLAB: patch 7. Under [`SharingMode::MaxMin`] the transfers keep
+    /// map order (max-min filling is order-independent, so the rates are
+    /// bit-identical to the pre-patch-7 allocator); other modes fill in
+    /// sorted (class, deadline, id) order.
     fn recompute_rates(&mut self) {
-        let mut ts: Vec<&mut Transfer> = self
+        #[cfg(test)]
+        if self.legacy_allocator {
+            legacy::recompute_rates(&mut self.in_flight, &self.edges);
+            return;
+        }
+        let mut ts: Vec<(&String, &mut Transfer)> = self
             .in_flight
+            .iter_mut()
+            .filter(|(_, t)| t.bytes_remaining > DONE_EPSILON_BYTES)
+            .collect();
+        let p = &self.sharing;
+        if p.mode != SharingMode::MaxMin {
+            ts.sort_by(|a, b| {
+                fill_order(p, (a.1.class, a.1.deadline, a.0), (b.1.class, b.1.deadline, b.0))
+            });
+        }
+        let rates = {
+            let items: Vec<FlowItem<'_>> = ts
+                .iter()
+                .map(|(id, t)| FlowItem {
+                    path: &t.path,
+                    cap: t.rate_cap,
+                    class: t.class,
+                    deadline: t.deadline,
+                    id,
+                })
+                .collect();
+            allocate(p, &self.edges, &items)
+        };
+        for ((_, t), r) in ts.into_iter().zip(rates) {
+            t.rate = r;
+        }
+    }
+
+    // ---- SPOTLAB: patch 7 -------------------------------------------------
+
+    /// SPOTLAB: patch 7. Set the sharing policy; rates are recomputed.
+    pub fn set_sharing(&mut self, sharing: SharingPolicy) -> Result<(), String> {
+        sharing.validate()?;
+        self.sharing = sharing;
+        self.rates_dirty = true;
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 7. The active sharing policy.
+    pub fn sharing(&self) -> &SharingPolicy {
+        &self.sharing
+    }
+
+    /// SPOTLAB: patch 7. Mark `edge` as a node-NIC edge.
+    pub fn mark_nic(&mut self, edge: EdgeId) {
+        self.edges[edge].nic = true;
+        self.rates_dirty = true;
+    }
+
+    /// SPOTLAB: patch 7. Tag the in-flight transfer `id` with the worker it
+    /// leaves (hand-offs) and/or a deadline (absolute s; the earlier one is
+    /// kept). No-op for unknown ids or `None`s.
+    pub fn tag(&mut self, id: &str, origin: Option<usize>, deadline: Option<f64>) {
+        if let Some(t) = self.in_flight.get_mut(id) {
+            if origin.is_some() {
+                t.origin = origin;
+            }
+            if let Some(d) = deadline {
+                t.deadline = Some(t.deadline.map_or(d, |x| x.min(d)));
+                if self.sharing.mode != SharingMode::MaxMin {
+                    self.rates_dirty = true;
+                }
+            }
+        }
+    }
+
+    /// SPOTLAB: patch 7. Give every in-flight transfer leaving worker
+    /// `origin` the deadline `t` (the earlier one if already tagged).
+    /// Returns how many were tagged.
+    pub fn set_deadline_by_origin(&mut self, origin: usize, t: f64) -> usize {
+        let mut n = 0;
+        for tr in self.in_flight.values_mut() {
+            if tr.origin == Some(origin) {
+                tr.deadline = Some(tr.deadline.map_or(t, |d| d.min(t)));
+                n += 1;
+            }
+        }
+        if n > 0 && self.sharing.mode != SharingMode::MaxMin {
+            self.rates_dirty = true;
+        }
+        n
+    }
+
+    /// SPOTLAB: patch 7. Deadline of the in-flight transfer `id`.
+    pub fn deadline_of(&self, id: &str) -> Option<f64> {
+        self.in_flight.get(id).and_then(|t| t.deadline)
+    }
+
+    /// SPOTLAB: patch 7. Class of the in-flight transfer `id`.
+    pub fn class_of(&self, id: &str) -> Option<FlowClass> {
+        self.in_flight.get(id).map(|t| t.class)
+    }
+
+    /// SPOTLAB: patch 7. Per-class accounting so far (starvation and
+    /// NIC-seconds up to the last advance).
+    pub fn class_stats(&self) -> [(FlowClass, ClassStats); FlowClass::COUNT] {
+        FlowClass::ALL.map(|c| (c, self.class_stats[c.idx()]))
+    }
+
+    /// SPOTLAB: patch 7. The completion record of the driver flow `id`,
+    /// drained.
+    pub fn take_flow_stat(&mut self, id: &str) -> Option<FlowStat> {
+        self.flow_stats.remove(id)
+    }
+
+    /// SPOTLAB: patch 7. Time a new transfer of `bytes` over `path` (after
+    /// `latency`), of `class` and `deadline`, would take at the rate the
+    /// active sharing mode gives it now: the allocation is run with the
+    /// current transfers plus this virtual one (a snapshot: neither bound
+    /// holds under later arrivals and departures). Honors `rate_cap`.
+    /// Infinite if it would get no bandwidth.
+    #[allow(clippy::too_many_arguments)]
+    pub fn estimate_new_alloc(
+        &self,
+        path: &[EdgeId],
+        bytes: f64,
+        latency: f64,
+        rate_cap: Option<f64>,
+        class: FlowClass,
+        deadline: Option<f64>,
+    ) -> f64 {
+        // Sorts after every real id with the same class and deadline.
+        const VIRTUAL_ID: &str = "\u{10FFFF}virtual";
+        let latency = latency.max(0.0);
+        if bytes <= 0.0 {
+            return latency;
+        }
+        let p = &self.sharing;
+        let mut entries: Vec<(&String, &Transfer)> = self
+            .in_flight
+            .iter()
+            .filter(|(_, t)| t.bytes_remaining > DONE_EPSILON_BYTES)
+            .collect();
+        if p.mode != SharingMode::MaxMin {
+            entries.sort_by(|a, b| {
+                fill_order(p, (a.1.class, a.1.deadline, a.0), (b.1.class, b.1.deadline, b.0))
+            });
+        }
+        let mut items: Vec<FlowItem<'_>> = entries
+            .iter()
+            .map(|(id, t)| FlowItem {
+                path: &t.path,
+                cap: t.rate_cap,
+                class: t.class,
+                deadline: t.deadline,
+                id,
+            })
+            .collect();
+        let pos = if p.mode == SharingMode::MaxMin {
+            items.len()
+        } else {
+            items.partition_point(|x| {
+                fill_order(p, (x.class, x.deadline, x.id), (class, deadline, VIRTUAL_ID))
+                    == std::cmp::Ordering::Less
+            })
+        };
+        items.insert(
+            pos,
+            FlowItem {
+                path,
+                cap: rate_cap,
+                class,
+                deadline,
+                id: VIRTUAL_ID,
+            },
+        );
+        let rate = allocate(p, &self.edges, &items)[pos];
+        if rate == f64::INFINITY {
+            latency
+        } else if rate > 0.0 {
+            latency + bytes / rate
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    fn add_starved(&mut self, dt: f64) {
+        for (c, s) in self.starved_now.iter().enumerate() {
+            if *s {
+                self.class_stats[c].starved_s += dt;
+            }
+        }
+    }
+
+    fn record_completion(&mut self, id: &str, t: &Transfer) {
+        let now = self.now;
+        let elapsed = now - t.submitted_at;
+        let slowdown = if t.alone_s > 0.0 && t.alone_s.is_finite() {
+            elapsed / t.alone_s
+        } else {
+            1.0
+        };
+        let (deadline_met, slack) = match t.deadline {
+            Some(d) => (Some(now <= d), Some(d - now)),
+            None => (None, None),
+        };
+        let s = &mut self.class_stats[t.class.idx()];
+        s.completed += 1;
+        s.slowdown_sum += slowdown;
+        if let Some(met) = deadline_met {
+            s.with_deadline += 1;
+            s.deadline_met += u64::from(met);
+        }
+        if matches!(t.owner, Owner::External | Owner::Handoff) {
+            self.flow_stats.insert(
+                id.to_string(),
+                FlowStat {
+                    class: t.class,
+                    deadline_t: t.deadline,
+                    submitted_at: t.submitted_at,
+                    completed_at: now,
+                    alone_s: t.alone_s,
+                    slowdown,
+                    deadline_met,
+                    slack_at_completion: slack,
+                },
+            );
+        }
+    }
+}
+
+// ---- SPOTLAB: patch 7: classes, sharing modes, allocator -------------------
+
+/// A rate below this (bytes/s) counts as starved.
+const STARVED_RATE: f64 = 1.0;
+
+/// SPOTLAB: patch 7. Traffic class of a flow (design §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub enum FlowClass {
+    /// Prefill → decode KV hand-offs (`Owner::Handoff`).
+    #[default]
+    Handoff,
+    /// Recovery traffic: migrations, driver `rec:` flows.
+    Rec,
+    /// Driver weight loads (`wl:`, and any other driver flow).
+    Wl,
+    /// Tier promotions and writes (`Owner::Worker`, `Owner::Write`).
+    Offload,
+}
+
+impl FlowClass {
+    pub const COUNT: usize = 4;
+    pub const ALL: [FlowClass; Self::COUNT] = [
+        FlowClass::Handoff,
+        FlowClass::Rec,
+        FlowClass::Wl,
+        FlowClass::Offload,
+    ];
+
+    /// Class of a flow from its owner and, for driver flows, its id prefix
+    /// (`rec:` → rec; `wl:` and anything else → wl).
+    pub fn of(owner: Owner, id: &str) -> Self {
+        match owner {
+            Owner::Handoff => FlowClass::Handoff,
+            Owner::Worker(_) | Owner::Write => FlowClass::Offload,
+            Owner::External if id.starts_with("rec:") => FlowClass::Rec,
+            Owner::External => FlowClass::Wl,
+        }
+    }
+
+    pub fn idx(self) -> usize {
+        self as usize
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            FlowClass::Handoff => "handoff",
+            FlowClass::Rec => "rec",
+            FlowClass::Wl => "wl",
+            FlowClass::Offload => "offload",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.name() == s)
+    }
+}
+
+/// SPOTLAB: patch 7. `[network] sharing`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SharingMode {
+    /// Per-flow max-min fairness (the pre-patch-7 allocator, bit-identical).
+    #[default]
+    MaxMin,
+    /// ETS-like: per-class virtual NIC capacities `w_c/Σw × C_e` with
+    /// shared non-NIC edges (pass 1), then max-min over the residual across
+    /// all classes (pass 2); a flow's rate is the sum.
+    Weighted,
+    /// Classes filled one after another by priority, max-min within a
+    /// class, over the residual capacities. Starvation possible.
+    StrictPriority,
+    /// Classes by priority as in `StrictPriority`; within a class each
+    /// flow in (deadline, id) order takes all it can.
+    EdfWithinClass,
+}
+
+impl SharingMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "max_min" => SharingMode::MaxMin,
+            "weighted" => SharingMode::Weighted,
+            "strict_priority" => SharingMode::StrictPriority,
+            "edf_within_class" => SharingMode::EdfWithinClass,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SharingMode::MaxMin => "max_min",
+            SharingMode::Weighted => "weighted",
+            SharingMode::StrictPriority => "strict_priority",
+            SharingMode::EdfWithinClass => "edf_within_class",
+        }
+    }
+}
+
+/// SPOTLAB: patch 7. Sharing mode with its per-class parameters, indexed
+/// by [`FlowClass::idx`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharingPolicy {
+    pub mode: SharingMode,
+    /// `weighted`: class weights (finite, ≥ 0, not all 0). Default all 1.
+    pub weights: [f64; FlowClass::COUNT],
+    /// `strict_priority` / `edf_within_class`: lower is served first; ties
+    /// by class order. Default handoff 0, rec 1, wl 2, offload 3.
+    pub priority: [u32; FlowClass::COUNT],
+}
+
+impl Default for SharingPolicy {
+    fn default() -> Self {
+        Self {
+            mode: SharingMode::MaxMin,
+            weights: [1.0; FlowClass::COUNT],
+            priority: [0, 1, 2, 3],
+        }
+    }
+}
+
+impl SharingPolicy {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.weights.iter().any(|w| !(w.is_finite() && *w >= 0.0))
+            || !(self.weights.iter().sum::<f64>() > 0.0)
+        {
+            return Err(format!(
+                "class weights {:?} must be finite, >= 0, and not all 0",
+                self.weights
+            ));
+        }
+        Ok(())
+    }
+
+    /// Fill rank of class `c`: its priority in the priority modes, then the
+    /// class order.
+    fn rank(&self, c: FlowClass) -> (u32, FlowClass) {
+        match self.mode {
+            SharingMode::StrictPriority | SharingMode::EdfWithinClass => {
+                (self.priority[c.idx()], c)
+            }
+            _ => (0, c),
+        }
+    }
+}
+
+/// SPOTLAB: patch 7. Per-class accounting.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ClassStats {
+    /// Σ over NIC edges of bytes moved ÷ edge capacity: seconds of a whole
+    /// NIC edge the class used.
+    pub nic_seconds: f64,
+    /// Seconds during which some backlogged flow of the class got no
+    /// bandwidth (rate < 1 B/s).
+    pub starved_s: f64,
+    /// Completed flows.
+    pub completed: u64,
+    /// Σ slowdown (actual ÷ alone-on-path) over completed flows.
+    pub slowdown_sum: f64,
+    /// Completed flows with a deadline, and those that met it.
+    pub with_deadline: u64,
+    pub deadline_met: u64,
+}
+
+impl ClassStats {
+    pub fn mean_slowdown(&self) -> Option<f64> {
+        (self.completed > 0).then(|| self.slowdown_sum / self.completed as f64)
+    }
+}
+
+/// SPOTLAB: patch 7. Completion record of a driver flow.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlowStat {
+    pub class: FlowClass,
+    pub deadline_t: Option<f64>,
+    pub submitted_at: f64,
+    pub completed_at: f64,
+    /// Latency + bytes ÷ bottleneck (edges and cap) at submission.
+    pub alone_s: f64,
+    /// (completed − submitted) ÷ alone_s; 1 when alone_s is 0.
+    pub slowdown: f64,
+    pub deadline_met: Option<bool>,
+    /// deadline − completion (negative when missed).
+    pub slack_at_completion: Option<f64>,
+}
+
+/// One flow as the allocator sees it.
+struct FlowItem<'a> {
+    path: &'a [EdgeId],
+    cap: Option<f64>,
+    class: FlowClass,
+    deadline: Option<f64>,
+    id: &'a str,
+}
+
+/// Fill order: (class rank, deadline with none = +∞, id).
+fn fill_order(
+    p: &SharingPolicy,
+    a: (FlowClass, Option<f64>, &str),
+    b: (FlowClass, Option<f64>, &str),
+) -> std::cmp::Ordering {
+    let d = |x: Option<f64>| x.unwrap_or(f64::INFINITY);
+    p.rank(a.0)
+        .cmp(&p.rank(b.0))
+        .then_with(|| d(a.1).total_cmp(&d(b.1)))
+        .then_with(|| a.2.cmp(b.2))
+}
+
+/// SPOTLAB: patch 7. Rates for `items` (in fill order) over `edges` under
+/// `p`.
+fn allocate(p: &SharingPolicy, edges: &[Edge], items: &[FlowItem<'_>]) -> Vec<f64> {
+    let caps: Vec<Option<f64>> = items.iter().map(|f| f.cap).collect();
+    let paths: Vec<&[EdgeId]> = items.iter().map(|f| f.path).collect();
+    let mut residual: Vec<f64> = edges.iter().map(|e| e.capacity).collect();
+    match p.mode {
+        SharingMode::MaxMin => progressive_fill(&paths, &caps, &mut residual),
+        SharingMode::Weighted => {
+            let ne = edges.len();
+            let k = FlowClass::COUNT;
+            let total_w: f64 = p.weights.iter().sum();
+            // Pass 1: NIC edge e of class c is virtual edge ne + e·K + c.
+            let mut residual1: Vec<f64> = residual.clone();
+            residual1.resize(ne * (k + 1), 0.0);
+            for (e, edge) in edges.iter().enumerate() {
+                if edge.nic {
+                    for c in 0..k {
+                        residual1[ne + e * k + c] = p.weights[c] / total_w * edge.capacity;
+                    }
+                }
+            }
+            let virt: Vec<Vec<EdgeId>> = items
+                .iter()
+                .map(|f| {
+                    f.path
+                        .iter()
+                        .map(|&e| {
+                            if edges[e].nic {
+                                ne + e * k + f.class.idx()
+                            } else {
+                                e
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let paths1: Vec<&[EdgeId]> = virt.iter().map(Vec::as_slice).collect();
+            let r1 = progressive_fill(&paths1, &caps, &mut residual1);
+            // Pass 2: max-min over what pass 1 left on the real edges.
+            for (f, &r) in items.iter().zip(&r1) {
+                for &e in f.path {
+                    residual[e] = (residual[e] - r).max(0.0);
+                }
+            }
+            let caps2: Vec<Option<f64>> = caps
+                .iter()
+                .zip(&r1)
+                .map(|(c, &r)| c.map(|c| (c - r).max(0.0)))
+                .collect();
+            let r2 = progressive_fill(&paths, &caps2, &mut residual);
+            r1.iter()
+                .zip(&r2)
+                .map(|(&a, &b)| if a == f64::INFINITY { a } else { a + b })
+                .collect()
+        }
+        SharingMode::StrictPriority | SharingMode::EdfWithinClass => {
+            let mut rates = vec![0.0; items.len()];
+            let mut i = 0;
+            while i < items.len() {
+                // Items are sorted by class rank: one group per rank.
+                let rank = p.rank(items[i].class).0;
+                let j = i + items[i..]
+                    .iter()
+                    .position(|f| p.rank(f.class).0 != rank)
+                    .unwrap_or(items.len() - i);
+                if p.mode == SharingMode::StrictPriority {
+                    let r = progressive_fill(&paths[i..j], &caps[i..j], &mut residual);
+                    rates[i..j].copy_from_slice(&r);
+                } else {
+                    for (k, f) in items[i..j].iter().enumerate() {
+                        let cap = f.cap.unwrap_or(f64::INFINITY);
+                        let r = f
+                            .path
+                            .iter()
+                            .map(|&e| residual[e])
+                            .fold(cap, f64::min)
+                            .max(0.0);
+                        for &e in f.path {
+                            residual[e] = (residual[e] - r).max(0.0);
+                        }
+                        rates[i + k] = r;
+                    }
+                }
+                i = j;
+            }
+            rates
+        }
+    }
+}
+
+/// Max-min fair rates by progressive filling of `paths` (each with an
+/// optional private cap) over `residual`, which is left with what remains.
+/// Transfers are bucketed by edge and private caps are ordered once; each
+/// transfer is frozen exactly once. Identical, operation for operation, to
+/// the pre-patch-7 `recompute_rates`, and independent of the order of
+/// `paths` (every freeze subtracts one value; equal caps freeze
+/// consecutively), which the `max_min` regression test checks.
+fn progressive_fill(paths: &[&[EdgeId]], caps: &[Option<f64>], residual: &mut [f64]) -> Vec<f64> {
+    let n = paths.len();
+    let ne = residual.len();
+    let mut rate = vec![0.0; n];
+    let mut load: Vec<usize> = vec![0; ne];
+    let mut on_edge: Vec<Vec<usize>> = vec![Vec::new(); ne];
+    let mut frozen = vec![false; n];
+    let mut unfrozen = 0usize;
+    for (i, path) in paths.iter().enumerate() {
+        if path.is_empty() {
+            // No shared edges: a private cap binds, otherwise the
+            // transfer is unconstrained and therefore instantaneous.
+            rate[i] = caps[i].unwrap_or(f64::INFINITY);
+            frozen[i] = true;
+            continue;
+        }
+        unfrozen += 1;
+        for &e in path.iter() {
+            load[e] += 1;
+            on_edge[e].push(i);
+        }
+    }
+    let mut cap_order: Vec<(usize, f64)> = caps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| c.map(|cap| (i, cap)))
+        .collect();
+    cap_order.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut cap_cursor = 0;
+    while unfrozen > 0 {
+        // Most contended edge: smallest fair share among edges with load.
+        let mut best: Option<(EdgeId, f64)> = None;
+        for (e, &l) in load.iter().enumerate() {
+            if l == 0 {
+                continue;
+            }
+            let share = residual[e] / l as f64;
+            if best.is_none_or(|(_, s)| share < s) {
+                best = Some((e, share));
+            }
+        }
+        // A private rate cap is an edge with one member. If it is the
+        // tightest constraint, freeze just that transfer and return its
+        // unused shared-edge capacity to the rest.
+        while cap_order.get(cap_cursor).is_some_and(|(i, _)| frozen[*i]) {
+            cap_cursor += 1;
+        }
+        let capped = cap_order.get(cap_cursor).copied();
+        if let Some((i, cap)) = capped {
+            if best.is_none_or(|(_, share)| cap < share) {
+                frozen[i] = true;
+                unfrozen -= 1;
+                rate[i] = cap.max(0.0);
+                for &e in paths[i].iter() {
+                    residual[e] = (residual[e] - cap).max(0.0);
+                    load[e] -= 1;
+                }
+                continue;
+            }
+        }
+        let Some((edge, share)) = best else { break };
+        // Freeze every unfrozen transfer on that edge at `share`.
+        let members = std::mem::take(&mut on_edge[edge]);
+        for i in members {
+            if frozen[i] {
+                continue;
+            }
+            frozen[i] = true;
+            unfrozen -= 1;
+            rate[i] = share.max(0.0);
+            for &e in paths[i].iter() {
+                residual[e] = (residual[e] - share).max(0.0);
+                load[e] -= 1;
+            }
+        }
+    }
+    rate
+}
+
+/// SPOTLAB: patch 7 (tests). Frozen verbatim copy of the pre-patch-7
+/// allocator: the reference of the `max_min` bit-identity test.
+#[cfg(test)]
+mod legacy {
+    use super::*;
+
+    pub(super) fn recompute_rates(in_flight: &mut FxHashMap<String, Transfer>, edges: &[Edge]) {
+        let mut ts: Vec<&mut Transfer> = in_flight
             .values_mut()
             .filter(|t| t.bytes_remaining > DONE_EPSILON_BYTES)
             .collect();
         let n = ts.len();
-        let ne = self.edges.len();
-        let mut residual: Vec<f64> = self.edges.iter().map(|e| e.capacity).collect();
+        let ne = edges.len();
+        let mut residual: Vec<f64> = edges.iter().map(|e| e.capacity).collect();
         let mut load: Vec<usize> = vec![0; ne];
         let mut on_edge: Vec<Vec<usize>> = vec![Vec::new(); ne];
         let mut frozen = vec![false; n];
         let mut unfrozen = 0usize;
         for (i, t) in ts.iter_mut().enumerate() {
             if t.path.is_empty() {
-                // No shared edges: a private cap binds, otherwise the
-                // transfer is unconstrained and therefore instantaneous.
                 t.rate = t.rate_cap.unwrap_or(f64::INFINITY);
                 frozen[i] = true;
                 continue;
@@ -580,7 +1261,6 @@ impl Flows {
         cap_order.sort_by(|a, b| a.1.total_cmp(&b.1));
         let mut cap_cursor = 0;
         while unfrozen > 0 {
-            // Most contended edge: smallest fair share among edges with load.
             let mut best: Option<(EdgeId, f64)> = None;
             for (e, &l) in load.iter().enumerate() {
                 if l == 0 {
@@ -591,9 +1271,6 @@ impl Flows {
                     best = Some((e, share));
                 }
             }
-            // A private rate cap is an edge with one member. If it is the
-            // tightest constraint, freeze just that transfer and return its
-            // unused shared-edge capacity to the rest.
             while cap_order.get(cap_cursor).is_some_and(|(i, _)| frozen[*i]) {
                 cap_cursor += 1;
             }
@@ -611,7 +1288,6 @@ impl Flows {
                 }
             }
             let Some((edge, share)) = best else { break };
-            // Freeze every unfrozen transfer on that edge at `share`.
             let members = std::mem::take(&mut on_edge[edge]);
             for i in members {
                 if frozen[i] {
@@ -830,5 +1506,469 @@ mod tests {
         assert!(approx(f.next_completion_delay().unwrap(), 10.0));
         f.advance(15.0);
         assert!(approx(f.estimate_remaining("b"), 5.0)); // 50 left at 10/s
+    }
+
+    // ---- SPOTLAB: patch 7 ---------------------------------------------------
+
+    /// Small deterministic generator (xorshift64*).
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn unit(&mut self) -> f64 {
+            (self.next() >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+
+    /// A random multi-edge graph: `ne` edges, the first `nic` of them NIC
+    /// edges, capacities in [1, 100) with some exact ties.
+    fn random_edges(rng: &mut Rng, ne: usize, nic: usize) -> Flows {
+        let mut f = Flows::new();
+        for e in 0..ne {
+            let cap = if rng.below(4) == 0 {
+                50.0
+            } else {
+                1.0 + 99.0 * rng.unit()
+            };
+            let id = f.add_edge(format!("e{e}"), cap);
+            if e < nic {
+                f.mark_nic(id);
+            }
+        }
+        f
+    }
+
+    /// Submit a random transfer `k` on `f`, returning its id.
+    fn random_submit(rng: &mut Rng, f: &mut Flows, k: usize, now: f64) -> String {
+        let ne = f.edges().len() as u64;
+        let kind = rng.below(4) as usize;
+        let (owner, id) = match kind {
+            0 => (Owner::Handoff, format!("h{k}")),
+            1 => (Owner::External, format!("rec:{k}")),
+            2 => (Owner::External, format!("wl:{k}")),
+            _ => (Owner::Worker(k % 3), format!("w{k}")),
+        };
+        let len = rng.below(4) as usize; // 0..=3 edges (0: private only)
+        let mut path: Vec<EdgeId> = Vec::new();
+        while path.len() < len {
+            let e = rng.below(ne) as usize;
+            if !path.contains(&e) {
+                path.push(e);
+            }
+        }
+        let cap = match rng.below(3) {
+            0 => Some(if rng.below(3) == 0 { 20.0 } else { 1.0 + 60.0 * rng.unit() }),
+            _ => None,
+        };
+        let cap = if path.is_empty() && cap.is_none() { Some(7.0) } else { cap };
+        let bytes = 1 + rng.below(2000);
+        let latency = if rng.below(3) == 0 { rng.unit() } else { 0.0 };
+        f.submit_capped(id.clone(), owner, path, bytes, latency, cap, now);
+        if rng.below(3) == 0 {
+            f.tag(&id, None, Some(now + 50.0 * rng.unit()));
+        }
+        id
+    }
+
+    /// The pre-patch-7 allocator and `max_min` agree bit for bit: rates,
+    /// next-completion times and completion sets, on randomized multi-edge
+    /// scenarios with caps, latencies, capacity changes and cancels.
+    #[test]
+    fn max_min_is_bit_identical_to_the_legacy_allocator() {
+        for seed in 1..=60u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let ne = 3 + rng.below(8) as usize;
+            // Same draws for both graphs.
+            let mut a = random_edges(&mut Rng(rng.0), ne, ne / 2);
+            let mut b = random_edges(&mut rng, ne, ne / 2);
+            for (ea, eb) in a.edges().iter().zip(b.edges()) {
+                assert_eq!(ea.capacity.to_bits(), eb.capacity.to_bits());
+            }
+            b.legacy_allocator = true;
+            let mut now = 0.0;
+            let mut ids: Vec<String> = Vec::new();
+            for k in 0..80 {
+                match rng.below(10) {
+                    0..=5 => {
+                        let mut r2 = Rng(rng.0);
+                        let id = random_submit(&mut rng, &mut a, k, now);
+                        let id2 = random_submit(&mut r2, &mut b, k, now);
+                        assert_eq!(id, id2);
+                        ids.push(id);
+                    }
+                    6 => {
+                        let e = rng.below(ne as u64) as usize;
+                        let cap = 1.0 + 99.0 * rng.unit();
+                        a.set_capacity(e, cap);
+                        b.set_capacity(e, cap);
+                    }
+                    7 if !ids.is_empty() => {
+                        let id = ids[rng.below(ids.len() as u64) as usize].clone();
+                        a.cancel(&id);
+                        b.cancel(&id);
+                    }
+                    _ => {}
+                }
+                let (da, db) = (a.next_completion_delay(), b.next_completion_delay());
+                assert_eq!(da.map(f64::to_bits), db.map(f64::to_bits), "seed {seed} step {k}");
+                for id in &ids {
+                    assert_eq!(
+                        a.in_flight.get(id).map(|t| t.rate.to_bits()),
+                        b.in_flight.get(id).map(|t| t.rate.to_bits()),
+                        "seed {seed} step {k} {id}"
+                    );
+                }
+                // Move to the next completion, or a random time before it.
+                let dt = match da {
+                    Some(d) if rng.below(2) == 0 => d,
+                    Some(d) => d * rng.unit(),
+                    None => rng.unit(),
+                };
+                now += dt;
+                let (ca, cb) = (a.advance(now), b.advance(now));
+                assert_eq!(ca, cb, "seed {seed} step {k}");
+            }
+            // Drain both to the end.
+            while let Some(d) = a.next_completion_delay() {
+                assert_eq!(
+                    Some(d.to_bits()),
+                    b.next_completion_delay().map(f64::to_bits)
+                );
+                now += d;
+                assert_eq!(a.advance(now), b.advance(now));
+            }
+            assert_eq!(b.next_completion_delay(), None);
+            for (ea, eb) in a.edges().iter().zip(b.edges()) {
+                assert_eq!(ea.bytes_moved.to_bits(), eb.bytes_moved.to_bits());
+            }
+        }
+    }
+
+    fn policy(mode: SharingMode) -> SharingPolicy {
+        SharingPolicy {
+            mode,
+            ..SharingPolicy::default()
+        }
+    }
+
+    const MODES: [SharingMode; 4] = [
+        SharingMode::MaxMin,
+        SharingMode::Weighted,
+        SharingMode::StrictPriority,
+        SharingMode::EdfWithinClass,
+    ];
+
+    /// Edge loads: Σ rates of backlogged transfers per edge.
+    fn edge_sums(f: &Flows) -> Vec<f64> {
+        let mut sum = vec![0.0; f.edges().len()];
+        for t in f.in_flight.values() {
+            if t.bytes_remaining > DONE_EPSILON_BYTES {
+                for &e in &t.path {
+                    sum[e] += t.rate;
+                }
+            }
+        }
+        sum
+    }
+
+    /// Per-edge capacity is conserved, and every backlogged, uncapped (or
+    /// cap not binding), post-latency transfer crosses a saturated edge —
+    /// in every mode.
+    fn check_invariants(f: &mut Flows, ctx: &str) {
+        f.ensure_rates();
+        let sum = edge_sums(f);
+        for (e, edge) in f.edges().iter().enumerate() {
+            assert!(
+                sum[e] <= edge.capacity * (1.0 + 1e-9) + 1e-9,
+                "{ctx}: edge {e} over capacity: {} > {}",
+                sum[e],
+                edge.capacity
+            );
+        }
+        for (id, t) in &f.in_flight {
+            if t.bytes_remaining <= DONE_EPSILON_BYTES
+                || t.latency_remaining > 0.0
+                || t.path.is_empty()
+                || t.rate_cap.is_some_and(|c| t.rate >= c * (1.0 - 1e-9))
+            {
+                continue;
+            }
+            let saturated = t
+                .path
+                .iter()
+                .any(|&e| sum[e] >= f.edges()[e].capacity * (1.0 - 1e-9) - 1e-9);
+            assert!(saturated, "{ctx}: {id} crosses no saturated edge");
+        }
+    }
+
+    #[test]
+    fn every_mode_conserves_capacity_and_saturates_a_bottleneck() {
+        for mode in MODES {
+            for seed in 1..=40u64 {
+                let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+                let ne = 3 + rng.below(8) as usize;
+                let mut f = random_edges(&mut rng, ne, ne / 2);
+                let mut p = policy(mode);
+                p.weights = [1.0 + rng.below(4) as f64, 1.0, rng.below(3) as f64, 1.0];
+                p.priority = [rng.below(4) as u32, 1, 2, rng.below(4) as u32];
+                f.set_sharing(p).unwrap();
+                let mut now = 0.0;
+                for k in 0..60 {
+                    random_submit(&mut rng, &mut f, k, now);
+                    check_invariants(&mut f, &format!("{mode:?} seed {seed} step {k}"));
+                    let d = f.next_completion_delay().unwrap_or(1.0);
+                    now += if rng.below(2) == 0 { d } else { d * rng.unit() };
+                    f.advance(now);
+                }
+            }
+        }
+    }
+
+    /// Two sources (one NIC tx each) → one destination NIC rx: the
+    /// multi-edge topology of design §7.
+    fn two_sources_one_rx(mode: SharingMode, weights: [f64; 4]) -> (Flows, [EdgeId; 3]) {
+        let mut f = Flows::new();
+        let tx_a = f.add_edge("a:tx", 100.0);
+        let tx_b = f.add_edge("b:tx", 100.0);
+        let rx = f.add_edge("d:rx", 100.0);
+        for e in [tx_a, tx_b, rx] {
+            f.mark_nic(e);
+        }
+        f.set_sharing(SharingPolicy {
+            mode,
+            weights,
+            ..SharingPolicy::default()
+        })
+        .unwrap();
+        // Five hand-offs from A, one recovery flow from B, all into d.
+        for i in 0..5 {
+            f.submit(format!("h{i}"), Owner::Handoff, vec![tx_a, rx], 10_000, 0.0, 0.0);
+        }
+        f.submit("rec:m".into(), Owner::External, vec![tx_b, rx], 10_000, 0.0, 0.0);
+        (f, [tx_a, tx_b, rx])
+    }
+
+    #[test]
+    fn two_sources_one_rx_in_each_mode() {
+        // max_min: six flows share rx equally.
+        let (mut f, _) = two_sources_one_rx(SharingMode::MaxMin, [1.0; 4]);
+        check_invariants(&mut f, "max_min");
+        assert!(approx(f.rate_of("rec:m").unwrap(), 100.0 / 6.0));
+        // weighted handoff 1 : rec 1 (wl, offload 0): rec is guaranteed half
+        // of rx; it is alone in its class, so it gets exactly 50.
+        let (mut f, _) = two_sources_one_rx(SharingMode::Weighted, [1.0, 1.0, 0.0, 0.0]);
+        check_invariants(&mut f, "weighted");
+        assert!(approx(f.rate_of("rec:m").unwrap(), 50.0));
+        assert!(approx(f.rate_of("h0").unwrap(), 10.0));
+        // strict priority (hand-off first): rec starves.
+        let (mut f, _) = two_sources_one_rx(SharingMode::StrictPriority, [1.0; 4]);
+        check_invariants(&mut f, "strict");
+        assert_eq!(f.rate_of("rec:m").unwrap(), 0.0);
+        assert!(approx(f.rate_of("h3").unwrap(), 20.0));
+        // edf: hand-offs one at a time in (deadline, id) order; h1 has the
+        // earliest deadline.
+        let (mut f, _) = two_sources_one_rx(SharingMode::EdfWithinClass, [1.0; 4]);
+        f.tag("h1", None, Some(5.0));
+        check_invariants(&mut f, "edf");
+        assert!(approx(f.rate_of("h1").unwrap(), 100.0));
+        assert_eq!(f.rate_of("h0").unwrap(), 0.0);
+        assert_eq!(f.rate_of("rec:m").unwrap(), 0.0);
+    }
+
+    /// Under `weighted`, each class with demand on a NIC edge gets at least
+    /// its guaranteed share `w_c/Σw × C_e` there (or all it can use).
+    #[test]
+    fn weighted_guarantees_each_class_its_share_on_nic_edges() {
+        for seed in 1..=40u64 {
+            let mut rng = Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407) | 1);
+            let mut f = Flows::new();
+            // One shared NIC edge; each flow also crosses a private-ish
+            // access edge (non-NIC) that may bottleneck it.
+            let nic = f.add_edge("nic", 100.0);
+            f.mark_nic(nic);
+            let weights = [
+                1.0 + rng.below(4) as f64,
+                1.0 + rng.below(4) as f64,
+                rng.below(3) as f64,
+                1.0,
+            ];
+            f.set_sharing(SharingPolicy {
+                mode: SharingMode::Weighted,
+                weights,
+                ..SharingPolicy::default()
+            })
+            .unwrap();
+            let classes = [
+                (Owner::Handoff, "h"),
+                (Owner::External, "rec:"),
+                (Owner::External, "wl:"),
+                (Owner::Worker(0), "w"),
+            ];
+            let mut demand = [0.0f64; 4];
+            for k in 0..(2 + rng.below(10)) {
+                let c = rng.below(4) as usize;
+                let access = f.add_edge(format!("acc{k}"), 5.0 + 95.0 * rng.unit());
+                let (owner, prefix) = classes[c];
+                f.submit(format!("{prefix}{k}"), owner, vec![access, nic], 1000, 0.0, 0.0);
+                demand[c] += f.edges()[access].capacity;
+            }
+            check_invariants(&mut f, &format!("seed {seed}"));
+            let total_w: f64 = weights.iter().sum();
+            let mut got = [0.0f64; 4];
+            for t in f.in_flight.values() {
+                got[t.class.idx()] += t.rate;
+            }
+            for c in 0..4 {
+                if demand[c] == 0.0 {
+                    continue;
+                }
+                let guarantee = (weights[c] / total_w * 100.0).min(demand[c]);
+                assert!(
+                    got[c] >= guarantee * (1.0 - 1e-9),
+                    "seed {seed} class {c}: {} < {guarantee}",
+                    got[c]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strict_priority_reports_starvation() {
+        let mut f = Flows::new();
+        let e = f.add_edge("nic", 10.0);
+        f.mark_nic(e);
+        f.set_sharing(policy(SharingMode::StrictPriority)).unwrap();
+        f.submit("h".into(), Owner::Handoff, vec![e], 100, 0.0, 0.0);
+        f.submit("wl:x".into(), Owner::External, vec![e], 50, 0.0, 0.0);
+        // The hand-off holds the whole edge for 10 s; wl starves meanwhile.
+        assert!(approx(f.next_completion_delay().unwrap(), 10.0));
+        f.advance(4.0); // fast path
+        f.advance(10.0);
+        assert!(approx(f.estimate_remaining("wl:x"), 5.0));
+        f.advance(15.0);
+        let stats = f.class_stats();
+        let s = |c: FlowClass| stats[c.idx()].1;
+        assert!(approx(s(FlowClass::Wl).starved_s, 10.0));
+        assert_eq!(s(FlowClass::Handoff).starved_s, 0.0);
+        // NIC-seconds: each class used the whole edge for 10 / 5 s.
+        assert!(approx(s(FlowClass::Handoff).nic_seconds, 10.0));
+        assert!(approx(s(FlowClass::Wl).nic_seconds, 5.0));
+        // Slowdown: wl took 15 s against 5 s alone.
+        let st = f.take_flow_stat("wl:x").unwrap();
+        assert!(approx(st.slowdown, 3.0));
+        assert_eq!(st.class, FlowClass::Wl);
+        assert!(approx(s(FlowClass::Wl).mean_slowdown().unwrap(), 3.0));
+        assert!(f.take_flow_stat("wl:x").is_none());
+    }
+
+    #[test]
+    fn edf_serves_the_earliest_deadline_first_and_records_slack() {
+        let mut f = Flows::new();
+        let e = f.add_edge("nic", 10.0);
+        f.set_sharing(policy(SharingMode::EdfWithinClass)).unwrap();
+        f.submit("rec:late".into(), Owner::External, vec![e], 50, 0.0, 0.0);
+        f.submit("rec:soon".into(), Owner::External, vec![e], 50, 0.0, 0.0);
+        f.submit("rec:none".into(), Owner::External, vec![e], 10, 0.0, 0.0);
+        f.tag("rec:late", None, Some(8.0));
+        f.tag("rec:soon", None, Some(6.0));
+        // soon: 0–5 s; late: 5–10 s; none (+∞ deadline): 10–11 s.
+        assert_eq!(f.advance(5.0), vec![(Owner::External, "rec:soon".to_string())]);
+        assert_eq!(f.advance(10.0), vec![(Owner::External, "rec:late".to_string())]);
+        assert_eq!(f.advance(11.0).len(), 1);
+        let soon = f.take_flow_stat("rec:soon").unwrap();
+        assert_eq!(soon.deadline_met, Some(true));
+        assert!(approx(soon.slack_at_completion.unwrap(), 1.0));
+        let late = f.take_flow_stat("rec:late").unwrap();
+        assert_eq!(late.deadline_met, Some(false));
+        assert!(approx(late.slack_at_completion.unwrap(), -2.0));
+        let none = f.take_flow_stat("rec:none").unwrap();
+        assert_eq!(none.deadline_met, None);
+        let rec = f.class_stats()[FlowClass::Rec.idx()].1;
+        assert_eq!((rec.with_deadline, rec.deadline_met, rec.completed), (2, 1, 3));
+    }
+
+    #[test]
+    fn deadlines_by_origin_tag_in_flight_transfers() {
+        let mut f = Flows::new();
+        let e = f.add_edge("e", 10.0);
+        f.submit("a".into(), Owner::Handoff, vec![e], 100, 0.0, 0.0);
+        f.tag("a", Some(3), None);
+        f.submit("b".into(), Owner::Handoff, vec![e], 100, 0.0, 0.0);
+        f.tag("b", Some(4), None);
+        assert_eq!(f.set_deadline_by_origin(3, 9.0), 1);
+        assert_eq!(f.set_deadline_by_origin(3, 12.0), 1);
+        assert_eq!(f.deadline_of("a"), Some(9.0));
+        assert_eq!(f.deadline_of("b"), None);
+        assert_eq!(f.class_of("a"), Some(FlowClass::Handoff));
+    }
+
+    #[test]
+    fn estimate_new_alloc_runs_the_active_mode_with_caps() {
+        let mut f = Flows::new();
+        let e = f.add_edge("nic", 10.0);
+        f.mark_nic(e);
+        // Idle path: alone time; a cap binds.
+        assert!(approx(
+            f.estimate_new_alloc(&[e], 100.0, 1.0, None, FlowClass::Rec, None),
+            11.0
+        ));
+        assert!(approx(
+            f.estimate_new_alloc(&[e], 100.0, 0.0, Some(4.0), FlowClass::Rec, None),
+            25.0
+        ));
+        f.submit("h".into(), Owner::Handoff, vec![e], 1000, 0.0, 0.0);
+        f.submit("wl:x".into(), Owner::External, vec![e], 1000, 0.0, 0.0);
+        // max_min: a third of 10.
+        assert!(approx(
+            f.estimate_new_alloc(&[e], 100.0, 0.0, None, FlowClass::Rec, None),
+            30.0
+        ));
+        // strict (handoff, rec, wl, offload): rec waits behind the hand-off.
+        f.set_sharing(policy(SharingMode::StrictPriority)).unwrap();
+        assert_eq!(
+            f.estimate_new_alloc(&[e], 100.0, 0.0, None, FlowClass::Rec, None),
+            f64::INFINITY
+        );
+        // weighted, all weights 1: rec's quarter of the NIC in pass 1, plus
+        // a third of the unclaimed offload quarter in pass 2 (3 flows).
+        f.set_sharing(policy(SharingMode::Weighted)).unwrap();
+        let t = f.estimate_new_alloc(&[e], 100.0, 0.0, None, FlowClass::Rec, None);
+        assert!(approx(t, 100.0 / (2.5 + 2.5 / 3.0)), "{t}");
+        // edf: an earlier-deadline hand-off-class flow preempts the
+        // in-flight hand-off.
+        f.set_sharing(policy(SharingMode::EdfWithinClass)).unwrap();
+        assert!(approx(
+            f.estimate_new_alloc(&[e], 100.0, 0.0, None, FlowClass::Handoff, Some(1.0)),
+            10.0
+        ));
+        // The estimate changed nothing.
+        assert!(approx(f.rate_of("h").unwrap(), 10.0));
+    }
+
+    #[test]
+    fn sharing_policy_validation_and_names() {
+        let mut f = Flows::new();
+        let mut p = policy(SharingMode::Weighted);
+        p.weights = [0.0; 4];
+        assert!(f.set_sharing(p.clone()).is_err());
+        p.weights = [1.0, -1.0, 1.0, 1.0];
+        assert!(f.set_sharing(p).is_err());
+        for m in MODES {
+            assert_eq!(SharingMode::parse(m.name()), Some(m));
+        }
+        for c in FlowClass::ALL {
+            assert_eq!(FlowClass::parse(c.name()), Some(c));
+        }
+        assert_eq!(FlowClass::of(Owner::External, "rec:x"), FlowClass::Rec);
+        assert_eq!(FlowClass::of(Owner::External, "wl:x"), FlowClass::Wl);
+        assert_eq!(FlowClass::of(Owner::Write, "x"), FlowClass::Offload);
     }
 }
