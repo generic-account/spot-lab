@@ -560,6 +560,7 @@ Written as `.jsonl.zst`; controlled by `[runs].artifacts` and always on for vali
   - `max_gap_s` and `stall_count` are null when patch 11 is absent.
 - **`sessions`:** id, start_s, turns_total, turns_released, turns_completed, status (`completed`/`abandoned`/`censored`), makespan_s, rec_makespan_s, counted, slo_ok_by_L.
 - **`flows`:** id, class (`handoff`/`wl`/`rec`), src, dst, bytes, start_s, end_s, cancelled, deadline_met (T2).
+  - `handoff` lines (P/D, IL patch 15) add request, src_worker, dst_instance, via_nics and outcome (`delivered`/`cancelled`/`source_killed`/`destination_killed`; null while in flight at the run end, then end_s is null); `instance` is the source instance, `worker` the destination IL worker. `cancelled` = the flow was cut (outcome ≠ delivered).
 
 ### 6.5 Always-written JSONL artifacts
 

@@ -445,6 +445,8 @@ LIFECYCLE_FLOATS = {"pending_s", "boot_s", "init_s", "promotion_latency_s"}
 NETWORK_FLOATS = {"deser_gbps", "transport_efficiency"}
 PER_CLIENT_WORDS = ("catalog", "per_instance")  # "per_instance" is resolved per candidate (run_config)
 AGGREGATE_WORDS = ("inf",)
+# P/D KV hand-off route (run.v2 [network].handoff_protocol); an axis like any other [network] key.
+HANDOFF_PROTOCOLS = ("auto", "ip", "rdma", "off")
 
 
 def _rate(v, words, what: str):
@@ -460,7 +462,8 @@ def _rate(v, words, what: str):
 def network_section(n: dict) -> dict:
     """experiment [network] (one cell) → run.v2 [network]: `weight_source = { per_client_gbps,
     aggregate_gbps }`. The deprecated `weight_source_gbps = x` means per-client x with an
-    unbounded aggregate; defaults: per_client "catalog", aggregate "inf"."""
+    unbounded aggregate; defaults: per_client "catalog", aggregate "inf". `handoff_protocol`
+    (P/D hand-offs over the instance NICs) defaults to "auto" and may be a sweep axis."""
     n = dict(n)
     old = n.pop("weight_source_gbps", None)
     pc = n.pop("weight_source_per_client_gbps", None)
@@ -478,6 +481,9 @@ def network_section(n: dict) -> dict:
                           "aggregate_gbps": _rate("inf" if ag is None else ag, AGGREGATE_WORDS, "weight_source_aggregate_gbps")}
     for k in NETWORK_FLOATS & set(n):
         n[k] = float(n[k])
+    hp = n.setdefault("handoff_protocol", "auto")
+    if hp not in HANDOFF_PROTOCOLS:
+        raise PlanError(f"[network].handoff_protocol = {hp!r}: one of {list(HANDOFF_PROTOCOLS)}")
     return n
 
 

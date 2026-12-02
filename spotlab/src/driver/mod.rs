@@ -48,6 +48,8 @@ pub mod record;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod handoff_tests;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
