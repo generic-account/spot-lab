@@ -10,7 +10,7 @@ use super::buffer::Status;
 use super::config::RunConfig;
 use super::instances::EndKind;
 use spotlab_core::Role;
-use super::{Driver, HandoffRec, WEIGHT_SOURCE};
+use super::{Driver, FlowRec, HandoffRec, WEIGHT_SOURCE};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
@@ -248,16 +248,33 @@ fn handoffs_contend_with_a_weight_load_on_the_same_nic() {
                 .flat_map(|i| i.il_workers.clone())
                 .collect();
             assert_eq!(decode.len(), 2);
+            let inst = d.instances().find(|i| i.role == Role::Decode).unwrap().phys.id;
             for (k, w) in decode.iter().enumerate() {
+                let fid = format!("wl:test:{k}");
+                let bytes = 200_000_000_000;
                 d.engine
                     .submit_flow(
-                        &format!("wl:test:{k}"),
+                        &fid,
                         IlEndpoint::External(WEIGHT_SOURCE.into()),
                         IlEndpoint::Gpu(*w as usize),
-                        200_000_000_000,
+                        bytes,
                         None,
                     )
                     .unwrap();
+                // Known to the driver (not any instance's load flow): its completion is a no-op.
+                d.flow_index.insert(fid.clone(), d.flows.len());
+                d.flows.push(FlowRec {
+                    id: fid,
+                    class: "wl",
+                    instance: inst,
+                    src: "external:test".into(),
+                    dst: "instance:test".into(),
+                    worker: *w,
+                    bytes,
+                    start: 0.0,
+                    end: None,
+                    cancelled: false,
+                });
             }
         }
         let d = d.run().unwrap().driver;
@@ -278,8 +295,9 @@ fn noticed_prefill_handoffs_race_the_kill() {
     let dir = tmp("race");
     let env = "process = { name = \"scripted\", events = [ { event_id = 1, t_s = 10.0, \
                pool = \"t.pd|z1|spot\", severity = { kind = \"fraction\", value = 1.0 } } ] }";
-    // ~6.5 GB/s NIC vs ~0.5 GB of KV per hand-off: hand-offs overlap the 2 s notice window.
-    let s = Setup { nic_gbps: 50.0, protocol: "ip", n: 60, input: 4000, dt: 0.2, prefill: (4, 0.5), env };
+    // A 5 Gbps NIC (0.625 GB/s) vs ~0.5 GB of KV per hand-off arriving at 5/s into one decode
+    // instance: hand-offs queue on its NIC and outlast the 2 s notice window.
+    let s = Setup { nic_gbps: 5.0, protocol: "ip", n: 60, input: 4000, dt: 0.2, prefill: (4, 0.5), env };
     let (d, info) = build(&dir, &s);
     assert_eq!(info["resolved"], "ip");
     let d = d.run().unwrap().driver;
