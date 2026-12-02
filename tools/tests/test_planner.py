@@ -358,7 +358,7 @@ def test_run_env_section_is_spotlab_core_form(tmp_path):
     env = tomllib.loads((tmp_path / "plan" / lh["toml"]).read_text())["environment"]
     assert env["shape"] == SHAPES["B"]["0.1"] and env["process"]["name"] == "regime_compound_k2"
     assert set(env) <= {"process", "h_per_instance_day", "shape", "victim", "availability", "discount",
-                        "regime_chain", "rho", "per_type_hazard_ratio", "unavailable", "notice", "h_by_pool"}
+                        "regime_chain", "rho", "per_type_hazard_ratio", "unavailable", "notice", "h_by_pool", "availability_window_start"}
 
 
 def test_robustness_refused_without_headline_at_first_failure_plan(tmp_path):

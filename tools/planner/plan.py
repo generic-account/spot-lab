@@ -418,7 +418,7 @@ class Cell:
         failure-agnostic, so it pairs with the baseline's failure-free runs (finding 4)."""
         e = self.ff_environment if self.ff_environment is not None else self.environment
         out = {"process": {"name": "none"}, "discount": float(e.get("discount", 0.6))}
-        for k in ("victim", "availability", "notice"):
+        for k in ("victim", "availability", "notice", "availability_window_start"):
             if k in e:
                 out[k] = copy.deepcopy(e[k])
         return out
@@ -629,6 +629,9 @@ def robustness_cells(spec: dict, cells: List[Cell], opts: Options) -> List[Cell]
                     e = c.environment
                     if comp in ("victim", "availability"):
                         e[comp] = v
+                        if comp == "availability" and v == "always":  # windowed-only keys
+                            for kk in ("unavailable", "launch", "availability_window_start"):
+                                e.pop(kk, None)
                     elif comp == "rho":
                         e["rho"] = _num(v)
                     elif comp == "notice_lead_s":

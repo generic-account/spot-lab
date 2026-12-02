@@ -34,8 +34,8 @@ use spotlab_core::{
 
 use spotlab_core::env::{
     ec_t0, AlwaysAvailable, CountVictim, EventConditioned, FitV2, FractionVictim,
-    RegimeCompound, RegimeCompoundSpec, Rho, TraceFile, TraceReplay, UnavailFallback, Windowed,
-    WindowedSpec,
+    RegimeCompound, RegimeCompoundSpec, Rho, TraceFile, TraceReplay, UnavailFallback, WindowStart,
+    Windowed, WindowedSpec,
 };
 
 use super::config::{resolve, RoleConfig, RunConfig};
@@ -1187,8 +1187,11 @@ pub fn build_environment(
     };
     let (availability, ainfo): (Box<dyn Availability>, Value) = match e.availability.as_str() {
         "always" => {
-            if e.unavailable.is_some() || e.launch.is_some() {
-                return Err("availability \"always\" takes no unavailable / launch keys".into());
+            if e.unavailable.is_some() || e.launch.is_some() || e.availability_window_start.is_some() {
+                return Err(
+                    "availability \"always\" takes no unavailable / launch / availability_window_start keys"
+                        .into(),
+                );
             }
             (Box::new(AlwaysAvailable), json!({ "name": "always" }))
         }
@@ -1210,15 +1213,25 @@ pub fn build_environment(
                 Some(l) => (l.spot, l.on_demand, l.respect_cap),
                 None => Default::default(),
             };
+            let window_start = e
+                .availability_window_start
+                .as_deref()
+                .map(str::parse::<WindowStart>)
+                .transpose()?
+                .unwrap_or_default();
             let spec = WindowedSpec {
                 nominal_lead_s,
+                window_start,
                 fallback,
                 spot,
                 on_demand,
                 respect_cap: e.launch.is_none() || respect_cap,
             };
             let w = Windowed::new(spec.clone(), seed).map_err(|err| err.to_string())?;
-            (Box::new(w), json!({ "name": "windowed", "spec": to_json(&spec)? }))
+            (
+                Box::new(w),
+                json!({ "name": "windowed", "window_start": to_json(&window_start)?, "spec": to_json(&spec)? }),
+            )
         }
         a => return Err(format!("availability model {a:?}: expected \"windowed\" or \"always\"")),
     };

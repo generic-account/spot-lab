@@ -372,6 +372,30 @@ process = { name = "event_conditioned", k = 1, j = 0, t0_s = 25.0, composition =
     }
 }
 
+/// Review finding 3: `availability_window_start` ("event" default | "kill") is a config axis
+/// recorded in the manifest; it is rejected with `availability = "always"`.
+#[test]
+fn availability_window_start_in_manifest() {
+    let dir = tmp("wstart");
+    for (extra, want) in [("", "event"), ("availability_window_start = \"kill\"", "kill"),
+                          ("availability_window_start = \"event\"", "event")] {
+        let out = dir.join(want).join(extra.len().to_string());
+        run(&config_env(&dir, "drain", &format!("{SCRIPTED_ENV}\n{extra}")), &out);
+        let m = json(&out.join("manifest.json"));
+        assert_eq!(m["components"]["availability"]["window_start"], want);
+        assert_eq!(m["components"]["availability"]["spec"]["window_start"], want);
+        // timing_model is a top-level manifest key, not a commit.
+        assert!(!m["timing_model"].is_null() && m["commits"].get("timing_model").is_none());
+    }
+    let bad = "availability = \"always\"\navailability_window_start = \"kill\"";
+    assert!(!try_run(&config_env(&dir, "drain", bad), &dir.join("bad")));
+    let bad = format!("{SCRIPTED_ENV}\navailability_window_start = \"notice\"");
+    assert!(!try_run(&config_env(&dir, "drain", &bad), &dir.join("bad2")));
+    if std::env::var_os("SPOTLAB_KEEP").is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 fn try_run(cfg: &Path, out: &Path) -> bool {
     Command::new(env!("CARGO_BIN_EXE_spotlab-run"))
         .arg(cfg)

@@ -207,7 +207,9 @@
 //! # Test only: inline env.pool_events.v2 events.
 //! process = { name = "scripted", events = [ { event_id = 5, t_s = 20.0, pool = "…", severity = { kind = "fraction", value = 1.0 } } ] }
 //!
-//! # availability = "windowed" (Windowed): windows start at t_s + the nominal notice lead.
+//! # availability = "windowed" (Windowed): windows end at t_s + the nominal notice lead + d and
+//! # start at t_s (availability_window_start = "event", default) or t_s + lead ("kill").
+//! availability_window_start = "event"
 //! unavailable = { from_fit = true }   # duration for unavailable_s = null: the regime fit's
 //!                                     # params.unavailable, or { samples_s = [...] }; absent = none
 //! launch = { spot = { p_available = 1.0, delay_s = 0.0, retry_s = 60.0 },
@@ -868,6 +870,11 @@ pub struct EnvironmentConfig {
     /// Launch draws per market and the `cap_to` rule; absent = always launch, respect caps.
     #[serde(default)]
     pub launch: Option<LaunchConfig>,
+    /// Where unavailability windows open: `"event"` (default; at the pool event, so launches
+    /// during the notice are refused) or `"kill"` (at t_s + the nominal lead). Recorded in the
+    /// manifest's `components.availability.window_start`.
+    #[serde(default)]
+    pub availability_window_start: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -918,6 +925,7 @@ impl Default for EnvironmentConfig {
             per_type_hazard_ratio: None,
             unavailable: None,
             launch: None,
+            availability_window_start: None,
         }
     }
 }
