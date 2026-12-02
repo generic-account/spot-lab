@@ -291,6 +291,20 @@ impl ComputeEngine {
     /// are added on top. Under a linear step-cost model the time is the
     /// fit's instead.
     pub fn step_cost(&self, batch_requests: &[&Request], tokens_per_request: &[u32]) -> StepCost {
+        self.step_cost_ranked(batch_requests, tokens_per_request, None)
+    }
+
+    /// SPOTLAB: patch 2b. [`Self::step_cost`] of a DP-attention replica's
+    /// lockstep pass, `batch_requests[i]` scheduled on attention rank
+    /// `ranks.0[i]` of `ranks.1`. The roofline (and a linear fit) still
+    /// price the union batch; an external pricer gets one [`RankBatch`] per
+    /// rank, idle ranks included. `None` (or one rank): one union rank.
+    pub fn step_cost_ranked(
+        &self,
+        batch_requests: &[&Request],
+        tokens_per_request: &[u32],
+        ranks: Option<(&[usize], usize)>,
+    ) -> StepCost {
         if batch_requests.is_empty() {
             return StepCost {
                 time: 0.0,
@@ -332,14 +346,19 @@ impl ComputeEngine {
             cost.time = linear.batch_seconds(batch_requests, tokens_per_request);
         }
         // SPOTLAB (patch 2): an external pricer overrides the step time. A
-        // TP-attention replica is one rank; DP-attention replicas are
-        // rejected with a pricer (`ClusterSpec::validate`, patch 2b).
+        // TP-attention replica is one rank; a DP-attention replica's ranks
+        // each carry their own requests (patch 2b), in one call.
         if let Some(pricer) = &self.pricer {
-            let rank = RankBatch::from_batch(batch_requests, tokens_per_request);
-            if !rank.is_empty() {
+            let ranks = match ranks {
+                Some((rank_of, n)) if n > 1 => {
+                    RankBatch::per_rank(batch_requests, tokens_per_request, rank_of, n)
+                }
+                _ => vec![RankBatch::from_batch(batch_requests, tokens_per_request)],
+            };
+            if ranks.iter().any(|r| !r.is_empty()) {
                 cost.time = pricer
-                    .step_time_s(std::slice::from_ref(&rank))
-                    .unwrap_or_else(|e| panic!("step pricer failed on {rank:?}: {e}"));
+                    .step_time_s(&ranks)
+                    .unwrap_or_else(|e| panic!("step pricer failed on {ranks:?}: {e}"));
             }
         }
         cost
