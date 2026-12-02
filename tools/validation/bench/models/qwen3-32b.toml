@@ -1,0 +1,23 @@
+# Qwen/Qwen3-32B (BF16), for independent benchmark validation only
+# (tools/validation/bench). HF config: 64 layers, hidden 5120, 64 q / 8 kv heads,
+# head_dim 128, max_position_embeddings 40960, 32.8B params.
+# KV = 2 * 64 * 8 * 128 * 2 B = 262,144 B/token (whole model).
+# Timing comes from AisimPricer; this file only sets KV geometry and memory.
+
+name = "Qwen3-32B"
+hidden_dim = 5120
+max_seq_len = 40960
+attention_precision = "bf16"
+
+[[weights]]
+precision = "bf16"
+active_params = 32762123264
+resident_params = 32762123264
+
+[[layers]]
+kind = "attention"
+count = 64
+heads = 64
+head_dim = 128
+kv_heads = 8
+kv_precision = "bf16"
