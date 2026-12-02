@@ -118,7 +118,10 @@ pub enum MigrationEventKind {
     /// plus the delta (`two_phase`, whose delta alone is `delta_bytes`).
     Frozen { t: f64, bytes: u64, delta_bytes: u64 },
     Completed { t: f64 },
-    Aborted { t: f64, reason: MigrationAbortReason },
+    /// `moved`: bytes its flows moved before the abort (a phase-1 copy
+    /// that drained, plus the cancelled flow's progress), billed as
+    /// transfer like a cancelled weight load.
+    Aborted { t: f64, reason: MigrationAbortReason, moved: u64 },
 }
 
 /// SPOTLAB: patch 8. One report in [`super::StepOutcome::migrations`].
@@ -181,8 +184,8 @@ enum Stage {
     /// `two_phase`: phase 1 drained; freezes at the next boundary.
     Phase1Done { n0: u32, bytes: u64 },
     /// Off its source's running set (still holding its source KV); the
-    /// final flow is in flight.
-    Frozen { flow: String, req: Box<Request> },
+    /// final flow of `bytes` is in flight, after `prior` bytes of phase 1.
+    Frozen { flow: String, req: Box<Request>, bytes: u64, prior: u64 },
 }
 
 #[derive(Debug)]
@@ -520,16 +523,21 @@ impl Engine {
                 self.mig.queues.remove(&key);
             }
         }
-        let (flow, req) = match m.stage {
-            Stage::Queued | Stage::Phase1Done { .. } => (None, None),
-            Stage::Phase1 { flow, .. } => (Some(flow), None),
-            Stage::Frozen { flow, req } => (Some(flow), Some(*req)),
+        // (flow in flight, its bytes, bytes moved by earlier flows)
+        let (flow, req, done) = match m.stage {
+            Stage::Queued => (None, None, 0),
+            Stage::Phase1Done { bytes, .. } => (None, None, bytes),
+            Stage::Phase1 { flow, bytes, .. } => (Some((flow, bytes)), None, 0),
+            Stage::Frozen { flow, req, bytes, prior } => (Some((flow, bytes)), Some(*req), prior),
         };
-        if let Some(flow) = flow {
+        let mut moved = done;
+        if let Some((flow, bytes)) = flow {
             self.mig.flows.remove(&flow);
             let mut g = self.topology.memory.lock().unwrap();
             g.advance(now);
-            g.cancel_migration(&flow);
+            // Review (low): the bytes it moved before the cancel are billed.
+            let left = g.cancel_migration_remaining(&flow).unwrap_or(0.0);
+            moved += bytes.saturating_sub(left.round() as u64);
             self.mig.flows_changed = true;
         }
         if !dst_gone && self.topology.pools[m.pool].is_live(m.dst_slot) {
@@ -550,7 +558,7 @@ impl Engine {
             req_id: m.req_id,
             src: m.src,
             dst: m.dst,
-            kind: MigrationEventKind::Aborted { t: now, reason },
+            kind: MigrationEventKind::Aborted { t: now, reason, moved },
         });
         self.advance_migration_queue(key);
         req
@@ -649,17 +657,24 @@ impl Engine {
             p.router.on_prefill_complete(&req_id, src, now);
         }
         let mgr = p.worker(src_slot).scheduler.kv_cache_manager();
-        let (bytes, total) = match self.mig.by_id[&id].stage {
+        let (bytes, total, prior) = match self.mig.by_id[&id].stage {
             Stage::Phase1Done { n0, bytes: b1 } => {
-                let content = (mgr.content_blocks_for_tokens(n) as u64)
-                    .saturating_sub(mgr.content_blocks_for_tokens(n0) as u64)
-                    * mgr.bytes_per_block();
+                // The blocks written since phase 1, including a resend of the
+                // block that was partial at `n0` (it has grown since; review).
+                let bpb = mgr.bytes_per_block();
+                let bs = mgr.block_size().max(1);
+                let full_at_n0 = mgr.content_blocks_for_tokens(n0 - n0 % bs) as u64;
+                let content = if n > n0 {
+                    (mgr.content_blocks_for_tokens(n) as u64).saturating_sub(full_at_n0) * bpb
+                } else {
+                    0
+                };
                 let delta = content + mgr.window_bytes_at(n) + mgr.per_seq_state_bytes();
-                (delta, b1 + delta)
+                (delta, b1 + delta, b1)
             }
             _ => {
                 let b = mgr.sequence_transfer_bytes(n);
-                (b, b)
+                (b, b, 0)
             }
         };
         let m = &self.mig.by_id[&id];
@@ -677,6 +692,8 @@ impl Engine {
         self.mig.by_id.get_mut(&id).unwrap().stage = Stage::Frozen {
             flow,
             req: Box::new(req),
+            bytes,
+            prior,
         };
         self.mig.events.push(MigrationEvent {
             mig_id: id,

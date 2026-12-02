@@ -620,7 +620,7 @@ Literal skeleton (exact key names):
 - **`daily.day`** = floor((t − t_warm) / 86400). The last partial day is flagged `partial`.
 - **Histograms** use log2-spaced buckets, 8 sub-buckets per octave, from 1e-4 s to 1e4 s, plus underflow and overflow counts. They are mergeable across runs.
 - **`event`** is null except in event-conditioned runs.
-- **`migrations`** (IL patch 8, docs/design/migration.md §6): `{ attempted, succeeded, aborted, aborted_by_reason: { <reason>: n }, bytes_migrated, bytes_aborted, evictions, dst_preemptions_while_shells_held, recovery_paths: { <recovery_path>: n counted requests } }`. All zero for policies that do not migrate. `transfer_cost` includes `bytes_migrated` (same-zone).
+- **`migrations`** (IL patch 8, docs/design/migration.md §6): `{ attempted, succeeded, aborted, aborted_by_reason: { <reason>: n }, bytes_migrated, bytes_aborted, bytes_moved_aborted, evictions, dst_preemptions_while_shells_held, recovery_paths: { <recovery_path>: n counted requests } }`. All zero for policies that do not migrate. `transfer_cost` includes `bytes_migrated` and `bytes_moved_aborted` (the bytes aborted migrations' flows moved; same-zone).
 - **`flows_by_class`** (optional, patch 7): per flow class (`handoff`, `rec`, `wl`, `offload`) over the whole run, all flows including IL hand-offs and offload transfers: `nic_seconds` (bytes over node-NIC edges ÷ edge capacity), `starved_s` (time some backlogged flow of the class got no bandwidth), `mean_slowdown` (null without completions), `completed`, `with_deadline`, `deadline_met`.
 
 ### 6.4 Optional JSONL artifacts

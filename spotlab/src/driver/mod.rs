@@ -315,6 +315,9 @@ pub struct MigStats {
     pub evictions: u64,
     /// `(delivery time, bytes)` of each delivered migration (billed as transfer).
     pub delivered: Vec<(Time, u64)>,
+    /// `(abort time, bytes moved)` of each aborted migration that moved bytes (billed as
+    /// transfer, like a cancelled weight load).
+    pub aborted_moved: Vec<(Time, u64)>,
 }
 
 fn abort_reason(r: MigrationAbortReason) -> AbortReason {
@@ -925,7 +928,10 @@ impl Driver {
                 self.tr(|| format!("migrated:{}", ev.req_id));
                 MigrationKind::Completed { t }
             }
-            MigrationEventKind::Aborted { t, reason } => {
+            MigrationEventKind::Aborted { t, reason, moved } => {
+                if moved > 0 {
+                    self.mig_stats.aborted_moved.push((t, moved));
+                }
                 let rec = self.migs.remove(&id).expect("present");
                 let reason = abort_reason(reason);
                 *self.mig_stats.aborted.entry(reason.as_str()).or_default() += 1;

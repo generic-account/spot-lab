@@ -548,6 +548,42 @@ fn destination_killed_while_frozen_readmits_on_the_source() {
     assert_eq!(prefills, 0);
 }
 
+/// Review (low): an abort after the freeze reports the bytes its flow moved
+/// (billed as transfer): elapsed × rate, less than the migration's bytes.
+#[test]
+fn an_abort_while_frozen_reports_the_bytes_moved() {
+    let rate = 1e8;
+    let mut e = pd(rate);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    decode_until(&mut e, "a", 10);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    e.begin_migration("a", dst, 1).unwrap();
+    let mut outs: Vec<StepOutcome> = Vec::new();
+    while migs(&outs).is_empty() {
+        outs.push(e.step().unwrap());
+    }
+    let MigrationEventKind::Frozen { t: tf, bytes, .. } = migs(&outs)[0].kind else {
+        panic!("{:?}", migs(&outs))
+    };
+    // Run a while into the copy (it takes bytes / rate), then kill the destination.
+    let t_kill = tf + 0.5 * bytes as f64 / rate;
+    while e.next_event_time().is_some_and(|t| t <= t_kill) {
+        e.step().unwrap();
+    }
+    e.advance_to(t_kill);
+    let d = e.decode_pool().unwrap();
+    e.kill_worker(d, dst).unwrap();
+    let outs = run(&mut e);
+    let MigrationEventKind::Aborted { reason, moved, .. } = migs(&outs)[0].kind else {
+        panic!("{:?}", migs(&outs))
+    };
+    assert_eq!(reason, MigrationAbortReason::DestKilled);
+    let expect = (t_kill - tf - MigrationConfig::default().setup_s) * rate;
+    assert!(moved > 0 && moved < bytes, "{moved} of {bytes}");
+    assert!((moved as f64 - expect).abs() <= 1e-6 * bytes as f64 + 1.0, "{moved} vs {expect}");
+}
+
 /// Delivery and a destination kill at the same t: the engine's events come
 /// first, so the request lands, then fails on the destination normally.
 #[test]
@@ -787,6 +823,41 @@ fn two_phase_moves_the_delta_after_phase_one() {
     let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
     assert_eq!((done[0].worker, done[0].num_output_tokens), (Some(dst.0), 600));
     assert_eq!(committed(&outs, "a"), 600);
+}
+
+/// Review (low): the `two_phase` delta resends the block that was partial
+/// at `n0` (phase 1 copied it before it filled): content blocks of `n` less
+/// the blocks full at `n0`.
+#[test]
+fn two_phase_delta_resends_the_partial_block_at_n0() {
+    let mut e = pd(5e8);
+    e.set_migration_config(MigrationConfig {
+        mode: MigrationMode::TwoPhase,
+        ..MigrationConfig::default()
+    });
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 600));
+    decode_until(&mut e, "a", 10);
+    let n0 = held(&e, "a").unwrap().context_tokens;
+    assert_ne!(n0 % 16, 0, "n0 = {n0} ends mid-block");
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    e.begin_migration("a", dst, 1).unwrap();
+    let mut outs = Vec::new();
+    // The context at the freeze: the last seen on the source before it.
+    let mut n = n0;
+    while e.migrations_frozen() == 0 {
+        if let Some(h) = held(&e, "a") {
+            n = h.context_tokens;
+        }
+        outs.push(e.step().unwrap());
+    }
+    let MigrationEventKind::Frozen { delta_bytes, .. } = migs(&outs)[0].kind else {
+        panic!("{:?}", migs(&outs))
+    };
+    assert!(n > n0);
+    let bpb = model().kv_storage_bytes(16);
+    let blocks = u64::from(n.div_ceil(16)) - u64::from(n0 / 16);
+    assert_eq!(delta_bytes, blocks * bpb, "n0 {n0}, n {n}");
 }
 
 /// Finishing during phase 1 cancels its flow and aborts `Finished`.

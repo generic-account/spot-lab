@@ -2219,3 +2219,54 @@ fn token_interval_divides_the_pass_by_expected_commits_under_spec() {
     let itl = crate::policy::migrate::token_interval_s(&ctx, w);
     assert!((itl - step / 2.2).abs() < 1e-15 && itl < plain, "{itl} vs {plain}");
 }
+
+/// Migrates the first decode request of the noticed instance, ignoring the deadline.
+struct OneMigration;
+
+impl RecoveryPolicy for OneMigration {
+    fn name(&self) -> &'static str {
+        "one_migration"
+    }
+    fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _deadline: Time) {
+        let src = ctx.workers(inst)[0];
+        let dst = ctx
+            .instances()
+            .into_iter()
+            .find(|v| v.id != inst)
+            .map(|v| ctx.workers(v.id)[0])
+            .unwrap();
+        let r = ctx
+            .worker_requests(src)
+            .into_iter()
+            .find(|r| r.phase == spotlab_core::Phase::Decode)
+            .unwrap();
+        ctx.migrate(&r.id, dst);
+    }
+    fn on_kill(&mut self, _: &mut dyn Ctx, _: InstanceId, _: &[RequestId], _: bool) {}
+    fn on_ready(&mut self, _: &mut dyn Ctx, _: InstanceId) {}
+}
+
+/// Review (low): a migration cut by the kill bills the bytes its flow moved, like a cancelled
+/// weight load (summary `migrations.bytes_moved_aborted`, in `bill.transfer`).
+#[test]
+fn an_aborted_migration_bills_the_bytes_it_moved() {
+    use spotlab_core::provider::BYTES_PER_GB;
+    let (rate, lead) = (1e8, 0.5);
+    let reqs: Vec<(f64, u32, u32)> = (0..2).map(|k| (0.01 * k as f64, 3000, 4000)).collect();
+    let mut d = driver(mig_fx(rate, reqs, lead), Box::new(OneMigration));
+    d.provider.transfer.same_zone_per_gb = 0.02;
+    let d = d.run().unwrap().driver;
+    let m = d.mig_stats();
+    assert_eq!(m.aborted.get("source_killed"), Some(&1), "{m:?}");
+    assert_eq!(m.aborted_moved.len(), 1, "{m:?}");
+    let (t, moved) = m.aborted_moved[0];
+    let setup = inference_lab::simulation::MigrationConfig::default().setup_s;
+    assert!(close(t, 5.0 + lead), "cut at the kill: {t}");
+    // Frozen at the notice's first pass boundary: (lead − ≤ one pass − setup) × rate.
+    assert!(moved > 0 && (moved as f64) <= (lead - setup) * rate + 1.0, "{moved}");
+    assert!((moved as f64) > (lead - setup - 0.05) * rate, "{moved}");
+    let s = d.artifacts(false).summary;
+    assert_eq!(s["migrations"]["bytes_moved_aborted"], moved);
+    let want = moved as f64 / BYTES_PER_GB * 0.02;
+    assert!(close(s["bill"]["transfer"].as_f64().unwrap(), want), "{}", s["bill"]);
+}

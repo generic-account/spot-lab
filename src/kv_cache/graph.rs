@@ -2396,6 +2396,16 @@ impl MemoryGraph {
         ))
     }
 
+    /// SPOTLAB: patch 8. Abandon decode migration flow `id`, returning the
+    /// bytes it had left to send (`None` when it is not in flight).
+    pub fn cancel_migration_remaining(&mut self, id: &str) -> Option<f64> {
+        if self.flows.owner_of(id) == Some(Owner::Migration) {
+            self.flows.cancel_remaining(id)
+        } else {
+            None
+        }
+    }
+
     /// SPOTLAB: patch 8. Abandon decode migration flow `id` (no-op when it
     /// is not in flight).
     pub fn cancel_migration(&mut self, id: &str) {
