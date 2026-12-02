@@ -122,3 +122,4 @@ history = { compress_ratio = 128 }
 kind = "linear"
 count = 1
 state_bytes = 22940928
+boundary_state = {}
