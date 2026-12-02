@@ -66,6 +66,8 @@ pub struct DriverCtx<'a> {
     subject: Option<InstanceId>,
     /// KV blocks `migrate` calls of this callback reserve, per destination worker.
     ledger: BTreeMap<u32, u64>,
+    /// Sequence slots `migrate` calls of this callback take, per destination worker.
+    seq_ledger: BTreeMap<u32, u32>,
 }
 
 impl<'a> DriverCtx<'a> {
@@ -85,6 +87,7 @@ impl<'a> DriverCtx<'a> {
             load,
             subject,
             ledger: BTreeMap::new(),
+            seq_ledger: BTreeMap::new(),
         }
     }
 
@@ -386,6 +389,11 @@ impl Ctx for DriverCtx<'_> {
         Some(free.saturating_sub(self.ledger.get(&w.0).copied().unwrap_or(0)))
     }
 
+    fn worker_free_seq_slots(&self, w: WorkerRef) -> Option<u32> {
+        let free = self.d.engine.worker_free_seq_slots(WorkerId(w.0))?;
+        Some(free.saturating_sub(self.seq_ledger.get(&w.0).copied().unwrap_or(0)))
+    }
+
     fn migration_blocks(&self, req: &RequestId) -> Option<u64> {
         self.d.engine.migration_blocks(&req.0)
     }
@@ -406,6 +414,7 @@ impl Ctx for DriverCtx<'_> {
         let id = self.d.alloc_mig_id();
         let need = self.d.engine.migration_blocks(&req.0).unwrap_or(0);
         *self.ledger.entry(dst.0).or_default() += need;
+        *self.seq_ledger.entry(dst.0).or_default() += 1;
         self.actions.push(Action::Migrate {
             id,
             req: req.clone(),

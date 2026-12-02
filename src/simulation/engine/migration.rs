@@ -372,6 +372,18 @@ impl Engine {
         let now = self.current_time;
         let shell = spec_shell_tokens(n_begin, self.spec[pool].as_ref());
         let d = &mut self.topology.pools[pool];
+        // The shell counts toward the destination's `max_num_seqs` (review M2).
+        let ds = &d.worker(dst_slot).scheduler;
+        if ds.seqs_held() >= ds.config().max_num_seqs as usize {
+            return Err(MigrationRefused {
+                reason: MigrationAbortReason::NoCapacity,
+                message: format!(
+                    "{dst} holds {} of max_num_seqs {} sequences",
+                    ds.seqs_held(),
+                    ds.config().max_num_seqs
+                ),
+            });
+        }
         if !d.worker_mut(dst_slot).scheduler.reserve_inbound(&req, shell) {
             return Err(MigrationRefused {
                 reason: MigrationAbortReason::NoCapacity,
@@ -959,6 +971,14 @@ impl Engine {
                 .kv_cache_manager()
                 .num_free_blocks() as u64,
         )
+    }
+
+    /// SPOTLAB: patch 8. Sequence slots worker `w` has free under its
+    /// `max_num_seqs` (running requests and inbound migration shells count).
+    pub fn worker_free_seq_slots(&self, w: WorkerId) -> Option<u32> {
+        let &(pool, slot) = self.topology.slot_of.get(&w)?;
+        let s = &self.topology.pools[pool].worker(slot).scheduler;
+        Some((s.config().max_num_seqs as usize).saturating_sub(s.seqs_held()) as u32)
     }
 
     /// SPOTLAB: patch 8. Blocks a migration of running `req_id` would

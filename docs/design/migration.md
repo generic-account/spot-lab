@@ -282,6 +282,7 @@ At notice, `migrate` every running decode request, per source, in value-density 
   - `workers(inst) -> Vec<WorkerRef>`;
   - `worker_requests(w) -> Vec<RunningView { id, context_tokens, committed_output, last_commit_t: Option<Time>, phase: Phase{Prefill, Decode, WaitingNoKv}, max_output_tokens }>`;
   - `worker_free_blocks(w)`, ledger-adjusted for `migrate` calls earlier in the same callback;
+  - `worker_free_seq_slots(w)`: free `max_num_seqs` slots (running + inbound shells count), ledger-adjusted likewise; `begin_migration` refuses `NoCapacity` at 0 and §4.5 `pick_destination` skips such workers;
   - `migration_bytes(req)` at current n;
   - `prefill_estimate_s(tokens, w)`;
   - `decode_step_estimate_s(w)`: the pricer at the worker's current batch;

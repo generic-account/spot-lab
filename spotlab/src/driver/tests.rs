@@ -2166,3 +2166,23 @@ fn ctx_migrate_ledger_and_refusal_at_the_same_t() {
     assert_eq!(d.mig_stats().attempted, 3);
     assert_eq!(d.mig_stats().succeeded, 2);
 }
+
+/// Review M2: a destination at `max_num_seqs` is not a migration target. With 4 sequences per
+/// worker and 4 requests on each instance, `migrate_all` finds no destination (its Ctx sees no
+/// free sequence slot), issues no migration, and every request still completes once.
+#[test]
+fn migrate_all_skips_a_destination_at_max_num_seqs() {
+    let reqs = || -> Vec<(f64, u32, u32)> { (0..8).map(|k| (0.01 * k as f64, 3000, 4000)).collect() };
+    let mut f = mig_fx(1e10, reqs(), 3.0);
+    f.max_num_seqs = 4;
+    let d = driver(f, migrate_all()).run().unwrap().driver;
+    assert_eq!(d.mig_stats().attempted, 0, "{:?}", d.mig_stats());
+    assert_no_dup_or_loss(&d);
+    // With room for one more sequence, exactly one request migrates.
+    let mut f = mig_fx(1e10, reqs(), 3.0);
+    f.max_num_seqs = 5;
+    let d = driver(f, migrate_all()).run().unwrap().driver;
+    assert_eq!(d.mig_stats().attempted, 1, "{:?}", d.mig_stats());
+    assert_eq!(d.mig_stats().succeeded, 1);
+    assert_no_dup_or_loss(&d);
+}

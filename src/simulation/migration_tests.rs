@@ -709,6 +709,34 @@ fn a_shell_counts_toward_max_num_seqs_and_admission_but_is_invisible() {
     assert!(!sched.can_admit_without_preemption(&big));
 }
 
+/// Review M2: a destination at `max_num_seqs` (running + shells) refuses a
+/// migration with `NoCapacity`, holding nothing; free seq slots report it.
+#[test]
+fn begin_refuses_a_destination_at_max_num_seqs() {
+    let mut e = pd_with(3, 1e9, scheduler(1, 512));
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    e.submit(Request::new("b".into(), 0, 0.0, 1000, 300));
+    decode_until(&mut e, "a", 5);
+    decode_until(&mut e, "b", 5);
+    let (wa, wb) = (e.request_worker("a").unwrap(), e.request_worker("b").unwrap());
+    assert_ne!(wa, wb);
+    assert_eq!(e.worker_free_seq_slots(wb), Some(0));
+    let free = free_blocks(&e, wb);
+    let err = e.begin_migration("a", wb, 1).unwrap_err();
+    assert_eq!(err.reason, MigrationAbortReason::NoCapacity, "{err}");
+    assert_eq!(inbound(&e, wb), 0);
+    assert_eq!(free_blocks(&e, wb), free, "nothing held");
+    // The idle third decoder has its slot; a shell takes it.
+    let idle = decoders(&e).into_iter().find(|&d| d != wa && d != wb).unwrap();
+    assert_eq!(e.worker_free_seq_slots(idle), Some(1));
+    e.begin_migration("a", idle, 2).unwrap();
+    assert_eq!(e.worker_free_seq_slots(idle), Some(0));
+    assert_eq!(
+        e.begin_migration("b", idle, 3).unwrap_err().reason,
+        MigrationAbortReason::NoCapacity
+    );
+}
+
 /// A waiting request on the destination stays queued while the shell holds
 /// the only `max_num_seqs` slot.
 #[test]

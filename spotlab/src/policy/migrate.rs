@@ -201,7 +201,8 @@ pub fn prune_to_deadline(
 
 /// §4.5: the live, non-noticed serving worker of `role` minimizing the estimated completion of a
 /// `bytes` copy from `src` (after the policy's own `queued` bytes towards it), among those whose
-/// ledger-adjusted free blocks cover `need_blocks`. Ties: fewest running, then worker id.
+/// ledger-adjusted free blocks cover `need_blocks` and that have a free sequence slot under
+/// `max_num_seqs`. Ties: fewest running, then worker id.
 pub fn pick_destination(
     ctx: &dyn Ctx,
     src: WorkerRef,
@@ -220,7 +221,10 @@ pub fn pick_destination(
             continue;
         }
         for d in ctx.workers(v.id) {
-            if d == src || ctx.worker_free_blocks(d).is_none_or(|f| f < need_blocks) {
+            if d == src
+                || ctx.worker_free_blocks(d).is_none_or(|f| f < need_blocks)
+                || ctx.worker_free_seq_slots(d).is_none_or(|s| s == 0)
+            {
                 continue;
             }
             let total = queued.get(&d).copied().unwrap_or(0) + bytes;

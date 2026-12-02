@@ -840,6 +840,7 @@ pub struct RunningView { pub id: RequestId, pub context_tokens: u32, pub committ
 fn workers(&self, inst: InstanceId) -> Vec<WorkerRef>;
 fn worker_requests(&self, w: WorkerRef) -> Vec<RunningView>;      // sorted by id
 fn worker_free_blocks(&self, w: WorkerRef) -> Option<u64>;         // less this callback's migrate reservations
+fn worker_free_seq_slots(&self, w: WorkerRef) -> Option<u32>;      // max_num_seqs - (running + shells), less this callback's migrates
 fn migration_blocks(&self, req: &RequestId) -> Option<u64>;        // blocks a migration reserves now
 fn migration_bytes(&self, req: &RequestId) -> Option<u64>;
 fn prefill_estimate_s(&self, tokens: u32, w: WorkerRef) -> Option<f64>;

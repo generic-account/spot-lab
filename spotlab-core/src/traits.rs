@@ -169,6 +169,10 @@ pub trait Ctx {
     /// Free KV blocks of `w`, less the blocks `migrate` calls earlier in this callback reserve
     /// there; `None` for an unknown worker.
     fn worker_free_blocks(&self, w: WorkerRef) -> Option<u64>;
+    /// Sequence slots `w` has free under its `max_num_seqs` (running requests and inbound
+    /// migration shells count), less one per `migrate` call earlier in this callback towards
+    /// it; `None` for an unknown worker.
+    fn worker_free_seq_slots(&self, w: WorkerRef) -> Option<u32>;
     /// Blocks a migration of `req` would reserve at its destination now.
     fn migration_blocks(&self, req: &RequestId) -> Option<u64>;
     /// Bytes a migration of `req` would move now (IL `sequence_transfer_bytes` at its current
@@ -261,6 +265,9 @@ mod tests {
             Vec::new()
         }
         fn worker_free_blocks(&self, _: WorkerRef) -> Option<u64> {
+            None
+        }
+        fn worker_free_seq_slots(&self, _: WorkerRef) -> Option<u32> {
             None
         }
         fn migration_blocks(&self, _: &RequestId) -> Option<u64> {
