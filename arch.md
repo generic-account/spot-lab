@@ -1186,7 +1186,11 @@ Sources: AWS docs as of 2026-11-30 (URLs in the data report).
   - Streaming loaders overlap download and deserialization, so load time is `bytes / min(net, deser)`.
   - A standby without resident weights costs weight load + init, not promotion latency.
   - End-to-end figures (SkyServe 183 s, ShuntServe ≈ 111 s for 70B, InstantInfer 50–300 s) are consistent with these sums.
-  - **Open:** the DeepSeek-V4-Flash checkpoint size. NVIDIA lists DSV4.1-Flash at 510 GB; our model TOML assumes about 284 GB.
+  - **Resolved: DeepSeek-V4-Flash checkpoint size.**
+    - `sgl-project/DeepSeek-V4-Flash-FP8` (the variant we price) is **294.06 GB** on disk (~291B parameters).
+    - The IL TOML's 284.3 GB omits BF16 embeddings, the head and the MTP layer (about 3% low). That is fine for fit; weight-load bytes should use 294 GB.
+    - The 510 GB figure is **DeepSeek-V4.1-Flash**, a different model (763B, 40 layers, multimodal), and is not applicable.
+    - Fit: H100 TP8 is about 37 GB/GPU of weights; H200 TP4 about 74 GB/GPU.
 - **Cross-pool correlation ρ:** 0 to its maximum at fixed h.
 - **Unavailability window:** fitted where trace evidence exists, otherwise swept.
 - **Robustness alternatives (F7):**
