@@ -89,10 +89,27 @@ def _rk_lookup(plan_dir: Path, refstats, analytic_rk: bool):
     return missing
 
 
+class MixedTimingModel(ValueError):
+    pass
+
+
+def check_timing_model(df: pd.DataFrame) -> None:
+    """One manifest timing model per experiment: a run that silently fell back to roofline
+    timing must not be compared with AISim-priced runs."""
+    if "timing_model" not in df.columns or not len(df):
+        return
+    for exp, g in df.groupby(df.get("experiment", pd.Series("", index=df.index)).fillna("")):
+        models = sorted(set(g["timing_model"].dropna().astype(str)))
+        if len(models) > 1:
+            raise MixedTimingModel(f"experiment {exp!r}: runs with timing models {models} "
+                                   f"({g['timing_model'].value_counts().to_dict()})")
+
+
 def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = None, refstats=None,
            analytic_rk: bool = False) -> dict:
     lp = runs / "ledger.parquet"
     df = L.build(runs)
+    check_timing_model(df)
     L.write(df, lp)
     df = E.with_spot_free(df)  # all-on-demand candidates: failure-free rows stand in (no failure runs)
     out = runs / "report"

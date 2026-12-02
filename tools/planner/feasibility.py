@@ -162,7 +162,7 @@ def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
             der["measured_frac"] = cov.measured_frac(ctx.workload.get("work") or {}, phases)
             if smin > 0 and not (worst >= smin):
                 reasons.append(f"silicon_coverage:{worst:.3f}<{smin}")
-            if tm.get("mixed_prefill", False) and cov.mixed_supported is False:
+            if bool(tm.get("mixed_prefill", True)) and cov.mixed_supported is False:  # = plan.mixed_prefill
                 reasons.append("mixed_ops_unsupported")
     # HBM fit: coverage (AISim) memory when available, else IL TOML math.
     hbm = t.hbm_gib_per_gpu * GIB

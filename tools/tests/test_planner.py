@@ -694,3 +694,51 @@ def test_spot_free_candidates_failure_free_only(tmp_path):
         free = cands[l["meta"]["candidate_key"]].aggregated_spot_fraction == 0.0
         assert not (free and l["mode"] in ("long_horizon", "event_conditioned"))
     assert any(cands[l["meta"]["candidate_key"]].aggregated_spot_fraction == 0.0 for l in lines if l["mode"] == "failure_free")
+
+
+# ----------------------------------------------------------------- review fixes
+def test_missing_aisim_spec_is_an_error(tmp_path):
+    """A missing compiled spec must not silently fall back to roofline timing."""
+    cov = _cov()
+    t = next(iter(cov.by_key.values()))
+    t.spec_sha = "00112233aabbccdd"
+    spec = P.load_spec(EXAMPLE)
+    td = tmp_path / "specs"
+    td.mkdir()
+    o = _opts(tmp_path / "p", timing_dir=td, systems=tmp_path)
+    cx = P.build_context(spec, o)
+    cx.coverage = cov
+    cand = next(c for c in P.enumerate_candidates(spec, cx)
+                if c.feasible and c.roles["aggregated"].instance_type == "p5.48xlarge" and c.roles["aggregated"].tp == 1)
+    with pytest.raises(P.PlanError, match="missing"):
+        P.engine_section(spec, cand, o)
+    (td / "00112233aabbccdd.bin").write_bytes(b"x")
+    assert P.engine_section(spec, cand, o)["spec"] == str((td / "00112233aabbccdd.bin").resolve())
+    with pytest.raises(P.PlanError, match="go together"):
+        P.engine_section(spec, cand, _opts(tmp_path / "p", timing_dir=td))
+    # Without AISim timing options the engine has no spec (roofline), as before.
+    assert "spec" not in P.engine_section(spec, cand, _opts(tmp_path / "p"))
+
+
+def test_mixed_prefill_default_is_shared():
+    # Omitted [timing].mixed_prefill: the scheduler mixes (default true) and feasibility rejects
+    # tuples without mixed-op coverage instead of failing at run time.
+    assert P.mixed_prefill({}) is True and P.scheduler_section({}, 16)["mix_prefill_with_decode"] is True
+    c = ctx(coverage=_cov(mixed=False), timing={"silicon_frac_min": 0.0})
+    del c.timing["mixed_prefill"]
+    assert "mixed_ops_unsupported" in reasons(check_role(rc(), c))
+    c.timing["mixed_prefill"] = False
+    assert "mixed_ops_unsupported" not in reasons(check_role(rc(), c))
+
+
+def test_workload_must_cover_t_end_plus_session_tail(tmp_path):
+    lh = P.load_spec(ROOT / "experiments/examples/lh_tiny.toml")
+    cx = P.build_context(lh, _opts(tmp_path))
+    cand = next(c for c in P.enumerate_candidates(lh, cx) if c.feasible)
+    cell = P.expand_cells(dict(lh, environment={}), _opts(tmp_path))[0]
+    lh["windows"]["t_sess_max_s"] = 7200
+    cfg = P.run_config(lh, cand, cell, "failure_free", 0, [], _opts(tmp_path), 600.0)
+    assert cfg["workload"]["composition"]["copies"] * 120.0 >= 600.0 + 7200.0  # tail = max(refund, t_sess_max)
+    lh["workload"]["composition"]["copies"] = 10  # 1200 s < 600 + 7200
+    with pytest.raises(P.PlanError, match="does not cover"):
+        P.run_config(lh, cand, cell, "failure_free", 0, [], _opts(tmp_path), 600.0)

@@ -139,6 +139,7 @@ def row_for_run(run_dir: Path, entry: Optional[dict] = None) -> dict:
             mode=m.get("mode"),
             rep=m.get("rep"),
             split=m.get("split"),
+            timing_model=(m.get("commits") or {}).get("timing_model") or m.get("timing_model"),
         )
         if row["status"] is None:
             row["status"] = m.get("status")

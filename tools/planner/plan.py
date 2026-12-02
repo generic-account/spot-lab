@@ -766,13 +766,19 @@ def ec_t0(rep_seed_: int, k: int, j: int, lo: float, hi: float) -> float:
 
 
 # ------------------------------------------------------------------------------ run configs
+def mixed_prefill(tm: dict) -> bool:
+    """[timing].mixed_prefill (default true, as in the run.v2 scheduler); feasibility uses the
+    same value to reject tuples without mixed-op coverage."""
+    return bool(tm.get("mixed_prefill", True))
+
+
 def scheduler_section(tm: dict, block_size: int) -> dict:
     return {
         "max_num_batched_tokens": int(tm.get("max_batched_tokens", 8192)),
         "max_num_seqs": int(tm.get("max_num_seqs", 256)),
         "policy": "fcfs",
         "enable_chunked_prefill": bool(tm.get("chunk_size", 1)),
-        "mix_prefill_with_decode": bool(tm.get("mixed_prefill", True)),
+        "mix_prefill_with_decode": mixed_prefill(tm),
         "block_size": int(block_size),
     }
 
@@ -788,10 +794,18 @@ def _role_engine(spec: dict, cand: Candidate, role: str, opts: Options) -> dict:
         "scheduler": scheduler_section(spec["timing"], int(spec["timing"].get("kv_block_size", 16))),
     }
     sha = d.get("spec_sha")
-    if opts.timing_dir and opts.systems and sha:
+    if opts.timing_dir or opts.systems:
+        # An [engine] without spec silently prices with IL's roofline: never let that happen
+        # when AISim timing was asked for.
+        if not (opts.timing_dir and opts.systems):
+            raise PlanError("--timing-dir and --systems go together (AISim spec + systems root)")
+        if not sha:
+            raise PlanError(f"{cand.key} {role}: no AISim spec sha (coverage tuple without compile.spec_sha256)")
         p = Path(opts.timing_dir) / f"{sha}.bin"
-        if p.exists():
-            e["spec"] = str(p.resolve())
+        if not p.exists():
+            raise PlanError(f"{cand.key} {role}: AISim spec {p} missing (compile it with "
+                            "tools/aisim_probe/compile_spec.py); the run would fall back to roofline timing")
+        e["spec"] = str(p.resolve())
     return e
 
 
@@ -831,6 +845,11 @@ def workload_section(spec: dict, opts: Options, t_end_s: Optional[float] = None,
         if not dur or t_end_s is None:
             raise PlanError("[workload] copies = 'auto' needs the workload meta duration_s and a run t_end")
         comp["copies"] = splice_copies(float(dur), t_end_s, tail_s)
+    if comp.get("op") == "splice" and t_end_s is not None:
+        dur = C.workload_stats(w["file"]).get("duration_s")
+        if dur and int(comp["copies"]) * float(dur) < float(t_end_s) + tail_s - 1e-6:
+            raise PlanError(f"[workload] splice copies = {comp['copies']} x duration_s {dur:g} s does not cover "
+                            f"t_end + tail = {float(t_end_s) + tail_s:g} s; use copies = 'auto'")
     if comp.get("op") == "sessions":
         if comp.get("rate") == "calibrate":
             if opts.calibrated_rate is None:
@@ -859,7 +878,8 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
         "zone": opts.zone,
         "pool_universe": pool_universe,
         "engine": engine_section(spec, cand, opts),
-        "workload": workload_section(spec, opts, t_end, refund_horizon_s(Path(cfg_provider))),
+        "workload": workload_section(spec, opts, t_end, max(refund_horizon_s(Path(cfg_provider)),
+                                                            float(w.get("t_sess_max_s", 3600.0)))),
         "windows": {"t_warm_s": float(w.get("t_warm_s", 0.0)), "t_end_s": float(t_end),
                     "t_sess_max_s": float(w.get("t_sess_max_s", 3600.0))},
         "slo": [_floats(s) for s in spec.get("slo", [])],
