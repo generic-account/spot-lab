@@ -945,6 +945,7 @@ pending (unbilled) → running (billed from here) → boot + image pull (const) 
 | S2 | Multi-fidelity: failure-free screen, then failure runs **without** pruning candidates dominated only in the failure-free case. Report search gap and speedup vs. S0. | [T2] |
 | S3 | AISim Sweeper recommendation mapped into our space, as a sanity reference (objectives not commensurable) | [T2] |
 | S4 | Bayesian / successive halving if S0/S2 do not fit the budget | [T3] |
+| S5 | **Thin analysis layer (deferred to the analysis phase, 2026-12-02).** Items: (1) `load_ledger(runs)` returning a tidy DataFrame; (2) `frontier` / `pareto` / facet plotting helpers, which F1–F7 would reuse; (3) `spec_with(base.toml, overrides)`, a Hydra-style dict merge that writes a new TOML and its hash; (4) one example notebook. Specs stay TOML and planning and running stay on the CLI, the common pattern in AIConfigurator, Hydra and W&B sweeps. A typed Python spec builder is rejected because it would track every schema change. | [T2, deferred] |
 
 **Budget rule (pre-declared):**
 
