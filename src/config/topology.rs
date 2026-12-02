@@ -123,11 +123,8 @@ impl ClusterSpec {
         }
         self.memory.validate(self.hardware.memory.as_ref())?;
         self.step_cost.validate()?;
-        // SPOTLAB: IL prices a DP-attention replica's ranks as one union
-        // batch; per-rank batches for a pricer need patch 2b.
-        if self.pricer.is_some() && self.kv_ranks() > 1 {
-            return Err("a step pricer cannot price DP-attention replicas (patch 2b)".into());
-        }
+        // SPOTLAB: patch 2b. A step pricer prices a DP-attention replica's
+        // pass from per-rank batches, so no restriction here.
         Ok(())
     }
 

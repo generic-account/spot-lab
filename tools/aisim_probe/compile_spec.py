@@ -33,6 +33,7 @@ def compile_spec(
     *,
     backend_version: str | None = None,
     tp: int = 1,
+    attention_dp: int = 1,
     moe_tp: int | None = None,
     moe_ep: int | None = None,
     nextn: int = 0,
@@ -63,6 +64,7 @@ def compile_spec(
             backend,
             backend_version,
             tp_size=tp,
+            attention_dp_size=attention_dp,
             moe_tp_size=moe_tp,
             moe_ep_size=moe_ep,
             nextn=nextn,
@@ -80,6 +82,7 @@ def compile_spec(
         "system": system,
         "backend": backend,
         "tp": tp,
+        "attention_dp": attention_dp,
         "moe_tp": moe_tp,
         "moe_ep": moe_ep,
         "nextn": nextn,
@@ -99,6 +102,7 @@ def main() -> int:
     parser.add_argument("--backend", required=True)
     parser.add_argument("--backend-version")
     parser.add_argument("--tp", type=int, default=1)
+    parser.add_argument("--attention-dp", type=int, default=1, help="attention data-parallel ranks (IL dp_attention: tp=1 here, IL tp = this)")
     parser.add_argument("--moe-tp", type=int)
     parser.add_argument("--moe-ep", type=int)
     parser.add_argument("--nextn", type=int, default=0)
@@ -118,6 +122,7 @@ def main() -> int:
         args.backend,
         backend_version=args.backend_version,
         tp=args.tp,
+        attention_dp=args.attention_dp,
         moe_tp=args.moe_tp,
         moe_ep=args.moe_ep,
         nextn=args.nextn,

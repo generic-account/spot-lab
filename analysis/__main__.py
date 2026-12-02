@@ -1,8 +1,16 @@
-"""CLI: python -m analysis {ledger,report} <runs/<experiment>> ...
+"""CLI: python -m analysis {ledger,report,figures} ...
 
-`report` writes <runs>/report/{failure_free,long_horizon,regret,pareto,cvar,robustness}.csv and
-report.json (whatever the ledger supports: failure-free tables always; regret, Pareto, CVaR and
-robustness once failure-run modes exist).
+* ``ledger <runs>``: build ledger.parquet.
+* ``report <runs>`` (legacy CSV mode, ``--slo``/``--q-min`` required, no ``--out``): writes
+  <runs>/report/{failure_free,long_horizon,regret,pareto,cvar,robustness,first_order,
+  regret_first_order}.csv and report.json (whatever the ledger supports).
+* Every report / figure path refuses an experiment that mixes timing models
+  (``analysis.ledger.check_timing_model``).
+* ``report <ledger.parquet | runs dir>... --out <dir>``: Markdown report ``<dir>/report.md``
+  with tables (``<dir>/tables/*.csv``), key numbers, estimator / extrapolation labels and the
+  figures (``<dir>/figures``) linked in.
+* ``figures <ledger.parquet | runs dir>... --out <dir>``: F1–F7 as PDF + PNG, each with a
+  provenance sidecar JSON.
 """
 from __future__ import annotations
 
@@ -29,7 +37,8 @@ def ff_table(df: pd.DataFrame, slo: str, split: str = "selection") -> pd.DataFra
                "Q": E.Q_of(g, slo), "cost_per_rep": g["cost"].mean()}
         for m, q in (("ttft", 0.5), ("ttft", 0.99), ("e2e", 0.99)):
             rec[f"{m}_p{int(q * 100)}"] = H.quantile(H.merge(json.loads(s) for s in g[f"hist_{m}"]), q)
-        for k in [c for c in g.columns if c.startswith("aggregated_") or c.startswith("prefill_") or c.startswith("decode_")]:
+        for k in [c for c in g.columns if c in ("policy", "replace_at", "pd_ratio") or c.startswith("aggregated_")
+                  or c.startswith("prefill_") or c.startswith("decode_")]:
             rec[k] = g[k].iloc[0]
         out.append(rec)
     return pd.DataFrame(out)
@@ -87,11 +96,21 @@ def _rk_lookup(plan_dir: Path, refstats, analytic_rk: bool):
     return missing
 
 
+# One timing-model check, shared with the figure / Markdown-report paths (analysis.ledger).
+MixedTimingModel = L.MixedTimingModelError
+check_timing_model = L.check_timing_model
+
+
 def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = None, refstats=None,
            analytic_rk: bool = False) -> dict:
     lp = runs / "ledger.parquet"
     df = L.build(runs)
+    check_timing_model(df)
     L.write(df, lp)
+    if len(df) and "meta_cell" not in df.columns:
+        raise SystemExit(f"{runs}: no planner metadata (index.jsonl meta); the legacy CSV report needs a planner "
+                         "runs dir. Use the Markdown report instead: python -m analysis report <runs> --out <dir>")
+    df = E.with_spot_free(df)  # all-on-demand candidates: failure-free rows stand in (no failure runs)
     out = runs / "report"
     out.mkdir(exist_ok=True)
     res = {"ledger_rows": len(df), "status": df["status"].value_counts().to_dict() if len(df) else {}}
@@ -101,7 +120,10 @@ def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = 
     res["failure_free"] = ff.to_dict("records")
     for cell, g in E.ok_rows(df, "failure_free", "selection").groupby("meta_cell"):
         pr = E._per_rep(g, slo, cc)
-        res.setdefault("c_A", {})[cell] = E.argmin_J(pr, slo, q_min)
+        ex = E.incomplete_candidates(df, "failure_free", [cell])
+        res.setdefault("c_A", {})[cell] = E.argmin_J(pr, slo, q_min, exclude=ex)
+        if ex:
+            res.setdefault("incomplete_reps", {})[cell] = ex
     if (df.get("mode") == "long_horizon").any():
         lh = E.long_horizon_table(df, slo, resamples=resamples)
         lh.to_csv(out / "long_horizon.csv", index=False)
@@ -130,8 +152,30 @@ def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = 
         fo = E.first_order_table(df, cells, rk_of, slo, resamples=resamples)
         fo.to_csv(out / "first_order.csv", index=False)
         res["first_order"] = fo.to_dict("records")
+        reg_fo = []
+        for cell in cells:
+            if cell.get("alt"):
+                continue
+            try:
+                reg_fo.append(E.first_order_regret(df, cell, rk_of, slo, q_min, resamples=resamples).as_dict())
+            except E.RefStatsError:
+                continue
+        pd.DataFrame(reg_fo).to_csv(out / "regret_first_order.csv", index=False)
+        res["regret_first_order"] = reg_fo
     (out / "report.json").write_text(json.dumps(res, indent=1, default=lambda x: None if isinstance(x, float) and math.isnan(x) else str(x)) + "\n")
     return res
+
+
+def _ctx(a):
+    from .figures.context import build_context
+
+    return build_context(a.inputs, slo=a.slo, q_min=a.q_min, filters=a.filter, resamples=a.resamples, plan_dir=a.plan,
+                         data_root=a.data_root, pareto_hazards=a.pareto_hazards, refstats=a.refstats,
+                         analytic_rk=a.analytic_rk, ledger_out=a.out / "ledger.parquet", ttft_overheads=a.ttft_overhead_s)
+
+
+def _hazards(s: str):
+    return [float(x) for x in s.split(",")]
 
 
 def main(argv=None) -> int:
@@ -140,19 +184,48 @@ def main(argv=None) -> int:
     p = sub.add_parser("ledger")
     p.add_argument("runs", type=Path)
     p.add_argument("--out", type=Path)
-    p = sub.add_parser("report")
-    p.add_argument("runs", type=Path)
-    p.add_argument("--slo", required=True)
-    p.add_argument("--q-min", type=float, required=True)
-    p.add_argument("--resamples", type=int, default=2000)
-    p.add_argument("--plan", type=Path, help="plan dir (plan.json cells) for first-order estimates")
-    p.add_argument("--refstats", type=Path, help="reference stats JSON {cell: {candidate: <refstats.v1 path> | {r_k}}} "
-                                                  "(default: the plan's own, plan.json 'refstats')")
-    p.add_argument("--analytic-rk", action="store_true", help="labeled approximation of r_k (no Rust refstats)")
+    rp = sub.add_parser("report", help="legacy CSV report (no --out) or Markdown report (--out)")
+    fp = sub.add_parser("figures", help="F1–F7 as PDF + PNG + provenance JSON")
+    for p in (rp, fp):
+        p.add_argument("inputs", nargs="+", type=Path, help="ledger .parquet files and/or runs directories")
+        p.add_argument("--slo", help="requirement vector L (default for --out: 'interactive' if present, else the first)")
+        p.add_argument("--q-min", type=float, help="Q floor (pre-registered; default 0.99 for --out)")
+        p.add_argument("--resamples", type=int, default=2000)
+        p.add_argument("--plan", type=Path, help="plan dir (plan.json cells) for first-order estimates (default: auto)")
+        p.add_argument("--refstats", type=Path, help="reference stats JSON {cell: {candidate: <refstats.v1 path> | {r_k}}} "
+                                                      "(default: the plan's own, plan.json 'refstats')")
+        p.add_argument("--analytic-rk", action="store_true", help="labeled approximation of r_k (no Rust refstats)")
+        p.add_argument("--filter", action="append", default=[], metavar="COL=VAL",
+                       help="row filter (col=value, col!=value, col~substring); repeatable; recorded in provenance")
+        p.add_argument("--data-root", type=Path, help="data/ holding validation/ and env/ (default: auto-detected)")
+        p.add_argument("--pareto-hazards", type=_hazards, help="hazards for the F2 Pareto panels, e.g. 1,10")
+        p.add_argument("--ttft-overhead-s", type=_hazards, default=[0.0, 0.3],
+                       help="additive TTFT overheads (s) for the SLO-satisfaction sensitivity, e.g. 0,0.3 (default); 0 disables")
+    rp.add_argument("--out", type=Path, help="Markdown report directory (enables the Markdown report)")
+    rp.add_argument("--no-figures", action="store_true")
+    fp.add_argument("--out", type=Path, required=True)
+    fp.add_argument("--only", help="comma-separated subset, e.g. F1,F4")
     a = ap.parse_args(argv)
     if a.cmd == "ledger":
         return L.main([str(a.runs)] + (["--out", str(a.out)] if a.out else []))
-    r = report(a.runs, a.slo, a.q_min, a.resamples, a.plan, a.refstats, a.analytic_rk)
+    if a.cmd == "figures" or a.out is not None:
+        if a.q_min is None:
+            a.q_min = 0.99
+        ctx = _ctx(a)
+        if a.cmd == "figures":
+            from .figures import figs as F
+
+            res = F.run(ctx, a.out, a.only.split(",") if a.only else None)
+            for k, prov in res.items():
+                print(f"{k}: {prov['status']:<12} {', '.join(prov.get('files', []))}")
+            return 0
+        from . import mdreport
+
+        print(f"report -> {mdreport.run(ctx, a.out, figures=not a.no_figures)}")
+        return 0
+    if a.slo is None or a.q_min is None or len(a.inputs) != 1:
+        ap.error("legacy report needs exactly one runs dir, --slo and --q-min (or pass --out for the Markdown report)")
+    r = report(a.inputs[0], a.slo, a.q_min, a.resamples, a.plan, a.refstats, a.analytic_rk)
     pd.set_option("display.width", 200)
     print(pd.DataFrame(r["failure_free"]).to_string(max_colwidth=20))
     print("c_A per failure-free cell:", json.dumps(r.get("c_A", {})))

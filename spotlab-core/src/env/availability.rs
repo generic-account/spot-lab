@@ -6,9 +6,10 @@
 //!
 //! `Windowed` details:
 //!
-//! * A pool event opens the window `[t_s + lead, t_s + lead + d)` in its pool, where `lead` is the
+//! * A pool event opens the window `[start, t_s + lead + d)` in its pool, where `lead` is the
 //!   configured nominal notice lead (`unavailable_s` is measured from the kill time, schemas
-//!   §2.1) and `d` is the event's `unavailable_s` or, when that is null, a draw from the fallback
+//!   §2.1), `start` is `t_s` ([`WindowStart::Event`], default: launches at notice time also meet
+//!   the unavailability) or `t_s + lead` ([`WindowStart::Kill`]), and `d` is the event's `unavailable_s` or, when that is null, a draw from the fallback
 //!   distribution (fit `params.unavailable`) keyed per (pool, event):
 //!   `keyed_uniform(rep_seed, ["unavail", pool, U(event_id)])`, picking the sample at
 //!   `⌊u · n⌋`. Every event opens its window, whether or not it hits our fleet (exogenous, CRN).
@@ -101,10 +102,34 @@ impl UnavailFallback {
     }
 }
 
+/// Where an unavailability window opens (its end is always `t_s + lead + d`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowStart {
+    /// At the event time `t_s` (the notice): replacements launched during the notice are refused.
+    #[default]
+    Event,
+    /// At the nominal kill time `t_s + lead`.
+    Kill,
+}
+
+impl std::str::FromStr for WindowStart {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "event" => Ok(WindowStart::Event),
+            "kill" => Ok(WindowStart::Kill),
+            o => Err(format!("window_start {o:?}: expected \"event\" or \"kill\"")),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowedSpec {
-    /// Nominal notice lead: windows start at `t_s + nominal_lead_s`.
+    /// Nominal notice lead: windows end at `t_s + nominal_lead_s + d`.
     pub nominal_lead_s: f64,
+    #[serde(default)]
+    pub window_start: WindowStart,
     #[serde(default)]
     pub fallback: UnavailFallback,
     #[serde(default)]
@@ -251,11 +276,15 @@ impl Availability for Windowed {
         }
         let d = self.duration(ev);
         if d > 0.0 {
-            let s = ev.t + self.spec.nominal_lead_s;
+            let end = ev.t + self.spec.nominal_lead_s + d;
+            let s = match self.spec.window_start {
+                WindowStart::Event => ev.t,
+                WindowStart::Kill => ev.t + self.spec.nominal_lead_s,
+            };
             let ws = self.windows.entry(ev.pool.clone()).or_default();
             // Drop windows that ended before this event (time only moves forward).
             ws.retain(|&(_, e)| e > ev.t);
-            insert_union(ws, s, s + d);
+            insert_union(ws, s, end);
         }
     }
 
@@ -333,6 +362,7 @@ mod tests {
         let p: PoolKey = "a|z|spot".parse().unwrap();
         let spec = WindowedSpec {
             nominal_lead_s: 120.0,
+            window_start: WindowStart::Kill,
             fallback: UnavailFallback::Empirical(vec![500.0]),
             spot: LaunchParams::default(),
             on_demand: LaunchParams::default(),
@@ -358,11 +388,43 @@ mod tests {
         assert_eq!(w.can_launch(2900.0, &key(&p, 0), 1), LaunchDecision::Now);
     }
 
+    /// Review finding 3: with the default `window_start = event` the window opens at the notice,
+    /// so a replacement launched during the notice is refused; `kill` keeps the old start.
+    #[test]
+    fn window_start_event_vs_kill() {
+        let p: PoolKey = "a|z|spot".parse().unwrap();
+        let mk = |ws| {
+            let spec = WindowedSpec {
+                nominal_lead_s: 120.0,
+                window_start: ws,
+                fallback: UnavailFallback::None,
+                spot: LaunchParams::default(),
+                on_demand: LaunchParams::default(),
+                respect_cap: true,
+            };
+            let mut w = Windowed::new(spec, 9).unwrap();
+            w.on_event(&ev(&p, 1, 1000.0, Some(300.0), Severity::Count(1)));
+            w
+        };
+        let mut w = mk(WindowStart::default());
+        assert_eq!(w.windows(&p), &[(1000.0, 1420.0)]);
+        assert_eq!(
+            w.can_launch(1000.0, &key(&p, 0), 0),
+            LaunchDecision::Unavailable { until: 1420.0 }
+        );
+        let mut w = mk(WindowStart::Kill);
+        assert_eq!(w.windows(&p), &[(1120.0, 1420.0)]);
+        assert_eq!(w.can_launch(1000.0, &key(&p, 0), 0), LaunchDecision::Now);
+        assert_eq!("kill".parse::<WindowStart>(), Ok(WindowStart::Kill));
+        assert!("x".parse::<WindowStart>().is_err());
+    }
+
     #[test]
     fn on_demand_fallback_probability_and_delay() {
         let p: PoolKey = "a|z|on_demand".parse().unwrap();
         let spec = WindowedSpec {
             nominal_lead_s: 0.0,
+            window_start: WindowStart::default(),
             fallback: UnavailFallback::None,
             spot: LaunchParams::default(),
             on_demand: LaunchParams {

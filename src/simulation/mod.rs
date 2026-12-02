@@ -16,9 +16,9 @@ pub mod simulator;
 pub mod spec;
 
 pub use engine::{
-    Engine, EvictOutcome, FailedRequest, FailureReason, HandoffStats, IterationInfo,
-    MigrationAbortReason, MigrationConfig, MigrationEvent, MigrationEventKind, MigrationMode,
-    HeldRequest, MigrationRefused, Placement, PoolId,
+    Engine, EvictOutcome, FailedRequest, FailureReason, HandoffEnd, HandoffFlow, HandoffStats,
+    HeldRequest, IterationInfo, MigrationAbortReason, MigrationConfig, MigrationEvent,
+    MigrationEventKind, MigrationMode, MigrationRefused, Placement, PoolId,
     RequestProgress, RequestTiming, StepKind, StepOutcome, Topology, WorkerEvent, WorkerId,
     WorkerState,
 };

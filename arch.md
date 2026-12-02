@@ -734,7 +734,8 @@ pending (unbilled) → running (billed from here) → boot + image pull (const) 
 - It overrides `cost.time` next to `compute/engine.rs:311-313`.
 - `prices_linearly()` (`compute/engine.rs:109-111`) returns true when a pricer is set. That bypasses `time_correction`, attention DP skew, drafter overhead and the speculative lockstep-verify skew.
 - `StepCostModel` stays `Copy`. The speculative `measured_cost` table and a pricer are mutually exclusive (asserted).
-- **Limitation:** IL prices a DP-attention replica's ranks together, as one union batch (`config/step_cost.rs:51-53`). Per-rank `RankBatch`es for DP-attention need patch 2b [T2]. CORE uses TP attention, which has one rank per replica.
+- **Patch 2b (DP-attention, merged):** with a pricer, a DP-attention replica's lockstep pass is priced from one `RankBatch` per attention rank, built from the requests that rank scheduled (each rank has its own scheduler and KV domain), idle ranks included as empty entries, in one `step_time_s` call (`ComputeEngine::step_cost_ranked`, `RankBatch::per_rank`). The pricer combines them (AISim: maximum over ranks, `forward_pass_time_ms`). The draft planner's lockstep verify cost and the load-overlap sub-batches are priced per rank too. The roofline and a linear fit still price the union batch. `AisimPricer` sets `ForwardPassMetrics.dp_rank`. The spec must be compiled with `attention_dp_size = tp` (`compile_spec.py --tp 1 --attention-dp N --moe-ep E`; IL `tp = N, dp_attention = true`; AISim `kv_blocks` are per rank, IL's per replica).
+- **Verified (patch 2b):** Qwen3-235B-A22B-FP8 on H200, vLLM 0.32.0, attention DP 8 × EP 8, one replica, Mooncake 600 s slice at ×8 time scale (1,750 requests): TTFT/TPOT/E2E means within 0.5% / 0.04% / 0.09% of AISim replay, 91.8% of requests bit-exact (`data/validation/ff-qwen3-235b-a22b-fp8-h200-vllm-dpattn8/`). coverage.json has no attention-DP axis; the TP8 EP8 tuple is the silicon proxy.
 
 **`AisimPricer`** (spotlab, cargo feature `aisim`):
 
@@ -818,7 +819,7 @@ pending (unbilled) → running (billed from here) → boot + image pull (const) 
 
 | Class | Tier | Note |
 |---|---|---|
-| P/D KV handoff | [UP] | Includes handoffs from **noticed** prefill workers racing the kill |
+| P/D KV handoff | [UP] | Includes handoffs from **noticed** prefill workers racing the kill. With `[network].handoff_protocol` ≠ `"off"` (default `"auto"`: RDMA if every role's type has a catalog RDMA sub-cap, else IP) a hand-off between instances crosses source NIC egress (protocol sub-cap + total), the core and destination NIC ingress, capped per flow at TP × the protocol's single-flow limit (patch 15); flows.jsonl class `handoff`. Same-node hand-offs stay intra-node. |
 | Replacement weight loading (`wl:`) | [CORE] | |
 | KV evacuation / decode migration (`rec:`) | [T2] | Needs patch 8. Without migration, evacuated KV could not be consumed (resubmitted requests re-prefill), so it is not modeled in CORE. |
 | Offload tiers | [UP] | |
@@ -832,9 +833,9 @@ pending (unbilled) → running (billed from here) → boot + image pull (const) 
 - **AISim** has MoE model builders, expert dispatch/combine operators and EP. Silicon coverage per (model, GPU, EP) tuple is checked in step 0.
 - **CORE: MoE within one instance.**
   - The enumerator searches EP ∈ divisors of TP.
-  - TP attention, so there is one rank per replica (see the §8.5 limitation).
+  - TP attention by default (one rank per replica); DP-attention (`dp_attention = true`, tp ranks of one GPU) is a planner axis since patch 2b (§8.5).
   - Feasibility checks: weights + workspace + KV fit; EP divides TP; the experts divide EP; silicon coverage exists.
-- **[T2] DP-attention** (patch 2b), with per-rank pricing and per-rank KV domains. A replica's ranks are killed together.
+- **DP-attention** (patch 2b, merged): per-rank pricing and per-rank KV domains. A replica's ranks are killed together. Planner: `dp_attention = [false, true]` per role; feasibility skips head divisibility, needs tp ≥ 2, fits per-rank whole-head KV, and uses the TP-attention coverage tuple of the same (tp, ep) as a proxy with spec `<sha>.adp<tp>.bin`.
 - **[DEFER] Wide (cross-node) EP:** enabled by the same multi-instance replica prerequisite as PP (§8.8).
 - **Effects to expect** (to be measured, not assumed):
   - compressed-KV attention (e.g. MLA) gives much smaller per-token KV, so smaller handoffs and evacuations;
@@ -999,6 +1000,7 @@ networks_project/            fork of doublewordai/inference-lab (remote `upstrea
 | 11 | `StepOutcome.committed: Vec<(request_id, tokens, t_end)>`, emitted when a pass's tokens commit (not rolled back). Source of TPOT, max gap, stall count and the T_gap timeout. **Done** (merged). | small | [CORE] |
 | 12 | A resume after preemption recomputes prompt + output and samples the next token in the same pass, as vLLM 0.32 does. **Done** (merged). The overload validation run now matches AISim on 100% of requests (TTFT and E2E within 1e-4). | small | [CORE] |
 | 14 | `Topology::from_disagg_per_pool(topology, model, prefill_sched, decode_sched)`: a scheduler config per P/D pool (KV capacity, batching pins), so prefill and decode can run different engines (GPU type, TP, KV blocks). Both pools share one memory graph, so `block_size` must agree. `from_disagg` delegates to it. **Done**. | tiny | [CORE] |
+| 15 | P/D hand-offs over the NICs: `[memory.nic] handoff_flow_cap` (per-flow cap of a hand-off that crosses the NICs, applied only with `handoff_protocol`); hand-off flow records `StepOutcome.handoffs: Vec<HandoffFlow>` (request, from/to worker, bytes, via_nics, start, end, `HandoffEnd::{Delivered, Cancelled, SourceKilled, DestinationKilled}`) and `Engine::handoff_flows_in_flight()`. Default IL behavior unchanged without `handoff_protocol`. **Done**. | small | [CORE] |
 
 ### 11.3 Build order with cut-line
 

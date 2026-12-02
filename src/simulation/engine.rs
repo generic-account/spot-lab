@@ -563,10 +563,6 @@ impl Topology {
         first_id: usize,
     ) -> Result<Vec<Worker>, String> {
         cluster.step_cost.validate()?;
-        // SPOTLAB (patch 2): DP-attention ranks need per-rank batches (2b).
-        if cluster.pricer.is_some() && cluster.kv_ranks() > 1 {
-            return Err("a step pricer cannot price DP-attention replicas (patch 2b)".into());
-        }
         let n = cluster.num_workers.max(1) as usize;
         let ranks = cluster.kv_ranks() as usize;
         let mut workers = Vec::with_capacity(n * ranks);
@@ -926,6 +922,36 @@ pub struct FailedRequest {
     pub time: f64,
 }
 
+/// SPOTLAB: patch 15. How a P/D hand-off flow ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffEnd {
+    /// Drained; the request went on to its decode worker.
+    Delivered,
+    /// Removed by [`Engine::cancel_request`] while on the link.
+    Cancelled,
+    /// Its prefill (source) worker was killed mid-transfer.
+    SourceKilled,
+    /// Its decode (destination) worker was killed mid-transfer.
+    DestinationKilled,
+}
+
+/// SPOTLAB: patch 15. One P/D hand-off flow (the KV of `request_id` from
+/// prefill worker `from` to decode worker `to`, memory-graph ids). Reported
+/// in [`StepOutcome::handoffs`] when it ends; [`Engine::handoff_flows_in_flight`]
+/// lists the open ones (`end`, `outcome` = `None`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HandoffFlow {
+    pub request_id: String,
+    pub from: usize,
+    pub to: usize,
+    pub bytes: u64,
+    /// The flow crosses both nodes' NICs ([`crate::kv_cache::MemoryGraph::handoff_via_nics`]).
+    pub via_nics: bool,
+    pub start: f64,
+    pub end: Option<f64>,
+    pub outcome: Option<HandoffEnd>,
+}
+
 #[derive(Debug)]
 pub struct StepOutcome {
     pub time: f64,
@@ -948,6 +974,9 @@ pub struct StepOutcome {
     /// SPOTLAB: patch 8. Decode migrations' freezes, deliveries and aborts
     /// since the previous step, in the order they happened.
     pub migrations: Vec<MigrationEvent>,
+    /// SPOTLAB: patch 15. P/D hand-off flows that ended since the previous
+    /// step, in end order.
+    pub handoffs: Vec<HandoffFlow>,
 }
 
 impl StepOutcome {
@@ -963,6 +992,7 @@ impl StepOutcome {
             cancelled: Vec::new(),
             flow_completions: Vec::new(),
             migrations: Vec::new(),
+            handoffs: Vec::new(),
         }
     }
 }
@@ -1060,6 +1090,10 @@ pub struct Engine {
     parked: HashMap<String, (Request, usize)>,
     /// Memory-graph id of the prefill worker each in-flight hand-off left.
     handoff_source: HashMap<String, usize>,
+    /// SPOTLAB: patch 15. In-flight hand-off flows, by request; and those
+    /// that ended since the previous step.
+    handoff_flows: HashMap<String, HandoffFlow>,
+    handoffs_ended: Vec<HandoffFlow>,
     /// Generation of the scheduled `FlowDrain` event and the time it is
     /// due; only the event carrying the current generation is acted on.
     flow_generation: u64,
@@ -1157,6 +1191,8 @@ impl Engine {
             queued_handoffs: HashMap::new(),
             parked: HashMap::new(),
             handoff_source: HashMap::new(),
+            handoff_flows: HashMap::new(),
+            handoffs_ended: Vec::new(),
             flow_generation: 0,
             flow_due: None,
             worker_busy,
@@ -1522,6 +1558,7 @@ impl Engine {
         // On the link.
         if let Some((mut req, decode_slot)) = self.parked.remove(id) {
             self.handoff_carry.remove(id);
+            self.end_handoff_flow(id, HandoffEnd::Cancelled);
             {
                 let mut g = self.topology.memory.lock().unwrap();
                 g.advance(now);
@@ -1715,6 +1752,19 @@ impl Engine {
         }
         self.rearm_flows();
         Ok(())
+    }
+
+    /// SPOTLAB: [`Self::cancel_flow`] returning the bytes the flow had not
+    /// yet moved (bytes moved = submitted − returned), for transfer billing.
+    pub fn cancel_flow_remaining(&mut self, id: &str) -> Result<f64, String> {
+        let now = self.current_time;
+        let rem = {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(now);
+            g.cancel_external_remaining(id)?
+        };
+        self.rearm_flows();
+        Ok(rem)
     }
 
     /// SPOTLAB: patch 4. Set memory-graph edge `edge`'s capacity now (a
@@ -1960,6 +2010,7 @@ impl Engine {
             for (id, rank) in bound {
                 let (mut req, _) = self.parked.remove(&id).expect("parked");
                 self.topology.memory.lock().unwrap().cancel_handoff(&id);
+                self.end_handoff_flow(&id, HandoffEnd::DestinationKilled);
                 if let Some(source) = self.handoff_source.remove(&id) {
                     if let Some((sp, si)) = self.locate_worker(source) {
                         self.release_handoff_source(sp, si, &mut req);
@@ -1999,6 +2050,7 @@ impl Engine {
             let (req, decode_slot) = self.parked.remove(&id).expect("parked");
             self.handoff_source.remove(&id);
             self.topology.memory.lock().unwrap().cancel_handoff(&id);
+            self.end_handoff_flow(&id, HandoffEnd::SourceKilled);
             if let Some(decode) = self.topology.decode_pool() {
                 let d = &mut self.topology.pools[decode];
                 if let Some(target) = d.slots[decode_slot].as_ref().map(Worker::id) {
@@ -2684,6 +2736,7 @@ impl Engine {
         outcome.cancelled = std::mem::take(&mut self.cancelled);
         outcome.flow_completions = std::mem::take(&mut self.flow_completions);
         outcome.migrations = std::mem::take(&mut self.mig.events);
+        outcome.handoffs = std::mem::take(&mut self.handoffs_ended);
         Ok(outcome)
     }
 
@@ -3419,6 +3472,23 @@ impl Engine {
             was_prefill.clear();
             was_prefill.extend(progress.iter().map(|p| p.was_prefill));
             let ce = &ws.worker(worker).compute_engine;
+            // SPOTLAB: patch 2b. A step pricer prices a DP-attention
+            // replica's pass from each rank's own batch (`members` are the
+            // ranks in rank order), idle ranks included.
+            let rank_of: Vec<usize> = if grouped && ce.pricer().is_some() {
+                entries
+                    .iter()
+                    .map(|e| {
+                        members
+                            .iter()
+                            .position(|&m| m == e.0)
+                            .expect("a batch entry's member is in its group")
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let ranks = (!rank_of.is_empty()).then_some((rank_of.as_slice(), members.len()));
             let (mut t, calibrated, bw_util, fl_util) = Self::price_step(
                 self.spec.as_ref(),
                 ce,
@@ -3426,6 +3496,7 @@ impl Engine {
                 cost_tokens,
                 was_prefill,
                 correction,
+                ranks,
             );
             if grouped && !calibrated {
                 // Attention skew across the ranks: max own-GPU attention
@@ -3460,7 +3531,7 @@ impl Engine {
             // pure prefill, no rank over the graph's size.
             if let Some(lin) = ce
                 .linear_step_cost()
-                .filter(|l| l.graph_prefill_max_tokens > 0)
+                .filter(|l| l.graph_prefill_max_tokens > 0 && ce.pricer().is_none())
             {
                 if grouped && calibrated && was_prefill.iter().all(|&p| p) {
                     let per_member = |m: usize| -> u32 {
@@ -3720,6 +3791,10 @@ impl Engine {
     /// Returns `(iteration_time, calibrated, bandwidth_util, flops_util)`,
     /// `calibrated` when the price came from a measured table or a fit and
     /// so already embodies the engine's overheads.
+    ///
+    /// SPOTLAB: patch 2b. `ranks` (`rank_of` per batch entry, rank count)
+    /// names each request's attention rank in a DP-attention replica's
+    /// lockstep pass: an external step pricer then gets one batch per rank.
     fn price_step(
         spec: Option<&SpecPlanner>,
         ce: &ComputeEngine,
@@ -3727,7 +3802,17 @@ impl Engine {
         cost_tokens: &[u32],
         was_prefill: &[bool],
         correction: Option<(f64, f64)>,
+        ranks: Option<(&[usize], usize)>,
     ) -> (f64, bool, f64, f64) {
+        // The step time of the batch entries `idx`, on their own ranks.
+        let time_of = |idx: &[usize]| -> f64 {
+            let refs: Vec<&Request> = idx.iter().map(|&i| batch_refs[i]).collect();
+            let tokens: Vec<u32> = idx.iter().map(|&i| cost_tokens[i]).collect();
+            let rank_of: Option<Vec<usize>> =
+                ranks.map(|(rank_of, _)| idx.iter().map(|&i| rank_of[i]).collect());
+            let sub = rank_of.as_deref().zip(ranks.map(|r| r.1));
+            ce.step_cost_ranked(&refs, &tokens, sub).time
+        };
         let batch_size = batch_refs.len();
         assert!(
             ce.pricer().is_none() || spec.and_then(|s| s.measured_cost()).is_none(),
@@ -3765,7 +3850,7 @@ impl Engine {
             };
             Some(t_dec + t_pre)
         });
-        let cost = ce.step_cost(batch_refs, cost_tokens);
+        let cost = ce.step_cost_ranked(batch_refs, cost_tokens, ranks);
         // A measured table or a linear fit already embodies the engine's
         // overheads; the correction calibrates roofline-priced steps only.
         let linear = ce.prices_linearly();
@@ -3783,16 +3868,12 @@ impl Engine {
             .fold(0.0_f64, f64::max);
         if overlap_credit > 0.0 {
             let pre_idx: Vec<usize> = (0..batch_size).filter(|&i| was_prefill[i]).collect();
-            let pre_refs: Vec<&Request> = pre_idx.iter().map(|&i| batch_refs[i]).collect();
-            let pre_tokens: Vec<u32> = pre_idx.iter().map(|&i| cost_tokens[i]).collect();
-            let pre_time = ce.calculate_iteration_time(&pre_refs, &pre_tokens);
+            let pre_time = time_of(&pre_idx);
             let dec_idx: Vec<usize> = (0..batch_size).filter(|&i| !was_prefill[i]).collect();
             let decode_floor = if dec_idx.is_empty() {
                 0.0
             } else {
-                let refs: Vec<&Request> = dec_idx.iter().map(|&i| batch_refs[i]).collect();
-                let tokens: Vec<u32> = dec_idx.iter().map(|&i| cost_tokens[i]).collect();
-                ce.calculate_iteration_time(&refs, &tokens)
+                time_of(&dec_idx)
             };
             iter_time = (iter_time - overlap_credit.min(pre_time)).max(decode_floor);
         }
@@ -3889,15 +3970,43 @@ impl Engine {
         self.handoff_stats.bytes += kv_bytes;
         self.handoff_stats.bytes_skipped += full_bytes - kv_bytes;
         let to = self.topology.pools[decode].worker(worker_idx).global_id;
-        self.topology.memory.lock().unwrap().submit_handoff(
-            &id,
-            from,
-            to,
-            kv_bytes,
-            prefill_done_at,
-        )?;
+        let via_nics = {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.submit_handoff(&id, from, to, kv_bytes, prefill_done_at)?;
+            g.handoff_via_nics(from, to)
+        };
+        // SPOTLAB: patch 15. Open its flow record.
+        self.handoff_flows.insert(
+            id.clone(),
+            HandoffFlow {
+                request_id: id.clone(),
+                from,
+                to,
+                bytes: kv_bytes,
+                via_nics,
+                start: prefill_done_at,
+                end: None,
+                outcome: None,
+            },
+        );
         self.parked.insert(id, (req, worker_idx));
         Ok(())
+    }
+
+    /// SPOTLAB: patch 15. Close `id`'s hand-off flow record now.
+    fn end_handoff_flow(&mut self, id: &str, outcome: HandoffEnd) {
+        if let Some(mut f) = self.handoff_flows.remove(id) {
+            f.end = Some(self.current_time);
+            f.outcome = Some(outcome);
+            self.handoffs_ended.push(f);
+        }
+    }
+
+    /// SPOTLAB: patch 15. The hand-off flows on the link now, by request id.
+    pub fn handoff_flows_in_flight(&self) -> Vec<HandoffFlow> {
+        let mut v: Vec<HandoffFlow> = self.handoff_flows.values().cloned().collect();
+        v.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+        v
     }
 
     /// The prefill worker in `(pool, slot)` lets go of the KV it held for
@@ -3937,6 +4046,7 @@ impl Engine {
                 .parked
                 .remove(&request_id)
                 .ok_or_else(|| format!("hand-off complete for unknown request {request_id}"))?;
+            self.end_handoff_flow(&request_id, HandoffEnd::Delivered);
             // The prefill worker held the request's KV for the transfer;
             // release it there now.
             let source = self
@@ -4156,10 +4266,23 @@ fn classify_reusable_kv(model: &ModelSpec, observation: ReusableKvObservation) -
 /// roofline, the attention skew — the slowest rank's own-GPU attention over
 /// the mean rank's — as [`Engine::run_iteration`] charges it. One part is a
 /// replica without DP-attention. What the draft planner weighs each
-/// candidate depth by.
+/// candidate depth by. SPOTLAB: patch 2b. A step pricer prices the parts
+/// as the replica's ranks, one batch each.
 fn lockstep_verify_seconds(ce: &ComputeEngine, parts: &[&[&Request]], width: u32) -> f64 {
     let all: Vec<&Request> = parts.iter().flat_map(|p| p.iter().copied()).collect();
-    let mut seconds = ce.calculate_iteration_time(&all, &vec![width; all.len()]);
+    let rank_of: Vec<usize> = if parts.len() > 1 && ce.pricer().is_some() {
+        parts
+            .iter()
+            .enumerate()
+            .flat_map(|(r, p)| std::iter::repeat_n(r, p.len()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let ranks = (!rank_of.is_empty()).then_some((rank_of.as_slice(), parts.len()));
+    let mut seconds = ce
+        .step_cost_ranked(&all, &vec![width; all.len()], ranks)
+        .time;
     if parts.len() > 1 && !ce.prices_linearly() {
         let (mut max, mut sum) = (0.0_f64, 0.0_f64);
         for part in parts.iter().filter(|p| !p.is_empty()) {
@@ -4418,12 +4541,12 @@ mod tests {
 
         let load = compute * 0.4;
         request.load_overlap_credit = load;
-        let (after_load, ..) = Engine::price_step(None, &ce, &[&request], &[tokens], &[true], None);
+        let (after_load, ..) = Engine::price_step(None, &ce, &[&request], &[tokens], &[true], None, None);
         assert!((load + after_load - compute).abs() < 1e-12);
 
         let load = compute * 2.0;
         request.load_overlap_credit = load;
-        let (after_load, ..) = Engine::price_step(None, &ce, &[&request], &[tokens], &[true], None);
+        let (after_load, ..) = Engine::price_step(None, &ce, &[&request], &[tokens], &[true], None, None);
         assert!(after_load.abs() < 1e-12);
         assert!((load + after_load - load.max(compute)).abs() < 1e-12);
     }

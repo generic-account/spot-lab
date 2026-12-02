@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 use spotlab_core::workload::sources::{SessionRecord, SessionStatus};
-use spotlab_core::{Bill, Time};
+use spotlab_core::{Bill, InstanceId, Time};
 
 use super::buffer::{LReq, Status};
 use super::config::SloConfig;
@@ -149,7 +149,7 @@ fn opt(x: Option<f64>) -> Value {
 
 fn bill_json(b: &Bill) -> Value {
     json!({ "serving": b.serving, "idle": b.idle, "standby": b.standby, "startup": b.startup,
-            "noticed": b.noticed, "refunded": b.refunded, "total": b.total })
+            "noticed": b.noticed, "refunded": b.refunded, "transfer": b.transfer, "total": b.total })
 }
 
 /// Everything a run writes besides manifest/timing.
@@ -422,6 +422,40 @@ impl Driver {
                 }
             }
         }
+        // Transfer is billed per flow (schemas §7 Bill) and is part of bill.total (review finding
+        // 8): weight loads that started in the window, priced as same-zone (object store and
+        // instance in one zone); a cancelled flow bills the bytes it moved. Charged to the day
+        // the flow started.
+        for f in &self.flows {
+            if !(p.t_warm <= f.start && f.start < p.t_end) {
+                continue;
+            }
+            let bytes = match (f.cancelled, f.end) {
+                (true, _) => f.moved.unwrap_or(0),
+                (false, Some(_)) => f.bytes,
+                (false, None) => continue, // still in flight at the end of the simulation
+            };
+            if let Some(c) = self.provider.transfer.cost_usd(bytes, spotlab_core::PathClass::SameZone) {
+                bill.transfer += c;
+                bill.total += c;
+                let d = (((f.start - p.t_warm) / day) as usize).min(n_days - 1);
+                daily_cost[d] += c;
+            }
+        }
+        // IL patch 8: delivered migrations' `rec` bytes, priced like the weight loads, charged to
+        // the day they were delivered.
+        for &(t, bytes) in &self.mig_stats.delivered {
+            if !(p.t_warm <= t && t < p.t_end) {
+                continue;
+            }
+            if let Some(c) = self.provider.transfer.cost_usd(bytes, spotlab_core::PathClass::SameZone) {
+                bill.transfer += c;
+                bill.total += c;
+                let d = (((t - p.t_warm) / day) as usize).min(n_days - 1);
+                daily_cost[d] += c;
+            }
+        }
+        let transfer_cost = bill.transfer;
         let backlog = self.backlog();
         let cost = bill.total;
         let ratio = |num: f64, den: u64| if den > 0 { json!(num / den as f64) } else { Value::Null };
@@ -451,26 +485,8 @@ impl Driver {
                 (k, json!({ "exposure_instance_days": exp, "provider_losses": losses, "pool_events": evs }))
             })
             .collect();
-        // Transfer is billed per flow (schemas §7 Bill): completed weight loads that started in
-        // the window, priced as same-zone (object store and instance in one zone).
-        let transfer_cost: f64 = self
-            .flows
-            .iter()
-            .filter(|f| !f.cancelled && f.end.is_some() && p.t_warm <= f.start && f.start < p.t_end)
-            .filter_map(|f| {
-                self.provider
-                    .transfer
-                    .cost_usd(f.bytes, spotlab_core::PathClass::SameZone)
-            })
-            .sum();
-        // IL patch 8: delivered migrations' `rec` bytes, priced like the weight loads.
+        // IL patch 8 (docs/design/migration.md §6).
         let ms = &self.mig_stats;
-        let transfer_cost = transfer_cost
-            + self
-                .provider
-                .transfer
-                .cost_usd(ms.bytes_migrated, spotlab_core::PathClass::SameZone)
-                .unwrap_or(0.0);
         let mut paths: BTreeMap<&str, u64> = BTreeMap::new();
         for r in self.buf.reqs.iter().filter(|r| r.counted) {
             if let Some(k) = recovery_path(r, &self.insts) {
@@ -512,9 +528,25 @@ impl Driver {
             .map(|f| {
                 json!({ "id": f.id, "class": f.class, "src": f.src, "dst": f.dst,
                         "instance": f.instance.0, "worker": f.worker, "bytes": f.bytes,
+                        "bytes_moved": f.moved.or(f.end.map(|_| f.bytes)),
                         "start_s": f.start, "end_s": opt(f.end), "cancelled": f.cancelled,
                         "deadline_met": Value::Null })
             })
+            .chain(self.handoff_flows().iter().enumerate().map(|(k, h)| {
+                // IL patch 15: one line per P/D hand-off flow; `instance` is the source.
+                let inst = |i: Option<InstanceId>| i.map_or(Value::Null, |i| json!(i.0));
+                let name = |i: Option<InstanceId>| {
+                    i.map_or("instance:?".to_string(), |i| format!("instance:{}", i.0))
+                };
+                json!({ "id": format!("ho:{}:{k}", h.request), "class": "handoff",
+                        "src": name(h.src), "dst": name(h.dst), "instance": inst(h.src),
+                        "worker": h.dst_worker, "src_worker": h.src_worker,
+                        "dst_instance": inst(h.dst), "request": h.request, "bytes": h.bytes,
+                        "start_s": h.start, "end_s": opt(h.end),
+                        "cancelled": h.outcome.is_some_and(|o| o != "delivered"),
+                        "outcome": h.outcome, "via_nics": h.via_nics,
+                        "deadline_met": Value::Null })
+            }))
             .collect();
         Artifacts {
             summary,

@@ -48,6 +48,8 @@ pub mod record;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod handoff_tests;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,7 +57,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use inference_lab::kv_cache::{Endpoint as IlEndpoint, ExternalEndpoint};
 use inference_lab::simulation::engine::CancelOutcome;
 use inference_lab::simulation::{
-    Engine, FailedRequest, FailureReason, Placement, PoolId, StepKind, StepOutcome, WorkerEvent,
+    Engine, FailedRequest, FailureReason, HandoffEnd, HandoffFlow, Placement, PoolId, StepKind, StepOutcome, WorkerEvent,
     WorkerId, WorkerState,
 };
 use serde_json::json;
@@ -265,6 +267,8 @@ pub struct FlowRec {
     pub start: Time,
     pub end: Option<Time>,
     pub cancelled: bool,
+    /// Bytes moved before a cancel (billed as transfer); `None` unless cancelled.
+    pub moved: Option<u64>,
 }
 
 /// One line of instance_events.jsonl.
@@ -301,6 +305,8 @@ pub struct MigStats {
     /// Bytes of migrations aborted after their freeze.
     pub bytes_aborted: u64,
     pub evictions: u64,
+    /// `(delivery time, bytes)` of each delivered migration (billed as transfer).
+    pub delivered: Vec<(Time, u64)>,
 }
 
 fn abort_reason(r: MigrationAbortReason) -> AbortReason {
@@ -338,6 +344,8 @@ pub struct Driver {
     next_inst: u64,
     worker_inst: BTreeMap<u32, InstanceId>,
     ext: BTreeMap<(OrdF64, u8, u64, u64), Ext>,
+    /// Stop at t_end when no provider kill can occur in the refund tail (see `tail_end`).
+    pub(crate) skip_idle_tail: bool,
     ext_seq: u64,
     pub(crate) buf: Buffer,
     pub(crate) events: Vec<InstanceEvent>,
@@ -362,6 +370,28 @@ pub struct Driver {
     mig_reports: std::collections::VecDeque<MigrationReport>,
     mig_dispatching: bool,
     pub(crate) mig_stats: MigStats,
+    /// Record P/D hand-off flows (flows.jsonl `handoff` lines; `artifacts.flows = "full"`).
+    record_handoffs: bool,
+    /// Ended P/D hand-off flows (IL patch 15), in end order, when recorded.
+    pub(crate) handoff_flows: Vec<HandoffRec>,
+}
+
+/// A P/D KV hand-off flow (flows.jsonl class `handoff`), from IL patch 15's records.
+#[derive(Clone, Debug)]
+pub struct HandoffRec {
+    pub request: String,
+    /// Source (prefill) and destination (decode) instances and IL workers.
+    pub src: Option<InstanceId>,
+    pub dst: Option<InstanceId>,
+    pub src_worker: u32,
+    pub dst_worker: u32,
+    pub bytes: u64,
+    /// Crossed both instances' NICs (`[network].handoff_protocol` not off).
+    pub via_nics: bool,
+    pub start: Time,
+    pub end: Option<Time>,
+    /// `delivered` | `cancelled` | `source_killed` | `destination_killed`; `None` in flight.
+    pub outcome: Option<&'static str>,
 }
 
 /// Result of a run.
@@ -386,6 +416,7 @@ impl Driver {
             next_inst: 0,
             worker_inst: BTreeMap::new(),
             ext: BTreeMap::new(),
+            skip_idle_tail: true,
             ext_seq: 0,
             buf: Buffer::default(),
             events: Vec::new(),
@@ -404,9 +435,46 @@ impl Driver {
             mig_reports: std::collections::VecDeque::new(),
             mig_dispatching: false,
             mig_stats: MigStats::default(),
+            record_handoffs: false,
+            handoff_flows: Vec::new(),
         };
         d.setup_fleet(&init.fleet)?;
         Ok(d)
+    }
+
+    /// Record P/D hand-off flows for flows.jsonl (off by default: one line per hand-off).
+    pub fn set_record_handoffs(&mut self, on: bool) {
+        self.record_handoffs = on;
+    }
+
+    /// Recorded hand-off flows: those that ended, in end order, then those still in flight.
+    pub fn handoff_flows(&self) -> Vec<HandoffRec> {
+        let mut v = self.handoff_flows.clone();
+        if self.record_handoffs {
+            v.extend(self.engine.handoff_flows_in_flight().iter().map(|h| self.handoff_rec(h)));
+        }
+        v
+    }
+
+    fn handoff_rec(&self, h: &HandoffFlow) -> HandoffRec {
+        let (from, to) = (h.from as u32, h.to as u32);
+        HandoffRec {
+            request: h.request_id.clone(),
+            src: self.worker_inst.get(&from).copied(),
+            dst: self.worker_inst.get(&to).copied(),
+            src_worker: from,
+            dst_worker: to,
+            bytes: h.bytes,
+            via_nics: h.via_nics,
+            start: h.start,
+            end: h.end,
+            outcome: h.outcome.map(|o| match o {
+                HandoffEnd::Delivered => "delivered",
+                HandoffEnd::Cancelled => "cancelled",
+                HandoffEnd::SourceKilled => "source_killed",
+                HandoffEnd::DestinationKilled => "destination_killed",
+            }),
+        }
     }
 
     pub fn consumed_pool_events(&self) -> u64 {
@@ -688,7 +756,7 @@ impl Driver {
         if t_next > p.t_end + p.max_tail {
             return true;
         }
-        let base = p.t_end + self.refund_horizon();
+        let base = self.tail_end();
         match self.workload {
             Workload::Sessions(_) => t_next > base.max(p.t_end + p.t_sess_max),
             Workload::Open(_) => {
@@ -696,6 +764,23 @@ impl Driver {
                     && self.counted_unresolved == 0
                     && self.source_peek().is_none_or(|s| s >= p.t_end)
             }
+        }
+    }
+
+    /// End of the refund-resolution tail: `t_end + refund horizon`, or `t_end` when no provider
+    /// kill can occur in `[t_end, t_end + horizon)`: no pending (noticed) kill and no
+    /// environment event before `t_end + horizon` (e.g. processes `none`, `event_conditioned`
+    /// once their shock has passed). Then no refund can resolve in the tail and the bills are
+    /// identical without simulating it.
+    fn tail_end(&self) -> Time {
+        let p = &self.p;
+        let full = p.t_end + self.refund_horizon();
+        let kill_pending = self.ext.values().any(|e| matches!(e, Ext::Kill(_)));
+        let env_in_tail = self.env.peek_time().is_some_and(|t| t < full);
+        if self.skip_idle_tail && !kill_pending && !env_in_tail {
+            p.t_end
+        } else {
+            full
         }
     }
 
@@ -726,7 +811,7 @@ impl Driver {
                 self.external_step(t_ext.expect("external time"))?;
             }
         }
-        let sim_end = spotlab_core::max_time(self.now, self.p.t_end + self.refund_horizon());
+        let sim_end = spotlab_core::max_time(self.now, self.tail_end());
         Ok(RunOutput {
             driver: self,
             sim_end,
@@ -800,6 +885,7 @@ impl Driver {
                 let rec = self.migs.remove(&id).expect("present");
                 self.mig_stats.succeeded += 1;
                 self.mig_stats.bytes_migrated += rec.bytes;
+                self.mig_stats.delivered.push((t, rec.bytes));
                 let inst = self.worker_inst.get(&ev.dst.0).copied();
                 let r = &mut self.buf.reqs[i];
                 r.pause_from = rec.last_commit;
@@ -892,6 +978,12 @@ impl Driver {
         }
         for ev in o.migrations {
             self.absorb_migration(ev)?;
+        }
+        if self.record_handoffs {
+            for h in &o.handoffs {
+                let r = self.handoff_rec(h);
+                self.handoff_flows.push(r);
+            }
         }
         match o.worker_event {
             Some(WorkerEvent::Joined { worker, .. }) => {
@@ -1297,7 +1389,10 @@ impl Driver {
                             | LifecycleState::Initializing
                             | LifecycleState::Pending
                     );
-                    if starting {
+                    // Any pending stage of a non-serving instance is void after the notice,
+                    // including a standby's PromoteDone during the promotion latency (its
+                    // timeline stays Standby), so it never joins (review finding 7).
+                    if i.state != LifecycleState::Serving {
                         i.gen += 1;
                     }
                     (i.pool_id, i.workers.clone(), starting)
@@ -1560,6 +1655,7 @@ impl Driver {
                     start: t,
                     end: None,
                     cancelled: false,
+                    moved: None,
                 });
                 self.insts.get_mut(&id).unwrap().load_flow = Some(fid);
             }
@@ -1601,8 +1697,10 @@ impl Driver {
         };
         let k = self.flow_index[&fid];
         if self.flows[k].end.is_none() {
-            // An error means it finished in the graph and awaits its report: ignored then.
-            let _ = self.engine.cancel_flow(&fid);
+            // An error means it finished in the graph and awaits its report: all bytes moved.
+            let rem = self.engine.cancel_flow_remaining(&fid).unwrap_or(0.0);
+            let bytes = self.flows[k].bytes;
+            self.flows[k].moved = Some(bytes - (rem.round() as u64).min(bytes));
             self.flows[k].end = Some(self.now);
             self.flows[k].cancelled = true;
             self.tr(|| format!("flow_cancel:{fid}"));

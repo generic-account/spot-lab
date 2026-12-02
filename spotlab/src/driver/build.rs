@@ -34,8 +34,8 @@ use spotlab_core::{
 
 use spotlab_core::env::{
     ec_t0, AlwaysAvailable, CountVictim, EventConditioned, FitV2, FractionVictim,
-    RegimeCompound, RegimeCompoundSpec, Rho, TraceFile, TraceReplay, UnavailFallback, Windowed,
-    WindowedSpec,
+    RegimeCompound, RegimeCompoundSpec, Rho, TraceFile, TraceReplay, UnavailFallback, WindowStart,
+    Windowed, WindowedSpec,
 };
 
 use super::config::{resolve, RoleConfig, RunConfig};
@@ -47,7 +47,7 @@ use super::{
 use crate::workload::blocks;
 
 /// IL patches compiled into this build and used by the driver (arch §11.2).
-pub const IL_PATCHES: &[u32] = &[1, 2, 3, 4, 5, 6, 10, 11, 12, 14];
+pub const IL_PATCHES: &[u32] = &[1, 2, 3, 4, 5, 6, 10, 11, 12, 14, 15];
 
 /// Gbit/s → bytes/s.
 fn gbps_to_bytes(gbps: f64) -> f64 {
@@ -67,6 +67,8 @@ pub struct BuildInfo {
     pub engines: Vec<Value>,
     /// Configuration warnings (manifest `warnings`), e.g. deprecated keys.
     pub warnings: Vec<String>,
+    /// Resolved P/D hand-off routing (manifest `components.handoff`).
+    pub handoff: Value,
     pub policy: String,
     /// Resolved environment (process parameters, declared hazards, victim, availability).
     pub environment: Value,
@@ -395,6 +397,8 @@ pub fn build_driver(
     let (wsrc, wsrc_warning) = cfg.network.weight_source()?;
     warnings.extend(wsrc_warning);
     let aggregate = gbps_to_bytes(wsrc.aggregate_gbps.gbps()) * eff;
+    let handoff = handoff_net(&cfg.network.handoff_protocol, &plans, eff)?;
+    warnings.extend(handoff.warnings.iter().cloned());
     for (k, p) in plans.iter().enumerate() {
         let (role, rc, ty) = (p.role, &p.cfg, &p.ty);
         let re = cfg.engine.for_role(role)?;
@@ -416,7 +420,7 @@ pub fn build_driver(
             parallel: ParallelConfig {
                 tp: rc.tp,
                 ep: rc.ep,
-                dp_attention: false,
+                dp_attention: rc.dp_attention,
             },
             num_workers: rc.replicas,
             memory: Default::default(),
@@ -424,7 +428,7 @@ pub fn build_driver(
             pricer: pricers.get(&role).cloned(),
         };
         // The instance NIC (arch §8.6) in IL's memory graph: one per node = instance.
-        let (nic, nic_burst) = nic_of(ty, cfg, eff)?;
+        let (nic, nic_burst) = nic_of(ty, cfg, eff, &handoff)?;
         cluster
             .hardware
             .memory
@@ -587,14 +591,18 @@ pub fn build_driver(
     // ---- pool universe
     let pool_universe = pool_universe_of(cfg, &plans)?;
     // ---- environment (spotlab_core::env)
-    let first_spot = PoolKey::new(&roles[0].instance_type, cfg.zone.clone(), Market::Spot)
-        .map_err(|e| e.to_string())?;
+    let fleet_pools = pool_counts(&warm_slots(
+        &fleet,
+        |r| plans.iter().find(|p| p.role == r).map(|p| p.ty.name.clone()),
+        &cfg.zone,
+        0.0,
+    )?);
     let EnvParts {
         env,
         victim,
         availability,
         info: env_info,
-    } = build_environment(cfg, base, seed, nominal_lead, &pool_universe, &first_spot)?;
+    } = build_environment(cfg, base, seed, nominal_lead, &pool_universe, &fleet_pools)?;
     let params = DriverParams {
         zone: cfg.zone.clone(),
         t_warm: cfg.windows.t_warm_s,
@@ -623,8 +631,9 @@ pub fn build_driver(
         policy: policy_name,
         environment: env_info,
         warnings,
+        handoff: handoff.info,
     };
-    let driver = Driver::new(DriverInit {
+    let mut driver = Driver::new(DriverInit {
         params,
         engine,
         fleet,
@@ -635,6 +644,7 @@ pub fn build_driver(
         policy,
         workload,
     })?;
+    driver.set_record_handoffs(cfg.runs.artifacts.flows == "full");
     Ok((driver, info))
 }
 
@@ -733,13 +743,6 @@ pub fn refstats(
     let plans = plan_roles(cfg, &provider.catalog)?;
     let fleet = fleet_of(cfg, &plans)?;
     let universe = pool_universe_of(cfg, &plans)?;
-    let first_spot =
-        PoolKey::new(&plans[0].ty.name, cfg.zone.clone(), Market::Spot).map_err(|e| e.to_string())?;
-    let EnvParts {
-        mut env,
-        mut victim,
-        ..
-    } = build_environment(cfg, base, seed, nominal_lead, &universe, &first_spot)?;
     let age = provider.billing.refund_horizon_s() + 1.0;
     let slots = warm_slots(
         &fleet,
@@ -747,6 +750,11 @@ pub fn refstats(
         &cfg.zone,
         age,
     )?;
+    let EnvParts {
+        mut env,
+        mut victim,
+        ..
+    } = build_environment(cfg, base, seed, nominal_lead, &universe, &pool_counts(&slots))?;
     let st = spotlab_core::env::reference_stats(
         env.as_mut(),
         victim.as_mut(),
@@ -766,6 +774,10 @@ pub fn refstats(
         })).collect::<Vec<_>>(),
         "r_k_per_s": st.r_k.iter().map(|(k, r)| (k.to_string(), json!(r))).collect::<serde_json::Map<_, _>>(),
         "age_at_kill_s": st.age_at_kill_s,
+        "compositions_by_k": st.compositions.iter().map(|(k, v)| (k.to_string(), json!(v.iter().map(|c| json!({
+            "composition": c.pools.iter().map(|(p, n)| (p.to_string(), json!(n))).collect::<serde_json::Map<_, _>>(),
+            "count": c.count,
+        })).collect::<Vec<_>>()))).collect::<serde_json::Map<_, _>>(),
         "realized_h_per_instance_day": st.realized_h.iter().map(|(p, h)| (p.to_string(), json!(h))).collect::<serde_json::Map<_, _>>(),
     }))
 }
@@ -775,10 +787,14 @@ pub fn refstats(
 /// IP / RDMA sub-cap edges when the catalog gives either cap (an unknown one defaults to the
 /// total). Burstable types (`burst_gbps > baseline_gbps`, `burst_s > 0`; `[network].burst_s`
 /// overrides the catalog duration) also get the burst terms the driver applies at launch.
+///
+/// With P/D hand-offs over the NICs (`handoff.protocol`), the NIC names the hand-off protocol
+/// and per-flow cap, and always has both sub-caps (an unknown one at the NIC total).
 fn nic_of(
     ty: &spotlab_core::InstanceTypeSpec,
     cfg: &RunConfig,
     eff: f64,
+    handoff: &HandoffNet,
 ) -> Result<(NicTemplate, Option<NicBurst>), String> {
     let b = |g: f64| gbps_to_bytes(g) * eff;
     let burst_s = match &cfg.network.burst_s {
@@ -802,7 +818,7 @@ fn nic_of(
         .map_or(ty.nic_total_gbps, |t| t.baseline_gbps.min(ty.nic_total_gbps));
     let caps = &ty.nic_protocol_cap_gbps;
     let mut protocols = BTreeMap::new();
-    if caps.ip.is_some() || caps.rdma.is_some() {
+    if caps.ip.is_some() || caps.rdma.is_some() || handoff.protocol.is_some() {
         protocols.insert("ip".to_string(), b(caps.ip.unwrap_or(ty.nic_total_gbps)));
         protocols.insert("rdma".to_string(), b(caps.rdma.unwrap_or(ty.nic_total_gbps)));
     }
@@ -811,10 +827,99 @@ fn nic_of(
         latency: 0.0,
         protocols,
         default_protocol: None,
-        handoff_protocol: None,
+        handoff_protocol: handoff.protocol.clone(),
+        handoff_flow_cap: handoff.protocol.as_ref().and(handoff.cap),
     };
     nic.validate()?;
     Ok((nic, burst))
+}
+
+/// Resolved `[network].handoff_protocol` of a run (see the config module docs).
+#[derive(Clone, Debug)]
+pub struct HandoffNet {
+    /// NIC protocol of P/D hand-offs; `None` = off (IL's template-link route).
+    pub protocol: Option<String>,
+    /// Per-flow cap of one hand-off, bytes/s (× transport efficiency); `None` = uncapped.
+    pub cap: Option<f64>,
+    /// Manifest `components.handoff`.
+    pub info: Value,
+    pub warnings: Vec<String>,
+}
+
+/// Resolves `[network].handoff_protocol` for the candidate's roles: off for an aggregated
+/// candidate or `"off"`; `"auto"` = `"rdma"` when every role's type has a catalog RDMA sub-cap
+/// (EFA), else `"ip"`. The per-flow cap is min over roles of TP × the per-stream limit: IP the
+/// catalog single-flow limit outside a placement group; RDMA the catalog single-flow RDMA limit,
+/// else the per-GPU share of the RDMA sub-cap (or NIC total).
+pub fn handoff_net(requested: &str, plans: &[RolePlan], eff: f64) -> Result<HandoffNet, String> {
+    let pd = plans.iter().any(|p| p.role == Role::Prefill);
+    let mut warnings = Vec::new();
+    let (protocol, why) = match requested {
+        "off" => (None, "off".to_string()),
+        _ if !pd => (None, "aggregated candidate: no hand-offs".to_string()),
+        "auto" => {
+            if plans.iter().all(|p| p.ty.nic_protocol_cap_gbps.rdma.is_some()) {
+                (Some("rdma"), "auto: every role's type has a catalog RDMA (EFA) sub-cap".into())
+            } else {
+                (Some("ip"), "auto: a role's type has no catalog RDMA sub-cap".into())
+            }
+        }
+        "ip" | "rdma" => (Some(requested), "config".to_string()),
+        x => {
+            return Err(format!(
+                "network.handoff_protocol {x:?}: \"auto\", \"ip\", \"rdma\" or \"off\""
+            ))
+        }
+    };
+    let mut roles = Vec::new();
+    let mut cap: Option<f64> = None;
+    if let Some(proto) = protocol {
+        for p in plans {
+            let ty = &p.ty;
+            let caps = &ty.nic_protocol_cap_gbps;
+            let (sub_cap, per_stream, from) = if proto == "rdma" {
+                if caps.rdma.is_none() {
+                    warnings.push(format!(
+                        "network.handoff_protocol = \"rdma\": {} has no catalog RDMA sub-cap \
+                         (assumed the NIC total)",
+                        ty.name
+                    ));
+                }
+                let sub = caps.rdma.unwrap_or(ty.nic_total_gbps);
+                match ty.single_flow_gbps.rdma {
+                    Some(g) => (sub, Some(g), "catalog single_flow_gbps.rdma"),
+                    None => (sub, Some(sub / f64::from(ty.gpus)), "per-GPU share of the RDMA sub-cap"),
+                }
+            } else {
+                let sub = caps.ip.unwrap_or(ty.nic_total_gbps);
+                match ty.single_flow_gbps.ip {
+                    Some(g) => (sub, Some(g), "catalog single_flow_gbps.ip"),
+                    None => (sub, None, "none (no catalog IP single-flow limit)"),
+                }
+            };
+            let streams = p.cfg.tp;
+            let role_cap = per_stream.map(|g| gbps_to_bytes(g * f64::from(streams)) * eff);
+            if let Some(c) = role_cap {
+                cap = Some(cap.map_or(c, |x: f64| x.min(c)));
+            }
+            roles.push(json!({
+                "role": p.role.to_string(), "instance_type": ty.name,
+                "protocol_sub_cap_bytes_per_s": gbps_to_bytes(sub_cap) * eff,
+                "per_stream_gbps": per_stream, "per_stream_from": from, "streams": streams,
+                "flow_cap_bytes_per_s": role_cap,
+            }));
+        }
+    }
+    let info = json!({
+        "requested": requested, "resolved": protocol, "why": why,
+        "flow_cap_bytes_per_s": cap, "roles": roles,
+    });
+    Ok(HandoffNet {
+        protocol: protocol.map(str::to_string),
+        cap,
+        info,
+        warnings,
+    })
 }
 
 /// Event-conditioned runs (`process = event_conditioned`): the injected shock and the sorted
@@ -857,6 +962,50 @@ fn ec_ages(cfg: &RunConfig, base: &Path, seed: u64) -> Result<Option<EcAges>, St
     }))
 }
 
+/// Warm-start fleet slots per pool (active and standby; all exposed to the victim mapping).
+pub fn pool_counts(slots: &[InstanceSlot]) -> BTreeMap<PoolKey, u32> {
+    let mut m = BTreeMap::new();
+    for s in slots {
+        *m.entry(s.pool.clone()).or_default() += 1;
+    }
+    m
+}
+
+/// Observed victim compositions given k from the event arm's reference statistics
+/// (`process.age_file` with `compositions_by_k`, refstats.v1): `(composition, count)` in file
+/// order. `None` when there is no file or it carries no compositions.
+fn ec_observed_compositions(
+    age_file: Option<&Path>,
+    base: &Path,
+    k: u32,
+) -> Result<Option<Vec<(BTreeMap<PoolKey, u32>, f64)>>, String> {
+    let Some(f) = age_file else { return Ok(None) };
+    let path = resolve(base, f);
+    let v: Value = serde_json::from_str(
+        &std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?,
+    )
+    .map_err(|e| format!("{}: {e}", path.display()))?;
+    let Some(by_k) = v.get("compositions_by_k").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for c in by_k.get(&k.to_string()).and_then(Value::as_array).into_iter().flatten() {
+        let comp = c
+            .get("composition")
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("{}: composition entry {c} malformed", path.display()))?
+            .iter()
+            .map(|(p, n)| {
+                let n = n.as_u64().ok_or_else(|| format!("{}: count {n}", path.display()))?;
+                Ok((parse_pool(p)?, n as u32))
+            })
+            .collect::<Result<BTreeMap<_, _>, String>>()?;
+        let w = c.get("count").and_then(Value::as_f64).unwrap_or(0.0);
+        out.push((comp, w));
+    }
+    Ok(Some(out))
+}
+
 /// The environment components of a run (arch §5.2), all from `spotlab_core::env` except the
 /// test-only `scripted` process.
 pub struct EnvParts {
@@ -877,14 +1026,14 @@ fn to_json<T: serde::Serialize>(v: &T) -> Result<Value, String> {
 
 /// Builds the eviction process, victim mapping and availability model of `[environment]`
 /// (see the `run.v2` docs in [`super::config`]). `universe` is the run's sorted pool universe;
-/// `first_spot` the spot pool of the first role (default event-conditioned composition).
+/// `fleet_pools` the warm-start fleet slots per pool (event-conditioned composition checks).
 pub fn build_environment(
     cfg: &RunConfig,
     base: &Path,
     seed: u64,
     nominal_lead_s: f64,
     universe: &[PoolKey],
-    first_spot: &PoolKey,
+    fleet_pools: &BTreeMap<PoolKey, u32>,
 ) -> Result<EnvParts, String> {
     let e = &cfg.environment;
     let pc = &e.process;
@@ -1079,16 +1228,55 @@ pub fn build_environment(
         }
         "event_conditioned" => {
             let k = pc.k.ok_or("event_conditioned needs process.k")?;
-            let comp: BTreeMap<PoolKey, u32> = if pc.composition.is_empty() {
-                [(first_spot.clone(), k)].into_iter().collect()
-            } else {
-                pc.composition
+            // Victim composition given k (arch §6.4; review finding 2): explicit, else drawn
+            // (keyed `ec_victims`, CRN per (k, j)) from the reference statistics' observed
+            // cluster compositions, else, with a single exposed spot pool, all k there.
+            let (comp, comp_from): (BTreeMap<PoolKey, u32>, &str) = if !pc.composition.is_empty() {
+                let c = pc
+                    .composition
                     .iter()
                     .map(|(p, n)| Ok((parse_pool(p)?, *n)))
-                    .collect::<Result<_, String>>()?
+                    .collect::<Result<_, String>>()?;
+                (c, "config")
+            } else if let Some(opts) = ec_observed_compositions(pc.age_file.as_deref(), base, k)? {
+                let c = spotlab_core::env::ec_pick_composition(seed, k, pc.j, &opts).ok_or_else(|| {
+                    format!(
+                        "event_conditioned k = {k}: the reference statistics observed no shock \
+                         cluster with k victims"
+                    )
+                })?;
+                (c.clone(), "refstats")
+            } else {
+                let spot: Vec<&PoolKey> = fleet_pools
+                    .keys()
+                    .filter(|p| p.market == Market::Spot)
+                    .collect();
+                match spot.as_slice() {
+                    [p] => ([((*p).clone(), k)].into_iter().collect(), "single_spot_pool"),
+                    _ => {
+                        return Err(format!(
+                            "event_conditioned k = {k}: the fleet has {} spot pools; give \
+                             process.composition or an age_file with compositions_by_k \
+                             (spotlab-refstats)",
+                            spot.len()
+                        ))
+                    }
+                }
             };
-            for p in comp.keys() {
+            for (p, n) in &comp {
                 in_universe(p, "event_conditioned composition")?;
+                if p.market != Market::Spot {
+                    return Err(format!(
+                        "event_conditioned composition: pool {p} is not a spot pool"
+                    ));
+                }
+                let have = fleet_pools.get(p).copied().unwrap_or(0);
+                if *n > have {
+                    return Err(format!(
+                        "event_conditioned composition: pool {p} has {have} exposed spot \
+                         instances, fewer than its {n} victims (k = {k})"
+                    ));
+                }
             }
             let t0 = pc.t0_s.unwrap_or_else(|| {
                 ec_t0(seed, k, pc.j, cfg.windows.t_warm_s, cfg.windows.t_end_s)
@@ -1098,6 +1286,7 @@ pub fn build_environment(
                 "name": "event_conditioned", "k": k, "j": pc.j, "t0_s": t0,
                 "event_id": spotlab_core::env::ec_event_id(seed, k, pc.j),
                 "composition": comp.iter().map(|(p, n)| (p.to_string(), json!(n))).collect::<serde_json::Map<_, _>>(),
+                "composition_from": comp_from,
             });
             (Box::new(ec), info)
         }
@@ -1121,8 +1310,11 @@ pub fn build_environment(
     };
     let (availability, ainfo): (Box<dyn Availability>, Value) = match e.availability.as_str() {
         "always" => {
-            if e.unavailable.is_some() || e.launch.is_some() {
-                return Err("availability \"always\" takes no unavailable / launch keys".into());
+            if e.unavailable.is_some() || e.launch.is_some() || e.availability_window_start.is_some() {
+                return Err(
+                    "availability \"always\" takes no unavailable / launch / availability_window_start keys"
+                        .into(),
+                );
             }
             (Box::new(AlwaysAvailable), json!({ "name": "always" }))
         }
@@ -1144,15 +1336,25 @@ pub fn build_environment(
                 Some(l) => (l.spot, l.on_demand, l.respect_cap),
                 None => Default::default(),
             };
+            let window_start = e
+                .availability_window_start
+                .as_deref()
+                .map(str::parse::<WindowStart>)
+                .transpose()?
+                .unwrap_or_default();
             let spec = WindowedSpec {
                 nominal_lead_s,
+                window_start,
                 fallback,
                 spot,
                 on_demand,
                 respect_cap: e.launch.is_none() || respect_cap,
             };
             let w = Windowed::new(spec.clone(), seed).map_err(|err| err.to_string())?;
-            (Box::new(w), json!({ "name": "windowed", "spec": to_json(&spec)? }))
+            (
+                Box::new(w),
+                json!({ "name": "windowed", "window_start": to_json(&window_start)?, "spec": to_json(&spec)? }),
+            )
         }
         a => return Err(format!("availability model {a:?}: expected \"windowed\" or \"always\"")),
     };
@@ -1311,6 +1513,7 @@ pub fn manifest(
         "replace_at": cfg.candidate.replace_at,
         "weight_load": info.weight_load,
         "engine": info.engines,
+        "handoff": info.handoff,
     });
     let mut m = json!({
         "schema": "run.v2", "run_id": run_id, "experiment": cfg.experiment,

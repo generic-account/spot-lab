@@ -1,7 +1,9 @@
 //! SPOTLAB: tests for the SpotLab engine patches (arch.md §11.2): 1 (first
 //! token delivery under P/D), 3 (`add_worker_at` / `join_worker_at`), 5
 //! (`take_unstarted`), 4 (driver flows), 6 (`Engine::memory`), 10 (`cancel_request`) and 11
-//! (committed tokens), 14 (per-pool P/D scheduler configs). A child module of the
+//! (committed tokens), 2 and 2b (step pricer; per-rank DP-attention
+//! batches), 14 (per-pool P/D scheduler configs), 15 (hand-off flow records,
+//! NIC hand-off per-flow cap). A child module of the
 //! engine, so it can look inside workers' queues.
 
 use super::*;
@@ -646,10 +648,9 @@ fn p2_added_workers_use_the_pricer() {
         .all(|i| i.worker_id == w && i.iteration_time == 0.5));
 }
 
-/// A measured speculative table and a pricer cannot both price steps, and
-/// DP-attention replicas need per-rank batches (patch 2b).
+/// A measured speculative table and a pricer cannot both price steps.
 #[test]
-fn p2_rejects_measured_cost_and_dp_attention() {
+fn p2_rejects_measured_cost() {
     use crate::config::{AcceptanceModel, GammaPolicy, MeasuredCostConfig, SpeculativeConfig};
     let mut e = priced(Some(MockPricer::new(0.1)), 1);
     let spec = SpeculativeConfig {
@@ -665,18 +666,138 @@ fn p2_rejects_measured_cost_and_dp_attention() {
     };
     let err = e.enable_speculative(spec, 1).unwrap_err();
     assert!(err.contains("mutually exclusive"), "{err}");
+}
 
-    let mut c = priced_cluster(Some(MockPricer::new(0.1)), 1);
+// ----------------------------------------------------------------------
+// Patch 2b: per-rank batches for DP-attention replicas
+
+/// A rank-aware pricer: each rank costs `base + per_prefill_token × new
+/// prompt tokens + per_decode_row × decode rows` (an idle rank nothing),
+/// and the lockstep pass the slowest rank, as AISim prices an attention-DP
+/// group.
+#[derive(Debug, Default)]
+struct RankPricer {
+    seen: std::sync::Mutex<Vec<Vec<crate::compute::RankBatch>>>,
+}
+
+impl RankPricer {
+    fn rank_s(r: &crate::compute::RankBatch) -> f64 {
+        if r.is_empty() {
+            return 0.0;
+        }
+        0.01 + 1e-5 * r.sum_prefill_tokens as f64 + 1e-3 * r.num_decode_requests as f64
+    }
+}
+
+impl crate::compute::StepPricer for RankPricer {
+    fn step_time_s(&self, ranks: &[crate::compute::RankBatch]) -> Result<f64, String> {
+        self.seen.lock().unwrap().push(ranks.to_vec());
+        Ok(ranks.iter().map(Self::rank_s).fold(0.0, f64::max))
+    }
+}
+
+/// A `tp`-rank DP-attention replica priced by `pricer`.
+fn dp_priced(pricer: std::sync::Arc<dyn crate::compute::StepPricer>, tp: u32) -> Engine {
+    let mut c = cluster(1, 8);
     c.parallel = ParallelConfig {
-        tp: 2,
+        tp,
         ep: 1,
         dp_attention: true,
     };
-    assert!(c.validate().unwrap_err().contains("2b"));
-    let err = Topology::aggregated(c, model(), scheduler(16))
-        .err()
-        .unwrap();
-    assert!(err.contains("2b"), "{err}");
+    c.pricer = Some(pricer);
+    c.validate().unwrap();
+    Engine::new(
+        Topology::aggregated(c, model(), scheduler(16))
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    )
+}
+
+/// Each rank's batch holds only the requests that rank scheduled; every
+/// rank gets an entry, idle ones empty, in one call per lockstep pass, and
+/// the pass takes the pricer's time (its max over ranks), with no
+/// roofline attention skew on top.
+#[test]
+fn p2b_dp_attention_prices_each_rank_from_its_own_batch() {
+    let pricer = std::sync::Arc::new(RankPricer::default());
+    let mut e = dp_priced(pricer.clone(), 2);
+    // Round-robin over the ranks: a and c on rank 0, b on rank 1.
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 3));
+    e.submit(Request::new("b".into(), 0, 0.0, 128, 3));
+    e.submit(Request::new("c".into(), 0, 0.0, 256, 3));
+    let outcomes = run(&mut e);
+    let iters = iterations(&outcomes);
+    let seen = pricer.seen.lock().unwrap();
+    assert!(seen.iter().all(|ranks| ranks.len() == 2), "one entry per rank");
+    // The first pass prefills every prompt on its own rank.
+    assert_eq!(
+        (seen[0][0].num_prefill_requests, seen[0][0].sum_prefill_tokens),
+        (2, 512 + 256)
+    );
+    assert_eq!(
+        (seen[0][1].num_prefill_requests, seen[0][1].sum_prefill_tokens),
+        (1, 128)
+    );
+    // Then the decodes: two rows on rank 0, one on rank 1.
+    assert_eq!(seen[1][0].decode_contexts, vec![513, 257]);
+    assert_eq!(seen[1][1].decode_contexts, vec![129]);
+    // The pass is the pricer's answer: the slowest rank, nothing added.
+    assert_eq!(iters.len(), seen.len());
+    for (it, ranks) in iters.iter().zip(seen.iter()) {
+        let expected = ranks.iter().map(RankPricer::rank_s).fold(0.0, f64::max);
+        assert_eq!(it.iteration_time, expected);
+    }
+    assert_eq!(iters[0].iteration_time, 0.01 + 1e-5 * 768.0);
+    assert_eq!(completions(&outcomes).len(), 3);
+    drop(seen);
+
+    // One request: rank 1 idles, and is still priced as a rank.
+    let pricer = std::sync::Arc::new(RankPricer::default());
+    let mut e = dp_priced(pricer.clone(), 4);
+    e.submit(Request::new("a".into(), 0, 0.0, 64, 2));
+    run(&mut e);
+    let seen = pricer.seen.lock().unwrap();
+    assert!(!seen.is_empty());
+    for ranks in seen.iter() {
+        assert_eq!(ranks.len(), 4);
+        assert!(!ranks[0].is_empty());
+        assert!(ranks[1..].iter().all(|r| r.is_empty()));
+    }
+}
+
+/// Under speculation the pricer's time stands: no drafter overhead and no
+/// lockstep attention skew (`prices_linearly`), and the draft planner's
+/// verify costs are priced per rank too.
+#[test]
+fn p2b_dp_attention_speculative_steps_take_the_pricer_time() {
+    use crate::config::{AcceptanceModel, GammaPolicy, SpeculativeConfig};
+    let pricer = MockPricer::new(0.125);
+    let mut e = dp_priced(pricer.clone(), 2);
+    e.enable_speculative(
+        SpeculativeConfig {
+            gamma: 3,
+            acceptance: AcceptanceModel::Constant { alpha: 0.6 },
+            policy: GammaPolicy::GoodputBudget,
+            measured_cost: None,
+            switch: Default::default(),
+            drafter: None,
+        },
+        7,
+    )
+    .unwrap();
+    for (i, prompt) in [300u32, 900, 40].iter().enumerate() {
+        e.submit(Request::new(format!("r{i}"), 0, 0.0, *prompt, 24));
+    }
+    let outcomes = run(&mut e);
+    let iters = iterations(&outcomes);
+    assert!(iters.len() > 2);
+    assert!(iters.iter().all(|it| it.iteration_time == 0.125));
+    let seen = pricer.seen.lock().unwrap();
+    assert!(seen.iter().all(|ranks| ranks.len() == 2));
+    // Some pass verified drafts: decode rows beyond one per request.
+    assert!(seen.iter().flatten().any(|r| {
+        r.num_decode_requests as usize > r.decode_contexts.len()
+    }));
 }
 
 // ----------------------------------------------------------------------
@@ -1324,6 +1445,130 @@ fn p4_handoffs_cross_the_nics_when_the_nic_names_a_protocol() {
     let done = completions(&run(&mut e));
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].num_output_tokens, 8);
+}
+
+// ----------------------------------------------------------------------
+// Patch 15: hand-off flow records and the NIC hand-off per-flow cap
+
+/// A P/D engine (one prefill, one decode worker, one GPU per node) whose
+/// NICs carry `extra` (e.g. a hand-off protocol and cap).
+fn disagg_nic(extra: &str) -> Engine {
+    let nic = format!("{NIC}{extra}");
+    let mut c = cluster(1, 1);
+    c.hardware.memory = Some(toml::from_str(&nic).unwrap());
+    let topo = DisaggTopology {
+        prefill: c.clone(),
+        decode: c,
+        kv_link_bw: Some(1e12),
+    };
+    Engine::new(
+        Topology::from_disagg(&topo, model(), scheduler(16))
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    )
+}
+
+fn handoffs(outcomes: &[StepOutcome]) -> Vec<HandoffFlow> {
+    outcomes.iter().flat_map(|o| o.handoffs.iter().cloned()).collect()
+}
+
+/// Over the NICs a hand-off runs at the source NIC's per-flow cap; its
+/// flow record (start, end, bytes, outcome) is reported when it drains.
+#[test]
+fn p15_nic_handoff_is_capped_and_recorded() {
+    let mut e = disagg_nic("handoff_protocol = \"rdma\"\nhandoff_flow_cap = 1e8\n");
+    assert!(e.memory().lock().unwrap().handoff_via_nics(0, 1));
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 8));
+    let outcomes = run(&mut e);
+    let done = completions(&outcomes);
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].num_output_tokens, 8);
+    let h = handoffs(&outcomes);
+    assert_eq!(h.len(), 1);
+    let f = &h[0];
+    assert_eq!((f.request_id.as_str(), f.from, f.to), ("a", 0, 1));
+    assert!(f.via_nics);
+    assert_eq!(f.outcome, Some(HandoffEnd::Delivered));
+    assert_eq!(f.bytes, model().kv_storage_bytes(512));
+    assert_eq!(f.bytes, e.handoff_stats().bytes);
+    let end = f.end.unwrap();
+    assert!(close(end - f.start, f.bytes as f64 / 1e8), "{f:?}");
+    assert!(close(end, done[0].first_token_time));
+    assert!(e.handoff_flows_in_flight().is_empty());
+}
+
+/// Default behavior: without a NIC hand-off protocol the cap is ignored
+/// and the hand-off keeps its template route (records are still made).
+#[test]
+fn p15_cap_without_handoff_protocol_changes_nothing() {
+    let mut capped = disagg_nic("handoff_flow_cap = 1e3\n");
+    let mut plain = disagg_nic("");
+    for e in [&mut capped, &mut plain] {
+        e.submit(Request::new("a".into(), 0, 0.0, 512, 8));
+    }
+    let (oc, op) = (run(&mut capped), run(&mut plain));
+    let (hc, hp) = (handoffs(&oc), handoffs(&op));
+    assert_eq!(hc.len(), 1);
+    assert!(!hc[0].via_nics);
+    assert_eq!(hc, hp);
+    assert!(hc[0].end.unwrap() - hc[0].start < 1.0);
+    assert_eq!(
+        completions(&oc)[0].completion_time,
+        completions(&op)[0].completion_time
+    );
+}
+
+/// The source killed mid-transfer: the flow record ends `SourceKilled`
+/// at the kill and the request fails without its first token.
+#[test]
+fn p15_source_kill_ends_the_handoff_record() {
+    let mut e = disagg_nic("handoff_protocol = \"rdma\"\nhandoff_flow_cap = 1e6\n");
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 8));
+    while e.handoffs_in_flight() == 0 {
+        e.step().unwrap();
+    }
+    let open = e.handoff_flows_in_flight();
+    assert_eq!(open.len(), 1);
+    assert_eq!((open[0].end, open[0].outcome), (None, None));
+    let kill_at = e.current_time();
+    e.kill_worker(e.entry_pool(), WorkerId(0)).unwrap();
+    let out = e.step().unwrap();
+    assert_eq!(out.failed.len(), 1);
+    assert_eq!(out.failed[0].request.num_output_tokens, 0);
+    assert_eq!(out.handoffs.len(), 1);
+    assert_eq!(out.handoffs[0].outcome, Some(HandoffEnd::SourceKilled));
+    assert!(close(out.handoffs[0].end.unwrap(), kill_at));
+    assert!(e.handoff_flows_in_flight().is_empty());
+}
+
+/// Hand-offs between GPUs of one node stay on the node's links even when
+/// its NIC names a hand-off protocol.
+#[test]
+fn p15_same_node_handoff_stays_intra_node() {
+    let mut c = cluster(2, 2);
+    c.hardware.memory = Some(
+        toml::from_str(&format!(
+            "{NIC}handoff_protocol = \"rdma\"\nhandoff_flow_cap = 1e3\n\
+             [[links]]\nname = \"nvlink\"\nfrom = \"gpu\"\nto = \"switch\"\nbandwidth = 4.5e11\n"
+        ))
+        .unwrap(),
+    );
+    let e = Engine::new(
+        Topology::aggregated(c, model(), scheduler(16))
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    );
+    let mut g = e.memory().lock().unwrap();
+    assert_eq!(g.node_of(0), g.node_of(1));
+    assert!(!g.handoff_via_nics(0, 1));
+    let nic = g.nic(0).unwrap().clone();
+    let nic_edges: Vec<_> = [&nic.tx, &nic.rx]
+        .iter()
+        .flat_map(|s| s.protocols.values().copied().chain([s.total]))
+        .collect();
+    let path = g.handoff_path(0, 1).unwrap();
+    assert!(!path.edges.is_empty());
+    assert!(path.edges.iter().all(|x| !nic_edges.contains(x)), "{path:?}");
 }
 
 // ----------------------------------------------------------------------

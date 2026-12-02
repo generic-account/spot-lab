@@ -1004,6 +1004,88 @@ fn scripted_event_overprovision_fallback() {
     assert_no_dup_or_loss(&d);
 }
 
+/// Smoke-test fix B: with no possible provider kill in the refund tail (no pending kill, no
+/// environment event before t_end + H) the run stops at t_end; bills are identical to the
+/// full-tail run. A notice whose kill lands in the tail keeps the tail.
+#[test]
+fn idle_refund_tail_is_skipped_with_identical_bills() {
+    let run = |events: Vec<PoolEvent>, skip: bool| {
+        let f = Fx {
+            fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+            reqs: busy_reqs(200, 0.0, 1.0),
+            max_num_seqs: 8,
+            events,
+            t_end: 400.0,
+            ..Fx::default()
+        };
+        let mut d = driver(f, Box::new(Drain::default()));
+        d.skip_idle_tail = skip;
+        let out = d.run().unwrap();
+        let a = out.driver.artifacts(false);
+        let bills: Vec<serde_json::Value> = a.instances.iter().map(|i| i["bill"].clone()).collect();
+        (out.sim_end, a.summary["bill"].clone(), bills)
+    };
+    // Event at 100 (kill at 220, replacement young and alive at t_end): nothing in the tail.
+    let ev1 = || vec![ev(11, 100.0, spot_pool(), 1.0)];
+    let (end_skip, b_skip, i_skip) = run(ev1(), true);
+    let (end_full, b_full, i_full) = run(ev1(), false);
+    assert_eq!(b_skip, b_full);
+    assert_eq!(i_skip, i_full);
+    assert!(end_skip < end_full && end_full >= 400.0 + 3600.0, "{end_skip} {end_full}");
+    // A second notice at 350 on the young replacement: its kill at 470 resolves a refund in
+    // the tail, so the tail is kept (and the bills still agree).
+    let ev2 = || vec![ev(11, 100.0, spot_pool(), 1.0), ev(12, 350.0, spot_pool(), 1.0)];
+    let (end_skip, b_skip, i_skip) = run(ev2(), true);
+    let (_, b_full, i_full) = run(ev2(), false);
+    assert!(end_skip >= 470.0, "{end_skip}");
+    assert_eq!(b_skip, b_full);
+    assert_eq!(i_skip, i_full);
+    assert!(b_skip["refunded"].as_f64().unwrap() > 0.0, "{b_skip}");
+}
+
+/// Smoke-test fix A: Drain and Replay replace a killed standby with a standby (like-for-like),
+/// not an active instance.
+#[test]
+fn drain_and_replay_replace_standby_with_standby() {
+    for policy in [Box::new(Drain::default()) as Box<dyn RecoveryPolicy>, Box::new(Replay::default())] {
+        let d = scripted(policy, vec![active(Market::Spot), active(Market::OnDemand), standby(Market::Spot)]);
+        let k2 = kinds(&d, 2);
+        assert!(k2.contains(&(100.0, "notice")) && k2.contains(&(220.0, "kill")), "{k2:?}");
+        let new: Vec<_> = d.instances().filter(|i| i.id().0 >= 3).collect();
+        assert_eq!(new.len(), 2);
+        let sb: Vec<_> = new.iter().filter(|i| i.standby).collect();
+        assert_eq!(sb.len(), 1, "one replacement standby");
+        assert_eq!(sb[0].state, LifecycleState::Standby);
+        assert_eq!(sb[0].cause_instance, Some(InstanceId(2)));
+        let act = new.iter().find(|i| !i.standby).unwrap();
+        assert_eq!(act.cause_instance, Some(InstanceId(0)));
+        assert_no_dup_or_loss(&d);
+    }
+}
+
+/// Review finding 7: a standby noticed during its promotion latency never joins (its
+/// PromoteDone is voided by the notice).
+#[test]
+fn notice_during_promotion_voids_promote_done() {
+    let f = Fx {
+        fleet: vec![active(Market::Spot), active(Market::OnDemand), standby(Market::OnDemand)],
+        reqs: busy_reqs(200, 0.0, 1.0),
+        max_num_seqs: 8,
+        // 11 notices 0 → standby 2 promoted (PromoteDone due at 130); 12 notices 1 and 2 at 110.
+        events: vec![ev(11, 100.0, spot_pool(), 1.0), ev(12, 110.0, od_pool(), 1.0)],
+        t_end: 400.0,
+        ..Fx::default()
+    };
+    let d = driver(f, Box::new(OverprovisionFallback::new(true))).run().unwrap().driver;
+    let k = kinds(&d, 2);
+    assert!(k.contains(&(100.0, "promote")) && k.contains(&(110.0, "notice")), "{k:?}");
+    assert!(!k.iter().any(|(_, e)| *e == "ready_join"), "{k:?}");
+    let sb = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
+    assert_eq!(sb.promoted_s, None);
+    assert!(!sb.phys.timeline.transitions.iter().any(|(_, s)| *s == LifecycleState::Serving));
+    assert_no_dup_or_loss(&d);
+}
+
 /// OverprovisionFallback falls back to on-demand when spot is unavailable.
 #[test]
 fn overprovision_fallback_on_demand_when_spot_unavailable() {
@@ -1017,7 +1099,7 @@ fn overprovision_fallback_on_demand_when_spot_unavailable() {
         ..Fx::default()
     };
     let mut d = driver(f, Box::new(OverprovisionFallback::new(true)));
-    d.avail = Box::new(Windowed::new(WindowedSpec { nominal_lead_s: 120.0, fallback: Default::default(), spot: Default::default(), on_demand: Default::default(), respect_cap: true }, 42).unwrap());
+    d.avail = Box::new(Windowed::new(WindowedSpec { nominal_lead_s: 120.0, window_start: spotlab_core::env::WindowStart::Kill, fallback: Default::default(), spot: Default::default(), on_demand: Default::default(), respect_cap: true }, 42).unwrap());
     let d = d.run().unwrap().driver;
     let r = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
     assert_eq!(r.phys.market, Market::OnDemand);
@@ -1470,7 +1552,7 @@ fn causes_on_launch_promote_and_retried_launch() {
         ..Fx::default()
     };
     let mut d = driver(f, Box::new(Drain::default()));
-    d.avail = Box::new(Windowed::new(WindowedSpec { nominal_lead_s: 120.0, fallback: Default::default(), spot: Default::default(), on_demand: Default::default(), respect_cap: true }, 42).unwrap());
+    d.avail = Box::new(Windowed::new(WindowedSpec { nominal_lead_s: 120.0, window_start: spotlab_core::env::WindowStart::Kill, fallback: Default::default(), spot: Default::default(), on_demand: Default::default(), respect_cap: true }, 42).unwrap());
     let d = d.run().unwrap().driver;
     let refused = d.instance_events().iter().find(|e| e.kind == "launch_unavailable").unwrap();
     assert_eq!(refused.event_id, Some(EventId(3)));
@@ -1595,6 +1677,57 @@ fn notice_during_weight_load_cancels_the_flow() {
     let r = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
     assert!(r.ready_s.is_none());
     assert!(d.trace.iter().any(|s| s.starts_with("flow_cancel:wl:2:")));
+}
+
+/// Review finding 8: transfer is part of bill.total (and so of J); a completed weight load
+/// bills all its bytes and a cancelled one the bytes it moved, at the same-zone price (the
+/// cross-zone price is set too, and differs, so a misclassified path would show).
+#[test]
+fn transfer_cost_in_bill_total_and_cancelled_flows_bill_moved_bytes() {
+    use spotlab_core::provider::BYTES_PER_GB;
+    let price = |d: &mut Driver| {
+        d.provider.transfer.same_zone_per_gb = 0.02;
+        d.provider.transfer.cross_zone_per_gb_each_way = 0.5;
+    };
+    let total_without_transfer = |b: &serde_json::Value| {
+        ["serving", "idle", "standby", "startup", "noticed"].iter().map(|k| b[*k].as_f64().unwrap()).sum::<f64>()
+            - b["refunded"].as_f64().unwrap()
+    };
+    // Completed: 10 GB.
+    let f = flow_fx(vec![active(Market::Spot), active(Market::OnDemand)], vec![ev(1, 10.0, spot_pool(), 1.0)]);
+    let mut d = driver(f, Box::new(Drain::default()));
+    price(&mut d);
+    let d = d.run().unwrap().driver;
+    let s = d.artifacts(false).summary;
+    let want = 10e9 / BYTES_PER_GB * 0.02;
+    let b = &s["bill"];
+    assert!(close(b["transfer"].as_f64().unwrap(), want), "{b}");
+    assert!(close(s["transfer_cost"].as_f64().unwrap(), want));
+    assert!(close(b["total"].as_f64().unwrap(), total_without_transfer(b) + want), "{b}");
+    let daily: f64 = s["daily"].as_array().unwrap().iter().map(|x| x["cost"].as_f64().unwrap()).sum();
+    assert!(close(daily, b["total"].as_f64().unwrap()), "{daily} vs {b}");
+    // Cancelled at 16 after 1 s at 5 GB/s: 5 GB moved and billed.
+    let mut f = flow_fx(
+        vec![active(Market::Spot), active(Market::OnDemand)],
+        vec![ev(1, 10.0, spot_pool(), 1.0), ev(2, 16.0, spot_pool(), 1.0)],
+    );
+    f.notice = Some(Arc::new(LeadFirstZero(Mutex::new(true))));
+    let mut d = driver(f, Box::new(Drain::default()));
+    price(&mut d);
+    let d = d.run().unwrap().driver;
+    let x = &d.flows()[0];
+    assert!(x.cancelled && x.moved == Some(5_000_000_000), "{x:?}");
+    let a = d.artifacts(false);
+    assert_eq!(a.flows[0]["bytes_moved"], 5_000_000_000u64);
+    let b = &a.summary["bill"];
+    let moved_cost: f64 = d
+        .flows()
+        .iter()
+        .map(|f| f.moved.unwrap_or(if f.end.is_some() { f.bytes } else { 0 }) as f64 / BYTES_PER_GB * 0.02)
+        .sum();
+    assert!(moved_cost > 5e9 / BYTES_PER_GB * 0.02 - 1e-9);
+    assert!(close(b["transfer"].as_f64().unwrap(), moved_cost), "{b}");
+    assert!(close(b["total"].as_f64().unwrap(), total_without_transfer(b) + moved_cost), "{b}");
 }
 
 /// Burstable NIC: the replacement's node NIC runs at the burst rate from launch for burst_s,

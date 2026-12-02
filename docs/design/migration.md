@@ -291,3 +291,10 @@ At notice, `migrate` every running decode request, per source, in value-density 
   - Engine-produced reports are dispatched after the engine step (arch §8.2 step 1).
   - Refusals detected while applying actions (`Precondition`, `NoCapacity` at `begin`) are dispatched right after that callback's actions are applied, at the same t, before the next §8.2 step (same recursion rule as `on_failed`).
 - **`by_name(name, params, inputs: &PolicyInputs)`.** `PolicyInputs` carries the fitted output-length survival.
+
+## Amendment A1 (2026-12-02, from the speculative-decoding design v2 §3.8)
+
+When speculative decoding is enabled on the destination pool:
+
+- **Delivery step 3** also sets `req.spec_pad = true`, so the first destination decode is padded: zero valid drafts, commits 1.
+- **Shell sizing** at begin and at top-up is `blocks_for_context(n + 1 + nextn + L_ahead)` instead of `n + 1`, so "admission cannot fail" still holds.

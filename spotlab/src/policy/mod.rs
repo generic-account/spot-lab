@@ -145,7 +145,9 @@ struct Replacer {
 impl Replacer {
     fn replace(&mut self, ctx: &mut dyn Ctx, inst: InstanceId) {
         if let Some(v) = ctx.instance(inst) {
-            launch_or_retry(ctx, &mut self.retries, replacement_of(&v, false, false));
+            // Like-for-like: a lost standby is replaced by a standby (same weight residency).
+            let req = replacement_of(&v, v.standby, v.standby && v.weights_resident);
+            launch_or_retry(ctx, &mut self.retries, req);
         }
     }
 

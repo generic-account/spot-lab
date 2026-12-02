@@ -39,6 +39,9 @@ LH_MIN_LOSSES = 30
 LH_MIN_CYCLES = 20
 LH_CI_HALFWIDTH = 0.05
 MIN_REPS_PER_SPLIT = 10
+# First-order k coverage (arch §6.4): every k carrying ≥ this share of the total shock-cluster
+# rate must be covered by event-conditioned pairs; a larger uncovered share marks J a lower bound.
+K_COVERAGE_MIN_SHARE = 0.01
 
 
 # ---------------------------------------------------------------------------- helpers
@@ -53,6 +56,53 @@ def ok_rows(df: pd.DataFrame, mode: Optional[str] = None, split: Optional[str] =
     if split is not None:
         m &= df["split"].eq(split)
     return df[m]
+
+
+def spot_free_mask(df: pd.DataFrame) -> pd.Series:
+    """Rows of spot-free candidates (no spot instances, no spot standby in any role): the
+    environment cannot touch them, so the planner plans no failure-mode runs for them."""
+    m = pd.Series(True, index=df.index)
+    any_role = pd.Series(False, index=df.index)
+    for role in ("aggregated", "prefill", "decode"):
+        sf = f"{role}_spot_fraction"
+        if sf not in df.columns:
+            continue
+        has = df[sf].notna()
+        any_role |= has
+        sb = df[f"{role}_standby"].fillna(0) if f"{role}_standby" in df.columns else 0
+        mk = df[f"{role}_standby_market"].fillna("spot") if f"{role}_standby_market" in df.columns else "spot"
+        hit = (df[sf].fillna(0) > 0) | ((sb > 0) & (mk != "on_demand"))
+        m &= ~(has & hit)
+    return m & any_role
+
+
+def with_spot_free(df: pd.DataFrame) -> pd.DataFrame:
+    """Adds, for every long-horizon cell, the failure-free rows of spot-free candidates from its
+    paired failure-free cell as long-horizon rows (identical runs: same t_end and seeds, nothing
+    to kill), so c_F, regret, Pareto and CVaR include the all-on-demand option. Marked
+    ``spot_free_substitute``."""
+    if "mode" not in df.columns or not (df["mode"] == "long_horizon").any():
+        return df
+    lh = df[df["mode"] == "long_horizon"]
+    ff = df[(df["mode"] == "failure_free") & spot_free_mask(df)]
+    have = set(zip(lh["meta_cell"], lh[cand_col(df)]))
+    extra = []
+    for (cell, ff_cell), g in lh.groupby(["meta_cell", "meta_ff_cell"]):
+        rows = ff[ff["meta_cell"] == ff_cell].copy()
+        rows = rows[[(cell, c) not in have for c in rows[cand_col(df)]]]
+        if not len(rows):
+            continue
+        rows["mode"] = "long_horizon"
+        rows["meta_mode"] = "long_horizon"
+        rows["meta_cell"] = cell
+        rows["meta_ff_cell"] = ff_cell
+        for col in ("meta_regime_cycles", "meta_expected_losses", "meta_axes"):
+            if col in g.columns:
+                rows[col] = g[col].iloc[0]
+        rows["provider_losses"] = 0.0
+        rows["spot_free_substitute"] = True
+        extra.append(rows)
+    return pd.concat([df, *extra], ignore_index=True) if extra else df
 
 
 def J_of(rows: pd.DataFrame, slo: str) -> float:
@@ -207,6 +257,10 @@ class FirstOrder:
     N: float
     T: float
     tail_rate_uncovered: float
+    # Uncovered share of the total cluster rate Σ_k r_k, and whether it exceeds the threshold
+    # (then J omits material event mass: J is reported as a lower bound, finding 6).
+    tail_share_uncovered: float = 0.0
+    lower_bound: bool = False
     label: str = "first-order"
 
 
@@ -218,8 +272,14 @@ def first_order(
     *,
     resamples: int = 2000,
     seed: int = 0,
+    uncovered_threshold: float = K_COVERAGE_MIN_SHARE,
 ) -> FirstOrder:
     """Ĉ = C_ff + T Σ_k r_k ΔC_k and N̂ = N_ff + T Σ_k r_k ΔN_k, J = Ĉ/N̂ (arch §6.4).
+
+    k values of ``r_k`` without pairs are uncovered: their rate is reported
+    (``tail_rate_uncovered``, ``tail_share_uncovered``) and, when the share exceeds
+    ``uncovered_threshold``, J is flagged ``lower_bound`` (each omitted event adds cost and
+    removes SLO units, so the omitted terms would raise J).
 
     ``ff``: failure-free ok rows of one candidate in one cell (one split).
     ``pairs``: event-conditioned ok rows of the same candidate/cell/split, both arms, with
@@ -229,6 +289,8 @@ def first_order(
     """
     n_col = f"n_slo__{slo}"
     T = float((ff["t_end_s"] - ff["t_warm_s"]).iloc[0])
+    if not len(pairs):
+        pairs = pd.DataFrame(columns=["pair_id", "arm", "k", "cost", n_col])
     base = pairs[pairs["arm"] == "base"].set_index("pair_id")
     ev = pairs[pairs["arm"] == "event"].set_index("pair_id")
     common = base.index.intersection(ev.index)
@@ -242,6 +304,8 @@ def first_order(
     ks = sorted(d["k"].unique()) if len(d) else []
     covered = set(ks)
     tail = float(sum(v for k, v in r_k.items() if k not in covered))
+    total_rate = float(sum(v for v in r_k.values() if v > 0))
+    tail_share = tail / total_rate if total_rate > 0 else 0.0
     ffC = ff["cost"].to_numpy(float)
     ffN = ff[n_col].to_numpy(float)
     groups = {k: (d.loc[d["k"] == k, "dC"].to_numpy(float), d.loc[d["k"] == k, "dN"].to_numpy(float)) for k in ks}
@@ -269,14 +333,28 @@ def first_order(
     b = np.asarray(boots, float)
     b = b[np.isfinite(b)]
     lo, hi = (float(np.quantile(b, 0.025)), float(np.quantile(b, 0.975))) if len(b) else (math.nan, math.nan)
-    return FirstOrder(Estimate(J, lo, hi, len(ffC), "stratified-bootstrap"), C, N, T, tail)
+    return FirstOrder(Estimate(J, lo, hi, len(ffC), "stratified-bootstrap"), C, N, T, tail,
+                      tail_share, bool(tail_share > uncovered_threshold))
+
+
+def ec_rows_of_cell(ec: pd.DataFrame, cell: Mapping) -> pd.DataFrame:
+    """Event-conditioned rows of one plan cell: event arms carry the cell's ``ec_cell``; base
+    arms carry ``ec_base_cell`` (hazard-free, shared across hazard cells; older plans: the same
+    key) and are matched to the cell's event arms by pair_id."""
+    ev = ec[(ec["meta_cell"] == cell["ec_cell"]) & (ec["arm"] == "event")]
+    base_cell = cell.get("ec_base_cell") or cell["ec_cell"]
+    base = ec[(ec["meta_cell"] == base_cell) & (ec["arm"] == "base") & ec["pair_id"].isin(ev["pair_id"])]
+    return pd.concat([base, ev])
 
 
 def first_order_table(df: pd.DataFrame, cells: Sequence[Mapping], r_k_of, slo: str, *, split: str = "heldout",
-                      resamples: int = 2000, seed: int = 0) -> pd.DataFrame:
+                      resamples: int = 2000, seed: int = 0,
+                      uncovered_threshold: float = K_COVERAGE_MIN_SHARE) -> pd.DataFrame:
     """First-order estimates per (cell, candidate) for the plan's cells (``plan.json`` "cells":
     key, ff_cell, ec_cell). ``r_k_of(candidate_key, cell) -> {k: rate_per_s} | None``.
-    Rows are labeled ``estimator = first-order`` (arch §6.4)."""
+    Rows are labeled ``estimator = first-order`` (arch §6.4). ``flag_uncovered_tail`` (bias
+    column) is set when the uncovered share of the cluster rate exceeds ``uncovered_threshold``;
+    J is then ``J_bound = "lower_bound"`` (else ``"estimate"``)."""
     cc = cand_col(df)
     ff_all = ok_rows(df, "failure_free", split)
     ec_all = ok_rows(df, "event_conditioned", split)
@@ -285,15 +363,20 @@ def first_order_table(df: pd.DataFrame, cells: Sequence[Mapping], r_k_of, slo: s
         if cell.get("alt"):
             continue
         ff_c = ff_all[ff_all["meta_cell"] == cell["ff_cell"]]
-        ec_c = ec_all[ec_all["meta_cell"] == cell["ec_cell"]]
+        ec_c = ec_rows_of_cell(ec_all, cell)
+        free = set(ff_c.loc[spot_free_mask(ff_c), cc])
         for cand, ff in ff_c.groupby(cc, sort=True):
             pairs = ec_c[ec_c[cc] == cand]
-            rk = r_k_of(cand, cell)
-            if len(pairs) == 0 or rk is None:
+            rk = {} if cand in free else r_k_of(cand, cell)
+            if (len(pairs) == 0 and cand not in free) or rk is None:
                 continue
-            fo = first_order(ff, pairs, rk, slo, resamples=resamples, seed=seed)
+            fo = first_order(ff, pairs, rk, slo, resamples=resamples, seed=seed,
+                             uncovered_threshold=uncovered_threshold)
             out.append({"cell": cell["key"], cc: cand, "J": fo.J.value, "J_lo": fo.J.lo, "J_hi": fo.J.hi,
+                        "J_bound": "lower_bound" if fo.lower_bound else "estimate",
                         "C": fo.C, "N": fo.N, "T": fo.T, "tail_rate_uncovered": fo.tail_rate_uncovered,
+                        "tail_share_uncovered": fo.tail_share_uncovered,
+                        "flag_uncovered_tail": fo.lower_bound,
                         "n_pairs": int(pairs["pair_id"].nunique()), "estimator": fo.label,
                         "first_order_only": bool(cell.get("first_order_only"))})
     return pd.DataFrame(out)
@@ -306,13 +389,46 @@ def _per_rep(rows: pd.DataFrame, slo: str, cc: str) -> pd.DataFrame:
     return g
 
 
-def argmin_J(per_rep: pd.DataFrame, slo: str, q_min: float, reps: Optional[Sequence] = None) -> Optional[str]:
-    """argmin_c J(c) subject to Q(c) ≥ q_min; ties broken by candidate key order."""
+def incomplete_candidates(df: pd.DataFrame, mode: str, cells: Iterable[str],
+                          split: Optional[str] = None) -> Dict[str, str]:
+    """Candidates with any non-ok replication in ``cells`` (``mode``, optional ``split``), or
+    missing a replication that another candidate of the same cells has → reason. Such a
+    candidate's J would be a ratio over its surviving replications only (survivorship bias), so
+    it is excluded from every argmin and flagged ``incomplete_reps`` (finding 5)."""
+    cc = cand_col(df)
+    if len(df) == 0 or "meta_cell" not in df:
+        return {}
+    m = df["mode"].eq(mode) & df["meta_cell"].isin(list(cells))
+    if split is not None:
+        m &= df["split"].eq(split)
+    rows = df[m]
+    out: Dict[str, str] = {}
+    is_ok = rows["status"].astype(str).eq("ok")
+    for c, g in rows[~is_ok].groupby(cc, sort=True):
+        out[c] = "non-ok: " + ",".join(sorted(set(g["status"].astype(str))))
+    all_reps = set(rows["rep"].dropna())
+    for c, g in rows[is_ok].groupby(cc, sort=True):
+        missing = all_reps - set(g["rep"].dropna())
+        if missing and c not in out:
+            out[c] = f"missing reps {sorted(missing)}"
+    return out
+
+
+def argmin_J(per_rep: pd.DataFrame, slo: str, q_min: float, reps: Optional[Sequence] = None,
+             exclude: Iterable[str] = ()) -> Optional[str]:
+    """argmin_c J(c) subject to Q(c) ≥ q_min; ties broken by candidate key order. Candidates in
+    ``exclude`` (see `incomplete_candidates`) and candidates missing any of ``reps`` are never
+    chosen."""
+    exclude = set(exclude)
     best, best_j = None, math.inf
     for c, g in per_rep.groupby(level=0, sort=True):
+        if c in exclude:
+            continue
         g = g.droplevel(0)
         if reps is not None:
-            g = g.reindex(reps).dropna()
+            g = g.reindex(reps)
+            if g.isna().any().any():
+                continue  # incomplete on these reps: excluded, not summed over survivors
         if len(g) == 0:
             continue
         n = g[f"n_slo__{slo}"].sum()
@@ -335,11 +451,14 @@ class RegretResult:
     n_heldout: int
     estimator: str = "direct"
     notes: List[str] = field(default_factory=list)
+    # Candidates excluded from the argmins for a non-ok or missing replication (finding 5).
+    incomplete_reps: Dict[str, str] = field(default_factory=dict)
 
     def as_dict(self) -> dict:
         d = {k: getattr(self, k) for k in ("cell", "c_A", "c_F", "p_differ", "q_heldout_cA", "cA_violates_qmin", "n_heldout", "estimator")}
         d.update({f"regret_{k}": v for k, v in self.regret.as_dict().items()})
         d["notes"] = "; ".join(self.notes)
+        d["incomplete_reps"] = "; ".join(f"{c}: {r}" for c, r in sorted(self.incomplete_reps.items()))
         return d
 
 
@@ -352,31 +471,52 @@ def regret(
     failure_mode: str = "long_horizon",
     resamples: int = 2000,
     seed: int = 0,
+    ff_cells: Optional[Sequence[str]] = None,
 ) -> RegretResult:
-    """Regret of the failure-agnostic choice at one environment cell (arch §7.3)."""
+    """Regret of the failure-agnostic choice at one environment cell (arch §7.3).
+
+    ``ff_cells``: the failure-free cell(s) c_A is chosen on; default the cell's
+    ``meta_ff_cell``. Robustness alternatives pass their baseline's (finding 4).
+    Candidates with a non-ok or missing replication in the failure-free cell (for c_A) or in
+    this cell (for c_F) are excluded from the argmins and listed in ``incomplete_reps``."""
     cc = cand_col(df)
     fail = ok_rows(df, failure_mode)
     fail = fail[fail["meta_cell"] == cell]
     notes = []
-    ff_cells = fail["meta_ff_cell"].dropna().unique() if "meta_ff_cell" in fail else []
-    if len(ff_cells) != 1:
-        notes.append(f"expected one paired failure-free cell, got {list(ff_cells)}")
+    if ff_cells is None:
+        ff_cells = fail["meta_ff_cell"].dropna().unique() if "meta_ff_cell" in fail else []
+        if len(ff_cells) != 1:
+            notes.append(f"expected one paired failure-free cell, got {list(ff_cells)}")
+    ff_cells = list(ff_cells)
+    ex_A = incomplete_candidates(df, "failure_free", ff_cells)
+    ex_F = incomplete_candidates(df, failure_mode, [cell])
+    incomplete = {c: f"failure_free {r}" for c, r in ex_A.items()}
+    for c, r in ex_F.items():
+        incomplete[c] = "; ".join(x for x in (incomplete.get(c), f"{failure_mode} {r}") if x)
+    if incomplete:
+        notes.append(f"{len(incomplete)} candidate(s) excluded for incomplete replications")
     ff = ok_rows(df, "failure_free", "selection")
     ff = ff[ff["meta_cell"].isin(ff_cells)]
     ff_pr = _per_rep(ff, slo, cc)
     sel_pr = _per_rep(fail[fail["split"] == "selection"], slo, cc)
     ho_pr = _per_rep(fail[fail["split"] == "heldout"], slo, cc)
-    c_A = argmin_J(ff_pr, slo, q_min)
-    c_F = argmin_J(sel_pr, slo, q_min)
+    c_A = argmin_J(ff_pr, slo, q_min, exclude=ex_A)
+    c_F = argmin_J(sel_pr, slo, q_min, exclude=ex_F)
     nan_est = Estimate(math.nan, math.nan, math.nan, 0, "none")
     if c_A is None or c_F is None:
         notes.append("no candidate satisfies q_min" + (" failure-free" if c_A is None else " at this cell"))
-        return RegretResult(cell, c_A, c_F, nan_est, math.nan, math.nan, False, 0, notes=notes)
+        return RegretResult(cell, c_A, c_F, nan_est, math.nan, math.nan, False, 0, notes=notes,
+                            incomplete_reps=incomplete)
+    if c_A in ex_F:
+        notes.append("c_A has incomplete replications at this cell: regret undefined")
+        return RegretResult(cell, c_A, c_F, nan_est, math.nan, math.nan, False, 0, notes=notes,
+                            incomplete_reps=incomplete)
     a = ho_pr.loc[c_A] if c_A in ho_pr.index.get_level_values(0) else None
     f = ho_pr.loc[c_F] if c_F in ho_pr.index.get_level_values(0) else None
     if a is None or f is None:
         notes.append("held-out replications missing for c_A or c_F")
-        return RegretResult(cell, c_A, c_F, nan_est, math.nan, math.nan, False, 0, notes=notes)
+        return RegretResult(cell, c_A, c_F, nan_est, math.nan, math.nan, False, 0, notes=notes,
+                            incomplete_reps=incomplete)
     reps = sorted(set(a.index) & set(f.index))
     a, f = a.loc[reps], f.loc[reps]
     n_col = f"n_slo__{slo}"
@@ -389,15 +529,141 @@ def regret(
     q_a = ratio_of_sums(aN, a["n_counted"].to_numpy(float))
     # P(c_A ≠ c_F): bootstrap the selection replications (paired seeds: same rep indices).
     sel_reps = sorted(set(ff_pr.index.get_level_values(1)) | set(sel_pr.index.get_level_values(1)))
-    ca_c, ca_m = _matrix(ff_pr, slo, sel_reps)
-    cf_c, cf_m = _matrix(sel_pr, slo, sel_reps)
+    ca_c, ca_m = _matrix(_drop(ff_pr, ex_A), slo, sel_reps)
+    cf_c, cf_m = _matrix(_drop(sel_pr, ex_F), slo, sel_reps)
     rng = np.random.default_rng(seed + 1)
     differ = []
     for _ in range(min(resamples, 1000)):
         draw = rng.integers(0, len(sel_reps), len(sel_reps))
         differ.append(_argmin_matrix(ca_c, ca_m, draw, q_min) != _argmin_matrix(cf_c, cf_m, draw, q_min))
     p_differ = float(np.mean(differ)) if differ else math.nan
-    return RegretResult(cell, c_A, c_F, est, p_differ, q_a, bool(q_a < q_min), len(reps), estimator=failure_mode, notes=notes)
+    return RegretResult(cell, c_A, c_F, est, p_differ, q_a, bool(q_a < q_min), len(reps), estimator=failure_mode,
+                        notes=notes, incomplete_reps=incomplete)
+
+
+def _drop(per_rep: pd.DataFrame, exclude: Iterable[str]) -> pd.DataFrame:
+    exclude = set(exclude)
+    if not exclude or len(per_rep) == 0:
+        return per_rep
+    return per_rep[~per_rep.index.get_level_values(0).isin(exclude)]
+
+
+def _fo_parts(ff: pd.DataFrame, pairs: pd.DataFrame, slo: str):
+    """Additive parts of one candidate's first-order estimate, keyed for CRN pairing across
+    candidates: failure-free {rep: (C, N, n_counted)} and per k {t0_index: (ΔC, ΔN)} (pair j of
+    every candidate shares the rep seed and t0, arch §6.4)."""
+    n_col = f"n_slo__{slo}"
+    ffp = {int(r): (float(g["cost"].sum()), float(g[n_col].sum()), float(g["n_counted"].sum()))
+           for r, g in ff.groupby("rep")}
+    T = float((ff["t_end_s"] - ff["t_warm_s"]).iloc[0]) if len(ff) else math.nan
+    dk: Dict[int, Dict[int, tuple]] = {}
+    if len(pairs):
+        b = pairs[pairs["arm"] == "base"].set_index("pair_id")
+        e = pairs[pairs["arm"] == "event"].set_index("pair_id")
+        for pid in b.index.intersection(e.index):
+            k, j = int(b.at[pid, "k"]), int(b.at[pid, "t0_index"])
+            dk.setdefault(k, {})[j] = (float(e.at[pid, "cost"] - b.at[pid, "cost"]),
+                                       float(e.at[pid, n_col] - b.at[pid, n_col]))
+    return ffp, dk, T
+
+
+def _fo_value(parts, r_k: Mapping[int, float], reps: Sequence[int], js: Mapping[int, Sequence[int]]):
+    """(Ĉ, N̂, K) on a (multi)set of failure-free reps and per-k pair indices."""
+    ffp, dk, T = parts
+    if not len(reps) or any(r not in ffp for r in reps):
+        return math.nan, math.nan, math.nan
+    C = float(np.mean([ffp[r][0] for r in reps]))
+    N = float(np.mean([ffp[r][1] for r in reps]))
+    K = float(np.mean([ffp[r][2] for r in reps]))
+    for k, jj in js.items():
+        d = dk.get(k) or {}
+        vals = [d[j] for j in jj if j in d]
+        if not vals:
+            continue
+        C += T * r_k.get(k, 0.0) * float(np.mean([v[0] for v in vals]))
+        N += T * r_k.get(k, 0.0) * float(np.mean([v[1] for v in vals]))
+    return C, N, K
+
+
+def _fo_argmin(parts_by_cand: Mapping[str, tuple], rk_by_cand, reps, js, q_min) -> Optional[str]:
+    best, best_j = None, math.inf
+    for c in sorted(parts_by_cand):
+        C, N, K = _fo_value(parts_by_cand[c], rk_by_cand[c], reps, js)
+        if not (np.isfinite(N) and N > 0 and K > 0):
+            continue
+        if N / K >= q_min and C / N < best_j:
+            best, best_j = c, C / N
+    return best
+
+
+def first_order_regret(df: pd.DataFrame, cell: Mapping, r_k_of, slo: str, q_min: float, *,
+                       resamples: int = 2000, seed: int = 0) -> RegretResult:
+    """Regret of the failure-agnostic choice from first-order estimates (arch §6.4 halves as the
+    §7.3 replications; labeled first-order). c_A = argmin J on failure-free selection reps;
+    c_F = argmin first-order J on selection reps + selection pairs; regret on the held-out halves.
+    The CI resamples held-out failure-free reps and, per k, held-out pair indices jointly for c_A
+    and c_F (common random numbers: same rep seeds and t0 draws)."""
+    cc = cand_col(df)
+    notes = ["first-order (arch §6.4): temporal clustering invisible; flag on the burstiness axis"]
+    nan_est = Estimate(math.nan, math.nan, math.nan, 0, "none")
+    parts, rks = {"selection": {}, "heldout": {}}, {}
+    for split in parts:
+        ff = ok_rows(df, "failure_free", split)
+        ff = ff[ff["meta_cell"] == cell["ff_cell"]]
+        ec = ec_rows_of_cell(ok_rows(df, "event_conditioned", split), cell)
+        free = set(ff.loc[spot_free_mask(ff), cc])
+        for cand, g in ff.groupby(cc, sort=True):
+            rk = {} if cand in free else r_k_of(cand, cell)
+            if rk is None or (cand not in free and not (ec[cc] == cand).any()):
+                continue
+            rks[cand] = rk
+            parts[split][cand] = _fo_parts(g, ec[ec[cc] == cand], slo)
+    ff_sel = ok_rows(df, "failure_free", "selection")
+    ff_sel = ff_sel[ff_sel["meta_cell"] == cell["ff_cell"]]
+    c_A = argmin_J(_per_rep(ff_sel, slo, cc), slo, q_min) if len(ff_sel) else None
+
+    def all_idx(pp):
+        reps = sorted(set.intersection(*[set(p[0]) for p in pp.values()])) if pp else []
+        ks = sorted(set().union(*[set(p[1]) for p in pp.values()])) if pp else []
+        # pair indices common to every candidate that has pairs at k (spot-free ones have none)
+        js = {k: sorted(set.intersection(*[set(p[1][k]) for p in pp.values() if p[1].get(k)])) for k in ks}
+        return reps, js
+
+    s_reps, s_js = all_idx(parts["selection"])
+    c_F = _fo_argmin(parts["selection"], rks, s_reps, s_js, q_min)
+    if c_A is None or c_F is None:
+        notes.append("no candidate satisfies q_min" + (" failure-free" if c_A is None else " at this cell"))
+        return RegretResult(cell["key"], c_A, c_F, nan_est, math.nan, math.nan, False, 0, "first-order", notes)
+    ho = {c: parts["heldout"][c] for c in {c_A, c_F} if c in parts["heldout"]}
+    if len(ho) < len({c_A, c_F}):
+        notes.append("held-out halves missing for c_A or c_F")
+        return RegretResult(cell["key"], c_A, c_F, nan_est, math.nan, math.nan, False, 0, "first-order", notes)
+    h_reps, h_js = all_idx(ho)
+
+    def J(c, reps, js):
+        C, N, _ = _fo_value(ho[c], rks[c], reps, js)
+        return C / N if N > 0 else math.nan
+
+    value = J(c_A, h_reps, h_js) - J(c_F, h_reps, h_js)
+    rng = np.random.default_rng(seed)
+    boots = []
+    for _ in range(resamples):
+        reps = [h_reps[i] for i in rng.integers(0, len(h_reps), len(h_reps))]
+        js = {k: [v[i] for i in rng.integers(0, len(v), len(v))] for k, v in h_js.items() if v}
+        boots.append(J(c_A, reps, js) - J(c_F, reps, js))
+    b = np.asarray(boots, float)
+    b = b[np.isfinite(b)]
+    lo, hi = (float(np.quantile(b, 0.025)), float(np.quantile(b, 0.975))) if len(b) else (math.nan, math.nan)
+    est = Estimate(value, lo, hi, len(h_reps), "stratified-bootstrap")
+    Ca, Na, Ka = _fo_value(ho[c_A], rks[c_A], h_reps, h_js)
+    q_a = Na / Ka if Ka > 0 else math.nan
+    differ = []
+    for _ in range(min(resamples, 1000)):
+        reps = [s_reps[i] for i in rng.integers(0, len(s_reps), len(s_reps))] if s_reps else []
+        js = {k: [v[i] for i in rng.integers(0, len(v), len(v))] for k, v in s_js.items() if v}
+        differ.append(c_A != _fo_argmin(parts["selection"], rks, reps, js, q_min))
+    p_differ = float(np.mean(differ)) if differ else math.nan
+    return RegretResult(cell["key"], c_A, c_F, est, p_differ, q_a, bool(q_a < q_min), len(h_reps), "first-order", notes)
 
 
 def _matrix(per_rep: pd.DataFrame, slo: str, reps: Sequence):
@@ -411,14 +677,15 @@ def _matrix(per_rep: pd.DataFrame, slo: str, reps: Sequence):
 
 
 def _argmin_matrix(cands, M, idx, q_min) -> Optional[str]:
-    """`argmin_J` on a rep (multi)set given as column indices; same tie rule (sorted order)."""
+    """`argmin_J` on a rep (multi)set given as column indices; same tie rule (sorted order).
+    A candidate missing any drawn rep (NaN) is not eligible (no sum over survivors)."""
     if not cands:
         return None
-    C, N, K = (np.nansum(M[j][:, idx], axis=1) for j in range(3))
+    C, N, K = (np.sum(M[j][:, idx], axis=1) for j in range(3))
     with np.errstate(divide="ignore", invalid="ignore"):
         q = np.where(K > 0, N / K, 0.0)
         J = np.where(N > 0, C / N, np.inf)
-    J = np.where((q >= q_min) & (K > 0), J, np.inf)
+    J = np.where((q >= q_min) & (K > 0) & np.isfinite(C + N + K), J, np.inf)
     i = int(np.argmin(J))
     return cands[i] if np.isfinite(J[i]) else None
 
@@ -448,15 +715,20 @@ def pareto(table: pd.DataFrame, latency_col: str) -> pd.DataFrame:
 
 
 def daily_blocks(rows: pd.DataFrame, slo: str, include_partial: bool = False) -> List[tuple]:
-    """(rep, $/SLO-unit) per daily block; blocks with no SLO unit are skipped (counted apart)."""
+    """(rep, $/SLO-unit) per daily block. A day with cost but **no** SLO-satisfying unit is kept
+    as +inf (the worst possible day: it must not be dropped from the CVaR tail). Only a day with
+    neither cost nor counted units carries no information and is skipped."""
     out = []
     for rep, s in zip(rows["rep"], rows["daily"]):
         for b in json.loads(s):
             if b.get("partial") and not include_partial:
                 continue
             n = (b.get("n_slo") or {}).get(slo, 0)
+            c = float(b.get("cost", 0.0) or 0.0)
             if n > 0:
-                out.append((rep, b["cost"] / n))
+                out.append((rep, c / n))
+            elif c > 0 or (b.get("n_counted") or 0) > 0:
+                out.append((rep, math.inf))
     return out
 
 
@@ -482,7 +754,9 @@ def robustness_table(df: pd.DataFrame, slo: str, q_min: float, *, failure_mode: 
                      resamples: int = 1000, seed: int = 0) -> pd.DataFrame:
     """For each headline cell (``meta_headline_cell``), compare the baseline cell with every
     alternative cell (``meta_robustness_alt`` ≠ ""). Robust iff, for every alternative,
-    whether c_A = c_F agrees with the baseline and the regret sign agrees."""
+    whether c_A = c_F agrees with the baseline and the regret sign agrees. Alternatives have no
+    failure-free runs of their own: c_A is chosen on the baseline's failure-free cell (it is
+    failure-agnostic, finding 4)."""
     if "meta_headline_cell" not in df.columns:
         return pd.DataFrame()
     rows = []
@@ -491,10 +765,13 @@ def robustness_table(df: pd.DataFrame, slo: str, q_min: float, *, failure_mode: 
         if not isinstance(head, str) or not head:
             continue
         base = regret(df, head, slo, q_min, failure_mode=failure_mode, resamples=resamples, seed=seed)
+        hrows = g[g["meta_cell"] == head]
+        base_ff = list(hrows["meta_ff_cell"].dropna().unique()) if "meta_ff_cell" in hrows else []
         alts = sorted(c for c in g["meta_cell"].unique() if c != head)
         recs = []
         for c in alts:
-            r = regret(df, c, slo, q_min, failure_mode=failure_mode, resamples=resamples, seed=seed)
+            r = regret(df, c, slo, q_min, failure_mode=failure_mode, resamples=resamples, seed=seed,
+                       ff_cells=base_ff)
             label = g.loc[g["meta_cell"] == c, "meta_robustness_alt"].iloc[0]
             same_dec = (r.c_A == r.c_F) == (base.c_A == base.c_F)
             same_sign = np.sign(r.regret.value) == np.sign(base.regret.value)

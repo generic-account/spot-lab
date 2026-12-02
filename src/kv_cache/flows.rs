@@ -340,6 +340,17 @@ impl Flows {
         }
     }
 
+    /// SPOTLAB: like [`Self::cancel`], returning the bytes still unsent
+    /// as of the last advance; `None` for unknown ids.
+    pub fn cancel_remaining(&mut self, id: &str) -> Option<f64> {
+        // The fast path of `advance` leaves per-transfer progress lazy: settle it first.
+        let now = self.now;
+        self.drain_to(now);
+        let t = self.in_flight.remove(id)?;
+        self.rates_dirty = true;
+        Some(t.bytes_remaining.max(0.0))
+    }
+
     /// Completed transfers of `owner`, drained. `None` is the common case
     /// and avoids constructing a fresh hash set for every worker poll.
     pub fn take_completed(&mut self, owner: Owner) -> Option<HashSet<String>> {
@@ -648,6 +659,20 @@ mod tests {
         assert_eq!(f.take_completed(Owner::Handoff).unwrap().len(), 1);
         assert!(approx(f.edges()[slow].bytes_moved, 100.0));
         assert!(approx(f.edges()[fast].bytes_moved, 100.0));
+    }
+
+    /// SPOTLAB: a cancel reports the bytes still unsent, including after the
+    /// lazy fast path of `advance` (progress settled at the cancel).
+    #[test]
+    fn cancel_remaining_reports_unsent_bytes() {
+        let mut f = Flows::new();
+        let e = f.add_edge("e", 10.0);
+        f.submit("a".into(), Owner::External, vec![e], 100, 0.0, 0.0);
+        assert!(f.advance(1.0).is_empty());
+        assert!(f.advance(3.0).is_empty()); // fast path: progress not yet applied
+        assert!(approx(f.cancel_remaining("a").unwrap(), 70.0));
+        assert!(f.cancel_remaining("a").is_none());
+        assert!(f.next_completion_delay().is_none());
     }
 
     #[test]

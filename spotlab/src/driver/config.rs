@@ -78,6 +78,7 @@
 //! loader = "streaming"             # | "download_then_deser"
 //! burst_s = "catalog"              # or seconds: burstable NICs run at burst_gbps this long
 //! transport_efficiency = 1.0       # scales every network capacity
+//! handoff_protocol = "auto"        # P/D: "auto" | "ip" | "rdma" | "off" (see below)
 //!
 //! [environment]
 //! process = { name = "none" }       # failure-free; other processes below
@@ -162,6 +163,39 @@
 //! `per_client_from` (`"config"` | `"catalog"` | `"default"`), `aggregate_bytes_per_s` (null =
 //! `"inf"`) and `flow_cap_bytes_per_s`.
 //!
+//! ## `[network].handoff_protocol` (P/D KV hand-offs over the instance NICs)
+//!
+//! With a P/D candidate and `handoff_protocol` other than `"off"`, every KV hand-off between two
+//! instances crosses the source instance's NIC egress (the protocol's sub-cap edge and the total
+//! edge), the network core (`[engine].kv_link_bw` if given, else non-blocking) and the
+//! destination's NIC ingress (sub-cap and total) — IL `[memory.nic] handoff_protocol` (patch 4)
+//! — so hand-offs share those edges max-min with each other and with weight-load (`wl:`) flows
+//! of the same instances. Hand-offs between GPUs of one instance stay on the node's links (IL
+//! pools never share a node today, so P/D hand-offs always cross instances).
+//!
+//! * `"auto"` (default): `"rdma"` when every role's instance type has an RDMA sub-cap
+//!   (`nic_protocol_cap_gbps.rdma`, i.e. EFA) in the provider catalog, else `"ip"`.
+//! * `"ip"` / `"rdma"`: that protocol. A NIC whose catalog entry gives no sub-caps gets both at
+//!   the NIC total (so they bind only through the total).
+//! * `"off"`: hand-offs keep IL's template-link route (GPU → `nic` link → core), as before.
+//!
+//! Per-flow cap of one hand-off (IL patch 15 `[memory.nic] handoff_flow_cap`), × transport
+//! efficiency: min over the two roles of `streams × per-stream limit`, where `streams` = the
+//! role's TP (each TP rank moves its KV shard on its own connection / NIC rail) and the
+//! per-stream limit is
+//!
+//! * `ip`: the catalog `single_flow_gbps.ip` (EC2: 5 Gbps per flow outside a cluster placement
+//!   group — the conservative default; placement groups / ENA Express are not modeled here);
+//!   none if the catalog has no IP single-flow limit;
+//! * `rdma`: the catalog `single_flow_gbps.rdma` (p5.48xlarge: 400 Gbps = one EFA rail per
+//!   GPU), else the per-GPU share of the RDMA sub-cap (or NIC total) — arch §8.6 "RDMA transfers
+//!   are capped at the per-GPU share".
+//!
+//! The manifest's `components.handoff` records `requested`, `resolved` (`null` = off), `why`,
+//! `flow_cap_bytes_per_s` and per role the protocol's sub-cap, per-stream limit (and its
+//! source) and streams. With `[runs].artifacts.flows = "full"`, flows.jsonl also holds one line
+//! per hand-off flow (class `"handoff"`; see `record.rs`).
+//!
 //! ## `spotlab-refstats`
 //!
 //! `spotlab-refstats <run.toml> --horizon-s <H> --replace-delay-s <D> --out <stats.json>` runs
@@ -204,14 +238,21 @@
 //! # process = "none" with the same seed_base / rep.
 //! process = { name = "event_conditioned", k = 2, j = 0,
 //!             t0_s = 3600.0,        # optional; default ec_t0(rep_seed, k, j, t_warm_s, t_end_s)
-//!             composition = { "p5.48xlarge|us-west-2c|spot" = 2 },   # default: k in the first role's spot pool
+//!             composition = { "p5.48xlarge|us-west-2c|spot" = 2 },   # optional, see below
 //!             age_file = "data/env/ref_stats.json" }   # or age_samples_s = [...]: victim refund ages
+//! # Composition default: drawn (keyed "ec_victims", per (k, j)) from the age_file's
+//! # compositions_by_k (spotlab-refstats' observed shock-cluster compositions); without them,
+//! # k in the fleet's only spot pool (more than one spot pool is an error). A pool with fewer
+//! # warm-start fleet slots than its victims is an error. The manifest records composition_from
+//! # ("config" | "refstats" | "single_spot_pool").
 //! # Both arms may carry [pair] (pair_id, arm, k, t0_index, t0_s, h_rec_s) for the manifest.
 //!
 //! # Test only: inline env.pool_events.v2 events.
 //! process = { name = "scripted", events = [ { event_id = 5, t_s = 20.0, pool = "…", severity = { kind = "fraction", value = 1.0 } } ] }
 //!
-//! # availability = "windowed" (Windowed): windows start at t_s + the nominal notice lead.
+//! # availability = "windowed" (Windowed): windows end at t_s + the nominal notice lead + d and
+//! # start at t_s (availability_window_start = "event", default) or t_s + lead ("kill").
+//! availability_window_start = "event"
 //! unavailable = { from_fit = true }   # duration for unavailable_s = null: the regime fit's
 //!                                     # params.unavailable, or { samples_s = [...] }; absent = none
 //! launch = { spot = { p_available = 1.0, delay_s = 0.0, retry_s = 60.0 },
@@ -554,6 +595,10 @@ pub struct RoleConfig {
     pub tp: u32,
     #[serde(default = "one")]
     pub ep: u32,
+    /// Attention data-parallel over the `tp` ranks (IL `ParallelConfig`; patch 2b prices each
+    /// rank from its own batch). The spec must be compiled with `attention_dp_size = tp`.
+    #[serde(default)]
+    pub dp_attention: bool,
     #[serde(default = "one")]
     pub pp: u32,
     /// Replicas (IL workers) of this role.
@@ -635,6 +680,13 @@ pub struct Network {
     /// `"download_then_deser"` (fetch, then deserialize: the sum).
     #[serde(default = "d_loader")]
     pub loader: String,
+    /// P/D KV hand-offs between instances: `"auto"` (default; `"rdma"` when every role's
+    /// instance type has an RDMA sub-cap in the provider catalog, else `"ip"`), `"ip"`, `"rdma"`
+    /// (cross both instances' NICs on that protocol, with its per-flow cap), or `"off"` (IL's
+    /// template-link route, the behavior before hand-offs crossed the NICs). Ignored (resolved
+    /// `"off"`) for an aggregated candidate.
+    #[serde(default = "d_handoff_protocol")]
+    pub handoff_protocol: String,
 }
 
 /// `[network].weight_source`: where replacement weights come from (arch §8.6 "Weight source").
@@ -804,6 +856,10 @@ fn d_loader() -> String {
     "streaming".into()
 }
 
+fn d_handoff_protocol() -> String {
+    "auto".into()
+}
+
 fn d_deser() -> f64 {
     40.0
 }
@@ -824,6 +880,7 @@ impl Default for Network {
             burst_s: None,
             transport_efficiency: d_eff(),
             loader: d_loader(),
+            handoff_protocol: d_handoff_protocol(),
         }
     }
 }
@@ -877,6 +934,11 @@ pub struct EnvironmentConfig {
     /// Launch draws per market and the `cap_to` rule; absent = always launch, respect caps.
     #[serde(default)]
     pub launch: Option<LaunchConfig>,
+    /// Where unavailability windows open: `"event"` (default; at the pool event, so launches
+    /// during the notice are refused) or `"kill"` (at t_s + the nominal lead). Recorded in the
+    /// manifest's `components.availability.window_start`.
+    #[serde(default)]
+    pub availability_window_start: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -927,6 +989,7 @@ impl Default for EnvironmentConfig {
             per_type_hazard_ratio: None,
             unavailable: None,
             launch: None,
+            availability_window_start: None,
         }
     }
 }

@@ -55,6 +55,18 @@ pub struct ReferenceStats {
     pub r_k: BTreeMap<u32, f64>,
     pub age_at_kill_s: Vec<f64>,
     pub realized_h: BTreeMap<PoolKey, f64>,
+    /// Observed per-pool victim compositions of the shock clusters, by total victims k, with
+    /// their counts (sorted by composition). The event-conditioned victim composition given k
+    /// is drawn from these (arch §6.4).
+    #[serde(default)]
+    pub compositions: BTreeMap<u32, Vec<ClusterComposition>>,
+}
+
+/// One observed shock-cluster composition: victims per pool and how often it occurred.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterComposition {
+    pub pools: BTreeMap<PoolKey, u32>,
+    pub count: u64,
 }
 
 /// Signature of [`reference_stats`] (implemented in [`crate::env::reference`]).
