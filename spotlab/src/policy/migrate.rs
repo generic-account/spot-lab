@@ -124,7 +124,7 @@ pub fn candidates(ctx: &dyn Ctx, src: WorkerRef) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = ctx
         .worker_requests(src)
         .into_iter()
-        .filter(|r| r.phase == Phase::Decode)
+        .filter(|r| r.phase == Phase::Decode && !r.migrating)
         .filter_map(|r| {
             let bytes = ctx.migration_bytes(&r.id)?;
             let need_blocks = ctx.migration_blocks(&r.id)?;

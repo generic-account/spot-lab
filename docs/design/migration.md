@@ -280,7 +280,7 @@ At notice, `migrate` every running decode request of the instance, in value-dens
 - **`Endpoint::Worker(WorkerRef)`.** The driver maps `Endpoint::Instance(i)`/`Worker(w)` to `IlEndpoint::Gpu`.
 - **`Ctx` additions** (all object-safe, deterministic, sorted):
   - `workers(inst) -> Vec<WorkerRef>`;
-  - `worker_requests(w) -> Vec<RunningView { id, context_tokens, committed_output, last_commit_t: Option<Time>, phase: Phase{Prefill, Decode, WaitingNoKv}, max_output_tokens }>`;
+  - `worker_requests(w) -> Vec<RunningView { id, context_tokens, committed_output, last_commit_t: Option<Time>, phase: Phase{Prefill, Decode, WaitingNoKv}, max_output_tokens, migrating }>` (`migrating`: a migration of it is in flight; `candidates` skips those);
   - `worker_free_blocks(w)`, ledger-adjusted for `migrate` calls earlier in the same callback;
   - `worker_free_seq_slots(w)`: free `max_num_seqs` slots (running + inbound shells count), ledger-adjusted likewise; `begin_migration` refuses `NoCapacity` at 0 and §4.5 `pick_destination` skips such workers;
   - `migration_bytes(req)` at current n;

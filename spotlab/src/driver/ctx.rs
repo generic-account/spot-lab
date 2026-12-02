@@ -377,6 +377,7 @@ impl Ctx for DriverCtx<'_> {
                     last_commit_t: q.and_then(|q| q.last_commit_t),
                     phase,
                     max_output_tokens: h.max_output_tokens,
+                    migrating: h.migrating,
                 }
             })
             .collect();

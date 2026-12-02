@@ -2270,3 +2270,71 @@ fn an_aborted_migration_bills_the_bytes_it_moved() {
     let want = moved as f64 / BYTES_PER_GB * 0.02;
     assert!(close(s["bill"]["transfer"].as_f64().unwrap(), want), "{}", s["bill"]);
 }
+
+/// Migrates two decode requests at the notice (one head at a time per source); at the first
+/// freeze records `migrate::candidates` of the source and which requests show `migrating`.
+struct CandProbe {
+    log: Arc<Mutex<Vec<(Vec<String>, Vec<String>, Vec<String>)>>>,
+    queued: Vec<String>,
+}
+
+impl RecoveryPolicy for CandProbe {
+    fn name(&self) -> &'static str {
+        "cand_probe"
+    }
+    fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _deadline: Time) {
+        let src = ctx.workers(inst)[0];
+        let dst = ctx
+            .instances()
+            .into_iter()
+            .find(|v| v.id != inst)
+            .map(|v| ctx.workers(v.id)[0])
+            .unwrap();
+        let reqs: Vec<_> = ctx
+            .worker_requests(src)
+            .into_iter()
+            .filter(|r| r.phase == spotlab_core::Phase::Decode)
+            .collect();
+        assert!(reqs.len() >= 3 && reqs.iter().all(|r| !r.migrating), "{reqs:?}");
+        for r in &reqs[..2] {
+            ctx.migrate(&r.id, dst);
+            self.queued.push(r.id.0.clone());
+        }
+    }
+    fn on_migration(&mut self, ctx: &mut dyn Ctx, ev: &spotlab_core::MigrationReport) {
+        if !matches!(ev.kind, spotlab_core::MigrationKind::Frozen { .. }) {
+            return;
+        }
+        let mut log = self.log.lock().unwrap();
+        if !log.is_empty() {
+            return;
+        }
+        let cands = crate::policy::migrate::candidates(&*ctx, ev.src);
+        let migrating = ctx
+            .worker_requests(ev.src)
+            .into_iter()
+            .filter(|r| r.migrating)
+            .map(|r| r.id.0)
+            .collect();
+        log.push((cands.into_iter().map(|c| c.id.0).collect(), migrating, self.queued.clone()));
+    }
+    fn on_kill(&mut self, _: &mut dyn Ctx, _: InstanceId, _: &[RequestId], _: bool) {}
+    fn on_ready(&mut self, _: &mut dyn Ctx, _: InstanceId) {}
+}
+
+/// Review (low): `RunningView.migrating` marks a request with a migration in flight, and
+/// `migrate::candidates` skips it (no second migration of a queued request).
+#[test]
+fn candidates_skip_requests_already_migrating() {
+    let log: Arc<Mutex<Vec<(Vec<String>, Vec<String>, Vec<String>)>>> = Arc::default();
+    let reqs: Vec<(f64, u32, u32)> = (0..8).map(|k| (0.01 * k as f64, 3000, 4000)).collect();
+    let p = CandProbe { log: log.clone(), queued: Vec::new() };
+    let d = driver(mig_fx(1e9, reqs, 30.0), Box::new(p)).run().unwrap().driver;
+    assert_no_dup_or_loss(&d);
+    let log = log.lock().unwrap();
+    let (cands, migrating, queued) = &log[0];
+    // The first is frozen (off the running set); the second is queued behind it.
+    assert_eq!(migrating, &vec![queued[1].clone()], "{log:?}");
+    assert!(!cands.contains(&queued[0]) && !cands.contains(&queued[1]), "{log:?}");
+    assert!(!cands.is_empty(), "the others remain candidates: {log:?}");
+}

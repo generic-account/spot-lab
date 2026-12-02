@@ -834,7 +834,8 @@ pub enum MigrationKind { Frozen { t: Time, bytes: u64 }, Completed { t: Time }, 
 pub struct MigrationReport { pub id: MigrationId, pub req: RequestId, pub src: WorkerRef, pub dst: WorkerRef, pub kind: MigrationKind }
 pub enum Phase { Prefill, Decode, WaitingNoKv }
 pub struct RunningView { pub id: RequestId, pub context_tokens: u32, pub committed_output: u32,
-                         pub last_commit_t: Option<Time>, pub phase: Phase, pub max_output_tokens: u32 }
+                         pub last_commit_t: Option<Time>, pub phase: Phase, pub max_output_tokens: u32,
+                         pub migrating: bool }
 // FailKind gains Evicted; RequestProgress gains last_commit_t: Option<Time>.
 // Ctx gains:
 fn workers(&self, inst: InstanceId) -> Vec<WorkerRef>;
