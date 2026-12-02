@@ -28,8 +28,15 @@ def _default_data_root() -> Path:
 
 
 def _default_bin() -> Path:
+    """$SPOTLAB_RUN, else this checkout's bin/spotlab-run (tools/cargo_shared.sh copies builds there;
+    docs/dev.md), else the main checkout's bin/."""
     env = os.environ.get("SPOTLAB_RUN")
-    return Path(env) if env else _default_data_root() / R.DEFAULT_BIN
+    if env:
+        return Path(env)
+    for base in (_repo_root(), _default_data_root()):
+        if (base / R.DEFAULT_BIN).exists():
+            return base / R.DEFAULT_BIN
+    return _repo_root() / R.DEFAULT_BIN
 
 
 def _plan_opts(a) -> P.Options:
