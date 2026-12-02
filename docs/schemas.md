@@ -580,7 +580,7 @@ The expanded single-run config (`schema = "run.v2"`). Its keys, defaults and val
 { "schema": "run.v2", "run_id": "…", "experiment": "…", "candidate_id": "…", "env_id": "…",
   "mode": "long_horizon", "rep": 3, "split": "selection | heldout",
   "pair": { "pair_id": "…", "arm": "base | event", "k": 2, "t0_s": 0.0, "t0_index": 0, "victim_ages_s": [], "cost_window": [0.0, 0.0] },
-  "commits": { "spotlab": "…" }, "il_patches": [1, 2, 3, 4, 5, 6, 10, 11, 12, 14, 15, 16], "timing_model": "aisim | roofline",
+  "commits": { "spotlab": "…" }, "il_patches": ["1", "2", "2b", "3", "4", "5", "6", "7", "8", "10", "11", "12", "13", "14", "15", "16"], "timing_model": "aisim | roofline",
   "timing_keys": [], "router": { "entry": "kv_aware", "decode": "kv_aware_decode" },
   "components": { "workload": {}, "process": {}, "victim": "fraction", "availability": {}, "provider": {}, "policy": "drain",
                   "replace_at": null, "weight_load": {}, "engine": {}, "flow_sharing": {}, "handoff": {} },
@@ -588,7 +588,7 @@ The expanded single-run config (`schema = "run.v2"`). Its keys, defaults and val
   "status": "ok | infeasible(<reason>) | error", "warnings": [] }
 ```
 
-`pair` is present only for event-conditioned runs. `commits` currently records only the spotlab build (`SPOTLAB_GIT_SHA`); AISim and AIC provenance come from the compiled spec and its sidecar. `candidate_id` hashes `[candidate]`, plus `[policy]` when present (migration parameters), plus `candidate.spec = {role: "<method>-<nextn>"}` for roles with `[roles.<role>.spec]` (the planner's `spec` axis value; ids without speculation are unchanged); the ledger has a `<role>_spec` column; `env_id` hashes `[environment]`, `[lifecycle]`, `[network]` and `provider`. `il_patches` is the driver's `IL_PATCHES` list. `timing.json` holds `wall_s`, `sim_s` and peak RSS, and is excluded from determinism checks.
+`pair` is present only for event-conditioned runs. `commits` currently records only the spotlab build (`SPOTLAB_GIT_SHA`); AISim and AIC provenance come from the compiled spec and its sidecar. `candidate_id` hashes `[candidate]`, plus `[policy]` when present (migration parameters), plus `candidate.spec = {role: "<method>-<nextn>"}` for roles with `[roles.<role>.spec]` (the planner's `spec` axis value; ids without speculation are unchanged); the ledger has a `<role>_spec` column; `env_id` hashes `[environment]`, `[lifecycle]`, `[network]` and `provider`. `il_patches` is `IL_PATCHES`: every IL patch compiled into the build (strings, `"2b"` included; the same list in `--mode ff` manifests). `timing.json` holds `wall_s`, `sim_s` and peak RSS, and is excluded from determinism checks.
 
 ### 6.3 `summary.json` (always written; the estimator input)
 

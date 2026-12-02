@@ -62,8 +62,11 @@ pub use manifest::*;
 pub use network::*;
 use workload::*;
 
-/// IL patches compiled into this build and used by the driver (arch §11.2).
-pub const IL_PATCHES: &[u32] = &[1, 2, 3, 4, 5, 6, 10, 11, 12, 14, 15, 16];
+/// Every IL patch compiled into this build (arch §11.2; `SPOTLAB: patch N` in `src/`), as
+/// recorded in the run manifests (driver and `--mode ff`). There is no patch 9.
+pub const IL_PATCHES: &[&str] = &[
+    "1", "2", "2b", "3", "4", "5", "6", "7", "8", "10", "11", "12", "13", "14", "15", "16",
+];
 
 /// Gbit/s → bytes/s.
 fn gbps_to_bytes(gbps: f64) -> f64 {
@@ -422,6 +425,39 @@ pub fn build_driver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review (low): `IL_PATCHES` lists every patch IL's sources mark (`patch N` on a
+    /// `SPOTLAB` line), and nothing else.
+    #[test]
+    fn il_patches_lists_every_compiled_patch() {
+        fn scan(dir: &Path, out: &mut std::collections::BTreeSet<String>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    scan(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    for line in text.lines().filter(|l| l.contains("SPOTLAB")) {
+                        for (i, _) in line.match_indices("patch ") {
+                            let id: String = line[i + 6..]
+                                .chars()
+                                .take_while(|c| c.is_ascii_alphanumeric())
+                                .collect();
+                            if id.starts_with(|c: char| c.is_ascii_digit()) {
+                                out.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("src");
+        let mut found = std::collections::BTreeSet::new();
+        scan(&src, &mut found);
+        let listed: std::collections::BTreeSet<String> =
+            IL_PATCHES.iter().map(|s| s.to_string()).collect();
+        assert_eq!(found, listed);
+    }
 
     fn model(window_layers: &str) -> ModelSpec {
         let m: ModelSpec = toml::from_str(&format!(

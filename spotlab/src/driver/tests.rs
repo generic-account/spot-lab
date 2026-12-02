@@ -109,10 +109,6 @@ fn scheduler(max_num_seqs: u32) -> SchedulerConfig {
     }
 }
 
-fn cluster(n: u32) -> ClusterSpec {
-    cluster_nic(n, None)
-}
-
 /// `n` one-GPU workers; with `nic = Some((total, ip))` each node has a NIC of that total
 /// (bytes/s) and an IP sub-cap.
 fn cluster_nic(n: u32, nic: Option<(f64, f64)>) -> ClusterSpec {
