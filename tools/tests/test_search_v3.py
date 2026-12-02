@@ -821,3 +821,28 @@ def test_v2_run_configs_have_no_v3_keys(tmp_path):
         cfg = tomllib.loads(f.read_text())
         assert not {"variant", "scheduler_profile"} & set(cfg["candidate"])
         assert not {"long_prefill_token_threshold", "enable_prefix_caching"} & set(cfg["engine"]["scheduler"])
+
+
+@pytest.mark.skipif(_bin() is None, reason="spotlab-run not built")
+def test_v3_run_config_accepted_by_spotlab_run(tmp_path):
+    """A v3 config ([candidate] variant, v3 scheduler keys, prefix caching off) runs, and the
+    manifest's candidate_id equals the planner's candidate key."""
+    p = spec(tmp_path, roles="replicas", tp="tp = [4]", search_extra='variant = ["fp8dyn"]',
+             timing_extra="chunk_size = 2048", modes='["failure_free"]')
+    p.write_text(p.read_text().replace("t_end_s = 120", "t_end_s = 30").replace("prefix_caching = true",
+                                                                               "prefix_caching = false"))
+    P.plan(p, opts(tmp_path / "o"))
+    line = json.loads((tmp_path / "o/plan.jsonl").read_text().splitlines()[0])
+    cfg = tomllib.loads((tmp_path / "o" / line["toml"]).read_text())
+    assert cfg["candidate"]["variant"] == "fp8dyn"
+    assert cfg["engine"]["scheduler"]["enable_prefix_caching"] is False
+    assert cfg["engine"]["scheduler"]["long_prefill_token_threshold"] == 2048
+    d = tmp_path / "run"
+    d.mkdir()
+    r = subprocess.run([str(_bin()), str(tmp_path / "o" / line["toml"]), str(d)], capture_output=True, text=True,
+                       cwd=ROOT, timeout=600)
+    if r.returncode != 0 and "unknown field" in r.stderr and "enable_prefix_caching" in r.stderr:
+        pytest.skip("spotlab-run predates enable_prefix_caching (rebuild bin/)")
+    assert r.returncode == 0, r.stderr[-2000:]
+    m = json.loads((d / "manifest.json").read_text())
+    assert m["candidate_id"] == line["meta"]["candidate_key"]
