@@ -19,8 +19,15 @@ case "$side" in
       > "$dir/aisim.stdout.json" 2> "$dir/aisim.stderr.log"
     ;;
   il)
-    /usr/bin/time -v "$REPO/target/sim/spotlab-ff" "$dir/il.toml" "$dir/il" 2> "$dir/il.stderr.log"
+    # Binaries come from tools/cargo_shared.sh (docs/dev.md): <worktree>/bin/.
+    # SPOTLAB_FF_STEP_LOG=<path> (optional) logs every priced step.
+    /usr/bin/time -v "$REPO/bin/spotlab-ff" "$dir/il.toml" "$dir/il" 2> "$dir/il.stderr.log"
     ;;
-  *) echo "usage: $0 aisim|il <dir>" >&2; exit 2 ;;
+  ilrun)
+    # Session-form (closed-loop) runs: spotlab-run, mode failure_free (agentx_prepare.py).
+    /usr/bin/time -v "$REPO/bin/spotlab-run" "$dir/run.toml" "$dir/il" 2> "$dir/il.stderr.log"
+    side=il
+    ;;
+  *) echo "usage: $0 aisim|il|ilrun <dir>" >&2; exit 2 ;;
 esac
 grep -E "Elapsed \(wall|Maximum resident" "$dir/$side.stderr.log" || true

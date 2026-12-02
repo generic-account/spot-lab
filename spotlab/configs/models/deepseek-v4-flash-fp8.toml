@@ -20,14 +20,43 @@
 #   Block scales: one ue8m0 byte per 128x128 block (group 16384).
 #   Resident ~284.3e9 B fp8 -> 35.5 GB/GPU at TP8 (AISim: 34.6 GiB/rank at TP8 on H100).
 #
-# KV (fp8 cache, as served by vLLM/SGLang): per layer one MLA entry
-# (latent 512 + rope 64 counted at fp8 = 576 B; vLLM's fp8_ds_mla row is
-# ~584 B, AISim counts head_dim x 1 B = 512 B), the last 128 positions
-# (window), plus the compressed history (t/4 for CSA, t/128 for HCA) and the
-# CSA indexer key (128 B fp8 per compressed entry; AISim prices an FP4
-# indexer at 64 B). Content KV = 21*(576/4 + 128/4) + 20*576/128 =
-# 3,786 B/token (~3.9 GiB for a 1M-token request, replicated on every TP
-# rank: MLA KV is not head-sharded); window = 43*128*576 = 3.2 MB/request.
+# KV: sized as vLLM v0.32.0 allocates it (fp8_ds_mla, FP8 indexer = vLLM's
+# default `indexer_kv_dtype=auto`), cross-checked against AISim's port of the
+# same allocator (aisim_core.sdk.memory.deepseek_v4, `estimate_state_cache`:
+# kv_bytes_per_token 3915, bytes_per_block 1,002,240, fixed_blocks 26).
+# vLLM sources: models/deepseek_v4/attention.py (get_kv_cache_spec: 584 B per
+# state = 448 fp8 NoPE + 128 bf16 RoPE + 8 scale; alignment 576; 256-token
+# pages; indexer K = 128 fp8 + 4 B scale = 132 B per state),
+# v1/kv_cache_interface.py (_apply_alignment_padding), v1/core/kv_cache_utils.py
+# (_get_packed_kv_cache_groups / _get_kv_cache_bytes_per_block: every group
+# shares one pool row = the widest group's bytes per block).
+#   Per 256-token page: CSA main 64 x 584 = 37,376 -> 37,440 (576-aligned);
+#   CSA indexer 64 x 132 = 8,448 -> 8,640; HCA main 2 x 584 = 1,168 -> 1,728.
+#   Full-attention group (21 + 21 + 20 layers) = 1,002,240 B per 256 tokens
+#   = 3,915 B/token, the pool row. KV is replicated on every TP rank.
+# IL charges KV as (latent_dim + rope_dim) x 1 B (fp8) per stored entry plus
+# indexer head_dim x 1 B, so the entry widths below are BYTE COUNTS chosen to
+# reproduce the padded pages exactly (they are not the model's tensor dims;
+# attention FLOPs use heads/qk_head_dim/v_head_dim, which stay semantic):
+#   per 256 tokens: 21 x 64 x (E_csa + 128) + 20 x 2 x E_hca = 1,002,240 B,
+#   solved in integers closest to the physical 584 B row: E_csa = 602
+#   (latent 538 + rope 64; absorbs the CSA and indexer page padding),
+#   E_hca = 528 (latent 464 + rope 64; the HCA page padding is pushed into
+#   the CSA entry so that HCA decode reads stay within 10% of physical).
+#   Content KV = 21 x 730/4 + 20 x 528/128 = 3,915 B/token exactly.
+# Per-request fixed cost: vLLM keeps the sliding-window groups (SWA KV, 64-token
+# blocks; C4 and C128 compressor states, fp32) resident in 26 pool rows per
+# request (cdiv(window, block) + 1 per group) = 26,058,240 B (15.4 MB raw +
+# padding to whole rows). IL holds kv_window_bytes (128-token windows at the
+# entry widths below: 128 x (2 x 576 + 21 x 602 + 20 x 528) = 3,117,312 B) plus
+# per_sequence_state_bytes in auxiliary blocks of kv_block_bytes, so the
+# `linear` class below carries the rest, 26,058,240 - 3,117,312 =
+# 22,940,928 B: ceil(26,058,240 / 1,002,240) = 26
+# rows, as in vLLM. (The linear class only adds one layer to the roofline's
+# layer count; AisimPricer timing does not read it.)
+# Previous TOML (576 B entry + 128 B indexer, unpadded) gave 3,786 B/token +
+# 3.2 MB; AISim's analytic KVCacheEstimator curve (512 B entry + FP4 indexer)
+# gives 3,104 B/token and is the outlier, not vLLM's allocator.
 
 name = "DeepSeek-V4-Flash-FP8"
 hidden_dim = 4096
@@ -63,7 +92,7 @@ window = 128
 [[layers]]
 kind = "mla"
 count = 21
-latent_dim = 512
+latent_dim = 538
 q_latent_dim = 1024
 o_latent_dim = 1024
 heads = 64
@@ -77,7 +106,7 @@ history = { compress_ratio = 4, index_topk = 512, indexer = { heads = 64, head_d
 [[layers]]
 kind = "mla"
 count = 20
-latent_dim = 512
+latent_dim = 464
 q_latent_dim = 1024
 o_latent_dim = 1024
 heads = 64
@@ -87,3 +116,9 @@ rope_dim = 64
 kv_precision = "fp8"
 window = 128
 history = { compress_ratio = 128 }
+
+# Rest of vLLM's per-request sliding-window rows (see KV above).
+[[layers]]
+kind = "linear"
+count = 1
+state_bytes = 22940928

@@ -113,6 +113,11 @@ def prepare(run: Path) -> None:
     }
     if p.get("aisim_router"):
         aisim["engine"]["router"] = p["aisim_router"]
+    # Extra kv_cache keys, e.g. {"state_cache": {}} (DeepSeek-V4: vLLM's
+    # per-request sliding-window rows and 3,915 B/token pool rows).
+    aisim["engine"]["workers"]["aggregated"]["kv_cache"].update(p.get("aisim_kv_cache_extra") or {})
+    if p.get("aisim_moe"):
+        aisim["engine"]["workers"]["aggregated"]["parallelism"].update(p["aisim_moe"])
     # JSON is valid YAML; AISim reads either.
     (run / "aisim.yaml").write_text(json.dumps(aisim, indent=2) + "\n")
 
