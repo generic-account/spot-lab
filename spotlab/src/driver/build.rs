@@ -47,7 +47,7 @@ use super::{
 use crate::workload::blocks;
 
 /// IL patches compiled into this build and used by the driver (arch §11.2).
-pub const IL_PATCHES: &[u32] = &[1, 2, 3, 4, 5, 6, 10, 11, 12, 14];
+pub const IL_PATCHES: &[u32] = &[1, 2, 3, 4, 5, 6, 10, 11, 12, 14, 15];
 
 /// Gbit/s → bytes/s.
 fn gbps_to_bytes(gbps: f64) -> f64 {
@@ -67,6 +67,8 @@ pub struct BuildInfo {
     pub engines: Vec<Value>,
     /// Configuration warnings (manifest `warnings`), e.g. deprecated keys.
     pub warnings: Vec<String>,
+    /// Resolved P/D hand-off routing (manifest `components.handoff`).
+    pub handoff: Value,
     pub policy: String,
     /// Resolved environment (process parameters, declared hazards, victim, availability).
     pub environment: Value,
@@ -398,12 +400,18 @@ pub fn build_driver(
     let (wsrc, wsrc_warning) = cfg.network.weight_source()?;
     warnings.extend(wsrc_warning);
     let aggregate = gbps_to_bytes(wsrc.aggregate_gbps.gbps()) * eff;
-    // SPOTLAB: patch 7. Flow sharing, and the protocol's per-flow cap of hand-off / rec flows
-    // (the smallest over the roles' instance types).
+    let mut handoff = handoff_net(&cfg.network.handoff_protocol, &plans, eff)?;
+    warnings.extend(handoff.warnings.iter().cloned());
+    // SPOTLAB: patch 7. Flow sharing; `handoff_flow_cap = "protocol"` keeps the per-flow cap
+    // patch 15 resolved for the hand-off protocol (hand-offs over the NICs, rec flows,
+    // flow_estimate_s), `"none"` (default) unsets it.
     let sharing = cfg.network.sharing_policy()?;
-    let protocol_cap = cfg.network.protocol_flow_cap()?;
-    let mut flow_cap: Option<f64> = None;
-    let mut flow_cap_from: Vec<Value> = Vec::new();
+    let flow_cap = if cfg.network.protocol_flow_cap()? {
+        handoff.cap
+    } else {
+        None
+    };
+    handoff.cap = flow_cap;
     for (k, p) in plans.iter().enumerate() {
         let (role, rc, ty) = (p.role, &p.cfg, &p.ty);
         let re = cfg.engine.for_role(role)?;
@@ -433,23 +441,7 @@ pub fn build_driver(
             pricer: pricers.get(&role).cloned(),
         };
         // The instance NIC (arch §8.6) in IL's memory graph: one per node = instance.
-        let (nic, nic_burst) = nic_of(ty, cfg, eff)?;
-        if protocol_cap {
-            let (proto, gbps) = handoff_single_flow(ty, nic.handoff_protocol.as_deref());
-            match gbps {
-                Some(g) => {
-                    let cap = gbps_to_bytes(g) * eff;
-                    flow_cap = Some(flow_cap.map_or(cap, |c: f64| c.min(cap)));
-                }
-                None => warnings.push(format!(
-                    "network.handoff_flow_cap = \"protocol\": {} has no single_flow_gbps.{proto}; \
-                     its hand-offs stay uncapped",
-                    ty.name
-                )),
-            }
-            flow_cap_from.push(json!({ "role": role.to_string(), "instance_type": ty.name,
-                                       "protocol": proto, "single_flow_gbps": gbps }));
-        }
+        let (nic, nic_burst) = nic_of(ty, cfg, eff, &handoff)?;
         cluster
             .hardware
             .memory
@@ -562,7 +554,6 @@ pub fn build_driver(
     add_weight_source(&engine, aggregate)?;
     // SPOTLAB: patch 7.
     engine.set_flow_sharing(sharing.clone())?;
-    engine.set_handoff_flow_cap(flow_cap)?;
     let flow_sharing = json!({
         "sharing": sharing.mode.name(),
         "class_weights": inference_lab::kv_cache::FlowClass::ALL
@@ -573,7 +564,6 @@ pub fn build_driver(
             .collect::<serde_json::Map<_, _>>(),
         "handoff_flow_cap": cfg.network.handoff_flow_cap,
         "flow_cap_bytes_per_s": flow_cap,
-        "flow_cap_from": flow_cap_from,
     });
     // ---- workload
     let window = Window::new(cfg.windows.t_warm_s, cfg.windows.t_end_s);
@@ -645,8 +635,9 @@ pub fn build_driver(
         environment: env_info,
         flow_sharing,
         warnings,
+        handoff: handoff.info,
     };
-    let driver = Driver::new(DriverInit {
+    let mut driver = Driver::new(DriverInit {
         params,
         engine,
         fleet,
@@ -657,6 +648,7 @@ pub fn build_driver(
         policy,
         workload,
     })?;
+    driver.set_record_handoffs(cfg.runs.artifacts.flows == "full");
     Ok((driver, info))
 }
 
@@ -794,36 +786,19 @@ pub fn refstats(
     }))
 }
 
-/// SPOTLAB: patch 7. The hand-off protocol of `ty` (the NIC's `handoff_protocol` if set, else
-/// `rdma` when the catalog gives its single-flow limit, else `ip`) and its catalog
-/// `single_flow_gbps` (`None` = unknown).
-fn handoff_single_flow(
-    ty: &spotlab_core::InstanceTypeSpec,
-    nic_protocol: Option<&str>,
-) -> (String, Option<f64>) {
-    let sf = &ty.single_flow_gbps;
-    let proto = nic_protocol
-        .map(str::to_string)
-        .unwrap_or_else(|| if sf.rdma.is_some() { "rdma" } else { "ip" }.to_string());
-    let gbps = match proto.as_str() {
-        "rdma" => sf.rdma,
-        "ip" => sf.ip,
-        "ip_placement_group" => sf.ip_placement_group,
-        "ip_ena_express" => sf.ip_ena_express,
-        _ => None,
-    };
-    (proto, gbps)
-}
-
 /// The NIC of `ty` as IL's node-shared `[memory.nic]` (arch §8.6), in bytes/s scaled by the
 /// transport efficiency: a total edge at the sustained rate (burstable types: the baseline), and
 /// IP / RDMA sub-cap edges when the catalog gives either cap (an unknown one defaults to the
 /// total). Burstable types (`burst_gbps > baseline_gbps`, `burst_s > 0`; `[network].burst_s`
 /// overrides the catalog duration) also get the burst terms the driver applies at launch.
+///
+/// With P/D hand-offs over the NICs (`handoff.protocol`), the NIC names the hand-off protocol
+/// and per-flow cap, and always has both sub-caps (an unknown one at the NIC total).
 fn nic_of(
     ty: &spotlab_core::InstanceTypeSpec,
     cfg: &RunConfig,
     eff: f64,
+    handoff: &HandoffNet,
 ) -> Result<(NicTemplate, Option<NicBurst>), String> {
     let b = |g: f64| gbps_to_bytes(g) * eff;
     let burst_s = match &cfg.network.burst_s {
@@ -847,7 +822,7 @@ fn nic_of(
         .map_or(ty.nic_total_gbps, |t| t.baseline_gbps.min(ty.nic_total_gbps));
     let caps = &ty.nic_protocol_cap_gbps;
     let mut protocols = BTreeMap::new();
-    if caps.ip.is_some() || caps.rdma.is_some() {
+    if caps.ip.is_some() || caps.rdma.is_some() || handoff.protocol.is_some() {
         protocols.insert("ip".to_string(), b(caps.ip.unwrap_or(ty.nic_total_gbps)));
         protocols.insert("rdma".to_string(), b(caps.rdma.unwrap_or(ty.nic_total_gbps)));
     }
@@ -856,10 +831,99 @@ fn nic_of(
         latency: 0.0,
         protocols,
         default_protocol: None,
-        handoff_protocol: None,
+        handoff_protocol: handoff.protocol.clone(),
+        handoff_flow_cap: handoff.protocol.as_ref().and(handoff.cap),
     };
     nic.validate()?;
     Ok((nic, burst))
+}
+
+/// Resolved `[network].handoff_protocol` of a run (see the config module docs).
+#[derive(Clone, Debug)]
+pub struct HandoffNet {
+    /// NIC protocol of P/D hand-offs; `None` = off (IL's template-link route).
+    pub protocol: Option<String>,
+    /// Per-flow cap of one hand-off, bytes/s (× transport efficiency); `None` = uncapped.
+    pub cap: Option<f64>,
+    /// Manifest `components.handoff`.
+    pub info: Value,
+    pub warnings: Vec<String>,
+}
+
+/// Resolves `[network].handoff_protocol` for the candidate's roles: off for an aggregated
+/// candidate or `"off"`; `"auto"` = `"rdma"` when every role's type has a catalog RDMA sub-cap
+/// (EFA), else `"ip"`. The per-flow cap is min over roles of TP × the per-stream limit: IP the
+/// catalog single-flow limit outside a placement group; RDMA the catalog single-flow RDMA limit,
+/// else the per-GPU share of the RDMA sub-cap (or NIC total).
+pub fn handoff_net(requested: &str, plans: &[RolePlan], eff: f64) -> Result<HandoffNet, String> {
+    let pd = plans.iter().any(|p| p.role == Role::Prefill);
+    let mut warnings = Vec::new();
+    let (protocol, why) = match requested {
+        "off" => (None, "off".to_string()),
+        _ if !pd => (None, "aggregated candidate: no hand-offs".to_string()),
+        "auto" => {
+            if plans.iter().all(|p| p.ty.nic_protocol_cap_gbps.rdma.is_some()) {
+                (Some("rdma"), "auto: every role's type has a catalog RDMA (EFA) sub-cap".into())
+            } else {
+                (Some("ip"), "auto: a role's type has no catalog RDMA sub-cap".into())
+            }
+        }
+        "ip" | "rdma" => (Some(requested), "config".to_string()),
+        x => {
+            return Err(format!(
+                "network.handoff_protocol {x:?}: \"auto\", \"ip\", \"rdma\" or \"off\""
+            ))
+        }
+    };
+    let mut roles = Vec::new();
+    let mut cap: Option<f64> = None;
+    if let Some(proto) = protocol {
+        for p in plans {
+            let ty = &p.ty;
+            let caps = &ty.nic_protocol_cap_gbps;
+            let (sub_cap, per_stream, from) = if proto == "rdma" {
+                if caps.rdma.is_none() {
+                    warnings.push(format!(
+                        "network.handoff_protocol = \"rdma\": {} has no catalog RDMA sub-cap \
+                         (assumed the NIC total)",
+                        ty.name
+                    ));
+                }
+                let sub = caps.rdma.unwrap_or(ty.nic_total_gbps);
+                match ty.single_flow_gbps.rdma {
+                    Some(g) => (sub, Some(g), "catalog single_flow_gbps.rdma"),
+                    None => (sub, Some(sub / f64::from(ty.gpus)), "per-GPU share of the RDMA sub-cap"),
+                }
+            } else {
+                let sub = caps.ip.unwrap_or(ty.nic_total_gbps);
+                match ty.single_flow_gbps.ip {
+                    Some(g) => (sub, Some(g), "catalog single_flow_gbps.ip"),
+                    None => (sub, None, "none (no catalog IP single-flow limit)"),
+                }
+            };
+            let streams = p.cfg.tp;
+            let role_cap = per_stream.map(|g| gbps_to_bytes(g * f64::from(streams)) * eff);
+            if let Some(c) = role_cap {
+                cap = Some(cap.map_or(c, |x: f64| x.min(c)));
+            }
+            roles.push(json!({
+                "role": p.role.to_string(), "instance_type": ty.name,
+                "protocol_sub_cap_bytes_per_s": gbps_to_bytes(sub_cap) * eff,
+                "per_stream_gbps": per_stream, "per_stream_from": from, "streams": streams,
+                "flow_cap_bytes_per_s": role_cap,
+            }));
+        }
+    }
+    let info = json!({
+        "requested": requested, "resolved": protocol, "why": why,
+        "flow_cap_bytes_per_s": cap, "roles": roles,
+    });
+    Ok(HandoffNet {
+        protocol: protocol.map(str::to_string),
+        cap,
+        info,
+        warnings,
+    })
 }
 
 /// Event-conditioned runs (`process = event_conditioned`): the injected shock and the sorted
@@ -1418,6 +1482,7 @@ pub fn manifest(
         "weight_load": info.weight_load,
         "engine": info.engines,
         "flow_sharing": info.flow_sharing,
+        "handoff": info.handoff,
     });
     let mut m = json!({
         "schema": "run.v2", "run_id": run_id, "experiment": cfg.experiment,

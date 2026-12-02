@@ -144,8 +144,9 @@ pub struct Flows {
     /// SPOTLAB: patch 7. Classes with a starved backlogged flow under the
     /// current rates (valid while `rates_dirty` is false).
     starved_now: [bool; FlowClass::COUNT],
-    /// SPOTLAB: patch 7. Completion records of driver (`External`) flows,
-    /// until collected with [`Flows::take_flow_stat`].
+    /// SPOTLAB: patch 7. Completion records of driver (`External`) flows and
+    /// hand-offs, until collected with [`Flows::take_flow_stat`] (the engine
+    /// collects each hand-off's when it is delivered).
     flow_stats: HashMap<String, FlowStat>,
     /// SPOTLAB: patch 7 (tests). Use the frozen pre-patch-7 allocator.
     #[cfg(test)]
@@ -822,7 +823,7 @@ impl Flows {
             s.with_deadline += 1;
             s.deadline_met += u64::from(met);
         }
-        if t.owner == Owner::External {
+        if matches!(t.owner, Owner::External | Owner::Handoff) {
             self.flow_stats.insert(
                 id.to_string(),
                 FlowStat {

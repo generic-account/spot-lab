@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 use spotlab_core::workload::sources::{SessionRecord, SessionStatus};
-use spotlab_core::{Bill, Time};
+use spotlab_core::{Bill, InstanceId, Time};
 
 use super::buffer::{LReq, Status};
 use super::config::SloConfig;
@@ -495,6 +495,23 @@ impl Driver {
                         "slack_at_completion": f.stat.and_then(|s| s.slack_at_completion),
                         "slowdown": f.stat.map(|s| s.slowdown) })
             })
+            .chain(self.handoff_flows().iter().enumerate().map(|(k, h)| {
+                // IL patch 15: one line per P/D hand-off flow; `instance` is the source.
+                let inst = |i: Option<InstanceId>| i.map_or(Value::Null, |i| json!(i.0));
+                let name = |i: Option<InstanceId>| {
+                    i.map_or("instance:?".to_string(), |i| format!("instance:{}", i.0))
+                };
+                json!({ "id": format!("ho:{}:{k}", h.request), "class": "handoff",
+                        "src": name(h.src), "dst": name(h.dst), "instance": inst(h.src),
+                        "worker": h.dst_worker, "src_worker": h.src_worker,
+                        "dst_instance": inst(h.dst), "request": h.request, "bytes": h.bytes,
+                        "start_s": h.start, "end_s": opt(h.end),
+                        "cancelled": h.outcome.is_some_and(|o| o != "delivered"),
+                        "outcome": h.outcome, "via_nics": h.via_nics,
+                        // SPOTLAB: patch 7.
+                        "deadline_t": opt(h.deadline_t), "deadline_met": h.deadline_met,
+                        "slack_at_completion": h.slack_at_completion, "slowdown": h.slowdown })
+            }))
             .collect();
         Artifacts {
             summary,
