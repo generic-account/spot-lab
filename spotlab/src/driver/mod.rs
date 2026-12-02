@@ -206,7 +206,8 @@ pub struct DriverParams {
     /// victims' refund ages are drawn from (schemas §0.5 `ec_age`).
     pub ec_ages: Option<EcAges>,
     /// SPOTLAB: patch 7. Per-flow cap of `rec` flows and of [`Ctx::flow_estimate_s`]
-    /// (`[network] handoff_flow_cap = "protocol"`: the hand-off protocol's single-flow limit),
+    /// (`[network] handoff_flow_cap = "protocol"`, the default: the hand-off or migration protocol's
+    /// single-flow limit × streams),
     /// bytes/s; `None` = uncapped.
     pub rec_flow_cap: Option<f64>,
 }
@@ -315,6 +316,9 @@ pub struct MigStats {
     pub evictions: u64,
     /// `(delivery time, bytes)` of each delivered migration (billed as transfer).
     pub delivered: Vec<(Time, u64)>,
+    /// `(abort time, bytes moved)` of each aborted migration that moved bytes (billed as
+    /// transfer, like a cancelled weight load).
+    pub aborted_moved: Vec<(Time, u64)>,
 }
 
 fn abort_reason(r: MigrationAbortReason) -> AbortReason {
@@ -925,7 +929,10 @@ impl Driver {
                 self.tr(|| format!("migrated:{}", ev.req_id));
                 MigrationKind::Completed { t }
             }
-            MigrationEventKind::Aborted { t, reason } => {
+            MigrationEventKind::Aborted { t, reason, moved } => {
+                if moved > 0 {
+                    self.mig_stats.aborted_moved.push((t, moved));
+                }
                 let rec = self.migs.remove(&id).expect("present");
                 let reason = abort_reason(reason);
                 *self.mig_stats.aborted.entry(reason.as_str()).or_default() += 1;

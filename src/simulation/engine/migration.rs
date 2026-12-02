@@ -118,7 +118,10 @@ pub enum MigrationEventKind {
     /// plus the delta (`two_phase`, whose delta alone is `delta_bytes`).
     Frozen { t: f64, bytes: u64, delta_bytes: u64 },
     Completed { t: f64 },
-    Aborted { t: f64, reason: MigrationAbortReason },
+    /// `moved`: bytes its flows moved before the abort (a phase-1 copy
+    /// that drained, plus the cancelled flow's progress), billed as
+    /// transfer like a cancelled weight load.
+    Aborted { t: f64, reason: MigrationAbortReason, moved: u64 },
 }
 
 /// SPOTLAB: patch 8. One report in [`super::StepOutcome::migrations`].
@@ -181,8 +184,8 @@ enum Stage {
     /// `two_phase`: phase 1 drained; freezes at the next boundary.
     Phase1Done { n0: u32, bytes: u64 },
     /// Off its source's running set (still holding its source KV); the
-    /// final flow is in flight.
-    Frozen { flow: String, req: Box<Request> },
+    /// final flow of `bytes` is in flight, after `prior` bytes of phase 1.
+    Frozen { flow: String, req: Box<Request>, bytes: u64, prior: u64 },
 }
 
 #[derive(Debug)]
@@ -372,6 +375,18 @@ impl Engine {
         let now = self.current_time;
         let shell = spec_shell_tokens(n_begin, self.spec[pool].as_ref());
         let d = &mut self.topology.pools[pool];
+        // The shell counts toward the destination's `max_num_seqs` (review M2).
+        let ds = &d.worker(dst_slot).scheduler;
+        if ds.seqs_held() >= ds.config().max_num_seqs as usize {
+            return Err(MigrationRefused {
+                reason: MigrationAbortReason::NoCapacity,
+                message: format!(
+                    "{dst} holds {} of max_num_seqs {} sequences",
+                    ds.seqs_held(),
+                    ds.config().max_num_seqs
+                ),
+            });
+        }
         if !d.worker_mut(dst_slot).scheduler.reserve_inbound(&req, shell) {
             return Err(MigrationRefused {
                 reason: MigrationAbortReason::NoCapacity,
@@ -508,16 +523,21 @@ impl Engine {
                 self.mig.queues.remove(&key);
             }
         }
-        let (flow, req) = match m.stage {
-            Stage::Queued | Stage::Phase1Done { .. } => (None, None),
-            Stage::Phase1 { flow, .. } => (Some(flow), None),
-            Stage::Frozen { flow, req } => (Some(flow), Some(*req)),
+        // (flow in flight, its bytes, bytes moved by earlier flows)
+        let (flow, req, done) = match m.stage {
+            Stage::Queued => (None, None, 0),
+            Stage::Phase1Done { bytes, .. } => (None, None, bytes),
+            Stage::Phase1 { flow, bytes, .. } => (Some((flow, bytes)), None, 0),
+            Stage::Frozen { flow, req, bytes, prior } => (Some((flow, bytes)), Some(*req), prior),
         };
-        if let Some(flow) = flow {
+        let mut moved = done;
+        if let Some((flow, bytes)) = flow {
             self.mig.flows.remove(&flow);
             let mut g = self.topology.memory.lock().unwrap();
             g.advance(now);
-            g.cancel_migration(&flow);
+            // Review (low): the bytes it moved before the cancel are billed.
+            let left = g.cancel_migration_remaining(&flow).unwrap_or(0.0);
+            moved += bytes.saturating_sub(left.round() as u64);
             self.mig.flows_changed = true;
         }
         if !dst_gone && self.topology.pools[m.pool].is_live(m.dst_slot) {
@@ -538,7 +558,7 @@ impl Engine {
             req_id: m.req_id,
             src: m.src,
             dst: m.dst,
-            kind: MigrationEventKind::Aborted { t: now, reason },
+            kind: MigrationEventKind::Aborted { t: now, reason, moved },
         });
         self.advance_migration_queue(key);
         req
@@ -637,17 +657,24 @@ impl Engine {
             p.router.on_prefill_complete(&req_id, src, now);
         }
         let mgr = p.worker(src_slot).scheduler.kv_cache_manager();
-        let (bytes, total) = match self.mig.by_id[&id].stage {
+        let (bytes, total, prior) = match self.mig.by_id[&id].stage {
             Stage::Phase1Done { n0, bytes: b1 } => {
-                let content = (mgr.content_blocks_for_tokens(n) as u64)
-                    .saturating_sub(mgr.content_blocks_for_tokens(n0) as u64)
-                    * mgr.bytes_per_block();
+                // The blocks written since phase 1, including a resend of the
+                // block that was partial at `n0` (it has grown since; review).
+                let bpb = mgr.bytes_per_block();
+                let bs = mgr.block_size().max(1);
+                let full_at_n0 = mgr.content_blocks_for_tokens(n0 - n0 % bs) as u64;
+                let content = if n > n0 {
+                    (mgr.content_blocks_for_tokens(n) as u64).saturating_sub(full_at_n0) * bpb
+                } else {
+                    0
+                };
                 let delta = content + mgr.window_bytes_at(n) + mgr.per_seq_state_bytes();
-                (delta, b1 + delta)
+                (delta, b1 + delta, b1)
             }
             _ => {
                 let b = mgr.sequence_transfer_bytes(n);
-                (b, b)
+                (b, b, 0)
             }
         };
         let m = &self.mig.by_id[&id];
@@ -665,6 +692,8 @@ impl Engine {
         self.mig.by_id.get_mut(&id).unwrap().stage = Stage::Frozen {
             flow,
             req: Box::new(req),
+            bytes,
+            prior,
         };
         self.mig.events.push(MigrationEvent {
             mig_id: id,
@@ -961,6 +990,14 @@ impl Engine {
         )
     }
 
+    /// SPOTLAB: patch 8. Sequence slots worker `w` has free under its
+    /// `max_num_seqs` (running requests and inbound migration shells count).
+    pub fn worker_free_seq_slots(&self, w: WorkerId) -> Option<u32> {
+        let &(pool, slot) = self.topology.slot_of.get(&w)?;
+        let s = &self.topology.pools[pool].worker(slot).scheduler;
+        Some((s.config().max_num_seqs as usize).saturating_sub(s.seqs_held()) as u32)
+    }
+
     /// SPOTLAB: patch 8. Blocks a migration of running `req_id` would
     /// reserve at its destination now: `blocks_for_context(n + 1)`.
     pub fn migration_blocks(&self, req_id: &str) -> Option<u64> {
@@ -992,26 +1029,62 @@ impl Engine {
         Some(t)
     }
 
-    /// SPOTLAB: patch 8. Seconds of one decode step of worker `w` at its
-    /// current decode batch (one position each; one context-1 sequence when
-    /// it decodes nothing).
+    /// SPOTLAB: patch 8. Seconds of one decode pass of worker `w` at its
+    /// current decode batch (one context-1 sequence when it decodes
+    /// nothing): one position each, or, when its pool speculates (patch 16),
+    /// the verify of `gamma + 1` positions each plus the drafter, priced as
+    /// a pass is. Divide by [`Self::expected_commits_per_pass`] for the
+    /// time per committed token.
     pub fn decode_step_estimate_s(&self, w: WorkerId) -> Option<f64> {
         let &(pool, slot) = self.topology.slot_of.get(&w)?;
         let wk = self.topology.pools[pool].worker(slot);
-        let batch: Vec<&Request> = wk
+        let mut batch: Vec<&Request> = wk
             .scheduler
             .running()
             .iter()
             .filter(|r| !r.is_prefill() && !r.is_finished())
             .collect();
+        let mut probe = Request::new("decode-estimate".into(), 0, 0.0, 1, 2);
+        probe.num_computed_tokens = 1;
+        probe.num_output_tokens = 1;
         if batch.is_empty() {
-            let mut r = Request::new("decode-estimate".into(), 0, 0.0, 1, 2);
-            r.num_computed_tokens = 1;
-            r.num_output_tokens = 1;
-            return Some(wk.compute_engine.calculate_iteration_time(&[&r], &[1]));
+            batch.push(&probe);
         }
-        let ones = vec![1; batch.len()];
-        Some(wk.compute_engine.calculate_iteration_time(&batch, &ones))
+        let ce = &wk.compute_engine;
+        let Some(spec) = self.spec[pool].as_ref() else {
+            let ones = vec![1; batch.len()];
+            return Some(ce.calculate_iteration_time(&batch, &ones));
+        };
+        // Review M3: a speculating pass verifies `gamma + 1` positions.
+        let width = spec.config().gamma + 1;
+        let tokens = vec![width; batch.len()];
+        let was_prefill = vec![false; batch.len()];
+        let (mut t, calibrated, _, _) = Self::price_step(
+            Some(spec),
+            ce,
+            &batch,
+            &tokens,
+            &was_prefill,
+            self.time_correction,
+            None,
+        );
+        if !calibrated && width > 1 {
+            let drafts = vec![width - 1; batch.len()];
+            t += spec.drafter_seconds(&drafts, ce.bf16_peak_flops(), ce.mem_bandwidth(), t);
+        }
+        Some(t)
+    }
+
+    /// SPOTLAB: patch 16 (spec). Expected tokens a decode request on worker
+    /// `w` commits per pass: 1 without speculation, else `1 + a1 + a1·a2 +
+    /// …` from its pool's acceptance (review M3).
+    pub fn expected_commits_per_pass(&self, w: WorkerId) -> Option<f64> {
+        let &(pool, _) = self.topology.slot_of.get(&w)?;
+        Some(
+            self.spec[pool]
+                .as_ref()
+                .map_or(1.0, super::SpecPlanner::expected_commits_per_pass),
+        )
     }
 }
 

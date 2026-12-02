@@ -58,7 +58,7 @@ F4 conclusions that hinge on max-gap must hold under `two_phase`.
     1. If `req.is_finished()`: aborts `Finished`, releases the shell, and leaves the request for this boundary's schedule to complete.
     2. **Tops up** the shell to `blocks_for_context(n_freeze + 1)`: set `shell.num_computed_tokens = n_begin + 1`, then `allocate_blocks(shell, n_freeze − n_begin)`. On failure it aborts `NoCapacity`, releases the shell, and the request keeps decoding at the source.
     3. Removes the request from source `running` (new `Scheduler::take_running(id)`), keeping its source KV hold in the request. Emits any overlap-deferred first token (`overlap_first_tokens`/`prefilled`) now.
-    4. Computes `migration_bytes(n_freeze)` (§3.3) and submits the flow: `Owner::Migration`, class `rec`, id `rec:mig:{req}:{attempt}`, path `handoff_path(src, dst)`, latency `migration_setup_s`, and the per-flow cap per §5 (`handoff_flow_cap`; `None` when "none").
+    4. Computes `migration_bytes(n_freeze)` (§3.3) and submits the flow: `Owner::Migration`, class `rec`, id `rec:mig:{req}:{attempt}`, path `migration_path(src, dst)` (both node NICs on the migration protocol: the hand-off protocol in P/D, the auto-resolved one for a migrating aggregated candidate; else the hand-off route), latency `migration_setup_s`, and the per-flow cap per §5 (`handoff_flow_cap`, default `"protocol"`; `None` when `"none"`).
 - **Delivery** (`deliver_migrated`, in the same step as the flow drain), strictly in this order:
   1. `src.scheduler.release_handed_off(&mut req)`: frees the source hold and resets `kv_leaf`.
   2. Release the dst shell (`free_request(shell)`; remove it from `inbound`).
@@ -150,7 +150,7 @@ F4 conclusions that hinge on max-gap must hold under `two_phase`.
 
 ### 4.2 `migrate_all`
 
-At notice, `migrate` every running decode request, per source, in value-density order (§4.4 with λ = ∞). Prune with the §4.3 schedule. Pruned requests take the §4.4 drain/replay rule.
+At notice, `migrate` every running decode request of the instance, in value-density order (§4.4 with λ = ∞) (each source replica's queue keeps that order). Prune with the §4.3 schedule, one serial schedule over all the instance's sources: they share its NIC (review M5). Pruned requests take the §4.4 drain/replay rule.
 
 ### 4.3 `jit_hybrid` (deadline-scheduled)
 
@@ -171,7 +171,7 @@ At notice, `migrate` every running decode request, per source, in value-density 
 
 - **Inputs:**
   - `g` = the max-gap SLO (arch §7.2);
-  - `itl = decode_step_estimate_s(src)`;
+  - `itl = decode_step_estimate_s(src) / expected_commits_per_pass(src)` (time per committed token);
   - `S(k) = P(L > committed + k | L > committed)` from the fitted survival, truncated at `max_output_tokens`;
   - `D = deadline − now`.
 - **Probabilities:**
@@ -198,7 +198,7 @@ At notice, `migrate` every running decode request, per source, in value-density 
 
 - **Class of each flow:** `Owner::Handoff → handoff`, `Owner::Migration → rec`, `Owner::Worker/Write → offload`, `External` by id prefix (`wl:` / `rec:`).
 - **`Engine::set_worker_deadline`** tags hand-offs leaving a noticed worker.
-- **Per-flow caps:** `[network] handoff_flow_cap = "none" | "protocol"`, default `"none"` (today's behavior). With `"protocol"`, hand-off and `rec` flows get the protocol's single-flow cap.
+- **Per-flow caps:** `[network] handoff_flow_cap = "protocol" | "none"`, default `"protocol"` (realistic): hand-off and `rec` flows get the protocol's single-flow cap (× TP streams). `"none"` (uncapped per flow) is for the IL bit-identity regression and ablations.
 - **Modes** (`[network] sharing`):
 
   | Mode | Behavior |
@@ -280,11 +280,13 @@ At notice, `migrate` every running decode request, per source, in value-density 
 - **`Endpoint::Worker(WorkerRef)`.** The driver maps `Endpoint::Instance(i)`/`Worker(w)` to `IlEndpoint::Gpu`.
 - **`Ctx` additions** (all object-safe, deterministic, sorted):
   - `workers(inst) -> Vec<WorkerRef>`;
-  - `worker_requests(w) -> Vec<RunningView { id, context_tokens, committed_output, last_commit_t: Option<Time>, phase: Phase{Prefill, Decode, WaitingNoKv}, max_output_tokens }>`;
+  - `worker_requests(w) -> Vec<RunningView { id, context_tokens, committed_output, last_commit_t: Option<Time>, phase: Phase{Prefill, Decode, WaitingNoKv}, max_output_tokens, migrating }>` (`migrating`: a migration of it is in flight; `candidates` skips those);
   - `worker_free_blocks(w)`, ledger-adjusted for `migrate` calls earlier in the same callback;
+  - `worker_free_seq_slots(w)`: free `max_num_seqs` slots (running + inbound shells count), ledger-adjusted likewise; `begin_migration` refuses `NoCapacity` at 0 and §4.5 `pick_destination` skips such workers;
   - `migration_bytes(req)` at current n;
   - `prefill_estimate_s(tokens, w)`;
-  - `decode_step_estimate_s(w)`: the pricer at the worker's current batch;
+  - `decode_step_estimate_s(w)`: the pricer at the worker's current batch (one pass; under speculation the verify of `gamma + 1` positions plus the drafter);
+  - `expected_commits_per_pass(w)`: 1, or `1 + a1 + a1·a2 + …` from the pool's acceptance; the policies' `itl` (time per committed token, for `p_inplace` and context growth) is the pass over this;
   - `migrate(req, dst) -> MigrationId` (deferred);
   - `cancel_migration(id)`: before the freeze it aborts `Policy`; after the freeze it is an Error;
   - `evict(req)` (deferred).

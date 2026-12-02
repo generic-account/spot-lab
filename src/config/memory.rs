@@ -647,6 +647,11 @@ pub struct NicTemplate {
     /// NIC's value applies. Unset: no private cap (the edges alone).
     #[serde(default)]
     pub handoff_flow_cap: Option<f64>,
+    /// SPOTLAB: patch 8. Route decode migrations between nodes through the
+    /// NICs on this protocol. Unset: `handoff_protocol` (and with neither,
+    /// the hand-off template route).
+    #[serde(default)]
+    pub migration_protocol: Option<String>,
 }
 
 impl NicTemplate {
@@ -669,7 +674,11 @@ impl NicTemplate {
                 return Err("[memory.nic] handoff_flow_cap must be > 0".to_string());
             }
         }
-        for p in [&self.default_protocol, &self.handoff_protocol]
+        for p in [
+            &self.default_protocol,
+            &self.handoff_protocol,
+            &self.migration_protocol,
+        ]
             .into_iter()
             .flatten()
         {

@@ -169,6 +169,10 @@ pub trait Ctx {
     /// Free KV blocks of `w`, less the blocks `migrate` calls earlier in this callback reserve
     /// there; `None` for an unknown worker.
     fn worker_free_blocks(&self, w: WorkerRef) -> Option<u64>;
+    /// Sequence slots `w` has free under its `max_num_seqs` (running requests and inbound
+    /// migration shells count), less one per `migrate` call earlier in this callback towards
+    /// it; `None` for an unknown worker.
+    fn worker_free_seq_slots(&self, w: WorkerRef) -> Option<u32>;
     /// Blocks a migration of `req` would reserve at its destination now.
     fn migration_blocks(&self, req: &RequestId) -> Option<u64>;
     /// Bytes a migration of `req` would move now (IL `sequence_transfer_bytes` at its current
@@ -178,6 +182,10 @@ pub trait Ctx {
     fn prefill_estimate_s(&self, tokens: u32, w: WorkerRef) -> Option<f64>;
     /// Seconds of one decode step on `w` at its current batch (its pricer).
     fn decode_step_estimate_s(&self, w: WorkerRef) -> Option<f64>;
+    /// Expected tokens a decode request on `w` commits per pass: 1 without speculation, else
+    /// `1 + a1 + a1·a2 + …` from its pool's acceptance. Time per committed token is
+    /// `decode_step_estimate_s / expected_commits_per_pass`.
+    fn expected_commits_per_pass(&self, w: WorkerRef) -> Option<f64>;
     /// Migrate running decode request `req` to worker `dst` (deferred). The id is allocated now;
     /// a refusal (`Precondition`, `NoCapacity`) is reported to `on_migration` right after this
     /// callback's actions are applied, at the same t.
@@ -263,6 +271,9 @@ mod tests {
         fn worker_free_blocks(&self, _: WorkerRef) -> Option<u64> {
             None
         }
+        fn worker_free_seq_slots(&self, _: WorkerRef) -> Option<u32> {
+            None
+        }
         fn migration_blocks(&self, _: &RequestId) -> Option<u64> {
             None
         }
@@ -273,6 +284,9 @@ mod tests {
             None
         }
         fn decode_step_estimate_s(&self, _: WorkerRef) -> Option<f64> {
+            None
+        }
+        fn expected_commits_per_pass(&self, _: WorkerRef) -> Option<f64> {
             None
         }
         fn migrate(&mut self, _: &RequestId, _: WorkerRef) -> MigrationId {

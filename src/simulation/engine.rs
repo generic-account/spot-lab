@@ -3198,6 +3198,11 @@ impl Engine {
         let mut members = std::mem::take(&mut self.scratch.group);
         members.clear();
         members.extend_from_slice(self.topology.pools[pool].members_of(worker));
+        // The group is at its boundary now: a wake of this leader from the
+        // boundary work below (a migration abort advancing the source queue)
+        // is this very evaluation. Absorb it, or a second `WorkerReady`
+        // chain would run overlapping passes on one group.
+        self.worker_busy[pool][worker] = true;
         // SPOTLAB: patch 10. A pass boundary: cancelled requests leave.
         if !self.cancelling.is_empty() {
             self.remove_cancelled(pool, &members);
@@ -3206,6 +3211,7 @@ impl Engine {
         if !self.mig.is_empty() {
             self.migration_boundary(pool, &members);
         }
+        self.worker_busy[pool][worker] = false;
 
         // Under an overlap scheduler the previous iteration's first tokens
         // wait for this iteration (below); the rest are out now.

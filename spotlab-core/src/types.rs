@@ -793,6 +793,8 @@ pub struct RunningView {
     pub last_commit_t: Option<Time>,
     pub phase: Phase,
     pub max_output_tokens: u32,
+    /// A migration of it is in flight (queued, copying or frozen).
+    pub migrating: bool,
 }
 
 #[cfg(test)]

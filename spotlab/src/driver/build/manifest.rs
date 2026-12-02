@@ -37,6 +37,44 @@ pub(super) fn id_of(s: &str) -> String {
     format!("{:016x}", key_hash(0, &[KeyPart::S(s)]))
 }
 
+/// The run's candidate id: `[candidate]`, plus `[policy]` when present (IL patch 8 migration
+/// parameters), plus the speculation of each role that speculates as `candidate.spec =
+/// {role: "<method>-<nextn>"}` (the planner's `spec` axis value; review M4). Ids of runs
+/// without `[policy]` or `[roles.*.spec]` are unchanged; this equals the planner's candidate
+/// key.
+pub fn candidate_id(raw: &toml::Value) -> String {
+    let mut cand = raw
+        .get("candidate")
+        .cloned()
+        .unwrap_or(toml::Value::Table(Default::default()));
+    let spec: toml::map::Map<String, toml::Value> = raw
+        .get("roles")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flatten()
+        .filter_map(|(role, t)| {
+            let s = t.get("spec")?;
+            let method = s.get("method")?.as_str()?;
+            let nextn = s.get("nextn")?.as_integer()?;
+            Some((role.clone(), toml::Value::String(format!("{method}-{nextn}"))))
+        })
+        .collect();
+    if !spec.is_empty() {
+        if let toml::Value::Table(t) = &mut cand {
+            t.insert("spec".into(), toml::Value::Table(spec));
+        }
+    }
+    match raw.get("policy") {
+        None => id_of(&canonical_json(&cand)),
+        Some(p) => {
+            let mut t = toml::map::Map::new();
+            t.insert("candidate".into(), cand);
+            t.insert("policy".into(), p.clone());
+            id_of(&canonical_json(&toml::Value::Table(t)))
+        }
+    }
+}
+
 /// `manifest.json` (schemas §6.2).
 pub fn manifest(
     cfg: &RunConfig,
@@ -49,17 +87,7 @@ pub fn manifest(
 ) -> Value {
     let section = |k: &str| raw.get(k).cloned().unwrap_or(toml::Value::Table(Default::default()));
     let run_id = id_of(&canonical_json(raw));
-    // IL patch 8: a [policy] table's parameters are part of the candidate (ids of runs without
-    // one are unchanged).
-    let candidate_id = match raw.get("policy") {
-        None => id_of(&canonical_json(&section("candidate"))),
-        Some(p) => {
-            let mut t = toml::map::Map::new();
-            t.insert("candidate".into(), section("candidate"));
-            t.insert("policy".into(), p.clone());
-            id_of(&canonical_json(&toml::Value::Table(t)))
-        }
-    };
+    let candidate_id = candidate_id(raw);
     let mut env = toml::map::Map::new();
     for k in ["environment", "lifecycle", "network", "provider"] {
         env.insert(k.into(), section(k));
@@ -159,4 +187,45 @@ pub fn event_summary(pair: &Value, summary: &Value, victims: &[(spotlab_core::In
         "completed_units": summary["completed_units"], "delivered_tokens": summary["delivered_tokens"],
         "completed_tokens": summary["completed_tokens"],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::candidate_id;
+
+    const CAND: &str = r#"
+[candidate]
+policy = "drain"
+[candidate.aggregated]
+instance_type = "p5.48xlarge"
+tp = 1
+replicas = 8
+spot_fraction = 1.0
+"#;
+
+    const SPEC: &str = r#"
+[roles.aggregated.spec]
+method = "eagle3"
+nextn = 3
+acceptance = [0.8, 0.5, 0.3]
+draft_checkpoint = "x"
+"#;
+
+    /// Review M4: `[roles.*.spec]` is part of the candidate id (as the planner's `spec` axis
+    /// value); ids without it are unchanged. Expected values are the planner's
+    /// `tools.planner.ids.id_of` of the same tables (`_id_table`).
+    #[test]
+    fn candidate_id_hashes_role_spec_like_the_planner() {
+        let plain: toml::Value = toml::from_str(CAND).unwrap();
+        assert_eq!(candidate_id(&plain), "895cd94d0623725c");
+        let spec: toml::Value = toml::from_str(&format!("{CAND}{SPEC}")).unwrap();
+        assert_eq!(candidate_id(&spec), "4b21406856afd1c5");
+        // Acceptance and checkpoint are not part of the identity (the axis value is).
+        let other: toml::Value =
+            toml::from_str(&format!("{CAND}{}", SPEC.replace("0.8, 0.5", "0.9, 0.1"))).unwrap();
+        assert_eq!(candidate_id(&other), candidate_id(&spec));
+        let ngram: toml::Value =
+            toml::from_str(&format!("{CAND}{}", SPEC.replace("eagle3", "ngram"))).unwrap();
+        assert_ne!(candidate_id(&ngram), candidate_id(&spec));
+    }
 }

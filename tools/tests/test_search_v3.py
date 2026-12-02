@@ -846,3 +846,29 @@ def test_v3_run_config_accepted_by_spotlab_run(tmp_path):
     assert r.returncode == 0, r.stderr[-2000:]
     m = json.loads((d / "manifest.json").read_text())
     assert m["candidate_id"] == line["meta"]["candidate_key"]
+
+
+# ----------------------------------------------------------------- spec axis identity (review H1)
+def _spec_cand(spec_name: str, sf: float, policy: str) -> "P.Candidate":
+    rc = RoleChoice("aggregated", "p5.48xlarge", 1, 1, 1, 8, sf, 0, False, "bf16", "", spec_name)
+    table = {"policy": policy, "variant": "bf16", "scheduler_profile": "vllm_default", "aggregated": rc.table()}
+    res = P.RoleResult(True, [], {"spot_instances": int(round(8 * sf))})
+    key = id_of(P._id_table(table, {"aggregated": rc}))
+    return P.Candidate(key, table, {"aggregated": rc}, {"aggregated": res}, True, [])
+
+
+def test_spec_variants_never_share_ff_group_or_dedup():
+    """Review H1: speculation lives in RoleChoice.spec, not in the table. Spec-on and spec-off
+    candidates must neither share a failure-free re-billing group nor be on-demand deduped."""
+    cands = [_spec_cand(s, sf, pol) for s in ("off", "eagle3-3", "ngram-3") for sf in (0.0, 1.0)
+             for pol in ("drain", "replay")]
+    assert len({c.key for c in cands}) == len(cands)
+    sp = {"search": {"aggregated": {}, "policy": ["drain", "replay"]}}
+    rep_of, _ = P.ff_rebill_groups(sp, cands)
+    spec_of = {c.key: c.roles["aggregated"].spec for c in cands}
+    assert all(spec_of[k] == spec_of[r] for k, r in rep_of.items()), "a failure-free group spans spec values"
+    assert len(set(rep_of.values())) == 3, "one serving group per spec value"
+    keep, log = P.dedup_on_demand(cands)
+    od = [c for c in keep if c.spot_fleet() == 0]
+    assert sorted(c.roles["aggregated"].spec for c in od) == ["eagle3-3", "ngram-3", "off"]
+    assert len([l for l in log if l.startswith("on_demand_duplicate")]) == 3

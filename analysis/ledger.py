@@ -42,7 +42,9 @@ def _read_toml(p: Path):
         return None
 
 
-def candidate_columns(cand: dict) -> dict:
+def candidate_columns(cand: dict, roles: Optional[dict] = None) -> dict:
+    """Ledger candidate columns of a run.v2 `[candidate]`; with its `[roles]` table, each role's
+    speculation as `<role>_spec` ("<method>-<nextn>", "off" when the role does not speculate)."""
     out = {"policy": cand.get("policy"), "pd_ratio": cand.get("pd_ratio") or "",
            "replace_at": cand.get("replace_at") or ("kill" if cand.get("policy") in ("drain", "replay") else "")}
     # experiment.v3 identity keys (search-v3 §3.0); omitted at their defaults.
@@ -55,6 +57,9 @@ def candidate_columns(cand: dict) -> dict:
         for k in ("instance_type", "tp", "ep", "replicas", "spot_fraction", "standby", "standby_market"):
             if k in rc:
                 out[f"{role}_{k}"] = rc[k]
+        if roles is not None:
+            s = (roles.get(role) or {}).get("spec")
+            out[f"{role}_spec"] = f"{s['method']}-{int(s['nextn'])}" if s else "off"
     return out
 
 
@@ -221,7 +226,7 @@ def row_for_run(run_dir: Path, entry: Optional[dict] = None) -> dict:
             row[k] = pair.get(k)
     cfg = _read_toml(run_dir / "run.toml") or {}
     if cfg.get("candidate"):
-        row.update(candidate_columns(cfg["candidate"]))
+        row.update(candidate_columns(cfg["candidate"], cfg.get("roles") or {}))
     if cfg:
         row.update(config_columns(cfg))
     rc = clusters_for_run(run_dir)

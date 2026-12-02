@@ -109,10 +109,6 @@ fn scheduler(max_num_seqs: u32) -> SchedulerConfig {
     }
 }
 
-fn cluster(n: u32) -> ClusterSpec {
-    cluster_nic(n, None)
-}
-
 /// `n` one-GPU workers; with `nic = Some((total, ip))` each node has a NIC of that total
 /// (bytes/s) and an IP sub-cap.
 fn cluster_nic(n: u32, nic: Option<(f64, f64)>) -> ClusterSpec {
@@ -2165,4 +2161,176 @@ fn ctx_migrate_ledger_and_refusal_at_the_same_t() {
     assert!(log.iter().any(|l| l.starts_with("mig:1:Completed")), "{log:?}");
     assert_eq!(d.mig_stats().attempted, 3);
     assert_eq!(d.mig_stats().succeeded, 2);
+}
+
+/// Review M2: a destination at `max_num_seqs` is not a migration target. With 4 sequences per
+/// worker and 4 requests on each instance, `migrate_all` finds no destination (its Ctx sees no
+/// free sequence slot), issues no migration, and every request still completes once.
+#[test]
+fn migrate_all_skips_a_destination_at_max_num_seqs() {
+    let reqs = || -> Vec<(f64, u32, u32)> { (0..8).map(|k| (0.01 * k as f64, 3000, 4000)).collect() };
+    let mut f = mig_fx(1e10, reqs(), 3.0);
+    f.max_num_seqs = 4;
+    let d = driver(f, migrate_all()).run().unwrap().driver;
+    assert_eq!(d.mig_stats().attempted, 0, "{:?}", d.mig_stats());
+    assert_no_dup_or_loss(&d);
+    // With room for one more sequence, exactly one request migrates.
+    let mut f = mig_fx(1e10, reqs(), 3.0);
+    f.max_num_seqs = 5;
+    let d = driver(f, migrate_all()).run().unwrap().driver;
+    assert_eq!(d.mig_stats().attempted, 1, "{:?}", d.mig_stats());
+    assert_eq!(d.mig_stats().succeeded, 1);
+    assert_no_dup_or_loss(&d);
+}
+
+/// Review M3: under speculation the migration policies' time per committed token is one
+/// (verify) pass over the expected commits per pass `1 + a1 + a1·a2`, not one pass.
+#[test]
+fn token_interval_divides_the_pass_by_expected_commits_under_spec() {
+    let reqs: Vec<(f64, u32, u32)> = (0..2).map(|k| (0.01 * k as f64, 3000, 4000)).collect();
+    let mut d = driver(mig_fx(1e10, reqs, 3.0), migrate_all());
+    let spec = inference_lab::config::SpeculativeConfig {
+        gamma: 2,
+        acceptance: inference_lab::config::AcceptanceModel::PerPosition { a: vec![0.8, 0.5] },
+        policy: inference_lab::config::GammaPolicy::Fixed,
+        measured_cost: None,
+        switch: Default::default(),
+        drafter: None,
+    };
+    let plain = {
+        let ctx = ctx::DriverCtx::new(&mut d, None);
+        let w = Ctx::workers(&ctx, InstanceId(0))[0];
+        assert_eq!(Ctx::expected_commits_per_pass(&ctx, w), Some(1.0));
+        let step = Ctx::decode_step_estimate_s(&ctx, w).unwrap();
+        assert_eq!(crate::policy::migrate::token_interval_s(&ctx, w), step);
+        step
+    };
+    d.engine.enable_speculative_on(0, spec, 1, 2).unwrap();
+    let ctx = ctx::DriverCtx::new(&mut d, None);
+    let w = Ctx::workers(&ctx, InstanceId(0))[0];
+    let commits = Ctx::expected_commits_per_pass(&ctx, w).unwrap();
+    assert!((commits - 2.2).abs() < 1e-12);
+    let step = Ctx::decode_step_estimate_s(&ctx, w).unwrap();
+    assert!(step > plain, "the verify pass of 3 positions costs more");
+    let itl = crate::policy::migrate::token_interval_s(&ctx, w);
+    assert!((itl - step / 2.2).abs() < 1e-15 && itl < plain, "{itl} vs {plain}");
+}
+
+/// Migrates the first decode request of the noticed instance, ignoring the deadline.
+struct OneMigration;
+
+impl RecoveryPolicy for OneMigration {
+    fn name(&self) -> &'static str {
+        "one_migration"
+    }
+    fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _deadline: Time) {
+        let src = ctx.workers(inst)[0];
+        let dst = ctx
+            .instances()
+            .into_iter()
+            .find(|v| v.id != inst)
+            .map(|v| ctx.workers(v.id)[0])
+            .unwrap();
+        let r = ctx
+            .worker_requests(src)
+            .into_iter()
+            .find(|r| r.phase == spotlab_core::Phase::Decode)
+            .unwrap();
+        ctx.migrate(&r.id, dst);
+    }
+    fn on_kill(&mut self, _: &mut dyn Ctx, _: InstanceId, _: &[RequestId], _: bool) {}
+    fn on_ready(&mut self, _: &mut dyn Ctx, _: InstanceId) {}
+}
+
+/// Review (low): a migration cut by the kill bills the bytes its flow moved, like a cancelled
+/// weight load (summary `migrations.bytes_moved_aborted`, in `bill.transfer`).
+#[test]
+fn an_aborted_migration_bills_the_bytes_it_moved() {
+    use spotlab_core::provider::BYTES_PER_GB;
+    let (rate, lead) = (1e8, 0.5);
+    let reqs: Vec<(f64, u32, u32)> = (0..2).map(|k| (0.01 * k as f64, 3000, 4000)).collect();
+    let mut d = driver(mig_fx(rate, reqs, lead), Box::new(OneMigration));
+    d.provider.transfer.same_zone_per_gb = 0.02;
+    let d = d.run().unwrap().driver;
+    let m = d.mig_stats();
+    assert_eq!(m.aborted.get("source_killed"), Some(&1), "{m:?}");
+    assert_eq!(m.aborted_moved.len(), 1, "{m:?}");
+    let (t, moved) = m.aborted_moved[0];
+    let setup = inference_lab::simulation::MigrationConfig::default().setup_s;
+    assert!(close(t, 5.0 + lead), "cut at the kill: {t}");
+    // Frozen at the notice's first pass boundary: (lead − ≤ one pass − setup) × rate.
+    assert!(moved > 0 && (moved as f64) <= (lead - setup) * rate + 1.0, "{moved}");
+    assert!((moved as f64) > (lead - setup - 0.05) * rate, "{moved}");
+    let s = d.artifacts(false).summary;
+    assert_eq!(s["migrations"]["bytes_moved_aborted"], moved);
+    let want = moved as f64 / BYTES_PER_GB * 0.02;
+    assert!(close(s["bill"]["transfer"].as_f64().unwrap(), want), "{}", s["bill"]);
+}
+
+/// Migrates two decode requests at the notice (one head at a time per source); at the first
+/// freeze records `migrate::candidates` of the source and which requests show `migrating`.
+struct CandProbe {
+    log: Arc<Mutex<Vec<(Vec<String>, Vec<String>, Vec<String>)>>>,
+    queued: Vec<String>,
+}
+
+impl RecoveryPolicy for CandProbe {
+    fn name(&self) -> &'static str {
+        "cand_probe"
+    }
+    fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _deadline: Time) {
+        let src = ctx.workers(inst)[0];
+        let dst = ctx
+            .instances()
+            .into_iter()
+            .find(|v| v.id != inst)
+            .map(|v| ctx.workers(v.id)[0])
+            .unwrap();
+        let reqs: Vec<_> = ctx
+            .worker_requests(src)
+            .into_iter()
+            .filter(|r| r.phase == spotlab_core::Phase::Decode)
+            .collect();
+        assert!(reqs.len() >= 3 && reqs.iter().all(|r| !r.migrating), "{reqs:?}");
+        for r in &reqs[..2] {
+            ctx.migrate(&r.id, dst);
+            self.queued.push(r.id.0.clone());
+        }
+    }
+    fn on_migration(&mut self, ctx: &mut dyn Ctx, ev: &spotlab_core::MigrationReport) {
+        if !matches!(ev.kind, spotlab_core::MigrationKind::Frozen { .. }) {
+            return;
+        }
+        let mut log = self.log.lock().unwrap();
+        if !log.is_empty() {
+            return;
+        }
+        let cands = crate::policy::migrate::candidates(&*ctx, ev.src);
+        let migrating = ctx
+            .worker_requests(ev.src)
+            .into_iter()
+            .filter(|r| r.migrating)
+            .map(|r| r.id.0)
+            .collect();
+        log.push((cands.into_iter().map(|c| c.id.0).collect(), migrating, self.queued.clone()));
+    }
+    fn on_kill(&mut self, _: &mut dyn Ctx, _: InstanceId, _: &[RequestId], _: bool) {}
+    fn on_ready(&mut self, _: &mut dyn Ctx, _: InstanceId) {}
+}
+
+/// Review (low): `RunningView.migrating` marks a request with a migration in flight, and
+/// `migrate::candidates` skips it (no second migration of a queued request).
+#[test]
+fn candidates_skip_requests_already_migrating() {
+    let log: Arc<Mutex<Vec<(Vec<String>, Vec<String>, Vec<String>)>>> = Arc::default();
+    let reqs: Vec<(f64, u32, u32)> = (0..8).map(|k| (0.01 * k as f64, 3000, 4000)).collect();
+    let p = CandProbe { log: log.clone(), queued: Vec::new() };
+    let d = driver(mig_fx(1e9, reqs, 30.0), Box::new(p)).run().unwrap().driver;
+    assert_no_dup_or_loss(&d);
+    let log = log.lock().unwrap();
+    let (cands, migrating, queued) = &log[0];
+    // The first is frozen (off the running set); the second is queued behind it.
+    assert_eq!(migrating, &vec![queued[1].clone()], "{log:?}");
+    assert!(!cands.contains(&queued[0]) && !cands.contains(&queued[1]), "{log:?}");
+    assert!(!cands.is_empty(), "the others remain candidates: {log:?}");
 }

@@ -463,9 +463,10 @@ impl Driver {
                 daily_cost[d] += c;
             }
         }
-        // IL patch 8: delivered migrations' `rec` bytes, priced like the weight loads, charged to
-        // the day they were delivered.
-        for &(t, bytes) in &self.mig_stats.delivered {
+        // IL patch 8: delivered migrations' `rec` bytes, and the bytes aborted ones moved, priced
+        // like the weight loads, charged to the day they were delivered or aborted.
+        let ms = &self.mig_stats;
+        for &(t, bytes) in ms.delivered.iter().chain(&ms.aborted_moved) {
             if !(p.t_warm <= t && t < p.t_end) {
                 continue;
             }
@@ -518,7 +519,9 @@ impl Driver {
         let migrations = json!({
             "attempted": ms.attempted, "succeeded": ms.succeeded, "aborted": aborted_total,
             "aborted_by_reason": ms.aborted, "bytes_migrated": ms.bytes_migrated,
-            "bytes_aborted": ms.bytes_aborted, "evictions": ms.evictions,
+            "bytes_aborted": ms.bytes_aborted,
+            "bytes_moved_aborted": ms.aborted_moved.iter().map(|x| x.1).sum::<u64>(),
+            "evictions": ms.evictions,
             "dst_preemptions_while_shells_held": self.engine.migration_dst_preemptions(),
             "recovery_paths": paths,
         });

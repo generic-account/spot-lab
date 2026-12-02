@@ -54,8 +54,7 @@ use crate::pricer::{dispatch_name, AisimPricer};
 use crate::stats::summarize;
 use crate::workload::blocks;
 
-/// IL patches compiled into this build (arch.md §11.2).
-const IL_PATCHES: &[&str] = &["1", "2", "2b", "3", "5", "6", "16"];
+use crate::driver::build::IL_PATCHES;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -548,6 +548,42 @@ fn destination_killed_while_frozen_readmits_on_the_source() {
     assert_eq!(prefills, 0);
 }
 
+/// Review (low): an abort after the freeze reports the bytes its flow moved
+/// (billed as transfer): elapsed × rate, less than the migration's bytes.
+#[test]
+fn an_abort_while_frozen_reports_the_bytes_moved() {
+    let rate = 1e8;
+    let mut e = pd(rate);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    decode_until(&mut e, "a", 10);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    e.begin_migration("a", dst, 1).unwrap();
+    let mut outs: Vec<StepOutcome> = Vec::new();
+    while migs(&outs).is_empty() {
+        outs.push(e.step().unwrap());
+    }
+    let MigrationEventKind::Frozen { t: tf, bytes, .. } = migs(&outs)[0].kind else {
+        panic!("{:?}", migs(&outs))
+    };
+    // Run a while into the copy (it takes bytes / rate), then kill the destination.
+    let t_kill = tf + 0.5 * bytes as f64 / rate;
+    while e.next_event_time().is_some_and(|t| t <= t_kill) {
+        e.step().unwrap();
+    }
+    e.advance_to(t_kill);
+    let d = e.decode_pool().unwrap();
+    e.kill_worker(d, dst).unwrap();
+    let outs = run(&mut e);
+    let MigrationEventKind::Aborted { reason, moved, .. } = migs(&outs)[0].kind else {
+        panic!("{:?}", migs(&outs))
+    };
+    assert_eq!(reason, MigrationAbortReason::DestKilled);
+    let expect = (t_kill - tf - MigrationConfig::default().setup_s) * rate;
+    assert!(moved > 0 && moved < bytes, "{moved} of {bytes}");
+    assert!((moved as f64 - expect).abs() <= 1e-6 * bytes as f64 + 1.0, "{moved} vs {expect}");
+}
+
 /// Delivery and a destination kill at the same t: the engine's events come
 /// first, so the request lands, then fails on the destination normally.
 #[test]
@@ -709,6 +745,34 @@ fn a_shell_counts_toward_max_num_seqs_and_admission_but_is_invisible() {
     assert!(!sched.can_admit_without_preemption(&big));
 }
 
+/// Review M2: a destination at `max_num_seqs` (running + shells) refuses a
+/// migration with `NoCapacity`, holding nothing; free seq slots report it.
+#[test]
+fn begin_refuses_a_destination_at_max_num_seqs() {
+    let mut e = pd_with(3, 1e9, scheduler(1, 512));
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    e.submit(Request::new("b".into(), 0, 0.0, 1000, 300));
+    decode_until(&mut e, "a", 5);
+    decode_until(&mut e, "b", 5);
+    let (wa, wb) = (e.request_worker("a").unwrap(), e.request_worker("b").unwrap());
+    assert_ne!(wa, wb);
+    assert_eq!(e.worker_free_seq_slots(wb), Some(0));
+    let free = free_blocks(&e, wb);
+    let err = e.begin_migration("a", wb, 1).unwrap_err();
+    assert_eq!(err.reason, MigrationAbortReason::NoCapacity, "{err}");
+    assert_eq!(inbound(&e, wb), 0);
+    assert_eq!(free_blocks(&e, wb), free, "nothing held");
+    // The idle third decoder has its slot; a shell takes it.
+    let idle = decoders(&e).into_iter().find(|&d| d != wa && d != wb).unwrap();
+    assert_eq!(e.worker_free_seq_slots(idle), Some(1));
+    e.begin_migration("a", idle, 2).unwrap();
+    assert_eq!(e.worker_free_seq_slots(idle), Some(0));
+    assert_eq!(
+        e.begin_migration("b", idle, 3).unwrap_err().reason,
+        MigrationAbortReason::NoCapacity
+    );
+}
+
 /// A waiting request on the destination stays queued while the shell holds
 /// the only `max_num_seqs` slot.
 #[test]
@@ -759,6 +823,41 @@ fn two_phase_moves_the_delta_after_phase_one() {
     let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
     assert_eq!((done[0].worker, done[0].num_output_tokens), (Some(dst.0), 600));
     assert_eq!(committed(&outs, "a"), 600);
+}
+
+/// Review (low): the `two_phase` delta resends the block that was partial
+/// at `n0` (phase 1 copied it before it filled): content blocks of `n` less
+/// the blocks full at `n0`.
+#[test]
+fn two_phase_delta_resends_the_partial_block_at_n0() {
+    let mut e = pd(5e8);
+    e.set_migration_config(MigrationConfig {
+        mode: MigrationMode::TwoPhase,
+        ..MigrationConfig::default()
+    });
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 600));
+    decode_until(&mut e, "a", 10);
+    let n0 = held(&e, "a").unwrap().context_tokens;
+    assert_ne!(n0 % 16, 0, "n0 = {n0} ends mid-block");
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    e.begin_migration("a", dst, 1).unwrap();
+    let mut outs = Vec::new();
+    // The context at the freeze: the last seen on the source before it.
+    let mut n = n0;
+    while e.migrations_frozen() == 0 {
+        if let Some(h) = held(&e, "a") {
+            n = h.context_tokens;
+        }
+        outs.push(e.step().unwrap());
+    }
+    let MigrationEventKind::Frozen { delta_bytes, .. } = migs(&outs)[0].kind else {
+        panic!("{:?}", migs(&outs))
+    };
+    assert!(n > n0);
+    let bpb = model().kv_storage_bytes(16);
+    let blocks = u64::from(n.div_ceil(16)) - u64::from(n0 / 16);
+    assert_eq!(delta_bytes, blocks * bpb, "n0 {n0}, n {n}");
 }
 
 /// Finishing during phase 1 cancels its flow and aborts `Finished`.
@@ -947,4 +1046,44 @@ fn spec_a1_shell_covers_the_padded_pass_and_the_landing_is_padded() {
     let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
     assert_eq!(done[0].num_output_tokens, 300);
     assert_eq!(committed(&outs, "a"), 300);
+}
+
+/// Review M3: a speculating worker's decode estimate is its verify pass
+/// (`gamma + 1` positions, plus the drafter), equal to the pass it runs, and
+/// it commits `1 + a1 + a1·a2` tokens per pass in expectation; other pools
+/// keep one position and one token.
+#[test]
+fn spec_decode_estimate_prices_the_verify_pass_and_expected_commits() {
+    let mut e = pd(1e9);
+    let decode = e.decode_pool().unwrap();
+    let spec = crate::config::SpeculativeConfig {
+        gamma: 2,
+        acceptance: crate::config::AcceptanceModel::PerPosition { a: vec![0.8, 0.5] },
+        policy: crate::config::GammaPolicy::Fixed,
+        measured_cost: None,
+        switch: Default::default(),
+        drafter: None,
+    };
+    let mut plain = pd(1e9);
+    e.enable_speculative_on(decode, spec, 3, 2).unwrap();
+    for x in [&mut e, &mut plain] {
+        x.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    }
+    decode_until(&mut e, "a", 20);
+    decode_until(&mut plain, "a", 20);
+    let w = e.request_worker("a").unwrap();
+    assert!((e.expected_commits_per_pass(w).unwrap() - (1.0 + 0.8 + 0.8 * 0.5)).abs() < 1e-12);
+    let pw = plain.request_worker("a").unwrap();
+    assert_eq!(plain.expected_commits_per_pass(pw), Some(1.0));
+    let est = e.decode_step_estimate_s(w).unwrap();
+    assert!(est > plain.decode_step_estimate_s(pw).unwrap(), "a verify pass costs more");
+    // The next pass of `a` (verify width 3) takes the estimate.
+    let it = loop {
+        let o = e.step().unwrap();
+        if let Some(it) = o.iteration.filter(|it| it.worker_id == w) {
+            break it;
+        }
+    };
+    assert_eq!(it.progress[0].num_tokens, 3, "{it:?}");
+    assert!((it.iteration_time - est).abs() <= 1e-3 * est, "{} vs {est}", it.iteration_time);
 }

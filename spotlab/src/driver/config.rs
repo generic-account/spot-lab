@@ -164,10 +164,11 @@
 //!   can in (`deadline_t`, id) order (no deadline = +∞). Hand-offs leaving a noticed instance
 //!   carry its kill deadline.
 //!
-//! `handoff_flow_cap = "protocol"` applies the per-flow cap that `handoff_protocol` resolves
-//! (patch 15: the protocol's catalog single-flow limit; see the manifest's `components.handoff`)
-//! to hand-offs over the NICs, `rec` flows and `Ctx::flow_estimate_s`. `"none"` (default)
-//! leaves them uncapped per flow (they still cross the NICs per `handoff_protocol`).
+//! `handoff_flow_cap = "protocol"` (default) applies the per-flow cap that `handoff_protocol`
+//! resolves (patch 15: the protocol's catalog single-flow limit; see the manifest's
+//! `components.handoff`) to hand-offs over the NICs, migration `rec` flows and
+//! `Ctx::flow_estimate_s`. `"none"` (IL bit-identity regression / ablations only) leaves them
+//! uncapped per flow (they still cross the NICs per `handoff_protocol`).
 //!
 //! flows.jsonl gains `class`, `deadline_t`, `deadline_met`, `slack_at_completion` and
 //! `slowdown` (actual ÷ alone-on-path at submission); summary.json gains `flows_by_class`
@@ -221,7 +222,13 @@
 //!   GPU), else the per-GPU share of the RDMA sub-cap (or NIC total) — arch §8.6 "RDMA transfers
 //!   are capped at the per-GPU share".
 //!
+//! Decode migrations (`rec` flows, IL patch 8) take the same route and per-flow cap: in a P/D
+//! candidate the hand-off protocol; in an aggregated candidate whose policy migrates, the
+//! protocol the same rule resolves (IL `[memory.nic] migration_protocol`), so migrations
+//! contend with weight loads on both NICs (review H2).
+//!
 //! The manifest's `components.handoff` records `requested`, `resolved` (`null` = off), `why`,
+//! `migration` (aggregated migrating candidates: `resolved`, `why`),
 //! `flow_cap_bytes_per_s` and per role the protocol's sub-cap, per-stream limit (and its
 //! source) and streams. With `[runs].artifacts.flows = "full"`, flows.jsonl also holds one line
 //! per hand-off flow (class `"handoff"`; see `record.rs`).
@@ -830,17 +837,18 @@ pub struct Network {
     /// first; defaults handoff 0, rec 1, wl 2, offload 3.
     #[serde(default)]
     pub class_priority: BTreeMap<String, u32>,
-    /// SPOTLAB: patch 7. `"none"` (default: hand-offs and `rec` flows uncapped per flow) |
-    /// `"protocol"`: the per-flow cap `handoff_protocol` resolves (patch 15: the protocol's
-    /// catalog single-flow limit × streams × transport efficiency) binds hand-offs over the
-    /// NICs, `rec` flows and `Ctx::flow_estimate_s`.
+    /// SPOTLAB: patch 7. `"protocol"` (default): the per-flow cap `handoff_protocol` resolves
+    /// (patch 15: the protocol's catalog single-flow limit × streams × transport efficiency)
+    /// binds hand-offs over the NICs, migration `rec` flows and `Ctx::flow_estimate_s` |
+    /// `"none"` (regression / ablations): uncapped per flow.
     #[serde(default = "d_handoff_flow_cap")]
     pub handoff_flow_cap: String,
     /// P/D KV hand-offs between instances: `"auto"` (default; `"rdma"` when every role's
     /// instance type has an RDMA sub-cap in the provider catalog, else `"ip"`), `"ip"`, `"rdma"`
     /// (cross both instances' NICs on that protocol, with its per-flow cap), or `"off"` (IL's
-    /// template-link route, the behavior before hand-offs crossed the NICs). Ignored (resolved
-    /// `"off"`) for an aggregated candidate.
+    /// template-link route, the behavior before hand-offs crossed the NICs). An aggregated
+    /// candidate has no hand-offs: when its policy migrates, the same rule resolves the protocol
+    /// (and per-flow cap) its decode migrations take across both NICs; otherwise ignored.
     #[serde(default = "d_handoff_protocol")]
     pub handoff_protocol: String,
 }

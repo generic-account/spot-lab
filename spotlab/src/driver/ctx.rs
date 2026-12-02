@@ -66,6 +66,8 @@ pub struct DriverCtx<'a> {
     subject: Option<InstanceId>,
     /// KV blocks `migrate` calls of this callback reserve, per destination worker.
     ledger: BTreeMap<u32, u64>,
+    /// Sequence slots `migrate` calls of this callback take, per destination worker.
+    seq_ledger: BTreeMap<u32, u32>,
 }
 
 impl<'a> DriverCtx<'a> {
@@ -85,6 +87,7 @@ impl<'a> DriverCtx<'a> {
             load,
             subject,
             ledger: BTreeMap::new(),
+            seq_ledger: BTreeMap::new(),
         }
     }
 
@@ -208,13 +211,18 @@ impl Ctx for DriverCtx<'_> {
             }
         };
         let (s, d) = (map(src)?, map(dst)?);
-        self.d
-            .engine
-            .memory()
-            .lock()
-            .unwrap()
-            .estimate_flow(&s, &d, bytes, self.d.p.rec_flow_cap)
-            .ok()
+        let g = self.d.engine.memory();
+        let g = g.lock().unwrap();
+        if let (Endpoint::Worker(a), Endpoint::Worker(b)) = (src, dst) {
+            // A worker-to-worker copy is a decode migration: estimate it on the path
+            // `submit_migration` takes (node NICs, or the hand-off route with its core edge),
+            // with the source's notice deadline (review M1).
+            let (a, b) = (a.0 as usize, b.0 as usize);
+            return g
+                .estimate_migration(a, b, bytes, self.d.p.rec_flow_cap, g.worker_deadline(a))
+                .ok();
+        }
+        g.estimate_flow(&s, &d, bytes, self.d.p.rec_flow_cap).ok()
     }
 
     fn drain(&mut self, inst: InstanceId) {
@@ -369,6 +377,7 @@ impl Ctx for DriverCtx<'_> {
                     last_commit_t: q.and_then(|q| q.last_commit_t),
                     phase,
                     max_output_tokens: h.max_output_tokens,
+                    migrating: h.migrating,
                 }
             })
             .collect();
@@ -379,6 +388,11 @@ impl Ctx for DriverCtx<'_> {
     fn worker_free_blocks(&self, w: WorkerRef) -> Option<u64> {
         let free = self.d.engine.worker_free_blocks(WorkerId(w.0))?;
         Some(free.saturating_sub(self.ledger.get(&w.0).copied().unwrap_or(0)))
+    }
+
+    fn worker_free_seq_slots(&self, w: WorkerRef) -> Option<u32> {
+        let free = self.d.engine.worker_free_seq_slots(WorkerId(w.0))?;
+        Some(free.saturating_sub(self.seq_ledger.get(&w.0).copied().unwrap_or(0)))
     }
 
     fn migration_blocks(&self, req: &RequestId) -> Option<u64> {
@@ -397,10 +411,15 @@ impl Ctx for DriverCtx<'_> {
         self.d.engine.decode_step_estimate_s(WorkerId(w.0))
     }
 
+    fn expected_commits_per_pass(&self, w: WorkerRef) -> Option<f64> {
+        self.d.engine.expected_commits_per_pass(WorkerId(w.0))
+    }
+
     fn migrate(&mut self, req: &RequestId, dst: WorkerRef) -> MigrationId {
         let id = self.d.alloc_mig_id();
         let need = self.d.engine.migration_blocks(&req.0).unwrap_or(0);
         *self.ledger.entry(dst.0).or_default() += need;
+        *self.seq_ledger.entry(dst.0).or_default() += 1;
         self.actions.push(Action::Migrate {
             id,
             req: req.clone(),

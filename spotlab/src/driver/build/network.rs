@@ -9,7 +9,8 @@ use super::*;
 /// overrides the catalog duration) also get the burst terms the driver applies at launch.
 ///
 /// With P/D hand-offs over the NICs (`handoff.protocol`), the NIC names the hand-off protocol
-/// and per-flow cap, and always has both sub-caps (an unknown one at the NIC total).
+/// and per-flow cap, and always has both sub-caps (an unknown one at the NIC total); likewise
+/// the migration protocol of a migrating aggregated candidate (`handoff.migration_protocol`).
 pub(super) fn nic_of(
     ty: &spotlab_core::InstanceTypeSpec,
     cfg: &RunConfig,
@@ -38,7 +39,8 @@ pub(super) fn nic_of(
         .map_or(ty.nic_total_gbps, |t| t.baseline_gbps.min(ty.nic_total_gbps));
     let caps = &ty.nic_protocol_cap_gbps;
     let mut protocols = BTreeMap::new();
-    if caps.ip.is_some() || caps.rdma.is_some() || handoff.protocol.is_some() {
+    let over_nics = handoff.protocol.is_some() || handoff.migration_protocol.is_some();
+    if caps.ip.is_some() || caps.rdma.is_some() || over_nics {
         protocols.insert("ip".to_string(), b(caps.ip.unwrap_or(ty.nic_total_gbps)));
         protocols.insert("rdma".to_string(), b(caps.rdma.unwrap_or(ty.nic_total_gbps)));
     }
@@ -49,6 +51,7 @@ pub(super) fn nic_of(
         default_protocol: None,
         handoff_protocol: handoff.protocol.clone(),
         handoff_flow_cap: handoff.protocol.as_ref().and(handoff.cap),
+        migration_protocol: handoff.migration_protocol.clone(),
     };
     nic.validate()?;
     Ok((nic, burst))
@@ -59,24 +62,37 @@ pub(super) fn nic_of(
 pub struct HandoffNet {
     /// NIC protocol of P/D hand-offs; `None` = off (IL's template-link route).
     pub protocol: Option<String>,
-    /// Per-flow cap of one hand-off, bytes/s (× transport efficiency); `None` = uncapped.
+    /// NIC protocol of decode migrations of an aggregated candidate whose policy migrates
+    /// (`None` otherwise: P/D migrations take `protocol`).
+    pub migration_protocol: Option<String>,
+    /// Per-flow cap of one hand-off (and of one migration `rec` flow), bytes/s (× transport
+    /// efficiency); `None` = uncapped.
     pub cap: Option<f64>,
     /// Manifest `components.handoff`.
     pub info: Value,
     pub warnings: Vec<String>,
 }
 
-/// Resolves `[network].handoff_protocol` for the candidate's roles: off for an aggregated
-/// candidate or `"off"`; `"auto"` = `"rdma"` when every role's type has a catalog RDMA sub-cap
-/// (EFA), else `"ip"`. The per-flow cap is min over roles of TP × the per-stream limit: IP the
-/// catalog single-flow limit outside a placement group; RDMA the catalog single-flow RDMA limit,
-/// else the per-GPU share of the RDMA sub-cap (or NIC total).
-pub fn handoff_net(requested: &str, plans: &[RolePlan], eff: f64) -> Result<HandoffNet, String> {
+/// Resolves `[network].handoff_protocol` for the candidate's roles: off for `"off"`; `"auto"` =
+/// `"rdma"` when every role's type has a catalog RDMA sub-cap (EFA), else `"ip"`. The per-flow
+/// cap is min over roles of TP × the per-stream limit: IP the catalog single-flow limit outside a
+/// placement group; RDMA the catalog single-flow RDMA limit, else the per-GPU share of the RDMA
+/// sub-cap (or NIC total).
+///
+/// An aggregated candidate has no hand-offs; when its policy `migrates`, the same rule resolves
+/// the protocol and per-flow cap of its decode migrations (`migration_protocol`), so the KV
+/// crosses both node NICs and contends with weight loads (review H2).
+pub fn handoff_net(
+    requested: &str,
+    plans: &[RolePlan],
+    eff: f64,
+    migrates: bool,
+) -> Result<HandoffNet, String> {
     let pd = plans.iter().any(|p| p.role == Role::Prefill);
     let mut warnings = Vec::new();
     let (protocol, why) = match requested {
         "off" => (None, "off".to_string()),
-        _ if !pd => (None, "aggregated candidate: no hand-offs".to_string()),
+        _ if !pd && !migrates => (None, "aggregated candidate: no hand-offs".to_string()),
         "auto" => {
             if plans.iter().all(|p| p.ty.nic_protocol_cap_gbps.rdma.is_some()) {
                 (Some("rdma"), "auto: every role's type has a catalog RDMA (EFA) sub-cap".into())
@@ -130,12 +146,19 @@ pub fn handoff_net(requested: &str, plans: &[RolePlan], eff: f64) -> Result<Hand
             }));
         }
     }
-    let info = json!({
-        "requested": requested, "resolved": protocol, "why": why,
+    // Aggregated + migrating: the protocol is the migrations' only (no hand-offs).
+    let (handoff, migration) = if pd { (protocol, None) } else { (None, protocol) };
+    let mut info = json!({
+        "requested": requested, "resolved": handoff, "why": why,
         "flow_cap_bytes_per_s": cap, "roles": roles,
     });
+    if !pd && migrates {
+        info["why"] = json!("aggregated candidate: no hand-offs");
+        info["migration"] = json!({ "resolved": migration, "why": why });
+    }
     Ok(HandoffNet {
-        protocol: protocol.map(str::to_string),
+        protocol: handoff.map(str::to_string),
+        migration_protocol: migration.map(str::to_string),
         cap,
         info,
         warnings,

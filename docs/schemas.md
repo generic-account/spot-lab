@@ -580,7 +580,7 @@ The expanded single-run config (`schema = "run.v2"`). Its keys, defaults and val
 { "schema": "run.v2", "run_id": "…", "experiment": "…", "candidate_id": "…", "env_id": "…",
   "mode": "long_horizon", "rep": 3, "split": "selection | heldout",
   "pair": { "pair_id": "…", "arm": "base | event", "k": 2, "t0_s": 0.0, "t0_index": 0, "victim_ages_s": [], "cost_window": [0.0, 0.0] },
-  "commits": { "spotlab": "…" }, "il_patches": [1, 2, 3, 4, 5, 6, 10, 11, 12, 14, 15, 16], "timing_model": "aisim | roofline",
+  "commits": { "spotlab": "…" }, "il_patches": ["1", "2", "2b", "3", "4", "5", "6", "7", "8", "10", "11", "12", "13", "14", "15", "16"], "timing_model": "aisim | roofline",
   "timing_keys": [], "router": { "entry": "kv_aware", "decode": "kv_aware_decode" },
   "components": { "workload": {}, "process": {}, "victim": "fraction", "availability": {}, "provider": {}, "policy": "drain",
                   "replace_at": null, "weight_load": {}, "engine": {}, "flow_sharing": {}, "handoff": {} },
@@ -588,7 +588,7 @@ The expanded single-run config (`schema = "run.v2"`). Its keys, defaults and val
   "status": "ok | infeasible(<reason>) | error", "warnings": [] }
 ```
 
-`pair` is present only for event-conditioned runs. `commits` currently records only the spotlab build (`SPOTLAB_GIT_SHA`); AISim and AIC provenance come from the compiled spec and its sidecar. `candidate_id` hashes `[candidate]`, plus `[policy]` when present (migration parameters); `env_id` hashes `[environment]`, `[lifecycle]`, `[network]` and `provider`. `il_patches` is the driver's `IL_PATCHES` list. `timing.json` holds `wall_s`, `sim_s` and peak RSS, and is excluded from determinism checks.
+`pair` is present only for event-conditioned runs. `commits` currently records only the spotlab build (`SPOTLAB_GIT_SHA`); AISim and AIC provenance come from the compiled spec and its sidecar. `candidate_id` hashes `[candidate]`, plus `[policy]` when present (migration parameters), plus `candidate.spec = {role: "<method>-<nextn>"}` for roles with `[roles.<role>.spec]` (the planner's `spec` axis value; ids without speculation are unchanged); the ledger has a `<role>_spec` column; `env_id` hashes `[environment]`, `[lifecycle]`, `[network]` and `provider`. `il_patches` is `IL_PATCHES`: every IL patch compiled into the build (strings, `"2b"` included; the same list in `--mode ff` manifests). `timing.json` holds `wall_s`, `sim_s` and peak RSS, and is excluded from determinism checks.
 
 ### 6.3 `summary.json` (always written; the estimator input)
 
@@ -620,7 +620,7 @@ Literal skeleton (exact key names):
 - **`daily.day`** = floor((t − t_warm) / 86400). The last partial day is flagged `partial`.
 - **Histograms** use log2-spaced buckets, 8 sub-buckets per octave, from 1e-4 s to 1e4 s, plus underflow and overflow counts. They are mergeable across runs.
 - **`event`** is null except in event-conditioned runs.
-- **`migrations`** (IL patch 8, docs/design/migration.md §6): `{ attempted, succeeded, aborted, aborted_by_reason: { <reason>: n }, bytes_migrated, bytes_aborted, evictions, dst_preemptions_while_shells_held, recovery_paths: { <recovery_path>: n counted requests } }`. All zero for policies that do not migrate. `transfer_cost` includes `bytes_migrated` (same-zone).
+- **`migrations`** (IL patch 8, docs/design/migration.md §6): `{ attempted, succeeded, aborted, aborted_by_reason: { <reason>: n }, bytes_migrated, bytes_aborted, bytes_moved_aborted, evictions, dst_preemptions_while_shells_held, recovery_paths: { <recovery_path>: n counted requests } }`. All zero for policies that do not migrate. `transfer_cost` includes `bytes_migrated` and `bytes_moved_aborted` (the bytes aborted migrations' flows moved; same-zone).
 - **`flows_by_class`** (optional, patch 7): per flow class (`handoff`, `rec`, `wl`, `offload`) over the whole run, all flows including IL hand-offs and offload transfers: `nic_seconds` (bytes over node-NIC edges ÷ edge capacity), `starved_s` (time some backlogged flow of the class got no bandwidth), `mean_slowdown` (null without completions), `completed`, `with_deadline`, `deadline_met`.
 
 ### 6.4 Optional JSONL artifacts
@@ -834,16 +834,19 @@ pub enum MigrationKind { Frozen { t: Time, bytes: u64 }, Completed { t: Time }, 
 pub struct MigrationReport { pub id: MigrationId, pub req: RequestId, pub src: WorkerRef, pub dst: WorkerRef, pub kind: MigrationKind }
 pub enum Phase { Prefill, Decode, WaitingNoKv }
 pub struct RunningView { pub id: RequestId, pub context_tokens: u32, pub committed_output: u32,
-                         pub last_commit_t: Option<Time>, pub phase: Phase, pub max_output_tokens: u32 }
+                         pub last_commit_t: Option<Time>, pub phase: Phase, pub max_output_tokens: u32,
+                         pub migrating: bool }
 // FailKind gains Evicted; RequestProgress gains last_commit_t: Option<Time>.
 // Ctx gains:
 fn workers(&self, inst: InstanceId) -> Vec<WorkerRef>;
 fn worker_requests(&self, w: WorkerRef) -> Vec<RunningView>;      // sorted by id
 fn worker_free_blocks(&self, w: WorkerRef) -> Option<u64>;         // less this callback's migrate reservations
+fn worker_free_seq_slots(&self, w: WorkerRef) -> Option<u32>;      // max_num_seqs - (running + shells), less this callback's migrates
 fn migration_blocks(&self, req: &RequestId) -> Option<u64>;        // blocks a migration reserves now
 fn migration_bytes(&self, req: &RequestId) -> Option<u64>;
 fn prefill_estimate_s(&self, tokens: u32, w: WorkerRef) -> Option<f64>;
-fn decode_step_estimate_s(&self, w: WorkerRef) -> Option<f64>;
+fn decode_step_estimate_s(&self, w: WorkerRef) -> Option<f64>;     // one pass (spec: verify of gamma+1 + drafter)
+fn expected_commits_per_pass(&self, w: WorkerRef) -> Option<f64>;  // 1, or 1 + a1 + a1·a2 + … under spec
 fn migrate(&mut self, req: &RequestId, dst: WorkerRef) -> MigrationId;   // deferred
 fn cancel_migration(&mut self, id: MigrationId);                  // after the freeze: Error
 fn evict(&mut self, req: &RequestId);                             // deferred; fails Evicted
