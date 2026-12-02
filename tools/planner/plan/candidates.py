@@ -1,0 +1,478 @@
+"""Stage 1: candidate enumeration (v2 `[search.*]` and v3 shapes) and the planner context."""
+
+from __future__ import annotations
+
+import itertools
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from .. import catalog as C
+from .. import search3 as S3
+from .. import speculation as SP
+from ..feasibility import VLLM_DEFAULT, Context, RoleChoice, RoleResult, check_pair, check_role
+from ..ids import canonical_json, id_of
+from .common import MIGRATION_MODES, MIGRATION_PARAMS, MIGRATION_POLICIES, Options, PlanError, REPLACE_AT, REPLACE_AT_POLICIES, _as_list, resolve
+
+
+# ------------------------------------------------------------------------------ candidates
+@dataclass
+class Candidate:
+    key: str
+    table: dict  # run.v2 [candidate]
+    roles: Dict[str, RoleChoice]
+    results: Dict[str, RoleResult]
+    feasible: bool
+    reasons: List[str]
+    # experiment.v3: "all" cells, or "headline" (cell-scoped: x-headroom sizes, policy scope).
+    scope: str = "all"
+    extra: dict = field(default_factory=dict)  # v3 columns (variant, n_min_<slo>, headroom labels, ...)
+
+    @property
+    def variant(self) -> str:
+        return next(iter(self.roles.values())).variant
+
+    def row(self) -> dict:
+        r = {"candidate_key": self.key, "policy": self.table["policy"], "pd_ratio": self.table.get("pd_ratio", ""),
+             "replace_at": self.table.get("replace_at", ""),
+             "policy_params": canonical_json(self.table["policy_params"]) if "policy_params" in self.table else "",
+             "feasible": self.feasible, "reasons": ";".join(self.reasons)}
+        for role, rc in self.roles.items():
+            for k, v in rc.table().items():
+                r[f"{role}_{k}"] = v
+            for k, v in self.results[role].derived.items():
+                r[f"{role}_{k}"] = v
+        if self.extra:
+            r.update(self.extra)
+            r["scope"] = self.scope
+        return r
+
+    def measured_frac(self, work: dict) -> Optional[float]:
+        """Workload-weighted share of priced work inside AISim's measured ranges (extrapolation
+        label, catalog.CovTuple.measured_frac). Prefill work is scored by the prefill role,
+        decode work by the decode role (aggregated: one role does both); the per-role values
+        are token-weighted by the workload. None when coverage or per-request lengths are missing."""
+        per = {r: res.derived.get("measured_frac") for r, res in self.results.items()}
+        if any(v is None for v in per.values()):
+            return None
+        if "aggregated" in per:
+            return round(float(per["aggregated"]), 4)
+        pre = sum(w for (ph, _), w in work.items() if ph == "prefill")
+        dec = sum(w for (ph, _), w in work.items() if ph == "decode")
+        if pre + dec <= 0:
+            return round((per["prefill"] + per["decode"]) / 2, 4)
+        return round((per["prefill"] * pre + per["decode"] * dec) / (pre + dec), 4)
+
+    def spot_fleet(self) -> int:
+        """Spot instances incl. spot standby (standby_market defaults to spot)."""
+        n = 0
+        for role, res in self.results.items():
+            n += int(res.derived.get("spot_instances", 0)) + int(res.derived.get("standby_instances", 0))
+        return n
+
+    def spot_types(self) -> List[str]:
+        """Instance types with ≥ 1 spot (or standby) instance: one spot pool each."""
+        out = set()
+        for role, res in self.results.items():
+            n = int(res.derived.get("spot_instances", 0)) + int(res.derived.get("standby_instances", 0))
+            if n > 0 and role in self.roles:
+                out.add(self.roles[role].instance_type)
+        return sorted(out)
+
+    def pools(self, zone: str) -> List[str]:
+        out = []
+        for rc in self.roles.values():
+            for m in ("spot", "on_demand"):
+                out.append(f"{rc.instance_type}|{zone}|{m}")
+        return out
+
+
+def _role_choices(role: str, s: dict, family: str) -> List[RoleChoice]:
+    out = []
+    specs = SP.values(s)
+    tps = _as_list(s.get("tp", [1]))
+    for it, tp in itertools.product(_as_list(s["instance_types"]), tps):
+        ep_spec = s.get("ep", [1])
+        if family == "dense":
+            eps = [1]
+        elif ep_spec == "divisors_of_tp":
+            eps = [d for d in range(1, tp + 1) if tp % d == 0]
+        else:
+            eps = _as_list(ep_spec)
+        for ep, pp, rep, sf, sb, dpa, sp in itertools.product(eps, _as_list(s.get("pp", [1])),
+                                                              _as_list(s["replicas"]),
+                                                              _as_list(s.get("spot_fraction", [0.0])),
+                                                              _as_list(s.get("standby", [0])),
+                                                              _as_list(s.get("dp_attention", [False])), specs):
+            out.append(RoleChoice(role, it, int(tp), int(ep), int(pp), int(rep), float(sf), int(sb), bool(dpa),
+                                  spec=str(sp)))
+    return out
+
+
+def _policies(search: dict, roles: List[str]) -> List[str]:
+    if "policy" in search:
+        return _as_list(search["policy"])
+    lists = [tuple(_as_list(search[r].get("policy", ["drain"]))) for r in roles]
+    if len(set(lists)) != 1:
+        raise PlanError("P/D: prefill and decode must declare the same policy list (policy is per candidate)")
+    return list(lists[0])
+
+
+def _replace_ats(search: dict, roles: List[str]) -> Optional[List[str]]:
+    """`replace_at` list ([search] or every role's table, like policy); None = not swept."""
+    if "replace_at" in search:
+        vals = _as_list(search["replace_at"])
+    else:
+        lists = [tuple(_as_list(search[r]["replace_at"])) for r in roles if "replace_at" in search[r]]
+        if not lists:
+            return None
+        if len(lists) != len(roles) or len(set(lists)) != 1:
+            raise PlanError("P/D: prefill and decode must declare the same replace_at list (it is per candidate)")
+        vals = list(lists[0])
+    bad = [v for v in vals if v not in REPLACE_AT]
+    if bad or not vals:
+        raise PlanError(f"replace_at {vals!r}: values must be in {list(REPLACE_AT)}")
+    return vals
+
+
+def _migration_axes(search: dict, roles: List[str]) -> Dict[str, list]:
+    """Migration-policy parameter lists ([search] or every role's table, like policy); only the
+    parameters the spec names (absent ones take run.v2's defaults)."""
+    axes = {}
+    for k in MIGRATION_PARAMS:
+        if k in search:
+            vals = _as_list(search[k])
+        else:
+            lists = [tuple(_as_list(search[r][k])) for r in roles if k in search[r]]
+            if not lists:
+                continue
+            if len(lists) != len(roles) or len(set(lists)) != 1:
+                raise PlanError(f"P/D: prefill and decode must declare the same {k} list (it is per candidate)")
+            vals = list(lists[0])
+        if not vals:
+            raise PlanError(f"{k}: empty list")
+        for v in vals:
+            if k == "max_concurrent_migrations_per_source":
+                ok = v == "inf" or (isinstance(v, int) and not isinstance(v, bool) and v >= 1)
+            elif k == "migration_mode":
+                ok = v in MIGRATION_MODES
+            elif k == "p_finish":
+                ok = isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= v <= 1.0
+            else:
+                ok = isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0.0
+            if not ok:
+                raise PlanError(f"{k} {v!r}: invalid value")
+        axes[k] = [float(v) if k in ("migration_setup_s", "safety_s", "p_finish") else v for v in vals]
+    return axes
+
+
+def _policy_tables(search: dict, roles: List[str]) -> List[dict]:
+    """Candidate-level choices: policy × replace_at (replace_at only for drain / replay /
+    migrate_all; absent from the table when the spec does not sweep it, so existing candidate ids
+    are unchanged) × the migration-parameter axes (migration policies only, as `policy_params`)."""
+    ras = _replace_ats(search, roles)
+    axes = _migration_axes(search, roles)
+    names = sorted(axes)
+    out = []
+    for pol in _policies(search, roles):
+        base = [{"policy": pol}] if ras is None or pol not in REPLACE_AT_POLICIES else \
+            [{"policy": pol, "replace_at": ra} for ra in ras]
+        if pol not in MIGRATION_POLICIES or not names:
+            out.extend(base)
+            continue
+        for t in base:
+            for combo in itertools.product(*(axes[k] for k in names)):
+                out.append(dict(t, policy_params=dict(zip(names, combo))))
+    return out
+
+
+def _pd_ok(p: RoleChoice, d: RoleChoice, ratio: str) -> bool:
+    a, b = (int(x) for x in ratio.split(":"))
+    return p.replicas * b == d.replicas * a
+
+
+def _id_table(table: dict, roles: Dict[str, RoleChoice]) -> dict:
+    """The table a candidate id hashes: `[candidate]`, plus the speculation of each role that
+    speculates (absent when none does, so existing ids are unchanged)."""
+    spec = {r: rc.spec for r, rc in roles.items() if rc.spec != "off"}
+    return dict(table, spec=spec) if spec else table
+
+
+def enumerate_candidates(spec: dict, ctx: Context, *, shapes: Optional[List[S3.Shape]] = None,
+                         sizing: Optional[dict] = None) -> List[Candidate]:
+    if spec.get("_v3"):
+        out = enumerate_v3(spec, ctx, shapes if shapes is not None else shape_table(spec, ctx)[0], sizing)
+        assert_candidate_identity(out)
+        return out
+    search = spec["search"]
+    family = ctx.model_entry.get("family", "dense")
+    if "aggregated" in search:
+        if "prefill" in search or "decode" in search:
+            raise PlanError("[search]: either aggregated or prefill+decode, not both")
+        role_sets = [("aggregated",)]
+    elif "prefill" in search and "decode" in search:
+        role_sets = [("prefill", "decode")]
+    else:
+        raise PlanError("[search] needs [search.aggregated] or [search.prefill] + [search.decode]")
+    out: List[Candidate] = []
+    cache: Dict[RoleChoice, RoleResult] = {}
+
+    def res(rc):
+        if rc not in cache:
+            cache[rc] = check_role(rc, ctx)
+        return cache[rc]
+
+    for roles in role_sets:
+        policies = _policy_tables(search, list(roles))
+        if roles == ("aggregated",):
+            for rc in _role_choices("aggregated", search["aggregated"], family):
+                for pol in policies:
+                    r = res(rc)
+                    table = dict(pol, aggregated=rc.table())
+                    out.append(Candidate(id_of(_id_table(table, {"aggregated": rc})), table, {"aggregated": rc}, {"aggregated": r}, r.ok,
+                                         [f"aggregated:{x}" for x in r.reasons]))
+        else:
+            ratios = _as_list(search.get("pd_ratio", [])) or [None]
+            ps = _role_choices("prefill", search["prefill"], family)
+            ds = _role_choices("decode", search["decode"], family)
+            for ratio in ratios:
+                for p, d in itertools.product(ps, ds):
+                    if ratio is not None and not _pd_ok(p, d, ratio):
+                        continue
+                    rp, rd = res(p), res(d)
+                    reasons = [f"prefill:{x}" for x in rp.reasons] + [f"decode:{x}" for x in rd.reasons]
+                    reasons += check_pair(p, d, rp, rd)
+                    for pol in policies:
+                        table = dict(pol, prefill=p.table(), decode=d.table())
+                        if ratio is not None:
+                            table["pd_ratio"] = ratio
+                        out.append(Candidate(id_of(_id_table(table, {"prefill": p, "decode": d})), table,
+                                             {"prefill": p, "decode": d},
+                                             {"prefill": rp, "decode": rd}, not reasons, reasons))
+    out.sort(key=lambda c: c.key)
+    return out
+
+
+def _policy_index(spec: dict) -> Dict[str, int]:
+    roles = [r for r in S3.ROLES if r in spec["search"]]
+    return {S3.policy_label(t): i for i, t in enumerate(_policy_tables(spec["search"], roles))}
+
+
+def shape_table(spec: dict, ctx: Context) -> Tuple[List[S3.Shape], List[str]]:
+    """Every shape of the v3 search space, checked once, with exact dominance applied."""
+    variants = S3.variant_names(spec, ctx.model_entry)
+    profiles = S3.as_list(spec["search"].get("concurrency", [VLLM_DEFAULT]))
+    shapes = S3.enumerate_shapes(spec, ctx, variants, profiles)
+    log = S3.apply_dominance(shapes, spec, ctx.types)
+    return shapes, log
+
+
+def _v3_role_choice(sh: S3.Shape, replicas: int, sf: float, standby: int) -> RoleChoice:
+    r = sh.rc
+    return RoleChoice(r.role, r.instance_type, r.tp, r.ep, r.pp, int(replicas), float(sf), int(standby),
+                      r.dp_attention, r.variant, r.scheduler_profile, r.spec)
+
+
+def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optional[dict]) -> List[Candidate]:
+    """experiment.v3 candidates (search-v3 §3.3–§3.5, §3.7). Roles with `replicas` lists expand as
+    in v2 (over v3 shapes); fleet.mode = "headroom" takes the fleet sizes from ``sizing``."""
+    search = spec["search"]
+    entry = ctx.model_entry
+    roles = [r for r in S3.ROLES if r in search]
+    if "aggregated" in search and ("prefill" in search or "decode" in search):
+        raise PlanError("[search]: either aggregated or prefill+decode, not both")
+    if roles not in (["aggregated"], ["prefill", "decode"]):
+        raise PlanError("[search] needs [search.aggregated] or [search.prefill] + [search.decode]")
+    policies = _policy_tables(search, roles)
+    headroom = S3.fleet_mode(search, roles[0]) == "headroom"
+    if headroom and sizing is None:
+        raise PlanError("fleet.mode = 'headroom': plan --stage main needs --sizing sizing.json "
+                        "(run `plan --stage shapes` then `size` first)")
+    cache: Dict[RoleChoice, RoleResult] = {}
+
+    def res(rc):
+        if rc not in cache:
+            cache[rc] = check_role(rc, ctx)
+        return cache[rc]
+
+    by_role = {r: [s for s in shapes if s.role == r] for r in roles}
+    out: List[Candidate] = []
+
+    def make(rcs: Dict[str, RoleChoice], shs: Dict[str, S3.Shape], ratio: Optional[str], scope: str, extra: dict):
+        rr = {r: res(rc) for r, rc in rcs.items()}
+        reasons = [f"{r}:{x}" for r, x2 in rr.items() for x in x2.reasons]
+        reasons += [f"{r}:dominated_by:{sh.dominated_by}" for r, sh in shs.items() if sh.dominated_by]
+        if ratio is not None:
+            reasons += check_pair(rcs["prefill"], rcs["decode"], rr["prefill"], rr["decode"])
+        first = next(iter(rcs.values()))
+        cx = S3.candidate_extra(first.variant, first.scheduler_profile, entry)
+        ex = {"variant": first.variant, "scheduler_profile": first.scheduler_profile or VLLM_DEFAULT,
+              **{f"{r}_shape_key": sh.key for r, sh in shs.items()}, **extra}
+        for pol in policies:
+            table = dict(pol, **cx)
+            for r, rc in rcs.items():
+                table[r] = rc.table()
+            if ratio is not None:
+                table["pd_ratio"] = ratio
+            sc = scope
+            out.append(Candidate(id_of(_id_table(table, rcs)), table, dict(rcs), dict(rr), not reasons,
+                                 list(reasons), sc, dict(ex)))
+
+    if not headroom:
+        if roles == ["aggregated"]:
+            s = search["aggregated"]
+            for sh in by_role["aggregated"]:
+                for rep, sf, sb in itertools.product(S3.as_list(s["replicas"]), S3.as_list(s.get("spot_fraction", [0.0])),
+                                                     S3.as_list(s.get("standby", [0]))):
+                    make({"aggregated": _v3_role_choice(sh, rep, sf, sb)}, {"aggregated": sh}, None, "all", {})
+        else:
+            for ratio in (S3.as_list(search.get("pd_ratio", [])) or [None]):
+                for p, d in itertools.product(by_role["prefill"], by_role["decode"]):
+                    if not S3.pair_allowed(spec, p, d):
+                        continue
+                    ps, ds = search["prefill"], search["decode"]
+                    for rp, sfp, sbp, rd, sfd, sbd in itertools.product(
+                            S3.as_list(ps["replicas"]), S3.as_list(ps.get("spot_fraction", [0.0])), S3.as_list(ps.get("standby", [0])),
+                            S3.as_list(ds["replicas"]), S3.as_list(ds.get("spot_fraction", [0.0])), S3.as_list(ds.get("standby", [0]))):
+                        pc, dc = _v3_role_choice(p, rp, sfp, sbp), _v3_role_choice(d, rd, sfd, sbd)
+                        if ratio is not None and not _pd_ok(pc, dc, ratio):
+                            continue
+                        make({"prefill": pc, "decode": dc}, {"prefill": p, "decode": d}, ratio, "all", {})
+        out.sort(key=lambda c: c.key)
+        return out
+    units = (sizing or {}).get("units") or {}
+    if roles == ["aggregated"]:
+        s = search["aggregated"]
+        fl = s["fleet"]
+        heads = S3.as_list(fl.get("headroom", ["+0", "+1", "+2"]))
+        for sh in by_role["aggregated"]:
+            if not sh.feasible:
+                continue
+            u = units.get(sh.key)
+            if u is None:
+                raise PlanError(f"sizing.json has no entry for shape {sh.key} (re-run `size`)")
+            if u.get("status") != "ok":
+                continue
+            n_min = {k: int(v) for k, v in u["n_min"].items()}
+            rpi = int(sh.result.derived["replicas_per_instance"])
+            for sc in S3.fleet_grid(n_min, heads, int(s["max_instances"])):
+                for spot in S3.spot_counts(sc.n, n_min.values(), S3.as_list(s.get("spot_fraction", [0.0])),
+                                           S3.as_list(s.get("on_demand_base", []))):
+                    for sb in S3.as_list(s.get("standby", [0])):
+                        rc = _v3_role_choice(sh, sc.n * rpi, S3.spot_fraction_of(spot, sc.n), sb)
+                        ex = {"unit_key": sh.key, "fleet_n": sc.n, "headroom_labels": ";".join(sc.labels),
+                              "aggregated_spot_count": spot,
+                              "n_min_at_max": any(v == int(s["max_instances"]) for v in n_min.values()),
+                              **{f"n_min_{k}": v for k, v in sorted(n_min.items())}}
+                        make({"aggregated": rc}, {"aggregated": sh}, None, "headline" if sc.headline_only else "all", ex)
+    else:
+        ps, ds = search["prefill"], search["decode"]
+        fl = ps.get("fleet") or ds.get("fleet")
+        heads = S3.as_list(fl.get("headroom", ["+0", "+1", "+2"]))
+        coupling = search.get("spot_fraction_coupling", "same")
+        for ratio in S3.as_list(search.get("pd_ratio", [])):
+            for p, d in itertools.product(by_role["prefill"], by_role["decode"]):
+                if not (p.feasible and d.feasible and S3.pair_allowed(spec, p, d)):
+                    continue
+                if p.result.derived.get("block_size") != d.result.derived.get("block_size"):
+                    continue
+                uk = S3.unit_key_pd(p, d, ratio)
+                u = units.get(uk)
+                if u is None:
+                    raise PlanError(f"sizing.json has no entry for P/D unit {uk} (re-run `size`)")
+                if u.get("status") != "ok":
+                    continue
+                k_min = {k: int(v) for k, v in u["n_min"].items()}
+                rpi_p = int(p.result.derived["replicas_per_instance"])
+                rpi_d = int(d.result.derived["replicas_per_instance"])
+                a, b, up, ud = S3.pd_units(rpi_p, rpi_d, ratio)
+                for sc in S3.fleet_grid(k_min, heads, 10 ** 9):
+                    n_p, n_d = sc.n * a * up, sc.n * b * ud
+                    if n_p > int(ps["max_instances"]) or n_d > int(ds["max_instances"]):
+                        continue
+                    min_p = [km * a * up for km in k_min.values()]
+                    min_d = [km * b * ud for km in k_min.values()]
+                    sfp, sfd = S3.as_list(ps.get("spot_fraction", [0.0])), S3.as_list(ds.get("spot_fraction", [0.0]))
+                    odp, odd = S3.as_list(ps.get("on_demand_base", [])), S3.as_list(ds.get("on_demand_base", []))
+                    if coupling == "same":
+                        pairs = {(S3.realized_spot(n_p, f), S3.realized_spot(n_d, f)) for f in sfp}
+                        if "n_min" in odp or "n_min" in odd:
+                            pairs |= {(n_p - mp, n_d - md) for mp, md in zip(min_p, min_d) if mp <= n_p and md <= n_d}
+                        spot_pairs = sorted(pairs)
+                    else:
+                        spot_pairs = list(itertools.product(S3.spot_counts(n_p, min_p, sfp, odp),
+                                                            S3.spot_counts(n_d, min_d, sfd, odd)))
+                    for (sp, sd), sbp, sbd in itertools.product(spot_pairs, S3.as_list(ps.get("standby", [0])),
+                                                                S3.as_list(ds.get("standby", [0]))):
+                        pc = _v3_role_choice(p, n_p * rpi_p, S3.spot_fraction_of(sp, n_p), sbp)
+                        dc = _v3_role_choice(d, n_d * rpi_d, S3.spot_fraction_of(sd, n_d), sbd)
+                        ex = {"unit_key": uk, "fleet_n": sc.n, "headroom_labels": ";".join(sc.labels),
+                              "prefill_spot_count": sp, "decode_spot_count": sd,
+                              **{f"n_min_{k}": v for k, v in sorted(k_min.items())}}
+                        make({"prefill": pc, "decode": dc}, {"prefill": p, "decode": d}, ratio,
+                             "headline" if sc.headline_only else "all", ex)
+    out.sort(key=lambda c: c.key)
+    return out
+
+
+def _engine_signature(c: Candidate) -> str:
+    """Everything of a candidate's run configs outside [environment]/[lifecycle]/[network]/seeds
+    that the planner derives from it (model TOML, scheduler limits, KV capacity, hardware, AISim
+    spec)."""
+    eng = {}
+    for r, rc in c.roles.items():
+        d = c.results[r].derived
+        eng[r] = {"variant": rc.variant, "profile": rc.scheduler_profile,
+                  **{k: d.get(k) for k in ("max_num_seqs", "max_num_batched_tokens", "kv_blocks", "il_hardware",
+                                           "spec_sha") if d.get(k) is not None}}
+    return canonical_json({"table": c.table, "engine": eng})
+
+
+def assert_candidate_identity(cands: List[Candidate]) -> None:
+    """search-v3 §3.0 invariant: candidates whose run configs differ outside
+    [environment]/[lifecycle]/[network]/seeds have different candidate keys. Refuses to plan
+    otherwise (variants would silently merge in argmin_J, per-rep pooling and dedup)."""
+    seen: Dict[str, str] = {}
+    for c in cands:
+        sig = _engine_signature(c)
+        if seen.setdefault(c.key, sig) != sig:
+            raise PlanError(f"candidate identity collision: {c.key} names two different engine configs "
+                            "(variant / scheduler_profile missing from [candidate]?)")
+
+
+def build_context(spec: dict, opts: Options) -> Context:
+    reg = C.load_registry()
+    if spec["model"] not in reg["models"]:
+        raise PlanError(f"model {spec['model']!r} not in tools/planner/registry.toml")
+    entry = reg["models"][spec["model"]]
+    types = C.load_provider(resolve(opts, spec["provider"]))
+    il = C.load_il_model(resolve(opts, entry["il_toml"]))
+    cov_paths = opts.coverage
+    if cov_paths is None:
+        base = opts.data_root / "data" / "coverage"
+        cov_paths = [base / "coverage.json", base / "long_context.json"]
+    tuples = C.load_coverage(cov_paths)
+    cov = C.CoverageIndex(tuples) if tuples else None
+    wl = C.workload_stats(str(resolve(opts, spec["workload"]["file"])))
+    draft_cfg = None
+    if entry.get("eagle3_draft_config"):
+        p = Path(entry["eagle3_draft_config"])
+        p = p if p.is_absolute() else opts.data_root / p
+        draft_cfg = json.loads(p.read_text()) if p.exists() else None
+    ctx = Context(opts.root, types, il, entry, cov, spec["timing"], wl, reg, il_hardware_mode=opts.il_hardware,
+                  speculation=dict(spec.get("speculation") or {}), eagle3_draft_config=draft_cfg)
+    if spec.get("_v3"):
+        ctx.v3 = True
+        if entry.get("variants"):
+            try:
+                ctx.variants = S3.load_variants(entry, lambda p: resolve(opts, p))
+                S3.variant_names(spec, entry)
+            except S3.SpecError as e:
+                raise PlanError(str(e)) from e
+            dv = entry.get("default_variant")
+            if dv:
+                ctx.model = ctx.variants[dv].model
+        elif "variant" in spec["search"]:
+            raise PlanError(f"[search].variant: model {spec['model']!r} has no registry variants")
+    return ctx

@@ -1,0 +1,171 @@
+"""Planner options, errors, spec loading and path resolution; constants shared by the stages."""
+
+from __future__ import annotations
+
+import hashlib
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Optional
+
+from .. import defaults as DF
+from .. import search3 as S3
+
+
+MODES = ("failure_free", "long_horizon", "event_conditioned")
+
+
+DEFAULT_ZONE = "us-east-1a"
+
+
+REPO = Path(__file__).resolve().parents[3]
+
+
+REPLACE_AT = ("kill", "notice")
+
+
+REPLACE_AT_POLICIES = ("drain", "replay", "migrate_all")  # policies with a replace_at choice (run.v2 [candidate])
+
+
+# Decode-migration policies (IL patch 8, docs/design/migration.md §4) and their parameters, each a
+# sweepable axis in [search] (or every role's table, like policy). A candidate of such a policy
+# carries the chosen values as `policy_params`; run.v2 gets them as a [policy] table.
+MIGRATION_POLICIES = ("migrate_all",)
+
+
+MIGRATION_PARAMS = ("max_concurrent_migrations_per_source", "migration_mode", "migration_setup_s",
+                    "safety_s", "p_finish")
+
+
+MIGRATION_MODES = ("stop_and_copy", "two_phase")
+
+
+class PlanError(Exception):
+    pass
+
+
+@dataclass
+class Options:
+    root: Path  # repo root (catalog/, providers/, spotlab/configs/)
+    data_root: Path  # where data/ lives (gitignored; main checkout)
+    out: Path
+    zone: str = DEFAULT_ZONE
+    coverage: Optional[List[Path]] = None  # default: <data_root>/data/coverage/{coverage,long_context}.json
+    max_horizon_s: float = 30 * 86400.0  # cap for t_end auto; beyond → first-order only (§6.3/§6.4)
+    first_order_window_s: float = 86400.0  # failure-free window for first-order-only cells
+    timing_dir: Optional[Path] = None  # compiled AISim specs <sha>.bin (+ systems) → [engine].spec
+    systems: Optional[Path] = None
+    calibrated_rate: Optional[float] = None
+    # Shape sweep paths: {"<path>": {"<value>": {pi_t, kappa, tau_t_s, sev_mean, sev_c, sev_t}}}.
+    # experiment.v2 names a path ("B") but the repo defines no B → shape mapping (arch §12.3).
+    shape_paths: Optional[dict] = None
+    # [engine].hardware: "auto" (spotlab-run derives IL hardware from the provider catalog + GPU
+    # spec) or "registry" (the registry's IL hardware name; gpus_per_node must match).
+    il_hardware: str = "auto"
+    # spotlab-refstats binary: when set, every (candidate fleet, hazard cell) of an
+    # event-conditioned plan gets reference statistics (r_k for the first-order estimator, the
+    # age-at-kill sample for the event arm's process.age_file). None = off (no age files).
+    refstats_bin: Optional[Path] = None
+    refstats_horizon_s: float = 365 * 86400.0
+    # experiment.v3 staging (search-v3 §3.11): "shapes" writes shapes.parquet / shapes.json only;
+    # "main" plans runs. `sizing` = sizing.json (spotlab.sizing.v1) for fleet.mode = "headroom";
+    # `spotlab_bin` = the spotlab-run whose sha256 sizing.json must match.
+    stage: str = "main"
+    sizing: Optional[Path] = None
+    spotlab_bin: Optional[Path] = None
+
+
+# ------------------------------------------------------------------------------ spec
+def load_spec(path: Path, root: Optional[Path] = None) -> dict:
+    """Parses an experiment.v2 spec. A top-level ``defaults = "<toml>"`` (resolved against
+    ``root``, the repo root, then the spec's directory) fills and resolves [lifecycle] and
+    [network] from the lifecycle defaults (tools/planner/defaults.py); the parsed defaults
+    document is kept as ``spec["_defaults_doc"]`` (``per_instance`` weight-source rates)."""
+    spec = tomllib.loads(Path(path).read_text())
+    if spec.get("schema") not in (S3.V2_SCHEMA, S3.V3_SCHEMA):
+        raise PlanError(f"{path}: schema {spec.get('schema')!r} not in ('experiment.v2', 'experiment.v3')")
+    try:
+        spec["_v3"] = S3.check_spec(spec)
+    except S3.SpecError as e:
+        raise PlanError(f"{path}: {e}") from e
+    if "defaults" in spec:
+        dp = _find(spec["defaults"], [root, REPO, Path(path).resolve().parent])
+        try:
+            doc = DF.load(dp)
+            spec = DF.apply(spec, doc)
+        except (ValueError, OSError) as e:
+            raise PlanError(f"defaults {spec['defaults']!r}: {e}") from e
+        spec["_defaults_doc"] = doc
+    for k in ("name", "model", "provider", "timing", "workload", "windows", "search", "runs"):
+        if k not in spec:
+            raise PlanError(f"{path}: missing [{k}]")
+    modes = spec["runs"].get("modes", [])
+    for m in modes:
+        if m not in MODES:
+            raise PlanError(f"unknown run mode {m!r}")
+    failure = [m for m in modes if m != "failure_free"]
+    if failure and "environment" not in spec:
+        raise PlanError("[environment] is required unless modes = ['failure_free']")
+    if failure and "long_horizon" in modes and "long_horizon" not in spec["runs"]:
+        raise PlanError("[runs].long_horizon thresholds are required for long_horizon runs")
+    if spec["search"].get("multi_instance", "none") != "none":
+        raise PlanError("multi_instance != 'none' is DEFER (arch §8.8)")
+    for k in ("requests", "flows", "sessions"):
+        v = (spec["runs"].get("artifacts") or {}).get(k, "none")
+        if v not in ("none", "full"):
+            raise PlanError(f"artifacts.{k} = {v!r}: spotlab-run supports only 'none' | 'full'")
+    return spec
+
+
+def _find(p: str, bases) -> Path:
+    q = Path(p)
+    if q.is_absolute():
+        return q
+    for b in bases:
+        if b is not None and (Path(b) / q).exists():
+            return (Path(b) / q).resolve()
+    return q
+
+
+def spec_hash(path: Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+
+
+def resolve(opts: Options, p: str) -> Path:
+    q = Path(p)
+    if q.is_absolute():
+        return q
+    for base in (opts.root, opts.data_root):
+        if (base / q).exists():
+            return (base / q).resolve()
+    return (opts.root / q).resolve()
+
+
+def _as_list(v):
+    return list(v) if isinstance(v, list) else [v]
+
+
+def options_dict(opts: Options) -> dict:
+    d = {}
+    for k in ("root", "data_root", "out", "zone", "max_horizon_s", "first_order_window_s", "timing_dir", "systems",
+              "calibrated_rate", "shape_paths", "il_hardware", "refstats_bin", "refstats_horizon_s"):
+        v = getattr(opts, k)
+        d[k] = str(Path(v).resolve()) if isinstance(v, Path) else v
+    d["coverage"] = [str(Path(p).resolve()) for p in opts.coverage] if opts.coverage is not None else None
+    # v3 staging (absent for v2 plans: their plan.json is unchanged). The sizing path is persisted
+    # so the runner's budget re-plan reuses it instead of re-sizing (search-v3 §3.11).
+    for k in ("sizing", "spotlab_bin"):
+        v = getattr(opts, k)
+        if v is not None:
+            d[k] = str(Path(v).resolve())
+    return d
+
+
+# Planner options that change what sizing probes are (sizing.json must match them).
+SIZING_OPTION_KEYS = ("root", "data_root", "zone", "coverage", "max_horizon_s", "first_order_window_s", "timing_dir",
+                      "systems", "calibrated_rate", "shape_paths", "il_hardware")
+
+
+def sizing_options(opts: Options) -> dict:
+    d = options_dict(opts)
+    return {k: d.get(k) for k in SIZING_OPTION_KEYS}

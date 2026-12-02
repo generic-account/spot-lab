@@ -1,0 +1,333 @@
+"""Stage 4: one run.v2 config per run (engine, scheduler, workload, refstats, event-conditioned k)."""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import tomli_w
+
+from .. import catalog as C
+from .. import defaults as DF
+from .. import search3 as S3
+from .. import speculation as SP
+from ..ids import id_of, split_of
+from .common import Options, PlanError, _as_list, resolve
+from .candidates import Candidate
+from .cells import Cell, refund_horizon_s
+
+
+def notice_lead_s(cfg: dict) -> float:
+    n = (cfg.get("environment") or {}).get("notice")
+    if isinstance(n, dict) and "lead_s" in n:
+        return float(n["lead_s"])
+    return float((tomllib.loads(Path(cfg["provider"]).read_text()).get("notice") or {}).get("lead_s", 0.0))
+
+
+# run.v2 defaults (spotlab/src/driver/config.rs) for keys a cell may omit.
+RUN_LIFECYCLE_DEFAULTS = {"pending_s": 0.0, "boot_s": 120.0, "init_s": 90.0}
+
+
+RUN_DESER_GBPS = 40.0
+
+
+def replace_delay_s(cfg: dict, weight_bytes: float) -> float:
+    """APPROXIMATION for reference statistics: seconds a killed slot stays empty = pending + boot
+    + weight load (bytes at the slowest numeric rate among per-client source, aggregate source and
+    deserialization; uncontended) + init, minus the notice lead when the candidate replaces at the
+    notice. "catalog" per-client rates are unknown here and ignored (the deser rate bounds)."""
+    lc = dict(RUN_LIFECYCLE_DEFAULTS, **{k: v for k, v in (cfg.get("lifecycle") or {}).items() if k in RUN_LIFECYCLE_DEFAULTS})
+    nw = cfg.get("network") or {}
+    ws = nw.get("weight_source") or {}
+    rates = [float(nw.get("deser_gbps", RUN_DESER_GBPS))]
+    rates += [float(v) for v in (ws.get("per_client_gbps"), ws.get("aggregate_gbps")) if isinstance(v, (int, float))]
+    eff = float(nw.get("transport_efficiency", 1.0))
+    load = weight_bytes * 8.0 / 1e9 / (min(rates) * eff) if weight_bytes > 0 else 0.0
+    d = float(lc["pending_s"]) + float(lc["boot_s"]) + load + float(lc["init_s"])
+    if (cfg.get("candidate") or {}).get("replace_at") == "notice":
+        d = max(0.0, d - notice_lead_s(cfg))
+    return round(d, 3)
+
+
+def refstats_key(cfg: dict, horizon_s: float, replace_delay: float) -> str:
+    """Cache key of one reference-statistics computation: everything spotlab-refstats reads
+    (environment, the candidate's slot fleet, pool universe, provider/zone, seed) + H and D."""
+    fleet = {r: cfg["candidate"][r] for r in ("aggregated", "prefill", "decode") if r in cfg["candidate"]}
+    return id_of({"environment": cfg["environment"], "fleet": fleet, "pool_universe": cfg["pool_universe"],
+                  "provider": cfg["provider"], "zone": cfg["zone"], "seed_base": cfg["seed_base"], "rep": cfg["rep"],
+                  "horizon_s": float(horizon_s), "replace_delay_s": float(replace_delay)})
+
+
+def ensure_refstats(cfg: dict, out: Path, opts: Options, weight_bytes: float) -> Path:
+    """Runs spotlab-refstats once per cache key (``<out>/refstats/<key>.{toml,json}``); returns
+    the stats JSON path."""
+    from analysis import estimators as E
+
+    D = replace_delay_s(cfg, weight_bytes)
+    H = float(opts.refstats_horizon_s)
+    key = refstats_key(cfg, H, D)
+    d = out / "refstats"
+    d.mkdir(parents=True, exist_ok=True)
+    js = d / f"{key}.json"
+    if js.exists():
+        return js.resolve()
+    toml_p = d / f"{key}.toml"
+    toml_p.write_bytes(tomli_w.dumps(cfg).encode())
+    try:
+        E.run_reference_stats(toml_p, H, D, js, bin=opts.refstats_bin)
+    except E.RefStatsError as e:
+        raise PlanError(str(e)) from e
+    return js.resolve()
+
+
+K_COVERAGE_MIN_SHARE = 0.01
+
+
+def ec_k_set(ec: dict, age_file) -> Tuple[List[int], str]:
+    """Event-conditioned k values (arch §6.4; finding 6). Explicit ``k`` is used as given, minus
+    k values the reference statistics never observed (their victim composition is undefined).
+    By default, every k whose cluster rate is ≥ ``k_min_rate_share`` (default 1%) of the total
+    rate Σ r_k, so the uncovered tail stays below that share; without reference statistics, [1].
+    Returns (ks, warning or "")."""
+    share = float(ec.get("k_min_rate_share", K_COVERAGE_MIN_SHARE))
+    r_k: Dict[int, float] = {}
+    if age_file is not None:
+        d = json.loads(Path(age_file).read_text())
+        r_k = {int(k): float(v) for k, v in (d.get("r_k_per_s") or {}).items() if float(v) > 0}
+    total = sum(r_k.values())
+    if "k" in ec:
+        ks = [int(k) for k in _as_list(ec["k"])]
+        if not r_k:
+            return ks, ""
+        drop = [k for k in ks if k not in r_k]
+        ks = [k for k in ks if k in r_k]
+        unc = sum(v for k, v in r_k.items() if k not in ks) / total
+        msgs = []
+        if drop:
+            msgs.append(f"k {drop} never observed in the reference statistics: dropped")
+        if unc > share:
+            msgs.append(f"uncovered cluster-rate share {unc:.3g} > {share:g}: first-order J is a lower bound")
+        return ks, "; ".join(msgs)
+    if not r_k:
+        return [1], ""
+    return sorted(k for k, v in r_k.items() if v >= share * total), ""
+
+
+HAZARD_FREE_PROCESSES = ("none", "event_conditioned", "scripted")
+
+
+def ec_t0(rep_seed_: int, k: int, j: int, lo: float, hi: float) -> float:
+    """Mirror of spotlab_core::env::conditioned::ec_t0 (schemas §0.5 family "t0")."""
+    from tools.common.keyhash import keyed_uniform
+
+    return lo + keyed_uniform(rep_seed_, ["t0", k, j]) * (hi - lo)
+
+
+# ------------------------------------------------------------------------------ run configs
+def mixed_prefill(tm: dict) -> bool:
+    """[timing].mixed_prefill (default true, as in the run.v2 scheduler); feasibility uses the
+    same value to reject tuples without mixed-op coverage."""
+    return bool(tm.get("mixed_prefill", True))
+
+
+def scheduler_section(tm: dict, block_size: int, derived: Optional[dict] = None, v3: bool = False) -> dict:
+    """[engine.scheduler]. v2: the [timing] limits as given. v3 (search-v3 §3.1/§3.2): the
+    per-shape resolved limits (``derived``), chunk = token budget unless ``chunk_size`` sets IL's
+    long_prefill_token_threshold. Both honor ``prefix_caching = false``."""
+    if not v3:
+        out = {
+            "max_num_batched_tokens": int(tm.get("max_batched_tokens", 8192)),
+            "max_num_seqs": int(tm.get("max_num_seqs", 256)),
+            "policy": "fcfs",
+            "enable_chunked_prefill": bool(tm.get("chunk_size", 1)),
+            "mix_prefill_with_decode": mixed_prefill(tm),
+            "block_size": int(block_size),
+        }
+    else:
+        d = derived or {}
+        out = {
+            "max_num_batched_tokens": int(d["max_num_batched_tokens"]),
+            "max_num_seqs": int(d["max_num_seqs"]),
+            "policy": "fcfs",
+            "enable_chunked_prefill": True,
+            "long_prefill_token_threshold": int(tm.get("chunk_size", 0) or 0),
+            "mix_prefill_with_decode": mixed_prefill(tm),
+            "block_size": int(block_size),
+        }
+    if not bool(tm.get("prefix_caching", True)):
+        out["enable_prefix_caching"] = False
+    return out
+
+
+ROLE_ENGINE_KEYS = ("hardware", "spec", "kv_blocks", "scheduler")
+
+
+def _role_engine(spec: dict, cand: Candidate, role: str, opts: Options) -> dict:
+    d = cand.results[role].derived
+    e = {
+        "hardware": d["il_hardware"],
+        "kv_blocks": int(d["kv_blocks"]),
+        "scheduler": scheduler_section(spec["timing"], int(spec["timing"].get("kv_block_size", 16)), d,
+                                       bool(spec.get("_v3"))),
+    }
+    sha = d.get("spec_sha")
+    if opts.timing_dir or opts.systems:
+        # An [engine] without spec silently prices with IL's roofline: never let that happen
+        # when AISim timing was asked for.
+        if not (opts.timing_dir and opts.systems):
+            raise PlanError("--timing-dir and --systems go together (AISim spec + systems root)")
+        if not sha:
+            raise PlanError(f"{cand.key} {role}: no AISim spec sha (coverage tuple without compile.spec_sha256)")
+        p = Path(opts.timing_dir) / f"{sha}.bin"
+        if not p.exists():
+            raise PlanError(f"{cand.key} {role}: AISim spec {p} missing (compile it with "
+                            "tools/aisim_probe/compile_spec.py); the run would fall back to roofline timing")
+        e["spec"] = str(p.resolve())
+    return e
+
+
+def engine_section(spec: dict, cand: Candidate, opts: Options) -> dict:
+    """run.v2 [engine]. Aggregated, or P/D with identical roles: one flat table. P/D roles that
+    differ (hardware, AISim spec, KV capacity, scheduler) additionally get `[engine.prefill]` /
+    `[engine.decode]` subtables; the flat keys then repeat the prefill role's values."""
+    reg = C.load_registry()
+    entry = reg["models"][spec["model"]]
+    roles = list(cand.roles)
+    per = {r: _role_engine(spec, cand, r, opts) for r in roles}
+    first = per[roles[0]]
+    var = cand.variant
+    il_toml = entry["variants"][var]["il_toml"] if var else entry["il_toml"]
+    eng = {"model": str(resolve(opts, il_toml))}
+    eng.update(copy.deepcopy(first))
+    if any("spec" in e for e in per.values()):
+        eng["systems"] = str(Path(opts.systems).resolve())
+    if len(roles) > 1 and any(per[r] != first for r in roles[1:]):
+        for r in roles:
+            eng[r] = per[r]
+    return eng
+
+
+def splice_copies(duration_s: float, t_end_s: float, tail_s: float) -> int:
+    """`copies = "auto"`: enough spliced copies of a D-second trace to keep arrivals going over
+    [0, t_end + tail) (tail = the provider refund horizon: arch §6.2 runs on past t_end with
+    uncounted arrivals). Copy c is keyed by (rep seed, c), so runs with different t_end share the
+    common prefix of the arrival stream."""
+    return max(1, math.ceil((float(t_end_s) + float(tail_s)) / float(duration_s) - 1e-9))
+
+
+def workload_section(spec: dict, opts: Options, t_end_s: Optional[float] = None, tail_s: float = 0.0) -> dict:
+    w = copy.deepcopy(spec["workload"])
+    w["file"] = str(resolve(opts, w["file"]))
+    comp = w.get("composition") or {"op": "replay"}
+    if comp.get("op") == "splice" and comp.get("copies") == "auto":
+        dur = C.workload_stats(w["file"]).get("duration_s")
+        if not dur or t_end_s is None:
+            raise PlanError("[workload] copies = 'auto' needs the workload meta duration_s and a run t_end")
+        comp["copies"] = splice_copies(float(dur), t_end_s, tail_s)
+    if comp.get("op") == "splice" and t_end_s is not None:
+        dur = C.workload_stats(w["file"]).get("duration_s")
+        if dur and int(comp["copies"]) * float(dur) < float(t_end_s) + tail_s - 1e-6:
+            raise PlanError(f"[workload] splice copies = {comp['copies']} x duration_s {dur:g} s does not cover "
+                            f"t_end + tail = {float(t_end_s) + tail_s:g} s; use copies = 'auto'")
+    if comp.get("op") == "sessions":
+        if comp.get("rate") == "calibrate":
+            if opts.calibrated_rate is None:
+                raise PlanError("workload rate = 'calibrate': run `python -m tools.planner calibrate` first")
+            comp["rate"] = float(opts.calibrated_rate)
+        comp.pop("reference_candidate", None)
+        comp.pop("utilization", None)
+    w["composition"] = comp
+    return w
+
+
+def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, pool_universe: List[str],
+               opts: Options, t_end: float) -> dict:
+    w = spec["windows"]
+    ff = mode == "failure_free"
+    to = dict(spec.get("timeouts") or {})
+    cfg_provider = (cell.base_provider or cell.provider) if ff else cell.provider
+    cfg = {
+        "schema": "run.v2",
+        "experiment": spec["name"],
+        "mode": mode,
+        "rep": int(rep),
+        "split": split_of(rep, int(spec["runs"].get("n_selection", 1))),
+        "seed_base": int(spec["runs"].get("seed_base", 0)),
+        "provider": cfg_provider,
+        "zone": opts.zone,
+        "pool_universe": pool_universe,
+        "engine": engine_section(spec, cand, opts),
+        "workload": workload_section(spec, opts, t_end, max(refund_horizon_s(Path(cfg_provider)),
+                                                            float(w.get("t_sess_max_s", 3600.0)))),
+        "windows": {"t_warm_s": float(w.get("t_warm_s", 0.0)), "t_end_s": float(t_end),
+                    "t_sess_max_s": float(w.get("t_sess_max_s", 3600.0))},
+        "slo": [_floats(s) for s in spec.get("slo", [])],
+        "timeouts": {k: float(v) for k, v in to.items()},
+        "candidate": {k: v for k, v in cand.table.items() if k != "policy_params"},
+        "lifecycle": cell.lifecycle,
+        "network": _candidate_network(spec, cand, cell.network),
+        "environment": cell.ff_env_section() if ff else cell.env_section(),
+        "runs": {"artifacts": dict(spec["runs"].get("artifacts") or {})},
+    }
+    if "policy_params" in cand.table:
+        # run.v2 [policy] (IL patch 8 migration policies).
+        cfg["policy"] = dict(cand.table["policy_params"], name=cand.table["policy"])
+    # Speculative decoding: run.v2 `[roles.<role>.spec]` (specdec §3.1).
+    entry = C.load_registry()["models"][spec["model"]]
+    roles = {r: {"spec": SP.role_table(spec, entry, rc.spec)} for r, rc in cand.roles.items() if rc.spec != "off"}
+    if roles:
+        cfg["roles"] = roles
+    return cfg
+
+
+def _candidate_network(spec: dict, cand: Candidate, net: dict) -> dict:
+    """Resolves `per_client_gbps = "per_instance"` from the defaults' per-instance table (min
+    over the candidate's instance types; "catalog" for a type not in the table)."""
+    ws = net.get("weight_source") or {}
+    if ws.get("per_client_gbps") != "per_instance":
+        return net
+    v = DF.per_instance_gbps(spec.get("_defaults_doc"), sorted({rc.instance_type for rc in cand.roles.values()}))
+    out = copy.deepcopy(net)
+    out["weight_source"]["per_client_gbps"] = v
+    return out
+
+
+def _floats(d):
+    if isinstance(d, dict):
+        return {k: _floats(v) for k, v in d.items()}
+    if isinstance(d, int) and not isinstance(d, bool):
+        return float(d)
+    return d
+
+
+# ------------------------------------------------------------------------------ plan
+@dataclass
+class PlannedRun:
+    planner_key: str
+    status: str  # "planned" | "unsupported"
+    reason: str
+    config: dict
+    meta: dict
+
+    def line(self, toml_rel: str) -> dict:
+        return {"planner_key": self.planner_key, "status": self.status, "reason": self.reason,
+                "toml": toml_rel, "mode": self.meta["mode"], "rep": self.meta["rep"], "split": self.meta["split"],
+                "horizon_s": self.config["windows"]["t_end_s"], "meta": self.meta}
+
+
+def pd_per_instance_note(spec: dict, cands: List[Candidate]) -> str:
+    """search-v3 §3.7: per-role weight-source rates need per-role run.v2 [network] values, which
+    spotlab-run does not have yet; the min over roles is used (conservative for the faster role)."""
+    if "prefill" not in spec["search"]:
+        return ""
+    ws = (spec.get("network") or {}).get("weight_source_per_client_gbps")
+    if "per_instance" not in S3.as_list(ws if ws is not None else []):
+        return ""
+    n = sum(1 for c in cands if len({rc.instance_type for rc in c.roles.values()}) > 1)
+    return (f"{n} P/D candidates mix instance types: per_instance weight source uses the min over roles "
+            "(per-role [network] is not in run.v2 yet)") if n else ""

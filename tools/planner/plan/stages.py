@@ -1,0 +1,315 @@
+"""The `plan` driver (stages 1-4 and the v3 shapes stage) and its output writers."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import tomli_w
+
+from .. import search3 as S3
+from ..feasibility import Context
+from ..ids import id_of, rep_seed, split_of
+from .common import MODES, Options, PlanError, load_spec, options_dict, spec_hash
+from .candidates import Candidate, build_context, enumerate_candidates, shape_table
+from .reduction import apply_reduction, dedup_on_demand, ff_rebill_groups
+from .cells import Cell, burstiness_B, expand_cells, mark_headline, refund_horizon_s, resolve_t_end, robustness_cells
+from .run_config import HAZARD_FREE_PROCESSES, PlannedRun, ec_k_set, ec_t0, ensure_refstats, pd_per_instance_note, run_config
+
+
+def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = None) -> dict:
+    """Plans an experiment into ``opts.out``. Returns the plan summary (also written)."""
+    spec = load_spec(spec_path, opts.root)
+    cal = Path(opts.out) / "calibration.json"
+    if opts.calibrated_rate is None and cal.exists():
+        opts.calibrated_rate = json.loads(cal.read_text())["lambda_s"]
+    ctx = build_context(spec, opts)
+    out = Path(opts.out)
+    out.mkdir(parents=True, exist_ok=True)
+    warnings: List[str] = []
+    if ctx.coverage is None:
+        warnings.append("no coverage data found: silicon coverage and AISim memory checks skipped (IL TOML fit only)")
+    v3 = bool(spec.get("_v3"))
+    if opts.stage not in ("main", "shapes"):
+        raise PlanError(f"stage {opts.stage!r}: 'shapes' | 'main'")
+    if opts.stage == "shapes" and not v3:
+        raise PlanError("plan --stage shapes needs an experiment.v3 spec")
+    shapes: Optional[List[S3.Shape]] = None
+    dom_log: List[str] = []
+    sizing = None
+    if v3:
+        shapes, dom_log = shape_table(spec, ctx)
+        shape_rows = [sh.row(ctx.types) for sh in shapes]
+        _write_rows(shape_rows, out / "shapes.parquet")
+        if opts.stage == "shapes":
+            return plan_shapes_stage(spec_path, spec, ctx, opts, shapes, shape_rows, dom_log, warnings)
+        if opts.sizing is not None:
+            from .. import sizing as SZ
+
+            sizing = SZ.load_checked(Path(opts.sizing), spec_path, S3.shapes_hash(shape_rows), opts)
+    cands_all = enumerate_candidates(spec, ctx, shapes=shapes, sizing=sizing)
+    _write_candidates(cands_all, out / "candidates.parquet")
+    feasible = [c for c in cands_all if c.feasible]
+    reduction_log: List[str] = []
+    if v3 and spec["search"].get("policy_scope"):
+        # Lever 2 (search-v3 §3.10): static, part of the design, not a budget reduction.
+        feasible, scope_log = apply_reduction(feasible, spec, [spec["search"]["policy_scope"]])
+        reduction_log += [f"policy_scope {x}" for x in scope_log]
+    if reduction:
+        feasible, red_log = apply_reduction(feasible, spec, reduction)
+        reduction_log += red_log
+    feasible, od_log = dedup_on_demand(feasible, bool((spec.get("search") or {}).get("_drop_opf_without_standby", False)))
+    reduction_log += od_log
+    modes = spec["runs"]["modes"]
+    failure_modes = [m for m in modes if m != "failure_free"]
+    cells = expand_cells(spec, opts) if ("environment" in spec or not failure_modes) else []
+    if not cells:
+        cells = expand_cells(dict(spec, environment={}), opts)
+    # Robustness: refused unless the spec hash recorded at the first failure plan had headline_cells.
+    state_p = out / "state.json"
+    state = json.loads(state_p.read_text()) if state_p.exists() else {}
+    rob_cells: List[Cell] = []
+    if failure_modes:
+        heads_now = bool((spec.get("robustness") or {}).get("headline_cells"))
+        if "first_failure_plan" not in state:
+            state["first_failure_plan"] = {"spec_hash": spec_hash(spec_path), "headline_cells_nonempty": heads_now}
+        if (spec.get("robustness") or {}).get("alternatives"):
+            if state["first_failure_plan"]["headline_cells_nonempty"]:
+                rob_cells = robustness_cells(spec, cells, opts)
+            else:
+                warnings.append("robustness runs refused: headline_cells was empty when the first failure run was planned")
+    all_cells = cells + rob_cells
+    if v3:
+        mark_headline(spec, all_cells)
+    if "event_conditioned" in modes:
+        if opts.refstats_bin is None:
+            warnings.append("refstats off: event arms carry no victim age sample (process.age_file) and the "
+                            "first-order estimator has no r_k (pass --refstats-bin)")
+        else:
+            for c in all_cells:
+                c.ec_hazard = (c.environment.get("process") or {}).get("name", "none") not in HAZARD_FREE_PROCESSES
+    # Reference fleet and pool universe span the whole (statically feasible) search space, never
+    # the reduced set: budget reductions must not change t_end or the configs of finished runs.
+    space = [c for c in cands_all if c.feasible]
+    resolve_t_end(spec, all_cells, space, opts)
+    if v3:  # statically feasible shapes, before sizing and any reduction (search-v3 §3.5)
+        universe = shape_universe(shapes, opts.zone)
+    else:
+        universe = sorted({p for c in space for p in c.pools(opts.zone)})
+    n_sel = int(spec["runs"].get("n_selection", 1))
+    n_ho = int(spec["runs"].get("n_heldout", 0))
+    seed_base = int(spec["runs"].get("seed_base", 0))
+    reps = list(range(n_sel + n_ho))
+    runs: Dict[str, PlannedRun] = {}
+    refstats: Dict[str, Dict[str, str]] = {}  # cell key → candidate key → refstats.v1 JSON
+
+    def add(cfg: dict, meta: dict, status="planned", reason=""):
+        k = id_of(cfg)
+        meta = dict(meta, planner_key=k)
+        if k not in runs:
+            runs[k] = PlannedRun(k, status, reason, cfg, meta)
+        else:  # identical config from another cell (e.g. failure-free shared across hazards)
+            runs[k].meta.setdefault("also_cells", []).append(meta.get("paired_cell"))
+
+    def base_meta(cand, cell, mode, rep):
+        return {"measured_frac": cand.measured_frac(ctx.workload.get("work") or {}), "experiment": spec["name"], "mode": mode, "rep": rep, "split": split_of(rep, n_sel),
+                "rep_seed": str(rep_seed(seed_base, rep)), "candidate_key": cand.key, "axes": cell.axes,
+                "robustness_alt": cell.alt, "headline_cell": cell.headline,
+                "regime_cycles": cell.regime_cycles, "expected_losses": cell.expected_losses,
+                "B": cell.burstiness_B,
+                "first_order_only": cell.first_order_only}
+
+    ff_rep, ff_sibs = ff_rebill_groups(spec, feasible) if (v3 and spec["search"].get("ff_rebill")) else ({}, {})
+    for cell in all_cells:
+        for cand in feasible:
+            in_scope = cand.scope != "headline" or bool(cell.headline)
+            ff_here = in_scope
+            if ff_rep:
+                # Lever 1 (search-v3 §3.10): one failure-free run per serving group, planned on
+                # its representative when any member is in scope at this cell.
+                ff_here = ff_rep.get(cand.key) == cand.key and any(
+                    m.scope != "headline" or bool(cell.headline) for m in ff_sibs[cand.key] + [cand])
+            if "failure_free" in modes and not cell.alt and ff_here:
+                for rep in reps:
+                    cfg = run_config(spec, cand, cell, "failure_free", rep, universe, opts, cell.t_end_s)
+                    m = base_meta(cand, cell, "failure_free", rep)
+                    m.update(cell=cell.ff_key(cell.t_end_s), paired_cell=cell.key if failure_modes else "",
+                             axes={k: v for k, v in cell.axes.items() if not k.startswith("environment.") or k == "environment.discount"})
+                    if ff_rep:
+                        m["ff_siblings"] = [{"candidate_key": x.key, "table": x.table} for x in ff_sibs[cand.key]]
+                    add(cfg, m)
+            if not in_scope:
+                continue
+            # Spot-free candidates cannot be hit: their failure-mode runs equal the failure-free
+            # runs of the paired cell (same t_end and seeds); the estimators substitute those.
+            spot_free = cand.spot_fleet() == 0
+            if "long_horizon" in modes and not cell.first_order_only and not spot_free:
+                for rep in reps:
+                    cfg = run_config(spec, cand, cell, "long_horizon", rep, universe, opts, cell.t_end_s)
+                    m = base_meta(cand, cell, "long_horizon", rep)
+                    m.update(cell=cell.key, ff_cell=cell.ff_key(cell.t_end_s), ec_cell=cell.ec_key)
+                    add(cfg, m)
+            if "event_conditioned" in modes and not cell.alt and not spot_free:
+                age_file = None
+                if cell.ec_hazard:
+                    ref_cfg = run_config(spec, cand, cell, "long_horizon", 0, universe, opts, cell.t_end_s)
+                    age_file = ensure_refstats(ref_cfg, out, opts, ctx.variant_of(cand.variant).model.weight_bytes)
+                    refstats.setdefault(cell.key, {})[cand.key] = str(age_file)
+                ec = spec["runs"].get("event_conditioned") or {}
+                t0_per_k = int(ec.get("t0_per_k", 30))
+                half = t0_per_k // 2
+                h_rec = float(ec.get("h_rec_s", 3600))
+                h_ref = refund_horizon_s(Path(cell.provider))
+                period = float(ctx.workload.get("duration_s") or 86400.0)
+                lo = float(spec["windows"].get("t_warm_s", 0.0)) + h_ref
+                ks, why = ec_k_set(ec, age_file)
+                if why:
+                    warnings.append(f"event_conditioned {cand.key} cell {cell.key}: {why}")
+                ec_unsupported = ""
+                if age_file is None and len(cand.spot_types()) > 1:
+                    ec_unsupported = ("event_conditioned: victim composition undefined without reference "
+                                      "statistics for a fleet with several spot pools (finding 2)")
+                for k in ks:
+                    for j in range(t0_per_k):
+                        split = "selection" if j < half else "heldout"
+                        rep = (j % max(n_sel, 1)) if split == "selection" else n_sel + ((j - half) % max(n_ho, 1))
+                        t0 = ec_t0(rep_seed(seed_base, rep), int(k), j, lo, lo + period)
+                        window = (t0 - h_ref, t0 + h_rec)  # arch §6.4 cost window
+                        pair_id = id_of({"cand": cand.key, "cell": cell.ec_base_key, "k": int(k), "j": j})
+                        for arm in ("base", "event"):
+                            cfg = run_config(spec, cand, cell, "event_conditioned", rep, universe, opts, window[1])
+                            cfg["split"] = split
+                            cfg["windows"]["t_warm_s"] = float(window[0])
+                            cfg["environment"] = cell.ff_env_section() if arm == "base" else cell.ec_env_section(k, j, t0)
+                            if arm == "event" and age_file is not None:
+                                cfg["environment"]["process"]["age_file"] = str(age_file)
+                            pair = {"pair_id": pair_id, "arm": arm, "k": int(k), "t0_index": int(j), "t0_s": float(t0),
+                                    "h_rec_s": h_rec}
+                            cfg["pair"] = dict(pair)  # run.v2 [pair] → manifest.pair
+                            m = base_meta(cand, cell, "event_conditioned", rep)
+                            m.update(cell=cell.ec_key if arm == "event" else cell.ec_base_key,
+                                     ff_cell=cell.ff_key(cell.t_end_s), split=split,
+                                     pair=dict(pair, cost_window=list(window)))
+                            if age_file is not None:
+                                m["refstats"] = str(age_file)
+                            if ec_unsupported:
+                                add(cfg, m, "unsupported", ec_unsupported)
+                            else:
+                                add(cfg, m)
+    # Spliced workloads must cover every run's horizon (else the fleet idles after the last copy).
+    dur = ctx.workload.get("duration_s")
+    short = [r for r in runs.values() if (r.config["workload"].get("composition") or {}).get("op") == "splice"
+             and isinstance(r.config["workload"]["composition"].get("copies"), int) and dur
+             and r.config["workload"]["composition"]["copies"] * float(dur) < r.config["windows"]["t_end_s"]]
+    if short:
+        warnings.append(f"{len(short)} runs have t_end beyond the spliced workload (copies x duration_s = "
+                        f"{min(r.config['workload']['composition']['copies'] for r in short) * float(dur):g} s < t_end): "
+                        "no arrivals late in the window; use copies = 'auto'")
+    # ---- write
+    rdir = out / "runs"
+    rdir.mkdir(exist_ok=True)
+    lines = []
+    for k in sorted(runs, key=lambda k: (MODES.index(runs[k].meta["mode"]), runs[k].meta["cell"], runs[k].meta["candidate_key"], runs[k].meta["rep"], k)):
+        r = runs[k]
+        r.meta.pop("config_key_extra", None)
+        if "also_cells" in r.meta:
+            r.meta["also_cells"] = sorted(set(x for x in r.meta["also_cells"] if x))
+        cfg = {kk: vv for kk, vv in r.config.items() if not kk.startswith("_")}
+        p = rdir / f"{k}.toml"
+        data = tomli_w.dumps(cfg).encode()
+        if not p.exists() or p.read_bytes() != data:
+            p.write_bytes(data)
+        lines.append(r.line(f"runs/{k}.toml"))
+    keep = {f"{k}.toml" for k in runs}
+    for stale in rdir.glob("*.toml"):  # runs dropped by a reduction rule or a spec edit
+        if stale.name not in keep:
+            stale.unlink()
+    (out / "plan.jsonl").write_text("".join(json.dumps(l, sort_keys=True) + "\n" for l in lines))
+    summary = {
+        "schema": "spotlab.plan.v1",
+        "experiment": spec["name"],
+        "spec": str(Path(spec_path)),
+        "spec_hash": spec_hash(spec_path),
+        "n_candidates": len(cands_all),
+        "n_feasible": sum(c.feasible for c in cands_all),
+        "n_after_reduction": len(feasible),
+        "reduction": reduction_log,
+        "n_runs": len(lines),
+        "n_runs_by_mode": {m: sum(1 for l in lines if l["mode"] == m) for m in MODES},
+        "n_unsupported": sum(1 for l in lines if l["status"] == "unsupported"),
+        "cells": [{"key": c.key, "axes": c.axes, "alt": c.alt, "t_end_s": c.t_end_s,
+                   "expected_losses": c.expected_losses, "regime_cycles": c.regime_cycles, "B": c.burstiness_B,
+                   "first_order_only": c.first_order_only, "ff_cell": c.ff_key(c.t_end_s), "ec_cell": c.ec_key,
+                   "ec_base_cell": c.ec_base_key,
+                   "h_per_instance_day": c.environment.get("h_per_instance_day"),
+                   "fit": (c.environment.get("process") or {}).get("fit"),
+                   "shape": c.environment.get("shape")} for c in all_cells],
+        "pool_universe": universe,
+        "refstats": refstats,
+        "calibrated_rate": opts.calibrated_rate,
+        "budget": spec.get("budget") or {},
+        "options": options_dict(opts),
+        "warnings": warnings,
+    }
+    if v3:
+        summary.update(schema_in=S3.V3_SCHEMA, stage="main", dominance=dom_log,
+                       n_shapes=len(shapes), n_shapes_feasible=sum(sh.feasible for sh in shapes),
+                       sizing_hash=(sizing or {}).get("_hash"), ff_rebill=bool(ff_rep),
+                       n_headline_only=sum(1 for c in feasible if c.scope == "headline"))
+        if pd_per_instance_note(spec, feasible):
+            warnings.append(pd_per_instance_note(spec, feasible))
+    (out / "plan.json").write_text(json.dumps(summary, indent=1, sort_keys=True) + "\n")
+    state_p.write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
+    return summary
+
+
+def _write_candidates(cands: List[Candidate], path: Path) -> None:
+    import pandas as pd
+
+    df = pd.DataFrame([c.row() for c in cands])
+    if len(df):
+        df = df.sort_values("candidate_key", kind="stable").reset_index(drop=True)
+    df.to_parquet(path, index=False)
+
+
+def _write_rows(rows: List[dict], path: Path) -> None:
+    import pandas as pd
+
+    pd.DataFrame(rows).to_parquet(path, index=False)
+
+
+def shape_universe(shapes: List[S3.Shape], zone: str) -> List[str]:
+    types = sorted({sh.rc.instance_type for sh in shapes if sh.result.ok})
+    return sorted(f"{t}|{zone}|{m}" for t in types for m in ("spot", "on_demand"))
+
+
+def plan_shapes_stage(spec_path: Path, spec: dict, ctx: Context, opts: Options, shapes: List[S3.Shape],
+                      shape_rows: List[dict], dom_log: List[str], warnings: List[str]) -> dict:
+    """`plan --stage shapes` (search-v3 §3.11): shapes.parquet (written by the caller) and
+    shapes.json, which freezes the pool universe, cells, failure-free cell keys and t_end. Nothing
+    here depends on sizing."""
+    out = Path(opts.out)
+    cells = expand_cells(spec, opts) if "environment" in spec else expand_cells(dict(spec, environment={}), opts)
+    mark_headline(spec, cells)
+    resolve_t_end(spec, cells, [], opts)
+    universe = shape_universe(shapes, opts.zone)
+    doc = {
+        "schema": "spotlab.shapes.v1",
+        "experiment": spec["name"],
+        "spec": str(Path(spec_path)),
+        "spec_hash": spec_hash(spec_path),
+        "shapes_hash": S3.shapes_hash(shape_rows),
+        "n_shapes": len(shapes),
+        "n_statically_feasible": sum(1 for sh in shapes if sh.result.ok),
+        "n_feasible": sum(1 for sh in shapes if sh.feasible),
+        "dominance": dom_log,
+        "pool_universe": universe,
+        "cells": [{"key": c.key, "ff_cell": c.ff_key(c.t_end_s), "t_end_s": c.t_end_s, "axes": c.axes,
+                   "headline": bool(c.headline)} for c in cells],
+        "options": options_dict(opts),
+        "warnings": warnings,
+    }
+    (out / "shapes.json").write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n")
+    doc["rows"] = shape_rows
+    return doc
