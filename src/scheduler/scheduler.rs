@@ -1536,6 +1536,67 @@ impl Scheduler {
         out.append(&mut self.rejected);
         out
     }
+
+    /// SPOTLAB: patch 10. Which queue holds `request_id` here, if any.
+    pub(crate) fn locate(&self, request_id: &str) -> Option<Held> {
+        let is = |r: &Request| r.request_id == request_id;
+        if self.waiting.iter().any(is) {
+            Some(Held::Waiting)
+        } else if self.running.iter().any(is) {
+            Some(Held::Running)
+        } else if self.pending_transfers.iter().any(is) {
+            Some(Held::Promoting)
+        } else if self.pending_storage.iter().any(is) {
+            Some(Held::Staging)
+        } else if self.rejected.iter().any(is) {
+            Some(Held::Refused)
+        } else {
+            None
+        }
+    }
+
+    /// SPOTLAB: patch 10. Remove `request_id` from this worker, releasing
+    /// the KV it holds here (its hashes stay hittable, as on completion),
+    /// and return it. Waiting, staging (its stage abandoned, as a timeout
+    /// does) and refused requests go at any time; a running request only
+    /// at a pass boundary (the caller's to ensure: its pass uses the KV).
+    /// A request parked on an HBM promotion leaves once it lands: finished
+    /// promotions are collected first (as the next schedule would), and
+    /// one still in flight stays (`None`) — cancelling it would strand the
+    /// requests joined to it.
+    pub(crate) fn cancel_request(&mut self, request_id: &str, now: f64) -> Option<Request> {
+        let is = |r: &Request| r.request_id == request_id;
+        if self.pending_transfers.iter().any(is) {
+            self.promote_finished_transfers(now);
+        }
+        let mut req = if let Some(i) = self.waiting.iter().position(is) {
+            self.waiting.remove(i)?
+        } else if let Some(i) = self.running.iter().position(is) {
+            self.running.remove(i)
+        } else if let Some(i) = self.pending_storage.iter().position(is) {
+            self.kv_cache_manager.cancel_staging(request_id);
+            self.pending_storage.remove(i)
+        } else if let Some(i) = self.rejected.iter().position(is) {
+            return Some(self.rejected.remove(i));
+        } else {
+            return None;
+        };
+        self.kv_cache_manager.free_request(&mut req);
+        Some(req)
+    }
+}
+
+/// SPOTLAB: patch 10. The queue of a [`Scheduler`] a request is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Held {
+    Waiting,
+    Running,
+    /// Parked on an HBM promotion (`pending_transfers`).
+    Promoting,
+    /// Parked on a storage stage (`pending_storage`).
+    Staging,
+    /// Refused at submission, not yet handed back.
+    Refused,
 }
 
 #[cfg(test)]

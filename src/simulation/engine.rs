@@ -14,11 +14,13 @@ use crate::config::{
     SpeculativeConfig,
 };
 use crate::kv_cache::{
-    KVCacheManager, KvEvent, MemoryGraph, Owner, PrefixCacheStats, SharedMemoryGraph, SharedRadix,
+    EdgeId, Endpoint, KVCacheManager, KvEvent, MemoryGraph, Owner, PrefixCacheStats,
+    SharedMemoryGraph, SharedRadix,
 };
 use crate::request::{Request, SessionStep};
 pub use crate::router::WorkerId;
 use crate::router::{build_router, PrefixSignal, Router, RouterStats, WorkerSignal};
+use crate::scheduler::scheduler::Held;
 use crate::scheduler::{RecomputeFn, Scheduler, StepPlan};
 
 pub type PoolId = usize;
@@ -894,6 +896,15 @@ pub struct StepOutcome {
     pub failed: Vec<FailedRequest>,
     /// The membership change this step made, if any.
     pub worker_event: Option<WorkerEvent>,
+    /// SPOTLAB: patch 11. Output tokens that reached the client since the
+    /// previous step, in commit order (see [`CommittedTokens`]).
+    pub committed: Vec<CommittedTokens>,
+    /// SPOTLAB: patch 10. Requests whose cancellation completed since the
+    /// previous step ([`Engine::cancel_request`]), in completion order.
+    pub cancelled: Vec<String>,
+    /// SPOTLAB: patch 4. Driver flows ([`Engine::submit_flow`]) that
+    /// completed since the previous step, by id, sorted.
+    pub flow_completions: Vec<String>,
 }
 
 impl StepOutcome {
@@ -905,8 +916,77 @@ impl StepOutcome {
             completions: Vec::new(),
             failed: Vec::new(),
             worker_event: None,
+            committed: Vec::new(),
+            cancelled: Vec::new(),
+            flow_completions: Vec::new(),
         }
     }
+}
+
+/// SPOTLAB: patch 10. Where [`Engine::cancel_request`] found a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelLocation {
+    /// Submitted, its arrival not yet processed.
+    Arrival,
+    /// In a worker's waiting queue (new, preempted, or with a promoted
+    /// prefix landed).
+    Waiting,
+    /// In a worker's running set.
+    Running,
+    /// Waiting on a KV promotion into its worker's HBM.
+    Promoting,
+    /// Waiting on a storage stage (a prefetch towards its worker).
+    Staging,
+    /// Refused at submission, not yet handed back.
+    Refused,
+    /// Its prefill pass is running on the P pool; its hand-off starts when
+    /// the pass ends.
+    QueuedHandoff,
+    /// Its KV is on the link from the P pool to the D pool.
+    Handoff,
+}
+
+/// SPOTLAB: patch 10. What [`Engine::cancel_request`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// Removed now, everything it held released.
+    Removed(CancelLocation),
+    /// Removed at its worker's next pass boundary (a pass using its KV is
+    /// running, or its promotion is still landing), with no further token
+    /// committed. Either way the next step after the removal lists it in
+    /// [`StepOutcome::cancelled`].
+    Deferred(CancelLocation),
+}
+
+/// SPOTLAB: patch 11. Output tokens of one request that committed at
+/// `t_end`: the end of the pass that produced them, reported once that
+/// pass is over and was not rolled back by a kill. On a disaggregated
+/// topology the first token commits with the request's first completed
+/// hand-off (patch 1), not with the prefill pass. Per request, the
+/// `tokens` of every report sum to the output it delivered: its
+/// [`RequestTiming::num_output_tokens`] when it completes, or a failed
+/// request's [`Request::num_output_tokens`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommittedTokens {
+    pub request_id: String,
+    pub tokens: u32,
+    pub t_end: f64,
+}
+
+/// SPOTLAB: patch 11. The output tokens a pass of the group led by
+/// `(pool, leader)` produces, held until the pass ends (or a kill rolls
+/// them back).
+#[derive(Debug)]
+struct PendingPass {
+    pool: PoolId,
+    leader: usize,
+    t_end: f64,
+    /// `(request id, tokens)` per request that produced output.
+    tokens: Vec<(String, u32)>,
+    /// An overlap scheduler's deferred first token: produced by a pass
+    /// that already ended, so a kill does not take it back (it commits at
+    /// the kill instead).
+    produced: bool,
 }
 
 /// SPOTLAB: patch 3. Where [`Engine::add_worker_at`] puts a new replica's
@@ -971,6 +1051,20 @@ pub struct Engine {
     /// Buffers every iteration fills and empties, kept so a step allocates
     /// only what it hands back.
     scratch: IterationScratch,
+    /// SPOTLAB: patch 11. Passes whose tokens have not committed yet, and
+    /// tokens committed since the last step.
+    pending_passes: Vec<PendingPass>,
+    committed: Vec<CommittedTokens>,
+    /// SPOTLAB: patch 10. Cancellations waiting for a pass boundary: the
+    /// request and where it is (`None` for a queued hand-off); and the
+    /// cancellations completed since the last step.
+    cancelling: HashMap<String, Option<(PoolId, usize)>>,
+    cancelled: Vec<String>,
+    /// SPOTLAB: patch 12. Tokens a resumed recompute sampled on the prefill
+    /// pool for a request already streaming, delivered with its hand-off.
+    handoff_carry: HashMap<String, u32>,
+    /// SPOTLAB: patch 4. Driver flows completed since the last step.
+    flow_completions: Vec<String>,
 }
 
 /// Per-iteration working buffers (see [`Engine::run_iteration`]); empty
@@ -1031,6 +1125,12 @@ impl Engine {
             completed: Vec::new(),
             draining: Vec::new(),
             scratch: IterationScratch::default(),
+            pending_passes: Vec::new(),
+            committed: Vec::new(),
+            cancelling: HashMap::new(),
+            cancelled: Vec::new(),
+            handoff_carry: HashMap::new(),
+            flow_completions: Vec::new(),
         }
     }
 
@@ -1333,6 +1433,234 @@ impl Engine {
         Ok(taken)
     }
 
+    /// SPOTLAB: patch 10. Cancel request `id` wherever it is in the engine
+    /// (a timeout, an abandoned session): its KV, any hand-off and its
+    /// routers' load accounting are released, and it never completes or
+    /// fails. Removed at once when nothing is using what it holds: a
+    /// pending arrival, a waiting or staging (its stage abandoned) or
+    /// refused request, a hand-off on the link (the transfer cancelled, its
+    /// source's KV freed). Deferred to the next pass boundary of its worker
+    /// otherwise — running (the pass in flight uses its KV; that pass's
+    /// tokens never commit), its prefill pass running with its hand-off
+    /// queued, or parked on a KV promotion (it leaves once the promotion
+    /// lands). A kill before that boundary completes the cancellation
+    /// instead of failing the request. Errors, changing nothing, for an id
+    /// the engine does not hold (unknown, completed, failed, or already
+    /// cancelled or being cancelled).
+    pub fn cancel_request(&mut self, id: &str) -> Result<CancelOutcome, String> {
+        if self.cancelling.contains_key(id) {
+            return Err(format!("request {id} is already being cancelled"));
+        }
+        let now = self.current_time;
+        // A pending arrival.
+        let before = self.events.len();
+        self.events
+            .retain(|e| !matches!(&e.kind, EventKind::Arrival(r) if r.request_id == id));
+        if self.events.len() < before {
+            self.cancelled.push(id.to_string());
+            return Ok(CancelOutcome::Removed(CancelLocation::Arrival));
+        }
+        // A prefill pass running, its hand-off queued behind it.
+        if self.queued_handoffs.contains_key(id) {
+            self.cancelling.insert(id.to_string(), None);
+            return Ok(CancelOutcome::Deferred(CancelLocation::QueuedHandoff));
+        }
+        // On the link.
+        if let Some((mut req, decode_slot)) = self.parked.remove(id) {
+            self.handoff_carry.remove(id);
+            {
+                let mut g = self.topology.memory.lock().unwrap();
+                g.advance(now);
+                g.cancel_handoff(id);
+            }
+            if let Some((sp, si)) = self
+                .handoff_source
+                .remove(id)
+                .and_then(|g| self.locate_worker(g))
+            {
+                self.release_handoff_source(sp, si, &mut req);
+                self.flush_kv_events(sp, si);
+            }
+            if let Some(decode) = self.topology.decode_pool() {
+                let d = &mut self.topology.pools[decode];
+                if let Some(target) = d.slots[decode_slot].as_ref().map(Worker::id) {
+                    d.router.on_request_complete(id, target, now);
+                }
+            }
+            self.cancelled.push(id.to_string());
+            self.rearm_flows();
+            self.check_draining();
+            return Ok(CancelOutcome::Removed(CancelLocation::Handoff));
+        }
+        // On a worker.
+        let found = self
+            .topology
+            .pools
+            .iter()
+            .enumerate()
+            .find_map(|(p, pool)| {
+                pool.slots.iter().enumerate().find_map(|(s, w)| {
+                    w.as_ref()
+                        .and_then(|w| w.scheduler.locate(id))
+                        .map(|held| (p, s, held))
+                })
+            });
+        let Some((pool, slot, held)) = found else {
+            return Err(format!("no request {id} in the engine"));
+        };
+        let location = match held {
+            Held::Waiting => CancelLocation::Waiting,
+            Held::Running => CancelLocation::Running,
+            Held::Promoting => CancelLocation::Promoting,
+            Held::Staging => CancelLocation::Staging,
+            Held::Refused => CancelLocation::Refused,
+        };
+        if matches!(held, Held::Running | Held::Promoting) {
+            self.cancelling.insert(id.to_string(), Some((pool, slot)));
+            // The pass in flight never commits for it.
+            for p in self.pending_passes.iter_mut().filter(|p| p.t_end > now) {
+                p.tokens.retain(|(r, _)| r != id);
+            }
+            if held == Held::Running {
+                self.maybe_wake_worker(pool, slot, now);
+            }
+            return Ok(CancelOutcome::Deferred(location));
+        }
+        let w = self.topology.pools[pool].worker_mut(slot);
+        let req = w
+            .scheduler
+            .cancel_request(id, now)
+            .ok_or_else(|| format!("request {id} could not be removed"))?;
+        self.forget_cancelled(pool, slot, &req, true);
+        self.check_draining();
+        Ok(CancelOutcome::Removed(location))
+    }
+
+    /// SPOTLAB: patch 10. At a pass boundary of the group `members` of
+    /// `pool`: remove its requests being cancelled (one still promoting
+    /// stays until its promotion lands).
+    fn remove_cancelled(&mut self, pool: PoolId, members: &[usize]) {
+        let now = self.current_time;
+        let mut due: Vec<(String, usize)> = self
+            .cancelling
+            .iter()
+            .filter_map(|(id, at)| match at {
+                Some((p, s)) if *p == pool && members.contains(s) => Some((id.clone(), *s)),
+                _ => None,
+            })
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        due.sort();
+        for (id, slot) in due {
+            let w = self.topology.pools[pool].worker_mut(slot);
+            let Some(req) = w.scheduler.cancel_request(&id, now) else {
+                continue;
+            };
+            self.cancelling.remove(&id);
+            // The group is about to schedule: no wake.
+            self.forget_cancelled(pool, slot, &req, false);
+        }
+        self.check_draining();
+    }
+
+    /// SPOTLAB: patch 10. `req`, just taken off `(pool, slot)`, is
+    /// cancelled: the router forgets it, nothing more is reported for it,
+    /// and with `wake` the worker is woken in case the KV it freed lets
+    /// others in.
+    fn forget_cancelled(&mut self, pool: PoolId, slot: usize, req: &Request, wake: bool) {
+        let now = self.current_time;
+        let id = &req.request_id;
+        let p = &mut self.topology.pools[pool];
+        let w = p.worker_mut(slot);
+        let rank = w.id();
+        w.prefilled.retain(|r| r != id);
+        w.overlap_first_tokens.retain(|r| r != id);
+        p.router.on_request_complete(id, rank, now);
+        for pass in self.pending_passes.iter_mut().filter(|p| p.t_end > now) {
+            pass.tokens.retain(|(r, _)| r != id);
+        }
+        self.flush_kv_events(pool, slot);
+        let sched = &self.topology.pools[pool].worker(slot).scheduler;
+        if wake && (sched.num_waiting() > 0 || sched.num_running() > 0) {
+            self.maybe_wake_worker(pool, slot, now);
+        }
+        self.cancelled.push(id.clone());
+    }
+
+    /// SPOTLAB: patch 4. Start the driver flow `id` (namespaced: `wl:…`
+    /// weight load, `rec:…` recovery) of `bytes` from `src` to `dst` over
+    /// [`MemoryGraph::path`], with an optional per-flow cap (e.g. a
+    /// per-client object-store throughput), at the engine's current time.
+    /// It shares every edge max-min with everything else in flight. The
+    /// graph is first brought to now, and the drain event re-armed, so
+    /// [`Self::next_event_time`] covers its completion; the step at that
+    /// time lists it in [`StepOutcome::flow_completions`]. A duplicate id,
+    /// or no route, is an error. Flows touching a killed worker are the
+    /// driver's to cancel.
+    pub fn submit_flow(
+        &mut self,
+        id: &str,
+        src: Endpoint,
+        dst: Endpoint,
+        bytes: u64,
+        cap_bytes_per_s: Option<f64>,
+    ) -> Result<(), String> {
+        self.submit_flow_via(id, src, dst, bytes, cap_bytes_per_s, None)
+    }
+
+    /// SPOTLAB: patch 4. [`Self::submit_flow`] on an explicit NIC
+    /// `protocol` ([`MemoryGraph::path_via`]).
+    pub fn submit_flow_via(
+        &mut self,
+        id: &str,
+        src: Endpoint,
+        dst: Endpoint,
+        bytes: u64,
+        cap_bytes_per_s: Option<f64>,
+        protocol: Option<&str>,
+    ) -> Result<(), String> {
+        let now = self.current_time;
+        {
+            let mut g = self.topology.memory.lock().unwrap();
+            let path = g.path_via(&src, &dst, protocol)?;
+            g.advance(now);
+            g.submit_external(id, path, bytes, cap_bytes_per_s, now)?;
+        }
+        self.rearm_flows();
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 4. Abandon the driver flow `id` now; the others are
+    /// reallocated. An error if no such driver flow is in flight (unknown,
+    /// completed, or already cancelled).
+    pub fn cancel_flow(&mut self, id: &str) -> Result<(), String> {
+        let now = self.current_time;
+        {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(now);
+            g.cancel_external(id)?;
+        }
+        self.rearm_flows();
+        Ok(())
+    }
+
+    /// SPOTLAB: patch 4. Set memory-graph edge `edge`'s capacity now (a
+    /// driver-scheduled NIC capacity change: a burst ending, a degraded
+    /// link). Flows in flight are reallocated; their bytes up to now moved
+    /// at the old rates.
+    pub fn set_edge_capacity(&mut self, edge: EdgeId, bytes_per_s: f64) -> Result<(), String> {
+        let now = self.current_time;
+        {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(now);
+            g.set_edge_capacity(edge, bytes_per_s)?;
+        }
+        self.rearm_flows();
+        Ok(())
+    }
+
     /// SPOTLAB: patch 6. The topology's shared memory graph (for placement
     /// checks through [`MemoryGraph::node_of`], and the driver's flows).
     pub fn memory(&self) -> &SharedMemoryGraph {
@@ -1499,6 +1827,9 @@ impl Engine {
     pub fn kill_worker(&mut self, pool: PoolId, worker: WorkerId) -> Result<(), String> {
         let leader = self.lifecycle_slot(pool, worker)?;
         let now = self.current_time;
+        // SPOTLAB: patch 11. Passes ended by now committed; the one still
+        // running never does.
+        self.settle_passes(pool, leader, true);
         let members = self.topology.pools[pool].members_of(leader).to_vec();
         let ranks: Vec<WorkerId> = members
             .iter()
@@ -1515,6 +1846,11 @@ impl Engine {
                 // refused) before the kill, its completion merely not yet
                 // collected: it completes. The rest fail.
                 let finished = req.is_finished() && req.last_pass.is_none_or(|(end, _)| end <= now);
+                // SPOTLAB: patch 10. One being cancelled is gone either way.
+                if self.cancelling.remove(&req.request_id).is_some() {
+                    self.cancelled.push(req.request_id);
+                    continue;
+                }
                 if req.rejected || finished {
                     req.last_pass = None;
                     self.topology.pools[pool].router.on_request_complete(
@@ -1721,6 +2057,9 @@ impl Engine {
             self.prefetch_armed[pool][m] = None;
         }
         self.draining.retain(|&d| d != (pool, leader));
+        // SPOTLAB: patch 11. Settled by a kill; a drained replica has none.
+        self.pending_passes
+            .retain(|p| p.pool != pool || p.leader != leader);
         self.events.retain(|e| match &e.kind {
             EventKind::WorkerReady { pool: p, worker: w }
             | EventKind::PrefetchDue { pool: p, worker: w }
@@ -2214,11 +2553,23 @@ impl Engine {
                 StepOutcome::new(now, StepKind::PrefetchDue)
             }
             EventKind::HandoffStart(id) => {
-                let req = self
+                let mut req = self
                     .queued_handoffs
                     .remove(&id)
                     .ok_or_else(|| format!("hand-off of {id} was never queued"))?;
-                self.start_handoff(req)?;
+                // SPOTLAB: patch 10. A cancelled request's prefill pass is
+                // over: its source lets the KV go instead of sending it.
+                if self.cancelling.remove(&id).is_some() {
+                    self.handoff_carry.remove(&id);
+                    let source = self.handoff_source.remove(&id);
+                    if let Some((sp, si)) = source.and_then(|g| self.locate_worker(g)) {
+                        self.release_handoff_source(sp, si, &mut req);
+                        self.flush_kv_events(sp, si);
+                    }
+                    self.cancelled.push(id);
+                } else {
+                    self.start_handoff(req)?;
+                }
                 StepOutcome::new(now, StepKind::HandoffStart)
             }
             EventKind::WorkerJoin { pool, worker } => StepOutcome {
@@ -2245,6 +2596,9 @@ impl Engine {
         self.check_draining();
         outcome.failed = std::mem::take(&mut self.failed);
         outcome.completions.append(&mut self.completed);
+        outcome.committed = std::mem::take(&mut self.committed);
+        outcome.cancelled = std::mem::take(&mut self.cancelled);
+        outcome.flow_completions = std::mem::take(&mut self.flow_completions);
         Ok(outcome)
     }
 
@@ -2280,8 +2634,30 @@ impl Engine {
                 },
                 // Writes land inside the graph's own `advance`.
                 Owner::Write => {}
+                // SPOTLAB: patch 4. The driver's flows: reported to it.
+                Owner::External => {
+                    let done = self
+                        .topology
+                        .memory
+                        .lock()
+                        .unwrap()
+                        .take_completed(Owner::External);
+                    if let Some(done) = done {
+                        let mut done: Vec<String> = done.into_iter().collect();
+                        done.sort();
+                        self.flow_completions.extend(done);
+                    }
+                }
             }
         }
+        self.arm_flow_drain(next);
+        Ok(())
+    }
+
+    /// (Re)schedule the `FlowDrain` for the next completion, `next` from
+    /// now.
+    fn arm_flow_drain(&mut self, next: Option<f64>) {
+        let now = self.current_time;
         match next {
             Some(delay) => {
                 let due = now + delay;
@@ -2303,7 +2679,41 @@ impl Engine {
                 }
             }
         }
-        Ok(())
+    }
+
+    /// SPOTLAB: patches 4 and 10. The in-flight transfer set changed
+    /// between steps (a flow submitted or cancelled, a capacity changed):
+    /// bring the graph to now and re-arm the drain event for the new next
+    /// completion — at once if a transfer completed by now, so a step
+    /// collects it.
+    fn rearm_flows(&mut self) {
+        let now = self.current_time;
+        // Drop the stale drain event too, so `next_event_time` is the new
+        // completion (only here: a step's own re-arm leaves stale events to
+        // pop as no-ops rather than scan the heap).
+        self.events
+            .retain(|e| !matches!(e.kind, EventKind::FlowDrain { .. }));
+        self.flow_due = None;
+        let (pending, next) = {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(now);
+            (
+                !g.owners_with_completions().is_empty(),
+                g.next_completion_delay(),
+            )
+        };
+        if pending {
+            self.flow_generation += 1;
+            self.flow_due = Some(now);
+            self.push(
+                now,
+                EventKind::FlowDrain {
+                    generation: self.flow_generation,
+                },
+            );
+        } else {
+            self.arm_flow_drain(next);
+        }
     }
 
     /// `(pool, slot)` of the live worker with memory-graph id `global`.
@@ -2337,7 +2747,23 @@ impl Engine {
         worker: Option<WorkerId>,
         reason: FailureReason,
     ) {
+        // SPOTLAB: patch 10. A request being cancelled is not handed back:
+        // its cancellation completes.
+        let carried = self.handoff_carry.remove(&req.request_id);
+        if self.cancelling.remove(&req.request_id).is_some() {
+            self.cancelled.push(req.request_id);
+            return;
+        }
+        // SPOTLAB: patch 12. Tokens sampled on the prefill side whose
+        // hand-off never completed never reached the client. A pass still
+        // running is rolled back by `lose_worker` itself.
+        let pass_over = req
+            .last_pass
+            .is_none_or(|(end, _)| end <= self.current_time);
         req.lose_worker(self.current_time);
+        if let (Some(n), true) = (carried, pass_over) {
+            req.num_output_tokens -= n.min(req.num_output_tokens);
+        }
         // SPOTLAB: patch 1. On a disaggregated topology the first token
         // travels with the KV (see `deliver_drained`): until a hand-off of
         // the request has completed, the client has received no token, even
@@ -2427,6 +2853,10 @@ impl Engine {
         let mut members = std::mem::take(&mut self.scratch.group);
         members.clear();
         members.extend_from_slice(self.topology.pools[pool].members_of(worker));
+        // SPOTLAB: patch 10. A pass boundary: cancelled requests leave.
+        if !self.cancelling.is_empty() {
+            self.remove_cancelled(pool, &members);
+        }
 
         // Under an overlap scheduler the previous iteration's first tokens
         // wait for this iteration (below); the rest are out now.
@@ -2469,6 +2899,12 @@ impl Engine {
                     for id in &ids {
                         w.scheduler.defer_first_token(id, end);
                     }
+                    // SPOTLAB: patch 11. The first token commits when the
+                    // client sees it.
+                    for id in &ids {
+                        self.defer_commit(pool, worker, id, end);
+                    }
+                    let w = self.topology.pools[pool].worker_mut(m);
                     w.prefilled.extend(ids);
                     w.prefilled_at = end;
                 }
@@ -2558,7 +2994,67 @@ impl Engine {
             }
         }
         self.scratch.group = members;
+        // SPOTLAB: patch 11. The previous pass ended now: its tokens commit.
+        self.settle_passes(pool, worker, false);
         (outcome.iteration, timings)
+    }
+
+    /// SPOTLAB: patch 11. Commit the tokens of the passes of the group led
+    /// by `(pool, leader)` that ended by now. With `killed` (the group is
+    /// gone), take back the rest, as [`Request::lose_worker`] does, except
+    /// an overlap scheduler's deferred first tokens: produced by a pass
+    /// that ended, they commit at the kill.
+    fn settle_passes(&mut self, pool: PoolId, leader: usize, killed: bool) {
+        let now = self.current_time;
+        let mut i = 0;
+        while i < self.pending_passes.len() {
+            let p = &self.pending_passes[i];
+            if p.pool != pool || p.leader != leader || (p.t_end > now && !killed) {
+                i += 1;
+                continue;
+            }
+            let p = self.pending_passes.remove(i);
+            let at = if p.t_end <= now {
+                p.t_end
+            } else if p.produced {
+                now
+            } else {
+                continue;
+            };
+            self.committed
+                .extend(
+                    p.tokens
+                        .into_iter()
+                        .map(|(request_id, tokens)| CommittedTokens {
+                            request_id,
+                            tokens,
+                            t_end: at,
+                        }),
+                );
+        }
+    }
+
+    /// SPOTLAB: patch 11. Under an overlap scheduler, `id`'s first token,
+    /// produced by the group's pass that ended now, reaches the client at
+    /// `at` (see [`Scheduler::defer_first_token`]): commit it then.
+    fn defer_commit(&mut self, pool: PoolId, leader: usize, id: &str, at: f64) {
+        let now = self.current_time;
+        for p in self.pending_passes.iter_mut() {
+            if p.pool != pool || p.leader != leader || p.t_end > now {
+                continue;
+            }
+            if let Some(k) = p.tokens.iter().position(|(r, _)| r == id) {
+                let (request_id, tokens) = p.tokens.remove(k);
+                self.pending_passes.push(PendingPass {
+                    pool,
+                    leader,
+                    t_end: at,
+                    tokens: vec![(request_id, tokens)],
+                    produced: true,
+                });
+                return;
+            }
+        }
     }
 
     /// The step kinds a DP replica tries, in order, for its next lockstep
@@ -2869,6 +3365,9 @@ impl Engine {
         }
         let end_time = now + iter_time;
 
+        // SPOTLAB: patch 11. The output this pass produces, committed when
+        // it ends.
+        let mut pass_tokens: Vec<(String, u32)> = Vec::new();
         for (j, &(m, idx, tokens)) in entries.iter().enumerate() {
             // Decode: advance by the verified tokens (bonus + accepted), NOT
             // the verify width (`num_tokens` = 1 + draft, the cost). Prefill
@@ -2881,6 +3380,26 @@ impl Engine {
             };
             let w = self.topology.pools[pool].worker_mut(m);
             progress[j].num_output = w.scheduler.record_progress(idx, adv, end_time);
+            // SPOTLAB: patch 11. A prefill pool's first token travels with
+            // the hand-off (committed by `deliver_drained`), unless the
+            // request ends here.
+            if progress[j].num_output > 0
+                && (!matches!(role, PoolRole::DisaggPrefill)
+                    || w.scheduler.running()[idx].is_finished())
+            {
+                pass_tokens.push((progress[j].request_id.clone(), progress[j].num_output));
+            } else if progress[j].num_output > 0
+                && w.scheduler.running()[idx].handoff_done_time.is_some()
+            {
+                // SPOTLAB: patch 12. A resubmitted request already streaming
+                // (an earlier hand-off delivered) sampled a token in a
+                // resumed recompute on the prefill pool: it reaches the
+                // client with this hand-off.
+                *self
+                    .handoff_carry
+                    .entry(progress[j].request_id.clone())
+                    .or_default() += progress[j].num_output;
+            }
             // A first token: the router hears of it when the pass ends. A
             // prefill pool's hand-offs report theirs as they leave.
             if progress[j].was_prefill && progress[j].num_output > 0 {
@@ -2894,6 +3413,16 @@ impl Engine {
                     w.prefilled_at = end_time;
                 }
             }
+        }
+
+        if !pass_tokens.is_empty() {
+            self.pending_passes.push(PendingPass {
+                pool,
+                leader: worker,
+                t_end: end_time,
+                tokens: pass_tokens,
+                produced: false,
+            });
         }
 
         // A chunk of a long prompt with chunks left: no rank prefills for the
@@ -3282,6 +3811,21 @@ impl Engine {
             // sees it. Decode-side TPOT then runs from here.
             if first {
                 req.first_token_time = Some(now);
+                // SPOTLAB: patch 11. The first token commits with the KV.
+                if req.num_output_tokens > 0 {
+                    self.committed.push(CommittedTokens {
+                        request_id: request_id.clone(),
+                        tokens: req.num_output_tokens,
+                        t_end: now,
+                    });
+                }
+            } else if let Some(tokens) = self.handoff_carry.remove(&request_id) {
+                // SPOTLAB: patch 12. Tokens sampled on the prefill side.
+                self.committed.push(CommittedTokens {
+                    request_id: request_id.clone(),
+                    tokens,
+                    t_end: now,
+                });
             }
             self.deliver_to_worker(decode_pool, worker_idx, req);
         }

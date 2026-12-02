@@ -1,6 +1,7 @@
 //! SPOTLAB: tests for the SpotLab engine patches (arch.md §11.2): 1 (first
 //! token delivery under P/D), 3 (`add_worker_at` / `join_worker_at`), 5
-//! (`take_unstarted`) and 6 (`Engine::memory`). A child module of the
+//! (`take_unstarted`), 4 (driver flows), 6 (`Engine::memory`), 10 (`cancel_request`) and 11
+//! (committed tokens). A child module of the
 //! engine, so it can look inside workers' queues.
 
 use super::*;
@@ -8,6 +9,7 @@ use crate::config::{
     DisaggTopology, FabricConfig, FabricLink, HardwareConfig, LayerClass, MemoryConfig,
     ParallelConfig, Precision, WeightStream,
 };
+use crate::kv_cache::ExternalEndpoint;
 use crate::scheduler::SchedulingPolicy;
 use std::collections::HashMap;
 
@@ -674,4 +676,700 @@ fn p2_rejects_measured_cost_and_dp_attention() {
         .err()
         .unwrap();
     assert!(err.contains("2b"), "{err}");
+}
+
+// ----------------------------------------------------------------------
+// Patch 11: committed tokens
+
+/// Every committed report, grouped by request, in report order.
+fn committed(outcomes: &[StepOutcome]) -> HashMap<String, Vec<CommittedTokens>> {
+    let mut by: HashMap<String, Vec<CommittedTokens>> = HashMap::new();
+    for o in outcomes {
+        for c in &o.committed {
+            assert!(c.t_end <= o.time + 1e-12, "reported once the pass is over");
+            by.entry(c.request_id.clone()).or_default().push(c.clone());
+        }
+    }
+    by
+}
+
+fn sum(cs: &[CommittedTokens]) -> u32 {
+    cs.iter().map(|c| c.tokens).sum()
+}
+
+/// Committed tokens add up to each request's output; the first commits at
+/// its first-token time, the last at completion, in time order between.
+#[test]
+fn p11_committed_tokens_sum_to_the_output_and_bracket_the_request() {
+    let mut e = aggregated(1, 1, 16);
+    for (i, out) in [1u32, 7, 32].iter().enumerate() {
+        e.submit(Request::new(
+            format!("r{i}"),
+            0,
+            i as f64 * 0.003,
+            300,
+            *out,
+        ));
+    }
+    let outcomes = run(&mut e);
+    let by = committed(&outcomes);
+    let done = completions(&outcomes);
+    assert_eq!(done.len(), 3);
+    for t in &done {
+        let cs = &by[&t.request_id];
+        assert_eq!(sum(cs), t.num_output_tokens, "{}", t.request_id);
+        assert_eq!(cs[0].t_end, t.first_token_time);
+        assert_eq!(cs.last().unwrap().t_end, t.completion_time);
+        assert!(cs.windows(2).all(|w| w[0].t_end < w[1].t_end));
+    }
+}
+
+/// Under an overlap scheduler the first token reaches the client a pass
+/// late; it commits then.
+#[test]
+fn p11_overlap_first_token_commits_when_the_client_sees_it() {
+    let mut sched = scheduler(16);
+    sched.overlap_schedule = true;
+    let mut e = Engine::new(
+        Topology::aggregated(cluster(1, 1), model(), sched)
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    );
+    e.submit(Request::new("a".into(), 0, 0.0, 300, 8));
+    e.submit(Request::new("b".into(), 0, 0.001, 300, 8));
+    let outcomes = run(&mut e);
+    let by = committed(&outcomes);
+    for t in completions(&outcomes) {
+        let cs = &by[&t.request_id];
+        assert_eq!(sum(cs), 8);
+        assert_eq!(
+            cs.iter().map(|c| c.t_end).fold(f64::INFINITY, f64::min),
+            t.first_token_time
+        );
+    }
+}
+
+/// A kill rolls back the pass in flight: its tokens never commit. What
+/// committed before is what the failed request carries, and after the
+/// resubmission the request's commits still add up to its target.
+#[test]
+fn p11_a_rolled_back_pass_commits_nothing() {
+    let fresh = || {
+        let mut e = aggregated(2, 1, 16);
+        e.submit(Request::new("a".into(), 0, 0.0, 512, 32));
+        e
+    };
+    let mut base = fresh();
+    let done = completions(&run(&mut base));
+    let (first, end) = (done[0].first_token_time, done[0].completion_time);
+    let victim = WorkerId(done[0].worker.unwrap());
+
+    let mut e = fresh();
+    let kill_at = first + (end - first) / 2.0;
+    let mut before = Vec::new();
+    while e.next_event_time().unwrap() < kill_at {
+        before.push(e.step().unwrap());
+    }
+    // The pass now running on the victim, which the kill interrupts.
+    let doomed = iterations(&before).last().unwrap().end_time;
+    assert!(doomed > e.current_time());
+    e.kill_worker(0, victim).unwrap();
+    let out = e.step().unwrap();
+    let failed = out.failed[0].request.clone();
+    before.push(out);
+    let by = committed(&before);
+    assert_eq!(sum(&by["a"]), failed.num_output_tokens);
+    assert!(by["a"].iter().all(|c| c.t_end <= e.current_time()));
+
+    e.submit(failed);
+    let after = run(&mut e);
+    let by_after = committed(&after);
+    assert!(by_after["a"].iter().all(|c| c.t_end != doomed));
+    assert_eq!(sum(&by["a"]) + sum(&by_after["a"]), 32);
+    assert_eq!(completions(&after)[0].num_output_tokens, 32);
+}
+
+/// Under P/D the first token commits with the completed hand-off, not
+/// with the prefill pass; a prefill killed mid hand-off commits nothing.
+#[test]
+fn p11_first_token_commits_with_the_handoff() {
+    let mut e = disagg(1, 1, 1e9, 16);
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 16));
+    let outcomes = run(&mut e);
+    let done = completions(&outcomes);
+    let cs = &committed(&outcomes)["a"];
+    assert_eq!(cs[0].tokens, 1);
+    assert_eq!(cs[0].t_end, done[0].handoff_done_time);
+    assert_eq!(cs[0].t_end, done[0].first_token_time);
+    assert!(cs[0].t_end > done[0].prefill_done_time);
+    assert_eq!(sum(cs), 16);
+
+    let mut e = disagg(1, 1, 5e8, 16);
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 16));
+    let mut outcomes = Vec::new();
+    while e.handoffs_in_flight() == 0 {
+        outcomes.push(e.step().unwrap());
+    }
+    let src = e.handoff_source["a"];
+    e.kill_worker(e.entry_pool(), WorkerId(src as u32)).unwrap();
+    outcomes.push(e.step().unwrap());
+    assert!(committed(&outcomes).is_empty());
+}
+
+// ----------------------------------------------------------------------
+// Patch 10: cancel_request
+
+/// KV blocks held (referenced or reserved) across every live worker.
+fn kv_in_use(e: &Engine) -> usize {
+    e.topology
+        .pools
+        .iter()
+        .flat_map(|p| p.slots.iter().flatten())
+        .map(|w| {
+            let kv = w.scheduler.kv_cache_manager();
+            kv.total_blocks() - kv.num_free_blocks()
+        })
+        .sum()
+}
+
+fn cancelled(outcomes: &[StepOutcome]) -> Vec<String> {
+    outcomes.iter().flat_map(|o| o.cancelled.clone()).collect()
+}
+
+fn held(e: &Engine, id: &str) -> Option<Held> {
+    e.topology
+        .pools
+        .iter()
+        .flat_map(|p| p.slots.iter().flatten())
+        .find_map(|w| w.scheduler.locate(id))
+}
+
+/// Step until `cond` holds (bounded).
+fn step_until(e: &mut Engine, out: &mut Vec<StepOutcome>, cond: impl Fn(&Engine) -> bool) {
+    for _ in 0..10_000 {
+        if cond(e) {
+            return;
+        }
+        out.push(e.step().unwrap());
+    }
+    panic!("condition never held");
+}
+
+/// A pending arrival, a waiting and a refused request go at once; unknown,
+/// repeated and completed ids are errors that change nothing.
+#[test]
+fn p10_cancel_an_arrival_a_waiting_and_a_refused_request() {
+    let mut e = aggregated(1, 1, 1);
+    e.submit(Request::new("a".into(), 0, 0.0, 256, 16));
+    e.submit(Request::new("b".into(), 0, 0.0, 256, 16));
+    e.submit(Request::new("c".into(), 0, 5.0, 256, 16));
+    // Bigger than the whole KV cache: refused at submission.
+    e.submit(Request::new("huge".into(), 0, 0.0, 512 * 16 + 1, 16));
+    assert_eq!(
+        e.cancel_request("c"),
+        Ok(CancelOutcome::Removed(CancelLocation::Arrival))
+    );
+    let mut out = Vec::new();
+    step_until(&mut e, &mut out, |e| {
+        held(e, "b") == Some(Held::Waiting) && held(e, "huge").is_some()
+    });
+    assert_eq!(
+        e.cancel_request("b"),
+        Ok(CancelOutcome::Removed(CancelLocation::Waiting))
+    );
+    assert_eq!(
+        e.cancel_request("huge"),
+        Ok(CancelOutcome::Removed(CancelLocation::Refused))
+    );
+    assert!(e.cancel_request("b").is_err());
+    assert!(e.cancel_request("nope").is_err());
+    out.extend(run(&mut e));
+    let done = completions(&out);
+    assert_eq!(ids_of(&done), vec!["a"]);
+    assert_eq!(cancelled(&out), vec!["c", "b", "huge"]);
+    assert!(e.cancel_request("a").is_err(), "completed");
+    assert_eq!(kv_in_use(&e), 0);
+}
+
+fn ids_of(done: &[RequestTiming]) -> Vec<&str> {
+    done.iter().map(|t| t.request_id.as_str()).collect()
+}
+
+/// A running request leaves at the next pass boundary: the pass in flight
+/// commits nothing for it, it never completes, its KV is freed.
+#[test]
+fn p10_cancel_a_running_request_at_the_next_pass_boundary() {
+    let mut e = aggregated(1, 1, 16);
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 32));
+    e.submit(Request::new("b".into(), 0, 0.0, 512, 32));
+    let mut out = Vec::new();
+    while committed(&out).get("a").map_or(0, |c| sum(c)) < 3 {
+        out.push(e.step().unwrap());
+    }
+    assert_eq!(held(&e, "a"), Some(Held::Running));
+    assert_eq!(
+        e.cancel_request("a"),
+        Ok(CancelOutcome::Deferred(CancelLocation::Running))
+    );
+    assert!(e.cancel_request("a").is_err(), "already being cancelled");
+    let rest = run(&mut e);
+    assert!(!committed(&rest).contains_key("a"), "no further token");
+    assert_eq!(cancelled(&rest), vec!["a"]);
+    let done = completions(&rest);
+    assert_eq!(ids_of(&done), vec!["b"]);
+    assert_eq!(done[0].num_output_tokens, 32);
+    assert_eq!(kv_in_use(&e), 0);
+}
+
+/// A kill before the boundary completes the cancellation: not failed.
+#[test]
+fn p10_a_kill_completes_a_deferred_cancellation() {
+    let mut e = aggregated(1, 1, 16);
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 32));
+    let mut out = Vec::new();
+    step_until(&mut e, &mut out, |e| held(e, "a") == Some(Held::Running));
+    out.push(e.step().unwrap());
+    assert!(e.cancel_request("a").is_ok());
+    e.kill_worker(0, WorkerId(0)).unwrap();
+    let rest = run(&mut e);
+    assert!(rest.iter().all(|o| o.failed.is_empty()));
+    assert_eq!(cancelled(&rest), vec!["a"]);
+    assert!(e.cancel_request("a").is_err());
+}
+
+/// On the link: the transfer is cancelled and both ends let go. With the
+/// prefill pass still running: the source lets the KV go when it ends,
+/// and no hand-off starts.
+#[test]
+fn p10_cancel_mid_handoff_and_with_the_handoff_queued() {
+    let mut e = disagg(1, 1, 5e8, 16);
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 16));
+    let mut out = Vec::new();
+    step_until(&mut e, &mut out, |e| e.handoffs_in_flight() > 0);
+    assert_eq!(
+        e.cancel_request("a"),
+        Ok(CancelOutcome::Removed(CancelLocation::Handoff))
+    );
+    assert_eq!(e.handoffs_in_flight(), 0);
+    assert!(e.handoff_source.is_empty());
+    out.extend(run(&mut e));
+    assert!(completions(&out).is_empty());
+    assert_eq!(cancelled(&out), vec!["a"]);
+    assert!(committed(&out).is_empty());
+    assert_eq!(kv_in_use(&e), 0);
+
+    let mut e = disagg(1, 1, 5e8, 16);
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 16));
+    let mut out = Vec::new();
+    step_until(&mut e, &mut out, |e| e.queued_handoffs.contains_key("a"));
+    assert_eq!(
+        e.cancel_request("a"),
+        Ok(CancelOutcome::Deferred(CancelLocation::QueuedHandoff))
+    );
+    out.extend(run(&mut e));
+    assert!(completions(&out).is_empty());
+    assert_eq!(cancelled(&out), vec!["a"]);
+    assert_eq!(e.handoff_stats().transfers, 0);
+    assert!(e.handoff_source.is_empty() && e.parked.is_empty());
+    assert_eq!(kv_in_use(&e), 0);
+}
+
+/// Parked on a promotion from a slow host tier: it leaves once the
+/// promotion lands, before it runs.
+#[test]
+fn p10_cancel_a_request_parked_on_a_promotion() {
+    const MEM: &str = r#"
+[[stores]]
+name = "host"
+per = "node"
+capacity = 1e12
+[[links]]
+name = "pcie"
+from = "gpu"
+to = "host"
+bandwidth = 1e8
+"#;
+    let mut c = cluster(2, 2);
+    c.hardware.memory = Some(toml::from_str(MEM).unwrap());
+    c.memory = toml::from_str("tiers = [\"host\"]").unwrap();
+    let mut sched = scheduler(16);
+    sched.kv_cache_capacity = 8 * model().kv_storage_bytes(16);
+    let mut e = Engine::new(
+        Topology::aggregated(c, model(), sched)
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    );
+    let req = |id: &str, t: f64, hashes: Vec<u64>| {
+        let mut r = Request::new(id.into(), 0, t, hashes.len() as u32 * 16, 2);
+        r.prompt_block_hashes = hashes;
+        r
+    };
+    e.submit(req("a", 0.0, (1..=4).collect())); // worker 0
+    e.submit(req("x", 0.5, (100..=103).collect())); // worker 1
+    e.submit(req("c", 1.0, (200..=206).collect())); // worker 0: demotes a
+    e.submit(req("b", 2.0, (1..=5).collect())); // worker 1: promotes a's prefix
+    let mut out = Vec::new();
+    step_until(&mut e, &mut out, |e| held(e, "b") == Some(Held::Promoting));
+    assert_eq!(
+        e.cancel_request("b"),
+        Ok(CancelOutcome::Deferred(CancelLocation::Promoting))
+    );
+    out.extend(run(&mut e));
+    assert_eq!(ids_of(&completions(&out)), vec!["a", "c", "x"]);
+    assert_eq!(cancelled(&out), vec!["b"]);
+    assert!(out
+        .iter()
+        .filter_map(|o| o.iteration.as_ref())
+        .all(|i| i.progress.iter().all(|p| p.request_id != "b")));
+    assert_eq!(kv_in_use(&e), 0);
+}
+
+// ----------------------------------------------------------------------
+// Patch 4: driver flows
+
+/// A node NIC of 10 GB/s each way, with sub-caps ip 3 GB/s and rdma
+/// 10 GB/s; IP by default.
+const NIC: &str = r#"
+[nic]
+bandwidth = 10e9
+protocols = { ip = 3e9, rdma = 10e9 }
+default_protocol = "ip"
+"#;
+
+/// An engine of `num_workers` one-GPU workers, `gpus_per_node` a node,
+/// each node with the NIC above, and an object store `s3` (IP) of
+/// `s3_bw` bytes/s.
+fn networked(num_workers: u32, gpus_per_node: u32, s3_bw: f64) -> Engine {
+    let mut c = cluster(num_workers, gpus_per_node);
+    c.hardware.memory = Some(toml::from_str(NIC).unwrap());
+    let e = Engine::new(
+        Topology::aggregated(c, model(), scheduler(16))
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    );
+    e.memory()
+        .lock()
+        .unwrap()
+        .add_external(ExternalEndpoint {
+            name: "s3".into(),
+            throughput: s3_bw,
+            latency: 0.0,
+            protocol: Some("ip".into()),
+        })
+        .unwrap();
+    e
+}
+
+fn rate(e: &Engine, id: &str) -> f64 {
+    e.memory().lock().unwrap().flow_rate(id).unwrap()
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
+}
+
+fn s3() -> Endpoint {
+    Endpoint::External("s3".into())
+}
+
+/// Step until the engine has no event left, collecting flow completions
+/// with their times.
+fn flow_done(e: &mut Engine) -> Vec<(String, f64)> {
+    let mut done = Vec::new();
+    while e.next_event_time().is_some() {
+        let o = e.step().unwrap();
+        done.extend(o.flow_completions.into_iter().map(|id| (id, o.time)));
+    }
+    done
+}
+
+/// Two weight loads into GPUs of one node share its NIC's IP sub-cap: each
+/// gets half. Both complete, reported by the step at their time, though
+/// the engine is otherwise idle.
+#[test]
+fn p4_two_weight_loads_sharing_a_node_nic_halve() {
+    let mut e = networked(2, 2, 1e12);
+    assert_eq!(node(&e, WorkerId(0)), node(&e, WorkerId(1)));
+    e.submit_flow("wl:0", s3(), Endpoint::Gpu(0), 3_000_000_000, None)
+        .unwrap();
+    assert!(close(rate(&e, "wl:0"), 3e9));
+    assert!(close(e.next_event_time().unwrap(), 1.0));
+    e.submit_flow("wl:1", s3(), Endpoint::Gpu(1), 3_000_000_000, None)
+        .unwrap();
+    assert!(close(rate(&e, "wl:0"), 1.5e9));
+    assert!(close(rate(&e, "wl:1"), 1.5e9));
+    assert!(close(e.next_event_time().unwrap(), 2.0));
+    let done = flow_done(&mut e);
+    assert_eq!(done.len(), 2);
+    assert_eq!(done[0].0, "wl:0");
+    assert_eq!(done[1].0, "wl:1");
+    assert!(done.iter().all(|(_, t)| close(*t, 2.0)));
+    assert!(e.is_idle());
+    // On different nodes they would not contend.
+    let mut e = networked(2, 1, 1e12);
+    e.submit_flow("wl:0", s3(), Endpoint::Gpu(0), 1, None)
+        .unwrap();
+    e.submit_flow("wl:1", s3(), Endpoint::Gpu(1), 1, None)
+        .unwrap();
+    assert!(close(rate(&e, "wl:0"), 3e9) && close(rate(&e, "wl:1"), 3e9));
+}
+
+/// Protocols share the NIC total: an IP flow is held to its sub-cap and an
+/// RDMA flow takes the rest; together they use exactly the total.
+#[test]
+fn p4_nic_total_and_protocol_sub_caps_conserve_capacity() {
+    let mut e = networked(1, 1, 1e12);
+    let path = e
+        .memory()
+        .lock()
+        .unwrap()
+        .path_via(&Endpoint::Gpu(0), &Endpoint::Network, Some("rdma"))
+        .unwrap();
+    let nic = e.memory().lock().unwrap().nic(0).unwrap().clone();
+    assert_eq!(path.edges, vec![nic.tx.protocols["rdma"], nic.tx.total]);
+    e.submit_flow("wl:ip", s3(), Endpoint::Gpu(0), 1_000_000_000, None)
+        .unwrap();
+    e.submit_flow_via(
+        "rec:rdma",
+        Endpoint::Network,
+        Endpoint::Gpu(0),
+        1_000_000_000,
+        None,
+        Some("rdma"),
+    )
+    .unwrap();
+    let (ip, rdma) = (rate(&e, "wl:ip"), rate(&e, "rec:rdma"));
+    assert!(close(ip, 3e9), "{ip}");
+    assert!(close(rdma, 7e9), "{rdma}");
+    assert!(close(ip + rdma, 10e9));
+    // Two RDMA flows and the IP flow: max-min within the total.
+    e.submit_flow_via(
+        "rec:2",
+        Endpoint::Network,
+        Endpoint::Gpu(0),
+        1_000_000_000,
+        None,
+        Some("rdma"),
+    )
+    .unwrap();
+    let total = rate(&e, "wl:ip") + rate(&e, "rec:rdma") + rate(&e, "rec:2");
+    assert!(close(total, 10e9), "{total}");
+    assert!(close(rate(&e, "wl:ip"), 3e9));
+    // The opposite direction is a separate edge.
+    e.submit_flow("rec:out", Endpoint::Gpu(0), s3(), 1, None)
+        .unwrap();
+    assert!(close(rate(&e, "rec:out"), 3e9));
+    // Unknown protocols and endpoints, and duplicate ids, are errors.
+    assert!(e
+        .submit_flow_via(
+            "x",
+            Endpoint::Network,
+            Endpoint::Gpu(0),
+            1,
+            None,
+            Some("udp")
+        )
+        .is_err());
+    assert!(e
+        .submit_flow(
+            "x",
+            Endpoint::External("gcs".into()),
+            Endpoint::Gpu(0),
+            1,
+            None
+        )
+        .is_err());
+    assert!(e.submit_flow("x", s3(), Endpoint::Gpu(7), 1, None).is_err());
+    assert!(e
+        .submit_flow("wl:ip", s3(), Endpoint::Gpu(0), 1, None)
+        .is_err());
+}
+
+/// A scheduled capacity change reallocates: bytes before it moved at the
+/// old rate, the rest at the new one.
+#[test]
+fn p4_set_edge_capacity_reallocates() {
+    let mut e = networked(1, 1, 1e12);
+    e.submit_flow("wl:0", s3(), Endpoint::Gpu(0), 9_000_000_000, None)
+        .unwrap();
+    assert!(close(e.next_event_time().unwrap(), 3.0));
+    e.advance_to(1.0);
+    let ip_rx = e.memory().lock().unwrap().nic(0).unwrap().rx.protocols["ip"];
+    e.set_edge_capacity(ip_rx, 6e9).unwrap();
+    // 3 GB moved by t = 1; 6 GB left at 6 GB/s.
+    assert!(close(e.next_event_time().unwrap(), 2.0));
+    assert!(close(rate(&e, "wl:0"), 6e9));
+    let done = flow_done(&mut e);
+    assert_eq!(done.len(), 1);
+    assert!(close(done[0].1, 2.0));
+    assert!(e.set_edge_capacity(usize::MAX, 1.0).is_err());
+}
+
+/// Cancelling a flow gives its share back; it is never reported.
+#[test]
+fn p4_cancel_flow_reallocates() {
+    let mut e = networked(2, 2, 1e12);
+    e.submit_flow("wl:a", s3(), Endpoint::Gpu(0), 3_000_000_000, None)
+        .unwrap();
+    e.submit_flow("wl:b", s3(), Endpoint::Gpu(1), 3_000_000_000, None)
+        .unwrap();
+    e.advance_to(1.0);
+    e.cancel_flow("wl:a").unwrap();
+    assert!(e.cancel_flow("wl:a").is_err());
+    assert!(e.cancel_flow("wl:none").is_err());
+    assert!(close(rate(&e, "wl:b"), 3e9));
+    // 1.5 GB moved by t = 1, 1.5 GB left at 3 GB/s.
+    assert!(close(e.next_event_time().unwrap(), 1.5));
+    let done = flow_done(&mut e);
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].0, "wl:b");
+    assert!(close(done[0].1, 1.5));
+    // A completed flow can be neither cancelled nor resubmitted twice at
+    // once, but its id is free again.
+    assert!(e.cancel_flow("wl:b").is_err());
+    e.submit_flow("wl:b", s3(), Endpoint::Gpu(1), 1, None)
+        .unwrap();
+}
+
+/// The object store's throughput bounds every flow out of it together; a
+/// per-flow cap bounds one.
+#[test]
+fn p4_external_endpoint_throughput_caps_its_flows() {
+    let mut e = networked(2, 1, 2e9);
+    e.submit_flow("wl:0", s3(), Endpoint::Gpu(0), 1, None)
+        .unwrap();
+    assert!(close(rate(&e, "wl:0"), 2e9), "store-bound below the NIC");
+    e.submit_flow("wl:1", s3(), Endpoint::Gpu(1), 1, None)
+        .unwrap();
+    assert!(close(rate(&e, "wl:0"), 1e9) && close(rate(&e, "wl:1"), 1e9));
+    e.submit_flow("wl:2", s3(), Endpoint::Gpu(1), 1, Some(0.2e9))
+        .unwrap();
+    assert!(close(rate(&e, "wl:2"), 0.2e9));
+    assert!(close(rate(&e, "wl:0"), 0.9e9) && close(rate(&e, "wl:1"), 0.9e9));
+    let est = e
+        .memory()
+        .lock()
+        .unwrap()
+        .estimate_flow(&s3(), &Endpoint::Gpu(0), 1_000_000_000, None)
+        .unwrap();
+    assert!(close(est, 1e9 / (2e9 / 4.0)), "{est}");
+}
+
+/// Flows share the engine's clock with requests: a weight load running
+/// while requests are served completes at its own time, and a flow to a
+/// killed worker is the driver's to cancel.
+#[test]
+fn p4_flows_run_alongside_requests_and_killed_workers() {
+    let mut e = networked(2, 1, 1e12);
+    e.submit(Request::new("a".into(), 0, 0.0, 256, 8));
+    e.submit_flow("wl:1", s3(), Endpoint::Gpu(1), 3_000_000_000, None)
+        .unwrap();
+    let mut flows = Vec::new();
+    let mut done = Vec::new();
+    while !e.is_idle() {
+        let o = e.step().unwrap();
+        flows.extend(o.flow_completions.iter().map(|id| (id.clone(), o.time)));
+        done.extend(o.completions);
+    }
+    assert_eq!(done.len(), 1);
+    assert_eq!(flows.len(), 1);
+    assert!(close(flows[0].1, 1.0));
+
+    let mut e = networked(2, 1, 1e12);
+    let w = e.add_worker_at(0, Placement::FreshNode, None).unwrap();
+    e.submit_flow(
+        "wl:w",
+        s3(),
+        Endpoint::Gpu(w.0 as usize),
+        1_000_000_000,
+        None,
+    )
+    .unwrap();
+    e.kill_worker(0, w).unwrap();
+    e.cancel_flow("wl:w").unwrap();
+    assert!(flow_done(&mut e).is_empty());
+    assert!(e
+        .submit_flow("wl:x", s3(), Endpoint::Gpu(w.0 as usize), 1, None)
+        .is_err());
+}
+
+/// Opt-in: with a NIC hand-off protocol, P/D hand-offs between nodes cross
+/// both NICs (sub-cap and total) and the core, sharing them with driver
+/// flows; without one (every test above) their route is unchanged.
+#[test]
+fn p4_handoffs_cross_the_nics_when_the_nic_names_a_protocol() {
+    let nic = format!("{NIC}handoff_protocol = \"rdma\"\n");
+    let mut c = cluster(1, 1);
+    c.hardware.memory = Some(toml::from_str(&nic).unwrap());
+    let topo = DisaggTopology {
+        prefill: c.clone(),
+        decode: c,
+        kv_link_bw: Some(1e12),
+    };
+    let mut e = Engine::new(
+        Topology::from_disagg(&topo, model(), scheduler(16))
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    );
+    {
+        let mut g = e.memory().lock().unwrap();
+        let (tx, rx) = (g.nic(0).unwrap().tx.clone(), g.nic(1).unwrap().rx.clone());
+        let path = g.handoff_path(0, 1).unwrap();
+        assert_eq!(path.edges.len(), 5);
+        assert_eq!(&path.edges[..2], &[tx.protocols["rdma"], tx.total]);
+        assert_eq!(&path.edges[3..], &[rx.protocols["rdma"], rx.total]);
+    }
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 8));
+    let done = completions(&run(&mut e));
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].num_output_tokens, 8);
+}
+
+// ----------------------------------------------------------------------
+// Patch 12: a resume after preemption samples in its recompute pass
+
+/// Decode growth over a small KV cache preempts a request. Its resume
+/// recomputes every known token and samples the next one in that pass (as
+/// vLLM): one recompute pass with output, no token produced twice or
+/// missed, commits adding up to the output.
+#[test]
+fn p12_a_resume_samples_the_next_token_in_its_recompute_pass() {
+    let mut sched = scheduler(16);
+    sched.kv_cache_capacity = 36 * model().kv_storage_bytes(16);
+    let mut e = Engine::new(
+        Topology::aggregated(cluster(1, 1), model(), sched)
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    );
+    e.submit(Request::new("a".into(), 0, 0.0, 256, 128));
+    e.submit(Request::new("b".into(), 0, 0.0, 256, 128));
+    let outcomes = run(&mut e);
+    let done = completions(&outcomes);
+    assert_eq!(done.len(), 2);
+    let preempted: Vec<&RequestTiming> = done.iter().filter(|t| t.num_preemptions > 0).collect();
+    assert!(!preempted.is_empty(), "the cache is too small for both");
+    let by = committed(&outcomes);
+    for t in &done {
+        assert_eq!(t.num_output_tokens, 128);
+        assert_eq!(sum(&by[&t.request_id]), 128, "{}", t.request_id);
+        let produced: u32 = iterations(&outcomes)
+            .iter()
+            .flat_map(|i| i.progress.iter())
+            .filter(|p| p.request_id == t.request_id)
+            .map(|p| p.num_output)
+            .sum();
+        assert_eq!(produced, 128, "no token produced twice");
+    }
+    // The resume: a prefill pass over prompt + output that yields a token.
+    let id = &preempted[0].request_id;
+    let resumes: Vec<&RequestProgress> = iterations(&outcomes)
+        .into_iter()
+        .flat_map(|i| i.progress.iter())
+        .filter(|p| &p.request_id == id && p.was_prefill && p.num_output > 0)
+        .skip(1)
+        .collect();
+    assert!(!resumes.is_empty(), "the recompute pass samples");
+    assert!(resumes
+        .iter()
+        .all(|p| p.num_output == 1 && p.context_tokens + p.num_tokens > 256 + 1));
 }

@@ -612,6 +612,62 @@ pub struct MemoryTemplate {
     pub junctions: Vec<JunctionTemplate>,
     #[serde(default)]
     pub links: Vec<LinkTemplate>,
+    /// SPOTLAB: patch 4. A node-shared NIC for driver flows (see
+    /// [`NicTemplate`]). Unset: none (flows leave a GPU over the links).
+    #[serde(default)]
+    pub nic: Option<NicTemplate>,
+}
+
+/// SPOTLAB: patch 4. One NIC shared by every GPU of a node (arch §8.6): a
+/// total-capacity edge each way, plus a sub-cap edge each way per
+/// protocol. A flow crosses its protocol's sub-cap edge and the total edge
+/// together, so protocols share the total. Instantiated once per node.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NicTemplate {
+    /// Node total, bytes/s per direction.
+    pub bandwidth: f64,
+    /// Fixed cost per flow crossing the NIC, seconds.
+    #[serde(default)]
+    pub latency: f64,
+    /// Per-protocol sub-caps (e.g. `ip`, `rdma`), bytes/s per direction.
+    #[serde(default)]
+    pub protocols: BTreeMap<String, f64>,
+    /// Protocol of a flow that names none and touches no external endpoint
+    /// with one. Unset: such a flow crosses the total edge only.
+    #[serde(default)]
+    pub default_protocol: Option<String>,
+    /// Route P/D hand-offs between nodes through the NICs, on this
+    /// protocol. Unset: hand-offs keep their template-link route.
+    #[serde(default)]
+    pub handoff_protocol: Option<String>,
+}
+
+impl NicTemplate {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(self.bandwidth > 0.0) {
+            return Err("[memory.nic] needs bandwidth > 0".to_string());
+        }
+        if !(self.latency >= 0.0) {
+            return Err("[memory.nic] needs latency >= 0".to_string());
+        }
+        for (name, &cap) in &self.protocols {
+            if !(cap > 0.0) {
+                return Err(format!(
+                    "[memory.nic] protocol `{name}` needs bandwidth > 0"
+                ));
+            }
+        }
+        for p in [&self.default_protocol, &self.handoff_protocol]
+            .into_iter()
+            .flatten()
+        {
+            if !self.protocols.contains_key(p) {
+                return Err(format!("[memory.nic] unknown protocol `{p}`"));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl MemoryTemplate {
@@ -662,6 +718,9 @@ impl MemoryTemplate {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(nic) = &self.nic {
+            nic.validate()?;
+        }
         let mut seen = std::collections::HashSet::new();
         for s in &self.stores {
             if !seen.insert(s.name.as_str()) {
