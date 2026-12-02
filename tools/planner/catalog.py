@@ -27,15 +27,25 @@ class InstanceType:
     hbm_gib_per_gpu: float
     intra_node: str
     on_demand_per_hour: Optional[float]
+    # NIC (exact shape dominance compares these; search-v3 §3.4). None = not in the catalog.
+    nic_total_gbps: Optional[float] = None
+    nic_protocol_caps: Tuple[Tuple[str, float], ...] = ()
+    weight_source_gbps: Optional[float] = None  # catalog per-client weight-source rate
+
+    def nic_key(self) -> tuple:
+        return (self.nic_total_gbps, self.nic_protocol_caps)
 
 
 def load_provider(path: Path) -> Dict[str, InstanceType]:
     d = tomllib.loads(Path(path).read_text())
     out = {}
     for t in d.get("instance_type", []):
+        caps = tuple(sorted((str(k), float(v)) for k, v in (t.get("nic_protocol_cap_gbps") or {}).items()))
         out[t["name"]] = InstanceType(
             t["name"], t["gpu"], int(t["gpus"]), float(t["hbm_gib_per_gpu"]), t.get("intra_node", ""),
             t.get("on_demand_per_hour"),
+            float(t["nic_total_gbps"]) if t.get("nic_total_gbps") is not None else None, caps,
+            float(t["weight_source_gbps"]) if t.get("weight_source_gbps") is not None else None,
         )
     return out
 
@@ -214,23 +224,36 @@ def load_coverage(paths: List[Path]) -> List[CovTuple]:
 
 
 class CoverageIndex:
+    """Coverage tuples keyed by (label, gpu, backend, backend_version, precision, tp, ep,
+    kv_block_size) (search-v3 §3.8: without version and block size a 32-block or other-version
+    entry could shadow the one the experiment runs)."""
+
     def __init__(self, tuples: List[CovTuple]):
         self.by_key: Dict[tuple, CovTuple] = {}
         for t in tuples:
-            k = (t.label, t.gpu, t.backend, t.precision, t.tp, t.ep)
+            k = (t.label, t.gpu, t.backend, t.backend_version, t.precision, t.tp, t.ep, t.kv_block_size)
             # Prefer the first usable entry per key (coverage.json before long_context.json).
             if k not in self.by_key or (t.usable and not self.by_key[k].usable):
                 self.by_key[k] = t
 
     def find(self, label, gpu, backend, precision, tp, ep, backend_version=None, kv_block_size=None):
-        t = self.by_key.get((label, gpu, backend, precision, tp, ep))
-        if t is None:
-            return None
-        if backend_version and backend_version not in ("…", "") and t.backend_version != backend_version:
-            return None
-        if kv_block_size and t.kv_block_size != kv_block_size:
-            return None
-        return t
+        """The tuple for this key. An unspecified ``backend_version`` (None, "", "…") or
+        ``kv_block_size`` (None / 0) matches any; among several matches the first usable one in
+        file order wins."""
+        anyv = not backend_version or backend_version in ("…", "")
+        if not anyv and kv_block_size:
+            return self.by_key.get((label, gpu, backend, str(backend_version), precision, tp, ep, int(kv_block_size)))
+        best = None
+        for k, t in self.by_key.items():
+            if k[0] != label or k[1] != gpu or k[2] != backend or k[4] != precision or k[5] != tp or k[6] != ep:
+                continue
+            if not anyv and k[3] != str(backend_version):
+                continue
+            if kv_block_size and k[7] != int(kv_block_size):
+                continue
+            if best is None or (t.usable and not best.usable):
+                best = t
+        return best
 
     def __len__(self):
         return len(self.by_key)
@@ -248,26 +271,34 @@ def workload_stats(path: str) -> dict:
     meta_p = _meta_path(p)
     meta = json.loads(meta_p.read_text()) if meta_p.exists() else {}
     max_unit = None
+    mean_unit = None
     work: Dict[Tuple[str, int], float] = {}
     if meta.get("schema", "").startswith("workload.request") and p.exists():
         opener = _open_text(p)
         mx = 0
+        n_req = tok = 0
         with opener as f:
             for line in f:
                 if line.strip():
                     r = json.loads(line)
                     i, o = int(r["input_tokens"]), int(r["output_tokens"])
                     mx = max(mx, i + o)
+                    n_req += 1
+                    tok += i + o
                     # prefill work: input tokens at context ~input; decode work: output tokens at
                     # mean context input + output/2. Binned to WORK_BIN tokens (bin centre).
                     for ph, c, w in (("prefill", i, i), ("decode", i + o // 2, o)):
                         k = (ph, (c // WORK_BIN) * WORK_BIN + WORK_BIN // 2)
                         work[k] = work.get(k, 0.0) + w
         max_unit = mx
+        mean_unit = tok / n_req if n_req else None
     if max_unit is None:
         max_unit = int(meta.get("max_context", 0)) or None
     # work is empty for session-form workloads (no per-request lengths): measured_frac is then null.
-    return {"meta": meta, "max_unit_tokens": max_unit, "duration_s": meta.get("duration_s"), "work": work}
+    # mean_unit_tokens: mean input + output per request = the mean reserved footprint of vLLM
+    # full-sequence admission (scheduler_profile kv_derived, search-v3 §3.1).
+    return {"meta": meta, "max_unit_tokens": max_unit, "duration_s": meta.get("duration_s"), "work": work,
+            "mean_unit_tokens": mean_unit}
 
 
 def _meta_path(p: Path) -> Path:

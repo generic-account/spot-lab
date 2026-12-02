@@ -148,8 +148,14 @@ def est_rss(m: Dict[str, dict], cand: str, default: float) -> float:
 
 def ff_infeasible(index: Dict[str, dict]) -> set:
     """(candidate_key, failure-free cell) pairs whose failure-free run was infeasible."""
-    return {((e.get("meta") or {}).get("candidate_key"), (e.get("meta") or {}).get("cell")) for e in index.values()
-            if (e.get("meta") or {}).get("mode") == "failure_free" and str(e.get("status", "")).startswith("infeasible")}
+    out = set()
+    for e in index.values():
+        m = e.get("meta") or {}
+        if m.get("mode") == "failure_free" and str(e.get("status", "")).startswith("infeasible"):
+            # A re-billed failure-free run stands for its siblings too (search-v3 §3.10).
+            for c in [m.get("candidate_key")] + [s.get("candidate_key") for s in m.get("ff_siblings") or []]:
+                out.add((c, m.get("cell")))
+    return out
 
 
 def budget_report(lines: List[dict], index: Dict[str, dict], runs_dir: Path, cpu_hours: Optional[float],
@@ -222,7 +228,10 @@ class Runner:
         self.o = opts
         self.o.runs_dir = Path(opts.runs_dir)
         self.o.runs_dir.mkdir(parents=True, exist_ok=True)
-        self.plan_summary = json.loads((Path(opts.plan_dir) / "plan.json").read_text())
+        pj = Path(opts.plan_dir) / "plan.json"
+        if not pj.exists() and (Path(opts.plan_dir) / "shapes.json").exists():
+            pj = Path(opts.plan_dir) / "shapes.json"  # `size` before the main plan (search-v3 §3.11)
+        self.plan_summary = json.loads(pj.read_text())
 
     # -- budget / reduction
     def _budget(self) -> dict:
@@ -249,7 +258,8 @@ class Runner:
 
         po = self.plan_summary.get("options") or {}
         for i in range(1, len(rules) + 1):
-            opts = P.Options(**{k: (Path(v) if k in ("root", "data_root", "out", "timing_dir", "systems") and v else v)
+            opts = P.Options(**{k: (Path(v) if k in ("root", "data_root", "out", "timing_dir", "systems", "sizing",
+                                                     "spotlab_bin") and v else v)
                                 for k, v in po.items() if k != "coverage"},
                              coverage=[Path(p) for p in po["coverage"]] if po.get("coverage") is not None else None)
             P.plan(Path(self.plan_summary["spec"]), opts, reduction=rules[:i])
@@ -341,7 +351,8 @@ class Runner:
             return False
         for e in index.values():
             em = e.get("meta") or {}
-            if (em.get("mode") == "failure_free" and em.get("candidate_key") == meta["candidate_key"]
+            ff_cands = [em.get("candidate_key")] + [s.get("candidate_key") for s in em.get("ff_siblings") or []]
+            if (em.get("mode") == "failure_free" and meta["candidate_key"] in ff_cands
                     and em.get("cell") == meta.get("ff_cell") and str(e.get("status", "")).startswith("infeasible")):
                 entry = {"planner_key": line["planner_key"], "meta": meta, "run_id": None, "dir": None,
                          "status": e["status"], "reason": "failure-free run infeasible"}
