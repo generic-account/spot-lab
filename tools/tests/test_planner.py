@@ -656,3 +656,18 @@ def test_examples_use_lifecycle_defaults(tmp_path):
     cell = P.expand_cells(dict(lh, environment={}), _opts(tmp_path))[0]
     cfg = P.run_config(lh, cand, cell, "failure_free", 0, [], _opts(tmp_path), 600.0)
     assert cfg["network"]["weight_source"] == {"per_client_gbps": 48.0, "aggregate_gbps": "inf"}
+
+
+# ----------------------------------------------------------------- splice copies = "auto"
+def test_splice_copies_auto(tmp_path):
+    assert P.splice_copies(120.0, 600.0, 3600.0) == 35
+    assert P.splice_copies(3537.0, 3537.0, 0.0) == 1
+    lh = P.load_spec(ROOT / "experiments/examples/lh_tiny.toml")
+    assert lh["workload"]["composition"]["copies"] == "auto"
+    cx = P.build_context(lh, _opts(tmp_path))
+    cand = next(c for c in P.enumerate_candidates(lh, cx) if c.feasible)
+    cell = P.expand_cells(dict(lh, environment={}), _opts(tmp_path))[0]
+    for t_end in (600.0, 4000.0):
+        cfg = P.run_config(lh, cand, cell, "failure_free", 0, [], _opts(tmp_path), t_end)
+        # 120 s slice; covers t_end + the AWS refund horizon (3600 s)
+        assert cfg["workload"]["composition"]["copies"] == P.splice_copies(120.0, t_end, 3600.0)

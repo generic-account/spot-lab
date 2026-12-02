@@ -773,10 +773,23 @@ def engine_section(spec: dict, cand: Candidate, opts: Options) -> dict:
     return eng
 
 
-def workload_section(spec: dict, opts: Options) -> dict:
+def splice_copies(duration_s: float, t_end_s: float, tail_s: float) -> int:
+    """`copies = "auto"`: enough spliced copies of a D-second trace to keep arrivals going over
+    [0, t_end + tail) (tail = the provider refund horizon: arch §6.2 runs on past t_end with
+    uncounted arrivals). Copy c is keyed by (rep seed, c), so runs with different t_end share the
+    common prefix of the arrival stream."""
+    return max(1, math.ceil((float(t_end_s) + float(tail_s)) / float(duration_s) - 1e-9))
+
+
+def workload_section(spec: dict, opts: Options, t_end_s: Optional[float] = None, tail_s: float = 0.0) -> dict:
     w = copy.deepcopy(spec["workload"])
     w["file"] = str(resolve(opts, w["file"]))
     comp = w.get("composition") or {"op": "replay"}
+    if comp.get("op") == "splice" and comp.get("copies") == "auto":
+        dur = C.workload_stats(w["file"]).get("duration_s")
+        if not dur or t_end_s is None:
+            raise PlanError("[workload] copies = 'auto' needs the workload meta duration_s and a run t_end")
+        comp["copies"] = splice_copies(float(dur), t_end_s, tail_s)
     if comp.get("op") == "sessions":
         if comp.get("rate") == "calibrate":
             if opts.calibrated_rate is None:
@@ -793,6 +806,7 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
     w = spec["windows"]
     ff = mode == "failure_free"
     to = dict(spec.get("timeouts") or {})
+    cfg_provider = (cell.base_provider or cell.provider) if ff else cell.provider
     cfg = {
         "schema": "run.v2",
         "experiment": spec["name"],
@@ -800,11 +814,11 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
         "rep": int(rep),
         "split": split_of(rep, int(spec["runs"].get("n_selection", 1))),
         "seed_base": int(spec["runs"].get("seed_base", 0)),
-        "provider": (cell.base_provider or cell.provider) if ff else cell.provider,
+        "provider": cfg_provider,
         "zone": opts.zone,
         "pool_universe": pool_universe,
         "engine": engine_section(spec, cand, opts),
-        "workload": workload_section(spec, opts),
+        "workload": workload_section(spec, opts, t_end, refund_horizon_s(Path(cfg_provider))),
         "windows": {"t_warm_s": float(w.get("t_warm_s", 0.0)), "t_end_s": float(t_end),
                     "t_sess_max_s": float(w.get("t_sess_max_s", 3600.0))},
         "slo": [_floats(s) for s in spec.get("slo", [])],
@@ -1002,6 +1016,15 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                             if age_file is not None:
                                 m["refstats"] = str(age_file)
                             add(cfg, m)
+    # Spliced workloads must cover every run's horizon (else the fleet idles after the last copy).
+    dur = ctx.workload.get("duration_s")
+    short = [r for r in runs.values() if (r.config["workload"].get("composition") or {}).get("op") == "splice"
+             and isinstance(r.config["workload"]["composition"].get("copies"), int) and dur
+             and r.config["workload"]["composition"]["copies"] * float(dur) < r.config["windows"]["t_end_s"]]
+    if short:
+        warnings.append(f"{len(short)} runs have t_end beyond the spliced workload (copies x duration_s = "
+                        f"{min(r.config['workload']['composition']['copies'] for r in short) * float(dur):g} s < t_end): "
+                        "no arrivals late in the window; use copies = 'auto'")
     # ---- write
     rdir = out / "runs"
     rdir.mkdir(exist_ok=True)
