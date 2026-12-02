@@ -72,6 +72,7 @@ fn topology() -> Topology {
         enable_cascade_attention: false,
         balance_set: None,
         admission: Default::default(),
+        handoff_bytes: Default::default(),
     };
     Topology::aggregated(cluster, common::deepseek_v4_flash(), sched).expect("topo")
 }

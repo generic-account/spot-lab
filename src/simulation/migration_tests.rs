@@ -286,7 +286,8 @@ fn begin_refuses_bad_preconditions_and_no_capacity() {
 fn a_request_finishing_before_its_freeze_aborts_finished() {
     let mut e = pd(1e9);
     e.submit(Request::new("a".into(), 0, 0.0, 1000, 21));
-    decode_until(&mut e, "a", 20);
+    // Its last token's pass is in flight: it is finished at the next boundary.
+    decode_until(&mut e, "a", 21);
     let src = e.request_worker("a").unwrap();
     let dst = other(&e, src);
     e.begin_migration("a", dst, 1).unwrap();
@@ -337,6 +338,7 @@ fn a_request_preempted_before_its_freeze_aborts_preempted() {
 fn top_up_failure_aborts_no_capacity_and_the_request_stays() {
     let mut e = pd(2e8);
     e.submit(Request::new("a".into(), 0, 0.0, 1000, 400));
+    e.submit(Request::new("x".into(), 0, 0.0, 1000, 400));
     e.submit(Request::new("b".into(), 0, 0.0, 1000, 400));
     decode_until(&mut e, "b", 2);
     decode_until(&mut e, "a", 2);
@@ -350,7 +352,11 @@ fn top_up_failure_aborts_no_capacity_and_the_request_stays() {
     let dst = other(&e, src);
     e.begin_migration("a", dst, 1).unwrap();
     e.begin_migration("b", dst, 2).unwrap();
-    // Fill dst once both are reserved.
+    // Fill dst once `a` froze (topped up) and `b` waits behind it.
+    let mut outs = Vec::new();
+    while e.migrations_frozen() == 0 {
+        outs.push(e.step().unwrap());
+    }
     let (p, s) = slot(&e, dst);
     let free = free_blocks(&e, dst) as u32;
     let mut filler = Request::new("filler".into(), 0, 0.0, free * 16, 1);
@@ -360,7 +366,7 @@ fn top_up_failure_aborts_no_capacity_and_the_request_stays() {
         .kv_cache_manager_mut()
         .allocate_blocks(&mut filler, free * 16)
         .unwrap();
-    let outs = run(&mut e);
+    outs.extend(run(&mut e));
     let ev = migs(&outs);
     let b: Vec<_> = ev.iter().filter(|m| m.req_id == "b").collect();
     assert!(matches!(
@@ -387,6 +393,7 @@ fn per_source_queue_limits_heads_in_flight() {
             ..MigrationConfig::default()
         });
         e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+        e.submit(Request::new("x".into(), 0, 0.0, 1000, 300));
         e.submit(Request::new("b".into(), 0, 0.0, 1000, 300));
         decode_until(&mut e, "b", 2);
         decode_until(&mut e, "a", 2);
@@ -624,8 +631,8 @@ fn cancel_while_frozen_removes_now_and_frees_both_sides() {
         Ok(CancelOutcome::Removed(CancelLocation::Migrating))
     );
     assert_eq!(e.migrations_in_flight(), 0);
-    let outs = run(&mut e);
-    assert!(outs.iter().any(|o| o.cancelled == ["a"]));
+    assert_eq!(e.cancelled, ["a"], "listed by the next step");
+    run(&mut e);
     let total = e.topology.pools[slot(&e, src).0]
         .worker(slot(&e, src).1)
         .scheduler
@@ -717,13 +724,13 @@ fn two_phase_moves_the_delta_after_phase_one() {
         ..MigrationConfig::default()
     });
     e.submit(Request::new("a".into(), 0, 0.0, 1000, 600));
-    decode_until(&mut e, "a", 10);
+    let mut outs = decode_until(&mut e, "a", 10);
     let src = e.request_worker("a").unwrap();
     let dst = other(&e, src);
     let n0 = held(&e, "a").unwrap().context_tokens;
     let b0 = e.migration_bytes("a").unwrap();
     e.begin_migration("a", dst, 1).unwrap();
-    let outs = run(&mut e);
+    outs.extend(run(&mut e));
     let ev = migs(&outs);
     let MigrationEventKind::Frozen { bytes, delta_bytes, .. } = ev[0].kind else {
         panic!("{ev:?}")
@@ -804,10 +811,17 @@ fn evicting_a_waiting_request_fails_it_now() {
     );
     e.submit(Request::new("a".into(), 0, 0.0, 500, 50));
     e.submit(Request::new("b".into(), 0, 0.0, 500, 50));
-    while held(&e, "b").is_none() {
+    let w = e.pool_members(0)[0].0;
+    let queued = |e: &Engine| {
+        e.worker_requests(w)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "b")
+            .is_some_and(|r| !r.running)
+    };
+    while !queued(&e) {
         e.step().unwrap();
     }
-    assert!(held(&e, "b").is_some_and(|h| !h.running));
     let t = e.current_time();
     assert_eq!(
         e.evict_request("b"),

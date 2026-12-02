@@ -375,7 +375,7 @@ impl RecoveryPolicy for MigrateAll {
             }
             let cands = candidates(ctx, src);
             let probe = pick_destination(ctx, src, role, 0, 0, &queued);
-            let est = |b: u64| self.estimate(ctx, src, probe, b);
+            let est = |b: u64| self.estimate(&*ctx, src, probe, b);
             let (kept, pruned) =
                 prune_to_deadline(cands, now, deadline, self.p.safety_s, itl, &est);
             let mut leftover = pruned;

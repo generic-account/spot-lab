@@ -2298,6 +2298,25 @@ mod landing_tests {
         assert_eq!(m.boundary_states_resident(), (5, 15));
     }
 
+    /// SPOTLAB: patch 8. A migrated request lands as delivery does it
+    /// (`allocate_blocks(req, 1)` at its context, publishing its hashes):
+    /// no boundary checkpoint moves with it, so a later hit on that content
+    /// on the destination is cut back to the deepest checkpointed boundary
+    /// (none here) and recomputes.
+    #[test]
+    fn migrated_content_without_checkpoints_is_cut_back() {
+        let mut m = state_manager(100, 2, None);
+        m.begin_step();
+        let mut a = hashed_request("a", &[1, 2, 3, 4], 64);
+        a.num_computed_tokens = 64;
+        m.allocate_blocks(&mut a, 1).unwrap();
+        m.begin_step();
+        let b = hashed_request("b", &[1, 2, 3, 4, 5], 80);
+        let lk = m.peek_prefix_cache(&b);
+        assert_eq!(m.boundary_states_resident(), (0, 0));
+        assert_eq!(lk.total_cached_tokens, 0, "no checkpoint at any boundary");
+    }
+
     #[test]
     fn a_hit_is_cut_back_to_the_deepest_boundary_with_its_state() {
         // Retention 0: only the replay boundary, (80 - 1) / 16 * 16 = 64.

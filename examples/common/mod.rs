@@ -66,6 +66,7 @@ pub fn closed_loop_config(
             enable_cascade_attention: false,
             balance_set: None,
             admission: Default::default(),
+            handoff_bytes: Default::default(),
         },
         replicas: 1,
         router: Default::default(),
