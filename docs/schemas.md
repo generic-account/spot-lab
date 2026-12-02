@@ -647,7 +647,7 @@ pub struct Timeline {
     pub running_at: Option<Time>,                 // billing start; warm-start fleet: -(refund_horizon_s + 1)
     pub noticed: Option<(Time, Time)>,            // (notice time, deadline)
     pub end: Option<(Time, Initiator)>,           // may lie after the costed window (refund resolution)
-    pub refund_age_at_kill: Option<f64>,          // event-conditioned runs: overrides end − running_at for refund eligibility only
+    pub refund_age_at_kill: Option<f64>,          // event-conditioned runs: overrides end − running_at for refund eligibility; only charges in [end − age, end) are refunded
 }
 pub struct PhysicalInstance { pub id: InstanceId, pub slot: InstanceSlot, pub market: Market,
                               pub instance_type: String, pub weights_resident: bool, pub timeline: Timeline }
