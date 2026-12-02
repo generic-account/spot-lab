@@ -802,9 +802,16 @@ pending (unbilled) → running (billed from here) → boot + image pull (const) 
   - RDMA transfers are capped at the per-GPU share.
 - A sensitivity run at 0.7× transport efficiency.
 
-**Weight source:**
+**Weight source** (coordinator decision, 2026-12-01):
 
-- An external endpoint vertex with a per-client effective throughput (swept), plus a deserialization rate.
+- An external endpoint vertex with a **per-client** throughput cap.
+  - Default "catalog": about 6 GB/s per p5-class instance, measured for S3.
+  - Combined with single-flow × streams and the NIC IP sub-cap.
+- An **optional aggregate** shared-store cap.
+  - Default unbounded, which models S3.
+  - Finite values model FSx, EFS, NFS or a self-hosted registry, and are a sweep axis.
+- With S3, concurrent replacements on different instances do not contend. The "concurrent weight-load contention" claim (§0) applies to shared stores and to shared NICs.
+- **Loader:** `streaming` (default) overlaps download and deserialization; `download_then_deser` is sequential.
 - [T2] peer loading from surviving replicas.
 
 **Traffic classes:**
