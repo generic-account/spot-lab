@@ -89,6 +89,7 @@ fn scheduler(kv_blocks: u64) -> SchedulerConfig {
         // (IL's rule before `AdmissionRule` existed); pin it so they keep
         // testing the runtime-lifecycle hooks, not the admission default.
         admission: AdmissionRule::FirstChunk,
+        enable_prefix_caching: true,
     }
 }
 
