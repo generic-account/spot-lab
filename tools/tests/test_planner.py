@@ -650,3 +650,58 @@ def test_examples_use_lifecycle_defaults(tmp_path):
     cell = P.expand_cells(dict(lh, environment={}), _opts(tmp_path))[0]
     cfg = P.run_config(lh, cand, cell, "failure_free", 0, [], _opts(tmp_path), 600.0)
     assert cfg["network"]["weight_source"] == {"per_client_gbps": 48.0, "aggregate_gbps": "inf"}
+
+
+# ----------------------------------------------------------------- DP-attention (patch 2b)
+def dpa_rc(tp, ep, replicas, it="p5.48xlarge"):
+    return RoleChoice("aggregated", it, tp, ep, 1, replicas, 1.0, 0, True)
+
+
+def test_dp_attention_candidates():
+    moe = ctx("gpt-oss-120b", max_unit=1000)
+    il = moe.model
+    assert il.attn_weight_bytes > 0
+    # Heads need not divide tp under DP-attention (attention is unsharded); EP | TP still holds.
+    tp3 = check_role(dpa_rc(3, 3, 6), moe)
+    assert not any(x.startswith("tp_not_divide_heads") for x in tp3.reasons)
+    assert "tp_not_divide_heads:3∤64" in reasons(check_role(rc(tp=3, ep=3, replicas=6), moe))
+    assert "ep_not_divide_tp:3∤4" in reasons(check_role(dpa_rc(4, 3, 2), moe))
+    assert "tp_exceeds_gpus:16>8" in reasons(check_role(dpa_rc(16, 4, 1), moe))
+    assert "dp_attention_needs_tp:1" in reasons(check_role(dpa_rc(1, 1, 8), moe))
+    ok = check_role(dpa_rc(8, 8, 1), moe)
+    assert ok.derived["fit_source"] == "il_toml_dp_attention"
+    assert not any("hbm_fit" in x for x in ok.reasons), ok.reasons
+    # tp ranks of whole-head KV; the weights add the attention copies on the other tp-1 ranks.
+    hbm = PROVIDER["p5.48xlarge"].hbm_gib_per_gpu * C.GIB
+    free = hbm * (1 - moe.workspace_frac) - (il.weight_bytes + 7 * il.attn_weight_bytes) / 8
+    assert ok.derived["kv_tokens_per_replica"] == 8 * int(free / il.kv_bytes(1))
+    # The table names dp_attention only when set: TP-attention candidate ids are unchanged.
+    assert "dp_attention" not in rc(tp=8, ep=8, replicas=1).table()
+    assert dpa_rc(8, 8, 1).table()["dp_attention"] is True
+    # The search axis.
+    s = {"instance_types": ["p5.48xlarge"], "tp": [8], "ep": [8], "replicas": [1]}
+    assert [c.dp_attention for c in P._role_choices("aggregated", dict(s, dp_attention=[False, True]), "moe")] \
+        == [False, True]
+    assert [c.dp_attention for c in P._role_choices("aggregated", s, "moe")] == [False]
+
+
+def test_dp_attention_spec_from_coverage_proxy():
+    class Cov:
+        source, spec_sha, usable, worker_types, mixed_supported = "pin", "abc", True, None, True
+        fits, kv_tokens_per_replica = True, 10 ** 7
+
+        def silicon_over(self, _):
+            return 0.9, "x"
+
+        def measured_frac(self, *_):
+            return 1.0
+
+    class Index:
+        def find(self, *a, **k):
+            return Cov()
+
+    moe = ctx("gpt-oss-120b", max_unit=1000, coverage=Index())
+    r = check_role(dpa_rc(8, 8, 1), moe)
+    assert r.derived["spec_sha"] == "abc.adp8" and r.derived["coverage_proxy"] == "tp_attention"
+    assert r.derived["fit_source"] == "il_toml_dp_attention"
+    assert check_role(rc(tp=8, ep=8, replicas=1), moe).derived["spec_sha"] == "abc"

@@ -198,10 +198,11 @@ def _role_choices(role: str, s: dict, family: str) -> List[RoleChoice]:
             eps = [d for d in range(1, tp + 1) if tp % d == 0]
         else:
             eps = _as_list(ep_spec)
-        for ep, pp, rep, sf, sb in itertools.product(eps, _as_list(s.get("pp", [1])), _as_list(s["replicas"]),
-                                                     _as_list(s.get("spot_fraction", [0.0])),
-                                                     _as_list(s.get("standby", [0]))):
-            out.append(RoleChoice(role, it, int(tp), int(ep), int(pp), int(rep), float(sf), int(sb)))
+        for ep, pp, rep, sf, sb, dpa in itertools.product(eps, _as_list(s.get("pp", [1])), _as_list(s["replicas"]),
+                                                          _as_list(s.get("spot_fraction", [0.0])),
+                                                          _as_list(s.get("standby", [0])),
+                                                          _as_list(s.get("dp_attention", [False]))):
+            out.append(RoleChoice(role, it, int(tp), int(ep), int(pp), int(rep), float(sf), int(sb), bool(dpa)))
     return out
 
 
@@ -317,7 +318,8 @@ def apply_reduction(cands: List[Candidate], spec: dict, rules: List[dict]) -> Tu
         elif "keep_first" in rule:
             lst, n = rule["keep_first"], int(rule["n"])
             field_of = {"instance_types": "instance_type", "tp": "tp", "replicas": "replicas",
-                        "spot_fraction": "spot_fraction", "standby": "standby", "ep": "ep"}
+                        "spot_fraction": "spot_fraction", "standby": "standby", "ep": "ep",
+                        "dp_attention": "dp_attention"}
             if lst == "policy":
                 roles = [r for r in ("aggregated", "prefill", "decode") if r in spec["search"]]
                 allowed = _policies(spec["search"], roles)[:n]
