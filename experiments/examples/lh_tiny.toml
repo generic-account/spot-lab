@@ -5,15 +5,20 @@
 #
 #   python -m tools.planner plan experiments/examples/lh_tiny.toml --out plans/lh_tiny
 #   python -m tools.planner run  plans/lh_tiny --runs runs/lh_tiny
-#   python -m analysis report runs/lh_tiny --slo interactive --q-min 0.0 --plan plans/lh_tiny --analytic-rk
+#   python -m analysis report runs/lh_tiny --slo interactive --q-min 0.0 --plan plans/lh_tiny
 #
+# With bin/spotlab-refstats present (or --refstats-bin), the planner runs reference statistics per
+# candidate fleet and hazard cell: event arms get process.age_file and the report takes r_k from
+# them. Without it, add --analytic-rk to the report (a labeled approximation).
 # The horizon is far below the arch §6.3 thresholds (the long-horizon table flags it unusable):
-# this exercises the plumbing only. --analytic-rk is a labeled stand-in for Rust reference_stats.
+# this exercises the plumbing only. To sweep the replacement trigger, add
+# `replace_at = ["kill", "notice"]` to [search] (drain / replay candidates).
 # `shape` lists explicit spotlab_core::env shape overrides (the repo defines no path "B").
 schema = "experiment.v2"
 name = "lh-tiny"
 model = "llama-3.1-8b"
 provider = "providers/aws.toml"
+defaults = "experiments/defaults.toml"   # lifecycle defaults (data/lifecycle/lifecycle_constants.json)
 
 [timing]
 backend = "vllm"
@@ -63,15 +68,18 @@ spot_fraction = [1.0]
 standby = [0]
 policy = ["drain"]
 
-[lifecycle]
-boot_s = [120]
-init_s = [90]
-promotion_latency_s = [30]
+[lifecycle]                          # tokens resolve against experiments/defaults.toml:
+                                     # "default" | "low" | "high" | "warm" | "cold" | "sweep"
+pending_s = ["default"]
+boot_s = ["default"]                 # by [timing].backend
+init_s = ["warm"]                    # by model id; "sweep" = [low, default, high]
+promotion_latency_s = ["default"]
 standby_weights_resident = [true]
 
-[network]
-weight_source_gbps = [10]
-deser_gbps = [40]
+[network]                            # S3-like store: per-client limit, no aggregate limit
+weight_source_per_client_gbps = ["per_instance"]   # lifecycle per-instance table (p5: 48 Gbps)
+weight_source_aggregate_gbps = ["inf"]
+deser_gbps = ["default"]
 
 [environment]
 process = { name = "regime_compound_k2", fit = "data/env/fit_pooled.json" }

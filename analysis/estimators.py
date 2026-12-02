@@ -15,7 +15,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import subprocess
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence
 
 import numpy as np
@@ -111,27 +114,77 @@ def long_horizon_table(
 
 # ---------------------------------------------------------------------------- §6.4
 REFERENCE_STATS_CLI = """\
-Needed Rust CLI (not yet available):
+Rust CLI (spotlab/src/bin, built into <checkout>/bin/ by tools/cargo_shared.sh):
 
-    spotlab-refstats <run.toml> --horizon-s <H> --replace-delay-s <D> --out <ref.json>
+    spotlab-refstats <run.toml> --horizon-s <H> --replace-delay-s <D> --out <stats.json>
 
 It builds the run's environment process, victim model and the candidate's slot fleet exactly as
 spotlab-run does (same rep_seed, pool_universe, standby slots), calls
 spotlab_core::env::reference_stats(process, victim, fleet, replace_delay_s, horizon_s, rep_seed)
-and writes {"schema": "refstats.v1", "r_k": {"<k>": rate_per_s}, "realized_h": {"<pool>": h},
-"age_at_kill_s": [...], "horizon_s": H}.
+and writes {"schema": "refstats.v1", "run_config_hash": "…", "horizon_s": H, "replace_delay_s": D,
+"fleet": [{"pool", "key_ns", "slot"}], "r_k_per_s": {"<k>": rate}, "age_at_kill_s": [...],
+"realized_h_per_instance_day": {"<pool>": h}}.
 """
+REFSTATS_SCHEMA = "refstats.v1"
+REFSTATS_BIN_NAME = "spotlab-refstats"
 
 
-def run_reference_stats(*_a, **_k):
-    """Environment-only reference statistics (r_k, stationary victim ages) for §6.4."""
-    raise NotImplementedError(REFERENCE_STATS_CLI)
+class RefStatsError(RuntimeError):
+    pass
+
+
+def default_refstats_bin() -> Path:
+    """$SPOTLAB_REFSTATS, else <this checkout>/bin/spotlab-refstats if present, else the main
+    checkout's bin/ (worktrees live under <main>/.claude/worktrees/<name>)."""
+    env = os.environ.get("SPOTLAB_REFSTATS")
+    if env:
+        return Path(env)
+    root = Path(__file__).resolve().parents[1]
+    own = root / "bin" / REFSTATS_BIN_NAME
+    if own.exists() or root.parent.name != "worktrees":
+        return own
+    return root.parents[2] / "bin" / REFSTATS_BIN_NAME
+
+
+def run_reference_stats(run_toml, horizon_s: float, replace_delay_s: float, out, *, bin=None,
+                        timeout_s: Optional[float] = None) -> dict:
+    """Environment-only reference statistics (r_k, stationary victim ages) for §6.4: runs
+    ``spotlab-refstats`` on ``run_toml`` and returns the parsed, validated ``out`` JSON."""
+    exe = Path(bin) if bin is not None else default_refstats_bin()
+    if not exe.exists():
+        raise RefStatsError(f"{exe}: not found.\n{REFERENCE_STATS_CLI}")
+    cmd = [str(exe), str(run_toml), "--horizon-s", repr(float(horizon_s)), "--replace-delay-s",
+           repr(float(replace_delay_s)), "--out", str(out)]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+    except subprocess.TimeoutExpired as e:
+        raise RefStatsError(f"{' '.join(cmd)}: timed out") from e
+    if p.returncode != 0:
+        raise RefStatsError(f"{' '.join(cmd)}: exit {p.returncode}: {p.stderr.strip()[-2000:]}")
+    d = load_reference_stats(out)
+    for k, want in (("horizon_s", horizon_s), ("replace_delay_s", replace_delay_s)):
+        if k in d and not math.isclose(float(d[k]), float(want), rel_tol=1e-9, abs_tol=1e-9):
+            raise RefStatsError(f"{out}: {k} = {d[k]} != requested {want}")
+    return d
 
 
 def load_reference_stats(path) -> dict:
+    """Reads a refstats.v1 JSON; ``r_k`` = {k (int): rate per s} (also accepts the legacy
+    pre-v1 ``r_k`` key)."""
     with open(path) as f:
         d = json.load(f)
-    d["r_k"] = {int(k): float(v) for k, v in d["r_k"].items()}
+    if "r_k_per_s" in d:
+        if d.get("schema") != REFSTATS_SCHEMA:
+            raise RefStatsError(f"{path}: schema {d.get('schema')!r} != {REFSTATS_SCHEMA!r}")
+        src = d["r_k_per_s"]
+    elif "r_k" in d:
+        src = d["r_k"]
+    else:
+        raise RefStatsError(f"{path}: no r_k_per_s")
+    d["r_k"] = {int(k): float(v) for k, v in src.items()}
+    ages = d.get("age_at_kill_s", [])
+    if not isinstance(ages, list) or any(not (isinstance(a, (int, float)) and math.isfinite(a) and a >= 0) for a in ages):
+        raise RefStatsError(f"{path}: age_at_kill_s must be a list of finite ages >= 0")
     return d
 
 

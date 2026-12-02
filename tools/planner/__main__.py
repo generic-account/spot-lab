@@ -39,7 +39,21 @@ def _plan_opts(a) -> P.Options:
         max_horizon_s=a.max_horizon_days * 86400.0, first_order_window_s=a.first_order_window_s,
         timing_dir=Path(a.timing_dir) if a.timing_dir else None, systems=Path(a.systems) if a.systems else None,
         shape_paths=json.loads(Path(a.shape_paths).read_text()) if a.shape_paths else None,
+        il_hardware=a.il_hardware, refstats_bin=_refstats_bin(a),
+        refstats_horizon_s=a.refstats_horizon_days * 86400.0,
     )
+
+
+def _refstats_bin(a):
+    """--refstats-bin, else the default binary if it exists (off with --no-refstats)."""
+    if a.no_refstats:
+        return None
+    if a.refstats_bin:
+        return Path(a.refstats_bin).resolve()
+    from analysis.estimators import default_refstats_bin
+
+    b = default_refstats_bin()
+    return b.resolve() if b.exists() else None
 
 
 def main(argv=None) -> int:
@@ -58,6 +72,11 @@ def main(argv=None) -> int:
         p.add_argument("--timing-dir", help="compiled AISim specs <sha>.bin → [engine].spec (needs --systems)")
         p.add_argument("--systems")
         p.add_argument("--shape-paths", help='JSON {"<path>": {"<value>": {pi_t, kappa, tau_t_s, sev_mean, sev_c, sev_t}}}')
+        p.add_argument("--il-hardware", choices=("auto", "registry"), default="auto",
+                       help='[engine].hardware: "auto" (derived by spotlab-run) or the registry IL hardware name')
+        p.add_argument("--refstats-bin", help="spotlab-refstats (default: $SPOTLAB_REFSTATS or <checkout>/bin/, if present)")
+        p.add_argument("--no-refstats", action="store_true", help="no reference statistics / victim age files")
+        p.add_argument("--refstats-horizon-days", type=float, default=365.0)
 
     p = sub.add_parser("plan", help="experiment.v2 → candidates.parquet + run.v2 TOMLs")
     plan_args(p)

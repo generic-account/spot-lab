@@ -80,17 +80,37 @@ def test_packing():
 
 
 def test_il_hardware_gpus_per_node():
-    # IL rtx-pro-6000 is a 2-GPU node: only g7e.12xlarge matches; l40s has no IL TOML.
-    r = check_role(rc("g7e.2xlarge", replicas=1), ctx())
+    # Explicit (registry) hardware: IL rtx-pro-6000 is a 2-GPU node, so only g7e.12xlarge matches.
+    reg = ctx()
+    reg.il_hardware_mode = "registry"
+    r = check_role(rc("g7e.2xlarge", replicas=1), reg)
     assert "il_hardware_gpus_per_node:rtx-pro-6000=2!=1" in reasons(r)
-    assert not any("il_hardware" in x for x in check_role(rc("g7e.12xlarge", replicas=2), ctx()).reasons)
+    ok = check_role(rc("g7e.12xlarge", replicas=2), reg)
+    assert not any("il_hardware" in x for x in ok.reasons) and ok.derived["il_hardware"] == "rtx-pro-6000"
+    # hardware = "auto" (default): spotlab-run derives the IL hardware, no per-shape TOML needed.
+    r = check_role(rc("g7e.2xlarge", replicas=1), ctx())
+    assert not any("il_hardware" in x for x in r.reasons) and r.derived["il_hardware"] == "auto"
+    # A GPU without a GPU spec is still rejected in both modes.
     assert "no_il_hardware:l40s" in reasons(check_role(rc("g6e.xlarge", replicas=1), ctx()))
+    assert "no_il_hardware:l40s" in reasons(check_role(rc("g6e.xlarge", replicas=1), reg))
+
+
+def test_registry_models():
+    assert REG["models"]["llama-3.1-70b"]["il_toml"] == "spotlab/configs/models/llama-3.1-70b.toml"
+    assert C.load_il_model(ROOT / REG["models"]["llama-3.1-70b"]["il_toml"]).max_seq_len == 131072
+    for m in ("deepseek-v4-flash", "dsv4-flash-fp8"):
+        assert REG["models"][m]["il_toml"] == "spotlab/configs/models/deepseek-v4-flash-fp8.toml"
+        assert (ROOT / REG["models"][m]["il_toml"]).exists()
 
 
 def test_hbm_fit_il_toml_fallback():
-    big = ctx("llama-3.1-70b", max_context=8192, max_unit=8000)  # IL llama-3-70b: 8k context
+    big = ctx("llama-3.1-70b", max_context=131072, max_unit=8000)  # spotlab Llama-3.1-70B: 128k context
     assert "hbm_fit:weights" in reasons(check_role(rc("p5.48xlarge", tp=1, replicas=8), big))
     assert not any("hbm_fit" in x for x in check_role(rc("p5.48xlarge", tp=4, replicas=2), big).reasons)
+    # A full 128k unit fits at TP4 (80 KiB/token/rank KV), and the 8k workload meta is a mismatch.
+    long = ctx("llama-3.1-70b", max_context=131072, max_unit=131072)
+    assert not any("hbm_fit" in x for x in check_role(rc("p5.48xlarge", tp=4, replicas=2), long).reasons)
+    assert "workload_max_context:8192!=131072" in reasons(check_role(rc(tp=4, replicas=2), ctx("llama-3.1-70b", max_context=8192)))
     # KV of one maximal unit: 8B at TP1 holds ~400k tokens of KV on an 80 GiB GPU, not 10M.
     assert "hbm_fit:kv_one_max_unit" in reasons(check_role(rc(replicas=8), ctx(max_unit=10_000_000)))
 
@@ -305,7 +325,12 @@ def test_t_end_auto_robustness_and_unsupported_event_runs(tmp_path):
         assert pr["t0_s"] == t0
         for c in (b, e):  # cost window [t0 - H_refund, t0 + h_rec]
             assert (c["windows"]["t_warm_s"], c["windows"]["t_end_s"]) == (t0 - 3600, t0 + 3600)
-        assert {k: v for k, v in b.items() if k != "environment"} == {k: v for k, v in e.items() if k != "environment"}
+        assert {k: v for k, v in b.items() if k not in ("environment", "pair")} == \
+            {k: v for k, v in e.items() if k not in ("environment", "pair")}
+        # run.v2 [pair] (→ manifest.pair): identical across arms except `arm`.
+        assert b["pair"] == dict(e["pair"], arm="base") and e["pair"]["arm"] == "event"
+        assert e["pair"] == {"pair_id": pid, "arm": "event", "k": 1, "t0_index": pr["j"], "t0_s": t0, "h_rec_s": 3600.0}
+        assert "age_file" not in pr  # refstats off
     refund = [l for l in lh if l["meta"]["robustness_alt"] == "refund=none"][0]
     import tomllib
 
@@ -384,3 +409,244 @@ def test_reduction_keeps_configs_of_remaining_runs(tmp_path):
     P.plan(spec, _opts(tmp_path / "a"), reduction=[{"fix": "tp", "value": 1}])  # the runner re-plans in place
     b = {p.name: p.read_bytes() for p in (tmp_path / "a/runs").iterdir()}
     assert set(b) < set(a) and all(a[k] == v for k, v in b.items())
+
+
+# ----------------------------------------------------------------- A: weight source
+def _plan_cfgs(out):
+    import tomllib
+
+    lines = [json.loads(l) for l in (out / "plan.jsonl").read_text().splitlines()]
+    return [(l, tomllib.loads((out / l["toml"]).read_text())) for l in lines]
+
+
+def _spec_with(tmp_path, old, new, base=EXAMPLE, name="s.toml"):
+    text = Path(base).read_text()
+    assert old in text, old
+    p = tmp_path / name
+    p.write_text(text.replace(old, new))
+    return p
+
+
+def test_network_weight_source_section():
+    ns = P.network_section
+    assert ns({"deser_gbps": 40}) == {"deser_gbps": 40.0, "weight_source": {"per_client_gbps": "catalog", "aggregate_gbps": "inf"}}
+    # Deprecated alias: per-client value, unbounded aggregate.
+    assert ns({"weight_source_gbps": 10})["weight_source"] == {"per_client_gbps": 10.0, "aggregate_gbps": "inf"}
+    assert ns({"weight_source_per_client_gbps": 48, "weight_source_aggregate_gbps": 80})["weight_source"] == \
+        {"per_client_gbps": 48.0, "aggregate_gbps": 80.0}
+    assert ns({"weight_source": {"per_client_gbps": "catalog", "aggregate_gbps": 5}})["weight_source"]["aggregate_gbps"] == 5.0
+    with pytest.raises(P.PlanError, match="deprecated"):
+        ns({"weight_source_gbps": 10, "weight_source_aggregate_gbps": 80})
+    with pytest.raises(P.PlanError, match="aggregate"):
+        ns({"weight_source_aggregate_gbps": "catalog"})
+    with pytest.raises(P.PlanError, match="> 0"):
+        ns({"weight_source_per_client_gbps": 0})
+
+
+def test_weight_source_axes_in_plan(tmp_path):
+    spec = _spec_with(tmp_path, "[network]", '[network]\nweight_source_per_client_gbps = ["catalog", 48]\n'
+                                             'weight_source_aggregate_gbps = ["inf", 80]')
+    s = P.plan(spec, _opts(tmp_path / "plan"))
+    assert s["n_runs"] == 4 * 4
+    seen = set()
+    for l, cfg in _plan_cfgs(tmp_path / "plan"):
+        ws = cfg["network"]["weight_source"]
+        assert "weight_source_gbps" not in cfg["network"]
+        assert ws["per_client_gbps"] == l["meta"]["axes"]["network.weight_source_per_client_gbps"]
+        assert ws["aggregate_gbps"] == l["meta"]["axes"]["network.weight_source_aggregate_gbps"]
+        seen.add((ws["per_client_gbps"], ws["aggregate_gbps"]))
+    assert seen == {("catalog", "inf"), ("catalog", 80.0), (48.0, "inf"), (48.0, 80.0)}
+
+
+# ----------------------------------------------------------------- C: [pair] / B: refstats
+def _fake_bin(tmp_path):
+    from analysis.tests.test_estimators import fake_refstats_bin
+
+    d = tmp_path / "bin"
+    d.mkdir(exist_ok=True)
+    return fake_refstats_bin(d)
+
+
+def test_event_conditioned_refstats_age_files_and_pair(tmp_path):
+    import tomllib
+
+    exe = _fake_bin(tmp_path)
+    spec = _fail_spec(tmp_path, heads="[]")
+    out = tmp_path / "plan"
+    s = P.plan(spec, _opts(out, refstats_bin=exe, refstats_horizon_s=86400.0 * 10))
+    assert not any("refstats off" in w for w in s["warnings"])
+    log = (exe.parent / "spotlab-refstats.log").read_text().splitlines()
+    # One refstats run per (candidate fleet, hazard cell): 8 feasible candidates x 2 hazard cells.
+    assert len(log) == len(set(log)) == 8 * 2
+    assert set(s["refstats"]) == {c["key"] for c in s["cells"]}
+    lines = [json.loads(l) for l in (out / "plan.jsonl").read_text().splitlines()]
+    ec = [l for l in lines if l["mode"] == "event_conditioned"]
+    # Pairs are per hazard cell now (the event arm's victim ages depend on the hazard).
+    assert len(ec) == 8 * 4 * 2 * 2
+    for l in ec:
+        cfg = tomllib.loads((out / l["toml"]).read_text())
+        assert cfg["pair"]["arm"] == l["meta"]["pair"]["arm"] and cfg["pair"]["pair_id"] == l["meta"]["pair"]["pair_id"]
+        pr = cfg["environment"]["process"]
+        if l["meta"]["pair"]["arm"] == "event":
+            cell = next(c for c in s["cells"] if c["ec_cell"] == l["meta"]["cell"])
+            assert pr["age_file"] == s["refstats"][cell["key"]][l["meta"]["candidate_key"]]
+            st = json.loads(Path(pr["age_file"]).read_text())
+            assert st["schema"] == "refstats.v1" and st["horizon_s"] == 864000.0
+            ref = tomllib.loads(Path(pr["age_file"]).with_suffix(".toml").read_text())
+            assert ref["environment"]["process"]["name"] == "regime_compound_k2"
+            wb = C.load_il_model(ROOT / REG["models"]["llama-3.1-8b"]["il_toml"]).weight_bytes
+            assert st["replace_delay_s"] == P.replace_delay_s(ref, wb)
+        else:
+            assert pr == {"name": "none"}
+    # Re-planning reuses the cached stats (no new binary calls) and is byte-identical.
+    before = {p.name: p.read_bytes() for p in (out / "runs").iterdir()}
+    P.plan(spec, _opts(out, refstats_bin=exe, refstats_horizon_s=86400.0 * 10))
+    assert len((exe.parent / "spotlab-refstats.log").read_text().splitlines()) == 16
+    assert before == {p.name: p.read_bytes() for p in (out / "runs").iterdir()}
+    # The analysis report takes r_k from the plan's refstats.
+    from analysis.__main__ import _rk_lookup
+
+    f = _rk_lookup(out, None, False)
+    cell = s["cells"][0]
+    cand = next(iter(s["refstats"][cell["key"]]))
+    assert f(cand, cell) == {1: 1e-4, 2: 2e-5}
+
+
+def test_refstats_failure_is_a_plan_error(tmp_path):
+    exe = _fake_bin(tmp_path)
+    spec = _fail_spec(tmp_path, heads="[]")
+    spec.write_text(spec.read_text().replace('name = "lh"', 'name = "FAIL"'))
+    with pytest.raises(P.PlanError, match="boom"):
+        P.plan(spec, _opts(tmp_path / "plan", refstats_bin=exe))
+
+
+def test_replace_delay():
+    cfg = {"lifecycle": {"pending_s": 15.0, "boot_s": 120.0, "init_s": 35.0},
+           "network": {"deser_gbps": 40.0, "weight_source": {"per_client_gbps": 80.0, "aggregate_gbps": "inf"}},
+           "candidate": {"policy": "drain"}, "environment": {"notice": {"lead_s": 120.0}}, "provider": "x"}
+    assert P.replace_delay_s(cfg, 16e9) == pytest.approx(15 + 120 + 16 * 8 / 40 + 35)
+    cfg["network"]["weight_source"]["per_client_gbps"] = 16.0
+    assert P.replace_delay_s(cfg, 16e9) == pytest.approx(15 + 120 + 8 + 35)
+    cfg["candidate"]["replace_at"] = "notice"
+    assert P.replace_delay_s(cfg, 16e9) == pytest.approx(15 + 120 + 8 + 35 - 120)
+
+
+# ----------------------------------------------------------------- D: per-role engines
+PD_SEARCH = """[search]
+pd_ratio = ["1:1"]
+multi_instance = "none"
+[search.prefill]
+instance_types = [PIT]
+tp = [PTP]
+replicas = [8]
+spot_fraction = [1.0]
+policy = ["drain"]
+[search.decode]
+instance_types = ["p5.48xlarge"]
+tp = [1]
+replicas = [8]
+spot_fraction = [0.0]
+policy = ["drain"]
+"""
+
+
+def _pd_spec(tmp_path, it='"p5.48xlarge"', tp=1, name="pd.toml"):
+    text = EXAMPLE.read_text()
+    a, b = text.index("[search]"), text.index("\n[lifecycle]") + 1
+    p = tmp_path / name
+    srch = PD_SEARCH.replace("PIT", it).replace("PTP", str(tp))
+    rest = text[b:].replace('reduction_rules = [{ keep_first = "instance_types", n = 1 }]', "reduction_rules = []")
+    p.write_text(text[:a] + srch + rest)
+    return p
+
+
+def test_pd_engine_per_role_tables(tmp_path):
+    # Identical roles: one flat [engine].
+    P.plan(_pd_spec(tmp_path), _opts(tmp_path / "same"))
+    (_, cfg), *_ = _plan_cfgs(tmp_path / "same")
+    assert cfg["engine"]["hardware"] == "auto" and "prefill" not in cfg["engine"] and "decode" not in cfg["engine"]
+    # Prefill on TP2 (different KV capacity) → [engine.prefill] / [engine.decode].
+    P.plan(_pd_spec(tmp_path, tp=2, name="pd2.toml"), _opts(tmp_path / "diff"))
+    (_, cfg), *_ = _plan_cfgs(tmp_path / "diff")
+    eng = cfg["engine"]
+    assert set(eng["prefill"]) == {"hardware", "kv_blocks", "scheduler"} == set(eng["decode"])
+    assert eng["prefill"]["kv_blocks"] != eng["decode"]["kv_blocks"]
+    assert eng["kv_blocks"] == eng["prefill"]["kv_blocks"] and eng["prefill"]["hardware"] == "auto"
+    # hardware = "auto" needs no IL hardware TOML per instance shape: a 1-GPU g7e (RTX PRO 6000)
+    # prefill pool with H100 decode is feasible; with explicit (registry) hardware it is not.
+    s = P.plan(_pd_spec(tmp_path, it='"g7e.2xlarge"', name="pd3.toml"), _opts(tmp_path / "g7e"))
+    assert s["n_feasible"] == 1
+    s = P.plan(_pd_spec(tmp_path, it='"g7e.2xlarge"', name="pd3.toml"), _opts(tmp_path / "g7e-reg", il_hardware="registry"))
+    assert s["n_feasible"] == 0
+
+
+# ----------------------------------------------------------------- G: replace_at
+def test_replace_at_candidate_dimension(tmp_path):
+    spec = _spec_with(tmp_path, 'policy = ["drain"]', 'policy = ["drain", "overprovision_fallback"]\nreplace_at = ["kill", "notice"]')
+    sp = P.load_spec(spec)
+    cands = [c for c in P.enumerate_candidates(sp, P.build_context(sp, _opts(tmp_path))) if c.feasible]
+    tables = sorted((c.table["policy"], c.table.get("replace_at", "")) for c in cands)
+    assert tables == sorted([("drain", "kill"), ("drain", "notice"), ("overprovision_fallback", "")] * 2)
+    kept, _ = P.apply_reduction(cands, sp, [{"fix": "replace_at", "value": "notice"}])
+    assert {(c.table["policy"], c.table.get("replace_at")) for c in kept} == {("drain", "notice"), ("overprovision_fallback", None)}
+    kept, _ = P.apply_reduction(cands, sp, [{"keep_first": "replace_at", "n": 1}])
+    assert {c.table.get("replace_at") for c in kept} == {"kill", None}
+    s = P.plan(spec, _opts(tmp_path / "plan"))
+    assert s["n_runs"] == 6 * 2
+    assert {cfg["candidate"].get("replace_at") for _, cfg in _plan_cfgs(tmp_path / "plan")} == {"kill", "notice", None}
+    bad = _spec_with(tmp_path, 'policy = ["drain"]', 'policy = ["drain"]\nreplace_at = ["deadline"]', name="bad.toml")
+    sb = P.load_spec(bad)
+    with pytest.raises(P.PlanError, match="replace_at"):
+        P.enumerate_candidates(sb, P.build_context(sb, _opts(tmp_path)))
+
+
+# ----------------------------------------------------------------- E: lifecycle defaults
+from tools.planner import defaults as DF  # noqa: E402
+
+DEFAULTS = DF.load(ROOT / "experiments/defaults.toml")
+
+
+def test_defaults_file_matches_lifecycle_constants():
+    src = DF._default_constants()
+    if not src.exists():
+        pytest.skip("data/lifecycle/lifecycle_constants.json not available")
+    assert (ROOT / "experiments/defaults.toml").read_text() == DF.dumps(DF.generate(json.loads(src.read_text()), REG))
+
+
+def test_defaults_resolution():
+    rng = DF.param_range(DEFAULTS, "lifecycle", "init_s", "llama-3.1-70b", "vllm")
+    assert (rng["default"], rng["cold"], rng["low"], rng["high"]) == (60.0, 150.0, 40.0, 700.0)
+    assert DF.param_range(DEFAULTS, "lifecycle", "init_s", "dsv4-flash-fp8", "vllm")["default"] == 200.0
+    assert DF.param_range(DEFAULTS, "lifecycle", "init_s", "unknown-model", "vllm")["default"] == 60.0
+    assert DF.param_range(DEFAULTS, "lifecycle", "boot_s", "x", "sglang")["default"] == 190.0
+    spec = {"model": "llama-3.1-8b", "timing": {"backend": "vllm"},
+            "lifecycle": {"init_s": ["sweep", 90, "cold"], "boot_s": "low", "standby_weights_resident": [True]},
+            "network": {"deser_gbps": [40, "high"], "weight_source_per_client_gbps": ["untuned", "per_instance"]}}
+    out = DF.apply(spec, DEFAULTS)
+    lc, nw = out["lifecycle"], out["network"]
+    assert lc["init_s"] == [25.0, 35.0, 180.0, 90] and lc["boot_s"] == [30.0] and lc["pending_s"] == [15.0]
+    assert lc["promotion_latency_s"] == [5.0] and lc["standby_weights_resident"] == [True]
+    assert nw["deser_gbps"] == [40, 200.0] and nw["weight_source_per_client_gbps"] == [4.0, "per_instance"]
+    assert nw["weight_source_aggregate_gbps"] == ["inf"]
+    old = DF.apply({"model": "llama-3.1-8b", "network": {"weight_source_gbps": [10]}}, DEFAULTS)["network"]
+    assert "weight_source_per_client_gbps" not in old and old["weight_source_gbps"] == [10]
+    with pytest.raises(ValueError, match="cold"):
+        DF.apply({"model": "m", "lifecycle": {"boot_s": "cold"}}, DEFAULTS)
+    assert DF.per_instance_gbps(DEFAULTS, ["p5.48xlarge"]) == 48.0
+    assert DF.per_instance_gbps(DEFAULTS, ["p5.48xlarge", "g6e.4xlarge"]) == 16.8
+    assert DF.per_instance_gbps(DEFAULTS, ["g6e.xlarge"]) == "catalog"
+
+
+def test_examples_use_lifecycle_defaults(tmp_path):
+    P.plan(EXAMPLE, _opts(tmp_path / "ff"))
+    for _, cfg in _plan_cfgs(tmp_path / "ff"):
+        assert cfg["lifecycle"] == {"pending_s": 15.0, "boot_s": 120.0, "init_s": 35.0, "promotion_latency_s": 5.0,
+                                    "standby_weights_resident": True}
+        assert cfg["network"] == {"deser_gbps": 40.0, "weight_source": {"per_client_gbps": "catalog", "aggregate_gbps": "inf"}}
+    lh = P.load_spec(ROOT / "experiments/examples/lh_tiny.toml")
+    assert lh["lifecycle"]["init_s"] == [35.0] and lh["network"]["weight_source_per_client_gbps"] == ["per_instance"]
+    cx = P.build_context(lh, _opts(tmp_path))
+    cand = next(c for c in P.enumerate_candidates(lh, cx) if c.feasible)
+    cell = P.expand_cells(dict(lh, environment={}), _opts(tmp_path))[0]
+    cfg = P.run_config(lh, cand, cell, "failure_free", 0, [], _opts(tmp_path), 600.0)
+    assert cfg["network"]["weight_source"] == {"per_client_gbps": 48.0, "aggregate_gbps": "inf"}

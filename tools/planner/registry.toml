@@ -7,18 +7,22 @@
 #   precision      = experiment [timing].precision -> coverage tuple "precision"
 #                    (coverage.json uses "checkpoint" for the checkpoint's native dtype)
 #   family         = "dense" | "moe" (dense forces ep = 1)
+#   lifecycle_key  = per_model_vllm key in data/lifecycle/lifecycle_constants.json (init_s by
+#                    model, experiments/defaults.toml); absent = the generic init_s default
 
 [models."llama-3.1-8b"]
 coverage_label = "llama3.1-8b"
 il_toml = "catalog/models/llama-3.1-8b-instruct.toml"
 precision = { bf16 = "checkpoint", fp8 = "fp8" }
 family = "dense"
+lifecycle_key = "llama3_8b_bf16_tp1"
 
 [models."llama-3.1-70b"]
 coverage_label = "llama3.1-70b"
-il_toml = "catalog/models/llama-3-70b.toml"   # 8k context in IL: needs a 131k TOML (arch §12.5)
+il_toml = "spotlab/configs/models/llama-3.1-70b.toml"   # 128k context (arch §12.5)
 precision = { bf16 = "checkpoint" }
 family = "dense"
+lifecycle_key = "llama3_70b_bf16_tp8"
 
 [models."gpt-oss-120b"]
 coverage_label = "gpt-oss-120b"
@@ -37,9 +41,20 @@ coverage_label = "dsv4-flash-fp8"
 il_toml = "spotlab/configs/models/deepseek-v4-flash-fp8.toml"
 precision = { fp8 = "checkpoint" }
 family = "moe"
+lifecycle_key = "deepseek_v4_flash_fp8_tp8"
 
-# AIC system name (provider `gpu`) -> IL hardware catalog name ([engine].hardware).
-# spotlab-run requires the IL hardware's gpus_per_node to equal the instance's GPU count.
+[models."deepseek-v4-flash"]   # alias of dsv4-flash-fp8 (DeepSeek-V4-Flash, FP8 checkpoint)
+coverage_label = "dsv4-flash-fp8"
+il_toml = "spotlab/configs/models/deepseek-v4-flash-fp8.toml"
+precision = { fp8 = "checkpoint" }
+family = "moe"
+lifecycle_key = "deepseek_v4_flash_fp8_tp8"
+
+# AIC system name (provider `gpu`) -> IL hardware catalog name. GPUs listed here have a GPU spec,
+# so [engine].hardware = "auto" (the planner default) lets spotlab-run derive the IL hardware from
+# the provider catalog (GPUs per instance, NIC) + this GPU's spec. With explicit hardware
+# (planner option il_hardware = "registry") the name below is written and its gpus_per_node
+# must equal the instance's GPU count.
 [il_hardware]
 h100_sxm = "h100"
 h200_sxm = "h200"

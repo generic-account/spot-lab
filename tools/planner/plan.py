@@ -29,11 +29,15 @@ from typing import Dict, Iterable, List, Optional, Tuple
 import tomli_w
 
 from . import catalog as C
+from . import defaults as DF
 from .feasibility import Context, RoleChoice, RoleResult, check_pair, check_role
 from .ids import canonical_json, id_of, rep_seed, split_of
 
 MODES = ("failure_free", "long_horizon", "event_conditioned")
 DEFAULT_ZONE = "us-east-1a"
+REPO = Path(__file__).resolve().parents[2]
+REPLACE_AT = ("kill", "notice")
+REPLACE_AT_POLICIES = ("drain", "replay")  # policies with a replace_at choice (run.v2 [candidate])
 
 
 class PlanError(Exception):
@@ -55,13 +59,33 @@ class Options:
     # Shape sweep paths: {"<path>": {"<value>": {pi_t, kappa, tau_t_s, sev_mean, sev_c, sev_t}}}.
     # experiment.v2 names a path ("B") but the repo defines no B → shape mapping (arch §12.3).
     shape_paths: Optional[dict] = None
+    # [engine].hardware: "auto" (spotlab-run derives IL hardware from the provider catalog + GPU
+    # spec) or "registry" (the registry's IL hardware name; gpus_per_node must match).
+    il_hardware: str = "auto"
+    # spotlab-refstats binary: when set, every (candidate fleet, hazard cell) of an
+    # event-conditioned plan gets reference statistics (r_k for the first-order estimator, the
+    # age-at-kill sample for the event arm's process.age_file). None = off (no age files).
+    refstats_bin: Optional[Path] = None
+    refstats_horizon_s: float = 365 * 86400.0
 
 
 # ------------------------------------------------------------------------------ spec
-def load_spec(path: Path) -> dict:
+def load_spec(path: Path, root: Optional[Path] = None) -> dict:
+    """Parses an experiment.v2 spec. A top-level ``defaults = "<toml>"`` (resolved against
+    ``root``, the repo root, then the spec's directory) fills and resolves [lifecycle] and
+    [network] from the lifecycle defaults (tools/planner/defaults.py); the parsed defaults
+    document is kept as ``spec["_defaults_doc"]`` (``per_instance`` weight-source rates)."""
     spec = tomllib.loads(Path(path).read_text())
     if spec.get("schema") != "experiment.v2":
         raise PlanError(f"{path}: schema {spec.get('schema')!r} != 'experiment.v2'")
+    if "defaults" in spec:
+        dp = _find(spec["defaults"], [root, REPO, Path(path).resolve().parent])
+        try:
+            doc = DF.load(dp)
+            spec = DF.apply(spec, doc)
+        except (ValueError, OSError) as e:
+            raise PlanError(f"defaults {spec['defaults']!r}: {e}") from e
+        spec["_defaults_doc"] = doc
     for k in ("name", "model", "provider", "timing", "workload", "windows", "search", "runs"):
         if k not in spec:
             raise PlanError(f"{path}: missing [{k}]")
@@ -81,6 +105,16 @@ def load_spec(path: Path) -> dict:
         if v not in ("none", "full"):
             raise PlanError(f"artifacts.{k} = {v!r}: spotlab-run supports only 'none' | 'full'")
     return spec
+
+
+def _find(p: str, bases) -> Path:
+    q = Path(p)
+    if q.is_absolute():
+        return q
+    for b in bases:
+        if b is not None and (Path(b) / q).exists():
+            return (Path(b) / q).resolve()
+    return q
 
 
 def spec_hash(path: Path) -> str:
@@ -113,6 +147,7 @@ class Candidate:
 
     def row(self) -> dict:
         r = {"candidate_key": self.key, "policy": self.table["policy"], "pd_ratio": self.table.get("pd_ratio", ""),
+             "replace_at": self.table.get("replace_at", ""),
              "feasible": self.feasible, "reasons": ";".join(self.reasons)}
         for role, rc in self.roles.items():
             for k, v in rc.table().items():
@@ -179,6 +214,36 @@ def _policies(search: dict, roles: List[str]) -> List[str]:
     return list(lists[0])
 
 
+def _replace_ats(search: dict, roles: List[str]) -> Optional[List[str]]:
+    """`replace_at` list ([search] or every role's table, like policy); None = not swept."""
+    if "replace_at" in search:
+        vals = _as_list(search["replace_at"])
+    else:
+        lists = [tuple(_as_list(search[r]["replace_at"])) for r in roles if "replace_at" in search[r]]
+        if not lists:
+            return None
+        if len(lists) != len(roles) or len(set(lists)) != 1:
+            raise PlanError("P/D: prefill and decode must declare the same replace_at list (it is per candidate)")
+        vals = list(lists[0])
+    bad = [v for v in vals if v not in REPLACE_AT]
+    if bad or not vals:
+        raise PlanError(f"replace_at {vals!r}: values must be in {list(REPLACE_AT)}")
+    return vals
+
+
+def _policy_tables(search: dict, roles: List[str]) -> List[dict]:
+    """Candidate-level choices: policy × replace_at (replace_at only for drain / replay; absent
+    from the table when the spec does not sweep it, so existing candidate ids are unchanged)."""
+    ras = _replace_ats(search, roles)
+    out = []
+    for pol in _policies(search, roles):
+        if ras is None or pol not in REPLACE_AT_POLICIES:
+            out.append({"policy": pol})
+        else:
+            out.extend({"policy": pol, "replace_at": ra} for ra in ras)
+    return out
+
+
 def _pd_ok(p: RoleChoice, d: RoleChoice, ratio: str) -> bool:
     a, b = (int(x) for x in ratio.split(":"))
     return p.replicas * b == d.replicas * a
@@ -204,12 +269,12 @@ def enumerate_candidates(spec: dict, ctx: Context) -> List[Candidate]:
         return cache[rc]
 
     for roles in role_sets:
-        policies = _policies(search, list(roles))
+        policies = _policy_tables(search, list(roles))
         if roles == ("aggregated",):
             for rc in _role_choices("aggregated", search["aggregated"], family):
                 for pol in policies:
                     r = res(rc)
-                    table = {"policy": pol, "aggregated": rc.table()}
+                    table = dict(pol, aggregated=rc.table())
                     out.append(Candidate(id_of(table), table, {"aggregated": rc}, {"aggregated": r}, r.ok,
                                          [f"aggregated:{x}" for x in r.reasons]))
         else:
@@ -224,7 +289,7 @@ def enumerate_candidates(spec: dict, ctx: Context) -> List[Candidate]:
                     reasons = [f"prefill:{x}" for x in rp.reasons] + [f"decode:{x}" for x in rd.reasons]
                     reasons += check_pair(p, d, rp, rd)
                     for pol in policies:
-                        table = {"policy": pol, "prefill": p.table(), "decode": d.table()}
+                        table = dict(pol, prefill=p.table(), decode=d.table())
                         if ratio is not None:
                             table["pd_ratio"] = ratio
                         out.append(Candidate(id_of(table), table, {"prefill": p, "decode": d},
@@ -243,7 +308,7 @@ def apply_reduction(cands: List[Candidate], spec: dict, rules: List[dict]) -> Tu
             f, v = rule["fix"], rule["value"]
 
             def match(c: Candidate) -> bool:
-                if f in ("policy", "pd_ratio"):
+                if f in ("policy", "pd_ratio", "replace_at"):
                     return f not in c.table or c.table.get(f) == v
                 vals = [rc.table().get(f) for rc in c.roles.values()]
                 return all(x == v for x in vals if x is not None)
@@ -257,6 +322,10 @@ def apply_reduction(cands: List[Candidate], spec: dict, rules: List[dict]) -> Tu
                 roles = [r for r in ("aggregated", "prefill", "decode") if r in spec["search"]]
                 allowed = _policies(spec["search"], roles)[:n]
                 keep = [c for c in keep if c.table["policy"] in allowed]
+            elif lst == "replace_at":
+                roles = [r for r in ("aggregated", "prefill", "decode") if r in spec["search"]]
+                allowed = (_replace_ats(spec["search"], roles) or [])[:n]
+                keep = [c for c in keep if "replace_at" not in c.table or c.table["replace_at"] in allowed]
             elif lst == "pd_ratio":
                 allowed = _as_list(spec["search"].get("pd_ratio", []))[:n]
                 keep = [c for c in keep if "pd_ratio" not in c.table or c.table["pd_ratio"] in allowed]
@@ -294,6 +363,9 @@ class Cell:
     expected_losses: float = math.nan
     first_order_only: bool = False
     base_provider: str = ""  # provider before robustness variants (failure-free runs use it)
+    # Event arms carry a hazard-dependent age sample (refstats age_at_kill_s): pairs are then
+    # per hazard cell instead of shared across cells with equal failure-free sections.
+    ec_hazard: bool = False
 
     def env_section(self) -> dict:
         """run.v2 [environment] for failure runs (process + all scalar axes)."""
@@ -332,8 +404,10 @@ class Cell:
     def ec_key(self) -> str:
         """Event-conditioned pairs do not depend on the hazard process (only the injected shock,
         victim mapping, notice, lifecycle, network, provider), so they are shared by every cell
-        with the same failure-free sections; the estimator joins them via ``meta_ec_cell``."""
-        s = self.sections(True)
+        with the same failure-free sections; the estimator joins them via ``meta_ec_cell``.
+        With reference statistics (``ec_hazard``) the event arm's victim ages depend on the
+        hazard process, so the key covers the full failure sections."""
+        s = self.sections(not self.ec_hazard)
         s["provider"] = self.base_provider or self.provider
         s["ec"] = True
         return id_of(s)
@@ -367,8 +441,44 @@ def _num(v):
 
 
 ENV_FLOAT_KEYS = {"h_per_instance_day", "rho", "discount"}
-LIFECYCLE_FLOATS = {"boot_s", "init_s", "promotion_latency_s"}
-NETWORK_FLOATS = {"weight_source_gbps", "deser_gbps", "transport_efficiency"}
+LIFECYCLE_FLOATS = {"pending_s", "boot_s", "init_s", "promotion_latency_s"}
+NETWORK_FLOATS = {"deser_gbps", "transport_efficiency"}
+PER_CLIENT_WORDS = ("catalog", "per_instance")  # "per_instance" is resolved per candidate (run_config)
+AGGREGATE_WORDS = ("inf",)
+
+
+def _rate(v, words, what: str):
+    if isinstance(v, str):
+        if v not in words:
+            raise PlanError(f"[network].{what} = {v!r}: a number or one of {list(words)}")
+        return v
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not (v > 0 and math.isfinite(v)):
+        raise PlanError(f"[network].{what} = {v!r}: must be > 0")
+    return float(v)
+
+
+def network_section(n: dict) -> dict:
+    """experiment [network] (one cell) → run.v2 [network]: `weight_source = { per_client_gbps,
+    aggregate_gbps }`. The deprecated `weight_source_gbps = x` means per-client x with an
+    unbounded aggregate; defaults: per_client "catalog", aggregate "inf"."""
+    n = dict(n)
+    old = n.pop("weight_source_gbps", None)
+    pc = n.pop("weight_source_per_client_gbps", None)
+    ag = n.pop("weight_source_aggregate_gbps", None)
+    ws = n.pop("weight_source", None)
+    given = [x is not None for x in (old, ws)] + [pc is not None or ag is not None]
+    if sum(given) > 1:
+        raise PlanError("[network]: use weight_source_per_client_gbps / weight_source_aggregate_gbps "
+                        "(or the run-form weight_source table), not the deprecated weight_source_gbps as well")
+    if ws is not None:
+        pc, ag = ws.get("per_client_gbps"), ws.get("aggregate_gbps")
+    elif old is not None:
+        pc, ag = old, "inf"
+    n["weight_source"] = {"per_client_gbps": _rate("catalog" if pc is None else pc, PER_CLIENT_WORDS, "weight_source_per_client_gbps"),
+                          "aggregate_gbps": _rate("inf" if ag is None else ag, AGGREGATE_WORDS, "weight_source_aggregate_gbps")}
+    for k in NETWORK_FLOATS & set(n):
+        n[k] = float(n[k])
+    return n
 
 
 def expand_cells(spec: dict, opts: Options) -> List[Cell]:
@@ -393,8 +503,7 @@ def expand_cells(spec: dict, opts: Options) -> List[Cell]:
             axes[name] = v
         for k in LIFECYCLE_FLOATS & set(l2):
             l2[k] = float(l2[k])
-        for k in NETWORK_FLOATS & set(n2):
-            n2[k] = float(n2[k])
+        n2 = network_section(n2)
         for k in ENV_FLOAT_KEYS & set(e2):
             e2[k] = _num(e2[k])
         if isinstance(e2.get("notice"), dict):
@@ -544,6 +653,70 @@ def refund_horizon_s(provider: Path) -> float:
     return float(r.get("horizon_s", 0.0)) if r.get("kind", "none") != "none" else 0.0
 
 
+def notice_lead_s(cfg: dict) -> float:
+    n = (cfg.get("environment") or {}).get("notice")
+    if isinstance(n, dict) and "lead_s" in n:
+        return float(n["lead_s"])
+    return float((tomllib.loads(Path(cfg["provider"]).read_text()).get("notice") or {}).get("lead_s", 0.0))
+
+
+# run.v2 defaults (spotlab/src/driver/config.rs) for keys a cell may omit.
+RUN_LIFECYCLE_DEFAULTS = {"pending_s": 0.0, "boot_s": 120.0, "init_s": 90.0}
+RUN_DESER_GBPS = 40.0
+
+
+def replace_delay_s(cfg: dict, weight_bytes: float) -> float:
+    """APPROXIMATION for reference statistics: seconds a killed slot stays empty = pending + boot
+    + weight load (bytes at the slowest numeric rate among per-client source, aggregate source and
+    deserialization; uncontended) + init, minus the notice lead when the candidate replaces at the
+    notice. "catalog" per-client rates are unknown here and ignored (the deser rate bounds)."""
+    lc = dict(RUN_LIFECYCLE_DEFAULTS, **{k: v for k, v in (cfg.get("lifecycle") or {}).items() if k in RUN_LIFECYCLE_DEFAULTS})
+    nw = cfg.get("network") or {}
+    ws = nw.get("weight_source") or {}
+    rates = [float(nw.get("deser_gbps", RUN_DESER_GBPS))]
+    rates += [float(v) for v in (ws.get("per_client_gbps"), ws.get("aggregate_gbps")) if isinstance(v, (int, float))]
+    eff = float(nw.get("transport_efficiency", 1.0))
+    load = weight_bytes * 8.0 / 1e9 / (min(rates) * eff) if weight_bytes > 0 else 0.0
+    d = float(lc["pending_s"]) + float(lc["boot_s"]) + load + float(lc["init_s"])
+    if (cfg.get("candidate") or {}).get("replace_at") == "notice":
+        d = max(0.0, d - notice_lead_s(cfg))
+    return round(d, 3)
+
+
+def refstats_key(cfg: dict, horizon_s: float, replace_delay: float) -> str:
+    """Cache key of one reference-statistics computation: everything spotlab-refstats reads
+    (environment, the candidate's slot fleet, pool universe, provider/zone, seed) + H and D."""
+    fleet = {r: cfg["candidate"][r] for r in ("aggregated", "prefill", "decode") if r in cfg["candidate"]}
+    return id_of({"environment": cfg["environment"], "fleet": fleet, "pool_universe": cfg["pool_universe"],
+                  "provider": cfg["provider"], "zone": cfg["zone"], "seed_base": cfg["seed_base"], "rep": cfg["rep"],
+                  "horizon_s": float(horizon_s), "replace_delay_s": float(replace_delay)})
+
+
+def ensure_refstats(cfg: dict, out: Path, opts: Options, weight_bytes: float) -> Path:
+    """Runs spotlab-refstats once per cache key (``<out>/refstats/<key>.{toml,json}``); returns
+    the stats JSON path."""
+    from analysis import estimators as E
+
+    D = replace_delay_s(cfg, weight_bytes)
+    H = float(opts.refstats_horizon_s)
+    key = refstats_key(cfg, H, D)
+    d = out / "refstats"
+    d.mkdir(parents=True, exist_ok=True)
+    js = d / f"{key}.json"
+    if js.exists():
+        return js.resolve()
+    toml_p = d / f"{key}.toml"
+    toml_p.write_bytes(tomli_w.dumps(cfg).encode())
+    try:
+        E.run_reference_stats(toml_p, H, D, js, bin=opts.refstats_bin)
+    except E.RefStatsError as e:
+        raise PlanError(str(e)) from e
+    return js.resolve()
+
+
+HAZARD_FREE_PROCESSES = ("none", "event_conditioned", "scripted")
+
+
 def ec_t0(rep_seed_: int, k: int, j: int, lo: float, hi: float) -> float:
     """Mirror of spotlab_core::env::conditioned::ec_t0 (schemas §0.5 family "t0")."""
     from tools.common.keyhash import keyed_uniform
@@ -563,22 +736,40 @@ def scheduler_section(tm: dict, block_size: int) -> dict:
     }
 
 
-def engine_section(spec: dict, cand: Candidate, opts: Options) -> dict:
-    reg = C.load_registry()
-    entry = reg["models"][spec["model"]]
-    der = [cand.results[r].derived for r in cand.roles]
-    eng = {
-        "model": str(resolve(opts, entry["il_toml"])),
-        "hardware": der[0]["il_hardware"],
-        "kv_blocks": int(min(d["kv_blocks"] for d in der)),
+ROLE_ENGINE_KEYS = ("hardware", "spec", "kv_blocks", "scheduler")
+
+
+def _role_engine(spec: dict, cand: Candidate, role: str, opts: Options) -> dict:
+    d = cand.results[role].derived
+    e = {
+        "hardware": d["il_hardware"],
+        "kv_blocks": int(d["kv_blocks"]),
         "scheduler": scheduler_section(spec["timing"], int(spec["timing"].get("kv_block_size", 16))),
     }
-    sha = der[0].get("spec_sha")
-    if opts.timing_dir and opts.systems and sha and len(cand.roles) == 1:
+    sha = d.get("spec_sha")
+    if opts.timing_dir and opts.systems and sha:
         p = Path(opts.timing_dir) / f"{sha}.bin"
         if p.exists():
-            eng["spec"] = str(p.resolve())
-            eng["systems"] = str(Path(opts.systems).resolve())
+            e["spec"] = str(p.resolve())
+    return e
+
+
+def engine_section(spec: dict, cand: Candidate, opts: Options) -> dict:
+    """run.v2 [engine]. Aggregated, or P/D with identical roles: one flat table. P/D roles that
+    differ (hardware, AISim spec, KV capacity, scheduler) additionally get `[engine.prefill]` /
+    `[engine.decode]` subtables; the flat keys then repeat the prefill role's values."""
+    reg = C.load_registry()
+    entry = reg["models"][spec["model"]]
+    roles = list(cand.roles)
+    per = {r: _role_engine(spec, cand, r, opts) for r in roles}
+    first = per[roles[0]]
+    eng = {"model": str(resolve(opts, entry["il_toml"]))}
+    eng.update(copy.deepcopy(first))
+    if any("spec" in e for e in per.values()):
+        eng["systems"] = str(Path(opts.systems).resolve())
+    if len(roles) > 1 and any(per[r] != first for r in roles[1:]):
+        for r in roles:
+            eng[r] = per[r]
     return eng
 
 
@@ -620,11 +811,23 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
         "timeouts": {k: float(v) for k, v in to.items()},
         "candidate": cand.table,
         "lifecycle": cell.lifecycle,
-        "network": cell.network,
+        "network": _candidate_network(spec, cand, cell.network),
         "environment": cell.ff_env_section() if ff else cell.env_section(),
         "runs": {"artifacts": dict(spec["runs"].get("artifacts") or {})},
     }
     return cfg
+
+
+def _candidate_network(spec: dict, cand: Candidate, net: dict) -> dict:
+    """Resolves `per_client_gbps = "per_instance"` from the defaults' per-instance table (min
+    over the candidate's instance types; "catalog" for a type not in the table)."""
+    ws = net.get("weight_source") or {}
+    if ws.get("per_client_gbps") != "per_instance":
+        return net
+    v = DF.per_instance_gbps(spec.get("_defaults_doc"), sorted({rc.instance_type for rc in cand.roles.values()}))
+    out = copy.deepcopy(net)
+    out["weight_source"]["per_client_gbps"] = v
+    return out
 
 
 def _floats(d):
@@ -664,13 +867,13 @@ def build_context(spec: dict, opts: Options) -> Context:
     tuples = C.load_coverage(cov_paths)
     cov = C.CoverageIndex(tuples) if tuples else None
     wl = C.workload_stats(str(resolve(opts, spec["workload"]["file"])))
-    return Context(opts.root, types, il, entry, cov, spec["timing"], wl, reg)
+    return Context(opts.root, types, il, entry, cov, spec["timing"], wl, reg, il_hardware_mode=opts.il_hardware)
 
 
 def options_dict(opts: Options) -> dict:
     d = {}
     for k in ("root", "data_root", "out", "zone", "max_horizon_s", "first_order_window_s", "timing_dir", "systems",
-              "calibrated_rate", "shape_paths"):
+              "calibrated_rate", "shape_paths", "il_hardware", "refstats_bin", "refstats_horizon_s"):
         v = getattr(opts, k)
         d[k] = str(Path(v).resolve()) if isinstance(v, Path) else v
     d["coverage"] = [str(Path(p).resolve()) for p in opts.coverage] if opts.coverage is not None else None
@@ -679,7 +882,7 @@ def options_dict(opts: Options) -> dict:
 
 def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = None) -> dict:
     """Plans an experiment into ``opts.out``. Returns the plan summary (also written)."""
-    spec = load_spec(spec_path)
+    spec = load_spec(spec_path, opts.root)
     cal = Path(opts.out) / "calibration.json"
     if opts.calibrated_rate is None and cal.exists():
         opts.calibrated_rate = json.loads(cal.read_text())["lambda_s"]
@@ -714,6 +917,13 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
             else:
                 warnings.append("robustness runs refused: headline_cells was empty when the first failure run was planned")
     all_cells = cells + rob_cells
+    if "event_conditioned" in modes:
+        if opts.refstats_bin is None:
+            warnings.append("refstats off: event arms carry no victim age sample (process.age_file) and the "
+                            "first-order estimator has no r_k (pass --refstats-bin)")
+        else:
+            for c in all_cells:
+                c.ec_hazard = (c.environment.get("process") or {}).get("name", "none") not in HAZARD_FREE_PROCESSES
     # Reference fleet and pool universe span the whole (statically feasible) search space, never
     # the reduced set: budget reductions must not change t_end or the configs of finished runs.
     space = [c for c in cands_all if c.feasible]
@@ -724,6 +934,7 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
     seed_base = int(spec["runs"].get("seed_base", 0))
     reps = list(range(n_sel + n_ho))
     runs: Dict[str, PlannedRun] = {}
+    refstats: Dict[str, Dict[str, str]] = {}  # cell key → candidate key → refstats.v1 JSON
 
     def add(cfg: dict, meta: dict, status="planned", reason=""):
         k = id_of(cfg)
@@ -756,6 +967,11 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                     m.update(cell=cell.key, ff_cell=cell.ff_key(cell.t_end_s), ec_cell=cell.ec_key)
                     add(cfg, m)
             if "event_conditioned" in modes and not cell.alt:
+                age_file = None
+                if cell.ec_hazard:
+                    ref_cfg = run_config(spec, cand, cell, "long_horizon", 0, universe, opts, cell.t_end_s)
+                    age_file = ensure_refstats(ref_cfg, out, opts, ctx.model.weight_bytes)
+                    refstats.setdefault(cell.key, {})[cand.key] = str(age_file)
                 ec = spec["runs"].get("event_conditioned") or {}
                 t0_per_k = int(ec.get("t0_per_k", 30))
                 half = t0_per_k // 2
@@ -769,16 +985,22 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                         rep = (j % max(n_sel, 1)) if split == "selection" else n_sel + ((j - half) % max(n_ho, 1))
                         t0 = ec_t0(rep_seed(seed_base, rep), int(k), j, lo, lo + period)
                         window = (t0 - h_ref, t0 + h_rec)  # arch §6.4 cost window
-                        pair_id = id_of({"cand": cand.key, "cell": cell.key, "k": int(k), "j": j})
+                        pair_id = id_of({"cand": cand.key, "cell": cell.ec_key, "k": int(k), "j": j})
                         for arm in ("base", "event"):
                             cfg = run_config(spec, cand, cell, "event_conditioned", rep, universe, opts, window[1])
                             cfg["split"] = split
                             cfg["windows"]["t_warm_s"] = float(window[0])
                             cfg["environment"] = cell.ff_env_section() if arm == "base" else cell.ec_env_section(k, j, t0)
+                            if arm == "event" and age_file is not None:
+                                cfg["environment"]["process"]["age_file"] = str(age_file)
+                            pair = {"pair_id": pair_id, "arm": arm, "k": int(k), "t0_index": int(j), "t0_s": float(t0),
+                                    "h_rec_s": h_rec}
+                            cfg["pair"] = dict(pair)  # run.v2 [pair] → manifest.pair
                             m = base_meta(cand, cell, "event_conditioned", rep)
                             m.update(cell=cell.ec_key, ff_cell=cell.ff_key(cell.t_end_s), split=split,
-                                     pair={"pair_id": pair_id, "arm": arm, "k": int(k), "t0_index": j, "t0_s": t0,
-                                           "h_rec_s": h_rec, "cost_window": list(window)})
+                                     pair=dict(pair, cost_window=list(window)))
+                            if age_file is not None:
+                                m["refstats"] = str(age_file)
                             add(cfg, m)
     # ---- write
     rdir = out / "runs"
@@ -819,6 +1041,7 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                    "fit": (c.environment.get("process") or {}).get("fit"),
                    "shape": c.environment.get("shape")} for c in all_cells],
         "pool_universe": universe,
+        "refstats": refstats,
         "calibrated_rate": opts.calibrated_rate,
         "budget": spec.get("budget") or {},
         "options": options_dict(opts),
