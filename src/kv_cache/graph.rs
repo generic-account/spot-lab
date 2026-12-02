@@ -2227,6 +2227,42 @@ impl MemoryGraph {
         Ok(())
     }
 
+    /// SPOTLAB: patch 8. Start decode migration `id`'s KV copy of `bytes`
+    /// from worker `from` to worker `to` over the hand-off path, paying
+    /// `setup_s` of control latency on top of the path's own, with an
+    /// optional per-flow cap. Its completion is queued for
+    /// [`Owner::Migration`]. An id already in flight is an error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_migration(
+        &mut self,
+        id: &str,
+        from: WorkerId,
+        to: WorkerId,
+        bytes: u64,
+        setup_s: f64,
+        cap_bytes_per_s: Option<f64>,
+        now: f64,
+    ) -> Result<(), String> {
+        let path = self.handoff_path(from, to)?;
+        self.flows.try_submit_capped(
+            id.to_string(),
+            Owner::Migration,
+            path.edges,
+            bytes,
+            path.latency + setup_s.max(0.0),
+            cap_bytes_per_s,
+            now,
+        )
+    }
+
+    /// SPOTLAB: patch 8. Abandon decode migration flow `id` (no-op when it
+    /// is not in flight).
+    pub fn cancel_migration(&mut self, id: &str) {
+        if self.flows.owner_of(id) == Some(Owner::Migration) {
+            self.flows.cancel(id);
+        }
+    }
+
     /// Advance every transfer to `now`; completions are queued per owner.
     /// Writes that landed become resident; TTL-expired entries are dropped.
     pub fn advance(&mut self, now: f64) -> Vec<(Owner, String)> {
@@ -2285,6 +2321,8 @@ impl MemoryGraph {
             Owner::Handoff => (1, 0),
             Owner::Write => (2, 0),
             Owner::External => (3, 0),
+            // SPOTLAB: patch 8
+            Owner::Migration => (4, 0),
         });
         owners.dedup();
         owners

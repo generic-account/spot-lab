@@ -534,6 +534,29 @@ impl KVCacheManager {
             as usize
     }
 
+    /// SPOTLAB: patch 8. Bytes that move when an `n`-token sequence's KV
+    /// is copied to another worker (a decode migration, or a P/D hand-off
+    /// before its resident-prefix skip): its content blocks, whole (block
+    /// padding included), plus its sliding windows and fixed per-sequence
+    /// state. Patch-13 boundary checkpoints are not part of it. For an
+    /// all-window model the content curve holds the whole footprint and
+    /// the windows are zero.
+    pub fn sequence_transfer_bytes(&self, n: u32) -> u64 {
+        self.content_blocks_for_tokens(n) as u64 * self.bytes_per_block
+            + (self.window_bytes_at)(n)
+            + self.per_seq_state_bytes
+    }
+
+    /// SPOTLAB: patch 8. Sliding-window bytes of an `n`-token sequence.
+    pub fn window_bytes_at(&self, n: u32) -> u64 {
+        (self.window_bytes_at)(n)
+    }
+
+    /// SPOTLAB: patch 8. Fixed per-sequence state bytes.
+    pub fn per_seq_state_bytes(&self) -> u64 {
+        self.per_seq_state_bytes
+    }
+
     /// Block size in tokens.
     pub fn block_size(&self) -> u32 {
         self.block_size
