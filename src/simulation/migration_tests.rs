@@ -898,3 +898,53 @@ fn sequence_transfer_bytes_is_content_blocks_plus_windows_plus_state() {
             + mgr.per_seq_state_bytes()
     );
 }
+
+// ----------------------------------------------------------------------
+// SPOTLAB: patch 16 (spec). Migration Amendment A1.
+
+/// A speculating destination sizes the shell for `n + 1 + nextn + L_ahead`
+/// positions, and the landed request's first pass is padded: `1 + nextn`
+/// positions, one committed token; it still produces exactly its target.
+#[test]
+fn spec_a1_shell_covers_the_padded_pass_and_the_landing_is_padded() {
+    let mut e = pd(1e9);
+    let decode = e.decode_pool().unwrap();
+    let spec = crate::config::SpeculativeConfig {
+        gamma: 2,
+        acceptance: crate::config::AcceptanceModel::PerPosition { a: vec![1.0, 1.0] },
+        policy: crate::config::GammaPolicy::Fixed,
+        measured_cost: None,
+        switch: Default::default(),
+        drafter: None,
+    };
+    e.enable_speculative_on(decode, spec, 3, 2).unwrap();
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    let mut outs = decode_until(&mut e, "a", 20);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    let (p, s) = slot(&e, src);
+    let n = e.topology.pools[p].worker(s).scheduler.running()[0].num_computed_tokens;
+    let mgr = e.topology.pools[p].worker(s).scheduler.kv_cache_manager();
+    assert_eq!(
+        e.migration_blocks("a").unwrap(),
+        mgr.blocks_for_context(n + 1 + 2 + 2) as u64
+    );
+    e.begin_migration("a", dst, 1).unwrap();
+    outs.extend(run(&mut e));
+    let ev = migs(&outs);
+    let MigrationEventKind::Frozen { t: tf, .. } = ev[0].kind else {
+        panic!("{ev:?}")
+    };
+    let first = outs
+        .iter()
+        .filter_map(|o| o.iteration.as_ref())
+        .filter(|it| it.start_time >= tf && it.worker_id == dst)
+        .flat_map(|it| it.progress.iter())
+        .find(|p| p.request_id == "a")
+        .expect("a decodes on the destination");
+    assert!(!first.was_prefill);
+    assert_eq!((first.num_tokens, first.num_output), (3, 1), "padded landing");
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+    assert_eq!(done[0].num_output_tokens, 300);
+    assert_eq!(committed(&outs, "a"), 300);
+}

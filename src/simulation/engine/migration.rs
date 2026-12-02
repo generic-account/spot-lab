@@ -154,12 +154,22 @@ pub(crate) fn shell_tokens(n: u32) -> u32 {
     n + 1
 }
 
+/// SPOTLAB: patch 16 (spec). Amendment A1: a destination pool that
+/// speculates sizes the shell for the padded first pass and its lookahead,
+/// `shell_tokens(n) + nextn + L_ahead`, so admission cannot fail.
+pub(crate) fn spec_shell_tokens(n: u32, spec: Option<&super::SpecPlanner>) -> u32 {
+    shell_tokens(n) + spec.map_or(0, |s| s.config().gamma + s.lookahead())
+}
+
 /// SPOTLAB: patch 8. Delivery step 3: the per-request state reset before a
 /// migrated request lands on its destination (no draft pending there). The
 /// one place a later patch sets a landing flag (Amendment A1 `spec_pad`).
 fn prepare_landing(req: &mut Request) {
     req.pending_draft_len = 0;
     req.pending_round_commits = None;
+    // SPOTLAB: patch 16 (spec). Amendment A1: the landed request's first
+    // speculative schedule is padded (one known token left, no valid draft).
+    req.spec_pad = true;
 }
 
 #[derive(Debug)]
@@ -360,18 +370,12 @@ impl Engine {
         let preemptions_at_begin = req.num_preemptions;
         let req = req.clone();
         let now = self.current_time;
+        let shell = spec_shell_tokens(n_begin, self.spec[pool].as_ref());
         let d = &mut self.topology.pools[pool];
-        if !d
-            .worker_mut(dst_slot)
-            .scheduler
-            .reserve_inbound(&req, shell_tokens(n_begin))
-        {
+        if !d.worker_mut(dst_slot).scheduler.reserve_inbound(&req, shell) {
             return Err(MigrationRefused {
                 reason: MigrationAbortReason::NoCapacity,
-                message: format!(
-                    "{dst} cannot hold {req_id}'s {} positions",
-                    shell_tokens(n_begin)
-                ),
+                message: format!("{dst} cannot hold {req_id}'s {shell} positions"),
             });
         }
         d.router.on_routed(&req, dst, now);
@@ -609,10 +613,11 @@ impl Engine {
             .map(|r| r.num_computed_tokens)
             .expect("a head freezes while running");
         // Top-up: the shell grows to the context at the freeze.
+        let shell = spec_shell_tokens(n, self.spec[pool].as_ref());
         let grown = self.topology.pools[pool]
             .worker_mut(dst_slot)
             .scheduler
-            .top_up_inbound(&req_id, shell_tokens(n));
+            .top_up_inbound(&req_id, shell);
         self.flush_kv_events(pool, dst_slot);
         if !grown {
             self.abort_migration(id, MigrationAbortReason::NoCapacity, false);
@@ -963,8 +968,10 @@ impl Engine {
         let s = &self.topology.pools[pool].worker(slot).scheduler;
         let r = s.running().iter().find(|r| r.request_id == req_id)?;
         Some(
-            s.kv_cache_manager()
-                .blocks_for_context(shell_tokens(r.num_computed_tokens)) as u64,
+            s.kv_cache_manager().blocks_for_context(spec_shell_tokens(
+                r.num_computed_tokens,
+                self.spec[pool].as_ref(),
+            )) as u64,
         )
     }
 
