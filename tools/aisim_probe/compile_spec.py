@@ -38,6 +38,7 @@ def compile_spec(
     nextn: int = 0,
     kv_block_size: int | None = None,
     systems_path: str | None = None,
+    gemm_quant_mode: str | None = None,
 ) -> tuple[bytes, dict]:
     """Return (bincode spec bytes with systems_path cleared, metadata)."""
     import aisim_core
@@ -67,6 +68,8 @@ def compile_spec(
             nextn=nextn,
             kv_block_size=kv_block_size,
             systems_path=systems_path,
+            # e.g. "fp8": dynamic FP8 GEMMs on a BF16 checkpoint (coverage label *-fp8dyn).
+            **({"gemm_quant_mode": gemm_quant_mode} if gemm_quant_mode else {}),
         )
     finally:
         aisim_core.engine_spec_bincode_from_json = encode
@@ -81,6 +84,7 @@ def compile_spec(
         "moe_ep": moe_ep,
         "nextn": nextn,
         "kv_block_size": kv_block_size,
+        "gemm_quant_mode": gemm_quant_mode,
         **captured,
         "spec_sha256": hashlib.sha256(spec).hexdigest(),
         "spec_bytes": len(spec),
@@ -104,6 +108,7 @@ def main() -> int:
         default=os.environ.get("AICONFIGURATOR_SYSTEMS_PATH"),
         help="AIC systems root used to compile (default: $AICONFIGURATOR_SYSTEMS_PATH); cleared in the spec",
     )
+    parser.add_argument("--gemm-quant-mode", help='GEMM precision override, e.g. "fp8" (dynamic FP8)')
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
@@ -118,6 +123,7 @@ def main() -> int:
         nextn=args.nextn,
         kv_block_size=args.kv_block_size,
         systems_path=args.systems_path,
+        gemm_quant_mode=args.gemm_quant_mode,
     )
     args.out.write_bytes(spec)
     args.out.with_suffix(args.out.suffix + ".json").write_text(json.dumps(meta, indent=2) + "\n")

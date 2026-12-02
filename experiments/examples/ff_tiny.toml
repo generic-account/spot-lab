@@ -2,7 +2,7 @@
 # (data/: the first 120 s of the c131072 adapter output, written by make_slice.py).
 #
 #   python -m tools.planner plan   experiments/examples/ff_tiny.toml --out plans/ff_tiny
-#   python -m tools.planner run    plans/ff_tiny --runs runs/ff_tiny [--bin target/sim/spotlab-run]
+#   python -m tools.planner run    plans/ff_tiny --runs runs/ff_tiny [--bin bin/spotlab-run]
 #   python -m analysis ledger      runs/ff_tiny
 #   python -m analysis report      runs/ff_tiny --slo interactive --q-min 0.0
 #

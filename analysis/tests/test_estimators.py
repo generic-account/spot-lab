@@ -156,6 +156,58 @@ def test_first_order_known_answer():
     assert fo.tail_rate_uncovered == pytest.approx(1e-6) and fo.label == "first-order"
 
 
+def _fo_ledger(dc_by_cand, ff_cost_by_cand, n_reps=4, n_pairs=6):
+    rows = []
+    for c, base in ff_cost_by_cand.items():
+        for r in range(n_reps):
+            rows.append(_row(c, r, "failure_free", base, 1000, 1000, "FF",
+                             split="selection" if r < n_reps // 2 else "heldout"))
+        for j in range(n_pairs):
+            split = "selection" if j < n_pairs // 2 else "heldout"
+            for arm, cost, n in (("base", 50.0, 500), ("event", 50.0 + dc_by_cand[c], 490)):
+                rows.append(_row(c, j, "event_conditioned", cost, n, 500, "EC", split=split, pair_id=f"{c}-1-{j}",
+                                 arm=arm, k=1, t0_index=j))
+    return pd.DataFrame(rows)
+
+
+def test_first_order_regret():
+    # Failure-free a is cheaper (100 vs 110); each k=1 event costs a +40 and b +1; at r_1 T = 1
+    # event per window: J_a = 140/990, J_b = 111/990 → c_A = a, c_F = b, regret = 29/990.
+    df = _fo_ledger({"a": 40.0, "b": 1.0}, {"a": 100.0, "b": 110.0})
+    cell = {"key": "E", "ff_cell": "FF", "ec_cell": "EC"}
+    r = E.first_order_regret(df, cell, lambda c, cl: {1: 1.0 / 86400.0}, SLO, 0.9, resamples=200)
+    assert r.c_A == "a" and r.c_F == "b" and r.estimator == "first-order"
+    assert r.regret.value == pytest.approx(29.0 / 990.0)
+    assert r.p_differ == pytest.approx(1.0) and not r.cA_violates_qmin
+    # Low hazard: the failure-free choice stands, zero regret.
+    r = E.first_order_regret(df, cell, lambda c, cl: {1: 1e-3 / 86400.0}, SLO, 0.9, resamples=50)
+    assert r.c_A == r.c_F == "a" and r.regret.value == 0.0
+
+
+def test_spot_free_candidates_use_failure_free_rows():
+    # "od" (all on-demand) has failure-free rows only; a has k=1 pairs costing +40 per event.
+    df = _fo_ledger({"a": 40.0}, {"a": 100.0})
+    od = [_row("od", r, "failure_free", 120.0, 1000, 1000, "FF", split="selection" if r < 2 else "heldout",
+               aggregated_spot_fraction=0.0, aggregated_standby=0) for r in range(4)]
+    df["aggregated_spot_fraction"], df["aggregated_standby"] = 1.0, 0
+    df = pd.concat([df, pd.DataFrame(od)], ignore_index=True)
+    assert set(df.loc[E.spot_free_mask(df), "meta_candidate_key"]) == {"od"}
+    cell = {"key": "E", "ff_cell": "FF", "ec_cell": "EC"}
+    rk = lambda c, cl: {1: 2.0 / 86400.0} if c == "a" else None  # no refstats for "od"
+    fo = E.first_order_table(df, [cell], rk, SLO).set_index("meta_candidate_key")
+    assert fo.loc["od", "J"] == pytest.approx(0.12) and fo.loc["a", "J"] == pytest.approx(180.0 / 980.0)
+    r = E.first_order_regret(df, cell, rk, SLO, 0.9, resamples=50)
+    assert r.c_A == "a" and r.c_F == "od" and r.regret.value == pytest.approx(180.0 / 980.0 - 0.12)
+    # Long-horizon: failure-free rows of spot-free candidates stand in for the missing runs.
+    lh = pd.DataFrame([_row("a", r, "long_horizon", 150.0, 1000, 1000, "LH", "FF", n_sel=2) for r in range(4)])
+    lh["aggregated_spot_fraction"], lh["aggregated_standby"] = 1.0, 0
+    full = E.with_spot_free(pd.concat([df, lh], ignore_index=True))
+    sub = full[(full["mode"] == "long_horizon") & (full["meta_candidate_key"] == "od")]
+    assert len(sub) == 4 and (sub["meta_cell"] == "LH").all() and sub["spot_free_substitute"].all()
+    reg = E.regret(full, "LH", SLO, 0.9, resamples=50)
+    assert reg.c_F == "od"
+
+
 FAKE_REFSTATS = r'''
 import json, sys
 a = sys.argv[1:]

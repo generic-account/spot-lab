@@ -1,6 +1,7 @@
 """CLI: python -m analysis {ledger,report} <runs/<experiment>> ...
 
-`report` writes <runs>/report/{failure_free,long_horizon,regret,pareto,cvar,robustness}.csv and
+`report` writes <runs>/report/{failure_free,long_horizon,regret,pareto,cvar,robustness,first_order,
+regret_first_order}.csv and
 report.json (whatever the ledger supports: failure-free tables always; regret, Pareto, CVaR and
 robustness once failure-run modes exist).
 """
@@ -29,7 +30,8 @@ def ff_table(df: pd.DataFrame, slo: str, split: str = "selection") -> pd.DataFra
                "Q": E.Q_of(g, slo), "cost_per_rep": g["cost"].mean()}
         for m, q in (("ttft", 0.5), ("ttft", 0.99), ("e2e", 0.99)):
             rec[f"{m}_p{int(q * 100)}"] = H.quantile(H.merge(json.loads(s) for s in g[f"hist_{m}"]), q)
-        for k in [c for c in g.columns if c.startswith("aggregated_") or c.startswith("prefill_") or c.startswith("decode_")]:
+        for k in [c for c in g.columns if c in ("policy", "replace_at", "pd_ratio") or c.startswith("aggregated_")
+                  or c.startswith("prefill_") or c.startswith("decode_")]:
             rec[k] = g[k].iloc[0]
         out.append(rec)
     return pd.DataFrame(out)
@@ -87,11 +89,29 @@ def _rk_lookup(plan_dir: Path, refstats, analytic_rk: bool):
     return missing
 
 
+class MixedTimingModel(ValueError):
+    pass
+
+
+def check_timing_model(df: pd.DataFrame) -> None:
+    """One manifest timing model per experiment: a run that silently fell back to roofline
+    timing must not be compared with AISim-priced runs."""
+    if "timing_model" not in df.columns or not len(df):
+        return
+    for exp, g in df.groupby(df.get("experiment", pd.Series("", index=df.index)).fillna("")):
+        models = sorted(set(g["timing_model"].dropna().astype(str)))
+        if len(models) > 1:
+            raise MixedTimingModel(f"experiment {exp!r}: runs with timing models {models} "
+                                   f"({g['timing_model'].value_counts().to_dict()})")
+
+
 def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = None, refstats=None,
            analytic_rk: bool = False) -> dict:
     lp = runs / "ledger.parquet"
     df = L.build(runs)
+    check_timing_model(df)
     L.write(df, lp)
+    df = E.with_spot_free(df)  # all-on-demand candidates: failure-free rows stand in (no failure runs)
     out = runs / "report"
     out.mkdir(exist_ok=True)
     res = {"ledger_rows": len(df), "status": df["status"].value_counts().to_dict() if len(df) else {}}
@@ -133,6 +153,16 @@ def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = 
         fo = E.first_order_table(df, cells, rk_of, slo, resamples=resamples)
         fo.to_csv(out / "first_order.csv", index=False)
         res["first_order"] = fo.to_dict("records")
+        reg_fo = []
+        for cell in cells:
+            if cell.get("alt"):
+                continue
+            try:
+                reg_fo.append(E.first_order_regret(df, cell, rk_of, slo, q_min, resamples=resamples).as_dict())
+            except E.RefStatsError:
+                continue
+        pd.DataFrame(reg_fo).to_csv(out / "regret_first_order.csv", index=False)
+        res["regret_first_order"] = reg_fo
     (out / "report.json").write_text(json.dumps(res, indent=1, default=lambda x: None if isinstance(x, float) and math.isnan(x) else str(x)) + "\n")
     return res
 
