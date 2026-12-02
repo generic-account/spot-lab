@@ -298,6 +298,36 @@ def enumerate_candidates(spec: dict, ctx: Context) -> List[Candidate]:
     return out
 
 
+def dedup_on_demand(cands: List[Candidate], drop_opf_without_standby: bool = False) -> Tuple[List[Candidate], List[str]]:
+    """Spot-free candidates (no spot instances, no spot standby) behave identically under every
+    recovery policy: keep the first policy table (candidate key order) per fleet."""
+    keep, seen, log = [], set(), []
+    for c in sorted(cands, key=lambda c: c.key):
+        sb = sum(int(rc.standby) for rc in c.roles.values())
+        spot_active = sum(int(r.derived.get("spot_instances", 0)) for r in c.results.values())
+        # Standby is promoted only by overprovision_fallback, and only when spot actives can be
+        # noticed: elsewhere it is billed and never used (spotlab/src/policy/mod.rs).
+        if sb > 0 and (c.table["policy"] != "overprovision_fallback" or spot_active == 0):
+            log.append(f"standby_unused: {c.key} ({c.table['policy']}, standby {sb}, spot actives {spot_active})")
+            continue
+        if drop_opf_without_standby and sb == 0 and spot_active > 0 and c.table["policy"] == "overprovision_fallback":
+            # Without standby and with spot always available, OPF launches a spot replacement at
+            # the kill: identical to drain at the kill.
+            log.append(f"opf_without_standby: {c.key}")
+            continue
+        if c.spot_fleet() == 0:
+            fleet = canonical_json({r: c.table[r] for r in ("aggregated", "prefill", "decode") if r in c.table}
+                                   | {"pd_ratio": c.table.get("pd_ratio", "")})
+            if fleet in seen:
+                log.append(f"on_demand_duplicate: {c.key} ({c.table['policy']}"
+                           f"{'@' + c.table['replace_at'] if c.table.get('replace_at') else ''})")
+                continue
+            seen.add(fleet)
+        keep.append(c)
+    order = {c.key: i for i, c in enumerate(cands)}
+    return sorted(keep, key=lambda c: order[c.key]), log
+
+
 def apply_reduction(cands: List[Candidate], spec: dict, rules: List[dict]) -> Tuple[List[Candidate], List[str]]:
     """Structured budget reduction rules (schemas §5 [budget].reduction_rules), in order."""
     log = []
@@ -408,6 +438,17 @@ class Cell:
         With reference statistics (``ec_hazard``) the event arm's victim ages depend on the
         hazard process, so the key covers the full failure sections."""
         s = self.sections(not self.ec_hazard)
+        s["provider"] = self.base_provider or self.provider
+        s["ec"] = True
+        return id_of(s)
+
+    @property
+    def ec_base_key(self) -> str:
+        """Cell key of base arms: hazard-free even with reference statistics (a base arm has no
+        environment process, so it is shared by every hazard cell with the same failure-free
+        sections; pair ids use this key and the estimator joins event arms to base arms by
+        pair_id). Equals ``ec_key`` without reference statistics."""
+        s = self.sections(True)
         s["provider"] = self.base_provider or self.provider
         s["ec"] = True
         return id_of(s)
@@ -725,13 +766,19 @@ def ec_t0(rep_seed_: int, k: int, j: int, lo: float, hi: float) -> float:
 
 
 # ------------------------------------------------------------------------------ run configs
+def mixed_prefill(tm: dict) -> bool:
+    """[timing].mixed_prefill (default true, as in the run.v2 scheduler); feasibility uses the
+    same value to reject tuples without mixed-op coverage."""
+    return bool(tm.get("mixed_prefill", True))
+
+
 def scheduler_section(tm: dict, block_size: int) -> dict:
     return {
         "max_num_batched_tokens": int(tm.get("max_batched_tokens", 8192)),
         "max_num_seqs": int(tm.get("max_num_seqs", 256)),
         "policy": "fcfs",
         "enable_chunked_prefill": bool(tm.get("chunk_size", 1)),
-        "mix_prefill_with_decode": bool(tm.get("mixed_prefill", True)),
+        "mix_prefill_with_decode": mixed_prefill(tm),
         "block_size": int(block_size),
     }
 
@@ -747,10 +794,18 @@ def _role_engine(spec: dict, cand: Candidate, role: str, opts: Options) -> dict:
         "scheduler": scheduler_section(spec["timing"], int(spec["timing"].get("kv_block_size", 16))),
     }
     sha = d.get("spec_sha")
-    if opts.timing_dir and opts.systems and sha:
+    if opts.timing_dir or opts.systems:
+        # An [engine] without spec silently prices with IL's roofline: never let that happen
+        # when AISim timing was asked for.
+        if not (opts.timing_dir and opts.systems):
+            raise PlanError("--timing-dir and --systems go together (AISim spec + systems root)")
+        if not sha:
+            raise PlanError(f"{cand.key} {role}: no AISim spec sha (coverage tuple without compile.spec_sha256)")
         p = Path(opts.timing_dir) / f"{sha}.bin"
-        if p.exists():
-            e["spec"] = str(p.resolve())
+        if not p.exists():
+            raise PlanError(f"{cand.key} {role}: AISim spec {p} missing (compile it with "
+                            "tools/aisim_probe/compile_spec.py); the run would fall back to roofline timing")
+        e["spec"] = str(p.resolve())
     return e
 
 
@@ -773,10 +828,28 @@ def engine_section(spec: dict, cand: Candidate, opts: Options) -> dict:
     return eng
 
 
-def workload_section(spec: dict, opts: Options) -> dict:
+def splice_copies(duration_s: float, t_end_s: float, tail_s: float) -> int:
+    """`copies = "auto"`: enough spliced copies of a D-second trace to keep arrivals going over
+    [0, t_end + tail) (tail = the provider refund horizon: arch §6.2 runs on past t_end with
+    uncounted arrivals). Copy c is keyed by (rep seed, c), so runs with different t_end share the
+    common prefix of the arrival stream."""
+    return max(1, math.ceil((float(t_end_s) + float(tail_s)) / float(duration_s) - 1e-9))
+
+
+def workload_section(spec: dict, opts: Options, t_end_s: Optional[float] = None, tail_s: float = 0.0) -> dict:
     w = copy.deepcopy(spec["workload"])
     w["file"] = str(resolve(opts, w["file"]))
     comp = w.get("composition") or {"op": "replay"}
+    if comp.get("op") == "splice" and comp.get("copies") == "auto":
+        dur = C.workload_stats(w["file"]).get("duration_s")
+        if not dur or t_end_s is None:
+            raise PlanError("[workload] copies = 'auto' needs the workload meta duration_s and a run t_end")
+        comp["copies"] = splice_copies(float(dur), t_end_s, tail_s)
+    if comp.get("op") == "splice" and t_end_s is not None:
+        dur = C.workload_stats(w["file"]).get("duration_s")
+        if dur and int(comp["copies"]) * float(dur) < float(t_end_s) + tail_s - 1e-6:
+            raise PlanError(f"[workload] splice copies = {comp['copies']} x duration_s {dur:g} s does not cover "
+                            f"t_end + tail = {float(t_end_s) + tail_s:g} s; use copies = 'auto'")
     if comp.get("op") == "sessions":
         if comp.get("rate") == "calibrate":
             if opts.calibrated_rate is None:
@@ -793,6 +866,7 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
     w = spec["windows"]
     ff = mode == "failure_free"
     to = dict(spec.get("timeouts") or {})
+    cfg_provider = (cell.base_provider or cell.provider) if ff else cell.provider
     cfg = {
         "schema": "run.v2",
         "experiment": spec["name"],
@@ -800,11 +874,12 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
         "rep": int(rep),
         "split": split_of(rep, int(spec["runs"].get("n_selection", 1))),
         "seed_base": int(spec["runs"].get("seed_base", 0)),
-        "provider": (cell.base_provider or cell.provider) if ff else cell.provider,
+        "provider": cfg_provider,
         "zone": opts.zone,
         "pool_universe": pool_universe,
         "engine": engine_section(spec, cand, opts),
-        "workload": workload_section(spec, opts),
+        "workload": workload_section(spec, opts, t_end, max(refund_horizon_s(Path(cfg_provider)),
+                                                            float(w.get("t_sess_max_s", 3600.0)))),
         "windows": {"t_warm_s": float(w.get("t_warm_s", 0.0)), "t_end_s": float(t_end),
                     "t_sess_max_s": float(w.get("t_sess_max_s", 3600.0))},
         "slo": [_floats(s) for s in spec.get("slo", [])],
@@ -898,6 +973,8 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
     reduction_log: List[str] = []
     if reduction:
         feasible, reduction_log = apply_reduction(feasible, spec, reduction)
+    feasible, od_log = dedup_on_demand(feasible, bool((spec.get("search") or {}).get("_drop_opf_without_standby", False)))
+    reduction_log += od_log
     modes = spec["runs"]["modes"]
     failure_modes = [m for m in modes if m != "failure_free"]
     cells = expand_cells(spec, opts) if ("environment" in spec or not failure_modes) else []
@@ -960,13 +1037,16 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                     m.update(cell=cell.ff_key(cell.t_end_s), paired_cell=cell.key if failure_modes else "",
                              axes={k: v for k, v in cell.axes.items() if not k.startswith("environment.") or k == "environment.discount"})
                     add(cfg, m)
-            if "long_horizon" in modes and not cell.first_order_only:
+            # Spot-free candidates cannot be hit: their failure-mode runs equal the failure-free
+            # runs of the paired cell (same t_end and seeds); the estimators substitute those.
+            spot_free = cand.spot_fleet() == 0
+            if "long_horizon" in modes and not cell.first_order_only and not spot_free:
                 for rep in reps:
                     cfg = run_config(spec, cand, cell, "long_horizon", rep, universe, opts, cell.t_end_s)
                     m = base_meta(cand, cell, "long_horizon", rep)
                     m.update(cell=cell.key, ff_cell=cell.ff_key(cell.t_end_s), ec_cell=cell.ec_key)
                     add(cfg, m)
-            if "event_conditioned" in modes and not cell.alt:
+            if "event_conditioned" in modes and not cell.alt and not spot_free:
                 age_file = None
                 if cell.ec_hazard:
                     ref_cfg = run_config(spec, cand, cell, "long_horizon", 0, universe, opts, cell.t_end_s)
@@ -985,7 +1065,7 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                         rep = (j % max(n_sel, 1)) if split == "selection" else n_sel + ((j - half) % max(n_ho, 1))
                         t0 = ec_t0(rep_seed(seed_base, rep), int(k), j, lo, lo + period)
                         window = (t0 - h_ref, t0 + h_rec)  # arch §6.4 cost window
-                        pair_id = id_of({"cand": cand.key, "cell": cell.ec_key, "k": int(k), "j": j})
+                        pair_id = id_of({"cand": cand.key, "cell": cell.ec_base_key, "k": int(k), "j": j})
                         for arm in ("base", "event"):
                             cfg = run_config(spec, cand, cell, "event_conditioned", rep, universe, opts, window[1])
                             cfg["split"] = split
@@ -997,11 +1077,21 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                                     "h_rec_s": h_rec}
                             cfg["pair"] = dict(pair)  # run.v2 [pair] → manifest.pair
                             m = base_meta(cand, cell, "event_conditioned", rep)
-                            m.update(cell=cell.ec_key, ff_cell=cell.ff_key(cell.t_end_s), split=split,
+                            m.update(cell=cell.ec_key if arm == "event" else cell.ec_base_key,
+                                     ff_cell=cell.ff_key(cell.t_end_s), split=split,
                                      pair=dict(pair, cost_window=list(window)))
                             if age_file is not None:
                                 m["refstats"] = str(age_file)
                             add(cfg, m)
+    # Spliced workloads must cover every run's horizon (else the fleet idles after the last copy).
+    dur = ctx.workload.get("duration_s")
+    short = [r for r in runs.values() if (r.config["workload"].get("composition") or {}).get("op") == "splice"
+             and isinstance(r.config["workload"]["composition"].get("copies"), int) and dur
+             and r.config["workload"]["composition"]["copies"] * float(dur) < r.config["windows"]["t_end_s"]]
+    if short:
+        warnings.append(f"{len(short)} runs have t_end beyond the spliced workload (copies x duration_s = "
+                        f"{min(r.config['workload']['composition']['copies'] for r in short) * float(dur):g} s < t_end): "
+                        "no arrivals late in the window; use copies = 'auto'")
     # ---- write
     rdir = out / "runs"
     rdir.mkdir(exist_ok=True)
@@ -1037,6 +1127,7 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
         "cells": [{"key": c.key, "axes": c.axes, "alt": c.alt, "t_end_s": c.t_end_s,
                    "expected_losses": c.expected_losses, "regime_cycles": c.regime_cycles,
                    "first_order_only": c.first_order_only, "ff_cell": c.ff_key(c.t_end_s), "ec_cell": c.ec_key,
+                   "ec_base_cell": c.ec_base_key,
                    "h_per_instance_day": c.environment.get("h_per_instance_day"),
                    "fit": (c.environment.get("process") or {}).get("fit"),
                    "shape": c.environment.get("shape")} for c in all_cells],

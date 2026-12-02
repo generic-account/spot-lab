@@ -41,7 +41,8 @@ def _read_toml(p: Path):
 
 
 def candidate_columns(cand: dict) -> dict:
-    out = {"policy": cand.get("policy"), "pd_ratio": cand.get("pd_ratio") or ""}
+    out = {"policy": cand.get("policy"), "pd_ratio": cand.get("pd_ratio") or "",
+           "replace_at": cand.get("replace_at") or ""}
     for role in ("aggregated", "prefill", "decode"):
         rc = cand.get(role)
         if not rc:
@@ -138,6 +139,7 @@ def row_for_run(run_dir: Path, entry: Optional[dict] = None) -> dict:
             mode=m.get("mode"),
             rep=m.get("rep"),
             split=m.get("split"),
+            timing_model=(m.get("commits") or {}).get("timing_model") or m.get("timing_model"),
         )
         if row["status"] is None:
             row["status"] = m.get("status")

@@ -128,7 +128,7 @@ def test_memory_admission_serializes_large_runs(tmp_path, fake_bin, monkeypatch)
     for e in sorted(ev, key=lambda e: (e["t"], e["ev"] == "start")):
         running += 1 if e["ev"] == "start" else -1
         peak = max(peak, running)
-    assert peak == 1 and len([e for e in ev if e["ev"] == "start"]) == 4
+    assert peak == 1 and len([e for e in ev if e["ev"] == "start"]) == 6
 
 
 def test_est_rss_and_spsh_defaults():

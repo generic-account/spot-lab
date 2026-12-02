@@ -393,7 +393,7 @@ silicon_frac_min = 0.0               # sensitivity filter only; extrapolation is
 [workload]
 file = "data/workloads/mooncake-conv.request.jsonl.zst"
 form = "request"                     # "request" | "session"
-composition = { op = "splice", copies = 26, random_offset = true, ns_mode = "per_copy" }
+composition = { op = "splice", copies = "auto", random_offset = true, ns_mode = "per_copy" }   # copies: integer | "auto"
 # replay: composition = { op = "replay" }
 # session: composition = { op = "sessions", rate = "calibrate", reference_candidate = "<id>", utilization = 0.7 }
 
@@ -483,6 +483,7 @@ alternatives = { victim = ["count"], refund = ["none"], notice_lead_s = [30, 0],
   - Computed once per `env_id` from a reference fleet, namely the largest candidate fleet in the search space, so it is identical across candidates.
   - Failure-free runs use the same t_end as their paired environment cells.
   - Validation runs require a number.
+- **`copies = "auto"`** (splice). The planner writes, per run, the smallest integer with copies × duration_s ≥ t_end + provider refund horizon (the simulation runs on past t_end, §6.2). Copy c's offset is keyed by (rep seed, c), so runs of different length share the common arrival prefix. A numeric `copies` that does not cover a run's t_end yields a plan warning.
 - **`rate = "calibrate"`.**
   - λ_s = u · X_ref / E[offered tokens per session], where X_ref is the completed-token throughput of `reference_candidate` in a failure-free open-loop saturation run (arrivals = 2× capacity) on rep 0.
   - λ_s is recorded in the manifest.

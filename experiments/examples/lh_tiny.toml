@@ -38,7 +38,7 @@ silicon_frac_min = 0.0
 [workload]
 file = "experiments/examples/data/mooncake-conversation-slice120.c131072.jsonl"
 form = "request"
-composition = { op = "splice", copies = 6, random_offset = true, ns_mode = "per_copy" }
+composition = { op = "splice", copies = "auto", random_offset = true, ns_mode = "per_copy" }
 
 [windows]
 t_warm_s = 0
