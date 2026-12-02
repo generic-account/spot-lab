@@ -44,6 +44,15 @@ on_demand_guaranteed = false    # on-demand capacity not guaranteed without rese
 # should be treated as UNVERIFIED for that type.
 # ---------------------------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------------------------
+# Weight source (`weight_source_gbps`, optional): measured per-client object-store -> instance
+# throughput of one weight load with a tuned streaming loader (Run:ai Model Streamer, ~4 GiB
+# chunks, concurrency ceil(GB/4)); data/lifecycle/lifecycle_constants.json
+# weight_source_GBps.per_instance_default_GBps x 8: p5 family / g6e.48xlarge / g7e.24-48xlarge
+# 6 GB/s, g6e.12xlarge 5 GB/s, g6e.4xlarge 2.1 GB/s (AWS EKS doc: 10.4 GB in 5.02 s). Other types:
+# UNKNOWN (left out; the driver then defaults to 48 Gbps, bounded by the NIC anyway).
+# ---------------------------------------------------------------------------------------------
+
 # ---- H100 / H200 (NVLink) -------------------------------------------------------------------
 
 [[instance_type]]
@@ -57,6 +66,7 @@ nic_protocol_cap_gbps = { ip = 800, rdma = 3200 }   # IP up to 800 Gbps (100 Gbp
 burst = { baseline_gbps = 3200, burst_gbps = 3200, burst_s = 0 }
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25, rdma = 400 }
 on_demand_per_hour = 55.04
+weight_source_gbps = 48
 
 [[instance_type]]
 name = "p5en.48xlarge"
@@ -68,6 +78,7 @@ nic_total_gbps = 3200
 # nic_protocol_cap_gbps: UNKNOWN (IP cap for p5en not documented in arch §12.4)
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }   # rdma single-flow: UNKNOWN
 on_demand_per_hour = 63.296
+weight_source_gbps = 48
 
 [[instance_type]]
 name = "p5e.48xlarge"
@@ -78,6 +89,7 @@ intra_node = "nvlink"
 nic_total_gbps = 3200
 # nic_protocol_cap_gbps: UNKNOWN
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
+weight_source_gbps = 48
 # on_demand_per_hour: UNKNOWN — p5e has no public on-demand price in od.json (capacity blocks
 # only). Unpriced types are rejected by CatalogPricing::check_priced; use p5en for H200 runs.
 
@@ -122,6 +134,7 @@ nic_total_gbps = 20             # sustained
 # nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
 on_demand_per_hour = 3.00424
+weight_source_gbps = 16.8
 
 [[instance_type]]
 name = "g6e.8xlarge"
@@ -155,6 +168,7 @@ nic_total_gbps = 100
 # nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
 on_demand_per_hour = 10.49264
+weight_source_gbps = 40
 
 [[instance_type]]
 name = "g6e.24xlarge"
@@ -177,6 +191,7 @@ nic_total_gbps = 400
 # nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
 on_demand_per_hour = 30.13118
+weight_source_gbps = 48
 
 # ---- RTX PRO 6000 Server 96 GB (g7e, PCIe, no NVLink) ---------------------------------------
 # EFA from g7e.8xlarge; RDMA caps UNKNOWN (left out). All g7e NIC figures are sustained per od.json.
@@ -235,6 +250,7 @@ nic_total_gbps = 800
 # nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
 on_demand_per_hour = 16.57216
+weight_source_gbps = 48
 
 [[instance_type]]
 name = "g7e.48xlarge"
@@ -246,3 +262,4 @@ nic_total_gbps = 1600
 # nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
 on_demand_per_hour = 33.14432
+weight_source_gbps = 48

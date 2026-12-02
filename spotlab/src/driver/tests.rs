@@ -1537,6 +1537,28 @@ fn concurrent_weight_loads_share_the_source() {
     assert!(close(d.flows()[0].end.unwrap(), 16.0), "{:?}", d.flows());
 }
 
+/// `aggregate_gbps = "inf"` (S3-like): no shared store bottleneck, so two concurrent loads each
+/// run at their per-client cap (5 GB/s: 2 s), not half of a shared edge.
+#[test]
+fn infinite_aggregate_source_does_not_couple_loads() {
+    let mut f = flow_fx(
+        vec![active(Market::Spot), active(Market::Spot), active(Market::OnDemand)],
+        vec![ev(1, 10.0, spot_pool(), 1.0)],
+    );
+    f.net = Some((100e9, 100e9, f64::INFINITY));
+    f.load = WeightLoad::Flow {
+        bytes: 10_000_000_000,
+        cap_bytes_per_s: Some(5e9),
+        deser_s: 1.0,
+    };
+    let d = driver(f, Box::new(Drain::default())).run().unwrap().driver;
+    let fl = d.flows();
+    assert_eq!(fl.len(), 2);
+    for x in fl {
+        assert!(close(x.start, 15.0) && close(x.end.unwrap(), 17.0), "{fl:?}");
+    }
+}
+
 /// A notice during the weight load cancels its flow; the instance never serves.
 #[test]
 fn notice_during_weight_load_cancels_the_flow() {

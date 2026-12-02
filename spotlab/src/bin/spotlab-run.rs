@@ -14,37 +14,12 @@
 
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::time::Instant;
 
-use inference_lab::compute::StepPricer;
 use serde_json::json;
-use spotlab::driver::build::{build_driver, event_summary, manifest, pair_block};
+use spotlab::driver::build::{build_driver, event_summary, load_pricers, manifest, pair_block};
 use spotlab::driver::config::RunConfig;
 use spotlab::driver::record::{write_artifacts, write_json};
-
-#[cfg(feature = "aisim")]
-fn pricer(cfg: &RunConfig, base: &Path) -> Result<(Option<Arc<dyn StepPricer>>, String), String> {
-    match (&cfg.engine.spec, &cfg.engine.systems) {
-        (Some(spec), Some(systems)) => {
-            let p = spotlab::pricer::AisimPricer::from_spec_file(
-                &spotlab::driver::config::resolve(base, spec),
-                &spotlab::driver::config::resolve(base, systems),
-            )?;
-            Ok((Some(Arc::new(p)), "aisim".into()))
-        }
-        (None, None) => Ok((None, "roofline".into())),
-        _ => Err("[engine] needs both spec and systems (or neither)".into()),
-    }
-}
-
-#[cfg(not(feature = "aisim"))]
-fn pricer(cfg: &RunConfig, _base: &Path) -> Result<(Option<Arc<dyn StepPricer>>, String), String> {
-    if cfg.engine.spec.is_some() {
-        return Err("[engine].spec needs the `aisim` feature".into());
-    }
-    Ok((None, "roofline".into()))
-}
 
 fn peak_rss_kib() -> Option<u64> {
     let s = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -61,8 +36,11 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     let cfg = RunConfig::from_toml_str(&text).map_err(|e| format!("{}: {e}", cfg_path.display()))?;
     let raw: toml::Value = toml::from_str(&text).map_err(|e| e.to_string())?;
     let base = std::env::current_dir().map_err(|e| e.to_string())?;
-    let (pricer, timing_model) = pricer(&cfg, &base)?;
-    let (driver, info) = build_driver(&cfg, &base, pricer)?;
+    let (pricers, timing_model) = load_pricers(&cfg, &base)?;
+    let (driver, info) = build_driver(&cfg, &base, &pricers)?;
+    for w in &info.warnings {
+        eprintln!("warning: {w}");
+    }
     let out_run = driver.run()?;
     let d = &out_run.driver;
     let with_requests = cfg.runs.artifacts.requests == "full";

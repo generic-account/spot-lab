@@ -17,6 +17,10 @@ required-features = ["aisim"]
 name = "spotlab-run"
 path = "src/bin/spotlab-run.rs"
 
+[[bin]]
+name = "spotlab-refstats"
+path = "src/bin/spotlab-refstats.rs"
+
 [dependencies]
 # IL's jemalloc feature owns #[global_allocator]; never enable aisim-core/jemalloc.
 inference-lab = { path = "..", default-features = false, features = ["jemalloc"] }
