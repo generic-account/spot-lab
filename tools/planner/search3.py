@@ -288,7 +288,7 @@ def weight_source_rate(spec: dict, t: C.InstanceType) -> tuple:
     by = (((spec.get("_defaults_doc") or {}).get("network") or {}).get("weight_source_per_client_gbps") or {}) \
         .get("by_instance") or {}
     nw = spec.get("network") or {}
-    vals = nw.get("weight_source_per_client_gbps", nw.get("weight_source_gbps", ["catalog"]))
+    vals = nw.get("weight_source_per_client_gbps", ["catalog"])
     out = []
     for v in as_list(vals if vals is not None else ["catalog"]):
         if v == "per_instance":

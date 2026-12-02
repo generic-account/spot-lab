@@ -65,7 +65,7 @@ pub struct BuildInfo {
     pub weight_load: Vec<Value>,
     /// Per role: the resolved engine (manifest `components.engine`).
     pub engines: Vec<Value>,
-    /// Configuration warnings (manifest `warnings`), e.g. deprecated keys.
+    /// Configuration warnings (manifest `warnings`).
     pub warnings: Vec<String>,
     /// Resolved P/D hand-off routing (manifest `components.handoff`).
     pub handoff: Value,
@@ -414,8 +414,7 @@ pub fn build_driver(
     if !(cfg.network.deser_gbps > 0.0) {
         return Err("network.deser_gbps must be > 0".into());
     }
-    let (wsrc, wsrc_warning) = cfg.network.weight_source()?;
-    warnings.extend(wsrc_warning);
+    let wsrc = cfg.network.weight_source();
     let aggregate = gbps_to_bytes(wsrc.aggregate_gbps.gbps()) * eff;
     let mut handoff = handoff_net(&cfg.network.handoff_protocol, &plans, eff)?;
     warnings.extend(handoff.warnings.iter().cloned());

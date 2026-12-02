@@ -1,6 +1,6 @@
 //! `spotlab-run` / `spotlab-refstats` end to end (IL roofline timing): per-role P/D engines
 //! with different GPUs, `hardware = "auto"` on the g6e / g7e shapes, the weight-source
-//! semantics (per-client / aggregate, deprecated alias), and `refstats.v1`.
+//! semantics (per-client / aggregate, removed alias), and `refstats.v1`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -287,20 +287,19 @@ tp = 4
 replicas = 4
 spot_fraction = 0.5"#;
 
-/// Weight source: the deprecated alias is per-client with no aggregate and warns; an explicit
-/// finite aggregate is a shared edge; the per-client cap enters the flow cap.
+/// Weight source: a per-client cap with no aggregate enters the flow cap; an explicit finite
+/// aggregate is a shared edge; the removed `weight_source_gbps` alias is rejected.
 #[test]
 fn weight_source_semantics_in_the_manifest() {
     let dir = tmp("wsrc");
     let engine = format!("hardware = \"h100\"\nkv_blocks = 4000\n{SCHED}");
     let ev = r#"availability = "windowed"
 process = { name = "scripted", events = [ { event_id = 5, t_s = 20.0, pool = "p5.48xlarge|us-east-1a|spot", severity = { kind = "fraction", value = 1.0 } } ] }"#;
-    let out = dir.join("alias");
-    run(&config(&dir, &engine, P5_AGG, "weight_source_gbps = 80\ndeser_gbps = 1000", ev), &out);
+    let out = dir.join("per_client");
+    let net = "weight_source = { per_client_gbps = 80 }\ndeser_gbps = 1000";
+    run(&config(&dir, &engine, P5_AGG, net, ev), &out);
     let m = json(&out.join("manifest.json"));
-    let warnings = m["warnings"].as_array().unwrap();
-    assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].as_str().unwrap().contains("deprecated"));
+    assert!(m["warnings"].as_array().unwrap().is_empty());
     let wl = &m["components"]["weight_load"][0];
     assert_eq!(wl["per_client_from"], "config");
     assert_eq!(wl["per_client_bytes_per_s"], 10e9);
@@ -321,8 +320,8 @@ process = { name = "scripted", events = [ { event_id = 5, t_s = 20.0, pool = "p5
     let bytes = wl["bytes"].as_f64().unwrap();
     assert!((wl["idle_load_s"].as_f64().unwrap() - bytes / 1e9).abs() < 1e-6);
     assert!(m["warnings"].as_array().unwrap().is_empty());
-    let both = "weight_source_gbps = 80\nweight_source = { per_client_gbps = 1 }";
-    assert!(!try_run(&config(&dir, &engine, P5_AGG, both, ev), &dir.join("bad")));
+    let alias = "weight_source_gbps = 80\ndeser_gbps = 1000";
+    assert!(!try_run(&config(&dir, &engine, P5_AGG, alias, ev), &dir.join("bad")));
     cleanup(&dir);
 }
 

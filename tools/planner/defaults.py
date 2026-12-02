@@ -155,8 +155,6 @@ def apply(spec: dict, defaults: dict, model: Optional[str] = None, backend: Opti
     for section in ("lifecycle", "network"):
         tbl = spec.setdefault(section, {})
         for key in sorted(defaults.get(section) or {}):
-            if section == "network" and key.startswith("weight_source_") and "weight_source_gbps" in tbl:
-                continue  # deprecated alias: per_client = value, aggregate = "inf"
             rng = param_range(defaults, section, key, model, backend)
             if rng is None:
                 continue

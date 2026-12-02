@@ -838,22 +838,20 @@ def _rate(v, words, what: str):
 
 def network_section(n: dict) -> dict:
     """experiment [network] (one cell) → run.v2 [network]: `weight_source = { per_client_gbps,
-    aggregate_gbps }`. The deprecated `weight_source_gbps = x` means per-client x with an
-    unbounded aggregate; defaults: per_client "catalog", aggregate "inf". `handoff_protocol`
+    aggregate_gbps }`; defaults: per_client "catalog", aggregate "inf". `handoff_protocol`
     (P/D hand-offs over the instance NICs) defaults to "auto" and may be a sweep axis."""
     n = dict(n)
-    old = n.pop("weight_source_gbps", None)
+    if "weight_source_gbps" in n:
+        raise PlanError("[network].weight_source_gbps was removed: use weight_source_per_client_gbps "
+                        "(aggregate: weight_source_aggregate_gbps, default \"inf\")")
     pc = n.pop("weight_source_per_client_gbps", None)
     ag = n.pop("weight_source_aggregate_gbps", None)
     ws = n.pop("weight_source", None)
-    given = [x is not None for x in (old, ws)] + [pc is not None or ag is not None]
-    if sum(given) > 1:
+    if ws is not None and (pc is not None or ag is not None):
         raise PlanError("[network]: use weight_source_per_client_gbps / weight_source_aggregate_gbps "
-                        "(or the run-form weight_source table), not the deprecated weight_source_gbps as well")
+                        "or the run-form weight_source table, not both")
     if ws is not None:
         pc, ag = ws.get("per_client_gbps"), ws.get("aggregate_gbps")
-    elif old is not None:
-        pc, ag = old, "inf"
     n["weight_source"] = {"per_client_gbps": _rate("catalog" if pc is None else pc, PER_CLIENT_WORDS, "weight_source_per_client_gbps"),
                           "aggregate_gbps": _rate("inf" if ag is None else ag, AGGREGATE_WORDS, "weight_source_aggregate_gbps")}
     for k in NETWORK_FLOATS & set(n):

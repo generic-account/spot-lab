@@ -256,7 +256,7 @@ policy = ["drain"]
 [lifecycle]
 boot_s = [120]
 [network]
-weight_source_gbps = [10]
+weight_source_per_client_gbps = [10]
 [environment]
 process = { name = "regime_compound_k2", fit = "FIT" }
 h_per_instance_day = [0.001, 10]
@@ -442,13 +442,14 @@ def test_network_weight_source_section():
     ns = P.network_section
     assert ns({"deser_gbps": 40}) == {"deser_gbps": 40.0, "handoff_protocol": "auto",
                                       "weight_source": {"per_client_gbps": "catalog", "aggregate_gbps": "inf"}}
-    # Deprecated alias: per-client value, unbounded aggregate.
-    assert ns({"weight_source_gbps": 10})["weight_source"] == {"per_client_gbps": 10.0, "aggregate_gbps": "inf"}
+    # The removed alias is an error.
+    with pytest.raises(P.PlanError, match="removed"):
+        ns({"weight_source_gbps": 10})
     assert ns({"weight_source_per_client_gbps": 48, "weight_source_aggregate_gbps": 80})["weight_source"] == \
         {"per_client_gbps": 48.0, "aggregate_gbps": 80.0}
     assert ns({"weight_source": {"per_client_gbps": "catalog", "aggregate_gbps": 5}})["weight_source"]["aggregate_gbps"] == 5.0
-    with pytest.raises(P.PlanError, match="deprecated"):
-        ns({"weight_source_gbps": 10, "weight_source_aggregate_gbps": 80})
+    with pytest.raises(P.PlanError, match="not both"):
+        ns({"weight_source": {"per_client_gbps": 10}, "weight_source_aggregate_gbps": 80})
     with pytest.raises(P.PlanError, match="aggregate"):
         ns({"weight_source_aggregate_gbps": "catalog"})
     with pytest.raises(P.PlanError, match="> 0"):
@@ -722,8 +723,6 @@ def test_defaults_resolution():
     assert lc["promotion_latency_s"] == [5.0] and lc["standby_weights_resident"] == [True]
     assert nw["deser_gbps"] == [40, 200.0] and nw["weight_source_per_client_gbps"] == [4.0, "per_instance"]
     assert nw["weight_source_aggregate_gbps"] == ["inf"]
-    old = DF.apply({"model": "llama-3.1-8b", "network": {"weight_source_gbps": [10]}}, DEFAULTS)["network"]
-    assert "weight_source_per_client_gbps" not in old and old["weight_source_gbps"] == [10]
     with pytest.raises(ValueError, match="cold"):
         DF.apply({"model": "m", "lifecycle": {"boot_s": "cold"}}, DEFAULTS)
     assert DF.per_instance_gbps(DEFAULTS, ["p5.48xlarge"]) == 48.0

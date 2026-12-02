@@ -1,9 +1,9 @@
 //! The single-run config `run.v2` (schemas §6.1: "the expanded single-run config").
 //!
-//! The planner (not yet written) expands an `experiment.v2` spec (schemas §5) into one of these per
+//! The planner (`tools/planner`) expands an `experiment.v3` spec (schemas §5) into one of these per
 //! run: every sweep axis is a scalar here. Sections mirror §5; `[engine]` carries the IL-specific
-//! pins that `spotlab-ff` reads (model TOML, IL hardware, KV capacity, AISim spec, scheduler,
-//! router), so a failure-free `spotlab-run` and `spotlab-ff` can run the same configuration.
+//! pins that `spotlab-run --mode ff` reads (model TOML, IL hardware, KV capacity, AISim spec,
+//! scheduler, router), so a run.v2 failure-free run and `--mode ff` can run the same configuration.
 //!
 //! ```toml
 //! schema = "run.v2"
@@ -188,9 +188,6 @@
 //! * `aggregate_gbps`: capacity of one shared store edge every `wl:` flow crosses. `"inf"` = no
 //!   shared bottleneck (S3-like object store); a number models a provisioned shared store
 //!   (FSx / EFS / NFS / registry), so concurrent replacements contend.
-//! * DEPRECATED: `weight_source_gbps = X` is accepted as
-//!   `weight_source = { per_client_gbps = X, aggregate_gbps = "inf" }` and adds a warning to the
-//!   manifest's `warnings` (and stderr). Giving both keys is an error.
 //!
 //! The manifest's `components.weight_load` gives per role `per_client_bytes_per_s`,
 //! `per_client_from` (`"config"` | `"catalog"` | `"default"`), `aggregate_bytes_per_s` (null =
@@ -496,9 +493,10 @@ fn d_mode() -> String {
     "failure_free".into()
 }
 
-/// IL-specific pins (the fields `spotlab-ff` reads). `hardware`, `kv_blocks`, `spec`, `systems`
-/// and `scheduler` may be overridden per P/D role by `[engine.prefill]` / `[engine.decode]` (see
-/// [`EngineConfig::for_role`]); the effective per-role values are a [`RoleEngine`].
+/// IL-specific pins (the fields `spotlab-run --mode ff` reads). `hardware`, `kv_blocks`, `spec`,
+/// `systems` and `scheduler` may be overridden per P/D role by `[engine.prefill]` /
+/// `[engine.decode]` (see [`EngineConfig::for_role`]); the effective per-role values are a
+/// [`RoleEngine`].
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineConfig {
@@ -805,10 +803,6 @@ pub struct Network {
     /// Weight source: per-client cap and optional shared-store aggregate (see [`WeightSource`]).
     #[serde(default)]
     pub weight_source: Option<WeightSource>,
-    /// DEPRECATED alias: `weight_source_gbps = X` means
-    /// `weight_source = { per_client_gbps = X, aggregate_gbps = "inf" }` (manifest warning).
-    #[serde(default)]
-    pub weight_source_gbps: Option<f64>,
     #[serde(default = "d_deser")]
     pub deser_gbps: f64,
     /// Parallel streams of a weight-load flow: an integer, or `"auto"` (default) =
@@ -1001,30 +995,9 @@ impl Aggregate {
 }
 
 impl Network {
-    /// The effective weight source, and a deprecation warning when the `weight_source_gbps`
-    /// alias was used. Both keys at once are an error.
-    pub fn weight_source(&self) -> Result<(WeightSource, Option<String>), String> {
-        match (self.weight_source, self.weight_source_gbps) {
-            (Some(_), Some(_)) => Err(
-                "network: weight_source and the deprecated weight_source_gbps are exclusive"
-                    .into(),
-            ),
-            (Some(w), None) => Ok((w, None)),
-            (None, None) => Ok((WeightSource::default(), None)),
-            (None, Some(x)) => {
-                positive("network.weight_source_gbps", x)?;
-                Ok((
-                    WeightSource {
-                        per_client_gbps: PerClient::Gbps(x),
-                        aggregate_gbps: Aggregate::Inf,
-                    },
-                    Some(format!(
-                        "network.weight_source_gbps is deprecated: read as weight_source = \
-                         {{ per_client_gbps = {x}, aggregate_gbps = \"inf\" }}"
-                    )),
-                ))
-            }
-        }
+    /// The effective weight source (default: catalog per-client, no shared edge).
+    pub fn weight_source(&self) -> WeightSource {
+        self.weight_source.unwrap_or_default()
     }
 }
 
@@ -1086,7 +1059,6 @@ impl Default for Network {
     fn default() -> Self {
         Network {
             weight_source: None,
-            weight_source_gbps: None,
             deser_gbps: d_deser(),
             parallel_streams: d_streams(),
             burst_s: None,
@@ -1457,7 +1429,6 @@ impl RunConfig {
                 self.workload.form
             ));
         }
-        self.network.weight_source()?;
         if let Some(p) = &self.candidate.scheduler_profile {
             if p != "kv_derived" {
                 return Err(format!(
@@ -1568,16 +1539,16 @@ mod tests {
         assert!(n.protocol_flow_cap().is_err());
     }
 
-    fn ws(s: &str) -> Result<(WeightSource, Option<String>), String> {
+    fn ws(s: &str) -> Result<WeightSource, String> {
         toml::from_str::<Network>(s)
             .map_err(|e| e.to_string())
-            .and_then(|n| n.weight_source())
+            .map(|n| n.weight_source())
     }
 
     #[test]
-    fn weight_source_forms_and_deprecated_alias() {
+    fn weight_source_forms() {
         // Default: catalog per-client, no shared edge.
-        let (w, warn) = ws("").unwrap();
+        let w = ws("").unwrap();
         assert_eq!(
             w,
             WeightSource {
@@ -1585,28 +1556,23 @@ mod tests {
                 aggregate_gbps: Aggregate::Inf
             }
         );
-        assert!(warn.is_none());
-        let (w, _) = ws("weight_source = { per_client_gbps = 40, aggregate_gbps = 200.5 }").unwrap();
+        let w = ws("weight_source = { per_client_gbps = 40, aggregate_gbps = 200.5 }").unwrap();
         assert_eq!(w.per_client_gbps, PerClient::Gbps(40.0));
         assert_eq!(w.aggregate_gbps, Aggregate::Gbps(200.5));
-        let (w, _) =
+        let w =
             ws("weight_source = { per_client_gbps = \"catalog\", aggregate_gbps = \"inf\" }").unwrap();
         assert_eq!(w, WeightSource::default());
-        let (w, _) = ws("weight_source = { aggregate_gbps = inf }").unwrap();
+        let w = ws("weight_source = { aggregate_gbps = inf }").unwrap();
         assert_eq!(w.aggregate_gbps.gbps(), f64::INFINITY);
-        // The alias is per-client with no aggregate, and warns.
-        let (w, warn) = ws("weight_source_gbps = 80").unwrap();
-        assert_eq!(w.per_client_gbps, PerClient::Gbps(80.0));
-        assert_eq!(w.aggregate_gbps, Aggregate::Inf);
-        assert!(warn.unwrap().contains("deprecated"));
         for bad in [
+            // The removed `weight_source_gbps` alias is an unknown key now.
+            "weight_source_gbps = 80",
             "weight_source_gbps = 80\nweight_source = { per_client_gbps = 1 }",
             "weight_source = { per_client_gbps = \"inf\" }",
             "weight_source = { aggregate_gbps = \"catalog\" }",
             "weight_source = { per_client_gbps = 0 }",
             "weight_source = { aggregate_gbps = -1 }",
             "weight_source = { per_client = 1 }",
-            "weight_source_gbps = 0",
         ] {
             assert!(ws(bad).is_err(), "{bad}");
         }
