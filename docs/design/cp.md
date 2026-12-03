@@ -1,36 +1,41 @@
 # Design: context parallelism (CP): decode CP (DCP) and prefill CP (PCP)
 
-Status: **rev. 2, implementation-ready, for adversarial review.** Companion to docs/design/pp.md, which owns multi-instance replicas. The rule is still to model only what a shipping engine runs (AGENTS.md), labeled by engine, vLLM 0.32-class by default.
+Status: **rev. 3, for a confirm review.**
+- **Slice 1, aggregated vLLM DCP,** is specified to implementation level (§3–§9) and can start once the confirm review passes.
+- **Slices 2–4 (P/D DCP, PCP, cross-instance PCP)** are specified with explicit gates and are **not built** (§10).
+- Companion to docs/design/pp.md, which owns multi-instance replicas.
+- The rule is to model only what a shipping engine runs (AGENTS.md), labeled by engine, vLLM 0.32-class by default.
 
 **Changelog**
 
-- **rev. 2 (2026-12-03).** The owner wants CP built.
-  - Re-researched every engine against the v0.32.0 source and cited it (§1).
-  - Corrected v1:
-    - vLLM DCP is GQA **and** MLA, not "a later axis".
-    - vLLM PCP is MLA-only through the V2 model runner, uses a zigzag split ("DualChunkSwap") with an all-gather of KV, and in P/D may only be a KV producer.
-    - The AISim↔SGLang mapping is fixed: attention tp = 1.
-    - AISim prices vLLM DCP natively.
-  - New in rev. 2:
-    - DCP is the first-class deliverable (§2).
-    - AISim patch A2 prices vLLM PCP with vLLM kernels; the SGLang "Path V" proxy is dropped (§4).
-    - Full contracts, the work-package list, validation points and experiments (§9–§12).
+- **rev. 3 (2026-12-03).** Answers the Codex review of rev. 2 (4802ba2) finding by finding (Appendix A).
+  - **Slicing.** Aggregated DCP is slice 1. P/D DCP is deferred behind a block-geometry and connector gate (C1). PCP becomes "designed, not built": rev. 2's A2 did not implement vLLM PCP timing (C2), and §10.2 gives a redesign (A2′, per-rank composition).
+  - **Block geometry** is specified as three separate quantities: the physical kernel block, the scheduler/hash span, and the transfer mapping. FlashMLA's block is 64.
+  - **Timing.** DCP collective dtypes are stated as AISim actually emits them. The pricing is checked against a per-request slowest-rank rule. `a2a` is unavailable. The timing audit records measured/fallback/extrapolated contributions at the actual lookup shapes.
+  - **Capacity** comes from integer blocks on the tightest rank. CP migration is disabled.
+  - **Support matrix:** `cp_support.toml` lists runnable tuples, versioned and failing closed.
+  - **Validation** separates structural audits, capacity checks and a measured gate, so it cannot pass the wrong mechanism.
+  - **Experiments:** AWS feasibility gates (p5e is unpriced; g6e is marginal) and a matched failure comparison.
+  - **Contracts:** exact identity contracts and a timing-artifact binding check.
+  - **WPs:** reordered, with P4 before P1, and V-owners named.
+- **rev. 2 (4802ba2).**
+  - Re-researched every engine against vLLM v0.32.0 source. DCP became first-class.
+  - Proposed patch A2 for vLLM PCP. Superseded in rev. 3: it priced the wrong graph.
 - **v1 (draft).** Prefill CP via SGLang P/D pools only; recommended deferral.
 
-Legend: [U] unverified; [approx] back-of-envelope; file paths are at the cited tag.
+Legend: [U] unverified; [approx] back-of-envelope; file paths are at the cited tag; "AIC" = AISim's Python SDK and Rust perfmodel at 8d4c500 + A1.
 
 ---
 
-## 0. Decisions in one table
+## 0. Decisions
 
-| Item | Decision | Build |
-|---|---|---|
-| **vLLM DCP** (decode CP; KV striped across TP ranks; no extra GPUs) | **In scope, headline-eligible.** Aggregated and decode roles. MLA models (DCP ≤ TP) and GQA models with TP > KV heads (DCP ≤ TP/H). Timing: AISim native (`dcp_size`), composed from silicon ops, labeled `dcp_composed`. | Now: WPs R1–R3, P1–P5 |
-| **vLLM PCP** (prefill CP; extra GPUs; zigzag + KV all-gather) | **In scope, sensitivity-labeled.** P/D prefill role only, MLA models only, DCP = 1 on that role. Timing: AISim + patch **A2** (`cp_style = allgather` for backend vllm), labeled `pcp_composed_a2`. | Intra-instance shapes: now. Cross-instance shapes (the only ones that fit flagship MLA models on AWS 8-GPU nodes): spec done here, build **gated on pp.md replica groups (PP is held)** |
-| **SGLang prefill CP** (GQA zigzag / DSA interleave, incl. DeepSeek-V4) | **Not built.** It requires an all-SGLang deployment (SGLang decode, scheduler and radix-cache semantics); mixing SGLang prefill with vLLM decode is not a shipped deployment. It is listed as the only CP route for DeepSeek-V4 (OQ 3). | — |
-| **TRT-LLM Helix** (decode KV sharding, Blackwell, MNNVL) | Out: Blackwell only, not in the AWS catalog, and TRT-LLM is avoided on PCIe (arch §12.5). | — |
-| **Cross-node CP over ENA/EFA on small instances** | Out: no engine ships it. Meta's ring-CP is a research system (§1.5). | — |
-| **Ring attention PCP** (partial KV) | Out: vLLM docs describe it, but none is merged at 0.32 (§1.1). | — |
+| Slice | Item | Decision | Status |
+|---|---|---|---|
+| **1** | **vLLM DCP, aggregated role** (KV striped across TP ranks; no extra GPUs) | GQA with TP > H, and MLA. Timing from AIC's native `dcp_size` composition, labeled `dcp_composed`. **Non-headline until the measured gate M1 passes** (§8). | **Build after the confirm review** (§11.1) |
+| 2 | vLLM DCP in P/D (decode role) | Needs per-role scheduler spans, a hash-granularity bridge and NIXL rank mapping (§10.1). | Designed; gated on the G-PD test |
+| 3 | vLLM PCP (P/D prefill role, MLA) | Rev. 2's A2 is withdrawn. Redesign A2′ = IL-side per-rank composition (§10.2). | **Designed, not built**; gated on G-PCP |
+| 4 | Cross-instance PCP (2× p5en over EFA) | Behind pp.md replica groups (PP is held), plus a placement-aware link model (§10.3). | Designed; behind PP |
+| — | SGLang prefill/decode CP, TRT-LLM Helix, ring PCP, cross-node CP on small instances | Out (§1, §2). SGLang CP is the only route to DeepSeek-V4 CP (OQ 3). | — |
 
 ---
 
@@ -95,9 +100,9 @@ Sources: `https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/<path>`.
 - **Split (A2 question, settled).** `_iter_rank_chunks` (:235) cuts each prefill into 2·PCP chunks; rank r takes chunks r and 2·PCP−1−r. This is DualChunkSwap, i.e. zigzag. Decodes, and prefills too short to fill every chunk, are replicated.
 - **KV.** `_gather_prefill_cache_inputs` (`vllm/v1/attention/ops/pcp.py:11-48`) all-gathers K/V over the PCP group, so with DCP = 1 every PCP rank holds a full replica. With DCP = PCP or TP·PCP the KV is DCP-sharded (sparse MLA only).
 - **Mechanism = partial Q, full KV via all-gather**, the same as AISim's SGLang "allgather" style. Merged in [#46570](https://github.com/vllm-project/vllm/pull/46570) (2026-07-19); decode sharding in #52162 (2026-10-02); PCP + DCP for sparse MLA in #56157 (2026-09-12).
-- A revert PR (#49196) is open, and the deployment doc still calls both PCP strategies "under active development". Ring PCP is described there but not merged; the "Helix" PR #34024 was closed without merging.
-- **Decode under PCP** (aggregated): `pcp_shard_decode_requests` sends each decode to one owner rank round-robin and all-gathers its KV update to keep the replicas consistent. This is not modeled (§8).
-- **P/D with NIXL** (`vllm/config/vllm.py`, `distributed/kv_transfer/.../nixl/*`):
+- The reviewer reports that revert PR #49196 records a regression whose fix (#49294) merged. Pinned behaviour is established by the v0.32.0 tag plus a smoke launch (G-PCP), not by PR state. The deployment doc still calls both PCP strategies "under active development". Ring PCP is described there but not merged; the "Helix" PR #34024 was closed without merging.
+- **Decode under PCP** (aggregated): `pcp_shard_decode_requests` sends each decode to one owner rank round-robin and all-gathers its KV update to keep the replicas consistent. This is not modeled: aggregated PCP is out of scope (§0, §10.2).
+- **P/D with NIXL.** These are *connector* guards (`vllm/config/vllm.py`, `distributed/kv_transfer/kv_connector/v1/nixl/connector.py`), distinct from the MRV2 runner validation above:
   - a PCP instance may only be a `kv_producer`;
   - DCP > 1 under NIXL is MLA-only and must be 1 or `max(TP, PCP)`;
   - a replicated-PCP side cannot pair with a DCP-sharded peer;
@@ -145,12 +150,12 @@ Sources: `https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/<path>`.
 ### 1.4 Corrections to v1
 
 1. "DCP is a later axis that only matters when TP > KV heads, n/a for small instances." **Wrong in emphasis.** MLA models duplicate their whole latent KV on every TP rank, so DCP is the main long-context capacity lever for MLA on p5-class nodes. For GQA it needs TP > H, which on ≤ 8-GPU instances means H ≤ 4 (Qwen3-235B: 4).
-2. "vLLM PCP … priced with the SGLang AllGather proxy (Path V)." **Superseded.** The mechanism is now confirmed (zigzag + KV all-gather), so the same AIC math can run on vLLM kernel tables through patch A2 (§4.2).
+2. "vLLM PCP … priced with the SGLang AllGather proxy (Path V)." **Superseded.** The mechanism is confirmed (zigzag + KV all-gather), but rev. 2's patch A2 priced the wrong AIC graph. rev. 3 withdraws it in favour of A2′ (§10.2).
 3. "SGLang P/D prefill pool with decode on vLLM." **Dropped.** No shipped stack transfers KV between different engines.
 4. "OQ 2, the SGLang ↔ AIC mapping." **Answered.** AIC refuses SGLang CP unless attention `tp_size = 1` and `attention_dp_size = 1` (`aisim_core/sdk/models/__init__.py`, `get_model`). So `--tp N --attn-cp-size N` maps to AIC (tp = 1, cp = N), with MoE width N.
 5. "OQ 4, vLLM PCP for DeepSeek-V4." **Answered: no CP of any kind in 0.32.**
 
-### 1.5 Published reference points (used in §10)
+### 1.5 Published reference points (reference only; acceptance criteria are in §8)
 
 | Source | Setup | Figures |
 |---|---|---|
@@ -164,330 +169,392 @@ Sources: `https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/<path>`.
 
 ## 2. Scope for SpotLab
 
-Hardware in the AWS catalog: p5 / p5e / p5en (H100 / H200, NVLink, EFA 3200 Gb/s), g6e (L40S, PCIe), g7e (RTX PRO 6000, PCIe). B200 is reference-only.
+Hardware in the AWS catalog (`providers/aws.toml`):
+- **Priced:** p5 (H100 80 GB), p5en (H200 141 GB), g6e (L40S, PCIe) and g7e (RTX PRO 6000, PCIe).
+- **p5e** (H200) has **no on-demand price**, so `CatalogPricing::check_priced` rejects it (aws.toml:43-44). H200 runs use p5en.
+- B200 is reference-only.
 
-| Model (registry or proposed) | Attention | vLLM 0.32 DCP | vLLM 0.32 PCP | AISim |
-|---|---|---|---|---|
-| Llama-3.1-8B/70B | GQA, H = 8 | no: needs TP > 8 | no | dcp yes; cp sglang only |
-| gpt-oss-120b | GQA + sinks, H = 8 | no: TP > 8 [U backend] | no | `gpt`: no dcp |
-| Qwen3.5-27B(-1M) | hybrid GDN + GQA | no: Mamba layers | no | `qwen35`: neither |
-| DeepSeek-V4-Flash | CSA/HCA sparse | **no** | **no** | cp sglang only |
-| **Qwen3-235B-A22B-2507-FP8** (proposed; 262,144 native) | GQA, H = 4 | **TP8 → DCP2** (p5/p5e/p5en; g6e.48xl and g7e.48xl if weights fit [U SM120 FA]) | no | `moe`: dcp vllm ✓ |
-| **Kimi-K2.5** (registry candidate; 262,144) | MLA | **DCP ∈ {2, 4, 8} at TP8** (p5e/p5en; FlashMLA SM90) | MLA ✓; TP8 × PCP2 = **2 instances** | `deepseek`: dcp vllm ✓; cp needs **A2** |
-| DeepSeek-V3/R1 (FP8, 671B) | MLA | DCP ≤ 8 at TP8 on H200 | as Kimi | as Kimi |
-| GLM-5.x / DeepSeek-V3.2 (DSA) | sparse MLA | ✓ (flashmla_sparse) | ✓, incl. PCP + DCP | `deepseek_v32`: dcp vllm ✓; cp sglang only |
+| Model | Attention | vLLM 0.32 DCP | vLLM 0.32 PCP | AIC | Slice-1 status |
+|---|---|---|---|---|---|
+| Llama-3.1-8B/70B | GQA, H = 8 | no: needs TP > 8 | no | — | excluded |
+| gpt-oss-120b | GQA + sinks, H = 8 | no: TP > 8 | no | `gpt`: no dcp | excluded |
+| Qwen3.5-27B(-1M) | hybrid GDN + GQA | no: Mamba groups | no | `qwen35`: neither | excluded |
+| DeepSeek-V4-Flash | CSA/HCA sparse | **no** | **no** | cp sglang only | excluded |
+| **Qwen3-235B-A22B-Instruct-2507-FP8** (new) | GQA, H = 4, 64 q heads, 94 layers | TP8 → **DCP2** | no | `moe`: dcp vllm ✓ | **slice 1, primary**: p5, p5en; g6e.48xl as a feasibility boundary (§7) |
+| **Kimi-K2.5** (registry candidate) | MLA (+ vision tower) | TP8 → DCP ∈ {2, 4, 8} (FlashMLA, SM90) | gated (multimodal, §10.2) | `deepseek` / KIMIK25: dcp vllm ✓ | **slice 1, conditional** on G-KIMI (§7): INT4 quantization coverage in AIC, shard-memory proof, pinned launch |
+
+**The >262k tail.** Neither DeepSeek-V4-Flash nor Qwen3.5-1M has vLLM 0.32 CP. CP experiments are therefore at 262k-class context, and the AgentX tail above 262k is served only by non-CP models. Results carry that label.
+
+---
+
+## 3. Block geometry (C1)
+
+Three quantities per role. They are distinct and none is "16":
+
+| Quantity | vLLM 0.32 source | Slice-1 rule |
+|---|---|---|
+| **Physical kernel block** `B_phys` | Chosen by the attention backend: FlashMLA `get_supported_kernel_block_sizes() → [64]` (`v1/attention/backends/mla/flashmla.py:58`); FlashAttention GQA default 16 | Taken from the **support-matrix row** (§6), never a global constant. Qwen3-235B / FlashAttention: 16. Kimi / FlashMLA: 64 |
+| **Scheduler allocation span** `B_sched` | Single-group models: `cache_config.block_size × dcp` (`v1/core/kv_cache_utils.py:804-831`). Each manager allocates in `kv_cache_spec.block_size × dcp_world_size` (`v1/core/single_type_kv_cache_manager.py:106-108`). One logical block = one physical block on **each** DCP rank | IL `block_size = B_phys · dcp` |
+| **Hash granularity** `B_hash` | Equal to `B_sched` for a single group; a different `prefix_match_unit` is rejected (kv_cache_utils.py:832-845) | IL hashes at `B_sched`. Schemas §1.4 lowering accepts any integer ratio: AgentX at 64 → 128 (Qwen DCP2) or 512 (Kimi DCP8); Mooncake at 512 |
+| **Transfer mapping** | NIXL sets the interleave to `block_size` and maps per-rank physical blocks | **Not used in slice 1:** no P/D, migration disabled (§5) |
 
 **Consequences:**
-
-1. **DCP is what actually ships for the shapes we search.** It adds KV capacity at no GPU cost and costs decode latency at short contexts (#56157: 0.66×). It is a real, engine-default-adjacent knob that an operator of a long-context MLA or 4-KV-head model would set. Build it.
-2. **PCP for flagship MLA models on 8-GPU AWS instances is necessarily cross-instance.** Kimi-K2.5 or DeepSeek-V3 need TP8 per PCP rank, so PCP2 means 16 GPUs on two p5en joined by EFA.
-   - No intra-instance PCP shape exists for any long-context model we can price: models that fit TP ≤ 4 on H200 are either not MLA or not long-context [U: no candidate found].
-   - So PCP's spot-relevant form *is* the multi-instance replica, and it shares pp.md's replica-group machinery (S2), which is held with PP (memory: "PP deferred").
-   - This doc specifies it completely. The pricer (A2) and the planner gates are built now and validated per pass; the cross-instance runtime lands with replica groups.
-3. **The >262k models.** Neither DeepSeek-V4-Flash nor Qwen3.5-1M has any vLLM 0.32 CP. CP experiments therefore use **262k-class** models (Qwen3-235B-2507, Kimi-K2.5), which cover AgentX's median 254k main turn but not its >262k tail. The >262k tail stays on the non-CP models, and is labeled as such.
+- **Interleave.** Aggregated DCP keeps vLLM's default `cp_kv_cache_interleave_size = 1`, so token i lives on rank i mod d.
+- **Prefix hits.** They land on `B_sched` boundaries. At Kimi DCP8 that is 512 tokens, which coarsens prefix hits relative to DCP1 (64). This is a real effect of the engine and is reported (§12, sensitivity S-2).
+- **Existing MLA rows.** SpotLab's current vLLM block size of 16 is wrong for FlashMLA models even at DCP1. The physical block becomes per-row data **only for new rows**, so existing models and goldens keep 16 (§9.5).
+- **Aggregated scope.** In an aggregated deployment `B_sched` is per-candidate, so the driver's equal-block check across roles (`spotlab/src/driver/build/mod.rs:280`) is not triggered. P/D DCP is slice 2 (§10.1).
 
 ---
 
-## 3. Mechanism and per-step cost
+## 4. Timing for slice 1 (M3)
 
-Notation: L layers; T new tokens in a pass; P cached prefix; C = pcp; d = dcp; H KV heads; b_kv = KV bytes per token per layer **per rank** (TP-sharded).
+### 4.1 What AIC emits for a vLLM DCP decode attention layer (`sdk/models/base.py:395-458`)
 
-### 3.1 DCP, per decode step (vLLM `ag_rs`)
+Notation per layer, for B decode rows: h = local query heads (n_q / TP), d = dcp, q_dim and v_dim (GQA: head_dim, head_dim; MLA absorbed: 576, 512).
 
-Per layer, on each rank of the d-group:
-
-1. **Query all-gather:** B × n_q_local × d_q elements. For MLA (absorbed), d_q = kv_lora_rank + rope = 576.
-2. **Attention** of n_q_local · d heads over ⌈KV/d⌉ tokens of the rank's stripe. The KV read drops by d; the query count grows by d.
-3. **LSE all-gather** and an fp32 **output reduce-scatter** (B × n_q_local · d × d_v).
-
-Behaviour:
-- The collectives are small and latency-bound: ≈ 3 NCCL calls × L layers × O(10 µs) on NVLink. For Kimi (61 layers) that is ≈ 2–3 ms per step [approx], which is why #56157 sees 0.66× decode throughput at a 1-token context.
-- The KV read saving is (1 − 1/d) of attention memory traffic, which dominates only at long KV.
-- **DCP is therefore a capacity-for-latency trade** that pays off when the pool is KV-bound. That is exactly the long-context, spot-recovery regime: fewer, larger replicas, and migration and recompute bytes per lost replica.
-
-**DCP on a prefill pass (aggregated roles):**
-- The new tokens' attention is unchanged; each rank writes only its stripe.
-- A prefill with cached prefix P first all-gathers the P-token stripes (vLLM `_context_parallel_compute_prefill_context`). AISim's `dcp_context_gather` prices this (`crates/core/src/perfmodel/operators/attention.rs:214`).
-
-### 3.2 PCP, per prefill pass (vLLM MRV2, DCP = 1)
-
-- **Token-major ops** (embedding, norms, QKV/O projections, dense FFN or MoE) run at T/C tokens per rank, TP-sharded within each PCP rank.
-- **MoE:** the EP group spans TP·PCP (vLLM uses all-to-all when EP and PCP > 1).
-- **Attention:** rank r holds query chunks r and 2C−1−r (zigzag), attending over P + the prefix up to each chunk's end. Rank-0 work ≈ the mean, so step = rank 0.
-- **KV all-gather per layer:** (C−1)/C × (P_new·b_kv) bytes received per rank, before the attention that needs it. With DCP = 1 each rank then stores the full KV.
-- **Magnitude** [approx], Kimi-K2.5 MLA (b_kv = 576 × 2 B = 1152 B per token per layer, replicated across TP), T = 262k, L = 61, C = 2:
-  - all-gather ≈ 0.5 × 262k × 1152 × 61 ≈ 9.2 GB per rank;
-  - over p5en EFA at 3200 Gb/s per node (≈ 50 GB/s per GPU) that is ≈ 0.2 s;
-  - prefill compute ≈ 1e17 FLOP (attention ≈ 85%) ≈ 30 s on 8× H200 at 40% BF16 peak;
-  - so PCP2 ≈ 15 s + 0.2 s.
-  - **CP's communication is ≤ 1–2% of the compute at long context even over EFA. Its cost is GPUs and a doubled failure domain, not bandwidth.**
-- **Short prompts and cache hits:** TTFT gains vanish when T is small. AgentX's cached prefixes make T small for most turns, so PCP helps only cold or long-new-token turns. That trade is what the experiments measure (§12).
-
-### 3.3 Why per-layer collectives are not IL flows
-
-As in v1 and arch §8.6, forward-pass collectives stay inside the step price: IL flows cannot express per-layer barriers.
-- For intra-instance groups (DCP; intra-instance PCP), AIC's NCCL tables apply directly.
-- For cross-instance PCP, AIC's NCCL op prices groups wider than `num_gpus_per_node` with the system YAML's `inter_node_bw` (h200_sxm: 400 Gb/s per GPU, matching p5en EFA).
-- Cross-instance traffic is not contended against driver flows (labeled, as pp.md §5.3 does for activations). Its mean rate is ≤ 1 GB/s at long context.
-
----
-
-## 4. Timing: what AISim prices (8d4c500 + A1) and patch A2
-
-### 4.1 DCP: native
-
-- `ModelConfig.dcp_size` (`python/aisim/src/aisim_core/sdk/config.py:80, 106-125`) is a per-phase knob that does not fold into `attn_width` or `total_gpus_per_worker`.
-- `BaseModel._apply_decode_context_parallel` (`sdk/models/base.py`) rewrites the decode attention op:
-  - n·dcp query heads over a 1/dcp KV stripe, priced by the **silicon** generation-attention tables (`operators/attention.rs:486-560`);
-  - the merge collectives come from the NCCL tables (`ag_rs` for vLLM, `a2a` for SGLang; `_dcp_comm_style`).
-- `supports_dcp("vllm")` is True for `llama` and `moe` (GQA; the `_dcp_kv_head_replication = tp // n_kv` check), `deepseek` (MLA, Kimi-K2.5 included) and `deepseek_v32` (DSA).
-- It is False for `gpt`, `qwen35` and `deepseek_v4`. These match vLLM exactly (§1.1), except `gpt`, which vLLM also cannot run with DCP at our sizes.
-- **Identity hazard:** `dcp_size = None` means "not requested" and keeps the FPM cell identity; an explicit 1 selects recorded-DCP1 cells. **Specs for dcp = 1 must keep `None`**, or every existing compiled spec changes bytes (§9.5).
-- **Credibility:** every op is silicon or NCCL-table sourced. The composition (heads × dcp against KV / dcp in one kernel call) is an exact re-indexing of what the kernel runs, not a fit.
-- There are no recorded DCP > 1 forward-pass profiles in aisim-data@c231f32b [U: to confirm in P1]. Label `timing_label = "dcp_composed"`.
-- `measured_frac` is computed as usual. Decode KV / dcp *raises* it at long context, because per-rank KV moves into the measured range (≤ 65,535).
-
-### 4.2 PCP: patch A2 (AISim, Python only, ~40 LOC + tests)
-
-AISim's CP machinery is backend-agnostic math gated by backend:
-- `seq_split = cp` on token-major ops;
-- `ContextAttention.cp_size` rank-0 zigzag, `ctx(c, P) + ctx(c, P + T − c)` with c = ⌈T/2C⌉ (`attention.rs:302-320`);
-- MLA's uniform `attn_count_div = cp` (`models/deepseek.py:320-324`);
-- `_cp_attn_comm_ops`, one NCCL all-gather per layer sized from **per-GPU** KV bytes (`base.py`, `get_kvcache_bytes_per_sequence`: "on one GPU");
-- `MoEDispatch.attn_cp_size`.
-
-The gates are `supports_cp` and `_BACKEND_CP_STYLE = {"sglang": "allgather", "trtllm": "ring"}`.
-
-**A2** (`patches/aisim-A2.patch`):
-1. Add `"vllm": "allgather"` to `_BACKEND_CP_STYLE`.
-2. `DeepSeekModel.supports_cp` (dense MLA, Kimi-K2.5 included) returns True for `vllm`. This mirrors `MLAAttentionImpl.supports_pcp`. DSA (`deepseek_v32`) stays SGLang-only in A2, because PCP + DCP on sparse MLA is a separate kernel path (OQ 5).
-3. The tp = 1 restriction in `get_model` stays SGLang-only (it already is). vLLM PCP keeps TP within each PCP rank: `attn_width = tp·cp = moe_tp·moe_ep`, which matches vLLM's EP over TP·PCP.
-4. Tests:
-   - a vllm cp = 2 spec compiles;
-   - token-major op times equal those of a cp = 1 spec at T/2;
-   - rank-0 zigzag time ≥ every other rank's (computed via the same `ctx` calls);
-   - the all-gather bytes equal (C−1)/C · T · b_kv · L.
-
-**Credibility, honestly:**
-- The kernels are vLLM 0.32's (silicon tables). The split is vLLM's (zigzag, rank 0). The collective is NCCL tables.
-- AISim's MLA context-attention CP path is uniform (full / cp), not a two-call zigzag. For a balanced zigzag the two agree to first order; the residual is the MLA kernel's non-linearity in chunk length [labeled].
-- Not modeled: vLLM's PCP-specific overheads (chunk reshuffle, extra index builds, CUDA-graph restrictions; sparse-MLA PCP runs eager).
-- Label `timing_label = "pcp_composed_a2"`, sensitivity-only until §10 V3 passes.
-- **Long contexts are extrapolated anyway:** measured prefill stops at 16,384 tokens (arch §12.5). Per-rank zigzag chunks are T/2C, so CP moves work *toward* the measured range, but the second chunk's prefix still extrapolates. `measured_frac` reports this.
-
-### 4.3 What is not priceable credibly (excluded, stated)
-
-- vLLM PCP decode on the same engine (`pcp_shard_decode_requests`): AIC's generation path is not CP-modeled ("Generation not CP-modeled", `models/moe.py:171-172`). This is one reason aggregated PCP is excluded (§8).
-- Ring PCP; Helix; GQA PCP under vLLM (not shipped).
-- DeepSeek-V4 CP under vLLM (not shipped). SGLang CP for DeepSeek-V4 is priceable by AISim but is engine = sglang (OQ 3).
-
----
-
-## 5. KV capacity, block size and memory
-
-**DCP:**
-- Per-rank KV per token = b_kv / d. Replica capacity = d × the DCP1 capacity, exactly as vLLM reports (#23734, #24864).
-- **Virtual block:** the scheduler's block is `block_size × dcp` tokens (vLLM `effective_attention_block_size`: "16-token physical block with DCP=4 counts as 64 tokens"). So IL `block_size = 16·dcp` for that role: prefix-cache hits and allocation are at that granularity.
-- The schemas §1.4 runtime hashing already supports any integer ratio: AgentX at 64 → `b_kv` = 128 at dcp 8 (merge); Mooncake at 512 (split).
-- Weights are unchanged.
-
-**PCP (DCP = 1):**
-- Every PCP rank stores the full KV: replica capacity = that of **one** TP group, not ×C.
-- Each PCP rank holds a full TP-sharded weight copy: resident bytes per replica = C × model bytes, and per-GPU weights are unchanged.
-
-**Worked numbers** [approx; 0.9 utilization, 3 GB workspace]:
-
-| Shape | Weights / GPU | KV per token per rank | KV tokens per replica |
+| Op | Buffer (whole-buffer NCCL key) | Dtype as AIC emits it | vLLM 0.32 (`v1/attention/ops/dcp.py`) |
 |---|---|---|---|
-| Qwen3-235B-2507-FP8, TP8, p5 (H100) | ≈ 29 GB | 94 L × 1 head × 128 × 2 × 2 B ≈ 47 KB | DCP1 ≈ 0.84 M; **DCP2 ≈ 1.7 M** (cf. #24864: 1,723,584) |
-| Kimi-K2.5 (INT4 experts ≈ 595 GB [approx]), TP8, p5en (H200) | ≈ 74 GB | 61 × 1152 B ≈ 70 KB (replicated) | DCP1 ≈ 0.71 M (≈ 2.8 AgentX median turns); **DCP8 ≈ 5.7 M** |
+| `q_all_gather` | B·h·d·q_dim | `comm_quant_mode` (half), or FP8 if `fmha_quant_mode` is FP8 | query gather before attention |
+| attention kernel | h·d query heads over this rank's stripe (`dcp_geometry`, `operators/attention.rs:486-560`) | KV dtype | per-rank attention returning LSE |
+| `lse_all_gather` | B·h·d² × 2 half-elements (FP32 LSE as two half slots) | half | `cp_lse_ag_out_rs`: LSE all-gather |
+| `lse_correct` (elementwise) | B·h·d·v_dim | — | `correct_attn_out` |
+| `out_reduce_scatter` | B·h·d·v_dim | **half** (the comm dtype; rev. 2's "FP32 reduce-scatter" was wrong) | reduce-scatter of the corrected output |
 
-**Memory feasibility per GPU:** W/TP + workspace + one maximal unit's KV share (KV / dcp) ≤ HBM × util. PCP does not change the per-GPU fit.
+- **Rule for slice 1:** pin these dtypes in the audit fixtures (WP S1-T). If vLLM's reduce-scatter dtype differs from AIC's half, the audit records the delta and the result is labeled. AIC is not patched in slice 1.
+- **`a2a` is unavailable in slice 1.** `dcp_comm` reaches the compiled op graph only through `rust_engine_step.py:2062`. SpotLab's compile path does not pass it, and backend support for `a2a` on FlashAttention GQA is not established. The driver and planner refuse `dcp_comm ≠ "ag_rs"`.
 
----
+### 4.2 Slowest rank and partial blocks
 
-## 6. Spot recovery interactions
+- With interleave 1, the rank holding the most tokens of a request with KV length k holds ⌈k/d⌉, and AIC's `dcp_geometry` uses ⌈k/d⌉, so the slowest rank is exact **per request**.
+- A batch is priced as the sum of per-request stripes. Under interleave 1, rank 0 is the slowest for every request at once, so the batch maximum equals the sum of per-request maxima.
+- **Test (S1-T):** for random batches, the AIC KV-read input equals Σ⌈k_i/d⌉, not ⌈Σk_i/d⌉. Any `decode_contexts` encoding that loses per-request lengths fails the test.
 
-| Aspect | DCP | PCP (prefill role) |
-|---|---|---|
-| GPUs per replica | tp (unchanged) | tp · pcp |
-| Failure domain | unchanged (one instance) | intra-instance: unchanged. Cross-instance: a replica group of ⌈tp·pcp / GPUs⌉ instances; any member's kill kills the replica (pp.md §6.3 semantics: orphaned survivors, `replace_member` restore) |
-| Kill semantics | `kill_worker`; in-flight requests fail with progress kept (patches 11/12). One replica holds d× more sequences, so **the loss per kill grows with d** | `kill_worker`; prefill progress lost unless a chunk committed (patch 11); hand-offs in flight cancelled (patch 15) |
-| Weight load | unchanged bytes | **pcp × model bytes** per replica. Each PCP rank's TP processes stream their own shards (Run:ai streaming: no broadcast in vLLM 0.32 loaders [U]). Driver: copies per instance = rpi · pcp (intra-instance) or the member's share (cross-instance); deser GPUs = rpi · tp · pcp |
-| KV hand-off (P/D) | decode-side DCP > 1 legal only for MLA, and only from a DCP1 non-PCP prefill or an equal layout (§1.1 NIXL rules). Bytes = `sequence_transfer_bytes` (the full sequence once; the d stripes go in parallel from the d ranks but share the instance NIC) | PCP prefill is a `kv_producer` only, replicated KV: one copy is sent; decode must be **DCP1** |
-| Decode migration (patch 8) | bytes unchanged. The destination must have the same (tp, dcp) layout. **GQA DCP pools: no shipped KV transfer (NIXL rejects GQA DCP > 1), so `migrate_*` policies are infeasible for them** and they recover by recompute/replay only | n/a (prefill role) |
-| Recompute cost after loss | larger per replica (d× sequences), each at long context | — |
-| Standby / overprovision | unchanged | standby counts instances; a cross-instance group needs whole-member standbys (pp.md §6.4) |
+### 4.3 Warm prefill under DCP (cached prefix P > 0)
 
-**Spot interpretation (hypotheses, not findings):**
-- DCP concentrates more KV state into each replica. That makes it cheaper failure-free (fewer replicas for the same KV), but each kill destroys d× more state.
-- PCP buys TTFT with a larger, multi-instance failure domain.
-- Both are exactly the "failure-aware vs failure-agnostic choice" trade the study is built to measure.
+AIC adds `dcp_context_gather`, an all-gather of the P-token stripes before full attention (`attention.rs:214, 430-437`). The engines differ:
+- **vLLM MLA** does gather the cached latent KV (`dcp_manager.kv_gather`), so the AIC model matches.
+- **vLLM FlashAttention GQA** (#24864) computes the context part per rank over its own stripe and LSE-merges, so nothing is gathered. **AIC's gather is a structural mismatch for Qwen3-235B warm prefills.**
+- **Slice-1 handling:**
+  - S1-T reports, per trace, the share of predicted step time attributed to `dcp_context_gather` on GQA tuples.
+  - If the share is ≤ 2% of prefill-pass time at the trace's warm-prefill mix, the result is labeled `dcp_gqa_ctx_gather_proxy`.
+  - Otherwise patch A3 (AIC, Python; GQA context = per-rank stripe attention + `ag_rs` merge collectives) becomes a slice-1 WP before any result (S1-A3, conditional).
 
----
+### 4.4 Measured, fallback and extrapolated shares
 
-## 7. Search: shapes the planner may enumerate
+- S1-K/S1-T record, per op and per **actual lookup shape** (decode batch × ⌈k/d⌉ stripe, h·d heads, warm prefill T × P including P > 16k, NCCL buffer sizes), whether the value came from silicon inside the grid, a silicon fallback lane, or extrapolation.
+- `measured_frac` is computed from these shapes, not from the DCP1 shapes.
+- **Known limits:** prefill silicon ends at 16,384 tokens and decode at KV 65,535 with batch ≤ 8 (arch §12.5).
+  - DCP moves the per-rank decode KV toward the grid. Batch extrapolation is unchanged.
+  - Gathered query heads h·d may lie outside the measured head counts. That is reported per tuple.
 
-Shape gains (`dcp`, `pcp`). The full rule set, all static:
-
-**`dcp`, on aggregated and decode roles:**
-- d ∈ {1} ∪ {d ≥ 2 : d | tp}, and:
-  - MLA: d ≤ tp;
-  - GQA: tp > H, d ≤ tp / H and (q_heads / H) % d == 0;
-  - hybrid or Mamba models, and DeepSeek-V4: d = 1 only.
-- A backend in the support matrix (§9.3) must match the attention type and GPU arch.
-- AISim `supports_dcp(model, "vllm")` must hold.
-- `dp_attention = false` (vLLM does not combine DCP with attention-DP).
-- P/D decode role: d > 1 only for MLA (NIXL).
-- `migrate_*` policies are dropped for GQA DCP shapes, as a pre-declared static rule.
-
-**`pcp`, on the prefill role of P/D only:**
-- MLA models (dense MLA in A2), DCP = 1 on that role.
-- The paired decode role must have DCP = 1.
-- c ∈ {1, 2, 4} with tp · c ≤ GPUs per instance (intra-instance), **or** tp = GPUs per instance and c ∈ {2} (cross-instance). The cross-instance case is enumerated only when `multi_instance = "replica_groups"` is enabled (refused today, as PP is).
-- Speculation off on the PCP prefill role (prefill roles do not speculate anyway).
-- SM90 only (FlashMLA / FlashAttn-MLA): p5 / p5e / p5en.
-
-**Exact dominance** (search-v3) applies unchanged. CP is never pruned on failure-free outcomes (shape screen deferred).
-
-**Size:**
-- DCP multiplies a role's shape count by ≤ 4, and only for MLA and Qwen3-235B.
-- PCP adds ≤ 2 prefill shapes per (type, tp).
-- `vllm_default` batch tiers are per GPU and unchanged by DCP. `max_num_seqs` is unchanged; KV capacity grows.
+**Label.** `timing_label = "dcp_composed"`. Every op is a table lookup or an NCCL-table lookup, and the composition is a re-indexing of the kernel's actual work. The integration check (V-INT: SpotLab pricer vs direct AIC) establishes only parity, not accuracy.
 
 ---
 
-## 8. Role-level use
+## 5. Capacity, wire bytes and weights (M5)
 
-- **Aggregated:** DCP yes. PCP no: decode-under-PCP semantics are unpriceable (§4.3), and real deployments use PCP in P/D (vLLM restricts PCP instances to producers).
-- **P/D:** prefill (tp, pcp, dcp = 1) → decode (tp′, dcp′), with dcp′ = 1 if pcp > 1. Without PCP, prefill DCP1 → decode DCP > 1 (MLA). Heterogeneous TP across roles follows existing P/D rules.
-- Role-level heterogeneity is respected: each role chooses its own hardware and (tp, pcp, dcp). There is no mixing within a role.
+**Capacity, in integer physical blocks on the tightest rank** (WP S1-P / S1-K):
 
----
-
-## 9. Contracts
-
-### 9.1 run.v2 `[candidate.<role>]`
-
-```toml
-dcp = 2            # optional; absent = 1. Aggregated and decode roles.
-pcp = 2            # optional; absent = 1. Prefill role only.
-dcp_comm = "ag_rs" # optional; absent = "ag_rs" (vLLM default). "a2a" sensitivity (MLA)
+```
+free_r   = HBM · util − weights_r − workspace − activations_r        for each rank r (EP-aware weights_r)
+blocks_r = ⌊ free_r / (B_phys · L · kv_bytes_per_token_per_rank) ⌋
+kv_blocks (IL, in B_sched units) = min_r blocks_r                    one B_sched block uses one physical block per DCP rank
+tokens per replica = kv_blocks · B_phys · d
 ```
 
-- `RoleConfig` gains `#[serde(default)] dcp: Option<u32>`, `pcp: Option<u32>` and `dcp_comm: Option<String>`. The planner writes the keys **only when ≠ default**, so `candidate_id` and `run_id` (hashes of the TOML) are unchanged for every existing candidate.
-- `[engine.<role>]`: `spec` points to the CP-compiled spec; `kv_blocks` is computed with dcp; `scheduler.block_size` is the physical 16 (the driver applies ×dcp).
+- `kv_bytes_per_token_per_rank`:
+  - GQA: (H / (TP/d))-way head share. Qwen TP8, H = 4: one KV head per rank → 2 · 128 · 2 B per layer.
+  - MLA: the full latent (576 · 2 B) per stored token.
+- `weights_r` and `workspace` come from AIC `estimate_num_gpu_blocks` diagnostics where available (the current coverage path, `tools/coverage/coverage.py:363-372`), extended to dcp. Otherwise the explicit estimate and its source are recorded.
+- The driver then sets `kv_cache_capacity = kv_capacity_bytes(model, kv_blocks, B_sched)` (`driver/build/hardware.rs:9`). This is logical bytes, consistent with IL's per-token model bytes.
+- **No IL patch is needed:** IL's aggregate-memory check holds because d ≤ TP·(1 or H-share). This is asserted by a test in S1-R.
+- The "×d" token gain is therefore a consequence of fixed free memory, not an assumption. rev. 2's worked numbers are withdrawn until S1-K produces them.
 
-### 9.2 experiment.v3 `[search.<role>]`
+**Wire bytes.** Not used in slice 1:
+- There is no P/D.
+- **Decode migration (patch 8) is disabled for every shape with dcp > 1.** `sequence_transfer_bytes` prices content blocks, but without a rank map, destination reuse rules and a shipped transfer path for DCP layouts it cannot establish wire bytes. vLLM ships no live migration, and NIXL rejects GQA DCP > 1.
+- Policies needing `rec:` flows (`migrate_all`, hybrids) are statically dropped for CP shapes. Recovery is recompute/replay.
 
-- `dcp = [1, "max"]`, or a list. `"max"` expands to every legal d of §7.
-- `pcp = [1, 2]`.
-- `dcp_comm` is a `[timing]` sensitivity.
-- Absent keys = [1], so v2 and v3 specs plan byte-identically.
-- `multi_instance = "replica_groups"` stays refused until pp.md S2 lands.
-
-### 9.3 Support matrix (data, not code)
-
-`tools/planner/cp_support.toml`, keyed by engine version, lists:
-- the backends with their attention family and arch set (§1.1 table);
-- the GQA/MLA constraints;
-- NIXL P/D legality;
-- the PCP restrictions;
-- `aisim_supports` per (model family, backend).
-
-Each row carries its source URL. The feasibility code reads it, and `shapes.parquet` reasons name the failing row (e.g. `dcp_gqa_tp_le_kv_heads`, `pcp_not_mla`, `pcp_cross_instance_deferred`).
-
-### 9.4 Ids
-
-- `env_id` is unchanged: CP keys are not in environment / lifecycle / network / provider.
-- `spec_hash` changes only for specs that use the new keys.
-- `sizing.json` pins are unchanged for old specs.
-- Planner keys include dcp / pcp only when ≠ 1.
-
-### 9.5 Goldens (13 fixtures stay byte-identical)
-
-- No new manifest key unless a role has dcp > 1 or pcp > 1. In that case `manifest.cp = {role: {dcp, pcp, dcp_comm, timing_label}}`.
-- `il_patches` is volatile in the golden comparison (`spotlab/tests/golden.rs:52`), so IL patch 18 is safe.
-- Compiled specs for dcp = 1 keep `dcp_size = None` (§4.1).
-- IL code paths at dcp = pcp = 1 must be the existing ones (identity tests).
-- Every Rust WP runs `tools/goldens/capture.sh --verify`.
-
-### 9.6 outputs.v1 (schemas §6.7)
-
-- **No table or column change.** outputs.v1 has no parallelism columns (`tools/common/outputs_schema.py`), and worker ids stay replica leaders. A PCP replica is one IL worker, like DP-attention, so `ts_replica` and `requests` are already correct.
-- `summary.json` is unchanged.
-- `candidates.parquet` and `shapes.parquet` (planner tables, not outputs.v1) gain `<role>_dcp`, `<role>_pcp` and `<role>_timing_label` columns.
-- The ledger re-joins them.
-
-### 9.7 IL patch 18 (CP)
-
-- `ParallelConfig.pcp` (default 1): `graph_workers` GPUs = tp·pcp; nodes per worker uses it.
-- `ParallelConfig.dcp` (default 1): identity and validation only.
-- `validate`:
-  - pcp > 1 requires a pricer, `dp_attention = false`, `kv_cache_capacity > 0` and a prefill-only pool;
-  - dcp > 1 requires a pricer and `dp_attention = false`.
-- `resident_weight_bytes` × pcp for the replica total.
-- No scheduler change: PCP splits every request's new tokens across all ranks, so the pass is one `RankBatch`. AIC applies `seq_split` and the zigzag internally. DCP's virtual block is set by the driver.
+**Weights.**
+- DCP adds no GPUs and no weight copies, so the weight-load path is unchanged.
+- PCP weight accounting, including the C² double-count hazard, is in §10.2.
 
 ---
 
-## 10. Validation
+## 6. Support matrix: `tools/planner/cp_support.toml` (M4, M9)
 
-| # | Check | Kind | Tolerance |
-|---|---|---|---|
-| V0 | dcp = pcp = 1 identity through every new path; 13 goldens byte-identical | regression | exact |
-| V1 | Per pass, `AisimPricer` on a dcp / A2-cp spec vs a direct AIC `forward_pass_time_ms` | consistency | bit-identical |
-| V2 | **DCP capacity:** planner `kv_tokens_per_replica` for Qwen3-235B TP8 DCP2 vs #24864's 1,723,584 (adjusted for their GPU/util [U]) and the d× identity for MLA (#23734) | independent | ±10% |
-| V3 | **PCP TTFT ratio:** A2 PCP4 / TP4 at 32k in, vs #56157's 1.68×. This needs a GB200 DSA tuple, so it is a *directional* check unless AIC has gb200 + GLM-5.x data [U]. Fallback: Kimi-K2.5 / DeepSeek-V3 on H200, PCP2 vs TP8, against the compute-scaling bound (ratio ≤ C, ≥ C × 0.85) | independent | direction; ratio band |
-| V4 | **DCP decode penalty at short context:** DCP4 / DCP1 tok/s at a 1-token context, vs #56157's 0.66× | independent, directional | 0.5–0.85 |
-| V5 | **Zigzag balance:** for each (T, C), the rank-0 attention time from AIC's `ctx` calls ≥ every rank's; ranks' sums equal (unit) | analytic | exact |
-| V6 | **Cross-node scaling sanity (with replica groups):** CP2 over EFA ≥ 0.9 × 2 at T ≥ 128k, consistent with Meta's 93% at 16 nodes (ring, not all-gather: directional) | independent, directional | ≥ 0.85 |
-| V7 | AISim replay consistency: replay supports `decode_context_parallel_size` identity (`data/agentx_convert.py:122-145`). Run a trace-level IL vs replay for a DCP2 aggregated Qwen3-235B pool, if replay prices DCP [U] | consistency | TTFT and TPOT mean within 2% |
+A **versioned, fail-closed list of runnable tuples**, read by both the planner and the driver:
 
-The labels are carried into every result (`dcp_composed`, `pcp_composed_a2`). PCP results are sensitivity-only until V3 passes.
+```toml
+schema = "cp_support.v1"
+engine = "vllm"
+engine_version = "0.32.0"           # must equal the experiment's backend_version, else every CP shape is infeasible
+
+[[tuple]]
+id = "qwen3-235b-2507-fp8.h100.tp8.dcp2"
+checkpoint = "Qwen/Qwen3-235B-A22B-Instruct-2507-FP8"
+gpu = "h100_sxm"; tp = 8; ep = 8; dcp = 2; pcp = 1
+role = "aggregated"
+backend = "FLASH_ATTN"; b_phys = 16; kv_dtype = "auto"; runner = "v1"; connector = "none"
+interleave = 1; dcp_comm = "ag_rs"; prefix_caching = true
+status = "source_checked"           # source_checked | launch_verified | excluded
+evidence = ["https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/config/model.py#L1565-L1593", "..."]
+```
+
+- **Fail closed.** A CP shape is feasible only if an exact tuple matches (checkpoint, GPU, tp, ep, dcp, pcp, role, backend, b_phys, kv_dtype, runner, connector). An unknown key or schema raises.
+- **Status gates.**
+  - `source_checked`: every vLLM validator in §1.1 passes on paper, and the backend vLLM's selector would choose is documented. Allowed for non-headline (sensitivity) results only.
+  - `launch_verified`: a pinned launch log at that tuple, from M1. Required for headline.
+  - `excluded`: kept with its reason, e.g. g7e/SM120, `b12x` has no DCP.
+- **Backend flags** (`supports_dcp`) are necessary, not sufficient. Each row names the selected backend for the exact GPU, block size, dtype, checkpoint, runner and connector.
+- **Parity.** The planner (Python) and driver (Rust) both load the file. A CLI test plans a CP candidate, runs `spotlab-run --check` on it, and mutates each key to confirm both sides refuse the same set.
+- **Slice-1 rows:**
+  - Qwen3-235B-2507-FP8 TP8 DCP{1,2} on h100_sxm and h200_sxm (p5, p5en);
+  - Qwen3-235B on l40s (g6e.48xl), as a feasibility row (§7);
+  - Kimi-K2.5 TP8 DCP{2,4,8} on h200_sxm, `excluded` until G-KIMI;
+  - g7e/SM120: `excluded`.
+
+---
+
+## 7. Search and feasibility (slice 1)
+
+- **Shape** gains `dcp` on the **aggregated role only**.
+- `dcp ∈ {1} ∪ {d | d divides TP, the GQA rules (TP > H, d ≤ TP/H, (n_q/H) mod d = 0) or MLA (d ≤ TP), and an exact cp_support tuple}`.
+- `dp_attention = false`. No speculation with dcp > 1 in slice 1: MTP-with-CP interleave rules (`supports_mtp_with_cp_non_trivial_interleave_size`) are left for a later row.
+- Static drops for dcp > 1: `migrate_*` policies (§5).
+- **AWS feasibility gates** (planner reasons, with integer-block capacity from §5):
+  - **p5 and p5en:** Qwen3-235B FP8 TP8 fits at DCP1 and DCP2. These are the matched cells.
+  - **g6e.48xl (8 × L40S, 44 GiB):** marginal. With ≈ 29 GB weights and ≈ 3 GB workspace per rank, 0.9 · 44 GiB leaves ≈ 10.5 GB per rank for KV. That is **below** the ≈ 12.6 GB a 262k BF16-KV sequence needs at DCP1 (reviewer's arithmetic; S1-K recomputes it from AIC diagnostics).
+    - The shape is feasible only where one maximal unit fits.
+    - So g6e is a **feasibility-boundary** experiment (DCP2 admits contexts DCP1 cannot), not a matched latency comparison. It is labeled.
+  - **p5e:** unpriced, rejected.
+  - **Kimi-K2.5 on p5en:** gated by G-KIMI:
+    - (i) AIC coverage at the checkpoint's actual quantization (INT4 experts);
+    - (ii) a shard-memory proof (tightest rank incl. vision tower);
+    - (iii) a pinned launch at TP8 DCPd.
+- **Admissible workload.**
+  - Every DCP comparison uses the same checkpoint, precision and admissible request set.
+  - A request is admissible iff prompt + max output tokens ≤ `max_model_len` and fits one replica at the **smallest** dcp in the comparison.
+  - Exclusions are reported per cell.
+
+---
+
+## 8. Validation (M6)
+
+Each check names its owner WP and acceptance criterion. None can pass a wrong mechanism on its own.
+
+| # | Check | What it can and cannot establish | Owner | Accept |
+|---|---|---|---|---|
+| V-INT | SpotLab `AisimPricer` on a dcp spec vs a direct AIC `forward_pass_time_ms` on the same metrics | integration parity only | S1-R | bit-identical |
+| V-OPS | **Emitted-op audit:** compile each slice-1 tuple; assert the op list, per-layer counts (3 collectives + 1 elementwise per attention layer for `ag_rs`), buffer sizes and dtypes (§4.1), head and stripe geometry, and Σ⌈k_i/d⌉ (§4.2), against an expectation derived from the cited vLLM source | structure only | S1-T | exact |
+| V-SHARE | Measured/fallback/extrapolated shares at actual lookup shapes; the warm-prefill gather share (§4.3) | coverage honesty | S1-T | reported; the §4.3 threshold triggers A3 |
+| V-CAP | `kv_blocks` vs vLLM's logged "GPU KV cache size" at the **exact** checkpoint, GPU, dtype, `gpu_memory_utilization` and cache budget | capacity, only with M1 logs. #24864's 1,723,584 tokens is a reference point, not a criterion (not independently verified) | S1-F | ±5% |
+| **M1** | **Measured vLLM 0.32.0 session** (p5, ~2–3 h; owner decision): Qwen3-235B-2507-FP8 TP8, DCP1 vs DCP2 | **the headline gate** | S1-F | timing within ±15% median / ±25% p90 per cell; directional agreement on every DCP2/DCP1 ratio |
+
+M1 cells:
+- **Decode step time** at KV ∈ {1k, 32k, 128k, 250k} × batch ∈ {1, 8, 32, max};
+- **Cold and warm prefill** at T ∈ {2k, 16k, 64k}, with P ∈ {0, 128k};
+- **Capacity logs.**
+
+- **Reference only, not criteria:**
+  - vLLM #56157: GLM-5.3 NVFP4 sparse MLA on GB200, a different layout. Its decode ratio is from a 1-in / 1024-out benchmark, not a single KV-length-1 step.
+  - Meta 2411.01783: ring CP, not all-gather.
+- **Without M1, slice-1 results are sensitivity-only**, labeled `dcp_composed, unmeasured`.
+
+---
+
+## 9. Contracts (slice 1)
+
+### 9.1 run.v2 `[candidate.aggregated]`
+
+```toml
+dcp = 2            # optional; absent = 1. Aggregated role only in slice 1 (prefill/decode roles: refused)
+```
+
+- `RoleConfig.dcp: Option<u32>`; `dcp_comm` is not accepted in slice 1.
+- The planner writes `dcp` **only when > 1**.
+- `[engine.aggregated]` gains:
+  - `b_phys` (only when it differs from the existing 16);
+  - `cp_tuple = "<cp_support id>"` (only when dcp > 1).
+
+### 9.2 experiment.v3 `[search.aggregated]`
+
+- `dcp = [1, 2]` or `"legal"` (every d with an exact tuple). Absent means [1].
+- `dcp` under `[search.prefill]` or `[search.decode]` is refused in slice 1.
+
+### 9.3 Timing-artifact binding (M9)
+
+- The compiled-spec sidecar records `backend`, `backend_version`, `tp`, `ep`, `dcp`, `pcp`, `dcp_comm`, `b_phys`, `interleave`, `aisim_commit` and `aisim_data_rev`.
+- `spotlab-run` compares them with the role config and the resolved `cp_support` tuple before building the engine. **Any mismatch is an error before simulation.**
+- Test: a hand-authored DCP2 `run.toml` pointing at a DCP1 spec exits non-zero with the field named.
+
+### 9.4 Identity contracts (exact)
+
+| Artifact | Contract |
+|---|---|
+| The 13 golden run dirs (`spotlab/tests/golden.rs` core files; `commits`, `il_patches`, `relocated` volatile) | **byte-identical**; `tools/goldens/capture.sh --verify` in every Rust WP |
+| Compiled specs for dcp = 1 tuples, through the real compiler entry point (`tools/coverage/coverage.py` compile path) | byte-identical; AIC `dcp_size` stays `None` (an explicit 1 selects different FPM cells) |
+| `run.toml`, `candidate_id`, `run_id`, planner keys for specs with no CP keys | byte-identical (keys omitted when default) |
+| `shapes.parquet`, `candidates.parquet` for specs declaring no CP axis | byte-identical: the `<role>_dcp`, `<role>_cp_tuple`, `<role>_timing_label` columns are emitted **only** when a CP axis is declared |
+| `spec_hash` | raw-file hash, unchanged for untouched files. An edited spec with explicit default CP keys gets a new hash (documented, by design) |
+| `sizing.json` pins | invalidated by any new binary or commit **by design**; re-run `size` |
+| `env_id` | unchanged (CP is not in environment/lifecycle/network/provider) |
+| outputs.v1 (schemas §6.7) | **no change**: no parallelism columns; worker ids stay replica leaders |
+| `manifest.json` | `cp = {role: {dcp, cp_tuple, b_phys, b_sched, timing_label}}` only when some role has dcp > 1 |
+
+### 9.5 Existing rows
+
+- `b_phys` is per support row. Existing models keep `block_size = 16`, so no golden or plan changes.
+- The known FlashMLA-block inaccuracy for MLA models at DCP1 is recorded in §13 OQ 8, not silently fixed.
+
+---
+
+## 10. Later slices (designed, gated)
+
+### 10.1 Slice 2: P/D DCP (MLA decode role)
+
+- **Why it is not in slice 1 (C1).** Prefill DCP1 and decode DCPd have different `B_sched` (64 vs 64·d for FlashMLA). The driver rejects unequal role block sizes, and the workload is lowered at one block size. Setting both roles to 64·d would change prefill allocation and prefix-cache behaviour.
+- **Design.**
+  - Per-role `B_sched`.
+  - Workload hashes lowered at the GCD (the prefill span), with decode-side hash lookups merged per schemas §1.4's `b_kv = k·b_in` rule.
+  - The hand-off remaps blocks by token range.
+  - NIXL mapping: interleave = `block_size`, each prefill TP rank (replicated latent) → the d destination stripes.
+  - Wire bytes are computed from a rank map: one latent copy read and d disjoint stripes written per destination TP lane. Destination copies are counted per §5: at TP8 DCP2 there are 4 destination copies of the logical sequence.
+  - The slowest stripe under interleave = `block_size` is ⌈⌈k/B⌉/d⌉·B (§4.2 does not cover this).
+- **Gate G-PD.** An end-to-end unequal-layout test, run at the confirm review of slice 2:
+  - a P/D run with a cached prefix and a partial final block;
+  - asserting prefix hits, allocation, hand-off bytes and decode KV per rank against a hand-computed vLLM-semantics expectation.
+- **WPs (sizes):**
+  - S2-B, per-role block geometry and the hand-off remap (Rust IL + driver): **L**;
+  - S2-N, rank-map wire bytes (Rust): **M**;
+  - S2-E, the G-PD test: **M**;
+  - S2-C, cp_support NIXL rows plus a pinned launch with `NixlConnector`: **S + compute**.
+
+### 10.2 Slice 3: PCP (vLLM MRV2, P/D prefill role, MLA): designed, not built
+
+**Why rev. 2's A2 is withdrawn (C2).**
+1. In AIC's DeepSeek builder the **vllm** branch emits `ContextAttention("context_attention", num_layers / attn_count_div, …)` **without `cp_size`** (`sdk/models/deepseek.py:671-680`). Enabling `cp_style = allgather` would price full-shape attention at a fractional layer count, not rank 0's zigzag chunks. Only the SGLang `ContextMLA` branch receives `cp_size`.
+2. vLLM's PCP cache path gathers the **latent and RoPE tensors as separate collectives** (`v1/attention/ops/pcp.py:11-48`). One aggregate all-gather matches the bytes but misses a launch per layer.
+3. vLLM **replicates** prefills too short to fill 2·PCP chunks, and all decodes (`pcp_manager.py:235+`). AIC sees only pass totals (`ForwardPassMetrics`), so a batch of short replicated prefills would get a fictitious T/C speedup.
+
+**Redesign A2′: IL-side per-rank composition.**
+- A `PcpPricer` reproduces `_iter_rank_chunks` per pass: 2·C chunks per eligible prefill, chunk sizes with vLLM's remainder rule, replication of short prefills, and padding.
+- It builds one `RankBatch` per PCP rank (patch-2b `per_rank`). Each chunk is a request whose prefix = P + offset, so attention spans the gathered prefix exactly.
+- Each rank is priced with a **cp = 1 vLLM spec** whose MoE layout matches vLLM's (EP over TP·PCP; this needs a spec compiled with `moe_ep = tp·pcp` and attention tp = TP: AIC `attn_width` must accept that, verified first).
+- Per layer, it adds two NCCL all-gathers (latent, RoPE) at the pass's gathered token count, queried through AIC's NCCL op (a small A1-style accessor).
+- Step = max over ranks + collectives.
+- Rank 0 being the slowest is **not assumed**: the max is taken.
+
+**Weights (M5).**
+- Each PCP rank holds a full TP-sharded copy of the attention and dense weights. Experts are EP-sharded over TP·PCP, so expert residency per GPU is **1/PCP** of the TP-only layout.
+- Weight-load bytes per replica = PCP × non-expert bytes + 1 × expert bytes.
+- The driver's `resident_weight_bytes` (IL) and the fetch copies (`build/mod.rs:200-215`) must each be defined from this layout **once**: never resident × C *and* copies × C, which would charge C².
+- The `download_then_deser` loader keeps one fetched copy per instance, with resident bytes deserialized separately. Both loaders and member replacement get tests.
+
+**Gate G-PCP:**
+1. A2′ emitted-op and per-rank tests: uneven chunks, replicated rows, padding, warm prefixes, collective count and dtype, MoE layout.
+2. A pinned text-only MRV2 launch of the target checkpoint. Kimi-K2.5's checkpoint is multimodal, and MRV2 PCP rejects `supports_mm_inputs` (`pcp_manager.py:140-141`), so a text-only model registration (`--language-model-only` or equivalent at 0.32 [U]) must pass the guard. Text-only requests alone do not.
+3. A cold / second-hit prefix-cache trace with MRV2 and the actual connector before PCP prefix caching is enabled.
+4. The EP layout confirmed from the launch.
+
+**Intra-instance PCP has no long-context MLA candidate on AWS** (§2), so slice 3 is useful only with slice 4.
+
+**WPs (sizes, not scheduled):**
+- A2′-pricer (Rust): **L**;
+- A2′-spec (Py, MoE-layout spec + NCCL accessor patch): **M**;
+- PCP weights (Rust driver): **M**;
+- G-PCP launches: **S + compute**.
+
+### 10.3 Slice 4: cross-instance PCP (behind PP replica groups) (M8)
+
+- **Shared infrastructure with PP.** Same-AZ placement groups; any member's loss kills the replica; orphan billing; member replacement (pp.md §6.3). Tests include a second member loss during replacement and a kill while a producer hand-off is in flight.
+- **Launch gate.** A pinned multi-node MRV2 + NIXL launch on EFA before the shape is declared supported. Executor rank names and a multi-node TP example establish neither PCP operation nor placement.
+- **Placement-aware link model.**
+  - The CP2 × TP8 layout has two PCP peers per TP lane, so **all eight lanes cross the node boundary**.
+  - Link selection keys on the group's **node span**, never `collective_width > GPUs_per_node`: a width-2 group is not "local".
+  - The eight concurrent lane all-gathers share the node's EFA rails (per-lane rate = node EFA / 8 unless rail-aligned).
+  - Concurrent recovery flows (`wl:`, `rec:`, hand-offs) on the same NIC are approximated by the max-min share at pass start (pp.md §5.3).
+- rev. 2's "≤ 1–2% communication" claim is **withdrawn** until this model includes short and warm chunks and the EP layout.
 
 ---
 
 ## 11. Work packages
 
-Two Rust streams and four Python streams run in parallel after the A2 + spec WP lands. Each WP gets an adversarial review on a different model from its implementer (AGENTS.md). Sizes: S ≤ 0.5 d, M 0.5–1.5 d, L > 1.5 d.
+Sizes: S ≤ 0.5 agent-day, M 0.5–1.5, L > 1.5. Each WP gets an adversarial review on a different model from its implementer. "→" means "depends on".
 
-| WP | Lang | Content | Tests | Size | Depends |
+### 11.1 Slice 1: aggregated DCP
+
+| WP | Lang | Content | Tests and acceptance | Size | Deps |
 |---|---|---|---|---|---|
-| **A2** | Py (AISim patch) | §4.2: `_BACKEND_CP_STYLE["vllm"]`, `DeepSeekModel.supports_cp("vllm")`; `patches/aisim-A2.patch`; registered in arch §11.2 and `fetch_aisim.sh` | §4.2 items; existing AISim tests pass | M | — |
-| **P1** | Py | Coverage/compile: `dcp_size` (explicit only when > 1) and `cp_size` (A2) per tuple. `coverage.py` records `supports_dcp` / `supports_cp` and the per-rank KV; `long_context.py` gives `measured_frac` for CP tuples; specs are named `<sha>.dcp<d>.bin` / `.pcp<c>.bin` | dcp = 1 specs byte-identical to today's; one DCP and one PCP tuple per kept model | M | A2 (pcp part) |
-| **P2** | Py | `cp_support.toml` and the feasibility rules of §7 (KV-head rules, divisibility, NIXL, arch, PCP restrictions); `shapes.parquet` reasons | one table-driven test per rule, with the cited row | M | — |
-| **P3** | Py | Planner: `[search.<role>] dcp/pcp`; KV capacity with dcp, weights with pcp; candidate/run.v2 writing (keys only when ≠ 1); P/D pair legality; ledger columns | v2/v3 specs without the keys plan byte-identically (existing tests); new enumeration golden | M | P2 |
-| **P4** | Py | Registry: Qwen3-235B-A22B-2507-FP8 and Kimi-K2.5 entries, IL model TOMLs (KV per token, MLA latent), coverage runs | KV per-token cross-check vs AIC `kv_size_per_token_bytes` | M | P1 |
-| **P5** | Py | Validation harness V2–V4 (`tools/validation/bench/points.json` gains the §1.5 points) | points load; ratio checks run on the fixture spec | S–M | P1, R3 |
-| **R1** | Rust (IL) | Patch 18 (§9.7) | pcp/dcp = 1 identity; GPU and node accounting; validate errors; prefill-only pcp | S | — |
-| **R2** | Rust (driver) | `RoleConfig.{dcp,pcp,dcp_comm}`; validation (mirror of hard engine rules: role, NIXL hand-off legality, GQA-DCP migration refusal); packing rpi = GPUs / (tp·pcp); weight-load copies and deser GPUs × pcp; IL block size 16·dcp; KV capacity; `manifest.cp` only when active | unit tests per rule; hand-computed weight-load timeline for pcp = 2; block-size ×dcp prefix-hit test on a 64-block trace; **13 goldens --verify** | M | R1 |
-| **R3** | Rust (pricer) | `AisimPricer`: load CP specs; `timing_label` to the manifest; per-pass V1 harness | V1 bit-identity on 3 tuples | S | R2, P1 |
-| **R4** | Rust (driver) | Cross-instance PCP replica groups: reuses pp.md S2 (`ReplicaGroup`, member NICs, kill/orphan/restore); AIC prices the inter-node all-gather (§3.3) | pp.md §8 tests applied to pcp groups; V6 | L (with S2) | **pp.md S2 (held)** |
-| **Rv** | — | Adversarial review of this doc (before any build); integrated-batch semantic-merge review after R2 + P3 | — | S × 2 | — |
+| **Rv0** | — | Confirm review of rev. 3 | — | S | — |
+| **S1-M** | Py | Model definitions **first**: registry entries and IL TOMLs for Qwen3-235B-A22B-Instruct-2507-FP8 (and Kimi-K2.5 behind G-KIMI); per-token KV bytes per rank | KV-per-token cross-check vs AIC `kv_size_per_token_bytes` | S–M | Rv0 |
+| **S1-C** | Py + Rust loader | `cp_support.toml` v1 (§6), Python and Rust loaders, fail-closed matching; slice-1 rows with evidence | CLI parity test (planner vs `spotlab-run --check`, key-mutation sweep); unknown key/schema/version refused | M | Rv0 |
+| **S1-K** | Py | Coverage/compile of dcp specs via the real compiler entry; sidecar binding fields (§9.3); integer-block capacity from AIC diagnostics (§5); measured/fallback/extrapolated shares at the actual lookup shapes | dcp = 1 compiled-spec byte identity; capacity golden for each slice-1 tuple | M | S1-M, S1-C |
+| **S1-T** | Py | Timing audit: V-OPS and V-SHARE fixtures (§4, §8); warm-prefill gather share; dtype pins | exact op-list match; Σ⌈k_i/d⌉ test; share report; triggers S1-A3 if needed | M | S1-K |
+| **S1-A3** | Py (AIC patch) | *Conditional* (§4.3): GQA DCP warm-prefill context = per-rank stripe attention + `ag_rs` merge | emitted-op test against #24864's mechanism | M | S1-T |
+| **S1-P** | Py | Planner: `dcp` axis (aggregated only), feasibility gates (§7), admissible-workload rule, static migration drop, conditional Parquet columns, keys omitted at default | v2/v3 specs without CP plan byte-identically; enumeration fixture; g6e boundary case | M | S1-C, S1-K |
+| **S1-R** | Rust (driver) | `RoleConfig.dcp` (aggregated only; refuses dcp_comm); `B_phys`/`B_sched` from the tuple; `kv_cache_capacity` from `kv_blocks` at `B_sched`; timing-artifact binding check; migration refusal; conditional `manifest.cp`; no IL patch (assert IL memory validate) | unit tests per rule; V-INT; DCP2→DCP1-spec mismatch exits before simulation; **13 goldens `--verify`** | M | S1-C, S1-K |
+| **S1-E** | Rust tests | End-to-end aggregated DCP2 runs: cached prefix + partial final block (prefix hits at `B_sched`); kill/recompute accounting; matched-load fixture for the failure comparison (§12) | hand-computed expectations | S–M | S1-R, S1-P |
+| **S1-F** | ops + Py | M1 measured session (owner decision, p5 ~2–3 h) and V-CAP; promotes cp_support rows to `launch_verified` | §8 criteria | S + compute | S1-K |
+| **Rv1** | — | Integrated-batch semantic-merge review | — | S | S1-E |
 
-**Critical path:** Rv → (A2 ∥ P2 ∥ R1) → (P1 ∥ R2) → (P3 ∥ P4 ∥ R3) → P5. That is ≈ 4–6 agent-days of work, ≈ 2–3 calendar days with parallel waves. R4 is outside this path.
+- **Critical path:** Rv0 → (S1-M ∥ S1-C) → S1-K → (S1-T ∥ S1-P ∥ S1-R) → S1-E → Rv1. About 5–7 agent-days, or ≈ 3 calendar days in waves. Add S1-A3 (M) if triggered.
+- S1-F runs in parallel once S1-K exists.
+- **Python:** S1-M, S1-C (Py), S1-K, S1-T, S1-A3, S1-P. **Rust:** S1-C (loader), S1-R, S1-E.
+
+### 11.2 Later slices
+
+- **Slice 2:** S2-B (L), S2-N (M), S2-E (M), S2-C (S + compute). Gate G-PD.
+- **Slice 3:** A2′-pricer (L), A2′-spec (M), PCP weights (M), G-PCP launches (S + compute).
+- **Slice 4:** R4 (L, with pp.md S2) and the link model (M). Behind PP.
 
 ---
 
-## 12. Experiments enabled
+## 12. Experiments (slice 1) (M7)
 
-1. **E-DCP (headline-eligible).** AgentX (closed loop, median 254k) and Mooncake on Qwen3-235B-2507-FP8 (p5, p5e/p5en; g6e.48xl and g7e.48xl if feasible) and Kimi-K2.5 (p5e/p5en), with DCP ∈ legal × hazard × discount.
-   - Question: does the failure-aware optimum choose a *lower* DCP than the failure-free optimum, because each DCP replica concentrates d× the state lost per kill?
-   - This is a direct test of "failure-aware and failure-agnostic choices are close".
-2. **E-PD-DCP.** P/D with a DCP1 prefill and an MLA DCP decode: the decode pool's KV per kill vs the hand-off bytes.
-3. **E-PCP (sensitivity, intra-instance or, after S2, 2× p5en).** Kimi-K2.5 P/D with a PCP2 prefill: TTFT-SLO attainment vs a doubled prefill failure domain and 2× weight-load bytes on replacement.
-4. **E-262k boundary.** At 262k-class context, compare the CP models with the non-CP long-context models (DeepSeek-V4-Flash, Qwen3.5-1M). Label the >262k tail as served only by non-CP models.
-5. **Sensitivity:** `dcp_comm = a2a`; the virtual-block prefix-hit loss (block 16·d vs 16).
+1. **E-DCP (sensitivity until M1, then headline-eligible).**
+   - Qwen3-235B-2507-FP8 on p5 and p5en, DCP ∈ {1, 2}.
+   - AgentX (closed loop) and Mooncake, × hazard × discount.
+   - Same checkpoint, precision and admissible workload; output-token headroom reserved; context exclusions reported.
+2. **Matched failure comparison.**
+   - At matched offered load and matched fleet sizing (the same headroom label and N per cell), report per kill:
+     - realized lost tokens (KV-resident and generated);
+     - sequences interrupted;
+     - recompute work (prefill tokens re-run);
+     - utilization at kill time.
+   - Higher capacity per replica implies only higher *potential* loss. The hypothesis (failure-aware choice favours lower d) is tested on realized loss, not asserted.
+3. **E-DCP-g6e (feasibility boundary).** Which contexts DCP2 admits on g6e.48xl that DCP1 cannot, and at what cost. This is not a latency comparison.
+4. **E-262k boundary.** CP models vs the non-CP long-context models; the >262k tail is labeled.
+5. **Sensitivities:**
+   - S-1: Kimi-K2.5 DCP ∈ {2, 4, 8} after G-KIMI.
+   - S-2: prefix-hit loss from `B_sched` coarsening (computed from runs, not toggled; vLLM cannot hash finer for one group).
 
 ---
 
 ## 13. Open questions (defaults chosen; owner may override)
 
-1. **Multi-instance PCP** waits for pp.md replica groups. *Default:* yes; no CP-only multi-instance shortcut. PCP is enumerated intra-instance only until then, which today yields no long-context model on AWS (§2), so E-PCP effectively waits.
-2. **New models.** Add Qwen3-235B-A22B-2507-FP8 and Kimi-K2.5 to the registry for the CP experiments. *Default:* yes (P4). Kimi-K2.5 needs H200 (p5e/p5en) coverage.
-3. **DeepSeek-V4 CP** exists only in SGLang (interleave) and ROCm vLLM main. *Default:* not modeled; the 1M-context runs stay CP-free, labeled. An all-SGLang deployment would be a separate engine axis (IL scheduler semantics differ), proposed only if the owner wants it.
-4. **PCP and prefix caching on CUDA.** The ROCm DeepSeek-V4 example disables prefix caching; for CUDA MLA PCP in 0.32 I found no restriction [U]. *Default:* prefix caching on, with an open check in P2; if it turns out unsupported, PCP roles run `prefix_caching = false`.
-5. **PCP + DCP for sparse MLA (DSA).** This is shipped (#56157), but AIC's DSA CP is SGLang-only. *Default:* out of A2; add it in a later A3 if a DSA model enters the registry.
-6. **GQA DCP on SM120 (g7e)** (FlashAttention / FlashInfer on SM120) is unverified. *Default:* g7e excluded for DCP until verified.
-7. **PCP revert risk** (#49196 open). *Default:* keep PCP sensitivity-only, pinned to 0.32.0 semantics.
+1. **M1 measured session (p5, ~2–3 h).** *Default:* request it; without it slice 1 is sensitivity-only.
+2. **New models.** Qwen3-235B-2507-FP8 (slice 1); Kimi-K2.5 behind G-KIMI. *Default:* yes.
+3. **DeepSeek-V4 CP.** It exists only in SGLang and on ROCm vLLM main. *Default:* not modeled; 1M-context runs are CP-free and labeled.
+4. **PCP prefix caching on CUDA MRV2** [U]. *Default:* required evidence in G-PCP.
+5. **PCP + DCP on sparse MLA.** *Default:* out until a DSA model enters the registry.
+6. **SM120 (g7e) DCP.** *Default:* excluded.
+7. **PCP stability.** Revert PR #49196 records a regression whose fix (#49294) merged, as the reviewer reported. *Default:* pin to the v0.32.0 tag and require the G-PCP smoke launch; nothing is inferred from PR state.
+8. **FlashMLA block 64 for existing MLA models at DCP1.** *Default:* unchanged in slice 1 (golden stability); fix with the first MLA row, under its own label.
+
+---
+
+## Appendix A. Response to the Codex review of rev. 2 (4802ba2)
+
+| Finding | Accepted? | Resolution |
+|---|---|---|
+| **C1** P/D DCP fails at the driver's equal-block check; FlashMLA block is 64, not 16 | **Yes** | §3 separates `B_phys` (backend, per support row; FlashMLA 64 at flashmla.py:58), `B_sched` = `B_hash` = `B_phys`·d (kv_cache_utils.py:804-831; single_type_kv_cache_manager.py:106-108) and the NIXL mapping. P/D DCP is explicitly **deferred** to slice 2 (§10.1), with the unequal-layout end-to-end test G-PD (cached prefix + partial final block) as its gate |
+| **C2** A2 prices `ContextAttention` at num_layers/cp; separate latent/RoPE gathers; replicated short prefills get a fictitious speedup | **Yes** | A2 withdrawn. PCP is **designed, not built** (§10.2), with the three reasons cited (deepseek.py:671-680; pcp.py:11-48; pcp_manager.py:235). Redesign A2′ = IL-side per-rank composition with emitted-op tests for uneven chunks, replicated rows, padding, warm prefixes, collective count/dtype and the MoE layout (gate G-PCP) |
+| **M3** dtype per buffer; partial-block slowest rank; a2a; actual-shape coverage; V1 is parity only | **Yes** | §4.1 table pins dtypes as AIC emits them (FP32 LSE as two half slots; reduce-scatter in comm dtype, correcting rev. 2). §4.2: per-request ⌈k/d⌉ at interleave 1 with a Σ⌈k_i/d⌉ test; interleave = block_size deferred with P/D. `a2a` refused. §4.3 records the GQA warm-prefill mechanism mismatch, with a threshold → A3. §4.4 shares at actual lookup shapes. V-INT is labeled parity-only |
+| **M4** runnable tuples; Kimi multimodal vs MRV2 guard; prefix-cache trace; backend flags necessary, not sufficient; SM120 excluded; SGLang/TRT-LLM out of the vLLM timing path | **Yes** | §6 `cp_support.toml` v1: exact tuples (checkpoint, GPU, tp, ep, dcp, pcp, role, backend, b_phys, kv_dtype, runner, connector), statuses `source_checked`/`launch_verified`/`excluded`, fail-closed. Kimi PCP needs a text-only launch passing the MRV2 guard (§10.2 G-PCP 2); the PCP prefix-cache trace is G-PCP 3; SM120 excluded; §0 keeps SGLang/TRT-LLM out |
+| **M5** integer blocks on the tightest rank; wire bytes vs capacity; disable CP migration; avoid C² weight load; define the EP layout | **Yes** | §5 capacity formula (min over ranks, integer `B_phys` blocks, EP-aware weights); rev. 2's worked numbers withdrawn pending S1-K. CP migration disabled, `migrate_*` statically dropped. Slice-2 wire bytes come from a rank map (4 destination copies at TP8 DCP2). §10.2 defines the PCP EP layout (experts over TP·PCP) and single-site weight accounting, plus loader and member-replacement tests |
+| **M6** validation can pass the wrong mechanism | **Yes** | §8: structural (V-OPS), coverage (V-SHARE), capacity at exact config (V-CAP) and the measured gate M1. #56157 and Meta are reference-only; the analytic fallback bound is dropped; #24864 is a reference point, not a criterion |
+| **M7** AWS feasibility (g6e marginal, p5e unpriced); matched failure comparison | **Yes** | §2/§7: p5e rejected (aws.toml:43-44); g6e is a feasibility-boundary experiment; Kimi behind G-KIMI; one admissible-workload rule. §12.2 compares realized loss per kill at matched load and sizing |
+| **M8** R4 behind PP; placement-aware links; remove the ≤1–2% claim | **Yes** | §10.3: node-span link selection (all 8 lanes cross for CP2×TP8), shared EFA rails, recovery-flow approximation, PP failure tests (second loss during replacement; kill during a producer hand-off), launch gate; claim withdrawn |
+| **M9** exact identity contracts; timing-artifact binding; versioned fail-closed matrix; WP order (P4 before P1); V-owners; added WPs | **Yes** | §9.4 artifact-by-artifact identity table (raw `spec_hash`; `dcp_size = None`; conditional Parquet columns; sizing pins invalidated by design). §9.3 sidecar binding check, failing before simulation. §6 versioned matrix with CLI parity. §11.1: S1-M (model definitions) before S1-K (coverage); added S1-C, S1-T, S1-E, S1-F; every V-check has an owner and criterion (§8) |
+| **Minor** line refs; NIXL producer guard vs MRV2; revert PR; balanced zigzag vs latency tie | **Yes** | §1 refs updated to the tag; §1.1 separates the NIXL `kv_producer` guard (connector) from MRV2 validation (`pcp_manager.py`); OQ 7 pins the tag plus a smoke launch instead of PR state; A2′ takes the max over ranks and assumes no rank-0 tie |
