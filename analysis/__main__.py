@@ -11,6 +11,8 @@
   figures (``<dir>/figures``) linked in.
 * ``figures <ledger.parquet | runs dir>... --out <dir>``: F1–F7 as PDF + PNG, each with a
   provenance sidecar JSON.
+* ``outputs {index,compact} <runs> ...``: run outputs v1 (``analysis.outputs``):
+  ``outputs_index.parquet`` and a hive-partitioned compact copy.
 """
 from __future__ import annotations
 
@@ -194,6 +196,13 @@ def _hazards(s: str):
 
 
 def main(argv=None) -> int:
+    import sys
+
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["outputs"]:
+        from . import outputs as O
+
+        return O.main(argv[1:])
     ap = argparse.ArgumentParser(prog="python -m analysis")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("ledger")
@@ -201,6 +210,7 @@ def main(argv=None) -> int:
     p.add_argument("--out", type=Path)
     rp = sub.add_parser("report", help="legacy CSV report (no --out) or Markdown report (--out)")
     fp = sub.add_parser("figures", help="F1–F7 as PDF + PNG + provenance JSON")
+    sub.add_parser("outputs", help="run outputs v1: index | compact (python -m analysis outputs -h)")
     for p in (rp, fp):
         p.add_argument("inputs", nargs="+", type=Path, help="ledger .parquet files and/or runs directories")
         p.add_argument("--slo", help="requirement vector L (default for --out: 'interactive' if present, else the first)")

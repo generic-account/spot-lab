@@ -42,11 +42,10 @@ def _instances(role: dict) -> int:
     return int(role["replicas"]) // int(role.get("replicas_per_instance") or 1)
 
 
-def price_sums(table: dict, prices: Dict[str, float], discount: float, rpi: Dict[str, int]) -> tuple:
-    """(active $/h, standby $/h, active instances, standby instances) of a candidate table.
-    ``rpi``: replicas per instance by role (GPUs / TP)."""
-    act = sb = 0.0
-    n_act = n_sb = 0
+def price_sums_by_role(table: dict, prices: Dict[str, float], discount: float, rpi: Dict[str, int]) -> Dict[str, tuple]:
+    """Per active role: (active $/h, standby $/h, active instances, standby instances). Used to
+    rescale ``ts_role`` cost series of ff_rebill siblings per role (analysis.outputs)."""
+    out = {}
     for r in ROLES:
         rc = table.get(r)
         if not rc:
@@ -54,13 +53,48 @@ def price_sums(table: dict, prices: Dict[str, float], discount: float, rpi: Dict
         p = prices[rc["instance_type"]]
         n = int(rc["replicas"]) // int(rpi[r])
         spot = _round_half_away(float(rc["spot_fraction"]) * n)
-        act += (n - spot) * p + spot * p * (1.0 - discount)
         s = int(rc.get("standby", 0))
         sm = rc.get("standby_market", "spot")
-        sb += s * (p * (1.0 - discount) if sm != "on_demand" else p)
+        out[r] = ((n - spot) * p + spot * p * (1.0 - discount), s * (p * (1.0 - discount) if sm != "on_demand" else p), n, s)
+    return out
+
+
+def price_sums(table: dict, prices: Dict[str, float], discount: float, rpi: Dict[str, int]) -> tuple:
+    """(active $/h, standby $/h, active instances, standby instances) of a candidate table.
+    ``rpi``: replicas per instance by role (GPUs / TP)."""
+    act = sb = 0.0
+    n_act = n_sb = 0
+    for a, b, n, s in price_sums_by_role(table, prices, discount, rpi).values():
+        act += a
+        sb += b
         n_act += n
         n_sb += s
     return act, sb, n_act, n_sb
+
+
+def _ratio(new: float, old: float) -> float:
+    return new / old if old > 0 else (1.0 if new == 0 else math.nan)
+
+
+def rebill_factors(cfg: dict, sib_table: dict) -> Dict[str, tuple]:
+    """Per role of the representative: (active factor, standby factor) that turn the
+    representative's per-role costs into the sibling's. Active bill categories (serving, idle,
+    startup, noticed, refunded) scale by the first, ``standby`` by the second; transfer is
+    unchanged. ``cfg`` is the representative's run config with ``provider`` pointing at its
+    provider.toml. This is the per-role form of `rebill_row`'s fleet-wide ratio: identical for
+    one role, and exact per role for P/D (whose roles' bills need not share one profile)."""
+    prov = cfg["provider"]
+    prices = _prices(prov)
+    disc = float((cfg.get("environment") or {}).get("discount", 0.6))
+    rep_table = cfg["candidate"]
+    rpi = _rpi(cfg, rep_table, _gpus(prov))
+    old = price_sums_by_role(rep_table, prices, disc, rpi)
+    new = price_sums_by_role(sib_table, prices, disc, rpi)
+    out = {}
+    for r, (a0, s0, _, _) in old.items():
+        a1, s1, _, _ = new.get(r, (0.0, 0.0, 0, 0))
+        out[r] = (_ratio(a1, a0), _ratio(s1, s0))
+    return out
 
 
 def _round_half_away(x: float) -> int:
@@ -102,8 +136,10 @@ def rebill_row(row: pd.Series, cfg: dict, sib_key: str, sib_table: dict) -> dict
             out[f"bill_{k}"] = float(row[f"bill_{k}"]) * fa
     if "bill_standby" in out:
         out["bill_standby"] = float(row["bill_standby"]) * fs
-    items = [k for k in BILL_KEYS if k != "total"]
-    out["bill_total"] = sum(float(out.get(f"bill_{k}", 0.0) or 0.0) for k in items)
+    items = [k for k in BILL_KEYS if k not in ("total", "refunded")]
+    # refunded is a positive amount subtracted from the total (summary.bill, record.rs).
+    out["bill_total"] = (sum(float(out.get(f"bill_{k}", 0.0) or 0.0) for k in items)
+                         - float(out.get("bill_refunded", 0.0) or 0.0))
     # bill.total includes transfer when itemized (ledger.summary_columns rule).
     itemized = bool(row.get("bill_transfer", 0.0)) or float(row.get("cost", 0.0)) == float(row.get("bill_total", 0.0))
     out["cost"] = out["bill_total"] if itemized else out["bill_total"] + float(row.get("transfer_cost", 0.0) or 0.0)
