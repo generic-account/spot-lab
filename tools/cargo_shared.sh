@@ -10,9 +10,13 @@
 # If sccache is missing, falls back to the old scheme (one shared target-shared/ + global lock + clean).
 set -euo pipefail
 
-MAIN=/home/generic-account/Documents/networks_project
+# Main checkout = parent of the shared git dir (works from the main checkout and from any git worktree).
+# Override with SPOTLAB_MAIN (e.g. a checkout without .git, such as a burst worker).
+if [ -n "${SPOTLAB_MAIN:-}" ]; then MAIN="$SPOTLAB_MAIN"
+elif common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then MAIN="$(dirname "$common")"
+else MAIN="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; fi
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
-WT="$(git rev-parse --show-toplevel)"
+WT="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd))"
 SCCACHE="${SCCACHE_BIN:-$HOME/.cargo/bin/sccache}"
 [ -x "$SCCACHE" ] || SCCACHE="$(command -v sccache || true)"
 
@@ -26,6 +30,8 @@ if [ -n "$SCCACHE" ] && [ -x "$SCCACHE" ]; then
   export RUSTC_WRAPPER="$SCCACHE"
   export SCCACHE_DIR="$MAIN/.sccache"
   export SCCACHE_CACHE_SIZE="30G"
+  # Strip the checkout prefix from cache keys so worktrees at different paths share hits.
+  export SCCACHE_BASEDIRS="${SCCACHE_BASEDIRS:-$WT}"
   export CARGO_INCREMENTAL=0
   mkdir -p "$SCCACHE_DIR/locks"
   # Server keeps the env it was started with; restart if it points at a different cache dir.

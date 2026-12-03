@@ -21,9 +21,9 @@ path = "src/bin/spotlab-refstats.rs"
 inference-lab = { path = "..", default-features = false, features = ["jemalloc"] }
 spotlab-core = { path = "../spotlab-core" }
 # Fetched and patched (A1) by tools/fetch_aisim.sh at 8d4c500a.
-# Absolute path on purpose: every worktree resolves aisim-core to the same path, so its sccache keys
-# are identical across worktrees (tools/cargo_shared.sh, docs/dev.md).
-aisim-core = { path = "/home/generic-account/Documents/networks_project/third_party/aisim/crates/core", optional = true, default-features = false }
+# Repo-relative so any checkout path works. Worktrees get a third_party symlink to the main checkout,
+# and tools/cargo_shared.sh sets SCCACHE_BASEDIRS so cache keys don't depend on the checkout path.
+aisim-core = { path = "../third_party/aisim/crates/core", optional = true, default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.8"
