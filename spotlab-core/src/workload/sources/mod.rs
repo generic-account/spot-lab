@@ -28,7 +28,7 @@ pub mod session;
 pub use request::{NsMode, RequestComposition, RequestFile, RequestSource};
 pub use session::{
     calibrated_session_rate, OfferedTokens, SessionComposition, SessionFile, SessionFormSource,
-    SessionRecord, SessionStatus,
+    SessionRecord, SessionStatus, CHURN_REFILLS_PER_SLOT,
 };
 
 /// Schema string of the request form (§1.2).

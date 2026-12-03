@@ -14,6 +14,7 @@ from .common import Options, PlanError, resolve
 
 DEFAULT_MULTIPLIERS = [0.5, 1.0, 2.0]
 DEFAULT_SEC_PER_SIM_HOUR = 15.0
+U32_MAX = 2**32 - 1  # [workload].fixed_concurrency is a u32 in run.v2
 
 
 def _positive(value) -> bool:
@@ -26,6 +27,8 @@ def _grid(section: dict, key: str, default: list, *, integers: bool = False) -> 
         raise PlanError(f"[frontier].{key} must be a list of positive values")
     if any(not _positive(v) or (integers and type(v) is not int) for v in values):
         raise PlanError(f"[frontier].{key} needs positive {'integers' if integers else 'finite numbers'}")
+    if integers and any(v > U32_MAX for v in values):
+        raise PlanError(f"[frontier].{key} values must be <= {U32_MAX} (u32)")
     if len(set(values)) != len(values):
         raise PlanError(f"[frontier].{key} contains duplicates")
     return sorted(int(v) if integers else float(v) for v in values)

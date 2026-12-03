@@ -31,9 +31,6 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
     frontier = None
     if opts.stage == "frontier" or (opts.stage == "main" and "frontier" in spec):
         frontier = Frontier.read(spec)
-        if any(p.axis == "concurrency" for p in frontier.points) and not opts.allow_pending_rust:
-            raise PlanError("[frontier].concurrency requires Rust support for [workload].fixed_concurrency. "
-                            "Pass --allow-pending-rust to emit these configurations.")
         spec = frontier.effective_spec(spec)
         opts = replace(opts, stage="frontier")
     ctx = build_context(spec, opts)

@@ -996,3 +996,61 @@ fn fixed_concurrency_validation_and_unbounded_horizon() {
     assert!(src.session_records().len() > 10);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Simultaneous outcomes: two slots play the same one-session file with constant service, so
+/// both sessions end at the same instant. Outcomes are notified in the order the turns were
+/// released ((t, draw, position) tie order), so slot 0 refills first and takes the lower draw,
+/// and the new sessions' first turns release in draw order at that instant.
+#[test]
+fn fixed_concurrency_simultaneous_ends_pin_draw_and_release_order() {
+    let dir = tmpdir("fcsim");
+    let file = Arc::new(SessionFile::open(&write_sessions(&dir, 1)).unwrap());
+    let comp = SessionComposition::FixedConcurrency {
+        n: 2,
+        horizon_s: Some(12.0),
+    };
+    let mut src = SessionFormSource::new(file, comp, 3, Window::all()).unwrap();
+    // Each session: 0 [0,1]; 2 anchored at 1 → [1,2]; 1 at 1+2 = 3 → [3,4]; 3 at max(4.5, 2)
+    // → [4.5,5.5]. Sessions end at 5.5 and 11.0.
+    let mut order: Vec<(String, f64)> = Vec::new();
+    let mut pending: BTreeMap<(u64, u64), RequestId> = BTreeMap::new();
+    let mut seq = 0u64;
+    loop {
+        let next_c = pending.first_key_value().map(|(k, _)| f64::from_bits(k.0));
+        let next_r = match src.peek() {
+            Peek::At(t) => Some(t),
+            _ => None,
+        };
+        match (next_c, next_r) {
+            (Some(c), r) if r.is_none_or(|r| c <= r) => {
+                let (_, id) = pending.pop_first().unwrap();
+                src.notify(&id, &Outcome::Completed { t: c, output_tokens: 0 });
+            }
+            (_, Some(_)) => {
+                let r = src.next_release().unwrap();
+                order.push((r.id.0.clone(), r.t));
+                pending.insert(((r.t + 1.0).to_bits(), seq), r.id.clone());
+                seq += 1;
+            }
+            (None, None) => break,
+            _ => unreachable!(),
+        }
+    }
+    let firsts: Vec<(String, f64)> = order
+        .iter()
+        .filter(|(id, _)| id.ends_with(":0"))
+        .cloned()
+        .collect();
+    let want: Vec<(String, f64)> = [(0, 0.0), (1, 0.0), (2, 5.5), (3, 5.5), (4, 11.0), (5, 11.0)]
+        .iter()
+        .map(|&(d, t)| (format!("{d}/s0:0"), t))
+        .collect();
+    assert_eq!(firsts, want);
+    let recs = src.session_records();
+    assert_eq!(recs.len(), 6);
+    for r in &recs {
+        assert_eq!(r.slot, Some((r.draw % 2) as u32), "draw {}", r.draw);
+        assert_eq!(r.start, [0.0, 5.5, 11.0][(r.draw / 2) as usize]);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

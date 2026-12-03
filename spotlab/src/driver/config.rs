@@ -1592,6 +1592,12 @@ impl RunConfig {
                     c.op
                 ));
             }
+            if self.timeouts.t_abandon_s <= 0.0 {
+                return Err("workload.fixed_concurrency with timeouts.t_abandon_s <= 0: every \
+                            session would time out at its own release and refill at the same \
+                            instant forever; use t_abandon_s > 0"
+                    .into());
+            }
             if c.rate.is_some() {
                 return Err("workload.fixed_concurrency and composition.rate are mutually \
                             exclusive (session starts come from either a Poisson rate or N \

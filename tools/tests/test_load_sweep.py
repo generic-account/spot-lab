@@ -124,15 +124,16 @@ def test_session_replay_scales_only_starts(experiment, tmp_path):
     assert scaled["requests"] == rows[0]["requests"]
 
 
-def test_pending_rust_cli(experiment, capsys):
+def test_concurrency_cli(experiment, capsys):
     spec, opts, write = experiment
     spec["workload"].update(form="session", composition={"op": "sessions", "rate": "calibrate"})
     spec["frontier"] = {"concurrency": [2, 4]}
     argv = ["plan", str(write()), "--out", str(opts.out), "--root", str(ROOT), "--data-root", str(ROOT),
             "--no-refstats", "--stage", "frontier"]
-    assert main(argv) == 2
-    assert "--allow-pending-rust" in capsys.readouterr().err
-    assert not (opts.out / "plan.json").exists()
+    # No gate: fixed_concurrency is implemented in spotlab-run.
+    assert main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["estimated_cpu_hours"] > 0
+    # The deprecated flag is still accepted (no effect).
     assert main(argv + ["--allow-pending-rust"]) == 0
     assert json.loads(capsys.readouterr().out)["estimated_cpu_hours"] > 0
     rows = configs(opts)
@@ -164,3 +165,14 @@ def test_invalid_frontier_spec(experiment, section):
     spec["frontier"] = section
     with pytest.raises(P.PlanError, match="frontier"):
         P.plan(write(), opts)
+
+
+def test_concurrency_fits_u32(experiment):
+    from tools.planner.plan.frontier import U32_MAX, Frontier
+    spec, opts, write = experiment
+    spec["workload"].update(form="session", composition={"op": "sessions", "rate": "calibrate"})
+    spec["frontier"] = {"concurrency": [2, U32_MAX + 1]}
+    with pytest.raises(P.PlanError, match="u32"):
+        P.plan(write(), opts)
+    spec["frontier"] = {"concurrency": [U32_MAX]}
+    assert [p.value for p in Frontier.read(spec).points] == [U32_MAX]

@@ -29,6 +29,11 @@
 //! units, namespaces, tie order and `counted` use d exactly as under `sessions`. No session
 //! starts at or after `horizon_s`: the slot then stays empty.
 //!
+//! **Churn guard.** A session that ends at its own start (e.g. a zero abandonment deadline, or
+//! every turn rejected at release) would refill forever without the clock advancing. More than
+//! [`CHURN_REFILLS_PER_SLOT`] × N refills at one timestamp stop all refills and set
+//! [`SessionFormSource::fault`]; the driver then fails the run with that message.
+//!
 //! **Replay** (tests only): every file session once, starting at its `rec_start_offset_s`, index
 //! 0 for ids and namespaces; ties fall back to file order.
 //!
@@ -518,6 +523,9 @@ struct Pending {
     file_index: usize,
 }
 
+/// `fixed_concurrency` churn guard: refills allowed per slot at one timestamp (module docs).
+pub const CHURN_REFILLS_PER_SLOT: u64 = 16;
+
 /// Queue key: (release time, ordering slot, turn position) — the §0.4 tie order.
 type ReadyKey = (TimeKey, u64, u32);
 
@@ -539,6 +547,9 @@ pub struct SessionFormSource {
     next_draw: u64,
     /// `fixed_concurrency`: sessions started so far per client slot (the next i).
     slot_starts: Vec<u64>,
+    /// `fixed_concurrency` churn guard: time of the latest refill and refills at that time.
+    churn: (f64, u64),
+    fault: Option<String>,
 }
 
 impl SessionFormSource {
@@ -580,6 +591,8 @@ impl SessionFormSource {
             in_flight: BTreeMap::new(),
             next_draw: 0,
             slot_starts: vec![0; n_slots],
+            churn: (f64::NEG_INFINITY, 0),
+            fault: None,
         };
         src.pending = src.pending_after(0, 0.0);
         for k in 0..n_slots as u32 {
@@ -859,6 +872,36 @@ impl SessionFormSource {
             .count()
     }
 
+    /// Set when the `fixed_concurrency` churn guard tripped (module docs); refills have stopped
+    /// and the run must fail with this message.
+    pub fn fault(&self) -> Option<&str> {
+        self.fault.as_deref()
+    }
+
+    /// `fixed_concurrency`: slot `k`'s session ended at `t`; refill it, unless the churn guard
+    /// trips.
+    fn refill(&mut self, k: u32, t: Time) {
+        if self.fault.is_some() {
+            return;
+        }
+        self.churn = if self.churn.0 == t {
+            (t, self.churn.1 + 1)
+        } else {
+            (t, 1)
+        };
+        let n = self.slot_starts.len() as u64;
+        if self.churn.1 > CHURN_REFILLS_PER_SLOT * n {
+            self.fault = Some(format!(
+                "fixed_concurrency: more than {} session refills at t = {t} s without the clock \
+                 advancing (sessions end at their own start, e.g. a zero abandonment deadline or \
+                 every turn rejected); refills stopped",
+                CHURN_REFILLS_PER_SLOT * n
+            ));
+            return;
+        }
+        self.start_in_slot(k, t);
+    }
+
     pub fn file(&self) -> &Arc<SessionFile> {
         &self.file
     }
@@ -951,7 +994,7 @@ impl SessionSource for SessionFormSource {
         }
         self.maybe_finish(slot);
         if let Some(c) = ended {
-            self.start_in_slot(c, t);
+            self.refill(c, t);
         }
     }
 }

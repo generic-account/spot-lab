@@ -25,8 +25,8 @@ The applicable multiplier grid defaults to `[0.5, 1.0, 2.0]`. If the spec lists
 concurrency grid form a union of points. Session arrival rate controls session starts, while
 turn releases still depend on the simulated service. Fixed concurrency and session rate
 represent different load controls and should be plotted as separate families.
-Concurrency TOMLs require `plan --allow-pending-rust` while support is pending. Execute those
-TOMLs with a binary that implements the key.
+`spotlab-run` implements `[workload].fixed_concurrency` (schemas §5). Concurrency values must
+fit a u32. `plan --allow-pending-rust` is no longer required and is accepted as a no-op.
 
 Serving settings such as model context, lengths, prefixes and scheduler limits stay fixed with
 load. The planner resolves session `rate = "calibrate"` from the existing calibration before

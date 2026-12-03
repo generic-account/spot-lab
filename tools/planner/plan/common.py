@@ -90,6 +90,7 @@ class Options:
     stage: str = "main"
     sizing: Optional[Path] = None
     spotlab_bin: Optional[Path] = None
+    # Deprecated, no effect (fixed_concurrency is implemented); kept so stored plan options load.
     allow_pending_rust: bool = False
 
 
@@ -186,7 +187,7 @@ def options_dict(opts: Options) -> dict:
         if v is not None:
             d[k] = str(Path(v).resolve())
     if opts.stage == "frontier":
-        d.update(stage=opts.stage, allow_pending_rust=opts.allow_pending_rust)
+        d.update(stage=opts.stage)
     return d
 
 
