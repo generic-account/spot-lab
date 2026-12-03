@@ -15,6 +15,8 @@
 # incrementally and once per checkout per worker (see build_binaries), and writes
 # $BURST_OUT/metrics.json: task, exit code, wall seconds, spotlab-run sha256, runs done.
 set -euo pipefail
+# Colab exports MPLBACKEND=module://matplotlib_inline.backend_inline, which matplotlib rejects outside a notebook.
+export MPLBACKEND=Agg
 
 : "${BURST_ENV:?}" "${BURST_OUT:?}" "${BURST_DATA:?}" "${CARGO_HOME:?}" "${CARGO_TARGET_DIR:?}"
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
