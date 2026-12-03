@@ -1,121 +1,1672 @@
 {
-  "schema": "ids_v3.vectors.v0",
-  "source": "docs/design/pricing-providers.md §4.0 (rev. 4)",
-  "status": "Vector definitions and expected relations only. WP ID0 adds the expected id values (expect.ids), the run.v3 loader, `spotlab-run identity`, and wires this file into cargo test (spotlab) and pytest (tools/tests), as spotlab-core/tests/fixtures/keyhash_vectors.json is today.",
-  "conventions": {
-    "files": "Virtual input files: the test writes each into a temp dir at its path; sidecars sit next to their data file as the loader expects.",
-    "base": "A run.v3 config (planner output form). Input references are {\"path\": ..., \"sha256\": null}; the harness fills sha256 from the written bytes before computing ids.",
-    "ops": "set(path, value): set a config key (dotted path; [i] for list items). unset(path). edit_file(path, content): rewrite a virtual file at the same path. move_inputs(prefix): move every input under a new directory and rewrite the paths. reorder_keys / add_comments: textual changes only.",
-    "expect": "Per id: \"changes\" | \"same\". run_id = execution id; env_id; candidate_id (candidate.v3). For reuse vectors, expect.outcome names the planner/runner result."
+ "schema": "spotlab.ids_v3_vectors.v2",
+ "revision": "pricing-providers.md rev. 5 (§4.0.5)",
+ "status": "Definitions, relations and the framing/canonical hashes are final for G-ID. ID0 adds the expected run_id/env_id/candidate_id values of id0_vectors and wires this file into cargo test and pytest.",
+ "conventions": {
+  "content_id": "§4.0.1: file = sha256(bytes); file+sidecar = sha256('spotlab.inputref.v1\\nfile\\0' + H(file) + '\\nsidecar\\0' + H(sidecar) + '\\n'); dir = sha256('spotlab.dirmanifest.v1\\n' + sorted(relpath + '\\0' + H(file) + '\\n')). Lowercase hex.",
+  "template": "{{content_id}} in a TOML text and {\"input_ref\": <repo path>} in an op value are replaced by the harness with the InputRef of the materialized input (path as given, sha256 = its content id of the field's kind).",
+  "harness": "Copy every input into a temporary root by its repo-relative path (sidecars too), write the synthetic inputs, apply the base's variant ops and then the vector's ops, substitute {{content_id}} last, then call `spotlab-run identity` (and run it for parse_scope = run). Paths are relative to the temporary root.",
+  "ops": {
+   "set": "set the TOML value at path (list index = integer), creating tables",
+   "delete": "remove the key at path",
+   "set_toml_literal": "set the key at path to a raw TOML literal (inf, nan, 90.0) that JSON cannot express",
+   "set_input_ref": "set path to the InputRef of `input`",
+   "set_input_ref_sha256": "overwrite the sha256 of the InputRef at path (no substitution)",
+   "replace_input_text": "in the materialized input file, replace `old` (must occur exactly once) by `new`",
+   "add_input_file": "create a file under a materialized input directory",
+   "add_input_symlink": "create a symlink under a materialized input directory",
+   "relocate_all_inputs": "move every materialized input under `prefix` and rewrite every InputRef.path",
+   "reformat": "rewrite the TOML text as described; values unchanged"
   },
-  "files": {
-    "inputs/provider.toml": "schema = \"provider.v2\"\n[billing]\nrules = \"aws_linux_v1\"\n[[instance_type]]\nname = \"p5.48xlarge\"\ngpu = \"h100_sxm\"\ngpus = 8\non_demand_per_hour = 55.04\n",
-    "inputs/model.toml": "name = \"llama-3.1-70b\"\n",
-    "inputs/hw_prefill.toml": "name = \"h100 custom\"\ngpus_per_node = 8\n",
-    "inputs/timing/spec.bin": "SPEC-BYTES-v1",
-    "inputs/timing/systems/h100_sxm.yaml": "system: h100_sxm\n",
-    "inputs/timing/systems/unused.yaml": "system: unused\n",
-    "inputs/workload.jsonl": "{\"t_s\": 0.0, \"input\": 512, \"output\": 128}\n",
-    "inputs/workload.meta.json": "{\"schema\": \"workload.requests.v1\"}\n",
-    "inputs/trace_a.jsonl": "{\"t_s\": 100.0, \"pool\": \"a\"}\n",
-    "inputs/trace_a.meta.json": "{\"schema\": \"env.pool_events.v2\", \"conversion\": {\"semantics\": \"capacity\"}}\n",
-    "inputs/trace_b.jsonl": "{\"t_s\": 200.0, \"pool\": \"b\"}\n",
-    "inputs/trace_b.meta.json": "{\"schema\": \"env.pool_events.v2\", \"conversion\": {\"semantics\": \"capacity\"}}\n",
-    "inputs/prices.spot.jsonl": "{\"pool_type\": \"p5.48xlarge\", \"zone\": \"use1-az4\", \"t_s\": -1800.0, \"usd_per_hour\": 23.71}\n",
-    "inputs/prices.spot.jsonl.meta.json": "{\"schema\": \"prices.spot.v1\", \"clock\": \"utc_hour\"}\n",
-    "inputs/prices.spot.jsonl.coverage.json": "{\"schema\": \"prices.coverage.v1\"}\n"
+  "expect": "changes / same, for run_id, env_id and candidate_id, relative to compare_to (default: the vector's base with its variant ops)."
+ },
+ "bases": {
+  "pd": {
+   "source": "spotlab/tests/golden/fixtures/pd.toml",
+   "source_commit": "6145a48bc82d526f3de6925a3e8c4b98db79f244",
+   "v2_toml": "# Golden fixture \"pd\": P/D: spot prefill, on-demand decode, KV hand-offs over the NICs\n# docs/design/outputs.md §8 (WP G); written by tools/goldens/make_fixtures.py.\nschema = \"run.v2\"\nexperiment = \"golden\"\nmode = \"long_horizon\"\nrep = 1\nseed_base = 7\nprovider = \"providers/aws.toml\"\nzone = \"us-east-1a\"\n\n[engine]\nmodel = \"catalog/models/llama-3.1-8b-instruct.toml\"\nhardware = \"h100\"\nkv_blocks = 20000\n[engine.scheduler]\nmax_num_batched_tokens = 8192\nmax_num_seqs = 64\nenable_chunked_prefill = true\nblock_size = 64\npolicy = \"fcfs\"\n\n[workload]\nfile = \"spotlab/tests/golden/fixtures/w.jsonl\"\nform = \"request\"\ncomposition = { op = \"replay\" }\n\n[windows]\nt_warm_s = 0\nt_end_s = 90\n\n[[slo]]\nname = \"interactive\"\nttft = { a_s = 2.0, b_s_per_input_token = 1e-4 }\ntpot_max_s = 0.1\nmax_gap_g_s = 2.0\n\n[timeouts]\nt_abandon_s = 600\n\n[candidate]\npolicy = \"drain\"\npd_ratio = \"1:1\"\n[candidate.prefill]\ninstance_type = \"p5.48xlarge\"\ntp = 4\nreplicas = 2\nspot_fraction = 1.0\n[candidate.decode]\ninstance_type = \"p5.48xlarge\"\ntp = 4\nreplicas = 2\nspot_fraction = 0.0\n\n[lifecycle]\nboot_s = 10\ninit_s = 5\npromotion_latency_s = 3\n\n[runs]\nartifacts = { requests = \"full\", flows = \"full\" }\n\n[environment]\nvictim = \"fraction\"\nnotice = { lead_s = 30 }\ndiscount = 0.6\navailability = \"windowed\"\nprocess = { name = \"scripted\", events = [ { event_id = 5, t_s = 20.0, pool = \"p5.48xlarge|us-east-1a|spot\", severity = { kind = \"fraction\", value = 1.0 } } ] }\n",
+   "v3_transform": [
+    "schema = \"run.v3\"",
+    "provider, engine.model, workload.file -> InputRef (template)",
+    "every other field verbatim (checked against RunConfig, config.rs:349, field by field)"
+   ],
+   "v3_toml": "# Golden fixture \"pd\": P/D: spot prefill, on-demand decode, KV hand-offs over the NICs\n# docs/design/outputs.md §8 (WP G); written by tools/goldens/make_fixtures.py.\nschema = \"run.v3\"\nexperiment = \"golden\"\nmode = \"long_horizon\"\nrep = 1\nseed_base = 7\nprovider = { path = \"providers/aws.toml\", sha256 = \"{{content_id}}\" }\nzone = \"us-east-1a\"\n\n[engine]\nmodel = { path = \"catalog/models/llama-3.1-8b-instruct.toml\", sha256 = \"{{content_id}}\" }\nhardware = \"h100\"\nkv_blocks = 20000\n[engine.scheduler]\nmax_num_batched_tokens = 8192\nmax_num_seqs = 64\nenable_chunked_prefill = true\nblock_size = 64\npolicy = \"fcfs\"\n\n[workload]\nfile = { path = \"spotlab/tests/golden/fixtures/w.jsonl\", sha256 = \"{{content_id}}\" }\nform = \"request\"\ncomposition = { op = \"replay\" }\n\n[windows]\nt_warm_s = 0\nt_end_s = 90\n\n[[slo]]\nname = \"interactive\"\nttft = { a_s = 2.0, b_s_per_input_token = 1e-4 }\ntpot_max_s = 0.1\nmax_gap_g_s = 2.0\n\n[timeouts]\nt_abandon_s = 600\n\n[candidate]\npolicy = \"drain\"\npd_ratio = \"1:1\"\n[candidate.prefill]\ninstance_type = \"p5.48xlarge\"\ntp = 4\nreplicas = 2\nspot_fraction = 1.0\n[candidate.decode]\ninstance_type = \"p5.48xlarge\"\ntp = 4\nreplicas = 2\nspot_fraction = 0.0\n\n[lifecycle]\nboot_s = 10\ninit_s = 5\npromotion_latency_s = 3\n\n[runs]\nartifacts = { requests = \"full\", flows = \"full\" }\n\n[environment]\nvictim = \"fraction\"\nnotice = { lead_s = 30 }\ndiscount = 0.6\navailability = \"windowed\"\nprocess = { name = \"scripted\", events = [ { event_id = 5, t_s = 20.0, pool = \"p5.48xlarge|us-east-1a|spot\", severity = { kind = \"fraction\", value = 1.0 } } ] }\n",
+   "parse_scope": "run"
   },
-  "base": {
-    "schema": "run.v3",
-    "experiment": "ids-v3-fixture",
-    "mode": "failure",
-    "rep": 0,
-    "split": "selection",
-    "seed_base": 7,
-    "zone": "use1-az4",
-    "pool_universe": ["p5.48xlarge|use1-az4|on_demand", "p5.48xlarge|use1-az4|spot"],
-    "provider": {"path": "inputs/provider.toml", "sha256": null},
-    "engine": {
-      "model": {"path": "inputs/model.toml", "sha256": null},
-      "hardware": "auto",
-      "spec": {"path": "inputs/timing/spec.bin", "sha256": null},
-      "systems": {"path": "inputs/timing/systems", "sha256": null},
-      "prefill": {"hardware_file": {"path": "inputs/hw_prefill.toml", "sha256": null}},
-      "decode": {"hardware": "auto"}
+  "ec": {
+   "source": "spotlab/tests/golden/fixtures/event_conditioned.toml",
+   "v2_toml": "# Golden fixture \"event_conditioned\": event-conditioned arm: one injected 1-victim shock\n# docs/design/outputs.md §8 (WP G); written by tools/goldens/make_fixtures.py.\nschema = \"run.v2\"\nexperiment = \"golden\"\nmode = \"event_conditioned\"\nrep = 1\nseed_base = 7\nprovider = \"providers/aws.toml\"\nzone = \"us-east-1a\"\n\n[engine]\nmodel = \"catalog/models/llama-3.1-8b-instruct.toml\"\nhardware = \"h100\"\nkv_blocks = 20000\n[engine.scheduler]\nmax_num_batched_tokens = 8192\nmax_num_seqs = 64\nenable_chunked_prefill = true\nblock_size = 64\npolicy = \"fcfs\"\n\n[workload]\nfile = \"spotlab/tests/golden/fixtures/w.jsonl\"\nform = \"request\"\ncomposition = { op = \"replay\" }\n\n[windows]\nt_warm_s = 0\nt_end_s = 90\n\n[[slo]]\nname = \"interactive\"\nttft = { a_s = 2.0, b_s_per_input_token = 1e-4 }\ntpot_max_s = 0.1\nmax_gap_g_s = 2.0\n\n[timeouts]\nt_abandon_s = 600\n\n[candidate]\npolicy = \"drain\"\n[candidate.aggregated]\ninstance_type = \"p5.48xlarge\"\ntp = 4\nreplicas = 4\nspot_fraction = 0.5\n\n[lifecycle]\nboot_s = 10\ninit_s = 5\npromotion_latency_s = 3\n\n[runs]\nartifacts = { requests = \"full\", flows = \"full\" }\n\n[environment]\nvictim = \"fraction\"\nnotice = { lead_s = 30 }\ndiscount = 0.6\navailability = \"always\"\nprocess = { name = \"event_conditioned\", k = 1, j = 3, t0_s = 25.0, age_samples_s = [600.0, 1800.0, 3600.0] }\n\n[pair]\npair_id = \"golden-ec\"\narm = \"event\"\nk = 1\nt0_index = 3\nh_rec_s = 60.0",
+   "v3_toml": "# Golden fixture \"event_conditioned\": event-conditioned arm: one injected 1-victim shock\n# docs/design/outputs.md §8 (WP G); written by tools/goldens/make_fixtures.py.\nschema = \"run.v3\"\nexperiment = \"golden\"\nmode = \"event_conditioned\"\nrep = 1\nseed_base = 7\nprovider = { path = \"providers/aws.toml\", sha256 = \"{{content_id}}\" }\nzone = \"us-east-1a\"\n\n[engine]\nmodel = { path = \"catalog/models/llama-3.1-8b-instruct.toml\", sha256 = \"{{content_id}}\" }\nhardware = \"h100\"\nkv_blocks = 20000\n[engine.scheduler]\nmax_num_batched_tokens = 8192\nmax_num_seqs = 64\nenable_chunked_prefill = true\nblock_size = 64\npolicy = \"fcfs\"\n\n[workload]\nfile = { path = \"spotlab/tests/golden/fixtures/w.jsonl\", sha256 = \"{{content_id}}\" }\nform = \"request\"\ncomposition = { op = \"replay\" }\n\n[windows]\nt_warm_s = 0\nt_end_s = 90\n\n[[slo]]\nname = \"interactive\"\nttft = { a_s = 2.0, b_s_per_input_token = 1e-4 }\ntpot_max_s = 0.1\nmax_gap_g_s = 2.0\n\n[timeouts]\nt_abandon_s = 600\n\n[candidate]\npolicy = \"drain\"\n[candidate.aggregated]\ninstance_type = \"p5.48xlarge\"\ntp = 4\nreplicas = 4\nspot_fraction = 0.5\n\n[lifecycle]\nboot_s = 10\ninit_s = 5\npromotion_latency_s = 3\n\n[runs]\nartifacts = { requests = \"full\", flows = \"full\" }\n\n[environment]\nvictim = \"fraction\"\nnotice = { lead_s = 30 }\ndiscount = 0.6\navailability = \"always\"\nprocess = { name = \"event_conditioned\", k = 1, j = 3, t0_s = 25.0, age_samples_s = [600.0, 1800.0, 3600.0] }\n\n[pair]\npair_id = \"golden-ec\"\narm = \"event\"\nk = 1\nt0_index = 3\nh_rec_s = 60.0",
+   "parse_scope": "run",
+   "why": "the only mode that accepts [pair] (manifest.rs:133)"
+  }
+ },
+ "variants": {
+  "trace": {
+   "base": "pd",
+   "ops": [
+    {
+     "op": "set",
+     "path": [
+      "candidate",
+      "decode",
+      "instance_type"
+     ],
+     "value": "p5en.48xlarge"
     },
-    "workload": {
-      "file": {"path": "inputs/workload.jsonl", "sha256": null},
-      "windows": {"t_warm_s": 1800.0, "t_end_s": 48600.0},
-      "slo": {"ttft": {"p": 0.9, "threshold_s": 2.0}},
-      "timeouts": {"queue_s": 600.0}
+    {
+     "op": "set",
+     "path": [
+      "candidate",
+      "decode",
+      "spot_fraction"
+     ],
+     "value": 1.0
     },
-    "candidate": {
-      "replace_at": "kill",
-      "prefill": {"instance_type": "p5.48xlarge", "tp": 8, "replicas": 2, "spot_fraction": 0.5},
-      "decode": {"instance_type": "p5.48xlarge", "tp": 8, "replicas": 2, "spot_fraction": 1.0}
+    {
+     "op": "set",
+     "path": [
+      "environment",
+      "process"
+     ],
+     "value": {
+      "name": "trace",
+      "t_offset_s": 93180.0,
+      "files": [
+       {
+        "file": {
+         "input_ref": "spotlab-core/tests/fixtures/env/skypilot_us-east-2a_R2_cluster.jsonl"
+        },
+        "pool_map": {
+         "p3.2xlarge|us-east-2a|spot": "p5.48xlarge|us-east-1a|spot"
+        }
+       },
+       {
+        "file": {
+         "input_ref": "spotlab-core/tests/fixtures/env/skypilot_us-east-2a_R1_indep_unavail-below-target.jsonl"
+        },
+        "pool_map": {
+         "p3.2xlarge|us-east-2a|spot": "p5en.48xlarge|us-east-1a|spot"
+        }
+       }
+      ]
+     }
     },
-    "policy": {"name": "replace"},
-    "environment": {
-      "victim": "uniform",
-      "process": {
-        "name": "trace",
-        "files": [
-          {"file": {"path": "inputs/trace_a.jsonl", "sha256": null}, "pool_map": {"a": "p5.48xlarge|use1-az4|spot"}},
-          {"file": {"path": "inputs/trace_b.jsonl", "sha256": null}, "pool_map": {"b": "p5.48xlarge|use1-az4|spot"}}
-        ]
-      }
+    {
+     "op": "set_input_ref",
+     "path": [
+      "engine",
+      "prefill",
+      "hardware_file"
+     ],
+     "input": "catalog/hardware/h100.toml"
     },
-    "pricing": {
-      "model": "trace",
-      "clock": "utc_hour",
-      "rows": {"path": "inputs/prices.spot.jsonl", "sha256": null},
-      "sidecar": {"path": "inputs/prices.spot.jsonl.meta.json", "sha256": null},
-      "coverage": {"path": "inputs/prices.spot.jsonl.coverage.json", "sha256": null},
-      "t0_utc": "2026-11-10T06:00:00Z"
-    },
-    "network": {"nic_burst_model": "schedule"}
+    {
+     "op": "set_input_ref",
+     "path": [
+      "engine",
+      "decode",
+      "hardware_file"
+     ],
+     "input": "catalog/hardware/h200.toml"
+    }
+   ],
+   "parse_scope": "run",
+   "note": "Both roles override [engine].hardware (§4.0.1 precedence). p5en.48xlarge is H200 (providers/aws.toml). Pools are in the default pool_universe (spot and on-demand of each role's type). t_offset_s puts the first trace events inside [0, 90) s."
   },
-  "vectors": [
-    {"name": "window_end", "kind": "mutation", "ops": [{"op": "set", "path": "workload.windows.t_end_s", "value": 45000.0}], "expect": {"run_id": "changes", "env_id": "same", "candidate_id": "same"}},
-    {"name": "slo_threshold", "kind": "mutation", "ops": [{"op": "set", "path": "workload.slo.ttft.threshold_s", "value": 1.5}], "expect": {"run_id": "changes", "env_id": "same", "candidate_id": "same"}},
-    {"name": "mode", "kind": "mutation", "ops": [{"op": "set", "path": "mode", "value": "failure_free"}], "expect": {"run_id": "changes", "env_id": "same", "candidate_id": "same"}},
-    {"name": "rep", "kind": "mutation", "ops": [{"op": "set", "path": "rep", "value": 1}], "expect": {"run_id": "changes", "env_id": "same", "candidate_id": "same"}},
-    {"name": "seed_base", "kind": "mutation", "ops": [{"op": "set", "path": "seed_base", "value": 8}], "expect": {"run_id": "changes", "env_id": "same", "candidate_id": "same"}},
-    {"name": "split", "kind": "mutation", "ops": [{"op": "set", "path": "split", "value": "heldout"}], "expect": {"run_id": "changes", "env_id": "same", "candidate_id": "same"}},
-    {"name": "pool_universe", "kind": "mutation", "ops": [{"op": "set", "path": "pool_universe", "value": ["p5.48xlarge|use1-az4|spot"]}], "expect": {"run_id": "changes", "env_id": "same", "candidate_id": "same"}},
-    {"name": "timeout", "kind": "mutation", "ops": [{"op": "set", "path": "workload.timeouts.queue_s", "value": 300.0}], "expect": {"run_id": "changes", "env_id": "same", "candidate_id": "same"}},
-    {"name": "workload_same_path_edit", "kind": "mutation", "ops": [{"op": "edit_file", "path": "inputs/workload.jsonl", "content": "{\"t_s\": 0.0, \"input\": 1024, \"output\": 128}\n"}], "expect": {"run_id": "changes", "env_id": "same", "candidate_id": "same"}},
-    {"name": "workload_sidecar_edit", "kind": "mutation", "ops": [{"op": "edit_file", "path": "inputs/workload.meta.json", "content": "{\"schema\": \"workload.requests.v1\", \"note\": \"edited\"}\n"}], "expect": {"run_id": "changes", "env_id": "same", "candidate_id": "same"}},
-    {"name": "provider_same_path_edit", "kind": "mutation", "ops": [{"op": "edit_file", "path": "inputs/provider.toml", "content": "schema = \"provider.v2\"\n[billing]\nrules = \"aws_linux_v1\"\n[[instance_type]]\nname = \"p5.48xlarge\"\ngpu = \"h100_sxm\"\ngpus = 8\non_demand_per_hour = 54.00\n"}], "expect": {"run_id": "changes", "env_id": "changes", "candidate_id": "same"}},
-    {"name": "hardware_file_same_path_edit", "kind": "mutation", "ops": [{"op": "edit_file", "path": "inputs/hw_prefill.toml", "content": "name = \"h100 custom\"\ngpus_per_node = 8\nmemory_efficiency = 0.85\n"}], "expect": {"run_id": "changes", "env_id": "same", "candidate_id": "same"}},
-    {"name": "multifile_trace_same_path_edit", "kind": "mutation", "ops": [{"op": "edit_file", "path": "inputs/trace_b.jsonl", "content": "{\"t_s\": 250.0, \"pool\": \"b\"}\n"}], "expect": {"run_id": "changes", "env_id": "changes", "candidate_id": "same"}},
-    {"name": "multifile_trace_sidecar_edit", "kind": "mutation", "ops": [{"op": "edit_file", "path": "inputs/trace_b.meta.json", "content": "{\"schema\": \"env.pool_events.v2\", \"conversion\": {\"semantics\": \"capacity\", \"binning\": \"60s\"}}\n"}], "expect": {"run_id": "changes", "env_id": "changes", "candidate_id": "same"}},
-    {"name": "aisim_spec_edit", "kind": "mutation", "ops": [{"op": "edit_file", "path": "inputs/timing/spec.bin", "content": "SPEC-BYTES-v2"}], "expect": {"run_id": "changes", "env_id": "same", "candidate_id": "same"}},
-    {"name": "systems_opened_file_edit", "kind": "mutation", "ops": [{"op": "edit_file", "path": "inputs/timing/systems/h100_sxm.yaml", "content": "system: h100_sxm\nrev: 2\n"}], "expect": {"run_id": "changes", "env_id": "same", "candidate_id": "same"}},
-    {"name": "price_rows_edit", "kind": "mutation", "ops": [{"op": "edit_file", "path": "inputs/prices.spot.jsonl", "content": "{\"pool_type\": \"p5.48xlarge\", \"zone\": \"use1-az4\", \"t_s\": -1800.0, \"usd_per_hour\": 24.00}\n"}], "expect": {"run_id": "changes", "env_id": "changes", "candidate_id": "same"}},
-    {"name": "price_coverage_edit", "kind": "mutation", "ops": [{"op": "edit_file", "path": "inputs/prices.spot.jsonl.coverage.json", "content": "{\"schema\": \"prices.coverage.v1\", \"pools\": []}\n"}], "expect": {"run_id": "changes", "env_id": "changes", "candidate_id": "same"}},
-    {"name": "t0_utc", "kind": "mutation", "ops": [{"op": "set", "path": "pricing.t0_utc", "value": "2026-11-12T06:00:00Z"}], "expect": {"run_id": "changes", "env_id": "same", "candidate_id": "same"}},
-    {"name": "nic_burst_model", "kind": "mutation", "ops": [{"op": "set", "path": "network.nic_burst_model", "value": "bucket"}], "expect": {"run_id": "changes", "env_id": "changes", "candidate_id": "same"}},
-    {"name": "explicit_non_default_in_candidate", "kind": "mutation", "ops": [{"op": "set", "path": "candidate.replace_at", "value": "notice"}], "expect": {"run_id": "changes", "env_id": "same", "candidate_id": "changes"}},
-    {"name": "non_legacy_market_mix", "kind": "mutation", "ops": [{"op": "unset", "path": "candidate.prefill.spot_fraction"}, {"op": "set", "path": "candidate.prefill.market_mix", "value": [{"market": "capacity_block", "reservation": "cb-1", "count": 2}]}], "expect": {"run_id": "changes", "env_id": "same", "candidate_id": "changes"}},
-
-    {"name": "relocate_all_inputs", "kind": "non_mutation", "ops": [{"op": "move_inputs", "prefix": "elsewhere/deeper/"}], "expect": {"run_id": "same", "env_id": "same", "candidate_id": "same"}},
-    {"name": "explicit_default_in_candidate", "kind": "non_mutation", "note": "base writes replace_at = \"kill\", the run config's default (config.rs:49); removing it must not change any v3 id.", "ops": [{"op": "unset", "path": "candidate.replace_at"}], "expect": {"run_id": "same", "env_id": "same", "candidate_id": "same"}},
-    {"name": "explicit_default_in_policy", "kind": "non_mutation", "note": "ID0 sets the key to a real [policy] field and its serde default.", "ops": [{"op": "set", "path": "policy.<default_key>", "value": "<its default>"}], "expect": {"run_id": "same", "env_id": "same", "candidate_id": "same"}},
-    {"name": "systems_unopened_file_edit", "kind": "non_mutation", "note": "Changes the plan-time tree digest, so it is a planning difference; at run time the loader accepts it (file never opened). Expectation is on the run-time check only.", "ops": [{"op": "edit_file", "path": "inputs/timing/systems/unused.yaml", "content": "system: unused\nrev: 2\n"}], "expect": {"runtime_verification": "passes", "plan_time_run_id": "changes"}},
-    {"name": "key_order_and_comments", "kind": "non_mutation", "ops": [{"op": "reorder_keys"}, {"op": "add_comments"}], "expect": {"run_id": "same", "env_id": "same", "candidate_id": "same"}},
-    {"name": "market_mix_equal_to_spot_fraction", "kind": "non_mutation", "note": "n = packed active instances of the role (2 for prefill here); round_half_away(0.5 * 2) = 1 spot.", "ops": [{"op": "unset", "path": "candidate.prefill.spot_fraction"}, {"op": "set", "path": "candidate.prefill.market_mix", "value": [{"market": "on_demand", "count": 1}, {"market": "spot", "count": 1}]}], "expect": {"run_id": "same", "env_id": "same", "candidate_id": "same"}},
-
-    {"name": "two_reps_group", "kind": "grouping", "ops_b": [{"op": "set", "path": "rep", "value": 1}, {"op": "set", "path": "pricing.t0_utc", "value": "2026-11-20T06:00:00Z"}], "expect": {"run_id": "changes", "env_id": "same", "candidate_id": "same"}},
-    {"name": "two_candidates_different_purchase_group", "kind": "grouping", "ops_a": [{"op": "set", "path": "commitments.resolved_usd_per_hour", "value": 27.52}], "ops_b": [{"op": "set", "path": "commitments.resolved_usd_per_hour", "value": 55.04}], "expect": {"run_id": "changes", "env_id": "same"}},
-
-    {"name": "stale_success_reuse", "kind": "reuse", "steps": ["plan", "run_all", {"op": "edit_file", "path": "inputs/workload.jsonl", "content": "{\"t_s\": 0.0, \"input\": 2048, \"output\": 128}\n"}, "resume"], "expect": {"outcome": "plan_stale", "runs_skipped_as_done": 0, "runs_launched": 0}},
-    {"name": "stale_success_reuse_hardware", "kind": "reuse", "steps": ["plan", "run_all", {"op": "edit_file", "path": "inputs/hw_prefill.toml", "content": "name = \"h100 custom\"\ngpus_per_node = 8\nmemory_efficiency = 0.80\n"}, "resume"], "expect": {"outcome": "plan_stale", "runs_skipped_as_done": 0, "runs_launched": 0}},
-    {"name": "stale_merge", "kind": "reuse", "steps": ["plan", "run_all_into_index_A", {"op": "edit_file", "path": "inputs/provider.toml", "content": "schema = \"provider.v2\"\n# edited\n"}, "replan", "merge index_A against the new plan"], "expect": {"outcome": "RunMergeError:stale_entry"}},
-    {"name": "dedup_identical_cells", "kind": "reuse", "steps": ["plan two cells whose resolved configs and inputs are identical"], "expect": {"outcome": "one planned run", "also_cells": 1}},
-
-    {"name": "legacy_v2_ids_unchanged", "kind": "legacy", "note": "Every existing run.v2 golden (spotlab/tests/golden) reproduces its recorded run_id/env_id/candidate_id.", "expect": {"run_id": "same", "env_id": "same", "candidate_id": "same"}},
-    {"name": "legacy_v2_stale_resume", "kind": "legacy", "steps": ["plan v2", "run_all", {"op": "edit_file", "path": "inputs/provider.toml", "content": "schema = \"provider.v2\"\n# edited\n"}, "resume"], "expect": {"outcome": "refused: input content changed since first execution"}},
-    {"name": "legacy_g6e_schedule", "kind": "legacy", "note": "run.v2 burstable g6e.xlarge with no nic_burst_model key runs the schedule model (golden fixture, WP R6).", "expect": {"nic_burst_model_resolved": "schedule"}}
+  "aisim": {
+   "base": "pd",
+   "ops": [
+    {
+     "op": "set_input_ref",
+     "path": [
+      "engine",
+      "spec"
+     ],
+     "input": "synthetic/aisim/spec.bin"
+    },
+    {
+     "op": "set_input_ref",
+     "path": [
+      "engine",
+      "systems"
+     ],
+     "input": "synthetic/aisim/systems"
+    }
+   ],
+   "parse_scope": "identity",
+   "note": "Synthetic spec and systems tree: parse + `spotlab-run identity` only (the spec is not a real AISim spec, so the run itself is not executed)."
+  }
+ },
+ "inputs": {
+  "repo": {
+   "providers/aws.toml": "file",
+   "catalog/models/llama-3.1-8b-instruct.toml": "file",
+   "spotlab/tests/golden/fixtures/w.jsonl": "file+sidecar",
+   "spotlab-core/tests/fixtures/env/skypilot_us-east-2a_R2_cluster.jsonl": "file+sidecar",
+   "spotlab-core/tests/fixtures/env/skypilot_us-east-2a_R1_indep_unavail-below-target.jsonl": "file+sidecar",
+   "catalog/hardware/h100.toml": "file",
+   "catalog/hardware/h200.toml": "file"
+  },
+  "synthetic": {
+   "synthetic/aisim/spec.bin": "synthetic AISim spec bytes: identity vectors only, never run\n",
+   "synthetic/aisim/systems/h100_sxm/vllm/0.32.0/gemm_perf.txt": "m,n,k,latency_us\n128,4096,4096,21.5\n",
+   "synthetic/aisim/systems/h100_sxm/vllm/0.32.0/nccl_perf.txt": "op,size,latency_us\nallreduce,1048576,18.0\n",
+   "synthetic/aisim/systems/h100_sxm/system.yaml": "gpu: h100_sxm\nnum_gpus_per_node: 8\n"
+  }
+ },
+ "input_content_ids_at_rev5": {
+  "providers/aws.toml": {
+   "kind": "file",
+   "sha256": "d0d47e1a4c921c179f72092d8e2676289bb4fa58fba26d821b147bc0f98226c1"
+  },
+  "catalog/models/llama-3.1-8b-instruct.toml": {
+   "kind": "file",
+   "sha256": "c51454ea3ecefb1e14554d6b0fcb10d14162beb407e78f352e7d8ef98d9e48d5"
+  },
+  "spotlab/tests/golden/fixtures/w.jsonl": {
+   "kind": "file+sidecar",
+   "sha256": "6a808e6c9646dd5b59a53084eec315bee5f4c48d48ce8c1f21f719ad9c5ba4cc"
+  },
+  "spotlab-core/tests/fixtures/env/skypilot_us-east-2a_R2_cluster.jsonl": {
+   "kind": "file+sidecar",
+   "sha256": "99e353f9f6ef93a322bca2949d0a8dfa126816c1d1567d48d08b09da58b280e8"
+  },
+  "spotlab-core/tests/fixtures/env/skypilot_us-east-2a_R1_indep_unavail-below-target.jsonl": {
+   "kind": "file+sidecar",
+   "sha256": "ddc6b28ab7993aca37b2be2c0b0cc093f92965edb38ca2d3d6e43f7b59df656c"
+  },
+  "catalog/hardware/h100.toml": {
+   "kind": "file",
+   "sha256": "f498d4e72c6889a4b308b9af99ce113d750ebf1d4a0f7862f0eabfc600356061"
+  },
+  "catalog/hardware/h200.toml": {
+   "kind": "file",
+   "sha256": "eea04ee29ec731783badb9e3a58addf92543ad17d9b8e890ab1c52dd1350a41d"
+  },
+  "synthetic/aisim/spec.bin": {
+   "kind": "file",
+   "sha256": "df742ff1ad20fea7c642e2c70443759948b2efadeb1a687637e46e1cd9f63ba3"
+  },
+  "synthetic/aisim/systems": {
+   "kind": "dir",
+   "sha256": "f5582e942459e78a8f3856a116523e4538c8739c77c73dbbec4296a3008b0cdb"
+  },
+  "_note": "informational: content ids of the repo inputs at this commit (a later edit to a repo file changes them; the harness always recomputes)"
+ },
+ "id0_vectors": {
+  "mutations": [
+   {
+    "id": "window_end",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "windows",
+       "t_end_s"
+      ],
+      "value": 120
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "slo_threshold",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "slo",
+       0,
+       "tpot_max_s"
+      ],
+      "value": 0.2
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "slo_ttft_slope",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "slo",
+       0,
+       "ttft",
+       "b_s_per_input_token"
+      ],
+      "value": 0.0002
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "mode",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "mode"
+      ],
+      "value": "failure_free"
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "rep",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "rep"
+      ],
+      "value": 2
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "same"
+    },
+    "why": "grouping: reps share env_id and candidate_id"
+   },
+   {
+    "id": "seed_base",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "seed_base"
+      ],
+      "value": 8
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "same"
+    },
+    "why": "survival_seed_base is not in candidate.v3 (§4.0.3)"
+   },
+   {
+    "id": "survival_seed_base",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "policy",
+       "survival_seed_base"
+      ],
+      "value": 99
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "split",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "split"
+      ],
+      "value": "heldout"
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "pool_universe",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "pool_universe"
+      ],
+      "value": [
+       "p5.48xlarge|us-east-1a|on_demand",
+       "p5.48xlarge|us-east-1a|spot",
+       "p5en.48xlarge|us-east-1a|spot"
+      ]
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "pair_h_rec",
+    "base": "ec",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "pair",
+       "h_rec_s"
+      ],
+      "value": 90.0
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "same"
+    },
+    "why": "[pair] is accepted only in mode event_conditioned (manifest.rs:133)"
+   },
+   {
+    "id": "timeout",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "timeouts",
+       "t_abandon_s"
+      ],
+      "value": 300
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "kv_blocks",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "engine",
+       "kv_blocks"
+      ],
+      "value": 24000
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "scheduler_key",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "engine",
+       "scheduler",
+       "max_num_seqs"
+      ],
+      "value": 128
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "artifacts_level",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "runs",
+       "artifacts",
+       "requests"
+      ],
+      "value": "none"
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "workload_content",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "replace_input_text",
+      "input": "spotlab/tests/golden/fixtures/w.jsonl",
+      "old": "\"output_tokens\":400",
+      "new": "\"output_tokens\":401"
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "workload_sidecar",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "replace_input_text",
+      "input": "spotlab/tests/golden/fixtures/w.meta.json",
+      "old": "\"source\":\"synthetic\"",
+      "new": "\"source\":\"synthetic-b\""
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "provider_content",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "replace_input_text",
+      "input": "providers/aws.toml",
+      "old": "on_demand_per_hour = 55.04",
+      "new": "on_demand_per_hour = 55.05"
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "changes",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "lifecycle",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "lifecycle",
+       "boot_s"
+      ],
+      "value": 11
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "changes",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "discount",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "environment",
+       "discount"
+      ],
+      "value": 0.5
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "changes",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "hardware_file_edit",
+    "base": "trace",
+    "ops": [
+     {
+      "op": "replace_input_text",
+      "input": "catalog/hardware/h100.toml",
+      "old": "memory_bandwidth = 3.35e12",
+      "new": "memory_bandwidth = 3.36e12"
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "trace_file_edit",
+    "base": "trace",
+    "ops": [
+     {
+      "op": "replace_input_text",
+      "input": "spotlab-core/tests/fixtures/env/skypilot_us-east-2a_R2_cluster.jsonl",
+      "old": "\"t_s\":93202.454023",
+      "new": "\"t_s\":93202.454024"
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "changes",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "trace_sidecar_edit",
+    "base": "trace",
+    "ops": [
+     {
+      "op": "replace_input_text",
+      "input": "spotlab-core/tests/fixtures/env/skypilot_us-east-2a_R2_cluster.meta.json",
+      "old": "\"jitter_seed\": 0",
+      "new": "\"jitter_seed\": 1"
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "changes",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "trace_offset",
+    "base": "trace",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "environment",
+       "process",
+       "t_offset_s"
+      ],
+      "value": 93000.0
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "changes",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "spec_content",
+    "base": "aisim",
+    "ops": [
+     {
+      "op": "replace_input_text",
+      "input": "synthetic/aisim/spec.bin",
+      "old": "never run",
+      "new": "never run (edited)"
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "systems_any_file_edit",
+    "base": "aisim",
+    "ops": [
+     {
+      "op": "replace_input_text",
+      "input": "synthetic/aisim/systems/h100_sxm/vllm/0.32.0/nccl_perf.txt",
+      "old": "18.0",
+      "new": "18.5"
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "same"
+    },
+    "why": "Any file, opened by the pricer or not (§4.0.1 full-manifest verification). Also: a plan made before the edit is refused at resume (plan_stale), and its run.toml fails at load with input_digest_mismatch: engine.systems."
+   },
+   {
+    "id": "systems_file_added",
+    "base": "aisim",
+    "ops": [
+     {
+      "op": "add_input_file",
+      "input": "synthetic/aisim/systems/h100_sxm/extra.txt",
+      "content": "x\n"
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "policy_param_non_default",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "policy",
+       "safety_s"
+      ],
+      "value": 2.0
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "changes"
+    }
+   },
+   {
+    "id": "replace_at_non_default",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "candidate",
+       "replace_at"
+      ],
+      "value": "notice"
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "changes"
+    }
+   },
+   {
+    "id": "spot_on_demand_change",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "candidate",
+       "decode",
+       "spot_fraction"
+      ],
+      "value": 1.0
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "changes"
+    },
+    "why": "grouping: candidates differing in markets share env_id"
+   },
+   {
+    "id": "standby_one",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "candidate",
+       "prefill",
+       "standby"
+      ],
+      "value": 1
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "changes"
+    }
+   },
+   {
+    "id": "policy_lambda_inf_literal",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set_toml_literal",
+      "path": [
+       "policy",
+       "lambda"
+      ],
+      "literal": "inf"
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "changes"
+    },
+    "why": "FloatOrInf: TOML inf literal; non-default (default 0.0)"
+   }
+  ],
+  "non_mutations": [
+   {
+    "id": "relocate_all_inputs",
+    "base": "trace",
+    "ops": [
+     {
+      "op": "relocate_all_inputs",
+      "prefix": "relocated/"
+     }
+    ],
+    "expect": {
+     "run_id": "same",
+     "env_id": "same",
+     "candidate_id": "same"
+    },
+    "why": "every input moved under a new root and every InputRef.path rewritten; content unchanged"
+   },
+   {
+    "id": "explicit_default_policy",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "policy",
+       "safety_s"
+      ],
+      "value": 1.0
+     },
+     {
+      "op": "set",
+      "path": [
+       "policy",
+       "p_finish"
+      ],
+      "value": 0.5
+     },
+     {
+      "op": "set",
+      "path": [
+       "policy",
+       "migration_mode"
+      ],
+      "value": "stop_and_copy"
+     }
+    ],
+    "expect": {
+     "run_id": "same",
+     "env_id": "same",
+     "candidate_id": "same"
+    },
+    "why": "MigrateParams::default (policy/migrate.rs:107), materialized for every policy"
+   },
+   {
+    "id": "explicit_default_candidate",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "candidate",
+       "replace_at"
+      ],
+      "value": "kill"
+     }
+    ],
+    "expect": {
+     "run_id": "same",
+     "env_id": "same",
+     "candidate_id": "same"
+    },
+    "why": "policy drain: replace_at default kill (policy/mod.rs:65)"
+   },
+   {
+    "id": "policy_name_moved",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "delete",
+      "path": [
+       "candidate",
+       "policy"
+      ]
+     },
+     {
+      "op": "set",
+      "path": [
+       "policy",
+       "name"
+      ],
+      "value": "drain"
+     }
+    ],
+    "expect": {
+     "run_id": "same",
+     "env_id": "same",
+     "candidate_id": "same"
+    },
+    "why": "candidate.v3 policy = RunConfig::policy_name() (config.rs:1481)"
+   },
+   {
+    "id": "explicit_inf_default",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set_toml_literal",
+      "path": [
+       "timeouts",
+       "t_gap_s"
+      ],
+      "literal": "inf"
+     }
+    ],
+    "expect": {
+     "run_id": "same",
+     "env_id": "same",
+     "candidate_id": "same"
+    },
+    "why": "Timeouts::t_gap_s default +inf; serialized as \"inf\" (§4.0.2 rule 3)"
+   },
+   {
+    "id": "explicit_default_il_scheduler",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "engine",
+       "scheduler",
+       "mix_prefill_with_decode"
+      ],
+      "value": true
+     },
+     {
+      "op": "set",
+      "path": [
+       "engine",
+       "scheduler",
+       "max_waiting"
+      ],
+      "value": 0
+     }
+    ],
+    "expect": {
+     "run_id": "same",
+     "env_id": "same",
+     "candidate_id": "same"
+    },
+    "why": "IL SchedulerConfig defaults (src/config/scheduler.rs)"
+   },
+   {
+    "id": "explicit_default_elsewhere",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "split"
+      ],
+      "value": "selection"
+     },
+     {
+      "op": "set",
+      "path": [
+       "lifecycle",
+       "pending_s"
+      ],
+      "value": 0.0
+     },
+     {
+      "op": "set",
+      "path": [
+       "timeouts",
+       "q_min"
+      ],
+      "value": 0.0
+     }
+    ],
+    "expect": {
+     "run_id": "same",
+     "env_id": "same",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "int_vs_float",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set_toml_literal",
+      "path": [
+       "windows",
+       "t_end_s"
+      ],
+      "literal": "90.0"
+     }
+    ],
+    "expect": {
+     "run_id": "same",
+     "env_id": "same",
+     "candidate_id": "same"
+    },
+    "why": "float field: TOML 90 and 90.0 both serialize as 90.0"
+   },
+   {
+    "id": "key_order_and_comments",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "reformat",
+      "transform": "reverse the order of top-level tables and insert a comment line before each table header"
+     }
+    ],
+    "expect": {
+     "run_id": "same",
+     "env_id": "same",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "pool_universe_explicit_default",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "pool_universe"
+      ],
+      "value": [
+       "p5.48xlarge|us-east-1a|spot",
+       "p5.48xlarge|us-east-1a|on_demand"
+      ]
+     }
+    ],
+    "expect": {
+     "run_id": "same",
+     "env_id": "same",
+     "candidate_id": "same"
+    },
+    "why": "default = spot and on_demand of each role's type; a set, sorted"
+   },
+   {
+    "id": "market_mix_equals_resolution",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "delete",
+      "path": [
+       "candidate",
+       "decode",
+       "spot_fraction"
+      ]
+     },
+     {
+      "op": "set",
+      "path": [
+       "candidate",
+       "decode",
+       "market_mix"
+      ],
+      "value": [
+       {
+        "slot": "active",
+        "market": "on_demand",
+        "count": 1
+       }
+      ]
+     }
+    ],
+    "expect": {
+     "run_id": "same",
+     "env_id": "same",
+     "candidate_id": "same"
+    },
+    "why": "decode: p5.48xlarge (8 GPUs), tp 4, 2 replicas -> 2 replicas per instance -> n = 1 active instance; spot_fraction 0 -> 1 on_demand"
+   },
+   {
+    "id": "standby_market_explicit_default",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "candidate",
+       "prefill",
+       "standby"
+      ],
+      "value": 1
+     },
+     {
+      "op": "set",
+      "path": [
+       "candidate",
+       "prefill",
+       "standby_market"
+      ],
+      "value": "spot"
+     }
+    ],
+    "expect": {
+     "run_id": "same",
+     "env_id": "same",
+     "candidate_id": "same"
+    },
+    "compare_to": "standby_one"
+   },
+   {
+    "id": "dead_engine_hardware_removed",
+    "base": "trace",
+    "ops": [
+     {
+      "op": "delete",
+      "path": [
+       "engine",
+       "hardware"
+      ]
+     }
+    ],
+    "expect": {
+     "run_id": "same",
+     "env_id": "same",
+     "candidate_id": "same"
+    },
+    "why": "both roles set hardware_file, so [engine].hardware is never used"
+   },
+   {
+    "id": "survival_seed_base_equals_seed_base",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "policy",
+       "survival_seed_base"
+      ],
+      "value": 7
+     }
+    ],
+    "expect": {
+     "run_id": "same",
+     "env_id": "same",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "float_inf_string_spelling",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "policy",
+       "lambda"
+      ],
+      "value": "inf"
+     }
+    ],
+    "expect": {
+     "run_id": "same",
+     "env_id": "same",
+     "candidate_id": "same"
+    },
+    "compare_to": "policy_lambda_inf_literal"
+   }
+  ],
+  "errors": [
+   {
+    "id": "both_hardware_keys",
+    "base": "trace",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "engine",
+       "prefill",
+       "hardware"
+      ],
+      "value": "h100"
+     }
+    ],
+    "expect_error": "config_error"
+   },
+   {
+    "id": "nan_value",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set_toml_literal",
+      "path": [
+       "windows",
+       "t_warm_s"
+      ],
+      "literal": "nan"
+     }
+    ],
+    "expect_error": "config_error"
+   },
+   {
+    "id": "market_mix_with_spot_fraction",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "candidate",
+       "decode",
+       "market_mix"
+      ],
+      "value": [
+       {
+        "slot": "active",
+        "market": "on_demand",
+        "count": 1
+       }
+      ]
+     }
+    ],
+    "expect_error": "config_error"
+   },
+   {
+    "id": "symlink_in_systems",
+    "base": "aisim",
+    "ops": [
+     {
+      "op": "add_input_symlink",
+      "input": "synthetic/aisim/systems/h100_sxm/link.txt",
+      "target": "system.yaml"
+     }
+    ],
+    "expect_error": "input_not_regular"
+   },
+   {
+    "id": "wrong_digest",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set_input_ref_sha256",
+      "path": [
+       "provider"
+      ],
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+     }
+    ],
+    "expect_error": "input_digest_mismatch"
+   },
+   {
+    "id": "conflicting_policy_names",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "policy",
+       "name"
+      ],
+      "value": "replay"
+     }
+    ],
+    "expect_error": "config_error"
+   }
   ]
+ },
+ "later_wp_vectors": [
+  {
+   "id": "price_rows_edit",
+   "wp": "R1",
+   "schema": "§A1.2 prices.spot.v1",
+   "expect": {
+    "run_id": "changes",
+    "env_id": "changes",
+    "candidate_id": "same"
+   }
+  },
+  {
+   "id": "price_meta_sidecar_edit",
+   "wp": "R1",
+   "schema": "§A1.2 (prices.spot.jsonl.meta.json)",
+   "expect": {
+    "run_id": "changes",
+    "env_id": "changes",
+    "candidate_id": "same"
+   }
+  },
+  {
+   "id": "price_coverage_edit",
+   "wp": "R1",
+   "schema": "§A1.2 (.coverage.json)",
+   "expect": {
+    "run_id": "changes",
+    "env_id": "changes",
+    "candidate_id": "same"
+   }
+  },
+  {
+   "id": "pool_constant_rate_table",
+   "wp": "P3b",
+   "schema": "§A1.3 [pricing] spot_usd_per_hour",
+   "expect": {
+    "run_id": "changes",
+    "env_id": "changes",
+    "candidate_id": "same"
+   },
+   "why": "cell-level resolved rates enter env_id (§4.0.3)"
+  },
+  {
+   "id": "t0_utc",
+   "wp": "P3b",
+   "schema": "§A1.6",
+   "expect": {
+    "run_id": "changes",
+    "env_id": "same",
+    "candidate_id": "same"
+   },
+   "why": "grouping: reps with different t0_utc share env_id and candidate_id"
+  },
+  {
+   "id": "price_cap",
+   "wp": "R5a",
+   "schema": "§A1.5 [environment] price_cap",
+   "expect": {
+    "run_id": "changes",
+    "env_id": "changes",
+    "candidate_id": "same"
+   }
+  },
+  {
+   "id": "reservation_date",
+   "wp": "R-RES",
+   "schema": "§A2.2",
+   "expect": {
+    "run_id": "changes",
+    "env_id": "changes",
+    "candidate_id": "same"
+   }
+  },
+  {
+   "id": "reservation_fallback",
+   "wp": "R-RES",
+   "schema": "§A2.2",
+   "expect": {
+    "run_id": "changes",
+    "env_id": "changes",
+    "candidate_id": "same"
+   }
+  },
+  {
+   "id": "reservation_binding_id",
+   "wp": "R-RES",
+   "schema": "§A2.2 market_mix reservation",
+   "expect": {
+    "run_id": "changes",
+    "env_id": "same",
+    "candidate_id": "changes"
+   }
+  },
+  {
+   "id": "reserved_count",
+   "wp": "R-RES",
+   "schema": "§A2.2 market_mix count",
+   "expect": {
+    "run_id": "changes",
+    "env_id": "same",
+    "candidate_id": "changes"
+   }
+  },
+  {
+   "id": "commitment_purchase",
+   "wp": "R3",
+   "schema": "§A3.2 resolved purchase",
+   "expect": {
+    "run_id": "changes",
+    "env_id": "same",
+    "candidate_id": "changes"
+   },
+   "why": "grouping: candidates with different resolved purchases share env_id"
+  },
+  {
+   "id": "commitment_product_policy",
+   "wp": "R3",
+   "schema": "§A3.2 product/term",
+   "expect": {
+    "run_id": "changes",
+    "env_id": "changes",
+    "candidate_id": "same"
+   }
+  },
+  {
+   "id": "extras_on",
+   "wp": "R4",
+   "schema": "§A4 [extras]",
+   "expect": {
+    "run_id": "changes",
+    "env_id": "changes",
+    "candidate_id": "same"
+   }
+  },
+  {
+   "id": "nic_burst_model",
+   "wp": "R6",
+   "schema": "§C3 nic_burst_model",
+   "expect": {
+    "run_id": "changes",
+    "env_id": "changes",
+    "candidate_id": "same"
+   }
+  }
+ ],
+ "planner_vectors": [
+  {
+   "id": "stale_success_reuse",
+   "steps": [
+    "plan pd",
+    "run it (status ok)",
+    "edit w.jsonl at the same path",
+    "resume"
+   ],
+   "expect": "plan_stale: workload.file; nothing skipped or launched"
+  },
+  {
+   "id": "replan_then_merge_v3",
+   "steps": [
+    "plan pd (plan 1); run shard A",
+    "edit providers/aws.toml",
+    "re-plan (plan 2: new planner_key)",
+    "merge shard A against plan 2"
+   ],
+   "expect": "RunMergeError: key set (extra/missing); no per-entry check reached"
+  },
+  {
+   "id": "stale_entry_tampered_v3",
+   "steps": [
+    "plan pd; run",
+    "rewrite the index entry's inputs.provider.sha256",
+    "merge"
+   ],
+   "expect": "RunMergeError: stale_entry <key> provider"
+  },
+  {
+   "id": "stale_entry_v2_replan",
+   "steps": [
+    "v2 plan of pd.toml with inputs recorded; run shard A",
+    "edit providers/aws.toml",
+    "re-plan v2 (same keys, new inputs)",
+    "merge shard A against the new plan"
+   ],
+   "expect": "RunMergeError: stale_entry <key> provider"
+  },
+  {
+   "id": "v2_pre_id0_shards_inconsistent",
+   "steps": [
+    "v2 plan without inputs (pre-ID0); run shard A",
+    "edit providers/aws.toml",
+    "run shard B (disjoint keys)",
+    "merge A and B"
+   ],
+   "expect": "RunMergeError: stale_entry: inconsistent provider across shards"
+  },
+  {
+   "id": "non_ok_entry_reused",
+   "steps": [
+    "plan a cell whose candidate is infeasible",
+    "run (status infeasible(...), run_id None)",
+    "resume"
+   ],
+   "expect": "is_done true (inputs equal; run_id not compared for non-ok); not re-run"
+  },
+  {
+   "id": "relocated_merge",
+   "steps": [
+    "plan pd",
+    "shard A runs with relocate_paths {repo -> /content/x}",
+    "shard B runs unrelocated",
+    "merge"
+   ],
+   "expect": "run.toml restored to the planned text, manifest paths unrelocated, manifest run_id == planner_key; compare_core passes"
+  },
+  {
+   "id": "rehash_honours_relocation",
+   "steps": [
+    "plan pd with relocate_paths",
+    "edit w.jsonl at its relocated path only",
+    "resume"
+   ],
+   "expect": "plan_stale: workload.file <relocated path>"
+  },
+  {
+   "id": "dedup_identical_cells",
+   "steps": [
+    "two cells resolving to the same R"
+   ],
+   "expect": "one run, also_cells lists the other"
+  },
+  {
+   "id": "identity_batch_equals_single",
+   "steps": [
+    "every id0 vector through `identity --batch` in one call"
+   ],
+   "expect": "results equal the single-file calls, in input order"
+  }
+ ],
+ "grouping_vectors": [
+  {
+   "id": "reps_share_env_and_candidate",
+   "vectors": [
+    "rep"
+   ],
+   "expect": "env_id and candidate_id equal to base"
+  },
+  {
+   "id": "markets_share_env",
+   "vectors": [
+    "spot_on_demand_change"
+   ],
+   "expect": "env_id equal, candidate_id differs"
+  },
+  {
+   "id": "seed_base_keeps_candidate",
+   "vectors": [
+    "seed_base",
+    "survival_seed_base"
+   ],
+   "expect": "candidate_id equal to base"
+  }
+ ],
+ "legacy_vectors": [
+  {
+   "id": "goldens_v2_ids",
+   "expect": "the run_id, env_id and candidate_id of all 13 goldens (spotlab/tests/golden/*/manifest.json) reproduce under run.v2"
+  },
+  {
+   "id": "legacy_g6e_schedule",
+   "wp": "R6",
+   "expect": "run.v2 burstable g6e.xlarge fixture keeps the schedule model and today's ids"
+  }
+ ],
+ "framing_vectors": [
+  {
+   "id": "file_abc",
+   "kind": "file",
+   "file": "abc",
+   "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  },
+  {
+   "id": "file_empty",
+   "kind": "file",
+   "file": "",
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+   "id": "sidecar_basic",
+   "kind": "file+sidecar",
+   "file": "{\"id\":\"0\"}\n",
+   "sidecar": "{\"schema\":\"x\"}\n",
+   "sha256": "16f4761023c7812b5c156d5319db3be4fb30a937fc4112bdbeffce0c3fcf2825"
+  },
+  {
+   "id": "sidecar_boundary_1",
+   "kind": "file+sidecar",
+   "file": "ab",
+   "sidecar": "c",
+   "sha256": "5158fc865dd589e3d2de29e39879a4986ce0e8525dd2a35c035eb5cbe0fdeec6"
+  },
+  {
+   "id": "sidecar_boundary_2",
+   "kind": "file+sidecar",
+   "file": "a",
+   "sidecar": "bc",
+   "sha256": "3a1cc5b452034a74b634340c5b88320337c789d7bddf26d0198c192ff5cf2876",
+   "why": "differs from sidecar_boundary_1"
+  },
+  {
+   "id": "dir_basic",
+   "kind": "dir",
+   "files": {
+    "a.txt": "1\n",
+    "Z.txt": "3\n",
+    "sub/b.txt": "2\n",
+    "é.txt": "4\n",
+    ".hidden": "5\n"
+   },
+   "empty_dirs": [],
+   "sorted_relpaths": [
+    ".hidden",
+    "Z.txt",
+    "a.txt",
+    "sub/b.txt",
+    "é.txt"
+   ],
+   "sha256": "972b2d367ba79b22e089ee679a84be31dc16aceb3879d2a110b242ac0f560ec7"
+  },
+  {
+   "id": "dir_empty_subdir_ignored",
+   "kind": "dir",
+   "files": {
+    "a.txt": "1\n",
+    "Z.txt": "3\n",
+    "sub/b.txt": "2\n",
+    "é.txt": "4\n",
+    ".hidden": "5\n"
+   },
+   "empty_dirs": [
+    "empty",
+    "sub/empty2"
+   ],
+   "sha256": "972b2d367ba79b22e089ee679a84be31dc16aceb3879d2a110b242ac0f560ec7"
+  },
+  {
+   "id": "dir_synthetic_systems",
+   "kind": "dir",
+   "files": {
+    "h100_sxm/vllm/0.32.0/gemm_perf.txt": "m,n,k,latency_us\n128,4096,4096,21.5\n",
+    "h100_sxm/vllm/0.32.0/nccl_perf.txt": "op,size,latency_us\nallreduce,1048576,18.0\n",
+    "h100_sxm/system.yaml": "gpu: h100_sxm\nnum_gpus_per_node: 8\n"
+   },
+   "sha256": "f5582e942459e78a8f3856a116523e4538c8739c77c73dbbec4296a3008b0cdb"
+  }
+ ],
+ "canonical_vectors": [
+  {
+   "description": "InputRef in R",
+   "r_fragment": {
+    "provider": {
+     "kind": "file",
+     "sha256": "abababababababababababababababababababababababababababababababab"
+    }
+   },
+   "canonical": "{\"provider\":{\"kind\":\"file\",\"sha256\":\"abababababababababababababababababababababababababababababababab\"}}",
+   "id_of": "e7d41a29305c8eac"
+  },
+  {
+   "description": "+inf and -inf as strings",
+   "r_fragment": {
+    "t_abandon_s": "inf",
+    "x": "-inf"
+   },
+   "canonical": "{\"t_abandon_s\":\"inf\",\"x\":\"-inf\"}",
+   "id_of": "37b6de2192a61c0b"
+  },
+  {
+   "description": "None omitted (kv_link_bw absent)",
+   "r_fragment": {
+    "engine": {
+     "router": "kv_aware"
+    }
+   },
+   "canonical": "{\"engine\":{\"router\":\"kv_aware\"}}",
+   "id_of": "76b81c9b2835833d"
+  },
+  {
+   "description": "float field written as TOML integer 90",
+   "r_fragment": {
+    "t_end_s": 90.0
+   },
+   "canonical": "{\"t_end_s\":90.0}",
+   "id_of": "1a6f89bf120a9e1b"
+  },
+  {
+   "description": "-0.0 normalized",
+   "r_fragment": {
+    "q_min": 0.0
+   },
+   "canonical": "{\"q_min\":0.0}",
+   "id_of": "0071a0020058fbfe"
+  },
+  {
+   "description": "market_mix sorted (slot, market, reservation)",
+   "r_fragment": {
+    "market_mix": [
+     {
+      "count": 1,
+      "market": "on_demand",
+      "slot": "active"
+     },
+     {
+      "count": 1,
+      "market": "spot",
+      "slot": "active"
+     },
+     {
+      "count": 1,
+      "market": "spot",
+      "slot": "standby"
+     }
+    ]
+   },
+   "canonical": "{\"market_mix\":[{\"count\":1,\"market\":\"on_demand\",\"slot\":\"active\"},{\"count\":1,\"market\":\"spot\",\"slot\":\"active\"},{\"count\":1,\"market\":\"spot\",\"slot\":\"standby\"}]}",
+   "id_of": "c161ec023c2d8f1d"
+  }
+ ]
 }

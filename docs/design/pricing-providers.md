@@ -1,9 +1,9 @@
-# Pricing, providers and NIC token buckets (design, rev. 4)
+# Pricing, providers and NIC token buckets (design, rev. 5)
 
-Status: **design, not implemented. Appendices A, B and C answer the Codex reviews of rev. 1, rev. 2 and rev. 3. Rev. 4 also folds in the W0/P2 provider audit (`docs/design/providers_audit.md` §7, F1–F8).**
-- **Done or running (cleared in rounds 2–3):** **P1** (price ingestion; merged, its coverage contract is schemas §3.2), **W0/P2** (provider audit; merged), **P3a** (narrow legacy dominance guard), **P3c** as a standalone legacy-preserving planner change with the per-resolved-cell contract of §4.3, and **R1**'s independent pricing-clock vectors and legacy cause plumbing.
+Status: **design, not implemented. Appendices A, B and C answer the Codex reviews of rev. 1, rev. 2 and rev. 3; Appendix D answers the Gemini review of rev. 4. Rev. 4 also folds in the W0/P2 provider audit (`docs/design/providers_audit.md` §7, F1–F8).**
+- **Done or running (cleared in rounds 2–3):** **P1** (price ingestion; merged, its coverage contract is schemas §3.2), **W0/P2** (provider audit; merged), **P3a** (narrow legacy dominance guard), **P3c** as a standalone legacy-preserving planner change with the per-resolved-cell contract of §4.3, **R1**'s independent pricing-clock vectors and legacy cause plumbing, and (round 4) **R2a**, the IL bucket event rules against their own tests.
 - **Open decisions from the audit (defaults taken, owner may override):** D-W0-1 (GCP history: not pulled; the gcloud credentials belong to agent-hub), D-W0-2 (Azure Resource Graph rows: none, no subscription), D-W0-3 (Nebius collector: not started). See Part 7, Q11–Q13.
-- **Held until gate G-ID** (rev. 4: the identity, planner-reuse, coverage and reconciliation contract of §4.0, §A1.2, §A1.6 and §4.2, reviewed; it failed in round 3 on the input list and planner reuse): trace-pricing integration, commitments, reservations, provider runtime behaviour and IL patch 18 integration (§5).
+- **Held until gate G-ID** (the identity, planner-reuse, coverage and reconciliation contract of §4.0, §A1.2, §A1.6 and §4.2; round 4 passed everything except §4.0 and its fixture, which rev. 5 rewrites): trace-pricing integration, commitments, reservations, provider runtime behaviour and IL patch 18 integration (§5).
 - **F1/F2 v3 stays on its legacy configuration** (run.v2, global `discount`, schedule burst model, raw-TOML ids). Nothing here changes those runs or their ids.
 Covers HANDOFF §3 item 5 ("AWS pricing accuracy") and the owner's request for a provider survey.
 
@@ -18,7 +18,7 @@ Sources: `docs/design/pricing-providers_sources.md` (S-numbers below).
 - neoclouds and the NIC bucket;
 - other providers and interruption evidence.
 
-Rev. 0's `[verify]` markers are resolved. Items still unconfirmed are marked **UNVERIFIED** with what is missing. §R1 at the end lists the rev. 0 conclusions that rev. 1 changed; §R2–§R4 list what rev. 2–4 changed; Appendices A–C answer each review finding.
+Rev. 0's `[verify]` markers are resolved. Items still unconfirmed are marked **UNVERIFIED** with what is missing. §R1 at the end lists the rev. 0 conclusions that rev. 1 changed; §R2–§R5 list what rev. 2–5 changed; Appendices A–D answer each review finding.
 
 ## 0. Decisions at a glance
 
@@ -163,8 +163,8 @@ Default: none, since AWS does not evict on price below the on-demand cap (D3). S
 - **Two launch gates, composed.** `launchable(pool, t) = capacity_ok(pool, t) ∧ price_ok(pool, t)`. The availability model keeps the capacity gate; the price gate is `price_at(pool, t) ≤ x`. Each gate clears only itself: a price clear never clears a capacity outage, and vice versa.
 - **Fulfilment recheck.** A spot launch request is fulfilled at t only if **both** gates hold at t. Otherwise it stays pending, and its next attempt is at the earliest of the next downward price crossing and the next capacity-state change; both gates are rechecked then. If the policy launches a fallback (e.g. on-demand) for the same slot, the pending spot request is **cancelled at that instant** (deterministic: fallback issue cancels the request).
 - **Cap-wide targeting.** An upward crossing creates a **price event** (handled by a separate `price_event` handler, not `pool_event`): its targets are every running spot instance of the run in that pool (one cap per spec, so all of them), independent of the capacity victim mapper and without touching the availability model. Pending spot requests in the pool simply stay blocked by the price gate.
-- **One active notice per instance; precedence.** An instance has at most one effective kill deadline: `deadline = min(existing, new)`. The **kill cause is the cause of the notice that sets the effective deadline**; on equal deadlines, `capacity` wins. **Eligibility (rev. 4):** an instance under a **price** notice stays eligible for capacity victim selection (it still holds capacity); an instance under a **capacity** notice does not (today's `exposed()` rule, `driver/mod.rs:1459`, narrowed to capacity notices). So a capacity event can select a price-noticed instance, and if its deadline is earlier it moves the kill earlier and the cause becomes `capacity` (the `price_cap_precedence` golden exercises exactly this). A price event during a capacity notice targets the instance too (cap-wide) but can only move the deadline earlier; otherwise it is recorded (`also_event_ids`). A price drop never cancels a notice.
-- **Event identities and what pairing covers (frozen).** Price events take ids from their own namespace (`price:<pool>:<k>`) and never consume capacity event ids. Capacity event ids and victim draw keys `(victim, pool, key_ns, slot, event_id)` (`victim.rs:39`) are identical with and without a cap. **The pairing claim covers the capacity input process** (event times, pools, severities, ids) and the draw keys, **not realized victim sets**: those are equal only while the eligible instance sets agree, and diverge after the first price kill, refused launch or fallback. Each run reports `pairing_divergence_t` (the first time the cap arm's eligible set differs from the uncapped arm's, from the paired run's events), and analyses state it.
+- **One active notice per instance; precedence.** An instance has at most one effective kill deadline: `deadline = min(existing, new)`. The **kill cause is the cause of the notice that sets the effective deadline**; on equal deadlines, `capacity` wins. **Eligibility (rev. 4):** an instance under a **price** notice stays eligible for capacity victim selection (it still holds capacity); an instance under a **capacity** notice does not (today's `exposed()` rule, `driver/mod.rs:1459`, narrowed to capacity notices). So a capacity event can select a price-noticed instance, and if its deadline is earlier it moves the kill earlier and the cause becomes `capacity` (the `price_cap_precedence` golden exercises exactly this). A price event during a capacity notice targets the instance too (cap-wide) but can only move the deadline earlier; otherwise it is recorded (`also_event_ids`). A price drop never cancels a notice. **R5a tracks `has_capacity_notice` separately from the effective `kill_cause` (rev. 5):** a capacity notice whose deadline is later than an existing price deadline changes neither deadline nor cause, but sets the flag, which removes the instance from future capacity victim selection.
+- **Event identities and what pairing covers (frozen).** Price events take ids from their own namespace (`price:<pool>:<k>`) and never consume capacity event ids. Capacity event ids and victim draw keys `(victim, pool, key_ns, slot, event_id)` (`victim.rs:39`) are identical with and without a cap. **The pairing claim covers the capacity input process** (event times, pools, severities, ids) and the draw keys, **not realized victim sets**: those are equal only while the eligible instance sets agree, and diverge after the first price kill, refused launch or fallback. `pairing_divergence_t` (the first time the cap arm's eligible set differs from the uncapped arm's) is computed by the **paired analysis (P4)** from both arms' instance and event logs, since a single run cannot see its paired arm; each run logs its eligible-set changes with their times, and analyses state the result (rev. 5).
 - **Same instant (frozen order).** At one t: (1) capacity events (capacity gate update, notices), (2) price events (price gate update, notices), (3) precedence resolution, (4) **pending-request fulfilment, which sees both updated gates**, (5) new launch requests from policies (checked against the same gates).
 - **Cause reaches billing.** `kill_cause ∈ {capacity, price, max_runtime, reservation_end, user}` is stored on the instance timeline. Refund rules list eligible causes (`refund.causes`):
   - AWS: an interruption "by Amazon EC2" for capacity **or** price is refundable in the first hour (S44); `user` is not.
@@ -256,6 +256,7 @@ pub struct CommitmentBill { pub fee: f64, pub covered_credit: f64, pub by_hour: 
   - **Size-flexible regional Linux RI:** budget c × 3,600 × NF(r) normalized units, where NF is the AWS normalization factor of the reserved size (provider file `[[normalization_factor]]`, pinned with the RI rates); an item of size s consumes seconds × NF(s). **Items are allocated smallest eligible size first** (NF ascending), then (interval start, instance id); an item may be covered partially (the covered fraction of its seconds).
   - Example vector (R3 test): one RI with NF 16 covers two full-hour instances with NF 8 each (16 × 3,600 = 2 × 8 × 3,600). Second vector: NF 16 against one NF 8 hour and one NF 16 hour → the NF 8 hour is covered fully and half of the NF 16 hour.
   - Covered seconds are credited at full list value; the fee is c × RI rate per hour, used or not.
+  - **Several matching RIs in one hour (rev. 5):** exact-size zonal RIs first, then regional size-flexible ones, then by reservation id; each consumes the usage the previous ones left.
 - **Sequential allocation against residual usage** (S45): per UTC hour, RIs first, then EC2 Instance SPs, then Compute SPs, each against the list value left by the previous ones. Within a product, items are ordered by savings percentage (1 − rf) descending, then **lowest SP rate**, then SKU name, then instance id. An RI and two SPs can therefore never claim the same usage.
 - **Worked vector (R3 test, `commitment_sp` golden).** Two on-demand instance-hours of $100 on-demand list each ($200). An RI covers one ($100) for a $40 fee. An EC2 Instance SP of $30/h at rf = 0.6 covers min($100, $30 / 0.6) = $50 of the other. A Compute SP of $20/h at rf = 0.8 covers min($50, $20 / 0.8) = $25. Remaining list charge $25. **Total = $40 + $30 + $20 + $25 = $115** (credits $175 against $200 of list usage, fees $90). The rev. 2 single-product vector ($100 usage, rf 0.6, $60 commitment → $60) stays as a second test.
 - **UTC-hour budget and partial hours.** Hours are on the price clock (UTC). For the first and last hours that W cuts, fee, budget and RI entitlement are prorated by |h ∩ W| / 3600, and only in-window usage is eligible. Labelled approximation. Each hour's fee and credit settle into the `ts_fleet` interval containing max(h, W.start).
@@ -325,7 +326,7 @@ Research date 2026-12-03; source keys (S-numbers) are in `pricing-providers_sour
 | Provider | Interruption mechanism | Notice (delivery) | Price process | Billing / refund on interruption | GPUs in the interruptible tier | Rate evidence (quality) | Grade |
 |---|---|---|---|---|---|---|---|
 | **AWS** EC2 Spot | Capacity reclaim; price only below a user max | 120 s best effort (IMDS, EventBridge) + rebalance signal | Slowly varying, per AZ | Per-second, 60 s minimum; **free if AWS interrupts in the first hour** | H100, H200, B200, L40S, RTX PRO 6000 | Our fits from SkyPilot traces (V100-era); `skypilot-org/spot-traces` downloadable (S30); Spot Advisor buckets (S33); SkyServe correlation (S31) (medium–high) | **A** |
-| **GCP** Spot VMs | Capacity reclaim; no max runtime unless set (`maxRunDuration`, 30 s–120 d); legacy preemptible: 24 h cap. DWS flex-start: queued, ≤ 7 d lease (S27) | Best-effort shutdown "up to 30 seconds", optionally preceded by a **preemption notice duration of 120 s** (create-time option; default 0) (S10) | "Spot prices can change up to once every day"; up to 91% off. A3 High in us-central1 is only ~40% off ($52.70/h spot vs $88.49/h on-demand), with a ~5× spread across regions (S10, S47) | Per-second, 1-min minimum; **"preempts … less than one minute after they are created, you are not billed"** (VM, GPU, local SSD) (S10) | A3 H100, A3 Ultra H200, A4 B200 (spot/flex/reservation only, no on-demand), G2 L4, G4 RTX PRO 6000; no L40S (S47) | **Daily preemption rate per type and zone, 30 days, plus 1-year price history** (`capacity-history`, Pre-GA). The rate is preempted ÷ *all stopped* Spot VMs, **not a hazard and not usable for ranking** (S34). SkyServe A100 correlation (S31) (medium) | **A for price, B for hazard** |
+| **GCP** Spot VMs | Capacity reclaim; no max runtime unless set (`maxRunDuration`, 30 s–120 d); legacy preemptible: 24 h cap. DWS flex-start: queued, ≤ 7 d lease (S27) | Best-effort shutdown "up to 30 seconds", optionally preceded by a **preemption notice duration of 120 s** (create-time option; default 0) (S10) | "Spot prices can change up to once every day"; up to 91% off. A3 High in us-central1 is only ~40% off ($52.70/h spot vs $88.49/h on-demand), with a ~5× spread across regions (S10, S47) | Per-second, 1-min minimum; **"preempts … less than one minute after they are created, you are not billed"** (VM, GPU, local SSD) (S10) | A3 H100, A3 Ultra H200, A4 B200 (spot/flex/reservation only, no on-demand), G2 L4 (no AISim data; excluded, audit §3), G4 RTX PRO 6000; no L40S (S47) | **Daily preemption rate per type and zone, 30 days, plus 1-year price history** (`capacity-history`, Pre-GA). The rate is preempted ÷ *all stopped* Spot VMs, **not a hazard and not usable for ranking** (S34). SkyServe A100 correlation (S31) (medium) | **A for price, B for hazard** |
 | **Azure** Spot VMs | Capacity, or price above the user max (max −1 = capacity-only); eviction = deallocate (default) or delete | Docs conflict: "up to 30 seconds" (Scheduled Events) vs "a minimum of 30 seconds" (architecture guide); `SpotRebalanceRecommendation` up to 15 min (preview) (S11; audit F5) | Retail **spot** meters: ND H100 v5 a flat 0.185 × pay-as-you-go in all 24 regions; NCv6 0.18–0.22 (S51). ND H100 v5 **spot** $18.17/h vs $98.32/h **pay-as-you-go**; H200 and GB200 spot = pay-as-you-go (S48). Resource Graph 90-day history needs a subscription (none; D-W0-2) | **Per full minute, seconds dropped** (S48); no refund (Spot). **Spot Plus (preview): no charge if evicted within 60 min for capacity; notice 30 s–2 min** (S49) | **Modellable catalog (audit F4): ND96isr_H100_v5 (8×H100) and NC RTX PRO 6000 BSE v6 (NC144lds/NC288lds_xl and `ds` variants; 1/2 GPU)**. NC H100 v5 is H100 NVL with no AISim system: not modellable | Per-hour eviction buckets (portal 7 d; Resource Graph 28 d) are a constant-hazard equivalent; GPU rows not retrievable without a subscription; population undocumented (S11, S53) | **B** until rows are pulled (audit F7), then B+ |
 | **Nebius** preemptible VMs | Capacity for regular VMs **or** price above the user's optional max | **60 s SIGTERM**, then SIGKILL (S22) | **Market spot price, repriced up to every 15 min and uncapped**: above on-demand in 40 of 718 hours for B200 me-west1; the ceiling was one cent below pay-as-you-go until 2026-11-02..08 (audit F2). Public API: 30 days of history, 15-min (≤ 7 d) or hourly (S56); a 30-day hourly and a 7-day 15-min snapshot are pinned | Per-second; stopped VMs not charged for compute; volumes billed (S24) | H100, H200, B200, B300, RTX PRO 6000, L40S (S57) | None published (low) | **B** (best-documented neocloud; A for price) |
 | **CoreWeave** Spot Node Pools (CKS, GA 2026-03) | Capacity reclaim; the pool auto-scales back | **Up to 7 min**: cordon + `pending-preemption` label at T0, drain at T0+2 min, SIGTERM (30 s grace), node gone by T0+7 min (S25) | Posted list price, changeable "in CoreWeave's sole discretion" (S26) | Granularity unverified; no refund terms | HGX H100/H200/B200, L40S, RTX PRO 6000 (not GB200/GB300) | None (low). The 7 min is a node-removal maximum; with the normal drain and 30 s grace the workload can be gone after ≈ 150 s | **B−, deferred** |
@@ -355,7 +356,7 @@ Research date 2026-12-03; source keys (S-numbers) are in `pricing-providers_sour
 
 1. **Azure (implement; delete policy only).** Its portal publishes a per-hour eviction probability p; h = −24·ln(1 − p) per instance-day is the **constant-hazard equivalent** (no age dependence, per-AZ hazards or shock severity). Buckets 0–5%, 5–10%, 10–15%, 15–20% give h ∈ [0, 1.23), [1.23, 2.53), [2.53, 3.90), [3.90, 5.36)/day; **20+% has no upper end and no midpoint** (labelled assumption bracket p ∈ {0.2, 0.4, 0.6} → h ≈ {5.4, 12.3, 22.0}/day). **The GPU bucket rows are not retrievable without a subscription (D-W0-2), so the buckets are generic bracket targets, not Azure calibration.** Price default (audit F3): `pool_constant` at the current retail **spot** meter (ND H100 v5 = 0.185 × pay-as-you-go everywhere); `trace` only once Resource Graph history is pulled. Catalog (audit F4): ND96isr_H100_v5 and NC RTX PRO 6000 BSE v6 sizes; NC H100 v5 (H100 NVL) is not modellable. Notice: `lead_s = 30` default, 0 s sensitivity, citing the doc conflict (F5). Spot Plus: first-60-min refund for capacity reclaims only. Billing per full minute, rounded down (negative settlement, §B2). Deallocate is T2 stop: out of scope. **Grade B** until rows are pulled (F7).
 2. **GCP (implement).** Default config: best-effort shutdown ≤ 30 s (0 s sensitivity); with the 120 s preemption notice, **120 s usable lead** (conservative), 150 s upper-bound sensitivity. First minute free (capacity preemption only). GPU Spot VMs are also preempted by default during host maintenance (audit F6). Prices are **regional**, change at most daily at **midnight US/Pacific**, from published effective intervals; A3 rates already bundle the GPUs. A3 High 1/2/4-GPU sizes are Spot/Flex-start only, and **A3 Ultra and A4 have no on-demand market**: search v3's on-demand base does not exist for them, so they run spot-only or with reservations (§A2.2). Price history is **not pulled** (D-W0-1: the available gcloud credentials belong to agent-hub, not to us); until the owner allows one read-only call per (type, region), GCP runs use the primary accelerator-optimized table as a `pool_constant` **spot** price. The preemption rate is never used to rank pools. Grade A (price, once pulled), B (hazard).
-3. **Nebius (implement as the neocloud).** Best-documented neocloud interruptible tier, 60 s notice, and the one **fast, uncapped** price process. **Price default (audit F1): `trace` from the pinned public-API snapshot** (S56: clock `quarter_hour` for the 7-day 15-min file, `hour` for the 30-day hourly file); the sidecar records the cap-removal date (2026-11-02..08) and points before it are excluded (F2). The posted minimum × {1, 1.5, 2, 3} is a sensitivity only, not a fallback. No collector runs (D-W0-3); 30 days suffice for paired F7 reps. Disks survive preemption, so the volume cleanup policy (§A4 `lifecycle = "retain"`, `cleanup_after_s`) is modelled. L40S 2-GPU shapes (`gpu-l40s-d`) use AISim comm data backfilled from vLLM 0.22.0 (the 0.32.0 allreduce has TP 4/8 only) and are labelled "comm backfilled" (F8). Grade B (A for price).
+3. **Nebius (implement as the neocloud).** Best-documented neocloud interruptible tier, 60 s notice, and the one **fast, uncapped** price process. **Price default (audit F1): `trace` from the pinned public-API snapshot** (S56: clock `quarter_hour` for the 7-day 15-min file, `utc_hour` for the 30-day hourly file); the sidecar records the cap-removal date (2026-11-02..08) and points before it are excluded (F2). The posted minimum × {1, 1.5, 2, 3} is a sensitivity only, not a fallback. No collector runs (D-W0-3); 30 days suffice for paired F7 reps. Disks survive preemption, so the volume cleanup policy (§A4 `lifecycle = "retain"`, `cleanup_after_s`) is modelled. L40S 2-GPU shapes (`gpu-l40s-d`) use AISim comm data backfilled from vLLM 0.22.0 (the 0.32.0 allreduce has TP 4/8 only) and are labelled "comm backfilled" (F8). Grade B (A for price).
 
 4. **CoreWeave (deferred).** The 7 min is a node-removal maximum: cordon at T0, drain at T0 + 2 min, 30 s grace, so the workload can be gone after ≈ 150 s. Modelling it needs the warning, the cordon and the workload deadline as separate times; deferred until a policy uses the early warning. Grade B−.
 5. **Together AI (optional, after CoreWeave).** ≤ 5 min hard maximum; the same warning/deadline split applies. Grade B−.
@@ -368,7 +369,7 @@ Research date 2026-12-03; source keys (S-numbers) are in `pricing-providers_sour
 
    Add **Lambda, RunPod and SF Compute as price points** (on-demand and order-book prices) for the F1 envelope. Azure Retail meters are **price evidence only** until W0 verifies deployment eligibility (region, quota, SKU availability).
 
-**Recommendation (rev. 4):** implement **Azure (delete), GCP and Nebius** as terms-only provider files (shared AWS hardware, timing and network); deployment-comparison files only for the audited catalogs (Azure ND H100 v5 + NC RTX PRO 6000 v6; GCP A3 High; Nebius H100/H200/B200/L40S); **CoreWeave deferred**; price points for Lambda, RunPod and SF Compute.
+**Recommendation (rev. 4):** implement **Azure (delete), GCP and Nebius** as terms-only provider files (shared AWS hardware, timing and network); deployment-comparison files only for the audited catalogs (Azure ND H100 v5 + NC RTX PRO 6000 v6; GCP A3 High, A3 Ultra, A4 and G4; Nebius H100/H200/B200/RTX PRO 6000/L40S); **CoreWeave deferred**; price points for Lambda, RunPod and SF Compute.
 - Notice ladder: 0–30 s (GCP default, Azure) → 60 s (Nebius) → 120 s (AWS; GCP with the notice option; Azure Spot Plus up to 2 min). Refund ladder: none (Azure, Nebius) → 1 min (GCP) → 60 min (AWS, Azure Spot Plus).
 - Every non-AWS hazard carries its `hazard_source` label, and claims read "same synthetic capacity, different terms", never "cloud X evicts less".
 
@@ -408,7 +409,7 @@ Research date 2026-12-03; source keys (S-numbers) are in `pricing-providers_sour
 |---|---|---|
 | Notice | 60 s SIGTERM, then SIGKILL | `lead_mixture { lead_s = 60 }` |
 | Triggers | Capacity for regular VMs; spot price above the user's optional max | Hazard process, plus `PriceCap` (A1.5) when a max is set |
-| Price | Market spot price; repriced up to every 15 min; uncapped since 2026-11-02..08 (above on-demand in 40/718 h for B200 me-west1); L40S flat; public API with 30 days of history (S56) | **Default `trace` from the pinned snapshot** (audit F1; clock `quarter_hour` or `hour` per file); pre-removal points excluded and the date recorded in the sidecar (F2); posted minimum × {1, 1.5, 2, 3} as a sensitivity only |
+| Price | Market spot price; repriced up to every 15 min; uncapped since 2026-11-02..08 (above on-demand in 40/718 h for B200 me-west1); L40S flat; public API with 30 days of history (S56) | **Default `trace` from the pinned snapshot** (audit F1; clock `quarter_hour` or `utc_hour` per file); pre-removal points excluded and the date recorded in the sidecar (F2); posted minimum × {1, 1.5, 2, 3} as a sensitivity only |
 | Billing | Per-second; stopped-VM compute not charged; volumes billed on provisioned size | `granularity_s = 1, minimum_s = 0, refund = none`; volumes through `extras.ebs`-style block storage with `lifecycle = "retain"` and a `cleanup_after_s` policy |
 | State on preemption | VM stopped, volumes kept, no auto-restart for standalone VMs | `terminate` semantics for our fleet (a replacement is a new launch); the stopped VM is unbilled |
 | GPUs | H100, H200, B200, B300, RTX PRO 6000, L40S (per-GPU prices; 8-GPU nodes for HGX) (S57) | `[[instance_type]]` per node shape; L40S 2-GPU shapes labelled "comm backfilled" (AISim l40s vLLM 0.32.0 allreduce is TP 4/8 only; audit F8) |
@@ -477,7 +478,7 @@ Because transitions depend only on levels, and levels do not change within an in
 
 - **Time-moving entry points (rev. 4).** Every `Flows` method that moves its clock, `advance`, `drain_to`, and the `submit`, `cancel`, `set_capacity`, `set_bucket` paths that call `drain_to` today (`flows.rs:521`), goes through one internal `step_until(target)`: while the earliest boundary b (completion, latency expiry, depletion, resume) is ≤ target, integrate to b and run steps 2–5 at b; then integrate to target. A completion found at an intermediate boundary keeps its exact time and is queued for its owner (the existing per-owner queue), delivered by the next `advance`. No path integrates across a boundary with a stale allocation.
 - **Live scheduling.** `next_completion_delay` returns the earliest of completion, latency expiry and **bucket boundary**, so the engine's flow wake-up (`engine.rs:3008`) lands on every rate-changing boundary.
-- **Sub-tick boundaries.** A bucket boundary closer than one engine tick τ is scheduled at t + τ. The overdraw in that tick is clamped (level ≥ 0) and bounded by (burst − base)·τ bytes per edge per episode, a labelled discretization error. No boundary is ever scheduled at delay 0.
+- **Sub-tick boundaries (rev. 5).** τ = `Flows::done_eps()` (the clock resolution at the current time, ≥ 1e-12 s; `flows.rs:491`). `step_until` always steps at the exact boundary b, however close, so single-call `advance`, incremental `advance` and `project_admission_at` agree exactly. Only `next_completion_delay` floors its return at τ, so the engine never schedules a wake-up at delay 0.
 - **Thresholds (rev. 4).** Depletion fires at `level ≤ ε_B` with ε_B = 1 byte; `resume_at = min(max, (burst − base) × 1 s)`. A bucket is installed only if `resume_at > ε_B` (so never when max ≤ 1 byte; the edge then has capacity `base`). Each Burst episode moves at least `resume_at − ε_B` extra bytes, which bounds the number of episodes by total extra bytes / (`resume_at` − ε_B) + 1. When max ≥ (burst − base) × 1 s an episode at full use lasts at least 1 s − ε_B / (burst − base); otherwise (`resume_at = max`) it lasts (max − ε_B) / (burst − base) < 1 s, and the bucket must refill completely before resuming.
 - **`advance` fast path.** The fast path (`flows.rs:294`) skips byte integration and today guards only `next_done_at`. It gains the guard `next_bucket_at > now` (earliest depletion or resume of any bucket edge). While both hold, bucket levels need no work: each bucket stores (level_at, t_at, u) and its level is a lazy linear function of time, materialized by `step_until`.
 - **Invariant:** in Base mode the delivered aggregate on the edge is ≤ base at every instant (tested with several flows and a second bottleneck).
@@ -508,65 +509,164 @@ Because transitions depend only on levels, and levels do not change within an in
 
 # Part 4. Ids, outputs, planner, goldens (all parts)
 
-## 4.0 Identity and reuse contract (rev. 4; gate G-ID)
+## 4.0 Identity and reuse contract (rev. 5; gate G-ID)
 
-Three projections, **frozen jointly** with the planner's reuse checks. Rust is authoritative: `spotlab-run identity <run.toml>` prints `{run_id, env_id, candidate_id, inputs}` without simulating. Python (`tools/planner/ids.py`, `runner.py`) mirrors it, and the planner checks the mirror against the binary for every planned v3 run. The shared fixture **`spotlab/tests/fixtures/ids_v3.json`** (committed with this revision; vector definitions and expected relations; ID0 adds the expected hash values and wires it into `cargo test` and `pytest`, as `keyhash_vectors.json` is today).
+Three projections, **frozen jointly** with the planner's reuse checks.
 
-**Input references.** In run.v3 every input is an `InputRef { path, sha256 }` written by the planner. Every path-valued field of the v3 config struct has type `InputRef`, and the content-id walker is derived from the type, so no file-valued field can be missed. The loader hashes what it reads and fails on any mismatch (`input_digest_mismatch`). A file content id is the sha256 of its bytes; a file with an **implicit sidecar** has a content id over both (file, then sidecar); a directory's is the sha256 of its sorted manifest (`relpath \0 sha256 \n` per file).
+- **Rust is the only producer of ids and of R.** `spotlab-run identity <run.toml>` prints `{run_id, env_id, candidate_id, inputs, r}` without simulating (`r` is R itself, §4.0.2). `spotlab-run identity --batch` reads JSON lines `{"path": …}` or `{"text": …, "base": …}` on stdin and writes one result line per input line, in order, with input hashes cached per process. The planner calls it once per plan invocation, not once per run.
+- **Python never re-derives defaults.** `tools/planner` does two things only: it computes input content ids (§4.0.1; needed for the resume check), and it recomputes `id_of(canonical_json(r))` from the printed `r` as a parity check, using today's `ids.py` writer. The rules of §4.0.2 keep R free of null and non-finite numbers, so that writer needs no change.
+- **Shared fixture:** `spotlab/tests/fixtures/ids_v3.json`, rebuilt in rev. 5 (§4.0.5). It holds the vector definitions and expected relations, plus the framing and canonical-form vectors with their expected hashes. ID0 adds the expected id values and wires the fixture into `cargo test` and `pytest`, as `keyhash_vectors.json` is today.
 
-**Referenced inputs, from the loader audit (rev. 4; complete for run.v2's loader as of `e44219f`):**
+### 4.0.1 Input references and content ids
+
+In run.v3, every input is an `InputRef { path, sha256 }` written by the planner, e.g. `provider = { path = "providers/aws.toml", sha256 = "<64 hex>" }`. Every path-valued field of the v3 config struct has type `InputRef`, and the field's type fixes its **kind**:
+
+| Kind | Content id (`sha256`: 64 lowercase hex characters) |
+|---|---|
+| `file` | sha256 of the file's bytes |
+| `file+sidecar` | sha256 of the UTF-8 bytes `"spotlab.inputref.v1\nfile\0" + H(file) + "\nsidecar\0" + H(sidecar) + "\n"`, where H(x) is the lowercase hex sha256 of x's bytes and the sidecar is the loader's implicit `<stem>.meta.json` |
+| `dir` | sha256 of the UTF-8 bytes `"spotlab.dirmanifest.v1\n"` followed by one line `relpath + "\0" + H(file) + "\n"` per regular file, the lines sorted by the UTF-8 bytes of `relpath` |
+
+- **Framing** makes the boundary between parts unambiguous: (file "ab", sidecar "c") and (file "a", sidecar "bc") get different ids (a fixture vector).
+- **Directory rules:**
+  - `relpath` is relative to the directory root: `/`-separated, valid UTF-8, with no `.` or `..` component.
+  - Every regular file at any depth is included, hidden files too. Directories count only through their files, so empty directories are ignored.
+  - A symlink, a non-regular file or a non-UTF-8 name anywhere in the tree is an error (`input_not_regular: <relpath>`). The pinned `data/vendor/aisim_data_cache/systems` has 6,634 regular files (508 MB) and no symlinks.
+- Files are hashed as bytes, with no newline or encoding normalization.
+- Rust (`spotlab-core`, `sha2`) and Python (`hashlib`) implement these three functions. The fixture's `framing_vectors` (literal bytes, expected hashes) pin parity.
+
+**Verification at load.** The loader computes the content id of every input it reads and fails on a mismatch (`input_digest_mismatch: <field>`); `spotlab-run identity` performs the same check.
+- **A `dir` input is verified over its full manifest,** before the AISim engine is built (`build/engine.rs:31`). The result is cached per process by resolved path, so roles sharing one `systems` tree hash it once. The cost is about 1–2 s per run for the 508 MB tree. It is accepted, and there is **no persistent cache**: a stale cache would defeat the check.
+- **Rev. 4's verifying reader is dropped.** Pinned `aisim-core` takes a `&Path` (`pricer.rs:40`) and offers no reader hook, and the full-manifest check makes the reader unnecessary.
+- **Consequence:** an edit to **any** file under `systems`, opened by the pricer or not, changes the content id and therefore `run_id`. A plan made before the edit is refused at resume (`plan_stale`), and a run launched anyway fails at load.
+
+**Referenced inputs, from the loader audit (complete for run.v2's loader as of `e44219f`; confirmed by the round-4 review):**
 
 | Config field (v2 / v3) | Read at | Kind in v3 |
 |---|---|---|
 | `provider` | `build/fleet.rs:9` | file |
 | `engine.model` | `build/mod.rs:111` (`load_model`) | file |
-| `engine.hardware`, `engine.prefill.hardware`, `engine.decode.hardware` when the value ends in `.toml` | `build/hardware.rs:114` (`resolve_hardware`) | **migrated:** v3 splits the string into `hardware = "auto" \| "<IL catalog name>"` (a value; the catalog is code) and `hardware_file = InputRef`. A `.toml` string in `hardware` is rejected in v3 |
+| `engine.hardware`, `engine.prefill.hardware`, `engine.decode.hardware` when the value ends in `.toml` | `build/hardware.rs:114` (`resolve_hardware`) | **migrated:** v3 splits the string into `hardware = "auto" \| "<IL catalog name>"` (a value; the catalog is code) and `hardware_file` (file). A `.toml` string in `hardware` is rejected in v3 |
 | `engine.spec`, `engine.prefill.spec`, `engine.decode.spec` | `build/engine.rs:37`, `pricer.rs:48` (read as bytes) | file |
-| `engine.systems`, `engine.prefill.systems`, `engine.decode.systems` | `pricer.rs:48` (a root the AISim pricer opens files under, chosen by the spec's content) | directory |
-| `workload.file` | `build/workload.rs:23/81` | file **+ implicit sidecar** `<stem>.meta.json` (`workload/sources/mod.rs` `meta_path`) |
-| `environment.process.file` (single-file shorthand) | `build/env.rs:255`, `env/trace.rs:132` | file **+ implicit sidecar** (`meta_path_for`) |
-| `environment.process.files[].file` (multi-file) | same | file **+ implicit sidecar**, one per entry, in entry order |
+| `engine.systems`, `engine.prefill.systems`, `engine.decode.systems` | `pricer.rs:48` (a root the AISim pricer opens files under, chosen by the spec's content) | dir |
+| `workload.file` | `build/workload.rs:23/81` | file+sidecar (`<stem>.meta.json`, `workload/sources/mod.rs` `meta_path`) |
+| `environment.process.file` (single-file shorthand) | `build/env.rs:255`, `env/trace.rs:132` | file+sidecar (`meta_path_for`) |
+| `environment.process.files[].file` (multi-file) | same | file+sidecar, one per entry, in entry order |
 | `environment.process.fit` | `build/env.rs:304` | file |
 | `environment.process.age_file` | `build/env.rs:73` and `:111` | file |
-| `[pricing]` rows / `.meta.json` / `.coverage.json` (new) | R1 | file ×3 |
-| `price_cap.market_series` rows / meta / coverage (new) | R5a | file ×3 |
+| `[pricing]` rows / `.meta.json` / `.coverage.json` (new) | R1 | three separate `file` refs (no implicit sidecar) |
+| `price_cap.market_series` rows / meta / coverage (new) | R5a | three separate `file` refs |
 | `reservations.offerings` (new) | R-RES | file |
 
-- `[engine.prefill]` / `[engine.decode]` are the per-role override tables (`EnginePins`, `config.rs:559`); rev. 3's `roles.*.engine` was wrong.
-- **Directory inputs at run time.** The planner hashes the whole `systems` tree once per plan. At load, the binary verifies the manifest's file list and sizes against the directory and hashes **every file the pricer opens** against the manifest (the pricer reads through a verifying reader). An edit to an unopened file cannot change outcomes; an edit to an opened one fails the run.
-- **Not inputs:** environment variables `SPOTLAB_FF_STEP_LOG`, `SPOTLAB_FF_PASS_LOG`, `SPOTLAB_FF_TRACE_PREEMPT`, `INFERENCE_LAB_DUMP_AT` (diagnostic output only; ID0 tests that outputs are identical with and without them) and `SPOTLAB_TEST_*` (tests only). Code identity (binary commits, IL patches) stays out of the ids and is recorded in the manifest `commits`.
-- **Closure rule.** v3 config structs keep `deny_unknown_fields`, and any new file-valued field must be an `InputRef`, so the table is enforced by the type system; this list documents it.
+- `[engine.prefill]` / `[engine.decode]` are the per-role override tables (`EnginePins`, `config.rs:559`).
+- **`hardware` vs `hardware_file` (rev. 5).**
+  - Within one table (`[engine]`, `[engine.prefill]` or `[engine.decode]`), the two keys are mutually exclusive: both set is a `config_error`.
+  - Role resolution extends `EngineConfig::for_role` (`config.rs:602`). If `[engine.<role>]` sets either key, it replaces **both** inherited `[engine]` keys. Otherwise the role inherits whichever key `[engine]` sets, and if neither table sets one, it is an error.
+  - R records only the per-role result: `{"auto": true}`, `{"catalog": "<name>"}` or `{"file": <InputRef>}`. An `[engine]` key that every role overrides enters no id (a fixture non-mutation).
+- **Not inputs:** the environment variables `SPOTLAB_FF_STEP_LOG`, `SPOTLAB_FF_PASS_LOG`, `SPOTLAB_FF_TRACE_PREEMPT` and `INFERENCE_LAB_DUMP_AT` (diagnostic output only; ID0 tests that outputs are identical with and without them), and `SPOTLAB_TEST_*` (tests only). Code identity (binary commits, IL patches) stays out of the ids and is recorded in the manifest `commits`.
+- **Closure rule.** The v3 config structs keep `deny_unknown_fields`, and any new file-valued field must be an `InputRef`. The type system therefore enforces the table; this list documents it.
+- **Remaining string-path readers (ID0 scope).** Code that reads path-valued config keys as strings must accept `InputRef` tables:
+  - `spotlab-refstats` (`build/env.rs:46`) and its caller `plan/run_config.py:111–117`;
+  - `runner.py:700`, which copies `provider` from the executed TOML.
+- **Availability v4 (future).** `environment.unavailable.params` + `params_sha256` (`plan/cells.py:138–145`) becomes one `InputRef` (kind `file`) when it reaches `config.rs`.
 
-**Projections:**
+### 4.0.2 R and its canonical form
+
+R is the complete resolved semantic config. One Rust function produces it, `RunConfig::resolve(&self, base) -> Resolved`, and it calls the same resolution code the build path uses, with no parallel table of defaults. After resolution, every `Option` left in `Resolved` means "absent", never "use the default".
+
+| R part | Resolution |
+|---|---|
+| `schema`, `experiment`, `mode`, `rep`, `split`, `seed_base`, `zone` | serde defaults (`mode` = `failure_free`, `split` = `selection`, `rep` = `seed_base` = 0) |
+| `pool_universe` | `pool_universe_of` (`build/fleet.rs:101`): when empty, the spot and on-demand pools of each role's type; deduplicated, as strings sorted by UTF-8 bytes |
+| `provider` | InputRef |
+| `engine` | `model` (InputRef); `router` and `decode_router` with their defaults (`kv_aware`, `kv_aware_decode`); `kv_link_bw` when set; `roles.<role>` = `for_role(role)` (`config.rs:602`): hardware as above, `kv_blocks`, `spec`/`systems` InputRefs when set, and the merged scheduler parsed into IL `SchedulerConfig` and serialized with every IL default (`max_waiting` 0, `mix_prefill_with_decode` true, `overlap_schedule` false, …). ID0 derives `Serialize` for IL `SchedulerConfig` and `RouterConfig` (identity only, no behaviour change). The top-level `[engine]` per-role keys do not appear, only their per-role effect |
+| `workload` | `file` (file+sidecar), `form`, `composition` with its op's defaults (splice: `random_offset = true`, `ns_mode = "per_copy"`), `fixed_concurrency` when set |
+| `windows`, `slo[]`, `timeouts` | typed, defaults materialized (`tpot_max_s`, `max_gap_g_s`, `t_abandon_s`, `t_gap_s` = +∞; `q_min` = 0; `b_s_per_input_token` = 0) |
+| `candidate` | the `candidate.v3` object (§4.0.3) |
+| `survival_seed_base` | `[policy] survival_seed_base`, default `seed_base` (`build/workload.rs:60`). It is part of R, **not** of `candidate.v3` |
+| `lifecycle`, `network`, `environment`, `runs`, `pair` | typed, with serde defaults; process inputs as InputRefs; `pair` only when present |
+| later WPs: `pricing`, `price_cap`, `reservations`, `commitments`, `extras`, `t0_utc`, `nic_burst_model` | each WP adds its resolved block and runs its vectors (fixture `later_wp_vectors`) |
+
+**Canonical form.** The writer is unchanged: `canonical_json` (`manifest.rs:12`, `ids.py`) with sorted keys, compact output and today's float format. R is serialized under five rules:
+1. **InputRef** → `{"kind": "file" | "file+sidecar" | "dir", "sha256": "<hex>"}`. The path never appears in R. Input paths are the whole `NON_SEMANTIC` list.
+2. **`Option::None`** → the key is omitted. R contains no JSON null. Python's `canonical_json` keeps raising on `None` as a guard.
+3. **Non-finite floats:** +∞ → the string `"inf"`, −∞ → `"-inf"`. Rust applies a `serialize_with` on every `f64` of `Resolved`, and `FloatOrInf`/`CountOrInf` resolve to the same values, so a TOML `inf` literal, the string `"inf"` and an omitted infinite default all give `"inf"`. NaN is rejected at load (`config_error: <field> is NaN`). `-0.0` becomes `0.0`. A float field always serializes as a float, so TOML `90` and `90.0` both give `90.0`; an integer field always serializes as an integer.
+4. **Datetimes** (`t0_utc`, later WPs) → RFC 3339 UTC strings `YYYY-MM-DDTHH:MM:SS[.fff]Z`, with the fraction only when it is non-zero.
+5. **Order.** Maps are sorted by key. Lists keep file order, except declared sets, which are sorted: `pool_universe`, `market_mix` entries and (later) reservation id lists. `process.files[]` keeps entry order, conservatively, because entry order may affect event ids.
+
+### 4.0.3 Projections
 
 | Projection | Contains | Excludes |
 |---|---|---|
-| `env_id` (scenario grouping) | `[environment]`, `[lifecycle]`, `[network]` as today, plus the pricing **policy** (model, stat, window id, clock), `price_cap` policy, reservation and commitment **policy**, and the content ids of `provider`, the price files and the environment inputs | paths; rep `t0_utc`; resolved $/h, counts and purchase dollars |
-| `candidate_id` (run.v3: **`candidate.v3` projection**) | the **resolved** `[candidate]` + `[policy]` + per-role `spec` labels, with every serde default materialized and the markets always in canonical `market_mix` form | env and rep fields |
-| execution id (run.v3 `run_id`) | `id_of(canonical_json(R))`, R = the complete resolved semantic config: the typed parse with every default materialized, every `InputRef` replaced by its content id, and every planner-resolved value present | input paths only (a closed `NON_SEMANTIC` list, empty) |
+| `env_id` (scenario grouping) | from R: `environment`, `lifecycle`, `network` and the `provider` InputRef (today's four sections, now resolved), plus, from later WPs: the pricing **policy** (model, stat, window id, clock) **and the cell-level resolved rates** (`pool_constant`'s `[pricing] spot_usd_per_hour` table) and the price-file InputRefs; the `price_cap` block; reservation and commitment **policy** (product, term, fallback rule); `extras`; `nic_burst_model` | paths; rep fields and `t0_utc`; **candidate-specific** resolved amounts (reserved counts, commitment purchase $/h, per-candidate fees) |
+| `candidate_id` (run.v3: the **`candidate.v3` projection**) | `policy`, `replace_at`, `migrate`, `variant`, `scheduler_profile`, `pd_ratio`, `multi_instance`, `roles.<role>` = {`instance_type`, `tp`, `ep`, `pp`, `dp_attention`, `replicas`, `replicas_per_instance`, `market_mix`}, per-role `spec` labels (`manifest.rs:40`), and (later) the candidate's resolved purchases | env and rep fields, `seed_base`, `survival_seed_base` |
+| execution id (run.v3 `run_id`) | `id_of(canonical_json(R))` | input paths only |
 
-- **Default equivalence vs the legacy projection (resolved).** Rev. 3 promised both "an omitted default equals an explicit one for every id" and "today's raw `candidate_id`", which conflict for an explicit default inside `[candidate]` or `[policy]`. **Rev. 4 keeps default equivalence for all run.v3 ids** and confines the raw projection to run.v2: run.v3 uses `candidate.v3` over the resolved candidate and policy, so v3 candidate ids differ from v2 ones by design. v2 and v3 runs never share a grouping key; analyses already refuse mixed versions (§4.2).
-- **Market canonicalization.** In v3, `spot_fraction`/`standby_market` are input sugar resolved into `market_mix`: per role, spot count = `round_half_away(spot_fraction × n)` with **n = the role's packed active instance count** (`build/fleet.rs:49`), the rest on-demand, standby by `standby_market`. An explicit mix equal to that resolution hashes identically. Entries are sorted by (market, reservation).
-- **run.v2 (legacy rule):** `run_id` = `id_of(canonical_json(raw))`, the hash of the canonicalized parsed TOML values, paths included; `env_id` from the four raw sections; raw `candidate_id`. Unchanged; the new features are rejected in run.v2.
+**`candidate.v3` resolution rules:**
+- **`policy`** = `RunConfig::policy_name()` (`config.rs:1481`). It is one field whichever section names it; a conflict between the sections stays a config error.
+- **`replace_at`** is the resolved value for `drain`, `replay`, `migrate_all`, `jit_hybrid`, `admission_hybrid` and `oracle_admission` (default `"kill"`, `policy/mod.rs:58`). It is omitted for `overprovision_fallback`, which rejects the key.
+- **`migrate`** is the full resolved `MigrateParams` (`RunConfig::migrate_params`, `config.rs:1491`; defaults at `policy/migrate.rs:107`: 1, `stop_and_copy`, 0.005, 1.0, 0.5, 2.0, 0.0) for **every** policy, whether the policy reads it or not. This is conservative: an unused non-default parameter separates two candidates, but no two different candidates ever merge.
+- **`replicas_per_instance`** is resolved (default: the instance type's GPUs ÷ `tp`, from the provider file).
+- **`market_mix`** (per role) has entries `{slot = "active" | "standby", market, reservation?, count}`. The v2-style keys are sugar for it:
+  - active spot = `round_half_away(spot_fraction × n)`, where n is the role's packed active instance count (`build/fleet.rs:49`);
+  - active on-demand = n − spot;
+  - standby = `{slot = "standby", market = standby_market (default "spot"), count = standby}`.
+  
+  Entries with a zero count are dropped, and the rest are sorted by (slot, market, reservation), with "no reservation" first. An explicit mix equal to the resolution hashes identically. Giving `market_mix` together with `spot_fraction`, `standby` or `standby_market` in one role is a `config_error`. The `slot` field is the standby discriminator that rev. 4 lacked.
+- **`survival_seed_base`** is excluded. It is in R, so a change to it changes `run_id`, while a change to `seed_base` never changes `candidate_id`.
 
-**Planner reuse (frozen with the ids; WP ID0):**
-- **Planned key.** A v3 plan line's `planner_key` is the v3 `run_id` (from `spotlab-run identity`), and the line records its `inputs` map (field → content id). `add()` deduplication (`plan/stages.py:121`) therefore merges only runs with equal resolved configs and equal input contents.
-- **Resume.** Before skipping or launching anything (`runner.py:799`), the runner re-hashes every distinct input of the plan once (cached per invocation by path) and compares it with the plan's recorded content ids. Any mismatch **refuses the whole plan** (`plan_stale: <field> changed since planning; re-plan`). `is_done` for a v3 line additionally requires the index entry's `run_id` and `inputs` to equal the line's, so a completed entry from different inputs is never reused.
-- **Execution.** The run.v3 file carries the `InputRef`s; the binary verifies them at load (above), which catches edits between the resume check and the launch.
-- **Merge.** `merge` (`runner.py:449`) checks, per merged entry, that its `run_id` and `inputs` equal the plan line's; a mismatch is a `RunMergeError` (`stale_entry`), even when the key sets match.
-- **Relocation.** `_restore_identity` (`runner.py:301`) becomes a check that the relocated run's `run_id` equals the planned one (v3 ids are path-free, so relocation changes nothing).
-- **run.v2 plans** keep today's keys; the runner additionally records every v2 input's content id (same field table) in the index at first execution and refuses resume or merge when one has changed.
+**Default equivalence vs the legacy projection.**
+- **run.v3:** an omitted default and an explicit one give the same value for all three ids. v3 candidate ids therefore differ from v2 ones by design. v2 and v3 runs never share a grouping key, and analyses already refuse mixed versions (§4.2).
+- **run.v2 (legacy rule, unchanged):** `run_id` = `id_of(canonical_json(raw))`, the hash of the canonicalized parsed TOML values, paths included; `env_id` comes from the four raw sections, and `candidate_id` is the raw projection. The new features are rejected in run.v2.
 
-**Vectors in `ids_v3.json` (rev. 4 adds the round-3 cases):**
-- *Mutations that must change `run_id`* (and, where stated, `env_id` / `candidate_id`): window end; an SLO threshold; mode; rep; seed_base; split; pool_universe; pair config; a timeout; workload file content at the same path; the workload sidecar; provider content (also `env_id`); **a same-path edit of a `hardware_file`**; **a same-path edit of one file of a multi-file `process.files[]` trace, and of its sidecar** (also `env_id`); AISim spec content; one opened file inside `systems`; price rows, sidecar or coverage (also `env_id`); `t0_utc`; a reservation date, fallback or binding; extras on/off; `price_cap` (also `env_id`); `nic_burst_model`; a non-legacy market mix (also `candidate_id`); an explicit **non-default** value in `[candidate]` or `[policy]` (also `candidate_id`).
-- *Non-mutations:* relocating every input; **an explicit default inside `[candidate]` or `[policy]`** (no id changes in v3); an omitted default elsewhere vs explicit; key order and comments; a market mix equal to the `spot_fraction` resolution.
-- *Planner reuse:* **stale-success reuse** (plan, complete a run, edit its workload at the same path, resume → `plan_stale`, nothing skipped); **stale merge** (merge an index entry produced from an edited provider → `stale_entry`); dedup of two cells with identical resolved configs and inputs (one run, `also_cells`).
-- *Grouping:* two reps with different `t0_utc` share `env_id` and `candidate_id`; two candidates with different resolved purchases share `env_id`.
-- *Legacy:* every existing run.v2 id reproduces; the `legacy_g6e_schedule` fixture.
+### 4.0.4 Planner reuse (frozen with the ids; WP ID0)
+
+- **Plan lines (v3).** `planner_key` = the v3 `run_id`. The line records `inputs` (field path → `{kind, sha256}`, from `identity`) and the paths as planned. `add()` deduplication (`plan/stages.py:121`) is unchanged, so it merges only runs with equal R, which includes equal input contents.
+- **Plan lines (v2, rev. 5).** Keys are unchanged. The planner also records `inputs` at plan time (same field table, same framing). Plans written before ID0 have no `inputs`; the last merge bullet covers them.
+- **Index entries.** Every entry records the `inputs` of the plan line it ran under, **whatever its status**: `ok`, `infeasible(…)`, `skipped` or failed. For a plan without `inputs`, the entry records the content ids the runner computed at invocation start. `run_id` keeps today's meaning: the manifest id for `ok`, and `None` for skipped (`runner.py:333`) and failed or infeasible entries (`runner.py:721`).
+- **`is_done(line, entry)`** (`runner.py:224`) requires `entry.inputs == line.inputs`. For `status == "ok"` on a v3 line, it also requires `entry.run_id == line.planner_key`. A non-`ok` entry with matching inputs therefore stays done, as today, and is not retried on every resume. For a plan without `inputs`, `line.inputs` is the set of content ids computed at invocation start.
+- **Resume re-hash.** Before anything is skipped or launched (`runner.py:799`), every distinct input of the plan is located exactly as the launch will locate it, and checked:
+  1. Apply `relocate_paths`, the mapping `_relocate` applies to the executed run.toml.
+  2. Resolve a relative path against the runner's root, as the launch does.
+  3. Hash it with §4.0.1, cached per invocation by resolved path.
+  4. Compare the result with the line's recorded content id.
+  
+  Any mismatch refuses the whole plan (`plan_stale: <field> <resolved path> changed since planning; re-plan`). The same check applies to v2 lines that carry `inputs`.
+- **Execution.** The executed run.v3 file carries the InputRefs, with relocated paths and the planned digests. The binary verifies them at load (§4.0.1), which catches edits between the resume check and the launch.
+- **Relocation.** `_restore_identity` (`runner.py:301`) keeps today's two steps:
+  1. write the planned run.toml text back into the run directory;
+  2. unrelocate the paths the manifest echoes (`relocation_map`).
+  
+  Both stay because `merge_runs` compares `run.toml` bytes and the manifest's echoed paths (`outputs.py` `compare_core`, `:159–205`). For v3, a third step checks that the manifest `run_id` equals `planner_key`. Relocation changes only paths, which are not in R, so a mismatch is an error (`relocation_changed_id`).
+- **Merge** (`merge_runs`, `runner.py:449`) has three distinct cases:
+  - **A v3 re-plan after an input edit.** The keys change with the content, so the shard's keys differ from the new plan's, and today's key-set check fails (`RunMergeError`, extra or missing keys). This is the expected error; no per-entry check is reached.
+  - **Matching keys, different inputs.** This happens for v2, whose keys ignore content, and for a hand-edited or tampered v3 index. Every entry, whatever its status, must have `entry.inputs == line.inputs`, and an `ok` v3 entry must also have `entry.run_id == planner_key`. A violation is `RunMergeError: stale_entry <key> <field>`.
+  - **Pre-ID0 v2 plans without `inputs`.** All merged entries that resolve one field to the same path must carry the same content id; otherwise `stale_entry: inconsistent <field> across shards`. This closes the v2 sharded-merge gap: two shards executed before and after a provider edit cannot merge silently.
+
+### 4.0.5 Vectors (`ids_v3.json`, rev. 5)
+
+**Bases are real runs.**
+- `base.pd` is `spotlab/tests/golden/fixtures/pd.toml` (a P/D golden that parses and runs today), included verbatim. Its v3 form follows by a mechanical transform: `schema = "run.v3"`, and each path becomes an InputRef. Every other field is unchanged and was checked against `RunConfig` field by field (`config.rs:349`).
+- `base.ec` is the `event_conditioned` golden, the only mode that accepts `[pair]` (`manifest.rs:133`).
+
+**Variants** are op lists on a base:
+- `trace`: decode on p5en.48xlarge (spot); a multi-file `trace` process over the two committed SkyPilot traces (`spotlab-core/tests/fixtures/env/`), mapped to the prefill and decode spot pools; per-role `hardware_file` (`catalog/hardware/h100.toml`, `h200.toml`).
+- `aisim`: `engine.spec` and `engine.systems` on synthetic inputs, for identity only.
+
+**Harness.** The harness copies every input into a temporary root by its repo-relative path, materializes the synthetic inputs from literal content, and substitutes `{{content_id}}` with the §4.0.1 id of the materialized input. Each vector is a list of ops on concrete TOML paths or input files, with no placeholders, and states its expected relation to `compare_to` (default: its base) for `run_id`, `env_id` and `candidate_id`, or an expected error.
+
+**Sections:**
+- **`id0_vectors`** (ID0 must pass all of them):
+  - 31 mutations: window end; an SLO threshold and the TTFT slope; mode; rep; `seed_base`; `survival_seed_base`; split; `pool_universe`; `[pair]`; a timeout; `kv_blocks`; a scheduler key; artifacts level; workload content and its sidecar; provider content; lifecycle; discount; a `hardware_file` edit; one `process.files[]` file and its sidecar; spec content; any `systems` file edit and an added file; a non-default `[policy]` parameter, an infinite `lambda` and `replace_at`; a spot/on-demand change; a standby; the trace offset.
+  - 15 non-mutations: relocating every input; explicit defaults in `[policy]`, `[candidate]` (`replace_at = "kill"` under `drain`), timeouts (a TOML `inf`), IL scheduler and elsewhere; the policy name moved between sections; integer vs float spelling; key order and comments; `pool_universe` equal to its default; an explicit `market_mix` equal to the resolution; an explicit standby market equal to its default; `lambda = "inf"` vs the TOML `inf` literal; a dead `[engine].hardware`; `survival_seed_base` = `seed_base`.
+  - 6 expected errors: both hardware keys; NaN; `market_mix` with `spot_fraction`; a symlink under `systems`; a wrong digest; conflicting policy names.
+- **`later_wp_vectors`**: each names its owning WP and the schema section it assumes (§A1.2, §A1.5, §A1.6, §A2.2, §A3.2, §A4, §C3). These are price rows, the price `.meta.json` sidecar and coverage, a `pool_constant` rate table, `t0_utc`, `price_cap`, a reservation date, binding or fallback, a reserved count, a commitment purchase, extras and `nic_burst_model`. The owning WP runs them; ID0 does not.
+- **`planner_vectors`**: stale-success reuse; a re-plan-then-merge key-set error; a matching-key `stale_entry` (tampered v3 index, and a v2 re-plan); inconsistent pre-ID0 v2 shards; reuse of a non-`ok` entry; a relocated run that merges with an unrelocated shard; a re-hash that honours relocation; dedup; batch = single.
+- **`grouping_vectors`**, **`legacy_vectors`** (every run.v2 id reproduces), **`framing_vectors`** and **`canonical_vectors`**, the last two with expected hashes computed for rev. 5.
 
 ## 4.1 `env_id` / `spec_hash` (superseded by §4.0)
 
-Rev. 1 put all of `[pricing]` and `[[commitment]]` into `env_id` and relied on "omitted at default" keys plus an opt-in `provider_digest` beside a path. Rev. 2 fixed grouping but derived the execution id from a partial projection, so runs differing only in, e.g., window end or SLO could collide. Rev. 3 hashed the complete resolved config but listed inputs incompletely and left planner reuse unchecked. §4.0 (rev. 4) enumerates the inputs from the loader and freezes the reuse checks with the ids.
+Rev. 1 put all of `[pricing]` and `[[commitment]]` into `env_id` and relied on "omitted at default" keys plus an opt-in `provider_digest` beside a path. Rev. 2 fixed grouping but derived the execution id from a partial projection, so runs differing only in, e.g., window end or SLO could collide. Rev. 3 hashed the complete resolved config but listed inputs incompletely and left planner reuse unchecked. §4.0 (rev. 4) enumerates the inputs from the loader and freezes the reuse checks with the ids. Rev. 5 makes it implementable: framed content ids, full-manifest directory checks, R's canonical form, the `candidate.v3` rules and a fixture built from real golden runs.
 
 ## 4.2 Outputs v1 impact (additive only)
 
@@ -600,7 +700,7 @@ Rev. 1 put all of `[pricing]` and `[[commitment]]` into `env_id` and relied on "
   - `pool_constant` is **not** eligible: the current rebiller (`ff_rebill.py:56`) derives rates from type-level on-demand prices and one discount, without the AZ-level exposure. With two AZs whose old-to-new ratios differ, a role-wide or daily ratio is wrong whenever their billed exposure weights differ, and even a correct total can misallocate daily cost. Eligibility needs a rebiller that uses the actual pool assignment and exposure, proven equal to real siblings.
   - A lossless rebill (instance timelines, the pinned series and a Python port of the billing rule with shared vectors) may later extend eligibility, but only after a real sibling matches it across a price step and a daily boundary.
 - `feasibility.py`: `type_has_no_price` resolves per market. A Capacity-Block-only type is feasible in the `capacity_block` market only.
-- `market_mix` candidate axis (spot / on_demand / capacity_block / odcr; committed on-demand is a commitment, not a market). v3 `spot_fraction` maps to it; legacy-equivalent mixes keep legacy ids (§4.0).
+- `market_mix` candidate axis (spot / on_demand / capacity_block / odcr; committed on-demand is a commitment, not a market). v3 `spot_fraction` maps to it; an explicit mix equal to that resolution hashes identically (§4.0.3).
 - Robustness alternatives gain the terms-only provider panel (§B0) and `pricing = ["discount:0.6"]`.
 
 ## 4.4 Goldens
@@ -624,11 +724,11 @@ Sizes: S ≤ 0.5 day, M ≈ 1 day, L ≈ 2–3 days of agent time. "R" = Rust co
 | **P1** Price data ingestion and evidence pinning — **merged** | 0 | P | adapters; rows + `.meta.json` + `.coverage.json` (schemas §3.2) | done; follow-ups per its merge note | M |
 | **W0/P2** Provider evidence and launchability — **merged** | 0 | — / P | `docs/design/providers_audit.md`; F1–F8 folded into rev. 4; D-W0-1..3 open | done; AWS per-type SP/RI rates and normalization factors still open (P1 follow-up) | M |
 | **P3a** Narrow legacy dominance guard — **cleared** | 0 | P | §4.3 allow-list (`legacy_equivalent(cell)`) | plan byte-identity for existing specs | S |
-| **G-ID** Contract freeze | gate | — | §4.0 (inputs from the loader audit, planner reuse), §A1.2, §A1.6, §4.2; `ids_v3.json` definitions; adversarial review | reviewed doc + committed fixture | S |
-| **ID0** Identity and loader foundation | 1 | R + P | run.v3 typed loader with defaults materialized; content ids for files and directories with verification; `spotlab-run identity`; Python mirror; `ids_v3.json` (mutation, non-mutation, grouping, legacy vectors) | G-ID. Prerequisite of every run.v3 producer (P3b, R1 integration, R-RES, R5a/b, R3, R4, R6) | M |
+| **G-ID** Contract freeze | gate | — | §4.0 (inputs, content ids, R's canonical form, projections, planner reuse), §A1.2, §A1.6, §4.2; `ids_v3.json` (rev. 5); adversarial review. Round 4: all but §4.0 passed | reviewed doc + committed fixture | S |
+| **ID0** Identity and loader foundation | 1 | R + P | run.v3 typed loader; `RunConfig::resolve` → R (§4.0.2; `Serialize` for IL `SchedulerConfig`/`RouterConfig`); framed content ids and full-manifest directory checks (§4.0.1); `spotlab-run identity` and `--batch`; Python hashing + parity check; planner reuse (§4.0.4); string-path readers (refstats, `run_config.py`, `runner.py:700`); `ids_v3.json` `id0_vectors`, `planner_vectors`, `framing_vectors`, `canonical_vectors`, legacy | G-ID. Prerequisite of every run.v3 producer (P3b, R1 integration, R-RES, R5a/b, R3, R4, R6) | M |
 | **P3c** Planner rebill eligibility — **cleared (standalone)** | 0–1 | P | §4.3 per-resolved-cell eligibility (same predicate as P3a), applied before sibling suppression; analysis refusal | mixed-plan test; before any new-price planning (P3b) | S |
 | **R1** Pricing trait and clocks | 1 | R | `PoolKey`-keyed `price_per_s`, `next_change_after`, `usage()` cuts, `PoolConstant`, `Trace` runtime; price vs age clock; **owns the `kill_cause` field and `refund.causes` plumbing** with today's producers (`capacity`, `user`). Independent clock vectors and legacy cause plumbing may start now; run.v3 integration needs ID0 | §A1.3a vectors | M |
-| **R2a** IL bucket event rules | 1 | R | §C3 steps 1–5, fast-path guard, projections, inside IL `Flows` (not wired) | §C3 test list; **must pass before R6** | L |
+| **R2a** IL bucket event rules — **cleared (round 4)** | 1 | R | §C3 steps 1–5, fast-path guard, projections, inside IL `Flows` (not wired) | §C3 test list; **must pass before R6** | L |
 | **P3b** Planner trace start selection | 2 | P | admissible start set, coverage errors, `pool_constant` window checks, `market_mix` resolution | ID0, P3c, P1 coverage files | M |
 | **R-RES** Reservation inventory, admission and fee booking | 2 | R + P | §A2.2 inventory, kinds, pending ownership, half-open admission, fallback; **owner of reservation fees** (booking + `ts_fleet.cost_reservation_usd`); planner interval check | ID0; §A2.2 tests | M |
 | **R5a** Market series, price gate, price events | 2 | R | §A1.5 `MarketSeries`, gate composition, fulfilment recheck, cancellation, cap-wide targeting, precedence, event-id namespace; **adds the `price` and `max_runtime` cause producers** (on R1's plumbing) | ID0, R1; `price_cap_precedence` golden | M |
@@ -641,7 +741,7 @@ Sizes: S ≤ 0.5 day, M ≈ 1 day, L ≈ 2–3 days of agent time. "R" = Rust co
 | **F7-paired** Replay experiment | 4 | — | Part 6 frozen protocol | **R1 `Trace` runtime + P3b**, P3c, **F7-spec committed**, P4 readers and reconciliation checks | M |
 | **G** Independent review of the integrated batch | 4 | — | semantic merge review (AGENTS.md rule 2) | last | M |
 
-Held until G-ID: ID0 and everything that depends on it. R2a may be implemented once this revision's §C3 (rev. 4 entry-point contract) is accepted, against its own tests only; R6 waits for those tests.
+Held until G-ID: ID0 and everything that depends on it. R2a is cleared (round 4 passed §C3) against its own tests only; R6 waits for those tests.
 
 # Part 6. Experiment plan
 
@@ -666,7 +766,7 @@ The protocol is committed as an experiment file (its `spec_hash` recorded here) 
 - **Resampling.** Paired bootstrap with the evaluation rep (one `t0_utc`, shared by all arms) as the unit, stratified by cell; the ratio-of-sums costs and the degenerate rules are recomputed per draw; 10,000 draws keyed by `keyed_uniform(seed_base, ["f7_boot", k])`; percentile 95% CI.
 - **Top-1 tie rule (anchored to the minimum).** With m_sel = the minimum selection cost in the arm, the tied set is {c : cost(c) ≤ m_sel × 1.001}; the pick is the lowest `candidate_id` in it. If m_sel = +∞ every candidate is tied. A "top-1 change" is pick_T ≠ pick_C_sa.
 - **10% denominator:** the number of cells in the frozen cell set.
-- **Decision (materiality included).** Promote `trace` to the new-spec default iff (the lower 95% bound of Δ > 1 percentage point of cost) **or** (top-1 changes in ≥ 10% of cells **and** the mean eval-cost penalty of C_sa's pick in those cells is ≥ 1%). Otherwise `pool_constant` (exposure-matched for paired comparisons, calendar mean for new specs) stays.
+- **Decision (materiality included).** Promote `trace` to the new-spec default iff (the lower 95% bound of Δ > 1 percentage point of cost) **or** (top-1 changes in ≥ 10% of cells **and** the mean eval-cost penalty of C_sa's pick in those cells, regret_C_sa − regret_T with the capped regrets above (so +∞ costs enter as 1), is ≥ 1%). Otherwise `pool_constant` (start-averaged for paired comparisons, calendar mean for new specs) stays.
 - **Reported, not decisive:** T vs C_cal (level shift plus variation); T vs C_sa in failure-free runs (price variation with near-uniform exposure, the residual-exposure check of §A1.6); T vs `discount`.
 
 ---
@@ -713,10 +813,11 @@ The protocol is committed as an experiment file (its `spec_hash` recorded here) 
 - GCP inter-zone price on the rendered page;
 - GCS→VM same-region transfer being free;
 - Azure bucket labels in Resource Graph;
-- Azure NCv6 GPU counts per size;
 - CoreWeave billing granularity;
 - Nebius per-node InfiniBand;
 - whether the SkyPilot catalog's history is a usable price series.
+
+(Azure NCv6 GPU counts per size, listed here through rev. 4, are confirmed by S52: ¼, ½, 1 and 2 GPUs.)
 
 ---
 
@@ -958,3 +1059,59 @@ Review: hub job `af0f757e7f2347dba057cd00e5277ebf` (G-ID failed at `167c187`). C
 | Coord. | Renumber the RI source | S51 → **S59** in both files | §A3.2, sources |
 | Coord. | Audit F1–F8 and D-W0-1..3 | F1 Nebius trace default; F2 cap-removal date; F3 Azure retail-meter `pool_constant`; F4 Azure catalog; F5 notice conflict; F6 GCP maintenance and no on-demand for A3 Ultra/A4; F7 Azure grade B; F8 L40S TP 2 label; D-W0-1..3 as Q11–Q13 | §B0–B3, Part 7 |
 | Coord. | Label every price by market | All A0, A2, B0–B2 figures labelled (CB $47.757 vs on-demand $55.04 for p5; spot vs on-demand for GCP; spot vs pay-as-you-go for Azure) | A0, A2.1, B0–B2 |
+
+---
+
+# R5. Rev. 5 changes (Gemini round-4 review of rev. 4, 2026-12-03)
+
+| Area | Rev. 4 | Rev. 5 |
+|---|---|---|
+| Fixture | hand-written `base` that `RunConfig` rejects; placeholders; missing and unscoped vectors | bases are real goldens (`pd.toml`, `event_conditioned.toml`) plus a mechanical v3 transform; `trace` and `aisim` variants; op lists on real paths; `id0_vectors` (31 / 15 / 6) split from `later_wp_vectors` (14, each with its owning WP); planner, grouping, legacy, framing and canonical vectors |
+| Directory inputs | single manifest hash, plus a verifying reader that checks only opened files | full-manifest content id verified at plan time, at resume and at load (cached per process); the verifying reader is dropped; any file edit changes `run_id` |
+| Content ids | "over both (file, then sidecar)"; unframed manifest | framed `spotlab.inputref.v1` / `spotlab.dirmanifest.v1`, lowercase hex, UTF-8 byte order, regular files only, symlinks rejected |
+| R | "the typed parse with every default materialized" | `RunConfig::resolve` reuses the build path's own resolution; InputRef → `{kind, sha256}`; None omitted; ±∞ → `"inf"`/`"-inf"`; NaN rejected; float/int typing; datetimes; declared sets sorted |
+| `candidate.v3` | "resolved candidate and policy" | explicit rules: one policy field, policy-dependent `replace_at`, full `MigrateParams`, `market_mix` with a `slot` (standby) discriminator, `survival_seed_base` excluded |
+| `env_id` | excluded "resolved $/h" | excludes only candidate-specific amounts; `pool_constant` rates, price-file refs, `extras` and `nic_burst_model` enter it |
+| Hardware | `hardware_file` added | mutually exclusive with `hardware` per table; a role-level key replaces both inherited keys |
+| Planner reuse | `run_id` and inputs checked on every entry; relocation reduced to an id check; v2 inputs recorded at first execution | inputs checked on every entry, `run_id` on `ok` only; relocation keeps run.toml restore and unrelocation, plus an id check; the re-hash follows `relocate_paths` and the runner root; merge separates the re-plan key-set error, matching-key `stale_entry` and pre-ID0 v2 shard consistency; v2 plans record inputs at plan time |
+| Identity calls | one subprocess per run | `spotlab-run identity --batch` |
+| Minors | — | Part 6 "start-averaged" wording and capped penalty; `pairing_divergence_t` computed in P4; R5a `has_capacity_notice`; τ = `Flows::done_eps()`; multi-RI order; Nebius `utc_hour`; deployment list; G2 L4 exclusion; Azure NCv6 resolved |
+
+---
+
+# Appendix D. Answers to the Gemini review of rev. 4
+
+Review: hub job `f8ea186fc76f435abb4a7577636831b6` (Gemini; G-ID failed at `2d97c80`, 3 critical and 2 major findings, all in §4.0 and `ids_v3.json`; every other round-3 finding and audit item passed). Rev. 4 was already merged, so rev. 5 is based on main `084b505`.
+
+| # | Finding | Resolution | Where |
+|---|---|---|---|
+| C1 | `base` fails `RunConfig`: `windows`/`slo`/`timeouts` nested in `workload`; wrong SLO and timeout fields | Base replaced by the real `pd.toml` golden (verbatim, which parses and runs today) and a mechanical v3 transform; `windows`, `[[slo]]` (`name`, `ttft.{a_s,b_s_per_input_token}`, `tpot_max_s`, `max_gap_g_s`) and `[timeouts]` sit at top level as in `config.rs:349` | fixture `bases`, §4.0.5 |
+| C1 | Missing `engine.kv_blocks` and `[engine.scheduler]`; invalid `mode`, `policy.name`, `victim` | All come from the golden: `kv_blocks = 20000`, a full scheduler table, `mode = "long_horizon"`, policy `drain`, `victim = "fraction"` | fixture `bases.pd` |
+| C1 | Placeholders in `explicit_default_in_policy` | Concrete defaults from `MigrateParams::default` (`policy/migrate.rs:107`): `safety_s = 1.0`, `p_finish = 0.5`, `migration_mode = "stop_and_copy"` | `id0_vectors.non_mutations` |
+| C1 | `replace_at = "kill"` is policy-dependent (cited line 52) | The vector runs under `drain`, whose default is `kill` (`policy/mod.rs:65`); §4.0.3 materializes `replace_at` per policy and omits it for `overprovision_fallback` | §4.0.3, fixture |
+| C1 | Claimed vectors missing (`pair`, price sidecar, omitted-vs-explicit elsewhere, reservations, extras, `price_cap`); undefined commitment schema | `pair_h_rec` on the `event_conditioned` golden (the only mode that accepts `[pair]`); `explicit_default_elsewhere`, `explicit_inf_default`, `explicit_default_il_scheduler`; price rows, `.meta.json` sidecar, coverage, `price_cap`, reservations, extras, commitments and `nic_burst_model` moved to `later_wp_vectors`, each naming its owning WP and schema section; the undefined `commitments.resolved_usd_per_hour` is dropped | fixture, §4.0.5 |
+| C1 | Split ID0-scope vectors from later-WP vectors | `id0_vectors` (mutations, non-mutations, errors) vs `later_wp_vectors`; ID0 must pass only the former | fixture, Part 5 ID0 row |
+| C2 | One `sha256` cannot support size or per-file checks; pinned AISim takes `&Path`; `systems_unopened_file_edit` contradicts itself | Adopted the suggested fix: full directory manifest verified at plan time and at load (before `build/engine.rs:31`, cached per process); verifying reader dropped; the vector became `systems_any_file_edit` (`run_id` changes; old plan → `plan_stale`; launch → `input_digest_mismatch`), plus `systems_file_added` and `symlink_in_systems` | §4.0.1, fixture |
+| C3 | `stale_merge` unreachable: a v3 re-plan changes keys, so the key-set check fires first | Split into `replan_then_merge_v3` (expected key-set error) and matching-key `stale_entry` cases: `stale_entry_tampered_v3` and `stale_entry_v2_replan` | §4.0.4 Merge, `planner_vectors` |
+| C3 | Non-`ok` entries have `run_id: None`, so the rev. 4 checks re-run them forever and break merge | `inputs` recorded and checked on **all** entries; `run_id == planner_key` checked for `ok` only; `run_id` semantics unchanged (`runner.py:333`, `:721`); vector `non_ok_entry_reused` | §4.0.4 |
+| C3 | Relocation: `compare_core` compares run.toml bytes and echoed manifest paths | `_restore_identity` keeps the run.toml restore and the unrelocation, and adds a `run_id == planner_key` check (`relocation_changed_id`); vector `relocated_merge` | §4.0.4 Relocation |
+| C3 | Re-hash must apply `relocate_paths` and resolve against the root | Stated as steps 1–4 of the resume re-hash; vector `rehash_honours_relocation` | §4.0.4 Resume |
+| C3 | v2 sharded-merge gap | v2 plans record `inputs` at plan time (keys unchanged); merge checks `entry.inputs == line.inputs`; for pre-ID0 plans without `inputs`, all merged entries must agree per resolved path; vectors `stale_entry_v2_replan`, `v2_pre_id0_shards_inconsistent` | §4.0.4 Merge |
+| M1.1 | Sidecar and manifest framing; hex case; relpath rules; symlinks | Framed formats with domain tags, lowercase hex, POSIX relpaths sorted by UTF-8 bytes, regular files only, symlinks and non-regular files rejected, empty directories ignored; `framing_vectors` with expected hashes (including a boundary-collision pair) | §4.0.1, fixture |
+| M1.2 | InputRef form in R | `{"kind": …, "sha256": …}`; the path is never in R | §4.0.2 rule 1 |
+| M1.3 | `None` and `+inf` (serde_json → null; `ids.py` raises) | None → key omitted; ±∞ → `"inf"`/`"-inf"` via `serialize_with`; NaN rejected; `-0.0` → `0.0`; R is emitted only by Rust, and Python only re-hashes the printed `r`, so `ids.py` stays as is; `canonical_vectors` pin the strings and `id_of` values | §4.0.2 rules 2–3, fixture |
+| M1.4 | `market_mix` standby discriminator; `survival_seed_base`; `[candidate].policy` vs `[policy].name`; `replace_at` default | Entries carry `slot = "active" \| "standby"`; `survival_seed_base` is in R, not in `candidate.v3` (vectors `seed_base`, `survival_seed_base`); one `policy` field via `policy_name()`; `replace_at` per policy | §4.0.3, fixture |
+| M1.5 | `pool_constant` rates vs "resolved $/h" excluded from `env_id` | `env_id` now includes the cell-level `spot_usd_per_hour` table and the price-file refs; only candidate-specific amounts are excluded; `later_wp_vectors.pool_constant_rate_table` | §4.0.3 |
+| M2 | `hardware` vs `hardware_file` precedence | Mutually exclusive per table; a role-level key replaces both inherited keys; R holds the per-role result; vectors `dead_engine_hardware_removed`, `both_hardware_keys` | §4.0.1 |
+| M2 | refstats, `run_config.py`, `runner.py:700` read path strings; availability v4 `params` | Listed as ID0 touchpoints; `unavailable.params` becomes an `InputRef` when it reaches `config.rs` | §4.0.1, Part 5 ID0 |
+| Minor | Part 6 still says "exposure-matched"; +∞ penalty | "start-averaged"; the penalty is regret_C_sa − regret_T with capped regrets | Part 6 |
+| Minor | `pairing_divergence_t` needs the paired arm | Computed in P4 paired analysis from both arms' logs | §A1.5 |
+| Minor | Dual-notice eligibility | R5a keeps `has_capacity_notice` apart from `kill_cause` | §A1.5 |
+| Minor | τ | τ = `Flows::done_eps()`; `step_until` exact at b; only `next_completion_delay` floors | §C3 |
+| Minor | Multi-RI order | Exact-size zonal, then regional size-flexible, then reservation id | §A3.2 |
+| Minor | Nebius `hour` vs `utc_hour` | `utc_hour` | §B0, §B3 |
+| Minor | Deployment list omits audited shapes | Added GCP A3 Ultra, A4, G4 and Nebius RTX PRO 6000 | §B0 |
+| Minor | G2 L4 without its AISim exclusion | Noted (no AISim data; audit) | §B0 |
+| Minor | Azure NCv6 still UNVERIFIED | Removed from the list; S52 confirms ¼, ½, 1 and 2 GPU sizes | R1 |
+| Minor | Identity batching | `spotlab-run identity --batch`; vector `identity_batch_equals_single` | §4.0, Part 5 |
+| Verdict | R2a newly unblocked | Marked cleared in the header and Part 5 | header, Part 5 |
