@@ -40,3 +40,6 @@ __pycache__/
 # Planner outputs and run artifacts (python -m tools.planner)
 /plans/
 /runs/
+
+# Claude Code agent worktrees
+/.claude/worktrees/
