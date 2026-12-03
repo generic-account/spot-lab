@@ -65,7 +65,7 @@ use workload::*;
 /// Every IL patch compiled into this build (arch §11.2; `SPOTLAB: patch N` in `src/`), as
 /// recorded in the run manifests (driver and `--mode ff`). There is no patch 9.
 pub const IL_PATCHES: &[&str] = &[
-    "1", "2", "2b", "3", "4", "5", "6", "7", "8", "10", "11", "12", "13", "14", "15", "16",
+    "1", "2", "2b", "3", "4", "5", "6", "7", "8", "10", "11", "12", "13", "14", "15", "16", "17",
 ];
 
 /// Gbit/s → bytes/s.

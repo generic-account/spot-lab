@@ -576,7 +576,8 @@ fn a_drained_worker_finishes_its_work_then_leaves() {
             WorkerEvent::Removed {
                 pool: 0,
                 worker: WorkerId(1),
-                killed: false
+                killed: false,
+                preemptions: 0
             }
         )]
     );
@@ -602,7 +603,8 @@ fn a_drained_worker_finishes_its_work_then_leaves() {
         Some(WorkerEvent::Removed {
             pool: 0,
             worker: WorkerId(0),
-            killed: false
+            killed: false,
+            preemptions: 0
         })
     );
     // With nobody left, arrivals are handed back.
@@ -639,7 +641,8 @@ fn killed_requests_come_back_for_resubmission_and_finish_elsewhere() {
         Some(WorkerEvent::Removed {
             pool: 0,
             worker: WorkerId(1),
-            killed: true
+            killed: true,
+            preemptions: 0
         })
     );
     assert_eq!(out.failed.len(), 5, "everything round-robin put on it");
@@ -797,7 +800,8 @@ fn lifecycle_calls_check_their_arguments() {
             WorkerEvent::Removed {
                 pool: 1,
                 worker: added,
-                killed: true
+                killed: true,
+                preemptions: 0
             }
         )]
     );
@@ -1174,7 +1178,8 @@ fn a_dp_replica_joins_drains_and_leaves_with_all_its_ranks() {
             WorkerEvent::Removed {
                 pool: 0,
                 worker: WorkerId(0),
-                killed: false
+                killed: false,
+                preemptions: 0
             },
         ]
     );
@@ -1327,7 +1332,8 @@ fn killing_a_dp_replica_fails_every_rank_and_frees_everything() {
         Some(WorkerEvent::Removed {
             pool: 0,
             worker: WorkerId(2),
-            killed: true
+            killed: true,
+            preemptions: 0
         })
     );
     // Round-robin put three requests on each rank.
@@ -1406,7 +1412,8 @@ fn a_dp_pool_drained_at_start_is_empty_until_a_replica_joins() {
         Some(WorkerEvent::Removed {
             pool: 0,
             worker: WorkerId(0),
-            killed: false
+            killed: false,
+            preemptions: 0
         })
     );
     assert_eq!(out.time, 10.0);
