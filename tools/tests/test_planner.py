@@ -626,6 +626,30 @@ def test_replace_delay():
     assert P.replace_delay_s(cfg, 16e9) == pytest.approx(15 + 120 + 8 + 35 - 120)
 
 
+def test_weight_load_mirrors_driver():
+    """Per-GPU deser up to the host cap, k copies per instance; streaming = k fetches."""
+    p5 = {"gpus": 8, "weight_source_gbps": 1000.0}
+    two = {"gpus": 2, "weight_source_gbps": 1000.0}
+    nw = {"deser_gbps": 40.0, "deser_gbps_per_gpu": 4.0, "weight_source": {"per_client_gbps": "catalog"}}
+    B = 10e9  # 80 Gbit
+    # One TP2 replica on a 2-GPU instance: D = 2 x 4 = 8 Gbps -> 10 s; 4 TP2 replicas on 8 GPUs:
+    # D = 32 Gbps, 4 copies -> 10 s (each flow at D/4); TP8: D = min(40, 32) -> 2.5 s.
+    assert P.weight_load_s(nw, {"tp": 2}, two, B) == pytest.approx(10.0)
+    assert P.weight_load_s(nw, {"tp": 2}, p5, B) == pytest.approx(10.0)
+    assert P.weight_load_s(nw, {"tp": 8}, p5, B) == pytest.approx(2.5)
+    # per_instance sensitivity: every instance deserializes at the 40 Gbps host cap.
+    assert P.weight_load_s(dict(nw, deser_scope="per_instance"), {"tp": 2}, two, B) == pytest.approx(2.0)
+    # download_then_deser: one fetch (per-client 8 Gbps -> 10 s) then 4 copies at 32 Gbps.
+    dd = dict(nw, loader="download_then_deser", weight_source={"per_client_gbps": 8.0})
+    assert P.weight_load_s(dd, {"tp": 2}, p5, B) == pytest.approx(10.0 + 4 * 80 / 32)
+    # Streaming with a binding per-client 8 Gbps: 4 fetches share it -> 4 x 10 s.
+    st = dict(nw, weight_source={"per_client_gbps": 8.0})
+    assert P.weight_load_s(st, {"tp": 2}, p5, B) == pytest.approx(40.0)
+    # Defaults: auto per-GPU = 34.4 x 1.1/4.3 = 8.8 Gbps (1.1 GB/s).
+    assert P.weight_load_s({"weight_source": {"per_client_gbps": 1000.0}}, {"tp": 1}, {"gpus": 1}, B) \
+        == pytest.approx(80 / 8.8)
+
+
 # ----------------------------------------------------------------- D: per-role engines
 PD_SEARCH = """[search]
 pd_ratio = ["1:1"]
@@ -735,7 +759,7 @@ def test_examples_use_lifecycle_defaults(tmp_path):
     for _, cfg in _plan_cfgs(tmp_path / "ff"):
         assert cfg["lifecycle"] == {"pending_s": 15.0, "boot_s": 120.0, "init_s": 35.0, "promotion_latency_s": 5.0,
                                     "standby_weights_resident": True}
-        assert cfg["network"] == {"deser_gbps": 40.0, "handoff_protocol": "auto", "weight_source": {"per_client_gbps": "catalog", "aggregate_gbps": "inf"}}
+        assert cfg["network"] == {"deser_gbps": 34.4, "handoff_protocol": "auto", "weight_source": {"per_client_gbps": "catalog", "aggregate_gbps": "inf"}}
     lh = P.load_spec(ROOT / "experiments/examples/lh_tiny.toml")
     assert lh["lifecycle"]["init_s"] == [35.0] and lh["network"]["weight_source_per_client_gbps"] == ["per_instance"]
     cx = P.build_context(lh, _opts(tmp_path))

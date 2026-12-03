@@ -33,23 +33,77 @@ def notice_lead_s(cfg: dict) -> float:
 RUN_LIFECYCLE_DEFAULTS = {"pending_s": 0.0, "boot_s": 120.0, "init_s": 90.0}
 
 
-RUN_DESER_GBPS = 40.0
+# run.v2 [network] defaults (spotlab/src/driver/config.rs): deser host cap 4.3 GB/s, auto per-GPU
+# rate = host cap x 1.1/4.3 (DESER_CAL_*), per-client fallback 48 Gbps.
+RUN_DESER_GBPS = 34.4
+RUN_DESER_PER_GPU_FRAC = 1.1 / 4.3
+RUN_WEIGHT_SOURCE_GBPS = 48.0
+
+
+def _provider_types(cfg: dict) -> dict:
+    try:
+        doc = tomllib.loads(Path(cfg["provider"]).read_text())
+    except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError):
+        return {}
+    return {t["name"]: t for t in doc.get("instance_type", []) if "name" in t}
+
+
+def weight_load_s(nw: dict, role: dict, itype: Optional[dict], weight_bytes: float) -> float:
+    """Uncontended weight-load seconds of one instance, mirroring the driver (build/mod.rs; the
+    NIC edges are left out): k = replicas per instance replicas of `tp` GPUs; deser rate D =
+    min(deser_gbps, k*tp * per-GPU rate) (deser_scope "per_instance" or unknown GPUs: deser_gbps);
+    "streaming": k fetches of the bytes, each at min(per-client/k, single-flow x streams,
+    aggregate/k, D/k); "download_then_deser": one fetch at min(per-client, single-flow x streams,
+    aggregate), then k * bytes / D. Network terms x transport_efficiency; deser is not."""
+    if weight_bytes <= 0:
+        return 0.0
+    gb = weight_bytes * 8.0 / 1e9  # Gbit
+    eff = float(nw.get("transport_efficiency", 1.0))
+    tp = int(role.get("tp", 1))
+    gpus = int(itype["gpus"]) if itype and "gpus" in itype else None
+    k = max(1, int(role.get("replicas_per_instance") or (gpus // tp if gpus else 1)))
+    host = float(nw.get("deser_gbps", RUN_DESER_GBPS))
+    pg = nw.get("deser_gbps_per_gpu", "auto")
+    pg = host * RUN_DESER_PER_GPU_FRAC if pg == "auto" else float(pg)
+    if nw.get("deser_scope", "per_gpu") == "per_instance" or gpus is None:
+        D = host
+    else:
+        D = min(host, min(k * tp, gpus) * pg)
+    ws = nw.get("weight_source") or {}
+    pc = ws.get("per_client_gbps", "catalog")
+    if pc == "catalog":
+        pc = float((itype or {}).get("weight_source_gbps", RUN_WEIGHT_SOURCE_GBPS)) if itype else None
+    pc = float(pc) * eff if isinstance(pc, (int, float)) else None
+    ag = ws.get("aggregate_gbps")
+    ag = float(ag) * eff if isinstance(ag, (int, float)) else math.inf
+    sf = None
+    ip = ((itype or {}).get("single_flow_gbps") or {}).get("ip")
+    if ip is not None:
+        st = nw.get("parallel_streams", "auto")
+        st = max(1, math.ceil(weight_bytes / 1e9 / 4.0)) if st == "auto" else int(st)
+        sf = float(ip) * st * eff
+    loader = nw.get("loader", "streaming")
+    if loader == "download_then_deser":
+        net = min(x for x in (pc, sf, ag) if x is not None)
+        return (gb / net if math.isfinite(net) else 0.0) + k * gb / D
+    rate = min(x for x in (None if pc is None else pc / k, sf, ag / k, D / k) if x is not None)
+    return gb / rate
 
 
 def replace_delay_s(cfg: dict, weight_bytes: float) -> float:
     """APPROXIMATION for reference statistics: seconds a killed slot stays empty = pending + boot
-    + weight load (bytes at the slowest numeric rate among per-client source, aggregate source and
-    deserialization; uncontended) + init, minus the notice lead when the candidate replaces at the
-    notice. "catalog" per-client rates are unknown here and ignored (the deser rate bounds)."""
+    + weight load (`weight_load_s`, uncontended; the slowest role's instance) + init, minus the
+    notice lead when the candidate replaces at the notice. Instance types come from the provider
+    catalog; without one, deserialization runs at deser_gbps and "catalog" per-client rates are
+    ignored."""
     lc = dict(RUN_LIFECYCLE_DEFAULTS, **{k: v for k, v in (cfg.get("lifecycle") or {}).items() if k in RUN_LIFECYCLE_DEFAULTS})
     nw = cfg.get("network") or {}
-    ws = nw.get("weight_source") or {}
-    rates = [float(nw.get("deser_gbps", RUN_DESER_GBPS))]
-    rates += [float(v) for v in (ws.get("per_client_gbps"), ws.get("aggregate_gbps")) if isinstance(v, (int, float))]
-    eff = float(nw.get("transport_efficiency", 1.0))
-    load = weight_bytes * 8.0 / 1e9 / (min(rates) * eff) if weight_bytes > 0 else 0.0
+    cand = cfg.get("candidate") or {}
+    roles = [cand[r] for r in ("aggregated", "prefill", "decode") if isinstance(cand.get(r), dict)] or [{}]
+    types = _provider_types(cfg) if any("instance_type" in r for r in roles) else {}
+    load = max(weight_load_s(nw, r, types.get(r.get("instance_type")), weight_bytes) for r in roles)
     d = float(lc["pending_s"]) + float(lc["boot_s"]) + load + float(lc["init_s"])
-    if (cfg.get("candidate") or {}).get("replace_at") == "notice":
+    if cand.get("replace_at") == "notice":
         d = max(0.0, d - notice_lead_s(cfg))
     return round(d, 3)
 

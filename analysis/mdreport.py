@@ -305,7 +305,7 @@ def write(ctx: Context, out: Path, figures: Optional[Dict[str, dict]] = None, fi
     rob = C.robustness(ctx)
     L.append("## Robustness (F7)\n")
     if len(rob):
-        L.append(md_table(rob, ["headline_cell", "alternative", "c_A", "c_F", "regret", "decision_agrees", "sign_agrees", "robust"]))
+        L.append(md_table(rob, ["headline_cell", "alternative", "c_A", "c_F", "regret", "decision_agrees", "sign_agrees", "robust", "status", "note"]))
         rob.to_csv(tables / "robustness.csv", index=False)
     else:
         L.append("_No robustness alternatives in the ledger._\n")
