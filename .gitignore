@@ -24,19 +24,19 @@ examples/dsv4_decode_tpot_sweep.rs
 /data/
 
 # AISim checkout (tools/fetch_aisim.sh)
-/third_party/
+/third_party
 # Local Python virtualenvs (AISim build for step-0 coverage; see tools/coverage/README.md)
-/.venvs/
+/.venvs
 
 # Python tooling
 __pycache__/
 .pytest_cache/
 
 # Shared cargo cache and per-worktree copied binaries (tools/cargo_shared.sh)
-/target-shared/
-/target-sim/
-/.sccache/
-/bin/
+/target-shared
+/target-sim
+/.sccache
+/bin
 # Planner outputs and run artifacts (python -m tools.planner)
 /plans/
 /runs/
