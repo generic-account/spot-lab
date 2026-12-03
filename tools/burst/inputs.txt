@@ -1,0 +1,49 @@
+# data/ paths (relative to data/) that the burst dataset `spotlab-inputs` must hold for the
+# experiments/f1f2_v3_llama70b_bf16.toml pipeline: plan --stage shapes, size, plan --stage main,
+# run (AISim timing: --timing-dir data/timing/specs --systems <systems root below>, --no-refstats).
+# Staged by tools/burst/stage_inputs.sh (symlinks dereferenced). One path per line; text after
+# the path is a comment. Provider, model, catalog and defaults are tracked files, not data/.
+# data/lifecycle/lifecycle_constants.json is only read by tests (inputs-tests.txt).
+
+# Workload: [workload].file of the spec.
+workloads/mooncake-conversation.c131072.jsonl          # planner workload stats (rate, splice); spotlab-run arrivals
+workloads/mooncake-conversation.c131072.meta.json      # planner: context histogram and splice duration (<file>.meta.json)
+
+# Environment: [environment].process.fit of the spec.
+env/fit_pooled.json                                    # planner cells (regime_compound_k2 shape); spotlab-run eviction process
+
+# Coverage: the planner's default --coverage (<data-root>/data/coverage/{coverage,long_context}.json).
+coverage/coverage.json                                 # planner feasibility, measured_frac, spec sha256 per (hardware, tp)
+coverage/long_context.json                             # planner long-context extension (default coverage input)
+
+# Compiled AISim specs (--timing-dir): planner checks <sha>.bin exists and writes it into
+# [engine].spec; spotlab-run loads it. One per feasible (GPU, TP) of the shapes stage (9 shapes).
+# 2026-12-03: only the two H100 specs exist in data/; the others must be compiled first
+# (tools/aisim_probe/compile_spec.py), and stage_inputs.sh refuses until they exist.
+timing/specs/98cb898703e19bca.bin                      # p5.48xlarge   H100 TP4
+timing/specs/76c7ab3dff63c7f1.bin                      # p5.48xlarge   H100 TP8
+timing/specs/02a27454843415a7.bin                      # p5en.48xlarge H200 TP2
+timing/specs/00e92eeb721969ee.bin                      # p5en.48xlarge H200 TP4
+timing/specs/34fca0d3faf34518.bin                      # p5en.48xlarge H200 TP8
+timing/specs/d539e7b8c16658d9.bin                      # g6e.48xlarge  L40S TP8
+timing/specs/bd5d0f6e0b4ac773.bin                      # g7e.24/48xlarge RTX PRO 6000 TP4
+timing/specs/3486ee9825fdd833.bin                      # g7e.48xlarge  RTX PRO 6000 TP8
+
+# AISim systems root (--systems; written into [engine].systems, read by spotlab-run's AISim
+# pricer). Shared top-level files whole, plus the data of the four GPUs above; the other
+# GPUs' data (b200, b300, gb200, gb300, a100, b60: ~140 MB) is left out.
+vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f/perf_data_reuse_manifest.yaml   # AISim cross-backend reuse allowlist
+vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f/attention_lane_defaults.yaml    # AISim attention lane defaults
+vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f/query_versions.yaml             # AISim data versions per query
+vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f/silicon_sample.csv              # AISim silicon sample
+vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f/profiles                        # AISim model profiles
+vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f/support_matrix                  # AISim support matrix (per GPU)
+vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f/fpe_support_matrix              # AISim FPE support matrix
+vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f/h100_sxm.yaml                   # AISim H100 system
+vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f/h200_sxm.yaml                   # AISim H200 system
+vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f/l40s.yaml                       # AISim L40S system
+vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f/rtx_pro_6000_server.yaml        # AISim RTX PRO 6000 system
+vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f/data/h100_sxm                   # AISim H100 op latencies (32 MB)
+vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f/data/h200_sxm                   # AISim H200 op latencies (31 MB)
+vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f/data/l40s                       # AISim L40S op latencies (15 MB)
+vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f/data/rtx_pro_6000_server        # AISim RTX PRO 6000 op latencies (23 MB)

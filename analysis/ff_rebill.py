@@ -168,6 +168,9 @@ def expand(df: pd.DataFrame) -> pd.DataFrame:
             p = Path(row["run_dir"]) / "run.toml"
             if p.exists():
                 cfg = tomllib.loads(p.read_text())
+                provider = p.with_name("provider.toml")
+                if provider.is_file():
+                    cfg["provider"] = str(provider)
         for s in sibs:
             if str(row.get("status")) == "ok" and cfg is not None:
                 extra.append(rebill_row(row, cfg, s["candidate_key"], s["table"]))

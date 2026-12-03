@@ -21,6 +21,8 @@
 """
 from __future__ import annotations
 
+import filecmp
+import heapq
 import json
 import math
 import os
@@ -29,12 +31,21 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
+import tomli_w
+
+from tools.common.keyhash import key_hash
+
+from .ids import _fmt_float, canonical_json
+
 DEFAULT_BIN = "bin/spotlab-run"  # relative to a checkout (tools/cargo_shared.sh copies builds there)
+CHECKOUT_ROOT = Path(__file__).resolve().parents[2]
 
 INFEASIBLE_PATTERNS = [
     (re.compile(r"do not pack|must divide", re.I), "packing"),
@@ -44,6 +55,14 @@ INFEASIBLE_PATTERNS = [
 
 class BudgetExceeded(Exception):
     pass
+
+
+class RunMergeError(ValueError):
+    pass
+
+
+class BinaryMismatch(RuntimeError):
+    """The spotlab-run binary is not the one the plan's sizing.json was measured with."""
 
 
 @dataclass
@@ -61,6 +80,10 @@ class RunnerOptions:
     cwd: Optional[Path] = None
     poll_s: float = 0.2
     log: Callable[[str], None] = field(default=lambda s: print(s, file=sys.stderr, flush=True))
+    root: Optional[Path] = None
+    data_root: Optional[Path] = None
+    shard: Optional[tuple[int, int]] = None
+    only: Optional[str] = None  # "failure_free" | "failure": run one phase only (sharded budget gate)
 
 
 # ------------------------------------------------------------------------------ plan / index
@@ -82,6 +105,96 @@ def read_index(runs_dir: Path) -> Dict[str, dict]:
 def append_index(runs_dir: Path, entry: dict) -> None:
     with open(Path(runs_dir) / "index.jsonl", "a") as f:
         f.write(json.dumps(entry, sort_keys=True) + "\n")
+
+
+def parse_shard(value: str) -> tuple[int, int]:
+    try:
+        i, n = map(int, value.split("/"))
+        if 0 <= i < n:
+            return i, n
+    except ValueError:
+        pass
+    raise ValueError(f"shard must be I/N with 0 <= I < N, not {value!r}")
+
+
+def _line_cost(line: dict) -> Optional[float]:
+    """Relative cost of a plan line: its ``estimated_wall_s`` when the planner wrote one, else its
+    horizon (the budget model is linear in horizon at one sec_per_sim_hour, so the rate cancels)."""
+    for k in ("estimated_wall_s", "horizon_s"):
+        v = line.get(k)
+        if isinstance(v, (int, float)) and math.isfinite(v) and v > 0:
+            return float(v)
+    return None
+
+
+def shard_lines(lines: List[dict], shard: tuple[int, int]) -> List[dict]:
+    """The lines of shard ``I/N``: a pure function of plan.jsonl (never of the runs index, the
+    run order or the host), so a re-run or a preempted task's rerun gets the same set.
+
+    Runnable (``planned``) lines are sorted by planner_key and assigned greedily, largest cost
+    first, to the least-loaded shard (LPT; ties by shard index, so equal costs degrade to
+    round-robin over the sorted keys). Without any cost, plain round-robin over the sorted keys.
+    Unsupported lines go to no shard. Failure runs may land on another shard than their
+    failure-free run; `merge_runs` applies the failure-free-infeasible skip across shards."""
+    i, n = shard
+    planned = sorted((l for l in lines if l["status"] == "planned"), key=lambda l: l["planner_key"])
+    costs = {l["planner_key"]: _line_cost(l) for l in planned}
+    known = [c for c in costs.values() if c is not None]
+    if known:
+        typical = statistics.median(known)
+        loads = [(0.0, j) for j in range(n)]
+        keys = set()
+        for cost, key in sorted(((costs[l["planner_key"]] or typical, l["planner_key"]) for l in planned),
+                                key=lambda p: (-p[0], p[1])):
+            load, j = heapq.heappop(loads)
+            if j == i:
+                keys.add(key)
+            heapq.heappush(loads, (load + cost, j))
+    else:
+        keys = {l["planner_key"] for l in planned[i::n]}
+    return [l for l in lines if l["planner_key"] in keys]
+
+
+def _local_root(given: Optional[Path], recorded: Optional[str], fallback: Path, probe: str) -> Path:
+    """The local root for a recorded plan root: the explicit one, else the recorded root when it
+    still exists here (same host: no relocation), else ``fallback``."""
+    if given is not None:
+        return Path(given).resolve()
+    if recorded and (Path(recorded) / probe).exists():
+        return Path(recorded).resolve()
+    return Path(fallback).resolve()
+
+
+def relocate_paths(value, prefixes: list[tuple[Path, Path]]):
+    """Rewrite absolute path prefixes in parsed TOML values (``prefixes`` longest first)."""
+    if isinstance(value, dict):
+        return {k: relocate_paths(v, prefixes) for k, v in value.items()}
+    if isinstance(value, list):
+        return [relocate_paths(v, prefixes) for v in value]
+    if isinstance(value, str) and value.startswith("/"):
+        p = Path(value)
+        for old, new in prefixes:
+            if p.is_relative_to(old):
+                return value if old == new else str(new / p.relative_to(old))
+    return value
+
+
+def path_prefixes(options: dict, root: Path, data_root: Path, plan_dir: Optional[Path] = None) -> list:
+    """(recorded prefix, local prefix) pairs, longest recorded prefix first: the plan's own output
+    dir, the physical data/ dir (run configs hold resolved paths, so data/ may be a symlink
+    target outside either root), <data_root>/data, the repo root and the data root."""
+    pairs = []
+    if plan_dir is not None and options.get("out"):
+        pairs.append((Path(options["out"]), plan_dir))
+    if options.get("data_dir"):
+        pairs.append((Path(options["data_dir"]), (data_root / "data").resolve()))
+    if options.get("data_root"):
+        pairs.append((Path(options["data_root"]) / "data", (data_root / "data").resolve()))
+    if options.get("root"):
+        pairs.append((Path(options["root"]), root))
+    if options.get("data_root"):
+        pairs.append((Path(options["data_root"]), data_root))
+    return sorted(pairs, key=lambda pair: -len(pair[0].parts))
 
 
 def is_done(e: Optional[dict], retry_errors: bool) -> bool:
@@ -158,6 +271,182 @@ def ff_infeasible(index: Dict[str, dict]) -> set:
     return out
 
 
+ENV_ID_SECTIONS = ("environment", "lifecycle", "network", "provider")  # Rust manifest.rs env_id
+
+
+def _rust_float(x: float) -> str:
+    """serde_json's float text (ryu): like ids._fmt_float, except that ryu keeps decimal notation
+    down to 1e-5 where Python's repr switches to an exponent below 1e-4 (2e-05 -> "0.00002")."""
+    s = _fmt_float(x)
+    if "e" in s:
+        m, e = s.split("e")
+        if int(e) == -5:
+            return ("-" if m.startswith("-") else "") + "0.0000" + m.lstrip("-").replace(".", "")
+    return s
+
+
+def _rust_canonical(v) -> str:
+    if isinstance(v, float):
+        return _rust_float(v)
+    if isinstance(v, (list, tuple)):
+        return "[" + ",".join(_rust_canonical(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{" + ",".join(json.dumps(str(k), ensure_ascii=False) + ":" + _rust_canonical(v[k]) for k in sorted(v)) + "}"
+    return canonical_json(v)
+
+
+def rust_id_of(v) -> str:
+    """spotlab-run's id of a parsed TOML (manifest.rs `id_of(&canonical_json(raw))`). Differs from
+    `ids.id_of` (the planner's keys) for floats in [1e-5, 1e-4); see `_rust_float`."""
+    return f"{key_hash(0, [_rust_canonical(v)]):016x}"
+
+
+def _restore_identity(work: Path, manifest: dict, original_text: str) -> Optional[str]:
+    """Give a run executed from ``relocated.toml`` the identity of the planned TOML.
+
+    spotlab-run hashes the whole parsed TOML (``run_id``) and its environment sections
+    (``env_id``), paths included, so the relocated file gets different ids. `rust_id_of`
+    mirrors Rust's (canonical JSON + key_hash). It is checked on the file Rust actually hashed (it must
+    reproduce both ids Rust wrote), then applied to the planned file. ``run.toml`` is
+    replaced by the planned text, and the run dir also keeps ``relocated.toml``. Returns an error
+    message (the run is then recorded as failed) when Python and Rust disagree."""
+    executed = tomllib.loads((work / "relocated.toml").read_text())
+    original = tomllib.loads(original_text)
+    env = lambda cfg: {k: cfg.get(k, {}) for k in ENV_ID_SECTIONS}  # noqa: E731
+    if manifest.get("run_id") != rust_id_of(executed) or manifest.get("env_id") != rust_id_of(env(executed)):
+        return (f"relocation: rust_id_of {rust_id_of(executed)}/{rust_id_of(env(executed))} != spotlab-run "
+                f"run_id/env_id {manifest.get('run_id')}/{manifest.get('env_id')} for relocated.toml; "
+                "cannot restore the planned run identity")
+    manifest.update(run_id=rust_id_of(original), env_id=rust_id_of(env(original)),
+                    relocated={"run_id": rust_id_of(executed), "env_id": rust_id_of(env(executed))})
+    (work / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    (work / "run.toml").write_text(original_text)
+    return None
+
+
+def _skipped_entry(key: str, meta: dict, status: str) -> dict:
+    return {"planner_key": key, "meta": meta, "run_id": None, "dir": None,
+            "status": status, "reason": "failure-free run infeasible"}
+
+
+# Index fields and run-dir files that differ between two executions of the same deterministic run
+# (host paths, wall clock, the worker-specific relocated config); ignored when comparing duplicates.
+VOLATILE_ENTRY_KEYS = ("wall_s", "plan_dir", "reason", "exit_code")
+VOLATILE_FILES = ("timing.json", "stderr.log", "relocated.toml", "status.json")
+
+
+def _comparable_entry(entry: dict) -> dict:
+    out = {k: v for k, v in entry.items() if k not in VOLATILE_ENTRY_KEYS}
+    if entry.get("status") != "error":
+        out["reason"] = entry.get("reason")  # skip reasons are deterministic; error tails are not
+    return out
+
+
+def _same_run_dir(a: Path, b: Path) -> bool:
+    files = {p.relative_to(a) for p in a.rglob("*") if p.is_file() and p.name not in VOLATILE_FILES}
+    if files != {p.relative_to(b) for p in b.rglob("*") if p.is_file() and p.name not in VOLATILE_FILES}:
+        return False
+    for rel in files:
+        if rel.name == "manifest.json":
+            ma, mb = (json.loads((d / rel).read_text()) for d in (a, b))
+            ma.pop("relocated", None)
+            mb.pop("relocated", None)
+            if ma != mb:
+                return False
+        elif not filecmp.cmp(a / rel, b / rel, shallow=False):
+            return False
+    return True
+
+
+def merge_runs(out: Path, sources: List[Path], plan_dir: Optional[Path] = None) -> dict:
+    """Merge the runs dirs of plan shards (``run --shard``) into a new runs dir ``out`` that the
+    analysis reads as if one runner had produced it.
+
+    Per planner key, the latest index entry of each source is taken with the artifacts it points
+    to. A key present in several sources must agree, up to `VOLATILE_ENTRY_KEYS` and
+    `VOLATILE_FILES` (a rerun of a preempted task repeats deterministic runs); a finished
+    entry (ok / infeasible) supersedes an ``error`` one; anything else is a conflict and nothing
+    is written. As in a single runner, failure runs of a candidate whose failure-free run was
+    infeasible (possibly on another shard) become skipped entries without artifacts. Each
+    entry's ``plan_dir`` is set to ``plan_dir`` (default: ``<out>/../plan`` when it holds
+    plan.jsonl; otherwise the key is dropped and analysis falls back to that sibling)."""
+    out = Path(out).absolute()
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise RunMergeError(f"{out}: merge output must be empty or absent")
+    entries: Dict[str, tuple] = {}
+    owners: Dict[Path, str] = {}
+    superseded = 0
+    for src in sources:
+        src = Path(src).resolve()
+        if not (src / "index.jsonl").is_file():
+            raise RunMergeError(f"{src}: missing index.jsonl")
+        for key, entry in read_index(src).items():
+            artifacts = None
+            if entry.get("dir"):
+                rel = Path(entry["dir"])
+                if rel.is_absolute() or ".." in rel.parts:
+                    raise RunMergeError(f"{src}: invalid run directory {entry['dir']!r}")
+                artifacts = src / rel
+                if not artifacts.is_dir():
+                    raise RunMergeError(f"{src}: missing run directory {entry['dir']!r} of {key}")
+                if owners.setdefault(rel, key) != key:
+                    raise RunMergeError(f"run directory {entry['dir']!r} is shared by planner keys {owners[rel]} and {key}")
+            if key not in entries:
+                entries[key] = (entry, artifacts, src)
+                continue
+            prev, prev_artifacts, prev_src = entries[key]
+            prev_done, done = is_done(prev, False) and prev["status"] != "error", is_done(entry, False) and entry["status"] != "error"
+            if prev_done and not done:
+                superseded += 1
+                continue
+            if done and not prev_done:
+                superseded += 1
+                entries[key] = (entry, artifacts, src)
+                continue
+            same = _comparable_entry(prev) == _comparable_entry(entry) and (
+                (prev_artifacts is None and artifacts is None)
+                or (prev_artifacts is not None and artifacts is not None and _same_run_dir(prev_artifacts, artifacts)))
+            if not same:
+                raise RunMergeError(f"conflicting results for planner key {key} in {prev_src} and {src}")
+
+    # Seed-independent failure-free infeasibility (arch §10.1), across shards.
+    infeasible: Dict[tuple, str] = {}
+    for key in sorted(entries):
+        for group in ff_infeasible({key: entries[key][0]}):
+            infeasible.setdefault(group, entries[key][0]["status"])
+
+    if plan_dir is None:
+        default = out.parent / "plan"
+        plan_dir = default if (default / "plan.jsonl").is_file() else None
+    elif not (Path(plan_dir) / "plan.jsonl").is_file():
+        raise RunMergeError(f"{plan_dir}: not a plan dir (no plan.jsonl)")
+    counts: Dict[str, int] = {}
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=f".{out.name}-") as tmp:
+        stage = Path(tmp) / "runs"
+        stage.mkdir()
+        with (stage / "index.jsonl").open("w") as index:
+            for key in sorted(entries):
+                entry, artifacts, _ = entries[key]
+                meta = entry.get("meta") or {}
+                status = infeasible.get((meta.get("candidate_key"), meta.get("ff_cell")))
+                if status and meta.get("mode") != "failure_free" and entry.get("reason") != "failure-free run infeasible":
+                    entry, artifacts = _skipped_entry(key, meta, status), None
+                entry = {k: v for k, v in entry.items() if k != "plan_dir"}
+                if plan_dir is not None:
+                    entry["plan_dir"] = str(Path(plan_dir).resolve())
+                if artifacts is not None:
+                    shutil.copytree(artifacts, stage / entry["dir"], symlinks=True)
+                index.write(json.dumps(entry, sort_keys=True) + "\n")
+                st = str(entry.get("status", "")).split("(")[0]
+                counts[st] = counts.get(st, 0) + 1
+        if out.exists():
+            out.rmdir()
+        stage.rename(out)
+    return {"n_runs": len(entries), "counts": counts, "superseded_errors": superseded,
+            "plan_dir": str(Path(plan_dir).resolve()) if plan_dir is not None else None}
+
+
 def budget_report(lines: List[dict], index: Dict[str, dict], runs_dir: Path, cpu_hours: Optional[float],
                   default_spsh: Optional[float]) -> dict:
     """Spent = wall time of every finished run (incl. candidates later removed by reduction);
@@ -221,6 +510,7 @@ class _Running:
     est_mb: float
     t0: float
     err_f: object
+    original_config: Optional[str]
 
 
 class Runner:
@@ -232,6 +522,23 @@ class Runner:
         if not pj.exists() and (Path(opts.plan_dir) / "shapes.json").exists():
             pj = Path(opts.plan_dir) / "shapes.json"  # `size` before the main plan (search-v3 §3.11)
         self.plan_summary = json.loads(pj.read_text())
+        po = self.plan_summary.get("options") or {}
+        self.root = _local_root(opts.root, po.get("root"), CHECKOUT_ROOT, "providers")
+        self.data_root = _local_root(opts.data_root, po.get("data_root"),
+                                     Path(os.environ.get("SPOTLAB_DATA_ROOT") or self.root), ".")
+        self.prefixes = path_prefixes(po, self.root, self.data_root, Path(opts.plan_dir).resolve())
+        self.relocated = any(old != new for old, new in self.prefixes)
+
+    def _needs_relocation(self, lines: List[dict]) -> bool:
+        """Whether any planned run config holds a path that relocation rewrites."""
+        if not self.relocated:
+            return False
+        for l in lines:
+            if l["status"] == "planned":
+                cfg = tomllib.loads((Path(self.o.plan_dir) / l["toml"]).read_text())
+                if relocate_paths(cfg, self.prefixes) != cfg:
+                    return True
+        return False
 
     # -- budget / reduction
     def _budget(self) -> dict:
@@ -249,6 +556,11 @@ class Runner:
                    f"({rep['unmeasured_runs']} unmeasured) vs {rep['budget_s']:.0f}s")
         if rep["fits"] or self.o.ignore_budget:
             return lines
+        if self._needs_relocation(lines):
+            # Re-planning here would write this host's paths into the TOMLs, changing every
+            # planner key / run id: reduce where the plan was made (or run --ignore-budget).
+            raise BudgetExceeded("over budget, and the plan was made on another host: apply the reduction "
+                                 "rules there (python -m tools.planner run/budget) or pass --ignore-budget")
         failure_seen = any(e.get("status") == "ok" and (e.get("meta") or {}).get("mode") != "failure_free"
                            for e in index.values())
         if failure_seen:
@@ -260,7 +572,7 @@ class Runner:
         for i in range(1, len(rules) + 1):
             opts = P.Options(**{k: (Path(v) if k in ("root", "data_root", "out", "timing_dir", "systems", "sizing",
                                                      "spotlab_bin") and v else v)
-                                for k, v in po.items() if k != "coverage"},
+                                for k, v in po.items() if k not in ("coverage", "data_dir")},
                              coverage=[Path(p) for p in po["coverage"]] if po.get("coverage") is not None else None)
             P.plan(Path(self.plan_summary["spec"]), opts, reduction=rules[:i])
             self.plan_summary = json.loads((Path(self.o.plan_dir) / "plan.json").read_text())
@@ -279,10 +591,23 @@ class Runner:
             shutil.rmtree(work)
         work.mkdir(parents=True)
         toml = (Path(self.o.plan_dir) / line["toml"]).resolve()
+        original = None
+        if self.relocated:
+            raw = toml.read_text()
+            cfg = tomllib.loads(raw)
+            relocated = relocate_paths(cfg, self.prefixes)
+            if relocated != cfg:
+                original = raw
+                toml = work / "relocated.toml"
+                toml.write_text(tomli_w.dumps(relocated))
         err_f = open(work / "stderr.log", "w")
-        proc = subprocess.Popen([str(Path(self.o.bin).resolve()), str(toml), str(work.resolve())],
-                                stdout=subprocess.DEVNULL, stderr=err_f, cwd=str(self.o.cwd or Path.cwd()))
-        return _Running(line, proc, work, est_mb, time.time(), err_f)
+        try:
+            proc = subprocess.Popen([str(Path(self.o.bin).resolve()), str(toml.resolve()), str(work.resolve())],
+                                    stdout=subprocess.DEVNULL, stderr=err_f, cwd=str(self.o.cwd or self.root))
+        except OSError:
+            err_f.close()
+            raise
+        return _Running(line, proc, work, est_mb, time.time(), err_f, original)
 
     def _finish(self, r: _Running, rc: int) -> dict:
         r.err_f.close()
@@ -292,7 +617,15 @@ class Runner:
                  "plan_dir": str(Path(self.o.plan_dir).resolve())}
         stderr = (r.work / "stderr.log").read_text(errors="replace")
         if rc == 0 and (r.work / "manifest.json").exists():
-            m = json.loads((r.work / "manifest.json").read_text())
+            manifest = r.work / "manifest.json"
+            m = json.loads(manifest.read_text())
+            if r.original_config is not None:
+                relocation_error = _restore_identity(r.work, m, r.original_config)
+                if relocation_error:
+                    rc = -1
+                    stderr += f"\nerror: {relocation_error}\n"
+                    (r.work / "stderr.log").write_text(stderr)
+        if rc == 0 and (r.work / "manifest.json").exists():
             run_id = m["run_id"]
             if m.get("candidate_id") != meta.get("candidate_key"):
                 entry["warning"] = f"candidate_id {m.get('candidate_id')} != planner candidate_key {meta.get('candidate_key')}"
@@ -300,6 +633,14 @@ class Runner:
             if status == "ok" and meta.get("mode") == "failure_free":
                 s = json.loads((r.work / "summary.json").read_text())
                 status = runtime_infeasible(s) or "ok"
+                if status == "ok":
+                    executed = r.work / ("relocated.toml" if r.original_config is not None else "run.toml")
+                    if executed.is_file():
+                        provider = tomllib.loads(executed.read_text()).get("provider")
+                        if provider:
+                            src = Path(self.o.cwd or self.root) / provider
+                            if src.is_file():
+                                shutil.copyfile(src, r.work / "provider.toml")
             dest = self.o.runs_dir / run_id
             if dest.exists():
                 shutil.rmtree(dest)
@@ -355,8 +696,7 @@ class Runner:
             ff_cands = [em.get("candidate_key")] + [s.get("candidate_key") for s in em.get("ff_siblings") or []]
             if (em.get("mode") == "failure_free" and meta["candidate_key"] in ff_cands
                     and em.get("cell") == meta.get("ff_cell") and str(e.get("status", "")).startswith("infeasible")):
-                entry = {"planner_key": line["planner_key"], "meta": meta, "run_id": None, "dir": None,
-                         "status": e["status"], "reason": "failure-free run infeasible"}
+                entry = _skipped_entry(line["planner_key"], meta, e["status"])
                 append_index(self.o.runs_dir, entry)
                 index[line["planner_key"]] = entry
                 self.o.log(f"[{e['status']}] {meta['mode']} rep {meta['rep']} {line['planner_key']} (failure-free infeasible)")
@@ -366,32 +706,45 @@ class Runner:
     def run(self) -> dict:
         if not Path(self.o.bin).exists():
             raise FileNotFoundError(f"spotlab-run not found at {self.o.bin} (build: cargo build --profile sim -p spotlab --bin spotlab-run)")
+        if expected := self.plan_summary.get("spotlab_run_sha256"):
+            from .sizing import file_sha256
+
+            if file_sha256(self.o.bin) != expected:
+                raise BinaryMismatch(f"spotlab-run at {self.o.bin} has sha256 {file_sha256(self.o.bin)}, but the plan "
+                                     f"was sized with {expected}: run with that binary, or re-size and re-plan")
+        (self.o.runs_dir / "index.jsonl").touch(exist_ok=True)
         index = read_index(self.o.runs_dir)
         lines = load_plan(self.o.plan_dir)
+        sharded = self.o.shard is not None and self.o.shard[1] > 1
+        if self.o.only not in (None, "failure_free", "failure"):
+            raise ValueError(f"only must be 'failure_free' or 'failure', not {self.o.only!r}")
+        if sharded:
+            lines = shard_lines(lines, self.o.shard)
+            self.o.log("running a fixed shard: no budget reduction here (gate with --only and `budget`, docs/burst.md)")
         unsupported = [l for l in lines if l["status"] != "planned"]
         if unsupported:
             self.o.log(f"skipping {len(unsupported)} unsupported runs ({unsupported[0]['reason']})")
 
         def todo(mode_ff: bool):
-            return [l for l in load_plan(self.o.plan_dir) if l["status"] == "planned"
+            return [l for l in lines if l["status"] == "planned"
                     and (l["mode"] == "failure_free") == mode_ff and not is_done(index.get(l["planner_key"]), self.o.retry_errors)]
 
-        ff = todo(True)
+        ff = todo(True) if self.o.only != "failure" else []
         if ff:
             rep = self.check_budget(lines, index)
             if not rep["fits"] and rep["unmeasured_runs"] == 0 and not self.o.ignore_budget:
                 self.o.log("warning: projected over budget before the pilot; continuing with failure-free runs")
             self._execute(ff, index)
-        rest = todo(False)
+        rest = todo(False) if self.o.only != "failure_free" else []
         if rest:
-            lines = self.reduce_if_needed(load_plan(self.o.plan_dir), index)
+            if not sharded and self.o.only is None:
+                lines = self.reduce_if_needed(lines, index)
             self._execute(todo(False), index)
-        final = load_plan(self.o.plan_dir)
         counts: Dict[str, int] = {}
-        for l in final:
+        for l in lines:
             e = index.get(l["planner_key"])
             st = (e or {}).get("status", l["status"] if l["status"] != "planned" else "pending")
             st = st.split("(")[0]
             counts[st] = counts.get(st, 0) + 1
-        rep = self.check_budget(final, index)
+        rep = self.check_budget(lines, index)
         return {"counts": counts, "budget": rep}

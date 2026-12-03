@@ -151,6 +151,8 @@ def options_dict(opts: Options) -> dict:
               "calibrated_rate", "shape_paths", "il_hardware", "refstats_bin", "refstats_horizon_s"):
         v = getattr(opts, k)
         d[k] = str(Path(v).resolve()) if isinstance(v, Path) else v
+    # Run configs resolve symlinks, so data/ can appear outside either logical root.
+    d["data_dir"] = str((opts.data_root / "data").resolve())
     d["coverage"] = [str(Path(p).resolve()) for p in opts.coverage] if opts.coverage is not None else None
     # v3 staging (absent for v2 plans: their plan.json is unchanged). The sizing path is persisted
     # so the runner's budget re-plan reuses it instead of re-sizing (search-v3 §3.11).
@@ -162,7 +164,7 @@ def options_dict(opts: Options) -> dict:
 
 
 # Planner options that change what sizing probes are (sizing.json must match them).
-SIZING_OPTION_KEYS = ("root", "data_root", "zone", "coverage", "max_horizon_s", "first_order_window_s", "timing_dir",
+SIZING_OPTION_KEYS = ("root", "data_root", "data_dir", "zone", "coverage", "max_horizon_s", "first_order_window_s", "timing_dir",
                       "systems", "calibrated_rate", "shape_paths", "il_hardware")
 
 

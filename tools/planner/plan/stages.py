@@ -256,6 +256,7 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
         summary.update(schema_in=S3.V3_SCHEMA, stage="main", dominance=dom_log,
                        n_shapes=len(shapes), n_shapes_feasible=sum(sh.feasible for sh in shapes),
                        sizing_hash=(sizing or {}).get("_hash"), ff_rebill=bool(ff_rep),
+                       spotlab_run_sha256=(sizing or {}).get("spotlab_run_sha256"),
                        n_headline_only=sum(1 for c in feasible if c.scope == "headline"))
         if pd_per_instance_note(spec, feasible):
             warnings.append(pd_per_instance_note(spec, feasible))

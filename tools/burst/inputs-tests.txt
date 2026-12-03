@@ -1,0 +1,4 @@
+# Extra data/ paths for `task.sh test-py` (stage with inputs.txt + this file). Without them the
+# tests that need them skip; everything else in tools/tests and analysis/tests is hermetic.
+lifecycle/lifecycle_constants.json   # test_planner: experiments/defaults.toml matches its source
+# raw/review/agentx/traces.jsonl     # test_agentx raw-trace check (1.8 GB): left out; that test skips
