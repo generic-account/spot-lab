@@ -93,6 +93,12 @@ pub trait BillingRules: Send + Sync {
     /// Costs time in `[window.0, window.1)`; refunds use `timeline.end` even if it lies after
     /// `window.1`.
     fn bill(&self, inst: &PhysicalInstance, window: (Time, Time), price: &dyn Pricing) -> Bill;
+    /// Usage only (run outputs v1 cost attribution `final_bill_split.v1`, schemas §6.7.3): the
+    /// per-category charges of the instance's billed time inside `window` (rule 1 of
+    /// `aws_linux_v1`), with no minimum/granularity top-up and no refund (`refunded = 0`,
+    /// `transfer = 0`). Not additive with `bill`: the settlement `bill(i, W) − Σ gross` carries
+    /// the top-up, the refund and any pricing-piece difference.
+    fn gross(&self, inst: &PhysicalInstance, window: (Time, Time), price: &dyn Pricing) -> Bill;
     fn refund_horizon_s(&self) -> f64;
 }
 

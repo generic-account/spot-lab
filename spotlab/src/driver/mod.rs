@@ -45,6 +45,8 @@ pub mod config;
 pub mod ctx;
 pub mod doubles;
 pub mod instances;
+pub mod observe;
+pub mod outputs;
 pub mod record;
 
 #[cfg(test)]
@@ -76,6 +78,7 @@ use buffer::{Buffer, Payload, RecoveryMark, Status};
 use config::{Lifecycle, SloConfig};
 use ctx::{Action, DriverCtx};
 use instances::{EndKind, Inst, NewInst, Slots, Stage};
+use observe::{ActionRow, MigInfo, Observer};
 
 /// `f64` ordered by `total_cmp` (schemas §0.1), for BTreeMap keys.
 #[derive(Clone, Copy, Debug)]
@@ -389,6 +392,8 @@ pub struct Driver {
     record_handoffs: bool,
     /// Ended P/D hand-off flows (IL patch 15), in end order, when recorded.
     pub(crate) handoff_flows: Vec<HandoffRec>,
+    /// Run outputs v1 recorder: write-only, never read by the simulation (observe.rs).
+    pub(crate) obs: Observer,
 }
 
 /// A P/D KV hand-off flow (flows.jsonl class `handoff`), from IL patch 15's records.
@@ -458,7 +463,16 @@ impl Driver {
             mig_stats: MigStats::default(),
             record_handoffs: false,
             handoff_flows: Vec::new(),
+            obs: Observer::default(),
         };
+        d.obs = Observer::new(observe::Level::default(), d.p.t_warm, d.p.t_end);
+        d.obs.entry_pool = d
+            .p
+            .roles
+            .iter()
+            .find(|r| matches!(r.role, Role::Aggregated | Role::Prefill))
+            .map(|r| r.il_pool);
+        d.obs.pd = d.p.roles.iter().any(|r| r.role == Role::Prefill);
         // IL patch 8: migrations are `rec` flows, capped like the driver's (patch 7 §5).
         if let Some(cap) = d.p.rec_flow_cap {
             let mut cfg = d.engine.migration_config();
@@ -688,9 +702,11 @@ impl Driver {
                 for w in &ws {
                     self.worker_inst.insert(w.0, id);
                 }
+                let leaders: Vec<u32> = ws.iter().map(|w| w.0).collect();
                 let inst = self.insts.get_mut(&id).unwrap();
                 inst.il_workers = ws.iter().map(|w| w.0).collect();
                 inst.workers = ws;
+                self.obs_register(id, &leaders);
             }
         }
         // Standby instances: starting workers on fresh nodes.
@@ -730,7 +746,8 @@ impl Driver {
         }
         let inst = self.insts.get_mut(&id).unwrap();
         inst.workers = ws.iter().map(|&w| WorkerId(w)).collect();
-        inst.il_workers.extend(ws);
+        inst.il_workers.extend(ws.iter().copied());
+        self.obs_register(id, &ws);
         Ok(())
     }
 
@@ -835,6 +852,9 @@ impl Driver {
             if self.should_stop(t_next) {
                 break;
             }
+            // Run outputs v1: sample the state on [now, t_next) and close series boundaries
+            // ≤ t_next (read-only; observe.rs).
+            self.obs_tick(t_next);
             let engine_first = match (t_eng, t_ext) {
                 (Some(te), Some(tx)) => te <= tx,
                 (Some(_), None) => true,
@@ -849,6 +869,7 @@ impl Driver {
             }
         }
         let sim_end = spotlab_core::max_time(self.now, self.tail_end());
+        self.obs_finish(sim_end);
         Ok(RunOutput {
             driver: self,
             sim_end,
@@ -909,6 +930,21 @@ impl Driver {
             .get_mut(&id)
             .ok_or_else(|| format!("report of unknown migration {}", ev.mig_id))?;
         let i = rec.req;
+        // Run outputs v1: actions rows repeat the `mig_begin` columns (write-only).
+        let mig_row = |o: &Observer, t: f64, kind: &'static str| {
+            let m = o.migs.get(&ev.mig_id);
+            ActionRow {
+                t,
+                kind,
+                instance: m.and_then(|m| m.src_inst),
+                dst_instance: m.and_then(|m| m.dst_inst),
+                worker: m.and_then(|m| m.dst_worker),
+                req: Some(m.map_or_else(|| ev.req_id.clone(), |m| m.req.clone())),
+                mig_id: Some(ev.mig_id),
+                event_id: m.and_then(|m| m.event_id),
+                ..Default::default()
+            }
+        };
         let kind = match ev.kind {
             MigrationEventKind::Frozen { t, bytes, delta_bytes } => {
                 rec.frozen = true;
@@ -916,10 +952,18 @@ impl Driver {
                 rec.last_commit = self.buf.reqs[i].last_commit_t;
                 let q = t - rec.begin_t;
                 self.buf.reqs[i].migration_queue_s.push(q);
+                let row = ActionRow { bytes: Some(bytes), ..mig_row(&self.obs, t, "mig_frozen") };
+                self.obs.actions.push(row);
                 MigrationKind::Frozen { t, bytes, delta_bytes }
             }
             MigrationEventKind::Completed { t } => {
                 let rec = self.migs.remove(&id).expect("present");
+                let row = ActionRow { bytes: Some(rec.bytes), ..mig_row(&self.obs, t, "mig_delivered") };
+                self.obs.actions.push(row);
+                self.obs.migs.remove(&ev.mig_id);
+                if self.buf.reqs[i].status == Status::InEngine {
+                    self.buf.reqs[i].obs.worker = Some(self.obs.leader_of(ev.dst.0));
+                }
                 self.mig_stats.succeeded += 1;
                 self.mig_stats.bytes_migrated += rec.bytes;
                 self.mig_stats.delivered.push((t, rec.bytes));
@@ -944,6 +988,13 @@ impl Driver {
                 }
                 let rec = self.migs.remove(&id).expect("present");
                 let reason = abort_reason(reason);
+                let row = ActionRow {
+                    bytes: Some(moved),
+                    reason: Some(reason.as_str()),
+                    ..mig_row(&self.obs, t, "mig_aborted")
+                };
+                self.obs.actions.push(row);
+                self.obs.migs.remove(&ev.mig_id);
                 *self.mig_stats.aborted.entry(reason.as_str()).or_default() += 1;
                 if rec.frozen {
                     self.mig_stats.bytes_aborted += rec.bytes;
@@ -970,14 +1021,34 @@ impl Driver {
     fn absorb_outcome(&mut self, o: StepOutcome) -> Result<Vec<FailedInfo>, String> {
         if let Some(it) = &o.iteration {
             let inst = self.worker_inst.get(&it.worker_id.0).copied();
+            // Run outputs v1: prefill entries of entry-pool passes give the scheduling times
+            // (write-only LReq.obs fields; `RequestId: Borrow<str>` makes the lookup free).
+            let leader = it.worker_id.0;
+            let entry = self.obs.entry_pool == Some(it.pool);
+            let pd = self.obs.pd;
+            self.obs.on_pass(it);
             for p in &it.progress {
-                if p.num_output == 0 {
+                let sched = p.was_prefill && entry;
+                if p.num_output == 0 && !sched {
                     continue;
                 }
                 if let Some(i) = self.buf.idx(&p.request_id) {
                     let r = &mut self.buf.reqs[i];
                     if r.status == Status::InEngine {
-                        r.instance = inst;
+                        if p.num_output > 0 {
+                            r.instance = inst;
+                        }
+                        r.obs.worker = Some(leader);
+                        if sched {
+                            if r.obs.last_sched_t.is_none() {
+                                r.obs.last_sched_t = Some(it.start_time);
+                                self.obs.on_admission(leader);
+                            }
+                            r.obs.first_sched_t.get_or_insert(it.start_time);
+                            if pd {
+                                r.obs.prefill_worker = Some(leader);
+                            }
+                        }
                     }
                 }
             }
@@ -985,6 +1056,7 @@ impl Driver {
         // Committed tokens first: a request's last commit precedes its completion.
         let (g, t_gap) = (self.p.stall_g_s, self.p.t_gap);
         for c in &o.committed {
+            self.obs.on_commit(c.t_end, c.tokens);
             let i = self
                 .buf
                 .idx(&c.request_id)
@@ -1035,7 +1107,12 @@ impl Driver {
                 self.tr(|| format!("joined:{}", worker.0));
                 self.flush_pending()?;
             }
-            Some(WorkerEvent::Removed { worker, .. }) => {
+            Some(WorkerEvent::Removed {
+                worker,
+                preemptions,
+                ..
+            }) => {
+                self.obs.on_removed(worker.0, self.now, preemptions);
                 if let Some(&id) = self.worker_inst.get(&worker.0) {
                     if let Some(i) = self.insts.get_mut(&id) {
                         i.workers.retain(|w| *w != worker);
@@ -1063,6 +1140,12 @@ impl Driver {
         if let Some(w) = c.worker {
             r.instance = self.worker_inst.get(&w).copied();
         }
+        // Run outputs v1 (write-only).
+        r.obs.worker = c.worker.map(|w| self.obs.leader_of(w)).or(r.obs.worker);
+        r.obs.prefill_done_t = Some(c.prefill_done_time);
+        r.obs.handoff_done_t = Some(c.handoff_done_time);
+        r.obs.decode_cached = c.decode_cached_tokens;
+        r.obs.num_preemptions = Some(c.num_preemptions);
         match r.status {
             Status::InEngine if c.rejected => {
                 self.set_final(i, Status::Rejected);
@@ -1116,6 +1199,11 @@ impl Driver {
             r.status = Status::HeldFailed;
             r.payload = Payload::Il(f.request);
             r.instance = inst;
+            // Run outputs v1 (write-only): the replica it was on or bound for.
+            if let Some(w) = f.worker {
+                r.obs.worker = Some(self.obs.leader_of(w.0));
+            }
+            self.obs.maybe_held.insert(i);
             r.recovery.push(RecoveryMark {
                 t: f.time,
                 kind: "failed",
@@ -1155,6 +1243,10 @@ impl Driver {
     fn end_request(&mut self, i: usize, s: Status) -> Result<(), String> {
         if self.buf.reqs[i].status == Status::InEngine {
             let id = self.buf.reqs[i].id.0.clone();
+            // Run outputs v1 (read-only lookup, write-only field): where it was held.
+            if let Some(w) = self.engine.request_worker(&id) {
+                self.buf.reqs[i].obs.worker = Some(self.obs.leader_of(w.0));
+            }
             if let CancelOutcome::Deferred(_) = self.engine.cancel_request(&id)? {
                 self.buf.reqs[i].cancel_pending = true;
             }
@@ -1495,12 +1587,24 @@ impl Driver {
                 }
                 r.payload = Payload::Il(req);
                 r.instance = None;
+                r.obs.worker = None;
                 r.recovery.push(RecoveryMark {
                     t: now,
                     kind: "reroute",
                     instance: Some(id),
                 });
                 let rid = r.id.clone();
+                let ev = self.insts[&id].cause_event_id;
+                self.obs.actions.push(ActionRow {
+                    t: now,
+                    kind: "reroute",
+                    instance: Some(id),
+                    worker: Some(w.0),
+                    req: Some(rid.0.clone()),
+                    event_id: ev,
+                    reason: Some("notice"),
+                    ..Default::default()
+                });
                 self.buf.schedule(i, now);
                 self.tr(|| format!("reroute:{rid}"));
             }
@@ -1894,6 +1998,12 @@ impl Driver {
             };
             r.status = Status::InEngine;
             r.attempts += 1;
+            // Run outputs v1 (write-only): a new attempt.
+            r.obs.first_submit_t.get_or_insert(self.now);
+            r.obs.last_submit_t = Some(self.now);
+            r.obs.last_sched_t = None;
+            r.obs.worker = None;
+            let resubmit = r.attempts > 1;
             if r.attempts > 1 {
                 r.recovery.push(RecoveryMark {
                     t: self.now,
@@ -1902,6 +2012,14 @@ impl Driver {
                 });
             }
             let id = r.id.clone();
+            if resubmit {
+                self.obs.actions.push(ActionRow {
+                    t: self.now,
+                    kind: "resubmit",
+                    req: Some(id.0.clone()),
+                    ..Default::default()
+                });
+            }
             self.tr(|| format!("submit:{id}"));
             self.engine.submit(req);
         }
@@ -1932,8 +2050,9 @@ impl Driver {
         f: &mut dyn FnMut(&mut dyn RecoveryPolicy, &mut dyn spotlab_core::Ctx),
     ) -> Result<(), String> {
         let mut policy = self.policy.take().expect("policy re-entered");
+        let pname = policy.name();
         // arch §5: only an `oracle_*` policy may read target lengths (review M2).
-        let oracle = policy.name().starts_with("oracle_");
+        let oracle = pname.starts_with("oracle_");
         let (actions, errors) = {
             let mut ctx = DriverCtx::new(self, subject).with_oracle(oracle);
             f(policy.as_mut(), &mut ctx);
@@ -1942,6 +2061,33 @@ impl Driver {
         self.policy = Some(policy);
         if let Some(e) = errors.into_iter().next() {
             return Err(format!("policy error: {e}"));
+        }
+        // Run outputs v1 (write-only): one `policy_action` row per action applied.
+        let ev = self.cause_of(subject).1;
+        for a in &actions {
+            let (action, n) = match a {
+                Action::Drain(_) => ("drain", None),
+                Action::KillWorkers(_) => ("kill_workers", None),
+                Action::Terminate(_) => ("terminate", None),
+                Action::Launch(_) => ("launch", None),
+                Action::Promote(_) => ("promote", None),
+                Action::Resubmit(v, _) => ("resubmit", Some(v.len() as u64)),
+                Action::Drop(v) => ("drop", Some(v.len() as u64)),
+                Action::Timer(..) => ("timer", None),
+                Action::Migrate { .. } => ("migrate", None),
+                Action::CancelMigration(_) => ("cancel_migration", None),
+                Action::Evict(_) => ("evict", None),
+            };
+            self.obs.actions.push(ActionRow {
+                t: self.now,
+                kind: "policy_action",
+                instance: subject,
+                event_id: ev,
+                n,
+                policy: Some(pname),
+                action: Some(action),
+                ..Default::default()
+            });
         }
         let failures = self.apply(actions, subject)?;
         if !failures.is_empty() {
@@ -1978,6 +2124,48 @@ impl Driver {
                 Err(e) => Some((abort_reason(e.reason), e.message)),
             }
         };
+        // Run outputs v1 (write-only): source / destination of the action rows.
+        let src_inst = (src.0 != u32::MAX)
+            .then(|| self.obs.inst_of_leader(self.obs.leader_of(src.0)))
+            .flatten();
+        let dst_leader = self.obs.leader_of(dst.0);
+        let dst_inst = self.obs.inst_of_leader(dst_leader);
+        let event_id = src_inst.and_then(|s| self.insts.get(&s)).and_then(|s| s.cause_event_id);
+        match &refused {
+            None => {
+                self.obs.migs.insert(
+                    id.0,
+                    MigInfo {
+                        src_inst,
+                        dst_inst,
+                        dst_worker: Some(dst_leader),
+                        req: req.0.clone(),
+                        event_id,
+                    },
+                );
+                self.obs.actions.push(ActionRow {
+                    t: now,
+                    kind: "mig_begin",
+                    instance: src_inst,
+                    dst_instance: dst_inst,
+                    worker: Some(dst_leader),
+                    req: Some(req.0.clone()),
+                    mig_id: Some(id.0),
+                    event_id,
+                    ..Default::default()
+                });
+            }
+            Some((reason, _)) => self.obs.actions.push(ActionRow {
+                t: now,
+                kind: "mig_refused",
+                instance: src_inst,
+                dst_instance: dst_inst,
+                req: Some(req.0.clone()),
+                event_id,
+                reason: Some(reason.as_str()),
+                ..Default::default()
+            }),
+        }
         match refused {
             None => {
                 self.migs.insert(
@@ -2174,6 +2362,19 @@ impl Driver {
                         .idx(&req.0)
                         .filter(|&i| self.buf.reqs[i].status == Status::InEngine)
                         .ok_or_else(|| format!("policy error: evict({req}): not in the engine"))?;
+                    // Run outputs v1 (read-only lookup): the replica it is evicted from.
+                    let w = self.engine.request_worker(&req.0).map(|w| self.obs.leader_of(w.0));
+                    let inst = w.and_then(|w| self.obs.inst_of_leader(w));
+                    let ev = self.cause_of(subject).1;
+                    self.obs.actions.push(ActionRow {
+                        t: now,
+                        kind: "evict_request",
+                        instance: inst,
+                        worker: w,
+                        req: Some(req.0.clone()),
+                        event_id: ev,
+                        ..Default::default()
+                    });
                     self.engine
                         .evict_request(&req.0)
                         .map_err(|e| format!("policy error: evict({req}): {e}"))?;

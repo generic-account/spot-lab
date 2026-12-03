@@ -139,27 +139,28 @@ impl AwsLinuxV1 {
     }
 }
 
-impl BillingRules for AwsLinuxV1 {
-    fn bill(&self, inst: &PhysicalInstance, window: (Time, Time), price: &dyn Pricing) -> Bill {
+impl AwsLinuxV1 {
+    /// Rule 1: billed time `[max(running_at, w0), min(t_end, w1))`, split at transitions, the
+    /// notice and `refund_from`, charged per category. Returns the charges (no top-up, no
+    /// refund, not finalized) and the part of them at or after `refund_from`.
+    fn usage(
+        inst: &PhysicalInstance,
+        window: (Time, Time),
+        price: &dyn Pricing,
+        refund_from: Option<Time>,
+    ) -> (Bill, f64) {
         let (w0, w1) = window;
         let tl = &inst.timeline;
         let mut bill = Bill::default();
+        let mut refundable = 0.0;
         let Some(run) = tl.running_at else {
-            return bill; // never reached `running`: unbilled
+            return (bill, refundable);
         };
         let t_end = tl.end.map(|(t, _)| t);
         let lo = max_time(run, w0);
         let hi = min_time(t_end.unwrap_or(f64::INFINITY), w1);
         let notice_t = tl.noticed.map(|(t, _)| t);
         let rate = |t: Time| price.price_per_s(&inst.instance_type, inst.market, t);
-        // Start of the refundable span: `t_end − refund_age_at_kill` when the age is overridden.
-        let refund_from = match (tl.refund_age_at_kill, t_end) {
-            (Some(a), Some(te)) => Some(te - a),
-            _ => None,
-        };
-        let mut refundable = 0.0;
-
-        // 1. in-window time, split at transitions and the notice.
         if cmp_time(lo, hi) == Ordering::Less {
             let inside =
                 |t: Time| cmp_time(lo, t) == Ordering::Less && cmp_time(t, hi) == Ordering::Less;
@@ -190,6 +191,33 @@ impl BillingRules for AwsLinuxV1 {
                 }
             }
         }
+        (bill, refundable)
+    }
+}
+
+impl BillingRules for AwsLinuxV1 {
+    fn gross(&self, inst: &PhysicalInstance, window: (Time, Time), price: &dyn Pricing) -> Bill {
+        let (mut bill, _) = Self::usage(inst, window, price, None);
+        bill.finalize();
+        bill
+    }
+
+    fn bill(&self, inst: &PhysicalInstance, window: (Time, Time), price: &dyn Pricing) -> Bill {
+        let (w0, w1) = window;
+        let tl = &inst.timeline;
+        let Some(run) = tl.running_at else {
+            return Bill::default(); // never reached `running`: unbilled
+        };
+        let t_end = tl.end.map(|(t, _)| t);
+        let rate = |t: Time| price.price_per_s(&inst.instance_type, inst.market, t);
+        // Start of the refundable span: `t_end − refund_age_at_kill` when the age is overridden.
+        let refund_from = match (tl.refund_age_at_kill, t_end) {
+            (Some(a), Some(te)) => Some(te - a),
+            _ => None,
+        };
+
+        // 1. in-window time, split at transitions and the notice.
+        let (mut bill, mut refundable) = Self::usage(inst, window, price, refund_from);
 
         // 2. minimum / granularity top-up, charged only when the end lies in the window.
         if let Some(te) = t_end {

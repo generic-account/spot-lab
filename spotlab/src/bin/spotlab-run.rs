@@ -1,7 +1,7 @@
 //! `spotlab-run`: one run from a `run.v2` config (schemas §6).
 //!
 //! ```text
-//! spotlab-run [--mode run] <run.toml> <out_dir>
+//! spotlab-run [--mode run] [--outputs minimal|standard|full] <run.toml> <out_dir>
 //! spotlab-run --mode ff <ff.toml> <out_dir>
 //! ```
 //!
@@ -12,6 +12,12 @@
 //! `instance_events.jsonl` and, if `[runs].artifacts.requests` / `.sessions` / `.flows` =
 //! `"full"`, `requests.jsonl.zst` / `sessions.jsonl.zst` / `flows.jsonl.zst`. Event-conditioned
 //! runs also get the manifest `pair` block and the summary `event` object.
+//!
+//! Run outputs v1 (schemas §6.7): `--outputs L` (default `standard`) selects the Parquet tables
+//! written after the artifacts, then `outputs.json`. The level is a CLI flag only: it never
+//! enters `run.toml`, run ids or `spec_hash`, and never changes simulation results. `--outputs`
+//! with `--mode ff` exits 2.
+//!
 //! Paths in the config are relative to the current directory. With the `aisim` feature and
 //! `[engine].spec` set, steps are priced by AISim; otherwise by IL's roofline (labeled in the
 //! manifest; bounds and tests only).
@@ -23,6 +29,7 @@ use std::time::Instant;
 use serde_json::json;
 use spotlab::driver::build::{build_driver, event_summary, load_pricers, manifest, pair_block};
 use spotlab::driver::config::RunConfig;
+use spotlab::driver::observe::Level;
 use spotlab::driver::record::{write_artifacts, write_json};
 
 fn peak_rss_kib() -> Option<u64> {
@@ -33,7 +40,7 @@ fn peak_rss_kib() -> Option<u64> {
         .and_then(|v| v.parse().ok())
 }
 
-fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
+fn run(cfg_path: &Path, out: &Path, level: Level) -> Result<(), String> {
     let wall = Instant::now();
     let text = std::fs::read_to_string(cfg_path)
         .map_err(|e| format!("read {}: {e}", cfg_path.display()))?;
@@ -41,7 +48,12 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     let raw: toml::Value = toml::from_str(&text).map_err(|e| e.to_string())?;
     let base = std::env::current_dir().map_err(|e| e.to_string())?;
     let (pricers, timing_model) = load_pricers(&cfg, &base)?;
-    let (driver, info) = build_driver(&cfg, &base, &pricers)?;
+    let (mut driver, info) = build_driver(&cfg, &base, &pricers)?;
+    driver.set_outputs_level(level);
+    if level == Level::Full {
+        // flows.v2 lists hand-offs. Recording them never changes the simulation.
+        driver.set_record_handoffs(true);
+    }
     for w in &info.warnings {
         eprintln!("warning: {w}");
     }
@@ -59,7 +71,8 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     }
     write_artifacts(out, &art, with_requests, with_sessions, with_flows)?;
     std::fs::write(out.join("run.toml"), &text).map_err(|e| e.to_string())?;
-    let commits = json!({ "spotlab": option_env!("SPOTLAB_GIT_SHA").unwrap_or("unknown") });
+    let sha = option_env!("SPOTLAB_GIT_SHA").unwrap_or("unknown");
+    let commits = json!({ "spotlab": sha });
     let mut m = manifest(
         &cfg,
         &raw,
@@ -72,10 +85,13 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     // The timing model is a run property, not a commit: top level (analysis reads both).
     m["timing_model"] = json!(timing_model);
     write_json(&out.join("manifest.json"), &m)?;
+    let t_out = Instant::now();
+    d.write_outputs(out, sha)?;
+    let outputs_write_s = t_out.elapsed().as_secs_f64();
     write_json(
         &out.join("timing.json"),
         &json!({ "wall_s": wall.elapsed().as_secs_f64(), "sim_s": out_run.sim_end,
-                 "peak_rss_kib": peak_rss_kib() }),
+                 "peak_rss_kib": peak_rss_kib(), "outputs_write_s": outputs_write_s }),
     )?;
     eprintln!(
         "{} releases, {} instances, sim {:.1}s, wall {:.1}s",
@@ -87,7 +103,8 @@ fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     Ok(())
 }
 
-const USAGE: &str = "usage: spotlab-run [--mode run|ff] <config.toml> <out_dir>";
+const USAGE: &str =
+    "usage: spotlab-run [--mode run|ff] [--outputs minimal|standard|full] <config.toml> <out_dir>";
 
 #[cfg(feature = "aisim")]
 fn run_ff(cfg: &Path, out: &Path) -> Result<(), String> {
@@ -100,18 +117,42 @@ fn run_ff(_cfg: &Path, _out: &Path) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let (mode, rest) = match args.as_slice() {
-        [flag, mode, rest @ ..] if flag == "--mode" => (mode.as_str(), rest),
-        rest => ("run", rest),
-    };
-    let [cfg, out] = rest else {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut mode = "run".to_string();
+    let mut outputs: Option<String> = None;
+    // Leading flags, in any order; each at most once.
+    loop {
+        match args.first().map(String::as_str) {
+            Some("--mode") if args.len() >= 2 => {
+                mode = args[1].clone();
+                args.drain(..2);
+            }
+            Some("--outputs") if args.len() >= 2 && outputs.is_none() => {
+                outputs = Some(args[1].clone());
+                args.drain(..2);
+            }
+            _ => break,
+        }
+    }
+    let [cfg, out] = args.as_slice() else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
+    let level = match outputs.as_deref().map(Level::parse) {
+        None => Level::default(),
+        Some(Ok(l)) => l,
+        Some(Err(e)) => {
+            eprintln!("{e}; {USAGE}");
+            return ExitCode::from(2);
+        }
+    };
     let (cfg, out) = (Path::new(cfg), Path::new(out));
-    let result = match mode {
-        "run" => run(cfg, out),
+    let result = match mode.as_str() {
+        "run" => run(cfg, out, level),
+        "ff" if outputs.is_some() => {
+            eprintln!("--outputs is not supported with --mode ff; {USAGE}");
+            return ExitCode::from(2);
+        }
         "ff" => run_ff(cfg, out),
         _ => {
             eprintln!("unknown mode {mode:?}; {USAGE}");
