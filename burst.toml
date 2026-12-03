@@ -1,0 +1,27 @@
+# Burst workers (Colab 8 vCPU / 51 GB) for SpotLab sweeps and test suites: docs/burst.md.
+[env]
+# Rust toolchain, tools venv and patched AISim into $BURST_ENV. Binaries are built per run by
+# tools/burst/task.sh (the source changes without lockfile changes).
+setup = "bash tools/burst/setup.sh"
+files = [
+    "Cargo.lock",
+    "tools/env-setup/requirements-tools.txt",
+    "tools/fetch_aisim.sh",
+    "patches/aisim-A1.patch",
+    "tools/burst/setup.sh",
+]
+build_cache = true
+
+[run]
+command = "bash tools/burst/task.sh test-py"
+timeout = 14400
+# One task per worker: `task.sh run` starts its own pool of spotlab-run processes (--workers).
+parallel = 1
+data = ["spotlab-inputs"]
+# Never upload: agent worktrees (full checkout copies), local-only dirs (also gitignored, but a
+# symlinked third_party/ or data/ is not matched by the ignore rules), results, the proposal.
+exclude = [".claude/*", "third_party", "third_party/*", "data", "data/*", "bin", "bin/*", ".venvs/*",
+           "target-sim/*", "results/*", "docs/book/*", "Network_Project-1-1.pdf"]
+
+[colab]
+high_mem = true

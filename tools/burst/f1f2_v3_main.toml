@@ -1,0 +1,15 @@
+# Phase 2 (failure runs) of experiments/f1f2_v3_llama70b_bf16.toml as 24 burst tasks (docs/burst.md,
+# step 5), after phase 1 (f1f2_v3_ff.toml) and the budget check:
+#
+#   tools/burst/stamp.sh && burst sweep tools/burst/f1f2_v3_main.toml --workers 3 --max-hours 10
+#
+# burst_plans/f1f2-v3/plan is the collected main plan (step 4), placed in the checkout untracked
+# and NOT gitignored, so burst uploads it. Each task runs one fixed shard (a pure function of
+# plan.jsonl: a rerun after preemption redoes the same runs) with 8 runner processes on the
+# 8-vCPU worker, one task per worker at a time (burst.toml parallel = 1). ~178 CPU-h in total:
+# ~1 h per shard at 8 processes. Collect, then `merge-runs` both phases' runs dirs (step 6).
+command = "bash tools/burst/task.sh run burst_plans/f1f2-v3/plan --only failure --shard {shard} --workers 8 --mem-cap-mb 40000"
+
+[grid]
+shard = ["0/24", "1/24", "2/24", "3/24", "4/24", "5/24", "6/24", "7/24", "8/24", "9/24", "10/24", "11/24",
+         "12/24", "13/24", "14/24", "15/24", "16/24", "17/24", "18/24", "19/24", "20/24", "21/24", "22/24", "23/24"]

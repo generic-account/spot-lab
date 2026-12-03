@@ -1,0 +1,8 @@
+# Phase 1 of the f1f2-v3 sweep (docs/burst.md, step 5): the failure-free runs only, in 6 shards,
+# so the budget projection can be checked on measured rates before any failure run.
+#
+#   tools/burst/stamp.sh && burst sweep tools/burst/f1f2_v3_ff.toml --workers 3 --max-hours 4
+command = "bash tools/burst/task.sh run burst_plans/f1f2-v3/plan --only failure_free --shard {shard} --workers 8 --mem-cap-mb 40000"
+
+[grid]
+shard = ["0/6", "1/6", "2/6", "3/6", "4/6", "5/6"]

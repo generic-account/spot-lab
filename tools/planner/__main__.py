@@ -1,4 +1,4 @@
-"""CLI: python -m tools.planner {plan,calibrate,size,run,budget} ...
+"""CLI: python -m tools.planner {plan,calibrate,size,run,merge-runs,budget} ...
 
 experiment.v3 staging (docs/design/search-v3.md §3.11):
 
@@ -31,6 +31,13 @@ def _default_bin() -> Path:
         if (base / R.DEFAULT_BIN).exists():
             return base / R.DEFAULT_BIN
     return repo_root() / R.DEFAULT_BIN
+
+
+def _shard(v: str):
+    try:
+        return R.parse_shard(v)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e))
 
 
 def _plan_opts(a) -> P.Options:
@@ -137,6 +144,12 @@ def main(argv=None) -> int:
     p.add_argument("plan_dir", type=Path)
     p.add_argument("--runs", type=Path, required=True)
     p.add_argument("--bin", default=str(_default_bin()))
+    p.add_argument("--root", type=Path, help="local repo root, if the plan was made elsewhere (default: the plan's "
+                                             "root if it exists here, else this checkout)")
+    p.add_argument("--data-root", type=Path, help="local parent of data/ (default: the plan's if it exists here, "
+                                                  "else $SPOTLAB_DATA_ROOT, else --root)")
+    p.add_argument("--shard", type=_shard, metavar="I/N", help="run only the deterministic partition I of N (0 <= I < N)")
+    p.add_argument("--only", choices=("failure_free", "failure"), help="run one phase only (no budget reduction)")
     p.add_argument("--workers", type=int, default=3)
     p.add_argument("--mem-cap-mb", type=float, default=1500.0)
     p.add_argument("--default-rss-mb", type=float, default=600.0)
@@ -144,6 +157,10 @@ def main(argv=None) -> int:
     p.add_argument("--retry-errors", action="store_true")
     p.add_argument("--ignore-budget", action="store_true")
     p.add_argument("--timeout-s", type=float, default=None)
+    p = sub.add_parser("merge-runs", help="merge the runs dirs of `run --shard` into one runs dir")
+    p.add_argument("out_runs", type=Path, help="new (empty) runs dir")
+    p.add_argument("src_runs", nargs="+", type=Path)
+    p.add_argument("--plan", type=Path, help="plan dir recorded in the merged index (default: <out>/../plan if present)")
     p = sub.add_parser("budget", help="budget projection for a plan and its runs")
     p.add_argument("plan_dir", type=Path)
     p.add_argument("--runs", type=Path, required=True)
@@ -175,12 +192,22 @@ def main(argv=None) -> int:
         ro = R.RunnerOptions(plan_dir=a.plan_dir, runs_dir=a.runs, bin=Path(a.bin), workers=a.workers,
                              mem_cap_mb=a.mem_cap_mb, default_rss_mb=a.default_rss_mb,
                              default_sec_per_sim_hour=a.default_sec_per_sim_hour, retry_errors=a.retry_errors,
-                             ignore_budget=a.ignore_budget, timeout_s=a.timeout_s)
+                             ignore_budget=a.ignore_budget, timeout_s=a.timeout_s,
+                             root=a.root, data_root=a.data_root, shard=a.shard, only=a.only)
         try:
             print(json.dumps(R.Runner(ro).run(), indent=1))
         except R.BudgetExceeded as e:
             print(f"budget exceeded: {e}", file=sys.stderr)
             return 3
+        except R.BinaryMismatch as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 4
+    elif a.cmd == "merge-runs":
+        try:
+            print(json.dumps(R.merge_runs(a.out_runs, a.src_runs, a.plan), indent=1))
+        except (R.RunMergeError, OSError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
     elif a.cmd == "budget":
         r = R.Runner(R.RunnerOptions(plan_dir=a.plan_dir, runs_dir=a.runs, default_sec_per_sim_hour=a.default_sec_per_sim_hour))
         print(json.dumps(r.check_budget(R.load_plan(a.plan_dir), R.read_index(a.runs)), indent=1))

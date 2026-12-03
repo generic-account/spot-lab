@@ -27,6 +27,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -63,7 +65,24 @@ def current_commits(root: Path) -> dict:
     """spotlab (and the in-tree IL) commit of ``root``; AISim's from third_party/aisim."""
     root = Path(root)
     aisim = root / "third_party" / "aisim"
-    return {"spotlab": _git_head(root), "il": "in-tree (= spotlab)", "aisim": _git_head(aisim) if aisim.exists() else None}
+    if (aisim / ".git").exists():
+        aisim_commit = _git_head(aisim)
+    else:
+        fetch = root / "tools" / "fetch_aisim.sh"
+        pin = re.search(r"^AISIM_REV=([0-9a-f]{40})$", fetch.read_text(), re.MULTILINE) if fetch.is_file() else None
+        aisim_commit = pin[1] if pin else None
+    return {"spotlab": os.environ.get("SPOTLAB_COMMIT") or _git_head(root),
+            "il": "in-tree (= spotlab)", "aisim": aisim_commit}
+
+
+def _portable_options(options: dict) -> dict:
+    from .runner import path_prefixes, relocate_paths
+
+    # Compare layout and behavior while allowing workers to unpack equivalent inputs elsewhere.
+    root, data_root = Path("/repo"), Path("/data-root")
+    prefixes = path_prefixes(options, root, data_root)
+    paths = {k: relocate_paths(options.get(k), prefixes) for k in ("coverage", "timing_dir", "systems")}
+    return dict(options, **paths, root=str(root), data_root=str(data_root), data_dir=str(data_root / "data"))
 
 
 def default_bin(opts: P.Options) -> Path:
@@ -85,13 +104,15 @@ def load_checked(path: Path, spec_path: Path, shapes_hash: str, opts: P.Options)
         bad.append("spec hash")
     if d.get("shapes_hash") != shapes_hash:
         bad.append("shapes hash")
-    if d.get("commits") != current_commits(opts.root):
-        bad.append(f"commits ({d.get('commits')} != {current_commits(opts.root)})")
+    commits = current_commits(opts.root)
+    if d.get("commits") != commits:
+        bad.append(f"commits ({d.get('commits')} != {commits})")
     if d.get("spotlab_run_sha256") != file_sha256(default_bin(opts)):
         bad.append(f"spotlab-run sha256 ({default_bin(opts)})")
-    if d.get("planner_options") != P.sizing_options(opts):
-        diff = sorted(k for k in set(d.get("planner_options") or {}) | set(P.sizing_options(opts))
-                      if (d.get("planner_options") or {}).get(k) != P.sizing_options(opts).get(k))
+    recorded = _portable_options(d.get("planner_options") or {})
+    current = _portable_options(P.sizing_options(opts))
+    if recorded != current:
+        diff = sorted(k for k in recorded.keys() | current.keys() if recorded.get(k) != current.get(k))
         bad.append(f"planner options {diff}")
     if d.get("rule") != RULE:
         bad.append("rule")
