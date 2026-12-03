@@ -345,6 +345,41 @@ weight_source_gbps = 48         # optional: per-client weight-source throughput 
 
 ---
 
+### 3.1 Price observations `prices.spot.v1` and `prices.on_demand.v1` (JSONL)
+
+Each row has `pool_type` (instance or machine type), `zone` (AZ ID or region
+for regional prices), `t_s` (finite signed seconds relative to `t0_utc`),
+and `usd_per_hour` (finite non-negative USD per instance-hour). Rows are
+grouped by pool with strictly increasing timestamps and consecutive equal
+prices collapsed. Consult coverage before carrying prices forward.
+
+The `.meta.json` sidecar declares the schema, market, provider, region, currency,
+unit, price clock, AZ map, `t0_utc`, fetch time, feed location, and any declared
+archive or query bounds. Provenance includes input filenames, source identifier,
+archive version, raw input SHA-256, extraction recipe, and
+`recipe_code_sha256` (SHA-256 of the concatenated binary SHA-256 digests of
+`spot_prices.py` and `price_sources.py`, in that order). It also hashes a
+supplied AZ map and records each SkyPilot snapshot's filename, timestamp, and
+SHA-256. Warnings count zero-price observations and skipped future Azure meters.
+
+### 3.2 Price coverage `prices.coverage.v1` (JSON)
+
+The `.coverage.json` sidecar reports the region, market, source observation
+semantics (`change_only` or `poll`), join rule and per-pool coverage.
+Each pool reports its first and last observation, count, span, records
+per day, maximum observed gap, gaps over 12 h, and coverage intervals.
+An interval's `end_inclusive` distinguishes explicit half-open effective
+intervals from supported endpoints and points. `no_predecessor` reports the
+uncovered leading portion of a declared query or archive window when present.
+
+AWS history carries a known price across a declared complete query window.
+SkyPilot, Azure Retail and AWS On-Demand snapshots have point coverage only.
+GCP coverage follows explicit effective intervals at US-Pacific midnight.
+Zenodo coverage uses regional record cadence. Gaps within one pool can reflect
+stable prices. Region-wide silence over 24 h flags a possible archive hole.
+Zenodo gap flags alone are not evidence of missing data. Monthly files supply
+no predecessor from the prior month.
+
 ## 4. Timing coverage `timing.coverage.v2` (JSON)
 
 ```json

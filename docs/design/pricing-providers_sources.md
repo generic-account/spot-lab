@@ -164,11 +164,14 @@ python -m tools.adapters.spot_prices zenodo "$D/raw/awsprice/2026-11.tsv.zst" \
   "$D/prices/aws-us-east-1-2026-11.spot.jsonl" --region us-east-1 --az-prefix use1 \
   --az-map "$D/raw/awsprice/us-east-1.az.json" --archive-version "$RECORD_ID" \
   --source "$url" --fetched "$FETCHED_UTC" --t0-utc 2026-11-01T00:00:00Z \
+  --archive-start 2026-11-01T00:00:00Z --archive-end 2026-12-01T00:00:00Z \
   --instance-type p5.48xlarge --instance-type p5en.48xlarge \
   --instance-type g6e.xlarge
 ```
 
-The archive download itself needs no AWS credentials. Use a saved account AZ
+The archive download itself needs no AWS credentials. Reading `.zst` inputs
+requires the `zstd` executable on PATH. Use `--expect-sha256` to verify pinned
+input bytes before conversion. Use a saved account AZ
 map when available, or omit `--az-map` to produce an archive with AZ IDs and
 an empty map. Downstream reconciliation with account-specific zone names needs
 the map. The November archive pin remains pending when the original archive
@@ -194,14 +197,15 @@ bytes are unavailable. [Zenodo dataset](https://zenodo.org/records/14254112/late
   Use adapter `skypilot` with an input manifest of the form
   `{"snapshots":[{"observed_at":"2026-11-01T00:00:00Z","file":"one.csv"}]}`.
   Paths resolve relative to the manifest. Record the tracked commit(s) in
-  `--archive-version`. The sidecar hashes each CSV in manifest order.
+  `--archive-version`. The sidecar records each CSV filename, observation time and SHA-256 in manifest order.
   The Spot observation time is a snapshot timestamp, with point coverage.
   The On-Demand rates are regional. [SkyPilot catalog](https://github.com/skypilot-org/skypilot-catalog)
 - **Azure Retail Prices.** Request VM meters with
   `curl -fsSG https://prices.azure.com/api/retail/prices --data-urlencode "\$filter=serviceName eq 'Virtual Machines' and armRegionName eq 'eastus'"`.
-  Follow each `NextPageLink` and concatenate the `Items` arrays into one response
+  Follow each `NextPageLink` and concatenate the `Items` arrays into a bare list or a single `Items` object
   before using `azure-retail`. The adapter selects hourly base Linux consumption
   meters, separating Spot and On-Demand, and reports point coverage at fetch time.
+  It skips and counts matching meters whose effective start is after fetch time.
   [Azure API format](https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/azure-retail-prices)
 - **GCP.** Request one machine type with
   `gcloud beta compute advice capacity-history --provisioning-model=SPOT --machine-type=a3-highgpu-8g --region=us-central1 --types=PRICE --format=json`.

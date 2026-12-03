@@ -101,8 +101,8 @@ A JSONL data file plus a meta sidecar (schemas §0.2):
 ```
 
 - The sidecar holds `{schema, provider, region, source, archive_version, source_sha256, extraction_recipe, fetched, t0_utc, clock, az_map, currency:"USD", unit:"per_instance_hour", coverage}`. `clock` is the provider price clock (`utc_hour`, `day_us_pacific`, `none`, `quarter_hour`); `az_map` maps zone names to AZ ids; `coverage` lists per pool the first/last observation and the maximum gap. Both the rows file and the sidecar are digested into `env_id` (§4.0).
-- Times are seconds relative to `t0_utc`. The adapter `tools/adapters/spot_prices.py` converts AWS `DescribeSpotPriceHistory` JSON, SkyPilot catalog snapshots, Azure Retail Prices API exports and GCP SKU snapshots.
-- Validation: each pool's points are sorted and non-negative, and a step within a pool must change the value. P1 also writes a coverage/gap report (per pool: span, gaps > 12 h, records per day) that the planner reads (§A1.6).
+- Times are finite, signed seconds relative to `t0_utc`. Pre-origin observations keep their actual timestamps, including an AWS query's predecessor. This preserves lookup at the opening billing hour even when it precedes the origin. The adapter `tools/adapters/spot_prices.py` converts Zenodo files, AWS `DescribeSpotPriceHistory` JSON, SkyPilot catalog snapshots, Azure Retail Prices API exports and GCP effective intervals.
+- Within each pool, timestamps strictly increase and every emitted step changes the non-negative price. P1 also writes the coverage report defined in [schemas §3.2](../schemas.md#32-price-coverage-pricescoveragev1-json).
 
 ### A1.3 Pricing implementations (`spotlab-core/src/provider/pricing.rs`)
 
@@ -148,6 +148,8 @@ signature to take the `PoolKey` (type | zone | market), replacing (type, market)
 - Pin one file per region and month: `data/prices/aws-us-east-1-2026-11.spot.jsonl` plus sidecar, from the Zenodo archive (S43; about 260 MB per month for all regions, filtered to our types). The sidecar records the **archive record/version id, the source file sha256, the extraction recipe** (command + filter) and the coverage report (P1).
 - No AWS credentials are needed. Fallback sources: the owner runs `aws ec2 describe-spot-price-history` once (90 days), or the SkyPilot catalog history. The adapter records which source was used.
 - Pools are AZ **ids** (`use1-az4`). The zone-name → AZ-id mapping is per account; it lives in the sidecar (`az_map`) and is digested, so every arm of a cell uses the same mapping.
+- Zenodo ingestion declares each file's UTC window with `--archive-start` (inclusive) and `--archive-end` (exclusive). A month supplies no carried-in predecessor. Each pool's coverage begins at its first record, and a run whose opening billing boundary precedes that record needs an earlier file. Use the regional AZ map when available. Local Zones are excluded.
+- Zenodo gap flags alone are not evidence of missing data. A pool can stay at a stable price while the rest of the region continues reporting. The coverage report flags regional silence over 24 h as a possible archive hole, using every regional record timestamp before the OS and instance-type filters. Coverage carries a pool's last rate within each regional record segment and resumes after a flagged hole only when that pool reports again. SkyPilot snapshots have point coverage only.
 - Robustness: a second month (2026-10) as an alternative input. Out-of-period claims use **disjoint held-out calendar blocks** (§A1.6).
 - `data/` stays uncommitted (AGENTS.md); the digests in `env_id` make the pinned inputs verifiable.
 
@@ -185,7 +187,8 @@ Default: none, since AWS does not evict on price below the on-demand cap (D3). S
 - **Price:** "depends on available supply and demand at the time of purchase … After you've reserved a Capacity Block, the price doesn't change"; "charged up front"; "Capacity Block cancellations aren't allowed"; "There is no additional charge for unused time"; Linux OS fee $0. "Savings Plans and Reserved Instance discounts don't apply to Capacity Blocks."
 - **End of block:** blocks end at 11:30 UTC. "With 30 minutes … left … any instances … begin terminating" (60 min for UltraServers), and EventBridge warns 10 min before that. The **usable interval** is therefore [start, end − 30 min] (UltraServers: end − 60 min).
 - **Extensions:** in 1-day steps up to 14 days and 7-day steps up to 182 days, not guaranteed.
-- **Current list rates** (us-east-1, us-east-2 and us-west-2, where listed): p5.48xlarge $47.757/h, p5en $63.158, p6-b200 $113.666. **p5e ($54.924) is absent from the N. Virginia table** (Codex review); it is priceable only in the regions whose table lists it, which P1 pins per region. The next price update is scheduled for January 2027. An older snapshot had p5 at $34.608, so rates move between updates.
+- **Capacity Block list rates** (us-east-1, us-east-2 and us-west-2, where listed): p5.48xlarge $47.757/h, p5en $63.158, p6-b200 $113.666. **p5e ($54.924) is absent from the N. Virginia table** (Codex review); it is priceable only in the regions whose table lists it, which P1 pins per region. The next price update is scheduled for January 2027. An older snapshot had p5 at $34.608, so rates move between updates.
+- The stored EC2 Linux On-Demand feed (`od.json`, publication 2026-11-24T23:14:17Z) lists $55.04/h for p5.48xlarge and $63.296/h for p5en.48xlarge in N. Virginia. These are the on-demand rates used for the comparisons above. [EC2 On-Demand pricing](https://aws.amazon.com/ec2/pricing/on-demand/)
 - p5e has no on-demand price in our catalog; it becomes priceable through this market. p5.4xlarge (1×H100) and p6-b200 should join the catalog (§B4).
 
 ### A2.2 Model (rev. 2: reservations constrain launches)

@@ -3,10 +3,12 @@
 import csv
 import gzip
 import json
+import re
 import subprocess
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 
 def utc(value):
@@ -77,15 +79,31 @@ def aws_zone(name, zone_id, mapping, prefix):
     return zone_id
 
 
-def zenodo(path, args, _mapping):
+def regional_az(zone_id, prefix):
+    return re.fullmatch(re.escape(prefix) + r"-az[0-9]+", zone_id) is not None
+
+
+def zenodo_records(path, args, mapping):
+    mapped_ids = set(mapping.values())
     with open_text(path) as source:
         for line in csv.reader(source, delimiter="\t", quoting=csv.QUOTE_NONE):
             if not line:
                 continue
             zone, pool, product, price, stamp = line
-            if (product == "Linux/UNIX" and zone.startswith(args.az_prefix + "-")
-                    and (not args.instance_type or pool in args.instance_type)):
-                yield pool, zone, utc(stamp), price, None
+            if not regional_az(zone, args.az_prefix):
+                continue
+            if args.az_map and zone not in mapped_ids:
+                raise ValueError(f"Zenodo AZ is absent from --az-map: {zone}")
+            yield pool, zone, utc(stamp), price, product
+
+
+def zenodo(path, args, mapping):
+    for pool, zone, stamp, price, product in zenodo_records(path, args, mapping):
+        if not args.archive_start <= stamp < args.archive_end:
+            raise ValueError(f"Zenodo record falls outside the declared file window: {stamp}")
+        args.region_record_times.add(stamp)
+        if product == "Linux/UNIX" and (not args.instance_type or pool in args.instance_type):
+            yield pool, zone, stamp, price, None
 
 
 def aws_history(path, args, mapping):
@@ -129,9 +147,13 @@ def skypilot(path, args, mapping):
 
 def azure(path, args, _mapping):
     payload = read_json(path)
-    if payload.get("NextPageLink"):
-        raise ValueError("Azure export is paginated; combine all Items before ingestion")
-    for row in payload["Items"]:
+    if isinstance(payload, dict):
+        if payload.get("NextPageLink"):
+            raise ValueError("Azure export is paginated; combine all Items before ingestion")
+        payload = payload["Items"]
+    if not isinstance(payload, list):
+        raise ValueError("expected an Azure Retail Items list")
+    for row in payload:
         if row["armRegionName"] != args.region or row["type"] != "Consumption":
             continue
         if row["serviceName"] != "Virtual Machines" or row["unitOfMeasure"] != "1 Hour":
@@ -149,10 +171,11 @@ def azure(path, args, _mapping):
         pool = row["armSkuName"]
         if args.instance_type and pool not in args.instance_type:
             continue
+        if utc(row["effectiveStartDate"]) > args.fetched:
+            args.warnings["future_dated_azure_meters"] += 1
+            continue
         if row["currencyCode"] != "USD" or row["tierMinimumUnits"] != 0:
             raise ValueError(f"unsupported Azure price currency or tier for {pool}")
-        if utc(row["effectiveStartDate"]) > args.fetched:
-            raise ValueError(f"Azure rate for {pool} starts after the snapshot")
         # The Retail API is a snapshot, not evidence of historical continuity.
         yield pool, args.region, args.fetched, row["retailPrice"], None
 
@@ -173,8 +196,11 @@ def gcp(path, args, _mapping):
         if units < 0 or not 0 <= nanos < 1_000_000_000:
             raise ValueError("invalid GCP listPrice")
         interval = row["interval"]
-        yield (pool, args.region, utc(interval["startTime"]),
-               units + nanos / 1_000_000_000, utc(interval["endTime"]))
+        start, end = utc(interval["startTime"]), utc(interval["endTime"])
+        pacific = ZoneInfo("America/Los_Angeles")
+        if any(stamp.astimezone(pacific).time() != time.min for stamp in (start, end)):
+            raise ValueError("GCP price interval endpoints must be US-Pacific midnight")
+        yield pool, args.region, start, units + nanos / 1_000_000_000, end
 
 
 def aws_od(path, args, _mapping):
