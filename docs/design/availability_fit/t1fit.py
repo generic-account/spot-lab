@@ -4,13 +4,14 @@ Usage: .venvs/tools/bin/python -I docs/design/availability_fit/t1fit.py data/raw
 
 Spell definition (T1), identical to the simulated window rule `no_extend`:
   a spell opens at a tick with a net drop while no spell is open; it closes at the first later
-  tick with a net increase (the first successful relaunch). Drops inside the spell do not open
+  tick with a net count increase (the first observed net recovery). Drops inside the spell do not open
   or extend anything: their effect is already inside the measured spell length.
   Spells still open at the trace end are right-censored. The initial ramp (before the first
   tick at target) is excluded; a trace that never reaches target yields no spells.
 
-Likelihood. Kill time is uniform in the drop bin (t_{i-1}, t_i], the successful relaunch is
-uniform in (t_{j-1}, t_j]; with K = j - i the delay D has P(K = k | D = d) = tent(d/Δ - k), so
+Likelihood. The kill phase is uniform in the drop bin (t_{i-1}, t_i] and independent of the
+delay D; the spell closes at the first tick j with a net count increase. With K = j - i,
+P(K = k | D = d) = tent(d/Δ - k), so
 P(K = k) = G(k+1) - 2 G(k) + G(k-1), G(x) = ∫_0^{xΔ} F(u) du / Δ (exact, sums to 1 over k >= 0).
 K = 0 (relaunch in the same bin) is masked by net counting, so the likelihood is truncated to
 K >= 1. Censored spell with k ticks elapsed: P(K > k) / P(K >= 1).
@@ -140,7 +141,7 @@ def km_median(ks, cens, gap):
 def describe(name, sp, gap, nboot=1000, nemp=4000):
     ks = np.array([s[0] for s in sp], float); cens = np.array([s[1] for s in sp])
     mu, sg = fit(ks, cens, gap)
-    bs = []
+    bs = []  # nonparametric bootstrap: resample spell records, refit the parametric model
     for _ in range(nboot):
         ix = rng.integers(0, len(ks), len(ks))
         bs.append(fit(ks[ix], cens[ix], gap))
