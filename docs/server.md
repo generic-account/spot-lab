@@ -8,3 +8,4 @@ On any other machine, follow `docs/dev.md`; nothing below is required.
 - **Compute:** sweeps, sizing, calibrations and long validation runs go through `burst` (Colab by default; `docs/burst.md`). Builds and tests run on the server within the 2-slot cargo limit of `tools/cargo_shared.sh` (it protects RAM for every project on the box).
 - **Before merging a job's branch,** check it adds no symlinks (the hub's `finished` event lists `symlinks_added`; or `git diff --diff-filter=A --name-only main...BRANCH | xargs -r git ls-tree BRANCH | grep ^120000`).
 - `data/` lives in the main checkout; worktrees find it through git (`docs/dev.md`, Data).
+- **Shared infrastructure** (hub, burst, sandboxes, permissions, provider CLIs, `~/orchestrator`) is owned by the `agent-hub` session: report problems there with the job/run ID, command, exact error and what you ruled out. Don't modify or work around it.
