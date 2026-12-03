@@ -1,15 +1,14 @@
 # Design: spot launch unavailability after eviction events
 
-Status: **draft rev. 5.**
-- It answers the G0 round-4 review (Codex, of c6ce6cf: a partial pass with 1 critical finding, 5 majors and minors) in **Appendix D**.
-- Appendices A–C keep the earlier rounds' answers.
+Status: **draft rev. 6.**
+- It answers the G0 round-5 review (Codex, of 78e3f01: a partial pass with 1 critical finding, 4 majors and minors) in **Appendix E**.
+- Appendices A–D keep the earlier rounds' answers.
 - Spec only; no simulation code changes.
 
-**Coordination with work in flight.** R1 and P1 are in progress; P2 started from rev. 4 (main 0ea61bd). Rev. 5 changes **no** R1, P1 or P2 interface:
-- R1 keeps rev. 4's `Windowed::new(…, costed)` and `coverage(pool, sim_end)`.
-- P1 keeps the §4.2 layout.
-- P2 keeps its emission. It additionally owns the complete run-config fixture, with `policy_notes` a boolean, as rev. 4 §4.4 already emitted.
-- Rev. 5 changes are confined to the R3 drain dispatch and notes, R4 rebalance (R8), P3 decision logic, and fixtures (Appendix D).
+**Coordination with work in flight.** P2 is merged, with follow-ups in progress; R1 (860d365) is in review; P1 is merged. Rev. 6 changes **no** R1 or P1 interface and **one P2 validation rule**:
+- **P2 (flagged; forced by the round-5 critical finding):** OPF parameter validation in `candidates.py` tightens from "> 0" to **finite and ≥ 1 s** for `rebalance_probe_s` and `rebalance_drain_timeout_s`, and from "≥ 0" to **finite and ≥ 0** for `rebalance_cooldown_s` (§4.4). Emission is unchanged.
+- R1 keeps rev. 4's `Windowed::new(…, costed)` and `coverage(pool, sim_end)`. P1 keeps the §4.2 layout.
+- Everything else is inside R2 (config bounds), R3 (step 6a extraction, notes stream, share predicate), R4 (timer guard, same-time precedence, abandoned set) and P3 (F-Q, F-B, completeness join).
 
 **Inputs:**
 - arch.md §5.2, §6.2–6.3, §12.2–12.3;
@@ -275,6 +274,7 @@ An **obligation** is keyed by the victim id v: an active (not standby), spot-lin
 | `on_notice(v)`, v standby | – | Nothing (legacy) |
 | `on_notice(v)`, v an un-committed rebalance replacement | – | §3.5.3 R3 (abandon); no obligation |
 | `on_notice(v)` or `on_kill(v)`, v a fallback with an `fb` entry | – | §3.5.3 R8 first, which decides whether v gets an obligation |
+| `on_notice(v)` or `on_kill(v)`, v ∈ `abandoned` (a rebalance replacement already abandoned by R3) | – | Ignore. At the kill, remove v from `abandoned`. **No obligation** is ever created for an abandoned replacement. |
 | `on_notice(v)` | exists | Nothing (idempotent) |
 | `on_notice(v)` | none | Create. If a ready, unnoticed, unpromoted standby of the role and type exists: promote it, `Promoted`. Else if `replace_at = notice`: `start_active`. Else `Open`. |
 | `on_kill(v)`, v un-promoted standby | – | Replenish a spot standby (legacy) |
@@ -324,10 +324,17 @@ Fallback entries and probes exist **only with `rebalance = "spothedge"`**. With 
     - Accepted: `Prespin { g + 1, r }`, `owner[r] = o`; note `PrespinStarted`.
     - Refused: re-arm.
 - **R3 Abandon**: notice or kill of r with `owner[r] = o`.
-  - Remove `owner[r]`. At a notice, `ctx.terminate(r)`.
-  - `fb[o] = Serving { gen + 1 }`, probe at now + probe_s.
+  - Remove `owner[r]`, and **insert r into `abandoned`** (unless this is r's kill). Later step-5 or later-t callbacks for r are then no-ops (§3.5.2), so a terminated or still-noticed r is never treated as an ordinary victim.
+  - At a notice, `ctx.terminate(r)`.
+  - `fb[o] = Serving { gen + 1 }`, probe via `arm()` (below).
   - Note `Abandoned` (reason `Notice` | `Kill`). No obligation for r.
-- **R4 Commit** at `on_ready(r)` with `owner[r] = o`. If r has a notice deadline, apply R3. Otherwise remove `owner[r]`; r becomes an ordinary active. Then:
+- **R4 Commit** at `on_ready(r)` with `owner[r] = o`. **Same-time precedence** (round-5 major 1): the driver applies provider kills and marks notices at step 2, before readiness at step 4, but delivers `on_kill` / `on_notice` only at step 5. So `on_ready(r)` reads the **views** of r and o and resolves in this order:
+  1. **r interrupted** (r has a notice deadline): R3 (abandon r). `fb[o]` returns to `Serving`. If o is also interrupted, the step-5 callback for o then applies R8 `Serving`.
+  2. **o interrupted and visible** (o has a notice deadline, or o is no longer alive): apply **R8 `Prespin` (adoption) now**, inside `on_ready(r)`.
+     - r is ready; it becomes ordinary and is o's recovery.
+     - **No `drain` and no `terminate` of o**, so a starting o's bill and refund follow its provider kill, exactly as without rebalance.
+     - o's obligation is created as `Satisfied { by: r }`. The later step-5 `on_notice(o)` sees an existing obligation (idempotent no-op), and `on_kill(o)` removes it. There is no "killed without notice → resolve" path, because the obligation exists.
+  3. Otherwise **commit**: remove `owner[r]`; r becomes an ordinary active. Then:
   - **o reached `Serving` lifecycle:** `ctx.drain(o)`, `fb[o] = Draining { gen + 1 }`, drain-timeout timer; note `Committed`.
   - **o not yet `Serving`:** `ctx.terminate(o)`, remove `fb[o]`; note **`CommittedOdTerminated`**. This is **terminal**: no drain follows.
   - Commit is unconditional with respect to recovery priority (a one-for-one swap). Kills are applied before readiness at step 4, and `on_kill` runs at step 5.
@@ -339,7 +346,7 @@ Fallback entries and probes exist **only with `rebalance = "spothedge"`**. With 
   | `fb[o]` | Action | Obligations |
   |---|---|---|
   | `Serving` | Remove `fb[o]`: the probe timer becomes stale (fenced). Note `FallbackInterrupted`. | o is handled as an ordinary spot-lineage victim: exactly **one** obligation for o (§3.5.2) |
-  | `Prespin { r }` | Remove `fb[o]` (probe fenced) and **`owner[r]`**: r becomes an ordinary active, the recovery for o. Note `AdoptedAsRecovery { od: o, spot: r }`. | Create o's obligation directly in `Satisfied { by: r }` at a notice (removed at o's kill), or nothing at a kill (already fulfilled). **Exactly one** obligation, satisfied by r; no other launch. |
+  | `Prespin { r }` | Remove `fb[o]` (probe fenced) and **`owner[r]`**: r becomes an ordinary active, the recovery for o. Notes: `Rebalance { AdoptedAsRecovery, od: o, spot: r }` **and** `Recovery { victim: o, phase, outcome: Adopted { inst: r } }`. | Create o's obligation as `Satisfied { by: r }` in **every** case (removed at o's kill callback, which arrives later at notice + lead or at step 5 of the same t). **Exactly one** obligation, satisfied by r; no other launch. The same row applies when R4 detects the interruption first (rule 2). |
   | `Draining` | Remove `fb[o]` (timeout fenced). Note `DrainInterrupted` (terminal). | **None**: after commit, r carries the logical replica and o carries none. o's in-flight requests fail at its kill and are resubmitted. |
 
 - **R9 Run end.** Entries left as they are. The validator accepts an open entry at the run end.
@@ -355,7 +362,14 @@ Fallback entries and probes exist **only with `rebalance = "spothedge"`**. With 
 - Tags are strictly increasing and never reused. `on_timer` removes first; unknown tag or generation mismatch is ignored.
 - **Legacy equivalence** needs more than equal tag values, because the driver breaks same-t timer ties by insertion sequence (`ext_seq`). In legacy runs OPF calls `set_timer` in **the same callbacks, with the same subjects, in the same order** as today's `Retries`, so tags, subjects and insertion sequence all match.
 - **Retry time:** keep today's guard verbatim: `t = if until.is_finite() && until > now { until } else { now + RETRY_S }`.
-- `rebalance_probe_s > 0`, so probe and timeout times are > now, and no zero-delay re-arm loop is possible.
+- **Strictly advancing timers** (round-5 critical). A positive parameter is not enough: at now = 3,600 s, now + 1e-15 == now in f64.
+  - **Config (R2/P2):** `rebalance_probe_s` and `rebalance_drain_timeout_s` must be **finite and ≥ 1.0 s**; `rebalance_cooldown_s` finite and ≥ 0; the environment `probe_s` finite and ≥ 1.0 s (or `"oracle"`).
+  - **Runtime (R4):** every probe, drain-timeout and recovery-retry deadline goes through one helper, `arm(ctx, t, timer)`. It **requires `t.is_finite() && t > ctx.now()`** before `set_timer`, and otherwise raises a policy error (the run fails loudly; nothing is enqueued). The recovery retry's legacy guard already ensures this for its own `t`.
+  - The driver's probe conversion `until = now + probe_s` asserts the same.
+- **Tests (R4):** on a clock at now = 3,600 s,
+  - (i) the config rejects `rebalance_probe_s = 1e-15`;
+  - (ii) `arm()` with now + 1e-15 errors and enqueues nothing;
+  - (iii) a refused or deferred probe re-arms to exactly now + 180 s.
 
 **Parameters** (run.v2 `[policy]` table, §4.4):
 
@@ -378,7 +392,9 @@ Fallback entries and probes exist **only with `rebalance = "spothedge"`**. With 
 **Typed notes: wire contract** (round-4 major).
 - `Ctx::note(n)` **buffers an `Action::Note(PolicyNote)` in the callback's action list**, at the call position.
 - The driver applies actions in order and writes the `opf_note` row when it applies the note.
-- **Contract: a policy calls `note` after the actions it describes**, so the note row follows its `launch` / `promote` / `drain` / `terminate` rows from the same callback.
+- **Contract: a policy calls `note` after the actions it describes**, so in **`instance_events.jsonl`** (rows written when actions are applied) the note row follows its `launch` **or `launch_scheduled`** / `promote` / `drain` / `terminate` rows from the same callback.
+- `Action::Note` is **not** written to the Parquet `policy_action` table, which is built in a separate pre-pass over actions. That table is unchanged.
+- The ordering test (R3) names `instance_events.jsonl` and covers an immediate launch, a `Scheduled` launch (`launch_scheduled` row), a promote, a drain and a terminate.
 - Notes use typed `InstanceId`s directly. An id from a `LaunchOutcome` in the same callback is valid, because the `Launch` action precedes the note and creates the record first.
 - `[outputs] policy_notes` is a **boolean**: true writes every note.
 
@@ -389,7 +405,7 @@ pub enum PolicyNote {
 }
 pub enum RecoveryPhase { Notice, Kill, Retry }
 pub enum RecoveryOutcome { Promoted { standby: InstanceId }, Launched { inst: InstanceId, market: Market },
-                           Retry { at: Time }, Open }
+                           Adopted { inst: InstanceId }, Retry { at: Time }, Open }
 pub enum RebalanceTransition { FallbackCreated, PrespinStarted, Abandoned, Committed, CommittedOdTerminated,
                                Drained, DrainTimeout, DrainInterrupted, FallbackInterrupted, AdoptedAsRecovery }
 pub enum NoteReason { None, Notice, Kill, Refused }
@@ -400,7 +416,10 @@ pub enum NoteReason { None, Notice, Kill, Refused }
 
 **Instrumentation.**
 - `LaunchRequest.purpose ∈ {Initial, Replacement, Standby, Fallback, Rebalance}` travels through `LaunchAction` into the instance record. **It is serialized to `instances.jsonl` only with `[outputs] fleet_mix = true`**, so legacy outputs are unchanged for every purpose, standby launches included.
-- **Realized spot share** (per role, [t_warm, t_end), also per sub-window): numerator ∫ #{active, `standby = false`, `Serving`, `draining_since` unset, market = spot} dt; denominator the same without the market condition; **null when the denominator integral is 0**.
+- **Realized spot share** (per role, [t_warm, t_end), also per sub-window): numerator ∫ #{active, `standby = false`, `Serving`, `draining_since` unset, **no notice deadline**, market = spot} dt; denominator the same without the market condition; **null when the denominator integral is 0**.
+  - The provider notice path calls `engine.drain_worker` directly and leaves the instance `Serving`. The notice condition excludes such instances: they no longer admit work.
+  - `InstanceView.notice_deadline` already records the provider drain, so no new view field is needed.
+  - `draining_since` stays reserved for policy drains (`Action::Drain`), which alone drive tracked drains and `on_drained`.
 - Also `od_fallback_instance_s`, `deficit_s`, and the probe-deferral counters.
 - "Spot-degraded" when realized share < 0.9 × configured.
 
@@ -420,7 +439,13 @@ pub enum NoteReason { None, Notice, Kill, Refused }
 - **Engine barrier before timers.** In `process_external(t)`, immediately before step 6 (timers), **if any tracked drain is outstanding**, the driver runs:
   `while engine.next_event_time() == Some(t) { let o = engine.step()?; dispatch_engine(o)? }`
   This absorbs retirements that callbacks at steps 2–5 of this same t enqueued (for example `on_ready` → commit → `drain`, or an external callback that drains an idle instance), together with any other same-t engine work. Those would otherwise be stepped only after this external step's timers.
-- **Step 6a.** After the barrier, pop every `Ext::Drained` at t and dispatch `on_drained` in id order for queued instances that are still alive and still draining. Then step 6 timers. A same-t drain timeout therefore sees the entry already removed (stale).
+- **Step 6a.** After the barrier:
+  - **Extract by class first:** collect every ext key with time t and class `C_DRAINED` (a range scan, not `pop_first()`, which could meet a same-t timer or NIC key first) and remove them all from the heap **before any callback**. That batch is the dispatch boundary.
+  - Dispatch `on_drained`, in instance-id order, for the batch's instances that are queued, alive and still draining.
+  - **Stale wakes** (instance ended, no longer queued, or already dispatched) are consumed silently.
+  - Wakes pushed by callbacks inside the batch are handled by the next loop iteration at t.
+  - Then step 6 timers. A same-t drain timeout therefore sees the entry already removed (stale).
+  - **Test (R3):** at one t, a same-t timer plus two drain completions → both `on_drained` dispatched before the timer, each once; a stale wake for an already-terminated instance is consumed without a callback.
 - **Drains applied at step 6 or 7** (in a timer callback or in `on_failed`): the retirement is stepped by the next engine-first iteration at t, detected at (a), and woken by `Ext::Drained` at t. It is dispatched at that same t, after the timers already run at t. Timeout timers are armed at commit (step 4) with a strictly positive delay, so they never coincide with a drain applied at step 6 of the same t.
 - An instance that has ended before dispatch gets no callback.
 - **Tests (R3):**
@@ -610,7 +635,7 @@ pub trait RecoveryPolicy { /* existing */
 | Nested axis | `unavailable.scale` lists become axis `environment.unavailable.scale` (whitelist only). |
 | Robustness alternative | `unavailable_scale = v`; `availability = "always"` strips `unavailable`, `launch` and `availability_window_start`. |
 | Event-conditioned arms | `ec_env_section()` copies `unavailable` and `launch`. **`ec_key` = hash(base-arm pairing key, the canonical event-arm `[environment]` section actually emitted)**. Warn when `h_rec_s` < p90 × scale. |
-| OPF axes (`candidates.py`) | Add OPF to `REPLACE_AT_POLICIES`. `POLICY_PARAMS["overprovision_fallback"] = (rebalance, rebalance_probe_s, rebalance_cooldown_s, rebalance_budget_frac, rebalance_drain_timeout_s, od_fallback)`. `_policy_tables` applies parameter axes to OPF as well as migration policies. Validation: `rebalance` ∈ {none, spothedge}; `rebalance_probe_s` > 0; cooldown ≥ 0; budget ∈ (0, 1]; timeout > 0; `od_fallback` bool. |
+| OPF axes (`candidates.py`) | Add OPF to `REPLACE_AT_POLICIES`. `POLICY_PARAMS["overprovision_fallback"] = (rebalance, rebalance_probe_s, rebalance_cooldown_s, rebalance_budget_frac, rebalance_drain_timeout_s, od_fallback)`. `_policy_tables` applies parameter axes to OPF as well as migration policies. Validation: `rebalance` ∈ {none, spothedge}; `rebalance_probe_s` **finite, ≥ 1.0**; cooldown **finite**, ≥ 0; budget ∈ (0, 1]; timeout **finite, ≥ 1.0**; `od_fallback` bool. (Rev. 6 tightens this; flagged for P2.) |
 | Dedup guard | `_drop_opf_without_standby` is refused with `unavailable.params`. |
 | Outputs flags | v4 specs set `fleet_mix`, `policy_notes`, `event_digest` and `subwindow_s = 21600` in **every** variant, V0 included. |
 | V0 reuse | Dropped; V0 runs fresh. |
@@ -748,24 +773,39 @@ The counters are `events`, `opened`, `suppressed`, `not_triggered`, `not_applica
 - **Single-arm Q interval:** `ratio_ci_delta(N, M, level = 0.90)`.
 - **No permutation test.** Intervals are nominal 90%; after the data-dependent extension they have nominal coverage only.
 
-**Completeness against the planned grid** (round-4 major).
-- P3 reads the **planned run list** (the planner's `runs.jsonl` for the experiment) and keys every expected (cell, candidate, variant, rep, mode).
-- A key is **missing** if no row exists or its status is not `ok`. Wholly absent reps or candidates are caught this way, unlike `incomplete_candidates`, which infers expected reps from observed rows.
-- `argmin_J` receives the planned-grid exclusion set.
+**Completeness against the planned grid** (round-5 major 3).
+- **Source:** the runner's own contract.
+  - Expected runs are the lines of **`plan.jsonl`** from the base plan **and** the extension plan, if run.
+  - Each line is joined by **`planner_key`** to the **latest** `index.jsonl` entry for that key in the experiment's runs directory (the runner's `_read_index`).
+  - There is no `runs.jsonl`; rev. 5's name was wrong.
+- **Run states** (per planned key):
+
+  | State | Source | Meaning for analysis |
+  |---|---|---|
+  | `unsupported` | plan line `status = "unsupported"` | Statically not runnable. The (candidate, cell, mode) is **removed from the candidate set** before selection, the same for every variant, and reported. It is never "missing". |
+  | `ok` | latest index `status = "ok"` | Complete |
+  | `completed_infeasible` | latest index `status` starts with `infeasible(` (failure-free packing, OOM or `unstable`), or a failure run skipped by the runner because its failure-free run was infeasible | Complete. The candidate is **ineligible** for the selector that uses those runs (selection-infeasible), and its arms in that mode are `heldout_infeasible` (J = ∞). Never "missing". |
+  | `missing` | no index entry, or latest entry `error` | Absent or failed: **missing** |
+
+- **Selector eligibility:**
+  - A candidate is **eligible** for a selector if it is planned (not `unsupported`) and none of its selection runs is `completed_infeasible`.
+  - The selector is `incomplete` only if an **eligible** candidate has a `missing` selection run.
+  - Hence c_A (failure-free) with one candidate `infeasible(unstable)` is not incomplete; that candidate is simply ineligible.
+- `argmin_J` receives the ineligible set and the missing set separately.
 
 **Selector outcomes** (selection reps 0–2). A selector is one of c_A, c_F,V0, c_F,V1, or c_σ,k(h):
 
 | Outcome | Condition |
 |---|---|
-| `incomplete` | Some planned selection run of a candidate the selector ranges over is missing |
-| `none` | Complete, and no candidate is selection-feasible |
+| `incomplete` | Some **eligible** candidate the selector ranges over has a `missing` selection run |
+| `none` | Complete, and no eligible candidate is selection-feasible |
 | `chosen(c)` | Complete, and c is the argmin (ties: key order) |
 
 **Arm outcomes** (held-out reps) for a concrete candidate c under variant k, in **precedence order**:
 
 | # | Class | Condition | Can fire a rule? |
 |---|---|---|---|
-| 1 | `missing` | Any planned held-out run of (c, k) is missing | No ("incomplete"; rerun once, then report) |
+| 1 | `missing` | Any planned held-out run of (c, k) is in state `missing` | No ("incomplete"; rerun once, then report) |
 | 2 | `zero_units` | ΣM = 0 (Q undefined) | No (reported) |
 | 3 | `heldout_infeasible` | ΣN = 0 (J = ∞), **or** Q 90% upper bound **< 0.95** | F-Q, F-B |
 | 4 | `feasible` | Q 90% lower bound **≥ 0.95** (inclusive), and J finite | P1, P2, F-B |
@@ -781,14 +821,10 @@ Exactly 0.95: a lower bound equal to 0.95 is `feasible`; an upper bound equal to
 - **P2, F2 regret change.**
   - Requires c_A, c_F,V0 and c_F,V1 all `chosen`, and the four arms (c_A, V0), (c_F,V0, V0), (c_A, V1), (c_F,V1, V1) all `feasible`.
   - Δ = [ln J_V1(c_A) − ln J_V1(c_F,V1)] − [ln J_V0(c_A) − ln J_V0(c_F,V0)].
-- **F-Q, feasibility** (separates selectors from arms):
-  - **(a) Arm comparisons.** For each **concrete** candidate c among the `chosen` values of {c_A, c_F,V0, c_F,V1}, compare arm (c, V0) with arm (c, V1) over the resolved classes {`feasible`, `heldout_infeasible`}. Fire if they differ.
-  - **(b) Selector change confirmed on held-out.**
-    - If c_F,V0 = `chosen(a)` and c_F,V1 = `none`: fire **only if** arm (a, V1) is `heldout_infeasible`. Otherwise report "selection_none under V1, not confirmed on held-out" (no fire). This is the round-4 masking case.
-    - Symmetric for V0 = `none`, V1 = `chosen(b)`: fire only if arm (b, V0) is `heldout_infeasible`.
-    - Both `none`: no fire; reported.
-    - Any selector `incomplete`: F-Q is "incomplete".
-  - c_A is failure-free-selected and the same under both variants, so it is only ever compared through (a).
+- **F-Q, feasibility** (round-5 major 2). The **home variant** of a chosen candidate is V0 for c_F,V0 and for c_A (whose failure-free choice is evaluated first under V0), and V1 for c_F,V1.
+  - F-Q **fires** iff, for some concrete chosen candidate c, arm (c, home) is **`feasible`** and arm (c, other variant) is **`heldout_infeasible`**. That is a confirmed held-out loss or gain of feasibility of an actual choice, in either direction.
+  - **Selector `none`** never fires F-Q by itself; it is reported ("no selection-feasible candidate under Vk"). Rev. 5's F-Q(b) is dropped: when it was confirmed it reduced to the rule above, and otherwise it was a selection-only trigger.
+  - **Incomplete selectors** contribute no comparison, and **do not override** a confirmed comparison from another chosen candidate. F-Q fires if any confirmed comparison exists. F-Q is "incomplete" only when no comparison is possible and some selector is `incomplete`.
   - Candidate-level counts over all 12 are secondary.
 - **F-B, break-even.** Blocks 1-H and 1 (h ∈ {3, 10, 30}).
   - For each fleet class σ and the best spot-using envelope: selector c_σ,k(h), and B = ln J_k(c_σ,k(h)) − ln J_OD. B is paired over held-out reps; J_OD is the selection-chosen all-on-demand candidate, failure-free, on the same reps.
@@ -798,7 +834,7 @@ Exactly 0.95: a lower bound equal to 0.95 is `feasible`; an upper bound equal to
     |---|---|
     | cheaper | `chosen` and arm `feasible`, and CI upper < 0 |
     | costlier | `chosen` and arm `feasible`, and CI lower > 0 |
-    | infeasible | Arm `heldout_infeasible`, or selector `none` |
+    | infeasible | Arm `heldout_infeasible` of the chosen candidate; **or**, when the selector is `none`, **every** eligible candidate of the class is `heldout_infeasible` (held-out confirmation). Stage 1 does **not** accept selection-only evidence: a selector `none` without that confirmation is `unresolved`. |
     | unresolved | Anything else (incl. `missing`, `zero_units`, `feasibility_unresolved`, selector `incomplete`, or a CI spanning 0) |
 
   - Crossing brackets between adjacent resolved classes are reported.
@@ -851,13 +887,13 @@ Each WP is reviewed by a different model.
 |---|---|---|---|---|
 | **R1** core availability (in flight) | Rust | §3.1–3.3: `Windowed` trigger, scale-1 openers, raw intervals, empirical/lognormal Q, `pool_map`, `shock_coupled`, `od_in_spot_window`, `CoverageAcc` (§4.3), trait change, `NotApplicable`, `cap_to` + `unavailable_s` config error. **Rev. 4 delta:** constructor takes `costed`; `coverage()` returns `CoverageTotals`. | Unit: p_trig cases; suppression; tie at `end`; pointwise nesting property test; `CoverageAcc` = brute-force union in both scopes; windows depend only on (seed, pool, events); keyed vector; legacy unchanged; parses the params fixture | 1.5 d |
 | **R2** config, manifest | Rust | Single-buffer params hash; overrides; `auto`; resolved trigger rate in the manifest; `[policy]` OPF keys and `[outputs]` flags (§4.4); OPF `replace_at` from `[candidate]`; strict-positivity checks | Config errors (probe ≤ 0, budget ∉ (0, 1], sha mismatch); the run-config fixture parses; 13 goldens unchanged | 0.5 d |
-| **R3** driver and outputs | Rust | Probe conversion; `launch_unavailable` details; `summary.availability` (two scopes); `InstanceView.launched_s` and `draining_since`; `LaunchRequest.purpose` through `LaunchAction`; `Ctx::note` → `opf_note` rows; **drain-complete detection, `Ext::Drained` wakeup, engine barrier, step 6a dispatch** (§3.5.4); `Action::Note` buffering; `fleet_mix`; `event_stream`; `subwindows` (generalized daily); outputs fixture owner | Scripted tests: probes at 180 s; refusal reasons; CRN of `details.window`; drain-complete fires once and only after all replicas retire, **including a P/D instance with a hand-off in flight at drain time**; §3.5.4 tests 1–5 (isolated retirement with no external event; retirement generated during an external step; P/D; kills; legacy trace identity); note rows follow their action rows; event digest equal across two candidates with different used pools; sub-window boundary test (§5); spot share null at zero capacity | 2.5 d |
-| **R4** OPF | Rust | §3.5.1–3.5.3: lineage, obligations, `start_active`, rebalance R1–R9 (incl. R8 interruption of o), deficit incl. promoting standbys, single tag allocator, `od_fallback`, V1-od handling, `PolicyNote` emission | §3.5.2 tests 1–5; rebalance: (6) fallback → commit → drain → `on_drained` terminate; (7) notice on r in Prespin: abandon, `owner[r]` removed, no obligation, o kept; (8) kill of r without notice: same; (9) notice on r after commit: r's own obligation, o not restored; (10) o not ready at commit: o terminated; (11) deficit or `Retry` defers probes, commit not deferred; (12) budget uses `rebalance_budget_frac`; (13) stale timers after abandon or commit ignored; (14) drain timeout → `WorkerKilled` failures resubmitted via `on_failed`; (15) configured on-demand lineage never rebalanced or spot-replaced; (16) legacy OPF byte-identical on the OPF golden; (17) 48 h recurring-window run: spot share above a floor; (18) `od_fallback = false` never launches on-demand; (19) no zero-delay timer is ever armed; (20) R8 each row: o noticed in Serving / Prespin / Draining, giving exactly one obligation (Serving), r adopted (Prespin) or none (Draining), with probe and timeout fenced; (21) a promoting resident standby keeps D = 0; (22) legacy `ext_seq` order of same-t timers unchanged | 2.5 d |
+| **R3** driver and outputs | Rust | Probe conversion; `launch_unavailable` details; `summary.availability` (two scopes); `InstanceView.launched_s` and `draining_since`; `LaunchRequest.purpose` through `LaunchAction`; `Ctx::note` → `opf_note` rows; **drain-complete detection, `Ext::Drained` wakeup, engine barrier, step 6a dispatch** (§3.5.4); `Action::Note` buffering; `fleet_mix`; `event_stream`; `subwindows` (generalized daily); outputs fixture owner | Scripted tests: probes at 180 s; refusal reasons; CRN of `details.window`; drain-complete fires once and only after all replicas retire, **including a P/D instance with a hand-off in flight at drain time**; §3.5.4 tests 1–5 (isolated retirement with no external event; retirement generated during an external step; P/D; kills; legacy trace identity), plus the step-6a batch test (a same-t timer plus two completions and a stale wake); spot share excludes noticed instances; note rows follow their action rows in `instance_events.jsonl`, including `launch_scheduled`; event digest equal across two candidates with different used pools; sub-window boundary test (§5); spot share null at zero capacity | 2.5 d |
+| **R4** OPF | Rust | §3.5.1–3.5.3: lineage, obligations, `start_active`, rebalance R1–R9 (incl. R8 interruption of o), deficit incl. promoting standbys, single tag allocator, `od_fallback`, V1-od handling, `PolicyNote` emission | §3.5.2 tests 1–5; rebalance: (6) fallback → commit → drain → `on_drained` terminate; (7) notice on r in Prespin: abandon, `owner[r]` removed, no obligation, o kept; (8) kill of r without notice: same; (9) notice on r after commit: r's own obligation, o not restored; (10) o not ready at commit: o terminated; (11) deficit or `Retry` defers probes, commit not deferred; (12) budget uses `rebalance_budget_frac`; (13) stale timers after abandon or commit ignored; (14) drain timeout → `WorkerKilled` failures resubmitted via `on_failed`; (15) configured on-demand lineage never rebalanced or spot-replaced; (16) legacy OPF byte-identical on the OPF golden; (17) 48 h recurring-window run: spot share above a floor; (18) `od_fallback = false` never launches on-demand; (19) no zero-delay timer is ever armed; (20) R8 each row: o noticed in Serving / Prespin / Draining, giving exactly one obligation (Serving), r adopted (Prespin) or none (Draining), with probe and timeout fenced; (21) a promoting resident standby keeps D = 0; (22) legacy `ext_seq` order of same-t timers unchanged; **(23)** o noticed at the same t as `on_ready(r)` (o serving, and o still starting): adoption, no drain or terminate of o, o's bill and refund equal the no-rebalance run, the later step-5 `on_notice(o)` is a no-op, and its kill removes the `Satisfied` obligation; **(24)** o killed at the same t as `on_ready(r)`: adoption, the step-5 `on_kill(o)` launches nothing; **(25)** r noticed and abandoned, then its kill: no obligation and no launch; **(26)** timer guard tests (i)–(iii) at now = 3,600 s | 2.5 d |
 | **R5** golden | Rust | One new fixture `avail_windows` (drain@notice; scripted events; params fixture). `GOLDEN_ONLY=<name>` single-fixture capture; `GOLDEN.json` keeps top-level anchor `20d4768e` and gains `fixtures.<name>.source_commit`; capture asserts the other fixtures are byte-identical | `golden_reproduces` on 14; capture refuses to touch others. OPF behaviour is covered by R4's scripted tests, since the harness runs one policy per fixture. | 0.25 d |
 | **R6** env consistency | Rust | refstats `--availability`: the §2.4 statistics through the shipped `Windowed` (common exogenous stream, launch-time checks, event-keyed durations) | **Acceptance = an exact regression target:** the first reviewed output on a fixed seed set is frozen as `spotlab/tests/fixtures/refstats_availability.json` and checked exactly thereafter. Agreement with `results/predcheck.txt` bands is **reported as an empirical comparison, not an acceptance invariant**: launch-time checks change semantics even for the design trigger when a window opens during a queued 150 s return. | 0.5 d |
 | **P1** fit tool (in flight) | Python | `tools/env/fit_availability.py` from `t1fit.py`; writes `env.availability.v3` exactly as §4.2; owns the params fixture | Synthetic traces (censoring, ramp, never-full, K ≥ 1, tent sums to 1, analytic G = quadrature); **tail-cancellation test** (second differences at k ≥ 1,000 ticks against high-precision quadrature, relative error ≤ 1e-6); **reject failed optimizer fits** (non-converged or σ at a bound → error, and the failed bootstrap refit is counted and reported); real data reproduces §2.3 | 0.5 d |
 | **P2** planner | Python | §4.4: path and hash, nested axis, `unavailable_scale`, `ec_key`, OPF axes and validation, dedup guard, outputs flags, ledger; owns the run-config fixture | Distinct `env_id` per scale and sha; ec keys differ by scale while base arms pair; OPF axes expand and validate; the emitted TOML equals the fixture | 1 d |
-| **P3** analysis | Python | §6.3–6.4 and §5 invariants: paired contrasts, outcome classes, P1/P2/F-Q/F-B, tiers, trigger OR, extension rule, event-stream check, sub-window early/late, spot-degraded marks, report section; owns `tools/common/outputs_schema.py` rules; **planned-grid completeness** from `runs.jsonl`; selector vs arm outcomes | Synthetic ledgers covering every class and rule, with each class combination at least once; n = 1 returns a point estimate with NaN bounds; non-monotone F-B; tier wording; extension with frozen selection; digest mismatch raises; the outputs fixture validates | 2 d |
+| **P3** analysis | Python | §6.3–6.4 and §5 invariants: paired contrasts, outcome classes, P1/P2/F-Q/F-B, tiers, trigger OR, extension rule, event-stream check, sub-window early/late, spot-degraded marks, report section; owns `tools/common/outputs_schema.py` rules; **planned-grid completeness** from `plan.jsonl` (base + extension) joined to the latest `index.jsonl` entry per `planner_key`, with the unsupported / completed-infeasible / missing states; selector eligibility; selector vs arm outcomes | Synthetic ledgers covering every class and rule, with each class combination at least once; n = 1 returns a point estimate with NaN bounds; non-monotone F-B; tier wording; extension with frozen selection; digest mismatch raises; the outputs fixture validates | 2 d |
 | **X** experiment | coordinator | `experiments/avail_bracket_f1f2.toml` (§6.2), all blocks | Block 0 checks, then launch | runs |
 
 **Totals:** Rust ≈ 7.75 d; Python ≈ 3.5 d.
@@ -990,7 +1026,26 @@ Each WP is reviewed by a different model.
 - **P2:** none to its emission code. It now owns the complete run-config fixture, produced from `tools/tests/fixtures/avail_spec_v4.toml` with `policy_notes` as a boolean. That is the type P2 already emits under rev. 4 §4.4.
 - **R3, R4, P3** (cleared in parts): the drain wakeup and barrier, note buffering, R8, the decision-table classes and planned-grid completeness are additions inside their scopes.
 
-## Appendix E. Reproduction
+## Appendix E. Round-5 findings (G0 r5, Codex, of 78e3f01)
+
+| Finding | Accepted? | Resolution |
+|---|---|---|
+| **CRITICAL** a positive probe can round to now and stall the clock | **Accepted** (verified: `set_timer` accepts t == now) | §3.5.3 "Strictly advancing timers": config requires finite ≥ 1 s (probe, timeout, environment probe) and finite ≥ 0 cooldown; a runtime `arm()` helper requires `t.is_finite() && t > now` or errors; tests at now = 3,600 s (R4 test 26). |
+| **MAJOR 1** fallback interruption loses to same-time readiness; user-terminate of a starting o | **Accepted** (verified: step 2 applies kills and marks notices before step 4; `on_kill` / `on_notice` at step 5) | R4 resolves from the views in order: r interrupted → R3; o interrupted and visible → adoption inside `on_ready(r)`, with no drain or terminate of o, so the provider kill governs the bill and refund; else commit. o's obligation is always created `Satisfied { by: r }`, so the step-5 callbacks are idempotent. Tests 23–24 (notice and kill, serving and starting o). Also fixed a related gap: R3 now records `abandoned` replacements so their later callbacks create no obligation (test 25). |
+| **MAJOR 2** F-Q fires without a held-out change; incomplete selector precedence; F-B selection-only | **Accepted** | F-Q fires only when a chosen candidate's arm is `feasible` in its home variant and `heldout_infeasible` in the other. F-Q(b) dropped; selector `none` is reported only. Incomplete selectors do not override confirmed comparisons. F-B's `infeasible` for a `none` selector requires every eligible candidate of the class to be held-out infeasible; Stage 1 accepts no selection-only evidence. |
+| **MAJOR 3** completeness source; failed vs infeasible vs unsupported | **Accepted** (verified: `plan.jsonl` plus latest `index.jsonl` entry per `planner_key`; `infeasible(unstable)` for failure-free runs; plan `unsupported`) | §6.3 run-state table: `unsupported` removed statically; `completed_infeasible` makes the candidate ineligible, never missing; absent or `error` = missing. Selectors are incomplete only via eligible candidates. Base and extension plans are joined. |
+| **MAJOR 4** realized spot share counts noticed instances | **Accepted** (verified: the notice path calls `engine.drain_worker` directly and leaves `Serving`) | The share predicate excludes instances with a notice deadline (the view already records it). `draining_since` stays for policy drains only. |
+| minor: step 6a extraction | **Accepted** | Range-extract same-t `C_DRAINED` keys before callbacks; batch = dispatch boundary; stale wakes consumed; test with a timer plus two completions and a stale wake. |
+| minor: notes stream; `launch_scheduled`; Parquet pre-pass | **Accepted** | Ordering contract and test name `instance_events.jsonl`, including `launch_scheduled`. Notes are not written to the Parquet `policy_action` table. |
+| minor: R8 adoption record | **Accepted** | Both a `Rebalance { AdoptedAsRecovery }` and a `Recovery { outcome: Adopted { inst } }` note. The recovery note is the record of o's fulfilment, so every victim's fulfilment appears as a recovery outcome (§5 invariant 6). |
+
+**Rejected findings:** none.
+
+**Interface changes:**
+- **P2:** validation bounds only (finite, ≥ 1 s for probe and timeout; finite cooldown). Flagged at the top.
+- **R1 / P1:** none.
+
+## Appendix F. Reproduction
 
 From the repo root, with `.venvs/tools/bin/python -I`:
 
