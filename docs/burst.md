@@ -51,6 +51,7 @@ burst data put spotlab-inputs /tmp/spotlab-inputs      # ~140 MB plus the six mi
 - The list was checked by running the shapes stage against a staging copy holding only these paths: same shapes hash as with the full `data/`.
 - A relocated H100 TP4 AISim run (from an old plan made on the laptop) also ran from that staging copy.
 - `stage_inputs.sh` dereferences symlinks: `timing/specs/<sha>.bin` are aliases locally and become plain files in the dataset.
+- **Availability sweeps (opt-in).** `tools/burst/inputs-availability.txt` lists `env/availability/`, the `env.availability.v3` params files that specs with `[environment.unavailable]` read (the planner records their SHA-256 and `spotlab-run` verifies it). It is not in the default dataset. Add it as a further manifest argument: `tools/burst/stage_inputs.sh data /tmp/spotlab-inputs tools/burst/inputs.txt tools/burst/inputs-tests.txt tools/burst/inputs-availability.txt`, then re-upload.
 - **Re-upload when an input changes.** For a new experiment, add its inputs to a manifest and re-upload.
 
 ## 3. Binaries: built every run, the same bytes on every worker

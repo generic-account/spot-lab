@@ -337,9 +337,11 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
     if "policy_params" in cand.table:
         # run.v2 [policy] (IL patch 8 migration policies).
         cfg["policy"] = dict(cand.table["policy_params"], name=cand.table["policy"])
-    # TODO(availability): emit policy_notes once its bool vs. "verbose" contract is settled.
-    outputs = {k: spec["outputs"][k] for k in ("fleet_mix", "event_digest", "subwindow_s")
+    # availability.md rev. 5 §4.4: policy_notes is a boolean (true writes every note).
+    outputs = {k: spec["outputs"][k] for k in ("fleet_mix", "policy_notes", "event_digest", "subwindow_s")
                if k in (spec.get("outputs") or {})}
+    if "policy_notes" in outputs and not isinstance(outputs["policy_notes"], bool):
+        raise PlanError(f"[outputs] policy_notes must be a boolean, got {outputs['policy_notes']!r}")
     if outputs:
         cfg["outputs"] = outputs
     # Speculative decoding: run.v2 `[roles.<role>.spec]` (specdec §3.1).

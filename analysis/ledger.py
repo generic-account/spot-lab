@@ -121,7 +121,7 @@ def summary_columns(s: dict) -> dict:
     fleet_mix = s.get("fleet_mix")
     if fleet_mix is not None:
         fallback = 0.0
-        counts = dict.fromkeys(("prespin_started", "committed", "abandoned", "drained", "drain_timeouts"), 0)
+        counts = dict.fromkeys(REBALANCE_COUNTERS, 0)
         for role in ("aggregated", "prefill", "decode"):
             mix = fleet_mix.get(role)
             if mix is None:
@@ -139,7 +139,10 @@ def summary_columns(s: dict) -> dict:
         out["subwindow_s"] = subwindows.get("subwindow_s")
         out["subwindow_residual_cost"] = subwindows.get("residual_cost")
         # Keep arbitrary-length window series as JSON, just like daily blocks.
-        out["subwindows"] = json.dumps(subwindows.get("items", []), separators=(",", ":"))
+        items = subwindows.get("items", [])
+        out["subwindows"] = json.dumps(items, separators=(",", ":"))
+        out["subwindow_n_counted"] = json.dumps([i.get("n_counted") for i in items], separators=(",", ":"))
+        out["subwindow_n_slo"] = json.dumps([i.get("n_slo") for i in items], separators=(",", ":"))
     return out
 
 
@@ -210,16 +213,31 @@ def _meta_columns(meta: dict) -> dict:
     return out
 
 
+# availability.md §5 summary.fleet_mix rebalance counters.
+REBALANCE_COUNTERS = ("prespin_started", "committed", "committed_od_terminated", "abandoned", "drained",
+                      "drain_timeouts", "drain_interrupted", "adopted_as_recovery", "probe_deferred_deficit",
+                      "probe_deferred_budget")
+
+
+def _params_default_trigger(path) -> str | None:
+    """`defaults.trigger` of the env.availability params file (None when unreadable)."""
+    try:
+        return (json.loads(Path(path).read_bytes()).get("defaults") or {}).get("trigger")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def availability_columns(meta: dict, cfg: dict) -> dict:
     unavailable = (cfg.get("environment") or {}).get("unavailable") or {}
     if unavailable.get("params"):
         return {
             "availability_scale": unavailable.get("scale", 1.0),
             "availability_params_sha": unavailable.get("params_sha256"),
-            "availability_trigger": unavailable.get("trigger", meta.get("availability_trigger", "reference_loss")),
+            "availability_trigger": unavailable.get("trigger") or meta.get("availability_trigger")
+            or _params_default_trigger(unavailable["params"]),
         }
     if (cfg.get("outputs") or {}).get("fleet_mix"):
-        return {"availability_scale": 0.0, "availability_params_sha": None, "availability_trigger": None}
+        return {"availability_scale": None, "availability_params_sha": None, "availability_trigger": None}
     return {k: meta[k] for k in ("availability_scale", "availability_params_sha", "availability_trigger") if k in meta}
 
 
