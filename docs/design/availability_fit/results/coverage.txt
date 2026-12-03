@@ -1,0 +1,3 @@
+h= 3: windows opened in costed window 2.0 (P(0) 0.13); coverage x0.5: median 0.06 [p10 0.00, p90 0.19] mean 0.09 | x1.0: median 0.11 [p10 0.00, p90 0.35] mean 0.15 | x2.0: median 0.19 [p10 0.00, p90 0.54] mean 0.24; nested in every rep: True
+h=10: windows opened in costed window 3.1 (P(0) 0.05); coverage x0.5: median 0.11 [p10 0.03, p90 0.31] mean 0.16 | x1.0: median 0.20 [p10 0.05, p90 0.53] mean 0.26 | x2.0: median 0.34 [p10 0.09, p90 0.77] mean 0.39; nested in every rep: True
+h=30: windows opened in costed window 3.9 (P(0) 0.02); coverage x0.5: median 0.15 [p10 0.05, p90 0.38] mean 0.19 | x1.0: median 0.28 [p10 0.09, p90 0.63] mean 0.32 | x2.0: median 0.46 [p10 0.16, p90 0.84] mean 0.48; nested in every rep: True

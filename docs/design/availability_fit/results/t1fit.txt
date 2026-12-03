@@ -1,0 +1,17 @@
+=== T1 spells, 4-node preemption trace (300 s) ===
+skypilot:us-east-1f          n= 74 cens=1 | LN mu=7.673 [7.28,8.01] sigma=1.671 [1.12,2.00] median=2149s [1446,3010] mean=8676s [3278,15233] p90=18284s | emp med=1800 mean=9205 p90=10380 max=246000 KM med=1800
+skypilot:us-east-2a          n= 46 cens=1 | LN mu=6.908 [6.54,7.30] sigma=1.266 [0.96,1.56] median=1001s [692,1485] mean=2230s [1322,3786] p90=5068s | emp med=600 mean=9287 p90=8160 max=310500 KM med=600
+skypilot:us-west-2c          n=104 cens=0 | LN mu=7.475 [7.30,7.67] sigma=0.964 [0.81,1.09] median=1764s [1475,2138] mean=2806s [2239,3533] p90=6063s | emp med=1950 mean=2838 p90=5520 max=20700 KM med=1800
+pooled (4-node)              n=224 cens=2 | LN mu=7.418 [7.27,7.62] sigma=1.718 [1.09,1.79] median=1666s [1434,2031] mean=7284s [2869,8186] p90=15056s | emp med=1800 mean=6239 p90=7200 max=310500 KM med=1800
+T1 vs drops-in-spell: Spearman 0.410 p=2.1e-10; 1-drop med 600 (n=106) vs >=2 med 2400 (n=116)
+T1 start full med 1500 (n=177) vs depleted med 3300 (n=45), MWU p=0.035
+Kruskal-Wallis T1 across AZs p=0.023
+  LOAO us-east-1f: held-out med 1800 vs others 1800, MWU p=0.1
+  LOAO us-east-2a: held-out med 600 vs others 1800, MWU p=0.0085
+  LOAO us-west-2c: held-out med 1950 vs others 1500, MWU p=0.57
+
+=== Corroboration: 1-node preemption traces (T1 = zero-run) ===
+1-node V100 (32 s)           n=202 cens=2 | LN mu=7.339 [7.14,7.51] sigma=1.504 [1.36,1.68] median=1540s [1260,1832] mean=4771s [3630,6406] p90=10581s | emp med=1424 mean=4891 p90=8458 max=73824 KM med=1472
+wrote /tmp/claude-1001/-home-agent-workspace-spot-lab/58217ccd-7513-5307-bba4-d16a28d31bc3/scratchpad/avail/t1fit.json
+
+[exited with code 0]

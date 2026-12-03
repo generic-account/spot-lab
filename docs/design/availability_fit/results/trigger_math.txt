@@ -1,0 +1,20 @@
+severity Beta(mean 0.01, conc 1.595): E[1-(1-f)^4] = 0.0239 (vs E[f] = 0.01)
+N | P(no window | fleet hit) independent | slot-coupled | P(fleet hit) per event
+ 1 | 0.278 | 0.000 | 0.0100
+ 2 | 0.319 | 0.000 | 0.0161
+ 4 | 0.376 | 0.000 | 0.0239
+ 8 | 0.444 | 0.273 | 0.0328
+16 | 0.514 | 0.439 | 0.0425
+24 | 0.553 | 0.507 | 0.0484
+
+trigger rate (per pool-day, all regimes) at h = 10 as the severity mean is swept (conc fixed):
+  sev_mean 0.01:  23.85 triggers/day
+  sev_mean 0.05:  23.05 triggers/day
+  sev_mean 0.10:  22.08 triggers/day
+  sev_mean 0.25:  19.39 triggers/day
+  sev_mean 0.50:  15.55 triggers/day
+
+turbulent episodes with no trigger (expected triggers per episode, P(none)):
+  h= 3: E[triggers | T episode] = 0.91, P(none) = 0.524
+  h=10: E[triggers | T episode] = 3.03, P(none) = 0.248
+  h=30: E[triggers | T episode] = 9.10, P(none) = 0.099
