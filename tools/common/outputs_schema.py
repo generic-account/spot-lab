@@ -68,7 +68,10 @@ def tables_for(level: str, workload_form: str) -> List[str]:
 CORE_FILES = ("run.toml", "provider.toml", "instances.jsonl", "instance_events.jsonl", "summary.json",
               "manifest.json", "requests.jsonl.zst", "sessions.jsonl.zst", "flows.jsonl.zst")
 # summary.json keys added by outputs v1 (absent in legacy runs; ignored when comparing with one).
-SUMMARY_V1_KEYS = ("slo_fail", "session_slo_fail", "hist_by", "occupancy", "router")
+# The last four are optional (availability.md §5): written only with `unavailable.params`
+# (`availability`) or the `[outputs]` flags `fleet_mix`, `event_digest`, `subwindow_s`.
+SUMMARY_V1_OPTIONAL_KEYS = ("availability", "fleet_mix", "event_stream", "subwindows")
+SUMMARY_V1_KEYS = ("slo_fail", "session_slo_fail", "hist_by", "occupancy", "router") + SUMMARY_V1_OPTIONAL_KEYS
 
 # ------------------------------------------------------------------------------ enumerations
 STATUS = ("completed", "timed_out", "censored", "dropped", "rejected")
@@ -807,8 +810,406 @@ def validate_run_dir(run_dir: Path) -> List[str]:
             if bs > (b - a) * (1 + 1e-6) + 1e-6:
                 errs.append(f"ts_replica row {k}: busy_s > interval length")
                 break
+    # availability.md §5 blocks (each optional); sim_end = the end of the fleet grid.
+    errs += validate_availability_blocks(summary, evs, insts, sim_end_s=max(f["t_hi"], default=None))
     return errs
 
+
+# ------------------------------------------------------------------------------ availability (§5)
+# docs/design/availability.md §5 (rev. 7). Owned by WP P3; R3's binary and its outputs fixture
+# (spotlab/tests/fixtures/avail_outputs_v1/, README there) must satisfy these rules.
+WINDOW_OUTCOMES = ("opened", "suppressed", "not_triggered", "not_applicable")
+WINDOW_KEYS = {
+    "opened": {"outcome", "start_s", "end1_s", "end_s", "d_s", "u", "set"},
+    "suppressed": {"outcome", "open_until_s"},
+    "not_triggered": {"outcome"},
+    "not_applicable": {"outcome"},
+}
+UNAVAIL_REASONS = ("window", "cap", "launch_draw", "od_in_spot_window")
+LAUNCH_UNAVAILABLE_V4_KEYS = ("reason", "window_event_id", "retry_at_s", "key_ns")
+PURPOSES = ("initial", "replacement", "standby", "fallback", "rebalance")
+RECOVERY_PHASES = ("notice", "kill", "retry")
+RECOVERY_OUTCOMES = {"promoted": {"standby"}, "launched": {"inst", "market"}, "adopted": {"inst"},
+                     "retry": {"at"}, "open": set()}
+REBALANCE_TRANSITIONS = ("fallback_created", "prespin_started", "abandoned", "committed", "committed_od_terminated",
+                         "drained", "drain_timeout", "drain_interrupted", "fallback_interrupted",
+                         "adopted_as_recovery")
+REBALANCE_TERMINAL = ("committed_od_terminated", "drained", "drain_timeout", "drain_interrupted",
+                      "fallback_interrupted", "adopted_as_recovery")
+AFTER_COMMITTED = ("drained", "drain_timeout", "drain_interrupted")
+NOTE_REASONS = ("none", "notice", "kill", "refused")
+FULFILMENT_OUTCOMES = ("promoted", "launched", "adopted")
+REBALANCE_COUNTERS = ("prespin_started", "committed", "committed_od_terminated", "abandoned", "drained",
+                      "drain_timeouts", "drain_interrupted", "adopted_as_recovery", "probe_deferred_deficit",
+                      "probe_deferred_budget")
+AVAIL_COUNTERS = ("events", "opened", "suppressed", "not_triggered", "not_applicable", "coverage_s", "refusals")
+AVAIL_SCOPES = ("window", "run")
+EVENT_STREAM_VERSION = "pool_event_stream.v1"
+# Contract chosen by P3 where §5 says only "the same share and seconds per sub-window": each role
+# of `fleet_mix` carries `subwindows: [{k, realized_spot_share, od_fallback_instance_s, deficit_s}]`,
+# one entry per `summary.subwindows.items` entry (an empty list when `subwindow_s` is unset).
+FLEET_MIX_ROLE_KEYS = {"realized_spot_share", "od_fallback_instance_s", "deficit_s", "rebalance", "subwindows"}
+FLEET_MIX_SUBWINDOW_KEYS = {"k", "realized_spot_share", "od_fallback_instance_s", "deficit_s"}
+SUBWINDOW_ITEM_KEYS = {"k", "t0_s", "t1_s", "cost", "bill", "n_counted", "n_slo"}
+BILL_ITEMS = ("serving", "idle", "standby", "startup", "noticed", "refunded", "transfer", "total")
+_TOL = 1e-9
+
+
+def _num(x) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def _int(x) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def _close(a, b) -> bool:
+    return math.isclose(a, b, rel_tol=_TOL, abs_tol=_TOL)
+
+
+def _pool_ok(p) -> bool:
+    if not isinstance(p, str):
+        return False
+    parts = p.split("|")
+    return len(parts) == 3 and all(parts) and parts[2] in ("spot", "on_demand")
+
+
+def _key_ns_ok(k) -> bool:
+    if not isinstance(k, str) or ":" not in k:
+        return False
+    a, b = k.split(":", 1)
+    return a in ("active", "standby") and b in ROLES
+
+
+def check_window_details(w, where: str) -> List[str]:
+    """`pool_event.details.window` (the WindowOutcome serde form, spotlab-core/tests/serde_forms.rs).
+    `u` and `set` are nullable: both are null for an explicit event `unavailable_s`."""
+    if not isinstance(w, dict) or w.get("outcome") not in WINDOW_OUTCOMES:
+        return [f"{where}: window must be an object with outcome in {WINDOW_OUTCOMES}"]
+    o = w["outcome"]
+    if set(w) != WINDOW_KEYS[o]:
+        return [f"{where}: window keys {sorted(w)} != {sorted(WINDOW_KEYS[o])}"]
+    errs = []
+    if o == "opened":
+        for k in ("start_s", "end1_s", "end_s", "d_s"):
+            if not _num(w[k]):
+                errs.append(f"{where}: window.{k} must be a finite number")
+        if errs:
+            return errs
+        if w["d_s"] < 0 or w["end_s"] < w["start_s"] or w["end1_s"] < w["start_s"]:
+            errs.append(f"{where}: an opened window needs d_s ≥ 0 and start_s ≤ end_s, end1_s")
+        if w["u"] is not None and not (_num(w["u"]) and 0.0 <= w["u"] < 1.0):
+            errs.append(f"{where}: window.u must be null or in [0, 1)")
+        if w["set"] is not None and not (isinstance(w["set"], str) and w["set"]):
+            errs.append(f"{where}: window.set must be null or a non-empty string")
+    elif o == "suppressed" and not _num(w["open_until_s"]):
+        errs.append(f"{where}: window.open_until_s must be a finite number")
+    return errs
+
+
+def check_policy_note(n, where: str) -> List[str]:
+    """`opf_note` row `details`: the typed PolicyNote (availability.md §3.5.3, §5)."""
+    if not isinstance(n, dict) or n.get("note") not in ("recovery", "rebalance"):
+        return [f"{where}: note must be an object with note = recovery | rebalance"]
+    if n["note"] == "recovery":
+        extra = RECOVERY_OUTCOMES.get(n.get("outcome"))
+        if extra is None:
+            return [f"{where}: recovery outcome {n.get('outcome')!r} not in {list(RECOVERY_OUTCOMES)}"]
+        want = {"note", "victim", "phase", "outcome"} | extra
+        if set(n) != want:
+            return [f"{where}: recovery keys {sorted(n)} != {sorted(want)}"]
+        errs = []
+        if not _int(n["victim"]) or n["phase"] not in RECOVERY_PHASES:
+            errs.append(f"{where}: recovery victim must be an instance id and phase in {RECOVERY_PHASES}")
+        for k in ("standby", "inst"):
+            if k in n and not _int(n[k]):
+                errs.append(f"{where}: recovery {k} must be an instance id")
+        if "market" in n and n["market"] not in ("spot", "on_demand"):
+            errs.append(f"{where}: recovery market {n['market']!r}")
+        if "at" in n and not _num(n["at"]):
+            errs.append(f"{where}: recovery at must be a finite time")
+        return errs
+    want = {"note", "od", "spot", "transition", "reason"}
+    if set(n) != want:
+        return [f"{where}: rebalance keys {sorted(n)} != {sorted(want)}"]
+    errs = []
+    if not _int(n["od"]) or not (n["spot"] is None or _int(n["spot"])):
+        errs.append(f"{where}: rebalance od must be an instance id and spot an id or null")
+    if n["transition"] not in REBALANCE_TRANSITIONS:
+        errs.append(f"{where}: rebalance transition {n['transition']!r}")
+    if n["reason"] not in NOTE_REASONS:
+        errs.append(f"{where}: rebalance reason {n['reason']!r}")
+    return errs
+
+
+def check_note_invariants(notes: Sequence[dict]) -> List[str]:
+    """§5 invariant 6 over well-formed `opf_note` details, in row order."""
+    errs = []
+    fb: Dict[int, List[str]] = {}
+    fulfil: Dict[int, int] = {}
+    for n in notes:
+        if n.get("note") == "rebalance":
+            fb.setdefault(n["od"], []).append(n["transition"])
+        elif n.get("note") == "recovery" and n.get("outcome") in FULFILMENT_OUTCOMES:
+            fulfil[n["victim"]] = fulfil.get(n["victim"], 0) + 1
+    for od, seq in sorted(fb.items()):
+        term = [i for i, t in enumerate(seq) if t in REBALANCE_TERMINAL]
+        if len(term) > 1:
+            errs.append(f"opf_note: fallback od={od} has {len(term)} terminal transitions {seq}")
+        elif term and term[0] != len(seq) - 1:
+            errs.append(f"opf_note: fallback od={od} has transitions after its terminal one {seq}")
+        for i, t in enumerate(seq):
+            nxt = seq[i + 1] if i + 1 < len(seq) else None
+            if t == "committed" and nxt is not None and nxt not in AFTER_COMMITTED:
+                errs.append(f"opf_note: fallback od={od}: committed followed by {nxt!r} {seq}")
+    for v, k in sorted(fulfil.items()):
+        if k > 1:
+            errs.append(f"opf_note: recovery victim {v} has {k} promoted/launched/adopted outcomes")
+    return errs
+
+
+def validate_availability_blocks(summary: dict, instance_events: Sequence[dict], instances: Sequence[dict],
+                                 sim_end_s: Optional[float] = None) -> List[str]:
+    """The availability.md §5 additions of one run: `details.window`, the `launch_unavailable`
+    details, `instances.purpose`, `opf_note` rows, `summary.{availability, fleet_mix, event_stream,
+    subwindows}` and invariants 1–6, each in its declared scope. Every block is optional; a
+    present block is checked. ``sim_end_s`` enables the run-scope bound of invariant 4. Usable on
+    the hand-written 3-file fixture (§4.0 (i)); `validate_run_dir` calls it too."""
+    errs: List[str] = []
+    window = summary.get("window") or [0.0, 0.0]
+    t_warm, t_end = float(window[0]), float(window[1])
+    in_win = lambda t: t_warm <= t < t_end  # noqa: E731
+    avail = summary.get("availability")
+    evs = list(instance_events)
+    insts = list(instances)
+    # pool_event rows: details.window iff `params` is set (summary.availability present).
+    for k, e in enumerate(evs):
+        if e.get("kind") != "pool_event":
+            continue
+        d = e.get("details") or {}
+        if avail is not None:
+            if "window" not in d:
+                errs.append(f"instance_events row {k}: pool_event without details.window")
+            else:
+                errs += check_window_details(d["window"], f"instance_events row {k}")
+        elif "window" in d:
+            errs.append(f"instance_events row {k}: details.window without summary.availability")
+    # launch_unavailable details (new binary): required with availability, typed when present.
+    refusals: Dict[str, List[float]] = {}
+    for k, e in enumerate(evs):
+        if e.get("kind") != "launch_unavailable":
+            continue
+        d = e.get("details") or {}
+        w = f"instance_events row {k} (launch_unavailable)"
+        present = [x for x in LAUNCH_UNAVAILABLE_V4_KEYS if x in d]
+        if not present and avail is None:
+            continue
+        if len(present) != len(LAUNCH_UNAVAILABLE_V4_KEYS):
+            errs.append(f"{w}: details must carry all of {LAUNCH_UNAVAILABLE_V4_KEYS}")
+            continue
+        if d["reason"] not in UNAVAIL_REASONS:
+            errs.append(f"{w}: reason {d['reason']!r} not in {UNAVAIL_REASONS}")
+        we = d["window_event_id"]
+        if we is not None and not _int(we):
+            errs.append(f"{w}: window_event_id must be an event id or null")
+        if d["reason"] in ("cap", "launch_draw") and we is not None:
+            errs.append(f"{w}: window_event_id must be null for reason {d['reason']}")
+        if not (_num(d["retry_at_s"]) and d["retry_at_s"] >= e["t_s"]):
+            errs.append(f"{w}: retry_at_s must be a finite time ≥ t_s")
+        if not _key_ns_ok(d["key_ns"]):
+            errs.append(f"{w}: key_ns {d['key_ns']!r} must be active|standby:<role>")
+        if d["reason"] == "window":
+            refusals.setdefault(d.get("pool"), []).append(e["t_s"])
+    # instances.purpose iff fleet_mix.
+    fm = summary.get("fleet_mix")
+    for i in insts:
+        if fm is not None and i.get("purpose") not in PURPOSES:
+            errs.append(f"instances.jsonl id {i.get('id')}: purpose {i.get('purpose')!r} not in {PURPOSES}")
+        elif fm is None and "purpose" in i:
+            errs.append(f"instances.jsonl id {i.get('id')}: purpose without summary.fleet_mix")
+    # opf_note rows and invariant 6.
+    notes = []
+    for k, e in enumerate(evs):
+        if e.get("kind") == "opf_note":
+            ne = check_policy_note(e.get("details"), f"instance_events row {k} (opf_note)")
+            errs += ne
+            if not ne:
+                notes.append(e["details"])
+    errs += check_note_invariants(notes)
+    es = summary.get("event_stream")
+    es_ok = isinstance(es, dict) and set(es) == {"version", "cutoff_s", "n_events", "sha256"}
+    # summary.availability and invariants 1–5.
+    if avail is not None:
+        if not isinstance(avail, dict) or set(avail) != {"per_pool"} or not isinstance(avail["per_pool"], dict):
+            errs.append("summary.availability: must be {per_pool: {<PoolKey>: counters}}")
+        else:
+            want = {f"{c}_{s}" for c in AVAIL_COUNTERS for s in AVAIL_SCOPES}
+            used = {i.get("pool") for i in insts} | {(e.get("details") or {}).get("pool") for e in evs
+                                                     if e.get("kind") == "launch_unavailable"}
+            sum_events_window = 0
+            for pool, c in sorted(avail["per_pool"].items()):
+                w = f"summary.availability.per_pool[{pool}]"
+                if not _pool_ok(pool):
+                    errs.append(f"{w}: not a canonical PoolKey")
+                if not isinstance(c, dict) or set(c) != want:
+                    errs.append(f"{w}: keys must be {sorted(want)}")
+                    continue
+                bad = sorted(k for k, v in c.items()
+                             if not (_num(v) and v >= 0 and (k.startswith("coverage_s") or _int(v))))
+                if bad:
+                    errs.append(f"{w}: {bad} must be non-negative (integer counts, finite coverage_s)")
+                    continue
+                for s in AVAIL_SCOPES:  # invariant 1
+                    parts = sum(c[f"{x}_{s}"] for x in WINDOW_OUTCOMES)
+                    if parts != c[f"events_{s}"]:
+                        errs.append(f"{w}: invariant 1 ({s}): outcomes sum {parts} != events_{s} {c[f'events_{s}']}")
+                pe = ((summary.get("per_pool") or {}).get(pool) or {}).get("pool_events", 0)
+                if c["events_window"] != pe:  # invariant 2
+                    errs.append(f"{w}: invariant 2: events_window {c['events_window']} != "
+                                f"summary.per_pool.pool_events {pe}")
+                sum_events_window += c["events_window"]
+                ts = refusals.get(pool, [])
+                if c["refusals_run"] != len(ts):  # invariant 3
+                    errs.append(f"{w}: invariant 3: refusals_run {c['refusals_run']} != {len(ts)} "
+                                "launch_unavailable rows with reason window")
+                if c["refusals_window"] != sum(1 for t in ts if in_win(t)):
+                    errs.append(f"{w}: refusals_window {c['refusals_window']} != window refusals in [t_warm, t_end)")
+                if c["coverage_s_window"] > (t_end - t_warm) * (1 + _TOL) + _TOL:  # invariant 4
+                    errs.append(f"{w}: invariant 4: coverage_s_window > t_end − t_warm")
+                if sim_end_s is not None and c["coverage_s_run"] > sim_end_s * (1 + _TOL) + _TOL:
+                    errs.append(f"{w}: invariant 4: coverage_s_run > sim_end")
+                for x in ("events", "refusals", "coverage_s"):
+                    if c[f"{x}_window"] > c[f"{x}_run"] * (1 + _TOL) + _TOL:
+                        errs.append(f"{w}: {x}_window > {x}_run")
+                if pool in used:  # every pool_event row of a used pool is kept (used_pools.v2)
+                    rows = [e for e in evs if e.get("kind") == "pool_event"
+                            and (e.get("details") or {}).get("pool") == pool
+                            and isinstance((e.get("details") or {}).get("window"), dict)]
+                    for s, sel in (("run", rows), ("window", [e for e in rows if in_win(e["t_s"])])):
+                        got = {x: sum(1 for e in sel if e["details"]["window"].get("outcome") == x)
+                               for x in WINDOW_OUTCOMES}
+                        exp = {x: c[f"{x}_{s}"] for x in WINDOW_OUTCOMES}
+                        if got != exp:
+                            errs.append(f"{w}: {s}-scope outcome counts {exp} != pool_event rows {got}")
+            if es_ok and _int(es["n_events"]):  # invariant 5
+                if es["n_events"] < sum_events_window or (t_warm == 0 and es["n_events"] != sum_events_window):
+                    errs.append(f"invariant 5: event_stream.n_events {es['n_events']} vs Σ events_window "
+                                f"{sum_events_window} (≥, and = when t_warm = 0)")
+    # summary.event_stream
+    if es is not None:
+        if not es_ok:
+            errs.append("summary.event_stream: keys must be version, cutoff_s, n_events, sha256")
+        else:
+            if es["version"] != EVENT_STREAM_VERSION:
+                errs.append(f"summary.event_stream.version {es['version']!r} != {EVENT_STREAM_VERSION!r}")
+            if not (_num(es["cutoff_s"]) and _close(es["cutoff_s"], t_end)):
+                errs.append(f"summary.event_stream.cutoff_s {es['cutoff_s']} != t_end {t_end}")
+            if not (_int(es["n_events"]) and es["n_events"] >= 0):
+                errs.append("summary.event_stream.n_events must be a non-negative integer")
+            h = es["sha256"]
+            if not (isinstance(h, str) and len(h) == 64 and all(ch in "0123456789abcdef" for ch in h)):
+                errs.append("summary.event_stream.sha256 must be 64 lowercase hex digits")
+    # summary.subwindows
+    sw = summary.get("subwindows")
+    n_items = 0
+    if sw is not None:
+        errs += _check_subwindows(sw, summary, t_warm, t_end)
+        if isinstance(sw, dict) and isinstance(sw.get("items"), list):
+            n_items = len(sw["items"])
+    # summary.fleet_mix
+    if fm is not None:
+        if not isinstance(fm, dict) or not fm or any(r not in ROLES for r in fm):
+            errs.append(f"summary.fleet_mix: keys must be roles {ROLES}")
+        else:
+            for role, m in fm.items():
+                w = f"summary.fleet_mix.{role}"
+                if not isinstance(m, dict) or set(m) != FLEET_MIX_ROLE_KEYS:
+                    errs.append(f"{w}: keys must be {sorted(FLEET_MIX_ROLE_KEYS)}")
+                    continue
+                errs += _check_share_seconds(m, w)
+                rb = m["rebalance"]
+                if not isinstance(rb, dict) or set(rb) != set(REBALANCE_COUNTERS) or \
+                        not all(_int(v) and v >= 0 for v in rb.values()):
+                    errs.append(f"{w}.rebalance: keys must be {REBALANCE_COUNTERS} with non-negative counts")
+                subs = m["subwindows"]
+                if not isinstance(subs, list) or len(subs) != n_items:
+                    errs.append(f"{w}.subwindows: one entry per summary.subwindows item ({n_items})")
+                    continue
+                for k, x in enumerate(subs):
+                    if not isinstance(x, dict) or set(x) != FLEET_MIX_SUBWINDOW_KEYS or x["k"] != k:
+                        errs.append(f"{w}.subwindows[{k}]: keys must be {sorted(FLEET_MIX_SUBWINDOW_KEYS)}, k = {k}")
+                        continue
+                    errs += _check_share_seconds(x, f"{w}.subwindows[{k}]")
+    return errs
+
+
+def _check_share_seconds(m: dict, w: str) -> List[str]:
+    errs = []
+    s = m["realized_spot_share"]
+    if s is not None and not (_num(s) and -_TOL <= s <= 1 + _TOL):
+        errs.append(f"{w}: realized_spot_share must be null or in [0, 1]")
+    for k in ("od_fallback_instance_s", "deficit_s"):
+        if not (_num(m[k]) and m[k] >= 0):
+            errs.append(f"{w}: {k} must be a non-negative number")
+    return errs
+
+
+def _check_subwindows(sw, summary: dict, t_warm: float, t_end: float) -> List[str]:
+    """`summary.subwindows` (§5): w_k = [t_warm + kΔ, min(t_warm + (k+1)Δ, t_end)) for
+    k < ⌈(t_end − t_warm)/Δ⌉; each bill itemized like `summary.bill`; residual = bill.total − Σ cost_k;
+    the sub-windows tile the costed window, so Σ n_counted and Σ n_slo equal the summary's."""
+    if not isinstance(sw, dict) or set(sw) != {"subwindow_s", "items", "residual_cost"}:
+        return ["summary.subwindows: keys must be subwindow_s, items, residual_cost"]
+    d = sw["subwindow_s"]
+    if not (_num(d) and d > 0) or not isinstance(sw["items"], list) or not _num(sw["residual_cost"]):
+        return ["summary.subwindows: subwindow_s > 0, items a list and residual_cost a number"]
+    errs = []
+    n_want = max(0, math.ceil((t_end - t_warm) / d - _TOL))
+    items = sw["items"]
+    if len(items) != n_want:
+        errs.append(f"summary.subwindows: {len(items)} items != ⌈(t_end − t_warm)/Δ⌉ = {n_want}")
+    slo = sorted(summary.get("slo") or {})
+    tot_cost, tot_n, tot_slo = 0.0, 0, {L: 0 for L in slo}
+    for k, it in enumerate(items):
+        w = f"summary.subwindows.items[{k}]"
+        if not isinstance(it, dict) or set(it) != SUBWINDOW_ITEM_KEYS:
+            errs.append(f"{w}: keys must be {sorted(SUBWINDOW_ITEM_KEYS)}")
+            continue
+        t0 = t_warm + k * d
+        if it["k"] != k or not (_num(it["t0_s"]) and _close(it["t0_s"], t0)) or \
+                not (_num(it["t1_s"]) and _close(it["t1_s"], min(t0 + d, t_end))):
+            errs.append(f"{w}: k, t0_s, t1_s must be {k}, {t0}, {min(t0 + d, t_end)}")
+        b = it["bill"]
+        if not isinstance(b, dict) or set(b) != set(BILL_ITEMS) or not all(_num(v) for v in b.values()):
+            errs.append(f"{w}.bill: keys must be {BILL_ITEMS} (finite numbers)")
+            continue
+        parts = b["serving"] + b["idle"] + b["standby"] + b["startup"] + b["noticed"] - b["refunded"] + b["transfer"]
+        if not _close(parts, b["total"]):
+            errs.append(f"{w}.bill: total {b['total']} != categories − refunded + transfer {parts}")
+        if not (_num(it["cost"]) and _close(it["cost"], b["total"])):
+            errs.append(f"{w}: cost != bill.total")
+        if not (_int(it["n_counted"]) and it["n_counted"] >= 0):
+            errs.append(f"{w}: n_counted must be a non-negative integer")
+            continue
+        if not isinstance(it["n_slo"], dict) or sorted(it["n_slo"]) != slo or \
+                not all(_int(v) and 0 <= v <= it["n_counted"] for v in it["n_slo"].values()):
+            errs.append(f"{w}: n_slo must map every SLO name {slo} to a count ≤ n_counted")
+            continue
+        tot_cost += it["cost"]
+        tot_n += it["n_counted"]
+        for L in slo:
+            tot_slo[L] += it["n_slo"][L]
+    if errs:
+        return errs
+    total = (summary.get("bill") or {}).get("total")
+    if _num(total) and not _close(sw["residual_cost"], total - tot_cost):
+        errs.append(f"summary.subwindows.residual_cost {sw['residual_cost']} != bill.total − Σ cost_k {total - tot_cost}")
+    if "n_counted" in summary and tot_n != summary["n_counted"]:
+        errs.append(f"summary.subwindows: Σ n_counted {tot_n} != summary.n_counted {summary['n_counted']}")
+    for L in slo:
+        if tot_slo[L] != (summary["slo"][L] or {}).get("n_slo"):
+            errs.append(f"summary.subwindows: Σ n_slo.{L} {tot_slo[L]} != summary.slo.{L}.n_slo")
+    return errs
 
 # ------------------------------------------------------------------------------ markdown
 _TITLES = {

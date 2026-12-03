@@ -118,8 +118,12 @@ def summary_columns(s: dict) -> dict:
     stream = s.get("event_stream")
     if stream is not None:
         out["event_stream_sha256"] = stream.get("sha256")
+        # availability.md §6.3 event-stream check (analysis.avail_rules) compares cutoff and count too.
+        out["event_stream_cutoff_s"] = stream.get("cutoff_s")
+        out["event_stream_n_events"] = stream.get("n_events")
     fleet_mix = s.get("fleet_mix")
     if fleet_mix is not None:
+        out["fleet_mix"] = json.dumps(fleet_mix, separators=(",", ":"), sort_keys=True)
         fallback = 0.0
         counts = dict.fromkeys(REBALANCE_COUNTERS, 0)
         for role in ("aggregated", "prefill", "decode"):

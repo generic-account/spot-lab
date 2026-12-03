@@ -13,6 +13,9 @@
   provenance sidecar JSON.
 * ``outputs {index,compact} <runs> ...``: run outputs v1 (``analysis.outputs``):
   ``outputs_index.parquet`` and a hive-partitioned compact copy.
+* ``availability <runs> --plan BASE [--plan EXT] --out <dir> [--frozen <dir>/availability.json]``:
+  the availability pilot's decision rules (``analysis.avail_rules``; docs/design/availability.md
+  §6.3–6.4): ``availability.json`` and the report section ``availability.md``.
 """
 from __future__ import annotations
 
@@ -195,6 +198,35 @@ def _hazards(s: str):
     return [float(x) for x in s.split(",")]
 
 
+def availability_main(argv) -> int:
+    """``availability RUNS --plan BASE [--plan EXT] --out DIR [--frozen SEL.json]``: the
+    availability-pilot decision rules (docs/design/availability.md §6.3–6.4). Writes
+    ``availability.json`` (with ``selection``, the frozen selection for an extension recompute)
+    and ``availability.md``."""
+    from . import avail_grid as AG
+    from . import avail_report as AR
+    from . import avail_rules as AR_
+
+    ap = argparse.ArgumentParser(prog="python -m analysis availability")
+    ap.add_argument("runs", type=Path, help="runs/<experiment> (index.jsonl)")
+    ap.add_argument("--plan", type=Path, action="append", required=True,
+                    help="plan dir; repeat for the extension plan (lines deduplicated by planner_key)")
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--slo", default="interactive")
+    ap.add_argument("--gate-h", type=float, default=10.0)
+    ap.add_argument("--frozen", type=Path, help="availability.json of the base analysis (extension: frozen selection)")
+    a = ap.parse_args(argv)
+    grid = AG.build_grid(a.plan, a.runs, slo=a.slo)
+    frozen = json.loads(a.frozen.read_text())["selection"] if a.frozen else None
+    res = AR_.analyze(grid, AR_.Config(gate_h=a.gate_h, slo=a.slo), frozen=frozen)
+    a.out.mkdir(parents=True, exist_ok=True)
+    # NaN / Infinity stay as Python's JSON extensions (json.loads reads them back).
+    (a.out / "availability.json").write_text(json.dumps(res, indent=1, default=str) + "\n")
+    (a.out / "availability.md").write_text(AR.render(res) + "\n")
+    print(f"availability -> {a.out / 'availability.md'} (v4 trigger: {res['trigger']['v4']})")
+    return 0
+
+
 def main(argv=None) -> int:
     import sys
 
@@ -203,6 +235,8 @@ def main(argv=None) -> int:
         from . import outputs as O
 
         return O.main(argv[1:])
+    if argv[:1] == ["availability"]:
+        return availability_main(argv[1:])
     ap = argparse.ArgumentParser(prog="python -m analysis")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("ledger")
