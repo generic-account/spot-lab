@@ -182,7 +182,196 @@ def test_f1_direct_points_usable_and_ondemand(tmp_path):
     assert a10["refunded_share"] == pytest.approx(0.02 / 1.02, rel=1e-6)
     assert a10["J_gross"] > a10["J"]
     prov = F.f1(ctx, tmp_path)
-    assert prov["status"] in ("ok", "partial") and prov["panels"]["slice0"]["n_direct"] == 4
+    assert prov["status"] == "ok" and prov["panels"]["slice0"]["n_direct"] == 4
+    assert prov["envelope_rule"] == "selection_chosen_heldout_evaluated"
+    assert prov["seeds"]["selection_reps"] == list(range(10))
+    assert prov["seeds"]["heldout_reps"] == list(range(10, 20))
+
+
+def test_f1_plots_exact_f1_envelope_selection_heldout(tmp_path, monkeypatch):
+    """F1 must plot the exact rows of E.f1_envelope (selection-chosen, held-out-evaluated),
+    including held-out CIs, Q, refunded-share shading, mixed-spot class grouping, infeasible
+    exclusion, and the all-on-demand reference line."""
+    from matplotlib.collections import LineCollection, PolyCollection
+    from analysis.figures import style as S
+
+    rows = []
+    n_sel, n_ho = 4, 4
+    # Deterministic per-rep jitter so delta-t CIs are finite and non-zero.
+    jitter = [-2.0, -1.0, 1.0, 2.0]
+
+    def add(cand, rep, mode, cost, n_slo, cell, h, *, ff_cell=None, policy="drain", spot=1.0, refund_frac=0.05):
+        split = "selection" if rep < n_sel else "heldout"
+        j = jitter[rep % 4]
+        c = cost + j
+        rows.append(_row(
+            cand, rep, mode, c, n_slo, cell, h, ff_cell=ff_cell, n_sel=n_sel, policy=policy, spot=spot,
+            bill_refunded=refund_frac * c, bill_serving=(1.0 + refund_frac) * c, bill_total=c,
+            rep_seed=f"seed-{rep}",
+        ))
+
+    for rep in range(n_sel + n_ho):
+        is_sel = rep < n_sel
+        # All-on-demand candidates (failure-free):
+        # od_a wins on selection (200 < 220), loses on held-out (210 > 190).
+        # Envelope must pick od_a and evaluate it on held-out (~210/1000 = 0.210).
+        add("od_a", rep, "failure_free", 200.0 if is_sel else 210.0, 1000, "FF", 0.0, spot=0.0, refund_frac=0.0)
+        add("od_b", rep, "failure_free", 220.0 if is_sel else 190.0, 1000, "FF", 0.0, spot=0.0, refund_frac=0.0)
+
+        for cell, h, a_sel, a_ho, b_sel, b_ho, m50_sel, m50_ho, m25_sel, m25_ho in (
+            ("E1", 1.0, 105.0, 112.0, 115.0, 100.0, 130.0, 136.0, 140.0, 125.0),
+            ("E10", 10.0, 130.0, 170.0, 150.0, 120.0, 145.0, 155.0, 160.0, 140.0),
+        ):
+            # All-spot drain@kill: spot_a wins on selection, loses on held-out (winner's-curse trap).
+            add("spot_a", rep, "long_horizon", a_sel if is_sel else a_ho, 995, cell, h,
+                ff_cell="FF", policy="drain", spot=1.0, refund_frac=0.05)
+            add("spot_b", rep, "long_horizon", b_sel if is_sel else b_ho, 995, cell, h,
+                ff_cell="FF", policy="drain", spot=1.0, refund_frac=0.01)
+            # Mixed-spot drain@kill: two different fractional spot ratios (0.50 and 0.25) belong to
+            # one E.f1_envelope class ("mixed"); mix_50 wins on selection, loses on held-out.
+            add("mix_50", rep, "long_horizon", m50_sel if is_sel else m50_ho, 996, cell, h,
+                ff_cell="FF", policy="drain", spot=0.50, refund_frac=0.03)
+            add("mix_25", rep, "long_horizon", m25_sel if is_sel else m25_ho, 996, cell, h,
+                ff_cell="FF", policy="drain", spot=0.25, refund_frac=0.02)
+            # Infeasible replay@kill: fails q_min on selection (Q=0.90), passes on held-out (Q=0.995).
+            add("bad_rep", rep, "long_horizon", 90.0, 900 if is_sel else 995, cell, h,
+                ff_cell="FF", policy="replay", spot=1.0, refund_frac=0.02)
+
+    df = pd.DataFrame(rows)
+    expected = E.f1_envelope(df, SLO, 0.99)
+
+    # Sanity-check our synthetic trap actually exercises selection-chosen != heldout-min.
+    exp_lh = expected[expected["mode"] == "long_horizon"].set_index(["cell", "spot_class", "standby_n", "policy_label"])
+    assert exp_lh.loc[("E10", "1", 0, "drain@kill"), "chosen"] == "spot_a"
+    assert exp_lh.loc[("E10", "mixed", 0, "drain@kill"), "chosen"] == "mix_50"
+    assert not bool(exp_lh.loc[("E10", "1", 0, "replay@kill"), "feasible"])
+    exp_od = expected[expected["policy_label"] == "all_on_demand"].iloc[0]
+    assert exp_od["chosen"] == "od_a" and exp_od["J"] == pytest.approx(210.0 / 1000.0)
+    assert exp_od["J_sel"] == pytest.approx(200.0 / 1000.0)
+
+    # Capture matplotlib Figure before S.save closes it so we assert on the actual plotted artists.
+    captured = {}
+    orig_save = S.save
+
+    def spy_save(fig, out_dir, name):
+        ax, axq = fig.axes[0], fig.axes[1]
+        curves = {}
+        od_line_y = None
+        for ln in ax.lines:
+            lab = ln.get_label()
+            if lab == "all on-demand (failure-free)":
+                od_line_y = float(ln.get_ydata()[0])
+            elif lab and not lab.startswith("_"):
+                curves[lab] = (np.asarray(ln.get_xdata(), float).tolist(), np.asarray(ln.get_ydata(), float).tolist())
+        # Errorbar vertical segments: each LineCollection on ax corresponds to one errorbar call.
+        err_bars = []
+        for col in ax.collections:
+            if isinstance(col, LineCollection):
+                for seg in col.get_segments():
+                    err_bars.append((float(seg[0][0]), float(seg[0][1]), float(seg[1][1])))
+        # Refunded-share fill_between PolyCollections (exclude the neutral axhspan CI band).
+        polys = [col.get_paths()[0].vertices for col in ax.collections if isinstance(col, PolyCollection)]
+        q_curves = [
+            (np.asarray(ln.get_xdata(), float).tolist(), np.asarray(ln.get_ydata(), float).tolist())
+            for ln in axq.lines if len(ln.get_xdata()) == 2 and not (ln.get_ydata()[0] == ln.get_ydata()[1] == 0.99)
+        ]
+        captured.update(curves=curves, od_line_y=od_line_y, err_bars=err_bars, polys=polys, q_curves=q_curves)
+        return orig_save(fig, out_dir, name)
+
+    monkeypatch.setattr(S, "save", spy_save)
+
+    ctx = _ctx(df, ttft_overheads=[0.0])
+    prov = F.f1(ctx, tmp_path)
+
+    # 1. Plotted curve (hazard, J) coordinates match E.f1_envelope's feasible long-horizon rows exactly.
+    h_map = {"E1": 1.0, "E10": 10.0}
+    exp_feas = expected[(expected["mode"] == "long_horizon") & expected["feasible"]].copy()
+    exp_feas["hazard"] = exp_feas["cell"].map(h_map)
+    exp_feas["fam"] = [
+        C.envelope_family_label(sc, int(sb), pl)
+        for sc, sb, pl in zip(exp_feas["spot_class"], exp_feas["standby_n"], exp_feas["policy_label"])
+    ]
+    assert set(captured["curves"]) == set(exp_feas["fam"])
+    for fam, g in exp_feas.groupby("fam", sort=True):
+        g = g.sort_values("hazard")
+        xs, ys = captured["curves"][fam]
+        assert xs == pytest.approx(g["hazard"].tolist())
+        assert ys == pytest.approx(g["J"].tolist())
+
+    # 2. Plotted CI error bars match E.f1_envelope's [J_lo, J_hi] exactly.
+    assert len(captured["err_bars"]) == len(exp_feas)
+    got_bars = sorted(captured["err_bars"], key=lambda t: (t[0], t[1]))
+    want_bars = sorted(
+        [(float(r["hazard"]), float(r["J_lo"]), float(r["J_hi"])) for _, r in exp_feas.iterrows()],
+        key=lambda t: (t[0], t[1]),
+    )
+    for (gx, glo, ghi), (wx, wlo, whi) in zip(got_bars, want_bars):
+        assert gx == pytest.approx(wx)
+        assert glo == pytest.approx(wlo)
+        assert ghi == pytest.approx(whi)
+
+    # 3. Plotted all-on-demand horizontal line matches E.f1_envelope's all_on_demand held-out J.
+    assert captured["od_line_y"] == pytest.approx(float(exp_od["J"]))
+
+    # 4. Refunded-share shading spans [J, J_gross] for each plotted curve (2 curves + 1 axhspan = 3 polys).
+    assert len(captured["polys"]) >= 2
+    # Check that each curve's J_gross (1.05*J for spot_a, 1.03*J for mix_50) appears in fill_between vertices.
+    all_poly_y = np.concatenate([v[:, 1] for v in captured["polys"]])
+    for _, r in exp_feas.iterrows():
+        rf = 0.05 if r["chosen"] == "spot_a" else 0.03
+        want_gross = float(r["J"]) * (1.0 + rf)
+        assert np.min(np.abs(all_poly_y - want_gross)) < 1e-9
+
+    # 5. Plotted Q curves on axq match E.f1_envelope's held-out Q values.
+    assert len(captured["q_curves"]) == 2
+    got_q = sorted(captured["q_curves"], key=lambda t: t[1][0])
+    want_q = sorted(
+        [(g.sort_values("hazard")["hazard"].tolist(), g.sort_values("hazard")["Q"].tolist())
+         for _, g in exp_feas.groupby("fam", sort=True)],
+        key=lambda t: t[1][0],
+    )
+    for (gx, gq), (wx, wq) in zip(got_q, want_q):
+        assert gx == pytest.approx(wx) and gq == pytest.approx(wq)
+
+    # 6. Provenance JSON records the envelope rule, seeds, points, and all-on-demand reference.
+    side = json.loads((tmp_path / "f1_breakeven.json").read_text())
+    assert side["estimator"] == "f1_envelope"
+    assert side["envelope_rule"] == "selection_chosen_heldout_evaluated"
+    assert side["selection_split"] == "selection" and side["evaluation_split"] == "heldout"
+    assert side["seeds"]["selection_reps"] == [0, 1, 2, 3]
+    assert side["seeds"]["heldout_reps"] == [4, 5, 6, 7]
+    assert side["seeds"]["selection_seeds"] == [f"seed-{i}" for i in range(4)]
+    assert side["seeds"]["heldout_seeds"] == [f"seed-{i}" for i in range(4, 8)]
+    p0 = side["panels"]["slice0"]
+    assert p0["n_direct"] == len(exp_feas) == 4
+    assert p0["n_infeasible"] == 2
+    assert p0["all_on_demand"]["chosen"] == "od_a"
+    assert p0["all_on_demand"]["J"] == pytest.approx(float(exp_od["J"]))
+    assert p0["all_on_demand"]["J_sel"] == pytest.approx(float(exp_od["J_sel"]))
+    pts_by_key = {(p["cell"], p["spot_class"], p["standby_n"], p["policy_label"]): p for p in p0["points"]}
+    assert set(pts_by_key) == {
+        (r["cell"], r["spot_class"], int(r["standby_n"]), r["policy_label"]) for _, r in exp_feas.iterrows()
+    }
+    for key, p in pts_by_key.items():
+        er = exp_lh.loc[key]
+        assert p["chosen"] == er["chosen"]
+        assert p["J"] == pytest.approx(float(er["J"]))
+        assert p["J_lo"] == pytest.approx(float(er["J_lo"]))
+        assert p["J_hi"] == pytest.approx(float(er["J_hi"]))
+        assert p["Q"] == pytest.approx(float(er["Q"]))
+        assert p["J_sel"] == pytest.approx(float(er["J_sel"]))
+
+
+def test_f1_insufficient_without_heldout_reps(tmp_path):
+    """Selection-only ledgers cannot satisfy the selection/held-out envelope rule: F1 degrades
+    to an insufficient-data panel rather than evaluating on selection reps."""
+    df = _sweep(n_sel=4, n_ho=0)
+    prov = F.f1(_ctx(df), tmp_path)
+    assert prov["status"] == "insufficient"
+    assert prov["envelope_rule"] == "selection_chosen_heldout_evaluated"
+    assert prov["seeds"]["selection_reps"] == [0, 1, 2, 3]
+    assert prov["seeds"]["heldout_reps"] == []
+    assert "held-out" in prov["panels"]["a"]["note"]
 
 
 def test_cvar_in_report_tables(tmp_path):

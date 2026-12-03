@@ -56,138 +56,210 @@ def _err(ax, x, y, lo, hi, **kw):
 
 
 # ============================================================================== F1
+def _env_point_record(r: pd.Series) -> dict:
+    return {
+        "cell": str(r["cell"]),
+        "hazard": float(r["hazard"]) if pd.notna(r.get("hazard")) else None,
+        "spot_class": str(r["spot_class"]),
+        "standby_n": int(r["standby_n"]),
+        "policy_label": str(r["policy_label"]),
+        "envelope_family": str(r["envelope_family"]),
+        "chosen": str(r["chosen"]) if pd.notna(r.get("chosen")) else None,
+        "J_sel": float(r["J_sel"]) if pd.notna(r.get("J_sel")) else None,
+        "J": float(r["J"]) if pd.notna(r.get("J")) else None,
+        "J_lo": float(r["J_lo"]) if pd.notna(r.get("J_lo")) else None,
+        "J_hi": float(r["J_hi"]) if pd.notna(r.get("J_hi")) else None,
+        "Q": float(r["Q"]) if pd.notna(r.get("Q")) else None,
+        "J_gross": float(r["J_gross"]) if pd.notna(r.get("J_gross")) else None,
+        "n_heldout": int(r["n_heldout"]),
+        "usable": bool(r["usable"]) if pd.notna(r.get("usable")) else False,
+    }
+
+
 def f1(ctx: Context, out_dir: Path) -> dict:
     title = "F1 Break-even map: cost per SLO-satisfying unit vs per-instance hazard"
-    d, split = C.direct(ctx)
-    fo, fo_note = C.first_order(ctx)
-    ff, _ = C.failure_free(ctx)
-    pts = pd.concat([t for t in (d, fo) if len(t)], ignore_index=True) if (len(d) or len(fo)) else pd.DataFrame()
-    pal = S.Palette(sorted(set(ctx.df.get("family", pd.Series(dtype=str)).dropna())))
-    if not len(pts):
+    env = C.f1_envelope(ctx)
+    seeds = C.f1_envelope_seeds(ctx)
+    base_extra = {
+        "estimator": "f1_envelope",
+        "envelope_rule": "selection_chosen_heldout_evaluated",
+        "selection_split": "selection",
+        "evaluation_split": "heldout",
+        "split_used": "selection -> heldout",
+        "seeds": seeds,
+        "curve": (
+            "f1_envelope (search-v3 §3.12): argmin J s.t. Q ≥ q_min on selection reps, "
+            "evaluated on held-out reps per (cell, spot_class, standby_n, policy_label); "
+            "all-on-demand reference via the same rule on failure-free spot-free candidates"
+        ),
+    }
+    lh = env[(env["mode"] == "long_horizon") & env["hazard"].notna() & (env["hazard"] > 0)] if len(env) else pd.DataFrame()
+    lh_plot = lh[lh["feasible"] & lh["J"].notna()] if len(lh) else pd.DataFrame()
+    od_all = env[(env["mode"] == "failure_free") & (env["policy_label"] == "all_on_demand")] if len(env) else pd.DataFrame()
+    if not len(lh_plot):
         fig, ax = plt.subplots(figsize=(S.COL_W * 1.3, 2.6))
-        msg = "no long-horizon (direct) or first-order points"
-        if len(ff):
-            msg += f"; {len(ff)} failure-free (candidate, cell) estimates only"
-        S.insufficient(ax, msg + ". " + fo_note, "(a) cost vs hazard")
-        return _finish(ctx, fig, out_dir, "f1_breakeven", title, {"a": _none(msg)})
-    slices = pts.groupby("slice").size().sort_values(ascending=False)
-    slices = list(slices.index[:4])
+        if not len(lh):
+            msg = "no long-horizon envelope points"
+            if len(od_all):
+                msg += f"; {len(od_all)} failure-free all-on-demand envelope(s) only"
+        elif not lh["feasible"].any():
+            msg = f"no feasible envelope point on selection reps (Q ≥ {ctx.q_min:g})"
+        else:
+            msg = "no held-out replications to evaluate selected envelopes (selection/held-out rule requires heldout split)"
+        S.insufficient(ax, msg, "(a) cost vs hazard")
+        return _finish(ctx, fig, out_dir, "f1_breakeven", title, {"a": _none(msg)}, base_extra)
+
+    pal = S.Palette(sorted(set(lh_plot["envelope_family"].dropna())))
+    slices = list(lh_plot.groupby("slice").size().sort_values(ascending=False).index[:4])
     slabels = C.slice_labels(ctx, slices)
     ncol = len(slices)
     fig, axs = plt.subplots(2, ncol, figsize=(min(S.FULL_W, 2.6 * ncol + 1.2), 4.2), sharex="col", squeeze=False,
                             gridspec_kw={"height_ratios": [3, 1.3], "hspace": 0.1, "wspace": 0.32})
     panels = {}
-    ondemand = ff[ff["spot_frac"] == 0] if len(ff) else ff
-    any_infeasible = False
     o_max = max(ctx.ttft_overheads or [0.0])
     oc = (f"J@ttft+{o_max:g}s", f"Q@ttft+{o_max:g}s") if o_max > 0 else None
     overhead_drawn = False
     for j, sl in enumerate(slices):
         ax, axq = axs[0, j], axs[1, j]
-        sp = pts[pts["slice"] == sl]
-        sp = sp[sp["hazard"].notna() & (sp["hazard"] > 0)]
-        best = C.best_per(sp, ["family", "cell", "estimator"], ctx.q_min)
-        if not len(best):
-            S.insufficient(ax, "no points with a positive hazard in this slice")
+        sp_all = lh[lh["slice"] == sl]
+        sp = lh_plot[lh_plot["slice"] == sl].copy()
+        if not len(sp):
+            S.insufficient(ax, "no feasible held-out envelope points in this slice")
             axq.set_visible(False)
-            panels[f"slice{j}"] = _none("no positive-hazard points")
+            panels[f"slice{j}"] = _none("no feasible held-out envelope points")
             continue
-        hmin, hmax = best["hazard"].min(), best["hazard"].max()
-        x_ff = hmin / 4.0
+        hmin, hmax = float(sp["hazard"].min()), float(sp["hazard"].max())
         notes = []
-        ys = list(best["J"]) + list(best["J_gross"].dropna())
-        for fam, g in best.groupby("family", sort=True):
+        ys = [float(v) for v in sp["J"] if pd.notna(v) and math.isfinite(v)]
+        for col in ("J_lo", "J_hi", "J_gross"):
+            ys += [float(v) for v in sp[col] if pd.notna(v) and math.isfinite(v)]
+        qv = [float(v) for v in sp["Q"] if pd.notna(v) and math.isfinite(v)] + [ctx.q_min]
+        plotted_pts = []
+        for fam, g in sp.groupby("envelope_family", sort=True):
             st = pal.style(fam)
-            g = g.sort_values(["hazard", "estimator"])
-            line = g.drop_duplicates("hazard", keep="first")  # direct sorts before first-order
-            ax.plot(line["hazard"], line["J"], color=st["color"], linestyle=st["linestyle"], marker=None, lw=1.4,
+            g = g.sort_values(["hazard", "cell"])
+            ax.plot(g["hazard"], g["J"], color=st["color"], linestyle=st["linestyle"], marker=None, lw=1.4,
                     label=fam, zorder=2)
-            ax.fill_between(line["hazard"], line["J"], line["J_gross"], color=st["color"], alpha=0.2, lw=0, zorder=1)
+            gg = g[g["J_gross"].notna() & g["J"].notna()]
+            if len(gg):
+                ax.fill_between(gg["hazard"], gg["J"], gg["J_gross"], color=st["color"], alpha=0.2, lw=0, zorder=1)
             for _, r in g.iterrows():
-                fo_pt = r["estimator"] == "first-order"
-                filled = (not fo_pt) and bool(r.get("usable"))
-                _err(ax, [r["hazard"]], [r["J"]], [r["J_lo"]], [r["J_hi"]], fmt="D" if fo_pt else "o",
-                     color=st["color"], mfc=st["color"] if filled else "white", mec=st["color"], ms=4.5, lw=0.8, zorder=3)
-                if not r.get("feasible", True):
-                    any_infeasible = True
-                    ax.plot([r["hazard"]], [r["J"]], "x", color=S.INK, ms=3.5, mew=0.8, zorder=4)
-            axq.plot(line["hazard"], line["Q"], color=st["color"], linestyle=st["linestyle"], marker="o", ms=3, lw=1.0)
-            if oc and oc[0] in line and line[oc[0]].notna().any():
-                # TTFT-overhead sensitivity: same candidates, SLO re-checked with ttft + o
-                ax.plot(line["hazard"], line[oc[0]], color=st["color"], ls=":", lw=0.9, marker="_", ms=6, zorder=2)
-                axq.plot(line["hazard"], line[oc[1]], color=st["color"], ls=":", lw=0.9, marker="_", ms=6)
-                ys += list(line[oc[0]].dropna())
+                filled = bool(r["usable"]) if pd.notna(r.get("usable")) else False
+                _err(ax, [r["hazard"]], [r["J"]], [r["J_lo"]], [r["J_hi"]], fmt="o",
+                     color=st["color"], mfc=st["color"] if filled else "white", mec=st["color"],
+                     ms=4.5, lw=0.8, zorder=3)
+                plotted_pts.append(_env_point_record(r))
+            axq.plot(g["hazard"], g["Q"], color=st["color"], linestyle=st["linestyle"], marker="o", ms=3, lw=1.0)
+            if oc and oc[0] in g and g[oc[0]].notna().any():
+                # TTFT-overhead sensitivity: same selection-chosen candidates, SLO re-checked on held-out with ttft + o
+                ax.plot(g["hazard"], g[oc[0]], color=st["color"], ls=":", lw=0.9, marker="_", ms=6, zorder=2)
+                axq.plot(g["hazard"], g[oc[1]], color=st["color"], ls=":", lw=0.9, marker="_", ms=6)
+                ys += [float(v) for v in g[oc[0]] if pd.notna(v) and math.isfinite(v)]
+                qv += [float(v) for v in g[oc[1]] if pd.notna(v) and math.isfinite(v)]
                 overhead_drawn = True
-            fam_ff = ff[(ff["family"] == fam) & (ff["slice"] == sl)] if len(ff) else ff
-            if len(fam_ff):
-                b = C.best_per(fam_ff, ["family"], ctx.q_min).iloc[0]
-                ax.plot([x_ff], [b["J"]], marker="<", color=st["color"], ms=5, zorder=3, ls="")
-                axq.plot([x_ff], [b["Q"]], marker="<", color=st["color"], ms=4, ls="")
-                ys.append(b["J"])
-        od = ondemand[ondemand["slice"] == sl] if len(ondemand) else ondemand
-        if not len(od) and len(ondemand):
-            od = ondemand
+
+        ff_cells = set(sp_all["ff_cell"].dropna().astype(str))
+        od_cand = od_all[od_all["cell"].astype(str).isin(ff_cells)] if ff_cells and len(od_all) else od_all.iloc[:0]
+        if not len(od_cand) and len(od_all):
+            od_cand = od_all[od_all["slice"] == sl]
+        if not len(od_cand) and len(od_all):
+            od_cand = od_all
             notes.append("all-on-demand reference from another slice")
+        od_feas = od_cand[od_cand["feasible"] & od_cand["J"].notna()] if len(od_cand) else od_cand
+
         ylo, yhi = np.nanmin(ys), np.nanmax(ys)
         pad = 0.08 * (yhi - ylo if yhi > ylo else abs(yhi) * 0.2 + 1e-12)
         ylo, yhi = ylo - pad, yhi + pad
-        if len(od):
-            b = C.best_per(od, ["spot_frac"], ctx.q_min).iloc[0]
+        od_info = None
+        if len(od_feas):
+            b = od_feas.sort_values(["J_sel", "cell"]).iloc[0]
+            od_info = _env_point_record(b)
             if b["J"] <= 1.5 * yhi:
                 ax.axhline(b["J"], color=S.NEUTRAL, lw=1.0, ls=(0, (6, 2)), zorder=1, label="all on-demand (failure-free)")
-                yhi = max(yhi, b["J"] + pad)
+                if pd.notna(b["J_lo"]) and pd.notna(b["J_hi"]) and math.isfinite(b["J_lo"]) and math.isfinite(b["J_hi"]):
+                    ax.axhspan(b["J_lo"], b["J_hi"], color=S.NEUTRAL, alpha=0.10, lw=0, zorder=0)
+                    yhi = max(yhi, float(b["J_hi"]) + pad)
+                    ylo = min(ylo, float(b["J_lo"]) - pad)
+                else:
+                    yhi = max(yhi, float(b["J"]) + pad)
+                    ylo = min(ylo, float(b["J"]) - pad)
             else:
-                ax.annotate(f"all on-demand: {b['J']:.4g} ↑\n({b['J'] / np.nanmin(best['J']):.1f}× cheapest spot)",
+                ax.annotate(f"all on-demand: {b['J']:.4g} ↑\n({b['J'] / np.nanmin(sp['J']):.1f}× cheapest spot)",
                             xy=(0.97, 0.97), xycoords="axes fraction", ha="right", va="top", fontsize=6, color=S.INK_2)
                 notes.append(f"all-on-demand J = {b['J']:.4g} is off-scale (annotated)")
+        elif len(od_cand) and not od_cand["feasible"].any():
+            notes.append(f"no all-on-demand candidate satisfied Q ≥ {ctx.q_min:g} on selection reps")
+        elif len(od_cand):
+            notes.append("all-on-demand envelope has no held-out replications")
         else:
             notes.append("no all-on-demand candidate in the ledger")
+
         ax.set_ylim(ylo, yhi)
         ax.set_xscale("log")
-        ax.set_xlim(x_ff / 1.6, hmax * 1.6)
+        ax.set_xlim(hmin / 1.6, hmax * 1.6)
         axq.axhline(ctx.q_min, color=S.NEUTRAL, lw=0.8, ls=":")
-        decades = [10.0 ** e for e in range(int(math.floor(math.log10(hmin))), int(math.ceil(math.log10(hmax))) + 1)]
-        ticks = [t for t in decades if hmin / 1.01 <= t <= hmax * 1.6] or [hmin]
+        uh = sorted(float(v) for v in sp["hazard"].unique())
+        if len(uh) <= 6:
+            ticks = uh
+        else:
+            decades = [10.0 ** e for e in range(int(math.floor(math.log10(hmin))), int(math.ceil(math.log10(hmax))) + 1)]
+            ticks = [t for t in decades if hmin / 1.01 <= t <= hmax * 1.6] or [hmin]
         for a in (ax, axq):
             a.xaxis.set_minor_formatter(NullFormatter())
-            a.set_xticks([x_ff] + ticks)
-        axq.set_xticklabels(["0\n(ff)"] + [f"{t:g}" for t in ticks])
+            a.set_xticks(ticks)
+        axq.set_xticklabels([f"{t:g}" for t in ticks])
         ax.set_ylabel("$ / SLO-satisfying unit" if j == 0 else "")
         axq.set_ylabel("Q" if j == 0 else "")
-        qv = best["Q"].dropna().tolist() + [ctx.q_min]
         axq.set_ylim(min(qv) - max(0.004, 0.1 * (max(qv) - min(qv))), min(1.0005, max(qv) + max(0.004, 0.1 * (max(qv) - min(qv)))))
         ax.set_title(f"({chr(97 + j)}) {slabels[sl]}", loc="left", fontsize=7.5)
-        n_fo = int((best["estimator"] == "first-order").sum())
-        n_dir = int((best["estimator"] == "direct").sum())
-        n_us = int(best.get("usable", pd.Series(False)).fillna(False).astype(bool).sum())
-        st = "ok" if n_us == n_dir and n_dir + n_fo >= 2 * best["family"].nunique() else "partial"
+
+        n_dir = int(len(sp))
+        n_us = int(sp["usable"].fillna(False).astype(bool).sum())
+        n_infeas = int((~sp_all["feasible"]).sum())
+        n_no_ho = int((sp_all["feasible"] & sp_all["J"].isna()).sum())
+        n_fam = int(sp["envelope_family"].nunique())
+        st_panel = "ok" if n_us == n_dir and n_dir >= 2 * n_fam and n_infeas == 0 and n_no_ho == 0 else "partial"
         if n_us < n_dir:
             notes.append(f"{n_dir - n_us} direct points below §6.3 thresholds (hollow)")
-        if best["hazard"].nunique() < 2:
+        if n_infeas:
+            notes.append(f"{n_infeas} envelope class(es) infeasible on selection (Q < {ctx.q_min:g})")
+        if n_no_ho:
+            notes.append(f"{n_no_ho} envelope point(s) missing held-out replications")
+        if sp["hazard"].nunique() < 2:
             notes.append("one hazard only: no curve")
-        panels[f"slice{j}"] = {"status": st, "note": "; ".join(notes), "slice": str(sl), "slice_label": slabels[sl],
-                               "n_direct": n_dir, "n_first_order": n_fo, "families": sorted(best["family"].unique())}
-    fig.supxlabel(f"per-instance hazard h (losses per instance-day, log scale); cost and Q under L = {ctx.slo}", fontsize=7.5, y=0.24)
+        panels[f"slice{j}"] = {
+            "status": st_panel,
+            "note": "; ".join(notes),
+            "slice": str(sl),
+            "slice_label": slabels[sl],
+            "n_direct": n_dir,
+            "n_infeasible": n_infeas,
+            "n_no_heldout": n_no_ho,
+            "families": sorted(sp["envelope_family"].unique()),
+            "points": plotted_pts,
+            "all_on_demand": od_info,
+        }
+    fig.supxlabel(
+        f"per-instance hazard h (losses per instance-day, log scale); envelope chosen on selection, evaluated on held-out (L = {ctx.slo})",
+        fontsize=7.0, y=0.24,
+    )
     fig.align_ylabels(axs[:, 0])
     h, l = S.unique_legend(axs[0])
     h += [Line2D([], [], marker="o", ls="", color=S.INK, mfc=S.INK, ms=4.5),
           Line2D([], [], marker="o", ls="", color=S.INK, mfc="white", ms=4.5),
-          Line2D([], [], marker="D", ls="", color=S.INK, mfc="white", ms=4.5),
-          Line2D([], [], marker="<", ls="", color=S.INK, ms=4.5),
           Patch(color=S.INK, alpha=0.2)]
-    l += ["direct long-horizon (§6.3 thresholds met)", "direct, below §6.3 thresholds", "first-order (§6.4)",
-          "failure-free (h = 0)", "refunded (net → gross cost)"]
-    if any_infeasible:
-        h.append(Line2D([], [], marker="x", ls="", color=S.INK, ms=4))
-        l.append(f"no family member with Q ≥ {ctx.q_min:g}")
-    meth = C.overhead_method(pts)
+    l += ["direct long-horizon (§6.3 thresholds met, held-out 95% CI)", "direct, below §6.3 thresholds",
+          "refunded (net → gross cost)"]
+    meth = C.overhead_method(lh_plot)
     if overhead_drawn:
         h.append(Line2D([], [], marker="_", ls=":", color=S.INK, ms=6, lw=0.9))
         l.append(f"TTFT +{o_max:g} s overhead ({meth})")
     S.legend_below(fig, h, l, ncol=2 if ncol < 3 else 3)
     fig.subplots_adjust(bottom=0.33)
-    extra = {"split_used": split, "first_order": fo_note, "curve": "best feasible candidate (min J s.t. Q ≥ q_min) per family and hazard",
-             "ttft_overhead": {"overheads_s": list(ctx.ttft_overheads), "drawn_s": o_max if overhead_drawn else None, "method": meth}}
+    extra = dict(
+        base_extra,
+        ttft_overhead={"overheads_s": list(ctx.ttft_overheads), "drawn_s": o_max if overhead_drawn else None, "method": meth},
+    )
     return _finish(ctx, fig, out_dir, "f1_breakeven", title, panels, extra)
 
 

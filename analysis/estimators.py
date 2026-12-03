@@ -876,7 +876,8 @@ def f1_envelope(df: pd.DataFrame, slo: str, q_min: float, *, failure_mode: str =
 
     fail = ok_rows(df, failure_mode)
     if len(fail):
-        f2 = pd.concat([fail, envelope_classes(fail)], axis=1)
+        ec = envelope_classes(fail)
+        f2 = fail.assign(spot_class=ec["spot_class"], standby_n=ec["standby_n"], policy_label=ec["policy_label"])
         for (cell, sc, sb, pl), g in f2.groupby(["meta_cell", "spot_class", "standby_n", "policy_label"], sort=True):
             one(g, {"cell": cell, "spot_class": sc, "standby_n": int(sb), "policy_label": pl}, failure_mode)
     ff = ok_rows(df, "failure_free")

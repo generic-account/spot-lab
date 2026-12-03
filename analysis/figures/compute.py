@@ -20,7 +20,9 @@ import pandas as pd
 from .. import estimators as E
 from .. import hist as H
 from ..stats import mean_ci_t, ratio_ci_delta
-from .context import Context
+from .context import POLICY_SHORT, Context
+
+SPOT_CLASS_LABEL = {"1": "all spot", "mixed": "mixed spot", "0": "on-demand"}
 
 ATTRS = ("family", "policy_variant", "spot_frac", "standby_n", "slice", "net_variant", "hazard", "burstiness",
          "process_name", "trace_file", "trace_semantics", "label")
@@ -187,6 +189,115 @@ def best_per(t: pd.DataFrame, keys: List[str], q_min: float) -> pd.DataFrame:
         pick["n_in_group"] = len(g)
         out.append(pick)
     return pd.DataFrame(out).reset_index(drop=True)
+
+
+def envelope_family_label(spot_class: str, standby_n: int, policy_label: str) -> str:
+    """Human-readable F1 curve label for an ``E.f1_envelope`` (spot_class, standby_n, policy_label) class."""
+    if policy_label == "all_on_demand":
+        return "all on-demand (failure-free)"
+    if "@" in policy_label:
+        p, ra = policy_label.split("@", 1)
+        pv = f"{POLICY_SHORT.get(p, p)} @{ra}"
+    else:
+        pv = POLICY_SHORT.get(policy_label, policy_label)
+    parts = [pv]
+    if spot_class in SPOT_CLASS_LABEL:
+        parts.append(SPOT_CLASS_LABEL[spot_class])
+    elif spot_class:
+        parts.append(f"spot {spot_class}")
+    parts.append(f"standby {int(standby_n)}")
+    return ", ".join(parts)
+
+
+def f1_envelope_seeds(ctx: Context) -> dict:
+    """Selection and held-out replication indices and seeds seen by ``E.f1_envelope``."""
+    empty = {"selection_reps": [], "heldout_reps": [], "selection_seeds": [], "heldout_seeds": []}
+    if not len(ctx.df):
+        return empty
+    ok = ctx.ok
+    ok = ok[ok["eff_mode"].isin(["long_horizon", "failure_free"])] if len(ok) else ok
+    if not len(ok) or "split" not in ok.columns:
+        return empty
+
+    def _reps(sub: pd.DataFrame) -> List[int]:
+        if "rep" not in sub.columns or not len(sub):
+            return []
+        vals = pd.to_numeric(sub["rep"], errors="coerce").dropna().astype(int).unique()
+        return sorted(int(v) for v in vals)
+
+    def _seeds(sub: pd.DataFrame) -> List[str]:
+        if "rep_seed" not in sub.columns or not len(sub):
+            return []
+        vals = [str(v) for v in sub["rep_seed"].dropna().unique() if str(v) not in ("", "nan", "None")]
+        return sorted(set(vals))
+
+    sel = ok[ok["split"] == "selection"]
+    ho = ok[ok["split"] == "heldout"]
+    return {
+        "selection_reps": _reps(sel),
+        "heldout_reps": _reps(ho),
+        "selection_seeds": _seeds(sel),
+        "heldout_seeds": _seeds(ho),
+    }
+
+
+def f1_envelope(ctx: Context) -> pd.DataFrame:
+    """F1 envelopes via ``E.f1_envelope`` (search-v3 §3.12: chosen on selection reps, evaluated on
+    held-out reps), joined with cell metadata (slice, hazard, paired ff_cell) and held-out display
+    diagnostics (J_gross, refunded_share, §6.3 usability, TTFT-overhead sensitivity) for the
+    chosen candidate. Core envelope columns come verbatim from ``E.f1_envelope``."""
+    def f():
+        if not len(ctx.df) or ctx.slo is None:
+            return pd.DataFrame()
+        df = ctx.df.copy()
+        df["meta_candidate_key"] = df["cand"]
+        df["meta_cell"] = df["cell"]
+        df["mode"] = df["eff_mode"]
+        if "policy" not in df.columns:
+            df["policy"] = ""
+        if "split" not in df.columns:
+            df["split"] = ""
+        if "rep" not in df.columns:
+            df["rep"] = np.arange(len(df))
+        env = E.f1_envelope(df, ctx.slo, ctx.q_min)
+        if not len(env):
+            return env
+        ok = df[df["status"].astype(str).eq("ok")]
+        cell_cols = [c for c in ("slice", "hazard", "meta_ff_cell") if c in ok.columns]
+        cmeta = ok.groupby(["mode", "meta_cell"], sort=False)[cell_cols].first().reset_index().rename(
+            columns={"meta_cell": "cell", "meta_ff_cell": "ff_cell"})
+        env = env.merge(cmeta, on=["mode", "cell"], how="left")
+        if "ff_cell" not in env.columns:
+            env["ff_cell"] = None
+        env["envelope_family"] = [
+            envelope_family_label(str(sc), int(sb), str(pl))
+            for sc, sb, pl in zip(env["spot_class"], env["standby_n"], env["policy_label"])
+        ]
+        # Held-out display diagnostics strictly on split == "heldout" for the chosen candidate.
+        ho_parts = []
+        for mode, est_name in (("long_horizon", "direct"), ("failure_free", "failure-free")):
+            ho = ok[(ok["mode"] == mode) & (ok["split"] == "heldout")]
+            if not len(ho):
+                continue
+            tab = cand_cell_table(ctx, ho, est_name)
+            if not len(tab):
+                continue
+            keep = [c for c in ("J_gross", "refunded_share", "usable", "losses_per_rep", "regime_cycles",
+                                "measured_frac", "ttft_overhead_method") if c in tab.columns]
+            keep += [c for c in tab.columns if c.startswith("J@ttft+") or c.startswith("Q@ttft+")]
+            part = tab[["cell", "cand", *keep]].rename(columns={"cand": "chosen"})
+            part["mode"] = mode
+            ho_parts.append(part)
+        if ho_parts:
+            supp = pd.concat(ho_parts, ignore_index=True)
+            env = env.merge(supp, on=["mode", "cell", "chosen"], how="left")
+        for col, default in (("J_gross", math.nan), ("refunded_share", math.nan), ("usable", False),
+                             ("losses_per_rep", math.nan), ("regime_cycles", math.nan), ("measured_frac", math.nan)):
+            if col not in env.columns:
+                env[col] = default
+        env["usable"] = env["usable"].fillna(False).astype(bool)
+        return env
+    return _cached(ctx, "f1_envelope", f)
 
 
 # ------------------------------------------------------------------------------ regret / Pareto
