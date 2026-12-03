@@ -1,0 +1,3 @@
+InstanceType,Region,AvailabilityZone,Price,SpotPrice
+p5.48xlarge,us-east-1,use1-az4,55,24
+g6e.xlarge,us-east-1,use1-az4,1.8,

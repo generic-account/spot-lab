@@ -1,0 +1,7 @@
+{"location":"https://compute.googleapis.com/compute/beta/projects/example/regions/us-central1",
+ "machineType":"a3-highgpu-8g",
+ "priceHistory":[
+   {"interval":{"startTime":"2026-11-01T07:00:00Z","endTime":"2026-11-02T08:00:00Z"},"listPrice":{"currencyCode":"USD","units":"52","nanos":"700000000"}},
+   {"interval":{"startTime":"2026-11-02T08:00:00Z","endTime":"2026-11-03T08:00:00Z"},"listPrice":{"currencyCode":"USD","units":"52","nanos":"700000000"}},
+   {"interval":{"startTime":"2026-11-04T08:00:00Z","endTime":"2026-11-05T08:00:00Z"},"listPrice":{"currencyCode":"USD","units":"52","nanos":"700000000"}}
+ ]}

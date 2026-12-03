@@ -1,0 +1,6 @@
+{"manifest":{"serviceId":"ec2","currencyCode":"USD","hawkFilePublicationDate":"2026-11-24T23:14:17Z"},
+ "regions":{"US East (N. Virginia)":{
+   "linux":{"Instance Type":"p5.48xlarge","Operating System":"Linux","Pre Installed S/W":"NA","price":"55"},
+   "windows":{"Instance Type":"p5.48xlarge","Operating System":"Windows","Pre Installed S/W":"NA","price":"99"},
+   "software":{"Instance Type":"p5.48xlarge","Operating System":"Linux","Pre Installed S/W":"SQL Std","price":"90"}
+ }}}

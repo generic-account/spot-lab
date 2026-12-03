@@ -1,0 +1,4 @@
+{"SpotPriceHistory":[
+  {"AvailabilityZone":"us-east-1a","InstanceType":"p5.48xlarge","ProductDescription":"Linux/UNIX","SpotPrice":"24","Timestamp":"2026-10-31T23:00:00Z"},
+  {"AvailabilityZoneId":"use1-az4","InstanceType":"g6e.xlarge","ProductDescription":"Linux/UNIX","SpotPrice":"1.50","Timestamp":"2026-11-02T00:00:00Z"}
+]}

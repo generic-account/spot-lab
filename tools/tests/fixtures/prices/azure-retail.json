@@ -1,0 +1,4 @@
+{"Items":[
+ {"armRegionName":"eastus","type":"Consumption","serviceName":"Virtual Machines","unitOfMeasure":"1 Hour","isPrimaryMeterRegion":true,"meterName":"ND96isr H100 v5 Spot","skuName":"ND96isr H100 v5 Spot","productName":"Virtual Machines ND H100 v5 Series","armSkuName":"Standard_ND96isr_H100_v5","currencyCode":"USD","tierMinimumUnits":0,"effectiveStartDate":"2026-10-01T00:00:00Z","retailPrice":28},
+ {"armRegionName":"eastus","type":"Consumption","serviceName":"Virtual Machines","unitOfMeasure":"1 Hour","isPrimaryMeterRegion":true,"meterName":"ND96isr H100 v5","skuName":"ND96isr H100 v5","productName":"Virtual Machines ND H100 v5 Series","armSkuName":"Standard_ND96isr_H100_v5","currencyCode":"USD","tierMinimumUnits":0,"effectiveStartDate":"2026-10-01T00:00:00Z","retailPrice":91}
+],"NextPageLink":null}

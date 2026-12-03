@@ -81,3 +81,146 @@ All fetched or re-checked 2026-12-03 (rev. 1). UNVERIFIED parts are noted per ro
 | S48 | Azure: Retail Prices API https://prices.azure.com/api/retail/prices ; Linux VM pricing ("full minutes") https://azure.microsoft.com/en-us/pricing/details/virtual-machines/linux/ ; ND H100 v5 https://learn.microsoft.com/en-us/azure/virtual-machines/sizes/gpu-accelerated/ndh100v5-series ; network throughput https://learn.microsoft.com/en-us/azure/virtual-network/virtual-machine-network-throughput ; data transfer https://azure.microsoft.com/en-us/pricing/details/data-transfers/ ; [secondary] inter-AZ free https://www.infoq.com/news/2024/06/azure-az-transfer-fees/ **Rev. 2:** Retail meters are price evidence only, not proof that a SKU is deployable in a region (W0 checks eligibility). |
 | S49 | Azure Spot Plus (preview, 2026-11-05): https://learn.microsoft.com/en-us/azure/virtual-machines/spot-plus-public-preview-azure-compute-technical |
 | S50 | Cited by the Codex review of rev. 1 (2026-12-03): Capacity Blocks usable capacity and termination https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/capacity-blocks-how.html ; CB billing https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/capacity-blocks-pricing-billing.html ; Spot requests https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/spot-requests.html ; Nebius preemptible lifecycle https://docs.nebius.com/compute/virtual-machines/preemptible ; Nebius live spot prices https://nebius.com/spot-prices ; CoreWeave spot node pools https://docs.coreweave.com/platform/capacity-plans/spot-node-pools |
+
+## P1 pricing evidence and reproduction
+
+### AWS Spot billing (S44)
+
+AWS's EC2 FAQ states, “You pay the Spot price in effect at the beginning of each UTC hour.”
+The interrupted-instance billing table says EC2-initiated interruption in the first
+instance hour incurs “No charge.” For Linux excluding SUSE, a later EC2 interruption
+or a customer stop/termination is metered for seconds used.
+[EC2 FAQ](https://aws.amazon.com/ec2/faqs/)
+[Interrupted Spot billing](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/billing-for-interrupted-spot-instances.html)
+
+### Capacity Blocks and Savings Plans (S3, S7, S45)
+
+Capacity Blocks evidence for the three study regions, in USD per instance-hour,
+checked 2026-12-03. “Unlisted” records absence from the regional entries in this
+snapshot. [EC2 Capacity Blocks pricing](https://aws.amazon.com/ec2/capacityblocks/pricing/)
+
+| Instance | us-east-1 | us-east-2 | us-west-2 |
+|---|---:|---:|---:|
+| p5.4xlarge | 5.970 | 5.970 | 5.970 |
+| p5.48xlarge | 47.757 | 47.757 | 47.757 |
+| p5e.48xlarge | Unlisted | 54.924 | 54.924 |
+| p5en.48xlarge | 63.158 | 63.158 | 63.158 |
+| p6-b200.48xlarge | 113.666 | 113.666 | 113.666 |
+
+AWS's June 2025 announcement reports the following reductions versus its May 31
+rates. These percentages are historical changes in advertised pricing. The
+region-, SKU-, term-, and payment-option-specific USD rate audit is W0/P2.
+[AWS GPU pricing announcement](https://aws.amazon.com/blogs/aws/announcing-up-to-45-price-reduction-for-amazon-ec2-nvidia-gpu-accelerated-instances/)
+
+| Family | On-Demand | EC2 Instance SP 1 yr | EC2 Instance SP 3 yr | Compute SP 1 yr | Compute SP 3 yr |
+|---|---:|---:|---:|---:|---:|
+| P4d / P4de | 33% | 31% | 25% | 31% | — |
+| P5 | 44% | — | 45% | 44% | 25% |
+| P5en | 25% | — | 26% | 25% | — |
+
+To pin a regional SP rate file for that audit, resolve the version-specific URL
+from the region index, then save the offer file and hash its bytes.
+
+```bash
+sp_index=https://pricing.us-east-1.amazonaws.com/savingsPlan/v1.0/aws/AWSComputeSavingsPlan/current/region_index.json
+sp_url=$(curl -fsSL "$sp_index" | jq -er '.regions["us-east-1"].versionUrl')
+curl -fL "https://pricing.us-east-1.amazonaws.com${sp_url}" -o "$D/raw/awsprice/sp-us-east-1.json"
+sha256sum "$D/raw/awsprice/sp-us-east-1.json"
+```
+
+[AWS Price List Bulk API](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/using-the-aws-price-list-bulk-api-fetching-price-list-files-manually.html)
+
+### November 2026 AWS Spot pin (S43)
+
+Run from the repository root. Set `D` to the absolute path of the main checkout's
+gitignored `data/` directory. Use the immutable Zenodo **record ID** whose file
+listing includes `2026-11.tsv.zst` (the `latest` link can change). Set
+`FETCHED_UTC` to the actual download time. The code hashes the compressed
+archive bytes and streams the decompression with `zstd`. The example pool filter
+covers a subset of GPU types. Repeat `--instance-type` for the study inventory.
+
+```bash
+curl -fsSL https://zenodo.org/records/14254112/latest -o /tmp/spotlab-zenodo.html
+# Inspect the file listing and set RECORD_ID to its immutable numeric record ID.
+mkdir -p "$D/raw/awsprice" "$D/prices"
+url="https://zenodo.org/records/${RECORD_ID}/files/2026-11.tsv.zst?download=1"
+curl -fL "$url" -o "$D/raw/awsprice/2026-11.tsv.zst"
+aws ec2 describe-availability-zones --region us-east-1 --output json > "$D/raw/awsprice/us-east-1.az.json"
+python -m tools.adapters.spot_prices zenodo "$D/raw/awsprice/2026-11.tsv.zst" \
+  "$D/prices/aws-us-east-1-2026-11.spot.jsonl" --region us-east-1 --az-prefix use1 \
+  --az-map "$D/raw/awsprice/us-east-1.az.json" --archive-version "$RECORD_ID" \
+  --source "$url" --fetched "$FETCHED_UTC" --t0-utc 2026-11-01T00:00:00Z \
+  --instance-type p5.48xlarge --instance-type p5en.48xlarge \
+  --instance-type g6e.xlarge
+```
+
+The archive download itself needs no AWS credentials. Use a saved account AZ
+map when available, or omit `--az-map` to produce an archive with AZ IDs and
+an empty map. Downstream reconciliation with account-specific zone names needs
+the map. The November archive pin remains pending when the original archive
+bytes are unavailable. [Zenodo dataset](https://zenodo.org/records/14254112/latest)
+
+### Other input formats
+
+- **AWS DescribeSpotPriceHistory.** Export all pages with
+  `aws ec2 describe-spot-price-history --region us-east-1 --start-time "$START" --end-time "$END" --product-descriptions Linux/UNIX --output json`.
+  Use `aws-history --history-start "$START" --history-end "$END"` for an
+  exhaustive query. Supply the same AWS region, AZ prefix and account map as
+  above. The adapter retains the predecessor even when its relative timestamp
+  is negative. [AWS Spot history documentation](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/using-spot-instances-history.html)
+- **AWS Linux On-Demand.** Use `aws-od --market on-demand --location 'US East (N. Virginia)'`.
+  The adapter reads the existing plain or gzip-compressed `od.json`. For a new
+  snapshot use the command below and record `manifest.hawkFilePublicationDate`
+  as its version. The main checkout's fixture-independent smoke test used the
+  `2026-11-24T23:14:17Z` publication, whose original file SHA-256 is
+  `80ee0efcf692ce552fd9dce4dd4a41cf603c2dc4f56a36dd0493c52f373a76f5`.
+  [EC2 On-Demand pricing](https://aws.amazon.com/ec2/pricing/on-demand/)
+- **SkyPilot.** Extract each immutable snapshot with
+  `git -C "$CATALOG" show "$COMMIT:catalogs/v8/aws/vms.csv" > "$CSV"`.
+  Use adapter `skypilot` with an input manifest of the form
+  `{"snapshots":[{"observed_at":"2026-11-01T00:00:00Z","file":"one.csv"}]}`.
+  Paths resolve relative to the manifest. Record the tracked commit(s) in
+  `--archive-version`. The sidecar hashes each CSV in manifest order.
+  The Spot observation time is a snapshot timestamp, with point coverage.
+  The On-Demand rates are regional. [SkyPilot catalog](https://github.com/skypilot-org/skypilot-catalog)
+- **Azure Retail Prices.** Request VM meters with
+  `curl -fsSG https://prices.azure.com/api/retail/prices --data-urlencode "\$filter=serviceName eq 'Virtual Machines' and armRegionName eq 'eastus'"`.
+  Follow each `NextPageLink` and concatenate the `Items` arrays into one response
+  before using `azure-retail`. The adapter selects hourly base Linux consumption
+  meters, separating Spot and On-Demand, and reports point coverage at fetch time.
+  [Azure API format](https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/azure-retail-prices)
+- **GCP.** Request one machine type with
+  `gcloud beta compute advice capacity-history --provisioning-model=SPOT --machine-type=a3-highgpu-8g --region=us-central1 --types=PRICE --format=json`.
+  Use the regional response with `gcp-history`. The machine rate already includes
+  its GPUs. The adapter keeps the published interval endpoints, including
+  UTC offset changes at the Pacific clock's DST transition.
+  [GCP price history](https://docs.cloud.google.com/compute/docs/instances/view-spot-preemption-price)
+  [Accelerator-optimized prices](https://cloud.google.com/products/compute/pricing/accelerator-optimized)
+
+```bash
+curl -fL --compressed \
+  'https://b0.p.awsstatic.com/pricing/2.0/meteredUnitMaps/ec2/USD/current/ec2-ondemand-without-sec-sel/US%20East%20%28N.%20Virginia%29/Linux/index.json' \
+  -o "$D/raw/awsprice/od.json"
+```
+
+### Output contract
+
+The adapter writes the rows, `<rows>.meta.json` and
+`<rows>.coverage.json`. On-demand snapshots use `prices.on_demand.v1` with the
+same row fields. AWS Spot `zone` strings are global AZ IDs. Regional prices use
+the region code as `zone`. Rows are sorted by pool and relative time and
+repeat a price only when an intervening price differs.
+
+Check the pool's `coverage[].intervals` before interpreting a step at a
+requested time. Each interval has inclusive `start_s` and an explicit
+`end_inclusive` flag for `end_s`. Archive records at most 24 hours apart join
+into a coverage interval under the AWS cadence rule. Longer archive gaps split
+coverage even when the prices on either side agree. The report flags raw
+archive gaps strictly over 12 hours, including those within this cadence
+limit. A lone sample gives a point interval. Complete AWS history queries
+supply explicit continuous query coverage per returned pool, GCP supplies
+half-open effective intervals, and snapshots supply points. A pool absent
+from coverage has no observations. `span_s` runs from the opening coverage
+boundary to the closing one, including any holes. `records_per_day` divides
+the count of distinct source records by that span in days, and is null for
+a point span.
