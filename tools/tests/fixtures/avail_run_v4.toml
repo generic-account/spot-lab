@@ -1,0 +1,112 @@
+schema = "run.v2"
+experiment = "availability-v4"
+mode = "long_horizon"
+rep = 0
+split = "selection"
+seed_base = 20261201
+provider = "providers/aws.toml"
+zone = "us-east-1a"
+pool_universe = [
+    "p5.48xlarge|us-east-1a|on_demand",
+    "p5.48xlarge|us-east-1a|spot",
+]
+
+[engine]
+model = "catalog/models/llama-3.1-8b-instruct.toml"
+hardware = "auto"
+kv_blocks = 139797
+
+[engine.scheduler]
+max_num_batched_tokens = 8192
+max_num_seqs = 256
+policy = "fcfs"
+enable_chunked_prefill = true
+long_prefill_token_threshold = 2048
+mix_prefill_with_decode = true
+block_size = 16
+
+[workload]
+file = "spotlab/tests/golden/fixtures/w.jsonl"
+form = "request"
+
+[workload.composition]
+op = "replay"
+
+[windows]
+t_warm_s = 0.0
+t_end_s = 43200.0
+t_sess_max_s = 3600.0
+
+[[slo]]
+name = "interactive"
+tpot_max_s = 0.1
+max_gap_g_s = 2.0
+
+[slo.ttft]
+a_s = 1.0
+b_s_per_input_token = 2e-05
+
+[timeouts]
+t_abandon_s = 600.0
+t_gap_s = 30.0
+q_min = 0.0
+
+[candidate]
+policy = "overprovision_fallback"
+replace_at = "notice"
+
+[candidate.aggregated]
+instance_type = "p5.48xlarge"
+tp = 4
+ep = 1
+replicas = 4
+spot_fraction = 0.5
+standby = 1
+
+[lifecycle]
+standby_weights_resident = true
+boot_s = 120.0
+init_s = 35.0
+pending_s = 15.0
+promotion_latency_s = 5.0
+
+[network]
+deser_gbps = 34.4
+handoff_protocol = "auto"
+
+[network.weight_source]
+per_client_gbps = "catalog"
+aggregate_gbps = "inf"
+
+[environment]
+discount = 0.6
+h_per_instance_day = 10.0
+availability = "windowed"
+availability_window_start = "event"
+
+[environment.process]
+name = "regime_compound_k2"
+fit = "spotlab-core/tests/fixtures/env/fit_us-east-2a.json"
+
+[environment.unavailable]
+params = "spotlab/tests/fixtures/availability/params_v3.json"
+scale = 1.0
+params_sha256 = "b9cb5b5f46e98c551318d875ed3d8fbc13907d8d0eb95f9946536a3a158d2310"
+
+[runs.artifacts]
+requests = "none"
+flows = "none"
+
+[policy]
+od_fallback = true
+rebalance = "spothedge"
+rebalance_budget_frac = 0.1
+rebalance_cooldown_s = 0.0
+rebalance_drain_timeout_s = 600.0
+rebalance_probe_s = 180.0
+name = "overprovision_fallback"
+
+[outputs]
+fleet_mix = true
+event_digest = true
+subwindow_s = 21600.0

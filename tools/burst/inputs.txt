@@ -10,6 +10,7 @@ workloads/mooncake-conversation.c131072.jsonl          # planner workload stats 
 workloads/mooncake-conversation.c131072.meta.json      # planner: context histogram and splice duration (<file>.meta.json)
 
 # Environment: [environment].process.fit of the spec.
+# Add tools/burst/inputs-availability.txt when staging a windowed-availability experiment.
 env/fit_pooled.json                                    # planner cells (regime_compound_k2 shape); spotlab-run eviction process
 
 # Coverage: the planner's default --coverage (<data-root>/data/coverage/{coverage,long_context}.json).

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import itertools
 import json
 import math
@@ -42,6 +43,9 @@ class Cell:
     ff_environment: Optional[dict] = None
     load: Optional[dict] = None
     workload: Optional[dict] = None
+    availability_bracket: bool = False
+    availability_trigger: Optional[str] = None
+    availability_p90_s: Optional[float] = None
 
     def env_section(self) -> dict:
         """run.v2 [environment] for failure runs (process + all scalar axes)."""
@@ -56,11 +60,18 @@ class Cell:
         for k in ("victim", "availability", "notice", "availability_window_start"):
             if k in e:
                 out[k] = copy.deepcopy(e[k])
+        if self.availability_bracket:
+            out["availability"] = "always"
+            out.pop("availability_window_start", None)
         return out
 
     def ec_env_section(self, k: int, j: int, t0_s: float) -> dict:
         """Event arm of an event-conditioned pair: one injected k-victim shock at t0."""
         out = self.ff_env_section()
+        if self.availability_bracket:
+            for key in ("availability", *AVAILABILITY_WINDOW_KEYS):
+                if key in self.environment:
+                    out[key] = copy.deepcopy(self.environment[key])
         out["process"] = {"name": "event_conditioned", "k": int(k), "j": int(j), "t0_s": float(t0_s)}
         return out
 
@@ -90,6 +101,14 @@ class Cell:
         with the same failure-free sections; the estimator joins them via ``meta_ec_cell``.
         With reference statistics (``ec_hazard``) the event arm's victim ages depend on the
         hazard process, so the key covers the full failure sections."""
+        if self.availability_bracket:
+            # Group the injected arms across k/j/t0 and candidate-specific reference files.
+            # The concrete emitted environment is also hashed on each event arm.
+            environment = self.ec_env_section(0, 0, 0.0)
+            key = {"base": self.ec_base_key, "environment": environment}
+            if self.ec_hazard:
+                key["reference_environment"] = self.env_section()
+            return id_of(key)
         s = self.sections(not self.ec_hazard)
         s["provider"] = self.base_provider or self.provider
         s["ec"] = True
@@ -105,6 +124,41 @@ class Cell:
         s["provider"] = self.base_provider or self.provider
         s["ec"] = True
         return id_of(s)
+
+
+AVAILABILITY_WINDOW_KEYS = ("unavailable", "launch", "availability_window_start")
+
+
+def _availability_scale(v) -> float:
+    if type(v) not in (int, float) or not math.isfinite(v) or v <= 0:
+        raise PlanError(f"environment.unavailable.scale {v!r}: expected a positive finite number")
+    return float(v)
+
+
+def _availability_params(unavailable: dict, opts: Options) -> Tuple[Optional[str], Optional[float]]:
+    path = resolve(opts, unavailable["params"])
+    try:
+        raw = path.read_bytes()
+        params = json.loads(raw)
+    except (OSError, ValueError) as exc:
+        raise PlanError(f"environment.unavailable.params {path}: {exc}") from exc
+    unavailable.update(params=str(path), params_sha256=hashlib.sha256(raw).hexdigest())
+    defaults = params.get("defaults") or {}
+    trigger = unavailable.get("trigger", defaults.get("trigger"))
+    selected = unavailable.get("parameter_set")
+    names = [selected] if selected else {entry["set"] for entry in params.get("pool_map", [])}
+    p90 = []
+    for name in names:
+        sample_set = (params.get("sets") or {}).get(name, {})
+        if unavailable.get("duration", defaults.get("duration")) == "lognormal":
+            fit = sample_set.get("lognormal") or {}
+            if "mu" in fit and "sigma" in fit:
+                p90.append(math.exp(fit["mu"] + 1.2815515655446004 * fit["sigma"]))
+        else:
+            samples = sorted(sample_set.get("samples_s", []) + sample_set.get("censored_s", []))
+            if samples:
+                p90.append(samples[math.ceil(0.9 * len(samples)) - 1])
+    return trigger, max(p90, default=None)
 
 
 def _axes(table: dict, prefix: str) -> Tuple[List[str], List[list]]:
@@ -150,15 +204,27 @@ def expand_cells(spec: dict, opts: Options) -> List[Cell]:
     n_l, v_l = _axes(lc, "lifecycle.")
     n_n, v_n = _axes(nw, "network.")
     n_e, v_e = _axes(env, "environment.")
+    unavailable = env.get("unavailable")
+    bracket = isinstance(unavailable, dict) and "params" in unavailable
+    trigger = p90 = None
+    if bracket:
+        trigger, p90 = _availability_params(unavailable, opts)
+    if isinstance(unavailable, dict) and isinstance(unavailable.get("scale"), list):
+        n_e.append("environment.unavailable.scale")
+        v_e.append(unavailable["scale"])
     names = n_l + n_n + n_e
     cells = []
+    always_seen = set()
     for combo in itertools.product(*(v_l + v_n + v_e)):
         l2, n2, e2 = copy.deepcopy(lc), copy.deepcopy(nw), copy.deepcopy(env)
         axes = {}
         for name, v in zip(names, combo):
             sect, k = name.split(".", 1)
             tgt = {"lifecycle": l2, "network": n2, "environment": e2}[sect]
-            _set_axis(tgt, k, v)
+            if k == "unavailable.scale":
+                tgt["unavailable"]["scale"] = _availability_scale(v)
+            else:
+                _set_axis(tgt, k, v)
             axes[name] = v
         for k in LIFECYCLE_FLOATS & set(l2):
             l2[k] = float(l2[k])
@@ -169,7 +235,21 @@ def expand_cells(spec: dict, opts: Options) -> List[Cell]:
             e2["notice"] = {kk: float(vv) for kk, vv in e2["notice"].items()}
         e2.setdefault("discount", 0.6)
         _resolve_env(e2, opts)
-        cells.append(Cell(l2, n2, e2, provider, axes, base_provider=provider))
+        if bracket:
+            if e2.get("availability") == "always":
+                for k in AVAILABILITY_WINDOW_KEYS:
+                    e2.pop(k, None)
+                axes.pop("environment.unavailable.scale", None)
+                key = id_of({"lifecycle": l2, "network": n2, "environment": e2, "axes": axes})
+                if key in always_seen:
+                    continue
+                always_seen.add(key)
+            else:
+                e2["unavailable"]["scale"] = _availability_scale(e2["unavailable"].get("scale", 1.0))
+        active = bracket and "unavailable" in e2
+        cells.append(Cell(l2, n2, e2, provider, axes, base_provider=provider,
+                          availability_bracket=bracket, availability_trigger=trigger if active else None,
+                          availability_p90_s=p90 if active else None))
     return cells
 
 
@@ -235,8 +315,14 @@ def robustness_cells(spec: dict, cells: List[Cell], opts: Options) -> List[Cell]
                     if comp in ("victim", "availability"):
                         e[comp] = v
                         if comp == "availability" and v == "always":  # windowed-only keys
-                            for kk in ("unavailable", "launch", "availability_window_start"):
+                            for kk in AVAILABILITY_WINDOW_KEYS:
                                 e.pop(kk, None)
+                            c.availability_trigger = None
+                            c.availability_p90_s = None
+                    elif comp == "unavailable_scale":
+                        if not (e.get("unavailable") or {}).get("params"):
+                            raise PlanError("unavailable_scale requires environment.unavailable.params on the headline cell")
+                        e["unavailable"]["scale"] = _availability_scale(v)
                     elif comp == "rho":
                         e["rho"] = _num(v)
                     elif comp == "notice_lead_s":

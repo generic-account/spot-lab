@@ -337,6 +337,11 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
     if "policy_params" in cand.table:
         # run.v2 [policy] (IL patch 8 migration policies).
         cfg["policy"] = dict(cand.table["policy_params"], name=cand.table["policy"])
+    # TODO(availability): emit policy_notes once its bool vs. "verbose" contract is settled.
+    outputs = {k: spec["outputs"][k] for k in ("fleet_mix", "event_digest", "subwindow_s")
+               if k in (spec.get("outputs") or {})}
+    if outputs:
+        cfg["outputs"] = outputs
     # Speculative decoding: run.v2 `[roles.<role>.spec]` (specdec §3.1).
     entry = C.load_registry()["models"][spec["model"]]
     roles = {r: {"spec": SP.role_table(spec, entry, rc.spec)} for r, rc in cand.roles.items() if rc.spec != "off"}
