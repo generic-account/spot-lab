@@ -1,0 +1,8 @@
+use1-az4	p5.48xlarge	Linux/UNIX	24.00	2026-11-04T00:00:00Z
+use1-az4	p5.48xlarge	Linux/UNIX	24.0	2026-11-01T06:00:00Z
+use1-az4	p5.48xlarge	Linux/UNIX	24	2026-11-01T00:00:00Z
+use1-az4	p5.48xlarge	Windows	35	2026-11-01T00:00:00Z
+use2-az1	p5.48xlarge	Linux/UNIX	35	2026-11-01T00:00:00Z
+use1-az4	g6e.xlarge	Linux/UNIX	1	2026-11-01T00:00:00Z
+use1-az4	g6e.xlarge	Linux/UNIX	1.5	2026-11-01T13:00:00Z
+use1-az4	g6e.xlarge	Linux/UNIX	1.5	2026-11-01T18:00:00Z
