@@ -2051,7 +2051,11 @@ name = "spotlab"
 version = "0.1.0"
 dependencies = [
  "aisim-core",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-schema",
  "inference-lab",
+ "parquet",
  "serde",
  "serde_json",
  "spotlab-core",

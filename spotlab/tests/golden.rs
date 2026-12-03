@@ -58,8 +58,8 @@ enum Allowed {
     /// `summary.json` may gain these top-level keys (outputs v1: `slo_fail`, `hist_by`,
     /// `occupancy`, `router`). Every other key must be equal.
     SummaryAddedKeys(&'static [&'static str]),
-    /// `instance_events.jsonl` is compared after the D7 `used_pools.v1` filter on both sides:
-    /// a `pool_event` row is kept only if its pool is the pool of some instance of the run.
+    /// `instance_events.jsonl` is compared after the D7 `used_pools.v2` filter on both sides
+    /// (see [`used_pools_filter`]).
     InstanceEventsUsedPools,
     /// Legacy requests JSON: `instance` may go from `null` to a value (DP-attention rank →
     /// leader mapping fix). Non-null values must still be equal.
@@ -68,8 +68,28 @@ enum Allowed {
     ExtraFiles(&'static [&'static str]),
 }
 
-/// Expected differences: none yet (the goldens are this binary's own output).
-const ALLOWED: &[Allowed] = &[];
+/// Expected differences, enabled by WP R (run outputs v1; outputs.md §8, schemas §6.7):
+/// - `SummaryAddedKeys`: `summary.json` gains `slo_fail`, `hist_by`, `occupancy`, `router`
+///   (every run) and `session_slo_fail` (closed loop). Every pre-existing key must still be
+///   equal.
+/// - `InstanceEventsUsedPools`: `instance_events.jsonl` is written filtered (`used_pools.v2`).
+///   Compared after the same filter on both sides; every kept row must be byte-equal.
+/// - `ExtraFiles`: the default (`standard`) level adds `outputs.json` and its Parquet tables.
+/// `RequestsInstanceFromNull` is NOT enabled: the rank → leader map is observer-only, so the
+/// legacy `requests.jsonl` `instance` is unchanged (bit-identical simulation).
+const ALLOWED: &[Allowed] = &[
+    Allowed::SummaryAddedKeys(&["slo_fail", "session_slo_fail", "hist_by", "occupancy", "router"]),
+    Allowed::InstanceEventsUsedPools,
+    Allowed::ExtraFiles(&[
+        "outputs.json",
+        "actions.parquet",
+        "ts_fleet.parquet",
+        "ts_role.parquet",
+        "ts_replica.parquet",
+        "requests.parquet",
+        "sessions.parquet",
+    ]),
+];
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
@@ -279,20 +299,35 @@ fn check_json(what: &str, golden: &Value, fresh: &Value, errs: &mut Vec<String>)
     }
 }
 
-/// D7 `used_pools.v1`: drop `pool_event` rows of pools no instance of the run used.
+/// D7 `used_pools.v2` (schemas §6.7; `tools/common/outputs_schema.py`): drop `pool_event` rows
+/// whose `details.pool` is neither an instance's pool nor the `details.pool` of a
+/// `launch_unavailable` row, unless an instance names the event as `cause_event_id` or
+/// `promote_cause_event_id`. Pure over (unfiltered rows, instances), and idempotent, so it is
+/// applied to both sides: the unfiltered goldens and the already-filtered fresh file.
 fn used_pools_filter(events: &str, instances: &str) -> String {
-    let used: BTreeSet<String> = instances
-        .lines()
-        .map(|l| serde_json::from_str::<Value>(l).unwrap()["pool"].as_str().unwrap().to_string())
+    let insts: Vec<Value> = instances.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let rows: Vec<Value> = events.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let mut pools: BTreeSet<String> =
+        insts.iter().map(|i| i["pool"].as_str().unwrap().to_string()).collect();
+    for r in rows.iter().filter(|r| r["kind"] == "launch_unavailable") {
+        if let Some(p) = r["details"]["pool"].as_str() {
+            pools.insert(p.to_string());
+        }
+    }
+    let refs: BTreeSet<u64> = insts
+        .iter()
+        .flat_map(|i| [&i["cause_event_id"], &i["promote_cause_event_id"]])
+        .filter_map(Value::as_u64)
         .collect();
     events
         .lines()
-        .filter(|l| {
-            let e: Value = serde_json::from_str(l).unwrap();
+        .zip(&rows)
+        .filter(|(_, e)| {
             e["kind"] != "pool_event"
-                || e["details"]["pool"].as_str().is_some_and(|p| used.contains(p))
+                || e["details"]["pool"].as_str().is_some_and(|p| pools.contains(p))
+                || e["event_id"].as_u64().is_some_and(|id| refs.contains(&id))
         })
-        .map(|l| format!("{l}\n"))
+        .map(|(l, _)| format!("{l}\n"))
         .collect()
 }
 

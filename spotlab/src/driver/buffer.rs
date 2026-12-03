@@ -107,6 +107,30 @@ pub struct LReq {
     pub evicted_prefill: bool,
     /// Bytes of each delivered migration.
     pub migration_bytes: Vec<u64>,
+    /// Run outputs v1 (requests.v3 timing split and serving location). Written by the driver,
+    /// never read by the simulation (schemas §6.7.2 "Request timing fields").
+    pub obs: ReqObs,
+}
+
+/// Observer-only per-request fields (requests.v3). Nothing in the simulation reads them.
+#[derive(Clone, Debug, Default)]
+pub struct ReqObs {
+    /// First and latest engine submission.
+    pub first_submit_t: Option<Time>,
+    pub last_submit_t: Option<Time>,
+    /// Start of the first prefill pass of any attempt (write-once), and of the current attempt
+    /// (write-once per attempt, cleared at each submission).
+    pub first_sched_t: Option<Time>,
+    pub last_sched_t: Option<Time>,
+    /// Leader of the replica holding the current attempt (`None` before it reached one).
+    pub worker: Option<u32>,
+    /// P/D: leader of the prefill replica of the latest attempt that reached prefill.
+    pub prefill_worker: Option<u32>,
+    /// IL `RequestTiming` (completions only).
+    pub prefill_done_t: Option<Time>,
+    pub handoff_done_t: Option<Time>,
+    pub decode_cached: Option<u32>,
+    pub num_preemptions: Option<u32>,
 }
 
 /// The buffer.
@@ -131,8 +155,8 @@ impl Buffer {
     }
 
     pub fn idx(&self, id: &str) -> Option<usize> {
-        // RequestId is a newtype over String; avoid an allocation per lookup where possible.
-        self.index.get(&RequestId(id.to_owned())).copied()
+        // `RequestId: Borrow<str>`: no allocation per lookup.
+        self.index.get(id).copied()
     }
 
     /// Adds a new release as `Pending` at `due`.
@@ -177,6 +201,7 @@ impl Buffer {
             pause_from: None,
             evicted_prefill: false,
             migration_bytes: Vec::new(),
+            obs: ReqObs::default(),
         };
         self.index.insert(lr.id.clone(), i);
         self.by_unit.entry(lr.unit.clone()).or_default().push(i);

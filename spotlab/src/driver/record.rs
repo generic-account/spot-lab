@@ -66,15 +66,15 @@ impl LogHist {
 }
 
 /// Per-request derived metrics (arch §7.2), from committed-token times (IL patch 11).
-struct Metrics {
-    ttft: Option<f64>,
-    tpot: Option<f64>,
-    e2e: Option<f64>,
+pub(crate) struct Metrics {
+    pub ttft: Option<f64>,
+    pub tpot: Option<f64>,
+    pub e2e: Option<f64>,
     /// Largest gap between consecutive committed tokens (`None` before the first token).
-    max_gap: Option<f64>,
+    pub max_gap: Option<f64>,
 }
 
-fn metrics(r: &LReq) -> Metrics {
+pub(crate) fn metrics(r: &LReq) -> Metrics {
     let first = r.first_commit_t.or(r.first_token_t);
     let ttft = first.map(|f| f - r.release_t);
     let e2e = r.completion_t.map(|c| c - r.release_t);
@@ -92,6 +92,72 @@ fn metrics(r: &LReq) -> Metrics {
     }
 }
 
+/// Run outputs v1 `slo_fail_{L}` bitmask of a request (schemas §6.7.2), in f64: 8 alone when
+/// not completed, else 1 = TTFT over `a + b·input` (or no first token), 2 = TPOT over the
+/// bound, 4 = max gap over g. 0 iff [`slo_ok`].
+pub(crate) fn slo_mask(r: &LReq, m: &Metrics, l: &SloConfig) -> u8 {
+    if r.status != Status::Completed {
+        return 8;
+    }
+    let ttft_max = l.ttft.a_s + l.ttft.b_s_per_input_token * f64::from(r.input_tokens);
+    let mut k = 0;
+    if !m.ttft.is_some_and(|t| t <= ttft_max) {
+        k |= 1;
+    }
+    if !m.tpot.is_none_or(|t| t <= l.tpot_max_s) {
+        k |= 2;
+    }
+    if !m.max_gap.is_none_or(|g| g <= l.max_gap_g_s) {
+        k |= 4;
+    }
+    k
+}
+
+/// `summary.slo_fail` category of a request bitmask (`SLO_FAIL_CATEGORIES` order).
+pub(crate) const SLO_CATS: [&str; 9] =
+    ["met", "ttft", "tpot", "gap", "ttft+tpot", "ttft+gap", "tpot+gap", "all3", "not_completed"];
+
+pub(crate) fn slo_cat(mask: u8) -> usize {
+    if mask & 8 != 0 {
+        return 8;
+    }
+    match mask & 7 {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        4 => 3,
+        3 => 4,
+        5 => 5,
+        6 => 6,
+        _ => 7,
+    }
+}
+
+/// `summary.session_slo_fail` categories (bits 1 turn_failed, 2 unreleased, 4 late).
+pub(crate) const SESSION_CATS: [&str; 8] = [
+    "met",
+    "turn_failed",
+    "unreleased",
+    "late",
+    "turn_failed+unreleased",
+    "turn_failed+late",
+    "unreleased+late",
+    "all3",
+];
+
+pub(crate) fn session_cat(mask: u8) -> usize {
+    match mask & 7 {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        4 => 3,
+        3 => 4,
+        5 => 5,
+        6 => 6,
+        _ => 7,
+    }
+}
+
 /// Whether a completed request satisfies L = (TTFT_max, TPOT_max, g).
 fn slo_ok(r: &LReq, m: &Metrics, l: &SloConfig) -> bool {
     if r.status != Status::Completed {
@@ -103,7 +169,7 @@ fn slo_ok(r: &LReq, m: &Metrics, l: &SloConfig) -> bool {
         && m.max_gap.is_none_or(|g| g <= l.max_gap_g_s)
 }
 
-fn status_str(r: &LReq) -> &'static str {
+pub(crate) fn status_str(r: &LReq) -> &'static str {
     match r.status {
         Status::Completed => "completed",
         Status::TimedOut => "timed_out",
@@ -118,7 +184,7 @@ fn status_str(r: &LReq) -> &'static str {
 /// `recomputed_at_notice` (failed or evicted before its instance's deadline: killed workers,
 /// evicted decode), `recomputed_at_kill` (failed at the kill), `in_place` (on a noticed instance
 /// and none of the above); `None` when no notice touched it.
-fn recovery_path(r: &LReq, insts: &BTreeMap<spotlab_core::InstanceId, Inst>) -> Option<&'static str> {
+pub(crate) fn recovery_path(r: &LReq, insts: &BTreeMap<spotlab_core::InstanceId, Inst>) -> Option<&'static str> {
     let has = |k: &str| r.recovery.iter().any(|m| m.kind == k);
     if has("migrated") {
         return Some("migrated");
@@ -143,7 +209,7 @@ fn recovery_path(r: &LReq, insts: &BTreeMap<spotlab_core::InstanceId, Inst>) -> 
     has("noticed").then_some("in_place")
 }
 
-fn opt(x: Option<f64>) -> Value {
+pub(crate) fn opt(x: Option<f64>) -> Value {
     x.map_or(Value::Null, |v| json!(v))
 }
 
@@ -184,20 +250,22 @@ pub struct Artifacts {
 }
 
 /// One counted-or-not unit (arch §7.1).
-struct Unit {
-    start: Time,
-    counted: bool,
-    completed: bool,
-    turns: u64,
+pub(crate) struct Unit {
+    pub start: Time,
+    pub counted: bool,
+    pub completed: bool,
+    pub turns: u64,
     /// SLO-satisfying per L.
-    ok: Vec<bool>,
+    pub ok: Vec<bool>,
     /// SLO-satisfying turns per L.
-    ok_turns: Vec<u64>,
-    session: Option<SessionRecord>,
+    pub ok_turns: Vec<u64>,
+    /// Run outputs v1 `slo_fail_{L}` bitmask per L (sessions.v2; open loop: the request's).
+    pub mask: Vec<u8>,
+    pub session: Option<SessionRecord>,
 }
 
 impl Driver {
-    fn bill(&self, i: &Inst, w: (Time, Time)) -> Bill {
+    pub(crate) fn bill(&self, i: &Inst, w: (Time, Time)) -> Bill {
         self.provider
             .billing
             .bill(&i.phys, w, self.provider.pricing.as_ref())
@@ -207,7 +275,7 @@ impl Driver {
     /// Units: one per request (open loop), or one per started session (closed loop). A session
     /// is SLO-satisfying iff every turn is released and completes by t_end + T_sess_max
     /// satisfying L; unreleased turns of abandoned sessions are failures.
-    fn units(&self, req_ok: &[Vec<bool>]) -> Vec<Unit> {
+    pub(crate) fn units(&self, req_ok: &[Vec<bool>], masks: &[Vec<u8>]) -> Vec<Unit> {
         let n_l = self.p.slos.len();
         let Some(records) = self.session_records() else {
             return self
@@ -215,13 +283,15 @@ impl Driver {
                 .reqs
                 .iter()
                 .zip(req_ok)
-                .map(|(r, ok)| Unit {
+                .zip(masks)
+                .map(|((r, ok), mask)| Unit {
                     start: r.release_t,
                     counted: r.counted,
                     completed: r.status == Status::Completed,
                     turns: 1,
                     ok: ok.clone(),
                     ok_turns: ok.iter().map(|&o| u64::from(o)).collect(),
+                    mask: mask.clone(),
                     session: None,
                 })
                 .collect();
@@ -236,16 +306,27 @@ impl Driver {
             .map(|rec| {
                 let idx = by_unit.get(rec.unit.0.as_str()).cloned().unwrap_or_default();
                 let mut ok_turns = vec![0u64; n_l];
+                let mut mask = vec![0u8; n_l];
                 for &i in &idx {
                     let r = &self.buf.reqs[i];
                     let in_time = r.completion_t.is_some_and(|c| c <= deadline);
+                    let late = r.completion_t.is_some_and(|c| c > deadline);
                     for k in 0..n_l {
                         if in_time && req_ok[i][k] {
                             ok_turns[k] += 1;
                         }
+                        if masks[i][k] != 0 {
+                            mask[k] |= 1;
+                        }
+                        if late {
+                            mask[k] |= 4;
+                        }
                     }
                 }
                 let all_released = rec.unreleased.is_empty() && rec.released == rec.n_turns;
+                if !all_released {
+                    mask.iter_mut().for_each(|m| *m |= 2);
+                }
                 let ok = (0..n_l)
                     .map(|k| all_released && ok_turns[k] == u64::from(rec.n_turns))
                     .collect();
@@ -256,6 +337,7 @@ impl Driver {
                     turns: u64::from(rec.n_turns),
                     ok,
                     ok_turns,
+                    mask,
                     session: Some(rec),
                 }
             })
@@ -341,9 +423,27 @@ impl Driver {
         let mut requests = Vec::new();
         // Per request: SLO flags (completion by `turn_deadline` for session turns).
         let mut req_ok: Vec<Vec<bool>> = Vec::with_capacity(self.buf.reqs.len());
+        // Run outputs v1 (schemas §6.7.4): bitmasks and the hist_by groups.
+        let mut req_mask: Vec<Vec<u8>> = Vec::with_capacity(self.buf.reqs.len());
+        let mut slo_fail = vec![[0u64; 9]; p.slos.len()];
+        let mut by_input: Vec<Group> = (0..INPUT_EDGES.len()).map(|_| Group::new(p.slos.len())).collect();
+        let mut by_path: Vec<Group> = (0..RECOVERY_GROUPS.len()).map(|_| Group::new(p.slos.len())).collect();
         for r in &self.buf.reqs {
             let m = metrics(r);
             let ok: Vec<bool> = p.slos.iter().map(|l| slo_ok(r, &m, l)).collect();
+            let mask: Vec<u8> = p.slos.iter().map(|l| slo_mask(r, &m, l)).collect();
+            if r.counted {
+                for (k, &x) in mask.iter().enumerate() {
+                    slo_fail[k][slo_cat(x)] += 1;
+                }
+                let gi = input_group(r.input_tokens);
+                let path = recovery_path(r, &self.insts);
+                let gp = RECOVERY_GROUPS.iter().position(|g| Some(*g) == path.or(Some("none"))).unwrap();
+                for g in [&mut by_input[gi], &mut by_path[gp]] {
+                    g.add(r, &m, &mask);
+                }
+            }
+            req_mask.push(mask);
             if r.counted {
                 offered += u64::from(r.input_tokens) + u64::from(r.output_tokens);
                 delivered_counted += u64::from(r.delivered);
@@ -394,7 +494,8 @@ impl Driver {
             req_ok.push(ok);
         }
         // ---- units (arch §7.1): requests (open loop) or sessions (closed loop)
-        let units = self.units(&req_ok);
+        let units = self.units(&req_ok, &req_mask);
+        let mut session_fail = vec![[0u64; 8]; p.slos.len()];
         let n_l = names.len();
         let mut n_slo = vec![0u64; n_l];
         let mut n_slo_turns = vec![0u64; n_l];
@@ -427,6 +528,11 @@ impl Driver {
             }
             if !u.counted {
                 continue;
+            }
+            if u.session.is_some() {
+                for (k, &x) in u.mask.iter().enumerate() {
+                    session_fail[k][session_cat(x)] += 1;
+                }
             }
             n_counted += 1;
             turns_counted += u.turns;
@@ -525,7 +631,7 @@ impl Driver {
             "dst_preemptions_while_shells_held": self.engine.migration_dst_preemptions(),
             "recovery_paths": paths,
         });
-        let summary = json!({
+        let mut summary = json!({
             "schema": "summary.v1", "window": [p.t_warm, p.t_end],
             "bill": bill_json(&bill),
             "transfer_cost": transfer_cost,
@@ -548,7 +654,58 @@ impl Driver {
             // hand-offs and offload transfers included).
             "flows_by_class": flows_by_class_json(&self.engine.flow_class_stats()),
         });
-        let instance_events = self.events.iter().map(event_json).collect();
+        // Run outputs v1 additions (every level; schemas §6.7.4). `router` is optional and
+        // unfrozen: not written.
+        let cats_json = |c: &[u64; 9]| -> Value {
+            SLO_CATS.iter().zip(c).map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>().into()
+        };
+        let per_l = |f: &dyn Fn(usize) -> Value| -> Value {
+            names.iter().enumerate().map(|(k, n)| (n.to_string(), f(k))).collect::<serde_json::Map<_, _>>().into()
+        };
+        let s = summary.as_object_mut().unwrap();
+        s.insert("slo_fail".into(), per_l(&|k| cats_json(&slo_fail[k])));
+        let group_json = |g: &Group| -> Value {
+            json!({ "n_counted": g.n_counted, "n_completed": g.n_completed,
+                    "slo_fail": per_l(&|k| cats_json(&g.cats[k])),
+                    "ttft": sparse(&g.hist[0]), "tpot": sparse(&g.hist[1]),
+                    "max_gap": sparse(&g.hist[2]), "e2e": sparse(&g.hist[3]) })
+        };
+        let in_groups: serde_json::Map<String, Value> = by_input
+            .iter()
+            .enumerate()
+            .map(|(k, g)| (input_label(k), group_json(g)))
+            .collect();
+        let path_groups: serde_json::Map<String, Value> = by_path
+            .iter()
+            .zip(RECOVERY_GROUPS)
+            .map(|(g, n)| (n.to_string(), group_json(g)))
+            .collect();
+        let edges: Vec<Value> = INPUT_EDGES
+            .iter()
+            .map(|&e| json!(e))
+            .chain(std::iter::once(Value::Null))
+            .collect();
+        s.insert(
+            "hist_by".into(),
+            json!({ "input_tokens": { "edges": edges, "groups": in_groups },
+                    "recovery_path": { "groups": path_groups } }),
+        );
+        if matches!(self.workload, super::Workload::Sessions(_)) {
+            let v = per_l(&|k| {
+                SESSION_CATS
+                    .iter()
+                    .zip(&session_fail[k])
+                    .map(|(c, v)| (c.to_string(), json!(v)))
+                    .collect::<serde_json::Map<_, _>>()
+                    .into()
+            });
+            s.insert("session_slo_fail".into(), v);
+        }
+        s.insert("occupancy".into(), self.occupancy_json());
+        s.insert("router".into(), self.router_json());
+        let instance_events = filter_instance_events(&self.events, &self.insts)
+            .map(event_json)
+            .collect();
         let flows = self
             .flows
             .iter()
@@ -617,6 +774,159 @@ impl Driver {
         json!({ "queued_at_t_end": q_end, "window_arrivals": window_arrivals,
                 "queued_at_last_quarter_start": q_3, "growing_last_quarter": q_end > q_3 })
     }
+}
+
+/// `hist_by.input_tokens` lower edges (the last group is `[262144, ∞)`).
+pub(crate) const INPUT_EDGES: [u64; 7] = [0, 1024, 4096, 16384, 65536, 131072, 262144];
+/// `hist_by.recovery_path` groups (`none` = no notice touched the request).
+pub(crate) const RECOVERY_GROUPS: [&str; 6] = [
+    "none",
+    "in_place",
+    "migrated",
+    "recomputed_at_notice",
+    "recomputed_at_kill",
+    "evicted_prefill",
+];
+
+fn input_group(n: u32) -> usize {
+    INPUT_EDGES.iter().rposition(|&e| u64::from(n) >= e).unwrap_or(0)
+}
+
+fn input_label(k: usize) -> String {
+    match INPUT_EDGES.get(k + 1) {
+        Some(hi) => format!("{}-{hi}", INPUT_EDGES[k]),
+        None => format!("{}-inf", INPUT_EDGES[k]),
+    }
+}
+
+/// One `hist_by` group G (schemas §6.7.4).
+struct Group {
+    n_counted: u64,
+    n_completed: u64,
+    cats: Vec<[u64; 9]>,
+    hist: [LogHist; 4],
+}
+
+impl Group {
+    fn new(n_l: usize) -> Self {
+        Group {
+            n_counted: 0,
+            n_completed: 0,
+            cats: vec![[0; 9]; n_l],
+            hist: Default::default(),
+        }
+    }
+
+    /// A counted request (same histogram rules as `summary.hist`).
+    fn add(&mut self, r: &LReq, m: &Metrics, mask: &[u8]) {
+        self.n_counted += 1;
+        for (k, &x) in mask.iter().enumerate() {
+            self.cats[k][slo_cat(x)] += 1;
+        }
+        if r.status == Status::Completed {
+            self.n_completed += 1;
+            for (h, x) in self.hist.iter_mut().zip([m.ttft, m.tpot, m.max_gap, m.e2e]) {
+                if let Some(x) = x {
+                    h.add(x);
+                }
+            }
+        }
+    }
+}
+
+/// Sparse form `{i, c, under, over}` of a [`LogHist`].
+fn sparse(h: &LogHist) -> Value {
+    let (i, c): (Vec<usize>, Vec<u64>) = h
+        .counts
+        .iter()
+        .enumerate()
+        .filter(|(_, &c)| c > 0)
+        .map(|(i, &c)| (i, c))
+        .unzip();
+    json!({ "i": i, "c": c, "under": h.under, "over": h.over })
+}
+
+impl Driver {
+    /// `summary.occupancy`, keyed by active role (schemas §6.7.4).
+    fn occupancy_json(&self) -> Value {
+        use super::observe::{role_idx, COUNT_EDGES, KV_EDGES, ROLE_NAMES};
+        let count_edges: Vec<Value> = COUNT_EDGES
+            .iter()
+            .map(|&e| json!(e))
+            .chain(std::iter::once(Value::Null))
+            .collect();
+        let mut out = serde_json::Map::new();
+        for k in self.active_roles() {
+            let o = &self.obs.occ[k];
+            out.insert(
+                ROLE_NAMES[k].to_string(),
+                json!({
+                    "batch_size": { "edges": count_edges, "busy_s": o.batch_busy_s },
+                    "running": { "edges": count_edges, "replica_s": o.running_s },
+                    "waiting": { "edges": count_edges, "replica_s": o.waiting_s },
+                    "kv_util": { "edges": KV_EDGES, "replica_s": o.kv_s },
+                }),
+            );
+        }
+        let _ = role_idx;
+        out.into()
+    }
+
+    /// `summary.router`: IL `RouterStats` per pool (read-only), keyed by role. Pools are in IL
+    /// order (aggregated; or prefill then decode), which is the canonical role order.
+    fn router_json(&self) -> Value {
+        use super::observe::ROLE_NAMES;
+        let pools = self.engine.pool_router_stats();
+        let roles = self.active_roles();
+        let mut out = serde_json::Map::new();
+        for (j, s) in pools.iter().enumerate() {
+            let key = match roles.get(j) {
+                Some(&k) if pools.len() == roles.len() => ROLE_NAMES[k].to_string(),
+                _ => format!("pool{j}"),
+            };
+            out.insert(
+                key,
+                json!({ "per_worker": s.per_worker, "prefix_routed": s.prefix_routed,
+                        "prefix_available": s.prefix_available, "prefix_forgone": s.prefix_forgone }),
+            );
+        }
+        out.into()
+    }
+
+    /// Indices (into [`super::observe::ROLE_NAMES`]) of the candidate's roles, in canonical order.
+    pub(crate) fn active_roles(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = self.p.roles.iter().map(|r| super::observe::role_idx(r.role)).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+}
+
+/// instance_events.jsonl filter `used_pools.v2` (schemas §6.7.5): a `pool_event` row is kept
+/// only if its pool is the pool of some instance or of some `launch_unavailable` row, or its
+/// event is some instance's `cause_event_id` / `promote_cause_event_id`.
+pub(crate) fn filter_instance_events<'a>(
+    events: &'a [InstanceEvent],
+    insts: &BTreeMap<InstanceId, Inst>,
+) -> impl Iterator<Item = &'a InstanceEvent> {
+    let mut pools: std::collections::BTreeSet<String> =
+        insts.values().map(|i| i.pool().to_string()).collect();
+    for e in events.iter().filter(|e| e.kind == "launch_unavailable") {
+        if let Some(p) = e.details.get("pool").and_then(Value::as_str) {
+            pools.insert(p.to_string());
+        }
+    }
+    let refs: std::collections::BTreeSet<u64> = insts
+        .values()
+        .flat_map(|i| [i.cause_event_id, i.promote_cause_event_id])
+        .flatten()
+        .map(|e| e.0)
+        .collect();
+    events.iter().filter(move |e| {
+        e.kind != "pool_event"
+            || e.details.get("pool").and_then(Value::as_str).is_some_and(|p| pools.contains(p))
+            || e.event_id.is_some_and(|id| refs.contains(&id.0))
+    })
 }
 
 fn event_json(e: &InstanceEvent) -> Value {

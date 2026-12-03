@@ -73,6 +73,14 @@ pub struct RequestId(pub String);
 #[serde(transparent)]
 pub struct UnitId(pub String);
 
+/// Allocation-free lookups by `&str` in maps keyed by `RequestId` (run outputs v1, design §2.2).
+/// Consistent with `Eq`/`Ord`/`Hash`, which are those of the inner `String`.
+impl std::borrow::Borrow<str> for RequestId {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 impl RequestId {
     /// Builds `"<index>/<file_id>"`.
     pub fn new(copy_or_draw_index: u64, file_id: &str) -> Self {

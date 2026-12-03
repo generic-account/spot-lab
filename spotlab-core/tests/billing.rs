@@ -339,3 +339,72 @@ fn ec_refund_covers_only_drawn_age() {
     assert_bill(got, b(H, 0.0, 0.0, 0.0, lead, a));
     assert!((got.total - (H + lead - a)).abs() < 1e-9);
 }
+
+// ---------------------------------------------------------------------------------------------
+// `gross` (run outputs v1, `final_bill_split.v1`): usage only, no top-up, no refund.
+
+fn gross(tl: &Timeline, w: (Time, Time)) -> Bill {
+    rules().gross(&inst(tl.clone()), w, &Flat)
+}
+
+fn add(a: Bill, c: Bill) -> Bill {
+    b(
+        a.serving + c.serving,
+        a.idle + c.idle,
+        a.standby + c.standby,
+        a.startup + c.startup,
+        a.noticed + c.noticed,
+        a.refunded + c.refunded,
+    )
+}
+
+/// Σ gross over a 10 s grid on `[0, upto)`; asserts no interval refunds.
+fn gross_partition(tl: &Timeline, upto: f64) -> Bill {
+    let mut sum = Bill::default();
+    let mut t = 0.0;
+    while t < upto {
+        let g = gross(tl, (t, t + 10.0));
+        assert_eq!(g.refunded, 0.0, "gross never refunds");
+        sum = add(sum, g);
+        t += 10.0;
+    }
+    sum
+}
+
+#[test]
+fn gross_is_usage_without_refund() {
+    let mut tl = serving_from_zero();
+    tl.noticed = Some((2280.0, 2400.0));
+    tl.push(2400.0, S::Ended);
+    tl.end = Some((2400.0, Initiator::Provider));
+    // `bill` refunds everything; gross keeps the usage, additively over any partition.
+    assert_bill(gross(&tl, BIG), b(1980.0, 0.0, 0.0, 300.0, 120.0, 0.0));
+    assert_bill(gross_partition(&tl, 3000.0), b(1980.0, 0.0, 0.0, 300.0, 120.0, 0.0));
+    // Settlement = bill − Σ gross = −refund.
+    let settle = bill(tl.clone(), BIG).total - gross_partition(&tl, 3000.0).total;
+    assert!((settle + 2400.0).abs() < 1e-9, "{settle}");
+}
+
+#[test]
+fn gross_has_no_minimum_top_up() {
+    let mut tl = Timeline {
+        running_at: Some(0.0),
+        ..Timeline::default()
+    };
+    tl.push(0.0, S::Booting);
+    tl.push(20.0, S::Ended);
+    tl.end = Some((20.0, Initiator::User));
+    assert_bill(gross(&tl, BIG), b(0.0, 0.0, 0.0, 20.0, 0.0, 0.0));
+    // The 60 s minimum is settlement: bill − Σ gross = top-up.
+    let settle = bill(tl.clone(), BIG).total - gross_partition(&tl, 100.0).total;
+    assert!((settle - 40.0).abs() < 1e-9, "{settle}");
+}
+
+#[test]
+fn gross_equals_bill_for_survivors() {
+    // Alive past the window: no top-up and no refund either way.
+    let tl = serving_from_zero();
+    for w in [(0.0, 1000.0), (250.0, 260.0), (500.0, 500.0)] {
+        assert_bill(gross(&tl, w), bill(tl.clone(), w));
+    }
+}
