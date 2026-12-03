@@ -78,6 +78,13 @@ il_toml = "spotlab/configs/models/qwen3.5-27b-1m.toml"
 precision = { bf16 = "checkpoint" }
 family = "dense"
 
+[models."qwen3-235b-2507-fp8"]
+coverage_label = "qwen3-235b-2507-fp8"
+il_toml = "spotlab/configs/models/qwen3-235b-a22b-instruct-2507-fp8.toml"
+precision = { fp8 = "checkpoint" }
+family = "moe"
+arch = "MOE"
+
 [models."dsv4-flash-fp8"]
 coverage_label = "dsv4-flash-fp8"
 il_toml = "spotlab/configs/models/deepseek-v4-flash-fp8.toml"

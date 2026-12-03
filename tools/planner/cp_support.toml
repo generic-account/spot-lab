@@ -1,0 +1,416 @@
+# Source evidence is anchored by symbol in comments. See docs/design/cp.md §§1, 6–8.
+schema = "cp_support.v1"
+engine = "vllm"
+engine_version = "0.32.0"
+
+[[tuple]]
+id = "qwen3-235b-2507-fp8.h100_sxm.tp8.dcp1"
+checkpoint = "Qwen/Qwen3-235B-A22B-Instruct-2507-FP8"
+checkpoint_revision = "b939f17ff56df5c734de72b3d06cb51164ac0489"
+precision = "fp8"
+gpu = "h100_sxm"
+instance_types = ["p5.48xlarge"]
+tp = 8
+ep = 8
+dcp = 1
+pcp = 1
+role = "aggregated"
+backend = "FLASH_ATTN"
+b_phys = 16
+kv_dtype = "bfloat16"
+runner = "v1"
+connector = "none"
+interleave = 1
+dcp_comm = "ag_rs"
+prefix_caching = true
+patches = ["A1", "A3"]
+launch = { status = "none", log_sha256 = "", date = "" }
+status = "source_checked"
+evidence = [
+    "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json",
+    # ParallelConfig._validate_parallel_config (TP divisibility)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    # ModelConfig.verify_with_parallel_config (attention and expert layout)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    # VllmConfig.use_v2_model_runner (explicitly select V1)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    # VllmConfig.validate_block_size (interleave divides the physical block)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    # CUDA _get_backend_priorities (FlashAttention first for these GQA devices)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L144-L169",
+    # FlashAttentionBackend (BF16 KV, 16-token block, SM >= 80)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L273-L428",
+    # FlashAttentionImpl.supports_dcp
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L983-L985",
+]
+
+[[tuple]]
+id = "qwen3-235b-2507-fp8.h100_sxm.tp8.dcp2"
+checkpoint = "Qwen/Qwen3-235B-A22B-Instruct-2507-FP8"
+checkpoint_revision = "b939f17ff56df5c734de72b3d06cb51164ac0489"
+precision = "fp8"
+gpu = "h100_sxm"
+instance_types = ["p5.48xlarge"]
+tp = 8
+ep = 8
+dcp = 2
+pcp = 1
+role = "aggregated"
+backend = "FLASH_ATTN"
+b_phys = 16
+kv_dtype = "bfloat16"
+runner = "v1"
+connector = "none"
+interleave = 1
+dcp_comm = "ag_rs"
+prefix_caching = true
+patches = ["A1", "A3"]
+launch = { status = "none", log_sha256 = "", date = "" }
+status = "source_checked"
+evidence = [
+    "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json",
+    # ParallelConfig._validate_parallel_config (TP divisibility)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    # ModelConfig.verify_with_parallel_config (attention and expert layout)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    # VllmConfig.use_v2_model_runner (explicitly select V1)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    # VllmConfig.validate_block_size (interleave divides the physical block)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    # CUDA _get_backend_priorities (FlashAttention first for these GQA devices)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L144-L169",
+    # FlashAttentionBackend (BF16 KV, 16-token block, SM >= 80)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L273-L428",
+    # FlashAttentionImpl.supports_dcp
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L983-L985",
+]
+
+[[tuple]]
+id = "qwen3-235b-2507-fp8.h200_sxm.tp8.dcp1"
+checkpoint = "Qwen/Qwen3-235B-A22B-Instruct-2507-FP8"
+checkpoint_revision = "b939f17ff56df5c734de72b3d06cb51164ac0489"
+precision = "fp8"
+gpu = "h200_sxm"
+instance_types = ["p5en.48xlarge"]
+tp = 8
+ep = 8
+dcp = 1
+pcp = 1
+role = "aggregated"
+backend = "FLASH_ATTN"
+b_phys = 16
+kv_dtype = "bfloat16"
+runner = "v1"
+connector = "none"
+interleave = 1
+dcp_comm = "ag_rs"
+prefix_caching = true
+patches = ["A1", "A3"]
+launch = { status = "none", log_sha256 = "", date = "" }
+status = "source_checked"
+evidence = [
+    "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json",
+    # ParallelConfig._validate_parallel_config (TP divisibility)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    # ModelConfig.verify_with_parallel_config (attention and expert layout)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    # VllmConfig.use_v2_model_runner (explicitly select V1)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    # VllmConfig.validate_block_size (interleave divides the physical block)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    # CUDA _get_backend_priorities (FlashAttention first for these GQA devices)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L144-L169",
+    # FlashAttentionBackend (BF16 KV, 16-token block, SM >= 80)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L273-L428",
+    # FlashAttentionImpl.supports_dcp
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L983-L985",
+]
+
+[[tuple]]
+id = "qwen3-235b-2507-fp8.h200_sxm.tp8.dcp2"
+checkpoint = "Qwen/Qwen3-235B-A22B-Instruct-2507-FP8"
+checkpoint_revision = "b939f17ff56df5c734de72b3d06cb51164ac0489"
+precision = "fp8"
+gpu = "h200_sxm"
+instance_types = ["p5en.48xlarge"]
+tp = 8
+ep = 8
+dcp = 2
+pcp = 1
+role = "aggregated"
+backend = "FLASH_ATTN"
+b_phys = 16
+kv_dtype = "bfloat16"
+runner = "v1"
+connector = "none"
+interleave = 1
+dcp_comm = "ag_rs"
+prefix_caching = true
+patches = ["A1", "A3"]
+launch = { status = "none", log_sha256 = "", date = "" }
+status = "source_checked"
+evidence = [
+    "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json",
+    # ParallelConfig._validate_parallel_config (TP divisibility)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    # ModelConfig.verify_with_parallel_config (attention and expert layout)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    # VllmConfig.use_v2_model_runner (explicitly select V1)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    # VllmConfig.validate_block_size (interleave divides the physical block)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    # CUDA _get_backend_priorities (FlashAttention first for these GQA devices)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L144-L169",
+    # FlashAttentionBackend (BF16 KV, 16-token block, SM >= 80)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L273-L428",
+    # FlashAttentionImpl.supports_dcp
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L983-L985",
+]
+
+# Feasibility-boundary row only. Integer-block sizing is pending S1-K (§7).
+
+[[tuple]]
+id = "qwen3-235b-2507-fp8.l40s.tp8.dcp1"
+checkpoint = "Qwen/Qwen3-235B-A22B-Instruct-2507-FP8"
+checkpoint_revision = "b939f17ff56df5c734de72b3d06cb51164ac0489"
+precision = "fp8"
+gpu = "l40s"
+instance_types = ["g6e.48xlarge"]
+tp = 8
+ep = 8
+dcp = 1
+pcp = 1
+role = "aggregated"
+backend = "FLASH_ATTN"
+b_phys = 16
+kv_dtype = "bfloat16"
+runner = "v1"
+connector = "none"
+interleave = 1
+dcp_comm = "ag_rs"
+prefix_caching = true
+patches = ["A1", "A3"]
+launch = { status = "none", log_sha256 = "", date = "" }
+status = "source_checked"
+evidence = [
+    "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json",
+    # ParallelConfig._validate_parallel_config (TP divisibility)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    # ModelConfig.verify_with_parallel_config (attention and expert layout)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    # VllmConfig.use_v2_model_runner (explicitly select V1)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    # VllmConfig.validate_block_size (interleave divides the physical block)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    # CUDA _get_backend_priorities (FlashAttention first for these GQA devices)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L144-L169",
+    # FlashAttentionBackend (BF16 KV, 16-token block, SM >= 80)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L273-L428",
+    # FlashAttentionImpl.supports_dcp
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L983-L985",
+]
+
+# Feasibility-boundary row only. Integer-block sizing is pending S1-K (§7).
+
+[[tuple]]
+id = "qwen3-235b-2507-fp8.l40s.tp8.dcp2"
+checkpoint = "Qwen/Qwen3-235B-A22B-Instruct-2507-FP8"
+checkpoint_revision = "b939f17ff56df5c734de72b3d06cb51164ac0489"
+precision = "fp8"
+gpu = "l40s"
+instance_types = ["g6e.48xlarge"]
+tp = 8
+ep = 8
+dcp = 2
+pcp = 1
+role = "aggregated"
+backend = "FLASH_ATTN"
+b_phys = 16
+kv_dtype = "bfloat16"
+runner = "v1"
+connector = "none"
+interleave = 1
+dcp_comm = "ag_rs"
+prefix_caching = true
+patches = ["A1", "A3"]
+launch = { status = "none", log_sha256 = "", date = "" }
+status = "source_checked"
+evidence = [
+    "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json",
+    # ParallelConfig._validate_parallel_config (TP divisibility)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    # ModelConfig.verify_with_parallel_config (attention and expert layout)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    # VllmConfig.use_v2_model_runner (explicitly select V1)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    # VllmConfig.validate_block_size (interleave divides the physical block)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    # CUDA _get_backend_priorities (FlashAttention first for these GQA devices)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L144-L169",
+    # FlashAttentionBackend (BF16 KV, 16-token block, SM >= 80)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L273-L428",
+    # FlashAttentionImpl.supports_dcp
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L983-L985",
+]
+
+# G-KIMI pending INT4 coverage, tightest-rank memory proof and pinned launch (§7).
+[[tuple]]
+id = "kimi-k2.5.h200_sxm.tp8.dcp2"
+checkpoint = "moonshotai/Kimi-K2.5"
+checkpoint_revision = "94b44e57fb4797fde1c1872bed70aef3c93a07f6"
+precision = "int4"
+gpu = "h200_sxm"
+instance_types = ["p5en.48xlarge"]
+tp = 8
+ep = 8
+dcp = 2
+pcp = 1
+role = "aggregated"
+backend = "FLASHMLA"
+b_phys = 64
+kv_dtype = "bfloat16"
+runner = "v1"
+connector = "none"
+interleave = 1
+dcp_comm = "ag_rs"
+prefix_caching = true
+patches = ["A1"]
+launch = { status = "none", log_sha256 = "", date = "" }
+status = "excluded"
+evidence = [
+    "https://huggingface.co/moonshotai/Kimi-K2.5/blob/94b44e57fb4797fde1c1872bed70aef3c93a07f6/config.json",
+    # ParallelConfig._validate_parallel_config (TP divisibility)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    # ModelConfig.verify_with_parallel_config (attention and expert layout)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    # VllmConfig.use_v2_model_runner (explicitly select V1)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    # VllmConfig.validate_block_size (interleave divides the physical block)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    # FlashMLABackend (BF16 KV, 64-token block, SM90)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/mla/flashmla.py#L44-L91",
+    # FlashMLAImpl.supports_dcp
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/mla/flashmla.py#L195-L197",
+]
+
+# G-KIMI pending INT4 coverage, tightest-rank memory proof and pinned launch (§7).
+[[tuple]]
+id = "kimi-k2.5.h200_sxm.tp8.dcp4"
+checkpoint = "moonshotai/Kimi-K2.5"
+checkpoint_revision = "94b44e57fb4797fde1c1872bed70aef3c93a07f6"
+precision = "int4"
+gpu = "h200_sxm"
+instance_types = ["p5en.48xlarge"]
+tp = 8
+ep = 8
+dcp = 4
+pcp = 1
+role = "aggregated"
+backend = "FLASHMLA"
+b_phys = 64
+kv_dtype = "bfloat16"
+runner = "v1"
+connector = "none"
+interleave = 1
+dcp_comm = "ag_rs"
+prefix_caching = true
+patches = ["A1"]
+launch = { status = "none", log_sha256 = "", date = "" }
+status = "excluded"
+evidence = [
+    "https://huggingface.co/moonshotai/Kimi-K2.5/blob/94b44e57fb4797fde1c1872bed70aef3c93a07f6/config.json",
+    # ParallelConfig._validate_parallel_config (TP divisibility)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    # ModelConfig.verify_with_parallel_config (attention and expert layout)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    # VllmConfig.use_v2_model_runner (explicitly select V1)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    # VllmConfig.validate_block_size (interleave divides the physical block)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    # FlashMLABackend (BF16 KV, 64-token block, SM90)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/mla/flashmla.py#L44-L91",
+    # FlashMLAImpl.supports_dcp
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/mla/flashmla.py#L195-L197",
+]
+
+# G-KIMI pending INT4 coverage, tightest-rank memory proof and pinned launch (§7).
+[[tuple]]
+id = "kimi-k2.5.h200_sxm.tp8.dcp8"
+checkpoint = "moonshotai/Kimi-K2.5"
+checkpoint_revision = "94b44e57fb4797fde1c1872bed70aef3c93a07f6"
+precision = "int4"
+gpu = "h200_sxm"
+instance_types = ["p5en.48xlarge"]
+tp = 8
+ep = 8
+dcp = 8
+pcp = 1
+role = "aggregated"
+backend = "FLASHMLA"
+b_phys = 64
+kv_dtype = "bfloat16"
+runner = "v1"
+connector = "none"
+interleave = 1
+dcp_comm = "ag_rs"
+prefix_caching = true
+patches = ["A1"]
+launch = { status = "none", log_sha256 = "", date = "" }
+status = "excluded"
+evidence = [
+    "https://huggingface.co/moonshotai/Kimi-K2.5/blob/94b44e57fb4797fde1c1872bed70aef3c93a07f6/config.json",
+    # ParallelConfig._validate_parallel_config (TP divisibility)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    # ModelConfig.verify_with_parallel_config (attention and expert layout)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    # VllmConfig.use_v2_model_runner (explicitly select V1)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    # VllmConfig.validate_block_size (interleave divides the physical block)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    # FlashMLABackend (BF16 KV, 64-token block, SM90)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/mla/flashmla.py#L44-L91",
+    # FlashMLAImpl.supports_dcp
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/mla/flashmla.py#L195-L197",
+]
+
+# SM120 is excluded from slice 1 (§6). B12X does not support DCP.
+[[tuple]]
+id = "qwen3-235b-2507-fp8.rtx_pro_6000_server.tp8.dcp2"
+checkpoint = "Qwen/Qwen3-235B-A22B-Instruct-2507-FP8"
+checkpoint_revision = "b939f17ff56df5c734de72b3d06cb51164ac0489"
+precision = "fp8"
+gpu = "rtx_pro_6000_server"
+instance_types = ["g7e.48xlarge"]
+tp = 8
+ep = 8
+dcp = 2
+pcp = 1
+role = "aggregated"
+backend = "B12X"
+b_phys = 128
+kv_dtype = "bfloat16"
+runner = "v1"
+connector = "none"
+interleave = 1
+dcp_comm = "ag_rs"
+prefix_caching = true
+patches = ["A1", "A3"]
+launch = { status = "none", log_sha256 = "", date = "" }
+status = "excluded"
+evidence = [
+    "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json",
+    # ParallelConfig._validate_parallel_config (TP divisibility)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    # ModelConfig.verify_with_parallel_config (attention and expert layout)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    # VllmConfig.use_v2_model_runner (explicitly select V1)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    # VllmConfig.validate_block_size (interleave divides the physical block)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    # AttentionBackendEnum.B12X
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/registry.py#L118",
+    # B12xPagedAttentionImpl.supports_dcp and constructor guard
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/b12x.py",
+    # B12X preferred physical block size
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backend.py",
+]
