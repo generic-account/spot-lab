@@ -477,8 +477,12 @@ pub fn build_environment(
                 spot,
                 on_demand,
                 respect_cap: e.launch.is_none() || respect_cap,
+                // Episode windows (`unavailable.params`) are wired by WP R2.
+                params: None,
+                od_in_spot_window: None,
             };
-            let w = Windowed::new(spec.clone(), seed).map_err(|err| err.to_string())?;
+            let costed = (cfg.windows.t_warm_s, cfg.windows.t_end_s);
+            let w = Windowed::new(spec.clone(), seed, costed).map_err(|err| err.to_string())?;
             (
                 Box::new(w),
                 json!({ "name": "windowed", "window_start": to_json(&window_start)?, "spec": to_json(&spec)? }),

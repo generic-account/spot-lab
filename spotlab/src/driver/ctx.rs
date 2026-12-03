@@ -319,7 +319,7 @@ impl Ctx for DriverCtx<'_> {
         let at = match decision {
             LaunchDecision::Now => None,
             LaunchDecision::At(t) => Some(spotlab_core::max_time(t, now)),
-            LaunchDecision::Unavailable { until } => {
+            LaunchDecision::Unavailable { until, .. } => {
                 let (cause, ev) = self.d.cause_of(self.subject);
                 self.d.event(
                     "launch_unavailable",

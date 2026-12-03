@@ -638,6 +638,7 @@ pub trait RecoveryPolicy { /* existing */
 - **`CoverageAcc::add` semantics:**
   - if `cur` is `None` or `start > cur.e`: close `cur` (add its length to both closed sums, the window sum clipped to `costed`), then `cur = (start, end)`;
   - else `cur.e = max(cur.e, end)`.
+  - **As implemented (R1 review M2):** the `closed_run_s` invariant ("a closed segment ends before a later start ≤ sim_end") holds only for `window_start = "event"`. With `"kill"`, lead > 0 and scale > 1, a later start (t_s + lead) can exceed both the earlier segment's end and `sim_end`. So R1 keeps the closed segments (O(#disjoint episodes)) in place of `closed_run_s` and clips them to `[0, sim_end]` in `totals`. Non-finite or empty intervals are ignored, and a NaN `sim_end` counts no run coverage.
 - `AlwaysAvailable` and every test double are updated.
 
 ### 4.4 experiment.v3, planner, and the emitted run config

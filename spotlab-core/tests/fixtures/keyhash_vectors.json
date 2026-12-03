@@ -204,6 +204,60 @@
    ],
    "key_hash": "0x04a77d35d8ed0da0",
    "keyed_uniform": 0.018180680891351497
+  },
+  {
+   "seed": 42,
+   "parts": [
+    {
+     "s": "unavail_trigger"
+    },
+    {
+     "s": "p5.48xlarge|us-east-1a|spot"
+    },
+    {
+     "u": 7
+    }
+   ],
+   "key_hash": "0xe8e658f1ed0ed770",
+   "keyed_uniform": 0.9097648230209032
+  },
+  {
+   "seed": 42,
+   "parts": [
+    {
+     "s": "unavail_trigger"
+    },
+    {
+     "s": "@shock"
+    },
+    {
+     "u": 9223372036854775813
+    }
+   ],
+   "key_hash": "0xc0547e8e50b41219",
+   "keyed_uniform": 0.7512892816018424
+  },
+  {
+   "seed": 42,
+   "parts": [
+    {
+     "s": "od_in_window"
+    },
+    {
+     "s": "p5.48xlarge|us-east-1a|on_demand"
+    },
+    {
+     "s": "active:aggregated"
+    },
+    {
+     "u": 0
+    },
+    {
+     "u": 2
+    }
+   ],
+   "key_hash": "0xee3ffa4c78772205",
+   "keyed_uniform": 0.9306637226768228
   }
  ]
 }

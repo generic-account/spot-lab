@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde_json::{json, Value};
 use spotlab_core::{
     Bill, EventId, KeyNs, LaunchDecision, LifecycleState, Market, PoolEvent, PoolKey,
-    ReferenceStats, Role, Severity,
+    ReferenceStats, Role, Severity, UnavailReason, WindowOutcome,
 };
 
 #[test]
@@ -176,8 +176,63 @@ fn misc_enum_forms() {
         json!("workers_killed")
     );
     assert_eq!(
-        serde_json::to_value(LaunchDecision::Unavailable { until: 5.0 }).unwrap(),
-        json!({"unavailable": {"until": 5.0}})
+        serde_json::to_value(LaunchDecision::Unavailable {
+            until: 5.0,
+            reason: UnavailReason::LaunchDraw,
+            window_event: None
+        })
+        .unwrap(),
+        json!({"unavailable": {"until": 5.0, "reason": "launch_draw"}})
+    );
+    assert_eq!(
+        serde_json::to_value(LaunchDecision::Unavailable {
+            until: 5.0,
+            reason: UnavailReason::OdInSpotWindow,
+            window_event: Some(EventId(7))
+        })
+        .unwrap(),
+        json!({"unavailable": {"until": 5.0, "reason": "od_in_spot_window", "window_event": 7}})
+    );
+    assert_eq!(
+        serde_json::to_value(WindowOutcome::Opened {
+            start: 1.0,
+            end1: 2.0,
+            end: 3.0,
+            d_s: 1.0,
+            u: Some(0.5),
+            set: Some("pooled".into())
+        })
+        .unwrap(),
+        json!({"outcome": "opened", "start_s": 1.0, "end1_s": 2.0, "end_s": 3.0, "d_s": 1.0,
+               "u": 0.5, "set": "pooled"})
+    );
+    assert_eq!(
+        serde_json::to_value(WindowOutcome::Suppressed { open_until: 9.0 }).unwrap(),
+        json!({"outcome": "suppressed", "open_until_s": 9.0})
+    );
+    assert_eq!(
+        serde_json::to_value(WindowOutcome::NotApplicable).unwrap(),
+        json!({"outcome": "not_applicable"})
+    );
+    assert_eq!(
+        serde_json::to_value(WindowOutcome::NotTriggered).unwrap(),
+        json!({"outcome": "not_triggered"})
+    );
+    // Explicit event `unavailable_s`: no draw and no set, serialized as nulls.
+    let explicit = WindowOutcome::Opened {
+        start: 1.0,
+        end1: 2.0,
+        end: 3.0,
+        d_s: 1.0,
+        u: None,
+        set: None,
+    };
+    let v = json!({"outcome": "opened", "start_s": 1.0, "end1_s": 2.0, "end_s": 3.0, "d_s": 1.0,
+                   "u": null, "set": null});
+    assert_eq!(serde_json::to_value(&explicit).unwrap(), v);
+    assert_eq!(
+        serde_json::from_value::<WindowOutcome>(v).unwrap(),
+        explicit
     );
     assert_eq!(
         serde_json::to_value(LaunchDecision::Now).unwrap(),

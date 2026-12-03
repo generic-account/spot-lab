@@ -1451,7 +1451,8 @@ impl Driver {
         kills: &mut Vec<KillRec>,
     ) -> Result<(), String> {
         self.consumed_pool_events += 1;
-        self.avail.on_event(&ev);
+        // The window outcome feeds `details.window` / `summary.availability` in WP R3.
+        let _window = self.avail.on_event(&ev);
         self.pool_event_times
             .entry(ev.pool.clone())
             .or_default()
