@@ -1,14 +1,17 @@
 # SpotLab development conventions (agents and humans)
 
-## Workflow on the server
+## Quick start (any machine)
 
-- **Delegation goes through the agent hub:** `hub submit` each job (the hub gives it its own worktree) and keep one background `hub watch` instead of polling. Don't create `.claude/worktrees/` by hand.
-- Delegated agents report progress with `HUB_NOTE` lines and request compute with `burst`; they don't run heavy work in their sandbox.
-- **Compute:** sweeps, sizing, calibrations and long validation runs go through `burst` (Colab by default; `docs/burst.md`). Builds and tests run locally, within the 2-slot cargo limit below.
+Everything works from a plain checkout at any path; nothing here needs the agent hub or Colab.
 
-## Building Rust: use tools/cargo_shared.sh (per-worktree target + shared sccache)
+- Setup: HANDOFF.md §4 (`tools/fetch_aisim.sh`, the two venvs, `data/` in the checkout).
+- Build: `tools/cargo_shared.sh build --profile sim -p spotlab --bin spotlab-run --bin spotlab-refstats` (copies binaries to `bin/`). Plain `cargo build --profile sim ...` also works; then copy the binaries from `target/sim/` to `bin/` or set `SPOTLAB_RUN`.
+- Sweeps run locally with `python -m tools.planner run ... --workers N` (HANDOFF.md §6).
+- Optional remote layer: running on the agent-hub server, delegating through `hub`, and sweeps on Colab workers are described in `docs/server.md` and `docs/burst.md`. They add files and env overrides but change nothing in the local workflow.
 
-- Use `tools/cargo_shared.sh` instead of `cargo`. Each worktree builds into its own `<worktree>/target-sim/` (gitignored), so worktrees can never see each other's stale artifacts.
+## Building Rust with tools/cargo_shared.sh (recommended with parallel worktrees)
+
+- `tools/cargo_shared.sh` wraps `cargo`; plain `cargo` works too. Each worktree builds into its own `<worktree>/target-sim/` (gitignored), so worktrees can never see each other's stale artifacts.
 - **Compile cache:** every rustc call goes through `sccache` (`~/.cargo/bin/sccache`, `cargo install sccache --locked`) with a cache shared by all worktrees at `<main checkout>/.sccache/` (gitignored, 30 GB cap). The main checkout is derived from git (`--git-common-dir`; override `SPOTLAB_MAIN`), and `SCCACHE_BASEDIRS` strips the checkout prefix so worktrees at different paths share hits. A fresh worktree therefore gets mostly cache hits (arrow/parquet/aisim-core etc.) instead of a 9-18 min cold build. Changed crates miss and recompile, so builds are never stale.
   - The script starts the sccache server with the right env and restarts it if it was running against a different cache dir.
   - aisim-core is a repo-relative path dependency. The build script symlinks `third_party/` from the main checkout when it is absent in a worktree.

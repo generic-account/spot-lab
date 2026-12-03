@@ -226,6 +226,6 @@ Copied to the server at `~/incoming/spot-lab/data/` and checked with `MANIFEST.s
 
 ## 10. Credentials needed (names only)
 
-- **GitHub SSH key** with push access to `generic-account/spot-lab` (private). Push only when the user asks.
+- **GitHub SSH key** with push access to `generic-account/spot-lab` (private). Pushing branches and main is allowed; no tags or releases unless asked.
 - **Optional:** a Hugging Face token, only to re-fetch gated model configs or draft checkpoints (the EAGLE-3 config is already in `data/vendor/eagle3`).
 - **No AWS credentials:** prices and catalogs are static files (`providers/aws.toml`, `data/raw/aws*`).

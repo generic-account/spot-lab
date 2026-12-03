@@ -21,12 +21,14 @@ SCCACHE="${SCCACHE_BIN:-$HOME/.cargo/bin/sccache}"
 [ -x "$SCCACHE" ] || SCCACHE="$(command -v sccache || true)"
 
 # Same real AISim path in every worktree -> identical package id/path -> good cache keys.
-if [ ! -d "$MAIN/third_party/aisim/crates/core" ] || [ -L "$MAIN/third_party" ]; then
-  echo "cargo_shared: $MAIN/third_party/aisim missing or not a real directory; run tools/fetch_aisim.sh in $MAIN" >&2
+if [ -L "$MAIN/third_party" ]; then
+  echo "cargo_shared: $MAIN/third_party is a symlink; it must be the real AISim checkout (rm it, then tools/fetch_aisim.sh)" >&2
   exit 1
 fi
+AISIM_OK=0; [ -d "$MAIN/third_party/aisim/crates/core" ] && AISIM_OK=1
+[ "$AISIM_OK" = 1 ] || echo "cargo_shared: no AISim checkout in $MAIN/third_party (tools/fetch_aisim.sh); only --no-default-features builds will work" >&2
 # Worktrees only: link to the main checkout's AISim. Never link the main checkout to itself.
-if [ "$(cd "$WT" && pwd -P)" != "$(cd "$MAIN" && pwd -P)" ] && [ ! -e "$WT/third_party" ] && [ ! -L "$WT/third_party" ]; then
+if [ "$AISIM_OK" = 1 ] && [ "$(cd "$WT" && pwd -P)" != "$(cd "$MAIN" && pwd -P)" ] && [ ! -e "$WT/third_party" ] && [ ! -L "$WT/third_party" ]; then
   ln -s "$MAIN/third_party" "$WT/third_party"
 fi
 mkdir -p "$WT/bin"

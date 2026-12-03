@@ -7,16 +7,15 @@ SpotLab is a CPU-only, trace-driven simulator for the economics of LLM inference
 - **Reference documents:**
   - `arch.md` (architecture);
   - `docs/schemas.md` (formats and contracts);
-  - `docs/dev.md` (build conventions);
+  - `docs/dev.md` (build conventions; any machine);
+  - `docs/server.md` + `docs/burst.md` (optional: agent-hub server and Colab workers);
   - `docs/design/*.md` (detailed designs).
 
 ## How the user wants work run
 
 1. **Coordinator role.** Act as the coordinator: plan in parallel waves, design interfaces, delegate implementation to subagents, merge and integrate, and report back. Don't write large amounts of code yourself.
-   - **Delegation goes through the agent hub** (`hub submit`, Codex / Gemini Neon / headless Claude, each job in its own hub worktree), with one background `hub watch` instead of polling. Don't hand-manage `.claude/worktrees/`.
-   - Use a *different* provider for review than for implementation. Spot edits and minor debugging: lower effort.
-   - Delegated agents report progress with `HUB_NOTE` lines (the hub explains the format in each job) and request compute with `burst`, never by running heavy work in their sandbox.
-   - **Compute:** builds and tests run on the server (respect the 2-slot cargo limit in `tools/cargo_shared.sh`). Sweeps, sizing, calibrations and long validation runs go through `burst` (Colab by default; see `docs/burst.md`).
+   - Delegate to subagents, each in its own git worktree. Use a *different* model or provider for review than for implementation. Spot edits and minor debugging: lower effort.
+   - **On the agent-hub server** (the `hub` and `burst` commands exist), follow `docs/server.md`: delegation via `hub submit` + one background `hub watch`, `HUB_NOTE` reporting, and heavy compute (sweeps, sizing, calibrations, long validation) on Colab via `burst` (`docs/burst.md`). Elsewhere, everything runs locally (`docs/dev.md`).
 2. **Adversarial review.** Every spec, schema, or non-obvious architectural decision gets reviewed by an adversarial subagent before anyone builds on it, possibly over several rounds. Integrated batches also get an independent review for semantic merge bugs; parallel branches have produced real ones.
 3. **Balance.** Weigh modularity and cleanliness against getting real, validated runs soon.
 4. **Executive summaries.** When asked for one, use exactly four parts: **Completed** (since the user last meaningfully interacted), **Still running**, **Decisions needed** (say "none" if none), **Next steps**.
@@ -74,4 +73,4 @@ SpotLab is a CPU-only, trace-driven simulator for the economics of LLM inference
   .venvs/tools/bin/python -m pytest -q tools/tests analysis/tests
   ```
 - **End-to-end tests** call `bin/spotlab-run`. Rebuild the binaries after merging Rust changes, or those tests fail on a stale binary.
-- **Sweeps run on burst workers, not on the server** (`docs/burst.md`). Detached local launches (`setsid nohup …`) are only for small local jobs.
+- **Sweeps:** locally, `python -m tools.planner run` (HANDOFF.md §6); detached launches (`setsid nohup …`) may need user permission. On the hub server, sweeps go to burst workers instead (`docs/burst.md`).
