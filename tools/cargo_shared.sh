@@ -32,6 +32,11 @@ if [ "$AISIM_OK" = 1 ] && [ "$(cd "$WT" && pwd -P)" != "$(cd "$MAIN" && pwd -P)"
   ln -s "$MAIN/third_party" "$WT/third_party"
 fi
 mkdir -p "$WT/bin"
+# Commit compiled into spotlab-run's manifest (commits.spotlab); "-dirty" marks uncommitted tracked changes.
+if [ -z "${SPOTLAB_GIT_SHA:-}" ] && sha="$(git -C "$WT" rev-parse --verify HEAD 2>/dev/null)"; then
+  git -C "$WT" diff --quiet HEAD -- 2>/dev/null || sha="$sha-dirty"
+  export SPOTLAB_GIT_SHA="$sha"
+fi
 
 if [ -n "$SCCACHE" ] && [ -x "$SCCACHE" ]; then
   MODE=sccache
