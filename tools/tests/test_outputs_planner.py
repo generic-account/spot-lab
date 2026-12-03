@@ -277,14 +277,62 @@ def test_outputs_run_dir_corrupt_outputs_json(tmp_path):
 
 
 # ------------------------------------------------------------------------------ relocation (C1)
-def test_outputs_relocation_pairs_and_unrelocate():
-    orig = {"provider": "/old/repo/providers/p.toml", "x": {"fit": "/old/data/fit.json"}, "rel": "a/b", "same": "/k"}
-    exe = {"provider": "/new/r/providers/p.toml", "x": {"fit": "/mnt/d/fit.json"}, "rel": "a/b", "same": "/k"}
-    pairs = OUT.relocation_pairs(orig, exe)
-    assert {(str(a), str(b)) for a, b in pairs} == {("/new/r", "/old/repo"), ("/mnt/d", "/old/data")}
-    m = {"components": {"provider": {"file": "/new/r/providers/p.toml"}, "w": ["/mnt/d/other.json"]}, "run_id": "z"}
-    assert OUT.unrelocate(m, pairs) == {"components": {"provider": {"file": "/old/repo/providers/p.toml"},
-                                                       "w": ["/old/data/other.json"]}, "run_id": "z"}
+def _manifest(provider, fit, extra=None):
+    return {"run_id": "z", "components": {"provider": {"file": provider}, "process": {"fit": fit, "files": [{"file": fit}]},
+                                          **(extra or {})}}
+
+
+def _reloc(planned: dict, executed: dict, manifest: dict) -> dict:
+    """_restore_identity's rewrite, then _comparable_manifest's second pass: must be idempotent."""
+    mp = OUT.relocation_map(planned, executed)
+    once = OUT.unrelocate(manifest, mp)
+    assert OUT.unrelocate(once, mp) == once
+    return once
+
+
+def _cfg(provider, fit):
+    return {"provider": provider, "environment": {"process": {"fit": fit}}, "rel": "a/b", "n": 1}
+
+
+def test_outputs_relocation_container_mount():
+    """/spot-lab container mount vs /home/agent/workspace/spot-lab: only echoed paths change."""
+    pl = _cfg("/home/agent/workspace/spot-lab/providers/aws.toml", "/home/agent/workspace/spot-lab/data/fit.json")
+    ex = _cfg("/spot-lab/providers/aws.toml", "/spot-lab/data/fit.json")
+    got = _reloc(pl, ex, _manifest("/spot-lab/providers/aws.toml", "/spot-lab/data/fit.json", {"tmp": "/tmp/x"}))
+    assert got == _manifest(pl["provider"], pl["environment"]["process"]["fit"], {"tmp": "/tmp/x"})
+
+
+def test_outputs_relocation_data_root_same_parent():
+    """data_root relocated to a sibling of the planned root; the unrelocated provider is untouched."""
+    prov = "/home/agent/workspace/spot-lab/providers/aws.toml"
+    pl = _cfg(prov, "/home/agent/workspace/spot-lab/data/fit.json")
+    ex = _cfg(prov, "/home/agent/data/fit.json")
+    assert OUT.relocation_map(pl, ex) == {"/home/agent/data/fit.json": "/home/agent/workspace/spot-lab/data/fit.json"}
+    assert _reloc(pl, ex, _manifest(prov, "/home/agent/data/fit.json")) == _manifest(prov, pl["environment"]["process"]["fit"])
+
+
+def test_outputs_relocation_two_roots_one_executed_dir():
+    """Two planned roots (repo, data) landing in one executed dir map back to their own roots."""
+    pl = _cfg("/a/repo/p.toml", "/a/data/f.json")
+    ex = _cfg("/b/work/p.toml", "/b/work/f.json")
+    assert _reloc(pl, ex, _manifest("/b/work/p.toml", "/b/work/f.json")) == _manifest("/a/repo/p.toml", "/a/data/f.json")
+    # one executed string standing for two planned ones is rejected, not guessed
+    with pytest.raises(ValueError, match="stands for both"):
+        OUT.relocation_map({"x": "/a/repo/p.toml", "y": "/a/data/p.toml"}, {"x": "/b/work/p.toml", "y": "/b/work/p.toml"})
+
+
+def test_outputs_relocation_keeps_real_differences():
+    """alice/bob: a path outside the relocated leaves stays different; a different basename is
+    never mapped; the map is exact."""
+    pl = _cfg("/home/alice/spot-lab/providers/p.toml", "/home/alice/spot-lab/data/fit.json")
+    ex = _cfg("/home/bob/spot-lab/providers/p.toml", "/home/bob/spot-lab/data/fit.json")
+    got = _reloc(pl, ex, _manifest("/home/bob/spot-lab/providers/p.toml", "/home/bob/spot-lab/data/fit.json",
+                                   {"model": "/home/bob/other/model.toml"}))
+    assert got["components"]["model"] == "/home/bob/other/model.toml"
+    assert got["components"]["provider"]["file"] == "/home/alice/spot-lab/providers/p.toml"
+    assert OUT.relocation_map({"f": "/a/v1.json"}, {"f": "/b/v2.json"}) == {}
+    with pytest.raises(ValueError, match="not idempotent"):  # a swap cannot be undone by exact strings twice
+        OUT.relocation_map({"x": "/a/p.toml", "y": "/b/p.toml"}, {"x": "/b/p.toml", "y": "/c/p.toml"})
 
 
 def _plan(tmp_path, cfg_text='schema = "run.v2"\n', options=None) -> Path:

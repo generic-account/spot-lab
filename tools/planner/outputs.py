@@ -3,7 +3,7 @@
 * `run_level`: a run dir's output level, read back from `outputs.json` (`legacy` if absent).
 * `filtered_instance_events`: the `used_pools.v2` filter (D7) applied line by line, so the kept
   rows keep their original bytes and two files can be compared byte for byte after filtering.
-* `relocation_pairs` / `unrelocate`: map host paths that a relocated execution echoed (e.g. into
+* `relocation_map` / `unrelocate`: map host paths that a relocated execution echoed (e.g. into
   `manifest.json` `components`) back to the planned paths, so runs executed on different hosts
   compare equal.
 * `compare_core` / `compare_run_dirs`: the semantic core-set comparison of two executions of one
@@ -94,44 +94,54 @@ def filtered_instance_events(events: Path, instances: Path) -> bytes:
 
 
 # ------------------------------------------------------------------------------ relocation
-def relocation_pairs(original: dict, executed: dict) -> List[tuple]:
-    """(executed prefix, planned prefix) pairs, longest first, from the absolute path strings that
-    relocation changed between the planned config and the executed one (`relocated.toml`): each
-    differing pair minus its longest common path suffix."""
-    pairs = set()
+def relocation_map(original: dict, executed: dict) -> Dict[str, str]:
+    """``{executed path: planned path}`` from the config leaves that relocation changed: matching
+    TOML leaves (same key path) whose values differ, are both absolute and share the basename.
+    `spotlab-run` echoes config paths verbatim, so exact strings suffice; nothing is guessed from
+    prefixes. ValueError if an executed string maps to two planned ones, or if a planned string
+    is itself remapped (so applying the map twice equals applying it once)."""
+    out: Dict[str, str] = {}
 
     def walk(o, e):
         if isinstance(o, dict) and isinstance(e, dict):
-            for k in o.keys() & e.keys():
+            for k in sorted(o.keys() & e.keys()):
                 walk(o[k], e[k])
         elif isinstance(o, list) and isinstance(e, list) and len(o) == len(e):
             for x, y in zip(o, e):
                 walk(x, y)
-        elif isinstance(o, str) and isinstance(e, str) and o != e and o.startswith("/") and e.startswith("/"):
-            po, pe = Path(o).parts, Path(e).parts
-            n = 0
-            while n < min(len(po), len(pe)) - 1 and po[-1 - n] == pe[-1 - n]:
-                n += 1
-            pairs.add((Path(*pe[:len(pe) - n]), Path(*po[:len(po) - n])))
+        elif (isinstance(o, str) and isinstance(e, str) and o != e and o.startswith("/") and e.startswith("/")
+              and Path(o).name == Path(e).name):
+            if out.setdefault(e, o) != o:
+                raise ValueError(f"relocation: {e} stands for both {out[e]} and {o}")
 
     walk(original, executed)
-    return sorted(pairs, key=lambda p: (-len(p[0].parts), str(p[0])))
+    for e, o in out.items():
+        if out.get(o, o) != o:
+            raise ValueError(f"relocation: planned path {o} is itself relocated to {out[o]} (not idempotent)")
+    return out
 
 
-def unrelocate(value, pairs: List[tuple]):
-    """Rewrites executed-host path prefixes in ``value`` (parsed JSON/TOML) back to planned ones."""
-    from .runner import relocate_paths  # noqa: PLC0415 (runner imports this module)
+def unrelocate(value, mapping: Dict[str, str]):
+    """``value`` (parsed JSON) with string values equal to an executed path replaced by the planned
+    one (exact match only; keys and other strings untouched). Idempotent for a `relocation_map`."""
+    if not mapping:
+        return value
+    if isinstance(value, dict):
+        return {k: unrelocate(v, mapping) for k, v in value.items()}
+    if isinstance(value, list):
+        return [unrelocate(v, mapping) for v in value]
+    if isinstance(value, str):
+        return mapping.get(value, value)
+    return value
 
-    return relocate_paths(value, pairs) if pairs else value
 
-
-def run_dir_relocation(run_dir: Path) -> List[tuple]:
-    """The relocation pairs of a run dir executed from `relocated.toml` (kept next to the planned
-    `run.toml` by the runner and by backfill); [] when it was not relocated."""
+def run_dir_relocation(run_dir: Path) -> Dict[str, str]:
+    """The relocation map of a run dir executed from `relocated.toml` (kept next to the planned
+    `run.toml` by the runner and by backfill); {} when it was not relocated."""
     rel, toml = Path(run_dir) / "relocated.toml", Path(run_dir) / "run.toml"
     if not (rel.is_file() and toml.is_file()):
-        return []
-    return relocation_pairs(tomllib.loads(toml.read_text()), tomllib.loads(rel.read_text()))
+        return {}
+    return relocation_map(tomllib.loads(toml.read_text()), tomllib.loads(rel.read_text()))
 
 
 # ------------------------------------------------------------------------------ comparison
@@ -306,8 +316,8 @@ def install_backfill(run_dir: Path, work: Path) -> List[str]:
     `instance_events.jsonl`, `outputs.json` with `backfilled_from`); then the old `outputs.json`
     is removed (a run dir with output tables but no outputs.json = an interrupted backfill: it
     reads as legacy, conflicts in merge-runs, and a rerun of backfill repairs it), the listed
-    tables, `summary.json` and `instance_events.jsonl` are moved in, `outputs.json` last, and only
-    then are tables of the old level that the new one does not write removed. `manifest.json`,
+    tables, `summary.json` and `instance_events.jsonl` are moved in, tables of the old level that
+    the new one does not write are removed, and `outputs.json` is moved in last (the commit point). `manifest.json`,
     `run.toml` and the index stay as they are. Returns the files installed."""
     run_dir, work = Path(run_dir), Path(work)
     new = read_outputs_json(work)
@@ -318,13 +328,14 @@ def install_backfill(run_dir: Path, work: Path) -> List[str]:
     new["backfilled_from"] = {"old_spotlab": _spotlab_sha(old_manifest), "new_spotlab": _new_spotlab(work)}
     (work / OUTPUTS_JSON).write_text(json.dumps(new, indent=2, sort_keys=True) + "\n")
     (run_dir / OUTPUTS_JSON).unlink(missing_ok=True)
-    moved = listed + ["summary.json", "instance_events.jsonl", OUTPUTS_JSON]
+    moved = listed + ["summary.json", "instance_events.jsonl"]
     for name in moved:
         os.replace(work / name, run_dir / name)
-    for name in OUTPUT_TABLE_FILES:
+    for name in OUTPUT_TABLE_FILES:  # tables the new level does not write, just before the commit point
         if name not in listed and (run_dir / name).exists():
             (run_dir / name).unlink()
-    return moved
+    os.replace(work / OUTPUTS_JSON, run_dir / OUTPUTS_JSON)  # the single commit point
+    return moved + [OUTPUTS_JSON]
 
 
 def _execute(bin_path: Path, run_dir: Path, work: Path, level: str, prefixes: list, cwd: Path,

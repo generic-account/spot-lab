@@ -307,7 +307,7 @@ def _restore_identity(work: Path, manifest: dict, original_text: str) -> Optiona
     reproduce both ids Rust wrote), then applied to the planned file. ``run.toml`` is
     replaced by the planned text, and the run dir also keeps ``relocated.toml``. Host paths the
     binary echoed into the manifest (e.g. ``components``) are mapped back to the planned ones
-    (`outputs.relocation_pairs`), so the manifest does not depend on where the run executed.
+    (`outputs.relocation_map`, exact strings), so the manifest does not depend on where the run executed.
     ``manifest`` is updated in place. Returns an error message (the run is then recorded as
     failed) when Python and Rust disagree."""
     executed = tomllib.loads((work / "relocated.toml").read_text())
@@ -317,7 +317,10 @@ def _restore_identity(work: Path, manifest: dict, original_text: str) -> Optiona
         return (f"relocation: id_of {id_of(executed)}/{id_of(env(executed))} != spotlab-run "
                 f"run_id/env_id {manifest.get('run_id')}/{manifest.get('env_id')} for relocated.toml; "
                 "cannot restore the planned run identity")
-    restored = OUT.unrelocate(manifest, OUT.relocation_pairs(original, executed))
+    try:
+        restored = OUT.unrelocate(manifest, OUT.relocation_map(original, executed))
+    except ValueError as e:
+        return str(e)
     manifest.clear()
     manifest.update(restored)
     manifest.update(run_id=id_of(original), env_id=id_of(env(original)),
