@@ -772,11 +772,31 @@ def cvar90(rows: pd.DataFrame, slo: str, *, alpha: float = 0.9, resamples: int =
 
 
 # ---------------------------------------------------------------------------- §7.4
+def _estimable(c_A, c_F, regret_value) -> bool:
+    """Both choices exist and the regret is finite (None == None is not an agreement)."""
+    return c_A is not None and c_F is not None and regret_value is not None and bool(np.isfinite(regret_value))
+
+
+def _robustness_insufficient(base: "RegretResult", recs: List[dict]) -> str:
+    """Why a headline cell's robustness verdict cannot be given ("" when it can)."""
+    if not recs:
+        return "no robustness alternatives with failure runs"
+    if base.c_A is None or base.c_F is None or not np.isfinite(base.regret.value):
+        return "baseline regret not estimable"
+    bad = [x["alternative"] for x in recs
+           if x["c_A"] is None or x["c_F"] is None or not np.isfinite(x["regret"])]
+    if bad:
+        return "regret not estimable for: " + ", ".join(map(str, bad))
+    return ""
+
+
 def robustness_table(df: pd.DataFrame, slo: str, q_min: float, *, failure_mode: str = "long_horizon",
                      resamples: int = 1000, seed: int = 0) -> pd.DataFrame:
     """For each headline cell (``meta_headline_cell``), compare the baseline cell with every
     alternative cell (``meta_robustness_alt`` ≠ ""). Robust iff, for every alternative,
-    whether c_A = c_F agrees with the baseline and the regret sign agrees. Alternatives have no
+    whether c_A = c_F agrees with the baseline and the regret sign agrees; ``robust`` is None and
+    ``status = "insufficient"`` (reason in ``note``) when there is no alternative or any regret
+    (baseline or alternative) is not estimable. Alternatives have no
     failure-free runs of their own: c_A is chosen on the baseline's failure-free cell (it is
     failure-agnostic, finding 4)."""
     if "meta_headline_cell" not in df.columns:
@@ -790,22 +810,32 @@ def robustness_table(df: pd.DataFrame, slo: str, q_min: float, *, failure_mode: 
         hrows = g[g["meta_cell"] == head]
         base_ff = list(hrows["meta_ff_cell"].dropna().unique()) if "meta_ff_cell" in hrows else []
         alts = sorted(c for c in g["meta_cell"].unique() if c != head)
+        base_ok = _estimable(base.c_A, base.c_F, base.regret.value)
         recs = []
         for c in alts:
             r = regret(df, c, slo, q_min, failure_mode=failure_mode, resamples=resamples, seed=seed,
                        ff_cells=base_ff)
             label = g.loc[g["meta_cell"] == c, "meta_robustness_alt"].iloc[0]
-            same_dec = (r.c_A == r.c_F) == (base.c_A == base.c_F)
-            same_sign = np.sign(r.regret.value) == np.sign(base.regret.value)
+            # Agreement is undefined (None) when either side is not estimable.
+            if base_ok and _estimable(r.c_A, r.c_F, r.regret.value):
+                same_dec = bool((r.c_A == r.c_F) == (base.c_A == base.c_F))
+                same_sign = bool(np.sign(r.regret.value) == np.sign(base.regret.value))
+            else:
+                same_dec = same_sign = None
             recs.append(dict(headline_cell=head, alternative=label, cell=c, c_A=r.c_A, c_F=r.c_F,
                              regret=r.regret.value, regret_lo=r.regret.lo, regret_hi=r.regret.hi,
-                             decision_agrees=bool(same_dec), sign_agrees=bool(same_sign)))
-        robust = all(x["decision_agrees"] and x["sign_agrees"] for x in recs)
+                             decision_agrees=same_dec, sign_agrees=same_sign))
+        # Insufficient (robust = None) without alternatives or when any regret is not estimable:
+        # "all agree" over an empty or undefined set is not evidence of robustness.
+        why = _robustness_insufficient(base, recs)
+        robust = None if why else all(x["decision_agrees"] and x["sign_agrees"] for x in recs)
+        status = "insufficient" if why else "ok"
         rows.append(dict(headline_cell=head, alternative="(baseline)", cell=head, c_A=base.c_A, c_F=base.c_F,
                          regret=base.regret.value, regret_lo=base.regret.lo, regret_hi=base.regret.hi,
-                         decision_agrees=True, sign_agrees=True, robust=robust))
+                         decision_agrees=True if base_ok else None, sign_agrees=True if base_ok else None,
+                         robust=robust, status=status, note=why))
         for x in recs:
-            x["robust"] = robust
+            x.update(robust=robust, status=status, note=why)
         rows.extend(recs)
     return pd.DataFrame(rows)
 

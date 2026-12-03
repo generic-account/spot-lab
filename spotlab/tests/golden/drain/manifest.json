@@ -82,9 +82,17 @@
       {
         "aggregate_bytes_per_s": null,
         "bytes": 16060000000,
+        "deser_bytes": 32120000000.0,
+        "deser_bytes_per_s": 4300000000.0,
+        "deser_gpus": 8,
+        "deser_host_cap_bytes_per_s": 4300000000.0,
+        "deser_per_gpu_bytes_per_s": 1100000000.0,
         "deser_s": 0.0,
-        "flow_cap_bytes_per_s": 3125000000.0,
-        "idle_load_s": 5.1392,
+        "deser_scope": "per_gpu",
+        "fetch_bytes": 32120000000.0,
+        "fetches": 2,
+        "flow_cap_bytes_per_s": 2150000000.0,
+        "idle_load_s": 7.469767441860465,
         "loader": "streaming",
         "nic_burst": null,
         "nic_bytes_per_s": 400000000000.0,
@@ -95,6 +103,7 @@
         "parallel_streams": 5,
         "per_client_bytes_per_s": 6000000000.0,
         "per_client_from": "catalog",
+        "replicas_per_instance": 2,
         "role": "aggregated"
       }
     ],

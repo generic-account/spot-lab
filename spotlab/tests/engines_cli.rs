@@ -304,10 +304,13 @@ process = { name = "scripted", events = [ { event_id = 5, t_s = 20.0, pool = "p5
     assert_eq!(wl["per_client_from"], "config");
     assert_eq!(wl["per_client_bytes_per_s"], 10e9);
     assert!(wl["aggregate_bytes_per_s"].is_null());
-    // Per-flow cap = min(10 GB/s per client, 5 Gbps x streams, 125 GB/s deser).
+    // Streaming, k = 2 TP4 replicas per p5: one fetch per replica, per-flow cap =
+    // min(10 GB/s per client / k, 5 Gbps x streams, 125 GB/s host-capped deser / k).
+    assert_eq!(wl["replicas_per_instance"], 2);
+    assert_eq!(wl["fetches"], 2);
     let streams = wl["parallel_streams"].as_f64().unwrap();
     let cap = wl["flow_cap_bytes_per_s"].as_f64().unwrap();
-    assert!((cap - (10e9f64).min(5e9 / 8.0 * streams)).abs() < 1.0, "{cap}");
+    assert!((cap - (10e9f64 / 2.0).min(5e9 / 8.0 * streams)).abs() < 1.0, "{cap}");
 
     let out = dir.join("agg");
     let net = "weight_source = { per_client_gbps = 400, aggregate_gbps = 8 }\ndeser_gbps = 1000";
@@ -316,12 +319,82 @@ process = { name = "scripted", events = [ { event_id = 5, t_s = 20.0, pool = "p5
     let wl = &m["components"]["weight_load"][0];
     assert_eq!(wl["aggregate_bytes_per_s"], 1e9);
     assert_eq!(wl["per_client_bytes_per_s"], 50e9);
-    // The shared 1 GB/s edge binds the replacement's load: idle load = bytes / 1 GB/s.
+    // The shared 1 GB/s edge binds the replacement's load: its 2 fetches each get half, so
+    // idle load = 2 x bytes / 1 GB/s.
     let bytes = wl["bytes"].as_f64().unwrap();
-    assert!((wl["idle_load_s"].as_f64().unwrap() - bytes / 1e9).abs() < 1e-6);
+    assert!((wl["idle_load_s"].as_f64().unwrap() - 2.0 * bytes / 1e9).abs() < 1e-6);
     assert!(m["warnings"].as_array().unwrap().is_empty());
     let alias = "weight_source_gbps = 80\ndeser_gbps = 1000";
     assert!(!try_run(&config(&dir, &engine, P5_AGG, alias, ev), &dir.join("bad")));
+    cleanup(&dir);
+}
+
+/// Deserialization is per GPU worker process, up to a host cap, and moves one full copy per
+/// replica; streaming fetches one copy per replica, download-then-deser one per instance.
+#[test]
+fn weight_load_deserializes_per_gpu_one_copy_per_replica() {
+    let dir = tmp("wl_rpi");
+    let engine = format!("hardware = \"h100\"\nkv_blocks = 4000\n{SCHED}");
+    let run_wl = |name: &str, tp: u32, rpi: u32, replicas: u32, net: &str| {
+        let cand = format!(
+            "[candidate.aggregated]\ninstance_type = \"p5.48xlarge\"\ntp = {tp}\nreplicas = {replicas}\n\
+             replicas_per_instance = {rpi}\nspot_fraction = 1.0"
+        );
+        let out = dir.join(name);
+        run(&config(&dir, &engine, &cand, net, NO_EVENTS), &out);
+        let m = json(&out.join("manifest.json"));
+        let wl = m["components"]["weight_load"][0].clone();
+        assert_eq!(wl["replicas_per_instance"], rpi, "{name}");
+        assert_eq!(wl["deser_gpus"], tp * rpi, "{name}");
+        let bytes = wl["bytes"].as_f64().unwrap();
+        assert!((wl["deser_bytes"].as_f64().unwrap() - f64::from(rpi) * bytes).abs() < 1.0);
+        wl
+    };
+    let f = |wl: &serde_json::Value, k: &str| wl[k].as_f64().unwrap();
+    // 64 streams x 5 Gbps and 400 Gbps per client: only deserialization binds.
+    let base = "weight_source = { per_client_gbps = 400 }\nparallel_streams = 64";
+
+    // 1. Default per-GPU rate (auto = host cap x 1.1/4.3): 8 GPUs loading are host-capped at
+    // 5 GB/s whether as one TP8 replica or 4 TP2 replicas; 4 copies take 4x as long, and
+    // streaming fetches one copy per replica (4 flows of the full bytes, each at D / 4).
+    let net = format!("{base}\ndeser_gbps = 40");
+    let tp8 = run_wl("tp8", 8, 1, 1, &net);
+    let tp2 = run_wl("tp2x4", 2, 4, 4, &net);
+    assert!((f(&tp8, "deser_per_gpu_bytes_per_s") - 5e9 * 1.1 / 4.3).abs() < 1.0);
+    for wl in [&tp8, &tp2] {
+        assert!((f(wl, "deser_bytes_per_s") - 5e9).abs() < 1.0);
+    }
+    assert_eq!(tp8["fetches"], 1);
+    assert_eq!(tp2["fetches"], 4);
+    assert!((f(&tp2, "fetch_bytes") - 4.0 * f(&tp2, "bytes")).abs() < 1.0);
+    assert!((f(&tp2, "flow_cap_bytes_per_s") - 5e9 / 4.0).abs() < 1.0);
+    assert!((f(&tp8, "bytes") - f(&tp2, "bytes")).abs() < 1.0);
+    let r = f(&tp2, "idle_load_s") / f(&tp8, "idle_load_s");
+    assert!((r - 4.0).abs() < 1e-9, "{r}");
+
+    // 2. Per-GPU rate below the cap (0.5 GB/s/GPU, cap 5 GB/s): one TP2 replica on 2 of the 8
+    // GPUs loads at 2 x 0.5 = 1 GB/s, not the whole node's rate, and as fast as each of 4 TP2
+    // replicas on all 8 GPUs (same shard per GPU).
+    let net = format!("{base}\ndeser_gbps = 40\ndeser_gbps_per_gpu = 4");
+    let one = run_wl("tp2x1", 2, 1, 1, &net);
+    let four = run_wl("tp2x4_pg", 2, 4, 4, &net);
+    assert!((f(&one, "deser_bytes_per_s") - 1e9).abs() < 1.0);
+    assert!((f(&four, "deser_bytes_per_s") - 4e9).abs() < 1.0);
+    let r = f(&four, "idle_load_s") / f(&one, "idle_load_s");
+    assert!((r - 1.0).abs() < 1e-9, "{r}");
+    // The pre-fix sensitivity: every instance deserializes at the host cap.
+    let net_pi = format!("{net}\ndeser_scope = \"per_instance\"");
+    let pi = run_wl("tp2x1_pi", 2, 1, 1, &net_pi);
+    assert!((f(&pi, "deser_bytes_per_s") - 5e9).abs() < 1.0);
+    assert!((f(&one, "idle_load_s") / f(&pi, "idle_load_s") - 5.0).abs() < 1e-9);
+
+    // 3. Download-then-deserialize (shared local cache): one fetch per instance, then the 4
+    // copies at D: deser_s = 4 x bytes / D.
+    let net_dd = format!("{net}\nloader = \"download_then_deser\"");
+    let dd = run_wl("tp2x4_dd", 2, 4, 4, &net_dd);
+    assert_eq!(dd["fetches"], 1);
+    assert!((f(&dd, "fetch_bytes") - f(&dd, "bytes")).abs() < 1.0);
+    assert!((f(&dd, "deser_s") - 4.0 * f(&dd, "bytes") / 4e9).abs() < 1e-6);
     cleanup(&dir);
 }
 

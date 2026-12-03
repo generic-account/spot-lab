@@ -454,9 +454,11 @@ standby_weights_resident = [true]
 [network]
 weight_source_per_client_gbps = ["catalog"]   # default; number | "catalog" | "per_instance"
 weight_source_aggregate_gbps = ["inf"]        # default; number | "inf"
-deser_gbps = [40]
+deser_gbps = [34.4]                  # host cap on an instance's deser rate (4.3 GB/s)
+deser_gbps_per_gpu = ["auto"]        # number | "auto" (= deser_gbps x 1.1/4.3); rate = min(cap, GPUs x this)
+deser_scope = ["per_gpu"]            # | "per_instance" (sensitivity: every instance at the cap)
 parallel_streams = [8]               # integer | "auto" (run.v2 default: ceil(model GB / 4))
-loader = ["streaming"]               # | "download_then_deser"
+loader = ["streaming"]               # k fetches per instance (one per replica) | "download_then_deser" (one fetch, shared cache)
 burst_s = ["catalog"]
 transport_efficiency = [1.0]
 handoff_protocol = ["auto"]          # P/D hand-offs over the NICs: "auto" | "ip" | "rdma" | "off"

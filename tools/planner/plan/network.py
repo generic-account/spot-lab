@@ -16,6 +16,10 @@ PER_CLIENT_WORDS = ("catalog", "per_instance")  # "per_instance" is resolved per
 AGGREGATE_WORDS = ("inf",)
 
 
+# run.v2 [network].deser_scope: "per_gpu" (default) | "per_instance" (sensitivity, the pre-fix model).
+DESER_SCOPES = ("per_gpu", "per_instance")
+
+
 # P/D KV hand-off route (run.v2 [network].handoff_protocol); an axis like any other [network] key.
 HANDOFF_PROTOCOLS = ("auto", "ip", "rdma", "off")
 
@@ -50,6 +54,11 @@ def network_section(n: dict) -> dict:
                           "aggregate_gbps": _rate("inf" if ag is None else ag, AGGREGATE_WORDS, "weight_source_aggregate_gbps")}
     for k in NETWORK_FLOATS & set(n):
         n[k] = float(n[k])
+    # Deserialization: per-GPU rate (number | "auto" = deser_gbps x 1.1/4.3) and its scope.
+    if "deser_gbps_per_gpu" in n and n["deser_gbps_per_gpu"] != "auto":
+        n["deser_gbps_per_gpu"] = _rate(n["deser_gbps_per_gpu"], ("auto",), "deser_gbps_per_gpu")
+    if n.get("deser_scope", "per_gpu") not in DESER_SCOPES:
+        raise PlanError(f"[network].deser_scope = {n['deser_scope']!r}: one of {list(DESER_SCOPES)}")
     _flow_sharing(n)
     hp = n.setdefault("handoff_protocol", "auto")
     if hp not in HANDOFF_PROTOCOLS:

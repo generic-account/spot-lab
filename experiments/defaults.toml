@@ -77,7 +77,7 @@ low = 0.5
 high = 45.0
 
 [network.deser_gbps]
-default = 40.0
+default = 34.4
 low = 8.0
 high = 200.0
 
