@@ -29,6 +29,43 @@ fn env_of(cfg: &RunConfig) -> Result<EnvParts, String> {
     build_environment(cfg, &repo(), rep_seed(cfg.seed_base, cfg.rep), 120.0, &universe(cfg), &BTreeMap::new())
 }
 
+/// R2 review major 1: a scripted `cap_to` event in a pool without a set (a universe on-demand
+/// pool) is accepted, since `cap_to` never triggers; a sampled-duration event there is refused.
+#[test]
+fn scripted_cap_to_in_unmapped_pool_is_accepted() {
+    use spotlab_core::{EventId, PoolEvent, Severity};
+    let cfg = fixture();
+    let u = cfg.environment.unavailable.as_ref().unwrap();
+    let od: PoolKey = "p5.48xlarge|us-east-1a|on_demand".parse().unwrap();
+    let ev = |severity| PoolEvent {
+        id: EventId(9),
+        t: 10.0,
+        pool: od.clone(),
+        severity,
+        unavailable_s: None,
+        shock_id: None,
+    };
+    let go = |e: PoolEvent| episode_params(u, &repo(), &universe(&cfg), false, None, &[e]);
+    assert!(go(ev(Severity::CapTo(2))).is_ok());
+    let err = go(ev(Severity::Fraction(0.5))).err().unwrap();
+    assert!(err.contains("no availability parameter set"), "{err}");
+    // An explicit duration needs no set either.
+    assert!(go(PoolEvent { unavailable_s: Some(60.0), ..ev(Severity::Count(1)) }).is_ok());
+}
+
+/// R2 review minor 2: closed-enum overrides are parse errors on their own.
+#[test]
+fn closed_enum_overrides_fail_at_parse() {
+    let t = fixture_text();
+    let with = |extra: &str| RunConfig::from_toml_str(&t.replace("scale = 1.0\n", &format!("scale = 1.0\n{extra}\n")));
+    for ok in ["trigger = \"auto\"", "trigger = \"every_event\"", "overlap = \"no_extend\"", "duration = \"lognormal\""] {
+        assert!(with(ok).is_ok(), "{ok}");
+    }
+    for bad in ["trigger = \"sometimes\"", "overlap = \"extend\"", "duration = \"weibull\""] {
+        assert!(with(bad).is_err(), "{bad}");
+    }
+}
+
 #[test]
 fn run_config_fixture_parses() {
     let cfg = fixture();
@@ -123,7 +160,7 @@ fn overrides_and_auto_resolve() {
     let r = &ep["trigger_rate"]["per_pool"]["p5.48xlarge|us-east-1a|spot"];
     assert_eq!(r["p_trig_mean"], 1.0);
     // Resolution errors surface at build.
-    for bad in ["parameter_set = \"nope\"", "trigger = \"sometimes\"", "overlap = \"extend\""] {
+    for bad in ["parameter_set = \"nope\""] {
         assert!(env_of(&with(bad).unwrap()).is_err(), "{bad}");
     }
     // A second universe spot pool is mapped by the file's wildcard rule "*|*|spot" (an

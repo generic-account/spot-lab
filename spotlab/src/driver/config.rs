@@ -49,7 +49,7 @@
 //!
 //! [candidate]
 //! policy = "drain"                 # or give [policy] name (below); both must agree
-//! replace_at = "kill"              # drain / replay / migration policies: "kill" (default) | "notice"
+//! replace_at = "kill"              # drain / replay / migration / overprovision_fallback: "kill" (default) | "notice"
 //! variant = "fp8dyn"               # optional: planner registry engine variant (omitted = default)
 //! scheduler_profile = "kv_derived"  # optional: omitted = vllm_default
 //!
@@ -759,7 +759,8 @@ pub struct CandidateConfig {
     pub pd_ratio: Option<String>,
     #[serde(default)]
     pub multi_instance: Option<String>,
-    /// `drain` / `replay`: launch the replacement at the `"kill"` (default) or the `"notice"`.
+    /// `drain` / `replay` / migration policies / `overprovision_fallback`: launch the
+    /// replacement at the `"kill"` (default) or the `"notice"` (OPF `notice`: WP R4).
     #[serde(default)]
     pub replace_at: Option<String>,
     /// Engine variant (planner registry `[models.<id>.variants.<name>]`, e.g. `"fp8dyn"`);
@@ -1260,7 +1261,8 @@ pub struct UnavailableConfig {
     #[serde(default)]
     pub samples_s: Option<Vec<f64>>,
     // ---- episode windows (availability.md §4.1); every key below needs `params`
-    /// Path of the `env.availability.v3` file (relative paths resolve against the config).
+    /// Path of the `env.availability.v3` file (relative paths resolve against spotlab-run's
+    /// working directory, like every other run.v2 path; the planner writes absolute paths).
     #[serde(default)]
     pub params: Option<PathBuf>,
     /// Required with `params`: lowercase hex SHA-256 of the file's bytes.
@@ -1367,6 +1369,18 @@ impl UnavailableConfig {
         }
         if self.n_ref == Some(0) {
             return Err("unavailable.n_ref must be >= 1".into());
+        }
+        // Closed enums (the file's own defaults are checked when the file is parsed).
+        if let Some(t) = &self.trigger {
+            t.parse::<spotlab_core::env::TriggerChoice>().map_err(|e| e.to_string())?;
+        }
+        if let Some(o) = &self.overlap {
+            if o != "no_extend" {
+                return Err(format!("unavailable.overlap {o:?}: only \"no_extend\" is specified"));
+            }
+        }
+        if let Some(d) = &self.duration {
+            d.parse::<spotlab_core::env::DurationChoice>().map_err(|e| e.to_string())?;
         }
         if let Some(x) = self.probe_s.and_then(ProbeS::seconds) {
             if !(x.is_finite() && x >= 1.0) {

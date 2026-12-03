@@ -186,9 +186,13 @@ pub(super) fn episode_params(
     let (params, choices) = file
         .resolve(&ov, scale, universe, trace_replay)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    // Scripted (test-only) events may name pools outside the universe: each must have a set.
+    // Scripted (test-only) events may name pools outside the universe: each that could sample
+    // a duration must have a set. `cap_to` events never trigger (§3.1) and need none.
     for ev in scripted {
-        if ev.unavailable_s.is_none() && params.set_for(&ev.pool).is_none() {
+        if ev.unavailable_s.is_none()
+            && !matches!(ev.severity, spotlab_core::Severity::CapTo(_))
+            && params.set_for(&ev.pool).is_none()
+        {
             return Err(format!(
                 "scripted event {} in pool {}: no availability parameter set (pool_map)",
                 ev.id.0, ev.pool

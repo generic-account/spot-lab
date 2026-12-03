@@ -278,7 +278,8 @@ pub struct WindowParams {
 }
 
 impl WindowParams {
-    fn validate(&mut self) -> Result<(), CoreError> {
+    /// Checks scale, `n_ref`, set references and set contents (sorts empirical samples).
+    pub(crate) fn validate(&mut self) -> Result<(), CoreError> {
         if !(self.scale > 0.0 && self.scale.is_finite()) {
             return Err(CoreError::invalid(
                 "unavailable.scale",
@@ -1118,6 +1119,31 @@ mod tests {
             pool_map: BTreeMap::new(),
             shock_coupled: false,
         }
+    }
+
+    /// R2 review minor 5: with `default_set = None`, an event in a pool absent from `pool_map`
+    /// whose duration would be sampled opens nothing (`NotApplicable`); an explicit duration
+    /// still opens; a mapped pool opens as usual.
+    #[test]
+    fn unmapped_pool_without_default_set_is_not_applicable() {
+        let mapped: PoolKey = "a|z|spot".parse().unwrap();
+        let unmapped: PoolKey = "b|z|spot".parse().unwrap();
+        let mut params = ep_params(1.0, Trigger::EveryEvent);
+        params.default_set = None;
+        params.pool_map.insert(mapped.clone(), "pooled".into());
+        let mut w = Windowed::new(ep_spec(params, WindowStart::Event, 0.0), 3, ALL).unwrap();
+        assert_eq!(
+            w.on_event(&ev(&unmapped, 1, 0.0, None, Severity::Count(1))),
+            WindowOutcome::NotApplicable
+        );
+        assert!(matches!(
+            w.on_event(&ev(&unmapped, 2, 1.0, Some(10.0), Severity::Count(1))),
+            WindowOutcome::Opened { u: None, set: None, .. }
+        ));
+        assert!(matches!(
+            w.on_event(&ev(&mapped, 3, 0.0, None, Severity::Count(1))),
+            WindowOutcome::Opened { .. }
+        ));
     }
 
     fn ep_spec(params: WindowParams, ws: WindowStart, lead: f64) -> WindowedSpec {

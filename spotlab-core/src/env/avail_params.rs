@@ -171,6 +171,13 @@ impl ParamsFileV3 {
                 format!("{:?}: expected {AVAILABILITY_PARAMS_SCHEMA:?}", self.schema),
             ));
         }
+        // defaults: closed enums and n_ref >= 1 (R2 review major 2).
+        self.defaults.trigger.parse::<TriggerChoice>()?;
+        parse_overlap(&self.defaults.overlap)?;
+        self.defaults.duration.parse::<DurationChoice>()?;
+        if self.defaults.n_ref == 0 {
+            return Err(CoreError::invalid("defaults.n_ref", "must be >= 1"));
+        }
         if self.sets.is_empty() {
             return Err(CoreError::invalid("availability params sets", "empty"));
         }
@@ -246,6 +253,9 @@ impl ParamsFileV3 {
         };
         let trigger_configured: TriggerChoice = trig_s.parse()?;
         let n_ref = ov.n_ref.unwrap_or(self.defaults.n_ref);
+        if n_ref == 0 {
+            return Err(CoreError::invalid("unavailable.n_ref", "must be >= 1"));
+        }
         let trigger = match trigger_configured {
             TriggerChoice::ReferenceLoss => Trigger::ReferenceLoss { n_ref },
             TriggerChoice::EveryEvent => Trigger::EveryEvent,
@@ -308,7 +318,7 @@ impl ParamsFileV3 {
             };
             sets.insert(id.clone(), d);
         }
-        let params = WindowParams {
+        let mut params = WindowParams {
             trigger,
             overlap,
             scale,
@@ -317,6 +327,9 @@ impl ParamsFileV3 {
             pool_map,
             shock_coupled: ov.shock_coupled.unwrap_or(false),
         };
+        // Scale, set contents (e.g. a non-finite lognormal) and references: the same checks
+        // `Windowed::new` applies, so a resolved value is always a valid one.
+        params.validate()?;
         Ok((
             params,
             ResolvedChoices {
@@ -355,10 +368,14 @@ fn parse_pattern(s: &str) -> Result<[Option<String>; 3], String> {
     let [ty, zone, market] = parts.as_slice() else {
         return Err(format!("{s:?}: expected type|zone|market (with * wildcards)"));
     };
+    // A field is `*` (any) or a literal; partial wildcards such as `p5.*` are refused.
     let f = |x: &str| -> Result<Option<String>, String> {
         match x {
             "*" => Ok(None),
             "" => Err(format!("{s:?}: empty field")),
+            x if x.contains('*') => {
+                Err(format!("{s:?}: field {x:?}: only a whole-field \"*\" wildcard is allowed"))
+            }
             x => Ok(Some(x.to_string())),
         }
     };
@@ -544,5 +561,39 @@ mod tests {
         assert!(bad(&|v| v["pool_map"][0]["match"] = "*|spot".into()));
         assert!(bad(&|v| v["pool_map"][0]["match"] = "*|*|preemptible".into()));
         assert!(bad(&|v| v["sets"] = serde_json::json!({})));
+        // R2 review major 2: defaults are validated.
+        assert!(bad(&|v| v["defaults"]["trigger"] = "sometimes".into()));
+        assert!(bad(&|v| v["defaults"]["n_ref"] = 0.into()));
+        assert!(bad(&|v| v["defaults"]["overlap"] = "extend".into()));
+        assert!(bad(&|v| v["defaults"]["duration"] = "weibull".into()));
+        assert!(!bad(&|v| v["defaults"]["trigger"] = "auto".into()));
+        // R2 review minor 1: partial wildcards.
+        assert!(bad(&|v| v["pool_map"][0]["match"] = "p5.*|*|spot".into()));
+        assert!(bad(&|v| v["pool_map"][0]["match"] = "*|us-*|spot".into()));
+        assert!(bad(&|v| v["pool_map"][0]["match"] = "*|*|*spot".into()));
+    }
+
+    /// R2 review major 2: `resolve` checks an `n_ref` override and validates what it returns.
+    #[test]
+    fn resolve_validates_n_ref_and_params() {
+        let f = ParamsFileV3::from_slice(FIXTURE).unwrap();
+        let u = [pool("p5.48xlarge|us-east-1a|spot")];
+        let n0 = ParamsOverrides { n_ref: Some(0), ..Default::default() };
+        assert!(f.resolve(&n0, 1.0, &u, false).is_err());
+        // Even with every_event (n_ref unused), a zero n_ref is refused.
+        let n0e = ParamsOverrides { trigger: Some("every_event".into()), ..n0 };
+        assert!(f.resolve(&n0e, 1.0, &u, false).is_err());
+        // WindowParams::validate runs: bad scale, non-finite lognormal.
+        for s in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+            assert!(f.resolve(&ParamsOverrides::default(), s, &u, false).is_err(), "{s}");
+        }
+        let mut g = f.clone();
+        g.sets.get_mut("pooled").unwrap().lognormal = Some(LognormalV3 { mu: f64::NAN, sigma: 1.0 });
+        let ln = ParamsOverrides { duration: Some("lognormal".into()), ..Default::default() };
+        assert!(g.resolve(&ln, 1.0, &u, false).is_err());
+        let mut g = f.clone();
+        g.sets.get_mut("pooled").unwrap().lognormal = Some(LognormalV3 { mu: 7.0, sigma: -1.0 });
+        assert!(g.resolve(&ln, 1.0, &u, false).is_err());
+        assert!(f.resolve(&ln, 1.0, &u, false).is_ok());
     }
 }
