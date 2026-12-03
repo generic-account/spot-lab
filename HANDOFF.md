@@ -26,13 +26,14 @@ SpotLab is a CPU-only, trace-driven simulator. It answers: *what does it really 
 
 | Layer | State |
 |---|---|
-| **Engine** (`src/`, IL fork) | Patches 1–8, 10–16 and 2b; table in arch.md §11.2. P/D first-token-with-KV; StepPricer; driver-owned flows over node NICs; class-aware network sharing (`max_min` default, `weighted`, `strict_priority`, `edf_within_class`); cancel; committed tokens; vLLM preemption/resume; DeepSeek-V4 boundary state; per-pool P/D schedulers; NIC hand-off records and caps; **decode KV migration**; **speculative decoding / MTP / EAGLE-3 / n-gram**; per-rank DP-attention pricing. |
+| **Engine** (`src/`, IL fork) | Patches 1–8, 10–17 and 2b; table in arch.md §11.2. P/D first-token-with-KV; StepPricer; driver-owned flows over node NICs; class-aware network sharing (`max_min` default, `weighted`, `strict_priority`, `edf_within_class`); cancel; committed tokens; vLLM preemption/resume; DeepSeek-V4 boundary state; per-pool P/D schedulers; NIC hand-off records and caps; **decode KV migration**; **speculative decoding / MTP / EAGLE-3 / n-gram**; per-rank DP-attention pricing. |
 | **Timing** (`spotlab/src/pricer.rs`) | AISim predictor, pinned 8d4c500a + patch A1, data `aisim-data@c231f32b`, vLLM 0.32.0. Bit-exact against AISim's own predictor. |
 | **Workloads** (`spotlab-core`, `tools/adapters`) | Mooncake open loop (splice); AgentX closed-loop sessions at 128k / 262k / 1M. |
 | **Environment** (`spotlab-core/src/env`, `tools/env`) | Trace replay (SkyPilot/SpotServe), fitted regime-switching model with common shocks, pluggable victim/availability/notice models, reference statistics (`spotlab-refstats`). |
 | **Provider** (`spotlab-core/src/provider`, `providers/aws.toml`) | AWS: per-second billing, 60 s minimum, first-hour refund, constant spot discount, transfer pricing, evidence-based lifecycle constants. |
 | **Driver and policies** (`spotlab/src/driver`, `spotlab/src/policy`) | Drain, Replay, OverprovisionFallback × `replace_at` (kill or notice); `migrate_all`, `jit_hybrid`, `admission_hybrid`, `oracle_admission`. Per-role engines; hardware derived from the catalog. |
 | **Planner** (`tools/planner`) | Search v3: shapes → sizing → main. vLLM batch tiers; precision variants; per-type TP; headroom fleets; `ff_rebill`; static reduction rules; speculation and migration axes. |
+| **Run outputs v1** (`spotlab/src/driver/{observe,outputs}.rs`, `tools/planner/outputs.py`, `analysis/outputs.py`) | Parquet per-request / time-series / actions tables + `outputs.json` at `spotlab-run --outputs minimal\|standard\|full` (default `standard`; not in any id). Contract: `docs/schemas.md` §6.7, `tools/common/outputs_schema.py`. Goldens (`spotlab/tests/golden/`) guard bit-identical simulation. Planner `--outputs`, `merge-runs` level upgrade, `backfill-outputs`; overhead bench `tools/bench/outputs_overhead.py` (`docs/burst.md` §4a). |
 | **Analysis** (`analysis/`) | Long-horizon and first-order estimators, regret, CVaR, Pareto, recovery time, F1–F7 figures, Markdown report, TTFT-overhead sensitivity. |
 
 **Latest work merged:**
@@ -56,7 +57,7 @@ SpotLab is a CPU-only, trace-driven simulator. It answers: *what does it really 
 
 ## 3. Next steps, in priority order
 
-1. **Run the F1/F2 v3 sweep on the server** (§6). It is the first real result. Spec: `experiments/f1f2_v3_llama70b_bf16.toml`.
+1. **Run the F1/F2 v3 sweep on the server** (§6). It is the first real result. Spec: `experiments/f1f2_v3_llama70b_bf16.toml`. Pick the output level (`task.sh run ... --outputs L`, `docs/burst.md` §4a); the default `standard` keeps per-request and 10 s series data for later analyses.
 2. **Low-hazard / event-conditioned follow-up sweep:** cheap, and its estimator bugs are fixed.
 3. **Smarter migration policies** `jit_hybrid`, `admission_hybrid`, `oracle_admission` are implemented (`docs/design/migration.md` §4; readings in `spotlab/src/policy/hybrid.rs`). Next, the **F3/F4 migration and network sweep:** migrate vs recompute vs drain across hazard, NIC tier, sharing mode, notice length; Mooncake and AgentX/DeepSeek-V4.
 4. **DeepSeek-V4 aggregated sweep** (~171 CPU-h, recommended next compute). FP8-dynamic Llama as a separate later experiment.

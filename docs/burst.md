@@ -191,6 +191,37 @@ T="--timing-dir data/timing/specs --systems data/vendor/aisim_data_cache/systems
 
 Keep `burst_plans/f1f2-v3/` (`sizing.json` and `plan/`) with the results; for example, copy it to `data/runs/f1f2-v3/`.
 
+## 4a. Run output levels (`--outputs`) and backfill
+
+Run outputs v1 (`docs/schemas.md` §6.7, `docs/design/outputs.md`) adds Parquet tables and `outputs.json` to every run dir. The level is a `spotlab-run` flag, never a `run.toml` key, so it changes no id, planner key, `spec_hash` or `sizing.json` pin:
+
+| Level | Adds (besides the always-written core files) | Intervals fleet / role / replica |
+|---|---|---|
+| `minimal` | `actions`, `ts_fleet`, `ts_role` | 60 / 60 / – s |
+| `standard` (binary default) | + `ts_replica`, `requests`, `sessions` (closed loop) | 10 / 10 / 10 s |
+| `full` | + `flows` | 1 / 1 / 10 s |
+
+**Choosing the level for a sweep:** append `--outputs L` to `task.sh run` / `task.sh size` (passed to `python -m tools.planner run|size`). Without it the runner passes no flag, and a new binary writes `standard`. Pinned old binaries keep working. Collect with `burst collect RUN_ID --outputs` as usual. A preempted-and-rerun duplicate at a higher level supersedes the lower one when the core files agree (`tools/planner/outputs.py`).
+
+**Backfill:** re-run finished runs at a higher level with a newer binary. The new files are installed only if the core set (summary minus the v1 keys, `instances.jsonl`, filtered `instance_events.jsonl`) reproduces:
+
+```bash
+python -m tools.planner backfill-outputs data/runs/f1f2-v3/runs --plan burst_plans/f1f2-v3/plan \
+    --bin bin/spotlab-run --outputs standard --select headline      # or --keys @FILE, --dry-run
+```
+
+On burst, run it in a task with the runs dir shipped in or collected, like `merge` (`task.sh` exposes no `backfill` subcommand). `outputs.json.backfilled_from` records both binaries.
+
+**Overhead benchmark:** `tools/bench/outputs_overhead.py` (`task.sh bench`). It runs one config with the pre-change binary (`legacy`, no flag) and with the new binary at each level, alternating, on an otherwise idle worker. The acceptance is: at `standard`, median wall ratio ≤ 1.05 and peak RSS ≤ +50 MB versus legacy, and identical simulation results. Both binaries are built locally with `tools/cargo_shared.sh` and shipped untracked in `bench-bin/` (the stamp becomes `-dirty`):
+
+```bash
+tools/burst/stamp.sh --allow-dirty
+burst run --wait --max-hours 2 -- bash tools/burst/task.sh bench --config tools/bench/f1f2_v3_p5_tp4x6_h30.toml \
+    --bin-legacy bench-bin/spotlab-run-legacy --bin-new bench-bin/spotlab-run --reps 5
+```
+
+The table is in the task log and in `$BURST_OUT/bench/{table.md,results.json}`.
+
 ## 5. Relocatable plans and stable run ids
 
 **How a plan moves between hosts:**
