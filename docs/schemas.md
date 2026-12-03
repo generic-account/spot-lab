@@ -55,7 +55,7 @@ Ordering of times uses `f64::total_cmp`.
 
 - 0 under Replay;
 - the copy index under Splice;
-- the draw index under session composition.
+- the draw index under session composition (under `fixed_concurrency`, draws are numbered in activation order, §5).
 
 **Ties** at equal time are broken by (copy/draw index, file line order), never by string comparison of ids.
 
@@ -104,6 +104,7 @@ Test vectors (`U(n)` integer, `"s"` string):
 | Splice offset | `keyed_uniform(rep_seed, ["splice", U(copy)])` |
 | Session choice | `key_hash(rep_seed, ["session_pick", U(draw)])` |
 | Session inter-start gap | `keyed_uniform(rep_seed, ["session_gap", U(draw)])` |
+| Session choice, `fixed_concurrency` | `key_hash(rep_seed, ["fc_session_pick", U(slot k), U(i)])`: client slot k's i-th session (§5) |
 | Notice zero-lead draw | `keyed_uniform(rep_seed, ["notice_zero", pool, key_ns, U(slot), U(event_id)])` |
 | Event-conditioned t₀ | `keyed_uniform(rep_seed, ["t0", U(k), U(j)])` |
 | Event-conditioned victims | `keyed_uniform(rep_seed, ["ec_victims", U(k), U(j)])` |
@@ -398,6 +399,8 @@ form = "request"                     # "request" | "session"
 composition = { op = "splice", copies = "auto", random_offset = true, ns_mode = "per_copy" }   # copies: integer | "auto"
 # replay: composition = { op = "replay" }
 # session: composition = { op = "sessions", rate = "calibrate", reference_candidate = "<id>", utilization = 0.7 }
+# session, fixed client count (frontier mode): composition = { op = "sessions" }   # no rate; optional horizon_s
+#                                              fixed_concurrency = 16
 
 [windows]
 t_warm_s = 7200
@@ -512,6 +515,16 @@ alternatives = { victim = ["count"], refund = ["none"], notice_lead_s = [30, 0],
 - **`rate = "calibrate"`.**
   - λ_s = u · X_ref / E[offered tokens per session], where X_ref is the completed-token throughput of `reference_candidate` in a failure-free open-loop saturation run (arrivals = 2× capacity) on rep 0.
   - λ_s is recorded in the manifest.
+- **`fixed_concurrency = N`** (`[workload]`, run.v2 and experiment specs; session form only). A closed-loop client population, as used by fixed-concurrency latency-vs-throughput frontiers.
+  - Requires `form = "session"` and `composition.op = "sessions"` **without** `rate`; it is an error together with `rate` or with `op = "replay"` (the two start processes are mutually exclusive). N ≥ 1.
+  - N client slots k = 0..N−1 each start a session at t = 0. When slot k's session ends, slot k starts its next session at that same time. A session ends at its last turn's completion, or at its first abandoning outcome (`TimedOut`, or `Failed`: dropped, rejected, session deadline). Turns of an abandoned session still in flight drain as before, but they no longer hold the slot. There is no think time: the session form has no session-level gap (within a session, per-pred `gap_s` and anchors apply as usual).
+  - Kills do not end a session: killed turns follow the normal resubmit path (§7 `FailKind`), and the slot refills only when the session ends.
+  - Slot k's i-th session plays file session `key_hash(rep_seed, ["fc_session_pick", U(k), U(i)]) mod n_sessions` (with replacement). Slot k's sequence of picks is therefore identical for every N and every timing, so runs at different N are paired.
+  - Draw indices (ids, units, namespaces, tie order) are assigned in activation order: slots 0..N−1 take draws 0..N−1 at t = 0; each refill takes the next draw. `counted` = start ∈ [t_warm, t_end), as for `sessions`.
+  - `composition.horizon_s` is the admission horizon: no session starts at or after it, and a slot whose session ends after the horizon stays empty. Absent means unbounded: sessions keep restarting until the run stops (t_end + T_sess_max, §6.2).
+  - Before the horizon, exactly N sessions are live (started, neither finished nor abandoned) at all times.
+  - The key enters `run.toml` and so the `run_id` (one run per N). It is not part of `candidate_id` or `env_id`. When the key is absent, runs, ids and outputs are unchanged. The manifest's `components.workload` gains `fixed_concurrency` only when the key is set.
+  - The planner's `rate = "calibrate"` does not apply; a fixed-concurrency spec carries no `rate`.
 - **`headline_cells`.** The planner refuses robustness runs unless the spec hash recorded when the first failure run was planned has a non-empty `headline_cells`.
 - **Notice override.** Experiment `[environment].notice` overrides the provider `[notice]`.
 - **Lifecycle defaults.** A top-level `defaults = "experiments/defaults.toml"` (generated from `data/lifecycle/lifecycle_constants.json` by `python -m tools.planner.defaults`) fills omitted `[lifecycle]` / `[network]` axes and resolves the tokens `"default"`, `"low"`, `"high"`, `"warm"`, `"cold"`, `"untuned"` and `"sweep"` (= low, default, high); `init_s` resolves by model id, `boot_s` by `[timing].backend`, `"per_instance"` per candidate instance type.
@@ -845,6 +858,8 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `slo_fail_{L}` | u8 | no | bitmask | 1 TTFT / 2 TPOT / 4 max gap / 8 not completed (alone); 0 = met |
 
 **`sessions.parquet` (`sessions.v2`): one row per started session (closed loop).** Row order: (copy, unit) ascending; unit compared as UTF-8 bytes.
+
+The `fixed_concurrency` client slot (§5) is not a `sessions.v2` column. The simulator keeps it in memory as `SessionRecord.slot`. Proposed `sessions.v3`: a nullable u32 `slot` column, null outside `fixed_concurrency`. Not implemented: it would change the outputs v1 contract.
 
 | Column | Type | Null | Unit | Meaning |
 |---|---|---|---|---|
