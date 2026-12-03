@@ -1,0 +1,19 @@
+{
+  "candidate_id": "candA",
+  "commits": {
+    "spotlab": "fixture-legacy"
+  },
+  "env_id": "env0",
+  "experiment": "outputs-v1-fixture",
+  "il_patches": [
+    "1",
+    "2"
+  ],
+  "mode": "long_horizon",
+  "rep": 0,
+  "run_id": "c0000000000000c3",
+  "schema": "run.v2",
+  "split": "selection",
+  "status": "ok",
+  "warnings": []
+}

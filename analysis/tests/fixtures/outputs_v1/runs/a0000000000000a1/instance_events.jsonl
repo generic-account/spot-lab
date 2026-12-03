@@ -1,0 +1,10 @@
+{"details": {}, "event_id": null, "instance": 0, "kind": "launch", "t_s": 0.0}
+{"details": {}, "event_id": null, "instance": 1, "kind": "launch", "t_s": 0.0}
+{"details": {}, "event_id": null, "instance": 0, "kind": "ready_join", "t_s": 10.0}
+{"details": {}, "event_id": null, "instance": 1, "kind": "ready_join", "t_s": 10.0}
+{"details": {"pool": "p5.48xlarge|us-east-1a|spot", "severity": 0.5, "unavailable_s": 0.0}, "event_id": 7, "instance": null, "kind": "pool_event", "t_s": 50.0}
+{"details": {"deadline_s": 60.0}, "event_id": 7, "instance": 0, "kind": "notice", "t_s": 50.0}
+{"details": {}, "event_id": 7, "instance": 0, "kind": "drain", "t_s": 50.0}
+{"details": {}, "event_id": 7, "instance": 0, "kind": "kill", "t_s": 60.0}
+{"details": {}, "event_id": 7, "instance": 2, "kind": "launch", "t_s": 60.0}
+{"details": {}, "event_id": null, "instance": 2, "kind": "ready_join", "t_s": 80.0}

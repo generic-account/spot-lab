@@ -1,0 +1,54 @@
+{
+  "backfilled_from": null,
+  "dt_s": {
+    "fleet": 1.0,
+    "replica": 10.0,
+    "role": 1.0
+  },
+  "files": {
+    "actions.parquet": {
+      "bytes": 2355,
+      "rows": 0,
+      "schema": "actions.v1"
+    },
+    "flows.parquet": {
+      "bytes": 5685,
+      "rows": 7,
+      "schema": "flows.v2"
+    },
+    "requests.parquet": {
+      "bytes": 11631,
+      "rows": 5,
+      "schema": "requests.v3"
+    },
+    "sessions.parquet": {
+      "bytes": 3360,
+      "rows": 2,
+      "schema": "sessions.v2"
+    },
+    "ts_fleet.parquet": {
+      "bytes": 8023,
+      "rows": 31,
+      "schema": "ts_fleet.v1"
+    },
+    "ts_replica.parquet": {
+      "bytes": 5246,
+      "rows": 8,
+      "schema": "ts_replica.v1"
+    },
+    "ts_role.parquet": {
+      "bytes": 8248,
+      "rows": 62,
+      "schema": "ts_role.v1"
+    }
+  },
+  "instance_events_filter": "used_pools.v1",
+  "level": "full",
+  "schema": "outputs.v1",
+  "slo_names": [
+    "interactive",
+    "relaxed"
+  ],
+  "spotlab": "fixture",
+  "workload_form": "session"
+}

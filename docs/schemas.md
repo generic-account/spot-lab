@@ -8,6 +8,7 @@ Status: **v3, revised after adversarial review rounds 1 and 2.**
 |---|---|
 | §0, §1.1, §1.2, §1.4 (request form), §4, §6.6 (validation), `StepPricer` / `RankBatch` | **FROZEN** |
 | §1.3 (session form), §2 (environment), §3 (provider), §5, §6, §7 | **FROZEN** at build step 2 (2026-12-01), after two review rounds and implementation in `spotlab-core` |
+| §6.7 (run outputs v1) | Draft for G0 review (2026-12-03); source of truth `tools/common/outputs_schema.py` |
 
 Changes to any part go through coordinator review. Implementation-driven clarifications are recorded in §9. Round-2 fixes are already applied. This document makes `arch.md` §5 and §8.1 concrete enough for parallel implementation:
 
@@ -35,7 +36,7 @@ Ordering of times uses `f64::total_cmp`.
 
 - **Data files:** JSON Lines, `.jsonl` or `.jsonl.zst`, each with a `<name>.meta.json` sidecar.
 - **Configs:** TOML.
-- **Run artifacts:** written by Rust as streaming `.jsonl.zst`; `analysis/` converts to Parquet. The JSONL files are the source of truth.
+- **Run artifacts:** the legacy optional artifacts (§6.4) are `.jsonl.zst`. Outputs v1 (§6.7) tables are Parquet written by Rust and are the source of truth for their contents.
 
 ### 0.3 Versioning
 
@@ -642,7 +643,7 @@ Written as `.jsonl.zst`; controlled by `[runs].artifacts` and always on for vali
 ### 6.5 Always-written JSONL artifacts
 
 - **`instances.jsonl`:** id, pool, zone, role, key_ns, slot, market, standby, weights_resident, launched_s, running_s, ready_s, promoted_s, noticed_s, deadline_s, ended_s, end_kind (`provider_kill`/`user_terminate`/`censored`), initiator, age_at_kill_s, cause_event_id, cause_instance, bill (costed window), il_workers [ ].
-- **`instance_events.jsonl`:** t_s, kind, instance, event_id, details. `kind` is one of: `pool_event`, `notice`, `kill`, `drain`, `kill_workers`, `launch`, `launch_scheduled`, `launch_unavailable`, `ready_join`, `promote`, `terminate`.
+- **`instance_events.jsonl`:** t_s, kind, instance, event_id, details. Outputs-v1 binaries drop `pool_event` rows of pools the run never used (§6.7.5). `kind` is one of: `pool_event`, `notice`, `kill`, `drain`, `kill_workers`, `launch`, `launch_scheduled`, `launch_unavailable`, `ready_join`, `promote`, `terminate`.
 
 ### 6.6 Validation `validation.v1` (FROZEN)
 
@@ -658,6 +659,447 @@ Written as `.jsonl.zst`; controlled by `[runs].artifacts` and always on for vali
 
 - `validation.jsonl` joins both sides on file line index. Per side: `ttft_s`, `e2e_s`, `mean_tpot_s`, `cached_tokens`, and status.
 - `validation_summary.json` reports relative errors (mean, p50, p90, p99) for TTFT, TPOT and E2E, plus throughput, prefix hit rate and the count of unmatched requests.
+
+### 6.7 Run outputs `outputs.v1` (WP S; pending G0 review)
+
+Design and rationale: `docs/design/outputs.md` (rev. 2).
+
+**Source of truth:** `tools/common/outputs_schema.py`. That module defines the column lists, Arrow types, nullability, enumerations, row orders, summary additions, the `instance_events` filter and `validate_run_dir()`.
+- The tables below are generated from it by `python -m tools.common.outputs_schema --markdown`.
+- `analysis/tests/test_outputs_schema.py` fails if this section and the module disagree.
+- Rust (WP R) writes exactly this. The planner (WP P) and analysis (WP A) read exactly this.
+- A fixture run dir is at `analysis/tests/fixtures/outputs_v1/` (§6.7.7).
+
+#### 6.7.1 Levels, files and `outputs.json`
+
+`spotlab-run [--mode run] [--outputs minimal|standard|full] <run.toml> <out_dir>`:
+- Without the flag, the level is `standard`.
+- `--outputs` with `--mode ff` exits 2.
+- The level is never part of `run.toml`, so it never enters `run_id`, planner keys or `spec_hash`.
+
+The planner's `run` / `size --outputs L` append the flag only when given.
+
+| Level | Tables written (besides the always-written `summary.json`, `instances.jsonl`, `instance_events.jsonl`, `manifest.json`, `timing.json`, `outputs.json`) | Intervals (s): fleet / role / replica |
+|---|---|---|
+| `minimal` | `actions`, `ts_fleet`, `ts_role` | 60 / 60 / – |
+| `standard` | + `ts_replica`, `requests`, `sessions` (closed loop only) | 10 / 10 / 10 |
+| `full` | + `flows` | 1 / 1 / 10 |
+
+Legacy `[runs].artifacts` (§6.4) is unchanged and orthogonal to the level.
+
+**`outputs.json`** (written last; key order free):
+
+```json
+{ "schema": "outputs.v1", "level": "standard", "workload_form": "request",
+  "slo_names": ["interactive", "relaxed"],
+  "dt_s": { "fleet": 10.0, "role": 10.0, "replica": 10.0 },
+  "files": { "requests.parquet": { "rows": 147000, "bytes": 4400000, "schema": "requests.v3" } },
+  "instance_events_filter": "used_pools.v1", "spotlab": "<SPOTLAB_GIT_SHA>", "backfilled_from": null }
+```
+
+| Key | Meaning |
+|---|---|
+| (all) | Exactly these keys. |
+| `workload_form` | `request` \| `session`. |
+| `slo_names` | The `[[slo]]` names in config order, used for the `{L}` columns. |
+| `dt_s` | Equals the level's row in the table above; `replica` is `null` at `minimal`. |
+| `files` | Lists exactly the level's tables, with row count, byte size and schema id. |
+| `backfilled_from` | `null`, or `{ "old_spotlab", "new_spotlab" }` written by `backfill-outputs`. |
+| Determinism | `outputs.json` is byte-deterministic. Comparisons ignore `backfilled_from`. |
+
+**Run-dir comparison** (`merge-runs`, `backfill-outputs`; constants `CORE_FILES`, `SUMMARY_V1_KEYS`, `LEVEL_RANK`):
+- **Core files** are `run.toml`, `provider.toml`, `instances.jsonl`, `instance_events.jsonl`, `summary.json`, `manifest.json` and legacy `*.jsonl.zst`.
+- They are compared as in design §6:
+  - `instance_events` after the §6.7.5 filter on both sides;
+  - `summary.json` parsed, minus `SUMMARY_V1_KEYS` when either side is legacy;
+  - `manifest.json` parsed, minus `relocated`, and also minus `commits` and `il_patches` when the spotlab shas differ.
+- Output files are compared by bytes only at equal levels. The higher `LEVEL_RANK` wins (`legacy` = 0).
+
+#### 6.7.2 Parquet tables
+
+**Conventions:**
+- **Compression:** zstd level 3.
+- **Row groups:** at most 65,536 rows. Statistics are on.
+- **No wall-clock metadata:** files are byte-deterministic for a given writer version.
+- **Encodings:** `DELTA_BINARY_PACKED` is allowed on integer columns only. Float columns use `BYTE_STREAM_SPLIT` or `PLAIN`.
+
+**Types:**
+- `u8`…`u64` are unsigned Arrow integers; `f32` and `f64` are float32 and float64; `bool`.
+- `string` is UTF-8.
+- `dict` is UTF-8 that writers dictionary-encode. Readers normalize `dictionary<int32, string>` to `string`.
+- `list<u32>` has non-null items.
+- `list<recovery>` is `list<struct<t_s: f64 not null, kind: string not null, instance: u64>>` with non-null items.
+
+**Null** is the Arrow field's `nullable` flag, and must match exactly. A non-nullable column contains no nulls.
+
+**Units:**
+- `s (abs)` is seconds of simulated time.
+- `s` is a duration. In `requests`, durations are relative to that row's `release_s`.
+- Money is USD; bytes and tokens are counts.
+
+**`{L}` columns** repeat once per `slo_names` entry, in that order, at the template's position.
+
+**Ids:**
+- `copy` + `req_id` is the runtime `RequestId` `"<copy>/<req_id>"` (§0.4).
+- Instance ids are `u64` (`InstanceId`).
+- Worker ids are IL `WorkerId` `u32`, always the replica **leader** (DP ranks map to it).
+
+**Enumerations** (any other value is invalid):
+
+| Column | Values |
+|---|---|
+| `status` | `completed timed_out censored dropped rejected` |
+| `recovery_path` | `in_place migrated recomputed_at_notice recomputed_at_kill evicted_prefill` |
+| `recovery.kind` | `noticed failed migrated evicted reroute resubmit` |
+| sessions `status` | `completed abandoned censored` |
+| `role` | `aggregated prefill decode` |
+| replica `state` | `starting standby serving noticed draining ended` |
+| flows `class` | `wl rec handoff` |
+| flows `outcome` | `delivered cancelled source_killed destination_killed` |
+| actions `kind` | `mig_begin mig_frozen mig_delivered mig_aborted mig_refused evict_request reroute resubmit policy_action` |
+| actions `action` | `drain kill_workers terminate launch promote resubmit drop timer migrate cancel_migration evict` (the `ctx::Action` variants, snake_case) |
+| actions `reason` | `no_capacity precondition source_killed dest_killed finished preempted cancelled policy` (`AbortReason::as_str`), or `notice` for re-routes |
+
+**`slo_fail_{L}` bitmask** (u8; computed in f64 by the simulator; authoritative at boundaries):
+
+| Table | Bits | 0 means |
+|---|---|---|
+| requests | 1 = TTFT > a + b·input_tokens; 2 = TPOT > TPOT_max; 4 = max gap > g; 8 = not completed (set **alone**, so the value is exactly 8) | met |
+| sessions | 1 = a released turn failed its SLO; 2 = turns left unreleased; 4 = a turn completed after t_end + T_sess_max | met |
+
+**Request timing fields** (all offsets from `release_s`):
+
+| Field | Definition |
+|---|---|
+| `buffer_s` | first submission (time spent in the driver buffer) |
+| `lost_s` | last submission − first submission |
+| `first_sched_s` | first prefill pass of any attempt, write-once |
+| `sched_s` | first prefill pass of the final attempt: write-once per attempt, cleared on resubmit and re-route, never moved by KV-preemption recomputes |
+| `prefill_done_s`, `handoff_done_s` | IL `RequestTiming`, completions only |
+
+Under DP-attention, the serving rank is mapped to its leader through `Engine::replica_ranks`.
+
+<!-- BEGIN generated: python -m tools.common.outputs_schema --markdown -->
+**`requests.parquet` (`requests.v3`): one row per logical request.** Row order: (copy, req_id) ascending; req_id compared as UTF-8 bytes.
+
+| Column | Type | Null | Unit | Meaning |
+|---|---|---|---|---|
+| `copy` | u32 | no | - | copy (splice) or draw (sessions) index of the RequestId; 0 under replay |
+| `req_id` | string | no | - | file request id (the part of the RequestId after `/`), verbatim |
+| `unit` | dict | yes | - | file unit (session) id; null for open loop |
+| `thread` | dict | yes | - | session thread (main-thread SLO); null if none |
+| `model` | dict | yes | - | workload model field; null if none |
+| `streaming` | bool | no | - | streaming request |
+| `class` | dict | yes | - | workload class/tenant; null until a workload carries one |
+| `release_s` | f64 | no | s (abs) | release time (= recorded arrival for open-loop replay) |
+| `rec_arrival_s` | f64 | yes | s (abs) | recorded arrival (sessions); null for open loop |
+| `counted` | bool | no | - | inside the counting window (arch §6.2) |
+| `status` | dict | no | - | final status: completed / timed_out / censored / dropped / rejected |
+| `final_s` | f32 | yes | s | time the final status was reached − release; null iff completed |
+| `attempts` | u16 | no | - | engine submissions incl. notice re-routes (0 if never submitted) |
+| `input_tokens` | u32 | no | tokens | prompt tokens |
+| `output_tokens` | u32 | no | tokens | target output tokens |
+| `delivered_tokens` | u32 | no | tokens | delivered output tokens (completions + failure progress) |
+| `cached_tokens` | list<u32> | no | tokens | prefix-cache hit per completed or failed attempt, in order (re-routed, timed-out, censored attempts add none) |
+| `decode_cached_tokens` | u32 | yes | tokens | P/D: prompt tokens resident on the decoder at hand-off; null otherwise or if not completed |
+| `ttft_s` | f32 | yes | s | first committed token − release; null before a first token |
+| `tpot_s` | f32 | yes | s | (last − first commit) / (committed − 1); completed requests with > 1 token only |
+| `max_gap_s` | f32 | yes | s | largest gap between consecutive commits (across kills); null before a first token |
+| `e2e_s` | f32 | yes | s | completion − release; completed only |
+| `stall_count` | u16 | yes | - | gaps > stall threshold g; null when the run has no finite g |
+| `num_preemptions` | u16 | yes | - | KV preemptions of the completing attempt (IL RequestTiming); null if not completed |
+| `buffer_s` | f32 | yes | s | first engine submission − release (driver buffering, e.g. gate closed); null if never submitted |
+| `lost_s` | f32 | yes | s | last submission − first submission (time lost to earlier attempts); null if never submitted |
+| `first_sched_s` | f32 | yes | s | start of the first prefill pass of any attempt − release; write-once; null if never scheduled |
+| `sched_s` | f32 | yes | s | start of the first prefill pass of the final attempt − release (write-once per attempt; KV-preemption recomputes do not move it); null if the final attempt was never scheduled |
+| `prefill_done_s` | f32 | yes | s | IL prefill_done_time − release; completed only |
+| `handoff_done_s` | f32 | yes | s | IL handoff_done_time − release (= prefill_done_s when aggregated); completed only |
+| `instance` | u64 | yes | - | instance of the final serving replica (decode replica under P/D); null if never served |
+| `worker` | u32 | yes | - | IL worker id of the final serving replica's LEADER (DP ranks mapped to their leader) |
+| `prefill_instance` | u64 | yes | - | P/D: instance of the (final) prefill replica; null when aggregated |
+| `prefill_worker` | u32 | yes | - | P/D: leader worker id of the (final) prefill replica; null when aggregated |
+| `recovery` | list<recovery> | no | - | recovery marks {t_s (abs s), kind, instance}, in time order; usually empty |
+| `recovery_path` | dict | yes | - | how the request got past notices: in_place / migrated / recomputed_at_notice / recomputed_at_kill / evicted_prefill; null if no notice touched it |
+| `migration_queue_s` | f32 | yes | s | Σ begin → freeze over its migrations; null without one |
+| `migration_pause_s` | f32 | yes | s | Σ commit pause over its migrations; null without one |
+| `migration_bytes` | u64 | yes | bytes | Σ bytes of delivered migrations; null without one |
+| `slo_fail_{L}` | u8 | no | bitmask | 1 TTFT / 2 TPOT / 4 max gap / 8 not completed (alone); 0 = met |
+
+**`sessions.parquet` (`sessions.v2`): one row per started session (closed loop).** Row order: (copy, unit) ascending; unit compared as UTF-8 bytes.
+
+| Column | Type | Null | Unit | Meaning |
+|---|---|---|---|---|
+| `copy` | u32 | no | - | draw index |
+| `unit` | string | no | - | file session id |
+| `start_s` | f64 | no | s (abs) | session start |
+| `turns_total` | u16 | no | - | turns in the session |
+| `turns_released` | u16 | no | - | turns released |
+| `turns_completed` | u16 | no | - | turns completed |
+| `status` | dict | no | - | completed / abandoned / censored |
+| `makespan_s` | f32 | yes | s | last outcome − start; null if censored |
+| `rec_makespan_s` | f32 | yes | s | recorded makespan |
+| `counted` | bool | no | - | counted unit |
+| `slo_fail_{L}` | u8 | no | bitmask | 1 a turn failed / 2 turns unreleased / 4 a turn completed after t_end + T_sess_max; 0 = met |
+
+**`flows.parquet` (`flows.v2`, full only): one row per flow.** Row order: (start_s, id) ascending.
+
+| Column | Type | Null | Unit | Meaning |
+|---|---|---|---|---|
+| `id` | string | no | - | flow id (`wl:…`, `rec:…`, `ho:<request>:<k>`) |
+| `class` | dict | no | - | wl / rec / handoff |
+| `src` | dict | no | - | source endpoint |
+| `dst` | dict | no | - | destination endpoint |
+| `instance` | u64 | yes | - | owning instance (hand-offs: source instance) |
+| `worker` | u32 | yes | - | IL worker (hand-offs: destination worker) |
+| `src_worker` | u32 | yes | - | hand-offs: source worker |
+| `dst_instance` | u64 | yes | - | hand-offs: destination instance |
+| `copy` | u32 | yes | - | hand-offs: request copy index |
+| `req_id` | string | yes | - | hand-offs: request file id |
+| `bytes` | u64 | no | bytes | flow size |
+| `bytes_moved` | u64 | yes | bytes | bytes moved (= bytes when completed); null while in flight |
+| `start_s` | f64 | no | s (abs) | start |
+| `end_s` | f64 | yes | s (abs) | end; null while in flight at the run end |
+| `cancelled` | bool | no | - | cut before delivery |
+| `outcome` | dict | yes | - | hand-offs: delivered / cancelled / source_killed / destination_killed; null otherwise or in flight |
+| `via_nics` | bool | yes | - | hand-offs: crossed node NICs |
+| `deadline_t` | f64 | yes | s (abs) | deadline (patch 7); null without one |
+| `deadline_met` | bool | yes | - | null until completed / without a deadline |
+| `slack_at_completion` | f32 | yes | s | deadline − end |
+| `slowdown` | f32 | yes | - | actual ÷ alone-on-path duration |
+
+**`ts_fleet.parquet` (`ts_fleet.v1`): one row per interval.** Row order: t_lo ascending.
+
+| Column | Type | Null | Unit | Meaning |
+|---|---|---|---|---|
+| `t_lo` | f64 | no | s (abs) | interval start (inclusive) |
+| `t_hi` | f64 | no | s (abs) | interval end (exclusive; the last interval is closed and ends at sim_end) |
+| `dt_s` | f32 | no | s | t_hi − t_lo |
+| `in_window` | bool | no | - | t_warm ≤ t_lo and t_hi ≤ t_end |
+| `arrivals` | u32 | no | requests | requests released in the interval (counted or not) |
+| `completions` | u32 | no | requests | requests completed in the interval |
+| `failed` | u32 | no | attempts | request attempts failed by kills, evictions or no worker |
+| `timeouts` | u32 | no | requests | requests reaching timed_out |
+| `drops` | u32 | no | requests | requests reaching dropped |
+| `rejected` | u32 | no | requests | requests reaching rejected |
+| `committed_tokens` | u64 | no | tokens | output tokens committed to clients (IL patch 11 commits) |
+| `released_counted` | u32 | no | requests | counted requests released in the interval |
+| `released_slo_{L}` | u32 | no | requests | of those, slo_fail_{L} == 0 (computed at the run end) |
+| `buffered` | u32 | no | requests | gauge: driver buffer (Pending + HeldFailed) |
+| `pending_resubmit` | u32 | no | requests | gauge: resubmissions scheduled for later |
+| `nic_s_handoff` | f32 | no | NIC·s | Δ NIC-seconds, class handoff (IL flow_class_stats_at) |
+| `nic_s_rec` | f32 | no | NIC·s | Δ NIC-seconds, class rec |
+| `nic_s_wl` | f32 | no | NIC·s | Δ NIC-seconds, class wl |
+| `nic_s_offload` | f32 | no | NIC·s | Δ NIC-seconds, class offload |
+| `bytes_wl` | u64 | no | bytes | weight-load bytes of flows completing in the interval |
+| `bytes_rec` | u64 | no | bytes | migration bytes delivered in the interval |
+| `transfer_usd` | f64 | no | USD | transfer charges: weight loads at flow start, migrations at delivery/abort (as bill.transfer) |
+| `notices` | u32 | no | - | instances noticed |
+| `kills` | u32 | no | - | instances killed by the provider |
+| `launches` | u32 | no | - | instances launched |
+| `mig_begun` | u32 | no | - | migrations begun |
+| `mig_delivered` | u32 | no | - | migrations delivered |
+| `mig_aborted` | u32 | no | - | migrations aborted |
+
+**`ts_role.parquet` (`ts_role.v1`): one row per (interval, role).** Row order: (t_lo, role) ascending, role in the order aggregated, prefill, decode.
+
+| Column | Type | Null | Unit | Meaning |
+|---|---|---|---|---|
+| `t_lo` | f64 | no | s (abs) | interval start (inclusive) |
+| `t_hi` | f64 | no | s (abs) | interval end (exclusive; the last interval is closed and ends at sim_end) |
+| `role` | dict | no | - | aggregated / prefill / decode |
+| `inst_pending` | u16 | no | instances | gauge: lifecycle Pending |
+| `inst_booting` | u16 | no | instances | gauge: Booting, LoadingWeights or Initializing |
+| `inst_standby` | u16 | no | instances | gauge: Standby |
+| `inst_serving` | u16 | no | instances | gauge: Serving |
+| `inst_workers_killed` | u16 | no | instances | gauge: WorkersKilled |
+| `inst_noticed` | u16 | no | instances | gauge: not ended and noticed (orthogonal to the states above) |
+| `replicas_serving` | u16 | no | replicas | gauge: replicas in state serving, noticed or draining |
+| `replicas_starting` | u16 | no | replicas | gauge: replicas in state starting |
+| `replicas_standby` | u16 | no | replicas | gauge: replicas in state standby |
+| `running` | u32 | no | requests | gauge: Σ running over the role's serving replicas (migration shells excluded) |
+| `waiting` | u32 | no | requests | gauge: Σ waiting over serving replicas |
+| `inbound` | u32 | no | requests | gauge: Σ migration inbound shells |
+| `kv_util_mean` | f32 | yes | fraction | gauge: mean KV utilization over serving replicas; null if none |
+| `kv_util_max` | f32 | yes | fraction | gauge: max KV utilization over serving replicas; null if none |
+| `prefill_tokens` | u64 | no | tokens | Σ num_tokens of prefill entries, pro rata over pass time |
+| `output_tokens` | u64 | no | tokens | Σ num_output of all entries (first tokens included), pro rata; scheduled work incl. passes later rolled back |
+| `busy_s` | f64 | no | replica·s | Σ pass time of the role's replicas, pro rata |
+| `cost_serving_usd` | f64 | no | USD | bill category serving (see §6.7 cost attribution) |
+| `cost_idle_usd` | f64 | no | USD | bill category idle |
+| `cost_standby_usd` | f64 | no | USD | bill category standby |
+| `cost_startup_usd` | f64 | no | USD | bill category startup |
+| `cost_noticed_usd` | f64 | no | USD | bill category noticed |
+| `cost_refunded_usd` | f64 | no | USD | refunds credited (positive number) |
+| `cost_total_usd` | f64 | no | USD | serving+idle+standby+startup+noticed − refunded (transfer excluded) |
+
+**`ts_replica.parquet` (`ts_replica.v1`): one row per (interval, replica).** Row order: (t_lo, worker) ascending.
+
+| Column | Type | Null | Unit | Meaning |
+|---|---|---|---|---|
+| `t_lo` | f64 | no | s (abs) | interval start (inclusive) |
+| `t_hi` | f64 | no | s (abs) | interval end (exclusive; the last interval is closed and ends at sim_end) |
+| `worker` | u32 | no | - | IL worker id of the replica leader |
+| `instance` | u64 | no | - | hosting instance |
+| `role` | dict | no | - | aggregated / prefill / decode |
+| `state` | dict | no | - | gauge, first match of: ended (removed in the interval) / noticed / draining / serving / standby / starting |
+| `running` | u32 | yes | requests | gauge: Σ over DP ranks; null if ended |
+| `waiting` | u32 | yes | requests | gauge; null if ended |
+| `inbound` | u32 | yes | requests | gauge: migration inbound shells; null if ended |
+| `kv_util` | f32 | yes | fraction | gauge: used / total KV blocks over ranks; null if ended |
+| `iters` | u32 | no | passes | passes starting in the interval |
+| `busy_s` | f32 | no | s | pass time inside the interval (pro rata; ≤ t_hi − t_lo) |
+| `batch_mean` | f32 | yes | requests | mean batch size of passes starting in the interval; null if iters = 0 |
+| `batch_max` | u32 | yes | requests | max batch size; null if iters = 0 |
+| `prefill_tokens` | u32 | no | tokens | Σ num_tokens of prefill entries, pro rata |
+| `output_tokens` | u32 | no | tokens | Σ num_output, all entries, pro rata |
+| `verify_tokens` | u32 | no | tokens | Σ num_tokens of decode entries, pro rata (with output_tokens: realized speculative acceptance) |
+| `preemptions` | u32 | no | - | Δ KV preemptions (final count of a removed worker from WorkerEvent::Removed) |
+| `admissions` | u32 | no | requests | requests whose first prefill pass of an attempt started here |
+
+**`actions.parquet` (`actions.v1`): one row per action.** Row order: emission order (t_s non-decreasing).
+
+| Column | Type | Null | Unit | Meaning |
+|---|---|---|---|---|
+| `t_s` | f64 | no | s (abs) | time |
+| `kind` | dict | no | - | mig_begin / mig_frozen / mig_delivered / mig_aborted / mig_refused / evict_request / reroute / resubmit / policy_action |
+| `instance` | u64 | yes | - | subject / source instance |
+| `dst_instance` | u64 | yes | - | migration destination instance |
+| `worker` | u32 | yes | - | subject / destination leader worker |
+| `copy` | u32 | yes | - | request copy index |
+| `req_id` | string | yes | - | request file id |
+| `mig_id` | u64 | yes | - | migration id |
+| `event_id` | u64 | yes | - | causing pool event (cause_of(subject)); joins instance_events |
+| `bytes` | u64 | yes | bytes | migration bytes (frozen/delivered/aborted moved) |
+| `n` | u32 | yes | requests | policy_action resubmit/drop: number of requests |
+| `reason` | dict | yes | - | abort/refusal reason: no_capacity / precondition / source_killed / dest_killed / finished / preempted / cancelled / policy; reroute: `notice` |
+| `policy` | dict | yes | - | policy name (policy_action rows) |
+| `action` | dict | yes | - | policy_action: drain / kill_workers / terminate / launch / promote / resubmit / drop / timer / migrate / cancel_migration / evict |
+<!-- END generated -->
+
+#### 6.7.3 Time-series intervals and cost attribution
+
+**Boundaries:**
+- The boundaries are {k·Δ for k = 0, 1, …, with k·Δ ≤ sim_end} ∪ {t_warm, t_end, sim_end}, sorted, computed as `k as f64 * Δ` (no accumulation).
+- Each row covers the half-open interval [`t_lo`, `t_hi`). The last interval ends at `sim_end` and is closed.
+- The first interval starts at 0. Intervals are contiguous.
+- `ts_role` and `ts_replica` use their own Δ, with the same cut points.
+
+**Value kinds:**
+- **Gauges** are the state after every event with time < `t_hi`.
+- **Counters** sum events with time in the interval.
+- **Pass work** (`busy_s`, `prefill_tokens`, `output_tokens`, `verify_tokens`) is split **pro rata** over [`start_time`, `end_time`) of each IL pass. It includes passes later rolled back by a kill (scheduled work).
+- `iters`, `batch_mean` and `batch_max` count passes *starting* in the interval.
+
+**The observer** samples lazily in `Driver::run`, after `should_stop`, and never enqueues events (design §8).
+
+**Replica row existence:** a replica (leader) has a row for every interval in which it existed: added before `t_hi` and not removed before `t_lo`.
+- A replica removed in [`t_lo`, `t_hi`) gets `state = "ended"`, null gauges, and its counters up to removal.
+- Its final preemption count comes from `WorkerEvent::Removed.preemptions` (IL patch 17).
+
+**Cost attribution.** Billing is not additive over sub-windows: minimum charges and refunds depend on the window end (`spotlab-core/src/provider/billing.rs`). So per instance i, with B_a(t) = `bill(i, [a, t))` per category, the interval cost is B_a(`t_hi`) − B_a(`t_lo`), summed over the role's instances. The anchor is:
+- a = t_warm for intervals inside the window;
+- a = 0 for intervals before t_warm;
+- a = t_end for intervals after t_end.
+
+Consequences:
+- The sum over in-window intervals equals `bill(i, [t_warm, t_end))` exactly.
+- Refunds appear when they become known.
+- A single interval's category can be negative.
+- `cost_total_usd` = serving + idle + standby + startup + noticed − refunded. It excludes transfer, which is `ts_fleet.transfer_usd`: weight loads at flow start, migrations at delivery or abort (as `bill.transfer`).
+- `bill()` is called only for intervals overlapping the instance's lifetime.
+
+#### 6.7.4 `summary.json` additions (every level; `summary.v1` stays the schema id)
+
+Keys (`SUMMARY_V1_KEYS`):
+- `slo_fail`, `hist_by` and `occupancy` are required;
+- `router` is optional, its contents unfrozen, and consumers must not rely on it.
+
+```json
+"slo_fail": { "<L>": { "met": 0, "ttft": 0, "tpot": 0, "gap": 0, "ttft+tpot": 0, "ttft+gap": 0,
+                       "tpot+gap": 0, "all3": 0, "not_completed": 0 } },
+"hist_by": {
+  "input_tokens":  { "edges": [0, 1024, 4096, 16384, 65536, 131072, 262144, null],
+                     "groups": { "0-1024": G, "1024-4096": G, …, "262144-inf": G } },
+  "recovery_path": { "groups": { "none": G, "in_place": G, "migrated": G, "recomputed_at_notice": G,
+                                 "recomputed_at_kill": G, "evicted_prefill": G } } },
+"occupancy": {
+  "batch_size": { "edges": [0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, null], "busy_s": [12 floats] },
+  "running":    { "edges": <same>, "replica_s": [12 floats] },
+  "waiting":    { "edges": <same>, "replica_s": [12 floats] },
+  "kv_util":    { "edges": [0.0, 0.1, …, 1.0], "replica_s": [10 floats] } }
+```
+
+**`slo_fail`:**
+- It counts **counted requests** (turns, also in closed loop) by the category of their `slo_fail_{L}` bitmask: 0 = `met`; bit 8 = `not_completed`; otherwise the set of failed terms, with `all3` for all three.
+- Every SLO's categories sum to the number of counted requests.
+- In open loop, `met` = `slo.<L>.n_slo`.
+
+**G = `{ n_counted, n_completed, slo_fail: {…as above…}, ttft: SH, tpot: SH, max_gap: SH, e2e: SH }`:**
+- It covers the counted requests whose input tokens fall in [lo, hi), or whose `recovery_path` matches (`none` = null).
+- The `n_counted` of each grouping sum to the counted requests. Every group is present, even when empty.
+
+**SH = `{ "i": [...], "c": [...], "under": n, "over": n }`** is a sparse §6.3 log histogram:
+- `i` holds strictly ascending bucket indices in [0, 213); `c` holds positive counts.
+- It covers counted *completed* requests, with the same rules as `hist`.
+- Its total (Σc + under + over) for `ttft` equals `n_completed`.
+
+**`occupancy`:**
+- **Scope:** time inside [t_warm, t_end) of replicas in state serving, noticed or draining.
+- **Weighting:** `running`, `waiting` and `kv_util` are integrated as piecewise-constant gauges between engine steps (`replica_s` per bucket, and the three totals are equal); `batch_size` is weighted by pass time (`busy_s`, pro rata).
+- **Buckets:** [edges[i], edges[i+1]). A `null` edge is +∞. The last `kv_util` bucket is closed at 1.0.
+
+#### 6.7.5 Events
+
+**`instance_events.jsonl` filter `used_pools.v1`** (`filter_instance_events`):
+- **Rule:** a `pool_event` row is written only if its `details.pool` is the `pool` of some row of `instances.jsonl`, or its `event_id` is some instance's `cause_event_id` / `promote_cause_event_id`. All other rows are kept, in order.
+- **Counting:** `summary.per_pool.pool_events` still counts every event.
+- **Applying it to older files:** it is a pure function of the two files, so comparisons with older runs apply it to the older file first.
+- **Identity:** the file is not hashed, so no id changes.
+
+**`actions.parquet`** rows are pushed at:
+- `absorb_migration` (`mig_begin`, `mig_frozen`, `mig_delivered`, `mig_aborted`);
+- `apply_migrate` (`mig_refused`);
+- `Ctx::evict` (`evict_request`);
+- the notice re-route (`reroute`, `reason = "notice"`);
+- each engine resubmission (`resubmit`, one row per request);
+- `dispatch` after each policy callback (`policy_action`, one row per `ctx::Action` applied, with `policy` and `event_id` = `cause_of(subject)`; `n` holds the request count of `resubmit` / `drop`).
+
+#### 6.7.6 Invariants
+
+**Checked by `validate_run_dir()`:**
+- the schemas, enumerations, row orders and `outputs.json` rows and bytes;
+- `final_s` is null iff `completed`;
+- `slo_fail` = 8 iff not completed;
+- the interval grid of §6.7.3;
+- `in_window`;
+- Σ in-window `ts_role.cost_total_usd` + Σ in-window `ts_fleet.transfer_usd` = `bill.total` (relative 1e-9);
+- `cost_total_usd` = categories − refunded;
+- Σ `ts_fleet.completions` = completed requests;
+- Σ `arrivals` = requests;
+- Σ `released_slo_{L}` = counted requests with `slo_fail_{L}` = 0;
+- `summary.slo_fail` = the counts from `requests.parquet`;
+- `requests.worker` ⊆ `ts_replica.worker`;
+- `ts_replica.busy_s` ≤ the interval length;
+- the summary-addition rules of §6.7.4;
+- `instance_events` is filtered.
+
+**Additionally tested in Rust (WP R):**
+- Σ `ts_role.output_tokens` ≥ Σ `committed_tokens`;
+- Σ `ts_replica.iters` = passes seen;
+- Σ `ts_replica.busy_s` = Σ pass time;
+- the `requests.parquet` columns equal the legacy JSON after the f32 cast.
+
+#### 6.7.7 Fixture
+
+`analysis/tests/fixtures/outputs_v1/runs/` is a runs dir (`index.jsonl`, with `outputs_level` per entry) produced by `make_fixture.py`. It is a deterministic toy model, not simulator output:
+
+| Run | Level | Scenario |
+|---|---|---|
+| `a0000000000000a1` | standard | open loop, aggregated; notice at 50 s and kill at 60 s, with `in_place` and `recomputed_at_kill` requests, a time-out and a censored request; a replacement joins at 80 s; window [25, 95) off the grid |
+| `b0000000000000b2` | full | closed loop, P/D, sessions (one abandoned), hand-off and weight-load flows |
+| `c0000000000000c3` | legacy | run A as an older binary wrote it: no `outputs.json`, no summary additions, unfiltered `instance_events`, `requests.jsonl.zst` |
+
+`make_fixture.write_run(dir, "A", level)` produces other levels, for example `minimal` for merge tests. Regenerate with `.venvs/tools/bin/python -m analysis.tests.fixtures.outputs_v1.make_fixture`. Validate any run dir with `python -m tools.common.outputs_schema RUN_DIR…`.
 
 ---
 

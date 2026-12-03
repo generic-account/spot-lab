@@ -1,0 +1,20 @@
+# synthetic fixture (analysis/tests/fixtures/outputs_v1/make_fixture.py)
+schema = "run.v2"
+experiment = "outputs-v1-fixture"
+
+[windows]
+t_warm_s = 25.0
+t_end_s = 95.0
+
+[[slo]]
+name = "interactive"
+ttft = { a_s = 1.0, b_s_per_input_token = 0.0 }
+tpot_max_s = 0.05
+max_gap_g_s = 1.0
+
+[[slo]]
+name = "relaxed"
+ttft = { a_s = 5.0, b_s_per_input_token = 0.0001 }
+tpot_max_s = 0.2
+max_gap_g_s = 5.0
+

@@ -1,0 +1,4 @@
+{"details": {}, "event_id": null, "instance": 10, "kind": "launch", "t_s": 0.0}
+{"details": {}, "event_id": null, "instance": 11, "kind": "launch", "t_s": 0.0}
+{"details": {}, "event_id": null, "instance": 10, "kind": "ready_join", "t_s": 5.0}
+{"details": {}, "event_id": null, "instance": 11, "kind": "ready_join", "t_s": 5.0}
