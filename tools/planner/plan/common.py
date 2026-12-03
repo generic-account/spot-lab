@@ -24,17 +24,30 @@ REPO = Path(__file__).resolve().parents[3]
 REPLACE_AT = ("kill", "notice")
 
 
-REPLACE_AT_POLICIES = ("drain", "replay", "migrate_all")  # policies with a replace_at choice (run.v2 [candidate])
+REPLACE_AT_POLICIES = ("drain", "replay", "migrate_all", "jit_hybrid", "admission_hybrid",
+                       "oracle_admission")  # policies with a replace_at choice (run.v2 [candidate])
 
 
 # Decode-migration policies (IL patch 8, docs/design/migration.md §4) and their parameters, each a
 # sweepable axis in [search] (or every role's table, like policy). A candidate of such a policy
 # carries the chosen values as `policy_params`; run.v2 gets them as a [policy] table.
-MIGRATION_POLICIES = ("migrate_all",)
+# `oracle_admission` is the labeled oracle baseline (reads target output lengths).
+MIGRATION_POLICIES = ("migrate_all", "jit_hybrid", "admission_hybrid", "oracle_admission")
 
 
 MIGRATION_PARAMS = ("max_concurrent_migrations_per_source", "migration_mode", "migration_setup_s",
-                    "safety_s", "p_finish")
+                    "safety_s", "p_finish", "replan_s", "lambda")
+
+
+# The parameters each migration policy reads: a swept parameter multiplies only the candidates of
+# the policies that read it (so e.g. a lambda axis does not duplicate jit_hybrid candidates).
+_MIGRATION_BASE = MIGRATION_PARAMS[:5]
+POLICY_PARAMS = {
+    "migrate_all": _MIGRATION_BASE,
+    "jit_hybrid": _MIGRATION_BASE + ("replan_s",),
+    "admission_hybrid": _MIGRATION_BASE + ("replan_s", "lambda"),
+    "oracle_admission": _MIGRATION_BASE + ("replan_s", "lambda"),
+}
 
 
 MIGRATION_MODES = ("stop_and_copy", "two_phase")

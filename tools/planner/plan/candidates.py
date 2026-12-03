@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -13,7 +14,7 @@ from .. import search3 as S3
 from .. import speculation as SP
 from ..feasibility import VLLM_DEFAULT, Context, RoleChoice, RoleResult, check_pair, check_role
 from ..ids import canonical_json, id_of
-from .common import MIGRATION_MODES, MIGRATION_PARAMS, MIGRATION_POLICIES, Options, PlanError, REPLACE_AT, REPLACE_AT_POLICIES, _as_list, resolve
+from .common import MIGRATION_MODES, MIGRATION_PARAMS, MIGRATION_POLICIES, POLICY_PARAMS, Options, PlanError, REPLACE_AT, REPLACE_AT_POLICIES, _as_list, resolve
 
 
 # ------------------------------------------------------------------------------ candidates
@@ -159,25 +160,32 @@ def _migration_axes(search: dict, roles: List[str]) -> Dict[str, list]:
                 ok = v in MIGRATION_MODES
             elif k == "p_finish":
                 ok = isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= v <= 1.0
+            elif k in ("replan_s", "lambda"):  # replan_s > 0, lambda >= 0; "inf" (or inf) allowed
+                ok = v == "inf" or (isinstance(v, (int, float)) and not isinstance(v, bool) and
+                                    (v > 0.0 if k == "replan_s" else v >= 0.0))
             else:
                 ok = isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0.0
             if not ok:
                 raise PlanError(f"{k} {v!r}: invalid value")
-        axes[k] = [float(v) if k in ("migration_setup_s", "safety_s", "p_finish") else v for v in vals]
+        # Infinity travels as "inf" (candidate keys hold finite numbers only; run.v2 reads both).
+        axes[k] = ["inf" if v == "inf" or (isinstance(v, float) and math.isinf(v)) else
+                   float(v) if k in ("migration_setup_s", "safety_s", "p_finish", "replan_s", "lambda") else v
+                   for v in vals]
     return axes
 
 
 def _policy_tables(search: dict, roles: List[str]) -> List[dict]:
     """Candidate-level choices: policy × replace_at (replace_at only for drain / replay /
     migrate_all; absent from the table when the spec does not sweep it, so existing candidate ids
-    are unchanged) × the migration-parameter axes (migration policies only, as `policy_params`)."""
+    are unchanged) × the migration-parameter axes (migration policies only, each policy only the
+    parameters it reads (POLICY_PARAMS), as `policy_params`)."""
     ras = _replace_ats(search, roles)
     axes = _migration_axes(search, roles)
-    names = sorted(axes)
     out = []
     for pol in _policies(search, roles):
         base = [{"policy": pol}] if ras is None or pol not in REPLACE_AT_POLICIES else \
             [{"policy": pol, "replace_at": ra} for ra in ras]
+        names = sorted(k for k in axes if k in POLICY_PARAMS.get(pol, ()))
         if pol not in MIGRATION_POLICIES or not names:
             out.extend(base)
             continue

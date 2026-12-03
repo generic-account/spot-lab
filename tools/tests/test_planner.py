@@ -775,6 +775,40 @@ def test_migrate_all_params_are_candidate_axes(tmp_path):
         P.enumerate_candidates(sb, P.build_context(sb, _opts(tmp_path)))
 
 
+# --------------------------------------- migration.md §4.3–4.4: jit / admission / oracle axes
+def test_hybrid_migration_policies_take_only_their_params(tmp_path):
+    spec = _spec_with(tmp_path, 'policy = ["drain"]',
+                      'policy = ["migrate_all", "jit_hybrid", "admission_hybrid", "oracle_admission"]\n'
+                      'replace_at = ["kill", "notice"]\n'
+                      'replan_s = [1.0, inf]\nlambda = [0, "inf"]')  # inf and "inf" both accepted
+    sp = P.load_spec(spec)
+    cands = [c for c in P.enumerate_candidates(sp, P.build_context(sp, _opts(tmp_path))) if c.feasible]
+    by = {p: [c for c in cands if c.table["policy"] == p] for p in P.MIGRATION_POLICIES}
+    n = len(by["migrate_all"])
+    assert n and all("policy_params" not in c.table for c in by["migrate_all"])  # reads neither axis
+    assert all(c.table["replace_at"] in ("kill", "notice") for c in cands)
+    assert len(by["jit_hybrid"]) == 2 * n  # replan_s only
+    assert {c.table["policy_params"]["replan_s"] for c in by["jit_hybrid"]} == {1.0, "inf"}
+    assert all("lambda" not in c.table["policy_params"] for c in by["jit_hybrid"])
+    for p in ("admission_hybrid", "oracle_admission"):
+        assert len(by[p]) == 4 * n
+        assert {(c.table["policy_params"]["replan_s"], c.table["policy_params"]["lambda"]) for c in by[p]} == \
+            {(1.0, 0.0), (1.0, "inf"), ("inf", 0.0), ("inf", "inf")}
+    assert len({c.key for c in cands}) == len(cands)
+    kept, _ = P.apply_reduction(cands, sp, [{"fix": "lambda", "value": 0.0}])
+    assert {c.table.get("policy_params", {}).get("lambda") for c in kept} == {0.0, None}
+    P.plan(spec, _opts(tmp_path / "plan"))
+    cfgs = [cfg for _, cfg in _plan_cfgs(tmp_path / "plan")]
+    pol = [cfg["policy"] for cfg in cfgs if cfg["candidate"]["policy"] == "admission_hybrid"]
+    assert pol and all(p["name"] == "admission_hybrid" and "lambda" in p and "replan_s" in p for p in pol)
+    assert any(p["lambda"] == "inf" for p in pol)  # infinity travels as "inf" (finite keys)
+    for bad_axis in ('replan_s = [0.0]', 'lambda = [-1.0]'):
+        bad = _spec_with(tmp_path, 'policy = ["drain"]', f'policy = ["jit_hybrid"]\n{bad_axis}', name="bad.toml")
+        sb = P.load_spec(bad)
+        with pytest.raises(P.PlanError, match=bad_axis.split()[0]):
+            P.enumerate_candidates(sb, P.build_context(sb, _opts(tmp_path)))
+
+
 # ----------------------------------------------------------------- splice copies = "auto"
 def test_splice_copies_auto(tmp_path):
     assert P.splice_copies(120.0, 600.0, 3600.0) == 35

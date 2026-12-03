@@ -8,7 +8,7 @@ use inference_lab::kv_cache::Endpoint as IlEndpoint;
 
 use super::build::{build_driver, RolePricers};
 use super::buffer::Status;
-use super::config::RunConfig;
+use super::config::{FloatOrInf, InfStr, RunConfig};
 use super::instances::EndKind;
 use spotlab_core::{Endpoint, InstanceId, Role};
 use super::{Driver, FlowRec, HandoffRec, WEIGHT_SOURCE};
@@ -646,4 +646,56 @@ fn migrate_all_prunes_two_sources_against_the_shared_nic() {
         .filter(|r| r.recovery.iter().any(|x| x.kind == "noticed"))
         .count() as u64;
     assert!(m.succeeded < on_noticed, "{} of {on_noticed} migrated", m.succeeded);
+}
+
+/// §4.3–§4.4 through run.v2: `jit_hybrid`, `admission_hybrid` and `oracle_admission` build from
+/// `[candidate] policy` + `[policy]` params, and on two sources sharing the noticed instance's
+/// NIC every request still completes exactly once, every migration issued lands (none is cut
+/// by the kill), and each policy reports its own name.
+#[test]
+fn hybrid_policies_build_from_run_config_and_conserve_requests() {
+    let dir = tmp("hybrid-build");
+    for name in ["jit_hybrid", "admission_hybrid", "oracle_admission"] {
+        let mut cfg = agg_config_with(&dir, "t.pd", "rdma", 16, 4, 3.0);
+        cfg.candidate.policy = name.into();
+        cfg.policy.lambda = Some(FloatOrInf::S(InfStr::Inf));
+        cfg.policy.replan_s = Some(FloatOrInf::F(0.5));
+        cfg.validate().unwrap();
+        let (d, info) = build_driver(&cfg, &dir, &RolePricers::new()).unwrap();
+        assert_eq!(info.policy, name);
+        let d = d.run().unwrap().driver;
+        all_completed_once(&d);
+        let m = d.mig_stats();
+        assert!(m.succeeded >= 1, "{name}: {m:?}");
+        assert_eq!(m.attempted, m.succeeded, "{name}: {m:?}");
+    }
+}
+
+/// `[policy] replan_s` / `lambda` parse with defaults and are validated.
+#[test]
+fn hybrid_policy_params_validate() {
+    let dir = tmp("hybrid-params");
+    let mut cfg = agg_config_with(&dir, "t.pd", "rdma", 2, 8, 3.0);
+    cfg.candidate.policy = "admission_hybrid".into();
+    let d = crate::policy::MigrateParams::default();
+    let m = cfg.migrate_params().unwrap();
+    assert_eq!((m.replan_s, m.lambda), (d.replan_s, d.lambda));
+    cfg.policy.lambda = Some(FloatOrInf::S(InfStr::Inf));
+    cfg.policy.replan_s = Some(FloatOrInf::F(f64::INFINITY));
+    let m = cfg.migrate_params().unwrap();
+    assert!(m.lambda.is_infinite() && m.replan_s.is_infinite());
+    cfg.policy.lambda = Some(FloatOrInf::F(-1.0));
+    assert!(cfg.validate().is_err());
+    cfg.policy.lambda = Some(FloatOrInf::F(f64::NAN));
+    assert!(cfg.validate().is_err());
+    cfg.policy.lambda = None;
+    cfg.policy.replan_s = Some(FloatOrInf::F(0.0));
+    assert!(cfg.validate().is_err());
+    // The TOML forms: a number, TOML `inf`, or the planner's "inf".
+    let p: super::config::PolicySection =
+        toml::from_str("name = \"jit_hybrid\"\nreplan_s = 1.5\nlambda = inf").unwrap();
+    assert_eq!((p.replan_s.unwrap().get(), p.lambda.unwrap().get()), (1.5, f64::INFINITY));
+    let p: super::config::PolicySection = toml::from_str("replan_s = \"inf\"\nlambda = 2").unwrap();
+    assert_eq!((p.replan_s.unwrap().get(), p.lambda.unwrap().get()), (f64::INFINITY, 2.0));
+    assert!(toml::from_str::<super::config::PolicySection>("lambda = \"big\"").is_err());
 }

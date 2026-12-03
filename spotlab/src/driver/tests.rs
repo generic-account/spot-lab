@@ -2334,3 +2334,180 @@ fn candidates_skip_requests_already_migrating() {
     assert!(!cands.contains(&queued[0]) && !cands.contains(&queued[1]), "{log:?}");
     assert!(!cands.is_empty(), "the others remain candidates: {log:?}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// §4.3–§4.4: jit_hybrid / admission_hybrid / oracle_admission through the driver
+
+fn hybrid(
+    kind: crate::policy::HybridKind,
+    p: crate::policy::MigrateParams,
+    g: f64,
+    survival: Vec<u32>,
+) -> Box<dyn RecoveryPolicy> {
+    Box::new(crate::policy::Hybrid::new(
+        kind,
+        p,
+        ReplaceAt::Kill,
+        &crate::policy::PolicyInputs {
+            output_survival: crate::policy::OutputSurvival::from_lengths(survival),
+            max_gap_g_s: g,
+        },
+    ))
+}
+
+fn paths(d: &Driver) -> serde_json::Value {
+    d.artifacts(true).summary["migrations"]["recovery_paths"].clone()
+}
+
+fn path_count(p: &serde_json::Value, k: &str) -> u64 {
+    p[k].as_u64().unwrap_or(0)
+}
+
+/// Times of each request's `migrated` mark.
+fn migrated_at(d: &Driver) -> Vec<f64> {
+    d.requests()
+        .iter()
+        .flat_map(|r| r.recovery.iter().filter(|m| m.kind == "migrated").map(|m| m.t))
+        .collect()
+}
+
+/// jit_hybrid: the K = 4 requests of the noticed instance (notice 5 s, lead 3 s, safety 1 s)
+/// all migrate, each *just in time* — delivered near `deadline − safety` = 7 s, not at the
+/// notice as `migrate_all` does — with zero recompute and every request completed once.
+#[test]
+fn jit_hybrid_migrates_just_in_time() {
+    use crate::policy::{HybridKind, MigrateParams};
+    let reqs: Vec<(f64, u32, u32)> = (0..8).map(|k| (0.01 * k as f64, 3000, 4000)).collect();
+    let d = driver(
+        mig_fx(1e10, reqs.clone(), 3.0),
+        hybrid(HybridKind::Jit, MigrateParams::default(), f64::INFINITY, vec![]),
+    )
+    .run()
+    .unwrap()
+    .driver;
+    assert_no_dup_or_loss(&d);
+    assert_engine_empty(&d);
+    let m = d.mig_stats();
+    assert_eq!((m.attempted, m.succeeded), (4, 4), "{m:?}");
+    assert!(m.aborted.is_empty(), "{m:?}");
+    let at = migrated_at(&d);
+    assert_eq!(at.len(), 4);
+    assert!(at.iter().all(|&t| t > 6.5 && t < 8.0), "just in time: {at:?}");
+    for r in d.requests().iter().filter(|r| r.recovery.iter().any(|m| m.kind == "migrated")) {
+        assert_eq!(r.attempts, 1, "{}", r.id);
+        assert_eq!(r.cached_per_attempt.len(), 1, "{}: no recompute", r.id);
+    }
+    assert_eq!(path_count(&paths(&d), "migrated"), 4);
+    // migrate_all, same inputs: delivered right after the notice.
+    let d = driver(mig_fx(1e10, reqs, 3.0), migrate_all()).run().unwrap().driver;
+    assert!(migrated_at(&d).iter().all(|&t| t < 5.5), "{:?}", migrated_at(&d));
+}
+
+/// jit_hybrid on a slow NIC (1.75 s per copy, a 2 s window): one migration fits; the other
+/// three are pruned and replayed at the notice (empty survival: P_inplace = 0) — or, with a
+/// survival that says they are about to finish, drained to the kill. Requests are conserved.
+#[test]
+fn jit_hybrid_prunes_to_the_deadline_and_falls_back() {
+    use crate::policy::{HybridKind, MigrateParams};
+    let reqs: Vec<(f64, u32, u32)> = (0..8).map(|k| (0.01 * k as f64, 3000, 4000)).collect();
+    let d = driver(
+        mig_fx(1e8, reqs.clone(), 3.0),
+        hybrid(HybridKind::Jit, MigrateParams::default(), f64::INFINITY, vec![]),
+    )
+    .run()
+    .unwrap()
+    .driver;
+    assert_no_dup_or_loss(&d);
+    let m = d.mig_stats();
+    assert_eq!((m.attempted, m.succeeded), (1, 1), "{m:?}");
+    let p = paths(&d);
+    assert_eq!(path_count(&p, "migrated"), 1, "{p}");
+    assert_eq!(path_count(&p, "recomputed_at_notice"), 3, "{p}");
+    // Drain instead: a survival in which every request ends within ~2500 tokens.
+    let d = driver(
+        mig_fx(1e8, reqs, 3.0),
+        hybrid(HybridKind::Jit, MigrateParams::default(), f64::INFINITY, vec![2500; 8]),
+    )
+    .run()
+    .unwrap()
+    .driver;
+    assert_no_dup_or_loss(&d);
+    let p = paths(&d);
+    assert_eq!(path_count(&p, "migrated"), 1, "{p}");
+    assert_eq!(path_count(&p, "recomputed_at_kill"), 3, "drained to the kill: {p}");
+}
+
+/// admission_hybrid at λ = 0 migrates only where it buys the max-gap SLO: with no gap SLO
+/// (g = ∞) nothing (every request is replayed at the notice); with g between the copy (~2 ms
+/// + a pass) and the recompute (~10 ms prefill) every request; at λ = ∞ (pure work) everything.
+#[test]
+fn admission_hybrid_migrates_where_it_buys_the_slo() {
+    use crate::policy::{HybridKind, MigrateParams};
+    let reqs: Vec<(f64, u32, u32)> = (0..8).map(|k| (0.01 * k as f64, 3000, 4000)).collect();
+    let p0 = MigrateParams {
+        migration_setup_s: 0.0,
+        ..MigrateParams::default()
+    };
+    let run = |p: MigrateParams, g: f64| {
+        driver(mig_fx(1e11, reqs.clone(), 3.0), hybrid(HybridKind::Admission, p, g, vec![]))
+            .run()
+            .unwrap()
+            .driver
+    };
+    let d = run(p0.clone(), f64::INFINITY);
+    assert_no_dup_or_loss(&d);
+    assert_eq!(d.mig_stats().attempted, 0);
+    assert_eq!(path_count(&paths(&d), "recomputed_at_notice"), 4, "{}", paths(&d));
+
+    let d = run(p0.clone(), 0.008);
+    assert_no_dup_or_loss(&d);
+    let m = d.mig_stats();
+    assert_eq!((m.attempted, m.succeeded), (4, 4), "{m:?}");
+    // The realized pause includes the freeze's pass wait and the destination's pass, which
+    // ΔP_SLO ignores (§4.4: dst queueing ignored, labeled), so it exceeds the ~4 ms estimate —
+    // but stays below the ~10 ms+ a recompute would cost plus the source's pass.
+    for r in d.requests() {
+        for &p in &r.migration_pause_s {
+            assert!(p < 0.02, "{}: pause {p}", r.id);
+        }
+    }
+
+    let d = run(
+        MigrateParams {
+            lambda: f64::INFINITY,
+            ..p0
+        },
+        f64::INFINITY,
+    );
+    assert_no_dup_or_loss(&d);
+    assert_eq!(d.mig_stats().succeeded, 4);
+}
+
+/// oracle_admission reads the target lengths: the two noticed requests that finish by the
+/// deadline stay in place, the two that cannot are migrated (λ = ∞: the work is what counts;
+/// moving the short ones gains nothing and costs bytes).
+#[test]
+fn oracle_admission_moves_only_requests_that_cannot_finish() {
+    use crate::policy::{HybridKind, MigrateParams};
+    // Even k land on the noticed instance: outputs 2800 and 2600 finish before the kill at 8 s.
+    let outs = [2800, 4000, 2600, 4000, 4000, 4000, 4000, 4000];
+    let reqs: Vec<(f64, u32, u32)> = (0..8).map(|k| (0.01 * k as f64, 3000, outs[k])).collect();
+    let p = MigrateParams {
+        lambda: f64::INFINITY,
+        ..MigrateParams::default()
+    };
+    let d = driver(mig_fx(1e10, reqs, 3.0), hybrid(HybridKind::Oracle, p, f64::INFINITY, vec![]))
+        .run()
+        .unwrap()
+        .driver;
+    assert_no_dup_or_loss(&d);
+    assert_engine_empty(&d);
+    let m = d.mig_stats();
+    assert_eq!((m.attempted, m.succeeded), (2, 2), "{m:?}");
+    let p = paths(&d);
+    assert_eq!(path_count(&p, "migrated"), 2, "{p}");
+    assert_eq!(path_count(&p, "in_place"), 2, "{p}");
+    for r in d.requests().iter().filter(|r| r.recovery.iter().any(|m| m.kind == "migrated")) {
+        assert_eq!(r.output_tokens, 4000, "{}", r.id);
+    }
+}

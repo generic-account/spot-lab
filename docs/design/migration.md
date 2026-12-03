@@ -1,6 +1,6 @@
 # Design: decode migration, migrate-vs-recompute policies, priority and deadline flows (Tier 2)
 
-Status: folded into arch.md §8.4 (decode migration) and §8.6 (flow sharing); kept as reference. Implemented: patch 7, patch 8 + A1, `migrate_all` (`jit_hybrid`, `admission_hybrid` and `oracle_admission` are reserved names, not implemented).
+Status: folded into arch.md §8.4 (decode migration) and §8.6 (flow sharing); kept as reference. Implemented: patch 7, patch 8 + A1, `migrate_all`, `jit_hybrid`, `admission_hybrid`, `oracle_admission` (`spotlab/src/policy/hybrid.rs`; its module doc lists the readings chosen where §4.3–4.4 is ambiguous).
 
 Status: **v3, FROZEN.**
 
