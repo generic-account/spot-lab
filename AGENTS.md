@@ -13,14 +13,16 @@ SpotLab is a CPU-only, trace-driven simulator for the economics of LLM inference
 ## How the user wants work run
 
 1. **Coordinator role.** Act as the coordinator: plan in parallel waves, design interfaces, delegate implementation to subagents, merge and integrate, and report back. Don't write large amounts of code yourself.
-   - Default implementation subagents: Opus, medium effort, each in its own git worktree.
-   - Spot edits and minor debugging: lower effort or a smaller model.
+   - **Delegation goes through the agent hub** (`hub submit`, Codex / Gemini Neon / headless Claude, each job in its own hub worktree), with one background `hub watch` instead of polling. Don't hand-manage `.claude/worktrees/`.
+   - Use a *different* provider for review than for implementation. Spot edits and minor debugging: lower effort.
+   - Delegated agents report progress with `HUB_NOTE` lines (the hub explains the format in each job) and request compute with `burst`, never by running heavy work in their sandbox.
+   - **Compute:** builds and tests run on the server (respect the 2-slot cargo limit in `tools/cargo_shared.sh`). Sweeps, sizing, calibrations and long validation runs go through `burst` (Colab by default; see `docs/burst.md`).
 2. **Adversarial review.** Every spec, schema, or non-obvious architectural decision gets reviewed by an adversarial subagent before anyone builds on it, possibly over several rounds. Integrated batches also get an independent review for semantic merge bugs; parallel branches have produced real ones.
 3. **Balance.** Weigh modularity and cleanliness against getting real, validated runs soon.
 4. **Executive summaries.** When asked for one, use exactly four parts: **Completed** (since the user last meaningfully interacted), **Still running**, **Decisions needed** (say "none" if none), **Next steps**.
 5. **Git.**
    - Commit freely.
-   - **Push only when the user asks.** The remote is `origin` (private GitHub). `upstream` is Doubleword Inference Lab.
+   - Pushing branches and main to `origin` (private GitHub) is allowed. No tags or releases unless the user asks. `upstream` is Doubleword Inference Lab.
    - Commit messages end with the attribution lines the session provides.
    - Never commit `Network_Project-1-1.pdf` (the proposal) or `data/` (gitignored).
 6. **Credits.** The user is credit-conscious. Prefer finishing in-flight work over starting new threads. Stop idle or finished agents, including ones whose leftover shells are still running. Pause non-critical design or research agents when asked.
@@ -71,4 +73,4 @@ SpotLab is a CPU-only, trace-driven simulator for the economics of LLM inference
   .venvs/tools/bin/python -m pytest -q tools/tests analysis/tests
   ```
 - **End-to-end tests** call `bin/spotlab-run`. Rebuild the binaries after merging Rust changes, or those tests fail on a stale binary.
-- **Detached sweep launches** (`setsid nohup …`) may need user permission. Print the command for the user if blocked.
+- **Sweeps run on burst workers, not on the server** (`docs/burst.md`). Detached local launches (`setsid nohup …`) are only for small local jobs.
