@@ -25,7 +25,7 @@ REPLACE_AT = ("kill", "notice")
 
 
 REPLACE_AT_POLICIES = ("drain", "replay", "migrate_all", "jit_hybrid", "admission_hybrid",
-                       "oracle_admission")  # policies with a replace_at choice (run.v2 [candidate])
+                       "oracle_admission", "overprovision_fallback")  # policies with a replace_at choice (run.v2 [candidate])
 
 
 # Decode-migration policies (IL patch 8, docs/design/migration.md §4) and their parameters, each a
@@ -46,7 +46,10 @@ MIGRATION_PARAMS = ("max_concurrent_migrations_per_source", "migration_mode", "m
 # sweeps it never generates a hybrid candidate with another value (each takes the default, 1).
 _MIGRATION_BASE = MIGRATION_PARAMS[:5]
 _HYBRID_BASE = tuple(k for k in _MIGRATION_BASE if k != "max_concurrent_migrations_per_source")
+OPF_PARAMS = ("rebalance", "rebalance_probe_s", "rebalance_cooldown_s", "rebalance_budget_frac",
+              "rebalance_drain_timeout_s", "od_fallback")
 POLICY_PARAMS = {
+    "overprovision_fallback": OPF_PARAMS,
     "migrate_all": _MIGRATION_BASE,
     "jit_hybrid": _HYBRID_BASE + ("replan_s",),
     "admission_hybrid": _HYBRID_BASE + ("replan_s", "lambda"),
@@ -136,6 +139,9 @@ def load_spec(path: Path, root: Optional[Path] = None) -> dict:
         raise PlanError("[runs].long_horizon thresholds are required for long_horizon runs")
     if spec["search"].get("multi_instance", "none") != "none":
         raise PlanError("multi_instance != 'none' is DEFER (arch §8.8)")
+    if (spec["search"].get("_drop_opf_without_standby")
+            and (spec.get("environment", {}).get("unavailable") or {}).get("params")):
+        raise PlanError("_drop_opf_without_standby is incompatible with environment.unavailable.params")
     for k in ("requests", "flows", "sessions"):
         v = (spec["runs"].get("artifacts") or {}).get(k, "none")
         if v not in ("none", "full"):

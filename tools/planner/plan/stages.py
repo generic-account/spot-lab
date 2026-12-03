@@ -117,6 +117,10 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
 
     def add(cfg: dict, meta: dict, status="planned", reason=""):
         k = id_of(cfg)
+        unavailable = cfg["environment"].get("unavailable") or {}
+        if (cfg.get("outputs") or {}).get("fleet_mix") or unavailable.get("params"):
+            meta.update(availability_scale=unavailable.get("scale", 0.0),
+                        availability_params_sha=unavailable.get("params_sha256"))
         meta = dict(meta, planner_key=k)
         if k not in runs:
             runs[k] = PlannedRun(k, status, reason, cfg, meta)
@@ -130,10 +134,20 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                 "regime_cycles": cell.regime_cycles, "expected_losses": cell.expected_losses,
                 "B": cell.burstiness_B,
                 "first_order_only": cell.first_order_only,
+                **({"availability_trigger": cell.availability_trigger} if cell.availability_trigger is not None
+                   and mode == "long_horizon" else {}),
                 **({"frontier": cell.load} if cell.load is not None else {})}
 
     ff_rep, ff_sibs = ff_rebill_groups(spec, feasible) if (v3 and spec["search"].get("ff_rebill")) else ({}, {})
+    ec = (spec["runs"].get("event_conditioned") or {}) if "event_conditioned" in modes else {}
+    h_rec = float(ec.get("h_rec_s", 3600))
     for cell in all_cells:
+        ec_here = "event_conditioned" in modes and (
+            not cell.alt or (cell.availability_bracket and cell.alt.startswith(("availability=", "unavailable_scale="))))
+        if ec_here and cell.availability_p90_s is not None and "unavailable" in cell.environment:
+            scaled_p90 = cell.availability_p90_s * cell.environment["unavailable"]["scale"]
+            if h_rec < scaled_p90:
+                warnings.append(f"event_conditioned cell {cell.key}: h_rec_s {h_rec:g} < scaled availability p90 {scaled_p90:g}")
         for cand in feasible:
             in_scope = cand.scope != "headline" or bool(cell.headline)
             ff_here = in_scope or frontier is not None
@@ -163,16 +177,14 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                     m = base_meta(cand, cell, "long_horizon", rep)
                     m.update(cell=cell.key, ff_cell=cell.ff_key(cell.t_end_s), ec_cell=cell.ec_key)
                     add(cfg, m)
-            if "event_conditioned" in modes and not cell.alt and not spot_free:
+            if ec_here and not spot_free:
                 age_file = None
                 if cell.ec_hazard:
                     ref_cfg = run_config(spec, cand, cell, "long_horizon", 0, universe, opts, cell.t_end_s)
                     age_file = ensure_refstats(ref_cfg, out, opts, ctx.variant_of(cand.variant).model.weight_bytes)
                     refstats.setdefault(cell.key, {})[cand.key] = str(age_file)
-                ec = spec["runs"].get("event_conditioned") or {}
                 t0_per_k = int(ec.get("t0_per_k", 30))
                 half = t0_per_k // 2
-                h_rec = float(ec.get("h_rec_s", 3600))
                 h_ref = refund_horizon_s(Path(cell.provider))
                 period = float(ctx.workload.get("duration_s") or 86400.0)
                 lo = float(spec["windows"].get("t_warm_s", 0.0)) + h_ref
@@ -204,6 +216,10 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                             m.update(cell=cell.ec_key if arm == "event" else cell.ec_base_key,
                                      ff_cell=cell.ff_key(cell.t_end_s), split=split,
                                      pair=dict(pair, cost_window=list(window)))
+                            if cell.availability_bracket and arm == "event":
+                                if "unavailable" in cfg["environment"]:
+                                    m["availability_trigger"] = cell.availability_trigger
+                                m["ec_key"] = id_of({"base": cell.ec_base_key, "environment": cfg["environment"]})
                             if age_file is not None:
                                 m["refstats"] = str(age_file)
                             if ec_unsupported:

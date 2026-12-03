@@ -14,7 +14,7 @@ from .. import search3 as S3
 from .. import speculation as SP
 from ..feasibility import VLLM_DEFAULT, Context, RoleChoice, RoleResult, check_pair, check_role
 from ..ids import canonical_json, id_of
-from .common import MIGRATION_MODES, MIGRATION_PARAMS, MIGRATION_POLICIES, POLICY_PARAMS, Options, PlanError, REPLACE_AT, REPLACE_AT_POLICIES, _as_list, resolve
+from .common import MIGRATION_MODES, MIGRATION_PARAMS, OPF_PARAMS, POLICY_PARAMS, Options, PlanError, REPLACE_AT, REPLACE_AT_POLICIES, _as_list, resolve
 
 
 # ------------------------------------------------------------------------------ candidates
@@ -137,11 +137,11 @@ def _replace_ats(search: dict, roles: List[str]) -> Optional[List[str]]:
     return vals
 
 
-def _migration_axes(search: dict, roles: List[str]) -> Dict[str, list]:
-    """Migration-policy parameter lists ([search] or every role's table, like policy); only the
+def _migration_axes(search: dict, roles: List[str], params=MIGRATION_PARAMS) -> Dict[str, list]:
+    """Policy parameter lists ([search] or every role's table, like policy); only the
     parameters the spec names (absent ones take run.v2's defaults)."""
     axes = {}
-    for k in MIGRATION_PARAMS:
+    for k in params:
         if k in search:
             vals = _as_list(search[k])
         else:
@@ -154,7 +154,15 @@ def _migration_axes(search: dict, roles: List[str]) -> Dict[str, list]:
         if not vals:
             raise PlanError(f"{k}: empty list")
         for v in vals:
-            if k == "max_concurrent_migrations_per_source":
+            if k == "rebalance":
+                ok = v in ("none", "spothedge")
+            elif k == "od_fallback":
+                ok = isinstance(v, bool)
+            elif k in OPF_PARAMS:
+                ok = type(v) in (int, float) and math.isfinite(v) and (
+                    v >= 0 if k == "rebalance_cooldown_s" else
+                    0 < v <= 1 if k == "rebalance_budget_frac" else v > 0)
+            elif k == "max_concurrent_migrations_per_source":
                 ok = v == "inf" or (isinstance(v, int) and not isinstance(v, bool) and v >= 1)
             elif k == "migration_mode":
                 ok = v in MIGRATION_MODES
@@ -169,24 +177,23 @@ def _migration_axes(search: dict, roles: List[str]) -> Dict[str, list]:
                 raise PlanError(f"{k} {v!r}: invalid value")
         # Infinity travels as "inf" (candidate keys hold finite numbers only; run.v2 reads both).
         axes[k] = ["inf" if v == "inf" or (isinstance(v, float) and math.isinf(v)) else
-                   float(v) if k in ("migration_setup_s", "safety_s", "p_finish", "replan_s", "lambda") else v
+                   float(v) if k in ("migration_setup_s", "safety_s", "p_finish", "replan_s", "lambda", *OPF_PARAMS[1:-1]) else v
                    for v in vals]
     return axes
 
 
-def _policy_tables(search: dict, roles: List[str]) -> List[dict]:
-    """Candidate-level choices: policy × replace_at (replace_at only for drain / replay /
-    migrate_all; absent from the table when the spec does not sweep it, so existing candidate ids
-    are unchanged) × the migration-parameter axes (migration policies only, each policy only the
-    parameters it reads (POLICY_PARAMS), as `policy_params`)."""
+def _policy_tables(search: dict, roles: List[str], *, availability: bool = False) -> List[dict]:
+    """Expand each policy over only the candidate-level axes it reads."""
     ras = _replace_ats(search, roles)
-    axes = _migration_axes(search, roles)
+    axes = _migration_axes(search, roles, MIGRATION_PARAMS + OPF_PARAMS)
+    opf_enabled = availability or any(k in axes for k in OPF_PARAMS)
     out = []
     for pol in _policies(search, roles):
-        base = [{"policy": pol}] if ras is None or pol not in REPLACE_AT_POLICIES else \
+        replace = pol in REPLACE_AT_POLICIES and (pol != "overprovision_fallback" or opf_enabled)
+        base = [{"policy": pol}] if ras is None or not replace else \
             [{"policy": pol, "replace_at": ra} for ra in ras]
         names = sorted(k for k in axes if k in POLICY_PARAMS.get(pol, ()))
-        if pol not in MIGRATION_POLICIES or not names:
+        if not names:
             out.extend(base)
             continue
         for t in base:
@@ -239,7 +246,7 @@ def enumerate_candidates(spec: dict, ctx: Context, *, shapes: Optional[List[S3.S
         return cache[rc]
 
     for roles in role_sets:
-        policies = _policy_tables(search, list(roles))
+        policies = _policy_tables(search, list(roles), availability=_availability_configured(spec))
         if roles == ("aggregated",):
             for rc in _role_choices("aggregated", search["aggregated"], family):
                 for pol in policies:
@@ -269,9 +276,14 @@ def enumerate_candidates(spec: dict, ctx: Context, *, shapes: Optional[List[S3.S
     return out
 
 
+def _availability_configured(spec: dict) -> bool:
+    env = spec.get("environment", {})
+    return bool((env.get("unavailable") or {}).get("params") or (spec.get("outputs") or {}).get("fleet_mix"))
+
+
 def _policy_index(spec: dict) -> Dict[str, int]:
     roles = [r for r in S3.ROLES if r in spec["search"]]
-    return {S3.policy_label(t): i for i, t in enumerate(_policy_tables(spec["search"], roles))}
+    return {S3.policy_label(t): i for i, t in enumerate(_policy_tables(spec["search"], roles, availability=_availability_configured(spec)))}
 
 
 def shape_table(spec: dict, ctx: Context) -> Tuple[List[S3.Shape], List[str]]:
@@ -299,7 +311,7 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
         raise PlanError("[search]: either aggregated or prefill+decode, not both")
     if roles not in (["aggregated"], ["prefill", "decode"]):
         raise PlanError("[search] needs [search.aggregated] or [search.prefill] + [search.decode]")
-    policies = _policy_tables(search, roles)
+    policies = _policy_tables(search, roles, availability=_availability_configured(spec))
     headroom = S3.fleet_mode(search, roles[0]) == "headroom"
     if headroom and sizing is None:
         raise PlanError("fleet.mode = 'headroom': plan --stage main needs --sizing sizing.json "

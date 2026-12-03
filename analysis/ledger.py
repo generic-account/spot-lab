@@ -115,6 +115,31 @@ def summary_columns(s: dict) -> dict:
     out["daily"] = json.dumps(s.get("daily") or [], separators=(",", ":"))
     out["per_pool"] = json.dumps(s.get("per_pool") or {}, separators=(",", ":"), sort_keys=True)
     out["event"] = json.dumps(s.get("event"), separators=(",", ":"))
+    stream = s.get("event_stream")
+    if stream is not None:
+        out["event_stream_sha256"] = stream.get("sha256")
+    fleet_mix = s.get("fleet_mix")
+    if fleet_mix is not None:
+        fallback = 0.0
+        counts = dict.fromkeys(("prespin_started", "committed", "abandoned", "drained", "drain_timeouts"), 0)
+        for role in ("aggregated", "prefill", "decode"):
+            mix = fleet_mix.get(role)
+            if mix is None:
+                continue
+            out[f"realized_spot_share_{role}"] = mix.get("realized_spot_share")
+            out[f"deficit_s_{role}"] = mix.get("deficit_s")
+            fallback += mix.get("od_fallback_instance_s", 0.0)
+            for name, count in (mix.get("rebalance") or {}).items():
+                if name in counts:
+                    counts[name] += count
+        out["od_fallback_instance_s"] = fallback
+        out.update({f"rebalance_{name}": count for name, count in counts.items()})
+    subwindows = s.get("subwindows")
+    if subwindows is not None:
+        out["subwindow_s"] = subwindows.get("subwindow_s")
+        out["subwindow_residual_cost"] = subwindows.get("residual_cost")
+        # Keep arbitrary-length window series as JSON, just like daily blocks.
+        out["subwindows"] = json.dumps(subwindows.get("items", []), separators=(",", ":"))
     return out
 
 
@@ -185,6 +210,19 @@ def _meta_columns(meta: dict) -> dict:
     return out
 
 
+def availability_columns(meta: dict, cfg: dict) -> dict:
+    unavailable = (cfg.get("environment") or {}).get("unavailable") or {}
+    if unavailable.get("params"):
+        return {
+            "availability_scale": unavailable.get("scale", 1.0),
+            "availability_params_sha": unavailable.get("params_sha256"),
+            "availability_trigger": unavailable.get("trigger", meta.get("availability_trigger", "reference_loss")),
+        }
+    if (cfg.get("outputs") or {}).get("fleet_mix"):
+        return {"availability_scale": 0.0, "availability_params_sha": None, "availability_trigger": None}
+    return {k: meta[k] for k in ("availability_scale", "availability_params_sha", "availability_trigger") if k in meta}
+
+
 def row_for_run(run_dir: Path, entry: Optional[dict] = None) -> dict:
     entry = entry or {}
     row = {
@@ -229,6 +267,7 @@ def row_for_run(run_dir: Path, entry: Optional[dict] = None) -> dict:
         row.update(candidate_columns(cfg["candidate"], cfg.get("roles") or {}))
     if cfg:
         row.update(config_columns(cfg))
+    row.update(availability_columns(meta, cfg))
     rc = clusters_for_run(run_dir)
     row["recovery"] = json.dumps(rc, separators=(",", ":")) if rc is not None else None
     if rc is not None:
@@ -338,6 +377,7 @@ def build(runs_dir: Path, plan_dir: Optional[Path] = None, *, rebill: bool = Tru
                    "reason": e.get("reason") or "", "run_dir": None, "run_id": None}
             meta = e.get("meta") or {}
             row.update(_meta_columns(meta))
+            row.update(availability_columns(meta, {}))
             for k in ("experiment", "mode", "rep", "split"):
                 row[k] = meta.get(k)
             rows.append(row)

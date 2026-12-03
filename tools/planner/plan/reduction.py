@@ -9,7 +9,7 @@ from typing import Dict, List, Tuple
 
 from .. import search3 as S3
 from ..ids import canonical_json
-from .common import MIGRATION_PARAMS, PlanError, _as_list
+from .common import MIGRATION_PARAMS, OPF_PARAMS, PlanError, _as_list
 from .candidates import Candidate, _policies, _policy_index, _replace_ats
 
 
@@ -100,7 +100,7 @@ def apply_reduction(cands: List[Candidate], spec: dict, rules: List[dict]) -> Tu
             def match(c: Candidate) -> bool:
                 if f in ("policy", "pd_ratio", "replace_at"):
                     return f not in c.table or c.table.get(f) == v
-                if f in MIGRATION_PARAMS:
+                if f in MIGRATION_PARAMS + OPF_PARAMS:
                     pp = c.table.get("policy_params") or {}
                     return f not in pp or _inf_word(pp[f]) == v
                 vals = [rc.table().get(f) for rc in c.roles.values()]

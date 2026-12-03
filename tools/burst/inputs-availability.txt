@@ -1,0 +1,2 @@
+# Add this manifest to stage_inputs.sh for availability experiments.
+env/availability/
