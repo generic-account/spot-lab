@@ -83,3 +83,19 @@ SpotLab V-CAP configs must match the launch's `max_num_seqs=33` and
 harness must hold the listed decode/prefill composition and record scheduler
 passes. Prefills exceeding the 8,192-token budget span multiple passes, and
 mixed passes share that budget with the decode requests.
+
+## Mixed-step routing probe (cp.md §4.3 C1, OQ 13)
+
+`mix_routing_probe.py` makes a few dozen step-time queries in one process
+through the pinned AISim's `ForwardPassMetrics` path, which `AisimPricer`
+also uses. It shows whether a mixed prefill+decode step responds to decode KV.
+The MLA models are Kimi-K2.5 and DeepSeek-V3; Llama-3.1-70B is the GQA control.
+
+```bash
+AICONFIGURATOR_SYSTEMS_PATH=data/vendor/aisim_data_cache/systems/<local-...> \
+AISIM_DATA_OFFLINE=1 .venvs/aisim/bin/python tools/validation/cp/mix_routing_probe.py
+```
+
+At the pin, both MLA models' mixed steps are constant across decode context
+1k–256k, and the GQA control's rises 98%. S1-A4 turns these cells into its
+regression test.
