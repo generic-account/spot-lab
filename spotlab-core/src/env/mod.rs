@@ -19,7 +19,10 @@ pub mod stats;
 pub mod trace;
 pub mod victim;
 
-pub use availability::{AlwaysAvailable, LaunchParams, UnavailFallback, WindowStart, Windowed, WindowedSpec};
+pub use availability::{
+    norm_ppf, AlwaysAvailable, DurationDist, LaunchParams, Opener, Overlap, Trigger, UnavailFallback,
+    WindowParams, WindowStart, Windowed, WindowedSpec,
+};
 pub use conditioned::{ec_age, ec_event_id, ec_pick_composition, ec_t0, EventConditioned};
 pub use fit::{
     FitV2, SeverityByRegime, SeverityDist, Shape, ShapeOverrides, DAY_S, SEV_MEAN_FLOOR,

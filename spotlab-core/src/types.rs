@@ -417,8 +417,144 @@ pub enum LaunchDecision {
     Now,
     /// Launch scheduled at `t`.
     At(Time),
-    /// Refused; the policy may retry or fall back after `until`.
-    Unavailable { until: Time },
+    /// Refused; the policy may retry or fall back after `until`. For a window refusal `until` is
+    /// the true end of the merged window containing `t` (the driver may convert it to a probe
+    /// time); `window_event` is the opener the refusal is attributed to (availability.md §3.3:
+    /// the opener whose raw interval contains `t` with the latest end, ties lowest event id), or
+    /// `None` for legacy windows, caps and draws.
+    Unavailable {
+        until: Time,
+        reason: UnavailReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_event: Option<EventId>,
+    },
+}
+
+/// Why an availability model refused a launch (docs/design/availability.md §4.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnavailReason {
+    /// The pool is inside an unavailability window.
+    Window,
+    /// `cap_to` capacity cap reached.
+    Cap,
+    /// The keyed per-market launch-success draw failed.
+    LaunchDraw,
+    /// On-demand launch refused while the same type|zone spot pool is in a window
+    /// (`launch.on_demand.in_spot_window`).
+    OdInSpotWindow,
+}
+
+/// Duration parameter-set id of a windowed availability model (e.g. `"pooled"`).
+pub type SetId = String;
+
+/// What an availability model did with one pool event (availability.md §4.3). Serializes as the
+/// `pool_event` row's `details.window` (§5): `{"outcome": "opened", "start_s", "end1_s", "end_s",
+/// "d_s", "u", "set"}`, `{"outcome": "suppressed", "open_until_s"}`, `{"outcome":
+/// "not_triggered"}` or `{"outcome": "not_applicable"}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum WindowOutcome {
+    /// `AlwaysAvailable`, legacy windowed forms, and `cap_to` events.
+    NotApplicable,
+    /// The trigger draw did not fire.
+    NotTriggered,
+    /// Triggered while an opener is open at scale 1 (`no_extend`); `open_until` is that
+    /// opener's scale-1 end.
+    Suppressed {
+        #[serde(rename = "open_until_s")]
+        open_until: Time,
+    },
+    /// A new opener with raw interval `[start, end)` at the configured scale. `end1` is its
+    /// scale-1 end, `d_s` the unscaled duration, `u` the duration draw and `set` the parameter
+    /// set (both `None` for an explicit event `unavailable_s`).
+    Opened {
+        #[serde(rename = "start_s")]
+        start: Time,
+        #[serde(rename = "end1_s")]
+        end1: Time,
+        #[serde(rename = "end_s")]
+        end: Time,
+        d_s: f64,
+        u: Option<f64>,
+        set: Option<SetId>,
+    },
+}
+
+/// Merged-union coverage of one pool's unavailability windows (availability.md rev. 4 §4.3).
+/// Openers arrive with nondecreasing `start`, so only the last merged segment (`cur`) can still
+/// grow; closed segments end before a later start ≤ `sim_end`, so their run-scope length needs
+/// no `sim_end` clip.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoverageAcc {
+    /// `(t_warm, t_end)`, fixed at construction.
+    costed: (Time, Time),
+    /// Open merged segment `[s, e)`.
+    cur: Option<(Time, Time)>,
+    /// Closed segments ∩ `[t_warm, t_end)`.
+    closed_window_s: f64,
+    /// Closed segments ∩ `[0, ∞)`.
+    closed_run_s: f64,
+}
+
+/// Coverage of one pool in both scopes (`summary.availability.per_pool[pool].coverage_s_*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CoverageTotals {
+    /// Merged union ∩ `[t_warm, t_end)`.
+    pub coverage_s_window: f64,
+    /// Merged union ∩ `[0, sim_end]`.
+    pub coverage_s_run: f64,
+}
+
+fn clip_len(s: Time, e: Time, lo: Time, hi: Time) -> f64 {
+    (e.min(hi) - s.max(lo)).max(0.0)
+}
+
+impl CoverageAcc {
+    /// An empty accumulator for the costed window `(t_warm, t_end)`.
+    pub fn new(costed: (Time, Time)) -> Self {
+        CoverageAcc {
+            costed,
+            cur: None,
+            closed_window_s: 0.0,
+            closed_run_s: 0.0,
+        }
+    }
+
+    /// Add the raw interval `[start, end)` (empty intervals are ignored). If `cur` is `None` or
+    /// `start > cur.e`, `cur` is closed into both sums and replaced; otherwise
+    /// `cur.e = max(cur.e, end)`.
+    pub fn add(&mut self, start: Time, end: Time) {
+        if end <= start {
+            return;
+        }
+        match self.cur {
+            Some((s, e)) if start <= e => {
+                debug_assert!(start >= s, "coverage intervals must arrive in start order");
+                self.cur = Some((s, e.max(end)));
+            }
+            Some((s, e)) => {
+                self.closed_window_s += clip_len(s, e, self.costed.0, self.costed.1);
+                self.closed_run_s += clip_len(s, e, 0.0, f64::INFINITY);
+                self.cur = Some((start, end));
+            }
+            None => self.cur = Some((start, end)),
+        }
+    }
+
+    /// Totals with `cur` clipped to each scope.
+    pub fn totals(&self, sim_end: Time) -> CoverageTotals {
+        let (w, r) = self.cur.map_or((0.0, 0.0), |(s, e)| {
+            (
+                clip_len(s, e, self.costed.0, self.costed.1),
+                clip_len(s, e, 0.0, sim_end),
+            )
+        });
+        CoverageTotals {
+            coverage_s_window: self.closed_window_s + w,
+            coverage_s_run: self.closed_run_s + r,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

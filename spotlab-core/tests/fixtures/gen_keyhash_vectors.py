@@ -25,6 +25,10 @@ CASES = [
     (5, ["été", "漢字", "\U0001F600"]),
     (31, [0, "0", 0]),
     (1 << 40, ["splice", 3]),
+    # availability.md §3.8: trigger, shock-coupled trigger, on-demand-in-spot-window families.
+    (42, ["unavail_trigger", "p5.48xlarge|us-east-1a|spot", 7]),
+    (42, ["unavail_trigger", "@shock", 2**63 + 5]),
+    (42, ["od_in_window", "p5.48xlarge|us-east-1a|on_demand", "active:aggregated", 0, 2]),
 ]
 
 out = []

@@ -1097,7 +1097,7 @@ fn overprovision_fallback_on_demand_when_spot_unavailable() {
         ..Fx::default()
     };
     let mut d = driver(f, Box::new(OverprovisionFallback::new(true)));
-    d.avail = Box::new(Windowed::new(WindowedSpec { nominal_lead_s: 120.0, window_start: spotlab_core::env::WindowStart::Kill, fallback: Default::default(), spot: Default::default(), on_demand: Default::default(), respect_cap: true }, 42).unwrap());
+    d.avail = Box::new(Windowed::new(WindowedSpec { nominal_lead_s: 120.0, window_start: spotlab_core::env::WindowStart::Kill, fallback: Default::default(), spot: Default::default(), on_demand: Default::default(), respect_cap: true, params: None, od_in_spot_window: None }, 42, (0.0, f64::INFINITY)).unwrap());
     let d = d.run().unwrap().driver;
     let r = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
     assert_eq!(r.phys.market, Market::OnDemand);
@@ -1593,7 +1593,7 @@ fn causes_on_launch_promote_and_retried_launch() {
         ..Fx::default()
     };
     let mut d = driver(f, Box::new(Drain::default()));
-    d.avail = Box::new(Windowed::new(WindowedSpec { nominal_lead_s: 120.0, window_start: spotlab_core::env::WindowStart::Kill, fallback: Default::default(), spot: Default::default(), on_demand: Default::default(), respect_cap: true }, 42).unwrap());
+    d.avail = Box::new(Windowed::new(WindowedSpec { nominal_lead_s: 120.0, window_start: spotlab_core::env::WindowStart::Kill, fallback: Default::default(), spot: Default::default(), on_demand: Default::default(), respect_cap: true, params: None, od_in_spot_window: None }, 42, (0.0, f64::INFINITY)).unwrap());
     let d = d.run().unwrap().driver;
     let refused = d.instance_events().iter().find(|e| e.kind == "launch_unavailable").unwrap();
     assert_eq!(refused.event_id, Some(EventId(3)));

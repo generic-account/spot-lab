@@ -113,6 +113,9 @@ Test vectors (`U(n)` integer, `"s"` string):
 | Speculative acceptance | `keyed_uniform(rep_seed, ["spec", S(request_id), U(n_out), U(i)])`: draft `i` of the pass verified when the request had `n_out` output tokens; accepted while the draw is `< a_i` (docs/design/specdec.md §3.4). IL ports the functions in `src/simulation/keyed.rs`. |
 | Trace jitter (adapters) | `keyed_uniform(seed, ["trace_jitter", source_pool, U(tick), U(j)])` |
 | Environment generator stream | `key_hash(rep_seed, ["envgen", pool])` |
+| Window duration (availability) | `keyed_uniform(rep_seed, ["unavail", pool, U(event_id)])`; with `shock_coupled` and a `shock_id`: `["unavail", "@shock", U(shock_id)]` (docs/design/availability.md §3.2) |
+| Window trigger (availability) | `keyed_uniform(rep_seed, ["unavail_trigger", pool, U(event_id)])`; with `shock_coupled` and a `shock_id`: `["unavail_trigger", "@shock", U(shock_id)]`. Vector: seed 42, `["unavail_trigger","p5.48xlarge\|us-east-1a\|spot",U(7)]` → `0xe8e658f1ed0ed770`, 0.9097648230209032 (availability.md §3.1) |
+| On-demand launch during a spot window | `keyed_uniform(seed, ["od_in_window", pool, key_ns, U(slot), U(attempt)])`, pool = the on-demand launch's pool; vectors in `spotlab-core/tests/fixtures/keyhash_vectors.json` (availability.md §3.5) |
 
 **Seed plumbing.** Every family's `seed` is `rep_seed = key_hash(seed_base, ["rep", U(i)])`, never a run id or candidate id. Selection reps are i ∈ [0, n_selection); held-out reps are [n_selection, n_selection + n_heldout).
 
@@ -1230,7 +1233,13 @@ pub struct PoolEvent { pub id: EventId, pub t: Time, pub pool: PoolKey, pub seve
                        pub unavailable_s: Option<f64>, pub shock_id: Option<u64> }
 pub struct InstanceSlot { pub instance: InstanceId, pub pool: PoolKey, pub key_ns: KeyNs, pub slot: u32, pub age_s: f64 }
 pub struct LaunchKey { pub seed: u64, pub pool: PoolKey, pub key_ns: KeyNs, pub slot: u32, pub attempt: u32 }
-pub enum LaunchDecision { Now, At(Time), Unavailable { until: Time } }
+pub enum UnavailReason { Window, Cap, LaunchDraw, OdInSpotWindow }
+pub enum LaunchDecision { Now, At(Time),
+    Unavailable { until: Time, reason: UnavailReason, window_event: Option<EventId> } }  // window_event skip-serialized when None
+pub enum WindowOutcome { NotApplicable, NotTriggered, Suppressed { open_until: Time },   // serde: tag "outcome"; details.window form
+    Opened { start: Time, end1: Time, end: Time, d_s: f64, u: Option<f64>, set: Option<SetId> } }  // u/set None for explicit unavailable_s
+pub struct CoverageAcc { /* private: costed, cur, closed_window_s, closed_run_s (availability.md §4.3) */ }
+pub struct CoverageTotals { pub coverage_s_window: f64, pub coverage_s_run: f64 }
 
 pub trait EventStream: Send {                                   // exogenous: pure function of (spec, seed)
     type Event;
@@ -1247,8 +1256,10 @@ pub trait VictimModel: Send {
     fn crn_keys(&self) -> &'static str;
 }
 pub trait Availability: Send {
-    fn on_event(&mut self, ev: &PoolEvent);
+    fn on_event(&mut self, ev: &PoolEvent) -> WindowOutcome;
     fn can_launch(&mut self, t: Time, key: &LaunchKey, live_in_pool: u32) -> LaunchDecision;
+    fn coverage(&self, _pool: &PoolKey, _sim_end: Time) -> Option<CoverageTotals> { None }
+    fn info(&self) -> serde_json::Value { serde_json::Value::Null }
 }
 // Stationary statistics for arch §6.4 come from an environment-only simulation reusing the same components:
 pub struct ReferenceStats { pub r_k: std::collections::BTreeMap<u32, f64>,          // shock-cluster rates by total victims k

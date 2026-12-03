@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::types::{
-    Bill, Endpoint, FailedInfo, InstanceId, InstanceSlot, InstanceView, LaunchDecision, LaunchKey,
+    Bill, CoverageTotals, Endpoint, FailedInfo, InstanceId, InstanceSlot, InstanceView, LaunchDecision, LaunchKey,
     LaunchOutcome, LaunchRequest, Market, MigrationId, MigrationReport, Notice, Outcome, Peek,
-    PhysicalInstance, PoolEvent, PoolKey, RequestId, RequestProgress, RunningView, Time, WorkerRef,
+    PhysicalInstance, PoolEvent, PoolKey, RequestId, RequestProgress, RunningView, Time, WindowOutcome, WorkerRef,
 };
 use crate::workload::Release;
 
@@ -42,10 +42,21 @@ pub trait VictimModel: Send {
     fn crn_keys(&self) -> &'static str;
 }
 
-/// Capacity availability model (§5.2).
+/// Capacity availability model (§5.2; docs/design/availability.md §4.3).
 pub trait Availability: Send {
-    fn on_event(&mut self, ev: &PoolEvent);
+    /// Feed one pool event (in time order); reports what the model did with it.
+    fn on_event(&mut self, ev: &PoolEvent) -> WindowOutcome;
     fn can_launch(&mut self, t: Time, key: &LaunchKey, live_in_pool: u32) -> LaunchDecision;
+    /// Merged-union window coverage of `pool` in both scopes, with the run scope clipped to
+    /// `[0, sim_end]`. `None` for models without episode windows (always-available, legacy
+    /// windowed forms).
+    fn coverage(&self, _pool: &PoolKey, _sim_end: Time) -> Option<CoverageTotals> {
+        None
+    }
+    /// Resolved model facts for the manifest (`Null` when there are none).
+    fn info(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
 }
 
 /// Stationary statistics for arch §6.4, from an environment-only simulation.
