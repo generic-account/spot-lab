@@ -164,7 +164,7 @@ case "$subcommand" in
         rc=0
         rust_tests --timings 2>&1 | tee "$BURST_OUT/rust-tests.log" || rc=1
         cp -f -- "$CARGO_TARGET_DIR"/cargo-timings/cargo-timing.html "$BURST_OUT/" 2>/dev/null || true
-        "$python" -m pytest -q tools/tests analysis/tests --durations=40 2>&1 | tee "$BURST_OUT/pytest-durations.txt" || rc=1
+        "$python" -m pytest -q -n auto tools/tests analysis/tests --durations=40 2>&1 | tee "$BURST_OUT/pytest-durations.txt" || rc=1
         exit "$rc"
         ;;
     test-py)
