@@ -1,7 +1,9 @@
 """analysis.outputs (design outputs.md §7, WP A) against the WP S fixture (schemas.md §6.7.7)."""
 import json
 import math
+import os
 import shutil
+from pathlib import Path
 import warnings
 
 import numpy as np
@@ -269,16 +271,25 @@ def test_ttft_parts_only_single_attempt():
 
 def test_frontier_points():
     req = O.load_requests(RUNS, [A, B])
+    fl = O.load_timeseries(RUNS, "fleet", [A, B])
     ro = O.load_timeseries(RUNS, "role", [A, B])
-    f = O.frontier_points(req, ro, gpus={A: 16, B: 16}).set_index("run_id")
+    f = O.frontier_points(req, fl, gpus={A: 16, B: 16}, ts_role=ro).set_index("run_id")
     w0, w1 = _summary(A)["window"]
     assert f.loc[A, "window_s"] == pytest.approx(w1 - w0)
+    for run in (A, B):
+        w = fl[(fl.run_id == run) & fl.in_window]
+        secs = float((w.t_hi - w.t_lo).sum())
+        assert f.loc[run, "tok_s_per_gpu"] == pytest.approx(w.committed_tokens.sum() / secs / 16)
     r = req[(req.run_id == A) & req.counted]
     assert f.loc[A, "delivered_tok_s_per_gpu"] == pytest.approx(r.delivered_tokens.sum() / (w1 - w0) / 16)
     done = r[(r.status == "completed") & r.tpot_s.notna()]
     assert f.loc[A, "user_tok_s_p50"] == pytest.approx(np.median(1.0 / done.tpot_s.astype("float64")))
-    dec = ro[(ro.run_id == B) & ro.in_window & (ro.role == "decode")]
-    assert f.loc[B, "output_tokens"] == dec.output_tokens.sum()
+    # scheduled work: all roles (P/D first tokens are emitted on prefill)
+    wb = ro[(ro.run_id == B) & ro.in_window]
+    assert f.loc[B, "scheduled_tokens"] == wb.output_tokens.sum()
+    assert wb[wb.role == "decode"].output_tokens.sum() < f.loc[B, "committed_tokens"] <= f.loc[B, "scheduled_tokens"]
+    with pytest.raises(ValueError):
+        O.frontier_points(req, ro, gpus=16)  # ts_role in the ts_fleet slot
 
 
 def test_join_and_errors():
@@ -427,15 +438,6 @@ def test_outputs_index_and_compact_cli(tmp_path, capsys):
     st = {s["column"]: s for s in a.loc["ts_fleet", "stats"]}
     fl = S.read_table(runs / A / "ts_fleet.parquet")
     assert st["t_lo"]["min"] == 0.0 and st["t_hi"]["max"] == max(fl["t_hi"].to_pylist()) and st["t_lo"]["null_count"] == 0
-    # the loaders use the index, and fall back to outputs.json for a run changed since
-    assert O.load_requests(runs).groupby("run_id").size().to_dict() == {A: 30, B: 5, C: 30}
-    o = json.loads((runs / A / "outputs.json").read_text())
-    o["slo_names"] = ["interactive"]
-    (runs / A / "outputs.json").write_text(json.dumps(o))
-    assert O._read_index_file(runs).keys() == {B, C}
-    assert "slo_fail_relaxed" in O.load_requests(runs, [B]).columns
-    shutil.rmtree(runs / A)
-    shutil.copytree(RUNS / A, runs / A)
 
     out = tmp_path / "compact"
     assert main(["outputs", "compact", str(runs), "--out", str(out), "--tables", "requests,ts_role"]) == 0
@@ -444,5 +446,268 @@ def test_outputs_index_and_compact_cli(tmp_path, capsys):
     assert (out / "requests" / f"run_id={A}").is_dir() and not (out / "flows").exists()
     want = O.load_requests(runs).sort_values(["run_id", "copy", "req_id"]).reset_index(drop=True)
     got = req.sort_values(["run_id", "copy", "req_id"]).reset_index(drop=True)[want.columns]
-    got["run_id"] = got["run_id"].astype(str)
     pd.testing.assert_frame_equal(got, want, check_dtype=False, check_categorical=False)
+
+
+# ------------------------------------------------------------------------------ G1 review regressions (Neon, 0e8e4c3)
+def _copy(tmp_path):
+    runs = tmp_path / "runs"
+    shutil.copytree(RUNS, runs, ignore=shutil.ignore_patterns("__pycache__"))
+    return runs
+
+
+def _index(runs):
+    return [json.loads(l) for l in (runs / "index.jsonl").read_text().splitlines()]
+
+
+def _write_index(runs, idx):
+    (runs / "index.jsonl").write_text("".join(json.dumps(e) + "\n" for e in idx))
+
+
+def test_g1_01_sizing_probes_stay_excluded(tmp_path):
+    from analysis import ledger as L
+
+    runs = _copy(tmp_path)
+    idx = _index(runs)
+    idx[0]["meta"]["stage"] = "sizing"  # pk_a: a sizing probe outside the (absent) main plan
+    _write_index(runs, idx)
+    assert A not in set(L.build(runs)["run_id"])
+    assert A not in set(O.runs_table(runs)["run_id"])
+    assert A not in set(O.load_requests(runs)["run_id"])
+    assert A not in set(O.load_timeseries(runs, "role")["run_id"])
+    assert A not in set(O.read_index(O.write_index(runs).parent)["run_id"])
+    assert A not in set(O.compact_dataset(_compacted(runs, tmp_path / "c"), "requests").to_table()["run_id"].to_pylist())
+
+
+def _compacted(runs, out, tables=("requests",)):
+    O.compact(runs, out, list(tables))
+    return out
+
+
+def test_g1_02_filter_sees_rescaled_and_derived_values(tmp_path):
+    runs = _with_siblings(tmp_path)
+    sb = "pk_b+rebill:candB_spotdec"
+    rep = O.load_timeseries(runs, "role", ["pk_b"])
+    sib = O.load_timeseries(runs, "role", [sb])
+    d_rep, d_sib = rep[rep.role == "decode"].cost_total_usd, sib[sib.role == "decode"].cost_total_usd
+    thr = float((d_rep[d_rep > 0].min() + d_sib[d_sib > 0].max()) / 2)
+    assert d_sib.max() < thr < d_rep[d_rep > 0].min()  # the scenario: rep passes, sibling does not
+    f = (ds.field("role") == "decode") & (ds.field("cost_total_usd") > thr)
+    assert len(O.load_timeseries(runs, "role", [sb], filter=f)) == 0
+    assert len(O.load_timeseries(runs, "role", ["pk_b"], filter=f)) == (d_rep > thr).sum()
+    # filters on derived columns (ts_role / ts_replica)
+    for scope in ("role", "replica"):
+        a = O.load_timeseries(RUNS, scope, [A], filter=ds.field("in_window"))
+        b = O.load_timeseries(RUNS, scope, [A], window_only=True)
+        pd.testing.assert_frame_equal(a, b, check_dtype=False)
+        assert len(O.load_timeseries(RUNS, scope, [A], filter=ds.field("dt_s") < 10)) > 0
+
+
+def _second_rep(runs):
+    """A second replication of run A (same candidate, identical data) under pk_a2."""
+    a2 = "a0000000000000a2"
+    shutil.copytree(runs / A, runs / a2)
+    idx = _index(runs)
+    e = dict(idx[0], planner_key="pk_a2", run_id=a2, dir=a2, meta=dict(idx[0]["meta"], rep=1))
+    _write_index(runs, idx + [e])
+    return a2
+
+
+def test_g1_03_frontier_sums_windows_across_reps(tmp_path):
+    runs = _copy(tmp_path)
+    _second_rep(runs)
+    req = O.load_requests(runs, ["pk_a", "pk_a2"], join=["candidate_key"])
+    fl = O.load_timeseries(runs, "fleet", ["pk_a", "pk_a2"])
+    ro = O.load_timeseries(runs, "role", ["pk_a", "pk_a2"])
+    one = O.frontier_points(req[req.planner_key == "pk_a"], fl[fl.planner_key == "pk_a"], 16,
+                            ts_role=ro[ro.planner_key == "pk_a"]).iloc[0]
+    both = O.frontier_points(req, fl, 16, by=["candidate_key"], ts_role=ro).iloc[0]
+    assert both["n_runs"] == 2 and both["window_s"] == pytest.approx(2 * one["window_s"])
+    for c in ("tok_s_per_gpu", "delivered_tok_s_per_gpu", "scheduled_tok_s_per_gpu", "user_tok_s_p50"):
+        assert both[c] == pytest.approx(one[c])
+    assert both["window_s"] == pytest.approx(140.0)
+
+
+def test_g1_04_runs_table_selection_roundtrip(tmp_path):
+    runs = _copy(tmp_path)
+    idx = _index(runs)
+    idx.append({"planner_key": "pk_skip", "run_id": None, "dir": None, "status": "skipped", "reason": "ff infeasible",
+                "meta": {"candidate_key": "candS", "mode": "long_horizon"}})
+    idx[1]["status"] = "infeasible"  # pk_b: its sibling has no data
+    idx[1]["meta"]["ff_siblings"] = [{"candidate_key": "candB2", "table": {"policy": "drain"}}]
+    _write_index(runs, idx)
+    for name in ("d0000000000000d4", "e0000000000000e5"):  # two unindexed run dirs
+        shutil.copytree(RUNS / A, runs / name)
+    rt = O.runs_table(runs)
+    assert {"pk_skip", "pk_b+rebill:candB2"} <= set(rt.planner_key.dropna())
+    req = O.load_requests(runs, rt)
+    assert set(req.run_id) == {A, B, C, "d0000000000000d4", "e0000000000000e5"}
+    assert len(O.load_requests(runs, ["pk_skip", "pk_b+rebill:candB2"])) == 0
+    j = O.load_requests(runs, ["pk_a", "d0000000000000d4"], join=True)
+    assert len(j) == 60 and j.groupby("run_id").size().to_dict() == {A: 30, "d0000000000000d4": 30}
+    assert j.loc[j.run_id == A, "candidate_key"].eq("candA").all()
+    with pytest.raises(KeyError):
+        O.load_requests(runs, ["pk_unknown"])
+
+
+def test_g1_05_aggregates_do_not_merge_siblings(tmp_path):
+    runs = _with_siblings(tmp_path)
+    rt = O.runs_table(runs)
+    sel = rt[rt.source_run_id == A]
+    ro = O.load_timeseries(runs, "role", sel)
+    c = O.cost_by(ro).set_index("planner_key")
+    assert set(c.index) == {"pk_a", "pk_a+rebill:candA_allspot"}
+    assert c.loc["pk_a", "cost_total_usd"] == pytest.approx(O.cost_by(O.load_timeseries(runs, "role", [A]))
+                                                          .cost_total_usd.iloc[0])
+    req = O.load_requests(runs, sel)
+    att = O.slo_attainment(req, "interactive").set_index("planner_key")
+    n = O.slo_attainment(O.load_requests(runs, [A]), "interactive").n.iloc[0]
+    assert att.n.tolist() == [n, n]
+    ev = O.load_events(runs, sel)
+    fl = O.load_timeseries(runs, "fleet", [A])
+    al = O.event_aligned(fl, ev, "kill", (-20, 20))
+    assert len(al) == 4 and set(al.event_idx) == {0}
+    keyed = O.event_aligned(O.load_timeseries(runs, "fleet", sel), ev, "kill", (-20, 20))
+    assert keyed.groupby("planner_key").size().tolist() == [4, 4] and set(keyed.event_idx) == {0}
+
+
+def test_g1_06_timeseries_derived_columns_and_fleet_window():
+    ro = O.load_timeseries(RUNS, "role", [A], columns=["t_lo", "role", "dt_s", "in_window", "cost_total_usd"])
+    assert list(ro.columns) == ["run_id", "t_lo", "role", "dt_s", "in_window", "cost_total_usd"]
+    rp = O.load_timeseries(RUNS, "replica", [A], columns=["in_window"], window_only=True)
+    assert list(rp.columns) == ["run_id", "in_window"] and rp.in_window.all()
+    fl = O.load_timeseries(RUNS, "fleet", [A], columns=["transfer_usd"], window_only=True)
+    assert list(fl.columns) == ["run_id", "transfer_usd"]
+    assert fl.transfer_usd.sum() == pytest.approx(_summary(A)["bill"]["transfer"])
+
+
+def test_g1_07_sibling_candidate_columns_without_summary(tmp_path):
+    runs = _with_siblings(tmp_path)
+    for summary in (False, True):
+        rt = O.runs_table(runs, summary=summary).set_index("planner_key")
+        assert rt.loc["pk_a+rebill:candA_allspot", "aggregated_spot_fraction"] == 1.0
+        assert rt.loc["pk_a", "aggregated_spot_fraction"] == 0.5
+        assert rt.loc["pk_b+rebill:candB_spotdec", "decode_spot_fraction"] == 1.0
+
+
+def test_g1_08_compact_streams_and_drops_deleted_runs(tmp_path, monkeypatch):
+    runs = _copy(tmp_path)
+    seen = []
+    real = ds.write_dataset
+
+    def spy(data, *a, **k):
+        seen.append(type(data))
+        return real(data, *a, **k)
+
+    monkeypatch.setattr(ds, "write_dataset", spy)
+    out = _compacted(runs, tmp_path / "c", ("requests", "ts_role"))
+    assert seen[0] is not pa.Table and isinstance(seen[0], type) and issubclass(seen[0], ds.Dataset)
+    assert set(O.compact_dataset(out, "requests").to_table()["run_id"].to_pylist()) == {A, B, C}
+    shutil.rmtree(runs / B)
+    _write_index(runs, [e for e in _index(runs) if e["run_id"] != B])
+    _compacted(runs, out, ("requests", "ts_role"))
+    for t in ("requests", "ts_role"):
+        assert B not in set(O.compact_dataset(out, t).to_table()["run_id"].to_pylist())
+    assert not (out / "requests" / f"run_id={B}").exists()
+
+
+def test_g1_09_relative_runs_dir_absolute_entry_dirs(tmp_path, monkeypatch):
+    runs = _copy(tmp_path)
+    idx = _index(runs)
+    for e in idx:
+        e["dir"] = str((runs / e["dir"]).resolve())
+    _write_index(runs, idx)
+    monkeypatch.chdir(tmp_path)
+    req = O.load_requests("runs", [A, B])
+    assert set(req.run_id) == {A, B}
+    assert set(O.load_timeseries(Path("runs"), "role")["run_id"]) == {A, B}
+
+
+def test_g1_10_no_stale_outputs_cache(tmp_path):
+    runs = _copy(tmp_path)
+    O.write_index(runs)
+    p = runs / A / "outputs.json"
+    st = p.stat()
+    o = json.loads(p.read_text())
+    o["spotlab"] = "fixturX"  # same length, mtime preserved (cp -p style)
+    p.write_text(json.dumps(o, indent=2, sort_keys=True) + "\n")
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert p.stat().st_size == st.st_size
+    assert O.runs_table(runs).set_index("planner_key").loc["pk_a", "spotlab"] == "fixturX"
+    idx = O.read_index(O.write_index(runs).parent)
+    assert json.loads(idx[idx.run_id == A].outputs_json.iloc[0])["spotlab"] == "fixturX"
+    (runs / O.INDEX_FILE).write_text("corrupt")  # loaders never read the index
+    assert len(O.load_requests(runs, [A])) == 30
+
+
+def test_g1_11_frontier_keyed_req_unkeyed_series():
+    req = O.load_requests(RUNS, [A], join=True)
+    f = O.frontier_points(req, O.load_timeseries(RUNS, "fleet", [A]), gpus=16,
+                          ts_role=O.load_timeseries(RUNS, "role", [A]))
+    assert f.run_id.tolist() == [A] and f.tok_s_per_gpu.iloc[0] > 0
+
+
+def test_g1_12_recompute_slo_needs_threshold_columns():
+    req = O.load_requests(RUNS, [A], columns=["status", "input_tokens", "ttft_s"])
+    with pytest.raises(KeyError, match="tpot_s"):
+        O.recompute_slo(req, *O.slo_params(RUNS / A, "interactive"))
+    r = O.recompute_slo(req, 1.0, 0.0, math.inf, math.inf)  # TTFT-only SLO: fine
+    assert len(r) == 30
+
+
+def test_g1_13_miss_reason_nullable_mask():
+    req = O.load_requests(RUNS, [A])
+    req["slo_fail_interactive"] = req["slo_fail_interactive"].astype("UInt8")
+    req.loc[0, "slo_fail_interactive"] = pd.NA
+    mr = O.miss_reason(req, "interactive")
+    assert mr.iloc[0] == "unknown" and (mr.iloc[1:] != "unknown").all()
+
+
+def test_g1_14_no_ttft_split_on_partial_decomposition():
+    full = O.load_requests(RUNS, [A])
+    part = O.load_requests(RUNS, [A], columns=["status", "attempts", "recovery_path", "slo_fail_interactive", "buffer_s"])
+    mf, mp = O.miss_reason(full, "interactive"), O.miss_reason(part, "interactive")
+    assert (mf == "ttft:prefill").any()
+    assert not mp.str.contains(":buffer").any()
+    assert (mp[mf.str.startswith("ttft")] == mf[mf.str.startswith("ttft")].str.split(":").str[0]).all()
+    # retried requests (prefill_done unreliable) get no suffix either
+    retried = full[(full.attempts > 1)].assign(recovery_path=None)
+    assert not O.miss_reason(retried, "interactive").str.contains(":").any()
+
+
+def test_g1_15_load_events_empty_schema_and_string_kinds(tmp_path):
+    ev = O.load_events(RUNS, [A], kinds="kill")
+    assert ev.kind.tolist() == ["kill"]
+    e = O.load_events(RUNS, [B], kinds=["nothing"])
+    full = O.load_events(RUNS, [A])
+    assert list(e.columns) == list(full.columns) and len(e) == 0
+    assert list(full.columns).count("dst_instance") == 1 and list(full.columns).count("event_id") == 1
+    empty = tmp_path / "x"
+    empty.mkdir()
+    assert list(O.load_events(empty).columns) == list(full.columns)
+
+
+def test_g1_16_gpus_count_pp():
+    assert O._gpus_of({"aggregated": {"replicas": 2, "tp": 8, "pp": 2}}) == 32
+    assert O._gpus_of({"prefill": {"replicas": 1, "tp": 4}, "decode": {"replicas": 3, "tp": 2, "pp": 1}}) == 10
+
+
+def test_rebill_per_role_reconciles_ledger_and_series(tmp_path):
+    """P/D sibling with a different per-role factor: the ledger's scalar re-bill (per role, from
+    instances.jsonl) equals Σ in-window rescaled ts_role costs per category."""
+    from analysis import ledger as L
+
+    runs = _with_siblings(tmp_path)
+    sb = "pk_b+rebill:candB_spotdec"
+    rt = O.runs_table(runs).set_index("planner_key")
+    led = L.build(runs).set_index("planner_key")
+    ro = O.load_timeseries(runs, "role", [sb], window_only=True)
+    fl = O.load_timeseries(runs, "fleet", [sb], window_only=True)
+    for k in ("serving", "idle", "standby", "startup", "noticed", "refunded"):
+        assert ro[f"cost_{k}_usd"].sum() == pytest.approx(rt.loc[sb, f"bill_{k}"], rel=1e-9, abs=1e-12)
+        assert led.loc[sb, f"bill_{k}"] == pytest.approx(rt.loc[sb, f"bill_{k}"], rel=1e-12, abs=1e-12)
+    assert ro.cost_total_usd.sum() + fl.transfer_usd.sum() == pytest.approx(rt.loc[sb, "bill_total"], rel=1e-9)
+    # the fleet-wide ratio would not reconcile here (roles with different prices and factors)
+    a0 = 98.0 + 10.0
+    a1 = 98.0 + 10.0 * 0.4
+    assert rt.loc["pk_b", "bill_serving"] * a1 / a0 != pytest.approx(rt.loc[sb, "bill_serving"], rel=1e-6)

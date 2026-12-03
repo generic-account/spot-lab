@@ -511,7 +511,8 @@ def replica_counters(sc, wr, lo, hi, last):
     spans = [(r, sp) for r in sc["reqs"] for sp in r["spans"] if sp[0] == w]
     pre = sum(r["input_tokens"] for r, sp in spans if sp[2] is not None and in_iv(sp[2], lo, hi, last)
               and (wr["inst"]["role"] != "decode"))
-    outt = sum((1 if wr["inst"]["role"] == "prefill" else r["delivered"]) for r, sp in spans
+    # P/D: the first token is emitted (and counted) on the prefill replica, the rest on decode.
+    outt = sum((1 if wr["inst"]["role"] == "prefill" else r["delivered"] - (wr["inst"]["role"] == "decode")) for r, sp in spans
                if r["status"] == "completed" and in_iv(sp[3], lo, hi, last) and sp[3] == (r["prefill_done"] if wr["inst"]["role"] == "prefill" else r["completion"]))
     return {"iters": iters, "busy_s": round(busy, 6),
             "batch_mean": (run_sum * STEP / busy) if iters else None, "batch_max": run_max if iters else None,

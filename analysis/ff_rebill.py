@@ -13,6 +13,16 @@ tokens, histograms), bill re-priced per instance class:
   ``spot`` by default; the standby count and market are part of the serving identity);
 * transfer: unchanged (same flows).
 
+Both are applied per role (`rebill_factors`, with the representative's per-role bills from
+``instances.jsonl``), so P/D roles with different bill profiles are exact, and the ledger row
+reconciles with the per-role ``ts_role`` cost series of ``analysis.outputs``.
+
+Known limitation (both paths): ``startup`` (and every category but ``standby``) is scaled by the
+active factor, also for standby instances, whose boot / weight load is billed as ``startup``
+(billing.rs ``category``). It matters only when a standby instance boots inside the costed
+window (cold-start windows) and the sibling changes the standby price; the series carry no
+per-instance split to do better.
+
 Every billed instance of a failure-free run is billed over the same window, so the ratio is exact
 up to floating-point summation order (acceptance test: tools/tests/test_search_v3.py runs one
 sibling for real and compares).
@@ -116,6 +126,24 @@ def _gpus(provider: str) -> Dict[str, int]:
     return {t["name"]: int(t["gpus"]) for t in d.get("instance_type", [])}
 
 
+def role_bills(run_dir: Path) -> Optional[Dict[str, Dict[str, float]]]:
+    """Σ of ``instances.jsonl`` bills (over the costed window) per role and category, or None
+    without the file. Σ over roles = ``summary.bill`` minus transfer."""
+    p = Path(run_dir) / "instances.jsonl"
+    if not p.is_file():
+        return None
+    out: Dict[str, Dict[str, float]] = {}
+    for line in p.read_text().splitlines():
+        if not line.strip():
+            continue
+        i = json.loads(line)
+        b = out.setdefault(i["role"], {})
+        for k, v in (i.get("bill") or {}).items():
+            if k != "total":
+                b[k] = b.get(k, 0.0) + float(v or 0.0)
+    return out
+
+
 def rebill_row(row: pd.Series, cfg: dict, sib_key: str, sib_table: dict) -> dict:
     """The sibling's failure-free ledger row derived from the representative's ``row`` (whose
     run config is ``cfg``)."""
@@ -131,11 +159,21 @@ def rebill_row(row: pd.Series, cfg: dict, sib_key: str, sib_table: dict) -> dict
     fa = a1 / a0 if a0 > 0 else (1.0 if a1 == 0 else math.nan)
     fs = s1 / s0 if s0 > 0 else (1.0 if s1 == 0 else math.nan)
     out = row.to_dict()
-    for k in ACTIVE_ITEMS:
-        if f"bill_{k}" in out:
-            out[f"bill_{k}"] = float(row[f"bill_{k}"]) * fa
-    if "bill_standby" in out:
-        out["bill_standby"] = float(row["bill_standby"]) * fs
+    per_role = role_bills(Path(row["run_dir"])) if isinstance(row.get("run_dir"), str) else None
+    if per_role is not None:
+        # Per role and category (exact for P/D, whose roles' bills need not share one profile);
+        # the same rule as the analysis.outputs ts_role rescale, so the two reconcile.
+        f = rebill_factors(cfg, sib_table)
+        for k in ACTIVE_ITEMS + ("standby",):
+            if f"bill_{k}" in out:
+                out[f"bill_{k}"] = sum(b.get(k, 0.0) * f.get(r, (math.nan, math.nan))[1 if k == "standby" else 0]
+                                       for r, b in sorted(per_role.items()))
+    else:  # no instances.jsonl: the fleet-wide ratio (exact for one role)
+        for k in ACTIVE_ITEMS:
+            if f"bill_{k}" in out:
+                out[f"bill_{k}"] = float(row[f"bill_{k}"]) * fa
+        if "bill_standby" in out:
+            out["bill_standby"] = float(row["bill_standby"]) * fs
     items = [k for k in BILL_KEYS if k not in ("total", "refunded")]
     # refunded is a positive amount subtracted from the total (summary.bill, record.rs).
     out["bill_total"] = (sum(float(out.get(f"bill_{k}", 0.0) or 0.0) for k in items)

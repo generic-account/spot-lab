@@ -25,9 +25,13 @@ Read-only, lazy pyarrow loaders over the run dirs of a runs directory, in place,
 also has ``planner_key``. ``filter`` is a ``pyarrow.dataset`` expression (``ds.field("x") > 1``).
 
 ``python -m analysis outputs index RUNS`` writes ``RUNS/outputs_index.parquet`` (files, rows,
-footer statistics; the loaders use it to skip reading each ``outputs.json``); ``outputs compact
-RUNS --out DIR`` writes a hive-partitioned copy (``DIR/<table>/run_id=<id>/``) for heavy scans,
-read back with `compact_dataset`.
+footer statistics, for consumers that plan scans; the loaders never read it, so it cannot go
+stale under them); ``outputs compact RUNS --out DIR`` writes a hive-partitioned copy
+(``DIR/<table>/run_id=<id>/``) for heavy scans, read back with `compact_dataset`.
+
+Selection rules: sizing probes outside the main plan are excluded (as in the ledger); a
+`runs_table` frame selects its rows by ``planner_key`` (unindexed dirs by ``run_id``), and rows
+without data (skipped, never launched, siblings of non-ok runs) contribute nothing.
 
 Example (each analysis is one line)::
 
@@ -43,9 +47,10 @@ Example (each analysis is one line)::
     # fleet series around every provider kill (t_rel = t_lo - kill time):
     O.event_aligned(O.load_timeseries(R, "fleet"), O.load_events(R), kind="kill", window=(-300, 900))
     # in-window cost by role and bill category:
-    O.cost_by(O.load_timeseries(R, "role"), by=["run_id", "role"])
-    # latency-vs-throughput frontier (per-user tok/s vs tok/s per GPU):
-    O.frontier_points(req, O.load_timeseries(R, "role"), gpus=runs.set_index("run_id")["gpus"])
+    O.cost_by(O.load_timeseries(R, "role"))
+    # latency-vs-throughput frontier (per-user tok/s vs committed tok/s per GPU), per candidate:
+    O.frontier_points(O.load_requests(R, join=["candidate_key", "gpus"]), O.load_timeseries(R, "fleet"),
+                      gpus="gpus", by=["candidate_key"])
 """
 from __future__ import annotations
 
@@ -88,30 +93,6 @@ def _read_json(p: Path):
         return None
 
 
-def _read_index_file(runs_dir: Path) -> Dict[str, dict]:
-    """outputs_index.parquet as {run_id: {"outputs": {...}, "files": {...}}} (empty if absent)."""
-    p = runs_dir / INDEX_FILE
-    if not p.is_file():
-        return {}
-    t = pq.read_table(p, columns=["run_id", "dir", "outputs_json", "outputs_stat"]).to_pylist()
-    out = {}
-    for r in t:
-        if r["run_id"] in out:
-            continue
-        o = runs_dir / r["dir"] / "outputs.json"
-        if _stat(o) == r["outputs_stat"]:  # unchanged since indexing (a backfill rewrites it)
-            out[r["run_id"]] = {"dir": r["dir"], "outputs": json.loads(r["outputs_json"]) if r["outputs_json"] else None}
-    return out
-
-
-def _stat(p: Path) -> Optional[str]:
-    try:
-        st = p.stat()
-    except OSError:
-        return None
-    return f"{st.st_size}:{st.st_mtime_ns}"
-
-
 def _entries(runs_dir: Path, plan_dir=None) -> List[dict]:
     """Index entries (latest per planner key, meta rejoined from the main plan as in the ledger),
     plus run dirs without an entry (no planner key)."""
@@ -119,7 +100,10 @@ def _entries(runs_dir: Path, plan_dir=None) -> List[dict]:
 
     entries = L.read_index(runs_dir)
     meta = L.plan_meta(plan_dir if plan_dir is not None else L.find_plan_dir(runs_dir, entries))
-    out, seen = [], set()
+    # Sizing probes dropped by rejoin_meta stay dropped: never re-added as unindexed dirs (ledger.build).
+    seen = {(runs_dir / e["dir"]).resolve() for e in entries
+            if e.get("dir") and (e.get("meta") or {}).get("stage") == "sizing"}
+    out = []
     for e in L.rejoin_meta(entries, meta):
         out.append(e)
         if e.get("dir"):
@@ -199,58 +183,74 @@ def _run_slos(run_dir: Path) -> List[dict]:
     return list((_read_toml(Path(run_dir) / "run.toml") or {}).get("slo") or [])
 
 
-def _catalog(runs_dir, plan_dir=None) -> Tuple[List[_Run], List[_Run], Dict[str, List[_Run]]]:
-    """(real runs, ff_rebill siblings, planner_key -> run) of a runs dir."""
-    runs_dir = Path(runs_dir)
-    idx = _read_index_file(runs_dir)
+def _sibling_key(planner_key: str, sib_candidate: str) -> str:
+    return f"{planner_key}+rebill:{sib_candidate}"
+
+
+def _catalog(runs_dir, plan_dir=None) -> Tuple[List[_Run], set, Dict[str, List[_Run]]]:
+    """(real runs, every planner key of the index incl. siblings, planner_key -> units with data).
+    The level is always read from each run's outputs.json (never from the index or a cache:
+    backfill-outputs rewrites outputs.json and leaves index.jsonl alone)."""
+    runs_dir = Path(runs_dir).resolve()
     real: Dict[str, _Run] = {}
-    sibs: List[_Run] = []
+    known: set = set()
     by_key: Dict[str, List[_Run]] = {}
     for e in _entries(runs_dir, plan_dir):
+        k = e.get("planner_key")
+        fs = (e.get("meta") or {}).get("ff_siblings")
+        if isinstance(fs, str):
+            fs = json.loads(fs)
+        if k is not None:
+            known.add(k)
+            known.update(_sibling_key(k, s["candidate_key"]) for s in fs or [])
         if not e.get("dir"):
             continue
-        d = runs_dir / e["dir"]
+        d = (runs_dir / e["dir"]).resolve()
         if not d.is_dir():
             continue
         rid = e.get("run_id") or d.name
         if rid not in real:
-            cached = idx.get(rid)
-            o = cached["outputs"] if cached is not None and cached["dir"] == e["dir"] else _read_json(d / "outputs.json")
-            real[rid] = _Run(None, rid, d, o)
+            real[rid] = _Run(None, rid, d, _read_json(d / "outputs.json"))
         r = real[rid]
-        k = e.get("planner_key")
         if k is not None:
             if r.key is None:
                 r.key = k
             by_key.setdefault(k, []).append(r)
-            fs = (e.get("meta") or {}).get("ff_siblings")
-            if isinstance(fs, str):
-                fs = json.loads(fs)
-            if e.get("status") == "ok":
+            if e.get("status") == "ok":  # a sibling of a non-ok run has no data (ff_rebill.expand)
                 for s in fs or []:
-                    sk = f"{k}+rebill:{s['candidate_key']}"
-                    sr = _Run(sk, rid, d, r.outputs, s["table"])
-                    sibs.append(sr)
-                    by_key[sk] = [sr]
-    return list(real.values()), sibs, by_key
+                    sk = _sibling_key(k, s["candidate_key"])
+                    by_key[sk] = [_Run(sk, rid, d, r.outputs, s["table"])]
+    return list(real.values()), known, by_key
 
 
 def _resolve(runs_dir, runs: RunsArg, plan_dir=None) -> Tuple[List[_Run], bool]:
-    """Selected units and whether the result is keyed by planner key."""
-    real, sibs, by_key = _catalog(runs_dir, plan_dir)
+    """Selected units and whether the result is keyed by planner key.
+
+    A `runs_table` frame selects its rows: by ``planner_key`` where set, else (unindexed run
+    dirs) by ``run_id``; rows without data (skipped, never launched, siblings of non-ok runs)
+    contribute nothing. A planner key of the index without data likewise selects nothing; an
+    unknown id or key raises KeyError."""
+    real, known, by_key = _catalog(runs_dir, plan_dir)
     if runs is None:
         return real, False
     if isinstance(runs, pd.DataFrame):
-        keys = [k for k in runs["planner_key"].tolist() if isinstance(k, str)] if "planner_key" in runs.columns else []
-        if not keys:
-            ids = set(runs["run_id"].dropna()) if "run_id" in runs.columns else set()
-            return [r for r in real if r.run_id in ids], False
-        runs = keys
+        pk = runs["planner_key"] if "planner_key" in runs.columns else pd.Series(None, index=runs.index, dtype=object)
+        ri = runs["run_id"] if "run_id" in runs.columns else pd.Series(None, index=runs.index, dtype=object)
+        sel = []
+        for k, r in zip(pk.tolist(), ri.tolist()):
+            if isinstance(k, str):
+                sel.append(k)
+            elif isinstance(r, str):
+                sel.append(r)
+        runs = sel
     if isinstance(runs, str):
         runs = [runs]
     by_id = {r.run_id: r for r in real}
     out, keyed, seen = [], False, set()
     for x in runs:
+        if x in known and x not in by_key:
+            keyed = True  # in the index, but no run dir (skipped / infeasible / non-ok sibling)
+            continue
         if x in by_key:
             for r in by_key[x]:
                 unit = r if r.sib_table is not None else _Run(x, r.run_id, r.dir, r.outputs)
@@ -275,17 +275,16 @@ def runs_table(runs_dir, plan_dir=None, *, summary: bool = True) -> pd.DataFrame
     outputs.json), ``workload_form, roles, slo_names, dt_fleet_s, dt_role_s, dt_replica_s,
     files, spotlab, backfilled_from``; the candidate columns of ``run.toml``; with ``summary``,
     the ledger's scalar summary columns (``t_warm_s, t_end_s, bill_*, cost, n_counted, q__<L>``…)
-    and ``gpus`` (Σ replicas × TP over roles). ff_rebill siblings are expanded (``run_id`` null,
+    and ``gpus`` (Σ replicas × TP × PP over roles). ff_rebill siblings are expanded (``run_id`` null,
     ``source_run_id`` = the representative, bills re-priced as in the ledger,
     ``rebill_factors`` = JSON {role: [active, standby]})."""
     from . import ledger as L
     from .ff_rebill import rebill_row
 
-    runs_dir = Path(runs_dir)
-    idx = _read_index_file(runs_dir)
+    runs_dir = Path(runs_dir).resolve()
     rows = []
     for e in _entries(runs_dir, plan_dir):
-        d = runs_dir / e["dir"] if e.get("dir") else None
+        d = (runs_dir / e["dir"]).resolve() if e.get("dir") else None
         meta = e.get("meta") or {}
         row = {"planner_key": e.get("planner_key"), "run_id": e.get("run_id"), "source_run_id": None,
                "run_dir": str(d) if d is not None else None, "status": e.get("status"), "reason": e.get("reason") or ""}
@@ -303,9 +302,7 @@ def runs_table(runs_dir, plan_dir=None, *, summary: bool = True) -> pd.DataFrame
                 row["candidate_key"] = m.get("candidate_id")
             if row["status"] is None:
                 row["status"] = m.get("status")
-            cached = idx.get(row["run_id"])
-            o = cached["outputs"] if cached is not None and cached["dir"] == e["dir"] else _read_json(d / "outputs.json")
-            row.update(_outputs_columns(o, d))
+            row.update(_outputs_columns(_read_json(d / "outputs.json"), d))
             cfg = _read_toml(d / "run.toml") or {}
             if cfg.get("candidate"):
                 row.update(L.candidate_columns(cfg["candidate"], cfg.get("roles") or {}))
@@ -325,14 +322,16 @@ def runs_table(runs_dir, plan_dir=None, *, summary: bool = True) -> pd.DataFrame
             continue
         sibs = json.loads(fs) if isinstance(fs, str) else fs
         for s in sibs or []:
-            sk = f"{row['planner_key']}+rebill:{s['candidate_key']}"
+            sk = _sibling_key(row["planner_key"], s["candidate_key"])
             if row.get("status") == "ok" and summary and "bill_total" in row:
                 r = rebill_row(pd.Series(row), _rebill_cfg(Path(row["run_dir"])), s["candidate_key"], s["table"])
             else:
-                r = dict(row, meta_candidate_key=s["candidate_key"], candidate_id=s["candidate_key"],
+                r = {k: v for k, v in row.items() if not k.startswith(_CAND_PREFIXES)}
+                r.update(meta_candidate_key=s["candidate_key"], candidate_id=s["candidate_key"],
                          rebilled_from=row.get("planner_key"), planner_key=sk, meta_ff_siblings=None, run_id=None)
+                r.update(L.candidate_columns(s["table"]))
             r["run_id"] = None
-            r["source_run_id"] = row["source_run_id"]
+            r["source_run_id"] = row["source_run_id"] if row.get("status") == "ok" else None
             r["candidate_key"] = s["candidate_key"]
             r["gpus"] = _gpus_of(s["table"])
             if row.get("status") == "ok":
@@ -347,12 +346,17 @@ def runs_table(runs_dir, plan_dir=None, *, summary: bool = True) -> pd.DataFrame
     return df
 
 
+_CAND_PREFIXES = ("aggregated_", "prefill_", "decode_", "policy", "pd_ratio", "replace_at", "variant",
+                  "scheduler_profile")
+
+
 def _gpus_of(cand: dict) -> Optional[int]:
+    """Σ over roles of replicas × TP × PP (GPUs per replica = TP × PP)."""
     n = 0
     for r in S.ROLES:
         rc = cand.get(r)
         if rc and "replicas" in rc:
-            n += int(rc["replicas"]) * int(rc.get("tp", 1) or 1)
+            n += int(rc["replicas"]) * int(rc.get("tp", 1) or 1) * int(rc.get("pp", 1) or 1)
     return n or None
 
 
@@ -520,17 +524,17 @@ def _with_run_id(sch: pa.Schema) -> pa.Schema:
 
 
 def table_dataset(runs_dir, table: str, runs: RunsArg = None, *, legacy: bool = True, plan_dir=None,
-                  _units=None) -> ds.Dataset:
+                  _units=None, _slos=None) -> ds.Dataset:
     """A lazy dataset of one outputs-v1 table over the selected runs, in place, with ``run_id``
     from the path (`view_schema` plus ``run_id``). Legacy runs are converted in memory
     (``requests``/``sessions``/``flows`` only). Units selected twice (ff_rebill siblings) appear
     once: the dataset is keyed by run_id."""
     if table not in S.TABLES:
         raise ValueError(f"unknown table {table!r}; one of {sorted(S.TABLES)}")
-    runs_dir = Path(runs_dir)
+    runs_dir = Path(runs_dir).resolve()  # unit dirs are resolved too (relative / absolute / symlinked)
     units = _units if _units is not None else _resolve(runs_dir, runs, plan_dir)[0]
     uniq = list({u.run_id: u for u in units}.values())
-    slos = _union_slos(uniq) if any(c.per_slo for c in S.COLUMNS[table]) else []
+    slos = (_slos if _slos is not None else _union_slos(uniq)) if any(c.per_slo for c in S.COLUMNS[table]) else []
     sch = _with_run_id(view_schema(table, slos))
     fname = S.TABLES[table][0]
     direct, other, mem = [], [], []
@@ -539,7 +543,7 @@ def table_dataset(runs_dir, table: str, runs: RunsArg = None, *, legacy: bool = 
             if not u.has(table):
                 continue
             p = u.dir / fname
-            (direct if u.dir.parent.resolve() == runs_dir.resolve() and u.dir.name == u.run_id else other).append((u, p))
+            (direct if u.dir.parent == runs_dir and u.dir.name == u.run_id else other).append((u, p))
         elif legacy and table in _LEGACY:
             if not u.has(table):
                 if table == "requests":
@@ -573,7 +577,8 @@ def requests_dataset(runs_dir, run_ids: RunsArg = None, **kw) -> ds.Dataset:
 
 def compact_dataset(compact_dir, table: str) -> ds.Dataset:
     """A table of an ``outputs compact`` copy (hive-partitioned by run_id)."""
-    return ds.dataset(str(Path(compact_dir) / table), format="parquet", partitioning="hive")
+    return ds.dataset(str(Path(compact_dir) / table), format="parquet",
+                      partitioning=ds.partitioning(pa.schema([("run_id", pa.string())]), flavor="hive"))
 
 
 # ------------------------------------------------------------------------------ loaders
@@ -594,7 +599,8 @@ def _key(df: pd.DataFrame, units: Sequence[_Run], keyed: bool) -> pd.DataFrame:
         if "run_id" in df.columns:
             df = df[["run_id"] + [c for c in df.columns if c != "run_id"]]
         return df.reset_index(drop=True)
-    m = pd.DataFrame({"planner_key": [u.key for u in units], "run_id": [u.run_id for u in units]})
+    m = pd.DataFrame({"planner_key": pd.Series([u.key for u in units], dtype=object),
+                      "run_id": pd.Series([u.run_id for u in units], dtype=df["run_id"].dtype if "run_id" in df else object)})
     out = m.merge(df, on="run_id", how="inner", sort=False)
     return out[["run_id", "planner_key"] + [c for c in out.columns if c not in ("run_id", "planner_key")]]
 
@@ -604,16 +610,24 @@ def _join(df: pd.DataFrame, runs_dir, join, plan_dir) -> pd.DataFrame:
         return df
     cols = list(_DEFAULT_JOIN) if join is True else list(join)
     rt = runs_table(runs_dir, plan_dir, summary=not all(c in _NO_SUMMARY for c in cols))
-    if "planner_key" in df.columns:
-        on = "planner_key"
-    else:
-        on = "run_id"
-        rt = rt[rt["run_id"].notna()].drop_duplicates("run_id")  # first (sorted) planner key per run
-    missing = [c for c in cols if c not in rt.columns and c != on]
+    missing = [c for c in cols if c not in rt.columns]
     if missing:
         raise KeyError(f"join: no runs_table columns {missing}")
-    right = rt[[on] + [c for c in cols if c != on and c not in df.columns]]
-    return df.merge(right, on=on, how="left", sort=False)
+    add = [c for c in cols if c not in df.columns]
+    if not add:
+        return df
+    # by run_id: the first (sorted) planner key of each run dir, unindexed dirs included
+    by_run = rt[rt["run_id"].notna()].drop_duplicates("run_id")[["run_id"] + [c for c in add if c != "run_id"]]
+    if "planner_key" not in df.columns:
+        return df.merge(by_run, on="run_id", how="left", sort=False)
+    # keyed rows join on planner_key; rows of unindexed dirs (planner_key null) on run_id, never
+    # on a null key (pandas matches None == None)
+    df = df.assign(_i=np.arange(len(df)))
+    has = df["planner_key"].notna()
+    right = rt[rt["planner_key"].notna()][["planner_key"] + [c for c in add if c != "planner_key"]]
+    out = pd.concat([df[has].merge(right, on="planner_key", how="left", sort=False),
+                     df[~has].merge(by_run, on="run_id", how="left", sort=False)], ignore_index=True, sort=False)
+    return out.sort_values("_i", kind="stable").drop(columns="_i").reset_index(drop=True)
 
 
 _NO_SUMMARY = {"planner_key", "run_id", "source_run_id", "run_dir", "status", "reason", "experiment",
@@ -652,11 +666,25 @@ def load_timeseries(runs_dir, scope: str = "fleet", run_ids: RunsArg = None, col
     table = SCOPES[scope]
     units, keyed = _resolve(Path(runs_dir), run_ids, plan_dir)
     d = table_dataset(runs_dir, table, legacy=False, _units=units)
+    derived = () if table == "ts_fleet" else _DERIVED
+    rescale = keyed and table == "ts_role" and any(u.sib_table is not None for u in units)
     cols = None
     if columns is not None:
-        need = ["run_id", "t_lo", "t_hi"] + (["role"] + list(COST_COLS) + ["cost_total_usd"] if table == "ts_role" else [])
-        cols = list(dict.fromkeys(need + list(columns)))
-    df = d.to_table(columns=cols, filter=filter).to_pandas()
+        need = ["run_id", "t_lo", "t_hi"] + (["in_window"] if table == "ts_fleet" else []) + \
+            (["role"] + list(COST_COLS) + ["cost_total_usd"] if rescale else [])
+        cols = list(dict.fromkeys(need + [c for c in columns if c not in derived]))
+    # The filter is evaluated on the values returned: after the sibling cost rescale, and on the
+    # derived columns. It is pushed down to Parquet only when neither applies.
+    post = None
+    if filter is not None and rescale:
+        post, df = filter, d.to_table().to_pandas()
+    else:
+        try:
+            df = d.to_table(columns=cols, filter=filter).to_pandas()
+        except (pa.ArrowInvalid, pa.ArrowTypeError):  # a filter on a derived column
+            if filter is None:
+                raise
+            post, df = filter, d.to_table().to_pandas()
     if table != "ts_fleet" and len(df):
         w = pd.DataFrame([(u.run_id,) + u.window() for u in {u.run_id: u for u in units}.values()],
                          columns=["run_id", "_w0", "_w1"])
@@ -668,14 +696,27 @@ def load_timeseries(runs_dir, scope: str = "fleet", run_ids: RunsArg = None, col
         df["dt_s"] = pd.Series(dtype="float32")
         df["in_window"] = pd.Series(dtype=bool)
     df = _key(df, units, keyed)
-    if keyed and table == "ts_role" and len(df):
+    if rescale and len(df):
         df = _rescale_costs(df, units)
+    if post is not None:
+        df = _apply_filter(df, post)
     if window_only:
         df = df[df["in_window"].astype(bool)].reset_index(drop=True)
     if columns is not None:
         keep = ["run_id"] + (["planner_key"] if "planner_key" in df.columns else []) + list(columns)
         df = df[list(dict.fromkeys(keep))]
     return _join(df, runs_dir, join, plan_dir)
+
+
+_DERIVED = ("dt_s", "in_window")
+
+
+def _apply_filter(df: pd.DataFrame, expr) -> pd.DataFrame:
+    """A pyarrow.dataset expression evaluated on a pandas frame."""
+    if not len(df):
+        return df
+    t = pa.Table.from_pandas(df, preserve_index=False)
+    return ds.dataset(t).to_table(filter=expr).to_pandas().reset_index(drop=True)
 
 
 def _rescale_costs(df: pd.DataFrame, units: Sequence[_Run]) -> pd.DataFrame:
@@ -703,9 +744,13 @@ def load_events(runs_dir, run_ids: RunsArg = None, kinds: Optional[Sequence[str]
     (``dst_instance, worker, copy, req_id, mig_id, bytes, n, reason, policy, action``) and
     ``details`` (JSON string, instance events). Legacy instance events are filtered
     (``used_pools.v2``) like v1 files. ``kinds`` filters on ``kind`` (either source)."""
+    if isinstance(kinds, str):
+        kinds = [kinds]
     units, keyed = _resolve(Path(runs_dir), run_ids, plan_dir)
     uniq = list({u.run_id: u for u in units}.values())
     act_cols = [f.name for f in view_schema("actions", [])]
+    order = ["run_id", "t_s", "source", "kind", "instance", "event_id"] + \
+        [c for c in act_cols if c not in ("t_s", "kind", "instance", "event_id")] + ["details"]
     frames = []
     for u in uniq:
         rows = S.read_jsonl(u.dir / "instance_events.jsonl") if (u.dir / "instance_events.jsonl").is_file() else []
@@ -725,14 +770,13 @@ def load_events(runs_dir, run_ids: RunsArg = None, kinds: Optional[Sequence[str]
             a["source"], a["_o"] = "action", 1
             frames.append(a)
     if not frames:
-        return pd.DataFrame(columns=["run_id", "t_s", "source", "kind", "instance", "event_id"] + act_cols[4:] + ["details"])
-    df = pd.concat(frames, ignore_index=True, sort=False)
-    df["_i"] = np.arange(len(df))
-    df = df.sort_values(["run_id", "t_s", "_o", "_i"], kind="stable").drop(columns=["_o", "_i"])
+        df = pd.DataFrame(columns=order)
+    else:
+        df = pd.concat(frames, ignore_index=True, sort=False)
+        df["_i"] = np.arange(len(df))
+        df = df.sort_values(["run_id", "t_s", "_o", "_i"], kind="stable").drop(columns=["_o", "_i"])
     if kinds is not None:
         df = df[df["kind"].isin(list(kinds))]
-    order = ["run_id", "t_s", "source", "kind", "instance", "event_id"] + \
-        [c for c in act_cols if c not in ("t_s", "kind", "instance", "event_id")] + ["details"]
     for c in order:
         if c not in df.columns:
             df[c] = None
@@ -780,9 +824,16 @@ def slo_params(run_dir, name: str) -> Tuple[float, float, float, float]:
 def recompute_slo(req: pd.DataFrame, a_s: float, b_s_per_tok: float, tpot_max_s: float, g_s: float) -> pd.DataFrame:
     """The ``slo_fail`` bitmask for an arbitrary SLO (TTFT ≤ a + b·input, TPOT ≤ tpot_max,
     max gap ≤ g), as the simulator computes it: 8 alone when not completed; a null TPOT / gap
-    passes. Returns ``slo_fail`` (uint8) and the booleans ``ttft_fail, tpot_fail, gap_fail,
-    not_completed``, on ``req``'s index. Latencies are f32 in requests.v3, so results at an
-    SLO boundary can differ from the f64 ``slo_fail_{L}`` columns (~1e-7 relative)."""
+    value passes (as in record.rs). Returns ``slo_fail`` (uint8) and the booleans ``ttft_fail,
+    tpot_fail, gap_fail, not_completed``, on ``req``'s index. Raises KeyError when a column a
+    finite threshold needs is absent (``status``, ``ttft_s``, ``input_tokens``; ``tpot_s`` if
+    tpot_max is finite; ``max_gap_s`` if g is finite). Latencies are f32 in requests.v3, so
+    results at an SLO boundary can differ from the f64 ``slo_fail_{L}`` columns (~1e-7 rel.)."""
+    need = ["status", "ttft_s", "input_tokens"] + (["tpot_s"] if math.isfinite(tpot_max_s) else []) + \
+        (["max_gap_s"] if math.isfinite(g_s) else [])
+    missing = [c for c in need if c not in req.columns]
+    if missing:
+        raise KeyError(f"recompute_slo: columns {missing} needed (load them with columns=...)")
     nc = (req["status"] != "completed").to_numpy()
     ttft = req["ttft_s"].astype("float64").to_numpy()
     tpot = req["tpot_s"].astype("float64").to_numpy() if "tpot_s" in req else np.full(len(req), np.nan)
@@ -798,12 +849,13 @@ def recompute_slo(req: pd.DataFrame, a_s: float, b_s_per_tok: float, tpot_max_s:
 
 
 TTFT_PARTS = ("buffer", "lost", "queue", "prefill", "handoff")
+_TTFT_REQUIRED = ("buffer", "lost", "queue", "prefill")
 
 
 def ttft_parts(req: pd.DataFrame) -> pd.DataFrame:
     """TTFT components (s): ``buffer`` = buffer_s, ``lost`` = lost_s, ``queue`` = sched_s −
     lost_s − buffer_s, ``prefill`` = prefill_done_s − sched_s, ``handoff`` = handoff_done_s −
-    prefill_done_s; NaN where a field is null. ``prefill_done_s`` is reliable only with
+    prefill_done_s; NaN where a field is null or absent. ``prefill_done_s`` is reliable only with
     ``attempts == 1`` (schemas §6.7.2), so prefill/hand-off are NaN for retried requests."""
     g = lambda c: req[c].astype("float64") if c in req else pd.Series(np.nan, index=req.index)
     one = (req["attempts"] == 1) if "attempts" in req else pd.Series(False, index=req.index)
@@ -819,19 +871,20 @@ def miss_reason(req: pd.DataFrame, L: str) -> pd.Series:
     non-completed request (``timed_out`` / ``dropped`` / ``censored`` / ``rejected``) >
     ``recovered:<recovery_path>`` > the failing terms of ``slo_fail_<L>`` (``ttft``, ``tpot``,
     ``gap``, ``ttft+tpot``…, ``all3``). Reasons with a TTFT term get the largest `ttft_parts`
-    component appended (``ttft:queue``, ``ttft+tpot:buffer``) when one is known. ``unknown``
-    where the mask is null (legacy)."""
+    component appended (``ttft:queue``, ``ttft+tpot:buffer``) only when the decomposition is
+    complete (buffer, lost, queue and prefill known: single-attempt requests with the timing
+    columns loaded); otherwise no suffix. ``unknown`` where the mask is null (legacy)."""
     m = req[f"slo_fail_{L}"]
     st = req["status"].astype(object)
     rp = req["recovery_path"].astype(object) if "recovery_path" in req else pd.Series(None, index=req.index, dtype=object)
     parts = ttft_parts(req)
-    valid = parts.notna().any(axis=1)
+    valid = parts[list(_TTFT_REQUIRED)].notna().all(axis=1)
     big = pd.Series(None, index=req.index, dtype=object)
     if valid.any():
         big[valid] = parts[valid].fillna(-np.inf).idxmax(axis=1)
     out = []
-    for i, (mask, s, p, b) in enumerate(zip(m.tolist(), st.tolist(), rp.tolist(), big.tolist())):
-        if mask is None or (isinstance(mask, float) and math.isnan(mask)):
+    for mask, s, p, b in zip(m.tolist(), st.tolist(), rp.tolist(), big.tolist()):
+        if pd.isna(mask):
             out.append("unknown")
             continue
         mask = int(mask)
@@ -857,10 +910,22 @@ def length_bucket(req: pd.DataFrame, col: str = "input_tokens", edges: Sequence 
     return cut.rename(f"{col}_bucket")
 
 
-def slo_attainment(req: pd.DataFrame, L: str, by=("run_id",), counted_only: bool = True) -> pd.DataFrame:
+def _unit_col(df: pd.DataFrame) -> str:
+    """The run-level key of a loader frame: ``planner_key`` when present (keyed selections,
+    ff_rebill siblings share a run_id), else ``run_id``."""
+    return "planner_key" if "planner_key" in df.columns else "run_id"
+
+
+def _groupby(df: pd.DataFrame, keys):
+    return df.groupby(keys, observed=True, dropna=False, sort=True)
+
+
+def slo_attainment(req: pd.DataFrame, L: str, by=None, counted_only: bool = True) -> pd.DataFrame:
     """Per group: ``n`` requests, ``n_met`` (``slo_fail_<L> == 0``), ``q`` = n_met / n, and
     the joint failure categories of ``summary.slo_fail`` as counts. ``by`` takes column names
-    and/or Series (e.g. `length_bucket`)."""
+    and/or Series (e.g. `length_bucket`); default the run key (``planner_key`` when present,
+    so ff_rebill siblings are not merged, else ``run_id``)."""
+    by = [_unit_col(req)] if by is None else list(by)
     r = req[req["counted"].astype(bool)] if counted_only else req
     keys = [r[k] if isinstance(k, str) else k.loc[r.index] for k in by]
     m = r[f"slo_fail_{L}"]
@@ -884,16 +949,21 @@ def event_aligned(ts: pd.DataFrame, events: pd.DataFrame, kind="kill", window=(-
     seconds of each event of ``kind`` (a kind, a list of kinds, or None for every row of
     ``events``) in the same run. Adds ``event_t``, ``event_idx`` (per run, in time order),
     ``event_instance`` and ``t_rel`` = time − event_t. ``time_col`` defaults to ``t_lo``, else
-    ``release_s``, else ``t_s``. Runs are matched on ``planner_key`` when both frames have it,
-    else on ``run_id``; a row near two events appears once per event."""
+    ``release_s``, else ``t_s``. Runs are matched on (``planner_key``, ``run_id``) when both
+    frames have ``planner_key``, else on ``run_id`` (events repeated per ff_rebill sibling are
+    then counted once); a row near two events appears once per event."""
     tc = time_col or next(c for c in ("t_lo", "release_s", "t_s") if c in ts.columns)
     ev = events
     if kind is not None:
         ev = ev[ev["kind"].isin([kind] if isinstance(kind, str) else list(kind))]
-    on = "planner_key" if "planner_key" in ts.columns and "planner_key" in ev.columns else "run_id"
-    ev = ev[[on, "t_s"] + (["instance"] if "instance" in ev.columns else [])].copy()
-    ev = ev.sort_values([on, "t_s"], kind="stable")
-    ev["event_idx"] = ev.groupby(on).cumcount()
+    on = ["planner_key", "run_id"] if "planner_key" in ts.columns and "planner_key" in ev.columns else ["run_id"]
+    keep = [c for c in ("t_s", "kind", "instance", "event_id", "source") if c in ev.columns]
+    ev = ev[on + keep]
+    if on == ["run_id"]:
+        ev = ev.drop_duplicates()  # a keyed events frame repeats a run's events per planner key
+    ev = ev.sort_values(on + ["t_s"], kind="stable").copy()
+    ev["event_idx"] = _groupby(ev, on).cumcount()
+    ev = ev[on + ["t_s", "event_idx"] + (["instance"] if "instance" in ev.columns else [])]
     ev = ev.rename(columns={"t_s": "event_t", "instance": "event_instance"})
     j = ts.merge(ev, on=on, how="inner", sort=False)
     j["t_rel"] = j[tc].astype("float64") - j["event_t"]
@@ -901,43 +971,87 @@ def event_aligned(ts: pd.DataFrame, events: pd.DataFrame, kind="kill", window=(-
     return j.reset_index(drop=True)
 
 
-def cost_by(ts_role: pd.DataFrame, by=("run_id", "role"), window_only: bool = True) -> pd.DataFrame:
+def cost_by(ts_role: pd.DataFrame, by=None, window_only: bool = True) -> pd.DataFrame:
     """Σ cost columns of ``ts_role`` (``final_bill_split.v1``) per group, in-window rows by
-    default; Σ over a run's in-window rows plus ``ts_fleet.transfer_usd`` = ``bill.total``."""
+    default; Σ over a run's in-window rows plus ``ts_fleet.transfer_usd`` = ``bill.total``.
+    ``by`` defaults to (run key, ``role``), the run key being ``planner_key`` when present."""
+    by = [_unit_col(ts_role), "role"] if by is None else list(by)
     r = ts_role[ts_role["in_window"].astype(bool)] if window_only else ts_role
-    return r.groupby(list(by), observed=True)[list(COST_COLS) + ["cost_total_usd"]].sum().reset_index()
+    return _groupby(r, by)[list(COST_COLS) + ["cost_total_usd"]].sum().reset_index()
 
 
-def frontier_points(req: pd.DataFrame, ts_role: pd.DataFrame, gpus, by: Optional[Sequence[str]] = None) -> pd.DataFrame:
-    """Epoch-style frontier points per run: per-user speed (``1 / tpot_s`` of counted completed
-    requests: ``user_tok_s_p50``, ``user_tok_s_mean``, ``n``) against throughput per GPU over the
-    window: ``tok_s_per_gpu`` = Σ in-window ``ts_role.output_tokens`` (scheduled work; for P/D
-    the decode role, else aggregated) / window seconds / GPUs, and ``delivered_tok_s_per_gpu``
-    from the counted requests' ``delivered_tokens``. ``gpus``: a number, a Series / dict keyed by
-    the group key (run_id or planner_key), or a column name of ``req``. ``by`` defaults to
-    ``planner_key`` when present, else ``run_id``."""
-    key = list(by) if by is not None else (["planner_key"] if "planner_key" in req.columns else ["run_id"])
+def _frontier_unit(*frames) -> List[str]:
+    """The per-run key shared by every frame: (planner_key, run_id) when all have planner_key,
+    else run_id (refused when a frame has several planner keys per run_id: siblings would be
+    merged)."""
+    frames = [f for f in frames if f is not None]
+    if all("planner_key" in f.columns for f in frames):
+        return ["planner_key", "run_id"]
+    for f in frames:
+        if "planner_key" in f.columns and (f.groupby("run_id")["planner_key"].nunique(dropna=False) > 1).any():
+            raise ValueError("frontier_points: a frame keys one run_id by several planner keys (ff_rebill "
+                             "siblings) but another frame has no planner_key; load all of them with the same selection")
+    return ["run_id"]
+
+
+def frontier_points(req: pd.DataFrame, ts_fleet: pd.DataFrame, gpus, by: Optional[Sequence[str]] = None, *,
+                    ts_role: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+    """Epoch-style frontier points: per-user speed against throughput per GPU.
+
+    * Per-user speed: ``1 / tpot_s`` of counted completed requests (``n``, ``user_tok_s_p50``,
+      ``user_tok_s_mean``), over the group's requests.
+    * ``tok_s_per_gpu`` (headline): client-committed work, Σ in-window ``ts_fleet.committed_tokens``
+      / Σ (GPUs × window seconds). Rollback-free and identical for aggregated and P/D.
+    * ``delivered_tok_s_per_gpu``: Σ ``delivered_tokens`` of counted requests / the same GPU·s
+      (attributed to the release window, so tails past t_end count).
+    * ``scheduled_tok_s_per_gpu`` (with ``ts_role``): Σ in-window ``ts_role.output_tokens`` over all
+      roles: scheduled work including passes later rolled back by kills.
+
+    Windows and GPU-seconds are computed per run and summed, so groups spanning several runs
+    (``by=["candidate_key"]`` over reps) are averages, not inflated. ``gpus``: a number, a
+    mapping keyed by planner_key or run_id, or a column of ``req`` (e.g. ``join=["gpus"]``).
+    ``by``: columns of ``req`` constant per run; default per run (planner_key when every frame
+    has it, else run_id)."""
+    if "committed_tokens" not in ts_fleet.columns:
+        raise ValueError("frontier_points: pass the ts_fleet series (committed_tokens) second; ts_role goes in ts_role=")
+    unit = _frontier_unit(req, ts_fleet, ts_role)
+    by = list(by) if by is not None else unit
     r = req[req["counted"].astype(bool)]
-    done = r[(r["status"] == "completed") & r["tpot_s"].notna() & (r["tpot_s"] > 0)]
-    sp = (1.0 / done["tpot_s"].astype("float64")).groupby([done[k] for k in key])
-    out = pd.DataFrame({"n": sp.size(), "user_tok_s_p50": sp.median(), "user_tok_s_mean": sp.mean()})
-    w = ts_role[ts_role["in_window"].astype(bool)]
-    has_dec = w.groupby(key)["role"].transform(lambda s: (s == "decode").any())
-    w = w[(w["role"] == "decode") | (~has_dec & (w["role"] == "aggregated"))]
-    secs = w.drop_duplicates(key + ["t_lo"]).groupby(key)["dt_s"].sum().astype("float64")
-    toks = w.groupby(key)["output_tokens"].sum().astype("float64")
-    deliv = r.groupby(key)["delivered_tokens"].sum().astype("float64")
-    out = out.join(pd.DataFrame({"window_s": secs, "output_tokens": toks}), how="outer")
-    out["delivered_tokens"] = deliv
+    fl = ts_fleet[ts_fleet["in_window"].astype(bool)]
+    secs = (fl["t_hi"].astype("float64") - fl["t_lo"].astype("float64")).groupby(
+        [fl[k] for k in unit], dropna=False).sum()
+    U = pd.DataFrame({"window_s": secs, "committed_tokens": _groupby(fl, unit)["committed_tokens"].sum().astype("float64")})
+    U["delivered_tokens"] = _groupby(r, unit)["delivered_tokens"].sum().astype("float64")
+    if ts_role is not None:
+        w = ts_role[ts_role["in_window"].astype(bool)]
+        U["scheduled_tokens"] = _groupby(w, unit)["output_tokens"].sum().astype("float64")
     if isinstance(gpus, str):
-        g = req.groupby(key)[gpus].first()
+        U["gpus"] = _groupby(req, unit)[gpus].first().astype("float64")
     elif isinstance(gpus, (int, float)):
-        g = pd.Series(float(gpus), index=out.index)
+        U["gpus"] = float(gpus)
     else:
-        g = pd.Series(gpus)
-    out["gpus"] = g.reindex(out.index).astype("float64")
-    out["tok_s_per_gpu"] = out["output_tokens"] / out["window_s"] / out["gpus"]
-    out["delivered_tok_s_per_gpu"] = out["delivered_tokens"] / out["window_s"] / out["gpus"]
+        mp = dict(gpus)
+        idx = U.index.to_frame(index=False)
+        look = [mp.get(pk, mp.get(rid)) if "planner_key" in idx else mp.get(rid)
+                for pk, rid in zip(idx["planner_key"] if "planner_key" in idx else idx["run_id"], idx["run_id"])]
+        U["gpus"] = np.asarray(look, dtype="float64")
+    U["gpu_s"] = U["gpus"] * U["window_s"]
+    extra = [c for c in by if c not in unit]
+    if extra:
+        U = U.join(_groupby(req, unit)[extra].first())
+    U = U.reset_index()
+    sums = ["window_s", "gpu_s", "committed_tokens", "delivered_tokens"] + (["scheduled_tokens"] if ts_role is not None else [])
+    G = _groupby(U, by)
+    out = G[sums].sum(min_count=1)
+    out.insert(0, "n_runs", G.size())
+    done = r[(r["status"] == "completed") & r["tpot_s"].notna() & (r["tpot_s"] > 0)]
+    sp = (1.0 / done["tpot_s"].astype("float64")).groupby([done[k] for k in by], dropna=False)
+    out = out.join(pd.DataFrame({"n": sp.size(), "user_tok_s_p50": sp.median(), "user_tok_s_mean": sp.mean()}),
+                   how="left")
+    out["tok_s_per_gpu"] = out["committed_tokens"] / out["gpu_s"]
+    out["delivered_tok_s_per_gpu"] = out["delivered_tokens"] / out["gpu_s"]
+    if ts_role is not None:
+        out["scheduled_tok_s_per_gpu"] = out["scheduled_tokens"] / out["gpu_s"]
     return out.reset_index()
 
 
@@ -953,8 +1067,8 @@ def write_index(runs_dir, out: Optional[Path] = None, plan_dir=None) -> Path:
     row with ``file`` null): ``run_id, dir, level, workload_form, slo_names, roles, file, table,
     schema, rows, bytes, num_row_groups, outputs_json`` and ``stats`` (per column: null count,
     and min/max as float64 for numeric and boolean columns, from the Parquet footers)."""
-    runs_dir = Path(runs_dir)
-    real, _, _ = _catalog(runs_dir, plan_dir)
+    runs_dir = Path(runs_dir).resolve()
+    real, _, _ = _catalog(runs_dir, plan_dir)  # always from the run dirs: never from an existing index
     stat_t = pa.list_(pa.struct([("column", pa.string()), ("null_count", pa.int64()), ("min", pa.float64()),
                                  ("max", pa.float64())]))
     rows = []
@@ -962,8 +1076,7 @@ def write_index(runs_dir, out: Optional[Path] = None, plan_dir=None) -> Path:
         base = {"run_id": u.run_id, "dir": str(u.dir.relative_to(runs_dir)) if u.dir.is_relative_to(runs_dir) else str(u.dir),
                 "level": u.level, "workload_form": (u.outputs or {}).get("workload_form"), "slo_names": u.slo_names,
                 "roles": (u.outputs or {}).get("roles"),
-                "outputs_json": json.dumps(u.outputs, sort_keys=True) if u.outputs else None,
-                "outputs_stat": _stat(u.dir / "outputs.json")}
+                "outputs_json": json.dumps(u.outputs, sort_keys=True) if u.outputs else None}
         if u.outputs is None:
             rows.append(dict(base, file=None, table=None, schema=None, rows=None, bytes=None, num_row_groups=None, stats=None))
             continue
@@ -992,7 +1105,7 @@ def write_index(runs_dir, out: Optional[Path] = None, plan_dir=None) -> Path:
                              num_row_groups=md.num_row_groups, stats=stats))
     sch = pa.schema([("run_id", pa.string()), ("dir", pa.string()), ("level", pa.string()),
                      ("workload_form", pa.string()), ("slo_names", pa.list_(pa.string())), ("roles", pa.list_(pa.string())),
-                     ("outputs_json", pa.string()), ("outputs_stat", pa.string()), ("file", pa.string()), ("table", pa.string()), ("schema", pa.string()),
+                     ("outputs_json", pa.string()), ("file", pa.string()), ("table", pa.string()), ("schema", pa.string()),
                      ("rows", pa.int64()), ("bytes", pa.int64()), ("num_row_groups", pa.int64()), ("stats", stat_t)])
     out = Path(out) if out is not None else runs_dir / INDEX_FILE
     pq.write_table(pa.Table.from_pylist(rows, schema=sch), out, compression="zstd")
@@ -1004,20 +1117,50 @@ def read_index(runs_dir) -> pd.DataFrame:
     return pq.read_table(Path(runs_dir) / INDEX_FILE).to_pandas()
 
 
+def _conform(t: pa.Table, sch: pa.Schema) -> pa.Table:
+    """``t`` with exactly ``sch``'s columns (missing ones null), cast."""
+    cols = [t[f.name].cast(f.type) if f.name in t.column_names else pa.nulls(t.num_rows, f.type) for f in sch]
+    return pa.Table.from_arrays(cols, schema=sch)
+
+
 def compact(runs_dir, out_dir, tables: Optional[Sequence[str]] = None, *, legacy: bool = True, plan_dir=None) -> Dict[str, int]:
-    """A hive-partitioned copy (``out_dir/<table>/run_id=<id>/part-0.parquet``, `view_schema`
-    over the union of SLO names, zstd) of each table; returns rows written per table. Legacy
-    runs are included (converted) unless ``legacy=False``. Overwrites ``out_dir/<table>``."""
+    """A hive-partitioned copy (``out_dir/<table>/run_id=<id>/*.parquet``, `view_schema` over
+    the union of SLO names of all runs, zstd) of each table; returns rows written per table.
+    ``out_dir/<table>`` is replaced, so runs deleted from ``runs_dir`` disappear. v1 runs are
+    streamed from their Parquet files (never materialized); legacy runs (converted, unless
+    ``legacy=False``) and runs in non-standard dirs are written one at a time."""
+    import shutil
+
+    runs_dir = Path(runs_dir).resolve()
     out_dir = Path(out_dir)
     res = {}
-    units, _ = _resolve(Path(runs_dir), None, plan_dir)
+    units, _ = _resolve(runs_dir, None, plan_dir)
+    opts = ds.ParquetFileFormat().make_write_options(compression="zstd")
     for t in tables or list(S.TABLES):
-        d = table_dataset(runs_dir, t, legacy=legacy, _units=units)
-        tbl = d.to_table()
-        ds.write_dataset(tbl, str(out_dir / t), format="parquet", partitioning=["run_id"], partitioning_flavor="hive",
-                         existing_data_behavior="delete_matching", basename_template="part-{i}.parquet",
-                         file_options=ds.ParquetFileFormat().make_write_options(compression="zstd"))
-        res[t] = tbl.num_rows
+        if t not in S.TABLES:
+            raise ValueError(f"unknown table {t!r}")
+        slos = _union_slos(units) if any(c.per_slo for c in S.COLUMNS[t]) else []
+        sch = _with_run_id(view_schema(t, slos))
+        dest = out_dir / t
+        if dest.exists():
+            shutil.rmtree(dest)
+        kw = dict(format="parquet", partitioning=ds.partitioning(pa.schema([("run_id", pa.string())]), flavor="hive"),
+                  existing_data_behavior="overwrite_or_ignore", file_options=opts)
+        direct = [u for u in units if u.outputs is not None and u.has(t) and u.dir.parent == runs_dir
+                  and u.dir.name == u.run_id]
+        n = 0
+        if direct:
+            d = table_dataset(runs_dir, t, legacy=False, _units=direct, _slos=slos)
+            ds.write_dataset(d, str(dest), schema=sch, basename_template="part-{i}.parquet", **kw)
+            n += d.count_rows()
+        for k, u in enumerate(u for u in units if u not in direct):
+            if u.outputs is None and not legacy:
+                continue
+            tb = table_dataset(runs_dir, t, legacy=legacy, _units=[u], _slos=slos).to_table()
+            if tb.num_rows:
+                ds.write_dataset(_conform(tb, sch), str(dest), schema=sch, basename_template=f"x{k}-{{i}}.parquet", **kw)
+                n += tb.num_rows
+        res[t] = n
     return res
 
 
