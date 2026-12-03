@@ -833,7 +833,7 @@ pub trait StepPricer: Send + Sync + std::fmt::Debug { fn step_time_s(&self, rank
 pub struct WorkerRef(pub u32);                 // IL global rank id
 pub struct MigrationId(pub u64);               // driver-allocated, sequential per run
 pub enum AbortReason { NoCapacity, Precondition, SourceKilled, DestKilled, Finished, Preempted, Cancelled, Policy }
-pub enum MigrationKind { Frozen { t: Time, bytes: u64 }, Completed { t: Time }, Aborted { t: Time, reason: AbortReason } }
+pub enum MigrationKind { Frozen { t: Time, bytes: u64, delta_bytes: u64 /* final flow; serde default 0 */ }, Completed { t: Time }, Aborted { t: Time, reason: AbortReason } }
 pub struct MigrationReport { pub id: MigrationId, pub req: RequestId, pub src: WorkerRef, pub dst: WorkerRef, pub kind: MigrationKind }
 pub enum Phase { Prefill, Decode, WaitingNoKv }
 pub struct RunningView { pub id: RequestId, pub context_tokens: u32, pub committed_output: u32,
@@ -853,7 +853,11 @@ fn expected_commits_per_pass(&self, w: WorkerRef) -> Option<f64>;  // 1, or 1 + 
 fn migrate(&mut self, req: &RequestId, dst: WorkerRef) -> MigrationId;   // deferred
 fn cancel_migration(&mut self, id: MigrationId);                  // after the freeze: Error
 fn evict(&mut self, req: &RequestId);                             // deferred; fails Evicted
-fn oracle_target_output_tokens(&self, req: &RequestId) -> Option<u32> { None }  // oracle_* policies ONLY
+fn oracle_target_output_tokens(&self, req: &RequestId) -> Option<u32> { None }  // oracle_* policies ONLY (driver: None for others)
+fn migration_after_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64>; // copy after src node's in-flight migrations (default flow_estimate_s)
+fn worker_gpus(&self, w: WorkerRef) -> Option<u32> { None }        // replica world size (tp)
+fn kv_bytes_for_tokens(&self, w: WorkerRef, tokens: u32) -> Option<u64> { None }  // KV bytes of a tokens-long sequence on w
+// RunningView.max_output_tokens = max_model_len − prompt (vLLM's default max_tokens; u32::MAX without max_model_len), never the target.
 // RecoveryPolicy gains (default no-op):
 fn on_migration(&mut self, _ctx: &mut dyn Ctx, _ev: &MigrationReport) {}
 ```

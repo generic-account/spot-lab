@@ -301,23 +301,33 @@ pub fn copy_estimate_s(
     setup_s + flow
 }
 
-/// §4.3 for the non-decode requests of a noticed source `src`: a prefill-phase request finishes
-/// if its prefill estimate ends by `deadline − safety_s`, else it is evicted now; a KV-less
-/// waiting request is evicted now. `settled` records each request decided (once).
+/// Requests a policy gave a final decision on a noticed instance, keyed by (instance, request):
+/// a request that moves to another instance and is noticed there again is decided afresh
+/// (review M6).
+pub type Settled = BTreeSet<(InstanceId, RequestId)>;
+
+/// §4.3 for the non-decode requests of a noticed source `src` (of instance `inst`, role `role`):
+/// a prefill-phase request finishes if its prefill estimate, plus on a P/D prefill instance its
+/// hand-off to the fastest live decode worker, ends by `deadline − safety_s`; else it is
+/// evicted now. A KV-less waiting request is evicted now. `settled` records each request decided
+/// (once per instance).
+#[allow(clippy::too_many_arguments)]
 pub fn settle_unstarted(
     ctx: &mut dyn Ctx,
+    inst: InstanceId,
     src: WorkerRef,
+    role: Role,
     held: &[spotlab_core::RunningView],
     deadline: Time,
     safety_s: f64,
-    settled: &mut BTreeSet<RequestId>,
+    settled: &mut Settled,
 ) {
     let now = ctx.now();
     for r in held {
         match r.phase {
             Phase::Decode => {}
             Phase::WaitingNoKv => {
-                if settled.insert(r.id.clone()) {
+                if settled.insert((inst, r.id.clone())) {
                     ctx.evict(&r.id);
                 }
             }
@@ -326,12 +336,45 @@ pub fn settle_unstarted(
                     .request_progress(&r.id)
                     .map_or(r.context_tokens, |p| p.input_tokens);
                 let left = prompt.saturating_sub(r.context_tokens);
-                let done = now + ctx.prefill_estimate_s(left, src).unwrap_or(0.0);
-                if done > deadline - safety_s && settled.insert(r.id.clone()) {
+                let handoff = if role == Role::Prefill {
+                    handoff_estimate_s(&*ctx, src, prompt)
+                } else {
+                    0.0
+                };
+                let done = now + ctx.prefill_estimate_s(left, src).unwrap_or(0.0) + handoff;
+                if done > deadline - safety_s && settled.insert((inst, r.id.clone())) {
                     ctx.evict(&r.id);
                 }
             }
         }
+    }
+}
+
+/// §4.3 (P/D): estimated hand-off of a `prompt`-token sequence from prefill worker `src` to the
+/// fastest live, non-noticed decode worker (0 without one or without a byte count).
+pub fn handoff_estimate_s(ctx: &dyn Ctx, src: WorkerRef, prompt: u32) -> f64 {
+    let Some(bytes) = ctx.kv_bytes_for_tokens(src, prompt) else {
+        return 0.0;
+    };
+    let mut best = f64::INFINITY;
+    for v in ctx.instances() {
+        if v.slot.key_ns.role() != Role::Decode
+            || v.standby
+            || v.notice_deadline.is_some()
+            || v.state != LifecycleState::Serving
+        {
+            continue;
+        }
+        for d in ctx.workers(v.id) {
+            if let Some(e) = ctx.flow_estimate_s(bytes, &Endpoint::Worker(src), &Endpoint::Worker(d)) {
+                best = best.min(e);
+            }
+        }
+    }
+    if best.is_finite() {
+        best
+    } else {
+        0.0
     }
 }
 
@@ -346,6 +389,20 @@ pub fn pick_destination(
     bytes: u64,
     need_blocks: u64,
     queued: &BTreeMap<WorkerRef, u64>,
+) -> Option<WorkerRef> {
+    let est = |b: u64, d: WorkerRef| ctx.flow_estimate_s(b, &Endpoint::Worker(src), &Endpoint::Worker(d));
+    pick_destination_by(ctx, src, role, bytes, need_blocks, queued, &est)
+}
+
+/// [`pick_destination`] with the copy estimate `est(bytes, dst)` (`None` = unreachable).
+pub fn pick_destination_by(
+    ctx: &dyn Ctx,
+    src: WorkerRef,
+    role: Role,
+    bytes: u64,
+    need_blocks: u64,
+    queued: &BTreeMap<WorkerRef, u64>,
+    est: &dyn Fn(u64, WorkerRef) -> Option<f64>,
 ) -> Option<WorkerRef> {
     let mut best: Option<(f64, usize, WorkerRef)> = None;
     for v in ctx.instances() {
@@ -364,9 +421,7 @@ pub fn pick_destination(
                 continue;
             }
             let total = queued.get(&d).copied().unwrap_or(0) + bytes;
-            let est = ctx
-                .flow_estimate_s(total, &Endpoint::Worker(src), &Endpoint::Worker(d))
-                .unwrap_or(f64::INFINITY);
+            let est = est(total, d).unwrap_or(f64::INFINITY);
             let running = ctx
                 .worker_requests(d)
                 .iter()
@@ -448,8 +503,8 @@ pub struct MigrateAll {
     r: Replacer,
     /// Migrations issued, by request.
     placed: BTreeMap<RequestId, Placed>,
-    /// Requests already given the fallback rule.
-    settled: BTreeSet<RequestId>,
+    /// Requests already given the fallback rule, per noticed instance.
+    settled: Settled,
 }
 
 impl MigrateAll {
@@ -466,8 +521,9 @@ impl MigrateAll {
         }
     }
 
-    fn fallback(&mut self, ctx: &mut dyn Ctx, req: &RequestId, max_out: u32, itl: f64, dl: Time) {
-        if self.settled.insert(req.clone()) {
+    #[allow(clippy::too_many_arguments)]
+    fn fallback(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, req: &RequestId, max_out: u32, itl: f64, dl: Time) {
+        if self.settled.insert((inst, req.clone())) {
             drain_or_replay(ctx, &self.survival, req, max_out, itl, dl, self.p.p_finish);
         }
     }
@@ -499,7 +555,7 @@ impl RecoveryPolicy for MigrateAll {
             max_out.extend(held.iter().map(|r| (r.id.clone(), r.max_output_tokens)));
             // Prefill-phase requests finish if they can before the deadline, else go now;
             // KV-less queued requests go now.
-            settle_unstarted(ctx, src, &held, deadline, self.p.safety_s, &mut self.settled);
+            settle_unstarted(ctx, inst, src, role, &held, deadline, self.p.safety_s, &mut self.settled);
             cands.extend(candidates(ctx, src));
             probe.insert(src, pick_destination(ctx, src, role, 0, 0, &queued));
         }
@@ -539,7 +595,7 @@ impl RecoveryPolicy for MigrateAll {
         for c in leftover {
             let m = max_out.get(&c.id).copied().unwrap_or(u32::MAX);
             let i = itl.get(&c.src).copied().unwrap_or(ITL_FALLBACK_S);
-            self.fallback(ctx, &c.id, m, i, deadline);
+            self.fallback(ctx, inst, &c.id, m, i, deadline);
         }
     }
 
@@ -563,13 +619,13 @@ impl RecoveryPolicy for MigrateAll {
         match reason {
             // Holds no KV now: cheap recompute elsewhere.
             AbortReason::Preempted => {
-                if self.settled.insert(ev.req.clone()) {
+                if self.settled.insert((p.src_inst, ev.req.clone())) {
                     ctx.evict(&ev.req);
                 }
             }
             AbortReason::NoCapacity | AbortReason::Precondition | AbortReason::DestKilled => {
                 let itl = token_interval_s(&*ctx, p.src);
-                self.fallback(ctx, &ev.req, p.max_output, itl, p.deadline);
+                self.fallback(ctx, p.src_inst, &ev.req, p.max_output, itl, p.deadline);
             }
             _ => {}
         }

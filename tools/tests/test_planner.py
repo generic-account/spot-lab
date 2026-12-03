@@ -797,6 +797,10 @@ def test_hybrid_migration_policies_take_only_their_params(tmp_path):
     assert len({c.key for c in cands}) == len(cands)
     kept, _ = P.apply_reduction(cands, sp, [{"fix": "lambda", "value": 0.0}])
     assert {c.table.get("policy_params", {}).get("lambda") for c in kept} == {0.0, None}
+    # Infinity as a TOML float (`value = inf`) matches the stored "inf" (review minor).
+    for v in (float("inf"), "inf"):
+        kept, _ = P.apply_reduction(cands, sp, [{"fix": "lambda", "value": v}])
+        assert {c.table.get("policy_params", {}).get("lambda") for c in kept} == {"inf", None}, v
     P.plan(spec, _opts(tmp_path / "plan"))
     cfgs = [cfg for _, cfg in _plan_cfgs(tmp_path / "plan")]
     pol = [cfg["policy"] for cfg in cfgs if cfg["candidate"]["policy"] == "admission_hybrid"]

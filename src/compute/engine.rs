@@ -97,6 +97,11 @@ impl ComputeEngine {
     /// Price step times with `model`. Under [`StepCostModel::Linear`] a
     /// step's time is the fitted function of its batch; its bytes and FLOPs
     /// (and so the utilisation figures) stay the roofline's.
+    /// SPOTLAB: the replica's parallelism.
+    pub fn parallel(&self) -> &ParallelConfig {
+        &self.parallel
+    }
+
     pub fn with_step_cost(mut self, model: StepCostModel) -> Self {
         self.step_cost = model;
         self

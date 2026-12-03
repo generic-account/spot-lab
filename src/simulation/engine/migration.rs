@@ -955,27 +955,58 @@ impl Engine {
     pub fn worker_requests(&self, w: WorkerId) -> Option<Vec<HeldRequest>> {
         let &(pool, slot) = self.topology.slot_of.get(&w)?;
         let sched = &self.topology.pools[pool].worker(slot).scheduler;
+        let max_model_len = sched.config().max_model_len;
         let view = |r: &Request, running: bool| HeldRequest {
             id: r.request_id.clone(),
             context_tokens: r.num_computed_tokens,
             output_tokens: r.num_output_tokens,
             max_output_tokens: r.max_output_tokens,
             prompt_tokens: r.num_prompt_tokens,
+            max_model_len,
             running,
             prefill: r.is_prefill(),
             holds_kv: !r.kv_blocks.is_empty(),
             migrating: self.mig.by_req.contains_key(&r.request_id),
         };
-        let mut out: Vec<HeldRequest> = sched.running().iter().map(|r| view(r, true)).collect();
+        // A request being cancelled or evicted (it leaves at its worker's next
+        // pass boundary) is already gone for a policy: it can neither be
+        // evicted nor migrated again (review C4).
+        let live = |r: &&Request| !self.cancelling.contains_key(&r.request_id);
+        let mut out: Vec<HeldRequest> = sched
+            .running()
+            .iter()
+            .filter(live)
+            .map(|r| view(r, true))
+            .collect();
         out.extend(
             sched
                 .waiting()
                 .iter()
                 .chain(sched.pending_transfers())
                 .chain(sched.pending_storage())
+                .filter(live)
                 .map(|r| view(r, false)),
         );
         Some(out)
+    }
+
+    /// SPOTLAB: patch 8. GPUs of worker `w` (its replica world size `tp`).
+    pub fn worker_gpus(&self, w: WorkerId) -> Option<u32> {
+        let &(pool, slot) = self.topology.slot_of.get(&w)?;
+        Some(self.topology.pools[pool].worker(slot).compute_engine.parallel().tp.max(1))
+    }
+
+    /// SPOTLAB: patch 8. Bytes of a `tokens`-token sequence's KV on worker
+    /// `w` (what a hand-off or migration of it sends).
+    pub fn worker_transfer_bytes(&self, w: WorkerId, tokens: u32) -> Option<u64> {
+        let &(pool, slot) = self.topology.slot_of.get(&w)?;
+        Some(
+            self.topology.pools[pool]
+                .worker(slot)
+                .scheduler
+                .kv_cache_manager()
+                .sequence_transfer_bytes(tokens),
+        )
     }
 
     /// SPOTLAB: patch 8. Free KV blocks of worker `w`.
@@ -1097,6 +1128,9 @@ pub struct HeldRequest {
     pub output_tokens: u32,
     pub max_output_tokens: u32,
     pub prompt_tokens: u32,
+    /// The worker's scheduler `max_model_len` (the engine's cap on prompt +
+    /// output), if set.
+    pub max_model_len: Option<u32>,
     /// In the running set (else queued).
     pub running: bool,
     /// Its next pass is (re)prefill.

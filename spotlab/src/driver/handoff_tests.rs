@@ -541,7 +541,7 @@ impl spotlab_core::RecoveryPolicy for EstProbe {
     }
     fn on_migration(&mut self, _: &mut dyn spotlab_core::Ctx, ev: &spotlab_core::MigrationReport) {
         let row = match ev.kind {
-            spotlab_core::MigrationKind::Frozen { t, bytes } => ("frozen".into(), t, bytes),
+            spotlab_core::MigrationKind::Frozen { t, bytes, .. } => ("frozen".into(), t, bytes),
             spotlab_core::MigrationKind::Completed { t } => ("completed".into(), t, 0),
             spotlab_core::MigrationKind::Aborted { t, .. } => ("aborted".into(), t, 0),
         };

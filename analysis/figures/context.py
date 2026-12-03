@@ -41,6 +41,13 @@ from .. import ledger as L
 from .. import sensitivity as S_
 
 POLICY_SHORT = {"drain": "Drain", "replay": "Replay", "overprovision_fallback": "OPF", "migrate": "Migrate"}
+
+
+def policy_short(p: str) -> str:
+    """Display label of policy ``p``; an ``oracle_*`` policy is marked as a reference."""
+    from ..oracle import label
+
+    return label(POLICY_SHORT.get(p, p), p)
 HAZARD_AXES = ("axis_environment.h_per_instance_day",)
 BURST_AXES = ("axis_environment.B", "axis_environment.burstiness", "meta_B", "meta_burstiness_B", "burstiness_B")
 
@@ -189,7 +196,7 @@ def enrich(df: pd.DataFrame) -> pd.DataFrame:
             sb = sb + _num(df[f"{role}_standby"]).fillna(0.0)
     df["spot_frac"] = (num / den.replace(0, np.nan)).round(3)
     df["standby_n"] = sb.astype(int)
-    pol = _col(df, "policy", "").map(str).map(lambda p: POLICY_SHORT.get(p, p))
+    pol = _col(df, "policy", "").map(str).map(policy_short)
     ra = _col(df, "replace_at", "").fillna("").map(str)
     df["policy_variant"] = pol + ra.map(lambda r: f" @{r}" if r else "")
     df["family"] = [

@@ -745,6 +745,25 @@ impl Flows {
         class: FlowClass,
         deadline: Option<f64>,
     ) -> f64 {
+        self.estimate_new_alloc_without(path, bytes, latency, rate_cap, class, deadline, None)
+    }
+
+    /// SPOTLAB: patch 8. [`Self::estimate_new_alloc`] with the in-flight
+    /// decode migrations leaving any worker in `origins` left out: the
+    /// estimate of a copy serialized *after* those (a policy accounts for
+    /// their remaining time itself). Without this, the new flow shares (or,
+    /// under a priority fill, queues behind) the very copies it follows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn estimate_new_alloc_without(
+        &self,
+        path: &[EdgeId],
+        bytes: f64,
+        latency: f64,
+        rate_cap: Option<f64>,
+        class: FlowClass,
+        deadline: Option<f64>,
+        origins: Option<&dyn Fn(usize) -> bool>,
+    ) -> f64 {
         // Sorts after every real id with the same class and deadline.
         const VIRTUAL_ID: &str = "\u{10FFFF}virtual";
         let latency = latency.max(0.0);
@@ -756,6 +775,10 @@ impl Flows {
             .in_flight
             .iter()
             .filter(|(_, t)| t.bytes_remaining > DONE_EPSILON_BYTES)
+            .filter(|(_, t)| {
+                !(t.owner == Owner::Migration
+                    && origins.zip(t.origin).is_some_and(|(f, o)| f(o)))
+            })
             .collect();
         if p.mode != SharingMode::MaxMin {
             entries.sort_by(|a, b| {
@@ -1914,6 +1937,44 @@ mod tests {
         assert_eq!(f.deadline_of("a"), Some(9.0));
         assert_eq!(f.deadline_of("b"), None);
         assert_eq!(f.class_of("a"), Some(FlowClass::Handoff));
+    }
+
+    /// Review C3: a copy serialized after the decode migrations leaving the
+    /// same node must not be priced as sharing (max_min) or queueing behind
+    /// (edf: same class and deadline, the virtual flow sorts last → rate 0)
+    /// them.
+    #[test]
+    fn estimate_without_own_migrations_prices_a_serialized_successor() {
+        let mut f = Flows::new();
+        let e = f.add_edge("nic", 10.0);
+        f.submit("rec:mig:a:0".into(), Owner::Migration, vec![e], 1000, 0.0, 0.0);
+        f.tag("rec:mig:a:0", Some(3), Some(50.0));
+        let mine = |w: usize| w == 3;
+        let other = |w: usize| w == 4;
+        // max_min: half the NIC with it, all of it after it.
+        assert!(approx(f.estimate_new_alloc(&[e], 100.0, 0.0, None, FlowClass::Rec, Some(50.0)), 20.0));
+        let t = f.estimate_new_alloc_without(&[e], 100.0, 0.0, None, FlowClass::Rec, Some(50.0), Some(&mine));
+        assert!(approx(t, 10.0), "{t}");
+        // edf: same class and deadline → behind it, no bandwidth at all.
+        f.set_sharing(policy(SharingMode::EdfWithinClass)).unwrap();
+        assert_eq!(
+            f.estimate_new_alloc(&[e], 100.0, 0.0, None, FlowClass::Rec, Some(50.0)),
+            f64::INFINITY
+        );
+        let t = f.estimate_new_alloc_without(&[e], 100.0, 0.0, None, FlowClass::Rec, Some(50.0), Some(&mine));
+        assert!(approx(t, 10.0), "{t}");
+        // Another node's migration still counts; so does a non-migration flow from this node.
+        assert_eq!(
+            f.estimate_new_alloc_without(&[e], 100.0, 0.0, None, FlowClass::Rec, Some(50.0), Some(&other)),
+            f64::INFINITY
+        );
+        f.submit("h".into(), Owner::Handoff, vec![e], 1000, 0.0, 0.0);
+        f.tag("h", Some(3), Some(40.0));
+        assert_eq!(
+            f.estimate_new_alloc_without(&[e], 100.0, 0.0, None, FlowClass::Rec, Some(50.0), Some(&mine)),
+            f64::INFINITY,
+            "the hand-off (strictly prior class) is not ours to skip"
+        );
     }
 
     #[test]

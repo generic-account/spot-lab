@@ -27,6 +27,7 @@ import pandas as pd
 from tools.paths import main_checkout, repo_root
 
 from . import hist as H
+from .oracle import is_oracle_policy, oracle_candidates, oracle_mask
 from .stats import (
     Estimate,
     bootstrap,
@@ -497,6 +498,12 @@ def regret(
         incomplete[c] = "; ".join(x for x in (incomplete.get(c), f"{failure_mode} {r}") if x)
     if incomplete:
         notes.append(f"{len(incomplete)} candidate(s) excluded for incomplete replications")
+    # Oracle policies are a reference line, never a selectable candidate.
+    orc = oracle_candidates(df, cc)
+    if orc:
+        notes.append(f"{len(orc)} oracle_* candidate(s) excluded from selection (reference only)")
+    ex_A = {**ex_A, **{c: "oracle" for c in orc}}
+    ex_F = {**ex_F, **{c: "oracle" for c in orc}}
     ff = ok_rows(df, "failure_free", "selection")
     ff = ff[ff["meta_cell"].isin(ff_cells)]
     ff_pr = _per_rep(ff, slo, cc)
@@ -607,6 +614,7 @@ def first_order_regret(df: pd.DataFrame, cell: Mapping, r_k_of, slo: str, q_min:
     and c_F (common random numbers: same rep seeds and t0 draws)."""
     cc = cand_col(df)
     notes = ["first-order (arch §6.4): temporal clustering invisible; flag on the burstiness axis"]
+    orc = oracle_candidates(df, cc)
     nan_est = Estimate(math.nan, math.nan, math.nan, 0, "none")
     parts, rks = {"selection": {}, "heldout": {}}, {}
     for split in parts:
@@ -615,6 +623,8 @@ def first_order_regret(df: pd.DataFrame, cell: Mapping, r_k_of, slo: str, q_min:
         ec = ec_rows_of_cell(ok_rows(df, "event_conditioned", split), cell)
         free = set(ff.loc[spot_free_mask(ff), cc])
         for cand, g in ff.groupby(cc, sort=True):
+            if cand in orc:
+                continue  # oracle: reference only, never selected
             rk = {} if cand in free else r_k_of(cand, cell)
             if rk is None or (cand not in free and not (ec[cc] == cand).any()):
                 continue
@@ -622,7 +632,7 @@ def first_order_regret(df: pd.DataFrame, cell: Mapping, r_k_of, slo: str, q_min:
             parts[split][cand] = _fo_parts(g, ec[ec[cc] == cand], slo)
     ff_sel = ok_rows(df, "failure_free", "selection")
     ff_sel = ff_sel[ff_sel["meta_cell"] == cell["ff_cell"]]
-    c_A = argmin_J(_per_rep(ff_sel, slo, cc), slo, q_min) if len(ff_sel) else None
+    c_A = argmin_J(_per_rep(ff_sel, slo, cc), slo, q_min, exclude=orc) if len(ff_sel) else None
 
     def all_idx(pp):
         reps = sorted(set.intersection(*[set(p[0]) for p in pp.values()])) if pp else []
@@ -702,6 +712,8 @@ def pooled_table(df: pd.DataFrame, cell: str, slo: str, *, mode: str = "long_hor
     out = []
     for c, g in rows.groupby(cc, sort=True):
         rec = {cc: c, "J": J_of(g, slo), "Q": Q_of(g, slo), "n_reps": len(g)}
+        if "policy" in g.columns:
+            rec["policy"] = g["policy"].iloc[0]
         for metric, q in latency:
             merged = H.merge(json.loads(s) for s in g[f"hist_{metric}"])
             rec[f"{metric}_p{int(round(q * 100))}"] = H.quantile(merged, q)
@@ -710,9 +722,15 @@ def pooled_table(df: pd.DataFrame, cell: str, slo: str, *, mode: str = "long_hor
 
 
 def pareto(table: pd.DataFrame, latency_col: str) -> pd.DataFrame:
-    """Adds `pareto` (bool) over (J min, latency min, Q max)."""
+    """Adds `pareto` (bool) over (J min, latency min, Q max) and `oracle` (bool). Oracle policies
+    are reference points only: never on the front and never dominating a candidate."""
     t = table.copy()
-    t["pareto"] = pareto_front(t[["J", latency_col, "Q"]].to_numpy(float), ["min", "min", "max"]) if len(t) else []
+    orc = oracle_mask(t).to_numpy(bool)
+    t["oracle"] = orc
+    on = np.zeros(len(t), bool)
+    if (~orc).any():
+        on[~orc] = pareto_front(t.loc[~orc, ["J", latency_col, "Q"]].to_numpy(float), ["min", "min", "max"])
+    t["pareto"] = on
     return t
 
 
@@ -861,7 +879,8 @@ def f1_envelope(df: pd.DataFrame, slo: str, q_min: float, *, failure_mode: str =
         ex = incomplete_candidates(df, mode, list(rows["meta_cell"].unique()))
         sel = _per_rep(rows[rows["split"] == "selection"], slo, cc)
         c = argmin_J(sel, slo, q_min, exclude=ex) if len(sel) else None
-        rec = dict(keys, mode=mode, chosen=c, n_candidates=int(rows[cc].nunique()))
+        rec = dict(keys, mode=mode, chosen=c, n_candidates=int(rows[cc].nunique()),
+                   oracle=is_oracle_policy(keys.get("policy_label", "").split("@", 1)[0]))
         if c is None:
             rec.update(J_sel=math.nan, J=math.nan, J_lo=math.nan, J_hi=math.nan, Q=math.nan, n_heldout=0,
                        feasible=False)

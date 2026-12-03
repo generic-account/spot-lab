@@ -901,13 +901,13 @@ impl Driver {
             .ok_or_else(|| format!("report of unknown migration {}", ev.mig_id))?;
         let i = rec.req;
         let kind = match ev.kind {
-            MigrationEventKind::Frozen { t, bytes, .. } => {
+            MigrationEventKind::Frozen { t, bytes, delta_bytes } => {
                 rec.frozen = true;
                 rec.bytes = bytes;
                 rec.last_commit = self.buf.reqs[i].last_commit_t;
                 let q = t - rec.begin_t;
                 self.buf.reqs[i].migration_queue_s.push(q);
-                MigrationKind::Frozen { t, bytes }
+                MigrationKind::Frozen { t, bytes, delta_bytes }
             }
             MigrationEventKind::Completed { t } => {
                 let rec = self.migs.remove(&id).expect("present");
@@ -1907,8 +1907,10 @@ impl Driver {
         f: &mut dyn FnMut(&mut dyn RecoveryPolicy, &mut dyn spotlab_core::Ctx),
     ) -> Result<(), String> {
         let mut policy = self.policy.take().expect("policy re-entered");
+        // arch §5: only an `oracle_*` policy may read target lengths (review M2).
+        let oracle = policy.name().starts_with("oracle_");
         let (actions, errors) = {
-            let mut ctx = DriverCtx::new(self, subject);
+            let mut ctx = DriverCtx::new(self, subject).with_oracle(oracle);
             f(policy.as_mut(), &mut ctx);
             ctx.finish()
         };

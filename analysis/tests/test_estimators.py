@@ -337,3 +337,33 @@ def test_first_order_uncovered_tail_is_lower_bound():
     t = E.first_order_table(df, [{"key": "E", "ff_cell": "FF", "ec_cell": "EC"}],
                             lambda c, cell: {1: 9e-5, 2: 1e-5}, SLO, split="selection", resamples=20)
     assert t.iloc[0].J_bound == "lower_bound" and t.iloc[0].flag_uncovered_tail
+
+
+def test_oracle_policies_are_never_selected_or_on_a_front():
+    """Review M3: ``oracle_*`` candidates are a reference only: excluded from c_A / c_F, from the
+    Pareto front (and cannot dominate), and marked in envelopes."""
+    from analysis import pareto as P
+    from analysis.oracle import is_oracle_policy, oracle_mask
+
+    df = _ledger({"a": 100.0, "b": 110.0, "o": 50.0}, {"a": 150.0, "b": 120.0, "o": 60.0}, noise=0.01)
+    df["policy"] = np.where(df.meta_candidate_key == "o", "oracle_admission", "drain")
+    r = E.regret(df, "E", SLO, 0.9, resamples=200)
+    assert (r.c_A, r.c_F) == ("a", "b"), "the cheaper oracle is never chosen"
+    assert "o" not in r.incomplete_reps and any("oracle" in n for n in r.notes)
+    t = E.pareto(E.pooled_table(df, "E", SLO), "ttft_p99")
+    got = dict(zip(t.meta_candidate_key, zip(t.pareto, t.oracle)))
+    assert got["o"] == (False, True)
+    assert got["b"][0], "the oracle does not dominate the real front"
+    f = P.front(t.drop(columns=["pareto", "oracle"]), {"J": "min", "Q": "max"}, {"Q": (">=", 0.9)})
+    assert not f.loc[f.meta_candidate_key == "o", "pareto"].any() and f.loc[f.meta_candidate_key == "b", "pareto"].all()
+    env = E.f1_envelope(df.assign(aggregated_spot_fraction=1.0), SLO, 0.9)
+    assert set(env.loc[env.oracle, "policy_label"]) == {"oracle_admission"}
+    assert is_oracle_policy("oracle_admission (oracle ref.)") and not is_oracle_policy("drain")
+    assert oracle_mask(pd.DataFrame({"x": [1]})).tolist() == [False]
+
+
+def test_oracle_policy_label_in_figures():
+    from analysis.figures.context import policy_short
+
+    assert policy_short("drain") == "Drain"
+    assert policy_short("oracle_admission") == "oracle_admission (oracle ref.)"

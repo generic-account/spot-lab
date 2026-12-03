@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from typing import Dict, List, Tuple
 
 from .. import search3 as S3
 from ..ids import canonical_json
 from .common import MIGRATION_PARAMS, PlanError, _as_list
 from .candidates import Candidate, _policies, _policy_index, _replace_ats
+
+
+def _inf_word(v):
+    """Infinity travels as "inf" in candidate tables; a TOML ``inf`` float compares equal to it."""
+    return "inf" if isinstance(v, float) and math.isinf(v) and v > 0 else v
 
 
 def role_spec(c: Candidate) -> Dict[str, str]:
@@ -87,14 +93,14 @@ def apply_reduction(cands: List[Candidate], spec: dict, rules: List[dict]) -> Tu
             keep = [c for c in keep if any(l.split(":", 1)[1] in allowed
                                            for l in str(c.extra.get("headroom_labels", "")).split(";") if l)]
         elif "fix" in rule:
-            f, v = rule["fix"], rule["value"]
+            f, v = rule["fix"], _inf_word(rule["value"])
 
             def match(c: Candidate) -> bool:
                 if f in ("policy", "pd_ratio", "replace_at"):
                     return f not in c.table or c.table.get(f) == v
                 if f in MIGRATION_PARAMS:
                     pp = c.table.get("policy_params") or {}
-                    return f not in pp or pp[f] == v
+                    return f not in pp or _inf_word(pp[f]) == v
                 vals = [rc.table().get(f) for rc in c.roles.values()]
                 return all(x == v for x in vals if x is not None)
 

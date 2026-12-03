@@ -68,6 +68,18 @@ pub struct DriverCtx<'a> {
     ledger: BTreeMap<u32, u64>,
     /// Sequence slots `migrate` calls of this callback take, per destination worker.
     seq_ledger: BTreeMap<u32, u32>,
+    /// The policy is an oracle (`oracle_*`, arch §5): only then may it read target lengths.
+    oracle: bool,
+}
+
+/// `RunningView::max_output_tokens` as a client sees it (review C1): vLLM's default `max_tokens`
+/// = `max_model_len − prompt`, never the workload's target length (IL's `max_output_tokens`
+/// equals the target). At least one more than the tokens already generated.
+pub fn visible_max_output(max_model_len: Option<u32>, prompt: u32, generated: u32) -> u32 {
+    match max_model_len {
+        Some(m) => m.saturating_sub(prompt).max(generated.saturating_add(1)),
+        None => u32::MAX,
+    }
 }
 
 impl<'a> DriverCtx<'a> {
@@ -88,7 +100,14 @@ impl<'a> DriverCtx<'a> {
             subject,
             ledger: BTreeMap::new(),
             seq_ledger: BTreeMap::new(),
+            oracle: false,
         }
+    }
+
+    /// Grants oracle access ([`Ctx::oracle_target_output_tokens`]) for an `oracle_*` policy.
+    pub fn with_oracle(mut self, oracle: bool) -> Self {
+        self.oracle = oracle;
+        self
     }
 
     /// The queued actions and any contract violations.
@@ -179,7 +198,8 @@ impl Ctx for DriverCtx<'_> {
             unit: q.unit.clone(),
             release_t: q.release_t,
             input_tokens: q.input_tokens,
-            committed_output_tokens: q.delivered,
+            // Live commits (patch 11) count before completion (review M1).
+            committed_output_tokens: q.delivered.max(q.committed),
             first_token_t: q.first_token_t,
             attempts: q.attempts,
             instance: if q.status == Status::InEngine {
@@ -376,7 +396,7 @@ impl Ctx for DriverCtx<'_> {
                     committed_output: q.map_or(0, |q| q.committed),
                     last_commit_t: q.and_then(|q| q.last_commit_t),
                     phase,
-                    max_output_tokens: h.max_output_tokens,
+                    max_output_tokens: visible_max_output(h.max_model_len, h.prompt_tokens, h.output_tokens),
                     migrating: h.migrating,
                 }
             })
@@ -436,8 +456,30 @@ impl Ctx for DriverCtx<'_> {
         self.actions.push(Action::Evict(req.clone()));
     }
 
-    /// The workload's target output length of `req` (read only by `oracle_*` policies).
+    /// The workload's target output length of `req`: `oracle_*` policies only (review M2);
+    /// `None` for any other.
     fn oracle_target_output_tokens(&self, req: &RequestId) -> Option<u32> {
+        if !self.oracle {
+            return None;
+        }
         self.d.buf.get(req).map(|q| q.output_tokens)
+    }
+
+    fn migration_after_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
+        self.d.engine.worker_state(WorkerId(src.0))?;
+        self.d.engine.worker_state(WorkerId(dst.0))?;
+        let g = self.d.engine.memory();
+        let g = g.lock().unwrap();
+        let (a, b) = (src.0 as usize, dst.0 as usize);
+        g.estimate_migration_after_node(a, b, bytes, self.d.p.rec_flow_cap, g.worker_deadline(a))
+            .ok()
+    }
+
+    fn worker_gpus(&self, w: WorkerRef) -> Option<u32> {
+        self.d.engine.worker_gpus(WorkerId(w.0))
+    }
+
+    fn kv_bytes_for_tokens(&self, w: WorkerRef, tokens: u32) -> Option<u64> {
+        self.d.engine.worker_transfer_bytes(WorkerId(w.0), tokens)
     }
 }

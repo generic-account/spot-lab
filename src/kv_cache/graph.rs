@@ -2396,6 +2396,34 @@ impl MemoryGraph {
         ))
     }
 
+    /// SPOTLAB: patch 8. [`Self::estimate_migration`] of a copy that starts
+    /// only once the decode migrations already leaving `from`'s node are
+    /// done: those flows are left out of the allocation (a policy serializing
+    /// copies on one NIC accounts for their remaining time itself).
+    pub fn estimate_migration_after_node(
+        &self,
+        from: WorkerId,
+        to: WorkerId,
+        bytes: u64,
+        cap_bytes_per_s: Option<f64>,
+        deadline: Option<f64>,
+    ) -> Result<f64, String> {
+        self.check_gpu(from)?;
+        self.check_gpu(to)?;
+        let path = self.migration_route(from, to)?;
+        let node = self.node_of[from];
+        let same_node = |w: usize| self.node_of.get(w) == Some(&node);
+        Ok(self.flows.estimate_new_alloc_without(
+            &path.edges,
+            bytes as f64,
+            path.latency,
+            cap_bytes_per_s,
+            FlowClass::Rec,
+            deadline,
+            Some(&same_node),
+        ))
+    }
+
     /// SPOTLAB: patch 8. Abandon decode migration flow `id`, returning the
     /// bytes it had left to send (`None` when it is not in flight).
     pub fn cancel_migration_remaining(&mut self, id: &str) -> Option<f64> {

@@ -2511,3 +2511,67 @@ fn oracle_admission_moves_only_requests_that_cannot_finish() {
         assert_eq!(r.output_tokens, 4000, "{}", r.id);
     }
 }
+
+/// At the notice records, for every decode request of the noticed instance: its visible
+/// `max_output_tokens`, `oracle_target_output_tokens`, and the committed counts of
+/// `RunningView` and `RequestProgress`. Named `name`.
+struct InfoProbe {
+    name: &'static str,
+    log: Arc<Mutex<Vec<(u32, Option<u32>, u32, u32)>>>,
+}
+
+impl RecoveryPolicy for InfoProbe {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _deadline: Time) {
+        let mut log = self.log.lock().unwrap();
+        for w in ctx.workers(inst) {
+            for r in ctx.worker_requests(w) {
+                if r.phase != spotlab_core::Phase::Decode {
+                    continue;
+                }
+                let q = ctx.request_progress(&r.id).unwrap();
+                log.push((
+                    r.max_output_tokens,
+                    ctx.oracle_target_output_tokens(&r.id),
+                    r.committed_output,
+                    q.committed_output_tokens,
+                ));
+            }
+        }
+    }
+    fn on_kill(&mut self, _: &mut dyn Ctx, _: InstanceId, _: &[RequestId], _: bool) {}
+    fn on_ready(&mut self, _: &mut dyn Ctx, _: InstanceId) {}
+}
+
+/// Review C1 / M1 / M2: a realizable policy sees neither the target output length (not as
+/// `RunningView.max_output_tokens`, IL's own `max_output_tokens` being the target, nor via
+/// `oracle_target_output_tokens`); an `oracle_*` policy may read the target; and
+/// `RequestProgress.committed_output_tokens` counts live commits mid-decode.
+#[test]
+fn only_oracle_policies_see_target_lengths_and_progress_counts_live_commits() {
+    let reqs: Vec<(f64, u32, u32)> = (0..2).map(|k| (0.01 * k as f64, 3000, 4000)).collect();
+    for (name, oracle) in [("info_probe", false), ("oracle_info_probe", true)] {
+        let log: Arc<Mutex<Vec<(u32, Option<u32>, u32, u32)>>> = Arc::default();
+        let p = InfoProbe { name, log: log.clone() };
+        driver(mig_fx(1e9, reqs.clone(), 3.0), Box::new(p)).run().unwrap();
+        let log = log.lock().unwrap();
+        assert!(!log.is_empty(), "{name}: a decode request at the notice");
+        for &(max_out, target, committed, progress) in log.iter() {
+            assert_eq!(max_out, u32::MAX, "{name}: no max_model_len → no cap, never the target 4000");
+            assert_eq!(target, oracle.then_some(4000), "{name}");
+            assert!(committed > 0, "{name}: decoding since t ≈ 0");
+            assert_eq!(progress, committed, "{name}: live commits, not completions only");
+        }
+    }
+}
+
+/// Review C1: the visible cap is vLLM's default `max_tokens` = `max_model_len − prompt`.
+#[test]
+fn visible_max_output_is_the_engine_cap() {
+    assert_eq!(ctx::visible_max_output(None, 3000, 10), u32::MAX);
+    assert_eq!(ctx::visible_max_output(Some(8192), 3000, 10), 5192);
+    // Past the cap (long-context extrapolation): at least one more token.
+    assert_eq!(ctx::visible_max_output(Some(4096), 5000, 7), 8);
+}

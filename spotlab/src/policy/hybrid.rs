@@ -8,40 +8,51 @@
 //!   *just in time*, by a timer at its `start_k`, so requests that finish meanwhile never move.
 //! * [`HybridKind::Admission`] — `admission_hybrid` (§4.4): only requests whose
 //!   `value = ΔP_SLO + λ·ΔGPU_s` is positive are planned, ordered by `value / bytes`.
-//! * [`HybridKind::Oracle`] — `oracle_admission` (§4.4), the labeled ORACLE baseline: reads each
-//!   request's target output length ([`Ctx::oracle_target_output_tokens`]) and picks the best
-//!   plan of a restricted class (every subset for K ≤ 8 in value-density order, plus every
-//!   order for K ≤ 5) by replaying each plan on a deterministic model of the noticed source.
+//! * [`HybridKind::Oracle`] — `oracle_admission` (§4.4), the labeled ORACLE reference: reads each
+//!   request's target output length ([`Ctx::oracle_target_output_tokens`], granted by the driver
+//!   to `oracle_*` policies only) and picks the best plan of a restricted class (every subset for
+//!   K ≤ 8 in value-density order, plus every order for K ≤ 5) on a deterministic surrogate model
+//!   of the noticed source. A clairvoyant *surrogate* reference within that class, not a proven
+//!   upper bound: analysis keeps `oracle_*` out of c_F / Pareto / regret selection.
 //!
 //! Re-planning (all three): at the notice, on every `on_migration` event and every `replan_s`.
 //! Frozen copies are never re-planned; queued ones may be withdrawn with `cancel_migration`.
-//! A re-plan prunes only while `start_1 < now` (§4.3): slips of the zero-slack JIT schedule
-//! (estimate error, context growth, a copy still in flight) are what `safety_s` absorbs. Requests not migrated take the §4.4
-//! rule ([`drain_or_replay`] with `p_finish`; the oracle uses the true remaining length).
-//! Destinations follow §4.5 ([`pick_destination`]) charged with the policy's own bytes in flight
-//! on each destination rx link ([`link_queued`]).
+//! Requests not migrated take the §4.4 rule ([`drain_or_replay`] with `p_finish`; the oracle uses
+//! the true remaining length). Destinations follow §4.5 ([`pick_destination_by`]) charged with the
+//! policy's own bytes of copies issued but not yet frozen on each destination rx link
+//! ([`link_queued`]; a frozen copy's flow is visible to the flow estimates itself).
 //!
 //! Readings chosen where §4.3–§4.4 leave room (the simplest consistent with the frozen design):
 //!
 //! 1. One serial schedule over all sources of a noticed instance (they share its NIC; review M5,
-//!    as `migrate_all`). A pruned (`jit_hybrid`) or unchosen (`admission_hybrid`) request takes
-//!    the §4.4 drain/replay rule with `p_finish`.
+//!    as `migrate_all`). Its copy estimates are [`Ctx::migration_after_estimate_s`]: a copy that
+//!    starts once the copies already leaving the node are done (those are accounted by
+//!    `busy_until`, from each frozen copy's final-flow bytes), never one sharing or queueing
+//!    behind them (review C3). A pruned (`jit_hybrid`) or unchosen (`admission_hybrid`) request
+//!    takes the §4.4 drain/replay rule with `p_finish`.
 //! 2. The notice prunes against `deadline − safety_s`; issue times always use that margin. A
-//!    re-plan prunes against the deadline itself, so the per-freeze slips `safety_s` is meant to
-//!    absorb (one pass per freeze, estimate error) make a copy late, not pruned.
-//! 3. `admission_hybrid`: `ΔGPU_s` = the request's whole recompute (the source's prefill estimate
-//!    of its context), so λ = ∞ reproduces `migrate_all`'s value density; at finite λ only
-//!    `value > 0` is selected. Selection is made at the notice; re-plans re-order and re-prune
-//!    the selected set. `queue_wait` = the estimated remaining time of copies already frozen on
-//!    the instance NIC. `g` = the tightest finite `max_gap_g_s` over the run's SLO classes
-//!    (`PolicyInputs`). `P_inplace` uses the request's patch-11 committed count.
-//! 4. `oracle_admission` evaluates each plan of its class on a deterministic replay model of the
-//!    noticed source with the true output lengths (the schedule's starts, the copy estimates,
-//!    `itl`) — not a forked engine re-simulation. Objective `N_SLO + λ·saved GPU-s` (λ = ∞: saved
-//!    first); ties go to fewer bytes. Beyond K = 8 the lowest-density candidates take the oracle
-//!    fallback (finish in place iff the true remainder fits before the deadline, else replay
-//!    now). The chosen plan is executed by the same JIT executor, in plan order.
-//! 5. Defaults: `replan_s` = 2 s, λ = 0 (pure SLO).
+//!    re-plan prunes against `deadline − min(safety_s, one decode pass of the sources)`: the rest
+//!    of `safety_s` absorbs the slips it is meant for (a pass per freeze, estimate error), but a
+//!    copy with less than one pass of slack would freeze only to be cut at the kill (review M4).
+//!    Every plan's first start may not precede `busy_until`, the end of the frozen copies.
+//! 3. `admission_hybrid`: `ΔGPU_s = (1 − P_inplace) · TP · prefill_estimate_s(context, src)`, the
+//!    expected recompute GPU-seconds a migration avoids (review M5), so λ = ∞ is `migrate_all`'s
+//!    value density discounted by the chance of finishing in place; at finite λ only
+//!    `value > 0` is selected. Selection is made at the notice and re-checked on every re-plan
+//!    (a request whose value is no longer positive falls back). `queue_wait` = `busy_until −
+//!    now`. `g` = the tightest finite `max_gap_g_s` over the run's SLO classes
+//!    (`PolicyInputs`). `P_inplace` uses the request's patch-11 committed count and its
+//!    client-visible `max_output_tokens` (never the target length, review C1).
+//! 4. `oracle_admission` evaluates each plan of its class on a deterministic surrogate of the
+//!    noticed source with the true output lengths (the schedule's starts, the copy estimates of
+//!    the bytes grown to each start, `itl`) — not a forked engine re-simulation, and not
+//!    re-optimized on re-plans. Objective `N_SLO + λ·saved GPU-s` (λ = ∞: saved first); ties go to
+//!    fewer bytes. Requests that finish in place by the deadline are left out of the search
+//!    first; beyond K = 8 of the rest the lowest-density take the oracle fallback (finish in
+//!    place iff the true remainder fits before the deadline, else replay now). The chosen plan
+//!    is executed by the same JIT executor, in plan order.
+//! 5. A migration completing onto an instance already noticed joins that instance's plan.
+//! 6. Defaults: `replan_s` = 2 s, λ = 0 (pure SLO).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -51,9 +62,9 @@ use spotlab_core::{
 };
 
 use super::migrate::{
-    candidates, copy_estimate_s, deadline_schedule_by, link_queued, pick_destination,
-    prune_to_deadline_after, settle_unstarted, token_interval_s, Candidate, MigrateParams,
-    OutputSurvival, PolicyInputs, ITL_FALLBACK_S,
+    candidates, deadline_schedule_by, link_queued, pick_destination_by, prune_to_deadline_after,
+    settle_unstarted, token_interval_s, Candidate, MigrateParams, OutputSurvival, PolicyInputs,
+    Settled, ITL_FALLBACK_S,
 };
 use super::{ReplaceAt, Replacer};
 
@@ -121,10 +132,16 @@ pub fn delta_p_slo(x: &SloInputs, g: f64) -> f64 {
     p_migrate - x.p_inplace.max(p_recompute)
 }
 
+/// `ΔGPU_s` of §4.4: the expected recompute GPU-seconds a migration avoids — the recompute
+/// (`value_s` wall-seconds on a `tp`-GPU replica) unless the request finishes in place.
+pub fn delta_gpu_s(value_s: f64, tp: u32, p_inplace: f64) -> f64 {
+    (1.0 - p_inplace).max(0.0) * f64::from(tp.max(1)) * value_s
+}
+
 /// `admission_hybrid`'s ranking of a candidate: `(selected, key)` where the key orders the
 /// selected ones (descending) — `value / bytes` with `value = ΔP + λ·ΔGPU_s`; at `λ = ∞` the
-/// value is pure work (`ΔGPU_s / bytes`, every candidate selected), at finite λ only `value > 0`
-/// is selected.
+/// value is pure work (`ΔGPU_s / bytes`, every candidate with work selected), at finite λ only
+/// `value > 0` is selected.
 pub fn admission_rank(dp: f64, gpu_s: f64, bytes: u64, lambda: f64) -> (bool, f64) {
     let b = bytes.max(1) as f64;
     if lambda.is_infinite() {
@@ -174,16 +191,23 @@ pub struct OracleCand {
     pub replay_gap_s: f64,
 }
 
+impl OracleCand {
+    /// When it finishes in place, left alone from `now`.
+    pub fn finish(&self, now: Time) -> Time {
+        now + f64::from(self.remaining) * self.itl_s
+    }
+}
+
 /// One plan's outcome on the source model: (requests within the gap SLO, recompute GPU-seconds
-/// avoided). `starts[j]` is the scheduled start of `plan[j]`; `est_of(i)` its copy estimate.
-/// A planned request that finishes before its start never moves; one that moves has gap
-/// `itl + est`; an unplanned one finishes in place if it can by the deadline, else is replayed
-/// now (the oracle's own fallback).
+/// avoided). `starts[j]` is the scheduled start of `plan[j]`; `est_of(i, start)` its copy
+/// estimate when it starts then. A planned request that finishes before its start never moves;
+/// one that moves has gap `itl + est`; an unplanned one finishes in place if it can by the
+/// deadline, else is replayed now (the oracle's own fallback).
 pub fn oracle_outcome(
     cands: &[OracleCand],
     plan: &[usize],
     starts: &[Time],
-    est_of: &dyn Fn(usize) -> f64,
+    est_of: &dyn Fn(usize, Time) -> f64,
     now: Time,
     deadline: Time,
     g: f64,
@@ -191,10 +215,10 @@ pub fn oracle_outcome(
     let mut ok = 0u32;
     let mut saved = 0.0;
     for (i, c) in cands.iter().enumerate() {
-        let finish = now + f64::from(c.remaining) * c.itl_s;
+        let finish = c.finish(now);
         if let Some(j) = plan.iter().position(|&p| p == i) {
             saved += c.gpu_s;
-            if finish <= starts[j] || c.itl_s + est_of(i) <= g {
+            if finish <= starts[j] || c.itl_s + est_of(i, starts[j]) <= g {
                 ok += 1;
             }
         } else if finish <= deadline {
@@ -216,6 +240,33 @@ pub fn oracle_better(a: (u32, f64), b: (u32, f64), lambda: f64) -> bool {
     }
 }
 
+/// Bytes of a copy of `c` started at `start`: its context grown by one token per `itl` from now
+/// (linear in context), as [`deadline_schedule_by`] assumes.
+fn grown_bytes(c: &Candidate, itl: f64, now: Time, start: Time) -> u64 {
+    let dn = if itl > 0.0 {
+        ((start - now).max(0.0) / itl).ceil()
+    } else {
+        0.0
+    };
+    let n = f64::from(c.context_tokens.max(1));
+    (c.bytes as f64 * (n + dn) / n) as u64
+}
+
+/// Setup plus the estimate of a `bytes` copy from `src` to `probe` serialized after the copies
+/// already leaving the node ([`Ctx::migration_after_estimate_s`]; 0 without a probe).
+pub fn copy_after_estimate_s(
+    ctx: &dyn Ctx,
+    setup_s: f64,
+    src: WorkerRef,
+    probe: Option<WorkerRef>,
+    bytes: u64,
+) -> f64 {
+    let flow = probe
+        .and_then(|d| ctx.migration_after_estimate_s(bytes, src, d))
+        .unwrap_or(0.0);
+    setup_s + flow
+}
+
 // ---------------------------------------------------------------------------------------------
 // Executor
 
@@ -223,10 +274,11 @@ pub fn oracle_better(a: (u32, f64), b: (u32, f64), lambda: f64) -> bool {
 enum State {
     /// Planned; migrated at its scheduled start.
     Pending,
-    /// `migrate` issued (queued in the engine, still decoding).
+    /// `migrate` issued (queued in the engine, still decoding); `bytes` are charged to the dst
+    /// link in `inflight`.
     Issued { id: MigrationId, dst: WorkerRef, bytes: u64 },
-    /// Frozen: copying; never re-planned.
-    Frozen { id: MigrationId, dst: WorkerRef, bytes: u64 },
+    /// Frozen: copying until about `end`; never re-planned.
+    Frozen { id: MigrationId, end: Time },
 }
 
 #[derive(Clone, Debug)]
@@ -245,9 +297,6 @@ struct Noticed {
     role: Role,
     /// Bumped by every re-plan; stale issue timers are ignored.
     gen: u64,
-    /// The shared NIC is estimated busy with frozen copies until then (`admission_hybrid`'s
-    /// `queue_wait`).
-    busy_until: Time,
     replan_timer: bool,
 }
 
@@ -266,9 +315,9 @@ pub struct Hybrid {
     r: Replacer,
     notices: BTreeMap<InstanceId, Noticed>,
     items: BTreeMap<RequestId, Item>,
-    /// Requests given a final decision (fallback or eviction).
-    settled: BTreeSet<RequestId>,
-    /// The policy's bytes in flight (issued or frozen) per destination worker.
+    /// Requests given a final decision (fallback or eviction), per noticed instance.
+    settled: Settled,
+    /// The policy's bytes issued but not yet frozen, per destination worker.
     inflight: BTreeMap<WorkerRef, u64>,
     timers: BTreeMap<u64, Timer>,
     next_tag: u64,
@@ -305,28 +354,63 @@ impl Hybrid {
         ctx.worker_requests(src).into_iter().find(|r| &r.id == req)
     }
 
-    /// The §4.4 rule for a request not migrated (the oracle: its true remaining length).
-    fn fallback(&mut self, ctx: &mut dyn Ctx, req: &RequestId, src: WorkerRef, max_output: u32, deadline: Time) {
-        if !self.settled.insert(req.clone()) {
+    /// When the copies frozen on `inst`'s NIC are estimated done (`now` if none).
+    fn busy_until(&self, inst: InstanceId, now: Time) -> Time {
+        self.items
+            .values()
+            .filter(|it| it.inst == inst)
+            .filter_map(|it| match it.state {
+                State::Frozen { end, .. } => Some(end),
+                _ => None,
+            })
+            .fold(now, f64::max)
+    }
+
+    /// The §4.4 rule for a request not migrated (the oracle: its true remaining length). Once
+    /// per (instance, request); a request no longer on `src` is left alone.
+    #[allow(clippy::too_many_arguments)]
+    fn fallback(
+        &mut self,
+        ctx: &mut dyn Ctx,
+        inst: InstanceId,
+        req: &RequestId,
+        src: WorkerRef,
+        max_output: u32,
+        deadline: Time,
+    ) {
+        let Some(view) = Self::view(&*ctx, src, req) else { return };
+        if !self.settled.insert((inst, req.clone())) {
             return;
         }
         let itl = token_interval_s(&*ctx, src);
-        let view = Self::view(&*ctx, src, req);
-        let committed = view.as_ref().map_or(0, |v| v.committed_output);
+        let committed = view.committed_output;
         let d = deadline - ctx.now();
-        let finish_in_place = match (self.kind, ctx.oracle_target_output_tokens(req)) {
-            (HybridKind::Oracle, Some(target)) => {
-                f64::from(target.saturating_sub(committed)) * itl <= d
-            }
-            _ => p_inplace_of(&self.survival, committed, max_output, itl, d) > self.p.p_finish,
+        let target = if self.kind == HybridKind::Oracle {
+            ctx.oracle_target_output_tokens(req)
+        } else {
+            None
+        };
+        let finish_in_place = match target {
+            Some(target) => f64::from(target.saturating_sub(committed)) * itl <= d,
+            None => p_inplace_of(&self.survival, committed, max_output, itl, d) > self.p.p_finish,
         };
         if !finish_in_place {
             ctx.evict(req);
         }
     }
 
+    /// The copy estimate the policy plans with.
+    fn est(&self, ctx: &dyn Ctx, src: WorkerRef, probe: Option<WorkerRef>, bytes: u64) -> f64 {
+        copy_after_estimate_s(ctx, self.p.migration_setup_s, src, probe, bytes)
+    }
+
+    fn pick(ctx: &dyn Ctx, src: WorkerRef, role: Role, bytes: u64, need: u64, queued: &BTreeMap<WorkerRef, u64>) -> Option<WorkerRef> {
+        let est = |b: u64, d: WorkerRef| ctx.migration_after_estimate_s(b, src, d);
+        pick_destination_by(ctx, src, role, bytes, need, queued, &est)
+    }
+
     fn probe(ctx: &dyn Ctx, src: WorkerRef, role: Role) -> Option<WorkerRef> {
-        pick_destination(ctx, src, role, 0, 0, &BTreeMap::new())
+        Self::pick(ctx, src, role, 0, 0, &BTreeMap::new())
     }
 
     /// The candidate of a planned request now (fresh bytes and context); `None` if it is no
@@ -365,10 +449,18 @@ impl Hybrid {
                 .prefill_estimate_s(c.context_tokens, probe.unwrap_or(c.src))
                 .unwrap_or(c.value_s),
             queue_wait_s: (busy_until - now).max(0.0),
-            est_s: copy_estimate_s(ctx, self.p.migration_setup_s, c.src, probe, c.bytes),
+            est_s: self.est(ctx, c.src, probe, c.bytes),
             itl_s: itl,
             p_inplace: p_inplace_of(&self.survival, committed, max_out, itl, deadline - now),
         }
+    }
+
+    /// `admission_hybrid`'s `(selected, key)` of `c` now.
+    fn admission(&self, ctx: &dyn Ctx, c: &Candidate, role: Role, deadline: Time, busy_until: Time) -> (bool, f64) {
+        let x = self.slo_inputs(ctx, c, role, deadline, busy_until);
+        let tp = ctx.worker_gpus(c.src).unwrap_or(1);
+        let gpu_s = delta_gpu_s(c.value_s, tp, x.p_inplace);
+        admission_rank(delta_p_slo(&x, self.g), gpu_s, c.bytes, self.p.lambda)
     }
 
     fn on_notice_impl(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, deadline: Time) {
@@ -379,7 +471,7 @@ impl Hybrid {
         for src in ctx.workers(inst) {
             let held = ctx.worker_requests(src);
             max_out.extend(held.iter().map(|r| (r.id.clone(), r.max_output_tokens)));
-            settle_unstarted(ctx, src, &held, deadline, self.p.safety_s, &mut self.settled);
+            settle_unstarted(ctx, inst, src, role, &held, deadline, self.p.safety_s, &mut self.settled);
             cands.extend(candidates(&*ctx, src));
         }
         cands.sort_by(|a, b| b.density().total_cmp(&a.density()).then_with(|| a.id.cmp(&b.id)));
@@ -389,7 +481,6 @@ impl Hybrid {
                 deadline,
                 role,
                 gen: 0,
-                busy_until: ctx.now(),
                 replan_timer: false,
             },
         );
@@ -397,13 +488,11 @@ impl Hybrid {
         let (planned, rest): (Vec<(Candidate, usize)>, Vec<Candidate>) = match self.kind {
             HybridKind::Jit => (cands.into_iter().map(|c| (c, 0)).collect(), Vec::new()),
             HybridKind::Admission => {
-                let busy = ctx.now();
+                let busy = self.busy_until(inst, ctx.now());
                 let mut sel = Vec::new();
                 let mut rest = Vec::new();
                 for c in cands {
-                    let x = self.slo_inputs(&*ctx, &c, role, deadline, busy);
-                    let (chosen, _) = admission_rank(delta_p_slo(&x, self.g), c.value_s, c.bytes, self.p.lambda);
-                    if chosen {
+                    if self.admission(&*ctx, &c, role, deadline, busy).0 {
                         sel.push((c, 0));
                     } else {
                         rest.push(c);
@@ -428,7 +517,7 @@ impl Hybrid {
         }
         for c in rest {
             let m = max_out.get(&c.id).copied().unwrap_or(u32::MAX);
-            self.fallback(ctx, &c.id, c.src, m, deadline);
+            self.fallback(ctx, inst, &c.id, c.src, m, deadline);
         }
         self.plan(ctx, inst, true);
     }
@@ -438,48 +527,58 @@ impl Hybrid {
     fn oracle_select(
         &self,
         ctx: &dyn Ctx,
-        mut cands: Vec<Candidate>,
+        cands: Vec<Candidate>,
         role: Role,
         deadline: Time,
     ) -> (Vec<(Candidate, usize)>, Vec<Candidate>) {
         let now = ctx.now();
-        // Beyond K = 8 the lowest-density candidates are left to the oracle fallback.
-        let rest = if cands.len() > ORACLE_MAX_K {
-            cands.split_off(ORACLE_MAX_K)
-        } else {
-            Vec::new()
+        let know = |c: &Candidate| -> (OracleCand, Option<WorkerRef>) {
+            let probe = Self::probe(ctx, c.src, role);
+            let itl = token_interval_s(ctx, c.src);
+            let v = Self::view(ctx, c.src, &c.id);
+            let committed = v.as_ref().map_or(0, |v| v.committed_output);
+            let target = ctx
+                .oracle_target_output_tokens(&c.id)
+                .or(v.as_ref().map(|v| v.max_output_tokens))
+                .unwrap_or(u32::MAX);
+            let since = v
+                .as_ref()
+                .and_then(|v| v.last_commit_t)
+                .map_or(0.0, |t| (now - t).max(0.0));
+            let prefill = ctx
+                .prefill_estimate_s(c.context_tokens, probe.unwrap_or(c.src))
+                .unwrap_or(c.value_s);
+            let oc = OracleCand {
+                remaining: target.saturating_sub(committed),
+                itl_s: itl,
+                gpu_s: c.value_s * f64::from(ctx.worker_gpus(c.src).unwrap_or(1).max(1)),
+                replay_gap_s: since + prefill,
+            };
+            (oc, probe)
         };
-        let probes: Vec<Option<WorkerRef>> = cands.iter().map(|c| Self::probe(ctx, c.src, role)).collect();
-        let itls: Vec<f64> = cands.iter().map(|c| token_interval_s(ctx, c.src)).collect();
-        let oc: Vec<OracleCand> = cands
-            .iter()
-            .zip(&probes)
-            .zip(&itls)
-            .map(|((c, probe), &itl)| {
-                let v = Self::view(ctx, c.src, &c.id);
-                let committed = v.as_ref().map_or(0, |v| v.committed_output);
-                let target = ctx
-                    .oracle_target_output_tokens(&c.id)
-                    .or(v.as_ref().map(|v| v.max_output_tokens))
-                    .unwrap_or(u32::MAX);
-                let since = v
-                    .as_ref()
-                    .and_then(|v| v.last_commit_t)
-                    .map_or(0.0, |t| (now - t).max(0.0));
-                let prefill = ctx
-                    .prefill_estimate_s(c.context_tokens, probe.unwrap_or(c.src))
-                    .unwrap_or(c.value_s);
-                OracleCand {
-                    remaining: target.saturating_sub(committed),
-                    itl_s: itl,
-                    gpu_s: c.value_s,
-                    replay_gap_s: since + prefill,
-                }
-            })
-            .collect();
-        let setup = self.p.migration_setup_s;
-        let est_bytes = |i: usize, b: u64| copy_estimate_s(ctx, setup, cands[i].src, probes[i], b);
-        let est_of = |i: usize| est_bytes(i, cands[i].bytes);
+        // Requests finishing in place by the deadline need no plan (review M3): they leave the
+        // search before the K cap, so the cap never spends its slots on them.
+        let mut rest = Vec::new();
+        let mut cands_k = Vec::new();
+        let mut known = Vec::new();
+        for c in cands {
+            let (oc, probe) = know(&c);
+            if oc.finish(now) <= deadline {
+                rest.push(c);
+            } else {
+                cands_k.push(c);
+                known.push((oc, probe));
+            }
+        }
+        // Beyond K = 8 the lowest-density candidates are left to the oracle fallback.
+        if cands_k.len() > ORACLE_MAX_K {
+            rest.extend(cands_k.split_off(ORACLE_MAX_K));
+            known.truncate(ORACLE_MAX_K);
+        }
+        let cands = cands_k;
+        let (oc, probes): (Vec<OracleCand>, Vec<Option<WorkerRef>>) = known.into_iter().unzip();
+        let est_bytes = |i: usize, b: u64| self.est(ctx, cands[i].src, probes[i], b);
+        let est_of = |i: usize, start: Time| est_bytes(i, grown_bytes(&cands[i], oc[i].itl_s, now, start));
         let mut best: Option<((u32, f64), u64, Vec<usize>, Vec<Time>)> = None;
         for plan in oracle_plans(cands.len()) {
             let pc: Vec<Candidate> = plan.iter().map(|&i| cands[i].clone()).collect();
@@ -489,7 +588,7 @@ impl Hybrid {
                 now,
                 deadline,
                 self.p.safety_s,
-                &|c| itls[idx_of(c)],
+                &|c| oc[idx_of(c)].itl_s,
                 &|c, b| est_bytes(idx_of(c), b),
             );
             if starts.first().is_some_and(|&s| s < now) {
@@ -509,14 +608,27 @@ impl Hybrid {
         }
         let plan = best.map(|b| b.2).unwrap_or_default();
         let mut planned = Vec::new();
-        let mut left = rest;
         for (i, c) in cands.into_iter().enumerate() {
             match plan.iter().position(|&p| p == i) {
                 Some(rank) => planned.push((c, rank)),
-                None => left.push(c),
+                None => rest.push(c),
             }
         }
-        (planned, left)
+        (planned, rest)
+    }
+
+    /// Drop planned `req` (pending or queued) and give it the fallback; a queued migration still
+    /// in flight is withdrawn (one the engine already aborted, its report pending, is not:
+    /// review C2).
+    fn unplan(&mut self, ctx: &mut dyn Ctx, req: &RequestId, deadline: Time) {
+        let Some(it) = self.items.remove(req) else { return };
+        if let State::Issued { id, dst, bytes } = it.state {
+            if Self::view(&*ctx, it.src, req).is_some_and(|v| v.migrating) {
+                ctx.cancel_migration(id);
+            }
+            self.release(dst, bytes);
+        }
+        self.fallback(ctx, it.inst, req, it.src, it.max_output, deadline);
     }
 
     /// Re-plan the pending and queued requests of noticed `inst`: refresh, order, prune against
@@ -530,6 +642,7 @@ impl Hybrid {
         {
             return;
         }
+        let busy_until = self.busy_until(inst, now);
         let members: Vec<(RequestId, Item)> = self
             .items
             .iter()
@@ -537,14 +650,20 @@ impl Hybrid {
             .map(|(r, it)| (r.clone(), it.clone()))
             .collect();
         let mut cands: Vec<(Candidate, f64)> = Vec::new();
+        let mut dropped: Vec<RequestId> = Vec::new();
         for (req, it) in &members {
             match Self::refresh(&*ctx, req, it) {
                 Some(c) => {
                     let key = match self.kind {
                         HybridKind::Jit => c.density(),
                         HybridKind::Admission => {
-                            let x = self.slo_inputs(&*ctx, &c, n.role, n.deadline, n.busy_until);
-                            admission_rank(delta_p_slo(&x, self.g), c.value_s, c.bytes, self.p.lambda).1
+                            let (chosen, key) = self.admission(&*ctx, &c, n.role, n.deadline, busy_until);
+                            if !chosen {
+                                // Its value is no longer positive (review M5): not migrated.
+                                dropped.push(req.clone());
+                                continue;
+                            }
+                            key
                         }
                         HybridKind::Oracle => -(it.rank as f64),
                     };
@@ -555,37 +674,44 @@ impl Hybrid {
                     if it.state == State::Pending {
                         self.items.remove(req);
                         let gone = Self::view(&*ctx, it.src, req).is_none();
-                        if !gone && self.settled.insert(req.clone()) {
+                        if !gone && self.settled.insert((inst, req.clone())) {
                             ctx.evict(req);
                         }
                     }
                 }
             }
         }
+        for req in dropped {
+            self.unplan(ctx, &req, n.deadline);
+        }
         cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
         let cands: Vec<Candidate> = cands.into_iter().map(|c| c.0).collect();
         let mut probes: BTreeMap<WorkerRef, Option<WorkerRef>> = BTreeMap::new();
         let mut itls: BTreeMap<WorkerRef, f64> = BTreeMap::new();
+        let mut pass_s: f64 = 0.0;
         for c in &cands {
             probes
                 .entry(c.src)
                 .or_insert_with(|| Self::probe(&*ctx, c.src, n.role));
             itls.entry(c.src)
                 .or_insert_with(|| token_interval_s(&*ctx, c.src));
+            pass_s = pass_s.max(ctx.decode_step_estimate_s(c.src).unwrap_or(ITL_FALLBACK_S));
         }
-        let setup = self.p.migration_setup_s;
         let (kept, pruned, starts) = {
             let c: &dyn Ctx = &*ctx;
             let itl_of = |c: &Candidate| itls.get(&c.src).copied().unwrap_or(ITL_FALLBACK_S);
-            let est = |cd: &Candidate, b| {
-                copy_estimate_s(c, setup, cd.src, probes.get(&cd.src).copied().flatten(), b)
-            };
+            let est = |cd: &Candidate, b| self.est(c, cd.src, probes.get(&cd.src).copied().flatten(), b);
             // The notice prunes against `deadline − safety_s` (§4.3). A re-plan prunes against
-            // the deadline itself: `safety_s` is there to absorb the schedule's slips (a pass
-            // per freeze, estimate error), so a slip within it issues late rather than prunes.
-            let margin = if initial { self.p.safety_s } else { 0.0 };
+            // `deadline − min(safety_s, one pass)`: the rest of `safety_s` absorbs the schedule's
+            // slips, but a copy with less than a pass of slack is doomed (review M4). The first
+            // start may not precede the end of the copies frozen ahead (review C3).
+            let margin = if initial {
+                self.p.safety_s
+            } else {
+                self.p.safety_s.min(pass_s).max(0.0)
+            };
             let (kept, pruned, starts) =
-                prune_to_deadline_after(cands, now, now, n.deadline, margin, &itl_of, &est);
+                prune_to_deadline_after(cands, now, busy_until, n.deadline, margin, &itl_of, &est);
             let starts = if initial {
                 starts
             } else {
@@ -594,12 +720,7 @@ impl Hybrid {
             (kept, pruned, starts)
         };
         for c in pruned {
-            let Some(it) = self.items.remove(&c.id) else { continue };
-            if let State::Issued { id, dst, bytes } = it.state {
-                ctx.cancel_migration(id);
-                self.release(dst, bytes);
-            }
-            self.fallback(ctx, &c.id, it.src, it.max_output, n.deadline);
+            self.unplan(ctx, &c.id, n.deadline);
         }
         let gen = n.gen + 1;
         if let Some(ns) = self.notices.get_mut(&inst) {
@@ -637,11 +758,16 @@ impl Hybrid {
         let Some(it) = self.items.get(req).cloned() else { return };
         let Some(n) = self.notices.get(&it.inst).cloned() else { return };
         let Some(c) = Self::refresh(&*ctx, req, &it) else {
+            // Finished, or preempted (no KV: replay it now, as `plan` does).
             self.items.remove(req);
+            let gone = Self::view(&*ctx, it.src, req).is_none();
+            if !gone && self.settled.insert((it.inst, req.clone())) {
+                ctx.evict(req);
+            }
             return;
         };
         let queued = link_queued(&*ctx, &self.inflight);
-        match pick_destination(&*ctx, it.src, n.role, c.bytes, c.need_blocks, &queued) {
+        match Self::pick(&*ctx, it.src, n.role, c.bytes, c.need_blocks, &queued) {
             Some(dst) => {
                 let id = ctx.migrate(req, dst);
                 *self.inflight.entry(dst).or_default() += c.bytes;
@@ -651,9 +777,36 @@ impl Hybrid {
             }
             None => {
                 self.items.remove(req);
-                self.fallback(ctx, req, it.src, it.max_output, n.deadline);
+                self.fallback(ctx, it.inst, req, it.src, it.max_output, n.deadline);
             }
         }
+    }
+
+    /// The instance and worker holding `w`, if live.
+    fn inst_of(ctx: &dyn Ctx, w: WorkerRef) -> Option<InstanceId> {
+        ctx.instances()
+            .into_iter()
+            .find(|v| ctx.workers(v.id).contains(&w))
+            .map(|v| v.id)
+    }
+
+    /// A migration completed onto `dst`: if `dst`'s instance is noticed (its notice came while
+    /// the copy was in flight), the request joins that instance's plan.
+    fn adopt(&mut self, ctx: &mut dyn Ctx, req: &RequestId, dst: WorkerRef) -> Option<InstanceId> {
+        let inst = Self::inst_of(&*ctx, dst)?;
+        self.notices.get(&inst)?;
+        let v = Self::view(&*ctx, dst, req)?;
+        self.items.insert(
+            req.clone(),
+            Item {
+                src: dst,
+                inst,
+                max_output: v.max_output_tokens,
+                rank: usize::MAX,
+                state: State::Pending,
+            },
+        );
+        Some(inst)
     }
 }
 
@@ -677,25 +830,27 @@ impl RecoveryPolicy for Hybrid {
             return;
         }
         let deadline = self.notices.get(&it.inst).map(|n| n.deadline);
+        let mut adopted = None;
         match ev.kind {
-            MigrationKind::Frozen { t, bytes } => {
+            MigrationKind::Frozen { t, bytes, delta_bytes } => {
                 if let State::Issued { id, dst, bytes: b0 } = it.state {
-                    // The frozen size replaces the issue-time size in the link ledger.
+                    // Its flow is now in flight, visible to the flow estimates: off the ledger.
                     self.release(dst, b0);
-                    *self.inflight.entry(dst).or_default() += bytes;
+                    // The final flow carries `delta_bytes` (`two_phase`: phase 1 already sent).
+                    let flow = if delta_bytes > 0 { delta_bytes } else { bytes };
+                    let end = t + self.est(&*ctx, it.src, Some(dst), flow);
                     if let Some(x) = self.items.get_mut(&ev.req) {
-                        x.state = State::Frozen { id, dst, bytes };
-                    }
-                    let end = t + copy_estimate_s(&*ctx, self.p.migration_setup_s, it.src, Some(dst), bytes);
-                    if let Some(n) = self.notices.get_mut(&it.inst) {
-                        n.busy_until = n.busy_until.max(end);
+                        x.state = State::Frozen { id, end };
                     }
                 }
             }
             MigrationKind::Completed { .. } | MigrationKind::Aborted { .. } => {
                 self.items.remove(&ev.req);
-                if let State::Issued { dst, bytes, .. } | State::Frozen { dst, bytes, .. } = it.state {
+                if let State::Issued { dst, bytes, .. } = it.state {
                     self.release(dst, bytes);
+                }
+                if matches!(ev.kind, MigrationKind::Completed { .. }) {
+                    adopted = self.adopt(ctx, &ev.req, ev.dst);
                 }
             }
         }
@@ -709,13 +864,15 @@ impl RecoveryPolicy for Hybrid {
             if src_noticed && in_engine {
                 match reason {
                     AbortReason::Preempted => {
-                        if self.settled.insert(ev.req.clone()) {
+                        if Self::view(&*ctx, it.src, &ev.req).is_some()
+                            && self.settled.insert((it.inst, ev.req.clone()))
+                        {
                             ctx.evict(&ev.req);
                         }
                     }
                     AbortReason::NoCapacity | AbortReason::Precondition | AbortReason::DestKilled => {
                         if let Some(dl) = deadline {
-                            self.fallback(ctx, &ev.req, it.src, it.max_output, dl);
+                            self.fallback(ctx, it.inst, &ev.req, it.src, it.max_output, dl);
                         }
                     }
                     _ => {}
@@ -723,6 +880,9 @@ impl RecoveryPolicy for Hybrid {
             }
         }
         self.plan(ctx, it.inst, false);
+        if let Some(i) = adopted.filter(|&i| i != it.inst) {
+            self.plan(ctx, i, false);
+        }
     }
 
     fn on_kill(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _f: &[RequestId], _lz: bool) {
@@ -736,12 +896,13 @@ impl RecoveryPolicy for Hybrid {
                 .collect();
             for r in gone {
                 if let Some(it) = self.items.remove(&r) {
-                    if let State::Issued { dst, bytes, .. } | State::Frozen { dst, bytes, .. } = it.state {
+                    if let State::Issued { dst, bytes, .. } = it.state {
                         self.release(dst, bytes);
                     }
                 }
             }
         }
+        self.settled.retain(|(i, _)| *i != inst);
     }
 
     fn on_ready(&mut self, _ctx: &mut dyn Ctx, _inst: InstanceId) {}

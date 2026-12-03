@@ -8,7 +8,7 @@ use spotlab_core::{
     MigrationId, PoolKey, RequestProgress,
 };
 
-use super::super::migrate::{deadline_schedule, prune_to_deadline_after};
+use super::super::migrate::{deadline_schedule, pick_destination, prune_to_deadline_after};
 use super::*;
 
 // ---------------------------------------------------------------------------------------------
@@ -130,7 +130,7 @@ fn oracle_outcome_uses_true_lengths() {
     };
     // 0 finishes in place in 1 s; 1 needs 100 s (deadline 10); a replay of 1 misses g = 0.5.
     let cands = vec![c(100, 2.0), c(10_000, 2.0)];
-    let est = |_| 0.2;
+    let est = |_, _| 0.2;
     let none = oracle_outcome(&cands, &[], &[], &est, 0.0, 10.0, 0.5);
     assert_eq!(none, (1, 1.0));
     let mig1 = oracle_outcome(&cands, &[1], &[5.0], &est, 0.0, 10.0, 0.5);
@@ -139,7 +139,7 @@ fn oracle_outcome_uses_true_lengths() {
     let both = oracle_outcome(&cands, &[0, 1], &[4.0, 5.0], &est, 0.0, 10.0, 0.5);
     assert_eq!(both, (2, 2.0));
     // A copy slower than g misses the SLO but still saves the recompute.
-    let slow = |_| 0.6;
+    let slow = |_, _| 0.6;
     assert_eq!(oracle_outcome(&cands, &[1], &[5.0], &slow, 0.0, 10.0, 0.5), (1, 2.0));
     assert!(oracle_better(mig1, none, 0.0));
     assert!(!oracle_better(both, mig1, 0.0));
@@ -166,6 +166,15 @@ struct Mock {
     /// Prefill seconds per token.
     prefill_per_tok: f64,
     step_s: f64,
+    /// GPUs per worker (`None`: unknown).
+    gpus: Option<u32>,
+    /// Prompt length per request (`request_progress`).
+    inputs: BTreeMap<RequestId, u32>,
+    /// KV bytes per token (`kv_bytes_for_tokens`).
+    kv_per_tok: Option<u64>,
+    /// The source NIC carries a frozen copy that `flow_estimate_s` would queue a new copy
+    /// behind (edf: rate 0); `migration_after_estimate_s` leaves it out.
+    nic_busy: bool,
     // Recorded actions.
     migrates: Vec<(RequestId, WorkerRef)>,
     cancels: Vec<MigrationId>,
@@ -268,7 +277,7 @@ impl Ctx for Mock {
             id: r.clone(),
             unit: spotlab_core::UnitId(r.0.clone()),
             release_t: 0.0,
-            input_tokens: 0,
+            input_tokens: self.inputs.get(r).copied().unwrap_or(0),
             committed_output_tokens: 0,
             first_token_t: None,
             attempts: 1,
@@ -279,7 +288,19 @@ impl Ctx for Mock {
     }
     fn flow_estimate_s(&self, bytes: u64, _src: &Endpoint, dst: &Endpoint) -> Option<f64> {
         let Endpoint::Worker(d) = dst else { return None };
+        if self.nic_busy {
+            return Some(f64::INFINITY);
+        }
         Some(bytes as f64 / self.rate.get(d)?)
+    }
+    fn migration_after_estimate_s(&self, bytes: u64, _src: WorkerRef, dst: WorkerRef) -> Option<f64> {
+        Some(bytes as f64 / self.rate.get(&dst)?)
+    }
+    fn worker_gpus(&self, _: WorkerRef) -> Option<u32> {
+        self.gpus
+    }
+    fn kv_bytes_for_tokens(&self, _: WorkerRef, tokens: u32) -> Option<u64> {
+        self.kv_per_tok.map(|b| b * u64::from(tokens))
     }
     fn drain(&mut self, _: InstanceId) {}
     fn kill_workers(&mut self, _: InstanceId) {}
@@ -323,6 +344,11 @@ impl Ctx for Mock {
     }
     fn migrate(&mut self, req: &RequestId, dst: WorkerRef) -> MigrationId {
         self.migrates.push((req.clone(), dst));
+        for v in self.reqs.values_mut() {
+            for r in v.iter_mut().filter(|r| &r.id == req) {
+                r.migrating = true;
+            }
+        }
         if let Some(f) = self.free_slots.get_mut(&dst) {
             *f -= 1;
         }
@@ -535,7 +561,7 @@ fn replan_withdraws_a_queued_migration_pushed_past_the_deadline() {
             req: RequestId("a".into()),
             src: WorkerRef(0),
             dst: a_dst,
-            kind: MigrationKind::Frozen { t: 2.0, bytes: 2_000_000_000 },
+            kind: MigrationKind::Frozen { t: 2.0, bytes: 2_000_000_000, delta_bytes: 2_000_000_000 },
         },
     );
     assert_eq!(m.cancels, vec![MigrationId(1)]);
@@ -674,4 +700,292 @@ fn hybrid_timer_tags_do_not_collide_with_replacement_retries() {
     // A replacer-space tag is not ours.
     h.on_timer(&mut m, 0);
     assert!(m.migrates.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review regressions (policy-review.md)
+
+fn report(id: u64, req: &str, dst: WorkerRef, kind: MigrationKind) -> MigrationReport {
+    MigrationReport {
+        id: MigrationId(id),
+        req: RequestId(req.into()),
+        src: WorkerRef(0),
+        dst,
+        kind,
+    }
+}
+
+fn set_view(m: &mut Mock, id: &str, f: impl Fn(&mut RunningView)) {
+    for v in m.reqs.values_mut() {
+        for r in v.iter_mut().filter(|r| r.id.0 == id) {
+            f(r);
+        }
+    }
+}
+
+/// C2: two queued migrations aborted by the engine in one step (their dst killed); dispatching
+/// the first report re-plans while the second is still `Issued`. Pruning it must not cancel a
+/// migration the engine no longer has (the driver errors on that).
+#[test]
+fn replan_does_not_cancel_a_migration_the_engine_already_aborted() {
+    let mut m = Mock::new(4.0);
+    m.step_s = 1e9;
+    m.add(running("a", 4000, 10, 0.0), 1_000_000_000);
+    m.add(running("b", 1000, 10, 0.0), 1_000_000_000);
+    let mut h = policy(HybridKind::Jit, params(1.0), f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 4.0);
+    while fire_next(&mut h, &mut m) {}
+    assert_eq!(m.migrated(), vec!["a", "b"]);
+    let dst = m.migrates[0].1;
+    // Both aborted (engine side): neither is migrating any more. b grew past the window.
+    set_view(&mut m, "a", |r| r.migrating = false);
+    set_view(&mut m, "b", |r| r.migrating = false);
+    m.bytes.insert(RequestId("b".into()), 3_000_000_000);
+    m.now = 2.0;
+    let k = MigrationKind::Aborted { t: 2.0, reason: AbortReason::DestKilled };
+    h.on_migration(&mut m, &report(0, "a", dst, k));
+    assert!(m.cancels.is_empty(), "{:?}", m.cancels);
+    assert_eq!(m.evicted(), vec!["a", "b"]);
+    // b's own report later is ignored.
+    h.on_migration(&mut m, &report(1, "b", dst, k));
+    assert_eq!(m.evicted(), vec!["a", "b"]);
+}
+
+/// C3: after a freeze the re-plan prices successors as starting once the frozen copy's final
+/// flow (`delta_bytes`, not the `two_phase` total) is done — never queued behind it on the NIC
+/// (`flow_estimate_s` = ∞ under edf here), which would prune everything at the first freeze.
+#[test]
+fn frozen_copy_holds_the_nic_only_for_its_final_flow() {
+    let mut m = Mock::new(10.0);
+    m.step_s = 1e9;
+    m.add(running("a", 4000, 10, 0.0), 1_000_000_000);
+    m.add(running("b", 1000, 10, 0.0), 1_000_000_000);
+    let mut h = policy(HybridKind::Jit, params(1.0), f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 10.0);
+    assert_eq!(times(&m), vec![7.0, 8.0]);
+    fire_next(&mut h, &mut m);
+    assert_eq!(m.migrated(), vec!["a"]);
+    let dst = m.migrates[0].1;
+    m.remove("a");
+    m.nic_busy = true;
+    // two_phase: 6 GB in all, 0.9 GB after the freeze → the NIC is busy until 7.9; b starts ≈ 8.
+    let k = MigrationKind::Frozen { t: 7.0, bytes: 6_000_000_000, delta_bytes: 900_000_000 };
+    h.on_migration(&mut m, &report(0, "a", dst, k));
+    assert!(m.evicts.is_empty(), "b pruned: {:?}", m.evicts);
+    while fire_next(&mut h, &mut m) {}
+    assert_eq!(m.migrated(), vec!["a", "b"]);
+    assert!(m.evicts.is_empty());
+}
+
+/// M4: a re-plan keeps one decode pass of margin: a copy that would end within a pass of the
+/// kill is pruned (replayed now) rather than frozen and cut.
+#[test]
+fn replan_prunes_a_copy_with_less_than_a_pass_of_slack() {
+    let mut m = Mock::new(10.0);
+    m.step_s = 0.5;
+    m.add(running("a", 4000, 10, 0.0), 1_000_000_000);
+    m.add(running("b", 1000, 10, 0.0), 1_000_000_000);
+    let mut h = policy(HybridKind::Jit, params(1.0), f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 10.0);
+    fire_next(&mut h, &mut m);
+    assert_eq!(m.migrated(), vec!["a"]);
+    let dst = m.migrates[0].1;
+    // a froze late (7.8): the NIC is busy until 8.8; b's ~1.004 s copy would end ≈ 9.8, within
+    // one pass (0.5 s) of the kill.
+    m.now = 7.8;
+    m.remove("a");
+    let k = MigrationKind::Frozen { t: 7.8, bytes: 1_000_000_000, delta_bytes: 1_000_000_000 };
+    h.on_migration(&mut m, &report(0, "a", dst, k));
+    assert_eq!(m.evicted(), vec!["b"]);
+    assert!(m.cancels.is_empty());
+}
+
+/// M5: `admission_hybrid` re-checks its selection on re-plans: a request whose value is no
+/// longer positive (its recompute now meets g) is not migrated.
+#[test]
+fn admission_drops_a_request_whose_value_turned_non_positive() {
+    let mut m = Mock::new(30.0);
+    m.add(running("a", 4000, 10, 0.0), 500_000_000);
+    let p = MigrateParams {
+        replan_s: 2.0,
+        ..params(1.0)
+    };
+    let mut h = policy(HybridKind::Admission, p, 1.0, vec![1_000_000; 4]);
+    h.on_notice(&mut m, InstanceId(0), 30.0);
+    assert!(m.migrates.is_empty() && m.evicts.is_empty(), "selected, pending");
+    // By the re-plan at 2 the recompute is cheap (0.4 s ≤ g): ΔP = 0.
+    m.prefill_per_tok = 1e-4;
+    set_view(&mut m, "a", |r| r.last_commit_t = Some(2.0));
+    fire_next(&mut h, &mut m);
+    assert!((m.now - 2.0).abs() < 1e-9);
+    assert_eq!(m.evicted(), vec!["a"]);
+    while fire_next(&mut h, &mut m) {}
+    assert!(m.migrates.is_empty());
+}
+
+/// M5: `ΔGPU_s` is GPU-seconds (× TP) of the recompute a migration avoids, discounted by the
+/// chance of finishing in place; at λ = ∞ a sure in-place finisher is not migrated.
+#[test]
+fn admission_work_is_tp_gpu_seconds_net_of_finishing_in_place() {
+    assert!((delta_gpu_s(2.0, 4, 0.25) - 6.0).abs() < 1e-12);
+    assert_eq!(delta_gpu_s(2.0, 4, 1.0), 0.0);
+    assert_eq!(delta_gpu_s(2.0, 0, 0.0), 2.0, "TP 0 reads as 1");
+    let mut m = Mock::new(30.0);
+    m.gpus = Some(8);
+    m.add(running("a", 4000, 10, 0.0), 500_000_000);
+    let p = MigrateParams {
+        lambda: f64::INFINITY,
+        ..params(1.0)
+    };
+    // Every sampled length is 20: it finishes in place (P_inplace = 1).
+    let mut h = policy(HybridKind::Admission, p, 1.0, vec![20; 4]);
+    h.on_notice(&mut m, InstanceId(0), 30.0);
+    while fire_next(&mut h, &mut m) {}
+    assert!(m.migrates.is_empty() && m.evicts.is_empty(), "drained in place");
+}
+
+/// M5: a frozen copy's bytes leave the dst-link ledger (its flow is visible to the estimates),
+/// so the next copy is not charged for them twice.
+#[test]
+fn frozen_bytes_leave_the_link_ledger() {
+    let mut m = Mock::new(4.0);
+    m.step_s = 1e9;
+    m.add(running("a", 2000, 10, 0.0), 1_000_000_000);
+    m.add(running("b", 1000, 10, 0.0), 1_000_000_000);
+    let mut h = policy(HybridKind::Jit, params(1.0), f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 4.0);
+    fire_next(&mut h, &mut m);
+    assert_eq!(m.migrates[0].1, WorkerRef(1));
+    m.remove("a");
+    let k = MigrationKind::Frozen { t: 1.0, bytes: 900_000_000, delta_bytes: 900_000_000 };
+    h.on_migration(&mut m, &report(0, "a", WorkerRef(1), k));
+    while fire_next(&mut h, &mut m) {}
+    assert_eq!(m.migrated(), vec!["a", "b"]);
+    assert_eq!(m.migrates[1].1, WorkerRef(1), "not charged for a's frozen bytes: {:?}", m.migrates);
+}
+
+/// M6: a request decided on one noticed instance, moved to another and noticed there, is
+/// decided again (the settled set is per instance).
+#[test]
+fn a_request_noticed_on_two_instances_is_decided_on_each() {
+    let mut m = Mock::new(0.5);
+    m.add(running("a", 1000, 10, 0.0), 1_000_000_000);
+    let mut h = policy(HybridKind::Jit, params(0.0), f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 0.5);
+    assert_eq!(m.evicted(), vec!["a"]);
+    // Rerouted to worker 1 (instance 1), which is then noticed too.
+    m.remove("a");
+    m.reqs.entry(WorkerRef(1)).or_default().push(running("a", 1000, 10, 0.0));
+    m.insts[1].notice_deadline = Some(0.5);
+    h.on_notice(&mut m, InstanceId(1), 0.5);
+    assert_eq!(m.evicted(), vec!["a", "a"]);
+}
+
+/// M3: requests that finish in place leave the oracle's search before the K = 8 cap: with 3
+/// high-density finishers and 8 requests that gain from moving, all 8 move.
+#[test]
+fn oracle_leaves_in_place_finishers_out_of_the_k_cap() {
+    let mut m = Mock::new(30.0);
+    for i in 0..3 {
+        let id = format!("f{i}");
+        m.add(running(&id, 4000, 10, 0.0), 100_000_000);
+        m.targets.insert(RequestId(id), 110);
+    }
+    for i in 0..8 {
+        let id = format!("l{i}");
+        m.add(running(&id, 4000, 10, 0.0), 500_000_000);
+        m.targets.insert(RequestId(id), 100_000);
+    }
+    let mut h = policy(HybridKind::Oracle, params(1.0), 1.0, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 30.0);
+    while fire_next(&mut h, &mut m) {}
+    let mut mig = m.migrated();
+    mig.sort();
+    assert_eq!(mig, (0..8).map(|i| format!("l{i}")).collect::<Vec<_>>());
+    assert!(m.evicts.is_empty(), "finishers drain: {:?}", m.evicts);
+}
+
+/// M2: the executor reads target lengths only as the oracle (a context that would answer is
+/// never asked by `jit_hybrid`).
+#[test]
+fn non_oracle_kinds_never_use_target_lengths() {
+    let mut m = Mock::new(0.5);
+    m.add(running("a", 1000, 10, 0.0), 1_000_000_000);
+    // The target says a finishes now; the survival says it continues: jit replays it.
+    m.targets.insert(RequestId("a".into()), 10);
+    let mut h = policy(HybridKind::Jit, params(0.0), f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 0.5);
+    assert_eq!(m.evicted(), vec!["a"]);
+    // The oracle drains it.
+    let mut m = Mock::new(0.5);
+    m.add(running("a", 1000, 10, 0.0), 1_000_000_000);
+    m.targets.insert(RequestId("a".into()), 10);
+    let mut h = policy(HybridKind::Oracle, params(0.0), f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 0.5);
+    assert!(m.evicts.is_empty());
+}
+
+/// Minor: a planned request preempted (no KV) before its start is replayed now, not dropped.
+#[test]
+fn issue_replays_a_planned_request_preempted_before_its_start() {
+    let mut m = Mock::new(10.0);
+    m.step_s = 1e9;
+    m.add(running("a", 1000, 10, 0.0), 1_000_000_000);
+    let mut h = policy(HybridKind::Jit, params(1.0), f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 10.0);
+    set_view(&mut m, "a", |r| r.phase = Phase::WaitingNoKv);
+    while fire_next(&mut h, &mut m) {}
+    assert!(m.migrates.is_empty());
+    assert_eq!(m.evicted(), vec!["a"]);
+}
+
+/// Minor: a copy completing onto an instance noticed while it was in flight joins that
+/// instance's plan (here: no time left to move again → replayed).
+#[test]
+fn a_copy_completing_onto_a_noticed_instance_joins_its_plan() {
+    let mut m = Mock::new(4.0);
+    m.step_s = 1e9;
+    m.add(running("a", 2000, 10, 0.0), 1_000_000_000);
+    let mut h = policy(HybridKind::Jit, params(1.0), f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 4.0);
+    fire_next(&mut h, &mut m);
+    assert_eq!(m.migrates[0].1, WorkerRef(1));
+    m.now = 2.5;
+    m.insts[1].notice_deadline = Some(3.0);
+    h.on_notice(&mut m, InstanceId(1), 3.0);
+    m.remove("a");
+    m.reqs.entry(WorkerRef(1)).or_default().push(running("a", 2000, 10, 2.5));
+    let k = MigrationKind::Completed { t: 2.5 };
+    h.on_migration(&mut m, &report(0, "a", WorkerRef(1), k));
+    assert_eq!(m.evicted(), vec!["a"]);
+}
+
+/// Minor (§4.3, P/D): a prefill-phase request on a noticed prefill instance finishes only if
+/// its prefill *and* its hand-off to a decode worker end by `deadline − safety_s`.
+#[test]
+fn prefill_request_counts_its_handoff_before_the_deadline() {
+    let mut m = Mock::new(4.0);
+    m.insts[0].slot.key_ns = KeyNs::Active(Role::Prefill);
+    m.insts[1].slot.key_ns = KeyNs::Active(Role::Decode);
+    m.insts[2].slot.key_ns = KeyNs::Active(Role::Decode);
+    m.kv_per_tok = Some(1_000_000);
+    let prefill = |id: &str| RunningView {
+        phase: Phase::Prefill,
+        context_tokens: 0,
+        ..running(id, 0, 0, 0.0)
+    };
+    // p: 1 s prefill + 1 s hand-off ≤ 3; q: 2 s + 2 s > 3 (2 s alone would fit).
+    m.add(prefill("p"), 0);
+    m.add(prefill("q"), 0);
+    m.inputs.insert(RequestId("p".into()), 1000);
+    m.inputs.insert(RequestId("q".into()), 2000);
+    let held = m.worker_requests(WorkerRef(0));
+    let mut settled = Settled::new();
+    settle_unstarted(&mut m, InstanceId(0), WorkerRef(0), Role::Prefill, &held, 4.0, 1.0, &mut settled);
+    assert_eq!(m.evicted(), vec!["q"]);
+    // Aggregated: no hand-off, both fit.
+    m.evicts.clear();
+    let mut settled = Settled::new();
+    settle_unstarted(&mut m, InstanceId(0), WorkerRef(0), Role::Aggregated, &held, 4.0, 1.0, &mut settled);
+    assert!(m.evicts.is_empty());
 }

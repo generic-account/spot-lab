@@ -754,8 +754,14 @@ impl AbortReason {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MigrationKind {
-    /// The request froze at `t`; `bytes` = the migration's total bytes.
-    Frozen { t: Time, bytes: u64 },
+    /// The request froze at `t`; `bytes` = the migration's total bytes; `delta_bytes` = the
+    /// bytes of the final (post-freeze) flow (`bytes` less a `two_phase` phase 1).
+    Frozen {
+        t: Time,
+        bytes: u64,
+        #[serde(default)]
+        delta_bytes: u64,
+    },
     Completed { t: Time },
     Aborted { t: Time, reason: AbortReason },
 }
@@ -792,6 +798,9 @@ pub struct RunningView {
     pub committed_output: u32,
     pub last_commit_t: Option<Time>,
     pub phase: Phase,
+    /// The engine's cap on its output, as a client sees it: vLLM's default `max_tokens` =
+    /// `max_model_len − prompt` (`u32::MAX` without a `max_model_len`). Never the hidden target
+    /// length (review C1).
     pub max_output_tokens: u32,
     /// A migration of it is in flight (queued, copying or frozen).
     pub migrating: bool,

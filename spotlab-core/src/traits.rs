@@ -201,6 +201,23 @@ pub trait Ctx {
     fn oracle_target_output_tokens(&self, _req: &RequestId) -> Option<u32> {
         None
     }
+    /// Seconds a decode-migration copy of `bytes` from `src` to `dst` would take if it started
+    /// once the migrations already leaving `src`'s node are done (those flows left out of the
+    /// allocation; [`Ctx::flow_estimate_s`] would share the NIC with them, or under a priority
+    /// fill queue behind them). For a policy serializing copies on one NIC that accounts for the
+    /// copies ahead itself. Default: `flow_estimate_s`.
+    fn migration_after_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
+        self.flow_estimate_s(bytes, &Endpoint::Worker(src), &Endpoint::Worker(dst))
+    }
+    /// GPUs of worker `w` (its replica world size); `None` if unknown.
+    fn worker_gpus(&self, _w: WorkerRef) -> Option<u32> {
+        None
+    }
+    /// Bytes a hand-off or migration of a `tokens`-token sequence from `w` sends; `None` if
+    /// unknown.
+    fn kv_bytes_for_tokens(&self, _w: WorkerRef, _tokens: u32) -> Option<u64> {
+        None
+    }
 }
 
 /// Recovery policy (§5.5).

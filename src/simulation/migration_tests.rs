@@ -949,6 +949,36 @@ fn evicting_a_waiting_request_fails_it_now() {
     assert_eq!(o.failed[0].reason, FailureReason::Evicted);
 }
 
+/// Review C4: a running request being evicted (or cancelled) leaves at its
+/// worker's next pass boundary, but a policy no longer sees it: evicting or
+/// migrating it again would be an error.
+#[test]
+fn worker_requests_hide_a_request_being_evicted() {
+    let mut e = Engine::new(
+        Topology::aggregated(cluster(1), model(), scheduler(16, 512))
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    );
+    e.submit(Request::new("a".into(), 0, 0.0, 2000, 10));
+    e.submit(Request::new("b".into(), 0, 0.0, 200, 10));
+    while held(&e, "a").is_none_or(|h| !h.running) {
+        e.step().unwrap();
+    }
+    let w = e.request_worker("a").unwrap();
+    let ids = |e: &Engine| -> Vec<String> { e.worker_requests(w).unwrap().into_iter().map(|r| r.id).collect() };
+    assert!(ids(&e).contains(&"a".to_string()));
+    assert_eq!(
+        e.evict_request("a"),
+        Ok(CancelOutcome::Deferred(CancelLocation::Running))
+    );
+    assert!(!ids(&e).contains(&"a".to_string()), "{:?}", ids(&e));
+    assert!(ids(&e).contains(&"b".to_string()));
+    // The scheduler's cap is reported with each request; the worker's GPUs and KV bytes too.
+    assert!(e.worker_requests(w).unwrap().iter().all(|r| r.max_model_len.is_none()));
+    assert_eq!(e.worker_gpus(w), Some(1));
+    assert!(e.worker_transfer_bytes(w, 1000).unwrap() > e.worker_transfer_bytes(w, 100).unwrap());
+}
+
 /// A request whose prefill pass runs with its hand-off queued is too late
 /// to evict.
 #[test]

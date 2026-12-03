@@ -20,7 +20,7 @@ import pandas as pd
 from .. import estimators as E
 from .. import hist as H
 from ..stats import mean_ci_t, ratio_ci_delta
-from .context import POLICY_SHORT, Context
+from .context import Context, policy_short
 
 SPOT_CLASS_LABEL = {"1": "all spot", "mixed": "mixed spot", "0": "on-demand"}
 
@@ -197,9 +197,9 @@ def envelope_family_label(spot_class: str, standby_n: int, policy_label: str) ->
         return "all on-demand (failure-free)"
     if "@" in policy_label:
         p, ra = policy_label.split("@", 1)
-        pv = f"{POLICY_SHORT.get(p, p)} @{ra}"
+        pv = f"{policy_short(p)} @{ra}"
     else:
-        pv = POLICY_SHORT.get(policy_label, policy_label)
+        pv = policy_short(policy_label)
     parts = [pv]
     if spot_class in SPOT_CLASS_LABEL:
         parts.append(SPOT_CLASS_LABEL[spot_class])

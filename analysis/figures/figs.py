@@ -269,13 +269,15 @@ def _cA_cF(ctx: Context, cell: str, reg: pd.DataFrame, t: pd.DataFrame) -> tuple
         r = reg[reg["cell"] == cell].iloc[0]
         return r["c_A"], r["c_F"], "regret estimator (selection reps)"
     # fallback on shown rows: c_F = argmin J s.t. Q ≥ q_min here; c_A = same on failure-free rows of these candidates
-    feas = t[(t["Q"] >= ctx.q_min)].sort_values(["J", "cand"])
+    # Oracle policies are a reference only: never c_A or c_F.
+    sel = t[~t["oracle"].astype(bool)] if "oracle" in t else t
+    feas = sel[(sel["Q"] >= ctx.q_min)].sort_values(["J", "cand"])
     cF = feas["cand"].iloc[0] if len(feas) else None
     ff, _ = C.failure_free(ctx)
     cA = None
     if len(ff):
         sl = t["slice"].iloc[0]
-        f = ff[ff["cand"].isin(t["cand"]) & (ff["slice"] == sl)]
+        f = ff[ff["cand"].isin(sel["cand"]) & (ff["slice"] == sl)]
         f = f[f["Q"] >= ctx.q_min].sort_values(["J", "cand"])
         cA = f["cand"].iloc[0] if len(f) else None
     return cA, cF, "fallback: argmin on the shown rows (no paired failure-free cell)"
@@ -287,11 +289,17 @@ def _pareto_panel(ctx: Context, ax, cell: str, reg: pd.DataFrame, pal: S.Palette
         S.insufficient(ax, "no direct points in this cell", f"({letter}) Pareto front")
         return _none("no direct points")
     lat = "ttft_p99"
+    orc = t["oracle"].to_numpy(bool) if "oracle" in t else np.zeros(len(t), bool)
     feas = t["feasible"].to_numpy(bool)
     on = t["pareto"].to_numpy(bool)
     x, y = t["J"].to_numpy(float), t[lat].to_numpy(float)
-    ax.scatter(x[~feas], y[~feas], marker="x", color=S.MUTED, s=16, lw=0.8, label=f"infeasible (Q < {ctx.q_min:g})", zorder=2)
-    ax.scatter(x[feas & ~on], y[feas & ~on], facecolor="white", edgecolor=S.MUTED, s=18, lw=0.8, label="dominated", zorder=2)
+    ax.scatter(x[~feas & ~orc], y[~feas & ~orc], marker="x", color=S.MUTED, s=16, lw=0.8, label=f"infeasible (Q < {ctx.q_min:g})", zorder=2)
+    ax.scatter(x[feas & ~on & ~orc], y[feas & ~on & ~orc], facecolor="white", edgecolor=S.MUTED, s=18, lw=0.8, label="dominated", zorder=2)
+    if orc.any():
+        # Oracle policies: a reference only, never on the front or selectable.
+        ax.scatter(x[orc], y[orc], marker="D", facecolor="none", edgecolor=S.INK_2, s=20, lw=0.8, zorder=2,
+                   label="oracle_* (reference, not selectable)")
+        feas = feas & ~orc
     for _, r in t[on].iterrows():
         st = pal.style(r["policy_variant"])
         ax.scatter([r["J"]], [r[lat]], color=st["color"], marker=st["marker"], s=24, zorder=3, label=r["policy_variant"],

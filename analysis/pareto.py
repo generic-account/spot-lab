@@ -23,6 +23,7 @@ import numpy as np
 import pandas as pd
 
 from . import hist as H
+from .oracle import oracle_mask
 
 OPS = {">=": np.greater_equal, "<=": np.less_equal, ">": np.greater, "<": np.less}
 
@@ -74,11 +75,16 @@ def constraint_mask(df: pd.DataFrame, constraints: Optional[Mapping[str, Tuple[s
 
 
 def front(df: pd.DataFrame, objectives: Mapping[str, str], constraints=None, eps: float = 0.0) -> pd.DataFrame:
-    """Copy of ``df`` with ``feasible`` and ``pareto`` columns for ``objectives`` {col: sense}."""
+    """Copy of ``df`` with ``feasible``, ``oracle`` and ``pareto`` columns for ``objectives``
+    {col: sense}. Oracle policies (``oracle_*``) are reference points: never on the front and
+    never dominating a candidate."""
     t = df.copy()
     feas = constraint_mask(t, constraints)
+    orc = oracle_mask(t).to_numpy(bool)
     t["feasible"] = feas
-    t["pareto"] = nondominated(t[list(objectives)].to_numpy(float), list(objectives.values()), feas, eps) if len(t) else []
+    t["oracle"] = orc
+    sel = np.asarray(feas, bool) & ~orc
+    t["pareto"] = nondominated(t[list(objectives)].to_numpy(float), list(objectives.values()), sel, eps) if len(t) else []
     return t
 
 
