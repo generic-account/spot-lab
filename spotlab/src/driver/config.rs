@@ -29,6 +29,9 @@
 //! file = "data/workloads/x.jsonl"
 //! form = "request"
 //! composition = { op = "replay" }
+//! # closed loop at a fixed client count (session form only; schemas §5):
+//! #   form = "session", composition = { op = "sessions", horizon_s = … } (no rate),
+//! #   fixed_concurrency = N   # N client slots, each restarting a session when its last ends
 //!
 //! [windows]
 //! t_warm_s = 0
@@ -633,6 +636,10 @@ pub struct WorkloadConfig {
     pub form: String,
     #[serde(default)]
     pub composition: Composition,
+    /// Session form, `op = "sessions"` without `rate`: N concurrent client slots, each starting
+    /// a new session as soon as its previous one ends (schemas §5). Absent = rate/replay starts.
+    #[serde(default)]
+    pub fixed_concurrency: Option<u32>,
 }
 
 fn d_form() -> String {
@@ -1569,6 +1576,34 @@ impl RunConfig {
                 "workload.form {:?}: expected \"request\" or \"session\"",
                 self.workload.form
             ));
+        }
+        if let Some(n) = self.workload.fixed_concurrency {
+            let c = &self.workload.composition;
+            if self.workload.form != "session" {
+                return Err("workload.fixed_concurrency needs form = \"session\" (closed loop)".into());
+            }
+            if n == 0 {
+                return Err("workload.fixed_concurrency must be >= 1".into());
+            }
+            if c.op != "sessions" {
+                return Err(format!(
+                    "workload.fixed_concurrency needs composition op = \"sessions\" (got {:?}): \
+                     fixed-concurrency starts are mutually exclusive with replay starts",
+                    c.op
+                ));
+            }
+            if self.timeouts.t_abandon_s <= 0.0 {
+                return Err("workload.fixed_concurrency with timeouts.t_abandon_s <= 0: every \
+                            session would time out at its own release and refill at the same \
+                            instant forever; use t_abandon_s > 0"
+                    .into());
+            }
+            if c.rate.is_some() {
+                return Err("workload.fixed_concurrency and composition.rate are mutually \
+                            exclusive (session starts come from either a Poisson rate or N \
+                            concurrent client slots); drop one"
+                    .into());
+            }
         }
         if let Some(p) = &self.candidate.scheduler_profile {
             if p != "kv_derived" {

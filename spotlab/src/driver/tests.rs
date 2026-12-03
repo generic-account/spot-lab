@@ -1237,6 +1237,49 @@ fn sessions_release_after_completions_and_count_units() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Regression (fixed_concurrency): with a zero abandonment deadline every session times out
+/// at its own release, and its slot refilled at the same instant forever (the clock never
+/// advanced, so neither the horizon nor the tail cap fired). Config validation rejects
+/// t_abandon_s = 0; behind it, the source's churn guard must fail the run explicitly.
+#[test]
+fn fixed_concurrency_same_instant_refill_churn_fails_the_run() {
+    use spotlab_core::workload::sources::{
+        SessionComposition, SessionFile, SessionFormSource, Window, CHURN_REFILLS_PER_SLOT,
+    };
+    let dir = std::env::temp_dir().join(format!("spotlab-drv-fcchurn-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = Arc::new(SessionFile::open(&session_file(&dir)).unwrap());
+    let n = 2;
+    let src = SessionFormSource::new(
+        file,
+        SessionComposition::FixedConcurrency {
+            n,
+            horizon_s: Some(500.0),
+        },
+        42,
+        Window::new(0.0, 1000.0),
+    )
+    .unwrap();
+    let mut d = driver(
+        Fx {
+            t_abandon: 0.0,
+            ..Fx::default()
+        },
+        Box::new(Drain::default()),
+    );
+    d.workload = Workload::Sessions(Box::new(src));
+    let e = match d.run() {
+        Ok(_) => panic!("a same-instant refill loop must fail the run"),
+        Err(e) => e,
+    };
+    assert!(
+        e.contains("fixed_concurrency")
+            && e.contains(&format!("{}", CHURN_REFILLS_PER_SLOT * u64::from(n))),
+        "{e}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------------------------
 // spotlab_core::env through the driver: trace replay, realized hazard, CRN
 

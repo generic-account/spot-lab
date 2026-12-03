@@ -69,7 +69,8 @@ pub(super) fn output_survival(
     Ok(crate::policy::OutputSurvival::from_lengths(lengths))
 }
 
-/// Closed-loop session-form source (`sessions` with a numeric rate, or test-only `replay`).
+/// Closed-loop session-form source (`sessions` with a numeric rate or with
+/// `[workload] fixed_concurrency`, or test-only `replay`).
 pub(super) fn session_workload(
     cfg: &RunConfig,
     base: &Path,
@@ -83,7 +84,25 @@ pub(super) fn session_workload(
     check_context(file.meta().max_context, model)?;
     let c = &cfg.workload.composition;
     let (comp, rate) = match c.op.as_str() {
+        "replay" if cfg.workload.fixed_concurrency.is_some() => {
+            return Err("workload.fixed_concurrency is mutually exclusive with replay starts".into())
+        }
         "replay" => (SessionComposition::Replay, None),
+        "sessions" if cfg.workload.fixed_concurrency.is_some() => {
+            if c.rate.is_some() {
+                return Err("workload.fixed_concurrency and composition.rate are mutually \
+                            exclusive"
+                    .into());
+            }
+            let n = cfg.workload.fixed_concurrency.unwrap_or_default();
+            (
+                SessionComposition::FixedConcurrency {
+                    n,
+                    horizon_s: c.horizon_s,
+                },
+                None,
+            )
+        }
         "sessions" => {
             let rate = match &c.rate {
                 Some(toml::Value::Float(r)) => *r,
@@ -105,7 +124,11 @@ pub(super) fn session_workload(
         op => return Err(format!("composition op {op:?} not supported for the session form")),
     };
     let source = SessionFormSource::new(file.clone(), comp, seed, window).map_err(|e| e.to_string())?;
-    let info = json!({ "file": cfg.workload.file, "form": "session",
+    let mut info = json!({ "file": cfg.workload.file, "form": "session",
         "source": file.meta().source, "composition": c.op, "rate_per_s": rate });
+    // Only when set, so manifests without the key are unchanged.
+    if let Some(n) = cfg.workload.fixed_concurrency {
+        info["fixed_concurrency"] = json!(n);
+    }
     Ok((Workload::Sessions(Box::new(source)), info))
 }

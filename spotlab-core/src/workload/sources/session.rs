@@ -17,6 +17,23 @@
 //! ids are `"<d>/<file request id>"`, unit `"<d>/<file session id>"`, namespace
 //! `ns(source, d, hash_ns_key | "")`, and `counted` = `S_d ∈ [t_warm, t_end)` for every turn.
 //!
+//! **Composition `fixed_concurrency`** (`[workload] fixed_concurrency = N`, a closed-loop
+//! client population). N client slots k = 0..N−1 each start a session at t = 0. When slot k's
+//! session ends — its last turn completes, or its first abandoning outcome (`TimedOut` /
+//! `Failed`) arrives — slot k immediately starts its next session at that outcome's time
+//! (no think time: the session form has no session-level gap). Slot k's i-th session
+//! (i = 0, 1, …) plays file session
+//! `key_hash(rep_seed, ["fc_session_pick", U(k), U(i)]) mod n_sessions`, so a slot's sequence
+//! of picks is the same for every N and every timing. Draw indices d are assigned in
+//! activation order (slots 0..N−1 get d = 0..N−1; then each refill takes the next d); ids,
+//! units, namespaces, tie order and `counted` use d exactly as under `sessions`. No session
+//! starts at or after `horizon_s`: the slot then stays empty.
+//!
+//! **Churn guard.** A session that ends at its own start (e.g. a zero abandonment deadline, or
+//! every turn rejected at release) would refill forever without the clock advancing. More than
+//! [`CHURN_REFILLS_PER_SLOT`] × N refills at one timestamp stop all refills and set
+//! [`SessionFormSource::fault`]; the driver then fails the run with that message.
+//!
 //! **Replay** (tests only): every file session once, starting at its `rec_start_offset_s`, index
 //! 0 for ids and namespaces; ties fall back to file order.
 //!
@@ -421,6 +438,9 @@ pub enum SessionComposition {
         rate_per_s: f64,
         horizon_s: Option<Time>,
     },
+    /// `[workload] fixed_concurrency = n`: n client slots, each restarting a session as soon as
+    /// its previous one ends (see the module docs). No session starts at or after `horizon_s`.
+    FixedConcurrency { n: u32, horizon_s: Option<Time> },
     /// Test-only replay of the session form: each file session once at `rec_start_offset_s`.
     Replay,
 }
@@ -459,6 +479,10 @@ pub struct SessionRecord {
     pub rec_makespan_s: f64,
     /// Turns never released because the session was abandoned (counted as failures).
     pub unreleased: Vec<RequestId>,
+    /// Client slot k under `fixed_concurrency`; `None` otherwise. Not written to outputs v1
+    /// (`sessions.v2` has no column for it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -487,6 +511,8 @@ struct Active {
     in_flight: u32,
     abandoned_at: Option<Time>,
     last_outcome_t: Option<Time>,
+    /// `fixed_concurrency` client slot.
+    client: Option<u32>,
 }
 
 /// The next session draw not yet activated.
@@ -496,6 +522,9 @@ struct Pending {
     start: Time,
     file_index: usize,
 }
+
+/// `fixed_concurrency` churn guard: refills allowed per slot at one timestamp (module docs).
+pub const CHURN_REFILLS_PER_SLOT: u64 = 16;
 
 /// Queue key: (release time, ordering slot, turn position) — the §0.4 tie order.
 type ReadyKey = (TimeKey, u64, u32);
@@ -514,6 +543,13 @@ pub struct SessionFormSource {
     finished: BTreeMap<u64, SessionRecord>,
     /// Released turns awaiting `notify`: runtime id → (slot, position).
     in_flight: BTreeMap<RequestId, (u64, u32)>,
+    /// `fixed_concurrency`: next draw index to assign.
+    next_draw: u64,
+    /// `fixed_concurrency`: sessions started so far per client slot (the next i).
+    slot_starts: Vec<u64>,
+    /// `fixed_concurrency` churn guard: time of the latest refill and refills at that time.
+    churn: (f64, u64),
+    fault: Option<String>,
 }
 
 impl SessionFormSource {
@@ -531,6 +567,18 @@ impl SessionFormSource {
                 ));
             }
         }
+        let n_slots = match mode {
+            SessionComposition::FixedConcurrency { n, horizon_s } => {
+                if n == 0 {
+                    return Err(CoreError::invalid("fixed_concurrency", "must be >= 1"));
+                }
+                if horizon_s.is_some_and(|h| h.is_nan()) {
+                    return Err(CoreError::invalid("horizon_s", "must not be NaN"));
+                }
+                n as usize
+            }
+            _ => 0,
+        };
         let mut src = SessionFormSource {
             file,
             mode,
@@ -541,8 +589,15 @@ impl SessionFormSource {
             active: BTreeMap::new(),
             finished: BTreeMap::new(),
             in_flight: BTreeMap::new(),
+            next_draw: 0,
+            slot_starts: vec![0; n_slots],
+            churn: (f64::NEG_INFINITY, 0),
+            fault: None,
         };
         src.pending = src.pending_after(0, 0.0);
+        for k in 0..n_slots as u32 {
+            src.start_in_slot(k, 0.0);
+        }
         if src.mode == SessionComposition::Replay {
             // Replay sessions are not sorted by start; activate them all (tests only).
             while src.pending.is_some() {
@@ -585,7 +640,34 @@ impl SessionFormSource {
                     file_index: (h % self.file.sessions.len() as u64) as usize,
                 })
             }
+            // Started on demand by `start_in_slot`, never pending.
+            SessionComposition::FixedConcurrency { .. } => None,
         }
+    }
+
+    /// `fixed_concurrency`: client slot `k` starts its next session at `t`, unless `t` is at or
+    /// after the horizon.
+    fn start_in_slot(&mut self, k: u32, t: Time) {
+        let SessionComposition::FixedConcurrency { horizon_s, .. } = self.mode else {
+            unreachable!("start_in_slot outside fixed_concurrency")
+        };
+        if horizon_s.is_some_and(|h| t >= h) {
+            return;
+        }
+        let i = self.slot_starts[k as usize];
+        self.slot_starts[k as usize] += 1;
+        let h = key_hash(
+            self.rep_seed,
+            &[KeyPart::S("fc_session_pick"), KeyPart::U(k as u64), KeyPart::U(i)],
+        );
+        let draw = self.next_draw;
+        self.next_draw += 1;
+        let p = Pending {
+            slot: draw,
+            start: t,
+            file_index: (h % self.file.sessions.len() as u64) as usize,
+        };
+        self.activate(p, draw, Some(k));
     }
 
     /// Queue key of the pending session's first release.
@@ -601,11 +683,18 @@ impl SessionFormSource {
             return;
         };
         self.pending = self.pending_after(p.slot + 1, p.start);
-        let s = &self.file.sessions[p.file_index];
         let draw = match self.mode {
             SessionComposition::Replay => 0,
-            SessionComposition::Sessions { .. } => p.slot,
+            SessionComposition::Sessions { .. } | SessionComposition::FixedConcurrency { .. } => {
+                p.slot
+            }
         };
+        self.activate(p, draw, None);
+    }
+
+    /// Activates session `p` with draw index `draw` (ids, namespace) at ordering slot `p.slot`.
+    fn activate(&mut self, p: Pending, draw: u64, client: Option<u32>) {
+        let s = &self.file.sessions[p.file_index];
         let ns_key = if self.file.meta.session_scoped() {
             &*s.hash_ns_key
         } else {
@@ -628,6 +717,7 @@ impl SessionFormSource {
             in_flight: 0,
             abandoned_at: None,
             last_outcome_t: None,
+            client,
         };
         for (k, t) in s.turns.iter().enumerate() {
             if t.n_deps == 0 {
@@ -735,6 +825,7 @@ impl SessionFormSource {
             abandoned_at: a.abandoned_at,
             rec_makespan_s: s.rec_makespan_s,
             unreleased,
+            slot: a.client,
         }
     }
 
@@ -770,6 +861,45 @@ impl SessionFormSource {
     /// Number of sessions activated and not finished.
     pub fn n_active(&self) -> usize {
         self.active.len()
+    }
+
+    /// Number of activated sessions neither finished nor abandoned (abandoned sessions may
+    /// still have turns in flight). Under `fixed_concurrency` this is N until the horizon.
+    pub fn n_live(&self) -> usize {
+        self.active
+            .values()
+            .filter(|a| a.abandoned_at.is_none())
+            .count()
+    }
+
+    /// Set when the `fixed_concurrency` churn guard tripped (module docs); refills have stopped
+    /// and the run must fail with this message.
+    pub fn fault(&self) -> Option<&str> {
+        self.fault.as_deref()
+    }
+
+    /// `fixed_concurrency`: slot `k`'s session ended at `t`; refill it, unless the churn guard
+    /// trips.
+    fn refill(&mut self, k: u32, t: Time) {
+        if self.fault.is_some() {
+            return;
+        }
+        self.churn = if self.churn.0 == t {
+            (t, self.churn.1 + 1)
+        } else {
+            (t, 1)
+        };
+        let n = self.slot_starts.len() as u64;
+        if self.churn.1 > CHURN_REFILLS_PER_SLOT * n {
+            self.fault = Some(format!(
+                "fixed_concurrency: more than {} session refills at t = {t} s without the clock \
+                 advancing (sessions end at their own start, e.g. a zero abandonment deadline or \
+                 every turn rejected); refills stopped",
+                CHURN_REFILLS_PER_SLOT * n
+            ));
+            return;
+        }
+        self.start_in_slot(k, t);
     }
 
     pub fn file(&self) -> &Arc<SessionFile> {
@@ -831,9 +961,14 @@ impl SessionSource for SessionFormSource {
             Outcome::TimedOut { t } | Outcome::Failed { t, .. } => (t, false),
         };
         a.last_outcome_t = Some(a.last_outcome_t.map_or(t, |x| x.max(t)));
+        // `fixed_concurrency`: the client slot whose session ends with this outcome.
+        let mut ended: Option<u32> = None;
         if ok {
             a.state[k as usize] = TurnState::Completed;
             a.completed += 1;
+            if a.abandoned_at.is_none() && a.completed as usize == a.state.len() {
+                ended = a.client;
+            }
             if a.abandoned_at.is_none() {
                 let s = &file.sessions[a.file_index];
                 let (lo, hi) = (
@@ -848,6 +983,7 @@ impl SessionSource for SessionFormSource {
             a.state[k as usize] = TurnState::Failed;
             a.failed += 1;
             if a.abandoned_at.is_none() {
+                ended = a.client;
                 a.abandoned_at = Some(t);
                 for (j, st) in a.state.iter().enumerate() {
                     if *st == TurnState::Ready {
@@ -857,5 +993,8 @@ impl SessionSource for SessionFormSource {
             }
         }
         self.maybe_finish(slot);
+        if let Some(c) = ended {
+            self.refill(c, t);
+        }
     }
 }

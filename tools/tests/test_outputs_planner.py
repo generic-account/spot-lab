@@ -440,6 +440,8 @@ def test_outputs_size_passthrough(tmp_path, fake_bin, monkeypatch):
     real = SZ.runner_run_fn
     monkeypatch.setattr(SZ, "runner_run_fn", lambda *a, **kw: seen.update(kw) or real(*a, **kw))
     monkeypatch.setattr(SZ, "size", lambda spec, o, fn, n_cap: {"units": {}})
+    # `size` reads the spec for its [frontier] table before sizing (ee94ef7); no spec file here.
+    monkeypatch.setattr(M.P, "load_spec", lambda path, root: {})
     assert M.main(["size", str(tmp_path / "spec.toml"), "--out", str(tmp_path / "out"), "--runs", str(tmp_path / "r"),
                    "--bin", str(fake_bin), "--outputs", "minimal", "--no-refstats"]) == 0
     assert seen["outputs"] == "minimal"

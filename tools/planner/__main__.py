@@ -143,7 +143,7 @@ def main(argv=None) -> int:
     p.add_argument("--stage", choices=("shapes", "main", "frontier"), default="main",
                    help="'shapes' writes v3 shapes only, 'frontier' expands the [frontier] load grid")
     p.add_argument("--allow-pending-rust", action="store_true",
-                   help="emit frontier concurrency runs using the pending [workload].fixed_concurrency key")
+                   help="deprecated, no effect: spotlab-run implements [workload].fixed_concurrency")
     p.add_argument("--sizing", help="v3 fleet.mode = 'headroom': sizing.json from `size`")
     p = sub.add_parser("size", help="v3: failure-free N_min per shape -> <out>/sizing.json (runs spotlab-run)")
     plan_args(p)

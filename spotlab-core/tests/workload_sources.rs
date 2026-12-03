@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use spotlab_core::workload::sources::{
     meta_path, namespace, NsMode, RequestComposition, RequestFile, RequestSource, SessionComposition,
-    SessionFile, SessionFormSource, SessionStatus, Window,
+    SessionFile, SessionFormSource, SessionRecord, SessionStatus, Window,
 };
 use spotlab_core::{
     key_hash, keyed_uniform, EventStream, FailKind, KeyPart, Outcome, Peek, Release, RequestId,
@@ -763,4 +763,294 @@ fn agentx_262k_load_memory() {
         rss_kb("VmRSS:") / 1024,
         rss_kb("VmHWM:") / 1024
     );
+}
+
+// ---- fixed_concurrency -----------------------------------------------------------------------
+
+/// As [`drive`], asserting after every step whose time is before `horizon` that exactly `n`
+/// sessions are live (activated, neither finished nor abandoned).
+fn drive_fc(
+    src: &mut SessionFormSource,
+    n: usize,
+    horizon: f64,
+    service: impl Fn(&Release) -> f64,
+    fail: impl Fn(&Release) -> bool,
+) -> BTreeMap<String, (f64, f64)> {
+    assert_eq!(src.n_live(), n, "t = 0");
+    let mut out = BTreeMap::new();
+    let mut pending: BTreeMap<(u64, u64), (RequestId, f64, bool)> = BTreeMap::new();
+    let mut seq = 0u64;
+    loop {
+        let next_c = pending.first_key_value().map(|(_, v)| v.1);
+        let next_r = match src.peek() {
+            Peek::At(t) => Some(t),
+            Peek::Blocked | Peek::Exhausted => None,
+        };
+        let now = match (next_c, next_r) {
+            (Some(c), r) if r.is_none_or(|r| c <= r) => {
+                let (_, (id, t, failed)) = pending.pop_first().unwrap();
+                let o = if failed {
+                    Outcome::TimedOut { t }
+                } else {
+                    Outcome::Completed {
+                        t,
+                        output_tokens: 0,
+                    }
+                };
+                src.notify(&id, &o);
+                t
+            }
+            (_, Some(t)) => {
+                let r = src.next_release().unwrap();
+                assert_eq!(r.t, t, "peek time");
+                let done = r.t + service(&r);
+                out.insert(r.id.0.clone(), (r.t, done));
+                pending.insert((done.to_bits(), seq), (r.id.clone(), done, fail(&r)));
+                seq += 1;
+                t
+            }
+            (None, None) => break,
+            _ => unreachable!(),
+        };
+        if now < horizon {
+            assert_eq!(src.n_live(), n, "live sessions at t = {now}");
+        }
+    }
+    assert_eq!(src.peek(), Peek::Exhausted);
+    out
+}
+
+/// Session end as the slot sees it: the abandoning outcome, else the last outcome.
+fn fc_end(r: &SessionRecord) -> f64 {
+    r.abandoned_at.or(r.last_outcome_t).unwrap()
+}
+
+/// Checks the slot structure of a finished fixed-concurrency run: draws 0..n start at 0 in
+/// slots 0..n; each slot's sessions are back to back (next start = previous end); each slot's
+/// i-th pick follows the keyed family; no start at or after the horizon, and the last session
+/// of every slot ends at or after it. Returns the per-slot pick sequences.
+fn check_fc_slots(
+    recs: &[SessionRecord],
+    file: &SessionFile,
+    seed: u64,
+    n: u32,
+    horizon: f64,
+) -> Vec<Vec<usize>> {
+    let mut by_slot: BTreeMap<u32, Vec<&SessionRecord>> = BTreeMap::new();
+    for r in recs {
+        by_slot.entry(r.slot.expect("slot")).or_default().push(r);
+    }
+    assert_eq!(by_slot.len(), n as usize);
+    let mut draws: Vec<u64> = recs.iter().map(|r| r.draw).collect();
+    draws.sort_unstable();
+    assert_eq!(draws, (0..recs.len() as u64).collect::<Vec<_>>(), "draws are 0..len");
+    let mut picks = Vec::new();
+    for (k, mut v) in by_slot {
+        v.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.draw.cmp(&b.draw)));
+        assert_eq!((v[0].start, v[0].draw), (0.0, k as u64), "slot {k} first session");
+        for (i, r) in v.iter().enumerate() {
+            assert!(r.start < horizon);
+            assert_ne!(r.status, SessionStatus::Active);
+            let h = key_hash(
+                seed,
+                &[KeyPart::S("fc_session_pick"), KeyPart::U(k as u64), KeyPart::U(i as u64)],
+            );
+            assert_eq!(r.file_index, (h % file.n_sessions() as u64) as usize);
+            assert_eq!(r.unit.0, format!("{}/{}", r.draw, file.session_id(r.file_index)));
+            if i > 0 {
+                assert_eq!(r.start, fc_end(v[i - 1]), "slot {k} session {i} refill");
+            }
+        }
+        assert!(fc_end(v.last().unwrap()) >= horizon, "slot {k} refilled up to the horizon");
+        picks.push(v.iter().map(|r| r.file_index).collect());
+    }
+    picks
+}
+
+fn draw_of(r: &Release) -> u64 {
+    r.id.0.split('/').next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn fixed_concurrency_keeps_n_live_and_refills_on_completion() {
+    let dir = tmpdir("fc");
+    let file = Arc::new(SessionFile::open(&write_sessions(&dir, 3)).unwrap());
+    let seed = key_hash(5, &[KeyPart::S("rep"), KeyPart::U(0)]);
+    let horizon = 60.0;
+    let window = Window::new(10.0, 50.0);
+    let run = |n: u32| {
+        let comp = SessionComposition::FixedConcurrency {
+            n,
+            horizon_s: Some(horizon),
+        };
+        let mut src = SessionFormSource::new(file.clone(), comp, seed, window).unwrap();
+        // Service varies with the draw index so slots desynchronize.
+        let got = drive_fc(
+            &mut src,
+            n as usize,
+            horizon,
+            |r| 1.0 + 0.1 * (draw_of(r) % 7) as f64,
+            |_| false,
+        );
+        (got, src.session_records())
+    };
+    let (got, recs) = run(4);
+    assert!(recs.len() > 4 * 3, "several sessions per slot: {}", recs.len());
+    assert!(recs.iter().all(|r| r.status == SessionStatus::Completed));
+    let picks4 = check_fc_slots(&recs, &file, seed, 4, horizon);
+    for r in &recs {
+        assert_eq!(r.counted, window.contains(r.start));
+        // The session's first turn is released at its start (rec_arrival_s = 0).
+        let first = format!("{}/{}:0", r.draw, file.session_id(r.file_index));
+        assert_eq!(got[&first].0, r.start);
+    }
+    // Deterministic.
+    let (got2, recs2) = run(4);
+    assert_eq!(got, got2);
+    assert_eq!(recs, recs2);
+    // Comparable across N: slot k's pick sequence is the same keyed stream for any N.
+    let (_, recs2) = run(2);
+    let picks2 = check_fc_slots(&recs2, &file, seed, 2, horizon);
+    for k in 0..2 {
+        let m = picks2[k].len().min(picks4[k].len());
+        assert!(m > 1);
+        assert_eq!(picks2[k][..m], picks4[k][..m], "slot {k}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn fixed_concurrency_refills_on_abandonment() {
+    let dir = tmpdir("fcab");
+    let file = Arc::new(SessionFile::open(&write_sessions(&dir, 2)).unwrap());
+    let horizon = 40.0;
+    let comp = SessionComposition::FixedConcurrency {
+        n: 3,
+        horizon_s: Some(horizon),
+    };
+    let mut src = SessionFormSource::new(file.clone(), comp, 11, Window::all()).unwrap();
+    // Every third draw's anchored turn 2 times out while turn 0 is still in flight: the
+    // session is abandoned at the timeout and its slot restarts then, not when turn 0 drains.
+    let fail = |r: &Release| draw_of(r) % 3 == 1 && r.id.0.ends_with(":2");
+    drive_fc(&mut src, 3, horizon, |r| if r.id.0.ends_with(":0") { 4.0 } else { 1.5 }, fail);
+    let recs = src.session_records();
+    let abandoned: Vec<_> = recs
+        .iter()
+        .filter(|r| r.status == SessionStatus::Abandoned)
+        .collect();
+    assert!(abandoned.len() >= 2, "{}", abandoned.len());
+    for a in &abandoned {
+        let t = a.abandoned_at.unwrap();
+        // Turn 0 was still in flight and completed after the abandonment.
+        assert!(a.last_outcome_t.unwrap() > t);
+        if t < horizon {
+            let next = recs
+                .iter()
+                .find(|r| r.slot == a.slot && r.start == t)
+                .expect("refill at the abandonment");
+            assert!(next.draw > a.draw);
+        }
+    }
+    check_fc_slots(&recs, &file, 11, 3, horizon);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn fixed_concurrency_validation_and_unbounded_horizon() {
+    let dir = tmpdir("fcval");
+    let file = Arc::new(SessionFile::open(&write_sessions(&dir, 1)).unwrap());
+    let zero = SessionComposition::FixedConcurrency {
+        n: 0,
+        horizon_s: None,
+    };
+    assert!(SessionFormSource::new(file.clone(), zero, 0, Window::all()).is_err());
+    // Horizon at 0: nothing starts.
+    let none = SessionComposition::FixedConcurrency {
+        n: 2,
+        horizon_s: Some(0.0),
+    };
+    let src = SessionFormSource::new(file.clone(), none, 0, Window::all()).unwrap();
+    assert_eq!(src.peek(), Peek::Exhausted);
+    // Unbounded: always N live, never exhausted; Blocked while every slot waits on a turn.
+    let comp = SessionComposition::FixedConcurrency {
+        n: 2,
+        horizon_s: None,
+    };
+    let mut src = SessionFormSource::new(file, comp, 0, Window::all()).unwrap();
+    let mut inflight: Vec<Release> = Vec::new();
+    for _ in 0..200 {
+        while let Peek::At(_) = src.peek() {
+            inflight.push(src.next_release().unwrap());
+        }
+        assert_eq!(src.peek(), Peek::Blocked);
+        let r = inflight.remove(0);
+        src.notify(
+            &r.id,
+            &Outcome::Completed {
+                t: r.t + 1.0,
+                output_tokens: 0,
+            },
+        );
+        assert_eq!(src.n_live(), 2);
+    }
+    assert!(src.session_records().len() > 10);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Simultaneous outcomes: two slots play the same one-session file with constant service, so
+/// both sessions end at the same instant. Outcomes are notified in the order the turns were
+/// released ((t, draw, position) tie order), so slot 0 refills first and takes the lower draw,
+/// and the new sessions' first turns release in draw order at that instant.
+#[test]
+fn fixed_concurrency_simultaneous_ends_pin_draw_and_release_order() {
+    let dir = tmpdir("fcsim");
+    let file = Arc::new(SessionFile::open(&write_sessions(&dir, 1)).unwrap());
+    let comp = SessionComposition::FixedConcurrency {
+        n: 2,
+        horizon_s: Some(12.0),
+    };
+    let mut src = SessionFormSource::new(file, comp, 3, Window::all()).unwrap();
+    // Each session: 0 [0,1]; 2 anchored at 1 → [1,2]; 1 at 1+2 = 3 → [3,4]; 3 at max(4.5, 2)
+    // → [4.5,5.5]. Sessions end at 5.5 and 11.0.
+    let mut order: Vec<(String, f64)> = Vec::new();
+    let mut pending: BTreeMap<(u64, u64), RequestId> = BTreeMap::new();
+    let mut seq = 0u64;
+    loop {
+        let next_c = pending.first_key_value().map(|(k, _)| f64::from_bits(k.0));
+        let next_r = match src.peek() {
+            Peek::At(t) => Some(t),
+            _ => None,
+        };
+        match (next_c, next_r) {
+            (Some(c), r) if r.is_none_or(|r| c <= r) => {
+                let (_, id) = pending.pop_first().unwrap();
+                src.notify(&id, &Outcome::Completed { t: c, output_tokens: 0 });
+            }
+            (_, Some(_)) => {
+                let r = src.next_release().unwrap();
+                order.push((r.id.0.clone(), r.t));
+                pending.insert(((r.t + 1.0).to_bits(), seq), r.id.clone());
+                seq += 1;
+            }
+            (None, None) => break,
+            _ => unreachable!(),
+        }
+    }
+    let firsts: Vec<(String, f64)> = order
+        .iter()
+        .filter(|(id, _)| id.ends_with(":0"))
+        .cloned()
+        .collect();
+    let want: Vec<(String, f64)> = [(0, 0.0), (1, 0.0), (2, 5.5), (3, 5.5), (4, 11.0), (5, 11.0)]
+        .iter()
+        .map(|&(d, t)| (format!("{d}/s0:0"), t))
+        .collect();
+    assert_eq!(firsts, want);
+    let recs = src.session_records();
+    assert_eq!(recs.len(), 6);
+    for r in &recs {
+        assert_eq!(r.slot, Some((r.draw % 2) as u32), "draw {}", r.draw);
+        assert_eq!(r.start, [0.0, 5.5, 11.0][(r.draw / 2) as usize]);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

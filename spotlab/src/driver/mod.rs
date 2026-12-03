@@ -113,11 +113,18 @@ pub trait SessionWorkload: SessionSource {
     fn records(&self) -> Vec<SessionRecord> {
         Vec::new()
     }
+    /// A source-side error that must fail the run (the `fixed_concurrency` churn guard).
+    fn fault(&self) -> Option<String> {
+        None
+    }
 }
 
 impl SessionWorkload for SessionFormSource {
     fn records(&self) -> Vec<SessionRecord> {
         self.session_records()
+    }
+    fn fault(&self) -> Option<String> {
+        SessionFormSource::fault(self).map(str::to_string)
     }
 }
 
@@ -1942,6 +1949,11 @@ impl Driver {
 
     /// Step 7b: releases due at or before t enter the buffer (pending at their release time).
     fn pull_sources(&mut self, t: Time) -> Result<(), String> {
+        if let Workload::Sessions(s) = &self.workload {
+            if let Some(e) = s.fault() {
+                return Err(e);
+            }
+        }
         loop {
             let r = match &mut self.workload {
                 Workload::Open(s) => {
