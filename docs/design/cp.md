@@ -1,6 +1,6 @@
 # Design: context parallelism (CP): decode CP (DCP) and prefill CP (PCP)
 
-Status: **rev. 8, for a confirm review.**
+Status: **rev. 8.1, for a confirm review.**
 - **The owner chose MLA-first** (OQ 9). Slice 1 is **Kimi-K2.5 on p5en, TP8/EP8**:
   - baseline DCP1;
   - first active width **DCP2** (rev. 7; it was DCP8 in rev. 6);
@@ -18,6 +18,7 @@ Status: **rev. 8, for a confirm review.**
 
 **Changelog**
 
+- **rev. 8.1 (2026-12-03).** States the reference for AISim-consistency checks of MLA-module specs: pinned AISim **plus A4**, not unpatched AISim. It also explains why A4 part (a) is a fix that keeps AISim's "not re-decomposed" intent (§4.3 (a), §8).
 - **rev. 8 (2026-12-03).** Answers Gemini's confirmation review of rev. 7 (on 2c68df4; Appendix E, rev-8 rows). Built on rev. 7.1.
   - **C1, wire format.** Rev. 7.1 already removed the op-role field: role comes from op kind, with no `OpSpec` change and no schema bump. Rev. 8 closes the other half. The part (b)/(c) flag and the threshold live in `EngineConfig.extra` (a serde-default string map), written only for `cp_tuple` artifacts. Legacy specs therefore keep their bytes and schema version 30, and pre-patch `.bin` files still load.
   - **C2, dispatch.** With the flag on, A4 dispatches on the **post-partition** groups for every pass: pure prefill, pure decode and mixed. Only all-q = 1 passes keep the generation-ops path. `MixStepPlan::new` and `supports_mixed_ops` use the same role predicate. `rank_memo`'s key includes a digest of the per-row lists.
@@ -458,6 +459,11 @@ Rev. 4's "3 and 4" applied the MLA rule to GQA.
   Role is decided by op kind, not by name: the MLA module or its granular fallback inside `context_mla_block` / `generation_mla_block`, and the `*_dcp_*` collective kinds. It is derived in Rust at engine build and is not a compiled field (rev. 7.1). The reasons: a new field would change every spec's bincode, and an already-compiled MLA spec would otherwise stay unrouted. Non-attention ops (projections outside the module, MoE, norms, the logits) are unchanged. For a spec whose roles equal the name rule, which is every non-MLA-module spec, routing is a no-op.
   - **Aggregate mode** (no part (b) flag, so non-CP specs). Pass 2 prices the context module at the prefill shape and Pass 3 the generation module at the decode batch and mean KV. These are the same runtime contexts `get_mix_step_ops` already gives `context_attention` / `generation_attention`.
   - **Labeled residual, `mla_module_split_projection`.** The fused module bundles the projections (`q_a`, `q_b`, `kv_a`, the BMMs, `o_proj`) with attention. Pass 2 therefore charges them for the prefill rows and Pass 3 again for the decode rows, where vLLM reads those weights once per pass. The excess is bounded by the generation module at the smallest KV: ≤ 3.9 ms at B = 32 on Kimi TP8, ≈ 3% of the probe's mixed step. The impact note reports it, and the M1 mixed cells measure it.
+  - **Why this is a fix, not a design disagreement (rev. 8.1).** AISim excludes module-level MLA ops from the attention passes **on purpose**. Its comment on `Op::is_context_attention` (`operators/op.rs` ≈:578-584) says the module "already represents the full fused attention+projection work and shouldn't be re-decomposed". That intent is sound, but the consequence is not: on a mixed step the module rides Pass 1 at the prefill shape, and decode attention is priced **nowhere**. The probe shows a mixed step cheaper than decoding the same set alone (112.6 vs 154.5 ms at 256k). A4 keeps the property AISim wanted:
+    - each module is priced **once, as a whole** (the fused table, never split into GEMMs and attention);
+    - it is priced in its **phase-correct pass** (the context module in Pass 2, the generation module in Pass 3);
+    - its projections are not double-counted beyond the labeled `mla_module_split_projection` residual.
+  - **Reference for consistency checks (rev. 8.1).** For MLA-module specs, **every** AISim-replay or AISim-consistency check compares against pinned AISim **+ A1 + A4**, on both the Rust engine and the Python SDK `mixed_step_breakdown_with` path, never against unpatched AISim. The affected checks are listed in §8. Divergence from unpatched AISim is expected, and it is quantified **only** by S1-A4's impact note and the regression probe (`mix_routing_probe.py`). Non-MLA specs and MLA pure-phase steps must still match unpatched AISim bit for bit (§4.3 (d), legacy identity).
 - **(b) vLLM row partition** (flag on). A4 reads the pinned schema's optional per-request lists `extend_lengths` and `past_kv_lengths` (`ScheduledRequestMetrics`), supplied by SpotLab's row transport (S1-RT), and refuses a flagged spec without them.
   - **List invariants (rev. 8, M1),** exact, because SpotLab sends true aggregates. S1-RT emits the prefill-bucket rows first, then the decode-bucket rows, each in `RankBatch` order. Then:
     - both lists have length `num_prefill_requests + num_decode_requests`;
@@ -697,6 +703,14 @@ Each check names its owner WP and acceptance criterion. None can pass a wrong me
 | V-SHARE | Measured, fallback and extrapolated shares at the actual lookup shapes, **including the §4.2 decode-path lookup, A4's short-extend and head-correction lookups**, the MLA warm-prefill lookups (§4.3), and in slice 1b both lookups of the difference rule (§10.0) | coverage honesty | S1-T2 | reported per tuple; Rv1 needs the report |
 | V-CAP | **Blocks:** the observed `num_gpu_blocks` vs SpotLab's `kv_blocks`, at the exact tuple and `gpu_memory_utilization`. **Tokens:** the logged "KV cache size: N tokens" is recomputed **from the observed block count** with vLLM's formula: `get_kv_cache_capacity`, `v1/core/kv_cache_utils.py` ≈:2300, i.e. ⌊num_blocks / ⌈max_memory_usage_bytes / page_size_bytes⌉ × max_model_len⌋. It must match the log exactly. SpotLab's predicted token figure (the same formula on predicted blocks) is reported beside it, not compared | capacity at that tuple only. #24864's 1,723,584 tokens is a reference point | S1-F3 | blocks ±5%; recomputed tokens = logged tokens, exactly |
 | **M1** | **Measured vLLM 0.32.0 session per tuple pair** on the shared grid. Slice 1: Kimi-K2.5 DCP1 vs DCP2 on p5en, FA-MLA, direct DCP gathers off, about 2–3 h; **budget decided later** (owner). Slice 1b: p5 and p5en | **the headline gate, for the measured tuple pair and the bound artifacts only** | S1-F2 (session), S1-F3 (acceptance) | On every executed shared cell: timing within ±15% median / ±25% p90; the DCP-d/DCP1 ratio's direction correct and its magnitude within ±15%. Equal-S ragged cells are held to the same per-cell criterion |
+
+**AISim reference for MLA-module specs (rev. 8.1; §4.3 (a)).** These checks run against pinned AISim + A1 + A4. Each side of a comparison uses the same patched build, so they still check the integration:
+- **V-INT;**
+- **the failure-free consistency check** (arch.md §9: `tools/validation/ff_compare.py`, `spotlab-run --mode ff` vs `aisim predict --stack engine`), whose AISim side must be the A4 build;
+- **V-OPS** (S1-T2), against A4's emitted-op expectation;
+- **the coverage mixed-step probe point** (`tools/coverage`, SDK `mixed_step_breakdown_with`).
+
+Only the S1-A4 impact note and `mix_routing_probe.py` compare against unpatched AISim, by design. Non-MLA specs, and MLA prefill-only or decode-only steps, remain bit-identical to unpatched AISim under every check.
 
 **Pass-wide cell feasibility** (S1-F1). Each tuple's feasibility is evaluated from the launch's **effective-config dump** (§9.3): first with the predicted `kv_blocks` and the planned engine args, then again with the observed values before acceptance.
 
