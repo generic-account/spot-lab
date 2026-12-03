@@ -1,18 +1,24 @@
 # Design: spot launch unavailability after eviction events
 
-Status: **draft rev. 3.**
-- It answers the G0 round-2 review (Codex, of 529835c: 3 critical findings, 6 majors, minors) in **Appendix B**.
-- Appendix A keeps the round-1 answers, amended where round 2 changed them.
-- It is a spec only; no simulation code changes.
+Status: **draft rev. 4.**
+- It answers the G0 round-3 review (Codex, of d928665: a partial pass with 2 critical findings, 6 majors and minors) in **Appendix C**.
+- Appendices A and B keep the round-1 and round-2 answers.
+- Spec only; no simulation code changes.
+
+**Coordination with work in flight.** R1 (window logic) and P1 (fit and extractor) started from rev. 3 (main 29f7e70). Rev. 4 changes **one** R1 interface and **no** P1 interface:
+- **R1 change (forced by the CoverageAcc finding):** `Windowed::new` gains the costed window `(t_warm, t_end)`, and coverage is read through `CoverageAcc` (§4.3).
+- **P1:** none. §4.2 pins the complete `env.availability.v3` layout that rev. 3 described only as differences from v2. It is additive to what rev. 3 asked for. P1 also gains two tests and a label fix (Appendix C, minors).
+- Trigger, opener, duration and union semantics (§3.1–3.3) are unchanged.
 
 **Inputs:**
 - arch.md §5.2, §6.2–6.3, §12.2–12.3;
 - docs/schemas.md §0.5, §2, §5, §6.5, §6.7;
 - `data/env/README.md`;
 - `spotlab-core/src/{env/availability.rs, traits.rs, types.rs}`;
-- `spotlab/src/{policy/mod.rs, driver/ctx.rs, driver/mod.rs, driver/record.rs, driver/build/{mod.rs, manifest.rs}}`;
+- `spotlab/src/{policy/mod.rs, driver/{ctx.rs, mod.rs, record.rs, outputs.rs, config.rs}, driver/build/{mod.rs, manifest.rs}}`;
+- `src/simulation/engine.rs` (IL `drain_worker`);
 - `spotlab/tests/golden.rs`;
-- `tools/planner/plan/{cells.py, candidates.py, reduction.py}`;
+- `tools/planner/plan/{cells.py, candidates.py, reduction.py, run_config.py}`;
 - `analysis/{stats.py, estimators.py}`;
 - the F1/F2 v3 plan.
 
@@ -21,23 +27,23 @@ Status: **draft rev. 3.**
 **Owner decision (binding):**
 - After a pool eviction event, the pool refuses spot launches for a window fitted to the trace.
 - Bracket: always available / ×0.5 / ×1 / ×2.
-- On C2, the coordinator directs: decide on correctness and realism, not simplicity. The default is the fully specified on-demand fallback + rebalance state machine. Wait-out without fallback is a named sensitivity.
+- OPF: the fully specified on-demand fallback + rebalance state machine is the default (decided on correctness and realism). Wait-out without fallback is a named sensitivity.
 
 ## 0. Summary
 
-| Question | Rev. 3 answer |
+| Question | Rev. 4 answer |
 |---|---|
-| What is measured? | **T1, time to observed net recovery.** It runs from the tick of a net fleet drop (no spell open) to the first later tick with a net count increase. Calling this "the pool's spot capacity was unavailable" is an **assumption**: net counts can hide a successful launch when another node dies in the same tick, and the collector's retry cadence and latency are unknown and not bounded by the data. |
-| Fitted numbers (empirical, the default) | Pooled 4-node trace, n = 224 (2 right-censored): **median 30 min (95% CI 25–35); mean 1.73 h over completed spells (0.90–2.86 h), 1.79 h with the 2 censored spells at their elapsed length (a lower bound on that mean); p90 2.0 h**. Per AZ medians: 30 / **10** / 32.5 min (us-east-1f / us-east-2a / us-west-2c; Kruskal–Wallis p = 0.023). An independent 1-node trace at 32 s resolution: median 24 min, n = 202. |
-| Lognormal (smoothed alternative) | Refit with the analytic lognormal partial integral: pooled **μ 7.43 [7.25, 7.59], σ 1.33 [1.11, 1.54]**. Rev. 2's σ = 1.72 came from a coarse quadrature and is withdrawn, together with the "σ demonstrates tail misfit" argument. The empirical distribution stays the default on non-parametric grounds: the refitted lognormal gives a mean of 1.12 h and P(> 13 h) = 0.6%, against an empirical 1.73 h and 2.2%, so it would thin the tail that drives outage time. |
-| Pooled or per-AZ? | Pooled stays the default as a **transfer anchor**: the simulated pools are not trace AZs. The bracket is a sensitivity, not a proven envelope: the pooled below-target medians would need factors of 0.62–2.42 to match each AZ, and pooled zero-capacity time in us-east-2a (0.04) lies outside the predictive band (observed 0.25). |
-| Trigger | `reference_loss`, n_ref = 4, an independent keyed draw. Kept for its pool-level meaning and for CRN across candidates. **The predictive check does not validate the trigger choice** (§2.4). |
-| Overlap | `no_extend`: the coherent use of episode-level T1 samples, which already contain the effect of later drops. The data do not identify the physical overlap mechanism. |
-| Bracket | Scale-1 openers fixed; scale s stretches each opener; windows union. Coverage is nested **pointwise**. |
-| Refused launches | Policies see `until = now + 180 s` (probe; Karpenter's offering-cache TTL), not the window end. |
-| **OPF (C2)** | **Option (a), recommended and default.** On-demand fallback plus rebalance-to-spot, as a fully specified per-fallback state machine (§3.5). Ownership commits to the new spot instance at its readiness. Active recovery has priority, the budget is fixed per role, configured on-demand capacity is never touched, and stale timers are fenced by generation. Additions: `InstanceView.launched_s`, `RecoveryPolicy::on_drained`, and `LaunchRequest.purpose`. **Option (b)** (wait-out, no on-demand fallback; ASG-like) is the named sensitivity `od_fallback = false`. |
-| Stage 1 | Gate core: 12 pre-declared candidates (2 shapes × 3 fleet classes × {drain@notice, OPF@notice standby 1}) × 9 reps (3 selection + 6 held-out) × 4 variants at h = 10 = **432 runs ≈ 22 CPU-h**. Run alongside, not gated: outer hazard cells (h = 3, 30; V0, V1; 432 runs), the OPF sensitivities and bridge (216 runs), and failure-free references (54 runs). **Whole pre-declared set ≈ 1,134 runs ≈ 57 CPU-h.** It is a **finite-horizon pilot** (3.9 regime cycles < 20), with an early/late diagnostic. |
-| Decision rule | Two pre-declared primaries at V1: **P1**, the held-out cost of the selection-chosen envelope point (F1), and **P2**, the change in failure-aware vs failure-agnostic relative regret (F2). Both use paired log-ratio contrasts with the `ratio_ci_delta` linearization. Materiality 5%. Feasibility flips use resolved Q intervals. Break-even uses a per-h classification without interpolation. No permutation test. |
+| What is measured? | **T1, time to observed net recovery**: from a net fleet drop (no spell open) to the first later net count increase. Reading it as pool capacity being unavailable is an **assumption** (net counts can hide launches; collector latency unknown and not bounded by the data). |
+| Fitted numbers (empirical, default) | Pooled, n = 224 (2 censored): **median 30 min (25–35); mean 1.73 h over completed spells (0.90–2.86), 1.79 h with censored spells at their elapsed length; p90 2.0 h**. Per AZ medians: 30 / 10 / 32.5 min (KW p = 0.023). 1-node trace: 24 min. |
+| Lognormal (alternative) | Analytic likelihood; pooled μ = 7.43 [7.25, 7.59], σ = 1.33 [1.11, 1.54] (nonparametric bootstrap of spell records with refit). Mean 1.12 h, P(> 13 h) 0.6%, vs 1.73 h and 2.2% empirical, so it thins the tail. Empirical stays the default. |
+| Pooled or per-AZ? | Pooled is a transfer anchor. The bracket is a sensitivity, not a proven envelope (§2.4). |
+| Trigger, overlap, bracket | Independent `reference_loss` (n_ref = 4) for pool-level meaning and CRN; `no_extend` as the coherent use of T1; scale-1 openers fixed and stretched, so coverage nests pointwise. Unchanged from rev. 3. |
+| Refused launches | Policies see `until = now + probe_s` (180 s, Karpenter offering-cache TTL; strictly positive). |
+| **OPF (round-3 C1, C2)** | **Recovery obligations** (§3.5.2): one per interrupted spot-lineage active, created at its first notice or kill, with distinct outcomes `Promoted`, `Satisfied` (an active launch was accepted), `Retry` (all allowed markets refused) and `Open` (kill mode, waiting for the kill). They carry through the victim's kill. An eventual on-demand acceptance from `Retry` registers a fallback, and `od_fallback = false` is honoured. **Rebalance per fallback** (§3.5.3): Serving → Prespin → Draining, commit at readiness, start-only recovery priority, budget `max(1, ⌈rebalance_budget_frac · N_target⌉)`. **Drain completion** comes from IL's graceful replica retirement (hand-offs included), dispatched once at a new step 6a before same-t timers. The timeout reuses `WorkerKilled` → `on_failed`. A single tag allocator; a typed `PolicyNote` record; configured on-demand lineage is preserved. |
+| Stage 1 | Gate core: 12 candidates × 9 reps (3 selection + 6 held-out) × 4 variants at h = 10 = **432 runs ≈ 22 CPU-h**. Run alongside, not gated: h = 3/30 (432), OPF sensitivities and bridge (216), failure-free (54). **Total ≈ 1,134 runs ≈ 57 CPU-h.** Pre-declared extension: +4 held-out pairs on the gate core (192 runs ≈ 10 CPU-h), with selection frozen. A **finite-horizon pilot**. |
+| Decision rule (§6.3) | Each arm gets an outcome class: `missing`, `selection_none`, `heldout_infeasible`, `feasibility_unresolved` or `feasible`. **P1** (F1 envelope cost) and **P2** (F2 regret change) are computed only on resolved-feasible finite arms; feasibility changes go to **F-Q**; break-even classes to **F-B**. **v4 is triggered by any of P1, P2, F-Q, F-B** as a pilot screen, with no joint error rate. Wording is two-tier: "material" only when the 90% CI clears 5%; otherwise "nonzero, estimated ≥ 5%". |
+| CRN and cost source | `summary.event_stream`: a versioned SHA-256 over **all** consumed pool events with t < t_end, before used-pools filtering. `summary.subwindows`: exact cost (all bill categories including refunds, transfer by charge time) per sub-window, by the same code path as `summary.daily`. |
+| Contracts | Complete v3 params example; `CoverageAcc` fields; emitted OPF TOML (`[policy]` table); three frozen fixtures with one owner each; R6's regression target separated from the predictive bands. |
 
 ## 1. Problem
 
@@ -223,94 +229,189 @@ d_e = Q_set(pool)(u_e)      # empirical: sorted samples (completed + censored at
 | `overprovision_fallback` (OPF) | §3.5 |
 | Migration and hybrid | As drain/replay |
 
-### 3.5 OPF: on-demand fallback and rebalance-to-spot (option (a), default)
+### 3.5 OPF: recovery obligations, on-demand fallback and rebalance-to-spot (option (a), default)
 
 **Why (a).** It matches what the main serving orchestrators do when spot is refused:
 - **SkyServe** with `dynamic_ondemand_fallback: true` launches on-demand replicas and terminates them once enough spot replicas are ready (SpotHedge, arXiv 2411.01438 §3–4).
-- **Karpenter** falls back to an on-demand offering when spot offerings are unavailable. Its disruption flow pre-spins replacements, waits until they are ready, then deletes and drains.
+- **Karpenter** falls back to an on-demand offering when spot offerings are unavailable. Its disruption flow pre-spins replacements, waits until they are ready, then deletes and drains (karpenter.sh disruption docs).
 
-Without a return path, fallback absorbs the fleet into on-demand (rev. 1 C2). With an underspecified return path it double-replaces (round 2 C2). The state machine below is the specification.
+The mechanism is sourced. The per-instance probe, launch-age cooldown and role budget below are SpotLab's mapping of it.
 
-**Scope and ownership.**
-- OPF keeps a table `fb: BTreeMap<InstanceId, Fallback>`. Its keys are the on-demand instances that **OPF itself launched as fallback** for a refused active spot replacement (`purpose = Fallback`).
-- Configured on-demand capacity (`on_demand_base`, the on-demand share of `spot_fraction`, and its replacements) is never in `fb` and never rebalanced. On-demand pools have no eviction events, so a fallback instance o ends only by OPF's own terminate.
+#### 3.5.1 Lineage and scope
 
-**Per-fallback states:**
+- **Lineage** ∈ {`spot`, `od`} is a per-instance OPF attribute:
+  - an initial-fleet instance has the lineage of its configured market (the `on_demand_base` / `spot_fraction` split);
+  - every instance OPF launches records a lineage: a replacement inherits its obligation's lineage, an on-demand fallback has lineage `spot`, a rebalance replacement has lineage `spot`, and a standby has lineage `spot`;
+  - an id OPF has not recorded takes the lineage of its market.
+- **Spot lineage** gets the full contract below.
+- **On-demand lineage (configured on-demand capacity)** is never fallback-tracked, never rebalanced and never covered by a spot standby.
+  - No current provider evicts on-demand instances.
+  - If one ever ends, OPF launches an on-demand replacement with probe retries and no spot-first attempt.
+  - This preserves configured on-demand capacity. Without it, today's path would launch spot first for any victim.
+- **Fallback entries** (`fb`) exist only for on-demand instances accepted by `start_active` for a spot-lineage obligation.
 
-| State | Meaning | Owned instances |
+#### 3.5.2 Recovery obligations (one-for-one; round-3 C1)
+
+An **obligation** is keyed by the victim id v: an active (not standby), spot-lineage instance that is **not** an un-committed rebalance replacement (§3.5.3). It is created at v's **first** notice or kill and is never duplicated.
+
+| State | Meaning |
+|---|---|
+| `Open` | `replace_at = kill`; notice seen; no ready standby at the notice. Waits for v's kill. |
+| `Promoted { sb }` | A ready standby sb was promoted for v while v was alive |
+| `Satisfied { by }` | An active replacement `by` was **accepted** (spot, or on-demand fallback) while v was alive |
+| `Retry { gen }` | The last `start_active` was refused in every allowed market; recovery timer (v, gen) armed |
+| (removed) | Fulfilled, and v has been killed |
+
+**`start_active(v)`**, for a spot-lineage obligation:
+1. Spot launch, same role and type, `purpose = Replacement`. `Launched(id)` or `Scheduled { id, .. }` counts as **accepted**: record lineage(id) = spot; the obligation is fulfilled.
+2. Refused, and `od_fallback = true`: an on-demand launch (`purpose = Fallback`). If accepted (`Launched` or `Scheduled`): create `fb[id]` (§3.5.3) with acceptance time `ctx.now()`; record lineage(id) = spot; fulfilled.
+3. Otherwise go to `Retry { gen + 1 }` with a timer at the earliest `until` among the refused markets. With `od_fallback = false`, only spot is tried.
+
+**"Fulfilled"** means `Satisfied { by }` while v is alive, or removal if v is already dead.
+
+| Event | Obligation state | Action |
 |---|---|---|
-| `Serving { gen }` | o launched or ready; a probe timer is armed for generation `gen` | o |
-| `Prespin { gen, r }` | Spot replacement r launched (`purpose = Rebalance`), not yet ready | o (serving), r (owned by rebalance) |
-| `Draining { r_committed }` | r became ready and was committed; o drained | o only (r is now an ordinary active) |
+| `on_notice(v)`, v standby | – | Nothing (legacy) |
+| `on_notice(v)`, v an un-committed rebalance replacement | – | §3.5.3 R3 (abandon); no obligation |
+| `on_notice(v)` | exists | Nothing (idempotent) |
+| `on_notice(v)` | none | Create. If a ready, unnoticed, unpromoted standby of the role and type exists: promote it, `Promoted`. Else if `replace_at = notice`: `start_active`. Else `Open`. |
+| `on_kill(v)`, v un-promoted standby | – | Replenish a spot standby (legacy) |
+| `on_kill(v)`, v an un-committed rebalance replacement | – | R3 (abandon) |
+| `on_kill(v)` | `Promoted` | Replenish a spot standby; remove |
+| `on_kill(v)` | `Satisfied` | Remove (nothing launched) |
+| `on_kill(v)` | `Retry` | Nothing; the timer continues (fulfilment later removes) |
+| `on_kill(v)` | `Open` or none (killed without notice) | **Resolve at kill:** if a ready standby exists, promote it and replenish a spot standby (remove); else `start_active` |
+| Recovery timer (v, g) | `Retry { g }` | `start_active(v)`. **No standby check**, as today's retry; this keeps legacy behaviour. |
+| Recovery timer (v, g) | anything else | Stale: ignore |
+
+**Ownership through interruption.**
+- An accepted replacement (spot or on-demand) or a promoted standby is an **ordinary active** from acceptance or promotion.
+- If it is noticed or killed (before or after readiness), that creates **its own** obligation. The victim's obligation is not reopened and nothing else is launched for the victim.
+- Each active victim therefore causes at most one promotion or one accepted active launch, and exactly one unless the run ends in `Retry`. Rebalance replacements before commit are the only exception, handled by R3 without an obligation.
+
+**Legacy equivalence.** With `replace_at = kill` (absent), `rebalance` absent and `od_fallback = true`, the table reproduces today's OPF:
+- promotion at the notice, otherwise action at the kill;
+- spot, then on-demand, then retry, with retries relaunching only.
+
+Today's pending-replacement-noticed case (promote a standby for it) is the "own obligation" case. R4 test 10 checks byte identity on the OPF golden.
+
+**Required tests (R4):**
+1. **Codex's test.** `replace_at = notice`, standby 0, both markets refuse at the notice → `Retry`. The victim is killed before the timer → no launch at the kill. The timer fires after the window → **exactly one** active launch (spot).
+2. As 1, but spot is still refused at the timer and on-demand accepted → exactly one on-demand launch, one `fb` entry, launch count 1.
+3. As 1 with `od_fallback = false` → no on-demand launch ever; one spot launch.
+4. Notice-mode replacement accepted, then noticed before the victim's kill → the replacement's own obligation; the victim's kill launches nothing.
+5. Promoted standby then the victim is killed → exactly one standby replenishment.
+
+#### 3.5.3 Rebalance per fallback
+
+| State of `fb[o]` | Meaning | Owned instances |
+|---|---|---|
+| `Serving { gen }` | o accepted; probe timer (o, gen) armed | o |
+| `Prespin { gen, r }` | Rebalance replacement r accepted, not yet ready; `owner[r] = o` | o (serving), r (rebalance-owned; not an active for obligations or deficit) |
+| `Draining { gen }` | r committed; o drained; drain-timeout timer (o, gen) armed | o only; r is ordinary |
 | (removed) | o terminated | – |
 
 **Transitions:**
+- **R1 Creation** (from `start_active`). `fb[o] = Serving { 0 }`. First probe at t_acc + `rebalance_cooldown_s` + `rebalance_probe_s`, where **t_acc = `ctx.now()` in the accepting callback**, for both `Launched` and `Scheduled`. Cooldown counts from acceptance; `ctx.instance(o)` is not consulted, because it cannot see same-callback launches.
+- **R2 Probe (o, g)**: stale unless `fb[o] = Serving { g }`. Then:
+  - **(a) Priority at start only.** If D(R) > 0 or any obligation of role R is in `Retry`, re-arm at now + probe_s (gen + 1).
+  - **(b) Budget.** If #{entries of R in `Prespin` or `Draining`} ≥ B_R = **max(1, ⌈`rebalance_budget_frac` · N_target(R)⌉)**, re-arm likewise. N_target(R) is the configured active count of role R.
+  - **(c) Launch** spot r (`purpose = Rebalance`).
+    - Accepted (`Launched` or `Scheduled`): `Prespin { g + 1, r }`, `owner[r] = o`, lineage(r) = spot.
+    - Refused: re-arm.
+- **R3 Abandon**: notice or kill of r with `owner[r] = o`.
+  - **Remove `owner[r]`.**
+  - At a notice, `ctx.terminate(r)` (billed; Karpenter deletes an interrupted node claim). At a kill, nothing to terminate.
+  - `fb[o] = Serving { gen + 1 }`, probe at now + probe_s.
+  - No obligation, no standby promotion, no replacement for r: o kept serving throughout.
+- **R4 Commit** at `on_ready(r)` with `owner[r] = o`. If r has a notice deadline, apply R3. Otherwise:
+  - remove `owner[r]`; r becomes an ordinary active.
+  - If o has reached `Serving` lifecycle: `ctx.drain(o)`, `fb[o] = Draining { gen + 1 }`, drain-timeout timer at now + `rebalance_drain_timeout_s`.
+  - If o has not (Pending to Initializing, or a scheduled start): `ctx.terminate(o)` and remove.
+  - **Commit is unconditional with respect to recovery priority.** It swaps o for r one-for-one and never lowers the role's capacity.
+  - Same-t ordering: the driver applies kills, processes readiness at step 4, and only then calls `on_kill` at step 5. A same-t unrelated kill is therefore handled by its own obligation, and the commit cannot consume capacity that recovery needs.
+- **R5 After commit.** r is ordinary (its interruption creates an obligation). **o is never restored.** Its drain completes, as with a deleted Karpenter node.
+- **R6 `on_drained(o)`**: if `fb[o] = Draining`, `ctx.terminate(o)` (no requests remain, so no failures), then remove. Otherwise ignore.
+- **R7 Drain timeout (o, g)**: stale unless `fb[o] = Draining { g }`.
+  - `ctx.terminate(o)`. The driver's `end_instance(UserTerminate)` kills the remaining IL workers, and their requests fail with the **existing `FailKind::WorkerKilled`**, delivered through `on_failed`. OPF keeps the default: resubmit now.
+  - **No new `FailKind`.** The `PolicyNote` (below) marks the cause.
+  - Remove the entry.
+- **R8 Run end.** Entries left as they are; billing as usual.
 
-1. **Fallback creation** (`replace_active`, spot refused, on-demand accepted with id o): insert `fb[o] = Serving { gen: 0 }` and arm a probe at `o.launched_s + rebalance_cooldown_s + probe_s`.
-   - `launched_s` (new in `InstanceView`) is the time the launch was accepted.
-   - Timer tags encode (o, gen) through a tag table.
-2. **Probe timer (o, g).** **Stale timers:** if `fb[o]` is absent, or its state or `gen` ≠ g, ignore. Otherwise in `Serving`:
-   - **(a) Active recovery has priority.** If role R has a *deficit* (D below > 0) or any pending active retry, re-arm at now + probe_s (gen + 1).
-   - **(b) Budget.** If the number of R's entries in `Prespin` or `Draining` ≥ B_R, re-arm likewise. B_R = max(1, ⌈0.10 · N_target(R)⌉), where N_target is the configured active count, fixed per role.
-   - **(c) Launch.** Otherwise launch spot r for role R (same type, `standby = false`, `purpose = Rebalance`).
-     - Accepted with id r: go to `Prespin { gen + 1, r }` and record `owner[r] = o`.
-     - Refused: re-arm at now + probe_s (gen + 1).
-   - **Deficit D(R)** = N_target(R) − #{actives of R, not standby, not noticed, not draining, state ∈ {pending, booting, loading, ready}, excluding instances owned by `Prespin` entries}.
-3. **`on_notice(r)` or `on_kill(r)` with `owner[r] = o` in `Prespin` (abandon).**
-   - The ordinary OPF notice and kill handling is **skipped** for r: no standby promotion, no replacement.
-   - Terminate r at the notice, which is billed; this mirrors Karpenter deleting an interrupted node claim. At a kill there is nothing to terminate.
-   - Back to `Serving { gen + 1 }`, with a probe at now + probe_s. o kept serving throughout, so the logical replica never lost capacity.
-4. **`on_ready(r)` with `owner[r] = o` in `Prespin` (commit).**
-   - If r already has a notice deadline, apply rule 3.
-   - Otherwise: **commit**. Remove `owner[r]`; r becomes an ordinary active of R. o moves to `Draining`:
-     - if o is ready: `ctx.drain(o)` (no new admissions);
-     - if o is not yet ready: `ctx.terminate(o)`, and remove the entry.
-   - Arm the drain-timeout timer at now + `rebalance_drain_timeout_s`.
-5. **After commit.** r is ordinary: a later notice or kill on r goes through the ordinary OPF path (standby promotion, else `replace_active`, possibly creating a new fallback o'). **o is never restored.** Its drain completes regardless, as in Karpenter, where a deleted node is not revived. This rule removes the double-replacement path: before commit only o carries the logical replica, after commit only r does.
-6. **`on_drained(o)`** (new optional `RecoveryPolicy` callback; the driver emits it once, when a drained instance has `queued + running = 0`): `ctx.terminate(o)` and remove the entry.
-7. **Drain timeout (o)**, ignored if stale: `ctx.terminate(o)`. Remaining requests fail with `FailKind::Terminated` and are resubmitted through `on_failed` → `ctx.resubmit` (the existing path). Remove the entry.
-8. **Run end.** Entries are left as they are. Billing is per instance as usual.
+**Deficit D(R)** = N_target(R) − #{instance i of role R : i alive, not standby, no notice deadline, `draining_since` unset, lifecycle ∈ {Pending, Booting, LoadingWeights, **Initializing**, Serving}, i not rebalance-owned}.
+- Accepted launches, **immediate or Scheduled**, are instances in `ctx.instances()` from the next callback.
+- Within the accepting callback, OPF adds its own accepted-but-invisible launches.
+- **Explicit drains are excluded.**
 
-**Interaction with the ordinary OPF path:**
-- Notices and kills of instances not in `owner` behave exactly as today, except that `replace_active` inserts a fallback entry when it launches on-demand.
-- Standby replenishment is spot-only with probe retries. Standbys never fall back to on-demand.
-- OPF also gains `replace_at = "kill" | "notice"`. The canonical field is `[candidate].replace_at`, as for drain and replay. The builder's OPF rejection is lifted. At a notice with no ready standby, OPF calls `replace_active` at the notice.
+**Timers: one allocator.**
+- OPF holds one `TagAlloc { next: u64 }` and one `timers: BTreeMap<u64, Timer>`, with `Timer ∈ { StandbyRetry(LaunchRequest), Recovery { v, gen }, Probe { o, gen }, DrainTimeout { o, gen } }`.
+- Tags are strictly increasing and never reused. `on_timer` removes the entry first; an unknown tag, or a generation mismatch, is ignored.
+- This replaces `Retries`. In legacy runs only `StandbyRetry` and `Recovery` are allocated, in the same call order as today's `next_tag`, so tag values and same-t timer order are unchanged.
 
-**Parameters** (`[candidate]` fields, OPF only):
+**Strict positivity.**
+- `rebalance_probe_s > 0` and the environment `probe_s > 0` are config checks. `rebalance_cooldown_s ≥ 0`.
+- Every armed timer time is > now. An `until ≤ now` falls back to now + 60 s (existing `RETRY_S`).
+- So no zero-delay rearm loop is possible: the driver permits same-t timers.
 
-| Field | Default when absent | v4 value | Source |
+**Parameters** (run.v2 `[policy]` table, §4.4):
+
+| Key | Absent (legacy) | v4 | Source |
 |---|---|---|---|
-| `rebalance` | `"none"` (legacy = v3 OPF exactly) | `"spothedge"` | SpotHedge; Karpenter |
+| `rebalance` | `"none"` | `"spothedge"` | SpotHedge; Karpenter |
 | `rebalance_probe_s` | 180 | 180 | Karpenter `UnavailableOfferingsTTL` |
-| `rebalance_cooldown_s` | 0 | 0 (sensitivity 900) | SpotHedge has no fallback cooldown; Karpenter `consolidateAfter: 0s` |
+| `rebalance_cooldown_s` | 0 | 0 (V1-cd900: 900) | SpotHedge; Karpenter `consolidateAfter: 0s` |
 | `rebalance_budget_frac` | 0.10 | 0.10 | Karpenter default budget `nodes: 10%` |
-| `rebalance_drain_timeout_s` | 600 | 600 | **SpotLab choice** (unsourced; see Q13) |
-| `od_fallback` | true | true (sensitivity false = option (b)) | – |
+| `rebalance_drain_timeout_s` | 600 | 600 | SpotLab choice (Q13) |
+| `od_fallback` | true | true (V1-nofb: false) | – |
 
-Absent fields are skip-serialized, so legacy and v3 manifests are unchanged. The per-instance probe, the launch-age cooldown and the role budget are SpotLab's mapping of those mechanisms, not copies of any one implementation.
+`replace_at` stays in `[candidate]`, its canonical location.
 
-**Option (b) as a sensitivity (`od_fallback = false`).** `replace_active` launches spot only and probes. The standby still promotes.
-- **Lost realism:** the "fall back to on-demand" behaviour of SkyServe and Karpenter.
-- **Real systems that behave this way:**
-  - AWS EC2 Auto Scaling mixed-instances groups keep fixed on-demand and spot proportions and, on insufficient spot capacity, "keep trying to launch from other Spot Instance pools" (AWS ASG user guide);
-  - SkyServe with `dynamic_ondemand_fallback` unset (fallback is opt-in).
-- In the candidate set, the mixed fleets (`on_demand_base = n_min`, `spot_fraction = 0.5`) remain the static on-demand hedge either way.
+**Option (b) sensitivity (`od_fallback = false`).**
+- **Lost realism:** no modelled fall back to on-demand.
+- **Real analogues:**
+  - AWS ASG mixed-instances groups keep fixed on-demand and spot proportions and "keep trying to launch from other Spot Instance pools";
+  - SkyServe with `dynamic_ondemand_fallback` unset (opt-in).
+- Mixed fleets remain the static on-demand hedge.
 
-**Instrumentation (all driver-side):**
-- `LaunchRequest.purpose ∈ {Initial, Replacement, Standby, Fallback, Rebalance}`. The default is `Replacement` for policy launches; the driver sets `Initial`. It is recorded in `instances.jsonl` and is skip-serialized only where the outputs contract allows (§5).
-- `instance_events` gains `rebalance_launch`, `rebalance_commit`, `rebalance_abandon` and `drain_timeout` rows, emitted by the driver from policy calls tagged through `purpose` and the new callbacks.
+**Typed transition record (round-3 major).**
+- New `Ctx::note(&mut self, n: PolicyNote)`, recorded as `instance_events` kind `opf_note`.
+- Emitted only with `[outputs] policy_notes = true`, so legacy outputs are unchanged.
 
-**Realized spot share (per role, [t_warm, t_end)):**
-- numerator: ∫ #{instances that are active (not standby), ready, not draining, market = spot} dt;
-- denominator: the same without the market condition;
-- **null when the denominator is 0.**
-- Also reported:
-  - `od_fallback_instance_s`: ∫ #{instances with purpose = Fallback, from launch to terminate} dt, which is billed time;
-  - deficit-seconds: ∫ max(0, D(R)) dt.
-- Reported in the summary block `fleet_mix` (§5) for **every v4 run, V0 included**.
+```rust
+pub enum PolicyNote {
+    Recovery { victim: InstanceId, at_kill: bool, outcome: RecoveryOutcome },
+    Rebalance { od: InstanceId, spot: Option<InstanceId>, transition: RebalanceTransition, reason: NoteReason },
+}
+pub enum RecoveryOutcome { Promoted { standby: InstanceId }, Launched { inst: InstanceId, market: Market },
+                           Retry { until: Time }, Open }
+pub enum RebalanceTransition { FallbackCreated, PrespinStarted, Abandoned, Committed, Drained, DrainTimeout, ProbeDeferred }
+pub enum NoteReason { None, Notice, Kill, OdNotReady, Deficit, Budget, Refused }
+```
+
+- Both instance ids and the reason are carried, so commit, abandon and timeout are distinguishable even though each emits ordinary drain or terminate actions.
+- `ProbeDeferred` is emitted only with `policy_notes = "verbose"`.
+
+**Instrumentation.**
+- `LaunchRequest.purpose ∈ {Initial, Replacement, Standby, Fallback, Rebalance}` travels through `LaunchAction` into the instance record and `instances.jsonl` (absent for Initial and Replacement).
+- **Realized spot share** (per role, [t_warm, t_end), also per sub-window): numerator ∫ #{active, not standby, `Serving`, `draining_since` unset, market = spot} dt; denominator the same without the market condition; **null when the denominator integral is 0**.
+- Also `od_fallback_instance_s` (∫ over purpose = Fallback instances, launch to end, which is billed time) and `deficit_s` (∫ max(0, D(R)) dt).
 - Envelope points with realized share < 0.9 × configured are marked "spot-degraded".
 
-**On-demand availability bracket (V1-od).** `launch.on_demand.in_spot_window = { p_available = 0.0 }` refuses on-demand launches of type T in zone Z while T|Z|spot is in a window. Refused fallbacks then probe both markets.
+**On-demand availability bracket (V1-od).** `launch.on_demand.in_spot_window = { p_available = 0.0 }` refuses on-demand launches of type T in zone Z while T|Z|spot is in a window. Refused fallbacks then go to `Retry`.
+
+#### 3.5.4 Drain completion and `on_drained` (round-3 C2)
+
+- **Draining state in views.** When `Action::Drain` is applied to an alive instance, the driver sets `Inst.draining_since = Some(now)`, exposed as `InstanceView.draining_since: Option<Time>`. The lifecycle state stays `Serving`, so the view field is what deficit and spot share read. It is not serialized to `instances.jsonl`: the existing `drain` event row already records it.
+- **Drain-complete predicate** = IL's graceful retirement of **every** engine replica of the instance. `drain_worker` marks all ranks of each replica `Draining`. IL reports `WorkerRemoved` for a draining replica only after it holds no running or queued request on any rank **and no hand-off in flight to or from it** (IL `drain_worker` contract), so P/D hand-offs are covered; a starting replica leaves at once. The driver already removes each reported worker from `Inst.workers`. Drain-complete(i) ⇔ i alive ∧ `draining_since` set ∧ `Inst.workers` empty.
+- **Detection:**
+  - when the driver absorbs a `WorkerEvent::Removed` that empties a draining instance's workers;
+  - or when `Action::Drain` is applied to an instance that already has none.
+- **Dispatch.**
+  - Detected ids go into a deduplicated queue, at most once per instance per run.
+  - They are dispatched in id order at a **new step 6a**: immediately before step 6 (timers) of the first driver iteration at t ≥ the detection time, and **never inside the callback that applied the drain**.
+  - An instance that has ended before dispatch gets no callback.
+- **Same-t timeout.** At equal t, step 6a precedes step 6, so `on_drained` terminates and removes the entry and the timeout timer is stale. A timeout at an earlier t terminates first, and the later removal produces no callback.
+- **Legacy.** `RecoveryPolicy::on_drained` defaults to a no-op. Step 6a emits no trace line or event unless the policy overrides `wants_drained() -> bool` (default false), so existing goldens are unchanged.
 
 ### 3.6 Notice, pending, startup
 
@@ -336,7 +437,9 @@ Absent fields are skip-serialized, so legacy and v3 manifests are unchanged. The
   - `["unavail_trigger", pool, U(event_id)]` is new; register it in schemas §0.5 with a test vector.
   - `["unavail", pool, U(event_id)]` is reused.
   - `["od_in_window", pool, key_ns, U(slot), U(attempt)]` is new.
-- **What CRN covers.** Windows are identical across candidates and variants up to scale. **Victims and launch attempts are not.** Rebalance and refusals change slot occupancy and attempt counters, so exogenous draws matching does not imply matched victims. Comparisons are paired on seed, workload and a fixed universe. Analysis verifies that the `pool_event` stream (event ids, times, severities) is identical across the paired runs, and a mismatch is an error.
+- **What CRN covers.** Windows are identical across candidates and variants up to scale. **Victims and launch attempts are not**: rebalance and refusals change slot occupancy and attempt counters.
+- **Pairing** is on seed, workload and a fixed pool universe.
+- **Stream check (round-3 major).** The exported `pool_event` rows are filtered to the pools each run used, so they cannot be compared across shapes. Every v4 run instead emits `summary.event_stream` (§5): a versioned digest of **every** consumed pool event with t < t_end, computed **before** the used-pools filter, over (pool, event id, time, severity, `unavailable_s`). The cutoff t_end is common to all runs of a cell. P3 asserts digest equality across all runs paired on (cell, rep); a mismatch is an error.
 - **Shocks.** Per-pool by default; `shock_coupled` keys on the shock id.
 
 ### 3.9 What this model is not
@@ -348,6 +451,17 @@ Absent fields are skip-serialized, so legacy and v3 manifests are unchanged. The
 - Not partial recovery after the first relaunch (Q12).
 
 ## 4. Configuration and contracts
+
+### 4.0 Frozen fixtures (one owner each)
+
+| Fixture | Path | Owner (writes) | Consumers (read-only) |
+|---|---|---|---|
+| Params | `spotlab/tests/fixtures/availability/params_v3.json` (exactly the §4.2 example) | **P1** | R1, R2, P2 |
+| Run config | `tools/tests/fixtures/avail_run_v4.toml` (exactly the §4.4 emitted example, with the params path rewritten to the fixture) | **P2** | R2 (parse test), R4 |
+| Outputs | `spotlab/tests/fixtures/avail_outputs_v1/{summary.json, instance_events.jsonl, instances.jsonl}`. Hand-written from §5 first; regenerated from the binary once R4 lands, with a diff reviewed by P3. | **R3** | P3 |
+| `outputs_schema.py` rules for §5 | `tools/outputs_schema.py` | **P3** | R3 (CI runs it on the outputs fixture) |
+
+A change to a fixture goes through its owner, with the consumers notified in the same commit.
 
 ### 4.1 run.v2 `[environment]`
 
@@ -362,21 +476,60 @@ availability_window_start = "event"
 
 - **Integrity.** spotlab-run reads the params file **once into a byte buffer**, verifies its SHA-256 against `params_sha256`, and parses **that buffer**. A mismatch is refused.
 - **Identity.** The hash sits in the raw `environment` table, so it enters `env_id`, `run_id` and the planner key.
+- **`probe_s`** must be > 0 or `"oracle"`.
 - **Legacy forms** (`from_fit`, `samples_s`) are unchanged.
 
-### 4.2 Input file `env.availability.v3`
+### 4.2 Input file `env.availability.v3` (complete example)
 
-As rev. 2's v2 schema, with these changes:
-- `"unit": "time_to_observed_net_recovery"`;
-- `"interpretation_assumption"`;
-- lognormal fields from the analytic fit;
-- `samples_s` plus `censored_s` kept separately (the sampler merges them, §3.2);
-- `diagnostics.empirical_ci`;
-- caveats:
-  - "net counts can hide launches";
-  - "collector latency unknown and unbounded by the data";
-  - "censored spells sampled at elapsed length";
-  - "partial recovery not modelled".
+The example has truncated sample arrays (3 completed + 1 censored per set). It is otherwise **complete and normative**: the fixture is this file verbatim. Keys marked † are read by Rust (R1/R2); all others are informational, for humans and the ledger.
+
+```json
+{
+  "schema": "env.availability.v3",
+  "unit": "time_to_observed_net_recovery",
+  "measured_from": "kill",
+  "interpretation_assumption": "spell length is read as the pool's spot launch unavailability; net counts can hide launches and collector latency is unknown",
+  "source": { "dataset": "skypilot spot-traces preemption/4-node aws-08-03-2023",
+              "instance_type": "p3.2xlarge", "tick_s": 300, "target_fleet": 4,
+              "files": ["us-east-1f_v100_1.json", "us-east-2a_v100_1.json", "us-west-2c_v100_1.json"] },
+  "defaults": { "trigger": "reference_loss", "n_ref": 4, "overlap": "no_extend", "duration": "empirical" },
+  "sets": {
+    "pooled": {
+      "samples_s": [300.0, 1800.0, 7200.0],
+      "censored_s": [3600.0],
+      "n": 4, "n_censored": 1,
+      "lognormal": { "mu": 7.427, "sigma": 1.326,
+                     "mu_ci95": [7.25, 7.59], "sigma_ci95": [1.11, 1.54],
+                     "fit": "tent_kernel_mle_truncated_k_ge_1", "bootstrap": "nonparametric_spell_resample_refit", "n_boot": 1000 },
+      "empirical": { "median_s": 1800.0, "median_ci95_s": [1500.0, 2100.0],
+                     "mean_completed_s": 6239.0, "mean_completed_ci95_s": [3247.0, 10308.0],
+                     "mean_with_censored_s": 6437.0, "p90_s": 7200.0, "n_resample": 4000 }
+    },
+    "skypilot:us-east-1f": { "samples_s": [1800.0, 2700.0, 600.0], "censored_s": [900.0], "n": 4, "n_censored": 1,
+                             "lognormal": { "mu": 7.650, "sigma": 1.546 }, "empirical": { "median_s": 1800.0 } }
+  },
+  "pool_map": [ { "match": "*|*|spot", "set": "pooled" } ],
+  "diagnostics": { "kruskal_wallis_p": 0.023,
+                   "loao_mwu_p": { "us-east-1f": 0.10, "us-east-2a": 0.0085, "us-west-2c": 0.57 },
+                   "corroboration": { "skypilot_1node_2023-04_v100": { "n": 202, "median_s": 1424.0 } } },
+  "caveats": ["net counts can hide launches", "collector latency unknown and unbounded by the data",
+              "censored spells sampled at elapsed length", "partial recovery not modelled",
+              "transfer to other instance types assumed"]
+}
+```
+
+- **Read by Rust (R1/R2):**
+  - `schema`† (must equal `"env.availability.v3"`);
+  - `defaults`†;
+  - `sets.<name>.samples_s`†, `censored_s`†;
+  - `sets.<name>.lognormal.mu`†, `sigma`†;
+  - `pool_map`† (first match wins; `match` is `type|zone|market` with `*` wildcards).
+- **Sampler:** sorted(`samples_s` ∪ `censored_s`).
+- **Validation:**
+  - every universe spot pool must match;
+  - samples finite and ≥ 0;
+  - `n = len(samples_s) + len(censored_s)`.
+- **Relation to rev. 3:** these are the rev. 3 field names, now fully pinned. This is not a P1 interface change.
 
 ### 4.3 Trait and type changes (spotlab-core)
 
@@ -384,46 +537,99 @@ As rev. 2's v2 schema, with these changes:
 pub enum WindowOutcome {
     NotApplicable,                                   // AlwaysAvailable, legacy forms, cap_to
     NotTriggered,
-    Suppressed { open_until: Time },                 // open_until = end₁ of the open opener
+    Suppressed { open_until: Time },                 // end₁ of the open opener
     Opened { start: Time, end1: Time, end: Time, d_s: f64, u: f64, set: SetId },  // raw interval
 }
 pub enum UnavailReason { Window, Cap, LaunchDraw, OdInSpotWindow }
 pub enum LaunchDecision { Now, At(Time),
     Unavailable { until: Time, reason: UnavailReason, window_event: Option<EventId> } }
+
+/// Merged-union coverage of one pool (R1). Openers arrive with nondecreasing `start`.
+pub struct CoverageAcc {
+    costed: (Time, Time),          // (t_warm, t_end), fixed at construction
+    cur: Option<(Time, Time)>,     // open merged segment [s, e)
+    closed_window_s: f64,          // closed segments ∩ [t_warm, t_end)
+    closed_run_s: f64,             // closed segments ∩ [0, ∞): a closed segment ends before a later start ≤ sim_end
+}
+impl CoverageAcc {
+    pub fn new(costed: (Time, Time)) -> Self;
+    pub fn add(&mut self, start: Time, end: Time);           // debug-asserts start ≥ previous start
+    pub fn totals(&self, sim_end: Time) -> CoverageTotals;   // adds `cur` clipped to each scope
+}
+pub struct CoverageTotals { pub coverage_s_window: f64, pub coverage_s_run: f64 }
+
 pub trait Availability: Send {
     fn on_event(&mut self, ev: &PoolEvent) -> WindowOutcome;            // was ()
     fn can_launch(&mut self, t: Time, key: &LaunchKey, live_in_pool: u32) -> LaunchDecision;
-    fn coverage(&self, pool: &PoolKey) -> CoverageAcc { CoverageAcc::default() }
+    fn coverage(&self, _pool: &PoolKey, _sim_end: Time) -> Option<CoverageTotals> { None }
     fn info(&self) -> serde_json::Value { serde_json::Value::Null }
 }
+// Windowed::new(spec, params, rep_seed, universe, costed: (Time, Time))   ← R1 interface change (rev. 4)
+
 // types.rs
-pub struct InstanceView { /* existing */ pub launched_s: Time }   // time the launch was accepted
+pub struct InstanceView { /* existing */ pub launched_s: Time, pub draining_since: Option<Time> }
 pub enum LaunchPurpose { Initial, Replacement, Standby, Fallback, Rebalance }
 pub struct LaunchRequest { /* existing */ pub purpose: LaunchPurpose }   // serde default Replacement
-// traits.rs, RecoveryPolicy
-fn on_drained(&mut self, _ctx: &mut dyn Ctx, _inst: InstanceId) {}   // default no-op
+// traits.rs
+pub trait Ctx { /* existing */ fn note(&mut self, n: PolicyNote); }       // §3.5.3; test doubles ignore
+pub trait RecoveryPolicy { /* existing */
+    fn on_drained(&mut self, _ctx: &mut dyn Ctx, _inst: InstanceId) {}  // §3.5.4
+    fn wants_drained(&self) -> bool { false }
+}
 ```
 
-- **Coverage accumulation.**
-  - Openers arrive in nondecreasing start order (start = t_s, or t_s + nominal lead).
-  - `Windowed` therefore keeps, per pool, an incremental merged-union accumulator: the current segment plus closed length, clipped separately to [t_warm, t_end) and [0, sim_end].
-  - This happens at open time, so pruning expired windows loses no history.
-- **`on_drained`** fires once per drained instance, at the first t when `queued + running = 0` after `drain`, including at once if it is already idle. Instances drained by other policies get the same callback, which their default no-op ignores.
+- **`launched_s`** comes from the instance record (`Inst.launched_s`, set when `Action::Launch` is applied). For a launch accepted in the current callback, policies use `ctx.now()` (§3.5.3 R1).
+- **`CoverageAcc::add` semantics:**
+  - if `cur` is `None` or `start > cur.e`: close `cur` (add its length to both closed sums, the window sum clipped to `costed`), then `cur = (start, end)`;
+  - else `cur.e = max(cur.e, end)`.
 - `AlwaysAvailable` and every test double are updated.
 
-### 4.4 experiment.v3 and planner
+### 4.4 experiment.v3, planner, and the emitted run config
 
 | Item | Spec |
 |---|---|
 | Path and hash | Resolve `unavailable.params` like `process.fit`, compute and write `params_sha256`. The burst bundle includes `data/env/availability/`. |
 | Nested axis | `unavailable.scale` lists become axis `environment.unavailable.scale` (whitelist only). |
 | Robustness alternative | `unavailable_scale = v`; `availability = "always"` strips `unavailable`, `launch` and `availability_window_start`. |
-| Event-conditioned arms | `ec_env_section()` copies `unavailable` and `launch`. **`ec_key` = hash(base-arm pairing key, the canonical event-arm `[environment]` section actually emitted)**, so two scales never share an event-arm key while base arms stay paired. Warn when `h_rec_s` < p90 × scale. |
-| OPF axes (`candidates.py`) | Add OPF to `REPLACE_AT_POLICIES`. Add `POLICY_PARAMS["overprovision_fallback"] = (rebalance, rebalance_probe_s, rebalance_cooldown_s, rebalance_budget_frac, rebalance_drain_timeout_s, od_fallback)` and extend `_policy_tables` so the parameter axes apply to OPF, not only migration policies. Values are validated (enums, non-negative, budget in (0, 1]). |
+| Event-conditioned arms | `ec_env_section()` copies `unavailable` and `launch`. **`ec_key` = hash(base-arm pairing key, the canonical event-arm `[environment]` section actually emitted)**. Warn when `h_rec_s` < p90 × scale. |
+| OPF axes (`candidates.py`) | Add OPF to `REPLACE_AT_POLICIES`. `POLICY_PARAMS["overprovision_fallback"] = (rebalance, rebalance_probe_s, rebalance_cooldown_s, rebalance_budget_frac, rebalance_drain_timeout_s, od_fallback)`. `_policy_tables` applies parameter axes to OPF as well as migration policies. Validation: `rebalance` ∈ {none, spothedge}; `rebalance_probe_s` > 0; cooldown ≥ 0; budget ∈ (0, 1]; timeout > 0; `od_fallback` bool. |
 | Dedup guard | `_drop_opf_without_standby` is refused with `unavailable.params`. |
-| Outputs flag | v4 specs set `[outputs] fleet_mix = true` in every variant (§5). |
+| Outputs flags | v4 specs set `fleet_mix`, `policy_notes`, `event_digest` and `subwindow_s = 21600` in **every** variant, V0 included. |
 | V0 reuse | Dropped; V0 runs fresh. |
-| Ledger | Columns: `availability_scale`, `availability_params_sha`, `availability_trigger`, `realized_spot_share_<role>`, `od_fallback_instance_s`, `deficit_s_<role>`, rebalance counts. |
+| Ledger | Columns: `availability_scale`, `availability_params_sha`, `availability_trigger`, `event_stream_sha256`, `realized_spot_share_<role>`, `od_fallback_instance_s`, `deficit_s_<role>`, rebalance counts, per-sub-window cost, n_counted and n_slo. |
+
+**Emitted run.v2 for a v4 OPF candidate** (the run-config fixture; `run_config.py` already moves `policy_params` into `[policy]` with `name`):
+
+```toml
+[environment]
+availability = "windowed"
+unavailable = { params = "/abs/.../params_v3.json", params_sha256 = "<64 hex>", scale = 1.0 }
+availability_window_start = "event"
+# ... regime process, lifecycle, network, provider as today
+
+[candidate]
+policy = "overprovision_fallback"
+replace_at = "notice"
+# ... aggregated shape as today (instance_type, tp, replicas, spot_fraction, standby = 1)
+
+[policy]
+name = "overprovision_fallback"
+rebalance = "spothedge"
+rebalance_probe_s = 180.0
+rebalance_cooldown_s = 0.0
+rebalance_budget_frac = 0.1
+rebalance_drain_timeout_s = 600.0
+od_fallback = true
+
+[outputs]
+fleet_mix = true
+policy_notes = true
+event_digest = true
+subwindow_s = 21600.0
+```
+
+- **Rust parsing (R2):** `PolicySection` gains the six keys as `Option<_>`, and `OutputsSection` gains the four flags as `Option<_>`. The builder reads `replace_at` for OPF from `[candidate]` and lifts the OPF rejection.
+- **Manifest:** records the resolved OPF parameters only when any is present (skip-serialized otherwise).
 
 ## 5. Outputs (outputs.v1, additive)
 
@@ -431,25 +637,46 @@ fn on_drained(&mut self, _ctx: &mut dyn Ctx, _inst: InstanceId) {}   // default 
 |---|---|---|
 | `pool_event` rows | `details.window`: `{outcome: opened, start_s, end_s (raw, scaled), end1_s, d_s, u, set}`, `{outcome: suppressed, open_until_s}`, `{outcome: not_triggered}` or `{outcome: not_applicable}` | `params` set |
 | `launch_unavailable` rows | `details.reason`, `details.window_event_id`, `details.retry_at_s`, `details.key_ns` | New binary |
-| `instances.jsonl` | `purpose` | Absent when `Replacement` or `Initial`, so the existing goldens are unchanged |
-| `instance_events` kinds | `rebalance_launch`, `rebalance_commit`, `rebalance_abandon`, `drain_timeout` | OPF with rebalance |
+| `instances.jsonl` | `purpose` | Absent for `Initial` and `Replacement` |
+| `instance_events` kind `opf_note` | Typed `PolicyNote` (§3.5.3): `{note: recovery, victim, at_kill, outcome, standby?, inst?, market?, until?}` or `{note: rebalance, od, spot, transition, reason}` | `[outputs] policy_notes = true` |
 | `summary.availability` | Below | `params` set |
-| `summary.fleet_mix` | Per role: `realized_spot_share` (or null), `od_fallback_instance_s`, `deficit_s`, rebalance `{launched, committed, abandoned, drain_timeouts}` | `[outputs] fleet_mix = true` (any availability) |
+| `summary.fleet_mix` | Per role: `realized_spot_share` (or null), `od_fallback_instance_s`, `deficit_s`, rebalance counts `{prespin_started, committed, abandoned, drained, drain_timeouts}`, and the same share and seconds per sub-window | `[outputs] fleet_mix = true` |
+| `summary.event_stream` | `{version: "pool_event_stream.v1", cutoff_s: t_end, n_events, sha256}` | `[outputs] event_digest = true` |
+| `summary.subwindows` | `subwindow_s`, `items: [{k, t0_s, t1_s, cost, bill: {serving, idle, standby, startup, noticed, refunded, transfer, total}, n_counted, n_slo: {<slo>: n}}]`, `residual_cost` | `[outputs] subwindow_s` set |
 
-Both new summary keys are optional entries in `SUMMARY_V1_KEYS`.
+All four new summary keys are optional entries in `SUMMARY_V1_KEYS`.
+
+**`summary.event_stream`** (R3).
+- In `Driver::pool_event`, **before** any victim or used-pools logic, every consumed event with t < t_end appends one line to a SHA-256 stream:
+  `"{pool}\t{event_id}\t{t.to_bits():016x}\t{severity_json}\t{unavailable_s_json}\n"`.
+- `severity_json` and `unavailable_s_json` are the canonical `serde_json` serializations already used in the `pool_event` row (`null` when absent).
+- Lines are in consumption order, which is event-id order within a time.
+- The version string pins this format.
+
+**`summary.subwindows`** (R3): the exact cost source for §6.4.
+- For k = 0…⌈(t_end − t_warm)/Δ⌉ − 1, with Δ = `subwindow_s`: w_k = [t_warm + kΔ, min(t_warm + (k+1)Δ, t_end)).
+- It is computed by **the same code path as `summary.daily`** (`record.rs`, generalized from Δ = 86,400 s):
+  - instance bills `bill(i, w_k)` with every category, refunds included;
+  - weight-load transfer charged at flow start;
+  - migration bytes charged at delivery or abort;
+  - n_counted and n_slo by the daily attribution.
+- `residual_cost = summary.cost − Σ_k cost_k` is reported. Billing granularity and minimum charges can make per-window bills non-additive. R3's fixture test asserts |residual| ≤ 1e-9 · cost under `aws_linux_v1`, and P3 reports the residual for every run.
 
 **`summary.availability.per_pool[pool]`.** Every counter exists in two scopes, by event or refusal time:
 - `_window`: [t_warm, t_end);
 - `_run`: [0, sim_end].
 
-The counters are `events`, `opened`, `suppressed`, `not_triggered`, `not_applicable`, `coverage_s` (merged union, clipped) and `refusals` (reason = window).
+The counters are `events`, `opened`, `suppressed`, `not_triggered`, `not_applicable`, `coverage_s` (from `CoverageTotals`) and `refusals` (reason = window).
 
-**Invariants** (`validate_run_dir`), each checked only in its declared scope:
+**Invariants** (`validate_run_dir`, P3), each checked only in its declared scope:
 1. `opened_x + suppressed_x + not_triggered_x + not_applicable_x = events_x`.
-2. `events_window = summary.per_pool[pool].pool_events` (both [t_warm, t_end) by event time).
-3. `refusals_run` = the count of `launch_unavailable` rows with reason = window in the pool (these rows are never filtered).
-4. `coverage_s_window ≤ t_end − t_warm`.
-5. Every logged opener raw interval with end ≤ the next opener's start covers a disjoint segment. Logged raw intervals may overlap only at scale > 1. Coverage is not recomputed from rows, because `pool_event` rows of unused pools are filtered.
+2. `events_window = summary.per_pool[pool].pool_events`.
+3. `refusals_run` = the count of `launch_unavailable` rows with reason = window in the pool.
+4. `coverage_s_window ≤ t_end − t_warm`, and `coverage_s_run ≤ sim_end`.
+5. `summary.event_stream.n_events` ≥ Σ_pool `events_window`, with equality when t_warm = 0.
+6. With `policy_notes`, the following hold:
+   - every `opf_note` rebalance `committed` precedes, for the same `od`, exactly one `drained` or `drain_timeout`, or the run end;
+   - every recovery victim has at most one `promoted` or `launched` outcome.
 
 ## 6. Experiment plan
 
@@ -473,82 +700,99 @@ The counters are `events`, `opened`, `suppressed`, `not_triggered`, `not_applica
 
 **Comparator:** the all-on-demand candidate of each shape (n_min replicas), failure-free.
 
-**Reps:** 3 selection + 6 held-out, shared seeds across variants. **Cost basis:** 0.05 CPU-h per long-horizon run.
+**Reps:** reps 0–2 are selection, reps 3–8 held-out; seeds are shared across variants. **Cost basis:** 0.05 CPU-h per long-horizon run.
 
 | Block | Cells | Variants | Candidates | Runs | CPU-h | Role |
 |---|---|---|---|---|---|---|
-| 0 smoke | h = 10 | V0, V1, V2 | 4 | 12 | < 1 | Windows, probes, rebalance transitions and fleet_mix visible |
+| 0 smoke | h = 10 | V0, V1, V2 | 4 | 12 | < 1 | Windows, probes, obligations, rebalance notes, fleet_mix, event digest and sub-windows visible |
 | **1 gate core** | h = 10 | V0, V½, V1, V2 | 12 | 432 | **≈ 22** | P1, P2, F-Q |
-| 1-H (not gated) | h = 3, 30 | V0, V1 | 12 | 432 | ≈ 22 | F-B; outer hazard cells |
-| 1-S sensitivities | h = 10 | V1-od, V1-cd900, V1-nofb | 6 OPF | 162 | ≈ 8 | OPF robustness |
-| 1-Br bridge | h = 10 | V0-kill | 6 OPF | 54 | ≈ 3 | v3 → v4 attribution |
-| ff | – | – | 12 + 2 OD | 12 × 3 + 2 × 9 = 54 | ≈ 2–3 | c_A selection; OD comparator |
+| 1-H (not gated) | h = 3, 30 | V0, V1 | 12 | 432 | ≈ 22 | F-B |
+| 1-S sensitivities | h = 10 | V1-od, V1-cd900, V1-nofb | 6 OPF | 162 | ≈ 8 | OPF robustness (secondary) |
+| 1-Br bridge | h = 10 | V0-kill | 6 OPF | 54 | ≈ 3 | v3 → v4 attribution (secondary) |
+| ff | – | – | 12 + 2 on-demand | 54 | ≈ 2–3 | c_A selection; on-demand comparator |
 | **Total** | | | | **≈ 1,134** | **≈ 57** | |
-| 1-ext (pre-declared) | as 1 core | | | +288 | +14 | Only if a P1/P2 CI half-width > ln 1.05 |
+| 1-ext (pre-declared) | h = 10 | V0, V½, V1, V2 | 12 | +192 (reps 9–12) | +10 | §6.3 extension rule |
 
-- **All blocks launch together.** Block 1-H is **not conditional** on the h = 10 result, so the verdict can address break-even.
-- **If P1 or P2 fires at V1:** v4 F1/F2 failure results need a sweep with V1 as the default (about 170 CPU-h for v3's set); the owner decides.
-- **Until then:** v3 failure results carry "spot always available; OPF without rebalance".
-
-**v3 → v4 bridge.**
-- Under V0, OPF@kill with `rebalance` absent is v3 OPF (golden-checked, §7.1). Rebalance on is inert under V0, since nothing is ever refused, so V0-kill equals v3 OPF up to run ids. The bridge is therefore a rerun, not a reuse.
-- Decomposition: (v3 = V0-kill) → V0 (OPF@notice) → V1 (OPF@notice), with each step a paired contrast (§6.3). A drain@notice change is attributed to availability alone.
+- All blocks launch together.
+- **v3 → v4 bridge.** Under V0, OPF@kill without rebalance is v3 OPF (golden-checked). Rebalance is inert under V0, so V0-kill = v3 OPF up to run ids. The decomposition (v3 = V0-kill) → V0 (OPF@notice) → V1 (OPF@notice) gives paired contrasts per step.
 
 ### 6.3 Statistics and decision rule
 
-**Data per (candidate c, variant k, rep r)** over the costed window:
-- C = cost;
-- N = n_SLO (`interactive`);
-- M = n_counted.
+**Data and estimands.**
+- Per (candidate c, variant k, rep r), over the costed window: C = cost, N = n_SLO (`interactive`), M = n_counted.
+- Over a rep set R: J = ΣC/ΣN and Q = ΣN/ΣM.
 
-**Pooled estimands** over a rep set R: J = ΣC/ΣN and Q = ΣN/ΣM.
+**Paired contrasts** (the `ratio_ci_delta` linearization applied pairwise; WP P3 `paired_log_ratio_ci`, `paired_diff_ci`).
+- **Log cost ratio** of arms a, b on the same reps (n = |R|): L = ln J_a − ln J_b, with z_r = (C_a,r/C̄_a − N_a,r/N̄_a) − (C_b,r/C̄_b − N_b,r/N̄_b), se = sd(z)/√n, and **90% CI = L ± t₀.₉₅,ₙ₋₁·se**.
+- **Q difference:** z_r = (N_a,r − Q_a M_a,r)/M̄_a − (N_b,r − Q_b M_b,r)/M̄_b.
+- **Four-arm contrasts** sum the signed influence terms.
+- **n = 1** returns the point estimate with NaN bounds, matching `ratio_ci_delta` for n < 2.
+- **Single-arm Q interval** (for feasibility classes): `ratio_ci_delta(N, M, level = 0.90)`.
+- **No permutation test.** Pairing does not give sign exchangeability, and the t-interval at n = 6 is an approximation, stated.
+- **Coverage after extension.** Intervals are nominal 90% before the extension. After the data-dependent extension they have **nominal coverage only**, and are reported as such.
 
-**Paired contrasts** (the `ratio_ci_delta` linearization, applied pairwise). For two arms a, b on the same reps R (|R| = n):
-- **Log cost ratio.** L = ln J_a − ln J_b. Influence z_r = (C_a,r/C̄_a − N_a,r/N̄_a) − (C_b,r/C̄_b − N_b,r/N̄_b); se = sd(z)/√n; **90% CI = L ± t₀.₉₅,ₙ₋₁·se** (df 5: t = 2.015).
-- **Feasibility difference.** ΔQ = Q_a − Q_b with z_r = (N_a,r − Q_a M_a,r)/M̄_a − (N_b,r − Q_b M_b,r)/M̄_b.
-- **Four-arm contrasts** (P2) sum the four influence terms with signs.
-- **Implementation.** `analysis.stats.paired_log_ratio_ci` and `paired_diff_ci`, in WP E. At n = 1 they reduce to the unpaired `ratio_ci_delta`, so the convention is shared.
-- **Missing values.**
-  - Zero denominators: ΣN = 0 makes the arm's J = +∞. Such an arm is **infeasible** and never enters a log contrast. Per-rep zeros are fine: only means are divided.
-  - Missing or non-ok reps: the candidate is excluded via the existing `incomplete_candidates` rule and listed. If a primary comparison's candidate is excluded, the verdict is **"incomplete"** and the affected runs are rerun once.
-  - Ties in argmin: existing key order.
-- **No permutation test.** Pairing does not give sign exchangeability. The t-interval is an approximation at n = 6, stated as such. CI half-width is reported as **precision**, not as a minimum detectable effect or equivalence.
+**Outcome class of an arm** (c, k) at a cell, decided in this order:
 
-**Choices.** All choices are made on selection reps; all contrasts use held-out reps.
+| Class | Condition | Can fire a rule? |
+|---|---|---|
+| `missing` | c is excluded by `incomplete_candidates` on the needed reps (non-ok or absent run) | No. The verdict for that rule is "incomplete"; affected runs are rerun once, then reported. |
+| `selection_none` | The selection-stage argmin under k returns None (no selection-feasible candidate) | F-Q only |
+| `heldout_infeasible` | Held-out ΣN = 0 (J = ∞), **or** held-out Q 90% upper bound < 0.95 | F-Q, F-B |
+| `feasibility_unresolved` | Held-out Q 90% interval contains 0.95, **or** the interval is undefined (M̄ = 0 or NaN se) | No (reported) |
+| `feasible` | Held-out Q 90% lower bound ≥ 0.95, and J finite | P1, P2, F-B |
+
+**Choices.** All choices use selection reps; all evaluations use held-out reps.
 - c_F,k = `argmin_J` under variant k.
-- c_A = the failure-free argmin.
-- Either may be None:
-  - no selection-feasible candidate is an outcome ("none feasible under Vk");
-  - missing data is "incomplete".
+- c_A = the failure-free argmin, the same for every k.
+- Ties use the existing key order.
 
-**Primary comparisons (pre-declared, V1 vs V0, h = 10):**
-- **P1 (F1 envelope cost).** L₁ = ln J_V1(c_F,V1) − ln J_V0(c_F,V0), paired over held-out reps (the candidates may differ). **Fires if |L₁| ≥ ln 1.05 and the 90% CI excludes 0.** If c_F,V1 is None: P1 fires as "no feasible envelope point under V1".
-- **P2 (F2 regret change).** ρ_k = ln J_k(c_A) − ln J_k(c_F,k), and Δ = ρ_V1 − ρ_V0 (a four-arm contrast). **Fires if |Δ| ≥ ln 1.05 and the CI excludes 0.**
-  - If c_A is infeasible under V1 (held-out Q upper 90% bound < 0.95), P2 fires as "failure-agnostic choice infeasible".
-- **Decision-change claim** (reported with P2, needed before saying "failure-aware selection changes the choice"): c_F,V1 ≠ c_F,V0 **and** the held-out switching cost S = ln J_V1(c_F,V0) − ln J_V1(c_F,V1) ≥ ln 1.05 with a CI excluding 0, or c_F,V0 is resolved-infeasible under V1. A selection-set identity change alone is reported as "choice changed, not material".
-- **F-Q (feasibility).** For c ∈ {c_A, c_F,V0, c_F,V1}, a held-out Q 90% interval is **resolved feasible** (lower ≥ 0.95), **resolved infeasible** (upper < 0.95) or unresolved. It fires on a change of resolved state between V0 and V1, or when ≥ 2 of the 12 candidates change resolved state.
-- **Multiplicity and verdict.**
-  - The verdict uses P1, P2 and F-Q at V1 only: 3 pre-declared comparisons at 90%, no correction, stated.
-  - V½ and V2 versions, per-candidate ΔJ and ΔQ, and the sensitivity blocks are **secondary**: reported, not verdict-forming.
-  - **F2 Pareto fronts are not gated.** Changes in front membership are reported descriptively.
-- **Extension.** If a P1 or P2 CI half-width exceeds ln 1.05, block 1-ext runs once and the result is reported as is.
+**Primary rules at h = 10, V1 vs V0.** Each is evaluated only on its stated path.
+- **P1, F1 envelope cost.** Requires class `feasible` for both c_F,V1 (under V1) and c_F,V0 (under V0). L₁ = ln J_V1(c_F,V1) − ln J_V0(c_F,V0), paired on held-out reps (the candidates may differ).
+  - Otherwise P1 is **not evaluated**, and the class pair is reported. A feasibility change is F-Q's job; P1 never fires on a missing or infeasible arm.
+- **P2, F2 regret change.** Requires class `feasible` for c_A and c_F,k under both V0 and V1. ρ_k = ln J_k(c_A) − ln J_k(c_F,k), and Δ = ρ_V1 − ρ_V0 (four-arm contrast).
+  - Otherwise not evaluated; c_A's feasibility change goes to F-Q.
+- **F-Q, feasibility.** For each of c_A, c_F,V0 and c_F,V1, compare its class under V0 and V1 among the **resolved** classes {`feasible`, `heldout_infeasible`, `selection_none`}. It fires if any resolved class differs. Unresolved or missing classes do not fire and are reported. Candidate-level counts over all 12 are secondary.
+- **F-B, break-even.** Uses blocks 1-H and 1 (h ∈ {3, 10, 30}). For each fleet class σ and the best spot-using envelope, take B = ln J_k(c_σ,k(h)) − ln J_OD (paired over held-out reps; J_OD from the selection-chosen all-on-demand candidate, failure-free, the same reps). Classification at each h:
 
-**F-B (break-even; block 1-H plus h = 10).**
-- For each fleet class σ, and for the best spot-using envelope, at each h ∈ {3, 10, 30} and k ∈ {V0, V1}: B = ln J_k(c_σ,k(h)) − ln J_OD.
-  - c_σ,k(h) is the class's selection-chosen point.
-  - J_OD is the held-out failure-free J of the selection-chosen, SLO-feasible all-on-demand candidate, common to all variants and computed on the same reps.
-- **Classification at each h:**
-  - **cheaper** (CI upper < 0);
-  - **costlier** (CI lower > 0, or c_σ infeasible or None);
-  - **unresolved**.
-- **Reported:** the classification sequence over h, and every adjacent pair of opposite resolved classes as a crossing bracket. A non-monotone sequence (cheaper, costlier, cheaper) is reported as such. There is no interpolation and no single h\*.
-- **F-B fires** if any h's resolved class differs between V0 and V1.
+  | Class | Condition |
+  |---|---|
+  | cheaper | Arm class `feasible` **and** B's CI upper < 0 |
+  | costlier | Arm class `feasible` and CI lower > 0 |
+  | infeasible | Arm class `heldout_infeasible` or `selection_none` |
+  | unresolved | Anything else |
+
+  - Crossing brackets are reported between adjacent h with different resolved classes.
+  - It **fires** if the resolved class at any h differs between V0 and V1.
+
+**Materiality wording (two tiers).** For P1 and P2, with threshold m = ln 1.05:
+- **"material"**: the 90% CI lies entirely beyond ±m (it clears 5%).
+- **"nonzero, estimated ≥ 5%"**: |point| ≥ m and the CI excludes 0, but does not clear m.
+- A rule **fires** at either tier. Reports state the tier and never say "material" for the second tier.
+
+**What triggers a v4 sweep.** Any of P1, P2, F-Q or F-B firing at V1. This is an **OR across four pre-declared screens**.
+- No joint error rate or joint interpretation is claimed. Each rule is reported with its own interval and tier.
+- The 2^k false-alarm inflation is accepted for a pilot screen whose action, a bigger sweep, is itself the confirmation.
+- The decision-change claim for F2 ("failure-aware selection changes the choice") additionally needs c_F,V1 ≠ c_F,V0 **and** the switching cost S = ln J_V1(c_F,V0) − ln J_V1(c_F,V1) at tier "material" or "nonzero", or c_F,V0 `heldout_infeasible` under V1. An identity change alone is reported as "choice changed, not material".
+- V½ and V2 versions, per-candidate ΔJ and ΔQ, F2 Pareto membership, and blocks 1-S and 1-Br are **secondary**: reported, never triggering.
+
+**Extension (pre-declared, once).**
+- **When:** after the gate core, if P1 or P2 was evaluated and its CI half-width > m, **or** its CI is undefined although both arms are `feasible` (NaN se).
+- **Then:** append **4 fresh held-out reps** (9–12) to every gate-core arm, 192 runs. **Selection stays frozen**: c_F,k and c_A are taken from reps 0–2 as before.
+- Recompute every rule once on reps 3–12 and report as is.
+- A CI still undefined after the extension is reported as "undefined (n = 10)", and the rule does not fire.
+- Not applied to 1-H.
 
 ### 6.4 Finite-horizon label and early/late diagnostic
 
 - A 1 h warm-up plus 12 costed hours covers 3.9 pooled mean regime cycles, below arch §6.3's 20-cycle criterion. **Stage 1 is labelled a finite-horizon pilot.**
-- **Diagnostic.** Split the costed window into [1 h, 7 h) and [7 h, 13 h). Recompute C and N per half from per-request rows and instance billing intervals (outputs v1 rich mode). Report P1 per half and the paired half-difference.
-- A half-difference ≥ ln 1.05 with a CI excluding 0 marks the result "**horizon-sensitive**" (initialization bias or renewed absorption). The realized-spot-share trajectory per half is reported for OPF.
+- **Cost source:** `summary.subwindows` with Δ = 21,600 s: early = w₀ = [1 h, 7 h), late = w₁ = [7 h, 13 h). That is exact bill categories, refunds and transfer (§5).
+- For P1's arms, compute L₁ per half: L₁,early and L₁,late.
+- **Reported:**
+  - the signed difference **δ = L₁,late − L₁,early** (positive = the V1 penalty grows late), with its paired four-arm CI;
+  - **per-half held-out Q** for each P1 arm;
+  - per-half realized spot share for OPF arms.
+- **Flag:** **|δ| ≥ ln 1.05 with a CI excluding 0** (either direction) marks the result "**horizon-sensitive**" (initialization bias or renewed absorption). The flag is a label, not a trigger.
+- If either half has an arm whose class is not `feasible` (per-half Q), δ is not computed and the per-half classes are reported.
 
 ## 7. Work packages
 
@@ -556,29 +800,41 @@ Two implementers:
 - **Rust (core, driver, policy):** one implementer.
 - **Python (fit tool, planner, analysis):** another.
 
-Each WP is reviewed by a different model. G0 round 3 gates R1 and P2.
+Each WP is reviewed by a different model.
+- **R1 and P1 are in flight** from rev. 3, with the one R1 interface change named at the top.
+- The other WPs start when G0 round 4 passes the relevant section.
+- Fixtures and owners: §4.0.
 
 | WP | Owner | Scope | Tests / acceptance | Est. |
 |---|---|---|---|---|
-| **R1** core availability | Rust | §3.1–3.3, §4.3 `Windowed`: trigger, scale-1 openers, raw intervals, empirical/lognormal Q, `pool_map`, `shock_coupled`, `od_in_spot_window`, incremental coverage accumulators, trait change, `NotApplicable` for `cap_to`, config error for `cap_to` + `unavailable_s` | Unit: p_trig cases; suppression; tie at `end`; **pointwise nesting property test** (random streams: every t covered at 0.5 is covered at 1 and 2); coverage accumulator = brute-force union; windows depend only on (seed, pool, events); keyed vector; legacy unchanged | 1.5 d |
-| **R2** config, manifest | Rust | Parse `params`/`params_sha256` (single buffer), overrides, `auto`; manifest records resolved trigger rate; OPF `[candidate]` fields and `replace_at` for OPF; skip-serialize at legacy defaults | Config errors; sha mismatch refused; 13 goldens unchanged | 0.5 d |
-| **R3** driver and outputs | Rust | Probe conversion; `launch_unavailable` details; `summary.availability` (two scopes); `InstanceView.launched_s`; `LaunchRequest.purpose`; `on_drained` emission; `fleet_mix` instrumentation (§3.5 definitions); new instance-event kinds; `outputs_schema.py` optional keys and invariants (shared with P1) | Scripted-process tests: drain probes at 180 s; refusal reasons; CRN of `details.window` across candidates; invariants 1–5; `on_drained` fires once (idle at drain, and after the last request); spot share null at zero capacity | 1.5 d |
-| **R4** OPF state machine | Rust | §3.5 transitions 1–8, the `od_fallback` switch, `od_in_spot_window` handling | **Scripted policy tests** (no golden): (1) fallback then commit then drain then `on_drained` terminate; (2) notice on r in Prespin: abandon, no promotion, no replacement, o kept; (3) kill of r without notice: same; (4) notice on r after commit: ordinary path, o not restored, drain completes; (5) o not ready at commit: o terminated; (6) budget and deficit priority defer probes; (7) stale timer after abandon or commit ignored; (8) drain timeout resubmits; (9) configured on-demand never rebalanced; (10) V0 OPF@kill with rebalance absent equals v3 OPF output byte-for-byte on the OPF golden; (11) 48 h recurring-window run: spot share stays above a floor; (12) `od_fallback = false` never launches on-demand replacements | 2 d |
-| **R5** golden | Rust | One new fixture `avail_windows` (drain@notice; scripted events; params file in fixtures). `GOLDEN_ONLY=<name>` single-fixture capture; `GOLDEN.json` keeps its top-level anchor **`20d4768e`** and gains `fixtures.<name>.source_commit`; capture asserts the other fixtures are byte-identical | `golden_reproduces` on 14; capture refuses to touch others | 0.25 d |
-| **R6** env check | Rust | refstats `--availability`: the §2.4 check through the shipped `Windowed` (common exogenous stream, launch-time checks, event-keyed durations) | Own-AZ bands within MC error of `results/predcheck.txt`; documented as consistency, not validation | 0.5 d |
-| **P1** fit tool | Python | `tools/env/fit_availability.py` from `t1fit.py` (analytic G; empirical CIs; censored kept separately); writes `env.availability.v3`; schemas §2.4 | Synthetic traces (censoring, ramp, never-full, K ≥ 1, tent sums to 1, analytic G = quadrature); real data reproduces §2.3 | 0.5 d |
-| **P2** planner | Python | §4.4: path and hash, nested axis, `unavailable_scale`, `ec_key`, OPF axes and validation, dedup guard, `fleet_mix` flag, ledger columns | Distinct `env_id` per scale and sha; ec keys differ by scale while base arms pair; OPF axes expand and validate; relative params resolve from another cwd | 1 d |
-| **P3** analysis | Python | §6.3–6.4: `paired_log_ratio_ci`, `paired_diff_ci`, P1/P2/F-Q/F-B, decision-change claim, resolved-state logic, incomplete handling, event-stream identity check, early/late split, spot-degraded marks, report section | Synthetic ledgers firing each rule and each None/∞/incomplete case; n = 1 reduces to `ratio_ci_delta`; non-monotone F-B; half-split reproduces the full window when merged | 1.5 d |
+| **R1** core availability (in flight) | Rust | §3.1–3.3: `Windowed` trigger, scale-1 openers, raw intervals, empirical/lognormal Q, `pool_map`, `shock_coupled`, `od_in_spot_window`, `CoverageAcc` (§4.3), trait change, `NotApplicable`, `cap_to` + `unavailable_s` config error. **Rev. 4 delta:** constructor takes `costed`; `coverage()` returns `CoverageTotals`. | Unit: p_trig cases; suppression; tie at `end`; pointwise nesting property test; `CoverageAcc` = brute-force union in both scopes; windows depend only on (seed, pool, events); keyed vector; legacy unchanged; parses the params fixture | 1.5 d |
+| **R2** config, manifest | Rust | Single-buffer params hash; overrides; `auto`; resolved trigger rate in the manifest; `[policy]` OPF keys and `[outputs]` flags (§4.4); OPF `replace_at` from `[candidate]`; strict-positivity checks | Config errors (probe ≤ 0, budget ∉ (0, 1], sha mismatch); the run-config fixture parses; 13 goldens unchanged | 0.5 d |
+| **R3** driver and outputs | Rust | Probe conversion; `launch_unavailable` details; `summary.availability` (two scopes); `InstanceView.launched_s` and `draining_since`; `LaunchRequest.purpose` through `LaunchAction`; `Ctx::note` → `opf_note` rows; **drain-complete detection and step 6a dispatch** (§3.5.4); `fleet_mix`; `event_stream`; `subwindows` (generalized daily); outputs fixture owner | Scripted tests: probes at 180 s; refusal reasons; CRN of `details.window`; drain-complete fires once and only after all replicas retire, **including a P/D instance with a hand-off in flight at drain time**; drain on an idle instance dispatches at the next step 6a, not in-callback; same-t `on_drained` before the timeout timer; event digest equal across two candidates with different used pools; sub-window residual ≤ 1e-9; spot share null at zero capacity | 2 d |
+| **R4** OPF | Rust | §3.5.1–3.5.3: lineage, obligations, `start_active`, rebalance R1–R8, deficit, single tag allocator, `od_fallback`, V1-od handling, `PolicyNote` emission | §3.5.2 tests 1–5; rebalance: (6) fallback → commit → drain → `on_drained` terminate; (7) notice on r in Prespin: abandon, `owner[r]` removed, no obligation, o kept; (8) kill of r without notice: same; (9) notice on r after commit: r's own obligation, o not restored; (10) o not ready at commit: o terminated; (11) deficit or `Retry` defers probes, commit not deferred; (12) budget uses `rebalance_budget_frac`; (13) stale timers after abandon or commit ignored; (14) drain timeout → `WorkerKilled` failures resubmitted via `on_failed`; (15) configured on-demand lineage never rebalanced or spot-replaced; (16) legacy OPF byte-identical on the OPF golden; (17) 48 h recurring-window run: spot share above a floor; (18) `od_fallback = false` never launches on-demand; (19) no zero-delay timer is ever armed | 2.5 d |
+| **R5** golden | Rust | One new fixture `avail_windows` (drain@notice; scripted events; params fixture). `GOLDEN_ONLY=<name>` single-fixture capture; `GOLDEN.json` keeps top-level anchor `20d4768e` and gains `fixtures.<name>.source_commit`; capture asserts the other fixtures are byte-identical | `golden_reproduces` on 14; capture refuses to touch others. OPF behaviour is covered by R4's scripted tests, since the harness runs one policy per fixture. | 0.25 d |
+| **R6** env consistency | Rust | refstats `--availability`: the §2.4 statistics through the shipped `Windowed` (common exogenous stream, launch-time checks, event-keyed durations) | **Acceptance = an exact regression target:** the first reviewed output on a fixed seed set is frozen as `spotlab/tests/fixtures/refstats_availability.json` and checked exactly thereafter. Agreement with `results/predcheck.txt` bands is **reported as an empirical comparison, not an acceptance invariant**: launch-time checks change semantics even for the design trigger when a window opens during a queued 150 s return. | 0.5 d |
+| **P1** fit tool (in flight) | Python | `tools/env/fit_availability.py` from `t1fit.py`; writes `env.availability.v3` exactly as §4.2; owns the params fixture | Synthetic traces (censoring, ramp, never-full, K ≥ 1, tent sums to 1, analytic G = quadrature); **tail-cancellation test** (second differences at k ≥ 1,000 ticks against high-precision quadrature, relative error ≤ 1e-6); **reject failed optimizer fits** (non-converged or σ at a bound → error, and the failed bootstrap refit is counted and reported); real data reproduces §2.3 | 0.5 d |
+| **P2** planner | Python | §4.4: path and hash, nested axis, `unavailable_scale`, `ec_key`, OPF axes and validation, dedup guard, outputs flags, ledger; owns the run-config fixture | Distinct `env_id` per scale and sha; ec keys differ by scale while base arms pair; OPF axes expand and validate; the emitted TOML equals the fixture | 1 d |
+| **P3** analysis | Python | §6.3–6.4 and §5 invariants: paired contrasts, outcome classes, P1/P2/F-Q/F-B, tiers, trigger OR, extension rule, event-stream check, sub-window early/late, spot-degraded marks, report section; owns `outputs_schema.py` rules | Synthetic ledgers covering every class and rule, with each class combination at least once; n = 1 returns a point estimate with NaN bounds; non-monotone F-B; tier wording; extension with frozen selection; digest mismatch raises; the outputs fixture validates | 2 d |
 | **X** experiment | coordinator | `experiments/avail_bracket_f1f2.toml` (§6.2), all blocks | Block 0 checks, then launch | runs |
 
-**Totals:** Rust ≈ 6.25 d (R1 → R2 → R3 → R4 → R5, with R6 after R1 and R2). Python ≈ 3 d (P1 ∥ P2 → P3).
-- The Python side builds against this spec's field names and fixtures. It is independent of Rust until integration.
-- Integration review by a different model, then Colab full suites, then block 0.
+**Totals:** Rust ≈ 7.25 d; Python ≈ 3.5 d.
+- **Order:**
+  - Rust: R1 → R2 → R3 → R4 → R5, with R6 after R2.
+  - Python: P1 ∥ P2 → P3.
+- **Integration gate:** the three fixtures agree (R2 parses P2's run config; P3 validates R3's outputs; R1 reads P1's params). Then an integration review by a different model, Colab full suites, and block 0.
 
 ### 7.1 Golden and result impact
 
-- **Existing 13 goldens:** byte-identical. Every new field is skip-serialized at legacy defaults: `purpose` is absent for Initial and Replacement, `rebalance` is absent, and no golden refuses a launch or sets `fleet_mix`. The R5 capture asserts it.
-- **OPF:** legacy OPF is unchanged (R4 test 10).
+- **Existing 13 goldens:** byte-identical. Every new field and output is absent at legacy defaults:
+  - `purpose` is absent for Initial and Replacement;
+  - no `[policy]` OPF keys;
+  - no `[outputs]` flags, so there are no `opf_note`, `fleet_mix`, `event_stream` or `subwindows` outputs;
+  - step 6a is silent without `wants_drained`;
+  - `draining_since` is not serialized.
+
+  The R5 capture asserts it.
+- **Legacy OPF:** unchanged (R4 test 16; §3.5.2 legacy equivalence).
 - **New fixture:** `avail_windows`. Outputs scenario O is regenerated.
 - **No v3 run is reused.**
 
@@ -641,7 +897,29 @@ Each WP is reviewed by a different model. G0 round 3 gates R1 and P2.
 
 **Rejected findings:** none.
 
-## Appendix C. Reproduction
+## Appendix C. Round-3 findings (G0 r3, Codex, of d928665)
+
+| Finding | Accepted? | Resolution |
+|---|---|---|
+| **C1** OPF@notice lacks a one-for-one recovery contract | **Accepted** (verified: today `covered` means "standby promoted", and the kill replenishes a standby) | §3.5.2: per-victim obligations with distinct `Promoted` / `Satisfied` / `Retry` / `Open` outcomes, carried through the kill. Interruption of an accepted replacement creates its own obligation and never reopens the victim's. `Retry` acceptance on on-demand registers `fb`; `od_fallback = false` is honoured. Codex's test is §3.5.2 test 1, with variants 2–5. Legacy equivalence is stated and tested (R4 test 16). |
+| **C2** drain callback weaker than IL's predicate; draining invisible; `FailKind::Terminated` does not exist | **Accepted** (verified: IL `drain_worker` retires a replica only after queues and hand-offs to or from it complete; `Action::Drain` leaves `Serving`; `FailKind` has no `Terminated`; `UserTerminate` yields `WorkerKilled` → `on_failed`) | §3.5.4: drain-complete = all engine replicas retired by IL (hand-offs included), detected on `WorkerEvent::Removed` or at drain of a worker-less instance, dispatched once at new step 6a before same-t timers and never in-callback. `InstanceView.draining_since`. Timeout reuses `WorkerKilled` → `on_failed`; no new `FailKind`, no output change. |
+| **Major:** prespin ownership; priority at commit vs start; deficit predicate; tag allocator; probe > 0; budget formula | **Accepted** | R3 removes `owner[r]` explicitly. Priority applies at start only; commit is unconditional, because it swaps one-for-one, and the step-4-before-step-5 ordering is stated. Deficit includes Initializing and scheduled launches and excludes drains. One `TagAlloc` for all four timer kinds, legacy tag order preserved. Probes strictly > 0 and no zero-delay timers (R4 test 19). Budget uses `rebalance_budget_frac`. |
+| **Major:** `launched_s` invisible in the accepting callback; Launched vs Scheduled; transition record; configured on-demand lineage | **Accepted** | t_acc = `ctx.now()` for both outcomes (§3.5.3 R1). Typed `PolicyNote` via `Ctx::note` with both ids and the reason. Lineage (§3.5.1) keeps configured on-demand capacity on-demand. |
+| **Major:** decision table incomplete | **Accepted** | §6.3 outcome classes (`missing`, `selection_none`, `heldout_infeasible`, `feasibility_unresolved`, `feasible`). P1 and P2 evaluated only on feasible paths; feasibility changes go to F-Q; "cheaper" requires `feasible`; infeasible is its own F-B class. v4 trigger = OR of P1, P2, F-Q and F-B, stated explicitly. |
+| **Major:** materiality wording; OR interpretation; extension | **Accepted** | Two-tier wording ("material" only if the CI clears 5%). No joint interpretation of the OR. Extension = +4 held-out reps, selection frozen, undefined-CI handling, nominal coverage only (§6.3). |
+| **Major:** CRN check on filtered rows; early/late cost source | **Accepted** (verified: `used_pools.v2` filter in `record.rs`; transfer charged in `record.rs`, not in request rows) | `summary.event_stream`: versioned digest before filtering, common cutoff t_end (§3.8, §5). `summary.subwindows` reuses the `summary.daily` code path, all bill categories plus transfer, with a residual check (§5, §6.4). |
+| **Major:** contracts (v3 example, `CoverageAcc`, OPF TOML, fixtures and owners, R6 target) | **Accepted** | §4.2 complete example (= params fixture). §4.3 `CoverageAcc` and `CoverageTotals` fields and clipping (R1 constructor change). §4.4 emitted TOML with `[policy]` keys (rev. 3's `[candidate]` placement was wrong: `run_config.py` emits policy params as `[policy]`). §4.0 three fixtures plus the schema rules, one owner each (P1 no longer touches `outputs_schema.py`). R6 acceptance = frozen regression target; predictive bands reported only. |
+| minor: bootstrap label, fit docstring | **Accepted** | Labelled "nonparametric bootstrap of spell records with parametric refit" (§0, §4.2, `t1fit.py`). Docstring: kill phase uniform and independent of duration; closing tick = first net count increase. P1 adds the tail-cancellation test and rejects failed optimizer fits. |
+| minor: half-horizon both directions; per-half Q | **Accepted** | |δ| with sign defined (late − early); per-half Q and spot share (§6.4). |
+| minor: one-pair convention | **Accepted** | n = 1 returns a point estimate with NaN bounds (§6.3). Rev. 3's "reduces to the unpaired estimator" is corrected. |
+
+**Rejected findings:** none.
+
+**Interface changes for in-flight WPs:**
+- **R1:** `Windowed::new(…, costed)`, and `coverage(pool, sim_end) -> Option<CoverageTotals>` instead of returning a `CoverageAcc` by value. Forced by the `CoverageAcc` finding.
+- **P1:** none (§4.2 pins rev. 3's field names; the new tests are additions).
+
+## Appendix D. Reproduction
 
 From the repo root, with `.venvs/tools/bin/python -I`:
 
