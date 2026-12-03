@@ -1,0 +1,67 @@
+# Golden fixture "migrate_all_two_phase": migrate_all, two_phase
+# docs/design/outputs.md §8 (WP G); written by tools/goldens/make_fixtures.py.
+schema = "run.v2"
+experiment = "golden"
+mode = "long_horizon"
+rep = 1
+seed_base = 7
+provider = "providers/aws.toml"
+zone = "us-east-1a"
+
+[engine]
+model = "catalog/models/llama-3.1-8b-instruct.toml"
+hardware = "h100"
+kv_blocks = 20000
+[engine.scheduler]
+max_num_batched_tokens = 8192
+max_num_seqs = 64
+enable_chunked_prefill = true
+block_size = 64
+policy = "fcfs"
+
+[workload]
+file = "spotlab/tests/golden/fixtures/w.jsonl"
+form = "request"
+composition = { op = "replay" }
+
+[windows]
+t_warm_s = 0
+t_end_s = 90
+
+[[slo]]
+name = "interactive"
+ttft = { a_s = 2.0, b_s_per_input_token = 1e-4 }
+tpot_max_s = 0.1
+max_gap_g_s = 2.0
+
+[timeouts]
+t_abandon_s = 600
+
+[candidate]
+policy = "migrate_all"
+[candidate.aggregated]
+instance_type = "p5.48xlarge"
+tp = 4
+replicas = 4
+spot_fraction = 0.5
+
+[policy]
+name = "migrate_all"
+max_concurrent_migrations_per_source = 1
+migration_mode = "two_phase"
+migration_setup_s = 0.005
+
+[lifecycle]
+boot_s = 10
+init_s = 5
+promotion_latency_s = 3
+
+[runs]
+artifacts = { requests = "full", flows = "full" }
+
+[environment]
+victim = "fraction"
+notice = { lead_s = 30 }
+discount = 0.6
+availability = "windowed"
+process = { name = "scripted", events = [ { event_id = 5, t_s = 20.0, pool = "p5.48xlarge|us-east-1a|spot", severity = { kind = "fraction", value = 1.0 } } ] }
