@@ -1,12 +1,12 @@
 # Design: context parallelism (CP): decode CP (DCP) and prefill CP (PCP)
 
-Status: **rev. 7, for a confirm review.**
+Status: **rev. 7.1, for a confirm review.**
 - **The owner chose MLA-first** (OQ 9). Slice 1 is **Kimi-K2.5 on p5en, TP8/EP8**:
   - baseline DCP1;
   - first active width **DCP2** (rev. 7; it was DCP8 in rev. 6);
   - decode backend **FLASH_ATTN_MLA**, vLLM's SM90 BF16-KV default (rev. 7; it was FlashMLA).
 - `docs/design/cp_mla_audit.md` passed Kimi on G-KIMI (i)–(ii), so the DeepSeek-V3 fallback is not triggered (OQ 12).
-- **AISim patch A4** (new, slice 1) fixes three pinned-AISim integration bugs for MLA DCP: mixed-pass routing, the vLLM row partition and the module head count (§4.3).
+- **AISim patch A4** (new, slice 1) fixes three pinned-AISim integration bugs for MLA DCP: mixed-pass routing, the vLLM row partition and the module head count (§4.3). **Its routing part applies to every MLA spec, CP or not** (owner, OQ 13; confirmed by probe, rev. 7.1).
 - Qwen3-235B with patch A3 is **slice 1b** (§10.0).
 - **The M1 budget is deferred** ("decide later"). Slice 1 is built to sensitivity grade, and M1 will be requested again once slice 1 is implemented.
 - The preparation WPs may start now. Everything else starts after the confirm review of rev. 7.
@@ -18,6 +18,10 @@ Status: **rev. 7, for a confirm review.**
 
 **Changelog**
 
+- **rev. 7.1 (2026-12-03).** Owner decision on OQ 13, after an independent probe confirmed C1 (`tools/validation/cp/mix_routing_probe.py`; §4.3, Appendix E).
+  - **Probe.** Pinned AISim, h200_sxm vLLM 0.32.0 TP8/EP8, the `AisimPricer` path, a 2,048-token prefill chunk plus 32 decodes. Kimi-K2.5's and DeepSeek-V3's mixed step is bit-identical at decode context 1k, 16k, 64k and 256k (112.62 ms and 124.62 ms). Their pure-decode step rises 7.6× and 5.5× over the same sweep. The Llama-3.1-70B (GQA) control's mixed step rises 98%. At 256k, Kimi's mixed step is cheaper than decoding the same set alone (112.6 vs 154.5 ms).
+  - **A4 part (a), the routing, applies to every MLA-module spec**, CP or not. Role comes from the op kind, not from a compiled field, so no spec's bytes change. Parts (b) and (c) stay on `cp_tuple` artifacts. The `aisim_mix_routing_pinned` label is removed.
+  - **S1-A4** gains: routing for all MLA specs, an affected-golden re-capture (expected empty: no golden uses an MLA AISim spec), an impact note, and the probe as a regression test. Its size stays L.
 - **rev. 7 (2026-12-03).** Answers the Gemini review of rev. 6 (d50bef1) and folds in `docs/design/cp_mla_audit.md`; see Appendix E.
   - **C1 (critical): pinned AISim drops MLA decode attention and the DCP collectives on mixed passes.** New patch **A4**, part (a): mix-step routing by op role, not by op name. A test counts every op exactly once, and mixed passes must respond to decode KV.
   - **C2 (critical): the fused MLA module is looked up at h·d heads, which charges d× the rank-local projections.** A4 part (c) corrects it by a measured difference, labeled `dcp_module_heads_corrected`.
@@ -415,16 +419,23 @@ Rev. 4's "3 and 4" applied the MLA rule to GQA.
   - runs nothing in Pass 2 or Pass 3, so the `generation_mla_block` and its four `*_dcp_*` collectives are dropped.
 
   Every mixed continuous-batching step is blind to decode KV, at DCP1 as well as DCP-d. (The same routing drops GQA's `*_dcp_*` collectives; §10.0.)
+  - **Confirmed by probe (rev. 7.1;** `tools/validation/cp/mix_routing_probe.py`). The probe uses the `AisimPricer` path, non-CP h200 vLLM 0.32.0 TP8/EP8, a 2,048-token prefill and 32 decodes. The Kimi-K2.5 and DeepSeek-V3 mixed steps are bit-identical for decode context 1k–256k, while their pure-decode steps rise 7.6× and 5.5×. The Llama-3.1-70B GQA control's mixed step tracks its decode attention (+98%). On the pinned op lists, Pass 2 and Pass 3 are empty for both MLA models.
+  - **Affected op graphs.** The bug hits every spec whose attention sits in the `context_mla_block` / `generation_mla_block` fallback: DeepSeek-V3/R1 and Kimi-K2.5/K2.6, plus the MLA layers of Kimi-K3. That fallback is emitted whenever the attention projections share one quant mode (`deepseek.py` ≈:274). DSA (GLM-5.x), DeepSeek-V4 and GLM-5.3-Flash ops carry the routed names or their own rule, so they are unaffected.
 - **Phase partition.** AISim partitions by request phase (decode rows have q = 1), not by vLLM's threshold.
 - **C2, module heads.** Kimi and DeepSeek-V3 on vLLM price attention with the fused `MlaModuleOp` (`mla_generation_module_perf.parquet`, collected as the whole `DeepseekV2MLAAttention` module: `q_a`, `q_b`, `kv_a`, `bmm_pre`, attention, `bmm_post`, `o_proj`). Under DCP, `operators/mla.rs` ≈:267-278 queries it at **h·d** heads. In vLLM the projections and the absorbed BMMs stay rank-local at h heads; only the attention kernel sees h·d. At DCP8 this charged +72% phantom module time at b = 1, k = 1024 (review C2).
 
-**Patch A4** (AIC Rust, plus a spec flag in the Python compiler; `patches/aisim-A4.patch`; vllm backend; MLA classes `deepseek` and KIMIK25). It is an **integration-bug fix**, labeled as such. Nothing is fitted. It is active only when the compiled spec carries `mla_vllm_partition = true`. That flag defaults to false, so every legacy spec compiles and prices byte-identically. Every `cp_tuple` artifact, **the DCP1 baseline included**, is compiled with it, so both sides of a comparison are priced by the same graph (§9.3, §9.4).
+**Patch A4** (AIC Rust, plus a spec flag in the Python compiler; `patches/aisim-A4.patch`; vllm backend; MLA classes `deepseek` and KIMIK25). It is an **integration-bug fix**, labeled as such. Nothing is fitted. Its activation is split (rev. 7.1, OQ 13):
+- **Part (a), the routing, is always on.** It covers every MLA-module spec, CP or not, at any dcp, on both mixed-step paths: the `ForwardPassMetrics` path (`get_mix_step_ops`) and the SDK path (`mixed_step_breakdown_with`, used by `tools/coverage`). Without the part (b) flag it runs on the aggregate metrics, the way GQA's mixed pass already runs.
+- **Parts (b) and (c) are active only when the compiled spec carries `mla_vllm_partition = true`.** That flag defaults to false, so no legacy spec changes bytes. Every `cp_tuple` artifact, **the DCP1 baseline included**, is compiled with it, so both sides of a comparison are priced by the same graph (§9.3, §9.4).
+- **Not widened.** The probe exercised only (a) on non-CP specs. Part (c) is the identity at d = 1, so it cannot matter there. Part (b) re-partitions short extends at DCP1 too, but it needs row transport (S1-RT, `cp_tuple` roles only), and the probe says nothing about it. Both stay scoped as in rev. 7.
 
 - **(a) Mix-step routing by op role.** In a mixed pass:
   - `context_mla_block` leaves Pass 1 and is priced in Pass 2 for the MHA-path rows;
   - `generation_mla_block` and the four `generation_mla_block_dcp_*` ops leave Pass 1 and are priced in Pass 3 for the decode-path rows.
 
-  Role is decided by an explicit op-role field set by the compiler, not by name. Non-attention ops (projections outside the module, MoE, norms, the logits) are unchanged.
+  Role is decided by op kind, not by name: the MLA module or its granular fallback inside `context_mla_block` / `generation_mla_block`, and the `*_dcp_*` collective kinds. It is derived in Rust at engine build and is not a compiled field (rev. 7.1). The reasons: a new field would change every spec's bincode, and an already-compiled MLA spec would otherwise stay unrouted. Non-attention ops (projections outside the module, MoE, norms, the logits) are unchanged. For a spec whose roles equal the name rule, which is every non-MLA-module spec, routing is a no-op.
+  - **Aggregate mode** (no part (b) flag, so non-CP specs). Pass 2 prices the context module at the prefill shape and Pass 3 the generation module at the decode batch and mean KV. These are the same runtime contexts `get_mix_step_ops` already gives `context_attention` / `generation_attention`.
+  - **Labeled residual, `mla_module_split_projection`.** The fused module bundles the projections (`q_a`, `q_b`, `kv_a`, the BMMs, `o_proj`) with attention. Pass 2 therefore charges them for the prefill rows and Pass 3 again for the decode rows, where vLLM reads those weights once per pass. The excess is bounded by the generation module at the smallest KV: ≤ 3.9 ms at B = 32 on Kimi TP8, ≈ 3% of the probe's mixed step. The impact note reports it, and the M1 mixed cells measure it.
 - **(b) vLLM row partition.** A4 reads the pinned schema's optional per-request lists `extend_lengths` and `past_kv_lengths` (`ScheduledRequestMetrics`), supplied by SpotLab's row transport (S1-RT). It refuses an A4 spec without them, and lists that disagree with the aggregates. It applies the rule above with threshold 512 (a compiled constant, checked against S1-T1 and the config dump).
   - **Decode-path group**, N_dp query tokens. Single-token rows are priced by the generation module at the §4.2 encoded stripe. Multi-token rows (short extends, q ≤ 512) are priced by the **context module at (q, prefix = c)**: its BF16 rows at ISL ≤ 512 were collected on FA-MLA's decode-path kernel. Under DCP the prefix is the local stripe ⌈c/d⌉ at h·d heads, with the (c) correction. S1-T1 confirms that those rows carry a prefix axis. If they do not, the short-extend lookup is the generation module at batch = rows and KV = stripe, floored at the speed-of-light compute 4·q·⌈c/d⌉·h·d·576 / peak. The four DCP collectives are priced **once for the group**, over N_dp tokens. vLLM runs one varlen launch where A4 prices two lookups, so the group is labeled `mla_decode_path_split_sum`.
   - **MHA group.** The context module, as AISim prices DCP1 prefill today. At d > 1, rows with past > 0 add AISim's aggregate `dcp_context_gather` (the gather approximation, below).
@@ -439,7 +450,10 @@ Rev. 4's "3 and 4" applied the MLA rule to GQA.
   - **Collectives:** the four `*_dcp_*` ops are non-zero on mixed and decode-only DCP2 passes, and absent at DCP1.
   - **Partition:** a 512-token extend with context is in the decode group; 513 is not; a cold 64-token row is in the decode group alone, and in the MHA group beside a 1,024-token row; a one-token prefill chunk with context is in the decode group.
   - **Head correction:** the identity at d = 1; the floor; recomputation from the recorded lookups.
-  - **Legacy identity:** with the flag off, every legacy spec's step times are bit-identical to unpatched AISim on the S1-T1 metric set.
+  - **Legacy identity:**
+    - Every spec without MLA-module ops (GQA, DSA, DeepSeek-V4, GLM-5.3-Flash) prices bit-identically to unpatched AISim on the S1-T1 metric set.
+    - MLA-module specs without the flag change only on mixed passes; their prefill-only and decode-only steps are bit-identical.
+  - **Regression probe (rev. 7.1):** `mix_routing_probe.py`'s cells, as a test. Kimi-K2.5 and DeepSeek-V3 non-CP: the mixed step strictly increases with decode context over {1k, 16k, 64k, 256k}. At each context it is ≥ the pure-decode step and ≥ the pure-prefill step. Llama-3.1-70B: bit-identical to the pinned values.
 
 **Decode (MQA), as vLLM runs it at DCP-d** (V-OPS checks A4's emission against this):
 1. `query_gather` of the absorbed queries over the DCP group (h·d heads); `VLLM_USE_DIRECT_DCP_Q_GATHER=0` makes it an NCCL all-gather (§6 `launch_env`).
@@ -855,7 +869,11 @@ S1-F3 checks every run-class and launch-class key of both rows against the dump.
 
 - `b_phys` is per support row. Existing models keep `block_size = 16`, so no golden or plan changes.
 - Existing MLA rows keep `block_size = 16`, which is FA-MLA's kernel block, so under vLLM's default backend they are not wrong at DCP1 (§13 OQ 8).
-- Their **mixed passes** are still mispriced by the pinned AISim routing (§4.3, C1): decode KV is ignored on any pass that also has a prefill. Fixing that for non-CP specs (A4 on every MLA spec) changes existing outputs, so it is the owner's decision, OQ 13. Until then legacy MLA results carry the label `aisim_mix_routing_pinned`.
+- Their **mixed passes** were mispriced by the pinned AISim routing (§4.3, C1): decode KV was ignored on any pass that also had a prefill. **A4 part (a) fixes this for every MLA spec** (owner, OQ 13), so there is no legacy-routing label. Compiled spec bytes, `spec_hash` and run ids do not change (role comes from op kind). The AISim patch list in run provenance carries A4, and that is what separates pre- and post-fix MLA outputs.
+- **Existing outputs affected (rev. 7.1 inventory): none reported.**
+  - No golden uses an AISim spec with MLA ops: the 13 fixtures run the roofline pricer on Llama-3.1-8B and Qwen3-30B-A3B.
+  - No `experiments/*.toml` or `data/runs` result uses Kimi or DeepSeek-V3. The experiments cover Llama-3.1-70B and DeepSeek-V4, and DeepSeek-V4 is unaffected.
+  - The one consumer of these specs is `data/coverage`'s mixed-step probe point (Kimi-K2.5, DeepSeek-V3). It reports data coverage, not latency, and is not a result.
 
 ---
 
@@ -897,7 +915,7 @@ S1-F3 checks every run-class and launch-class key of both rows against the dump.
 - GQA decode uses AIC's DCP decode ops: stripe ⌈k/d⌉, no new-token attention, no merge.
 - Warm GQA prefill is full-prefix attention plus `dcp_context_gather`.
 
-**Patch A3** (AIC Python + Rust; `patches/aisim-A3.patch`; vllm backend; GQA classes `llama` and `moe`; dcp > 1 only) replaces both, per pass. It builds on A4's routing (§4.3): at the pin, Pass 3 also drops GQA's four `*_dcp_*` collectives because only the name `generation_attention` is routed, so A3's ops are assigned to passes by A4's op-role field, not by name.
+**Patch A3** (AIC Python + Rust; `patches/aisim-A3.patch`; vllm backend; GQA classes `llama` and `moe`; dcp > 1 only) replaces both, per pass. It builds on A4's routing (§4.3): at the pin, Pass 3 also drops GQA's four `*_dcp_*` collectives because only the name `generation_attention` is routed, so A3's ops are assigned to passes by A4's op role, not by name.
 
 *Inputs.* The pinned `ScheduledRequestMetrics` already has optional, aligned per-request lists: `extend_lengths` (new tokens) and `past_kv_lengths` (cached context, excluding the current token). Today the fitted and speculative paths use them. No schema change is needed:
 - SpotLab attaches the lists **only** for active-DCP GQA roles, so DCP1 bytes are unchanged.
@@ -1086,7 +1104,7 @@ Sizes: S ≤ 0.5 agent-day, M 0.5–1.5, L > 1.5. Each WP gets an adversarial re
 | **S1-C1** | data | Rewrite `cp_support.toml` to the §6 schema: Kimi DCP{1,2,4,8} FA-MLA rows, `launch_env`, DeepSeek-V3 rows `excluded`; evidence; key classes; `row_digest` (excluding `evidence`) | schema lint | S | — (prep) |
 | **S1-C2** | Py + Rust | Loaders; fail-closed matching; key classes; `row_digest`; trusted `artifact.*`; slice-1 hard requirements | CLI parity and key-mutation sweep | M | Rv0, S1-C1 |
 | **S1-T1** | Py | Source-derived MLA expectations for FA-MLA: decode ops; prefill backend; the row partition (threshold 512 at both widths, reorder/split rule, row fixtures); the context module's prefix axis at ISL ≤ 512; context-module head count; chunk count per width; the deviation list | fixtures reviewed against vLLM and AISim source | S–M | — (prep) |
-| **S1-A4** | Rust (+ Py flag) | **AISim patch A4** (§4.3): (a) routing by op role; (b) per-row partition from the lists, the short-extend rule, collectives once over N_dp; (c) the module-head correction; compiler flag `mla_vllm_partition` and op-role field | §4.3 (d) standalone fixtures; legacy bit-identity with the flag off | **L** | Rv0, S1-T1 |
+| **S1-A4** | Rust (+ Py flag) | **AISim patch A4** (§4.3): (a) routing by op role (from op kind), **enabled for every MLA spec, CP or not** (OQ 13), on both mixed-step paths, in aggregate mode when the flag is off; (b) per-row partition from the lists, the short-extend rule, collectives once over N_dp; (c) the module-head correction; compiler flag `mla_vllm_partition` for (b) and (c) only. **Also (rev. 7.1):** (i) re-capture any golden whose fixture uses an MLA-module spec; only those fixtures may change, and every other fixture stays byte-identical (`tools/goldens/capture.sh --verify`). The expected set is empty today (§9.5). (ii) An **impact note**: old vs new step times on the probe cells for Kimi-K2.5 and DeepSeek-V3, with the `mla_module_split_projection` residual. (iii) `mix_routing_probe.py` as a **regression test** (§4.3 (d)) | §4.3 (d) standalone fixtures, including the regression probe; non-MLA bit-identity; MLA pure-phase bit-identity | **L** | Rv0, S1-T1 |
 | **S1-RT** | Rust (IL + pricer) | Row transport: per-row `(new, past)` in `RankBatch` → `AisimPricer` → `extend_lengths` / `past_kv_lengths`, for `cp_tuple` roles only | list/aggregate consistency; one-token chunks; **13 goldens `--verify`** | M | Rv0 |
 | **S1-K1** | Py | Compiler entry for MLA dcp specs (A1 + A4 flag); integer-block capacity from itemized weights (§5), with `B_phys` in the helper; the negative test against AISim's `num_gpu_blocks`; legacy byte identity; the keys the decoded spec exposes; the closure layout (§9.3) | legacy byte identity; capacity golden per tuple | M | S1-M (capacity, legacy and closure work is prep) |
 | **S1-F1** | Py + ops | Predicate (rev. 6 clauses, lcm 32, fresh prefill requests per mixed step); grid (b_max; equal-S pairs with per-step recheck; b = 1 decode; one- and two-chunk warm cells; short extends 64–1,024 on 131,072; decode-path mixed cells); benchmark script with `launch_env` and the effective-config dump; `m1_record` schema with per-pair records | predicate unit tests; non-empty-class check | M | — (prep) |
@@ -1175,7 +1193,7 @@ S1-G (the MLA audit) is done: `docs/design/cp_mla_audit.md`, folded in by rev. 7
 10. **FA plain-branch rule** (slice 1b). Round 4 found that the pinned v1 runner supplies `seq_lens_cpu_upper_bound`, so `max_context_zero` applies. S1b-T1 records it.
 11. **First active width.** *Default (rev. 7):* **DCP2**, per the audit (§2.1). DCP4 and DCP8 are sensitivity rows; slice 2 uses DCP8.
 12. **Kimi-K2.5 vs DeepSeek-V3.** *Resolved:* Kimi (G-KIMI (i)–(ii) pass, `cp_mla_audit.md`).
-13. **A4 for every MLA spec?** The pinned AISim ignores decode KV on every mixed MLA pass, CP or not (§4.3 C1). *Default:* A4 is on only for `cp_tuple` artifacts, so goldens and existing results are unchanged, and legacy MLA results are labeled `aisim_mix_routing_pinned`. *Alternative:* enable A4 for all MLA specs. That is more correct, but it changes existing MLA outputs and needs a golden re-baseline. **Owner decision.**
+13. **A4 for every MLA spec?** *Resolved (owner, rev. 7.1):* **A4's routing fix, part (a), applies to every MLA spec, not only `cp_tuple` artifacts.** The probe confirmed C1 on non-CP Kimi-K2.5 and DeepSeek-V3 (§4.3). Parts (b) and (c) stay on `cp_tuple` artifacts. The `aisim_mix_routing_pinned` label is removed. S1-A4 re-captures any affected golden (none today), writes the impact note and keeps the probe as a regression test (§11.1).
 14. **Decode backend: FLASH_ATTN_MLA vs FlashMLA** (audit D1). *Default (rev. 7):* FLASH_ATTN_MLA. It is vLLM's default, matches AISim's BF16 data, and has the same partition at both widths; its short-extend risk is modeled by A4 and measured in M1. *Alternative:* the audit's FlashMLA pin (block 64, threshold 128 → 1 under DCP), labeled `mla_kernel=flash_attn_mla_data`. **Owner may override.**
 15. **One-call decode encoding** (§4.2, `dcp_stripe_ceil_mean`), replacing the two-endpoint interpolation. *Default:* adopted, on the C4 bound (< 1 token per row). *Alternative:* keep the interpolation (two calls per DCP pass).
 16. **Direct NVLS DCP gathers off for M1** (audit D2). *Default:* off, to match AISim's NCCL pricing; vLLM's default (on) is sensitivity S-3, unmeasured.
@@ -1269,7 +1287,7 @@ S1-G (the MLA audit) is done: `docs/design/cp_mla_audit.md`, folded in by rev. 7
 
 | Finding | Accepted? | Resolution |
 |---|---|---|
-| **C1** Pinned AISim drops MLA decode attention and the four `*_dcp_*` collectives on mixed passes (name-only routing in `op.rs`; `get_mix_step_ops`) | **Yes** | New AISim patch **A4** part (a): routing by a compiled op-role field, with an op-count ledger test and decode-KV sensitivity and non-zero-collective tests on mixed passes at DCP1 and DCP2 (§4.3). It is labeled an integration-bug fix and is flag-gated, so legacy bytes are unchanged. Non-CP MLA specs share the bug: labeled `aisim_mix_routing_pinned`, with the owner deciding whether A4 should apply everywhere (OQ 13). GQA: A3 builds on A4's routing (§10.0) |
+| **C1** Pinned AISim drops MLA decode attention and the four `*_dcp_*` collectives on mixed passes (name-only routing in `op.rs`; `get_mix_step_ops`) | **Yes** | New AISim patch **A4** part (a): routing by a compiled op-role field, with an op-count ledger test and decode-KV sensitivity and non-zero-collective tests on mixed passes at DCP1 and DCP2 (§4.3). It is labeled an integration-bug fix and is flag-gated, so legacy bytes are unchanged. Non-CP MLA specs share the bug. **Rev. 7.1:** a probe confirmed this, and the owner extended part (a) to every MLA spec (OQ 13 resolved; see the note below). Part (a) is therefore no longer flag-gated, and its role comes from op kind rather than a compiled field, so spec bytes are still unchanged. GQA: A3 builds on A4's routing (§10.0) |
 | **C2** The fused `MlaModuleOp` is looked up at h·d heads, charging d× the rank-local projections and BMMs | **Yes** | A4 part (c): T = M(h·d, s′) − [M(h·d, s_min) − M(h, s_min)], floored at M(h, s′), labeled `dcp_module_heads_corrected`, with tests (§4.3). DCP2 as the first width keeps the residual smallest (§2.1) |
 | **C3** vLLM 0.32 on H200 with BF16 KV selects FLASH_ATTN_MLA (block 16, threshold 512, kept under DCP), and AISim's BF16 rows are FA-MLA | **Yes**: FA-MLA adopted, overriding the audit's FlashMLA default (D1) | §2.1 reasoning; §3 `B_phys` 16, `B_sched` 16/32; §6 row `backend = "FLASH_ATTN_MLA"`, pinned explicitly and verified in the config dump. The short-extend risk the audit raised is modeled by A4 part (b) and measured by the new short-extend cells. FlashMLA stays an owner alternative (OQ 14) |
 | **C4** Different-S ragged pairs are impossible at interleave 1 | **Yes** | §8: dropped; only equal-S pairs (k_i ≡ k mod d), recomputed each step. Stripe skew is deferred to slice 2's block interleave. The same bound justifies S1-DP's one-call `dcp_stripe_ceil_mean` (§4.2; OQ 15), which replaces the two-endpoint interpolation and also removes A3's zero endpoint |
@@ -1287,3 +1305,17 @@ S1-G (the MLA audit) is done: `docs/design/cp_mla_audit.md`, folded in by rev. 7
 | Audit D2: direct DCP gathers off for M1 | **Adopted** | §6 `launch_env` (launch class), checked in the config dump and logs; sensitivity S-3 (§12); OQ 16 |
 | Audit: label `mla_kernel=flash_attn_mla_data` | **Not needed** under FA-MLA | It would apply only if OQ 14 switches to FlashMLA. The 61-layer MoE caveat is labeled `moe_layer_count_61` (§4.4) |
 | Effort | Re-estimated | ≈ 14–17 agent-days, critical path ≈ 8 (Rv0 → S1-A4 → S1-K2 → S1-R → S1-E → Rv1), excluding M1 compute and S1-MC. Slice 1b ≈ 3.5–4.5 (§11.1) |
+
+**Rev. 7.1 note: C1 independently confirmed; OQ 13 resolved.**
+- **Probe.** `tools/validation/cp/mix_routing_probe.py` runs the pinned AISim on the `AisimPricer` path, h200_sxm vLLM 0.32.0 TP8/EP8, with a 2,048-token prefill and 32 decodes:
+
+  | Model | Mixed step (ms) at 1k → 256k decode context | Pure decode (ms) at 1k → 256k |
+  |---|---|---|
+  | Kimi-K2.5 | 112.62 → 112.62 (identical at 1k, 16k, 64k, 256k) | 20.33 → 154.49 |
+  | DeepSeek-V3 | 124.62 → 124.62 (identical) | 21.58 → 118.04 |
+  | Llama-3.1-70B (GQA control) | 83.24 → 165.20 | 8.46 → 90.42 |
+
+- **Op lists.** For both MLA models, Pass 2 and Pass 3 select nothing; `context_mla_block` rides Pass 1 and `generation_mla_block` is never priced.
+- **Role-routed estimate.** Moving the modules to their passes prices Kimi's mixed step at 1.03×, 1.10×, 1.35× and 2.22× the pinned value at 1k, 16k, 64k and 256k (DeepSeek-V3: 1.03×–1.81×).
+- **Decision.** The owner extended A4 part (a) to every MLA spec, and the `aisim_mix_routing_pinned` label is removed. Parts (b) and (c) keep their rev. 7 scope: (c) is the identity at d = 1, and (b) was not probed.
+- **Inventory.** No golden, experiment or reported result uses an affected spec (§9.5).
