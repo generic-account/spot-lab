@@ -3,4 +3,4 @@
 {"details":{"workers":2},"event_id":5,"instance":0,"kind":"kill_workers","t_s":20.0}
 {"details":{"age_s":3651.0},"event_id":5,"instance":0,"kind":"kill","t_s":50.0}
 {"details":{"cause_instance":0,"pool":"p5.48xlarge|us-east-1a|spot","slot":0,"standby":false},"event_id":5,"instance":2,"kind":"launch","t_s":50.0}
-{"details":{"standby":false},"event_id":null,"instance":2,"kind":"ready_join","t_s":70.1392}
+{"details":{"standby":false},"event_id":null,"instance":2,"kind":"ready_join","t_s":72.46976744186047}

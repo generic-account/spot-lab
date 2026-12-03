@@ -2,56 +2,56 @@
   "design": "docs/design/outputs.md §8 (WP G)",
   "fixtures": {
     "dp_attention": {
-      "bytes": 39681,
-      "wall_s": 0.17
+      "bytes": 39870,
+      "wall_s": 0.22
     },
     "drain": {
-      "bytes": 39824,
-      "wall_s": 0.16
+      "bytes": 40202,
+      "wall_s": 0.48
     },
     "drain_notice": {
-      "bytes": 39650,
-      "wall_s": 0.18
+      "bytes": 40038,
+      "wall_s": 0.22
     },
     "event_conditioned": {
-      "bytes": 40373,
-      "wall_s": 0.17
-    },
-    "jit_hybrid": {
-      "bytes": 41699,
-      "wall_s": 0.15
-    },
-    "kv_preemption": {
-      "bytes": 41015,
-      "wall_s": 0.27
-    },
-    "migrate_all_stop_and_copy": {
-      "bytes": 42048,
+      "bytes": 40769,
       "wall_s": 0.19
     },
-    "migrate_all_two_phase": {
-      "bytes": 42407,
-      "wall_s": 0.14
+    "jit_hybrid": {
+      "bytes": 42077,
+      "wall_s": 0.19
     },
-    "overprovision_fallback": {
-      "bytes": 40570,
-      "wall_s": 0.16
+    "kv_preemption": {
+      "bytes": 41427,
+      "wall_s": 0.35
     },
-    "pd": {
-      "bytes": 55484,
+    "migrate_all_stop_and_copy": {
+      "bytes": 42442,
       "wall_s": 0.15
     },
+    "migrate_all_two_phase": {
+      "bytes": 42806,
+      "wall_s": 0.15
+    },
+    "overprovision_fallback": {
+      "bytes": 40967,
+      "wall_s": 0.15
+    },
+    "pd": {
+      "bytes": 56148,
+      "wall_s": 0.19
+    },
     "replay": {
-      "bytes": 39918,
-      "wall_s": 0.16
+      "bytes": 40311,
+      "wall_s": 0.18
     },
     "sessions": {
-      "bytes": 23090,
+      "bytes": 23500,
       "wall_s": 0.03
     },
     "spec_decode": {
-      "bytes": 39750,
-      "wall_s": 0.22
+      "bytes": 40148,
+      "wall_s": 0.19
     }
   },
   "il_patches": [
@@ -70,9 +70,32 @@
     "13",
     "14",
     "15",
-    "16"
+    "16",
+    "17"
+  ],
+  "recaptures": [
+    {
+      "moved": [
+        "dp_attention",
+        "drain",
+        "drain_notice",
+        "event_conditioned",
+        "jit_hybrid",
+        "kv_preemption",
+        "migrate_all_stop_and_copy",
+        "migrate_all_two_phase",
+        "overprovision_fallback",
+        "pd",
+        "replay",
+        "sessions",
+        "spec_decode"
+      ],
+      "previous_source_commit": "bccf2652983b85bd5d63c4c02401afd1e360b4d5",
+      "reason": "Weight-load model (3727efb + 20d4768): deserialization per GPU worker up to a host cap (1.1 GB/s/GPU, 4.3 GB/s cap; was a flat 5 GB/s per instance), k copies per instance, streaming = one wl fetch per replica. Moves only load-timing-dependent quantities: replacement ready_s / instance_events t_s, startup vs serving bill split (totals equal up to float rounding), wl flow count and nic_seconds, latencies of requests waiting on the replacement, trace flow lines; manifest weight_load gains fields.",
+      "source_commit": "20d4768ed7621793a723acc93853ab0e6755f3aa"
+    }
   ],
   "schema": "golden.v1",
-  "source_commit": "bccf2652983b85bd5d63c4c02401afd1e360b4d5",
+  "source_commit": "20d4768ed7621793a723acc93853ab0e6755f3aa",
   "timing_model": "roofline"
 }

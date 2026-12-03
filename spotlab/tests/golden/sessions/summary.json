@@ -9,17 +9,17 @@
     "idle": 0.0,
     "noticed": 0.012231111111111113,
     "refunded": 0.0,
-    "serving": 1.7910064924444442,
+    "serving": 1.7767537777777775,
     "standby": 0.0,
-    "startup": 0.12316239644444446,
-    "total": 1.9263999999999997,
+    "startup": 0.1374151111111111,
+    "total": 1.9264,
     "transfer": 0.0
   },
   "completed_tokens": 81120,
   "completed_units": 12,
   "daily": [
     {
-      "cost": 1.9263999999999997,
+      "cost": 1.9264,
       "day": 0,
       "n_counted": 12,
       "n_slo": {
@@ -56,10 +56,10 @@
       "with_deadline": 0
     },
     "wl": {
-      "completed": 1,
+      "completed": 2,
       "deadline_met": 0,
-      "mean_slowdown": 1.0000000000000004,
-      "nic_seconds": 0.20074999999999998,
+      "mean_slowdown": 0.9999999999999997,
+      "nic_seconds": 0.4014999999999998,
       "starved_s": 0.0,
       "with_deadline": 0
     }
@@ -970,8 +970,8 @@
   },
   "schema": "summary.v1",
   "secondary": {
-    "usd_per_completed_unit": 0.1605333333333333,
-    "usd_per_delivered_token": 0.0000978861788617886
+    "usd_per_completed_unit": 0.16053333333333333,
+    "usd_per_delivered_token": 0.00009788617886178861
   },
   "slo": {
     "interactive": {
