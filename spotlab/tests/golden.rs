@@ -219,6 +219,29 @@ fn golden_capture() {
         clean || std::env::var_os("GOLDEN_ALLOW_DIRTY").is_some(),
         "capture from a clean commit (binary reports {source:?}); GOLDEN_ALLOW_DIRTY=1 overrides"
     );
+    // Recapture history: kept across captures; `GOLDEN_RECAPTURE_REASON` (why the simulation's
+    // results changed) and `GOLDEN_RECAPTURE_MOVED` (comma-separated fixtures) append an entry.
+    let prev = std::fs::read(root.join("GOLDEN.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let mut history = prev
+        .as_ref()
+        .and_then(|p| p["recaptures"].as_array().cloned())
+        .unwrap_or_default();
+    if let Ok(reason) = std::env::var("GOLDEN_RECAPTURE_REASON") {
+        let moved: Vec<String> = std::env::var("GOLDEN_RECAPTURE_MOVED")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        history.push(json!({
+            "source_commit": source,
+            "previous_source_commit": prev.as_ref().map(|p| p["source_commit"].clone()),
+            "reason": reason,
+            "moved": moved,
+        }));
+    }
     let g = json!({
         "schema": "golden.v1",
         "design": "docs/design/outputs.md §8 (WP G)",
@@ -226,6 +249,7 @@ fn golden_capture() {
         "il_patches": il_patches,
         "timing_model": "roofline",
         "fixtures": fixtures,
+        "recaptures": history,
     });
     std::fs::write(root.join("GOLDEN.json"), serde_json::to_string_pretty(&g).unwrap() + "\n")
         .unwrap();

@@ -293,6 +293,42 @@ def test_robustness_without_alternatives_is_insufficient():
     assert "no robustness alternatives" in t.note.iloc[0]
 
 
+def _robust_df(alt_attains=True, base_attains=True):
+    base = _ledger({"a": 100.0, "b": 110.0}, {"a": 150.0, "b": 120.0}, noise=0.0)
+    alt = _ledger({}, {"a": 160.0, "b": 125.0})
+    alt["meta_cell"] = "E_alt"
+    df = pd.concat([base, alt], ignore_index=True)
+    fail = df["mode"] == "long_horizon"
+    # No candidate meets q_min there: c_F (and the regret) are not estimable.
+    if not alt_attains:
+        df.loc[df["meta_cell"] == "E_alt", f"n_slo__{SLO}"] = 0
+    if not base_attains:
+        df.loc[fail, f"n_slo__{SLO}"] = 0
+    df.loc[fail, "meta_headline_cell"] = "E"
+    df.loc[fail, "meta_robustness_alt"] = df.loc[fail, "meta_cell"].map({"E": "", "E_alt": "victim=count"})
+    return df
+
+
+def test_robustness_alternative_not_estimable_is_insufficient():
+    t = E.robustness_table(_robust_df(alt_attains=False), SLO, 0.9, resamples=100).set_index("alternative")
+    alt = t.loc["victim=count"]
+    assert pd.isna(alt["c_F"])
+    # None == None must not count as agreement.
+    assert pd.isna(alt["decision_agrees"]) and pd.isna(alt["sign_agrees"])
+    assert t.loc["(baseline)", "decision_agrees"] == True  # noqa: E712
+    assert (t.status == "insufficient").all() and t.robust.isna().all()
+    assert "regret not estimable for: victim=count" in alt["note"]
+
+
+def test_robustness_baseline_not_estimable_is_insufficient():
+    t = E.robustness_table(_robust_df(alt_attains=False, base_attains=False), SLO, 0.9,
+                           resamples=100).set_index("alternative")
+    for a in ("(baseline)", "victim=count"):
+        assert pd.isna(t.loc[a, "c_F"])
+        assert pd.isna(t.loc[a, "decision_agrees"]) and pd.isna(t.loc[a, "sign_agrees"])
+    assert (t.status == "insufficient").all() and "baseline regret not estimable" in t.loc["(baseline)", "note"]
+
+
 def test_robustness_alternative_reuses_baseline_failure_free():
     """Finding 4: alternative cells have no failure-free runs of their own (their meta_ff_cell
     has none); c_A must come from the baseline's failure-free cell."""

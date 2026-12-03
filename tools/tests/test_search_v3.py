@@ -705,6 +705,31 @@ def test_rebill_row_rescales_daily_blocks():
     assert days[0]["n_slo"] == {"interactive": 9}  # serving columns unchanged
 
 
+def test_rebill_row_daily_keeps_transfer_and_writes_no_nan():
+    """Non-itemized transfer (cost = bill_total + transfer_cost) is not rescaled per day; an
+    undefined billed-cost ratio writes null day costs, never JSON NaN."""
+    table = {"policy": "drain", "aggregated": {"instance_type": "p5.48xlarge", "tp": 4, "ep": 1, "replicas": 6,
+                                                "spot_fraction": 1.0, "standby": 0}}
+    cfg = {"provider": str(ROOT / "providers/aws.toml"), "environment": {"discount": 0.6}, "candidate": table}
+    c = 12.0 * 3 * 55.04 * 0.4
+    rep = _ff_row(table, c, 3, 3)
+    rep["transfer_cost"] = 8.0
+    rep["cost"] = c + 8.0
+    rep["daily"] = json.dumps([{"day": 0, "cost": 0.5 * (c + 8.0)}, {"day": 1, "cost": 0.5 * (c + 8.0)}])
+    sib = dict(table, policy="replay", aggregated=dict(table["aggregated"], spot_fraction=1 / 3))
+    out = FR.rebill_row(rep, cfg, "sib", sib)
+    days = json.loads(out["daily"])
+    assert math.isclose(out["cost"], out["bill_total"] + 8.0, rel_tol=1e-12)
+    assert math.isclose(sum(b["cost"] for b in days), out["cost"], rel_tol=1e-12)
+    assert math.isclose(days[0]["cost"], 0.5 * out["bill_total"] + 4.0, rel_tol=1e-12)
+    # Zero billed cost turning non-zero: undefined ratio -> null, and the JSON stays standard.
+    rep0 = _ff_row(table, 0.0, 3, 3)
+    rep0["daily"] = json.dumps([{"day": 0, "cost": 0.0}])
+    rep0["bill_serving"] = 0.0
+    out0 = FR.rebill_row(rep0, cfg, "sib", sib)
+    assert "NaN" not in out0["daily"]
+
+
 def test_rebill_row_total_treats_refunded_as_a_credit():
     table = {"policy": "drain", "aggregated": {"instance_type": "p5.48xlarge", "tp": 4, "ep": 1, "replicas": 6,
                                                 "spot_fraction": 1.0, "standby": 0}}
@@ -759,6 +784,11 @@ def test_ff_rebill_acceptance_real_run_equals_rebilled_row(tmp_path):
     for k in ("cost", "bill_total", "bill_serving", "bill_standby"):
         assert math.isclose(real[k], re[k], rel_tol=1e-12, abs_tol=1e-9), (k, real[k], re[k])
     assert real["bill_serving"] != rep_row["bill_serving"], "the sibling's bill really differs"
+    # Daily blocks too (the daily-sum invariant and per-day costs).
+    rd, ed = json.loads(real["daily"]), json.loads(re["daily"])
+    assert [b["day"] for b in rd] == [b["day"] for b in ed]
+    for a, b in zip(rd, ed):
+        assert math.isclose(a["cost"], b["cost"], rel_tol=1e-12, abs_tol=1e-9), (a, b)
 
 
 # ----------------------------------------------------------------- §3.11 ledger meta re-join

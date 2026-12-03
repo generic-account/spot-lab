@@ -123,6 +123,21 @@ pub fn build_driver(
     if !(cfg.network.deser_gbps > 0.0) {
         return Err("network.deser_gbps must be > 0".into());
     }
+    let per_instance_deser = match cfg.network.deser_scope.as_str() {
+        "per_gpu" => false,
+        "per_instance" => true,
+        s => {
+            return Err(format!(
+                "network.deser_scope {s:?}: \"per_gpu\" or \"per_instance\""
+            ))
+        }
+    };
+    let deser_host_cap = gbps_to_bytes(cfg.network.deser_gbps);
+    let deser_per_gpu = gbps_to_bytes(
+        cfg.network
+            .deser_gbps_per_gpu
+            .resolve(cfg.network.deser_gbps),
+    );
     let wsrc = cfg.network.weight_source();
     let aggregate = gbps_to_bytes(wsrc.aggregate_gbps.gbps()) * eff;
     let migrates = crate::policy::migrates(cfg.policy_name()?);
@@ -182,44 +197,57 @@ pub fn build_driver(
             .get_or_insert_with(Default::default)
             .nic = Some(nic.clone());
         cluster.validate()?;
-        // Weight load: ONE fetch per instance (one replica's resident weights, shared by every
-        // replica on it), capped per flow by the per-client source rate and the single-flow
-        // limit × parallel streams, then deserialization. Deserialization (host → GPU, the
-        // instance-aggregate `deser_gbps`) moves one full copy per replica: an instance hosting
-        // k = replicas_per_instance replicas puts k copies into GPU memory, so the streaming
-        // flow is capped at deser / k and download-then-deser takes k · bytes / deser.
+        // Weight load (arch §8.4). An instance hosts k = replicas_per_instance replicas of TP
+        // GPUs each; vLLM deserializes each GPU's shard in its own worker process, so the
+        // instance's deser rate is D = min(host cap, k · tp · per-GPU rate) ("per_instance"
+        // sensitivity: the host cap) and it moves k full copies (one per replica).
+        // - "streaming" (Run:ai: S3 → host buffer → GPU, no local disk or page cache): each of
+        //   the k vLLM processes fetches its own copy, k flows of `bytes`, each capped at
+        //   min(per-client ÷ k, single-flow × streams, D ÷ k); nothing follows.
+        // - "download_then_deser": one fetch per instance into a shared local NVMe cache, capped
+        //   at min(per-client, single-flow × streams), then k · bytes / D.
         let bytes = cluster.resident_weight_bytes(&model);
         let k_copies = f64::from(p.rpi.max(1));
+        let gpus_loading = (p.rpi.max(1) * rc.tp).min(ty.gpus.max(1));
+        let deser_rate = if per_instance_deser {
+            deser_host_cap
+        } else {
+            deser_host_cap.min(f64::from(gpus_loading) * deser_per_gpu)
+        };
         let streams = cfg.network.parallel_streams.resolve(bytes);
         let (per_client_gbps, per_client_from) =
             wsrc.per_client_gbps.resolve(ty.weight_source_gbps);
         let per_client = gbps_to_bytes(per_client_gbps) * eff;
-        let mut cap = per_client;
-        if let Some(sf) = ty.single_flow_gbps.ip {
-            cap = cap.min(gbps_to_bytes(sf * f64::from(streams)) * eff);
-        }
-        let deser_rate = gbps_to_bytes(cfg.network.deser_gbps);
-        let deser_s = match cfg.network.loader.as_str() {
-            // Download and host→GPU copy overlap: the load runs at min(network, deser).
-            "streaming" => {
-                cap = cap.min(deser_rate / k_copies);
-                0.0
-            }
-            "download_then_deser" => k_copies * bytes as f64 / deser_rate,
+        let single_flow = ty
+            .single_flow_gbps
+            .ip
+            .map(|sf| gbps_to_bytes(sf * f64::from(streams)) * eff);
+        let (fetches, mut cap, deser_s) = match cfg.network.loader.as_str() {
+            // Download and host→GPU copy overlap: each flow runs at min(network, deser) shares.
+            "streaming" => (p.rpi.max(1), (per_client / k_copies).min(deser_rate / k_copies), 0.0),
+            "download_then_deser" => (1, per_client, k_copies * bytes as f64 / deser_rate),
             l => {
                 return Err(format!(
                     "network.loader {l:?}: \"streaming\" or \"download_then_deser\""
                 ))
             }
         };
-        // An idle network at launch: the per-flow cap, the shared store, the NIC total (burst
-        // rate if burstable) and its IP sub-cap.
+        if let Some(sf) = single_flow {
+            cap = cap.min(sf);
+        }
+        // An idle network at launch: the per-flow cap, and the fetches' equal shares of the
+        // shared store, the NIC total (burst rate if burstable) and its IP sub-cap.
         let nic_at_launch = nic_burst.as_ref().map_or(nic.bandwidth, |b| b.burst_bytes_per_s);
         let ip_cap = nic.protocols.get("ip").copied().unwrap_or(f64::INFINITY);
-        let idle_rate = cap.min(aggregate).min(nic_at_launch).min(ip_cap);
+        let idle_rate = cap.min(aggregate.min(nic_at_launch).min(ip_cap) / f64::from(fetches));
         weight_load.push(json!({
             "role": role.to_string(), "bytes": bytes, "loader": cfg.network.loader,
             "replicas_per_instance": p.rpi, "deser_bytes": k_copies * bytes as f64,
+            // Flows per launch (streaming: one per replica) and the network bytes they move.
+            "fetches": fetches, "fetch_bytes": f64::from(fetches) * bytes as f64,
+            "deser_scope": cfg.network.deser_scope, "deser_gpus": gpus_loading,
+            "deser_per_gpu_bytes_per_s": deser_per_gpu, "deser_host_cap_bytes_per_s": deser_host_cap,
+            "deser_bytes_per_s": deser_rate,
             "parallel_streams": streams, "flow_cap_bytes_per_s": cap,
             "per_client_bytes_per_s": per_client, "per_client_from": per_client_from,
             // null = no shared store edge ("inf").
@@ -239,6 +267,7 @@ pub fn build_driver(
             replicas_per_instance: p.rpi,
             load: WeightLoad::Flow {
                 bytes,
+                fetches,
                 cap_bytes_per_s: Some(cap),
                 deser_s,
             },

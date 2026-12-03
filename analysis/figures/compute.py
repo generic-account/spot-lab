@@ -659,7 +659,9 @@ def invariants(ctx: Context) -> pd.DataFrame:
         mask = pd.Series(mask, index=r.index).fillna(False).astype(bool)
         rows.append({"invariant": name, "runs": len(r), "pass": int(mask.sum()), "fail": int((~mask).sum())})
 
-    items = sum(r.get(f"bill_{k}", 0.0) for k in ("serving", "idle", "standby", "startup", "noticed")) - r.get("bill_refunded", 0.0)
+    # bill.total includes itemized transfer (ledger BILL_KEYS; absent / 0 in older summaries).
+    items = (sum(r.get(f"bill_{k}", 0.0) for k in ("serving", "idle", "standby", "startup", "noticed", "transfer"))
+             - r.get("bill_refunded", 0.0))
     add("bill items − refunds = total (|Δ| ≤ 1e-6·total + 1e-9)", (items - r["bill_total"]).abs() <= 1e-6 * r["bill_total"].abs() + 1e-9)
     if ctx.slo:
         add(f"0 ≤ n_slo({ctx.slo}) ≤ n_counted", (r[f"n_slo__{ctx.slo}"] >= 0) & (r[f"n_slo__{ctx.slo}"] <= r["n_counted"]))

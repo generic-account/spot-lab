@@ -112,14 +112,21 @@ def rebill_row(row: pd.Series, cfg: dict, sib_key: str, sib_table: dict) -> dict
     itemized = bool(row.get("bill_transfer", 0.0)) or float(row.get("cost", 0.0)) == float(row.get("bill_total", 0.0))
     out["cost"] = out["bill_total"] if itemized else out["bill_total"] + float(row.get("transfer_cost", 0.0) or 0.0)
     # Daily blocks: every billed instance of a failure-free run is billed over the same window,
-    # so each day's cost scales by the run's cost ratio (keeps Σ daily cost = cost).
+    # so each day's billed part scales by the run's billed-cost ratio; transfer (unchanged by the
+    # rebill; its per-day split is unknown, taken proportional to the day's cost) is kept as is.
+    # Σ daily cost = cost is preserved. An undefined ratio (zero billed cost turning non-zero)
+    # writes null day costs rather than non-standard JSON NaN.
     if isinstance(row.get("daily"), str):
         c0 = float(row.get("cost", 0.0) or 0.0)
-        f = out["cost"] / c0 if c0 > 0 else (1.0 if out["cost"] == 0 else math.nan)
+        t0 = float((row.get("bill_transfer", 0.0) if itemized else row.get("transfer_cost", 0.0)) or 0.0)
+        b0, b1 = c0 - t0, out["cost"] - t0
+        f = b1 / b0 if b0 > 0 else (1.0 if b1 == 0 else None)
         days = json.loads(row["daily"])
         for b in days:
             if "cost" in b:
-                b["cost"] = float(b["cost"] or 0.0) * f
+                d = float(b["cost"] or 0.0)
+                dt = d * t0 / c0 if c0 > 0 else 0.0
+                b["cost"] = None if f is None else (d - dt) * f + dt
         out["daily"] = json.dumps(days, separators=(",", ":"))
     for key, col in (("usd_per_completed_unit", "completed_units"), ("usd_per_delivered_token", "delivered_tokens")):
         if col in out and out[col]:
