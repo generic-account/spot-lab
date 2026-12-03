@@ -182,6 +182,10 @@ def main(argv=None) -> int:
     bad = [lv for lv in args.levels if lv not in LEVELS]
     if bad:
         ap.error(f"unknown levels {bad}")
+    for b in (args.bin_legacy, args.bin_new):
+        # Shipped untracked to burst workers, which do not keep the exec bit.
+        if not os.access(b, os.X_OK):
+            os.chmod(b, os.stat(b).st_mode | 0o755)
     pairs = default_relocations() + [tuple(x.split("=", 1)) for x in args.relocate]
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
