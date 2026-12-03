@@ -209,6 +209,12 @@ pub trait Ctx {
     fn migration_after_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
         self.flow_estimate_s(bytes, &Endpoint::Worker(src), &Endpoint::Worker(dst))
     }
+    /// Seconds a prefill → decode hand-off of `bytes` from prefill worker `src` to decode worker
+    /// `dst` would take now, priced as the `handoff`-class flow it would be (its path, cap and
+    /// the source's notice deadline). Default: `flow_estimate_s`.
+    fn handoff_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
+        self.flow_estimate_s(bytes, &Endpoint::Worker(src), &Endpoint::Worker(dst))
+    }
     /// GPUs of worker `w` (its replica world size); `None` if unknown.
     fn worker_gpus(&self, _w: WorkerRef) -> Option<u32> {
         None

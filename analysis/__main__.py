@@ -24,6 +24,7 @@ import pandas as pd
 from . import estimators as E
 from . import hist as H
 from . import ledger as L
+from .oracle import oracle_candidates
 from .stats import ratio_ci_delta
 
 
@@ -121,7 +122,8 @@ def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = 
     for cell, g in E.ok_rows(df, "failure_free", "selection").groupby("meta_cell"):
         pr = E._per_rep(g, slo, cc)
         ex = E.incomplete_candidates(df, "failure_free", [cell])
-        res.setdefault("c_A", {})[cell] = E.argmin_J(pr, slo, q_min, exclude=ex)
+        orc = {c: "oracle" for c in oracle_candidates(df, cc)}  # reference only, never selected
+        res.setdefault("c_A", {})[cell] = E.argmin_J(pr, slo, q_min, exclude={**ex, **orc})
         if ex:
             res.setdefault("incomplete_reps", {})[cell] = ex
     if (df.get("mode") == "long_horizon").any():

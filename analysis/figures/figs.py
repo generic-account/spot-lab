@@ -433,7 +433,8 @@ def _front_family_panel(ctx: Context, ax, cells) -> dict:
         return _none("no feasible candidate")
     for i, (req, g) in enumerate(fam.groupby("requirement", sort=True)):
         f = g[g["pareto"]]
-        m2 = P.nondominated(g[["J", "latency"]].to_numpy(float), ["min", "min"], g["feasible"].to_numpy(bool))
+        sel = g["feasible"].to_numpy(bool) & ~g["oracle"].to_numpy(bool)  # oracle: reference only
+        m2 = P.nondominated(g[["J", "latency"]].to_numpy(float), ["min", "min"], sel)
         sx, sy = P.staircase(g["J"][m2], g["latency"][m2])
         col = S.CATEGORICAL[i % len(S.CATEGORICAL)]
         ax.plot(sx, sy, color=col, lw=1.0, ls=S.LINESTYLES[i % len(S.LINESTYLES)], label=req)

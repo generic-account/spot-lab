@@ -117,6 +117,9 @@ def pooled_rows(rows: pd.DataFrame, by: str, *, slos: Optional[Sequence[str]] = 
     out = []
     for key, g in rows.groupby(by, sort=True, dropna=False):
         rec = {by: key, "n_reps": len(g), "cost": float(g["cost"].sum())}
+        for c in ("policy", "policy_label", "policy_variant"):  # so `front` can see oracle rows
+            if c in g:
+                rec[c] = g[c].iloc[0]
         nc = float(g["n_counted"].sum())
         for L in slos:
             n = float(g[f"n_slo__{L}"].sum())

@@ -332,9 +332,10 @@ pub fn settle_unstarted(
                 }
             }
             Phase::Prefill => {
+                // A retry re-prefills its prompt and the output it already committed.
                 let prompt = ctx
                     .request_progress(&r.id)
-                    .map_or(r.context_tokens, |p| p.input_tokens);
+                    .map_or(r.context_tokens, |p| p.input_tokens + p.committed_output_tokens);
                 let left = prompt.saturating_sub(r.context_tokens);
                 let handoff = if role == Role::Prefill {
                     handoff_estimate_s(&*ctx, src, prompt)
@@ -351,7 +352,9 @@ pub fn settle_unstarted(
 }
 
 /// §4.3 (P/D): estimated hand-off of a `prompt`-token sequence from prefill worker `src` to the
-/// fastest live, non-noticed decode worker (0 without one or without a byte count).
+/// fastest live, non-noticed decode worker, priced as a `handoff`-class flow
+/// ([`Ctx::handoff_estimate_s`]). `+∞` when no decode worker can take it now (none live, or
+/// every path starved); 0 only without a byte count.
 pub fn handoff_estimate_s(ctx: &dyn Ctx, src: WorkerRef, prompt: u32) -> f64 {
     let Some(bytes) = ctx.kv_bytes_for_tokens(src, prompt) else {
         return 0.0;
@@ -366,16 +369,12 @@ pub fn handoff_estimate_s(ctx: &dyn Ctx, src: WorkerRef, prompt: u32) -> f64 {
             continue;
         }
         for d in ctx.workers(v.id) {
-            if let Some(e) = ctx.flow_estimate_s(bytes, &Endpoint::Worker(src), &Endpoint::Worker(d)) {
+            if let Some(e) = ctx.handoff_estimate_s(bytes, src, d) {
                 best = best.min(e);
             }
         }
     }
-    if best.is_finite() {
-        best
-    } else {
-        0.0
-    }
+    best
 }
 
 /// §4.5: the live, non-noticed serving worker of `role` minimizing the estimated completion of a
@@ -633,6 +632,9 @@ impl RecoveryPolicy for MigrateAll {
 
     fn on_kill(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _f: &[RequestId], _lz: bool) {
         self.r.on_kill(ctx, inst);
+        // Decisions about the killed instance are moot (its later reports find no notice).
+        self.settled.retain(|(i, _)| *i != inst);
+        self.placed.retain(|_, p| p.src_inst != inst);
     }
 
     fn on_ready(&mut self, _ctx: &mut dyn Ctx, _inst: InstanceId) {}

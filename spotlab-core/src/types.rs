@@ -755,7 +755,7 @@ impl AbortReason {
 #[serde(rename_all = "snake_case")]
 pub enum MigrationKind {
     /// The request froze at `t`; `bytes` = the migration's total bytes; `delta_bytes` = the
-    /// bytes of the final (post-freeze) flow (`bytes` less a `two_phase` phase 1).
+    /// bytes of the final (post-freeze) flow (`bytes` less a `two_phase` phase 1; may be 0).
     Frozen {
         t: Time,
         bytes: u64,

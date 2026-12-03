@@ -367,3 +367,22 @@ def test_oracle_policy_label_in_figures():
 
     assert policy_short("drain") == "Drain"
     assert policy_short("oracle_admission") == "oracle_admission (oracle ref.)"
+
+
+def test_oracle_rows_stay_off_pooled_fronts_and_the_all_on_demand_line():
+    """Round-2 review M5/m6: per-candidate pooled rows keep the policy, so F2 panel (f)'s
+    front_family never puts an oracle on a front; the all-on-demand envelope never picks a
+    spot-free oracle row."""
+    from analysis import pareto as P
+
+    df = _ledger({"a": 100.0, "b": 110.0, "o": 50.0}, {"a": 150.0, "b": 120.0, "o": 60.0}, noise=0.01)
+    df["policy"] = np.where(df.meta_candidate_key == "o", "oracle_admission", "drain")
+    lh = df[df["mode"] == "long_horizon"]
+    pooled = P.pooled_rows(lh, "meta_candidate_key", latency=()).assign(ttft_p99=1.0)
+    assert dict(zip(pooled.meta_candidate_key, pooled.policy))["o"] == "oracle_admission"
+    f = P.front_family(pooled, [P.Requirement(SLO, 0.9, "ttft_p99")])
+    got = dict(zip(f.meta_candidate_key, zip(f.pareto, f.oracle)))
+    assert got["o"] == (False, True) and got["b"][0]
+    env = E.f1_envelope(df.assign(aggregated_spot_fraction=0.0), SLO, 0.9)
+    aod = env[env.policy_label == "all_on_demand"]
+    assert len(aod) == 1 and aod.iloc[0].chosen == "a"

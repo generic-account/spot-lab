@@ -1128,6 +1128,9 @@ pub struct HeldRequest {
     pub output_tokens: u32,
     pub max_output_tokens: u32,
     pub prompt_tokens: u32,
+    // NOTE: `max_output_tokens` is IL's bound, which SpotLab sets to the
+    // hidden *target* length: never expose it to a realizable policy
+    // (spotlab `DriverCtx::worker_requests` shows `max_model_len − prompt`).
     /// The worker's scheduler `max_model_len` (the engine's cap on prompt +
     /// output), if set.
     pub max_model_len: Option<u32>,

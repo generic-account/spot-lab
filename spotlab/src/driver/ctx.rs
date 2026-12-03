@@ -74,11 +74,12 @@ pub struct DriverCtx<'a> {
 
 /// `RunningView::max_output_tokens` as a client sees it (review C1): vLLM's default `max_tokens`
 /// = `max_model_len − prompt`, never the workload's target length (IL's `max_output_tokens`
-/// equals the target). At least one more than the tokens already generated.
+/// equals the target). Without a `max_model_len`, or once the sequence is at or past it
+/// (long-context extrapolation: the cap demonstrably does not bind), no cap: `u32::MAX`.
 pub fn visible_max_output(max_model_len: Option<u32>, prompt: u32, generated: u32) -> u32 {
     match max_model_len {
-        Some(m) => m.saturating_sub(prompt).max(generated.saturating_add(1)),
-        None => u32::MAX,
+        Some(m) if u64::from(prompt) + u64::from(generated) < u64::from(m) => m - prompt,
+        _ => u32::MAX,
     }
 }
 
@@ -473,6 +474,14 @@ impl Ctx for DriverCtx<'_> {
         let (a, b) = (src.0 as usize, dst.0 as usize);
         g.estimate_migration_after_node(a, b, bytes, self.d.p.rec_flow_cap, g.worker_deadline(a))
             .ok()
+    }
+
+    fn handoff_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
+        self.d.engine.worker_state(WorkerId(src.0))?;
+        self.d.engine.worker_state(WorkerId(dst.0))?;
+        let g = self.d.engine.memory();
+        let g = g.lock().unwrap();
+        g.estimate_handoff(src.0 as usize, dst.0 as usize, bytes).ok()
     }
 
     fn worker_gpus(&self, w: WorkerRef) -> Option<u32> {

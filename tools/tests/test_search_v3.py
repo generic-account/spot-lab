@@ -865,3 +865,16 @@ def test_spec_variants_never_share_ff_group_or_dedup():
     od = [c for c in keep if c.spot_fleet() == 0]
     assert sorted(c.roles["aggregated"].spec for c in od) == ["eagle3-3", "ngram-3", "off"]
     assert len([l for l in log if l.startswith("on_demand_duplicate")]) == 3
+
+
+def test_dedup_on_demand_never_keeps_only_an_oracle():
+    """Round-2 review C2: an ``oracle_*`` policy table sorting first must not be the one row that
+    stands in for an all-on-demand fleet (oracles are reference-only and never selectable)."""
+    import dataclasses
+
+    base = [_spec_cand("off", 0.0, pol) for pol in ("oracle_admission", "drain", "replay")]
+    keys = {"oracle_admission": "0-oracle", "drain": "1-drain", "replay": "2-replay"}
+    cands = [dataclasses.replace(c, key=keys[c.table["policy"]]) for c in base]
+    keep, log = P.dedup_on_demand(cands)
+    assert [c.table["policy"] for c in keep] == ["drain"]
+    assert sorted(l.split()[1] for l in log if l.startswith("on_demand_duplicate")) == ["0-oracle", "2-replay"]

@@ -26,9 +26,11 @@ def role_spec(c: Candidate) -> Dict[str, str]:
 
 def dedup_on_demand(cands: List[Candidate], drop_opf_without_standby: bool = False) -> Tuple[List[Candidate], List[str]]:
     """Spot-free candidates (no spot instances, no spot standby) behave identically under every
-    recovery policy: keep the first policy table (candidate key order) per fleet."""
+    recovery policy: keep the first policy table (candidate key order) per fleet, preferring a
+    non-oracle one (an ``oracle_*`` policy is a reference line, never selectable, so it must not be
+    the only row standing in for the fleet)."""
     keep, seen, log = [], {}, []
-    for c in sorted(cands, key=lambda c: c.key):
+    for c in sorted(cands, key=lambda c: (str(c.table.get("policy", "")).startswith("oracle_"), c.key)):
         sb = sum(int(rc.standby) for rc in c.roles.values())
         spot_active = sum(int(r.derived.get("spot_instances", 0)) for r in c.results.values())
         # Standby is promoted only by overprovision_fallback, and only when spot actives can be

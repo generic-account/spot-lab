@@ -8,7 +8,7 @@ use spotlab_core::{
     MigrationId, PoolKey, RequestProgress,
 };
 
-use super::super::migrate::{deadline_schedule, pick_destination, prune_to_deadline_after};
+use super::super::migrate::{deadline_schedule, handoff_estimate_s, pick_destination, prune_to_deadline_after};
 use super::*;
 
 // ---------------------------------------------------------------------------------------------
@@ -844,8 +844,8 @@ fn admission_work_is_tp_gpu_seconds_net_of_finishing_in_place() {
     assert!(m.migrates.is_empty() && m.evicts.is_empty(), "drained in place");
 }
 
-/// M5: a frozen copy's bytes leave the dst-link ledger (its flow is visible to the estimates),
-/// so the next copy is not charged for them twice.
+/// M5: a frozen copy's issued bytes leave the dst-link ledger; its final flow is charged there
+/// only until its estimated end (here before the next copy is picked), so never twice.
 #[test]
 fn frozen_bytes_leave_the_link_ledger() {
     let mut m = Mock::new(4.0);
@@ -988,4 +988,142 @@ fn prefill_request_counts_its_handoff_before_the_deadline() {
     let mut settled = Settled::new();
     settle_unstarted(&mut m, InstanceId(0), WorkerRef(0), Role::Aggregated, &held, 4.0, 1.0, &mut settled);
     assert!(m.evicts.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round-2 review regressions
+
+/// Concurrent freezes share the NIC: the second frozen copy ends after the first, so the NIC is
+/// busy for both (not one), and a successor that fits behind one copy but not two is pruned.
+#[test]
+fn concurrent_freezes_hold_the_nic_for_their_sum() {
+    let mut m = Mock::new(10.0);
+    m.step_s = f64::INFINITY; // no growth
+    m.add(running("a", 4000, 10, 0.0), 1_000_000_000);
+    m.add(running("b", 2000, 10, 0.0), 1_000_000_000);
+    m.add(running("c", 1000, 10, 0.0), 500_000_000);
+    let mut h = policy(HybridKind::Jit, params(1.0), f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 10.0);
+    assert_eq!(times(&m), vec![6.5, 7.5, 8.5]);
+    fire_next(&mut h, &mut m);
+    fire_next(&mut h, &mut m);
+    assert_eq!(m.migrated(), vec!["a", "b"]);
+    let (da, db) = (m.migrates[0].1, m.migrates[1].1);
+    m.remove("a");
+    m.remove("b");
+    let fz = |t| MigrationKind::Frozen { t, bytes: 1_000_000_000, delta_bytes: 1_000_000_000 };
+    h.on_migration(&mut m, &report(0, "a", da, fz(7.5)));
+    assert!(m.evicts.is_empty(), "c fits behind one copy (8.5)");
+    h.on_migration(&mut m, &report(1, "b", db, fz(7.5)));
+    assert_eq!(h.busy_until(InstanceId(0), 7.5), 9.5);
+    assert_eq!(m.evicted(), vec!["c"], "behind two copies (9.5) c cannot end by 9");
+}
+
+/// `two_phase` with nothing written since phase 1: the final flow is 0 bytes (setup only), not
+/// the whole phase-1 size.
+#[test]
+fn zero_delta_freeze_holds_the_nic_for_setup_only() {
+    let mut m = Mock::new(10.0);
+    m.step_s = f64::INFINITY;
+    m.add(running("a", 4000, 10, 0.0), 1_000_000_000);
+    m.add(running("b", 1000, 10, 0.0), 1_000_000_000);
+    let p = MigrateParams {
+        migration_setup_s: 0.005,
+        ..params(1.0)
+    };
+    let mut h = policy(HybridKind::Jit, p, f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 10.0);
+    fire_next(&mut h, &mut m);
+    let dst = m.migrates[0].1;
+    m.remove("a");
+    let k = MigrationKind::Frozen { t: 7.0, bytes: 2_000_000_000, delta_bytes: 0 };
+    h.on_migration(&mut m, &report(0, "a", dst, k));
+    assert!((h.busy_until(InstanceId(0), 7.0) - 7.005).abs() < 1e-12);
+    assert!(m.evicts.is_empty());
+}
+
+/// C3 vs M5: the copy estimate leaves the source node's own migrations out, so a frozen copy's
+/// final flow still running is charged on its destination's rx link (that instance's NIC),
+/// until its estimated end, and only for picks from the same noticed instance.
+#[test]
+fn running_frozen_flows_are_charged_on_their_dst_link() {
+    let mut m = Mock::new(10.0);
+    m.step_s = f64::INFINITY;
+    m.add(running("a", 4000, 10, 0.0), 1_000_000_000);
+    let mut h = policy(HybridKind::Jit, params(1.0), f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 10.0);
+    fire_next(&mut h, &mut m);
+    assert_eq!(m.migrates[0].1, WorkerRef(1));
+    m.remove("a");
+    let k = MigrationKind::Frozen { t: 8.0, bytes: 3_000_000_000, delta_bytes: 3_000_000_000 };
+    h.on_migration(&mut m, &report(0, "a", WorkerRef(1), k));
+    let l = h.dst_ledger(InstanceId(0), 8.5);
+    assert_eq!(l.get(&WorkerRef(1)), Some(&3_000_000_000));
+    let q = link_queued(&m, &l);
+    let pick = Hybrid::pick(&m, WorkerRef(0), Role::Aggregated, 1_000_000_000, 1, &q);
+    assert_eq!(pick, Some(WorkerRef(3)), "instance 1's NIC is busy with a's copy");
+    assert!(h.dst_ledger(InstanceId(0), 11.5).values().all(|&b| b == 0), "done by its end");
+    assert!(h.dst_ledger(InstanceId(1), 8.5).values().all(|&b| b == 0), "another instance's picks");
+}
+
+/// The oracle's adoption follows its own rule: a copy landing on a noticed instance that will
+/// finish there by the deadline is left in place (not migrated again).
+#[test]
+fn oracle_adopts_only_requests_that_cannot_finish_in_place() {
+    for (target, moved) in [(20u32, false), (100_000, true)] {
+        let mut m = Mock::new(4.0);
+        m.add(running("a", 2000, 10, 0.0), 500_000_000);
+        m.targets.insert(RequestId("a".into()), 100_000);
+        // g = 1: a replay (2 s prefill) misses it, a copy (~0.55 s) meets it.
+        let mut h = policy(HybridKind::Oracle, params(1.0), 1.0, vec![]);
+        h.on_notice(&mut m, InstanceId(0), 4.0);
+        while m.migrates.is_empty() && fire_next(&mut h, &mut m) {}
+        assert_eq!(m.migrated(), vec!["a"]);
+        let n = m.migrates.len();
+        m.now = 3.0;
+        m.insts[1].notice_deadline = Some(30.0);
+        h.on_notice(&mut m, InstanceId(1), 30.0);
+        m.remove("a");
+        m.reqs.entry(WorkerRef(1)).or_default().push(running("a", 2000, 10, 3.0));
+        m.targets.insert(RequestId("a".into()), target);
+        h.on_migration(&mut m, &report(0, "a", WorkerRef(1), MigrationKind::Completed { t: 3.0 }));
+        while fire_next(&mut h, &mut m) {}
+        assert_eq!(m.migrates.len() > n, moved, "target {target}: {:?}", m.migrates);
+        assert!(m.evicts.is_empty(), "target {target}: {:?}", m.evicts);
+    }
+}
+
+/// P/D: a hand-off no decode worker can take now (every path starved, or none live) is
+/// infinitely late: the prefill is evicted now, never treated as an instant hand-off.
+#[test]
+fn starved_or_impossible_handoff_evicts_the_prefill() {
+    let setup = |m: &mut Mock| {
+        m.insts[0].slot.key_ns = KeyNs::Active(Role::Prefill);
+        m.insts[1].slot.key_ns = KeyNs::Active(Role::Decode);
+        m.insts[2].slot.key_ns = KeyNs::Active(Role::Decode);
+        m.kv_per_tok = Some(1_000);
+        m.add(
+            RunningView {
+                phase: Phase::Prefill,
+                context_tokens: 0,
+                ..running("p", 0, 0, 0.0)
+            },
+            0,
+        );
+        m.inputs.insert(RequestId("p".into()), 100);
+    };
+    for case in ["starved", "no_decode"] {
+        let mut m = Mock::new(100.0);
+        setup(&mut m);
+        if case == "starved" {
+            m.nic_busy = true;
+        } else {
+            m.insts.truncate(1);
+        }
+        assert_eq!(handoff_estimate_s(&m, WorkerRef(0), 100), f64::INFINITY, "{case}");
+        let held = m.worker_requests(WorkerRef(0));
+        let mut settled = Settled::new();
+        settle_unstarted(&mut m, InstanceId(0), WorkerRef(0), Role::Prefill, &held, 100.0, 1.0, &mut settled);
+        assert_eq!(m.evicted(), vec!["p"], "{case}");
+    }
 }

@@ -2572,6 +2572,9 @@ fn only_oracle_policies_see_target_lengths_and_progress_counts_live_commits() {
 fn visible_max_output_is_the_engine_cap() {
     assert_eq!(ctx::visible_max_output(None, 3000, 10), u32::MAX);
     assert_eq!(ctx::visible_max_output(Some(8192), 3000, 10), 5192);
-    // Past the cap (long-context extrapolation): at least one more token.
-    assert_eq!(ctx::visible_max_output(Some(4096), 5000, 7), 8);
+    // At or past the cap (long-context extrapolation): the engine places no cap the policy can
+    // see, so no completion bound is implied (round 2, M4).
+    assert_eq!(ctx::visible_max_output(Some(4096), 5000, 7), u32::MAX);
+    assert_eq!(ctx::visible_max_output(Some(4096), 4000, 96), u32::MAX);
+    assert_eq!(ctx::visible_max_output(Some(4096), 4000, 95), 96);
 }

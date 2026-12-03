@@ -18,17 +18,19 @@
 //! Re-planning (all three): at the notice, on every `on_migration` event and every `replan_s`.
 //! Frozen copies are never re-planned; queued ones may be withdrawn with `cancel_migration`.
 //! Requests not migrated take the §4.4 rule ([`drain_or_replay`] with `p_finish`; the oracle uses
-//! the true remaining length). Destinations follow §4.5 ([`pick_destination_by`]) charged with the
-//! policy's own bytes of copies issued but not yet frozen on each destination rx link
-//! ([`link_queued`]; a frozen copy's flow is visible to the flow estimates itself).
+//! the true remaining length). Destinations follow §4.5 ([`pick_destination_by`], priced with
+//! [`Ctx::migration_after_estimate_s`]) charged on each destination rx link ([`link_queued`])
+//! with the policy's own bytes of copies issued but not yet frozen, plus the final flows still
+//! running of copies frozen from the same instance (which that estimate leaves out).
 //!
 //! Readings chosen where §4.3–§4.4 leave room (the simplest consistent with the frozen design):
 //!
 //! 1. One serial schedule over all sources of a noticed instance (they share its NIC; review M5,
 //!    as `migrate_all`). Its copy estimates are [`Ctx::migration_after_estimate_s`]: a copy that
 //!    starts once the copies already leaving the node are done (those are accounted by
-//!    `busy_until`, from each frozen copy's final-flow bytes), never one sharing or queueing
-//!    behind them (review C3). A pruned (`jit_hybrid`) or unchosen (`admission_hybrid`) request
+//!    `busy_until`: each frozen copy's final flow (`delta_bytes`) queued after the frozen copies
+//!    ahead of it, so k concurrent freezes hold the NIC k× as long), never one sharing or
+//!    queueing behind them (review C3). A pruned (`jit_hybrid`) or unchosen (`admission_hybrid`) request
 //!    takes the §4.4 drain/replay rule with `p_finish`.
 //! 2. The notice prunes against `deadline − safety_s`; issue times always use that margin. A
 //!    re-plan prunes against `deadline − min(safety_s, one decode pass of the sources)`: the rest
@@ -277,8 +279,8 @@ enum State {
     /// `migrate` issued (queued in the engine, still decoding); `bytes` are charged to the dst
     /// link in `inflight`.
     Issued { id: MigrationId, dst: WorkerRef, bytes: u64 },
-    /// Frozen: copying until about `end`; never re-planned.
-    Frozen { id: MigrationId, end: Time },
+    /// Frozen: its final flow of `bytes` to `dst` copying until about `end`; never re-planned.
+    Frozen { id: MigrationId, dst: WorkerRef, bytes: u64, end: Time },
 }
 
 #[derive(Clone, Debug)]
@@ -391,7 +393,8 @@ impl Hybrid {
             None
         };
         let finish_in_place = match target {
-            Some(target) => f64::from(target.saturating_sub(committed)) * itl <= d,
+            // Same expression as `OracleCand::finish` (no 1-ULP disagreement with the selection).
+            Some(target) => ctx.now() + f64::from(target.saturating_sub(committed)) * itl <= deadline,
             None => p_inplace_of(&self.survival, committed, max_output, itl, d) > self.p.p_finish,
         };
         if !finish_in_place {
@@ -766,7 +769,7 @@ impl Hybrid {
             }
             return;
         };
-        let queued = link_queued(&*ctx, &self.inflight);
+        let queued = link_queued(&*ctx, &self.dst_ledger(it.inst, ctx.now()));
         match Self::pick(&*ctx, it.src, n.role, c.bytes, c.need_blocks, &queued) {
             Some(dst) => {
                 let id = ctx.migrate(req, dst);
@@ -782,6 +785,22 @@ impl Hybrid {
         }
     }
 
+    /// Bytes towards each destination worker that [`Self::pick`]'s estimates cannot see: copies
+    /// issued but not frozen (any noticed instance), plus the final flows of `inst`'s own frozen
+    /// copies still running (`migration_after_estimate_s` leaves every migration leaving `inst`'s
+    /// node out, so their load on a destination rx link is charged here; round 2, C3 vs M5).
+    fn dst_ledger(&self, inst: InstanceId, now: Time) -> BTreeMap<WorkerRef, u64> {
+        let mut l = self.inflight.clone();
+        for it in self.items.values().filter(|it| it.inst == inst) {
+            if let State::Frozen { dst, bytes, end, .. } = it.state {
+                if end > now {
+                    *l.entry(dst).or_default() += bytes;
+                }
+            }
+        }
+        l
+    }
+
     /// The instance and worker holding `w`, if live.
     fn inst_of(ctx: &dyn Ctx, w: WorkerRef) -> Option<InstanceId> {
         ctx.instances()
@@ -794,8 +813,17 @@ impl Hybrid {
     /// the copy was in flight), the request joins that instance's plan.
     fn adopt(&mut self, ctx: &mut dyn Ctx, req: &RequestId, dst: WorkerRef) -> Option<InstanceId> {
         let inst = Self::inst_of(&*ctx, dst)?;
-        self.notices.get(&inst)?;
+        let deadline = self.notices.get(&inst)?.deadline;
         let v = Self::view(&*ctx, dst, req)?;
+        if self.kind == HybridKind::Oracle {
+            // The oracle's own rule: a request that finishes in place by the deadline stays.
+            let itl = token_interval_s(&*ctx, dst);
+            let target = ctx.oracle_target_output_tokens(req).unwrap_or(u32::MAX);
+            let left = target.saturating_sub(v.committed_output);
+            if ctx.now() + f64::from(left) * itl <= deadline {
+                return None;
+            }
+        }
         self.items.insert(
             req.clone(),
             Item {
@@ -832,15 +860,18 @@ impl RecoveryPolicy for Hybrid {
         let deadline = self.notices.get(&it.inst).map(|n| n.deadline);
         let mut adopted = None;
         match ev.kind {
-            MigrationKind::Frozen { t, bytes, delta_bytes } => {
+            MigrationKind::Frozen { t, delta_bytes, .. } => {
                 if let State::Issued { id, dst, bytes: b0 } = it.state {
-                    // Its flow is now in flight, visible to the flow estimates: off the ledger.
+                    // Issued → frozen: off the issued ledger (`dst_ledger` charges the final
+                    // flow while it runs).
                     self.release(dst, b0);
-                    // The final flow carries `delta_bytes` (`two_phase`: phase 1 already sent).
-                    let flow = if delta_bytes > 0 { delta_bytes } else { bytes };
-                    let end = t + self.est(&*ctx, it.src, Some(dst), flow);
+                    // The final flow carries `delta_bytes` (`two_phase`: phase 1 already sent; 0
+                    // when nothing was written since: setup only). Copies frozen on the same NIC
+                    // share it: this one ends after those ahead (round 2: not k× too early).
+                    let start = self.busy_until(it.inst, t);
+                    let end = start + self.est(&*ctx, it.src, Some(dst), delta_bytes);
                     if let Some(x) = self.items.get_mut(&ev.req) {
-                        x.state = State::Frozen { id, end };
+                        x.state = State::Frozen { id, dst, bytes: delta_bytes, end };
                     }
                 }
             }

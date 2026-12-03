@@ -615,6 +615,8 @@ def first_order_regret(df: pd.DataFrame, cell: Mapping, r_k_of, slo: str, q_min:
     cc = cand_col(df)
     notes = ["first-order (arch §6.4): temporal clustering invisible; flag on the burstiness axis"]
     orc = oracle_candidates(df, cc)
+    if orc:
+        notes.append(f"{len(orc)} oracle_* candidate(s) excluded from selection (reference only)")
     nan_est = Estimate(math.nan, math.nan, math.nan, 0, "none")
     parts, rks = {"selection": {}, "heldout": {}}, {}
     for split in parts:
@@ -901,7 +903,7 @@ def f1_envelope(df: pd.DataFrame, slo: str, q_min: float, *, failure_mode: str =
             one(g, {"cell": cell, "spot_class": sc, "standby_n": int(sb), "policy_label": pl}, failure_mode)
     ff = ok_rows(df, "failure_free")
     if len(ff):
-        ff = ff[spot_free_mask(ff)]
+        ff = ff[spot_free_mask(ff) & ~oracle_mask(ff)]  # an oracle row never stands in for the fleet
         for cell, g in ff.groupby("meta_cell", sort=True):
             one(g, {"cell": cell, "spot_class": "0", "standby_n": 0, "policy_label": "all_on_demand"}, "failure_free")
     return pd.DataFrame(out)

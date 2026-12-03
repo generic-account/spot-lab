@@ -2424,6 +2424,36 @@ impl MemoryGraph {
         ))
     }
 
+    /// SPOTLAB: patch 8. Seconds a new prefill → decode hand-off of `bytes`
+    /// from `from` to `to` would take now: on the path, with the per-flow
+    /// cap and as the `handoff`-class flow (with `from`'s notice deadline)
+    /// [`Self::submit_handoff`] would submit, in-flight flows held fixed.
+    pub fn estimate_handoff(&self, from: WorkerId, to: WorkerId, bytes: u64) -> Result<f64, String> {
+        self.check_gpu(from)?;
+        self.check_gpu(to)?;
+        let path = match self.handoff_paths.get(&(from, to)) {
+            Some(p) => p.clone(),
+            None => {
+                let via = self.nic_protocol_between(from, to, |n| n.handoff_protocol.clone());
+                self.route_between(from, to, via)?
+            }
+        };
+        let cap = self
+            .handoff_via_nics(from, to)
+            .then(|| self.nics.get(&self.node_of[from]))
+            .flatten()
+            .and_then(|n| n.handoff_flow_cap);
+        let deadline = self.worker_deadlines.get(&from).copied();
+        Ok(self.flows.estimate_new_alloc(
+            &path.edges,
+            bytes as f64,
+            path.latency,
+            cap,
+            FlowClass::Handoff,
+            deadline,
+        ))
+    }
+
     /// SPOTLAB: patch 8. Abandon decode migration flow `id`, returning the
     /// bytes it had left to send (`None` when it is not in flight).
     pub fn cancel_migration_remaining(&mut self, id: &str) -> Option<f64> {
@@ -3746,5 +3776,27 @@ bandwidth = 900
         // And neither: an error.
         let mut g4 = build10(&[&bare, &bare], None).unwrap();
         assert!(g4.handoff_path(0, 1).is_err());
+    }
+
+    /// Round-2 review: a prospective hand-off is priced as the `handoff`
+    /// flow it would be, not as a `rec` (migration) flow: under strict
+    /// priority a rec flow waits behind an in-flight hand-off, a hand-off
+    /// shares with it.
+    #[test]
+    fn estimate_handoff_prices_the_handoff_class() {
+        let p = cluster(&[], 1, 1, 4);
+        let d = cluster(&[], 1, 1, 4);
+        let mut g = build10(&[&p, &d], Some(2.0)).unwrap();
+        // Idle: the core binds at 2 → 20 bytes in 10 s, as submit_handoff would take.
+        assert!(close(g.estimate_handoff(0, 1, 20).unwrap(), 10.0));
+        g.submit_handoff("h", 0, 1, 1000, 0.0).unwrap();
+        g.set_sharing(SharingPolicy {
+            mode: super::super::flows::SharingMode::StrictPriority,
+            ..SharingPolicy::default()
+        })
+        .unwrap();
+        assert!(g.estimate_handoff(0, 1, 20).unwrap().is_finite());
+        assert_eq!(g.estimate_migration(0, 1, 20, None, None).unwrap(), f64::INFINITY);
+        assert!(g.estimate_handoff(0, 7, 20).is_err());
     }
 }
