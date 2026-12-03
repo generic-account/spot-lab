@@ -2479,6 +2479,8 @@ impl MemoryGraph {
     /// `pending` (`(from, to, bytes)`, in queue order) starts as a `rec` flow
     /// on [`Self::submit_migration`]'s path, paying `setup_s` on top of the
     /// path's latency, with `cap` and `from`'s deadline, once a slot frees.
+    /// Requested at `now` (the caller's clock: the flows' lazy progress is
+    /// brought to it first; round 5, #5).
     pub fn project_migration_queue(
         &self,
         active: &[String],
@@ -2486,6 +2488,7 @@ impl MemoryGraph {
         pending: &[(WorkerId, WorkerId, u64)],
         setup_s: f64,
         cap_bytes_per_s: Option<f64>,
+        now: f64,
     ) -> Result<Vec<Admitted>, String> {
         let mut flows = Vec::with_capacity(pending.len());
         for &(from, to, bytes) in pending {
@@ -2503,7 +2506,7 @@ impl MemoryGraph {
         }
         Ok(self
             .flows
-            .project_admission(&|id| active.iter().any(|a| a == id), slots, &flows))
+            .project_admission_at(now, &|id| active.iter().any(|a| a == id), slots, &flows))
     }
 
     /// SPOTLAB: patch 8. Abandon decode migration flow `id`, returning the
@@ -3879,7 +3882,7 @@ bandwidth = 900
         let p = cluster(&[], 1, 1, 4);
         let d = cluster(&[], 1, 1, 4);
         let mut g = build10(&[&p, &d], Some(2.0)).unwrap();
-        let q = |g: &MemoryGraph, active: &[String]| g.project_migration_queue(active, 1, &[(0, 1, 20)], 0.0, None).unwrap()[0];
+        let q = |g: &MemoryGraph, active: &[String]| g.project_migration_queue(active, 1, &[(0, 1, 20)], 0.0, None, g.flows.now()).unwrap()[0];
         let a = q(&g, &[]);
         assert!(close(a.enter, 0.0) && close(a.end, 10.0), "idle: {a:?}");
         g.submit_migration("m1", 0, 1, 20, 0.0, None, 0.0).unwrap();
@@ -3901,6 +3904,6 @@ bandwidth = 900
         assert_eq!(g.estimate_migration(0, 1, 20, None, None).unwrap(), f64::INFINITY);
         let a = q(&g, &m1);
         assert!(close(a.enter, 12.0) && close(a.end, 22.0), "behind the hand-off (2 s) and m1: {a:?}");
-        assert!(g.project_migration_queue(&m1, 1, &[(0, 7, 20)], 0.0, None).is_err());
+        assert!(g.project_migration_queue(&m1, 1, &[(0, 7, 20)], 0.0, None, 0.0).is_err());
     }
 }

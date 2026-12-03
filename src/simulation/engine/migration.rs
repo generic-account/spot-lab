@@ -349,6 +349,7 @@ impl Engine {
                 &pending,
                 cfg.setup_s,
                 cfg.flow_cap_bytes_per_s,
+                self.current_time,
             )
             .ok()?;
         out.last().copied()

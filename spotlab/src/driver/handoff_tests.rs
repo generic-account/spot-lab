@@ -699,3 +699,25 @@ fn hybrid_policy_params_validate() {
     assert_eq!((p.replan_s.unwrap().get(), p.lambda.unwrap().get()), (f64::INFINITY, 2.0));
     assert!(toml::from_str::<super::config::PolicySection>("lambda = \"big\"").is_err());
 }
+
+/// Round 5, #3: the hybrid policies support one copy at a time per source queue only; any other
+/// `max_concurrent_migrations_per_source` is rejected at validation (`migrate_all` takes any).
+#[test]
+fn hybrid_policies_reject_concurrent_copies_per_source() {
+    use super::config::CountOrInf;
+    let dir = tmp("hybrid-conc");
+    for name in ["jit_hybrid", "admission_hybrid", "oracle_admission", "migrate_all"] {
+        let mut cfg = agg_config_with(&dir, "t.pd", "rdma", 2, 8, 3.0);
+        cfg.candidate.policy = name.into();
+        cfg.policy.max_concurrent_migrations_per_source = Some(CountOrInf::N(1));
+        cfg.validate().unwrap();
+        for bad in [CountOrInf::N(2), CountOrInf::S("inf".into())] {
+            cfg.policy.max_concurrent_migrations_per_source = Some(bad);
+            match (name, cfg.validate()) {
+                ("migrate_all", r) => r.unwrap(),
+                (_, Err(e)) => assert!(e.contains("max_concurrent_migrations_per_source = 1 only"), "{e}"),
+                (_, Ok(())) => panic!("{name}: accepted"),
+            }
+        }
+    }
+}

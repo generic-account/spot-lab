@@ -1455,8 +1455,21 @@ impl RunConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        self.policy_name()?;
-        self.migrate_params()?;
+        let name = self.policy_name()?;
+        let m = self.migrate_params()?;
+        // The hybrid policies plan one copy at a time per source replica queue (docs/design/
+        // migration.md §4): they support `max_concurrent_migrations_per_source = 1` only.
+        if matches!(name, "jit_hybrid" | "admission_hybrid" | "oracle_admission")
+            && m.max_concurrent_migrations_per_source != Some(1)
+        {
+            let v = m
+                .max_concurrent_migrations_per_source
+                .map_or("\"inf\"".to_string(), |n| n.to_string());
+            return Err(format!(
+                "[policy] {name} supports max_concurrent_migrations_per_source = 1 only (got {v}): \
+                 its schedule is serial per source replica queue (docs/design/migration.md §4)"
+            ));
+        }
         let w = &self.windows;
         if !(w.t_warm_s.is_finite() && w.t_end_s.is_finite() && w.t_warm_s < w.t_end_s) {
             return Err("windows: need finite t_warm_s < t_end_s".into());

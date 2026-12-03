@@ -31,12 +31,15 @@
 //!
 //! Readings chosen where §4.3–§4.4 leave room (the simplest consistent with the frozen design):
 //!
-//! 1. One serial schedule over all sources of a noticed instance (they share its NIC; review M5,
-//!    as `migrate_all`). Its copy estimates are setup plus the seconds of
+//! 1. One serial schedule per source worker (replica) of a noticed instance, all sharing the
+//!    deadline: each replica has its own engine queue (round 5; they share the node NIC through
+//!    the flow model's projections). Supported with `max_concurrent_migrations_per_source = 1`
+//!    only (run.v2 rejects any other value). Copy estimates are setup plus the seconds of
 //!    [`Ctx::migration_after_projection`] once the copy starts, never a wait in them (review C3).
-//!    `busy_until` is that start: the engine's admission rule (a slot of the source queue frees
-//!    when a copy that has begun completes; then the copy first moves bytes), projected by the
-//!    flow model with real bytes (rounds 3–4). A pruned (`jit_hybrid`) or
+//!    Each schedule's `busy_until` is that start: the engine's admission rule (the queue's slot
+//!    frees when the copy that has begun completes; then the copy first moves bytes), projected
+//!    by the flow model with real bytes from the engine's clock (rounds 3–5). A copy that has
+//!    begun is never re-planned. A pruned (`jit_hybrid`) or
 //!    unchosen (`admission_hybrid`) request takes the §4.4 drain/replay rule with `p_finish`.
 //! 2. The notice prunes against `deadline − safety_s`; issue times always use that margin. A
 //!    re-plan prunes against `deadline − min(safety_s, one decode pass of the sources)`: the rest
@@ -365,20 +368,29 @@ impl Hybrid {
         ctx.worker_requests(src).into_iter().find(|r| &r.id == req)
     }
 
-    /// When `inst`'s next copy (of a representative `bytes`) would start moving bytes, by the
-    /// engine's own admission rule projected by the flow model
+    /// When source worker `src`'s next copy (of a representative `bytes`) would start moving
+    /// bytes, by the engine's own admission rule projected by the flow model
     /// ([`Ctx::migration_after_projection`] towards the probe destination): after the copies
-    /// ahead of it in its source queue free a slot, and any flow that starves it (a transient
-    /// hand-off) is done (`now` if nothing is ahead; rounds 3–4).
-    fn busy_until(&self, ctx: &dyn Ctx, inst: InstanceId, role: Role, bytes: u64) -> Time {
+    /// that have begun in `src`'s replica queue free its slot, and any flow that starves it (a
+    /// transient hand-off) is done (`now` if nothing is ahead; rounds 3–5). Per source worker:
+    /// each replica has its own queue (round 5, #2).
+    fn busy_until(&self, ctx: &dyn Ctx, src: WorkerRef, role: Role, bytes: u64) -> Time {
         let now = ctx.now();
-        ctx.workers(inst)
-            .into_iter()
-            .find_map(|w| {
-                let d = self.probe(ctx, w, role, bytes)?;
-                self.proj(ctx, bytes.max(1), w, d).map(|p| p.0)
-            })
-            .map_or(now, |t| t.max(now))
+        self.probe(ctx, src, role, bytes)
+            .and_then(|d| self.proj(ctx, bytes.max(1), src, d))
+            .map_or(now, |p| p.0.max(now))
+    }
+
+    /// [`Hybrid::busy_until`] of each source worker of `cands`, probed with the bytes of its
+    /// first candidate there (real bytes, never 0: round 4, M2).
+    fn busy_of(&self, ctx: &dyn Ctx, cands: &[Candidate], role: Role) -> BTreeMap<WorkerRef, Time> {
+        let mut out = BTreeMap::new();
+        for c in cands {
+            if !out.contains_key(&c.src) {
+                out.insert(c.src, self.busy_until(ctx, c.src, role, c.bytes));
+            }
+        }
+        out
     }
 
     /// [`Ctx::migration_after_projection`], cached for the rest of the current callback (the
@@ -391,17 +403,6 @@ impl Hybrid {
         let p = ctx.migration_after_projection(bytes, src, dst);
         self.cache.borrow_mut().insert(key, p);
         p
-    }
-
-    /// A representative copy size of `inst`'s planned requests (the first one's bytes now; 1
-    /// without one): the probe scores destinations with real bytes, never 0 (round 4, M2).
-    fn rep_bytes(&self, ctx: &dyn Ctx, inst: InstanceId) -> u64 {
-        self.items
-            .iter()
-            .filter(|(_, it)| it.inst == inst && it.state == State::Pending)
-            .find_map(|(r, _)| ctx.migration_bytes(r))
-            .unwrap_or(1)
-            .max(1)
     }
 
     /// The §4.4 rule for a request not migrated (the oracle: its true remaining length). Once
@@ -529,16 +530,18 @@ impl Hybrid {
                 replan_timer: false,
             },
         );
+        // One `busy_until` per source worker for the selection and the initial plan (round 5,
+        // #4: the oracle's feasibility uses the plan's own `not_before`).
+        let busy = self.busy_of(&*ctx, &cands, role);
         // Selection: the set planned (ordered later by `plan`).
         let (planned, rest): (Vec<(Candidate, usize)>, Vec<Candidate>) = match self.kind {
             HybridKind::Jit => (cands.into_iter().map(|c| (c, 0)).collect(), Vec::new()),
             HybridKind::Admission => {
-                let rep = cands.first().map_or(1, |c| c.bytes);
-                let busy = self.busy_until(&*ctx, inst, role, rep);
                 let mut sel = Vec::new();
                 let mut rest = Vec::new();
                 for c in cands {
-                    if self.admission(&*ctx, &c, role, deadline, busy).0 {
+                    let b = busy.get(&c.src).copied().unwrap_or(ctx.now());
+                    if self.admission(&*ctx, &c, role, deadline, b).0 {
                         sel.push((c, 0));
                     } else {
                         rest.push(c);
@@ -546,7 +549,7 @@ impl Hybrid {
                 }
                 (sel, rest)
             }
-            HybridKind::Oracle => self.oracle_select(&*ctx, cands, role, deadline),
+            HybridKind::Oracle => self.oracle_select(&*ctx, cands, role, deadline, &busy),
         };
         for (c, rank) in planned {
             let m = max_out.get(&c.id).copied().unwrap_or(u32::MAX);
@@ -565,7 +568,7 @@ impl Hybrid {
             let m = max_out.get(&c.id).copied().unwrap_or(u32::MAX);
             self.fallback(ctx, inst, &c.id, c.src, m, deadline);
         }
-        self.plan(ctx, inst, true);
+        self.plan(ctx, inst, true, Some(busy));
     }
 
     /// The oracle's best plan of its class; returns (planned with rank, the rest).
@@ -576,6 +579,7 @@ impl Hybrid {
         cands: Vec<Candidate>,
         role: Role,
         deadline: Time,
+        busy: &BTreeMap<WorkerRef, Time>,
     ) -> (Vec<(Candidate, usize)>, Vec<Candidate>) {
         let now = ctx.now();
         let know = |c: &Candidate| -> (OracleCand, Option<WorkerRef>) {
@@ -626,19 +630,32 @@ impl Hybrid {
         let est_bytes = |i: usize, b: u64| self.est(ctx, cands[i].src, probes[i], b);
         let est_of = |i: usize, start: Time| est_bytes(i, grown_bytes(&cands[i], oc[i].itl_s, now, start));
         let mut best: Option<((u32, f64), u64, Vec<usize>, Vec<Time>)> = None;
-        for plan in oracle_plans(cands.len()) {
-            let pc: Vec<Candidate> = plan.iter().map(|&i| cands[i].clone()).collect();
-            let idx_of = |c: &Candidate| cands.iter().position(|x| x.id == c.id).unwrap_or(0);
-            let starts = deadline_schedule_by(
-                &pc,
-                now,
-                deadline,
-                self.p.safety_s,
-                &|c| oc[idx_of(c)].itl_s,
-                &|c, b| est_bytes(idx_of(c), b),
-            );
-            if starts.first().is_some_and(|&s| s < now) {
-                continue; // infeasible within the deadline
+        let idx_of = |c: &Candidate| cands.iter().position(|x| x.id == c.id).unwrap_or(0);
+        'plans: for plan in oracle_plans(cands.len()) {
+            // One schedule per source worker (its own replica queue), each sharing the deadline
+            // and starting no earlier than that worker's `busy_until`, as `plan` (round 5, #2/#4).
+            let mut starts = vec![0.0; plan.len()];
+            let mut srcs: Vec<WorkerRef> = plan.iter().map(|&i| cands[i].src).collect();
+            srcs.sort();
+            srcs.dedup();
+            for w in srcs {
+                let pos: Vec<usize> = (0..plan.len()).filter(|&k| cands[plan[k]].src == w).collect();
+                let pc: Vec<Candidate> = pos.iter().map(|&k| cands[plan[k]].clone()).collect();
+                let s = deadline_schedule_by(
+                    &pc,
+                    now,
+                    deadline,
+                    self.p.safety_s,
+                    &|c| oc[idx_of(c)].itl_s,
+                    &|c, b| est_bytes(idx_of(c), b),
+                );
+                let not_before = busy.get(&w).copied().unwrap_or(now).max(now);
+                if s.first().is_some_and(|&s0| s0 < not_before) {
+                    continue 'plans; // infeasible within the deadline
+                }
+                for (k, t) in pos.into_iter().zip(s) {
+                    starts[k] = t;
+                }
             }
             let out = oracle_outcome(&oc, &plan, &starts, &est_of, now, deadline, self.g);
             let bytes: u64 = plan.iter().map(|&i| cands[i].bytes).sum();
@@ -678,7 +695,7 @@ impl Hybrid {
 
     /// Re-plan the pending and queued requests of noticed `inst`: refresh, order, prune against
     /// the deadline (withdrawing pruned queued ones), then issue now or set issue timers.
-    fn plan(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, initial: bool) {
+    fn plan(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, initial: bool, busy: Option<BTreeMap<WorkerRef, Time>>) {
         let Some(n) = self.notices.get(&inst).cloned() else { return };
         let now = ctx.now();
         if !ctx
@@ -687,22 +704,31 @@ impl Hybrid {
         {
             return;
         }
-        let busy_until = self.busy_until(&*ctx, inst, n.role, self.rep_bytes(&*ctx, inst));
-        let members: Vec<(RequestId, Item)> = self
+        // Members: the planned requests whose copy has not begun. A frozen copy, or an issued one
+        // whose flow has started (`two_phase` phase 1, or phase 1 done), is never re-planned:
+        // it is already ahead of the rest in `busy_until`, and is never withdrawn (round 5, #1).
+        let members: Vec<(RequestId, Item, Option<Candidate>)> = self
             .items
             .iter()
-            .filter(|(_, it)| it.inst == inst && !matches!(it.state, State::Frozen { .. }))
-            .map(|(r, it)| (r.clone(), it.clone()))
+            .filter(|(r, it)| {
+                it.inst == inst && !matches!(it.state, State::Frozen { .. }) && !ctx.migration_copying(r)
+            })
+            .map(|(r, it)| (r.clone(), it.clone(), Self::refresh(&*ctx, r, it)))
             .collect();
+        let busy = busy.unwrap_or_else(|| {
+            let cs: Vec<Candidate> = members.iter().filter_map(|m| m.2.clone()).collect();
+            self.busy_of(&*ctx, &cs, n.role)
+        });
+        let busy_at = |w: WorkerRef| busy.get(&w).copied().unwrap_or(now).max(now);
         let mut cands: Vec<(Candidate, f64)> = Vec::new();
         let mut dropped: Vec<RequestId> = Vec::new();
-        for (req, it) in &members {
-            match Self::refresh(&*ctx, req, it) {
+        for (req, it, refreshed) in &members {
+            match refreshed.clone() {
                 Some(c) => {
                     let key = match self.kind {
                         HybridKind::Jit => c.density(),
                         HybridKind::Admission => {
-                            let (chosen, key) = self.admission(&*ctx, &c, n.role, n.deadline, busy_until);
+                            let (chosen, key) = self.admission(&*ctx, &c, n.role, n.deadline, busy_at(c.src));
                             if !chosen {
                                 // Its value is no longer positive (review M5): not migrated.
                                 dropped.push(req.clone());
@@ -755,13 +781,24 @@ impl Hybrid {
             } else {
                 self.p.safety_s.min(pass_s).max(0.0)
             };
-            let (kept, pruned, starts) =
-                prune_to_deadline_after(cands, now, busy_until, n.deadline, margin, &itl_of, &est);
-            let starts = if initial {
-                starts
-            } else {
-                deadline_schedule_by(&kept, now, n.deadline, self.p.safety_s, &itl_of, &est)
-            };
+            // One schedule per source worker (its own replica queue), sharing the deadline: the
+            // engine admits each replica's copies on their own (round 5, #2).
+            let mut by_src: BTreeMap<WorkerRef, Vec<Candidate>> = BTreeMap::new();
+            for cd in cands {
+                by_src.entry(cd.src).or_default().push(cd);
+            }
+            let (mut kept, mut pruned, mut starts) = (Vec::new(), Vec::new(), Vec::new());
+            for (w, group) in by_src {
+                let (k, p, s) = prune_to_deadline_after(group, now, busy_at(w), n.deadline, margin, &itl_of, &est);
+                let s = if initial {
+                    s
+                } else {
+                    deadline_schedule_by(&k, now, n.deadline, self.p.safety_s, &itl_of, &est)
+                };
+                kept.extend(k);
+                pruned.extend(p);
+                starts.extend(s);
+            }
             (kept, pruned, starts)
         };
         for c in pruned {
@@ -861,7 +898,8 @@ impl Hybrid {
             // The oracle's own selection (rounds 2–3): a request finishing in place by the
             // deadline stays, and one whose replay beats its copy is replayed (the fallback).
             if let Some(c) = Self::refresh(&*ctx, req, &item) {
-                let (planned, _) = self.oracle_select(&*ctx, vec![c], n.role, n.deadline);
+                let busy = self.busy_of(&*ctx, std::slice::from_ref(&c), n.role);
+                let (planned, _) = self.oracle_select(&*ctx, vec![c], n.role, n.deadline, &busy);
                 if planned.is_empty() {
                     self.fallback(ctx, inst, req, dst, v.max_output_tokens, n.deadline);
                     return None;
@@ -937,9 +975,9 @@ impl RecoveryPolicy for Hybrid {
                 }
             }
         }
-        self.plan(ctx, it.inst, false);
+        self.plan(ctx, it.inst, false, None);
         if let Some(i) = adopted.filter(|&i| i != it.inst) {
-            self.plan(ctx, i, false);
+            self.plan(ctx, i, false, None);
         }
     }
 
@@ -978,7 +1016,7 @@ impl RecoveryPolicy for Hybrid {
                 if let Some(n) = self.notices.get_mut(&inst) {
                     n.replan_timer = false;
                 }
-                self.plan(ctx, inst, false);
+                self.plan(ctx, inst, false, None);
             }
             None => {}
         }

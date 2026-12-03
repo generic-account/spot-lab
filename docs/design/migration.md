@@ -126,7 +126,7 @@ F4 conclusions that hinge on max-gap must hold under `two_phase`.
 
 ### 3.4 Per-source queue and `two_phase`
 
-- **Queue.** The queue lives in the engine: per source replica, FIFO in `begin_migration` call order, with at most `max_concurrent_migrations_per_source` heads in flight (default **1**, swept {1, 2, 4, ∞}).
+- **Queue.** The queue lives in the engine: per source replica, FIFO in `begin_migration` call order, with at most `max_concurrent_migrations_per_source` heads in flight (default **1**, swept {1, 2, 4, ∞} for `migrate_all`; the hybrid policies support 1 only, §4.3).
   - Queued entries hold their top-up-able shell from `begin` and keep decoding until they are a head.
   - Pause ≈ the request's own transfer + ≤ 1 pass.
 - **`migration_mode = stop_and_copy | two_phase`.** In `two_phase`, the slot is held from phase-1 start:
@@ -166,6 +166,17 @@ At notice, `migrate` every running decode request of the instance, in value-dens
   - The first token counts only once the hand-off completes (patch 1).
   - `Engine::set_worker_deadline(w, t)` tags hand-offs leaving the noticed worker (§5).
 - **KV-less waiting decode requests** on a noticed decoder are evicted and rerouted at notice.
+- **As implemented (rounds 3–5).**
+  - One schedule per source replica (each has its own engine queue), all sharing the deadline. Each schedule's first start may not precede that replica's `busy_until`: when its next copy would first move bytes, by the engine's admission rule (a slot frees when a copy that has begun completes), projected by the flow model from the engine's current time.
+  - `est_k` = setup + the projected flow seconds once started (`Ctx::migration_after_projection`).
+  - A copy that has begun (frozen, or `two_phase` phase 1 in flight or done) is never re-planned or withdrawn.
+  - `oracle_admission` checks feasibility against the same per-replica `busy_until` as the plan.
+- **Supported only with `max_concurrent_migrations_per_source = 1`** (`jit_hybrid`, `admission_hybrid`, `oracle_admission`). The schedules are serial per source queue, so concurrent copies sharing a NIC are not modeled. run.v2 validation rejects any other value for these policies. The planner never gives them that axis: a spec sweeping it multiplies only `migrate_all`.
+- **Known limitations.**
+  - The wait for the source's pass boundary before a freeze (≤ 1 pass) is not projected; `safety_s` absorbs it.
+  - The `two_phase` delta is not projected: a phase-1-done copy holds its slot for 0 bytes.
+  - Copies requested in the same callback are not yet visible to the flow model. Destinations are spread over them by the policy's own ledger.
+  - Destination queueing is ignored in `ΔP_SLO` (§4.4).
 
 ### 4.4 `admission_hybrid` (SLO-valued)
 

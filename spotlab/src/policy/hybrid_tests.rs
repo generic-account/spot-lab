@@ -181,6 +181,8 @@ struct Mock {
     /// and each destination instance's rx, is free for a new copy (scripted by a test).
     tx_free_at: Time,
     rx_free_at: BTreeMap<InstanceId, Time>,
+    /// Per source worker (its own replica queue): when it is free for a new copy.
+    tx_free_w: BTreeMap<WorkerRef, Time>,
     /// Issued migrations whose flow has started (`migration_copying`).
     copying: Vec<RequestId>,
     /// A real IL flow model behind `migration_after_projection` (instead of `tx_free_at` /
@@ -324,7 +326,8 @@ impl Ctx for Mock {
             return Some(crate::driver::ctx::admitted_projection(a, 0.0));
         }
         let rx = self.worker_inst(dst).and_then(|i| self.rx_free_at.get(&i)).copied();
-        let start = self.now.max(self.tx_free_at).max(rx.unwrap_or(0.0));
+        let txw = self.tx_free_w.get(&src).copied().unwrap_or(0.0);
+        let start = self.now.max(self.tx_free_at).max(txw).max(rx.unwrap_or(0.0));
         Some((start, self.migration_after_estimate_s(bytes, src, dst)?))
     }
     fn migration_copying(&self, req: &RequestId) -> bool {
@@ -1055,13 +1058,13 @@ fn busy_until_is_the_flow_models_projection() {
         let fz = |t| MigrationKind::Frozen { t, bytes: 1_000_000_000, delta_bytes: 1_000_000_000 };
         h.on_migration(&mut m, &report(0, "a", da, fz(7.5)));
         h.on_migration(&mut m, &report(1, "b", db, fz(7.5)));
-        assert_eq!(h.busy_until(&m, InstanceId(0), Role::Aggregated, 500_000_000), free_at);
+        assert_eq!(h.busy_until(&m, WorkerRef(0), Role::Aggregated, 500_000_000), free_at);
         assert_eq!(!m.evicts.is_empty(), evicted, "free at {free_at}: {:?}", m.evicts);
         // The flow model reports the node free (an abort, a transient flow gone): so does the
         // policy, at once.
         m.tx_free_at = 0.0;
         h.cache.borrow_mut().clear(); // a new callback
-        assert_eq!(h.busy_until(&m, InstanceId(0), Role::Aggregated, 500_000_000), m.now);
+        assert_eq!(h.busy_until(&m, WorkerRef(0), Role::Aggregated, 500_000_000), m.now);
     }
 }
 
@@ -1202,7 +1205,92 @@ fn busy_until_and_pick_follow_the_real_flow_model() {
     assert_eq!(h.probe(&m, WorkerRef(0), Role::Aggregated, 1_000_000_000), Some(WorkerRef(3)));
     let none = BTreeMap::new();
     assert_eq!(h.pick(&m, WorkerRef(0), Role::Aggregated, 1_000_000_000, 1, &none), Some(WorkerRef(3)));
-    assert!((h.busy_until(&m, InstanceId(0), Role::Aggregated, 1_000_000_000) - 10.0).abs() < 1e-9);
+    assert!((h.busy_until(&m, WorkerRef(0), Role::Aggregated, 1_000_000_000) - 10.0).abs() < 1e-9);
     // The schedule's copy estimate is the flow time once started (1 s), not the queue wait.
     assert!((h.est(&m, WorkerRef(0), Some(WorkerRef(3)), 1_000_000_000) - 1.0).abs() < 1e-9);
+}
+
+/// Round 5, #1: a copy whose flow has started (`two_phase` phase 1: issued, not frozen, and no
+/// event yet) is ahead of the rest in `busy_until` and is never re-planned: a re-plan neither
+/// charges it twice nor withdraws it.
+#[test]
+fn replan_never_withdraws_a_copy_that_has_started() {
+    let mut m = Mock::new(30.0);
+    m.step_s = f64::INFINITY; // no growth
+    m.add(running("a", 4000, 10, 0.0), 5_000_000_000);
+    m.add(running("b", 1000, 10, 0.0), 2_000_000_000);
+    let p = MigrateParams {
+        replan_s: 2.0,
+        ..params(1.0)
+    };
+    let mut h = policy(HybridKind::Jit, p, f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 30.0);
+    // a starts at 22 (5 s), b at 27 (2 s); re-plans every 2 s.
+    loop {
+        m.timers.sort_by(|x, y| x.0.total_cmp(&y.0));
+        if m.timers.first().is_none_or(|t| t.0 > 24.5) {
+            break;
+        }
+        fire_next(&mut h, &mut m);
+        if m.migrated() == vec!["a"] && m.copying.is_empty() {
+            // Phase 1 of a runs 22..27 and holds the queue's slot.
+            m.copying.push(RequestId("a".into()));
+            m.tx_free_at = 27.0;
+        }
+    }
+    assert!(m.now >= 24.0, "a re-plan ran after a started: {}", m.now);
+    assert_eq!(m.migrated(), vec!["a"]);
+    assert!(m.cancels.is_empty(), "{:?}", m.cancels);
+    assert!(m.evicts.is_empty(), "{:?}", m.evicts);
+    // b still starts after a's phase 1.
+    while fire_next(&mut h, &mut m) {}
+    assert_eq!(m.migrated(), vec!["a", "b"]);
+}
+
+/// Round 5, #2: each source worker (replica) has its own queue: a request on a replica whose
+/// queue is free is scheduled against that queue, not against another replica's busy one, and
+/// one on a busy replica falls back.
+#[test]
+fn busy_until_is_per_source_replica() {
+    for (busy_w, kept) in [(WorkerRef(0), true), (WorkerRef(4), false)] {
+        let mut m = Mock::new(5.0);
+        m.step_s = f64::INFINITY;
+        m.workers.insert(InstanceId(0), vec![WorkerRef(0), WorkerRef(4)]);
+        m.tx_free_w.insert(busy_w, 10.0);
+        m.bytes.insert(RequestId("r1".into()), 1_000_000_000);
+        m.reqs.entry(WorkerRef(4)).or_default().push(running("r1", 1000, 10, 0.0));
+        let mut h = policy(HybridKind::Jit, params(1.0), f64::INFINITY, vec![]);
+        h.on_notice(&mut m, InstanceId(0), 5.0);
+        while fire_next(&mut h, &mut m) {}
+        if kept {
+            assert_eq!(m.migrated(), vec!["r1"], "worker 4's queue is free");
+            assert!(m.evicts.is_empty());
+        } else {
+            assert!(m.migrated().is_empty(), "worker 4's queue is busy past the deadline");
+            assert_eq!(m.evicted(), vec!["r1"]);
+        }
+    }
+}
+
+/// Round 5, #4: the oracle's feasibility uses the plan's own `not_before`. A transient hand-off
+/// holds the source NIC until 5: of a (5 s) and b (3 s), only b fits before 10 − 1, so the oracle
+/// selects b (not [a, b], which the plan would then prune to nothing).
+#[test]
+fn oracle_feasibility_waits_for_busy_until() {
+    let mut m = Mock::new(10.0);
+    m.step_s = 1e9;
+    m.tx_free_at = 5.0;
+    m.add(running("a", 4000, 10, 0.0), 5_000_000_000);
+    m.add(running("b", 1000, 10, 0.0), 3_000_000_000);
+    m.targets.insert(RequestId("a".into()), 100_000);
+    m.targets.insert(RequestId("b".into()), 100_000);
+    let p = MigrateParams {
+        lambda: f64::INFINITY,
+        ..params(1.0)
+    };
+    let mut h = policy(HybridKind::Oracle, p, f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 10.0);
+    assert_eq!(m.evicted(), vec!["a"]);
+    while fire_next(&mut h, &mut m) {}
+    assert_eq!(m.migrated(), vec!["b"]);
 }

@@ -770,6 +770,19 @@ def test_migrate_all_params_are_candidate_axes(tmp_path):
     assert all("policy" not in cfg for cfg in cfgs if cfg["candidate"]["policy"] == "drain")
     bad = _spec_with(tmp_path, 'policy = ["drain"]', 'policy = ["migrate_all"]\nmigration_mode = ["live"]',
                      name="bad.toml")
+    # The hybrid policies support max_concurrent_migrations_per_source = 1 only: they never take
+    # the axis (each keeps the default 1), so no hybrid candidate carries another value.
+    hy = _spec_with(tmp_path, 'policy = ["drain"]',
+                    'policy = ["migrate_all", "jit_hybrid", "admission_hybrid", "oracle_admission"]\n'
+                    'max_concurrent_migrations_per_source = [1, 2, "inf"]', name="hy.toml")
+    sh = P.load_spec(hy)
+    hc = [c for c in P.enumerate_candidates(sh, P.build_context(sh, _opts(tmp_path))) if c.feasible]
+    by = {}
+    for c in hc:
+        by.setdefault(c.table["policy"], []).append(c)
+    assert len(by["migrate_all"]) == 3 * len(by["jit_hybrid"]) > 0
+    for pol in ("jit_hybrid", "admission_hybrid", "oracle_admission"):
+        assert all("max_concurrent_migrations_per_source" not in c.table.get("policy_params", {}) for c in by[pol])
     sb = P.load_spec(bad)
     with pytest.raises(P.PlanError, match="migration_mode"):
         P.enumerate_candidates(sb, P.build_context(sb, _opts(tmp_path)))

@@ -41,12 +41,16 @@ MIGRATION_PARAMS = ("max_concurrent_migrations_per_source", "migration_mode", "m
 
 # The parameters each migration policy reads: a swept parameter multiplies only the candidates of
 # the policies that read it (so e.g. a lambda axis does not duplicate jit_hybrid candidates).
+# The hybrid policies support max_concurrent_migrations_per_source = 1 only (run.v2 rejects any
+# other value for them; docs/design/migration.md §4): they do not take that axis, so a spec that
+# sweeps it never generates a hybrid candidate with another value (each takes the default, 1).
 _MIGRATION_BASE = MIGRATION_PARAMS[:5]
+_HYBRID_BASE = tuple(k for k in _MIGRATION_BASE if k != "max_concurrent_migrations_per_source")
 POLICY_PARAMS = {
     "migrate_all": _MIGRATION_BASE,
-    "jit_hybrid": _MIGRATION_BASE + ("replan_s",),
-    "admission_hybrid": _MIGRATION_BASE + ("replan_s", "lambda"),
-    "oracle_admission": _MIGRATION_BASE + ("replan_s", "lambda"),
+    "jit_hybrid": _HYBRID_BASE + ("replan_s",),
+    "admission_hybrid": _HYBRID_BASE + ("replan_s", "lambda"),
+    "oracle_admission": _HYBRID_BASE + ("replan_s", "lambda"),
 }
 
 

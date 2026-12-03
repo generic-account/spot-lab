@@ -430,7 +430,7 @@ policy = ["drain", "replay", "overprovision_fallback"]   # + "migrate_all" | "ji
 replace_at = ["kill", "notice"]      # optional candidate dimension; drain / replay / the migration policies only
 # migration-policy parameters, each an optional per-candidate axis ([search] or every role's table; absent = run.v2
 # defaults); a parameter multiplies only the policies that read it:
-# max_concurrent_migrations_per_source = [1]   # integer >= 1 | "inf"
+# max_concurrent_migrations_per_source = [1]   # integer >= 1 | "inf"  (migrate_all only; the hybrids support 1 only)
 # migration_mode = ["stop_and_copy"]           # | "two_phase"
 # migration_setup_s = [0.005]
 # safety_s = [1.0]

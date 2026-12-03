@@ -879,8 +879,25 @@ impl Flows {
     /// with every live transfer until it completes. Returns, per pending
     /// transfer, when it enters, first moves bytes, and completes. More
     /// contention only delays completions, so only delays admissions.
+    /// Projected from the flows' own clock; see [`Self::project_admission_at`].
     pub fn project_admission(
         &self,
+        active: &dyn Fn(&str) -> bool,
+        slots: usize,
+        pending: &[PendingFlow],
+    ) -> Vec<Admitted> {
+        self.project_admission_at(self.now, active, slots, pending)
+    }
+
+    /// SPOTLAB: patch 8 (round 5). [`Self::project_admission`] of transfers
+    /// requested at `at` (a caller's clock, e.g. the engine's, which may be
+    /// ahead of the flows' own: their progress is lazy between advances).
+    /// The in-flight transfers are first run forward from the flows' clock to
+    /// `max(at, now)` (what an `advance` there would do, completions
+    /// included), read-only; then the pending ones are admitted from there.
+    pub fn project_admission_at(
+        &self,
+        at: f64,
         active: &dyn Fn(&str) -> bool,
         slots: usize,
         pending: &[PendingFlow],
@@ -889,6 +906,7 @@ impl Flows {
         let slots = slots.max(1);
         let seeds: Vec<&[EdgeId]> = pending.iter().map(|p| p.path.as_slice()).collect();
         let mut pr = self.projection(&seeds, &|id, _| active(id));
+        self.proj_until(&mut pr, self.now, at);
         let none = Admitted {
             enter: f64::INFINITY,
             flowing: f64::INFINITY,
@@ -899,7 +917,7 @@ impl Flows {
         let mut held = pr.fl.iter().filter(|f| f.own).count();
         let mut q = 0;
         let mut ended = 0;
-        let mut t = self.now;
+        let mut t = self.now.max(at);
         while ended < n {
             while q < n && held < slots {
                 let p = &pending[q];
@@ -1079,6 +1097,37 @@ impl Flows {
             fl.sort_by(|a, b| fill_order(p, (a.class, a.deadline, &a.id), (b.class, b.deadline, &b.id)));
         }
         Projection { edges, fl, map }
+    }
+
+    /// Run a projection forward from `t` to `at` with no arrivals: the
+    /// transfers completing on the way are removed, the rest progress to
+    /// `at` (latency first, then bytes at their rates).
+    fn proj_until(&self, pr: &mut Projection, mut t: f64, at: f64) {
+        while t < at && !pr.fl.is_empty() {
+            let rates = self.proj_rates(pr);
+            let dt = pr
+                .fl
+                .iter()
+                .zip(&rates)
+                .filter_map(|(f, &r)| f.time_to_done(r))
+                .fold(f64::INFINITY, f64::min);
+            if t + dt <= at {
+                if let Some((d, _)) = proj_step(&mut pr.fl, &rates, t) {
+                    t += d;
+                    continue;
+                }
+            }
+            let span = at - t;
+            for (f, &r) in pr.fl.iter_mut().zip(&rates) {
+                let l = f.latency.min(span);
+                f.latency -= l;
+                let left = span - l;
+                if left > 0.0 && r > 0.0 && r.is_finite() {
+                    f.bytes = (f.bytes - r * left).max(0.0);
+                }
+            }
+            break;
+        }
     }
 
     /// Where `f` goes in fill order.
@@ -2588,6 +2637,54 @@ mod tests {
                         "{mode:?} seed {seed} pending {i}: projected {a:?}, real end {real}"
                     );
                     assert!(a.enter <= a.flowing && a.flowing <= a.end, "{a:?}");
+                }
+            }
+        }
+    }
+
+    /// Round 5, #5: a projection requested at a caller's clock ahead of the
+    /// flows' own (lazy progress, no advance since) equals the projection of
+    /// flows actually advanced there (at each completion on the way, as the
+    /// engine does).
+    #[test]
+    fn project_admission_at_a_later_clock_matches_an_advance_there() {
+        for mode in MODES {
+            for seed in 1..=40u64 {
+                let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+                let ne = 3 + rng.below(5) as usize;
+                let mut f = random_edges(&mut rng, ne, 2);
+                f.set_sharing(policy(mode)).unwrap();
+                for k in 0..(1 + rng.below(6) as usize) {
+                    random_submit(&mut rng, &mut f, k, 0.0);
+                }
+                for k in 0..rng.below(3) as usize {
+                    let dst = 1 + rng.below(ne as u64 - 1) as usize;
+                    mig(&mut f, &format!("rec:mig:o{k}:0"), &[0, dst], 1 + rng.below(1500), None, 3);
+                }
+                f.advance(0.0);
+                let span = f.next_completion_delay().unwrap_or(1.0);
+                let at = (0.2 + 2.5 * rng.unit()) * span;
+                let slots = 1 + rng.below(2) as usize;
+                let dst = 1 + rng.below(ne as u64 - 1) as usize;
+                let pending = [pend(&[0, dst], 1.0 + rng.below(1500) as f64, None, FlowClass::Rec, Some(100.0))];
+                let lazy = f.project_admission_at(at, &is_mig3, slots, &pending)[0];
+                // The engine's clock: an advance at each completion, then at `at`.
+                let mut g = f.clone();
+                while let Some(d) = g.next_completion_delay() {
+                    if g.now() + d >= at {
+                        break;
+                    }
+                    let t = g.now() + d;
+                    g.advance(t);
+                }
+                g.advance(at);
+                let real = g.project_admission(&is_mig3, slots, &pending)[0];
+                assert!(lazy.enter >= at - 1e-9, "{mode:?} seed {seed}: {lazy:?}");
+                for (a, b) in [(lazy.enter, real.enter), (lazy.end, real.end)] {
+                    assert!(
+                        (a - b).abs() <= 1e-6 * b.abs().max(1.0) || (a.is_infinite() && b.is_infinite()),
+                        "{mode:?} seed {seed} at {at}: {lazy:?} vs advanced {real:?}"
+                    );
                 }
             }
         }
