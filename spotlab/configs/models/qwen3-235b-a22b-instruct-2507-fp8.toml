@@ -1,0 +1,22 @@
+# Qwen/Qwen3-235B-A22B-Instruct-2507-FP8:
+# https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json
+# Approximate active/resident weights as one FP8 stream, as in the earlier Qwen3 model.
+# IL uses logical KV bytes across all four heads (192,512 B/token).
+# TP8 physically stores one head per rank (48,128 B/stored token), at both DCP sizes.
+name = "Qwen3-235B-A22B-Instruct-2507-FP8"
+hidden_dim = 4096
+max_seq_len = 262144
+attention_precision = "bf16"
+
+[[weights]]
+precision = "fp8"
+active_params = 22000000000
+resident_params = 235000000000
+
+[[layers]]
+kind = "attention"
+count = 94
+heads = 64
+head_dim = 128
+kv_heads = 4
+kv_precision = "bf16"
