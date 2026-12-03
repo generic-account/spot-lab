@@ -25,6 +25,7 @@ SpotLab is a CPU-only, trace-driven simulator for the economics of LLM inference
    - Pushing branches and main to `origin` (private GitHub) is allowed. No tags or releases unless the user asks. `upstream` is Doubleword Inference Lab.
    - Commit messages end with the attribution lines the session provides.
    - Never commit `Network_Project-1-1.pdf` (the proposal) or `data/` (gitignored).
+   - Before merging an agent branch, check it adds no symlinks: `git diff --diff-filter=A --name-only main...BRANCH | xargs -r git ls-tree BRANCH | grep ^120000`. A committed `third_party` link once replaced the main checkout's AISim directory on merge.
 6. **Credits.** The user is credit-conscious. Prefer finishing in-flight work over starting new threads. Stop idle or finished agents, including ones whose leftover shells are still running. Pause non-critical design or research agents when asked.
 7. **Raise decisions; don't block on them.** Make sensible defaults, say what you chose, and let the user override.
 
