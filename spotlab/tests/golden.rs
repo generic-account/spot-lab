@@ -13,8 +13,9 @@
 //! Per fixture, the run uses the real binary, from the repo root (fixture paths are
 //! repo-relative): `summary.json`, `instances.jsonl`, `instance_events.jsonl`, `manifest.json`
 //! (stored without the volatile `commits` and `il_patches`), and the legacy
-//! `requests` / `sessions` / `flows` `.jsonl.zst`. The driver's ordering trace (`trace.txt.zst`)
-//! comes from a second, in-process run of the same config through the library with the trace on.
+//! `requests` / `sessions` / `flows` `.jsonl.zst`. The driver's ordering trace (`trace.txt.zst`,
+//! iteration runs folded by [`condense_trace`]) comes from a second, in-process run of the same
+//! config through the library with the trace on.
 //! `timing.json` is volatile and not stored; `run.toml` must equal the fixture file.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -117,10 +118,40 @@ fn run_fixture(name: &str, out: &Path) -> f64 {
     let m = json_file(&out.join("manifest.json"));
     assert_eq!(m["consumed"]["releases"], r.driver.consumed_releases(), "{name}: releases");
     assert_eq!(m["consumed"]["pool_events"], r.driver.consumed_pool_events(), "{name}: events");
-    let mut trace = r.driver.trace.join("\n");
-    trace.push('\n');
-    std::fs::write(out.join("trace.txt"), trace).unwrap();
+    std::fs::write(out.join("trace.txt"), condense_trace(&r.driver.trace)).unwrap();
     wall
+}
+
+/// The ordering trace with each run of consecutive `engine:Iteration@t` lines (~99% of it,
+/// incompressible f64 times) folded into one line: count, first and last time, and an FNV-1a
+/// hash of the folded lines. Exact (up to hash collisions), and ~100× smaller.
+fn condense_trace(lines: &[String]) -> String {
+    const IT: &str = "engine:Iteration@";
+    let mut out = String::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if !lines[i].starts_with(IT) {
+            out += &lines[i];
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        let j = i + lines[i..].iter().take_while(|l| l.starts_with(IT)).count();
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for l in &lines[i..j] {
+            for b in l.bytes().chain(std::iter::once(b'\n')) {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        out += &format!(
+            "engine:Iteration x{} [{}, {}] fnv={h:016x}\n",
+            j - i,
+            &lines[i][IT.len()..],
+            &lines[j - 1][IT.len()..]
+        );
+        i = j;
+    }
+    out
 }
 
 fn json_file(p: &Path) -> Value {
