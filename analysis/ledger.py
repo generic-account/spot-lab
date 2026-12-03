@@ -54,7 +54,7 @@ def candidate_columns(cand: dict, roles: Optional[dict] = None) -> dict:
         rc = cand.get(role)
         if not rc:
             continue
-        for k in ("instance_type", "tp", "ep", "replicas", "spot_fraction", "standby", "standby_market"):
+        for k in ("instance_type", "tp", "ep", "pp", "replicas", "spot_fraction", "standby", "standby_market"):
             if k in rc:
                 out[f"{role}_{k}"] = rc[k]
         if roles is not None:

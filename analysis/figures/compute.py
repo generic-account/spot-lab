@@ -1,6 +1,6 @@
 """Tables behind the figures and the Markdown report (one implementation, so both agree).
 
-All cost ratios are ratios of sums over replications (arch §7.1); latency quantiles come from
+All cost ratios are ratios of sums over replications (arch §7.1); latency quantiles use complete request tables where available or
 merged histograms; CIs are replication CIs (delta-method t for J, paired bootstrap for regret).
 Every table carries an ``estimator`` label (``direct`` = §6.3 long-horizon, ``first-order`` =
 §6.4) and, where it applies, ``measured_frac`` (share of priced work inside AISim's measured
@@ -19,6 +19,7 @@ import pandas as pd
 
 from .. import estimators as E
 from .. import hist as H
+from .. import outputs as O
 from ..stats import mean_ci_t, ratio_ci_delta
 from .context import Context, policy_short
 
@@ -37,6 +38,30 @@ def _lat(g: pd.DataFrame, metric: str, q: float) -> float:
     if col not in g.columns:
         return math.nan
     return H.quantile(H.merge(json.loads(s) if isinstance(s, str) else {} for s in g[col]), q)
+
+
+def request_latency(req: pd.DataFrame, metrics) -> dict:
+    """Quantiles of counted completed requests, using the same population as summary.hist."""
+    completed = req.loc[req["counted"].fillna(False) & req["status"].eq("completed")]
+    return {f"{metric}_p{round(q * 100)}": completed[f"{metric}_s"].astype(float).quantile(q)
+            for metric, q in metrics}
+
+
+def _latencies(rows: pd.DataFrame, metrics) -> tuple[dict, str]:
+    paths = rows.get("run_dir")
+    if paths is not None and all(isinstance(p, str) for p in paths):
+        dirs = [Path(p) for p in paths]
+        def available(path):
+            if (path / "outputs.json").is_file():
+                return (path / "requests.parquet").is_file()
+            return (path / "requests.jsonl.zst").is_file()
+
+        if all(map(available, dirs)):
+            cols = ["counted", "status", *dict.fromkeys(f"{metric}_s" for metric, _ in metrics)]
+            frames = [O.load_requests(path, columns=cols) for path in dirs]
+            if all(not frame.empty for frame in frames):
+                return request_latency(pd.concat(frames, ignore_index=True), metrics), "request records"
+    return {f"{metric}_p{round(q * 100)}": _lat(rows, metric, q) for metric, q in metrics}, "summary histograms"
 
 
 def _cached(ctx: Context, key: str, fn):
@@ -60,14 +85,15 @@ def cand_cell_table(ctx: Context, rows: pd.DataFrame, estimator: str) -> pd.Data
         gross = float((g["cost"] + g.get("bill_refunded", 0.0)).sum())
         losses = float(g["provider_losses"].mean()) if "provider_losses" in g else math.nan
         cycles = float(pd.to_numeric(g["meta_regime_cycles"], errors="coerce").iloc[0]) if "meta_regime_cycles" in g else math.nan
+        latency, method = _latencies(g, (("ttft", 0.5), ("ttft", 0.99), ("e2e", 0.99),
+                                         ("tpot", 0.99), ("max_gap", 0.99)))
         rec = {"cell": cell, "cand": cand, "estimator": estimator, "n_reps": len(g), "J": est.value, "J_lo": est.lo,
                "J_hi": est.hi, "J_gross": gross / n if n > 0 else math.nan,
                "refunded_share": float(g.get("bill_refunded", pd.Series(0.0)).sum()) / gross if gross > 0 else math.nan,
                "Q": E.Q_of(g, slo), "losses_per_rep": losses, "regime_cycles": cycles,
-               "realized_hazard": float(np.nanmean(pd.to_numeric(g.get("realized_hazard"), errors="coerce"))) if "realized_hazard" in g else math.nan,
+               "realized_hazard": float(pd.to_numeric(g["realized_hazard"], errors="coerce").mean()) if "realized_hazard" in g else math.nan,
                "measured_frac": float(pd.to_numeric(g["measured_frac"], errors="coerce").mean()) if "measured_frac" in g else math.nan,
-               "ttft_p50": _lat(g, "ttft", 0.5), "ttft_p99": _lat(g, "ttft", 0.99), "e2e_p99": _lat(g, "e2e", 0.99),
-               "tpot_p99": _lat(g, "tpot", 0.99), "max_gap_p99": _lat(g, "max_gap", 0.99),
+               **latency, "latency_method": method,
                "cost_per_rep": float(g["cost"].mean())}
         rec["usable"] = bool(losses >= E.LH_MIN_LOSSES and math.isfinite(cycles) and cycles >= E.LH_MIN_CYCLES)
         for o in ctx.ttft_overheads:
@@ -399,10 +425,16 @@ def pairs(ctx: Context) -> pd.DataFrame:
         rec = {"pair_id": pid, "k": int(e["k"]), "cand": e["cand"], "cell": e["cell"], "split": e["split"],
                "dC": e["cost"] - b["cost"], "dN": e[n_col] - b[n_col],
                "dFail": (e["n_counted"] - e[n_col]) - (b["n_counted"] - b[n_col])}
-        for m in ("ttft", "max_gap", "e2e"):
-            qe = H.quantile(json.loads(e[f"hist_{m}"]), 0.99)
-            qb = H.quantile(json.loads(b[f"hist_{m}"]), 0.99)
-            rec[f"d_{m}_p99"] = qe - qb
+        metrics = tuple((m, 0.99) for m in ("ttft", "max_gap", "e2e"))
+        event_latency, event_method = _latencies(e.to_frame().T, metrics)
+        base_latency, base_method = _latencies(b.to_frame().T, metrics)
+        rec["latency_method"] = event_method if event_method == base_method else "summary histograms"
+        for metric, q in metrics:
+            key = f"{metric}_p99"
+            if event_method == base_method:
+                rec[f"d_{key}"] = event_latency[key] - base_latency[key]
+            else:
+                rec[f"d_{key}"] = _lat(e.to_frame().T, metric, q) - _lat(b.to_frame().T, metric, q)
         for a in ("family", "policy_variant", "net_variant", "standby_n"):
             rec[a] = e.get(a)
         out.append(rec)
@@ -648,6 +680,14 @@ def overlap_gap(ctx: Context) -> pd.DataFrame:
     return m
 
 
+def bill_reconciliation(role: pd.DataFrame, fleet: pd.DataFrame, cost: float) -> bool:
+    """Compare the final attributed bill with the recorded total."""
+    role_in = role.loc[role["in_window"]]
+    fleet_in = fleet.loc[fleet["in_window"]]
+    attributed = role_in["cost_total_usd"].sum() + fleet_in["transfer_usd"].sum()
+    return not role_in.empty and not fleet_in.empty and bool(np.isclose(attributed, cost, rtol=1e-9, atol=1e-9))
+
+
 def invariants(ctx: Context) -> pd.DataFrame:
     """Ledger-level accounting invariants (arch §9) on ok rows."""
     r = ctx.ok
@@ -673,6 +713,21 @@ def invariants(ctx: Context) -> pd.DataFrame:
     if len(ff) and "provider_losses" in ff:
         rows.append({"invariant": "failure-free runs have no provider losses", "runs": len(ff),
                      "pass": int((ff["provider_losses"] == 0).sum()), "fail": int((ff["provider_losses"] != 0).sum())})
+    checks = []
+    if "run_dir" in r:
+        for row in r.itertuples():
+            directory = getattr(row, "run_dir", None)
+            if not isinstance(directory, str) or pd.notna(getattr(row, "rebilled_from", None)):
+                continue
+            path = Path(directory)
+            if (path / "outputs.json").is_file():
+                role = O.load_timeseries(path, "role", columns=["in_window", "cost_total_usd"])
+                fleet = O.load_timeseries(path, "fleet", columns=["in_window", "transfer_usd"])
+                if not role.empty and not fleet.empty:
+                    checks.append(bill_reconciliation(role, fleet, row.cost))
+    if checks:
+        rows.append({"invariant": "final_bill_split.v1 + transfers = window cost",
+                     "runs": len(checks), "pass": sum(checks), "fail": len(checks) - sum(checks)})
     return pd.DataFrame(rows)
 
 

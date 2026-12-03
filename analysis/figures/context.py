@@ -27,7 +27,7 @@ import hashlib
 import json
 import math
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
@@ -75,7 +75,7 @@ def find_plan_dir(p: Path) -> Optional[Path]:
     return None
 
 
-def load(paths: Sequence[Path]) -> tuple:
+def load(paths: Sequence[Path], plan_dir: Optional[Path] = None) -> tuple:
     """(ledger DataFrame, sources [{path, kind, sha256|n_rows}], plan_dir or None)."""
     frames, sources, plan = [], [], None
     for p in map(Path, paths):
@@ -85,9 +85,11 @@ def load(paths: Sequence[Path]) -> tuple:
             plan = plan or find_plan_dir(p.parent)
         elif p.is_dir():
             rd = resolve_runs_dir(p)
-            df = L.build(rd)
-            sources.append({"path": str(rd), "kind": "runs_dir", "n_rows": len(df)})
-            plan = plan or find_plan_dir(p)
+            df = L.build(rd, plan_dir=plan_dir)
+            local_plan = plan_dir or find_plan_dir(p)
+            sources.append({"path": str(rd), "kind": "runs_dir", "n_rows": len(df),
+                            "plan_dir": str(local_plan) if local_plan else None})
+            plan = plan or local_plan
         else:
             raise FileNotFoundError(f"{p}: not a ledger .parquet or runs directory")
         df["source"] = str(p)
@@ -261,6 +263,12 @@ class Context:
     ledger_path: Optional[str] = None
     _cache: Dict[str, object] = field(default_factory=dict)
 
+    def with_data(self, data: Optional[pd.DataFrame]) -> Context:
+        """Use a prepared ledger frame with fresh computations and the same figure options."""
+        if data is None:
+            return self
+        return replace(self, df=enrich(data), _cache={})
+
     @property
     def ok(self) -> pd.DataFrame:
         return self.df[self.df["status"].map(str).eq("ok")] if len(self.df) else self.df
@@ -273,6 +281,20 @@ class Context:
         if prefer_split and len(r) and (r["split"] == prefer_split).any():
             return r[r["split"] == prefer_split], prefer_split
         return r, ("all splits (no held-out replications)" if prefer_split else "all splits")
+
+    def slo_definitions(self) -> list:
+        from ..outputs import slo_params
+
+        if "slo_definitions" not in self._cache:
+            definitions = set()
+            for directory in self.ok.get("run_dir", pd.Series(dtype=str)).dropna().unique():
+                if self.slo:
+                    try:
+                        definitions.add(slo_params(directory, self.slo))
+                    except KeyError:
+                        continue
+            self._cache["slo_definitions"] = sorted(definitions)
+        return self._cache["slo_definitions"]
 
     def provenance(self, figure: str, title: str, panels: Dict[str, dict], extra: dict = None) -> dict:
         st = [p.get("status") for p in panels.values()]
@@ -290,11 +312,17 @@ class Context:
             "data_root": str(self.data_root) if self.data_root else None,
             "filters": list(self.filters),
             "slo": self.slo,
+            "slo_definitions": [dict(zip(("ttft_base_s", "ttft_per_input_token_s", "tpot_max_s", "max_gap_s"),
+                                         (v if math.isfinite(v) else "unbounded" for v in definition)))
+                                for definition in self.slo_definitions()],
             "q_min": self.q_min,
             "resamples": self.resamples,
             "ttft_overheads_s": list(self.ttft_overheads),
             "n_rows": int(len(self.df)),
             "n_ok": int(len(self.ok)),
+            "runs": self.ok.reindex(columns=["run_id", "planner_key", "run_dir"]).astype(object)
+                .where(lambda f: f.notna(), None).drop_duplicates().to_dict("records"),
+            "cost_model": "vLLM 0.32-class",
             "generated_by": "python -m analysis figures",
             **self.git,
         }
@@ -307,7 +335,7 @@ def build_context(paths: Sequence[Path], *, slo: Optional[str] = None, q_min: fl
                   resamples: int = 2000, plan_dir: Optional[Path] = None, data_root: Optional[Path] = None,
                   pareto_hazards=None, refstats=None, analytic_rk: bool = False, ledger_out: Optional[Path] = None,
                   ttft_overheads=(0.0, 0.3)) -> Context:
-    raw, sources, plan = load(paths)
+    raw, sources, plan = load(paths, plan_dir)
     ledger_path = None
     if ledger_out is not None and len(raw):
         L.write(raw, ledger_out)
@@ -327,8 +355,18 @@ def build_context(paths: Sequence[Path], *, slo: Optional[str] = None, q_min: fl
 
 def write_sidecar(out_dir: Path, name: str, prov: dict) -> Path:
     p = out_dir / f"{name}.json"
-    p.write_text(json.dumps(prov, indent=1, sort_keys=True, default=_jsonable) + "\n")
+    p.write_text(json.dumps(_finite_json(prov), indent=1, sort_keys=True, default=_jsonable, allow_nan=False) + "\n")
     return p
+
+
+def _finite_json(value):
+    if isinstance(value, dict):
+        return {k: _finite_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_json(v) for v in value]
+    if value is pd.NA or (isinstance(value, (float, np.floating)) and not np.isfinite(value)):
+        return None
+    return value
 
 
 def _jsonable(x):
