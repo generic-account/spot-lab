@@ -191,9 +191,10 @@ def add_columns(df: pd.DataFrame, overheads: Iterable[float] = DEFAULT_OVERHEADS
             if run_dir not in v1_counts:
                 v1_counts[run_dir] = counts_from_outputs(run_dir, overheads, bounds)
             rich = v1_counts[run_dir]
-        if rich and set(rich) == set(bounds) and all(
-            rich[L][0.0] == r.get(f"n_slo__{L}") for L in bounds
-        ):
+        # A v1 recount that disagrees with the summary at o = 0 is flagged, never dropped silently.
+        v1_bad = [L for L in bounds if L not in rich or rich[L].get(0.0) != r.get(f"n_slo__{L}")] if rich else []
+        v1_flag = f"outputs.v1 o=0 mismatch vs summary for {v1_bad}; fell back" if v1_bad else None
+        if rich and not v1_bad:
             res = rich
             method = EXACT
             df.at[i, "ttft_overhead_check"] = "ok (outputs.v1)"
@@ -205,6 +206,9 @@ def add_columns(df: pd.DataFrame, overheads: Iterable[float] = DEFAULT_OVERHEADS
         else:
             res = from_histogram(r, overheads, bounds)
             method = APPROX
+        if v1_flag:
+            prior = df.at[i, "ttft_overhead_check"]
+            df.at[i, "ttft_overhead_check"] = f"{v1_flag} ({prior})" if isinstance(prior, str) else v1_flag
         for L, m in res.items():
             for o, n in m.items():
                 df.at[i, col(L, o)] = n

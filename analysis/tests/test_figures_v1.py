@@ -1,6 +1,9 @@
 """Numeric checks of the report and exploratory figure inputs."""
 from pathlib import Path
 
+import json
+
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -24,7 +27,12 @@ def test_throughput_cost_and_latency(frames):
     points = explore.frontier_data(frames["requests"], frames["fleet"], runs).set_index(KEY)
     a, b = [runs.loc[runs["planner_key"].eq(pk), KEY].iloc[0] for pk in ("pk_a", "pk_b")]
     assert points.loc[a, "tok_s_per_gpu"] == pytest.approx(3393 / (70 * 4))
-    assert points.loc[a, "input_plus_committed_tok_s_per_gpu"] == pytest.approx((523200 + 3393) / 280)
+    # Input tokens whose first token falls in [t_warm, t_end) = [25, 95), as committed output.
+    raw = O.load_requests(RUNS / "a0000000000000a1")
+    first = raw["release_s"] + raw["ttft_s"]
+    window_input = raw.loc[first.ge(25) & first.lt(95), "input_tokens"].sum()
+    assert points.loc[a, "window_input_tokens"] == window_input
+    assert points.loc[a, "input_plus_committed_tok_s_per_gpu"] == pytest.approx((window_input + 3393) / 280)
     assert points.loc[b, "user_tok_s_p50"] == pytest.approx(1 / 0.030)
     assert points.loc[b, "usd_per_m_output_tokens"] == pytest.approx(1e6 * 1.5788888888888888 / 200)
     latency = explore.latency_data(frames["requests"], frames["fleet"], frames["role"], runs).set_index(KEY)
@@ -98,3 +106,128 @@ def test_v1_session_overhead_respects_session_mask_and_draw():
     assert counts == {0.0: 1, 1.0: 0}
     lat = compute.request_latency(req, [("ttft", .99), ("tpot", .5)])
     assert lat == pytest.approx({"ttft_p99": 0.45, "tpot_p50": 0.03})
+
+
+def _group(frames, keys):
+    runs = frames["runs"]
+    meta = runs.loc[runs["planner_key"].isin(keys)].assign(gpus=4)
+    return meta, {k: v for k, v in frames.items() if k != "runs"}
+
+
+def test_input_tokens_restricted_to_window(frames):
+    meta, f = _group(frames, ["pk_a"])
+    raw = O.load_requests(RUNS / "a0000000000000a1")
+    windowed = explore.window_input_tokens(f["requests"], f["fleet"]).iloc[0]
+    completed = raw.loc[raw["counted"] & raw["status"].eq("completed"), "input_tokens"].sum()
+    first = raw["release_s"] + raw["ttft_s"]
+    assert windowed == raw.loc[first.ge(25) & first.lt(95), "input_tokens"].sum()
+    assert windowed != completed  # the release-cohort definition differs from the commit window
+    # Shifting every first token out of the window removes all input tokens.
+    late = f["requests"].assign(release_s=f["requests"]["release_s"] + 1000)
+    assert explore.window_input_tokens(late, f["fleet"]).iloc[0] == 0
+
+
+def test_standby_gpus_in_second_denominator(frames):
+    meta, f = _group(frames, ["pk_a"])
+    meta = meta.assign(aggregated_tp=2, aggregated_pp=1)
+    role = f["role"].copy()
+    role.loc[role["in_window"], "replicas_standby"] = 1
+    points = explore.frontier_data(f["requests"], f["fleet"], meta, role).iloc[0]
+    assert points["standby_gpu_s"] == pytest.approx(70 * 2)
+    assert points["gpu_s_incl_standby"] == pytest.approx(280 + 140)
+    assert points["tok_s_per_gpu_incl_standby"] == pytest.approx(3393 / 420)
+
+
+def test_mixed_legacy_and_v1_group_records_drops(frames):
+    meta, f = _group(frames, ["pk_a", "pk_c"])
+    acc = {slug: a for slug, _, _, _, a in explore.panels_for(meta, f, "interactive")}
+    assert acc["throughput"]["n_runs_plotted"] == 1
+    assert acc["throughput"]["n_runs_dropped"] == 1
+    assert acc["throughput"]["drop_reasons"] == {"legacy run without ts_fleet": 1}
+    assert acc["latency"]["drop_reasons"] == {"legacy run without ts_fleet, ts_role": 1}
+    assert acc["slo_length"]["n_runs_dropped"] == 0
+
+
+def _run_grouped(frames, tmp_path, monkeypatch, **assign):
+    runs = frames["runs"].assign(workload_form="request", gpus=4, **assign)
+    monkeypatch.setattr(explore, "load_frames", lambda ctx: {**frames, "runs": runs})
+    ctx = build_context([RUNS], slo="interactive", data_root=RUNS, ttft_overheads=(0.0,))
+    return explore.run(ctx, tmp_path)
+
+
+def test_run_reports_drops_in_sidecar_csv_and_caption(frames, tmp_path, monkeypatch):
+    result = _run_grouped(frames, tmp_path, monkeypatch)
+    name, prov = next((n, p) for n, p in result.items() if n.startswith("explore_throughput_"))
+    assert prov["n_runs"] == 3 and prov["n_runs_dropped"] == 1
+    assert prov["drop_reasons"] == {"legacy run without ts_fleet": 1}
+    assert "1 of 3 runs not plotted: legacy run without ts_fleet (1)" in prov["caption"]
+    sidecar = json.loads((tmp_path / f"{name}.json").read_text())
+    assert sidecar["n_runs_plotted"] == 2
+    csv = pd.read_csv(tmp_path / f"{name}.csv")
+    assert (csv["n_runs_dropped"] == 1).all()
+    assert json.loads(csv["drop_reasons"].iloc[0]) == prov["drop_reasons"]
+
+
+def test_two_models_split_into_separate_figures(frames, tmp_path, monkeypatch):
+    model = frames["runs"]["planner_key"].map({"pk_a": "llama-3.1-70b"}).fillna("qwen3-235b")
+    result = _run_grouped(frames, tmp_path, monkeypatch, model=model)
+    sets = {p["model"]: {r["planner_key"] for r in p["runs"]}
+            for n, p in result.items() if n.startswith("explore_throughput_")}
+    assert sets == {"llama-3.1-70b": {"pk_a"}, "qwen3-235b": {"pk_b", "pk_c"}}
+
+
+def test_shape_label_has_replicas_and_pd_split():
+    pd_run = pd.Series({"prefill_instance_type": "p5.48xlarge", "prefill_tp": 8, "prefill_replicas": 2,
+                        "decode_instance_type": "p5.48xlarge", "decode_tp": 4, "decode_replicas": 6,
+                        "decode_pp": 2, "pd_ratio": "1:3"})
+    assert explore._shape(pd_run) == "prefill 2× p5.48xlarge TP8 / decode 6× p5.48xlarge TP4 PP2 (P:D 1:3)"
+    agg = pd.Series({"aggregated_instance_type": "p5.48xlarge", "aggregated_tp": 8, "aggregated_replicas": 3})
+    assert explore._shape(agg) == "3× p5.48xlarge TP8"
+
+
+def test_pareto_within_and_across_shapes():
+    data = pd.DataFrame({
+        "shape": ["A", "A", "A", "B", "B"],
+        "user_tok_s_p50": [10, 20, 15, 12, 30],
+        "tok_s_per_gpu": [100, 50, 40, 200, 10],
+    })
+    flags = explore._frontier_flags(data, ["tok_s_per_gpu"], "user_tok_s_p50", minimize=False)
+    # Within A: (15, 40) is dominated by (20, 50). Within B both points are nondominated.
+    assert flags["front_tok_s_per_gpu"].tolist() == [True, True, False, True, True]
+    # Across shapes: B's (12, 200) dominates A's (10, 100); (20, 50) and (30, 10) survive.
+    assert flags["front_all_tok_s_per_gpu"].tolist() == [False, True, False, True, True]
+    # Cost (minimized): B's (30, 10) is fastest and cheapest, so it alone is on the joint front.
+    cost = data.rename(columns={"tok_s_per_gpu": "usd"})
+    flags = explore._frontier_flags(cost, ["usd"], "user_tok_s_p50", minimize=True)
+    assert flags["front_all_usd"].tolist() == [False, False, False, False, True]
+    # Within A, (15, 40) is cheaper than (20, 50) and dominates (10, 100).
+    assert flags["front_usd"].tolist() == [False, True, True, False, True]
+
+
+def test_slo_denominators_match_ledger(frames):
+    req = frames["requests"].copy()
+    counted = req["counted"].fillna(False).astype(bool)
+    req.loc[req.index[counted][:3], "slo_fail_interactive"] = np.nan
+    length, reasons = explore.slo_data(req, "interactive")
+    n = int(counted.sum())
+    assert length["n"].sum() == reasons["n"].sum() == n
+    by_reason = reasons.set_index("reason")
+    assert by_reason.loc["unknown", "n"] == length["unknown"].sum() == 3
+    # Unknown counts as not met: attainment = n_met / n_counted in both panels.
+    assert length["n_met"].sum() / n == pytest.approx(by_reason.loc["met", "fraction_of_counted"])
+    assert (length["q"] == length["n_met"] / length["n"]).all()
+    # Closed loop: the outcome panel uses the session unit, as the ledger's q does.
+    run_b = frames["runs"].loc[frames["runs"]["planner_key"].eq("pk_b"), KEY].iloc[0]
+    _, sessions = explore.slo_data(req.loc[req[KEY].eq(run_b)], "interactive",
+                                   frames["sessions"].loc[frames["sessions"][KEY].eq(run_b)])
+    assert set(sessions["unit"]) == {"session"}
+    assert sessions["n"].sum() == 2
+    assert sessions.set_index("reason").loc["met", "fraction_of_counted"] == pytest.approx(0.5)  # summary q
+
+
+def test_v1_overhead_mismatch_is_flagged(monkeypatch):
+    run = RUNS / "a0000000000000a1"
+    monkeypatch.setattr(sensitivity, "counts_from_outputs", lambda *a, **k: {"interactive": {0.0: 1, 0.3: 1}})
+    df = pd.DataFrame([{"status": "ok", "run_dir": str(run), "n_slo__interactive": 9}])
+    out = sensitivity.add_columns(df, (0.3,)).iloc[0]
+    assert "outputs.v1 o=0 mismatch" in out["ttft_overhead_check"]
