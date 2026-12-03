@@ -22,13 +22,14 @@
 //! 6. timers;
 //! 7. T_abandon / T_gap checks, then lazy arrivals / releases / resubmissions; re-peek.
 //!
-//! **Weight loading (arch §8.4, §8.6).** After boot, an instance fetches its model weights once
-//! (shared by all its replicas) as a `wl:` flow from the external weight source to its first GPU
-//! (IL patch 4); the flow shares the node NIC (total and IP sub-cap edges) and the source's
+//! **Weight loading (arch §8.4, §8.6).** After boot, an instance fetches its model weights
+//! (streaming: one `wl:` flow per replica process; download-then-deser: one shared fetch) from
+//! the external weight source to its replicas' GPUs
+//! (IL patch 4); the flows share the node NIC (total and IP sub-cap edges) and the source's
 //! aggregate edge with every other flow in flight, so concurrent replacements contend.
-//! Deserialization follows, then engine init. Burstable NICs start at their burst rate and drop
+//! Deserialization follows once all have arrived, then engine init. Burstable NICs start at their burst rate and drop
 //! to the baseline `burst_s` after launch (a driver-scheduled `set_edge_capacity`, step 4). A
-//! notice or kill during loading cancels the flow.
+//! notice or kill during loading cancels the flows.
 //!
 //! **Tokens and timeouts (arch §7.2).** Committed tokens (IL patch 11) give each request's
 //! TPOT, max inter-token gap and stall count, and drive the T_gap timeout; T_abandon / T_gap
@@ -143,11 +144,13 @@ pub fn add_weight_source(engine: &Engine, throughput_bytes_per_s: f64) -> Result
 pub enum WeightLoad {
     /// A fixed duration, no flow (driver unit tests).
     Fixed { s: f64 },
-    /// One shared fetch per instance: a `wl:` flow of `bytes` (one replica's resident weights)
-    /// from [`WEIGHT_SOURCE`] to the instance's first GPU with an optional per-flow cap
-    /// (single-flow limit × parallel streams), then `deser_s` of deserialization.
+    /// `fetches` `wl:` flows of `bytes` each (one replica's resident weights) from
+    /// [`WEIGHT_SOURCE`] to the instance's replicas' GPUs (streaming: one per replica;
+    /// download-then-deser: one shared fetch), each with an optional per-flow cap, then, once
+    /// all have arrived, `deser_s` of deserialization.
     Flow {
         bytes: u64,
+        fetches: u32,
         cap_bytes_per_s: Option<f64>,
         deser_s: f64,
     },
@@ -1759,7 +1762,7 @@ impl Driver {
     }
 
     /// Starts loading `id`'s weights at `t` (state `LoadingWeights`): a fixed duration, or the
-    /// instance's one shared `wl:` flow.
+    /// instance's `wl:` flows (see [`WeightLoad::Flow`]).
     fn start_load(&mut self, id: InstanceId, t: Time) -> Result<(), String> {
         let role = self.insts[&id].role;
         let load = self.role_spec(role).unwrap().load.clone();
@@ -1771,39 +1774,46 @@ impl Driver {
             WeightLoad::Fixed { s } => self.schedule_stage(id, Stage::LoadDone, t + s),
             WeightLoad::Flow {
                 bytes,
+                fetches,
                 cap_bytes_per_s,
                 ..
             } => {
-                let w = *self.insts[&id]
-                    .workers
-                    .first()
-                    .ok_or_else(|| format!("instance {id} loads weights without a worker"))?;
-                let fid = format!("wl:{}:{}", id.0, self.flows.len());
-                self.engine.submit_flow(
-                    &fid,
-                    IlEndpoint::External(WEIGHT_SOURCE.into()),
-                    IlEndpoint::Gpu(w.0 as usize),
-                    bytes,
-                    cap_bytes_per_s,
-                )?;
-                self.tr(|| format!("flow_start:{fid}"));
-                self.flow_index.insert(fid.clone(), self.flows.len());
-                self.flows.push(FlowRec {
-                    id: fid.clone(),
-                    class: "wl",
-                    instance: id,
-                    src: format!("external:{WEIGHT_SOURCE}"),
-                    dst: format!("instance:{}", id.0),
-                    worker: w.0,
-                    bytes,
-                    start: t,
-                    end: None,
-                    cancelled: false,
-                    deadline_t: None,
-                    stat: None,
-                    moved: None,
-                });
-                self.insts.get_mut(&id).unwrap().load_flow = Some(fid);
+                let workers = self.insts[&id].workers.clone();
+                if workers.is_empty() {
+                    return Err(format!("instance {id} loads weights without a worker"));
+                }
+                let mut fids = Vec::with_capacity(fetches.max(1) as usize);
+                for j in 0..fetches.max(1) as usize {
+                    // One flow per replica process (to its leader GPU), round-robin if fewer.
+                    let w = workers[j % workers.len()];
+                    let fid = format!("wl:{}:{}", id.0, self.flows.len());
+                    self.engine.submit_flow(
+                        &fid,
+                        IlEndpoint::External(WEIGHT_SOURCE.into()),
+                        IlEndpoint::Gpu(w.0 as usize),
+                        bytes,
+                        cap_bytes_per_s,
+                    )?;
+                    self.tr(|| format!("flow_start:{fid}"));
+                    self.flow_index.insert(fid.clone(), self.flows.len());
+                    self.flows.push(FlowRec {
+                        id: fid.clone(),
+                        class: "wl",
+                        instance: id,
+                        src: format!("external:{WEIGHT_SOURCE}"),
+                        dst: format!("instance:{}", id.0),
+                        worker: w.0,
+                        bytes,
+                        start: t,
+                        end: None,
+                        cancelled: false,
+                        deadline_t: None,
+                        stat: None,
+                        moved: None,
+                    });
+                    fids.push(fid);
+                }
+                self.insts.get_mut(&id).unwrap().load_flow = fids;
             }
         }
         Ok(())
@@ -1829,33 +1839,42 @@ impl Driver {
         let id = self.flows[k].instance;
         self.tr(|| format!("flow_done:{fid}"));
         let i = &self.insts[&id];
-        if !i.alive() || i.load_flow.as_deref() != Some(fid) {
+        if !i.alive() || !i.load_flow.iter().any(|f| f == fid) {
             return Ok(());
         }
+        // Deserialization starts once every fetch of the load has arrived.
+        self.insts
+            .get_mut(&id)
+            .unwrap()
+            .load_flow
+            .retain(|f| f != fid);
+        if !self.insts[&id].load_flow.is_empty() {
+            return Ok(());
+        }
+        let i = &self.insts[&id];
         let deser = match &self.role_spec(i.role).unwrap().load {
             WeightLoad::Flow { deser_s, .. } => *deser_s,
             WeightLoad::Fixed { .. } => 0.0,
         };
-        self.insts.get_mut(&id).unwrap().load_flow = None;
         let t = self.now + deser;
         self.schedule_stage(id, Stage::LoadDone, t);
         Ok(())
     }
 
-    /// Cancels `id`'s weight-load flow, if one is in flight (notice or kill during loading).
+    /// Cancels `id`'s weight-load flows still in flight (notice or kill during loading).
     fn cancel_load(&mut self, id: InstanceId) -> Result<(), String> {
-        let Some(fid) = self.insts.get_mut(&id).unwrap().load_flow.take() else {
-            return Ok(());
-        };
-        let k = self.flow_index[&fid];
-        if self.flows[k].end.is_none() {
-            // An error means it finished in the graph and awaits its report: all bytes moved.
-            let rem = self.engine.cancel_flow_remaining(&fid).unwrap_or(0.0);
-            let bytes = self.flows[k].bytes;
-            self.flows[k].moved = Some(bytes - (rem.round() as u64).min(bytes));
-            self.flows[k].end = Some(self.now);
-            self.flows[k].cancelled = true;
-            self.tr(|| format!("flow_cancel:{fid}"));
+        let fids = std::mem::take(&mut self.insts.get_mut(&id).unwrap().load_flow);
+        for fid in fids {
+            let k = self.flow_index[&fid];
+            if self.flows[k].end.is_none() {
+                // An error means it finished in the graph and awaits its report: all bytes moved.
+                let rem = self.engine.cancel_flow_remaining(&fid).unwrap_or(0.0);
+                let bytes = self.flows[k].bytes;
+                self.flows[k].moved = Some(bytes - (rem.round() as u64).min(bytes));
+                self.flows[k].end = Some(self.now);
+                self.flows[k].cancelled = true;
+                self.tr(|| format!("flow_cancel:{fid}"));
+            }
         }
         Ok(())
     }

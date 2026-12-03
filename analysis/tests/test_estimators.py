@@ -282,6 +282,53 @@ def test_robustness_table():
     assert not t.set_index("alternative").loc["notice_lead_s=0", "decision_agrees"]
 
 
+def test_robustness_without_alternatives_is_insufficient():
+    """A headline cell with no alternative runs must not report robust = True (vacuous "all")."""
+    df = _ledger({"a": 100.0, "b": 110.0}, {"a": 150.0, "b": 120.0}, noise=0.0)
+    fail = df["mode"] == "long_horizon"
+    df.loc[fail, "meta_headline_cell"] = "E"
+    df.loc[fail, "meta_robustness_alt"] = ""
+    t = E.robustness_table(df, SLO, 0.9, resamples=100)
+    assert len(t) == 1 and t.robust.iloc[0] is None and t.status.iloc[0] == "insufficient"
+    assert "no robustness alternatives" in t.note.iloc[0]
+
+
+def _robust_df(alt_attains=True, base_attains=True):
+    base = _ledger({"a": 100.0, "b": 110.0}, {"a": 150.0, "b": 120.0}, noise=0.0)
+    alt = _ledger({}, {"a": 160.0, "b": 125.0})
+    alt["meta_cell"] = "E_alt"
+    df = pd.concat([base, alt], ignore_index=True)
+    fail = df["mode"] == "long_horizon"
+    # No candidate meets q_min there: c_F (and the regret) are not estimable.
+    if not alt_attains:
+        df.loc[df["meta_cell"] == "E_alt", f"n_slo__{SLO}"] = 0
+    if not base_attains:
+        df.loc[fail, f"n_slo__{SLO}"] = 0
+    df.loc[fail, "meta_headline_cell"] = "E"
+    df.loc[fail, "meta_robustness_alt"] = df.loc[fail, "meta_cell"].map({"E": "", "E_alt": "victim=count"})
+    return df
+
+
+def test_robustness_alternative_not_estimable_is_insufficient():
+    t = E.robustness_table(_robust_df(alt_attains=False), SLO, 0.9, resamples=100).set_index("alternative")
+    alt = t.loc["victim=count"]
+    assert pd.isna(alt["c_F"])
+    # None == None must not count as agreement.
+    assert pd.isna(alt["decision_agrees"]) and pd.isna(alt["sign_agrees"])
+    assert t.loc["(baseline)", "decision_agrees"] == True  # noqa: E712
+    assert (t.status == "insufficient").all() and t.robust.isna().all()
+    assert "regret not estimable for: victim=count" in alt["note"]
+
+
+def test_robustness_baseline_not_estimable_is_insufficient():
+    t = E.robustness_table(_robust_df(alt_attains=False, base_attains=False), SLO, 0.9,
+                           resamples=100).set_index("alternative")
+    for a in ("(baseline)", "victim=count"):
+        assert pd.isna(t.loc[a, "c_F"])
+        assert pd.isna(t.loc[a, "decision_agrees"]) and pd.isna(t.loc[a, "sign_agrees"])
+    assert (t.status == "insufficient").all() and "baseline regret not estimable" in t.loc["(baseline)", "note"]
+
+
 def test_robustness_alternative_reuses_baseline_failure_free():
     """Finding 4: alternative cells have no failure-free runs of their own (their meta_ff_cell
     has none); c_A must come from the baseline's failure-free cell."""
@@ -296,7 +343,7 @@ def test_robustness_alternative_reuses_baseline_failure_free():
     assert E.regret(df, "E_alt", SLO, 0.9, resamples=50).c_A is None  # the bug without ff_cells
     t = E.robustness_table(df, SLO, 0.9, resamples=100).set_index("alternative")
     assert t.loc["victim=count", "c_A"] == "a" and t.loc["victim=count", "c_F"] == "b"
-    assert t.loc["victim=count", "regret"] > 0 and t.robust.all()
+    assert t.loc["victim=count", "regret"] > 0 and t.robust.all() and (t.status == "ok").all()
 
 
 def test_incomplete_candidate_excluded_and_flagged():

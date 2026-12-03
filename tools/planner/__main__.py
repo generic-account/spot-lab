@@ -1,4 +1,4 @@
-"""CLI: python -m tools.planner {plan,calibrate,size,run,merge-runs,budget} ...
+"""CLI: python -m tools.planner {plan,calibrate,size,run,merge-runs,backfill-outputs,budget} ...
 
 experiment.v3 staging (docs/design/search-v3.md §3.11):
 
@@ -17,6 +17,7 @@ from pathlib import Path
 from tools.paths import data_root, repo_root
 
 from . import calibrate as CAL
+from . import outputs as OUT
 from . import plan as P
 from . import runner as R
 
@@ -101,6 +102,17 @@ def shape_table_text(doc: dict) -> str:
     return "\n".join(lines)
 
 
+def _keys(values):
+    """--keys values: planner keys or run ids, or @FILE with one per line (blank lines and # comments skipped)."""
+    out = []
+    for v in values or []:
+        if v.startswith("@"):
+            out += [l.split("#", 1)[0].strip() for l in Path(v[1:]).read_text().splitlines()]
+        else:
+            out.append(v)
+    return [k for k in out if k]
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m tools.planner")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -136,6 +148,8 @@ def main(argv=None) -> int:
     p.add_argument("--bin", default=str(_default_bin()))
     p.add_argument("--workers", type=int, default=3)
     p.add_argument("--capacity-probe-units", type=int, default=1)
+    p.add_argument("--outputs", choices=OUT.LEVELS, help="spotlab-run --outputs level for the probes (they become "
+                                                       "main-plan runs); default: not passed (the binary's default)")
     p = sub.add_parser("calibrate", help="resolve rate = 'calibrate' with saturation runs")
     plan_args(p)
     p.add_argument("--bin", default=str(_default_bin()))
@@ -157,6 +171,8 @@ def main(argv=None) -> int:
     p.add_argument("--retry-errors", action="store_true")
     p.add_argument("--ignore-budget", action="store_true")
     p.add_argument("--timeout-s", type=float, default=None)
+    p.add_argument("--outputs", choices=OUT.LEVELS, help="spotlab-run --outputs level (not part of any id); "
+                                                       "default: not passed (the binary's default)")
     p = sub.add_parser("merge-runs", help="merge the runs dirs of `run --shard` into one runs dir")
     p.add_argument("out_runs", type=Path, help="new (empty) runs dir")
     p.add_argument("src_runs", nargs="+", type=Path)
@@ -164,6 +180,22 @@ def main(argv=None) -> int:
                    help="plan dir to validate against and record in the merged index (default: entries' plan_dir if present, else <out>/../plan)")
     p.add_argument("--allow-partial", action="store_true",
                    help="downgrade missing planned keys to a warning (extra keys still fail)")
+    p = sub.add_parser("backfill-outputs", help="re-run finished runs at a higher --outputs level; install the "
+                                                "new output files only if the core set reproduces")
+    p.add_argument("runs_dir", type=Path)
+    p.add_argument("--plan", type=Path, help="plan dir, for relocation and --select (default: the entries' plan_dir)")
+    p.add_argument("--root", type=Path, help="local repo root, as for `run`")
+    p.add_argument("--data-root", type=Path, help="local parent of data/, as for `run`")
+    p.add_argument("--bin", default=str(_default_bin()), help="the new spotlab-run (no sizing.json pin)")
+    p.add_argument("--outputs", choices=OUT.LEVELS, default="standard")
+    p.add_argument("--keys", nargs="+", help="planner keys or run ids, or @FILE (one per line)")
+    p.add_argument("--select", choices=("headline",),
+                   help="headline: runs in [robustness].headline_cells cells (other sets, e.g. regret pairs: --keys @FILE)")
+    p.add_argument("--spec", type=Path, help="experiment spec for --select headline (default: plan.json spec)")
+    p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--timeout-s", type=float, default=None)
+    p.add_argument("--keep-scratch", action="store_true", help="keep <runs>/.backfill/<key> of mismatched/failed runs")
+    p.add_argument("--dry-run", action="store_true", help="list the runs that would be backfilled")
     p = sub.add_parser("budget", help="budget projection for a plan and its runs")
     p.add_argument("plan_dir", type=Path)
     p.add_argument("--runs", type=Path, required=True)
@@ -182,7 +214,7 @@ def main(argv=None) -> int:
 
         o = _plan_opts(a)
         o.spotlab_bin = o.spotlab_bin or Path(a.bin).resolve()
-        fn = SZ.runner_run_fn(o.out, a.runs, Path(a.bin), workers=a.workers)
+        fn = SZ.runner_run_fn(o.out, a.runs, Path(a.bin), workers=a.workers, outputs=a.outputs)
         r = SZ.size(a.spec, o, fn, n_cap=a.capacity_probe_units)
         print(json.dumps({k: {kk: vv for kk, vv in u.items() if kk != "probes"} for k, u in r["units"].items()},
                          indent=1))
@@ -196,7 +228,7 @@ def main(argv=None) -> int:
                              mem_cap_mb=a.mem_cap_mb, default_rss_mb=a.default_rss_mb,
                              default_sec_per_sim_hour=a.default_sec_per_sim_hour, retry_errors=a.retry_errors,
                              ignore_budget=a.ignore_budget, timeout_s=a.timeout_s,
-                             root=a.root, data_root=a.data_root, shard=a.shard, only=a.only)
+                             root=a.root, data_root=a.data_root, shard=a.shard, only=a.only, outputs=a.outputs)
         try:
             print(json.dumps(R.Runner(ro).run(), indent=1))
         except R.BudgetExceeded as e:
@@ -214,6 +246,17 @@ def main(argv=None) -> int:
         except (R.RunMergeError, OSError) as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
+    elif a.cmd == "backfill-outputs":
+        try:
+            r = OUT.backfill(a.runs_dir, Path(a.bin), a.outputs, plan_dir=a.plan, root=a.root, data_root=a.data_root,
+                             keys=_keys(a.keys) if a.keys else None, select=a.select, spec=a.spec,
+                             workers=a.workers, timeout_s=a.timeout_s, keep_scratch=a.keep_scratch,
+                             dry_run=a.dry_run, log=lambda s: print(s, file=sys.stderr, flush=True))
+        except (ValueError, OSError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        print(json.dumps(r, indent=1))
+        return 1 if r["counts"].get("mismatch") or r["counts"].get("error") else 0
     elif a.cmd == "budget":
         try:
             r = R.Runner(R.RunnerOptions(plan_dir=a.plan_dir, runs_dir=a.runs, default_sec_per_sim_hour=a.default_sec_per_sim_hour))

@@ -76,7 +76,9 @@
 //!
 //! [network]
 //! weight_source = { per_client_gbps = "catalog", aggregate_gbps = "inf" }   # the default; below
-//! deser_gbps = 40
+//! deser_gbps = 34.4                # host cap on an instance's deser rate (4.3 GB/s)
+//! deser_gbps_per_gpu = "auto"      # or Gbps; auto = deser_gbps × 1.1/4.3 (8.8 at the default)
+//! deser_scope = "per_gpu"          # | "per_instance" (sensitivity: deser_gbps per instance)
 //! parallel_streams = "auto"        # or an integer; auto = ceil(model GB / 4); per-flow cap =
 //!                                  # catalog single_flow_gbps.ip × streams
 //! loader = "streaming"             # | "download_then_deser"
@@ -185,9 +187,16 @@
 //!
 //! * `per_client_gbps`: cap on each instance's weight-load (`wl:`) flow. `"catalog"` reads the
 //!   instance type's optional provider-catalog `weight_source_gbps`, else 48 Gbps
-//!   ([`DEFAULT_WEIGHT_SOURCE_GBPS`]). The flow's cap is min(per-client, catalog
-//!   `single_flow_gbps.ip` × parallel streams, deser rate if streaming), × transport efficiency;
-//!   the node NIC's total and IP sub-cap edges bound it further.
+//!   ([`DEFAULT_WEIGHT_SOURCE_GBPS`]). Deserialization (host → GPU): each GPU's shard loads in
+//!   its own vLLM worker process, so an instance with n = replicas per instance (k) × TP GPUs
+//!   loading deserializes at D = min(`deser_gbps`, n × `deser_gbps_per_gpu`)
+//!   (`deser_scope = "per_instance"`: D = `deser_gbps`), and moves k full copies (one per
+//!   replica). With `loader = "streaming"` every replica's process fetches its own copy: k
+//!   `wl:` flows per instance, each capped at min(per-client ÷ k, catalog `single_flow_gbps.ip`
+//!   × parallel streams, D ÷ k); with `"download_then_deser"` one flow per instance (shared
+//!   local cache), capped at min(per-client, single-flow × streams), then k · bytes / D.
+//!   Network terms (per-client, single-flow) are × transport efficiency, the deser rate is
+//!   not; the node NIC's total and IP sub-cap edges bound the flows further.
 //! * `aggregate_gbps`: capacity of one shared store edge every `wl:` flow crosses. `"inf"` = no
 //!   shared bottleneck (S3-like object store); a number models a provisioned shared store
 //!   (FSx / EFS / NFS / registry), so concurrent replacements contend.
@@ -812,8 +821,22 @@ pub struct Network {
     /// Weight source: per-client cap and optional shared-store aggregate (see [`WeightSource`]).
     #[serde(default)]
     pub weight_source: Option<WeightSource>,
+    /// Host cap on an instance's aggregate deserialization (host → GPU) rate, Gbps: the most
+    /// one node moves however many GPUs load (default 34.4 = 4.3 GB/s, vLLM safetensors on
+    /// 8×H200; see [`DESER_CAL_HOST_CAP_GBYTES`]).
     #[serde(default = "d_deser")]
     pub deser_gbps: f64,
+    /// Per-GPU deserialization rate, Gbps: vLLM loads each GPU's shard in its own worker
+    /// process, so an instance with n GPUs loading moves min(`deser_gbps`, n × this). A number,
+    /// or `"auto"` (default) = `deser_gbps` × [`DESER_CAL_PER_GPU_FRAC`] (the calibrated
+    /// per-GPU : host-cap ratio, so a `deser_gbps` sensitivity scales both).
+    #[serde(default)]
+    pub deser_gbps_per_gpu: PerGpuDeser,
+    /// `"per_gpu"` (default): instance deser rate = min(`deser_gbps`, GPUs loading ×
+    /// per-GPU rate) | `"per_instance"` (sensitivity; the pre-fix model): every instance gets
+    /// `deser_gbps` whatever its GPU count.
+    #[serde(default = "d_deser_scope")]
+    pub deser_scope: String,
     /// Parallel streams of a weight-load flow: an integer, or `"auto"` (default) =
     /// ceil(model GB / 4) (one stream per ~4 GB shard).
     #[serde(default = "d_streams")]
@@ -822,9 +845,11 @@ pub struct Network {
     pub burst_s: Option<toml::Value>,
     #[serde(default = "d_eff")]
     pub transport_efficiency: f64,
-    /// `"streaming"` (default; Run:ai Model Streamer, fastsafetensors: download overlaps the
-    /// host→GPU copy, so the flow is capped at the deserialization rate and nothing follows) or
-    /// `"download_then_deser"` (fetch, then deserialize: the sum).
+    /// `"streaming"` (default; Run:ai Model Streamer: download overlaps the host→GPU copy and
+    /// bypasses local disk, so each of the k vLLM processes on an instance fetches its own copy:
+    /// k flows, each capped at the deserialization rate ÷ k, nothing follows) or
+    /// `"download_then_deser"` (one fetch per instance into a shared local NVMe cache, then k
+    /// deserializations: the sum).
     #[serde(default = "d_loader")]
     pub loader: String,
     /// SPOTLAB: patch 7. How flows share edges: `"max_min"` (default) | `"weighted"` |
@@ -1055,8 +1080,60 @@ fn d_handoff_protocol() -> String {
     "auto".into()
 }
 
+/// Deserialization calibration (vLLM 0.32-class default safetensors loader from local
+/// storage; `data/lifecycle/lifecycle_constants.json` deser_GBps, InstantTensor source):
+/// 1×H200 Qwen3-30B-A3B 57.4 s ≈ 1.1 GB/s; 8×H200 DeepSeek-R1 160 s ≈ 4.3 GB/s. A per-GPU
+/// rate of 1.1 GB/s with a 4.3 GB/s host cap honours both points (the 8-GPU aggregate is
+/// host-bound, not 8 × 1.1). GB/s.
+pub const DESER_CAL_PER_GPU_GBYTES: f64 = 1.1;
+pub const DESER_CAL_HOST_CAP_GBYTES: f64 = 4.3;
+/// Per-GPU rate as a fraction of the host cap (`deser_gbps_per_gpu = "auto"`).
+pub const DESER_CAL_PER_GPU_FRAC: f64 = DESER_CAL_PER_GPU_GBYTES / DESER_CAL_HOST_CAP_GBYTES;
+
 fn d_deser() -> f64 {
-    40.0
+    DESER_CAL_HOST_CAP_GBYTES * 8.0
+}
+fn d_deser_scope() -> String {
+    "per_gpu".into()
+}
+
+/// `[network].deser_gbps_per_gpu`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum PerGpuDeser {
+    #[default]
+    Auto,
+    Gbps(f64),
+}
+
+impl<'de> Deserialize<'de> for PerGpuDeser {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            N(f64),
+            S(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::N(x) if x > 0.0 && x.is_finite() => Ok(PerGpuDeser::Gbps(x)),
+            Raw::N(x) => Err(serde::de::Error::custom(format!(
+                "deser_gbps_per_gpu {x}: must be > 0"
+            ))),
+            Raw::S(s) if s == "auto" => Ok(PerGpuDeser::Auto),
+            Raw::S(s) => Err(serde::de::Error::custom(format!(
+                "deser_gbps_per_gpu {s:?}: a number or \"auto\""
+            ))),
+        }
+    }
+}
+
+impl PerGpuDeser {
+    /// Gbps per GPU given the host cap `deser_gbps`.
+    pub fn resolve(self, deser_gbps: f64) -> f64 {
+        match self {
+            PerGpuDeser::Gbps(x) => x,
+            PerGpuDeser::Auto => deser_gbps * DESER_CAL_PER_GPU_FRAC,
+        }
+    }
 }
 fn d_streams() -> Streams {
     Streams::Auto
@@ -1070,6 +1147,8 @@ impl Default for Network {
         Network {
             weight_source: None,
             deser_gbps: d_deser(),
+            deser_gbps_per_gpu: PerGpuDeser::Auto,
+            deser_scope: d_deser_scope(),
             parallel_streams: d_streams(),
             burst_s: None,
             transport_efficiency: d_eff(),
@@ -1574,6 +1653,23 @@ mod tests {
         assert!(toml::from_str::<Network>("parallel_streams = \"many\"").is_err());
         assert!(toml::from_str::<Network>("parallel_streams = 0").is_err());
         assert!(toml::from_str::<Network>("loader_x = 1").is_err());
+    }
+
+    /// Deserialization calibration: default host cap 4.3 GB/s, auto per-GPU 1.1 GB/s, and the
+    /// auto per-GPU rate scales with a `deser_gbps` sensitivity.
+    #[test]
+    fn deser_per_gpu_defaults() {
+        let n: Network = toml::from_str("").unwrap();
+        assert_eq!(n.deser_scope, "per_gpu");
+        assert!((n.deser_gbps - 34.4).abs() < 1e-9);
+        let g = n.deser_gbps_per_gpu.resolve(n.deser_gbps);
+        assert!((g - 8.8).abs() < 1e-9, "{g}");
+        let n: Network = toml::from_str("deser_gbps = 200").unwrap();
+        assert!((n.deser_gbps_per_gpu.resolve(n.deser_gbps) - 200.0 * 1.1 / 4.3).abs() < 1e-9);
+        let n: Network = toml::from_str("deser_gbps_per_gpu = 4").unwrap();
+        assert_eq!(n.deser_gbps_per_gpu, PerGpuDeser::Gbps(4.0));
+        assert!(toml::from_str::<Network>("deser_gbps_per_gpu = 0").is_err());
+        assert!(toml::from_str::<Network>("deser_gbps_per_gpu = \"fast\"").is_err());
     }
 
     /// SPOTLAB: patch 7. `[network] sharing`, class tables, handoff_flow_cap.

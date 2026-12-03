@@ -40,6 +40,9 @@ DEFAULT_OUT = repo_root() / "experiments" / "defaults.toml"
 CONSTANTS_REL = Path("data/lifecycle/lifecycle_constants.json")
 TOKENS = ("default", "low", "high", "warm", "cold", "untuned")
 GBPS_PER_GBYTES = 8.0
+# Deserialization calibration (spotlab/src/driver/config.rs DESER_CAL_*), GB/s: the per-instance
+# host cap; the driver's per-GPU rate ("auto") is cap x 1.1/4.3.
+DESER_HOST_CAP_GBYTES = 4.3
 
 
 def _rng(d: dict, scale: float = 1.0, extra=()) -> dict:
@@ -76,6 +79,10 @@ def generate(constants: dict, registry: dict) -> dict:
     lc["promotion_latency_s"] = _rng(c["promotion_latency_s"])
     nw: Dict[str, Any] = {}
     nw["deser_gbps"] = _rng(c["deser_GBps"], GBPS_PER_GBYTES)
+    # deser_gbps is the per-instance HOST CAP. Its default is the calibrated 8xH200 point
+    # (InstantTensor, vLLM safetensors: 4.3 GB/s) rather than the constants file's rounded 5.0, so
+    # the auto per-GPU rate is the measured 1xH200 1.1 GB/s. low/high stay the file's range.
+    nw["deser_gbps"]["default"] = round(DESER_HOST_CAP_GBYTES * GBPS_PER_GBYTES, 6)
     ws = c["weight_source_GBps"]
     pc = {"default": "catalog", "low": round(float(ws["low"]) * 8, 6), "high": round(float(ws["high"]) * 8, 6),
           "untuned": round(float(ws["untuned_GBps"]["value"]) * 8, 6),

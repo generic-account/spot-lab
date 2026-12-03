@@ -846,8 +846,19 @@ def f7(ctx: Context, out_dir: Path) -> dict:
     for j, hc in enumerate(heads):
         ax = axs[0, j]
         g = rob[rob["headline_cell"] == hc].reset_index(drop=True)
+        # robust is None / NaN (status "insufficient": no alternatives or a regret not
+        # estimable): no verdict. bool(None) would read "NOT robust", bool(NaN) "robust".
+        r0 = g["robust"].iloc[0] if "robust" in g else None
+        status = str(g["status"].iloc[0]) if "status" in g else "ok"
+        if status == "insufficient" or r0 is None or pd.isna(r0):
+            note = str(g["note"].iloc[0]) if "note" in g and pd.notna(g["note"].iloc[0]) else "robustness not estimable"
+            S.insufficient(ax, note, f"({chr(97 + j)}) {hc[:10]}")
+            panels[chr(97 + j)] = _none(note)
+            continue
         y = np.arange(len(g))[::-1]
-        agree = (g["decision_agrees"] & g["sign_agrees"]).to_numpy(bool)
+        # Agreement needs an explicit True on both (None / NaN = not estimable = not agreeing).
+        agree = np.array([d is True or d is np.True_ for d in g["decision_agrees"]]) & \
+            np.array([d is True or d is np.True_ for d in g["sign_agrees"]])
         for yi, (_, r), a in zip(y, g.iterrows(), agree):
             col = S.CATEGORICAL[0] if a else S.CATEGORICAL[3]
             lo = r["regret"] - r["regret_lo"] if pd.notna(r["regret_lo"]) else 0
@@ -857,7 +868,7 @@ def f7(ctx: Context, out_dir: Path) -> dict:
         ax.set_yticks(y)
         ax.set_yticklabels([str(a) for a in g["alternative"]], fontsize=6)
         ax.set_xlabel("regret ($ per SLO unit, 95% CI)")
-        robust = bool(g["robust"].iloc[0])
+        robust = bool(r0)
         ax.set_title(f"({chr(97 + j)}) {hc[:10]}: {'robust' if robust else 'NOT robust'}", loc="left")
         panels[chr(97 + j)] = _ok(f"robust={robust}; {len(g) - 1} alternatives")
     S.legend_below(fig, [Line2D([], [], marker="o", ls="", color=S.CATEGORICAL[0]), Line2D([], [], marker="X", ls="", color=S.CATEGORICAL[3])],

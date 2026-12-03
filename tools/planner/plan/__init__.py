@@ -124,6 +124,7 @@ from .run_config import (  # noqa: F401
     RUN_LIFECYCLE_DEFAULTS,
     RUN_DESER_GBPS,
     replace_delay_s,
+    weight_load_s,
     refstats_key,
     ensure_refstats,
     K_COVERAGE_MIN_SHARE,

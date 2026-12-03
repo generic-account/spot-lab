@@ -404,6 +404,29 @@ def test_all_figures_degrade_on_empty_and_failure_free_only(tmp_path):
         assert res["F2"]["panels"]["a"]["status"] == "insufficient"
 
 
+def test_f7_insufficient_robustness_is_not_a_verdict(tmp_path, monkeypatch):
+    """robust = None (status insufficient) must render an insufficient panel, not "NOT robust";
+    a robust cell with a not-estimable (None) agreement row still renders."""
+    nan = float("nan")
+    rob = pd.DataFrame([
+        dict(headline_cell="H0", alternative="(baseline)", cell="H0", c_A="a", c_F="b", regret=0.1,
+             regret_lo=nan, regret_hi=nan, decision_agrees=True, sign_agrees=True, robust=None,
+             status="insufficient", note="no robustness alternatives with failure runs"),
+        dict(headline_cell="H1", alternative="(baseline)", cell="H1", c_A="a", c_F="b", regret=0.1,
+             regret_lo=0.0, regret_hi=0.2, decision_agrees=True, sign_agrees=True, robust=True,
+             status="ok", note=""),
+        dict(headline_cell="H1", alternative="victim=count", cell="H1a", c_A="a", c_F="b", regret=0.2,
+             regret_lo=0.1, regret_hi=0.3, decision_agrees=None, sign_agrees=True, robust=True,
+             status="ok", note=""),
+    ])
+    monkeypatch.setattr(C, "robustness", lambda ctx: rob)
+    ctx = _ctx(_sweep(2, 2), data_root=tmp_path / "nodata")
+    prov = F.f7(ctx, tmp_path / "f7")
+    assert prov["panels"]["a"]["status"] == "insufficient"
+    assert "no robustness alternatives" in prov["panels"]["a"]["note"]
+    assert prov["panels"]["b"]["status"] == "ok" and "robust=True" in prov["panels"]["b"]["note"]
+
+
 def test_figure_exception_becomes_insufficient_panel(tmp_path, monkeypatch):
     def boom(ctx, out):
         raise RuntimeError("synthetic failure")

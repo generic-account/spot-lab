@@ -1568,6 +1568,7 @@ fn flow_fx(fleet: Vec<FleetEntry>, events: Vec<PoolEvent>) -> Fx {
         notice: Some(Arc::new(LeadZero)),
         load: WeightLoad::Flow {
             bytes: 10_000_000_000,
+            fetches: 1,
             cap_bytes_per_s: None,
             deser_s: 1.0,
         },
@@ -1607,11 +1608,38 @@ fn weight_load_is_one_flow_then_deserialization() {
     );
     f.load = WeightLoad::Flow {
         bytes: 10_000_000_000,
+        fetches: 1,
         cap_bytes_per_s: Some(1e9),
         deser_s: 1.0,
     };
     let d = driver(f, Box::new(Drain::default())).run().unwrap().driver;
     assert!(close(d.flows()[0].end.unwrap(), 25.0), "{:?}", d.flows());
+}
+
+/// Streaming with k replicas per instance: k `wl:` flows of the full bytes (one per replica
+/// process), sharing the 5 GB/s source (2 x 10 GB: 4 s); deserialization starts only once
+/// both have arrived: ready = 15 + 4 + 1 + 5.
+#[test]
+fn weight_load_with_k_fetches_waits_for_all() {
+    let mut f = flow_fx(
+        vec![active(Market::Spot), active(Market::OnDemand)],
+        vec![ev(1, 10.0, spot_pool(), 1.0)],
+    );
+    f.load = WeightLoad::Flow {
+        bytes: 10_000_000_000,
+        fetches: 2,
+        cap_bytes_per_s: None,
+        deser_s: 1.0,
+    };
+    let d = driver(f, Box::new(Drain::default())).run().unwrap().driver;
+    let fl = d.flows();
+    assert_eq!(fl.len(), 2, "{fl:?}");
+    for x in fl {
+        assert_eq!(x.instance, InstanceId(2));
+        assert!(close(x.start, 15.0) && close(x.end.unwrap(), 19.0), "{fl:?}");
+    }
+    let r = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
+    assert!(close(r.ready_s.unwrap(), 25.0), "{:?}", r.ready_s);
 }
 
 /// Concurrent replacements contend on the shared weight-source edge: two loads at once each
@@ -1660,6 +1688,7 @@ fn infinite_aggregate_source_does_not_couple_loads() {
     f.net = Some((100e9, 100e9, f64::INFINITY));
     f.load = WeightLoad::Flow {
         bytes: 10_000_000_000,
+        fetches: 1,
         cap_bytes_per_s: Some(5e9),
         deser_s: 1.0,
     };
@@ -1759,6 +1788,7 @@ fn burst_nic_drops_to_baseline_after_burst_s() {
     f.net = Some((1e9, 100e9, 100e9));
     f.load = WeightLoad::Flow {
         bytes: 20_000_000_000,
+        fetches: 1,
         cap_bytes_per_s: None,
         deser_s: 0.0,
     };

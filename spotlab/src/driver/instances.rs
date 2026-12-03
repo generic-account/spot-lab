@@ -47,8 +47,8 @@ pub struct Inst {
     /// Cause of the standby promotion (the instance whose loss it covers, and its event).
     pub promote_cause_instance: Option<InstanceId>,
     pub promote_cause_event_id: Option<EventId>,
-    /// In-flight weight-load flow id.
-    pub load_flow: Option<String>,
+    /// In-flight weight-load flow ids (streaming: one per replica).
+    pub load_flow: Vec<String>,
     /// Bumped to invalidate scheduled lifecycle stages (kill, notice during startup).
     pub gen: u64,
 }
@@ -152,7 +152,7 @@ impl Inst {
             cause_instance: None,
             promote_cause_instance: None,
             promote_cause_event_id: None,
-            load_flow: None,
+            load_flow: Vec::new(),
             gen: 0,
         }
     }

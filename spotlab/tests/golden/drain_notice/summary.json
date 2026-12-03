@@ -9,9 +9,9 @@
     "idle": 0.0,
     "noticed": 0.1834666666666667,
     "refunded": 0.0,
-    "serving": 1.8032376035555555,
+    "serving": 1.7889848888888888,
     "standby": 0.0,
-    "startup": 0.12316239644444446,
+    "startup": 0.1374151111111111,
     "total": 2.1098666666666666,
     "transfer": 0.0
   },
@@ -56,10 +56,10 @@
       "with_deadline": 0
     },
     "wl": {
-      "completed": 1,
+      "completed": 2,
       "deadline_met": 0,
-      "mean_slowdown": 1.0000000000000004,
-      "nic_seconds": 0.20074999999999998,
+      "mean_slowdown": 0.9999999999999997,
+      "nic_seconds": 0.4014999999999998,
       "starved_s": 0.0,
       "with_deadline": 0
     }
