@@ -859,8 +859,6 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 
 **`sessions.parquet` (`sessions.v2`): one row per started session (closed loop).** Row order: (copy, unit) ascending; unit compared as UTF-8 bytes.
 
-The `fixed_concurrency` client slot (§5) is not a `sessions.v2` column. The simulator keeps it in memory as `SessionRecord.slot`. Proposed `sessions.v3`: a nullable u32 `slot` column, null outside `fixed_concurrency`. Not implemented: it would change the outputs v1 contract.
-
 | Column | Type | Null | Unit | Meaning |
 |---|---|---|---|---|
 | `copy` | u32 | no | - | draw index |
@@ -1009,6 +1007,8 @@ The `fixed_concurrency` client slot (§5) is not a `sessions.v2` column. The sim
 | `policy` | dict | yes | - | policy name (policy_action rows) |
 | `action` | dict | yes | - | policy_action: drain / kill_workers / terminate / launch / promote / resubmit / drop / timer / migrate / cancel_migration / evict |
 <!-- END generated -->
+
+**`sessions.parquet` and `fixed_concurrency`.** The `fixed_concurrency` client slot (§5) is not a `sessions.v2` column. The simulator keeps it in memory as `SessionRecord.slot`. Proposed `sessions.v3`: a nullable u32 `slot` column, null outside `fixed_concurrency`. Not implemented: it would change the outputs v1 contract.
 
 #### 6.7.3 Time-series intervals and cost attribution
 
