@@ -38,15 +38,18 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-ROOT = Path(os.environ.get("SPOTLAB_ROOT", "/home/generic-account/Documents/networks_project"))
-REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from tools.paths import data_root, repo_root  # noqa: E402
+
+REPO = repo_root()
 HERE = Path(__file__).resolve().parent
-OUT = ROOT / "data/validation/benchmarks"
+DATA = data_root(REPO) / "data"
+OUT = DATA / "validation/benchmarks"
 SPECS = OUT / "spec"
-SYSTEMS = ROOT / "data/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f"
-AISIM_PY = ROOT / ".venvs/aisim/bin/python"
-AISIM_BIN = ROOT / ".venvs/aisim/bin/aisim"
-DSV4_DIR = ROOT / "data/validation/ff-dsv4-flash-fp8-h100-vllm-tp8/spec"
+SYSTEMS = DATA / "vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f"
+AISIM_PY = REPO / ".venvs/aisim/bin/python"
+AISIM_BIN = REPO / ".venvs/aisim/bin/aisim"
+DSV4_DIR = DATA / "validation/ff-dsv4-flash-fp8-h100-vllm-tp8/spec"
 
 # model key -> (HF id, IL ModelSpec TOML, KV block size, MoE)
 MODELS = {
@@ -69,7 +72,7 @@ DSV4_FIXED = {("h100_sxm", 8): (DSV4_DIR / "dsv4flash_h100_vllm_tp8_kv256.bin", 
 
 def aisim_env() -> dict:
     env = dict(os.environ)
-    cache = ROOT / "data/vendor/aisim_data_cache"
+    cache = DATA / "vendor/aisim_data_cache"
     env.update(AISIM_DATA_CACHE=str(cache), AISIM_DATA_OFFLINE="1",
                AISIM_OP_LATENCY_LOCAL=str(cache / "ai-dynamo__aisim-data/c231f32bf3510fcd1addfe613d14619a79a4c24e"))
     env.pop("AICONFIGURATOR_SYSTEMS_PATH", None)

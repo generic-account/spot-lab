@@ -3,8 +3,9 @@
 //! on a Mooncake slice (AISim timing; same configuration, no environment events).
 //!
 //! Needs the `aisim` feature and the validation data (compiled spec, AIC systems, Mooncake
-//! workload). Skipped (with a note) when the data is absent. Override the data root with
-//! `SPOTLAB_DATA` (default: `<repo>/../../../data` when run from a worktree, else `<repo>/data`).
+//! workload). Skipped (with a note) when the data is absent. Override `data/` directly with
+//! `SPOTLAB_DATA` or set its parent with `SPOTLAB_DATA_ROOT`. Defaults to this checkout's
+//! `data/` when present, then the main checkout's `data/`.
 
 #![cfg(feature = "aisim")]
 
@@ -13,15 +14,10 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn data_root() -> Option<PathBuf> {
-    if let Some(d) = std::env::var_os("SPOTLAB_DATA") {
-        return Some(PathBuf::from(d));
-    }
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    [repo.join("data"), PathBuf::from("/home/generic-account/Documents/networks_project/data")]
-        .into_iter()
-        .find(|p| p.join("workloads/mooncake-conversation.c131072.jsonl").exists())
-}
+use spotlab_core::workload::sources::meta_path;
+
+#[path = "../../spotlab-core/tests/support/paths.rs"]
+mod paths;
 
 fn slice(src: &Path, dir: &Path, t_max: f64) -> PathBuf {
     let out = dir.join("slice.jsonl");
@@ -36,17 +32,20 @@ fn slice(src: &Path, dir: &Path, t_max: f64) -> PathBuf {
         text.push('\n');
     }
     std::fs::write(&out, text).unwrap();
-    let meta = src.with_file_name("mooncake-conversation.c131072.meta.json");
+    let meta = meta_path(src);
     std::fs::copy(meta, dir.join("slice.meta.json")).unwrap();
     out
 }
 
 #[test]
 fn failure_free_run_matches_spotlab_ff() {
-    let Some(data) = data_root() else {
-        eprintln!("skipped: validation data not found (set SPOTLAB_DATA)");
+    let repo = paths::repo_root(env!("CARGO_MANIFEST_DIR"));
+    let data = paths::data_dir(&repo);
+    let workload = data.join("workloads/mooncake-conversation.c131072.jsonl");
+    if !workload.is_file() || !meta_path(&workload).is_file() {
+        eprintln!("skipped: {} or its sidecar not found", workload.display());
         return;
-    };
+    }
     let val = data.join("validation/ff-llama3.1-8b-h100-vllm-tp1");
     let spec = val.join("spec/llama3.1_8b_h100_vllm_tp1_kv64.bin");
     let systems = data.join("vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f");
@@ -54,13 +53,12 @@ fn failure_free_run_matches_spotlab_ff() {
         eprintln!("skipped: AISim spec/systems not found");
         return;
     }
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let model = repo.join("catalog/models/llama-3.1-8b-instruct.toml");
     let dir = std::env::temp_dir().join(format!("spotlab-accept-ff-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let t_end = 600.0;
-    let w = slice(&data.join("workloads/mooncake-conversation.c131072.jsonl"), &dir, t_end);
+    let w = slice(&workload, &dir, t_end);
     let scheduler = r#"max_num_batched_tokens = 8192
 max_num_seqs = 256
 policy = "fcfs"

@@ -20,10 +20,13 @@ import json
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ff_compare import load_params  # noqa: E402
+
 
 def main() -> int:
     run = Path(sys.argv[1])
-    p = json.loads((run / "params.json").read_text())
+    p = load_params(run)
     kv = {
         "block_size": p["kv_block_size"],
         "prefix_caching": p["prefix_caching"],

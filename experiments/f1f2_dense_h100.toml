@@ -4,11 +4,13 @@
 # first-order cells are excluded until the EC refund and victim-composition fixes land.
 # Design, budget arithmetic and exclusions: experiments/f1f2_dense_h100.design.md.
 #
-#   D=/home/generic-account/Documents/networks_project/data
-#   python -m tools.planner plan experiments/f1f2_dense_h100.toml --out $D/runs/f1f2-dense-h100/plan \
-#       --timing-dir $D/timing/specs --systems $D/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f --no-refstats
-#   python -m tools.planner run $D/runs/f1f2-dense-h100/plan --runs $D/runs/f1f2-dense-h100/runs --workers 3
-#   python -m analysis report $D/runs/f1f2-dense-h100/runs --slo interactive --q-min 0.95
+#   D=data
+#   P="$D/runs/f1f2-dense-h100"
+#   S="$D/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f"
+#   python -m tools.planner plan experiments/f1f2_dense_h100.toml --out "$P/plan" \
+#       --timing-dir "$D/timing/specs" --systems "$S" --no-refstats
+#   python -m tools.planner run "$P/plan" --runs "$P/runs" --workers 3
+#   python -m analysis report "$P/runs" --slo interactive --q-min 0.95
 schema = "experiment.v2"
 name = "f1f2-dense-h100"
 model = "llama-3.1-70b"

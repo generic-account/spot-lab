@@ -34,17 +34,22 @@ import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
+from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
 import orjson
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools.paths import data_root
 
 JOIN_EPS = 1e-6  # weka.rs JOIN_EPSILON_SECONDS
 SEAM_MAX_GAP_S = 3600.0  # weka.rs SEAM_MAX_GAP_SECONDS
 SEAM_MIN_OVERLAP = 0.5  # weka.rs SEAM_MIN_OVERLAP_RATIO
 BLOCK_SIZE = 64
 
-DEFAULT_INPUT = "/home/generic-account/Documents/networks_project/data/raw/review/agentx/traces.jsonl"
+DEFAULT_INPUT = str(data_root() / "data/raw/review/agentx/traces.jsonl")
 SOURCE = "agentx"
 HF_REPO = "semianalysisai/cc-traces-weka-062126"
 HF_SHA = "23f152f6f0f9399a85901b89a6458def0ef16729"

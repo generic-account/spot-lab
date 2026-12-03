@@ -27,16 +27,16 @@ from __future__ import annotations
 import argparse
 import copy
 import json
-import os
 import tomllib
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import tomli_w
 
+from tools.paths import data_root, repo_root
+
 SCHEMA = "experiment.defaults.v1"
-REPO = Path(__file__).resolve().parents[2]
-DEFAULT_OUT = REPO / "experiments" / "defaults.toml"
+DEFAULT_OUT = repo_root() / "experiments" / "defaults.toml"
 CONSTANTS_REL = Path("data/lifecycle/lifecycle_constants.json")
 TOKENS = ("default", "low", "high", "warm", "cold", "untuned")
 GBPS_PER_GBYTES = 8.0
@@ -187,15 +187,7 @@ def per_instance_gbps(defaults: Optional[dict], instance_types: List[str]):
 
 
 def _default_constants() -> Path:
-    env = os.environ.get("SPOTLAB_DATA_ROOT")
-    roots = [Path(env)] if env else []
-    roots += [REPO]
-    if REPO.parent.name == "worktrees":
-        roots.append(REPO.parents[2])
-    for r in roots:
-        if (r / CONSTANTS_REL).exists():
-            return r / CONSTANTS_REL
-    return roots[-1] / CONSTANTS_REL
+    return data_root() / CONSTANTS_REL
 
 
 def main(argv=None) -> int:

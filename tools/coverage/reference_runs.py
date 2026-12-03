@@ -29,9 +29,13 @@ from pathlib import Path
 
 import yaml
 
-MAIN = Path("/home/generic-account/Documents/networks_project")
-MOONCAKE = MAIN / "data/raw/mooncake/conversation_trace.jsonl"
-AGENTX = MAIN / "data/raw/review/agentx/traces.jsonl"
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools.paths import data_root, repo_root
+
+DATA = data_root() / "data"
+MOONCAKE = DATA / "raw/mooncake/conversation_trace.jsonl"
+AGENTX = DATA / "raw/review/agentx/traces.jsonl"
 # Line indices (0-based) of complete AgentX plays: each finishes within ~1 h of
 # recorded time, includes subagent requests where available, and needs
 # <= 220k prompt+output tokens (fits a 262,144-token context).
@@ -140,10 +144,10 @@ def summarize(run_dir: Path, wall_s: float, rss_mb: float) -> dict:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--out", default=str(MAIN / "data/reference/aisim"))
+    ap.add_argument("--out", default=str(DATA / "reference/aisim"))
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--workloads", nargs="*", default=["mooncake", "agentx"])
-    ap.add_argument("--aisim", default=str(MAIN / ".venvs/aisim/bin/aisim"))
+    ap.add_argument("--aisim", default=str(repo_root() / ".venvs/aisim/bin/aisim"))
     ap.add_argument("--mooncake-limit", type=int, help="smoke test: replay only the first N Mooncake requests")
     args = ap.parse_args()
     out = Path(args.out)

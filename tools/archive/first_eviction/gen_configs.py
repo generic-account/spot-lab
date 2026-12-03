@@ -14,7 +14,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-ROOT = Path("/home/generic-account/Documents/networks_project")
+ROOT = Path(__file__).resolve().parents[3]
 OUT = ROOT / "data/runs/first-eviction"
 ENV = ROOT / "data/env"
 

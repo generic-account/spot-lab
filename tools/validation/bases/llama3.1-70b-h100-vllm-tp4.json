@@ -1,6 +1,6 @@
 {
  "model_hf": "meta-llama/Meta-Llama-3.1-70B",
- "il_model": "/home/generic-account/Documents/networks_project/spotlab/configs/models/llama-3.1-70b.toml",
+ "il_model": "spotlab/configs/models/llama-3.1-70b.toml",
  "aic_system": "h100_sxm",
  "il_hardware": "h100",
  "backend": "vllm",
@@ -15,9 +15,9 @@
  "kv_blocks": 7094,
  "context_length": 131072,
  "t_end_s": 600.0,
- "workload": "/home/generic-account/Documents/networks_project/data/workloads/mooncake-conversation.c131072.jsonl",
- "spec": "/home/generic-account/Documents/networks_project/data/validation/ff-llama3.1-70b-h100-vllm-tp4/spec/llama3.1_70b_h100_vllm_tp4_kv64.bin",
- "systems": "/home/generic-account/Documents/networks_project/data/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f",
+ "workload": "data/workloads/mooncake-conversation.c131072.jsonl",
+ "spec": "data/validation/ff-llama3.1-70b-h100-vllm-tp4/spec/llama3.1_70b_h100_vllm_tp4_kv64.bin",
+ "systems": "data/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f",
  "aisim_router": null,
  "il_router": null,
  "il_admission": "full_sequence"

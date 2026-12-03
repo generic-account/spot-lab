@@ -15,6 +15,9 @@ One ``params.json`` drives both sides so every pinned knob is written once:
      "spec": ".../qwen3_8b_h100_vllm0.24.0_tp1_kv64.bin", "systems": ".../systems",
      "aisim_router": null, "il_router": null}
 
+Relative input paths are rooted at the checkout, with ``data/`` paths rooted
+at the configured data location.
+
 SPOTLAB: patch 16 (spec). Optional ``"speculation": {"method": "mtp" | "eagle3" | "ngram",
 "nextn": n, "acceptance": [a1..an], "seed": s, "draft_checkpoint": id, "draft_config": path}``
 configures both sides: AISim's engine ``speculation`` block (MTP and EAGLE-3 take an expected
@@ -39,9 +42,28 @@ import math
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools.paths import data_root, repo_root  # noqa: E402
+
 
 def load_params(run: Path) -> dict:
-    return json.loads((run / "params.json").read_text())
+    params = json.loads((run / "params.json").read_text())
+    repo = repo_root()
+    data = data_root(repo)
+
+    def resolve(value: str) -> str:
+        path = Path(value)
+        if path.is_absolute():
+            return value
+        return str((data if path.parts[:1] == ("data",) else repo) / path)
+
+    for key in ("il_model", "provider", "workload", "session_workload", "weka_trace", "spec", "systems"):
+        if params.get(key):
+            params[key] = resolve(params[key])
+    speculation = params.get("speculation")
+    if speculation and speculation.get("draft_config"):
+        speculation["draft_config"] = resolve(speculation["draft_config"])
+    return params
 
 
 def read_jsonl(path: Path) -> list[dict]:

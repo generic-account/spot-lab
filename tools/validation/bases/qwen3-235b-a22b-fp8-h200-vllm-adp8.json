@@ -1,6 +1,6 @@
 {
  "model_hf": "Qwen/Qwen3-235B-A22B-FP8",
- "il_model": "/home/generic-account/Documents/networks_project/spotlab/configs/models/qwen3-235b-a22b-fp8.toml",
+ "il_model": "spotlab/configs/models/qwen3-235b-a22b-fp8.toml",
  "aic_system": "h200_sxm",
  "il_hardware": "h200",
  "backend": "vllm",
@@ -17,9 +17,9 @@
  "kv_blocks": 20000,
  "context_length": 131072,
  "t_end_s": 600.0,
- "workload": "/home/generic-account/Documents/networks_project/data/workloads/mooncake-conversation.c131072.jsonl",
- "spec": "/home/generic-account/Documents/networks_project/data/validation/ff-qwen3-235b-a22b-fp8-h200-vllm-dpattn8/spec/qwen3_235b_fp8_h200_vllm_adp8_ep8_kv16.bin",
- "systems": "/home/generic-account/Documents/networks_project/data/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f",
+ "workload": "data/workloads/mooncake-conversation.c131072.jsonl",
+ "spec": "data/validation/ff-qwen3-235b-a22b-fp8-h200-vllm-dpattn8/spec/qwen3_235b_fp8_h200_vllm_adp8_ep8_kv16.bin",
+ "systems": "data/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f",
  "aisim_router": null,
  "il_router": null,
  "il_admission": "full_sequence"

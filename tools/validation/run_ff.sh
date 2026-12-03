@@ -6,9 +6,14 @@
 # SPOTLAB_FF_TELEMETRY=1 adds AISim telemetry (speculative acceptance per interval).
 # Env: AISim's pinned dataset (tools/coverage/README.md), offline.
 set -euo pipefail
-ROOT="${SPOTLAB_ROOT:-/home/generic-account/Documents/networks_project}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-export AISIM_DATA_CACHE="${AISIM_DATA_CACHE:-$ROOT/data/vendor/aisim_data_cache}"
+ROOT="${SPOTLAB_ROOT:-$REPO}"
+DATA_ROOT="${SPOTLAB_DATA_ROOT:-$ROOT}"
+if [[ -z "${SPOTLAB_DATA_ROOT:-}" && ! -d "$ROOT/data" ]] &&
+    common="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+  DATA_ROOT="$(dirname "$common")"
+fi
+export AISIM_DATA_CACHE="${AISIM_DATA_CACHE:-$DATA_ROOT/data/vendor/aisim_data_cache}"
 export AISIM_DATA_OFFLINE=1
 export AISIM_OP_LATENCY_LOCAL="${AISIM_OP_LATENCY_LOCAL:-$AISIM_DATA_CACHE/ai-dynamo__aisim-data/c231f32bf3510fcd1addfe613d14619a79a4c24e}"
 unset AICONFIGURATOR_SYSTEMS_PATH

@@ -24,6 +24,8 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence
 import numpy as np
 import pandas as pd
 
+from tools.paths import main_checkout, repo_root
+
 from . import hist as H
 from .stats import (
     Estimate,
@@ -185,15 +187,15 @@ class RefStatsError(RuntimeError):
 
 def default_refstats_bin() -> Path:
     """$SPOTLAB_REFSTATS, else <this checkout>/bin/spotlab-refstats if present, else the main
-    checkout's bin/ (worktrees live under <main>/.claude/worktrees/<name>)."""
+    checkout's bin/."""
     env = os.environ.get("SPOTLAB_REFSTATS")
     if env:
         return Path(env)
-    root = Path(__file__).resolve().parents[1]
+    root = repo_root()
     own = root / "bin" / REFSTATS_BIN_NAME
-    if own.exists() or root.parent.name != "worktrees":
+    if own.exists():
         return own
-    return root.parents[2] / "bin" / REFSTATS_BIN_NAME
+    return main_checkout(root) / "bin" / REFSTATS_BIN_NAME
 
 
 def run_reference_stats(run_toml, horizon_s: float, replace_delay_s: float, out, *, bin=None,

@@ -14,6 +14,7 @@ import pytest
 from analysis import estimators as E
 from analysis import ff_rebill as FR
 from analysis import ledger as L
+from tools.paths import data_root, main_checkout
 from tools.planner import catalog as C
 from tools.planner import plan as P
 from tools.planner import search3 as S3
@@ -391,9 +392,7 @@ def test_eight_type_llama_drops_nothing_by_dominance(tmp_path):
 
 
 def _data_root():
-    r = ROOT
-    if not (r / "data").exists() and r.parent.name == "worktrees":
-        r = r.parents[2]
+    r = data_root(ROOT)
     if not (r / "data/workloads/mooncake-conversation.c131072.jsonl").exists():
         pytest.skip("Mooncake workload not available")
     return r
@@ -690,16 +689,10 @@ def test_rebill_row_prices():
 
 
 def _bin():
-    for b in (ROOT / "bin/spotlab-run", _data_root_or_none() and _data_root_or_none() / "bin/spotlab-run"):
-        if b and Path(b).exists():
-            return Path(b)
-    return None
-
-
-def _data_root_or_none():
-    r = ROOT
-    if r.parent.name == "worktrees":
-        return r.parents[2]
+    for root in (ROOT, main_checkout(ROOT)):
+        b = root / "bin/spotlab-run"
+        if b.exists():
+            return b
     return None
 
 

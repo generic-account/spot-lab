@@ -1,6 +1,6 @@
 {
  "model_hf": "sgl-project/DeepSeek-V4-Flash-FP8",
- "il_model": "/home/generic-account/Documents/networks_project/spotlab/configs/models/deepseek-v4-flash-fp8.toml",
+ "il_model": "spotlab/configs/models/deepseek-v4-flash-fp8.toml",
  "aic_system": "h100_sxm",
  "il_hardware": "h100",
  "backend": "vllm",
@@ -18,9 +18,9 @@
  "context_length": 1048576,
  "t_end_s": 1800.0,
  "time_scale": 3.0,
- "workload": "/home/generic-account/Documents/networks_project/data/validation/ff-dsv4-flash-fp8-h100-vllm-tp8/workloads/mooncake-conversation.c1048576.jsonl",
- "spec": "/home/generic-account/Documents/networks_project/data/validation/ff-dsv4-flash-fp8-h100-vllm-tp8/spec/dsv4flash_h100_vllm_tp8_kv256.bin",
- "systems": "/home/generic-account/Documents/networks_project/data/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f",
+ "workload": "data/validation/ff-dsv4-flash-fp8-h100-vllm-tp8/workloads/mooncake-conversation.c1048576.jsonl",
+ "spec": "data/validation/ff-dsv4-flash-fp8-h100-vllm-tp8/spec/dsv4flash_h100_vllm_tp8_kv256.bin",
+ "systems": "data/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f",
  "aisim_router": null,
  "il_router": null,
  "il_admission": "full_sequence"

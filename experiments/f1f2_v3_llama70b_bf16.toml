@@ -7,15 +7,16 @@
 #   4. headroom {+0, +1, +2} everywhere; x1.25 / x1.5 at the headline cell only
 # The F1/F2 v2 experiment (f1f2_dense_h100) stays valid as a v2 experiment; this is a new one.
 #
-#   D=/home/generic-account/Documents/networks_project/data
-#   P=$D/runs/f1f2-v3-llama70b-bf16
-#   python -m tools.planner plan experiments/f1f2_v3_llama70b_bf16.toml --out $P/plan --stage shapes \
-#       --timing-dir $D/timing/specs --systems $D/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f --no-refstats
-#   python -m tools.planner size experiments/f1f2_v3_llama70b_bf16.toml --out $P/plan --runs $P/runs \
-#       --timing-dir ... --systems ... --no-refstats
-#   python -m tools.planner plan experiments/f1f2_v3_llama70b_bf16.toml --out $P/plan --stage main \
-#       --sizing $P/plan/sizing.json --timing-dir ... --systems ... --no-refstats
-#   python -m tools.planner run $P/plan --runs $P/runs --workers 3
+#   D=data
+#   P="$D/runs/f1f2-v3-llama70b-bf16"
+#   S="$D/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f"
+#   python -m tools.planner plan experiments/f1f2_v3_llama70b_bf16.toml --out "$P/plan" --stage shapes \
+#       --timing-dir "$D/timing/specs" --systems "$S" --no-refstats
+#   python -m tools.planner size experiments/f1f2_v3_llama70b_bf16.toml --out "$P/plan" --runs "$P/runs" \
+#       --timing-dir "$D/timing/specs" --systems "$S" --no-refstats
+#   python -m tools.planner plan experiments/f1f2_v3_llama70b_bf16.toml --out "$P/plan" --stage main \
+#       --sizing "$P/plan/sizing.json" --timing-dir "$D/timing/specs" --systems "$S" --no-refstats
+#   python -m tools.planner run "$P/plan" --runs "$P/runs" --workers 3
 schema = "experiment.v3"
 name = "f1f2-v3-llama70b-bf16"
 model = "llama-3.1-70b"

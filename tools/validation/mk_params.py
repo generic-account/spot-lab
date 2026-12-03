@@ -5,7 +5,8 @@ overrides, then run ``ff_compare.py prepare`` on it.
     python -I tools/validation/mk_params.py BASE.json RUN_DIR key=value ...
 
 Values are parsed as JSON when possible (``replicas=8``, ``t_end_s=null``),
-otherwise kept as strings.
+otherwise kept as strings. ``ff_compare.py`` resolves relative input paths in
+the resulting ``params.json`` when preparing the run.
 """
 
 from __future__ import annotations

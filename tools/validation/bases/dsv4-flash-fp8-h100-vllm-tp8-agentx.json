@@ -1,10 +1,10 @@
 {
  "model_hf": "sgl-project/DeepSeek-V4-Flash-FP8",
- "il_model": "/home/generic-account/Documents/networks_project/spotlab/configs/models/deepseek-v4-flash-fp8.toml",
+ "il_model": "spotlab/configs/models/deepseek-v4-flash-fp8.toml",
  "aic_system": "h100_sxm",
  "il_hardware": "h100",
  "instance_type": "p5.48xlarge",
- "provider": "/home/generic-account/Documents/networks_project/providers/aws.toml",
+ "provider": "providers/aws.toml",
  "backend": "vllm",
  "backend_version": "0.32.0",
  "tp": 8,
@@ -20,9 +20,9 @@
  "aisim_kv_cache_extra": {"state_cache": {}},
  "context_length": 1048576,
  "trace_block_size": 64,
- "weka_trace": "/home/generic-account/Documents/networks_project/data/validation/ff-dsv4-flash-fp8-h100-vllm-tp8/workloads/agentx_subset.weka.jsonl",
- "session_workload": "/home/generic-account/Documents/networks_project/data/validation/ff-dsv4-flash-fp8-h100-vllm-tp8/workloads/agentx_subset.jsonl",
- "spec": "/home/generic-account/Documents/networks_project/data/validation/ff-dsv4-flash-fp8-h100-vllm-tp8/spec/dsv4flash_h100_vllm_tp8_kv256.bin",
- "systems": "/home/generic-account/Documents/networks_project/data/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f",
+ "weka_trace": "data/validation/ff-dsv4-flash-fp8-h100-vllm-tp8/workloads/agentx_subset.weka.jsonl",
+ "session_workload": "data/validation/ff-dsv4-flash-fp8-h100-vllm-tp8/workloads/agentx_subset.jsonl",
+ "spec": "data/validation/ff-dsv4-flash-fp8-h100-vllm-tp8/spec/dsv4flash_h100_vllm_tp8_kv256.bin",
+ "systems": "data/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f",
  "il_admission": "full_sequence"
 }

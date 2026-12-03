@@ -2,8 +2,11 @@
 # Regenerate fixtures/agentx_3sessions.aisim_times.json with AISim (client: agentx, fixed timing).
 # Needs the AISim venv; set AICONFIGURATOR_SYSTEMS_PATH as for any AISim run (arch.md §8.5).
 set -euo pipefail
-HERE="$(cd "$(dirname "$0")" && pwd)"
-AISIM="${AISIM:-/home/generic-account/Documents/networks_project/.venvs/aisim/bin/aisim}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -z "${AISIM:-}" ]]; then
+  ROOT="$(cd "${SPOTLAB_ROOT:-$HERE/../../..}" && pwd)"
+  AISIM="$ROOT/.venvs/aisim/bin/aisim"
+fi
 WORK="$(mktemp -d)"
 mkdir -p "$WORK/tiny-model"
 # AISim's tests/e2e tiny-model fixture with max_position_embeddings raised to 2M tokens.

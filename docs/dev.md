@@ -1,11 +1,17 @@
 # SpotLab development conventions (agents and humans)
 
+## Workflow on the server
+
+- **Delegation goes through the agent hub:** `hub submit` each job (the hub gives it its own worktree) and keep one background `hub watch` instead of polling. Don't create `.claude/worktrees/` by hand.
+- Delegated agents report progress with `HUB_NOTE` lines and request compute with `burst`; they don't run heavy work in their sandbox.
+- **Compute:** sweeps, sizing, calibrations and long validation runs go through `burst` (Colab by default; `docs/burst.md`). Builds and tests run locally, within the 2-slot cargo limit below.
+
 ## Building Rust: use tools/cargo_shared.sh (per-worktree target + shared sccache)
 
 - Use `tools/cargo_shared.sh` instead of `cargo`. Each worktree builds into its own `<worktree>/target-sim/` (gitignored), so worktrees can never see each other's stale artifacts.
-- **Compile cache:** every rustc call goes through `sccache` (`~/.cargo/bin/sccache`, `cargo install sccache --locked`) with a cache shared by all worktrees at `<main checkout>/.sccache/` (gitignored, 30 GB cap). A fresh worktree therefore gets mostly cache hits (arrow/parquet/aisim-core etc.) instead of a 9-18 min cold build. Changed crates miss and recompile, so builds are never stale.
+- **Compile cache:** every rustc call goes through `sccache` (`~/.cargo/bin/sccache`, `cargo install sccache --locked`) with a cache shared by all worktrees at `<main checkout>/.sccache/` (gitignored, 30 GB cap). The main checkout is derived from git (`--git-common-dir`; override `SPOTLAB_MAIN`), and `SCCACHE_BASEDIRS` strips the checkout prefix so worktrees at different paths share hits. A fresh worktree therefore gets mostly cache hits (arrow/parquet/aisim-core etc.) instead of a 9-18 min cold build. Changed crates miss and recompile, so builds are never stale.
   - The script starts the sccache server with the right env and restarts it if it was running against a different cache dir.
-  - aisim-core is a path dependency named by an **absolute** path into the main checkout (`third_party/` is symlinked into each worktree), so its cache key is identical across worktrees.
+  - aisim-core is a repo-relative path dependency. The build script symlinks `third_party/` from the main checkout when it is absent in a worktree.
 - **Builds:** `tools/cargo_shared.sh build --profile sim -p spotlab --bin spotlab-run`. It copies built executables to `<worktree>/bin/`; run binaries from there.
 - **Tests and other subcommands:** `tools/cargo_shared.sh test --profile sim -p spotlab-core`.
 - **Concurrency:** at most 2 cargo invocations run at once across all worktrees (two flock slot files in `.sccache/locks/`); a third waits for a free slot. This protects RAM (about 15 GB shared; a cold aisim-core build peaks near 2.3 GB).
@@ -21,4 +27,13 @@
 
 ## Data
 
-`data/` is gitignored and lives in the main checkout. Worktrees read and write it by absolute path: `/home/generic-account/Documents/networks_project/data/...`.
+`data/` is gitignored. Set `SPOTLAB_DATA_ROOT` to the directory containing `data/` to override its location.
+By default, tools use `data/` in the current checkout if present. Otherwise they use `data/` in the
+parent of the directory returned by `git rev-parse --path-format=absolute --git-common-dir`.
+If Git is unavailable or the lookup fails, tools use the current checkout. `SPOTLAB_ROOT` overrides
+the source checkout location. The experiment examples use `D=data` from the checkout that holds the
+data. When running them from another directory, set `D` to the shared data directory.
+
+After copying old data, run `python3 tools/relocate_data.py --data-root . --old /path/to/old/checkout`
+from the checkout containing the copied `data/`. It lists stale paths in known inputs. Add `--apply`
+to rewrite those paths.

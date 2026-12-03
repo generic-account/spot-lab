@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use spotlab_core::workload::sources::{
-    namespace, NsMode, RequestComposition, RequestFile, RequestSource, SessionComposition,
+    meta_path, namespace, NsMode, RequestComposition, RequestFile, RequestSource, SessionComposition,
     SessionFile, SessionFormSource, SessionStatus, Window,
 };
 use spotlab_core::{
@@ -13,8 +13,22 @@ use spotlab_core::{
     SessionSource,
 };
 
+#[path = "support/paths.rs"]
+mod paths;
+
 const FIX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-const DATA: &str = "/home/generic-account/Documents/networks_project/data/workloads";
+
+fn workload_path(name: &str) -> Option<PathBuf> {
+    let repo = paths::repo_root(env!("CARGO_MANIFEST_DIR"));
+    let path = paths::data_dir(&repo).join("workloads").join(name);
+    for required in [&path, &meta_path(&path)] {
+        if !required.is_file() {
+            eprintln!("skipping: {} not present", required.display());
+            return None;
+        }
+    }
+    Some(path)
+}
 
 fn tmpdir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("spotlab-src-{tag}-{}", std::process::id()));
@@ -261,11 +275,9 @@ fn splice_without_offset_ties_across_copies_and_shared_ids() {
 
 #[test]
 fn mooncake_splice_streams_lazily() {
-    let p = Path::new(DATA).join("mooncake-conversation.c131072.jsonl");
-    if !p.exists() {
-        eprintln!("skipping: {} not present", p.display());
+    let Some(p) = workload_path("mooncake-conversation.c131072.jsonl") else {
         return;
-    }
+    };
     let f = RequestFile::open(&p).unwrap();
     let d = f.duration_s();
     let comp = RequestComposition::Splice {
@@ -715,11 +727,9 @@ fn rss_kb(field: &str) -> u64 {
 #[test]
 #[ignore]
 fn agentx_262k_load_memory() {
-    let p = Path::new(DATA).join("agentx/agentx_mc262144_trunc_split1800_allmodels.jsonl.zst");
-    if !p.exists() {
-        eprintln!("skipping: {} not present", p.display());
+    let Some(p) = workload_path("agentx/agentx_mc262144_trunc_split1800_allmodels.jsonl.zst") else {
         return;
-    }
+    };
     let before = rss_kb("VmRSS:");
     let t0 = std::time::Instant::now();
     let file = Arc::new(SessionFile::open(&p).unwrap());

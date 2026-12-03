@@ -14,24 +14,11 @@ import os
 import sys
 from pathlib import Path
 
+from tools.paths import data_root, repo_root
+
 from . import calibrate as CAL
 from . import plan as P
 from . import runner as R
-
-
-def _repo_root() -> Path:
-    return Path(__file__).resolve().parents[2]
-
-
-def _default_data_root() -> Path:
-    env = os.environ.get("SPOTLAB_DATA_ROOT")
-    if env:
-        return Path(env)
-    root = _repo_root()
-    # Worktrees under <main>/.claude/worktrees/<name>: data/ lives in the main checkout.
-    if not (root / "data").exists() and root.parent.name == "worktrees":
-        return root.parents[2]
-    return root
 
 
 def _default_bin() -> Path:
@@ -40,10 +27,10 @@ def _default_bin() -> Path:
     env = os.environ.get("SPOTLAB_RUN")
     if env:
         return Path(env)
-    for base in (_repo_root(), _default_data_root()):
+    for base in (repo_root(), data_root()):
         if (base / R.DEFAULT_BIN).exists():
             return base / R.DEFAULT_BIN
-    return _repo_root() / R.DEFAULT_BIN
+    return repo_root() / R.DEFAULT_BIN
 
 
 def _plan_opts(a) -> P.Options:
@@ -114,8 +101,8 @@ def main(argv=None) -> int:
     def plan_args(p):
         p.add_argument("spec", type=Path)
         p.add_argument("--out", required=True)
-        p.add_argument("--root", default=str(_repo_root()), help="repo root for catalog/, providers/ (default: this checkout)")
-        p.add_argument("--data-root", default=str(_default_data_root()), help="where data/ lives (env SPOTLAB_DATA_ROOT)")
+        p.add_argument("--root", default=str(repo_root()), help="repo root for catalog/, providers/ (env SPOTLAB_ROOT)")
+        p.add_argument("--data-root", default=str(data_root()), help="directory containing data/ (env SPOTLAB_DATA_ROOT)")
         p.add_argument("--zone", default=P.DEFAULT_ZONE)
         p.add_argument("--coverage", nargs="*", help="coverage JSON files (default: <data-root>/data/coverage/{coverage,long_context}.json)")
         p.add_argument("--max-horizon-days", type=float, default=30.0, help="t_end auto cap; beyond → first-order only")

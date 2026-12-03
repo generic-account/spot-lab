@@ -34,6 +34,8 @@ from typing import Dict, List, Optional, Sequence
 import numpy as np
 import pandas as pd
 
+from tools.paths import data_root
+
 from .. import estimators as E
 from .. import ledger as L
 from .. import sensitivity as S_
@@ -122,10 +124,7 @@ def find_data_root(paths: Sequence[Path]) -> Optional[Path]:
             if a.name == "data" and ((a / "validation").exists() or (a / "env").exists()):
                 cands.append(a)
                 break
-    root = Path(__file__).resolve().parents[2]
-    cands += [root / "data"]
-    if root.parent.name == "worktrees":
-        cands.append(root.parents[2] / "data")
+    cands.append(data_root() / "data")
     for c in cands:
         if (c / "validation").exists() or (c / "env").exists():
             return c
