@@ -1,0 +1,36 @@
+
+us-east-1f (h=19.03) observed: below=0.69 zero=0.62 ep/day=4.19 spells/day=5.77 spell_med=1800s
+  us-east-1f|full    coupled below 0.62 [0.53, 0.72] zero 0.44 [0.33, 0.56] ep/day 5.91 [4.33, 7.33] spells/day 6.22 [4.72, 7.88] spell_med 1800.00 [1500.00, 2850.00] | in 5-95%: 3/5
+  us-east-1f|full    design  below 0.60 [0.50, 0.71] zero 0.43 [0.31, 0.57] ep/day 6.14 [4.56, 7.56] spells/day 6.46 [4.73, 8.11] spell_med 1500.00 [1342.50, 2400.00] | in 5-95%: 3/5
+  pooled|full        coupled below 0.46 [0.37, 0.58] zero 0.26 [0.16, 0.40] ep/day 8.74 [7.01, 10.48] spells/day 9.37 [7.40, 11.18] spell_med 1500.00 [1500.00, 2100.00] | in 5-95%: 1/5
+  pooled|full        design  below 0.43 [0.34, 0.54] zero 0.25 [0.15, 0.36] ep/day 8.98 [7.25, 10.71] spells/day 9.53 [7.64, 11.34] spell_med 1500.00 [1200.00, 1800.00] | in 5-95%: 1/5
+  us-east-1f|all     coupled below 0.67 [0.54, 0.80] zero 0.51 [0.33, 0.69] ep/day 5.28 [3.23, 7.40] spells/day 5.59 [3.46, 7.88] spell_med 2100.00 [1500.00, 3000.00] | in 5-95%: 5/5
+  us-east-1f|all     design  below 0.65 [0.51, 0.79] zero 0.51 [0.33, 0.69] ep/day 5.36 [3.38, 7.72] spells/day 5.67 [3.62, 8.27] spell_med 1500.00 [1200.00, 2400.00] | in 5-95%: 5/5
+  us-east-1f|all     union   below 0.95 [0.90, 0.98] zero 0.87 [0.78, 0.94] ep/day 0.79 [0.39, 1.50] spells/day 1.02 [0.55, 1.81] spell_med 39075.00 [4485.00, 167235.00] | in 5-95%: 0/5
+  pooled|all         coupled below 0.56 [0.42, 0.74] zero 0.40 [0.19, 0.63] ep/day 7.01 [4.17, 9.53] spells/day 7.48 [4.65, 10.16] spell_med 1800.00 [1500.00, 2400.00] | in 5-95%: 5/5
+  pooled|all         design  below 0.55 [0.38, 0.73] zero 0.40 [0.19, 0.63] ep/day 7.13 [4.33, 9.77] spells/day 7.52 [4.57, 10.47] spell_med 1500.00 [1200.00, 2100.00] | in 5-95%: 4/5
+  pooled|all         union   below 0.91 [0.79, 0.97] zero 0.81 [0.62, 0.91] ep/day 1.42 [0.55, 2.99] spells/day 1.73 [0.63, 3.86] spell_med 4650.00 [2400.00, 69375.00] | in 5-95%: 0/5
+
+us-east-2a (h=2.29) observed: below=0.29 zero=0.25 ep/day=2.02 spells/day=2.53 spell_med=600s
+  us-east-2a|full    coupled below 0.07 [0.04, 0.09] zero 0.01 [0.00, 0.02] ep/day 3.37 [2.47, 4.61] spells/day 3.43 [2.53, 4.67] spell_med 600.00 [600.00, 600.00] | in 5-95%: 2/5
+  us-east-2a|full    design  below 0.04 [0.02, 0.07] zero 0.00 [0.00, 0.02] ep/day 2.98 [1.85, 4.16] spells/day 2.98 [1.85, 4.16] spell_med 600.00 [300.00, 600.00] | in 5-95%: 3/5
+  pooled|full        coupled below 0.14 [0.07, 0.21] zero 0.02 [0.00, 0.09] ep/day 2.75 [2.08, 3.65] spells/day 2.81 [2.08, 3.71] spell_med 1500.00 [1200.00, 2100.00] | in 5-95%: 1/5
+  pooled|full        design  below 0.10 [0.04, 0.17] zero 0.02 [0.00, 0.07] ep/day 2.47 [1.69, 3.37] spells/day 2.50 [1.69, 3.37] spell_med 900.00 [600.00, 1500.00] | in 5-95%: 3/5
+  us-east-2a|all     coupled below 0.27 [0.08, 0.48] zero 0.16 [0.00, 0.38] ep/day 2.42 [1.46, 3.60] spells/day 2.42 [1.46, 3.65] spell_med 600.00 [600.00, 1500.00] | in 5-95%: 5/5
+  us-east-2a|all     design  below 0.24 [0.05, 0.45] zero 0.16 [0.00, 0.38] ep/day 2.19 [1.18, 3.31] spells/day 2.19 [1.18, 3.31] spell_med 600.00 [450.00, 900.00] | in 5-95%: 5/5
+  us-east-2a|all     union   below 0.40 [0.08, 0.68] zero 0.24 [0.01, 0.51] ep/day 1.52 [0.73, 2.47] spells/day 1.57 [0.79, 2.58] spell_med 600.00 [600.00, 2707.50] | in 5-95%: 5/5
+  pooled|all         coupled below 0.15 [0.08, 0.36] zero 0.03 [0.00, 0.24] ep/day 2.58 [1.69, 3.48] spells/day 2.64 [1.74, 3.60] spell_med 1800.00 [1200.00, 2700.00] | in 5-95%: 3/5
+  pooled|all         design  below 0.12 [0.05, 0.32] zero 0.04 [0.00, 0.21] ep/day 2.30 [1.46, 3.20] spells/day 2.33 [1.46, 3.21] spell_med 900.00 [600.00, 1650.00] | in 5-95%: 4/5
+  pooled|all         union   below 0.26 [0.08, 0.51] zero 0.11 [0.01, 0.36] ep/day 1.74 [1.12, 2.53] spells/day 1.94 [1.18, 2.70] spell_med 1500.00 [600.00, 2707.50] | in 5-95%: 5/5
+
+us-west-2c (h=9.81) observed: below=0.21 zero=0.16 ep/day=5.05 spells/day=5.84 spell_med=1950s
+  us-west-2c|full    coupled below 0.18 [0.15, 0.21] zero 0.09 [0.06, 0.11] ep/day 5.62 [4.83, 6.46] spells/day 5.79 [4.94, 6.63] spell_med 1800.00 [1500.00, 2400.00] | in 5-95%: 4/5
+  us-west-2c|full    design  below 0.17 [0.13, 0.20] zero 0.08 [0.06, 0.11] ep/day 5.56 [4.72, 6.46] spells/day 5.70 [4.83, 6.69] spell_med 1800.00 [1200.00, 2100.00] | in 5-95%: 3/5
+  pooled|full        coupled below 0.26 [0.18, 0.35] zero 0.16 [0.09, 0.25] ep/day 5.11 [4.27, 5.96] spells/day 5.25 [4.38, 6.12] spell_med 1650.00 [1200.00, 2100.00] | in 5-95%: 5/5
+  pooled|full        design  below 0.24 [0.16, 0.33] zero 0.15 [0.08, 0.24] ep/day 5.11 [4.21, 6.12] spells/day 5.23 [4.27, 6.24] spell_med 1500.00 [1200.00, 1800.00] | in 5-95%: 4/5
+  us-west-2c|all     coupled below 0.20 [0.16, 0.24] zero 0.10 [0.07, 0.13] ep/day 5.51 [4.72, 6.24] spells/day 5.67 [4.83, 6.46] spell_med 2100.00 [1792.50, 2700.00] | in 5-95%: 4/5
+  us-west-2c|all     design  below 0.18 [0.14, 0.22] zero 0.09 [0.07, 0.13] ep/day 5.45 [4.55, 6.29] spells/day 5.56 [4.66, 6.41] spell_med 1800.00 [1500.00, 2400.00] | in 5-95%: 4/5
+  us-west-2c|all     union   below 0.26 [0.21, 0.31] zero 0.11 [0.08, 0.15] ep/day 4.75 [4.05, 5.39] spells/day 5.28 [4.44, 6.07] spell_med 2400.00 [1800.00, 2700.00] | in 5-95%: 4/5
+  pooled|all         coupled below 0.34 [0.21, 0.52] zero 0.25 [0.11, 0.45] ep/day 4.61 [3.26, 5.67] spells/day 4.66 [3.36, 5.84] spell_med 1800.00 [1350.00, 2400.00] | in 5-95%: 5/5
+  pooled|all         design  below 0.34 [0.18, 0.53] zero 0.25 [0.10, 0.46] ep/day 4.44 [3.20, 5.62] spells/day 4.61 [3.26, 5.73] spell_med 1500.00 [1200.00, 2100.00] | in 5-95%: 4/5
+  pooled|all         union   below 0.60 [0.39, 0.80] zero 0.48 [0.23, 0.71] ep/day 2.47 [1.35, 3.94] spells/day 2.81 [1.52, 4.33] spell_med 2550.00 [1642.50, 3900.00] | in 5-95%: 1/5
