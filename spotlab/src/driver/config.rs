@@ -46,17 +46,19 @@
 //!
 //! [candidate]
 //! policy = "drain"                 # or give [policy] name (below); both must agree
-//! replace_at = "kill"              # drain / replay / migrate_all: "kill" (default) | "notice"
+//! replace_at = "kill"              # drain / replay / migration policies: "kill" (default) | "notice"
 //! variant = "fp8dyn"               # optional: planner registry engine variant (omitted = default)
 //! scheduler_profile = "kv_derived"  # optional: omitted = vllm_default
 //!
 //! [policy]                         # optional; decode migration (docs/design/migration.md §4)
-//! name = "migrate_all"
+//! name = "migrate_all"             # | "jit_hybrid" | "admission_hybrid" | "oracle_admission"
 //! max_concurrent_migrations_per_source = 1   # or "inf"
 //! migration_mode = "stop_and_copy" # | "two_phase"
 //! migration_setup_s = 0.005
 //! safety_s = 1.0
 //! p_finish = 0.5
+//! replan_s = 2.0                   # jit/admission/oracle: periodic re-plan, s ("inf" = events only)
+//! lambda = 0.0                     # admission_hybrid / oracle_admission: λ ("inf" = pure work)
 //! survival_seed_base = 20261201    # output-length survival fit draw (default seed_base)
 //! [candidate.aggregated]
 //! instance_type = "p5.48xlarge"
@@ -1313,6 +1315,31 @@ impl CandidateConfig {
     }
 }
 
+/// `replan_s` / `lambda`: a number (TOML `inf` included) or `"inf"` (the planner's form: its
+/// candidate keys hold finite numbers only).
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum FloatOrInf {
+    F(f64),
+    S(InfStr),
+}
+
+/// The string `"inf"`.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+pub enum InfStr {
+    #[serde(rename = "inf")]
+    Inf,
+}
+
+impl FloatOrInf {
+    pub fn get(self) -> f64 {
+        match self {
+            FloatOrInf::F(x) => x,
+            FloatOrInf::S(InfStr::Inf) => f64::INFINITY,
+        }
+    }
+}
+
 /// `max_concurrent_migrations_per_source`: a count or `"inf"`.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(untagged)]
@@ -1352,6 +1379,12 @@ pub struct PolicySection {
     pub safety_s: Option<f64>,
     #[serde(default)]
     pub p_finish: Option<f64>,
+    /// `jit_hybrid` / `admission_hybrid` / `oracle_admission`: periodic re-plan interval, s.
+    #[serde(default)]
+    pub replan_s: Option<FloatOrInf>,
+    /// `admission_hybrid` / `oracle_admission`: λ of `ΔP_SLO + λ·ΔGPU_s` (`inf` = pure work).
+    #[serde(default)]
+    pub lambda: Option<FloatOrInf>,
     /// Seed base of the draw the output-length survival is fitted on (default `seed_base`).
     #[serde(default)]
     pub survival_seed_base: Option<u64>,
@@ -1382,6 +1415,8 @@ impl RunConfig {
             migration_setup_s: p.migration_setup_s.unwrap_or(d.migration_setup_s),
             safety_s: p.safety_s.unwrap_or(d.safety_s),
             p_finish: p.p_finish.unwrap_or(d.p_finish),
+            replan_s: p.replan_s.map_or(d.replan_s, FloatOrInf::get),
+            lambda: p.lambda.map_or(d.lambda, FloatOrInf::get),
         };
         m.migration_mode
             .parse::<inference_lab::simulation::MigrationMode>()?;
@@ -1392,6 +1427,12 @@ impl RunConfig {
         }
         if !(0.0..=1.0).contains(&m.p_finish) {
             return Err(format!("[policy] p_finish {} must be in [0, 1]", m.p_finish));
+        }
+        if !(m.replan_s > 0.0) {
+            return Err(format!("[policy] replan_s {} must be > 0 (inf = events only)", m.replan_s));
+        }
+        if !(m.lambda >= 0.0) {
+            return Err(format!("[policy] lambda {} must be >= 0 (inf = pure work)", m.lambda));
         }
         Ok(m)
     }

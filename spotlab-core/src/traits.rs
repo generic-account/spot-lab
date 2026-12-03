@@ -196,6 +196,11 @@ pub trait Ctx {
     /// its worker's next pass boundary) and reaches `on_failed` to be rerouted. Too late in a
     /// hand-off or a frozen migration: an Error.
     fn evict(&mut self, req: &RequestId);
+    /// ORACLE ONLY (arch §5: any oracle is named `oracle_*`): `req`'s target output length, which
+    /// no realizable policy may read. Default `None` (a context without oracle access).
+    fn oracle_target_output_tokens(&self, _req: &RequestId) -> Option<u32> {
+        None
+    }
 }
 
 /// Recovery policy (§5.5).

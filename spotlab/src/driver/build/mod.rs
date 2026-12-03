@@ -350,6 +350,7 @@ pub fn build_driver(
         } else {
             Default::default()
         },
+        max_gap_g_s: stall_g_s,
     };
     let policy = crate::policy::by_name(
         &policy_name,

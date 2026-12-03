@@ -441,7 +441,7 @@ pending (unbilled) → running (billed) → boot (const) → weight load (flow) 
 | `replay` | At notice, kill the IL worker (not the instance) and resubmit elsewhere; the instance stays provider-terminated and refund-eligible | done |
 | `overprovision_fallback` | N_active + s standby per role, plus on-demand fallback under the availability model | done |
 | `migrate_all` [T2] | At notice, migrate every running decode request (below) | done |
-| `jit_hybrid`, `admission_hybrid`, `oracle_admission` [T2] | Deadline-scheduled and SLO-valued migrate/recompute choices (`docs/design/migration.md` §4.3–4.4) | reserved names, not implemented |
+| `jit_hybrid`, `admission_hybrid`, `oracle_admission` [T2] | Deadline-scheduled (each migration issued just in time at its §4.3 start, re-planned on migration events and every `replan_s`) and SLO-valued (`ΔP_SLO + λ·ΔGPU_s` per byte) migrate/recompute/drain choices; `oracle_admission` is the labeled oracle (reads target lengths; best plan of a restricted class on a single-source replay model) (`docs/design/migration.md` §4.3–4.4) | done |
 | SpotServe-lite [T2] | Re-parallelization arranger | not started |
 
 **Decode migration — how it works** (IL patch 8; reference: `docs/design/migration.md` v3 + amendment A1):
@@ -644,7 +644,7 @@ IL also gained `[scheduler] admission` (§8.3) and `handoff_bytes` (§8.4) optio
 | — | *cut-line: below is T2* | |
 | 6 | Patches 2b, 7, 8, 15, 16; `migrate_all`; search v3 | done |
 | 6.5 | Simplification and review pass: (a) one-off tooling to `tools/archive/`, `spotlab-ff` folded into `spotlab-run --mode ff`, deprecated `weight_source_gbps` alias dropped, `driver/build` and `tools/planner/plan` split by concern; (b) independent review of the merged batch; (c) this document condensed | (a), (c) done |
-| 7 | Remaining T2: stratified windows; `jit_hybrid` / `admission_hybrid`; SpotServe-lite; Hawkes / renewal / bootstrap / age-dependent environments; workload resampling and rate modulation; `compact`; NIC token bucket; peer loading; early notice signal; two zones; S2; S3; other victim mappings; availability coupling; reservations | T2 |
+| 7 | Remaining T2: stratified windows; SpotServe-lite; Hawkes / renewal / bootstrap / age-dependent environments; workload resampling and rate modulation; `compact`; NIC token bucket; peer loading; early notice signal; two zones; S2; S3; other victim mappings; availability coupling; reservations | T2 |
 | 9 | README rewrite (end of project): what SpotLab is, architecture sketch, quick start (build via `tools/cargo_shared.sh`, data, plan/run/report), course report and key results, validation status, attribution to Inference Lab, AISim and the data sources, upstream licenses | CORE (final) |
 
 ---

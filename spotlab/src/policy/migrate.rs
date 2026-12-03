@@ -65,9 +65,21 @@ impl OutputSurvival {
 }
 
 /// What a policy constructor may read beyond its parameters (§4: workload-level fits only).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct PolicyInputs {
     pub output_survival: OutputSurvival,
+    /// The max-gap SLO `g` (arch §7.2) `admission_hybrid` values against, s: the tightest finite
+    /// `max_gap_g_s` over the run's SLO classes; `+∞` without one.
+    pub max_gap_g_s: f64,
+}
+
+impl Default for PolicyInputs {
+    fn default() -> Self {
+        PolicyInputs {
+            output_survival: OutputSurvival::default(),
+            max_gap_g_s: f64::INFINITY,
+        }
+    }
 }
 
 /// `migrate_all` (and later migration policies) parameters; the engine-side ones
@@ -84,6 +96,12 @@ pub struct MigrateParams {
     pub safety_s: f64,
     /// Finish in place when `P_inplace` exceeds this; else replay now.
     pub p_finish: f64,
+    /// `jit_hybrid` / `admission_hybrid` / `oracle_admission`: periodic re-plan interval, s
+    /// (`+∞` = re-plan only at the notice and on migration events).
+    pub replan_s: f64,
+    /// `admission_hybrid` / `oracle_admission`: λ of `value = ΔP_SLO + λ·ΔGPU_s` (0 = pure SLO,
+    /// `+∞` = pure work).
+    pub lambda: f64,
 }
 
 impl Default for MigrateParams {
@@ -94,6 +112,8 @@ impl Default for MigrateParams {
             migration_setup_s: 0.005,
             safety_s: 1.0,
             p_finish: 0.5,
+            replan_s: 2.0,
+            lambda: 0.0,
         }
     }
 }
@@ -211,22 +231,108 @@ pub fn prune_to_deadline(
 
 /// [`prune_to_deadline`] over [`deadline_schedule_by`].
 pub fn prune_to_deadline_by(
-    mut cands: Vec<Candidate>,
+    cands: Vec<Candidate>,
     now: Time,
     deadline: Time,
     safety_s: f64,
     itl_of: &dyn Fn(&Candidate) -> f64,
     est: &dyn Fn(&Candidate, u64) -> f64,
 ) -> (Vec<Candidate>, Vec<Candidate>) {
+    let (kept, pruned, _) =
+        prune_to_deadline_after(cands, now, now, deadline, safety_s, itl_of, est);
+    (kept, pruned)
+}
+
+/// [`prune_to_deadline_by`] whose first start may not precede `not_before` (≥ `now`: the shared
+/// NIC is busy until then with copies already frozen). Returns (kept, pruned, start per kept).
+pub fn prune_to_deadline_after(
+    mut cands: Vec<Candidate>,
+    now: Time,
+    not_before: Time,
+    deadline: Time,
+    safety_s: f64,
+    itl_of: &dyn Fn(&Candidate) -> f64,
+    est: &dyn Fn(&Candidate, u64) -> f64,
+) -> (Vec<Candidate>, Vec<Candidate>, Vec<Time>) {
     let mut pruned = Vec::new();
     while !cands.is_empty() {
         let starts = deadline_schedule_by(&cands, now, deadline, safety_s, itl_of, est);
-        if starts[0] >= now {
-            break;
+        if starts[0] >= not_before {
+            return (cands, pruned, starts);
         }
         pruned.push(cands.pop().expect("non-empty"));
     }
-    (cands, pruned)
+    (cands, pruned, Vec::new())
+}
+
+/// The policy's own bytes towards each destination worker's rx link (§4: `flow_estimate_s`
+/// cannot see migrations not yet started): every worker of an instance shares its node NIC, so
+/// each is charged the bytes in flight towards any worker of that instance.
+pub fn link_queued(
+    ctx: &dyn Ctx,
+    inflight: &BTreeMap<WorkerRef, u64>,
+) -> BTreeMap<WorkerRef, u64> {
+    let mut out = BTreeMap::new();
+    if inflight.values().all(|&b| b == 0) {
+        return out;
+    }
+    for v in ctx.instances() {
+        let ws = ctx.workers(v.id);
+        let sum: u64 = ws.iter().map(|w| inflight.get(w).copied().unwrap_or(0)).sum();
+        if sum > 0 {
+            out.extend(ws.into_iter().map(|w| (w, sum)));
+        }
+    }
+    out
+}
+
+/// Mode-aware estimate of a `bytes` copy from `src` towards `probe` (the destination the policy
+/// would pick): `migration_setup_s` plus the flow estimate (0 without a probe).
+pub fn copy_estimate_s(
+    ctx: &dyn Ctx,
+    setup_s: f64,
+    src: WorkerRef,
+    probe: Option<WorkerRef>,
+    bytes: u64,
+) -> f64 {
+    let flow = probe
+        .and_then(|d| ctx.flow_estimate_s(bytes, &Endpoint::Worker(src), &Endpoint::Worker(d)))
+        .unwrap_or(0.0);
+    setup_s + flow
+}
+
+/// §4.3 for the non-decode requests of a noticed source `src`: a prefill-phase request finishes
+/// if its prefill estimate ends by `deadline − safety_s`, else it is evicted now; a KV-less
+/// waiting request is evicted now. `settled` records each request decided (once).
+pub fn settle_unstarted(
+    ctx: &mut dyn Ctx,
+    src: WorkerRef,
+    held: &[spotlab_core::RunningView],
+    deadline: Time,
+    safety_s: f64,
+    settled: &mut BTreeSet<RequestId>,
+) {
+    let now = ctx.now();
+    for r in held {
+        match r.phase {
+            Phase::Decode => {}
+            Phase::WaitingNoKv => {
+                if settled.insert(r.id.clone()) {
+                    ctx.evict(&r.id);
+                }
+            }
+            Phase::Prefill => {
+                let prompt = ctx
+                    .request_progress(&r.id)
+                    .map_or(r.context_tokens, |p| p.input_tokens);
+                let left = prompt.saturating_sub(r.context_tokens);
+                let done = now + ctx.prefill_estimate_s(left, src).unwrap_or(0.0);
+                if done > deadline - safety_s && settled.insert(r.id.clone()) {
+                    ctx.evict(&r.id);
+                }
+            }
+        }
+    }
 }
 
 /// §4.5: the live, non-noticed serving worker of `role` minimizing the estimated completion of a
@@ -316,7 +422,7 @@ pub fn drain_or_replay(
 }
 
 /// Fallback when [`Ctx::decode_step_estimate_s`] has no answer, s.
-const ITL_FALLBACK_S: f64 = 0.05;
+pub const ITL_FALLBACK_S: f64 = 0.05;
 
 /// Seconds per committed output token on `w`: one decode pass over the expected tokens a pass
 /// commits (> 1 under speculation; review M3). The `itl` of [`p_inplace`] and
@@ -368,10 +474,7 @@ impl MigrateAll {
 
     /// Mode-aware transfer estimate of `bytes` from `src` towards a destination of `role`.
     fn estimate(&self, ctx: &dyn Ctx, src: WorkerRef, probe: Option<WorkerRef>, bytes: u64) -> f64 {
-        let flow = probe
-            .and_then(|d| ctx.flow_estimate_s(bytes, &Endpoint::Worker(src), &Endpoint::Worker(d)))
-            .unwrap_or(0.0);
-        self.p.migration_setup_s + flow
+        copy_estimate_s(ctx, self.p.migration_setup_s, src, probe, bytes)
     }
 }
 
@@ -396,26 +499,7 @@ impl RecoveryPolicy for MigrateAll {
             max_out.extend(held.iter().map(|r| (r.id.clone(), r.max_output_tokens)));
             // Prefill-phase requests finish if they can before the deadline, else go now;
             // KV-less queued requests go now.
-            for r in &held {
-                match r.phase {
-                    Phase::Decode => {}
-                    Phase::WaitingNoKv => {
-                        if self.settled.insert(r.id.clone()) {
-                            ctx.evict(&r.id);
-                        }
-                    }
-                    Phase::Prefill => {
-                        let prompt = ctx
-                            .request_progress(&r.id)
-                            .map_or(r.context_tokens, |p| p.input_tokens);
-                        let left = prompt.saturating_sub(r.context_tokens);
-                        let done = now + ctx.prefill_estimate_s(left, src).unwrap_or(0.0);
-                        if done > deadline - self.p.safety_s && self.settled.insert(r.id.clone()) {
-                            ctx.evict(&r.id);
-                        }
-                    }
-                }
-            }
+            settle_unstarted(ctx, src, &held, deadline, self.p.safety_s, &mut self.settled);
             cands.extend(candidates(ctx, src));
             probe.insert(src, pick_destination(ctx, src, role, 0, 0, &queued));
         }

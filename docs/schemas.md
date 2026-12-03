@@ -426,14 +426,17 @@ spot_fraction = [0.0, 0.5, 1.0]
 standby = [0, 1]
 dp_attention = [false]               # optional; [false, true] searches DP-attention (patch 2b)
 spec = ["off"]                       # optional speculation axis: "off" | "mtp-<n>" | "eagle3-<n>" | "ngram-<n>" (n 1..3)
-policy = ["drain", "replay", "overprovision_fallback"]   # + "migrate_all" (decode migration, IL patch 8)
-replace_at = ["kill", "notice"]      # optional candidate dimension; drain / replay / migrate_all only
-# migrate_all parameters, each an optional per-candidate axis ([search] or every role's table; absent = run.v2 defaults):
+policy = ["drain", "replay", "overprovision_fallback"]   # + "migrate_all" | "jit_hybrid" | "admission_hybrid" | "oracle_admission" (decode migration)
+replace_at = ["kill", "notice"]      # optional candidate dimension; drain / replay / the migration policies only
+# migration-policy parameters, each an optional per-candidate axis ([search] or every role's table; absent = run.v2
+# defaults); a parameter multiplies only the policies that read it:
 # max_concurrent_migrations_per_source = [1]   # integer >= 1 | "inf"
 # migration_mode = ["stop_and_copy"]           # | "two_phase"
 # migration_setup_s = [0.005]
 # safety_s = [1.0]
 # p_finish = [0.5]
+# replan_s = [2.0]                            # jit_hybrid / admission_hybrid / oracle_admission; > 0 | "inf"
+# lambda = [0.0]                              # admission_hybrid / oracle_admission; >= 0 | "inf" (pure work)
 
 [speculation]                        # optional; used by roles whose spec != "off"
 acceptance = { mtp = [0.85, 0.3] }   # per method, per position (conditional); default AISim's [0.85, 0.3]
@@ -510,7 +513,7 @@ alternatives = { victim = ["count"], refund = ["none"], notice_lead_s = [30, 0],
 - **Notice override.** Experiment `[environment].notice` overrides the provider `[notice]`.
 - **Lifecycle defaults.** A top-level `defaults = "experiments/defaults.toml"` (generated from `data/lifecycle/lifecycle_constants.json` by `python -m tools.planner.defaults`) fills omitted `[lifecycle]` / `[network]` axes and resolves the tokens `"default"`, `"low"`, `"high"`, `"warm"`, `"cold"`, `"untuned"` and `"sweep"` (= low, default, high); `init_s` resolves by model id, `boot_s` by `[timing].backend`, `"per_instance"` per candidate instance type.
 - **Weight source.** The planner writes run.v2 `[network] weight_source = { per_client_gbps, aggregate_gbps }` from `weight_source_per_client_gbps` / `weight_source_aggregate_gbps` (or a run-form `weight_source` table). The former alias `weight_source_gbps` is removed in both experiment specs and run.v2 (an error); the provider-catalog per-type `weight_source_gbps` (§3) is unaffected.
-- **Migration and speculation.** A `migrate_all` candidate carries its parameter values as run.v2 `[policy]`; a role with `spec ≠ "off"` gets `[roles.<role>.spec] { method, nextn, acceptance, drafter_kv }`. A spec value is searched only where the model (registry `mtp_heads`, or LLAMA + `eagle3_draft`) and a coverage tuple support it; otherwise the role is rejected with a `spec_*` reason.
+- **Migration and speculation.** A migration-policy candidate carries its parameter values as run.v2 `[policy]`; a role with `spec ≠ "off"` gets `[roles.<role>.spec] { method, nextn, acceptance, drafter_kv }`. A spec value is searched only where the model (registry `mtp_heads`, or LLAMA + `eagle3_draft`) and a coverage tuple support it; otherwise the role is rejected with a `spec_*` reason.
 - **Engines.** The planner writes `[engine].hardware = "auto"` by default; P/D roles that differ get `[engine.prefill]` / `[engine.decode]` (hardware, spec, kv_blocks, scheduler).
 - **Event-conditioned runs.** Both arms carry `[pair]` (pair_id, arm, k, t0_index, t0_s, h_rec_s). With `spotlab-refstats`, the planner computes reference statistics once per (candidate fleet, hazard cell) and points the event arm's `process.age_file` at them.
 - **Optional sections.** For `modes = ["failure_free"]`, `[environment]`, `[robustness]` and `[runs].long_horizon` are optional.
@@ -850,11 +853,12 @@ fn expected_commits_per_pass(&self, w: WorkerRef) -> Option<f64>;  // 1, or 1 + 
 fn migrate(&mut self, req: &RequestId, dst: WorkerRef) -> MigrationId;   // deferred
 fn cancel_migration(&mut self, id: MigrationId);                  // after the freeze: Error
 fn evict(&mut self, req: &RequestId);                             // deferred; fails Evicted
+fn oracle_target_output_tokens(&self, req: &RequestId) -> Option<u32> { None }  // oracle_* policies ONLY
 // RecoveryPolicy gains (default no-op):
 fn on_migration(&mut self, _ctx: &mut dyn Ctx, _ev: &MigrationReport) {}
 ```
 
-Engine reports are dispatched to `on_migration` after the engine step (after that step's `on_failed`); refusals (`Precondition`, `NoCapacity` at `begin_migration`, or a noticed destination) right after the issuing callback's actions, at the same t. `MigrationKind::Frozen.bytes` is the migration's total (phase 1 + delta under `two_phase`). `spotlab::policy::by_name(name, &PolicyParams, &PolicyInputs)`; `PolicyInputs.output_survival` is the empirical output-length distribution of one request-form draw at `[policy] survival_seed_base` (default `seed_base`).
+Engine reports are dispatched to `on_migration` after the engine step (after that step's `on_failed`); refusals (`Precondition`, `NoCapacity` at `begin_migration`, or a noticed destination) right after the issuing callback's actions, at the same t. `MigrationKind::Frozen.bytes` is the migration's total (phase 1 + delta under `two_phase`). `spotlab::policy::by_name(name, &PolicyParams, &PolicyInputs)`; `PolicyInputs.output_survival` is the empirical output-length distribution of one request-form draw at `[policy] survival_seed_base` (default `seed_base`); `PolicyInputs.max_gap_g_s` is the tightest finite `max_gap_g_s` over the run's SLO classes (+∞ without one), the `g` of `admission_hybrid`.
 
 **Shared read-only data** (traces, catalog, timing engines) is passed as `Arc<T: Sync>`, so runs can be built on the planner thread and executed under rayon.
 

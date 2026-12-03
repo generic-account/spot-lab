@@ -1,5 +1,7 @@
 //! CORE recovery policies (arch §8.4): [`Drain`], [`Replay`], [`OverprovisionFallback`]; and
-//! the decode-migration policy [`MigrateAll`] (docs/design/migration.md §4.2, in [`migrate`]).
+//! the decode-migration policies [`MigrateAll`] (docs/design/migration.md §4.2, in [`migrate`])
+//! and [`Hybrid`] (`jit_hybrid`, `admission_hybrid`, `oracle_admission`: §4.3–§4.4, in
+//! [`hybrid`]).
 //!
 //! All three keep failed requests flowing with the default `on_failed` (resubmit now; the
 //! driver's buffer holds them while no worker is active) and replace lost capacity. They see only
@@ -7,7 +9,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod hybrid;
 pub mod migrate;
+pub use hybrid::{Hybrid, HybridKind};
 pub use migrate::{MigrateAll, MigrateParams, OutputSurvival, PolicyInputs};
 
 use spotlab_core::{
@@ -44,15 +48,13 @@ pub struct PolicyParams {
     pub standby_weights_resident: bool,
     /// `drain` / `replay` / `migrate_all`: when the replacement is launched.
     pub replace_at: Option<ReplaceAt>,
-    /// `migrate_all` (§4.2).
+    /// The decode-migration policies (§4.2–§4.4).
     pub migrate: MigrateParams,
 }
 
-/// Builds a policy by its experiment name. `replace_at` applies to `drain`, `replay` and
-/// `migrate_all`; `inputs` carries workload-level fits (the output-length survival).
-///
-/// `jit_hybrid`, `admission_hybrid` and `oracle_admission` (docs/design/migration.md §4.3–§4.4)
-/// are reserved names: they build from the same [`migrate`] pieces once implemented.
+/// Builds a policy by its experiment name. `replace_at` applies to `drain`, `replay` and the
+/// migration policies; `inputs` carries workload-level fits (the output-length survival, the
+/// max-gap SLO).
 pub fn by_name(
     name: &str,
     params: &PolicyParams,
@@ -71,10 +73,20 @@ pub fn by_name(
             params.standby_weights_resident,
         ))),
         ("overprovision_fallback", Some(_)) => {
-            Err("replace_at applies to the drain, replay and migrate_all policies only".into())
+            Err("replace_at applies to the drain, replay and migration policies only".into())
         }
-        ("jit_hybrid" | "admission_hybrid" | "oracle_admission", _) => {
-            Err(format!("policy {name:?} is not implemented yet"))
+        ("jit_hybrid" | "admission_hybrid" | "oracle_admission", r) => {
+            let kind = match name {
+                "jit_hybrid" => HybridKind::Jit,
+                "admission_hybrid" => HybridKind::Admission,
+                _ => HybridKind::Oracle,
+            };
+            Ok(Box::new(Hybrid::new(
+                kind,
+                params.migrate.clone(),
+                r.unwrap_or_default(),
+                inputs,
+            )))
         }
         _ => Err(format!("unknown policy {name:?}")),
     }

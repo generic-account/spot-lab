@@ -31,7 +31,7 @@ SpotLab is a CPU-only, trace-driven simulator. It answers: *what does it really 
 | **Workloads** (`spotlab-core`, `tools/adapters`) | Mooncake open loop (splice); AgentX closed-loop sessions at 128k / 262k / 1M. |
 | **Environment** (`spotlab-core/src/env`, `tools/env`) | Trace replay (SkyPilot/SpotServe), fitted regime-switching model with common shocks, pluggable victim/availability/notice models, reference statistics (`spotlab-refstats`). |
 | **Provider** (`spotlab-core/src/provider`, `providers/aws.toml`) | AWS: per-second billing, 60 s minimum, first-hour refund, constant spot discount, transfer pricing, evidence-based lifecycle constants. |
-| **Driver and policies** (`spotlab/src/driver`, `spotlab/src/policy`) | Drain, Replay, OverprovisionFallback × `replace_at` (kill or notice); `migrate_all`. Per-role engines; hardware derived from the catalog. |
+| **Driver and policies** (`spotlab/src/driver`, `spotlab/src/policy`) | Drain, Replay, OverprovisionFallback × `replace_at` (kill or notice); `migrate_all`, `jit_hybrid`, `admission_hybrid`, `oracle_admission`. Per-role engines; hardware derived from the catalog. |
 | **Planner** (`tools/planner`) | Search v3: shapes → sizing → main. vLLM batch tiers; precision variants; per-type TP; headroom fleets; `ff_rebill`; static reduction rules; speculation and migration axes. |
 | **Analysis** (`analysis/`) | Long-horizon and first-order estimators, regret, CVaR, Pareto, recovery time, F1–F7 figures, Markdown report, TTFT-overhead sensitivity. |
 
@@ -58,7 +58,7 @@ SpotLab is a CPU-only, trace-driven simulator. It answers: *what does it really 
 
 1. **Run the F1/F2 v3 sweep on the server** (§6). It is the first real result. Spec: `experiments/f1f2_v3_llama70b_bf16.toml`.
 2. **Low-hazard / event-conditioned follow-up sweep:** cheap, and its estimator bugs are fixed.
-3. **Smarter migration policies:** `jit_hybrid`, `admission_hybrid`, `oracle_admission` (names reserved; `docs/design/migration.md` §4). Then the **F3/F4 migration and network sweep:** migrate vs recompute vs drain across hazard, NIC tier, sharing mode, notice length; Mooncake and AgentX/DeepSeek-V4.
+3. **Smarter migration policies** `jit_hybrid`, `admission_hybrid`, `oracle_admission` are implemented (`docs/design/migration.md` §4; readings in `spotlab/src/policy/hybrid.rs`). Next, the **F3/F4 migration and network sweep:** migrate vs recompute vs drain across hazard, NIC tier, sharing mode, notice length; Mooncake and AgentX/DeepSeek-V4.
 4. **DeepSeek-V4 aggregated sweep** (~171 CPU-h, recommended next compute). FP8-dynamic Llama as a separate later experiment.
 5. **Paused designs.** These need adversarial review, then implementation:
    - **PP over small instances:** `docs/design/pp.md`, draft v1, unreviewed. The user wants this direction.

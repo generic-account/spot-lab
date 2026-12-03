@@ -435,4 +435,9 @@ impl Ctx for DriverCtx<'_> {
     fn evict(&mut self, req: &RequestId) {
         self.actions.push(Action::Evict(req.clone()));
     }
+
+    /// The workload's target output length of `req` (read only by `oracle_*` policies).
+    fn oracle_target_output_tokens(&self, req: &RequestId) -> Option<u32> {
+        self.d.buf.get(req).map(|q| q.output_tokens)
+    }
 }

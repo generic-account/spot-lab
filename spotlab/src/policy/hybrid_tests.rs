@@ -1,0 +1,677 @@
+//! Unit tests of the §4.3–§4.4 policies: the pure decision pieces at their edges, and the
+//! executor against a scripted [`Ctx`].
+
+use std::collections::BTreeMap;
+
+use spotlab_core::{
+    Endpoint, InstanceSlot, InstanceView, KeyNs, LaunchOutcome, LaunchRequest, Market,
+    MigrationId, PoolKey, RequestProgress,
+};
+
+use super::super::migrate::{deadline_schedule, prune_to_deadline_after};
+use super::*;
+
+// ---------------------------------------------------------------------------------------------
+// Pure pieces
+
+fn cand(id: &str, src: u32, n: u32, bytes: u64, value: f64) -> Candidate {
+    Candidate {
+        id: RequestId(id.into()),
+        src: WorkerRef(src),
+        context_tokens: n,
+        bytes,
+        need_blocks: 1,
+        value_s: value,
+    }
+}
+
+#[test]
+fn deadline_exactly_at_the_last_start_is_kept() {
+    // 1 GB/s, no growth; a 2 s copy into a window of exactly 2 s (deadline 3, safety 1).
+    let est = |b: u64| b as f64 / 1e9;
+    let c = vec![cand("a", 0, 1000, 2_000_000_000, 1.0)];
+    let s = deadline_schedule(&c, 0.0, 3.0, 1.0, 0.0, &est);
+    assert_eq!(s, vec![0.0]);
+    let (kept, pruned, starts) =
+        prune_to_deadline_after(c.clone(), 0.0, 0.0, 3.0, 1.0, &|_| 0.0, &|_, b| est(b));
+    assert_eq!((kept.len(), pruned.len(), starts), (1, 0, vec![0.0]));
+    // One nanosecond less and it is pruned.
+    let (kept, pruned, _) =
+        prune_to_deadline_after(c, 0.0, 0.0, 3.0 - 1e-9, 1.0, &|_| 0.0, &|_, b| est(b));
+    assert_eq!((kept.len(), pruned.len()), (0, 1));
+}
+
+#[test]
+fn frozen_copies_ahead_push_the_first_start_back() {
+    let est = |b: u64| b as f64 / 1e9;
+    let c = vec![cand("a", 0, 1000, 1_000_000_000, 2.0), cand("b", 0, 1000, 1_000_000_000, 1.0)];
+    // Deadline 5, safety 1: starts 2 and 3. With the NIC busy until 2.5 the second goes.
+    let (kept, pruned, starts) =
+        prune_to_deadline_after(c.clone(), 0.0, 0.0, 5.0, 1.0, &|_| 0.0, &|_, b| est(b));
+    assert_eq!((kept.len(), starts), (2, vec![2.0, 3.0]));
+    assert!(pruned.is_empty());
+    let (kept, pruned, starts) =
+        prune_to_deadline_after(c, 0.0, 2.5, 5.0, 1.0, &|_| 0.0, &|_, b| est(b));
+    assert_eq!((kept[0].id.0.as_str(), starts), ("a", vec![3.0]));
+    assert_eq!(pruned[0].id.0, "b", "the lowest density goes first");
+}
+
+#[test]
+fn p_inplace_of_a_request_finishing_before_the_deadline() {
+    let s = OutputSurvival::from_lengths(vec![100, 200, 300, 400]);
+    // 100 tokens committed, max 150: it ends (truncated) within 60 tokens' time.
+    assert_eq!(p_inplace_of(&s, 100, 150, 0.01, 0.6), 1.0);
+    // 200 tokens of time: P(L > 300 | L > 100) = 1/3 → P_inplace = 2/3.
+    assert!((p_inplace_of(&s, 100, 1000, 0.01, 2.005) - 2.0 / 3.0).abs() < 1e-12);
+    // Zero time left (deadline at now): only a request already at its max finishes.
+    assert_eq!(p_inplace_of(&s, 100, 1000, 0.01, 0.0), 0.0);
+    assert_eq!(p_inplace_of(&s, 100, 100, 0.01, 0.0), 1.0);
+}
+
+fn slo(since: f64, prefill: f64, wait: f64, est: f64, p_in: f64) -> SloInputs {
+    SloInputs {
+        since_commit_s: since,
+        prefill_dst_s: prefill,
+        queue_wait_s: wait,
+        est_s: est,
+        itl_s: 0.02,
+        p_inplace: p_in,
+    }
+}
+
+#[test]
+fn delta_p_slo_edges() {
+    let g = 1.0;
+    // Recompute misses g, migration meets it: ΔP = 1 − P_inplace.
+    assert!((delta_p_slo(&slo(0.01, 2.0, 0.0, 0.5, 0.25), g) - 0.75).abs() < 1e-12);
+    // Recompute meets g too: nothing to gain.
+    assert_eq!(delta_p_slo(&slo(0.01, 0.5, 0.0, 0.5, 0.0), g), 0.0);
+    // The migration misses g (queue wait behind frozen copies): ΔP = −1.
+    assert_eq!(delta_p_slo(&slo(0.01, 0.5, 0.6, 0.5, 0.0), g), -1.0);
+    // Exactly at g counts as met.
+    assert_eq!(delta_p_slo(&slo(0.0, 2.0, 0.0, 0.98, 0.0), g), 1.0);
+    // A request sure to finish in place: never worth moving on SLO grounds.
+    assert_eq!(delta_p_slo(&slo(0.01, 2.0, 0.0, 0.5, 1.0), g), 0.0);
+    // No gap SLO (g = ∞): every path meets it.
+    assert_eq!(delta_p_slo(&slo(0.01, 2.0, 0.0, 0.5, 0.0), f64::INFINITY), 0.0);
+}
+
+#[test]
+fn admission_rank_by_lambda() {
+    // λ = 0: pure SLO, only positive ΔP selected, ordered per byte.
+    assert_eq!(admission_rank(0.0, 5.0, 100, 0.0), (false, 0.0));
+    assert_eq!(admission_rank(1.0, 5.0, 100, 0.0), (true, 0.01));
+    assert!(!admission_rank(-1.0, 5.0, 100, 0.0).0);
+    // λ > 0 can outweigh a negative ΔP.
+    assert!(admission_rank(-1.0, 5.0, 100, 0.5).0);
+    // λ = ∞: pure work (migrate_all's density), every candidate with work selected.
+    assert_eq!(admission_rank(-1.0, 5.0, 100, f64::INFINITY), (true, 0.05));
+    assert!(!admission_rank(1.0, 0.0, 100, f64::INFINITY).0);
+}
+
+#[test]
+fn oracle_plan_class_sizes() {
+    assert_eq!(oracle_plans(0), vec![Vec::<usize>::new()]);
+    assert_eq!(oracle_plans(2).len(), 5); // {}, 0, 01, 1, 10
+    assert_eq!(oracle_plans(5).len(), 326);
+    assert_eq!(oracle_plans(6).len(), 64);
+    assert_eq!(oracle_plans(8).len(), 256);
+    // Beyond 5 every plan keeps density order.
+    assert!(oracle_plans(6).iter().all(|p| p.windows(2).all(|w| w[0] < w[1])));
+}
+
+#[test]
+fn oracle_outcome_uses_true_lengths() {
+    let c = |remaining, replay_gap_s| OracleCand {
+        remaining,
+        itl_s: 0.01,
+        gpu_s: 1.0,
+        replay_gap_s,
+    };
+    // 0 finishes in place in 1 s; 1 needs 100 s (deadline 10); a replay of 1 misses g = 0.5.
+    let cands = vec![c(100, 2.0), c(10_000, 2.0)];
+    let est = |_| 0.2;
+    let none = oracle_outcome(&cands, &[], &[], &est, 0.0, 10.0, 0.5);
+    assert_eq!(none, (1, 1.0));
+    let mig1 = oracle_outcome(&cands, &[1], &[5.0], &est, 0.0, 10.0, 0.5);
+    assert_eq!(mig1, (2, 2.0));
+    // Migrating 0 too: it finishes before its start (never moves), so no change in outcome.
+    let both = oracle_outcome(&cands, &[0, 1], &[4.0, 5.0], &est, 0.0, 10.0, 0.5);
+    assert_eq!(both, (2, 2.0));
+    // A copy slower than g misses the SLO but still saves the recompute.
+    let slow = |_| 0.6;
+    assert_eq!(oracle_outcome(&cands, &[1], &[5.0], &slow, 0.0, 10.0, 0.5), (1, 2.0));
+    assert!(oracle_better(mig1, none, 0.0));
+    assert!(!oracle_better(both, mig1, 0.0));
+    assert!(oracle_better((1, 5.0), (2, 1.0), f64::INFINITY));
+    assert!(!oracle_better((1, 5.0), (2, 1.0), 0.1));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Executor against a scripted Ctx
+
+/// Instance i has workers listed in `workers[i]`; instance 0 is the noticed source.
+#[derive(Default)]
+struct Mock {
+    now: Time,
+    insts: Vec<InstanceView>,
+    workers: BTreeMap<InstanceId, Vec<WorkerRef>>,
+    reqs: BTreeMap<WorkerRef, Vec<RunningView>>,
+    free_blocks: BTreeMap<WorkerRef, u64>,
+    free_slots: BTreeMap<WorkerRef, u32>,
+    /// rx rate of each destination worker, B/s.
+    rate: BTreeMap<WorkerRef, f64>,
+    bytes: BTreeMap<RequestId, u64>,
+    targets: BTreeMap<RequestId, u32>,
+    /// Prefill seconds per token.
+    prefill_per_tok: f64,
+    step_s: f64,
+    // Recorded actions.
+    migrates: Vec<(RequestId, WorkerRef)>,
+    cancels: Vec<MigrationId>,
+    evicts: Vec<RequestId>,
+    timers: Vec<(Time, u64)>,
+    next_mig: u64,
+}
+
+fn view(i: u64, noticed: Option<Time>) -> InstanceView {
+    InstanceView {
+        id: InstanceId(i),
+        slot: InstanceSlot {
+            instance: InstanceId(i),
+            pool: PoolKey::new("t1", "z1", Market::Spot).unwrap(),
+            key_ns: KeyNs::Active(Role::Aggregated),
+            slot: i as u32,
+            age_s: 0.0,
+        },
+        market: Market::Spot,
+        state: LifecycleState::Serving,
+        notice_deadline: noticed,
+        standby: false,
+        weights_resident: false,
+        queued: 0,
+        running: 0,
+        kv_used_frac: 0.0,
+    }
+}
+
+fn running(id: &str, n: u32, committed: u32, last: Time) -> RunningView {
+    RunningView {
+        id: RequestId(id.into()),
+        context_tokens: n,
+        committed_output: committed,
+        last_commit_t: Some(last),
+        phase: Phase::Decode,
+        max_output_tokens: 100_000,
+        migrating: false,
+    }
+}
+
+impl Mock {
+    /// Source instance 0 (worker 0, noticed at `now` with `deadline`), destinations: instance
+    /// 1 (workers 1, 2: one NIC) and instance 2 (worker 3); 1 GB/s each, 1 s/1000 prefill tokens.
+    fn new(deadline: Time) -> Mock {
+        let mut m = Mock {
+            prefill_per_tok: 1e-3,
+            step_s: 0.01,
+            ..Mock::default()
+        };
+        m.insts = vec![view(0, Some(deadline)), view(1, None), view(2, None)];
+        m.workers.insert(InstanceId(0), vec![WorkerRef(0)]);
+        m.workers.insert(InstanceId(1), vec![WorkerRef(1), WorkerRef(2)]);
+        m.workers.insert(InstanceId(2), vec![WorkerRef(3)]);
+        for w in 1..=3 {
+            m.free_blocks.insert(WorkerRef(w), 10_000);
+            m.free_slots.insert(WorkerRef(w), 64);
+            m.rate.insert(WorkerRef(w), 1e9);
+        }
+        m
+    }
+
+    fn add(&mut self, r: RunningView, bytes: u64) {
+        self.bytes.insert(r.id.clone(), bytes);
+        self.reqs.entry(WorkerRef(0)).or_default().push(r);
+    }
+
+    fn remove(&mut self, id: &str) {
+        for v in self.reqs.values_mut() {
+            v.retain(|r| r.id.0 != id);
+        }
+    }
+
+    fn migrated(&self) -> Vec<&str> {
+        self.migrates.iter().map(|m| m.0 .0.as_str()).collect()
+    }
+
+    fn evicted(&self) -> Vec<&str> {
+        self.evicts.iter().map(|r| r.0.as_str()).collect()
+    }
+
+    fn worker_inst(&self, w: WorkerRef) -> Option<InstanceId> {
+        self.workers.iter().find(|(_, ws)| ws.contains(&w)).map(|(i, _)| *i)
+    }
+}
+
+impl Ctx for Mock {
+    fn now(&self) -> Time {
+        self.now
+    }
+    fn instances(&self) -> Vec<InstanceView> {
+        self.insts.clone()
+    }
+    fn instance(&self, id: InstanceId) -> Option<InstanceView> {
+        self.insts.iter().find(|v| v.id == id).cloned()
+    }
+    fn request_progress(&self, r: &RequestId) -> Option<RequestProgress> {
+        let w = self.reqs.iter().find(|(_, v)| v.iter().any(|x| &x.id == r))?.0;
+        Some(RequestProgress {
+            id: r.clone(),
+            unit: spotlab_core::UnitId(r.0.clone()),
+            release_t: 0.0,
+            input_tokens: 0,
+            committed_output_tokens: 0,
+            first_token_t: None,
+            attempts: 1,
+            instance: self.worker_inst(*w),
+            buffered_failed: false,
+            last_commit_t: None,
+        })
+    }
+    fn flow_estimate_s(&self, bytes: u64, _src: &Endpoint, dst: &Endpoint) -> Option<f64> {
+        let Endpoint::Worker(d) = dst else { return None };
+        Some(bytes as f64 / self.rate.get(d)?)
+    }
+    fn drain(&mut self, _: InstanceId) {}
+    fn kill_workers(&mut self, _: InstanceId) {}
+    fn terminate(&mut self, _: InstanceId) {}
+    fn launch(&mut self, _: LaunchRequest) -> LaunchOutcome {
+        LaunchOutcome::Unavailable { until: f64::INFINITY }
+    }
+    fn promote_standby(&mut self, _: InstanceId) {}
+    fn resubmit(&mut self, _: &[RequestId], _: Time) {}
+    fn drop_requests(&mut self, _: &[RequestId]) {}
+    fn set_timer(&mut self, t: Time, tag: u64) {
+        assert!(t >= self.now, "timer in the past");
+        self.timers.push((t, tag));
+    }
+    fn workers(&self, inst: InstanceId) -> Vec<WorkerRef> {
+        self.workers.get(&inst).cloned().unwrap_or_default()
+    }
+    fn worker_requests(&self, w: WorkerRef) -> Vec<RunningView> {
+        self.reqs.get(&w).cloned().unwrap_or_default()
+    }
+    fn worker_free_blocks(&self, w: WorkerRef) -> Option<u64> {
+        self.free_blocks.get(&w).copied()
+    }
+    fn worker_free_seq_slots(&self, w: WorkerRef) -> Option<u32> {
+        self.free_slots.get(&w).copied()
+    }
+    fn migration_blocks(&self, req: &RequestId) -> Option<u64> {
+        self.bytes.get(req).map(|_| 10)
+    }
+    fn migration_bytes(&self, req: &RequestId) -> Option<u64> {
+        self.bytes.get(req).copied()
+    }
+    fn prefill_estimate_s(&self, tokens: u32, _: WorkerRef) -> Option<f64> {
+        Some(f64::from(tokens) * self.prefill_per_tok)
+    }
+    fn decode_step_estimate_s(&self, _: WorkerRef) -> Option<f64> {
+        Some(self.step_s)
+    }
+    fn expected_commits_per_pass(&self, _: WorkerRef) -> Option<f64> {
+        Some(1.0)
+    }
+    fn migrate(&mut self, req: &RequestId, dst: WorkerRef) -> MigrationId {
+        self.migrates.push((req.clone(), dst));
+        if let Some(f) = self.free_slots.get_mut(&dst) {
+            *f -= 1;
+        }
+        self.next_mig += 1;
+        MigrationId(self.next_mig - 1)
+    }
+    fn cancel_migration(&mut self, id: MigrationId) {
+        self.cancels.push(id);
+    }
+    fn evict(&mut self, req: &RequestId) {
+        self.evicts.push(req.clone());
+    }
+    fn oracle_target_output_tokens(&self, req: &RequestId) -> Option<u32> {
+        self.targets.get(req).copied()
+    }
+}
+
+fn policy(kind: HybridKind, p: MigrateParams, g: f64, survival: Vec<u32>) -> Hybrid {
+    let inputs = PolicyInputs {
+        output_survival: OutputSurvival::from_lengths(survival),
+        max_gap_g_s: g,
+    };
+    Hybrid::new(kind, p, ReplaceAt::Kill, &inputs)
+}
+
+fn params(safety: f64) -> MigrateParams {
+    MigrateParams {
+        safety_s: safety,
+        migration_setup_s: 0.0,
+        replan_s: f64::INFINITY,
+        ..MigrateParams::default()
+    }
+}
+
+/// Pending timer times, ascending, to 10 ms (the schedule's one-token growth refinement).
+fn times(m: &Mock) -> Vec<f64> {
+    let mut ts: Vec<f64> = m.timers.iter().map(|t| (t.0 * 100.0).round() / 100.0).collect();
+    ts.sort_by(f64::total_cmp);
+    ts
+}
+
+/// Fire the earliest pending timer at its time.
+fn fire_next(h: &mut Hybrid, m: &mut Mock) -> bool {
+    m.timers.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if m.timers.is_empty() {
+        return false;
+    }
+    let (t, tag) = m.timers.remove(0);
+    m.now = t;
+    h.on_timer(m, tag);
+    true
+}
+
+#[test]
+fn jit_issues_each_migration_at_its_start() {
+    // Deadline 10, safety 1: copies of 2 s and 1 s end at 9 → starts 6 (a, denser) ...
+    let mut m = Mock::new(10.0);
+    m.step_s = 1e9; // no context growth while waiting
+    m.add(running("a", 4000, 10, 0.0), 2_000_000_000); // density 4/2e9
+    m.add(running("b", 1000, 10, 0.0), 1_000_000_000); // density 1/1e9
+    let mut h = policy(HybridKind::Jit, params(1.0), f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 10.0);
+    assert!(m.migrates.is_empty(), "nothing issued before its start");
+    assert_eq!(times(&m), vec![6.0, 8.0], "a: [6, 8], b: [8, 9]");
+    assert!(fire_next(&mut h, &mut m));
+    assert_eq!(m.migrated(), vec!["a"]);
+    assert!(fire_next(&mut h, &mut m));
+    assert_eq!(m.migrated(), vec!["a", "b"]);
+    assert!(m.evicts.is_empty());
+}
+
+#[test]
+fn jit_never_moves_a_request_that_finished_before_its_start() {
+    let mut m = Mock::new(10.0);
+    m.step_s = 1e9;
+    m.add(running("a", 1000, 10, 0.0), 1_000_000_000);
+    let mut h = policy(HybridKind::Jit, params(1.0), f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 10.0);
+    assert_eq!(m.timers.len(), 1);
+    m.remove("a"); // completed in place
+    fire_next(&mut h, &mut m);
+    assert!(m.migrates.is_empty() && m.evicts.is_empty());
+}
+
+#[test]
+fn jit_tight_deadline_issues_now_and_prunes_the_rest() {
+    // Window 2 s (deadline 3, safety 1): a (2 s) fits starting now; b does not.
+    let mut m = Mock::new(3.0);
+    m.step_s = 1e9;
+    m.add(running("a", 4000, 10, 0.0), 2_000_000_000);
+    m.add(running("b", 1000, 10, 0.0), 1_000_000_000);
+    let mut h = policy(HybridKind::Jit, params(1.0), f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 3.0);
+    assert_eq!(m.migrated(), vec!["a"], "start == now: issued at once");
+    // b falls back: an empty survival takes it to continue → P_inplace 0 → replay now.
+    assert_eq!(m.evicted(), vec!["b"]);
+    assert!(m.timers.is_empty());
+}
+
+#[test]
+fn zero_lead_notice_falls_back_for_everything() {
+    let mut m = Mock::new(0.0);
+    m.add(running("a", 1000, 10, 0.0), 1_000_000_000);
+    // Every sampled length (12) exceeds its 10 committed tokens and no time is left
+    // (⌊0/itl⌋ = 0 tokens): P_inplace = 0 → replayed now.
+    let s = vec![12; 10];
+    let mut h = policy(HybridKind::Jit, params(0.0), f64::INFINITY, s);
+    h.on_notice(&mut m, InstanceId(0), 0.0);
+    assert!(m.migrates.is_empty());
+    assert_eq!(m.evicted(), vec!["a"]);
+}
+
+#[test]
+fn zero_capacity_destinations_fall_back() {
+    let mut m = Mock::new(3.0);
+    m.step_s = 1e9;
+    m.add(running("a", 1000, 10, 0.0), 1_000_000_000);
+    for w in 1..=3 {
+        m.free_blocks.insert(WorkerRef(w), 0);
+    }
+    let mut h = policy(HybridKind::Jit, params(0.0), f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 3.0);
+    // Scheduled with a probe-less estimate (start 3 − setup... = now + 3), issued at its
+    // timer, where no destination holds it: fallback.
+    while fire_next(&mut h, &mut m) {}
+    assert!(m.migrates.is_empty());
+    assert_eq!(m.evicted(), vec!["a"]);
+    // No free sequence slot behaves the same.
+    let mut m = Mock::new(3.0);
+    m.step_s = 1e9;
+    m.add(running("a", 1000, 10, 0.0), 1_000_000_000);
+    for w in 1..=3 {
+        m.free_slots.insert(WorkerRef(w), 0);
+    }
+    let mut h = policy(HybridKind::Jit, params(0.0), f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 3.0);
+    while fire_next(&mut h, &mut m) {}
+    assert!(m.migrates.is_empty());
+    assert_eq!(m.evicted(), vec!["a"]);
+}
+
+#[test]
+fn queued_bytes_are_charged_to_every_worker_on_the_dst_link() {
+    let mut m = Mock::new(100.0);
+    // Instance 2's NIC is half as fast: an idle link prefers instance 1.
+    m.rate.insert(WorkerRef(3), 0.5e9);
+    let mut inflight = BTreeMap::new();
+    let none = link_queued(&m, &inflight);
+    assert!(none.is_empty());
+    assert_eq!(
+        pick_destination(&m, WorkerRef(0), Role::Aggregated, 1_000_000_000, 1, &none),
+        Some(WorkerRef(1))
+    );
+    // 3 GB already heading to worker 1: worker 2 shares its NIC, so it is charged too, and the
+    // slower but idle instance 2 now finishes first (2 s vs 4 s).
+    inflight.insert(WorkerRef(1), 3_000_000_000);
+    let q = link_queued(&m, &inflight);
+    assert_eq!(q.get(&WorkerRef(2)), Some(&3_000_000_000));
+    assert_eq!(q.get(&WorkerRef(3)), None);
+    assert_eq!(
+        pick_destination(&m, WorkerRef(0), Role::Aggregated, 1_000_000_000, 1, &q),
+        Some(WorkerRef(3))
+    );
+    // Charging only the worker itself would wrongly pick worker 2.
+    assert_eq!(
+        pick_destination(&m, WorkerRef(0), Role::Aggregated, 1_000_000_000, 1, &inflight),
+        Some(WorkerRef(2))
+    );
+}
+
+#[test]
+fn hybrid_spreads_same_callback_issues_over_dst_links() {
+    // Both copies start now (window just fits two 1 s copies in sequence? no: one serial
+    // schedule) — issue a, then b at its timer: b sees a's bytes on instance 1's link.
+    let mut m = Mock::new(4.0);
+    m.step_s = 1e9;
+    m.add(running("a", 2000, 10, 0.0), 1_000_000_000);
+    m.add(running("b", 1000, 10, 0.0), 1_000_000_000);
+    let mut h = policy(HybridKind::Jit, params(1.0), f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 4.0);
+    while fire_next(&mut h, &mut m) {}
+    assert_eq!(m.migrates.len(), 2);
+    let i1 = |w: WorkerRef| w == WorkerRef(1) || w == WorkerRef(2);
+    assert!(i1(m.migrates[0].1));
+    assert_eq!(m.migrates[1].1, WorkerRef(3), "instance 1's link is loaded: {:?}", m.migrates);
+}
+
+#[test]
+fn replan_withdraws_a_queued_migration_pushed_past_the_deadline() {
+    let mut m = Mock::new(4.0);
+    m.step_s = 1e9;
+    m.add(running("a", 4000, 10, 0.0), 1_000_000_000);
+    m.add(running("b", 1000, 10, 0.0), 1_000_000_000);
+    let mut h = policy(HybridKind::Jit, params(1.0), f64::INFINITY, vec![]);
+    // Window 3 s: a starts at 1, b at 2 — fire both (b queued behind a).
+    h.on_notice(&mut m, InstanceId(0), 4.0);
+    while fire_next(&mut h, &mut m) {}
+    assert_eq!(m.migrated(), vec!["a", "b"]);
+    // a froze at t = 2 (late); b's context grew to 3 GB meanwhile: even against the hard
+    // deadline 4 (a re-plan spends the safety margin) its copy would start at 1 < now, so b
+    // (queued, not frozen) is withdrawn and falls back.
+    let a_dst = m.migrates[0].1;
+    m.now = 2.0;
+    m.remove("a"); // frozen: off the source's running set
+    m.bytes.insert(RequestId("b".into()), 3_000_000_000);
+    h.on_migration(
+        &mut m,
+        &MigrationReport {
+            id: MigrationId(0),
+            req: RequestId("a".into()),
+            src: WorkerRef(0),
+            dst: a_dst,
+            kind: MigrationKind::Frozen { t: 2.0, bytes: 2_000_000_000 },
+        },
+    );
+    assert_eq!(m.cancels, vec![MigrationId(1)]);
+    assert_eq!(m.evicted(), vec!["b"]);
+    // A stale report of an id it no longer tracks is ignored.
+    h.on_migration(
+        &mut m,
+        &MigrationReport {
+            id: MigrationId(1),
+            req: RequestId("b".into()),
+            src: WorkerRef(0),
+            dst: WorkerRef(3),
+            kind: MigrationKind::Aborted { t: 2.0, reason: AbortReason::Policy },
+        },
+    );
+    assert_eq!(m.evicted(), vec!["b"]);
+}
+
+#[test]
+fn replan_timer_reorders_with_fresh_bytes() {
+    let mut m = Mock::new(20.0);
+    m.step_s = 1e9;
+    m.add(running("a", 1000, 10, 0.0), 1_000_000_000);
+    let p = MigrateParams {
+        replan_s: 2.0,
+        ..params(1.0)
+    };
+    let mut h = policy(HybridKind::Jit, p, f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 20.0);
+    // An issue timer at 18 and a re-plan at 2.
+    assert_eq!(times(&m), vec![2.0, 18.0]);
+    // The context grew to 4 GB by the re-plan: its start moves to 15.
+    m.bytes.insert(RequestId("a".into()), 4_000_000_000);
+    fire_next(&mut h, &mut m);
+    assert_eq!(times(&m), vec![4.0, 15.0, 18.0]);
+    // The stale timer at 18 is ignored; the one at 15 issues (re-plans keep firing until then).
+    while m.migrates.is_empty() && fire_next(&mut h, &mut m) {}
+    assert!((m.now - 15.0).abs() < 0.01, "{}", m.now);
+    assert_eq!(m.migrated(), vec!["a"]);
+    while fire_next(&mut h, &mut m) {}
+    assert_eq!(m.migrates.len(), 1, "issued once");
+}
+
+#[test]
+fn admission_selects_only_slo_positive_requests() {
+    // g = 1 s. a: 4000-token context → recompute 4 s (misses g), copy 0.5 s (meets) → ΔP > 0.
+    // b: 500 tokens → recompute 0.5 s meets g → ΔP = 0, not selected at λ = 0.
+    // c: copy 2 s misses g, recompute 3 s misses: ΔP = −P_inplace ≤ 0.
+    let mut m = Mock::new(30.0);
+    m.add(running("a", 4000, 10, 0.0), 500_000_000);
+    m.add(running("b", 500, 10, 0.0), 100_000_000);
+    m.add(running("c", 3000, 10, 0.0), 2_000_000_000);
+    // A survival in which a request with 10 committed ends by 20 tokens: b drains, c too...
+    // except here each needs ⌊30 s/0.01⌋ tokens of time, so P_inplace = 1 for all with lengths
+    // ≤ 3000. Use long lengths so P_inplace = 0 and the fallback replays.
+    let s = vec![1_000_000; 4];
+    let mut h = policy(HybridKind::Admission, params(1.0), 1.0, s);
+    h.on_notice(&mut m, InstanceId(0), 30.0);
+    while fire_next(&mut h, &mut m) {}
+    assert_eq!(m.migrated(), vec!["a"]);
+    let mut ev = m.evicted();
+    ev.sort();
+    assert_eq!(ev, vec!["b", "c"], "not chosen, P_inplace ≤ p_finish: replay now");
+}
+
+#[test]
+fn admission_drains_a_request_likely_to_finish() {
+    let mut m = Mock::new(30.0);
+    m.add(running("a", 4000, 10, 0.0), 500_000_000);
+    // Every sampled length is 20: with 10 committed it ends within 10 tokens (0.1 s).
+    let mut h = policy(HybridKind::Admission, params(1.0), 1.0, vec![20; 4]);
+    h.on_notice(&mut m, InstanceId(0), 30.0);
+    while fire_next(&mut h, &mut m) {}
+    // ΔP = P_migrate − max(P_inplace = 1, ·) = 0: not migrated, and drained (not evicted).
+    assert!(m.migrates.is_empty() && m.evicts.is_empty());
+}
+
+#[test]
+fn admission_lambda_inf_is_pure_work() {
+    let mut m = Mock::new(30.0);
+    m.add(running("b", 500, 10, 0.0), 100_000_000);
+    let p = MigrateParams {
+        lambda: f64::INFINITY,
+        ..params(1.0)
+    };
+    let mut h = policy(HybridKind::Admission, p, 1.0, vec![1_000_000; 4]);
+    h.on_notice(&mut m, InstanceId(0), 30.0);
+    while fire_next(&mut h, &mut m) {}
+    assert_eq!(m.migrated(), vec!["b"], "recompute meets g, but λ = ∞ values the work");
+}
+
+#[test]
+fn oracle_skips_requests_that_finish_in_place_and_migrates_the_rest() {
+    let mut m = Mock::new(10.0);
+    m.add(running("short", 4000, 10, 0.0), 500_000_000);
+    m.add(running("long", 4000, 10, 0.0), 500_000_000);
+    m.add(running("never", 4000, 10, 0.0), 500_000_000);
+    // short: 100 tokens left (1 s < 10 s): finishes in place. long: misses the deadline.
+    // never: its copy would end too late for g, but its replay misses g too; λ = 0 and the
+    // byte tie-break leave it unplanned → evicted (oracle fallback: it cannot finish).
+    m.targets.insert(RequestId("short".into()), 110);
+    m.targets.insert(RequestId("long".into()), 100_000);
+    m.targets.insert(RequestId("never".into()), 100_000);
+    m.rate.insert(WorkerRef(3), 1e8); // keep the probe on instance 1
+    let mut h = policy(HybridKind::Oracle, params(1.0), 1.0, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 10.0);
+    while fire_next(&mut h, &mut m) {}
+    let mut mig = m.migrated();
+    mig.sort();
+    // Both long-running requests gain from moving (copy 0.5 s ≤ g; replay 4 s > g).
+    assert_eq!(mig, vec!["long", "never"]);
+    assert!(m.evicts.is_empty(), "short finishes in place: {:?}", m.evicts);
+}
+
+#[test]
+fn oracle_prefers_replay_when_it_meets_g_and_saves_bytes() {
+    let mut m = Mock::new(10.0);
+    m.add(running("a", 500, 10, 0.0), 500_000_000);
+    m.targets.insert(RequestId("a".into()), 100_000);
+    // Replay: 0.5 s prefill ≤ g = 1 → SLO met either way; λ = 0 → fewer bytes: no migration.
+    let mut h = policy(HybridKind::Oracle, params(1.0), 1.0, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 10.0);
+    while fire_next(&mut h, &mut m) {}
+    assert!(m.migrates.is_empty());
+    assert_eq!(m.evicted(), vec!["a"], "it cannot finish by the deadline: replay now");
+}
+
+#[test]
+fn hybrid_timer_tags_do_not_collide_with_replacement_retries() {
+    let mut m = Mock::new(10.0);
+    m.step_s = 1e9;
+    m.add(running("a", 1000, 10, 0.0), 1_000_000_000);
+    let mut h = policy(HybridKind::Jit, params(1.0), f64::INFINITY, vec![]);
+    h.on_notice(&mut m, InstanceId(0), 10.0);
+    assert!(m.timers.iter().all(|t| t.1 & TAG_BIT != 0));
+    // A replacer-space tag is not ours.
+    h.on_timer(&mut m, 0);
+    assert!(m.migrates.is_empty());
+}
