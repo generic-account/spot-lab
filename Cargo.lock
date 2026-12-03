@@ -2058,6 +2058,7 @@ dependencies = [
  "parquet",
  "serde",
  "serde_json",
+ "sha2",
  "spotlab-core",
  "toml",
  "zstd",

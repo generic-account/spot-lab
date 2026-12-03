@@ -405,3 +405,71 @@ fn try_run(cfg: &Path, out: &Path) -> bool {
         .unwrap()
         .success()
 }
+
+/// Availability WP R2 (docs/design/availability.md §4.1, §4.4): episode windows from the params
+/// fixture (sha-checked) and OPF `[policy]` keys end to end; the manifest records the episode
+/// resolution and the OPF parameters only when given; what R3 / R4 implement is refused.
+#[test]
+fn availability_params_and_opf_keys_in_manifest() {
+    let dir = tmp("avail-r2");
+    // SHA-256 of the frozen params fixture (also in tools/tests/fixtures/avail_run_v4.toml).
+    const SHA: &str = "b9cb5b5f46e98c551318d875ed3d8fbc13907d8d0eb95f9946536a3a158d2310";
+    let params = repo().join("spotlab/tests/fixtures/availability/params_v3.json");
+    let env = |unavail: &str, policy: &str| {
+        format!(
+            "{SCRIPTED_ENV}\n[environment.unavailable]\nparams = \"{}\"\n{unavail}\n{policy}",
+            params.display()
+        )
+    };
+    let ok_unavail = format!("params_sha256 = \"{SHA}\"\nscale = 2.0\nprobe_s = \"oracle\"");
+    let opf_keys = "[policy]\nname = \"overprovision_fallback\"\nrebalance = \"none\"\n\
+                    od_fallback = true\nrebalance_cooldown_s = 900.0";
+    let out = dir.join("ok");
+    run(&config_env(&dir, "overprovision_fallback", &env(&ok_unavail, opf_keys)), &out);
+    let m = json(&out.join("manifest.json"));
+    assert_eq!(m["status"], "ok");
+    let ep = &m["components"]["availability"]["episodes"];
+    assert_eq!(ep["params_sha256"], SHA);
+    assert_eq!(ep["scale"], 2.0);
+    assert_eq!(ep["probe_s"], "oracle");
+    assert_eq!(ep["resolved"]["form"], "episodes");
+    assert_eq!(ep["resolved"]["pool_map"]["p5.48xlarge|us-east-1a|spot"], "pooled");
+    // Scripted process: no stationary rate to resolve.
+    assert_eq!(ep["trigger_rate"]["basis"], "not_available");
+    let opf = &m["components"]["opf"];
+    assert_eq!(opf["rebalance"], "none");
+    assert_eq!(opf["rebalance_cooldown_s"], 900.0);
+    assert_eq!(opf["od_fallback"], true);
+
+    // Legacy configs gain nothing.
+    let legacy = dir.join("legacy");
+    run(&config(&dir, "overprovision_fallback"), &legacy);
+    let m = json(&legacy.join("manifest.json"));
+    assert!(m["components"].get("opf").is_none());
+    assert!(m["components"]["availability"].get("episodes").is_none());
+
+    // Refused: sha mismatch; probe_s = 180 (R3); [outputs] (R3); spothedge (R4).
+    let bad_sha = ok_unavail.replace("b9cb", "09cb");
+    let probe = ok_unavail.replace("probe_s = \"oracle\"", "probe_s = 180.0");
+    let outputs = format!("{opf_keys}\n[outputs]\nevent_digest = true");
+    let spothedge = opf_keys.replace("\"none\"", "\"spothedge\"");
+    for (i, (u, p)) in [
+        (bad_sha.as_str(), opf_keys),
+        (probe.as_str(), opf_keys),
+        (ok_unavail.as_str(), outputs.as_str()),
+        (ok_unavail.as_str(), spothedge.as_str()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let d = dir.join(format!("bad{i}"));
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(
+            !try_run(&config_env(&d, "overprovision_fallback", &env(u, p)), &d.join("out")),
+            "case {i} ran"
+        );
+    }
+    if std::env::var_os("SPOTLAB_KEEP").is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

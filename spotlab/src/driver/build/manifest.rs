@@ -93,7 +93,7 @@ pub fn manifest(
         env.insert(k.into(), section(k));
     }
     let env_id = id_of(&canonical_json(&toml::Value::Table(env)));
-    let components = json!({
+    let mut components = json!({
         "workload": info.workload,
         "process": info.environment["process"],
         "victim": cfg.environment.victim,
@@ -107,6 +107,12 @@ pub fn manifest(
         "flow_sharing": info.flow_sharing,
         "handoff": info.handoff,
     });
+    // Resolved overprovision_fallback parameters, only when `[policy]` gives any (§4.4).
+    if cfg.policy.any_opf_key() {
+        if let Ok(o) = cfg.opf_params() {
+            components["opf"] = serde_json::to_value(o).unwrap_or(Value::Null);
+        }
+    }
     let mut m = json!({
         "schema": "run.v2", "run_id": run_id, "experiment": cfg.experiment,
         "candidate_id": candidate_id, "env_id": env_id, "mode": cfg.mode, "rep": cfg.rep,

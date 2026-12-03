@@ -10,6 +10,7 @@
 //! All randomness is keyed (schemas §0.5): every process is a pure function of (spec, rep_seed).
 
 pub mod availability;
+pub mod avail_params;
 pub mod conditioned;
 pub mod fit;
 pub mod reference;
@@ -22,6 +23,11 @@ pub mod victim;
 pub use availability::{
     norm_ppf, AlwaysAvailable, DurationDist, LaunchParams, Opener, Overlap, Trigger, UnavailFallback,
     WindowParams, WindowStart, Windowed, WindowedSpec,
+};
+pub use avail_params::{
+    regime_trigger_rate_per_day, DurationChoice, ParamsFileV3, ParamsOverrides, ResolvedChoices,
+    TriggerChoice,
+    AVAILABILITY_PARAMS_SCHEMA,
 };
 pub use conditioned::{ec_age, ec_event_id, ec_pick_composition, ec_t0, EventConditioned};
 pub use fit::{
