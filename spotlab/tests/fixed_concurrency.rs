@@ -84,6 +84,32 @@ fn fixed_concurrency_through_driver_with_a_kill() {
     assert_eq!(recs, run(&text));
 }
 
+/// Exactly what the planner's frontier stage emits: `composition = { op = "sessions" }` (no
+/// rate, no horizon_s) plus the key. No horizon = the existing `sessions` default (unbounded):
+/// slots keep restarting through t_end until the run stops, so N sessions are live throughout
+/// the costed window.
+#[test]
+fn fixed_concurrency_planner_form_without_horizon() {
+    let n = 3u32;
+    let text = fixture_with(&format!(
+        "composition = {{ op = \"sessions\" }}\nfixed_concurrency = {n}"
+    ));
+    let cfg = RunConfig::from_toml_str(&text).unwrap();
+    assert_eq!(cfg.workload.fixed_concurrency, Some(n));
+    assert!(cfg.workload.composition.rate.is_none() && cfg.workload.composition.horizon_s.is_none());
+    let t_end = cfg.windows.t_end_s;
+    let recs = run(&text);
+    assert!(recs.iter().any(|r| r.start >= t_end), "starts continue past t_end");
+    for i in 0..(t_end * 10.0) as usize {
+        let t = i as f64 * 0.1;
+        let live = recs
+            .iter()
+            .filter(|r| r.start <= t && end(r).is_none_or(|e| t < e))
+            .count();
+        assert_eq!(live, n as usize, "t = {t}");
+    }
+}
+
 #[test]
 fn fixed_concurrency_config_errors() {
     let err = |comp: &str| RunConfig::from_toml_str(&fixture_with(comp)).unwrap_err();
