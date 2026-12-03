@@ -215,6 +215,11 @@ def test_session_checks(tmp_path):
     s = json.loads((B / "summary.json").read_text())
     assert sum(v for k, v in s["session_slo_fail"]["interactive"].items() if "unreleased" in k) == 1
     d = _copy(tmp_path, B)
+    # NC1: an abandoned session's unreleased turn counts in turns_counted, not in slo_fail/hist_by
+    n_rel = sum(g["n_counted"] for g in s["hist_by"]["input_tokens"]["groups"].values())
+    assert n_rel == sum(s["slo_fail"]["interactive"].values()) == s["turns_counted"] - 1
+    s2 = dict(s, turns_counted=n_rel - 1)
+    assert any("turns_counted" in e for e in S.validate_summary_additions(s2, list(MF.SLOS), "session", ["prefill", "decode"]))
     s["session_slo_fail"]["interactive"]["met"] += 1
     (d / "summary.json").write_text(json.dumps(s))
     assert any("session_slo_fail" in e for e in S.validate_run_dir(d))

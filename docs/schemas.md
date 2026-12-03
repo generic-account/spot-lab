@@ -937,9 +937,9 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `inbound` | u32 | no | requests | gauge: Σ migration inbound shells |
 | `kv_util_mean` | f32 | yes | fraction | gauge: mean KV utilization over serving replicas; null if none |
 | `kv_util_max` | f32 | yes | fraction | gauge: max KV utilization over serving replicas; null if none |
-| `prefill_tokens` | u64 | no | tokens | Σ ts_replica.prefill_tokens of the role (same interval grid) |
-| `output_tokens` | u64 | no | tokens | Σ ts_replica.output_tokens of the role |
-| `busy_s` | f64 | no | replica·s | Σ ts_replica.busy_s of the role |
+| `prefill_tokens` | u64 | no | tokens | as ts_replica.prefill_tokens, summed over the role's replicas, accumulated on ts_role's own grid |
+| `output_tokens` | u64 | no | tokens | as ts_replica.output_tokens, summed over the role's replicas, on ts_role's own grid |
+| `busy_s` | f64 | no | replica·s | as ts_replica.busy_s, summed over the role's replicas, on ts_role's own grid |
 | `cost_serving_usd` | f64 | no | USD | bill category serving (attribution final_bill_split.v1, §6.7.3) |
 | `cost_idle_usd` | f64 | no | USD | bill category idle |
 | `cost_standby_usd` | f64 | no | USD | bill category standby |
@@ -1005,7 +1005,7 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 - **Counters** sum events with time in the interval.
 - **Token counters** (`prefill_tokens`, `output_tokens`, `verify_tokens`) and `iters`, `batch_mean`, `batch_max`, `admissions` count IL passes *starting* in the interval (integers, no pro-rata split). They include passes later rolled back by a kill (scheduled work).
 - **`busy_s`** is the pass time [`start_time`, min(`end_time`, removal, `sim_end`)) inside the interval, split pro rata. A pass cut by a kill or by the end of the run counts only up to that point, so Σ `busy_s` = Σ truncated pass time.
-- `ts_role` work columns are the sums of the role's `ts_replica` columns (same grid at every level that writes `ts_replica`; at `minimal` they are accumulated the same way without writing replica rows).
+- `ts_role` work columns use the same per-pass rules as `ts_replica`, summed over the role's replicas, but are accumulated **on `ts_role`'s own Δ** (1 s at `full`, where `ts_replica` uses 10 s; at `minimal` no replica rows are written). They are not row sums of `ts_replica`; only totals over a common span (e.g. the window, whose edges are boundaries of both grids) agree, exactly for the start-attributed counters and up to float rounding for `busy_s`.
 
 **The observer** samples lazily in `Driver::run`, after `should_stop`, and never enqueues events (design §8).
 
@@ -1029,7 +1029,7 @@ So an exact split of `bill.total` must know the instance's end, which can be aft
 - **Settlement:** the instance's top-up (added to `startup`) and `refunded` from `bill(i, W)` go to the in-window interval holding the instance's end (`t_lo ≤ t_end < t_hi`), or, when the end is at or after `t_end` of the window (refund of a later kill), to the last in-window interval. Instances never billed or ending before the window have no settlement.
 - `cost_total_usd` = serving + idle + standby + startup + noticed − refunded, per row. A single interval's total can be negative (refund).
 - **Reconciliation:** Σ over in-window intervals of `ts_role.cost_*_usd` = Σ_i `bill(i, W)` per category, exactly (relative 1e-9). With `transfer_usd`: Σ in-window `cost_total_usd` + Σ in-window `transfer_usd` = `bill.total`.
-- **Cost to compute:** one `BillingRules::bill(i, W)` per instance at the end (already done for `summary.bill`), plus the gross usage pieces, which are the per-piece amounts of rule 1 (`bill(i, [t_lo, t_hi))` with the top-up and refund removed, or a `gross` helper exposing that loop). No look-ahead is needed at sample time: the writer buffers the per-interval gross rows (they are small) and adds the settlement when the run ends.
+- **Cost to compute:** one `BillingRules::bill(i, W)` per instance at the end (already done for `summary.bill`), plus the gross usage pieces. `BillingRules` (`spotlab-core/src/traits.rs`) has no `gross()` today. WP R chooses one of: (a) add `fn gross(&self, inst, window, price) -> Bill` to `BillingRules` (rule 1 only: no top-up, no refund; `AwsLinuxV1` factors its existing loop out), or (b) call `bill(i', [t_lo, t_hi) ∩ W)` on a copy `i'` with `timeline.end = None` (no top-up, no refund; valid because `end_at` already pushes `(t_end, Ended)` into the transitions, so the copy is unbilled after `t_end`). Then **settlement = `bill(i, W)` − Σ in-window gross**, per category (top-up into `startup`, `refunded`), placed in the settlement interval. Option (a) is preferred (no clones). No look-ahead is needed at sample time: the writer buffers the per-interval gross rows (they are small) and adds the settlement when the run ends.
 - `transfer_usd` is likewise computed at the end, exactly as `bill.transfer` (`record.rs`): weight loads by flow start time (delivered: `bytes`; cancelled: moved bytes; in flight at the end: none), migrations at delivery or abort.
 - A causal (but not reconciling) signal is the usage alone: serving + idle + standby + startup + noticed of intervals other than the settlement interval never depends on the future.
 
@@ -1060,14 +1060,14 @@ Keys (`SUMMARY_V1_KEYS`):
 
 **`slo_fail`:**
 - It counts **counted requests** (turns, also in closed loop) by the category of their `slo_fail_{L}` bitmask: 0 = `met`; bit 8 = `not_completed`; otherwise the set of failed terms, with `all3` for all three.
-- Every SLO's categories sum to `turns_counted` (also when `slo_names` is empty: then `slo_fail` is `{}`).
+- It counts **released** counted requests, i.e. the counted rows of `requests.parquet`. Every SLO's categories sum to that number (also when `slo_names` is empty: then `slo_fail` is `{}`). In open loop it equals `turns_counted`; in closed loop it equals Σ `turns_released` of counted sessions and is ≤ `turns_counted`, which (§6.2, record.rs) also counts turns never released. Unreleased turns appear only in `session_slo_fail` (bit `unreleased`).
 - In open loop, `met` = `slo.<L>.n_slo`.
 
 **`session_slo_fail`** (closed loop): counted sessions by the category of `sessions.slo_fail_{L}` (bits 1 = `turn_failed`, 2 = `unreleased`, 4 = `late`; `all3` for all three). Categories sum to `n_counted`, and `met` = `slo.<L>.n_slo`.
 
 **G = `{ n_counted, n_completed, slo_fail: {…as above…}, ttft: SH, tpot: SH, max_gap: SH, e2e: SH }`:**
 - It covers the counted requests whose input tokens fall in [lo, hi), or whose `recovery_path` matches (`none` = null).
-- The `n_counted` of each grouping sum to `turns_counted`. Every group is present, even when empty.
+- The `n_counted` of each grouping sum to the released counted requests (as `slo_fail`). Every group is present, even when empty.
 
 **SH = `{ "i": [...], "c": [...], "under": n, "over": n }`** is a sparse §6.3 log histogram:
 - `i` holds strictly ascending bucket indices in [0, 213); `c` holds positive counts.
@@ -1116,6 +1116,7 @@ Keys (`SUMMARY_V1_KEYS`):
 - Σ `released_slo_{L}` = counted requests with `slo_fail_{L}` = 0;
 - `summary.slo_fail` = the counts from `requests.parquet`;
 - `summary.session_slo_fail` = the counts from `sessions.parquet`, and its `met` = `slo.<L>.n_slo`;
+- released counted requests: Σ `hist_by` `n_counted` = `slo_fail` totals = counted `requests.parquet` rows; = `turns_counted` (open loop) or = Σ counted `sessions.turns_released` ≤ `turns_counted` (closed loop);
 - `requests.worker` ⊆ `ts_replica.worker`;
 - `ts_replica.busy_s` ≤ the interval length (busy time truncated at removal and `sim_end`);
 - the summary-addition rules of §6.7.4;

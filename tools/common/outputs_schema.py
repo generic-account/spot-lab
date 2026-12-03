@@ -262,9 +262,9 @@ TS_ROLE = _KEY + [
     Col("inbound", "u32", False, "requests", "gauge: Σ migration inbound shells"),
     Col("kv_util_mean", "f32", True, "fraction", "gauge: mean KV utilization over serving replicas; null if none"),
     Col("kv_util_max", "f32", True, "fraction", "gauge: max KV utilization over serving replicas; null if none"),
-    Col("prefill_tokens", "u64", False, "tokens", "Σ ts_replica.prefill_tokens of the role (same interval grid)"),
-    Col("output_tokens", "u64", False, "tokens", "Σ ts_replica.output_tokens of the role"),
-    Col("busy_s", "f64", False, "replica·s", "Σ ts_replica.busy_s of the role"),
+    Col("prefill_tokens", "u64", False, "tokens", "as ts_replica.prefill_tokens, summed over the role's replicas, accumulated on ts_role's own grid"),
+    Col("output_tokens", "u64", False, "tokens", "as ts_replica.output_tokens, summed over the role's replicas, on ts_role's own grid"),
+    Col("busy_s", "f64", False, "replica·s", "as ts_replica.busy_s, summed over the role's replicas, on ts_role's own grid"),
     Col("cost_serving_usd", "f64", False, "USD", "bill category serving (attribution final_bill_split.v1, §6.7.3)"),
     Col("cost_idle_usd", "f64", False, "USD", "bill category idle"),
     Col("cost_standby_usd", "f64", False, "USD", "bill category standby"),
@@ -437,9 +437,19 @@ def validate_summary_additions(s: dict, slo_names: Sequence[str], workload_form:
     if errs:
         return errs
     tot = _check_slo_fail(s["slo_fail"], slo_names, "summary.slo_fail", errs)
-    n_req = s.get("turns_counted", 0)
+    # slo_fail / hist_by count RELEASED counted requests (the rows of requests.parquet).
+    # turns_counted also counts unreleased turns of closed-loop sessions (record.rs), so the
+    # released total is == turns_counted in open loop and <= in closed loop.
+    try:
+        n_req = sum(g["n_counted"] for g in s["hist_by"]["input_tokens"]["groups"].values())
+    except (KeyError, TypeError, AttributeError):
+        n_req = s.get("turns_counted", 0)
+    tc = s.get("turns_counted", 0)
+    if (n_req != tc) if workload_form == "request" else (n_req > tc):
+        errs.append(f"summary.hist_by: released counted requests {n_req} vs turns_counted {tc} "
+                    f"(must be {'==' if workload_form == 'request' else '<='})")
     if any(v != n_req for v in tot.values()):
-        errs.append(f"summary.slo_fail: category totals {tot} != turns_counted {n_req}")
+        errs.append(f"summary.slo_fail: category totals {tot} != released counted requests {n_req}")
     if workload_form == "session":
         st = _check_slo_fail(s["session_slo_fail"], slo_names, "summary.session_slo_fail", errs, SESSION_SLO_CATEGORIES)
         for L, v in st.items():
@@ -479,7 +489,7 @@ def validate_summary_additions(s: dict, slo_names: Sequence[str], workload_form:
                 if m in ("ttft", "e2e") and n != grp["n_completed"]:
                     errs.append(f"{w}.{m}: total {n} != n_completed {grp['n_completed']}")
         if n_sum != n_req:
-            errs.append(f"summary.hist_by.{by}: Σ n_counted {n_sum} != turns_counted {n_req}")
+            errs.append(f"summary.hist_by.{by}: Σ n_counted {n_sum} != released counted requests {n_req}")
     occ_all = s["occupancy"]
     if roles is not None and set(occ_all) != set(roles):
         errs.append(f"summary.occupancy: keys {sorted(occ_all)} != active roles {sorted(roles)}")
@@ -757,6 +767,12 @@ def validate_run_dir(run_dir: Path) -> List[str]:
                 errs.append(f"summary.slo_fail.{L} != counts from requests.parquet")
         if "sessions" in t:
             se = t["sessions"]
+            n_rel = sum(n for c, n in zip(se["counted"], se["turns_released"]) if c)
+            n_rows = sum(1 for c in t["requests"]["counted"] if c) if "requests" in t else n_rel
+            n_hb = sum(g["n_counted"] for g in summary["hist_by"]["input_tokens"]["groups"].values())
+            if not n_rel == n_rows == n_hb:
+                errs.append(f"released counted turns: sessions {n_rel}, requests rows {n_rows}, "
+                            f"summary.hist_by {n_hb} must be equal")
             for L in slo:
                 cats = {c: 0 for c in SESSION_SLO_CATEGORIES}
                 for c, m in zip(se["counted"], se[f"slo_fail_{L}"]):

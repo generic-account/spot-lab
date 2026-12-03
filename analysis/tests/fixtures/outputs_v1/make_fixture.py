@@ -661,7 +661,8 @@ def summary(sc, with_v1=True):
         n_units = len(counted)
     s = {
         "schema": "summary.v1", "window": [w0, w1], "bill": b, "transfer_cost": transfer,
-        "n_counted": n_units, "turns_counted": len(counted),
+        "n_counted": n_units,
+        "turns_counted": len(counted) if sc["form"] == "request" else sum(u["turns_total"] for u in sc["sessions"] if u["counted"]),
         "offered_tokens": sum(r["input_tokens"] + r["output_tokens"] for r in counted),
         "completed_tokens": sum(r["input_tokens"] + r["delivered"] for r in done),
         "completed_units": len(done) if sc["form"] == "request" else sum(1 for s in sc["sessions"] if s["counted"] and s["status"] == "completed"),
