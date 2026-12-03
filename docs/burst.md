@@ -37,9 +37,7 @@ A worker receives the checkout's tracked files plus its untracked files that are
 
 Every task writes `$BURST_OUT/metrics.json` with these fields: `task`, `subcommand`, `exit_code`, `wall_s`, `spotlab_run_sha256`, `spotlab_commit`, `runs_done`.
 
-**Prerequisites as of 2026-12-03:**
-- **Timing specs.** Only the two H100 specs exist in `data/timing/specs/`. Compile the other six specs listed in `tools/burst/inputs.txt` first (H200 TP2/4/8, L40S TP8, RTX PRO 6000 TP4/8) with `tools/aisim_probe/compile_spec.py`. `stage_inputs.sh` refuses until they exist.
-- **AISim dependency path.** `spotlab/Cargo.toml` must name the `aisim-core` path dependency relative to the repo (`../third_party/aisim/crates/core`), not with a host path.
+**Prerequisites:** every compiled spec listed in `tools/burst/inputs.txt` exists in `data/timing/specs/` (all eight Llama-70B specs were compiled on 2026-12-03; for a new model or GPU, compile with `tools/aisim_probe/compile_spec.py` first, since `stage_inputs.sh` refuses missing inputs).
 
 ## 2. One-time: the inputs dataset
 
