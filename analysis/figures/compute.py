@@ -667,7 +667,7 @@ def invariants(ctx: Context) -> pd.DataFrame:
         add(f"0 ≤ n_slo({ctx.slo}) ≤ n_counted", (r[f"n_slo__{ctx.slo}"] >= 0) & (r[f"n_slo__{ctx.slo}"] <= r["n_counted"]))
     add("completed tokens ≤ offered tokens", r["completed_tokens"] <= r["offered_tokens"])
     if "daily" in r:
-        dsum = r["daily"].map(lambda s: sum(b.get("cost", 0.0) for b in json.loads(s)) if isinstance(s, str) else math.nan)
+        dsum = r["daily"].map(lambda s: sum(math.nan if b.get("cost") is None and "cost" in b else b.get("cost", 0.0) for b in json.loads(s)) if isinstance(s, str) else math.nan)
         add("Σ daily cost = window cost", (dsum - r["cost"]).abs() <= 1e-6 * r["cost"].abs() + 1e-9)
     ff = r[r["eff_mode"] == "failure_free"]
     if len(ff) and "provider_losses" in ff:
