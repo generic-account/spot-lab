@@ -16,6 +16,12 @@ RUNS = Path(__file__).parent / "fixtures" / "outputs_v1" / "runs"
 KEY = explore.KEY
 
 
+@pytest.fixture(autouse=True)
+def _close_figures():
+    yield
+    explore.plt.close("all")  # panels_for renders figures without saving them
+
+
 @pytest.fixture(scope="module")
 def frames():
     ctx = build_context([RUNS], data_root=RUNS, ttft_overheads=(0.0,))
@@ -143,7 +149,10 @@ def test_mixed_legacy_and_v1_group_records_drops(frames):
     acc = {slug: a for slug, _, _, _, a in explore.panels_for(meta, f, "interactive")}
     assert acc["throughput"]["n_runs_plotted"] == 1
     assert acc["throughput"]["n_runs_dropped"] == 1
-    assert acc["throughput"]["drop_reasons"] == {"legacy run without ts_fleet": 1}
+    assert acc["throughput"]["drop_reasons"] == {"legacy run without ts_fleet, ts_role": 1}
+    subplots = acc["throughput"]["subplots"]
+    assert subplots["tok_s_per_gpu"]["drop_reasons"] == {"legacy run without ts_fleet": 1}
+    assert subplots["tok_s_per_gpu_incl_standby"]["drop_reasons"] == {"legacy run without ts_fleet, ts_role": 1}
     assert acc["latency"]["drop_reasons"] == {"legacy run without ts_fleet, ts_role": 1}
     assert acc["slo_length"]["n_runs_dropped"] == 0
 
@@ -159,8 +168,9 @@ def test_run_reports_drops_in_sidecar_csv_and_caption(frames, tmp_path, monkeypa
     result = _run_grouped(frames, tmp_path, monkeypatch)
     name, prov = next((n, p) for n, p in result.items() if n.startswith("explore_throughput_"))
     assert prov["n_runs"] == 3 and prov["n_runs_dropped"] == 1
-    assert prov["drop_reasons"] == {"legacy run without ts_fleet": 1}
-    assert "1 of 3 runs not plotted: legacy run without ts_fleet (1)" in prov["caption"]
+    assert prov["drop_reasons"] == {"legacy run without ts_fleet, ts_role": 1}
+    assert "1 of 3 runs not plotted: legacy run without ts_fleet, ts_role (1)" in prov["caption"]
+    assert set(prov["subplots"]) == set(explore.THROUGHPUT_METRICS)
     sidecar = json.loads((tmp_path / f"{name}.json").read_text())
     assert sidecar["n_runs_plotted"] == 2
     csv = pd.read_csv(tmp_path / f"{name}.csv")
@@ -169,11 +179,15 @@ def test_run_reports_drops_in_sidecar_csv_and_caption(frames, tmp_path, monkeypa
 
 
 def test_two_models_split_into_separate_figures(frames, tmp_path, monkeypatch):
-    model = frames["runs"]["planner_key"].map({"pk_a": "llama-3.1-70b"}).fillna("qwen3-235b")
-    result = _run_grouped(frames, tmp_path, monkeypatch, model=model)
-    sets = {p["model"]: {r["planner_key"] for r in p["runs"]}
+    # Same stem, different catalog paths: distinct identities, so distinct groups.
+    model_id = frames["runs"]["planner_key"].map({"pk_a": "/a/llama-3.1-70b.toml", "pk_b": "/b/llama-3.1-70b.toml"})
+    model_id = model_id.fillna("/c/qwen3-235b.toml")
+    result = _run_grouped(frames, tmp_path, monkeypatch, model_id=model_id)
+    sets = {(p["model_id"], p["model"]): {r["planner_key"] for r in p["runs"]}
             for n, p in result.items() if n.startswith("explore_throughput_")}
-    assert sets == {"llama-3.1-70b": {"pk_a"}, "qwen3-235b": {"pk_b", "pk_c"}}
+    assert sets == {("/a/llama-3.1-70b.toml", "llama-3.1-70b"): {"pk_a"},
+                    ("/b/llama-3.1-70b.toml", "llama-3.1-70b"): {"pk_b"},
+                    ("/c/qwen3-235b.toml", "qwen3-235b"): {"pk_c"}}
 
 
 def test_shape_label_has_replicas_and_pd_split():
@@ -219,7 +233,7 @@ def test_slo_denominators_match_ledger(frames):
     # Closed loop: the outcome panel uses the session unit, as the ledger's q does.
     run_b = frames["runs"].loc[frames["runs"]["planner_key"].eq("pk_b"), KEY].iloc[0]
     _, sessions = explore.slo_data(req.loc[req[KEY].eq(run_b)], "interactive",
-                                   frames["sessions"].loc[frames["sessions"][KEY].eq(run_b)])
+                                   frames["sessions"].loc[frames["sessions"][KEY].eq(run_b)], closed=True)
     assert set(sessions["unit"]) == {"session"}
     assert sessions["n"].sum() == 2
     assert sessions.set_index("reason").loc["met", "fraction_of_counted"] == pytest.approx(0.5)  # summary q
@@ -231,3 +245,110 @@ def test_v1_overhead_mismatch_is_flagged(monkeypatch):
     df = pd.DataFrame([{"status": "ok", "run_dir": str(run), "n_slo__interactive": 9}])
     out = sensitivity.add_columns(df, (0.3,)).iloc[0]
     assert "outputs.v1 o=0 mismatch" in out["ttft_overhead_check"]
+
+
+def test_window_input_boundaries_and_no_commit_fallback():
+    fleet = pd.DataFrame({KEY: "r", "t_lo": [0.0, 10.0, 20.0, 30.0], "t_hi": [10.0, 20.0, 30.0, 40.0],
+                          "in_window": [False, True, True, False]})
+    req = pd.DataFrame({
+        KEY: "r",
+        "release_s": [9.0, 25.0, 29.0, 9.0, 12.0, 12.0],
+        "ttft_s": [1.0, 5.0, 0.999, 0.99, np.nan, 0.5],
+        "input_tokens": [1, 10, 100, 1000, 10000, 100000],
+    })
+    # 10.0 is in [10, 30); 30.0 is not; 29.999 is; 9.99 is before; a null TTFT (no first token)
+    # adds nothing; a first token without a client commit (engine fallback, kept by the TTFT-based
+    # estimate) is counted.
+    assert explore.window_input_tokens(req, fleet).to_dict() == {"r": 1 + 100 + 100000}
+    # No in-window intervals: no window, no tokens (not an error).
+    assert explore.window_input_tokens(req, fleet.assign(in_window=False)).empty
+
+
+def test_standby_with_pp_and_pd_roles():
+    runs = pd.DataFrame({KEY: ["r"], "prefill_tp": [8], "prefill_pp": [2], "decode_tp": [4], "decode_pp": [np.nan]})
+    role = pd.DataFrame({
+        KEY: "r", "role": ["prefill", "decode", "prefill", "decode", "prefill"],
+        "t_lo": [0.0, 0.0, 10.0, 10.0, 20.0], "t_hi": [10.0, 10.0, 20.0, 20.0, 30.0],
+        "in_window": [True, True, True, True, False], "replicas_standby": [1, 2, 0, 1, 5],
+    })
+    # prefill: 1 × 10 s × (8 × 2); decode: 3 × 10 s × 4; the out-of-window row is ignored.
+    assert explore.standby_gpu_seconds(role, runs).to_dict() == {"r": 160.0 + 120.0}
+
+
+def test_model_identity_from_run_toml(tmp_path):
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "run.toml").write_text('[engine]\nmodel = "/home/x/configs/models/llama-3.1-70b.toml"\n')
+    identity = explore.model_identity(str(run))
+    assert identity == "/home/x/configs/models/llama-3.1-70b.toml"
+    assert explore.model_label(identity) == "llama-3.1-70b"
+    (run / "run.toml").write_text('schema = "run.v2"\n')
+    assert explore.model_identity(str(run)) == explore.UNKNOWN_MODEL
+    assert explore.model_identity(None) == explore.model_label(explore.UNKNOWN_MODEL) == explore.UNKNOWN_MODEL
+
+
+def _closed_group(frames, **replace):
+    meta, f = _group(frames, ["pk_b"])
+    f.update(replace)
+    return meta, {slug: (data, a) for slug, _, (_, data), _, a in explore.panels_for(meta, f, "interactive")}
+
+
+def test_closed_loop_without_sessions_is_reported_not_switched(frames):
+    meta, out = _closed_group(frames, sessions=pd.DataFrame())
+    data, acc = out["slo_reason"]
+    assert data.empty  # no silent fallback to request units
+    assert acc["n_runs_dropped"] == 1 and acc["drop_reasons"] == {"run without sessions": 1}
+    data, acc = out["slo_length"]
+    assert set(data["unit"]) == {"turn"} and acc["n_runs_dropped"] == 0
+
+
+def test_closed_loop_sessions_without_released_requests(frames):
+    meta, out = _closed_group(frames, requests=pd.DataFrame())
+    data, acc = out["slo_reason"]
+    # Session outcomes do not depend on the request table; unreleased turns are failures.
+    assert set(data["unit"]) == {"session"} and data["n"].sum() == 2
+    assert data.set_index("reason").loc["met", "fraction_of_counted"] == pytest.approx(0.5)
+    assert acc["n_runs_dropped"] == 0
+    assert out["slo_length"][1]["drop_reasons"] == {"run without requests": 1}
+
+
+def test_has_slo_nan_guard():
+    assert not explore._has_slo(np.nan, "interactive")
+    assert not explore._has_slo(None, "interactive")
+    assert not explore._has_slo(["interactive"], None)
+    assert explore._has_slo(["relaxed", "interactive"], "interactive")
+    assert explore._has_slo(np.array(["interactive"], dtype=object), "interactive")
+
+
+def test_siblings_deduplicated_and_pp_cleared(tmp_path):
+    import tomllib
+
+    import tomli_w
+
+    from analysis.tests.test_outputs import A, _with_siblings
+
+    runs = _with_siblings(tmp_path)
+    cfg = tomllib.loads((runs / A / "run.toml").read_text())
+    cfg["candidate"]["aggregated"]["pp"] = 2  # the representative uses PP; its sibling table does not
+    (runs / A / "run.toml").write_text(tomli_w.dumps(cfg))
+    rt = O.runs_table(runs).set_index("planner_key")
+    sib = "pk_a+rebill:candA_allspot"
+    assert rt.loc["pk_a", "aggregated_pp"] == 2
+    assert pd.isna(rt.loc[sib, "aggregated_pp"])
+
+    ctx = build_context([runs], slo="interactive", data_root=runs, ttft_overheads=(0.0,))
+    loaded = explore.load_frames(ctx)
+    meta = loaded.pop("runs")
+    meta = meta.loc[meta["planner_key"].isin(["pk_a", sib])]
+    assert len(meta) == 2
+    rep = meta.loc[meta["planner_key"].eq("pk_a"), KEY].iloc[0]
+    assert list(explore.representatives(meta)) == [rep]
+    out = {slug: (data, a) for slug, _, (_, data), _, a in explore.panels_for(meta, loaded, "interactive")}
+    latency, acc = out["latency"]
+    assert list(latency[KEY]) == [rep] and acc["n_runs_deduplicated"] == 1 and acc["n_runs"] == 1
+    length, acc = out["slo_length"]
+    counted = loaded["requests"]
+    assert length["n"].sum() == counted.loc[counted[KEY].eq(rep), "counted"].sum()
+    assert acc["n_runs_dropped"] == 0
+    # Cost-bearing figures keep both (re-billed) points.
+    assert out["cost_split"][1]["n_runs"] == 2

@@ -20,7 +20,7 @@ QUANTILES = (50, 90, 99)
 FRAME_LABELS = {"requests": "requests", "fleet": "ts_fleet", "role": "ts_role", "events": "events",
                 "sessions": "sessions"}
 SESSION_BITS = ((1, "turn failed"), (2, "unreleased turns"), (4, "late finish"))
-GROUP_KEYS = ["experiment", "model", "variant", "workload_form", "slo_definition"]
+GROUP_KEYS = ["experiment", "model_id", "variant", "workload_form", "slo_definition"]
 plt = S.plt
 
 
@@ -50,16 +50,20 @@ def pareto(frame, x, y, *, minimize=False):
 
 
 def window_input_tokens(req, fleet):
-    """Σ input tokens of requests whose first token was committed inside the run's measurement
-    window (``release_s + ttft_s`` in [first, last) in-window ``ts_fleet`` interval): the same
-    commit-time window as ``ts_fleet.committed_tokens``. Counted or not, completed or not."""
+    """Σ input tokens of requests whose first token falls inside the run's measurement window
+    ([first, last) in-window ``ts_fleet`` interval), the window of ``ts_fleet.committed_tokens``.
+    Counted or not, completed or not; requests without a first token (``ttft_s`` null) add none.
+
+    A TTFT-based estimate: requests.v3 has no exact first-commit time, so the first token is
+    ``release_s + ttft_s``, where ``ttft_s`` is f32 and falls back to the engine's first-token
+    time when nothing was committed to the client (record.rs ``metrics``)."""
     w = fleet.loc[fleet["in_window"].fillna(False)]
     if w.empty or req.empty:
         return pd.Series(dtype=float)
     bounds = w.groupby(KEY).agg(w_lo=("t_lo", "min"), w_hi=("t_hi", "max"))
     q = req.loc[req["ttft_s"].notna() & req["release_s"].notna(), [KEY, "release_s", "ttft_s", "input_tokens"]]
     q = q.join(bounds, on=KEY, how="inner")
-    first = q["release_s"].astype(float) + q["ttft_s"].astype(float)
+    first = q["release_s"].astype("float64") + q["ttft_s"].astype("float64")
     q = q.loc[first.ge(q["w_lo"]) & first.lt(q["w_hi"])]
     return q.groupby(KEY)["input_tokens"].sum().astype(float).reindex(bounds.index, fill_value=0.0)
 
@@ -143,32 +147,36 @@ def _session_reason(mask):
     return " + ".join(label for bit, label in SESSION_BITS if mask & bit) or f"mask {mask}"
 
 
-def slo_data(req, slo, sessions=None):
-    """SLO attainment by input length and outcome shares, over one denominator: every counted
-    unit, with unknown outcomes counted as not met (the ledger's ``n_slo / n_counted``).
+def slo_data(req, slo, sessions=None, *, closed=False):
+    """SLO attainment by input length and outcome shares, each over every counted unit, with
+    unknown outcomes counted as not met (the ledger's ``n_slo / n_counted``).
 
-    The length panel is per request (turn). The outcome panel uses the ledger's SLO unit: the
-    request in open loop, the session in closed loop (``sessions`` given, with the mask)."""
+    The length panel is per released request (turn). The outcome panel uses the ledger's SLO
+    unit, chosen by the workload form: the request in open loop; in closed loop (``closed``) the
+    counted session from ``sessions`` alone, including sessions whose turns were never released
+    (a failure), so it does not depend on the request table. Closed loop without session data
+    gives no outcome frame (never a silent switch to request units)."""
     mask = f"slo_fail_{slo}"
-    if req.empty or mask not in req:
-        return pd.DataFrame(), pd.DataFrame()
-    counted = req.loc[req["counted"].fillna(False)].copy()
-    if counted.empty:
-        return pd.DataFrame(), pd.DataFrame()
-    counted["input_bucket"] = O.length_bucket(counted)
-    length = O.slo_attainment(counted, slo, by=["input_bucket"])
-    if "unknown" not in length:
-        length["unknown"] = 0
-    # q = n_met / n (slo_attainment): unknown outcomes stay in the denominator as not met.
-    length["unknown_frac"] = length["unknown"] / length["n"].where(length["n"] > 0)
-    length["unit"] = "request"
-    units = None
-    if sessions is not None and not sessions.empty and mask in sessions:
-        units = sessions.loc[sessions["counted"].fillna(False)]
-    if units is not None and not units.empty:
+    length = pd.DataFrame()
+    counted = req.loc[req["counted"].fillna(False)].copy() if not req.empty and mask in req else pd.DataFrame()
+    if not counted.empty:
+        counted["input_bucket"] = O.length_bucket(counted)
+        length = O.slo_attainment(counted, slo, by=["input_bucket"])
+        if "unknown" not in length:
+            length["unknown"] = 0
+        # q = n_met / n (slo_attainment): unknown outcomes stay in the denominator as not met.
+        length["unknown_frac"] = length["unknown"] / length["n"].where(length["n"] > 0)
+        length["unit"] = "turn" if closed else "request"
+    if closed:
+        has = sessions is not None and not sessions.empty and mask in sessions
+        units = sessions.loc[sessions["counted"].fillna(False)] if has else pd.DataFrame()
+        if units.empty:
+            return length, pd.DataFrame()
         reasons = units[mask].map(_session_reason).value_counts()
         n, unit = len(units), "session"
     else:
+        if counted.empty:
+            return length, pd.DataFrame()
         reasons = O.miss_reason(counted, slo).value_counts()
         n, unit = len(counted), "request"
     reasons = reasons.rename_axis("reason").reset_index(name="n")
@@ -289,11 +297,19 @@ def _shape(run):
     return out
 
 
-def _model(run_dir):
-    """Model id from run.toml ``[engine].model`` (a catalog path: its stem)."""
+UNKNOWN_MODEL = "unknown model"
+
+
+def model_identity(run_dir):
+    """Full model identity from run.toml ``[engine].model`` as written (a catalog path), used for
+    grouping; ``model_label`` gives its stem for display only."""
     cfg = O._read_toml(Path(run_dir) / "run.toml") if isinstance(run_dir, str) else None
     model = ((cfg or {}).get("engine") or {}).get("model")
-    return Path(str(model)).stem if model else "unknown model"
+    return str(model) if model else UNKNOWN_MODEL
+
+
+def model_label(identity):
+    return identity if identity == UNKNOWN_MODEL else Path(str(identity)).stem
 
 
 def _has_slo(names, slo):
@@ -331,8 +347,9 @@ def load_frames(ctx):
         selected_meta = selected.dropna(subset=["planner_key"]).drop_duplicates("planner_key").set_index("planner_key")
         table["measured_frac"] = table["planner_key"].map(selected_meta.get("measured_frac", {}))
         table["shape"] = table.apply(_shape, axis=1)
-        models = {d: _model(d) for d in table["run_dir"].dropna().unique()}
-        table["model"] = table["run_dir"].map(models).fillna("unknown model")
+        models = {d: model_identity(d) for d in table["run_dir"].dropna().unique()}
+        table["model_id"] = table["run_dir"].map(models).fillna(UNKNOWN_MODEL)
+        table["model"] = table["model_id"].map(model_label)
         table["variant"] = table.get("variant", pd.Series("", index=table.index)).fillna("").replace("", "default")
         table["experiment"] = table["experiment"].fillna(root.name)
         # Legacy request-only files lack a workload-form declaration. Keep those points separate
@@ -404,7 +421,7 @@ def accounting(meta, plotted, frames, needs, deduplicated=()):
     present = {name: set(frames[name][KEY]) if not frames[name].empty and KEY in frames[name] else set()
                for name in needs}
     level = meta.set_index(KEY)["level"].to_dict() if "level" in meta else {}
-    reasons = {}
+    reasons, dropped = {}, {}
     for key in keys:
         if key in plotted:
             continue
@@ -415,9 +432,35 @@ def accounting(meta, plotted, frames, needs, deduplicated=()):
         else:
             reason = "no plottable observations"
         reasons[reason] = reasons.get(reason, 0) + 1
+        dropped[key] = reason
     n_plotted = sum(key in plotted for key in keys)
     return {"n_runs": len(keys), "n_runs_plotted": n_plotted, "n_runs_dropped": len(keys) - n_plotted,
-            "drop_reasons": dict(sorted(reasons.items())), "n_runs_deduplicated": len(dedup & set(meta[KEY]))}
+            "drop_reasons": dict(sorted(reasons.items())), "n_runs_deduplicated": len(dedup & set(meta[KEY])),
+            "dropped_runs": dropped}
+
+
+def combine_accounting(subplots):
+    """Figure-level accounting from per-subplot accounting ({subplot: accounting(...)}): a run
+    counts as plotted only if every subplot plots it. Reasons are prefixed by subplot unless
+    all subplots drop the same runs for the same reasons. ``subplots`` keeps the detail."""
+    accs = list(subplots.values())
+    first = accs[0]
+    # Every subplot drops the same runs: one reason per run (the one naming the most missing
+    # frames); otherwise each reason is prefixed by its subplot.
+    same = all(a["dropped_runs"].keys() == first["dropped_runs"].keys() for a in accs)
+    dropped = {}
+    for name, a in subplots.items():
+        for key, reason in a["dropped_runs"].items():
+            dropped.setdefault(key, []).append(reason if same else f"{name}: {reason}")
+    reasons = {}
+    for key, why in dropped.items():
+        for reason in ([max(why, key=len)] if same else dict.fromkeys(why)):
+            reasons[reason] = reasons.get(reason, 0) + 1
+    out = {"n_runs": first["n_runs"], "n_runs_plotted": first["n_runs"] - len(dropped),
+           "n_runs_dropped": len(dropped), "drop_reasons": dict(sorted(reasons.items())),
+           "n_runs_deduplicated": first["n_runs_deduplicated"]}
+    out["subplots"] = {name: {k: v for k, v in a.items() if k != "dropped_runs"} for name, a in subplots.items()}
+    return out
 
 
 def _drop_note(acc):
@@ -518,18 +561,21 @@ def plot_slo(data, *, reasons=False):
     return fig, data
 
 
+ALIGNED_METRICS = {
+    "replicas_serving": "Serving replicas",
+    "queue_requests": "Driver-buffered requests",
+    "waiting": "Engine-waiting requests",
+    "ttft_p50_ms": "Release-cohort TTFT p50 (ms)",
+    "instance_usd_per_s": "Instance settlement per interval\n(USD/s; refunds/top-ups spike)",
+    "transfer_usd_per_s": "Transfer rate (USD/s)",
+}
+ALIGNED_ROLE = {"replicas_serving", "waiting", "instance_usd_per_s"}  # from ts_role
+
+
 def plot_aligned(data):
-    metrics = {
-        "replicas_serving": "Serving replicas",
-        "queue_requests": "Driver-buffered requests",
-        "waiting": "Engine-waiting requests",
-        "ttft_p50_ms": "Release-cohort TTFT p50 (ms)",
-        "instance_usd_per_s": "Instance settlement per interval\n(USD/s; refunds/top-ups spike)",
-        "transfer_usd_per_s": "Transfer rate (USD/s)",
-    }
     fig, axes = plt.subplots(2, 3, figsize=(9.5, 5.5), squeeze=False)
     palette = S.Palette(["kill", "notice"])
-    for ax, (metric, label) in zip(axes.flat, metrics.items()):
+    for ax, (metric, label) in zip(axes.flat, ALIGNED_METRICS.items()):
         valid = data.dropna(subset=[metric]) if metric in data else pd.DataFrame()
         if valid.empty:
             S.insufficient(ax, "No interval samples", label)
@@ -590,54 +636,68 @@ def _keys_of(frame):
 
 
 def panels_for(meta, frames, slo):
-    """(slug, title, (fig, data), notes, accounting) for one figure group."""
+    """(slug, title, (fig, data), notes, accounting) for one figure group. Accounting is per
+    subplot (``subplots``), combined into figure-level counts (`combine_accounting`)."""
     sel = {name: (f.loc[f[KEY].isin(meta[KEY])].copy() if not f.empty else f) for name, f in frames.items()}
-    req, fleet, role, events, sessions = (sel[n] for n in ("requests", "fleet", "role", "events", "sessions"))
+    req, fleet, role, events = (sel[n] for n in ("requests", "fleet", "role", "events"))
     reps = set(representatives(meta))
     siblings = set(meta[KEY]) - reps
     one = {name: (f.loc[f[KEY].isin(reps)] if not f.empty else f) for name, f in sel.items()}
     rep_meta = meta.loc[meta[KEY].isin(reps)]
+    # The SLO unit follows the workload form, never the data that happens to be present.
+    closed = bool(meta.get("workload_form", pd.Series(dtype=object)).eq("session").any())
 
     frontier = frontier_data(req, fleet, meta, role)
     latency = latency_data(one["requests"], one["fleet"], one["role"], rep_meta)
-    length, reasons = slo_data(one["requests"], slo, one["sessions"])
+    length, reasons = slo_data(one["requests"], slo, one["sessions"], closed=closed)
     aligned = aligned_data(req, fleet, role, events)
     costs = cost_data(role, fleet)
     recovery = recovery_data(events)
 
     mask = f"slo_fail_{slo}"
-    counted = one["requests"]
+    turns = one["requests"]
     slo_keys = set()
-    if not counted.empty and mask in counted:
-        slo_keys = set(counted.loc[counted["counted"].fillna(False), KEY])
-    slo_needs = ["requests"]
-    reason_keys = slo_keys
-    if not reasons.empty and reasons["unit"].iloc[0] == "session":
+    if not turns.empty and mask in turns:
+        slo_keys = set(turns.loc[turns["counted"].fillna(False), KEY])
+    reason_keys, reason_needs = slo_keys, ["requests"]
+    if closed:
         s = one["sessions"]
-        reason_keys = set(s.loc[s["counted"].fillna(False), KEY])
-        slo_needs = ["requests", "sessions"]
-    n_frames = {**sel}
-    acc = {
-        "throughput": accounting(meta, plotted_keys(frontier, SPEED, THROUGHPUT_METRICS), n_frames, ["requests", "fleet"]),
-        "cost_speed": accounting(meta, plotted_keys(frontier, SPEED, COST_METRICS), n_frames, ["requests", "fleet"]),
-        "latency": accounting(meta, plotted_keys(latency, "offered_requests_per_s",
-                                                 [f"ttft_p{p}_ms" for p in QUANTILES])
-                              | plotted_keys(latency, "inflight_requests", [f"tpot_p{p}_ms" for p in QUANTILES]),
-                              n_frames, ["requests", "fleet", "role"], siblings),
-        "slo_length": accounting(meta, slo_keys, n_frames, ["requests"], siblings),
-        "slo_reason": accounting(meta, reason_keys, n_frames, slo_needs, siblings),
-        "eviction": accounting(meta, _keys_of(aligned), n_frames, ["fleet", "events"]),
-        "cost_split": accounting(meta, _keys_of(costs), n_frames, ["role"]),
-        "recovery": accounting(meta, _keys_of(recovery), n_frames, ["events"]),
+        reason_keys = set(s.loc[s["counted"].fillna(False), KEY]) if not s.empty and mask in s else set()
+        reason_needs = ["sessions"]
+
+    def acc(keys, needs, dedup=()):
+        return accounting(meta, keys, sel, needs, dedup)
+
+    throughput_needs = {"tok_s_per_gpu": ["requests", "fleet"],
+                        "tok_s_per_gpu_incl_standby": ["requests", "fleet", "role"],
+                        "input_plus_committed_tok_s_per_gpu": ["requests", "fleet"]}
+    subplots = {
+        "throughput": {m: acc(plotted_keys(frontier, SPEED, [m]), throughput_needs[m]) for m in THROUGHPUT_METRICS},
+        "cost_speed": {m: acc(plotted_keys(frontier, SPEED, [m]), ["requests", "fleet"]) for m in COST_METRICS},
+        "latency": {
+            f"{metric}_p{p}_ms": acc(plotted_keys(latency, "inflight_requests" if metric == "tpot"
+                                                  else "offered_requests_per_s", [f"{metric}_p{p}_ms"]),
+                                     ["requests", "fleet", "role"], siblings)
+            for metric in LATENCIES for p in QUANTILES},
+        "slo_length": {"attainment": acc(slo_keys, ["requests"], siblings)},
+        "slo_reason": {"outcomes": acc(reason_keys, reason_needs, siblings)},
+        "eviction": {
+            m: acc(set(aligned.loc[aligned[m].notna(), KEY]) if m in aligned else set(),
+                   ["fleet", "events"] + (["role"] if m in ALIGNED_ROLE else []))
+            for m in ALIGNED_METRICS},
+        "cost_split": {"bill": acc(_keys_of(costs), ["role"])},
+        "recovery": {"timeline": acc(_keys_of(recovery), ["events"])},
     }
-    unit = reasons["unit"].iloc[0] if not reasons.empty else "request"
+    unit = "session" if closed else "request"
     standby = ("GPU-seconds = configured replicas × TP × PP × window seconds and exclude standby GPUs, while cost "
-               "includes standby; the middle panel adds in-window standby replicas' GPUs to the denominator.")
+               "includes standby; the middle panel adds standby replicas' GPUs (gauge-sampled in-window "
+               "ts_role.replicas_standby, time-weighted) to the denominator.")
     panels = [
         ("throughput", "Per-user speed and throughput", plot_frontier(frontier),
          "Observed points; one per run. Solid lines connect nondominated points within each shape; the dashed "
          f"line is the front across all shapes. {standby} The right panel adds input tokens of requests whose "
-         "first token falls in the measurement window (the committed-output window)."),
+         "first token falls in the measurement window (the committed-output window); a TTFT-based estimate "
+         "(release + f32 TTFT, which falls back to the engine's first token when nothing was committed)."),
         ("cost_speed", "Per-user speed and cost", plot_frontier(frontier, cost=True),
          "Relative to the lowest positive observed USD per million committed output tokens in this figure. "
          "Solid lines trace within-shape Pareto points; dashed, the front across shapes. Absolute cost uses "
@@ -647,15 +707,15 @@ def panels_for(meta, frames, slo):
          "or dominance claim across load levels. Occupancy is a gauge-sampled time-weighted occupancy estimate "
          "(running+waiting, excludes migration shells) plus driver-buffered requests. Load is in-window "
          "arrivals/s, including closed-loop releases."),
-        ("slo_length", "Request SLO attainment by input length", plot_slo(length),
-         "Half-open token buckets. Denominator: every counted request (turn), as in the ledger; unknown "
-         "outcomes (legacy masks) count as not met and are shown hatched."
-         + (" Closed loop: per turn; the ledger's session SLO is in the outcome figure." if unit == "session" else "")),
+        ("slo_length", "SLO attainment by input length", plot_slo(length),
+         "Half-open token buckets; unknown outcomes (legacy masks) count as not met and are shown hatched. "
+         + ("Closed loop: denominator = counted released turns (per-turn masks); unreleased turns have no "
+            "input-length row and appear only in the session outcome figure, which uses the ledger's unit."
+            if closed else "Denominator: every counted request, as the ledger's n_counted.")),
         ("slo_reason", "SLO outcomes", plot_slo(reasons, reasons=True),
-         f"Share of counted {unit}s (the ledger's SLO unit; same denominator as attainment"
-         + (" by turn in the length figure" if unit == "session" else "") + "). Categories include met and "
-         "unknown." + (" Session bits: turn failed, unreleased turns, late finish." if unit == "session" else
-                       " Recovery labels identify the observed recovery path for a miss.")),
+         f"Share of counted {unit}s, the ledger's SLO unit and n_counted. Categories include met and unknown."
+         + (" Sessions with unreleased turns count as failures. Session bits: turn failed, unreleased turns, "
+            "late finish." if closed else " Recovery labels identify the observed recovery path for a miss.")),
         ("eviction", "Fleet behavior around notices and kills", plot_aligned(aligned),
          "Interval starts aligned in [−300, 900) s; series are not restricted to the measurement window "
          "(warm-up and tail intervals included; in_window in the CSV). Lines show individual anchors. TTFT "
@@ -667,7 +727,8 @@ def panels_for(meta, frames, slo):
         ("recovery", "Instance and migration recovery timelines", plot_recovery(recovery),
          "Observed lifecycle events on the simulation clock. A launch can end without a ready event."),
     ]
-    return [(slug, title, figdata, notes, acc[slug]) for slug, title, figdata, notes in panels]
+    return [(slug, title, figdata, notes, combine_accounting(subplots[slug]))
+            for slug, title, figdata, notes in panels]
 
 
 def run(ctx, out_dir):
@@ -683,7 +744,8 @@ def run(ctx, out_dir):
          pd.DataFrame(columns=[KEY, "run_id", "run_dir", "source_run_id"]))
     ]
     result = {}
-    for index, ((experiment, model, variant, workload, definition), meta) in enumerate(groups, 1):
+    for index, ((experiment, model_id, variant, workload, definition), meta) in enumerate(groups, 1):
+        model = model_label(model_id)
         for slug, title, (fig, data), notes, acc in panels_for(meta, frames, ctx.slo):
             name = f"explore_{slug}_{index}_{re.sub(r'[^a-zA-Z0-9_-]', '_', str(variant))}"
             caption = f"{notes}{_drop_note(acc)} SLO {ctx.slo or 'unspecified'} · {definition}."
@@ -714,6 +776,7 @@ def run(ctx, out_dir):
                 "variant": variant,
                 "experiment": experiment,
                 "model": model,
+                "model_id": model_id,
                 "workload_form": workload,
                 **acc,
                 "files": [*files, csv, f"{name}.json"],
