@@ -47,6 +47,11 @@ pub trait Availability: Send {
     /// Feed one pool event (in time order); reports what the model did with it.
     fn on_event(&mut self, ev: &PoolEvent) -> WindowOutcome;
     fn can_launch(&mut self, t: Time, key: &LaunchKey, live_in_pool: u32) -> LaunchDecision;
+    /// Config check of one pool event against this model, for callers that know events up
+    /// front (trace replays) or validate them as they arrive. Default: accepted.
+    fn validate_event(&self, _ev: &PoolEvent) -> Result<(), CoreError> {
+        Ok(())
+    }
     /// Merged-union window coverage of `pool` in both scopes, with the run scope clipped to
     /// `[0, sim_end]`. `None` for models without episode windows (always-available, legacy
     /// windowed forms).

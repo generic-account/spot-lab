@@ -481,10 +481,14 @@ pub enum WindowOutcome {
     },
 }
 
-/// Merged-union coverage of one pool's unavailability windows (availability.md rev. 4 §4.3).
-/// Openers arrive with nondecreasing `start`, so only the last merged segment (`cur`) can still
-/// grow; closed segments end before a later start ≤ `sim_end`, so their run-scope length needs
-/// no `sim_end` clip.
+/// Merged-union coverage of one pool's unavailability windows (availability.md §4.3). Openers
+/// arrive with nondecreasing `start`, so only the last merged segment (`cur`) can still grow.
+///
+/// The window scope is fixed at construction, so closed segments are clipped to it as they
+/// close. The run scope `[0, sim_end]` is only known at `totals`, and a closed segment can end
+/// after `sim_end` (with `window_start = "kill"`, lead > 0 and scale > 1, a later opener's start
+/// can lie beyond both the earlier segment's end and `sim_end`). Closed segments are therefore
+/// kept (O(#disjoint episodes)) and clipped exactly at `totals`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CoverageAcc {
     /// `(t_warm, t_end)`, fixed at construction.
@@ -493,8 +497,10 @@ pub struct CoverageAcc {
     cur: Option<(Time, Time)>,
     /// Closed segments ∩ `[t_warm, t_end)`.
     closed_window_s: f64,
-    /// Closed segments ∩ `[0, ∞)`.
-    closed_run_s: f64,
+    /// Closed merged segments, in order (run scope is clipped at `totals`).
+    closed: Vec<(Time, Time)>,
+    /// Start of the latest added interval (start-order check).
+    last_start: Time,
 }
 
 /// Coverage of one pool in both scopes (`summary.availability.per_pool[pool].coverage_s_*`).
@@ -517,45 +523,50 @@ impl CoverageAcc {
             costed,
             cur: None,
             closed_window_s: 0.0,
-            closed_run_s: 0.0,
+            closed: Vec::new(),
+            last_start: f64::NEG_INFINITY,
         }
     }
 
-    /// Add the raw interval `[start, end)` (empty intervals are ignored). If `cur` is `None` or
-    /// `start > cur.e`, `cur` is closed into both sums and replaced; otherwise
+    /// Add the raw interval `[start, end)`. Empty or non-finite intervals (NaN, ±∞ ends) are
+    /// ignored. If `cur` is `None` or `start > cur.e`, `cur` is closed and replaced; otherwise
     /// `cur.e = max(cur.e, end)`.
     pub fn add(&mut self, start: Time, end: Time) {
-        if end <= start {
+        if !(start.is_finite() && end.is_finite() && end > start) {
             return;
         }
+        debug_assert!(
+            start >= self.last_start,
+            "coverage intervals must arrive in start order ({start} < {})",
+            self.last_start
+        );
+        self.last_start = start;
         match self.cur {
-            Some((s, e)) if start <= e => {
-                debug_assert!(start >= s, "coverage intervals must arrive in start order");
-                self.cur = Some((s, e.max(end)));
-            }
+            Some((s, e)) if start <= e => self.cur = Some((s, e.max(end))),
             Some((s, e)) => {
                 self.closed_window_s += clip_len(s, e, self.costed.0, self.costed.1);
-                self.closed_run_s += clip_len(s, e, 0.0, f64::INFINITY);
+                self.closed.push((s, e));
                 self.cur = Some((start, end));
             }
             None => self.cur = Some((start, end)),
         }
     }
 
-    /// Totals with `cur` clipped to each scope.
+    /// Totals in both scopes. A NaN `sim_end` counts no run coverage.
     pub fn totals(&self, sim_end: Time) -> CoverageTotals {
-        let (w, r) = self.cur.map_or((0.0, 0.0), |(s, e)| {
-            (
-                clip_len(s, e, self.costed.0, self.costed.1),
-                clip_len(s, e, 0.0, sim_end),
-            )
-        });
+        let hi = if sim_end.is_nan() { 0.0 } else { sim_end };
+        let run = |(s, e): (Time, Time)| clip_len(s, e, 0.0, hi);
+        let w = self
+            .cur
+            .map_or(0.0, |(s, e)| clip_len(s, e, self.costed.0, self.costed.1));
         CoverageTotals {
             coverage_s_window: self.closed_window_s + w,
-            coverage_s_run: self.closed_run_s + r,
+            coverage_s_run: self.closed.iter().copied().map(run).sum::<f64>()
+                + self.cur.map_or(0.0, run),
         }
     }
 }
+
 
 // ---------------------------------------------------------------------------------------------
 // provider / lifecycle / billing

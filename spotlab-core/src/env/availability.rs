@@ -208,11 +208,16 @@ impl DurationDist {
     }
 
     /// Quantile at `u ∈ [0, 1)`.
+    /// Quantile at `u ∈ [0, 1)`. An empty empirical set (rejected by [`Windowed::new`]) gives 0;
+    /// a degenerate lognormal (`σ = 0`) gives `exp(μ)` at every `u`, including `u = 0` where
+    /// `σ·Φ⁻¹(0) = 0·(−∞)` would be NaN.
     pub fn quantile(&self, u: f64) -> f64 {
         match self {
+            DurationDist::Empirical { samples_s: s } if s.is_empty() => 0.0,
             DurationDist::Empirical { samples_s: s } => {
                 s[((u * s.len() as f64) as usize).min(s.len() - 1)]
             }
+            DurationDist::Lognormal { mu, sigma } if *sigma == 0.0 => mu.exp(),
             DurationDist::Lognormal { mu, sigma } => (mu + sigma * norm_ppf(u)).exp(),
         }
     }
@@ -243,6 +248,13 @@ impl DurationDist {
 
 /// Episode-window parameters (availability.md §3.1–3.3), resolved from `unavailable.params`
 /// and its overrides by the config layer.
+///
+/// **R2 handoff** (R1 review M4; R2 owns all of these): parsing `env.availability.v3` (schema,
+/// `defaults`, `sets.*.samples_s` / `censored_s` / `lognormal`) into this struct; resolving the
+/// file's wildcard `pool_map` (`type|zone|market` with `*`, first match wins) into the exact
+/// per-pool map below; validating that every universe spot pool is mapped; the params-fixture
+/// parse test; and making `default_set` an `Option` so that an unmapped pool is an error rather
+/// than a silent fallback to the default set.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowParams {
     pub trigger: Trigger,
@@ -297,10 +309,12 @@ impl WindowParams {
     }
 
     /// `p_trig` of an event's severity (availability.md §3.1); `None` for `cap_to`.
+    /// A NaN fraction (rejected by [`Windowed::validate_event`]) gives 0, never `Some(NaN)`.
     pub fn p_trig(&self, s: &Severity) -> Option<f64> {
         match (s, self.trigger) {
             (Severity::CapTo(_), _) => None,
             (_, Trigger::EveryEvent) => Some(1.0),
+            (Severity::Fraction(f), Trigger::ReferenceLoss { .. }) if f.is_nan() => Some(0.0),
             (Severity::Fraction(f), Trigger::ReferenceLoss { n_ref }) => {
                 let f = f.clamp(0.0, 1.0);
                 Some(1.0 - (1.0 - f).powi(n_ref.min(i32::MAX as u32) as i32))
@@ -600,21 +614,18 @@ impl Windowed {
         })
     }
 
-    /// Config check of one event against this model (availability.md §3.1): in the episode form,
-    /// an explicit `unavailable_s` on a `cap_to` event is an error. Callers that know the events
-    /// up front (trace replays) run it at build time; `on_event` treats such an event as
-    /// `NotApplicable`.
-    pub fn validate_event(&self, ev: &PoolEvent) -> Result<(), CoreError> {
-        if self.spec.params.is_some()
-            && matches!(ev.severity, Severity::CapTo(_))
-            && ev.unavailable_s.is_some()
-        {
-            return Err(CoreError::invalid(
-                format!("event {} unavailable_s", ev.id.0),
-                "explicit unavailable_s on a cap_to event (cap_to never opens a window)",
-            ));
+    /// Whether an episode-form event carries an unusable explicit duration (cap_to + duration,
+    /// or a non-finite / negative duration); `on_event` treats such events as `NotApplicable`.
+    fn bad_explicit_duration(ev: &PoolEvent) -> Option<&'static str> {
+        match ev.unavailable_s {
+            Some(_) if matches!(ev.severity, Severity::CapTo(_)) => {
+                Some("explicit unavailable_s on a cap_to event (cap_to never opens a window)")
+            }
+            Some(d) if !(d >= 0.0 && d.is_finite()) => {
+                Some("explicit unavailable_s must be finite and >= 0")
+            }
+            _ => None,
         }
-        Ok(())
     }
 
     fn legacy_duration(&self, ev: &PoolEvent) -> f64 {
@@ -678,12 +689,16 @@ impl Windowed {
         let Some(p_trig) = params.p_trig(&ev.severity) else {
             return WindowOutcome::NotApplicable;
         };
+        if Self::bad_explicit_duration(ev).is_some() {
+            // A config error caught by `validate_event`; never opens a window here.
+            return WindowOutcome::NotApplicable;
+        }
         let (pool_part, id_part) = match (params.shock_coupled, ev.shock_id) {
             (true, Some(s)) => (SHOCK_POOL.to_string(), s),
             _ => (ev.pool.to_string(), ev.id.0),
         };
         let (d, u, set) = match ev.unavailable_s {
-            Some(d) => (d.max(0.0), None, None),
+            Some(d) => (d, None, None),
             None => {
                 let v = keyed_uniform(
                     self.seed,
@@ -848,6 +863,29 @@ impl Availability for Windowed {
                 window_event: None,
             }
         }
+    }
+
+    /// Episode form (availability.md §3.1): an explicit `unavailable_s` on a `cap_to` event, a
+    /// non-finite or negative `unavailable_s`, and a NaN fraction severity are config errors
+    /// (`on_event` treats the first two as `NotApplicable`, the last as `NotTriggered`). The
+    /// legacy form accepts every event, as before.
+    fn validate_event(&self, ev: &PoolEvent) -> Result<(), CoreError> {
+        if self.spec.params.is_none() {
+            return Ok(());
+        }
+        if let Some(why) = Self::bad_explicit_duration(ev) {
+            return Err(CoreError::invalid(
+                format!("event {} unavailable_s", ev.id.0),
+                why,
+            ));
+        }
+        if matches!(ev.severity, Severity::Fraction(f) if f.is_nan()) {
+            return Err(CoreError::invalid(
+                format!("event {} severity", ev.id.0),
+                "fraction is NaN",
+            ));
+        }
+        Ok(())
     }
 
     /// Episode form: the pool's totals (zero for a pool with no opener). Legacy form: `None`.
@@ -1634,13 +1672,18 @@ mod tests {
         for pool in pools {
             *attempt += 1;
             let k = key(pool, *attempt);
-            let r: Vec<bool> = models
+            let until: Vec<Option<f64>> = models
                 .iter_mut()
-                .map(|m| refused_window(&m.can_launch(t, &k, 0)).is_some())
+                .map(|m| refused_window(&m.can_launch(t, &k, 0)).map(|(u, _)| u))
                 .collect();
+            let r: Vec<bool> = until.iter().map(Option::is_some).collect();
             assert_eq!(AlwaysAvailable.can_launch(t, &k, 0), LaunchDecision::Now);
             assert!(!r[0] || r[1], "seed {ctx} {pool} t={t}: ×0.5 not inside ×1");
             assert!(!r[1] || r[2], "seed {ctx} {pool} t={t}: ×1 not inside ×2");
+            // The merged window containing t nests too, so its end does.
+            if let [Some(a), Some(b), Some(c)] = until[..] {
+                assert!(a <= b && b <= c, "seed {ctx} {pool} t={t}: until {until:?}");
+            }
             for (i, x) in r.iter().enumerate() {
                 refused[i] += usize::from(*x);
             }
@@ -1682,18 +1725,23 @@ mod tests {
         let scales = [0.5, 1.0, 2.0];
         let (t_warm, t_end) = (3600.0, 40_000.0);
         let mut refused = [0usize; 3];
-        for seed in 0..24u64 {
+        let mut kill_lead_runs = 0;
+        for seed in 0..36u64 {
+            // Trigger, window start and lead vary independently (R1 review M3): k = seed / 2
+            // walks every (window start, lead) pair.
             let trigger = if seed % 2 == 0 {
                 RL4
             } else {
                 Trigger::EveryEvent
             };
-            let ws = if seed % 3 == 0 {
+            let k = seed / 2;
+            let ws = if k % 2 == 0 {
                 WindowStart::Kill
             } else {
                 WindowStart::Event
             };
-            let lead = [0.0, 120.0, 30.0][(seed % 3) as usize];
+            let lead = [0.0, 120.0, 30.0][((k / 2) % 3) as usize];
+            kill_lead_runs += usize::from(ws == WindowStart::Kill && lead > 0.0);
             let mut models: Vec<Windowed> = scales
                 .iter()
                 .map(|&s| {
@@ -1705,22 +1753,56 @@ mod tests {
             let events = random_events(seed, &pools, 120);
             let t_last = events.last().unwrap().t;
             let mut raw: Vec<BTreeMap<PoolKey, Vec<(f64, f64)>>> = vec![BTreeMap::new(); 3];
-            let mut probe = 0.0;
+            let mut grid = 0.0;
+            // Raw-interval boundary points (start, end, end − ε, end₁) still to probe.
+            let mut pending: Vec<f64> = Vec::new();
             let mut attempt = 0u32;
-            for e in &events {
-                // Probes strictly before the event; pool events precede launches at equal t.
-                while probe < e.t {
-                    probe_nested(&mut models, &pools, probe, &mut attempt, &mut refused, seed);
-                    probe += 97.0;
+            let horizon = t_last + 200_000.0;
+            let probe_until = |models: &mut Vec<Windowed>,
+                               pending: &mut Vec<f64>,
+                               grid: &mut f64,
+                               limit: f64,
+                               attempt: &mut u32,
+                               refused: &mut [usize; 3]| {
+                // Probes strictly before `limit`, in time order (pool events precede launches
+                // at equal t).
+                pending.sort_by(f64::total_cmp);
+                pending.dedup();
+                loop {
+                    let next_pending = pending.first().copied().unwrap_or(f64::INFINITY);
+                    let t = grid.min(next_pending);
+                    if t >= limit {
+                        break;
+                    }
+                    probe_nested(models, &pools, t, attempt, refused, seed);
+                    if next_pending <= *grid {
+                        pending.remove(0);
+                    } else {
+                        *grid += 97.0;
+                    }
                 }
+            };
+            for e in &events {
+                probe_until(
+                    &mut models,
+                    &mut pending,
+                    &mut grid,
+                    e.t,
+                    &mut attempt,
+                    &mut refused,
+                );
                 assert_eq!(AlwaysAvailable.on_event(e), WindowOutcome::NotApplicable);
                 let outs: Vec<WindowOutcome> = models.iter_mut().map(|m| m.on_event(e)).collect();
                 for (i, o) in outs.iter().enumerate() {
-                    if let WindowOutcome::Opened { start, end, .. } = o {
+                    if let WindowOutcome::Opened {
+                        start, end, end1, ..
+                    } = o
+                    {
                         raw[i]
                             .entry(e.pool.clone())
                             .or_default()
                             .push((*start, *end));
+                        pending.extend([*start, *end, *end - 1e-6, *end1]);
                     }
                 }
                 // CRN: same decision and same opener up to the raw end; raw ends nest.
@@ -1744,28 +1826,37 @@ mod tests {
                 // And right at the event time, after it.
                 probe_nested(&mut models, &pools, e.t, &mut attempt, &mut refused, seed);
             }
-            while probe < t_last + 200_000.0 {
-                probe_nested(&mut models, &pools, probe, &mut attempt, &mut refused, seed);
-                probe += 97.0;
-            }
-            let sim_end = t_last + 1000.0;
-            for pool in &pools {
-                let mut prev = (0.0, 0.0);
-                for i in 0..3 {
-                    let iv = raw[i].get(pool).cloned().unwrap_or_default();
-                    let c = models[i].coverage(pool, sim_end).unwrap();
-                    let (w, r) = (c.coverage_s_window, c.coverage_s_run);
-                    let (bw, br) = (
-                        brute_union(iv.clone(), t_warm, t_end),
-                        brute_union(iv, 0.0, sim_end),
-                    );
-                    assert!((w - bw).abs() < 1e-6, "seed {seed} {pool} x{}", scales[i]);
-                    assert!((r - br).abs() < 1e-6, "seed {seed} {pool} x{}", scales[i]);
-                    assert!(w >= prev.0 && r >= prev.1);
-                    prev = (w, r);
+            probe_until(
+                &mut models,
+                &mut pending,
+                &mut grid,
+                horizon,
+                &mut attempt,
+                &mut refused,
+            );
+            // Coverage = brute-force union of the logged raw intervals, in both scopes, at a
+            // run end right after the last event and at a later one; and it nests across scales.
+            for sim_end in [t_last, t_last + 1000.0] {
+                for pool in &pools {
+                    let mut prev = (0.0, 0.0);
+                    for i in 0..3 {
+                        let iv = raw[i].get(pool).cloned().unwrap_or_default();
+                        let c = models[i].coverage(pool, sim_end).unwrap();
+                        let (w, r) = (c.coverage_s_window, c.coverage_s_run);
+                        let (bw, br) = (
+                            brute_union(iv.clone(), t_warm, t_end),
+                            brute_union(iv, 0.0, sim_end),
+                        );
+                        let ctx = format!("seed {seed} {pool} x{} sim_end {sim_end}", scales[i]);
+                        assert!((w - bw).abs() < 1e-6, "{ctx}: window {w} vs {bw}");
+                        assert!((r - br).abs() < 1e-6, "{ctx}: run {r} vs {br}");
+                        assert!(w >= prev.0 && r >= prev.1, "{ctx}");
+                        prev = (w, r);
+                    }
                 }
             }
         }
+        assert!(kill_lead_runs >= 6, "{kill_lead_runs}");
         // Not vacuous: windows refused probes, strictly more at larger scales.
         assert!(refused[0] > 100, "{refused:?}");
         assert!(
@@ -1826,5 +1917,122 @@ mod tests {
         }
         assert!(differs, "the rep seed must matter");
         assert_eq!(alone.coverage(&p, 1e9), mixed.coverage(&p, 1e9));
+    }
+
+    // ---- R1 review fixes --------------------------------------------------------------------
+
+    /// M1: σ = 0 at u = 0 is exp(μ), not NaN; empty empirical sets do not underflow (m4).
+    #[test]
+    fn degenerate_lognormal_and_empty_empirical() {
+        let d = DurationDist::Lognormal {
+            mu: 6.0,
+            sigma: 0.0,
+        };
+        for u in [0.0, 0.3, 0.999_999] {
+            assert_eq!(d.quantile(u), 6.0f64.exp());
+        }
+        assert_eq!(
+            DurationDist::Empirical { samples_s: vec![] }.quantile(0.5),
+            0.0
+        );
+        // Through the model: every opener gets a finite window of exp(μ).
+        let mut params = ep_params(1.0, Trigger::EveryEvent);
+        params.sets.insert("ln".into(), d);
+        params.default_set = "ln".into();
+        let mut w = Windowed::new(ep_spec(params, WindowStart::Event, 0.0), 1, ALL).unwrap();
+        let p: PoolKey = "a|z|spot".parse().unwrap();
+        match w.on_event(&ev(&p, 1, 0.0, None, Severity::Count(1))) {
+            WindowOutcome::Opened { end, .. } => assert_eq!(end, 6.0f64.exp()),
+            o => panic!("{o:?}"),
+        }
+        let c = w.coverage(&p, 1e9).unwrap();
+        assert_eq!(c.coverage_s_run, 6.0f64.exp());
+    }
+
+    /// M1: non-finite intervals and a NaN `sim_end` cannot poison the accumulator.
+    #[test]
+    fn coverage_acc_ignores_non_finite() {
+        let mut acc = CoverageAcc::new((0.0, 1000.0));
+        acc.add(10.0, f64::NAN);
+        acc.add(10.0, f64::INFINITY);
+        acc.add(f64::NAN, 20.0);
+        acc.add(20.0, 20.0);
+        acc.add(20.0, 50.0);
+        acc.add(60.0, f64::NAN);
+        acc.add(70.0, 100.0);
+        let t = acc.totals(1e9);
+        assert_eq!(t.coverage_s_window, 60.0);
+        assert_eq!(t.coverage_s_run, 60.0);
+        assert_eq!(acc.totals(80.0).coverage_s_run, 40.0);
+        assert_eq!(acc.totals(f64::NAN).coverage_s_run, 0.0);
+        assert_eq!(acc.totals(f64::INFINITY).coverage_s_run, 60.0);
+    }
+
+    /// M2: with `window_start = "kill"`, lead > 0 and scale > 1, a closed segment can end after
+    /// `sim_end`; the run scope must still be clipped exactly.
+    #[test]
+    fn coverage_run_scope_clips_closed_segments() {
+        let p: PoolKey = "a|z|spot".parse().unwrap();
+        let mut w = ep(2.0, Trigger::EveryEvent, WindowStart::Kill, 120.0, 1);
+        // [920, 1020), end₁ 970.
+        let o = w.on_event(&ev(&p, 1, 800.0, Some(50.0), Severity::Count(1)));
+        assert!(matches!(o, WindowOutcome::Opened { start, end, end1, .. }
+            if start == 920.0 && end == 1020.0 && end1 == 970.0));
+        // t = 980 ≥ end₁ opens [1100, 1200), closing [920, 1020).
+        let o = w.on_event(&ev(&p, 2, 980.0, Some(50.0), Severity::Count(1)));
+        assert!(matches!(o, WindowOutcome::Opened { start, .. } if start == 1100.0));
+        let c = w.coverage(&p, 1000.0).unwrap();
+        assert_eq!(c.coverage_s_run, 80.0);
+        assert_eq!(c.coverage_s_window, 200.0);
+        assert_eq!(w.coverage(&p, 1150.0).unwrap().coverage_s_run, 150.0);
+    }
+
+    /// m2: the start-order check is against the previous interval's start.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "start order")]
+    fn coverage_acc_debug_asserts_start_order() {
+        let mut acc = CoverageAcc::new((0.0, 1000.0));
+        acc.add(100.0, 200.0);
+        acc.add(150.0, 250.0);
+        acc.add(120.0, 180.0);
+    }
+
+    /// m1, m3: `validate_event` is on the trait; the episode form rejects bad explicit
+    /// durations and NaN fractions, and `on_event` never opens a window from them.
+    #[test]
+    fn validate_event_and_bad_inputs() {
+        let p: PoolKey = "a|z|spot".parse().unwrap();
+        let mut w = ep(1.0, RL4, WindowStart::Event, 0.0, 1);
+        for d in [f64::NAN, f64::INFINITY, -10.0] {
+            let e = ev(&p, 1, 0.0, Some(d), Severity::Count(1));
+            assert!(w.validate_event(&e).is_err(), "{d}");
+            assert_eq!(w.on_event(&e), WindowOutcome::NotApplicable, "{d}");
+            assert!(w.active_openers(&p).is_empty());
+        }
+        let nan = ev(&p, 2, 0.0, None, Severity::Fraction(f64::NAN));
+        assert!(w.validate_event(&nan).is_err());
+        assert_eq!(w.on_event(&nan), WindowOutcome::NotTriggered);
+        assert_eq!(
+            ep_params(1.0, RL4).p_trig(&Severity::Fraction(f64::NAN)),
+            Some(0.0)
+        );
+        assert!(w
+            .validate_event(&ev(&p, 3, 0.0, Some(0.0), Severity::Count(1)))
+            .is_ok());
+        // Trait default and the legacy form accept everything.
+        let bad = ev(&p, 4, 0.0, Some(f64::NAN), Severity::CapTo(1));
+        let a: &dyn Availability = &AlwaysAvailable;
+        assert!(a.validate_event(&bad).is_ok());
+        let legacy = Windowed::new(
+            WindowedSpec {
+                params: None,
+                ..ep_spec(ep_params(1.0, RL4), WindowStart::Event, 0.0)
+            },
+            1,
+            ALL,
+        )
+        .unwrap();
+        assert!(legacy.validate_event(&bad).is_ok());
     }
 }

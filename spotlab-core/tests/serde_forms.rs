@@ -215,6 +215,26 @@ fn misc_enum_forms() {
         json!({"outcome": "not_applicable"})
     );
     assert_eq!(
+        serde_json::to_value(WindowOutcome::NotTriggered).unwrap(),
+        json!({"outcome": "not_triggered"})
+    );
+    // Explicit event `unavailable_s`: no draw and no set, serialized as nulls.
+    let explicit = WindowOutcome::Opened {
+        start: 1.0,
+        end1: 2.0,
+        end: 3.0,
+        d_s: 1.0,
+        u: None,
+        set: None,
+    };
+    let v = json!({"outcome": "opened", "start_s": 1.0, "end1_s": 2.0, "end_s": 3.0, "d_s": 1.0,
+                   "u": null, "set": null});
+    assert_eq!(serde_json::to_value(&explicit).unwrap(), v);
+    assert_eq!(
+        serde_json::from_value::<WindowOutcome>(v).unwrap(),
+        explicit
+    );
+    assert_eq!(
         serde_json::to_value(LaunchDecision::Now).unwrap(),
         json!("now")
     );
