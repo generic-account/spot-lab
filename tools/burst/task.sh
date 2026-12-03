@@ -12,6 +12,8 @@
 #   run PLAN [runner args]         python -m tools.planner run PLAN ... --runs $BURST_OUT/runs
 #   merge SRC_RUNS... [--plan P]   python -m tools.planner merge-runs $BURST_OUT/runs SRC_RUNS...
 #   ff CONFIG.toml                 bin/spotlab-run --mode ff CONFIG.toml $BURST_OUT/ff
+#   bench [args]                   python -m tools.bench.outputs_overhead ... --out $BURST_OUT/bench
+#                                  (outputs v1 overhead; binaries given by --bin-legacy/--bin-new)
 #
 # Every task first (re)builds spotlab-run / spotlab-refstats from this checkout's source,
 # incrementally and once per checkout per worker (see build_binaries), and writes
@@ -70,12 +72,12 @@ PY
 trap write_metrics EXIT
 
 usage() {
-    sed -n '2,17p' "${BASH_SOURCE[0]}" >&2
+    sed -n '2,19p' "${BASH_SOURCE[0]}" >&2
     exit 2
 }
 
 case "$subcommand" in
-    test | test-py | test-rust | plan | size | run | merge | ff) shift ;;
+    test | test-py | test-rust | plan | size | run | merge | ff | bench) shift ;;
     *) usage ;;
 esac
 
@@ -166,6 +168,9 @@ case "$subcommand" in
         cp -f -- "$CARGO_TARGET_DIR"/cargo-timings/cargo-timing.html "$BURST_OUT/" 2>/dev/null || true
         "$python" -m pytest -q -n auto tools/tests analysis/tests --durations=40 2>&1 | tee "$BURST_OUT/pytest-durations.txt" || rc=1
         exit "$rc"
+        ;;
+    bench)
+        "$python" -m tools.bench.outputs_overhead --out "$BURST_OUT/bench" "$@"
         ;;
     test-py)
         "$python" -m pytest -q tools/tests analysis/tests "$@"

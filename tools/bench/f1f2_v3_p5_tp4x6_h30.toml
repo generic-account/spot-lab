@@ -1,0 +1,103 @@
+schema = "run.v2"
+experiment = "f1f2-v3-llama70b-bf16"
+mode = "long_horizon"
+rep = 1
+split = "selection"
+seed_base = 20261201
+provider = "/content/burst/src/providers/aws.toml"
+zone = "us-east-1a"
+pool_universe = [
+    "g6e.48xlarge|us-east-1a|on_demand",
+    "g6e.48xlarge|us-east-1a|spot",
+    "g7e.24xlarge|us-east-1a|on_demand",
+    "g7e.24xlarge|us-east-1a|spot",
+    "g7e.48xlarge|us-east-1a|on_demand",
+    "g7e.48xlarge|us-east-1a|spot",
+    "p5.48xlarge|us-east-1a|on_demand",
+    "p5.48xlarge|us-east-1a|spot",
+    "p5en.48xlarge|us-east-1a|on_demand",
+    "p5en.48xlarge|us-east-1a|spot",
+]
+slo = [
+    { name = "interactive", ttft = { a_s = 2.0, b_s_per_input_token = 0.00015 }, tpot_max_s = 0.1 },
+    { name = "relaxed", ttft = { a_s = 10.0, b_s_per_input_token = 0.0003 }, tpot_max_s = 0.2 },
+]
+
+[engine]
+model = "/content/burst/src/spotlab/configs/models/llama-3.1-70b.toml"
+hardware = "auto"
+kv_blocks = 28376
+spec = "/content/burst-data/spotlab-inputs/timing/specs/98cb898703e19bca.bin"
+systems = "/content/burst-data/spotlab-inputs/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f"
+
+[engine.scheduler]
+max_num_batched_tokens = 8192
+max_num_seqs = 1024
+policy = "fcfs"
+enable_chunked_prefill = true
+long_prefill_token_threshold = 0
+mix_prefill_with_decode = true
+block_size = 16
+
+[workload]
+file = "/content/burst-data/spotlab-inputs/workloads/mooncake-conversation.c131072.jsonl"
+form = "request"
+
+[workload.composition]
+op = "splice"
+copies = 15
+random_offset = true
+ns_mode = "per_copy"
+
+[windows]
+t_warm_s = 3600.0
+t_end_s = 46800.0
+t_sess_max_s = 3600.0
+
+[timeouts]
+t_abandon_s = 600.0
+q_min = 0.95
+
+[candidate]
+policy = "overprovision_fallback"
+
+[candidate.aggregated]
+instance_type = "p5.48xlarge"
+tp = 4
+ep = 1
+replicas = 6
+spot_fraction = 1.0
+standby = 1
+
+[lifecycle]
+pending_s = 15.0
+boot_s = 120.0
+init_s = 60.0
+promotion_latency_s = 5.0
+standby_weights_resident = true
+
+[network]
+deser_gbps = 40.0
+handoff_protocol = "auto"
+
+[network.weight_source]
+per_client_gbps = 48.0
+aggregate_gbps = "inf"
+
+[environment]
+h_per_instance_day = 30.0
+victim = "fraction"
+availability = "windowed"
+discount = 0.6
+
+[environment.process]
+name = "regime_compound_k2"
+fit = "/content/burst-data/spotlab-inputs/env/fit_pooled.json"
+
+[environment.notice]
+lead_s = 120.0
+p_zero = 0.0
+
+[runs.artifacts]
+requests = "none"
+flows = "none"
