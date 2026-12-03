@@ -643,7 +643,7 @@ Written as `.jsonl.zst`; controlled by `[runs].artifacts` and always on for vali
 ### 6.5 Always-written JSONL artifacts
 
 - **`instances.jsonl`:** id, pool, zone, role, key_ns, slot, market, standby, weights_resident, launched_s, running_s, ready_s, promoted_s, noticed_s, deadline_s, ended_s, end_kind (`provider_kill`/`user_terminate`/`censored`), initiator, age_at_kill_s, cause_event_id, cause_instance, bill (costed window), il_workers [ ].
-- **`instance_events.jsonl`:** t_s, kind, instance, event_id, details. Outputs-v1 binaries drop `pool_event` rows of pools the run never used (§6.7.5). `kind` is one of: `pool_event`, `notice`, `kill`, `drain`, `kill_workers`, `launch`, `launch_scheduled`, `launch_unavailable`, `ready_join`, `promote`, `terminate`.
+- **`instance_events.jsonl`:** t_s, kind, instance, event_id, details. Outputs-v1 binaries drop `pool_event` rows of pools the run never used or tried (§6.7.5). `kind` is one of: `pool_event`, `notice`, `kill`, `drain`, `kill_workers`, `launch`, `launch_scheduled`, `launch_unavailable`, `ready_join`, `promote`, `terminate`.
 
 ### 6.6 Validation `validation.v1` (FROZEN)
 
@@ -660,7 +660,7 @@ Written as `.jsonl.zst`; controlled by `[runs].artifacts` and always on for vali
 - `validation.jsonl` joins both sides on file line index. Per side: `ttft_s`, `e2e_s`, `mean_tpot_s`, `cached_tokens`, and status.
 - `validation_summary.json` reports relative errors (mean, p50, p90, p99) for TTFT, TPOT and E2E, plus throughput, prefix hit rate and the count of unmatched requests.
 
-### 6.7 Run outputs `outputs.v1` (WP S; pending G0 review)
+### 6.7 Run outputs `outputs.v1` (WP S; G0 review round 1 answered)
 
 Design and rationale: `docs/design/outputs.md` (rev. 2).
 
@@ -690,17 +690,20 @@ Legacy `[runs].artifacts` (§6.4) is unchanged and orthogonal to the level.
 **`outputs.json`** (written last; key order free):
 
 ```json
-{ "schema": "outputs.v1", "level": "standard", "workload_form": "request",
+{ "schema": "outputs.v1", "level": "standard", "workload_form": "request", "roles": ["aggregated"],
   "slo_names": ["interactive", "relaxed"],
   "dt_s": { "fleet": 10.0, "role": 10.0, "replica": 10.0 },
   "files": { "requests.parquet": { "rows": 147000, "bytes": 4400000, "schema": "requests.v3" } },
-  "instance_events_filter": "used_pools.v1", "spotlab": "<SPOTLAB_GIT_SHA>", "backfilled_from": null }
+  "instance_events_filter": "used_pools.v2", "cost_attribution": "final_bill_split.v1",
+  "spotlab": "<SPOTLAB_GIT_SHA>", "backfilled_from": null }
 ```
 
 | Key | Meaning |
 |---|---|
 | (all) | Exactly these keys. |
 | `workload_form` | `request` \| `session`. |
+| `roles` | The candidate's active roles: `["aggregated"]` or `["prefill", "decode"]`. `ts_role` has one row per (interval, role) for exactly these; `summary.occupancy` is keyed by them. |
+| `cost_attribution` | `final_bill_split.v1` (§6.7.3). |
 | `slo_names` | The `[[slo]]` names in config order, used for the `{L}` columns. |
 | `dt_s` | Equals the level's row in the table above; `replica` is `null` at `minimal`. |
 | `files` | Lists exactly the level's tables, with row count, byte size and schema id. |
@@ -729,6 +732,8 @@ Legacy `[runs].artifacts` (§6.4) is unchanged and orthogonal to the level.
 - `dict` is UTF-8 that writers dictionary-encode. Readers normalize `dictionary<int32, string>` to `string`.
 - `list<u32>` has non-null items.
 - `list<recovery>` is `list<struct<t_s: f64 not null, kind: string not null, instance: u64>>` with non-null items.
+- List child fields are named `item` and are non-nullable (`pa.list_(pa.field("item", T, nullable=False))`); the validator compares full types, child field included.
+- **Narrow integers saturate** (`attempts`, `stall_count`, `num_preemptions`, `turns_*`: u16 at 65535). `copy` > u32::MAX is a writer error.
 
 **Null** is the Arrow field's `nullable` flag, and must match exactly. A non-nullable column contains no nulls.
 
@@ -742,7 +747,7 @@ Legacy `[runs].artifacts` (§6.4) is unchanged and orthogonal to the level.
 **Ids:**
 - `copy` + `req_id` is the runtime `RequestId` `"<copy>/<req_id>"` (§0.4).
 - Instance ids are `u64` (`InstanceId`).
-- Worker ids are IL `WorkerId` `u32`, always the replica **leader** (DP ranks map to it).
+- Worker ids are IL `WorkerId` `u32`, always the replica **leader**, in every table (`requests`, `flows` incl. hand-off ranks, `actions`, `ts_replica`). Writers capture rank → leader at `setup_fleet` / `add_workers`, because `Engine::replica_ranks` returns `None` after removal.
 
 **Enumerations** (any other value is invalid):
 
@@ -777,14 +782,26 @@ Legacy `[runs].artifacts` (§6.4) is unchanged and orthogonal to the level.
 | `sched_s` | first prefill pass of the final attempt: write-once per attempt, cleared on resubmit and re-route, never moved by KV-preemption recomputes |
 | `prefill_done_s`, `handoff_done_s` | IL `RequestTiming`, completions only |
 
-Under DP-attention, the serving rank is mapped to its leader through `Engine::replica_ranks`.
+Under DP-attention, the serving rank is mapped to its leader (map captured at add time, above).
+
+**Request edge cases:**
+
+| Case | Fields |
+|---|---|
+| `rejected` (IL `c.rejected`) | `ttft_s`, `tpot_s`, `max_gap_s`, `e2e_s`, `*_sched_s`, `prefill_done_s`, `handoff_done_s`, `num_preemptions`, `worker`, `instance`, `prefill_*` null; nothing is added to `cached_tokens` (writers must not reuse the completion path, which pushes a 0 before checking `rejected`) |
+| failed or timed out while queued | `worker` / `instance` = the replica it was queued on (`FailedRequest.worker`); `sched_s` null |
+| never reached a replica (driver buffer) | `worker`, `instance`, `prefill_*` null |
+| P/D, ended before hand-off | `prefill_*` = the prefill replica; `worker` / `instance` = that same prefill replica |
+| P/D, `output_tokens = 1` (completes on the prefill replica, no hand-off) | `worker` = `prefill_worker`; `handoff_done_s` = `prefill_done_s` |
+| P/D decode-side KV preemption (`was_prefill` on the decode pool) | does not change `prefill_*` (only passes on the entry pool record it) |
+| `prefill_done_s` / `handoff_done_s` after a retry | as IL reports them: aggregated keeps the earliest attempt's prefill time, P/D the final attempt's. Decompose TTFT with them only when `attempts = 1`. |
 
 <!-- BEGIN generated: python -m tools.common.outputs_schema --markdown -->
 **`requests.parquet` (`requests.v3`): one row per logical request.** Row order: (copy, req_id) ascending; req_id compared as UTF-8 bytes.
 
 | Column | Type | Null | Unit | Meaning |
 |---|---|---|---|---|
-| `copy` | u32 | no | - | copy (splice) or draw (sessions) index of the RequestId; 0 under replay |
+| `copy` | u32 | no | - | copy (splice) or draw (sessions) index of the RequestId; 0 under replay; > u32::MAX is a writer error |
 | `req_id` | string | no | - | file request id (the part of the RequestId after `/`), verbatim |
 | `unit` | dict | yes | - | file unit (session) id; null for open loop |
 | `thread` | dict | yes | - | session thread (main-thread SLO); null if none |
@@ -792,32 +809,31 @@ Under DP-attention, the serving rank is mapped to its leader through `Engine::re
 | `streaming` | bool | no | - | streaming request |
 | `class` | dict | yes | - | workload class/tenant; null until a workload carries one |
 | `release_s` | f64 | no | s (abs) | release time (= recorded arrival for open-loop replay) |
-| `rec_arrival_s` | f64 | yes | s (abs) | recorded arrival (sessions); null for open loop |
 | `counted` | bool | no | - | inside the counting window (arch §6.2) |
 | `status` | dict | no | - | final status: completed / timed_out / censored / dropped / rejected |
 | `final_s` | f32 | yes | s | time the final status was reached − release; null iff completed |
-| `attempts` | u16 | no | - | engine submissions incl. notice re-routes (0 if never submitted) |
+| `attempts` | u16 | no | - | engine submissions incl. notice re-routes (0 if never submitted); saturates at 65535 |
 | `input_tokens` | u32 | no | tokens | prompt tokens |
 | `output_tokens` | u32 | no | tokens | target output tokens |
 | `delivered_tokens` | u32 | no | tokens | delivered output tokens (completions + failure progress) |
-| `cached_tokens` | list<u32> | no | tokens | prefix-cache hit per completed or failed attempt, in order (re-routed, timed-out, censored attempts add none) |
+| `cached_tokens` | list<u32> | no | tokens | prefix-cache hit per completed or failed attempt, in order (re-routed, timed-out, censored and rejected attempts add none) |
 | `decode_cached_tokens` | u32 | yes | tokens | P/D: prompt tokens resident on the decoder at hand-off; null otherwise or if not completed |
-| `ttft_s` | f32 | yes | s | first committed token − release; null before a first token |
+| `ttft_s` | f32 | yes | s | first committed token − release; null before a first token and for rejected |
 | `tpot_s` | f32 | yes | s | (last − first commit) / (committed − 1); completed requests with > 1 token only |
-| `max_gap_s` | f32 | yes | s | largest gap between consecutive commits (across kills); null before a first token |
+| `max_gap_s` | f32 | yes | s | largest gap between consecutive commits (across kills); null before a first token and for rejected |
 | `e2e_s` | f32 | yes | s | completion − release; completed only |
-| `stall_count` | u16 | yes | - | gaps > stall threshold g; null when the run has no finite g |
-| `num_preemptions` | u16 | yes | - | KV preemptions of the completing attempt (IL RequestTiming); null if not completed |
+| `stall_count` | u16 | yes | - | gaps > stall threshold g; null when the run has no finite g; saturates at 65535 |
+| `num_preemptions` | u16 | yes | - | KV preemptions of the completing attempt (IL RequestTiming); null if not completed; saturates |
 | `buffer_s` | f32 | yes | s | first engine submission − release (driver buffering, e.g. gate closed); null if never submitted |
 | `lost_s` | f32 | yes | s | last submission − first submission (time lost to earlier attempts); null if never submitted |
 | `first_sched_s` | f32 | yes | s | start of the first prefill pass of any attempt − release; write-once; null if never scheduled |
 | `sched_s` | f32 | yes | s | start of the first prefill pass of the final attempt − release (write-once per attempt; KV-preemption recomputes do not move it); null if the final attempt was never scheduled |
-| `prefill_done_s` | f32 | yes | s | IL prefill_done_time − release; completed only |
-| `handoff_done_s` | f32 | yes | s | IL handoff_done_time − release (= prefill_done_s when aggregated); completed only |
-| `instance` | u64 | yes | - | instance of the final serving replica (decode replica under P/D); null if never served |
-| `worker` | u32 | yes | - | IL worker id of the final serving replica's LEADER (DP ranks mapped to their leader) |
-| `prefill_instance` | u64 | yes | - | P/D: instance of the (final) prefill replica; null when aggregated |
-| `prefill_worker` | u32 | yes | - | P/D: leader worker id of the (final) prefill replica; null when aggregated |
+| `prefill_done_s` | f32 | yes | s | IL RequestTiming.prefill_done_time − release, as IL reports it; completed only. After a retry IL may report an earlier attempt's time (aggregated) or the final attempt's (P/D): decompose TTFT with it only when attempts = 1 |
+| `handoff_done_s` | f32 | yes | s | IL RequestTiming.handoff_done_time − release (= prefill_done_s when aggregated); completed only; same retry caveat |
+| `instance` | u64 | yes | - | instance of `worker` |
+| `worker` | u32 | yes | - | LEADER worker id of the replica holding the final attempt when it ended (queued or running; P/D: the decode replica once handed off, else the prefill replica, incl. 1-token completions); null if the final attempt never reached a replica (driver buffer, rejected) |
+| `prefill_instance` | u64 | yes | - | P/D: instance of `prefill_worker`; null when aggregated |
+| `prefill_worker` | u32 | yes | - | P/D: leader of the prefill replica of the final attempt that reached prefill (entry-pool passes only); null when aggregated or never scheduled |
 | `recovery` | list<recovery> | no | - | recovery marks {t_s (abs s), kind, instance}, in time order; usually empty |
 | `recovery_path` | dict | yes | - | how the request got past notices: in_place / migrated / recomputed_at_notice / recomputed_at_kill / evicted_prefill; null if no notice touched it |
 | `migration_queue_s` | f32 | yes | s | Σ begin → freeze over its migrations; null without one |
@@ -846,17 +862,17 @@ Under DP-attention, the serving rank is mapped to its leader through `Engine::re
 | Column | Type | Null | Unit | Meaning |
 |---|---|---|---|---|
 | `id` | string | no | - | flow id (`wl:…`, `rec:…`, `ho:<request>:<k>`) |
-| `class` | dict | no | - | wl / rec / handoff |
-| `src` | dict | no | - | source endpoint |
+| `class` | dict | no | - | wl / rec / handoff (rec reserved: no producer today; engine-owned migrations are not driver flows) |
+| `src` | dict | no | - | source endpoint (`external:weights`, `instance:<id>`) |
 | `dst` | dict | no | - | destination endpoint |
 | `instance` | u64 | yes | - | owning instance (hand-offs: source instance) |
-| `worker` | u32 | yes | - | IL worker (hand-offs: destination worker) |
-| `src_worker` | u32 | yes | - | hand-offs: source worker |
+| `worker` | u32 | yes | - | leader worker (weight loads: the replica being loaded; hand-offs: destination) |
+| `src_worker` | u32 | yes | - | hand-offs: source leader worker |
 | `dst_instance` | u64 | yes | - | hand-offs: destination instance |
 | `copy` | u32 | yes | - | hand-offs: request copy index |
 | `req_id` | string | yes | - | hand-offs: request file id |
 | `bytes` | u64 | no | bytes | flow size |
-| `bytes_moved` | u64 | yes | bytes | bytes moved (= bytes when completed); null while in flight |
+| `bytes_moved` | u64 | yes | bytes | bytes moved (= bytes when delivered; moved bytes of cancelled weight loads); null while in flight and for non-delivered hand-offs |
 | `start_s` | f64 | no | s (abs) | start |
 | `end_s` | f64 | yes | s (abs) | end; null while in flight at the run end |
 | `cancelled` | bool | no | - | cut before delivery |
@@ -884,15 +900,15 @@ Under DP-attention, the serving rank is mapped to its leader through `Engine::re
 | `committed_tokens` | u64 | no | tokens | output tokens committed to clients (IL patch 11 commits) |
 | `released_counted` | u32 | no | requests | counted requests released in the interval |
 | `released_slo_{L}` | u32 | no | requests | of those, slo_fail_{L} == 0 (computed at the run end) |
-| `buffered` | u32 | no | requests | gauge: driver buffer (Pending + HeldFailed) |
-| `pending_resubmit` | u32 | no | requests | gauge: resubmissions scheduled for later |
+| `buffered` | u32 | no | requests | gauge: requests in the driver buffer (status Pending or HeldFailed), first submissions and resubmissions alike |
+| `pending_resubmit` | u32 | no | requests | gauge: the subset of `buffered` with attempts ≥ 1 |
 | `nic_s_handoff` | f32 | no | NIC·s | Δ NIC-seconds, class handoff (IL flow_class_stats_at) |
 | `nic_s_rec` | f32 | no | NIC·s | Δ NIC-seconds, class rec |
 | `nic_s_wl` | f32 | no | NIC·s | Δ NIC-seconds, class wl |
 | `nic_s_offload` | f32 | no | NIC·s | Δ NIC-seconds, class offload |
 | `bytes_wl` | u64 | no | bytes | weight-load bytes of flows completing in the interval |
 | `bytes_rec` | u64 | no | bytes | migration bytes delivered in the interval |
-| `transfer_usd` | f64 | no | USD | transfer charges: weight loads at flow start, migrations at delivery/abort (as bill.transfer) |
+| `transfer_usd` | f64 | no | USD | transfer charges, computed at the run end exactly as bill.transfer (record.rs): weight loads by start time (delivered: bytes; cancelled: moved bytes; in flight at the end: none), migrations at delivery or abort |
 | `notices` | u32 | no | - | instances noticed |
 | `kills` | u32 | no | - | instances killed by the provider |
 | `launches` | u32 | no | - | instances launched |
@@ -921,15 +937,15 @@ Under DP-attention, the serving rank is mapped to its leader through `Engine::re
 | `inbound` | u32 | no | requests | gauge: Σ migration inbound shells |
 | `kv_util_mean` | f32 | yes | fraction | gauge: mean KV utilization over serving replicas; null if none |
 | `kv_util_max` | f32 | yes | fraction | gauge: max KV utilization over serving replicas; null if none |
-| `prefill_tokens` | u64 | no | tokens | Σ num_tokens of prefill entries, pro rata over pass time |
-| `output_tokens` | u64 | no | tokens | Σ num_output of all entries (first tokens included), pro rata; scheduled work incl. passes later rolled back |
-| `busy_s` | f64 | no | replica·s | Σ pass time of the role's replicas, pro rata |
-| `cost_serving_usd` | f64 | no | USD | bill category serving (see §6.7 cost attribution) |
+| `prefill_tokens` | u64 | no | tokens | Σ ts_replica.prefill_tokens of the role (same interval grid) |
+| `output_tokens` | u64 | no | tokens | Σ ts_replica.output_tokens of the role |
+| `busy_s` | f64 | no | replica·s | Σ ts_replica.busy_s of the role |
+| `cost_serving_usd` | f64 | no | USD | bill category serving (attribution final_bill_split.v1, §6.7.3) |
 | `cost_idle_usd` | f64 | no | USD | bill category idle |
 | `cost_standby_usd` | f64 | no | USD | bill category standby |
 | `cost_startup_usd` | f64 | no | USD | bill category startup |
 | `cost_noticed_usd` | f64 | no | USD | bill category noticed |
-| `cost_refunded_usd` | f64 | no | USD | refunds credited (positive number) |
+| `cost_refunded_usd` | f64 | no | USD | refunds (positive number), in the settlement interval (§6.7.3) |
 | `cost_total_usd` | f64 | no | USD | serving+idle+standby+startup+noticed − refunded (transfer excluded) |
 
 **`ts_replica.parquet` (`ts_replica.v1`): one row per (interval, replica).** Row order: (t_lo, worker) ascending.
@@ -941,20 +957,20 @@ Under DP-attention, the serving rank is mapped to its leader through `Engine::re
 | `worker` | u32 | no | - | IL worker id of the replica leader |
 | `instance` | u64 | no | - | hosting instance |
 | `role` | dict | no | - | aggregated / prefill / decode |
-| `state` | dict | no | - | gauge, first match of: ended (removed in the interval) / noticed / draining / serving / standby / starting |
+| `state` | dict | no | - | gauge, first match of: ended (removed in the interval; at sim_end: the closed last interval) / noticed (instance noticed) / draining / serving (joined) / standby (instance lifecycle Standby, incl. promotion latency) / starting |
 | `running` | u32 | yes | requests | gauge: Σ over DP ranks; null if ended |
 | `waiting` | u32 | yes | requests | gauge; null if ended |
 | `inbound` | u32 | yes | requests | gauge: migration inbound shells; null if ended |
 | `kv_util` | f32 | yes | fraction | gauge: used / total KV blocks over ranks; null if ended |
 | `iters` | u32 | no | passes | passes starting in the interval |
-| `busy_s` | f32 | no | s | pass time inside the interval (pro rata; ≤ t_hi − t_lo) |
+| `busy_s` | f32 | no | s | pass time [start_time, min(end_time, removal, sim_end)) inside the interval (pro rata; ≤ t_hi − t_lo) |
 | `batch_mean` | f32 | yes | requests | mean batch size of passes starting in the interval; null if iters = 0 |
 | `batch_max` | u32 | yes | requests | max batch size; null if iters = 0 |
-| `prefill_tokens` | u32 | no | tokens | Σ num_tokens of prefill entries, pro rata |
-| `output_tokens` | u32 | no | tokens | Σ num_output, all entries, pro rata |
-| `verify_tokens` | u32 | no | tokens | Σ num_tokens of decode entries, pro rata (with output_tokens: realized speculative acceptance) |
+| `prefill_tokens` | u32 | no | tokens | Σ num_tokens of prefill entries of passes starting in the interval |
+| `output_tokens` | u32 | no | tokens | Σ num_output of all entries (first tokens incl.) of passes starting in the interval; scheduled work incl. passes later rolled back |
+| `verify_tokens` | u32 | no | tokens | Σ num_tokens of decode entries of passes starting in the interval (with output_tokens: realized speculative acceptance) |
 | `preemptions` | u32 | no | - | Δ KV preemptions (final count of a removed worker from WorkerEvent::Removed) |
-| `admissions` | u32 | no | requests | requests whose first prefill pass of an attempt started here |
+| `admissions` | u32 | no | requests | requests whose first prefill pass of an attempt started here (entry-pool replicas only; 0 on P/D decode replicas) |
 
 **`actions.parquet` (`actions.v1`): one row per action.** Row order: emission order (t_s non-decreasing).
 
@@ -971,7 +987,7 @@ Under DP-attention, the serving rank is mapped to its leader through `Engine::re
 | `event_id` | u64 | yes | - | causing pool event (cause_of(subject)); joins instance_events |
 | `bytes` | u64 | yes | bytes | migration bytes (frozen/delivered/aborted moved) |
 | `n` | u32 | yes | requests | policy_action resubmit/drop: number of requests |
-| `reason` | dict | yes | - | abort/refusal reason: no_capacity / precondition / source_killed / dest_killed / finished / preempted / cancelled / policy; reroute: `notice` |
+| `reason` | dict | yes | - | abort/refusal reason: no_capacity / precondition / source_killed / dest_killed / finished / preempted / cancelled / policy; reroute: notice |
 | `policy` | dict | yes | - | policy name (policy_action rows) |
 | `action` | dict | yes | - | policy_action: drain / kill_workers / terminate / launch / promote / resubmit / drop / timer / migrate / cancel_migration / evict |
 <!-- END generated -->
@@ -987,32 +1003,42 @@ Under DP-attention, the serving rank is mapped to its leader through `Engine::re
 **Value kinds:**
 - **Gauges** are the state after every event with time < `t_hi`.
 - **Counters** sum events with time in the interval.
-- **Pass work** (`busy_s`, `prefill_tokens`, `output_tokens`, `verify_tokens`) is split **pro rata** over [`start_time`, `end_time`) of each IL pass. It includes passes later rolled back by a kill (scheduled work).
-- `iters`, `batch_mean` and `batch_max` count passes *starting* in the interval.
+- **Token counters** (`prefill_tokens`, `output_tokens`, `verify_tokens`) and `iters`, `batch_mean`, `batch_max`, `admissions` count IL passes *starting* in the interval (integers, no pro-rata split). They include passes later rolled back by a kill (scheduled work).
+- **`busy_s`** is the pass time [`start_time`, min(`end_time`, removal, `sim_end`)) inside the interval, split pro rata. A pass cut by a kill or by the end of the run counts only up to that point, so Σ `busy_s` = Σ truncated pass time.
+- `ts_role` work columns are the sums of the role's `ts_replica` columns (same grid at every level that writes `ts_replica`; at `minimal` they are accumulated the same way without writing replica rows).
 
 **The observer** samples lazily in `Driver::run`, after `should_stop`, and never enqueues events (design §8).
 
-**Replica row existence:** a replica (leader) has a row for every interval in which it existed: added before `t_hi` and not removed before `t_lo`.
-- A replica removed in [`t_lo`, `t_hi`) gets `state = "ended"`, null gauges, and its counters up to removal.
+**Row existence:**
+- `ts_fleet` and `ts_role` tile [0, sim_end] exactly (`ts_role`: one row per interval and active role). With sim_end = 0 both are empty.
+- A replica (leader) has a `ts_replica` row for every interval in which it existed: added before `t_hi` and not removed before `t_lo`. Intervals in which no replica existed (a total outage, e.g. a replacement still pending) have **no rows**; `ts_replica` is a subset of the grid, not a tiling.
+- A replica removed in [`t_lo`, `t_hi`) gets `state = "ended"`, null gauges, and its counters up to removal. A replica alive at `sim_end` is `ended` only if removed there; the closed last interval holds removals at `sim_end`.
 - Its final preemption count comes from `WorkerEvent::Removed.preemptions` (IL patch 17).
+- A replica whose instance is killed before it is ready is `starting` until its removal interval.
 
-**Cost attribution.** Billing is not additive over sub-windows: minimum charges and refunds depend on the window end (`spotlab-core/src/provider/billing.rs`). So per instance i, with B_a(t) = `bill(i, [a, t))` per category, the interval cost is B_a(`t_hi`) − B_a(`t_lo`), summed over the role's instances. The anchor is:
-- a = t_warm for intervals inside the window;
-- a = 0 for intervals before t_warm;
-- a = t_end for intervals after t_end.
+**Cost attribution `final_bill_split.v1`** (after the fact, not causal):
 
-Consequences:
-- The sum over in-window intervals equals `bill(i, [t_warm, t_end))` exactly.
-- Refunds appear when they become known.
-- A single interval's category can be negative.
-- `cost_total_usd` = serving + idle + standby + startup + noticed − refunded. It excludes transfer, which is `ts_fleet.transfer_usd`: weight loads at flow start, migrations at delivery or abort (as `bill.transfer`).
-- `bill()` is called only for intervals overlapping the instance's lifetime.
+*Why not causal.* `aws_linux_v1` (`spotlab-core/src/provider/billing.rs`) is not additive over sub-windows:
+- the minimum/granularity **top-up** is charged only when `t_end` lies in the costed window, priced at `running_at`;
+- the **refund** of a provider kill at age < horizon covers *every* in-window charge, and applies also when the kill comes after `w1` (`t_end < w1 + horizon`).
+
+So an exact split of `bill.total` must know the instance's end, which can be after the interval (even after the window). Causal and exact is impossible; this contract picks exact, labelled as after the fact.
+
+*Definition*, per instance i with costed window W = [t_warm, t_end) and final bill `bill(i, W)`:
+- **Usage:** each interval [`t_lo`, `t_hi`) carries the gross per-category charges `gross(i, [t_lo, t_hi) ∩ W)` (rule 1 of billing.rs: price × time, split at transitions and the notice; no top-up, no refund). Out-of-window intervals carry `gross(i, [t_lo, t_hi))`, for information only.
+- **Settlement:** the instance's top-up (added to `startup`) and `refunded` from `bill(i, W)` go to the in-window interval holding the instance's end (`t_lo ≤ t_end < t_hi`), or, when the end is at or after `t_end` of the window (refund of a later kill), to the last in-window interval. Instances never billed or ending before the window have no settlement.
+- `cost_total_usd` = serving + idle + standby + startup + noticed − refunded, per row. A single interval's total can be negative (refund).
+- **Reconciliation:** Σ over in-window intervals of `ts_role.cost_*_usd` = Σ_i `bill(i, W)` per category, exactly (relative 1e-9). With `transfer_usd`: Σ in-window `cost_total_usd` + Σ in-window `transfer_usd` = `bill.total`.
+- **Cost to compute:** one `BillingRules::bill(i, W)` per instance at the end (already done for `summary.bill`), plus the gross usage pieces, which are the per-piece amounts of rule 1 (`bill(i, [t_lo, t_hi))` with the top-up and refund removed, or a `gross` helper exposing that loop). No look-ahead is needed at sample time: the writer buffers the per-interval gross rows (they are small) and adds the settlement when the run ends.
+- `transfer_usd` is likewise computed at the end, exactly as `bill.transfer` (`record.rs`): weight loads by flow start time (delivered: `bytes`; cancelled: moved bytes; in flight at the end: none), migrations at delivery or abort.
+- A causal (but not reconciling) signal is the usage alone: serving + idle + standby + startup + noticed of intervals other than the settlement interval never depends on the future.
 
 #### 6.7.4 `summary.json` additions (every level; `summary.v1` stays the schema id)
 
 Keys (`SUMMARY_V1_KEYS`):
 - `slo_fail`, `hist_by` and `occupancy` are required;
-- `router` is optional, its contents unfrozen, and consumers must not rely on it.
+- `session_slo_fail` is required for closed-loop runs and absent otherwise;
+- `router` is optional, its contents unfrozen, and consumers must not rely on it (the IL `RouterSummary` JSON has not been reviewed; freezing it is deferred).
 
 ```json
 "slo_fail": { "<L>": { "met": 0, "ttft": 0, "tpot": 0, "gap": 0, "ttft+tpot": 0, "ttft+gap": 0,
@@ -1022,47 +1048,57 @@ Keys (`SUMMARY_V1_KEYS`):
                      "groups": { "0-1024": G, "1024-4096": G, …, "262144-inf": G } },
   "recovery_path": { "groups": { "none": G, "in_place": G, "migrated": G, "recomputed_at_notice": G,
                                  "recomputed_at_kill": G, "evicted_prefill": G } } },
-"occupancy": {
+"session_slo_fail": { "<L>": { "met": 0, "turn_failed": 0, "unreleased": 0, "late": 0,
+                               "turn_failed+unreleased": 0, "turn_failed+late": 0, "unreleased+late": 0,
+                               "all3": 0 } },
+"occupancy": { "<role>": {
   "batch_size": { "edges": [0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, null], "busy_s": [12 floats] },
   "running":    { "edges": <same>, "replica_s": [12 floats] },
   "waiting":    { "edges": <same>, "replica_s": [12 floats] },
-  "kv_util":    { "edges": [0.0, 0.1, …, 1.0], "replica_s": [10 floats] } }
+  "kv_util":    { "edges": [0.0, 0.1, …, 1.0], "replica_s": [10 floats] } } }
 ```
 
 **`slo_fail`:**
 - It counts **counted requests** (turns, also in closed loop) by the category of their `slo_fail_{L}` bitmask: 0 = `met`; bit 8 = `not_completed`; otherwise the set of failed terms, with `all3` for all three.
-- Every SLO's categories sum to the number of counted requests.
+- Every SLO's categories sum to `turns_counted` (also when `slo_names` is empty: then `slo_fail` is `{}`).
 - In open loop, `met` = `slo.<L>.n_slo`.
+
+**`session_slo_fail`** (closed loop): counted sessions by the category of `sessions.slo_fail_{L}` (bits 1 = `turn_failed`, 2 = `unreleased`, 4 = `late`; `all3` for all three). Categories sum to `n_counted`, and `met` = `slo.<L>.n_slo`.
 
 **G = `{ n_counted, n_completed, slo_fail: {…as above…}, ttft: SH, tpot: SH, max_gap: SH, e2e: SH }`:**
 - It covers the counted requests whose input tokens fall in [lo, hi), or whose `recovery_path` matches (`none` = null).
-- The `n_counted` of each grouping sum to the counted requests. Every group is present, even when empty.
+- The `n_counted` of each grouping sum to `turns_counted`. Every group is present, even when empty.
 
 **SH = `{ "i": [...], "c": [...], "under": n, "over": n }`** is a sparse §6.3 log histogram:
 - `i` holds strictly ascending bucket indices in [0, 213); `c` holds positive counts.
 - It covers counted *completed* requests, with the same rules as `hist`.
-- Its total (Σc + under + over) for `ttft` equals `n_completed`.
+- Its totals (Σc + under + over) for `ttft` and `e2e` equal `n_completed`.
 
-**`occupancy`:**
-- **Scope:** time inside [t_warm, t_end) of replicas in state serving, noticed or draining.
-- **Weighting:** `running`, `waiting` and `kv_util` are integrated as piecewise-constant gauges between engine steps (`replica_s` per bucket, and the three totals are equal); `batch_size` is weighted by pass time (`busy_s`, pro rata).
+**`occupancy`** (keyed by active role, so P/D prefill and decode are not mixed):
+- **Scope:** time inside [t_warm, t_end) (clipped) of the role's replicas in state serving, noticed or draining.
+- **Weighting:** `running`, `waiting` and `kv_util` are integrated as piecewise-constant gauges that change at engine steps and external steps (`replica_s` per bucket, and the three totals are equal); `running` excludes inbound migration shells. `batch_size` is weighted by pass time (`busy_s`, pro rata, truncated as in §6.7.3).
 - **Buckets:** [edges[i], edges[i+1]). A `null` edge is +∞. The last `kv_util` bucket is closed at 1.0.
 
 #### 6.7.5 Events
 
-**`instance_events.jsonl` filter `used_pools.v1`** (`filter_instance_events`):
-- **Rule:** a `pool_event` row is written only if its `details.pool` is the `pool` of some row of `instances.jsonl`, or its `event_id` is some instance's `cause_event_id` / `promote_cause_event_id`. All other rows are kept, in order.
+**`instance_events.jsonl` filter `used_pools.v2`** (`filter_instance_events`):
+- **Rule:** a `pool_event` row is written only if its `details.pool` is the `pool` of some row of `instances.jsonl` or the `details.pool` of some `launch_unavailable` row (a refused launch into a fallback pool creates no instance, and its `event_id` is the victim's cause), or its `event_id` is some instance's `cause_event_id` / `promote_cause_event_id`. All other rows are kept, in order.
 - **Counting:** `summary.per_pool.pool_events` still counts every event.
-- **Applying it to older files:** it is a pure function of the two files, so comparisons with older runs apply it to the older file first.
+- **Applying it to older files:** it is a pure function of (unfiltered rows, `instances.jsonl`), so comparisons with older runs apply it to the older file first.
 - **Identity:** the file is not hashed, so no id changes.
 
-**`actions.parquet`** rows are pushed at:
-- `absorb_migration` (`mig_begin`, `mig_frozen`, `mig_delivered`, `mig_aborted`);
-- `apply_migrate` (`mig_refused`);
-- `Ctx::evict` (`evict_request`);
-- the notice re-route (`reroute`, `reason = "notice"`);
-- each engine resubmission (`resubmit`, one row per request);
-- `dispatch` after each policy callback (`policy_action`, one row per `ctx::Action` applied, with `policy` and `event_id` = `cause_of(subject)`; `n` holds the request count of `resubmit` / `drop`).
+**`actions.parquet`** rows, per kind (columns not listed are null; `t_s`, `kind` always set):
+
+| `kind` | Pushed at | Set columns |
+|---|---|---|
+| `mig_begin` | `apply_migrate` (migration accepted) | `instance` (source), `dst_instance`, `worker` (destination leader), `copy`, `req_id`, `mig_id`, `event_id` |
+| `mig_frozen`, `mig_delivered` | `absorb_migration` | as `mig_begin`, plus `bytes` |
+| `mig_aborted` | `absorb_migration` | as `mig_frozen`, plus `reason` |
+| `mig_refused` | `apply_migrate` | `instance`, `dst_instance`, `copy`, `req_id`, `event_id`, `reason` |
+| `evict_request` | `Driver::apply` (the `Evict` action) | `instance`, `worker`, `copy`, `req_id`, `event_id` |
+| `reroute` | the notice re-route | `instance`, `worker` (the noticed replica), `copy`, `req_id`, `event_id`, `reason = "notice"` |
+| `resubmit` | `flush_pending` (each engine resubmission) | `copy`, `req_id` only: the router has not chosen a replica yet, and `LReq` carries no event |
+| `policy_action` | `dispatch`, after each policy callback, one row per `ctx::Action` applied (no-ops on dead instances included) | `policy`, `action`, `instance` (subject, if any), `event_id` = `cause_of(subject)`; `n` = request count of `resubmit` / `drop` |
 
 #### 6.7.6 Invariants
 
@@ -1070,7 +1106,8 @@ Keys (`SUMMARY_V1_KEYS`):
 - the schemas, enumerations, row orders and `outputs.json` rows and bytes;
 - `final_s` is null iff `completed`;
 - `slo_fail` = 8 iff not completed;
-- the interval grid of §6.7.3;
+- the interval grid of §6.7.3 (`ts_fleet`, `ts_role` tile it; `ts_replica` rows lie on it, gaps allowed; empty series when sim_end = 0);
+- `ts_role` has one row per interval and active role (`outputs.json.roles`);
 - `in_window`;
 - Σ in-window `ts_role.cost_total_usd` + Σ in-window `ts_fleet.transfer_usd` = `bill.total` (relative 1e-9);
 - `cost_total_usd` = categories − refunded;
@@ -1078,8 +1115,9 @@ Keys (`SUMMARY_V1_KEYS`):
 - Σ `arrivals` = requests;
 - Σ `released_slo_{L}` = counted requests with `slo_fail_{L}` = 0;
 - `summary.slo_fail` = the counts from `requests.parquet`;
+- `summary.session_slo_fail` = the counts from `sessions.parquet`, and its `met` = `slo.<L>.n_slo`;
 - `requests.worker` ⊆ `ts_replica.worker`;
-- `ts_replica.busy_s` ≤ the interval length;
+- `ts_replica.busy_s` ≤ the interval length (busy time truncated at removal and `sim_end`);
 - the summary-addition rules of §6.7.4;
 - `instance_events` is filtered.
 
@@ -1087,7 +1125,11 @@ Keys (`SUMMARY_V1_KEYS`):
 - Σ `ts_role.output_tokens` ≥ Σ `committed_tokens`;
 - Σ `ts_replica.iters` = passes seen;
 - Σ `ts_replica.busy_s` = Σ pass time;
-- the `requests.parquet` columns equal the legacy JSON after the f32 cast.
+- the `requests.parquet` columns equal the legacy JSON after the f32 cast;
+- Σ `ts_fleet.nic_s_<c>` ≈ `summary.flows_by_class.<c>.nic_seconds`;
+- the `final_bill_split.v1` settlement equals `bill(i, W)` minus its gross usage pieces, per instance.
+
+**Downstream note (WP A):** `analysis/ff_rebill.py` `price_sums` aggregates over all roles; rescaling `ts_role` costs of P/D `ff_rebill` siblings needs per-role price sums.
 
 #### 6.7.7 Fixture
 
@@ -1099,7 +1141,7 @@ Keys (`SUMMARY_V1_KEYS`):
 | `b0000000000000b2` | full | closed loop, P/D, sessions (one abandoned), hand-off and weight-load flows |
 | `c0000000000000c3` | legacy | run A as an older binary wrote it: no `outputs.json`, no summary additions, unfiltered `instance_events`, `requests.jsonl.zst` |
 
-`make_fixture.write_run(dir, "A", level)` produces other levels, for example `minimal` for merge tests. Regenerate with `.venvs/tools/bin/python -m analysis.tests.fixtures.outputs_v1.make_fixture`. Validate any run dir with `python -m tools.common.outputs_schema RUN_DIR…`.
+`make_fixture.write_run(dir, name, level, window=…, drop_requests=…)` produces other levels and the edge cases the tests use: `minimal` for merge tests, a zero-length window, no requests, and scenario `O` (`d0000000000000d4`, not committed): a total outage with an instance killed before it is ready, a `ts_replica` gap, a buffered request and a `launch_unavailable` fallback pool. The toy billing is AWS-like (60 s minimum, first-hour refund), so run A's kill interval [60, 70) carries the refund settlement. Regenerate with `.venvs/tools/bin/python -m analysis.tests.fixtures.outputs_v1.make_fixture`. Validate any run dir with `python -m tools.common.outputs_schema RUN_DIR…`.
 
 ---
 

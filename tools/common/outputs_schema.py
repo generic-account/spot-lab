@@ -29,7 +29,8 @@ import pyarrow.parquet as pq
 OUTPUTS_SCHEMA = "outputs.v1"
 LEVELS = ("minimal", "standard", "full")
 LEVEL_RANK = {"legacy": 0, "minimal": 1, "standard": 2, "full": 3}
-INSTANCE_EVENTS_FILTER = "used_pools.v1"
+INSTANCE_EVENTS_FILTER = "used_pools.v2"
+COST_ATTRIBUTION = "final_bill_split.v1"
 
 # Interval length (s) per series and level; None = the table is not written.
 DT_S = {
@@ -67,7 +68,7 @@ def tables_for(level: str, workload_form: str) -> List[str]:
 CORE_FILES = ("run.toml", "provider.toml", "instances.jsonl", "instance_events.jsonl", "summary.json",
               "manifest.json", "requests.jsonl.zst", "sessions.jsonl.zst", "flows.jsonl.zst")
 # summary.json keys added by outputs v1 (absent in legacy runs; ignored when comparing with one).
-SUMMARY_V1_KEYS = ("slo_fail", "hist_by", "occupancy", "router")
+SUMMARY_V1_KEYS = ("slo_fail", "session_slo_fail", "hist_by", "occupancy", "router")
 
 # ------------------------------------------------------------------------------ enumerations
 STATUS = ("completed", "timed_out", "censored", "dropped", "rejected")
@@ -97,6 +98,7 @@ ENUMS = {
     ("ts_replica", "state"): REPLICA_STATES,
     ("actions", "kind"): ACTION_KINDS,
     ("actions", "action"): POLICY_ACTIONS,
+    ("actions", "reason"): ABORT_REASONS + ("notice",),
 }
 
 # slo_fail_<L> bits. Requests: TTFT > bound, TPOT > TPOT_max, max gap > g, not completed (then
@@ -131,7 +133,7 @@ _ARROW = {
 }
 
 REQUESTS = [
-    Col("copy", "u32", False, "-", "copy (splice) or draw (sessions) index of the RequestId; 0 under replay"),
+    Col("copy", "u32", False, "-", "copy (splice) or draw (sessions) index of the RequestId; 0 under replay; > u32::MAX is a writer error"),
     Col("req_id", "string", False, "-", "file request id (the part of the RequestId after `/`), verbatim"),
     Col("unit", "dict", True, "-", "file unit (session) id; null for open loop"),
     Col("thread", "dict", True, "-", "session thread (main-thread SLO); null if none"),
@@ -139,32 +141,31 @@ REQUESTS = [
     Col("streaming", "bool", False, "-", "streaming request"),
     Col("class", "dict", True, "-", "workload class/tenant; null until a workload carries one"),
     Col("release_s", "f64", False, "s (abs)", "release time (= recorded arrival for open-loop replay)"),
-    Col("rec_arrival_s", "f64", True, "s (abs)", "recorded arrival (sessions); null for open loop"),
     Col("counted", "bool", False, "-", "inside the counting window (arch §6.2)"),
     Col("status", "dict", False, "-", "final status: " + " | ".join(STATUS)),
     Col("final_s", "f32", True, "s", "time the final status was reached − release; null iff completed"),
-    Col("attempts", "u16", False, "-", "engine submissions incl. notice re-routes (0 if never submitted)"),
+    Col("attempts", "u16", False, "-", "engine submissions incl. notice re-routes (0 if never submitted); saturates at 65535"),
     Col("input_tokens", "u32", False, "tokens", "prompt tokens"),
     Col("output_tokens", "u32", False, "tokens", "target output tokens"),
     Col("delivered_tokens", "u32", False, "tokens", "delivered output tokens (completions + failure progress)"),
-    Col("cached_tokens", "list<u32>", False, "tokens", "prefix-cache hit per completed or failed attempt, in order (re-routed, timed-out, censored attempts add none)"),
+    Col("cached_tokens", "list<u32>", False, "tokens", "prefix-cache hit per completed or failed attempt, in order (re-routed, timed-out, censored and rejected attempts add none)"),
     Col("decode_cached_tokens", "u32", True, "tokens", "P/D: prompt tokens resident on the decoder at hand-off; null otherwise or if not completed"),
-    Col("ttft_s", "f32", True, "s", "first committed token − release; null before a first token"),
+    Col("ttft_s", "f32", True, "s", "first committed token − release; null before a first token and for rejected"),
     Col("tpot_s", "f32", True, "s", "(last − first commit) / (committed − 1); completed requests with > 1 token only"),
-    Col("max_gap_s", "f32", True, "s", "largest gap between consecutive commits (across kills); null before a first token"),
+    Col("max_gap_s", "f32", True, "s", "largest gap between consecutive commits (across kills); null before a first token and for rejected"),
     Col("e2e_s", "f32", True, "s", "completion − release; completed only"),
-    Col("stall_count", "u16", True, "-", "gaps > stall threshold g; null when the run has no finite g"),
-    Col("num_preemptions", "u16", True, "-", "KV preemptions of the completing attempt (IL RequestTiming); null if not completed"),
+    Col("stall_count", "u16", True, "-", "gaps > stall threshold g; null when the run has no finite g; saturates at 65535"),
+    Col("num_preemptions", "u16", True, "-", "KV preemptions of the completing attempt (IL RequestTiming); null if not completed; saturates"),
     Col("buffer_s", "f32", True, "s", "first engine submission − release (driver buffering, e.g. gate closed); null if never submitted"),
     Col("lost_s", "f32", True, "s", "last submission − first submission (time lost to earlier attempts); null if never submitted"),
     Col("first_sched_s", "f32", True, "s", "start of the first prefill pass of any attempt − release; write-once; null if never scheduled"),
     Col("sched_s", "f32", True, "s", "start of the first prefill pass of the final attempt − release (write-once per attempt; KV-preemption recomputes do not move it); null if the final attempt was never scheduled"),
-    Col("prefill_done_s", "f32", True, "s", "IL prefill_done_time − release; completed only"),
-    Col("handoff_done_s", "f32", True, "s", "IL handoff_done_time − release (= prefill_done_s when aggregated); completed only"),
-    Col("instance", "u64", True, "-", "instance of the final serving replica (decode replica under P/D); null if never served"),
-    Col("worker", "u32", True, "-", "IL worker id of the final serving replica's LEADER (DP ranks mapped to their leader)"),
-    Col("prefill_instance", "u64", True, "-", "P/D: instance of the (final) prefill replica; null when aggregated"),
-    Col("prefill_worker", "u32", True, "-", "P/D: leader worker id of the (final) prefill replica; null when aggregated"),
+    Col("prefill_done_s", "f32", True, "s", "IL RequestTiming.prefill_done_time − release, as IL reports it; completed only. After a retry IL may report an earlier attempt's time (aggregated) or the final attempt's (P/D): decompose TTFT with it only when attempts = 1"),
+    Col("handoff_done_s", "f32", True, "s", "IL RequestTiming.handoff_done_time − release (= prefill_done_s when aggregated); completed only; same retry caveat"),
+    Col("instance", "u64", True, "-", "instance of `worker`"),
+    Col("worker", "u32", True, "-", "LEADER worker id of the replica holding the final attempt when it ended (queued or running; P/D: the decode replica once handed off, else the prefill replica, incl. 1-token completions); null if the final attempt never reached a replica (driver buffer, rejected)"),
+    Col("prefill_instance", "u64", True, "-", "P/D: instance of `prefill_worker`; null when aggregated"),
+    Col("prefill_worker", "u32", True, "-", "P/D: leader of the prefill replica of the final attempt that reached prefill (entry-pool passes only); null when aggregated or never scheduled"),
     Col("recovery", "list<recovery>", False, "-", "recovery marks {t_s (abs s), kind, instance}, in time order; usually empty"),
     Col("recovery_path", "dict", True, "-", "how the request got past notices: " + " | ".join(RECOVERY_PATHS) + "; null if no notice touched it"),
     Col("migration_queue_s", "f32", True, "s", "Σ begin → freeze over its migrations; null without one"),
@@ -189,17 +190,17 @@ SESSIONS = [
 
 FLOWS = [
     Col("id", "string", False, "-", "flow id (`wl:…`, `rec:…`, `ho:<request>:<k>`)"),
-    Col("class", "dict", False, "-", " | ".join(FLOW_CLASSES)),
-    Col("src", "dict", False, "-", "source endpoint"),
+    Col("class", "dict", False, "-", " | ".join(FLOW_CLASSES) + " (rec reserved: no producer today; engine-owned migrations are not driver flows)"),
+    Col("src", "dict", False, "-", "source endpoint (`external:weights`, `instance:<id>`)"),
     Col("dst", "dict", False, "-", "destination endpoint"),
     Col("instance", "u64", True, "-", "owning instance (hand-offs: source instance)"),
-    Col("worker", "u32", True, "-", "IL worker (hand-offs: destination worker)"),
-    Col("src_worker", "u32", True, "-", "hand-offs: source worker"),
+    Col("worker", "u32", True, "-", "leader worker (weight loads: the replica being loaded; hand-offs: destination)"),
+    Col("src_worker", "u32", True, "-", "hand-offs: source leader worker"),
     Col("dst_instance", "u64", True, "-", "hand-offs: destination instance"),
     Col("copy", "u32", True, "-", "hand-offs: request copy index"),
     Col("req_id", "string", True, "-", "hand-offs: request file id"),
     Col("bytes", "u64", False, "bytes", "flow size"),
-    Col("bytes_moved", "u64", True, "bytes", "bytes moved (= bytes when completed); null while in flight"),
+    Col("bytes_moved", "u64", True, "bytes", "bytes moved (= bytes when delivered; moved bytes of cancelled weight loads); null while in flight and for non-delivered hand-offs"),
     Col("start_s", "f64", False, "s (abs)", "start"),
     Col("end_s", "f64", True, "s (abs)", "end; null while in flight at the run end"),
     Col("cancelled", "bool", False, "-", "cut before delivery"),
@@ -228,15 +229,15 @@ TS_FLEET = _KEY + [
     Col("committed_tokens", "u64", False, "tokens", "output tokens committed to clients (IL patch 11 commits)"),
     Col("released_counted", "u32", False, "requests", "counted requests released in the interval"),
     Col("released_slo_{L}", "u32", False, "requests", "of those, slo_fail_{L} == 0 (computed at the run end)"),
-    Col("buffered", "u32", False, "requests", "gauge: driver buffer (Pending + HeldFailed)"),
-    Col("pending_resubmit", "u32", False, "requests", "gauge: resubmissions scheduled for later"),
+    Col("buffered", "u32", False, "requests", "gauge: requests in the driver buffer (status Pending or HeldFailed), first submissions and resubmissions alike"),
+    Col("pending_resubmit", "u32", False, "requests", "gauge: the subset of `buffered` with attempts ≥ 1"),
     Col("nic_s_handoff", "f32", False, "NIC·s", "Δ NIC-seconds, class handoff (IL flow_class_stats_at)"),
     Col("nic_s_rec", "f32", False, "NIC·s", "Δ NIC-seconds, class rec"),
     Col("nic_s_wl", "f32", False, "NIC·s", "Δ NIC-seconds, class wl"),
     Col("nic_s_offload", "f32", False, "NIC·s", "Δ NIC-seconds, class offload"),
     Col("bytes_wl", "u64", False, "bytes", "weight-load bytes of flows completing in the interval"),
     Col("bytes_rec", "u64", False, "bytes", "migration bytes delivered in the interval"),
-    Col("transfer_usd", "f64", False, "USD", "transfer charges: weight loads at flow start, migrations at delivery/abort (as bill.transfer)"),
+    Col("transfer_usd", "f64", False, "USD", "transfer charges, computed at the run end exactly as bill.transfer (record.rs): weight loads by start time (delivered: bytes; cancelled: moved bytes; in flight at the end: none), migrations at delivery or abort"),
     Col("notices", "u32", False, "-", "instances noticed"),
     Col("kills", "u32", False, "-", "instances killed by the provider"),
     Col("launches", "u32", False, "-", "instances launched"),
@@ -261,15 +262,15 @@ TS_ROLE = _KEY + [
     Col("inbound", "u32", False, "requests", "gauge: Σ migration inbound shells"),
     Col("kv_util_mean", "f32", True, "fraction", "gauge: mean KV utilization over serving replicas; null if none"),
     Col("kv_util_max", "f32", True, "fraction", "gauge: max KV utilization over serving replicas; null if none"),
-    Col("prefill_tokens", "u64", False, "tokens", "Σ num_tokens of prefill entries, pro rata over pass time"),
-    Col("output_tokens", "u64", False, "tokens", "Σ num_output of all entries (first tokens included), pro rata; scheduled work incl. passes later rolled back"),
-    Col("busy_s", "f64", False, "replica·s", "Σ pass time of the role's replicas, pro rata"),
-    Col("cost_serving_usd", "f64", False, "USD", "bill category serving (see §6.7 cost attribution)"),
+    Col("prefill_tokens", "u64", False, "tokens", "Σ ts_replica.prefill_tokens of the role (same interval grid)"),
+    Col("output_tokens", "u64", False, "tokens", "Σ ts_replica.output_tokens of the role"),
+    Col("busy_s", "f64", False, "replica·s", "Σ ts_replica.busy_s of the role"),
+    Col("cost_serving_usd", "f64", False, "USD", "bill category serving (attribution final_bill_split.v1, §6.7.3)"),
     Col("cost_idle_usd", "f64", False, "USD", "bill category idle"),
     Col("cost_standby_usd", "f64", False, "USD", "bill category standby"),
     Col("cost_startup_usd", "f64", False, "USD", "bill category startup"),
     Col("cost_noticed_usd", "f64", False, "USD", "bill category noticed"),
-    Col("cost_refunded_usd", "f64", False, "USD", "refunds credited (positive number)"),
+    Col("cost_refunded_usd", "f64", False, "USD", "refunds (positive number), in the settlement interval (§6.7.3)"),
     Col("cost_total_usd", "f64", False, "USD", "serving+idle+standby+startup+noticed − refunded (transfer excluded)"),
 ]
 
@@ -277,20 +278,20 @@ TS_REPLICA = _KEY + [
     Col("worker", "u32", False, "-", "IL worker id of the replica leader"),
     Col("instance", "u64", False, "-", "hosting instance"),
     Col("role", "dict", False, "-", " | ".join(ROLES)),
-    Col("state", "dict", False, "-", "gauge, first match of: ended (removed in the interval) | noticed | draining | serving | standby | starting"),
+    Col("state", "dict", False, "-", "gauge, first match of: ended (removed in the interval; at sim_end: the closed last interval) / noticed (instance noticed) / draining / serving (joined) / standby (instance lifecycle Standby, incl. promotion latency) / starting"),
     Col("running", "u32", True, "requests", "gauge: Σ over DP ranks; null if ended"),
     Col("waiting", "u32", True, "requests", "gauge; null if ended"),
     Col("inbound", "u32", True, "requests", "gauge: migration inbound shells; null if ended"),
     Col("kv_util", "f32", True, "fraction", "gauge: used / total KV blocks over ranks; null if ended"),
     Col("iters", "u32", False, "passes", "passes starting in the interval"),
-    Col("busy_s", "f32", False, "s", "pass time inside the interval (pro rata; ≤ t_hi − t_lo)"),
+    Col("busy_s", "f32", False, "s", "pass time [start_time, min(end_time, removal, sim_end)) inside the interval (pro rata; ≤ t_hi − t_lo)"),
     Col("batch_mean", "f32", True, "requests", "mean batch size of passes starting in the interval; null if iters = 0"),
     Col("batch_max", "u32", True, "requests", "max batch size; null if iters = 0"),
-    Col("prefill_tokens", "u32", False, "tokens", "Σ num_tokens of prefill entries, pro rata"),
-    Col("output_tokens", "u32", False, "tokens", "Σ num_output, all entries, pro rata"),
-    Col("verify_tokens", "u32", False, "tokens", "Σ num_tokens of decode entries, pro rata (with output_tokens: realized speculative acceptance)"),
+    Col("prefill_tokens", "u32", False, "tokens", "Σ num_tokens of prefill entries of passes starting in the interval"),
+    Col("output_tokens", "u32", False, "tokens", "Σ num_output of all entries (first tokens incl.) of passes starting in the interval; scheduled work incl. passes later rolled back"),
+    Col("verify_tokens", "u32", False, "tokens", "Σ num_tokens of decode entries of passes starting in the interval (with output_tokens: realized speculative acceptance)"),
     Col("preemptions", "u32", False, "-", "Δ KV preemptions (final count of a removed worker from WorkerEvent::Removed)"),
-    Col("admissions", "u32", False, "requests", "requests whose first prefill pass of an attempt started here"),
+    Col("admissions", "u32", False, "requests", "requests whose first prefill pass of an attempt started here (entry-pool replicas only; 0 on P/D decode replicas)"),
 ]
 
 ACTIONS = [
@@ -305,7 +306,7 @@ ACTIONS = [
     Col("event_id", "u64", True, "-", "causing pool event (cause_of(subject)); joins instance_events"),
     Col("bytes", "u64", True, "bytes", "migration bytes (frozen/delivered/aborted moved)"),
     Col("n", "u32", True, "requests", "policy_action resubmit/drop: number of requests"),
-    Col("reason", "dict", True, "-", "abort/refusal reason: " + " | ".join(ABORT_REASONS) + "; reroute: `notice`"),
+    Col("reason", "dict", True, "-", "abort/refusal reason: " + " | ".join(ABORT_REASONS) + "; reroute: notice"),
     Col("policy", "dict", True, "-", "policy name (policy_action rows)"),
     Col("action", "dict", True, "-", "policy_action: " + " | ".join(POLICY_ACTIONS)),
 ]
@@ -353,12 +354,22 @@ OCC_KV_EDGES = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]  # last b
 SLO_FAIL_CATEGORIES = ("met", "ttft", "tpot", "gap", "ttft+tpot", "ttft+gap", "tpot+gap", "all3", "not_completed")
 HIST_METRICS = ("ttft", "tpot", "max_gap", "e2e")
 RECOVERY_GROUPS = ("none",) + RECOVERY_PATHS
+SESSION_SLO_CATEGORIES = ("met", "turn_failed", "unreleased", "late", "turn_failed+unreleased", "turn_failed+late",
+                          "unreleased+late", "all3")
 
 
 def slo_category(mask: int) -> str:
     if mask & SLO_NOT_COMPLETED:
         return "not_completed"
     names = [n for b, n in ((SLO_TTFT, "ttft"), (SLO_TPOT, "tpot"), (SLO_GAP, "gap")) if mask & b]
+    if not names:
+        return "met"
+    return "all3" if len(names) == 3 else "+".join(names)
+
+
+def session_slo_category(mask: int) -> str:
+    names = [n for b, n in ((SESSION_TURN_FAILED, "turn_failed"), (SESSION_UNRELEASED, "unreleased"),
+                            (SESSION_LATE, "late")) if mask & b]
     if not names:
         return "met"
     return "all3" if len(names) == 3 else "+".join(names)
@@ -398,13 +409,13 @@ def _check_sparse_hist(h, where, errs):
     return sum(c) + h["under"] + h["over"]
 
 
-def _check_slo_fail(d, slo_names, where, errs) -> Dict[str, int]:
+def _check_slo_fail(d, slo_names, where, errs, cats_allowed=SLO_FAIL_CATEGORIES) -> Dict[str, int]:
     totals = {}
     if set(d) != set(slo_names):
         errs.append(f"{where}: SLO names {sorted(d)} != {sorted(slo_names)}")
     for L, cats in d.items():
-        if set(cats) != set(SLO_FAIL_CATEGORIES):
-            errs.append(f"{where}.{L}: categories must be exactly {SLO_FAIL_CATEGORIES}")
+        if set(cats) != set(cats_allowed):
+            errs.append(f"{where}.{L}: categories must be exactly {cats_allowed}")
             continue
         totals[L] = sum(cats.values())
     if len(set(totals.values())) > 1:
@@ -412,16 +423,34 @@ def _check_slo_fail(d, slo_names, where, errs) -> Dict[str, int]:
     return totals
 
 
-def validate_summary_additions(s: dict, slo_names: Sequence[str]) -> List[str]:
-    """Checks the outputs-v1 keys of summary.json (docs/schemas.md §6.7.4)."""
+def validate_summary_additions(s: dict, slo_names: Sequence[str], workload_form: str = "request",
+                               roles: Optional[Sequence[str]] = None) -> List[str]:
+    """Checks the outputs-v1 keys of summary.json (docs/schemas.md §6.7.4). `roles`: the run's
+    active roles (occupancy keys); None = do not check the key set."""
     errs: List[str] = []
-    for k in ("slo_fail", "hist_by", "occupancy"):
+    need = ["slo_fail", "hist_by", "occupancy"] + (["session_slo_fail"] if workload_form == "session" else [])
+    for k in need:
         if k not in s:
             errs.append(f"summary: missing {k}")
+    if workload_form != "session" and "session_slo_fail" in s:
+        errs.append("summary: session_slo_fail only for closed-loop runs")
     if errs:
         return errs
     tot = _check_slo_fail(s["slo_fail"], slo_names, "summary.slo_fail", errs)
-    n_req = next(iter(tot.values()), 0)
+    n_req = s.get("turns_counted", 0)
+    if any(v != n_req for v in tot.values()):
+        errs.append(f"summary.slo_fail: category totals {tot} != turns_counted {n_req}")
+    if workload_form == "session":
+        st = _check_slo_fail(s["session_slo_fail"], slo_names, "summary.session_slo_fail", errs, SESSION_SLO_CATEGORIES)
+        for L, v in st.items():
+            if v != s.get("n_counted"):
+                errs.append(f"summary.session_slo_fail.{L}: total {v} != n_counted {s.get('n_counted')}")
+            if s["session_slo_fail"][L]["met"] != s["slo"][L]["n_slo"]:
+                errs.append(f"summary.session_slo_fail.{L}.met != slo.{L}.n_slo")
+    else:
+        for L in slo_names:
+            if L in s["slo_fail"] and s["slo_fail"][L].get("met") != s["slo"][L]["n_slo"]:
+                errs.append(f"summary.slo_fail.{L}.met != slo.{L}.n_slo")
     hb = s["hist_by"]
     if set(hb) != {"input_tokens", "recovery_path"}:
         errs.append("summary.hist_by: keys must be input_tokens, recovery_path")
@@ -447,39 +476,48 @@ def validate_summary_additions(s: dict, slo_names: Sequence[str]) -> List[str]:
                 errs.append(f"{w}: slo_fail totals != n_counted")
             for m in HIST_METRICS:
                 n = _check_sparse_hist(grp[m], f"{w}.{m}", errs)
-                if m == "ttft" and n != grp["n_completed"]:
-                    errs.append(f"{w}.ttft: total {n} != n_completed {grp['n_completed']}")
+                if m in ("ttft", "e2e") and n != grp["n_completed"]:
+                    errs.append(f"{w}.{m}: total {n} != n_completed {grp['n_completed']}")
         if n_sum != n_req:
-            errs.append(f"summary.hist_by.{by}: Σ n_counted {n_sum} != slo_fail total {n_req}")
-    occ = s["occupancy"]
+            errs.append(f"summary.hist_by.{by}: Σ n_counted {n_sum} != turns_counted {n_req}")
+    occ_all = s["occupancy"]
+    if roles is not None and set(occ_all) != set(roles):
+        errs.append(f"summary.occupancy: keys {sorted(occ_all)} != active roles {sorted(roles)}")
+    if any(r not in ROLES for r in occ_all):
+        errs.append(f"summary.occupancy: keys must be roles {ROLES}")
+        return errs
     spec = {"batch_size": (OCC_COUNT_EDGES, "busy_s"), "running": (OCC_COUNT_EDGES, "replica_s"),
             "waiting": (OCC_COUNT_EDGES, "replica_s"), "kv_util": (OCC_KV_EDGES, "replica_s")}
-    if set(occ) != set(spec):
-        errs.append(f"summary.occupancy: keys must be {sorted(spec)}")
-        return errs
-    rs = []
-    for k, (edges, wkey) in spec.items():
-        o = occ[k]
-        if o.get("edges") != edges or len(o.get(wkey, [])) != len(edges) - 1:
-            errs.append(f"summary.occupancy.{k}: edges must be {edges} with {len(edges) - 1} {wkey} weights")
+    for role, occ in occ_all.items():
+        if set(occ) != set(spec):
+            errs.append(f"summary.occupancy.{role}: keys must be {sorted(spec)}")
             continue
-        if any(x < 0 for x in o[wkey]):
-            errs.append(f"summary.occupancy.{k}: negative weight")
-        if wkey == "replica_s":
-            rs.append(sum(o[wkey]))
-    if rs and max(rs) - min(rs) > 1e-6 * max(1.0, max(rs)):
-        errs.append(f"summary.occupancy: running/waiting/kv_util weights differ {rs}")
+        rs = []
+        for k, (edges, wkey) in spec.items():
+            o = occ[k]
+            if o.get("edges") != edges or len(o.get(wkey, [])) != len(edges) - 1:
+                errs.append(f"summary.occupancy.{role}.{k}: edges must be {edges} with {len(edges) - 1} {wkey} weights")
+                continue
+            if any(x < 0 for x in o[wkey]):
+                errs.append(f"summary.occupancy.{role}.{k}: negative weight")
+            if wkey == "replica_s":
+                rs.append(sum(o[wkey]))
+        if rs and max(rs) - min(rs) > 1e-6 * max(1.0, max(rs)):
+            errs.append(f"summary.occupancy.{role}: running/waiting/kv_util weights differ {rs}")
     return errs
 
 
 # ------------------------------------------------------------------------------ instance_events filter
 def filter_instance_events(rows: Iterable[dict], instances: Iterable[dict]) -> List[dict]:
-    """`used_pools.v1`: drop `pool_event` rows whose `details.pool` is not the pool of any
-    instance of the run (at any time), unless an instance names the event as `cause_event_id`
-    or `promote_cause_event_id`. All other rows are kept, in order. Pure, so older files can
-    be filtered before comparing with a v1 run."""
+    """`used_pools.v2`: drop `pool_event` rows whose `details.pool` is neither the pool of any
+    instance of the run (at any time) nor the `details.pool` of any `launch_unavailable` row,
+    unless an instance names the event as `cause_event_id` or `promote_cause_event_id`. All
+    other rows are kept, in order. Pure over (unfiltered rows, instances.jsonl), so older files
+    can be filtered before comparing with a v1 run."""
     insts = list(instances)
-    pools = {i["pool"] for i in insts}
+    rows = list(rows)
+    pools = {i["pool"] for i in insts} | ({(r.get("details") or {}).get("pool") for r in rows
+                                          if r.get("kind") == "launch_unavailable"} - {None})
     refs = {i.get(k) for i in insts for k in ("cause_event_id", "promote_cause_event_id")} - {None}
     return [r for r in rows
             if r.get("kind") != "pool_event" or (r.get("details") or {}).get("pool") in pools
@@ -493,8 +531,8 @@ def read_jsonl(path: Path) -> List[dict]:
 # ------------------------------------------------------------------------------ outputs.json
 def validate_outputs_json(o: dict) -> List[str]:
     errs = []
-    req = {"schema", "level", "workload_form", "slo_names", "dt_s", "files", "instance_events_filter",
-           "spotlab", "backfilled_from"}
+    req = {"schema", "level", "workload_form", "roles", "slo_names", "dt_s", "files", "instance_events_filter",
+           "cost_attribution", "spotlab", "backfilled_from"}
     if set(o) != req:
         errs.append(f"outputs.json: keys {sorted(o)} != {sorted(req)}")
         return errs
@@ -509,6 +547,10 @@ def validate_outputs_json(o: dict) -> List[str]:
         errs.append(f"outputs.json: dt_s {o['dt_s']} != {DT_S[o['level']]}")
     if o["instance_events_filter"] != INSTANCE_EVENTS_FILTER:
         errs.append("outputs.json: instance_events_filter")
+    if o["cost_attribution"] != COST_ATTRIBUTION:
+        errs.append("outputs.json: cost_attribution")
+    if o["roles"] not in (["aggregated"], ["prefill", "decode"]):
+        errs.append(f"outputs.json: roles {o['roles']!r} must be [aggregated] or [prefill, decode]")
     want = {TABLES[t][0]: TABLES[t][1] for t in tables_for(o["level"], o["workload_form"])}
     if set(o["files"]) != set(want):
         errs.append(f"outputs.json: files {sorted(o['files'])} != {sorted(want)}")
@@ -603,21 +645,29 @@ def _check_order(table: str, d: dict) -> List[str]:
     return [] if ok else [f"{table}: rows not strictly in {ROW_ORDER[table]}"]
 
 
-def _check_grid(d: dict, window, sim_end_min: float, where: str) -> List[str]:
-    """Intervals tile [0, sim_end] and have boundaries at t_warm and t_end (§6.7.3)."""
+def grid(dt: float, window, sim_end: float) -> List[tuple]:
+    """The intervals of §6.7.3: boundaries {k·dt ≤ sim_end} ∪ {t_warm, t_end, sim_end}, sorted
+    (window edges beyond sim_end dropped). Empty when sim_end == 0."""
+    b = {k * dt for k in range(int(math.floor(sim_end / dt)) + 1)} | {w for w in window if w <= sim_end} | {sim_end}
+    b = sorted(b)
+    return list(zip(b, b[1:]))
+
+
+def _check_grid(d: dict, dt: float, window, sim_end_min: float, where: str, tile: bool) -> List[str]:
+    """`tile`: the intervals are exactly the grid of [0, sim_end] (ts_fleet, ts_role);
+    otherwise (ts_replica) every interval is a grid interval and gaps are allowed (total outage)."""
     errs = []
-    lo = sorted(set(d["t_lo"]))
-    hi = sorted(set(d["t_hi"]))
-    if not lo or lo[0] != 0.0:
-        errs.append(f"{where}: first interval must start at 0")
-    if lo[1:] != hi[:-1]:
-        errs.append(f"{where}: intervals are not contiguous")
-    bounds = set(lo) | set(hi)
-    for b in window:
-        if b <= hi[-1] and b not in bounds:
-            errs.append(f"{where}: no interval boundary at window edge {b}")
-    if hi and hi[-1] < sim_end_min:
-        errs.append(f"{where}: series ends at {hi[-1]} before the last event {sim_end_min}")
+    pairs = sorted(set(zip(d["t_lo"], d["t_hi"])))
+    if not pairs:
+        return [f"{where}: empty series, but events exist up to {sim_end_min}"] if tile and sim_end_min > 0 else []
+    sim_end = pairs[-1][1]
+    if tile and sim_end < sim_end_min:
+        errs.append(f"{where}: series ends at {sim_end} before the last event {sim_end_min}")
+    g = grid(dt, window, sim_end)
+    if tile and pairs != g:
+        errs.append(f"{where}: intervals are not the §6.7.3 grid of [0, {sim_end}]")
+    elif not tile and not set(pairs) <= set(g):
+        errs.append(f"{where}: intervals off the §6.7.3 grid")
     return errs
 
 
@@ -637,7 +687,7 @@ def validate_run_dir(run_dir: Path) -> List[str]:
     summary = json.loads((run_dir / "summary.json").read_text())
     if sorted(summary.get("slo", {})) != sorted(slo):
         errs.append("outputs.json slo_names != summary.slo keys")
-    errs += validate_summary_additions(summary, slo)
+    errs += validate_summary_additions(summary, slo, o["workload_form"], o["roles"])
     t: Dict[str, dict] = {}
     for name in tables_for(o["level"], o["workload_form"]):
         fname, _ = TABLES[name]
@@ -659,16 +709,24 @@ def validate_run_dir(run_dir: Path) -> List[str]:
         return errs
     # cross-file invariants
     window = summary["window"]
-    for name in ("ts_fleet", "ts_role", "ts_replica"):
-        if name in t:
-            last = max([e["t_s"] for e in evs] + [0.0])
-            errs += _check_grid(t[name], window, last, name)
+    last = max([e["t_s"] for e in evs] + [0.0])
+    for name, key in (("ts_fleet", "fleet"), ("ts_role", "role")):
+        errs += _check_grid(t[name], o["dt_s"][key], window, last, name, tile=True)
+    if "ts_replica" in t:
+        end = max(t["ts_fleet"]["t_hi"], default=0.0)
+        errs += _check_grid(t["ts_replica"], o["dt_s"]["replica"], window, last, "ts_replica", tile=False)
+        if any(h > end for h in t["ts_replica"]["t_hi"]):
+            errs.append("ts_replica extends past sim_end")
+    r = t["ts_role"]
+    if any(x not in o["roles"] for x in r["role"]):
+        errs.append(f"ts_role: roles {sorted(set(r['role']))} not all active {o['roles']}")
+    if len(r["t_lo"]) != len(t["ts_fleet"]["t_lo"]) * len(o["roles"]):
+        errs.append("ts_role must have one row per (interval, active role)")
     f = t["ts_fleet"]
     for k, (a, b, w) in enumerate(zip(f["t_lo"], f["t_hi"], f["in_window"])):
         if w != (window[0] <= a and b <= window[1]):
             errs.append(f"ts_fleet row {k}: in_window wrong")
             break
-    r = t["ts_role"]
     win = {(a, b) for a, b, w in zip(f["t_lo"], f["t_hi"], f["in_window"]) if w}
     cost = sum(c for a, b, c in zip(r["t_lo"], r["t_hi"], r["cost_total_usd"]) if (a, b) in win)
     cost += sum(c for c, w in zip(f["transfer_usd"], f["in_window"]) if w)
@@ -697,8 +755,18 @@ def validate_run_dir(run_dir: Path) -> List[str]:
                     cats[slo_category(m)] += 1
             if cats != summary["slo_fail"][L]:
                 errs.append(f"summary.slo_fail.{L} != counts from requests.parquet")
-            if o["workload_form"] == "request" and cats["met"] != summary["slo"][L]["n_slo"]:
-                errs.append(f"summary.slo_fail.{L}.met != slo.{L}.n_slo")
+        if "sessions" in t:
+            se = t["sessions"]
+            for L in slo:
+                cats = {c: 0 for c in SESSION_SLO_CATEGORIES}
+                for c, m in zip(se["counted"], se[f"slo_fail_{L}"]):
+                    if m > 7:
+                        errs.append(f"sessions.slo_fail_{L}: value {m} > 7")
+                        break
+                    if c:
+                        cats[session_slo_category(m)] += 1
+                if cats != summary["session_slo_fail"][L]:
+                    errs.append(f"summary.session_slo_fail.{L} != counts from sessions.parquet")
         if "ts_replica" in t:
             rep = t["ts_replica"]
             workers = set(rep["worker"])

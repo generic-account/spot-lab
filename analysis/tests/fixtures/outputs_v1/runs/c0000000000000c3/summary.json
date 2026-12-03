@@ -2,11 +2,11 @@
   "bill": {
     "idle": 0.0,
     "noticed": 0.08333333333333333,
-    "refunded": 0.0,
+    "refunded": 0.29583333333333334,
     "serving": 2.238888888888889,
     "standby": 0.0,
-    "startup": 0.15833333333333333,
-    "total": 2.490555555555555,
+    "startup": 0.1625,
+    "total": 2.1988888888888884,
     "transfer": 0.01
   },
   "completed_tokens": 526411,

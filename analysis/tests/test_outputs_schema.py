@@ -156,3 +156,65 @@ def test_helpers():
     assert "sessions" in S.tables_for("standard", "session") and "sessions" not in S.tables_for("full", "request")
     sch = S.arrow_schema("requests", ["a", "b"])
     assert sch.names[-2:] == ["slo_fail_a", "slo_fail_b"]
+    assert [S.session_slo_category(m) for m in range(8)] == [
+        "met", "turn_failed", "unreleased", "turn_failed+unreleased", "late", "turn_failed+late",
+        "unreleased+late", "all3"]
+    assert S.grid(10.0, (25.0, 95.0), 30.0) == [(0.0, 10.0), (10.0, 20.0), (20.0, 25.0), (25.0, 30.0)]
+    assert S.grid(10.0, (0.0, 0.0), 0.0) == []
+
+
+# ------------------------------------------------------------------------------ G0 regression cases
+@pytest.mark.parametrize("level", ["minimal", "standard", "full"])
+def test_total_outage_and_killed_before_ready(tmp_path, level):
+    d = MF.write_run(tmp_path, "O", level)
+    assert S.validate_run_dir(d) == []
+    insts = {i["id"]: i for i in S.read_jsonl(d / "instances.jsonl")}
+    assert insts[1]["ready_s"] is None and insts[1]["end_kind"] == "provider_kill"
+    assert insts[1]["bill"]["refunded"] == pytest.approx(insts[1]["bill"]["startup"])  # incl. 60 s top-up
+    f = S.read_table(d / "ts_fleet.parquet").to_pydict()
+    assert max(f["buffered"]) == 1  # request released at 35 s waits for instance 2
+    if level == "minimal":
+        return
+    rep = S.read_table(d / "ts_replica.parquet").to_pydict()
+    assert 50.0 not in set(rep["t_lo"]) and 60.0 in set(rep["t_lo"])  # gap = total outage, allowed
+    assert [st for w, st in zip(rep["worker"], rep["state"]) if w == 1] == ["starting", "ended"]
+
+
+def test_filter_v2_keeps_launch_unavailable_pools(tmp_path):
+    d = MF.write_run(tmp_path, "O", "standard")
+    pools = [r["details"]["pool"] for r in S.read_jsonl(d / "instance_events.jsonl") if r["kind"] == "pool_event"]
+    assert MF.UNUSED in pools  # named by a launch_unavailable row
+    assert "g6e.12xlarge|us-east-1c|spot" not in pools
+
+
+def test_zero_length_window(tmp_path):
+    d = MF.write_run(tmp_path, "A", "standard", window=(40.0, 40.0))
+    assert S.validate_run_dir(d) == []
+    s = json.loads((d / "summary.json").read_text())
+    assert s["bill"]["total"] == 0.0 and s["turns_counted"] == 0
+    assert not any(S.read_table(d / "ts_fleet.parquet").to_pydict()["in_window"])
+
+
+def test_no_requests(tmp_path):
+    d = MF.write_run(tmp_path, "A", "full", drop_requests=True)
+    assert S.validate_run_dir(d) == []
+    assert pq.read_metadata(d / "requests.parquet").num_rows == 0
+
+
+def test_cost_settlement_lands_in_kill_interval():
+    s = json.loads((A / "summary.json").read_text())
+    assert s["bill"]["refunded"] > 0
+    r = S.read_table(A / "ts_role.parquet").to_pydict()
+    refunds = {(lo, hi): v for lo, hi, v in zip(r["t_lo"], r["t_hi"], r["cost_refunded_usd"]) if v}
+    assert list(refunds) == [(60.0, 70.0)]  # instance 0 killed at 60 s (refund incl. the 60 s top-up)
+    assert refunds[(60.0, 70.0)] == pytest.approx(s["bill"]["refunded"])
+    assert json.loads((A / "outputs.json").read_text())["cost_attribution"] == "final_bill_split.v1"
+
+
+def test_session_checks(tmp_path):
+    s = json.loads((B / "summary.json").read_text())
+    assert sum(v for k, v in s["session_slo_fail"]["interactive"].items() if "unreleased" in k) == 1
+    d = _copy(tmp_path, B)
+    s["session_slo_fail"]["interactive"]["met"] += 1
+    (d / "summary.json").write_text(json.dumps(s))
+    assert any("session_slo_fail" in e for e in S.validate_run_dir(d))

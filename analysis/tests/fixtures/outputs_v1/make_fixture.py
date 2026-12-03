@@ -15,7 +15,19 @@ Runs (committed under `runs/`, regenerate with
 * `c0000000000000c3` — `legacy`: run A's core files as an older binary wrote them (no
   outputs.json, no summary additions, unfiltered instance_events, `requests.jsonl.zst`).
 
-`write_run(runs_dir, "A", level)` writes run A at any level (e.g. `minimal` for merge tests).
+Not committed, written by tests: scenario `O` (`d0000000000000d4`), a total outage: instance 0
+is killed at 30 s, its replacement 1 is killed while loading weights (never ready), and
+replacement 2 is pending until 61 s, so `ts_replica` has no rows in [50, 60) (replica grid) and
+a request released at 35 s waits in the driver buffer until 70 s.
+
+`write_run(runs_dir, name, level, window=..., drop_requests=...)` writes a scenario at any level
+(e.g. `minimal` for merge tests; a zero-length window; no requests).
+
+Billing is AWS-like (`aws_linux_v1` toy): per-second price by lifecycle category, a 60 s
+minimum (top-up to `startup`, only when the end is in the window) and a refund of every in-window
+charge for a provider kill at age < 1 h with `t_end < w1 + 1 h`. Series costs follow
+`final_bill_split.v1` (§6.7.3): per-interval gross usage plus the settlement (top-up and refund)
+in the interval holding the end, or the last in-window interval when the end lies after it.
 """
 from __future__ import annotations
 
@@ -65,8 +77,15 @@ CATEGORY = {"Booting": "startup", "LoadingWeights": "startup", "Initializing": "
             "Serving": "serving", "Standby": "standby"}
 
 
-def bill(i, w0, w1) -> Dict[str, float]:
-    """Additive toy billing: per-second price by category; time after a notice is `noticed`."""
+MIN_S, HORIZON_S = 60.0, 3600.0
+
+
+def running_at(i):
+    return next((t0 for t0, _, st in i["states"] if st in CATEGORY), None)
+
+
+def gross(i, w0, w1) -> Dict[str, float]:
+    """Per-second price by category over [w0, w1); time after a notice is `noticed`."""
     b = {k: 0.0 for k in ("serving", "idle", "standby", "startup", "noticed", "refunded")}
     rate = PRICE_H[i["pool"]] / 3600.0
     for t0, t1, s in i["states"]:
@@ -82,13 +101,59 @@ def bill(i, w0, w1) -> Dict[str, float]:
             b["noticed"] += (hi - lo - pre) * rate
         else:
             b[CATEGORY[s]] += (hi - lo) * rate
+    return b
+
+
+def settlement(i, w0, w1):
+    """(top_up_usd, refunded_usd) of the instance's bill for window [w0, w1) (aws_linux_v1 toy)."""
+    run = running_at(i)
+    if run is None or i["end"] is None:
+        return 0.0, 0.0
+    te, kind = i["end"]
+    top = 0.0
+    if w0 <= te < w1:
+        life = te - run
+        top = (max(MIN_S, math.ceil(life)) - life) * PRICE_H[i["pool"]] / 3600.0
+    ref = 0.0
+    if kind == "provider_kill" and te - run < HORIZON_S and te < w1 + HORIZON_S:
+        g = gross(i, w0, w1)
+        ref = sum(g[k] for k in ("serving", "idle", "standby", "startup", "noticed")) + top
+    return top, ref
+
+
+def _total(b):
     b["total"] = sum(b[k] for k in ("serving", "idle", "standby", "startup", "noticed")) - b["refunded"]
     return b
 
 
+def bill(i, w0, w1) -> Dict[str, float]:
+    """The instance's bill over the costed window [w0, w1)."""
+    b = gross(i, w0, w1)
+    top, ref = settlement(i, w0, w1)
+    b["startup"] += top
+    b["refunded"] = ref
+    return _total(b)
+
+
+def interval_cost(i, lo, hi, window) -> Dict[str, float]:
+    """`final_bill_split.v1`: gross usage in [lo, hi) ∩ window, plus the settlement in the interval
+    holding t_end (or the last in-window interval when t_end ≥ w1). Out-of-window: gross only."""
+    w0, w1 = window
+    if not (w0 <= lo and hi <= w1):
+        return _total(gross(i, lo, hi))
+    b = gross(i, lo, hi)
+    if i["end"] is not None:
+        te = i["end"][0]
+        if (lo <= te < hi) or (te >= w1 and hi == w1):
+            top, ref = settlement(i, w0, w1)
+            b["startup"] += top
+            b["refunded"] = ref
+    return _total(b)
+
+
 def routable(i, t) -> bool:
     w = i["workers"][0]
-    return w[2] <= t and (i["noticed"] is None or t < i["noticed"][0]) and (w[3] is None or t < w[3])
+    return w[2] is not None and w[2] <= t and (i["noticed"] is None or t < i["noticed"][0]) and (w[3] is None or t < w[3])
 
 
 def slo_mask(r, L) -> int:
@@ -165,18 +230,19 @@ def scenario_a():
                 f2 = s2 + 0.2 + inp * 2e-5
                 c2 = f2 + (out - 1) * 0.04
                 r.update(attempts=2, last_submit=60.0, sched=s2, completion=c2, final_t=c2,
-                         cached=[inp // 4, 0], worker=1, instance=1, prefill_done=f2, handoff_done=f2,
+                         cached=[inp // 4, 0], worker=1, instance=1,
                          spans=[(0, rel, sched, 60.0), (1, 60.0, s2, c2)])
                 if ftok < 60.0:
                     r["max_gap"] = f2 - 60.0 + 0.05  # gap across the kill
+                    # IL keeps attempt 1's prefill_done_time (aggregated): see the retry caveat
                 else:
-                    r["first_token"] = f2
+                    r.update(first_token=f2, prefill_done=f2, handoff_done=f2)
         reqs.append(r)
     # one time-out (never scheduled: long queue) and one censored at the end of the run
     t = reqs[5]
     t.update(status="timed_out", first_token=None, completion=None, final_t=t["release"] + 30.0,
-             sched=None, first_sched=None, delivered=0, cached=[], spans=[(t["worker"], t["release"], t["release"] + 30.0, t["release"] + 30.0)],
-             prefill_done=None, handoff_done=None, worker=None, instance=None, stall_count=None)
+             sched=None, first_sched=None, delivered=0, cached=[], spans=[(t["worker"], t["release"], None, t["release"] + 30.0)],
+             prefill_done=None, handoff_done=None, stall_count=0)  # still queued on its replica
     c = reqs[-1]
     c.update(status="censored", completion=None, final_t=127.5, delivered=7, cached=[],
              spans=[(c["worker"], c["release"], c["sched"], 127.5)], prefill_done=None, handoff_done=None)
@@ -202,9 +268,9 @@ def scenario_a():
         {"t_s": 50.0, "kind": "policy_action", "instance": 0, "event_id": 7, "policy": "drain", "action": "drain"},
         {"t_s": 60.0, "kind": "policy_action", "instance": 0, "event_id": 7, "policy": "drain", "action": "launch"},
         {"t_s": 60.0, "kind": "policy_action", "instance": 0, "event_id": 7, "policy": "drain", "action": "resubmit", "n": len(resub)},
-    ] + [{"t_s": 60.0, "kind": "resubmit", "instance": 1, "worker": 1, "copy": 0, "req_id": r["req_id"], "event_id": 7}
+    ] + [{"t_s": 60.0, "kind": "resubmit", "copy": 0, "req_id": r["req_id"]}
          for r in resub]
-    flows = [{"id": "wl:2", "class": "wl", "src": "object_store", "dst": "instance:2", "instance": 2, "worker": None,
+    flows = [{"id": "wl:2", "class": "wl", "src": "external:weights", "dst": "instance:2", "instance": 2, "worker": 2,
               "bytes": 140_000_000_000, "start_s": 64.0, "end_s": 76.0, "usd": 0.01}]
     return dict(name="A", run_id="a0000000000000a1", form="request", insts=insts, reqs=reqs, events=events,
                 actions=actions, flows=flows, window=(25.0, 95.0), sim_end=127.5, roles=["aggregated"],
@@ -252,8 +318,8 @@ def scenario_b():
                      | (S.SESSION_UNRELEASED if s["turns_released"] < s["turns_total"] else 0) for L in SLOS}
     events = [{"t_s": 0.0, "kind": "launch", "instance": i, "event_id": None, "details": {}} for i in (10, 11)] + \
              [{"t_s": 5.0, "kind": "ready_join", "instance": i, "event_id": None, "details": {}} for i in (10, 11)]
-    flows = [{"id": f"wl:{i}", "class": "wl", "src": "object_store", "dst": f"instance:{i}", "instance": i,
-              "worker": None, "bytes": 70_000_000_000, "start_s": 1.0, "end_s": 4.5, "usd": 0.0} for i in (10, 11)]
+    flows = [{"id": f"wl:{i}", "class": "wl", "src": "external:weights", "dst": f"instance:{i}", "instance": i,
+              "worker": i - 10, "bytes": 70_000_000_000, "start_s": 1.0, "end_s": 4.5, "usd": 0.0} for i in (10, 11)]
     for r in reqs:
         flows.append({"id": f"ho:0/{r['req_id']}:0", "class": "handoff", "src": "instance:10", "dst": "instance:11",
                       "instance": 10, "worker": 1, "src_worker": 0, "dst_instance": 11, "copy": 0, "req_id": r["req_id"],
@@ -264,14 +330,60 @@ def scenario_b():
                 roles=["prefill", "decode"], notices=[], kills=[], launches=[0.0, 0.0])
 
 
-SCENARIOS = {"A": scenario_a, "B": scenario_b}
+def scenario_o():
+    """Total outage (see the module doc)."""
+    boot = lambda t: [(t, t + 1, "Pending"), (t + 1, t + 3, "Booting"), (t + 3, t + 8, "LoadingWeights"),
+                      (t + 8, t + 10, "Initializing")]
+    insts = [
+        inst(0, SPOT, "aggregated", boot(0) + [(10, 30, "Serving")], noticed=(25.0, 30.0),
+             end=(30.0, "provider_kill"), workers=[(0, 1.0, 10.0, 30.0)]),
+        inst(1, SPOT, "aggregated", [(30, 31, "Pending"), (31, 33, "Booting"), (33, 40, "LoadingWeights")],
+             end=(40.0, "provider_kill"), workers=[(1, 31.0, None, 40.0)]),
+        inst(2, OD, "aggregated", [(40, 61, "Pending"), (61, 62, "Booting"), (62, 66, "LoadingWeights"),
+                                   (66, 70, "Initializing"), (70, 1e9, "Serving")], workers=[(2, 61.0, 70.0, None)]),
+    ]
+    reqs = []
+    for k, rel in enumerate([12.0, 15.5, 19.0, 35.0]):
+        sub = 70.0 if rel > 30 else rel
+        w = 2 if rel > 30 else 0
+        sched = sub + 0.1
+        ftok = sched + 0.3
+        comp = ftok + 49 * 0.04
+        reqs.append({"copy": 0, "req_id": f"o{k}", "unit": None, "thread": None, "release": rel,
+                     "input_tokens": 1000, "output_tokens": 50, "status": "completed", "attempts": 1,
+                     "first_submit": sub, "last_submit": sub, "first_sched": sched, "sched": sched,
+                     "first_token": ftok, "completion": comp, "final_t": comp, "delivered": 50, "cached": [0],
+                     "worker": w, "instance": w, "prefill_worker": None, "prefill_instance": None,
+                     "prefill_done": ftok, "handoff_done": ftok, "recovery": [], "recovery_path": None,
+                     "preemptions": 0, "spans": [(w, sub, sched, comp)], "stall_count": 0})
+    for r in reqs:
+        r.update(model=None, streaming=True, counted=10.0 <= r["release"] < 90.0)
+        finish_request(r)
+    ev = lambda t, k, i=None, e=None, **d: {"t_s": t, "kind": k, "instance": i, "event_id": e, "details": d}
+    events = [ev(0.0, "launch", 0), ev(10.0, "ready_join", 0),
+              ev(25.0, "pool_event", None, 4, pool=SPOT, severity=1.0, unavailable_s=20.0),
+              ev(25.0, "notice", 0, 4, deadline_s=30.0), ev(30.0, "kill", 0, 4), ev(30.0, "launch", 1, 4),
+              ev(32.0, "pool_event", None, 5, pool=UNUSED, severity=0.9, unavailable_s=60.0),
+              ev(40.0, "kill", 1, 4), ev(40.0, "launch_unavailable", 1, 4, pool=UNUSED),
+              ev(40.0, "launch", 2, 4), ev(70.0, "ready_join", 2),
+              ev(80.0, "pool_event", None, 6, pool="g6e.12xlarge|us-east-1c|spot", severity=0.2, unavailable_s=0.0)]
+    actions = [{"t_s": 30.0, "kind": "policy_action", "instance": 0, "event_id": 4, "policy": "replace", "action": "launch"},
+               {"t_s": 40.0, "kind": "policy_action", "instance": 1, "event_id": 4, "policy": "replace", "action": "launch"}]
+    flows = [{"id": "wl:1", "class": "wl", "src": "external:weights", "dst": "instance:1", "instance": 1, "worker": 1,
+              "bytes": 140_000_000_000, "bytes_moved": 98_000_000_000, "cancelled": True, "start_s": 33.0, "end_s": 40.0, "usd": 0.007},
+             {"id": "wl:2", "class": "wl", "src": "external:weights", "dst": "instance:2", "instance": 2, "worker": 2,
+              "bytes": 140_000_000_000, "start_s": 62.0, "end_s": 66.0, "usd": 0.01}]
+    return dict(name="O", run_id="d0000000000000d4", form="request", insts=insts, reqs=reqs, events=events,
+                actions=actions, flows=flows, window=(10.0, 90.0), sim_end=100.0, roles=["aggregated"],
+                notices=[25.0], kills=[30.0, 40.0], launches=[0.0, 30.0, 40.0])
+
+
+SCENARIOS = {"A": scenario_a, "B": scenario_b, "O": scenario_o}
 
 
 # ------------------------------------------------------------------------------ series
 def boundaries(dt, window, sim_end):
-    b = {round(k * dt, 9) for k in range(int(math.floor(sim_end / dt)) + 1)} | {window[0], window[1], sim_end}
-    b = sorted(x for x in b if x <= sim_end)
-    return list(zip(b, b[1:]))
+    return S.grid(dt, window, sim_end)
 
 
 def in_iv(t, lo, hi, last):
@@ -288,6 +400,7 @@ def worker_rows(sc):
 
 def gauges(sc, w, t):
     running = sum(1 for r in sc["reqs"] for (ww, sub, sch, end) in r["spans"] if ww == w and sch is not None and sch <= t < end)
+    # (spans: (worker, submitted, scheduled or None, end))
     waiting = sum(1 for r in sc["reqs"] for (ww, sub, sch, end) in r["spans"] if ww == w and sub <= t < (sch if sch is not None else end))
     return running, waiting, min(1.0, 0.08 * running + 0.02 * waiting)
 
@@ -298,7 +411,7 @@ def rep_state(wr, lo, hi):
         return "ended"
     if i["noticed"] and i["noticed"][0] < hi:
         return "noticed"
-    if wr["t_ready"] < hi:
+    if wr["t_ready"] is not None and wr["t_ready"] < hi:
         return "serving"
     return "standby" if i["standby"] else "starting"
 
@@ -322,7 +435,8 @@ def series(sc, level):
               "drops": 0, "rejected": 0,
               "committed_tokens": sum(r["delivered"] for r in reqs if in_iv(r["completion"], lo, hi, last)),
               "released_counted": cnt(r["release"] for r in reqs if r["counted"]),
-              "buffered": 0, "pending_resubmit": 0, "nic_s_offload": 0.0,
+              "buffered": sum(1 for r in reqs if r["release"] <= hi - 1e-9 < r["first_submit"]),
+              "pending_resubmit": 0, "nic_s_offload": 0.0,
               "notices": cnt(sc["notices"]), "kills": cnt(sc["kills"]), "launches": cnt(sc["launches"]),
               "mig_begun": 0, "mig_delivered": 0, "mig_aborted": 0, "bytes_rec": 0, "nic_s_rec": 0.0}
         for L in SLOS:
@@ -330,7 +444,7 @@ def series(sc, level):
         for cls in ("wl", "handoff"):
             fl[f"nic_s_{cls}"] = sum(max(0.0, min(hi, f["end_s"]) - max(lo, f["start_s"]))
                                      for f in sc["flows"] if f["class"] == cls)
-        fl["bytes_wl"] = sum(f["bytes"] for f in sc["flows"] if f["class"] == "wl" and in_iv(f["end_s"], lo, hi, last))
+        fl["bytes_wl"] = sum(f.get("bytes_moved", f["bytes"]) for f in sc["flows"] if f["class"] == "wl" and in_iv(f["end_s"], lo, hi, last))
         fl["transfer_usd"] = sum(f["usd"] for f in sc["flows"] if in_iv(f["start_s"], lo, hi, last))
         for k, v in fl.items():
             fleet[k].append(v)
@@ -341,7 +455,7 @@ def series(sc, level):
                     and (wr["t_rm"] is None or wr["t_rm"] >= lo)]
             sv = [wr for wr in reps if rep_state(wr, lo, hi) in ("serving", "noticed", "draining")]
             g = [gauges(sc, wr["worker"], hi - 1e-9) for wr in sv]
-            b = [bill(i, lo, hi) for i in insts]
+            b = [interval_cost(i, lo, hi, sc["window"]) for i in insts]
             row = {"t_lo": lo, "t_hi": hi, "role": rl,
                    "inst_pending": st.count("Pending"),
                    "inst_booting": sum(s in ("Booting", "LoadingWeights", "Initializing") for s in st),
@@ -415,7 +529,7 @@ def requests_table(sc):
         "unit": [r["unit"] for r in rows], "thread": [r["thread"] for r in rows],
         "model": [r["model"] for r in rows], "streaming": [r["streaming"] for r in rows],
         "class": [None] * len(rows), "release_s": [r["release"] for r in rows],
-        "rec_arrival_s": [r["rec_arrival"] for r in rows], "counted": [r["counted"] for r in rows],
+        "counted": [r["counted"] for r in rows],
         "status": [r["status"] for r in rows],
         "final_s": [None if r["status"] == "completed" else r["final_t"] - r["release"] for r in rows],
         "attempts": [r["attempts"] for r in rows], "input_tokens": [r["input_tokens"] for r in rows],
@@ -455,8 +569,8 @@ def flows_table(sc):
     rows = sorted(sc["flows"], key=lambda f: (f["start_s"], f["id"]))
     names = [c.name for c in S.columns("flows", [])]
     d = {k: [f.get(k) for f in rows] for k in names}
-    d["bytes_moved"] = [f["bytes"] for f in rows]
-    d["cancelled"] = [False for _ in rows]
+    d["bytes_moved"] = [f.get("bytes_moved", f["bytes"]) for f in rows]
+    d["cancelled"] = [f.get("cancelled", False) for f in rows]
     return d
 
 
@@ -497,12 +611,18 @@ def slo_fail(rs):
 
 
 def occupancy(sc):
+    return {rl: occupancy_role(sc, rl) for rl in sc["roles"]}
+
+
+def occupancy_role(sc, rl):
     w0, w1 = sc["window"]
     occ = {"batch_size": {"edges": S.OCC_COUNT_EDGES, "busy_s": [0.0] * (len(S.OCC_COUNT_EDGES) - 1)},
            "running": {"edges": S.OCC_COUNT_EDGES, "replica_s": [0.0] * (len(S.OCC_COUNT_EDGES) - 1)},
            "waiting": {"edges": S.OCC_COUNT_EDGES, "replica_s": [0.0] * (len(S.OCC_COUNT_EDGES) - 1)},
            "kv_util": {"edges": S.OCC_KV_EDGES, "replica_s": [0.0] * (len(S.OCC_KV_EDGES) - 1)}}
     for wr in worker_rows(sc):
+        if wr["inst"]["role"] != rl or wr["t_ready"] is None:
+            continue
         for k in range(int(round((w1 - w0) / STEP))):
             t = w0 + (k + 0.5) * STEP
             if not (wr["t_ready"] <= t and (wr["t_rm"] is None or t < wr["t_rm"])):
@@ -544,7 +664,7 @@ def summary(sc, with_v1=True):
         "n_counted": n_units, "turns_counted": len(counted),
         "offered_tokens": sum(r["input_tokens"] + r["output_tokens"] for r in counted),
         "completed_tokens": sum(r["input_tokens"] + r["delivered"] for r in done),
-        "completed_units": len(done) if sc["form"] == "request" else sum(1 for s in sc["sessions"] if s["status"] == "completed"),
+        "completed_units": len(done) if sc["form"] == "request" else sum(1 for s in sc["sessions"] if s["counted"] and s["status"] == "completed"),
         "delivered_tokens": sum(r["delivered"] for r in counted),
         "slo": {L: {"n_slo": n_slo[L], "n_slo_turns": sum(1 for r in counted if r["mask"][L] == 0),
                     "q": n_slo[L] / n_units if n_units else 0.0} for L in SLOS},
@@ -567,6 +687,9 @@ def summary(sc, with_v1=True):
                                          for g in S.RECOVERY_GROUPS}},
         }
         s["occupancy"] = occupancy(sc)
+        if sc["form"] == "session":
+            s["session_slo_fail"] = {L: {c: sum(1 for u in sc["sessions"] if u["counted"] and S.session_slo_category(u["mask"][L]) == c)
+                                         for c in S.SESSION_SLO_CATEGORIES} for L in SLOS}
     return s
 
 
@@ -574,14 +697,21 @@ def instances_jsonl(sc):
     out = []
     w0, w1 = sc["window"]
     for i in sc["insts"]:
+        run = running_at(i)
+        ek = i["end"][1] if i["end"] else "censored"
         out.append({"id": i["id"], "pool": i["pool"], "zone": i["pool"].split("|")[1], "role": i["role"],
-                    "market": i["pool"].split("|")[2], "standby": i["standby"],
+                    "key_ns": "fleet", "slot": i["id"], "market": i["pool"].split("|")[2], "standby": i["standby"],
+                    "weights_resident": False, "running_s": run, "promoted_s": None,
+                    "initiator": {"provider_kill": "provider", "user_terminate": "user"}.get(ek),
+                    "age_at_kill_s": (i["end"][0] - run) if ek == "provider_kill" else None, "cause_instance": None,
+                    "promote_cause_instance": None, "pending_start_s": i["states"][0][0],
+                    "pending_end_s": run,
                     "launched_s": i["states"][0][0], "ready_s": i["workers"][0][2] if i["workers"] else None,
                     "noticed_s": i["noticed"][0] if i["noticed"] else None,
                     "deadline_s": i["noticed"][1] if i["noticed"] else None,
                     "ended_s": i["end"][0] if i["end"] else None,
                     "end_kind": i["end"][1] if i["end"] else "censored",
-                    "cause_event_id": 7 if i["noticed"] else (7 if i["id"] == 2 else None),
+                    "cause_event_id": i.get("cause", 7 if i["noticed"] else (7 if i["id"] == 2 else None)),
                     "promote_cause_event_id": None, "bill": bill(i, w0, w1),
                     "il_workers": [w[0] for w in i["workers"]]})
     return out
@@ -591,9 +721,17 @@ def write_jsonl(path, rows):
     Path(path).write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
 
 
-def write_run(runs_dir: Path, name: str, level: Optional[str]) -> Path:
-    """Writes scenario `name` at `level` (None = legacy) into runs_dir/<run_id>/; returns the dir."""
+def write_run(runs_dir: Path, name: str, level: Optional[str], window=None, drop_requests=False) -> Path:
+    """Writes scenario `name` at `level` (None = legacy) into runs_dir/<run_id>/; returns the dir.
+    `window` overrides the costed/counted window (request form); `drop_requests` empties the workload."""
     sc = SCENARIOS[name]()
+    if window is not None:
+        sc["window"] = tuple(window)
+        for r in sc["reqs"]:
+            r["counted"] = window[0] <= r["release"] < window[1]
+    if drop_requests:
+        assert sc["form"] == "request"
+        sc["reqs"], sc["actions"] = [], [a for a in sc["actions"] if a["kind"] != "resubmit" and a.get("action") != "resubmit"]
     run_id = sc["run_id"] if level is not None or name != "A" else "c0000000000000c3"
     d = Path(runs_dir) / run_id
     if d.exists():
@@ -628,8 +766,9 @@ def write_run(runs_dir: Path, name: str, level: Optional[str]) -> Path:
         write_parquet(d / fname, t, data)
         files[fname] = {"rows": pq.read_metadata(d / fname).num_rows, "bytes": (d / fname).stat().st_size, "schema": sid}
     (d / "outputs.json").write_text(json.dumps({
-        "schema": S.OUTPUTS_SCHEMA, "level": level, "workload_form": sc["form"], "slo_names": list(SLOS),
-        "dt_s": S.DT_S[level], "files": files, "instance_events_filter": S.INSTANCE_EVENTS_FILTER,
+        "schema": S.OUTPUTS_SCHEMA, "level": level, "workload_form": sc["form"], "roles": sc["roles"],
+        "slo_names": list(SLOS), "dt_s": S.DT_S[level], "files": files,
+        "instance_events_filter": S.INSTANCE_EVENTS_FILTER, "cost_attribution": S.COST_ATTRIBUTION,
         "spotlab": "fixture", "backfilled_from": None}, indent=2, sort_keys=True) + "\n")
     return d
 
