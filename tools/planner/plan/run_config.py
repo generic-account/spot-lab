@@ -187,7 +187,9 @@ def _role_engine(spec: dict, cand: Candidate, role: str, opts: Options) -> dict:
         if not p.exists():
             raise PlanError(f"{cand.key} {role}: AISim spec {p} missing (compile it with "
                             "tools/aisim_probe/compile_spec.py); the run would fall back to roofline timing")
-        e["spec"] = str(p.resolve())
+        # Keep the <sha>.bin alias unresolved: locally it may symlink to a long filename that
+        # staged datasets (tools/burst/stage_inputs.sh) do not carry.
+        e["spec"] = str(p.parent.resolve() / p.name)
     return e
 
 

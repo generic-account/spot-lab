@@ -106,7 +106,7 @@ T="--timing-dir data/timing/specs --systems data/vendor/aisim_data_cache/systems
    git commit ...; tools/burst/stamp.sh
    ```
 
-   `stamp.sh` refuses uncommitted tracked changes unless you pass `--allow-dirty`, which stamps `<sha>-dirty`.
+   `stamp.sh` refuses uncommitted tracked changes and untracked non-ignored files (outside `burst_plans/` and `tools/burst/COMMIT`) unless you pass `--allow-dirty`, which stamps `<sha>-dirty`.
 
 1. **Shapes stage.** It is cheap, so it can also run locally.
 
@@ -151,7 +151,7 @@ T="--timing-dir data/timing/specs --systems data/vendor/aisim_data_cache/systems
    tools/burst/stamp.sh    # the same commit as steps 1-3: the stamp is unchanged
    burst sweep tools/burst/f1f2_v3_ff.toml --workers 3 --max-hours 4      # run --only failure_free, 6 shards
    burst collect RUN_ID --outputs
-   python -m tools.planner merge-runs data/runs/f1f2-v3/ff ~/logs/burst/RUN_ID/tasks/*/out/runs --plan burst_plans/f1f2-v3/plan
+   python -m tools.planner merge-runs data/runs/f1f2-v3/ff ~/logs/burst/RUN_ID/tasks/*/out/runs --plan burst_plans/f1f2-v3/plan --allow-partial
    python -m tools.planner budget burst_plans/f1f2-v3/plan --runs data/runs/f1f2-v3/ff
    ```
 
@@ -177,7 +177,8 @@ T="--timing-dir data/timing/specs --systems data/vendor/aisim_data_cache/systems
    - It **accepts** identical duplicates from preempted reruns. Comparison ignores wall time, `plan_dir`, `timing.json`, `stderr.log`, `relocated.toml` and the manifest's `relocated` block.
    - It **supersedes** an `error` entry with a finished one.
    - It **refuses** any other conflict and writes nothing.
-   - It records `--plan` as each entry's `plan_dir`. The default is `<out>/../plan`.
+   - It checks completeness and membership against the plan (`--plan`, else the existing `plan_dir` recorded in the entries, else `<out>/../plan`): extra keys always fail; missing keys fail unless `--allow-partial` downgrades them to a warning.
+   - It records that plan dir as each entry's `plan_dir`.
 
 7. **Analysis**, on the orchestrator, exactly as for a local run:
 

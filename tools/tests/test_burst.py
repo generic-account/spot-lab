@@ -312,3 +312,212 @@ def test_two_phase_sharded_runs_merge_to_the_single_runner_result(tmp_path, fake
     R.merge_runs(tmp_path / "merged", srcs)
     single, merged = R.read_index(tmp_path / "single"), R.read_index(tmp_path / "merged")
     assert {k: (e["status"], e["run_id"]) for k, e in single.items()} == {k: (e["status"], e["run_id"]) for k, e in merged.items()}
+
+
+# ---------------------------------------------------------------------------------- review fixes
+def test_merge_runs_plan_completeness_and_membership(tmp_path, fake_bin, capsys):
+    """merge-runs validates completeness & membership against --plan (or the plan_dir recorded
+    in merged entries): missing keys fail unless --allow-partial warns; extra keys always fail."""
+    spec = _spec(tmp_path, 1000.0)
+    plan_dir = tmp_path / "elsewhere/plan"  # not <out>/../plan: forces default from recorded plan_dir
+    P.plan(spec, P.Options(root=ROOT, data_root=tmp_path / "nodata", out=plan_dir, coverage=[], shape_paths=SHAPES))
+    planned = {l["planner_key"] for l in R.load_plan(plan_dir) if l["status"] == "planned"}
+    s0, s1 = tmp_path / "s0", tmp_path / "s1"
+    _runner(plan_dir, s0, fake_bin, shard=(0, 2)).run()
+    _runner(plan_dir, s1, fake_bin, shard=(1, 2)).run()
+    missing_from_s0 = sorted(planned - set(R.read_index(s0)))
+    assert missing_from_s0
+
+    # Missing keys fail by default (resolving plan_dir from entries), writing nothing.
+    with pytest.raises(R.RunMergeError) as exc:
+        R.merge_runs(tmp_path / "out_missing", [s0])
+    assert f"{len(missing_from_s0)} missing" in str(exc.value)
+    assert missing_from_s0[0] in str(exc.value)
+    assert not (tmp_path / "out_missing").exists()
+
+    # --allow-partial downgrades missing keys to a warning and merges the subset.
+    capsys.readouterr()
+    res = R.merge_runs(tmp_path / "out_partial", [s0], allow_partial=True)
+    err = capsys.readouterr().err
+    assert res["plan_dir"] == str(plan_dir.resolve())
+    assert res["n_runs"] == len(R.read_index(s0))
+    assert f"{len(missing_from_s0)}/{len(planned)}" in err and missing_from_s0[0] in err
+    assert res["warnings"] and missing_from_s0[0] in res["warnings"][0]
+
+    # CLI --allow-partial vs default.
+    py = [sys.executable, "-m", "tools.planner", "merge-runs"]
+    r_fail = subprocess.run(py + [str(tmp_path / "cli_fail"), str(s0)], cwd=ROOT, capture_output=True, text=True)
+    assert r_fail.returncode == 2 and f"{len(missing_from_s0)} missing" in r_fail.stderr
+    r_ok = subprocess.run(py + [str(tmp_path / "cli_ok"), str(s0), "--allow-partial"],
+                          cwd=ROOT, capture_output=True, text=True)
+    assert r_ok.returncode == 0 and f"{len(missing_from_s0)}/{len(planned)}" in r_ok.stderr
+
+    # Extra keys ALWAYS fail, even with allow_partial=True, and write nothing.
+    extra_src = tmp_path / "extra"
+    extra_src.mkdir()
+    extra_entry = {"planner_key": "deadbeef00000001", "meta": {"mode": "failure_free"}, "run_id": None,
+                   "dir": None, "status": "error", "reason": "rogue", "plan_dir": str(plan_dir.resolve())}
+    (extra_src / "index.jsonl").write_text(json.dumps(extra_entry) + "\n")
+    for allow_partial in (False, True):
+        with pytest.raises(R.RunMergeError) as exc:
+            R.merge_runs(tmp_path / f"out_extra_{allow_partial}", [s0, s1, extra_src],
+                         plan_dir=plan_dir, allow_partial=allow_partial)
+        assert "1 extra" in str(exc.value) and "deadbeef00000001" in str(exc.value)
+        assert not (tmp_path / f"out_extra_{allow_partial}").exists()
+
+
+def test_read_index_truncated_last_line_and_corrupt_middle(tmp_path, fake_bin):
+    """A truncated last line (preempted worker) is ignored with a warning and reruns cleanly on
+    resume; an unparsable line anywhere else raises ValueError / RunMergeError, never raw JSONDecodeError."""
+    plan_dir = tmp_path / "plan"
+    P.plan(ROOT / "experiments/examples/ff_tiny.toml",
+           P.Options(root=ROOT, data_root=tmp_path / "nodata", out=plan_dir, coverage=[], shape_paths=SHAPES))
+    runs_dir = tmp_path / "runs"
+    _runner(plan_dir, runs_dir, fake_bin).run()
+    idx_path = runs_dir / "index.jsonl"
+    raw_lines = [l for l in idx_path.read_text().splitlines() if l.strip()]
+    assert len(raw_lines) >= 3
+    dropped_key = json.loads(raw_lines[-1])["planner_key"]
+
+    # Truncate the last line mid-JSON (no trailing newline).
+    idx_path.write_text("\n".join(raw_lines[:-1]) + "\n" + raw_lines[-1][:15])
+    warns: list[str] = []
+    partial = R.read_index(runs_dir, log=warns.append)
+    assert dropped_key not in partial and len(partial) == len(raw_lines) - 1
+    assert len(warns) == 1 and "warning" in warns[0]
+
+    # Resume reruns the dropped key and leaves a clean index.jsonl with no warnings.
+    _runner(plan_dir, runs_dir, fake_bin).run()
+    warns2: list[str] = []
+    resumed = R.read_index(runs_dir, log=warns2.append)
+    assert dropped_key in resumed and len(resumed) == len(raw_lines) and not warns2
+
+    # Corrupt a non-last line: read_index and Runner raise ValueError (not JSONDecodeError),
+    # and merge_runs raises RunMergeError (not JSONDecodeError).
+    idx_path.write_text(raw_lines[0] + "\n{truncated-middle\n" + "\n".join(raw_lines[1:]) + "\n")
+    with pytest.raises(ValueError, match=":2:") as exc:
+        R.read_index(runs_dir)
+    assert not isinstance(exc.value, json.JSONDecodeError)
+    with pytest.raises(ValueError, match=":2:") as exc:
+        _runner(plan_dir, runs_dir, fake_bin).run()
+    assert not isinstance(exc.value, json.JSONDecodeError)
+    with pytest.raises(R.RunMergeError, match=":2:") as exc:
+        R.merge_runs(tmp_path / "merged_bad", [runs_dir], plan_dir=plan_dir)
+    assert not isinstance(exc.value, json.JSONDecodeError)
+
+
+def test_runner_path_fallbacks_use_tools_paths(tmp_path, monkeypatch):
+    """Runner.__init__ delegates root/data_root fallbacks to tools.paths.repo_root() and
+    tools.paths.data_root(root), honoring SPOTLAB_ROOT and linked-worktree main-checkout data/."""
+    assert not hasattr(R, "CHECKOUT_ROOT")
+    old = _plan_then_move(tmp_path)
+    plan_dir = tmp_path / "moved_plan"
+    shutil.move(str(old / "plan"), str(plan_dir))
+    shutil.rmtree(old)  # recorded root & data_root no longer exist
+
+    # Main checkout with data/ + linked worktree without data/.
+    main_co = tmp_path / "main_co"
+    main_co.mkdir()
+    git_env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+    subprocess.run(["git", "init", "-q"], cwd=main_co, env=git_env, check=True)
+    (main_co / "providers").mkdir()
+    (main_co / "providers/aws.toml").write_text("")
+    subprocess.run(["git", "add", "providers/aws.toml"], cwd=main_co, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=main_co, env=git_env, check=True)
+    (main_co / "data").mkdir()
+    wt = tmp_path / "wt"
+    subprocess.run(["git", "worktree", "add", "-q", "-b", "w1", str(wt)], cwd=main_co, env=git_env, check=True)
+    assert not (wt / "data").exists()
+
+    monkeypatch.setenv("SPOTLAB_ROOT", str(wt))
+    monkeypatch.delenv("SPOTLAB_DATA_ROOT", raising=False)
+    rn = _runner(plan_dir, tmp_path / "runs1", Path("/bin/true"))
+    assert rn.root == wt.resolve()
+    assert rn.data_root == main_co.resolve()
+
+    custom_data = tmp_path / "custom_data"
+    custom_data.mkdir()
+    monkeypatch.setenv("SPOTLAB_DATA_ROOT", str(custom_data))
+    rn2 = _runner(plan_dir, tmp_path / "runs2", Path("/bin/true"))
+    assert rn2.data_root == custom_data.resolve()
+
+
+def test_engine_spec_keeps_unresolved_sha_symlink_path(tmp_path):
+    """[engine].spec writes absolute <timing_dir>/<sha>.bin without resolving the <sha>.bin
+    symlink, so relocated burst runs find <sha>.bin in the staged dataset."""
+    from tools.tests.test_planner import EXAMPLE, _cov, _opts
+
+    cov = _cov()
+    t = next(iter(cov.by_key.values()))
+    t.spec_sha = "00112233aabbccdd"
+    spec = P.load_spec(EXAMPLE)
+    td = tmp_path / "data/timing/specs"
+    td.mkdir(parents=True)
+    long_target = td / "llama3.1_70b_h100_vllm0.32.0_tp4_kv64.bin"
+    long_target.write_bytes(b"compiled-spec")
+    sha_link = td / "00112233aabbccdd.bin"
+    sha_link.symlink_to(long_target.name)
+
+    o = _opts(tmp_path / "p", timing_dir=td, systems=tmp_path / "data/systems")
+    (tmp_path / "data/systems").mkdir(parents=True)
+    cx = P.build_context(spec, o)
+    cx.coverage = cov
+    cand = next(c for c in P.enumerate_candidates(spec, cx)
+                if c.feasible and c.roles["aggregated"].instance_type == "p5.48xlarge" and c.roles["aggregated"].tp == 1)
+    eng = P.engine_section(spec, cand, o)
+    assert Path(eng["spec"]).is_absolute()
+    assert eng["spec"] == str(td.resolve() / "00112233aabbccdd.bin")
+    assert long_target.name not in eng["spec"]
+
+    # Relocating onto a burst dataset that only has the dereferenced <sha>.bin resolves to an existing file.
+    burst_root = tmp_path / "worker"
+    (burst_root / "data/timing/specs").mkdir(parents=True)
+    (burst_root / "data/timing/specs/00112233aabbccdd.bin").write_bytes(b"compiled-spec")
+    prefixes = R.path_prefixes({"root": str(ROOT), "data_root": str(tmp_path), "data_dir": str((tmp_path / "data").resolve())},
+                               burst_root, burst_root)
+    relocated = R.relocate_paths(eng, prefixes)
+    assert Path(relocated["spec"]) == (burst_root / "data/timing/specs/00112233aabbccdd.bin").resolve()
+    assert Path(relocated["spec"]).is_file()
+
+
+def test_stamp_sh_refuses_untracked_except_allowed(tmp_path):
+    """tools/burst/stamp.sh refuses untracked non-ignored files outside burst_plans/ and
+    tools/burst/COMMIT unless --allow-dirty is passed."""
+    repo = tmp_path / "repo"
+    (repo / "tools/burst").mkdir(parents=True)
+    stamp = repo / "tools/burst/stamp.sh"
+    shutil.copy(ROOT / "tools/burst/stamp.sh", stamp)
+    stamp.chmod(stamp.stat().st_mode | stat.S_IEXEC)
+    (repo / ".gitignore").write_text("ignored.txt\n")
+    git_env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+    subprocess.run(["git", "init", "-q"], cwd=repo, env=git_env, check=True)
+    subprocess.run(["git", "add", ".gitignore", "tools/burst/stamp.sh"], cwd=repo, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, env=git_env, check=True)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    # Allowed untracked paths (burst_plans/, tools/burst/COMMIT) and gitignored files succeed cleanly.
+    (repo / "burst_plans/exp").mkdir(parents=True)
+    (repo / "burst_plans/exp/plan.json").write_text("{}\n")
+    (repo / "ignored.txt").write_text("ignored\n")
+    r = subprocess.run(["bash", str(stamp)], cwd=repo, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert (repo / "tools/burst/COMMIT").read_text().strip() == head
+    # Re-stamping with tools/burst/COMMIT already present still gives a clean stamp.
+    r = subprocess.run(["bash", str(stamp)], cwd=repo, capture_output=True, text=True)
+    assert r.returncode == 0 and (repo / "tools/burst/COMMIT").read_text().strip() == head
+
+    # Stray untracked file (including a sibling prefix burst_plans_extra) is refused without --allow-dirty.
+    (repo / "stray.txt").write_text("oops\n")
+    (repo / "burst_plans_extra").write_text("oops\n")
+    r = subprocess.run(["bash", str(stamp)], cwd=repo, capture_output=True, text=True)
+    assert r.returncode == 1 and "stray.txt" in r.stderr and "burst_plans_extra" in r.stderr
+    assert (repo / "tools/burst/COMMIT").read_text().strip() == head  # unchanged on failure
+
+    # --allow-dirty stamps "<sha>-dirty", and does not double-append "-dirty" when tracked files are also dirty.
+    r = subprocess.run(["bash", str(stamp), "--allow-dirty"], cwd=repo, capture_output=True, text=True)
+    assert r.returncode == 0 and (repo / "tools/burst/COMMIT").read_text().strip() == f"{head}-dirty"
+    (repo / ".gitignore").write_text("ignored.txt\nother.txt\n")
+    r = subprocess.run(["bash", str(stamp), "--allow-dirty"], cwd=repo, capture_output=True, text=True)
+    assert r.returncode == 0 and (repo / "tools/burst/COMMIT").read_text().strip() == f"{head}-dirty"

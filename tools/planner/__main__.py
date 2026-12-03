@@ -160,7 +160,10 @@ def main(argv=None) -> int:
     p = sub.add_parser("merge-runs", help="merge the runs dirs of `run --shard` into one runs dir")
     p.add_argument("out_runs", type=Path, help="new (empty) runs dir")
     p.add_argument("src_runs", nargs="+", type=Path)
-    p.add_argument("--plan", type=Path, help="plan dir recorded in the merged index (default: <out>/../plan if present)")
+    p.add_argument("--plan", type=Path,
+                   help="plan dir to validate against and record in the merged index (default: entries' plan_dir if present, else <out>/../plan)")
+    p.add_argument("--allow-partial", action="store_true",
+                   help="downgrade missing planned keys to a warning (extra keys still fail)")
     p = sub.add_parser("budget", help="budget projection for a plan and its runs")
     p.add_argument("plan_dir", type=Path)
     p.add_argument("--runs", type=Path, required=True)
@@ -202,15 +205,22 @@ def main(argv=None) -> int:
         except R.BinaryMismatch as e:
             print(f"error: {e}", file=sys.stderr)
             return 4
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
     elif a.cmd == "merge-runs":
         try:
-            print(json.dumps(R.merge_runs(a.out_runs, a.src_runs, a.plan), indent=1))
+            print(json.dumps(R.merge_runs(a.out_runs, a.src_runs, a.plan, allow_partial=a.allow_partial), indent=1))
         except (R.RunMergeError, OSError) as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
     elif a.cmd == "budget":
-        r = R.Runner(R.RunnerOptions(plan_dir=a.plan_dir, runs_dir=a.runs, default_sec_per_sim_hour=a.default_sec_per_sim_hour))
-        print(json.dumps(r.check_budget(R.load_plan(a.plan_dir), R.read_index(a.runs)), indent=1))
+        try:
+            r = R.Runner(R.RunnerOptions(plan_dir=a.plan_dir, runs_dir=a.runs, default_sec_per_sim_hour=a.default_sec_per_sim_hour))
+            print(json.dumps(r.check_budget(R.load_plan(a.plan_dir), R.read_index(a.runs)), indent=1))
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
     return 0
 
 

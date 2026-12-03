@@ -25,7 +25,6 @@ import filecmp
 import heapq
 import json
 import math
-import os
 import re
 import shutil
 import statistics
@@ -41,11 +40,11 @@ from typing import Callable, Dict, List, Optional
 import tomli_w
 
 from tools.common.keyhash import key_hash
+from tools.paths import data_root as default_data_root, repo_root
 
 from .ids import _fmt_float, canonical_json
 
 DEFAULT_BIN = "bin/spotlab-run"  # relative to a checkout (tools/cargo_shared.sh copies builds there)
-CHECKOUT_ROOT = Path(__file__).resolve().parents[2]
 
 INFEASIBLE_PATTERNS = [
     (re.compile(r"do not pack|must divide", re.I), "packing"),
@@ -91,15 +90,37 @@ def load_plan(plan_dir: Path) -> List[dict]:
     return [json.loads(l) for l in (Path(plan_dir) / "plan.jsonl").read_text().splitlines() if l.strip()]
 
 
-def read_index(runs_dir: Path) -> Dict[str, dict]:
+def _read_index(runs_dir: Path, log: Optional[Callable[[str], None]] = None) -> tuple[Dict[str, dict], Optional[int]]:
     p = Path(runs_dir) / "index.jsonl"
     out: Dict[str, dict] = {}
-    if p.exists():
-        for l in p.read_text().splitlines():
-            if l.strip():
-                e = json.loads(l)
-                out[e["planner_key"]] = e
-    return out
+    if not p.exists():
+        return out, None
+    raw_lines = p.read_bytes().splitlines(keepends=True)
+    non_empty = []
+    offset = 0
+    for lineno, raw in enumerate(raw_lines, 1):
+        if raw.strip():
+            non_empty.append((lineno, offset, raw))
+        offset += len(raw)
+    warn = log or (lambda s: print(s, file=sys.stderr, flush=True))
+    truncate_to: Optional[int] = None
+    for i, (lineno, line_offset, raw) in enumerate(non_empty):
+        try:
+            e = json.loads(raw.decode("utf-8"))
+            if not isinstance(e, dict) or not isinstance(e.get("planner_key"), str):
+                raise ValueError("index entry must be a JSON object with string 'planner_key'")
+        except (UnicodeDecodeError, ValueError) as exc:
+            if i == len(non_empty) - 1:
+                warn(f"warning: ignoring unparsable last line in {p}:{lineno} (will rerun on resume): {exc}")
+                truncate_to = line_offset
+                break
+            raise ValueError(f"{p}:{lineno}: unparsable index line: {exc}") from None
+        out[e["planner_key"]] = e
+    return out, truncate_to
+
+
+def read_index(runs_dir: Path, *, log: Optional[Callable[[str], None]] = None) -> Dict[str, dict]:
+    return _read_index(runs_dir, log=log)[0]
 
 
 def append_index(runs_dir: Path, entry: dict) -> None:
@@ -155,14 +176,14 @@ def shard_lines(lines: List[dict], shard: tuple[int, int]) -> List[dict]:
     return [l for l in lines if l["planner_key"] in keys]
 
 
-def _local_root(given: Optional[Path], recorded: Optional[str], fallback: Path, probe: str) -> Path:
+def _local_root(given: Optional[Path], recorded: Optional[str], fallback, probe: str) -> Path:
     """The local root for a recorded plan root: the explicit one, else the recorded root when it
     still exists here (same host: no relocation), else ``fallback``."""
     if given is not None:
         return Path(given).resolve()
     if recorded and (Path(recorded) / probe).exists():
         return Path(recorded).resolve()
-    return Path(fallback).resolve()
+    return Path(fallback() if callable(fallback) else fallback).resolve()
 
 
 def relocate_paths(value, prefixes: list[tuple[Path, Path]]):
@@ -358,7 +379,14 @@ def _same_run_dir(a: Path, b: Path) -> bool:
     return True
 
 
-def merge_runs(out: Path, sources: List[Path], plan_dir: Optional[Path] = None) -> dict:
+def _fmt_keys(keys: List[str], limit: int = 5) -> str:
+    head = ", ".join(keys[:limit])
+    return f"{head}, ... (+{len(keys) - limit} more)" if len(keys) > limit else head
+
+
+def merge_runs(out: Path, sources: List[Path], plan_dir: Optional[Path] = None,
+               allow_partial: bool = False,
+               log: Optional[Callable[[str], None]] = None) -> dict:
     """Merge the runs dirs of plan shards (``run --shard``) into a new runs dir ``out`` that the
     analysis reads as if one runner had produced it.
 
@@ -367,12 +395,15 @@ def merge_runs(out: Path, sources: List[Path], plan_dir: Optional[Path] = None) 
     `VOLATILE_FILES` (a rerun of a preempted task repeats deterministic runs); a finished
     entry (ok / infeasible) supersedes an ``error`` one; anything else is a conflict and nothing
     is written. As in a single runner, failure runs of a candidate whose failure-free run was
-    infeasible (possibly on another shard) become skipped entries without artifacts. Each
-    entry's ``plan_dir`` is set to ``plan_dir`` (default: ``<out>/../plan`` when it holds
-    plan.jsonl; otherwise the key is dropped and analysis falls back to that sibling)."""
+    infeasible (possibly on another shard) become skipped entries without artifacts. When the
+    plan is known (``plan_dir``, else the existing ``plan_dir`` recorded in merged entries, else
+    ``<out>/../plan`` when it holds plan.jsonl), the merged keys must equal the plan's planned
+    keys: extra keys always fail; missing keys fail unless ``allow_partial`` downgrades them to
+    a warning. Each entry's ``plan_dir`` is set to that plan dir (or dropped if unknown)."""
     out = Path(out).absolute()
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise RunMergeError(f"{out}: merge output must be empty or absent")
+    warn = log or (lambda s: print(s, file=sys.stderr, flush=True))
     entries: Dict[str, tuple] = {}
     owners: Dict[Path, str] = {}
     superseded = 0
@@ -380,7 +411,11 @@ def merge_runs(out: Path, sources: List[Path], plan_dir: Optional[Path] = None) 
         src = Path(src).resolve()
         if not (src / "index.jsonl").is_file():
             raise RunMergeError(f"{src}: missing index.jsonl")
-        for key, entry in read_index(src).items():
+        try:
+            src_index = read_index(src, log=warn)
+        except ValueError as e:
+            raise RunMergeError(str(e)) from None
+        for key, entry in src_index.items():
             artifacts = None
             if entry.get("dir"):
                 rel = Path(entry["dir"])
@@ -409,17 +444,52 @@ def merge_runs(out: Path, sources: List[Path], plan_dir: Optional[Path] = None) 
             if not same:
                 raise RunMergeError(f"conflicting results for planner key {key} in {prev_src} and {src}")
 
+    if plan_dir is None:
+        recorded = sorted({Path(e["plan_dir"]).resolve() for e, _, _ in entries.values()
+                           if e.get("plan_dir") and (Path(e["plan_dir"]) / "plan.jsonl").is_file()})
+        if len(recorded) > 1:
+            raise RunMergeError(f"merged entries reference multiple plan dirs ({', '.join(map(str, recorded))}); pass --plan")
+        if len(recorded) == 1:
+            plan_dir = recorded[0]
+        else:
+            default = out.parent / "plan"
+            plan_dir = default.resolve() if (default / "plan.jsonl").is_file() else None
+    elif not (Path(plan_dir) / "plan.jsonl").is_file():
+        raise RunMergeError(f"{plan_dir}: not a plan dir (no plan.jsonl)")
+    else:
+        plan_dir = Path(plan_dir).resolve()
+
+    warnings: List[str] = []
+    if plan_dir is not None:
+        planned = {l["planner_key"] for l in load_plan(plan_dir) if l.get("status") == "planned"}
+        merged_keys = set(entries)
+        extra = sorted(merged_keys - planned)
+        missing = sorted(planned - merged_keys)
+        if extra and missing and not allow_partial:
+            raise RunMergeError(
+                f"merged keys do not match plan {plan_dir}: "
+                f"{len(missing)} missing ({_fmt_keys(missing)}); "
+                f"{len(extra)} extra ({_fmt_keys(extra)})"
+            )
+        if extra:
+            raise RunMergeError(f"{len(extra)} extra run key(s) not in plan {plan_dir}: {_fmt_keys(extra)}")
+        if missing:
+            if not allow_partial:
+                raise RunMergeError(
+                    f"{len(missing)} missing planned run key(s) from plan {plan_dir}: {_fmt_keys(missing)} "
+                    "(pass --allow-partial to merge a partial set)"
+                )
+            msg = (f"warning: partial merge against {plan_dir}: "
+                   f"{len(missing)}/{len(planned)} planned run key(s) missing ({_fmt_keys(missing)})")
+            warn(msg)
+            warnings.append(msg)
+
     # Seed-independent failure-free infeasibility (arch §10.1), across shards.
     infeasible: Dict[tuple, str] = {}
     for key in sorted(entries):
         for group in ff_infeasible({key: entries[key][0]}):
             infeasible.setdefault(group, entries[key][0]["status"])
 
-    if plan_dir is None:
-        default = out.parent / "plan"
-        plan_dir = default if (default / "plan.jsonl").is_file() else None
-    elif not (Path(plan_dir) / "plan.jsonl").is_file():
-        raise RunMergeError(f"{plan_dir}: not a plan dir (no plan.jsonl)")
     counts: Dict[str, int] = {}
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=f".{out.name}-") as tmp:
@@ -434,7 +504,7 @@ def merge_runs(out: Path, sources: List[Path], plan_dir: Optional[Path] = None) 
                     entry, artifacts = _skipped_entry(key, meta, status), None
                 entry = {k: v for k, v in entry.items() if k != "plan_dir"}
                 if plan_dir is not None:
-                    entry["plan_dir"] = str(Path(plan_dir).resolve())
+                    entry["plan_dir"] = str(plan_dir)
                 if artifacts is not None:
                     shutil.copytree(artifacts, stage / entry["dir"], symlinks=True)
                 index.write(json.dumps(entry, sort_keys=True) + "\n")
@@ -444,7 +514,7 @@ def merge_runs(out: Path, sources: List[Path], plan_dir: Optional[Path] = None) 
             out.rmdir()
         stage.rename(out)
     return {"n_runs": len(entries), "counts": counts, "superseded_errors": superseded,
-            "plan_dir": str(Path(plan_dir).resolve()) if plan_dir is not None else None}
+            "plan_dir": str(plan_dir) if plan_dir is not None else None, "warnings": warnings}
 
 
 def budget_report(lines: List[dict], index: Dict[str, dict], runs_dir: Path, cpu_hours: Optional[float],
@@ -523,9 +593,9 @@ class Runner:
             pj = Path(opts.plan_dir) / "shapes.json"  # `size` before the main plan (search-v3 §3.11)
         self.plan_summary = json.loads(pj.read_text())
         po = self.plan_summary.get("options") or {}
-        self.root = _local_root(opts.root, po.get("root"), CHECKOUT_ROOT, "providers")
+        self.root = _local_root(opts.root, po.get("root"), repo_root, "providers")
         self.data_root = _local_root(opts.data_root, po.get("data_root"),
-                                     Path(os.environ.get("SPOTLAB_DATA_ROOT") or self.root), ".")
+                                     lambda: default_data_root(self.root), ".")
         self.prefixes = path_prefixes(po, self.root, self.data_root, Path(opts.plan_dir).resolve())
         self.relocated = any(old != new for old, new in self.prefixes)
 
@@ -712,8 +782,12 @@ class Runner:
             if file_sha256(self.o.bin) != expected:
                 raise BinaryMismatch(f"spotlab-run at {self.o.bin} has sha256 {file_sha256(self.o.bin)}, but the plan "
                                      f"was sized with {expected}: run with that binary, or re-size and re-plan")
-        (self.o.runs_dir / "index.jsonl").touch(exist_ok=True)
-        index = read_index(self.o.runs_dir)
+        index_path = self.o.runs_dir / "index.jsonl"
+        index_path.touch(exist_ok=True)
+        index, trunc = _read_index(self.o.runs_dir, log=self.o.log)
+        if trunc is not None:
+            with open(index_path, "r+b") as f:
+                f.truncate(trunc)
         lines = load_plan(self.o.plan_dir)
         sharded = self.o.shard is not None and self.o.shard[1] > 1
         if self.o.only not in (None, "failure_free", "failure"):
