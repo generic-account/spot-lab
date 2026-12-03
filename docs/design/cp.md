@@ -1,6 +1,6 @@
 # Design: context parallelism (CP): decode CP (DCP) and prefill CP (PCP)
 
-Status: **rev. 7.1, for a confirm review.**
+Status: **rev. 8, for a confirm review.**
 - **The owner chose MLA-first** (OQ 9). Slice 1 is **Kimi-K2.5 on p5en, TP8/EP8**:
   - baseline DCP1;
   - first active width **DCP2** (rev. 7; it was DCP8 in rev. 6);
@@ -9,7 +9,7 @@ Status: **rev. 7.1, for a confirm review.**
 - **AISim patch A4** (new, slice 1) fixes three pinned-AISim integration bugs for MLA DCP: mixed-pass routing, the vLLM row partition and the module head count (§4.3). **Its routing part applies to every MLA spec, CP or not** (owner, OQ 13; confirmed by probe, rev. 7.1).
 - Qwen3-235B with patch A3 is **slice 1b** (§10.0).
 - **The M1 budget is deferred** ("decide later"). Slice 1 is built to sensitivity grade, and M1 will be requested again once slice 1 is implemented.
-- The preparation WPs may start now. Everything else starts after the confirm review of rev. 7.
+- The preparation WPs, **S1-C2 and S1-RT** may start now (Gemini's rev-7 verdict). Everything else starts after the confirm review of rev. 8 (§11.1).
 - **Slice 1, aggregated vLLM DCP on MLA,** is specified to implementation level (§3–§9).
 - **Slice 1b (GQA)** is specified and gated (§10.0).
 - **Slices 2–4 (P/D DCP, PCP, cross-instance PCP)** are specified with explicit gates and are **not built** (§10).
@@ -18,6 +18,19 @@ Status: **rev. 7.1, for a confirm review.**
 
 **Changelog**
 
+- **rev. 8 (2026-12-03).** Answers Gemini's confirmation review of rev. 7 (on 2c68df4; Appendix E, rev-8 rows). Built on rev. 7.1.
+  - **C1, wire format.** Rev. 7.1 already removed the op-role field: role comes from op kind, with no `OpSpec` change and no schema bump. Rev. 8 closes the other half. The part (b)/(c) flag and the threshold live in `EngineConfig.extra` (a serde-default string map), written only for `cp_tuple` artifacts. Legacy specs therefore keep their bytes and schema version 30, and pre-patch `.bin` files still load.
+  - **C2, dispatch.** With the flag on, A4 dispatches on the **post-partition** groups for every pass: pure prefill, pure decode and mixed. Only all-q = 1 passes keep the generation-ops path. `MixStepPlan::new` and `supports_mixed_ops` use the same role predicate. `rank_memo`'s key includes a digest of the per-row lists.
+  - **C3, short extends.** The context module has no prefix axis. Cold short rows now use its exact prefix-0 FA-MLA rows. Warm short extends use an explicit projection + attention composition with an absorbed-MLA FLOP floor, labeled `mla_short_extend_composed` (§4.3).
+  - **M1, seam.** The decode stripe is computed **inside A4** from the lists, over q = 1 decode-path rows, per row. SpotLab sends true aggregates, so list/aggregate invariants are exact. The bracket and the encoded aggregate are gone. V-INT is a single call. S1-DP shrinks to the SpotLab pricer path plus a brute-force stripe oracle (S).
+  - **M2, counters.** A4 adds `Engine::forward_pass_report`, a memoized report with counts. IL's `StepPricer` gains a default `cp_counters()`, so the driver can fill `manifest.cp.counters`.
+  - **M3, ids.** `candidate_id` folds in `cp_tuple` when present, in both Rust `manifest::candidate_id` and Python `_id_table`. The stale `[engine.<role>]` references are fixed.
+  - **M4.** The cold-short clause of the partition is provisional until S1-T1 pins `[decode, cold short, cold long]` in both arrival orders.
+  - **Minors.**
+    - A4(c) uses s_min = 2 (the grid's smallest `seq_len`), one batch for all four terms, and a bracket clamped at ≥ 0.
+    - The `dcp_comm` check at dcp = 1 expects zero `*_dcp_*` ops.
+    - Exact capacity: 47,146 / 47,112 blocks; b_max 2 / 5 at 250k.
+  - **Release:** S1-C2 and S1-RT start now. S1-A4, S1-DP, S1-P, S1-K2, S1-T2, S1-R, S1-E, S1-F3 and Rv1 are held for the rev-8 confirm review. Effort ≈ 15–18 agent-days.
 - **rev. 7.1 (2026-12-03).** Owner decision on OQ 13, after an independent probe confirmed C1 (`tools/validation/cp/mix_routing_probe.py`; §4.3, Appendix E).
   - **Probe.** Pinned AISim, h200_sxm vLLM 0.32.0 TP8/EP8, the `AisimPricer` path, a 2,048-token prefill chunk plus 32 decodes. Kimi-K2.5's and DeepSeek-V3's mixed step is bit-identical at decode context 1k, 16k, 64k and 256k (112.62 ms and 124.62 ms). Their pure-decode step rises 7.6× and 5.5× over the same sweep. The Llama-3.1-70B (GQA) control's mixed step rises 98%. At 256k, Kimi's mixed step is cheaper than decoding the same set alone (112.6 vs 154.5 ms).
   - **A4 part (a), the routing, applies to every MLA-module spec**, CP or not. Role comes from the op kind, not from a compiled field, so no spec's bytes change. Parts (b) and (c) stay on `cp_tuple` artifacts. The `aisim_mix_routing_pinned` label is removed.
@@ -353,7 +366,7 @@ Notation per layer, for B decode rows: h = local query heads (n_q / TP), d = dcp
 - **Rule for slice 1:** pin these dtypes in the audit fixtures (WPs S1-T1 and S1-T2). If vLLM's reduce-scatter dtype differs from AIC's half, the audit records the delta and the result is labeled. AIC is not patched in slice 1.
 - **`a2a` is unavailable in slice 1.** `dcp_comm` reaches the compiled op graph only through `rust_engine_step.py:2062`. SpotLab's compile path does not pass it, and backend support for `a2a` on FlashAttention GQA is not established. The driver and planner refuse `dcp_comm ≠ "ag_rs"`.
 
-### 4.2 Slowest rank: active-DCP decode encoding (a labeled approximation, C1)
+### 4.2 Slowest rank: the active-DCP decode stripe (a labeled approximation, C1)
 
 **Ground truth (interleave 1).**
 - Cached token j of a request lives on DCP rank j mod d. So rank 0 holds the most cached tokens of *every* request at once, and is the slowest rank for the KV read.
@@ -374,12 +387,12 @@ Rev. 4's "3 and 4" applied the MLA rule to GQA.
 - AIC's `ForwardPassMetrics.scheduled_requests` aggregates are all the Operations path reads. The runtime derives one per-request KV from them (`perfmodel/engine/runtime.rs`, e.g. the mix-step `kv_per_req`). The decode attention op then applies `div_ceil(dcp)` to that mean (`operators/attention.rs`, `dcp_geometry`).
 - V-INT cannot catch this, because both callers share the error.
 
-**Encoding (dcp > 1 and a DCP-branch pass only; WP S1-DP; simplified in rev. 7).**
-1. From the per-row lists (S1-RT, §4.3), take the rows on the **decode path** (§4.3's partition). Compute c_i by family, then S = Σ⌈c_i/d⌉ over decode-path query tokens and B = their number.
-2. Make **one** query whose decode-path KV aggregate is the per-request mean **d·⌈S/B⌉**. `div_ceil` in `dcp_geometry` then yields ⌈S/B⌉ per row. Label `dcp_stripe_ceil_mean`.
-   - For GQA (slice 1b), the query also carries the lists A3 needs (§10.0).
-   - A4 (MLA) and A3 (GQA) check the bracket B·(⌈S/B⌉ − 1) < S ≤ B·⌈S/B⌉ against the lists.
-3. **Mixed passes.** The decode-path part is encoded the same way. The MHA-path rows are unchanged (§4.3). For GQA, see §10.0.
+**Stripe computation (dcp > 1; inside A4 since rev. 8, M1).**
+1. SpotLab sends **true** aggregates and the per-row lists (S1-RT). Nothing is encoded into the aggregates.
+2. A4 applies §4.3's partition and takes the decode-path rows with **q = 1**: decodes, and one-token prefill chunks with context. Short extends (q > 1) are priced separately (§4.3).
+3. Over those B rows, **per row** (not per query token), with c_i by family (MLA: c_i = past_i + 1), A4 computes S = Σ⌈c_i/d⌉ and prices the generation module with local KV **⌈S/B⌉** per row. Label `dcp_stripe_ceil_mean`.
+4. For GQA (slice 1b), A3 computes the same quantity from its lists, using the GQA rule c_i = past_i (§10.0).
+5. **One engine call per pass.**
 
 **Why one call is enough (C4 bound).** At interleave 1, Σc/d ≤ S ≤ Σc/d + B(d−1)/d. Two batches with equal B and Σc therefore differ in S by at most (d−1)/k̄ relative, where k̄ is the mean context: < 0.1% at k̄ ≥ 1k for d = 2. Rounding the mean up to ⌈S/B⌉ overstates the slowest rank by less than one token per row, i.e. < 1/⌊S/B⌋ relative. Rev. 5–6's two-endpoint interpolation (`dcp_ragged_interp`) cost two engine calls and added endpoint-provenance artefacts (five-sample lookups, non-monotone pairs) for a sub-token effect, so it is withdrawn.
 
@@ -388,16 +401,20 @@ Rev. 4's "3 and 4" applied the MLA rule to GQA.
 - **Approximate, labeled `dcp_stripe_ceil_mean`:**
   - **Uniform batch.** The kernel latency comes from one uniform batch at ⌈S/B⌉. Ragged batches with the same B and S are indistinguishable. Equal-S ragged pairs in M1 measure this error (§8).
   - **Five-sample lookups.** The silicon lookup averages five integer-rounded samples spanning ±10% of the requested length (`perf_database/attention.rs` ≈:426-450), and Hybrid mode can fall back to an empirical model. V-SHARE reports the provenance of each lookup shape.
-- **Untouched: DCP1 and plain-branch passes.** The encoding applies only when the role's bound tuple has dcp > 1. At DCP1, ⌈S/B⌉ is the existing mean, so a DCP1 pass encodes exactly as today (§9.4).
+- **DCP1.** At d = 1, ⌈S/B⌉ = ⌈Σc/B⌉, the existing mean rounded up. Specs without a `cp_tuple` never take this path, so they price exactly as today (§9.4).
 
-**Tests (S1-DP).** Through the real `AisimPricer` with the final compiled specs from S1-K2 (Kimi DCP2 in slice 1, Qwen DCP2 in slice 1b):
-- **Stripe rule.** For random batches, S from a brute-force token→rank map equals the formula, per family. This includes the §4.2 table (GQA 3 vs 2; MLA 3 vs 4) and long-context analogues.
-- **Encoded input.** The query's decode-path aggregate is B·d·⌈S/B⌉; every other field equals the unencoded query's.
-- **One call** per pass, always.
-- **Bracket.** A list/aggregate mismatch is refused by A4 (and A3).
-- **Mixed passes:** decode + short extend + long prefill, with the partition from §4.3.
+**Tests.**
+- **In S1-A4,** with standalone fixtures:
+  - S from a brute-force token→rank map equals A4's S, per family. This includes the §4.2 table (GQA 3 vs 2; MLA 3 vs 4) and long-context analogues.
+  - Short extends and MHA rows never enter S or B.
+  - A one-token prefill chunk with context does enter them.
+- **In S1-DP,** through the real `AisimPricer` with the final S1-K2 specs (Kimi DCP2; Qwen DCP2 in slice 1b):
+  - one engine call per pass;
+  - the aggregates equal the unencoded `RankBatch` values;
+  - the lists satisfy §4.3's invariants;
+  - SpotLab's own oracle (the same partition and S rule, written independently in Rust) matches A4's counters (§9.4) on randomized passes.
 - **Speculation refused.** A spec-decode width v > 1 is refused while dcp > 1; speculation is off in slice 1 (§7).
-- **DCP1 `encode` byte identity** for specs without a `cp_tuple`.
+- **Legacy identity.** Pricer bytes and step times are unchanged for specs without a `cp_tuple`.
 
 ### 4.3 MLA (FLASH_ATTN_MLA) under DCP: the slice-1 graph, patch A4 and the approximations
 
@@ -410,7 +427,7 @@ Rev. 4's "3 and 4" applied the MLA rule to GQA.
 - **Split.** `split_decodes_and_prefills` (utils.py ≈:803): if the pass's maximum query length is ≤ the threshold, every row takes the decode path; otherwise the rows before the first row with q > threshold do.
 - **Threshold.** FA-MLA's builder sets `reorder_batch_threshold = 512` with `query_len_support = VARLEN`. Because `supports_dcp_with_varlen = (interleave_size == 1)`, `_init_reorder_batch_threshold` (`v1/attention/backend.py` ≈:655-680) keeps **512 under DCP**.
 - **Result, at DCP1 and DCP-d alike:**
-  - **Decode path** (MQA, absorbed, `forward_mqa` with varlen queries and `cp_tot_seqused_k`): rows with context and q ≤ 512 (decodes and short extends), plus cold rows with q ≤ 512 **only when no row in the pass exceeds 512**.
+  - **Decode path** (MQA, absorbed, `forward_mqa` with varlen queries and `cp_tot_seqused_k`): rows with context and q ≤ 512 (decodes and short extends), plus cold rows with q ≤ 512 **only when no row in the pass exceeds 512**. The cold-row clause is **provisional (rev. 8, M4).** With no long extend, a cold short row and a cold long row share the reorder's prefill region. The clause holds only if vLLM 0.32 orders q > 512 first inside that region, or `split_decodes_and_prefills` tests `seq_lens == query_lens`. S1-T1 pins `[decode, cold q = 64, cold q = 1,024]` in both arrival orders from `utils.py@v0.32.0`. A4 implements whatever S1-T1 records, and the clause is corrected here if it differs.
   - **MHA path** (FLASH_ATTN prefill with chunked context): every other row.
 
 **What the pinned AISim does instead (Gemini C1, C2).**
@@ -426,7 +443,12 @@ Rev. 4's "3 and 4" applied the MLA rule to GQA.
 
 **Patch A4** (AIC Rust, plus a spec flag in the Python compiler; `patches/aisim-A4.patch`; vllm backend; MLA classes `deepseek` and KIMIK25). It is an **integration-bug fix**, labeled as such. Nothing is fitted. Its activation is split (rev. 7.1, OQ 13):
 - **Part (a), the routing, is always on.** It covers every MLA-module spec, CP or not, at any dcp, on both mixed-step paths: the `ForwardPassMetrics` path (`get_mix_step_ops`) and the SDK path (`mixed_step_breakdown_with`, used by `tools/coverage`). Without the part (b) flag it runs on the aggregate metrics, the way GQA's mixed pass already runs.
-- **Parts (b) and (c) are active only when the compiled spec carries `mla_vllm_partition = true`.** That flag defaults to false, so no legacy spec changes bytes. Every `cp_tuple` artifact, **the DCP1 baseline included**, is compiled with it, so both sides of a comparison are priced by the same graph (§9.3, §9.4).
+- **Parts (b) and (c) are active only when the compiled spec carries the `mla_vllm_partition` entry in `EngineConfig.extra`** (rev. 8 wire format, below). It is absent by default, so no legacy spec changes bytes. Every `cp_tuple` artifact, **the DCP1 baseline included**, is compiled with it, so both sides of a comparison are priced by the same graph (§9.3, §9.4).
+- **Wire format (rev. 8, C1).** A4 never touches `OpSpec` or `ENGINE_SPEC_SCHEMA_VERSION` (30); the bincode wire is positional.
+  - **Part (a)** needs no wire change: role comes from op kind (rev. 7.1).
+  - **Parts (b) and (c)** are switched on by two `EngineConfig.extra` entries, following AISim's own `fpm_execution_profile` precedent: `extra["spotlab.mla_vllm_partition"] = "1"` and `extra["spotlab.mla_decode_threshold"] = "512"`. `extra` is a `#[serde(default)]` `BTreeMap<String, String>`. The compiler writes the entries **only** for `cp_tuple` artifacts, so every other spec keeps an unchanged `extra` and unchanged bytes.
+  - A4 refuses an unknown `spotlab.*` key, and a threshold other than the one S1-T1 pinned.
+  - **Tests (S1-A4, S1-K1):** a legacy spec compiles to the same bytes before and after the patch, and a pre-patch `.bin` loads and prices in the patched engine.
 - **Not widened.** The probe exercised only (a) on non-CP specs. Part (c) is the identity at d = 1, so it cannot matter there. Part (b) re-partitions short extends at DCP1 too, but it needs row transport (S1-RT, `cp_tuple` roles only), and the probe says nothing about it. Both stay scoped as in rev. 7.
 
 - **(a) Mix-step routing by op role.** In a mixed pass:
@@ -436,20 +458,55 @@ Rev. 4's "3 and 4" applied the MLA rule to GQA.
   Role is decided by op kind, not by name: the MLA module or its granular fallback inside `context_mla_block` / `generation_mla_block`, and the `*_dcp_*` collective kinds. It is derived in Rust at engine build and is not a compiled field (rev. 7.1). The reasons: a new field would change every spec's bincode, and an already-compiled MLA spec would otherwise stay unrouted. Non-attention ops (projections outside the module, MoE, norms, the logits) are unchanged. For a spec whose roles equal the name rule, which is every non-MLA-module spec, routing is a no-op.
   - **Aggregate mode** (no part (b) flag, so non-CP specs). Pass 2 prices the context module at the prefill shape and Pass 3 the generation module at the decode batch and mean KV. These are the same runtime contexts `get_mix_step_ops` already gives `context_attention` / `generation_attention`.
   - **Labeled residual, `mla_module_split_projection`.** The fused module bundles the projections (`q_a`, `q_b`, `kv_a`, the BMMs, `o_proj`) with attention. Pass 2 therefore charges them for the prefill rows and Pass 3 again for the decode rows, where vLLM reads those weights once per pass. The excess is bounded by the generation module at the smallest KV: ≤ 3.9 ms at B = 32 on Kimi TP8, ≈ 3% of the probe's mixed step. The impact note reports it, and the M1 mixed cells measure it.
-- **(b) vLLM row partition.** A4 reads the pinned schema's optional per-request lists `extend_lengths` and `past_kv_lengths` (`ScheduledRequestMetrics`), supplied by SpotLab's row transport (S1-RT). It refuses an A4 spec without them, and lists that disagree with the aggregates. It applies the rule above with threshold 512 (a compiled constant, checked against S1-T1 and the config dump).
-  - **Decode-path group**, N_dp query tokens. Single-token rows are priced by the generation module at the §4.2 encoded stripe. Multi-token rows (short extends, q ≤ 512) are priced by the **context module at (q, prefix = c)**: its BF16 rows at ISL ≤ 512 were collected on FA-MLA's decode-path kernel. Under DCP the prefix is the local stripe ⌈c/d⌉ at h·d heads, with the (c) correction. S1-T1 confirms that those rows carry a prefix axis. If they do not, the short-extend lookup is the generation module at batch = rows and KV = stripe, floored at the speed-of-light compute 4·q·⌈c/d⌉·h·d·576 / peak. The four DCP collectives are priced **once for the group**, over N_dp tokens. vLLM runs one varlen launch where A4 prices two lookups, so the group is labeled `mla_decode_path_split_sum`.
-  - **MHA group.** The context module, as AISim prices DCP1 prefill today. At d > 1, rows with past > 0 add AISim's aggregate `dcp_context_gather` (the gather approximation, below).
+- **(b) vLLM row partition** (flag on). A4 reads the pinned schema's optional per-request lists `extend_lengths` and `past_kv_lengths` (`ScheduledRequestMetrics`), supplied by SpotLab's row transport (S1-RT), and refuses a flagged spec without them.
+  - **List invariants (rev. 8, M1),** exact, because SpotLab sends true aggregates. S1-RT emits the prefill-bucket rows first, then the decode-bucket rows, each in `RankBatch` order. Then:
+    - both lists have length `num_prefill_requests + num_decode_requests`;
+    - Σ extend = `sum_prefill_tokens + num_decode_requests`;
+    - Σ past over the prefill-bucket rows = `sum_prefill_kv_tokens`;
+    - Σ (past + 1) over the decode-bucket rows = `sum_decode_kv_tokens`;
+    - every decode-bucket extend is 1.
+
+    Any violation is refused. A one-token prefill chunk stays in the prefill bucket of the aggregates (as `RankBatch::push` puts it), and the partition still classifies it by (q, past).
+  - **Partition** by the §4.3 rule with the threshold from `extra`, into three groups:
+    - **G1:** decode-path rows with q = 1;
+    - **G_se:** decode-path rows with q > 1;
+    - **G_mha:** MHA-path rows.
+  - **Dispatch over all passes (rev. 8, C2).** The pinned engine sends a pass to `get_mix_step_ops` only when it has both prefill and decode requests (`runtime.rs` ≈:4256-4360). That would skip Pass 3 for a pure short-extend pass. With the flag on, A4 dispatches on the groups instead:
+    - **G_se and G_mha both empty** (every row has q = 1): the existing pure-decode path (`generation_ops`, with its CUDA-graph MoE overlap), with G1's module at ⌈S/B⌉ (§4.2), (c), and the collectives;
+    - **G1 and G_se both empty** (pure MHA): the existing context path, unchanged;
+    - **otherwise,** including pure-prefill passes that contain short extends: A4's mix plan.
+      - Pass 1 runs the non-attention `context_ops` sequentially at the pass's total tokens. vLLM runs such passes with piecewise graphs, so there is no `generation_ops` overlap.
+      - Pass 2 runs G_mha (skipped if empty).
+      - Pass 3 runs G1 and G_se, with the four DCP collectives **once** over N_dp = Σq over G1 ∪ G_se.
+
+    `MixStepPlan::new` and `supports_mixed_ops` (`runtime.rs` ≈:642-670, ≈:1210-1240) use the same op-role predicate as (a), so `rank_operation_values`' slot folding stays aligned.
+  - **Memo key (rev. 8, C2).** `rank_memo`'s `RankKey` hashes only the five aggregates and `var_prefill_length`. With the flag on, it also carries a 64-bit digest of the two lists, so passes with equal totals but different row splits do not alias. The cached value is the pass report (part (e)), so a hit returns the same counts. Flag-off keys are unchanged.
+  - **G1:** the generation module at local KV ⌈S/B⌉ (§4.2), with (c).
+  - **G_se, cold rows (past = 0; rev. 8, C3).** The context module at (b = rows, isl = q, prefix = 0), queried at h heads (`MlaModuleOp::query_context` already uses h). Its BF16 rows at isl ∈ {1, 16, 32, 64, 128, 256, 512} are measured FA-MLA silicon. Under DCP the attention runs over the row's own new tokens, so the h-head table is used without (c). Labeled `mla_cold_short_context_table`.
+  - **G_se, warm rows (past > 0; rev. 8, C3).** The context module has **no prefix axis**: every BF16 row has `step = 0`, and a prefix query resolves to isl = q + c on the FLASH_ATTN branch. So it is not used. Over the r warm rows, with c_i = past_i + q_i and s′ = ⌈Σ_i⌈c_i/d⌉ / r⌉:
+    - **projections/BMMs** for Σq tokens: P = M_gen(b = Σq, h, s_min);
+    - **attention:** A = max( M̃_gen(b = r, s′) − M_gen(b = r, h, s_min), F ), where M̃ is the (c)-corrected h·d-head lookup (plain M_gen(h) at d = 1);
+    - **FLOP floor:** F = 2 · Σ_i q_i·⌈c_i/d⌉ · (h·d) · (576 + 512) / peak_bf16, the absorbed-MLA FLOPs as `perf_database/mla.rs` ≈:737 counts them. peak_bf16 is the system YAML's dense BF16 tensor peak. F is d-independent per rank, as the work is: each rank runs h·d heads over 1/d of the KV.
+    - T_se = P + A, labeled `mla_short_extend_composed`, plus `sol_floor` wherever F binds.
+    - This avoids pricing one token of projections (the generation module at b = rows) and q× KV reads (the generation module at b = Σq). M1's short-extend cells (T ∈ {64, 128, 512} on 131,072) gate it. V-SHARE reports any M_gen batch beyond the measured grid (Σq up to 512·r).
+  - **G_mha.** The context module, as AISim prices DCP1 prefill today. At d > 1, rows with past > 0 add AISim's aggregate `dcp_context_gather` (the gather approximation, below).
+  - vLLM runs G1 and G_se as one varlen launch where A4 prices separate lookups, so the decode-path group is labeled `mla_decode_path_split_sum`.
 - **(c) Module-head correction.** For a generation-module lookup at batch b and per-rank KV s′, with local heads h and gathered heads h·d:
-  - T = M(h·d, s′) − [M(h·d, s_min) − M(h, s_min)], floored at M(h, s′).
-  - s_min is the smallest measured sequence length. The bracket is the projection/BMM excess of the h·d-head lookup, measured where attention is negligible. The floor holds because attention at h·d heads cannot be cheaper than at h heads over the same KV.
+  - T = M(b, h·d, s′) − max(0, M(b, h·d, s_min) − M(b, h, s_min)), floored at M(b, h, s′). **All four terms share the batch b.**
+  - **s_min = 2** (rev. 8): the generation-module grid's smallest `seq_len` key. The loader indexes isl + step = 1 + 1 (`perf_database/mla.rs` ≈:1160), so s_min = 1 would extrapolate. A4 reads the smallest key from the loaded grid and asserts that it is 2 for the pinned data. The bracket is clamped at ≥ 0: one noisy negative bracket exists in `bfloat16/fp8_block` (h = 2, d = 2, b = 1). Gemini verified 0 negative brackets on all BF16/BF16 points, with the floor binding on 23–42% of points. The bracket is the projection/BMM excess of the h·d-head lookup, measured where attention is negligible. The floor holds because attention at h·d heads cannot be cheaper than at h heads over the same KV.
   - Labeled `dcp_module_heads_corrected`. It is a no-op at d = 1.
-  - S1-T1 also checks that the context module is looked up at h heads; if the pinned op uses h·d there too, the same correction applies.
+  - The context module is already looked up at h heads (`operators/mla.rs` ≈:225-257, verified by the review), so no correction applies there. S1-T1 records this.
 - **(d) Tests**, with standalone engine fixtures (hand-built `ForwardPassMetrics` with lists, no SpotLab pricer), at d ∈ {1, 2, 8}:
   - **Routing:** every compiled op is priced exactly once per mixed pass (an op-count ledger), and no MLA module op appears in Pass 1.
   - **Decode-KV sensitivity:** on a mixed pass, raising decode KV strictly raises the step time, at DCP1 and DCP2.
   - **Collectives:** the four `*_dcp_*` ops are non-zero on mixed and decode-only DCP2 passes, and absent at DCP1.
   - **Partition:** a 512-token extend with context is in the decode group; 513 is not; a cold 64-token row is in the decode group alone, and in the MHA group beside a 1,024-token row; a one-token prefill chunk with context is in the decode group.
-  - **Head correction:** the identity at d = 1; the floor; recomputation from the recorded lookups.
+  - **Head correction:** the identity at d = 1; the floor; the ≥ 0 clamp; s_min = 2; recomputation from the recorded lookups.
+  - **Dispatch (rev. 8):** a pure short-extend pass (one row, T = 64, past = 131,072) and a lone cold short row each take the mix plan, with non-zero DCP collectives at DCP2; an all-q = 1 pass takes the generation path; a pure-MHA pass is bit-identical to the flag-off context path.
+  - **Memo (rev. 8):** two passes with equal aggregates but different lists (e.g. two extends of 512 + 512 vs 64 + 960 on equal prefixes) price differently, and a repeated pass returns identical time and counts.
+  - **Short extends (rev. 8):** the cold rule hits the measured isl rows exactly; the warm rule's P, A and F are recomputed from the recorded lookups; F binds where expected.
+  - **Partition ordering (rev. 8, M4):** `[decode, cold 64, cold 1,024]` in both arrival orders gives S1-T1's recorded split.
+- **(e) Pass report (rev. 8, M2).** `Engine::forward_pass_report(&metrics) -> Result<PassReport>`. `PassReport` holds `time_ms`, plus, with the flag on, the counts: `g1_rows`, `se_cold_rows`, `se_warm_rows`, `mha_rows`, `cold_short_moved`, `head_corr_calls`, `head_corr_floored` and `se_floor_bound`. `forward_pass_time_ms` returns `report.time_ms`, so its signature and value are unchanged. The memo stores reports.
   - **Legacy identity:**
     - Every spec without MLA-module ops (GQA, DSA, DeepSeek-V4, GLM-5.3-Flash) prices bit-identically to unpatched AISim on the S1-T1 metric set.
     - MLA-module specs without the flag change only on mixed passes; their prefill-only and decode-only steps are bit-identical.
@@ -635,7 +692,7 @@ Each check names its owner WP and acceptance criterion. None can pass a wrong me
 
 | # | Check | What it can and cannot establish | Owner | Accept |
 |---|---|---|---|---|
-| V-INT | **DCP1 and plain-branch passes:** SpotLab `AisimPricer` vs one direct AIC `forward_pass_time_ms` on the same metrics. **Active DCP:** vs an **independently assembled** pair. The test computes c_i, S, t and f with its own brute-force rank map, builds both `ForwardPassMetrics` by hand (with the GQA lists), calls the engine directly twice, and weights the results | integration parity only | S1-R (active DCP: S1-DP) | bit-identical |
+| V-INT | SpotLab `AisimPricer` vs **one** direct AIC `forward_pass_report` call on the same `ForwardPassMetrics`. For active DCP, the metrics are built by hand: true aggregates plus lists, assembled independently from a brute-force token→rank map (rev. 8: single call; no encoded aggregate). Time and the A4 counts are compared | integration parity only | S1-R (active DCP: S1-DP) | bit-identical |
 | V-OPS | **Emitted-op audit** of every final artifact (S1-K2), against S1-T1's source-derived expectation. **MLA (slice 1):** A4's routing ledger (every op once per pass); the decode-path group checked exactly against vLLM (Q gather, FA-MLA over the stripe, the `ag_rs` combine, collectives once over N_dp); the partition on S1-T1's row fixtures; the head-correction inputs. The MHA path is checked exactly against **AISim's documented structure**, with vLLM's deviations listed rather than asserted equal: per-chunk padded gathers, `kv_b_proj` and merges (§4.3). **GQA (slice 1b):** the §10.0 op table per FA version. Also buffer sizes, dtypes and the stripe rules (§4.2) | structure only | S1-T2 | exact against the stated expectation |
 | V-SHARE | Measured, fallback and extrapolated shares at the actual lookup shapes, **including the §4.2 decode-path lookup, A4's short-extend and head-correction lookups**, the MLA warm-prefill lookups (§4.3), and in slice 1b both lookups of the difference rule (§10.0) | coverage honesty | S1-T2 | reported per tuple; Rv1 needs the report |
 | V-CAP | **Blocks:** the observed `num_gpu_blocks` vs SpotLab's `kv_blocks`, at the exact tuple and `gpu_memory_utilization`. **Tokens:** the logged "KV cache size: N tokens" is recomputed **from the observed block count** with vLLM's formula: `get_kv_cache_capacity`, `v1/core/kv_cache_utils.py` ≈:2300, i.e. ⌊num_blocks / ⌈max_memory_usage_bytes / page_size_bytes⌉ × max_model_len⌋. It must match the log exactly. SpotLab's predicted token figure (the same formula on predicted blocks) is reported beside it, not compared | capacity at that tuple only. #24864's 1,723,584 tokens is a reference point | S1-F3 | blocks ±5%; recomputed tokens = logged tokens, exactly |
@@ -689,7 +746,7 @@ A cell is feasible for a tuple iff every clause holds:
   - MLA (slice 1): decode uniform (including b = 1); decode ragged (equal-S); one-chunk warm prefill; multi-chunk warm prefill; warm short extend on each side of 512; mixed; decode-path mixed.
 
   A grid that leaves any class empty fails M1; it does not pass vacuously.
-- [approx] **Kimi on p5en:** ≈ 0.75 M tokens at DCP1 and ≈ 1.50 M at DCP2. At 250k, DCP1 fits b ≈ 2–3 and DCP2 ≈ 5–6. The shared set is about {1, 2}, and b_max(DCP2) is a capacity result. S1-F1 computes the exact sets from S1-K1.
+- **Kimi on p5en** (exact, `tools/validation/cp/mla_memory.py` at `B_phys` 16, no multicast; review-verified): 47,146 blocks = 754,336 tokens at DCP1, and 47,112 blocks = 1,507,584 tokens at DCP2. At 250k (with w + h_steps), b_max is 2 at DCP1 and 5 at DCP2, so the shared set is {1, 2}. S1-F1 recomputes these from S1-K1 and replaces the p5-era stub `tools/validation/cp/m1_grid.py`.
 - [approx] **Slice 1b, Qwen on p5:** the shared set at 250k is {1, 2, 3}, with b = 6 a DCP2 capacity result.
 - **Execution record.** Each required cell records:
   - executed = true;
@@ -762,7 +819,7 @@ dcp = 2            # optional; absent = 1. Aggregated role only in slice 1 (pref
 - **Legacy specs pass unchanged:** `dcp_size` is None and no `dcp` is declared, so the goldens are unaffected. S1-R's golden `--verify` confirms this.
 
 **Active DCP needs a tuple, everywhere.** Any role with dcp > 1 or a `cp_tuple` is refused unless **both** hold:
-- it has a `cp_tuple` naming a non-excluded row, plus `[engine.<role>] spec` and `systems`;
+- it has a `cp_tuple` naming a non-excluded row, plus an engine `spec` and `systems` (on `[engine]` for aggregated candidates, §9.1);
 - the binary was built with the `aisim` feature.
 
 The check runs in `RunConfig` validation, **before** `load_pricers`, and `spotlab-run`, `spotlab-run --check` and the planner's parity path all share it. It therefore cannot be bypassed by:
@@ -802,8 +859,8 @@ The check runs in `RunConfig` validation, **before** `load_pricers`, and `spotla
    - model `dcp_size`: None at d = 1, Some(d) otherwise; per-op `dcp_size` / `cp_size` as above;
    - tp, moe_ep and pcp;
    - quant modes (GEMM, KV, FMHA);
-   - `dcp_comm`, **derived from the emitted collective op kinds**, since it is not a field of `spec.engine`: `*_lse_all_gather` + `*_out_reduce_scatter` is `ag_rs`; an `*_out_all_to_all` op is `a2a` and is refused. In slice 1b, also `dcp_skip_rule`;
-   - the A4 flag (`mla_vllm_partition`, required on every slice-1 `cp_tuple` artifact, DCP1 included) and the A3 marker (slice 1b, GQA);
+   - `dcp_comm`, **derived from the emitted collective op kinds**, since it is not a field of `spec.engine`: at dcp > 1, `*_lse_all_gather` + `*_out_reduce_scatter` with no `*_out_all_to_all` is `ag_rs`, and an `*_out_all_to_all` op is `a2a` and is refused. At dcp = 1 there must be **zero** `*_dcp_*` ops (AISim emits none, `base.py` ≈:497). In slice 1b, also `dcp_skip_rule`;
+   - the A4 `extra` entries (`spotlab.mla_vllm_partition = "1"` and the threshold, required on every slice-1 `cp_tuple` artifact, DCP1 included, and absent otherwise) and the A3 marker (slice 1b, GQA);
    - **the compiled predictor identity:** `engine.system_name`, `backend` and `backend_version` must equal `artifact.aisim_system`, `artifact.aisim_backend` and `artifact.aisim_backend_version`.
 
    S1-K1 lists the keys the decoded spec exposes. Keys it does not expose are pinned by the digest alone, and that list is recorded in the schema.
@@ -847,8 +904,12 @@ S1-F3 checks every run-class and launch-class key of both rows against the dump.
 - **Roofline.** A CP role without a spec.
 
 **DCP1 baseline inside a CP comparison.**
-- When an experiment declares a CP axis, the planner binds **every** candidate of that axis, DCP1 included, to its own `cp_support` row (`dcp = 1`) and writes `cp_tuple` into its `[engine.<role>]`. That subjects the baseline to the same digest and tuple checks.
-- Its compiled `.bin` is a dcp = 1 spec (`dcp_size = None`) **with the A4 flag**, so its bytes and digest differ from the legacy artifact's by design: both sides of a CP comparison are priced by the same patched graph. The run config also differs (the added `cp_tuple` key), so its `run_id` and `candidate_id` differ from a legacy run of the same shape. That is intended: it is a different experiment.
+- When an experiment declares a CP axis, the planner binds **every** candidate of that axis, DCP1 included, to its own `cp_support` row (`dcp = 1`) and writes `cp_tuple` into `[engine]` (slice 1 is aggregated; §9.1). That subjects the baseline to the same digest and tuple checks.
+- Its compiled `.bin` is a dcp = 1 spec (`dcp_size = None`) **with the A4 flag**, so its bytes and digest differ from the legacy artifact's by design: both sides of a CP comparison are priced by the same patched graph. The run config also differs (the added `cp_tuple` key):
+  - `run_id` hashes the whole run config (`manifest.rs`), so it differs automatically.
+  - **`candidate_id` (rev. 8, M3).** Rust `manifest::candidate_id` and Python `_id_table` (`tools/planner/plan/candidates.py`) hash `[candidate]`, `[roles.*.spec]` and `[policy]`, not `[engine]`. So both are extended the same way: when `[engine].cp_tuple` is present, it is inserted as `candidate.cp_tuple` before hashing, exactly as `spec` is today. Absent, nothing changes, so every non-CP id stays byte-identical. `runner.py`'s Rust/Python parity check covers it, and S1-P and S1-R each carry a test.
+
+  That is intended: the baseline is a different experiment and must not collide with a legacy candidate of the same shape.
 - Runs from specs with no CP axis carry no `cp_tuple` and keep every legacy byte (§9.4).
 
 ### 9.4 Identity contracts (exact)
@@ -856,14 +917,14 @@ S1-F3 checks every run-class and launch-class key of both rows against the dump.
 | Artifact | Contract |
 |---|---|
 | The 13 golden run dirs (`spotlab/tests/golden.rs` core files; `commits`, `il_patches`, `relocated` volatile) | **byte-identical**; `tools/goldens/capture.sh --verify` in every Rust WP |
-| Compiled specs **without** a `cp_tuple` (every legacy spec), through the real compiler entry point (`tools/coverage/coverage.py` compile path) | byte-identical; AIC `dcp_size` stays `None` (an explicit 1 selects different FPM cells), and the A4 flag stays false. The DCP1 baseline of a CP axis is compiled **with** A4 and has its own digest (§9.3) |
-| `run.toml`, `candidate_id`, `run_id`, planner keys for specs with no CP axis | byte-identical (no `dcp`, no `cp_tuple`). Inside a declared CP axis the DCP1 baseline carries `cp_tuple` and gets new ids by design (§9.3) |
+| Compiled specs **without** a `cp_tuple` (every legacy spec), through the real compiler entry point (`tools/coverage/coverage.py` compile path) | byte-identical; AIC `dcp_size` stays `None` (an explicit 1 selects different FPM cells), and `EngineConfig.extra` carries no A4 entries; the schema version stays 30. The DCP1 baseline of a CP axis is compiled **with** the A4 entries and has its own digest (§9.3) |
+| `run.toml`, `candidate_id`, `run_id`, planner keys for specs with no CP axis | byte-identical (no `dcp`, no `cp_tuple`). Inside a declared CP axis the DCP1 baseline carries `cp_tuple` and gets a new `run_id` and, through the rev-8 `candidate_id` rule, a new `candidate_id` (§9.3) |
 | `shapes.parquet`, `candidates.parquet` for specs declaring no CP axis | byte-identical: the `<role>_dcp`, `<role>_cp_tuple`, `<role>_timing_label` columns are emitted **only** when a CP axis is declared |
 | `spec_hash` | raw-file hash, unchanged for untouched files. An edited spec with explicit default CP keys gets a new hash (documented, by design) |
 | `sizing.json` pins | invalidated by any new binary or commit **by design**; re-run `size` |
 | `env_id` | unchanged (CP is not in environment/lifecycle/network/provider) |
 | outputs.v1 (schemas §6.7) | **no change**: no parallelism columns; worker ids stay replica leaders |
-| `manifest.json` | `cp = {role: {dcp, cp_tuple, b_phys, b_sched, timing_label, approx, patches, artifact_bin_sha256, aisim_data_rev, counters}}`, emitted iff some role has dcp > 1 **or** a `cp_tuple` (rev. 7, M3), so DCP1 baselines carry it and runs without a CP axis keep every byte. `counters` = {`passes`, `mixed_passes`, `decode_path_rows`, `short_extend_rows` (decode-path rows with q > 1), `mha_rows`, `cold_short_rows_moved` (cold q ≤ 512 rows sent to the MHA path by a long row), `head_correction_floored`, `bracket_checks`} |
+| `manifest.json` | `cp = {role: {dcp, cp_tuple, b_phys, b_sched, timing_label, approx, patches, artifact_bin_sha256, aisim_data_rev, counters}}`, emitted iff some role has dcp > 1 **or** a `cp_tuple` (rev. 7, M3), so DCP1 baselines carry it and runs without a CP axis keep every byte. `counters` = {`priced_passes`, `mix_plan_passes`, `g1_rows`, `se_cold_rows`, `se_warm_rows`, `mha_rows`, `cold_short_moved` (cold q ≤ 512 rows sent to the MHA path by a long row), `head_corr_calls`, `head_corr_floored`, `se_floor_bound`}. **Source (rev. 8, M2):** A4's `PassReport` (§4.3 (e)). The bound `AisimPricer` accumulates reports into atomic counters. IL's `StepPricer` trait gains a default method `fn cp_counters(&self) -> Option<CpCounters> { None }`; it is an IL patch with no behaviour change for other pricers. The driver reads it per role at run end. Counts are per pricer call, not per simulated step |
 
 ### 9.5 Existing rows
 
@@ -888,7 +949,7 @@ S1-F3 checks every run-class and launch-class key of both rows against the dump.
   - That is below the ≈ 12.6 GB a 262k BF16-KV sequence needs at DCP1.
   - DCP2 therefore admits contexts that DCP1 cannot, which is what the experiment measures.
 - **Why it is needed.** GQA is the second family that vLLM DCP serves, so slice 1b is needed eventually, but it is off the slice-1 critical path.
-- **Shared with slice 1:** S1-C, S1-K, S1-RT (row transport), S1-A4's routing mechanism, S1-DP (with the GQA stripe rule ⌈(k−1)/d⌉, §4.2), S1-R and the binding contract (§9.3).
+- **Shared with slice 1:** S1-C, S1-K, S1-RT (row transport), S1-A4's routing mechanism, the §4.2 stripe rule (computed inside A3 from its lists, GQA c = past, i.e. ⌈(k−1)/d⌉), S1-DP's pricer path, S1-R and the binding contract (§9.3).
 
 #### 10.0.1 The FlashAttention DCP graph and patch A3 (rev. 5 §4.3, amended)
 
@@ -930,7 +991,7 @@ S1-F3 checks every run-class and launch-class key of both rows against the dump.
 | # | Op | Shape / buffer | Priced by |
 |---|---|---|---|
 | 1 | `q_all_gather` | in N·h·hd, gathered N·h·d·hd; comm dtype | NCCL table |
-| 2a | context attention, decode rows | B rows, h·d heads, query length 1; local KV ⌈S/B⌉ from the §4.2 encoding | generation table |
+| 2a | context attention, decode rows | B rows, h·d heads, query length 1; local KV ⌈S/B⌉ computed from the lists (§4.2) | generation table |
 | 2b | context attention, warm prefill rows W | \|W\| rows, h·d heads; mean T̄_W new tokens against mean local L̄_W = mean ⌈P_j/d⌉; **non-causal** | **`noncausal_by_difference`** (below) |
 | 3 | `lse_all_gather` | N·h·d per rank; FP32 (AIC: two half slots) | NCCL table |
 | 4 | `lse_correct` | N·h·d·hd elementwise | elementwise |
@@ -955,7 +1016,7 @@ S1-F3 checks every run-class and launch-class key of both rows against the dump.
 
 **A3 tests.** Each test checks the emitted ops and dtypes per layer, using **standalone engine fixtures** with hand-built metrics. The same cases are rerun through `AisimPricer` in S1b-INT. Expectations come from S1b-T1's source-derived fixtures for **FA3 and FA2**, including the FA2 split.
 - **Cold-only pass:** plain branch, with no collectives and no merge. Under `dcp_skip_rule = "never"` it takes the DCP branch with zero-length context.
-- **Decode-only pass:** DCP branch; GQA stripe ⌈(k−1)/d⌉ through the §4.2 encoding; new-token attention at KV 1; merge present.
+- **Decode-only pass:** DCP branch; GQA stripe ⌈(k−1)/d⌉ computed by A3 from the lists (§4.2); new-token attention at KV 1; merge present.
 - **Zero-context decode:**
   - all decode rows at k = 1 → plain branch;
   - one k = 1 row beside a row with context → DCP branch. The k = 1 row is counted in N but contributes nothing to 2a.
@@ -980,7 +1041,7 @@ S1-F3 checks every run-class and launch-class key of both rows against the dump.
   - A one-token prefill chunk is therefore a decode row in both vLLM and A3, with past = its prefix.
 - **True totals vs the synthetic endpoint.**
   - B, N, launch membership and the list/aggregate consistency checks use the true per-row lists.
-  - Only op 2a's KV comes from the synthetic §4.2 mean ⌈S/B⌉. It is checked only by the bracket B·(⌈S/B⌉ − 1) < S ≤ B·⌈S/B⌉.
+  - Only op 2a's KV is synthetic: the §4.2 mean ⌈S/B⌉, computed by A3 from the true lists (rev. 8; there is no encoded aggregate and no bracket).
   - Zero-context rows are never dropped from B. Example: `[1,3]` at DCP2 has c = [0, 2], S = 1, B = 2, so ⌈S/B⌉ = 1.
 - **No zero endpoint (rev. 7).** On the DCP branch some row has context, so S ≥ 1 and ⌈S/B⌉ ≥ 1. Rev. 6's `zero_endpoint_bound` existed only for the interpolation's t = 0 endpoint and is withdrawn.
 - **Launch membership vs KV work.**
@@ -1007,7 +1068,7 @@ S1-F3 checks every run-class and launch-class key of both rows against the dump.
 | S1b-C | Qwen `cp_support` rows (p5, p5en, g6e) | S |
 | S1b-T1 | FA3/FA2 source fixtures, the skip rule, the decode threshold | S–M |
 | S1b-A3 | AIC patch: the pass-wide path, standalone fixtures | L |
-| S1b-DP | Enable the GQA stripe rule and lists in S1-DP | S |
+| S1b-DP | Enable the GQA family in A3's stripe rule and S1-DP's oracle | S |
 | S1b-K2 | Final Qwen artifacts with A1 + A3 | S |
 | S1b-INT | Real-pricer integration gate | S |
 | S1b-T2 | Final timing audit | M |
@@ -1102,17 +1163,17 @@ Sizes: S ≤ 0.5 agent-day, M 0.5–1.5, L > 1.5. Each WP gets an adversarial re
 | **Rv0** | — | Confirm review of **rev. 7** | — | S | — |
 | **S1-M** | Py | Kimi-K2.5 IL row (`b_phys` 16, the default; the catalog entry exists); per-token latent bytes per rank | KV-per-token cross-check vs AIC | S | — (prep) |
 | **S1-C1** | data | Rewrite `cp_support.toml` to the §6 schema: Kimi DCP{1,2,4,8} FA-MLA rows, `launch_env`, DeepSeek-V3 rows `excluded`; evidence; key classes; `row_digest` (excluding `evidence`) | schema lint | S | — (prep) |
-| **S1-C2** | Py + Rust | Loaders; fail-closed matching; key classes; `row_digest`; trusted `artifact.*`; slice-1 hard requirements | CLI parity and key-mutation sweep | M | Rv0, S1-C1 |
-| **S1-T1** | Py | Source-derived MLA expectations for FA-MLA: decode ops; prefill backend; the row partition (threshold 512 at both widths, reorder/split rule, row fixtures); the context module's prefix axis at ISL ≤ 512; context-module head count; chunk count per width; the deviation list | fixtures reviewed against vLLM and AISim source | S–M | — (prep) |
-| **S1-A4** | Rust (+ Py flag) | **AISim patch A4** (§4.3): (a) routing by op role (from op kind), **enabled for every MLA spec, CP or not** (OQ 13), on both mixed-step paths, in aggregate mode when the flag is off; (b) per-row partition from the lists, the short-extend rule, collectives once over N_dp; (c) the module-head correction; compiler flag `mla_vllm_partition` for (b) and (c) only. **Also (rev. 7.1):** (i) re-capture any golden whose fixture uses an MLA-module spec; only those fixtures may change, and every other fixture stays byte-identical (`tools/goldens/capture.sh --verify`). The expected set is empty today (§9.5). (ii) An **impact note**: old vs new step times on the probe cells for Kimi-K2.5 and DeepSeek-V3, with the `mla_module_split_projection` residual. (iii) `mix_routing_probe.py` as a **regression test** (§4.3 (d)) | §4.3 (d) standalone fixtures, including the regression probe; non-MLA bit-identity; MLA pure-phase bit-identity | **L** | Rv0, S1-T1 |
-| **S1-RT** | Rust (IL + pricer) | Row transport: per-row `(new, past)` in `RankBatch` → `AisimPricer` → `extend_lengths` / `past_kv_lengths`, for `cp_tuple` roles only | list/aggregate consistency; one-token chunks; **13 goldens `--verify`** | M | Rv0 |
-| **S1-K1** | Py | Compiler entry for MLA dcp specs (A1 + A4 flag); integer-block capacity from itemized weights (§5), with `B_phys` in the helper; the negative test against AISim's `num_gpu_blocks`; legacy byte identity; the keys the decoded spec exposes; the closure layout (§9.3) | legacy byte identity; capacity golden per tuple | M | S1-M (capacity, legacy and closure work is prep) |
+| **S1-C2** | Py + Rust | Loaders; fail-closed matching; key classes; `row_digest`; trusted `artifact.*`; slice-1 hard requirements | CLI parity and key-mutation sweep | M | S1-C1 (**released**) |
+| **S1-T1** | Py | Source-derived MLA expectations for FA-MLA: decode ops; prefill backend; the row partition (threshold 512 at both widths, reorder/split rule, row fixtures, **including `[decode, cold 64, cold 1,024]` in both arrival orders**, rev. 8 M4); record that the context module has no prefix axis and is looked up at h heads; the generation grid's smallest `seq_len` (2); chunk count per width; the deviation list | fixtures reviewed against vLLM and AISim source | S–M | — (prep; **priority**, feeds S1-A4) |
+| **S1-A4** | Rust (+ Py flag) | **AISim patch A4** (§4.3): (a) routing by op role (from op kind), **enabled for every MLA spec, CP or not** (OQ 13), on both mixed-step paths, in aggregate mode when the flag is off. **Flagged by `EngineConfig.extra` entries (rev. 8), no `OpSpec` or schema change:** (b) list invariants, partition, all-pass group dispatch, the list digest in `rank_memo`'s key, the §4.2 stripe, the cold and warm short-extend rules, collectives once over N_dp; (c) the head correction (s_min = 2, clamp); (e) `forward_pass_report`. **Also (rev. 7.1):** (i) re-capture any golden whose fixture uses an MLA-module spec; only those may change, every other fixture stays byte-identical (`tools/goldens/capture.sh --verify`), and the expected set is empty today (§9.5); (ii) an **impact note**: old vs new step times on the probe cells, with the `mla_module_split_projection` residual; (iii) `mix_routing_probe.py` as a **regression test** | §4.3 (d) standalone fixtures, including the probe, dispatch, memo, short-extend and ordering tests; legacy compile bytes and pre-patch `.bin` load; non-MLA bit-identity; MLA pure-phase bit-identity | **L** | Rv0 (rev. 8), S1-T1 |
+| **S1-RT** | Rust (IL + pricer) | Row transport: per-row `(new, past)` in `RankBatch` → `AisimPricer` → `extend_lengths` / `past_kv_lengths`, for `cp_tuple` roles only. **List order (rev. 8):** prefill-bucket rows, then decode-bucket rows, each in `RankBatch` order, so that §4.3's invariants are exact. One-token prefill chunks stay in the prefill bucket | the §4.3 list invariants; one-token chunks; **13 goldens `--verify`** | M | — (**released**) |
+| **S1-K1** | Py | Compiler entry for MLA dcp specs (A1 + A4 `extra` entries, only for `cp_tuple` artifacts); integer-block capacity from itemized weights (§5), with `B_phys` in the helper; the negative test against AISim's `num_gpu_blocks`; legacy byte identity (`extra` untouched); the keys the decoded spec exposes; the closure layout (§9.3) | legacy byte identity; capacity golden per tuple | M | S1-M (capacity, legacy and closure work is prep) |
 | **S1-F1** | Py + ops | Predicate (rev. 6 clauses, lcm 32, fresh prefill requests per mixed step); grid (b_max; equal-S pairs with per-step recheck; b = 1 decode; one- and two-chunk warm cells; short extends 64–1,024 on 131,072; decode-path mixed cells); benchmark script with `launch_env` and the effective-config dump; `m1_record` schema with per-pair records | predicate unit tests; non-empty-class check | M | — (prep) |
-| **S1-DP** | Rust (pricer) | The §4.2 one-call encoding (`dcp_stripe_ceil_mean`) over the decode-path group, MLA stripe rule (the GQA rule sits behind a refused flag until slice 1b) | §4.2 tests; active-DCP V-INT | S–M | S1-RT, S1-A4; final tests on S1-K2 |
+| **S1-DP** | Rust (pricer) | Rev. 8: the SpotLab side only. For `cp_tuple` roles, one `forward_pass_report` call per pass with true aggregates and lists; accumulate the counts; an independent Rust oracle of the partition and the §4.2 stripe, checked against A4's counts. The stripe itself is computed in A4 | §4.2 tests (S1-DP part); active-DCP V-INT | S | S1-RT, S1-A4; final tests on S1-K2 |
 | **S1-K2** | Py | Final artifacts (A1 + A4), with no embedded `systems_path` and no external data; trusted `.bin` and closure digests written into the rows | reproducible from a clean compile | S | S1-C2, S1-K1, S1-A4 |
 | **S1-T2** | Py | Final audit: V-OPS (A4 ledger, decode-path group exact, MHA path against the deviation list) and V-SHARE, including head-correction and short-extend lookups | exact against the stated expectation; share report | M | S1-K2, S1-DP, S1-T1 |
-| **S1-P** | Py | Planner: `dcp` axis (aggregated only), feasibility gates (§7), admissible-workload rule, static migration drop, conditional Parquet columns, keys on `[engine]` and omitted at default | v2/v3 specs without CP plan byte-identically; enumeration fixture | M | S1-C2, S1-K1 |
-| **S1-R** | Rust (driver) | `validate_run_artifacts`; `spotlab-run --check`; constructor guard and `from_bound` (closes `--mode ff`); declared = compiled DCP with `cp_size.unwrap_or(1)` and per-op checks; `dcp_comm` from op kinds; whole-subtree closure; predictor identity; external-data refusal; `manifest.cp` rule and counters | unit tests per rule; V-INT; §9.3 negative tests, including `--mode ff`, `--check` and `--no-default-features`; **13 goldens `--verify`** | L | S1-C2, S1-K2, S1-DP |
+| **S1-P** | Py | Planner: `dcp` axis (aggregated only), feasibility gates (§7), admissible-workload rule, static migration drop, conditional Parquet columns, keys on `[engine]` and omitted at default; **`_id_table` folds `cp_tuple` into `candidate_id` (rev. 8, §9.3)** | v2/v3 specs without CP plan byte-identically; enumeration fixture; Rust/Python id parity with and without `cp_tuple` | M | S1-C2, S1-K1 |
+| **S1-R** | Rust (driver) | `validate_run_artifacts`; `spotlab-run --check`; constructor guard and `from_bound` (closes `--mode ff`); declared = compiled DCP with `cp_size.unwrap_or(1)` and per-op checks; `dcp_comm` from op kinds (zero `*_dcp_*` at dcp = 1); whole-subtree closure; predictor identity; A4 `extra` entries; external-data refusal; `manifest::candidate_id` folds `cp_tuple`; `manifest.cp` rule and counters via IL `StepPricer::cp_counters` | unit tests per rule; V-INT; §9.3 negative tests, including `--mode ff`, `--check` and `--no-default-features`; **13 goldens `--verify`** | L | S1-C2, S1-K2, S1-DP |
 | **S1-E** | Rust tests | End to end, Kimi DCP2: cached prefix + partial final block at `B_sched` 32; uneven decode batches; a short extend and a cold short row on each side of the partition; kill/recompute accounting; matched-load fixture (§12) | hand-computed expectations | S–M | S1-R, S1-P |
 | **S1-F2** | ops | M1 session: Kimi DCP1 vs DCP2 on p5en, FA-MLA, direct gathers off, ≈ 2–3 h. **Budget to be decided later by the owner** | all required cells executed; config dumps | S + compute | S1-F1, S1-K1 |
 | **S1-F3** | Py | Predictions from the final predictor on the recorded grid; V-CAP; launch-evidence checks; per-pair records; promotion | §8 criteria | S | S1-F2, S1-K2, S1-DP, S1-R |
@@ -1123,19 +1184,19 @@ S1-G (the MLA audit) is done: `docs/design/cp_mla_audit.md`, folded in by rev. 7
 
 **Critical path:**
 - Rv0 → S1-A4 (L) → S1-K2 → S1-R → S1-E → Rv1.
-- S1-RT and S1-C2 run beside S1-A4. S1-DP needs S1-RT and S1-A4 and runs beside S1-K2. S1-T2 and S1-P run beside S1-R.
+- S1-RT and S1-C2 start now (released) and run beside S1-A4. S1-DP (now S) needs S1-RT and S1-A4 and runs beside S1-K2. S1-T2 and S1-P run beside S1-R.
 - The preparation wave (S1-M, S1-C1, S1-K1, S1-T1, S1-F1) overlaps Rv0. S1-T1 feeds S1-A4, so it goes first.
 - S1-F2 can run once S1-F1 and S1-K1 exist and the owner releases the budget. S1-F3 waits for the final predictor.
 
 **Re-estimate:**
-- **Total:** ≈ **14–17 agent-days**. Rev. 6 estimated 11–13. Rev. 7 adds A4 (L), moves row transport in from slice 1b (M), and extends S1-R (`--check`, constructor guard), S1-T1 and S1-F1. The S1-DP simplification saves a little.
-- **Critical path:** ≈ 8 agent-days, or ≈ 6–7 calendar days in waves.
+- **Total:** ≈ **15–18 agent-days**. Rev. 6 estimated 11–13. Rev. 7 adds A4 (L), moves row transport in from slice 1b (M), and extends S1-R (`--check`, constructor guard), S1-T1 and S1-F1. Rev. 8 grows A4 within L (all-pass dispatch, memo key, short-extend rules, report API) and shrinks S1-DP to S.
+- **Critical path:** ≈ 8.5 agent-days, or ≈ 7 calendar days in waves.
 - **Excluded:** M1 compute and S1-MC (conditional, +1–1.5 agent-days).
 - **Later:** slice 1b adds ≈ 3.5–4.5 agent-days (§10.0.3).
 
 **Scheduling.**
-- **May start now:** S1-M, S1-C1, S1-T1, S1-F1, and S1-K1's capacity, legacy-byte and closure work.
-- **Held until Rv0 on rev. 7:** S1-A4, S1-RT, S1-C2, S1-DP, S1-K2, S1-T2, S1-P, S1-R, S1-E, S1-F3 and Rv1.
+- **May start now:** S1-M, S1-C1, S1-T1 (priority), S1-F1, S1-K1 (capacity, legacy-byte and closure work; the `extra` key names are now fixed), and, per Gemini's rev-7 verdict, **S1-C2 and S1-RT**. S1-RT follows rev. 8's list order (§4.3).
+- **Held until Rv0 on rev. 8:** S1-A4, S1-DP, S1-P (only for the `candidate_id` rule), S1-K2, S1-T2, S1-R, S1-E, S1-F3 and Rv1.
 - **Held for the owner's budget decision:** S1-F2.
 
 **By language.**
@@ -1195,7 +1256,7 @@ S1-G (the MLA audit) is done: `docs/design/cp_mla_audit.md`, folded in by rev. 7
 12. **Kimi-K2.5 vs DeepSeek-V3.** *Resolved:* Kimi (G-KIMI (i)–(ii) pass, `cp_mla_audit.md`).
 13. **A4 for every MLA spec?** *Resolved (owner, rev. 7.1):* **A4's routing fix, part (a), applies to every MLA spec, not only `cp_tuple` artifacts.** The probe confirmed C1 on non-CP Kimi-K2.5 and DeepSeek-V3 (§4.3). Parts (b) and (c) stay on `cp_tuple` artifacts. The `aisim_mix_routing_pinned` label is removed. S1-A4 re-captures any affected golden (none today), writes the impact note and keeps the probe as a regression test (§11.1).
 14. **Decode backend: FLASH_ATTN_MLA vs FlashMLA** (audit D1). *Default (rev. 7):* FLASH_ATTN_MLA. It is vLLM's default, matches AISim's BF16 data, and has the same partition at both widths; its short-extend risk is modeled by A4 and measured in M1. *Alternative:* the audit's FlashMLA pin (block 64, threshold 128 → 1 under DCP), labeled `mla_kernel=flash_attn_mla_data`. **Owner may override.**
-15. **One-call decode encoding** (§4.2, `dcp_stripe_ceil_mean`), replacing the two-endpoint interpolation. *Default:* adopted, on the C4 bound (< 1 token per row). *Alternative:* keep the interpolation (two calls per DCP pass).
+15. **One-call decode stripe** (§4.2, `dcp_stripe_ceil_mean`; computed inside A4/A3 from the lists since rev. 8), replacing the two-endpoint interpolation. *Default:* adopted, on the C4 bound (< 1 token per row). *Alternative:* keep the interpolation (two calls per DCP pass).
 16. **Direct NVLS DCP gathers off for M1** (audit D2). *Default:* off, to match AISim's NCCL pricing; vLLM's default (on) is sensitivity S-3, unmeasured.
 
 ---
@@ -1319,3 +1380,21 @@ S1-G (the MLA audit) is done: `docs/design/cp_mla_audit.md`, folded in by rev. 7
 - **Role-routed estimate.** Moving the modules to their passes prices Kimi's mixed step at 1.03×, 1.10×, 1.35× and 2.22× the pinned value at 1k, 16k, 64k and 256k (DeepSeek-V3: 1.03×–1.81×).
 - **Decision.** The owner extended A4 part (a) to every MLA spec, and the `aisim_mix_routing_pinned` label is removed. Parts (b) and (c) keep their rev. 7 scope: (c) is the identity at d = 1, and (b) was not probed.
 - **Inventory.** No golden, experiment or reported result uses an affected spec (§9.5).
+
+**Rev. 8 rows: Gemini's confirmation review of rev. 7 (2c68df4).** Its verdict released S1-C2 and S1-RT and held the rest for rev. 8.
+
+| Finding | Accepted? | Resolution |
+|---|---|---|
+| **C1** An op-role field or an unguarded flag in `OpSpec`/`EngineConfig` breaks bincode (positional; schema version 30) and legacy bytes | **Yes.** Half resolved by rev. 7.1: role comes from op kind, with no `OpSpec` change and no schema bump. Rev. 8 resolves the flag half | The (b)/(c) flag and the threshold are `EngineConfig.extra` entries (`spotlab.mla_vllm_partition`, `spotlab.mla_decode_threshold`), following AISim's `fpm_execution_profile` precedent. They are written only for `cp_tuple` artifacts; unknown `spotlab.*` keys are refused. Tests: legacy compile bytes unchanged, and pre-patch `.bin` files load (§4.3) |
+| **C2** Pure-prefill passes bypass the decode path (`has_prefill && has_decode` gate); `rank_memo` ignores the lists | **Yes** | With the flag on, A4 dispatches on the post-partition groups for every pass. Only all-q = 1 passes keep the `generation_ops` path; pure-MHA passes keep the context path. `MixStepPlan::new` and `supports_mixed_ops` share the role predicate. `RankKey` carries a list digest, and the memo stores pass reports. Tests for dispatch and memo aliasing (§4.3 (b), (d)) |
+| **C3** Short-extend pricing: the context module has no prefix axis, and the fallback undercounts projections and has a wrong FLOP floor | **Yes** | Cold short rows use the measured prefix-0 FA-MLA context rows (`mla_cold_short_context_table`). Warm short extends use T = M_gen(Σq, h, s_min) + max(M̃_gen(r, s′) − M_gen(r, h, s_min), F), with F the absorbed-MLA FLOPs 2·Σq·⌈c/d⌉·h·d·1088 / peak (`mla_short_extend_composed`; M1 short-extend cells gate it) (§4.3) |
+| **M1** The §4.2/§4.3 seam (per-token S/B, encoded aggregate vs list checks, one-token prefill chunks) and a stale two-call V-INT | **Yes** | The stripe is computed inside A4 over q = 1 decode-path rows, per row (§4.2). SpotLab sends true aggregates, and the list invariants are exact, with a fixed list order (S1-RT). V-INT is one `forward_pass_report` call. S1-DP shrinks to the pricer path plus an independent oracle (S) |
+| **M2** No AISim → SpotLab counter API | **Yes** | `Engine::forward_pass_report` → `PassReport` (time + counts; memoized). IL `StepPricer::cp_counters()` is a default method. The driver writes `manifest.cp.counters`; `bracket_checks` is dropped, since there is no bracket now (§4.3 (e), §9.4) |
+| **M3** The `candidate_id` claim is wrong (ids skip `[engine]`); stale `[engine.<role>]` references | **Yes** | Rust `manifest::candidate_id` and Python `_id_table` insert `candidate.cp_tuple` when `[engine].cp_tuple` is present; otherwise nothing changes. `run_id` already differs. Parity tests are in S1-P and S1-R. References fixed (§9.3, §9.4) |
+| **M4** The cold-short ordering case is unverified | **Yes** | The clause is marked provisional. S1-T1 pins `[decode, cold 64, cold 1,024]` in both arrival orders from `utils.py@v0.32.0`; A4 implements the recorded rule, with a test (§4.3) |
+| Minor: A4(c) needs s_min = 2 and a non-negative bracket | **Yes** | s_min = 2 is read from the grid and asserted; all four terms share b; the bracket is clamped at ≥ 0 (§4.3 (c)) |
+| Minor: the context module already uses h heads | Noted | No correction there; S1-T1 records it |
+| Minor: `dcp_comm` at dcp = 1 | **Yes** | Zero `*_dcp_*` ops are required at dcp = 1 (§9.3) |
+| Minor: exact capacity and b_max | **Yes** | 47,146 / 47,112 blocks; 754,336 / 1,507,584 tokens; b_max 2 / 5 at 250k; the `m1_grid.py` stub is replaced by S1-F1 (§8) |
+| Minor: closure verified | Noted | Unchanged |
+| WP verdicts | **Adopted** | Released now: S1-C2 and S1-RT (with rev. 8's list order), beside the prep WPs. Held for the rev-8 confirm review: S1-A4, S1-DP, S1-P, S1-K2, S1-T2, S1-R, S1-E, S1-F3, Rv1. Effort ≈ 15–18 agent-days, critical path ≈ 8.5 (§11.1) |
