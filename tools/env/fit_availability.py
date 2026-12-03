@@ -7,7 +7,14 @@ do not extend it. An open spell at trace end is right-censored.
 The lognormal likelihood assumes a uniform kill phase within its bin,
 independent of duration D. Then P(K=k | D=d) is tent(d/gap - k).
 The likelihood conditions on K >= 1, and censoring at k contributes P(K>k)
-under that conditioning. Both bootstrap procedures resample observed spells.
+under that conditioning. Zero-tick censored spells provide no information
+and are excluded from the fitted sets, including censored_s and both bootstraps.
+
+The default 1000 lognormal bootstrap refits per set take about 3 minutes for
+the standard trace run. diagnostics.predictive_check is empty unless
+--predictive-check is supplied. LOAO, KM median and ln_mean_ci are not emitted.
+diagnostics.lognormal_ci is an extra key. Consumers must treat diagnostics as
+opaque.
 
 Usage: python -I tools/env/fit_availability.py data/raw/skypilot-repo output.json
 """
@@ -170,6 +177,7 @@ def bootstrap_lognormal(spells, gap, rng, resamples):
 
 
 def describe(spells, gap, rng, empirical_resamples, lognormal_resamples):
+    spells = [(k, censored) for k, censored in spells if not censored or k > 0]
     completed = np.array([k * gap for k, censored in spells if not censored])
     right = np.array([k * gap for k, censored in spells if censored])
     mu, sigma = fit_lognormal(spells, gap)
@@ -186,12 +194,25 @@ def describe(spells, gap, rng, empirical_resamples, lognormal_resamples):
     return params, empirical_ci, bootstrap_lognormal(spells, gap, rng, lognormal_resamples)
 
 
+def describe_sets(spell_sets, gap, seed, empirical_resamples, lognormal_resamples):
+    sets, empirical_ci, lognormal_ci = {}, {}, {}
+    for name, spells in spell_sets.items():
+        # Use the UTF-8 bytes as a stable spawn key independent of set order.
+        sequence = np.random.SeedSequence(seed, spawn_key=tuple(name.encode("utf-8")))
+        rng = np.random.default_rng(sequence.spawn(1)[0])
+        try:
+            sets[name], empirical_ci[name], lognormal_ci[name] = describe(
+                spells, gap, rng, empirical_resamples, lognormal_resamples)
+        except ValueError as error:
+            raise ValueError(f"{name}: {error}") from error
+    return sets, empirical_ci, lognormal_ci
+
+
 def build_params(root, *, empirical_resamples=4000, lognormal_resamples=1000,
                  seed=7, predictive_check=None):
     """Fit the primary trace per AZ and pooled, and construct the v3 JSON object."""
     if empirical_resamples < 1 or lognormal_resamples < 1:
         raise ValueError("bootstrap resample counts must be positive")
-    rng = np.random.default_rng(seed)
     root = Path(root)
     traces = sorted((root / PRIMARY).glob("*.json"))
     if not traces:
@@ -206,13 +227,8 @@ def build_params(root, *, empirical_resamples=4000, lognormal_resamples=1000,
         raise ValueError("pooled lognormal fitting requires a common tick resolution")
     gap = gaps.pop()
     pooled = [spell for spells in grouped.values() for spell in spells]
-    sets, empirical_ci, lognormal_ci = {}, {}, {}
-    for name, spells in {"pooled": pooled, **grouped}.items():
-        try:
-            sets[name], empirical_ci[name], lognormal_ci[name] = describe(
-                spells, gap, rng, empirical_resamples, lognormal_resamples)
-        except ValueError as error:
-            raise ValueError(f"{name}: {error}") from error
+    sets, empirical_ci, lognormal_ci = describe_sets(
+        {"pooled": pooled, **grouped}, gap, seed, empirical_resamples, lognormal_resamples)
 
     completed_groups = [sets[name]["samples_s"] for name in grouped]
     kw_p = None
@@ -220,8 +236,8 @@ def build_params(root, *, empirical_resamples=4000, lognormal_resamples=1000,
         kw_p = float(kruskal(*completed_groups).pvalue)
     corroboration = []
     for path in sorted((root / CORROBORATION).glob("*.json")):
-        spells, gap = load_spells(path, 1)
-        corroboration.extend(k * gap for k, _ in spells)
+        spells, corroboration_gap = load_spells(path, 1)
+        corroboration.extend(k * corroboration_gap for k, _ in spells)
 
     return {
         "schema": "env.availability.v3",

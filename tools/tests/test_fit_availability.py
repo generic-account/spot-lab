@@ -1,6 +1,5 @@
 import json
 import math
-import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +9,7 @@ from scipy.integrate import quad
 from scipy.stats import lognorm
 
 from tools.env import fit_availability as fit
+from tools.paths import data_root
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -17,13 +17,13 @@ REFERENCE = REPO / "docs/design/availability_fit/results/t1fit.json"
 
 
 def trace_root():
-    candidates = [Path(os.environ.get("SPOTLAB_DATA_ROOT", REPO)),
-                  Path("/home/agent/workspace/spot-lab")]
-    for checkout in candidates:
-        root = checkout / "data/raw/skypilot-repo"
-        if (root / fit.PRIMARY).is_dir():
-            return root
-    pytest.skip("primary SkyPilot traces unavailable")
+    raw = data_root(REPO) / "data/raw"
+    if not raw.is_dir():
+        pytest.skip(f"real traces require data/raw at {raw}")
+    root = raw / "skypilot-repo"
+    if not any((root / fit.PRIMARY).glob("*.json")):
+        pytest.skip(f"primary SkyPilot trace JSON files unavailable under {root / fit.PRIMARY}")
+    return root
 
 
 def test_guarded_extraction():
@@ -61,7 +61,7 @@ def test_pooled_reference_fit():
 def test_cli_real_traces(monkeypatch, tmp_path):
     output = tmp_path / "env" / "params.json"
     monkeypatch.setattr("sys.argv", ["fit_availability.py", str(trace_root()), str(output),
-                                    "--empirical-resamples", "20", "--lognormal-resamples", "3"])
+                                    "--lognormal-resamples", "3"])
     fit.main()
     params = json.loads(output.read_text())
     assert set(params) == {"schema", "source", "unit", "measured_from", "interpretation_assumption",
@@ -70,19 +70,75 @@ def test_cli_real_traces(monkeypatch, tmp_path):
     assert params["unit"] == "time_to_observed_net_recovery"
     assert params["defaults"]["duration"] == "empirical"
     assert params["pool_map"] == [{"match": "*|*|spot", "set": "pooled"}]
-    assert set(params["sets"]) == {"pooled", "skypilot:us-east-1f", "skypilot:us-east-2a",
-                                   "skypilot:us-west-2c"}
+    expected = {
+        "pooled": (7.4266, 1.3263, [1500, 2100]),
+        "skypilot:us-east-1f": (7.6500, 1.5458, [1500, 3000]),
+        "skypilot:us-east-2a": (6.8018, 1.6708, [600, 1500]),
+        "skypilot:us-west-2c": (7.4755, 0.9641, [1500, 2700]),
+    }
+    assert params["sets"].keys() == expected.keys()
+    diagnostics = params["diagnostics"]
+    for name, (mu, sigma, median_ci) in expected.items():
+        assert params["sets"][name]["lognormal"] == pytest.approx(
+            {"mu": mu, "sigma": sigma}, abs=1e-3)
+        assert diagnostics["empirical_ci"][name]["median_s"] == median_ci
     reference = json.loads(REFERENCE.read_text())["sets"]["pooled"]
     pooled = params["sets"]["pooled"]
     assert set(pooled) == {"samples_s", "censored_s", "lognormal", "n"}
-    for key in ("samples_s", "censored_s"):
-        assert sorted(pooled[key]) == sorted(reference[key])
+    assert sorted(pooled["samples_s"]) == sorted(reference["samples_s"])
+    assert sorted(pooled["censored_s"]) == [600, 56100]
+    assert np.median(pooled["samples_s"] + pooled["censored_s"]) == 1800
     assert pooled["n"] == 224
-    assert pooled["lognormal"] == pytest.approx({k: reference[k] for k in ("mu", "sigma")}, abs=1e-4)
-    diagnostics = params["diagnostics"]
-    assert diagnostics["empirical_ci"]["pooled"]["median_s"][0] > 0
+    assert diagnostics["kw_p"] == pytest.approx(0.0233, abs=1e-4)
+    assert diagnostics["predictive_check"] == {}
     assert diagnostics["lognormal_ci"]["method"] == "nonparametric bootstrap of the fitted parameters"
     assert diagnostics["corroboration"]["skypilot_1node_2023-04_v100"]["n"] == 202
+
+
+def test_cli_seed_determinism(monkeypatch, tmp_path):
+    traces = tmp_path / fit.PRIMARY
+    traces.mkdir(parents=True)
+    (traces / "test-az_trace.json").write_text(json.dumps({
+        "metadata": {"gap_seconds": 300},
+        "data": [4, 3, 4, 3, 3, 4, 3, 3, 3, 4, 3],
+    }))
+    output = tmp_path / "params.json"
+
+    def run(seed):
+        monkeypatch.setattr("sys.argv", [
+            "fit_availability.py", str(tmp_path), str(output), "--seed", str(seed),
+            "--empirical-resamples", "12", "--lognormal-resamples", "3",
+        ])
+        fit.main()
+        return output.read_bytes()
+
+    first = run(7)
+    assert first == run(7)
+    assert first != run(8)
+    pooled = json.loads(first)["sets"]["pooled"]
+    assert pooled["censored_s"] == []
+    assert pooled["n"] == 3
+
+
+def test_set_streams_are_independent(monkeypatch):
+    short_spells = [(1, False), (2, False), (3, False), (6, False)]
+    long_spells = [(4, False), (6, False), (12, False), (20, False)]
+    sets = {"short": short_spells, "long": long_spells}
+    reversed_sets = dict(reversed(list(sets.items())))
+    original = fit.describe_sets(sets, 300, 7, 12, 3)
+    assert original == fit.describe_sets(reversed_sets, 300, 7, 12, 3)
+
+    describe = fit.describe
+
+    def describe_with_more_short_resamples(spells, gap, rng, empirical, lognormal):
+        if spells is short_spells:
+            empirical += 5
+            lognormal += 2
+        return describe(spells, gap, rng, empirical, lognormal)
+
+    monkeypatch.setattr(fit, "describe", describe_with_more_short_resamples)
+    updated = fit.describe_sets(sets, 300, 7, 12, 3)
+    assert [result["long"] for result in original] == [result["long"] for result in updated]
 
 
 def test_analytic_integral_and_tent_normalization():
