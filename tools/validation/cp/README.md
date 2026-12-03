@@ -29,12 +29,30 @@ python -I tools/validation/cp/m1_grid.py \
   --dcp1-blocks "$DCP1_BLOCKS" --dcp2-blocks "$DCP2_BLOCKS" --output m1-grid.json
 ```
 
-The grid uses binary token lengths and reserves one generated token per
-request. It includes all candidate decode cells, single-sequence cold and
-warm prefill cells, and each warm case paired with every shared decode cell.
-Mixed cells account for each request's complete resident KV rounded to its
-own scheduler block. Maxima may lie outside the powers-of-two timing grid.
-Record this manifest alongside the logs before the session.
+The manifest records binary decode KV lengths of 1, 32, 128 and 250 times
+1,024 tokens. The last length is `250 * 1024 = 256000`. Each request reserves
+one generated token. vLLM's block pool reserves block 0 as the null block, so
+admission checks and decode maxima use `usable_blocks = kv_blocks - 1`.
+Keep the reported pool count for the V-CAP comparison. Maxima can fall outside
+the powers-of-two timing grid.
+
+For each warm prefix and prefill length, the grid selects the largest candidate
+decode length that fits with that warm prefill on both DCP sizes, once per
+decode batch size. It omits the pairing if no length fits both sides. Each
+request's full resident KV is rounded separately to its scheduler block.
+
+Prefix caching stays enabled. Give each request a unique random token prefix
+that differs within the first cacheable block, except when deliberately
+reusing the primed prefix for a warm prefill. Prime that prefix before measuring,
+keep it resident through the mixed passes, and verify the expected cache hit.
+If it is evicted between trials, prime it again before taking another sample.
+
+Keep the manifest with the launch logs. Its planning estimate budgets 45 min
+to load each tuple, an average of 40 s per shared cell per tuple including
+priming and sampling, and 10 min for session overhead. The maximum is 55 cells
+per tuple (24 decode, 7 cold/warm and 24 mixed), or about 173 min for the pair.
+This estimate assumes staged weights and counts shared timing cells. Run
+capacity probes within the session overhead.
 
 On an existing p5.48xlarge machine with vLLM 0.32.0, run each side in its own
 new evidence directory. Stop the first server before starting the second.
@@ -44,12 +62,24 @@ tools/validation/cp/m1_launch_p5.sh 1 evidence-dcp1
 tools/validation/cp/m1_launch_p5.sh 2 evidence-dcp2
 ```
 
-The script binds to localhost and records the engine invocation and combined
-output. Debug logging captures `num_gpu_blocks` through
-`LoggingStatLogger.log_engine_initialized`. Retain the backend and KV-size
-messages and the SHA-256 written on exit. The future timing harness must
-prime the specified prefixes, hold the listed decode/prefill composition, and
-record the scheduler passes. Use the same 8,192-token chunk budget on both
-sides. Prefills exceeding that budget span multiple passes, and mixed passes
-share the budget with the decode requests. The launch script provides the
-server and launch evidence for that session.
+The script checks the instance type using IMDSv2 and requires eight H100 80 GB
+GPUs with no active compute processes and at most 256 MiB used per GPU.
+It binds to `127.0.0.1:8000` and polls `/health` before reporting readiness.
+Run the timing harness from another shell after readiness. The default load
+deadline is 45 min (`M1_READY_TIMEOUT_SECONDS`). The overall watchdog covers
+loading and serving for up to 85 min (`M1_OVERALL_TIMEOUT_SECONDS`).
+Both overrides take integer seconds.
+
+`launch.log` records the IMDS type, `nvidia-smi -L`, the driver and CUDA
+versions from `nvidia-smi`, the invocation, and combined server output. At INFO,
+`--aggregate-engine-logging` enables
+`AggregatedLoggingStatLogger.log_engine_initialized`, which emits
+`after num_gpu_blocks is: N`. Retain the KV-size and selected backend messages,
+the backend's `Using FlashAttention version ...` line, the launcher’s resolved
+`dcp_q_replicate` engine-args line, and the SHA-256 written on exit.
+
+SpotLab V-CAP configs must match the launch's `max_num_seqs=33` and
+`max_num_batched_tokens=8192` because both affect memory profiling. The timing
+harness must hold the listed decode/prefill composition and record scheduler
+passes. Prefills exceeding the 8,192-token budget span multiple passes, and
+mixed passes share that budget with the decode requests.

@@ -1,3 +1,6 @@
+# For M1 V-CAP, SpotLab configs must match max_num_seqs=33 and
+# max_num_batched_tokens=8192 because both affect memory profiling.
+# Record resolved dcp_q_replicate from the launch's engine-args log.
 # Source evidence is anchored by symbol in comments. See docs/design/cp.md §§1, 6–8.
 schema = "cp_support.v1"
 engine = "vllm"
