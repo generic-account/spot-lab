@@ -175,6 +175,12 @@ struct Mock {
     /// The source NIC carries a frozen copy that `flow_estimate_s` would queue a new copy
     /// behind (edf: rate 0); `migration_after_estimate_s` leaves it out.
     nic_busy: bool,
+    /// The flow model's projection (`migration_after_projection`): when the source node's tx,
+    /// and each destination instance's rx, is free for a new copy (scripted by a test).
+    tx_free_at: Time,
+    rx_free_at: BTreeMap<InstanceId, Time>,
+    /// Issued migrations whose flow has started (`migration_copying`).
+    copying: Vec<RequestId>,
     // Recorded actions.
     migrates: Vec<(RequestId, WorkerRef)>,
     cancels: Vec<MigrationId>,
@@ -295,6 +301,14 @@ impl Ctx for Mock {
     }
     fn migration_after_estimate_s(&self, bytes: u64, _src: WorkerRef, dst: WorkerRef) -> Option<f64> {
         Some(bytes as f64 / self.rate.get(&dst)?)
+    }
+    fn migration_after_projection(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<(Time, f64)> {
+        let rx = self.worker_inst(dst).and_then(|i| self.rx_free_at.get(&i)).copied();
+        let start = self.now.max(self.tx_free_at).max(rx.unwrap_or(0.0));
+        Some((start, self.migration_after_estimate_s(bytes, src, dst)?))
+    }
+    fn migration_copying(&self, req: &RequestId) -> bool {
+        self.copying.contains(req)
     }
     fn worker_gpus(&self, _: WorkerRef) -> Option<u32> {
         self.gpus
@@ -768,7 +782,9 @@ fn frozen_copy_holds_the_nic_only_for_its_final_flow() {
     let dst = m.migrates[0].1;
     m.remove("a");
     m.nic_busy = true;
-    // two_phase: 6 GB in all, 0.9 GB after the freeze → the NIC is busy until 7.9; b starts ≈ 8.
+    // two_phase: 6 GB in all, 0.9 GB after the freeze → the flow model projects the NIC busy
+    // until 7.9; b starts ≈ 8.
+    m.tx_free_at = 7.9;
     let k = MigrationKind::Frozen { t: 7.0, bytes: 6_000_000_000, delta_bytes: 900_000_000 };
     h.on_migration(&mut m, &report(0, "a", dst, k));
     assert!(m.evicts.is_empty(), "b pruned: {:?}", m.evicts);
@@ -790,9 +806,10 @@ fn replan_prunes_a_copy_with_less_than_a_pass_of_slack() {
     fire_next(&mut h, &mut m);
     assert_eq!(m.migrated(), vec!["a"]);
     let dst = m.migrates[0].1;
-    // a froze late (7.8): the NIC is busy until 8.8; b's ~1.004 s copy would end ≈ 9.8, within
-    // one pass (0.5 s) of the kill.
+    // a froze late (7.8): the NIC is busy until 8.8 (the flow model's projection); b's ~1.004 s
+    // copy would end ≈ 9.8, within one pass (0.5 s) of the kill.
     m.now = 7.8;
+    m.tx_free_at = 8.8;
     m.remove("a");
     let k = MigrationKind::Frozen { t: 7.8, bytes: 1_000_000_000, delta_bytes: 1_000_000_000 };
     h.on_migration(&mut m, &report(0, "a", dst, k));
@@ -844,8 +861,8 @@ fn admission_work_is_tp_gpu_seconds_net_of_finishing_in_place() {
     assert!(m.migrates.is_empty() && m.evicts.is_empty(), "drained in place");
 }
 
-/// M5: a frozen copy's issued bytes leave the dst-link ledger; its final flow is charged there
-/// only until its estimated end (here before the next copy is picked), so never twice.
+/// M5: a frozen copy's issued bytes leave the dst-link ledger (the flow model sees its final
+/// flow), so they are never charged twice.
 #[test]
 fn frozen_bytes_leave_the_link_ledger() {
     let mut m = Mock::new(4.0);
@@ -993,89 +1010,89 @@ fn prefill_request_counts_its_handoff_before_the_deadline() {
 // ---------------------------------------------------------------------------------------------
 // Round-2 review regressions
 
-/// Concurrent freezes share the NIC: the second frozen copy ends after the first, so the NIC is
-/// busy for both (not one), and a successor that fits behind one copy but not two is pruned.
+/// Round 3 (M1–M3, m5): the policy keeps no NIC model of its own. After concurrent freezes the
+/// first start of a re-plan is the flow model's projection: parallel capped copies done by 8.5
+/// leave room for c (ends 9); the same copies serialized (9.5) do not. A freeze carries no
+/// baked-in end that an abort or a transient flow could leave stale.
 #[test]
-fn concurrent_freezes_hold_the_nic_for_their_sum() {
+fn busy_until_is_the_flow_models_projection() {
+    for (free_at, evicted) in [(8.5, false), (9.5, true)] {
+        let mut m = Mock::new(10.0);
+        m.step_s = f64::INFINITY; // no growth
+        m.add(running("a", 4000, 10, 0.0), 1_000_000_000);
+        m.add(running("b", 2000, 10, 0.0), 1_000_000_000);
+        m.add(running("c", 1000, 10, 0.0), 500_000_000);
+        let mut h = policy(HybridKind::Jit, params(1.0), f64::INFINITY, vec![]);
+        h.on_notice(&mut m, InstanceId(0), 10.0);
+        assert_eq!(times(&m), vec![6.5, 7.5, 8.5]);
+        fire_next(&mut h, &mut m);
+        fire_next(&mut h, &mut m);
+        assert_eq!(m.migrated(), vec!["a", "b"]);
+        let (da, db) = (m.migrates[0].1, m.migrates[1].1);
+        m.remove("a");
+        m.remove("b");
+        m.tx_free_at = free_at;
+        let fz = |t| MigrationKind::Frozen { t, bytes: 1_000_000_000, delta_bytes: 1_000_000_000 };
+        h.on_migration(&mut m, &report(0, "a", da, fz(7.5)));
+        h.on_migration(&mut m, &report(1, "b", db, fz(7.5)));
+        assert_eq!(Hybrid::busy_until(&m, InstanceId(0), Role::Aggregated), free_at);
+        assert_eq!(!m.evicts.is_empty(), evicted, "free at {free_at}: {:?}", m.evicts);
+        // The flow model reports the node free (an abort, a transient flow gone): so does the
+        // policy, at once.
+        m.tx_free_at = 0.0;
+        assert_eq!(Hybrid::busy_until(&m, InstanceId(0), Role::Aggregated), m.now);
+    }
+}
+
+/// Round 3 (M2, m7): destination load comes from the flow model, not from a ledger guarded by
+/// an estimated end. A frozen copy's flow, and an issued copy whose flow has started
+/// (`two_phase` phase 1), are off the ledger; a destination whose rx the flow model projects
+/// busy loses the pick for as long as it is busy.
+#[test]
+fn destination_load_comes_from_the_flow_model() {
     let mut m = Mock::new(10.0);
-    m.step_s = f64::INFINITY; // no growth
+    m.step_s = f64::INFINITY;
     m.add(running("a", 4000, 10, 0.0), 1_000_000_000);
     m.add(running("b", 2000, 10, 0.0), 1_000_000_000);
-    m.add(running("c", 1000, 10, 0.0), 500_000_000);
-    let mut h = policy(HybridKind::Jit, params(1.0), f64::INFINITY, vec![]);
-    h.on_notice(&mut m, InstanceId(0), 10.0);
-    assert_eq!(times(&m), vec![6.5, 7.5, 8.5]);
-    fire_next(&mut h, &mut m);
-    fire_next(&mut h, &mut m);
-    assert_eq!(m.migrated(), vec!["a", "b"]);
-    let (da, db) = (m.migrates[0].1, m.migrates[1].1);
-    m.remove("a");
-    m.remove("b");
-    let fz = |t| MigrationKind::Frozen { t, bytes: 1_000_000_000, delta_bytes: 1_000_000_000 };
-    h.on_migration(&mut m, &report(0, "a", da, fz(7.5)));
-    assert!(m.evicts.is_empty(), "c fits behind one copy (8.5)");
-    h.on_migration(&mut m, &report(1, "b", db, fz(7.5)));
-    assert_eq!(h.busy_until(InstanceId(0), 7.5), 9.5);
-    assert_eq!(m.evicted(), vec!["c"], "behind two copies (9.5) c cannot end by 9");
-}
-
-/// `two_phase` with nothing written since phase 1: the final flow is 0 bytes (setup only), not
-/// the whole phase-1 size.
-#[test]
-fn zero_delta_freeze_holds_the_nic_for_setup_only() {
-    let mut m = Mock::new(10.0);
-    m.step_s = f64::INFINITY;
-    m.add(running("a", 4000, 10, 0.0), 1_000_000_000);
-    m.add(running("b", 1000, 10, 0.0), 1_000_000_000);
-    let p = MigrateParams {
-        migration_setup_s: 0.005,
-        ..params(1.0)
-    };
-    let mut h = policy(HybridKind::Jit, p, f64::INFINITY, vec![]);
-    h.on_notice(&mut m, InstanceId(0), 10.0);
-    fire_next(&mut h, &mut m);
-    let dst = m.migrates[0].1;
-    m.remove("a");
-    let k = MigrationKind::Frozen { t: 7.0, bytes: 2_000_000_000, delta_bytes: 0 };
-    h.on_migration(&mut m, &report(0, "a", dst, k));
-    assert!((h.busy_until(InstanceId(0), 7.0) - 7.005).abs() < 1e-12);
-    assert!(m.evicts.is_empty());
-}
-
-/// C3 vs M5: the copy estimate leaves the source node's own migrations out, so a frozen copy's
-/// final flow still running is charged on its destination's rx link (that instance's NIC),
-/// until its estimated end, and only for picks from the same noticed instance.
-#[test]
-fn running_frozen_flows_are_charged_on_their_dst_link() {
-    let mut m = Mock::new(10.0);
-    m.step_s = f64::INFINITY;
-    m.add(running("a", 4000, 10, 0.0), 1_000_000_000);
     let mut h = policy(HybridKind::Jit, params(1.0), f64::INFINITY, vec![]);
     h.on_notice(&mut m, InstanceId(0), 10.0);
     fire_next(&mut h, &mut m);
     assert_eq!(m.migrates[0].1, WorkerRef(1));
+    assert_eq!(h.dst_ledger(&m).get(&WorkerRef(1)), Some(&1_000_000_000), "no flow yet");
+    m.copying.push(RequestId("a".into()));
+    assert!(h.dst_ledger(&m).is_empty(), "phase 1 started: the flow model sees it");
     m.remove("a");
     let k = MigrationKind::Frozen { t: 8.0, bytes: 3_000_000_000, delta_bytes: 3_000_000_000 };
     h.on_migration(&mut m, &report(0, "a", WorkerRef(1), k));
-    let l = h.dst_ledger(InstanceId(0), 8.5);
-    assert_eq!(l.get(&WorkerRef(1)), Some(&3_000_000_000));
-    let q = link_queued(&m, &l);
-    let pick = Hybrid::pick(&m, WorkerRef(0), Role::Aggregated, 1_000_000_000, 1, &q);
+    assert!(h.dst_ledger(&m).is_empty());
+    // Instance 1's rx is projected busy until 11.5 (a's flow, however it shares the network).
+    m.rx_free_at.insert(InstanceId(1), 11.5);
+    let none = BTreeMap::new();
+    let pick = Hybrid::pick(&m, WorkerRef(0), Role::Aggregated, 1_000_000_000, 1, &none);
     assert_eq!(pick, Some(WorkerRef(3)), "instance 1's NIC is busy with a's copy");
-    assert!(h.dst_ledger(InstanceId(0), 11.5).values().all(|&b| b == 0), "done by its end");
-    assert!(h.dst_ledger(InstanceId(1), 8.5).values().all(|&b| b == 0), "another instance's picks");
+    // Still running past its freeze-time estimate (8.0 + 3 s): still charged.
+    m.now = 11.2;
+    let pick = Hybrid::pick(&m, WorkerRef(0), Role::Aggregated, 1_000_000_000, 1, &none);
+    assert_eq!(pick, Some(WorkerRef(3)));
+    m.rx_free_at.clear();
+    let pick = Hybrid::pick(&m, WorkerRef(0), Role::Aggregated, 1_000_000_000, 1, &none);
+    assert_eq!(pick, Some(WorkerRef(1)), "free again");
 }
 
-/// The oracle's adoption follows its own rule: a copy landing on a noticed instance that will
-/// finish there by the deadline is left in place (not migrated again).
+/// The oracle's adoption follows its own selection: a copy landing on a noticed instance that
+/// will finish there by the deadline is left in place; one whose replay meets g while a copy
+/// would not is replayed (round 3, minor 6); otherwise it moves again.
 #[test]
 fn oracle_adopts_only_requests_that_cannot_finish_in_place() {
-    for (target, moved) in [(20u32, false), (100_000, true)] {
+    for (target, slow_copy, moved, replayed) in
+        [(20u32, false, false, false), (100_000, false, true, false), (100_000, true, false, true)]
+    {
         let mut m = Mock::new(4.0);
         m.add(running("a", 2000, 10, 0.0), 500_000_000);
         m.targets.insert(RequestId("a".into()), 100_000);
-        // g = 1: a replay (2 s prefill) misses it, a copy (~0.55 s) meets it.
-        let mut h = policy(HybridKind::Oracle, params(1.0), 1.0, vec![]);
+        // g = 1.5: a replay (2 s prefill) misses it; a copy (0.5 GB, grown to ~1.1 GB by its JIT
+        // start) meets it.
+        let mut h = policy(HybridKind::Oracle, params(1.0), 1.5, vec![]);
         h.on_notice(&mut m, InstanceId(0), 4.0);
         while m.migrates.is_empty() && fire_next(&mut h, &mut m) {}
         assert_eq!(m.migrated(), vec!["a"]);
@@ -1086,10 +1103,15 @@ fn oracle_adopts_only_requests_that_cannot_finish_in_place() {
         m.remove("a");
         m.reqs.entry(WorkerRef(1)).or_default().push(running("a", 2000, 10, 3.0));
         m.targets.insert(RequestId("a".into()), target);
+        if slow_copy {
+            // A replay now takes 0.2 s ≤ g; the copy to instance 2 takes 2.5 s > g.
+            m.prefill_per_tok = 1e-4;
+            m.rate.insert(WorkerRef(3), 0.2e9);
+        }
         h.on_migration(&mut m, &report(0, "a", WorkerRef(1), MigrationKind::Completed { t: 3.0 }));
         while fire_next(&mut h, &mut m) {}
         assert_eq!(m.migrates.len() > n, moved, "target {target}: {:?}", m.migrates);
-        assert!(m.evicts.is_empty(), "target {target}: {:?}", m.evicts);
+        assert_eq!(!m.evicts.is_empty(), replayed, "target {target}: {:?}", m.evicts);
     }
 }
 

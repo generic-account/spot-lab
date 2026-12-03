@@ -2425,9 +2425,10 @@ impl MemoryGraph {
     }
 
     /// SPOTLAB: patch 8. Seconds a new prefill → decode hand-off of `bytes`
-    /// from `from` to `to` would take now: on the path, with the per-flow
-    /// cap and as the `handoff`-class flow (with `from`'s notice deadline)
-    /// [`Self::submit_handoff`] would submit, in-flight flows held fixed.
+    /// from `from` to `to` would take from now: on the path, with the
+    /// per-flow cap and as the `handoff`-class flow (with `from`'s notice
+    /// deadline) [`Self::submit_handoff`] would submit, the in-flight flows
+    /// projected forward with no new arrivals ([`Flows::project_new_after`]).
     pub fn estimate_handoff(&self, from: WorkerId, to: WorkerId, bytes: u64) -> Result<f64, String> {
         self.check_gpu(from)?;
         self.check_gpu(to)?;
@@ -2444,14 +2445,65 @@ impl MemoryGraph {
             .flatten()
             .and_then(|n| n.handoff_flow_cap);
         let deadline = self.worker_deadlines.get(&from).copied();
-        Ok(self.flows.estimate_new_alloc(
+        // Projected, not a snapshot (round 3, M4): under a priority or edf
+        // fill a hand-off queued behind in-flight ones (rate 0 now) waits for
+        // them to complete, a serial queue, instead of reading as never done.
+        let (_, end) = self.flows.project_new_after(
             &path.edges,
             bytes as f64,
             path.latency,
             cap,
             FlowClass::Handoff,
             deadline,
-        ))
+            &|_, _| false,
+        );
+        Ok(end - self.flows.now())
+    }
+
+    /// SPOTLAB: patch 8 (round 3). Projected absolute completion times of
+    /// the decode-migration flows in flight leaving `from`'s node, under the
+    /// current allocation run forward with no new arrivals
+    /// ([`Flows::project_completions`]: per-flow caps, parallel flows,
+    /// priority fills; an unbounded wait is priced uncontended).
+    pub fn project_node_migrations(&self, from: WorkerId) -> Result<Vec<(String, f64)>, String> {
+        self.check_gpu(from)?;
+        let node = self.node_of[from];
+        Ok(self.flows.project_completions(&|o, origin| {
+            o == Owner::Migration && origin.is_some_and(|w| self.node_of.get(w) == Some(&node))
+        }))
+    }
+
+    /// SPOTLAB: patch 8 (round 3). Projected `(start, flow seconds)` of a
+    /// decode-migration copy of `bytes` from `from` to `to` (a `rec` flow on
+    /// [`Self::submit_migration`]'s path, with `cap` and `deadline`) that
+    /// starts once the migrations in flight leaving `from`'s node no longer
+    /// slow it ([`Flows::project_new_after`]): `start` is when the node's tx
+    /// (and `to`'s rx) is free for it, absolute; the seconds exclude the
+    /// migration's `setup_s`. Every in-flight flow, the node's own included
+    /// until they complete, is projected: nothing is left out of the
+    /// allocation, and nothing is assumed about how long they take.
+    pub fn project_migration_after_node(
+        &self,
+        from: WorkerId,
+        to: WorkerId,
+        bytes: u64,
+        cap_bytes_per_s: Option<f64>,
+        deadline: Option<f64>,
+    ) -> Result<(f64, f64), String> {
+        self.check_gpu(from)?;
+        self.check_gpu(to)?;
+        let path = self.migration_route(from, to)?;
+        let node = self.node_of[from];
+        let (start, end) = self.flows.project_new_after(
+            &path.edges,
+            bytes as f64,
+            path.latency,
+            cap_bytes_per_s,
+            FlowClass::Rec,
+            deadline,
+            &|o, origin| o == Owner::Migration && origin.is_some_and(|w| self.node_of.get(w) == Some(&node)),
+        );
+        Ok((start, end - start))
     }
 
     /// SPOTLAB: patch 8. Abandon decode migration flow `id`, returning the
@@ -3798,5 +3850,51 @@ bandwidth = 900
         assert!(g.estimate_handoff(0, 1, 20).unwrap().is_finite());
         assert_eq!(g.estimate_migration(0, 1, 20, None, None).unwrap(), f64::INFINITY);
         assert!(g.estimate_handoff(0, 7, 20).is_err());
+    }
+
+    /// Round 3, M4: under `edf_within_class` a new hand-off sorts behind the
+    /// in-flight one of the same deadline (rate 0 now): it is projected as a
+    /// serial queue (the in-flight one's 500 s, then its own 10 s), never ∞.
+    #[test]
+    fn estimate_handoff_under_edf_is_a_serial_queue() {
+        let p = cluster(&[], 1, 1, 4);
+        let d = cluster(&[], 1, 1, 4);
+        let mut g = build10(&[&p, &d], Some(2.0)).unwrap();
+        g.submit_handoff("h", 0, 1, 1000, 0.0).unwrap();
+        g.set_sharing(SharingPolicy {
+            mode: super::super::flows::SharingMode::EdfWithinClass,
+            ..SharingPolicy::default()
+        })
+        .unwrap();
+        let t = g.estimate_handoff(0, 1, 20).unwrap();
+        assert!(close(t, 510.0), "{t}");
+    }
+
+    /// Round 3: the migration projections run the node's own copies forward
+    /// in the flow model: a copy after an in-flight one starts when it ends
+    /// (its completion projected), and a transient hand-off ahead of both
+    /// under strict priority delays them instead of reading as ∞.
+    #[test]
+    fn migration_projection_follows_the_flow_model() {
+        let p = cluster(&[], 1, 1, 4);
+        let d = cluster(&[], 1, 1, 4);
+        let mut g = build10(&[&p, &d], Some(2.0)).unwrap();
+        let (s, secs) = g.project_migration_after_node(0, 1, 20, None, None).unwrap();
+        assert!(close(s, 0.0) && close(secs, 10.0), "idle: {s} {secs}");
+        g.submit_migration("m1", 0, 1, 20, 0.0, None, 0.0).unwrap();
+        let done = g.project_node_migrations(0).unwrap();
+        assert_eq!(done.len(), 1);
+        assert!(close(done[0].1, 10.0), "{done:?}");
+        let (s, secs) = g.project_migration_after_node(0, 1, 20, None, None).unwrap();
+        assert!(close(s, 10.0) && close(secs, 10.0), "after m1: {s} {secs}");
+        g.submit_handoff("h", 0, 1, 4, 0.0).unwrap();
+        g.set_sharing(SharingPolicy {
+            mode: super::super::flows::SharingMode::StrictPriority,
+            ..SharingPolicy::default()
+        })
+        .unwrap();
+        assert_eq!(g.estimate_migration(0, 1, 20, None, None).unwrap(), f64::INFINITY);
+        let (s, secs) = g.project_migration_after_node(0, 1, 20, None, None).unwrap();
+        assert!(close(s, 12.0) && close(secs, 10.0), "behind the hand-off (2 s) and m1: {s} {secs}");
     }
 }

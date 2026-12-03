@@ -764,8 +764,6 @@ impl Flows {
         deadline: Option<f64>,
         origins: Option<&dyn Fn(usize) -> bool>,
     ) -> f64 {
-        // Sorts after every real id with the same class and deadline.
-        const VIRTUAL_ID: &str = "\u{10FFFF}virtual";
         let latency = latency.max(0.0);
         if bytes <= 0.0 {
             return latency;
@@ -821,6 +819,274 @@ impl Flows {
         } else {
             f64::INFINITY
         }
+    }
+
+    // ---- SPOTLAB: patch 8 (round 3): forward projections ------------------
+    //
+    // Read-only queries: they never touch the allocation, the rates or the
+    // accounting (the simulation is unchanged by calling them).
+    //
+    // A projection runs the transfers in flight forward under the active
+    // sharing mode, recomputing the allocation at every projected
+    // completion, with no new arrivals (a lower bound on the contention
+    // ahead). Per-flow caps, parallel flows, latency and priority fills are
+    // the allocator's own. Transfers that cannot interact with the queried
+    // ones (no chain of shared edges) are left out: the allocation is
+    // separable across such components.
+    //
+    // Unbounded waits: a starved flow resumes once the flows ahead of it
+    // complete, and those complete in the projection (a transient
+    // higher-priority hand-off delays a copy, never makes it infinite). If
+    // the projection reaches a state where nothing can complete (every
+    // remaining flow starved, which with positive capacities cannot happen),
+    // each remaining flow is priced *uncontended*: its latency plus its bytes
+    // at its path's bottleneck (or its cap); `+∞` only on a zero-capacity
+    // path.
+
+    /// SPOTLAB: patch 8. Projected absolute completion times of the
+    /// transfers in flight that `select(owner, origin)` picks, under the
+    /// current allocation run forward with no new arrivals (see above).
+    pub fn project_completions(
+        &self,
+        select: &dyn Fn(Owner, Option<usize>) -> bool,
+    ) -> Vec<(String, f64)> {
+        let mut fl = self.projection_state(&[], &|t| select(t.owner, t.origin));
+        let mut t = self.now;
+        let mut out = Vec::new();
+        while fl.iter().any(|f| f.own) {
+            let rates = self.proj_rates(&fl, None, false).0;
+            match proj_step(&mut fl, &rates, t) {
+                Some((dt, done)) => {
+                    t += dt;
+                    out.extend(done.into_iter().filter(|f| f.own).map(|f| (f.id, t)));
+                }
+                None => {
+                    out.extend(fl.iter().filter(|f| f.own).map(|f| (f.id.clone(), t + f.alone_s())));
+                    break;
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// SPOTLAB: patch 8. Projected `(start, end)` (absolute) of a new
+    /// transfer of `bytes` over `path` (after `latency`), of `class` and
+    /// `deadline`, with an optional cap, that starts once the in-flight
+    /// transfers `own(owner, origin)` picks no longer slow it: the first
+    /// projected instant at which its rate with them equals its (positive)
+    /// rate without them (`now` when they never slow it, e.g. parallel
+    /// capped flows leaving room; while it would be starved by other flows
+    /// either way, e.g. behind a transient higher-priority hand-off, the
+    /// projection moves on), after which it runs in the projection until
+    /// done.
+    /// With `own` picking nothing it starts now: [`Self::estimate_new_alloc`]
+    /// projected forward (a flow queued behind others, e.g. under
+    /// `edf_within_class`, waits for them to complete instead of reading
+    /// as starved forever).
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_new_after(
+        &self,
+        path: &[EdgeId],
+        bytes: f64,
+        latency: f64,
+        rate_cap: Option<f64>,
+        class: FlowClass,
+        deadline: Option<f64>,
+        own: &dyn Fn(Owner, Option<usize>) -> bool,
+    ) -> (f64, f64) {
+        let latency = latency.max(0.0);
+        let mut fl = self.projection_state(path, &|t| own(t.owner, t.origin));
+        let mut t = self.now;
+        let virt = (path, rate_cap, class, deadline);
+        // Phase 1: until the own transfers no longer slow the new one.
+        loop {
+            if !fl.iter().any(|f| f.own) {
+                break;
+            }
+            let with = self.proj_rates(&fl, Some(virt), false).1;
+            let without = self.proj_rates(&fl, Some(virt), true).1;
+            // Starved by others either way (`without` = 0, e.g. behind a transient
+            // higher-priority flow): undecided until the projection moves on.
+            if without > 0.0 && with >= without * (1.0 - 1e-9) {
+                break;
+            }
+            let rates = self.proj_rates(&fl, None, false).0;
+            match proj_step(&mut fl, &rates, t) {
+                Some((dt, _)) => t += dt,
+                None => {
+                    // Nothing completes: the own transfers finish uncontended.
+                    let wait = fl.iter().filter(|f| f.own).map(ProjFlow::alone_s).fold(0.0, f64::max);
+                    t += wait;
+                    fl.retain(|f| !f.own);
+                    break;
+                }
+            }
+        }
+        let start = t;
+        if bytes <= 0.0 {
+            return (start, start + latency);
+        }
+        // Phase 2: the new transfer joins at its fill position and runs to completion.
+        let alone_rate = path
+            .iter()
+            .map(|&e| self.edges[e].capacity)
+            .chain(rate_cap)
+            .fold(f64::INFINITY, f64::min);
+        let v = ProjFlow {
+            id: VIRTUAL_ID.to_string(),
+            path: path.to_vec(),
+            cap: rate_cap,
+            class,
+            deadline,
+            latency,
+            bytes,
+            own: false,
+            alone_rate,
+        };
+        let pos = self.fill_pos(&fl, class, deadline, VIRTUAL_ID);
+        fl.insert(pos, v);
+        loop {
+            let rates = self.proj_rates(&fl, None, false).0;
+            match proj_step(&mut fl, &rates, t) {
+                Some((dt, done)) => {
+                    t += dt;
+                    if done.iter().any(|f| f.id == VIRTUAL_ID) {
+                        return (start, t);
+                    }
+                }
+                None => {
+                    let v = fl.iter().find(|f| f.id == VIRTUAL_ID).map_or(0.0, ProjFlow::alone_s);
+                    return (start, t + v);
+                }
+            }
+        }
+    }
+
+    /// In-flight transfers (with bytes left) brought to `now` (the lazy
+    /// progress of the fast-path advance applied at their current rates),
+    /// in fill order, restricted to the component of shared edges reaching
+    /// `path` or a transfer `own` picks.
+    fn projection_state(&self, path: &[EdgeId], own: &dyn Fn(&Transfer) -> bool) -> Vec<ProjFlow> {
+        let live: Vec<(&String, &Transfer)> = self
+            .in_flight
+            .iter()
+            .filter(|(_, t)| t.bytes_remaining > DONE_EPSILON_BYTES || t.latency_remaining > 0.0)
+            .collect();
+        // Component: edges reachable from `path` and the own transfers' paths.
+        let mut edge_in = vec![false; self.edges.len()];
+        let mut keep = vec![false; live.len()];
+        let mut frontier: Vec<EdgeId> = path.to_vec();
+        for (i, (_, t)) in live.iter().enumerate() {
+            if own(t) {
+                keep[i] = true;
+                frontier.extend(t.path.iter().copied());
+            }
+        }
+        while let Some(e) = frontier.pop() {
+            if std::mem::replace(&mut edge_in[e], true) {
+                continue;
+            }
+            for (i, (_, t)) in live.iter().enumerate() {
+                if !keep[i] && t.path.contains(&e) {
+                    keep[i] = true;
+                    frontier.extend(t.path.iter().copied());
+                }
+            }
+        }
+        let mut fl: Vec<ProjFlow> = live
+            .iter()
+            .zip(&keep)
+            .filter(|(_, k)| **k)
+            .map(|((id, t), _)| {
+                let mut dt = (self.now - t.last_update).max(0.0);
+                let mut latency = t.latency_remaining;
+                let l = latency.min(dt);
+                latency -= l;
+                dt -= l;
+                let bytes = if t.rate > 0.0 { (t.bytes_remaining - t.rate * dt).max(0.0) } else { t.bytes_remaining };
+                let alone_rate = t
+                    .path
+                    .iter()
+                    .map(|&e| self.edges[e].capacity)
+                    .chain(t.rate_cap)
+                    .fold(f64::INFINITY, f64::min);
+                ProjFlow {
+                    id: (*id).clone(),
+                    path: t.path.clone(),
+                    cap: t.rate_cap,
+                    class: t.class,
+                    deadline: t.deadline,
+                    latency,
+                    bytes,
+                    own: own(t),
+                    alone_rate,
+                }
+            })
+            .collect();
+        let p = &self.sharing;
+        if p.mode == SharingMode::MaxMin {
+            fl.sort_by(|a, b| a.id.cmp(&b.id));
+        } else {
+            fl.sort_by(|a, b| fill_order(p, (a.class, a.deadline, &a.id), (b.class, b.deadline, &b.id)));
+        }
+        fl
+    }
+
+    /// Where a flow of `(class, deadline, id)` goes in fill order.
+    fn fill_pos(&self, fl: &[ProjFlow], class: FlowClass, deadline: Option<f64>, id: &str) -> usize {
+        let p = &self.sharing;
+        if p.mode == SharingMode::MaxMin {
+            return fl.len();
+        }
+        fl.partition_point(|x| {
+            fill_order(p, (x.class, x.deadline, &x.id), (class, deadline, id)) == std::cmp::Ordering::Less
+        })
+    }
+
+    /// Rates of `fl` (0 for the own ones when `skip_own`), plus the rate of
+    /// a virtual flow `(path, cap, class, deadline)` inserted at its fill
+    /// position (0 without one).
+    #[allow(clippy::type_complexity)]
+    fn proj_rates(
+        &self,
+        fl: &[ProjFlow],
+        virt: Option<(&[EdgeId], Option<f64>, FlowClass, Option<f64>)>,
+        skip_own: bool,
+    ) -> (Vec<f64>, f64) {
+        let idx: Vec<usize> = (0..fl.len())
+            .filter(|&i| !(skip_own && fl[i].own) && fl[i].bytes > DONE_EPSILON_BYTES)
+            .collect();
+        let mut items: Vec<FlowItem<'_>> = idx
+            .iter()
+            .map(|&i| FlowItem {
+                path: &fl[i].path,
+                cap: fl[i].cap,
+                class: fl[i].class,
+                deadline: fl[i].deadline,
+                id: &fl[i].id,
+            })
+            .collect();
+        let pos = virt.map(|(path, cap, class, deadline)| {
+            let p = &self.sharing;
+            let pos = if p.mode == SharingMode::MaxMin {
+                items.len()
+            } else {
+                items.partition_point(|x| {
+                    fill_order(p, (x.class, x.deadline, x.id), (class, deadline, VIRTUAL_ID))
+                        == std::cmp::Ordering::Less
+                })
+            };
+            items.insert(pos, FlowItem { path, cap, class, deadline, id: VIRTUAL_ID });
+            pos
+        });
+        let mut r = allocate(&self.sharing, &self.edges, &items);
+        let vr = pos.map_or(0.0, |p| r.remove(p));
+        let mut rates = vec![0.0; fl.len()];
+        for (k, &i) in idx.iter().enumerate() {
+            rates[i] = r[k];
+        }
+        (rates, vr)
     }
 
     fn add_starved(&mut self, dt: f64) {
@@ -1073,6 +1339,79 @@ fn fill_order(
         .cmp(&p.rank(b.0))
         .then_with(|| d(a.1).total_cmp(&d(b.1)))
         .then_with(|| a.2.cmp(b.2))
+}
+
+/// SPOTLAB: patch 8. Id of the virtual flow of an estimate or projection:
+/// sorts after every real id with the same class and deadline.
+const VIRTUAL_ID: &str = "\u{10FFFF}virtual";
+
+/// SPOTLAB: patch 8. One transfer of a forward projection.
+#[derive(Clone, Debug)]
+struct ProjFlow {
+    id: String,
+    path: Vec<EdgeId>,
+    cap: Option<f64>,
+    class: FlowClass,
+    deadline: Option<f64>,
+    latency: f64,
+    bytes: f64,
+    own: bool,
+    /// Bottleneck of its path and cap, bytes/s.
+    alone_rate: f64,
+}
+
+impl ProjFlow {
+    /// Remaining time alone on its path (uncontended).
+    fn alone_s(&self) -> f64 {
+        self.latency
+            + if self.bytes <= DONE_EPSILON_BYTES || self.alone_rate == f64::INFINITY {
+                0.0
+            } else if self.alone_rate > 0.0 {
+                self.bytes / self.alone_rate
+            } else {
+                f64::INFINITY
+            }
+    }
+
+    fn time_to_done(&self, rate: f64) -> Option<f64> {
+        if self.bytes <= DONE_EPSILON_BYTES || rate == f64::INFINITY {
+            Some(self.latency)
+        } else if rate > 0.0 {
+            Some(self.latency + self.bytes / rate)
+        } else {
+            None
+        }
+    }
+}
+
+/// SPOTLAB: patch 8. Advance a projection at `rates` to its next
+/// completion: the delay and the completed transfers (removed from `fl`).
+/// `None` when nothing can complete at these rates.
+fn proj_step(fl: &mut Vec<ProjFlow>, rates: &[f64], now: f64) -> Option<(f64, Vec<ProjFlow>)> {
+    let ttd: Vec<Option<f64>> = fl.iter().zip(rates).map(|(f, &r)| f.time_to_done(r)).collect();
+    let dt = ttd.iter().flatten().copied().fold(f64::INFINITY, f64::min);
+    if !dt.is_finite() {
+        return None;
+    }
+    let eps = (now.abs() + dt) * 4.0 * f64::EPSILON + DONE_EPSILON_SECONDS;
+    let mut done = Vec::new();
+    let mut keep = Vec::with_capacity(fl.len());
+    for ((mut f, d), &r) in fl.drain(..).zip(ttd).zip(rates) {
+        if d.is_some_and(|d| d <= dt + eps) {
+            done.push(f);
+            continue;
+        }
+        let mut left = dt;
+        let l = f.latency.min(left);
+        f.latency -= l;
+        left -= l;
+        if left > 0.0 && r > 0.0 {
+            f.bytes = (f.bytes - r * left).max(0.0);
+        }
+        keep.push(f);
+    }
+    *fl = keep;
+    Some((dt, done))
 }
 
 /// SPOTLAB: patch 7. Rates for `items` (in fill order) over `edges` under
@@ -2037,5 +2376,147 @@ mod tests {
         assert_eq!(FlowClass::of(Owner::External, "rec:x"), FlowClass::Rec);
         assert_eq!(FlowClass::of(Owner::External, "wl:x"), FlowClass::Wl);
         assert_eq!(FlowClass::of(Owner::Write, "x"), FlowClass::Offload);
+    }
+
+    // ---- SPOTLAB: patch 8 (round 3): projections ------------------------------
+
+    fn mig(f: &mut Flows, id: &str, e: &[EdgeId], bytes: u64, cap: Option<f64>, origin: usize) {
+        f.submit_capped(id.into(), Owner::Migration, e.to_vec(), bytes, 0.0, cap, f.now());
+        f.tag(id, Some(origin), Some(100.0));
+    }
+
+    fn from3(o: Owner, origin: Option<usize>) -> bool {
+        o == Owner::Migration && origin == Some(3)
+    }
+
+    /// The projection with no arrivals is the simulation with no arrivals:
+    /// randomized scenarios in every mode (caps, latencies, deadlines,
+    /// a partly drained state), every completion time.
+    #[test]
+    fn project_completions_matches_the_simulation_without_arrivals() {
+        for mode in MODES {
+            for seed in 1..=40u64 {
+                let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+                let ne = 3 + rng.below(5) as usize;
+                let mut f = random_edges(&mut rng, ne, 2);
+                f.set_sharing(policy(mode)).unwrap();
+                for k in 0..(2 + rng.below(8) as usize) {
+                    random_submit(&mut rng, &mut f, k, 0.0);
+                }
+                // Partly drained, through the lazy fast path too.
+                f.advance(0.0);
+                let t1 = 0.5 * f.next_completion_delay().unwrap_or(1.0);
+                f.advance(t1);
+                let proj: HashMap<String, f64> = f.project_completions(&|_, _| true).into_iter().collect();
+                let before: Vec<(String, f64)> = {
+                    let ids: Vec<String> = f.in_flight.keys().cloned().collect();
+                    let mut v: Vec<_> = ids.into_iter().map(|k| { let r = f.rate_of(&k).unwrap(); (k, r) }).collect();
+                    v.sort_by(|a, b| a.0.cmp(&b.0));
+                    v
+                };
+                // Read-only: the rates are untouched by the query.
+                let again: Vec<(String, f64)> = {
+                    let _ = f.project_completions(&|_, _| true);
+                    let ids: Vec<String> = f.in_flight.keys().cloned().collect();
+                    let mut v: Vec<_> = ids.into_iter().map(|k| { let r = f.rate_of(&k).unwrap(); (k, r) }).collect();
+                    v.sort_by(|a, b| a.0.cmp(&b.0));
+                    v
+                };
+                assert_eq!(before, again);
+                let n = f.num_in_flight();
+                let mut actual: HashMap<String, f64> = HashMap::new();
+                for _ in 0..100 {
+                    let Some(d) = f.next_completion_delay() else { break };
+                    let now = f.now() + d;
+                    for (_, id) in f.advance(now) {
+                        actual.insert(id, now);
+                    }
+                }
+                assert_eq!(actual.len(), n, "{mode:?} seed {seed}: all complete");
+                for (id, t) in &actual {
+                    let p = proj[id];
+                    assert!((p - t).abs() <= 1e-6 * t.max(1.0), "{mode:?} seed {seed} {id}: projected {p}, actual {t}");
+                }
+            }
+        }
+    }
+
+    /// Round 3, M1: parallel capped copies leaving one node finish together
+    /// (not one after another), and a new capped copy that still fits beside
+    /// them starts now.
+    #[test]
+    fn parallel_capped_copies_project_in_parallel() {
+        let mut f = Flows::new();
+        let e = f.add_edge("nic", 10.0);
+        for k in 0..4 {
+            mig(&mut f, &format!("rec:mig:{k}:0"), &[e], 25, Some(2.5), 3);
+        }
+        let done = f.project_completions(&from3);
+        assert_eq!(done.len(), 4);
+        assert!(done.iter().all(|(_, t)| approx(*t, 10.0)), "{done:?}");
+        // The NIC is full: a fifth copy starts when they end (once, not 4×), then runs alone.
+        let (s, end) = f.project_new_after(&[e], 25.0, 0.0, Some(2.5), FlowClass::Rec, Some(100.0), &from3);
+        assert!(approx(s, 10.0) && approx(end, 20.0), "{s} {end}");
+        // Three of them leave room for a fourth: it starts now.
+        f.cancel("rec:mig:3:0");
+        let (s, end) = f.project_new_after(&[e], 25.0, 0.0, Some(2.5), FlowClass::Rec, Some(100.0), &from3);
+        assert!(approx(s, 0.0) && approx(end, 10.0), "{s} {end}");
+        // An aborted copy is simply gone from the projection (no stale end).
+        for k in 0..3 {
+            f.cancel(&format!("rec:mig:{k}:0"));
+        }
+        assert!(f.project_completions(&from3).is_empty());
+    }
+
+    /// Round 3, M3: a transient higher-priority flow on the NIC (strict
+    /// priority: the hand-off starves rec flows now) delays the projection;
+    /// it never makes it infinite.
+    #[test]
+    fn a_transient_priority_flow_delays_but_never_poisons_a_projection() {
+        let mut f = Flows::new();
+        let e = f.add_edge("nic", 10.0);
+        f.set_sharing(policy(SharingMode::StrictPriority)).unwrap();
+        mig(&mut f, "rec:mig:a:0", &[e], 100, None, 3);
+        f.submit("h".into(), Owner::Handoff, vec![e], 10, 0.0, 0.0);
+        assert_eq!(f.estimate_new_alloc(&[e], 100.0, 0.0, None, FlowClass::Rec, Some(100.0)), f64::INFINITY);
+        // The hand-off ends at 1, then the copy runs alone: 1 + 10.
+        let done = f.project_completions(&from3);
+        assert!(approx(done[0].1, 11.0), "{done:?}");
+        let (s, end) = f.project_new_after(&[e], 50.0, 0.0, None, FlowClass::Rec, Some(100.0), &from3);
+        assert!(approx(s, 11.0) && approx(end, 16.0), "{s} {end}");
+    }
+
+    /// Round 3, M4: under `edf_within_class` a new hand-off queued behind an
+    /// in-flight one (rate 0 now) is projected as a serial queue.
+    #[test]
+    fn edf_projects_a_serial_queue() {
+        let mut f = Flows::new();
+        let e = f.add_edge("nic", 10.0);
+        f.set_sharing(policy(SharingMode::EdfWithinClass)).unwrap();
+        f.submit("h1".into(), Owner::Handoff, vec![e], 50, 0.0, 0.0);
+        f.tag("h1", Some(0), Some(5.0));
+        f.submit("h2".into(), Owner::Handoff, vec![e], 20, 0.0, 0.0);
+        f.tag("h2", Some(0), Some(5.0));
+        assert_eq!(f.estimate_new_alloc(&[e], 100.0, 0.0, None, FlowClass::Handoff, Some(5.0)), f64::INFINITY);
+        let (s, end) = f.project_new_after(&[e], 100.0, 0.0, None, FlowClass::Handoff, Some(5.0), &|_, _| false);
+        assert!(approx(s, 0.0) && approx(end, 17.0), "{s} {end}: 5 + 2 + 10");
+        // An earlier deadline goes first.
+        let (_, end) = f.project_new_after(&[e], 100.0, 0.0, None, FlowClass::Handoff, Some(1.0), &|_, _| false);
+        assert!(approx(end, 10.0), "{end}");
+    }
+
+    /// A zero-capacity path never completes: priced uncontended (still ∞),
+    /// without looping; unrelated transfers are left out of the projection.
+    #[test]
+    fn a_dead_path_projects_to_infinity_and_ends() {
+        let mut f = Flows::new();
+        let dead = f.add_edge("dead", 0.0);
+        let other = f.add_edge("other", 10.0);
+        mig(&mut f, "rec:mig:a:0", &[dead], 10, None, 3);
+        f.submit("x".into(), Owner::External, vec![other], 10, 0.0, 0.0);
+        let done = f.project_completions(&from3);
+        assert_eq!(done, vec![("rec:mig:a:0".to_string(), f64::INFINITY)]);
+        let (s, end) = f.project_new_after(&[other], 10.0, 0.0, None, FlowClass::Rec, None, &from3);
+        assert!(approx(s, 0.0) && approx(end, 2.0), "{s} {end}: shares `other` with x only");
     }
 }

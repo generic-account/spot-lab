@@ -202,16 +202,31 @@ pub trait Ctx {
         None
     }
     /// Seconds a decode-migration copy of `bytes` from `src` to `dst` would take if it started
-    /// once the migrations already leaving `src`'s node are done (those flows left out of the
-    /// allocation; [`Ctx::flow_estimate_s`] would share the NIC with them, or under a priority
-    /// fill queue behind them). For a policy serializing copies on one NIC that accounts for the
-    /// copies ahead itself. Default: `flow_estimate_s`.
+    /// once the migrations already leaving `src`'s node no longer slow it: the seconds of
+    /// [`Ctx::migration_after_projection`] ([`Ctx::flow_estimate_s`] would share the NIC with
+    /// them, or under a priority fill queue behind them). Default: `flow_estimate_s`.
     fn migration_after_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
         self.flow_estimate_s(bytes, &Endpoint::Worker(src), &Endpoint::Worker(dst))
     }
+    /// Projected `(start, seconds)` of a decode-migration copy of `bytes` from `src` to `dst`
+    /// that starts once the migrations in flight leaving `src`'s node no longer slow it: the
+    /// flow model runs every in-flight flow forward under the active sharing mode (per-flow caps,
+    /// parallel flows, priority fills; no new arrivals) and `start` (absolute, ≥ the model's
+    /// clock) is the first instant they stop slowing the copy, `seconds` its flow time from then
+    /// (no setup). Default: `(now, migration_after_estimate_s)` (no flow model).
+    fn migration_after_projection(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<(Time, f64)> {
+        Some((self.now(), self.migration_after_estimate_s(bytes, src, dst)?))
+    }
+    /// Whether `req`'s migration has a copy flow in flight (`two_phase` phase 1, or the final
+    /// flow), visible to the flow estimates. Default `false`.
+    fn migration_copying(&self, _req: &RequestId) -> bool {
+        false
+    }
     /// Seconds a prefill → decode hand-off of `bytes` from prefill worker `src` to decode worker
-    /// `dst` would take now, priced as the `handoff`-class flow it would be (its path, cap and
-    /// the source's notice deadline). Default: `flow_estimate_s`.
+    /// `dst` would take from now, priced as the `handoff`-class flow it would be (its path, cap
+    /// and the source's notice deadline), the in-flight flows projected forward (a hand-off
+    /// queued behind others waits for them; `+∞` only on a dead path). Default:
+    /// `flow_estimate_s`.
     fn handoff_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
         self.flow_estimate_s(bytes, &Endpoint::Worker(src), &Endpoint::Worker(dst))
     }

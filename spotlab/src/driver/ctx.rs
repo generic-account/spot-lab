@@ -472,8 +472,23 @@ impl Ctx for DriverCtx<'_> {
         let g = self.d.engine.memory();
         let g = g.lock().unwrap();
         let (a, b) = (src.0 as usize, dst.0 as usize);
-        g.estimate_migration_after_node(a, b, bytes, self.d.p.rec_flow_cap, g.worker_deadline(a))
+        g.project_migration_after_node(a, b, bytes, self.d.p.rec_flow_cap, g.worker_deadline(a))
             .ok()
+            .map(|(_, s)| s)
+    }
+
+    fn migration_after_projection(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<(Time, f64)> {
+        self.d.engine.worker_state(WorkerId(src.0))?;
+        self.d.engine.worker_state(WorkerId(dst.0))?;
+        let g = self.d.engine.memory();
+        let g = g.lock().unwrap();
+        let (a, b) = (src.0 as usize, dst.0 as usize);
+        g.project_migration_after_node(a, b, bytes, self.d.p.rec_flow_cap, g.worker_deadline(a))
+            .ok()
+    }
+
+    fn migration_copying(&self, req: &RequestId) -> bool {
+        self.d.engine.migration_copying(&req.0)
     }
 
     fn handoff_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {

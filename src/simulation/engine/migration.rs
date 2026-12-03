@@ -288,6 +288,17 @@ impl Engine {
         )
     }
 
+    /// SPOTLAB: patch 8. Whether `req_id`'s migration has a copy flow in
+    /// flight in the memory graph (`two_phase` phase 1, or the final flow):
+    /// its bytes are then visible to the flow estimates and projections.
+    pub fn migration_copying(&self, req_id: &str) -> bool {
+        self.mig
+            .by_req
+            .get(req_id)
+            .and_then(|id| self.mig.by_id.get(id))
+            .is_some_and(|m| matches!(m.stage, Stage::Phase1 { .. } | Stage::Frozen { .. }))
+    }
+
     /// SPOTLAB: patch 8. The worker whose running set holds `req_id`, or
     /// that a frozen migration of it is leaving.
     pub fn request_worker(&self, req_id: &str) -> Option<WorkerId> {

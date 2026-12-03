@@ -2448,11 +2448,16 @@ fn admission_hybrid_migrates_where_it_buys_the_slo() {
         migration_setup_s: 0.0,
         ..MigrateParams::default()
     };
+    // The engine's setup matches the policy's (0), as the config builder makes it: the queue
+    // wait behind a frozen copy is the flow model's projection, which includes the engine's
+    // setup latency (round 3).
     let run = |p: MigrateParams, g: f64| {
-        driver(mig_fx(1e11, reqs.clone(), 3.0), hybrid(HybridKind::Admission, p, g, vec![]))
-            .run()
-            .unwrap()
-            .driver
+        let mut d = driver(mig_fx(1e11, reqs.clone(), 3.0), hybrid(HybridKind::Admission, p, g, vec![]));
+        d.engine.set_migration_config(inference_lab::simulation::MigrationConfig {
+            setup_s: 0.0,
+            ..inference_lab::simulation::MigrationConfig::default()
+        });
+        d.run().unwrap().driver
     };
     let d = run(p0.clone(), f64::INFINITY);
     assert_no_dup_or_loss(&d);
