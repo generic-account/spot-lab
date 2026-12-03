@@ -326,7 +326,8 @@ def runs_table(runs_dir, plan_dir=None, *, summary: bool = True) -> pd.DataFrame
             if row.get("status") == "ok" and summary and "bill_total" in row:
                 r = rebill_row(pd.Series(row), _rebill_cfg(Path(row["run_dir"])), s["candidate_key"], s["table"])
             else:
-                r = {k: v for k, v in row.items() if not k.startswith(_CAND_PREFIXES)}
+                # the representative's *_spec stay (serving identity), as in ff_rebill.rebill_row
+                r = {k: v for k, v in row.items() if not k.startswith(_CAND_PREFIXES) or k.endswith("_spec")}
                 r.update(meta_candidate_key=s["candidate_key"], candidate_id=s["candidate_key"],
                          rebilled_from=row.get("planner_key"), planner_key=sk, meta_ff_siblings=None, run_id=None)
                 r.update(L.candidate_columns(s["table"]))
@@ -910,10 +911,10 @@ def length_bucket(req: pd.DataFrame, col: str = "input_tokens", edges: Sequence 
     return cut.rename(f"{col}_bucket")
 
 
-def _unit_col(df: pd.DataFrame) -> str:
-    """The run-level key of a loader frame: ``planner_key`` when present (keyed selections,
-    ff_rebill siblings share a run_id), else ``run_id``."""
-    return "planner_key" if "planner_key" in df.columns else "run_id"
+def _unit_cols(df: pd.DataFrame) -> List[str]:
+    """The run-level key of a loader frame: (``planner_key``, ``run_id``) when keyed (ff_rebill
+    siblings share a run_id; unindexed run dirs share a null planner_key), else ``run_id``."""
+    return ["planner_key", "run_id"] if "planner_key" in df.columns else ["run_id"]
 
 
 def _groupby(df: pd.DataFrame, keys):
@@ -925,7 +926,7 @@ def slo_attainment(req: pd.DataFrame, L: str, by=None, counted_only: bool = True
     the joint failure categories of ``summary.slo_fail`` as counts. ``by`` takes column names
     and/or Series (e.g. `length_bucket`); default the run key (``planner_key`` when present,
     so ff_rebill siblings are not merged, else ``run_id``)."""
-    by = [_unit_col(req)] if by is None else list(by)
+    by = _unit_cols(req) if by is None else list(by)
     r = req[req["counted"].astype(bool)] if counted_only else req
     keys = [r[k] if isinstance(k, str) else k.loc[r.index] for k in by]
     m = r[f"slo_fail_{L}"]
@@ -958,9 +959,13 @@ def event_aligned(ts: pd.DataFrame, events: pd.DataFrame, kind="kill", window=(-
         ev = ev[ev["kind"].isin([kind] if isinstance(kind, str) else list(kind))]
     on = ["planner_key", "run_id"] if "planner_key" in ts.columns and "planner_key" in ev.columns else ["run_id"]
     keep = [c for c in ("t_s", "kind", "instance", "event_id", "source") if c in ev.columns]
+    if on == ["run_id"] and "planner_key" in ev.columns:
+        # a keyed events frame repeats a run's events per planner key: keep one key's copy
+        # (never drop_duplicates: distinct simultaneous actions can share the projected columns)
+        pk = ev["planner_key"]
+        first = pk.groupby(ev["run_id"], dropna=False).transform("first")
+        ev = ev[(pk == first) | (pk.isna() & first.isna())]
     ev = ev[on + keep]
-    if on == ["run_id"]:
-        ev = ev.drop_duplicates()  # a keyed events frame repeats a run's events per planner key
     ev = ev.sort_values(on + ["t_s"], kind="stable").copy()
     ev["event_idx"] = _groupby(ev, on).cumcount()
     ev = ev[on + ["t_s", "event_idx"] + (["instance"] if "instance" in ev.columns else [])]
@@ -975,7 +980,7 @@ def cost_by(ts_role: pd.DataFrame, by=None, window_only: bool = True) -> pd.Data
     """Σ cost columns of ``ts_role`` (``final_bill_split.v1``) per group, in-window rows by
     default; Σ over a run's in-window rows plus ``ts_fleet.transfer_usd`` = ``bill.total``.
     ``by`` defaults to (run key, ``role``), the run key being ``planner_key`` when present."""
-    by = [_unit_col(ts_role), "role"] if by is None else list(by)
+    by = _unit_cols(ts_role) + ["role"] if by is None else list(by)
     r = ts_role[ts_role["in_window"].astype(bool)] if window_only else ts_role
     return _groupby(r, by)[list(COST_COLS) + ["cost_total_usd"]].sum().reset_index()
 
@@ -1145,7 +1150,8 @@ def compact(runs_dir, out_dir, tables: Optional[Sequence[str]] = None, *, legacy
         if dest.exists():
             shutil.rmtree(dest)
         kw = dict(format="parquet", partitioning=ds.partitioning(pa.schema([("run_id", pa.string())]), flavor="hive"),
-                  existing_data_behavior="overwrite_or_ignore", file_options=opts)
+                  existing_data_behavior="overwrite_or_ignore", file_options=opts,
+                  max_open_files=64)  # one partition per run: stay well below `ulimit -n` (1024)
         direct = [u for u in units if u.outputs is not None and u.has(t) and u.dir.parent == runs_dir
                   and u.dir.name == u.run_id]
         n = 0

@@ -711,3 +711,52 @@ def test_rebill_per_role_reconciles_ledger_and_series(tmp_path):
     a0 = 98.0 + 10.0
     a1 = 98.0 + 10.0 * 0.4
     assert rt.loc["pk_b", "bill_serving"] * a1 / a0 != pytest.approx(rt.loc[sb, "bill_serving"], rel=1e-6)
+
+
+# ------------------------------------------------------------------------------ G1 round 2 (Neon, 202c672)
+def test_g1r2_01_compact_bounds_open_files(tmp_path, monkeypatch):
+    """One partition per run: compact must cap open files (pyarrow defaults to 1024 = ulimit -n)."""
+    runs = _copy(tmp_path)
+    seen = []
+    real = ds.write_dataset
+
+    def spy(data, *a, **k):
+        seen.append(k.get("max_open_files"))
+        return real(data, *a, **k)
+
+    monkeypatch.setattr(ds, "write_dataset", spy)
+    _compacted(runs, tmp_path / "c", ("requests",))
+    assert seen and all(m is not None and m <= 128 for m in seen)
+
+
+def test_g1r2_02_event_aligned_keeps_simultaneous_actions():
+    fl = O.load_timeseries(RUNS, "fleet", [A])
+    ev = O.load_events(RUNS, [A])
+    for kind in ("policy_action", "resubmit"):
+        n = int((ev.kind == kind).sum())
+        al = O.event_aligned(fl, ev, kind, (-1e9, 1e9))
+        assert al.event_idx.nunique() == n, kind  # simultaneous distinct actions all kept
+    assert (ev.kind == "resubmit").sum() == 2 and ev[ev.kind == "resubmit"].t_s.nunique() == 1
+
+
+def test_g1r2_03_aggregates_keep_unindexed_runs_apart(tmp_path):
+    runs = _copy(tmp_path)
+    for name in ("d0000000000000d4", "e0000000000000e5"):
+        shutil.copytree(RUNS / A, runs / name)
+    rt = O.runs_table(runs)
+    c = O.cost_by(O.load_timeseries(runs, "role", rt))
+    one = O.cost_by(O.load_timeseries(runs, "role", [A])).cost_total_usd.iloc[0]
+    un = c[c.planner_key.isna()]
+    assert sorted(un.run_id) == ["d0000000000000d4", "e0000000000000e5"]
+    assert un.cost_total_usd.tolist() == pytest.approx([one, one])
+    att = O.slo_attainment(O.load_requests(runs, rt), "interactive")
+    n = O.slo_attainment(O.load_requests(runs, [A]), "interactive").n.iloc[0]
+    assert att[att.planner_key.isna()].n.tolist() == [n, n]
+
+
+def test_g1r2_04_sibling_spec_without_summary(tmp_path):
+    runs = _with_siblings(tmp_path)
+    sa = "pk_a+rebill:candA_allspot"
+    a = O.runs_table(runs, summary=True).set_index("planner_key").loc[sa, "aggregated_spec"]
+    b = O.runs_table(runs, summary=False).set_index("planner_key").loc[sa, "aggregated_spec"]
+    assert a == b == "off"
