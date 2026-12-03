@@ -777,6 +777,8 @@ enum EventKind {
     WorkerKilled {
         pool: PoolId,
         worker: WorkerId,
+        /// SPOTLAB: patch 17. Its final preemption count.
+        preemptions: u64,
     },
     /// SPOTLAB: patch 8. A change the caller made between steps (an
     /// eviction) to report in a step at the current time.
@@ -896,7 +898,33 @@ pub enum WorkerEvent {
         pool: PoolId,
         worker: WorkerId,
         killed: bool,
+        /// SPOTLAB: patch 17. The replica's final preemption count (Σ over
+        /// its ranks of `Scheduler::num_preemptions`) at its removal.
+        preemptions: u64,
     },
+}
+
+/// SPOTLAB: patch 17. A live replica's load as of the engine's last step
+/// (see [`Engine::worker_gauges`]); counts are summed over its DP ranks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerGauge {
+    /// The replica's first rank (its id in [`WorkerEvent`]s).
+    pub leader: WorkerId,
+    pub pool: PoolId,
+    /// Requests in the running set (`Scheduler::num_running`); migration
+    /// inbound shells are not among them.
+    pub running: u32,
+    /// Queued requests, including those waiting on a tier transfer or a
+    /// storage read (`Scheduler::num_waiting`).
+    pub waiting: u32,
+    /// Decode-migration inbound shells held (`Scheduler::num_inbound`).
+    pub inbound: u32,
+    /// HBM KV blocks in use, referenced or reserved (total − free), and
+    /// the total; `used / total` is `KVCacheManager::utilization`.
+    pub kv_used_blocks: u64,
+    pub kv_total_blocks: u64,
+    /// Preemptions so far (`Scheduler::num_preemptions`).
+    pub preemptions: u64,
 }
 
 /// Why the engine handed a request back unfinished.
@@ -2230,10 +2258,11 @@ impl Engine {
             );
         }
         let queued: Vec<String> = queued.into_iter().map(|(id, _)| id).collect();
-        let replica = self.remove_worker(pool, leader, &queued);
+        let (replica, preemptions) = self.remove_worker(pool, leader, &queued);
         self.push_first(EventKind::WorkerKilled {
             pool,
             worker: replica,
+            preemptions,
         });
         Ok(())
     }
@@ -2309,11 +2338,12 @@ impl Engine {
             self.topology.pools[pool].worker_mut(leader).retiring = false;
             return None;
         }
-        let worker = self.remove_worker(pool, leader, &[]);
+        let (worker, preemptions) = self.remove_worker(pool, leader, &[]);
         Some(WorkerEvent::Removed {
             pool,
             worker,
             killed: false,
+            preemptions,
         })
     }
 
@@ -2323,8 +2353,14 @@ impl Engine {
     /// Its pending events go too — and the hand-off starts of `handoffs` —
     /// so the clock never runs on for a replica that is gone. Its cancelled
     /// transfers may have moved the next drain, so the drain event is
-    /// re-armed by the step's flow pump. Returns the replica's id.
-    fn remove_worker(&mut self, pool: PoolId, leader: usize, handoffs: &[String]) -> WorkerId {
+    /// re-armed by the step's flow pump. Returns the replica's id and
+    /// (SPOTLAB: patch 17) its final preemption count.
+    fn remove_worker(
+        &mut self,
+        pool: PoolId,
+        leader: usize,
+        handoffs: &[String],
+    ) -> (WorkerId, u64) {
         let now = self.current_time;
         let p = &mut self.topology.pools[pool];
         let members = p.members_of(leader).to_vec();
@@ -2336,6 +2372,8 @@ impl Engine {
             removed.push(w);
         }
         let id = removed[0].id();
+        // SPOTLAB: patch 17. Read before the ranks are dropped.
+        let preemptions: u64 = removed.iter().map(|w| w.scheduler.num_preemptions()).sum();
         p.refresh_routing();
         if removed[0].joined {
             p.router.on_worker_removed(id, now);
@@ -2369,7 +2407,7 @@ impl Engine {
             _ => true,
         });
         self.flow_due = None;
-        id
+        (id, preemptions)
     }
 
     fn push(&mut self, time: f64, kind: EventKind) {
@@ -2490,6 +2528,49 @@ impl Engine {
             }
         }
         out
+    }
+
+    /// SPOTLAB: patch 17. One gauge per live replica (starting, active or
+    /// draining), by pool, then in the order the replicas were added (as
+    /// [`Self::pool_members`]): its load as of the last step, summed over
+    /// its DP ranks. Read-only: no event, RNG or lazy state moves.
+    pub fn worker_gauges(&self) -> Vec<WorkerGauge> {
+        let mut out = Vec::new();
+        for (pool, p) in self.topology.pools.iter().enumerate() {
+            for group in p.groups.iter().filter(|g| p.is_live(g[0])) {
+                let mut g = WorkerGauge {
+                    leader: p.worker(group[0]).id(),
+                    pool,
+                    running: 0,
+                    waiting: 0,
+                    inbound: 0,
+                    kv_used_blocks: 0,
+                    kv_total_blocks: 0,
+                    preemptions: 0,
+                };
+                for &m in group {
+                    let s = &p.worker(m).scheduler;
+                    let kv = s.kv_cache_manager();
+                    let total = kv.total_blocks() as u64;
+                    g.running += s.num_running() as u32;
+                    g.waiting += s.num_waiting() as u32;
+                    g.inbound += s.num_inbound() as u32;
+                    g.kv_used_blocks += total.saturating_sub(kv.num_free_blocks() as u64);
+                    g.kv_total_blocks += total;
+                    g.preemptions += s.num_preemptions();
+                }
+                out.push(g);
+            }
+        }
+        out
+    }
+
+    /// SPOTLAB: patch 17. [`Self::flow_class_stats`] as a drain of the
+    /// flows to `t` would leave it, indexed by [`FlowClass::idx`], without
+    /// advancing or draining them ([`crate::kv_cache::Flows::class_stats_at`]).
+    /// Valid for `t` from the last step up to the next event.
+    pub fn flow_class_stats_at(&self, t: f64) -> [ClassStats; FlowClass::COUNT] {
+        self.topology.memory.lock().unwrap().flows().class_stats_at(t)
     }
 
     /// Total preemptions across all pools.
@@ -2887,11 +2968,16 @@ impl Engine {
                 ..StepOutcome::new(now, StepKind::WorkerRemoved)
             },
             EventKind::Report => StepOutcome::new(now, StepKind::Report),
-            EventKind::WorkerKilled { pool, worker } => StepOutcome {
+            EventKind::WorkerKilled {
+                pool,
+                worker,
+                preemptions,
+            } => StepOutcome {
                 worker_event: Some(WorkerEvent::Removed {
                     pool,
                     worker,
                     killed: true,
+                    preemptions,
                 }),
                 ..StepOutcome::new(now, StepKind::WorkerRemoved)
             },

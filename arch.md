@@ -626,6 +626,7 @@ networks_project/              fork of doublewordai/inference-lab (remote `upstr
 | 14 | `Topology::from_disagg_per_pool`: a scheduler config per P/D pool | done |
 | 15 | P/D hand-offs over the NICs (`handoff_flow_cap`, `StepOutcome.handoffs`) | done |
 | 16 | Speculative decoding under a pricer (§8.5) | done |
+| 17 | Read-only observer accessors (`docs/design/outputs.md` §8): `Engine::worker_gauges`, `Engine::flow_class_stats_at` / `Flows::class_stats_at` (no drain), `WorkerEvent::Removed.preemptions` | done |
 | A1 | AISim: public `iteration_dispatch()` / `IterationDispatch`, `mixed_ops_supported()`, `nextn()` (`patches/aisim-A1.patch`) | done |
 
 IL also gained `[scheduler] admission` (§8.3) and `handoff_bytes` (§8.4) options. The run manifest's `il_patches` lists the patches the driver records.

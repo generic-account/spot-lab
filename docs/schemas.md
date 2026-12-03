@@ -584,7 +584,7 @@ The expanded single-run config (`schema = "run.v2"`). Its keys, defaults and val
 { "schema": "run.v2", "run_id": "…", "experiment": "…", "candidate_id": "…", "env_id": "…",
   "mode": "long_horizon", "rep": 3, "split": "selection | heldout",
   "pair": { "pair_id": "…", "arm": "base | event", "k": 2, "t0_s": 0.0, "t0_index": 0, "victim_ages_s": [], "cost_window": [0.0, 0.0] },
-  "commits": { "spotlab": "…" }, "il_patches": ["1", "2", "2b", "3", "4", "5", "6", "7", "8", "10", "11", "12", "13", "14", "15", "16"], "timing_model": "aisim | roofline",
+  "commits": { "spotlab": "…" }, "il_patches": ["1", "2", "2b", "3", "4", "5", "6", "7", "8", "10", "11", "12", "13", "14", "15", "16", "17"], "timing_model": "aisim | roofline",
   "timing_keys": [], "router": { "entry": "kv_aware", "decode": "kv_aware_decode" },
   "components": { "workload": {}, "process": {}, "victim": "fraction", "availability": {}, "provider": {}, "policy": "drain",
                   "replace_at": null, "weight_load": {}, "engine": {}, "flow_sharing": {}, "handoff": {} },

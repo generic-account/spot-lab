@@ -438,6 +438,30 @@ while self.obs.next_boundary() <= t_next { self.obs.close_interval(&*self, b); }
 - `WorkerEvent::Removed` gains `preemptions: u64` (final count); this is additive.
 - `Engine::router_stats(&self)`, if not already public.
 
+*As implemented (WP IL; tests `patch17_*` in `src/simulation/spotlab_tests.rs` and `src/kv_cache/flows.rs`):*
+
+```rust
+// inference_lab::simulation (re-exported)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerGauge {
+    pub leader: WorkerId, pub pool: PoolId,
+    pub running: u32, pub waiting: u32, pub inbound: u32,
+    pub kv_used_blocks: u64, pub kv_total_blocks: u64,
+    pub preemptions: u64,
+}
+impl Engine {
+    pub fn worker_gauges(&self) -> Vec<WorkerGauge>;
+    pub fn flow_class_stats_at(&self, t: f64) -> [ClassStats; FlowClass::COUNT]; // indexed by FlowClass::idx
+}
+impl Flows { pub fn class_stats_at(&self, t: f64) -> [ClassStats; FlowClass::COUNT]; }
+WorkerEvent::Removed { pool: PoolId, worker: WorkerId, killed: bool, preemptions: u64 }
+```
+
+- `worker_gauges`: one entry per live replica (starting, active or draining), by pool, then in the order added (as `pool_members`); a removed replica has none. Counts are sums over DP ranks: `running` = `num_running` (inbound migration shells excluded), `waiting` = `num_waiting` (queued plus those waiting on a tier transfer or storage read), `inbound` = `num_inbound`, `kv_used_blocks` = total − free HBM blocks (Σ used / Σ total = `kv_cache_util`), `preemptions` = `num_preemptions`. P/D requests parked on a hand-off are on no replica.
+- **Deviation, `flow_class_stats_at`:** no debug-assert and no "as of the last drain" fallback. Rates *can* be stale between steps: `kill_worker` (and other between-step calls that abandon transfers) leave them dirty until the next step's pump. In that case the drain to `t` runs on a scratch clone of `Flows`, which gives the exact value the next drain would produce and leaves the engine untouched. Otherwise the in-flight contribution is computed analytically with `drain_to`'s arithmetic and order, so it equals `class_stats` bit for bit at a drain. `t` before the flows' last advance returns the stored accounting. Completions are not anticipated, so `t` is meaningful up to the next event. The return type is the bare array of §8, not `flow_class_stats`' `(FlowClass, ClassStats)` pairs.
+- `Removed.preemptions`: Σ over the replica's ranks, read in `remove_worker` before the ranks are dropped; for a kill it rides on the internal `WorkerKilled` event. Existing `Removed { .. }` patterns are unaffected; exhaustive literals gain the field.
+- `router_stats(&self) -> &RouterStats` (entry pool), `pool_router_stats()` and `decode_router_stats()` were already public: unchanged.
+
 **Tests:**
 
 | Test | What it checks |
