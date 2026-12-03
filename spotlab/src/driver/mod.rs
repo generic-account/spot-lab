@@ -962,7 +962,7 @@ impl Driver {
                 self.obs.actions.push(row);
                 self.obs.migs.remove(&ev.mig_id);
                 if self.buf.reqs[i].status == Status::InEngine {
-                    self.buf.reqs[i].obs.worker = Some(self.obs.leader_of(ev.dst.0));
+                    self.buf.reqs[i].obs.set_worker(Some(self.obs.leader_of(ev.dst.0)));
                 }
                 self.mig_stats.succeeded += 1;
                 self.mig_stats.bytes_migrated += rec.bytes;
@@ -1038,16 +1038,9 @@ impl Driver {
                         if p.num_output > 0 {
                             r.instance = inst;
                         }
-                        r.obs.worker = Some(leader);
-                        if sched {
-                            if r.obs.last_sched_t.is_none() {
-                                r.obs.last_sched_t = Some(it.start_time);
-                                self.obs.on_admission(leader);
-                            }
-                            r.obs.first_sched_t.get_or_insert(it.start_time);
-                            if pd {
-                                r.obs.prefill_worker = Some(leader);
-                            }
+                        r.obs.set_worker(Some(leader));
+                        if sched && r.obs.on_sched(it.start_time, r.release_t, leader, pd) {
+                            self.obs.on_admission(leader);
                         }
                     }
                 }
@@ -1141,11 +1134,11 @@ impl Driver {
             r.instance = self.worker_inst.get(&w).copied();
         }
         // Run outputs v1 (write-only).
-        r.obs.worker = c.worker.map(|w| self.obs.leader_of(w)).or(r.obs.worker);
-        r.obs.prefill_done_t = Some(c.prefill_done_time);
-        r.obs.handoff_done_t = Some(c.handoff_done_time);
-        r.obs.decode_cached = c.decode_cached_tokens;
-        r.obs.num_preemptions = Some(c.num_preemptions);
+        if let Some(w) = c.worker {
+            r.obs.set_worker(Some(self.obs.leader_of(w)));
+        }
+        r.obs.on_completion(r.release_t, c.prefill_done_time, c.handoff_done_time,
+                            c.decode_cached_tokens, c.num_preemptions);
         match r.status {
             Status::InEngine if c.rejected => {
                 self.set_final(i, Status::Rejected);
@@ -1201,7 +1194,7 @@ impl Driver {
             r.instance = inst;
             // Run outputs v1 (write-only): the replica it was on or bound for.
             if let Some(w) = f.worker {
-                r.obs.worker = Some(self.obs.leader_of(w.0));
+                r.obs.set_worker(Some(self.obs.leader_of(w.0)));
             }
             self.obs.maybe_held.insert(i);
             r.recovery.push(RecoveryMark {
@@ -1245,7 +1238,7 @@ impl Driver {
             let id = self.buf.reqs[i].id.0.clone();
             // Run outputs v1 (read-only lookup, write-only field): where it was held.
             if let Some(w) = self.engine.request_worker(&id) {
-                self.buf.reqs[i].obs.worker = Some(self.obs.leader_of(w.0));
+                self.buf.reqs[i].obs.set_worker(Some(self.obs.leader_of(w.0)));
             }
             if let CancelOutcome::Deferred(_) = self.engine.cancel_request(&id)? {
                 self.buf.reqs[i].cancel_pending = true;
@@ -1587,7 +1580,7 @@ impl Driver {
                 }
                 r.payload = Payload::Il(req);
                 r.instance = None;
-                r.obs.worker = None;
+                r.obs.set_worker(None);
                 r.recovery.push(RecoveryMark {
                     t: now,
                     kind: "reroute",
@@ -1999,10 +1992,7 @@ impl Driver {
             r.status = Status::InEngine;
             r.attempts += 1;
             // Run outputs v1 (write-only): a new attempt.
-            r.obs.first_submit_t.get_or_insert(self.now);
-            r.obs.last_submit_t = Some(self.now);
-            r.obs.last_sched_t = None;
-            r.obs.worker = None;
+            r.obs.on_submit(self.now);
             let resubmit = r.attempts > 1;
             if r.attempts > 1 {
                 r.recovery.push(RecoveryMark {

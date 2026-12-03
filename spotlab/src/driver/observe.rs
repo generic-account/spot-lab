@@ -24,7 +24,9 @@ use inference_lab::simulation::{IterationInfo, PoolId, WorkerGauge, WorkerId, Wo
 use spotlab_core::{EventId, InstanceId, LifecycleState, Role, Time};
 
 use super::buffer::Status;
+use super::instances::Inst;
 use super::Driver;
+use inference_lab::simulation::Engine;
 
 /// Output level (`spotlab-run --outputs`; schemas §6.7.1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -80,7 +82,12 @@ pub const COUNT_EDGES: [u64; 12] = [0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 10
 pub const KV_EDGES: [f64; 11] = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
 
 pub fn count_bucket(x: u64) -> usize {
-    COUNT_EDGES.iter().rposition(|&e| x >= e).unwrap_or(0)
+    // COUNT_EDGES = [0, 1, 2, 4, …, 1024]: 0 → 0, else 1 + ⌊log2 x⌋, capped at the last bucket.
+    if x == 0 {
+        0
+    } else {
+        ((64 - x.leading_zeros()) as usize).min(COUNT_EDGES.len() - 1)
+    }
 }
 
 pub fn kv_bucket(x: f64) -> usize {
@@ -486,12 +493,11 @@ impl Observer {
     // -----------------------------------------------------------------------------------------
     // clock-loop hook
 
-    /// See the module doc: state on `[d.now, t_next)` (occupancy), then close every boundary
-    /// `≤ t_next`.
-    pub fn tick(&mut self, d: &Driver, t_next: f64) {
-        let mut sample: Option<Sample> = None;
-        self.integrate(d, d.now, t_next, &mut sample);
-        self.close_upto(d, t_next, true, &mut sample);
+    /// Whether some series boundary is `≤ t` (a close is due).
+    fn boundary_due(&self, t: f64) -> bool {
+        self.g_fleet.next() <= t
+            || self.g_role.next() <= t
+            || self.g_rep.as_ref().is_some_and(|g| g.next() <= t)
     }
 
     /// Closes every boundary `b ≤ t` (`inclusive`) or `b < t`.
@@ -516,7 +522,7 @@ impl Observer {
     /// Ends the series at `sim_end` (the last interval closed, holding events at `sim_end`).
     pub fn finish(&mut self, d: &Driver, sim_end: f64) {
         let mut sample: Option<Sample> = None;
-        self.integrate(d, d.now, sim_end, &mut sample);
+        self.integrate(&d.engine, &d.insts, d.now, sim_end);
         self.close_upto(d, sim_end, false, &mut sample);
         let leaders: Vec<u32> = self.reps.keys().copied().collect();
         for l in leaders {
@@ -565,24 +571,24 @@ impl Observer {
         }
     }
 
-    /// Occupancy: the state of `d` integrated over `[a, b) ∩ [t_warm, t_end)`.
-    fn integrate(&mut self, d: &Driver, a: f64, b: f64, sample: &mut Option<Sample>) {
+    /// Occupancy: the engine state integrated over `[a, b) ∩ [t_warm, t_end)`. Runs at every
+    /// clock step, so it takes only the fields it reads (no `Driver` borrow, no sorted sample).
+    fn integrate(&mut self, engine: &Engine, insts: &BTreeMap<InstanceId, Inst>, a: f64, b: f64) {
         let (a, b) = (a.max(self.t_warm), b.min(self.t_end));
         if !(a < b) {
             return;
         }
         let dt = b - a;
-        let s = sample.get_or_insert_with(|| Sample::take(d));
-        for g in &s.gauges {
-            let leader = &g.leader.0;
-            let Some(rep) = self.reps.get(leader) else { continue };
-            if !serving(rep_state(d, *leader, rep)) {
+        for g in engine.worker_gauges() {
+            let leader = g.leader.0;
+            let Some(rep) = self.reps.get(&leader) else { continue };
+            if !is_serving(engine, insts, leader, rep) {
                 continue;
             }
             let o = &mut self.occ[rep.role];
             o.running_s[count_bucket(u64::from(g.running))] += dt;
             o.waiting_s[count_bucket(u64::from(g.waiting))] += dt;
-            o.kv_s[kv_bucket(kv_util(g))] += dt;
+            o.kv_s[kv_bucket(kv_util(&g))] += dt;
         }
     }
 
@@ -770,6 +776,17 @@ pub fn serving(state: &str) -> bool {
     matches!(state, "serving" | "noticed" | "draining")
 }
 
+/// `serving(rep_state(..))` without the `Driver` borrow and the standby check.
+fn is_serving(engine: &Engine, insts: &BTreeMap<InstanceId, Inst>, leader: u32, rep: &Rep) -> bool {
+    if rep.removed.is_some() {
+        return false;
+    }
+    if insts.get(&rep.inst).is_some_and(|i| i.noticed.is_some()) {
+        return true;
+    }
+    matches!(engine.worker_state(WorkerId(leader)), Some(WorkerState::Draining | WorkerState::Active))
+}
+
 /// ts_replica `state`, first match of: ended / noticed / draining / serving / standby /
 /// starting (schemas §6.7.2).
 pub fn rep_state(d: &Driver, leader: u32, rep: &Rep) -> &'static str {
@@ -815,10 +832,18 @@ pub fn bin_slice(v: &[(f64, f64)], t: f64) -> Option<usize> {
 
 impl Driver {
     /// The observer hook of the clock loop (see [`Observer::tick`]).
+    ///
+    /// State on `[now, t_next)` (occupancy), then close every boundary `≤ t_next`. The
+    /// integration borrows only `engine` / `insts` (disjoint from `obs`); the observer is moved
+    /// out of the driver only when a boundary is due.
     pub(crate) fn obs_tick(&mut self, t_next: Time) {
-        let mut o = std::mem::take(&mut self.obs);
-        o.tick(self, t_next);
-        self.obs = o;
+        let now = self.now;
+        self.obs.integrate(&self.engine, &self.insts, now, t_next);
+        if self.obs.boundary_due(t_next) {
+            let mut o = std::mem::take(&mut self.obs);
+            o.close_upto(self, t_next, true, &mut None);
+            self.obs = o;
+        }
     }
 
     pub(crate) fn obs_finish(&mut self, sim_end: Time) {
@@ -890,5 +915,14 @@ mod tests {
         assert_eq!(o.unknown_replica, 2);
         assert_eq!(o.passes_seen, 0);
         assert!(o.reps.is_empty() && o.rep_open.is_empty());
+    }
+
+    /// The bit-trick bucketing equals the edge scan it replaced.
+    #[test]
+    fn outputs_count_bucket_matches_edges() {
+        for x in (0..5000u64).chain([u64::from(u32::MAX), u64::MAX]) {
+            let want = COUNT_EDGES.iter().rposition(|&e| x >= e).unwrap_or(0);
+            assert_eq!(count_bucket(x), want, "{x}");
+        }
     }
 }

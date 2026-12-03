@@ -185,8 +185,8 @@ impl Driver {
                 .engine
                 .request_worker(&r.id.0)
                 .map(|w| self.obs.leader_of(w.0))
-                .or(r.obs.worker),
-            _ => r.obs.worker,
+                .or(r.obs.worker()),
+            _ => r.obs.worker(),
         }
     }
 
@@ -247,7 +247,7 @@ impl Driver {
         );
         t.u32n(
             "decode_cached_tokens",
-            reqs.iter().map(|r| r.obs.decode_cached.filter(|_| done(r))).collect(),
+            reqs.iter().map(|r| r.obs.decode_cached().filter(|_| done(r))).collect(),
         );
         t.f32n(
             "ttft_s",
@@ -268,35 +268,27 @@ impl Driver {
         t.u16n(
             "num_preemptions",
             reqs.iter()
-                .map(|r| r.obs.num_preemptions.filter(|_| done(r)).map(|n| sat16(u64::from(n))))
+                .map(|r| r.obs.num_preemptions().filter(|_| done(r)).map(|n| sat16(u64::from(n))))
                 .collect(),
         );
-        t.f32n("buffer_s", reqs.iter().map(|r| rel(r, r.obs.first_submit_t)).collect());
-        t.f32n(
-            "lost_s",
-            reqs.iter()
-                .map(|r| match (r.obs.first_submit_t, r.obs.last_submit_t) {
-                    (Some(a), Some(b)) => Some((b - a) as f32),
-                    _ => None,
-                })
-                .collect(),
-        );
+        t.f32n("buffer_s", reqs.iter().map(|r| rel(r, r.obs.first_submit_t())).collect());
+        t.f32n("lost_s", reqs.iter().map(|r| r.obs.lost_s()).collect());
         // A rejected request never reached a replica (schemas §6.7.2 null rules).
         t.f32n(
             "first_sched_s",
-            reqs.iter().map(|r| rel(r, r.obs.first_sched_t.filter(|_| !rejected(r)))).collect(),
+            reqs.iter().map(|r| r.obs.first_sched_s().filter(|_| !rejected(r))).collect(),
         );
         t.f32n(
             "sched_s",
-            reqs.iter().map(|r| rel(r, r.obs.last_sched_t.filter(|_| !rejected(r)))).collect(),
+            reqs.iter().map(|r| r.obs.sched_s().filter(|_| !rejected(r))).collect(),
         );
         t.f32n(
             "prefill_done_s",
-            reqs.iter().map(|r| rel(r, r.obs.prefill_done_t.filter(|_| done(r)))).collect(),
+            reqs.iter().map(|r| r.obs.prefill_done_s().filter(|_| done(r))).collect(),
         );
         t.f32n(
             "handoff_done_s",
-            reqs.iter().map(|r| rel(r, r.obs.handoff_done_t.filter(|_| done(r)))).collect(),
+            reqs.iter().map(|r| r.obs.handoff_done_s().filter(|_| done(r))).collect(),
         );
         let workers: Vec<Option<u32>> = reqs.iter().map(|r| self.req_worker(r)).collect();
         let inst = |w: Option<u32>| w.and_then(|w| self.obs.inst_of_leader(w)).map(|i| i.0);
@@ -304,7 +296,7 @@ impl Driver {
         t.u32n("worker", workers.clone());
         let pw: Vec<Option<u32>> = reqs
             .iter()
-            .map(|r| r.obs.prefill_worker.filter(|_| self.obs.pd && !rejected(r)))
+            .map(|r| r.obs.prefill_worker().filter(|_| self.obs.pd && !rejected(r)))
             .collect();
         t.u64n("prefill_instance", pw.iter().map(|&w| inst(w)).collect());
         t.u32n("prefill_worker", pw);

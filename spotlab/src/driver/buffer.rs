@@ -113,24 +113,128 @@ pub struct LReq {
 }
 
 /// Observer-only per-request fields (requests.v3). Nothing in the simulation reads them.
-#[derive(Clone, Debug, Default)]
+///
+/// Compact (48 bytes; one per logical request): times are stored as the f32 offsets from
+/// release that requests.v3 writes (`(t − release) as f32`, so the written values are
+/// unchanged), `None` as NaN / `u32::MAX`.
+#[derive(Clone, Debug)]
 pub struct ReqObs {
-    /// First and latest engine submission.
-    pub first_submit_t: Option<Time>,
-    pub last_submit_t: Option<Time>,
+    /// First engine submission (absolute; `lost_s` needs it in f64).
+    first_submit_t: f64,
+    /// Latest − first submission.
+    lost_s: f32,
     /// Start of the first prefill pass of any attempt (write-once), and of the current attempt
     /// (write-once per attempt, cleared at each submission).
-    pub first_sched_t: Option<Time>,
-    pub last_sched_t: Option<Time>,
-    /// Leader of the replica holding the current attempt (`None` before it reached one).
-    pub worker: Option<u32>,
-    /// P/D: leader of the prefill replica of the latest attempt that reached prefill.
-    pub prefill_worker: Option<u32>,
+    first_sched_s: f32,
+    sched_s: f32,
     /// IL `RequestTiming` (completions only).
-    pub prefill_done_t: Option<Time>,
-    pub handoff_done_t: Option<Time>,
-    pub decode_cached: Option<u32>,
-    pub num_preemptions: Option<u32>,
+    prefill_done_s: f32,
+    handoff_done_s: f32,
+    /// Leader of the replica holding the current attempt.
+    worker: u32,
+    /// P/D: leader of the prefill replica of the latest attempt that reached prefill.
+    prefill_worker: u32,
+    decode_cached: u32,
+    num_preemptions: u32,
+}
+
+impl Default for ReqObs {
+    fn default() -> Self {
+        ReqObs {
+            first_submit_t: f64::NAN,
+            lost_s: f32::NAN,
+            first_sched_s: f32::NAN,
+            sched_s: f32::NAN,
+            prefill_done_s: f32::NAN,
+            handoff_done_s: f32::NAN,
+            worker: u32::MAX,
+            prefill_worker: u32::MAX,
+            decode_cached: u32::MAX,
+            num_preemptions: u32::MAX,
+        }
+    }
+}
+
+fn of(x: f32) -> Option<f32> {
+    (!x.is_nan()).then_some(x)
+}
+
+fn ou(x: u32) -> Option<u32> {
+    (x != u32::MAX).then_some(x)
+}
+
+fn to_u(x: Option<u32>) -> u32 {
+    x.map_or(u32::MAX, |v| v.min(u32::MAX - 1))
+}
+
+impl ReqObs {
+    pub fn first_submit_t(&self) -> Option<Time> {
+        (!self.first_submit_t.is_nan()).then_some(self.first_submit_t)
+    }
+    pub fn lost_s(&self) -> Option<f32> {
+        of(self.lost_s)
+    }
+    pub fn first_sched_s(&self) -> Option<f32> {
+        of(self.first_sched_s)
+    }
+    pub fn sched_s(&self) -> Option<f32> {
+        of(self.sched_s)
+    }
+    pub fn prefill_done_s(&self) -> Option<f32> {
+        of(self.prefill_done_s)
+    }
+    pub fn handoff_done_s(&self) -> Option<f32> {
+        of(self.handoff_done_s)
+    }
+    pub fn worker(&self) -> Option<u32> {
+        ou(self.worker)
+    }
+    pub fn prefill_worker(&self) -> Option<u32> {
+        ou(self.prefill_worker)
+    }
+    pub fn decode_cached(&self) -> Option<u32> {
+        ou(self.decode_cached)
+    }
+    pub fn num_preemptions(&self) -> Option<u32> {
+        ou(self.num_preemptions)
+    }
+    pub fn set_worker(&mut self, w: Option<u32>) {
+        self.worker = to_u(w);
+    }
+    /// An engine submission at `t`: a new attempt (no scheduling, no replica yet).
+    pub fn on_submit(&mut self, t: Time) {
+        if self.first_submit_t.is_nan() {
+            self.first_submit_t = t;
+        }
+        self.lost_s = (t - self.first_submit_t) as f32;
+        self.sched_s = f32::NAN;
+        self.worker = u32::MAX;
+    }
+    /// A prefill pass of the current attempt started at `t` on `leader`; `true` if it is the
+    /// attempt's first (an admission).
+    pub fn on_sched(&mut self, t: Time, release: Time, leader: u32, pd: bool) -> bool {
+        let rel = (t - release) as f32;
+        if self.first_sched_s.is_nan() {
+            self.first_sched_s = rel;
+        }
+        if pd {
+            self.prefill_worker = leader;
+        }
+        if self.sched_s.is_nan() {
+            self.sched_s = rel;
+            true
+        } else {
+            false
+        }
+    }
+    /// IL `RequestTiming` of the completion.
+    pub fn on_completion(&mut self, release: Time, prefill_done: Time, handoff_done: Time,
+                         decode_cached: Option<u32>, preemptions: u32) {
+        self.prefill_done_s = (prefill_done - release) as f32;
+        self.handoff_done_s = (handoff_done - release) as f32;
+        self.decode_cached = to_u(decode_cached);
+        self.num_preemptions = to_u(Some(preemptions));
+    }
 }
 
 /// The buffer.
