@@ -25,3 +25,8 @@ exclude = [".claude/*", "third_party", "third_party/*", "data", "data/*", "bin",
 
 [colab]
 high_mem = true
+
+[agents]
+# Read-only paths (relative to the repo) that hub agent sandboxes may see by absolute path:
+# AISim checkout and data/ for tests and validation. Never symlinked into worktrees.
+read = ["third_party", "data"]
