@@ -1,0 +1,143 @@
+{
+  "candidate_id": "74f9f1bf2bbf9c9d",
+  "components": {
+    "availability": {
+      "name": "always"
+    },
+    "engine": [
+      {
+        "block_size": 64,
+        "gpus_per_node": 8,
+        "hardware": "h100",
+        "il_hardware": "H100",
+        "kv_blocks": 20000,
+        "max_num_seqs": 64,
+        "memory_capacity": 80000000000,
+        "role": "aggregated",
+        "spec": null,
+        "speculation": null
+      }
+    ],
+    "flow_sharing": {
+      "class_priority": {
+        "handoff": 0,
+        "offload": 3,
+        "rec": 1,
+        "wl": 2
+      },
+      "class_weights": {
+        "handoff": 1.0,
+        "offload": 1.0,
+        "rec": 1.0,
+        "wl": 1.0
+      },
+      "flow_cap_bytes_per_s": null,
+      "handoff_flow_cap": "protocol",
+      "sharing": "max_min"
+    },
+    "handoff": {
+      "flow_cap_bytes_per_s": null,
+      "requested": "auto",
+      "resolved": null,
+      "roles": [],
+      "why": "aggregated candidate: no hand-offs"
+    },
+    "policy": "drain",
+    "process": {
+      "composition": {
+        "p5.48xlarge|us-east-1a|spot": 1
+      },
+      "composition_from": "single_spot_pool",
+      "declared_hazard_per_instance_day": {
+        "p5.48xlarge|us-east-1a|on_demand": null,
+        "p5.48xlarge|us-east-1a|spot": null
+      },
+      "event_id": 14997618698747361789,
+      "j": 3,
+      "k": 1,
+      "name": "event_conditioned",
+      "t0_s": 25.0
+    },
+    "provider": {
+      "discount": 0.6,
+      "file": "providers/aws.toml",
+      "notice_override": {
+        "lead_s": 30.0,
+        "p_zero": 0.0
+      }
+    },
+    "replace_at": null,
+    "victim": "fraction",
+    "weight_load": [
+      {
+        "aggregate_bytes_per_s": null,
+        "bytes": 16060000000,
+        "deser_s": 0.0,
+        "flow_cap_bytes_per_s": 3125000000.0,
+        "idle_load_s": 5.1392,
+        "loader": "streaming",
+        "nic_burst": null,
+        "nic_bytes_per_s": 400000000000.0,
+        "nic_protocols_bytes_per_s": {
+          "ip": 100000000000.0,
+          "rdma": 400000000000.0
+        },
+        "parallel_streams": 5,
+        "per_client_bytes_per_s": 6000000000.0,
+        "per_client_from": "catalog",
+        "role": "aggregated"
+      }
+    ],
+    "workload": {
+      "composition": "replay",
+      "file": "spotlab/tests/golden/fixtures/w.jsonl",
+      "form": "request",
+      "offsets_s": [
+        0.0
+      ],
+      "source": "synthetic"
+    }
+  },
+  "consumed": {
+    "pool_events": 1,
+    "releases": 240
+  },
+  "env_id": "9ecbeb44dfde6aef",
+  "experiment": "golden",
+  "mode": "event_conditioned",
+  "pair": {
+    "arm": "event",
+    "cost_window": [
+      0.0,
+      90.0
+    ],
+    "h_rec_s": 60.0,
+    "k": 1,
+    "pair_id": "golden-ec",
+    "recovery_end_s": 85.0,
+    "t0_index": 3,
+    "t0_s": 25.0,
+    "victim_ages_s": [
+      1800.0
+    ]
+  },
+  "pool_universe": [
+    "p5.48xlarge|us-east-1a|on_demand",
+    "p5.48xlarge|us-east-1a|spot"
+  ],
+  "rep": 1,
+  "router": {
+    "entry": "KvAware { load_weight: 1.0 }"
+  },
+  "run_id": "667d62250fa3b3d9",
+  "schema": "run.v2",
+  "seeds": {
+    "run": 15960050641666761781,
+    "seed_base": 7
+  },
+  "split": "selection",
+  "status": "ok",
+  "timing_keys": [],
+  "timing_model": "roofline",
+  "warnings": []
+}

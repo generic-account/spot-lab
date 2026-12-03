@@ -21,8 +21,8 @@ pub use engine::{
     Engine, EvictOutcome, FailedRequest, FailureReason, HandoffEnd, HandoffFlow, HandoffStats,
     HeldRequest, IterationInfo, MigrationAbortReason, MigrationConfig, MigrationEvent,
     MigrationEventKind, MigrationMode, MigrationRefused, Placement, PoolId,
-    RequestProgress, RequestTiming, StepKind, StepOutcome, Topology, WorkerEvent, WorkerId,
-    WorkerState,
+    RequestProgress, RequestTiming, StepKind, StepOutcome, Topology, WorkerEvent, WorkerGauge,
+    WorkerId, WorkerState,
 };
 pub use roofline::{predict_decode_tpot, predict_prefill_time};
 pub use simulator::{ProgressInfo, Simulator, TimeSeriesPoint};

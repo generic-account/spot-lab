@@ -3,7 +3,8 @@
 //! (`take_unstarted`), 4 (driver flows), 6 (`Engine::memory`), 10 (`cancel_request`) and 11
 //! (committed tokens), 2 and 2b (step pricer; per-rank DP-attention
 //! batches), 14 (per-pool P/D scheduler configs), 15 (hand-off flow records,
-//! NIC hand-off per-flow cap), 16 (speculative decoding). A child module of
+//! NIC hand-off per-flow cap), 16 (speculative decoding), 17 (read-only
+//! observer accessors). A child module of
 //! the engine, so it can look inside workers' queues.
 
 use super::*;
@@ -372,7 +373,8 @@ fn p3_killing_a_starting_worker_is_clean() {
         Some(WorkerEvent::Removed {
             pool: 0,
             worker: s,
-            killed: true
+            killed: true,
+            preemptions: 0
         })
     );
     assert!(out.failed.is_empty());
@@ -448,7 +450,8 @@ fn p5_unstarted_requests_move_and_finish_exactly_once() {
         == Some(WorkerEvent::Removed {
             pool: 0,
             worker: WorkerId(1),
-            killed: false
+            killed: false,
+            preemptions: 0
         })));
 }
 
@@ -1946,4 +1949,312 @@ fn p16_resume_recomputes_without_drafts() {
     r.preempt();
     assert_eq!((r.pending_draft_len, r.spec_pad), (0, false));
     assert!(r.is_prefill());
+}
+
+// ----------------------------------------------------------------------
+// SPOTLAB: patch 17. Read-only accessors for the run-outputs observer.
+
+/// Every patch-17 accessor (and the router stats read beside them), called
+/// the way the observer would: the current state, and the flows at now, at
+/// the next event and past it.
+fn observe_all(e: &Engine) -> String {
+    let now = e.current_time();
+    let next = e.next_event_time().unwrap_or(now);
+    format!(
+        "{:?} {:?} {:?} {:?} {:?} {:?}",
+        e.worker_gauges(),
+        e.flow_class_stats_at(now),
+        e.flow_class_stats_at(next),
+        e.flow_class_stats_at(next + 0.5),
+        e.router_stats(),
+        e.pool_router_stats(),
+    )
+}
+
+/// Two NIC'd one-GPU workers on separate nodes, a KV cache small enough to
+/// preempt, and an object store `s3`.
+fn p17_networked_small_kv() -> Engine {
+    let mut c = cluster(2, 1);
+    c.hardware.memory = Some(toml::from_str(NIC).unwrap());
+    let mut sched = scheduler(16);
+    sched.kv_cache_capacity = 36 * model().kv_storage_bytes(16);
+    let e = Engine::new(
+        Topology::aggregated(c, model(), sched)
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    );
+    e.memory()
+        .lock()
+        .unwrap()
+        .add_external(ExternalEndpoint {
+            name: "s3".into(),
+            throughput: 1e12,
+            latency: 0.0,
+            protocol: Some("ip".into()),
+        })
+        .unwrap();
+    e
+}
+
+/// The run's trace: every step's outcome and the final accounting. With
+/// `kill`, the worker is killed after step 25 and a driver flow submitted.
+/// With `observe`, every accessor is called before and after every step,
+/// and right after the kill (stale flow rates).
+fn p17_scenario(mut e: Engine, kill: Option<(PoolId, WorkerId)>, observe: bool) -> Vec<String> {
+    let mut trace = Vec::new();
+    let mut seen = 0usize;
+    let mut peek = |e: &Engine| {
+        if observe {
+            seen += observe_all(e).len();
+        }
+    };
+    let mut steps = 0;
+    while e.next_event_time().is_some() {
+        peek(&e);
+        let o = e.step().unwrap();
+        trace.push(format!("{o:?}"));
+        peek(&e);
+        steps += 1;
+        if steps == 25 {
+            if let Some((pool, w)) = kill {
+                e.kill_worker(pool, w).unwrap();
+                peek(&e);
+                e.submit_flow("rec:1", s3(), Endpoint::Gpu(0), 2_000_000_000, None)
+                    .unwrap();
+                peek(&e);
+            }
+        }
+        assert!(steps < 1_000_000);
+    }
+    trace.push(format!(
+        "{:?} {} {:?}",
+        e.flow_class_stats(),
+        e.aggregate_preemptions(),
+        e.handoff_stats()
+    ));
+    if observe {
+        assert!(seen > 0);
+    }
+    trace
+}
+
+/// Interleaving every patch-17 accessor between steps (and between a kill
+/// and the next step) leaves every `StepOutcome` and the final accounting
+/// unchanged; `flow_class_stats_at(now)` at a drain equals
+/// `flow_class_stats`.
+#[test]
+fn patch17_pure() {
+    let aggregated_run = |observe: bool| {
+        let mut e = p17_networked_small_kv();
+        e.submit_flow("wl:0", s3(), Endpoint::Gpu(0), 3_000_000_000, None)
+            .unwrap();
+        e.submit_flow("wl:1", s3(), Endpoint::Gpu(1), 3_000_000_000, None)
+            .unwrap();
+        for i in 0..6 {
+            e.submit(Request::new(format!("r{i}"), 0, i as f64 * 0.01, 256, 96));
+        }
+        p17_scenario(e, Some((0, WorkerId(1))), observe)
+    };
+    let a = aggregated_run(false);
+    assert_eq!(a, aggregated_run(true));
+    assert!(a.iter().any(|s| s.contains("killed: true")));
+    assert!(a.iter().any(|s| s.contains("\"rec:1\"")));
+
+    let disagg_run = |observe: bool| {
+        let mut e = disagg_nic("handoff_protocol = \"rdma\"\nhandoff_flow_cap = 1e8\n");
+        for i in 0..4 {
+            e.submit(Request::new(format!("r{i}"), 0, i as f64 * 0.001, 512, 16));
+        }
+        p17_scenario(e, None, observe)
+    };
+    let d = disagg_run(false);
+    assert_eq!(d, disagg_run(true));
+    assert!(d.iter().any(|s| s.contains("handoffs: [HandoffFlow")));
+
+    // At a drain (a driver flow call drains the flows to now)
+    // `flow_class_stats_at(now)` is `flow_class_stats`, bit for bit.
+    let mut e = disagg_nic("handoff_protocol = \"rdma\"\nhandoff_flow_cap = 1e8\n");
+    e.submit(Request::new("a".into(), 0, 0.0, 512, 16));
+    let mut mid_handoff = 0;
+    while e.next_event_time().is_some() {
+        e.step().unwrap();
+        let ahead = e.flow_class_stats_at(e.current_time());
+        e.set_worker_deadline(0, 1e6); // advance → drain_to(now)
+        let stored = e.flow_class_stats().map(|(_, s)| s);
+        assert_eq!(ahead, stored, "t = {}", e.current_time());
+        assert_eq!(e.flow_class_stats_at(e.current_time()), stored);
+        mid_handoff += e.handoffs_in_flight();
+    }
+    assert!(mid_handoff > 0, "probed with a hand-off on the wire");
+}
+
+/// Gauges per replica: zero and full capacity when idle; the queues and
+/// KV blocks of each worker as its scheduler holds them; preemptions
+/// counted; KV used / total is the engine's utilisation.
+#[test]
+fn patch17_worker_gauges() {
+    let mut e = aggregated(2, 1, 16);
+    let total = |e: &Engine, slot: usize| {
+        e.topology.pools[0]
+            .worker(slot)
+            .scheduler
+            .kv_cache_manager()
+            .total_blocks() as u64
+    };
+    let g = e.worker_gauges();
+    assert_eq!(g.len(), 2);
+    for (i, g) in g.iter().enumerate() {
+        assert_eq!(
+            *g,
+            WorkerGauge {
+                leader: WorkerId(i as u32),
+                pool: 0,
+                running: 0,
+                waiting: 0,
+                inbound: 0,
+                kv_used_blocks: 0,
+                kv_total_blocks: total(&e, i),
+                preemptions: 0,
+            }
+        );
+    }
+    // Round-robin: r0, r2 → worker 0; r1 → worker 1. 64-token prompts
+    // (4 blocks of 16).
+    for i in 0..3 {
+        e.submit(Request::new(format!("r{i}"), 0, 0.0, 64, 4));
+    }
+    let mut saw_running = false;
+    let mut peak = [0u32; 2];
+    while e.next_event_time().is_some() {
+        e.step().unwrap();
+        let g = e.worker_gauges();
+        let (mut used, mut cap) = (0u64, 0u64);
+        for (slot, g) in g.iter().enumerate() {
+            let s = &e.topology.pools[0].worker(slot).scheduler;
+            assert_eq!(g.leader, WorkerId(slot as u32));
+            assert_eq!(g.running as usize, s.num_running());
+            assert_eq!(g.waiting as usize, s.num_waiting());
+            assert_eq!(g.kv_total_blocks, total(&e, slot));
+            assert_eq!(
+                g.kv_used_blocks,
+                g.kv_total_blocks - s.kv_cache_manager().num_free_blocks() as u64
+            );
+            used += g.kv_used_blocks;
+            cap += g.kv_total_blocks;
+        }
+        assert!((used as f64 / cap as f64 - e.kv_cache_util()).abs() < 1e-12);
+        if g[0].running == 2 {
+            saw_running = true;
+            assert!(g[0].kv_used_blocks >= 8, "{g:?}");
+        }
+        for (i, g) in g.iter().enumerate() {
+            peak[i] = peak[i].max(g.running + g.waiting);
+        }
+    }
+    assert!(saw_running);
+    assert_eq!(peak, [2, 1]);
+    assert!(e.worker_gauges().iter().all(|g| g.running + g.waiting == 0));
+
+    // Preemptions: the patch-12 small cache (36 blocks) preempts.
+    let mut sched = scheduler(16);
+    sched.kv_cache_capacity = 36 * model().kv_storage_bytes(16);
+    let mut e = Engine::new(
+        Topology::aggregated(cluster(1, 1), model(), sched)
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    );
+    e.submit(Request::new("a".into(), 0, 0.0, 256, 128));
+    e.submit(Request::new("b".into(), 0, 0.0, 256, 128));
+    run(&mut e);
+    let g = e.worker_gauges();
+    assert!(g[0].preemptions > 0);
+    assert_eq!(g[0].preemptions, e.aggregate_preemptions());
+    assert_eq!(g[0].kv_total_blocks, 36);
+}
+
+/// Under DP-attention one gauge stands for the replica, led by rank 0,
+/// summing its ranks' queues and KV.
+#[test]
+fn patch17_worker_gauges_sum_over_dp_ranks() {
+    let pricer = std::sync::Arc::new(RankPricer::default());
+    let mut e = dp_priced(pricer, 4);
+    assert_eq!(e.replica_ranks(WorkerId(0)).unwrap().len(), 4);
+    for i in 0..6 {
+        e.submit(Request::new(format!("r{i}"), 0, 0.0, 64, 8));
+    }
+    let mut checked = 0;
+    while e.next_event_time().is_some() {
+        e.step().unwrap();
+        let g = e.worker_gauges();
+        assert_eq!(g.len(), 1);
+        let p = &e.topology.pools[0];
+        let (mut running, mut waiting, mut used, mut cap) = (0u32, 0u32, 0u64, 0u64);
+        let mut busy_ranks = 0;
+        for slot in 0..4 {
+            let s = &p.worker(slot).scheduler;
+            running += s.num_running() as u32;
+            waiting += s.num_waiting() as u32;
+            busy_ranks += usize::from(s.num_running() > 0);
+            let kv = s.kv_cache_manager();
+            cap += kv.total_blocks() as u64;
+            used += (kv.total_blocks() - kv.num_free_blocks()) as u64;
+        }
+        assert_eq!(g[0].leader, WorkerId(0));
+        assert_eq!((g[0].running, g[0].waiting), (running, waiting));
+        assert_eq!((g[0].kv_used_blocks, g[0].kv_total_blocks), (used, cap));
+        checked += usize::from(busy_ranks > 1);
+    }
+    assert!(checked > 0, "several ranks held work at once");
+}
+
+/// `WorkerEvent::Removed` carries the replica's final preemption count,
+/// killed or drained.
+#[test]
+fn patch17_removed_carries_final_preemptions() {
+    let small = || {
+        let mut sched = scheduler(16);
+        sched.kv_cache_capacity = 36 * model().kv_storage_bytes(16);
+        let mut e = Engine::new(
+            Topology::aggregated(cluster(1, 1), model(), sched)
+                .unwrap()
+                .with_router(&RouterConfig::RoundRobin {}),
+        );
+        e.submit(Request::new("a".into(), 0, 0.0, 256, 128));
+        e.submit(Request::new("b".into(), 0, 0.0, 256, 128));
+        e
+    };
+    // Killed once it has preempted.
+    let mut e = small();
+    while e.worker_gauges()[0].preemptions == 0 {
+        e.step().unwrap();
+    }
+    let n = e.worker_gauges()[0].preemptions;
+    e.kill_worker(0, WorkerId(0)).unwrap();
+    assert!(e.worker_gauges().is_empty());
+    let o = e.step().unwrap();
+    assert_eq!(
+        o.worker_event,
+        Some(WorkerEvent::Removed {
+            pool: 0,
+            worker: WorkerId(0),
+            killed: true,
+            preemptions: n
+        })
+    );
+    // Drained after finishing everything.
+    let mut e = small();
+    run(&mut e);
+    let n = e.worker_gauges()[0].preemptions;
+    assert!(n > 0);
+    e.drain_worker(0, WorkerId(0)).unwrap();
+    let o = e.step().unwrap();
+    assert_eq!(
+        o.worker_event,
+        Some(WorkerEvent::Removed {
+            pool: 0,
+            worker: WorkerId(0),
+            killed: false,
+            preemptions: n
+        })
+    );
 }

@@ -1,0 +1,1 @@
+{"schema":"workload.session.v2","source":"synthetic","block_size":512,"hash_scope":"session","max_context":131072,"context_policy":"none"}

@@ -1,0 +1,1 @@
+{"schema":"workload.request.v2","source":"synthetic","block_size":512,"hash_scope":"global","max_context":131072,"context_policy":"filter_requests","duration_s":60.0}

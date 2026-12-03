@@ -723,6 +723,58 @@ impl Flows {
         FlowClass::ALL.map(|c| (c, self.class_stats[c.idx()]))
     }
 
+    /// SPOTLAB: patch 17. [`Self::class_stats`] (indexed by
+    /// [`FlowClass::idx`]) as a drain to `t` would leave it, computed
+    /// without touching `self`: the stored accounting plus every in-flight
+    /// transfer's NIC-seconds over `[last_update, t]` (`rate · dt /
+    /// capacity` per NIC edge, after any latency left, capped at its bytes
+    /// remaining) and the starved classes' `t − now`. The same arithmetic
+    /// and order as `drain_to`, so at a drain it equals `class_stats`
+    /// bit for bit. Completions are not anticipated: valid for `t` up to
+    /// the next flow event (the engine's next step). `t` before the last
+    /// advance gives the stored accounting. If the rates are stale (the
+    /// in-flight set changed between steps, e.g. a kill), the drain is run
+    /// on a scratch copy.
+    pub fn class_stats_at(&self, t: f64) -> [ClassStats; FlowClass::COUNT] {
+        if t < self.now {
+            return self.class_stats;
+        }
+        if self.rates_dirty && t > self.now {
+            let mut scratch = self.clone();
+            scratch.drain_to(t);
+            return scratch.class_stats;
+        }
+        let mut stats = self.class_stats;
+        for tr in self.in_flight.values() {
+            let mut dt = t - tr.last_update;
+            if dt <= 0.0 {
+                continue;
+            }
+            if tr.latency_remaining > 0.0 {
+                dt -= tr.latency_remaining.min(dt);
+            }
+            if dt > 0.0 && tr.rate > 0.0 && tr.bytes_remaining > 0.0 {
+                let moved = (tr.rate * dt).min(tr.bytes_remaining);
+                let s = &mut stats[tr.class.idx()];
+                for &e in &tr.path {
+                    let edge = &self.edges[e];
+                    if edge.nic && edge.capacity > 0.0 {
+                        s.nic_seconds += moved / edge.capacity;
+                    }
+                }
+            }
+        }
+        let dt = t - self.now;
+        if dt > 0.0 {
+            for (c, starved) in self.starved_now.iter().enumerate() {
+                if *starved {
+                    stats[c].starved_s += dt;
+                }
+            }
+        }
+        stats
+    }
+
     /// SPOTLAB: patch 7. The completion record of the driver flow `id`,
     /// drained.
     pub fn take_flow_stat(&mut self, id: &str) -> Option<FlowStat> {
@@ -2342,6 +2394,50 @@ mod tests {
         assert_eq!(st.class, FlowClass::Wl);
         assert!(approx(s(FlowClass::Wl).mean_slowdown().unwrap(), 3.0));
         assert!(f.take_flow_stat("wl:x").is_none());
+    }
+
+    /// SPOTLAB: patch 17. `class_stats_at(t)` is what a drain to `t` would
+    /// leave in `class_stats` (bit for bit at a drain), stale rates
+    /// included, and it changes nothing.
+    #[test]
+    fn patch17_class_stats_at_matches_a_drain() {
+        let mut f = Flows::new();
+        let e = f.add_edge("nic", 10.0);
+        f.mark_nic(e);
+        f.set_sharing(policy(SharingMode::StrictPriority)).unwrap();
+        f.submit("h".into(), Owner::Handoff, vec![e], 100, 0.0, 0.0);
+        f.submit("wl:x".into(), Owner::External, vec![e], 50, 0.0, 0.0);
+        let at = |f: &Flows, t: f64, c: FlowClass| f.class_stats_at(t)[c.idx()];
+        // Rates stale (just submitted): run on a scratch copy.
+        assert!(f.rates_dirty);
+        assert!(approx(at(&f, 4.0, FlowClass::Handoff).nic_seconds, 4.0));
+        assert!(approx(at(&f, 4.0, FlowClass::Wl).starved_s, 4.0));
+        assert!(f.rates_dirty, "the scratch drain left `f` alone");
+        assert_eq!(f.class_stats, [ClassStats::default(); FlowClass::COUNT]);
+        // Fresh rates: the hand-off holds the whole edge, wl starves.
+        f.next_completion_delay();
+        assert!(!f.rates_dirty);
+        assert_eq!(f.class_stats_at(0.0), f.class_stats);
+        assert!(approx(at(&f, 4.0, FlowClass::Handoff).nic_seconds, 4.0));
+        assert_eq!(at(&f, 4.0, FlowClass::Wl).nic_seconds, 0.0);
+        // A fast-path advance moves starvation, not the transfers.
+        f.advance(4.0);
+        assert_eq!(f.class_stats[FlowClass::Handoff.idx()].nic_seconds, 0.0);
+        assert!(approx(f.class_stats[FlowClass::Wl.idx()].starved_s, 4.0));
+        let want = f.class_stats_at(7.0);
+        assert!(approx(want[FlowClass::Handoff.idx()].nic_seconds, 7.0));
+        assert!(approx(want[FlowClass::Wl.idx()].starved_s, 7.0));
+        let before = f.class_stats;
+        for _ in 0..3 {
+            assert_eq!(f.class_stats_at(7.0), want);
+        }
+        assert_eq!(f.class_stats, before);
+        f.drain_to(7.0);
+        assert_eq!(f.class_stats, want, "bit for bit at the drain");
+        // Before the last advance: the stored accounting.
+        assert_eq!(f.class_stats_at(5.0), f.class_stats);
+        // Bytes moved are capped at the remainder (h ends at 10 s).
+        assert!(approx(at(&f, 12.0, FlowClass::Handoff).nic_seconds, 10.0));
     }
 
     #[test]

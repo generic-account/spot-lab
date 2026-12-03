@@ -562,6 +562,12 @@ impl Driver {
         &self.mig_stats
     }
 
+    /// Record the ordering trace ([`Driver::trace`]) during `run` (golden tests; no effect on
+    /// the simulation).
+    pub fn set_trace(&mut self, on: bool) {
+        self.p.trace = on;
+    }
+
     pub(crate) fn alloc_id(&mut self) -> InstanceId {
         let id = InstanceId(self.next_inst);
         self.next_inst += 1;
