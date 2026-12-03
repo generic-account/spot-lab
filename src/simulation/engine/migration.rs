@@ -288,15 +288,75 @@ impl Engine {
         )
     }
 
-    /// SPOTLAB: patch 8. Whether `req_id`'s migration has a copy flow in
-    /// flight in the memory graph (`two_phase` phase 1, or the final flow):
-    /// its bytes are then visible to the flow estimates and projections.
+    /// SPOTLAB: patch 8. Whether `req_id`'s migration has started copying
+    /// (`two_phase` phase 1 in flight or done, or the final flow in flight):
+    /// what is left of it is visible to the flow estimates and projections
+    /// (a `two_phase` delta is small and not yet in flight).
     pub fn migration_copying(&self, req_id: &str) -> bool {
         self.mig
             .by_req
             .get(req_id)
             .and_then(|id| self.mig.by_id.get(id))
-            .is_some_and(|m| matches!(m.stage, Stage::Phase1 { .. } | Stage::Frozen { .. }))
+            .is_some_and(|m| {
+                matches!(m.stage, Stage::Phase1 { .. } | Stage::Phase1Done { .. } | Stage::Frozen { .. })
+            })
+    }
+
+    /// SPOTLAB: patch 8 (round 4). Projected admission of a new migration
+    /// copy of `bytes` from worker `src` to worker `dst`, by the engine's own
+    /// rule ([`MemoryGraph::project_migration_queue`]): it joins the end of
+    /// its source replica's FIFO queue and starts when it is among the first
+    /// `max_concurrent_per_source` (a slot frees when a copy ahead
+    /// completes); then it shares the network with every live flow. The
+    /// copies ahead are the ones that have begun: those copying hold their
+    /// slot until their flow completes (a `two_phase` phase-1 copy until
+    /// phase 1 completes: its delta is not modeled), a phase-1-done one
+    /// holds it for its delta (priced 0 bytes). Copies still queued (not
+    /// begun) are left to the caller, which issued them and plans them
+    /// itself (the hybrid policies' schedule and destination ledger):
+    /// counting them here too would charge them twice. Not modeled: the
+    /// wait for the source's next pass boundary before a freeze (at most
+    /// one decode pass). `None` for a worker not live.
+    ///
+    /// [`MemoryGraph::project_migration_queue`]: crate::kv_cache::MemoryGraph::project_migration_queue
+    pub fn project_migration(
+        &self,
+        src: WorkerId,
+        dst: WorkerId,
+        bytes: u64,
+    ) -> Option<crate::kv_cache::Admitted> {
+        let &(pool, slot) = self.topology.slot_of.get(&src)?;
+        self.topology.slot_of.get(&dst)?;
+        let key = (pool, self.topology.pools[pool].leader_of(slot));
+        let mut active = Vec::new();
+        let mut pending = Vec::new();
+        for id in self.mig.queues.get(&key).map(Vec::as_slice).unwrap_or(&[]) {
+            let m = &self.mig.by_id[id];
+            let (a, b) = (m.src.0 as usize, m.dst.0 as usize);
+            match &m.stage {
+                Stage::Phase1 { flow, .. } | Stage::Frozen { flow, .. } => active.push(flow.clone()),
+                Stage::Queued => {}
+                Stage::Phase1Done { .. } => pending.push((a, b, 0)),
+            }
+        }
+        pending.push((src.0 as usize, dst.0 as usize, bytes));
+        let cfg = self.mig.cfg;
+        let g = self.topology.memory.lock().unwrap();
+        let out = g
+            .project_migration_queue(
+                &active,
+                cfg.max_concurrent_per_source.unwrap_or(usize::MAX),
+                &pending,
+                cfg.setup_s,
+                cfg.flow_cap_bytes_per_s,
+            )
+            .ok()?;
+        out.last().copied()
+    }
+
+    /// SPOTLAB: patch 8 (round 4). The engine's migration setup latency.
+    pub fn migration_setup_s(&self) -> f64 {
+        self.mig.cfg.setup_s
     }
 
     /// SPOTLAB: patch 8. The worker whose running set holds `req_id`, or

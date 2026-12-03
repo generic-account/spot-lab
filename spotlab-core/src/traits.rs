@@ -201,19 +201,23 @@ pub trait Ctx {
     fn oracle_target_output_tokens(&self, _req: &RequestId) -> Option<u32> {
         None
     }
-    /// Seconds a decode-migration copy of `bytes` from `src` to `dst` would take if it started
-    /// once the migrations already leaving `src`'s node no longer slow it: the seconds of
-    /// [`Ctx::migration_after_projection`] ([`Ctx::flow_estimate_s`] would share the NIC with
-    /// them, or under a priority fill queue behind them). Default: `flow_estimate_s`.
+    /// Seconds a decode-migration copy of `bytes` from `src` to `dst` takes once started: the
+    /// seconds of [`Ctx::migration_after_projection`] ([`Ctx::flow_estimate_s`] would share the
+    /// NIC with the copies ahead of it, or under a priority fill queue behind them). Default:
+    /// `flow_estimate_s`.
     fn migration_after_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
         self.flow_estimate_s(bytes, &Endpoint::Worker(src), &Endpoint::Worker(dst))
     }
     /// Projected `(start, seconds)` of a decode-migration copy of `bytes` from `src` to `dst`
-    /// that starts once the migrations in flight leaving `src`'s node no longer slow it: the
-    /// flow model runs every in-flight flow forward under the active sharing mode (per-flow caps,
-    /// parallel flows, priority fills; no new arrivals) and `start` (absolute, ≥ the model's
-    /// clock) is the first instant they stop slowing the copy, `seconds` its flow time from then
-    /// (no setup). Default: `(now, migration_after_estimate_s)` (no flow model).
+    /// requested now, by the engine's own admission rule: it joins `src`'s replica's migration
+    /// queue and gets a slot (`max_concurrent_migrations_per_source`) when the copies ahead that
+    /// have begun complete (copies issued but still queued are the caller's to plan, not
+    /// counted), then shares the network with every live flow, all projected forward by the
+    /// flow model under the active sharing mode (per-flow caps, parallel flows, priority fills;
+    /// no other arrivals). `start` (absolute) is when it first moves bytes — so a wait behind a
+    /// transient higher-priority flow is counted there, once — and `seconds` its flow time from
+    /// then (no setup). Never NaN: `∞` when it never starts or ends. Default:
+    /// `(now, migration_after_estimate_s)` (no flow model).
     fn migration_after_projection(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<(Time, f64)> {
         Some((self.now(), self.migration_after_estimate_s(bytes, src, dst)?))
     }

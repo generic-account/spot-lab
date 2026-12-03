@@ -76,6 +76,21 @@ pub struct DriverCtx<'a> {
 /// = `max_model_len − prompt`, never the workload's target length (IL's `max_output_tokens`
 /// equals the target). Without a `max_model_len`, or once the sequence is at or past it
 /// (long-context extrapolation: the cap demonstrably does not bind), no cap: `u32::MAX`.
+/// `(start, seconds)` of a projected migration copy: it starts when it first moves bytes; its
+/// seconds run from then to its end, less the setup latency still unpaid then (the policy adds
+/// its own `migration_setup_s`). `(∞, ∞)` when it never starts, `(start, ∞)` when it never ends
+/// (never NaN).
+pub fn admitted_projection(a: inference_lab::kv_cache::Admitted, setup_s: f64) -> (Time, f64) {
+    if !a.flowing.is_finite() {
+        return (f64::INFINITY, f64::INFINITY);
+    }
+    if !a.end.is_finite() {
+        return (a.flowing, f64::INFINITY);
+    }
+    let unpaid = setup_s.max(0.0).min(a.latency_left.max(0.0));
+    (a.flowing, (a.end - a.flowing - unpaid).max(0.0))
+}
+
 pub fn visible_max_output(max_model_len: Option<u32>, prompt: u32, generated: u32) -> u32 {
     match max_model_len {
         Some(m) if u64::from(prompt) + u64::from(generated) < u64::from(m) => m - prompt,
@@ -467,24 +482,18 @@ impl Ctx for DriverCtx<'_> {
     }
 
     fn migration_after_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
-        self.d.engine.worker_state(WorkerId(src.0))?;
-        self.d.engine.worker_state(WorkerId(dst.0))?;
-        let g = self.d.engine.memory();
-        let g = g.lock().unwrap();
-        let (a, b) = (src.0 as usize, dst.0 as usize);
-        g.project_migration_after_node(a, b, bytes, self.d.p.rec_flow_cap, g.worker_deadline(a))
-            .ok()
-            .map(|(_, s)| s)
+        self.migration_after_projection(bytes, src, dst).map(|p| p.1)
     }
 
+    /// The engine's own admission rule, projected (`Engine::project_migration`): the copy starts
+    /// when its source queue gives it a slot, then shares the network with every live flow.
+    /// `start` is when it first moves bytes; the seconds exclude the setup latency.
     fn migration_after_projection(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<(Time, f64)> {
-        self.d.engine.worker_state(WorkerId(src.0))?;
-        self.d.engine.worker_state(WorkerId(dst.0))?;
-        let g = self.d.engine.memory();
-        let g = g.lock().unwrap();
-        let (a, b) = (src.0 as usize, dst.0 as usize);
-        g.project_migration_after_node(a, b, bytes, self.d.p.rec_flow_cap, g.worker_deadline(a))
-            .ok()
+        let a = self
+            .d
+            .engine
+            .project_migration(WorkerId(src.0), WorkerId(dst.0), bytes)?;
+        Some(admitted_projection(a, self.d.engine.migration_setup_s()))
     }
 
     fn migration_copying(&self, req: &RequestId) -> bool {

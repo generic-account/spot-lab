@@ -33,7 +33,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use super::flows::{EdgeId, FlowClass, Flows, Owner, SharingPolicy};
+use super::flows::{Admitted, EdgeId, FlowClass, Flows, Owner, PendingFlow, SharingPolicy};
 use super::radix::{
     HbmEvicted, KvBytesFn, NodeId, Radix, RadixTier, SharedRadix, Span, TierEvicted, TierSource,
     TierSourceRange,
@@ -2448,16 +2448,16 @@ impl MemoryGraph {
         // Projected, not a snapshot (round 3, M4): under a priority or edf
         // fill a hand-off queued behind in-flight ones (rate 0 now) waits for
         // them to complete, a serial queue, instead of reading as never done.
-        let (_, end) = self.flows.project_new_after(
-            &path.edges,
-            bytes as f64,
-            path.latency,
+        let pending = PendingFlow {
+            path: path.edges,
+            bytes: bytes as f64,
+            latency: path.latency,
             cap,
-            FlowClass::Handoff,
+            class: FlowClass::Handoff,
             deadline,
-            &|_, _| false,
-        );
-        Ok(end - self.flows.now())
+        };
+        let a = self.flows.project_admission(&|_| false, usize::MAX, &[pending])[0];
+        Ok(if a.end.is_finite() { a.end - self.flows.now() } else { f64::INFINITY })
     }
 
     /// SPOTLAB: patch 8 (round 3). Projected absolute completion times of
@@ -2473,37 +2473,37 @@ impl MemoryGraph {
         }))
     }
 
-    /// SPOTLAB: patch 8 (round 3). Projected `(start, flow seconds)` of a
-    /// decode-migration copy of `bytes` from `from` to `to` (a `rec` flow on
-    /// [`Self::submit_migration`]'s path, with `cap` and `deadline`) that
-    /// starts once the migrations in flight leaving `from`'s node no longer
-    /// slow it ([`Flows::project_new_after`]): `start` is when the node's tx
-    /// (and `to`'s rx) is free for it, absolute; the seconds exclude the
-    /// migration's `setup_s`. Every in-flight flow, the node's own included
-    /// until they complete, is projected: nothing is left out of the
-    /// allocation, and nothing is assumed about how long they take.
-    pub fn project_migration_after_node(
+    /// SPOTLAB: patch 8 (round 4). Projected admission of decode-migration
+    /// copies through a source's migration queue ([`Flows::project_admission`]):
+    /// the in-flight flows `active` hold the queue's `slots`; each of
+    /// `pending` (`(from, to, bytes)`, in queue order) starts as a `rec` flow
+    /// on [`Self::submit_migration`]'s path, paying `setup_s` on top of the
+    /// path's latency, with `cap` and `from`'s deadline, once a slot frees.
+    pub fn project_migration_queue(
         &self,
-        from: WorkerId,
-        to: WorkerId,
-        bytes: u64,
+        active: &[String],
+        slots: usize,
+        pending: &[(WorkerId, WorkerId, u64)],
+        setup_s: f64,
         cap_bytes_per_s: Option<f64>,
-        deadline: Option<f64>,
-    ) -> Result<(f64, f64), String> {
-        self.check_gpu(from)?;
-        self.check_gpu(to)?;
-        let path = self.migration_route(from, to)?;
-        let node = self.node_of[from];
-        let (start, end) = self.flows.project_new_after(
-            &path.edges,
-            bytes as f64,
-            path.latency,
-            cap_bytes_per_s,
-            FlowClass::Rec,
-            deadline,
-            &|o, origin| o == Owner::Migration && origin.is_some_and(|w| self.node_of.get(w) == Some(&node)),
-        );
-        Ok((start, end - start))
+    ) -> Result<Vec<Admitted>, String> {
+        let mut flows = Vec::with_capacity(pending.len());
+        for &(from, to, bytes) in pending {
+            self.check_gpu(from)?;
+            self.check_gpu(to)?;
+            let path = self.migration_route(from, to)?;
+            flows.push(PendingFlow {
+                path: path.edges,
+                bytes: bytes as f64,
+                latency: path.latency + setup_s.max(0.0),
+                cap: cap_bytes_per_s,
+                class: FlowClass::Rec,
+                deadline: self.worker_deadlines.get(&from).copied(),
+            });
+        }
+        Ok(self
+            .flows
+            .project_admission(&|id| active.iter().any(|a| a == id), slots, &flows))
     }
 
     /// SPOTLAB: patch 8. Abandon decode migration flow `id`, returning the
@@ -3870,23 +3870,28 @@ bandwidth = 900
         assert!(close(t, 510.0), "{t}");
     }
 
-    /// Round 3: the migration projections run the node's own copies forward
-    /// in the flow model: a copy after an in-flight one starts when it ends
-    /// (its completion projected), and a transient hand-off ahead of both
-    /// under strict priority delays them instead of reading as ∞.
+    /// Rounds 3–4: the migration queue projection runs the source's copies
+    /// forward in the flow model: with one slot a new copy starts when the
+    /// copy ahead completes (projected), and a transient hand-off ahead of
+    /// both under strict priority delays them instead of reading as ∞.
     #[test]
     fn migration_projection_follows_the_flow_model() {
         let p = cluster(&[], 1, 1, 4);
         let d = cluster(&[], 1, 1, 4);
         let mut g = build10(&[&p, &d], Some(2.0)).unwrap();
-        let (s, secs) = g.project_migration_after_node(0, 1, 20, None, None).unwrap();
-        assert!(close(s, 0.0) && close(secs, 10.0), "idle: {s} {secs}");
+        let q = |g: &MemoryGraph, active: &[String]| g.project_migration_queue(active, 1, &[(0, 1, 20)], 0.0, None).unwrap()[0];
+        let a = q(&g, &[]);
+        assert!(close(a.enter, 0.0) && close(a.end, 10.0), "idle: {a:?}");
         g.submit_migration("m1", 0, 1, 20, 0.0, None, 0.0).unwrap();
         let done = g.project_node_migrations(0).unwrap();
         assert_eq!(done.len(), 1);
         assert!(close(done[0].1, 10.0), "{done:?}");
-        let (s, secs) = g.project_migration_after_node(0, 1, 20, None, None).unwrap();
-        assert!(close(s, 10.0) && close(secs, 10.0), "after m1: {s} {secs}");
+        let m1 = vec!["m1".to_string()];
+        let a = q(&g, &m1);
+        assert!(close(a.enter, 10.0) && close(a.end, 20.0), "after m1: {a:?}");
+        // Not one of the queue's: it shares the path from now.
+        let a = q(&g, &[]);
+        assert!(close(a.enter, 0.0) && close(a.end, 20.0), "beside m1: {a:?}");
         g.submit_handoff("h", 0, 1, 4, 0.0).unwrap();
         g.set_sharing(SharingPolicy {
             mode: super::super::flows::SharingMode::StrictPriority,
@@ -3894,7 +3899,8 @@ bandwidth = 900
         })
         .unwrap();
         assert_eq!(g.estimate_migration(0, 1, 20, None, None).unwrap(), f64::INFINITY);
-        let (s, secs) = g.project_migration_after_node(0, 1, 20, None, None).unwrap();
-        assert!(close(s, 12.0) && close(secs, 10.0), "behind the hand-off (2 s) and m1: {s} {secs}");
+        let a = q(&g, &m1);
+        assert!(close(a.enter, 12.0) && close(a.end, 22.0), "behind the hand-off (2 s) and m1: {a:?}");
+        assert!(g.project_migration_queue(&m1, 1, &[(0, 7, 20)], 0.0, None).is_err());
     }
 }

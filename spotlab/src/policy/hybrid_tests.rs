@@ -8,6 +8,8 @@ use spotlab_core::{
     MigrationId, PoolKey, RequestProgress,
 };
 
+use inference_lab::kv_cache::{EdgeId, FlowClass, Flows, Owner, PendingFlow};
+
 use super::super::migrate::{deadline_schedule, handoff_estimate_s, pick_destination, prune_to_deadline_after};
 use super::*;
 
@@ -181,6 +183,10 @@ struct Mock {
     rx_free_at: BTreeMap<InstanceId, Time>,
     /// Issued migrations whose flow has started (`migration_copying`).
     copying: Vec<RequestId>,
+    /// A real IL flow model behind `migration_after_projection` (instead of `tx_free_at` /
+    /// `rx_free_at`): each instance's (tx, rx) NIC edges; the source queue has one slot and its
+    /// copies in flight are the `rec:mig:` flows.
+    flows: Option<(Flows, BTreeMap<InstanceId, (EdgeId, EdgeId)>)>,
     // Recorded actions.
     migrates: Vec<(RequestId, WorkerRef)>,
     cancels: Vec<MigrationId>,
@@ -303,6 +309,20 @@ impl Ctx for Mock {
         Some(bytes as f64 / self.rate.get(&dst)?)
     }
     fn migration_after_projection(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<(Time, f64)> {
+        if let Some((f, nics)) = &self.flows {
+            let (tx, _) = nics[&self.worker_inst(src)?];
+            let (_, rx) = nics[&self.worker_inst(dst)?];
+            let p = PendingFlow {
+                path: vec![tx, rx],
+                bytes: bytes as f64,
+                latency: 0.0,
+                cap: None,
+                class: FlowClass::Rec,
+                deadline: None,
+            };
+            let a = f.project_admission(&|id| id.starts_with("rec:mig:"), 1, &[p])[0];
+            return Some(crate::driver::ctx::admitted_projection(a, 0.0));
+        }
         let rx = self.worker_inst(dst).and_then(|i| self.rx_free_at.get(&i)).copied();
         let start = self.now.max(self.tx_free_at).max(rx.unwrap_or(0.0));
         Some((start, self.migration_after_estimate_s(bytes, src, dst)?))
@@ -1035,12 +1055,13 @@ fn busy_until_is_the_flow_models_projection() {
         let fz = |t| MigrationKind::Frozen { t, bytes: 1_000_000_000, delta_bytes: 1_000_000_000 };
         h.on_migration(&mut m, &report(0, "a", da, fz(7.5)));
         h.on_migration(&mut m, &report(1, "b", db, fz(7.5)));
-        assert_eq!(Hybrid::busy_until(&m, InstanceId(0), Role::Aggregated), free_at);
+        assert_eq!(h.busy_until(&m, InstanceId(0), Role::Aggregated, 500_000_000), free_at);
         assert_eq!(!m.evicts.is_empty(), evicted, "free at {free_at}: {:?}", m.evicts);
         // The flow model reports the node free (an abort, a transient flow gone): so does the
         // policy, at once.
         m.tx_free_at = 0.0;
-        assert_eq!(Hybrid::busy_until(&m, InstanceId(0), Role::Aggregated), m.now);
+        h.cache.borrow_mut().clear(); // a new callback
+        assert_eq!(h.busy_until(&m, InstanceId(0), Role::Aggregated, 500_000_000), m.now);
     }
 }
 
@@ -1068,14 +1089,17 @@ fn destination_load_comes_from_the_flow_model() {
     // Instance 1's rx is projected busy until 11.5 (a's flow, however it shares the network).
     m.rx_free_at.insert(InstanceId(1), 11.5);
     let none = BTreeMap::new();
-    let pick = Hybrid::pick(&m, WorkerRef(0), Role::Aggregated, 1_000_000_000, 1, &none);
+    h.cache.borrow_mut().clear();
+    let pick = h.pick(&m, WorkerRef(0), Role::Aggregated, 1_000_000_000, 1, &none);
     assert_eq!(pick, Some(WorkerRef(3)), "instance 1's NIC is busy with a's copy");
     // Still running past its freeze-time estimate (8.0 + 3 s): still charged.
     m.now = 11.2;
-    let pick = Hybrid::pick(&m, WorkerRef(0), Role::Aggregated, 1_000_000_000, 1, &none);
+    h.cache.borrow_mut().clear();
+    let pick = h.pick(&m, WorkerRef(0), Role::Aggregated, 1_000_000_000, 1, &none);
     assert_eq!(pick, Some(WorkerRef(3)));
     m.rx_free_at.clear();
-    let pick = Hybrid::pick(&m, WorkerRef(0), Role::Aggregated, 1_000_000_000, 1, &none);
+    h.cache.borrow_mut().clear();
+    let pick = h.pick(&m, WorkerRef(0), Role::Aggregated, 1_000_000_000, 1, &none);
     assert_eq!(pick, Some(WorkerRef(1)), "free again");
 }
 
@@ -1148,4 +1172,37 @@ fn starved_or_impossible_handoff_evicts_the_prefill() {
         settle_unstarted(&mut m, InstanceId(0), WorkerRef(0), Role::Prefill, &held, 100.0, 1.0, &mut settled);
         assert_eq!(m.evicted(), vec!["p"], "{case}");
     }
+}
+
+/// Round 4 (M1, M2, m8): against the real IL flow model, not scripted times. Instance 0 has a
+/// copy in flight to instance 2 (10 s on its NIC); another node streams into instance 1 for 50 s.
+/// A 1 GB copy waits for the source queue's slot (10 s) either way, then takes 2 s into the
+/// congested instance 1 but 1 s into idle instance 2: the probe (scored with real bytes) and
+/// the pick choose instance 2, and the node is busy until 10.
+#[test]
+fn busy_until_and_pick_follow_the_real_flow_model() {
+    let mut m = Mock::new(100.0);
+    let mut f = Flows::new();
+    let mut nics = BTreeMap::new();
+    for i in 0..3 {
+        let tx = f.add_edge(format!("tx{i}"), 1e9);
+        let rx = f.add_edge(format!("rx{i}"), 1e9);
+        nics.insert(InstanceId(i), (tx, rx));
+    }
+    let other = f.add_edge("tx_other", 1e9);
+    f.submit("rec:mig:m0:0".into(), Owner::Migration, vec![nics[&InstanceId(0)].0, nics[&InstanceId(2)].1], 10_000_000_000, 0.0, 0.0);
+    f.submit("x".into(), Owner::External, vec![other, nics[&InstanceId(1)].1], 50_000_000_000, 0.0, 0.0);
+    m.flows = Some((f, nics));
+    m.add(running("a", 4000, 10, 0.0), 1_000_000_000);
+    let h = policy(HybridKind::Jit, params(1.0), f64::INFINITY, vec![]);
+    let (s3, e3) = m.migration_after_projection(1_000_000_000, WorkerRef(0), WorkerRef(3)).unwrap();
+    let (s1, e1) = m.migration_after_projection(1_000_000_000, WorkerRef(0), WorkerRef(1)).unwrap();
+    assert!((s3 - 10.0).abs() < 1e-9 && (e3 - 1.0).abs() < 1e-9, "{s3} {e3}");
+    assert!((s1 - 10.0).abs() < 1e-9 && (e1 - 2.0).abs() < 1e-9, "{s1} {e1}");
+    assert_eq!(h.probe(&m, WorkerRef(0), Role::Aggregated, 1_000_000_000), Some(WorkerRef(3)));
+    let none = BTreeMap::new();
+    assert_eq!(h.pick(&m, WorkerRef(0), Role::Aggregated, 1_000_000_000, 1, &none), Some(WorkerRef(3)));
+    assert!((h.busy_until(&m, InstanceId(0), Role::Aggregated, 1_000_000_000) - 10.0).abs() < 1e-9);
+    // The schedule's copy estimate is the flow time once started (1 s), not the queue wait.
+    assert!((h.est(&m, WorkerRef(0), Some(WorkerRef(3)), 1_000_000_000) - 1.0).abs() < 1e-9);
 }

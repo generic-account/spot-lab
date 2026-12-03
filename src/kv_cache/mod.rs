@@ -7,7 +7,8 @@ pub mod radix;
 
 pub use block::Block;
 pub use flows::{
-    ClassStats, Edge, EdgeId, FlowClass, FlowStat, Flows, Owner, SharingMode, SharingPolicy,
+    Admitted, ClassStats, Edge, EdgeId, FlowClass, FlowStat, Flows, Owner, PendingFlow, SharingMode,
+    SharingPolicy,
 };
 pub use graph::{
     promotion_id, promotion_request, Endpoint, ExternalEndpoint, MemoryGraph, NicSide, NodeNic,

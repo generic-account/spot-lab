@@ -32,10 +32,11 @@
 //! Readings chosen where §4.3–§4.4 leave room (the simplest consistent with the frozen design):
 //!
 //! 1. One serial schedule over all sources of a noticed instance (they share its NIC; review M5,
-//!    as `migrate_all`). Its copy estimates are [`Ctx::migration_after_estimate_s`]: the flow time
-//!    of a copy that starts once the copies already leaving the node no longer slow it, never one
-//!    sharing or queueing behind them (review C3). `busy_until` is that start, projected by the
-//!    flow model from the migration flows in flight (round 3). A pruned (`jit_hybrid`) or
+//!    as `migrate_all`). Its copy estimates are setup plus the seconds of
+//!    [`Ctx::migration_after_projection`] once the copy starts, never a wait in them (review C3).
+//!    `busy_until` is that start: the engine's admission rule (a slot of the source queue frees
+//!    when a copy that has begun completes; then the copy first moves bytes), projected by the
+//!    flow model with real bytes (rounds 3–4). A pruned (`jit_hybrid`) or
 //!    unchosen (`admission_hybrid`) request takes the §4.4 drain/replay rule with `p_finish`.
 //! 2. The notice prunes against `deadline − safety_s`; issue times always use that margin. A
 //!    re-plan prunes against `deadline − min(safety_s, one decode pass of the sources)`: the rest
@@ -63,6 +64,7 @@
 //!    (`oracle_admission`: through its own selection, so it may stay or be replayed instead).
 //! 6. Defaults: `replan_s` = 2 s, λ = 0 (pure SLO).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use spotlab_core::{
@@ -328,6 +330,8 @@ pub struct Hybrid {
     settled: Settled,
     timers: BTreeMap<u64, Timer>,
     next_tag: u64,
+    /// Projections of the current callback (cleared at each callback's entry).
+    cache: RefCell<BTreeMap<(WorkerRef, WorkerRef, u64), Option<(Time, f64)>>>,
 }
 
 impl Hybrid {
@@ -346,6 +350,7 @@ impl Hybrid {
             settled: BTreeSet::new(),
             timers: BTreeMap::new(),
             next_tag: 0,
+            cache: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -360,20 +365,43 @@ impl Hybrid {
         ctx.worker_requests(src).into_iter().find(|r| &r.id == req)
     }
 
-    /// When `inst`'s node is free for its next copy: the flow model's projection of the
-    /// migration flows in flight leaving it (frozen copies' final flows, `two_phase` phase-1
-    /// copies) to the first instant they no longer slow a copy towards the probe destination
-    /// (`now` if none). Per-flow caps (parallel copies), aborts and transient higher-priority
-    /// flows are the flow model's (round 3, M1–M3).
-    fn busy_until(ctx: &dyn Ctx, inst: InstanceId, role: Role) -> Time {
+    /// When `inst`'s next copy (of a representative `bytes`) would start moving bytes, by the
+    /// engine's own admission rule projected by the flow model
+    /// ([`Ctx::migration_after_projection`] towards the probe destination): after the copies
+    /// ahead of it in its source queue free a slot, and any flow that starves it (a transient
+    /// hand-off) is done (`now` if nothing is ahead; rounds 3–4).
+    fn busy_until(&self, ctx: &dyn Ctx, inst: InstanceId, role: Role, bytes: u64) -> Time {
         let now = ctx.now();
         ctx.workers(inst)
             .into_iter()
             .find_map(|w| {
-                let d = Self::probe(ctx, w, role)?;
-                ctx.migration_after_projection(0, w, d).map(|p| p.0)
+                let d = self.probe(ctx, w, role, bytes)?;
+                self.proj(ctx, bytes.max(1), w, d).map(|p| p.0)
             })
             .map_or(now, |t| t.max(now))
+    }
+
+    /// [`Ctx::migration_after_projection`], cached for the rest of the current callback (the
+    /// flow model's state cannot change within one: the policy's actions apply after it).
+    fn proj(&self, ctx: &dyn Ctx, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<(Time, f64)> {
+        let key = (src, dst, bytes);
+        if let Some(&p) = self.cache.borrow().get(&key) {
+            return p;
+        }
+        let p = ctx.migration_after_projection(bytes, src, dst);
+        self.cache.borrow_mut().insert(key, p);
+        p
+    }
+
+    /// A representative copy size of `inst`'s planned requests (the first one's bytes now; 1
+    /// without one): the probe scores destinations with real bytes, never 0 (round 4, M2).
+    fn rep_bytes(&self, ctx: &dyn Ctx, inst: InstanceId) -> u64 {
+        self.items
+            .iter()
+            .filter(|(_, it)| it.inst == inst && it.state == State::Pending)
+            .find_map(|(r, _)| ctx.migration_bytes(r))
+            .unwrap_or(1)
+            .max(1)
     }
 
     /// The §4.4 rule for a request not migrated (the oracle: its true remaining length). Once
@@ -410,24 +438,24 @@ impl Hybrid {
         }
     }
 
-    /// The copy estimate the policy plans with.
+    /// The copy estimate the policy plans with: setup plus the projected seconds of a `bytes`
+    /// copy towards `probe` once started (0 without a probe; [`copy_after_estimate_s`]).
     fn est(&self, ctx: &dyn Ctx, src: WorkerRef, probe: Option<WorkerRef>, bytes: u64) -> f64 {
-        copy_after_estimate_s(ctx, self.p.migration_setup_s, src, probe, bytes)
+        let flow = probe.and_then(|d| self.proj(ctx, bytes, src, d)).map_or(0.0, |p| p.1);
+        self.p.migration_setup_s + flow
     }
 
-    /// §4.5 destination: the soonest projected end of the copy (the wait for the node and the
-    /// destination's link, then the flow; [`Ctx::migration_after_projection`]).
-    fn pick(ctx: &dyn Ctx, src: WorkerRef, role: Role, bytes: u64, need: u64, queued: &BTreeMap<WorkerRef, u64>) -> Option<WorkerRef> {
+    /// §4.5 destination: the soonest projected end of the copy (the wait for its source queue
+    /// and for flows that starve it, then the flow; [`Ctx::migration_after_projection`]).
+    fn pick(&self, ctx: &dyn Ctx, src: WorkerRef, role: Role, bytes: u64, need: u64, queued: &BTreeMap<WorkerRef, u64>) -> Option<WorkerRef> {
         let now = ctx.now();
-        let est = |b: u64, d: WorkerRef| {
-            ctx.migration_after_projection(b, src, d)
-                .map(|(start, s)| (start - now).max(0.0) + s)
-        };
+        let est = |b: u64, d: WorkerRef| self.proj(ctx, b, src, d).map(|(start, s)| (start - now).max(0.0) + s);
         pick_destination_by(ctx, src, role, bytes, need, queued, &est)
     }
 
-    fn probe(ctx: &dyn Ctx, src: WorkerRef, role: Role) -> Option<WorkerRef> {
-        Self::pick(ctx, src, role, 0, 0, &BTreeMap::new())
+    /// The destination a `bytes` copy from `src` would get (scored with those real bytes).
+    fn probe(&self, ctx: &dyn Ctx, src: WorkerRef, role: Role, bytes: u64) -> Option<WorkerRef> {
+        self.pick(ctx, src, role, bytes.max(1), 0, &BTreeMap::new())
     }
 
     /// The candidate of a planned request now (fresh bytes and context); `None` if it is no
@@ -454,7 +482,7 @@ impl Hybrid {
         let now = ctx.now();
         let v = Self::view(ctx, c.src, &c.id);
         let itl = token_interval_s(ctx, c.src);
-        let probe = Self::probe(ctx, c.src, role);
+        let probe = self.probe(ctx, c.src, role, c.bytes);
         let committed = v.as_ref().map_or(0, |v| v.committed_output);
         let max_out = v.as_ref().map_or(u32::MAX, |v| v.max_output_tokens);
         SloInputs {
@@ -505,7 +533,8 @@ impl Hybrid {
         let (planned, rest): (Vec<(Candidate, usize)>, Vec<Candidate>) = match self.kind {
             HybridKind::Jit => (cands.into_iter().map(|c| (c, 0)).collect(), Vec::new()),
             HybridKind::Admission => {
-                let busy = Self::busy_until(&*ctx, inst, role);
+                let rep = cands.first().map_or(1, |c| c.bytes);
+                let busy = self.busy_until(&*ctx, inst, role, rep);
                 let mut sel = Vec::new();
                 let mut rest = Vec::new();
                 for c in cands {
@@ -550,7 +579,7 @@ impl Hybrid {
     ) -> (Vec<(Candidate, usize)>, Vec<Candidate>) {
         let now = ctx.now();
         let know = |c: &Candidate| -> (OracleCand, Option<WorkerRef>) {
-            let probe = Self::probe(ctx, c.src, role);
+            let probe = self.probe(ctx, c.src, role, c.bytes);
             let itl = token_interval_s(ctx, c.src);
             let v = Self::view(ctx, c.src, &c.id);
             let committed = v.as_ref().map_or(0, |v| v.committed_output);
@@ -658,7 +687,7 @@ impl Hybrid {
         {
             return;
         }
-        let busy_until = Self::busy_until(&*ctx, inst, n.role);
+        let busy_until = self.busy_until(&*ctx, inst, n.role, self.rep_bytes(&*ctx, inst));
         let members: Vec<(RequestId, Item)> = self
             .items
             .iter()
@@ -708,7 +737,7 @@ impl Hybrid {
         for c in &cands {
             probes
                 .entry(c.src)
-                .or_insert_with(|| Self::probe(&*ctx, c.src, n.role));
+                .or_insert_with(|| self.probe(&*ctx, c.src, n.role, c.bytes));
             itls.entry(c.src)
                 .or_insert_with(|| token_interval_s(&*ctx, c.src));
             pass_s = pass_s.max(ctx.decode_step_estimate_s(c.src).unwrap_or(ITL_FALLBACK_S));
@@ -777,7 +806,7 @@ impl Hybrid {
             return;
         };
         let queued = link_queued(&*ctx, &self.dst_ledger(&*ctx));
-        match Self::pick(&*ctx, it.src, n.role, c.bytes, c.need_blocks, &queued) {
+        match self.pick(&*ctx, it.src, n.role, c.bytes, c.need_blocks, &queued) {
             Some(dst) => {
                 let id = ctx.migrate(req, dst);
                 if let Some(x) = self.items.get_mut(req) {
@@ -850,11 +879,13 @@ impl RecoveryPolicy for Hybrid {
     }
 
     fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, deadline: Time) {
+        self.cache.borrow_mut().clear();
         self.r.on_notice(ctx, inst);
         self.on_notice_impl(ctx, inst, deadline);
     }
 
     fn on_migration(&mut self, ctx: &mut dyn Ctx, ev: &MigrationReport) {
+        self.cache.borrow_mut().clear();
         let Some(it) = self.items.get(&ev.req).cloned() else { return };
         let ours = match it.state {
             State::Issued { id, .. } | State::Frozen { id, .. } => id == ev.id,
@@ -931,6 +962,7 @@ impl RecoveryPolicy for Hybrid {
     fn on_ready(&mut self, _ctx: &mut dyn Ctx, _inst: InstanceId) {}
 
     fn on_timer(&mut self, ctx: &mut dyn Ctx, tag: u64) {
+        self.cache.borrow_mut().clear();
         if tag & TAG_BIT == 0 {
             self.r.on_timer(ctx, tag);
             return;
