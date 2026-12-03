@@ -213,13 +213,11 @@ Keep `burst_plans/f1f2-v3/` (`sizing.json` and `plan/`) with the results; for ex
 - The runner writes the rewritten config to `<work>/relocated.toml` and runs `spotlab-run` on it. The plan is never edited. `spotlab-run` is unchanged.
 
 **How the planned identity is restored.** `spotlab-run` hashes the whole parsed TOML (`run_id`) and its `environment`/`lifecycle`/`network`/`provider` sections (`env_id`), paths included. A relocated config therefore gets different ids. After the run the runner does three things:
-1. It recomputes both ids of `relocated.toml` in Python with `runner.rust_id_of`, a mirror of Rust's canonical JSON plus `key_hash`, and requires them to equal the ids Rust wrote. If they differ, the run is recorded as an `error`; nothing is guessed.
-2. It sets the manifest's `run_id` and `env_id` to `rust_id_of` of the **planned** TOML, keeps the relocated ids under `manifest.relocated`, and puts the planned text back in `run.toml`. `relocated.toml` stays in the run dir as the record of what actually ran.
+1. It recomputes both ids of `relocated.toml` in Python with `ids.id_of`, an exact mirror of Rust's canonical JSON (`serde_json` / `zmij`) plus `key_hash`, and requires them to equal the ids Rust wrote. If they differ, the run is recorded as an `error`; nothing is guessed.
+2. It sets the manifest's `run_id` and `env_id` to `ids.id_of` of the **planned** TOML, keeps the relocated ids under `manifest.relocated`, and puts the planned text back in `run.toml`. `relocated.toml` stays in the run dir as the record of what actually ran.
 3. Because step 1 shows the mirror reproduces Rust exactly for this file, the restored ids are what `spotlab-run` gives the planned TOML on the planning host.
 
-`tools/tests/test_burst.py` runs the same plan in place and after moving its roots, using the real binary when it is built: the run ids match and `summary.json`/`run.toml` are byte-identical.
-
-**`ids.id_of` vs Rust's id:** the planner's own `ids.id_of`, used for planner keys, formats floats with Python's `repr`. serde_json (ryu) keeps decimal notation down to 1e-5, while `repr` switches to an exponent below 1e-4. So for any config with a float in [1e-5, 1e-4), such as `b_s_per_input_token = 2e-5`, the planner key differs from Rust's `run_id`. This has always been so, because planner keys are only keys. `rust_id_of` handles that range.
+`tools/tests/test_burst.py` runs the same plan in place and after moving its roots, using the real binary when it is built: the run ids match `ids.id_of` (the planner key) and `summary.json`/`run.toml` are byte-identical.
 
 **Budget reduction:** a relocated runner refuses to apply reduction rules itself, because re-planning would write local paths into every TOML and change every key.
 

@@ -182,7 +182,7 @@ def test_seed_families():
 
 def test_canonical_json_matches_serde():
     assert canonical_json({"b": 1, "a": [1.0, 0.5, "x"], "c": {"z": True}}) == '{"a":[1.0,0.5,"x"],"b":1,"c":{"z":true}}'
-    assert canonical_json(2e-5) == "2e-5" and canonical_json(1e16) == "1e16"
+    assert canonical_json(2e-5) == "0.00002" and canonical_json(1e16) == "1e+16"
 
 
 def test_candidate_id_matches_rust_manifest():

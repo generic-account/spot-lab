@@ -214,7 +214,6 @@ Copied to the server at `~/incoming/spot-lab/data/` and checked with `MANIFEST.s
 - **Absolute costs:** ±7–20% (vLLM-class); lead with relative comparisons.
 - **IL caches only prompt blocks** (output blocks aren't hashed). This gives small divergence from AISim under KV pressure.
 - **Closed-loop zero-gap successors** start one step later than in AISim. Kept on purpose, since it reflects the client round-trip; labeled.
-- **Planner key vs Rust `candidate_id`:** they differ for migration candidates (`policy_params` vs `[policy]`). The ledger uses planner meta, so results aren't affected.
 - **F1 figure** isn't yet on the selection/held-out envelope rule (the CSV is).
 - **P/D weight-source rate:** one rate for both roles.
 - **migrate_all output-length survival** isn't yet fitted on the selection seeds; session workloads get an empty sample.

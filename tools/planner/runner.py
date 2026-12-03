@@ -39,10 +39,9 @@ from typing import Callable, Dict, List, Optional
 
 import tomli_w
 
-from tools.common.keyhash import key_hash
 from tools.paths import data_root as default_data_root, repo_root
 
-from .ids import _fmt_float, canonical_json
+from .ids import id_of
 
 DEFAULT_BIN = "bin/spotlab-run"  # relative to a checkout (tools/cargo_shared.sh copies builds there)
 
@@ -295,38 +294,11 @@ def ff_infeasible(index: Dict[str, dict]) -> set:
 ENV_ID_SECTIONS = ("environment", "lifecycle", "network", "provider")  # Rust manifest.rs env_id
 
 
-def _rust_float(x: float) -> str:
-    """serde_json's float text (ryu): like ids._fmt_float, except that ryu keeps decimal notation
-    down to 1e-5 where Python's repr switches to an exponent below 1e-4 (2e-05 -> "0.00002")."""
-    s = _fmt_float(x)
-    if "e" in s:
-        m, e = s.split("e")
-        if int(e) == -5:
-            return ("-" if m.startswith("-") else "") + "0.0000" + m.lstrip("-").replace(".", "")
-    return s
-
-
-def _rust_canonical(v) -> str:
-    if isinstance(v, float):
-        return _rust_float(v)
-    if isinstance(v, (list, tuple)):
-        return "[" + ",".join(_rust_canonical(x) for x in v) + "]"
-    if isinstance(v, dict):
-        return "{" + ",".join(json.dumps(str(k), ensure_ascii=False) + ":" + _rust_canonical(v[k]) for k in sorted(v)) + "}"
-    return canonical_json(v)
-
-
-def rust_id_of(v) -> str:
-    """spotlab-run's id of a parsed TOML (manifest.rs `id_of(&canonical_json(raw))`). Differs from
-    `ids.id_of` (the planner's keys) for floats in [1e-5, 1e-4); see `_rust_float`."""
-    return f"{key_hash(0, [_rust_canonical(v)]):016x}"
-
-
 def _restore_identity(work: Path, manifest: dict, original_text: str) -> Optional[str]:
     """Give a run executed from ``relocated.toml`` the identity of the planned TOML.
 
     spotlab-run hashes the whole parsed TOML (``run_id``) and its environment sections
-    (``env_id``), paths included, so the relocated file gets different ids. `rust_id_of`
+    (``env_id``), paths included, so the relocated file gets different ids. `ids.id_of`
     mirrors Rust's (canonical JSON + key_hash). It is checked on the file Rust actually hashed (it must
     reproduce both ids Rust wrote), then applied to the planned file. ``run.toml`` is
     replaced by the planned text, and the run dir also keeps ``relocated.toml``. Returns an error
@@ -334,12 +306,12 @@ def _restore_identity(work: Path, manifest: dict, original_text: str) -> Optiona
     executed = tomllib.loads((work / "relocated.toml").read_text())
     original = tomllib.loads(original_text)
     env = lambda cfg: {k: cfg.get(k, {}) for k in ENV_ID_SECTIONS}  # noqa: E731
-    if manifest.get("run_id") != rust_id_of(executed) or manifest.get("env_id") != rust_id_of(env(executed)):
-        return (f"relocation: rust_id_of {rust_id_of(executed)}/{rust_id_of(env(executed))} != spotlab-run "
+    if manifest.get("run_id") != id_of(executed) or manifest.get("env_id") != id_of(env(executed)):
+        return (f"relocation: id_of {id_of(executed)}/{id_of(env(executed))} != spotlab-run "
                 f"run_id/env_id {manifest.get('run_id')}/{manifest.get('env_id')} for relocated.toml; "
                 "cannot restore the planned run identity")
-    manifest.update(run_id=rust_id_of(original), env_id=rust_id_of(env(original)),
-                    relocated={"run_id": rust_id_of(executed), "env_id": rust_id_of(env(executed))})
+    manifest.update(run_id=id_of(original), env_id=id_of(env(original)),
+                    relocated={"run_id": id_of(executed), "env_id": id_of(env(executed))})
     (work / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     (work / "run.toml").write_text(original_text)
     return None

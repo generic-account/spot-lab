@@ -1,10 +1,9 @@
-"""Identifiers. Mirrors `spotlab::driver::build::{canonical_json, id_of, rep_seed}`.
+"""Identifiers. Exact mirror of `spotlab::driver::build::manifest::{canonical_json, id_of, rep_seed}`.
 
 The authoritative `run_id` / `candidate_id` / `env_id` are computed in Rust and read back from
-`manifest.json` (schemas §5). The planner computes the same formula on the tables it writes,
-for its own keys (`planner_key`, `candidate_key`, cell keys); they coincide with Rust's ids
-whenever this float formatting matches serde_json's (true for the values the planner writes;
-`tests` and the runner cross-check `candidate_id`).
+`manifest.json` (schemas §5). This module implements the exact same canonical JSON (matching
+Rust `serde_json` 1.0.151+ / `zmij` 1.0 float formatting and non-finite -> `null`) and `key_hash`
+so planner keys (`planner_key`, `candidate_key`, cell keys) equal Rust's ids for every config.
 """
 from __future__ import annotations
 
@@ -16,16 +15,29 @@ from tools.common.keyhash import key_hash
 
 
 def _fmt_float(x: float) -> str:
+    """Format a float identically to Rust `serde_json` (1.0.151+, `zmij` 1.0):
+
+    * NaN / ±inf -> ``"null"`` (matching `serde_json::json!(f)` -> `Value::Null`).
+    * Finite floats: shortest round-trip decimal (`repr(float(x))`, ties-to-even), using fixed
+      notation for `dec_exp` in `[-5, 15]` (`1e-5 <= |x| < 1e16`, keeping `.0` for integer
+      values and preserving `-0.0`), and scientific notation with explicit `+`/`-` and no
+      exponent zero-padding outside that range (e.g. `1e+16`, `9.9e-6`, `5e-324`).
+    """
     if not math.isfinite(x):
-        raise ValueError("non-finite float in a config")
+        return "null"
     r = repr(float(x))
-    if "e" in r:  # serde_json/ryu: "1e-5", "1.5e16" (no zero padding, no '+')
-        m, e = r.split("e")
-        e = int(e)
-        if m.endswith(".0"):
-            m = m[:-2]
-        return f"{m}e{e}"
-    return r
+    if "e" not in r:
+        return r
+    m, e_str = r.split("e")
+    e = int(e_str)
+    if m.endswith(".0"):
+        m = m[:-2]
+    if e == -5:
+        neg = m.startswith("-")
+        digits = m.lstrip("-").replace(".", "")
+        return ("-" if neg else "") + "0.0000" + digits
+    sign = "+" if e >= 0 else "-"
+    return f"{m}e{sign}{abs(e)}"
 
 
 def canonical_json(v: Any) -> str:

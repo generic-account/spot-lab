@@ -16,7 +16,7 @@ from analysis import ff_rebill as FR
 from tools.planner import plan as P
 from tools.planner import runner as R
 from tools.planner import sizing as SZ
-from tools.planner.ids import id_of
+from tools.planner.ids import _fmt_float, id_of
 from tools.tests.test_planner import ROOT, SHAPES
 from tools.tests.test_runner import _spec, fake_bin  # noqa: F401  (pytest fixture)
 
@@ -25,7 +25,7 @@ from tools.tests.test_runner import _spec, fake_bin  # noqa: F401  (pytest fixtu
 PATHS_FAKE = r'''#!{py}
 import json, os, sys, tomllib
 sys.path.insert(0, {root!r})
-from tools.planner.runner import rust_id_of as id_of
+from tools.planner.ids import id_of
 cfg_path, out = sys.argv[1], sys.argv[2]
 cfg = tomllib.loads(open(cfg_path).read())
 def walk(v):
@@ -182,10 +182,10 @@ def test_relocated_plan_keeps_run_ids(tmp_path):
     for key, e in R.read_index(tmp_path / "runs").items():
         d = tmp_path / "runs" / e["dir"]
         cfg = tomllib.loads(original[key])
-        assert e["run_id"] == R.rust_id_of(cfg)  # the planned identity, not the relocated file's
-        assert key == id_of(cfg)  # planner keys use ids.id_of (equal unless a float is in [1e-5, 1e-4))
+        assert e["run_id"] == id_of(cfg)  # the planned identity, not the relocated file's
+        assert key == id_of(cfg) == e["run_id"]  # unified id_of matches Rust's run_id
         m = json.loads((d / "manifest.json").read_text())
-        assert m["env_id"] == R.rust_id_of({k: cfg.get(k, {}) for k in R.ENV_ID_SECTIONS})
+        assert m["env_id"] == id_of({k: cfg.get(k, {}) for k in R.ENV_ID_SECTIONS})
         assert m["relocated"]["run_id"] != m["run_id"]
         assert (d / "run.toml").read_text() == original[key]
         executed = (d / "relocated.toml").read_text()
@@ -229,11 +229,11 @@ def test_relocated_real_run_matches_the_unrelocated_run(tmp_path):
     _runner(old / "plan", tmp_path / "ref", _real_bin()).run()
     ref = R.read_index(tmp_path / "ref")
     assert [e["status"] for e in ref.values()] == ["ok"], [e.get("reason") for e in ref.values()]
-    # Rust's own run_id of the planned TOML is what rust_id_of computes (ff_tiny has 2e-5, where
-    # ids.id_of, the planner key, differs).
+    # Rust's own run_id of the planned TOML equals ids.id_of (the planner key), including
+    # floats in [1e-5, 1e-4) such as ff_tiny's 2e-5.
     (r0,) = ref.values()
     cfg = tomllib.loads((old / "plan" / keep[0]["toml"]).read_text())
-    assert r0["run_id"] == R.rust_id_of(cfg) != id_of(cfg)
+    assert r0["run_id"] == id_of(cfg) == keep[0]["planner_key"]
     new = tmp_path / "new"
     old.rename(new)
     _runner(new / "plan", tmp_path / "moved", _real_bin(), root=new, data_root=new).run()
@@ -289,10 +289,10 @@ def test_ff_rebill_reads_the_provider_copied_beside_the_run(tmp_path):
     assert len(out) == 2 and out.iloc[1]["meta_candidate_key"] == "sib"
 
 
-def test_rust_float_text_matches_serde_json_ryu():
+def test_float_text_matches_serde_json():
     cases = {2e-5: "0.00002", 1.5e-5: "0.000015", -2e-5: "-0.00002", 1e-5: "0.00001", 9.9e-6: "9.9e-6",
-             1e-4: "0.0001", 0.6: "0.6", 3600.0: "3600.0", 1e16: "1e16", 1.5e-7: "1.5e-7"}
-    assert {x: R._rust_float(x) for x in cases} == cases
+             1e-4: "0.0001", 0.6: "0.6", 3600.0: "3600.0", 1e16: "1e+16", 1.5e-7: "1.5e-7"}
+    assert {x: _fmt_float(x) for x in cases} == cases
 
 
 def test_two_phase_sharded_runs_merge_to_the_single_runner_result(tmp_path, fake_bin):

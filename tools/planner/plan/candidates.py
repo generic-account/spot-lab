@@ -193,10 +193,17 @@ def _pd_ok(p: RoleChoice, d: RoleChoice, ratio: str) -> bool:
 
 
 def _id_table(table: dict, roles: Dict[str, RoleChoice]) -> dict:
-    """The table a candidate id hashes: `[candidate]`, plus the speculation of each role that
-    speculates (absent when none does, so existing ids are unchanged)."""
+    """The table a candidate id hashes, matching Rust `spotlab::driver::build::manifest::candidate_id`:
+    `[candidate]` (without `policy_params`), plus `spec = {role: "<method>-<nextn>"}` for any
+    speculating role, wrapped as `{"candidate": cand, "policy": {..., "name": policy}}` when
+    `policy_params` is present (run.v2 `[policy]`)."""
+    cand = {k: v for k, v in table.items() if k != "policy_params"}
     spec = {r: rc.spec for r, rc in roles.items() if rc.spec != "off"}
-    return dict(table, spec=spec) if spec else table
+    if spec:
+        cand["spec"] = spec
+    if "policy_params" in table:
+        return {"candidate": cand, "policy": dict(table["policy_params"], name=table["policy"])}
+    return cand
 
 
 def enumerate_candidates(spec: dict, ctx: Context, *, shapes: Optional[List[S3.Shape]] = None,
