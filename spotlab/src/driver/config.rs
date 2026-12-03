@@ -49,7 +49,7 @@
 //!
 //! [candidate]
 //! policy = "drain"                 # or give [policy] name (below); both must agree
-//! replace_at = "kill"              # drain / replay / migration policies: "kill" (default) | "notice"
+//! replace_at = "kill"              # drain / replay / migration / overprovision_fallback: "kill" (default) | "notice"
 //! variant = "fp8dyn"               # optional: planner registry engine variant (omitted = default)
 //! scheduler_profile = "kv_derived"  # optional: omitted = vllm_default
 //!
@@ -309,6 +309,28 @@
 //! launch = { spot = { p_available = 1.0, delay_s = 0.0, retry_s = 60.0 },
 //!            on_demand = { p_available = 1.0, delay_s = 0.0, retry_s = 60.0 },
 //!            respect_cap = true }     # optional; this is the default
+//! # Episode windows (docs/design/availability.md §4.1) instead of from_fit / samples_s:
+//! # the env.availability.v3 file is read once, its SHA-256 checked, and that buffer parsed.
+//! unavailable = { params = "<abs>/params_v3.json", params_sha256 = "<64 hex>", scale = 1.0 }
+//! #   overrides (default: the file's `defaults`): trigger = "reference_loss" | "every_event" |
+//! #   "auto" (trace replay -> every_event, else reference_loss), n_ref, overlap = "no_extend",
+//! #   duration = "empirical" | "lognormal", parameter_set (one set for every spot pool),
+//! #   shock_coupled; probe_s = 180.0 (finite, >= 1.0) | "oracle"
+//! # launch.on_demand.in_spot_window = { p_available = 0.0 }   # V1-od (keys of on_demand optional)
+//!
+//! [policy]                         # overprovision_fallback only (availability.md §3.5.3, §4.4)
+//! rebalance = "spothedge"          # "none" (default)
+//! rebalance_probe_s = 180.0        # finite, >= 1.0
+//! rebalance_cooldown_s = 0.0       # finite, >= 0
+//! rebalance_budget_frac = 0.1      # (0, 1]
+//! rebalance_drain_timeout_s = 600.0  # finite, >= 1.0
+//! od_fallback = true
+//!
+//! [outputs]                        # optional outputs (availability.md §5); absent = legacy
+//! fleet_mix = true
+//! policy_notes = true
+//! event_digest = true
+//! subwindow_s = 21600.0            # finite, > 0
 //! ```
 //!
 //! The manifest's `components.process` records the resolved process (files and event counts,
@@ -383,6 +405,9 @@ pub struct RunConfig {
     pub environment: EnvironmentConfig,
     #[serde(default)]
     pub runs: Runs,
+    /// `[outputs]`: optional availability outputs (availability.md §4.4).
+    #[serde(default)]
+    pub outputs: OutputsSection,
     /// Event-conditioned runs: the pair this arm belongs to (manifest `pair`, schemas §6.2).
     #[serde(default)]
     pub pair: Option<PairConfig>,
@@ -734,7 +759,8 @@ pub struct CandidateConfig {
     pub pd_ratio: Option<String>,
     #[serde(default)]
     pub multi_instance: Option<String>,
-    /// `drain` / `replay`: launch the replacement at the `"kill"` (default) or the `"notice"`.
+    /// `drain` / `replay` / migration policies / `overprovision_fallback`: launch the
+    /// replacement at the `"kill"` (default) or the `"notice"` (OPF `notice`: WP R4).
     #[serde(default)]
     pub replace_at: Option<String>,
     /// Engine variant (planner registry `[models.<id>.variants.<name>]`, e.g. `"fp8dyn"`);
@@ -1225,6 +1251,8 @@ pub struct EnvironmentConfig {
     pub availability_window_start: Option<String>,
 }
 
+/// `[environment.unavailable]`: the legacy forms (`from_fit`, `samples_s`) or episode windows
+/// from an `env.availability.v3` file (`params`, availability.md §4.1) with its overrides.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct UnavailableConfig {
@@ -1232,6 +1260,146 @@ pub struct UnavailableConfig {
     pub from_fit: bool,
     #[serde(default)]
     pub samples_s: Option<Vec<f64>>,
+    // ---- episode windows (availability.md §4.1); every key below needs `params`
+    /// Path of the `env.availability.v3` file (relative paths resolve against spotlab-run's
+    /// working directory, like every other run.v2 path; the planner writes absolute paths).
+    #[serde(default)]
+    pub params: Option<PathBuf>,
+    /// Required with `params`: lowercase hex SHA-256 of the file's bytes.
+    #[serde(default)]
+    pub params_sha256: Option<String>,
+    /// Bracket factor on durations; default 1.0; finite and > 0.
+    #[serde(default)]
+    pub scale: Option<f64>,
+    /// `"reference_loss"` | `"every_event"` | `"auto"`; default: the file's `defaults.trigger`.
+    #[serde(default)]
+    pub trigger: Option<String>,
+    #[serde(default)]
+    pub n_ref: Option<u32>,
+    #[serde(default)]
+    pub overlap: Option<String>,
+    /// `"empirical"` | `"lognormal"`; default: the file's `defaults.duration`.
+    #[serde(default)]
+    pub duration: Option<String>,
+    /// Use this set for every spot pool (instead of the file's `pool_map`).
+    #[serde(default)]
+    pub parameter_set: Option<String>,
+    #[serde(default)]
+    pub shock_coupled: Option<bool>,
+    /// Refusal probe interval (s, finite and >= 1.0) or `"oracle"`; default 180 (§3.4).
+    #[serde(default)]
+    pub probe_s: Option<ProbeS>,
+}
+
+/// Default refusal probe interval with `unavailable.params` (Karpenter `UnavailableOfferingsTTL`).
+pub const DEFAULT_PROBE_S: f64 = 180.0;
+
+/// `unavailable.probe_s`: seconds or `"oracle"` (regression tests only, §3.4).
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum ProbeS {
+    S(f64),
+    Oracle(OracleStr),
+}
+
+/// The string `"oracle"`.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+pub enum OracleStr {
+    #[serde(rename = "oracle")]
+    Oracle,
+}
+
+impl ProbeS {
+    /// `Some(s)` = probe every s seconds; `None` = the oracle (the true window end).
+    pub fn seconds(self) -> Option<f64> {
+        match self {
+            ProbeS::S(x) => Some(x),
+            ProbeS::Oracle(_) => None,
+        }
+    }
+}
+
+impl UnavailableConfig {
+    /// Whether any episode-window key is given.
+    pub fn any_params_key(&self) -> bool {
+        self.params.is_some()
+            || self.params_sha256.is_some()
+            || self.scale.is_some()
+            || self.trigger.is_some()
+            || self.n_ref.is_some()
+            || self.overlap.is_some()
+            || self.duration.is_some()
+            || self.parameter_set.is_some()
+            || self.shock_coupled.is_some()
+            || self.probe_s.is_some()
+    }
+
+    /// Parse-time checks of the episode-window keys (availability.md §4.1, §3.5.3).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.params.is_none() {
+            if self.any_params_key() {
+                return Err("[environment.unavailable]: params_sha256, scale, trigger, n_ref, \
+                            overlap, duration, parameter_set, shock_coupled and probe_s need \
+                            params"
+                    .into());
+            }
+            return Ok(());
+        }
+        if self.from_fit || self.samples_s.is_some() {
+            return Err(
+                "[environment.unavailable]: params excludes the legacy from_fit / samples_s forms"
+                    .into(),
+            );
+        }
+        match self.params_sha256.as_deref() {
+            None => return Err("[environment.unavailable]: params needs params_sha256".into()),
+            Some(h)
+                if h.len() != 64 || !h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
+            {
+                return Err(format!(
+                    "[environment.unavailable] params_sha256 {h:?}: expected 64 lowercase hex digits"
+                ))
+            }
+            Some(_) => {}
+        }
+        if let Some(x) = self.scale {
+            if !(x.is_finite() && x > 0.0) {
+                return Err(format!("unavailable.scale {x} must be finite and > 0"));
+            }
+        }
+        if self.n_ref == Some(0) {
+            return Err("unavailable.n_ref must be >= 1".into());
+        }
+        // Closed enums (the file's own defaults are checked when the file is parsed).
+        if let Some(t) = &self.trigger {
+            t.parse::<spotlab_core::env::TriggerChoice>().map_err(|e| e.to_string())?;
+        }
+        if let Some(o) = &self.overlap {
+            if o != "no_extend" {
+                return Err(format!("unavailable.overlap {o:?}: only \"no_extend\" is specified"));
+            }
+        }
+        if let Some(d) = &self.duration {
+            d.parse::<spotlab_core::env::DurationChoice>().map_err(|e| e.to_string())?;
+        }
+        if let Some(x) = self.probe_s.and_then(ProbeS::seconds) {
+            if !(x.is_finite() && x >= 1.0) {
+                return Err(format!(
+                    "unavailable.probe_s {x} must be finite and >= 1.0 (or \"oracle\")"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The resolved probe: `Some(s)` seconds, `None` = oracle; the default is
+    /// [`DEFAULT_PROBE_S`]. Meaningful only with `params`.
+    pub fn probe(&self) -> Option<f64> {
+        match self.probe_s {
+            None => Some(DEFAULT_PROBE_S),
+            Some(p) => p.seconds(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1240,9 +1408,41 @@ pub struct LaunchConfig {
     #[serde(default)]
     pub spot: LaunchParams,
     #[serde(default)]
-    pub on_demand: LaunchParams,
+    pub on_demand: OnDemandLaunch,
     #[serde(default = "d_true")]
     pub respect_cap: bool,
+}
+
+/// `launch.on_demand`: the market's launch draw (as [`LaunchParams`]; absent keys take its
+/// defaults) plus the V1-od coupling `in_spot_window = { p_available }` (availability.md §3.5.3).
+#[derive(Debug, Clone, Copy, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct OnDemandLaunch {
+    #[serde(default)]
+    pub p_available: Option<f64>,
+    #[serde(default)]
+    pub delay_s: Option<f64>,
+    #[serde(default)]
+    pub retry_s: Option<f64>,
+    #[serde(default)]
+    pub in_spot_window: Option<InSpotWindow>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InSpotWindow {
+    pub p_available: f64,
+}
+
+impl OnDemandLaunch {
+    pub fn params(&self) -> LaunchParams {
+        let d = LaunchParams::default();
+        LaunchParams {
+            p_available: self.p_available.unwrap_or(d.p_available),
+            delay_s: self.delay_s.unwrap_or(d.delay_s),
+            retry_s: self.retry_s.unwrap_or(d.retry_s),
+        }
+    }
 }
 
 fn d_victim() -> String {
@@ -1474,6 +1674,60 @@ pub struct PolicySection {
     /// Seed base of the draw the output-length survival is fitted on (default `seed_base`).
     #[serde(default)]
     pub survival_seed_base: Option<u64>,
+    // ---- overprovision_fallback (availability.md §3.5.3, §4.4); absent = legacy
+    /// `"none"` (default) | `"spothedge"`.
+    #[serde(default)]
+    pub rebalance: Option<String>,
+    #[serde(default)]
+    pub rebalance_probe_s: Option<f64>,
+    #[serde(default)]
+    pub rebalance_cooldown_s: Option<f64>,
+    #[serde(default)]
+    pub rebalance_budget_frac: Option<f64>,
+    #[serde(default)]
+    pub rebalance_drain_timeout_s: Option<f64>,
+    #[serde(default)]
+    pub od_fallback: Option<bool>,
+}
+
+impl PolicySection {
+    /// Whether any `overprovision_fallback` key is given.
+    pub fn any_opf_key(&self) -> bool {
+        self.rebalance.is_some()
+            || self.rebalance_probe_s.is_some()
+            || self.rebalance_cooldown_s.is_some()
+            || self.rebalance_budget_frac.is_some()
+            || self.rebalance_drain_timeout_s.is_some()
+            || self.od_fallback.is_some()
+    }
+}
+
+/// `[outputs]` (availability.md §4.4, §5): optional outputs; all absent = legacy outputs.
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct OutputsSection {
+    /// `instances.jsonl` `purpose` and `summary.fleet_mix`.
+    #[serde(default)]
+    pub fleet_mix: Option<bool>,
+    /// `opf_note` rows in `instance_events.jsonl`.
+    #[serde(default)]
+    pub policy_notes: Option<bool>,
+    /// `summary.event_stream`.
+    #[serde(default)]
+    pub event_digest: Option<bool>,
+    /// `summary.subwindows` width, s (finite and > 0).
+    #[serde(default)]
+    pub subwindow_s: Option<f64>,
+}
+
+impl OutputsSection {
+    /// Whether any output beyond the legacy set is requested.
+    pub fn any_enabled(&self) -> bool {
+        self.fleet_mix == Some(true)
+            || self.policy_notes == Some(true)
+            || self.event_digest == Some(true)
+            || self.subwindow_s.is_some()
+    }
 }
 
 impl RunConfig {
@@ -1523,6 +1777,50 @@ impl RunConfig {
         Ok(m)
     }
 
+    /// `overprovision_fallback` parameters with defaults applied, validated (availability.md
+    /// §3.5.3 "Strictly advancing timers", §4.4). OPF keys with another policy are an error.
+    pub fn opf_params(&self) -> Result<crate::policy::OpfParams, String> {
+        let p = &self.policy;
+        let name = self.policy_name()?;
+        if p.any_opf_key() && name != "overprovision_fallback" {
+            return Err(format!(
+                "[policy] rebalance* / od_fallback apply to overprovision_fallback only (policy {name:?})"
+            ));
+        }
+        let d = crate::policy::OpfParams::default();
+        let rebalance = match p.rebalance.as_deref() {
+            None => d.rebalance,
+            Some(s) => s.parse::<crate::policy::Rebalance>()?,
+        };
+        let o = crate::policy::OpfParams {
+            rebalance,
+            rebalance_probe_s: p.rebalance_probe_s.unwrap_or(d.rebalance_probe_s),
+            rebalance_cooldown_s: p.rebalance_cooldown_s.unwrap_or(d.rebalance_cooldown_s),
+            rebalance_budget_frac: p.rebalance_budget_frac.unwrap_or(d.rebalance_budget_frac),
+            rebalance_drain_timeout_s: p
+                .rebalance_drain_timeout_s
+                .unwrap_or(d.rebalance_drain_timeout_s),
+            od_fallback: p.od_fallback.unwrap_or(d.od_fallback),
+        };
+        for (k, v) in [
+            ("rebalance_probe_s", o.rebalance_probe_s),
+            ("rebalance_drain_timeout_s", o.rebalance_drain_timeout_s),
+        ] {
+            if !(v.is_finite() && v >= 1.0) {
+                return Err(format!("[policy] {k} {v} must be finite and >= 1.0"));
+            }
+        }
+        let c = o.rebalance_cooldown_s;
+        if !(c.is_finite() && c >= 0.0) {
+            return Err(format!("[policy] rebalance_cooldown_s {c} must be finite and >= 0"));
+        }
+        let b = o.rebalance_budget_frac;
+        if !(b > 0.0 && b <= 1.0) {
+            return Err(format!("[policy] rebalance_budget_frac {b} must lie in (0, 1]"));
+        }
+        Ok(o)
+    }
+
     pub fn from_toml_str(s: &str) -> Result<Self, String> {
         let cfg: RunConfig = toml::from_str(s).map_err(|e| e.to_string())?;
         if cfg.schema != RUN_SCHEMA {
@@ -1543,6 +1841,28 @@ impl RunConfig {
     pub fn validate(&self) -> Result<(), String> {
         let name = self.policy_name()?;
         let m = self.migrate_params()?;
+        self.opf_params()?;
+        if let Some(u) = &self.environment.unavailable {
+            u.validate()?;
+        }
+        if let Some(w) = self
+            .environment
+            .launch
+            .as_ref()
+            .and_then(|l| l.on_demand.in_spot_window)
+        {
+            if !(0.0..=1.0).contains(&w.p_available) {
+                return Err(format!(
+                    "launch.on_demand.in_spot_window.p_available {} must lie in [0, 1]",
+                    w.p_available
+                ));
+            }
+        }
+        if let Some(x) = self.outputs.subwindow_s {
+            if !(x.is_finite() && x > 0.0) {
+                return Err(format!("[outputs] subwindow_s {x} must be finite and > 0"));
+            }
+        }
         // The hybrid policies plan one copy at a time per source replica queue (docs/design/
         // migration.md §4): they support `max_concurrent_migrations_per_source = 1` only.
         if matches!(name, "jit_hybrid" | "admission_hybrid" | "oracle_admission")

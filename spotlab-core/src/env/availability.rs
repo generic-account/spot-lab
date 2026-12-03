@@ -28,7 +28,8 @@
 //!   `c = 0`) under [`Trigger::ReferenceLoss`], and `1` under [`Trigger::EveryEvent`].
 //! * **Duration** (§3.2). `u = keyed_uniform(rep_seed, ["unavail", pool, U(event_id)])` and
 //!   `d = Q_set(pool)(u)`: empirical (sorted samples, completed + censored, index `⌊u·n⌋`) or
-//!   lognormal (`exp(μ + σΦ⁻¹(u))`). The set is `pool_map[pool]`, else `default_set`.
+//!   lognormal (`exp(μ + σΦ⁻¹(u))`). The set is `pool_map[pool]`, else `default_set`; a pool
+//!   with neither gets `NotApplicable` (the config layer maps every universe spot pool).
 //! * **Openers and bracket** (§3.3, `no_extend`). Openers are decided at scale 1: a triggered
 //!   event opens iff `t_s ≥ end₁` of the pool's last opener (a tie opens), else it is
 //!   `Suppressed`. At scale `s` each opener contributes the raw interval
@@ -249,12 +250,11 @@ impl DurationDist {
 /// Episode-window parameters (availability.md §3.1–3.3), resolved from `unavailable.params`
 /// and its overrides by the config layer.
 ///
-/// **R2 handoff** (R1 review M4; R2 owns all of these): parsing `env.availability.v3` (schema,
-/// `defaults`, `sets.*.samples_s` / `censored_s` / `lognormal`) into this struct; resolving the
-/// file's wildcard `pool_map` (`type|zone|market` with `*`, first match wins) into the exact
-/// per-pool map below; validating that every universe spot pool is mapped; the params-fixture
-/// parse test; and making `default_set` an `Option` so that an unmapped pool is an error rather
-/// than a silent fallback to the default set.
+/// Built from an `env.availability.v3` file by [`super::avail_params::ParamsFileV3::resolve`]
+/// (R2, R1 review M4), which resolves the file's wildcard `pool_map` into the exact per-pool map
+/// below and rejects a universe spot pool that no rule maps. The config layer leaves
+/// `default_set = None`, so a pool is never silently given a set: an event in a pool with no set
+/// (outside the universe, or on-demand) whose duration would be sampled is `NotApplicable`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowParams {
     pub trigger: Trigger,
@@ -265,8 +265,10 @@ pub struct WindowParams {
     pub scale: f64,
     /// Duration distributions by parameter set id.
     pub sets: BTreeMap<SetId, DurationDist>,
-    /// Set used by pools absent from `pool_map` (`parameter_set`, default `"pooled"`).
-    pub default_set: SetId,
+    /// Set used by pools absent from `pool_map`; `None` (the config layer's choice) = no
+    /// fallback (see the type docs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_set: Option<SetId>,
     /// Per-pool set overrides.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pool_map: BTreeMap<PoolKey, SetId>,
@@ -276,7 +278,8 @@ pub struct WindowParams {
 }
 
 impl WindowParams {
-    fn validate(&mut self) -> Result<(), CoreError> {
+    /// Checks scale, `n_ref`, set references and set contents (sorts empirical samples).
+    pub(crate) fn validate(&mut self) -> Result<(), CoreError> {
         if !(self.scale > 0.0 && self.scale.is_finite()) {
             return Err(CoreError::invalid(
                 "unavailable.scale",
@@ -288,11 +291,13 @@ impl WindowParams {
                 return Err(CoreError::invalid("unavailable.n_ref", "must be >= 1"));
             }
         }
-        if !self.sets.contains_key(&self.default_set) {
-            return Err(CoreError::invalid(
-                "unavailable.parameter_set",
-                format!("{:?} is not a parameter set", self.default_set),
-            ));
+        if let Some(d) = &self.default_set {
+            if !self.sets.contains_key(d) {
+                return Err(CoreError::invalid(
+                    "unavailable.parameter_set",
+                    format!("{d:?} is not a parameter set"),
+                ));
+            }
         }
         for (pool, set) in &self.pool_map {
             if !self.sets.contains_key(set) {
@@ -325,8 +330,9 @@ impl WindowParams {
         }
     }
 
-    fn set_for(&self, pool: &PoolKey) -> &SetId {
-        self.pool_map.get(pool).unwrap_or(&self.default_set)
+    /// The pool's parameter set: `pool_map[pool]`, else `default_set`, else none.
+    pub fn set_for(&self, pool: &PoolKey) -> Option<&SetId> {
+        self.pool_map.get(pool).or(self.default_set.as_ref())
     }
 }
 
@@ -700,6 +706,10 @@ impl Windowed {
         let (d, u, set) = match ev.unavailable_s {
             Some(d) => (d, None, None),
             None => {
+                // A sampled duration needs the pool's set; a pool without one gets no window.
+                let Some(set) = params.set_for(&ev.pool).cloned() else {
+                    return WindowOutcome::NotApplicable;
+                };
                 let v = keyed_uniform(
                     self.seed,
                     &[
@@ -719,7 +729,6 @@ impl Windowed {
                         KeyPart::U(id_part),
                     ],
                 );
-                let set = params.set_for(&ev.pool).clone();
                 (params.sets[&set].quantile(u), Some(u), Some(set))
             }
         };
@@ -1106,10 +1115,35 @@ mod tests {
             overlap: Overlap::NoExtend,
             scale,
             sets: sets(),
-            default_set: "pooled".into(),
+            default_set: Some("pooled".into()),
             pool_map: BTreeMap::new(),
             shock_coupled: false,
         }
+    }
+
+    /// R2 review minor 5: with `default_set = None`, an event in a pool absent from `pool_map`
+    /// whose duration would be sampled opens nothing (`NotApplicable`); an explicit duration
+    /// still opens; a mapped pool opens as usual.
+    #[test]
+    fn unmapped_pool_without_default_set_is_not_applicable() {
+        let mapped: PoolKey = "a|z|spot".parse().unwrap();
+        let unmapped: PoolKey = "b|z|spot".parse().unwrap();
+        let mut params = ep_params(1.0, Trigger::EveryEvent);
+        params.default_set = None;
+        params.pool_map.insert(mapped.clone(), "pooled".into());
+        let mut w = Windowed::new(ep_spec(params, WindowStart::Event, 0.0), 3, ALL).unwrap();
+        assert_eq!(
+            w.on_event(&ev(&unmapped, 1, 0.0, None, Severity::Count(1))),
+            WindowOutcome::NotApplicable
+        );
+        assert!(matches!(
+            w.on_event(&ev(&unmapped, 2, 1.0, Some(10.0), Severity::Count(1))),
+            WindowOutcome::Opened { u: None, set: None, .. }
+        ));
+        assert!(matches!(
+            w.on_event(&ev(&mapped, 3, 0.0, None, Severity::Count(1))),
+            WindowOutcome::Opened { .. }
+        ));
     }
 
     fn ep_spec(params: WindowParams, ws: WindowStart, lead: f64) -> WindowedSpec {
@@ -1390,7 +1424,7 @@ mod tests {
                 samples_s: vec![3.0, 1.0, 2.0],
             },
         );
-        params.default_set = "raw".into();
+        params.default_set = Some("raw".into());
         params.pool_map.insert(q.clone(), "ln".into());
         let mut w = Windowed::new(ep_spec(params, WindowStart::Event, 0.0), 5, ALL).unwrap();
         match w.on_event(&ev(&p, 1, 0.0, None, Severity::Count(1))) {
@@ -1551,7 +1585,7 @@ mod tests {
         assert!(bad(
             &|s| par(s).trigger = Trigger::ReferenceLoss { n_ref: 0 }
         ));
-        assert!(bad(&|s| par(s).default_set = "nope".into()));
+        assert!(bad(&|s| par(s).default_set = Some("nope".into())));
         assert!(bad(&|s| {
             par(s)
                 .pool_map
@@ -1938,7 +1972,7 @@ mod tests {
         // Through the model: every opener gets a finite window of exp(μ).
         let mut params = ep_params(1.0, Trigger::EveryEvent);
         params.sets.insert("ln".into(), d);
-        params.default_set = "ln".into();
+        params.default_set = Some("ln".into());
         let mut w = Windowed::new(ep_spec(params, WindowStart::Event, 0.0), 1, ALL).unwrap();
         let p: PoolKey = "a|z|spot".parse().unwrap();
         match w.on_event(&ev(&p, 1, 0.0, None, Severity::Count(1))) {

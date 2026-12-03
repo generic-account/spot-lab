@@ -144,6 +144,103 @@ pub struct EnvParts {
     pub info: Value,
 }
 
+/// Reads the `env.availability.v3` file of `u` **once**, checks its SHA-256 against
+/// `params_sha256`, parses that buffer and resolves it with `u`'s overrides over `universe`
+/// (availability.md §4.1–§4.2). Returns the [`WindowParams`] and the manifest record
+/// (`components.availability.episodes`): file, sha, scale, overrides as given, the resolved
+/// choices, `probe_s`, and the resolved trigger rate.
+///
+/// The trigger rate (§3.1) is per universe spot pool: stationary expected events and triggers
+/// per day of the regime process (`basis = "regime_stationary"`); for other processes it is not
+/// known before the run (`basis = "not_available"`, `per_pool` null).
+pub(super) fn episode_params(
+    u: &UnavailableConfig,
+    base: &Path,
+    universe: &[PoolKey],
+    trace_replay: bool,
+    regime_rates: Option<&(spotlab_core::env::Shape, BTreeMap<PoolKey, [f64; 2]>)>,
+    scripted: &[spotlab_core::PoolEvent],
+) -> Result<(WindowParams, Value), String> {
+    use sha2::{Digest, Sha256};
+    let rel = u.params.as_ref().expect("episode_params needs params");
+    let path = resolve(base, rel);
+    let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let sha: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let want = u.params_sha256.as_deref().unwrap_or_default();
+    if sha != want {
+        return Err(format!(
+            "{}: SHA-256 {sha} != unavailable.params_sha256 {want}",
+            path.display()
+        ));
+    }
+    let file = ParamsFileV3::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let ov = ParamsOverrides {
+        trigger: u.trigger.clone(),
+        n_ref: u.n_ref,
+        overlap: u.overlap.clone(),
+        duration: u.duration.clone(),
+        parameter_set: u.parameter_set.clone(),
+        shock_coupled: u.shock_coupled,
+    };
+    let scale = u.scale.unwrap_or(1.0);
+    let (params, choices) = file
+        .resolve(&ov, scale, universe, trace_replay)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    // Scripted (test-only) events may name pools outside the universe: each that could sample
+    // a duration must have a set. `cap_to` events never trigger (§3.1) and need none.
+    for ev in scripted {
+        if ev.unavailable_s.is_none()
+            && !matches!(ev.severity, spotlab_core::Severity::CapTo(_))
+            && params.set_for(&ev.pool).is_none()
+        {
+            return Err(format!(
+                "scripted event {} in pool {}: no availability parameter set (pool_map)",
+                ev.id.0, ev.pool
+            ));
+        }
+    }
+    let trigger_rate = match regime_rates {
+        Some((shape, rates)) => {
+            let per_pool: serde_json::Map<String, Value> = rates
+                .iter()
+                .filter(|(p, _)| params.pool_map.contains_key(*p))
+                .map(|(p, lam)| {
+                    let (ev, tr) = regime_trigger_rate_per_day(&params.trigger, shape, *lam);
+                    (
+                        p.to_string(),
+                        json!({
+                            "events_per_day": ev,
+                            "triggers_per_day": tr,
+                            "p_trig_mean": if ev > 0.0 { json!(tr / ev) } else { Value::Null },
+                        }),
+                    )
+                })
+                .collect();
+            json!({ "basis": "regime_stationary", "per_pool": per_pool })
+        }
+        None => json!({ "basis": "not_available", "per_pool": Value::Null }),
+    };
+    let overrides = json!({
+        "trigger": u.trigger, "n_ref": u.n_ref, "overlap": u.overlap, "duration": u.duration,
+        "parameter_set": u.parameter_set, "shock_coupled": u.shock_coupled,
+    });
+    let info = json!({
+        "params": rel,
+        "params_sha256": sha,
+        "schema": file.schema,
+        "scale": scale,
+        "file_defaults": {
+            "trigger": file.defaults.trigger, "n_ref": file.defaults.n_ref,
+            "overlap": file.defaults.overlap, "duration": file.defaults.duration,
+        },
+        "overrides": overrides,
+        "choices": to_json(&choices)?,
+        "probe_s": match u.probe() { Some(x) => json!(x), None => json!("oracle") },
+        "trigger_rate": trigger_rate,
+    });
+    Ok((params, info))
+}
+
 pub(super) fn parse_pool(s: &str) -> Result<PoolKey, String> {
     s.parse::<PoolKey>().map_err(|e| format!("pool {s:?}: {e}"))
 }
@@ -223,6 +320,9 @@ pub fn build_environment(
     };
 
     let mut fit_unavail: Option<UnavailFallback> = None;
+    // regime_compound_k2: the shape and each spot pool's (calm, turbulent) event rates per s
+    // (idiosyncratic + ρ·market), for the manifest's resolved trigger rate.
+    let mut regime_rates: Option<(spotlab_core::env::Shape, BTreeMap<PoolKey, [f64; 2]>)> = None;
     let (env, mut pinfo): (Box<dyn EnvironmentProcess>, Value) = match name {
         "none" => (
             Box::new(ScriptedEnvironment::new(Vec::new())),
@@ -342,6 +442,18 @@ pub fn build_environment(
             spec.market_h_per_instance_day = e.market_h_per_instance_day;
             spec.shock_severity_shared = e.shock_severity_shared;
             let rc = RegimeCompound::new(spec.clone(), seed).map_err(|err| err.to_string())?;
+            let ml = rc.market_lambdas_per_s();
+            regime_rates = Some((
+                rc.spec().shape.clone(),
+                universe
+                    .iter()
+                    .filter_map(|p| {
+                        let l = rc.idiosyncratic_lambdas_per_s(p)?;
+                        let rho = rc.rho(p).unwrap_or(0.0);
+                        Some((p.clone(), [l[0] + rho * ml[0], l[1] + rho * ml[1]]))
+                    })
+                    .collect(),
+            ));
             fit_unavail = Some(
                 UnavailFallback::from_fit(fit.params.unavailable.as_ref())
                     .map_err(|err| err.to_string())?,
@@ -460,9 +572,26 @@ pub fn build_environment(
                     }
                 },
             };
-            let (spot, on_demand, respect_cap) = match &e.launch {
-                Some(l) => (l.spot, l.on_demand, l.respect_cap),
+            let (spot, on_demand, respect_cap, od_in_spot_window) = match &e.launch {
+                Some(l) => (
+                    l.spot,
+                    l.on_demand.params(),
+                    l.respect_cap,
+                    l.on_demand.in_spot_window.map(|w| w.p_available),
+                ),
                 None => Default::default(),
+            };
+            // Episode windows (availability.md §4.1, §4.2): `unavailable.params`.
+            let episodes = match e.unavailable.as_ref().filter(|u| u.params.is_some()) {
+                None => None,
+                Some(u) => Some(episode_params(
+                    u,
+                    base,
+                    universe,
+                    name == "trace",
+                    regime_rates.as_ref(),
+                    &pc.events,
+                )?),
             };
             let window_start = e
                 .availability_window_start
@@ -477,16 +606,26 @@ pub fn build_environment(
                 spot,
                 on_demand,
                 respect_cap: e.launch.is_none() || respect_cap,
-                // Episode windows (`unavailable.params`) are wired by WP R2.
-                params: None,
-                od_in_spot_window: None,
+                params: episodes.as_ref().map(|(p, _)| p.clone()),
+                od_in_spot_window,
             };
             let costed = (cfg.windows.t_warm_s, cfg.windows.t_end_s);
             let w = Windowed::new(spec.clone(), seed, costed).map_err(|err| err.to_string())?;
-            (
-                Box::new(w),
-                json!({ "name": "windowed", "window_start": to_json(&window_start)?, "spec": to_json(&spec)? }),
-            )
+            let mut info = json!({ "name": "windowed", "window_start": to_json(&window_start)? });
+            match episodes {
+                // Legacy form: unchanged manifest.
+                None => info["spec"] = to_json(&spec)?,
+                // Episode form: the spec without the duration samples (summarized by `info()`),
+                // plus the params file record and the resolved trigger rate.
+                Some((_, mut ep)) => {
+                    let mut compact = spec.clone();
+                    compact.params = None;
+                    info["spec"] = to_json(&compact)?;
+                    ep["resolved"] = w.info();
+                    info["episodes"] = ep;
+                }
+            }
+            (Box::new(w), info)
         }
         a => return Err(format!("availability model {a:?}: expected \"windowed\" or \"always\"")),
     };

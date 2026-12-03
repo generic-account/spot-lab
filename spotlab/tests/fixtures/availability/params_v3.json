@@ -1,0 +1,32 @@
+{
+  "schema": "env.availability.v3",
+  "unit": "time_to_observed_net_recovery",
+  "measured_from": "kill",
+  "interpretation_assumption": "spell length is read as the pool's spot launch unavailability; net counts can hide launches and collector latency is unknown",
+  "source": { "dataset": "skypilot spot-traces preemption/4-node aws-08-03-2023",
+              "instance_type": "p3.2xlarge", "tick_s": 300, "target_fleet": 4,
+              "files": ["us-east-1f_v100_1.json", "us-east-2a_v100_1.json", "us-west-2c_v100_1.json"] },
+  "defaults": { "trigger": "reference_loss", "n_ref": 4, "overlap": "no_extend", "duration": "empirical" },
+  "sets": {
+    "pooled": {
+      "samples_s": [300.0, 1800.0, 7200.0],
+      "censored_s": [3600.0],
+      "n": 4, "n_censored": 1,
+      "lognormal": { "mu": 7.427, "sigma": 1.326,
+                     "mu_ci95": [7.25, 7.59], "sigma_ci95": [1.11, 1.54],
+                     "fit": "tent_kernel_mle_truncated_k_ge_1", "bootstrap": "nonparametric_spell_resample_refit", "n_boot": 1000 },
+      "empirical": { "median_s": 1800.0, "median_ci95_s": [1500.0, 2100.0],
+                     "mean_completed_s": 6239.0, "mean_completed_ci95_s": [3247.0, 10308.0],
+                     "mean_with_censored_s": 6437.0, "p90_s": 7200.0, "n_resample": 4000 }
+    },
+    "skypilot:us-east-1f": { "samples_s": [1800.0, 2700.0, 600.0], "censored_s": [900.0], "n": 4, "n_censored": 1,
+                             "lognormal": { "mu": 7.650, "sigma": 1.546 }, "empirical": { "median_s": 1800.0 } }
+  },
+  "pool_map": [ { "match": "*|*|spot", "set": "pooled" } ],
+  "diagnostics": { "kruskal_wallis_p": 0.023,
+                   "loao_mwu_p": { "us-east-1f": 0.10, "us-east-2a": 0.0085, "us-west-2c": 0.57 },
+                   "corroboration": { "skypilot_1node_2023-04_v100": { "n": 202, "median_s": 1424.0 } } },
+  "caveats": ["net counts can hide launches", "collector latency unknown and unbounded by the data",
+              "censored spells sampled at elapsed length", "partial recovery not modelled",
+              "transfer to other instance types assumed"]
+}

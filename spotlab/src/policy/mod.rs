@@ -41,20 +41,84 @@ impl std::str::FromStr for ReplaceAt {
     }
 }
 
+/// `overprovision_fallback` rebalance-to-spot mode (docs/design/availability.md §3.5.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rebalance {
+    /// An accepted on-demand fallback stays on-demand (legacy).
+    #[default]
+    None,
+    /// Per-fallback probe, pre-spin, commit and drain (SpotHedge / Karpenter mapping).
+    Spothedge,
+}
+
+impl std::str::FromStr for Rebalance {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "none" => Ok(Rebalance::None),
+            "spothedge" => Ok(Rebalance::Spothedge),
+            _ => Err(format!(
+                "[policy] rebalance {s:?}: expected \"none\" or \"spothedge\""
+            )),
+        }
+    }
+}
+
+/// `overprovision_fallback` parameters (run.v2 `[policy]`, availability.md §3.5.3 table, §4.4),
+/// resolved and validated by `RunConfig::opf_params`. The defaults are the legacy values.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct OpfParams {
+    pub rebalance: Rebalance,
+    pub rebalance_probe_s: f64,
+    pub rebalance_cooldown_s: f64,
+    pub rebalance_budget_frac: f64,
+    pub rebalance_drain_timeout_s: f64,
+    pub od_fallback: bool,
+}
+
+impl Default for OpfParams {
+    fn default() -> Self {
+        OpfParams {
+            rebalance: Rebalance::None,
+            rebalance_probe_s: 180.0,
+            rebalance_cooldown_s: 0.0,
+            rebalance_budget_frac: 0.10,
+            rebalance_drain_timeout_s: 600.0,
+            od_fallback: true,
+        }
+    }
+}
+
+impl OpfParams {
+    /// Today's OPF behaviour: no rebalance, on-demand fallback on (the other keys are unused).
+    pub fn is_legacy(&self) -> bool {
+        self.rebalance == Rebalance::None && self.od_fallback
+    }
+}
+
 /// Construction parameters of a policy (run.v2 `[candidate]` / `[policy]`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PolicyParams {
     /// `overprovision_fallback`: replenished standbys keep weights resident.
     pub standby_weights_resident: bool,
-    /// `drain` / `replay` / `migrate_all`: when the replacement is launched.
+    /// `drain` / `replay` / `migrate_all` / `overprovision_fallback`: when the replacement is
+    /// launched.
     pub replace_at: Option<ReplaceAt>,
     /// The decode-migration policies (§4.2–§4.4).
     pub migrate: MigrateParams,
+    /// `overprovision_fallback` (availability.md §3.5.3).
+    pub opf: OpfParams,
 }
 
-/// Builds a policy by its experiment name. `replace_at` applies to `drain`, `replay` and the
-/// migration policies; `inputs` carries workload-level fits (the output-length survival, the
-/// max-gap SLO).
+/// Builds a policy by its experiment name. `replace_at` applies to `drain`, `replay`, the
+/// migration policies and `overprovision_fallback`; `inputs` carries workload-level fits (the
+/// output-length survival, the max-gap SLO).
+///
+/// `overprovision_fallback` accepts `replace_at = "kill"` (today's behaviour, the same as
+/// absent) and legacy [`OpfParams`]. `replace_at = "notice"`, `rebalance = "spothedge"` and
+/// `od_fallback = false` are refused until WP R4 implements them (availability.md §3.5), so a
+/// configured behaviour is never silently replaced by the legacy one.
 pub fn by_name(
     name: &str,
     params: &PolicyParams,
@@ -69,12 +133,17 @@ pub fn by_name(
             r.unwrap_or_default(),
             inputs,
         ))),
-        ("overprovision_fallback", None) => Ok(Box::new(OverprovisionFallback::new(
-            params.standby_weights_resident,
-        ))),
-        ("overprovision_fallback", Some(_)) => {
-            Err("replace_at applies to the drain, replay and migration policies only".into())
+        ("overprovision_fallback", None | Some(ReplaceAt::Kill)) if params.opf.is_legacy() => {
+            Ok(Box::new(OverprovisionFallback::new(
+                params.standby_weights_resident,
+            )))
         }
+        ("overprovision_fallback", r) => Err(format!(
+            "overprovision_fallback with replace_at {r:?}, rebalance {:?}, od_fallback {} is not \
+             implemented yet (availability WP R4); only replace_at = \"kill\" (or absent), \
+             rebalance = \"none\" and od_fallback = true run today",
+            params.opf.rebalance, params.opf.od_fallback
+        )),
         ("jit_hybrid" | "admission_hybrid" | "oracle_admission", r) => {
             let kind = match name {
                 "jit_hybrid" => HybridKind::Jit,
