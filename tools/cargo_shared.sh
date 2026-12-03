@@ -63,10 +63,17 @@ else
 fi
 mkdir -p "$CARGO_TARGET_DIR"
 
+# Local builds yield to everything else on a shared box: low CPU priority, idle I/O class.
+# SPOTLAB_NICE=0 disables it. Heavy suites belong on burst workers (docs/server.md).
+LOWPRI=()
+if [ "${SPOTLAB_NICE:-10}" != 0 ]; then
+  LOWPRI=(nice -n "${SPOTLAB_NICE:-10}")
+  command -v ionice >/dev/null 2>&1 && LOWPRI+=(ionice -c 3)
+fi
 run_cargo() {  # $@ = cargo args; for "build", copies executables to $WT/bin
-  if [ "${1:-}" != "build" ]; then cargo "$@"; return; fi
+  if [ "${1:-}" != "build" ]; then "${LOWPRI[@]}" cargo "$@"; return; fi
   shift
-  cargo build --message-format=json-render-diagnostics "$@" \
+  "${LOWPRI[@]}" cargo build --message-format=json-render-diagnostics "$@" \
     | python3 -I -c '
 import json, shutil, sys, os
 dst = sys.argv[1]

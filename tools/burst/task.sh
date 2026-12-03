@@ -5,6 +5,8 @@
 #
 #   test-py [pytest args]          pytest -q tools/tests analysis/tests
 #   test-rust [cargo test args]    cargo test --profile sim -p inference-lab -p spotlab-core -p spotlab
+#   test                           both suites (the merge gate), with timing reports in $BURST_OUT:
+#                                  cargo-timing.html, rust-tests.log, pytest-durations.txt
 #   plan SPEC [planner args]       python -m tools.planner plan ... --out $BURST_OUT/plan
 #   size SPEC [planner args]       python -m tools.planner size ... --out $BURST_OUT/plan --runs $BURST_OUT/runs
 #   run PLAN [runner args]         python -m tools.planner run PLAN ... --runs $BURST_OUT/runs
@@ -68,12 +70,12 @@ PY
 trap write_metrics EXIT
 
 usage() {
-    sed -n '2,15p' "${BASH_SOURCE[0]}" >&2
+    sed -n '2,17p' "${BASH_SOURCE[0]}" >&2
     exit 2
 }
 
 case "$subcommand" in
-    test-py | test-rust | plan | size | run | merge | ff) shift ;;
+    test | test-py | test-rust | plan | size | run | merge | ff) shift ;;
     *) usage ;;
 esac
 
@@ -145,19 +147,31 @@ build_binaries
 read -r binary_sha256 _ < bin/.burst-ready
 echo "spotlab-run sha256: $binary_sha256 (commit $SPOTLAB_COMMIT)"
 
+rust_tests() {
+    # Same mirror and flags as the build, so tests reuse its artifacts.
+    printf -v CARGO_ENCODED_RUSTFLAGS '%s\x1f%s\x1f%s\x1f%s' \
+        "--remap-path-prefix=$build_root/src=/spotlab" \
+        "--remap-path-prefix=$(readlink -f third_party/aisim)=/aisim" \
+        "--remap-path-prefix=$CARGO_HOME=/cargo" \
+        "--remap-path-prefix=$CARGO_TARGET_DIR=/target"
+    export CARGO_ENCODED_RUSTFLAGS
+    (cd -- "$build_root/src" && "$cargo" test --locked --profile sim -p inference-lab -p spotlab-core -p spotlab "$@")
+}
+
 case "$subcommand" in
+    test)
+        # Both suites even if the first fails; exit non-zero if either did.
+        rc=0
+        rust_tests --timings 2>&1 | tee "$BURST_OUT/rust-tests.log" || rc=1
+        cp -f -- "$CARGO_TARGET_DIR"/cargo-timings/cargo-timing.html "$BURST_OUT/" 2>/dev/null || true
+        "$python" -m pytest -q tools/tests analysis/tests --durations=40 2>&1 | tee "$BURST_OUT/pytest-durations.txt" || rc=1
+        exit "$rc"
+        ;;
     test-py)
         "$python" -m pytest -q tools/tests analysis/tests "$@"
         ;;
     test-rust)
-        # Same mirror and flags as the build, so tests reuse its artifacts.
-        printf -v CARGO_ENCODED_RUSTFLAGS '%s\x1f%s\x1f%s\x1f%s' \
-            "--remap-path-prefix=$build_root/src=/spotlab" \
-            "--remap-path-prefix=$(readlink -f third_party/aisim)=/aisim" \
-            "--remap-path-prefix=$CARGO_HOME=/cargo" \
-            "--remap-path-prefix=$CARGO_TARGET_DIR=/target"
-        export CARGO_ENCODED_RUSTFLAGS
-        (cd -- "$build_root/src" && "$cargo" test --locked --profile sim -p inference-lab -p spotlab-core -p spotlab "$@")
+        rust_tests "$@"
         ;;
     plan)
         "$python" -m tools.planner plan "$@" --out "$BURST_OUT/plan"
