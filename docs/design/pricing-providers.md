@@ -1,6 +1,9 @@
-# Pricing, providers and NIC token buckets (design, rev. 1, unreviewed)
+# Pricing, providers and NIC token buckets (design, rev. 2)
 
-Status: **design, not implemented. Needs adversarial review (AGENTS.md rule 2) before any WP starts.**
+Status: **design, not implemented. Rev. 2 answers the Codex review of rev. 1 (Appendix A).**
+- **May start now:** **P1** (AWS price-data ingestion and validation: adapters, coverage/gap reports, pinned archive version and digest) and **W0/P2** (provider evidence audit; no runtime provider TOMLs yet).
+- **Held until gate G-ID** (the identity / trace / reconciliation contract of §4.0, reviewed): trace-pricing integration, commitments, reservations, provider runtime behaviour and IL patch 18 integration (§5).
+- **F1/F2 v3 stays on its legacy configuration** (run.v2, global `discount`, schedule burst model, raw-TOML ids). Nothing here changes those runs or their ids.
 Covers HANDOFF §3 item 5 ("AWS pricing accuracy") and the owner's request for a provider survey.
 
 Reads with: `AGENTS.md`, `arch.md` §5.3 / §8.6 / §12.4, `docs/schemas.md` §3, §5, §6.2, §6.7.3,
@@ -14,20 +17,20 @@ Sources: `docs/design/pricing-providers_sources.md` (S-numbers below).
 - neoclouds and the NIC bucket;
 - other providers and interruption evidence.
 
-Rev. 0's `[verify]` markers are resolved. Items still unconfirmed are marked **UNVERIFIED** with what is missing. §R1 at the end lists the rev. 0 conclusions that rev. 1 changed.
+Rev. 0's `[verify]` markers are resolved. Items still unconfirmed are marked **UNVERIFIED** with what is missing. §R1 at the end lists the rev. 0 conclusions that rev. 1 changed; §R2 lists what rev. 2 changed, and Appendix A answers each review finding.
 
 ## 0. Decisions at a glance
 
 | # | Decision | Default vs sensitivity |
 |---|---|---|
-| D1 | **Per-pool, time-varying spot prices** replace the single global discount. Spot prices become a swappable input, `prices.spot.v1`: a piecewise-constant series per (type, zone). AWS GPU spot prices update about every 6 h and moved ±30% within November 2026 (p5 use1-az4: $20.00–$37.38/h; S43). **For new specs the default is `trace` replay** of a pinned month, with a per-rep start offset shared by all candidates and arms, billed by the provider rule (AWS: the price at the start of each UTC hour, S44). The `pool_constant` window median is the control. The global `discount` stays for pre-existing specs. | Default (new specs): trace. Sensitivities: pool_constant (control); global discount (legacy F1/F2 v3) |
+| D1 | **Per-pool spot prices** replace the single global discount for new specs. Spot prices become a swappable input, `prices.spot.v1`: a piecewise-constant series per (type, AZ id). AWS GPU spot prices update about every 6 h and moved ±30% within November 2026 (p5 use1-az4: $20.00–$37.38/h; S43). **Rev. 2: the default for new specs is `pool_constant` with the duration-weighted mean of the billed (UTC-hour) series over a pinned calendar window.** `trace` replay (one absolute UTC start per paired rep, §A1.6) is a sensitivity until the paired F7 experiment (Part 6) decides whether it becomes the default. The global `discount` stays for pre-existing specs. | Default (new specs): pool_constant, duration-weighted mean. Sensitivities: trace (candidate default, decided by F7); median; global discount (legacy F1/F2 v3) |
 | D2 | **Time-varying prices split billing pieces.** `Pricing` gains `next_change_after(pool, t)`, and `usage()` cuts at price changes. Provider quantization (AWS: UTC hour) lives in the `Pricing` implementation. A constant price returns `None`, which keeps the result bit-identical. | Mechanism |
-| D3 | **Price never causes eviction** on AWS, GCP or Azure in the default configuration, where the max price equals on-demand. The optional `max_price` user cap gives a price-triggered eviction *source* for Azure's "price or capacity" mode and AWS user max prices. | Default: off. Sensitivity: Azure price-eviction |
-| D4 | **Commitments** are a new generic layer, separate from per-instance billing. A commitment either reserves **slots** (Capacity Blocks, ODCR, GCP DWS calendar, reserved neocloud nodes) or commits **spend** (Savings Plans, RIs/CUDs as rate discounts). Slot charges are independent of instance timelines, and the covered usage is re-priced. **Savings Plans apply to neither spot nor Capacity Blocks** (S45, S3). | Default: none (list prices). Headline sensitivity: "committed on-demand base" (SP on the on-demand base), plus the Capacity Block market (p5 $47.76/h vs on-demand $55.04/h, S3) |
+| D3 | **Price never causes eviction** on AWS, GCP or Azure in the default configuration, where the max price equals on-demand. The optional user cap (`PriceCap`, §A1.5) is a full lifecycle (launch refusal, retry at the next price step, crossing events, notice not cancelled, merged simultaneous events), and the kill **cause** is carried into billing so that refund rules can depend on it. | Default: off. Sensitivity: Azure/Nebius/AWS price-eviction |
+| D4 | **Commitments and reservations are two layers.** *Reservations* (Capacity Blocks, ODCR, GCP calendar mode, reserved neocloud nodes) are a **driver inventory**: launches bind to a specific reservation id, concurrent slots are enforced, and the use interval is validated against the usable reservation interval (§A2.2). *Spend/rate commitments* (Savings Plans, RIs, CUDs) settle per UTC hour: covered usage is credited at its **full list value** and the hourly budget is decremented by its **discounted** value, sequentially RI → EC2 Instance SP → Compute SP (§A3.2). **Savings Plans apply to neither spot nor Capacity Blocks** (S45, S3). | Default: none (list prices). Headline sensitivity: committed on-demand base (`purchase = "new"`, 1-yr, utilization 1.0), plus the Capacity Block market (`charge = "full_purchase"` for one-off comparisons) |
 | D5 | **Storage, request and egress costs** become an opt-in `extras` bill block. It is absent at defaults, so bills and goldens stay byte-identical. Root/cache EBS is charged per instance-second; S3 GETs per weight load; egress per flow path class. | Default: off. One "all-in" sensitivity |
-| D6 | **NIC token bucket** (IL patch 18): a bucket edge inside IL `Flows`, with accrual at baseline, consumption at actual edge usage, capacity = burst while tokens > 0, and depletion as an exact fluid event. Each instance starts with a full bucket. **Default on** for `burst` catalog entries, because it replaces a schedule that is wrong in both directions. Goldens are unaffected, since they use only sustained p5.48xlarge. | Default: bucket, size from the "5–60 min" doc range at the low end (5 min). Sensitivity: 5 / 30 / 60 min; legacy schedule `nic_burst_model = "schedule"` |
-| D7 | **Providers:** implement **Azure** (the only first-party per-hour eviction probability), **GCP** (30 s default notice, configurable to +120 s; daily prices; first-minute free) and **Nebius** (60 s notice, 15-min market price) as the neocloud; CoreWeave optional (7 min notice). Survey of every provider in §B0. Non-AWS hazards come from Azure buckets or are borrowed and bracketed from the AWS fits, always labelled with `hazard_source`. | Provider alternatives (F7 robustness) plus a provider panel; not new headline axes |
-| D8 | **Ids.** New inputs enter `env_id` through run.v2 keys that are **omitted at their defaults**, plus an opt-in `provider_digest`. Manifest additions are also omitted at defaults. The 13 goldens stay byte-identical. | — |
+| D6 | **NIC token bucket** (IL patch 18): a bucket edge inside IL `Flows`, with accrual at baseline, consumption from actual moved bytes, a mode (Burst/Base) that depends only on bucket state, depletion and resume as positive-progress internal events (§C3). Each new instance starts with a full bucket. **Rev. 2: never an implicit default.** run.v2 has no key and always means the legacy schedule; run.v3 requires an explicit `nic_burst_model` whenever a burstable type is in the catalog. The planner writes `bucket` for new specs only after gates R2a and R6 pass. | New specs (after R6): bucket, D = 300 s (an assumption). Sensitivity: D = 1800 / 3600; legacy schedule |
+| D7 | **Providers:** Azure, GCP and Nebius as provider files, but only as **terms-only comparisons under shared synthetic capacity scenarios**, never as hazard rankings. A provider counts as "modelled" only with a launchable region/SKU/market, pinned AISim timing support for its GPU, and a documented (or explicitly assumed) network. Borrowed hazards are calibrated to a **realized one-hour instance-loss probability after victim mapping**. GCP's preemption share is not used for ranking. CoreWeave is deferred. | Provider alternatives (F7 robustness) plus a provider panel; not headline axes |
+| D8 | **Ids (rev. 2, §4.0).** Three projections frozen jointly in Rust (authoritative) and Python, with shared test vectors: `env_id` = scenario policy + verified input **digests** (no paths); `candidate_id` adds the market mix; the execution id (run.v3 `run_id`) adds the rep's UTC start and resolved purchase quantities. New features require run.v3; run.v2 keeps its raw-TOML ids and legacy semantics unchanged. The 13 goldens stay byte-identical. | — |
 
 ## 1. Findings that constrain the design
 
@@ -39,7 +42,7 @@ Rev. 0's `[verify]` markers are resolved. Items still unconfirmed are marked **U
 - **Goldens compare `manifest.json`** (minus `commits`, `il_patches`, `relocated`), `instances.jsonl` (including each `bill`), `summary.json` and the flows. All 13 use `p5.48xlarge` with `discount = 0.6`. p5's `burst` entry has `burst_s = 0`, so it is not burstable. New bill fields, manifest fields or `il_patches` entries must therefore be absent at defaults. `il_patches` is volatile and excluded from comparison, so IL patch 18 is safe.
 - **Transfer is billed same-zone only** (`record.rs:554`): weight loads and migrations, $0 on AWS. Egress returns `None`. One zone per experiment (arch §2).
 - **Burst today** (`driver/mod.rs:1723`): at `running_at` the NIC total edges are set to `burst_bytes_per_s`, and a `C_NIC` external event lowers them to baseline `burst_s` later. Usage is ignored. Hand-offs and migrations are engine-submitted IL flows that the driver never sees start. **A bucket that depends on usage must therefore live inside IL `Flows`, not in the driver.**
-- **`ff_rebill` assumes time-invariant price ratios** (`analysis/ff_rebill.py`). Under D1/D2 it must use ∫ p(t) dt over the window per type and market. That is still exact, because every failure-free instance covers the same window.
+- **`ff_rebill` assumes time-invariant price ratios** (`analysis/ff_rebill.py`). Rev. 2: it stays exact only for constant per-pool prices (`discount`, `pool_constant`); for traces, commitments, reservations and extras it is disabled until a lossless rebill is validated (§4.3).
 
 ---
 
@@ -53,29 +56,29 @@ Small-type reference: g6e.xlarge, $1.861/h on-demand.
 | Item | Effect on $/SLO-request | Verdict |
 |---|---|---|
 | Per-pool spot discount (A1) | 50–79% across GPU types (S1), so the type ranking flips: p5en vs p5 relative spot price differs by ~25% | **Material: default** |
-| Time variation of the spot price within a run (A1) | GPU spot prices update about every 6 h (median gap 6.0 h for p5, Nov 2026) and move ±30% within a month; p5 in use1-az4 ranged $20.00–$37.38/h (S43). A 13 h run sees about 2 updates. Prices differ by AZ as well (use1-az1 flat at $37.38) | **Material: default** (`trace`). The per-AZ level is material for zone choice |
+| Time variation of the spot price within a run (A1) | GPU spot prices update about every 6 h (median gap 6.0 h for p5, Nov 2026) and move ±30% within a month; p5 in use1-az4 ranged $20.00–$37.38/h (S43). A 13 h run sees about 2 updates. Prices differ by AZ as well (use1-az1 flat at $37.38). A monthly range and an update count do **not** establish the distribution of paired 13 h cost differences or of rank reversals | **Unknown until F7.** The per-AZ *level* is material (default via `pool_constant`); the within-run *variation* is tested by the paired F7 experiment before `trace` can become the default |
 | Price↔hazard correlation | Plausible (tight capacity raises both), unmeasured | Sensitivity only, via the joint trace replay of F6 |
 | Commitments: SP / RI on the on-demand base (A3) | SPs give up to 72% (EC2 Instance SP) or 66% (Compute SP) off on-demand (S45). The June 2025 cut lowered SP rates for purchases after 2025-06-04 (P5 up to 45% on the 3-yr Instance SP; S7). SPs never cover spot or Capacity Blocks. With search v3's `on_demand_base = n_min`, the on-demand base is often half the fleet | **Material: headline sensitivity.** The realistic alternative to spot is committed on-demand, not list price. Per-type SP rates come from the AWS Savings Plans price list (W0 pins them; UNVERIFIED until then) |
 | Capacity Blocks (A2) | Current rates are identical in us-east-1, us-east-2 and us-west-2: p5.48xlarge $47.757/h (−13% vs on-demand), p5en $63.158 (≈ on-demand), p6-b200 $113.666 (≈ on-demand $113.93), p5e $54.924 (S3). Eviction-free and prepaid | **Material: sensitivity** (new market); the guaranteed-capacity baseline |
 | ODCR (A3) | On-demand price whether used or not; buys launch certainty. Matters only with `availability = windowed` refusing on-demand launches | Sensitivity only (pairs with `on_demand_guaranteed`) |
-| EBS root + model cache (A4) | gp3 $0.08/GB-month, per-second with a 60 s minimum (S4): 500 GB ≈ $0.055/h, 0.1% of p5, **3% of g6e.xlarge** | Noise for p5, **material for 1-GPU types**; in the all-in sensitivity |
+| EBS root + model cache (A4) | gp3 $0.08/GB-month, per-second with a 60 s minimum (S4): 500 GB ≈ $0.055/h, 0.1% of p5 on-demand, **3% of g6e.xlarge on-demand, ≈ 7.5% of its spot price at a 60% discount** (spot-heavy fleets must use the spot denominator) | Noise for p5, **material for 1-GPU types**; in the all-in sensitivity |
 | S3 GETs for weight loads (A4) | $0.0004 per 1k GETs (Price List API, S4): 140 GB in 16 MB ranges ≈ 8.75k GETs ≈ $0.0035 per load. S3→EC2 in the same region is free | Noise |
 | Intra-AZ transfer | $0 | Noise (already modelled) |
-| Cross-AZ transfer (A5) | $0.01/GB in each direction (Price List API, S5), so $0.02/GB round trip. Cross-AZ P/D hand-offs at 1 GB/s would cost ≈ $72/h, more than a p5 | Noise in one zone; **prohibitive** for splitting P/D across zones (consistent with the whole-replica-per-zone rule) |
-| Internet egress (A5) | $0.09/GB for the first 10 TB after a 100 GB/month aggregate free tier (S5). Responses are kB per request: ≈ $0.09 per million requests | Noise. Weights pulled through a NAT gateway: $0.045/GB processing + $0.045/h (S5), ≈ $6.30 per 140 GB load ≈ 20% of a spot p5-hour per replacement; an S3 gateway endpoint is free: **sensitivity** |
+| Cross-AZ transfer (A5) | $0.01/GB charged on **each endpoint** (out of the source AZ and into the destination AZ; Price List API, S5): a one-way flow costs $0.02/GB. A one-way 1 GB/s P/D hand-off stream costs 3,600 GB/h × $0.02 ≈ $72/h, more than a p5 | Noise in one zone; **prohibitive** for splitting P/D across zones (consistent with the whole-replica-per-zone rule) |
+| Internet egress (A5) | $0.09/GB for the first 10 TB after a 100 GB/month aggregate free tier (S5). Responses are ~1 kB per request: 10^6 requests × 1 kB = 1 GB ≈ **$0.09 per million requests** (not per thousand; see Appendix A, minors) | Noise. Weights pulled through a NAT gateway: $0.045/GB processing + $0.045/h (S5), ≈ $6.30 per 140 GB load. Multiply by the replacement rate: 6 instances at h = 2/day give ≈ 12 loads/day ≈ $3.2/h ≈ 2% of the $144/h spot fleet. An S3 gateway endpoint is free: **sensitivity** |
 | Billing granularity, 60 s minimum, first-hour refund | Already modelled; the refund is material at high hazard (already an F7 alternative) | Keep |
-| Public IPv4 ($0.005/h, S5), EKS $0.10/cluster-h, ALB/NLB $0.0225/h + LCU (S46) | Fleet-constant overheads, < 0.3% on small types | Noise; `extras.fixed_*` for the all-in sensitivity |
+| Public IPv4 ($0.005/h, S5), EKS $0.10/cluster-h, ALB/NLB $0.0225/h + LCU (S46) | IPv4: 0.27% of g6e.xlarge on-demand, ≈ 0.7% of its spot price. EKS: 5.4% of **one** $1.861/h instance, shared across the fleet (≈ 0.9% for 6 g6e.xlarge; ≈ 0.03% for 6 p5) | Noise for p5; small but not negligible for small 1-GPU fleets; `extras.fixed_*` for the all-in sensitivity |
 
-**Recommended default set:**
-- trace-replayed per-pool spot price, billed at the UTC-hour price;
-- per-second billing, 60 s minimum, first-hour refund;
+**Recommended default set (rev. 2):**
+- per-pool spot price, `pool_constant` = duration-weighted mean of the billed (UTC-hour) series over a pinned window;
+- per-second billing, 60 s minimum, first-hour refund (cause-aware, §A1.5);
 - same-zone transfer $0.
 
 **Sensitivities, in priority order:**
-1. committed on-demand base (SP);
-2. Capacity Block market;
-3. `pool_constant` control (median of the same month);
-4. all-in extras (EBS, NAT egress, IPv4);
+1. `trace` replay (paired; F7 decides whether it becomes the default);
+2. committed on-demand base (SP, `purchase = "new"`);
+3. Capacity Block market (`full_purchase` and `allocated`);
+4. all-in extras (EBS, NAT egress, IPv4, EKS);
 5. global discount sweep (legacy, kept for continuity with F1/F2 v3);
 6. ODCR.
 
@@ -85,7 +88,7 @@ Small-type reference: g6e.xlarge, $1.861/h on-demand.
 
 - **Price setting:** "The Spot price of each instance type in each Availability Zone is set by Amazon EC2, and is adjusted gradually based on the long-term supply of and demand for Spot Instances." Spot instances "launch at the current Spot price, not exceeding the On-Demand price" (S2).
 - **Observed cadence:** the Nov 2026 archive has a median of about 120 records per GPU pool per month. That is roughly one update every 6 h; about 100–110 of them change the price (S43). "Gradual" is not "constant" at a 13 h horizon.
-- **Billing:** "You pay the Spot price in effect at the beginning of each UTC hour", metered per second (Spot FAQ, S44; read through a summarizing fetcher, so the quoted fragment is verbatim but the surrounding text may not be). Model: `trace` with `quantize = "utc_hour"`. p(t) is the series value at the start of the UTC hour containing t, so each billed piece is cut at UTC-hour boundaries where the quantized price changes. The run needs `t0_utc` (simulation t = 0 maps to a UTC instant): the series start plus the rep offset.
+- **Billing:** "You pay the Spot price in effect at the beginning of each UTC hour", metered per second (Spot FAQ, S44; the Codex review confirmed the FAQ wording against the primary page; P1 pins the verbatim FAQ text and the interrupted-instance billing page in the sources file). Model: `trace` with `quantize = "utc_hour"`. p(t) is the series value at the start of the UTC hour containing t, so each billed piece is cut at UTC-hour boundaries where the quantized price changes. The run needs `t0_utc` (simulation t = 0 maps to a UTC instant), chosen per paired rep as in §A1.6. The price clock is distinct from the instance-age clock (§A1.3a).
 - **Max price:** the default (no max) "will never exceed the On-Demand price"; "if the Spot price rises above your maximum price, Amazon EC2 interrupts your Spot Instance" (S2). With the default, price never interrupts (D3).
 - **History:** 90 days via `DescribeSpotPriceHistory` (S2). Long archive: Zenodo `ericpauley/aws-spot-price-history` (CC BY 4.0). It has monthly `.tsv.zst` files with columns `az-id instance-type product price timestamp`, all regions, 2023-02 onward. **Gap: 2026-03 to 2026-06** (S43). SkyPilot catalog git history is a fallback; whether its history is usable is UNVERIFIED (S9).
 
@@ -97,17 +100,17 @@ A JSONL data file plus a meta sidecar (schemas §0.2):
 {"pool_type":"p5.48xlarge","zone":"us-east-1a","t_s":0.0,"usd_per_hour":23.71}
 ```
 
-- The sidecar holds `{schema, provider, region, source, fetched, t0_utc, currency:"USD", unit:"per_instance_hour"}`.
+- The sidecar holds `{schema, provider, region, source, archive_version, source_sha256, extraction_recipe, fetched, t0_utc, clock, az_map, currency:"USD", unit:"per_instance_hour", coverage}`. `clock` is the provider price clock (`utc_hour`, `day_us_pacific`, `none`, `quarter_hour`); `az_map` maps zone names to AZ ids; `coverage` lists per pool the first/last observation and the maximum gap. Both the rows file and the sidecar are digested into `env_id` (§4.0).
 - Times are seconds relative to `t0_utc`. The adapter `tools/adapters/spot_prices.py` converts AWS `DescribeSpotPriceHistory` JSON, SkyPilot catalog snapshots, Azure Retail Prices API exports and GCP SKU snapshots.
-- Validation: each pool's points are sorted and non-negative, and a step within a pool must change the value.
+- Validation: each pool's points are sorted and non-negative, and a step within a pool must change the value. P1 also writes a coverage/gap report (per pool: span, gaps > 12 h, records per day) that the planner reads (§A1.6).
 
 ### A1.3 Pricing implementations (`spotlab-core/src/provider/pricing.rs`)
 
 | Id | Behaviour |
 |---|---|
 | `discount` (today's `CatalogPricing`) | spot = od × (1 − d). Default **only for v2/v3 specs written before this design**, so the F1/F2 v3 ids are unchanged |
-| `pool_constant` (control) | Per (type, zone): a statistic of the series over a pinned calendar window, `stat = "median"` (or `"mean"`, `"p90"`), resolved **by the planner** into run.v2 `[pricing] spot_usd_per_hour = { "<type>|<zone>" = x }`. Rust stays dumb and deterministic |
-| `trace` (**new default for new specs**) | Replays the series. `offset_s` maps simulation t = 0 to a series time; the planner draws it per rep from `keyed_uniform(rep_seed, ["price_offset"])` over the pinned month minus the run length. The offset is identical for every candidate and arm of a rep (a new key family, registered in schemas §0.5). `quantize = "utc_hour"` (AWS) \| `"day"` (GCP) \| `"none"` (Nebius, Azure). Past the series end the last value is held, with a warning. `next_change_after` returns the next quantized step |
+| `pool_constant` (**default for new specs**) | Per (type, AZ id): a statistic of the **billed** series (after provider quantization) over a pinned calendar window. Default `stat = "duration_weighted_mean"` (the control for the effect of price variation: same mean cost per hour as replaying the window end to end); `"median"` is an alternative. Resolved **by the planner** into run.v3 `[pricing] spot_usd_per_hour = { "<type>\|<az_id>" = x }`. Rust stays dumb and deterministic |
+| `trace` (sensitivity; F7 decides) | Replays the series from an absolute `t0_utc` chosen **once per paired rep** for all arms and candidates (§A1.6), not from a per-arm offset. `quantize = "utc_hour"` (AWS) \| `"day_us_pacific"` (GCP) \| `"none"` (Azure) \| `"quarter_hour"` (Nebius). A missing pool or a value older than the gap limit **fails planning**; nothing is held silently. `next_change_after` returns the next quantized step |
 | `scaled_trace` | `trace` × factor, for "what if prices were 20% higher" without new data |
 
 Trait change (additive; the default returns `None`):
@@ -128,20 +131,50 @@ The zone dimension already exists in `PoolKey`, but `Pricing` receives only the 
 signature to take the `PoolKey` (type | zone | market), replacing (type, market) everywhere
 (mechanical). Cross-zone placement (HANDOFF §3.6) then needs nothing more.
 
+### A1.3a Two clocks: price and instance age (rev. 2)
+
+- **Price clock:** absolute UTC, `t_utc = t0_utc + t`, quantized by the provider rule (AWS: the price at the start of the UTC hour containing t). It decides *which rate* a billed second carries.
+- **Age clock:** seconds since the instance's `running_at`. It decides the minimum charge and refund eligibility (AWS: provider kill within 3,600 s of running).
+- The two never mix. Worked case (AWS, test vector): running at 09:59:40, provider capacity reclaim at 10:00:15 (35 s of life).
+  - Gross: 20 s at p(09:00) + 15 s at p(10:00); the 60 s minimum tops up 25 s.
+  - **Convention (stated, not a provider fact):** the minimum top-up is priced at the rate in force at `running_at`.
+  - Refund: the kill is provider-initiated and within the first age-hour, so **both price pieces and the top-up** are refunded; the bill is 0.
+  - User-termination counterpart (same times, user initiator): gross as above, no refund.
+  - Refund resolved after the cost window: an instance alive at window end and later reclaimed within its first age-hour follows the existing censoring rule of `final_bill_split.v1`; the test pins that a price step after the window end does not change the in-window bill.
+- Other providers set their own price clock (GCP: daily, US/Pacific midnight; Azure: none; Nebius: 15 min) and age-clock refund horizon (GCP 60 s; Azure Spot Plus 3,600 s; Azure Spot and Nebius none).
+
 ### A1.4 Data
 
-- Pin one file per region and month: `data/prices/aws-us-east-1-2026-11.spot.jsonl` plus meta, from the Zenodo archive (S43; about 260 MB per month for all regions, filtered to our types).
-- No AWS credentials are needed. Fallback sources: the owner runs `aws ec2 describe-spot-price-history` once (90 days), or the SkyPilot catalog history.
-- The adapter records which source was used. Pools are AZ **ids** (`use1-az4`); the run's zone name maps to an AZ id per account, which the meta records.
-- Robustness: a second month (2026-10) as an alternative input.
+- Pin one file per region and month: `data/prices/aws-us-east-1-2026-11.spot.jsonl` plus sidecar, from the Zenodo archive (S43; about 260 MB per month for all regions, filtered to our types). The sidecar records the **archive record/version id, the source file sha256, the extraction recipe** (command + filter) and the coverage report (P1).
+- No AWS credentials are needed. Fallback sources: the owner runs `aws ec2 describe-spot-price-history` once (90 days), or the SkyPilot catalog history. The adapter records which source was used.
+- Pools are AZ **ids** (`use1-az4`). The zone-name → AZ-id mapping is per account; it lives in the sidecar (`az_map`) and is digested, so every arm of a cell uses the same mapping.
+- Robustness: a second month (2026-10) as an alternative input. Out-of-period claims use **disjoint held-out calendar blocks** (§A1.6).
+- `data/` stays uncommitted (AGENTS.md); the digests in `env_id` make the pinned inputs verifiable.
 
-### A1.5 Interaction with eviction
+### A1.5 Interaction with eviction: the `PriceCap` lifecycle (rev. 2)
 
-- Default: none, since AWS does not evict on price (D3).
-- Sensitivity `max_price` (§B2 Azure "price or capacity"): `[environment] price_eviction = { max_usd_per_hour = x }`.
-  - A new environment component **`PriceCap`** emits a pool event with severity 1 for the pool's spot instances when p(t) crosses x upward.
-  - These are ordinary `PoolEvent`s with `cause = "price"`, so victim mapping, notice, refund (AWS: a price interruption is provider-initiated) and every policy work unchanged.
-  - Exogeneity holds: prices are an input and are never affected by our fleet (the price-taker assumption, arch §13).
+Default: none, since AWS does not evict on price below the on-demand cap (D3). Sensitivity: `[environment] price_cap = { max_usd_per_hour = x }` (Azure "price or capacity", Nebius max price, AWS user max price).
+
+- **Trigger clock.** The cap compares against the provider's **market** series (AWS: raw spot price steps; Nebius: 15-min steps; Azure: raw meter series), not the billed quantization. Billing still uses the billed series.
+- **Launch eligibility.** A spot launch in pool P at t is refused while p(P, t) > x. The request stays pending (AWS: the spot request is not fulfilled) and is retried at the first price step with p ≤ x (`next_change_after`). The policy sees an ordinary "unavailable until t′" answer and applies its existing fallback rules (e.g. on-demand).
+- **Upward crossing while running.** One `PoolEvent { cause = price, severity = 1 }` for P's spot instances. Victim mapping, notice and policies run unchanged.
+- **During notice.** A price drop does **not** cancel a notice (AWS and Azure commit the interruption). Replacements into P are refused until the cap clears.
+- **Cap clears** (downward crossing): P becomes launchable again; no event.
+- **Simultaneous events** (same t, same pool, a price crossing and a capacity event): merged into one event; victims = the union of both mappings; each victim keeps its own cause (`capacity` if the capacity mapping selected it, else `price`). Order is deterministic: (t, pool key, cause order capacity < price).
+- **Cause reaches billing.** `kill_cause ∈ {capacity, price, max_runtime, user}` is stored on the instance. Refund rules list eligible causes:
+  - AWS: an interruption "by Amazon EC2" for capacity **or** price is refundable in the first hour (S44); `user` is not.
+  - GCP: preemption within 60 s is free; a `max_runtime` stop is user-scheduled and **not** refundable.
+  - Azure Spot Plus: only a capacity reclaim within 60 min is free (S49); a price eviction is not.
+  - Azure Spot, Nebius: no refund.
+- Exogeneity holds: prices are an input, never affected by our fleet (price-taker assumption, arch §13).
+
+### A1.6 Replay start selection and controls (rev. 2; planner WP P3b)
+
+- **One absolute start per paired rep.** For a cell, the planner computes the **common admissible interval** I: the intersection over every pool referenced by any arm or candidate of [first hour boundary with a predecessor observation, last observation + gap limit] minus the longest horizon of any arm (warm-up + window + drain). It draws `t0_utc = I.lo + u·|I|` with `u = keyed_uniform(rep_seed, ["price_t0"])` (a new key family, schemas §0.5) and uses that same UTC instant for every arm and candidate of the rep. A per-arm `offset = u × (month − run_length)` is wrong, because different run lengths would map the same u to different dates.
+- **Coverage checks (planning errors, not warnings):** a pool with no observation at or before the opening UTC-hour boundary (`price_no_predecessor`); a referenced pool absent from the file (`price_pool_missing`); a gap longer than the gap limit inside [t0, t0 + horizon] (`price_trace_gap`; AWS default 24 h, i.e. 4× the median cadence); an AZ-id mapping missing for a zone (`price_az_unmapped`).
+- **Control:** `pool_constant` with the duration-weighted mean of the **same billed series** over the same window. Trace vs control then isolates the effect of within-run price variation.
+- **Selection information.** c_A and c_F select on the same price information (both on the selection window's `pool_constant`, or both on the trace). Out-of-period robustness uses **disjoint calendar blocks** (e.g. select on days 1–14, evaluate on days 15–30); otherwise no out-of-period claim is made.
+- **F6 (joint price–eviction replay).** Same pool names alone are no joint evidence. A joint replay needs overlapping timestamps and aligned AZ-id identities between the price series and the eviction trace. The SkyPilot traces do not overlap the 2026 price archive, so F6 runs only as an independent overlay, labelled as such.
 
 ## A2. Capacity Blocks for ML
 
@@ -150,20 +183,26 @@ signature to take the `PoolKey` (type | zone | market), replacing (type, market)
 - **Supported types:** p7-rubin, p6-b300, p6-b200, p5.4xlarge, p5.48xlarge, p5e, p5en, p4d/p4de and trn. UltraServer blocks: P6e-GB200, Trn2/3, P7-VeraRubin.
 - **Terms:** "a reservation duration of one to 14 days or a multiple of 7 days, up to 182 days". Start up to 8 weeks ahead; offerings can start in as little as 30 min. At most 64 instances per block and 256 across blocks.
 - **Price:** "depends on available supply and demand at the time of purchase … After you've reserved a Capacity Block, the price doesn't change"; "charged up front"; "Capacity Block cancellations aren't allowed"; "There is no additional charge for unused time"; Linux OS fee $0. "Savings Plans and Reserved Instance discounts don't apply to Capacity Blocks."
-- **End of block:** blocks end at 11:30 UTC. "With 30 minutes … left … any instances … begin terminating" (60 min for UltraServers), and EventBridge warns 10 min before that.
+- **End of block:** blocks end at 11:30 UTC. "With 30 minutes … left … any instances … begin terminating" (60 min for UltraServers), and EventBridge warns 10 min before that. The **usable interval** is therefore [start, end − 30 min] (UltraServers: end − 60 min).
 - **Extensions:** in 1-day steps up to 14 days and 7-day steps up to 182 days, not guaranteed.
-- **Current list rates** (identical in us-east-1, us-east-2 and us-west-2): p5.48xlarge $47.757/h, p5en $63.158, p6-b200 $113.666, p5e $54.924. The next price update is scheduled for January 2027. An older snapshot had p5 at $34.608, so rates move between updates.
+- **Current list rates** (us-east-1, us-east-2 and us-west-2, where listed): p5.48xlarge $47.757/h, p5en $63.158, p6-b200 $113.666. **p5e ($54.924) is absent from the N. Virginia table** (Codex review); it is priceable only in the regions whose table lists it, which P1 pins per region. The next price update is scheduled for January 2027. An older snapshot had p5 at $34.608, so rates move between updates.
 - p5e has no on-demand price in our catalog; it becomes priceable through this market. p5.4xlarge (1×H100) and p6-b200 should join the catalog (§B4).
 
-### A2.2 Model
+### A2.2 Model (rev. 2: reservations constrain launches)
 
-- **New market** `Market::CapacityBlock`. `PoolKey` canonical form `"<type>|<zone>|capacity_block"`.
-  - It is **never an eviction pool**: the environment process sees no events, and availability always launches within the reserved count.
-  - It is billed through a **slot commitment** (A3.2), not per-instance usage: the instance's own `usage()` is charged at 0 and the slot charges the block rate for the whole block term.
-- **Costed window vs block term.** A run's window (~13 h) is shorter than the 1-day minimum. Charge the block **pro rata over its term**: the block is bought regardless, and the run is a stationary slice. Each slot costs `rate × |W|` in the window, used or not. Label the result `amortized`.
-  - Alternative (sensitivity): `charge = "term"` charges the whole term to the window, the right comparison for a one-off 1-day job.
-- **End-of-block.** Inside the window this is irrelevant unless the window crosses `block_end − 30 min`. The planner rejects such placements (`cb_window_crosses_end`). F4-style "block expiry as a scheduled correlated loss" is a possible later experiment, not in scope.
-- **Price input.** The provider file gets a `[[capacity_block_price]]` table per (type, region): `usd_per_instance_hour`, `as_of` and `source`. Capacity Block prices are dynamic, so a sweep factor `cb_price_factor` is an experiment axis.
+- **New market** `Market::CapacityBlock`. `PoolKey` canonical form `"<type>|<az_id>|capacity_block"`. It is **never an eviction pool**.
+- **Driver `ReservationInventory`** (WP R-RES), shared by Capacity Blocks, ODCR, GCP calendar mode and reserved neocloud nodes:
+  - Each reservation: `{ id, pool, count, start_utc, end_utc, usable_end_utc, kind }`, with `usable_end = end − 30 min` (60 for UltraServers) for Capacity Blocks and `= end` for ODCR.
+  - A launch for a role whose market is `reserved` **binds a slot of a specific reservation** (lowest id with a free slot; deterministic). The instance records `reservation_id`. The slot is released when the instance terminates, not at notice.
+  - **Concurrent slot capacity is enforced across roles and replacements.** With one slot, a replace-at-notice policy cannot have two live instances in the reservation; the second launch takes the fallback.
+  - **Fallback** when no slot is free: `reservation_fallback = "reject" | "on_demand" | "spot"`. A fallback instance is priced in its own market and reported separately.
+  - **Interval check.** The whole simulated use interval, from the first launch (including pending, boot and warm-up) to the latest possible termination (window end plus drain), must lie inside [start, usable_end]. The planner rejects violations (`reservation_window`); the driver asserts at launch as a second line.
+- **Charges.** Reserved instances carry 0 per-instance usage; the reservation fee is the cost, so there is no credit and no double count.
+  - `charge = "full_purchase"`: count × rate × purchased term (≥ 24 h for Capacity Blocks). **The headline for one-off comparisons**: a 13 h run on a 24 h block pays for 24 h.
+  - `charge = "allocated"`: count × rate × |W|, labelled "allocated slice of a prepaid deployment" (it assumes the rest of the term is used elsewhere at equal value; it books only 54% of the fee in the 13 h / 24 h example).
+  - ODCR: billed at on-demand per reserved slot whether used or not; SPs may then apply to it (§A3.2).
+- **Price input.** The provider file gets `[[capacity_block_price]]` per (type, region): `usd_per_instance_hour`, `as_of` and `source`. Prices are dynamic, so `cb_price_factor` is an experiment axis.
+- **Tests:** an over-capacity replacement (one slot, replace-at-notice → fallback), a use interval crossing `usable_end`, a use interval starting before `start` (both block boundaries), fallback billing.
 
 ## A3. Commitments: Savings Plans, RIs, ODCR (and other providers' equivalents)
 
@@ -181,8 +220,8 @@ signature to take the `PoolKey` (type | zone | market), replacing (type, market)
 
 ### A3.2 Generic model: the commitment layer
 
-A new trait, evaluated once per run at the end, like `bill()`. It never affects simulation, so the
-run's dynamics and ids are unchanged except through the new keys.
+A new trait, evaluated once per run at the end, like `bill()`. Spend and rate commitments never affect
+simulation (reservations do, and live in the driver inventory of §A2.2, not here).
 
 ```rust
 pub trait Commitment: Send + Sync {
@@ -190,24 +229,31 @@ pub trait Commitment: Send + Sync {
     fn settle(&self, instances: &[&PhysicalInstance], window: (Time, Time),
               price: &dyn Pricing, billing: &dyn BillingRules) -> CommitmentBill;
 }
+/// covered_credit = full list value of the covered usage; fee = in-window commitment paid.
 pub struct CommitmentBill { pub fee: f64, pub covered_credit: f64, pub by_hour: Vec<(Time, f64, f64)> }
 ```
 
 | Implementation | Semantics | Providers |
 |---|---|---|
-| `slot_reservation { pools, count, usd_per_slot_hour, charge = "amortized" \| "term", interruptible = false }` | fee = count × rate × \|W\| (or the term); every instance in the reserved pool consumes a slot, and its usage is credited back in full (`covered_credit` = its gross) | AWS Capacity Blocks, AWS ODCR (rate = on-demand), GCP DWS calendar mode and future reservations, Azure capacity reservations, neocloud reserved nodes |
-| `spend_commitment { usd_per_hour, rate_factor_by_type, eligible_markets = ["on_demand"], period_s = 3600 }` | Per clock hour h of the window: E_h = Σ eligible on-demand gross in h at list price; covered list $ C_h = min(E_h, commit / rf), credit = C_h × (1 − rf); fee = commit per hour | AWS Compute SP and EC2 Instance SP, GCP flexible CUD, Azure savings plan |
-| `rate_commitment { pools, count, rate_factor, period_s = 3600 }` | Up to `count` concurrently running eligible instances per hour are billed at rate × rf; count × rate × rf × hours is paid regardless | AWS standard RIs, GCP resource CUDs, Azure reservations |
+| (moved) slot reservations | Rev. 2: handled by the driver `ReservationInventory` (§A2.2), not by settlement | AWS Capacity Blocks, ODCR, GCP calendar mode, Azure capacity reservations, neocloud reserved nodes |
+| `spend_commitment { usd_per_hour, rate_factor_by_type, eligible_markets = ["on_demand"] }` | Per UTC hour h, budget B_h = commitment $/h (discounted dollars). For each eligible usage item in order (below) with residual list value L: covered list value c = min(L, B_remaining / rf); **credit c (full list value)**; decrement B_remaining by **c × rf**. Fee = the hourly commitment, paid whether used or not. Example: $100 of usage, rf 0.6, $60 commitment → $100 − $100 + $60 = **$60** | AWS Compute SP and EC2 Instance SP, GCP flexible CUD, Azure savings plan |
+| `rate_commitment { pools, count, rate_factor }` | Up to `count` concurrently running matching instances per hour are covered: their list value is credited in full, and count × list rate × rf per hour is paid regardless | AWS standard RIs, GCP resource CUDs, Azure reservations |
 
-- Per-hour coverage uses `BillingRules::gross(i, [h, h+3600) ∩ W)`, which already exists. Coverage order across types within an hour is highest-discount first; ties break by type name (deterministic).
-- **Search interaction:** with `on_demand_base = "n_min"`, the planner sizes the commitment to the on-demand base (`commit = "cover_base"`). The resolved $/h is written into run.v2. Over-commit, under-commit and `"none"` are sensitivities.
-- **Settlement in outputs:** commitment fee and credit are fleet-level, not per instance. Each settles hourly into the `ts_fleet` interval holding the hour start (§4).
+- **Sequential allocation against residual usage** (S45): per UTC hour, RIs (`rate_commitment`) first, then EC2 Instance SPs, then Compute SPs. Each product covers the residual list value left by the previous ones, items ordered by savings percentage (1 − rf) descending, ties by SKU name then instance id. An RI and two SPs can therefore never claim the same usage.
+- **Usage per item:** `BillingRules::gross(i, [h, h+3600) ∩ W)` at the on-demand list price (already exists).
+- **UTC-hour budget and partial hours.** Hours are on the price clock (UTC). For the first and last hours that W cuts, fee and budget are both prorated by |h ∩ W| / 3600, and only in-window usage is eligible. This is an approximation (AWS applies a full hour's budget to a full hour's usage, and the out-of-window usage is unknown), labelled as such. Each hour's fee and credit settle into the `ts_fleet` interval containing max(h, W.start).
+- **`cover_base` is a candidate-specific purchase scenario**, not a price. With `on_demand_base = "n_min"`, the planner sizes the commitment to the candidate's on-demand base and records the assumptions:
+  - `purchase = "new"` (default for the headline sensitivity): a new 1-yr no-upfront plan; `utilization = 1.0` assumes the commitment is fully used year-round by this or equal-value work (0.5 is a sensitivity: the per-run-hour fee scales by 1/u).
+  - `purchase = "existing_spare"`: the fee is sunk; covered usage costs 0 at the margin. This answers a different question ("we already own spare coverage") and is reported separately.
+  - The policy (`purchase`, term, utilization, sizing rule) is scenario → `env_id`; the resolved $/h is per candidate → execution identity (§4.0).
+- Over-commit, under-commit and `"none"` are sensitivities.
+- **Settlement in outputs:** commitment fee and credit are fleet-level, not per instance; they are counted once, in `ts_fleet.cost_commitment_usd` (§4.2).
 
 ## A4. Storage and requests (opt-in `extras`)
 
 | Charge | Model | Default |
 |---|---|---|
-| EBS root/cache | `ebs = { gb = 200, usd_per_gb_month = 0.08, extra_throughput_mbps = 0, usd_per_mbps_month = 0.06, extra_iops = 0, usd_per_iops_month = 0.005 }` (gp3, S4) per instance, "billed in per-second increments, with a 60-second minimum" (S4), from volume creation (≈ launch; `pending` included) to the end | off |
+| EBS root/cache | `ebs = { gb = 200, usd_per_gb_month = 0.08, extra_throughput_mibps = 0, usd_per_mibps_month = 0.06, extra_iops = 0, usd_per_iops_month = 0.005, lifecycle = "delete_on_termination" }` (gp3, S4; throughput is in **MiB/s**, whereas the EC2 EBS-bandwidth table in `ac.txt` is in **Mbps**). "Billed in per-second increments, with a 60-second minimum" (S4). **Volumes have their own lifecycle**, independent of VM uptime: created at launch (`pending` included), deleted at termination for `delete_on_termination`; `retain` keeps billing until an explicit cleanup (`cleanup_after_s`), which is how Nebius preemption (disks kept) accumulates volumes | off |
 | Model cache volume from a snapshot | Snapshot storage $0.05/GB-month (fleet-constant). Optional Fast Snapshot Restore at $0.75 per DSU-hour per snapshot per AZ, or Provisioned Rate for Volume Initialization at $0.0036/GB (S4). The **timing** effect is in §C4 | off |
 | S3 GETs | `s3_get = { usd_per_1000 = 0.0004, bytes_per_request = 16 MiB }` × weight-load bytes (S4) | off |
 | Fixed per-instance-hour | `fixed_per_instance_hour` (public IPv4 $0.005, S5) | off |
@@ -222,7 +268,7 @@ All extras land in `Bill.extras: Option<Extras>` (`#[serde(skip_serializing_if =
   - `cost_usd(bytes, Egress)` returns `Some` only when tiers are given. AWS tiers: $0.09/GB for the first 10 TB, then $0.085, $0.070 and $0.050 (S5); the run uses the first tier.
   - Monthly tiering is not modelled; this is a run, not a month, so the marginal tier is used and labelled.
 - **Weight-source path class** becomes explicit. run.v2 `[network] weight_source.path = "same_zone"` (default) | `"cross_zone"` | `"internet_nat"`. `record.rs` uses it instead of the hard-coded `SameZone`. `internet_nat` charges `nat_processing_per_gb` (+ egress 0: ingress is free).
-- **KV migration and hand-offs** stay same-zone until two-zone placement. When it lands, flows record their path class, and cross-zone bytes are charged ×2 each way, as `TransferPricing::cost_usd` already does.
+- **KV migration and hand-offs** stay same-zone until two-zone placement. When it lands, flows record their path class, and a cross-zone byte is charged on both endpoints ($0.01/GB out of the source AZ plus $0.01/GB into the destination AZ, i.e. $0.02/GB per one-way byte), as `TransferPricing::cost_usd` already does.
 
 ## A6. Billing granularity and refund: anything missing?
 
@@ -261,10 +307,10 @@ Research date 2026-12-03; source keys (S-numbers) are in `pricing-providers_sour
 | Provider | Interruption mechanism | Notice (delivery) | Price process | Billing / refund on interruption | GPUs in the interruptible tier | Rate evidence (quality) | Grade |
 |---|---|---|---|---|---|---|---|
 | **AWS** EC2 Spot | Capacity reclaim; price only below a user max | 120 s best effort (IMDS, EventBridge) + rebalance signal | Slowly varying, per AZ | Per-second, 60 s minimum; **free if AWS interrupts in the first hour** | H100, H200, B200, L40S, RTX PRO 6000 | Our fits from SkyPilot traces (V100-era); `skypilot-org/spot-traces` downloadable (S30); Spot Advisor buckets (S33); SkyServe correlation (S31) (medium–high) | **A** |
-| **GCP** Spot VMs | Capacity reclaim; no max runtime unless set (`maxRunDuration`, 30 s–120 d); legacy preemptible: 24 h cap. DWS flex-start: queued, ≤ 7 d lease (S27) | Best-effort shutdown "up to 30 seconds", optionally preceded by a **preemption notice duration of 120 s** (create-time option; default 0) (S10) | "Spot prices can change up to once every day"; up to 91% off. A3 High in us-central1 is only ~40% off ($52.70 vs $88.49), with a ~5× spread across regions (S10, S47) | Per-second, 1-min minimum; **"preempts … less than one minute after they are created, you are not billed"** (VM, GPU, local SSD) (S10) | A3 H100, A3 Ultra H200, A4 B200 (spot/flex/reservation only, no on-demand), G2 L4, G4 RTX PRO 6000; no L40S (S47) | **Daily preemption rate per type and zone, 30 days, plus 1-year price history** (`capacity-history`, Pre-GA). The rate is preempted ÷ *all stopped* Spot VMs, **not a hazard** (S34). SkyServe A100 correlation (S31) (medium) | **A for price, B+ for hazard** |
-| **Azure** Spot VMs | Capacity, or price above the user max (max −1 = capacity-only); eviction = deallocate (default) or delete | "30 seconds' notice"; Scheduled Events `Preempt` best effort "up to 30 seconds prior"; `SpotRebalanceRecommendation` up to 15 min (preview) (S11) | Variable by region and SKU; 90-day history in Resource Graph. ND H100 v5 spot $18.17 vs $98.32 pay-as-you-go (−81%); **H200 and GB200 spot meters at or above pay-as-you-go** (S48) | **Per full minute, seconds dropped** (S48); no refund (Spot). **Spot Plus (preview): no charge if evicted within 60 min; notice 30 s–2 min** (S49) | ND H100 v5 (8×H100), NC H100 NVL ×1/×2, NC A100 v4, NCv6 RTX PRO 6000; H200/GB200 nominal only; no L40S/B200 found | **"Eviction rates are quoted *per hour* … a 10% chance of being evicted within the next hour, based on historical eviction data of the last 7 days"** (portal); Resource Graph uses 28 trailing days (S11). This is a first-party hazard on our axis | **A−** (hazard bracket from buckets) |
+| **GCP** Spot VMs | Capacity reclaim; no max runtime unless set (`maxRunDuration`, 30 s–120 d); legacy preemptible: 24 h cap. DWS flex-start: queued, ≤ 7 d lease (S27) | Best-effort shutdown "up to 30 seconds", optionally preceded by a **preemption notice duration of 120 s** (create-time option; default 0) (S10) | "Spot prices can change up to once every day"; up to 91% off. A3 High in us-central1 is only ~40% off ($52.70 vs $88.49), with a ~5× spread across regions (S10, S47) | Per-second, 1-min minimum; **"preempts … less than one minute after they are created, you are not billed"** (VM, GPU, local SSD) (S10) | A3 H100, A3 Ultra H200, A4 B200 (spot/flex/reservation only, no on-demand), G2 L4, G4 RTX PRO 6000; no L40S (S47) | **Daily preemption rate per type and zone, 30 days, plus 1-year price history** (`capacity-history`, Pre-GA). The rate is preempted ÷ *all stopped* Spot VMs, **not a hazard and not usable for ranking** (S34). SkyServe A100 correlation (S31) (medium) | **A for price, B for hazard** |
+| **Azure** Spot VMs | Capacity, or price above the user max (max −1 = capacity-only); eviction = deallocate (default) or delete | "30 seconds' notice"; Scheduled Events `Preempt` best effort "up to 30 seconds prior"; `SpotRebalanceRecommendation` up to 15 min (preview) (S11) | Variable by region and SKU; 90-day history in Resource Graph. ND H100 v5 spot $18.17 vs $98.32 pay-as-you-go (−81%); **H200 and GB200 spot meters at or above pay-as-you-go** (S48) | **Per full minute, seconds dropped** (S48); no refund (Spot). **Spot Plus (preview): no charge if evicted within 60 min; notice 30 s–2 min** (S49) | ND H100 v5 (8×H100), NC H100 NVL ×1/×2, NC A100 v4, NCv6 RTX PRO 6000; H200/GB200 nominal only; no L40S/B200 found | **"Eviction rates are quoted *per hour* … a 10% chance of being evicted within the next hour, based on historical eviction data of the last 7 days"** (portal); Resource Graph uses 28 trailing days (S11). A first-party *constant-hazard equivalent*; it does not identify age dependence, per-AZ hazards or shock severity. Whether Resource Graph rows match the capacity-only population is checked in W0 | **B+** (bracket from buckets) |
 | **Nebius** preemptible VMs | Capacity for regular VMs **or** price above the user's optional max | **60 s SIGTERM**, then SIGKILL (S22) | **Market price, repriced up to every 15 min and uncapped (can exceed on-demand)**, since 2026-10-08 for H100/H200/B200/B300/RTX PRO 6000; L40S flat (S23) | Per-second; stopped VMs not charged for compute; volumes billed (S24) | H100, H200, B200, B300, RTX PRO 6000, L40S | None published (low) | **B** (best-documented neocloud) |
-| **CoreWeave** Spot Node Pools (CKS, GA 2026-03) | Capacity reclaim; the pool auto-scales back | **Up to 7 min**: cordon + `pending-preemption` label at T0, drain at T0+2 min, SIGTERM (30 s grace), node gone by T0+7 min (S25) | Posted list price, changeable "in CoreWeave's sole discretion" (S26) | Granularity unverified; no refund terms | HGX H100/H200/B200, L40S, RTX PRO 6000 (not GB200/GB300) | None (low) | **B−** |
+| **CoreWeave** Spot Node Pools (CKS, GA 2026-03) | Capacity reclaim; the pool auto-scales back | **Up to 7 min**: cordon + `pending-preemption` label at T0, drain at T0+2 min, SIGTERM (30 s grace), node gone by T0+7 min (S25) | Posted list price, changeable "in CoreWeave's sole discretion" (S26) | Granularity unverified; no refund terms | HGX H100/H200/B200, L40S, RTX PRO 6000 (not GB200/GB300) | None (low). The 7 min is a node-removal maximum; with the normal drain and 30 s grace the workload can be gone after ≈ 150 s | **B−, deferred** |
 | **Together AI** preemptible (GA 2026-11-24) | Capacity reclaim; replacement nodes provisioned automatically | ≤ 5 min (a hard maximum, not a guarantee): cordon + event + SIGTERM; Slurm drain/requeue (S28) | Flat, ~50% of on-demand | Metered every 1–2 min | H100 SXM (others unverified) | None (low) | **B−** |
 | **OCI** preemptible | Capacity reclaim → terminate | 2 min (Events service) (S29) | Fixed 50% | Reclaimed within 1 min: not charged (S29) | **Only legacy P100/V100 VM shapes; no H100+** | None | **C for us** (no relevant GPUs) |
 | **Alibaba** spot | Price > bid, or inventory; optional 1 h protection period | 5 min (metadata, CloudMonitor) (S37) | Market, 10–100% of pay-as-you-go | Per-second; stop mode bills disks | GPU eligibility unverified | None | **B** |
@@ -278,17 +324,19 @@ Research date 2026-12-03; source keys (S-numbers) are in `pricing-providers_sour
 
 **Cross-provider evidence on rates and correlation (what we can and cannot claim):**
 - **Correlation is strong within (type, zone) at the minutes scale.** SkyServe: on AWS, "83–97% of the time a preemption occurs in a zone, at least one more will follow within 5 minutes"; on GCP, 34–95% within 150 s (S31). Ding-Dong Ditch: 92% of 2,635 AWS/Azure co-interruptions are within 3 min (S32). Cross-region correlation is weak. This supports our regime/common-shock environment and the F2 burstiness axis. It is still not a finding about *cost* (AGENTS.md).
-- **GPU hazard is far above CPU hazard.** SkyServe measured spot GPU availability of 16.7–90.4% vs 95.6–99.9% for CPU, and Advisor GPU types sit mostly in the >20% bucket (S31, S33).
+- **GPU spot is far less available than CPU spot.** SkyServe measured spot GPU availability of 16.7–90.4% vs 95.6–99.9% for CPU (S31), and Advisor GPU types sit mostly in the >20% bucket (S33). Availability is not hazard: these numbers motivate scenarios, they calibrate nothing.
 - **Hazard may depend on age:** a bathtub for GCP preemptible (S36); Salad's hazard falls with tenure (S41). Our environment process is age-free. Age-dependence is a candidate F7 alternative, outside this design.
 - **No public per-instance trace exists for H100/H200/B200 spot on any provider.** Every current-GPU result is a regime map over hazard, as arch §13 already says.
 
 **Narrative, ranked by value to the report:**
 
-1. **Azure (implement first; delete policy only).** It publishes the only first-party eviction rate that converts directly to our hazard axis: a per-hour eviction probability p maps to h = −24·ln(1 − p) per instance-day. The 0–5%, 5–10%, 10–15%, 15–20% and 20+% buckets give h ∈ [0, 1.23), [1.23, 2.53), [2.53, 3.90), [3.90, 5.36) and ≥ 5.36/day. They overlap our AWS per-AZ fits (2.3, 9.8 and 19/day), and our whole low-hazard sweep (≤ 1/day) sits inside the lowest bucket. Use the 28-day Resource Graph value (`hazard_source = "azure_bucket:28d"`); the portal's 7-day value is a sensitivity. Correlation and shape are borrowed from the AWS fits. Azure also offers user-selectable price eviction (our `PriceCap`, A1.5) and **Spot Plus**, whose first-60-min refund and 30 s–2 min notice make it a natural AWS-like sensitivity. Billing is per full minute, rounded **down**, which needs a `rounding = "down"` option (§B4). Spot discounts exist only for H100/A100/RTX PRO 6000 sizes; H200 and GB200 spot carry no discount. Deallocate is T2 stop: out of scope. Grade A−.
-2. **GCP (implement).** Default notice is ≤ 30 s, and an optional 120 s preemption notice makes it ≤ 150 s. Both are cheap to model, and together they span the notice range on one provider. It has a first-minute free rule (refund horizon 60 s, vs AWS's 3,600 s). Prices change at most daily (`quantize = "day"`). `capacity-history` gives a year of prices (A for price). Its preemption rate is a share of all stops, not a hazard, so hazards are borrowed from the AWS fits and bracketed ×{0.3, 1, 3}, and the GCP rate is used only to rank pools. Spot discounts on A3 are shallow in us-central1 (~40%) and vary ~5× across regions: region choice dominates. Grade A (price), B+ (hazard).
-3. **Nebius (implement as the neocloud).** It has the best-documented interruptible tier of any neocloud, and it is the one provider whose price process is **fast-moving and uncapped**: repriced every 15 min, able to exceed on-demand. It exercises the `trace` price model and price-triggered eviction (with the optional max price), and its 60 s notice sits between GCP and AWS. With no rate data, the AWS hazard is borrowed and bracketed ×{0.3, 1, 3}. Nebius shows only a "from" minimum, so a price series must be collected. Until one exists, run `pool_constant` at the posted minimum × {1, 1.5, 2, 3}. Grade B.
-4. **CoreWeave (optional, cheap after Nebius).** Its 7-minute cordon → drain → delete timeline is a distinctly *long* notice, the best test of whether notice-time migration closes the spot gap. A provider file on the generic billing rules is S-sized. Grade B−.
-5. **Together AI (optional).** Its ≤ 5 min notice with auto-replacement is close to CoreWeave, so implement at most one of the two. Grade B−.
+**Rev. 2 framing for every provider below.** Provider runs are **terms-only comparisons under shared synthetic capacity scenarios**: every provider sees the same synthetic capacity process, and only the terms differ (notice, refund, billing granularity, price process, market). The borrowed process is calibrated so that its **realized one-hour instance-loss probability after victim mapping** matches the target (an Azure bucket or a bracket point), not its raw event rate. A provider counts as **modelled** only when W0/P2 confirms (1) a launchable region/SKU/market combination, (2) pinned AISim timing support for its GPU, and (3) a documented, or explicitly assumed and labelled, network configuration.
+
+1. **Azure (implement first; delete policy only).** Its portal publishes a per-hour eviction probability p; h = −24·ln(1 − p) per instance-day is the **constant-hazard equivalent** (it does not identify age dependence, per-AZ hazards or shock severity). The 0–5%, 5–10%, 10–15% and 15–20% buckets give h ∈ [0, 1.23), [1.23, 2.53), [2.53, 3.90) and [3.90, 5.36)/day. **The 20+% bucket has no upper end and no midpoint**: it is run as a labelled assumption bracket (p ∈ {0.2, 0.4, 0.6} → h ≈ {5.4, 12.3, 22.0}/day), never as a calibrated point. W0 confirms the actual Resource Graph rows and whether they describe the capacity-only population before any calibration. Azure also offers price eviction (`PriceCap`, §A1.5) and **Spot Plus** (first-60-min refund for capacity reclaims only; 30 s–2 min notice). Billing is per full minute, rounded **down**, which needs a negative settlement (§B2). Spot discounts exist only for H100/A100/RTX PRO 6000 sizes. Deallocate is T2 stop: out of scope. Grade B+.
+2. **GCP (implement).** Default config: best-effort shutdown ≤ 30 s (0 s is the sensitivity). With the 120 s preemption notice: **120 s of usable lead** by default (conservative; the ≤ 30 s best-effort shutdown is not counted), 150 s as an upper-bound sensitivity. First minute free (refund horizon 60 s, capacity preemption only). Prices are **regional**, change at most daily at **midnight US/Pacific**, may have gaps, and come from the published effective intervals. A3 machine-type prices already bundle the GPUs; the adapter never adds GPU SKUs to bundled VM rates (Google's primary accelerator-optimized pricing table is the SKU evidence). **The GCP preemption rate is not used to rank pools**: it is a share of all stops, so a pool with more voluntary stops looks safer. Grade A (price), B (hazard).
+3. **Nebius (implement as the neocloud).** Best-documented neocloud interruptible tier and the one **fast, uncapped** price process (15 min, can exceed on-demand); 60 s notice. **W0 first checks the first-party live price page `nebius.com/spot-prices` for history** before any synthetic multiplier; a collector is the fallback, `pool_constant` at the posted minimum × {1, 1.5, 2, 3} the last resort. Disks survive preemption, so repeated replacements accumulate volumes unless the volume cleanup policy (§A4 `lifecycle = "retain"`, `cleanup_after_s`) is modelled. Grade B.
+4. **CoreWeave (deferred).** The 7 min is a node-removal maximum: cordon at T0, drain at T0 + 2 min, 30 s grace, so the workload can be gone after ≈ 150 s. Modelling it needs the warning, the cordon and the workload deadline as separate times; deferred until a policy uses the early warning. Grade B−.
+5. **Together AI (optional, after CoreWeave).** ≤ 5 min hard maximum; the same warning/deadline split applies. Grade B−.
 6. **Do not implement as spot providers:**
    - Vast.ai: eviction depends on our own bid, which breaks exogeneity (arch §5).
    - OCI: no modern GPUs.
@@ -296,23 +344,22 @@ Research date 2026-12-03; source keys (S-numbers) are in `pricing-providers_sour
    - Salad: consumer GPUs.
    - Alibaba, Tencent, DigitalOcean: thin GPU match.
 
-   Add **Lambda, RunPod and SF Compute as price points** (on-demand and order-book prices) for the F1 envelope.
+   Add **Lambda, RunPod and SF Compute as price points** (on-demand and order-book prices) for the F1 envelope. Azure Retail meters are **price evidence only** until W0 verifies deployment eligibility (region, quota, SKU availability).
 
-**Recommendation (unchanged set, reordered in rev. 1):** implement **Azure (delete), GCP and Nebius**, optionally CoreWeave, plus price-point entries for Lambda, RunPod and SF Compute.
-- The notice ladder then spans 30 s (GCP default, Azure) → 60 s (Nebius) → 120 s (AWS; Azure Spot Plus up to 2 min) → 150 s (GCP with the 120 s option) → 7 min (CoreWeave). The refund ladder spans none (Azure, Nebius) → 1 min (GCP) → 60 min (AWS, Azure Spot Plus). Together they are the most report-relevant axes these providers add.
-- Every non-AWS hazard carries its `hazard_source` label.
-- Provider comparisons are stated as "same hazard, different terms", never as "cloud X evicts less".
+**Recommendation (rev. 2):** implement **Azure (delete), GCP and Nebius** as terms-only provider files, each gated on the three "modelled" checks above; **CoreWeave deferred**; price points for Lambda, RunPod and SF Compute.
+- Notice ladder: 0–30 s (GCP default, Azure) → 60 s (Nebius) → 120 s (AWS; GCP with the notice option; Azure Spot Plus up to 2 min). Refund ladder: none (Azure, Nebius) → 1 min (GCP) → 60 min (AWS, Azure Spot Plus).
+- Every non-AWS hazard carries its `hazard_source` label, and claims read "same synthetic capacity, different terms", never "cloud X evicts less".
 
 ## B1. GCP provider semantics (`providers/gcp.toml`, billing rules `gcp_v1`)
 
 | Term | Value | Model |
 |---|---|---|
-| Notice | Best-effort shutdown "up to 30 seconds"; optional create-time `preemptionNoticeDuration` 120 s before it (default 0) (S10) | `lead_mixture { lead_s = 30 }`; sensitivity `lead_s = 150` |
+| Notice | Best-effort shutdown "up to 30 seconds"; optional create-time `preemptionNoticeDuration` 120 s before it (default 0) (S10) | Default config: `lead_s = 30` (sensitivity 0). With the notice option: `lead_s = 120` (conservative), 150 as an upper-bound sensitivity |
 | Max runtime | Spot: none unless `maxRunDuration` / `terminationTime` (30 s–120 d); preemptible: 24 h hard cap (S10) | `max_runtime_s` (optional): a scheduled provider kill at running_at + cap with the usual notice. Preemptible only (sensitivity) |
 | Termination action | STOP (default) or DELETE | DELETE only (STOP is T2, as on AWS) |
-| Billing | Per-second after a 1-min minimum; no charge if preempted < 1 min after creation (S10, S47) | `generic_v1 { granularity_s = 1, minimum_s = 60, refund = { kind = "provider_kill_within", horizon_s = 60 } }` |
-| Price | "can change up to once every day"; GPU spot shallow on A3 in us-central1; 1-year history via `capacity-history` (S10, S34, S47) | `trace` with `quantize = "day"`; per-instance $/h = VM + GPU SKUs (adapter) |
-| Commitments | Resource CUDs up to 55% (GPUs included); flexible CUDs cover only G2 (21%/43%) and G4 (16%/42%) and **exclude Spot**; no sustained-use discounts on accelerator-optimized GPUs; DWS flex-start (10 min–7 d lease, up to 53% off); DWS calendar (≤ 90 d, pay for the whole duration) (S47) | `rate_commitment`; `spend_commitment` (G2/G4 only); calendar as `slot_reservation`; flex-start as on-demand with a launch-wait distribution (0 or 90–7,200 s), a sensitivity |
+| Billing | Per-second after a 1-min minimum; no charge if preempted < 1 min after creation (S10, S47) | `generic_v1 { granularity_s = 1, minimum_s = 60, refund = { kind = "provider_kill_within", horizon_s = 60, causes = ["capacity"] } }`; a `max_runtime` stop is not refundable |
+| Price | "can change up to once every day"; regional; boundaries at midnight US/Pacific, possible gaps; 1-year history via `capacity-history` (S10, S34, S47) | `trace`/`pool_constant` with clock `day_us_pacific`, from published effective intervals; A3 VM rates already include GPUs (no SKU addition) |
+| Commitments | Resource CUDs up to 55% (GPUs included); flexible CUDs cover only G2 (21%/43%) and G4 (16%/42%) and **exclude Spot**; no sustained-use discounts on accelerator-optimized GPUs; DWS flex-start (10 min–7 d lease, up to 53% off); DWS calendar (≤ 90 d, pay for the whole duration) (S47) | `rate_commitment`; `spend_commitment` (G2/G4 only); calendar as a `ReservationInventory` entry (§A2.2); flex-start as on-demand with a launch-wait distribution (0 or 90–7,200 s), a sensitivity |
 | Network | A3 High 1.0 Tbps, A3 Mega 1.8 Tbps, A3 Ultra/A4 3.2 Tbps RDMA + 400 Gbps gVNIC; 2 Gbps/vCPU general cap; outside the VPC 3 Gbps per flow, 7 Gbps per NIC; **no burst credits** (S47) | `nic_total_gbps`, `nic_protocol_cap_gbps.rdma`, `single_flow_gbps.ip = 3` for internet paths; `burst` absent |
 | Transfer | Same zone free; inter-zone $0.01/GiB (search snippet of the pricing page; UNVERIFIED on the rendered page); internet $0.12/$0.11/$0.085 per GiB by tier (S47) | `TransferPricing` |
 | Weight source | GCS→VM same region free (UNVERIFIED); per-client throughput unknown → 48 Gbps default (labelled) | `weight_source_gbps` absent |
@@ -324,10 +371,10 @@ Research date 2026-12-03; source keys (S-numbers) are in `pricing-providers_sour
 | Notice | "30 seconds' notice"; Scheduled Events best effort up to 30 s; `SpotRebalanceRecommendation` up to 15 min (preview) (S11) | `lead_mixture { lead_s = 30 }`; the rebalance signal maps to `early_signal_s` (exists in `Notice`, unused; T2) |
 | Eviction type | Capacity only (`maxPrice = -1`: "won't be evicted for pricing reasons … never be charged above the standard price"), or price-or-capacity with a max price (S11) | Capacity: the hazard process. Price: `PriceCap` (A1.5) |
 | Eviction policy | Deallocate (default; disks billed, quota held) or Delete | `delete` only; deallocate is T2 stop |
-| Billing | "We charge for the number of full minutes your virtual machine is running" (S48): per minute, **rounded down**, no stated minimum; no refund (Spot) | `generic_v1 { granularity_s = 60, rounding = "down", minimum_s = 0, refund = none }` |
+| Billing | "We charge for the number of full minutes your virtual machine is running" (S48): per minute, **rounded down**, no stated minimum; no refund (Spot) | `generic_v1 { granularity_s = 60, rounding = "down", minimum_s = 0, refund = none }`. Gross accrues per second; the end settlement is **negative**: billed − gross = floor(life/60)·60 − life seconds (a 59 s lifetime settles −59 s to 0). Signed settlement is allowed by `final_bill_split.v1` |
 | Spot Plus (preview) | "If Azure evicts a Spot Plus VM to reclaim capacity within the first 60 minutes, the VM's usage isn't charged"; notice 30 s–2 min; price = premium over Spot (S49) | Sensitivity provider variant `azure_spot_plus`: `refund = provider_kill_within 3600`, `lead_s ∈ {30, 120}`, price factor sweep |
 | Price | Variable; Retail Prices API spot meters; Resource Graph 90-day history (S11, S48) | `trace`, `quantize = "none"`, from the Resource Graph history |
-| Eviction data | Per-hour eviction probability buckets (portal, 7-day basis; Resource Graph, 28 days) (S11) | `hazard_source = "azure_bucket:28d"`: h ∈ the bucket's [−24 ln(1−p_lo), −24 ln(1−p_hi)) per instance-day; sweep the bracket ends and the midpoint |
+| Eviction data | Per-hour eviction probability buckets (portal, 7-day basis; Resource Graph, 28 days) (S11) | `hazard_source = "azure_bucket:28d"`; the synthetic capacity process is calibrated to the bucket's realized 1-h loss probability; bounded buckets sweep both ends, the 20+% bucket uses the labelled assumption bracket (§B0) |
 | GPUs / prices (eastus, Linux) | ND96isr H100 v5 $98.32 pay-as-you-go / $18.17 spot; reservations 1-yr ≈ $62.92/h, 3-yr ≈ $43.16/h; NC40ads H100 v5 $6.98 / $1.56; ND H200 v5 spot = pay-as-you-go (no discount) (S48) | catalog |
 | Network | ND H100 v5: 8 × 400 Gb InfiniBand + 80 Gbps Ethernet; per-VM egress cap, ingress unmetered; no burst (S48) | `nic_protocol_cap_gbps = { rdma = 3200, ip = 80 }`, IP cap on egress only (a template change: separate tx/rx caps, which IL NIC edges already have) |
 | Transfer | Intra-AZ and **inter-AZ free** (since 2024); inter-region NA $0.02/GB; internet $0.087/GB after 100 GB free (S48) | `TransferPricing` |
@@ -338,22 +385,19 @@ Research date 2026-12-03; source keys (S-numbers) are in `pricing-providers_sour
 |---|---|---|
 | Notice | 60 s SIGTERM, then SIGKILL | `lead_mixture { lead_s = 60 }` |
 | Triggers | Capacity for regular VMs; spot price above the user's optional max | Hazard process, plus `PriceCap` (A1.5) when a max is set |
-| Price | Market; repriced up to every 15 min; uncapped (can exceed on-demand); L40S flat | `trace` once a series is collected (collector `tools/adapters/nebius_prices.py` polls the public price page, owner-run); otherwise `pool_constant` at the posted minimum × a sweep factor |
-| Billing | Per-second; stopped-VM compute not charged; volumes billed on provisioned size | `granularity_s = 1, minimum_s = 0, refund = none`; volumes through the `extras` block-storage charge |
+| Price | Market; repriced up to every 15 min; uncapped (can exceed on-demand); L40S flat; first-party live page `nebius.com/spot-prices` | `trace` (clock `quarter_hour`) if W0 finds history on the live page or a collector has run; otherwise `pool_constant` at the posted minimum × a sweep factor |
+| Billing | Per-second; stopped-VM compute not charged; volumes billed on provisioned size | `granularity_s = 1, minimum_s = 0, refund = none`; volumes through `extras.ebs`-style block storage with `lifecycle = "retain"` and a `cleanup_after_s` policy |
 | State on preemption | VM stopped, volumes kept, no auto-restart for standalone VMs | `terminate` semantics for our fleet (a replacement is a new launch); the stopped VM is unbilled |
 | GPUs | H100, H200, B200, B300, RTX PRO 6000, L40S (per-GPU prices; 8-GPU nodes for HGX) | `[[instance_type]]` per node shape |
 | Network | Egress and ingress free; per-node InfiniBand unverified | `TransferPricing` zeros; `nic_*` marked `assumed` until W0 verifies |
 
-**CoreWeave** (optional, S25–S26):
-- Notice: `lead_s = 420`, with the cordon at T0 counting as the notice.
-- The drain at T0+120 s is a policy detail. Our drain starts at the notice, which slightly overstates the usable lead; the result is labelled as such.
-- Generic billing rules; granularity UNVERIFIED (the old docs say per minute), defaulting to per-second with a sensitivity of 60 s; egress free.
+**CoreWeave** (deferred, S25–S26): the timeline needs three separate times, the warning/cordon (T0), the drain start (T0 + 120 s) and the workload deadline (≈ T0 + 150 s with the 30 s grace), against the node-removal maximum (T0 + 7 min). A single `lead_s = 420` would overstate the usable lead by ≈ 4.5 min. Deferred until a policy uses an early warning (`early_signal_s`, T2).
 
 ## B4. Interface changes (generic)
 
 - **`provider.v3`** (a v2 file still loads; v3 adds optional tables):
-  - `[billing]` gains `rules = "generic_v1"` and `rounding = "up" | "down"` (default `up`, today's behaviour; Azure rounds down). `AwsLinuxV1` is renamed internally to `GenericBillingV1`, with `ID` aliases `aws_linux_v1`, `gcp_v1`, `azure_v1` and `nebius_v1`, since every surveyed provider fits (granularity, minimum, refund kind). `aws_linux_v1` remains byte-identical.
-  - `refund` gains `kind = "provider_kill_within"` with any horizon (AWS 3600, GCP 60?).
+  - `[billing]` gains `rules = "generic_v1"` and `rounding = "up" | "down"` (default `up`, today's behaviour; Azure rounds down, with a negative end settlement). `AwsLinuxV1` is renamed internally to `GenericBillingV1`, with `ID` aliases `aws_linux_v1`, `gcp_v1`, `azure_v1` and `nebius_v1`, since every surveyed provider fits (granularity, minimum, refund kind). `aws_linux_v1` remains byte-identical.
+  - `refund` gains `kind = "provider_kill_within"` with any horizon (AWS 3600, GCP 60, Azure Spot Plus 3600) and `causes` (default `["capacity", "price"]`; §A1.5).
   - `[notice]` unchanged; leads per provider.
   - `[lifecycle]` gains optional `max_runtime_s`.
   - `[[instance_type]]` gains optional `assumed: [field names]`, `zone_availability`, and the bucket fields of §C3.
@@ -379,7 +423,7 @@ Our model, per instance, per direction (tx and rx have separate allowances, as A
 - Tokens B(t) ∈ [0, B_max] bytes. dB/dt = r_base − u(t), where u(t) is the edge's current aggregate flow rate, clamped to the bounds.
 - Edge capacity C(t) = r_burst while B > 0. At B = 0, C = r_base. In the fluid model, flows that wanted more are then limited to r_base, so dB/dt = 0 (or > 0 if they use less, e.g. because they are bottlenecked elsewhere). The capacity returns to r_burst when B > 0, which happens immediately if u < r_base.
 - No chattering: the capacity only *matters* when the edge is the bottleneck, which at B = 0 holds u = r_base and dB/dt = 0. Implementation rule: at B = 0 and u_at_burst ≥ r_base, capacity is r_base; otherwise r_burst. Re-evaluated at every rate recomputation.
-- **Fresh bucket at launch: B = B_max.** Each new instance, including every replacement, is new hardware with a new allowance (AWS: "receives the maximum number of network I/O credits at launch", S6). Warm-start instances at t = 0 also start full, which is optimistic for long-lived ones; option `initial_fill = 1.0` (default) | x.
+- **Fresh bucket at launch: B = B_max.** Each new instance, including every replacement, is new hardware with a new allowance (AWS: "receives the maximum number of network I/O credits at launch", S6). Warm-start instances at t = 0 also start full; **this is an assumption** (optimistic for long-lived ones), option `initial_fill = 1.0` (default) | x.
 - Sub-caps (IP/RDMA) and single-flow limits stay as they are. Only the NIC **total** edges carry buckets, matching the current schedule.
 
 ## C2. Parameters
@@ -391,21 +435,27 @@ B_max = (r_burst − r_base) × D, where D is the documented full-burst duration
 | g6e.xlarge | 2.5 / 20 | 17.5 × 300 = 5,250 Gbit ≈ 656 GB | 7.9 TB |
 | g6e.2xlarge | 5 / 20 | 4,500 Gbit ≈ 563 GB | 6.75 TB |
 
-- **Default: D = 300 s** (the low end of the documented range, as `aws.toml` uses today), per direction.
-- **Sensitivity:** D ∈ {300, 1800, 3600}. A per-type measured value can replace D. The best published measurement is Uta et al., NSDI 2020 (S14), on c5.xlarge: burst ~10 Gbps for "approximately ten minutes of full-speed transfer", then ~1 Gbps, refill ~1 Gbit token/s, and at the cap "transmission at the capped rate is sufficient to keep it from filling back up" (consistent with accrual = baseline − usage). That implies B_max ≈ 9 Gbps × 600 s ≈ 5,400 Gbit for c5.xlarge, about the same as our D = 300 s default for g6e.xlarge (5,250 Gbit), which supports the low-end default. No g6e/g7e measurement exists. The per-type .tb data in the Uta dataset could refine this (W0).
-- **Consequence, stated up front:** a 16 GB 8B-model weight load (the only model fitting one L40S) uses ~2.4% of the default bucket. **Weight loads alone never deplete it.** The bucket matters only for sustained traffic on burstable types: P/D hand-offs (TCP, 5 Gbps single flow) and decode migrations during storms on g6e.xlarge/2xlarge. The current "burst for D from launch" schedule is therefore wrong in two ways. It *removes* burst from long-lived instances that never used it, and it *grants* burst to a hand-off-saturated instance that would have drained the bucket. The bucket is the correct default.
+- **Default: D = 300 s, a labelled assumption** (the low end of the documented 5–60 min range, as `aws.toml` uses today), per direction. AWS documents separate directional buckets, full credits at launch and best-effort burst (S6); the duration at peak is not documented per type.
+- **Sensitivity:** D ∈ {300, 1800, 3600}. A per-type measured value can replace D. The best published measurement is Uta et al., NSDI 2020 (S14), on c5.xlarge: burst ~10 Gbps for "approximately ten minutes of full-speed transfer", then ~1 Gbps, refill ~1 Gbit token/s, and at the cap "transmission at the capped rate is sufficient to keep it from filling back up" (consistent with accrual = baseline − usage). That implies B_max ≈ 9 Gbps × 600 s ≈ 5,400 Gbit for c5.xlarge, about the same as our D = 300 s default for g6e.xlarge (5,250 Gbit), a numerical coincidence that **does not calibrate g6e** (different type, generation and year). No g6e/g7e measurement exists. The per-type .tb data in the Uta dataset could refine this (W0).
+- **Consequence, stated up front:** a 16 GB 8B-model weight load (the only model fitting one L40S) uses ~2.4% of the default bucket. **Weight loads alone never deplete it.** The bucket matters only for sustained traffic on burstable types: P/D hand-offs (TCP, 5 Gbps single flow) and decode migrations during storms on g6e.xlarge/2xlarge. The current "burst for D from launch" schedule is therefore wrong in two ways. It *removes* burst from long-lived instances that never used it, and it *grants* burst to a hand-off-saturated instance that would have drained the bucket. The bucket is the better model; it becomes the planner's choice for new specs once gates R2a and R6 pass (D6).
 
-## C3. Implementation: IL patch 18 (bucket edges in `Flows`)
+## C3. Implementation: IL patch 18 (bucket edges in `Flows`; rev. 2 event and allocation rules)
 
-- `Edge` gains `bucket: Option<Bucket { tokens, max, base, burst }>`.
-- `Flows::set_bucket(edge, Bucket)` installs one (driver at `start_running`); `clear_bucket` removes it.
-- `drain_to(now)` integrates tokens per bucket edge: tokens += (base − used_rate) × dt, clamped.
-- `ensure_rates`: a bucket edge with tokens > 0 has capacity = burst. With tokens = 0 it has capacity = base, and the allocator is re-run once with burst if the edge is not saturated at base.
-- `next_completion_delay` returns min(next completion, next depletion = tokens / (used − base) for used > base). A depletion is an IL internal event (no driver event), so hand-offs and migrations, which the driver never sees, are covered.
-- `class_stats` unchanged. New accessor `bucket_level(edge)` (read-only) for outputs.
-- **Driver:** `start_running` calls `set_bucket` instead of `set_edge_capacity` + the `C_NIC` event. The `C_NIC` path is kept for `nic_burst_model = "schedule"` (legacy sensitivity).
-- **Config:** run.v2 `[network] nic_burst_model = "bucket"` (the omitted default means bucket), `"schedule"`. `burst_s` keeps its meaning as D, defining B_max. `bucket_initial_fill = 1.0`.
-- **Determinism:** buckets depend only on the flows, so the run stays deterministic. The goldens use p5 (`burst_s = 0`, `burst_gbps = baseline`, so no bucket is installed), and **no golden moves**. Existing unit tests of the schedule are kept under `"schedule"`.
+**State per bucket edge:** `Bucket { tokens, max, base, burst, mode: Burst | Base, resume_at_tokens }`. Mode depends **only on bucket state**, never on the allocation, so the allocation at an instant is one max-min fill with fixed capacities (cap = `burst` in Burst mode, `base` in Base mode). The rev. 1 rule "re-run the allocator with burst if unsaturated at base" is dropped: it was allocation-dependent and needed a feasibility argument across several empty edges. With state-driven modes no iteration is needed: transitions happen only at events, and each event dirties the rates.
+
+1. **Token integration from moved bytes.** In `advance`/`drain_to` over [t, t + dt], each bucket edge integrates `M` = bytes actually credited to flows crossing it, including flows whose latency expired inside the interval (from that instant), and flows that completed or were cancelled inside it (up to that instant). `tokens += base·dt − M`, clamped to [0, max]. With no flows, M = 0 (idle refill).
+2. **Depletion event (Burst → Base).** In Burst mode with edge rate u > base: `t_dep = tokens / (u − base)`. It enters `next_completion_delay` only if `t_dep ≥ ε` (one engine time tick). If `tokens < (u − base)·ε`, the transition is applied immediately inside `ensure_rates` (no zero-delay wakeup). At the event: tokens = 0, mode = Base, **rates marked dirty**, reallocated.
+3. **Resume event (Base → Burst).** In Base mode, tokens grow at `base − u ≥ 0`. The edge resumes Burst when `tokens ≥ resume_at_tokens = min(max, (burst − base) × 1 s)` (hysteresis: every Burst episode lasts ≥ 1 s at full use, which bounds the event count). The resume time enters `next_completion_delay` under the same positive-progress rule; at the event the rates are marked dirty. The hysteresis is a discretization of an unknown AWS implementation, labelled; it delays at most `resume_at_tokens` bytes of burst per episode.
+4. **Invariant:** in Base mode the delivered aggregate on the edge is ≤ base at every instant (tested with several flows and a second bottleneck).
+5. **Multi-edge consistency.** Several bucket edges (e.g. the source TX and destination RX of a migration) transition independently at their own events; because capacities are fixed between events, one max-min fill per event is feasible by construction.
+6. **Estimates.** `project_completions` and the migration-time estimate integrate piecewise: rate u until the edge's depletion time, then u × base / u_edge (proportional scaling of the flow's share at the base cap) after it. **Kill-deadline admission uses this piecewise estimate**, so a flow that would miss the deadline after depletion is not admitted on a peak-only estimate. The proportional post-depletion share is an approximation (exact for a single flow), labelled.
+7. **Read-only snapshot.** `bucket_level_at(edge, t)` returns tokens extrapolated from the last integration at the current rates, clamped, without mutating state; outputs use it.
+8. **Replacement and NIC reuse.** `set_bucket` always installs a full (× `initial_fill`) bucket; if IL reuses an edge slot for a replacement's NIC, the bucket is reset, never inherited.
+
+- **Driver:** `start_running` calls `set_bucket` instead of `set_edge_capacity` + the `C_NIC` event when `nic_burst_model = "bucket"`. The `C_NIC` path stays for `"schedule"`.
+- **Config:** run.v2 has **no** `nic_burst_model`; it always means `schedule` (the legacy behaviour, so legacy burstable runs keep their meaning under their ids). run.v3 requires the key whenever a burstable type is in the catalog. `burst_s` keeps its meaning as D, defining `max`. `bucket_initial_fill = 1.0`.
+- **Tests (R2a):** the analytic cases of §C5.1; a shared destination RX edge carrying a weight load and a migration, with one flow completing and one cancelled exactly at depletion; the zero-delay guard (tokens just above zero at a reallocation); resume hysteresis; NIC slot reuse on replacement; piecewise estimate vs kill deadline; bit-identity of every existing flows test without buckets.
+- **Determinism:** buckets depend only on the flows. The goldens use p5 (not burstable), so **no golden moves**; a new legacy burstable fixture (g6e.xlarge, run.v2, schedule) pins the legacy meaning (§4.4).
 
 ## C4. Interactions
 
@@ -417,40 +467,51 @@ B_max = (r_burst − r_base) × D, where D is the documented full-burst duration
 ## C5. Validation check (proposed)
 
 1. **Unit (IL):** analytic cases: one flow at r_burst until B = 0, then r_base; the depletion time equals B_max / (r_burst − r_base) to 1e-9; refill under idle; two flows sharing; a bottleneck elsewhere (no depletion at u < r_base).
-2. **Equivalence:** with the bucket on and a single weight load at launch, the run equals the legacy schedule with `burst_s = ∞`, byte-for-byte on flows (both burst throughout).
+2. **Equivalence:** with the bucket on and a single weight load at launch (≪ max), the flow timings equal the legacy schedule with `burst_s = ∞` (both burst throughout).
 3. **External (optional, owner-run, a few dollars):** on one g6e.xlarge, `iperf3 -P 8` to a sustained peer for 90 min. Record the ENA `bw_out_allowance_exceeded` counter (`ethtool -S`) and the throughput every 1 s. Fit B_max and refill, and compare with D = 5–60 min. Record the result in `data/lifecycle/` with the evidence class "measured". This is the only way to replace the documented 5–60 min range with a measured D for g6e.
+4. **End to end (R6):** P/D on g6e.xlarge with sustained hand-offs, a storm with migrations onto a shared destination, and replacement weight loads; check depletion times against §C2 by hand and that the reconciliation invariant holds.
 
 ---
 
 # Part 4. Ids, outputs, planner, goldens (all parts)
 
-## 4.1 `env_id` / `spec_hash`
+## 4.0 Identity contract (rev. 2; gate G-ID)
 
-- `spec_hash` hashes the experiment file bytes (`plan/common.py:147`), so any new spec key changes it, as intended.
-- run.v2 additions, each **omitted at its default**, so v2/v3 runs plan and hash byte-identically:
-  - `[pricing]` (`model`, `spot_usd_per_hour`, `trace = { file, sha256, offset_s }`, `cb_price_factor`);
-  - `[[commitment]]`;
-  - `[extras]`;
-  - `[network] nic_burst_model`, `bucket_initial_fill`, `weight_source.path`;
-  - `[environment] price_eviction`;
-  - `provider_digest` (the sha256 of the provider file bytes; written only when the spec sets `[pricing]`, or with `--provider-digest`).
-- `[pricing]` and `[[commitment]]` are **env-level** (they are in `ENV_ID_SECTIONS`, added to both Rust `manifest.rs` and Python `runner.py`; an absent section contributes nothing). Prices are environment, not candidate. Commitments are arguably a candidate choice. **Decision:** the commitment *product and sizing rule* is env-level (a sweep axis), and its resolved $/h is derived per candidate but deterministic from the env plus the candidate. It is therefore not in `candidate_id`.
-- **Trace files enter by content hash** (`sha256`), never by path. The same rule should eventually apply to the provider file. The `provider_digest` key above is the migration path, made mandatory in a later spec version.
+Three projections, **frozen jointly**: Rust (`spotlab/src/driver/build/manifest.rs`, authoritative) and Python (`tools/planner/runner.py`) implement the same canonical-JSON projection, checked by shared test vectors (`tests/vectors/ids_v3.json`, run by both `cargo test` and `pytest`).
+
+| Projection | Contains | Excludes |
+|---|---|---|
+| `env_id` (scenario) | `[environment]`, `[lifecycle]`, `[network]` as today; `[pricing]` **policy** (model, stat, window id, clock, `price_cap`); reservation/commitment **policy** (product, term, `purchase`, utilization, sizing rule, fallback, `charge`); **input digests**: provider file sha256 (bytes), price rows sha256, sidecar sha256 (covers clock, AZ map, archive version) | paths; rep `t0_utc`; resolved $/h, counts and purchase dollars |
+| `candidate_id` | today's fields + `market_mix` (market per role; when absent, the v3 `spot_fraction` maps to it so existing candidate ids are unchanged) | env and rep fields |
+| execution id (run.v3 `run_id`) | env_id, candidate_id, `rep_seed`, the rep's `t0_utc`, resolved per-pool constants, resolved purchase quantities and $/h, resolved `nic_burst_model` | paths |
+
+- **run.v3 `run_id`** is the hash of that canonical projection, not of the raw TOML bytes, so relocating inputs leaves every id unchanged, while a same-path edit of a digested file changes `env_id`.
+- **Load-time verification:** a run.v3 loader hashes each referenced input and fails on a mismatch with its declared digest (`input_digest_mismatch`). A same-path provider edit can no longer change results under the old id.
+- **run.v2 (legacy rule):** ids, semantics and loader unchanged (raw-TOML `run_id`, path-valued `provider`, schedule burst model). The new features (`[pricing]` other than `discount`, reservations, commitments, extras, `price_cap`, buckets) require run.v3; a run.v2 file with them is rejected. For v2 the planner records the provider file digest in its ledger at first execution and refuses to resume or merge a run whose provider digest has since changed.
+- **Grouping:** reps of one cell share `env_id` and `candidate_id` (different `t0_utc`, different execution id); candidates of one cell share `env_id` even when their resolved `cover_base` dollars differ.
+- **`spec_hash`** still hashes the experiment file bytes (`plan/common.py:147`), as intended.
+- **Tests (G-ID):** relocation (move every input → identical ids); same-path mutation (v3: load fails; v2: resume refused); rep grouping (two reps, one env_id); candidate grouping (two candidates with different resolved purchases, one env_id); market mix changes `candidate_id`; the legacy burstable fixture (§4.4).
+
+## 4.1 `env_id` / `spec_hash` (superseded by §4.0)
+
+Rev. 1 put all of `[pricing]` and `[[commitment]]` into `env_id` and relied on "omitted at default" keys plus an opt-in `provider_digest` beside a path. That split cells across reps and candidates (per-rep offsets and per-candidate dollars in the grouping key) and left relocation and same-path edits unsound. §4.0 replaces it.
 
 ## 4.2 Outputs v1 impact (additive only)
 
 | Artifact | Change | Present when |
 |---|---|---|
 | `Bill` / `summary.bill` / `instances.jsonl` `bill` | `extras: { ebs, s3_requests, fixed, egress_nat }` | `[extras]` set |
-| `summary.json` | `commitment: { fee, covered_credit, by_hour_n }`; `bill.total` += fee − credit | `[[commitment]]` set |
-| `ts_fleet` | `cost_commitment_usd` (fee − credit, settled at hour starts), `cost_extras_fixed_usd` | the respective feature set; schema id `ts_fleet.v2` (new columns only) |
+| `summary.json` | `commitment: { fee, covered_credit, by_hour_n }`, `reservations: { fee, charge, fallback_instances }`; `bill.total` includes fee − credit once | the feature set |
+| `ts_fleet` | `cost_commitment_usd` (**signed**: fees − credits + reservation fees, assigned to the interval containing max(hour start, W.start)), `cost_extras_fixed_usd` | the respective feature set; schema id `ts_fleet.v2` (new columns only) |
 | `ts_role` | `cost_extras_usd` (per-instance extras on the `final_bill_split` usage/settlement rule) | `[extras]` set; `ts_role.v2` |
-| `ts_role` / `ts_replica` | `nic_tokens_min_frac` (min over the role's burstable NICs of tokens / max at interval end; null without buckets) | burstable types present; `ts_role.v2` |
-| `final_bill_split` | **v2** only when price traces are used: identical rule, but `gross` cuts at price changes. Reconciliation unchanged. The v1 label stays when prices are constant | `[pricing].model = "trace"` |
-| manifest `components.provider` | `pricing`, `commitments`, `extras`, `hazard_source`, `provider_digest` keys | the feature set |
+| `ts_role` | `nic_tokens_min_frac` (min over the role's burstable NICs of `bucket_level_at` / max at interval end; null without buckets). **`ts_replica` stays v1** | buckets present; `ts_role.v2` |
+| `final_bill_split` | **Stays v1.** It already delegates usage to `gross`, so price steps need no new rule. Signed end settlements (Azure round-down, refunds) are already in its contract | — |
+| manifest `components.provider` | `pricing`, `reservations`, `commitments`, `extras`, `hazard_source`, `input_digests` keys | run.v3 with the feature set |
 
 - `outputs.json` `files[...].schema` carries the new ids. `tools/common/outputs_schema.py` gains the v2 tables with v1 as a column subset, so readers accept both.
-- **Nothing breaks at default settings.** The reconciliation invariant becomes: Σ `cost_total_usd` + Σ `transfer_usd` + Σ `cost_commitment_usd` + Σ extras columns = `bill.total` + commitment net.
+- **One total, each item counted once.** `bill.total` = Σ instance usage and settlement + transfer + extras + commitment fees − commitment credits + reservation fees. The reconciliation invariant becomes Σ `cost_total_usd` (ts_role) + Σ `transfer_usd` + Σ `cost_extras_usd` + Σ `cost_extras_fixed_usd` + Σ `cost_commitment_usd` (ts_fleet) = `bill.total`. (Rev. 1 added the commitment net on both sides.)
+- **Mixed versions.** Every run's index row records its per-file schema ids. Upgrading a run to v2 tables happens only by re-execution or backfill (burst.md §4a), never by rewriting files in place. Analysis loaders refuse to concatenate v1 and v2 of one table unless the caller asks explicitly for the common v1 column subset.
+- Nothing changes at legacy settings: run.v2 runs write exactly today's files.
 
 ## 4.3 Planner impact
 
@@ -458,10 +519,10 @@ B_max = (r_burst − r_base) × D, where D is the documented full-burst duration
   - a `pricing` axis (`model`, `stat`, `trace_offset_s` sweep);
   - resolution of `pool_constant` to per-pool $/h from the pinned file;
   - `discount` stays a valid axis only with `model = "discount"`.
-- `search3.py` dominance (lower-price pruning, `search3.py:306`) must compare **resolved spot $/h per pool**, not on-demand. Today it assumes one discount per cell, so its static pruning would be wrong under per-pool prices. **This is a correctness fix that must land with D1.**
+- `search3.py` dominance (lower-price pruning, `search3.py:306`) is **disabled** (logged `dominance_disabled`) whenever `pricing.model ≠ "discount"` or the market mix contains anything but spot/on-demand under one discount: a cheaper spot shape can be dearer on demand, or cheaper only on average while traces cross. Re-enabling needs a static proof over every relevant market, pool, time and operational constraint. **This guard (P3a) lands before any non-discount planning.**
 - `feasibility.py`: `type_has_no_price` resolves per market. A Capacity-Block-only type is feasible in the `capacity_block` market only.
 - New `spot_fraction`-like candidate axis `market_mix` (spot / on_demand / capacity_block / committed on-demand). v3 `spot_fraction` maps to it, unchanged when absent.
-- `analysis/ff_rebill.py`: price sums become ∫ over W of p(t) per (type, zone, market), read from the run's `[pricing]`. Commitments are re-settled per sibling, not scaled. This keeps ff_rebill exact.
+- `analysis/ff_rebill.py` stays **enabled only for `discount` and `pool_constant`** (constant per-pool ratios, exact) with no reservations, commitments, extras or price cap. For every other cell it is **disabled** and the siblings run for real: a whole-window ∫p ratio cannot recover daily bills or different startup and standby spans. A lossless rebill (from instance timelines, the pinned series and a Python port of the billing rule with shared vectors) may replace it later, but only after one real replay sibling matches it across a price step and a daily boundary.
 - Robustness alternatives gain `provider = ["gcp", "azure", "nebius"]` (provider files as F7 alternatives) and `pricing = ["discount:0.6"]`.
 
 ## 4.4 Goldens
@@ -471,44 +532,46 @@ The default AWS configuration for **existing fixtures** is:
 - no commitments or extras;
 - the bucket installed only on burstable types (none in the fixtures).
 
-**All 13 goldens stay byte-identical.** New goldens (WP-G2): `g6e_bucket_pd` (P/D hand-offs draining a bucket), `trace_price` (price steps inside instance lifetimes, a refund across a step) and `commitment_sp`.
+**All 13 goldens stay byte-identical** (they are run.v2). New goldens: `legacy_g6e_schedule` (run.v2, burstable g6e.xlarge, no key → schedule; pins the legacy meaning, R6), `g6e_bucket_pd` (run.v3, P/D hand-offs draining a bucket), `trace_price` (price steps inside lifetimes, the 09:59:40 refund case), `commitment_sp` (the $100/$60 case) and `reservation_cb` (over-capacity fallback).
 
 ---
 
-# Part 5. Work packages
+# Part 5. Work packages (rev. 2 order, with gates)
 
 Sizes: S ≤ 0.5 day, M ≈ 1 day, L ≈ 2–3 days of agent time. "R" = Rust core, "P" = Python. WPs in the same wave can run in parallel.
 
-| WP | Wave | Lang | Content | Tests | Size |
+| WP | Wave | Lang | Content | Tests / gate | Size |
 |---|---|---|---|---|---|
-| **W0** | 0 | — | Adversarial review of this doc; pin per-type SP rates, the Azure bucket labels and the remaining UNVERIFIED items (§R1); finalize `providers/*.toml` facts | — | M |
-| **R1** Pricing trait + cut points | 1 | R | `next_change_after`; `PoolKey`-keyed `price_per_s`; `usage()` cuts; `PoolConstant`, `Trace`, `ScaledTrace` | hand-computed timelines across price steps (refund across a step, top-up at `running_at`, censoring), bit-identity with constant prices, `gross` sum = usage | M |
-| **R2** IL patch 18 bucket edges | 1 | R | §C3 | §C5.1–2, flows regression bit-identity without buckets | L |
-| **P1** Price data adapter | 1 | P | `prices.spot.v1` schema + adapters (AWS JSON, SkyPilot catalog history, Azure Retail API), one pinned us-east-1 file | schema validation, step semantics, round trip | M |
-| **P2** Provider survey → TOMLs | 1 | P | `providers/{gcp,azure,nebius}.toml` (+ optional coreweave), price-point files for Lambda/RunPod/SF Compute, `tools/env/gcp_capacity_history.py` (provider.v3), AWS catalog additions | loader tests, every fact cited in comments (S-numbers) | M |
-| **R3** Commitments | 2 | R | `Commitment` trait, `slot_reservation`, `spend_commitment`, `rate_commitment`; `Market::CapacityBlock` | hourly coverage by hand, highest-discount-first ties, unused commitment, CB pro-rata | L |
-| **R4** Extras + transfer paths | 2 | R | `Bill.extras`, EBS per-second, S3 GETs, NAT, `weight_source.path` | bills with/without extras; byte-identity at defaults | M |
-| **R5** Generic billing ids, provider.v3 loader, `max_runtime_s`, `PriceCap` | 2 | R | §B4, A1.5 | per-provider billing timelines (GCP 60 s refund, Nebius no minimum), price-cap events deterministic | M |
-| **R6** Driver wiring + outputs | 3 | R | `set_bucket` at launch, `nic_burst_model`, new ts columns, manifest keys omitted at defaults | goldens unchanged; new goldens G2; outputs reconciliation with commitments/extras | M |
-| **P3** Planner | 2–3 | P | `[pricing]` resolution, `market_mix`, dominance fix on resolved prices, env-id sections, `provider_digest`, robustness provider alternatives | plan byte-identity for existing specs; per-pool dominance tests | L |
-| **P4** Analysis | 3 | P | `ff_rebill` with ∫p, commitment re-settlement, outputs_schema v2, hazard_source labels in figures | ff_rebill acceptance test (one sibling real-run) with a trace price | M |
+| **P1** Price data ingestion and validation — **may start now** | 0 | P | `prices.spot.v1` schema + adapters (Zenodo archive, `DescribeSpotPriceHistory` JSON, SkyPilot history, Azure Retail API, GCP effective intervals); pinned us-east-1 2026-11 file; sidecar with archive version, source sha256, extraction recipe, clock, AZ map; coverage/gap report; verbatim AWS FAQ and CB/SP tables pinned in sources | schema validation, step semantics, round trip, gap detection, digest stability | M |
+| **W0/P2** Provider evidence audit — **may start now** | 0 | — / P | Azure Resource Graph rows and population; GCP regional price intervals and A3 bundling; Nebius live price page history; launchable region/SKU/market, AISim timing support and network per provider; per-type SP rates; p5e CB regions. **No runtime provider TOMLs** (those are R5b) | every fact cited (S-numbers); a "modelled" checklist per provider | M |
+| **G-ID** Contract freeze | gate | — | §4.0 identity projections, §A1.6 trace start selection, §4.2 reconciliation, signed settlement; adversarial review | reviewed doc + `ids_v3.json` vectors | S |
+| **R1** Pricing trait and clocks | 1 | R | `PoolKey`-keyed `price_per_s`, `next_change_after`, `usage()` cuts, `PoolConstant`, `Trace`; price clock vs age clock; cause-aware refund plumbing | the §A1.3a vectors (09:59:40 case, user counterpart, post-window refund), bit-identity with constant prices, Σ gross = usage | M |
+| **P3a** Conservative dominance guard | 1 | P | disable pruning outside `discount` (§4.3) | plan byte-identity for existing specs; guard fires on per-pool prices | S |
+| **R2a** IL bucket allocator and event rules | 1 | R | §C3 rules 1–8 inside IL `Flows` (no driver wiring) | §C3 test list, §C5.1–2, flows bit-identity without buckets | L |
+| **P3b** Planner trace start selection and ids | 2 | P | §A1.6 common interval and coverage errors; §4.0 projections (Python mirror); `pool_constant` resolution; `market_mix` | `ids_v3.json` vectors shared with Rust; relocation / mutation / grouping tests | M |
+| **R-RES** Reservation inventory and admission | 2 | R + P | driver `ReservationInventory`, slot binding, fallback; planner interval check | over-capacity replacement, both block boundaries, fallback billing | M |
+| **R5a** PriceCap availability and cause-aware refunds | 2 | R | §A1.5 lifecycle; `kill_cause`; refund `causes` | launch refusal and retry, notice not cancelled, merged simultaneous events, per-cause refunds | M |
+| **R3** Commitment settlement | 3 | R | `spend_commitment`, `rate_commitment`, sequential allocation, partial hours | the $100/$60 case, RI → Instance SP → Compute SP on shared usage, ties, partial first/last hours | M |
+| **R4** Extras and transfer paths | 3 | R | `Bill.extras`, EBS with its own volume lifecycle, S3 GETs, NAT, `weight_source.path` | bills with/without extras; byte-identity at legacy settings | M |
+| **R5b** provider.v3 runtime + TOMLs | 3 | R + P | generic billing ids, `rounding = "down"` with negative settlement, `max_runtime_s`; `providers/{azure,gcp,nebius}.toml` for providers that passed the W0 checklist | per-provider billing timelines (GCP 60 s refund, Azure 59 s → 0, Nebius volumes) | M |
+| **R6** End-to-end bucket wiring and outputs | 3 | R | `set_bucket` at launch, `nic_burst_model`, `ts_role.v2`/`ts_fleet.v2`, run.v3 loader with digest verification | §C5.4 end to end (hand-offs, migrations, weight loads); goldens unchanged; `legacy_g6e_schedule` + new goldens; reconciliation | M |
+| **P4** Analysis | 4 | P | outputs_schema v2 + mixed-version refusal; `ff_rebill` restricted per §4.3; hazard_source labels | one real replay sibling vs rebill across a price step and a daily boundary (before any rebill shortcut for trace) | M |
+| **F7-paired** Replay experiment | 4 | — | Part 6 paired design; decides the new-spec default | pre-declared rule | M |
 | **G** Independent review of the integrated batch | 4 | — | semantic merge review (AGENTS.md rule 2) | — | M |
 
-Rust and Python tracks are independent until R6/P3 join on the run.v2 keys, which this doc freezes in §4.1. W0 should freeze them first.
-
----
+Held until G-ID passes: R1 integration with the planner, P3b, R-RES, R5a/b, R3, R6. R2a may be developed against its own unit tests in wave 1 but is not wired (R6) before G-ID.
 
 # Part 6. Experiment plan
 
 | Piece | Enables | Figure |
 |---|---|---|
-| D1 per-pool, time-varying prices | Re-runs F1/F2 shape selection with realistic per-AZ, per-type prices. **Check whether c_A vs c_F regret changes under trace vs pool_constant vs global discount** (cheap: `ff_rebill` with ∫p plus one held-out pass). Does price drift within a run (±30%) rival eviction losses? | F1, F2 (robustness), F7 |
-| Spot trace replay | Multi-day case study with time-varying price **and** a replayed eviction trace on the same pools: is cost-per-SLO-request dominated by price drift or by evictions? | F6 |
-| Commitments | "Committed on-demand base vs spot+recovery" break-even: F1 with the on-demand curve at SP rates; Capacity Block as a third market line | F1 (headline sensitivity), new F1b |
+| D1 per-pool prices; **F7-paired** | **Paired design:** same cells, candidates, reps and `t0_utc`; arms `trace`, `pool_constant` (duration-weighted mean of the same billed series), global `discount`. Outcomes: the distribution of paired per-rep cost differences, the frequency of top-1 shape changes, and the c_A − c_F regret change. **Pre-declared rule:** `trace` becomes the new-spec default if the paired 95% CI of the regret difference (trace vs control) excludes 0, or the top-1 shape changes in ≥ 10% of cells; otherwise `pool_constant` stays. Out-of-period claims only with disjoint calendar blocks (§A1.6) | F1, F2 (robustness), F7 |
+| Spot trace replay (F6) | Joint price–eviction replay only with overlapping timestamps and aligned AZ-id identities; with today's data it is an independent overlay, labelled | F6 |
+| Commitments and reservations | "Committed on-demand base vs spot + recovery" break-even (`purchase = "new"`, 1-yr, u = 1.0; sensitivities u = 0.5 and `existing_spare`); Capacity Block as a third market line with `full_purchase` for one-off jobs and `allocated` for a prepaid deployment | F1 (headline sensitivity), new F1b |
 | Extras | All-in cost on small types (g6e.xlarge, g7e.2xlarge): does the 1-GPU shape advantage survive storage and IPv4 overheads? | F7 |
 | Token bucket | P/D on g6e.xlarge/2xlarge: TTFT vs time since launch under sustained hand-offs; F4 storms with migration on burstable types, bucket vs schedule vs sustained | F4 (network effects) |
-| GCP / Azure / Nebius (/ CoreWeave) | "Same hazard, different terms": regret and break-even along the notice ladder 30 s (GCP/Azure) → 60 s (Nebius) → 120 s + first-hour refund (AWS) → 7 min (CoreWeave); Nebius adds the fast, uncapped price process; hazard bracket ×{0.3, 1, 3} | F7, new provider panel |
-| Azure buckets | The only first-party hazard evidence outside AWS: place Azure GPU sizes on the F1 hazard axis | F1 annotation |
+| GCP / Azure / Nebius | **Terms-only:** one shared synthetic capacity scenario, calibrated to a realized 1-h instance-loss probability after victim mapping; regret and break-even along the notice ladder 0–30 s → 60 s → 120 s and the refund ladder; bracket points from Azure buckets (bounded buckets: both ends; 20+%: labelled assumption bracket) | F7, provider panel |
+| Azure buckets | The only first-party eviction evidence outside AWS: annotate the F1 hazard axis with the constant-hazard equivalents of the bounded buckets (after the W0 population check) | F1 annotation |
 
 ---
 
@@ -516,14 +579,14 @@ Rust and Python tracks are independent until R6/P3 join on the run.v2 keys, whic
 
 | # | Question | Default chosen |
 |---|---|---|
-| Q1 | What should new specs default to for spot prices? | `trace` (Nov 2026, per-rep offset, UTC-hour billing) for **new** specs; `pool_constant` is the control; `experiments/f1f2_v3_*.toml` keeps `discount` (ids unchanged). Compare all three in F7 |
+| Q1 | What should new specs default to for spot prices? | **Rev. 2:** `pool_constant`, duration-weighted mean of the billed series over a pinned window. `trace` is a sensitivity until F7-paired decides by its pre-declared rule. `experiments/f1f2_v3_*.toml` keeps `discount` (run.v2, ids unchanged) |
 | Q2 | Is the commitment a candidate axis or an environment axis? | Environment (sweep axis), resolved per candidate deterministically |
-| Q3 | Capacity Block cost in a window shorter than the term? | Pro rata (`amortized`); `term` is a sensitivity |
-| Q4 | Bucket size? | D = 300 s (the doc's lower end), sweep 300/1800/3600; replace with a measurement if the owner runs §C5.3 |
-| Q5 | Bucket full at launch for warm-start instances? | Yes (`initial_fill = 1.0`); 0.5 is a sensitivity |
-| Q6 | Which providers to implement? | GCP, Azure (delete), Nebius; CoreWeave optional; price points for Lambda, RunPod, SF Compute. Owner decides (§B0) |
-| Q7 | Non-AWS hazards? | Borrow the AWS fits and bracket ×{0.3, 1, 3}; Azure buckets as an annotation; always labelled `hazard_source` |
-| Q8 | Make `provider_digest` mandatory? | Not now (it would change every id); opt-in, mandatory from the next spec version |
+| Q3 | Capacity Block cost in a window shorter than the term? | `full_purchase` for one-off comparisons (headline); `allocated` (pro rata) labelled as a slice of a prepaid deployment |
+| Q4 | Bucket size? | D = 300 s, **a labelled assumption** (the c5 measurement does not calibrate g6e); sweep 300/1800/3600; replace with a measurement if the owner runs §C5.3 |
+| Q5 | Bucket full at launch for warm-start instances? | Yes (`initial_fill = 1.0`), **a labelled assumption**; 0.5 is a sensitivity |
+| Q6 | Which providers to implement? | Azure (delete), GCP, Nebius, each gated on the W0 "modelled" checklist; CoreWeave deferred; price points for Lambda, RunPod, SF Compute. Owner decides (§B0) |
+| Q7 | Non-AWS hazards? | Shared synthetic capacity scenarios calibrated to a realized 1-h instance-loss probability; Azure bounded buckets as bracket ends, 20+% as a labelled assumption bracket; GCP rate not used; always labelled `hazard_source` |
+| Q8 | Make `provider_digest` mandatory? | Superseded: run.v3 digests every input in `env_id` and verifies at load (§4.0); run.v2 keeps its raw-TOML ids with a planner-side digest check on resume |
 | Q9 | Model Azure deallocate and AWS stop/hibernate? | No (T2 `stop` action not implemented); delete/terminate only |
 
 ---
@@ -554,3 +617,104 @@ Rust and Python tracks are independent until R6/P3 join on the run.v2 keys, whic
 - CoreWeave billing granularity;
 - Nebius per-node InfiniBand;
 - whether the SkyPilot catalog's history is a usable price series.
+
+---
+
+# R2. Rev. 2 changes (Codex review of rev. 1, 2026-12-03)
+
+| Area | Rev. 1 | Rev. 2 |
+|---|---|---|
+| New-spec spot price default | `trace` replay with a per-arm offset | **`pool_constant`, duration-weighted mean of the billed series**; `trace` is a sensitivity until F7-paired decides by a pre-declared rule |
+| Bucket default | omitted `nic_burst_model` = bucket | run.v2 always `schedule`; run.v3 explicit; planner writes `bucket` only after R2a + R6 |
+| Ids | all of `[pricing]`/`[[commitment]]` in `env_id`; opt-in `provider_digest` beside a path | §4.0: three projections, digests not paths, rep start and resolved purchases in the execution id, run.v3 projection-hashed `run_id`, shared Rust/Python vectors |
+| Savings Plans | credit = C × (1 − rf) (double charge) | full list credit, budget decremented by discounted value, sequential RI → Instance SP → Compute SP |
+| Reservations | post-run `slot_reservation` settlement, pro rata | driver `ReservationInventory`, slot binding, fallback, interval validation; `full_purchase` headline for one-off comparisons |
+| PriceCap | crossing event only | full lifecycle; `kill_cause` carried into cause-aware refunds |
+| Providers | Azure A−, GCP rate ranks pools, CoreWeave optional | terms-only comparisons on shared synthetic capacity; realized-loss calibration; Azure B+ with an open 20+% bracket; GCP rate unused; CoreWeave deferred; "modelled" checklist |
+| IL bucket | allocation-dependent re-run rule | state-driven modes, positive-progress depletion/resume events, moved-byte integration, piecewise estimates |
+| Outputs | commitment net counted twice; `final_bill_split.v2` | one total; `final_bill_split` stays v1; `ts_replica` stays v1; mixed-version refusal |
+| ff_rebill / dominance | ∫p rebill; dominance on resolved prices | rebill only for constant prices; dominance disabled outside `discount` |
+| WP order | R/P waves joined at R6/P3 | P1 and W0/P2 now; gate G-ID; reservations, PriceCap and dominance guard before settlement and runtime |
+
+---
+
+# Appendix A. Answers to the Codex review of rev. 1
+
+Review: `/home/agent/logs/agent-hub/73e21f078acc41ecb87bb35c2df40966/1.reply.md`. "Accepted" means the finding is adopted as stated; "accepted, with a choice" names what rev. 2 chose where the review left it open.
+
+## Verdict
+
+| Review statement | Response |
+|---|---|
+| P1 and W0/P2 can start; hold trace pricing, commitments, provider runtime and IL patch 18 integration | Accepted. Status line and Part 5 mark P1 and W0/P2 startable now; the rest waits for gate G-ID |
+| Keep F1/F2 v3 on legacy configuration | Accepted. They stay run.v2, `discount`, `schedule`, raw-TOML ids (§4.0 legacy rule) |
+| Evaluate replay in paired F7 runs before making it the default | Accepted. Default changed to `pool_constant` (D1, Q1); F7-paired with a pre-declared rule decides (Part 6) |
+
+## Critical
+
+| # | Finding | Response | Where |
+|---|---|---|---|
+| C1 | SP double charge ($100 + $60 − $40 = $120) | Accepted. Credit the full list value of covered usage; decrement the hourly budget by the discounted value; the example now settles to $60 and is a test vector | A3.2, R3 tests, `commitment_sp` golden |
+| C1 | Sequential allocation across SKUs and products | Accepted: RI → EC2 Instance SP → Compute SP on residual usage, savings % descending, ties by SKU name then instance id | A3.2 |
+| C1 | UTC-hour budget and partial first/last hours | Accepted, with a choice: budget and fee prorated by in-window fraction; only in-window usage eligible; labelled approximation; settled in the interval containing max(h, W.start) | A3.2, §4.2 |
+| C1 | `cover_base` is a purchase scenario | Accepted: `purchase = "new"` (1-yr, utilization 1.0, 0.5 sensitivity) vs `"existing_spare"` (sunk fee), reported separately; policy in `env_id`, dollars in the execution id | A3.2, §4.0 |
+| C2 | Reservations must constrain launches | Accepted. Driver `ReservationInventory`: binding to a reservation id, concurrent slot enforcement across roles and replacements, `reservation_fallback` priced separately | A2.2, WP R-RES |
+| C2 | Validate the whole use interval incl. warm-up | Accepted: [first launch incl. pending/boot/warm-up, window end + drain] ⊂ [start, end − 30 min] (60 for UltraServers); planner error plus driver assertion | A2.1, A2.2 |
+| C2 | Pro rata books 54% for 13 h of a 24 h purchase | Accepted: `full_purchase` is the headline for one-off comparisons; `allocated` is labelled as a slice of a prepaid deployment | A2.2, Q3, Part 6 |
+| C2 | p5e absent from N. Virginia; UltraServer tail | Accepted: p5e priced only where a pinned regional table lists it (P1); UltraServer usable end = end − 60 min | A2.1 |
+| C3 | Per-rep offsets and per-candidate dollars in `env_id` split cells | Accepted. Rep `t0_utc` and resolved purchases move to the execution id | §4.0 |
+| C3 | Raw-TOML `run_id` + digest-beside-path is relocation-unsound; same-path edits | Accepted. run.v3 `run_id` = hash of a canonical projection with digests and no paths; load-time digest verification; run.v2 unchanged, with a planner-side digest check on resume | §4.0 |
+| C3 | Omitted `nic_burst_model` = bucket changes legacy runs | Accepted. run.v2 always means `schedule`; run.v3 requires the key; legacy burstable fixture added | C3, §4.4, D6 |
+| C3 | Freeze projections jointly; market choice in `candidate_id`; digest sidecar (clock, AZ map) | Accepted: Rust authoritative, Python mirror, shared `ids_v3.json`; `market_mix` in `candidate_id` (v3 `spot_fraction` maps to it); sidecar sha256 in `env_id` | §4.0, A1.2 |
+| C3 | Tests for relocation, same-path mutation, grouping; p5 fixtures don't exercise burst | Accepted: G-ID test list; `legacy_g6e_schedule` golden | §4.0, §4.4 |
+
+## Major
+
+| # | Finding | Response | Where |
+|---|---|---|---|
+| M4 | Price clock ≠ refund age clock; 09:59:40 → 10:00:15 case; user counterpart; post-window refund | Accepted; all three are R1 test vectors | A1.3a |
+| M4 | Top-up pricing is a convention | Accepted: top-up priced at the rate in force at `running_at`, stated as a modelling convention | A1.3a |
+| M4 | One absolute UTC start per paired rep from a common admissible interval | Accepted: `t0_utc = I.lo + u·len(I)` over the intersection for all arms, pools and horizons; per-arm offsets removed | A1.6 |
+| M4 | Predecessor at the opening hour, coverage/gap checks, consistent AZ-ID mapping, missing/stale → fail | Accepted: four planning errors; gap limit 24 h for AWS; AZ map digested | A1.6, A1.4 |
+| M4 | Duration-weighted control on the same billed series | Accepted, and promoted to the new-spec default | A1.3, D1 |
+| M4 | c_A and c_F on the same selection information; disjoint held-out blocks | Accepted | A1.6 |
+| M4 | F6 needs overlapping timestamps and aligned pool ids | Accepted: with current data F6 is an independent overlay, labelled | A1.6, Part 6 |
+| M4 | A range and update count don't establish paired-cost distributions | Accepted: A0 verdict changed to "unknown until F7" | A0 |
+| M5 | PriceCap: launch eligibility, retry, clearing, clock, notice, simultaneous events | Accepted, each defined; the trigger uses the market series, billing the billed series | A1.5 |
+| M5 | Preserve cause through billing | Accepted: `kill_cause`; refund rules list eligible causes (AWS capacity+price; GCP capacity only, `max_runtime` not refundable; Azure Spot Plus capacity only) | A1.5, B1, B4 |
+| M5 | GCP 120 s + ≤ 30 s best effort; 150 s is an upper bound | Accepted: 120 s default with the option, 150 s sensitivity; without it ≤ 30 s, 0 s sensitivity | B0, B1 |
+| M5 | GCP prices regional, midnight Pacific, gaps; effective intervals; no GPU SKUs on bundled VM rates | Accepted | B0, B1, P1 |
+| M6 | Azure −24 ln(1−p) is a constant-hazard equivalent only; check RG rows/population | Accepted: wording narrowed, W0 checks the population; Azure regraded A− → B+ | B0, B2 |
+| M6 | 20+% has no midpoint | Accepted: a labelled assumption bracket p ∈ {0.2, 0.4, 0.6}; no midpoint anywhere | B0, B2, Q7 |
+| M6 | Calibrate the borrowed process to realized 1-h instance loss after victim mapping | Accepted | B0, Part 6, Q7 |
+| M6 | GCP stop share can reverse rankings; SkyServe availability ≠ hazard | Accepted: GCP rate dropped from ranking; SkyServe numbers motivate, never calibrate | B0 |
+| M6 | Terms-only comparisons; launchable SKU, timing and network before "modelled" | Accepted: three-item checklist in W0/P2; R5b ships TOMLs only for providers that pass | B0, Part 5 |
+| M6 | Azure round-down needs a negative settlement | Accepted: signed end settlement (59 s → 0) | B2, R5b tests |
+| M6 | Nebius disks accumulate; check the live price page | Accepted: volume lifecycle with `retain` + `cleanup_after_s`; W0 checks `nebius.com/spot-prices` first | A4, B0, B3 |
+| M6 | CoreWeave 7 min is a node maximum; workload can be gone after ≈ 150 s | Accepted: deferred until warning, cordon and deadline are separate times | B0, B3 |
+| M7 | Zero-delay loop / stale burst rates | Accepted: positive-progress depletion and resume events, rates dirtied at each, immediate transition below ε | C3 rules 2–3 |
+| M7 | Integrate actual moved bytes across latency expiry, completion, cancel, idle | Accepted | C3 rule 1 |
+| M7 | Delivered ≤ base at zero tokens | Accepted as an invariant with a test | C3 rule 4 |
+| M7 | Speculative reallocation with several empty edges needs feasibility | Accepted, with a choice: the speculative rule is removed; modes depend only on bucket state, so each event's allocation is one fill with fixed capacities and is feasible by construction; a 1 s resume hysteresis bounds the event count | C3 rules 3, 5 |
+| M7 | Migration estimates and kill-deadline admission must see depletion; read-only snapshots | Accepted: piecewise estimate used by admission (labelled approximation for multi-flow shares); `bucket_level_at` | C3 rules 6–7 |
+| M7 | Tests: shared RX edge, completion/cancel at depletion, NIC reuse | Accepted | C3 tests, R2a |
+| M7 | D = 300 s and full warm-start credit are assumptions; c5 does not calibrate g6e | Accepted; labelled in C1, C2, Q4, Q5 | C1, C2 |
+| M8 | Reconciliation double count | Accepted: one total, each item once | §4.2 |
+| M8 | `final_bill_split` needs no new rule for price steps | Accepted: stays v1 | §4.2 |
+| M8 | Signed fleet-only settlement contract; `ts_replica` version; mixed-version merge/backfill | Accepted: signed `ts_fleet.cost_commitment_usd`; `ts_replica` stays v1; per-run schema ids, upgrade only by re-execution/backfill, loaders refuse mixed concatenation | §4.2 |
+| M8 | ∫p ratios can't rebill; rebill losslessly or disable | Accepted, with a choice: disabled outside constant prices; a lossless rebill only after a real sibling matches across a price step and a daily boundary | §4.3, P4 |
+| M8 | Disable dominance pruning until proven | Accepted: disabled outside `discount` with spot/on-demand only (P3a, wave 1) | §4.3 |
+| M9 | Integration gates and WP reorder | Accepted: G-ID gate; P3a before replay planning; R-RES before R3; R5a before R5b; R2a gates R6; one replay sibling before any rebill shortcut; legacy burstable fixture with the bucket golden | Part 5 |
+
+## Minor
+
+| Finding | Response |
+|---|---|
+| "A 1 kB response per request is about $0.09 per **thousand** requests, or $90 per million" | **Not accepted; the arithmetic is off by 10^3.** 1,000 requests × 1 kB = 1 MB = 0.001 GB → $0.00009 per thousand; 10^6 × 1 kB = 1 GB → **$0.09 per million**, as rev. 1 said. The A0 row now shows the arithmetic |
+| 1 GB/s inter-AZ one-way already $72/h; "×2 each way" ambiguous | Accepted (same number, clearer wording): $0.01/GB on each endpoint = $0.02/GB per one-way byte → $72/h (A0, A5) |
+| EKS is 5.4% of one $1.861/h instance | Accepted: rev. 1's "< 0.3%" was wrong for EKS; A0 now gives 5.4% of one instance, ≈ 0.9% for 6 g6e.xlarge |
+| NAT $6.30 × replacement rate | Accepted: ≈ $3.2/h ≈ 2% of the 6 × p5 spot fleet at h = 2/day (A0) |
+| EBS/IPv4 vs the spot denominator | Accepted: EBS ≈ 7.5% and IPv4 ≈ 0.7% of g6e.xlarge spot at a 60% discount (A0) |
+| MB/s vs Mbps; EBS volume lifecycle independent of VM uptime | Accepted: gp3 throughput keys renamed to MiB/s; volume lifecycle (`delete_on_termination` / `retain` + cleanup) (A4) |
+| S3 GET `$0.004/10k` = `$0.0004/1k` | Agreed, consistent; P1 pins the exact SKU, region and tier |
+| Pin archive version, digest, recipe, coverage; primary AWS FAQ; Google primary accelerator table; Azure Retail meters as price evidence only | Accepted: sidecar fields (A1.2, A1.4), P1 pins the verbatim FAQ, GCP adapter uses the primary table (B0), Azure meters are price evidence only until W0 (B0). Sources S43, S44, S47, S48 annotated |
