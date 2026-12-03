@@ -11,6 +11,13 @@ observed at 300 s ticks with the same spell / episode code as the trace. Trigger
 Losses outside a window come back after L0 = 150 s (relaunch latency inside one tick); losses
 inside a window come back at its end (T1 already includes the collector's relaunch latency).
 Regime clock runs on real time (SpotLab), whereas the fit excised m = 0 bins: a known mismatch.
+
+Rev. 3 scope of evidence (Codex G0-r2 majors): this is an in-sample consistency check (the same
+traces supply hazard fit and durations), at scale 1 only, on five marginal statistics. It cannot
+validate the trigger rule ("coupled" here couples to *live* simulated nodes, not the rejected
+virtual-slot rule) or the physical overlap mechanism. The `union` arm is a flawed prototype (a
+later window does not delay launches already queued for the old end; a launch due after L0 ignores
+a newer window) and is kept only for reproducibility, not as evidence.
 """
 import json, sys, os
 import numpy as np
@@ -23,7 +30,10 @@ t1 = json.load(open(T1))["sets"]
 
 def spell_samples(x, full_only):
     """T1 spells in seconds (censored included at their elapsed length)."""
-    s = int(np.argmax(x >= TARGET)); out = []; i = s + 1; n = len(x)
+    full = np.nonzero(x >= TARGET)[0]
+    if len(full) == 0:
+        return []
+    s = int(full[0]); out = []; i = s + 1; n = len(x)
     while i < n:
         if x[i] < x[i - 1]:
             ok = (x[i - 1] >= TARGET) or not full_only
@@ -49,7 +59,10 @@ OBS_DAYS = {"us-east-1f": 12.7, "us-east-2a": 17.8, "us-west-2c": 17.8}
 
 
 def trace_stats(x):
-    s = int(np.argmax(x >= TARGET)); y = x[s:]
+    full = np.nonzero(x >= TARGET)[0]
+    if len(full) == 0:  # never at target: whole trace is below target, no spells
+        return dict(below=1.0, zero=float(np.mean(x == 0)), ep_day=0.0, spells_day=0.0, spell_med=np.nan)
+    s = int(full[0]); y = x[s:]
     n, i = len(y), 1
     spells, ep = [], 0
     while i < n:

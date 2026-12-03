@@ -1,4 +1,4 @@
-"""Rev. 2 fit: launch-unavailability spells T1 (time from a loss to the first count increase).
+"""Rev. 3 fit: T1 spells = time to observed net recovery (first net drop -> first net count increase).
 
 Usage: .venvs/tools/bin/python -I docs/design/availability_fit/t1fit.py data/raw/skypilot-repo [out.json]
 
@@ -14,6 +14,10 @@ uniform in (t_{j-1}, t_j]; with K = j - i the delay D has P(K = k | D = d) = ten
 P(K = k) = G(k+1) - 2 G(k) + G(k-1), G(x) = ∫_0^{xΔ} F(u) du / Δ (exact, sums to 1 over k >= 0).
 K = 0 (relaunch in the same bin) is masked by net counting, so the likelihood is truncated to
 K >= 1. Censored spell with k ticks elapsed: P(K > k) / P(K >= 1).
+G is evaluated with the analytic lognormal partial integral (rev. 3; rev. 2's 64-panel trapezoid
+over [0, x] was too coarse for the second differences and biased sigma upward, Codex G0-r2 C1):
+  int_0^T F(u) du = T Phi(z) - exp(mu + sigma^2/2) Phi(z - sigma),  z = (ln T - mu) / sigma.
+Empirical median / mean CIs: 4,000 nonparametric bootstrap resamples of spells.
 Also: verification of the E1 claims of the adversarial review (C1, M1).
 """
 import json, sys, glob, os
@@ -81,12 +85,14 @@ def e1_episodes(x, target):
     return out
 
 
-def G(x, mu, sg, gap, ngrid=64):
-    """∫_0^{x gap} F(u) du / gap for array x >= 0 (lognormal F), Simpson on [0, x]."""
-    x = np.asarray(x, float)
-    t = np.linspace(0, 1, ngrid + 1)[None, :] * x[:, None]  # in ticks
-    F = stats.lognorm.cdf(np.maximum(t, 1e-12) * gap, sg, scale=np.exp(mu))
-    return np.trapezoid(F, t, axis=1)
+def G(x, mu, sg, gap):
+    """int_0^{x gap} F(u) du / gap for array x >= 0 (lognormal F), analytic."""
+    T = np.asarray(x, float) * gap
+    out = np.zeros_like(T)
+    pos = T > 0
+    z = (np.log(T[pos]) - mu) / sg
+    out[pos] = T[pos] * stats.norm.cdf(z) - np.exp(mu + sg * sg / 2) * stats.norm.cdf(z - sg)
+    return out / gap
 
 
 def pk(k, mu, sg, gap):
@@ -131,7 +137,7 @@ def km_median(ks, cens, gap):
     return float("inf")
 
 
-def describe(name, sp, gap, nboot=200):
+def describe(name, sp, gap, nboot=1000, nemp=4000):
     ks = np.array([s[0] for s in sp], float); cens = np.array([s[1] for s in sp])
     mu, sg = fit(ks, cens, gap)
     bs = []
@@ -140,22 +146,32 @@ def describe(name, sp, gap, nboot=200):
         bs.append(fit(ks[ix], cens[ix], gap))
     bs = np.array(bs)
     ln = stats.lognorm(sg, scale=np.exp(mu))
+    comp = ks[~cens] * gap; allv = ks * gap      # completed only / censored at elapsed (lower bound)
+    eb = rng.integers(0, len(allv), (nemp, len(allv)))
+    ebc = rng.integers(0, len(comp), (nemp, len(comp)))
+    ci = lambda v: [float(q) for q in np.percentile(v, [2.5, 97.5])]
     rec = dict(n=int(len(ks)), censored=int(cens.sum()), mu=float(mu), sigma=float(sg),
-               median_s=float(ln.median()), mean_s=float(ln.mean()), p90_s=float(ln.ppf(0.9)),
+               ln_median_s=float(ln.median()), ln_mean_s=float(ln.mean()), ln_p90_s=float(ln.ppf(0.9)),
+               ln_p_gt_13h=float(ln.sf(13 * 3600)),
                km_median_s=float(km_median(ks, cens, gap)),
-               emp_median_s=float(np.median(ks[~cens]) * gap), emp_mean_s=float(ks[~cens].mean() * gap),
-               emp_p90_s=float(np.quantile(ks[~cens], 0.9) * gap), emp_max_s=float(ks.max() * gap),
-               mu_ci=[float(v) for v in np.percentile(bs[:, 0], [2.5, 97.5])],
-               sigma_ci=[float(v) for v in np.percentile(bs[:, 1], [2.5, 97.5])],
-               median_ci_s=[float(np.exp(v)) for v in np.percentile(bs[:, 0], [2.5, 97.5])],
-               mean_ci_s=[float(np.percentile(np.exp(bs[:, 0] + bs[:, 1] ** 2 / 2), q)) for q in (2.5, 97.5)],
+               emp_median_s=float(np.median(allv)), emp_median_ci_s=ci(np.median(allv[eb], axis=1)),
+               emp_mean_completed_s=float(comp.mean()), emp_mean_completed_ci_s=ci(comp[ebc].mean(axis=1)),
+               emp_mean_with_censored_s=float(allv.mean()), emp_mean_with_censored_ci_s=ci(allv[eb].mean(axis=1)),
+               emp_p90_s=float(np.quantile(allv, 0.9)), emp_max_s=float(allv.max()),
+               emp_p_gt_13h=float(np.mean(allv > 13 * 3600)), emp_p_le_5min=float(np.mean(allv <= 300)),
+               mu_ci=ci(bs[:, 0]), sigma_ci=ci(bs[:, 1]),
+               ln_median_ci_s=[float(np.exp(v)) for v in np.percentile(bs[:, 0], [2.5, 97.5])],
+               ln_mean_ci_s=ci(np.exp(bs[:, 0] + bs[:, 1] ** 2 / 2)),
                samples_s=[float(k * gap) for k, c in zip(ks, cens) if not c],
                censored_s=[float(k * gap) for k, c in zip(ks, cens) if c])
-    print(f"{name:28s} n={rec['n']:3d} cens={rec['censored']} | LN mu={mu:.3f} [{rec['mu_ci'][0]:.2f},{rec['mu_ci'][1]:.2f}] "
-          f"sigma={sg:.3f} [{rec['sigma_ci'][0]:.2f},{rec['sigma_ci'][1]:.2f}] median={rec['median_s']:.0f}s "
-          f"[{rec['median_ci_s'][0]:.0f},{rec['median_ci_s'][1]:.0f}] mean={rec['mean_s']:.0f}s "
-          f"[{rec['mean_ci_s'][0]:.0f},{rec['mean_ci_s'][1]:.0f}] p90={rec['p90_s']:.0f}s | "
-          f"emp med={rec['emp_median_s']:.0f} mean={rec['emp_mean_s']:.0f} p90={rec['emp_p90_s']:.0f} max={rec['emp_max_s']:.0f} KM med={rec['km_median_s']:.0f}")
+    r = rec
+    print(f"{name:28s} n={r['n']:3d} cens={r['censored']} | LN mu={mu:.3f} [{r['mu_ci'][0]:.2f},{r['mu_ci'][1]:.2f}] "
+          f"sigma={sg:.3f} [{r['sigma_ci'][0]:.2f},{r['sigma_ci'][1]:.2f}] med={r['ln_median_s']:.0f} mean={r['ln_mean_s']:.0f} "
+          f"[{r['ln_mean_ci_s'][0]:.0f},{r['ln_mean_ci_s'][1]:.0f}] p90={r['ln_p90_s']:.0f} P>13h={r['ln_p_gt_13h']:.3f} | "
+          f"emp med={r['emp_median_s']:.0f} [{r['emp_median_ci_s'][0]:.0f},{r['emp_median_ci_s'][1]:.0f}] "
+          f"mean(compl)={r['emp_mean_completed_s']:.0f} [{r['emp_mean_completed_ci_s'][0]:.0f},{r['emp_mean_completed_ci_s'][1]:.0f}] "
+          f"mean(+cens)={r['emp_mean_with_censored_s']:.0f} [{r['emp_mean_with_censored_ci_s'][0]:.0f},{r['emp_mean_with_censored_ci_s'][1]:.0f}] "
+          f"p90={r['emp_p90_s']:.0f} max={r['emp_max_s']:.0f} P>13h={r['emp_p_gt_13h']:.3f} P<=5min={r['emp_p_le_5min']:.3f} KM med={r['km_median_s']:.0f}")
     return rec
 
 
@@ -214,7 +230,7 @@ sp32 = []
 for p in sorted(glob.glob(f"{ROOT}/preemption/1-node/aws-04-22-2023/*.json")):
     x, gap = load(p)
     sp32 += t1_spells(x, 1)
-res["sets"]["corroboration:skypilot_1node_2023-04_v100"] = describe("1-node V100 (32 s)", sp32, 32.0, nboot=100)
+res["sets"]["corroboration:skypilot_1node_2023-04_v100"] = describe("1-node V100 (32 s)", sp32, 32.0)
 
 if OUT:
     json.dump(res, open(OUT, "w"), indent=1)

@@ -1,8 +1,17 @@
+=== Review checks on E1 (C1, M1) ===
+us-east-1f: E1 1-drop median 20 min (n=16), >=2-drop median 70 min (n=36)
+us-east-2a: E1 1-drop median 10 min (n=26), >=2-drop median 75 min (n=9)
+us-west-2c: E1 1-drop median 15 min (n=33), >=2-drop median 50 min (n=57)
+pooled Spearman(E1, n_drops) = 0.718 p=2.5e-29; 1-drop med 600 mean 1488 (n=75); >=2 med 3450 mean 13309 (n=102), MWU p=1.7e-17
+>1 increase: 99/177; relapse: 25/177; relapse among 10 longest: 8
+E1 mean 8300 p90 11040 med 1800 | first-increase-in-episode mean 3741 p90 6420 med 1500
+longest E1 101.67 h (us-east-2a): first increase at 0.92 h, increases 14, drops 11
+
 === T1 spells, 4-node preemption trace (300 s) ===
-skypilot:us-east-1f          n= 74 cens=1 | LN mu=7.673 [7.28,8.01] sigma=1.671 [1.12,2.00] median=2149s [1446,3010] mean=8676s [3278,15233] p90=18284s | emp med=1800 mean=9205 p90=10380 max=246000 KM med=1800
-skypilot:us-east-2a          n= 46 cens=1 | LN mu=6.908 [6.54,7.30] sigma=1.266 [0.96,1.56] median=1001s [692,1485] mean=2230s [1322,3786] p90=5068s | emp med=600 mean=9287 p90=8160 max=310500 KM med=600
-skypilot:us-west-2c          n=104 cens=0 | LN mu=7.475 [7.30,7.67] sigma=0.964 [0.81,1.09] median=1764s [1475,2138] mean=2806s [2239,3533] p90=6063s | emp med=1950 mean=2838 p90=5520 max=20700 KM med=1800
-pooled (4-node)              n=224 cens=2 | LN mu=7.418 [7.27,7.62] sigma=1.718 [1.09,1.79] median=1666s [1434,2031] mean=7284s [2869,8186] p90=15056s | emp med=1800 mean=6239 p90=7200 max=310500 KM med=1800
+skypilot:us-east-1f          n= 74 cens=1 | LN mu=7.650 [7.28,7.99] sigma=1.546 [1.14,1.94] med=2101 mean=6938 [3579,14480] p90=15231 P>13h=0.022 | emp med=1800 [1500,2850] mean(compl)=9205 [3768,17688] mean(+cens)=9839 [4184,17919] p90=14070 max=246000 P>13h=0.054 P<=5min=0.054 KM med=1800
+skypilot:us-east-2a          n= 46 cens=1 | LN mu=6.802 [6.05,7.32] sigma=1.671 [1.03,2.51] med=900 mean=3632 [1485,11931] p90=7655 P>13h=0.009 | emp med=600 [600,1500] mean(compl)=9287 [1687,23493] mean(+cens)=9098 [1689,23407] p90=7950 max=310500 P>13h=0.022 P<=5min=0.087 KM med=600
+skypilot:us-west-2c          n=104 cens=0 | LN mu=7.475 [7.29,7.67] sigma=0.964 [0.82,1.09] med=1764 mean=2808 [2274,3458] p90=6070 P>13h=0.000 | emp med=1950 [1500,2700] mean(compl)=2838 [2241,3516] mean(+cens)=2838 [2270,3516] p90=5520 max=20700 P>13h=0.000 P<=5min=0.029 KM med=1800
+pooled (4-node)              n=224 cens=2 | LN mu=7.427 [7.25,7.59] sigma=1.326 [1.11,1.54] med=1680 mean=4049 [2956,5616] p90=9194 P>13h=0.006 | emp med=1800 [1500,2100] mean(compl)=6239 [3247,10308] mean(+cens)=6437 [3488,10531] p90=7200 max=310500 P>13h=0.022 P<=5min=0.049 KM med=1800
 T1 vs drops-in-spell: Spearman 0.410 p=2.1e-10; 1-drop med 600 (n=106) vs >=2 med 2400 (n=116)
 T1 start full med 1500 (n=177) vs depleted med 3300 (n=45), MWU p=0.035
 Kruskal-Wallis T1 across AZs p=0.023
@@ -11,7 +20,5 @@ Kruskal-Wallis T1 across AZs p=0.023
   LOAO us-west-2c: held-out med 1950 vs others 1500, MWU p=0.57
 
 === Corroboration: 1-node preemption traces (T1 = zero-run) ===
-1-node V100 (32 s)           n=202 cens=2 | LN mu=7.339 [7.14,7.51] sigma=1.504 [1.36,1.68] median=1540s [1260,1832] mean=4771s [3630,6406] p90=10581s | emp med=1424 mean=4891 p90=8458 max=73824 KM med=1472
-wrote /tmp/claude-1001/-home-agent-workspace-spot-lab/58217ccd-7513-5307-bba4-d16a28d31bc3/scratchpad/avail/t1fit.json
-
-[exited with code 0]
+1-node V100 (32 s)           n=202 cens=2 | LN mu=7.315 [7.12,7.53] sigma=1.487 [1.33,1.64] med=1503 mean=4540 [3207,6280] p90=10106 P>13h=0.010 | emp med=1424 [1088,1776] mean(compl)=4891 [3392,6611] mean(+cens)=4908 [3485,6629] p90=8790 max=73824 P>13h=0.030 P<=5min=0.168 KM med=1472
+wrote results/t1fit.json
