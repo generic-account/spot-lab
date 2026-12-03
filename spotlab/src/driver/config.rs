@@ -186,7 +186,8 @@
 //! * `per_client_gbps`: cap on each instance's weight-load (`wl:`) flow. `"catalog"` reads the
 //!   instance type's optional provider-catalog `weight_source_gbps`, else 48 Gbps
 //!   ([`DEFAULT_WEIGHT_SOURCE_GBPS`]). The flow's cap is min(per-client, catalog
-//!   `single_flow_gbps.ip` × parallel streams, deser rate if streaming), × transport efficiency;
+//!   `single_flow_gbps.ip` × parallel streams, deser rate ÷ replicas per instance if streaming:
+//!   one shared fetch, one deserialized copy per replica), × transport efficiency;
 //!   the node NIC's total and IP sub-cap edges bound it further.
 //! * `aggregate_gbps`: capacity of one shared store edge every `wl:` flow crosses. `"inf"` = no
 //!   shared bottleneck (S3-like object store); a number models a provisioned shared store

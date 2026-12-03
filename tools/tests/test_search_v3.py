@@ -688,6 +688,34 @@ def test_rebill_row_prices():
     assert math.isclose(out["usd_per_completed_unit"], out["cost"] / 100.0)
 
 
+def test_rebill_row_rescales_daily_blocks():
+    """Σ daily[].cost = cost must survive re-billing (the daily-sum invariant)."""
+    table = {"policy": "drain", "aggregated": {"instance_type": "p5.48xlarge", "tp": 4, "ep": 1, "replicas": 6,
+                                                "spot_fraction": 1.0, "standby": 0}}
+    cfg = {"provider": str(ROOT / "providers/aws.toml"), "environment": {"discount": 0.6}, "candidate": table}
+    c = 12.0 * 3 * 55.04 * 0.4
+    rep = _ff_row(table, c, 3, 3)
+    rep["daily"] = json.dumps([{"day": 0, "cost": 0.25 * c, "n_counted": 10, "n_slo": {"interactive": 9}, "partial": False},
+                               {"day": 1, "cost": 0.75 * c, "n_counted": 30, "n_slo": {"interactive": 27}, "partial": True}])
+    sib = dict(table, policy="replay", aggregated=dict(table["aggregated"], spot_fraction=1 / 3))
+    out = FR.rebill_row(rep, cfg, "sib", sib)
+    days = json.loads(out["daily"])
+    assert math.isclose(sum(b["cost"] for b in days), out["cost"], rel_tol=1e-12)
+    assert math.isclose(days[0]["cost"] / days[1]["cost"], 1 / 3, rel_tol=1e-12)
+    assert days[0]["n_slo"] == {"interactive": 9}  # serving columns unchanged
+
+
+def test_rebill_row_total_treats_refunded_as_a_credit():
+    table = {"policy": "drain", "aggregated": {"instance_type": "p5.48xlarge", "tp": 4, "ep": 1, "replicas": 6,
+                                                "spot_fraction": 1.0, "standby": 0}}
+    cfg = {"provider": str(ROOT / "providers/aws.toml"), "environment": {"discount": 0.6}, "candidate": table}
+    rep = _ff_row(table, 100.0, 3, 3)
+    rep["bill_refunded"] = 10.0
+    rep["bill_total"] = rep["cost"] = 90.0
+    out = FR.rebill_row(rep, cfg, "sib", dict(table, policy="replay"))
+    assert math.isclose(out["bill_total"], 90.0) and math.isclose(out["cost"], 90.0)
+
+
 def _bin():
     for root in (ROOT, main_checkout(ROOT)):
         b = root / "bin/spotlab-run"

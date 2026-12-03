@@ -282,6 +282,17 @@ def test_robustness_table():
     assert not t.set_index("alternative").loc["notice_lead_s=0", "decision_agrees"]
 
 
+def test_robustness_without_alternatives_is_insufficient():
+    """A headline cell with no alternative runs must not report robust = True (vacuous "all")."""
+    df = _ledger({"a": 100.0, "b": 110.0}, {"a": 150.0, "b": 120.0}, noise=0.0)
+    fail = df["mode"] == "long_horizon"
+    df.loc[fail, "meta_headline_cell"] = "E"
+    df.loc[fail, "meta_robustness_alt"] = ""
+    t = E.robustness_table(df, SLO, 0.9, resamples=100)
+    assert len(t) == 1 and t.robust.iloc[0] is None and t.status.iloc[0] == "insufficient"
+    assert "no robustness alternatives" in t.note.iloc[0]
+
+
 def test_robustness_alternative_reuses_baseline_failure_free():
     """Finding 4: alternative cells have no failure-free runs of their own (their meta_ff_cell
     has none); c_A must come from the baseline's failure-free cell."""
@@ -296,7 +307,7 @@ def test_robustness_alternative_reuses_baseline_failure_free():
     assert E.regret(df, "E_alt", SLO, 0.9, resamples=50).c_A is None  # the bug without ff_cells
     t = E.robustness_table(df, SLO, 0.9, resamples=100).set_index("alternative")
     assert t.loc["victim=count", "c_A"] == "a" and t.loc["victim=count", "c_F"] == "b"
-    assert t.loc["victim=count", "regret"] > 0 and t.robust.all()
+    assert t.loc["victim=count", "regret"] > 0 and t.robust.all() and (t.status == "ok").all()
 
 
 def test_incomplete_candidate_excluded_and_flagged():

@@ -11,7 +11,8 @@ tokens, histograms), bill re-priced per instance class:
   type's on-demand price and a spot instance on-demand × (1 − discount);
 * standby instances (bill item ``standby``): scaled by the standby price ratio (standby market
   ``spot`` by default; the standby count and market are part of the serving identity);
-* transfer: unchanged (same flows).
+* transfer: unchanged (same flows);
+* ``daily[].cost``: scaled by the row's cost ratio (so Σ daily cost = cost still holds).
 
 Every billed instance of a failure-free run is billed over the same window, so the ratio is exact
 up to floating-point summation order (acceptance test: tools/tests/test_search_v3.py runs one
@@ -102,11 +103,24 @@ def rebill_row(row: pd.Series, cfg: dict, sib_key: str, sib_table: dict) -> dict
             out[f"bill_{k}"] = float(row[f"bill_{k}"]) * fa
     if "bill_standby" in out:
         out["bill_standby"] = float(row["bill_standby"]) * fs
-    items = [k for k in BILL_KEYS if k != "total"]
-    out["bill_total"] = sum(float(out.get(f"bill_{k}", 0.0) or 0.0) for k in items)
+    # total = serving + idle + standby + startup + noticed − refunded (+ transfer when itemized),
+    # the Rust bill's rule (spotlab-core provider/billing.rs): `refunded` is a credit.
+    items = [k for k in BILL_KEYS if k not in ("total", "refunded")]
+    out["bill_total"] = (sum(float(out.get(f"bill_{k}", 0.0) or 0.0) for k in items)
+                         - float(out.get("bill_refunded", 0.0) or 0.0))
     # bill.total includes transfer when itemized (ledger.summary_columns rule).
     itemized = bool(row.get("bill_transfer", 0.0)) or float(row.get("cost", 0.0)) == float(row.get("bill_total", 0.0))
     out["cost"] = out["bill_total"] if itemized else out["bill_total"] + float(row.get("transfer_cost", 0.0) or 0.0)
+    # Daily blocks: every billed instance of a failure-free run is billed over the same window,
+    # so each day's cost scales by the run's cost ratio (keeps Σ daily cost = cost).
+    if isinstance(row.get("daily"), str):
+        c0 = float(row.get("cost", 0.0) or 0.0)
+        f = out["cost"] / c0 if c0 > 0 else (1.0 if out["cost"] == 0 else math.nan)
+        days = json.loads(row["daily"])
+        for b in days:
+            if "cost" in b:
+                b["cost"] = float(b["cost"] or 0.0) * f
+        out["daily"] = json.dumps(days, separators=(",", ":"))
     for key, col in (("usd_per_completed_unit", "completed_units"), ("usd_per_delivered_token", "delivered_tokens")):
         if col in out and out[col]:
             out[key] = out["cost"] / float(out[col])

@@ -480,7 +480,7 @@ pending (unbilled) → running (billed) → boot (const) → weight load (flow) 
 
 **NIC terms** from the catalog: sustained types have fixed capacities; burstable types run at the burst rate for D seconds from launch, then baseline (scheduled capacity change; refill ignored, [T2] token bucket). Per-flow caps are single-flow limit × parallel streams. `transport_efficiency` scales every capacity.
 
-**Weight source:** an external endpoint with a **per-client** cap (`"catalog"` default: the catalog's per-type figure, else 48 Gbps) and an optional **aggregate** shared-store cap (`"inf"` default = S3-like; a number models FSx/EFS/NFS/registry and is a sweep axis). With S3, concurrent replacements on different instances contend only at shared NICs. Loader `streaming` (default) caps the flow at the deserialization rate; `download_then_deser` is sequential. [T2] peer loading.
+**Weight source:** an external endpoint with a **per-client** cap (`"catalog"` default: the catalog's per-type figure, else 48 Gbps) and an optional **aggregate** shared-store cap (`"inf"` default = S3-like; a number models FSx/EFS/NFS/registry and is a sweep axis). With S3, concurrent replacements on different instances contend only at shared NICs. One fetch per instance; deserialization (host → GPU, instance aggregate) moves one copy per replica, so loader `streaming` (default) caps the flow at deser ÷ replicas per instance and `download_then_deser` adds k · bytes / deser. [T2] peer loading.
 
 **Traffic classes:**
 

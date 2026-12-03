@@ -184,8 +184,12 @@ pub fn build_driver(
         cluster.validate()?;
         // Weight load: ONE fetch per instance (one replica's resident weights, shared by every
         // replica on it), capped per flow by the per-client source rate and the single-flow
-        // limit × parallel streams, then deserialization.
+        // limit × parallel streams, then deserialization. Deserialization (host → GPU, the
+        // instance-aggregate `deser_gbps`) moves one full copy per replica: an instance hosting
+        // k = replicas_per_instance replicas puts k copies into GPU memory, so the streaming
+        // flow is capped at deser / k and download-then-deser takes k · bytes / deser.
         let bytes = cluster.resident_weight_bytes(&model);
+        let k_copies = f64::from(p.rpi.max(1));
         let streams = cfg.network.parallel_streams.resolve(bytes);
         let (per_client_gbps, per_client_from) =
             wsrc.per_client_gbps.resolve(ty.weight_source_gbps);
@@ -198,10 +202,10 @@ pub fn build_driver(
         let deser_s = match cfg.network.loader.as_str() {
             // Download and host→GPU copy overlap: the load runs at min(network, deser).
             "streaming" => {
-                cap = cap.min(deser_rate);
+                cap = cap.min(deser_rate / k_copies);
                 0.0
             }
-            "download_then_deser" => bytes as f64 / deser_rate,
+            "download_then_deser" => k_copies * bytes as f64 / deser_rate,
             l => {
                 return Err(format!(
                     "network.loader {l:?}: \"streaming\" or \"download_then_deser\""
@@ -215,6 +219,7 @@ pub fn build_driver(
         let idle_rate = cap.min(aggregate).min(nic_at_launch).min(ip_cap);
         weight_load.push(json!({
             "role": role.to_string(), "bytes": bytes, "loader": cfg.network.loader,
+            "replicas_per_instance": p.rpi, "deser_bytes": k_copies * bytes as f64,
             "parallel_streams": streams, "flow_cap_bytes_per_s": cap,
             "per_client_bytes_per_s": per_client, "per_client_from": per_client_from,
             // null = no shared store edge ("inf").

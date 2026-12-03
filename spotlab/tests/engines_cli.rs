@@ -325,6 +325,38 @@ process = { name = "scripted", events = [ { event_id = 5, t_s = 20.0, pool = "p5
     cleanup(&dir);
 }
 
+/// Deserialization moves one full copy per replica: a p5.48xlarge hosting 4 TP2 replicas puts
+/// 4 copies into GPU memory, so its streaming weight load (one shared fetch) is capped at a
+/// quarter of the instance-aggregate deser rate and takes 4x as long as one TP8 replica's.
+#[test]
+fn weight_load_deserializes_one_copy_per_replica() {
+    let dir = tmp("wl_rpi");
+    let engine = format!("hardware = \"h100\"\nkv_blocks = 4000\n{SCHED}");
+    // 64 streams x 5 Gbps and 400 Gbps per client: only the 5 GB/s deser rate binds.
+    let net = "weight_source = { per_client_gbps = 400 }\ndeser_gbps = 40\nparallel_streams = 64";
+    let mut idle = Vec::new();
+    for (tp, rpi) in [(8u32, 1u32), (2, 4)] {
+        let cand = format!(
+            "[candidate.aggregated]\ninstance_type = \"p5.48xlarge\"\ntp = {tp}\nreplicas = {rpi}\n\
+             spot_fraction = 1.0"
+        );
+        let out = dir.join(format!("tp{tp}"));
+        run(&config(&dir, &engine, &cand, net, NO_EVENTS), &out);
+        let m = json(&out.join("manifest.json"));
+        let wl = &m["components"]["weight_load"][0];
+        assert_eq!(wl["replicas_per_instance"], rpi, "tp{tp}");
+        let bytes = wl["bytes"].as_f64().unwrap();
+        assert!((wl["deser_bytes"].as_f64().unwrap() - f64::from(rpi) * bytes).abs() < 1.0);
+        let cap = wl["flow_cap_bytes_per_s"].as_f64().unwrap();
+        assert!(cap <= 5e9 / f64::from(rpi) + 1.0, "tp{tp}: flow cap {cap} above deser / k");
+        idle.push((bytes, wl["idle_load_s"].as_f64().unwrap()));
+    }
+    // Same one-replica bytes; 4 copies through the same deser rate take 4x as long.
+    assert!((idle[0].0 - idle[1].0).abs() < 1.0);
+    assert!((idle[1].1 / idle[0].1 - 4.0).abs() < 1e-9, "{idle:?}");
+    cleanup(&dir);
+}
+
 fn refstats(cfg: &Path, out: &Path, h: &str, d: &str) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_spotlab-refstats"))
         .arg(cfg)
