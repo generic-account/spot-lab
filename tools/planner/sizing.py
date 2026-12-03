@@ -240,6 +240,8 @@ def size(spec_path: Path, opts: P.Options, run_fn: RunFn, *, n_cap: int = 1, max
     """Runs the sizing loop and writes ``<opts.out>/sizing.json``."""
     o = P.Options(**{**opts.__dict__, "stage": "shapes", "sizing": None})
     doc = P.plan(spec_path, o)
+    # The shapes stage resolves calibration.json on its copy of the options.
+    opts.calibrated_rate = o.calibrated_rate
     spec = P.load_spec(spec_path, opts.root)
     ctx = P.build_context(spec, opts)
     shapes, _ = P.shape_table(spec, ctx)

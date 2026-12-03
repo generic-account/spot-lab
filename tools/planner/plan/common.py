@@ -90,6 +90,7 @@ class Options:
     stage: str = "main"
     sizing: Optional[Path] = None
     spotlab_bin: Optional[Path] = None
+    allow_pending_rust: bool = False
 
 
 # ------------------------------------------------------------------------------ spec
@@ -120,6 +121,13 @@ def load_spec(path: Path, root: Optional[Path] = None) -> dict:
     for m in modes:
         if m not in MODES:
             raise PlanError(f"unknown run mode {m!r}")
+    if "fixed_concurrency" in spec["workload"]:
+        raise PlanError("declare fixed concurrency in [frontier].concurrency")
+    if "frontier" in spec:
+        from .frontier import Frontier
+
+        Frontier.read(spec)
+        modes = []
     failure = [m for m in modes if m != "failure_free"]
     if failure and "environment" not in spec:
         raise PlanError("[environment] is required unless modes = ['failure_free']")
@@ -177,6 +185,8 @@ def options_dict(opts: Options) -> dict:
         v = getattr(opts, k)
         if v is not None:
             d[k] = str(Path(v).resolve())
+    if opts.stage == "frontier":
+        d.update(stage=opts.stage, allow_pending_rust=opts.allow_pending_rust)
     return d
 
 

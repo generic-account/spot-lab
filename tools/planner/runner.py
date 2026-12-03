@@ -579,6 +579,8 @@ class Runner:
         if not pj.exists() and (Path(opts.plan_dir) / "shapes.json").exists():
             pj = Path(opts.plan_dir) / "shapes.json"  # `size` before the main plan (search-v3 §3.11)
         self.plan_summary = json.loads(pj.read_text())
+        if self.plan_summary.get("stage") == "frontier":
+            opts.outputs = OUT.frontier_level(opts.outputs)
         po = self.plan_summary.get("options") or {}
         self.root = _local_root(opts.root, po.get("root"), repo_root, "providers")
         self.data_root = _local_root(opts.data_root, po.get("data_root"),
@@ -689,8 +691,9 @@ class Runner:
                 entry["warning"] = f"candidate_id {m.get('candidate_id')} != planner candidate_key {meta.get('candidate_key')}"
             status = m.get("status", "ok")
             if status == "ok" and meta.get("mode") == "failure_free":
-                s = json.loads((r.work / "summary.json").read_text())
-                status = runtime_infeasible(s) or "ok"
+                if "frontier" not in meta:
+                    s = json.loads((r.work / "summary.json").read_text())
+                    status = runtime_infeasible(s) or "ok"
                 if status == "ok":
                     executed = r.work / ("relocated.toml" if r.original_config is not None else "run.toml")
                     if executed.is_file():
@@ -750,7 +753,7 @@ class Runner:
 
     def _skip_infeasible(self, line: dict, index: Dict[str, dict]) -> bool:
         meta = line["meta"]
-        if meta["mode"] == "failure_free":
+        if meta["mode"] == "failure_free" or "frontier" in meta:
             return False
         for e in index.values():
             em = e.get("meta") or {}

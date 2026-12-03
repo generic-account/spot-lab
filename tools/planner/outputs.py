@@ -55,6 +55,12 @@ def outputs_args(level: Optional[str]) -> List[str]:
     return [] if check_level(level) is None else ["--outputs", level]
 
 
+def frontier_level(level: Optional[str]) -> str:
+    if check_level(level) == "minimal":
+        raise ValueError("frontier mode requires --outputs standard or full for per-request latency")
+    return level or "standard"
+
+
 def _load_obj(p: Path) -> dict:
     """A JSON file that must hold an object (ValueError otherwise, incl. unparsable)."""
     o = json.loads(Path(p).read_text())

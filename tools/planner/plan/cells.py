@@ -40,6 +40,8 @@ class Cell:
     ec_hazard: bool = False
     # Robustness alternatives: the baseline cell's environment for the failure-free sections.
     ff_environment: Optional[dict] = None
+    load: Optional[dict] = None
+    workload: Optional[dict] = None
 
     def env_section(self) -> dict:
         """run.v2 [environment] for failure runs (process + all scalar axes)."""
@@ -68,12 +70,17 @@ class Cell:
 
     @property
     def key(self) -> str:
-        return id_of(self.sections(False))
+        s = self.sections(False)
+        if self.load is not None:
+            s["frontier"] = self.load
+        return id_of(s)
 
     def ff_key(self, t_end: float) -> str:
         s = self.sections(True)
         s["provider"] = self.base_provider or self.provider
         s["t_end_s"] = float(t_end)
+        if self.load is not None:
+            s["frontier"] = self.load
         return id_of(s)
 
     @property

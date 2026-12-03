@@ -52,6 +52,7 @@ def _plan_opts(a) -> P.Options:
         refstats_horizon_s=a.refstats_horizon_days * 86400.0,
         stage=getattr(a, "stage", "main"), sizing=Path(a.sizing).resolve() if getattr(a, "sizing", None) else None,
         spotlab_bin=Path(a.spotlab_bin).resolve() if getattr(a, "spotlab_bin", None) else None,
+        allow_pending_rust=getattr(a, "allow_pending_rust", False),
     )
 
 
@@ -139,8 +140,10 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("plan", help="experiment.v2/v3 → candidates.parquet + run.v2 TOMLs")
     plan_args(p)
-    p.add_argument("--stage", choices=("shapes", "main"), default="main",
-                   help="v3: 'shapes' writes shapes.parquet/shapes.json only (no runs)")
+    p.add_argument("--stage", choices=("shapes", "main", "frontier"), default="main",
+                   help="'shapes' writes v3 shapes only, 'frontier' expands the [frontier] load grid")
+    p.add_argument("--allow-pending-rust", action="store_true",
+                   help="emit frontier concurrency runs using the pending [workload].fixed_concurrency key")
     p.add_argument("--sizing", help="v3 fleet.mode = 'headroom': sizing.json from `size`")
     p = sub.add_parser("size", help="v3: failure-free N_min per shape -> <out>/sizing.json (runs spotlab-run)")
     plan_args(p)
@@ -203,19 +206,32 @@ def main(argv=None) -> int:
 
     a = ap.parse_args(argv)
     if a.cmd == "plan":
-        s = P.plan(a.spec, _plan_opts(a))
+        try:
+            s = P.plan(a.spec, _plan_opts(a))
+        except P.PlanError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
         if a.stage == "shapes":
             print(shape_table_text(s))
             return 0
-        print(json.dumps({k: s[k] for k in ("experiment", "n_candidates", "n_feasible", "n_runs", "n_runs_by_mode",
-                                            "n_unsupported", "warnings")}, indent=1))
+        report = {k: s[k] for k in ("experiment", "n_candidates", "n_feasible", "n_runs", "n_runs_by_mode",
+                                   "n_unsupported", "warnings")}
+        if s.get("stage") == "frontier":
+            report["estimated_cpu_hours"] = s["frontier"]["estimated_cpu_hours"]
+        print(json.dumps(report, indent=1))
     elif a.cmd == "size":
         from . import sizing as SZ
 
         o = _plan_opts(a)
         o.spotlab_bin = o.spotlab_bin or Path(a.bin).resolve()
-        fn = SZ.runner_run_fn(o.out, a.runs, Path(a.bin), workers=a.workers, outputs=a.outputs)
-        r = SZ.size(a.spec, o, fn, n_cap=a.capacity_probe_units)
+        try:
+            spec = P.load_spec(a.spec, o.root)
+            outputs = OUT.frontier_level(a.outputs) if "frontier" in spec else a.outputs
+            fn = SZ.runner_run_fn(o.out, a.runs, Path(a.bin), workers=a.workers, outputs=outputs)
+            r = SZ.size(a.spec, o, fn, n_cap=a.capacity_probe_units)
+        except (P.PlanError, ValueError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
         print(json.dumps({k: {kk: vv for kk, vv in u.items() if kk != "probes"} for k, u in r["units"].items()},
                          indent=1))
     elif a.cmd == "calibrate":

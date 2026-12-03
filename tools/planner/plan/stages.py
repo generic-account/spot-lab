@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -15,6 +16,7 @@ from .common import MODES, Options, PlanError, load_spec, options_dict, spec_has
 from .candidates import Candidate, build_context, enumerate_candidates, shape_table
 from .reduction import apply_reduction, dedup_on_demand, ff_rebill_groups
 from .cells import Cell, burstiness_B, expand_cells, mark_headline, refund_horizon_s, resolve_t_end, robustness_cells
+from .frontier import Frontier
 from .run_config import HAZARD_FREE_PROCESSES, PlannedRun, ec_k_set, ec_t0, ensure_refstats, pd_per_instance_note, run_config
 
 
@@ -24,6 +26,16 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
     cal = Path(opts.out) / "calibration.json"
     if opts.calibrated_rate is None and cal.exists():
         opts.calibrated_rate = json.loads(cal.read_text())["lambda_s"]
+    if opts.stage not in ("main", "shapes", "frontier"):
+        raise PlanError(f"stage {opts.stage!r}: 'shapes' | 'main' | 'frontier'")
+    frontier = None
+    if opts.stage == "frontier" or (opts.stage == "main" and "frontier" in spec):
+        frontier = Frontier.read(spec)
+        if any(p.axis == "concurrency" for p in frontier.points) and not opts.allow_pending_rust:
+            raise PlanError("[frontier].concurrency requires Rust support for [workload].fixed_concurrency. "
+                            "Pass --allow-pending-rust to emit these configurations.")
+        spec = frontier.effective_spec(spec)
+        opts = replace(opts, stage="frontier")
     ctx = build_context(spec, opts)
     out = Path(opts.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -31,8 +43,6 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
     if ctx.coverage is None:
         warnings.append("no coverage data found: silicon coverage and AISim memory checks skipped (IL TOML fit only)")
     v3 = bool(spec.get("_v3"))
-    if opts.stage not in ("main", "shapes"):
-        raise PlanError(f"stage {opts.stage!r}: 'shapes' | 'main'")
     if opts.stage == "shapes" and not v3:
         raise PlanError("plan --stage shapes needs an experiment.v3 spec")
     shapes: Optional[List[S3.Shape]] = None
@@ -70,7 +80,7 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
     state_p = out / "state.json"
     state = json.loads(state_p.read_text()) if state_p.exists() else {}
     rob_cells: List[Cell] = []
-    if failure_modes:
+    if failure_modes and frontier is None:
         heads_now = bool((spec.get("robustness") or {}).get("headline_cells"))
         if "first_failure_plan" not in state:
             state["first_failure_plan"] = {"spec_hash": spec_hash(spec_path), "headline_cells_nonempty": heads_now}
@@ -93,6 +103,10 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
     # the reduced set: budget reductions must not change t_end or the configs of finished runs.
     space = [c for c in cands_all if c.feasible]
     resolve_t_end(spec, all_cells, space, opts)
+    if frontier is not None:
+        if not all_cells:
+            raise PlanError("[frontier] needs at least one environment/lifecycle/network cell")
+        all_cells = frontier.expand(all_cells, spec["workload"], opts, warnings)
     if v3:  # statically feasible shapes, before sizing and any reduction (search-v3 §3.5)
         universe = shape_universe(shapes, opts.zone)
     else:
@@ -118,18 +132,20 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                 "robustness_alt": cell.alt, "headline_cell": cell.headline,
                 "regime_cycles": cell.regime_cycles, "expected_losses": cell.expected_losses,
                 "B": cell.burstiness_B,
-                "first_order_only": cell.first_order_only}
+                "first_order_only": cell.first_order_only,
+                **({"frontier": cell.load} if cell.load is not None else {})}
 
     ff_rep, ff_sibs = ff_rebill_groups(spec, feasible) if (v3 and spec["search"].get("ff_rebill")) else ({}, {})
     for cell in all_cells:
         for cand in feasible:
             in_scope = cand.scope != "headline" or bool(cell.headline)
-            ff_here = in_scope
+            ff_here = in_scope or frontier is not None
             if ff_rep:
                 # Lever 1 (search-v3 §3.10): one failure-free run per serving group, planned on
                 # its representative when any member is in scope at this cell.
                 ff_here = ff_rep.get(cand.key) == cand.key and any(
-                    m.scope != "headline" or bool(cell.headline) for m in ff_sibs[cand.key] + [cand])
+                    frontier is not None or m.scope != "headline" or bool(cell.headline)
+                    for m in ff_sibs[cand.key] + [cand])
             if "failure_free" in modes and not cell.alt and ff_here:
                 for rep in reps:
                     cfg = run_config(spec, cand, cell, "failure_free", rep, universe, opts, cell.t_end_s)
@@ -197,8 +213,8 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                                 add(cfg, m, "unsupported", ec_unsupported)
                             else:
                                 add(cfg, m)
-    # Spliced workloads must cover every run's horizon (else the fleet idles after the last copy).
-    dur = ctx.workload.get("duration_s")
+    # Frontier splice validation uses each derived trace's duration in workload_section.
+    dur = ctx.workload.get("duration_s") if frontier is None else None
     short = [r for r in runs.values() if (r.config["workload"].get("composition") or {}).get("op") == "splice"
              and isinstance(r.config["workload"]["composition"].get("copies"), int) and dur
              and r.config["workload"]["composition"]["copies"] * float(dur) < r.config["windows"]["t_end_s"]]
@@ -260,6 +276,12 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                        n_headline_only=sum(1 for c in feasible if c.scope == "headline"))
         if pd_per_instance_note(spec, feasible):
             warnings.append(pd_per_instance_note(spec, feasible))
+    if frontier is not None:
+        sim_hours = sum(l["horizon_s"] for l in lines if l["status"] == "planned") / 3600
+        summary.update(stage="frontier", outputs="standard",
+                       frontier={"points": [p.meta() for p in frontier.points], "hazards": frontier.hazards,
+                                 "sec_per_sim_hour": frontier.sec_per_sim_hour,
+                                 "estimated_cpu_hours": sim_hours * frontier.sec_per_sim_hour / 3600})
     (out / "plan.json").write_text(json.dumps(summary, indent=1, sort_keys=True) + "\n")
     state_p.write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
     return summary

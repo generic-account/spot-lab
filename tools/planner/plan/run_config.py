@@ -276,21 +276,24 @@ def splice_copies(duration_s: float, t_end_s: float, tail_s: float) -> int:
     return max(1, math.ceil((float(t_end_s) + float(tail_s)) / float(duration_s) - 1e-9))
 
 
-def workload_section(spec: dict, opts: Options, t_end_s: Optional[float] = None, tail_s: float = 0.0) -> dict:
-    w = copy.deepcopy(spec["workload"])
+def workload_section(spec: dict, opts: Options, t_end_s: Optional[float] = None, tail_s: float = 0.0,
+                     *, workload: Optional[dict] = None) -> dict:
+    w = copy.deepcopy(spec["workload"] if workload is None else workload)
     w["file"] = str(resolve(opts, w["file"]))
     comp = w.get("composition") or {"op": "replay"}
+    dur = None
+    if comp.get("op") == "splice":
+        meta = C._meta_path(Path(w["file"]))
+        dur = json.loads(meta.read_text()).get("duration_s") if meta.exists() else None
     if comp.get("op") == "splice" and comp.get("copies") == "auto":
-        dur = C.workload_stats(w["file"]).get("duration_s")
         if not dur or t_end_s is None:
             raise PlanError("[workload] copies = 'auto' needs the workload meta duration_s and a run t_end")
         comp["copies"] = splice_copies(float(dur), t_end_s, tail_s)
     if comp.get("op") == "splice" and t_end_s is not None:
-        dur = C.workload_stats(w["file"]).get("duration_s")
         if dur and int(comp["copies"]) * float(dur) < float(t_end_s) + tail_s - 1e-6:
             raise PlanError(f"[workload] splice copies = {comp['copies']} x duration_s {dur:g} s does not cover "
                             f"t_end + tail = {float(t_end_s) + tail_s:g} s; use copies = 'auto'")
-    if comp.get("op") == "sessions":
+    if comp.get("op") == "sessions" and "fixed_concurrency" not in w:
         if comp.get("rate") == "calibrate":
             if opts.calibrated_rate is None:
                 raise PlanError("workload rate = 'calibrate': run `python -m tools.planner calibrate` first")
@@ -319,7 +322,8 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
         "pool_universe": pool_universe,
         "engine": engine_section(spec, cand, opts),
         "workload": workload_section(spec, opts, t_end, max(refund_horizon_s(Path(cfg_provider)),
-                                                            float(w.get("t_sess_max_s", 3600.0)))),
+                                                            float(w.get("t_sess_max_s", 3600.0))),
+                                     workload=cell.workload),
         "windows": {"t_warm_s": float(w.get("t_warm_s", 0.0)), "t_end_s": float(t_end),
                     "t_sess_max_s": float(w.get("t_sess_max_s", 3600.0))},
         "slo": [_floats(s) for s in spec.get("slo", [])],
