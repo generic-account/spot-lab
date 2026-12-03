@@ -11,11 +11,10 @@
 
 ## Availability run config
 
-`avail_run_v4.toml` is the complete planner-emitted v4 example. The byte comparison
-rewrites the params file to `spotlab/tests/fixtures/availability/params_v3.json`
-and strips the checkout prefix from repo-local paths. The params SHA-256 covers the
-verbatim §4.2 JSON, including its final newline. Resolve relative paths from the repo
-root when consuming the fixture.
+`avail_run_v4.toml` is the complete planner-emitted v4 run config for the committed minimal
+spec `avail_spec_v4.toml` (availability.md §4.0). The test regenerates it and compares bytes.
+The one normalization is the absolute repo root, written as `<REPO>`; consumers substitute
+it back. The params SHA-256 covers the verbatim §4.2 JSON, including its final newline.
 
 `no_availability_run.toml` captures the pre-P2 planner output with the same
 checkout-prefix normalization.

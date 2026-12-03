@@ -4,7 +4,7 @@ mode = "long_horizon"
 rep = 0
 split = "selection"
 seed_base = 20261201
-provider = "providers/aws.toml"
+provider = "<REPO>/providers/aws.toml"
 zone = "us-east-1a"
 pool_universe = [
     "p5.48xlarge|us-east-1a|on_demand",
@@ -12,7 +12,7 @@ pool_universe = [
 ]
 
 [engine]
-model = "catalog/models/llama-3.1-8b-instruct.toml"
+model = "<REPO>/catalog/models/llama-3.1-8b-instruct.toml"
 hardware = "auto"
 kv_blocks = 139797
 
@@ -26,7 +26,7 @@ mix_prefill_with_decode = true
 block_size = 16
 
 [workload]
-file = "spotlab/tests/golden/fixtures/w.jsonl"
+file = "<REPO>/spotlab/tests/golden/fixtures/w.jsonl"
 form = "request"
 
 [workload.composition]
@@ -86,10 +86,10 @@ availability_window_start = "event"
 
 [environment.process]
 name = "regime_compound_k2"
-fit = "spotlab-core/tests/fixtures/env/fit_us-east-2a.json"
+fit = "<REPO>/spotlab-core/tests/fixtures/env/fit_us-east-2a.json"
 
 [environment.unavailable]
-params = "spotlab/tests/fixtures/availability/params_v3.json"
+params = "<REPO>/spotlab/tests/fixtures/availability/params_v3.json"
 scale = 1.0
 params_sha256 = "b9cb5b5f46e98c551318d875ed3d8fbc13907d8d0eb95f9946536a3a158d2310"
 
@@ -108,5 +108,6 @@ name = "overprovision_fallback"
 
 [outputs]
 fleet_mix = true
+policy_notes = true
 event_digest = true
 subwindow_s = 21600.0
