@@ -408,3 +408,21 @@ fn gross_equals_bill_for_survivors() {
         assert_bill(gross(&tl, w), bill(tl.clone(), w));
     }
 }
+
+/// Long timelines (more cut points than `usage`'s stack buffer) bill the same way.
+#[test]
+fn many_transitions_use_the_heap_path_identically() {
+    let mut tl = serving_from_zero();
+    // 20 × (standby 10 s, serving 10 s) on [300, 700): 40 transitions + 4.
+    for k in 0..20 {
+        let t = 300.0 + 20.0 * f64::from(k);
+        tl.push(t, S::Standby);
+        tl.push(t + 10.0, S::Serving);
+    }
+    tl.push(1000.0, S::Ended);
+    tl.end = Some((1000.0, Initiator::User));
+    let want = b(500.0, 0.0, 200.0, 300.0, 0.0, 0.0);
+    assert_bill(bill(tl.clone(), BIG), want);
+    assert_bill(gross(&tl, BIG), want);
+    assert_bill(gross_partition(&tl, 1100.0), want);
+}

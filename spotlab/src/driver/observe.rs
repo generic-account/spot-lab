@@ -311,9 +311,12 @@ pub struct Observer {
     pub passes_seen: u64,
     pub pass_time: f64,
     pub sim_end: Option<f64>,
+    /// Observer callbacks naming a replica it never registered (IL pass or removal), ignored.
+    /// Never expected; counted (outputs.json `anomalies.unknown_replica`) instead of panicking.
+    pub unknown_replica: u64,
 }
 
-/// Engine and driver state sampled once per tick (lazily).
+/// Engine state sampled once per tick (lazily): IL patch 17 gauges, sorted by leader.
 struct Sample {
     gauges: Vec<WorkerGauge>,
 }
@@ -410,7 +413,7 @@ impl Observer {
     pub fn on_pass(&mut self, it: &IterationInfo) {
         let leader = it.worker_id.0;
         if !self.reps.contains_key(&leader) {
-            debug_assert!(false, "pass on unknown replica {leader}");
+            self.unknown_replica += 1;
             return;
         }
         // The previous pass ended at or before this one's start.
@@ -459,7 +462,10 @@ impl Observer {
     pub fn on_removed(&mut self, leader: u32, t: f64, preemptions: u64) {
         self.settle(leader, None, Some(t));
         let has_rep = self.g_rep.is_some();
-        let Some(rep) = self.reps.get_mut(&leader) else { return };
+        let Some(rep) = self.reps.get_mut(&leader) else {
+            self.unknown_replica += 1;
+            return;
+        };
         rep.removed = Some(t);
         let d = preemptions.saturating_sub(rep.last_preempt);
         rep.last_preempt = preemptions;
@@ -738,13 +744,16 @@ impl Observer {
 
 impl Sample {
     fn take(d: &Driver) -> Self {
-        Sample {
-            gauges: d.engine.worker_gauges(),
-        }
+        let mut gauges = d.engine.worker_gauges();
+        // Leaders are unique; the order only matters for lookups (occupancy adds the same dt
+        // per gauge, so its sums do not depend on it).
+        gauges.sort_unstable_by_key(|g| g.leader.0);
+        Sample { gauges }
     }
 
     fn get(&self, leader: u32) -> Option<&WorkerGauge> {
-        self.gauges.iter().find(|g| g.leader.0 == leader)
+        let i = self.gauges.binary_search_by_key(&leader, |g| g.leader.0).ok()?;
+        Some(&self.gauges[i])
     }
 }
 
@@ -851,4 +860,35 @@ impl Driver {
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pass(worker: u32) -> IterationInfo {
+        IterationInfo {
+            pool: 0,
+            worker: 0,
+            worker_id: WorkerId(worker),
+            start_time: 1.0,
+            end_time: 2.0,
+            iteration_time: 1.0,
+            batch_size: 1,
+            bandwidth_util: 0.0,
+            flops_util: 0.0,
+            progress: Vec::new(),
+        }
+    }
+
+    /// Callbacks on an unregistered replica are ignored and counted, never a panic.
+    #[test]
+    fn outputs_unknown_replica_is_counted() {
+        let mut o = Observer::new(Level::Standard, 0.0, 100.0);
+        o.on_pass(&pass(7));
+        o.on_removed(7, 3.0, 2);
+        assert_eq!(o.unknown_replica, 2);
+        assert_eq!(o.passes_seen, 0);
+        assert!(o.reps.is_empty() && o.rep_open.is_empty());
+    }
 }

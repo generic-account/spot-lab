@@ -365,6 +365,12 @@ fn outputs_requests_parquet_matches_json() {
             let ctx = format!("{name} {}/{}", key.0, key.1);
             assert_eq!(t.str("status")[k].as_deref(), j["status"].as_str(), "{ctx}: status");
             assert_eq!(t.str("recovery_path")[k].as_deref(), j["recovery_path"].as_str(), "{ctx}: path");
+            if j["status"] == "rejected" {
+                // Never reached a replica: no scheduling times, no location (schemas §6.7.2).
+                for c in ["first_sched_s", "sched_s", "ttft_s", "worker", "instance"] {
+                    assert!(t.num(c)[k].is_nan(), "{ctx}: rejected {c} not null");
+                }
+            }
             for (pc, jc) in [
                 ("attempts", "attempts"),
                 ("input_tokens", "input_tokens"),

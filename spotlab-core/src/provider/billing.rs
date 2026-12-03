@@ -164,20 +164,37 @@ impl AwsLinuxV1 {
         if cmp_time(lo, hi) == Ordering::Less {
             let inside =
                 |t: Time| cmp_time(lo, t) == Ordering::Less && cmp_time(t, hi) == Ordering::Less;
-            let mut cuts: Vec<Time> = Vec::with_capacity(tl.transitions.len() + 3);
-            cuts.push(lo);
-            cuts.extend(
-                tl.transitions
-                    .iter()
-                    .map(|&(t, _)| t)
-                    .filter(|&t| inside(t)),
-            );
-            cuts.extend(notice_t.filter(|&t| inside(t)));
-            cuts.extend(refund_from.filter(|&t| inside(t)));
-            cuts.push(hi);
-            cuts.sort_by(|a, b| cmp_time(*a, *b));
-            cuts.dedup_by(|a, b| cmp_time(*a, *b) == Ordering::Equal);
-            for w in cuts.windows(2) {
+            // Cut points, allocation-free for the usual short timelines (`gross` is called per
+            // instance and output interval). `cmp_time` is a total order whose `Equal` means
+            // bit-identical, so an unstable sort plus dedup gives exactly the sorted set.
+            let mut stack = [0.0 as Time; 32];
+            let mut heap: Vec<Time> = Vec::new();
+            let cap = tl.transitions.len() + 4;
+            let buf: &mut [Time] = if cap <= stack.len() {
+                &mut stack[..]
+            } else {
+                heap.resize(cap, 0.0);
+                &mut heap[..]
+            };
+            let mut n = 0;
+            for t in std::iter::once(lo)
+                .chain(tl.transitions.iter().map(|&(t, _)| t).filter(|&t| inside(t)))
+                .chain(notice_t.filter(|&t| inside(t)))
+                .chain(refund_from.filter(|&t| inside(t)))
+                .chain(std::iter::once(hi))
+            {
+                buf[n] = t;
+                n += 1;
+            }
+            buf[..n].sort_unstable_by(|a, b| cmp_time(*a, *b));
+            let mut m = 0;
+            for k in 0..n {
+                if m == 0 || cmp_time(buf[k], buf[m - 1]) != Ordering::Equal {
+                    buf[m] = buf[k];
+                    m += 1;
+                }
+            }
+            for w in buf[..m].windows(2) {
                 let (a, b) = (w[0], w[1]);
                 let Some(base) = category(tl.state_at(a)) else {
                     continue;

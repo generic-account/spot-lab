@@ -539,13 +539,25 @@ def read_jsonl(path: Path) -> List[dict]:
 
 
 # ------------------------------------------------------------------------------ outputs.json
+# Optional outputs.json keys: `anomalies` is written only when some observer count is nonzero.
+OUTPUTS_JSON_OPTIONAL = frozenset({"anomalies"})
+# Observer anomaly counters (never expected; each callback is ignored and counted).
+ANOMALIES = {
+    "unknown_replica": "IL pass or replica removal on a replica the observer never registered",
+}
+
+
 def validate_outputs_json(o: dict) -> List[str]:
     errs = []
     req = {"schema", "level", "workload_form", "roles", "slo_names", "dt_s", "files", "instance_events_filter",
            "cost_attribution", "spotlab", "backfilled_from"}
-    if set(o) != req:
-        errs.append(f"outputs.json: keys {sorted(o)} != {sorted(req)}")
+    if set(o) - OUTPUTS_JSON_OPTIONAL != req:
+        errs.append(f"outputs.json: keys {sorted(o)} != {sorted(req)} (+ optional {sorted(OUTPUTS_JSON_OPTIONAL)})")
         return errs
+    a = o.get("anomalies")
+    if a is not None and (not isinstance(a, dict) or not a or set(a) - set(ANOMALIES)
+                          or not all(isinstance(v, int) and v > 0 for v in a.values())):
+        errs.append(f"outputs.json: anomalies must be a non-empty object of positive counts over {list(ANOMALIES)}")
     if o["schema"] != OUTPUTS_SCHEMA:
         errs.append(f"outputs.json: schema {o['schema']!r} != {OUTPUTS_SCHEMA!r}")
     if o["level"] not in LEVELS:

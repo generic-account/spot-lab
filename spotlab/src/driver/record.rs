@@ -310,7 +310,9 @@ impl Driver {
                 for &i in &idx {
                     let r = &self.buf.reqs[i];
                     let in_time = r.completion_t.is_some_and(|c| c <= deadline);
-                    let late = r.completion_t.is_some_and(|c| c > deadline);
+                    // A rejection is a failed turn (bit 1), not a late one.
+                    let late = r.status != Status::Rejected
+                        && r.completion_t.is_some_and(|c| c > deadline);
                     for k in 0..n_l {
                         if in_time && req_ok[i][k] {
                             ok_turns[k] += 1;

@@ -58,7 +58,7 @@ enum Allowed {
     /// `summary.json` may gain these top-level keys (outputs v1: `slo_fail`, `hist_by`,
     /// `occupancy`, `router`). Every other key must be equal.
     SummaryAddedKeys(&'static [&'static str]),
-    /// `instance_events.jsonl` is compared after the D7 `used_pools.v2` filter on both sides
+    /// `instance_events.jsonl` is compared after the D7 `used_pools.v2` filter of the goldens
     /// (see [`used_pools_filter`]).
     InstanceEventsUsedPools,
     /// Legacy requests JSON: `instance` may go from `null` to a value (DP-attention rank →
@@ -73,7 +73,7 @@ enum Allowed {
 ///   (every run) and `session_slo_fail` (closed loop). Every pre-existing key must still be
 ///   equal.
 /// - `InstanceEventsUsedPools`: `instance_events.jsonl` is written filtered (`used_pools.v2`).
-///   Compared after the same filter on both sides; every kept row must be byte-equal.
+///   The fresh file must be a fixed point of the filter; the filtered goldens must equal it.
 /// - `ExtraFiles`: the default (`standard`) level adds `outputs.json` and its Parquet tables.
 /// `RequestsInstanceFromNull` is NOT enabled: the rank → leader map is observer-only, so the
 /// legacy `requests.jsonl` `instance` is unchanged (bit-identical simulation).
@@ -327,7 +327,7 @@ fn check_json(what: &str, golden: &Value, fresh: &Value, errs: &mut Vec<String>)
 /// whose `details.pool` is neither an instance's pool nor the `details.pool` of a
 /// `launch_unavailable` row, unless an instance names the event as `cause_event_id` or
 /// `promote_cause_event_id`. Pure over (unfiltered rows, instances), and idempotent, so it is
-/// applied to both sides: the unfiltered goldens and the already-filtered fresh file.
+/// applied to the unfiltered goldens; the fresh file must be a fixed point.
 fn used_pools_filter(events: &str, instances: &str) -> String {
     let insts: Vec<Value> = instances.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     let rows: Vec<Value> = events.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
@@ -401,11 +401,15 @@ fn compare(name: &str, golden: &Path, fresh: &Path) -> Vec<String> {
             errs.push("instances.jsonl: bytes differ".into());
         }
     }
-    // instance_events.jsonl: bytes, after the D7 filter on both sides if allowed.
-    let (mut ge, mut fe) = (read(golden.join("instance_events.jsonl")), read(fresh.join("instance_events.jsonl")));
+    // instance_events.jsonl: bytes, after the D7 filter of the goldens if allowed.
+    let (mut ge, fe) = (read(golden.join("instance_events.jsonl")), read(fresh.join("instance_events.jsonl")));
     if allowed(|x| matches!(x, Allowed::InstanceEventsUsedPools)) {
+        // The fresh file is written filtered: it must already be a fixed point of the filter
+        // (otherwise filtering both sides could hide a writer bug). Only the goldens are filtered.
+        if used_pools_filter(&fe, &fi) != fe {
+            errs.push("instance_events.jsonl: fresh file is not used_pools.v2-filtered".into());
+        }
         ge = used_pools_filter(&ge, &gi);
-        fe = used_pools_filter(&fe, &fi);
     }
     if ge != fe {
         let n = errs.len();

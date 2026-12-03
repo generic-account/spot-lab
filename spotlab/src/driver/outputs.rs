@@ -281,8 +281,15 @@ impl Driver {
                 })
                 .collect(),
         );
-        t.f32n("first_sched_s", reqs.iter().map(|r| rel(r, r.obs.first_sched_t)).collect());
-        t.f32n("sched_s", reqs.iter().map(|r| rel(r, r.obs.last_sched_t)).collect());
+        // A rejected request never reached a replica (schemas §6.7.2 null rules).
+        t.f32n(
+            "first_sched_s",
+            reqs.iter().map(|r| rel(r, r.obs.first_sched_t.filter(|_| !rejected(r)))).collect(),
+        );
+        t.f32n(
+            "sched_s",
+            reqs.iter().map(|r| rel(r, r.obs.last_sched_t.filter(|_| !rejected(r)))).collect(),
+        );
         t.f32n(
             "prefill_done_s",
             reqs.iter().map(|r| rel(r, r.obs.prefill_done_t.filter(|_| done(r)))).collect(),
@@ -591,8 +598,10 @@ impl Driver {
         for &(t, b) in &self.mig_stats.delivered {
             count(&mut bytes_rec, t, b);
         }
+        // Charges at or after `t_end` are outside `bill.transfer`; skipped so that a charge at
+        // exactly `t_end = sim_end` does not land in the last (closed) in-window interval.
         let mut transfer = vec![0.0f64; n];
-        for (t, c) in self.transfer_charges() {
+        for (t, c) in self.transfer_charges().into_iter().filter(|&(t, _)| t < p.t_end) {
             if let Some(k) = bin(t) {
                 transfer[k] += c;
             }
@@ -842,7 +851,7 @@ impl Driver {
         let (f, r, rep) = level.dt();
         let roles: Vec<&str> = self.active_roles().iter().map(|&k| ROLE_NAMES[k]).collect();
         let slo_names: Vec<&str> = self.p.slos.iter().map(|l| l.name.as_str()).collect();
-        let o = json!({
+        let mut o = json!({
             "schema": "outputs.v1", "level": level.as_str(),
             "workload_form": if sessions { "session" } else { "request" },
             "roles": roles, "slo_names": slo_names,
@@ -852,6 +861,10 @@ impl Driver {
             "cost_attribution": COST_ATTRIBUTION,
             "spotlab": spotlab, "backfilled_from": Value::Null,
         });
+        // Observer anomalies (schemas §6.7.1): present only when some count is nonzero.
+        if self.obs.unknown_replica > 0 {
+            o["anomalies"] = json!({ "unknown_replica": self.obs.unknown_replica });
+        }
         super::record::write_json(&dir.join("outputs.json"), &o)
     }
 }

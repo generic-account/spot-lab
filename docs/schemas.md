@@ -702,7 +702,7 @@ Legacy `[runs].artifacts` (§6.4) is unchanged and orthogonal to the level.
 
 | Key | Meaning |
 |---|---|
-| (all) | Exactly these keys. |
+| (all) | Exactly these keys, plus the optional `anomalies`. |
 | `workload_form` | `request` \| `session`. |
 | `roles` | The candidate's active roles: `["aggregated"]` or `["prefill", "decode"]`. `ts_role` has one row per (interval, role) for exactly these; `summary.occupancy` is keyed by them. |
 | `cost_attribution` | `final_bill_split.v1` (§6.7.3). |
@@ -710,6 +710,7 @@ Legacy `[runs].artifacts` (§6.4) is unchanged and orthogonal to the level.
 | `dt_s` | Equals the level's row in the table above; `replica` is `null` at `minimal`. |
 | `files` | Lists exactly the level's tables, with row count, byte size and schema id. |
 | `backfilled_from` | `null`, or `{ "old_spotlab", "new_spotlab" }` written by `backfill-outputs`. |
+| `anomalies` | Optional, written only when nonzero: `{ "unknown_replica": n }`, observer callbacks (an IL pass or replica removal) naming a replica it never registered. They are ignored and counted, never expected; a nonzero count flags an observer/IL mismatch. |
 | Determinism | `outputs.json` is byte-deterministic. Comparisons ignore `backfilled_from` and `spotlab` (the producing binary's sha; as `manifest.json` `commits` when the shas differ). |
 
 **Run-dir comparison** (`merge-runs`, `backfill-outputs`; constants `CORE_FILES`, `SUMMARY_V1_KEYS`, `LEVEL_RANK`):

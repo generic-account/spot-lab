@@ -147,6 +147,19 @@ def test_validator_checks_invariants(tmp_path):
     assert any("dt_s" in e for e in S.validate_outputs_json(o))
 
 
+def test_outputs_json_anomalies_optional():
+    o = json.loads((A / "outputs.json").read_text())
+    assert S.validate_outputs_json(o) == []
+    o["anomalies"] = {"unknown_replica": 3}
+    assert S.validate_outputs_json(o) == []
+    for bad in ({}, {"unknown_replica": 0}, {"other": 1}, [1]):
+        o["anomalies"] = bad
+        assert any("anomalies" in e for e in S.validate_outputs_json(o)), bad
+    o.pop("anomalies")
+    o["extra"] = 1
+    assert any("keys" in e for e in S.validate_outputs_json(o))
+
+
 def test_helpers():
     assert [S.slo_category(m) for m in (0, 1, 2, 4, 3, 5, 6, 7, 8)] == list(S.SLO_FAIL_CATEGORIES)
     assert S.input_bucket(0) == "0-1024" and S.input_bucket(1024) == "1024-4096"
