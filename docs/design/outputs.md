@@ -1,6 +1,7 @@
 # Run outputs v1: record once, analyse many times (design, rev. 2)
 
 Status: **design, not implemented.**
+- **Interfaces are frozen in `docs/schemas.md` §6.7** (source of truth: `tools/common/outputs_schema.py`); where this rationale doc and §6.7 differ, §6.7 wins (e.g. `ts_fleet.committed_tokens`, cost attribution `final_bill_split.v1`, no `rec_arrival_s`, the exact `outputs.json` keys).
 - **Rev. 2** answers the adversarial review of `c7dba36`. The responses are in Appendix A.
 - It also folds in the F1 research brief ("Data flexibility"; recommendations 3, 4 and 7).
 
@@ -281,7 +282,7 @@ The cost columns come from `bill(i, [t_lo, t_hi))` per instance, called only for
   "instance_events_filter": "used_pools.v1", "spotlab": "<sha>", "backfilled_from": null }
 ```
 
-`backfilled_from` holds `{ old_spotlab, new_spotlab, at }` when backfilled.
+`backfilled_from` holds `{ old_spotlab, new_spotlab }` when backfilled (no timestamp: outputs.json stays byte-deterministic).
 
 ## 3. Format
 

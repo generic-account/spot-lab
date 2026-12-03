@@ -1,0 +1,20 @@
+{
+  "candidate_id": "candB",
+  "commits": {
+    "spotlab": "fixture"
+  },
+  "env_id": "env0",
+  "experiment": "outputs-v1-fixture",
+  "il_patches": [
+    "1",
+    "2",
+    "17"
+  ],
+  "mode": "long_horizon",
+  "rep": 0,
+  "run_id": "b0000000000000b2",
+  "schema": "run.v2",
+  "split": "selection",
+  "status": "ok",
+  "warnings": []
+}
