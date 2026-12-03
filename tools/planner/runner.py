@@ -21,7 +21,6 @@
 """
 from __future__ import annotations
 
-import filecmp
 import heapq
 import json
 import math
@@ -41,6 +40,7 @@ import tomli_w
 
 from tools.paths import data_root as default_data_root, repo_root
 
+from . import outputs as OUT
 from .ids import id_of
 
 DEFAULT_BIN = "bin/spotlab-run"  # relative to a checkout (tools/cargo_shared.sh copies builds there)
@@ -82,6 +82,10 @@ class RunnerOptions:
     data_root: Optional[Path] = None
     shard: Optional[tuple[int, int]] = None
     only: Optional[str] = None  # "failure_free" | "failure": run one phase only (sharded budget gate)
+    # spotlab-run --outputs level (outputs v1, design §6). None: the flag is not passed, so pinned old
+    # binaries keep working; never part of run ids or spec_hash. Raising a finished run's level is
+    # `backfill-outputs`, not a rerun (is_done ignores the level).
+    outputs: Optional[str] = None
 
 
 # ------------------------------------------------------------------------------ plan / index
@@ -324,7 +328,7 @@ def _skipped_entry(key: str, meta: dict, status: str) -> dict:
 
 # Index fields and run-dir files that differ between two executions of the same deterministic run
 # (host paths, wall clock, the worker-specific relocated config); ignored when comparing duplicates.
-VOLATILE_ENTRY_KEYS = ("wall_s", "plan_dir", "reason", "exit_code")
+VOLATILE_ENTRY_KEYS = ("wall_s", "plan_dir", "reason", "exit_code", "outputs_level")
 VOLATILE_FILES = ("timing.json", "stderr.log", "relocated.toml", "status.json")
 
 
@@ -336,19 +340,8 @@ def _comparable_entry(entry: dict) -> dict:
 
 
 def _same_run_dir(a: Path, b: Path) -> bool:
-    files = {p.relative_to(a) for p in a.rglob("*") if p.is_file() and p.name not in VOLATILE_FILES}
-    if files != {p.relative_to(b) for p in b.rglob("*") if p.is_file() and p.name not in VOLATILE_FILES}:
-        return False
-    for rel in files:
-        if rel.name == "manifest.json":
-            ma, mb = (json.loads((d / rel).read_text()) for d in (a, b))
-            ma.pop("relocated", None)
-            mb.pop("relocated", None)
-            if ma != mb:
-                return False
-        elif not filecmp.cmp(a / rel, b / rel, shallow=False):
-            return False
-    return True
+    """Same run up to volatile files, by the outputs-v1 core-set rule (`outputs.compare_run_dirs`)."""
+    return not OUT.compare_run_dirs(a, b, VOLATILE_FILES)
 
 
 def _fmt_keys(keys: List[str], limit: int = 5) -> str:
@@ -364,9 +357,12 @@ def merge_runs(out: Path, sources: List[Path], plan_dir: Optional[Path] = None,
 
     Per planner key, the latest index entry of each source is taken with the artifacts it points
     to. A key present in several sources must agree, up to `VOLATILE_ENTRY_KEYS` and
-    `VOLATILE_FILES` (a rerun of a preempted task repeats deterministic runs); a finished
-    entry (ok / infeasible) supersedes an ``error`` one; anything else is a conflict and nothing
-    is written. As in a single runner, failure runs of a candidate whose failure-free run was
+    `VOLATILE_FILES` (a rerun of a preempted task repeats deterministic runs), with run dirs
+    compared by the outputs-v1 core set (`outputs.compare_run_dirs`; design §6): when they
+    agree, the run dir with the higher output level (`legacy` < minimal < standard < full)
+    wins. A finished entry (ok / infeasible) supersedes an ``error`` one; anything else is a
+    conflict and nothing is written. Run dirs are hard-linked into ``out`` (copied across
+    filesystems), and each entry with a run gets ``outputs_level`` read back from its dir. As in a single runner, failure runs of a candidate whose failure-free run was
     infeasible (possibly on another shard) become skipped entries without artifacts. When the
     plan is known (``plan_dir``, else the existing ``plan_dir`` recorded in merged entries, else
     ``<out>/../plan`` when it holds plan.jsonl), the merged keys must equal the plan's planned
@@ -379,6 +375,7 @@ def merge_runs(out: Path, sources: List[Path], plan_dir: Optional[Path] = None,
     entries: Dict[str, tuple] = {}
     owners: Dict[Path, str] = {}
     superseded = 0
+    upgraded = 0
     for src in sources:
         src = Path(src).resolve()
         if not (src / "index.jsonl").is_file():
@@ -410,11 +407,18 @@ def merge_runs(out: Path, sources: List[Path], plan_dir: Optional[Path] = None,
                 superseded += 1
                 entries[key] = (entry, artifacts, src)
                 continue
-            same = _comparable_entry(prev) == _comparable_entry(entry) and (
-                (prev_artifacts is None and artifacts is None)
-                or (prev_artifacts is not None and artifacts is not None and _same_run_dir(prev_artifacts, artifacts)))
-            if not same:
-                raise RunMergeError(f"conflicting results for planner key {key} in {prev_src} and {src}")
+            diffs = [] if _comparable_entry(prev) == _comparable_entry(entry) else ["index entries differ"]
+            if (prev_artifacts is None) != (artifacts is None):
+                diffs.append("run directory present in one source only")
+            elif artifacts is not None:
+                diffs += OUT.compare_run_dirs(prev_artifacts, artifacts, VOLATILE_FILES)
+            if diffs:
+                raise RunMergeError(f"conflicting results for planner key {key} in {prev_src} and {src}: "
+                                    + "; ".join(diffs[:5]))
+            if (artifacts is not None
+                    and OUT.LEVEL_RANK[OUT.run_level(artifacts)] > OUT.LEVEL_RANK[OUT.run_level(prev_artifacts)]):
+                upgraded += 1
+                entries[key] = (entry, artifacts, src)
 
     if plan_dir is None:
         recorded = sorted({Path(e["plan_dir"]).resolve() for e, _, _ in entries.values()
@@ -478,14 +482,16 @@ def merge_runs(out: Path, sources: List[Path], plan_dir: Optional[Path] = None,
                 if plan_dir is not None:
                     entry["plan_dir"] = str(plan_dir)
                 if artifacts is not None:
-                    shutil.copytree(artifacts, stage / entry["dir"], symlinks=True)
+                    OUT.link_tree(artifacts, stage / entry["dir"])
+                    if entry.get("run_id"):
+                        entry["outputs_level"] = OUT.run_level(artifacts)
                 index.write(json.dumps(entry, sort_keys=True) + "\n")
                 st = str(entry.get("status", "")).split("(")[0]
                 counts[st] = counts.get(st, 0) + 1
         if out.exists():
             out.rmdir()
         stage.rename(out)
-    return {"n_runs": len(entries), "counts": counts, "superseded_errors": superseded,
+    return {"n_runs": len(entries), "counts": counts, "superseded_errors": superseded, "level_upgrades": upgraded,
             "plan_dir": str(plan_dir) if plan_dir is not None else None, "warnings": warnings}
 
 
@@ -644,7 +650,8 @@ class Runner:
                 toml.write_text(tomli_w.dumps(relocated))
         err_f = open(work / "stderr.log", "w")
         try:
-            proc = subprocess.Popen([str(Path(self.o.bin).resolve()), str(toml.resolve()), str(work.resolve())],
+            proc = subprocess.Popen([str(Path(self.o.bin).resolve()), *OUT.outputs_args(self.o.outputs),
+                                     str(toml.resolve()), str(work.resolve())],
                                     stdout=subprocess.DEVNULL, stderr=err_f, cwd=str(self.o.cwd or self.root))
         except OSError:
             err_f.close()
@@ -687,7 +694,10 @@ class Runner:
             if dest.exists():
                 shutil.rmtree(dest)
             r.work.rename(dest)
-            entry.update(run_id=run_id, dir=run_id, status=status, reason="")
+            entry.update(run_id=run_id, dir=run_id, status=status, reason="", outputs_level=OUT.run_level(dest))
+            if self.o.outputs is not None and entry["outputs_level"] != self.o.outputs:
+                entry["warning"] = "; ".join(filter(None, [entry.get("warning"), (
+                    f"requested outputs level {self.o.outputs}, the binary wrote {entry['outputs_level']}")]))
         else:
             status = classify_failure(stderr, meta.get("mode", ""))
             dest = self.o.runs_dir / "failed" / key
@@ -746,6 +756,7 @@ class Runner:
         return False
 
     def run(self) -> dict:
+        OUT.check_level(self.o.outputs)
         if not Path(self.o.bin).exists():
             raise FileNotFoundError(f"spotlab-run not found at {self.o.bin} (build: cargo build --profile sim -p spotlab --bin spotlab-run)")
         if expected := self.plan_summary.get("spotlab_run_sha256"):
