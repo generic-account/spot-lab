@@ -305,8 +305,11 @@ def _restore_identity(work: Path, manifest: dict, original_text: str) -> Optiona
     (``env_id``), paths included, so the relocated file gets different ids. `ids.id_of`
     mirrors Rust's (canonical JSON + key_hash). It is checked on the file Rust actually hashed (it must
     reproduce both ids Rust wrote), then applied to the planned file. ``run.toml`` is
-    replaced by the planned text, and the run dir also keeps ``relocated.toml``. Returns an error
-    message (the run is then recorded as failed) when Python and Rust disagree."""
+    replaced by the planned text, and the run dir also keeps ``relocated.toml``. Host paths the
+    binary echoed into the manifest (e.g. ``components``) are mapped back to the planned ones
+    (`outputs.relocation_pairs`), so the manifest does not depend on where the run executed.
+    ``manifest`` is updated in place. Returns an error message (the run is then recorded as
+    failed) when Python and Rust disagree."""
     executed = tomllib.loads((work / "relocated.toml").read_text())
     original = tomllib.loads(original_text)
     env = lambda cfg: {k: cfg.get(k, {}) for k in ENV_ID_SECTIONS}  # noqa: E731
@@ -314,6 +317,9 @@ def _restore_identity(work: Path, manifest: dict, original_text: str) -> Optiona
         return (f"relocation: id_of {id_of(executed)}/{id_of(env(executed))} != spotlab-run "
                 f"run_id/env_id {manifest.get('run_id')}/{manifest.get('env_id')} for relocated.toml; "
                 "cannot restore the planned run identity")
+    restored = OUT.unrelocate(manifest, OUT.relocation_pairs(original, executed))
+    manifest.clear()
+    manifest.update(restored)
     manifest.update(run_id=id_of(original), env_id=id_of(env(original)),
                     relocated={"run_id": id_of(executed), "env_id": id_of(env(executed))})
     (work / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
@@ -328,7 +334,7 @@ def _skipped_entry(key: str, meta: dict, status: str) -> dict:
 
 # Index fields and run-dir files that differ between two executions of the same deterministic run
 # (host paths, wall clock, the worker-specific relocated config); ignored when comparing duplicates.
-VOLATILE_ENTRY_KEYS = ("wall_s", "plan_dir", "reason", "exit_code", "outputs_level")
+VOLATILE_ENTRY_KEYS = ("wall_s", "plan_dir", "reason", "exit_code", "outputs_level", "outputs_warning")
 VOLATILE_FILES = ("timing.json", "stderr.log", "relocated.toml", "status.json")
 
 
@@ -696,8 +702,8 @@ class Runner:
             r.work.rename(dest)
             entry.update(run_id=run_id, dir=run_id, status=status, reason="", outputs_level=OUT.run_level(dest))
             if self.o.outputs is not None and entry["outputs_level"] != self.o.outputs:
-                entry["warning"] = "; ".join(filter(None, [entry.get("warning"), (
-                    f"requested outputs level {self.o.outputs}, the binary wrote {entry['outputs_level']}")]))
+                entry["outputs_warning"] = (f"requested outputs level {self.o.outputs}, "
+                                            f"the binary wrote {entry['outputs_level']}")
         else:
             status = classify_failure(stderr, meta.get("mode", ""))
             dest = self.o.runs_dir / "failed" / key

@@ -708,7 +708,7 @@ Legacy `[runs].artifacts` (§6.4) is unchanged and orthogonal to the level.
 | `dt_s` | Equals the level's row in the table above; `replica` is `null` at `minimal`. |
 | `files` | Lists exactly the level's tables, with row count, byte size and schema id. |
 | `backfilled_from` | `null`, or `{ "old_spotlab", "new_spotlab" }` written by `backfill-outputs`. |
-| Determinism | `outputs.json` is byte-deterministic. Comparisons ignore `backfilled_from`. |
+| Determinism | `outputs.json` is byte-deterministic. Comparisons ignore `backfilled_from` and `spotlab` (the producing binary's sha; as `manifest.json` `commits` when the shas differ). |
 
 **Run-dir comparison** (`merge-runs`, `backfill-outputs`; constants `CORE_FILES`, `SUMMARY_V1_KEYS`, `LEVEL_RANK`):
 - **Core files** are `run.toml`, `provider.toml`, `instances.jsonl`, `instance_events.jsonl`, `summary.json`, `manifest.json` and legacy `*.jsonl.zst`.

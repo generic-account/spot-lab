@@ -1,13 +1,16 @@
 """WP P (outputs v1, docs/design/outputs.md §6/§9): --outputs passthrough, outputs_level, the
 core-set comparison with the used_pools.v2 filter, merge-runs level upgrade with hard links, and
 backfill-outputs. The binary is mocked with the WP S fixture (make_fixture.write_run); no real
-spotlab-run is used."""
+spotlab-run is used. Like the real binary, the mock echoes its config into run.toml, derives
+run_id/env_id with `ids.id_of`, echoes the config's paths into manifest `components`, and fails
+on an input path that does not exist."""
 import json
 import os
 import shutil
 import stat
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -15,8 +18,10 @@ import pytest
 from analysis.tests.fixtures.outputs_v1 import make_fixture as F
 from tools.common import outputs_schema as S
 from tools.planner import outputs as OUT
+from tools.planner import plan as P
 from tools.planner import runner as R
-from tools.tests.test_planner import ROOT
+from tools.planner.ids import id_of
+from tools.tests.test_planner import ROOT, _fail_spec, _opts
 
 RUN_A = "a0000000000000a1"
 FIX = Path(F.__file__).parent / "runs"
@@ -24,17 +29,19 @@ META = {"candidate_key": "candA", "experiment": "outputs-v1-fixture", "mode": "l
         "split": "selection"}
 
 
-def make_run(parent: Path, level, name: str = RUN_A) -> Path:
-    """Scenario A at ``level`` (None = legacy) as run ``name`` under ``parent``: the legacy form is
-    run A as an older binary wrote it with `[runs].artifacts = "none"` (F1/F2 v3): same run id, no
-    outputs.json, no summary additions, unfiltered instance_events, no *.jsonl.zst."""
+def make_run(parent: Path, level, name: str = RUN_A, scenario: str = "A") -> Path:
+    """Fixture ``scenario`` at ``level`` (None = legacy) as run ``name`` under ``parent``. The legacy
+    form is the run as an older binary wrote it with `[runs].artifacts = "none"` (F1/F2 v3): same
+    run id, no outputs.json, no summary additions, unfiltered instance_events, no *.jsonl.zst."""
     parent = Path(parent)
     parent.mkdir(parents=True, exist_ok=True)
-    d = F.write_run(parent, "A", level)
+    d = F.write_run(parent, scenario, level)
     if level is None:
-        (d / "requests.jsonl.zst").unlink()
-        m = json.loads((d / "manifest.json").read_text())
-        m["run_id"] = RUN_A
+        for p in d.glob("*.jsonl.zst"):
+            p.unlink()
+    m = json.loads((d / "manifest.json").read_text())
+    if m["run_id"] != name:
+        m["run_id"] = name
         (d / "manifest.json").write_text(json.dumps(m, indent=2, sort_keys=True) + "\n")
     if d.name != name:
         if (parent / name).exists():
@@ -44,40 +51,70 @@ def make_run(parent: Path, level, name: str = RUN_A) -> Path:
     return d
 
 
+def _entry(key, run_id, level, **extra):
+    return {"planner_key": key, "meta": META, "run_id": run_id, "dir": run_id, "status": "ok", "reason": "",
+            "outputs_level": level or "legacy", **extra}
+
+
 def make_runs_dir(runs: Path, level, key: str = "pk_a", **extra) -> Path:
     d = make_run(runs, level)
-    entry = {"planner_key": key, "meta": META, "run_id": RUN_A, "dir": RUN_A, "status": "ok", "reason": "",
-             "outputs_level": level or "legacy", **extra}
-    (runs / "index.jsonl").write_text(json.dumps(entry, sort_keys=True) + "\n")
+    (runs / "index.jsonl").write_text(json.dumps(_entry(key, RUN_A, level, **extra), sort_keys=True) + "\n")
     return d
 
 
+ENV_SECTIONS = R.ENV_ID_SECTIONS
+
+
+def fake_output(cfg_path: str, out: str, level) -> None:
+    """What the mock binary writes for ``cfg_path`` at ``level`` (None = legacy) into ``out``."""
+    text = Path(cfg_path).read_text()
+    cfg = tomllib.loads(text)
+    paths = {"provider": cfg.get("provider"), "workload": (cfg.get("workload") or {}).get("file"),
+             "fit": ((cfg.get("environment") or {}).get("process") or {}).get("fit")}
+    for p in paths.values():
+        if p and not Path(p).exists():
+            print(f"error: {p}: No such file or directory", file=sys.stderr)
+            sys.exit(1)
+    tmp = Path(out + ".fx")
+    d = make_run(tmp, level)
+    for p in d.iterdir():
+        shutil.move(str(p), os.path.join(out, p.name))
+    shutil.rmtree(tmp)
+    Path(out, "run.toml").write_text(text)  # the binary echoes the config it ran
+    m = json.loads(Path(out, "manifest.json").read_text())
+    m.update(run_id=id_of(cfg), env_id=id_of({k: cfg.get(k, {}) for k in ENV_SECTIONS}),
+             components={"provider": {"file": paths["provider"]}, "workload": {"file": paths["workload"]},
+                         "process": {"fit": paths["fit"], "files": [{"file": paths["fit"]}]}})
+    Path(out, "manifest.json").write_text(json.dumps(m, indent=2, sort_keys=True) + "\n")
+    if os.environ.get("FAKE_PERTURB"):
+        s = json.loads(Path(out, "summary.json").read_text())
+        s["n_counted"] += 1
+        Path(out, "summary.json").write_text(json.dumps(s, indent=2, sort_keys=True) + "\n")
+    if os.environ.get("FAKE_BREAK_OUTPUTS"):  # a buggy new binary: a listed table is missing
+        Path(out, "requests.parquet").unlink(missing_ok=True)
+
+
 FAKE = r'''#!{py}
-"""Mock spotlab-run [--outputs L] <run.toml> <out_dir>: writes fixture run A at L (FAKE_DEFAULT_LEVEL or
-legacy without the flag). FAKE_PERTURB=1 changes summary.json; FAKE_IGNORE_FLAG=1 ignores --outputs."""
-import json, os, shutil, sys
-from pathlib import Path
+"""Mock spotlab-run [--outputs L] <run.toml> <out_dir> (see fake_output). FAKE_DEFAULT_LEVEL: level
+without the flag (else legacy); FAKE_OLD=1: a pre-v1 binary (exit 2 on --outputs); FAKE_IGNORE_FLAG=1:
+accepts --outputs but writes legacy."""
+import json, os, sys
 sys.path.insert(0, {root!r})
-from tools.tests.test_outputs_planner import make_run
+from tools.tests.test_outputs_planner import fake_output
 args = sys.argv[1:]
 if os.environ.get("FAKE_ARGV_LOG"):
     with open(os.environ["FAKE_ARGV_LOG"], "a") as f:
         f.write(json.dumps(args) + "\n")
 level = None
 if args[0] == "--outputs":
+    if os.environ.get("FAKE_OLD"):
+        print("error: unexpected argument '--outputs' found", file=sys.stderr); sys.exit(2)
     level, args = args[1], args[2:]
 if os.environ.get("FAKE_IGNORE_FLAG"):
     level = None
 level = level or os.environ.get("FAKE_DEFAULT_LEVEL") or None
-cfg, out = args
-d = make_run(Path(out + ".fx"), level)
-for p in d.iterdir():
-    shutil.move(str(p), os.path.join(out, p.name))
-shutil.rmtree(out + ".fx")
-if os.environ.get("FAKE_PERTURB"):
-    s = json.loads(open(os.path.join(out, "summary.json")).read())
-    s["n_counted"] += 1
-    open(os.path.join(out, "summary.json"), "w").write(json.dumps(s, indent=2, sort_keys=True) + "\n")
+os.makedirs(args[1], exist_ok=True)
+fake_output(args[0], args[1], level)
 '''
 
 
@@ -87,7 +124,7 @@ def fake_bin(tmp_path, monkeypatch):
     p.write_text(FAKE.format(py=sys.executable, root=str(ROOT)))
     p.chmod(p.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("FAKE_ARGV_LOG", str(tmp_path / "argv.jsonl"))
-    for k in ("FAKE_DEFAULT_LEVEL", "FAKE_PERTURB", "FAKE_IGNORE_FLAG"):
+    for k in ("FAKE_DEFAULT_LEVEL", "FAKE_PERTURB", "FAKE_IGNORE_FLAG", "FAKE_OLD", "FAKE_BREAK_OUTPUTS"):
         monkeypatch.delenv(k, raising=False)
     return p
 
@@ -101,22 +138,65 @@ def _snapshot(d: Path) -> dict:
     return {p.relative_to(d).as_posix(): p.read_bytes() for p in sorted(d.rglob("*")) if p.is_file()}
 
 
+def host(root: Path) -> Path:
+    """A host checkout with the files a planned run config points at."""
+    for rel in ("providers/p.toml", "workloads/w.jsonl", "data/fit.json"):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(f"# {rel}\n")
+    return root
+
+
+def config_text(root: Path) -> str:
+    return (f'provider = "{root}/providers/p.toml"\nschema = "run.v2"\n\n[workload]\nfile = "{root}/workloads/w.jsonl"\n\n'
+            f'[environment]\nprocess = {{ name = "x", fit = "{root}/data/fit.json" }}\n')
+
+
+def produce(bin_path: Path, runs: Path, level, cfg_text: str, key: str = "pk_a", provider_from: Path = None) -> Path:
+    """An existing run, executed by the mock (no relocation) and indexed as the runner would."""
+    runs.mkdir(parents=True, exist_ok=True)
+    cfg = runs / f"{key}.toml"
+    cfg.write_text(cfg_text)
+    work = runs / f".w-{key}"
+    subprocess.run([str(bin_path), *OUT.outputs_args(level), str(cfg), str(work)], check=True)
+    cfg.unlink()
+    run_id = json.loads((work / "manifest.json").read_text())["run_id"]
+    if provider_from is not None:
+        shutil.copyfile(provider_from, work / "provider.toml")
+    work.rename(runs / run_id)
+    with open(runs / "index.jsonl", "a") as f:
+        f.write(json.dumps(_entry(key, run_id, level), sort_keys=True) + "\n")
+    return runs / run_id
+
+
 # ------------------------------------------------------------------------------ filter / compare
-def test_outputs_filter_reproduces_v1_bytes():
-    """used_pools.v2 applied to the legacy file gives the v1 file byte for byte; idempotent on v1."""
-    leg, v1 = FIX / "c0000000000000c3", FIX / RUN_A
-    assert len(OUT._jsonl_lines(leg / "instance_events.jsonl")) > len(OUT._jsonl_lines(v1 / "instance_events.jsonl"))
+@pytest.mark.parametrize("scenario,level", [("A", "standard"), ("B", "full"), ("O", "standard")])
+def test_outputs_filter_reproduces_v1_bytes(tmp_path, scenario, level):
+    """used_pools.v2 applied to the legacy file gives the v1 file byte for byte (idempotent on
+    v1), incl. scenario O's launch_unavailable fallback pool and closed-loop P/D scenario B."""
+    leg, v1 = make_run(tmp_path / "l", None, "r", scenario), make_run(tmp_path / "v", level, "r", scenario)
     want = (v1 / "instance_events.jsonl").read_bytes()
     assert OUT.filtered_instance_events(leg / "instance_events.jsonl", leg / "instances.jsonl") == want
     assert OUT.filtered_instance_events(v1 / "instance_events.jsonl", v1 / "instances.jsonl") == want
+    assert OUT.compare_core(leg, v1) == [] and OUT.compare_run_dirs(leg, v1, R.VOLATILE_FILES) == []
+    if scenario == "O":  # the v2 rule is exercised: a kept pool_event of a pool no instance used
+        rows = [json.loads(l) for l in want.splitlines()]
+        inst_pools = {json.loads(l)["pool"] for l in (v1 / "instances.jsonl").read_text().splitlines() if l.strip()}
+        assert any(r["kind"] == "pool_event" and r["details"]["pool"] not in inst_pools for r in rows)
+    if scenario == "A":
+        assert want == (FIX / RUN_A / "instance_events.jsonl").read_bytes()
+        leg_fix = FIX / "c0000000000000c3"
+        assert OUT.filtered_instance_events(leg_fix / "instance_events.jsonl", leg_fix / "instances.jsonl") == want
 
 
-def test_outputs_levels_read_back():
+def test_outputs_levels_read_back(tmp_path):
     assert [OUT.run_level(FIX / n) for n in (RUN_A, "b0000000000000b2", "c0000000000000c3")] == \
         ["standard", "full", "legacy"]
     assert OUT.outputs_args(None) == [] and OUT.outputs_args("full") == ["--outputs", "full"]
     with pytest.raises(ValueError):
         OUT.outputs_args("everything")
+    for bad in ("{", "[]", "null", '{"level": "max"}'):
+        (tmp_path / "outputs.json").write_text(bad)
+        assert OUT.run_level(tmp_path) == "legacy"
 
 
 def test_outputs_core_set_legacy_vs_v1(tmp_path):
@@ -146,7 +226,7 @@ def test_outputs_core_set_legacy_vs_v1(tmp_path):
     m2["il_patches"] = ["1"]
     (mini / "manifest.json").write_text(json.dumps(m2))  # same sha "fixture", different il_patches
     assert "manifest.json: differs" in OUT.compare_core(mini, std2)
-    # instance_events: a kept row differs -> mismatch; a dropped pool_event row differing does not
+    # instance_events: a kept row differs -> mismatch
     ev = (std2 / "instance_events.jsonl").read_text().splitlines()
     (std2 / "instance_events.jsonl").write_text("\n".join(ev[:-1]) + "\n")
     assert OUT.compare_core(legacy, std2) == ["instance_events.jsonl: differs"]
@@ -154,9 +234,13 @@ def test_outputs_core_set_legacy_vs_v1(tmp_path):
     (std2 / "instance_events.jsonl").write_text("\n".join(ev) + "\n")
     (std2 / "flows.jsonl.zst").write_bytes(b"x")
     assert OUT.compare_core(legacy, std2) == ["flows.jsonl.zst: present in second only"]
+    # non-object JSON is a difference, not an exception (m1)
+    (std2 / "flows.jsonl.zst").unlink()
+    (std2 / "summary.json").write_text("[]")
+    assert OUT.compare_core(legacy, std2)[0].startswith("summary.json: unreadable")
 
 
-def test_outputs_run_dir_unknown_file_and_equal_level_bytes(tmp_path):
+def test_outputs_run_dir_unknown_missing_and_equal_level_bytes(tmp_path):
     a, b = make_run(tmp_path / "a", "standard"), make_run(tmp_path / "b", "standard")
     (b / "timing.json").write_text("{}")
     assert OUT.compare_run_dirs(a, b, R.VOLATILE_FILES) == []
@@ -169,22 +253,92 @@ def test_outputs_run_dir_unknown_file_and_equal_level_bytes(tmp_path):
     (b / "notes.txt").unlink()
     (b / "ts_fleet.parquet").write_bytes((b / "ts_fleet.parquet").read_bytes() + b"\0")
     assert OUT.compare_run_dirs(a, b, R.VOLATILE_FILES) == ["ts_fleet.parquet: differs (same level standard)"]
-    # at different levels the output files are not compared
-    assert OUT.compare_run_dirs(make_run(tmp_path / "m", "minimal"), b, R.VOLATILE_FILES) == []
+    # at different levels the output files are not compared, but listed ones must exist (M2)
+    m = make_run(tmp_path / "m", "minimal")
+    assert OUT.compare_run_dirs(m, b, R.VOLATILE_FILES) == []
+    (b / "requests.parquet").unlink()
+    assert OUT.compare_run_dirs(m, b, R.VOLATILE_FILES) == \
+        ["requests.parquet: listed in outputs.json but missing in second run dir"]
+    (a / "requests.parquet").unlink()  # missing on both sides at equal level
+    assert any("requests.parquet: listed" in d for d in OUT.compare_run_dirs(a, b, R.VOLATILE_FILES))
 
 
-# ------------------------------------------------------------------------------ runner
-def _plan(tmp_path) -> Path:
+def test_outputs_run_dir_corrupt_outputs_json(tmp_path):
+    """A corrupt outputs.json makes the dir legacy, and the file itself unknown: a diff, no exception (m1)."""
+    a, b = make_run(tmp_path / "a", "standard"), make_run(tmp_path / "b", "standard")
+    for d in (a, b):
+        (d / "outputs.json").write_text("{trunc")
+    diffs = OUT.compare_run_dirs(a, b, R.VOLATILE_FILES)
+    assert any("outputs.json: unknown file in first" in d for d in diffs)
+    leg = make_run(tmp_path / "l", None)
+    (leg / "outputs.json").write_text("[]")
+    assert any("outputs.json: unknown file in first" in d
+               for d in OUT.compare_run_dirs(leg, make_run(tmp_path / "s", "standard"), R.VOLATILE_FILES))
+
+
+# ------------------------------------------------------------------------------ relocation (C1)
+def test_outputs_relocation_pairs_and_unrelocate():
+    orig = {"provider": "/old/repo/providers/p.toml", "x": {"fit": "/old/data/fit.json"}, "rel": "a/b", "same": "/k"}
+    exe = {"provider": "/new/r/providers/p.toml", "x": {"fit": "/mnt/d/fit.json"}, "rel": "a/b", "same": "/k"}
+    pairs = OUT.relocation_pairs(orig, exe)
+    assert {(str(a), str(b)) for a, b in pairs} == {("/new/r", "/old/repo"), ("/mnt/d", "/old/data")}
+    m = {"components": {"provider": {"file": "/new/r/providers/p.toml"}, "w": ["/mnt/d/other.json"]}, "run_id": "z"}
+    assert OUT.unrelocate(m, pairs) == {"components": {"provider": {"file": "/old/repo/providers/p.toml"},
+                                                       "w": ["/old/data/other.json"]}, "run_id": "z"}
+
+
+def _plan(tmp_path, cfg_text='schema = "run.v2"\n', options=None) -> Path:
     plan = tmp_path / "plan"
-    (plan / "runs").mkdir(parents=True)
-    (plan / "runs" / "r.toml").write_text('schema = "run.v2"\n')
-    (plan / "plan.json").write_text(json.dumps({"options": {}}))
+    (plan / "runs").mkdir(parents=True, exist_ok=True)
+    (plan / "runs" / "r.toml").write_text(cfg_text)
+    (plan / "plan.json").write_text(json.dumps({"options": options or {}}))
     (plan / "plan.jsonl").write_text(json.dumps({"planner_key": "pk_a", "status": "planned", "reason": "",
                                                  "toml": "runs/r.toml", "mode": "long_horizon", "rep": 0,
                                                  "horizon_s": 95.0, "meta": META}) + "\n")
     return plan
 
 
+def test_outputs_backfill_relocated_cross_host(tmp_path, fake_bin):
+    """C1: a run made on host A, backfilled on host B (relocated): the binary echoes host-B paths
+    into manifest components; they are mapped back, so the core set matches."""
+    a = host(tmp_path / "hostA")
+    runs = tmp_path / "runs"
+    d = produce(fake_bin, runs, None, config_text(a), provider_from=a / "providers/p.toml")
+    old_manifest = (d / "manifest.json").read_bytes()
+    plan = _plan(tmp_path, config_text(a), {"root": str(a), "data_root": str(a)})
+    b = host(tmp_path / "hostB")
+    shutil.rmtree(a)  # host A is elsewhere
+    r = OUT.backfill(runs, fake_bin, "standard", plan_dir=plan, root=b, data_root=b)
+    assert r["counts"] == {"backfilled": 1}, r
+    assert _argv(tmp_path)[-1][2].endswith("relocated.toml")
+    assert (d / "manifest.json").read_bytes() == old_manifest and S.validate_run_dir(d) == []
+
+
+def test_outputs_runner_relocation_restores_manifest_paths(tmp_path, fake_bin):
+    """The runner's relocated run gets planned paths in its manifest; an older relocated run
+    (host paths left in the manifest) still compares equal through its relocated.toml."""
+    a, b = host(tmp_path / "hostA"), host(tmp_path / "hostB")
+    plan = _plan(tmp_path, config_text(a), {"root": str(a), "data_root": str(a)})
+    R.Runner(R.RunnerOptions(plan_dir=plan, runs_dir=tmp_path / "runs", bin=fake_bin, poll_s=0.01,
+                             log=lambda s: None, root=b, data_root=b)).run()
+    e = R.read_index(tmp_path / "runs")["pk_a"]
+    d = tmp_path / "runs" / e["dir"]
+    assert e["status"] == "ok" and (d / "relocated.toml").is_file()
+    m = json.loads((d / "manifest.json").read_text())
+    assert m["components"]["provider"]["file"] == f"{a}/providers/p.toml" and "relocated" in m
+    # merge with the same run executed on host A without relocation
+    other = produce(fake_bin, tmp_path / "runsA", None, config_text(a))
+    assert OUT.compare_run_dirs(d, other, R.VOLATILE_FILES) == []
+    # a manifest written before this fix kept host-B paths: still equal via relocated.toml
+    m["components"]["provider"]["file"] = f"{b}/providers/p.toml"
+    m["components"]["process"]["files"] = [{"file": f"{b}/data/fit.json"}]
+    (d / "manifest.json").write_text(json.dumps(m))
+    assert OUT.compare_run_dirs(d, other, R.VOLATILE_FILES) == []
+    r = OUT.backfill(tmp_path / "runs", fake_bin, "minimal", plan_dir=plan)  # on host A: no relocation
+    assert r["counts"] == {"backfilled": 1}, r
+
+
+# ------------------------------------------------------------------------------ runner
 @pytest.mark.parametrize("level", [None, "minimal", "full"])
 def test_outputs_runner_passthrough_and_level(tmp_path, fake_bin, level, monkeypatch):
     if level is None:
@@ -195,19 +349,28 @@ def test_outputs_runner_passthrough_and_level(tmp_path, fake_bin, level, monkeyp
     (argv,) = _argv(tmp_path)
     assert (argv[:2] == ["--outputs", level]) if level else not any(a.startswith("--") for a in argv)
     e = R.read_index(tmp_path / "runs")["pk_a"]
-    assert e["status"] == "ok" and e["outputs_level"] == (level or "standard") and "warning" not in e
+    assert e["status"] == "ok" and e["outputs_level"] == (level or "standard") and "outputs_warning" not in e
 
 
 def test_outputs_runner_old_binary_and_ignored_flag(tmp_path, fake_bin, monkeypatch):
-    """An old binary (no flag passed) yields legacy; a binary that ignores --outputs is flagged."""
+    """No flag: an old binary yields legacy. A pre-v1 binary given --outputs exits 2 (error); one
+    that ignores the flag is flagged with a volatile outputs_warning (m2)."""
     R.Runner(R.RunnerOptions(plan_dir=_plan(tmp_path), runs_dir=tmp_path / "runs", bin=fake_bin, poll_s=0.01,
                              log=lambda s: None)).run()
     assert R.read_index(tmp_path / "runs")["pk_a"]["outputs_level"] == "legacy"
+    monkeypatch.setenv("FAKE_OLD", "1")
+    R.Runner(R.RunnerOptions(plan_dir=tmp_path / "plan", runs_dir=tmp_path / "runs_old", bin=fake_bin, poll_s=0.01,
+                             log=lambda s: None, outputs="standard")).run()
+    e = R.read_index(tmp_path / "runs_old")["pk_a"]
+    assert e["status"] == "error" and "unexpected argument '--outputs'" in e["reason"]
+    monkeypatch.delenv("FAKE_OLD")
     monkeypatch.setenv("FAKE_IGNORE_FLAG", "1")
     R.Runner(R.RunnerOptions(plan_dir=tmp_path / "plan", runs_dir=tmp_path / "runs2", bin=fake_bin, poll_s=0.01,
                              log=lambda s: None, outputs="full")).run()
     e = R.read_index(tmp_path / "runs2")["pk_a"]
-    assert e["outputs_level"] == "legacy" and "requested outputs level full" in e["warning"]
+    assert e["outputs_level"] == "legacy" and "requested outputs level full" in e["outputs_warning"]
+    # the warned shard merges with a clean rerun of the same run (same legacy outputs)
+    assert R.merge_runs(tmp_path / "merged", [tmp_path / "runs", tmp_path / "runs2"])["n_runs"] == 1
     with pytest.raises(ValueError):
         R.Runner(R.RunnerOptions(plan_dir=tmp_path / "plan", runs_dir=tmp_path / "runs3", bin=fake_bin,
                                  outputs="max")).run()
@@ -218,6 +381,26 @@ def test_outputs_is_done_ignores_level(tmp_path, fake_bin):
     R.Runner(R.RunnerOptions(plan_dir=_plan(tmp_path), runs_dir=tmp_path / "runs", bin=fake_bin, poll_s=0.01,
                              log=lambda s: None, outputs="full")).run()
     assert _argv(tmp_path) == []
+
+
+def test_outputs_size_passthrough(tmp_path, fake_bin, monkeypatch):
+    """`size --outputs` reaches the probes' spotlab-run; sizing itself never sees the level."""
+    from tools.planner import __main__ as M
+    from tools.planner import sizing as SZ
+
+    seen = {}
+    real = SZ.runner_run_fn
+    monkeypatch.setattr(SZ, "runner_run_fn", lambda *a, **kw: seen.update(kw) or real(*a, **kw))
+    monkeypatch.setattr(SZ, "size", lambda spec, o, fn, n_cap: {"units": {}})
+    assert M.main(["size", str(tmp_path / "spec.toml"), "--out", str(tmp_path / "out"), "--runs", str(tmp_path / "r"),
+                   "--bin", str(fake_bin), "--outputs", "minimal", "--no-refstats"]) == 0
+    assert seen["outputs"] == "minimal"
+    plan = _plan(tmp_path)
+    fn = real(plan, tmp_path / "runs", fake_bin, workers=1, outputs="minimal", poll_s=0.01, log=lambda s: None)
+    probe = {"planner_key": "probe1", "config": {"schema": "run.v2", "windows": {"t_end_s": 95.0}},
+             "meta": {**META, "mode": "failure_free"}}
+    out = fn([probe])
+    assert out["probe1"]["status"] == "ok" and _argv(tmp_path)[-1][:2] == ["--outputs", "minimal"]
 
 
 # ------------------------------------------------------------------------------ merge-runs
@@ -263,20 +446,27 @@ def test_outputs_merge_conflicts(tmp_path):
     (tmp_path / "d" / RUN_A / "requests.parquet").write_bytes(b"not the same")
     with pytest.raises(R.RunMergeError, match="requests.parquet: differs"):
         R.merge_runs(tmp_path / "m3", [tmp_path / "a", tmp_path / "d"])
-    assert not (tmp_path / "m1").exists() and not (tmp_path / "m3").exists()
+    # M2: an intact minimal shard is not replaced by a standard shard missing a listed table
+    make_runs_dir(tmp_path / "e", "minimal")
+    (tmp_path / "a" / RUN_A / "requests.parquet").unlink()
+    with pytest.raises(R.RunMergeError, match="requests.parquet: listed in outputs.json but missing"):
+        R.merge_runs(tmp_path / "m4", [tmp_path / "e", tmp_path / "a"])
+    assert not any((tmp_path / m).exists() for m in ("m1", "m2", "m3", "m4"))
 
 
 # ------------------------------------------------------------------------------ backfill-outputs
 def test_outputs_backfill_legacy_to_standard(tmp_path, fake_bin):
+    a = host(tmp_path / "host")
     runs = tmp_path / "runs"
-    d = make_runs_dir(runs, None)
+    d = produce(fake_bin, runs, None, config_text(a), provider_from=a / "providers/p.toml")
     old_manifest, old_toml = (d / "manifest.json").read_bytes(), (d / "run.toml").read_bytes()
     index_before = (runs / "index.jsonl").read_bytes()
-    assert OUT.backfill(runs, fake_bin, "standard", dry_run=True)["counts"] == {"would_backfill": 1}
-    r = OUT.backfill(runs, fake_bin, "standard")
+    assert OUT.backfill(runs, fake_bin, "standard", root=a, dry_run=True)["counts"] == {"would_backfill": 1}
+    r = OUT.backfill(runs, fake_bin, "standard", root=a)
     assert r["counts"] == {"backfilled": 1}, r
-    assert _argv(tmp_path)[0][:2] == ["--outputs", "standard"]
+    assert _argv(tmp_path)[-1][:2] == ["--outputs", "standard"]
     assert (d / "manifest.json").read_bytes() == old_manifest and (d / "run.toml").read_bytes() == old_toml
+    assert (d / "provider.toml").read_bytes() == (a / "providers/p.toml").read_bytes()
     assert (runs / "index.jsonl").read_bytes() == index_before
     ref = FIX / RUN_A
     assert (d / "instance_events.jsonl").read_bytes() == (ref / "instance_events.jsonl").read_bytes()
@@ -285,18 +475,17 @@ def test_outputs_backfill_legacy_to_standard(tmp_path, fake_bin):
     assert o["level"] == "standard" and o["backfilled_from"] == {"old_spotlab": "fixture-legacy", "new_spotlab": "fixture"}
     for name in o["files"]:
         assert (d / name).read_bytes() == (ref / name).read_bytes()
-    assert not (runs / ".backfill").exists()
+    assert not (runs / ".backfill").exists() and not list(d.glob(".*"))
     assert S.validate_run_dir(d) == []
-    # idempotent: now at standard -> skipped; minimal -> full upgrades again
-    assert OUT.backfill(runs, fake_bin, "standard")["counts"] == {"skipped": 1}
-    assert OUT.backfill(runs, fake_bin, "full")["counts"] == {"backfilled": 1}
+    assert OUT.backfill(runs, fake_bin, "standard", root=a)["counts"] == {"skipped": 1}
+    assert OUT.backfill(runs, fake_bin, "full", root=a)["counts"] == {"backfilled": 1}
     assert OUT.run_level(d) == "full" and (d / "flows.parquet").is_file()
     assert S.validate_run_dir(d) == []
 
 
 def test_outputs_backfill_mismatch_and_errors_change_nothing(tmp_path, fake_bin, monkeypatch):
     runs = tmp_path / "runs"
-    d = make_runs_dir(runs, None)
+    d = produce(fake_bin, runs, None, 'schema = "run.v2"\n')
     before = _snapshot(d)
     monkeypatch.setenv("FAKE_PERTURB", "1")
     r = OUT.backfill(runs, fake_bin, "standard", keep_scratch=True)
@@ -304,45 +493,110 @@ def test_outputs_backfill_mismatch_and_errors_change_nothing(tmp_path, fake_bin,
     assert Path(r["runs"]["pk_a"]["scratch"]).is_dir()
     assert _snapshot(d) == before
     monkeypatch.delenv("FAKE_PERTURB")
-    monkeypatch.setenv("FAKE_IGNORE_FLAG", "1")  # a binary without --outputs support
+    for env, msg in (("FAKE_IGNORE_FLAG", "outputs level 'legacy'"), ("FAKE_OLD", "exited 2"),
+                     ("FAKE_BREAK_OUTPUTS", "fail validation")):  # M3: invalid new outputs never installed
+        monkeypatch.setenv(env, "1")
+        r = OUT.backfill(runs, fake_bin, "standard")
+        monkeypatch.delenv(env)
+        assert r["counts"] == {"error": 1} and msg in r["runs"]["pk_a"]["error"], (env, r)
+        assert _snapshot(d) == before
+
+
+def test_outputs_backfill_interrupted_install_is_repairable(tmp_path, fake_bin, monkeypatch):
+    """M4: a failure mid-install leaves no temp files in the run dir, no outputs.json claiming a
+    level whose tables are not all there, and a rerun repairs it."""
+    runs = tmp_path / "runs"
+    d = produce(fake_bin, runs, "minimal", 'schema = "run.v2"\n')
+    real = os.replace
+
+    def boom(src, dst):
+        if Path(dst).name == "summary.json" and Path(dst).parent == d:
+            raise OSError(28, "No space left on device")
+        return real(src, dst)
+
+    monkeypatch.setattr(OUT.os, "replace", boom)
     r = OUT.backfill(runs, fake_bin, "standard")
-    assert r["counts"] == {"error": 1} and "outputs level 'legacy'" in r["runs"]["pk_a"]["error"]
-    assert _snapshot(d) == before and not (runs / ".backfill" / "pk_a" / "outputs.json").exists()
+    assert r["counts"] == {"error": 1} and "No space left" in r["runs"]["pk_a"]["error"]
+    assert not (d / "outputs.json").exists() and not list(d.glob(".*"))
+    monkeypatch.setattr(OUT.os, "replace", real)
+    assert OUT.backfill(runs, fake_bin, "standard")["counts"] == {"backfilled": 1}
+    assert S.validate_run_dir(d) == [] and not (runs / ".backfill").exists()
+
+
+def test_outputs_backfill_batch_continues_after_failures(tmp_path, fake_bin):
+    """M5: one bad run (missing run.toml) is reported; the others are backfilled (workers > 1)."""
+    runs = tmp_path / "runs"
+    dirs = [produce(fake_bin, runs, None, f'schema = "run.v2"\nn = {i}\n', key=f"pk_{i}") for i in range(3)]
+    (dirs[1] / "run.toml").unlink()
+    r = OUT.backfill(runs, fake_bin, "minimal", workers=2)
+    assert r["counts"] == {"backfilled": 2, "error": 1} and "run.toml" in r["runs"]["pk_1"]["error"]
+    assert [OUT.run_level(d) for d in dirs] == ["minimal", "legacy", "minimal"]
 
 
 def test_outputs_backfill_after_merge_leaves_source_intact(tmp_path, fake_bin):
     """Backfilling a merged (hard-linked) runs dir replaces files, so the shard is untouched."""
-    make_runs_dir(tmp_path / "shard", None)
-    before = _snapshot(tmp_path / "shard" / RUN_A)
+    produce(fake_bin, tmp_path / "shard", None, 'schema = "run.v2"\n')
+    (d,) = [p for p in (tmp_path / "shard").iterdir() if p.is_dir()]
+    before = _snapshot(d)
     R.merge_runs(tmp_path / "merged", [tmp_path / "shard"])
     assert OUT.backfill(tmp_path / "merged", fake_bin, "minimal")["counts"] == {"backfilled": 1}
-    assert _snapshot(tmp_path / "shard" / RUN_A) == before
-    assert OUT.run_level(tmp_path / "merged" / RUN_A) == "minimal"
+    assert _snapshot(d) == before
+    assert OUT.run_level(tmp_path / "merged" / d.name) == "minimal"
 
 
-def test_outputs_backfill_selection(tmp_path, fake_bin):
+def test_outputs_backfill_runs_dir_and_plan_discovery(tmp_path, fake_bin):
+    with pytest.raises(FileNotFoundError, match="no index.jsonl"):  # m3
+        OUT.backfill(tmp_path / "typo", fake_bin, "standard")
     runs = tmp_path / "runs"
     make_runs_dir(runs, None)
     with pytest.raises(ValueError, match="not ok runs"):
         OUT.backfill(runs, fake_bin, "standard", keys=["nope"])
     assert OUT.backfill(runs, fake_bin, "standard", keys=[RUN_A], dry_run=True)["counts"] == {"would_backfill": 1}
-    # headline: plan.json cells matched by the spec's [robustness].headline_cells
-    plan = tmp_path / "plan"
-    plan.mkdir()
-    (tmp_path / "spec.toml").write_text('[robustness]\nheadline_cells = [{ h_per_instance_day = 10 }]\n')
-    (plan / "plan.json").write_text(json.dumps({"options": {}, "spec": str(tmp_path / "spec.toml"), "cells": [
-        {"key": "c10", "alt": False, "axes": {"environment.h_per_instance_day": 10}},
-        {"key": "c10alt", "alt": True, "axes": {"environment.h_per_instance_day": 10}},
-        {"key": "c3", "alt": False, "axes": {"environment.h_per_instance_day": 3}}]}))
-    idx = {"k1": {"meta": {"cell": "c10"}}, "k2": {"meta": {"cell": "c3"}}, "k3": {"meta": {"cell": "c10alt"}}}
-    assert OUT.headline_keys(plan, idx) == {"k1"}
-    r = OUT.backfill(runs, fake_bin, "standard", plan_dir=plan, select="headline", dry_run=True)
-    assert r["counts"] == {}
+    # m4: two recorded plan dirs are ambiguous; equivalent spellings of one are not
+    p1, p2 = _plan(tmp_path / "x"), _plan(tmp_path / "y")
+    lines = [_entry("pk_a", RUN_A, None, plan_dir=str(p1)), _entry("pk_b", RUN_A + "b", None, plan_dir=str(p2))]
+    (runs / "index.jsonl").write_text("".join(json.dumps(l) + "\n" for l in lines))
+    with pytest.raises(ValueError, match="multiple plan dirs"):
+        OUT.backfill(runs, fake_bin, "standard", dry_run=True)
+    lines[1]["plan_dir"] = str(p1.parent / "runs" / ".." / "plan")
+    (runs / "index.jsonl").write_text("".join(json.dumps(l) + "\n" for l in lines))
+    OUT.backfill(runs, fake_bin, "standard", dry_run=True)
+
+
+def test_outputs_headline_keys_from_real_plan(tmp_path):
+    """M1: --select headline covers the headline cells' failure-free, long-horizon and
+    event-conditioned runs, from a real P.plan; the spec path resolves when relative."""
+    spec = _fail_spec(tmp_path)  # headline h_per_instance_day = 10
+    out = tmp_path / "plan"
+    P.plan(spec, _opts(out))
+    lines = R.load_plan(out)
+    idx = {l["planner_key"]: {"meta": l["meta"]} for l in lines}
+    heads = OUT.headline_keys(out, idx)
+    pj = json.loads((out / "plan.json").read_text())
+    hcells = [c for c in pj["cells"] if c["axes"].get("environment.h_per_instance_day") == 10 and not c["alt"]]
+    assert hcells
+    want = {k for k, e in idx.items()
+            if e["meta"]["cell"] in {c[f] for c in hcells for f in ("key", "ff_cell", "ec_cell", "ec_base_cell") if c.get(f)}}
+    assert heads == want
+    modes = {idx[k]["meta"]["mode"] for k in heads}
+    assert {"failure_free", "long_horizon"} <= modes
+    if any(l["meta"]["mode"] == "event_conditioned" for l in lines):
+        assert "event_conditioned" in modes
+    lo = {k for k, e in idx.items() if e["meta"]["mode"] == "long_horizon" and e["meta"]["cell"] not in {c["key"] for c in hcells}}
+    assert lo and not (lo & heads)  # h = 0.001 long-horizon runs are out
+    # relative spec path in plan.json, resolved against the root
+    pj["spec"] = os.path.relpath(spec, tmp_path)
+    (out / "plan.json").write_text(json.dumps(pj))
+    assert OUT.headline_keys(out, idx, root=tmp_path) == heads
+    # absolute spec path from another host, relocated by the plan prefixes
+    pj["spec"] = "/elsewhere/" + spec.name
+    (out / "plan.json").write_text(json.dumps(pj))
+    assert OUT.headline_keys(out, idx, prefixes=[(Path("/elsewhere"), spec.parent)]) == heads
 
 
 def test_outputs_backfill_cli(tmp_path, fake_bin):
     runs = tmp_path / "runs"
-    make_runs_dir(runs, None)
+    produce(fake_bin, runs, None, 'schema = "run.v2"\n')
     keys = tmp_path / "keys.txt"
     keys.write_text("# regret pairs\npk_a\n")
     py = [sys.executable, "-m", "tools.planner", "backfill-outputs", str(runs), "--bin", str(fake_bin)]
@@ -351,3 +605,5 @@ def test_outputs_backfill_cli(tmp_path, fake_bin):
     assert p.returncode == 1 and json.loads(p.stdout)["counts"] == {"mismatch": 1}, p.stderr
     p = subprocess.run(py + ["--outputs", "minimal"], cwd=ROOT, capture_output=True, text=True)
     assert p.returncode == 0 and json.loads(p.stdout)["counts"] == {"backfilled": 1}, p.stderr
+    p = subprocess.run(py[:4] + [str(tmp_path / "nope"), "--bin", str(fake_bin)], cwd=ROOT, capture_output=True, text=True)
+    assert p.returncode == 2 and "no index.jsonl" in p.stderr
