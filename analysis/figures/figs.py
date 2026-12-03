@@ -35,15 +35,34 @@ def _none(note: str) -> dict:
     return {"status": "insufficient", "note": note}
 
 
-def _finish(ctx: Context, fig, out_dir: Path, name: str, title: str, panels: dict, extra: dict = None) -> dict:
+def _finish(ctx: Context, fig, out_dir: Path, name: str, title: str, panels: dict, extra: dict = None,
+            *, tables=None) -> dict:
+    variants = sorted(ctx.df.get("variant", pd.Series(dtype=str)).dropna().unique())
+    variant_label = variants[0] if len(variants) == 1 else ""
+    if variant_label:
+        fig.suptitle("Static FP8 sensitivity" if variant_label == "fp8" else variant_label, fontsize=8)
+    if name.startswith(("f1_", "f2_", "f3_", "f4_", "f6_", "f7_")):
+        fig.text(0.99, 0.01, "Simulated costs · vLLM 0.32-class", ha="right", fontsize=6)
+    definitions = ctx.slo_definitions()
+    if len(definitions) == 1:
+        a, b, tpot, gap = definitions[0]
+        caption = f"{ctx.slo} · TTFT ≤ {a:g} s + {b:g} s × input tokens · TPOT ≤ {tpot:g} s · max gap ≤ {gap:g} s"
+        fig.text(0.01, -0.02, caption, fontsize=6)
+    elif definitions:
+        fig.text(0.01, -0.02, f"SLO {ctx.slo} · thresholds vary by run (see provenance)", fontsize=6)
     files = S.save(fig, out_dir, name)
-    prov = ctx.provenance(name.split("_")[0].upper(), title, panels, dict(extra or {}, files=files))
+    csv = f"{name}.csv"
+    frames = [data.assign(panel=panel) for panel, data in (tables or {}).items() if not data.empty]
+    (pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["panel"])).to_csv(
+        out_dir / csv, index=False
+    )
+    prov = ctx.provenance(name.split("_")[0].upper(), title, panels, dict(extra or {}, variant=variant_label or "default", files=[*files, csv, f"{name}.json"]))
     write_sidecar(out_dir, name, prov)
     return prov
 
 
 def _slo_unit(ctx: Context) -> str:
-    return f"$ per SLO-satisfying unit (L = {ctx.slo})"
+    return f"USD per SLO-satisfying unit (L = {ctx.slo}, vLLM 0.32-class)"
 
 
 def _err(ax, x, y, lo, hi, **kw):
@@ -76,7 +95,8 @@ def _env_point_record(r: pd.Series) -> dict:
     }
 
 
-def f1(ctx: Context, out_dir: Path) -> dict:
+def f1(ctx: Context, out_dir: Path, *, data: pd.DataFrame = None) -> dict:
+    ctx = ctx.with_data(data)
     title = "F1 Break-even map: cost per SLO-satisfying unit vs per-instance hazard"
     env = C.f1_envelope(ctx)
     seeds = C.f1_envelope_seeds(ctx)
@@ -94,8 +114,9 @@ def f1(ctx: Context, out_dir: Path) -> dict:
         ),
     }
     lh = env[(env["mode"] == "long_horizon") & env["hazard"].notna() & (env["hazard"] > 0)] if len(env) else pd.DataFrame()
-    lh_plot = lh[lh["feasible"] & lh["J"].notna()] if len(lh) else pd.DataFrame()
+    lh_plot = lh[lh["feasible"] & np.isfinite(lh["J"])] if len(lh) else pd.DataFrame()
     od_all = env[(env["mode"] == "failure_free") & (env["policy_label"] == "all_on_demand")] if len(env) else pd.DataFrame()
+    plot_tables = {}
     if not len(lh_plot):
         fig, ax = plt.subplots(figsize=(S.COL_W * 1.3, 2.6))
         if not len(lh):
@@ -105,7 +126,7 @@ def f1(ctx: Context, out_dir: Path) -> dict:
         elif not lh["feasible"].any():
             msg = f"no feasible envelope point on selection reps (Q ≥ {ctx.q_min:g})"
         else:
-            msg = "no held-out replications to evaluate selected envelopes (selection/held-out rule requires heldout split)"
+            msg = "selected fleets have no finite held-out cost per SLO unit"
         S.insufficient(ax, msg, "(a) cost vs hazard")
         return _finish(ctx, fig, out_dir, "f1_breakeven", title, {"a": _none(msg)}, base_extra)
 
@@ -162,18 +183,19 @@ def f1(ctx: Context, out_dir: Path) -> dict:
         od_cand = od_all[od_all["cell"].astype(str).isin(ff_cells)] if ff_cells and len(od_all) else od_all.iloc[:0]
         if not len(od_cand) and len(od_all):
             od_cand = od_all[od_all["slice"] == sl]
-        if not len(od_cand) and len(od_all):
-            od_cand = od_all
-            notes.append("all-on-demand reference from another slice")
-        od_feas = od_cand[od_cand["feasible"] & od_cand["J"].notna()] if len(od_cand) else od_cand
+        od_feas = od_cand[od_cand["feasible"] & np.isfinite(od_cand["J"])] if len(od_cand) else od_cand
 
         ylo, yhi = np.nanmin(ys), np.nanmax(ys)
         pad = 0.08 * (yhi - ylo if yhi > ylo else abs(yhi) * 0.2 + 1e-12)
         ylo, yhi = ylo - pad, yhi + pad
+        plot_tables[f"slice{j}"] = sp
         od_info = None
         if len(od_feas):
             b = od_feas.sort_values(["J_sel", "cell"]).iloc[0]
             od_info = _env_point_record(b)
+            plot_tables[f"slice{j}_reference"] = b.to_frame().T
+            if b["J"] > 0:
+                plot_tables[f"slice{j}"] = sp.assign(J_vs_all_on_demand=sp["J"] / b["J"])
             if b["J"] <= 1.5 * yhi:
                 ax.axhline(b["J"], color=S.NEUTRAL, lw=1.0, ls=(0, (6, 2)), zorder=1, label="all on-demand (failure-free)")
                 if pd.notna(b["J_lo"]) and pd.notna(b["J_hi"]) and math.isfinite(b["J_lo"]) and math.isfinite(b["J_hi"]):
@@ -260,7 +282,7 @@ def f1(ctx: Context, out_dir: Path) -> dict:
         base_extra,
         ttft_overhead={"overheads_s": list(ctx.ttft_overheads), "drawn_s": o_max if overhead_drawn else None, "method": meth},
     )
-    return _finish(ctx, fig, out_dir, "f1_breakeven", title, panels, extra)
+    return _finish(ctx, fig, out_dir, "f1_breakeven", title, panels, extra, tables=plot_tables)
 
 
 # ============================================================================== F2
@@ -329,7 +351,8 @@ def _pareto_panel(ctx: Context, ax, cell: str, reg: pd.DataFrame, pal: S.Palette
             "hazard": float(h), "n_candidates": int(len(t)), "n_front": int(on.sum()), "c_A": cA, "c_F": cF}
 
 
-def f2(ctx: Context, out_dir: Path) -> dict:
+def f2(ctx: Context, out_dir: Path, *, data: pd.DataFrame = None) -> dict:
+    ctx = ctx.with_data(data)
     title = "F2 Regret of the failure-agnostic choice, and Pareto fronts"
     reg, notes = C.regret(ctx)
     pal = S.Palette(sorted(set(ctx.df.get("policy_variant", pd.Series(dtype=str)).dropna())))
@@ -403,21 +426,23 @@ def f2(ctx: Context, out_dir: Path) -> dict:
             panels[letter] = _none(msg)
     # (f) front family over requirement vectors at the highest-hazard cell
     ax = axs[1, 2]
-    panels["f"] = _front_family_panel(ctx, ax, cells)
+    panels["f"], family = _front_family_panel(ctx, ax, cells)
     h, l = S.unique_legend([axs[0, 0], axs[1, 0], axs[1, 1]])
     S.legend_below(fig, h, l, ncol=4)
     fig.subplots_adjust(bottom=0.18)
     return _finish(ctx, fig, out_dir, "f2_regret_pareto", title, panels,
-                   {"regret_notes": notes, "estimator": "direct (long-horizon) only"})
+                   {"regret_notes": notes, "estimator": "direct (long-horizon) only"},
+                   tables={"regret": rv, "requirements": family,
+                           **{f"pareto_{i}": C.pareto_cell(ctx, cell) for i, cell in enumerate(cells)}})
 
 
-def _front_family_panel(ctx: Context, ax, cells) -> dict:
+def _front_family_panel(ctx: Context, ax, cells) -> tuple:
     """Fronts for every requirement vector (L × latency quantile, Q ≥ q_min) at the highest-hazard
     Pareto cell that has a feasible candidate."""
     letter = "f"
     if not cells:
         S.insufficient(ax, "no direct cell", f"({letter}) fronts by requirement")
-        return _none("no direct cell")
+        return _none("no direct cell"), pd.DataFrame()
     all_rows, _ = ctx.rows("long_horizon")
     fam, rows, cell = pd.DataFrame(), all_rows.iloc[:0], None
     for c in reversed(cells):
@@ -430,7 +455,7 @@ def _front_family_panel(ctx: Context, ax, cells) -> dict:
             break
     if cell is None:
         S.insufficient(ax, f"no feasible candidate (Q ≥ {ctx.q_min:g}) for any requirement vector", f"({letter}) fronts by requirement")
-        return _none("no feasible candidate")
+        return _none("no feasible candidate"), fam
     for i, (req, g) in enumerate(fam.groupby("requirement", sort=True)):
         f = g[g["pareto"]]
         sel = g["feasible"].to_numpy(bool) & ~g["oracle"].to_numpy(bool)  # oracle: reference only
@@ -449,12 +474,13 @@ def _front_family_panel(ctx: Context, ax, cells) -> dict:
     n = int(fam["requirement"].nunique())
     per = fam.groupby("requirement")["pareto"].sum()
     if per.min() >= 1:
-        return _ok(f"{n} requirement vectors", cell=cell)
-    return _partial(f"{int((per == 0).sum())} of {n} requirement vectors infeasible", cell=cell)
+        return _ok(f"{n} requirement vectors", cell=cell), fam
+    return _partial(f"{int((per == 0).sum())} of {n} requirement vectors infeasible", cell=cell), fam
 
 
 # ============================================================================== F3
-def f3(ctx: Context, out_dir: Path) -> dict:
+def f3(ctx: Context, out_dir: Path, *, data: pd.DataFrame = None) -> dict:
+    ctx = ctx.with_data(data)
     title = "F3 Event severity: marginal cost, latency impact and recovery duration per event"
     cl = C.clusters(ctx)
     pr = C.pairs(ctx)
@@ -489,12 +515,19 @@ def f3(ctx: Context, out_dir: Path) -> dict:
     # (b) ΔC_k, (c) Δ SLO failures, (d) Δ TTFT p99 from event-conditioned pairs
     for letter, ax, col, ylab, ttl in (("b", axs[0, 1], "dC", "ΔC_k per event ($)", "marginal cost per event"),
                                        ("c", axs[0, 2], "dFail", "Δ non-SLO units per event", "SLO impact per event"),
-                                       ("d", axs[1, 0], "d_ttft_p99", "Δ TTFT p99 (s)", "TTFT impact per event")):
+                                       ("d", axs[1, 0], "d_ttft_p99", "Δ latency p99 (s)", "TTFT and max-gap impact")):
         if len(pk):
             for pv, g in pk.groupby("policy_variant"):
                 st = pal.style(pv)
                 _err(ax, g["k"], g[col], g[f"{col}_lo"], g[f"{col}_hi"], fmt=st["marker"] + "-", color=st["color"], ms=4, lw=1.0,
                      label=pv)
+                if letter == "d":
+                    gap = "d_max_gap_p99"
+                    _err(ax, g["k"], g[gap], g[f"{gap}_lo"], g[f"{gap}_hi"], fmt=st["marker"] + ":",
+                         color=st["color"], mfc="white", ms=4, lw=1.0)
+            if letter == "d":
+                ax.legend([Line2D([], [], color=S.NEUTRAL), Line2D([], [], color=S.NEUTRAL, ls=":")],
+                          ["TTFT p99", "max gap p99"])
             ax.axhline(0, color=S.NEUTRAL, lw=0.6)
             ax.set_xlabel("victims k (event-conditioned, paired)")
             ax.set_ylabel(ylab)
@@ -543,11 +576,13 @@ def f3(ctx: Context, out_dir: Path) -> dict:
     S.legend_below(fig, h, l, ncol=5)
     fig.subplots_adjust(bottom=0.14)
     return _finish(ctx, fig, out_dir, "f3_event_severity", title, panels,
-                   {"recovery_definition": "analysis.recovery: max over serving victims of (capacity return − kill)"})
+                   {"recovery_definition": "analysis.recovery: max over serving victims of (capacity return − kill)"},
+                   tables={"clusters": cl, "paired_effects": pk, "pair_observations": pr})
 
 
 # ============================================================================== F4
-def f4(ctx: Context, out_dir: Path) -> dict:
+def f4(ctx: Context, out_dir: Path, *, data: pd.DataFrame = None) -> dict:
+    ctx = ctx.with_data(data)
     title = "F4 Policy comparison across regimes"
     t = C.policy_table(ctx)
     pal = S.Palette(sorted(set(ctx.df.get("policy_variant", pd.Series(dtype=str)).dropna())))
@@ -615,11 +650,12 @@ def f4(ctx: Context, out_dir: Path) -> dict:
     note = f"{n_reg} regimes × {len(pvs)} policy variants; estimators {est}"
     if single:
         note += f"; {single} bars from a single replication (no CI)"
-    return _finish(ctx, fig, out_dir, "f4_policy", title, {"abc": {"status": st, "note": note, "regimes": order}})
+    return _finish(ctx, fig, out_dir, "f4_policy", title, {"abc": {"status": st, "note": note, "regimes": order}}, tables={"policies": t})
 
 
 # ============================================================================== F5
-def f5(ctx: Context, out_dir: Path) -> dict:
+def f5(ctx: Context, out_dir: Path, *, data: pd.DataFrame = None) -> dict:
+    ctx = ctx.with_data(data)
     title = "F5 Validation: IL vs AISim, benchmarks, first-order vs direct, invariants"
     fig, axs = plt.subplot_mosaic("abc;dee", figsize=(S.FULL_W, 5.8), gridspec_kw={"hspace": 0.55, "wspace": 0.55})
     panels = {}
@@ -751,16 +787,18 @@ def f5(ctx: Context, out_dir: Path) -> dict:
     else:
         S.insufficient(ax, "no ok runs", "(e) invariants")
         panels["e"] = _none("no ok runs")
-    return _finish(ctx, fig, out_dir, "f5_validation", title, panels)
+    return _finish(ctx, fig, out_dir, "f5_validation", title, panels, tables={"a": v, "bc": b, "d": gap, "e": inv})
 
 
 # ============================================================================== F6
-def f6(ctx: Context, out_dir: Path) -> dict:
+def f6(ctx: Context, out_dir: Path, *, data: pd.DataFrame = None) -> dict:
+    ctx = ctx.with_data(data)
     title = "F6 Real-history case studies: trace replay and fitted-model predictive check"
     fig, axs = plt.subplots(2, 2, figsize=(S.FULL_W, 5.4), gridspec_kw={"hspace": 0.6, "wspace": 0.35})
     panels = {}
     pal = S.Palette(sorted(set(ctx.df.get("policy_variant", pd.Series(dtype=str)).dropna())))
     tr, split = C.trace(ctx)
+    ref = pd.DataFrame()
     ff, _ = C.failure_free(ctx)
     if len(tr):
         tr = tr.copy()
@@ -827,11 +865,13 @@ def f6(ctx: Context, out_dir: Path) -> dict:
         ax.set_title(f"({letter}) fitted model, {check} ({variant})", loc="left")
         cov = g["covered"].mean()
         panels[letter] = _ok(f"{cov:.0%} of (AZ, statistic) observed values inside the simulated 90% band")
-    return _finish(ctx, fig, out_dir, "f6_case_studies", title, panels)
+    return _finish(ctx, fig, out_dir, "f6_case_studies", title, panels, tables={"trace": best if len(tr) else tr, "reference": ref.to_frame().T if isinstance(ref, pd.Series) else ref,
+                           "predictive": pc})
 
 
 # ============================================================================== F7
-def f7(ctx: Context, out_dir: Path) -> dict:
+def f7(ctx: Context, out_dir: Path, *, data: pd.DataFrame = None) -> dict:
+    ctx = ctx.with_data(data)
     title = "F7 Robustness of the F2 decision and regret sign"
     rob = C.robustness(ctx)
     if not len(rob):
@@ -850,8 +890,10 @@ def f7(ctx: Context, out_dir: Path) -> dict:
         # estimable): no verdict. bool(None) would read "NOT robust", bool(NaN) "robust".
         r0 = g["robust"].iloc[0] if "robust" in g else None
         status = str(g["status"].iloc[0]) if "status" in g else "ok"
-        if status == "insufficient" or r0 is None or pd.isna(r0):
-            note = str(g["note"].iloc[0]) if "note" in g and pd.notna(g["note"].iloc[0]) else "robustness not estimable"
+        if len(g) < 2 or status == "insufficient" or r0 is None or pd.isna(r0):
+            note = g["note"].iloc[0] if "note" in g else None
+            if not isinstance(note, str) or not note:
+                note = "No evaluated robustness alternatives or estimable regret"
             S.insufficient(ax, note, f"({chr(97 + j)}) {hc[:10]}")
             panels[chr(97 + j)] = _none(note)
             continue
@@ -871,22 +913,34 @@ def f7(ctx: Context, out_dir: Path) -> dict:
         robust = bool(r0)
         ax.set_title(f"({chr(97 + j)}) {hc[:10]}: {'robust' if robust else 'NOT robust'}", loc="left")
         panels[chr(97 + j)] = _ok(f"robust={robust}; {len(g) - 1} alternatives")
-    S.legend_below(fig, [Line2D([], [], marker="o", ls="", color=S.CATEGORICAL[0]), Line2D([], [], marker="X", ls="", color=S.CATEGORICAL[3])],
-                   ["decision and regret sign agree with baseline", "disagrees"], ncol=2)
+    if any(p["status"] == "ok" for p in panels.values()):
+        S.legend_below(fig, [Line2D([], [], marker="o", ls="", color=S.CATEGORICAL[0]),
+                             Line2D([], [], marker="X", ls="", color=S.CATEGORICAL[3])],
+                       ["decision and regret sign agree with baseline", "disagrees"], ncol=2)
     fig.subplots_adjust(bottom=0.25)
-    return _finish(ctx, fig, out_dir, "f7_robustness", title, panels)
+    return _finish(ctx, fig, out_dir, "f7_robustness", title, panels, tables={"robustness": rob})
 
 
 FIGURES: Dict[str, Callable[[Context, Path], dict]] = {"F1": f1, "F2": f2, "F3": f3, "F4": f4, "F5": f5, "F6": f6, "F7": f7}
 
 
-def run(ctx: Context, out_dir: Path, which: List[str] = None) -> Dict[str, dict]:
+def run(ctx: Context, out_dir: Path, which: List[str] = None, *, separate_variants=True) -> Dict[str, dict]:
     """Render the requested figures (default all). A figure that raises is replaced by an
     insufficient-data figure carrying the error, so one bad input never stops the pipeline."""
     S.apply()
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     res = {}
+    variants = ctx.df.get("variant", pd.Series("", index=ctx.df.index)).fillna("")
+    if separate_variants and variants.nunique() > 1:
+        for variant in sorted(variants.unique()):
+            part = ctx.with_data(ctx.df.loc[variants.eq(variant)])
+            label = variant or "default"
+            safe = "".join(c if c.isalnum() or c in "_-" else "_" for c in label)
+            subdir = f"variant_{safe}"
+            for key, prov in run(part, out_dir / subdir, which, separate_variants=False).items():
+                res[f"{key} ({label})"] = dict(prov, files=[f"{subdir}/{f}" for f in prov["files"]])
+        return res
     for k in which or list(FIGURES):
         fn = FIGURES[k.upper()]
         try:

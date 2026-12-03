@@ -230,7 +230,10 @@ def main(argv=None) -> int:
     rp.add_argument("--no-figures", action="store_true")
     fp.add_argument("--out", type=Path, required=True)
     fp.add_argument("--only", help="comma-separated subset, e.g. F1,F4")
+    fp.add_argument("--set", choices=("report", "explore"), default="report", dest="figure_set")
     a = ap.parse_args(argv)
+    if a.cmd == "figures" and a.figure_set == "explore" and a.only:
+        ap.error("--only selects F1–F7 and requires --set report")
     if a.cmd == "ledger":
         return L.main([str(a.runs)] + (["--out", str(a.out)] if a.out else []))
     if a.cmd == "figures" or a.out is not None:
@@ -240,7 +243,12 @@ def main(argv=None) -> int:
         if a.cmd == "figures":
             from .figures import figs as F
 
-            res = F.run(ctx, a.out, a.only.split(",") if a.only else None)
+            if a.figure_set == "explore":
+                from .figures import explore
+
+                res = explore.run(ctx, a.out)
+            else:
+                res = F.run(ctx, a.out, a.only.split(",") if a.only else None)
             for k, prov in res.items():
                 print(f"{k}: {prov['status']:<12} {', '.join(prov.get('files', []))}")
             return 0

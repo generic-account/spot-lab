@@ -40,3 +40,32 @@ data. When running them from another directory, set `D` to the shared data direc
 After copying old data, run `python3 tools/relocate_data.py --data-root . --old /path/to/old/checkout`
 from the checkout containing the copied `data/`. It lists stale paths in known inputs. Add `--apply`
 to rewrite those paths.
+
+## Figures
+
+Run both commands with the analysis Python environment from the repository root.
+
+```sh
+.venvs/tools/bin/python -m analysis figures RUNS --out FIGURES
+.venvs/tools/bin/python -m analysis figures RUNS --set explore --out EXPLORE
+```
+
+The report set renders F1 break-even, F2 regret and Pareto fronts, F3 event severity,
+F4 policy comparisons, F5 validation, F6 trace case studies, and F7 robustness.
+Use `--only F1,F7` for a subset. F1 selects on selection replications and evaluates
+the selected fleets on held-out replications.
+
+The exploratory set renders observed throughput/GPU and cost per million committed
+output tokens against median per-user speed, latency percentiles against load and
+concurrency, request SLO attainment and miss reasons, notice/kill-aligned fleet
+series, bill categories by role, and instance/migration recovery timelines. Use
+`--filter 'cand=…'` or `--filter 'split=heldout'` to focus the plots. The observed
+Pareto points depend on the supplied loads. Exploratory plots separate workload forms and
+SLO definitions. FP8 variants have separate figures,
+and absolute simulated costs are labeled vLLM 0.32-class.
+
+Each figure writes a PDF, PNG, plotted-data CSV, and provenance JSON. Standard/full
+v1 outputs supply request and interval evidence. Legacy request records are
+converted when available, and report estimators can still use legacy summaries.
+Unavailable panels are marked insufficient. The checked-in smoke input is
+`analysis/tests/fixtures/outputs_v1/runs`.

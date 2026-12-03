@@ -230,7 +230,7 @@ def rebill_row(row: pd.Series, cfg: dict, sib_key: str, sib_table: dict) -> dict
         out["per_pool"] = json.dumps(dict(sorted(new.items())), separators=(",", ":"), sort_keys=True)
         out["spot_exposure_instance_days"] = spot_exp
     for k in [k for k in out if k.startswith(("aggregated_", "prefill_", "decode_"))
-              and k.split("_", 1)[1] in ("instance_type", "tp", "ep", "replicas", "spot_fraction", "standby",
+              and k.split("_", 1)[1] in ("instance_type", "tp", "ep", "pp", "replicas", "spot_fraction", "standby",
                                          "standby_market")]:
         out[k] = None
     out.update(candidate_columns(sib_table))

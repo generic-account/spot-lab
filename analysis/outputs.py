@@ -29,6 +29,8 @@ footer statistics, for consumers that plan scans; the loaders never read it, so 
 stale under them); ``outputs compact RUNS --out DIR`` writes a hive-partitioned copy
 (``DIR/<table>/run_id=<id>/``) for heavy scans, read back with `compact_dataset`.
 
+Table loaders also accept an individual run directory with a manifest.
+
 Selection rules: sizing probes outside the main plan are excluded (as in the ledger); a
 `runs_table` frame selects its rows by ``planner_key`` (unindexed dirs by ``run_id``), and rows
 without data (skipped, never launched, siblings of non-ok runs) contribute nothing.
@@ -97,6 +99,11 @@ def _entries(runs_dir: Path, plan_dir=None) -> List[dict]:
     """Index entries (latest per planner key, meta rejoined from the main plan as in the ledger),
     plus run dirs without an entry (no planner key)."""
     from . import ledger as L
+
+    if (runs_dir / "manifest.json").is_file():
+        manifest = _read_json(runs_dir / "manifest.json") or {}
+        return [{"planner_key": None, "run_id": manifest.get("run_id") or runs_dir.name,
+                 "dir": ".", "status": manifest.get("status"), "meta": {}, "_unindexed": True}]
 
     entries = L.read_index(runs_dir)
     meta = L.plan_meta(plan_dir if plan_dir is not None else L.find_plan_dir(runs_dir, entries))

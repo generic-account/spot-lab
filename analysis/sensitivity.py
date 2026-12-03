@@ -5,7 +5,7 @@ check, i.e. a unit stays SLO-satisfying iff every one of its counted requests wa
 
 Two methods, recorded per run in ``ttft_overhead_method``:
 
-* ``per-request`` (exact): from ``requests.jsonl.zst`` (``[runs].artifacts.requests`` on). Units
+* ``per-request``: from v1 request/session masks and TTFT or legacy ``requests.jsonl.zst`` (``[runs].artifacts.requests`` on). Units
   are the ``unit`` field (request in open loop, session in closed loop: a session fails if any
   of its turns fails). At o = 0 it must reproduce ``summary.slo.n_slo`` (checked; a mismatch is
   reported in ``ttft_overhead_check``).
@@ -96,6 +96,48 @@ def per_request(run_dir: Path, overheads: Sequence[float], bounds: Mapping[str, 
     return {L: {o: sum(1 for v in d.values() if v) for o, d in m.items()} for L, m in ok.items()}
 
 
+def output_counts(req: pd.DataFrame, sessions: Optional[pd.DataFrame], name: str,
+                  bounds: Tuple[float, float], overheads: Sequence[float]) -> Dict[float, int]:
+    """Recheck TTFT for units whose stored v1 mask passed the original SLO."""
+    mask = f"slo_fail_{name}"
+    a, b = bounds
+    turns = req.loc[req["counted"].fillna(False)]
+    base = turns.loc[turns[mask].eq(0)]
+    units = None
+    if sessions is not None:
+        keys = ["copy", "unit"]
+        units = sessions.loc[sessions["counted"].fillna(False) & sessions[mask].eq(0), keys]
+    limit = a + b * base["input_tokens"].astype(float)
+    counts = {}
+    for overhead in overheads:
+        late = base.loc[(base["ttft_s"].astype(float) + overhead).gt(limit) | base["ttft_s"].isna()]
+        if units is None:
+            counts[overhead] = len(base) - (len(late) if overhead else 0)
+        else:
+            failed = units.merge(late[keys].drop_duplicates(), on=keys) if overhead else []
+            counts[overhead] = len(units) - len(failed)
+    return counts
+
+
+def counts_from_outputs(run_dir: Path, overheads, bounds):
+    from . import outputs as O
+
+    metadata = json.loads((run_dir / "outputs.json").read_text())
+    if "requests.parquet" not in metadata["files"]:
+        return {}
+    masks = [f"slo_fail_{name}" for name in bounds if name in metadata["slo_names"]]
+    requests = O.load_requests(run_dir, columns=["copy", "unit", "counted", "input_tokens", "ttft_s", *masks])
+    if requests.empty:
+        return {}
+    closed = metadata["workload_form"] == "session"
+    sessions = O.load_sessions(run_dir, columns=["copy", "unit", "counted", *masks]) if closed else None
+    if closed and sessions.empty:
+        return {}
+    return {name: output_counts(requests, sessions, name, bound, overheads)
+            for name, bound in bounds.items()
+            if f"slo_fail_{name}" in requests and (sessions is None or f"slo_fail_{name}" in sessions)}
+
+
 def _mass_between(h: Mapping, lo: float, hi: float) -> float:
     """Histogram mass in (lo, hi] with geometric interpolation inside buckets."""
     n = H._norm(h)
@@ -136,13 +178,27 @@ def add_columns(df: pd.DataFrame, overheads: Iterable[float] = DEFAULT_OVERHEADS
     df["ttft_overhead_check"] = None
     if "run_dir" not in df.columns:
         return df
+    v1_counts = {}
     for i, r in df.iterrows():
         if str(r.get("status")) != "ok" or not isinstance(r.get("run_dir"), str):
             continue
         bounds = {L: v for L, v in slo_bounds(Path(r["run_dir"])).items() if L in slos}
         if not bounds:
             continue
-        if prefer_requests and has_requests(Path(r["run_dir"])):
+        run_dir = Path(r["run_dir"])
+        rich = {}
+        if prefer_requests and (run_dir / "outputs.json").is_file():
+            if run_dir not in v1_counts:
+                v1_counts[run_dir] = counts_from_outputs(run_dir, overheads, bounds)
+            rich = v1_counts[run_dir]
+        # A v1 recount that disagrees with the summary at o = 0 is flagged, never dropped silently.
+        v1_bad = [L for L in bounds if L not in rich or rich[L].get(0.0) != r.get(f"n_slo__{L}")] if rich else []
+        v1_flag = f"outputs.v1 o=0 mismatch vs summary for {v1_bad}; fell back" if v1_bad else None
+        if rich and not v1_bad:
+            res = rich
+            method = EXACT
+            df.at[i, "ttft_overhead_check"] = "ok (outputs.v1)"
+        elif prefer_requests and has_requests(run_dir):
             res = per_request(Path(r["run_dir"]), overheads, bounds)
             method = EXACT
             bad = [L for L in bounds if res[L][0.0] != int(r.get(f"n_slo__{L}", -1))]
@@ -150,6 +206,9 @@ def add_columns(df: pd.DataFrame, overheads: Iterable[float] = DEFAULT_OVERHEADS
         else:
             res = from_histogram(r, overheads, bounds)
             method = APPROX
+        if v1_flag:
+            prior = df.at[i, "ttft_overhead_check"]
+            df.at[i, "ttft_overhead_check"] = f"{v1_flag} ({prior})" if isinstance(prior, str) else v1_flag
         for L, m in res.items():
             for o, n in m.items():
                 df.at[i, col(L, o)] = n
