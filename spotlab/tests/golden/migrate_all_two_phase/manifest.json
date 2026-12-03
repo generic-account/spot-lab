@@ -1,0 +1,151 @@
+{
+  "candidate_id": "c649deae6699fbe7",
+  "components": {
+    "availability": {
+      "name": "windowed",
+      "spec": {
+        "fallback": "none",
+        "nominal_lead_s": 30.0,
+        "on_demand": {
+          "delay_s": 0.0,
+          "p_available": 1.0,
+          "retry_s": 60.0
+        },
+        "respect_cap": true,
+        "spot": {
+          "delay_s": 0.0,
+          "p_available": 1.0,
+          "retry_s": 60.0
+        },
+        "window_start": "event"
+      },
+      "window_start": "event"
+    },
+    "engine": [
+      {
+        "block_size": 64,
+        "gpus_per_node": 8,
+        "hardware": "h100",
+        "il_hardware": "H100",
+        "kv_blocks": 20000,
+        "max_num_seqs": 64,
+        "memory_capacity": 80000000000,
+        "role": "aggregated",
+        "spec": null,
+        "speculation": null
+      }
+    ],
+    "flow_sharing": {
+      "class_priority": {
+        "handoff": 0,
+        "offload": 3,
+        "rec": 1,
+        "wl": 2
+      },
+      "class_weights": {
+        "handoff": 1.0,
+        "offload": 1.0,
+        "rec": 1.0,
+        "wl": 1.0
+      },
+      "flow_cap_bytes_per_s": 200000000000.0,
+      "handoff_flow_cap": "protocol",
+      "sharing": "max_min"
+    },
+    "handoff": {
+      "flow_cap_bytes_per_s": 200000000000.0,
+      "migration": {
+        "resolved": "rdma",
+        "why": "auto: every role's type has a catalog RDMA (EFA) sub-cap"
+      },
+      "requested": "auto",
+      "resolved": null,
+      "roles": [
+        {
+          "flow_cap_bytes_per_s": 200000000000.0,
+          "instance_type": "p5.48xlarge",
+          "per_stream_from": "catalog single_flow_gbps.rdma",
+          "per_stream_gbps": 400.0,
+          "protocol_sub_cap_bytes_per_s": 400000000000.0,
+          "role": "aggregated",
+          "streams": 4
+        }
+      ],
+      "why": "aggregated candidate: no hand-offs"
+    },
+    "policy": "migrate_all",
+    "process": {
+      "declared_hazard_per_instance_day": {
+        "p5.48xlarge|us-east-1a|on_demand": null,
+        "p5.48xlarge|us-east-1a|spot": null
+      },
+      "n_events": 1,
+      "name": "scripted"
+    },
+    "provider": {
+      "discount": 0.6,
+      "file": "providers/aws.toml",
+      "notice_override": {
+        "lead_s": 30.0,
+        "p_zero": 0.0
+      }
+    },
+    "replace_at": null,
+    "victim": "fraction",
+    "weight_load": [
+      {
+        "aggregate_bytes_per_s": null,
+        "bytes": 16060000000,
+        "deser_s": 0.0,
+        "flow_cap_bytes_per_s": 3125000000.0,
+        "idle_load_s": 5.1392,
+        "loader": "streaming",
+        "nic_burst": null,
+        "nic_bytes_per_s": 400000000000.0,
+        "nic_protocols_bytes_per_s": {
+          "ip": 100000000000.0,
+          "rdma": 400000000000.0
+        },
+        "parallel_streams": 5,
+        "per_client_bytes_per_s": 6000000000.0,
+        "per_client_from": "catalog",
+        "role": "aggregated"
+      }
+    ],
+    "workload": {
+      "composition": "replay",
+      "file": "spotlab/tests/golden/fixtures/w.jsonl",
+      "form": "request",
+      "offsets_s": [
+        0.0
+      ],
+      "source": "synthetic"
+    }
+  },
+  "consumed": {
+    "pool_events": 1,
+    "releases": 240
+  },
+  "env_id": "4e8b1c4f1e62f1e9",
+  "experiment": "golden",
+  "mode": "long_horizon",
+  "pool_universe": [
+    "p5.48xlarge|us-east-1a|on_demand",
+    "p5.48xlarge|us-east-1a|spot"
+  ],
+  "rep": 1,
+  "router": {
+    "entry": "KvAware { load_weight: 1.0 }"
+  },
+  "run_id": "c36da195afca375c",
+  "schema": "run.v2",
+  "seeds": {
+    "run": 15960050641666761781,
+    "seed_base": 7
+  },
+  "split": "selection",
+  "status": "ok",
+  "timing_keys": [],
+  "timing_model": "roofline",
+  "warnings": []
+}

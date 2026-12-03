@@ -1,0 +1,450 @@
+//! Golden traces and core artifacts (docs/design/outputs.md §8 "G-golden", WP G).
+//!
+//! The goldens under `spotlab/tests/golden/<fixture>/` were captured from `main` *before* the
+//! run-outputs recorder landed (source commit in `golden/GOLDEN.json`). Every later build must
+//! reproduce them semantically; the only accepted differences are the entries of [`ALLOWED`],
+//! which starts empty and grows only with the documented outputs-v1 differences of §8.
+//!
+//! * `golden_reproduces` (default): runs each fixture with this build's `spotlab-run` and
+//!   compares it with the goldens.
+//! * `golden_capture` (`#[ignore]`, run once, by `tools/goldens/capture.sh`): rewrites the
+//!   goldens. Refuses a dirty or unknown commit unless `GOLDEN_ALLOW_DIRTY=1`.
+//!
+//! Per fixture, the run uses the real binary, from the repo root (fixture paths are
+//! repo-relative): `summary.json`, `instances.jsonl`, `instance_events.jsonl`, `manifest.json`
+//! (stored without the volatile `commits` and `il_patches`), and the legacy
+//! `requests` / `sessions` / `flows` `.jsonl.zst`. The driver's ordering trace (`trace.txt.zst`,
+//! iteration runs folded by [`condense_trace`]) comes from a second, in-process run of the same
+//! config through the library with the trace on.
+//! `timing.json` is volatile and not stored; `run.toml` must equal the fixture file.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+use serde_json::{json, Value};
+use spotlab::driver::build::{build_driver, load_pricers};
+use spotlab::driver::config::RunConfig;
+
+/// The fixtures (`golden/fixtures/<name>.toml`, written by `tools/goldens/make_fixtures.py`).
+const FIXTURES: &[&str] = &[
+    "replay",
+    "drain",
+    "drain_notice",
+    "overprovision_fallback",
+    "migrate_all_stop_and_copy",
+    "migrate_all_two_phase",
+    "jit_hybrid",
+    "pd",
+    "sessions",
+    "dp_attention",
+    "spec_decode",
+    "kv_preemption",
+    "event_conditioned",
+];
+
+/// Legacy per-unit artifacts, stored as written (zstd).
+const LEGACY_ZST: &[&str] = &["requests.jsonl.zst", "sessions.jsonl.zst", "flows.jsonl.zst"];
+/// Run-dir files that are never compared.
+const VOLATILE: &[&str] = &["timing.json"];
+/// Manifest keys that embed the producing binary or the run's location.
+const MANIFEST_VOLATILE: &[&str] = &["commits", "il_patches", "relocated"];
+
+/// An accepted difference between the goldens and a later build (outputs.md §8).
+#[allow(dead_code)]
+#[derive(Debug)]
+enum Allowed {
+    /// `summary.json` may gain these top-level keys (outputs v1: `slo_fail`, `hist_by`,
+    /// `occupancy`, `router`). Every other key must be equal.
+    SummaryAddedKeys(&'static [&'static str]),
+    /// `instance_events.jsonl` is compared after the D7 `used_pools.v1` filter on both sides:
+    /// a `pool_event` row is kept only if its pool is the pool of some instance of the run.
+    InstanceEventsUsedPools,
+    /// Legacy requests JSON: `instance` may go from `null` to a value (DP-attention rank →
+    /// leader mapping fix). Non-null values must still be equal.
+    RequestsInstanceFromNull,
+    /// The run dir may hold these extra files (e.g. `outputs.json`, `*.parquet`).
+    ExtraFiles(&'static [&'static str]),
+}
+
+/// Expected differences: none yet (the goldens are this binary's own output).
+const ALLOWED: &[Allowed] = &[];
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+}
+
+fn golden_root() -> PathBuf {
+    repo().join("spotlab/tests/golden")
+}
+
+fn fixture_path(name: &str) -> PathBuf {
+    golden_root().join("fixtures").join(format!("{name}.toml"))
+}
+
+fn tmp(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("spotlab-golden-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Run `name` with the real binary into `out` (from the repo root) and write the in-process
+/// ordering trace to `out/trace.txt`. Returns the binary's wall time, s.
+fn run_fixture(name: &str, out: &Path) -> f64 {
+    let rel = format!("spotlab/tests/golden/fixtures/{name}.toml");
+    let t0 = Instant::now();
+    let o = Command::new(env!("CARGO_BIN_EXE_spotlab-run"))
+        .current_dir(repo())
+        .arg(&rel)
+        .arg(out)
+        .output()
+        .unwrap();
+    let wall = t0.elapsed().as_secs_f64();
+    assert!(
+        o.status.success(),
+        "{name}: spotlab-run failed: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let text = std::fs::read_to_string(fixture_path(name)).unwrap();
+    let cfg = RunConfig::from_toml_str(&text).unwrap();
+    let (pricers, _) = load_pricers(&cfg, &repo()).unwrap();
+    let (mut d, _) = build_driver(&cfg, &repo(), &pricers).unwrap();
+    d.set_trace(true);
+    let r = d.run().unwrap();
+    assert!(!r.driver.trace.is_empty(), "{name}: empty trace");
+    // The traced run is the binary's run: same releases and pool events.
+    let m = json_file(&out.join("manifest.json"));
+    assert_eq!(m["consumed"]["releases"], r.driver.consumed_releases(), "{name}: releases");
+    assert_eq!(m["consumed"]["pool_events"], r.driver.consumed_pool_events(), "{name}: events");
+    std::fs::write(out.join("trace.txt"), condense_trace(&r.driver.trace)).unwrap();
+    wall
+}
+
+/// The ordering trace with each run of consecutive `engine:Iteration@t` lines (~99% of it,
+/// incompressible f64 times) folded into one line: count, first and last time, and an FNV-1a
+/// hash of the folded lines. Exact (up to hash collisions), and ~100× smaller.
+fn condense_trace(lines: &[String]) -> String {
+    const IT: &str = "engine:Iteration@";
+    let mut out = String::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if !lines[i].starts_with(IT) {
+            out += &lines[i];
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        let j = i + lines[i..].iter().take_while(|l| l.starts_with(IT)).count();
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for l in &lines[i..j] {
+            for b in l.bytes().chain(std::iter::once(b'\n')) {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        out += &format!(
+            "engine:Iteration x{} [{}, {}] fnv={h:016x}\n",
+            j - i,
+            &lines[i][IT.len()..],
+            &lines[j - 1][IT.len()..]
+        );
+        i = j;
+    }
+    out
+}
+
+fn json_file(p: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())))
+        .unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+fn strip_manifest(mut m: Value) -> Value {
+    for k in MANIFEST_VOLATILE {
+        m.as_object_mut().unwrap().remove(*k);
+    }
+    m
+}
+
+fn zstd_text(p: &Path) -> String {
+    String::from_utf8(zstd::decode_all(&std::fs::read(p).unwrap()[..]).unwrap()).unwrap()
+}
+
+/// Capture `name` into `dst` (the stored golden files). Returns (wall s, bytes stored, the
+/// binary's `commits.spotlab`, `il_patches`).
+fn capture_one(name: &str, dst: &Path) -> (f64, u64, String, Value) {
+    let out = tmp(&format!("cap-{name}"));
+    let run = out.join("run");
+    let wall = run_fixture(name, &run);
+    let _ = std::fs::remove_dir_all(dst);
+    std::fs::create_dir_all(dst).unwrap();
+    for f in ["summary.json", "instances.jsonl", "instance_events.jsonl"] {
+        std::fs::copy(run.join(f), dst.join(f)).unwrap();
+    }
+    for f in LEGACY_ZST {
+        if run.join(f).exists() {
+            std::fs::copy(run.join(f), dst.join(f)).unwrap();
+        }
+    }
+    let full = json_file(&run.join("manifest.json"));
+    let commit = full["commits"]["spotlab"].as_str().unwrap().to_string();
+    let il_patches = full["il_patches"].clone();
+    let m = strip_manifest(full);
+    std::fs::write(dst.join("manifest.json"), serde_json::to_string_pretty(&m).unwrap() + "\n")
+        .unwrap();
+    let trace = std::fs::read(run.join("trace.txt")).unwrap();
+    std::fs::write(dst.join("trace.txt.zst"), zstd::encode_all(&trace[..], 19).unwrap()).unwrap();
+    let bytes = std::fs::read_dir(dst).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).sum();
+    let _ = std::fs::remove_dir_all(&out);
+    (wall, bytes, commit, il_patches)
+}
+
+#[test]
+#[ignore = "rewrites the goldens; run once via tools/goldens/capture.sh"]
+fn golden_capture() {
+    let root = golden_root();
+    let mut fixtures = BTreeMap::new();
+    let mut source = String::new();
+    let mut il_patches = Value::Null;
+    for name in FIXTURES {
+        // The commit compiled into the binary (SPOTLAB_GIT_SHA) is the goldens' source.
+        let (wall, bytes, commit, patches) = capture_one(name, &root.join(name));
+        eprintln!("{name}: {wall:.2} s, {bytes} B");
+        let wall = (wall * 100.0).round() / 100.0;
+        fixtures.insert(name.to_string(), json!({ "wall_s": wall, "bytes": bytes }));
+        (source, il_patches) = (commit, patches);
+    }
+    let clean = !source.ends_with("-dirty") && source != "unknown";
+    assert!(
+        clean || std::env::var_os("GOLDEN_ALLOW_DIRTY").is_some(),
+        "capture from a clean commit (binary reports {source:?}); GOLDEN_ALLOW_DIRTY=1 overrides"
+    );
+    let g = json!({
+        "schema": "golden.v1",
+        "design": "docs/design/outputs.md §8 (WP G)",
+        "source_commit": source,
+        "il_patches": il_patches,
+        "timing_model": "roofline",
+        "fixtures": fixtures,
+    });
+    std::fs::write(root.join("GOLDEN.json"), serde_json::to_string_pretty(&g).unwrap() + "\n")
+        .unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// comparison
+
+fn allowed(f: impl Fn(&Allowed) -> bool) -> bool {
+    ALLOWED.iter().any(f)
+}
+
+/// JSON paths where `a` and `b` differ (at most a few, for the message).
+fn json_diff(path: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
+    if out.len() >= 8 || a == b {
+        return;
+    }
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            let keys: BTreeSet<&String> = x.keys().chain(y.keys()).collect();
+            for k in keys {
+                match (x.get(k), y.get(k)) {
+                    (Some(u), Some(v)) => json_diff(&format!("{path}.{k}"), u, v, out),
+                    (u, v) => out.push(format!("{path}.{k}: {u:?} vs {v:?}")),
+                }
+            }
+        }
+        (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
+            for (i, (u, v)) in x.iter().zip(y).enumerate() {
+                json_diff(&format!("{path}[{i}]"), u, v, out);
+            }
+        }
+        _ => out.push(format!("{path}: {} vs {}", trunc(a), trunc(b))),
+    }
+}
+
+fn trunc(v: &Value) -> String {
+    let s = v.to_string();
+    if s.len() > 200 {
+        format!("{}…", &s[..200])
+    } else {
+        s
+    }
+}
+
+fn check_json(what: &str, golden: &Value, fresh: &Value, errs: &mut Vec<String>) {
+    let mut d = Vec::new();
+    json_diff("", golden, fresh, &mut d);
+    if !d.is_empty() {
+        errs.push(format!("{what} differs (golden vs fresh): {}", d.join("; ")));
+    }
+}
+
+/// D7 `used_pools.v1`: drop `pool_event` rows of pools no instance of the run used.
+fn used_pools_filter(events: &str, instances: &str) -> String {
+    let used: BTreeSet<String> = instances
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["pool"].as_str().unwrap().to_string())
+        .collect();
+    events
+        .lines()
+        .filter(|l| {
+            let e: Value = serde_json::from_str(l).unwrap();
+            e["kind"] != "pool_event"
+                || e["details"]["pool"].as_str().is_some_and(|p| used.contains(p))
+        })
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+fn check_lines(what: &str, golden: &str, fresh: &str, requests: bool, errs: &mut Vec<String>) {
+    let (g, f): (Vec<&str>, Vec<&str>) = (golden.lines().collect(), fresh.lines().collect());
+    if g.len() != f.len() {
+        errs.push(format!("{what}: {} lines golden, {} fresh", g.len(), f.len()));
+        return;
+    }
+    let mut bad = 0;
+    for (i, (a, b)) in g.iter().zip(&f).enumerate() {
+        if a == b {
+            continue;
+        }
+        let a: Value = serde_json::from_str(a).unwrap();
+        let mut b: Value = serde_json::from_str(b).unwrap();
+        if requests
+            && allowed(|x| matches!(x, Allowed::RequestsInstanceFromNull))
+            && a["instance"].is_null()
+        {
+            b["instance"] = Value::Null;
+        }
+        if a != b {
+            bad += 1;
+            if bad <= 3 {
+                check_json(&format!("{what} line {}", i + 1), &a, &b, errs);
+            }
+        }
+    }
+    if bad > 3 {
+        errs.push(format!("{what}: {bad} lines differ in total"));
+    }
+}
+
+/// Compare a fresh run dir with the goldens of `name`; returns the differences.
+fn compare(name: &str, golden: &Path, fresh: &Path) -> Vec<String> {
+    let mut errs = Vec::new();
+    let read = |p: PathBuf| std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    if read(fresh.join("run.toml")) != read(fixture_path(name)) {
+        errs.push("run.toml differs from the fixture".into());
+    }
+    // instances.jsonl: bytes (as JSON lines, for a readable message).
+    let (gi, fi) = (read(golden.join("instances.jsonl")), read(fresh.join("instances.jsonl")));
+    if gi != fi {
+        check_lines("instances.jsonl", &gi, &fi, false, &mut errs);
+        if errs.is_empty() {
+            errs.push("instances.jsonl: bytes differ".into());
+        }
+    }
+    // instance_events.jsonl: bytes, after the D7 filter on both sides if allowed.
+    let (mut ge, mut fe) = (read(golden.join("instance_events.jsonl")), read(fresh.join("instance_events.jsonl")));
+    if allowed(|x| matches!(x, Allowed::InstanceEventsUsedPools)) {
+        ge = used_pools_filter(&ge, &gi);
+        fe = used_pools_filter(&fe, &fi);
+    }
+    if ge != fe {
+        let n = errs.len();
+        check_lines("instance_events.jsonl", &ge, &fe, false, &mut errs);
+        if errs.len() == n {
+            errs.push("instance_events.jsonl: bytes differ".into());
+        }
+    }
+    // summary.json: parsed, minus allowed added keys.
+    let gs = json_file(&golden.join("summary.json"));
+    let mut fs = json_file(&fresh.join("summary.json"));
+    for a in ALLOWED {
+        if let Allowed::SummaryAddedKeys(keys) = a {
+            for k in *keys {
+                if gs.get(*k).is_none() {
+                    fs.as_object_mut().unwrap().remove(*k);
+                }
+            }
+        }
+    }
+    check_json("summary.json", &gs, &fs, &mut errs);
+    // manifest.json: parsed, minus the volatile keys.
+    let gm = json_file(&golden.join("manifest.json"));
+    let fm = strip_manifest(json_file(&fresh.join("manifest.json")));
+    check_json("manifest.json", &gm, &fm, &mut errs);
+    // Legacy per-unit artifacts: decompressed JSON lines.
+    for f in LEGACY_ZST {
+        match (golden.join(f).exists(), fresh.join(f).exists()) {
+            (false, false) => {}
+            (true, true) => check_lines(
+                f,
+                &zstd_text(&golden.join(f)),
+                &zstd_text(&fresh.join(f)),
+                *f == "requests.jsonl.zst",
+                &mut errs,
+            ),
+            (g, _) => errs.push(format!("{f}: present in golden {g}, fresh {}", !g)),
+        }
+    }
+    // The ordering trace: every line.
+    let gt = zstd_text(&golden.join("trace.txt.zst"));
+    let ft = read(fresh.join("trace.txt"));
+    if gt != ft {
+        let (g, f): (Vec<&str>, Vec<&str>) = (gt.lines().collect(), ft.lines().collect());
+        let i = g.iter().zip(&f).position(|(a, b)| a != b).unwrap_or(g.len().min(f.len()));
+        errs.push(format!(
+            "trace: {} lines golden, {} fresh; first difference at line {}: {:?} vs {:?}",
+            g.len(),
+            f.len(),
+            i + 1,
+            g.get(i),
+            f.get(i)
+        ));
+    }
+    // No unexpected files in the run dir.
+    let known: BTreeSet<&str> = ["run.toml", "manifest.json", "summary.json", "instances.jsonl",
+                                 "instance_events.jsonl", "trace.txt"]
+        .into_iter()
+        .chain(LEGACY_ZST.iter().copied())
+        .chain(VOLATILE.iter().copied())
+        .chain(ALLOWED.iter().flat_map(|a| match a {
+            Allowed::ExtraFiles(f) => f.to_vec(),
+            _ => vec![],
+        }))
+        .collect();
+    for e in std::fs::read_dir(fresh).unwrap() {
+        let n = e.unwrap().file_name().into_string().unwrap();
+        if !known.contains(n.as_str()) {
+            errs.push(format!("unexpected file {n} in the run dir"));
+        }
+    }
+    errs
+}
+
+#[test]
+fn golden_reproduces() {
+    let root = golden_root();
+    let g = json_file(&root.join("GOLDEN.json"));
+    let listed: Vec<&str> = g["fixtures"].as_object().unwrap().keys().map(|s| s.as_str()).collect();
+    let mut want: Vec<&str> = FIXTURES.to_vec();
+    want.sort();
+    assert_eq!(listed, want, "GOLDEN.json fixtures vs FIXTURES");
+    let mut failures = Vec::new();
+    for name in FIXTURES {
+        let dir = tmp(&format!("cmp-{name}"));
+        let fresh = dir.join("run");
+        run_fixture(name, &fresh);
+        let errs = compare(name, &root.join(name), &fresh);
+        if errs.is_empty() {
+            let _ = std::fs::remove_dir_all(&dir);
+        } else {
+            failures.push(format!("{name} (kept in {}):\n  {}", dir.display(), errs.join("\n  ")));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "golden mismatches (source commit {}; allowed: {ALLOWED:?}):\n{}",
+        g["source_commit"],
+        failures.join("\n")
+    );
+}

@@ -1,0 +1,78 @@
+{
+  "design": "docs/design/outputs.md §8 (WP G)",
+  "fixtures": {
+    "dp_attention": {
+      "bytes": 39681,
+      "wall_s": 0.17
+    },
+    "drain": {
+      "bytes": 39824,
+      "wall_s": 0.16
+    },
+    "drain_notice": {
+      "bytes": 39650,
+      "wall_s": 0.18
+    },
+    "event_conditioned": {
+      "bytes": 40373,
+      "wall_s": 0.17
+    },
+    "jit_hybrid": {
+      "bytes": 41699,
+      "wall_s": 0.15
+    },
+    "kv_preemption": {
+      "bytes": 41015,
+      "wall_s": 0.27
+    },
+    "migrate_all_stop_and_copy": {
+      "bytes": 42048,
+      "wall_s": 0.19
+    },
+    "migrate_all_two_phase": {
+      "bytes": 42407,
+      "wall_s": 0.14
+    },
+    "overprovision_fallback": {
+      "bytes": 40570,
+      "wall_s": 0.16
+    },
+    "pd": {
+      "bytes": 55484,
+      "wall_s": 0.15
+    },
+    "replay": {
+      "bytes": 39918,
+      "wall_s": 0.16
+    },
+    "sessions": {
+      "bytes": 23090,
+      "wall_s": 0.03
+    },
+    "spec_decode": {
+      "bytes": 39750,
+      "wall_s": 0.22
+    }
+  },
+  "il_patches": [
+    "1",
+    "2",
+    "2b",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "10",
+    "11",
+    "12",
+    "13",
+    "14",
+    "15",
+    "16"
+  ],
+  "schema": "golden.v1",
+  "source_commit": "bccf2652983b85bd5d63c4c02401afd1e360b4d5",
+  "timing_model": "roofline"
+}
