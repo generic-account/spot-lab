@@ -118,8 +118,12 @@ def summary_columns(s: dict) -> dict:
     stream = s.get("event_stream")
     if stream is not None:
         out["event_stream_sha256"] = stream.get("sha256")
+        # availability.md §6.3 event-stream check (analysis.avail_rules) compares cutoff and count too.
+        out["event_stream_cutoff_s"] = stream.get("cutoff_s")
+        out["event_stream_n_events"] = stream.get("n_events")
     fleet_mix = s.get("fleet_mix")
     if fleet_mix is not None:
+        out["fleet_mix"] = json.dumps(fleet_mix, separators=(",", ":"), sort_keys=True)
         fallback = 0.0
         counts = dict.fromkeys(REBALANCE_COUNTERS, 0)
         for role in ("aggregated", "prefill", "decode"):
@@ -347,7 +351,19 @@ def find_plan_dir(runs_dir: Path, entries: List[dict]) -> Optional[Path]:
     return p if (p / "plan.jsonl").exists() else None
 
 
-def plan_meta(plan_dir: Optional[Path]) -> Optional[dict]:
+def plan_meta(plan_dir) -> Optional[dict]:
+    """planner_key -> meta of a plan dir, or merged over a list of plan dirs (e.g. base and
+    extension plans). A key in several dirs keeps the first dir's meta (the extension plan repeats
+    the base reps; their run identity is checked by analysis.avail_grid.load_plan_lines)."""
+    if isinstance(plan_dir, (list, tuple)):
+        parts = [m for m in (plan_meta(d) for d in plan_dir) if m is not None]
+        if not parts:
+            return None
+        out = {}
+        for m in parts:
+            for k, v in m.items():
+                out.setdefault(k, v)
+        return out
     if plan_dir is None or not (Path(plan_dir) / "plan.jsonl").exists():
         return None
     out = {}
@@ -375,9 +391,9 @@ def rejoin_meta(entries: List[dict], meta: Optional[dict]) -> List[dict]:
     return out
 
 
-def build(runs_dir: Path, plan_dir: Optional[Path] = None, *, rebill: bool = True) -> pd.DataFrame:
-    """Ledger rows of a runs dir. ``plan_dir``: the main plan whose meta the rows carry (default:
-    found from the index, `find_plan_dir`). ``rebill``: add the failure-free re-billed rows of
+def build(runs_dir: Path, plan_dir=None, *, rebill: bool = True) -> pd.DataFrame:
+    """Ledger rows of a runs dir. ``plan_dir``: the main plan whose meta the rows carry, or a list
+    of plan dirs whose meta is merged (default: found from the index, `find_plan_dir`). ``rebill``: add the failure-free re-billed rows of
     ff_rebill siblings (analysis.ff_rebill)."""
     runs_dir = Path(runs_dir)
     rows = []

@@ -172,3 +172,73 @@ def pareto_front(points: np.ndarray, sense: Sequence[str]) -> np.ndarray:
         if np.any(le & lt):
             mask[i] = False
     return mask
+
+
+# ------------------------------------------------------------------------------ paired contrasts
+# docs/design/availability.md §6.3: the `ratio_ci_delta` linearization applied pairwise. An arm is
+# (C_r, N_r) over a common, aligned rep set; a contrast is a signed sum of arm log-ratios
+# L = Σ_i s_i ln(ΣC_i / ΣN_i) with per-rep influence z_r = Σ_i s_i (C_i,r / C̄_i − N_i,r / N̄_i),
+# se = sd(z) / √n and the interval L ± t_{(1+level)/2, n−1} · se. n = 1 (or a non-finite L)
+# returns the point estimate with NaN bounds, as `ratio_ci_delta` does for n < 2.
+PAIRED_LEVEL = 0.90
+
+
+def _safe_log(x: float) -> float:
+    """ln x for x > 0 (inf for +inf), −inf for x = 0, NaN for a negative or NaN sum."""
+    if x > 0:
+        return math.log(x) if math.isfinite(x) else math.inf
+    return -math.inf if x == 0 else math.nan
+
+
+def contrast_log_ratio_ci(arms: Sequence[tuple], level: float = PAIRED_LEVEL) -> Estimate:
+    """``arms``: [(sign, C, N), ...] with C, N aligned per rep (same length n for every arm).
+    A repeated arm (same data, opposite signs) cancels exactly."""
+    if not arms:
+        raise ValueError("contrast needs at least one arm")
+    n = len(arms[0][1])
+    L = 0.0
+    finite = True
+    z = np.zeros(n)
+    for s, c, d in arms:
+        c = np.asarray(c, float)
+        d = np.asarray(d, float)
+        if len(c) != n or len(d) != n:
+            raise ValueError("contrast arms must be aligned on the same reps")
+        sc, sd_ = float(c.sum()), float(d.sum())
+        if n == 0 or not (sc > 0 and sd_ > 0 and math.isfinite(sc) and math.isfinite(sd_)):
+            finite = False
+            lc = _safe_log(sc)
+            ld = _safe_log(sd_)
+            with np.errstate(invalid="ignore"):
+                L = float(L + s * (lc - ld)) if n else math.nan
+            continue
+        L += s * (math.log(sc) - math.log(sd_))
+        z += s * (c / c.mean() - d / d.mean())
+    if n < 2 or not finite or not math.isfinite(L):
+        return Estimate(L, math.nan, math.nan, n, "paired-delta-t")
+    se = float(np.std(z, ddof=1)) / math.sqrt(n)
+    t = float(sps.t.ppf(0.5 + level / 2, n - 1))
+    return Estimate(L, L - t * se, L + t * se, n, "paired-delta-t")
+
+
+def paired_log_ratio_ci(Ca, Na, Cb, Nb, level: float = PAIRED_LEVEL) -> Estimate:
+    """L = ln J_a − ln J_b, J = ΣC/ΣN, paired on the same reps (availability.md §6.3)."""
+    return contrast_log_ratio_ci([(+1, Ca, Na), (-1, Cb, Nb)], level)
+
+
+def paired_diff_ci(Na, Ma, Nb, Mb, level: float = PAIRED_LEVEL) -> Estimate:
+    """Q difference Q_a − Q_b, Q = ΣN/ΣM, paired: z_r = (N_a,r − Q_a M_a,r)/M̄_a − (N_b,r − Q_b M_b,r)/M̄_b."""
+    na, ma, nb, mb = (np.asarray(x, float) for x in (Na, Ma, Nb, Mb))
+    n = len(na)
+    if not (len(ma) == len(nb) == len(mb) == n):
+        raise ValueError("paired arms must be aligned on the same reps")
+    if n == 0 or not (ma.sum() > 0 and mb.sum() > 0):
+        return Estimate(math.nan, math.nan, math.nan, n, "paired-delta-t")
+    qa, qb = na.sum() / ma.sum(), nb.sum() / mb.sum()
+    D = float(qa - qb)
+    if n < 2:
+        return Estimate(D, math.nan, math.nan, n, "paired-delta-t")
+    z = (na - qa * ma) / ma.mean() - (nb - qb * mb) / mb.mean()
+    se = float(np.std(z, ddof=1)) / math.sqrt(n)
+    t = float(sps.t.ppf(0.5 + level / 2, n - 1))
+    return Estimate(D, D - t * se, D + t * se, n, "paired-delta-t")

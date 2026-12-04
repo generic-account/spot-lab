@@ -1,0 +1,5 @@
+p5.48xlarge|us-east-1a|spot	1	409c200000000000	{"kind":"fraction","value":0.25}	null	null
+p5.48xlarge|us-east-1a|spot	2	40b3880000000000	{"kind":"fraction","value":0.5}	600.0	null
+p5.48xlarge|us-east-1a|spot	3	40b3ec0000000000	{"kind":"fraction","value":0.25}	null	null
+p5.48xlarge|us-east-1a|spot	4	40d3880000000000	{"kind":"fraction","value":0.1}	null	null
+p5.48xlarge|us-east-1a|spot	5	40dd4c0000000000	{"kind":"cap_to","value":8}	null	null

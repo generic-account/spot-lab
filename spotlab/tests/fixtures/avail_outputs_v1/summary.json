@@ -1,0 +1,163 @@
+{
+  "availability": {
+    "per_pool": {
+      "p5.48xlarge|us-east-1a|spot": {
+        "coverage_s_run": 2040.0,
+        "coverage_s_window": 720.0,
+        "events_run": 5,
+        "events_window": 4,
+        "not_applicable_run": 1,
+        "not_applicable_window": 1,
+        "not_triggered_run": 1,
+        "not_triggered_window": 1,
+        "opened_run": 2,
+        "opened_window": 1,
+        "refusals_run": 4,
+        "refusals_window": 4,
+        "suppressed_run": 1,
+        "suppressed_window": 1
+      }
+    }
+  },
+  "bill": {
+    "idle": 15.0,
+    "noticed": 2.5,
+    "refunded": 0.0,
+    "serving": 1860.25,
+    "standby": 0.0,
+    "startup": 25.0,
+    "total": 1904.25,
+    "transfer": 1.5
+  },
+  "completed_tokens": 0,
+  "daily": [
+    {
+      "cost": 1904.25,
+      "day": 0,
+      "n_counted": 10200,
+      "n_slo": {
+        "interactive": 10050
+      },
+      "partial": true
+    }
+  ],
+  "event": null,
+  "event_stream": {
+    "cutoff_s": 46800.0,
+    "n_events": 5,
+    "sha256": "d8b9c4e85dcfc6147530496f1aaabe2ee06632fee552840ead48833f2f2cb96f",
+    "version": "pool_event_stream.v1"
+  },
+  "fleet_mix": {
+    "aggregated": {
+      "deficit_s": 0.0,
+      "od_fallback_instance_s": 1100.0,
+      "realized_spot_share": 0.991869918699187,
+      "rebalance": {
+        "abandoned": 0,
+        "adopted_as_recovery": 0,
+        "committed": 1,
+        "committed_od_terminated": 0,
+        "drain_interrupted": 0,
+        "drain_timeouts": 0,
+        "drained": 1,
+        "prespin_started": 1,
+        "probe_deferred_budget": 0,
+        "probe_deferred_deficit": 0
+      },
+      "subwindows": [
+        {
+          "deficit_s": 0.0,
+          "k": 0,
+          "od_fallback_instance_s": 1100.0,
+          "realized_spot_share": 0.9836829836829837
+        },
+        {
+          "deficit_s": 0.0,
+          "k": 1,
+          "od_fallback_instance_s": 0.0,
+          "realized_spot_share": 1.0
+        }
+      ]
+    }
+  },
+  "hist": {},
+  "n_counted": 10200,
+  "offered_tokens": 0,
+  "per_pool": {
+    "p5.48xlarge|us-east-1a|on_demand": {
+      "exposure_instance_days": 0.0127,
+      "pool_events": 0,
+      "provider_losses": 0
+    },
+    "p5.48xlarge|us-east-1a|spot": {
+      "exposure_instance_days": 1.45,
+      "pool_events": 4,
+      "provider_losses": 1
+    }
+  },
+  "schema": "summary.v1",
+  "secondary": {
+    "usd_per_completed_unit": null,
+    "usd_per_delivered_token": null
+  },
+  "slo": {
+    "interactive": {
+      "n_slo": 10050,
+      "n_slo_turns": 10050,
+      "q": 0.9852941176470589
+    }
+  },
+  "subwindows": {
+    "items": [
+      {
+        "bill": {
+          "idle": 10.0,
+          "noticed": 2.5,
+          "refunded": 0.0,
+          "serving": 900.0,
+          "standby": 0.0,
+          "startup": 25.0,
+          "total": 939.0,
+          "transfer": 1.5
+        },
+        "cost": 939.0,
+        "k": 0,
+        "n_counted": 5000,
+        "n_slo": {
+          "interactive": 4900
+        },
+        "t0_s": 3600.0,
+        "t1_s": 25200.0
+      },
+      {
+        "bill": {
+          "idle": 5.0,
+          "noticed": 0.0,
+          "refunded": 0.0,
+          "serving": 960.0,
+          "standby": 0.0,
+          "startup": 0.0,
+          "total": 965.0,
+          "transfer": 0.0
+        },
+        "cost": 965.0,
+        "k": 1,
+        "n_counted": 5200,
+        "n_slo": {
+          "interactive": 5150
+        },
+        "t0_s": 25200.0,
+        "t1_s": 46800.0
+      }
+    ],
+    "residual_cost": 0.25,
+    "subwindow_s": 21600.0
+  },
+  "transfer_cost": 1.5,
+  "turns_counted": 10200,
+  "window": [
+    3600.0,
+    46800.0
+  ]
+}
