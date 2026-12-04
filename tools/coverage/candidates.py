@@ -91,9 +91,6 @@ EXTRA = [
     for g in ("h100_sxm", "h200_sxm")
 ]
 
-# Optional reference GPU (not swept by default; pass --gpus b200_sxm).
-REFERENCE_GPUS = ["b200_sxm"]
-
 # Representative points (tokens). Prefill points use batch 1; decode points use
 # run_static's generation phase at the given batch and context.
 PREFILL_ISL = [2048, 16384, 65536, 131072, 262144]

@@ -142,11 +142,9 @@ def first_order(ctx: Context) -> Tuple[pd.DataFrame, str]:
             return pd.DataFrame(), "no event-conditioned runs"
         if ctx.plan_dir is None:
             return pd.DataFrame(), "event-conditioned runs present but no plan dir (plan.json cells)"
-        from ..__main__ import _rk_lookup
-
         try:
             cells = json.loads((ctx.plan_dir / "plan.json").read_text())["cells"]
-            rk_of = _rk_lookup(ctx.plan_dir, ctx.refstats, ctx.analytic_rk)
+            rk_of = E.rk_lookup(ctx.plan_dir, ctx.refstats, ctx.analytic_rk)
             split = "heldout" if (ec["split"] == "heldout").any() else "selection"
             df = ctx.df.copy()
             df["meta_candidate_key"] = df["cand"]

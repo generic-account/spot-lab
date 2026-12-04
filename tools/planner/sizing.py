@@ -34,9 +34,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from tools.common.files import sha256_file
+
 from . import plan as P
 from . import search3 as S3
+from .feasibility import check_role
 from .ids import id_of, split_of
+from .plan.candidates import _id_table, _policy_tables, _v3_role_choice
 
 SCHEMA = "spotlab.sizing.v1"
 RULE = {"name": "smallest_passing_with_failing_predecessor", "version": 1}
@@ -46,11 +50,7 @@ RULE = {"name": "smallest_passing_with_failing_predecessor", "version": 1}
 def file_sha256(p: Optional[Path]) -> Optional[str]:
     if p is None or not Path(p).exists():
         return None
-    h = hashlib.sha256()
-    with open(p, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    return sha256_file(p)
 
 
 def _git_head(d: Path) -> Optional[str]:
@@ -169,29 +169,29 @@ def representative(spec: dict, ctx, unit: Unit, n: int) -> P.Candidate:
     standby 0 (search-v3 §3.11; the ff_rebill representative uses the same rule)."""
     search = spec["search"]
     roles = list(unit.shapes)
-    pol = P._policy_tables(search, roles)[0]
+    pol = _policy_tables(search, roles)[0]
     rcs = {}
     if unit.kind == "aggregated":
         sh = unit.shapes["aggregated"]
         rpi = int(sh.result.derived["replicas_per_instance"])
         sf = max(float(x) for x in S3.as_list(search["aggregated"].get("spot_fraction", [0.0])))
-        rcs["aggregated"] = P._v3_role_choice(sh, n * rpi, S3.spot_fraction_of(S3.realized_spot(n, sf), n), 0)
+        rcs["aggregated"] = _v3_role_choice(sh, n * rpi, S3.spot_fraction_of(S3.realized_spot(n, sf), n), 0)
     else:
         p, d = unit.shapes["prefill"], unit.shapes["decode"]
         rpi_p, rpi_d = int(p.result.derived["replicas_per_instance"]), int(d.result.derived["replicas_per_instance"])
         a, b, up, ud = S3.pd_units(rpi_p, rpi_d, unit.ratio)
         for role, sh, ni, rpi in (("prefill", p, n * a * up, rpi_p), ("decode", d, n * b * ud, rpi_d)):
             sf = max(float(x) for x in S3.as_list(search[role].get("spot_fraction", [0.0])))
-            rcs[role] = P._v3_role_choice(sh, ni * rpi, S3.spot_fraction_of(S3.realized_spot(ni, sf), ni), 0)
+            rcs[role] = _v3_role_choice(sh, ni * rpi, S3.spot_fraction_of(S3.realized_spot(ni, sf), ni), 0)
     first = next(iter(rcs.values()))
     table = dict(pol, **S3.candidate_extra(first.variant, first.scheduler_profile, ctx.model_entry))
     for r, rc in rcs.items():
         table[r] = rc.table()
     if unit.ratio is not None:
         table["pd_ratio"] = unit.ratio
-    res = {r: P.check_role(rc, ctx) for r, rc in rcs.items()}
+    res = {r: check_role(rc, ctx) for r, rc in rcs.items()}
     reasons = [f"{r}:{x}" for r, rr in res.items() for x in rr.reasons]
-    return P.Candidate(id_of(P._id_table(table, rcs)), table, rcs, res, not reasons, reasons)
+    return P.Candidate(id_of(_id_table(table, rcs)), table, rcs, res, not reasons, reasons)
 
 
 def next_needed(unit: Unit, slos: List[str], q_min: float, n_cap: int) -> List[int]:

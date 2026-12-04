@@ -38,6 +38,7 @@ from typing import Callable, Dict, List, Optional
 
 import tomli_w
 
+from tools.common.run_files import read_run_index
 from tools.paths import data_root as default_data_root, repo_root
 
 from . import outputs as OUT
@@ -94,32 +95,7 @@ def load_plan(plan_dir: Path) -> List[dict]:
 
 
 def _read_index(runs_dir: Path, log: Optional[Callable[[str], None]] = None) -> tuple[Dict[str, dict], Optional[int]]:
-    p = Path(runs_dir) / "index.jsonl"
-    out: Dict[str, dict] = {}
-    if not p.exists():
-        return out, None
-    raw_lines = p.read_bytes().splitlines(keepends=True)
-    non_empty = []
-    offset = 0
-    for lineno, raw in enumerate(raw_lines, 1):
-        if raw.strip():
-            non_empty.append((lineno, offset, raw))
-        offset += len(raw)
-    warn = log or (lambda s: print(s, file=sys.stderr, flush=True))
-    truncate_to: Optional[int] = None
-    for i, (lineno, line_offset, raw) in enumerate(non_empty):
-        try:
-            e = json.loads(raw.decode("utf-8"))
-            if not isinstance(e, dict) or not isinstance(e.get("planner_key"), str):
-                raise ValueError("index entry must be a JSON object with string 'planner_key'")
-        except (UnicodeDecodeError, ValueError) as exc:
-            if i == len(non_empty) - 1:
-                warn(f"warning: ignoring unparsable last line in {p}:{lineno} (will rerun on resume): {exc}")
-                truncate_to = line_offset
-                break
-            raise ValueError(f"{p}:{lineno}: unparsable index line: {exc}") from None
-        out[e["planner_key"]] = e
-    return out, truncate_to
+    return read_run_index(Path(runs_dir), recover_tail=True, log=log)
 
 
 def read_index(runs_dir: Path, *, log: Optional[Callable[[str], None]] = None) -> Dict[str, dict]:
@@ -682,7 +658,7 @@ class Runner:
         for i in range(1, len(rules) + 1):
             opts = P.Options(**{k: (Path(v) if k in ("root", "data_root", "out", "timing_dir", "systems", "sizing",
                                                      "spotlab_bin") and v else v)
-                                for k, v in po.items() if k not in ("coverage", "data_dir")},
+                                for k, v in po.items() if k not in ("coverage", "data_dir", "allow_pending_rust")},
                              coverage=[Path(p) for p in po["coverage"]] if po.get("coverage") is not None else None)
             P.plan(Path(self.plan_summary["spec"]), opts, reduction=rules[:i])
             self.plan_summary = json.loads((Path(self.o.plan_dir) / "plan.json").read_text())

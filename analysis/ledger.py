@@ -20,26 +20,12 @@ from typing import Iterable, List, Optional
 
 import pandas as pd
 
+from tools.common.run_files import read_json as _read_json, read_run_index, read_toml as _read_toml, run_dirs
+
 from .recovery import clusters_for_run, victim_summary
 
 HIST_KEYS = ("ttft", "tpot", "max_gap", "e2e")
 BILL_KEYS = ("serving", "idle", "standby", "startup", "noticed", "refunded", "transfer", "total")
-
-
-def _read_json(p: Path):
-    try:
-        return json.loads(p.read_text())
-    except (OSError, ValueError):
-        return None
-
-
-def _read_toml(p: Path):
-    try:
-        import tomllib
-
-        return tomllib.loads(p.read_text())
-    except (OSError, ValueError):
-        return None
 
 
 def candidate_columns(cand: dict, roles: Optional[dict] = None) -> dict:
@@ -310,14 +296,7 @@ def row_for_run(run_dir: Path, entry: Optional[dict] = None) -> dict:
 
 
 def read_index(runs_dir: Path) -> List[dict]:
-    p = runs_dir / "index.jsonl"
-    if not p.exists():
-        return []
-    latest = {}
-    for line in p.read_text().splitlines():
-        if line.strip():
-            e = json.loads(line)
-            latest[e["planner_key"]] = e  # last write wins (resumed runs append)
+    latest, _ = read_run_index(runs_dir)
     return [latest[k] for k in sorted(latest)]
 
 
@@ -391,19 +370,35 @@ def rejoin_meta(entries: List[dict], meta: Optional[dict]) -> List[dict]:
     return out
 
 
+def _discover_runs(runs_dir: Path, plan_dir, *, require_summary: bool = False):
+    """Yield indexed entries first, then unindexed manifest directories.
+
+    Outputs only uses unindexed directories with a summary and deduplicates resolved paths.
+    """
+    entries = read_index(runs_dir)
+    meta = plan_meta(plan_dir if plan_dir is not None else find_plan_dir(runs_dir, entries))
+    # Sizing probes dropped by rejoin_meta must stay excluded from the unindexed scan.
+    seen = {(runs_dir / e["dir"]).resolve() for e in entries
+            if e.get("dir") and (e.get("meta") or {}).get("stage") == "sizing"}
+    for e in rejoin_meta(entries, meta):
+        d = runs_dir / e["dir"] if e.get("dir") else None
+        yield e, d
+        if d is not None:
+            seen.add(d.resolve())
+    for d in run_dirs(runs_dir):
+        resolved = d.resolve()
+        if resolved not in seen and (not require_summary or (d / "summary.json").exists()):
+            yield None, d
+            if require_summary:
+                seen.add(resolved)
+
+
 def build(runs_dir: Path, plan_dir=None, *, rebill: bool = True) -> pd.DataFrame:
     """Ledger rows of a runs dir. ``plan_dir``: the main plan whose meta the rows carry, or a list
     of plan dirs whose meta is merged (default: found from the index, `find_plan_dir`). ``rebill``: add the failure-free re-billed rows of
     ff_rebill siblings (analysis.ff_rebill)."""
-    runs_dir = Path(runs_dir)
     rows = []
-    seen = set()
-    entries = read_index(runs_dir)
-    meta = plan_meta(plan_dir if plan_dir is not None else find_plan_dir(runs_dir, entries))
-    sizing_dirs = {(runs_dir / e["dir"]).resolve() for e in entries
-                   if e.get("dir") and (e.get("meta") or {}).get("stage") == "sizing"}
-    for e in rejoin_meta(entries, meta):
-        d = runs_dir / e["dir"] if e.get("dir") else None
+    for e, d in _discover_runs(Path(runs_dir), plan_dir):
         if d is None:
             # Never launched (e.g. skipped: failure-free infeasible). Kept as a non-ok row so the
             # estimators see the candidate's missing replication (no survivorship bias).
@@ -417,10 +412,6 @@ def build(runs_dir: Path, plan_dir=None, *, rebill: bool = True) -> pd.DataFrame
             rows.append(row)
             continue
         rows.append(row_for_run(d, e))
-        seen.add(d.resolve())
-    for mf in sorted(runs_dir.glob("*/manifest.json")):
-        if mf.parent.resolve() not in seen and mf.parent.resolve() not in sizing_dirs:
-            rows.append(row_for_run(mf.parent))
     df = pd.DataFrame(rows)
     if len(df):
         df = df.sort_values(["planner_key", "run_id"], na_position="last", kind="stable").reset_index(drop=True)

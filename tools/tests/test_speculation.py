@@ -5,9 +5,9 @@ from pathlib import Path
 import pytest
 
 from tools.planner import catalog as C
-from tools.planner import plan as P
 from tools.planner import speculation as S
 from tools.planner.feasibility import Context, RoleChoice, check_role
+from tools.planner.plan.candidates import _id_table, _role_choices
 
 ROOT = Path(__file__).resolve().parents[2]
 PROVIDER = C.load_provider(ROOT / "providers/aws.toml")
@@ -96,11 +96,11 @@ def test_role_table_and_acceptance():
 
 
 def test_candidate_ids_unchanged_without_spec_and_distinct_with():
-    a = P._id_table({"policy": "drain", "aggregated": {"tp": 1}}, {"aggregated": rc()})
-    b = P._id_table({"policy": "drain", "aggregated": {"tp": 1}}, {"aggregated": rc("ngram-3")})
+    a = _id_table({"policy": "drain", "aggregated": {"tp": 1}}, {"aggregated": rc()})
+    b = _id_table({"policy": "drain", "aggregated": {"tp": 1}}, {"aggregated": rc("ngram-3")})
     assert a == {"policy": "drain", "aggregated": {"tp": 1}}
     assert b["spec"] == {"aggregated": "ngram-3"}
-    choices = P._role_choices("aggregated", {"instance_types": ["p5.48xlarge"], "replicas": [8],
+    choices = _role_choices("aggregated", {"instance_types": ["p5.48xlarge"], "replicas": [8],
                                              "spec": ["off", "ngram-3"]}, "dense")
     assert [c.spec for c in choices] == ["off", "ngram-3"]
     assert json.dumps(choices[0].table()) == json.dumps(choices[1].table())
@@ -129,4 +129,4 @@ def test_ledger_candidate_columns_carry_role_spec():
     assert "aggregated_spec" not in candidate_columns(cand)
     assert id_of(cand) == "895cd94d0623725c"
     rcs = {"aggregated": RoleChoice("aggregated", "p5.48xlarge", 1, 1, 1, 8, 1.0, 0, False, spec="eagle3-3")}
-    assert id_of(P._id_table(cand, rcs)) == "4b21406856afd1c5"
+    assert id_of(_id_table(cand, rcs)) == "4b21406856afd1c5"

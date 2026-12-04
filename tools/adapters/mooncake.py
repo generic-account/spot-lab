@@ -23,12 +23,16 @@ Standard library only; run it with any Python >= 3.10 (e.g. a project venv).
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import subprocess
 import sys
 from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tools.common.files import sha256_file  # noqa: E402
 
 BLOCK_SIZE = 512
 
@@ -41,14 +45,6 @@ def git_sha() -> str:
         ).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return "unknown"
-
-
-def sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def convert(rows: list[dict], max_context: int) -> tuple[list[dict], dict]:
@@ -112,7 +108,7 @@ def main() -> int:
     meta = {
         "schema": "workload.request.v2",
         "source": args.source,
-        "source_version": f"sha256:{sha256(args.input)}",
+        "source_version": f"sha256:{sha256_file(args.input)}",
         "source_file": args.input.name,
         "adapter": f"tools/adapters/mooncake.py@{git_sha()}",
         "block_size": BLOCK_SIZE,

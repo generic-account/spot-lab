@@ -7,9 +7,10 @@ import pytest
 import tomli_w
 
 from analysis.ledger import REBALANCE_COUNTERS, availability_columns, row_for_run
+from tools.planner.ids import id_of
+from tools.planner.plan.candidates import _policy_tables
 from tools.planner.runner import ENV_ID_SECTIONS
 from tools.tests.test_planner import EXAMPLE, P, ROOT, _opts, _plan_cfgs
-from tools.planner.ids import id_of
 
 FIXTURES = ROOT / "tools/tests/fixtures"
 PARAMS = "spotlab/tests/fixtures/availability/params_v3.json"
@@ -192,11 +193,11 @@ def test_robustness_and_hash_identity(tmp_path, params):
 ])
 def test_opf_axis_validation(key, value):
     with pytest.raises(P.PlanError, match=key):
-        P._policy_tables({"aggregated": {"policy": "overprovision_fallback", key: value}}, ["aggregated"])
+        _policy_tables({"aggregated": {"policy": "overprovision_fallback", key: value}}, ["aggregated"])
 
 
 def test_opf_axes_cartesian_product():
-    tables = P._policy_tables({"policy": ["drain", "overprovision_fallback"], "replace_at": ["kill", "notice"],
+    tables = _policy_tables({"policy": ["drain", "overprovision_fallback"], "replace_at": ["kill", "notice"],
                                "rebalance": ["none", "spothedge"], "od_fallback": [True, False],
                                "aggregated": {}}, ["aggregated"])
     assert len(tables) == 10

@@ -11,6 +11,7 @@ import json
 import math
 from typing import Any
 
+from tools.common.files import sha256_file, trace_sidecar_path
 from tools.common.keyhash import key_hash
 
 
@@ -98,15 +99,13 @@ def content_id(path, kind: str) -> str:
     def file_hash(file: Path) -> str:
         if not stat.S_ISREG(file.stat().st_mode):
             raise ValueError(f"input_not_regular: {file}")
-        with file.open("rb") as stream:
-            return hashlib.file_digest(stream, "sha256").hexdigest()
+        return sha256_file(file)
 
     path = Path(path)
     if kind == "file":
         return file_hash(path)
     if kind == "file+sidecar":
-        name = path.name.removesuffix(".zst") if path.name.endswith(".jsonl.zst") else path.name
-        sidecar = path.with_name(name.removesuffix(".jsonl") + ".meta.json")
+        sidecar = path.with_name(trace_sidecar_path(path.name))
         frame = f"spotlab.inputref.v1\nfile\0{file_hash(path)}\nsidecar\0{file_hash(sidecar)}\n"
         return hashlib.sha256(frame.encode("utf-8")).hexdigest()
     if kind != "dir":

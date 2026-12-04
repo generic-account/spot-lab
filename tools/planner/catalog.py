@@ -9,6 +9,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from tools.common.files import trace_sidecar_path
+
 REGISTRY = Path(__file__).with_name("registry.toml")
 GIB = float(1 << 30)
 
@@ -343,11 +345,7 @@ def workload_stats(path: str) -> dict:
 
 
 def _meta_path(p: Path) -> Path:
-    name = p.name
-    for suf in (".jsonl.zst", ".jsonl"):
-        if name.endswith(suf):
-            return p.with_name(name[: -len(suf)] + ".meta.json")
-    return p.with_suffix(".meta.json")
+    return Path(trace_sidecar_path(str(p), replace_suffix=True))
 
 
 def _open_text(p: Path):
