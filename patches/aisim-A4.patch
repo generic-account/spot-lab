@@ -1,9 +1,9 @@
 diff --git a/crates/core/src/perfmodel/engine/mla_a4.rs b/crates/core/src/perfmodel/engine/mla_a4.rs
 new file mode 100644
-index 0000000..26726a6
+index 0000000..8a1995f
 --- /dev/null
 +++ b/crates/core/src/perfmodel/engine/mla_a4.rs
-@@ -0,0 +1,480 @@
+@@ -0,0 +1,482 @@
 +// SPDX-License-Identifier: Apache-2.0
 +
 +//! SpotLab A4: integration fix for MLA phase routing and vLLM row dispatch.
@@ -15,6 +15,7 @@ index 0000000..26726a6
 +use crate::ScheduledRequestMetrics;
 +use crate::operators::base::Source;
 +use crate::operators::mla::{MlaModuleOp, query_generation_mla_module_table};
++use crate::perf_database::attention::generation_attn_flops;
 +
 +/// Latency is the maximum over ranks. Counts describe work across all ranks,
 +/// including ranks that did not determine latency.
@@ -100,11 +101,21 @@ index 0000000..26726a6
 +                    module.gemm_quant_mode,
 +                    module.native_num_heads,
 +                )?;
-+                let min = points.iter().map(|(coords, _)| coords[2]).reduce(f64::min);
-+                if min != Some(f64::from(PINNED_MIN_SEQUENCE)) {
-+                    return Err(AicError::InvalidEngineConfig(
-+                        "expected a minimum MLA generation module sequence key of 2".into(),
-+                    ));
++                let h = module.num_heads;
++                let gathered = h.checked_mul(module.dcp_size).ok_or_else(|| {
++                    AicError::InvalidEngineConfig("MLA gathered head count overflow".into())
++                })?;
++                for heads in std::iter::once(h).chain((gathered != h).then_some(gathered)) {
++                    let min = points
++                        .iter()
++                        .filter(|(coords, _)| coords[0] == f64::from(heads))
++                        .map(|(coords, _)| coords[2])
++                        .reduce(f64::min);
++                    if min != Some(f64::from(PINNED_MIN_SEQUENCE)) {
++                        return Err(AicError::InvalidEngineConfig(format!(
++                            "expected a minimum MLA generation module sequence key of 2 for {heads} heads"
++                        )));
++                    }
 +                }
 +            }
 +        }
@@ -310,16 +321,7 @@ index 0000000..26726a6
 +            .iter()
 +            .map(|row| f64::from(row.q) * f64::from(stripe(row, dcp)))
 +            .sum();
-+        let peak = self
-+            .engine
-+            .db
-+            .system_spec
-+            .gpu
-+            .bfloat16_tc_flops
-+            .filter(|peak| *peak > 0.0)
-+            .ok_or_else(|| {
-+                AicError::InvalidEngineConfig("MLA warm extends require a BF16 tensor peak".into())
-+            })?;
++        let peak = generation_attn_flops(&self.engine.db.system_spec, self.op.kv_cache_dtype)?;
 +        // Absorbed MLA attention floor, in ms per layer.
 +        let floor = 2.0 * pairs * f64::from(h * dcp) * (576.0 + 512.0) / peak * 1000.0;
 +        let delta = attention.latency_ms - baseline.latency_ms;

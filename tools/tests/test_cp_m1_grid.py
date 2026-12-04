@@ -93,3 +93,33 @@ def test_isolated_cli(tmp_path):
     subprocess.run([sys.executable, "-I", str(Path(m1.__file__)), "--output", str(output)],
                    check=True)
     assert json.loads(output.read_text()) == m1.build_grid()
+
+
+def test_cold_cells_and_dcp1_only_capacity():
+    limits = m1.predicted_limits()
+
+    def cold_lengths(grid):
+        return [cell["prefills"][0][1] for cell in grid["cells"] if cell["kind"] == "cold"]
+
+    assert cold_lengths(m1.build_grid()) == [2048, 16384]
+    limits[1] = replace(limits[1], max_num_scheduled_tokens=65536)
+    assert cold_lengths(m1.build_grid(limits)) == [2048, 16384]
+    limits[2] = replace(limits[2], max_num_scheduled_tokens=65536, num_gpu_blocks=100)
+    grid = m1.build_grid(limits)
+    assert cold_lengths(grid) == [2048, 16384, 65536]
+    cell = next(c for c in grid["cells"] if c["decode"] == [256000] and not c["prefills"])
+    assert cell["classification"] == "dcp1_only"
+    assert cell["checks"]["2"]["reasons"] == ["usable_blocks"]
+
+
+def test_cli_reports_empty_classes(monkeypatch, tmp_path, capsys):
+    limits = {d: replace(t, num_gpu_blocks=1) for d, t in m1.predicted_limits().items()}
+    grid = m1.build_grid(limits)
+    output = tmp_path / "grid.json"
+    monkeypatch.setattr(m1, "build_grid", lambda: grid)
+    monkeypatch.setattr(sys, "argv", ["m1_grid", "--output", str(output)])
+    with pytest.raises(SystemExit) as exc:
+        m1.main()
+    assert exc.value.code == 1
+    assert "M1 grid has empty classes" in capsys.readouterr().err
+    assert json.loads(output.read_text()) == grid

@@ -55,6 +55,8 @@ def compile_spec(
     draft_config: dict | None = None,
 ) -> tuple[bytes, dict]:
     """Return (bincode spec bytes with systems_path cleared, metadata)."""
+    if dcp_size == 1:
+        dcp_size = None
     speculation = speculation_cost_config(spec_method, nextn, draft_checkpoint, draft_config)
     compile_nextn = nextn if speculation is None else 0
     import aisim_core

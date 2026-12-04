@@ -50,6 +50,7 @@ def test_routed_experts_per_rank_independent_of_ep_split(ep):
 
 def test_tp8_ep8_weights_itemized():
     w = mm.weight_bytes_per_rank(KIMI, 8, 8)
+    assert w["total"] == 77_124_904_416
     assert w["attention_replicated"] == 61 * 2 * 7168 * (1536 + 576)
     assert w["attention_tp"] == 61 * 2 * (1536 * 64 * 192 + 512 * 64 * 256 + 64 * 128 * 7168) // 8
     assert w["embed_and_lm_head"] == 2 * 2 * 163840 * 7168 // 8
@@ -69,6 +70,7 @@ def test_kv_bytes_per_token_per_rank():
 @pytest.fixture
 def kimi_il_model():
     entry = load_registry()["models"]["kimi-k2.5"]
+    assert entry["precision"]["int4-experts"] == "checkpoint"
     return load_il_model(ROOT / entry["il_toml"])
 
 

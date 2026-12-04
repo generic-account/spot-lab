@@ -103,6 +103,7 @@ def effective_config(llm, args):
             "dcp": parallel.decode_context_parallel_size,
             "pcp": parallel.prefill_context_parallel_size,
             "dcp_comm": parallel.dcp_comm_backend,
+            "dcp_q_replicate": parallel.dcp_q_replicate,
             "cp_kv_cache_interleave_size": parallel.cp_kv_cache_interleave_size,
         },
         "cache_config": {
@@ -147,8 +148,8 @@ class Benchmark:
         self.schedule_output = None
         schedule = self.scheduler.schedule
 
-        def capture():
-            self.schedule_output = schedule()
+        def capture(*args, **kwargs):
+            self.schedule_output = schedule(*args, **kwargs)
             return self.schedule_output
 
         self.scheduler.schedule = capture
@@ -286,12 +287,13 @@ def main():
     failed = False
     with (args.output / "cells.jsonl").open("x") as stream:
         for cell in cells.values():
-            if cell["classification"] != "shared":
+            required = cell["classification"] == "shared"
+            if not required and not (args.dcp == 2 and cell["classification"] == "dcp2_only"):
                 continue
             control = cells.get(cell.get("uniform_cell_id"))
             record = benchmark.run_cell(cell, grid, args.dcp, limits, control)
             print(json.dumps(record), file=stream, flush=True)
-            failed |= not record["executed"]
+            failed |= required and not record["executed"]
     if failed:
         raise SystemExit("one or more required M1 cells did not execute")
 

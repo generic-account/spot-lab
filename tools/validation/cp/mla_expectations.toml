@@ -237,6 +237,12 @@ aisim = "Uses request phase aggregates."
 source = ["vllm/v1/attention/backends/utils.py:833-874", "crates/core/src/perfmodel/session.rs:685-723"]
 
 [[deviations]]
+id = "varlen_mqa_short_extend"
+vllm = "A single flash_attn_varlen_func MQA launch can carry q = 1 decodes and q > 1 short extends."
+aisim = "The generation module models q = 1 only. A4 splits decode and composes separate warm and cold short-extend prices."
+source = ["vllm/v1/attention/backends/mla/flashattn_mla.py:355-398", "crates/core/src/perfmodel/operators/mla.rs:259-278"]
+
+[[deviations]]
 id = "generation_heads_and_stripe"
 vllm = "Projection and absorbed BMMs use h heads. FA-MLA sees h*d heads and individual local lengths."
 aisim = "Prices the fused module at h*d heads using the rounded stripe of a representative length."
@@ -251,7 +257,7 @@ source = ["vllm/v1/attention/ops/dcp.py:448-493", "python/aisim/src/aisim_core/s
 [[deviations]]
 id = "mla_context_gather_aggregate"
 vllm = "New-token attention on h heads. Per context chunk: local padded gather, all-gather at DCP2, unpad/reorder, kv_b_proj, noncausal attention and incremental merge. Final merge with new-token attention."
-aisim = "Context module at h heads with a prefix correction and one unpadded aggregate B*prefix*576 half-element all-gather at DCP2. It has no separate prices for per-chunk padding, reorder, projection launches or merges."
+aisim = "Context module at h heads with prefix_axis = false and a prefix correction and one unpadded aggregate B*prefix*576 half-element all-gather at DCP2. It has no separate prices for per-chunk padding, reorder, projection launches or merges."
 source = ["vllm/model_executor/layers/attention/mla_attention.py:3037-3180", "vllm/model_executor/layers/attention/mla_attention.py:3217-3260", "crates/core/src/perfmodel/operators/mla.rs:225-256", "crates/core/src/perfmodel/operators/mla.rs:653-669", "crates/core/src/perfmodel/operators/attention.rs:214-233"]
 
 [[deviations]]
