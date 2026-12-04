@@ -1256,6 +1256,17 @@ Python the serialization is
 M1 records bind this digest. Recording them in `launch.m1_records` and
 updating evidence leave the digest stable.
 
+### 6.9 CP source audit fixture
+
+`tools/validation/cp/mla_expectations.toml` records the S1-T1 validation
+contract for FA-MLA. Row-case inputs are ordered vLLM input-batch slots, and
+each referenced row carries scheduled, computed, and prompt token counts.
+The MQA prefix in the reordered slots is identified by `mqa_rows` and
+`mqa_tokens`. Preserve the input order in partition and memoization tests.
+Chunk cases give logical chunk lengths, padded local rows and KV-gather
+counts by DCP width. See the
+[fixture README](../tools/validation/cp/README.md#s1-t1-fa-mla-source-expectations).
+
 ## 7. Rust core types and traits (`spotlab::core`)
 
 All plain-data core types derive `Clone`, `Debug`, `Serialize` and `Deserialize`. **Exceptions** (no serde, no Clone): `ProviderModel`, `Release`, `BlockPath`, `Ctx`, and every trait object. `KeyPart` also derives `Copy`. Serde forms:

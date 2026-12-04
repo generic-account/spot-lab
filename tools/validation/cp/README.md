@@ -99,3 +99,35 @@ AISIM_DATA_OFFLINE=1 .venvs/aisim/bin/python tools/validation/cp/mix_routing_pro
 At the pin, both MLA models' mixed steps are constant across decode context
 1k–256k, and the GQA control's rises 98%. S1-A4 turns these cells into its
 regression test.
+
+## S1-T1 FA-MLA source expectations
+
+`mla_expectations.toml` is the shared audit fixture for S1-A4 partition and
+head-correction tests and S1-T2 V-OPS. It covers Kimi TP8 on SM90, BF16 KV,
+DCP1 and DCP2, interleave 1, PCP off, and NCCL gathers. Paths in `source`
+entries refer to the pinned vLLM or AISim checkout, or the SpotLab repo for
+`tools/` paths. Both the row cases and the chunk cases inherit their section's
+citations.
+
+For partition cases, `input` is the vLLM input-batch slot order before reorder.
+Each row gives scheduled tokens, computed tokens, and prompt tokens.
+`mqa_rows` and `mqa_tokens` describe the MQA prefix of `reordered`. The two
+M4 inputs have identical aggregates and different MQA boundaries. Keep their
+order when testing A4 and its memo key. The separate misplaced-slot case
+exercises vLLM's swap behavior when the input needs reordering.
+
+In `decode.ops`, shapes are whole buffers for collectives and input or
+output tensors for the compute operations. `N` counts scheduled MQA query
+tokens. The LSE gather uses two AISim half slots per FP32 value. The context
+module stays at local heads and uses `isl + prefix` with a prefix correction.
+The generation minimum was checked in the pinned H200 Parquet shard by
+filtering BF16 `FLASH_ATTN_MLA` rows and taking the minimum of `isl + step`,
+the loaded sequence-length axis.
+
+`chunks.cases` records single-request cached context on the MHA path. The
+logical chunk count is the length of `logical_chunk_tokens`. Ragged batches
+use the source planner's per-request padding and packing. The deviation list
+compares against pinned AISim before A4. The earlier audit's FLASHMLA
+thresholds apply to that alternate backend. See
+[the FA-MLA design](../../../docs/design/cp.md#43-mla-flash_attn_mla-under-dcp-the-slice-1-graph-patch-a4-and-the-approximations)
+for the active backend and A4 scope.
