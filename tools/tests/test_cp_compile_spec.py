@@ -13,11 +13,27 @@ from tools.aisim_probe.compile_spec import compile_cp_spec, compile_spec
 from tools.aisim_probe.cp_artifact import (
     A4_EXTRA, capacity, compiler_row, decoded_identity, systems_digest, systems_manifest,
 )
-from tools.planner.cp_support import load_registry
+from tools.planner.cp_support import load_registry, row_digest
 
 ROOT = Path(__file__).resolve().parents[2]
 KIMI = "kimi-k2.5.h200_sxm.tp8.dcp"
 GOLDENS = {1: (47146, 754336), 2: (47112, 1507584), 4: (47129, 3016256), 8: (47138, 6033664)}
+ARTIFACTS = ROOT / "tools/planner/cp_artifacts"
+PRE_ARTIFACT_ROW_DIGESTS = {
+    1: "2eaab6a3b00c9eb903997c5dfe92d1005a4b23a5c93af7ab78c3664ff0f5cdcd",
+    2: "852f70168499ab68c3b1e791e7dccfcecb900eb6d3f3bddd01d14985ee77e73d",
+    4: "b52fe3d03ff79f2a79bcd8b01cc30ee04917957f210b8b7a18758f26f266bd6b",
+    8: "2056b91ae5771a5c1908c2a7da7edb70f4776645bb08505ad3efcc8644f4a225",
+}
+
+
+@pytest.mark.parametrize("dcp", sorted(PRE_ARTIFACT_ROW_DIGESTS))
+def test_final_cp_artifact_hash_and_stable_row_digest(dcp):
+    row = compiler_row(KIMI + str(dcp))
+    blob = (ARTIFACTS / f"{row['id']}.bin").read_bytes()
+    assert hashlib.sha256(blob).hexdigest() == row["artifact"]["bin_sha256"]
+    assert row["artifact"]["systems_digest"]
+    assert row_digest(row) == row["row_digest"] == PRE_ARTIFACT_ROW_DIGESTS[dcp]
 
 
 @pytest.fixture
@@ -256,6 +272,25 @@ print(json.dumps(results))
 """)
     assert results.pop("nccl")
     assert results == {str(d): [A4_EXTRA, d if d > 1 else None, GOLDENS[d][0]] for d in GOLDENS}
+
+
+@pytest.mark.parametrize("dcp", sorted(PRE_ARTIFACT_ROW_DIGESTS))
+def test_final_cp_artifact_clean_recompile(native, tmp_path, dcp):
+    row = compiler_row(KIMI + str(dcp))
+    out = tmp_path / "compiled.bin"
+    digests = native("""
+import json
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from tools.aisim_probe.compile_spec import compile_cp_spec
+
+blob, meta = compile_cp_spec(sys.argv[3], systems_path=sys.argv[2])
+Path(sys.argv[4]).write_bytes(blob)
+print(json.dumps({key: meta[key] for key in ("bin_sha256", "systems_digest")}))
+""", row["id"], str(out))
+    assert out.read_bytes() == (ARTIFACTS / f"{row['id']}.bin").read_bytes()
+    assert digests == {key: row["artifact"][key] for key in ("bin_sha256", "systems_digest")}
 
 
 def test_aisim_gpu_block_count_disagrees(native):

@@ -648,6 +648,7 @@ evidence = ["https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/v1
 - **Canonical row digest (round-4 M3c).**
   - `row_digest` is the sha256 of the row serialized canonically: JSON, sorted keys, UTF-8.
   - It **excludes** the mutable promotion fields `launch` and `status`, and `evidence` (doc links), so link updates do not invalidate promotion (rev. 7).
+  - The values of `artifact.bin_sha256` and `artifact.systems_digest` are excluded by serializing them as empty strings. This preserves the original row digests when S1-K2 fills the slots. Artifact binding checks the actual digest values separately.
   - M1 records bind `row_digest`, and rows store record hashes in `launch.m1_records`, so there is no hash cycle.
 - **Status gates.**
   - `source_checked`: every vLLM validator in §1.1 passes on paper, and the backend vLLM's selector would choose is documented. Allowed for non-headline (sensitivity) results only.

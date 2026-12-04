@@ -1386,8 +1386,8 @@ to the string `"0"` in `launch_env`. The other rows currently carry an empty
 The artifact table contains string fields `bin_sha256`, `systems_digest`,
 `aisim_commit`, `aisim_data_rev`, `aisim_system`, `aisim_backend`, and
 `aisim_backend_version`. Empty digest strings mark pending artifacts and
-cannot satisfy artifact binding. S1-K2 fills the digests and refreshes the
-row hash. The `launch` table contains `status`, `log_sha256`,
+cannot satisfy artifact binding. The final slice-1 Kimi rows carry populated
+digests. The `launch` table contains `status`, `log_sha256`,
 `config_dump_sha256`, `date`, and the array `m1_records`. The initial
 launch status is `none`, with empty strings for available log, config and
 date slots and an empty record array. Any populated digest field and each
@@ -1400,7 +1400,9 @@ Evidence entries refer to source URLs or repository-relative document paths.
 `row_digest` is lowercase SHA-256 hex of the parsed tuple serialized as
 canonical UTF-8 JSON. Exclude exactly the top-level fields `row_digest`,
 `launch`, `status`, and `evidence`. The row ID and artifact table are included.
-Registry header fields are checked separately.
+Canonicalize the values of `artifact.bin_sha256` and `artifact.systems_digest`
+to empty strings to preserve the original row hashes. Artifact binding uses
+their actual values. Registry header fields are checked separately.
 
 - Values may be strings of Unicode scalar values, booleans, signed 64-bit
   integers, arrays, or tables with string keys. Reject floats (including
@@ -1467,6 +1469,13 @@ provenance, `bin_sha256` (also recorded as `spec_sha256`), `systems_digest`,
 layout, dtypes, and `capacity`. These digests become trusted only when recorded
 in the reviewed support row. The A1/A4 and source-revision labels are taken
 from that row and describe the required build environment.
+
+The final slice-1 binaries are stored at
+`tools/planner/cp_artifacts/<cp_tuple>.bin`. Recompile each tuple to a fresh
+output path and compare the binary and both digests with the reviewed copy
+and row. The systems root is a separate runtime input and must match the
+reviewed closure digest. The diagnostic sidecar records the local build
+path and is generated on demand.
 
 | Binding | Decoded schema-30 fields |
 |---|---|

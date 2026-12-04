@@ -151,6 +151,7 @@ echo "spotlab-run sha256: $binary_sha256 (commit $SPOTLAB_COMMIT)"
 
 rust_tests() {
     # Same mirror and flags as the build, so tests reuse its artifacts.
+    export SPOTLAB_S1_K2_KIMI_DCP2_SPEC="${SPOTLAB_S1_K2_KIMI_DCP2_SPEC:-$repo/tools/planner/cp_artifacts/kimi-k2.5.h200_sxm.tp8.dcp2.bin}"
     printf -v CARGO_ENCODED_RUSTFLAGS '%s\x1f%s\x1f%s\x1f%s' \
         "--remap-path-prefix=$build_root/src=/spotlab" \
         "--remap-path-prefix=$(readlink -f third_party/aisim)=/aisim" \
