@@ -1,14 +1,43 @@
-//! SPOTLAB: patch 16 (spec). Keyed randomness (docs/schemas.md §0.5): a
-//! verbatim port of `spotlab_core::keyhash` (IL does not depend on SpotLab
-//! crates). Speculative acceptance draws are keyed by token position, so a
-//! re-verified position reuses its draw and differently batched candidates
-//! agree (docs/design/specdec.md §3.4).
+//! SPOTLAB: patch 16 (spec), also the shared source for `spotlab_core::keyhash`.
+//! Keyed randomness (`docs/schemas.md` §0.5).
+//!
+//! Every stochastic draw that must be identical across compared candidates goes through
+//! [`key_hash`] / [`keyed_uniform`]. The functions are bit-identical to the Python reference
+//! `tools/common/keyhash.py`.
+//!
+//! Speculative acceptance draws are keyed by token position, so a re-verified
+//! position reuses its draw and differently batched candidates agree
+//! (`docs/design/specdec.md` §3.4).
 
-/// One component of a key: an unsigned integer `U(n)` or a UTF-8 string.
+/// One component of a key: an unsigned integer `U(n)` or a UTF-8 string `"s"`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyPart<'a> {
     U(u64),
     S(&'a str),
+}
+
+impl From<u64> for KeyPart<'_> {
+    fn from(v: u64) -> Self {
+        KeyPart::U(v)
+    }
+}
+
+impl From<u32> for KeyPart<'_> {
+    fn from(v: u32) -> Self {
+        KeyPart::U(u64::from(v))
+    }
+}
+
+impl<'a> From<&'a str> for KeyPart<'a> {
+    fn from(s: &'a str) -> Self {
+        KeyPart::S(s)
+    }
+}
+
+impl<'a> From<&'a String> for KeyPart<'a> {
+    fn from(s: &'a String) -> Self {
+        KeyPart::S(s.as_str())
+    }
 }
 
 const TAG_U: u64 = 0x55 << 56;
@@ -17,7 +46,7 @@ const SEED_XOR: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// SplitMix64 finalizer (wrapping u64 arithmetic).
 #[inline]
-fn mix(mut z: u64) -> u64 {
+pub fn mix(mut z: u64) -> u64 {
     z ^= z >> 30;
     z = z.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z ^= z >> 27;
@@ -27,7 +56,7 @@ fn mix(mut z: u64) -> u64 {
 
 /// FNV-1a 64-bit hash of a byte string.
 #[inline]
-fn fnv1a64(bytes: &[u8]) -> u64 {
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
         h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
