@@ -23,7 +23,7 @@ use crate::types::{DeadlineAction, PathClass};
 
 pub use billing::AwsLinuxV1;
 pub use notice::LeadMixture;
-pub use pricing::CatalogPricing;
+pub use pricing::{price_timestamp, CatalogPricing, PoolConstant, PriceClock, PriceMetadata, Trace};
 
 /// Schema id accepted by [`ProviderSpec`].
 pub const PROVIDER_SCHEMA: &str = "provider.v2";
@@ -63,20 +63,24 @@ pub struct BillingSpec {
 }
 
 /// Refund condition of the billing rules.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RefundSpec {
     /// A provider kill at age < `horizon_s` refunds the instance's charges.
-    ProviderKillWithin { horizon_s: f64 },
+    ProviderKillWithin {
+        horizon_s: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        causes: Option<std::collections::BTreeSet<crate::types::KillCause>>,
+    },
     /// Never refunded (robustness alternative).
     None,
 }
 
 impl RefundSpec {
     /// Refund horizon; 0 for `none`.
-    pub fn horizon_s(self) -> f64 {
+    pub fn horizon_s(&self) -> f64 {
         match self {
-            RefundSpec::ProviderKillWithin { horizon_s } => horizon_s,
+            RefundSpec::ProviderKillWithin { horizon_s, .. } => *horizon_s,
             RefundSpec::None => 0.0,
         }
     }
@@ -368,7 +372,7 @@ impl ProviderSpec {
             return Err(CoreError::invalid("billing.granularity_s", "must be > 0"));
         }
         check_finite_nonneg("billing.minimum_s", self.billing.minimum_s)?;
-        if let RefundSpec::ProviderKillWithin { horizon_s } = self.billing.refund {
+        if let RefundSpec::ProviderKillWithin { horizon_s, .. } = self.billing.refund {
             check_finite_nonneg("billing.refund.horizon_s", horizon_s)?;
         }
         if self.notice.model != LeadMixture::ID {

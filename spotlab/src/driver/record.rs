@@ -408,6 +408,11 @@ impl Driver {
                 "promote_cause_instance": i.promote_cause_instance.map(|c| c.0),
                 "bill": bill_json(&b), "il_workers": i.il_workers,
             });
+            if self.record_kill_cause {
+                if let Some(cause) = i.phys.timeline.kill_cause {
+                    row["kill_cause"] = json!(cause);
+                }
+            }
             // availability.md §5: only with `[outputs] fleet_mix` (legacy rows unchanged).
             if p.avail_out.fleet_mix {
                 row["purpose"] = json!(i.purpose.as_str());

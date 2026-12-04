@@ -4,12 +4,13 @@
 
 use spotlab_core::{
     AwsLinuxV1, Bill, BillingRules, Initiator, InstanceId, InstanceSlot, KeyNs,
-    LifecycleState as S, Market, PhysicalInstance, Pricing, RefundSpec, Role, Time, Timeline,
+    LifecycleState as S, Market, PhysicalInstance, PoolKey, Pricing, RefundSpec, Role, Time,
+    Timeline,
 };
 
 struct Flat;
 impl Pricing for Flat {
-    fn price_per_s(&self, _: &str, _: Market, _: Time) -> f64 {
+    fn price_per_s(&self, _: &PoolKey, _: Time) -> f64 {
         1.0
     }
 }
@@ -18,7 +19,15 @@ const H: f64 = 3600.0;
 const BIG: (Time, Time) = (0.0, 1e9);
 
 fn rules() -> AwsLinuxV1 {
-    AwsLinuxV1::new(1.0, 60.0, RefundSpec::ProviderKillWithin { horizon_s: H }).unwrap()
+    AwsLinuxV1::new(
+        1.0,
+        60.0,
+        RefundSpec::ProviderKillWithin {
+            horizon_s: H,
+            causes: None,
+        },
+    )
+    .unwrap()
 }
 
 fn inst(tl: Timeline) -> PhysicalInstance {
@@ -379,7 +388,10 @@ fn gross_is_usage_without_refund() {
     tl.end = Some((2400.0, Initiator::Provider));
     // `bill` refunds everything; gross keeps the usage, additively over any partition.
     assert_bill(gross(&tl, BIG), b(1980.0, 0.0, 0.0, 300.0, 120.0, 0.0));
-    assert_bill(gross_partition(&tl, 3000.0), b(1980.0, 0.0, 0.0, 300.0, 120.0, 0.0));
+    assert_bill(
+        gross_partition(&tl, 3000.0),
+        b(1980.0, 0.0, 0.0, 300.0, 120.0, 0.0),
+    );
     // Settlement = bill − Σ gross = −refund.
     let settle = bill(tl.clone(), BIG).total - gross_partition(&tl, 3000.0).total;
     assert!((settle + 2400.0).abs() < 1e-9, "{settle}");
@@ -425,4 +437,194 @@ fn many_transitions_use_the_heap_path_identically() {
     assert_bill(bill(tl.clone(), BIG), want);
     assert_bill(gross(&tl, BIG), want);
     assert_bill(gross_partition(&tl, 1100.0), want);
+}
+
+mod trace_pricing {
+    use super::*;
+    use serde_json::json;
+    use spotlab_core::provider::{
+        price_timestamp, CatalogPricing, PriceClock, PriceMetadata, ProviderSpec, Trace,
+    };
+    use spotlab_core::KillCause;
+
+    fn trace(origin: &str, start: &str, clock: PriceClock, steps: &[(f64, f64)]) -> Trace {
+        let root = std::env::temp_dir().join(format!(
+            "spotlab-price-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let rows = root.join("spot.jsonl");
+        let meta = root.join("spot.meta.json");
+        let coverage = root.join("spot.coverage.json");
+        let lines: String = steps.iter().map(|&(t, per_hour)| format!("{}\n", json!({
+            "pool_type": "p5.48xlarge", "zone": "use1-az1", "t_s": t, "usd_per_hour": per_hour,
+        }))).collect();
+        std::fs::write(&rows, lines).unwrap();
+        std::fs::write(&meta, json!({
+            "schema": "prices.spot.v1", "t0_utc": origin, "clock": clock,
+            "currency": "USD", "unit": "per_instance_hour", "az_map": {"us-east-1a": "use1-az1"},
+        }).to_string()).unwrap();
+        std::fs::write(&coverage, json!({
+            "schema": "prices.coverage.v1", "coverage": [{
+                "pool_type": "p5.48xlarge", "zone": "use1-az1",
+                "intervals": [{"start_s": -172800.0, "end_s": 172800.0, "end_inclusive": false}],
+            }],
+        }).to_string()).unwrap();
+        let provider = ProviderSpec::load(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../providers/aws.toml"),
+        )
+        .unwrap()
+        .build(0.6)
+        .unwrap();
+        let catalog = CatalogPricing::new(provider.catalog, 0.6).unwrap();
+        let trace = Trace::load(
+            catalog,
+            &rows,
+            PriceMetadata::load(&meta).unwrap(),
+            &coverage,
+            price_timestamp(start).unwrap(),
+            clock,
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        trace
+    }
+
+    fn aws_trace(steps: &[(f64, f64)]) -> Trace {
+        trace(
+            "2026-12-04T10:00:00Z",
+            "2026-12-04T09:59:40Z",
+            PriceClock::UtcHour,
+            steps,
+        )
+    }
+
+    fn short_life(cause: KillCause) -> PhysicalInstance {
+        let initiator = match cause {
+            KillCause::Capacity => Initiator::Provider,
+            KillCause::User => Initiator::User,
+        };
+        inst(Timeline {
+            transitions: vec![(0.0, S::Serving), (35.0, S::Ended)],
+            running_at: Some(0.0),
+            end: Some((35.0, initiator)),
+            kill_cause: Some(cause),
+            ..Timeline::default()
+        })
+    }
+
+    #[test]
+    fn utc_hour_capacity_refunds_both_prices_and_launch_top_up() {
+        let price = aws_trace(&[(-3600.0, 3600.0), (-60.0, 7200.0)]);
+        let billed = rules().bill(&short_life(KillCause::Capacity), (0.0, 60.0), &price);
+        assert_bill(billed, b(20.0 + 15.0 * 2.0, 0.0, 0.0, 25.0, 0.0, 75.0));
+    }
+
+    #[test]
+    fn utc_hour_user_termination_pays_both_prices_and_launch_top_up() {
+        let price = aws_trace(&[(-3600.0, 3600.0), (-60.0, 7200.0)]);
+        let billed = rules().bill(&short_life(KillCause::User), (0.0, 60.0), &price);
+        assert_bill(billed, b(20.0 + 15.0 * 2.0, 0.0, 0.0, 25.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn warm_start_rounding_uses_origin_rate() {
+        let price = trace(
+            "2026-12-04T10:00:00Z",
+            "2026-12-04T10:00:00Z",
+            PriceClock::UtcHour,
+            &[(-7200.0, 3600.0), (0.0, 7200.0)],
+        );
+        let end = 50.25;
+        let instance = inst(Timeline {
+            transitions: vec![(0.0, S::Serving), (end, S::Ended)],
+            running_at: Some(-3601.0),
+            end: Some((end, Initiator::Provider)),
+            kill_cause: Some(KillCause::Capacity),
+            ..Timeline::default()
+        });
+        let billed = rules().bill(&instance, (0.0, 60.0), &price);
+        // Charge 0.75 s at the origin rate; the instance's synthetic age excludes refunds.
+        assert_bill(billed, b(100.5, 0.0, 0.0, 1.5, 0.0, 0.0));
+    }
+
+    #[test]
+    fn utc_hour_post_window_refund_ignores_step_outside_window() {
+        let instance = short_life(KillCause::Capacity);
+        let window = (0.0, 10.0);
+        for next_rate in [7200.0, 10800.0] {
+            let price = aws_trace(&[(-3600.0, 3600.0), (-60.0, next_rate)]);
+            let gross = rules().gross(&instance, window, &price);
+            let billed = rules().bill(&instance, window, &price);
+            assert_eq!(gross.serving, 10.0);
+            assert_eq!(billed.total - gross.serving, -10.0);
+            assert_bill(billed, b(10.0, 0.0, 0.0, 0.0, 0.0, 10.0));
+        }
+    }
+
+    #[test]
+    fn next_change_after_skips_intrahour_reversals_and_is_strict() {
+        let price = aws_trace(&[
+            (-3600.0, 3600.0),
+            (-60.0, 7200.0),
+            (10.0, 10800.0),
+            (3599.0, 7200.0),
+            (3600.0, 14400.0),
+        ]);
+        let pool = short_life(KillCause::Capacity).slot.pool;
+        assert_eq!(price.price_per_s(&pool, 19.999), 1.0);
+        assert_eq!(price.next_change_after(&pool, 19.999), Some(20.0));
+        assert_eq!(price.price_per_s(&pool, 20.0), 2.0);
+        assert_eq!(price.price_per_s(&pool, 3619.999), 2.0);
+        assert_eq!(price.next_change_after(&pool, 20.0), Some(3620.0));
+        assert_eq!(price.price_per_s(&pool, 3620.0), 4.0);
+        assert_eq!(price.next_change_after(&pool, 3620.0), None);
+        let od = PoolKey {
+            market: Market::OnDemand,
+            ..pool
+        };
+        assert_eq!(price.next_change_after(&od, 0.0), None);
+        assert_eq!(price.price_per_s(&od, 20.0), price.price_per_s(&od, 3620.0));
+    }
+
+    #[test]
+    fn raw_quarter_hour_and_pacific_clocks() {
+        let pool = short_life(KillCause::Capacity).slot.pool;
+        let origin = "2026-03-08T08:00:00Z"; // Pacific midnight, start of the 23-hour day
+        let steps = &[(0.0, 3600.0), (60.0, 7200.0)];
+        for (clock, next) in [
+            (PriceClock::None, 60.0),
+            (PriceClock::QuarterHour, 900.0),
+            (PriceClock::DayUsPacific, 23.0 * 3600.0),
+        ] {
+            let price = trace(origin, origin, clock, steps);
+            assert_eq!(price.next_change_after(&pool, 0.0), Some(next));
+            assert_eq!(price.price_per_s(&pool, next - 0.001), 1.0);
+            assert_eq!(price.price_per_s(&pool, next), 2.0);
+            assert_eq!(price.next_change_after(&pool, next), None);
+        }
+    }
+
+    #[test]
+    fn refund_causes_select_capacity_and_user() {
+        let price = aws_trace(&[(-3600.0, 3600.0), (-60.0, 7200.0)]);
+        for (causes, capacity, user) in [
+            (r#"["capacity"]"#, 75.0, 0.0),
+            (r#"["user"]"#, 0.0, 75.0),
+            (r#"["capacity", "user"]"#, 75.0, 75.0),
+            ("[]", 0.0, 0.0),
+        ] {
+            let spec: spotlab_core::BillingSpec = toml::from_str(&format!(
+                "rules = \"aws_linux_v1\"\ngranularity_s = 1\nminimum_s = 60\nrefund = {{ kind = \"provider_kill_within\", horizon_s = 3600, causes = {causes} }}"
+            )).unwrap();
+            let rules = AwsLinuxV1::from_spec(&spec).unwrap();
+            for (cause, refund) in [(KillCause::Capacity, capacity), (KillCause::User, user)] {
+                assert_eq!(
+                    rules.bill(&short_life(cause), (0.0, 60.0), &price).refunded,
+                    refund
+                );
+            }
+        }
+    }
 }

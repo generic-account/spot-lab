@@ -57,6 +57,9 @@ fn input_fields(raw: &Value) -> Vec<(String, InputKind)> {
     let mut fields = vec![];
     for (field, kind) in [
         ("provider", File),
+        ("pricing.rows", File),
+        ("pricing.meta", File),
+        ("pricing.coverage", File),
         ("engine.model", File),
         ("workload.file", FileSidecar),
         ("environment.process.file", FileSidecar),
@@ -198,6 +201,15 @@ pub(super) fn parse_v3(mut raw: Value) -> Result<RunConfig, String> {
             );
             candidate.insert("spot_fraction".into(), Value::Float(0.0));
         }
+    }
+    if let Some(value) = at_mut(&mut raw, "t0_utc") {
+        let text = match value {
+            Value::Datetime(stamp) => stamp.to_string(),
+            Value::String(text) => text.clone(),
+            _ => return Err("t0_utc must be an RFC 3339 timestamp".into()),
+        };
+        let stamp = spotlab_core::provider::price_timestamp(&text)?;
+        *value = Value::String(stamp.to_string());
     }
     let mut cfg: RunConfig = raw.try_into().map_err(|e| format!("{e}"))?;
     for (name, mix) in mixes {
@@ -345,10 +357,13 @@ impl RunConfig {
         let r = self
             .semantic_config(base, &inputs)
             .map_err(|e| format!("config_error: {e}"))?;
-        let env = json!({
+        let mut env = json!({
             "environment": r["environment"], "lifecycle": r["lifecycle"],
             "network": r["network"], "provider": r["provider"],
         });
+        if let Some(pricing) = r.get("pricing") {
+            env["pricing"] = pricing.clone();
+        }
         Ok(Resolved {
             run_id: id(&r.to_string()),
             env_id: id(&env.to_string()),
@@ -563,6 +578,20 @@ impl RunConfig {
             "environment": self.resolved_environment(inputs)?,
             "runs": typed(&self.runs, "runs")?,
         });
+        if let Some(pricing) = &self.pricing {
+            if !matches!(pricing, PricingConfig::Discount) {
+                let mut block = typed(pricing, "pricing")?;
+                for key in ["rows", "meta", "coverage"] {
+                    if let Some(input) = inputs.get(&format!("pricing.{key}")) {
+                        block[key] = input.clone();
+                    }
+                }
+                r["pricing"] = block;
+            }
+        }
+        if let Some(t0) = &self.t0_utc {
+            r["t0_utc"] = json!(t0);
+        }
         if let Some(pair) = &self.pair {
             if self.mode != "event_conditioned" {
                 return Err("[pair] requires mode event_conditioned".into());

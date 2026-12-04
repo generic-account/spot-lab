@@ -389,6 +389,8 @@ pub struct RunConfig {
     #[serde(default)]
     pub seed_base: u64,
     pub provider: PathBuf,
+    pub pricing: Option<PricingConfig>,
+    pub t0_utc: Option<String>,
     pub zone: String,
     /// Sorted set of every pool any candidate of the experiment can use (schemas §2.3). Empty =
     /// the pools of this run's candidate (spot and on-demand of each role's type).
@@ -423,6 +425,45 @@ pub struct RunConfig {
     /// / `decode`): `[roles.<role>.spec]` (docs/design/specdec.md §3.1).
     #[serde(default)]
     pub roles: BTreeMap<String, RoleExtras>,
+}
+
+/// Resolved spot price policy. Paths here are the checked InputRefs lowered by the v3 loader.
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[serde(tag = "model", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PricingConfig {
+    Discount,
+    PoolConstant {
+        spot_usd_per_hour: BTreeMap<String, f64>,
+        #[serde(default = "default_price_stat")]
+        stat: PriceStat,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        window_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        quantize: Option<spotlab_core::provider::PriceClock>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rows: Option<PathBuf>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        meta: Option<PathBuf>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        coverage: Option<PathBuf>,
+    },
+    Trace {
+        rows: PathBuf,
+        meta: PathBuf,
+        coverage: PathBuf,
+        quantize: spotlab_core::provider::PriceClock,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PriceStat {
+    DurationWeightedMean,
+    Median,
+}
+
+fn default_price_stat() -> PriceStat {
+    PriceStat::DurationWeightedMean
 }
 
 /// `[roles.<role>]`.
@@ -1879,6 +1920,32 @@ impl RunConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.schema != "run.v3" && (self.pricing.is_some() || self.t0_utc.is_some()) {
+            return Err("[pricing] and t0_utc require run.v3".into());
+        }
+        match &self.pricing {
+            Some(PricingConfig::Trace { .. }) if self.t0_utc.is_none() => {
+                return Err("trace pricing requires t0_utc".into());
+            }
+            Some(PricingConfig::PoolConstant {
+                spot_usd_per_hour, rows, meta, coverage, ..
+            }) => {
+                if rows.is_some() != meta.is_some() || meta.is_some() != coverage.is_some() {
+                    return Err("pool_constant pricing requires all or none of rows, meta and coverage".into());
+                }
+                for (key, &rate) in spot_usd_per_hour {
+                    if !(rate.is_finite() && rate >= 0.0) {
+                        return Err(format!(
+                            "invalid spot rate {rate} for {key:?}: expected finite nonnegative USD/hour"
+                        ));
+                    }
+                    format!("{key}|spot")
+                        .parse::<spotlab_core::PoolKey>()
+                        .map_err(|e| format!("invalid spot price pool key {key:?}: {e}"))?;
+                }
+            }
+            _ => {}
+        }
         let name = self.policy_name()?;
         let m = self.migrate_params()?;
         self.opf_params()?;

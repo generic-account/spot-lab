@@ -3,8 +3,8 @@
 //! Rules, for an instance with billing start `running_at`, optional end `(t_end, initiator)` and
 //! costed window `[w0, w1)`:
 //!
-//! 1. **Billed time** is `[running_at, t_end) ∩ [w0, w1)`, split at lifecycle transitions and at
-//!    the notice time. Each piece is charged `price_per_s(type, market, piece start) × length` into
+//! 1. **Billed time** is `[running_at, t_end) ∩ [w0, w1)`, split at lifecycle transitions, the notice and
+//!    billed price changes. Each piece is charged `price_per_s(pool, piece start) × length` into
 //!    a category: any time at or after the notice → `noticed` (precedence); otherwise
 //!    `Booting | LoadingWeights | Initializing` → `startup`, `Standby` → `standby` (including the
 //!    promotion latency, during which the timeline stays `Standby`), `Serving` → `serving`
@@ -13,9 +13,10 @@
 //! 2. **Minimum and granularity.** When the instance ends inside the window
 //!    (`t_end ∈ [w0, w1)`), its lifetime `t_end − running_at` is rounded up to `granularity_s` and
 //!    raised to `minimum_s`; the difference (the top-up) is added to `startup`, priced at
-//!    `running_at`. An instance alive at `w1` (censored) gets no top-up: it is billed only for its
+//!    `running_at` (simulation origin for a synthetic pre-origin warm start). An instance alive
+//!    at `w1` (censored) gets no top-up: it is billed only for its
 //!    in-window time.
-//! 3. **Refund** (`provider_kill_within`). If the end is provider-initiated, the age at kill
+//! 3. **Refund** (`provider_kill_within`). If the cause is eligible, the age at kill
 //!    (`refund_age_at_kill` if set, else `t_end − running_at`) is `< horizon_s`, and
 //!    `t_end < w1 + horizon_s`, every in-window charge is refunded (`refunded = gross`). This
 //!    applies also when the kill lies after `w1` (refund resolution of a censored instance).
@@ -23,8 +24,8 @@
 //!    real `running_at` predates the drawn age), only the charges in `[t_end − a, t_end) ∩ window`
 //!    are refunded: the instance is treated as launched at `t_end − a`, so time before that
 //!    belongs to an earlier, non-refundable instance (review finding 1).
-//!    Eligibility is evaluated at the kill time, never at the notice. User-initiated ends are
-//!    never refunded. With `refund = { kind = "none" }` nothing is refunded.
+//!    Eligibility is evaluated at the kill time, never at the notice. The default eligible cause
+//!    is capacity reclaim. With `refund = { kind = "none" }` nothing is refunded.
 //!
 //! `total = serving + idle + standby + startup + noticed − refunded`.
 
@@ -34,7 +35,8 @@ use super::{BillingSpec, RefundSpec};
 use crate::error::CoreError;
 use crate::traits::{BillingRules, Pricing};
 use crate::types::{
-    cmp_time, max_time, min_time, Bill, Initiator, LifecycleState, PhysicalInstance, Time,
+    cmp_time, max_time, min_time, Bill, Initiator, KillCause, LifecycleState, PhysicalInstance,
+    Time,
 };
 
 /// AWS Linux on-demand/spot billing (per-second, 60 s minimum, first-hour interruption refund).
@@ -91,7 +93,7 @@ impl AwsLinuxV1 {
         if !(minimum_s.is_finite() && minimum_s >= 0.0) {
             return Err(CoreError::invalid("billing.minimum_s", "must be >= 0"));
         }
-        if let RefundSpec::ProviderKillWithin { horizon_s } = refund {
+        if let RefundSpec::ProviderKillWithin { horizon_s, .. } = refund {
             if !(horizon_s.is_finite() && horizon_s >= 0.0) {
                 return Err(CoreError::invalid(
                     "billing.refund.horizon_s",
@@ -113,7 +115,7 @@ impl AwsLinuxV1 {
                 name: spec.rules.clone(),
             });
         }
-        Self::new(spec.granularity_s, spec.minimum_s, spec.refund)
+        Self::new(spec.granularity_s, spec.minimum_s, spec.refund.clone())
     }
 
     /// Lifetime after rounding up to the granularity and applying the minimum.
@@ -124,17 +126,28 @@ impl AwsLinuxV1 {
     }
 
     fn refund_eligible(&self, inst: &PhysicalInstance, w1: Time) -> bool {
-        let RefundSpec::ProviderKillWithin { horizon_s } = self.refund else {
+        let RefundSpec::ProviderKillWithin { horizon_s, causes } = &self.refund else {
             return false;
         };
         let tl = &inst.timeline;
-        let Some((t_end, Initiator::Provider)) = tl.end else {
+        let Some((t_end, initiator)) = tl.end else {
             return false;
         };
+        let cause = tl.kill_cause.unwrap_or(match initiator {
+            Initiator::Provider => KillCause::Capacity,
+            Initiator::User => KillCause::User,
+        });
+        // R5a: when price kills are added, AWS must explicitly set causes = ["capacity", "price"].
+        if !causes
+            .as_ref()
+            .map_or(cause == KillCause::Capacity, |set| set.contains(&cause))
+        {
+            return false;
+        }
         let Some(age) = tl.age_at_end() else {
             return false;
         };
-        cmp_time(age, horizon_s) == Ordering::Less
+        cmp_time(age, *horizon_s) == Ordering::Less
             && cmp_time(t_end, w1 + horizon_s) == Ordering::Less
     }
 }
@@ -160,7 +173,7 @@ impl AwsLinuxV1 {
         let lo = max_time(run, w0);
         let hi = min_time(t_end.unwrap_or(f64::INFINITY), w1);
         let notice_t = tl.noticed.map(|(t, _)| t);
-        let rate = |t: Time| price.price_per_s(&inst.instance_type, inst.market, t);
+        let rate = |t: Time| price.price_per_s(&inst.slot.pool, t);
         if cmp_time(lo, hi) == Ordering::Less {
             let inside =
                 |t: Time| cmp_time(lo, t) == Ordering::Less && cmp_time(t, hi) == Ordering::Less;
@@ -178,7 +191,12 @@ impl AwsLinuxV1 {
             };
             let mut n = 0;
             for t in std::iter::once(lo)
-                .chain(tl.transitions.iter().map(|&(t, _)| t).filter(|&t| inside(t)))
+                .chain(
+                    tl.transitions
+                        .iter()
+                        .map(|&(t, _)| t)
+                        .filter(|&t| inside(t)),
+                )
                 .chain(notice_t.filter(|&t| inside(t)))
                 .chain(refund_from.filter(|&t| inside(t)))
                 .chain(std::iter::once(hi))
@@ -201,10 +219,26 @@ impl AwsLinuxV1 {
                 };
                 let noticed = notice_t.is_some_and(|n| cmp_time(n, a) != Ordering::Greater);
                 let c = if noticed { Category::Noticed } else { base };
-                let amount = rate(a) * (b - a);
-                *slot(&mut bill, c) += amount;
-                if refund_from.is_none_or(|r| cmp_time(r, a) != Ordering::Greater) {
-                    refundable += amount;
+                let eligible = refund_from.is_none_or(|r| cmp_time(r, a) != Ordering::Greater);
+                let mut start = a;
+                loop {
+                    let end = price
+                        .next_change_after(&inst.slot.pool, start)
+                        .filter(|&t| t < b)
+                        .unwrap_or(b);
+                    assert!(
+                        cmp_time(end, start) == Ordering::Greater,
+                        "pricing change must advance time"
+                    );
+                    let amount = rate(start) * (end - start);
+                    *slot(&mut bill, c) += amount;
+                    if eligible {
+                        refundable += amount;
+                    }
+                    if end == b {
+                        break;
+                    }
+                    start = end;
                 }
             }
         }
@@ -226,7 +260,7 @@ impl BillingRules for AwsLinuxV1 {
             return Bill::default(); // never reached `running`: unbilled
         };
         let t_end = tl.end.map(|(t, _)| t);
-        let rate = |t: Time| price.price_per_s(&inst.instance_type, inst.market, t);
+        let rate = |t: Time| price.price_per_s(&inst.slot.pool, t);
         // Start of the refundable span: `t_end − refund_age_at_kill` when the age is overridden.
         let refund_from = match (tl.refund_age_at_kill, t_end) {
             (Some(a), Some(te)) => Some(te - a),
@@ -244,9 +278,11 @@ impl BillingRules for AwsLinuxV1 {
                 let lifetime = te - run;
                 let top_up = self.billed_lifetime(lifetime) - lifetime;
                 if top_up > 0.0 {
-                    bill.startup += rate(run) * top_up;
+                    // A synthetic pre-origin timestamp represents age only.
+                    let charge = rate(run.max(0.0)) * top_up;
+                    bill.startup += charge;
                     if refund_from.is_none_or(|r| cmp_time(r, run) != Ordering::Greater) {
-                        refundable += rate(run) * top_up;
+                        refundable += charge;
                     }
                 }
             }

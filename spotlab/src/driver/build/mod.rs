@@ -107,7 +107,7 @@ pub fn build_driver(
     let seed = rep_seed(cfg.seed_base, cfg.rep);
     let mut warnings = Vec::new();
     // ---- provider (+ experiment notice override)
-    let (provider, nominal_lead) = provider_of(cfg, base)?;
+    let (mut provider, nominal_lead) = provider_of(cfg, base)?;
     // ---- model
     let model = load_model(&resolve(base, &cfg.engine.model))?;
     // ---- roles, packing, fleet
@@ -401,6 +401,7 @@ pub fn build_driver(
         &cfg.zone,
         0.0,
     )?);
+    fleet::set_pricing(cfg, base, &mut provider, &pool_universe, &fleet_pools)?;
     let EnvParts {
         env,
         victim,
@@ -464,6 +465,7 @@ pub fn build_driver(
         workload,
     })?;
     driver.set_record_handoffs(cfg.runs.artifacts.flows == "full");
+    driver.record_kill_cause = cfg.schema == "run.v3";
     Ok((driver, info))
 }
 

@@ -351,6 +351,10 @@ weight_source_gbps = 48         # optional: per-client weight-source throughput 
   - `on_demand_per_hour`, `burst`, `nic_protocol_cap_gbps.*`, `single_flow_gbps.*` and `weight_source_gbps` may be absent, meaning unknown (the driver's `"catalog"` weight source then falls back to 48 Gbps). A type without a price is rejected at planning time.
   - An optional `[capacity] on_demand_guaranteed = false` section is accepted.
   - There is no egress price: `transfer_cost(Egress)` returns None.
+- `billing.refund.causes` is the optional set of eligible causes for
+  `kind = "provider_kill_within"`. The supported causes are `capacity` and
+  `user`. Omission selects `capacity`; an empty set disables refunds. Older
+  timelines infer the cause from their end initiator.
 - Fact values are documented in arch §12.4.
 
 ---
@@ -389,6 +393,49 @@ Zenodo coverage uses regional record cadence. Gaps within one pool can reflect
 stable prices. Region-wide silence over 24 h flags a possible archive hole.
 Zenodo gap flags alone are not evidence of missing data. Monthly files supply
 no predecessor from the prior month.
+
+### 3.3 Resolved run.v3 spot pricing
+
+Runs select `[pricing].model` of `discount`, `pool_constant`, or `trace`.
+Omitting `[pricing]` uses `[environment].discount` for backward compatibility.
+On-demand prices come from the provider catalog.
+
+```toml
+t0_utc = 2026-12-04T09:59:40Z
+
+[pricing]
+model = "trace"
+quantize = "utc_hour"
+rows = { path = "prices/spot.jsonl", sha256 = "<sha256>" }
+meta = { path = "prices/spot.jsonl.meta.json", sha256 = "<sha256>" }
+coverage = { path = "prices/spot.jsonl.coverage.json", sha256 = "<sha256>" }
+```
+
+For `trace`, all three content references and the absolute simulation start
+`t0_utc` are required. Each file is hashed separately. `quantize` must match
+the metadata clock and accepts `utc_hour`, `quarter_hour`, `day_us_pacific`
+(IANA `America/Los_Angeles`), or `none`. The rate for a billing period is the
+latest raw observation at or before the period opening. The runtime checks
+for opening prices and coverage over the main horizon. A rounding top-up for
+a warm-start instance uses the billed rate at simulation time zero. Its
+synthetic pre-origin `running_at` is used for the instance age. The planner owns
+admissible start selection and coverage checks for the planned warm-up,
+window and drain.
+
+For `pool_constant`, `spot_usd_per_hour` is a table keyed by `"<type>|<az_id>"`
+(or the regional pool identifier). Optional policy fields are `stat` (default
+`duration_weighted_mean`, alternatively `median`), `window_id`, and `quantize`.
+The three evidence references may be supplied together. The metadata AZ map
+translates simulation zone names to IDs for both pricing models. A resolved table
+without evidence uses literal simulation zone keys. The runtime uses the supplied
+rates as-is and rejects missing pools.
+
+The resolved pricing policy, per-pool table and price input content IDs enter
+`env_id` and `run_id`. The canonical UTC `t0_utc` enters only `run_id`.
+For new pricing models, `manifest.components.provider.pricing` records
+the resolved pricing block from the identity projection. When price inputs are
+present, `input_digests` records their digests by field. `manifest.components.provider.t0_utc` records the start when supplied.
+Run.v2 retains its existing discount and manifest formats.
 
 ## 4. Timing coverage `timing.coverage.v2` (JSON)
 
@@ -794,6 +841,7 @@ Written as `.jsonl.zst`; controlled by `[runs].artifacts` and always on for vali
 ### 6.5 Always-written JSONL artifacts
 
 - **`instances.jsonl`:** id, pool, zone, role, key_ns, slot, market, standby, weights_resident, launched_s, running_s, ready_s, promoted_s, noticed_s, deadline_s, ended_s, end_kind (`provider_kill`/`user_terminate`/`censored`), initiator, age_at_kill_s, cause_event_id, cause_instance, bill (costed window), il_workers [ ]; `purpose` only with `[outputs] fleet_mix` (§6.3a).
+  Run.v3 ended-instance rows add `kill_cause` (`capacity` or `user`). Censored rows omit the field.
 - **`instance_events.jsonl`:** t_s, kind, instance, event_id, details. Outputs-v1 binaries drop `pool_event` rows of pools the run never used or tried (§6.7.5). `kind` is one of: `pool_event`, `notice`, `kill`, `drain`, `kill_workers`, `launch`, `launch_scheduled`, `launch_unavailable`, `ready_join`, `promote`, `terminate`, and `opf_note` (only with `[outputs] policy_notes`). `pool_event` details: `pool`, `severity`, `unavailable_s`, and `window` with `unavailable.params`; `launch_unavailable` details: `pool`, `slot`, `attempt`, `until_s`, `cause_instance`, `reason`, `window_event_id`, `retry_at_s`, `key_ns` (§6.3a).
 
 ### 6.6 Validation `validation.v1` (FROZEN)
@@ -1173,13 +1221,13 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 **Cost attribution `final_bill_split.v1`** (after the fact, not causal):
 
 *Why not causal.* `aws_linux_v1` (`spotlab-core/src/provider/billing.rs`) is not additive over sub-windows:
-- the minimum/granularity **top-up** is charged only when `t_end` lies in the costed window, priced at `running_at`;
-- the **refund** of a provider kill at age < horizon covers *every* in-window charge, and applies also when the kill comes after `w1` (`t_end < w1 + horizon`).
+- the minimum/granularity **top-up** is charged only when `t_end` lies in the costed window, priced at `running_at` (simulation time zero for warm-start instances);
+- the **refund** of an eligible termination at age < horizon covers *every* in-window charge, and applies also when the kill comes after `w1` (`t_end < w1 + horizon`).
 
 So an exact split of `bill.total` must know the instance's end, which can be after the interval (even after the window). Causal and exact is impossible; this contract picks exact, labelled as after the fact.
 
 *Definition*, per instance i with costed window W = [t_warm, t_end) and final bill `bill(i, W)`:
-- **Usage:** each interval [`t_lo`, `t_hi`) carries the gross per-category charges `gross(i, [t_lo, t_hi) ∩ W)` (rule 1 of billing.rs: price × time, split at transitions and the notice; no top-up, no refund). Out-of-window intervals carry `gross(i, [t_lo, t_hi))`, for information only.
+- **Usage:** each interval [`t_lo`, `t_hi`) carries the gross per-category charges `gross(i, [t_lo, t_hi) ∩ W)` (rule 1 of billing.rs: price × time, split at transitions, the notice and billed price changes; no top-up, no refund). Out-of-window intervals carry `gross(i, [t_lo, t_hi))`, for information only.
 - **Settlement:** the instance's top-up (added to `startup`) and `refunded` from `bill(i, W)` go to the in-window interval holding the instance's end (`t_lo ≤ t_end < t_hi`), or, when the end is at or after `t_end` of the window (refund of a later kill), to the last in-window interval. Instances never billed or ending before the window have no settlement.
 - `cost_total_usd` = serving + idle + standby + startup + noticed − refunded, per row. A single interval's total can be negative (refund).
 - **Reconciliation:** Σ over in-window intervals of `ts_role.cost_*_usd` = Σ_i `bill(i, W)` per category, exactly (relative 1e-9). With `transfer_usd`: Σ in-window `cost_total_usd` + Σ in-window `transfer_usd` = `bill.total`.
@@ -1472,6 +1520,7 @@ pub struct Timeline {
     pub running_at: Option<Time>,                 // billing start; warm-start fleet: -(refund_horizon_s + 1)
     pub noticed: Option<(Time, Time)>,            // (notice time, deadline)
     pub end: Option<(Time, Initiator)>,           // may lie after the costed window (refund resolution)
+    pub kill_cause: Option<KillCause>,            // capacity or user when known
     pub refund_age_at_kill: Option<f64>,          // event-conditioned runs: overrides end − running_at for refund eligibility; only charges in [end − age, end) are refunded
 }
 pub struct PhysicalInstance { pub id: InstanceId, pub slot: InstanceSlot, pub market: Market,
