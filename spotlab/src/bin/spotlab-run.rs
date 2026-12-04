@@ -3,6 +3,7 @@
 //! ```text
 //! spotlab-run [--mode run] [--outputs minimal|standard|full] <run.toml> <out_dir>
 //! spotlab-run --mode ff <ff.toml> <out_dir>
+//! spotlab-run --check-cp-support <registry.toml> [match.toml]
 //! ```
 //!
 //! `--mode ff` is the failure-free consistency runner (formerly `spotlab-ff`; flat config, see
@@ -118,6 +119,28 @@ fn run_ff(_cfg: &Path, _out: &Path) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, paths @ ..] = args.as_slice() {
+        if flag == "--check-cp-support" {
+            let (registry, observed) = match paths {
+                [registry] => (Path::new(registry), None),
+                [registry, observed] => (Path::new(registry), Some(Path::new(observed))),
+                _ => {
+                    eprintln!("usage: spotlab-run --check-cp-support <registry.toml> [match.toml]");
+                    return ExitCode::from(2);
+                }
+            };
+            return match spotlab::driver::config::cp_support::check_files(registry, observed) {
+                Ok(result) => {
+                    println!("{result}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+    }
     let mut mode = "run".to_string();
     let mut outputs: Option<String> = None;
     // Leading flags, in any order; each at most once.
