@@ -7,12 +7,13 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::ops::Range;
 use std::path::Path;
 
 use serde_json::{json, Value};
 use sha2::Digest;
 use spotlab_core::workload::sources::{SessionRecord, SessionStatus};
-use spotlab_core::{Bill, InstanceId, LaunchPurpose, LifecycleState, Market, PoolKey, Role, Time};
+use spotlab_core::{Bill, InstanceId, LaunchPurpose, LifecycleState, Market, PathClass, PoolKey, Role, Time};
 
 use super::buffer::{LReq, Status};
 use super::config::SloConfig;
@@ -266,6 +267,27 @@ pub(crate) struct Unit {
 }
 
 impl Driver {
+    /// Same-zone charges `(time, usd)` in billing addition order: weight loads by start time,
+    /// then migrations by delivery time, then partial migrations by abort time. Each group
+    /// follows record order.
+    pub(super) fn transfer_charges(&self, window: Range<Time>) -> impl Iterator<Item = (Time, f64)> + '_ {
+        let loads = self.flows.iter().filter_map(|f| {
+            let bytes = match (f.cancelled, f.end) {
+                (true, _) => f.moved.unwrap_or(0),
+                (false, Some(_)) => f.bytes,
+                (false, None) => return None,
+            };
+            Some((f.start, bytes))
+        });
+        let migrations = self.mig_stats.delivered.iter().chain(&self.mig_stats.aborted_moved);
+        loads.chain(migrations.copied()).filter_map(move |(t, bytes)| {
+            if !window.contains(&t) {
+                return None;
+            }
+            self.provider.transfer.cost_usd(bytes, PathClass::SameZone).map(|cost| (t, cost))
+        })
+    }
+
     pub(crate) fn bill(&self, i: &Inst, w: (Time, Time)) -> Bill {
         self.provider
             .billing
@@ -551,35 +573,9 @@ impl Driver {
                 }
             }
         }
-        // Transfer is billed per flow (schemas §7 Bill) and is part of bill.total (review finding
-        // 8): weight loads that started in the window, priced as same-zone (object store and
-        // instance in one zone); a cancelled flow bills the bytes it moved. Charged to the day
-        // the flow started.
-        for f in &self.flows {
-            if !(p.t_warm <= f.start && f.start < p.t_end) {
-                continue;
-            }
-            let bytes = match (f.cancelled, f.end) {
-                (true, _) => f.moved.unwrap_or(0),
-                (false, Some(_)) => f.bytes,
-                (false, None) => continue, // still in flight at the end of the simulation
-            };
-            if let Some(c) = self.provider.transfer.cost_usd(bytes, spotlab_core::PathClass::SameZone) {
-                bill.transfer += c;
-                bill.total += c;
-            }
-        }
-        // IL patch 8: delivered migrations' `rec` bytes, and the bytes aborted ones moved, priced
-        // like the weight loads, charged to the day they were delivered or aborted.
-        let ms = &self.mig_stats;
-        for &(t, bytes) in ms.delivered.iter().chain(&ms.aborted_moved) {
-            if !(p.t_warm <= t && t < p.t_end) {
-                continue;
-            }
-            if let Some(c) = self.provider.transfer.cost_usd(bytes, spotlab_core::PathClass::SameZone) {
-                bill.transfer += c;
-                bill.total += c;
-            }
+        for (_, c) in self.transfer_charges(p.t_warm..p.t_end) {
+            bill.transfer += c;
+            bill.total += c;
         }
         let transfer_cost = bill.transfer;
         let backlog = self.backlog();
@@ -827,35 +823,13 @@ impl Driver {
             }
         }
         let period = |t: Time| wins.partition_point(|w| w.0 <= t).saturating_sub(1).min(n - 1);
-        let mut charge = |t: Time, c: f64| {
+        for (t, c) in self.transfer_charges(p.t_warm..p.t_end) {
             let k = match legacy_day {
                 Some(day) => (((t - p.t_warm) / day) as usize).min(n - 1),
                 None => period(t),
             };
             out.bills[k].transfer += c;
             out.bills[k].total += c;
-        };
-        for f in &self.flows {
-            if !(p.t_warm <= f.start && f.start < p.t_end) {
-                continue;
-            }
-            let bytes = match (f.cancelled, f.end) {
-                (true, _) => f.moved.unwrap_or(0),
-                (false, Some(_)) => f.bytes,
-                (false, None) => continue,
-            };
-            if let Some(c) = self.provider.transfer.cost_usd(bytes, spotlab_core::PathClass::SameZone) {
-                charge(f.start, c);
-            }
-        }
-        let ms = &self.mig_stats;
-        for &(t, bytes) in ms.delivered.iter().chain(&ms.aborted_moved) {
-            if !(p.t_warm <= t && t < p.t_end) {
-                continue;
-            }
-            if let Some(c) = self.provider.transfer.cost_usd(bytes, spotlab_core::PathClass::SameZone) {
-                charge(t, c);
-            }
         }
         for u in units.iter().filter(|u| u.counted) {
             let k = match legacy_day {
