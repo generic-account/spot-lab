@@ -28,7 +28,7 @@ use std::time::Instant;
 
 use serde_json::json;
 use spotlab::driver::build::{build_driver, event_summary, load_pricers, manifest, pair_block};
-use spotlab::driver::config::RunConfig;
+use spotlab::driver::config::{identify, ContentCache, RunConfig};
 use spotlab::driver::observe::Level;
 use spotlab::driver::record::{write_artifacts, write_json};
 
@@ -47,6 +47,7 @@ fn run(cfg_path: &Path, out: &Path, level: Level) -> Result<(), String> {
     let cfg = RunConfig::from_toml_str(&text).map_err(|e| format!("{}: {e}", cfg_path.display()))?;
     let raw: toml::Value = toml::from_str(&text).map_err(|e| e.to_string())?;
     let base = std::env::current_dir().map_err(|e| e.to_string())?;
+    let identity = if cfg.schema == "run.v3" { Some(cfg.resolve(&base)?) } else { None };
     let (pricers, timing_model) = load_pricers(&cfg, &base)?;
     let (mut driver, info) = build_driver(&cfg, &base, &pricers)?;
     driver.set_outputs_level(level);
@@ -82,6 +83,12 @@ fn run(cfg_path: &Path, out: &Path, level: Level) -> Result<(), String> {
         "ok",
         pair.as_ref(),
     );
+    if let Some(identity) = identity {
+        m["schema"] = json!(cfg.schema);
+        m["run_id"] = json!(identity.run_id);
+        m["env_id"] = json!(identity.env_id);
+        m["candidate_id"] = json!(identity.candidate_id);
+    }
     // The timing model is a run property, not a commit: top level (analysis reads both).
     m["timing_model"] = json!(timing_model);
     write_json(&out.join("manifest.json"), &m)?;
@@ -116,8 +123,72 @@ fn run_ff(_cfg: &Path, _out: &Path) -> Result<(), String> {
     Err("--mode ff needs the `aisim` feature".into())
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum IdentityRequest {
+    Path(IdentityPath),
+    Text(IdentityText),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityPath {
+    path: std::path::PathBuf,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityText {
+    text: String,
+    base: std::path::PathBuf,
+}
+
+fn identity(args: &[String]) -> Result<(), String> {
+    use std::io::{BufRead, Write};
+
+    let base = std::env::current_dir().map_err(|e| e.to_string())?;
+    let mut cache = ContentCache::default();
+    let read_path = |path: &Path, cache: &mut ContentCache| {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        identify(&text, &base, cache)
+    };
+    let [arg] = args else { return Err("usage: spotlab-run identity <run.toml> | --batch".into()); };
+    if arg == "--batch" {
+        let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+        for line in std::io::stdin().lock().lines() {
+            let line = line.map_err(|e| e.to_string())?;
+            let result = serde_json::from_str::<IdentityRequest>(&line)
+                .map_err(|e| format!("config_error: {e}"))
+                .and_then(|request| match request {
+                    IdentityRequest::Path(request) => read_path(&request.path, &mut cache),
+                    IdentityRequest::Text(request) => identify(&request.text, &base.join(request.base), &mut cache),
+                });
+            let record = match result {
+                Ok(ids) => json!(ids),
+                Err(error) => json!({"error": error}),
+            };
+            writeln!(out, "{record}").map_err(|e| e.to_string())?;
+        }
+        out.flush().map_err(|e| e.to_string())?;
+    } else {
+        let ids = read_path(Path::new(arg), &mut cache)?;
+        println!("{}", json!(ids));
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "identity") {
+        return match identity(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let mut mode = "run".to_string();
     let mut outputs: Option<String> = None;
     // Leading flags, in any order; each at most once.

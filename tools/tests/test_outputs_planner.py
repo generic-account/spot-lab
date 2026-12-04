@@ -140,7 +140,7 @@ def _snapshot(d: Path) -> dict:
 
 def host(root: Path) -> Path:
     """A host checkout with the files a planned run config points at."""
-    for rel in ("providers/p.toml", "workloads/w.jsonl", "data/fit.json"):
+    for rel in ("providers/p.toml", "workloads/w.jsonl", "workloads/w.meta.json", "data/fit.json"):
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(f"# {rel}\n")
     return root

@@ -23,10 +23,10 @@
 //! load_weight = 64.0
 //! ```
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Which router fronts the replicas. See [`crate::router`] for the policies.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "policy", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RouterConfig {
     /// Cycle through the replicas in order.
@@ -42,7 +42,7 @@ pub enum RouterConfig {
     /// cached prefix anywhere, or when the holder's request count exceeds
     /// `max_load_ratio × mean`, falls back to `least_loaded`.
     PrefixAffinity {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         max_load_ratio: Option<f64>,
     },
     /// Minimise `(prompt − cached prefix) + load_weight × queued prefill

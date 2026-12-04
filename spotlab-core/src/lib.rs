@@ -7,6 +7,7 @@
 //! Determinism (§0.6): no `HashMap`/`HashSet` iteration; maps are `BTreeMap`.
 
 pub mod env;
+pub mod input_id;
 pub mod error;
 pub mod keyhash;
 pub mod provider;

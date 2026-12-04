@@ -53,7 +53,37 @@ pub fn plan_roles(cfg: &RunConfig, catalog: &Catalog) -> Result<Vec<RolePlan>, S
             ));
         }
         let n_inst = rc.replicas / rpi;
-        let n_spot = (rc.spot_fraction * f64::from(n_inst)).round() as u32;
+        let n_spot = if let Some(mix) = &rc.market_mix {
+            let mut active = 0u64;
+            let mut spot = 0u64;
+            let mut seen = BTreeMap::new();
+            for entry in mix {
+                if !matches!(entry.market.as_str(), "spot" | "on_demand")
+                    || !matches!(entry.slot.as_str(), "active" | "standby")
+                    || entry.reservation.is_some()
+                {
+                    return Err(format!("role {role}: unsupported market_mix entry {entry:?}"));
+                }
+                if seen.insert((&entry.slot, &entry.market, &entry.reservation), ()).is_some() {
+                    return Err(format!("role {role}: duplicate market_mix entry {entry:?}"));
+                }
+                if entry.slot == "active" {
+                    active += u64::from(entry.count);
+                    if entry.market == "spot" {
+                        spot += u64::from(entry.count);
+                    }
+                }
+            }
+            if active != u64::from(n_inst) {
+                return Err(format!("role {role}: market_mix has {active} active instances, expected {n_inst}"));
+            }
+            spot as u32
+        } else {
+            if cfg.schema == "run.v3" {
+                standby_market(&rc)?;
+            }
+            (rc.spot_fraction * f64::from(n_inst)).round() as u32
+        };
         out.push(RolePlan {
             role,
             ty,
@@ -79,11 +109,20 @@ pub fn fleet_of(cfg: &RunConfig, plans: &[RolePlan]) -> Result<Vec<FleetEntry>, 
                 weights_resident: true,
             });
         }
-        let sb_market = match p.cfg.standby_market.as_deref() {
-            None | Some("spot") => Market::Spot,
-            Some("on_demand") => Market::OnDemand,
-            Some(m) => return Err(format!("standby_market {m:?}")),
-        };
+        if let Some(mix) = &p.cfg.market_mix {
+            for (name, market) in [("spot", Market::Spot), ("on_demand", Market::OnDemand)] {
+                for entry in mix.iter().filter(|e| e.slot == "standby" && e.market == name) {
+                    for _ in 0..entry.count {
+                        fleet.push(FleetEntry {
+                            role: p.role, market, standby: true,
+                            weights_resident: cfg.lifecycle.standby_weights_resident,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+        let sb_market = standby_market(&p.cfg)?;
         for _ in 0..p.cfg.standby {
             fleet.push(FleetEntry {
                 role: p.role,
@@ -94,6 +133,14 @@ pub fn fleet_of(cfg: &RunConfig, plans: &[RolePlan]) -> Result<Vec<FleetEntry>, 
         }
     }
     Ok(fleet)
+}
+
+fn standby_market(cfg: &RoleConfig) -> Result<Market, String> {
+    match cfg.standby_market.as_deref() {
+        None | Some("spot") => Ok(Market::Spot),
+        Some("on_demand") => Ok(Market::OnDemand),
+        Some(m) => Err(format!("standby_market {m:?}")),
+    }
 }
 
 /// The run's sorted pool universe: `pool_universe`, or the spot and on-demand pools of every

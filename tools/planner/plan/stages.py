@@ -11,13 +11,38 @@ import tomli_w
 
 from .. import search3 as S3
 from ..feasibility import Context
-from ..ids import id_of, rep_seed, split_of
+from ..ids import id_of, identity_batch, rep_seed, snapshot_inputs, split_of
 from .common import MODES, Options, PlanError, load_spec, options_dict, spec_hash
 from .candidates import Candidate, build_context, enumerate_candidates, shape_table
 from .reduction import apply_reduction, dedup_on_demand, ff_rebill_groups
 from .cells import Cell, burstiness_B, expand_cells, mark_headline, refund_horizon_s, resolve_t_end, robustness_cells
 from .frontier import Frontier
 from .run_config import HAZARD_FREE_PROCESSES, PlannedRun, ec_k_set, ec_t0, ensure_refstats, pd_per_instance_note, run_config
+
+
+def resolve_run_identities(runs: Dict[str, PlannedRun], opts: Options) -> None:
+    # Resolve all v3 records in one process. Keep the existing v2 keys and snapshot
+    # their inputs with one cache over the entire plan.
+    cache: dict = {}
+    semantic = [r for r in runs.values() if r.config.get("schema") == "run.v3"]
+    if semantic:
+        configs = [{k: v for k, v in r.config.items() if not k.startswith("_")} for r in semantic]
+        resolved = identity_batch(configs, opts.spotlab_bin or opts.root / "bin/spotlab-run", opts.root)
+        for r in semantic:
+            del runs[r.planner_key]
+        for r, ids in zip(semantic, resolved, strict=True):
+            key = ids["run_id"]
+            if key in runs:
+                runs[key].meta.setdefault("also_cells", []).extend(
+                    [r.meta.get("paired_cell"), *r.meta.get("also_cells", [])])
+            else:
+                r.planner_key = r.meta["planner_key"] = key
+                r.meta["candidate_key"] = ids["candidate_id"]
+                r.inputs = ids["inputs"]
+                runs[key] = r
+    for r in runs.values():
+        if r.inputs is None:
+            r.inputs = snapshot_inputs(r.config, opts.root, cache)
 
 
 def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = None) -> dict:
@@ -118,9 +143,11 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
     def add(cfg: dict, meta: dict, status="planned", reason=""):
         k = id_of(cfg)
         unavailable = cfg["environment"].get("unavailable") or {}
-        if (cfg.get("outputs") or {}).get("fleet_mix") or unavailable.get("params"):
+        params = unavailable.get("params")
+        if (cfg.get("outputs") or {}).get("fleet_mix") or params:
+            digest = params.get("sha256") if isinstance(params, dict) else unavailable.get("params_sha256")
             meta.update(availability_scale=unavailable.get("scale", 0.0),
-                        availability_params_sha=unavailable.get("params_sha256"))
+                        availability_params_sha=digest)
         meta = dict(meta, planner_key=k)
         if k not in runs:
             runs[k] = PlannedRun(k, status, reason, cfg, meta)
@@ -226,6 +253,7 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                                 add(cfg, m, "unsupported", ec_unsupported)
                             else:
                                 add(cfg, m)
+    resolve_run_identities(runs, opts)
     # Frontier splice validation uses each derived trace's duration in workload_section.
     dur = ctx.workload.get("duration_s") if frontier is None else None
     short = [r for r in runs.values() if (r.config["workload"].get("composition") or {}).get("op") == "splice"

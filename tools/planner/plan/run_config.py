@@ -16,7 +16,7 @@ from .. import catalog as C
 from .. import defaults as DF
 from .. import search3 as S3
 from .. import speculation as SP
-from ..ids import id_of, split_of
+from ..ids import id_of, input_path, split_of
 from .common import Options, PlanError, _as_list, resolve
 from .candidates import Candidate
 from .cells import Cell, refund_horizon_s
@@ -26,7 +26,7 @@ def notice_lead_s(cfg: dict) -> float:
     n = (cfg.get("environment") or {}).get("notice")
     if isinstance(n, dict) and "lead_s" in n:
         return float(n["lead_s"])
-    return float((tomllib.loads(Path(cfg["provider"]).read_text()).get("notice") or {}).get("lead_s", 0.0))
+    return float((tomllib.loads(Path(input_path(cfg["provider"])).read_text()).get("notice") or {}).get("lead_s", 0.0))
 
 
 # run.v2 defaults (spotlab/src/driver/config.rs) for keys a cell may omit.
@@ -42,7 +42,7 @@ RUN_WEIGHT_SOURCE_GBPS = 48.0
 
 def _provider_types(cfg: dict) -> dict:
     try:
-        doc = tomllib.loads(Path(cfg["provider"]).read_text())
+        doc = tomllib.loads(Path(input_path(cfg["provider"])).read_text())
     except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError):
         return {}
     return {t["name"]: t for t in doc.get("instance_type", []) if "name" in t}
@@ -380,11 +380,13 @@ class PlannedRun:
     reason: str
     config: dict
     meta: dict
+    inputs: Optional[dict] = None
 
     def line(self, toml_rel: str) -> dict:
         return {"planner_key": self.planner_key, "status": self.status, "reason": self.reason,
                 "toml": toml_rel, "mode": self.meta["mode"], "rep": self.meta["rep"], "split": self.meta["split"],
-                "horizon_s": self.config["windows"]["t_end_s"], "meta": self.meta}
+                "horizon_s": self.config["windows"]["t_end_s"], "meta": self.meta,
+                "inputs": self.inputs}
 
 
 def pd_per_instance_note(spec: dict, cands: List[Candidate]) -> str:

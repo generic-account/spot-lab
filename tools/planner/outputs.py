@@ -348,6 +348,7 @@ def _execute(bin_path: Path, run_dir: Path, work: Path, level: str, prefixes: li
              timeout_s: Optional[float]) -> Optional[str]:
     """Re-executes ``run_dir/run.toml`` into ``work`` at ``level``; returns an error or None."""
     from . import runner as R  # noqa: PLC0415 (runner imports this module)
+    from .ids import input_path
 
     if work.exists():
         shutil.rmtree(work)
@@ -369,12 +370,13 @@ def _execute(bin_path: Path, run_dir: Path, work: Path, level: str, prefixes: li
         tail = (work / "stderr.log").read_text(errors="replace").strip().splitlines()[-5:]
         return f"spotlab-run exited {rc}: {' | '.join(tail)}"
     if toml.name == "relocated.toml":
-        err = R._restore_identity(work, _load_obj(work / "manifest.json"), original)
+        expected = _load_obj(run_dir / "manifest.json").get("run_id")
+        err = R._restore_identity(work, _load_obj(work / "manifest.json"), original, expected)
         if err:
             return err
     if (run_dir / "provider.toml").is_file() and not (work / "provider.toml").is_file():
         provider = relocated.get("provider")
-        src = Path(cwd) / provider if provider else None
+        src = Path(cwd) / input_path(provider) if provider else None
         if src is not None and src.is_file():
             shutil.copyfile(src, work / "provider.toml")
     got = run_level(work)
