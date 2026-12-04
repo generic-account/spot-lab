@@ -133,7 +133,7 @@ def content_id(path, kind: str) -> str:
     return digest.hexdigest()
 
 
-def input_locations(cfg: dict) -> dict:
+def input_locations(cfg: dict, *, include_overridden: bool = False) -> dict:
     """Map input field names to their declared path and kind for resume and merge."""
     locations = {}
 
@@ -159,7 +159,7 @@ def input_locations(cfg: dict) -> dict:
             if key == "hardware" and (is_v3 or not table.get(key, "").endswith(".toml")):
                 continue
             override_keys = ("hardware", "hardware_file") if key in ("hardware", "hardware_file") else (key,)
-            if prefix == "engine" and roles and all(
+            if not include_overridden and prefix == "engine" and roles and all(
                 any(k in (engine.get(role) or {}) for k in override_keys) for role in roles
             ):
                 continue

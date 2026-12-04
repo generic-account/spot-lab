@@ -939,13 +939,18 @@ def test_dedup_on_demand_never_keeps_only_an_oracle():
 
 
 def test_mixed_discount_trace_plan(tmp_path, caplog):
+    binary = Path(os.environ.get("SPOTLAB_RUN", ROOT / "bin/spotlab-run"))
+    if not binary.exists():
+        pytest.skip("spotlab-run has not been built")
+    prices = ROOT / "tools/tests/fixtures/pricing/spot.jsonl"
     provider = _provider_with_twin(tmp_path, nic_same=True)
     p = spec(tmp_path, roles="replicas", tp="tp = [4, 8]", types='["p5.48xlarge", "p5twin.48xlarge"]',
              provider=str(provider), search_extra='variant = ["bf16"]\nff_rebill = true',
-             env_extra='pricing = [{model = "discount"}, {model = "trace"}]', modes='["failure_free"]')
-    p.write_text(p.read_text().replace("h_per_instance_day = [3, 10]", "h_per_instance_day = 3"))
+             env_extra='pricing = [{model = "discount"}, {model = "trace", rows = "' + str(prices) + '"}]', modes='["failure_free"]')
+    p.write_text(p.read_text().replace("h_per_instance_day = [3, 10]", "h_per_instance_day = 3")
+                 .replace("discount = [0.6]\n", ""))
     out = tmp_path / "o"
-    summary = P.plan(p, opts(out))
+    summary = P.plan(p, opts(out, spotlab_bin=binary))
     assert len(summary["cells"]) == 2
     lines = [json.loads(line) for line in (out / "plan.jsonl").read_text().splitlines()]
     legacy = [line for line in lines if line["meta"]["axes"]["environment.pricing"]["model"] == "discount"]
@@ -966,7 +971,12 @@ def test_mixed_discount_trace_plan(tmp_path, caplog):
                 meta = line["meta"]
                 assert len(meta["ff_siblings"]) == 2
                 represented.extend([meta["candidate_key"], *(s["candidate_key"] for s in meta["ff_siblings"])])
-        assert len(represented) == len(trace_keys) and set(represented) == trace_keys
+        assert len(represented) == len(trace_keys)
+        assert set(represented) == trace_keys
+    for line in legacy:
+        cfg = tomllib.loads((out / line["toml"]).read_text())
+        for sibling in line["meta"]["ff_siblings"]:
+            FR.require_rebill_eligible(cfg, sibling["table"])
     assert all("ff_siblings" not in line["meta"] for line in trace)
     assert "dominance_disabled" in caplog.text and "trace" in caplog.text
 

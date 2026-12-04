@@ -448,6 +448,8 @@ pub enum PricingConfig {
         coverage: Option<PathBuf>,
     },
     Trace {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        window_id: Option<String>,
         rows: PathBuf,
         meta: PathBuf,
         coverage: PathBuf,

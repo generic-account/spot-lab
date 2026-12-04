@@ -16,7 +16,7 @@ from .. import catalog as C
 from .. import defaults as DF
 from .. import search3 as S3
 from .. import speculation as SP
-from ..ids import id_of, input_path, split_of
+from ..ids import content_id, id_of, input_locations, input_path, split_of
 from .common import Options, PlanError, _as_list, resolve
 from .candidates import Candidate
 from .cells import Cell, refund_horizon_s
@@ -334,10 +334,16 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
         "environment": cell.ff_env_section() if ff else cell.env_section(),
         "runs": {"artifacts": dict(spec["runs"].get("artifacts") or {})},
     }
-    if "pricing" in cfg["environment"]:
-        pricing = cfg["environment"].pop("pricing")
-        if pricing not in ("discount", {"model": "discount"}):
-            cfg["pricing"] = {"model": pricing} if isinstance(pricing, str) else pricing
+    cfg["environment"].pop("pricing", None)
+    if cell.resolved_pricing is not None:
+        cfg["pricing"] = cell.resolved_pricing
+        if rep in cell.price_starts:
+            cfg["t0_utc"] = cell.price_starts[rep].isoformat()
+    if cell.resolved_pricing is not None or any("market_mix" in cand.table[r] for r in cand.roles):
+        cfg["schema"] = "run.v3"
+        cfg["candidate"] = {k: v for k, v in cand.v3_table().items() if k != "policy_params"}
+        if "max_tail_s" in w:
+            cfg["windows"]["max_tail_s"] = float(w["max_tail_s"])
     if "policy_params" in cand.table:
         # run.v2 [policy] (IL patch 8 migration policies).
         cfg["policy"] = dict(cand.table["policy_params"], name=cand.table["policy"])
@@ -354,6 +360,35 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
     if roles:
         cfg["roles"] = roles
     return cfg
+
+
+def pin_run_inputs(cfg: dict, opts: Options, cache: dict) -> None:
+    """Pin all run.v3 inputs after the caller has completed the arm-specific config."""
+    for role in ("prefill", "decode"):
+        if role in cfg["engine"]:
+            cfg["engine"][role] = dict(cfg["engine"][role])
+    for engine in [cfg["engine"], *(cfg["engine"][r] for r in ("prefill", "decode") if r in cfg["engine"])]:
+        if engine.get("hardware", "").endswith(".toml"):
+            engine["hardware_file"] = engine.pop("hardware")
+    unavailable = cfg["environment"].get("unavailable")
+    if unavailable:
+        unavailable.pop("params_sha256", None)
+
+    # R1 parses every declaration, even inherited engine inputs that do not
+    # participate in the resolved projection. Pin those declarations as well.
+    locations = input_locations(cfg, include_overridden=True)
+    for field, (path, kind) in sorted(locations.items()):
+        table = cfg
+        *parts, key = field.split(".")
+        for part in parts:
+            table = table[int(part)] if isinstance(table, list) else table[part]
+        if isinstance(table[key], dict):
+            continue
+        resolved = Path(opts.root) / path
+        cache_key = resolved, kind
+        if cache_key not in cache:
+            cache[cache_key] = content_id(resolved, kind)
+        table[key] = {"path": path, "sha256": cache[cache_key]}
 
 
 def _candidate_network(spec: dict, cand: Candidate, net: dict) -> dict:

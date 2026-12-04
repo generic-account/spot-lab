@@ -1,0 +1,31 @@
+{
+  "schema": "prices.coverage.v1",
+  "region": "us-east-1",
+  "market": "spot",
+  "observation_semantics": "change_only",
+  "join_rule": "carry_within_query_bounds",
+  "coverage": [
+    {
+      "pool_type": "p5.48xlarge",
+      "zone": "use1-az4",
+      "intervals": [
+        {
+          "start_s": -1800,
+          "end_s": 864000,
+          "end_inclusive": true
+        }
+      ]
+    },
+    {
+      "pool_type": "p5twin.48xlarge",
+      "zone": "use1-az4",
+      "intervals": [
+        {
+          "start_s": -1800,
+          "end_s": 864000,
+          "end_inclusive": true
+        }
+      ]
+    }
+  ]
+}

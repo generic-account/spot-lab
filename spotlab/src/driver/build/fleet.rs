@@ -250,7 +250,13 @@ pub(super) fn set_pricing(
             }
             Arc::new(price)
         }
-        PricingConfig::Trace { rows, meta, coverage, quantize } => {
+        PricingConfig::Trace {
+            rows,
+            meta,
+            coverage,
+            quantize,
+            ..
+        } => {
             let price = Trace::load(
                 catalog, &resolve(base, rows),
                 PriceMetadata::load(&resolve(base, meta))?,

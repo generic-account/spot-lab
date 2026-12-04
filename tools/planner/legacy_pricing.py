@@ -11,7 +11,7 @@ MARKETS = ("spot", "on_demand")
 _TOP = frozenset("""
 schema name experiment model provider defaults timing workload windows slo timeouts search
 lifecycle network environment runs budget robustness frontier outputs speculation pricing
-mode rep split seed_base survival_seed_base zone pool_universe engine candidate policy pair roles
+mode rep split seed_base survival_seed_base zone pool_universe engine candidate policy pair roles t0_utc
 _v3 _defaults_doc
 """.split())
 _ENV = frozenset("""

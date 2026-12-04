@@ -8,7 +8,8 @@ import itertools
 import json
 import math
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -46,6 +47,8 @@ class Cell:
     availability_bracket: bool = False
     availability_trigger: Optional[str] = None
     availability_p90_s: Optional[float] = None
+    resolved_pricing: Optional[dict] = None
+    price_starts: dict = field(default_factory=dict)
 
     def env_section(self) -> dict:
         """run.v2 [environment] for failure runs (process + all scalar axes)."""
@@ -194,6 +197,17 @@ ENV_FLOAT_KEYS = {"h_per_instance_day", "rho", "discount"}
 LIFECYCLE_FLOATS = {"pending_s", "boot_s", "init_s", "promotion_latency_s"}
 
 
+def _pricing_axes(value):
+    """Keep native TOML timestamps usable in JSON cell IDs and plan metadata."""
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {key: _pricing_axes(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_pricing_axes(item) for item in value]
+    return value
+
+
 def expand_cells(spec: dict, opts: Options) -> List[Cell]:
     lc = spec.get("lifecycle", {})
     nw = spec.get("network", {})
@@ -201,7 +215,9 @@ def expand_cells(spec: dict, opts: Options) -> List[Cell]:
     if "pricing" in spec:
         if "pricing" in env:
             raise PlanError("declare the pricing axis only once")
-        env["pricing"] = copy.deepcopy(spec["pricing"])
+        env["pricing"] = spec["pricing"]
+    if "pricing" in env:
+        env["pricing"] = _pricing_axes(env["pricing"])
     if "process" in env and isinstance(env["process"], dict):
         env["process"] = {k: (str(resolve(opts, v)) if k in ("fit", "file") else v) for k, v in env["process"].items()}
     provider = str(resolve(opts, spec["provider"]))
@@ -238,6 +254,24 @@ def expand_cells(spec: dict, opts: Options) -> List[Cell]:
         if isinstance(e2.get("notice"), dict):
             e2["notice"] = {kk: float(vv) for kk, vv in e2["notice"].items()}
         e2.setdefault("discount", 0.6)
+        pricing = e2.get("pricing")
+        if isinstance(pricing, dict) and "value" in pricing:
+            base = {k: v for k, v in pricing.items() if k != "value"}
+            selected = pricing["value"]
+            pricing = {**base, **selected} if isinstance(selected, dict) else dict(base, model=selected)
+            e2["pricing"] = pricing
+        if isinstance(pricing, str) and pricing.startswith("discount:"):
+            if "discount" in env:
+                raise PlanError("discount:rate and environment.discount are competing axes")
+            try:
+                discount = float(pricing.split(":", 1)[1])
+            except ValueError as exc:
+                raise PlanError(f"invalid pricing shorthand {pricing!r}") from exc
+            if not math.isfinite(discount) or not 0 <= discount <= 1:
+                raise PlanError(f"invalid pricing shorthand {pricing!r}")
+            e2.update(pricing={"model": "discount"}, discount=discount)
+        elif pricing not in (None, "discount", {"model": "discount"}) and "discount" in env:
+            raise PlanError("environment.discount is an axis only for discount pricing")
         _resolve_env(e2, opts)
         if bracket:
             if e2.get("availability") == "always":

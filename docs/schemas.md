@@ -420,7 +420,8 @@ for opening prices and coverage over the main horizon. A rounding top-up for
 a warm-start instance uses the billed rate at simulation time zero. Its
 synthetic pre-origin `running_at` is used for the instance age. The planner owns
 admissible start selection and coverage checks for the planned warm-up,
-window and drain.
+window and drain. An optional trace `window_id` labels the window in the run
+and environment identities.
 
 For `pool_constant`, `spot_usd_per_hour` is a table keyed by `"<type>|<az_id>"`
 (or the regional pool identifier). Optional policy fields are `stat` (default
@@ -693,12 +694,51 @@ reduction_rules = [{ keep_first = "headroom", n = 2 }, { fix = "variant", value 
   the same failure-free projection share the conservative eligibility decision. Analysis
   refuses to synthesize siblings for a line bearing that marker or for an incompatible saved
   run config or provider. Existing eligible lines need no marker.
-- **Pricing guard input.** A resolved pricing model can be tested in a planner cell using a
-  `pricing` table with a `model` field, or swept as a list of those tables. Declare it at the
-  experiment root or under `environment`. Explicit `discount` uses the legacy run encoding.
-  Other models are kept in the planned config as top-level `[pricing]` for separation of planner keys.
-  Rust parses the declaration for identity inspection. Execution and price-file resolution require
-  their respective pricing work packages.
+- **Pricing axis.** Declare `pricing` once at the experiment root or under
+  `environment`. A declaration is a table with `model`, an array of such
+  tables, or a table with shared fields and a `values` array of overrides.
+  The `discount` model accepts the existing `environment.discount` axis and
+  retains the legacy encoding outside a paired pricing scenario. The shorthand `"discount:0.6"` sets the
+  model and rate together.
+- **Price evidence.** `trace` and `pool_constant` require `rows` pointing
+  to the P1 spot JSONL. `meta` and `coverage` are optional paths and default
+  to the rows path with `.meta.json` and `.coverage.json` appended.
+  The planner pins all three inputs separately in run.v3, using the billed
+  clock from the metadata. An explicit `quantize` must agree with that
+  clock. Coverage applies to every spot pool in the planned pool universe.
+  The planner fails on `price_pool_missing`, `price_no_predecessor`,
+  `price_az_unmapped`, `price_no_admissible_start` and `price_window_uncovered`.
+- **Price windows and controls.** Use offset-aware `start_utc` and
+  `end_utc` to pin the calendar window. Both are required for the calendar
+  control and optional for trace and start-averaged policies. A trace bounded
+  by a window must fit its full horizon within the window, with coverage
+  checked back to the opening billing boundary within one original coverage
+  interval per pool. The trace and pool controls in the same scenario with
+  the same evidence and bounds use the same
+  `keyed_uniform(rep_seed, ["price_t0"])` start across candidates and arms.
+  An explicit discount arm in that scenario emits run.v3 with the same start
+  and candidate identity projection. If the discount matches multiple
+  distinct draws, planning reports ambiguity.
+  Open-arrival horizons include the configured drain cap
+  (`windows.max_tail_s`, default seven days). Session horizons use the larger
+  of session drain and the refund tail, capped by `max_tail_s`. Event
+  horizons include the upper bound of the injection schedule.
+  Both pool controls default to `stat = "duration_weighted_mean"`.
+  Calendar also accepts the duration-weighted `median`. Set
+  `exposure = "start_averaged"` on a `pool_constant` declaration to average
+  over the common admissible starts and the fixed simulation cost window.
+  That control requires a single fixed cost window and uses the
+  `start_averaged:` prefix in its resolved `window_id`. Omitted calendar
+  window IDs are derived from the UTC bounds. A supplied trace window ID
+  preserves distinct windows even when they draw the same absolute start.
+- **Market mix.** `search.<role>.market_mix` in a fixed-replica
+  `experiment.v3` search takes one array of `{slot, market, count}` entries
+  or an array of alternative mixes. Supported markets are `spot` and
+  `on_demand`, with `active` and `standby` slots. Reservation markets require
+  the reservation runtime. The active count must equal the number of packed
+  instances. This axis is exclusive with the role's legacy market axes.
+  Run.v3 resolves legacy `spot_fraction` and `standby` to the same sorted
+  mix representation, including half-away-from-zero rounding for active spot.
 - **run.v2 `[candidate]`** gains optional `variant` and `scheduler_profile = "kv_derived"`.
 - **`[engine.scheduler]`** (v3): the resolved `max_num_seqs` / `max_num_batched_tokens`,
   `long_prefill_token_threshold`, and `enable_prefix_caching = false` when prefix caching is off.

@@ -6,7 +6,7 @@ import itertools
 import json
 import logging
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -71,17 +71,28 @@ class Candidate:
         """Spot instances incl. spot standby (standby_market defaults to spot)."""
         n = 0
         for role, res in self.results.items():
-            n += int(res.derived.get("spot_instances", 0)) + int(res.derived.get("standby_instances", 0))
+            n += int(res.derived.get("spot_instances", 0)) + int(res.derived.get("spot_standby", res.derived.get("standby_instances", 0)))
         return n
 
     def spot_types(self) -> List[str]:
         """Instance types with ≥ 1 spot (or standby) instance: one spot pool each."""
         out = set()
         for role, res in self.results.items():
-            n = int(res.derived.get("spot_instances", 0)) + int(res.derived.get("standby_instances", 0))
+            n = int(res.derived.get("spot_instances", 0)) + int(res.derived.get("spot_standby", res.derived.get("standby_instances", 0)))
             if n > 0 and role in self.roles:
                 out.add(self.roles[role].instance_type)
         return sorted(out)
+
+    def v3_table(self) -> dict:
+        """Materialize a single market representation for execution and pairing."""
+        table = dict(self.table)
+        for name in sorted(self.roles):
+            role = table[name]
+            mix = resolved_market_mix(role, self.results[name].derived)
+            table[name] = {k: v for k, v in role.items()
+                           if k not in ("spot_fraction", "standby", "standby_market")}
+            table[name]["market_mix"] = mix
+        return table
 
     def pools(self, zone: str) -> List[str]:
         out = []
@@ -309,6 +320,44 @@ def _v3_role_choice(sh: S3.Shape, replicas: int, sf: float, standby: int) -> Rol
                       r.dp_attention, r.variant, r.scheduler_profile, r.spec)
 
 
+def market_mix_choices(role, config):
+    """One explicit slot mix or a list of alternative mixes."""
+    if "market_mix" not in config:
+        return [None]
+    if {"spot_fraction", "standby", "standby_market", "on_demand_base"} & config.keys():
+        raise PlanError(f"search.{role}: market_mix conflicts with legacy market axes")
+    raw = config["market_mix"]
+    choices = []
+    if not isinstance(raw, list) or not raw:
+        raise PlanError(f"search.{role}.market_mix requires a list of slot entries")
+    for mix in raw if isinstance(raw[0], list) else [raw]:
+        entries = {}
+        for entry in mix:
+            if not isinstance(entry, dict) or set(entry) - {"slot", "market", "count", "reservation"}:
+                raise PlanError(f"search.{role}.market_mix: invalid entry {entry!r}")
+            slot, market, count = (entry.get(key) for key in ("slot", "market", "count"))
+            if market not in ("spot", "on_demand") or "reservation" in entry:
+                raise PlanError(f"search.{role}.market_mix: market {market!r} requires reservation runtime support")
+            if slot not in ("active", "standby") or type(count) is not int or not 0 <= count < 2**32:
+                raise PlanError(f"search.{role}.market_mix: invalid entry {entry!r}")
+            if (slot, market) in entries:
+                raise PlanError(f"search.{role}.market_mix: duplicate {slot}/{market}")
+            entries[slot, market] = count
+        choices.append([dict(slot=slot, market=market, count=count)
+                        for (slot, market), count in sorted(entries.items()) if count])
+    return choices
+
+
+def resolved_market_mix(role, derived):
+    """Resolve legacy fraction/standby sugar using the packed instance count."""
+    if "market_mix" in role:
+        return role["market_mix"]
+    spot = derived["spot_instances"]
+    counts = [("active", "on_demand", derived["instances"] - spot), ("active", "spot", spot),
+              ("standby", role.get("standby_market", "spot"), derived["standby_instances"])]
+    return [dict(slot=slot, market=market, count=count) for slot, market, count in counts if count]
+
+
 def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optional[dict]) -> List[Candidate]:
     """experiment.v3 candidates (search-v3 §3.3–§3.5, §3.7). Roles with `replicas` lists expand as
     in v2 (over v3 shapes); fleet.mode = "headroom" takes the fleet sizes from ``sizing``."""
@@ -321,6 +370,9 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
         raise PlanError("[search] needs [search.aggregated] or [search.prefill] + [search.decode]")
     policies = _policy_tables(search, roles, availability=_availability_configured(spec))
     headroom = S3.fleet_mode(search, roles[0]) == "headroom"
+    mixes = {r: market_mix_choices(r, search[r]) for r in roles}
+    if headroom and any(m != [None] for m in mixes.values()):
+        raise PlanError("search.market_mix requires fixed replica counts")
     if headroom and sizing is None:
         raise PlanError("fleet.mode = 'headroom': plan --stage main needs --sizing sizing.json "
                         "(run `plan --stage shapes` then `size` first)")
@@ -335,7 +387,26 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
     out: List[Candidate] = []
 
     def make(rcs: Dict[str, RoleChoice], shs: Dict[str, S3.Shape], ratio: Optional[str], scope: str, extra: dict):
+        for values in itertools.product(*(mixes[r] for r in rcs)):
+            explicit = {r: mix for r, mix in zip(rcs, values) if mix is not None}
+            resolved = dict(rcs)
+            for r, mix in explicit.items():
+                rc = rcs[r]
+                counts = {(e["slot"], e["market"]): e["count"] for e in mix}
+                active = sum(count for (slot, _), count in counts.items() if slot == "active")
+                packed = res(rc).derived.get("instances")
+                if packed is not None and active != packed:
+                    raise PlanError(f"search.{r}.market_mix: {active} active instances, expected {packed}")
+                standby = sum(count for (slot, _), count in counts.items() if slot == "standby")
+                resolved[r] = replace(rc, spot_fraction=counts.get(("active", "spot"), 0) / max(active, 1),
+                                      standby=standby)
+            append_candidates(resolved, shs, ratio, scope, extra, explicit)
+
+    def append_candidates(rcs, shs, ratio, scope, extra, explicit):
         rr = {r: res(rc) for r, rc in rcs.items()}
+        for r, mix in explicit.items():
+            spot_standby = sum(e["count"] for e in mix if e["slot"] == "standby" and e["market"] == "spot")
+            rr[r] = replace(rr[r], derived=dict(rr[r].derived, spot_standby=spot_standby))
         reasons = [f"{r}:{x}" for r, x2 in rr.items() for x in x2.reasons]
         reasons += [f"{r}:dominated_by:{sh.dominated_by}" for r, sh in shs.items() if sh.dominated_by]
         if ratio is not None:
@@ -348,6 +419,10 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
             table = dict(pol, **cx)
             for r, rc in rcs.items():
                 table[r] = rc.table()
+                if r in explicit:
+                    table[r].pop("spot_fraction")
+                    table[r].pop("standby")
+                    table[r]["market_mix"] = explicit[r]
             if ratio is not None:
                 table["pd_ratio"] = ratio
             sc = scope

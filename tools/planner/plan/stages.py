@@ -19,7 +19,8 @@ from .candidates import Candidate, build_context, enumerate_candidates, shape_ta
 from .reduction import apply_reduction, dedup_on_demand, ff_rebill_groups
 from .cells import Cell, burstiness_B, expand_cells, mark_headline, refund_horizon_s, resolve_t_end, robustness_cells
 from .frontier import Frontier
-from .run_config import HAZARD_FREE_PROCESSES, PlannedRun, ec_k_set, ec_t0, ensure_refstats, pd_per_instance_note, run_config
+from .pricing import resolve_pricing
+from .run_config import HAZARD_FREE_PROCESSES, PlannedRun, ec_k_set, ec_t0, ensure_refstats, pd_per_instance_note, pin_run_inputs, run_config
 
 
 def _merge_ff_eligibility(meta: dict, other: dict) -> None:
@@ -36,7 +37,14 @@ def resolve_run_identities(runs: Dict[str, PlannedRun], opts: Options) -> None:
     if semantic:
         configs = [{k: v for k, v in r.config.items() if not k.startswith("_")} for r in semantic]
         resolved = identity_batch(configs, opts.spotlab_bin or opts.root / "bin/spotlab-run", opts.root)
+        # Resolve synthetic discount siblings with the same authoritative IDs as
+        # their real runs in the observed-price arms.
+        candidate_ids = {r.meta["candidate_key"]: ids["candidate_id"]
+                         for r, ids in zip(semantic, resolved, strict=True) if "candidate_key" in r.meta}
         for r in semantic:
+            if r.config.get("pricing") == {"model": "discount"}:
+                for sibling in r.meta.get("ff_siblings", []):
+                    sibling["candidate_key"] = candidate_ids[sibling["candidate_key"]]
             del runs[r.planner_key]
         for r, ids in zip(semantic, resolved, strict=True):
             key = ids["run_id"]
@@ -151,7 +159,11 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
     runs: Dict[str, PlannedRun] = {}
     refstats: Dict[str, Dict[str, str]] = {}  # cell key → candidate key → refstats.v1 JSON
 
+    input_cache = {}
+
     def add(cfg: dict, meta: dict, status="planned", reason=""):
+        if cfg["schema"] == "run.v3":
+            pin_run_inputs(cfg, opts, input_cache)
         k = id_of(cfg)
         unavailable = cfg["environment"].get("unavailable") or {}
         params = unavailable.get("params")
@@ -193,6 +205,36 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
             rebill_by_ff_cell[ff_cell] = rebill_eligible(resolved, provider_for_cell(cell.provider))
     ec = (spec["runs"].get("event_conditioned") or {}) if "event_conditioned" in modes else {}
     h_rec = float(ec.get("h_rec_s", 3600))
+
+    has_spot_candidates = any(c.spot_fleet() for c in space)
+
+    def pricing_horizon(cell):
+        w = spec["windows"]
+        workload = cell.workload if cell.workload is not None else spec["workload"]
+        tail_cap = float(w.get("max_tail_s", 7 * 86400.0))
+        tails = []
+        for provider in sorted({cell.provider, cell.base_provider or cell.provider}):
+            refund = refund_horizon_s(Path(provider))
+            tail = (min(tail_cap, max(refund, float(w.get("t_sess_max_s", 3600.0))))
+                    if (workload.get("composition") or {}).get("op") == "sessions" else tail_cap)
+            tails.append(tail)
+        warm = float(w.get("t_warm_s", 0))
+        cost_window = (warm, cell.t_end_s)
+        regular_arm = (("failure_free" in modes and not cell.alt)
+                       or ("long_horizon" in modes and not cell.first_order_only and has_spot_candidates))
+        end = cell.t_end_s if regular_arm else 0.0
+        if "event_conditioned" in modes and has_spot_candidates and (
+                not cell.alt or (cell.availability_bracket and cell.alt.startswith(("availability=", "unavailable_scale=")))):
+            # The injected time lies below this schedule bound for every k/j,
+            # including k values discovered later by reference statistics.
+            event_end = (warm + refund_horizon_s(Path(cell.provider))
+                         + float(ctx.workload.get("duration_s") or 86400.0) + h_rec)
+            end = max(end, event_end)
+            cost_window = None
+        return (end or cell.t_end_s) + max(tails), cost_window
+
+    resolve_pricing(all_cells, spec, opts, universe, pricing_horizon)
+
     for cell in all_cells:
         # Failure-free projections can alias across availability cells. Apply the conservative
         # decision to every alias before suppression so even headline-only siblings get real runs.
@@ -221,7 +263,11 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                              axes={k: v for k, v in cell.axes.items() if not k.startswith("environment.")
                                    or k in ("environment.discount", "environment.pricing")})
                     if rep_of_cell:
-                        m["ff_siblings"] = [{"candidate_key": x.key, "table": x.table} for x in ff_sibs[cand.key]]
+                        siblings = ff_sibs[cand.key]
+                        if cell.price_starts:
+                            siblings = [x for x in siblings
+                                        if frontier is not None or x.scope != "headline" or cell.headline]
+                        m["ff_siblings"] = [{"candidate_key": x.key, "table": x.table} for x in siblings]
                     elif ff_rep:
                         m["ff_rebill_eligible"] = False
                     add(cfg, m)
@@ -240,6 +286,10 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                 age_file = None
                 if cell.ec_hazard:
                     ref_cfg = run_config(spec, cand, cell, "long_horizon", 0, universe, opts, cell.t_end_s)
+                    if ref_cfg["schema"] == "run.v3":
+                        ref_cfg.pop("pricing", None)
+                        ref_cfg.pop("t0_utc", None)
+                        pin_run_inputs(ref_cfg, opts, input_cache)
                     age_file = ensure_refstats(ref_cfg, out, opts, ctx.variant_of(cand.variant).model.weight_bytes)
                     refstats.setdefault(cell.key, {})[cand.key] = str(age_file)
                 t0_per_k = int(ec.get("t0_per_k", 30))
@@ -254,13 +304,17 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                 if age_file is None and len(cand.spot_types()) > 1:
                     ec_unsupported = ("event_conditioned: victim composition undefined without reference "
                                       "statistics for a fleet with several spot pools (finding 2)")
+                candidate_for_pair = cand.key
+                if cell.resolved_pricing is not None or any("market_mix" in cand.table[r] for r in cand.roles):
+                    candidate_for_pair = id_of({"candidate": cand.v3_table(),
+                                                "spec": {r: rc.spec for r, rc in sorted(cand.roles.items())}})
                 for k in ks:
                     for j in range(t0_per_k):
                         split = "selection" if j < half else "heldout"
                         rep = (j % max(n_sel, 1)) if split == "selection" else n_sel + ((j - half) % max(n_ho, 1))
                         t0 = ec_t0(rep_seed(seed_base, rep), int(k), j, lo, lo + period)
                         window = (t0 - h_ref, t0 + h_rec)  # arch §6.4 cost window
-                        pair_id = id_of({"cand": cand.key, "cell": cell.ec_base_key, "k": int(k), "j": j})
+                        pair_id = id_of({"cand": candidate_for_pair, "cell": cell.ec_base_key, "k": int(k), "j": j})
                         for arm in ("base", "event"):
                             cfg = run_config(spec, cand, cell, "event_conditioned", rep, universe, opts, window[1])
                             cfg["split"] = split
