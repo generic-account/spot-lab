@@ -5,6 +5,289 @@
 schema = "cp_support.v1"
 engine = "vllm"
 engine_version = "0.32.0"
+# Binding classes and canonical row_digest are specified in docs/schemas.md §6.8.
+
+# Slice 1. Kimi DCP1/DCP2 are the M1 pair and DCP4/DCP8 are sensitivities.
+
+[[tuple]]
+id = "kimi-k2.5.h200_sxm.tp8.dcp1"
+checkpoint = "moonshotai/Kimi-K2.5"
+checkpoint_revision = "94b44e57fb4797fde1c1872bed70aef3c93a07f6"
+precision = "int4-experts"
+gpu = "h200_sxm"
+instance_types = ["p5en.48xlarge"]
+tp = 8
+ep = 8
+dcp = 1
+pcp = 1
+role = "aggregated"
+backend = "FLASH_ATTN_MLA"
+mla_prefill_backend = "FLASH_ATTN"
+b_phys = 16
+kv_dtype = "bfloat16"
+runner = "v1"
+connector = "none"
+interleave = 1
+dcp_comm = "ag_rs"
+prefix_caching = true
+launch_env = { VLLM_USE_DIRECT_DCP_Q_GATHER = "0", VLLM_USE_DIRECT_DCP_KV_GATHER = "0" }
+patches = ["A1", "A4"]
+artifact = { bin_sha256 = "", systems_digest = "", aisim_commit = "8d4c500a", aisim_data_rev = "c231f32b", aisim_system = "h200_sxm", aisim_backend = "vllm", aisim_backend_version = "0.32.0" }
+row_digest = "2eaab6a3b00c9eb903997c5dfe92d1005a4b23a5c93af7ab78c3664ff0f5cdcd"
+launch = { status = "none", log_sha256 = "", config_dump_sha256 = "", date = "", m1_records = [] }
+status = "source_checked"
+evidence = [
+    "https://huggingface.co/moonshotai/Kimi-K2.5/blob/94b44e57fb4797fde1c1872bed70aef3c93a07f6/config.json",
+    # ParallelConfig._validate_parallel_config (TP divisibility)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    # ModelConfig.verify_with_parallel_config (attention and expert layout)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    # VllmConfig.use_v2_model_runner (explicitly select V1)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    # VllmConfig.validate_block_size (interleave divides the physical block)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    # FlashAttnMLABackend.get_supported_kernel_block_sizes and FlashAttnMLAImpl.supports_dcp
+    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/v1/attention/backends/mla/flashattn_mla.py",
+    # _get_backend_priorities (SM90 MLA) and OQ 16 direct-gather environment switches
+    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/platforms/cuda.py",
+    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/envs.py",
+    "docs/design/cp_mla_audit.md",
+    "docs/design/cp.md",
+]
+
+[[tuple]]
+id = "kimi-k2.5.h200_sxm.tp8.dcp2"
+checkpoint = "moonshotai/Kimi-K2.5"
+checkpoint_revision = "94b44e57fb4797fde1c1872bed70aef3c93a07f6"
+precision = "int4-experts"
+gpu = "h200_sxm"
+instance_types = ["p5en.48xlarge"]
+tp = 8
+ep = 8
+dcp = 2
+pcp = 1
+role = "aggregated"
+backend = "FLASH_ATTN_MLA"
+mla_prefill_backend = "FLASH_ATTN"
+b_phys = 16
+kv_dtype = "bfloat16"
+runner = "v1"
+connector = "none"
+interleave = 1
+dcp_comm = "ag_rs"
+prefix_caching = true
+launch_env = { VLLM_USE_DIRECT_DCP_Q_GATHER = "0", VLLM_USE_DIRECT_DCP_KV_GATHER = "0" }
+patches = ["A1", "A4"]
+artifact = { bin_sha256 = "", systems_digest = "", aisim_commit = "8d4c500a", aisim_data_rev = "c231f32b", aisim_system = "h200_sxm", aisim_backend = "vllm", aisim_backend_version = "0.32.0" }
+row_digest = "852f70168499ab68c3b1e791e7dccfcecb900eb6d3f3bddd01d14985ee77e73d"
+launch = { status = "none", log_sha256 = "", config_dump_sha256 = "", date = "", m1_records = [] }
+status = "source_checked"
+evidence = [
+    "https://huggingface.co/moonshotai/Kimi-K2.5/blob/94b44e57fb4797fde1c1872bed70aef3c93a07f6/config.json",
+    # ParallelConfig._validate_parallel_config (TP divisibility)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    # ModelConfig.verify_with_parallel_config (attention and expert layout)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    # VllmConfig.use_v2_model_runner (explicitly select V1)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    # VllmConfig.validate_block_size (interleave divides the physical block)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    # FlashAttnMLABackend.get_supported_kernel_block_sizes and FlashAttnMLAImpl.supports_dcp
+    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/v1/attention/backends/mla/flashattn_mla.py",
+    # _get_backend_priorities (SM90 MLA) and OQ 16 direct-gather environment switches
+    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/platforms/cuda.py",
+    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/envs.py",
+    "docs/design/cp_mla_audit.md",
+    "docs/design/cp.md",
+]
+
+[[tuple]]
+id = "kimi-k2.5.h200_sxm.tp8.dcp4"
+checkpoint = "moonshotai/Kimi-K2.5"
+checkpoint_revision = "94b44e57fb4797fde1c1872bed70aef3c93a07f6"
+precision = "int4-experts"
+gpu = "h200_sxm"
+instance_types = ["p5en.48xlarge"]
+tp = 8
+ep = 8
+dcp = 4
+pcp = 1
+role = "aggregated"
+backend = "FLASH_ATTN_MLA"
+mla_prefill_backend = "FLASH_ATTN"
+b_phys = 16
+kv_dtype = "bfloat16"
+runner = "v1"
+connector = "none"
+interleave = 1
+dcp_comm = "ag_rs"
+prefix_caching = true
+launch_env = { VLLM_USE_DIRECT_DCP_Q_GATHER = "0", VLLM_USE_DIRECT_DCP_KV_GATHER = "0" }
+patches = ["A1", "A4"]
+artifact = { bin_sha256 = "", systems_digest = "", aisim_commit = "8d4c500a", aisim_data_rev = "c231f32b", aisim_system = "h200_sxm", aisim_backend = "vllm", aisim_backend_version = "0.32.0" }
+row_digest = "b52fe3d03ff79f2a79bcd8b01cc30ee04917957f210b8b7a18758f26f266bd6b"
+launch = { status = "none", log_sha256 = "", config_dump_sha256 = "", date = "", m1_records = [] }
+status = "source_checked"
+evidence = [
+    "https://huggingface.co/moonshotai/Kimi-K2.5/blob/94b44e57fb4797fde1c1872bed70aef3c93a07f6/config.json",
+    # ParallelConfig._validate_parallel_config (TP divisibility)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    # ModelConfig.verify_with_parallel_config (attention and expert layout)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    # VllmConfig.use_v2_model_runner (explicitly select V1)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    # VllmConfig.validate_block_size (interleave divides the physical block)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    # FlashAttnMLABackend.get_supported_kernel_block_sizes and FlashAttnMLAImpl.supports_dcp
+    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/v1/attention/backends/mla/flashattn_mla.py",
+    # _get_backend_priorities (SM90 MLA) and OQ 16 direct-gather environment switches
+    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/platforms/cuda.py",
+    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/envs.py",
+    "docs/design/cp_mla_audit.md",
+    "docs/design/cp.md",
+]
+
+[[tuple]]
+id = "kimi-k2.5.h200_sxm.tp8.dcp8"
+checkpoint = "moonshotai/Kimi-K2.5"
+checkpoint_revision = "94b44e57fb4797fde1c1872bed70aef3c93a07f6"
+precision = "int4-experts"
+gpu = "h200_sxm"
+instance_types = ["p5en.48xlarge"]
+tp = 8
+ep = 8
+dcp = 8
+pcp = 1
+role = "aggregated"
+backend = "FLASH_ATTN_MLA"
+mla_prefill_backend = "FLASH_ATTN"
+b_phys = 16
+kv_dtype = "bfloat16"
+runner = "v1"
+connector = "none"
+interleave = 1
+dcp_comm = "ag_rs"
+prefix_caching = true
+launch_env = { VLLM_USE_DIRECT_DCP_Q_GATHER = "0", VLLM_USE_DIRECT_DCP_KV_GATHER = "0" }
+patches = ["A1", "A4"]
+artifact = { bin_sha256 = "", systems_digest = "", aisim_commit = "8d4c500a", aisim_data_rev = "c231f32b", aisim_system = "h200_sxm", aisim_backend = "vllm", aisim_backend_version = "0.32.0" }
+row_digest = "2056b91ae5771a5c1908c2a7da7edb70f4776645bb08505ad3efcc8644f4a225"
+launch = { status = "none", log_sha256 = "", config_dump_sha256 = "", date = "", m1_records = [] }
+status = "source_checked"
+evidence = [
+    "https://huggingface.co/moonshotai/Kimi-K2.5/blob/94b44e57fb4797fde1c1872bed70aef3c93a07f6/config.json",
+    # ParallelConfig._validate_parallel_config (TP divisibility)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    # ModelConfig.verify_with_parallel_config (attention and expert layout)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    # VllmConfig.use_v2_model_runner (explicitly select V1)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    # VllmConfig.validate_block_size (interleave divides the physical block)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    # FlashAttnMLABackend.get_supported_kernel_block_sizes and FlashAttnMLAImpl.supports_dcp
+    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/v1/attention/backends/mla/flashattn_mla.py",
+    # _get_backend_priorities (SM90 MLA) and OQ 16 direct-gather environment switches
+    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/platforms/cuda.py",
+    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/envs.py",
+    "docs/design/cp_mla_audit.md",
+    "docs/design/cp.md",
+]
+
+# DeepSeek-V3 contingency is excluded because Kimi passed G-KIMI (i)–(ii).
+
+[[tuple]]
+id = "deepseek-v3.h200_sxm.tp8.dcp1"
+checkpoint = "deepseek-ai/DeepSeek-V3"
+checkpoint_revision = "9426680c6f46cb3b93daa8559deb6e3f81fafa3c"
+precision = "fp8"
+gpu = "h200_sxm"
+instance_types = ["p5en.48xlarge"]
+tp = 8
+ep = 8
+dcp = 1
+pcp = 1
+role = "aggregated"
+backend = "FLASH_ATTN_MLA"
+mla_prefill_backend = "FLASH_ATTN"
+b_phys = 16
+kv_dtype = "bfloat16"
+runner = "v1"
+connector = "none"
+interleave = 1
+dcp_comm = "ag_rs"
+prefix_caching = true
+launch_env = { VLLM_USE_DIRECT_DCP_Q_GATHER = "0", VLLM_USE_DIRECT_DCP_KV_GATHER = "0" }
+patches = ["A1", "A4"]
+artifact = { bin_sha256 = "", systems_digest = "", aisim_commit = "8d4c500a", aisim_data_rev = "c231f32b", aisim_system = "h200_sxm", aisim_backend = "vllm", aisim_backend_version = "0.32.0" }
+row_digest = "97a3db869e46ce6b1005c01b86f46745e3286ce6d93eabc9aee20950289eebc1"
+launch = { status = "none", log_sha256 = "", config_dump_sha256 = "", date = "", m1_records = [] }
+status = "excluded"
+evidence = [
+    "https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/9426680c6f46cb3b93daa8559deb6e3f81fafa3c/config.json",
+    # ParallelConfig._validate_parallel_config (TP divisibility)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    # ModelConfig.verify_with_parallel_config (attention and expert layout)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    # VllmConfig.use_v2_model_runner (explicitly select V1)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    # VllmConfig.validate_block_size (interleave divides the physical block)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    # FlashAttnMLABackend.get_supported_kernel_block_sizes and FlashAttnMLAImpl.supports_dcp
+    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/v1/attention/backends/mla/flashattn_mla.py",
+    # _get_backend_priorities (SM90 MLA) and OQ 16 direct-gather environment switches
+    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/platforms/cuda.py",
+    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/envs.py",
+    "docs/design/cp_mla_audit.md",
+    "docs/design/cp.md",
+]
+
+[[tuple]]
+id = "deepseek-v3.h200_sxm.tp8.dcp2"
+checkpoint = "deepseek-ai/DeepSeek-V3"
+checkpoint_revision = "9426680c6f46cb3b93daa8559deb6e3f81fafa3c"
+precision = "fp8"
+gpu = "h200_sxm"
+instance_types = ["p5en.48xlarge"]
+tp = 8
+ep = 8
+dcp = 2
+pcp = 1
+role = "aggregated"
+backend = "FLASH_ATTN_MLA"
+mla_prefill_backend = "FLASH_ATTN"
+b_phys = 16
+kv_dtype = "bfloat16"
+runner = "v1"
+connector = "none"
+interleave = 1
+dcp_comm = "ag_rs"
+prefix_caching = true
+launch_env = { VLLM_USE_DIRECT_DCP_Q_GATHER = "0", VLLM_USE_DIRECT_DCP_KV_GATHER = "0" }
+patches = ["A1", "A4"]
+artifact = { bin_sha256 = "", systems_digest = "", aisim_commit = "8d4c500a", aisim_data_rev = "c231f32b", aisim_system = "h200_sxm", aisim_backend = "vllm", aisim_backend_version = "0.32.0" }
+row_digest = "8ee2b5db4fcbba4a8a3b345ed61408e31302d0a537431709f6921c7988c7bbf9"
+launch = { status = "none", log_sha256 = "", config_dump_sha256 = "", date = "", m1_records = [] }
+status = "excluded"
+evidence = [
+    "https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/9426680c6f46cb3b93daa8559deb6e3f81fafa3c/config.json",
+    # ParallelConfig._validate_parallel_config (TP divisibility)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    # ModelConfig.verify_with_parallel_config (attention and expert layout)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    # VllmConfig.use_v2_model_runner (explicitly select V1)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    # VllmConfig.validate_block_size (interleave divides the physical block)
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    # FlashAttnMLABackend.get_supported_kernel_block_sizes and FlashAttnMLAImpl.supports_dcp
+    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/v1/attention/backends/mla/flashattn_mla.py",
+    # _get_backend_priorities (SM90 MLA) and OQ 16 direct-gather environment switches
+    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/platforms/cuda.py",
+    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/envs.py",
+    "docs/design/cp_mla_audit.md",
+    "docs/design/cp.md",
+]
+
+# Slice 1b. L40S rows are for the feasibility boundary only (§10.0).
 
 [[tuple]]
 id = "qwen3-235b-2507-fp8.h100_sxm.tp8.dcp1"
@@ -19,15 +302,20 @@ dcp = 1
 pcp = 1
 role = "aggregated"
 backend = "FLASH_ATTN"
+fa_version = 3
 b_phys = 16
 kv_dtype = "bfloat16"
 runner = "v1"
 connector = "none"
 interleave = 1
 dcp_comm = "ag_rs"
+dcp_skip_rule = "max_context_zero"
 prefix_caching = true
+launch_env = {}
 patches = ["A1", "A3"]
-launch = { status = "none", log_sha256 = "", date = "" }
+artifact = { bin_sha256 = "", systems_digest = "", aisim_commit = "8d4c500a", aisim_data_rev = "c231f32b", aisim_system = "h100_sxm", aisim_backend = "vllm", aisim_backend_version = "0.32.0" }
+row_digest = "e828bb96e4102f03c05e4773ec7941e47a4315541994397b724c8720a20886ea"
+launch = { status = "none", log_sha256 = "", config_dump_sha256 = "", date = "", m1_records = [] }
 status = "source_checked"
 evidence = [
     "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json",
@@ -60,15 +348,20 @@ dcp = 2
 pcp = 1
 role = "aggregated"
 backend = "FLASH_ATTN"
+fa_version = 3
 b_phys = 16
 kv_dtype = "bfloat16"
 runner = "v1"
 connector = "none"
 interleave = 1
 dcp_comm = "ag_rs"
+dcp_skip_rule = "max_context_zero"
 prefix_caching = true
+launch_env = {}
 patches = ["A1", "A3"]
-launch = { status = "none", log_sha256 = "", date = "" }
+artifact = { bin_sha256 = "", systems_digest = "", aisim_commit = "8d4c500a", aisim_data_rev = "c231f32b", aisim_system = "h100_sxm", aisim_backend = "vllm", aisim_backend_version = "0.32.0" }
+row_digest = "3b93f68fd4722e985ba36bf017b3d8a9fa6209740bbe1315ce8387d4f5f67445"
+launch = { status = "none", log_sha256 = "", config_dump_sha256 = "", date = "", m1_records = [] }
 status = "source_checked"
 evidence = [
     "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json",
@@ -101,15 +394,20 @@ dcp = 1
 pcp = 1
 role = "aggregated"
 backend = "FLASH_ATTN"
+fa_version = 3
 b_phys = 16
 kv_dtype = "bfloat16"
 runner = "v1"
 connector = "none"
 interleave = 1
 dcp_comm = "ag_rs"
+dcp_skip_rule = "max_context_zero"
 prefix_caching = true
+launch_env = {}
 patches = ["A1", "A3"]
-launch = { status = "none", log_sha256 = "", date = "" }
+artifact = { bin_sha256 = "", systems_digest = "", aisim_commit = "8d4c500a", aisim_data_rev = "c231f32b", aisim_system = "h200_sxm", aisim_backend = "vllm", aisim_backend_version = "0.32.0" }
+row_digest = "87f7e2591afe1fb1562feac6bfcbe11f230bc81c67b61c16e7b391c2201d70c5"
+launch = { status = "none", log_sha256 = "", config_dump_sha256 = "", date = "", m1_records = [] }
 status = "source_checked"
 evidence = [
     "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json",
@@ -142,15 +440,20 @@ dcp = 2
 pcp = 1
 role = "aggregated"
 backend = "FLASH_ATTN"
+fa_version = 3
 b_phys = 16
 kv_dtype = "bfloat16"
 runner = "v1"
 connector = "none"
 interleave = 1
 dcp_comm = "ag_rs"
+dcp_skip_rule = "max_context_zero"
 prefix_caching = true
+launch_env = {}
 patches = ["A1", "A3"]
-launch = { status = "none", log_sha256 = "", date = "" }
+artifact = { bin_sha256 = "", systems_digest = "", aisim_commit = "8d4c500a", aisim_data_rev = "c231f32b", aisim_system = "h200_sxm", aisim_backend = "vllm", aisim_backend_version = "0.32.0" }
+row_digest = "356b4ead25960ba6c740cb2c2c436fb74e12b654be125e887f947994ed9dbbef"
+launch = { status = "none", log_sha256 = "", config_dump_sha256 = "", date = "", m1_records = [] }
 status = "source_checked"
 evidence = [
     "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json",
@@ -169,8 +472,6 @@ evidence = [
     # FlashAttentionImpl.supports_dcp
     "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L983-L985",
 ]
-
-# Feasibility-boundary row only. Integer-block sizing is pending S1-K (§7).
 
 [[tuple]]
 id = "qwen3-235b-2507-fp8.l40s.tp8.dcp1"
@@ -185,15 +486,20 @@ dcp = 1
 pcp = 1
 role = "aggregated"
 backend = "FLASH_ATTN"
+fa_version = 2
 b_phys = 16
 kv_dtype = "bfloat16"
 runner = "v1"
 connector = "none"
 interleave = 1
 dcp_comm = "ag_rs"
+dcp_skip_rule = "max_context_zero"
 prefix_caching = true
+launch_env = {}
 patches = ["A1", "A3"]
-launch = { status = "none", log_sha256 = "", date = "" }
+artifact = { bin_sha256 = "", systems_digest = "", aisim_commit = "8d4c500a", aisim_data_rev = "c231f32b", aisim_system = "l40s", aisim_backend = "vllm", aisim_backend_version = "0.32.0" }
+row_digest = "5a17da5d0cb0739ef044d920120cc132cfec025a479222ea703a9cf1b33e87f7"
+launch = { status = "none", log_sha256 = "", config_dump_sha256 = "", date = "", m1_records = [] }
 status = "source_checked"
 evidence = [
     "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json",
@@ -212,8 +518,6 @@ evidence = [
     # FlashAttentionImpl.supports_dcp
     "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L983-L985",
 ]
-
-# Feasibility-boundary row only. Integer-block sizing is pending S1-K (§7).
 
 [[tuple]]
 id = "qwen3-235b-2507-fp8.l40s.tp8.dcp2"
@@ -228,15 +532,20 @@ dcp = 2
 pcp = 1
 role = "aggregated"
 backend = "FLASH_ATTN"
+fa_version = 2
 b_phys = 16
 kv_dtype = "bfloat16"
 runner = "v1"
 connector = "none"
 interleave = 1
 dcp_comm = "ag_rs"
+dcp_skip_rule = "max_context_zero"
 prefix_caching = true
+launch_env = {}
 patches = ["A1", "A3"]
-launch = { status = "none", log_sha256 = "", date = "" }
+artifact = { bin_sha256 = "", systems_digest = "", aisim_commit = "8d4c500a", aisim_data_rev = "c231f32b", aisim_system = "l40s", aisim_backend = "vllm", aisim_backend_version = "0.32.0" }
+row_digest = "37b14ffecd5527c984954a4dfa2007b142625281c09aa03f448d8f1a891fc03a"
+launch = { status = "none", log_sha256 = "", config_dump_sha256 = "", date = "", m1_records = [] }
 status = "source_checked"
 evidence = [
     "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json",
@@ -256,127 +565,8 @@ evidence = [
     "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L983-L985",
 ]
 
-# G-KIMI pending INT4 coverage, tightest-rank memory proof and pinned launch (§7).
-[[tuple]]
-id = "kimi-k2.5.h200_sxm.tp8.dcp2"
-checkpoint = "moonshotai/Kimi-K2.5"
-checkpoint_revision = "94b44e57fb4797fde1c1872bed70aef3c93a07f6"
-precision = "int4"
-gpu = "h200_sxm"
-instance_types = ["p5en.48xlarge"]
-tp = 8
-ep = 8
-dcp = 2
-pcp = 1
-role = "aggregated"
-backend = "FLASHMLA"
-b_phys = 64
-kv_dtype = "bfloat16"
-runner = "v1"
-connector = "none"
-interleave = 1
-dcp_comm = "ag_rs"
-prefix_caching = true
-patches = ["A1"]
-launch = { status = "none", log_sha256 = "", date = "" }
-status = "excluded"
-evidence = [
-    "https://huggingface.co/moonshotai/Kimi-K2.5/blob/94b44e57fb4797fde1c1872bed70aef3c93a07f6/config.json",
-    # ParallelConfig._validate_parallel_config (TP divisibility)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
-    # ModelConfig.verify_with_parallel_config (attention and expert layout)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
-    # VllmConfig.use_v2_model_runner (explicitly select V1)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
-    # VllmConfig.validate_block_size (interleave divides the physical block)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
-    # FlashMLABackend (BF16 KV, 64-token block, SM90)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/mla/flashmla.py#L44-L91",
-    # FlashMLAImpl.supports_dcp
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/mla/flashmla.py#L195-L197",
-]
-
-# G-KIMI pending INT4 coverage, tightest-rank memory proof and pinned launch (§7).
-[[tuple]]
-id = "kimi-k2.5.h200_sxm.tp8.dcp4"
-checkpoint = "moonshotai/Kimi-K2.5"
-checkpoint_revision = "94b44e57fb4797fde1c1872bed70aef3c93a07f6"
-precision = "int4"
-gpu = "h200_sxm"
-instance_types = ["p5en.48xlarge"]
-tp = 8
-ep = 8
-dcp = 4
-pcp = 1
-role = "aggregated"
-backend = "FLASHMLA"
-b_phys = 64
-kv_dtype = "bfloat16"
-runner = "v1"
-connector = "none"
-interleave = 1
-dcp_comm = "ag_rs"
-prefix_caching = true
-patches = ["A1"]
-launch = { status = "none", log_sha256 = "", date = "" }
-status = "excluded"
-evidence = [
-    "https://huggingface.co/moonshotai/Kimi-K2.5/blob/94b44e57fb4797fde1c1872bed70aef3c93a07f6/config.json",
-    # ParallelConfig._validate_parallel_config (TP divisibility)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
-    # ModelConfig.verify_with_parallel_config (attention and expert layout)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
-    # VllmConfig.use_v2_model_runner (explicitly select V1)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
-    # VllmConfig.validate_block_size (interleave divides the physical block)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
-    # FlashMLABackend (BF16 KV, 64-token block, SM90)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/mla/flashmla.py#L44-L91",
-    # FlashMLAImpl.supports_dcp
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/mla/flashmla.py#L195-L197",
-]
-
-# G-KIMI pending INT4 coverage, tightest-rank memory proof and pinned launch (§7).
-[[tuple]]
-id = "kimi-k2.5.h200_sxm.tp8.dcp8"
-checkpoint = "moonshotai/Kimi-K2.5"
-checkpoint_revision = "94b44e57fb4797fde1c1872bed70aef3c93a07f6"
-precision = "int4"
-gpu = "h200_sxm"
-instance_types = ["p5en.48xlarge"]
-tp = 8
-ep = 8
-dcp = 8
-pcp = 1
-role = "aggregated"
-backend = "FLASHMLA"
-b_phys = 64
-kv_dtype = "bfloat16"
-runner = "v1"
-connector = "none"
-interleave = 1
-dcp_comm = "ag_rs"
-prefix_caching = true
-patches = ["A1"]
-launch = { status = "none", log_sha256 = "", date = "" }
-status = "excluded"
-evidence = [
-    "https://huggingface.co/moonshotai/Kimi-K2.5/blob/94b44e57fb4797fde1c1872bed70aef3c93a07f6/config.json",
-    # ParallelConfig._validate_parallel_config (TP divisibility)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
-    # ModelConfig.verify_with_parallel_config (attention and expert layout)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
-    # VllmConfig.use_v2_model_runner (explicitly select V1)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
-    # VllmConfig.validate_block_size (interleave divides the physical block)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
-    # FlashMLABackend (BF16 KV, 64-token block, SM90)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/mla/flashmla.py#L44-L91",
-    # FlashMLAImpl.supports_dcp
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/mla/flashmla.py#L195-L197",
-]
-
 # SM120 is excluded from slice 1 (§6). B12X does not support DCP.
+
 [[tuple]]
 id = "qwen3-235b-2507-fp8.rtx_pro_6000_server.tp8.dcp2"
 checkpoint = "Qwen/Qwen3-235B-A22B-Instruct-2507-FP8"
@@ -397,8 +587,11 @@ connector = "none"
 interleave = 1
 dcp_comm = "ag_rs"
 prefix_caching = true
+launch_env = {}
 patches = ["A1", "A3"]
-launch = { status = "none", log_sha256 = "", date = "" }
+artifact = { bin_sha256 = "", systems_digest = "", aisim_commit = "8d4c500a", aisim_data_rev = "c231f32b", aisim_system = "rtx_pro_6000_server", aisim_backend = "vllm", aisim_backend_version = "0.32.0" }
+row_digest = "a1fd22c749018c02b437c5d440a99152a78cc870f717e870665b9b27e9b79915"
+launch = { status = "none", log_sha256 = "", config_dump_sha256 = "", date = "", m1_records = [] }
 status = "excluded"
 evidence = [
     "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json",

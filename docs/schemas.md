@@ -1214,6 +1214,48 @@ Keys (`SUMMARY_V1_KEYS`):
 
 ---
 
+### 6.8 CP support registry `cp_support.v1`
+
+`tools/planner/cp_support.toml` declares `schema`, `engine = "vllm"`,
+`engine_version = "0.32.0"`, and an array of `[[tuple]]` tables. See
+[CP design §6](design/cp.md#6-support-matrix-toolsplannercp_supporttoml-m4-m9)
+for matching and promotion rules.
+
+| Binding class | Keys |
+|---|---|
+| Artifact | `checkpoint`, `checkpoint_revision`, `precision`, `gpu`, `tp`, `ep`, `dcp`, `pcp`, `kv_dtype`, `dcp_comm`, `patches`, and all `artifact.*` fields. Slice-1b FlashAttention rows also carry `dcp_skip_rule = "max_context_zero"`. |
+| Run | `instance_types`, `role`, `b_phys`, `interleave`, `prefix_caching` |
+| Launch | Registry-level `engine_version`, plus row-level `backend`, `runner`, `connector`, and all `launch_env` entries. FA-MLA rows add `mla_prefill_backend`. Slice-1b FlashAttention rows add integer `fa_version`. |
+
+The header identifies the schema and engine. Row metadata comprises the unique
+`id`, `row_digest`, `status`, `launch`, and `evidence`. Unknown keys at
+any level fail closed. Excluded rows are ineligible. Slice 1 requires V1,
+connector `none`, and matching engine versions. Its FA-MLA rows use
+`mla_prefill_backend = "FLASH_ATTN"` and set both
+`VLLM_USE_DIRECT_DCP_Q_GATHER` and `VLLM_USE_DIRECT_DCP_KV_GATHER`
+to the string `"0"` in `launch_env`. The other rows currently carry an empty
+`launch_env` table.
+
+The artifact table contains string fields `bin_sha256`, `systems_digest`,
+`aisim_commit`, `aisim_data_rev`, `aisim_system`, `aisim_backend`, and
+`aisim_backend_version`. Empty digest strings mark pending artifacts and
+cannot satisfy artifact binding. S1-K2 fills the digests and refreshes the
+row hash. The `launch` table contains `status`, `log_sha256`,
+`config_dump_sha256`, `date`, and the array `m1_records`. The initial
+launch status is `none`, with empty strings for available log, config and
+date slots and an empty record array. Evidence is an array of source URLs
+and repository-relative document paths.
+
+`row_digest` is lowercase SHA-256 hex of the parsed tuple serialized as
+UTF-8 JSON with recursively sorted object keys, no whitespace separators,
+and preserved array order. Exclude exactly the top-level row fields
+`row_digest`, `launch`, `status`, and `evidence`. The row ID and artifact
+table are included. Registry header fields are checked separately. In
+Python the serialization is
+`json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`.
+M1 records bind this digest. Recording them in `launch.m1_records` and
+updating evidence leave the digest stable.
+
 ## 7. Rust core types and traits (`spotlab::core`)
 
 All plain-data core types derive `Clone`, `Debug`, `Serialize` and `Deserialize`. **Exceptions** (no serde, no Clone): `ProviderModel`, `Release`, `BlockPath`, `Ctx`, and every trait object. `KeyPart` also derives `Copy`. Serde forms:
