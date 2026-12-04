@@ -120,7 +120,8 @@ def _variant_of(cfg: dict, mode: str) -> str:
     if pol.get("od_fallback") is False:
         v += "-nofb"
     # OPF replacement point: `notice` is the v4 primary; `kill` (or absent: legacy OPF, design §3
-    # "Legacy equivalence") is the 1-Br bridge, V0-kill. Other policies have no replace_at.
+    # "Legacy equivalence") is the 1-Br bridge, V0-kill. Only OPF's replace_at defines a variant
+    # (drain/replay replace_at is part of the candidate, not of the variant).
     if _policy_name(cfg) == OPF:
         ra = (cfg.get("candidate") or {}).get("replace_at")
         if ra in (None, "kill"):
@@ -193,25 +194,33 @@ def role_fleet_class(n: int, spot: int, n_mins: Sequence[int], classes: Sequence
     return hits.pop()
 
 
-def fleet_classes_from_candidates(df: pd.DataFrame, classes: Sequence[str] = DEFAULT_FLEET_CLASSES) -> Dict[str, str]:
+def fleet_classes_from_candidates(df: pd.DataFrame, classes: Sequence[str] = DEFAULT_FLEET_CLASSES,
+                                  slo: str = "interactive") -> Dict[str, str]:
     """candidate_key -> fleet class from the planner's ``candidates.parquet`` (search v3:
     ``fleet_n``, ``aggregated_spot_count``, ``n_min_<slo>``), by the integer spot count, never the
-    share: the g7e fleet of 17 at ``spot_fraction = 0.5`` has 9 spot (share 0.529). P/D candidates
-    (no per-role instance count in the table) raise; pass an explicit mapping."""
+    share: the g7e fleet of 17 at ``spot_fraction = 0.5`` has 9 spot (share 0.529).
+    ``on_demand_base`` is N − N_min of the analysed ``slo`` only (``n_min_<slo>``): in a multi-SLO
+    plan a ``relaxed``-only N − N_min fleet is not this SLO's on_demand_base. A table without
+    ``n_min_<slo>`` raises, as do P/D candidates (no per-role instance count): pass an explicit
+    mapping."""
     out: Dict[str, str] = {}
-    nmin_cols = [c for c in df.columns if str(c).startswith("n_min_") and str(c) != "n_min_at_max"]
+    col = f"n_min_{slo}"
+    if len(df) and col not in df.columns:
+        raise FleetClassError(f"candidates.parquet has no {col} column (SLO {slo!r} not sized): "
+                              "pass an explicit fleet-class mapping")
     for _, r in df.iterrows():
         k = r["candidate_key"]
         if "aggregated_spot_count" not in df.columns or pd.isna(r["aggregated_spot_count"]):
             raise FleetClassError(f"{k}: no aggregated spot count in candidates.parquet (P/D or pre-v3 "
                                   "plan): pass an explicit fleet-class mapping")
-        n_mins = [int(r[c]) for c in nmin_cols if not pd.isna(r[c])]
+        n_mins = [] if pd.isna(r[col]) else [int(r[col])]
         out[k] = role_fleet_class(int(r["fleet_n"]), int(r["aggregated_spot_count"]), n_mins, classes)
     return out
 
 
 def fleet_classes_from_plans(plan_dirs: Iterable[Path], keys: Iterable[str],
-                             classes: Sequence[str] = DEFAULT_FLEET_CLASSES) -> Dict[str, str]:
+                             classes: Sequence[str] = DEFAULT_FLEET_CLASSES,
+                             slo: str = "interactive") -> Dict[str, str]:
     """{candidate: class} for ``keys`` from the plan dirs' ``candidates.parquet`` (merged; a
     candidate classified differently by two plans raises). Only the needed rows are classified."""
     keys = set(keys)
@@ -224,7 +233,7 @@ def fleet_classes_from_plans(plan_dirs: Iterable[Path], keys: Iterable[str],
         found = True
         df = pd.read_parquet(p)
         df = df[df["candidate_key"].isin(keys)]
-        for k, c in fleet_classes_from_candidates(df, classes).items():
+        for k, c in fleet_classes_from_candidates(df, classes, slo).items():
             if out.get(k, c) != c:
                 raise FleetClassError(f"{k}: fleet class {out[k]} vs {c} across plans")
             out[k] = c
@@ -258,13 +267,14 @@ def _load_cfg(line: dict) -> dict:
 def build_units(plan: Dict[str, dict], index: Dict[str, dict], *,
                 describe: Optional[Callable[[dict, dict], dict]] = None,
                 fleet_class=None, fleet_classes: Sequence[str] = DEFAULT_FLEET_CLASSES,
-                modes: Iterable[str] = ("failure_free", "long_horizon")) -> pd.DataFrame:
+                modes: Iterable[str] = ("failure_free", "long_horizon"),
+                slo: str = "interactive") -> pd.DataFrame:
     """One row per planned unit of the given modes (ff_rebill siblings expanded), with its run
     state. ``describe(line, meta) -> {variant, h, spot_fraction}`` (default: the plan TOML).
     ``fleet_class``: a {candidate: class} mapping (every candidate must be in it) or a callable
     ``(candidate, spot_fraction) -> class``; default: the plans' ``candidates.parquet``
-    (`fleet_classes_from_plans`), which raises when absent or ambiguous. There is no share-based
-    fallback."""
+    (`fleet_classes_from_plans`, on_demand_base against ``n_min_<slo>``), which raises when absent
+    or ambiguous. There is no share-based fallback."""
     modes = set(modes)
     rows: List[dict] = []
     for k in sorted(plan):
@@ -291,7 +301,7 @@ def build_units(plan: Dict[str, dict], index: Dict[str, dict], *,
     df = pd.DataFrame(rows, columns=[c for c in GRID_COLUMNS if c != "fleet_class"])
     if fleet_class is None:
         fleet_class = fleet_classes_from_plans(sorted({plan[k]["_plan_dir"] for k in plan}),
-                                               set(df["candidate"]), fleet_classes)
+                                               set(df["candidate"]), fleet_classes, slo)
     fc = _fleet_class_fn(fleet_class)
     df["fleet_class"] = [fc(c, sf) for c, sf in zip(df["candidate"], df["spot_fraction"])]
     df = _gate(df)
@@ -333,9 +343,10 @@ def attach_values(units: pd.DataFrame, ledger: pd.DataFrame, slo: str = "interac
         if r is not None and "status" in r.index and str(r["status"]) != "ok":
             raise ValueError(f"ok unit {key}: ledger row status {r['status']!r} (stale ledger)")
         g = (lambda c, d=None: (r.get(c, d) if r is not None else d))  # noqa: E731
-        vals["C"].append(float(g("cost", math.nan)))
-        vals["N"].append(float(g(f"n_slo__{slo}", math.nan)))
-        vals["M"].append(float(g("n_counted", math.nan)))
+        # None (object-dtype column) becomes NaN, which the rules reject as non-finite.
+        vals["C"].append(_float(g("cost")))
+        vals["N"].append(_float(g(f"n_slo__{slo}")))
+        vals["M"].append(_float(g("n_counted")))
         sw = g("subwindows")
         vals["subwindows"].append(json.loads(sw) if isinstance(sw, str) else (sw if isinstance(sw, list) else None))
         vals["event_stream_sha256"].append(_none(g("event_stream_sha256")))
@@ -356,6 +367,13 @@ def attach_values(units: pd.DataFrame, ledger: pd.DataFrame, slo: str = "interac
     return out
 
 
+def _float(x) -> float:
+    try:
+        return math.nan if x is None else float(x)
+    except (TypeError, ValueError):
+        return math.nan
+
+
 def _none(x):
     if x is None or (isinstance(x, float) and math.isnan(x)):
         return None
@@ -369,7 +387,8 @@ def build_grid(plan_dirs: Sequence[Path], runs_dir: Path, ledger: Optional[pd.Da
     plan meta merged over all plan dirs (base and extension)."""
     plan = load_plan_lines(plan_dirs)
     index = read_latest_index(runs_dir)
-    units = build_units(plan, index, describe=describe, fleet_class=fleet_class, fleet_classes=fleet_classes)
+    units = build_units(plan, index, describe=describe, fleet_class=fleet_class, fleet_classes=fleet_classes,
+                        slo=slo)
     if ledger is None:
         from .ledger import build
 

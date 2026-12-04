@@ -865,7 +865,8 @@ Exactly 0.95: a lower bound equal to 0.95 is `feasible`; an upper bound equal to
 
 **What triggers a v4 sweep.** Any of P1, P2, F-Q or F-B firing at V1: an OR across four pre-declared screens, with **no joint error rate or joint interpretation claimed**. A rule that is "incomplete" neither fires nor blocks the others. It is reported, and the runs are rerun once.
 
-**Decision-change claim (F2).** Needs c_F,V1 ≠ c_F,V0 (both `chosen`) **and** the switching cost S = ln J_V1(c_F,V0) − ln J_V1(c_F,V1) at either tier, with both arms `feasible`. Alternatively, arm (c_F,V0, V1) is `heldout_infeasible`.
+**Decision-change claim (F2).** Needs c_F,V1 ≠ c_F,V0 (both `chosen`) **and** the switching cost S = ln J_V1(c_F,V0) − ln J_V1(c_F,V1) at either tier, with both arms `feasible`. Alternatively, arm (c_F,V0, V1) is `heldout_infeasible` and arm (c_F,V1, V1) is `feasible`.
+- *Amendment (P3 review):* the claim is one-sided and requires **S > 0** (90% CI lower > 0). A tier-level negative S is reported as a `reversal` and is never claimed.
 
 **Secondary (reported, never triggering):** V½ and V2 versions, per-candidate ΔJ and ΔQ, F2 Pareto membership, blocks 1-S and 1-Br.
 

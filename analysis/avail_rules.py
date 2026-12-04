@@ -309,12 +309,17 @@ class _Ctx:
         lh = self.lh_at(h)
         return sorted(set(lh.loc[lh["variant"].isin([self.cfg.base, self.cfg.alt]), "candidate"]))
 
-    def removed_at(self, h) -> List[str]:
+    def removed_at(self, h, extra: Sequence[str] = ()) -> List[str]:
         """Candidates removed at h: an unsupported failure-free unit of the gating cell or an
-        unsupported long-horizon unit of any variant at h. The same removal applies to every
-        selector over gate candidates (c_A, c_F,k, c_σ,k), so c_A never picks a candidate whose
-        held-out arms cannot be run."""
-        return sorted(set(self.removed(self.ff_at(h))) | set(self.removed(self.lh_at(h))))
+        unsupported long-horizon unit of a primary variant (base, alt) at h. The same removal
+        applies to every primary selector (c_A, c_F,V0, c_F,V1, c_σ,k), so c_A never picks a
+        candidate whose primary held-out arms cannot be run. Secondary variants (V½, V2, 1-S,
+        1-Br) are reported, never triggering (§6.3): they never remove a candidate from a primary
+        selector. A secondary selector (``extra`` = its own variant) removes the primary set plus
+        its own variant's unsupported candidates only."""
+        at = self.lh_at(h)
+        variants = {self.cfg.base, self.cfg.alt} | set(extra)
+        return sorted(set(self.removed(self.ff_at(h))) | set(self.removed(at[at["variant"].isin(variants)])))
 
     def selector(self, name: str, mode: str, variant: Optional[str], h, universe, *, ff_only_removal=False) -> Selector:
         if name in self.selectors:
@@ -323,7 +328,8 @@ class _Ctx:
             scope = self.ff_at(h)
             rm = self.removed(scope) if ff_only_removal else self.removed_at(h)
         else:
-            rm = self.removed_at(h)  # every variant of the cell: the same removal for all variants
+            primary = variant in (self.cfg.base, self.cfg.alt)
+            rm = self.removed_at(h, () if primary else (variant,))
             at = self.lh_at(h)
             scope = at[at["variant"] == variant]
         s = select(name, scope, rm, universe, self.cfg.q_min)
@@ -464,15 +470,15 @@ def evaluate_fq(x: _Ctx) -> dict:
 
 
 def evaluate_decision_change(x: _Ctx) -> dict:
+    """F2 decision-change claim. One-sided: switching cost S = ln J_V1(c_F,V0) − ln J_V1(c_F,V1)
+    must be positive at a tier (CI lower > 0); a tier-level negative S (keeping c_F,V0 is cheaper
+    under V1) is reported as ``reversal``, never claimed. The heldout_infeasible alternative also
+    needs (c_F,V1, V1) ``feasible`` (a confirmed switch target)."""
     cfg = x.cfg
     h, v0, v1 = cfg.gate_h, cfg.base, cfg.alt
     G = x.gate_candidates(h)
     s0 = x.selector(sel_name("c_F", h, v0), "long_horizon", v0, h, G)
     s1 = x.selector(sel_name("c_F", h, v1), "long_horizon", v1, h, G)
-    """F2 decision-change claim. One-sided: switching cost S = ln J_V1(c_F,V0) − ln J_V1(c_F,V1)
-    must be positive at a tier (CI lower > 0); a tier-level negative S (keeping c_F,V0 is cheaper
-    under V1) is reported as ``reversal``, never claimed. The heldout_infeasible alternative also
-    needs (c_F,V1, V1) ``feasible`` (a confirmed switch target)."""
     if s0.status != "chosen" or s1.status != "chosen":
         return {"claimed": False, "incomplete": "incomplete" in (s0.status, s1.status),
                 "reason": f"selectors {s0.status}/{s1.status}"}
@@ -517,13 +523,16 @@ def _fb_class(x: _Ctx, h, k: str, sigma: str, comparator: Selector) -> dict:
             return dict(out, reason="no eligible candidate")
         arms = [x.arm(c, k, h) for c in s.eligible]
         if all(a.cls == "heldout_infeasible" for a in arms):
-            return dict(out, **{"class": "infeasible"}, reason="selector none; every eligible candidate heldout_infeasible")
+            sets = {tuple(sorted(a.reps)) for a in arms}
+            return dict(out, **{"class": "infeasible"}, n=len(next(iter(sets))) if len(sets) == 1 else None,
+                        reason="selector none; every eligible candidate heldout_infeasible"
+                        + ("" if len(sets) == 1 else "; eligible arms' held-out reps differ"))
         return dict(out, reason="selector none without held-out confirmation",
                     incomplete=any(a.cls == "missing" for a in arms))
     a = x.arm(s.chosen, k, h)
     out["arm"] = a.cls
     if a.cls == "heldout_infeasible":
-        return dict(out, **{"class": "infeasible"}, reason=a.reason)
+        return dict(out, **{"class": "infeasible"}, n=len(a.reps), reason=a.reason)
     if a.cls != "feasible":
         return dict(out, reason=f"arm {a.cls}", incomplete=a.cls == "missing")
     if comparator.status != "chosen":
@@ -623,7 +632,7 @@ def event_stream_check(grid: pd.DataFrame, by: Sequence[str] = ("rep", "h"), *, 
     (never split into separate groups). An ok long-horizon run without a digest (or cutoff) raises
     too, unless ``allow_unchecked`` (then it is listed as unchecked)."""
     lh = grid[(grid["mode"] == "long_horizon") & (grid["state"] == "ok")]
-    absent = lh["event_stream_sha256"].isna() | lh["event_stream_cutoff_s"].isna()
+    absent = lh["event_stream_sha256"].isna() | lh["event_stream_cutoff_s"].isna() | lh["event_stream_n_events"].isna()
     unchecked = sorted(lh.loc[absent, "key"])
     if unchecked and not allow_unchecked:
         raise EventStreamMismatch(f"{len(unchecked)} ok long-horizon run(s) without an event-stream digest "
@@ -659,6 +668,7 @@ def horizon_split(x: _Ctx, p1: dict) -> dict:
     for name, arm in ((cfg.base, a), (cfg.alt, b)):
         for i, half in ((0, "early"), (1, "late")):
             C, N, M = arm.arrays(arm.reps, i)
+            _check_finite(f"arm ({arm.candidate}, {arm.variant}) sub-window {i}", C, N, M)
             cls, why, q, J = classify_values(N, M, C, cfg.q_min, cfg.level)
             halves.setdefault(name, {})[half] = {"class": cls, "reason": why, "Q": est_dict(q), "J": J,
                                                  "spot_share": _half_share(arm, i)}

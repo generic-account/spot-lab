@@ -58,8 +58,8 @@ def render(res: dict) -> str:
     out.append("")
     es = res["event_stream"]
     out += ["### Event-stream identity", "",
-            f"{es['checked']} long-horizon runs in {es['groups']} (rep, hazard cell, cutoff) groups share one "
-            f"pool-event digest per group (failure-free runs excluded)."
+            f"{es['checked']} long-horizon runs in {es['groups']} (rep, hazard cell) groups share one "
+            f"cutoff and one pool-event digest per group (failure-free runs excluded)."
             + (f" Unchecked (no digest): {len(es['unchecked'])}." if es["unchecked"] else ""), ""]
     c = res["completeness"]
     out += ["### Completeness against the planned grid", "",
@@ -99,7 +99,7 @@ def render(res: dict) -> str:
             for hk in sorted(by_h, key=float):
                 d = by_h[hk]
                 cell = lambda v: v["class"] + (f" (B = {fmt_log(v.get('B'))})" if v.get("B") else "") + \
-                    f", n = {v['n'] if v.get('n') is not None else '–'}" + \
+                    ("" if v.get("B") else f", n = {v['n'] if v.get('n') is not None else '–'}") + \
                     (f" – {v['reason']}" if v["class"] == "unresolved" and v.get("reason") else "")  # noqa: E731
                 out.append(f"| {sigma} | {hk} | {cell(d[cfg['base']])} | {cell(d[cfg['alt']])} |")
         out.append("")

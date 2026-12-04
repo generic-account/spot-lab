@@ -778,3 +778,90 @@ def test_review_minor7_fb_n_per_cell_and_frozen_set_drift(tmp_path):
     with pytest.raises(R.SelectionMismatch, match="not frozen"):
         R.analyze(T.standard(hs=(3.0, 10.0, 30.0)).grid(tmp_path / "d"),
                   frozen={k: v for k, v in frozen.items() if not k.startswith("c_OD")})
+
+
+# ============================================================================== confirmation-review regressions
+def test_review2_major1_fleet_class_scoped_to_analysed_slo(tmp_path):
+    df = pd.DataFrame([
+        # N = 4: spot 2 is spot_fraction_0.5; N − N_min(relaxed) = 2 must not make it ambiguous.
+        {"candidate_key": "p-half", "fleet_n": 4, "aggregated_spot_count": 2, "n_min_interactive": 3, "n_min_relaxed": 2},
+        {"candidate_key": "p-odb", "fleet_n": 4, "aggregated_spot_count": 1, "n_min_interactive": 3, "n_min_relaxed": 2},
+        # A relaxed-only on_demand_base fleet (17 − 10 = 7 spot) is not interactive's on_demand_base.
+        {"candidate_key": "g-relaxed-odb", "fleet_n": 17, "aggregated_spot_count": 7, "n_min_interactive": 16,
+         "n_min_relaxed": 10},
+    ])
+    fc = AG.fleet_classes_from_candidates(df.iloc[:2])
+    assert fc == {"p-half": "spot_fraction_0.5", "p-odb": "on_demand_base"}
+    with pytest.raises(AG.FleetClassError, match="no class"):
+        AG.fleet_classes_from_candidates(df.iloc[2:])
+    assert AG.fleet_classes_from_candidates(df.iloc[2:], slo="relaxed") == {"g-relaxed-odb": "on_demand_base"}
+    with pytest.raises(AG.FleetClassError, match="n_min_batch"):
+        AG.fleet_classes_from_candidates(df, slo="batch")
+    # Threaded through build_units (default path, candidates.parquet).
+    (tmp_path / "runs").mkdir()
+    (tmp_path / "runs" / "k.toml").write_text('[environment]\navailability = "always"\nh_per_instance_day = 10.0\n'
+                                              '[candidate.aggregated]\nreplicas = 4\nspot_fraction = 0.5\n')
+    line = {"planner_key": "k", "status": "planned", "toml": "runs/k.toml", "_plan_dir": str(tmp_path),
+            "meta": {"mode": "long_horizon", "rep": 3, "split": "heldout", "candidate_key": "p-half", "cell": "c",
+                     "ff_cell": "f"}}
+    df.iloc[:1].to_parquet(tmp_path / "candidates.parquet")
+    assert AG.build_units({"k": line}, {"k": {"status": "ok"}}).loc[0, "fleet_class"] == "spot_fraction_0.5"
+    with pytest.raises(AG.FleetClassError):  # relaxed: 4 − 2 = 2 = round(0.5·4) → ambiguous
+        AG.build_units({"k": line}, {"k": {"status": "ok"}}, slo="relaxed")
+
+
+def test_review2_major2_secondary_unsupported_never_removes_from_primary(tmp_path):
+    e = T.standard()
+    e.arm("A", "V1-od", 10.0)
+    e.arm("A", "V2", 10.0, cost=120.0)
+    e.arm("B", "V2", 10.0, cost=144.0, sf=0.2)
+    e.arm("C", "V2", 10.0, cost=168.0, sf=0.5)
+    for u in e.units:
+        if u["cand"] == "A" and u["variant"] in ("V1-od", "V2") and u["rep"] == 4:
+            u["state"] = "unsupported"
+    res = R.analyze(e.grid(tmp_path))
+    for name in ("c_A@h=10", "c_F/V0@h=10", "c_F/V1@h=10", "c_sigma/full_spot/V0@h=10"):
+        assert "A" not in res["selectors"][name]["removed"], name
+    assert res["selectors"]["c_F/V0@h=10"]["chosen"] == "A" and res["P1"]["status"] == "evaluated"
+    # The secondary selector removes its own variant's unsupported candidate only.
+    assert res["selectors"]["c_F/V2@h=10"]["removed"] == ["A"]
+
+
+def test_review2_minor1_fb_n_on_infeasible_cells_and_single_n_in_markdown(tmp_path):
+    e = T.Exp()
+    e.ff("A")
+    e.ff("OD", cost=150.0, sf=0.0)
+    e.arm("A", "V0", 10.0)
+    e.arm("A", "V1", 10.0, kind="infeasible", reps=HO)
+    e.arm("A", "V1", 10.0, reps=SEL)
+    res = R.analyze(e.grid(tmp_path), R.Config(fb_hs=(10.0,)))
+    fs = res["F-B"]["table"]["full_spot"]["10"]
+    assert fs["V1"]["class"] == "infeasible" and fs["V1"]["n"] == 6 and fs["V0"]["n"] == 6
+    assert res["F-B"]["n_by_h"] == {"10": [6]}
+    row = next(l for l in REP.render(res).splitlines() if l.startswith("| full_spot | 10 |"))
+    assert row.count("n = 6") == 2  # once per cell (B cell: inside the estimate only)
+
+
+def test_review2_minor3_defensive_guards(tmp_path):
+    e = T.Exp()
+    e.arm("A", "V0", 10.0, reps=(0,))
+    dirs, runs, led = e.write(tmp_path / "s")
+    units = AG.build_units(AG.load_plan_lines(dirs), AG.read_latest_index(runs), describe=T.describe,
+                           fleet_class=T.fleet_class_by_sf)
+    led = led.astype({"cost": object})
+    led.loc[0, "cost"] = None
+    assert math.isnan(AG.attach_values(units, led).loc[0, "C"])  # None → NaN (rejected by the rules), no TypeError
+    g = T.standard().grid(tmp_path / "g")
+    g.loc[g["key"] == "long_horizon:A:V0:10:4", "event_stream_n_events"] = None
+    with pytest.raises(R.EventStreamMismatch, match="without an event-stream digest"):
+        R.event_stream_check(g)
+    # Non-finite sub-window values of a P1 arm raise in the early/late split.
+    e = T.standard()
+    for u in e.units:
+        if u["cand"] == "A" and u["variant"] == "V1" and u["rep"] == 3 and u["mode"] == "long_horizon":
+            u["sub"] = [{"k": 0, "t0_s": 3600.0, "t1_s": 25200.0, "cost": float("nan"), "n_counted": 500,
+                         "n_slo": {"interactive": 495}},
+                        {"k": 1, "t0_s": 25200.0, "t1_s": 46800.0, "cost": 50.0, "n_counted": 500,
+                         "n_slo": {"interactive": 495}}]
+    with pytest.raises(ValueError, match="sub-window"):
+        R.analyze(e.grid(tmp_path / "h"))
