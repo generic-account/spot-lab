@@ -1,9 +1,13 @@
+import json
+import os
+import subprocess
 import tomllib
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from tools.planner.catalog import load_il_model, load_registry
 from tools.validation.cp import mla_memory as mm
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -60,6 +64,55 @@ def test_kv_bytes_per_token_per_rank():
         70_272, 35_136, 17_568, 8_784]
     # DeepSeek-V3 shares the latent; AIC's FP8-KV figure (coverage.json) is 35,136.
     assert mm.kv_bytes_per_stored_token(replace(mm.DEEPSEEK_V3, kv_elem_bytes=1)) == 35_136
+
+
+@pytest.fixture
+def kimi_il_model():
+    entry = load_registry()["models"]["kimi-k2.5"]
+    return load_il_model(ROOT / entry["il_toml"])
+
+
+@pytest.mark.parametrize(("dcp", "expected"), [(1, 70_272), (2, 35_136)])
+def test_kimi_il_kv_bytes_match_memory_audit(kimi_il_model, dcp, expected):
+    assert kimi_il_model.mla_kv_bytes_per_stored_token == mm.kv_bytes_per_stored_token(KIMI)
+    assert kimi_il_model.mla_kv_bytes_per_token_per_rank(dcp) == (
+        mm.kv_bytes_per_token_per_rank(KIMI, dcp)
+    ) == expected
+
+
+def test_kimi_il_kv_bytes_match_aisim(kimi_il_model):
+    # Set AISIM_PYTHON to the AISim venv's interpreter and point
+    # AICONFIGURATOR_SYSTEMS_PATH at the pinned offline systems tree.
+    python = os.environ.get("AISIM_PYTHON")
+    systems = os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
+    if not (python and systems):
+        pytest.skip("set AISIM_PYTHON and AICONFIGURATOR_SYSTEMS_PATH for the AISim cross-check")
+    output = subprocess.check_output(
+        [python, "-I", "-c", """
+import json
+import sys
+
+from aisim.capacity import estimate_num_gpu_blocks
+
+kv_bytes = []
+for dcp in (1, 2):
+    diagnostics = {}
+    estimate_num_gpu_blocks(
+        backend_name="vllm", backend_version="0.32.0", system="h200_sxm",
+        model_path="moonshotai/Kimi-K2.5", tp_size=8, moe_tp_size=1, moe_ep_size=8,
+        dcp_size=dcp, block_size=16, max_num_batched_tokens=8192,
+        systems_path=sys.argv[1], diagnostics=diagnostics,
+    )
+    kv_bytes.append(diagnostics["kv_size_per_token_bytes"])
+print(json.dumps(kv_bytes))
+""", systems],
+        env={**os.environ, "AISIM_DATA_OFFLINE": "1"},
+        text=True,
+        timeout=30,
+    )
+    assert json.loads(output) == [
+        kimi_il_model.mla_kv_bytes_per_token_per_rank(dcp) for dcp in (1, 2)
+    ]
 
 
 def test_workspace_rows_and_dcp_buffers():
