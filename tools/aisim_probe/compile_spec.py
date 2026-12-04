@@ -42,6 +42,8 @@ def compile_spec(
     backend_version: str | None = None,
     tp: int = 1,
     attention_dp: int = 1,
+    dcp_size: int | None = None,
+    mla_vllm_partition: bool = False,
     moe_tp: int | None = None,
     moe_ep: int | None = None,
     nextn: int = 0,
@@ -67,6 +69,11 @@ def compile_spec(
         captured["backend_version"] = spec["engine"].get("backend_version")
         captured["database_mode"] = spec["engine"].get("database_mode")
         spec["engine"]["systems_path"] = None
+        if mla_vllm_partition:
+            spec["engine"]["extra"].update({
+                "spotlab.mla_vllm_partition": "1",
+                "spotlab.mla_decode_threshold": "512",
+            })
         return encode(json.dumps(spec))
 
     aisim_core.engine_spec_bincode_from_json = encode_without_systems_path
@@ -78,6 +85,7 @@ def compile_spec(
             backend_version,
             tp_size=tp,
             attention_dp_size=attention_dp,
+            **({"dcp_size": dcp_size} if dcp_size is not None else {}),
             moe_tp_size=moe_tp,
             moe_ep_size=moe_ep,
             nextn=compile_nextn,
@@ -97,6 +105,8 @@ def compile_spec(
         "backend": backend,
         "tp": tp,
         "attention_dp": attention_dp,
+        **({"dcp_size": dcp_size} if dcp_size is not None else {}),
+        **({"mla_vllm_partition": True} if mla_vllm_partition else {}),
         "moe_tp": moe_tp,
         "moe_ep": moe_ep,
         "nextn": nextn,
@@ -144,6 +154,9 @@ def main() -> int:
     parser.add_argument("--backend-version")
     parser.add_argument("--tp", type=int, default=1)
     parser.add_argument("--attention-dp", type=int, default=1, help="attention data-parallel ranks (IL dp_attention: tp=1 here, IL tp = this)")
+    parser.add_argument("--dcp-size", type=int)
+    parser.add_argument("--mla-vllm-partition", action="store_true",
+                        help="enable exact row input for an MLA cp_tuple artifact, including DCP1")
     parser.add_argument("--moe-tp", type=int)
     parser.add_argument("--moe-ep", type=int)
     parser.add_argument("--nextn", type=int, default=0)
@@ -167,6 +180,8 @@ def main() -> int:
         backend_version=args.backend_version,
         tp=args.tp,
         attention_dp=args.attention_dp,
+        dcp_size=args.dcp_size,
+        mla_vllm_partition=args.mla_vllm_partition,
         moe_tp=args.moe_tp,
         moe_ep=args.moe_ep,
         nextn=args.nextn,

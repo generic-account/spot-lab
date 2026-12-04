@@ -414,6 +414,22 @@ no predecessor from the prior month.
 
 ---
 
+### 4.1 AISim MLA row timing inputs (A4)
+
+For an MLA CP timing artifact, including its DCP1 baseline, the compiler writes
+`spotlab.mla_vllm_partition = "1"` and `spotlab.mla_decode_threshold = "512"`
+in the existing string-valued `EngineConfig.extra` map. The compiled spec wire
+version stays the same. Legacy specs omit both keys. A4 routes mixed MLA-module
+steps by op role for both kinds of artifact.
+
+Flagged rank metrics supply `extend_lengths` and `past_kv_lengths` in
+prefill-bucket order followed by decode-bucket order. Both lists are required
+and may be empty for an idle rank. Every extend is positive, every decode
+extend is one, and per-bucket token totals must match the exact aggregates.
+Decode KV includes the current token. Pass `&[ForwardPassMetrics]` to
+`Engine::forward_pass_report` to receive milliseconds (maximum across ranks)
+and the summed rank counters described in CP design §4.3 and §9.4.
+
 ## 5. Experiment spec `experiment.v2` (TOML)
 
 ```toml

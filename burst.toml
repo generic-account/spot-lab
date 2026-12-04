@@ -8,6 +8,7 @@ files = [
     "tools/env-setup/requirements-tools.txt",
     "tools/fetch_aisim.sh",
     "patches/aisim-A1.patch",
+    "patches/aisim-A4.patch",
     "tools/burst/setup.sh",
 ]
 build_cache = true
