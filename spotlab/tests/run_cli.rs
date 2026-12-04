@@ -408,8 +408,8 @@ fn try_run(cfg: &Path, out: &Path) -> bool {
 
 /// Availability WP R2 (docs/design/availability.md §4.1, §4.4): episode windows from the params
 /// fixture (sha-checked) and OPF `[policy]` keys end to end; the manifest records the episode
-/// resolution and the OPF parameters only when given; R3's probe and outputs run; what R4
-/// implements is refused.
+/// resolution and the OPF parameters only when given. The R4 options run with the refusal
+/// probe and all availability outputs enabled.
 #[test]
 fn availability_params_and_opf_keys_in_manifest() {
     let dir = tmp("avail-r2");
@@ -449,13 +449,22 @@ fn availability_params_and_opf_keys_in_manifest() {
     assert!(m["components"].get("opf").is_none());
     assert!(m["components"]["availability"].get("episodes").is_none());
 
-    // R3: the refusal probe and every `[outputs]` flag run (availability.md §3.4, §5).
+    // R4: notice replacement, spothedge and no fallback run with every availability output.
     let probe = ok_unavail.replace("probe_s = \"oracle\"", "probe_s = 180.0");
+    let r4_policy = opf_keys.replace("rebalance = \"none\"", "rebalance = \"spothedge\"")
+        .replace("od_fallback = true", "od_fallback = false");
     let outputs = format!(
-        "{opf_keys}\n[outputs]\nfleet_mix = true\npolicy_notes = true\nevent_digest = true\nsubwindow_s = 3600.0"
+        "{r4_policy}\n[outputs]\nfleet_mix = true\npolicy_notes = true\nevent_digest = true\nsubwindow_s = 3600.0"
     );
-    let out = dir.join("r3");
-    run(&config_env(&dir, "overprovision_fallback", &env(&probe, &outputs)), &out);
+    let cfg = config_env(&dir, "overprovision_fallback", &env(&probe, &outputs));
+    let text = std::fs::read_to_string(&cfg).unwrap()
+        .replace("[candidate]\n", "[candidate]\nreplace_at = \"notice\"\n");
+    std::fs::write(&cfg, text).unwrap();
+    let out = dir.join("r4");
+    run(&cfg, &out);
+    let r4_manifest = json(&out.join("manifest.json"));
+    assert_eq!(r4_manifest["components"]["opf"]["rebalance"], "spothedge");
+    assert_eq!(r4_manifest["components"]["opf"]["od_fallback"], false);
     let s = json(&out.join("summary.json"));
     for k in ["availability", "fleet_mix", "event_stream", "subwindows"] {
         assert!(s.get(k).is_some(), "summary.{k} missing");
@@ -469,23 +478,9 @@ fn availability_params_and_opf_keys_in_manifest() {
         assert!(legacy_s.get(k).is_none(), "legacy summary.{k}");
     }
 
-    // Refused: sha mismatch; spothedge (R4).
     let bad_sha = ok_unavail.replace("b9cb", "09cb");
-    let spothedge = opf_keys.replace("\"none\"", "\"spothedge\"");
-    for (i, (u, p)) in [
-        (bad_sha.as_str(), opf_keys),
-        (ok_unavail.as_str(), spothedge.as_str()),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let d = dir.join(format!("bad{i}"));
-        std::fs::create_dir_all(&d).unwrap();
-        assert!(
-            !try_run(&config_env(&d, "overprovision_fallback", &env(u, p)), &d.join("out")),
-            "case {i} ran"
-        );
-    }
+    let bad_cfg = config_env(&dir, "overprovision_fallback", &env(&bad_sha, opf_keys));
+    assert!(!try_run(&bad_cfg, &dir.join("bad_sha")));
     if std::env::var_os("SPOTLAB_KEEP").is_none() {
         let _ = std::fs::remove_dir_all(&dir);
     }

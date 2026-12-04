@@ -24,6 +24,7 @@ struct Tracker {
     log: Log,
     /// Timer tag → instances to drain.
     timer_drains: BTreeMap<u64, Vec<u64>>,
+    timer_worker_kills: BTreeMap<u64, Vec<u64>>,
     /// Timer tag → instances to terminate.
     timer_terminates: BTreeMap<u64, Vec<u64>>,
     /// Timer tag → standbys to promote (after that timer's drains).
@@ -65,6 +66,9 @@ impl RecoveryPolicy for Tracker {
         self.log.lock().unwrap().push(format!("on_timer:{tag}@{}", ctx.now()));
         for &i in self.timer_drains.get(&tag).into_iter().flatten() {
             ctx.drain(InstanceId(i));
+        }
+        for &i in self.timer_worker_kills.get(&tag).into_iter().flatten() {
+            ctx.kill_workers(InstanceId(i));
         }
         for &i in self.timer_terminates.get(&tag).into_iter().flatten() {
             ctx.terminate(InstanceId(i));
@@ -351,8 +355,8 @@ fn set_timer_nan_and_fail_are_policy_errors() {
                 t.fail_timer = Some(1);
             }
         });
-        let mut d = driver(Fx::default(), p);
-        timer(&mut d, 10.0, 1);
+        let mut d = driver(Fx { t_end: 4000.0, ..Fx::default() }, p);
+        timer(&mut d, 3600.0, 1);
         let e = d.run().err().expect("policy error");
         assert!(e.starts_with("policy error:"), "{e}");
         if !nan {
@@ -506,6 +510,29 @@ fn drained_standby_cannot_be_promoted() {
         assert!(e.starts_with("policy error: promote_standby(1)") && e.contains("draining"), "{e}");
         if !same_callback {
             assert!(lines(&log).iter().any(|s| s.starts_with("on_drained:1@20")), "{:#?}", lines(&log));
+        }
+    }
+}
+
+/// R4 follow-up: reject worker kills on draining and drained instances, including when the
+/// drain is buffered earlier in the same callback.
+#[test]
+fn tracked_draining_or_drained_workers_cannot_be_killed() {
+    for (same_callback, busy) in [(true, false), (false, false), (false, true)] {
+        let (p, log) = tracker(|t| {
+            t.track = true;
+            t.drained_keep = true;
+            t.timer_drains.insert(1, vec![0]);
+            t.timer_worker_kills.insert(if same_callback { 1 } else { 2 }, vec![0]);
+        });
+        let reqs = if busy { busy_reqs(6, 0.0, 0.2) } else { vec![] };
+        let mut d = driver(Fx { reqs, ..Fx::default() }, p);
+        timer(&mut d, 1.0, 1);
+        timer(&mut d, 1.001, 2);
+        let err = d.run().err().expect("worker kill rejected");
+        assert!(err.starts_with("policy error: kill_workers(0)") && err.contains("draining"), "{err}");
+        if !same_callback {
+            assert_eq!(lines(&log).iter().any(|s| s.starts_with("on_drained:0")), !busy);
         }
     }
 }

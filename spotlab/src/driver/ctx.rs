@@ -276,6 +276,10 @@ impl Ctx for DriverCtx<'_> {
 
     fn kill_workers(&mut self, inst: InstanceId) {
         if self.check_instance(inst, "kill_workers") {
+            if self.d.wants_drained && self.d.insts[&inst].draining_since.is_some() {
+                self.errors.push(format!("kill_workers({}): instance is draining or drained", inst.0));
+                return;
+            }
             self.actions.push(Action::KillWorkers(inst));
         }
     }

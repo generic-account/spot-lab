@@ -2454,6 +2454,11 @@ impl Driver {
                     }
                 }
                 Action::KillWorkers(id) => {
+                    if self.wants_drained && self.insts[&id].draining_since.is_some() {
+                        return Err(format!(
+                            "policy error: kill_workers({}): instance is draining or drained", id.0
+                        ));
+                    }
                     if !self.insts[&id].alive() {
                         continue;
                     }

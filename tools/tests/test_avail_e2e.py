@@ -35,8 +35,6 @@ def test_availability_run_dir_validates(tmp_path, probe_s):
     un["params"] = str(PARAMS)
     un["params_sha256"] = hashlib.sha256(PARAMS.read_bytes()).hexdigest()
     un["probe_s"] = probe_s
-    cfg["policy"]["rebalance"] = "none"  # spothedge and replace_at = "notice" are WP R4
-    cfg["candidate"]["replace_at"] = "kill"
     cfg["outputs"]["subwindow_s"] = 10000.0  # 43,200 / 10,000: a partial last sub-window
     (tmp_path / "run.toml").write_text(tomli_w.dumps(cfg))
     out = tmp_path / "out"
@@ -61,3 +59,27 @@ def test_availability_run_dir_validates(tmp_path, probe_s):
                 assert d["retry_at_s"] == d["until_s"]
             else:
                 assert d["retry_at_s"] == pytest.approx(e["t_s"] + probe_s)
+
+
+@pytest.mark.parametrize(("mutation", "error"), [
+    ("reopen", "prespin_started while replacement 2 is still owned"),
+    ("terminal_before_close", "fallback_interrupted while replacement 2 is still owned"),
+    ("close_without_open", "committed has no open ownership"),
+    ("close_wrong_spot", "committed must name replacement 2"),
+])
+def test_opf_ownership_mutations_are_rejected(mutation, error):
+    creation = {"note": "rebalance", "od": 1, "spot": None, "transition": "fallback_created", "reason": "refused"}
+    opening = dict(creation, spot=2, transition="prespin_started", reason="none")
+    closing = dict(opening, transition="committed")
+    notes = [creation, opening, closing]
+    assert S.check_note_invariants(notes) == []
+    assert S.check_note_invariants(notes[:-1]) == []
+    if mutation == "reopen":
+        notes.insert(2, dict(opening, spot=3))
+    elif mutation == "terminal_before_close":
+        notes[-1] = dict(creation, transition="fallback_interrupted", reason="notice")
+    elif mutation == "close_without_open":
+        del notes[1]
+    else:
+        notes[-1] = dict(closing, spot=3)
+    assert any(error in e for e in S.check_note_invariants(notes))
