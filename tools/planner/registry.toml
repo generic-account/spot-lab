@@ -71,18 +71,21 @@ coverage_label = "gpt-oss-120b"
 il_toml = "catalog/models/gpt-oss-120b.toml"
 precision = { mxfp4 = "checkpoint", bf16 = "checkpoint" }
 family = "moe"
+lifecycle_key = "gpt_oss_120b_mxfp4_tp4"
 
 [models."kimi-k2.5"]
 coverage_label = "kimi-k2.5"
 il_toml = "catalog/models/kimi-k2.5.toml"
 precision = { "int4-experts" = "checkpoint", bf16 = "checkpoint" }
 family = "moe"
+lifecycle_key = "kimi_k2_5_int4_tp8"
 
 [models."qwen3.5-27b"]
 coverage_label = "qwen3.5-27b"
 il_toml = "spotlab/configs/models/qwen3.5-27b-1m.toml"
 precision = { bf16 = "checkpoint" }
 family = "dense"
+lifecycle_key = "qwen3_5_27b_bf16"
 
 [models."qwen3-235b-2507-fp8"]
 coverage_label = "qwen3-235b-2507-fp8"
@@ -90,6 +93,7 @@ il_toml = "spotlab/configs/models/qwen3-235b-a22b-instruct-2507-fp8.toml"
 precision = { fp8 = "checkpoint" }
 family = "moe"
 arch = "MOE"
+lifecycle_key = "qwen3_235b_a22b_fp8_tp8"
 
 [models."dsv4-flash-fp8"]
 coverage_label = "dsv4-flash-fp8"
