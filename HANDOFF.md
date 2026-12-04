@@ -63,7 +63,7 @@ SpotLab is a CPU-only, trace-driven simulator. It answers: *what does it really 
 4. **DeepSeek-V4 aggregated sweep** (~171 CPU-h, recommended next compute). FP8-dynamic Llama as a separate later experiment.
 5. **Paused designs.** These need adversarial review, then implementation:
    - **PP over small instances:** `docs/design/pp.md`, draft v1, unreviewed. The user wants this direction.
-     - **Back pocket (user, 2026-12-04):** SpotServe-style re-parallelization of survivors, as a recovery policy that ships with PP and with multi-instance large-model replicas, plus serving from degraded fleets. Motivation: a broken multi-instance replica leaves billed instances idle for hours, which can move average cost per request. Not needed for single-instance replicas, which current shapes are.
+     - **On the timeline (user, 2026-12-04: PP and big models are important):** SpotServe-style re-parallelization of survivors, as a recovery policy that ships with PP and with multi-instance large-model replicas, plus serving from degraded fleets. Motivation: a broken multi-instance replica leaves billed instances idle for hours, which can move average cost per request. Not needed for single-instance replicas, which current shapes are.
    - **AWS pricing accuracy** (not started): spot price history, Capacity Blocks, Savings Plans, network burst-credit token bucket (the user approved modeling it), storage and transfer.
    - **Frontier mode** (approved, not designed): per-shape latency–throughput–cost frontiers; eviction-shifted frontiers; compare with Epoch / InferenceMAX.
    - **Prefill CP:** `docs/design/cp.md`, draft. Recommendation: defer, since it only runs on Hopper and is MLA-only in vLLM.
