@@ -15,7 +15,7 @@ pub use hybrid::{Hybrid, HybridKind};
 pub use migrate::{MigrateAll, MigrateParams, OutputSurvival, PolicyInputs};
 
 use spotlab_core::{
-    Ctx, InstanceId, InstanceView, LaunchOutcome, LaunchRequest, LifecycleState, Market,
+    Ctx, InstanceId, InstanceView, LaunchOutcome, LaunchPurpose, LaunchRequest, LifecycleState, Market,
     RecoveryPolicy, RequestId, Time,
 };
 
@@ -203,6 +203,7 @@ fn replacement_of(v: &InstanceView, standby: bool, weights_resident: bool) -> La
         market: v.market,
         standby,
         weights_resident,
+        purpose: if standby { LaunchPurpose::Standby } else { LaunchPurpose::Replacement },
     }
 }
 
@@ -386,6 +387,7 @@ impl OverprovisionFallback {
         };
         let od = LaunchRequest {
             market: Market::OnDemand,
+            purpose: LaunchPurpose::Fallback,
             ..spot.clone()
         };
         if let LaunchOutcome::Unavailable { until: u2 } = ctx.launch(od) {
@@ -442,6 +444,7 @@ impl RecoveryPolicy for OverprovisionFallback {
             };
             let od = LaunchRequest {
                 market: Market::OnDemand,
+                purpose: LaunchPurpose::Fallback,
                 ..req.clone()
             };
             if let LaunchOutcome::Unavailable { until: u2 } = ctx.launch(od) {

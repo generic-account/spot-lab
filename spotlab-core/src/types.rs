@@ -791,6 +791,112 @@ pub struct InstanceView {
     pub queued: u32,
     pub running: u32,
     pub kv_used_frac: f64,
+    /// Launch time of the instance record (`Action::Launch` applied); availability.md §4.3.
+    #[serde(default)]
+    pub launched_s: Time,
+    /// Set when a policy `drain` was applied to the live instance (availability.md §3.5.4); the
+    /// provider notice path leaves it unset (see `notice_deadline`). Not serialized to outputs.
+    #[serde(default)]
+    pub draining_since: Option<Time>,
+}
+
+/// Why a policy launched an instance (availability.md §3.5.3 instrumentation). Travels through
+/// the driver's `LaunchAction` into the instance record; `instances.jsonl` `purpose` only with
+/// `[outputs] fleet_mix = true`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchPurpose {
+    /// Warm-start fleet (never requested by a policy).
+    Initial,
+    #[default]
+    Replacement,
+    Standby,
+    Fallback,
+    Rebalance,
+}
+
+impl LaunchPurpose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LaunchPurpose::Initial => "initial",
+            LaunchPurpose::Replacement => "replacement",
+            LaunchPurpose::Standby => "standby",
+            LaunchPurpose::Fallback => "fallback",
+            LaunchPurpose::Rebalance => "rebalance",
+        }
+    }
+}
+
+/// Typed OPF transition record (availability.md §3.5.3), written as an `opf_note` row of
+/// `instance_events.jsonl` when `[outputs] policy_notes = true`. Serde form: `{"note": "recovery",
+/// "victim", "phase", "outcome", ...outcome fields}` or `{"note": "rebalance", "od", "spot",
+/// "transition", "reason"}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "note", rename_all = "snake_case")]
+pub enum PolicyNote {
+    Recovery {
+        victim: InstanceId,
+        phase: RecoveryPhase,
+        #[serde(flatten)]
+        outcome: RecoveryOutcome,
+    },
+    Rebalance {
+        od: InstanceId,
+        spot: Option<InstanceId>,
+        transition: RebalanceTransition,
+        reason: NoteReason,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryPhase {
+    Notice,
+    Kill,
+    Retry,
+}
+
+/// Recovery outcome; `Retry { at }` records the armed timer time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum RecoveryOutcome {
+    Promoted { standby: InstanceId },
+    Launched { inst: InstanceId, market: Market },
+    Adopted { inst: InstanceId },
+    Retry { at: Time },
+    Open,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RebalanceTransition {
+    FallbackCreated,
+    PrespinStarted,
+    Abandoned,
+    Committed,
+    CommittedOdTerminated,
+    Drained,
+    DrainTimeout,
+    DrainInterrupted,
+    FallbackInterrupted,
+    AdoptedAsRecovery,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteReason {
+    None,
+    Notice,
+    Kill,
+    Refused,
+}
+
+/// End-of-run probe-deferral counters of one role (`summary.fleet_mix.<role>.rebalance`
+/// `probe_deferred_deficit` / `probe_deferred_budget`); availability.md §3.5.3 R2.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeDeferrals {
+    pub deficit: u64,
+    pub budget: u64,
 }
 
 /// A policy's launch request; the driver picks the pool from the experiment's zone (CORE is
@@ -802,6 +908,9 @@ pub struct LaunchRequest {
     pub market: Market,
     pub standby: bool,
     pub weights_resident: bool,
+    /// Instrumentation only (never changes driver behaviour); serde default `Replacement`.
+    #[serde(default)]
+    pub purpose: LaunchPurpose,
 }
 
 /// Result of `Ctx::launch`.

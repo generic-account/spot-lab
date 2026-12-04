@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use inference_lab::simulation::{PoolId, WorkerId};
 use spotlab_core::{
-    EventId, Initiator, InstanceId, InstanceSlot, KeyNs, LifecycleState, Market, PhysicalInstance,
-    PoolKey, Role, Time, Timeline,
+    EventId, Initiator, InstanceId, InstanceSlot, KeyNs, LaunchPurpose, LifecycleState, Market,
+    PhysicalInstance, PoolKey, Role, Time, Timeline,
 };
 
 /// How an instance ended (instances.jsonl `end_kind`).
@@ -51,6 +51,13 @@ pub struct Inst {
     pub load_flow: Vec<String>,
     /// Bumped to invalidate scheduled lifecycle stages (kill, notice during startup).
     pub gen: u64,
+    /// Time a policy `drain` was first applied to the live instance (availability.md §3.5.4);
+    /// never serialized.
+    pub draining_since: Option<Time>,
+    /// Time `promote_standby` was applied (`standby` cleared); `promoted_s` is the later join.
+    pub promote_applied_s: Option<Time>,
+    /// Why it was launched (`instances.jsonl` `purpose`, only with `[outputs] fleet_mix`).
+    pub purpose: LaunchPurpose,
 }
 
 impl Inst {
@@ -114,6 +121,7 @@ pub struct NewInst {
     pub standby: bool,
     pub weights_resident: bool,
     pub launched_s: Time,
+    pub purpose: LaunchPurpose,
 }
 
 impl Inst {
@@ -154,6 +162,9 @@ impl Inst {
             promote_cause_event_id: None,
             load_flow: Vec::new(),
             gen: 0,
+            draining_since: None,
+            promote_applied_s: None,
+            purpose: n.purpose,
         }
     }
 }

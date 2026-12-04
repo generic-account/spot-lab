@@ -282,6 +282,14 @@ struct Fx {
     nic_handoff: bool,
     /// KV blocks per worker (default 2048).
     kv_blocks: u64,
+    /// Replaces `AlwaysAvailable`.
+    availability: Option<Box<dyn spotlab_core::Availability>>,
+    /// availability.md §3.4 refusal probe (`None` = the true window end).
+    probe_s: Option<f64>,
+    /// availability.md §5 outputs.
+    avail_out: AvailOutputs,
+    /// Costed-window start (default 0).
+    t_warm: f64,
 }
 
 impl Default for Fx {
@@ -312,6 +320,10 @@ impl Default for Fx {
             victim: None,
             nic_handoff: false,
             kv_blocks: 2048,
+            availability: None,
+            probe_s: None,
+            avail_out: AvailOutputs::default(),
+            t_warm: 0.0,
         }
     }
 }
@@ -370,7 +382,7 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
     };
     let params = DriverParams {
         zone: ZONE.into(),
-        t_warm: 0.0,
+        t_warm: fx.t_warm,
         t_end: fx.t_end,
         t_sess_max: 3600.0,
         max_tail: 86400.0,
@@ -401,6 +413,8 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
         trace: true,
         ec_ages: None,
         rec_flow_cap: None,
+        probe_s: fx.probe_s,
+        avail_out: fx.avail_out,
     };
     Driver::new(DriverInit {
         params,
@@ -409,7 +423,7 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
         provider,
         env,
         victim: fx.victim.unwrap_or_else(|| Box::new(FractionVictim)),
-        availability: Box::new(AlwaysAvailable),
+        availability: fx.availability.unwrap_or_else(|| Box::new(AlwaysAvailable)),
         policy,
         workload: Workload::Open(Box::new(VecSource::new(releases(&fx.reqs, fx.t_end)))),
     })
@@ -2008,6 +2022,7 @@ impl RecoveryPolicy for LaunchThenTerminate {
             market: v.market,
             standby: false,
             weights_resident: false,
+            purpose: spotlab_core::LaunchPurpose::Replacement,
         }) {
             self.launched.push(id);
             let t = ctx.now() + 1.0;
@@ -2656,3 +2671,6 @@ fn visible_max_output_is_the_engine_cap() {
     assert_eq!(ctx::visible_max_output(Some(4096), 4000, 96), u32::MAX);
     assert_eq!(ctx::visible_max_output(Some(4096), 4000, 95), 96);
 }
+
+#[path = "tests_r3.rs"]
+mod r3;

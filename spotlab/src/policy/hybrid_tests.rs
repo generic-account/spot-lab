@@ -215,6 +215,8 @@ fn view(i: u64, noticed: Option<Time>) -> InstanceView {
         queued: 0,
         running: 0,
         kv_used_frac: 0.0,
+        launched_s: 0.0,
+        draining_since: None,
     }
 }
 
@@ -352,6 +354,7 @@ impl Ctx for Mock {
         assert!(t >= self.now, "timer in the past");
         self.timers.push((t, tag));
     }
+    fn note(&mut self, _: spotlab_core::PolicyNote) {}
     fn workers(&self, inst: InstanceId) -> Vec<WorkerRef> {
         self.workers.get(&inst).cloned().unwrap_or_default()
     }

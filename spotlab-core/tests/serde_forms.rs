@@ -239,3 +239,55 @@ fn misc_enum_forms() {
         json!("now")
     );
 }
+
+/// availability.md §3.5.3 / §5: `opf_note` details and `LaunchRequest.purpose` (default
+/// `replacement`).
+#[test]
+fn policy_note_and_purpose_forms() {
+    use spotlab_core::{
+        InstanceId, LaunchPurpose, LaunchRequest, NoteReason, PolicyNote, RebalanceTransition,
+        RecoveryOutcome, RecoveryPhase,
+    };
+    let cases = [
+        (
+            PolicyNote::Recovery {
+                victim: InstanceId(0),
+                phase: RecoveryPhase::Notice,
+                outcome: RecoveryOutcome::Launched { inst: InstanceId(2), market: Market::OnDemand },
+            },
+            json!({"note": "recovery", "victim": 0, "phase": "notice", "outcome": "launched",
+                   "inst": 2, "market": "on_demand"}),
+        ),
+        (
+            PolicyNote::Recovery {
+                victim: InstanceId(4),
+                phase: RecoveryPhase::Retry,
+                outcome: RecoveryOutcome::Retry { at: 380.0 },
+            },
+            json!({"note": "recovery", "victim": 4, "phase": "retry", "outcome": "retry", "at": 380.0}),
+        ),
+        (
+            PolicyNote::Recovery { victim: InstanceId(4), phase: RecoveryPhase::Kill, outcome: RecoveryOutcome::Open },
+            json!({"note": "recovery", "victim": 4, "phase": "kill", "outcome": "open"}),
+        ),
+        (
+            PolicyNote::Rebalance {
+                od: InstanceId(2),
+                spot: None,
+                transition: RebalanceTransition::FallbackCreated,
+                reason: NoteReason::Refused,
+            },
+            json!({"note": "rebalance", "od": 2, "spot": null, "transition": "fallback_created",
+                   "reason": "refused"}),
+        ),
+    ];
+    for (n, want) in cases {
+        assert_eq!(serde_json::to_value(&n).unwrap(), want);
+        assert_eq!(serde_json::from_value::<PolicyNote>(want).unwrap(), n);
+    }
+    let r: LaunchRequest = serde_json::from_value(json!({"role": "aggregated", "instance_type": "t",
+        "market": "spot", "standby": false, "weights_resident": false}))
+    .unwrap();
+    assert_eq!(r.purpose, LaunchPurpose::Replacement);
+    assert_eq!(serde_json::to_value(LaunchPurpose::Fallback).unwrap(), json!("fallback"));
+}

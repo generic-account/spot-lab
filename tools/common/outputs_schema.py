@@ -942,14 +942,34 @@ def check_policy_note(n, where: str) -> List[str]:
     return errs
 
 
+# Rebalance transitions that end a replacement's ownership (schemas.md §6.3a `deficit_s`).
+OWNERSHIP_CLOSE = ("committed", "committed_od_terminated", "abandoned", "adopted_as_recovery")
+
+
 def check_note_invariants(notes: Sequence[dict]) -> List[str]:
-    """§5 invariant 6 over well-formed `opf_note` details, in row order."""
+    """§5 invariant 6 over well-formed `opf_note` details, in row order, plus the ownership-note
+    rule (schemas.md §6.3a): `prespin_started` names its replacement in `spot`, and the note that
+    closes that ownership (`committed`, `committed_od_terminated`, `abandoned`,
+    `adopted_as_recovery`) names the same replacement (otherwise the recorder's ownership interval
+    stays open and `deficit_s` is overstated)."""
     errs = []
     fb: Dict[int, List[str]] = {}
     fulfil: Dict[int, int] = {}
+    owner: Dict[int, int] = {}  # od -> replacement whose ownership is open
     for n in notes:
         if n.get("note") == "rebalance":
             fb.setdefault(n["od"], []).append(n["transition"])
+            t, od, spot = n["transition"], n["od"], n.get("spot")
+            if t == "prespin_started":
+                if spot is None:
+                    errs.append(f"opf_note: fallback od={od}: prespin_started must name its replacement in spot")
+                else:
+                    owner[od] = spot
+            elif t in OWNERSHIP_CLOSE and od in owner:
+                if spot != owner[od]:
+                    errs.append(f"opf_note: fallback od={od}: {t} must name replacement {owner[od]} "
+                                f"in spot (got {spot}); its ownership would stay open")
+                del owner[od]
         elif n.get("note") == "recovery" and n.get("outcome") in FULFILMENT_OUTCOMES:
             fulfil[n["victim"]] = fulfil.get(n["victim"], 0) + 1
     for od, seq in sorted(fb.items()):
@@ -1091,14 +1111,18 @@ def validate_availability_blocks(summary: dict, instance_events: Sequence[dict],
                         exp = {x: c[f"{x}_{s}"] for x in WINDOW_OUTCOMES}
                         if got != exp:
                             errs.append(f"{w}: {s}-scope outcome counts {exp} != pool_event rows {got}")
-            # The converse of invariants 2 and 3: a pool with window-scoped pool events or with
-            # window refusals must have a per_pool entry (it cannot be dropped silently).
+            # The converse of invariants 2 and 3, and §5's pool set: every `summary.per_pool` pool
+            # (the universe, every instantiated pool, pools with events), every instance's pool and
+            # every pool with window refusals has a per_pool entry (none is dropped silently).
             per_pool = avail["per_pool"]
             for pool, pc in sorted((summary.get("per_pool") or {}).items()):
                 pe = (pc or {}).get("pool_events", 0) if isinstance(pc, dict) else 0
-                if _num(pe) and pe > 0 and pool not in per_pool:
+                if pool not in per_pool:
                     errs.append(f"summary.availability.per_pool: missing pool {pool} "
-                                f"(summary.per_pool.pool_events = {pe})")
+                                f"(in summary.per_pool; pool_events = {pe})")
+            for pool in sorted({i.get("pool") for i in instances if isinstance(i, dict)} - set(per_pool)
+                               - set(summary.get("per_pool") or {}) - {None}):
+                errs.append(f"summary.availability.per_pool: missing pool {pool} (an instance's pool)")
             for pool in sorted(p for p in refusals if isinstance(p, str) and p not in per_pool):
                 errs.append(f"summary.availability.per_pool: missing pool {pool} "
                             f"({len(refusals[pool])} launch_unavailable rows with reason window)")
@@ -1165,20 +1189,42 @@ def _check_share_seconds(m: dict, w: str) -> List[str]:
     return errs
 
 
+def subwindow_bounds(t_warm: float, t_end: float, d: float) -> List[float]:
+    """The sub-window boundaries of [t_warm, t_end) (§5; `record.rs` `subwindow_bounds`, same
+    doubles): b_k = t_warm + kΔ for every k with b_k < t_end, then t_end, keeping only boundaries
+    strictly greater than the previous one; [] when t_end ≤ t_warm. No zero-width item
+    (⌈(t_end − t_warm)/Δ⌉ items up to floating-point rounding)."""
+    at = lambda k: t_warm + k * d  # noqa: E731 (the Rust expression `t_warm + k as f64 * delta`)
+    n = max(0, math.ceil((t_end - t_warm) / d))
+    while n > 0 and at(n - 1) >= t_end:
+        n -= 1
+    while at(n) < t_end:
+        n += 1
+    if not n:
+        return []
+    b = []
+    for x in [at(k) for k in range(n)] + [t_end]:
+        if not b or x > b[-1]:
+            b.append(x)
+    return b
+
+
 def _check_subwindows(sw, summary: dict, t_warm: float, t_end: float) -> List[str]:
-    """`summary.subwindows` (§5): w_k = [t_warm + kΔ, min(t_warm + (k+1)Δ, t_end)) for
-    k < ⌈(t_end − t_warm)/Δ⌉; each bill itemized like `summary.bill`; residual = bill.total − Σ cost_k;
-    the sub-windows tile the costed window, so Σ n_counted and Σ n_slo equal the summary's."""
+    """`summary.subwindows` (§5): w_k = [b_k, b_{k+1}) over `subwindow_bounds` (b_k = t_warm + kΔ
+    while < t_end, then t_end); each bill itemized like `summary.bill`; residual = bill.total −
+    Σ cost_k; the sub-windows tile the costed window, so Σ n_counted and Σ n_slo equal the summary's."""
     if not isinstance(sw, dict) or set(sw) != {"subwindow_s", "items", "residual_cost"}:
         return ["summary.subwindows: keys must be subwindow_s, items, residual_cost"]
     d = sw["subwindow_s"]
     if not (_num(d) and d > 0) or not isinstance(sw["items"], list) or not _num(sw["residual_cost"]):
         return ["summary.subwindows: subwindow_s > 0, items a list and residual_cost a number"]
     errs = []
-    n_want = max(0, math.ceil((t_end - t_warm) / d - _TOL))
+    bounds = subwindow_bounds(t_warm, t_end, d)
+    n_want = max(0, len(bounds) - 1)
     items = sw["items"]
     if len(items) != n_want:
-        errs.append(f"summary.subwindows: {len(items)} items != ⌈(t_end − t_warm)/Δ⌉ = {n_want}")
+        errs.append(f"summary.subwindows: {len(items)} items != ⌈(t_end − t_warm)/Δ⌉ = {n_want} "
+                    "(the subwindow_bounds count)")
     slo = sorted(summary.get("slo") or {})
     tot_cost, tot_n, tot_slo = 0.0, 0, {L: 0 for L in slo}
     for k, it in enumerate(items):
@@ -1186,10 +1232,10 @@ def _check_subwindows(sw, summary: dict, t_warm: float, t_end: float) -> List[st
         if not isinstance(it, dict) or set(it) != SUBWINDOW_ITEM_KEYS:
             errs.append(f"{w}: keys must be {sorted(SUBWINDOW_ITEM_KEYS)}")
             continue
-        t0 = t_warm + k * d
+        t0, t1 = (bounds[k], bounds[k + 1]) if k < n_want else (math.nan, math.nan)
         if it["k"] != k or not (_num(it["t0_s"]) and _close(it["t0_s"], t0)) or \
-                not (_num(it["t1_s"]) and _close(it["t1_s"], min(t0 + d, t_end))):
-            errs.append(f"{w}: k, t0_s, t1_s must be {k}, {t0}, {min(t0 + d, t_end)}")
+                not (_num(it["t1_s"]) and _close(it["t1_s"], t1)):
+            errs.append(f"{w}: k, t0_s, t1_s must be {k}, {t0}, {t1}")
         b = it["bill"]
         if not isinstance(b, dict) or set(b) != set(BILL_ITEMS) or not all(_num(v) for v in b.values()):
             errs.append(f"{w}.bill: keys must be {BILL_ITEMS} (finite numbers)")

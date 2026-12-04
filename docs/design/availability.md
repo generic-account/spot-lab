@@ -693,7 +693,7 @@ subwindow_s = 21600.0
 | Where | Addition | Emitted when |
 |---|---|---|
 | `pool_event` rows | `details.window`: `{outcome: opened, start_s, end_s (raw, scaled), end1_s, d_s, u, set}`, `{outcome: suppressed, open_until_s}`, `{outcome: not_triggered}` or `{outcome: not_applicable}` | `params` set |
-| `launch_unavailable` rows | `details.reason`, `details.window_event_id`, `details.retry_at_s`, `details.key_ns` | New binary |
+| `launch_unavailable` rows | `details.reason`, `details.window_event_id`, `details.retry_at_s`, `details.key_ns` | `params` set (R3 review: legacy refusal rows stay byte-identical) |
 | `instances.jsonl` | `purpose` | Only with `[outputs] fleet_mix = true` (absent otherwise, for every purpose) |
 | `instance_events` kind `opf_note` | Typed `PolicyNote` (§3.5.3): `{note: recovery, victim, phase: notice|kill|retry, outcome, standby?, inst?, market?, at?}`; rows follow their action rows or `{note: rebalance, od, spot, transition, reason}` | `[outputs] policy_notes = true` |
 | `summary.availability` | Below | `params` set |
@@ -925,6 +925,7 @@ Each WP is reviewed by a different model.
 
 - **Existing 13 goldens:** byte-identical. Every new field and output is absent at legacy defaults:
   - `purpose` is serialized only with `fleet_mix`;
+  - the four `launch_unavailable` refusal keys only with `params`;
   - no `[policy]` OPF keys;
   - no `[outputs]` flags, so there are no `opf_note`, `fleet_mix`, `event_stream` or `subwindows` outputs;
   - the `Ext::Drained` wakeup, engine barrier and step 6a run only with tracked drains (`wants_drained` and a drained instance);

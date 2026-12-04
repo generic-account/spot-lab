@@ -69,8 +69,10 @@ use spotlab_core::{
     AbortReason, Availability, EnvironmentProcess, EventId, FailKind, FailedInfo, InstanceId,
     LifecycleState, Market, MigrationId, MigrationKind, MigrationReport, OpenLoopSource, Outcome,
     Peek, PoolEvent, PoolKey, ProviderModel, RecoveryPolicy, RequestId, Role, SessionSource,
-    Time, Timeline, VictimModel, WorkerRef,
+    Time, Timeline, VictimModel, WindowOutcome, WorkerRef,
 };
+use spotlab_core::{PolicyNote, RebalanceTransition};
+use sha2::{Digest, Sha256};
 
 use spotlab_core::workload::sources::{SessionFormSource, SessionRecord};
 
@@ -223,7 +225,30 @@ pub struct DriverParams {
     /// single-flow limit × streams),
     /// bytes/s; `None` = uncapped.
     pub rec_flow_cap: Option<f64>,
+    /// Refusal probe interval (availability.md §3.4): `Some(s)` with `unavailable.params` (the
+    /// policy sees `until = now + s`); `None` = the true window end (legacy forms, `"oracle"`).
+    pub probe_s: Option<f64>,
+    /// Availability outputs (availability.md §5).
+    pub avail_out: AvailOutputs,
 }
+
+/// Which availability.md §5 outputs a run writes. All off = legacy outputs.
+#[derive(Clone, Debug, Default)]
+pub struct AvailOutputs {
+    /// `unavailable.params` set: `pool_event` `details.window` and `summary.availability`.
+    pub details: bool,
+    /// `[outputs] fleet_mix`: `summary.fleet_mix` and `instances.jsonl` `purpose`.
+    pub fleet_mix: bool,
+    /// `[outputs] policy_notes`: `opf_note` rows.
+    pub policy_notes: bool,
+    /// `[outputs] event_digest`: `summary.event_stream`.
+    pub event_digest: bool,
+    /// `[outputs] subwindow_s`: `summary.subwindows`.
+    pub subwindow_s: Option<f64>,
+}
+
+/// Version of the `summary.event_stream` line format (availability.md §5).
+pub const EVENT_STREAM_VERSION: &str = "pool_event_stream.v1";
 
 /// Victim-age draws of an event-conditioned run (arch §6.4).
 #[derive(Clone, Debug)]
@@ -264,12 +289,22 @@ enum Ext {
     Timer { tag: u64, subject: Option<InstanceId> },
     /// A scheduled NIC capacity change (burst end), §8.2 step 4.
     NicCap { edges: Vec<usize>, bytes_per_s: f64 },
+    /// A tracked drain completed (availability.md §3.5.4): `on_drained` at step 6a.
+    Drained(InstanceId),
 }
 
 const C_KILL: u8 = 0;
 const C_STAGE: u8 = 1;
 const C_TIMER: u8 = 2;
 const C_NIC: u8 = 3;
+/// Appended (availability.md §3.5.4): legacy class values and keys are unchanged.
+const C_DRAINED: u8 = 4;
+
+/// Per-pool window outcome indices of `Driver::window_outcomes`.
+pub(crate) const W_OPENED: u8 = 0;
+pub(crate) const W_SUPPRESSED: u8 = 1;
+pub(crate) const W_NOT_TRIGGERED: u8 = 2;
+pub(crate) const W_NOT_APPLICABLE: u8 = 3;
 
 /// A driver flow (flows.jsonl, schemas §6.4).
 #[derive(Clone, Debug)]
@@ -401,6 +436,41 @@ pub struct Driver {
     pub(crate) handoff_flows: Vec<HandoffRec>,
     /// Run outputs v1 recorder: write-only, never read by the simulation (observe.rs).
     pub(crate) obs: Observer,
+    // ---- availability.md §3.5.4 / §5 (WP R3)
+    /// Window refusals (`launch_unavailable` reason window) per pool: refusal times.
+    pub(crate) window_refusals: BTreeMap<PoolKey, Vec<Time>>,
+    /// Window outcome of every consumed pool event per pool: `(t, W_*)`.
+    pub(crate) window_outcomes: BTreeMap<PoolKey, Vec<(Time, u8)>>,
+    /// `summary.event_stream`: SHA-256 of the consumed events with t < t_end, and their count.
+    pub(crate) digest: Option<(Sha256, u64)>,
+    /// The policy tracks drains (`RecoveryPolicy::wants_drained`).
+    wants_drained: bool,
+    /// Instances whose drain-complete wake was pushed (at most once per instance).
+    drain_woken: BTreeSet<InstanceId>,
+    /// Woken, not yet dispatched to `on_drained`.
+    drain_queued: BTreeSet<InstanceId>,
+    /// N_target(R): active instances of each role in the warm-start fleet.
+    pub(crate) n_target: BTreeMap<Role, u32>,
+    /// `summary.fleet_mix` rebalance counts, per role, from the policy's notes.
+    pub(crate) rebalance_counts: BTreeMap<Role, BTreeMap<&'static str, u64>>,
+    /// Rebalance-owned intervals `[PrespinStarted, end)` per replacement (`None` = still owned).
+    pub(crate) owned: BTreeMap<InstanceId, Vec<(Time, Option<Time>)>>,
+}
+
+/// `summary.fleet_mix` rebalance counter of a transition (`None`: not counted).
+pub(crate) fn rebalance_counter(t: RebalanceTransition) -> Option<&'static str> {
+    use RebalanceTransition::*;
+    Some(match t {
+        PrespinStarted => "prespin_started",
+        Committed => "committed",
+        CommittedOdTerminated => "committed_od_terminated",
+        Abandoned => "abandoned",
+        Drained => "drained",
+        DrainTimeout => "drain_timeouts",
+        DrainInterrupted => "drain_interrupted",
+        AdoptedAsRecovery => "adopted_as_recovery",
+        FallbackCreated | FallbackInterrupted => return None,
+    })
 }
 
 /// A P/D KV hand-off flow (flows.jsonl class `handoff`), from IL patch 15's records.
@@ -471,7 +541,26 @@ impl Driver {
             record_handoffs: false,
             handoff_flows: Vec::new(),
             obs: Observer::default(),
+            window_refusals: BTreeMap::new(),
+            window_outcomes: BTreeMap::new(),
+            digest: None,
+            wants_drained: false,
+            drain_woken: BTreeSet::new(),
+            drain_queued: BTreeSet::new(),
+            n_target: BTreeMap::new(),
+            rebalance_counts: BTreeMap::new(),
+            owned: BTreeMap::new(),
         };
+        d.wants_drained = d.policy.as_ref().is_some_and(|p| p.wants_drained());
+        if d.p.avail_out.event_digest {
+            d.digest = Some((Sha256::new(), 0));
+        }
+        for f in init.fleet.iter().filter(|f| !f.standby) {
+            *d.n_target.entry(f.role).or_default() += 1;
+        }
+        if let Some(p) = d.policy.as_mut() {
+            p.set_role_targets(&d.n_target);
+        }
         d.obs = Observer::new(observe::Level::default(), d.p.t_warm, d.p.t_end);
         d.obs.entry_pool = d
             .p
@@ -666,6 +755,7 @@ impl Driver {
                 standby: f.standby,
                 weights_resident: f.weights_resident,
                 launched_s: warm,
+                purpose: spotlab_core::LaunchPurpose::Initial,
             });
             let state = if f.standby {
                 LifecycleState::Standby
@@ -1110,13 +1200,23 @@ impl Driver {
             Some(WorkerEvent::Removed {
                 worker,
                 preemptions,
+                killed,
                 ..
             }) => {
                 self.obs.on_removed(worker.0, self.now, preemptions);
                 if let Some(&id) = self.worker_inst.get(&worker.0) {
+                    let mut drained = false;
                     if let Some(i) = self.insts.get_mut(&id) {
                         i.workers.retain(|w| *w != worker);
                         i.joining.remove(&worker);
+                        // availability.md §3.5.4 detection point (a): only a graceful retirement.
+                        drained = !killed
+                            && i.alive()
+                            && i.draining_since.is_some()
+                            && i.workers.is_empty();
+                    }
+                    if drained && self.wants_drained {
+                        self.queue_drained(id);
                     }
                 }
             }
@@ -1426,12 +1526,22 @@ impl Driver {
             self.tr(|| format!("on_notice:{}", id.0));
             self.dispatch(Some(id), |p, c| p.on_notice(c, id, deadline))?;
         }
+        // Step 6a (availability.md §3.5.4): tracked drains only.
+        if self.wants_drained {
+            self.step_6a(t)?;
+        }
         // Step 6: timers.
-        while let Some((k, _)) = self.ext.first_key_value() {
-            if k.0 .0 > t || k.1 != C_TIMER {
-                break;
-            }
-            let (_, e) = self.ext.pop_first().unwrap();
+        loop {
+            let k = if self.wants_drained {
+                // Tracked path (availability.md §3.5.4): a step-6a callback may have queued a
+                // same-t stage ahead of a due timer; select due timers by class so they still run
+                // before step 7. Same order among timers as the legacy path.
+                self.ext.keys().take_while(|k| k.0 .0 <= t).find(|k| k.1 == C_TIMER).copied()
+            } else {
+                self.ext.first_key_value().map(|(k, _)| *k).filter(|k| k.0 .0 <= t && k.1 == C_TIMER)
+            };
+            let Some(k) = k else { break };
+            let e = self.ext.remove(&k).unwrap();
             let Ext::Timer { tag, subject } = e else { unreachable!() };
             self.tr(|| format!("timer:{tag}"));
             self.dispatch(subject, |p, c| p.on_timer(c, tag))?;
@@ -1451,19 +1561,32 @@ impl Driver {
         kills: &mut Vec<KillRec>,
     ) -> Result<(), String> {
         self.consumed_pool_events += 1;
-        // The window outcome feeds `details.window` / `summary.availability` in WP R3.
-        let _window = self.avail.on_event(&ev);
+        let window = self.avail.on_event(&ev);
+        // availability.md §5 `summary.event_stream`: before any victim or used-pools logic.
+        if t < self.p.t_end {
+            if let Some((h, n)) = self.digest.as_mut() {
+                h.update(event_stream_line(&ev, t));
+                *n += 1;
+            }
+        }
+        let w = match window {
+            WindowOutcome::Opened { .. } => W_OPENED,
+            WindowOutcome::Suppressed { .. } => W_SUPPRESSED,
+            WindowOutcome::NotTriggered => W_NOT_TRIGGERED,
+            WindowOutcome::NotApplicable => W_NOT_APPLICABLE,
+        };
+        self.window_outcomes.entry(ev.pool.clone()).or_default().push((t, w));
         self.pool_event_times
             .entry(ev.pool.clone())
             .or_default()
             .push(t);
         self.tr(|| format!("pool_event:{}", ev.id.0));
-        self.event(
-            "pool_event",
-            None,
-            Some(ev.id),
-            json!({ "pool": ev.pool.to_string(), "severity": ev.severity, "unavailable_s": ev.unavailable_s }),
-        );
+        let mut details =
+            json!({ "pool": ev.pool.to_string(), "severity": ev.severity, "unavailable_s": ev.unavailable_s });
+        if self.p.avail_out.details {
+            details["window"] = serde_json::to_value(&window).expect("window json");
+        }
+        self.event("pool_event", None, Some(ev.id), details);
         // (2a) victims among exposed instances (not noticed, billable), sorted by id.
         let exposed: Vec<_> = self
             .insts
@@ -1611,6 +1734,85 @@ impl Driver {
             }
         }
         Ok(())
+    }
+
+    /// Queues the drain-complete wake of `id` at now (at most once per instance).
+    fn queue_drained(&mut self, id: InstanceId) {
+        if self.drain_woken.insert(id) {
+            self.drain_queued.insert(id);
+            let now = self.now;
+            self.ext_push(now, C_DRAINED, id.0, Ext::Drained(id));
+            self.tr(|| format!("drained:{}", id.0));
+        }
+    }
+
+    /// A tracked drain not yet woken, or woken and not yet dispatched.
+    fn tracked_drain_outstanding(&self) -> bool {
+        !self.drain_queued.is_empty()
+            || self.insts.values().any(|i| {
+                i.alive() && i.draining_since.is_some() && !self.drain_woken.contains(&i.id())
+            })
+    }
+
+    /// availability.md §3.5.4: the engine barrier, then the `on_drained` batch at t.
+    fn step_6a(&mut self, t: Time) -> Result<(), String> {
+        if self.tracked_drain_outstanding() {
+            while self.engine.next_event_time() == Some(t) {
+                let o = self.engine.step()?;
+                self.now = spotlab_core::max_time(self.now, o.time);
+                self.dispatch_engine(o)?;
+            }
+        }
+        // Extract by class first: the batch is every wake due by t, removed before any callback.
+        let keys: Vec<_> = self
+            .ext
+            .keys()
+            .take_while(|k| k.0 .0 <= t)
+            .filter(|k| k.1 == C_DRAINED)
+            .copied()
+            .collect();
+        let mut batch = Vec::with_capacity(keys.len());
+        for k in keys {
+            let Some(Ext::Drained(id)) = self.ext.remove(&k) else { unreachable!() };
+            batch.push(id);
+        }
+        batch.sort();
+        batch.dedup();
+        for id in batch {
+            // Stale wakes (ended, no longer queued, already dispatched) are consumed silently.
+            let live = self.insts.get(&id).is_some_and(|i| i.alive() && i.draining_since.is_some());
+            if !self.drain_queued.remove(&id) || !live {
+                continue;
+            }
+            self.tr(|| format!("on_drained:{}", id.0));
+            self.dispatch(Some(id), |p, c| p.on_drained(c, id))?;
+        }
+        Ok(())
+    }
+
+    /// Records a policy note's effect on `summary.fleet_mix` (counts, rebalance ownership).
+    fn absorb_note(&mut self, n: &PolicyNote) {
+        let PolicyNote::Rebalance { od, spot, transition, .. } = n else { return };
+        let now = self.now;
+        let role = self.insts.get(od).or_else(|| spot.and_then(|r| self.insts.get(&r))).map(|i| i.role);
+        if let (Some(role), Some(c)) = (role, rebalance_counter(*transition)) {
+            *self.rebalance_counts.entry(role).or_default().entry(c).or_default() += 1;
+        }
+        let Some(r) = *spot else { return };
+        match transition {
+            RebalanceTransition::PrespinStarted => self.owned.entry(r).or_default().push((now, None)),
+            RebalanceTransition::Committed
+            | RebalanceTransition::CommittedOdTerminated
+            | RebalanceTransition::Abandoned
+            | RebalanceTransition::AdoptedAsRecovery => {
+                if let Some(last) = self.owned.get_mut(&r).and_then(|v| v.last_mut()) {
+                    if last.1.is_none() {
+                        last.1 = Some(now);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Step 4: lifecycle stages due at or before t, then `on_ready` for instances that became
@@ -2080,6 +2282,8 @@ impl Driver {
                 Action::Migrate { .. } => ("migrate", None),
                 Action::CancelMigration(_) => ("cancel_migration", None),
                 Action::Evict(_) => ("evict", None),
+                // availability.md §3.5.3: notes are not `policy_action` rows.
+                Action::Note(_) => continue,
             };
             self.obs.actions.push(ActionRow {
                 t: self.now,
@@ -2208,13 +2412,33 @@ impl Driver {
         for a in actions {
             match a {
                 Action::Drain(id) => {
-                    let (pool, workers) = {
-                        let i = &self.insts[&id];
+                    let tracked = self.wants_drained;
+                    let (pool, workers, starting) = {
+                        let i = self.insts.get_mut(&id).unwrap();
                         if !i.alive() {
                             continue;
                         }
-                        (i.pool_id, i.workers.clone())
+                        // availability.md §3.5.4: views expose the policy drain.
+                        if i.draining_since.is_none() {
+                            i.draining_since = Some(now);
+                        }
+                        // Tracked drains fence startup: every pending stage of a non-serving
+                        // instance is void (a pending launch never gets replicas, a starting or
+                        // standby one never joins), so a completion reported now stays final.
+                        let starting = matches!(
+                            i.state,
+                            LifecycleState::Booting | LifecycleState::LoadingWeights | LifecycleState::Initializing
+                        );
+                        if tracked && i.state != LifecycleState::Serving {
+                            i.gen += 1;
+                        }
+                        (i.pool_id, i.workers.clone(), starting)
                     };
+                    if tracked && starting {
+                        self.cancel_load(id)?;
+                    }
+                    // Detection point (b): a drain of an instance with no replica left.
+                    let empty = workers.is_empty();
                     for w in workers {
                         if matches!(
                             self.engine.worker_state(w),
@@ -2225,6 +2449,9 @@ impl Driver {
                     }
                     let ev = self.insts[&id].cause_event_id;
                     self.event("drain", Some(id), ev, json!({}));
+                    if empty && self.wants_drained {
+                        self.queue_drained(id);
+                    }
                 }
                 Action::KillWorkers(id) => {
                     if !self.insts[&id].alive() {
@@ -2259,6 +2486,7 @@ impl Driver {
                         standby: l.standby,
                         weights_resident: l.weights_resident,
                         launched_s: now,
+                        purpose: l.purpose,
                     });
                     let (cause_inst, cause_ev) = self.cause_of(subject);
                     inst.cause_instance = cause_inst;
@@ -2298,6 +2526,15 @@ impl Driver {
                 }
                 Action::Promote(id) => {
                     let lat = self.p.lifecycle.promotion_latency_s;
+                    // availability.md §3.5.4: a tracked drain is terminal except for terminate; no
+                    // new-generation stage or weight load for it (a drain applied earlier in the same
+                    // batch; `Ctx::promote_standby` refuses one already applied).
+                    if self.wants_drained && self.insts[&id].draining_since.is_some() {
+                        return Err(format!(
+                            "policy error: promote_standby({id}): instance is draining \
+                             (a tracked drain is terminal except for terminate)"
+                        ));
+                    }
                     let (ok, resident) = {
                         let i = &self.insts[&id];
                         (
@@ -2312,6 +2549,7 @@ impl Driver {
                     {
                         let i = self.insts.get_mut(&id).unwrap();
                         i.standby = false;
+                        i.promote_applied_s = Some(now);
                         i.promote_cause_instance = cause_inst;
                         i.promote_cause_event_id = cause_ev;
                     }
@@ -2359,6 +2597,18 @@ impl Driver {
                         .cancel_migration(id.0)
                         .map_err(|e| format!("policy error: cancel_migration: {e}"))?;
                 }
+                Action::Note(n) => {
+                    self.absorb_note(&n);
+                    if self.p.avail_out.policy_notes {
+                        let inst = match &n {
+                            PolicyNote::Recovery { victim, .. } => *victim,
+                            PolicyNote::Rebalance { od, .. } => *od,
+                        };
+                        let ev = self.cause_of(subject).1;
+                        let details = serde_json::to_value(&n).expect("note json");
+                        self.event("opf_note", Some(inst), ev, details);
+                    }
+                }
                 Action::Evict(req) => {
                     let i = self
                         .buf
@@ -2396,4 +2646,20 @@ impl Driver {
         }
         Ok(failures)
     }
+}
+
+/// One `summary.event_stream` line (availability.md §5, `pool_event_stream.v1`):
+/// `"{pool}\t{event_id}\t{t bits:016x}\t{severity}\t{unavailable_s}\t{shock_id}\n"`, JSON values
+/// in their canonical serde_json form (`null` when absent).
+pub fn event_stream_line(ev: &PoolEvent, t: Time) -> String {
+    let j = |v: serde_json::Result<String>| v.expect("event stream json");
+    format!(
+        "{}\t{}\t{:016x}\t{}\t{}\t{}\n",
+        ev.pool,
+        ev.id.0,
+        t.to_bits(),
+        j(serde_json::to_string(&ev.severity)),
+        j(serde_json::to_string(&ev.unavailable_s)),
+        j(serde_json::to_string(&ev.shock_id)),
+    )
 }

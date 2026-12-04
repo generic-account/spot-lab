@@ -1,5 +1,6 @@
-p5.48xlarge|us-east-1a|spot	1	409c200000000000	{"kind":"fraction","value":0.25}	null	null
-p5.48xlarge|us-east-1a|spot	2	40b3880000000000	{"kind":"fraction","value":0.5}	600.0	null
-p5.48xlarge|us-east-1a|spot	3	40b3ec0000000000	{"kind":"fraction","value":0.25}	null	null
-p5.48xlarge|us-east-1a|spot	4	40d3880000000000	{"kind":"fraction","value":0.1}	null	null
-p5.48xlarge|us-east-1a|spot	5	40dd4c0000000000	{"kind":"cap_to","value":8}	null	null
+t1.gpu|z1|spot	1	4034000000000000	{"kind":"fraction","value":0.0001}	null	null
+t1.gpu|z1|spot	2	4059000000000000	{"kind":"count","value":1}	null	null
+t1.gpu|z1|spot	3	407f400000000000	{"kind":"fraction","value":1.0}	null	null
+t1.gpu|z1|spot	4	4082c00000000000	{"kind":"fraction","value":0.0001}	null	null
+t1.gpu|z1|spot	5	4093880000000000	{"kind":"fraction","value":1.0}	60.0	null
+t1.gpu|z1|spot	6	409f400000000000	{"kind":"cap_to","value":8}	null	null
