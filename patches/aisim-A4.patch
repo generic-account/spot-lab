@@ -1,0 +1,983 @@
+diff --git a/crates/core/src/perfmodel/engine/mla_a4.rs b/crates/core/src/perfmodel/engine/mla_a4.rs
+new file mode 100644
+index 0000000..26726a6
+--- /dev/null
++++ b/crates/core/src/perfmodel/engine/mla_a4.rs
+@@ -0,0 +1,480 @@
++// SPDX-License-Identifier: Apache-2.0
++
++//! SpotLab A4: integration fix for MLA phase routing and vLLM row dispatch.
++
++use sha2::{Digest, Sha256};
++
++use super::*;
++use crate::BackendKind;
++use crate::ScheduledRequestMetrics;
++use crate::operators::base::Source;
++use crate::operators::mla::{MlaModuleOp, query_generation_mla_module_table};
++
++/// Latency is the maximum over ranks. Counts describe work across all ranks,
++/// including ranks that did not determine latency.
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub struct PassReport {
++    pub time_ms: f64,
++    pub mix_plan_passes: u64,
++    pub g1_rows: u64,
++    pub se_cold_rows: u64,
++    pub se_warm_rows: u64,
++    pub mha_rows: u64,
++    pub cold_short_moved: u64,
++    pub head_corr_calls: u64,
++    pub head_corr_floored: u64,
++    pub se_floor_bound: u64,
++}
++
++impl PassReport {
++    pub(super) fn merge(&mut self, other: &Self) {
++        self.time_ms = self.time_ms.max(other.time_ms);
++        self.mix_plan_passes += other.mix_plan_passes;
++        self.g1_rows += other.g1_rows;
++        self.se_cold_rows += other.se_cold_rows;
++        self.se_warm_rows += other.se_warm_rows;
++        self.mha_rows += other.mha_rows;
++        self.cold_short_moved += other.cold_short_moved;
++        self.head_corr_calls += other.head_corr_calls;
++        self.head_corr_floored += other.head_corr_floored;
++        self.se_floor_bound += other.se_floor_bound;
++    }
++}
++
++pub(super) struct PartitionConfig {
++    threshold: u32,
++    min_sequence: u32,
++}
++
++const PINNED_MIN_SEQUENCE: u32 = 2;
++
++impl PartitionConfig {
++    pub(super) fn from_spec(
++        spec: &EngineSpec,
++        db: &PerfDatabase,
++    ) -> Result<Option<Self>, AicError> {
++        const FLAG: &str = "spotlab.mla_vllm_partition";
++        const THRESHOLD: &str = "spotlab.mla_decode_threshold";
++        let extra = &spec.engine.extra;
++        if extra
++            .keys()
++            .any(|key| key.starts_with("spotlab.") && key != FLAG && key != THRESHOLD)
++        {
++            return Err(AicError::InvalidEngineConfig(
++                "unknown spotlab.* engine extra".into(),
++            ));
++        }
++        if !extra.contains_key(FLAG) && !extra.contains_key(THRESHOLD) {
++            return Ok(None);
++        }
++        if extra.get(FLAG).map(String::as_str) != Some("1")
++            || extra.get(THRESHOLD).map(String::as_str) != Some("512")
++            || spec.engine.backend != BackendKind::Vllm
++            || spec
++                .engine
++                .speculative
++                .as_ref()
++                .and_then(|spec| spec.nextn)
++                .unwrap_or(0)
++                != 0
++        {
++            return Err(AicError::InvalidEngineConfig(
++                "MLA row pricing requires non-speculative vLLM and flag/threshold 1/512".into(),
++            ));
++        }
++
++        let mut found = false;
++        for op in &spec.generation_ops {
++            if let Op::MlaModuleGeneration(module) = op.mla_primary() {
++                found = true;
++                // Axis order is heads, batch, isl + step. Use the smallest key
++                // from the loaded grid instead of extrapolating to sequence 1.
++                let points = db.mla.generation_module_points(
++                    module.kv_cache_dtype,
++                    module.gemm_quant_mode,
++                    module.native_num_heads,
++                )?;
++                let min = points.iter().map(|(coords, _)| coords[2]).reduce(f64::min);
++                if min != Some(f64::from(PINNED_MIN_SEQUENCE)) {
++                    return Err(AicError::InvalidEngineConfig(
++                        "expected a minimum MLA generation module sequence key of 2".into(),
++                    ));
++                }
++            }
++        }
++        if !found
++            || !spec
++                .context_ops
++                .iter()
++                .any(|op| matches!(op.mla_primary(), Op::MlaModuleContext(_)))
++        {
++            return Err(AicError::InvalidEngineConfig(
++                "MLA row pricing requires phase module ops".into(),
++            ));
++        }
++        Ok(Some(Self {
++            threshold: 512,
++            min_sequence: PINNED_MIN_SEQUENCE,
++        }))
++    }
++}
++
++fn row_lists(sched: &ScheduledRequestMetrics) -> Option<(&[u64], &[u64])> {
++    Some((
++        sched.extend_lengths.as_deref()?,
++        sched.past_kv_lengths.as_deref()?,
++    ))
++}
++
++/// Run after the generic shape validation, before any rank cache lookup.
++pub(super) fn validate_rows(sched: &ScheduledRequestMetrics) -> Result<(), AicError> {
++    let invalid = || {
++        AicError::InvalidForwardPassMetrics(
++            "MLA row lists must match exact aggregates in prefill-then-decode order".into(),
++        )
++    };
++    let (extend, past) = row_lists(sched).ok_or_else(invalid)?;
++    let prefill = sched.num_prefill_requests as usize;
++    let (q_prefill, q_decode) = extend.split_at(prefill);
++    let (p_prefill, p_decode) = past.split_at(prefill);
++    let sum = |xs: &[u64]| xs.iter().map(|&x| u128::from(x)).sum::<u128>();
++    if q_prefill.contains(&0)
++        || q_decode.iter().any(|&q| q != 1)
++        || sum(q_prefill) != u128::from(sched.sum_prefill_tokens)
++        || sum(p_prefill) != u128::from(sched.sum_prefill_kv_tokens)
++        || sum(p_decode) + u128::from(sched.num_decode_requests)
++            != u128::from(sched.sum_decode_kv_tokens)
++        || u64::from(sched.sum_prefill_tokens) + u64::from(sched.num_decode_requests)
++            > u64::from(u32::MAX)
++        || extend
++            .iter()
++            .zip(past)
++            .any(|(&q, &p)| q.saturating_add(p) > u64::from(u32::MAX))
++    {
++        return Err(invalid());
++    }
++    Ok(())
++}
++
++pub(super) fn row_digest(sched: &ScheduledRequestMetrics) -> [u8; 16] {
++    let (extend, past) = row_lists(sched).expect("validated MLA lists");
++    let mut hash = Sha256::new();
++    for (&q, &p) in extend.iter().zip(past) {
++        hash.update(q.to_le_bytes());
++        hash.update(p.to_le_bytes());
++    }
++    hash.finalize()[..16].try_into().unwrap()
++}
++
++#[derive(Clone, Copy, Debug)]
++struct Row {
++    q: u32,
++    past: u32,
++    region: usize,
++}
++
++fn partition(rows: &mut [Row], threshold: u32) -> (&[Row], &[Row]) {
++    let mut counts = [0; 4];
++    for row in rows.iter() {
++        counts[row.region] += 1;
++    }
++    let targets = counts
++        .into_iter()
++        .enumerate()
++        .flat_map(|(region, count)| std::iter::repeat_n(region, count));
++    // vLLM leaves correctly placed slots alone. Sorting the entire batch
++    // would change the relative order of cold rows after some permutations.
++    let mut misplaced = Vec::new();
++    for (index, (row, target)) in rows.iter().zip(targets).enumerate() {
++        if row.region != target {
++            misplaced.push((index, *row));
++        }
++    }
++    let mut sorted: Vec<_> = misplaced.iter().map(|&(_, row)| row).collect();
++    sorted.sort_by_key(|row| row.region);
++    for ((index, _), row) in misplaced.into_iter().zip(sorted) {
++        rows[index] = row;
++    }
++    let split = rows
++        .iter()
++        .position(|row| row.q > threshold)
++        .unwrap_or(rows.len());
++    rows.split_at(split)
++}
++
++fn stripe(row: &Row, dcp: u32) -> u32 {
++    (row.past + row.q).div_ceil(dcp)
++}
++
++fn stripe_mean(rows: &[Row], dcp: u32) -> u32 {
++    let local_tokens: u64 = rows.iter().map(|row| u64::from(stripe(row, dcp))).sum();
++    local_tokens.div_ceil(rows.len() as u64) as u32
++}
++
++struct DecodePath {
++    g1: Vec<Row>,
++    cold: Vec<Row>,
++    warm: Vec<Row>,
++    tokens: u32,
++}
++
++impl DecodePath {
++    fn new(rows: &[Row]) -> Self {
++        let mut path = Self {
++            g1: Vec::new(),
++            cold: Vec::new(),
++            warm: Vec::new(),
++            tokens: 0,
++        };
++        for &row in rows {
++            path.tokens += row.q;
++            if row.q == 1 {
++                path.g1.push(row);
++            } else if row.past == 0 {
++                path.cold.push(row);
++            } else {
++                path.warm.push(row);
++            }
++        }
++        path
++    }
++}
++
++struct GenerationModule<'a> {
++    engine: &'a Engine,
++    op: &'a MlaModuleOp,
++    min_sequence: u32,
++}
++
++impl GenerationModule<'_> {
++    fn layer(&self, batch: u32, heads: u32, local_kv: u32) -> Result<PerformanceResult, AicError> {
++        // Already striped per row. Calling query_generation here would divide
++        // by DCP again and multiply by the layer count prematurely.
++        query_generation_mla_module_table(
++            &self.engine.db,
++            batch,
++            local_kv,
++            heads,
++            self.op.kv_cache_dtype,
++            self.op.gemm_quant_mode,
++            self.op.native_num_heads,
++        )
++        .map(PerformanceResult::clamp_non_negative)
++    }
++
++    fn corrected(
++        &self,
++        batch: u32,
++        s: u32,
++        report: &mut PassReport,
++    ) -> Result<PerformanceResult, AicError> {
++        let h = self.op.num_heads;
++        let gathered = h * self.op.dcp_size;
++        let local = self.layer(batch, h, s)?;
++        if h == gathered {
++            return Ok(local);
++        }
++        report.head_corr_calls += 1;
++        let mut full = self.layer(batch, gathered, s)?;
++        let gathered_min = self.layer(batch, gathered, self.min_sequence)?;
++        let local_min = self.layer(batch, h, self.min_sequence)?;
++        let adjusted = full.latency_ms - (gathered_min.latency_ms - local_min.latency_ms).max(0.0);
++        if adjusted < local.latency_ms {
++            report.head_corr_floored += 1;
++        }
++        full.latency_ms = adjusted.max(local.latency_ms);
++        full.source = full
++            .source
++            .combine(local.source)
++            .combine(gathered_min.source)
++            .combine(local_min.source);
++        full.sol = None;
++        Ok(full)
++    }
++
++    fn warm(&self, rows: &[Row], report: &mut PassReport) -> Result<PerformanceResult, AicError> {
++        let dcp = self.op.dcp_size;
++        let h = self.op.num_heads;
++        let batch = rows.len() as u32;
++        let tokens = rows.iter().map(|row| row.q).sum();
++        let projection = self.layer(tokens, h, self.min_sequence)?;
++        let baseline = self.layer(batch, h, self.min_sequence)?;
++        let mut attention = self.corrected(batch, stripe_mean(rows, dcp), report)?;
++        let pairs: f64 = rows
++            .iter()
++            .map(|row| f64::from(row.q) * f64::from(stripe(row, dcp)))
++            .sum();
++        let peak = self
++            .engine
++            .db
++            .system_spec
++            .gpu
++            .bfloat16_tc_flops
++            .filter(|peak| *peak > 0.0)
++            .ok_or_else(|| {
++                AicError::InvalidEngineConfig("MLA warm extends require a BF16 tensor peak".into())
++            })?;
++        // Absorbed MLA attention floor, in ms per layer.
++        let floor = 2.0 * pairs * f64::from(h * dcp) * (576.0 + 512.0) / peak * 1000.0;
++        let delta = attention.latency_ms - baseline.latency_ms;
++        if floor > delta {
++            report.se_floor_bound += 1;
++            attention.source = attention.source.combine(Source::Sol);
++        }
++        attention.source = attention.source.combine(baseline.source);
++        attention.sol = None;
++        attention.latency_ms = delta.max(floor);
++        attention.energy_wms = (attention.energy_wms - baseline.energy_wms).max(0.0);
++        Ok(projection.plus(attention).scaled(self.op.scale_factor))
++    }
++
++    fn price(
++        &self,
++        path: &DecodePath,
++        report: &mut PassReport,
++    ) -> Result<PerformanceResult, AicError> {
++        let mut result = PerformanceResult::default();
++        if !path.g1.is_empty() {
++            let g1 = self.corrected(
++                path.g1.len() as u32,
++                stripe_mean(&path.g1, self.op.dcp_size),
++                report,
++            )?;
++            result = result.plus(g1.scaled(self.op.scale_factor));
++        }
++        if !path.cold.is_empty() {
++            let batch = path.cold.len() as u32;
++            let isl = path.cold.iter().map(|row| row.q).sum::<u32>() / batch;
++            result = result.plus(self.op.query_context(&self.engine.db, batch, isl, 0)?);
++        }
++        if !path.warm.is_empty() {
++            result = result.plus(self.warm(&path.warm, report)?);
++        }
++        Ok(result)
++    }
++}
++
++impl Engine {
++    pub(super) fn price_mla_partition(
++        &self,
++        sched: &ScheduledRequestMetrics,
++        config: &PartitionConfig,
++        operations: &mut OperationObserver,
++    ) -> Result<PassReport, AicError> {
++        let (extend, past) = row_lists(sched).expect("validated MLA lists");
++        let mut rows: Vec<_> = extend
++            .iter()
++            .zip(past)
++            .enumerate()
++            .map(|(index, (&q, &past))| {
++                let region = if past == 0 {
++                    3 // cold (including cold short rows)
++                } else if q > u64::from(config.threshold) {
++                    2
++                } else if index < sched.num_prefill_requests as usize {
++                    1 // context and a prefill bucket imply an unfinished prompt
++                } else {
++                    0
++                };
++                Row {
++                    q: q as u32,
++                    past: past as u32,
++                    region,
++                }
++            })
++            .collect();
++
++        if rows.is_empty() {
++            return Ok(PassReport::default());
++        }
++        let (decode, mha) = partition(&mut rows, config.threshold);
++        let path = DecodePath::new(decode);
++        let mut report = PassReport {
++            g1_rows: path.g1.len() as u64,
++            se_cold_rows: path.cold.len() as u64,
++            se_warm_rows: path.warm.len() as u64,
++            mha_rows: mha.len() as u64,
++            cold_short_moved: mha
++                .iter()
++                .filter(|row| row.past == 0 && row.q <= config.threshold)
++                .count() as u64,
++            ..Default::default()
++        };
++        if decode.is_empty() {
++            let prefill = ScheduledRequestMetrics {
++                num_prefill_requests: sched.num_prefill_requests + sched.num_decode_requests,
++                sum_prefill_tokens: sched.sum_prefill_tokens + sched.num_decode_requests,
++                // A decode-bucket row can only reach MHA as a cold q=1 row.
++                sum_prefill_kv_tokens: sched.sum_prefill_kv_tokens,
++                ..Default::default()
++            };
++            report.time_ms = self.operation_rank_latency_ms(&prefill, true, false, operations)?;
++            return Ok(report);
++        }
++
++        let generation_only = mha.is_empty() && path.g1.len() == decode.len();
++        // Pass 2 may be absent and a fused Pass 3 module can visit several
++        // lookup shapes. Fold by name instead of fixed mix slots (rev-8.1 M2).
++        operations.begin(None);
++        if !generation_only {
++            report.mix_plan_passes = 1;
++            let total_tokens = sched.sum_prefill_tokens + sched.num_decode_requests;
++            for attention in [false, true] {
++                if attention && mha.is_empty() {
++                    continue;
++                }
++                let (batch, q, prefix) = if attention {
++                    let n = mha.len() as u64;
++                    let q = mha.iter().map(|row| u64::from(row.q)).sum::<u64>() / n;
++                    let past = mha.iter().map(|row| u64::from(row.past)).sum::<u64>() / n;
++                    (n as u32, q as u32, past as u32)
++                } else {
++                    (1, total_tokens, sched.sum_prefill_kv_tokens)
++                };
++                for op in &self.context_ops {
++                    if op.mix_context_attention() != attention {
++                        continue;
++                    }
++                    let runtime = context_op_runtime(op, batch, q, prefix, 1.0, None);
++                    let result = op.query(&self.db, &runtime)?;
++                    report.time_ms += result.latency_ms;
++                    operations.add("context", None, None, op, Cow::Owned(result), 1.0, || {
++                        runtime
++                    });
++                }
++            }
++        }
++
++        // The pure decode walk retains the existing top-level generation
++        // graph, including its grouped/overlapped MoE operations.
++        let runtime = generation_op_runtime(path.tokens, 1, stripe_mean(decode, 1), 1.0, 0, None);
++        for op in &self.generation_ops {
++            if !generation_only && !op.mix_generation_attention(true) {
++                continue;
++            }
++            let result = if let Op::MlaModuleGeneration(module) = op.mla_primary() {
++                GenerationModule {
++                    engine: self,
++                    op: module,
++                    min_sequence: config.min_sequence,
++                }
++                .price(&path, &mut report)?
++            } else {
++                // All DCP companions see the decode-path query token count
++                // exactly once, including all tokens of short extends.
++                op.query(&self.db, &runtime)?
++            };
++            report.time_ms += result.latency_ms;
++            operations.add(
++                "generation",
++                None,
++                None,
++                op,
++                Cow::Owned(result),
++                1.0,
++                || runtime,
++            );
++        }
++        Ok(report)
++    }
++}
+diff --git a/crates/core/src/perfmodel/engine/mod.rs b/crates/core/src/perfmodel/engine/mod.rs
+index 335996a..64cb090 100644
+--- a/crates/core/src/perfmodel/engine/mod.rs
++++ b/crates/core/src/perfmodel/engine/mod.rs
+@@ -9,6 +9,8 @@
+ //! static-inference composition. PyO3 bindings over `Engine` live in
+ //! [`crate::py`].
+ 
++pub use runtime::PassReport;
++
+ pub mod diagnostics;
+ mod readiness;
+ pub mod runtime;
+diff --git a/crates/core/src/perfmodel/engine/runtime.rs b/crates/core/src/perfmodel/engine/runtime.rs
+index 24c1424..14f8a3f 100644
+--- a/crates/core/src/perfmodel/engine/runtime.rs
++++ b/crates/core/src/perfmodel/engine/runtime.rs
+@@ -40,6 +40,10 @@ use crate::session::{
+     run_context_ops, run_context_ops_planned, run_context_ops_with, run_generation_ops_step,
+     run_generation_ops_step_beamed_with, run_generation_ops_step_planned,
+ };
++#[path = "mla_a4.rs"]
++mod mla_a4;
++pub use mla_a4::PassReport;
++
+ use crate::{ForwardPassMetrics, ForwardPassWorkerType, validate_forward_pass_metrics};
+ 
+ /// Per-call runtime inputs. Field-for-field mirror of the Python
+@@ -537,6 +541,7 @@ impl crate::FpmRankEstimate {
+ /// operation graph, the operations it executed, in the requested detail.
+ #[derive(Debug)]
+ pub(crate) struct RankPricing {
++    report: PassReport,
+     pub(crate) latency_ms: f64,
+     /// [`RankDetail::Values`]; `None` for whole-model FPM.
+     pub(crate) operations: Option<RankOperationValues>,
+@@ -592,7 +597,7 @@ enum RankObserver<'a> {
+ /// ([`Engine::rank_latency_ms`]): the five counters and the prefill-length
+ /// variance bits, with the detail the entry keeps.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+-struct RankKey([u32; 5], u64, RankDetail);
++struct RankKey([u32; 5], u64, RankDetail, Option<[u8; 16]>);
+ 
+ impl RankKey {
+     fn of(metrics: &ForwardPassMetrics, detail: RankDetail) -> Self {
+@@ -607,6 +612,7 @@ impl RankKey {
+             ],
+             sched.var_prefill_length.to_bits(),
+             detail,
++            None,
+         )
+     }
+ }
+@@ -630,6 +636,7 @@ const SHARED_NAME_LISTS: usize = 16;
+ #[derive(Debug)]
+ struct MixStepPlan {
+     names: Arc<[String]>,
++    mla: bool,
+     /// Slot of each context operation, which runs in the shared or the
+     /// context-attention pass.
+     context_slot: Vec<usize>,
+@@ -640,6 +647,10 @@ struct MixStepPlan {
+ 
+ impl MixStepPlan {
+     fn new<'a>(context: &'a [Op], generation: &'a [Op]) -> Self {
++        let mla = generation.iter().any(|op| {
++            !op.name().starts_with("draft_")
++                && matches!(op.mla_primary(), Op::MlaModuleGeneration(_))
++        });
+         let mut slots = HashMap::<&str, usize>::new();
+         let mut names = Vec::new();
+         let mut slot_of = |op: &'a Op| {
+@@ -653,17 +664,18 @@ impl MixStepPlan {
+         // Pass 1 skips context attention, which pass 2 runs alone.
+         for attention in [false, true] {
+             for (index, op) in context.iter().enumerate() {
+-                if op.is_context_attention() == attention {
++                if op.mix_context_attention() == attention {
+                     context_slot[index] = slot_of(op);
+                 }
+             }
+         }
+         let generation_slot = generation
+             .iter()
+-            .map(|op| op.is_generation_attention().then(|| slot_of(op)))
++            .map(|op| op.mix_generation_attention(mla).then(|| slot_of(op)))
+             .collect();
+         Self {
+             names: names.into(),
++            mla,
+             context_slot,
+             generation_slot,
+         }
+@@ -1157,6 +1169,7 @@ pub struct Engine {
+     spec_sha256: String,
+     /// Name slots of a mixed rank's mix step.
+     mix_plan: MixStepPlan,
++    mla_partition: Option<mla_a4::PartitionConfig>,
+     /// Name slots of a DSv4.1 staged rank walk, when its names are fixed.
+     stage_plan: Option<StageWalkPlan>,
+     /// Query slots of a DSv4.1 staged walk's three passes; built on first
+@@ -1207,22 +1220,22 @@ impl Engine {
+ 
+     /// Measured scopes must expose the split used by the existing mixed filters.
+     /// Compute this once for all input sources; pure-phase queries remain valid.
+-    fn supports_mixed_ops(context: &[Op], generation: &[Op]) -> bool {
+-        fn inspect(ops: &[Op], context: bool, nested: bool) -> (bool, bool) {
++    fn supports_mixed_ops(context: &[Op], generation: &[Op], mla: bool) -> bool {
++        fn inspect(ops: &[Op], context: bool, nested: bool, mla: bool) -> (bool, bool) {
+             let mut measured = false;
+             let mut invalid_attention = false;
+             for op in ops {
+                 measured |= matches!(op, Op::MeasuredComposite(_));
+                 invalid_attention |= if nested {
+-                    op.is_context_attention() || op.is_generation_attention()
++                    op.mix_context_attention() || op.mix_generation_attention(mla)
+                 } else if context {
+-                    op.is_generation_attention()
++                    op.mix_generation_attention(mla)
+                 } else {
+-                    op.is_context_attention()
++                    op.mix_context_attention()
+                 };
+                 if let Op::Overlap(group) = op {
+                     for children in [&group.group_a, &group.group_b] {
+-                        let (child_measured, child_invalid) = inspect(children, context, true);
++                        let (child_measured, child_invalid) = inspect(children, context, true, mla);
+                         measured |= child_measured;
+                         invalid_attention |= child_invalid;
+                     }
+@@ -1230,13 +1243,13 @@ impl Engine {
+             }
+             (measured, invalid_attention)
+         }
+-        let (ctx_measured, ctx_invalid) = inspect(context, true, false);
+-        let (gen_measured, gen_invalid) = inspect(generation, false, false);
++        let (ctx_measured, ctx_invalid) = inspect(context, true, false, mla);
++        let (gen_measured, gen_invalid) = inspect(generation, false, false, mla);
+         !(ctx_measured || gen_measured)
+             || (!ctx_invalid
+                 && !gen_invalid
+-                && context.iter().any(Op::is_context_attention)
+-                && generation.iter().any(Op::is_generation_attention))
++                && context.iter().any(Op::mix_context_attention)
++                && generation.iter().any(|op| op.mix_generation_attention(mla)))
+     }
+ 
+     fn check_profile_phase(&self, prefill: bool) -> Result<(), AicError> {
+@@ -1324,6 +1337,8 @@ impl Engine {
+             }
+         }
+         let spec_sha256 = spec.content_sha256()?;
++        let mix_plan = MixStepPlan::new(&spec.context_ops, &spec.generation_ops);
++        let mla_partition = mla_a4::PartitionConfig::from_spec(&spec, &db)?;
+         Ok(Engine {
+             legacy_profile: spec.engine.extra.contains_key("execution_profile_phase")
+                 && match spec
+@@ -1340,9 +1355,12 @@ impl Engine {
+                         ));
+                     }
+                 },
+-            mixed_ops_supported: Self::supports_mixed_ops(&spec.context_ops, &spec.generation_ops),
++            mixed_ops_supported: Self::supports_mixed_ops(
++                &spec.context_ops, &spec.generation_ops, mix_plan.mla,
++            ),
+             spec_sha256,
+-            mix_plan: MixStepPlan::new(&spec.context_ops, &spec.generation_ops),
++            mix_plan,
++            mla_partition,
+             stage_plan: StageWalkPlan::new(&spec.context_ops, &spec.generation_ops),
+             stage_queries: OnceLock::new(),
+             stage_roles: OnceLock::new(),
+@@ -1759,7 +1777,7 @@ impl Engine {
+             return None;
+         }
+         let context = self.context_ops.iter().map(|op| {
+-            let pass = if op.is_context_attention() {
++            let pass = if op.mix_context_attention() {
+                 MixedPass::ContextAttention
+             } else {
+                 MixedPass::SharedNonAttention
+@@ -1769,7 +1787,7 @@ impl Engine {
+         let decode = self
+             .generation_ops
+             .iter()
+-            .filter(|op| op.is_generation_attention())
++            .filter(|op| op.mix_generation_attention(self.mix_plan.mla))
+             .map(|op| (op, MixedPass::DecodeAttention));
+         let mut passes = HashMap::new();
+         for (op, pass) in context.chain(decode) {
+@@ -2629,6 +2647,14 @@ impl Engine {
+         // div-by-zero panic on degenerate input Python would crash on.
+         let isl = isl.max(1);
+ 
++        // Keep the SDK's pure-phase helper behavior bit-identical.
++        let mixed = ctx_tokens > 0 && gen_tokens > 0;
++        let routes_context = |op: &Op| {
++            op.is_context_attention() || (mixed && op.mix_context_attention())
++        };
++        let routes_generation = |op: &Op| {
++            op.is_generation_attention() || (mixed && op.mix_generation_attention(self.mix_plan.mla))
++        };
+         // ---- Pass 1: combined non-attention work ----
+         // Speculative progress model: every decode request verifies one
+         // target token plus all scheduled drafts, so the combined pass sees
+@@ -2648,7 +2674,7 @@ impl Engine {
+         for op in &self.context_ops {
+             // Only target operations share a forward across prefill and
+             // verification. The draft has its own phase-specific graph.
+-            if op.is_context_attention() || op.name().starts_with("draft_") {
++            if routes_context(op) || op.name().starts_with("draft_") {
+                 continue;
+             }
+             let result = query_context_op(
+@@ -2680,7 +2706,7 @@ impl Engine {
+             let scale2 = isl.div_ceil(ctx_tokens) as f64;
+             let mut attn = 0.0;
+             for op in &self.context_ops {
+-                if !op.is_context_attention() && !op.name().starts_with("draft_") {
++                if !routes_context(op) && !op.name().starts_with("draft_") {
+                     continue;
+                 }
+                 // Draft prefill uses the same whole-prefill amortization
+@@ -2714,7 +2740,7 @@ impl Engine {
+             // isl_pass3 = isl + osl//2 and a single step (osl=2, i=0).
+             let s = isl + osl / 2 + 1;
+             for op in &self.generation_ops {
+-                if !op.is_generation_attention() && !op.name().starts_with("draft_") {
++                if !routes_generation(op) && !op.name().starts_with("draft_") {
+                     continue;
+                 }
+                 // The draft's TokenScale maps this verification-width
+@@ -3821,7 +3847,21 @@ impl Engine {
+         &self,
+         metrics_by_rank: &[ForwardPassMetrics],
+     ) -> Result<f64, AicError> {
+-        self.forward_pass_time_ms_with_coverage(metrics_by_rank, None)
++        self.forward_pass_report(metrics_by_rank)
++            .map(|report| report.time_ms)
++    }
++
++    /// Price an iteration, taking max rank latency and summing rank counters.
++    pub fn forward_pass_report(
++        &self,
++        metrics_by_rank: &[ForwardPassMetrics],
++    ) -> Result<PassReport, AicError> {
++        self.check_iteration(metrics_by_rank)?;
++        let mut report = PassReport::default();
++        for metrics in metrics_by_rank {
++            report.merge(&self.rank_pricing(metrics, None, None)?.report);
++        }
++        Ok(report)
+     }
+ 
+     pub(crate) fn forward_pass_time_ms_with_coverage(
+@@ -3923,6 +3963,9 @@ impl Engine {
+         }
+         for metrics in metrics_by_rank {
+             validate_forward_pass_metrics(metrics)?;
++            if self.mla_partition.is_some() {
++                mla_a4::validate_rows(&metrics.scheduled_requests)?;
++            }
+         }
+         Ok(())
+     }
+@@ -3947,9 +3990,13 @@ impl Engine {
+             return self.price_rank(metrics, detail, coverage).map(Arc::new);
+         }
+         let detail = detail.unwrap_or(RankDetail::Values);
++        let mut key = RankKey::of(metrics, detail);
++        if self.mla_partition.is_some() {
++            key.3 = Some(mla_a4::row_digest(&metrics.scheduled_requests));
++        }
+         self.rank_memo
+             .get_or_init(|| Memo::clock(RANK_MEMO_CAPACITY))
+-            .get_or_price(&*self.db, RankKey::of(metrics, detail), || {
++            .get_or_price(&*self.db, key, || {
+                 self.price_rank(metrics, Some(detail), None).map(Arc::new)
+             })
+     }
+@@ -3970,11 +4017,13 @@ impl Engine {
+             Some(RankDetail::Values) if !whole_model => RankObserver::Values(&mut values),
+             Some(_) => RankObserver::Diagnostics(&mut evidence),
+         };
+-        let latency_ms = self.rank_latency_ms(metrics, observer, coverage)?;
++        let report = self.rank_report(metrics, observer, coverage)?;
++        let latency_ms = report.time_ms;
+         let fpm_terms = evidence.terms();
+         let diagnostics = (detail == Some(RankDetail::Diagnostics) && !whole_model)
+             .then_some(evidence.operations);
+         Ok(RankPricing {
++            report,
+             latency_ms,
+             operations: values,
+             fpm_terms,
+@@ -4045,8 +4094,17 @@ impl Engine {
+         &self,
+         metrics: &ForwardPassMetrics,
+         observer: RankObserver<'_>,
+-        mut coverage: Option<&mut FpmQueryCoverage>,
++        coverage: Option<&mut FpmQueryCoverage>,
+     ) -> Result<f64, AicError> {
++        self.rank_report(metrics, observer, coverage).map(|report| report.time_ms)
++    }
++
++    fn rank_report(
++        &self,
++        metrics: &ForwardPassMetrics,
++        observer: RankObserver<'_>,
++        mut coverage: Option<&mut FpmQueryCoverage>,
++    ) -> Result<PassReport, AicError> {
+         let (mut evidence, values) = match observer {
+             RankObserver::Latency => (None, None),
+             RankObserver::Diagnostics(evidence) => (Some(evidence), None),
+@@ -4161,7 +4219,7 @@ impl Engine {
+                     coverage.as_deref_mut(),
+                 )?;
+             }
+-            return Ok(total);
++            return Ok(PassReport { time_ms: total, ..Default::default() });
+         }
+ 
+         let mut operations = match (&evidence, &values) {
+@@ -4169,8 +4227,14 @@ impl Engine {
+             (None, Some(_)) => OperationObserver::Values(RankValueFold::default()),
+             (None, None) => OperationObserver::Latency,
+         };
+-        let latency_ms =
+-            self.operation_rank_latency_ms(sched, has_prefill, has_decode, &mut operations)?;
++        let report = if let Some(config) = &self.mla_partition {
++            self.price_mla_partition(sched, config, &mut operations)?
++        } else {
++            PassReport {
++                time_ms: self.operation_rank_latency_ms(sched, has_prefill, has_decode, &mut operations)?,
++                ..Default::default()
++            }
++        };
+         match (operations, evidence, values) {
+             (OperationObserver::Diagnostics(operations), Some(evidence), _) => {
+                 evidence.operations = operations.into_operations();
+@@ -4180,7 +4244,7 @@ impl Engine {
+             }
+             _ => {}
+         }
+-        Ok(latency_ms)
++        Ok(report)
+     }
+ 
+     /// The operation-graph part of [`Self::rank_latency_ms`]. `operations`
+@@ -4269,6 +4333,7 @@ impl Engine {
+             let plan = &self.mix_plan;
+             operations.begin(Some(&plan.names));
+             return get_mix_step_ops(
++                plan.mla,
+                 &self.context_ops,
+                 &self.generation_ops,
+                 Some(&self.context_plan),
+@@ -4889,13 +4954,13 @@ pub(crate) mod tests {
+         if let Op::MeasuredComposite(op) = &mut generation_ops[0] {
+             op.name = "generation_attention".into();
+         }
+-        assert!(Engine::supports_mixed_ops(&context_ops, &generation_ops));
++        assert!(Engine::supports_mixed_ops(&context_ops, &generation_ops, false));
+         let nested = vec![Op::Overlap(crate::operators::op::OverlapOp {
+             name: "nested".into(),
+             group_a: context_ops,
+             group_b: vec![],
+         })];
+-        assert!(!Engine::supports_mixed_ops(&nested, &generation_ops));
++        assert!(!Engine::supports_mixed_ops(&nested, &generation_ops, false));
+     }
+ 
+     #[test]
+@@ -6230,6 +6295,7 @@ pub(crate) mod tests {
+     #[test]
+     fn rank_pricing_keeps_what_a_caller_derives_from_it() {
+         let rank = RankPricing {
++            report: PassReport::default(),
+             latency_ms: 2.0,
+             operations: None,
+             fpm_terms: Default::default(),
+@@ -9639,6 +9705,7 @@ pub(crate) mod tests {
+         let (new_tokens, kv) = (3072_u32, 8192_u32);
+         for (requests, remainder) in [(2_u32, 0_u32), (3, 2)] {
+             let got = crate::session::get_mix_step_ops(
++                false,
+                 &ctx_ops,
+                 &gen_ops,
+                 None,
+diff --git a/crates/core/src/perfmodel/operators/mla.rs b/crates/core/src/perfmodel/operators/mla.rs
+index 6c1f03a..48d8539 100644
+--- a/crates/core/src/perfmodel/operators/mla.rs
++++ b/crates/core/src/perfmodel/operators/mla.rs
+@@ -778,7 +778,7 @@ fn context_mla_module_empirical(
+ 
+ /// Module-level generation MLA latency + energy under the database's query
+ /// mode. Empirical estimates carry no energy.
+-fn query_generation_mla_module_table(
++pub(crate) fn query_generation_mla_module_table(
+     db: &PerfDatabase,
+     b: u32,
+     s: u32,
+diff --git a/crates/core/src/perfmodel/operators/op.rs b/crates/core/src/perfmodel/operators/op.rs
+index 22e1e3b..2034c4f 100644
+--- a/crates/core/src/perfmodel/operators/op.rs
++++ b/crates/core/src/perfmodel/operators/op.rs
+@@ -598,6 +598,38 @@ impl Op {
+         self.is_glm53_attention(false) || self.name() == "generation_attention"
+     }
+ 
++    /// Route the fused MLA module as one op at its own phase's shape.
++    pub(crate) fn mla_primary(&self) -> &Self {
++        match self {
++            Self::Fallback(op) => op.primary.mla_primary(),
++            _ => self,
++        }
++    }
++
++    pub(crate) fn mix_context_attention(&self) -> bool {
++        self.is_context_attention()
++            || (!self.name().starts_with("draft_")
++                && matches!(self.mla_primary(), Self::MlaModuleContext(_)))
++    }
++
++    pub(crate) fn mix_generation_attention(&self, mla: bool) -> bool {
++        self.is_generation_attention()
++            || (!self.name().starts_with("draft_")
++                && (matches!(self.mla_primary(), Self::MlaModuleGeneration(_))
++                    || (mla && self.mla_dcp_companion())))
++    }
++
++    pub(crate) fn mla_dcp_companion(&self) -> bool {
++        matches!(self, Self::Nccl(_) | Self::Elementwise(_))
++            && !self.name().starts_with("draft_")
++            && self.name().rsplit_once("_dcp_").is_some_and(|(_, suffix)| {
++                matches!(suffix,
++                    "q_all_gather" | "lse_all_gather" | "lse_correct" | "out_reduce_scatter"
++                    | "out_all_to_all" | "a2a_pack" | "a2a_combine"
++                    | "topk_pack" | "topk_all_gather" | "topk_merge")
++            })
++    }
++
+     /// GLM-5.3-Flash per-layer attention of the given phase. Mixed steps must
+     /// query it at its own prefill or decode shape rather than in the shared
+     /// token-major pass.
+diff --git a/crates/core/src/perfmodel/session.rs b/crates/core/src/perfmodel/session.rs
+index 3b1b359..962aec7 100644
+--- a/crates/core/src/perfmodel/session.rs
++++ b/crates/core/src/perfmodel/session.rs
+@@ -683,6 +683,7 @@ pub(crate) fn generation_op_runtime(
+ /// pass queries every query slot once ([`QueryMemo`]).
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) fn get_mix_step_ops<'a>(
++    mla: bool,
+     context_ops: &'a [Op],
+     generation_ops: &'a [Op],
+     context_plan: Option<&OpListPlan>,
+@@ -707,20 +708,11 @@ pub(crate) fn get_mix_step_ops<'a>(
+     // the NEW prefill count). The op queries get `s = effective_isl`
+     // and **`prefix = combined_prefix`** — not zero.
+     //
+-    // The non-zero prefix matters for attention ops that travel
+-    // through pass 1 because they live inside a composite Op (e.g.
+-    // DSv3's `FallbackOp("context_mla_block")` wraps `MlaModule`).
+-    // The pass-1 filter is `op.is_context_attention()`, which only
+-    // matches the name `"context_attention"`; an MLA module under a
+-    // different name is included in pass 1 and needs the prefix to
+-    // produce the same `(full_s, prefix_correction)` Python applies.
+-    // For non-attention ops (GEMM, MoE, etc.) the prefix field is
+-    // ignored, so threading it through is harmless.
+     let effective_isl_combined = (ctx_tokens + gen_tokens).max(1);
+     let mut total = 0.0_f64;
+     let mut memo = QueryMemo::new(context_plan, context_ops);
+     for (index, op) in context_ops.iter().enumerate() {
+-        if op.is_context_attention() {
++        if op.mix_context_attention() {
+             continue;
+         }
+         let x = if op.is_logits_gemm() {
+@@ -764,7 +756,7 @@ pub(crate) fn get_mix_step_ops<'a>(
+     let scale_factor = ((isl_eff_pass2 + ctx_tokens - 1) / ctx_tokens.max(1)).max(1) as f64;
+     let mut memo = QueryMemo::new(context_plan, context_ops);
+     for (index, op) in context_ops.iter().enumerate() {
+-        if !op.is_context_attention() {
++        if !op.mix_context_attention() {
+             continue;
+         }
+         let ctx = RuntimeContext {
+@@ -794,7 +786,7 @@ pub(crate) fn get_mix_step_ops<'a>(
+     if decode_batch > 0 {
+         let mut memo = QueryMemo::new(generation_plan, generation_ops);
+         for (index, op) in generation_ops.iter().enumerate() {
+-            if !op.is_generation_attention() {
++            if !op.mix_generation_attention(mla) {
+                 continue;
+             }
+             let ctx = RuntimeContext {

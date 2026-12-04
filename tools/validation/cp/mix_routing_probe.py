@@ -1,31 +1,14 @@
 #!/usr/bin/env python3
-"""Probe: does the pinned AISim mixed-step composition see decode KV for MLA?
+"""Check A4 on the pinned H200 routing probe (cp.md §4.3).
 
-cp.md §4.3 C1 / OQ 13. A light, single-process probe (a few dozen step-time
-queries). It prices each step through AISim's ForwardPassMetrics rank path
-(`Engine::forward_pass_time_ms` -> `rank_latency_ms` -> `get_mix_step_ops`),
-the same path `spotlab::pricer::AisimPricer` calls, via the op-level
-`RustForwardPassPerfModel` (no observations, so no correction is applied).
+Run with the A1+A4 AISim wheel and c231f32b systems data:
 
-For each model it fixes a prefill chunk and a decode batch, sweeps the
-per-request decode context, and prices:
-  * the mixed step (prefill chunk + decode set);
-  * the pure-decode step (the same decode set alone);
-  * the pure-prefill step (the chunk alone).
-It also records the op names each pass of `get_mix_step_ops` selects, by
-applying AISim's name rule (`op.rs` `is_context_attention` /
-`is_generation_attention`: exact names "context_attention" /
-"generation_attention") to the compiled spec's top-level op lists.
+    AISIM_DATA_OFFLINE=1 .venvs/aisim/bin/python tools/validation/cp/mix_routing_probe.py \
+        --systems /path/to/systems
 
-Run with the AISim venv:
-
-    AICONFIGURATOR_SYSTEMS_PATH=<data>/vendor/aisim_data_cache/systems/local-... \
-    AISIM_DATA_OFFLINE=1 .venvs/aisim/bin/python tools/validation/cp/mix_routing_probe.py
-
-Prints a JSON report. Verdict rule: a model is "insensitive" when the mixed
-step changes by < 1% across the sweep while the pure-decode step changes by
-> 10%. Exit status 0 always; the regression test (S1-A4) asserts on the
-report.
+Prices rank telemetry through RustForwardPassPerfModel, checks the SDK's
+mixed-pass op ledger, and prints before/after times in JSON. A mismatch fails
+the command. The Colab Rust gate runs the same rank cells with pre-A4 specs.
 """
 
 from __future__ import annotations
@@ -34,6 +17,9 @@ import argparse
 import json
 import os
 import sys
+import struct
+from collections import Counter
+from pathlib import Path
 
 # (label, HF id, tp, moe_tp, moe_ep)
 MODELS = [
@@ -65,19 +51,12 @@ def op_name(op: dict) -> tuple[str, str]:
     return kind, body.get("name", "?")
 
 
-def passes(spec_json: dict) -> dict:
-    """The top-level ops each `get_mix_step_ops` pass selects, by AISim's name rule."""
-    ctx = [op_name(o) for o in spec_json["context_ops"]]
-    gen = [op_name(o) for o in spec_json["generation_ops"]]
-    return {
-        "pass1_shared_non_attention": [n for _, n in ctx if n != "context_attention"],
-        "pass2_context_attention": [n for _, n in ctx if n == "context_attention"],
-        "pass3_decode_attention": [n for _, n in gen if n == "generation_attention"],
-        "attention_like_ops_in_pass1": [f"{k}:{n}" for k, n in ctx if "attention" in n or "mla" in n],
-        "generation_attention_like_ops_never_priced_on_mixed": [
-            f"{k}:{n}" for k, n in gen if ("attention" in n or "mla" in n) and n != "generation_attention"
-        ],
-    }
+def bits(value: float) -> int:
+    return struct.unpack(">Q", struct.pack(">d", value))[0]
+
+
+def from_bits(value: int) -> float:
+    return struct.unpack(">d", struct.pack(">Q", value))[0]
 
 
 def probe(label: str, hf: str, tp: int, moe_tp, moe_ep, systems: str) -> dict:
@@ -102,51 +81,55 @@ def probe(label: str, hf: str, tp: int, moe_tp, moe_ep, systems: str) -> dict:
     def ms(p: int, b: int, c: int) -> float:
         return model.estimate_forward_pass_time_ms(json.dumps(fpm(p, b, c)))
 
-    # Role-routed estimate (what A4 part (a) does at DCP1, with aggregate
-    # metrics): move the MLA module ops out of Pass 1, price the context
-    # module at the prefill shape (Pass 2) and the generation module at the
-    # decode shape (Pass 3). Only for specs whose attention hides in a
-    # differently named op; None otherwise.
+    pinned = json.loads(Path(__file__).with_name("mix_routing_pinned.json").read_text())
+    key = label.split("-", 1)[0]
+    baseline = pinned[key]
+    assert meta["spec_sha256"] == baseline["spec_sha256"], label
+
     engine = native.AicEngine.from_spec(spec, systems)
-    ctx_names = [op_name(o)[1] for o in spec_json["context_ops"]]
-    gen_names = [op_name(o)[1] for o in spec_json["generation_ops"]]
-    ctx_mla = [i for i, n in enumerate(ctx_names) if n == "context_mla_block"]
-    gen_mla = [i for i, n in enumerate(gen_names) if n == "generation_mla_block"]
-
-    def ctx_module(batch: int, s: int) -> float:
-        return sum(v[1] for v in engine.evaluate_context_ops(ctx_mla, batch, s, 0)) if ctx_mla else 0.0
-
-    def gen_module(batch: int, kv: int) -> float:
-        return sum(v[1] for v in engine.evaluate_generation_ops(gen_mla, batch, kv)) if gen_mla else 0.0
+    ctx_names = [op_name(op)[1] for op in spec_json["context_ops"]]
+    gen_names = [op_name(op)[1] for op in spec_json["generation_ops"]]
+    is_mla = key != "llama"
+    ctx_attention = "context_mla_block" if is_mla else "context_attention"
+    gen_attention = "generation_mla_block" if is_mla else "generation_attention"
+    shared, context, generation = engine.mixed_step_breakdown_per_op(
+        PREFILL_CHUNK, DECODE_BATCH, PREFILL_CHUNK, 2
+    )
+    assert Counter(op[0] for op in [*shared, *context]) == Counter(ctx_names), label
+    assert [op[0] for op in context] == [ctx_attention], label
+    assert [op[0] for op in generation] == [gen_attention], label
 
     prefill_only = ms(PREFILL_CHUNK, 0, 0)
+    assert bits(prefill_only) == baseline["prefill_bits"], label
+    previous = 0.0
     rows = []
-    for c in DECODE_CTX:
-        mixed, decode = ms(PREFILL_CHUNK, DECODE_BATCH, c), ms(0, DECODE_BATCH, c)
-        row = {"decode_ctx": c, "mixed_ms": mixed, "decode_only_ms": decode,
-               "prefill_only_ms": prefill_only, "mixed_minus_prefill_ms": mixed - prefill_only}
-        if ctx_mla and gen_mla:
-            pass1_module = ctx_module(1, PREFILL_CHUNK + DECODE_BATCH)
-            routed = mixed - pass1_module + ctx_module(1, PREFILL_CHUNK) + gen_module(DECODE_BATCH, c)
-            row.update(pass1_ctx_module_ms=pass1_module, gen_module_ms=gen_module(DECODE_BATCH, c),
-                       role_routed_estimate_ms=routed, routed_over_pinned=routed / mixed)
-        rows.append(row)
-
-    def span(key: str) -> float:
-        return rows[-1][key] / rows[0][key] - 1.0
-
-    mixed_span, decode_span = span("mixed_ms"), span("decode_only_ms")
+    for index, kv in enumerate(DECODE_CTX):
+        mixed = ms(PREFILL_CHUNK, DECODE_BATCH, kv)
+        decode = ms(0, DECODE_BATCH, kv)
+        assert bits(decode) == baseline["decode_bits"][index], (label, kv)
+        old_mixed = from_bits(baseline["mixed_bits"][index])
+        if is_mla:
+            assert mixed > previous and mixed >= max(decode, prefill_only), (label, kv)
+        else:
+            assert bits(mixed) == baseline["mixed_bits"][index], (label, kv)
+        rows.append({"decode_ctx": kv, "old_mixed_ms": old_mixed, "mixed_ms": mixed,
+                     "decode_only_ms": decode, "prefill_only_ms": prefill_only})
+        previous = mixed
+    residual_ms = None
+    if is_mla:
+        module_index = gen_names.index(gen_attention)
+        residual_ms = engine.evaluate_generation_ops([module_index], DECODE_BATCH, 2)[0][1]
     return {
-        "label": label, "model": hf, "spec_sha256": meta["spec_sha256"],
-        "tp": tp, "moe_tp": moe_tp, "moe_ep": moe_ep,
-        "prefill_chunk": PREFILL_CHUNK, "decode_batch": DECODE_BATCH,
+        "label": label,
+        "spec_sha256": meta["spec_sha256"],
         "rows": rows,
-        "mixed_rel_change_1k_to_max": mixed_span,
-        "decode_only_rel_change_1k_to_max": decode_span,
-        "mixed_insensitive_to_decode_kv": abs(mixed_span) < 0.01 and decode_span > 0.10,
-        "passes": passes(spec_json),
+        "mla_module_split_projection_ms_bound": residual_ms,
+        "passes": {
+            "shared": [op[0] for op in shared],
+            "context": [op[0] for op in context],
+            "generation": [op[0] for op in generation],
+        },
     }
-
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -160,10 +143,9 @@ def main() -> int:
     for m in MODELS:
         if args.only and args.only not in m[0]:
             continue
-        try:
-            out.append(probe(*m, systems=args.systems))
-        except Exception as e:  # one model's coverage gap is reported, not fatal
-            out.append({"label": m[0], "model": m[1], "error": f"{type(e).__name__}: {e}"})
+        out.append(probe(*m, systems=args.systems))
+    if not out:
+        ap.error("--only did not match any model")
     json.dump(out, sys.stdout, indent=2)
     print()
     return 0

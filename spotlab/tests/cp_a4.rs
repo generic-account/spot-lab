@@ -1,0 +1,430 @@
+//! Standalone AISim A4 regression. Specs were compiled by pinned AISim + A1.
+#![cfg(feature = "aisim")]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use aisim_core::perfmodel::engine::{spec::EngineSpec, Engine};
+use aisim_core::{ForwardPassMetrics, ScheduledRequestMetrics};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+#[path = "../../spotlab-core/tests/support/paths.rs"]
+mod paths;
+
+fn systems() -> Option<PathBuf> {
+    let repo = paths::repo_root(env!("CARGO_MANIFEST_DIR"));
+    let root = paths::data_dir(&repo)
+        .join("vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f");
+    if root.join("h200_sxm.yaml").is_file() {
+        Some(root)
+    } else {
+        eprintln!(
+            "skipped AISim A4 silicon tests: {} is absent",
+            root.display()
+        );
+        None
+    }
+}
+
+fn rank(prefill: &[(u64, u64)], decode_past: &[u64]) -> ForwardPassMetrics {
+    ForwardPassMetrics {
+        scheduled_requests: ScheduledRequestMetrics {
+            extend_lengths: Some(
+                prefill
+                    .iter()
+                    .map(|&(q, _)| q)
+                    .chain(decode_past.iter().map(|_| 1))
+                    .collect(),
+            ),
+            past_kv_lengths: Some(
+                prefill
+                    .iter()
+                    .map(|&(_, p)| p)
+                    .chain(decode_past.iter().copied())
+                    .collect(),
+            ),
+            num_prefill_requests: prefill.len() as u32,
+            sum_prefill_tokens: prefill.iter().map(|&(q, _)| q).sum::<u64>() as u32,
+            sum_prefill_kv_tokens: prefill.iter().map(|&(_, p)| p).sum::<u64>() as u32,
+            num_decode_requests: decode_past.len() as u32,
+            sum_decode_kv_tokens: decode_past.iter().map(|p| p + 1).sum::<u64>() as u32,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+const KIMI: &[u8] = include_bytes!("fixtures/cp_a4/kimi.bin");
+const KIMI2: &[u8] = include_bytes!("fixtures/cp_a4/kimi2.bin");
+const KIMI8: &[u8] = include_bytes!("fixtures/cp_a4/kimi8.bin");
+
+fn flagged(bytes: &[u8], systems: &Path) -> Engine {
+    let mut spec = EngineSpec::from_bincode(bytes).unwrap();
+    spec.engine
+        .extra
+        .insert("spotlab.mla_vllm_partition".into(), "1".into());
+    spec.engine
+        .extra
+        .insert("spotlab.mla_decode_threshold".into(), "512".into());
+    Engine::from_spec_bytes(&spec.to_bincode().unwrap(), systems).unwrap()
+}
+
+#[derive(Deserialize)]
+struct Baseline {
+    spec_sha256: String,
+    prefill_bits: u64,
+    decode_bits: Vec<u64>,
+    mixed_bits: Vec<u64>,
+}
+
+#[test]
+fn mixed_routing_probe() {
+    let pinned: BTreeMap<String, Baseline> = serde_json::from_str(include_str!(
+        "../../tools/validation/cp/mix_routing_pinned.json"
+    ))
+    .unwrap();
+    let specs: [(&str, &[u8]); 3] = [
+        ("kimi", KIMI),
+        ("deepseek", include_bytes!("fixtures/cp_a4/deepseek.bin")),
+        ("llama", include_bytes!("fixtures/cp_a4/llama.bin")),
+    ];
+    for (name, bytes) in specs {
+        let baseline = &pinned[name];
+        assert_eq!(format!("{:x}", Sha256::digest(bytes)), baseline.spec_sha256);
+        let spec = EngineSpec::from_bincode(bytes).unwrap();
+        assert_eq!(spec.to_bincode().unwrap(), bytes);
+        let Some(systems) = systems() else { continue };
+        let engine = Engine::from_spec_bytes(bytes, &systems).unwrap();
+        let prefill = [(2048, 0)];
+        let prefill_ms = engine.forward_pass_time_ms(&[rank(&prefill, &[])]).unwrap();
+        assert_eq!(
+            prefill_ms.to_bits(),
+            baseline.prefill_bits,
+            "{name} prefill"
+        );
+        let mut previous = 0.0;
+        for (index, kv) in [1024, 16384, 65536, 262144].into_iter().enumerate() {
+            let decode = [kv - 1; 32];
+            let decode_ms = engine.forward_pass_time_ms(&[rank(&[], &decode)]).unwrap();
+            let mixed = engine
+                .forward_pass_time_ms(&[rank(&prefill, &decode)])
+                .unwrap();
+            assert_eq!(
+                decode_ms.to_bits(),
+                baseline.decode_bits[index],
+                "{name} decode {kv}"
+            );
+            if name == "llama" {
+                assert_eq!(
+                    mixed.to_bits(),
+                    baseline.mixed_bits[index],
+                    "{name} mixed {kv}"
+                );
+            } else {
+                assert!(mixed > previous && mixed >= decode_ms && mixed >= prefill_ms);
+                assert_ne!(mixed.to_bits(), baseline.mixed_bits[index]);
+                let mut expected = 0.0;
+                for mla in [false, true] {
+                    let indices: Vec<_> = spec
+                        .context_ops
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, op)| {
+                            ((op.name() == "context_mla_block") == mla).then_some(index)
+                        })
+                        .collect();
+                    let isl = if mla { 2048 } else { 2080 };
+                    for (_, latency, _, _) in engine
+                        .evaluate_context_ops(&indices, 1, isl, 0, 1.0, None)
+                        .unwrap()
+                    {
+                        expected += latency;
+                    }
+                }
+                let generation = spec
+                    .generation_ops
+                    .iter()
+                    .position(|op| op.name() == "generation_mla_block")
+                    .unwrap();
+                expected += engine
+                    .evaluate_generation_ops(&[generation], 32, kv as u32, 1.0, 0, None)
+                    .unwrap()[0]
+                    .1;
+                assert_eq!(
+                    mixed.to_bits(),
+                    expected.to_bits(),
+                    "{name} full FPM ledger at {kv}"
+                );
+            }
+            println!(
+                "{name} KV={kv} old={:.12} new={mixed:.12}",
+                f64::from_bits(baseline.mixed_bits[index])
+            );
+            previous = mixed;
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Rows {
+    rows: BTreeMap<String, [u64; 3]>,
+    row_cases: Vec<RowCase>,
+}
+
+#[derive(Deserialize)]
+struct RowCase {
+    id: String,
+    input: Vec<String>,
+    mqa_rows: u64,
+}
+
+#[test]
+fn mla_partition_dispatch_and_memo() {
+    let Some(systems) = systems() else { return };
+    let fixtures: Rows = toml::from_str(include_str!(
+        "../../tools/validation/cp/mla_expectations.toml"
+    ))
+    .unwrap();
+    for bytes in [KIMI, KIMI2, KIMI8] {
+        let engine = flagged(bytes, &systems);
+        let original = Engine::from_spec_bytes(bytes, &systems).unwrap();
+        assert_eq!(
+            engine.forward_pass_report(&[rank(&[], &[])]).unwrap(),
+            Default::default()
+        );
+        for case in &fixtures.row_cases {
+            // The fixture expresses input-slot order. Use the prefill bucket
+            // to preserve that order, representing the decode as a warm q=1 row.
+            let input: Vec<_> = case
+                .input
+                .iter()
+                .map(|name| {
+                    let [q, past, _] = fixtures.rows[name];
+                    (q, past)
+                })
+                .collect();
+            let report = engine.forward_pass_report(&[rank(&input, &[])]).unwrap();
+            assert_eq!(
+                report.g1_rows + report.se_cold_rows + report.se_warm_rows,
+                case.mqa_rows,
+                "{}",
+                case.id
+            );
+            assert_eq!(
+                report.mha_rows,
+                input.len() as u64 - case.mqa_rows,
+                "{}",
+                case.id
+            );
+        }
+
+        // Also exercise actual bucket-ordered transport. With decode
+        // initially last, only the first and last slots move.
+        let short_first = engine
+            .forward_pass_report(&[rank(&[(64, 0), (1024, 0)], &[1024])])
+            .unwrap();
+        let long_first = engine
+            .forward_pass_report(&[rank(&[(1024, 0), (64, 0)], &[1024])])
+            .unwrap();
+        assert_eq!(
+            (short_first.se_cold_rows, short_first.cold_short_moved),
+            (0, 1)
+        );
+        assert_eq!(
+            (long_first.se_cold_rows, long_first.cold_short_moved),
+            (1, 0)
+        );
+
+        let pure_mha = rank(&[(2048, 131_072)], &[]);
+        let mha = engine.forward_pass_report(&[pure_mha.clone()]).unwrap();
+        assert_eq!(mha.mix_plan_passes, 0);
+        assert_eq!(
+            mha.time_ms.to_bits(),
+            original
+                .forward_pass_time_ms(&[pure_mha])
+                .unwrap()
+                .to_bits()
+        );
+        let warm = engine
+            .forward_pass_report(&[rank(&[(64, 131_072)], &[])])
+            .unwrap();
+        assert_eq!((warm.se_warm_rows, warm.mix_plan_passes), (1, 1));
+        let cold = engine
+            .forward_pass_report(&[rank(&[(64, 0)], &[])])
+            .unwrap();
+        assert_eq!((cold.se_cold_rows, cold.mix_plan_passes), (1, 1));
+        let decode = engine
+            .forward_pass_report(&[rank(&[(1, 500)], &[1001])])
+            .unwrap();
+        assert_eq!((decode.g1_rows, decode.mix_plan_passes), (2, 0));
+        let mut prior = 0.0;
+        for kv in [1024, 16384, 65536, 262144] {
+            let report = engine
+                .forward_pass_report(&[rank(&[(2048, 0)], &[kv - 1; 32])])
+                .unwrap();
+            assert!(report.time_ms > prior);
+            assert_eq!(report.head_corr_calls, u64::from(bytes != KIMI));
+            prior = report.time_ms;
+        }
+
+        let a = rank(&[(512, 1024), (512, 1024)], &[]);
+        let b = rank(&[(64, 1024), (960, 1024)], &[]);
+        let first = engine.forward_pass_report(&[a.clone()]).unwrap();
+        let second = engine.forward_pass_report(&[b]).unwrap();
+        assert_eq!((first.mha_rows, second.mha_rows), (0, 1));
+        assert_ne!(first.time_ms, second.time_ms);
+        let mut missing = a.clone();
+        missing.scheduled_requests.extend_lengths = None;
+        missing.scheduled_requests.past_kv_lengths = None;
+        assert!(engine.forward_pass_report(&[missing]).is_err());
+        let mut invalid = a.clone();
+        invalid.scheduled_requests.extend_lengths = Some(vec![0, 1024]);
+        assert!(engine.forward_pass_report(&[invalid]).is_err());
+        assert_eq!(engine.forward_pass_report(&[a]).unwrap(), first);
+        let report = engine
+            .forward_pass_report(&[rank(&[], &[]), rank(&[(64, 0)], &[])])
+            .unwrap();
+        assert_eq!(report, cold);
+    }
+}
+
+#[test]
+fn sdk_pass_ledger() {
+    let Some(systems) = systems() else { return };
+    for (bytes, dcp) in [(KIMI, 1), (KIMI2, 2)] {
+        let spec = EngineSpec::from_bincode(bytes).unwrap();
+        let engine = Engine::from_spec_bytes(bytes, &systems).unwrap();
+        let (shared, context, generation) = engine
+            .mixed_step_breakdown_per_op(2048, 32, 2048, 2048, 0, 1.0, 1.0)
+            .unwrap();
+        let counts = |names: Vec<&str>| {
+            let mut counts = BTreeMap::new();
+            for name in names {
+                *counts.entry(name.to_owned()).or_insert(0) += 1;
+            }
+            counts
+        };
+        assert_eq!(
+            counts(
+                shared
+                    .iter()
+                    .chain(&context)
+                    .map(|op| op.0.as_str())
+                    .collect()
+            ),
+            counts(spec.context_ops.iter().map(|op| op.name()).collect())
+        );
+        assert!(shared.iter().all(|op| op.0 != "context_mla_block"));
+        assert_eq!(
+            context.iter().map(|op| op.0.as_str()).collect::<Vec<_>>(),
+            ["context_mla_block"]
+        );
+        let selected: Vec<_> = spec
+            .generation_ops
+            .iter()
+            .map(|op| op.name())
+            .filter(|name| *name == "generation_mla_block" || name.contains("_dcp_"))
+            .collect();
+        assert_eq!(selected.len(), if dcp > 1 { 5 } else { 1 });
+        assert_eq!(
+            counts(generation.iter().map(|op| op.0.as_str()).collect()),
+            counts(selected)
+        );
+        assert!(generation.iter().all(|op| op.1 > 0.0));
+    }
+}
+
+#[test]
+fn mla_short_extend_and_head_correction_values() {
+    let Some(systems) = systems() else { return };
+    for bytes in [KIMI, KIMI2, KIMI8] {
+        let engine = flagged(bytes, &systems);
+        let original = Engine::from_spec_bytes(bytes, &systems).unwrap();
+        let spec = EngineSpec::from_bincode(bytes).unwrap();
+        let shared: Vec<_> = spec
+            .context_ops
+            .iter()
+            .enumerate()
+            .filter_map(|(index, op)| (op.name() != "context_mla_block").then_some(index))
+            .collect();
+        let collectives: Vec<_> = spec
+            .generation_ops
+            .iter()
+            .enumerate()
+            .filter_map(|(index, op)| op.name().contains("_dcp_").then_some(index))
+            .collect();
+        let context = spec
+            .context_ops
+            .iter()
+            .position(|op| op.name() == "context_mla_block")
+            .unwrap();
+        let generation = spec
+            .generation_ops
+            .iter()
+            .position(|op| op.name() == "generation_mla_block")
+            .unwrap();
+        // Address the single-layer table independently by using unflagged
+        // DCP1 operators with explicit head counts and local sequence lengths.
+        let spec_json = serde_json::to_value(&spec).unwrap();
+        let module =
+            &spec_json["generation_ops"][generation]["Fallback"]["primary"]["MlaModuleGeneration"];
+        let h = module["num_heads"].as_u64().unwrap();
+        let d = module["dcp_size"].as_u64().unwrap();
+        let layers = module["scale_factor"].as_f64().unwrap();
+        let module_engine = |heads| {
+            let mut json = spec_json.clone();
+            let module = &mut json["generation_ops"][generation]["Fallback"]["primary"]
+                ["MlaModuleGeneration"];
+            module["num_heads"] = heads;
+            module["dcp_size"] = 1.into();
+            module["scale_factor"] = 1.0.into();
+            let scratch: EngineSpec = serde_json::from_value(json).unwrap();
+            Engine::from_spec_bytes(&scratch.to_bincode().unwrap(), &systems).unwrap()
+        };
+        let local = module_engine(h.into());
+        let gathered = module_engine((h * d).into());
+        let lookup = |engine: &Engine, batch, seq| {
+            engine
+                .evaluate_generation_ops(&[generation], batch, seq, 1.0, 0, None)
+                .unwrap()[0]
+                .1
+        };
+        let overhead = |q, past| -> f64 {
+            let shared = original
+                .evaluate_context_ops(&shared, 1, q, past, 1.0, None)
+                .unwrap();
+            let comm = original
+                .evaluate_generation_ops(&collectives, q, q + past, 1.0, 0, None)
+                .unwrap();
+            assert!(comm.iter().all(|op| op.1 > 0.0));
+            shared.iter().chain(&comm).map(|op| op.1).sum()
+        };
+        let cold = engine
+            .forward_pass_report(&[rank(&[(64, 0)], &[])])
+            .unwrap();
+        let cold_module = original
+            .evaluate_context_ops(&[context], 1, 64, 0, 1.0, None)
+            .unwrap()[0]
+            .1;
+        assert!((cold.time_ms - overhead(64, 0) - cold_module).abs() < 1e-9);
+
+        let q = 512;
+        let past = 131_072;
+        let kv = u64::from(q + past).div_ceil(d) as u32;
+        let base = lookup(&local, 1, 2);
+        let raw = lookup(&gathered, 1, kv) - (lookup(&gathered, 1, 2) - base).max(0.0);
+        let local_time = lookup(&local, 1, kv);
+        let attention = raw.max(local_time) - base;
+        let peak = engine.database().system_spec.gpu.bfloat16_tc_flops.unwrap();
+        let floor =
+            2.0 * f64::from(q) * f64::from(kv) * (h * d) as f64 * (576.0 + 512.0) / peak * 1000.0;
+        let expected = (lookup(&local, q, 2) + attention.max(floor)) * layers;
+        let warm = engine
+            .forward_pass_report(&[rank(&[(q.into(), past.into())], &[])])
+            .unwrap();
+        assert!((warm.time_ms - overhead(q, past) - expected).abs() < 1e-9);
+        assert_eq!(warm.head_corr_floored, u64::from(d > 1 && raw < local_time));
+        assert_eq!(warm.se_floor_bound, u64::from(floor > attention));
+    }
+}
