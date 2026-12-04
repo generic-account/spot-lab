@@ -21,6 +21,7 @@ Everything works from a plain checkout at any path; nothing here needs the agent
 - **Settings:** always `--profile sim` and `-j 2` (default via `CARGO_BUILD_JOBS`). The sim profile has `incremental = false` (incremental builds are not cacheable by sccache).
 - **Disk use:** each worktree's `target-sim/` is a full build tree (several GB). `.sccache/` is capped at 30 GB.
 - **Pruning:** `rm -rf <worktree>/target-sim` for a worktree you no longer need (a rebuild is fast thanks to sccache). Inspect the cache with `~/.cargo/bin/sccache --show-stats`; `sccache --zero-stats` resets counters; deleting `.sccache/` empties the cache.
+- **Inside agent-hub jobs** (`$HUB_JOB` set, or `.hub/job.json` at the worktree root): the main checkout is read-only, so the script never touches `<main>/.sccache` or the slot locks. If the hub supplied a `RUSTC_WRAPPER` (its validated per-job sccache), the script keeps it. Otherwise it runs plain cargo into `<worktree>/target-sim`. The hub's per-project job cap bounds the load, and heavy builds still go to burst.
 - **Fallback:** if sccache is not installed the script warns and uses the legacy scheme (shared `target-shared/`, global lock, clean on worktree switch).
 
 ## Python

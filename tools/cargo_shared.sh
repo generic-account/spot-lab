@@ -38,7 +38,18 @@ if [ -z "${SPOTLAB_GIT_SHA:-}" ] && sha="$(git -C "$WT" rev-parse --verify HEAD 
   export SPOTLAB_GIT_SHA="$sha"
 fi
 
-if [ -n "$SCCACHE" ] && [ -x "$SCCACHE" ]; then
+# Inside an agent-hub job (sandboxed; the main checkout is read-only and unix sockets may be blocked):
+# never touch <main>/.sccache or the slot locks. Keep a hub-provided RUSTC_WRAPPER (the hub's validated
+# per-job sccache), else plain cargo. The target dir stays inside the job's worktree. The hub caps
+# concurrent jobs per project, so the box-wide 2-slot lock is not needed here (docs/server.md).
+IN_HUB_JOB=0
+{ [ -n "${HUB_JOB:-}" ] || [ -f "$WT/.hub/job.json" ]; } && IN_HUB_JOB=1
+
+if [ "$IN_HUB_JOB" = 1 ]; then
+  MODE=hubjob
+  export CARGO_TARGET_DIR="${SPOTLAB_TARGET_DIR:-$WT/target-sim}"
+  export CARGO_INCREMENTAL=0
+elif [ -n "$SCCACHE" ] && [ -x "$SCCACHE" ]; then
   MODE=sccache
   export CARGO_TARGET_DIR="${SPOTLAB_TARGET_DIR:-$WT/target-sim}"
   export RUSTC_WRAPPER="$SCCACHE"
@@ -86,6 +97,12 @@ for line in sys.stdin:
         print("copied", os.path.basename(exe), "->", dst, file=sys.stderr)
 ' "$WT/bin"
 }
+
+if [ "$MODE" = hubjob ]; then
+  echo "cargo_shared: hub job; plain cargo in $CARGO_TARGET_DIR (RUSTC_WRAPPER=${RUSTC_WRAPPER:-none}; no shared sccache, no slot lock)" >&2
+  run_cargo "$@"
+  exit
+fi
 
 if [ "$MODE" = legacy ]; then
   # Old behavior: one global lock; clean workspace crates when a different worktree built last.
