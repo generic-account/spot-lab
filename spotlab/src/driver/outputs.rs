@@ -20,7 +20,7 @@ use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use parquet::schema::types::ColumnPath;
 use serde_json::{json, Value};
-use spotlab_core::{Bill, InstanceId, PathClass};
+use spotlab_core::{Bill, InstanceId};
 
 use super::buffer::{LReq, Status};
 use super::observe::{bin_slice, Level, ROLE_NAMES};
@@ -499,31 +499,6 @@ impl Driver {
         Ok(t)
     }
 
-    /// Transfer charges `(time, usd)` exactly as `bill.transfer` (record.rs): weight loads by
-    /// start time (delivered: bytes; cancelled: moved bytes; in flight: none), migrations at
-    /// delivery or abort; priced same-zone. Not window-filtered.
-    fn transfer_charges(&self) -> Vec<(f64, f64)> {
-        let mut out = Vec::new();
-        let price = |b: u64| self.provider.transfer.cost_usd(b, PathClass::SameZone);
-        for f in &self.flows {
-            let bytes = match (f.cancelled, f.end) {
-                (true, _) => f.moved.unwrap_or(0),
-                (false, Some(_)) => f.bytes,
-                (false, None) => continue,
-            };
-            if let Some(c) = price(bytes) {
-                out.push((f.start, c));
-            }
-        }
-        let ms = &self.mig_stats;
-        for &(t, bytes) in ms.delivered.iter().chain(&ms.aborted_moved) {
-            if let Some(c) = price(bytes) {
-                out.push((t, c));
-            }
-        }
-        out
-    }
-
     fn ts_fleet_table(&self, masks: &[Vec<u8>]) -> Table {
         let o = &self.obs;
         let p = &self.p;
@@ -590,10 +565,9 @@ impl Driver {
         for &(t, b) in &self.mig_stats.delivered {
             count(&mut bytes_rec, t, b);
         }
-        // Charges at or after `t_end` are outside `bill.transfer`; skipped so that a charge at
-        // exactly `t_end = sim_end` does not land in the last (closed) in-window interval.
+        // Include warm-up charges, but exclude `t_end` even when the last bin includes its end.
         let mut transfer = vec![0.0f64; n];
-        for (t, c) in self.transfer_charges().into_iter().filter(|&(t, _)| t < p.t_end) {
+        for (t, c) in self.transfer_charges(f64::NEG_INFINITY..p.t_end) {
             if let Some(k) = bin(t) {
                 transfer[k] += c;
             }
@@ -858,5 +832,76 @@ impl Driver {
             o["anomalies"] = json!({ "unknown_replica": self.obs.unknown_replica });
         }
         super::record::write_json(&dir.join("outputs.json"), &o)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::driver::{tests::run_partial_migration, FlowRec};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use spotlab_core::provider::BYTES_PER_GB;
+
+    #[test]
+    fn transfer_charges_agree_across_billing_views() {
+        let mut d = run_partial_migration(1e8, 0.5, Level::Full);
+        let edge = 5.25;
+        d.p.avail_out.subwindow_s = Some(edge);
+        let [(abort_t, migrated_bytes)] = d.mig_stats.aborted_moved.as_slice() else {
+            panic!("expected one partial migration");
+        };
+        assert!(*migrated_bytes > 0 && *abort_t > edge);
+        assert!(d.obs.actions.iter().any(|a| a.kind == "mig_frozen" && a.t < edge));
+
+        // A recorded weight load starts in the first subwindow and is cancelled in the second.
+        let loaded_bytes = 500_000_000;
+        d.flows.push(FlowRec {
+            id: "wl:test".into(),
+            class: "wl",
+            instance: InstanceId(0),
+            src: "store".into(),
+            dst: "instance:0".into(),
+            worker: 0,
+            bytes: 1_000_000_000,
+            start: 4.5,
+            end: Some(5.5),
+            cancelled: true,
+            deadline_t: None,
+            stat: None,
+            moved: Some(loaded_bytes),
+        });
+        let cost = |bytes: u64| bytes as f64 / BYTES_PER_GB * 0.02;
+        let (load, migration) = (cost(loaded_bytes), cost(*migrated_bytes));
+        let s = d.artifacts(false).summary;
+        assert_eq!(s["bill"]["transfer"].as_f64(), Some(load + migration));
+        assert_eq!(s["daily"][0]["cost"], s["bill"]["total"]);
+        let windows = s["subwindows"]["items"].as_array().unwrap();
+        let subwindow_charges: Vec<_> = windows
+            .iter()
+            .map(|w| w["bill"]["transfer"].as_f64().unwrap())
+            .filter(|&usd| usd != 0.0)
+            .collect();
+        assert_eq!(windows[0]["bill"]["transfer"].as_f64(), Some(load));
+        assert_eq!(windows[1]["bill"]["transfer"].as_f64(), Some(migration));
+        assert_eq!(subwindow_charges, [load, migration]);
+
+        let path = std::env::temp_dir().join(format!("spotlab-transfer-{}.parquet", std::process::id()));
+        let (_, masks) = d.req_ok_masks();
+        d.ts_fleet_table(&masks).write(&path).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let mut reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap().build().unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        assert!(reader.next().is_none());
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
+        let column = |name| batch.column_by_name(name).unwrap().as_any().downcast_ref::<Float64Array>().unwrap();
+        let charges: Vec<_> = column("t_lo")
+            .values()
+            .iter()
+            .copied()
+            .zip(column("transfer_usd").values().iter().copied())
+            .filter(|&(_, usd)| usd != 0.0)
+            .collect();
+        assert_eq!(charges, [(4.0, load), (5.0, migration)]);
     }
 }

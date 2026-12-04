@@ -2330,16 +2330,21 @@ impl RecoveryPolicy for OneMigration {
     fn on_ready(&mut self, _: &mut dyn Ctx, _: InstanceId) {}
 }
 
+pub(super) fn run_partial_migration(rate: f64, lead: f64, level: observe::Level) -> Driver {
+    let reqs: Vec<(f64, u32, u32)> = (0..2).map(|k| (0.01 * k as f64, 3000, 4000)).collect();
+    let mut d = driver(mig_fx(rate, reqs, lead), Box::new(OneMigration));
+    d.provider.transfer.same_zone_per_gb = 0.02;
+    d.set_outputs_level(level);
+    d.run().unwrap().driver
+}
+
 /// Review (low): a migration cut by the kill bills the bytes its flow moved, like a cancelled
 /// weight load (summary `migrations.bytes_moved_aborted`, in `bill.transfer`).
 #[test]
 fn an_aborted_migration_bills_the_bytes_it_moved() {
     use spotlab_core::provider::BYTES_PER_GB;
     let (rate, lead) = (1e8, 0.5);
-    let reqs: Vec<(f64, u32, u32)> = (0..2).map(|k| (0.01 * k as f64, 3000, 4000)).collect();
-    let mut d = driver(mig_fx(rate, reqs, lead), Box::new(OneMigration));
-    d.provider.transfer.same_zone_per_gb = 0.02;
-    let d = d.run().unwrap().driver;
+    let d = run_partial_migration(rate, lead, observe::Level::default());
     let m = d.mig_stats();
     assert_eq!(m.aborted.get("source_killed"), Some(&1), "{m:?}");
     assert_eq!(m.aborted_moved.len(), 1, "{m:?}");
