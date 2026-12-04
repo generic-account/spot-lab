@@ -156,22 +156,12 @@ fn run_inspected(
         params,
     )));
     let failures = Arc::new(Mutex::new(Vec::new()));
-    let mut d = driver(
+    let d = driver(
         f,
         Box::new(InspectedOpf {
             policy: p.clone(),
             failures: failures.clone(),
         }),
-    );
-    // Deliver the consumed probe tag again during the next prespin or after adoption.
-    d.ext_push(
-        55.0,
-        C_TIMER,
-        0,
-        Ext::Timer {
-            tag: 0,
-            subject: None,
-        },
     );
     let d = d.run().unwrap().driver;
     let failures = failures.lock().unwrap().clone();
@@ -452,7 +442,7 @@ fn opf_committed_spot_has_ordinary_recovery() {
     );
 }
 
-/// Test 10. This also establishes cooldown/probe timing from acceptance of a scheduled fallback.
+/// Test 10. Probe timing starts at acceptance of a scheduled fallback.
 #[test]
 fn opf_commit_terminates_starting_fallback() {
     let mut f = fallback_fixture(vec![], vec![]);
@@ -474,7 +464,7 @@ fn opf_commit_terminates_starting_fallback() {
         Some((43.0, EndKind::UserTerminate))
     );
     assert!(d.insts[&InstanceId(1)].draining_since.is_none());
-    assert_eq!(launch_rows(&d)[..2], [(1, 10.0), (2, 30.0)]);
+    assert_eq!(launch_rows(&d), [(1, 10.0), (2, 30.0)]);
 }
 
 /// Test 11. Recovery pressure blocks new probes while an accepted prespin still commits.
@@ -570,7 +560,7 @@ fn opf_timeout_or_provider_interruption_of_draining_fallback() {
         };
         let mut f = fallback_fixture(extra, vec![(2, 120.0)]);
         f.reqs = vec![(42.5, 64, 2000)];
-        let (d, _, failures) = run_inspected(
+        let (d, p, failures) = run_inspected(
             f,
             OpfParams {
                 rebalance_drain_timeout_s: 1.0,
@@ -579,6 +569,7 @@ fn opf_timeout_or_provider_interruption_of_draining_fallback() {
         );
         assert_eq!(launch_rows(&d), [(1, 10.0), (2, 30.0)]);
         if interrupt {
+            p.lock().unwrap().assert_no_recovery_bookkeeping();
             assert_eq!(transitions(&d).last(), Some(&"drain_interrupted"));
             assert_eq!(
                 d.insts[&InstanceId(1)].end,
@@ -668,7 +659,11 @@ fn opf_48h_recurring_windows_return_to_spot() {
     assert!(share > 0.95 && share < 1.0, "{share}");
 }
 
-/// Test 20 (Serving and Prespin). Probe fencing prevents any later launch for fallback 1.
+/// Tests 13 and 20 (Serving and Prespin). Rearming from Serving consumes its previous
+/// probe, and rearming after Prespin likewise follows a consumed probe. A valid pending
+/// probe cannot see a different Serving generation for the same fallback: interruption
+/// removes that fallback entirely, and its instance ID is never reused. Exercise delivery
+/// of an unconsumed probe after interruption here and the stale drain timeout in test 6.
 #[test]
 fn opf_interruption_of_serving_or_prespin_fallback() {
     for (t, expected, launches) in [
@@ -688,6 +683,7 @@ fn opf_interruption_of_serving_or_prespin_fallback() {
         assert_eq!(d.instances().filter(|i| i.alive()).count(), 1);
         let rows = recovery_rows(&d, 1);
         if t < 30.0 {
+            assert!(pos(&d.trace, "on_notice:1") < pos(&d.trace, "timer:0"));
             assert_eq!(rows, [("notice", "launched", t)]);
         } else {
             assert_eq!(rows, [("notice", "adopted", t)]);
@@ -836,6 +832,64 @@ fn opf_arm_rejects_rounded_delay_and_nan_at_3600() {
     }
 }
 
+/// Test 26(ii). The replacement becomes ready at 3600; a sub-ULP timeout must
+/// fail before reaching the driver's equal-time timer path.
+#[test]
+fn opf_arm_rejects_rounded_drain_timeout_at_3600() {
+    let start = 3567.0;
+    let f = fixture(
+        vec![ev(1, start, spot_pool(), 1.0)],
+        vec![],
+        ScriptedLaunch {
+            refuses: vec![(Market::Spot, start, start + 19.0)],
+            ..Default::default()
+        },
+    );
+    let result = driver(
+        Fx { t_end: 4000.0, ..f },
+        Box::new(OverprovisionFallback::with_params(
+            true,
+            ReplaceAt::Notice,
+            OpfParams {
+                rebalance_drain_timeout_s: 1e-15,
+                ..hedge()
+            },
+        )),
+    )
+    .run();
+    let err = result.err().expect("rounded drain timeout must fail");
+    assert!(err.starts_with("policy error: OPF DrainTimeout("), "{err}");
+    assert!(
+        err.ends_with("at 3600 must be finite and later than 3600"),
+        "{err}"
+    );
+}
+
+#[test]
+fn opf_cooldown_delays_first_probe_only() {
+    let mut f = fallback_fixture(vec![], vec![]);
+    f.availability = Some(Box::new(ScriptedLaunch {
+        refuses: vec![(Market::Spot, 10.0, 50.0)],
+        ..Default::default()
+    }));
+    let d = run(
+        f,
+        OpfParams {
+            rebalance_cooldown_s: 15.0,
+            ..hedge()
+        },
+    );
+    // The first probe at 45 is refused. The next is 20 seconds later, without another cooldown.
+    assert_eq!(launch_rows(&d), [(1, 10.0), (2, 65.0)]);
+    let refused: Vec<_> = d
+        .instance_events()
+        .iter()
+        .filter(|e| e.kind == "launch_unavailable")
+        .map(|e| e.t)
+        .collect();
+    assert_eq!(refused, [10.0, 45.0]);
+}
+
 /// Test 26(iii). A refused probe and a budget-deferred probe both advance by 180 seconds.
 #[test]
 fn opf_probe_refusal_and_deferral_rearm_at_fixed_interval() {
@@ -904,13 +958,14 @@ fn opf_kill_during_prespin_adopts_without_retry() {
 /// Test 28. o's kill callback sees r's notice and first closes ownership of r.
 #[test]
 fn opf_simultaneous_fallback_kill_and_prespin_notice() {
-    let d = run(
+    let (d, p, _) = run_inspected(
         fallback_fixture(
             vec![ev(2, 31.0, od_pool(), 1.0), ev(3, 31.0, spot_pool(), 1.0)],
             vec![(3, 120.0)],
         ),
         hedge(),
     );
+    p.lock().unwrap().assert_no_recovery_bookkeeping();
     assert_eq!(
         transitions(&d),
         [

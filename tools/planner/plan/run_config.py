@@ -334,6 +334,10 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
         "environment": cell.ff_env_section() if ff else cell.env_section(),
         "runs": {"artifacts": dict(spec["runs"].get("artifacts") or {})},
     }
+    if "pricing" in cfg["environment"]:
+        pricing = cfg["environment"].pop("pricing")
+        if pricing not in ("discount", {"model": "discount"}):
+            cfg["pricing"] = {"model": pricing} if isinstance(pricing, str) else pricing
     if "policy_params" in cand.table:
         # run.v2 [policy] (IL patch 8 migration policies).
         cfg["policy"] = dict(cand.table["policy_params"], name=cand.table["policy"])

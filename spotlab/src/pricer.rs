@@ -451,8 +451,9 @@ mod tests {
         }))
         .unwrap();
         let spec = EngineSpec::new(config, Vec::new(), Vec::new());
-        let systems = Path::new("../third_party/aisim/python/aisim/src/aisim_core/systems");
-        let p = AisimPricer::from_spec_bytes(&spec.to_bincode().unwrap(), systems).unwrap();
+        let systems = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../third_party/aisim/python/aisim/src/aisim_core/systems");
+        let p = AisimPricer::from_spec_bytes(&spec.to_bincode().unwrap(), &systems).unwrap();
         assert!(format!("{p:?}").contains("cp_rows: false"));
         let mut p = p.with_cp_rows().unwrap();
         assert!(format!("{p:?}").contains("cp_rows: true"));

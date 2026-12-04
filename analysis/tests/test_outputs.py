@@ -317,7 +317,14 @@ def test_other_levels_and_outage(tmp_path):
 
 
 # ------------------------------------------------------------------------------ ff_rebill siblings
-PROVIDER = """[[instance_type]]
+PROVIDER = """schema = "provider.v2"
+[billing]
+rules = "aws_linux_v1"
+granularity_s = 1
+minimum_s = 60
+refund = { kind = "none" }
+
+[[instance_type]]
 name = "p5.48xlarge"
 gpus = 8
 on_demand_per_hour = 98.0

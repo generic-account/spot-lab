@@ -2057,7 +2057,7 @@
  "legacy_vectors": [
   {
    "id": "goldens_v2_ids",
-   "expect": "the run_id, env_id and candidate_id of all 13 goldens (spotlab/tests/golden/*/manifest.json) reproduce under run.v2"
+   "expect": "the run_id, env_id and candidate_id of all 14 goldens (spotlab/tests/golden/*/manifest.json) reproduce under run.v2"
   },
   {
    "id": "legacy_g6e_schedule",

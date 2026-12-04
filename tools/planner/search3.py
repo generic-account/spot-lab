@@ -306,8 +306,6 @@ def apply_dominance(shapes: List[Shape], spec: dict, types: Dict[str, C.Instance
     weight-source rate, a strictly lower on-demand (hence spot: one discount per cell) price,
     and the cell's per_type_hazard_ratio is equal."""
     log: List[str] = []
-    if not equal_hazard_ratio(spec):
-        return log
     ok = [s for s in shapes if s.result.ok]
 
     def sig(s: Shape):

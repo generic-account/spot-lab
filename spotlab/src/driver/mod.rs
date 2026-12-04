@@ -2269,6 +2269,14 @@ impl Driver {
         if let Some(e) = errors.into_iter().next() {
             return Err(format!("policy error: {e}"));
         }
+        #[cfg(test)]
+        if pname == "overprovision_fallback" {
+            for action in &actions {
+                if let Action::Timer(t, tag) = action {
+                    assert!(*t > self.now, "OPF armed timer {tag} at {t}, now is {}", self.now);
+                }
+            }
+        }
         // Run outputs v1 (write-only): one `policy_action` row per action applied.
         let ev = self.cause_of(subject).1;
         for a in &actions {

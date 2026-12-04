@@ -1,0 +1,7 @@
+{"details":{"pool":"p5.48xlarge|us-east-1a|spot","severity":{"kind":"fraction","value":1.0},"unavailable_s":null,"window":{"d_s":3600.0,"end1_s":3650.0,"end_s":3650.0,"outcome":"opened","set":"pooled","start_s":20.0,"u":0.5498436173534448}},"event_id":5,"instance":null,"kind":"pool_event","t_s":20.0}
+{"details":{"deadline_s":50.0,"lead_s":30.0},"event_id":5,"instance":0,"kind":"notice","t_s":20.0}
+{"details":{"attempt":0,"cause_instance":0,"key_ns":"active:aggregated","pool":"p5.48xlarge|us-east-1a|spot","reason":"window","retry_at_s":200.0,"slot":1,"until_s":3650.0,"window_event_id":5},"event_id":5,"instance":null,"kind":"launch_unavailable","t_s":20.0}
+{"details":{"cause_instance":0,"pool":"p5.48xlarge|us-east-1a|on_demand","slot":1,"standby":false},"event_id":5,"instance":2,"kind":"launch","t_s":20.0}
+{"details":{"pool":"p5.48xlarge|us-east-1a|spot","severity":{"kind":"fraction","value":1.0},"unavailable_s":null,"window":{"open_until_s":3650.0,"outcome":"suppressed"}},"event_id":6,"instance":null,"kind":"pool_event","t_s":40.0}
+{"details":{"standby":false},"event_id":null,"instance":2,"kind":"ready_join","t_s":42.46976744186046}
+{"details":{"age_s":3651.0},"event_id":5,"instance":0,"kind":"kill","t_s":50.0}

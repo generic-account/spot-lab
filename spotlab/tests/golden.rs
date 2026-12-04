@@ -9,6 +9,7 @@
 //!   compares it with the goldens.
 //! * `golden_capture` (`#[ignore]`, run once, by `tools/goldens/capture.sh`): rewrites the
 //!   goldens. Refuses a dirty or unknown commit unless `GOLDEN_ALLOW_DIRTY=1`.
+//!   `GOLDEN_ONLY=<name>` verifies and preserves the other fixtures and the collection anchor.
 //!
 //! Per fixture, the run uses the real binary, from the repo root (fixture paths are
 //! repo-relative): `summary.json`, `instances.jsonl`, `instance_events.jsonl`, `manifest.json`
@@ -42,6 +43,7 @@ const FIXTURES: &[&str] = &[
     "spec_decode",
     "kv_preemption",
     "event_conditioned",
+    "avail_windows",
 ];
 
 /// Legacy per-unit artifacts, stored as written (zstd).
@@ -223,27 +225,57 @@ fn capture_one(name: &str, dst: &Path) -> (f64, u64, String, Value) {
 #[ignore = "rewrites the goldens; run once via tools/goldens/capture.sh"]
 fn golden_capture() {
     let root = golden_root();
+    let metadata = root.join("GOLDEN.json");
+    let prev = metadata.exists().then(|| json_file(&metadata));
+    let only = std::env::var_os("GOLDEN_ONLY").map(|name| {
+        name.into_string()
+            .expect("GOLDEN_ONLY must be a UTF-8 fixture name")
+    });
+    let names = match only.as_deref() {
+        Some(name) => {
+            let index = FIXTURES
+                .iter()
+                .position(|&f| f == name)
+                .unwrap_or_else(|| panic!("unknown GOLDEN_ONLY fixture {name:?}"));
+            let previous = prev
+                .as_ref()
+                .expect("single-fixture capture needs GOLDEN.json");
+            check_other_goldens(name, previous);
+            &FIXTURES[index..=index]
+        }
+        None => FIXTURES,
+    };
+
+    // Stage capture before updating the checked-in files.
+    let stage = tmp("capture");
     let mut fixtures = BTreeMap::new();
     let mut source = String::new();
     let mut il_patches = Value::Null;
-    for name in FIXTURES {
-        // The commit compiled into the binary (SPOTLAB_GIT_SHA) is the goldens' source.
-        let (wall, bytes, commit, patches) = capture_one(name, &root.join(name));
+    for &name in names {
+        let (wall, bytes, commit, patches) = capture_one(name, &stage.join(name));
+        let clean = !commit.ends_with("-dirty") && commit != "unknown";
+        assert!(
+            clean || std::env::var("GOLDEN_ALLOW_DIRTY").as_deref() == Ok("1"),
+            "capture from a clean commit (binary reports {commit:?}); GOLDEN_ALLOW_DIRTY=1 overrides"
+        );
         eprintln!("{name}: {wall:.2} s, {bytes} B");
         let wall = (wall * 100.0).round() / 100.0;
-        fixtures.insert(name.to_string(), json!({ "wall_s": wall, "bytes": bytes }));
+        fixtures.insert(
+            name,
+            json!({ "wall_s": wall, "bytes": bytes, "source_commit": commit }),
+        );
         (source, il_patches) = (commit, patches);
     }
-    let clean = !source.ends_with("-dirty") && source != "unknown";
-    assert!(
-        clean || std::env::var_os("GOLDEN_ALLOW_DIRTY").is_some(),
-        "capture from a clean commit (binary reports {source:?}); GOLDEN_ALLOW_DIRTY=1 overrides"
-    );
-    // Recapture history: kept across captures; `GOLDEN_RECAPTURE_REASON` (why the simulation's
-    // results changed) and `GOLDEN_RECAPTURE_MOVED` (comma-separated fixtures) append an entry.
-    let prev = std::fs::read(root.join("GOLDEN.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    if let Some(name) = only.as_deref() {
+        let mut g = prev.unwrap();
+        g["fixtures"][name] = fixtures.remove(name).unwrap();
+        install_capture(&stage, &root, name);
+        std::fs::write(metadata, serde_json::to_string_pretty(&g).unwrap() + "\n").unwrap();
+        std::fs::remove_dir_all(stage).unwrap();
+        return;
+    }
+
+    // Recapture history: kept across full captures.
     let mut history = prev
         .as_ref()
         .and_then(|p| p["recaptures"].as_array().cloned())
@@ -271,8 +303,86 @@ fn golden_capture() {
         "fixtures": fixtures,
         "recaptures": history,
     });
-    std::fs::write(root.join("GOLDEN.json"), serde_json::to_string_pretty(&g).unwrap() + "\n")
+    for &name in names {
+        install_capture(&stage, &root, name);
+    }
+    std::fs::write(metadata, serde_json::to_string_pretty(&g).unwrap() + "\n").unwrap();
+    std::fs::remove_dir_all(stage).unwrap();
+}
+
+fn install_capture(stage: &Path, root: &Path, name: &str) {
+    let dst = root.join(name);
+    if dst.exists() {
+        std::fs::remove_dir_all(&dst).unwrap();
+    }
+    std::fs::rename(stage.join(name), &dst)
+        .or_else(|_| -> std::io::Result<()> {
+            // The temp directory and checkout can be on different filesystems.
+            std::fs::create_dir(&dst)?;
+            for entry in std::fs::read_dir(stage.join(name))? {
+                let entry = entry?;
+                std::fs::copy(entry.path(), dst.join(entry.file_name()))?;
+            }
+            Ok(())
+        })
         .unwrap();
+}
+
+fn check_other_goldens(selected: &str, previous: &Value) {
+    let repo = repo();
+    let root = golden_root();
+    let others = || {
+        FIXTURES
+            .iter()
+            .copied()
+            .filter(move |&name| name != selected)
+    };
+    for name in others() {
+        assert!(
+            previous["fixtures"].get(name).is_some(),
+            "missing metadata for {name}"
+        );
+        let paths = [root.join(name), fixture_path(name)];
+        let status = Command::new("git")
+            .current_dir(&repo)
+            .args(["status", "--porcelain", "--untracked-files=all", "--"])
+            .args(&paths)
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success() && status.stdout.is_empty(),
+            "{name}: other fixture must be byte-identical to HEAD: {}{}",
+            String::from_utf8_lossy(&status.stdout),
+            String::from_utf8_lossy(&status.stderr)
+        );
+
+        let artifacts: BTreeSet<_> = std::fs::read_dir(&paths[0])
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .chain([paths[1].clone()])
+            .collect();
+        for path in artifacts {
+            let relative = path.strip_prefix(&repo).unwrap().to_str().unwrap();
+            let blob = Command::new("git")
+                .current_dir(&repo)
+                .args(["cat-file", "blob", &format!("HEAD:{relative}")])
+                .output()
+                .unwrap();
+            assert!(
+                blob.status.success() && std::fs::read(&path).unwrap() == blob.stdout,
+                "{relative}: other fixture must be byte-identical to HEAD"
+            );
+        }
+    }
+
+    for name in others() {
+        let dir = tmp(&format!("verify-{name}"));
+        let fresh = dir.join("run");
+        run_fixture(name, &fresh);
+        let errors = compare(name, &root.join(name), &fresh);
+        assert!(errors.is_empty(), "{name}: {}", errors.join("\n"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -424,7 +424,7 @@ fn legacy_vectors() {
         }
         count += 1;
     }
-    assert_eq!(count, 13);
+    assert_eq!(count, 14);
 
     let vector = f["legacy_vectors"]
         .as_array()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import logging
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,6 +15,7 @@ from .. import search3 as S3
 from .. import speculation as SP
 from ..feasibility import VLLM_DEFAULT, Context, RoleChoice, RoleResult, check_pair, check_role
 from ..ids import canonical_json, id_of
+from ..legacy_pricing import legacy_ineligibility, read_provider
 from .common import MIGRATION_MODES, MIGRATION_PARAMS, OPF_PARAMS, POLICY_PARAMS, Options, PlanError, REPLACE_AT, REPLACE_AT_POLICIES, _as_list, resolve
 
 
@@ -291,8 +293,14 @@ def shape_table(spec: dict, ctx: Context) -> Tuple[List[S3.Shape], List[str]]:
     variants = S3.variant_names(spec, ctx.model_entry)
     profiles = S3.as_list(spec["search"].get("concurrency", [VLLM_DEFAULT]))
     shapes = S3.enumerate_shapes(spec, ctx, variants, profiles)
-    log = S3.apply_dominance(shapes, spec, ctx.types)
-    return shapes, log
+    provider = read_provider(ctx.provider_path or ctx.root / spec["provider"])
+    reason = legacy_ineligibility(spec, provider)
+    if reason is None and not S3.equal_hazard_ratio(spec):
+        reason = "per-type hazard ratios differ"
+    if reason is not None:
+        logging.getLogger(__name__).warning("dominance_disabled: %s", reason)
+        return shapes, []
+    return shapes, S3.apply_dominance(shapes, spec, ctx.types)
 
 
 def _v3_role_choice(sh: S3.Shape, replicas: int, sf: float, standby: int) -> RoleChoice:
@@ -473,7 +481,8 @@ def build_context(spec: dict, opts: Options) -> Context:
     if spec["model"] not in reg["models"]:
         raise PlanError(f"model {spec['model']!r} not in tools/planner/registry.toml")
     entry = reg["models"][spec["model"]]
-    types = C.load_provider(resolve(opts, spec["provider"]))
+    provider_path = resolve(opts, spec["provider"])
+    types = C.load_provider(provider_path)
     il = C.load_il_model(resolve(opts, entry["il_toml"]))
     cov_paths = opts.coverage
     if cov_paths is None:
@@ -488,7 +497,8 @@ def build_context(spec: dict, opts: Options) -> Context:
         p = p if p.is_absolute() else opts.data_root / p
         draft_cfg = json.loads(p.read_text()) if p.exists() else None
     ctx = Context(opts.root, types, il, entry, cov, spec["timing"], wl, reg, il_hardware_mode=opts.il_hardware,
-                  speculation=dict(spec.get("speculation") or {}), eagle3_draft_config=draft_cfg)
+                  speculation=dict(spec.get("speculation") or {}), eagle3_draft_config=draft_cfg,
+                  provider_path=provider_path)
     if spec.get("_v3"):
         ctx.v3 = True
         if entry.get("variants"):

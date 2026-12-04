@@ -208,7 +208,7 @@ def test_legacy_vectors(binary, tmp_path):
     assert FIXTURE["legacy_vectors"][0]["id"] == "goldens_v2_ids"
     root = ROOT / "spotlab/tests/golden"
     manifests = sorted(root.glob("*/manifest.json"))
-    assert len(manifests) == 13
+    assert len(manifests) == 14
     for manifest in manifests:
         path = root / "fixtures" / (manifest.parent.name + ".toml")
         result = json.loads(subprocess.check_output([binary, "identity", path], cwd=ROOT))

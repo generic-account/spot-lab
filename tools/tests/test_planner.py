@@ -2,6 +2,8 @@
 import json
 import math
 import shutil
+import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -983,3 +985,40 @@ def test_dp_attention_spec_from_coverage_proxy():
     assert r.derived["spec_sha"] == "abc.adp8" and r.derived["coverage_proxy"] == "tp_attention"
     assert r.derived["fit_source"] == "il_toml_dp_attention"
     assert check_role(rc(tp=8, ep=8, replicas=1), moe).derived["spec_sha"] == "abc"
+
+
+@pytest.mark.parametrize("model", ["discount", "trace"])
+def test_event_conditioned_pricing_config(tmp_path, model):
+    spec = _fail_spec(tmp_path)
+    spec.write_text(spec.read_text().replace(
+        'modes = ["failure_free", "long_horizon", "event_conditioned"]',
+        'modes = ["event_conditioned"]',
+    ).replace('[environment]', f'[environment]\npricing = {{model = "{model}"}}'))
+    out = tmp_path / "plan"
+    P.plan(spec, _opts(out))
+    arms = {}
+    for line in (out / "plan.jsonl").read_text().splitlines():
+        row = json.loads(line)
+        assert row["mode"] == "event_conditioned"
+        arms.setdefault(row["meta"]["pair"]["arm"], out / row["toml"])
+    assert arms.keys() == {"base", "event"}
+    for path in arms.values():
+        cfg = tomllib.loads(path.read_text())
+        assert "pricing" not in cfg["environment"]
+        if model == "discount":
+            assert "pricing" not in cfg
+        else:
+            assert cfg["pricing"] == {"model": "trace"}
+
+    binary = ROOT / "bin/spotlab-run"
+    if not binary.exists():
+        pytest.skip("spotlab-run not built")
+    for path in arms.values():
+        result = subprocess.run([binary, "identity", path], cwd=ROOT, capture_output=True, text=True)
+        if model == "discount":
+            assert result.returncode == 0, result.stderr
+        else:
+            # The emitted `[pricing]` table reaches R1's typed pricing loader, which rejects a trace
+            # model without the price inputs (and t0_utc) that P3b will supply.
+            assert result.returncode != 0 and "[pricing]" in result.stderr, result.stderr
+            assert "rows" in result.stderr or "t0_utc" in result.stderr, result.stderr

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from functools import cache
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -12,12 +13,19 @@ import tomli_w
 from .. import search3 as S3
 from ..feasibility import Context
 from ..ids import id_of, identity_batch, rep_seed, snapshot_inputs, split_of
+from ..legacy_pricing import read_provider, rebill_eligible
 from .common import MODES, Options, PlanError, load_spec, options_dict, spec_hash
 from .candidates import Candidate, build_context, enumerate_candidates, shape_table
 from .reduction import apply_reduction, dedup_on_demand, ff_rebill_groups
 from .cells import Cell, burstiness_B, expand_cells, mark_headline, refund_horizon_s, resolve_t_end, robustness_cells
 from .frontier import Frontier
 from .run_config import HAZARD_FREE_PROCESSES, PlannedRun, ec_k_set, ec_t0, ensure_refstats, pd_per_instance_note, run_config
+
+
+def _merge_ff_eligibility(meta: dict, other: dict) -> None:
+    if meta.get("ff_rebill_eligible") is False or other.get("ff_rebill_eligible") is False:
+        meta["ff_rebill_eligible"] = False
+        meta.pop("ff_siblings", None)
 
 
 def resolve_run_identities(runs: Dict[str, PlannedRun], opts: Options) -> None:
@@ -33,6 +41,9 @@ def resolve_run_identities(runs: Dict[str, PlannedRun], opts: Options) -> None:
         for r, ids in zip(semantic, resolved, strict=True):
             key = ids["run_id"]
             if key in runs:
+                if (runs[key].meta.get("ff_rebill_eligible", True)
+                        != r.meta.get("ff_rebill_eligible", True)):
+                    raise PlanError(f"conflicting ff_rebill_eligible for run identity {key}")
                 runs[key].meta.setdefault("also_cells", []).extend(
                     [r.meta.get("paired_cell"), *r.meta.get("also_cells", [])])
             else:
@@ -152,6 +163,7 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
         if k not in runs:
             runs[k] = PlannedRun(k, status, reason, cfg, meta)
         else:  # identical config from another cell (e.g. failure-free shared across hazards)
+            _merge_ff_eligibility(runs[k].meta, meta)
             runs[k].meta.setdefault("also_cells", []).append(meta.get("paired_cell"))
 
     def base_meta(cand, cell, mode, rep):
@@ -166,9 +178,26 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                 **({"frontier": cell.load} if cell.load is not None else {})}
 
     ff_rep, ff_sibs = ff_rebill_groups(spec, feasible) if (v3 and spec["search"].get("ff_rebill")) else ({}, {})
+    provider_for_cell = cache(read_provider)
+    rebill_by_ff_cell = {}
+    if ff_rep and "failure_free" in modes:
+        for cell in all_cells:
+            if cell.alt:
+                continue
+            ff_cell = cell.ff_key(cell.t_end_s)
+            if rebill_by_ff_cell.get(ff_cell) is False:
+                continue
+            resolved = dict(spec, **cell.sections(False))
+            resolved.pop("robustness", None)
+            resolved.pop("pricing", None)  # expand_cells moved the axis into the resolved environment
+            rebill_by_ff_cell[ff_cell] = rebill_eligible(resolved, provider_for_cell(cell.provider))
     ec = (spec["runs"].get("event_conditioned") or {}) if "event_conditioned" in modes else {}
     h_rec = float(ec.get("h_rec_s", 3600))
     for cell in all_cells:
+        # Failure-free projections can alias across availability cells. Apply the conservative
+        # decision to every alias before suppression so even headline-only siblings get real runs.
+        ff_cell = cell.ff_key(cell.t_end_s)
+        rep_of_cell = ff_rep if rebill_by_ff_cell.get(ff_cell) else {}
         ec_here = "event_conditioned" in modes and (
             not cell.alt or (cell.availability_bracket and cell.alt.startswith(("availability=", "unavailable_scale="))))
         if ec_here and cell.availability_p90_s is not None and "unavailable" in cell.environment:
@@ -178,20 +207,23 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
         for cand in feasible:
             in_scope = cand.scope != "headline" or bool(cell.headline)
             ff_here = in_scope or frontier is not None
-            if ff_rep:
+            if rep_of_cell:
                 # Lever 1 (search-v3 §3.10): one failure-free run per serving group, planned on
                 # its representative when any member is in scope at this cell.
-                ff_here = ff_rep.get(cand.key) == cand.key and any(
+                ff_here = rep_of_cell.get(cand.key) == cand.key and any(
                     frontier is not None or m.scope != "headline" or bool(cell.headline)
                     for m in ff_sibs[cand.key] + [cand])
             if "failure_free" in modes and not cell.alt and ff_here:
                 for rep in reps:
                     cfg = run_config(spec, cand, cell, "failure_free", rep, universe, opts, cell.t_end_s)
                     m = base_meta(cand, cell, "failure_free", rep)
-                    m.update(cell=cell.ff_key(cell.t_end_s), paired_cell=cell.key if failure_modes else "",
-                             axes={k: v for k, v in cell.axes.items() if not k.startswith("environment.") or k == "environment.discount"})
-                    if ff_rep:
+                    m.update(cell=ff_cell, paired_cell=cell.key if failure_modes else "",
+                             axes={k: v for k, v in cell.axes.items() if not k.startswith("environment.")
+                                   or k in ("environment.discount", "environment.pricing")})
+                    if rep_of_cell:
                         m["ff_siblings"] = [{"candidate_key": x.key, "table": x.table} for x in ff_sibs[cand.key]]
+                    elif ff_rep:
+                        m["ff_rebill_eligible"] = False
                     add(cfg, m)
             if not in_scope:
                 continue
@@ -234,6 +266,7 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                             cfg["split"] = split
                             cfg["windows"]["t_warm_s"] = float(window[0])
                             cfg["environment"] = cell.ff_env_section() if arm == "base" else cell.ec_env_section(k, j, t0)
+                            pricing = cfg["environment"].pop("pricing", None)
                             if arm == "event" and age_file is not None:
                                 cfg["environment"]["process"]["age_file"] = str(age_file)
                             pair = {"pair_id": pair_id, "arm": arm, "k": int(k), "t0_index": int(j), "t0_s": float(t0),
@@ -246,7 +279,8 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                             if cell.availability_bracket and arm == "event":
                                 if "unavailable" in cfg["environment"]:
                                     m["availability_trigger"] = cell.availability_trigger
-                                m["ec_key"] = id_of({"base": cell.ec_base_key, "environment": cfg["environment"]})
+                                ec_env = cfg["environment"] if pricing is None else dict(cfg["environment"], pricing=pricing)
+                                m["ec_key"] = id_of({"base": cell.ec_base_key, "environment": ec_env})
                             if age_file is not None:
                                 m["refstats"] = str(age_file)
                             if ec_unsupported:
