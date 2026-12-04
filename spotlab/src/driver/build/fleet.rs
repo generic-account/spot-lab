@@ -205,3 +205,64 @@ pub fn pool_counts(slots: &[InstanceSlot]) -> BTreeMap<PoolKey, u32> {
     }
     m
 }
+
+/// Install the resolved spot pricing policy before the driver can bill any instance.
+pub(super) fn set_pricing(
+    cfg: &RunConfig,
+    base: &Path,
+    provider: &mut ProviderModel,
+    universe: &[PoolKey],
+    warm_fleet: &BTreeMap<PoolKey, u32>,
+) -> Result<(), String> {
+    use super::super::config::PricingConfig;
+    use spotlab_core::provider::{price_timestamp, PoolConstant, PriceMetadata, Trace};
+    use spotlab_core::CatalogPricing;
+
+    let Some(config) = &cfg.pricing else { return Ok(()) };
+    if matches!(config, PricingConfig::Discount) {
+        return Ok(());
+    }
+    let catalog = CatalogPricing::new(provider.catalog.clone(), cfg.environment.discount)
+        .map_err(|e| e.to_string())?;
+    // Include actual fleet pools even when the caller supplied a universe.
+    let mut pools: Vec<_> = universe
+        .iter()
+        .chain(warm_fleet.keys())
+        .filter(|pool| pool.market == Market::Spot)
+        .collect();
+    pools.sort_unstable();
+    pools.dedup();
+    provider.pricing = match config {
+        PricingConfig::Discount => unreachable!(),
+        PricingConfig::PoolConstant { spot_usd_per_hour, meta, quantize, .. } => {
+            let az_map = if let Some(meta) = meta {
+                let meta = PriceMetadata::load(&resolve(base, meta))?;
+                if quantize.is_some_and(|clock| clock != meta.clock) {
+                    return Err("pricing.quantize disagrees with price metadata clock".into());
+                }
+                meta.az_map
+            } else {
+                BTreeMap::new()
+            };
+            let price = PoolConstant::new(catalog, spot_usd_per_hour, az_map)?;
+            for pool in pools {
+                price.check_pool(pool)?;
+            }
+            Arc::new(price)
+        }
+        PricingConfig::Trace { rows, meta, coverage, quantize } => {
+            let price = Trace::load(
+                catalog, &resolve(base, rows),
+                PriceMetadata::load(&resolve(base, meta))?,
+                &resolve(base, coverage),
+                price_timestamp(cfg.t0_utc.as_deref().ok_or("trace pricing requires t0_utc")?)?,
+                *quantize,
+            )?;
+            for pool in pools {
+                price.check_pool(pool, (0.0, cfg.windows.t_end_s))?;
+            }
+            Arc::new(price)
+        }
+    };
+    Ok(())
+}

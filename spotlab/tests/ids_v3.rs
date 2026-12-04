@@ -500,3 +500,186 @@ fn speculation_acceptance_is_execution_identity() {
     assert_eq!(first.candidate_id, second.candidate_id);
     assert_ne!(first.run_id, second.run_id);
 }
+
+#[test]
+fn pricing_input_mutations_and_start_grouping() {
+    let f = fixture();
+    let scratch = Scratch::new("pricing-identity");
+    let root = &scratch.0;
+    let op = |path: Json, value: Json| json!({"op": "set", "path": path, "value": value});
+    let pricing = json!({
+        "model": "trace", "quantize": "utc_hour",
+        "rows": {"input_ref": "price/spot.jsonl"},
+        "meta": {"input_ref": "price/spot.meta.json"},
+        "coverage": {"input_ref": "price/spot.coverage.json"},
+    });
+    let mut ops = vec![
+        op(json!(["pricing"]), pricing),
+        op(json!(["t0_utc"]), json!("2026-12-04T09:59:40Z")),
+    ];
+    for path in ["spot.jsonl", "spot.meta.json", "spot.coverage.json"] {
+        write(&root.join("price").join(path), "original");
+    }
+    let resolve = |text: &str| identify(text, root, &mut ContentCache::default());
+    let text = materialize(&f, "pd", &ops, root);
+    let baseline = resolve(&text).unwrap();
+    for (id, field, file) in [
+        ("price_rows_edit", "rows", "spot.jsonl"),
+        ("price_meta_sidecar_edit", "meta", "spot.meta.json"),
+        ("price_coverage_edit", "coverage", "spot.coverage.json"),
+    ] {
+        let path = root.join("price").join(file);
+        let key = format!("pricing.{field}");
+        assert_eq!(baseline.inputs[&key]["kind"], "file", "{id}");
+        assert_eq!(baseline.r["pricing"][field], baseline.inputs[&key], "{id}");
+        write(&path, "updated");
+        assert_eq!(resolve(&text).unwrap_err(), format!("input_digest_mismatch: {key}"), "{id}");
+        let updated = resolve(&materialize(&f, "pd", &ops, root)).unwrap();
+        assert_ne!(updated.run_id, baseline.run_id, "{id}");
+        assert_ne!(updated.env_id, baseline.env_id, "{id}");
+        assert_eq!(updated.candidate_id, baseline.candidate_id, "{id}");
+        write(&path, "original");
+    }
+    ops[1] = op(json!(["t0_utc"]), json!("2026-12-04T05:00:40-05:00"));
+    let shifted = resolve(&materialize(&f, "pd", &ops, root)).unwrap();
+    assert_eq!(shifted.r["t0_utc"], "2026-12-04T10:00:40Z");
+    assert_ne!(shifted.run_id, baseline.run_id);
+    assert_eq!(shifted.env_id, baseline.env_id);
+    assert_eq!(shifted.candidate_id, baseline.candidate_id);
+    ops.push(json!({"op": "relocate_all_inputs", "prefix": "relocated/"}));
+    let relocated = resolve(&materialize(&f, "pd", &ops, root)).unwrap();
+    assert_eq!(relocated.run_id, shifted.run_id);
+    assert_eq!(relocated.env_id, shifted.env_id);
+    assert_eq!(relocated.r, shifted.r);
+}
+
+#[test]
+fn run_v3_pricing_reaches_bill_and_manifest() {
+    let f = fixture();
+    let scratch = Scratch::new("pricing-execution");
+    let root = &scratch.0;
+    write(&root.join("spot.jsonl"), concat!(
+        "{\"pool_type\":\"p5.48xlarge\",\"zone\":\"use1-az1\",\"t_s\":-3600,\"usd_per_hour\":3600}\n",
+        "{\"pool_type\":\"p5.48xlarge\",\"zone\":\"use1-az1\",\"t_s\":-60,\"usd_per_hour\":7200}\n"
+    ));
+    write(&root.join("spot.meta.json"), json!({
+        "schema": "prices.spot.v1", "t0_utc": "2026-12-04T10:00:00Z", "clock": "utc_hour",
+        "currency": "USD", "unit": "per_instance_hour", "az_map": {"us-east-1a": "use1-az1"},
+    }).to_string());
+    write(&root.join("spot.coverage.json"), json!({
+        "schema": "prices.coverage.v1", "coverage": [{
+            "pool_type": "p5.48xlarge", "zone": "use1-az1",
+            "intervals": [{"start_s": -3600, "end_s": 86400, "end_inclusive": false}],
+        }],
+    }).to_string());
+    let pricing = [
+        json!({"model": "trace", "quantize": "utc_hour",
+            "rows": {"input_ref": "spot.jsonl"}, "meta": {"input_ref": "spot.meta.json"},
+            "coverage": {"input_ref": "spot.coverage.json"}}),
+        json!({"model": "pool_constant", "spot_usd_per_hour": {"p5.48xlarge|use1-az1": 10800.0},
+            "rows": {"input_ref": "spot.jsonl"}, "meta": {"input_ref": "spot.meta.json"},
+            "coverage": {"input_ref": "spot.coverage.json"}}),
+    ];
+    for (pricing, expected_gross) in pricing.into_iter().zip([80.0, 150.0]) {
+        let model = pricing["model"].as_str().unwrap().to_owned();
+        let text = materialize(&f, "pd", &[
+            json!({"op": "set", "path": ["pricing"], "value": pricing}),
+            json!({"op": "set", "path": ["t0_utc"], "value": "2026-12-04T09:59:40Z"}),
+        ], root);
+        let id = identify(&text, root, &mut ContentCache::default()).unwrap();
+        write(&root.join("run.toml"), text);
+        let out = root.join(&model);
+        let result = Command::new(env!("CARGO_BIN_EXE_spotlab-run"))
+            .current_dir(root)
+            .args(["--outputs", "standard", "run.toml", &model])
+            .output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let manifest: Json = serde_json::from_slice(&fs::read(out.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["run_id"], id.run_id);
+        assert_eq!(manifest["components"]["provider"]["pricing"], id.r["pricing"]);
+        assert_eq!(manifest["components"]["provider"]["input_digests"]["pricing.meta"], id.inputs["pricing.meta"]["sha256"]);
+        let instances = fs::read_to_string(out.join("instances.jsonl")).unwrap();
+        let victim = instances.lines().map(|line| serde_json::from_str::<Json>(line).unwrap())
+            .find(|row| row["kill_cause"] == "capacity").unwrap();
+        assert_eq!(victim["ended_s"], 50.0);
+        assert_eq!(victim["bill"]["total"], expected_gross);
+    }
+}
+
+fn pricing_manifest(root: &Path, name: &str, text: &str) -> Json {
+    write(&root.join("run.toml"), text);
+    let result = Command::new(env!("CARGO_BIN_EXE_spotlab-run"))
+        .current_dir(root)
+        .args(["--outputs", "minimal", "run.toml", name])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    serde_json::from_slice(&fs::read(root.join(name).join("manifest.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn on_demand_only_universe_needs_no_spot_rates() {
+    let f = fixture();
+    let scratch = Scratch::new("pricing-on-demand");
+    let root = &scratch.0;
+    let text = materialize(
+        &f,
+        "pd",
+        &[
+            json!({"op": "set", "path": ["candidate", "prefill", "spot_fraction"], "value": 0.0}),
+            json!({"op": "set", "path": ["pool_universe"], "value": ["p5.48xlarge|us-east-1a|on_demand"]}),
+            json!({"op": "set", "path": ["environment", "process"], "value": {"name": "scripted", "events": []}}),
+            json!({"op": "set", "path": ["pricing"], "value": {"model": "pool_constant", "spot_usd_per_hour": {}}}),
+        ],
+        root,
+    );
+    let manifest = pricing_manifest(root, "on-demand", &text);
+    assert_eq!(manifest["components"]["provider"]["pricing"]["model"], "pool_constant");
+}
+
+#[test]
+fn identity_rejects_invalid_pool_constant_entries() {
+    let f = fixture();
+    let scratch = Scratch::new("pricing-invalid");
+    let root = &scratch.0;
+    let base = materialize(&f, "pd", &[], root);
+    for (key, rate, expected) in [
+        ("bad_key", "1.0", "invalid spot price pool key"),
+        ("p5.48xlarge|use1-az1", "-5.0", "invalid spot rate"),
+        ("p5.48xlarge|use1-az1", "inf", "invalid spot rate"),
+    ] {
+        let text = format!(
+            "{base}\n[pricing]\nmodel = \"pool_constant\"\nspot_usd_per_hour = {{ \"{key}\" = {rate} }}\n"
+        );
+        let error = identify(&text, root, &mut ContentCache::default()).unwrap_err();
+        assert!(error.contains(expected), "{key} = {rate}: {error}");
+    }
+}
+
+#[test]
+fn pricing_manifest_uses_canonical_identity_and_omits_empty_digests() {
+    let f = fixture();
+    let scratch = Scratch::new("pricing-manifest");
+    let root = &scratch.0;
+    let base = materialize(&f, "pd", &[], root);
+    let omitted = pricing_manifest(root, "omitted", &base);
+    let discount_text = format!("{base}\n[pricing]\nmodel = \"discount\"\n");
+    let discount = pricing_manifest(root, "discount", &discount_text);
+    assert_eq!(omitted["run_id"], discount["run_id"]);
+    assert_eq!(omitted["env_id"], discount["env_id"]);
+    assert_eq!(omitted["components"]["provider"], discount["components"]["provider"]);
+    assert!(discount["components"]["provider"].get("pricing").is_none());
+
+    let constant_text = format!(
+        "{base}\n[pricing]\nmodel = \"pool_constant\"\nspot_usd_per_hour = {{ \"p5.48xlarge|us-east-1a\" = 100.0 }}\n"
+    );
+    let id = identify(&constant_text, root, &mut ContentCache::default()).unwrap();
+    let constant = pricing_manifest(root, "constant", &constant_text);
+    let provider = &constant["components"]["provider"];
+    assert_eq!(provider.get("pricing"), id.r.get("pricing"));
+    assert!(provider.get("input_digests").is_none());
+}

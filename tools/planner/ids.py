@@ -147,6 +147,10 @@ def input_locations(cfg: dict) -> dict:
     candidate = cfg.get("candidate") or {}
     roles = [role for role in ("aggregated", "prefill", "decode") if role in candidate]
     is_v3 = cfg.get("schema") == "run.v3"
+    if is_v3:
+        pricing = cfg.get("pricing") or {}
+        for key in ("coverage", "meta", "rows"):
+            add(f"pricing.{key}", pricing, key)
     for prefix, table in [("engine", engine)] + [
         (f"engine.{role}", engine.get(role) or {}) for role in ("prefill", "decode")
     ]:

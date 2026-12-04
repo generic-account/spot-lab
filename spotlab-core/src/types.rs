@@ -615,6 +615,14 @@ pub enum LifecycleState {
     Ended,
 }
 
+/// Effective cause of an instance's termination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KillCause {
+    Capacity,
+    User,
+}
+
 /// Per-instance timeline; billing is a pure function of it (§7, arch §6.2).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Timeline {
@@ -627,6 +635,8 @@ pub struct Timeline {
     pub noticed: Option<(Time, Time)>,
     /// End time and initiator; may lie after the costed window (refund resolution).
     pub end: Option<(Time, Initiator)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_cause: Option<KillCause>,
     /// Event-conditioned runs: overrides `end − running_at` for refund eligibility only.
     pub refund_age_at_kill: Option<f64>,
 }

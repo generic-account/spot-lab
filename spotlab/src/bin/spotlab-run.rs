@@ -89,6 +89,21 @@ fn run(cfg_path: &Path, out: &Path, level: Level) -> Result<(), String> {
         m["run_id"] = json!(identity.run_id);
         m["env_id"] = json!(identity.env_id);
         m["candidate_id"] = json!(identity.candidate_id);
+        if let Some(pricing) = identity.r.get("pricing") {
+            m["components"]["provider"]["pricing"] = pricing.clone();
+            let input_digests: std::collections::BTreeMap<_, _> = identity
+                .inputs
+                .iter()
+                .filter(|(field, _)| field.starts_with("pricing."))
+                .map(|(field, input)| (field, &input["sha256"]))
+                .collect();
+            if !input_digests.is_empty() {
+                m["components"]["provider"]["input_digests"] = json!(input_digests);
+            }
+        }
+        if let Some(t0) = identity.r.get("t0_utc") {
+            m["components"]["provider"]["t0_utc"] = t0.clone();
+        }
     }
     // The timing model is a run property, not a commit: top level (analysis reads both).
     m["timing_model"] = json!(timing_model);

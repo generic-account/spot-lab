@@ -432,6 +432,7 @@ pub struct Driver {
     pub(crate) mig_stats: MigStats,
     /// Record P/D hand-off flows (flows.jsonl `handoff` lines; `artifacts.flows = "full"`).
     record_handoffs: bool,
+    record_kill_cause: bool,
     /// Ended P/D hand-off flows (IL patch 15), in end order, when recorded.
     pub(crate) handoff_flows: Vec<HandoffRec>,
     /// Run outputs v1 recorder: write-only, never read by the simulation (observe.rs).
@@ -539,6 +540,7 @@ impl Driver {
             mig_dispatching: false,
             mig_stats: MigStats::default(),
             record_handoffs: false,
+            record_kill_cause: false,
             handoff_flows: Vec::new(),
             obs: Observer::default(),
             window_refusals: BTreeMap::new(),

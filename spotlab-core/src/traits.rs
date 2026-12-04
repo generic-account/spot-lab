@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::types::{
     Bill, CoverageTotals, Endpoint, FailedInfo, InstanceId, InstanceSlot, InstanceView, LaunchDecision, LaunchKey,
-    LaunchOutcome, LaunchRequest, Market, MigrationId, MigrationReport, Notice, Outcome, Peek,
+    LaunchOutcome, LaunchRequest, MigrationId, MigrationReport, Notice, Outcome, Peek,
     PhysicalInstance, PolicyNote, PoolEvent, PoolKey, ProbeDeferrals, Role, RequestId, RequestProgress, RunningView, Time, WindowOutcome, WorkerRef,
 };
 use crate::workload::Release;
@@ -99,9 +99,14 @@ pub use crate::env::reference::reference_stats;
 
 // ---- provider --------------------------------------------------------------------------------
 
-/// Price per instance-second by type and market; may be time-varying.
+/// Price per instance-second by capacity pool; may be time-varying.
 pub trait Pricing: Send + Sync {
-    fn price_per_s(&self, instance_type: &str, m: Market, t: Time) -> f64;
+    fn price_per_s(&self, pool: &PoolKey, t: Time) -> f64;
+
+    /// First simulation time strictly after `t` at which the billed rate changes.
+    fn next_change_after(&self, _pool: &PoolKey, _t: Time) -> Option<Time> {
+        None
+    }
 }
 
 /// Provider billing rules (§5.3). Pure.

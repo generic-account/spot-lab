@@ -97,6 +97,10 @@ impl Inst {
         self.phys.timeline.push(t, LifecycleState::Ended);
         self.state = LifecycleState::Ended;
         self.phys.timeline.end = Some((t, init));
+        self.phys.timeline.kill_cause = Some(match kind {
+            EndKind::ProviderKill => spotlab_core::KillCause::Capacity,
+            EndKind::UserTerminate => spotlab_core::KillCause::User,
+        });
         self.end = Some((t, kind));
         self.gen += 1;
     }

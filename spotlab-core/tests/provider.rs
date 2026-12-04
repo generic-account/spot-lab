@@ -24,7 +24,7 @@ fn loads_providers_aws_toml() {
     assert_eq!(spec.billing.minimum_s, 60.0);
     assert_eq!(
         spec.billing.refund,
-        RefundSpec::ProviderKillWithin { horizon_s: 3600.0 }
+        RefundSpec::ProviderKillWithin { horizon_s: 3600.0, causes: None }
     );
     assert_eq!(spec.notice.lead_s, 120.0);
     assert_eq!(spec.notice.action, DeadlineAction::Terminate);
@@ -80,8 +80,8 @@ fn loads_providers_aws_toml() {
     // Pricing: spot = on-demand × (1 − 0.6).
     let od = model
         .pricing
-        .price_per_s("p5.48xlarge", Market::OnDemand, 0.0);
-    let spot = model.pricing.price_per_s("p5.48xlarge", Market::Spot, 0.0);
+        .price_per_s(&PoolKey::new("p5.48xlarge", "us-east-1a", Market::OnDemand).unwrap(), 0.0);
+    let spot = model.pricing.price_per_s(&PoolKey::new("p5.48xlarge", "us-east-1a", Market::Spot).unwrap(), 0.0);
     assert!((od * 3600.0 - 55.04).abs() < 1e-9);
     assert!((spot * 3600.0 - 55.04 * 0.4).abs() < 1e-9);
 
