@@ -108,9 +108,8 @@ pub fn auto_hardware(ty: &InstanceTypeSpec, eff: f64) -> Result<HardwareConfig, 
     Ok(hw)
 }
 
-/// The IL hardware of a role: `"auto"` ([`auto_hardware`]), a path to a `HardwareConfig` TOML
-/// (ends in `.toml`, resolved against `base`), or an IL catalog name. Its `gpus_per_node` must
-/// equal the instance's GPUs (IL nodes are instances).
+/// Resolves hardware for unit tests that supply a single spec string.
+#[cfg(test)]
 pub fn resolve_hardware(
     spec: &str,
     ty: &InstanceTypeSpec,
@@ -120,6 +119,9 @@ pub fn resolve_hardware(
     resolve_hardware_input(spec, spec.ends_with(".toml"), ty, base, eff)
 }
 
+/// The IL hardware of a role: `"auto"` ([`auto_hardware`]), a path to a `HardwareConfig` TOML
+/// (resolved against `base`), or an IL catalog name. Its `gpus_per_node` must equal the
+/// instance's GPUs (IL nodes are instances).
 pub(super) fn resolve_hardware_input(
     spec: &str,
     is_file: bool,

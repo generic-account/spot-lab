@@ -152,6 +152,7 @@ pub fn add_weight_source(engine: &Engine, throughput_bytes_per_s: f64) -> Result
 #[derive(Clone, Debug, PartialEq)]
 pub enum WeightLoad {
     /// A fixed duration, no flow (driver unit tests).
+    #[cfg(test)]
     Fixed { s: f64 },
     /// `fetches` `wl:` flows of `bytes` each (one replica's resident weights) from
     /// [`WEIGHT_SOURCE`] to the instance's replicas' GPUs (streaming: one per replica;
@@ -1976,6 +1977,7 @@ impl Driver {
             .unwrap()
             .set_state(t, LifecycleState::LoadingWeights);
         match load {
+            #[cfg(test)]
             WeightLoad::Fixed { s } => self.schedule_stage(id, Stage::LoadDone, t + s),
             WeightLoad::Flow {
                 bytes,
@@ -2059,6 +2061,7 @@ impl Driver {
         let i = &self.insts[&id];
         let deser = match &self.role_spec(i.role).unwrap().load {
             WeightLoad::Flow { deser_s, .. } => *deser_s,
+            #[cfg(test)]
             WeightLoad::Fixed { .. } => 0.0,
         };
         let t = self.now + deser;
