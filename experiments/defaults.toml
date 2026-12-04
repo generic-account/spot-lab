@@ -51,6 +51,22 @@ warm = 200.0
 cold = 900.0
 lifecycle_key = "deepseek_v4_flash_fp8_tp8"
 
+[lifecycle.init_s.by_model.gpt-oss-120b]
+default = 70.0
+low = 40.0
+high = 300.0
+warm = 70.0
+cold = 130.0
+lifecycle_key = "gpt_oss_120b_mxfp4_tp4"
+
+[lifecycle.init_s.by_model."kimi-k2.5"]
+default = 200.0
+low = 120.0
+high = 1100.0
+warm = 200.0
+cold = 810.0
+lifecycle_key = "kimi_k2_5_int4_tp8"
+
 [lifecycle.init_s.by_model."llama-3.1-70b"]
 default = 60.0
 low = 40.0
@@ -66,6 +82,22 @@ high = 180.0
 warm = 35.0
 cold = 90.0
 lifecycle_key = "llama3_8b_bf16_tp1"
+
+[lifecycle.init_s.by_model.qwen3-235b-2507-fp8]
+default = 140.0
+low = 80.0
+high = 900.0
+warm = 140.0
+cold = 600.0
+lifecycle_key = "qwen3_235b_a22b_fp8_tp8"
+
+[lifecycle.init_s.by_model."qwen3.5-27b"]
+default = 45.0
+low = 30.0
+high = 400.0
+warm = 45.0
+cold = 110.0
+lifecycle_key = "qwen3_5_27b_bf16"
 
 [lifecycle.init_s.backend_multiplier]
 vllm = 1.0
