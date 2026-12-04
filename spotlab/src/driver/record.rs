@@ -590,7 +590,13 @@ impl Driver {
             .collect();
         let last_partial = (p.t_end - p.t_warm) % day != 0.0;
         // `summary.daily` and `summary.subwindows` share one code path (availability.md §5).
-        let days = self.periods(day, n_days, &units);
+        let day_items: Vec<(Time, Time)> = (0..n_days)
+            .map(|k| {
+                let w0 = p.t_warm + k as f64 * day;
+                (w0, (w0 + day).min(p.t_end))
+            })
+            .collect();
+        let days = self.periods(&day_items, &units);
         let daily: Vec<Value> = (0..n_days)
             .map(|d| {
                 let by: serde_json::Map<String, Value> = names
@@ -699,23 +705,19 @@ impl Driver {
         s.insert("occupancy".into(), self.occupancy_json());
         s.insert("router".into(), self.router_json());
         // availability.md §5 (outputs.v1, additive): absent at legacy defaults.
+        // One boundary sequence for attribution, bills, fleet_mix and the serialized t0_s / t1_s.
         let sub = p.avail_out.subwindow_s.map(|dw| {
-            let n = ((p.t_end - p.t_warm) / dw).ceil().max(0.0) as usize;
-            (dw, n, self.periods(dw, n, &units))
+            let b = subwindow_bounds(p.t_warm, p.t_end, dw);
+            let items: Vec<(Time, Time)> = b.windows(2).map(|w| (w[0], w[1])).collect();
+            let per = self.periods(&items, &units);
+            (dw, items, per)
         });
         if p.avail_out.details {
             s.insert("availability".into(), self.availability_json());
         }
         if p.avail_out.fleet_mix {
-            let wins: Vec<(Time, Time)> = sub.as_ref().map_or_else(Vec::new, |(dw, n, _)| {
-                (0..*n)
-                    .map(|k| {
-                        let w0 = p.t_warm + k as f64 * dw;
-                        (w0, (w0 + dw).min(p.t_end))
-                    })
-                    .collect()
-            });
-            s.insert("fleet_mix".into(), self.fleet_mix_json(&wins));
+            let wins: &[(Time, Time)] = sub.as_ref().map_or(&[], |(_, items, _)| items);
+            s.insert("fleet_mix".into(), self.fleet_mix_json(wins));
         }
         if let Some((h, n)) = &self.digest {
             let sha: String = h.clone().finalize().iter().map(|b| format!("{b:02x}")).collect();
@@ -725,11 +727,12 @@ impl Driver {
                         "n_events": n, "sha256": sha }),
             );
         }
-        if let Some((dw, n, per)) = &sub {
+        if let Some((dw, wins, per)) = &sub {
             let mut sum = 0.0;
-            let items: Vec<Value> = (0..*n)
-                .map(|k| {
-                    let w0 = p.t_warm + k as f64 * dw;
+            let items: Vec<Value> = wins
+                .iter()
+                .enumerate()
+                .map(|(k, &(w0, w1))| {
                     let b = &per.bills[k];
                     sum += b.total;
                     let by: serde_json::Map<String, Value> = names
@@ -737,7 +740,7 @@ impl Driver {
                         .enumerate()
                         .map(|(l, nm)| (nm.to_string(), json!(per.slo[k][l])))
                         .collect();
-                    json!({ "k": k, "t0_s": w0, "t1_s": (w0 + dw).min(p.t_end), "cost": b.total,
+                    json!({ "k": k, "t0_s": w0, "t1_s": w1, "cost": b.total,
                             "bill": bill_json(b), "n_counted": per.counted[k], "n_slo": by })
                 })
                 .collect();
@@ -791,13 +794,16 @@ impl Driver {
         }
     }
 
-    /// Per period w_k = [t_warm + kΔ, min(t_warm + (k+1)Δ, t_end)), k < n: instance bills
-    /// (every category, refunds included), weight-load transfer charged at flow start, migration
-    /// bytes at delivery or abort, and counted / SLO units by start. `summary.daily` (Δ = 1 day,
-    /// n ≥ 1) and `summary.subwindows` (availability.md §5). Summation order per period:
-    /// instances by id, then flows, then migrations (the legacy daily order).
-    pub(crate) fn periods(&self, delta: f64, n: usize, units: &[Unit]) -> Periods {
+    /// Per period `wins[k] = [w0, w1)`: instance bills over the period (every category, refunds
+    /// included), weight-load transfer charged at flow start, migration bytes at delivery or
+    /// abort, and counted / SLO units by start. A time belongs to the last period whose start is
+    /// ≤ it (clamped to the first and last), so attribution uses the same doubles as the bills
+    /// and the serialized bounds. `summary.daily` (Δ = 1 day, at least one period) and
+    /// `summary.subwindows` ([`subwindow_bounds`]; availability.md §5). Summation order per
+    /// period: instances by id, then flows, then migrations (the legacy daily order).
+    pub(crate) fn periods(&self, wins: &[(Time, Time)], units: &[Unit]) -> Periods {
         let p = &self.p;
+        let n = wins.len();
         let n_l = p.slos.len();
         let mut out = Periods {
             bills: vec![Bill::default(); n],
@@ -808,14 +814,13 @@ impl Driver {
             return out;
         }
         for i in self.insts.values() {
-            for (k, b) in out.bills.iter_mut().enumerate() {
-                let w0 = p.t_warm + k as f64 * delta;
-                let w1 = (w0 + delta).min(p.t_end);
-                b.add(&self.bill(i, (w0, w1)));
+            for (b, &w) in out.bills.iter_mut().zip(wins) {
+                b.add(&self.bill(i, w));
             }
         }
+        let period = |t: Time| wins.partition_point(|w| w.0 <= t).saturating_sub(1).min(n - 1);
         let mut charge = |t: Time, c: f64| {
-            let k = (((t - p.t_warm) / delta) as usize).min(n - 1);
+            let k = period(t);
             out.bills[k].transfer += c;
             out.bills[k].total += c;
         };
@@ -842,7 +847,7 @@ impl Driver {
             }
         }
         for u in units.iter().filter(|u| u.counted) {
-            let k = (((u.start - p.t_warm) / delta).floor().max(0.0) as usize).min(n - 1);
+            let k = period(u.start);
             out.counted[k] += 1;
             for l in 0..n_l {
                 if u.ok[l] {
@@ -859,10 +864,14 @@ impl Driver {
     fn availability_json(&self) -> Value {
         let p = &self.p;
         let sim_end = self.obs.sim_end.unwrap_or(self.now);
+        // Every `summary.per_pool` pool: the universe, every instantiated pool, and every pool with
+        // events or refusals.
         let mut pools: BTreeMap<String, PoolKey> = BTreeMap::new();
+        let inst_pools: Vec<PoolKey> = self.insts.values().map(|i| i.pool().clone()).collect();
         for pk in p
             .pool_universe
             .iter()
+            .chain(&inst_pools)
             .chain(self.pool_event_times.keys())
             .chain(self.window_outcomes.keys())
             .chain(self.window_refusals.keys())
@@ -1233,6 +1242,24 @@ pub fn write_artifacts(
         write_jsonl_zst(&dir.join("flows.jsonl.zst"), &a.flows)?;
     }
     Ok(())
+}
+
+/// The sub-window boundaries of [t_warm, t_end) (availability.md §5): b_k = t_warm + kΔ for
+/// every k with b_k < t_end, then t_end; empty when t_end ≤ t_warm. No zero-width last item, and
+/// the item count is exact in floating point (`tools/common/outputs_schema.subwindow_bounds`).
+pub(crate) fn subwindow_bounds(t_warm: Time, t_end: Time, delta: f64) -> Vec<Time> {
+    let at = |k: usize| t_warm + k as f64 * delta;
+    let mut n = ((t_end - t_warm) / delta).ceil().max(0.0) as usize;
+    while n > 0 && at(n - 1) >= t_end {
+        n -= 1;
+    }
+    while at(n) < t_end {
+        n += 1;
+    }
+    if n == 0 {
+        return Vec::new();
+    }
+    (0..n).map(at).chain(std::iter::once(t_end)).collect()
 }
 
 /// Per-period costs and units ([`Driver::periods`]).

@@ -313,6 +313,11 @@ pub trait RecoveryPolicy: Send {
     fn probe_deferrals(&self, _role: Role) -> ProbeDeferrals {
         ProbeDeferrals::default()
     }
+    /// The fixed per-role target N_target(R) = the warm-start fleet's non-standby instances of R
+    /// (both markets), exactly what `summary.fleet_mix.deficit_s` integrates against. Called once
+    /// by the driver at construction, before the fleet is set up and before any callback, so a
+    /// policy's budget / deficit logic uses the recorder's definition (availability.md §3.5.3).
+    fn set_role_targets(&mut self, _targets: &BTreeMap<Role, u32>) {}
 }
 
 #[cfg(test)]

@@ -127,6 +127,11 @@ def _bump(d, k, by):
     ("pool_dropped", lambda s, e, i: s["availability"]["per_pool"].pop(POOL), "missing pool"),
     ("pool_events_other", lambda s, e, i: s["per_pool"].update({"t2.gpu|z1|spot": {
         **s["per_pool"][POOL], "pool_events": 2}}), "missing pool t2.gpu|z1|spot"),
+    # R3 review minor: every summary.per_pool pool, events or not (an instantiated pool outside
+    # an explicit pool_universe), and every instance's pool.
+    ("pool_instantiated", lambda s, e, i: s["per_pool"].update({"t3.gpu|z1|spot": {
+        **s["per_pool"][POOL], "pool_events": 0}}), "missing pool t3.gpu|z1|spot"),
+    ("pool_instance", lambda s, e, i: i[0].update(pool="t4.gpu|z1|spot"), "missing pool t4.gpu|z1|spot"),
 ])
 def test_mutations_are_rejected(fx, name, f, needle):
     errs = _mut(fx, f)
@@ -189,3 +194,12 @@ def test_legacy_runs_without_availability_blocks_still_validate():
     from analysis.tests.test_outputs_schema import A, B
 
     assert S.validate_run_dir(A) == [] and S.validate_run_dir(B) == []
+
+
+def test_subwindow_bounds_match_record_rs():
+    """Review M3: the item count and bounds are exact in floating point (no zero-width last item)."""
+    assert len(S.subwindow_bounds(0.0, 0.30000000000000004, 0.1)) == 4  # three items, not four
+    assert S.subwindow_bounds(50.0, 50.5, 0.1)[3] == 50.0 + 3 * 0.1
+    assert S.subwindow_bounds(0.0, 2.5, 1.0) == [0.0, 1.0, 2.0, 2.5]
+    assert S.subwindow_bounds(0.0, 3.0, 1.0) == [0.0, 1.0, 2.0, 3.0]
+    assert S.subwindow_bounds(5.0, 5.0, 1.0) == []

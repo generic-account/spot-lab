@@ -352,15 +352,18 @@ impl Ctx for DriverCtx<'_> {
                     self.d.window_refusals.entry(pool.clone()).or_default().push(now);
                 }
                 let (cause, ev) = self.d.cause_of(self.subject);
-                self.d.event(
-                    "launch_unavailable",
-                    None,
-                    ev,
-                    json!({ "pool": pool.to_string(), "slot": slot, "attempt": attempt,
-                            "until_s": until, "cause_instance": cause.map(|c| c.0),
-                            "reason": reason_s, "window_event_id": window_event.map(|e| e.0),
-                            "retry_at_s": retry, "key_ns": key_ns.to_string() }),
-                );
+                let mut details = json!({ "pool": pool.to_string(), "slot": slot, "attempt": attempt,
+                                          "until_s": until, "cause_instance": cause.map(|c| c.0) });
+                // availability.md §5: the four refusal keys only with `unavailable.params` (the
+                // legacy rows stay byte-identical).
+                if self.d.p.avail_out.details {
+                    let m = details.as_object_mut().unwrap();
+                    m.insert("reason".into(), json!(reason_s));
+                    m.insert("window_event_id".into(), json!(window_event.map(|e| e.0)));
+                    m.insert("retry_at_s".into(), json!(retry));
+                    m.insert("key_ns".into(), json!(key_ns.to_string()));
+                }
+                self.d.event("launch_unavailable", None, ev, details);
                 return LaunchOutcome::Unavailable { until: retry };
             }
         };

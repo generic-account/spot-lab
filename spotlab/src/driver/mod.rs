@@ -558,6 +558,9 @@ impl Driver {
         for f in init.fleet.iter().filter(|f| !f.standby) {
             *d.n_target.entry(f.role).or_default() += 1;
         }
+        if let Some(p) = d.policy.as_mut() {
+            p.set_role_targets(&d.n_target);
+        }
         d.obs = Observer::new(observe::Level::default(), d.p.t_warm, d.p.t_end);
         d.obs.entry_pool = d
             .p
@@ -1528,11 +1531,17 @@ impl Driver {
             self.step_6a(t)?;
         }
         // Step 6: timers.
-        while let Some((k, _)) = self.ext.first_key_value() {
-            if k.0 .0 > t || k.1 != C_TIMER {
-                break;
-            }
-            let (_, e) = self.ext.pop_first().unwrap();
+        loop {
+            let k = if self.wants_drained {
+                // Tracked path (availability.md §3.5.4): a step-6a callback may have queued a
+                // same-t stage ahead of a due timer; select due timers by class so they still run
+                // before step 7. Same order among timers as the legacy path.
+                self.ext.keys().take_while(|k| k.0 .0 <= t).find(|k| k.1 == C_TIMER).copied()
+            } else {
+                self.ext.first_key_value().map(|(k, _)| *k).filter(|k| k.0 .0 <= t && k.1 == C_TIMER)
+            };
+            let Some(k) = k else { break };
+            let e = self.ext.remove(&k).unwrap();
             let Ext::Timer { tag, subject } = e else { unreachable!() };
             self.tr(|| format!("timer:{tag}"));
             self.dispatch(subject, |p, c| p.on_timer(c, tag))?;
@@ -1758,7 +1767,8 @@ impl Driver {
         let keys: Vec<_> = self
             .ext
             .keys()
-            .filter(|k| k.1 == C_DRAINED && k.0 .0 <= t)
+            .take_while(|k| k.0 .0 <= t)
+            .filter(|k| k.1 == C_DRAINED)
             .copied()
             .collect();
         let mut batch = Vec::with_capacity(keys.len());
@@ -2402,7 +2412,8 @@ impl Driver {
         for a in actions {
             match a {
                 Action::Drain(id) => {
-                    let (pool, workers) = {
+                    let tracked = self.wants_drained;
+                    let (pool, workers, starting) = {
                         let i = self.insts.get_mut(&id).unwrap();
                         if !i.alive() {
                             continue;
@@ -2411,8 +2422,21 @@ impl Driver {
                         if i.draining_since.is_none() {
                             i.draining_since = Some(now);
                         }
-                        (i.pool_id, i.workers.clone())
+                        // Tracked drains fence startup: every pending stage of a non-serving
+                        // instance is void (a pending launch never gets replicas, a starting or
+                        // standby one never joins), so a completion reported now stays final.
+                        let starting = matches!(
+                            i.state,
+                            LifecycleState::Booting | LifecycleState::LoadingWeights | LifecycleState::Initializing
+                        );
+                        if tracked && i.state != LifecycleState::Serving {
+                            i.gen += 1;
+                        }
+                        (i.pool_id, i.workers.clone(), starting)
                     };
+                    if tracked && starting {
+                        self.cancel_load(id)?;
+                    }
                     // Detection point (b): a drain of an instance with no replica left.
                     let empty = workers.is_empty();
                     for w in workers {

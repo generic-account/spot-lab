@@ -35,6 +35,10 @@ struct Tracker {
     /// Timer tag that calls `set_timer(NaN)` / `fail`.
     nan_timer: Option<u64>,
     fail_timer: Option<u64>,
+    /// `on_drained` also launches an on-demand instance, then arms `set_timer(now, 98)`.
+    drained_launch_timer: bool,
+    /// `on_drained` leaves the instance alive (no terminate).
+    drained_keep: bool,
     ready_done: bool,
 }
 
@@ -84,14 +88,42 @@ impl RecoveryPolicy for Tracker {
         self.log.lock().unwrap().push(format!("on_drained:{}@{}", inst.0, ctx.now()));
         let v = ctx.instance(inst).unwrap();
         assert!(v.draining_since.is_some(), "view exposes draining_since");
-        ctx.terminate(inst);
+        if !self.drained_keep {
+            ctx.terminate(inst);
+        }
         for &i in self.drained_terminates.get(&inst.0).into_iter().flatten() {
             ctx.terminate(InstanceId(i));
+        }
+        if self.drained_launch_timer {
+            ctx.launch(LaunchRequest {
+                role: Role::Aggregated,
+                instance_type: TY.into(),
+                market: Market::OnDemand,
+                standby: false,
+                weights_resident: false,
+                purpose: LaunchPurpose::Replacement,
+            });
+            let now = ctx.now();
+            ctx.set_timer(now, 98);
         }
     }
     fn wants_drained(&self) -> bool {
         self.track
     }
+    fn set_role_targets(&mut self, targets: &BTreeMap<Role, u32>) {
+        self.log.lock().unwrap().push(format!("targets:{targets:?}"));
+    }
+}
+
+/// R3 review minor: the policy gets the recorder's N_target (warm non-standby, both markets) once,
+/// at construction, before any callback.
+#[test]
+fn policy_gets_role_targets_at_construction() {
+    let (p, log) = tracker(|_| {});
+    let fleet = vec![active(Market::Spot), active(Market::OnDemand), standby(Market::Spot)];
+    let d = driver(Fx { fleet, ..Fx::default() }, p);
+    assert_eq!(lines(&log), vec!["targets:{Aggregated: 2}".to_string()]);
+    assert_eq!(d.n_target.get(&Role::Aggregated), Some(&2));
 }
 
 fn tracker(f: impl FnOnce(&mut Tracker)) -> (Box<dyn RecoveryPolicy>, Log) {
@@ -184,6 +216,13 @@ fn refusals_probe_every_180_s_with_details() {
     }
     let launches: Vec<f64> = rows(&d, "launch").iter().map(|e| e.t).collect();
     assert_eq!(launches, vec![1300.0]);
+    // Review minor: without `unavailable.params` the refusal rows keep the legacy keys only.
+    let legacy = Fx { avail_out: AvailOutputs::default(), ..probe_fx(None) };
+    let l = driver(legacy, Box::<Drain>::default()).run().unwrap().driver;
+    let keys: Vec<Vec<String>> =
+        rows(&l, "launch_unavailable").iter().map(|e| e.details.as_object().unwrap().keys().cloned().collect()).collect();
+    assert!(!keys.is_empty());
+    assert!(keys.iter().all(|k| k == &["attempt", "cause_instance", "pool", "slot", "until_s"]), "{keys:?}");
     // details.window of the opener; summary.availability counters.
     let w = &rows(&d, "pool_event")[0].details["window"];
     assert_eq!(w["outcome"], "opened");
@@ -195,6 +234,16 @@ fn refusals_probe_every_180_s_with_details() {
     assert_eq!(c["opened_run"], 1);
     assert_eq!(c["refusals_window"], 6);
     assert_eq!(c["refusals_run"], 6);
+    // One entry per summary.per_pool pool, the instantiated on-demand pool (no events) included.
+    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&a.summary["availability"]["per_pool"]), keys(&a.summary["per_pool"]));
+    assert!(keys(&a.summary["per_pool"]).iter().any(|k| k.ends_with("|on_demand")));
+    // ... also with an explicit pool universe that omits the instantiated on-demand market.
+    let mut d = driver(probe_fx(Some(180.0)), Box::<Drain>::default());
+    d.p.pool_universe = vec![spot_pool()];
+    let a = d.run().unwrap().driver.artifacts(false);
+    assert_eq!(keys(&a.summary["availability"]["per_pool"]), keys(&a.summary["per_pool"]));
+    assert!(a.summary["availability"]["per_pool"].get(od_pool().to_string()).is_some());
     assert_eq!(f(&c["coverage_s_window"]), 1120.0);
     let od = &a.summary["availability"]["per_pool"][od_pool().to_string()];
     assert_eq!(od["events_run"], 0);
@@ -372,6 +421,59 @@ fn drained_during_external_step_before_same_t_timer() {
         assert_eq!(i.end, Some((14.0, EndKind::UserTerminate)));
     }
     assert!(d.ext.is_empty() || d.ext.keys().all(|k| k.1 != C_DRAINED));
+}
+
+/// Review M1: an `on_drained` callback that launches with zero pending and boot delays (a same-t stage
+/// key ahead of the timer class) and arms a timer at t: the due timer still runs in that pass,
+/// before the new instance's first stage and before step 7.
+#[test]
+fn drained_callback_stage_does_not_defer_due_timer() {
+    let (p, log) = tracker(|t| {
+        t.track = true;
+        t.timer_drains.insert(1, vec![0]);
+        t.drained_launch_timer = true;
+    });
+    let lifecycle = Lifecycle { pending_s: 0.0, boot_s: 0.0, ..Fx::default().lifecycle };
+    let mut d = driver(Fx { lifecycle, ..Fx::default() }, p);
+    timer(&mut d, 1.0, 1);
+    let d = d.run().unwrap().driver;
+    let log = lines(&log);
+    assert!(at(&log, "on_drained:0@1") < at(&log, "on_timer:98@1"), "{log:#?}");
+    let new = d.instances().map(|i| i.id().0).max().unwrap();
+    let stage = d.trace.iter().position(|s| s.starts_with(&format!("stage:{new}:"))).expect("stage");
+    assert!(pos(&d.trace, "timer:98") < stage, "{:#?}", d.trace);
+}
+
+/// Review M2: a tracked drain fences startup. A pending launch (no replica yet) and a booting
+/// one are drained; `on_drained` keeps both alive. Their pending stages are void: the pending
+/// one never gets replicas, neither ever joins, and each completion is reported once.
+#[test]
+fn drained_fences_pending_and_starting_launches() {
+    for (pending_s, drain_t) in [(10.0, 2.0), (0.0, 3.0)] {
+        let (p, log) = tracker(|t| {
+            t.track = true;
+            t.drained_keep = true;
+            t.timer_launch.insert(1, Market::OnDemand);
+            t.timer_drains.insert(2, vec![2]);
+        });
+        let fx = Fx { lifecycle: Lifecycle { pending_s, ..Fx::default().lifecycle }, ..Fx::default() };
+        assert_eq!(fx.fleet.len(), 2, "the launch is instance 2");
+        let mut d = driver(fx, p);
+        timer(&mut d, 1.0, 1);
+        timer(&mut d, drain_t, 2);
+        let d = d.run().unwrap().driver;
+        let log = lines(&log);
+        let ds: Vec<&String> = log.iter().filter(|s| s.starts_with("on_drained:")).collect();
+        assert_eq!(ds.len(), 1, "{log:#?}");
+        assert!(!log.iter().any(|s| s.starts_with("on_ready:2")), "{log:#?}");
+        let i2 = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
+        assert!(i2.end.is_none() && i2.workers.is_empty(), "{:?}", i2.workers);
+        if pending_s > 0.0 {
+            assert!(!d.trace.iter().any(|s| s.starts_with("stage:2:")), "{:#?}", d.trace);
+            assert_eq!(ds[0], &format!("on_drained:2@{drain_t}"));
+        }
+        assert!(!d.trace.iter().any(|s| s.starts_with("joined:")));
+    }
 }
 
 /// Test 4: a terminate (`killed: true`) of a draining instance never yields `on_drained`.
@@ -808,6 +910,43 @@ impl RecoveryPolicy for MiniOpf {
     fn wants_drained(&self) -> bool {
         true
     }
+}
+
+/// Review M3: fractional sub-windows. One boundary sequence: no zero-width last item when
+/// t_warm + nΔ rounds to t_end, and work at a reported t0_s lands in that item.
+#[test]
+fn subwindow_bounds_are_exact_in_floating_point() {
+    use crate::driver::record::subwindow_bounds;
+    let b = subwindow_bounds(0.0, 0.30000000000000004, 0.1);
+    assert_eq!(b.len(), 4, "{b:?}"); // three items
+    assert!(b.windows(2).all(|w| w[0] < w[1]), "{b:?}");
+    assert_eq!(*b.last().unwrap(), 0.30000000000000004);
+    assert!(subwindow_bounds(5.0, 5.0, 1.0).is_empty());
+    assert_eq!(subwindow_bounds(0.0, 3.0, 1.0), vec![0.0, 1.0, 2.0, 3.0]);
+    assert_eq!(subwindow_bounds(0.0, 2.5, 1.0), vec![0.0, 1.0, 2.0, 2.5]);
+
+    // A unit starting exactly at item 3's reported t0_s (50 + 3 * 0.1) is attributed to item 3,
+    // although (t - t_warm) / Δ = 2.9999999999999716.
+    let t0 = 50.0 + 3.0 * 0.1;
+    assert!(((t0 - 50.0) / 0.1) < 3.0);
+    let fx = Fx {
+        reqs: vec![(t0, 8, 1)],
+        t_warm: 50.0,
+        t_end: 50.5,
+        avail_out: AvailOutputs { subwindow_s: Some(0.1), ..Default::default() },
+        ..Fx::default()
+    };
+    let d = driver(fx, Box::<Drain>::default()).run().unwrap().driver;
+    let s = d.artifacts(false).summary;
+    let items = s["subwindows"]["items"].as_array().unwrap().clone();
+    assert_eq!(items.len(), 5);
+    assert_eq!(items[3]["t0_s"].as_f64().unwrap(), t0);
+    for w in items.windows(2) {
+        assert_eq!(w[0]["t1_s"], w[1]["t0_s"]);
+    }
+    let n: Vec<u64> = items.iter().map(|i| i["n_counted"].as_u64().unwrap()).collect();
+    assert_eq!(s["n_counted"].as_u64().unwrap(), 1, "the unit is counted");
+    assert_eq!(n, vec![0, 0, 0, 1, 0]);
 }
 
 /// The fixture events (`t_warm` = 50, `t_end` = 3,050): a near-zero fraction before `t_warm`
