@@ -150,6 +150,13 @@ def test_invariant_6_policy_notes(fx):
     extra = copy.deepcopy(evs[i])
     extra["details"]["transition"] = "drain_timeout"
     assert any("terminal transitions" in x for x in check(s, evs[:i + 1] + [extra] + evs[i + 1:], insts))
+    # Confirmation review minor 2: notes that open or close ownership carry the replacement id.
+    s, evs, insts = copy.deepcopy(fx)
+    _note(evs, "committed", spot=None)
+    assert any("committed must name replacement" in x for x in check(s, evs, insts))
+    s, evs, insts = copy.deepcopy(fx)
+    _note(evs, "prespin_started", spot=None)
+    assert any("prespin_started must name its replacement" in x for x in check(s, evs, insts))
     s, evs, insts = copy.deepcopy(fx)
     _note(evs, "drained", transition="abandoned")
     assert any("committed followed by 'abandoned'" in x for x in check(s, evs, insts))
@@ -203,3 +210,5 @@ def test_subwindow_bounds_match_record_rs():
     assert S.subwindow_bounds(0.0, 2.5, 1.0) == [0.0, 1.0, 2.0, 2.5]
     assert S.subwindow_bounds(0.0, 3.0, 1.0) == [0.0, 1.0, 2.0, 3.0]
     assert S.subwindow_bounds(5.0, 5.0, 1.0) == []
+    # Confirmation review minor 1: no zero-width items when Δ is below the double spacing.
+    assert S.subwindow_bounds(1000000.0, 1000000.0000000001, 1e-11) == [1000000.0, 1000000.0000000001]

@@ -389,6 +389,14 @@ impl Ctx for DriverCtx<'_> {
 
     fn promote_standby(&mut self, inst: InstanceId) {
         if self.check_instance(inst, "promote_standby") {
+            // availability.md §3.5.4: once a tracked drain has started, the instance is terminal
+            // except for `terminate` (a drain buffered in this callback is caught when applied).
+            if self.d.wants_drained && self.d.insts[&inst].draining_since.is_some() {
+                self.errors.push(format!(
+                    "promote_standby({inst}): instance is draining (a tracked drain is terminal except for terminate)"
+                ));
+                return;
+            }
             self.actions.push(Action::Promote(inst));
         }
     }

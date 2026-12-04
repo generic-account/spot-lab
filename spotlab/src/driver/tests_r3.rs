@@ -26,6 +26,8 @@ struct Tracker {
     timer_drains: BTreeMap<u64, Vec<u64>>,
     /// Timer tag → instances to terminate.
     timer_terminates: BTreeMap<u64, Vec<u64>>,
+    /// Timer tag → standbys to promote (after that timer's drains).
+    timer_promotes: BTreeMap<u64, Vec<u64>>,
     /// Timer tag → an active launch in this market.
     timer_launch: BTreeMap<u64, Market>,
     /// Drained at the first `on_ready`, followed by `set_timer(now, 99)`.
@@ -66,6 +68,9 @@ impl RecoveryPolicy for Tracker {
         }
         for &i in self.timer_terminates.get(&tag).into_iter().flatten() {
             ctx.terminate(InstanceId(i));
+        }
+        for &i in self.timer_promotes.get(&tag).into_iter().flatten() {
+            ctx.promote_standby(InstanceId(i));
         }
         if let Some(&m) = self.timer_launch.get(&tag) {
             ctx.launch(LaunchRequest {
@@ -473,6 +478,35 @@ fn drained_fences_pending_and_starting_launches() {
             assert_eq!(ds[0], &format!("on_drained:2@{drain_t}"));
         }
         assert!(!d.trace.iter().any(|s| s.starts_with("joined:")));
+    }
+}
+
+/// Confirmation review M1: a tracked drain is terminal except for terminate. Promoting a drained
+/// standby (resident: PromoteDone would join retired replicas; nonresident: a weight load for no
+/// worker) or one drained earlier in the same callback is a policy error, with no new stage.
+#[test]
+fn drained_standby_cannot_be_promoted() {
+    for (resident, same_callback) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (p, log) = tracker(|t| {
+            t.track = true;
+            t.drained_keep = true;
+            t.timer_drains.insert(1, vec![1]);
+            t.timer_promotes.insert(if same_callback { 1 } else { 2 }, vec![1]);
+        });
+        let sb = FleetEntry { weights_resident: resident, ..standby(Market::Spot) };
+        let fx = Fx {
+            fleet: vec![active(Market::Spot), sb],
+            lifecycle: Lifecycle { standby_weights_resident: resident, ..Fx::default().lifecycle },
+            ..Fx::default()
+        };
+        let mut d = driver(fx, p);
+        timer(&mut d, 20.0, 1);
+        timer(&mut d, 30.0, 2);
+        let e = d.run().err().unwrap_or_else(|| panic!("promotion accepted (resident {resident})"));
+        assert!(e.starts_with("policy error: promote_standby(1)") && e.contains("draining"), "{e}");
+        if !same_callback {
+            assert!(lines(&log).iter().any(|s| s.starts_with("on_drained:1@20")), "{:#?}", lines(&log));
+        }
     }
 }
 
@@ -924,6 +958,9 @@ fn subwindow_bounds_are_exact_in_floating_point() {
     assert!(subwindow_bounds(5.0, 5.0, 1.0).is_empty());
     assert_eq!(subwindow_bounds(0.0, 3.0, 1.0), vec![0.0, 1.0, 2.0, 3.0]);
     assert_eq!(subwindow_bounds(0.0, 2.5, 1.0), vec![0.0, 1.0, 2.0, 2.5]);
+    // Confirmation review minor 1: Δ below the spacing of doubles near t_warm: one item, not five
+    // zero-width items before it.
+    assert_eq!(subwindow_bounds(1000000.0, 1000000.0000000001, 1e-11), vec![1000000.0, 1000000.0000000001]);
 
     // A unit starting exactly at item 3's reported t0_s (50 + 3 * 0.1) is attributed to item 3,
     // although (t - t_warm) / Δ = 2.9999999999999716.
@@ -947,6 +984,32 @@ fn subwindow_bounds_are_exact_in_floating_point() {
     let n: Vec<u64> = items.iter().map(|i| i["n_counted"].as_u64().unwrap()).collect();
     assert_eq!(s["n_counted"].as_u64().unwrap(), 1, "the unit is counted");
     assert_eq!(n, vec![0, 0, 0, 1, 0]);
+}
+
+/// Confirmation review M2: `summary.daily` keeps the pre-R3 quotient attribution bit for bit
+/// (only the sub-window outputs use `subwindow_bounds`). With t_warm = 100000.1 a unit at
+/// t_warm + 2 days has (t − t_warm)/day = 1.9999999999999996: daily day 1 as before R3.
+#[test]
+fn daily_attribution_is_the_pre_r3_arithmetic() {
+    let t_warm: f64 = 100000.1;
+    let t = t_warm + 2.0 * 86400.0;
+    assert_eq!(((t - t_warm) / 86400.0).floor(), 1.0);
+    let fx = Fx {
+        reqs: vec![(t, 8, 1)],
+        t_warm,
+        t_end: t_warm + 3.0 * 86400.0,
+        avail_out: AvailOutputs { subwindow_s: Some(86400.0), ..Default::default() },
+        ..Fx::default()
+    };
+    let s = driver(fx, Box::<Drain>::default()).run().unwrap().driver.artifacts(false).summary;
+    assert_eq!(s["n_counted"], 1);
+    let daily: Vec<u64> = s["daily"].as_array().unwrap().iter().map(|d| d["n_counted"].as_u64().unwrap()).collect();
+    assert_eq!(daily, vec![0, 1, 0]);
+    // The sub-windows attribute by their serialized bounds: t equals item 2's t0_s.
+    let items = s["subwindows"]["items"].as_array().unwrap();
+    assert_eq!(items[2]["t0_s"].as_f64().unwrap(), t);
+    let sw: Vec<u64> = items.iter().map(|d| d["n_counted"].as_u64().unwrap()).collect();
+    assert_eq!(sw, vec![0, 0, 1]);
 }
 
 /// The fixture events (`t_warm` = 50, `t_end` = 3,050): a near-zero fraction before `t_warm`

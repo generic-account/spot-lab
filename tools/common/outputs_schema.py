@@ -942,14 +942,34 @@ def check_policy_note(n, where: str) -> List[str]:
     return errs
 
 
+# Rebalance transitions that end a replacement's ownership (schemas.md §6.3a `deficit_s`).
+OWNERSHIP_CLOSE = ("committed", "committed_od_terminated", "abandoned", "adopted_as_recovery")
+
+
 def check_note_invariants(notes: Sequence[dict]) -> List[str]:
-    """§5 invariant 6 over well-formed `opf_note` details, in row order."""
+    """§5 invariant 6 over well-formed `opf_note` details, in row order, plus the ownership-note
+    rule (schemas.md §6.3a): `prespin_started` names its replacement in `spot`, and the note that
+    closes that ownership (`committed`, `committed_od_terminated`, `abandoned`,
+    `adopted_as_recovery`) names the same replacement (otherwise the recorder's ownership interval
+    stays open and `deficit_s` is overstated)."""
     errs = []
     fb: Dict[int, List[str]] = {}
     fulfil: Dict[int, int] = {}
+    owner: Dict[int, int] = {}  # od -> replacement whose ownership is open
     for n in notes:
         if n.get("note") == "rebalance":
             fb.setdefault(n["od"], []).append(n["transition"])
+            t, od, spot = n["transition"], n["od"], n.get("spot")
+            if t == "prespin_started":
+                if spot is None:
+                    errs.append(f"opf_note: fallback od={od}: prespin_started must name its replacement in spot")
+                else:
+                    owner[od] = spot
+            elif t in OWNERSHIP_CLOSE and od in owner:
+                if spot != owner[od]:
+                    errs.append(f"opf_note: fallback od={od}: {t} must name replacement {owner[od]} "
+                                f"in spot (got {spot}); its ownership would stay open")
+                del owner[od]
         elif n.get("note") == "recovery" and n.get("outcome") in FULFILMENT_OUTCOMES:
             fulfil[n["victim"]] = fulfil.get(n["victim"], 0) + 1
     for od, seq in sorted(fb.items()):
@@ -1171,15 +1191,22 @@ def _check_share_seconds(m: dict, w: str) -> List[str]:
 
 def subwindow_bounds(t_warm: float, t_end: float, d: float) -> List[float]:
     """The sub-window boundaries of [t_warm, t_end) (§5; `record.rs` `subwindow_bounds`, same
-    doubles): b_k = t_warm + kΔ for every k with b_k < t_end, then t_end; [] when t_end ≤ t_warm.
-    No zero-width last item (⌈(t_end − t_warm)/Δ⌉ items up to floating-point rounding)."""
+    doubles): b_k = t_warm + kΔ for every k with b_k < t_end, then t_end, keeping only boundaries
+    strictly greater than the previous one; [] when t_end ≤ t_warm. No zero-width item
+    (⌈(t_end − t_warm)/Δ⌉ items up to floating-point rounding)."""
     at = lambda k: t_warm + k * d  # noqa: E731 (the Rust expression `t_warm + k as f64 * delta`)
     n = max(0, math.ceil((t_end - t_warm) / d))
     while n > 0 and at(n - 1) >= t_end:
         n -= 1
     while at(n) < t_end:
         n += 1
-    return [at(k) for k in range(n)] + [t_end] if n else []
+    if not n:
+        return []
+    b = []
+    for x in [at(k) for k in range(n)] + [t_end]:
+        if not b or x > b[-1]:
+            b.append(x)
+    return b
 
 
 def _check_subwindows(sw, summary: dict, t_warm: float, t_end: float) -> List[str]:

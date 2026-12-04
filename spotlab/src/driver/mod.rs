@@ -2526,6 +2526,15 @@ impl Driver {
                 }
                 Action::Promote(id) => {
                     let lat = self.p.lifecycle.promotion_latency_s;
+                    // availability.md §3.5.4: a tracked drain is terminal except for terminate; no
+                    // new-generation stage or weight load for it (a drain applied earlier in the same
+                    // batch; `Ctx::promote_standby` refuses one already applied).
+                    if self.wants_drained && self.insts[&id].draining_since.is_some() {
+                        return Err(format!(
+                            "policy error: promote_standby({id}): instance is draining \
+                             (a tracked drain is terminal except for terminate)"
+                        ));
+                    }
                     let (ok, resident) = {
                         let i = &self.insts[&id];
                         (

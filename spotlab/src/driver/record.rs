@@ -596,7 +596,7 @@ impl Driver {
                 (w0, (w0 + day).min(p.t_end))
             })
             .collect();
-        let days = self.periods(&day_items, &units);
+        let days = self.periods(&day_items, &units, Some(day));
         let daily: Vec<Value> = (0..n_days)
             .map(|d| {
                 let by: serde_json::Map<String, Value> = names
@@ -709,7 +709,7 @@ impl Driver {
         let sub = p.avail_out.subwindow_s.map(|dw| {
             let b = subwindow_bounds(p.t_warm, p.t_end, dw);
             let items: Vec<(Time, Time)> = b.windows(2).map(|w| (w[0], w[1])).collect();
-            let per = self.periods(&items, &units);
+            let per = self.periods(&items, &units, None);
             (dw, items, per)
         });
         if p.avail_out.details {
@@ -796,12 +796,15 @@ impl Driver {
 
     /// Per period `wins[k] = [w0, w1)`: instance bills over the period (every category, refunds
     /// included), weight-load transfer charged at flow start, migration bytes at delivery or
-    /// abort, and counted / SLO units by start. A time belongs to the last period whose start is
-    /// ≤ it (clamped to the first and last), so attribution uses the same doubles as the bills
-    /// and the serialized bounds. `summary.daily` (Δ = 1 day, at least one period) and
-    /// `summary.subwindows` ([`subwindow_bounds`]; availability.md §5). Summation order per
-    /// period: instances by id, then flows, then migrations (the legacy daily order).
-    pub(crate) fn periods(&self, wins: &[(Time, Time)], units: &[Unit]) -> Periods {
+    /// abort, and counted / SLO units by start. Summation order per period: instances by id, then
+    /// flows, then migrations (the legacy daily order).
+    ///
+    /// Attribution of a time t: with `legacy_day = Some(Δ)` (`summary.daily`), the pre-R3
+    /// quotient arithmetic exactly (units `⌊(t − t_warm)/Δ⌋`, charges `(t − t_warm)/Δ as usize`,
+    /// clamped), so daily outputs are bit-identical to pre-R3 for every input. With `None`
+    /// (`summary.subwindows`, [`subwindow_bounds`]; availability.md §5): the last period whose
+    /// start is ≤ t (clamped), i.e. the same doubles as the bills and the serialized bounds.
+    pub(crate) fn periods(&self, wins: &[(Time, Time)], units: &[Unit], legacy_day: Option<f64>) -> Periods {
         let p = &self.p;
         let n = wins.len();
         let n_l = p.slos.len();
@@ -820,7 +823,10 @@ impl Driver {
         }
         let period = |t: Time| wins.partition_point(|w| w.0 <= t).saturating_sub(1).min(n - 1);
         let mut charge = |t: Time, c: f64| {
-            let k = period(t);
+            let k = match legacy_day {
+                Some(day) => (((t - p.t_warm) / day) as usize).min(n - 1),
+                None => period(t),
+            };
             out.bills[k].transfer += c;
             out.bills[k].total += c;
         };
@@ -847,7 +853,10 @@ impl Driver {
             }
         }
         for u in units.iter().filter(|u| u.counted) {
-            let k = period(u.start);
+            let k = match legacy_day {
+                Some(day) => (((u.start - p.t_warm) / day).floor().max(0.0) as usize).min(n - 1),
+                None => period(u.start),
+            };
             out.counted[k] += 1;
             for l in 0..n_l {
                 if u.ok[l] {
@@ -1245,8 +1254,10 @@ pub fn write_artifacts(
 }
 
 /// The sub-window boundaries of [t_warm, t_end) (availability.md §5): b_k = t_warm + kΔ for
-/// every k with b_k < t_end, then t_end; empty when t_end ≤ t_warm. No zero-width last item, and
-/// the item count is exact in floating point (`tools/common/outputs_schema.subwindow_bounds`).
+/// every k with b_k < t_end, then t_end, keeping only boundaries strictly greater than the
+/// previous one (a Δ below the spacing of doubles near t_warm rounds several b_k together);
+/// empty when t_end ≤ t_warm. No zero-width item, and the item count is exact in floating point
+/// (`tools/common/outputs_schema.subwindow_bounds`).
 pub(crate) fn subwindow_bounds(t_warm: Time, t_end: Time, delta: f64) -> Vec<Time> {
     let at = |k: usize| t_warm + k as f64 * delta;
     let mut n = ((t_end - t_warm) / delta).ceil().max(0.0) as usize;
@@ -1259,7 +1270,9 @@ pub(crate) fn subwindow_bounds(t_warm: Time, t_end: Time, delta: f64) -> Vec<Tim
     if n == 0 {
         return Vec::new();
     }
-    (0..n).map(at).chain(std::iter::once(t_end)).collect()
+    let mut b: Vec<Time> = (0..n).map(at).chain(std::iter::once(t_end)).collect();
+    b.dedup(); // non-decreasing, so this keeps the strictly increasing boundaries
+    b
 }
 
 /// Per-period costs and units ([`Driver::periods`]).
