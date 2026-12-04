@@ -29,7 +29,10 @@ H200_HBM_AIC = 141 * GIB  # AIC system spec h200_sxm (total_gpu_capacity_bytes 1
 H200_HBM_NVSMI = 143771 * 2**20  # nvidia-smi total for H200 SXM [U: confirm in the launch log]
 # AIC estimate_num_gpu_blocks breakdown for Kimi-K2.5 h200_sxm vllm 0.32 TP8/EP8
 # (activations + runtime overhead + comm overhead), used as the non-weight overhead.
-AIC_OVERHEAD_BYTES = 1_879_048_192 + 3_758_096_384 + 411_041_792
+AIC_ACTIVATION_BYTES = 1_879_048_192
+AIC_RUNTIME_BYTES = 3_758_096_384
+AIC_COMM_BYTES = 411_041_792
+AIC_OVERHEAD_BYTES = AIC_ACTIVATION_BYTES + AIC_RUNTIME_BYTES + AIC_COMM_BYTES
 MLA_WORKSPACE_CAP_ROWS = 64 * 1024  # determine_chunked_prefill_workspace_size cap
 
 
@@ -192,12 +195,16 @@ class Budget:
 
 def kv_capacity(m: MlaMoeModel, *, tp: int, ep: int, dcp: int, budget: Budget = Budget()) -> dict:
     """Integer physical KV blocks on one rank and the replica's token capacity (cp.md §5)."""
-    if tp % dcp:
+    if dcp < 1 or tp % dcp:
         raise ValueError("vLLM requires tp % dcp == 0")
-    weights = weight_bytes_per_rank(m, tp, ep, vision_replicated=budget.vision_replicated)["total"]
-    ws = dcp_workspace_bytes(m, tp=tp, dcp=dcp, block_size=budget.b_phys,
+    if budget.b_phys < 1:
+        raise ValueError("physical block size must be positive")
+    weight_items = weight_bytes_per_rank(m, tp, ep, vision_replicated=budget.vision_replicated)
+    weights = weight_items["total"]
+    workspace = dcp_workspace_bytes(m, tp=tp, dcp=dcp, block_size=budget.b_phys,
                              max_num_seqs=budget.max_num_seqs,
-                             max_dcp_tokens=budget.max_dcp_tokens, multicast=budget.multicast)["total"]
+                             max_dcp_tokens=budget.max_dcp_tokens, multicast=budget.multicast)
+    ws = workspace["total"]
     free = int(budget.hbm_bytes * budget.util) - weights - budget.overhead_bytes - ws
     block_bytes = budget.b_phys * kv_bytes_per_stored_token(m)
     blocks = max(0, free // block_bytes)
@@ -205,7 +212,8 @@ def kv_capacity(m: MlaMoeModel, *, tp: int, ep: int, dcp: int, budget: Budget = 
     b_sched = budget.b_phys * dcp
     max_len_blocks = math.ceil(m.max_model_len / b_sched)
     return {
-        "dcp": dcp, "weights_bytes": weights, "dcp_workspace_bytes": ws, "free_kv_bytes": free,
+        "dcp": dcp, "b_phys": budget.b_phys, "weights_bytes": weights, "weight_items": weight_items,
+        "dcp_workspace_bytes": ws, "workspace_items": workspace, "free_kv_bytes": free,
         "kv_bytes_per_stored_token": kv_bytes_per_stored_token(m),
         "kv_bytes_per_token_per_rank": kv_bytes_per_token_per_rank(m, dcp),
         "block_bytes": block_bytes, "kv_blocks": blocks, "usable_blocks": usable,
@@ -226,6 +234,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--model", choices=["kimi-k2.5", "deepseek-v3"], default="kimi-k2.5")
     ap.add_argument("--hbm", choices=["aic", "nvsmi"], default="aic")
+    ap.add_argument("--b-phys", type=int, default=Budget.b_phys)
     ap.add_argument("--no-multicast", action="store_true")
     ap.add_argument("--vision-sharded", action="store_true")
     ap.add_argument("--kv-fp8", action="store_true", help="FP8 latent cache (not the vLLM default)")
@@ -234,7 +243,7 @@ def main() -> None:
     if args.kv_fp8:
         m = replace(m, kv_elem_bytes=1)
     budget = Budget(hbm_bytes=H200_HBM_AIC if args.hbm == "aic" else H200_HBM_NVSMI,
-                    multicast=not args.no_multicast, vision_replicated=not args.vision_sharded)
+                    b_phys=args.b_phys, multicast=not args.no_multicast, vision_replicated=not args.vision_sharded)
     print(json.dumps(report(m, budget=budget), indent=1))
 
 

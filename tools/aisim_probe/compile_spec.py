@@ -43,7 +43,7 @@ def compile_spec(
     tp: int = 1,
     attention_dp: int = 1,
     dcp_size: int | None = None,
-    mla_vllm_partition: bool = False,
+    cp_tuple: str | None = None,
     moe_tp: int | None = None,
     moe_ep: int | None = None,
     nextn: int = 0,
@@ -55,6 +55,27 @@ def compile_spec(
     draft_config: dict | None = None,
 ) -> tuple[bytes, dict]:
     """Return (bincode spec bytes with systems_path cleared, metadata)."""
+    if cp_tuple is not None:
+        from tools.aisim_probe.cp_artifact import (
+            A4_EXTRA, capacity, compiler_options, compiler_row, decoded_identity, systems_digest,
+            systems_manifest,
+        )
+
+        if not systems_path:
+            raise ValueError("cp_tuple requires an explicit systems_path")
+        row = compiler_row(cp_tuple)
+
+        expected = compiler_options(row)
+        supplied = dict(model=model, system=system, backend=backend, backend_version=backend_version,
+                        tp=tp, moe_tp=moe_tp, moe_ep=moe_ep, dcp_size=dcp_size,
+                        kv_block_size=kv_block_size)
+        for key, value in expected.items():
+            if supplied[key] != value:
+                raise ValueError(f"cp_tuple {cp_tuple!r}: {key} must be {value!r}")
+        if (attention_dp != 1 or nextn != 0 or
+                any(value is not None for value in (gemm_quant_mode, spec_method, draft_checkpoint, draft_config))):
+            raise ValueError(f"cp_tuple {cp_tuple!r}: unsupported compiler override")
+        manifest = systems_manifest(systems_path, system)
     if dcp_size == 1:
         dcp_size = None
     speculation = speculation_cost_config(spec_method, nextn, draft_checkpoint, draft_config)
@@ -71,11 +92,8 @@ def compile_spec(
         captured["backend_version"] = spec["engine"].get("backend_version")
         captured["database_mode"] = spec["engine"].get("database_mode")
         spec["engine"]["systems_path"] = None
-        if mla_vllm_partition:
-            spec["engine"]["extra"].update({
-                "spotlab.mla_vllm_partition": "1",
-                "spotlab.mla_decode_threshold": "512",
-            })
+        if cp_tuple is not None:
+            spec["engine"]["extra"].update(A4_EXTRA)
         return encode(json.dumps(spec))
 
     aisim_core.engine_spec_bincode_from_json = encode_without_systems_path
@@ -108,7 +126,7 @@ def compile_spec(
         "tp": tp,
         "attention_dp": attention_dp,
         **({"dcp_size": dcp_size} if dcp_size is not None else {}),
-        **({"mla_vllm_partition": True} if mla_vllm_partition else {}),
+        **({"cp_tuple": cp_tuple} if cp_tuple is not None else {}),
         "moe_tp": moe_tp,
         "moe_ep": moe_ep,
         "nextn": nextn,
@@ -121,7 +139,32 @@ def compile_spec(
         "spec_sha256": hashlib.sha256(spec).hexdigest(),
         "spec_bytes": len(spec),
     }
+    if cp_tuple is not None:
+        from aisim_core import _native
+
+        identity = decoded_identity(json.loads(_native.engine_spec_json_from_bincode(spec)), row)
+        meta.update({
+            **{key: row[key] for key in (
+                "checkpoint", "checkpoint_revision", "gpu", "precision", "ep", "dcp", "pcp",
+                "dcp_comm", "b_phys", "interleave",
+            )},
+            **identity,
+            "bin_sha256": meta["spec_sha256"],
+            "aisim_commit": row["artifact"]["aisim_commit"],
+            "aisim_data_rev": row["artifact"]["aisim_data_rev"],
+            "aisim_patches": row["patches"],
+            "systems_digest": systems_digest(manifest),
+            "capacity": capacity(row),
+        })
     return bytes(spec), meta
+
+
+def compile_cp_spec(cp_tuple: str, *, systems_path: str) -> tuple[bytes, dict]:
+    """Compile and describe an audited MLA tuple using the pinned AISim environment."""
+    from tools.aisim_probe.cp_artifact import compiler_options, compiler_row
+
+    return compile_spec(**compiler_options(compiler_row(cp_tuple)),
+                        cp_tuple=cp_tuple, systems_path=systems_path)
 
 
 def speculation_cost_config(
@@ -150,15 +193,14 @@ def speculation_cost_config(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--system", required=True)
-    parser.add_argument("--backend", required=True)
+    parser.add_argument("--cp-tuple", help="compile a reviewed MLA tuple, including DCP1")
+    parser.add_argument("--model")
+    parser.add_argument("--system")
+    parser.add_argument("--backend")
     parser.add_argument("--backend-version")
     parser.add_argument("--tp", type=int, default=1)
     parser.add_argument("--attention-dp", type=int, default=1, help="attention data-parallel ranks (IL dp_attention: tp=1 here, IL tp = this)")
     parser.add_argument("--dcp-size", type=int)
-    parser.add_argument("--mla-vllm-partition", action="store_true",
-                        help="enable exact row input for an MLA cp_tuple artifact, including DCP1")
     parser.add_argument("--moe-tp", type=int)
     parser.add_argument("--moe-ep", type=int)
     parser.add_argument("--nextn", type=int, default=0)
@@ -175,25 +217,34 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
-    spec, meta = compile_spec(
-        args.model,
-        args.system,
-        args.backend,
-        backend_version=args.backend_version,
-        tp=args.tp,
-        attention_dp=args.attention_dp,
-        dcp_size=args.dcp_size,
-        mla_vllm_partition=args.mla_vllm_partition,
-        moe_tp=args.moe_tp,
-        moe_ep=args.moe_ep,
-        nextn=args.nextn,
-        kv_block_size=args.kv_block_size,
-        systems_path=args.systems_path,
-        gemm_quant_mode=args.gemm_quant_mode,
-        spec_method=args.spec_method,
-        draft_checkpoint=args.draft_checkpoint,
-        draft_config=json.loads(args.draft_config.read_text()) if args.draft_config else None,
-    )
+    if args.cp_tuple is not None:
+        if any(getattr(args, key) != parser.get_default(key) for key in vars(args)
+               if key not in {"cp_tuple", "systems_path", "out"}):
+            parser.error("--cp-tuple derives compiler options from the registry")
+        if not args.systems_path:
+            parser.error("--cp-tuple requires --systems-path or AICONFIGURATOR_SYSTEMS_PATH")
+        spec, meta = compile_cp_spec(args.cp_tuple, systems_path=args.systems_path)
+    else:
+        if not (args.model and args.system and args.backend):
+            parser.error("--model, --system and --backend are required without --cp-tuple")
+        spec, meta = compile_spec(
+            args.model,
+            args.system,
+            args.backend,
+            backend_version=args.backend_version,
+            tp=args.tp,
+            attention_dp=args.attention_dp,
+            dcp_size=args.dcp_size,
+            moe_tp=args.moe_tp,
+            moe_ep=args.moe_ep,
+            nextn=args.nextn,
+            kv_block_size=args.kv_block_size,
+            systems_path=args.systems_path,
+            gemm_quant_mode=args.gemm_quant_mode,
+            spec_method=args.spec_method,
+            draft_checkpoint=args.draft_checkpoint,
+            draft_config=json.loads(args.draft_config.read_text()) if args.draft_config else None,
+        )
     args.out.write_bytes(spec)
     args.out.with_suffix(args.out.suffix + ".json").write_text(json.dumps(meta, indent=2) + "\n")
     json.dump(meta, sys.stdout, indent=2)
@@ -202,4 +253,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if not __package__:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     sys.exit(main())

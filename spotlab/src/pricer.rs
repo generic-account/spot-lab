@@ -1,24 +1,74 @@
 //! `AisimPricer` (arch.md §8.5): IL's [`StepPricer`] backed by a compiled
-//! AISim engine, `Engine::forward_pass_time_ms` called directly.
+//! AISim engine, with per-pass reporting for CP-bound roles.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use aisim_core::perfmodel::engine::runtime::{Engine, IterationDispatch};
+use aisim_core::perfmodel::engine::runtime::{Engine, IterationDispatch, PassReport};
 use aisim_core::{ForwardPassMetrics, ScheduledRequestMetrics};
-use inference_lab::compute::{RankBatch, StepPricer};
+use inference_lab::compute::{CpCounters, RankBatch, StepPricer};
 
 /// Prices IL passes with AISim's compiled engine for one tuple.
 pub struct AisimPricer {
     engine: Engine,
     dispatch: IterationDispatch,
-    cp_rows: bool,
+    cp: Option<AtomicCpCounters>,
+}
+
+#[derive(Default)]
+struct AtomicCpCounters {
+    priced_passes: AtomicU64,
+    mix_plan_passes: AtomicU64,
+    g1_rows: AtomicU64,
+    se_cold_rows: AtomicU64,
+    se_warm_rows: AtomicU64,
+    mha_rows: AtomicU64,
+    cold_short_moved: AtomicU64,
+    head_corr_calls: AtomicU64,
+    head_corr_floored: AtomicU64,
+    se_floor_bound: AtomicU64,
+}
+
+impl AtomicCpCounters {
+    fn record(&self, report: PassReport) {
+        self.priced_passes.fetch_add(1, Relaxed);
+        self.mix_plan_passes
+            .fetch_add(report.mix_plan_passes, Relaxed);
+        self.g1_rows.fetch_add(report.g1_rows, Relaxed);
+        self.se_cold_rows.fetch_add(report.se_cold_rows, Relaxed);
+        self.se_warm_rows.fetch_add(report.se_warm_rows, Relaxed);
+        self.mha_rows.fetch_add(report.mha_rows, Relaxed);
+        self.cold_short_moved
+            .fetch_add(report.cold_short_moved, Relaxed);
+        self.head_corr_calls
+            .fetch_add(report.head_corr_calls, Relaxed);
+        self.head_corr_floored
+            .fetch_add(report.head_corr_floored, Relaxed);
+        self.se_floor_bound
+            .fetch_add(report.se_floor_bound, Relaxed);
+    }
+
+    fn snapshot(&self) -> CpCounters {
+        CpCounters {
+            priced_passes: self.priced_passes.load(Relaxed),
+            mix_plan_passes: self.mix_plan_passes.load(Relaxed),
+            g1_rows: self.g1_rows.load(Relaxed),
+            se_cold_rows: self.se_cold_rows.load(Relaxed),
+            se_warm_rows: self.se_warm_rows.load(Relaxed),
+            mha_rows: self.mha_rows.load(Relaxed),
+            cold_short_moved: self.cold_short_moved.load(Relaxed),
+            head_corr_calls: self.head_corr_calls.load(Relaxed),
+            head_corr_floored: self.head_corr_floored.load(Relaxed),
+            se_floor_bound: self.se_floor_bound.load(Relaxed),
+        }
+    }
 }
 
 impl std::fmt::Debug for AisimPricer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AisimPricer")
             .field("dispatch", &dispatch_name(self.dispatch))
-            .field("cp_rows", &self.cp_rows)
+            .field("cp_rows", &self.cp.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -47,7 +97,7 @@ impl AisimPricer {
         Ok(Self {
             engine,
             dispatch,
-            cp_rows: false,
+            cp: None,
         })
     }
 
@@ -60,7 +110,7 @@ impl AisimPricer {
     /// The caller establishes the role binding before enabling transport.
     pub fn with_cp_rows(mut self) -> Result<Self, String> {
         Self::check_cp_rows_dispatch(self.dispatch)?;
-        self.cp_rows = true;
+        self.cp.get_or_insert_with(AtomicCpCounters::default);
         Ok(self)
     }
 
@@ -101,7 +151,7 @@ impl AisimPricer {
     ///   clamps this to the rank's KV bound, which IL does not expose; the
     ///   clamp is omitted (every tuple verified so far dispatches Operations).
     pub fn encode(&self, rank: &RankBatch) -> Result<ForwardPassMetrics, String> {
-        Self::encode_rank(rank, self.dispatch, self.cp_rows)
+        Self::encode_rank(rank, self.dispatch, self.cp.is_some())
     }
 
     fn encode_rank(
@@ -232,6 +282,14 @@ impl AisimPricer {
     /// Milliseconds for the ranks, as AISim returns them (rank maximum).
     pub fn price_ms(&self, ranks: &[RankBatch]) -> Result<f64, String> {
         let metrics = self.encode_ranks(ranks)?;
+        if let Some(counters) = &self.cp {
+            let report = self
+                .engine
+                .forward_pass_report(&metrics)
+                .map_err(|e| e.to_string())?;
+            counters.record(report);
+            return Ok(report.time_ms);
+        }
         self.engine
             .forward_pass_time_ms(&metrics)
             .map_err(|e| e.to_string())
@@ -244,7 +302,11 @@ impl StepPricer for AisimPricer {
     }
 
     fn needs_prefill_rows(&self) -> bool {
-        self.cp_rows
+        self.cp.is_some()
+    }
+
+    fn cp_counters(&self) -> Option<CpCounters> {
+        self.cp.as_ref().map(AtomicCpCounters::snapshot)
     }
 
     /// SPOTLAB: patch 16 (spec). Operations dispatch prices `nextn + 1`

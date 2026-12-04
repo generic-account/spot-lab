@@ -1389,6 +1389,60 @@ row. The diagnostics permit explicit fixture paths. Production callers
 use Python's `load_registry()` or Rust's `Registry::reviewed()` to
 select the checked-in registry independently of the run config.
 
+#### 6.8.1 Slice-1 MLA timing compiler
+
+Run the compiler in the pinned AISim Python environment with A1 and A4 and
+the pinned systems data:
+
+```sh
+AISIM_DATA_OFFLINE=1 .venvs/aisim/bin/python -I tools/aisim_probe/compile_spec.py \
+    --cp-tuple kimi-k2.5.h200_sxm.tp8.dcp2 --systems-path SYSTEMS --out /tmp/kimi-dcp2.bin
+```
+
+The tuple supplies the compiler options. The compiler accepts the audited,
+non-excluded Kimi/H200 layout. It writes schema-30 EngineSpec bytes and a
+diagnostic `<out>.json` sidecar. The sidecar includes the tuple and predictor
+provenance, `bin_sha256` (also recorded as `spec_sha256`), `systems_digest`,
+layout, dtypes, and `capacity`. These digests become trusted only when recorded
+in the reviewed support row. The A1/A4 and source-revision labels are taken
+from that row and describe the required build environment.
+
+| Binding | Decoded schema-30 fields |
+|---|---|
+| Checkpoint and GPU/system | `engine.model_name`, `engine.system_name` |
+| AISim timing backend | `engine.backend`, `engine.backend_version` |
+| Parallelism and physical block size | `engine.tp_size`, `moe_tp_size`, `moe_ep_size`, `cp_size`, `dcp_size`, `kv_block_size`. Null DCP denotes DCP1. An omitted op-level CP width denotes 1. NCCL DCP companion ops carry their width in `num_gpus`. |
+| Timing dtypes | `engine.weight_dtype`, `moe_dtype`, `kv_cache_dtype` and MLA module `gemm_quant_mode`, `kv_cache_dtype`, `fmha_quant_mode`. These expose BF16 projections and KV, BF16 FMHA, and INT4 MoE for the slice-1 row. The registry label `int4-experts` describes that combination. |
+| DCP communication | Derived from the DCP companion ops. DCP1 emits none. Active DCP emits Q and LSE all-gathers, LSE correction, and output reduce-scatter. |
+| A4 activation | `engine.extra["spotlab.mla_vllm_partition"] = "1"` and `engine.extra["spotlab.mla_decode_threshold"] = "512"`, including for the DCP1 tuple. |
+| External input fields | `engine.systems_path` and `engine.fpm_parquet_path` must be null. `engine.forward_model = "op_level"` is Operations. |
+
+The checkpoint revision, full checkpoint precision recipe, and A1/A4 patch
+provenance have no dedicated decoded identity. The reviewed binary digest and
+its build provenance bind them. The AISim data revision is provenance and
+the systems digest binds actual inputs. The spec has no slice-1 FA version,
+skip rule, tuple ID, or KV interleave field. The resolved run config and
+effective launch config carry their respective run and launch keys.
+
+The closure digest is SHA-256 over a compact UTF-8 JSON array of entries
+sorted by their root-relative POSIX path, with no trailing newline. Each file
+entry is `[path, size_in_bytes, lowercase_sha256]`. The entries cover the
+system YAML, every file under its `data_dir` (including both communication
+layouts), and `perf_data_reuse_manifest.yaml`. The reuse manifest has entry
+`["perf_data_reuse_manifest.yaml","absent"]` when missing. `data_dir` is relative
+and cannot contain parent components. Paths are confined to the systems root
+after symlink resolution. In-root aliases retain their relative spelling and
+hash the resolved content. Each `reuse.yaml` donor `from_version` must be a
+single safe path component. This keeps declared donors within the backend
+trees already covered by the manifest.
+
+The capacity diagnostic uses the audit's itemized weights and H200
+memory budget at 0.9 utilization. It records the AISim activation, runtime
+and communication reserves separately from the vLLM chunked-prefill workspace.
+The audited ranks have equal resident allocations. `kv_blocks` counts
+physical blocks on one rank and also one scheduler block per DCP group.
+`tokens_per_replica = kv_blocks * b_phys * dcp`.
+
 ### 6.9 CP source audit fixture
 
 `tools/validation/cp/mla_expectations.toml` records the S1-T1 validation
@@ -1596,6 +1650,14 @@ Decode entries use extend 1 and past `context - 1`, and the aggregate
 pricers omit the lists and retain their replay encoding. CP encoding rejects
 inconsistent counts and token sums before AISim prices the rank. Patch A4 uses
 the lists for specs that enable the MLA row partition (design/cp.md §4.3).
+
+CP pricers call `Engine::forward_pass_report` once per pricing call and
+accumulate successful reports, including memo hits. IL's
+`StepPricer::cp_counters() -> Option<CpCounters>` returns `None` by default.
+A CP pricer returns cumulative `u64` counts from CP design §9.4.
+`priced_passes` counts successful pricer calls, while the report counts sum
+work across their ranks. Consumers read the counters after pricing finishes.
+Manifest serialization belongs to S1-R.
 
 **Fields owned by the implementing agent** (reviewed at merge): `InstanceTypeSpec`, `Catalog`, `TransferPricing` and `CapacityTerms` mirror §3. `RequestProgress` follows arch §8.1.
 

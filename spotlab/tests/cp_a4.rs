@@ -4,9 +4,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use aisim_core::perfmodel::engine::{Engine, spec::EngineSpec};
+use aisim_core::perfmodel::engine::{
+    Engine,
+    spec::{EngineSpec, OpSpec},
+};
 use aisim_core::{ForwardPassMetrics, ScheduledRequestMetrics};
-use inference_lab::compute::RankBatch;
+use inference_lab::compute::{CpCounters, RankBatch, StepPricer};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use spotlab::pricer::AisimPricer;
@@ -131,6 +134,369 @@ fn aisim_pricer_transports_exact_rows_to_a4() {
         expected.time_ms.to_bits()
     );
     assert_eq!(pricer.price_ms(&[RankBatch::default()]).unwrap(), 0.0);
+}
+
+fn cp_counters(
+    report: aisim_core::perfmodel::engine::PassReport,
+    priced_passes: u64,
+) -> CpCounters {
+    CpCounters {
+        priced_passes,
+        mix_plan_passes: report.mix_plan_passes * priced_passes,
+        g1_rows: report.g1_rows * priced_passes,
+        se_cold_rows: report.se_cold_rows * priced_passes,
+        se_warm_rows: report.se_warm_rows * priced_passes,
+        mha_rows: report.mha_rows * priced_passes,
+        cold_short_moved: report.cold_short_moved * priced_passes,
+        head_corr_calls: report.head_corr_calls * priced_passes,
+        head_corr_floored: report.head_corr_floored * priced_passes,
+        se_floor_bound: report.se_floor_bound * priced_passes,
+    }
+}
+
+fn rank_batch(prefill: &[(u64, u64)], decode_past: &[u64]) -> RankBatch {
+    RankBatch {
+        num_prefill_requests: prefill.len() as u32,
+        sum_prefill_tokens: prefill.iter().map(|&(q, _)| q as u32).sum(),
+        sum_prefill_kv_tokens: prefill.iter().map(|&(_, past)| past as u32).sum(),
+        num_decode_requests: decode_past.len() as u32,
+        sum_decode_kv_tokens: decode_past.iter().map(|past| *past as u32 + 1).sum(),
+        prefill_rows: prefill
+            .iter()
+            .map(|&(q, past)| (q as u32, past as u32))
+            .collect(),
+        decode_contexts: decode_past.iter().map(|past| *past as u32 + 1).collect(),
+    }
+}
+
+/// Reference the vLLM slot rule with FIFO queues of displaced rows by
+/// region. Count the slowest stripe by placing every token on its rank.
+fn mla_oracle(prefill: &[(u64, u64)], decode_past: &[u64], dcp: usize) -> (CpCounters, u64) {
+    let rows: Vec<_> = prefill
+        .iter()
+        .copied()
+        .chain(decode_past.iter().map(|&past| (1, past)))
+        .collect();
+    let region = |i: usize| match rows[i] {
+        (_, 0) => 3,
+        (q, _) if q > 512 => 2,
+        _ if i < prefill.len() => 1,
+        _ => 0,
+    };
+    let targets: Vec<_> = (0..4)
+        .flat_map(|group| {
+            (0..rows.len())
+                .filter(move |&i| region(i) == group)
+                .map(move |_| group)
+        })
+        .collect();
+    let mut displaced: [_; 4] = std::array::from_fn(|_| Vec::new());
+    for (i, &target) in targets.iter().enumerate() {
+        if region(i) != target {
+            displaced[region(i)].push(rows[i]);
+        }
+    }
+
+    let mut displaced = displaced.map(Vec::into_iter);
+    let mut counts = CpCounters::default();
+    let mut rank_tokens = vec![0; dcp];
+    let mut mha = false;
+    for (i, target) in targets.into_iter().enumerate() {
+        let (q, past) = if region(i) == target {
+            rows[i]
+        } else {
+            displaced[target].next().unwrap()
+        };
+        mha |= q > 512;
+        match (mha, q, past) {
+            (true, _, _) => {
+                counts.mha_rows += 1;
+                counts.cold_short_moved += u64::from(q <= 512 && past == 0);
+            }
+            (false, 1, _) => {
+                counts.g1_rows += 1;
+                for token in 0..=past {
+                    rank_tokens[(token % dcp as u64) as usize] += 1;
+                }
+            }
+            (false, _, 0) => counts.se_cold_rows += 1,
+            (false, _, _) => counts.se_warm_rows += 1,
+        }
+    }
+    let short = counts.se_cold_rows + counts.se_warm_rows;
+    counts.mix_plan_passes = u64::from(short > 0 || (counts.mha_rows > 0 && counts.g1_rows > 0));
+    counts.head_corr_calls =
+        u64::from(dcp > 1) * (u64::from(counts.g1_rows > 0) + u64::from(counts.se_warm_rows > 0));
+    (counts, rank_tokens.into_iter().max().unwrap())
+}
+
+fn check_active_dcp_pricer(bytes: &[u8], systems: &Path) {
+    let pricer = AisimPricer::from_spec_bytes(bytes, systems)
+        .unwrap()
+        .with_cp_rows()
+        .unwrap();
+    let direct = Engine::from_spec_bytes(bytes, systems).unwrap();
+    assert_eq!(pricer.cp_counters(), Some(CpCounters::default()));
+    let mut cases = vec![
+        (vec![], vec![1, 3]),
+        (vec![], vec![2, 2]),
+        (vec![], vec![131_071, 131_073]),
+        (vec![], vec![131_072, 131_072]),
+        (vec![(1, 4096)], vec![]),
+        (vec![(64, 0)], vec![]),
+        (vec![(1024, 0)], vec![]),
+        (vec![(1, 4096), (512, 100), (513, 100)], vec![500, 1001]),
+        (vec![(64, 0), (1024, 0)], vec![1024]),
+        (vec![(1024, 0), (64, 0)], vec![1024]),
+        (vec![(64, 0), (1024, 0), (1, 0)], vec![1024]),
+        (vec![(1, 0), (1024, 0), (64, 0)], vec![1024]),
+        (vec![], vec![]),
+    ];
+    // Fixed seed and a small row alphabet make failures reproducible.
+    let mut seed = 42_u32;
+    let mut next = |n| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) as usize % n
+    };
+    let rows = [
+        (1, 0),
+        (1, 501),
+        (64, 0),
+        (64, 1024),
+        (512, 0),
+        (512, 512),
+        (513, 0),
+        (513, 513),
+        (1024, 0),
+    ];
+    for _ in 0..48 {
+        let prefill = (0..next(6)).map(|_| rows[next(rows.len())]).collect();
+        let decode = (0..next(6)).map(|_| 1 + next(8192) as u64).collect();
+        cases.push((prefill, decode));
+    }
+
+    // These pairs have equal batch size and total KV but different stripe sums.
+    for (i, expected) in [3, 4, 131_073, 131_074].into_iter().enumerate() {
+        let (prefill, decode) = &cases[i];
+        assert_eq!(mla_oracle(prefill, decode, 2).1, expected);
+    }
+
+    let mut total = CpCounters::default();
+    for (prefill, decode) in cases {
+        let input = rank_batch(&prefill, &decode);
+        let expected_metrics = rank(&prefill, &decode);
+        let encoded = pricer.encode(&input).unwrap().scheduled_requests;
+        let expected = &expected_metrics.scheduled_requests;
+        assert_eq!(encoded.num_prefill_requests, expected.num_prefill_requests);
+        assert_eq!(encoded.sum_prefill_tokens, expected.sum_prefill_tokens);
+        assert_eq!(
+            encoded.sum_prefill_kv_tokens,
+            expected.sum_prefill_kv_tokens
+        );
+        assert_eq!(encoded.num_decode_requests, expected.num_decode_requests);
+        assert_eq!(encoded.sum_decode_kv_tokens, expected.sum_decode_kv_tokens);
+        assert_eq!(encoded.extend_lengths, expected.extend_lengths);
+        assert_eq!(encoded.past_kv_lengths, expected.past_kv_lengths);
+
+        let report = direct.forward_pass_report(&[expected_metrics]).unwrap();
+        let (oracle, _) = mla_oracle(&prefill, &decode, 2);
+        assert_eq!(
+            CpCounters {
+                mix_plan_passes: report.mix_plan_passes,
+                g1_rows: report.g1_rows,
+                se_cold_rows: report.se_cold_rows,
+                se_warm_rows: report.se_warm_rows,
+                mha_rows: report.mha_rows,
+                cold_short_moved: report.cold_short_moved,
+                head_corr_calls: report.head_corr_calls,
+                ..CpCounters::default()
+            },
+            oracle,
+            "prefill {prefill:?}, decode past {decode:?}"
+        );
+
+        // Compare independent direct pricing to IL's actual pricing entry point,
+        // once on first use and once more with the AISim rank memo populated.
+        for copies in 1..=2 {
+            let seconds = pricer.step_time_s(std::slice::from_ref(&input)).unwrap();
+            assert_eq!(seconds.to_bits(), (report.time_ms / 1000.0).to_bits());
+            let current = pricer.cp_counters().unwrap();
+            assert_eq!(
+                current,
+                CpCounters {
+                    priced_passes: total.priced_passes + copies,
+                    mix_plan_passes: total.mix_plan_passes + report.mix_plan_passes * copies,
+                    g1_rows: total.g1_rows + report.g1_rows * copies,
+                    se_cold_rows: total.se_cold_rows + report.se_cold_rows * copies,
+                    se_warm_rows: total.se_warm_rows + report.se_warm_rows * copies,
+                    mha_rows: total.mha_rows + report.mha_rows * copies,
+                    cold_short_moved: total.cold_short_moved + report.cold_short_moved * copies,
+                    head_corr_calls: total.head_corr_calls + report.head_corr_calls * copies,
+                    head_corr_floored: total.head_corr_floored + report.head_corr_floored * copies,
+                    se_floor_bound: total.se_floor_bound + report.se_floor_bound * copies,
+                }
+            );
+        }
+        total = pricer.cp_counters().unwrap();
+    }
+    let mut invalid = rank_batch(&[(1, 4096)], &[500]);
+    invalid.sum_decode_kv_tokens += 1;
+    assert!(pricer.step_time_s(&[invalid]).is_err());
+    assert_eq!(pricer.cp_counters(), Some(total));
+}
+
+#[test]
+fn cp_active_dcp_v_int_and_partition_oracle() {
+    let Some(systems) = systems() else { return };
+    check_active_dcp_pricer(&flagged_spec(KIMI2).to_bincode().unwrap(), &systems);
+}
+
+#[test]
+#[ignore = "needs the final bound Kimi DCP2 artifact from S1-K2"]
+fn cp_active_dcp_v_int_final_kimi() {
+    let bytes = std::fs::read(std::env::var_os("SPOTLAB_S1_K2_KIMI_DCP2_SPEC").unwrap()).unwrap();
+    let systems = systems().expect("S1-K2 systems directory is required");
+    check_active_dcp_pricer(&bytes, &systems);
+    check_stripe_mean(&bytes, &systems);
+}
+
+#[test]
+fn cp_mla_stripe_mean_prices_like_uniform_local_kv() {
+    let Some(systems) = systems() else { return };
+    check_stripe_mean(&flagged_spec(KIMI2).to_bincode().unwrap(), &systems);
+}
+
+fn check_stripe_mean(bytes: &[u8], systems: &Path) {
+    let mut spec = EngineSpec::from_bincode(bytes).unwrap();
+    // A4 requires both phase modules. Zero the context module's contribution
+    // and omit the other operators to isolate the generation lookup.
+    let mut context = spec
+        .context_ops
+        .iter()
+        .map(primary_op)
+        .find_map(|op| match op {
+            OpSpec::MlaModuleContext(module) => Some(module.clone()),
+            _ => None,
+        })
+        .expect("expected an MLA context module");
+    context.scale_factor = 0.0;
+    spec.context_ops = vec![OpSpec::MlaModuleContext(context)];
+    let mut modules = spec
+        .generation_ops
+        .iter()
+        .map(primary_op)
+        .filter_map(|op| match op {
+            OpSpec::MlaModuleGeneration(module) => Some(module.clone()),
+            _ => None,
+        });
+    let mut module = modules.next().expect("expected an MLA generation module");
+    assert!(
+        modules.next().is_none(),
+        "expected one MLA generation module"
+    );
+    spec.generation_ops = vec![OpSpec::MlaModuleGeneration(module.clone())];
+    let dcp = module.dcp_size;
+    let scale = module.scale_factor;
+    module.dcp_size = 1;
+    module.scale_factor = 1.0;
+    let mut gathered = module.clone();
+    gathered.num_heads *= dcp;
+    let pricer = AisimPricer::from_spec_bytes(&spec.to_bincode().unwrap(), systems)
+        .unwrap()
+        .with_cp_rows()
+        .unwrap();
+    let db = pricer.engine().database();
+
+    let reference = |batch, local_kv| {
+        // The unpartitioned query accepts local KV directly. Apply the
+        // head correction separately, using the pinned minimum grid key.
+        let query = |kv| {
+            [&module, &gathered].map(|op| op.query_generation(db, batch, kv).unwrap().latency_ms)
+        };
+        let [local_min, gathered_min] = query(2);
+        let [local, full] = query(local_kv);
+        (full - (gathered_min - local_min).max(0.0)).max(local) * scale
+    };
+
+    let ragged = [131_070, 131_072, 131_072];
+    let cases: [(&[(u64, u64)], &[u64]); 3] = [
+        (&[], &ragged),
+        (&[(1024, 0)], &ragged),
+        (&[(1, 131_072)], &[]),
+    ];
+    let mut rejects_lower_lookup = false;
+    let mut rejects_higher_lookup = false;
+    for (prefill, past) in cases {
+        let (counts, stripe_sum) = mla_oracle(prefill, past, dcp as usize);
+        let batch = counts.g1_rows as u32;
+        let local_kv = stripe_sum.div_ceil(counts.g1_rows) as u32;
+        assert_eq!(local_kv, 65_537);
+        let actual = pricer
+            .price_ms(&[rank_batch(prefill, past)])
+            .unwrap()
+            .to_bits();
+        assert_eq!(
+            actual,
+            reference(batch, local_kv).to_bits(),
+            "prefill {prefill:?}, decode past {past:?}, oracle local KV {local_kv}"
+        );
+        // Mutation controls at the lookup boundary. The equality above
+        // must fail if A4 uniformly shifts its local KV by either sign.
+        rejects_lower_lookup |= actual != reference(batch, local_kv - 1).to_bits();
+        rejects_higher_lookup |= actual != reference(batch, local_kv + 1).to_bits();
+    }
+    assert!(
+        rejects_lower_lookup,
+        "fixtures must detect a -1 stripe shift"
+    );
+    assert!(
+        rejects_higher_lookup,
+        "fixtures must detect a +1 stripe shift"
+    );
+}
+
+fn primary_op(op: &OpSpec) -> &OpSpec {
+    match op {
+        OpSpec::Fallback(fallback) => primary_op(&fallback.primary),
+        _ => op,
+    }
+}
+
+#[test]
+fn cp_baseline_reports_and_legacy_pricer_keeps_replay() {
+    let Some(systems) = systems() else { return };
+    let bytes = flagged_spec(KIMI).to_bincode().unwrap();
+    let cp = AisimPricer::from_spec_bytes(&bytes, &systems)
+        .unwrap()
+        .with_cp_rows()
+        .unwrap();
+    let prefill = [(1, 4096), (1024, 0)];
+    let decode = [500, 1001];
+    let input = rank_batch(&prefill, &decode);
+    let report = cp
+        .engine()
+        .forward_pass_report(&[rank(&prefill, &decode)])
+        .unwrap();
+    assert_eq!(
+        cp.price_ms(std::slice::from_ref(&input)).unwrap().to_bits(),
+        report.time_ms.to_bits()
+    );
+    assert_eq!(cp.cp_counters(), Some(cp_counters(report, 1)));
+
+    let legacy = AisimPricer::from_spec_bytes(LLAMA, &systems).unwrap();
+    let mut legacy_metrics = rank(&prefill, &decode);
+    legacy_metrics.scheduled_requests.extend_lengths = None;
+    legacy_metrics.scheduled_requests.past_kv_lengths = None;
+    legacy_metrics.scheduled_requests.sum_decode_kv_tokens = 1502;
+    let replay = legacy
+        .engine()
+        .forward_pass_time_ms(&[legacy_metrics])
+        .unwrap();
+    assert_eq!(
+        legacy.price_ms(&[input]).unwrap().to_bits(),
+        replay.to_bits()
+    );
+    assert_eq!(legacy.cp_counters(), None);
 }
 
 #[derive(Deserialize)]
