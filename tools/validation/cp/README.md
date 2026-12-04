@@ -1,88 +1,79 @@
 # Slice-1 DCP preparation
 
-[Design rev. 4](../../../docs/design/cp.md) defines the support matrix and the
-M1 timing gate. Keep a separate launch log for each DCP size.
+[CP design rev. 8.1](../../../docs/design/cp.md) §8 defines the M1 gate.
+[MLA audit](../../../docs/design/cp_mla_audit.md) describes the Kimi kernels
+and the launch evidence to retain. The existing `m1_launch_p5.sh` is the
+earlier Qwen/p5 launch helper.
 
-## Model input
-
-The Qwen IL input follows the pinned Qwen3-MoE configuration and uses the
-repository's single-stream approximation for FP8 weight bytes. TP8 stores
-one BF16 K head and one BF16 V head on each rank, so a stored token takes
-`94 × 2 × 128 × 2 = 48,128` bytes per rank at either DCP size. The IL model
-counts all four logical KV heads, for 192,512 bytes per token.
-
-A CPU-only check with the pinned AISim environment used the Qwen config's
-architecture and FP8 metadata in a local config, with vLLM 0.32.0, H100,
-TP8/EP8, and BF16 KV. AISim's `estimate_num_gpu_blocks` diagnostics reported
-`kv_size_per_token_bytes` of 48,128 at DCP1 and 24,064 at DCP2. That field
-counts bytes per logical token after striping, so it must be multiplied by
-DCP size to recover the bytes per physically stored token. This check covers
-KV geometry. Kimi-K2.5 remains excluded in the support matrix pending G-KIMI.
-
-## M1 on p5.48xlarge
-
-Generate the evidence manifest once S1-K provides the integer pool block
-counts for the two p5 tuples. Supply each tuple's block count directly.
+## Generate the CPU-only grid
 
 ```bash
-python -I tools/validation/cp/m1_grid.py \
-  --dcp1-blocks "$DCP1_BLOCKS" --dcp2-blocks "$DCP2_BLOCKS" --output m1-grid.json
+python3 -I tools/validation/cp/m1_grid.py --output m1-grid.json
 ```
 
-The manifest records binary decode KV lengths of 1, 32, 128 and 250 times
-1,024 tokens. The last length is `250 * 1024 = 256000`. Each request reserves
-one generated token. vLLM's block pool reserves block 0 as the null block, so
-admission checks and decode maxima use `usable_blocks = kv_blocks - 1`.
-Keep the reported pool count for the V-CAP comparison. Maxima can fall outside
-the powers-of-two timing grid.
+The grid binds Kimi-K2.5 on p5en at TP8/EP8 with DCP1 and DCP2, four warm-up
+steps and 16 measured steps. It picks a 32,768-token scheduler budget to fit
+the 16k prefills unchunked and retains the 33-sequence limit. The 250k decode
+length uses 256,000 tokens. The mixed cells use a 32k decode length at each
+shared decode batch size for that length. Their ordinary warm row uses 2k
+new tokens on 32k cached tokens. The decode-path variants use the specified
+128-token warm extend, with and without the specified 2k cold prefill. The
+separate cold-short ordering probe in §4.3 remains an S1-T1 input.
 
-For each warm prefix and prefill length, the grid selects the largest candidate
-decode length that fits with that warm prefill on both DCP sizes, once per
-decode batch size. It omits the pairing if no length fits both sides. Each
-request's full resident KV is rounded separately to its scheduler block.
+`m1_grid.v1` lists starting KV lengths as `decode` and ordered
+`[cached prefix, new tokens]` rows as `prefills`. Every cell has a stable ID
+within the grid file, per-width feasibility reasons, and a classification.
+Only `shared` cells are required timing cells. Ragged rows link to their
+uniform control and carry the expected per-width stripe sums for every
+measured step. At 250k, the shared decode batches are 1 and 2, while 5 is a
+DCP2 capacity maximum. The 64k cold prefill is conditional on the token budget.
 
-Prefix caching stays enabled. Give each request a unique random token prefix
-that differs within the first cacheable block, except when deliberately
-reusing the primed prefix for a warm prefill. Prime that prefix before measuring,
-keep it resident through the mixed passes, and verify the expected cache hit.
-If it is evicted between trials, prime it again before taking another sample.
+## S1-F2 launch and evidence
 
-Keep the manifest with the launch logs. Its planning estimate budgets 45 min
-to load each tuple, an average of 40 s per shared cell per tuple including
-priming and sampling, and 10 min for session overhead. The maximum is 55 cells
-per tuple (24 decode, 7 cold/warm and 24 mixed), or about 173 min for the pair.
-This estimate assumes staged weights and counts shared timing cells. Run
-capacity probes within the session overhead.
-
-On an existing p5.48xlarge machine with vLLM 0.32.0, run each side in its own
-new evidence directory. Stop the first server before starting the second.
+Run only after the owner releases the GPU budget. On the provisioned
+p5en.48xlarge, verify IMDS instance type, eight free H200 GPUs, and the
+pinned vLLM installation. Preserve these checks in the launch evidence and
+capture the complete stdout and stderr of each invocation separately.
 
 ```bash
-tools/validation/cp/m1_launch_p5.sh 1 evidence-dcp1
-tools/validation/cp/m1_launch_p5.sh 2 evidence-dcp2
+python3 -I -u tools/validation/cp/m1_benchmark.py \
+  --grid m1-grid.json --dcp 1 --output evidence-dcp1 > launch-dcp1.log 2>&1
+python3 -I -u tools/validation/cp/m1_benchmark.py \
+  --grid m1-grid.json --dcp 2 --output evidence-dcp2 > launch-dcp2.log 2>&1
 ```
 
-The script checks the instance type using IMDSv2 and requires eight H100 80 GB
-GPUs with no active compute processes and at most 256 MiB used per GPU.
-It binds to `127.0.0.1:8000` and polls `/health` before reporting readiness.
-Run the timing harness from another shell after readiness. The default load
-deadline is 45 min (`M1_READY_TIMEOUT_SECONDS`). The overall watchdog covers
-loading and serving for up to 85 min (`M1_OVERALL_TIMEOUT_SECONDS`).
-Both overrides take integer seconds.
+Each launch copies the exact grid bytes, dumps `effective_config.json`, and
+writes `cells.jsonl` with observed blocks, per-step scheduler rows, timing
+samples and cache hits. `--config-only` stops after launch and the dump.
+Keep launch logs for the loaded snapshot, KV-size line, attention/FA choices,
+and the humming WNA16 expert implementation. The dump records the engine's
+pinned revision and the loaded HF config commit when exposed by vLLM.
 
-`launch.log` records the IMDS type, `nvidia-smi -L`, the driver and CUDA
-versions from `nvidia-smi`, the invocation, and combined server output. At INFO,
-`--aggregate-engine-logging` enables
-`AggregatedLoggingStatLogger.log_engine_initialized`, which emits
-`after num_gpu_blocks is: N`. Retain the KV-size and selected backend messages,
-the backend's `Using FlashAttention version ...` line, the launcher’s resolved
-`dcp_q_replicate` engine-args line, and the SHA-256 written on exit.
+Decode setup primes reusable full blocks and starts all decode rows in one
+setup pass. Fresh one-token-output prefill requests enter every warm-up and
+measured step. Samples are synchronous offline engine-step wall time in
+milliseconds. Setup, priming and submission are outside the timed region.
+Scheduler rows are actual `[past, new]` values keyed by internal request ID.
+The optional `attention_split` field is null when worker debug partition
+metadata is unavailable. Preserve worker partition evidence if the session
+provides it.
 
-SpotLab V-CAP configs must match the launch's `max_num_seqs=33` and
-`max_num_batched_tokens=8192` because both affect memory profiling. The timing
-harness must hold the listed decode/prefill composition and record scheduler
-passes. Prefills exceeding the 8,192-token budget span multiple passes, and
-mixed passes share that budget with the decode requests.
+## S1-F3 and S1-E interfaces
+
+Use `Limits.from_dump` and `feasibility` to recheck the original grid against
+both observed configurations. Keep a planned shared cell required even if
+the observed limits reject it. Use the measured scheduler rows to verify
+each ragged control pair and compare the raw measured samples with
+predictions from the corresponding exact tuple. The
+`m1_record.schema.json` schema covers one ordered baseline/candidate pair.
+Validate the cross-field identity and gate rules in §8 before registering
+the record hash on both rows.
+
+S1-E can reuse each cell's starting KV and prefill rows as fixture inputs.
+At measured step index `w + i`, a decode row uses one new token with
+`k + w + i - 1` past tokens. The M1 mixed cell with the added 2k cold row
+does not exercise the separate cold-short arrival-order probe. Use the
+S1-T1 outcome for the cold-short partition expectations in S1-E.
 
 ## Mixed-step routing probe (cp.md §4.3 C1, OQ 13)
 
