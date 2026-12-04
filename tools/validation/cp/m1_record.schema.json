@@ -1,0 +1,350 @@
+{
+  "type": "object",
+  "required": [
+    "schema",
+    "pair",
+    "baseline",
+    "candidate",
+    "grid_sha256",
+    "spotlab_commit",
+    "cells",
+    "verdict"
+  ],
+  "properties": {
+    "schema": {
+      "const": "m1_record.v1"
+    },
+    "pair": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 2,
+      "maxItems": 2,
+      "uniqueItems": true,
+      "description": "Ordered [DCP1 tuple ID, active DCP tuple ID]."
+    },
+    "baseline": {
+      "$ref": "#/$defs/launch"
+    },
+    "candidate": {
+      "$ref": "#/$defs/launch"
+    },
+    "grid_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "spotlab_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{7,40}$"
+    },
+    "cells": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/cell"
+      },
+      "minItems": 1
+    },
+    "verdict": {
+      "enum": [
+        "pass",
+        "fail"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SpotLab M1 comparison for one tuple pair",
+  "description": "Semantic checks in cp.md \u00a78 apply in addition to structural validation.",
+  "$defs": {
+    "launch": {
+      "type": "object",
+      "required": [
+        "tuple_id",
+        "row_digest",
+        "dcp",
+        "effective_config_sha256",
+        "launch_log_sha256",
+        "artifact"
+      ],
+      "properties": {
+        "tuple_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "row_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "dcp": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "effective_config_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "launch_log_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "artifact": {
+          "type": "object",
+          "required": [
+            "bin_sha256",
+            "systems_digest",
+            "aisim_commit",
+            "aisim_data_rev",
+            "patches"
+          ],
+          "properties": {
+            "bin_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "systems_digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "aisim_commit": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{7,40}$"
+            },
+            "aisim_data_rev": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{7,40}$"
+            },
+            "patches": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 1
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "step": {
+      "type": "object",
+      "required": [
+        "step",
+        "measured",
+        "step_time_ms",
+        "scheduled_batch",
+        "num_cached_tokens",
+        "stripe_sum",
+        "attention_split"
+      ],
+      "properties": {
+        "step": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "measured": {
+          "type": "boolean"
+        },
+        "step_time_ms": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "scheduled_batch": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "minItems": 2,
+            "maxItems": 2,
+            "description": "[past tokens before the step, new tokens scheduled]"
+          }
+        },
+        "num_cached_tokens": {
+          "type": "array",
+          "items": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "minItems": 0
+        },
+        "stripe_sum": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "attention_split": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "required": [
+            "decode_rows",
+            "prefill_rows"
+          ],
+          "properties": {
+            "decode_rows": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "prefill_rows": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "measurement": {
+      "type": "object",
+      "required": [
+        "cell_id",
+        "executed",
+        "num_gpu_blocks",
+        "steps"
+      ],
+      "properties": {
+        "cell_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "executed": {
+          "type": "boolean"
+        },
+        "num_gpu_blocks": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/step"
+          },
+          "minItems": 0
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "executed": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "steps": {
+                "minItems": 1
+              }
+            },
+            "not": {
+              "required": [
+                "errors"
+              ]
+            }
+          },
+          "else": {
+            "required": [
+              "errors"
+            ]
+          }
+        }
+      ]
+    },
+    "tuple_result": {
+      "type": "object",
+      "required": [
+        "predicted_step_time_ms",
+        "measurement",
+        "verdict"
+      ],
+      "properties": {
+        "predicted_step_time_ms": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "minItems": 0
+        },
+        "measurement": {
+          "$ref": "#/$defs/measurement"
+        },
+        "verdict": {
+          "enum": [
+            "pass",
+            "fail",
+            "missing"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "cell": {
+      "type": "object",
+      "required": [
+        "cell_id",
+        "baseline",
+        "candidate",
+        "predicted_dcp_ratio",
+        "measured_dcp_ratio",
+        "verdict"
+      ],
+      "properties": {
+        "cell_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "baseline": {
+          "$ref": "#/$defs/tuple_result"
+        },
+        "candidate": {
+          "$ref": "#/$defs/tuple_result"
+        },
+        "predicted_dcp_ratio": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "measured_dcp_ratio": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "verdict": {
+          "enum": [
+            "pass",
+            "fail",
+            "missing"
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}
