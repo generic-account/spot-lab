@@ -10,6 +10,7 @@ from typing import List, Optional
 
 from .. import defaults as DF
 from .. import search3 as S3
+from ..policies import MIGRATION_POLICIES
 
 
 MODES = ("failure_free", "long_horizon", "event_conditioned")
@@ -27,12 +28,6 @@ REPLACE_AT = ("kill", "notice")
 REPLACE_AT_POLICIES = ("drain", "replay", "migrate_all", "jit_hybrid", "admission_hybrid",
                        "oracle_admission", "overprovision_fallback")  # policies with a replace_at choice (run.v2 [candidate])
 
-
-# Decode-migration policies (IL patch 8, docs/design/migration.md §4) and their parameters, each a
-# sweepable axis in [search] (or every role's table, like policy). A candidate of such a policy
-# carries the chosen values as `policy_params`; run.v2 gets them as a [policy] table.
-# `oracle_admission` is the labeled oracle baseline (reads target output lengths).
-MIGRATION_POLICIES = ("migrate_all", "jit_hybrid", "admission_hybrid", "oracle_admission")
 
 
 MIGRATION_PARAMS = ("max_concurrent_migrations_per_source", "migration_mode", "migration_setup_s",
