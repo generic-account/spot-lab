@@ -1,0 +1,261 @@
+# Source locations are relative to the respective upstream checkout.
+vllm_commit = "5df63a7203cdb9328d824a27b682e77c7b9928be"
+aisim_commit = "8d4c500a1c618b0259ab494a07ee4ae4a47b758b"
+aisim_patch = "A1"
+aisim_data_commit = "c231f32bf3510fcd1addfe613d14619a79a4c24e"
+
+[backend]
+decode = "FLASH_ATTN_MLA"
+prefill = "FLASH_ATTN"
+kv_dtype = "bfloat16"
+interleave = 1
+pcp = 1
+dcp_comm = "ag_rs"
+direct_q_gather = false
+direct_kv_gather = false
+source = [
+  "vllm/platforms/cuda.py:146-151",
+  "vllm/platforms/interface.py:481-495",
+  "vllm/v1/attention/backends/mla/prefill/flash_attn.py:302-307",
+  "vllm/v1/attention/backends/mla/flashattn_mla.py:129-147",
+  "vllm/config/parallel.py:607-625",
+  "vllm/v1/attention/ops/dcp.py:1526-1533",
+  "vllm/v1/attention/ops/cp_common.py:60-87",
+]
+
+[partition]
+threshold_by_dcp = { "1" = 512, "2" = 512 }
+require_uniform = false
+treat_short_extends_as_decodes = true
+regions = ["decode", "short_extend", "long_extend", "cold"]
+reorder = "Classify by computed tokens, scheduled tokens and prompt completion. Keep correctly placed slots. Stable-sort only the misplaced source slots by region, then permute into the misplaced destinations."
+split = "Take the prefix before the first reordered row with query length above threshold, or the whole batch if no such row exists."
+source = [
+  "vllm/v1/worker/gpu_model_runner.py:1116-1125",
+  "vllm/v1/attention/backends/mla/flashattn_mla.py:129-147",
+  "vllm/v1/attention/backend.py:655-680",
+  "vllm/v1/attention/backends/utils.py:833-874",
+  "vllm/v1/attention/backends/utils.py:923-982",
+  "vllm/model_executor/layers/attention/mla_attention.py:2571-2577",
+]
+
+# Each row is [query tokens, already computed tokens, prompt tokens].
+# Each case inherits partition.source and runs at every width in threshold_by_dcp.
+[rows]
+decode = [1, 1024, 1024]
+cold64 = [64, 0, 64]
+cold1024 = [1024, 0, 1024]
+warm1 = [1, 1024, 1025]
+warm512 = [512, 1024, 1536]
+warm513 = [513, 1024, 1537]
+
+[[row_cases]]
+id = "m4_cold_short_first"
+input = ["decode", "cold64", "cold1024"]
+reordered = ["decode", "cold64", "cold1024"]
+mqa_rows = 2
+mqa_tokens = 65
+
+[[row_cases]]
+id = "m4_cold_long_first"
+input = ["decode", "cold1024", "cold64"]
+reordered = ["decode", "cold1024", "cold64"]
+mqa_rows = 1
+mqa_tokens = 1
+
+[[row_cases]]
+id = "only_misplaced_slots_move"
+input = ["cold64", "cold1024", "decode"]
+reordered = ["decode", "cold1024", "cold64"]
+mqa_rows = 1
+mqa_tokens = 1
+
+[[row_cases]]
+id = "long_extend_precedes_cold_short"
+input = ["cold64", "warm513", "warm1", "warm512", "decode"]
+reordered = ["decode", "warm512", "warm1", "warm513", "cold64"]
+mqa_rows = 3
+mqa_tokens = 514
+
+[[row_cases]]
+id = "all_short"
+input = ["cold64", "warm512", "decode"]
+reordered = ["decode", "warm512", "cold64"]
+mqa_rows = 3
+mqa_tokens = 577
+
+[[row_cases]]
+id = "only_long"
+input = ["cold1024"]
+reordered = ["cold1024"]
+mqa_rows = 0
+mqa_tokens = 0
+
+[decode]
+query_dim = 576
+value_dim = 512
+local_heads = 8
+source = [
+  "vllm/model_executor/layers/attention/mla_attention.py:1075-1148",
+  "vllm/model_executor/layers/attention/mla_attention.py:2638-2655",
+  "vllm/v1/attention/backends/utils.py:1115-1156",
+  "crates/core/src/perfmodel/operators/attention.rs:505-510",
+  "tools/validation/cp/mla_memory.py:83-87",
+]
+# N counts scheduled query tokens on the MQA path, including short extends.
+# Shapes are whole-buffer keys for collectives. h is local heads and d is DCP width.
+[[decode.ops]]
+name = "q_absorb"
+detail = "BMM produces 512 values per head. The 64 RoPE values stay separate at DCP1 and are concatenated before query gather at DCP2. The shape records the logical combined query."
+dcp_only = false
+shape = ["N", "h", "576"]
+vllm_dtype = "bfloat16"
+source = ["vllm/model_executor/layers/attention/mla_attention.py:1075-1112"]
+
+[[decode.ops]]
+name = "q_all_gather"
+dcp_only = true
+shape = ["N", "h*d", "576"]
+vllm_dtype = "bfloat16"
+aisim_dtype = "half"
+source = ["vllm/v1/attention/ops/dcp.py:1592-1596", "python/aisim/src/aisim_core/sdk/models/base.py:401-427"]
+
+[[decode.ops]]
+name = "flash_attn_varlen_func"
+dcp_only = false
+shape = ["N", "h*d", "512"]
+vllm_dtype = "bfloat16"
+source = ["vllm/v1/attention/backends/mla/flashattn_mla.py:365-407", "vllm/model_executor/layers/attention/mla_attention.py:2638-2655"]
+
+[[decode.ops]]
+name = "lse_all_gather"
+dcp_only = true
+shape = ["d", "N", "h*d"]
+vllm_dtype = "float32"
+aisim_dtype = "half"
+aisim_elements_per_value = 2
+source = ["vllm/v1/attention/ops/dcp.py:448-467", "python/aisim/src/aisim_core/sdk/models/base.py:438-445"]
+
+[[decode.ops]]
+name = "lse_correct"
+dcp_only = true
+shape = ["N", "h*d", "512"]
+vllm_dtype = "bfloat16"
+source = ["vllm/v1/attention/ops/dcp.py:456-467", "python/aisim/src/aisim_core/sdk/models/base.py:446-448"]
+
+[[decode.ops]]
+name = "out_reduce_scatter"
+dcp_only = true
+shape = ["N", "h*d", "512"]
+vllm_dtype = "bfloat16"
+aisim_dtype = "half"
+source = ["vllm/v1/attention/ops/dcp.py:471-493", "python/aisim/src/aisim_core/sdk/models/base.py:449"]
+
+[[decode.ops]]
+name = "v_up_proj"
+detail = "Shape is the input after reduce-scatter, over local heads. The shared TP output projection follows the attention module."
+dcp_only = false
+shape = ["N", "h", "512"]
+vllm_dtype = "bfloat16"
+source = ["vllm/model_executor/layers/attention/mla_attention.py:1133-1148", "vllm/model_executor/layers/attention/mla_attention.py:1381-1413", "vllm/model_executor/layers/mla.py:255", "vllm/model_executor/models/deepseek_v2.py:1106-1113"]
+
+# Each example is DCP rank lengths for interleave 1, including the scheduled query.
+[[decode.stripes]]
+past = 1024
+q = 1
+local_by_dcp = { "1" = [1025], "2" = [513, 512] }
+
+[[decode.stripes]]
+past = 1025
+q = 64
+local_by_dcp = { "1" = [1089], "2" = [545, 544] }
+
+[context_module]
+prefix_axis = false
+lookup_heads = "h"
+lookup_length = "isl+prefix"
+prefix_correction = true
+source = [
+  "crates/core/src/perfmodel/operators/mla.rs:225-256",
+  "crates/core/src/perfmodel/operators/mla.rs:642-669",
+  "crates/core/src/perfmodel/perf_database/mla.rs:1026-1103",
+]
+
+[generation_module]
+smallest_seq_len = 2
+length_columns = ["isl", "step"]
+kernel_source = "FLASH_ATTN_MLA"
+kv_cache_dtype = "bfloat16"
+row_count = 4416
+data_path = "data/op-latency/h200_sxm/mla/vllm/0.32.0/mla_generation_module_perf.parquet"
+sha256 = "889c98f140c5a40457a820d911bad1c5dc8dd0bf2a1ccac7c46c07f26544e623"
+source = [
+  "crates/core/src/perfmodel/operators/mla.rs:259-278",
+  "crates/core/src/perfmodel/perf_database/mla.rs:1123-1160",
+]
+
+[chunks]
+workspace_rows = 65536
+local_budget_by_dcp = { "1" = 65536, "2" = 32768 }
+source = [
+  "vllm/model_executor/layers/attention/mla_attention.py:1918-1986",
+  "vllm/model_executor/layers/attention/mla_attention.py:1989-2001",
+  "vllm/model_executor/layers/attention/mla_attention.py:2043-2079",
+  "vllm/model_executor/layers/attention/mla_attention.py:2293-2317",
+]
+
+# Single warm MHA row. Counts inherit chunks.source. DCP1 uses local chunks
+# without a collective. DCP2 gathers the same logical chunks from two stripes.
+[[chunks.cases]]
+prefix = 32768
+logical_chunk_tokens = [32768]
+local_rows_by_dcp = { "1" = [32768], "2" = [16384] }
+kv_gathers_by_dcp = { "1" = 0, "2" = 1 }
+
+[[chunks.cases]]
+prefix = 131072
+logical_chunk_tokens = [65536, 65536]
+local_rows_by_dcp = { "1" = [65536, 65536], "2" = [32768, 32768] }
+kv_gathers_by_dcp = { "1" = 0, "2" = 2 }
+
+[[chunks.cases]]
+prefix = 65537
+logical_chunk_tokens = [65536, 1]
+local_rows_by_dcp = { "1" = [65536, 1], "2" = [32768, 1] }
+kv_gathers_by_dcp = { "1" = 0, "2" = 2 }
+
+[[deviations]]
+id = "mixed_pass_routing"
+vllm = "MQA and MHA groups are executed separately in the same layer."
+aisim = "Mixed passes fold context_mla_block into Pass 1 at total scheduled tokens and omit the generation module and its companions."
+source = ["vllm/model_executor/layers/attention/mla_attention.py:993-1017", "vllm/model_executor/layers/attention/mla_attention.py:1109-1148", "crates/core/src/perfmodel/operators/op.rs:590-603", "crates/core/src/perfmodel/session.rs:713-816"]
+
+[[deviations]]
+id = "row_partition"
+vllm = "Uses the ordered 512-token partition, including eligible warm and cold short rows."
+aisim = "Uses request phase aggregates."
+source = ["vllm/v1/attention/backends/utils.py:833-874", "crates/core/src/perfmodel/session.rs:685-723"]
+
+[[deviations]]
+id = "generation_heads_and_stripe"
+vllm = "Projection and absorbed BMMs use h heads. FA-MLA sees h*d heads and individual local lengths."
+aisim = "Prices the fused module at h*d heads using the rounded stripe of a representative length."
+source = ["vllm/model_executor/layers/attention/mla_attention.py:1075-1148", "vllm/model_executor/layers/attention/mla_attention.py:2638-2655", "crates/core/src/perfmodel/operators/mla.rs:259-278", "crates/core/src/perfmodel/operators/attention.rs:505-510"]
+
+[[deviations]]
+id = "collective_dtype_and_empty_stripes"
+vllm = "BF16 query and reduce-scatter buffers, FP32 LSE and an empty-stripe mask before combining."
+aisim = "Uses half-sized communication elements (two per FP32 LSE), with no separate mask op."
+source = ["vllm/v1/attention/ops/dcp.py:448-493", "python/aisim/src/aisim_core/sdk/models/base.py:415-449"]
+
+[[deviations]]
+id = "mla_context_gather_aggregate"
+vllm = "New-token attention on h heads. Per context chunk: local padded gather, all-gather at DCP2, unpad/reorder, kv_b_proj, noncausal attention and incremental merge. Final merge with new-token attention."
+aisim = "Context module at h heads with a prefix correction and one unpadded aggregate B*prefix*576 half-element all-gather at DCP2. It has no separate prices for per-chunk padding, reorder, projection launches or merges."
+source = ["vllm/model_executor/layers/attention/mla_attention.py:3037-3180", "vllm/model_executor/layers/attention/mla_attention.py:3217-3260", "crates/core/src/perfmodel/operators/mla.rs:225-256", "crates/core/src/perfmodel/operators/mla.rs:653-669", "crates/core/src/perfmodel/operators/attention.rs:214-233"]
+
+[[deviations]]
+id = "direct_collectives"
+vllm = "Can choose direct NVLS query and KV gathers in auto mode. The fixture pins both off."
+aisim = "Prices NCCL collectives."
+source = ["vllm/v1/attention/ops/cp_common.py:60-87", "vllm/v1/attention/ops/dcp.py:1583-1608", "vllm/v1/attention/ops/dcp.py:1610-1649", "python/aisim/src/aisim_core/sdk/models/base.py:405-416", "crates/core/src/perfmodel/operators/attention.rs:225-232"]

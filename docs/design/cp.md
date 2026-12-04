@@ -26,7 +26,7 @@ Status: **rev. 8.1, for a confirm review.**
   - **M1, seam.** The decode stripe is computed **inside A4** from the lists, over q = 1 decode-path rows, per row. SpotLab sends true aggregates, so list/aggregate invariants are exact. The bracket and the encoded aggregate are gone. V-INT is a single call. S1-DP shrinks to the SpotLab pricer path plus a brute-force stripe oracle (S).
   - **M2, counters.** A4 adds `Engine::forward_pass_report`, a memoized report with counts. IL's `StepPricer` gains a default `cp_counters()`, so the driver can fill `manifest.cp.counters`.
   - **M3, ids.** `candidate_id` folds in `cp_tuple` when present, in both Rust `manifest::candidate_id` and Python `_id_table`. The stale `[engine.<role>]` references are fixed.
-  - **M4.** The cold-short clause of the partition is provisional until S1-T1 pins `[decode, cold short, cold long]` in both arrival orders.
+  - **M4.** S1-T1 resolved the cold-short partition. The split depends on the cold-row order after vLLM reorders the batch.
   - **Minors.**
     - A4(c) uses s_min = 2 (the grid's smallest `seq_len`), one batch for all four terms, and a bracket clamped at ≥ 0.
     - The `dcp_comm` check at dcp = 1 expects zero `*_dcp_*` ops.
@@ -424,12 +424,9 @@ Rev. 4's "3 and 4" applied the MLA rule to GQA.
 - **Prefill:** auto-selected by `Platform.get_mla_prefill_backend_cls`. On SM90 its priority list contains only `FLASH_ATTN` (`vllm/platforms/interface.py`). The row pins `mla_prefill_backend = "FLASH_ATTN"`.
 
 **Row partition (vLLM 0.32).** `mla_attention.py` `forward_impl` splits each pass in two.
-- **Reorder.** `reorder_batch_to_split_decodes_and_prefills` (`v1/attention/backends/utils.py` ≈:905) orders rows as decode → short extend → long extend → prefill. A row "has context" iff `num_computed_tokens > 0`, which includes prefix-cache hits.
-- **Split.** `split_decodes_and_prefills` (utils.py ≈:803): if the pass's maximum query length is ≤ the threshold, every row takes the decode path; otherwise the rows before the first row with q > threshold do.
-- **Threshold.** FA-MLA's builder sets `reorder_batch_threshold = 512` with `query_len_support = VARLEN`. Because `supports_dcp_with_varlen = (interleave_size == 1)`, `_init_reorder_batch_threshold` (`v1/attention/backend.py` ≈:655-680) keeps **512 under DCP**.
-- **Result, at DCP1 and DCP-d alike:**
-  - **Decode path** (MQA, absorbed, `forward_mqa` with varlen queries and `cp_tot_seqused_k`): rows with context and q ≤ 512 (decodes and short extends), plus cold rows with q ≤ 512 **only when no row in the pass exceeds 512**. The cold-row clause is **provisional (rev. 8, M4).** With no long extend, a cold short row and a cold long row share the reorder's prefill region. The clause holds only if vLLM 0.32 orders q > 512 first inside that region, or `split_decodes_and_prefills` tests `seq_lens == query_lens`. S1-T1 pins `[decode, cold q = 64, cold q = 1,024]` in both arrival orders from `utils.py@v0.32.0`. A4 implements whatever S1-T1 records, and the clause is corrected here if it differs.
-  - **MHA path** (FLASH_ATTN prefill with chunked context): every other row.
+- **Reorder.** `reorder_batch_to_split_decodes_and_prefills` (`v1/attention/backends/utils.py:905-982`) targets decode → short extend → long extend → cold prefill. Context means `num_computed_tokens > 0`, including prefix-cache hits. Among context rows at or below the threshold, decode means `num_computed_tokens >= num_prompt_tokens`. Slots already in their target region stay fixed. Only misplaced slots are stably sorted by region and permuted.
+- **Split.** FA-MLA uses VARLEN at threshold **512** at DCP1 and DCP2 with interleave 1. With PCP off, the MQA group is the entire prefix before the first reordered row with q > 512, or the entire batch if every q ≤ 512 (`utils.py:833-874`). The remainder takes the MHA path.
+- **Cold-short ordering (M4).** `[decode, cold 64, cold 1024]` routes the first two rows to MQA. `[decode, cold 1024, cold 64]` routes only decode to MQA. Both inputs already match the target regions. The [S1-T1 fixture](../../tools/validation/cp/mla_expectations.toml) also captures a batch where moving only misplaced slots changes the relative order of the cold rows.
 
 **What the pinned AISim does instead (Gemini C1, C2).**
 - **C1, mix-step routing.** `Op::is_context_attention` / `is_generation_attention` (`operators/op.rs` ≈:590) match only the names `context_attention` and `generation_attention`. On a mixed pass, `get_mix_step_ops` (`session.rs` ≈:722-816, called from `runtime.rs` ≈:4256) therefore:
@@ -473,6 +470,7 @@ Rev. 4's "3 and 4" applied the MLA rule to GQA.
     - every decode-bucket extend is 1.
 
     Any violation is refused. A one-token prefill chunk stays in the prefill bucket of the aggregates (as `RankBatch::push` puts it), and the partition still classifies it by (q, past).
+  - Exact vLLM reorder uses the pre-reorder input slots and prompt completion state. The current row lists preserve simulator bucket order and do not encode full vLLM input-slot state. S1-A4 must use the documented simulator input order and bucket membership for its modeled pass, and must preserve sensitivity to cold-row order.
   - **Partition** by the §4.3 rule with the threshold from `extra`, into three groups:
     - **G1:** decode-path rows with q = 1;
     - **G_se:** decode-path rows with q > 1;
@@ -506,7 +504,7 @@ Rev. 4's "3 and 4" applied the MLA rule to GQA.
   - **Routing:** every compiled op is priced exactly once per mixed pass (an op-count ledger), and no MLA module op appears in Pass 1.
   - **Decode-KV sensitivity:** on a mixed pass, raising decode KV strictly raises the step time, at DCP1 and DCP2.
   - **Collectives:** the four `*_dcp_*` ops are non-zero on mixed and decode-only DCP2 passes, and absent at DCP1.
-  - **Partition:** a 512-token extend with context is in the decode group; 513 is not; a cold 64-token row is in the decode group alone, and in the MHA group beside a 1,024-token row; a one-token prefill chunk with context is in the decode group.
+  - **Partition:** a 512-token extend with context is in the decode group; 513 is not; a cold 64-token row is in the decode group alone, and may enter either group beside a 1,024-token row depending on the reordered positions; a one-token prefill chunk with context is in the decode group.
   - **Head correction:** the identity at d = 1; the floor; the ≥ 0 clamp; s_min = 2; recomputation from the recorded lookups.
   - **Dispatch (rev. 8):** a pure short-extend pass (one row, T = 64, past = 131,072) and a lone cold short row each take the mix plan, with non-zero DCP collectives at DCP2; an all-q = 1 pass takes the generation path; a pure-MHA pass is bit-identical to the flag-off context path.
   - **Memo (rev. 8):** two passes with equal aggregates but different lists (e.g. two extends of 512 + 512 vs 64 + 960 on equal prefixes) price differently, and a repeated pass returns identical time and counts.
@@ -534,7 +532,7 @@ Rev. 4's "3 and 4" applied the MLA rule to GQA.
 
   After the last chunk it merges with the suffix attention (`merge_attn_states`).
 - **AISim** prices the DCP1 MLA context graph plus **one aggregate `dcp_context_gather`** of the unpadded stripe bytes (`operators/attention.rs` ≈:214).
-- **Consequences.** Within one chunk AISim differs only by padding bytes and per-chunk launch overheads. Across chunks it misses the per-chunk collectives, padding, `kv_b_proj` launches and merges. S1-T1 pins the per-chunk token count at each width (the workspace is in gathered tokens, so DCP changes the local share per chunk). V-OPS checks AISim's ops against S1-T1's **documented deviation list**.
+- **Consequences.** Within one chunk AISim differs only by padding bytes and per-chunk launch overheads. Across chunks it misses the per-chunk collectives, padding, `kv_b_proj` launches and merges. S1-T1 pins a 65,536-token workspace with 65,536 local rows at DCP1 and 32,768 at DCP2. A single 32 Ki-token prefix takes one chunk at both widths. A single 128 Ki-token prefix takes two at both widths. V-OPS checks AISim's ops against S1-T1's **documented deviation list**.
 - **Gate.** M1 contains warm cells at P = 32k (one chunk) and P = 128k (two chunks at DCP1), the short-extend cells, and mixed cells (§8). If any of them fails the M1 criteria, **S1-MC** models the chunk graph (per-chunk padded all-gathers, `kv_b_proj` and merges), as an A4 extension. It is sized M and is scheduled only if the gate fails. Until then, results carry the label.
 
 **No A3 for MLA.** S1-T1 and S1-T2 confirm the absence of pass-wide coupling in the MLA emitted-op audit. The GQA FlashAttention path is in §10.0.
