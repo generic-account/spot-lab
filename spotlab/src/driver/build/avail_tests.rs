@@ -113,10 +113,8 @@ fn run_config_fixture_parses() {
     assert_eq!(r["p_trig_mean"].as_f64().unwrap(), tr / ev);
     assert!(ep["trigger_rate"]["per_pool"].get("p5.48xlarge|us-east-1a|on_demand").is_none());
 
-    // Driver build: OPF replace_at = notice / spothedge are parsed but refused until R4
-    // implements them (R3's probe_s and outputs flags build).
-    let err = build_driver(&cfg, &repo(), &Default::default()).err().unwrap();
-    assert!(err.contains("WP R4"), "{err}");
+    // The v4 fixture also reaches driver construction with notice and spothedge enabled.
+    assert!(build_driver(&cfg, &repo(), &Default::default()).is_ok());
 }
 
 #[test]
@@ -242,9 +240,9 @@ fn finite_bound_config_errors() {
 }
 
 /// The OPF builder takes `replace_at` from `[candidate]`: `kill` (or absent) with legacy
-/// parameters builds today's policy; what R4 implements is refused until then.
+/// parameters and the R4 variants all build.
 #[test]
-fn opf_replace_at_and_params_until_r4() {
+fn opf_replace_at_and_params_build() {
     use crate::policy::{by_name, PolicyInputs, PolicyParams, ReplaceAt};
     let ok = |r: Option<ReplaceAt>, opf: OpfParams| {
         by_name(
@@ -259,7 +257,7 @@ fn opf_replace_at_and_params_until_r4() {
     assert!(ok(Some(ReplaceAt::Kill), legacy));
     // Unused numeric keys with rebalance = none are still today's behaviour.
     assert!(ok(None, OpfParams { rebalance_cooldown_s: 900.0, ..legacy }));
-    assert!(!ok(Some(ReplaceAt::Notice), legacy));
-    assert!(!ok(None, OpfParams { rebalance: Rebalance::Spothedge, ..legacy }));
-    assert!(!ok(None, OpfParams { od_fallback: false, ..legacy }));
+    assert!(ok(Some(ReplaceAt::Notice), legacy));
+    assert!(ok(None, OpfParams { rebalance: Rebalance::Spothedge, ..legacy }));
+    assert!(ok(None, OpfParams { od_fallback: false, ..legacy }));
 }

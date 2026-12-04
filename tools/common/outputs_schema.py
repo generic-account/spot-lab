@@ -947,11 +947,12 @@ OWNERSHIP_CLOSE = ("committed", "committed_od_terminated", "abandoned", "adopted
 
 
 def check_note_invariants(notes: Sequence[dict]) -> List[str]:
-    """§5 invariant 6 over well-formed `opf_note` details, in row order, plus the ownership-note
-    rule (schemas.md §6.3a): `prespin_started` names its replacement in `spot`, and the note that
-    closes that ownership (`committed`, `committed_od_terminated`, `abandoned`,
-    `adopted_as_recovery`) names the same replacement (otherwise the recorder's ownership interval
-    stays open and `deficit_s` is overstated)."""
+    """Check §5 invariant 6 and the schemas.md §6.3a ownership rules in row order.
+
+    A prespin opens one replacement id per fallback. An ownership-closing note must name the
+    same id. Other terminal transitions require ownership to be closed already. Open ownership
+    at the run end is valid.
+    """
     errs = []
     fb: Dict[int, List[str]] = {}
     fulfil: Dict[int, int] = {}
@@ -963,13 +964,20 @@ def check_note_invariants(notes: Sequence[dict]) -> List[str]:
             if t == "prespin_started":
                 if spot is None:
                     errs.append(f"opf_note: fallback od={od}: prespin_started must name its replacement in spot")
+                elif od in owner:
+                    errs.append(f"opf_note: fallback od={od}: prespin_started while replacement {owner[od]} is still owned")
                 else:
                     owner[od] = spot
-            elif t in OWNERSHIP_CLOSE and od in owner:
-                if spot != owner[od]:
+            elif t in OWNERSHIP_CLOSE:
+                if od not in owner:
+                    errs.append(f"opf_note: fallback od={od}: {t} has no open ownership")
+                elif spot != owner[od]:
                     errs.append(f"opf_note: fallback od={od}: {t} must name replacement {owner[od]} "
                                 f"in spot (got {spot}); its ownership would stay open")
-                del owner[od]
+                else:
+                    del owner[od]
+            elif t in REBALANCE_TERMINAL and od in owner:
+                errs.append(f"opf_note: fallback od={od}: {t} while replacement {owner[od]} is still owned")
         elif n.get("note") == "recovery" and n.get("outcome") in FULFILMENT_OUTCOMES:
             fulfil[n["victim"]] = fulfil.get(n["victim"], 0) + 1
     for od, seq in sorted(fb.items()):

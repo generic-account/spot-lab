@@ -323,7 +323,7 @@ Fallback entries and probes exist **only with `rebalance = "spothedge"`**. With 
   - **(b) Budget.** If #{entries of R in `Prespin` or `Draining`} ≥ B_R = **max(1, ⌈`rebalance_budget_frac` · N_target(R)⌉)**, re-arm and count `probe_deferred_budget`.
   - **(c)** Otherwise launch spot r (`purpose = Rebalance`).
     - Accepted: `Prespin { g + 1, r }`, `owner[r] = o`; note `PrespinStarted`.
-    - Refused: re-arm.
+    - Refused: re-arm at now + `rebalance_probe_s`.
 - **R3 Abandon**: notice or kill of r with `owner[r] = o`.
   - Remove `owner[r]`, and **insert r into `dismissed`** unless the current callback is `on_kill(r)` itself. Later callbacks for r (at step 5 of this t, or r's kill at notice + lead) are then no-ops (§3.5.2), so r is never treated as an ordinary victim.
   - **No `terminate` of r** (round-6 major 3). The driver's notice of a starting instance already cancels its startup (generation bump, so it never becomes ready), its weight flows and its workers, and schedules its kill. Keeping r until the provider kill:
@@ -733,6 +733,7 @@ The counters are `events`, `opened`, `suppressed`, `not_triggered`, `not_applica
 5. `summary.event_stream.n_events` ≥ Σ_pool `events_window`, with equality when t_warm = 0.
 6. With `policy_notes`, the following hold:
    - every `fb` entry (keyed by `od`) ends in exactly one terminal transition (`committed_od_terminated`, `drained`, `drain_timeout`, `drain_interrupted`, `fallback_interrupted`, `adopted_as_recovery`) or is open at the run end, and every `committed` is followed by `drained`, `drain_timeout`, `drain_interrupted` or the run end;
+   - each fallback owns at most one replacement at a time. A closing note must match that open owner, and a terminal note that does not close ownership requires the owner to have been closed already. Open ownership at run end is allowed;
    - every recovery victim has at most one `promoted`, `launched` or `adopted` outcome.
 
 ## 6. Experiment plan

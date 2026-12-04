@@ -11,12 +11,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod hybrid;
 pub mod migrate;
+mod opf;
 pub use hybrid::{Hybrid, HybridKind};
 pub use migrate::{MigrateAll, MigrateParams, OutputSurvival, PolicyInputs};
+pub use opf::OverprovisionFallback;
 
 use spotlab_core::{
-    Ctx, InstanceId, InstanceView, LaunchOutcome, LaunchPurpose, LaunchRequest, LifecycleState, Market,
-    RecoveryPolicy, RequestId, Time,
+    Ctx, InstanceId, InstanceView, LaunchOutcome, LaunchPurpose, LaunchRequest, RecoveryPolicy,
+    RequestId, Time,
 };
 
 /// When `Drain` and `Replay` launch the replacement of a lost instance.
@@ -90,13 +92,6 @@ impl Default for OpfParams {
     }
 }
 
-impl OpfParams {
-    /// Today's OPF behaviour: no rebalance, on-demand fallback on (the other keys are unused).
-    pub fn is_legacy(&self) -> bool {
-        self.rebalance == Rebalance::None && self.od_fallback
-    }
-}
-
 /// Construction parameters of a policy (run.v2 `[candidate]` / `[policy]`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PolicyParams {
@@ -114,11 +109,6 @@ pub struct PolicyParams {
 /// Builds a policy by its experiment name. `replace_at` applies to `drain`, `replay`, the
 /// migration policies and `overprovision_fallback`; `inputs` carries workload-level fits (the
 /// output-length survival, the max-gap SLO).
-///
-/// `overprovision_fallback` accepts `replace_at = "kill"` (today's behaviour, the same as
-/// absent) and legacy [`OpfParams`]. `replace_at = "notice"`, `rebalance = "spothedge"` and
-/// `od_fallback = false` are refused until WP R4 implements them (availability.md §3.5), so a
-/// configured behaviour is never silently replaced by the legacy one.
 pub fn by_name(
     name: &str,
     params: &PolicyParams,
@@ -133,17 +123,11 @@ pub fn by_name(
             r.unwrap_or_default(),
             inputs,
         ))),
-        ("overprovision_fallback", None | Some(ReplaceAt::Kill)) if params.opf.is_legacy() => {
-            Ok(Box::new(OverprovisionFallback::new(
-                params.standby_weights_resident,
-            )))
-        }
-        ("overprovision_fallback", r) => Err(format!(
-            "overprovision_fallback with replace_at {r:?}, rebalance {:?}, od_fallback {} is not \
-             implemented yet (availability WP R4); only replace_at = \"kill\" (or absent), \
-             rebalance = \"none\" and od_fallback = true run today",
-            params.opf.rebalance, params.opf.od_fallback
-        )),
+        ("overprovision_fallback", r) => Ok(Box::new(OverprovisionFallback::with_params(
+            params.standby_weights_resident,
+            r.unwrap_or_default(),
+            params.opf,
+        ))),
         ("jit_hybrid" | "admission_hybrid" | "oracle_admission", r) => {
             let kind = match name {
                 "jit_hybrid" => HybridKind::Jit,
@@ -321,135 +305,5 @@ impl RecoveryPolicy for Replay {
     fn on_ready(&mut self, _ctx: &mut dyn Ctx, _inst: InstanceId) {}
     fn on_timer(&mut self, ctx: &mut dyn Ctx, tag: u64) {
         self.r.on_timer(ctx, tag);
-    }
-}
-
-/// `OverprovisionFallback`: N_active + s standby per role. When an active instance is noticed, a
-/// ready standby is promoted at once (it serves before the kill when the promotion latency is
-/// shorter than the lead); at a kill without such cover, a standby is promoted or, if none is
-/// ready, an active replacement is launched — on-demand when spot is unavailable. Standby
-/// capacity is replenished (spot, retried at `until`).
-pub struct OverprovisionFallback {
-    weights_resident: bool,
-    /// Noticed active instances already covered by a promotion.
-    covered: BTreeSet<InstanceId>,
-    /// Standbys promoted (views lag by one callback).
-    promoted: BTreeSet<InstanceId>,
-    retries: Retries,
-}
-
-impl OverprovisionFallback {
-    pub fn new(weights_resident: bool) -> Self {
-        OverprovisionFallback {
-            weights_resident,
-            covered: BTreeSet::new(),
-            promoted: BTreeSet::new(),
-            retries: Retries::default(),
-        }
-    }
-
-    /// Lowest-id ready standby of `v`'s role that is neither noticed nor already promoted.
-    fn pick_standby(&self, ctx: &dyn Ctx, v: &InstanceView) -> Option<InstanceId> {
-        let role = v.slot.key_ns.role();
-        ctx.instances()
-            .into_iter()
-            .find(|s| {
-                s.standby
-                    && s.state == LifecycleState::Standby
-                    && s.notice_deadline.is_none()
-                    && s.slot.key_ns.role() == role
-                    && s.slot.pool.instance_type == v.slot.pool.instance_type
-                    && !self.promoted.contains(&s.id)
-            })
-            .map(|s| s.id)
-    }
-
-    fn promote(&mut self, ctx: &mut dyn Ctx, sb: InstanceId) {
-        ctx.promote_standby(sb);
-        self.promoted.insert(sb);
-    }
-
-    fn replenish_standby(&mut self, ctx: &mut dyn Ctx, v: &InstanceView) {
-        let mut req = replacement_of(v, true, self.weights_resident);
-        req.market = Market::Spot;
-        launch_or_retry(ctx, &mut self.retries, req);
-    }
-
-    /// Active replacement: spot, else on-demand fallback, else retry spot at `until`.
-    fn replace_active(&mut self, ctx: &mut dyn Ctx, v: &InstanceView) {
-        let spot = LaunchRequest {
-            market: Market::Spot,
-            ..replacement_of(v, false, false)
-        };
-        let until = match ctx.launch(spot.clone()) {
-            LaunchOutcome::Unavailable { until } => until,
-            _ => return,
-        };
-        let od = LaunchRequest {
-            market: Market::OnDemand,
-            purpose: LaunchPurpose::Fallback,
-            ..spot.clone()
-        };
-        if let LaunchOutcome::Unavailable { until: u2 } = ctx.launch(od) {
-            self.retries.retry_at(ctx, spot, until.min(u2));
-        }
-    }
-}
-
-impl RecoveryPolicy for OverprovisionFallback {
-    fn name(&self) -> &'static str {
-        "overprovision_fallback"
-    }
-
-    fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _deadline: Time) {
-        let Some(v) = ctx.instance(inst) else { return };
-        if v.standby || self.covered.contains(&inst) {
-            return;
-        }
-        if let Some(sb) = self.pick_standby(ctx, &v) {
-            self.promote(ctx, sb);
-            self.covered.insert(inst);
-        }
-    }
-
-    fn on_kill(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _f: &[RequestId], _lz: bool) {
-        let Some(v) = ctx.instance(inst) else { return };
-        if v.standby && !self.promoted.contains(&inst) {
-            // A standby was lost: replenish it.
-            self.replenish_standby(ctx, &v);
-            return;
-        }
-        self.promoted.remove(&inst);
-        if self.covered.remove(&inst) {
-            // Its standby was promoted at the notice; restore the standby count.
-            self.replenish_standby(ctx, &v);
-        } else if let Some(sb) = self.pick_standby(ctx, &v) {
-            self.promote(ctx, sb);
-            self.replenish_standby(ctx, &v);
-        } else {
-            self.replace_active(ctx, &v);
-        }
-    }
-
-    fn on_ready(&mut self, _ctx: &mut dyn Ctx, _inst: InstanceId) {}
-
-    fn on_timer(&mut self, ctx: &mut dyn Ctx, tag: u64) {
-        let Some(req) = self.retries.pending.remove(&tag) else { return };
-        if req.standby {
-            launch_or_retry(ctx, &mut self.retries, req);
-        } else {
-            let until = match ctx.launch(req.clone()) {
-                LaunchOutcome::Unavailable { until } => until,
-                _ => return,
-            };
-            let od = LaunchRequest {
-                market: Market::OnDemand,
-                purpose: LaunchPurpose::Fallback,
-                ..req.clone()
-            };
-            if let LaunchOutcome::Unavailable { until: u2 } = ctx.launch(od) {
-                self.retries.retry_at(ctx, req, until.min(u2));
-            }
-        }
     }
 }

@@ -763,7 +763,7 @@ pub struct CandidateConfig {
     #[serde(default)]
     pub multi_instance: Option<String>,
     /// `drain` / `replay` / migration policies / `overprovision_fallback`: launch the
-    /// replacement at the `"kill"` (default) or the `"notice"` (OPF `notice`: WP R4).
+    /// replacement at the `"kill"` (default) or the `"notice"`.
     #[serde(default)]
     pub replace_at: Option<String>,
     /// Engine variant (planner registry `[models.<id>.variants.<name>]`, e.g. `"fp8dyn"`);
