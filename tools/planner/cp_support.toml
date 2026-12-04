@@ -1,6 +1,6 @@
 # For M1 V-CAP, SpotLab configs must match max_num_seqs=33 and
-# max_num_batched_tokens=8192 because both affect memory profiling.
-# Record resolved dcp_q_replicate from the launch's engine-args log.
+# max_num_batched_tokens=32768 because both affect memory profiling.
+# Record resolved dcp_q_replicate from the effective-config dump.
 # Source evidence is anchored by symbol in comments. See docs/design/cp.md §§1, 6–8.
 schema = "cp_support.v1"
 engine = "vllm"
@@ -39,17 +39,19 @@ status = "source_checked"
 evidence = [
     "https://huggingface.co/moonshotai/Kimi-K2.5/blob/94b44e57fb4797fde1c1872bed70aef3c93a07f6/config.json",
     # ParallelConfig._validate_parallel_config (TP divisibility)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L592-L606",
     # ModelConfig.verify_with_parallel_config (attention and expert layout)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1532-L1593",
     # VllmConfig.use_v2_model_runner (explicitly select V1)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L703-L725",
     # VllmConfig.validate_block_size (interleave divides the physical block)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3254-L3276",
     # FlashAttnMLABackend.get_supported_kernel_block_sizes and FlashAttnMLAImpl.supports_dcp
     "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/v1/attention/backends/mla/flashattn_mla.py",
-    # _get_backend_priorities (SM90 MLA) and OQ 16 direct-gather environment switches
-    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/platforms/cuda.py",
+    # _get_backend_priorities (SM90 MLA) and Platform.get_mla_prefill_backend_cls
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L137-L153",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/interface.py#L435-L482",
+    # OQ 16 direct-gather environment switches
     "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/envs.py",
     "docs/design/cp_mla_audit.md",
     "docs/design/cp.md",
@@ -85,17 +87,19 @@ status = "source_checked"
 evidence = [
     "https://huggingface.co/moonshotai/Kimi-K2.5/blob/94b44e57fb4797fde1c1872bed70aef3c93a07f6/config.json",
     # ParallelConfig._validate_parallel_config (TP divisibility)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L592-L606",
     # ModelConfig.verify_with_parallel_config (attention and expert layout)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1532-L1593",
     # VllmConfig.use_v2_model_runner (explicitly select V1)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L703-L725",
     # VllmConfig.validate_block_size (interleave divides the physical block)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3254-L3276",
     # FlashAttnMLABackend.get_supported_kernel_block_sizes and FlashAttnMLAImpl.supports_dcp
     "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/v1/attention/backends/mla/flashattn_mla.py",
-    # _get_backend_priorities (SM90 MLA) and OQ 16 direct-gather environment switches
-    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/platforms/cuda.py",
+    # _get_backend_priorities (SM90 MLA) and Platform.get_mla_prefill_backend_cls
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L137-L153",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/interface.py#L435-L482",
+    # OQ 16 direct-gather environment switches
     "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/envs.py",
     "docs/design/cp_mla_audit.md",
     "docs/design/cp.md",
@@ -131,17 +135,19 @@ status = "source_checked"
 evidence = [
     "https://huggingface.co/moonshotai/Kimi-K2.5/blob/94b44e57fb4797fde1c1872bed70aef3c93a07f6/config.json",
     # ParallelConfig._validate_parallel_config (TP divisibility)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L592-L606",
     # ModelConfig.verify_with_parallel_config (attention and expert layout)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1532-L1593",
     # VllmConfig.use_v2_model_runner (explicitly select V1)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L703-L725",
     # VllmConfig.validate_block_size (interleave divides the physical block)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3254-L3276",
     # FlashAttnMLABackend.get_supported_kernel_block_sizes and FlashAttnMLAImpl.supports_dcp
     "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/v1/attention/backends/mla/flashattn_mla.py",
-    # _get_backend_priorities (SM90 MLA) and OQ 16 direct-gather environment switches
-    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/platforms/cuda.py",
+    # _get_backend_priorities (SM90 MLA) and Platform.get_mla_prefill_backend_cls
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L137-L153",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/interface.py#L435-L482",
+    # OQ 16 direct-gather environment switches
     "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/envs.py",
     "docs/design/cp_mla_audit.md",
     "docs/design/cp.md",
@@ -177,17 +183,19 @@ status = "source_checked"
 evidence = [
     "https://huggingface.co/moonshotai/Kimi-K2.5/blob/94b44e57fb4797fde1c1872bed70aef3c93a07f6/config.json",
     # ParallelConfig._validate_parallel_config (TP divisibility)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L592-L606",
     # ModelConfig.verify_with_parallel_config (attention and expert layout)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1532-L1593",
     # VllmConfig.use_v2_model_runner (explicitly select V1)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L703-L725",
     # VllmConfig.validate_block_size (interleave divides the physical block)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3254-L3276",
     # FlashAttnMLABackend.get_supported_kernel_block_sizes and FlashAttnMLAImpl.supports_dcp
     "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/v1/attention/backends/mla/flashattn_mla.py",
-    # _get_backend_priorities (SM90 MLA) and OQ 16 direct-gather environment switches
-    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/platforms/cuda.py",
+    # _get_backend_priorities (SM90 MLA) and Platform.get_mla_prefill_backend_cls
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L137-L153",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/interface.py#L435-L482",
+    # OQ 16 direct-gather environment switches
     "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/envs.py",
     "docs/design/cp_mla_audit.md",
     "docs/design/cp.md",
@@ -225,17 +233,19 @@ status = "excluded"
 evidence = [
     "https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/9426680c6f46cb3b93daa8559deb6e3f81fafa3c/config.json",
     # ParallelConfig._validate_parallel_config (TP divisibility)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L592-L606",
     # ModelConfig.verify_with_parallel_config (attention and expert layout)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1532-L1593",
     # VllmConfig.use_v2_model_runner (explicitly select V1)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L703-L725",
     # VllmConfig.validate_block_size (interleave divides the physical block)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3254-L3276",
     # FlashAttnMLABackend.get_supported_kernel_block_sizes and FlashAttnMLAImpl.supports_dcp
     "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/v1/attention/backends/mla/flashattn_mla.py",
-    # _get_backend_priorities (SM90 MLA) and OQ 16 direct-gather environment switches
-    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/platforms/cuda.py",
+    # _get_backend_priorities (SM90 MLA) and Platform.get_mla_prefill_backend_cls
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L137-L153",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/interface.py#L435-L482",
+    # OQ 16 direct-gather environment switches
     "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/envs.py",
     "docs/design/cp_mla_audit.md",
     "docs/design/cp.md",
@@ -271,17 +281,19 @@ status = "excluded"
 evidence = [
     "https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/9426680c6f46cb3b93daa8559deb6e3f81fafa3c/config.json",
     # ParallelConfig._validate_parallel_config (TP divisibility)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L592-L606",
     # ModelConfig.verify_with_parallel_config (attention and expert layout)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1532-L1593",
     # VllmConfig.use_v2_model_runner (explicitly select V1)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L703-L725",
     # VllmConfig.validate_block_size (interleave divides the physical block)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3254-L3276",
     # FlashAttnMLABackend.get_supported_kernel_block_sizes and FlashAttnMLAImpl.supports_dcp
     "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/v1/attention/backends/mla/flashattn_mla.py",
-    # _get_backend_priorities (SM90 MLA) and OQ 16 direct-gather environment switches
-    "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/platforms/cuda.py",
+    # _get_backend_priorities (SM90 MLA) and Platform.get_mla_prefill_backend_cls
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L137-L153",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/interface.py#L435-L482",
+    # OQ 16 direct-gather environment switches
     "https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/envs.py",
     "docs/design/cp_mla_audit.md",
     "docs/design/cp.md",
@@ -320,19 +332,19 @@ status = "source_checked"
 evidence = [
     "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json",
     # ParallelConfig._validate_parallel_config (TP divisibility)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L592-L606",
     # ModelConfig.verify_with_parallel_config (attention and expert layout)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1532-L1593",
     # VllmConfig.use_v2_model_runner (explicitly select V1)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L703-L725",
     # VllmConfig.validate_block_size (interleave divides the physical block)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3254-L3276",
     # CUDA _get_backend_priorities (FlashAttention first for these GQA devices)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L144-L169",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L154-L179",
     # FlashAttentionBackend (BF16 KV, 16-token block, SM >= 80)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L273-L428",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L286-L454",
     # FlashAttentionImpl.supports_dcp
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L983-L985",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L1052-L1054",
 ]
 
 [[tuple]]
@@ -366,19 +378,19 @@ status = "source_checked"
 evidence = [
     "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json",
     # ParallelConfig._validate_parallel_config (TP divisibility)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L592-L606",
     # ModelConfig.verify_with_parallel_config (attention and expert layout)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1532-L1593",
     # VllmConfig.use_v2_model_runner (explicitly select V1)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L703-L725",
     # VllmConfig.validate_block_size (interleave divides the physical block)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3254-L3276",
     # CUDA _get_backend_priorities (FlashAttention first for these GQA devices)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L144-L169",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L154-L179",
     # FlashAttentionBackend (BF16 KV, 16-token block, SM >= 80)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L273-L428",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L286-L454",
     # FlashAttentionImpl.supports_dcp
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L983-L985",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L1052-L1054",
 ]
 
 [[tuple]]
@@ -412,19 +424,19 @@ status = "source_checked"
 evidence = [
     "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json",
     # ParallelConfig._validate_parallel_config (TP divisibility)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L592-L606",
     # ModelConfig.verify_with_parallel_config (attention and expert layout)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1532-L1593",
     # VllmConfig.use_v2_model_runner (explicitly select V1)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L703-L725",
     # VllmConfig.validate_block_size (interleave divides the physical block)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3254-L3276",
     # CUDA _get_backend_priorities (FlashAttention first for these GQA devices)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L144-L169",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L154-L179",
     # FlashAttentionBackend (BF16 KV, 16-token block, SM >= 80)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L273-L428",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L286-L454",
     # FlashAttentionImpl.supports_dcp
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L983-L985",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L1052-L1054",
 ]
 
 [[tuple]]
@@ -458,19 +470,19 @@ status = "source_checked"
 evidence = [
     "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json",
     # ParallelConfig._validate_parallel_config (TP divisibility)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L592-L606",
     # ModelConfig.verify_with_parallel_config (attention and expert layout)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1532-L1593",
     # VllmConfig.use_v2_model_runner (explicitly select V1)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L703-L725",
     # VllmConfig.validate_block_size (interleave divides the physical block)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3254-L3276",
     # CUDA _get_backend_priorities (FlashAttention first for these GQA devices)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L144-L169",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L154-L179",
     # FlashAttentionBackend (BF16 KV, 16-token block, SM >= 80)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L273-L428",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L286-L454",
     # FlashAttentionImpl.supports_dcp
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L983-L985",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L1052-L1054",
 ]
 
 [[tuple]]
@@ -504,19 +516,19 @@ status = "source_checked"
 evidence = [
     "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json",
     # ParallelConfig._validate_parallel_config (TP divisibility)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L592-L606",
     # ModelConfig.verify_with_parallel_config (attention and expert layout)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1532-L1593",
     # VllmConfig.use_v2_model_runner (explicitly select V1)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L703-L725",
     # VllmConfig.validate_block_size (interleave divides the physical block)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3254-L3276",
     # CUDA _get_backend_priorities (FlashAttention first for these GQA devices)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L144-L169",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L154-L179",
     # FlashAttentionBackend (BF16 KV, 16-token block, SM >= 80)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L273-L428",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L286-L454",
     # FlashAttentionImpl.supports_dcp
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L983-L985",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L1052-L1054",
 ]
 
 [[tuple]]
@@ -550,19 +562,19 @@ status = "source_checked"
 evidence = [
     "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json",
     # ParallelConfig._validate_parallel_config (TP divisibility)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L592-L606",
     # ModelConfig.verify_with_parallel_config (attention and expert layout)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1532-L1593",
     # VllmConfig.use_v2_model_runner (explicitly select V1)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L703-L725",
     # VllmConfig.validate_block_size (interleave divides the physical block)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3254-L3276",
     # CUDA _get_backend_priorities (FlashAttention first for these GQA devices)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L144-L169",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/platforms/cuda.py#L154-L179",
     # FlashAttentionBackend (BF16 KV, 16-token block, SM >= 80)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L273-L428",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L286-L454",
     # FlashAttentionImpl.supports_dcp
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L983-L985",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/flash_attn.py#L1052-L1054",
 ]
 
 # SM120 is excluded from slice 1 (§6). B12X does not support DCP.
@@ -596,15 +608,15 @@ status = "excluded"
 evidence = [
     "https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8/blob/b939f17ff56df5c734de72b3d06cb51164ac0489/config.json",
     # ParallelConfig._validate_parallel_config (TP divisibility)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L539-L552",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/parallel.py#L592-L606",
     # ModelConfig.verify_with_parallel_config (attention and expert layout)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1425-L1482",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/model.py#L1532-L1593",
     # VllmConfig.use_v2_model_runner (explicitly select V1)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L659-L678",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L703-L725",
     # VllmConfig.validate_block_size (interleave divides the physical block)
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3016-L3037",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py#L3254-L3276",
     # AttentionBackendEnum.B12X
-    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/registry.py#L118",
+    "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/registry.py#L123",
     # B12xPagedAttentionImpl.supports_dcp and constructor guard
     "https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/attention/backends/b12x.py",
     # B12X preferred physical block size

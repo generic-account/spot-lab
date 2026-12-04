@@ -3,6 +3,7 @@ import json
 import re
 import tomllib
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from tools.planner.catalog import load_il_model, load_registry
 
@@ -79,7 +80,18 @@ def test_support_rows_match_rev_8_1_schema():
         assert row["launch"] == UNMEASURED_LAUNCH, row_id
         assert re.fullmatch(r"[0-9a-f]{40}", row["checkpoint_revision"]), row_id
         assert row["evidence"] and all(isinstance(ref, str) and ref for ref in row["evidence"])
+        for ref in row["evidence"]:
+            url = urlsplit(ref)
+            if url.netloc == "github.com" and url.path.startswith("/vllm-project/vllm/"):
+                assert url.path.startswith("/vllm-project/vllm/blob/v0.32.0/vllm/"), ref
+            elif url.netloc == "raw.githubusercontent.com" and url.path.startswith(
+                    "/vllm-project/vllm/"):
+                assert url.path.startswith("/vllm-project/vllm/v0.32.0/vllm/"), ref
+            elif not url.scheme:
+                path = Path(url.path)
+                assert not path.is_absolute() and (ROOT / path).is_file(), ref
         artifact = row["artifact"].copy()
+        assert bool(artifact["bin_sha256"]) == bool(artifact["systems_digest"]), row_id
         for key in ("bin_sha256", "systems_digest"):
             assert re.fullmatch(r"(?:[0-9a-f]{64})?", artifact.pop(key)), row_id
         assert artifact == {
@@ -111,6 +123,7 @@ def test_support_rows_match_rev_8_1_schema():
             assert row["mla_prefill_backend"] == "FLASH_ATTN" and row["b_phys"] == 16, row_id
             assert row["launch_env"] == DIRECT_GATHERS_OFF and row["patches"] == ["A1", "A4"]
             assert "docs/design/cp_mla_audit.md" in row["evidence"], row_id
+            assert any("/vllm/platforms/interface.py#" in ref for ref in row["evidence"]), row_id
             expected = (
                 ("int4-experts", "source_checked")
                 if row["checkpoint"] == "moonshotai/Kimi-K2.5" else ("fp8", "excluded")

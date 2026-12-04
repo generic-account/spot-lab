@@ -75,7 +75,7 @@ family = "moe"
 [models."kimi-k2.5"]
 coverage_label = "kimi-k2.5"
 il_toml = "catalog/models/kimi-k2.5.toml"
-precision = { bf16 = "checkpoint" }
+precision = { "int4-experts" = "checkpoint", bf16 = "checkpoint" }
 family = "moe"
 
 [models."qwen3.5-27b"]

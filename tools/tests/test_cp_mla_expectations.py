@@ -120,3 +120,11 @@ def test_expectations_have_source_lines():
     for item in (*EXPECTATIONS["decode"]["ops"], *EXPECTATIONS["deviations"]):
         assert item["source"]
     assert len({item["id"] for item in EXPECTATIONS["deviations"]}) == len(EXPECTATIONS["deviations"])
+
+
+def test_deviations_document_varlen_short_extends_and_prefix_axis():
+    deviations = {entry["id"]: entry for entry in EXPECTATIONS["deviations"]}
+    varlen = deviations["varlen_mqa_short_extend"]
+    assert "flash_attn_varlen_func" in varlen["vllm"] and "q > 1" in varlen["vllm"]
+    assert "q = 1 only" in varlen["aisim"]
+    assert "prefix_axis = false" in deviations["mla_context_gather_aggregate"]["aisim"]
