@@ -1172,6 +1172,20 @@ Sizes: S ≤ 0.5 agent-day, M 0.5–1.5, L > 1.5. Each WP gets an adversarial re
 
 ### 11.1 Slice 1: aggregated DCP
 
+**Release status (Gemini confirm review of rev. 8.1, archived at `docs/design/reviews/cp_rev8.1_gemini_confirm.md`).** 0 critical, 4 major, 5 minor, all implementation pins with exact fixes, so there is no further design round. Every slice-1 WP is released subject to its own dependencies, except S1-F2, which waits for the owner's M1 budget decision. Implementers must apply these pins (see the archived review for the full text):
+- **S1-A4:**
+  - **M1:** keep AISim's existing `is_context_attention` / `is_generation_attention` rules and extend them:
+    - `Op::MlaModuleContext`, or `Fallback` with that primary, goes to Pass 2;
+    - `Op::MlaModuleGeneration`, or `Fallback` with that primary, goes to Pass 3, together with the `*_dcp_*` companion `Nccl`/`Elementwise` ops;
+    - `draft_*` is excluded.
+  - **M2:** A4(b) mix-plan dispatch uses name-based `operations.begin(None)` folding, so a skipped Pass 2 cannot misorder `PerOpSlotFold`.
+  - **M3:**
+    - F is in ms per layer: `… / peak_bf16 * 1000.0`;
+    - `M_gen` lookups are single-layer table lookups that bypass `dcp_geometry`'s second `div_ceil`;
+    - the block latency is `(P + A) * scale_factor`.
+  - **m1–m4:** `PassReport.mix_plan_passes` and the slice signature; validate lists before `rank_memo`; empty ranks cost 0 ms; the multi-row cold `isl` is the integer mean.
+- **S1-RT / S1-DP (M4):** for `cp_tuple` roles, `AisimPricer::encode` emits the exact `sum_decode_kv_tokens`, without the `rows * mean` truncation. Non-`cp_tuple` roles keep `rows * mean`, so legacy replay parity stays bit-identical.
+
 | WP | Lang | Content | Tests and acceptance | Size | Deps |
 |---|---|---|---|---|---|
 | **Rv0** | — | Confirm review of **rev. 7** | — | S | — |
