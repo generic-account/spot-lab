@@ -1,4 +1,4 @@
-//! Standalone AISim A4 regression. Specs were compiled by pinned AISim + A1.
+//! AISim A4 regression. Specs were compiled by pinned AISim + A1.
 #![cfg(feature = "aisim")]
 
 use std::collections::BTreeMap;
@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 
 use aisim_core::perfmodel::engine::{spec::EngineSpec, Engine};
 use aisim_core::{ForwardPassMetrics, ScheduledRequestMetrics};
+use inference_lab::compute::RankBatch;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use spotlab::pricer::AisimPricer;
 
 #[path = "../../spotlab-core/tests/support/paths.rs"]
 mod paths;
@@ -59,7 +61,7 @@ const KIMI: &[u8] = include_bytes!("fixtures/cp_a4/kimi.bin");
 const KIMI2: &[u8] = include_bytes!("fixtures/cp_a4/kimi2.bin");
 const KIMI8: &[u8] = include_bytes!("fixtures/cp_a4/kimi8.bin");
 
-fn flagged(bytes: &[u8], systems: &Path) -> Engine {
+fn flagged_spec(bytes: &[u8]) -> Vec<u8> {
     let mut spec = EngineSpec::from_bincode(bytes).unwrap();
     spec.engine
         .extra
@@ -67,7 +69,46 @@ fn flagged(bytes: &[u8], systems: &Path) -> Engine {
     spec.engine
         .extra
         .insert("spotlab.mla_decode_threshold".into(), "512".into());
-    Engine::from_spec_bytes(&spec.to_bincode().unwrap(), systems).unwrap()
+    spec.to_bincode().unwrap()
+}
+
+fn flagged(bytes: &[u8], systems: &Path) -> Engine {
+    Engine::from_spec_bytes(&flagged_spec(bytes), systems).unwrap()
+}
+
+#[test]
+fn aisim_pricer_transports_exact_rows_to_a4() {
+    let Some(systems) = systems() else { return };
+    let pricer = AisimPricer::from_spec_bytes(&flagged_spec(KIMI2), &systems)
+        .unwrap()
+        .with_cp_rows()
+        .unwrap();
+    let mixed = RankBatch {
+        num_prefill_requests: 2,
+        sum_prefill_tokens: 1025,
+        sum_prefill_kv_tokens: 4096,
+        num_decode_requests: 2,
+        sum_decode_kv_tokens: 1503,
+        prefill_rows: vec![(1, 4096), (1024, 0)],
+        decode_contexts: vec![501, 1002],
+    };
+    let expected = pricer
+        .engine()
+        .forward_pass_report(&[rank(&[(1, 4096), (1024, 0)], &[500, 1001])])
+        .unwrap();
+    assert!(expected.time_ms > 0.0);
+    assert_eq!(expected.g1_rows, 3);
+    assert_eq!(expected.mha_rows, 1);
+    let actual = pricer
+        .engine()
+        .forward_pass_report(&pricer.encode_ranks(std::slice::from_ref(&mixed)).unwrap())
+        .unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        pricer.price_ms(&[mixed]).unwrap().to_bits(),
+        expected.time_ms.to_bits()
+    );
+    assert_eq!(pricer.price_ms(&[RankBatch::default()]).unwrap(), 0.0);
 }
 
 #[derive(Deserialize)]

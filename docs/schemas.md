@@ -1489,9 +1489,24 @@ pub trait RecoveryPolicy: Send {
 // (cache hits + earlier chunks), matching AISim replay's rank_query. Decode KV per arch §8.5 encoding.
 pub struct RankBatch { pub num_prefill_requests: u32, pub sum_prefill_tokens: u32, pub sum_prefill_kv_tokens: u32,
                        pub num_decode_requests: u32, pub sum_decode_kv_tokens: u32,   // authoritative for pricing
-                       pub decode_contexts: Vec<u32> }                               // optional diagnostic; may be empty
+                       pub decode_contexts: Vec<u32>,                                  // one context per decode request in CP mode
+                       pub prefill_rows: Vec<(u32, u32)> }                            // optional (new, past)
 pub trait StepPricer: Send + Sync + std::fmt::Debug { fn step_time_s(&self, ranks: &[RankBatch]) -> Result<f64, String>; }
 ```
+
+For S1-RT, `StepPricer::needs_prefill_rows()` defaults to false. A pricer enabled via
+`AisimPricer::with_cp_rows()` requests prefill rows for its bound `cp_tuple` role
+(including the slice-1 DCP1 baseline). This opt-in requires Operations dispatch
+at verify width 1. The role loader owns the binding in S1-R.
+
+The pricer emits AISim's existing `ScheduledRequestMetrics.extend_lengths` and
+`past_kv_lengths` lists. Prefill-bucket rows come first, including one-token
+chunks, followed by decode-bucket rows. Each bucket retains rank-local order.
+Decode entries use extend 1 and past `context - 1`, and the aggregate
+`sum_decode_kv_tokens` is exact. Idle ranks carry two empty lists. Legacy
+pricers omit the lists and retain their replay encoding. CP encoding rejects
+inconsistent counts and token sums before AISim prices the rank. Patch A4 uses
+the lists for specs that enable the MLA row partition (design/cp.md §4.3).
 
 **Fields owned by the implementing agent** (reviewed at merge): `InstanceTypeSpec`, `Catalog`, `TransferPricing` and `CapacityTerms` mirror §3. `RequestProgress` follows arch §8.1.
 
