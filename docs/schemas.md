@@ -1540,10 +1540,29 @@ Engine reports are dispatched to `on_migration` after the engine step (after tha
 
 ## 8. Required IL patches added by this document
 
-Both are reflected in arch §11.2:
+These are reflected in arch §11.2:
 
 - **Patch 10 `cancel_request(id)`** [CORE, small if feasible]. Removes a request from wherever it is in IL (queued, running at the next pass boundary, or mid-handoff), releasing its KV. Used for abandoned sessions and timeouts.
 - **Patch 11 `StepOutcome.committed: Vec<(request_id, tokens, t_end)>`** [CORE]. Emitted when a pass's tokens commit, i.e. at pass end, and only if not rolled back. TPOT, max gap, stall count and the T_gap timeout are computed from it.
+
+- **Patch 18 `Flows` NIC buckets (R2a).** `set_bucket(edge, base, burst, max, initial_fill)`
+  installs fresh credits at the current flow clock. Rates are finite bytes/s, `max`
+  is finite bytes, and `initial_fill` is in [0, 1]. A resume threshold of
+  `min(max, burst − base)` at most one byte installs a fixed base cap. On slot
+  reuse, `set_capacity` removes the old bucket and `set_bucket` replaces it.
+  Change capacity or cancel at the current flow clock after advancing to the
+  desired time. `bucket_level_at(edge, t)` reads credits without mutating
+  state and returns `None` for an unbucketed edge.
+- The first installed bucket enables event-driven latency for the life of
+  the flow graph. Latency expiry admits a transfer to bandwidth sharing.
+  `next_completion_delay` wakes for active bucket boundaries and latency
+  expiries, with a positive clock-resolution floor. Completions
+  retain their event times when crossing several boundaries. Admission and
+  completion projections use the same events. An admitted transfer's
+  `flowing` marks the start of latency at entry, or first bandwidth service
+  when latency is zero. `latency_left` is the unpaid latency at that instant.
+  A stalled projection reports an infinite end. R6 owns run configuration
+  and output wiring.
 
 ---
 

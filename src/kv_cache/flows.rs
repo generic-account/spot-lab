@@ -18,7 +18,10 @@
 //! advance can still collect its own.
 
 use rustc_hash::FxHashMap;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+mod buckets;
+use buckets::Bucket;
 
 pub type EdgeId = usize;
 
@@ -120,6 +123,14 @@ pub struct Flows {
     /// Absolute time of the next completion under the current rates, valid
     /// while `rates_dirty` is false; recomputed with the rates.
     next_done_at: Option<f64>,
+    // SPOTLAB: patch 18. Ordered by edge id for deterministic mode transitions.
+    buckets: BTreeMap<EdgeId, Bucket>,
+    /// Latency remains outside bandwidth allocation after the last bucket is removed.
+    bucket_mode: bool,
+    next_bucket_at: Option<f64>,
+    next_latency_at: Option<f64>,
+    next_idle_resume_at: Option<f64>,
+    bucket_completions: Vec<(Owner, String)>,
     /// Transfers holding a share of each edge, as of the last recompute
     /// (valid while `rates_dirty` is false).
     edge_load: Vec<usize>,
@@ -165,6 +176,7 @@ impl Flows {
 
     /// Add an edge; returns its id.
     pub fn add_edge(&mut self, name: impl Into<String>, capacity: f64) -> EdgeId {
+        self.settle_bucket_clock();
         self.edges.push(Edge::new(name.into(), capacity));
         self.rates_dirty = true;
         self.edges.len() - 1
@@ -172,8 +184,8 @@ impl Flows {
 
     /// Add `bytes_per_sec` to an edge's capacity, from the last advance on.
     pub fn widen(&mut self, edge: EdgeId, bytes_per_sec: f64) {
-        self.edges[edge].capacity += bytes_per_sec;
-        self.rates_dirty = true;
+        self.settle_bucket_clock();
+        self.set_capacity(edge, self.edges[edge].capacity + bytes_per_sec);
     }
 
     pub fn edges(&self) -> &[Edge] {
@@ -231,11 +243,18 @@ impl Flows {
         rate_cap: Option<f64>,
         now: f64,
     ) {
+        // Bring everything to `now` under the old rates first when a
+        // bucket boundary may have already completed a duplicate id.
+        let bucketed = self.bucket_mode;
+        if bucketed {
+            self.step_until(now);
+        }
         if self.in_flight.contains_key(&id) {
             return;
         }
-        // Bring everything to `now` under the old rates first.
-        self.drain_to(now);
+        if !bucketed {
+            self.drain_to(now);
+        }
         match owner {
             Owner::Worker(_) => {
                 self.bytes_submitted_worker += bytes as f64;
@@ -253,6 +272,20 @@ impl Flows {
             // SPOTLAB: patch 8
             Owner::Migration => self.bytes_submitted_migration += bytes as f64,
         }
+        self.insert_transfer(id, owner, path, bytes as f64, latency, rate_cap, now);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_transfer(
+        &mut self,
+        id: String,
+        owner: Owner,
+        path: Vec<EdgeId>,
+        bytes: f64,
+        latency: f64,
+        rate_cap: Option<f64>,
+        now: f64,
+    ) {
         // SPOTLAB: patch 7. Class, and the time alone on the path.
         let class = FlowClass::of(owner, &id);
         let alone_rate = path
@@ -261,10 +294,10 @@ impl Flows {
             .chain(rate_cap)
             .fold(f64::INFINITY, f64::min);
         let alone_s = latency.max(0.0)
-            + if bytes == 0 || alone_rate == f64::INFINITY {
+            + if bytes == 0.0 || alone_rate == f64::INFINITY {
                 0.0
             } else if alone_rate > 0.0 {
-                bytes as f64 / alone_rate
+                bytes / alone_rate
             } else {
                 f64::INFINITY
             };
@@ -274,7 +307,7 @@ impl Flows {
                 owner,
                 path,
                 latency_remaining: latency.max(0.0),
-                bytes_remaining: bytes as f64,
+                bytes_remaining: bytes,
                 rate_cap,
                 rate: 0.0,
                 last_update: now,
@@ -299,6 +332,10 @@ impl Flows {
         if !self.rates_dirty
             && now >= self.now
             && self.next_done_at.is_none_or(|t| t > now)
+            && self.next_bucket_at.is_none_or(|t| t > now)
+            && self.next_latency_at.is_none_or(|t| t > now)
+            && self.bucket_completions.is_empty()
+            && self.next_idle_resume_at.is_none_or(|t| t > now)
             && self.edge_load.len() == self.edges.len()
         {
             let dt = now - self.now;
@@ -310,6 +347,11 @@ impl Flows {
                 self.now = now;
             }
             return Vec::new();
+        }
+        if self.bucket_mode {
+            self.ensure_rates();
+            self.drain_to(now);
+            return std::mem::take(&mut self.bucket_completions);
         }
         self.drain_to(now);
         self.ensure_rates();
@@ -330,7 +372,9 @@ impl Flows {
         if !done.is_empty() {
             self.rates_dirty = true;
         }
-        done
+        let mut queued = std::mem::take(&mut self.bucket_completions);
+        queued.extend(done);
+        queued
     }
 
     /// SPOTLAB: patch 4. [`Self::submit_capped`] that refuses an id
@@ -347,6 +391,9 @@ impl Flows {
         rate_cap: Option<f64>,
         now: f64,
     ) -> Result<(), String> {
+        if self.bucket_mode {
+            self.step_until(now);
+        }
         if self.in_flight.contains_key(&id)
             || self.completed.get(&owner).is_some_and(|s| s.contains(&id))
         {
@@ -362,6 +409,8 @@ impl Flows {
     /// SPOTLAB: patch 4. Set an edge's capacity, from the last advance on
     /// (advance to the time of the change first); rates are recomputed.
     pub fn set_capacity(&mut self, edge: EdgeId, bytes_per_sec: f64) {
+        self.settle_bucket_clock();
+        self.buckets.remove(&edge);
         self.edges[edge].capacity = bytes_per_sec;
         self.rates_dirty = true;
     }
@@ -372,8 +421,8 @@ impl Flows {
     }
 
     /// SPOTLAB: patch 4. Current max-min rate of the in-flight transfer
-    /// `id`, bytes/s (0 while it pays its latency only if its path has no
-    /// capacity; a transfer holds its share from submission).
+    /// `id`, bytes/s. Legacy transfers hold their share during latency.
+    /// With bucket events enabled, transfers first hold a share at expiry.
     pub fn rate_of(&mut self, id: &str) -> Option<f64> {
         let now = self.now;
         self.drain_to(now);
@@ -384,6 +433,7 @@ impl Flows {
     /// Abandon an in-flight transfer (its bytes so far stay counted on the
     /// edges). Rates are recomputed. No-op for unknown ids.
     pub fn cancel(&mut self, id: &str) {
+        self.settle_bucket_clock();
         if self.in_flight.remove(id).is_some() {
             self.rates_dirty = true;
         }
@@ -418,11 +468,15 @@ impl Flows {
             .collect()
     }
 
-    /// Time until the next completion under the current rates, measured
-    /// from the last advance. `None` when nothing in flight can complete.
+    /// Delay until the next flow event. With buckets, this includes latency
+    /// expiry and bucket transitions, with a positive clock-resolution floor.
     pub fn next_completion_delay(&mut self) -> Option<f64> {
         self.ensure_rates();
-        self.next_done_at.map(|t| (t - self.now).max(0.0))
+        if !self.bucket_mode {
+            self.next_done_at.map(|t| (t - self.now).max(0.0))
+        } else {
+            self.next_boundary().map(|t| (t - self.now).max(self.done_eps()))
+        }
     }
 
     /// Time a new transfer of `bytes` over `path` (after `latency`) would
@@ -470,12 +524,18 @@ impl Flows {
         latency.max(0.0) + bytes / share
     }
 
-    /// Projected remaining time for `id` under the current rates; 0 if
-    /// unknown.
+    /// Projected remaining time for `id`; 0 if unknown. In bucket mode
+    /// this includes future flow events. Legacy mode uses the current rates.
     pub fn estimate_remaining(&mut self, id: &str) -> f64 {
         // Transfers may not have been drained since the last fast-path
         // advance: bring them to `now` first.
         let now = self.now;
+        if self.bucket_mode {
+            return self
+                .project_bucket_completions(&|candidate, _| candidate == id)
+                .first()
+                .map_or(0.0, |(_, end)| end - now);
+        }
         self.drain_to(now);
         self.ensure_rates();
         self.in_flight
@@ -517,15 +577,25 @@ impl Flows {
             || (t.rate > 0.0 && t.bytes_remaining / t.rate <= eps)
     }
 
-    /// Move every transfer forward to `now` at its current rate.
     fn drain_to(&mut self, now: f64) {
+        if !self.bucket_mode {
+            self.integrate(now);
+        } else {
+            self.step_until(now);
+        }
+    }
+
+    /// Move every transfer forward at its current rate, within one allocation.
+    fn integrate(&mut self, now: f64) {
         if now < self.now {
             return;
         }
         if now > self.now {
             self.ensure_rates();
         }
+        let bucketed = self.bucket_mode;
         for t in self.in_flight.values_mut() {
+            let latency_at = t.last_update + t.latency_remaining;
             let mut dt = now - t.last_update;
             t.last_update = now;
             if dt <= 0.0 {
@@ -535,6 +605,9 @@ impl Flows {
                 let l = t.latency_remaining.min(dt);
                 t.latency_remaining -= l;
                 dt -= l;
+                if bucketed && latency_at <= now {
+                    t.latency_remaining = 0.0;
+                }
             }
             if dt > 0.0 && t.rate > 0.0 && t.bytes_remaining > 0.0 {
                 let moved = (t.rate * dt).min(t.bytes_remaining);
@@ -543,6 +616,11 @@ impl Flows {
                 for &e in &t.path {
                     let edge = &mut self.edges[e];
                     edge.bytes_moved += moved;
+                    if bucketed {
+                        if let Some(bucket) = self.buckets.get_mut(&e) {
+                            bucket.moved += moved;
+                        }
+                    }
                     // SPOTLAB: patch 7. NIC-seconds: share of the NIC used.
                     if edge.nic && edge.capacity > 0.0 {
                         stats.nic_seconds += moved / edge.capacity;
@@ -579,12 +657,15 @@ impl Flows {
             self.rates_dirty = false;
             let eps = self.done_eps();
             let now = self.now;
-            self.next_done_at = self
-                .in_flight
-                .values()
-                .filter_map(|t| Self::time_to_done(t, eps))
-                .min_by(f64::total_cmp)
-                .map(|d| now + d);
+            self.next_done_at = if !self.bucket_mode {
+                self.in_flight
+                    .values()
+                    .filter_map(|t| Self::time_to_done(t, eps))
+                    .min_by(f64::total_cmp)
+                    .map(|d| now + d)
+            } else {
+                self.in_flight.values().filter_map(Self::bucket_completion_at).min_by(f64::total_cmp)
+            };
             let mut load = vec![0usize; self.edges.len()];
             for t in self.in_flight.values() {
                 for &e in &t.path {
@@ -593,7 +674,10 @@ impl Flows {
             }
             self.starved_now = [false; FlowClass::COUNT];
             for t in self.in_flight.values() {
-                if t.bytes_remaining > DONE_EPSILON_BYTES && t.rate < STARVED_RATE {
+                if t.bytes_remaining > DONE_EPSILON_BYTES
+                    && t.rate < STARVED_RATE
+                    && (!self.bucket_mode || t.latency_remaining == 0.0)
+                {
                     self.starved_now[t.class.idx()] = true;
                 }
             }
@@ -605,6 +689,9 @@ impl Flows {
                     .map(|(e, &c)| (e, c)),
             );
             self.edge_load = load;
+            if self.bucket_mode {
+                self.schedule_bucket_boundaries();
+            }
         }
     }
 
@@ -612,6 +699,8 @@ impl Flows {
     /// [`allocate`]). A transfer still paying its latency holds its share
     /// from submission (it moves no bytes until the latency is paid, so the
     /// share is reserved rather than used for those microseconds).
+    /// Patch 18 admits latency-paying transfers to allocation at expiry
+    /// when bucket event processing is enabled.
     ///
     /// SPOTLAB: patch 7. Under [`SharingMode::MaxMin`] the transfers keep
     /// map order (max-min filling is order-independent, so the rates are
@@ -623,10 +712,18 @@ impl Flows {
             legacy::recompute_rates(&mut self.in_flight, &self.edges);
             return;
         }
+        let bucketed = self.bucket_mode;
+        if bucketed {
+            for t in self.in_flight.values_mut().filter(|t| t.latency_remaining > 0.0) {
+                t.rate = 0.0;
+            }
+        }
         let mut ts: Vec<(&String, &mut Transfer)> = self
             .in_flight
             .iter_mut()
-            .filter(|(_, t)| t.bytes_remaining > DONE_EPSILON_BYTES)
+            .filter(|(_, t)| {
+                t.bytes_remaining > DONE_EPSILON_BYTES && (!bucketed || t.latency_remaining == 0.0)
+            })
             .collect();
         let p = &self.sharing;
         if p.mode != SharingMode::MaxMin {
@@ -657,6 +754,7 @@ impl Flows {
     /// SPOTLAB: patch 7. Set the sharing policy; rates are recomputed.
     pub fn set_sharing(&mut self, sharing: SharingPolicy) -> Result<(), String> {
         sharing.validate()?;
+        self.settle_bucket_clock();
         self.sharing = sharing;
         self.rates_dirty = true;
         Ok(())
@@ -669,6 +767,7 @@ impl Flows {
 
     /// SPOTLAB: patch 7. Mark `edge` as a node-NIC edge.
     pub fn mark_nic(&mut self, edge: EdgeId) {
+        self.settle_bucket_clock();
         self.edges[edge].nic = true;
         self.rates_dirty = true;
     }
@@ -677,6 +776,9 @@ impl Flows {
     /// leaves (hand-offs) and/or a deadline (absolute s; the earlier one is
     /// kept). No-op for unknown ids or `None`s.
     pub fn tag(&mut self, id: &str, origin: Option<usize>, deadline: Option<f64>) {
+        if deadline.is_some() && self.sharing.mode != SharingMode::MaxMin {
+            self.settle_bucket_clock();
+        }
         if let Some(t) = self.in_flight.get_mut(id) {
             if origin.is_some() {
                 t.origin = origin;
@@ -694,6 +796,9 @@ impl Flows {
     /// `origin` the deadline `t` (the earlier one if already tagged).
     /// Returns how many were tagged.
     pub fn set_deadline_by_origin(&mut self, origin: usize, t: f64) -> usize {
+        if self.sharing.mode != SharingMode::MaxMin {
+            self.settle_bucket_clock();
+        }
         let mut n = 0;
         for tr in self.in_flight.values_mut() {
             if tr.origin == Some(origin) {
@@ -739,7 +844,7 @@ impl Flows {
         if t < self.now {
             return self.class_stats;
         }
-        if self.rates_dirty && t > self.now {
+        if (self.rates_dirty || self.bucket_mode) && t > self.now {
             let mut scratch = self.clone();
             scratch.drain_to(t);
             return scratch.class_stats;
@@ -903,6 +1008,9 @@ impl Flows {
         &self,
         select: &dyn Fn(Owner, Option<usize>) -> bool,
     ) -> Vec<(String, f64)> {
+        if self.bucket_mode {
+            return self.project_bucket_completions(&|_, t| select(t.owner, t.origin));
+        }
         let mut pr = self.projection(&[], &|_, t| select(t.owner, t.origin));
         let mut t = self.now;
         let mut out = Vec::new();
@@ -929,7 +1037,7 @@ impl Flows {
     /// slot each until they complete; each pending transfer enters, in
     /// order, at the first projected instant a slot is free, and then runs
     /// with every live transfer until it completes. Returns, per pending
-    /// transfer, when it enters, first moves bytes, and completes. More
+    /// transfer, when it enters, starts latency or bandwidth service, and completes. More
     /// contention only delays completions, so only delays admissions.
     /// Projected from the flows' own clock; see [`Self::project_admission_at`].
     pub fn project_admission(
@@ -954,6 +1062,9 @@ impl Flows {
         slots: usize,
         pending: &[PendingFlow],
     ) -> Vec<Admitted> {
+        if self.bucket_mode {
+            return self.project_bucket_admission(at, active, slots, pending);
+        }
         let n = pending.len();
         let slots = slots.max(1);
         let seeds: Vec<&[EdgeId]> = pending.iter().map(|p| p.path.as_slice()).collect();
@@ -1509,8 +1620,9 @@ pub struct PendingFlow {
 
 /// SPOTLAB: patch 8 (round 4). A pending transfer's projected admission
 /// (absolute s): when it enters (takes a slot and its flow starts), when it
-/// first moves bytes (or pays latency at a positive rate), the latency it
-/// still had to pay then, and when it completes (`+∞` if never).
+/// first receives bandwidth service (or starts paying latency), the latency
+/// it still had to pay then, and when it completes (`+∞` if never). Legacy
+/// latency requires a bandwidth share. In bucket mode it starts at entry.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Admitted {
     pub enter: f64,
@@ -2901,3 +3013,7 @@ mod tests {
         assert!(approx(a.enter, 0.0) && approx(a.end, 2.0), "{a:?}: shares `other` with x only");
     }
 }
+
+#[cfg(test)]
+#[path = "flows/bucket_tests.rs"]
+mod bucket_tests;
