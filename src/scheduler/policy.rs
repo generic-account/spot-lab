@@ -1,11 +1,11 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
 /// Scheduling policy for request ordering. Deserialises from its lowercase
 /// name (`"fcfs"`, `"sof"`, ...); `"sjf"` is accepted as an alias of `"sof"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "String")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String", rename_all = "lowercase")]
 pub enum SchedulingPolicy {
     /// First-Come-First-Served: requests served in arrival order
     FCFS,

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use inference_lab::compute::StepPricer;
 use inference_lab::config::{
     ClusterSpec, DisaggTopology, FabricConfig, FabricLink, HardwareConfig, LinkTemplate,
-    ModelSpec, NicTemplate, ParallelConfig, RouterConfig,
+    ModelSpec, NicTemplate, ParallelConfig,
 };
 use inference_lab::simulation::{Engine, MigrationConfig, MigrationMode, Topology};
 use serde_json::{json, Value};
@@ -38,6 +38,7 @@ use spotlab_core::env::{
     TraceFile, TraceReplay, UnavailFallback, WindowParams, WindowStart, Windowed, WindowedSpec,
 };
 
+use self::hardware::resolve_hardware_input;
 use super::config::{resolve, RoleConfig, RunConfig, UnavailableConfig};
 use super::doubles::ScriptedEnvironment;
 use super::{
@@ -161,7 +162,9 @@ pub fn build_driver(
         sched.block_size = b_kv;
         sched.max_model_len = Some(model.max_seq_len);
         sched.kv_cache_capacity = kv_capacity_bytes(&model, re.kv_blocks, b_kv);
-        let hardware = resolve_hardware(&re.hardware, ty, base, eff)
+        let hardware = resolve_hardware_input(
+            &re.hardware, re.hardware_is_file || re.hardware.ends_with(".toml"), ty, base, eff,
+        )
             .map_err(|e| format!("role {role}: {e}"))?;
         // SPOTLAB: patch 16 (spec). `[roles.<role>.spec]`, labeled in the manifest.
         let spec_role = role_spec(cfg, role)?;
@@ -285,11 +288,7 @@ pub fn build_driver(
         ));
     }
     // ---- engine
-    let entry_router = cfg
-        .engine
-        .router
-        .clone()
-        .unwrap_or(RouterConfig::KvAware { load_weight: 1.0 });
+    let entry_router = cfg.engine.entry_router();
     let (topology, router) = if clusters.len() == 1 {
         let c = clusters.pop().unwrap();
         let s = scheds.pop().unwrap();
@@ -302,11 +301,7 @@ pub fn build_driver(
         let prefill = clusters.pop().unwrap();
         let d_sched = scheds.pop().unwrap();
         let p_sched = scheds.pop().unwrap();
-        let decode_router = cfg
-            .engine
-            .decode_router
-            .clone()
-            .unwrap_or(RouterConfig::KvAwareDecode { load_weight: 1.0 });
+        let decode_router = cfg.engine.decode_router();
         let topo = DisaggTopology {
             prefill,
             decode,

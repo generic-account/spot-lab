@@ -348,6 +348,9 @@ use serde::Deserialize;
 use spotlab_core::env::{LaunchParams, RegimeChainMode, ShapeOverrides};
 use spotlab_core::{PoolEvent, Role};
 
+mod identity;
+pub use identity::{identify, ContentCache, InputRef, MarketEntry, Resolved};
+
 pub const RUN_SCHEMA: &str = "run.v2";
 
 fn inf() -> f64 {
@@ -373,6 +376,8 @@ fn d_true() -> bool {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunConfig {
+    #[serde(skip)]
+    pub(crate) input_refs: BTreeMap<String, InputRef>,
     pub schema: String,
     pub experiment: String,
     #[serde(default = "d_mode")]
@@ -519,7 +524,7 @@ impl SpecRole {
 
 /// `[pair]`: identity of an event-conditioned arm. Every key is optional; missing ones are
 /// derived from the run (see [`super::build::pair_block`]).
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PairConfig {
     #[serde(default)]
@@ -549,6 +554,8 @@ fn d_mode() -> String {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineConfig {
+    #[serde(skip)]
+    pub(crate) hardware_is_file: bool,
     /// IL `ModelSpec` TOML (one model for every role).
     pub model: PathBuf,
     /// `"auto"` (derived from the provider catalog), an IL hardware catalog name, or a path to
@@ -588,6 +595,8 @@ pub struct EngineConfig {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct EnginePins {
+    #[serde(skip)]
+    pub(crate) hardware_is_file: bool,
     #[serde(default)]
     pub hardware: Option<String>,
     #[serde(default)]
@@ -603,6 +612,7 @@ pub struct EnginePins {
 /// The effective engine of one role.
 #[derive(Debug, Clone)]
 pub struct RoleEngine {
+    pub(crate) hardware_is_file: bool,
     pub hardware: String,
     pub kv_blocks: u64,
     pub spec: Option<PathBuf>,
@@ -611,6 +621,14 @@ pub struct RoleEngine {
 }
 
 impl EngineConfig {
+    pub(crate) fn entry_router(&self) -> inference_lab::config::RouterConfig {
+        self.router.clone().unwrap_or(inference_lab::config::RouterConfig::KvAware { load_weight: 1.0 })
+    }
+
+    pub(crate) fn decode_router(&self) -> inference_lab::config::RouterConfig {
+        self.decode_router.clone().unwrap_or(inference_lab::config::RouterConfig::KvAwareDecode { load_weight: 1.0 })
+    }
+
     /// The effective engine of `role`: `[engine.<role>]` keys over `[engine]` keys (scheduler
     /// keys merged one by one). `[engine.prefill]` / `[engine.decode]` with an aggregated role
     /// are an error.
@@ -647,6 +665,11 @@ impl EngineConfig {
             .try_into()
             .map_err(|e| format!("[engine] role {role} scheduler: {e}"))?;
         Ok(RoleEngine {
+            hardware_is_file: if pins.hardware.is_some() {
+                pins.hardware_is_file
+            } else {
+                self.hardware_is_file
+            },
             hardware,
             kv_blocks,
             spec: pins.spec.clone().or_else(|| self.spec.clone()),
@@ -656,7 +679,7 @@ impl EngineConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkloadConfig {
     pub file: PathBuf,
@@ -674,7 +697,7 @@ fn d_form() -> String {
     "request".into()
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, serde::Serialize)]
 pub struct Composition {
     /// `replay` | `splice` (session `sessions`: not wired in spotlab-run yet).
     #[serde(default = "d_replay")]
@@ -697,7 +720,7 @@ fn d_replay() -> String {
     "replay".into()
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Windows {
     #[serde(default)]
@@ -712,7 +735,7 @@ pub struct Windows {
     pub max_tail_s: f64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SloConfig {
     pub name: String,
@@ -723,7 +746,7 @@ pub struct SloConfig {
     pub max_gap_g_s: f64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TtftSlo {
     pub a_s: f64,
@@ -731,7 +754,7 @@ pub struct TtftSlo {
     pub b_s_per_input_token: f64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Timeouts {
     #[serde(default = "inf")]
@@ -786,6 +809,8 @@ pub struct CandidateConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoleConfig {
+    #[serde(skip)]
+    pub(crate) market_mix: Option<Vec<MarketEntry>>,
     pub instance_type: String,
     #[serde(default = "one")]
     pub tp: u32,
@@ -812,7 +837,7 @@ pub struct RoleConfig {
     pub replicas_per_instance: Option<u32>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lifecycle {
     /// Provisioning delay from a launch request (or a scheduled `LaunchDecision::At`) to
@@ -851,7 +876,7 @@ impl Default for Lifecycle {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Network {
     /// Weight source: per-client cap and optional shared-store aggregate (see [`WeightSource`]).
@@ -967,7 +992,7 @@ impl Network {
 }
 
 /// `[network].weight_source`: where replacement weights come from (arch §8.6 "Weight source").
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Default, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WeightSource {
     /// Cap on each instance's weight-load flow: Gbps, or `"catalog"` (default) = the instance
@@ -985,7 +1010,8 @@ pub struct WeightSource {
 pub const DEFAULT_WEIGHT_SOURCE_GBPS: f64 = 48.0;
 
 /// `weight_source.per_client_gbps`.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PerClient {
     #[default]
     Catalog,
@@ -993,7 +1019,8 @@ pub enum PerClient {
 }
 
 /// `weight_source.aggregate_gbps`.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Aggregate {
     #[default]
     Inf,
@@ -1073,7 +1100,8 @@ impl Network {
 }
 
 /// `[network].parallel_streams`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Streams {
     Auto,
     N(u32),
@@ -1134,7 +1162,8 @@ fn d_deser_scope() -> String {
 }
 
 /// `[network].deser_gbps_per_gpu`.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PerGpuDeser {
     #[default]
     Auto,
@@ -1198,7 +1227,7 @@ impl Default for Network {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnvironmentConfig {
     #[serde(default)]
@@ -1256,7 +1285,7 @@ pub struct EnvironmentConfig {
 
 /// `[environment.unavailable]`: the legacy forms (`from_fit`, `samples_s`) or episode windows
 /// from an `env.availability.v3` file (`params`, availability.md §4.1) with its overrides.
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnavailableConfig {
     #[serde(default)]
@@ -1298,7 +1327,7 @@ pub struct UnavailableConfig {
 pub const DEFAULT_PROBE_S: f64 = 180.0;
 
 /// `unavailable.probe_s`: seconds or `"oracle"` (regression tests only, §3.4).
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, serde::Serialize)]
 #[serde(untagged)]
 pub enum ProbeS {
     S(f64),
@@ -1306,7 +1335,7 @@ pub enum ProbeS {
 }
 
 /// The string `"oracle"`.
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, serde::Serialize)]
 pub enum OracleStr {
     #[serde(rename = "oracle")]
     Oracle,
@@ -1405,7 +1434,7 @@ impl UnavailableConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchConfig {
     #[serde(default)]
@@ -1418,7 +1447,7 @@ pub struct LaunchConfig {
 
 /// `launch.on_demand`: the market's launch draw (as [`LaunchParams`]; absent keys take its
 /// defaults) plus the V1-od coupling `in_spot_window = { p_available }` (availability.md §3.5.3).
-#[derive(Debug, Clone, Copy, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, Deserialize, Default, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OnDemandLaunch {
     #[serde(default)]
@@ -1431,7 +1460,7 @@ pub struct OnDemandLaunch {
     pub in_spot_window: Option<InSpotWindow>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InSpotWindow {
     pub p_available: f64,
@@ -1481,7 +1510,7 @@ impl Default for EnvironmentConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NoticeOverride {
     pub lead_s: f64,
@@ -1490,7 +1519,7 @@ pub struct NoticeOverride {
 }
 
 /// One pool-events file of a `trace` process.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TraceFileConfig {
     pub file: PathBuf,
@@ -1501,7 +1530,7 @@ pub struct TraceFileConfig {
 }
 
 /// `[environment].process`.
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessConfig {
     /// `none` (failure-free), `scripted` (inline pool events, tests), `trace`,
@@ -1559,14 +1588,14 @@ fn d_none() -> String {
     "none".into()
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Runs {
     #[serde(default)]
     pub artifacts: ArtifactsConfig,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactsConfig {
     #[serde(default = "d_none_s")]
@@ -1706,7 +1735,7 @@ impl PolicySection {
 }
 
 /// `[outputs]` (availability.md §4.4, §5): optional outputs; all absent = legacy outputs.
-#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutputsSection {
     /// `instances.jsonl` `purpose` and `summary.fleet_mix`.
@@ -1825,6 +1854,10 @@ impl RunConfig {
     }
 
     pub fn from_toml_str(s: &str) -> Result<Self, String> {
+        let raw: toml::Value = toml::from_str(s).map_err(|e| e.to_string())?;
+        if raw.get("schema").and_then(toml::Value::as_str) == Some("run.v3") {
+            return identity::parse_v3(raw).map_err(|e| format!("config_error: {e}"));
+        }
         let cfg: RunConfig = toml::from_str(s).map_err(|e| e.to_string())?;
         if cfg.schema != RUN_SCHEMA {
             return Err(format!(
@@ -1838,7 +1871,11 @@ impl RunConfig {
 
     pub fn load(path: &Path) -> Result<Self, String> {
         let s = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        Self::from_toml_str(&s).map_err(|e| format!("{}: {e}", path.display()))
+        let cfg = Self::from_toml_str(&s).map_err(|e| format!("{}: {e}", path.display()))?;
+        if cfg.schema == "run.v3" {
+            cfg.resolve(Path::new("."))?;
+        }
+        Ok(cfg)
     }
 
     pub fn validate(&self) -> Result<(), String> {

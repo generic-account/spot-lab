@@ -117,9 +117,19 @@ pub fn resolve_hardware(
     base: &Path,
     eff: f64,
 ) -> Result<HardwareConfig, String> {
-    let hw = if spec == "auto" {
+    resolve_hardware_input(spec, spec.ends_with(".toml"), ty, base, eff)
+}
+
+pub(super) fn resolve_hardware_input(
+    spec: &str,
+    is_file: bool,
+    ty: &InstanceTypeSpec,
+    base: &Path,
+    eff: f64,
+) -> Result<HardwareConfig, String> {
+    let hw = if spec == "auto" && !is_file {
         auto_hardware(ty, eff)?
-    } else if spec.ends_with(".toml") {
+    } else if is_file {
         let path = resolve(base, Path::new(spec));
         let hw: HardwareConfig = toml::from_str(
             &std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?,

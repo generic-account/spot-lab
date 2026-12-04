@@ -1,7 +1,7 @@
 use crate::scheduler::SchedulingPolicy;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SchedulerConfig {
     /// Maximum number of tokens processed in a single iteration
@@ -107,7 +107,7 @@ pub struct SchedulerConfig {
     /// Serving-time context limit (vLLM's `--max-model-len`). Defaults to
     /// the model's `max_seq_len`; only the chunked-prefill threshold default
     /// depends on it.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_model_len: Option<u32>,
 
     /// Enable preemption-free scheduling mode
@@ -127,7 +127,7 @@ pub struct SchedulerConfig {
     /// sessions' cached prefixes survive in the reserved headroom instead of
     /// being thrashed. Absent = overcommit (admit-and-evict, today's
     /// behaviour).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balance_set: Option<BalanceSet>,
 
     /// SPOTLAB: the KV test a waiting (or preempted) request must pass to be
@@ -149,7 +149,7 @@ pub struct SchedulerConfig {
 
 /// SPOTLAB: patch 8. Sizing of a P/D hand-off transfer of an `n`-token
 /// context of which `resident` prompt tokens are already on the decoder.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HandoffBytes {
     /// `sequence_transfer_bytes(n) − content_blocks_for_tokens(resident) ×
@@ -167,7 +167,7 @@ pub enum HandoffBytes {
 /// SPOTLAB: how much of a waiting request's sequence must fit in the KV cache
 /// before the scheduler admits it (TOML: `admission = "full_sequence"` or
 /// `"first_chunk"`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdmissionRule {
     /// The blocks of the request's whole known sequence (prompt plus any
@@ -191,7 +191,7 @@ pub enum AdmissionRule {
 /// Watermarks for [`SchedulerConfig::balance_set`], as fractions of KV
 /// capacity. Admission stops when the running working set reaches `high` and
 /// resumes only once it falls below `low` (hysteresis).
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BalanceSet {
     /// Stop admitting when the running working set reaches this fraction of

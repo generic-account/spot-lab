@@ -41,7 +41,7 @@ import tomli_w
 from tools.paths import data_root as default_data_root, repo_root
 
 from . import outputs as OUT
-from .ids import id_of
+from .ids import id_of, input_locations, input_path, snapshot_inputs
 
 DEFAULT_BIN = "bin/spotlab-run"  # relative to a checkout (tools/cargo_shared.sh copies builds there)
 
@@ -221,11 +221,28 @@ def path_prefixes(options: dict, root: Path, data_root: Path, plan_dir: Optional
     return sorted(pairs, key=lambda pair: -len(pair[0].parts))
 
 
-def is_done(e: Optional[dict], retry_errors: bool) -> bool:
-    if not e:
+def _stale_field(line: dict, entry: dict) -> Optional[str]:
+    expected = line.get("inputs")
+    if expected is not None:
+        recorded = entry.get("inputs")
+        if recorded is None and not expected and line.get("schema") != "run.v3":
+            recorded = {}
+        if not isinstance(recorded, dict):
+            return "inputs"
+        for field in sorted(expected.keys() | recorded.keys()):
+            if expected.get(field) != recorded.get(field):
+                return field
+    if (line.get("schema") == "run.v3" and entry.get("status") == "ok"
+            and entry.get("run_id") != line["planner_key"]):
+        return "run_id"
+    return None
+
+
+def is_done(e: Optional[dict], retry_errors: bool, *, line: Optional[dict] = None) -> bool:
+    if not e or (line is not None and _stale_field(line, e)):
         return False
     st = e.get("status", "")
-    return st == "ok" or st.startswith("infeasible") or (st == "error" and not retry_errors)
+    return st in ("ok", "skipped") or st.startswith("infeasible") or (st == "error" and not retry_errors)
 
 
 # ------------------------------------------------------------------------------ measurements
@@ -298,7 +315,8 @@ def ff_infeasible(index: Dict[str, dict]) -> set:
 ENV_ID_SECTIONS = ("environment", "lifecycle", "network", "provider")  # Rust manifest.rs env_id
 
 
-def _restore_identity(work: Path, manifest: dict, original_text: str) -> Optional[str]:
+def _restore_identity(work: Path, manifest: dict, original_text: str,
+                      planner_key: Optional[str] = None) -> Optional[str]:
     """Give a run executed from ``relocated.toml`` the identity of the planned TOML.
 
     spotlab-run hashes the whole parsed TOML (``run_id``) and its environment sections
@@ -313,7 +331,10 @@ def _restore_identity(work: Path, manifest: dict, original_text: str) -> Optiona
     executed = tomllib.loads((work / "relocated.toml").read_text())
     original = tomllib.loads(original_text)
     env = lambda cfg: {k: cfg.get(k, {}) for k in ENV_ID_SECTIONS}  # noqa: E731
-    if manifest.get("run_id") != id_of(executed) or manifest.get("env_id") != id_of(env(executed)):
+    v3 = original.get("schema") == "run.v3"
+    if v3 and manifest.get("run_id") != planner_key:
+        return f"relocation_changed_id: {manifest.get('run_id')} != {planner_key}"
+    if not v3 and (manifest.get("run_id") != id_of(executed) or manifest.get("env_id") != id_of(env(executed))):
         return (f"relocation: id_of {id_of(executed)}/{id_of(env(executed))} != spotlab-run "
                 f"run_id/env_id {manifest.get('run_id')}/{manifest.get('env_id')} for relocated.toml; "
                 "cannot restore the planned run identity")
@@ -323,16 +344,17 @@ def _restore_identity(work: Path, manifest: dict, original_text: str) -> Optiona
         return str(e)
     manifest.clear()
     manifest.update(restored)
-    manifest.update(run_id=id_of(original), env_id=id_of(env(original)),
-                    relocated={"run_id": id_of(executed), "env_id": id_of(env(executed))})
+    if not v3:
+        manifest.update(run_id=id_of(original), env_id=id_of(env(original)),
+                        relocated={"run_id": id_of(executed), "env_id": id_of(env(executed))})
     (work / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     (work / "run.toml").write_text(original_text)
     return None
 
 
-def _skipped_entry(key: str, meta: dict, status: str) -> dict:
+def _skipped_entry(key: str, meta: dict, status: str, inputs=None) -> dict:
     return {"planner_key": key, "meta": meta, "run_id": None, "dir": None,
-            "status": status, "reason": "failure-free run infeasible"}
+            "status": status, "reason": "failure-free run infeasible", "inputs": inputs}
 
 
 # Index fields and run-dir files that differ between two executions of the same deterministic run
@@ -385,6 +407,8 @@ def merge_runs(out: Path, sources: List[Path], plan_dir: Optional[Path] = None,
     owners: Dict[Path, str] = {}
     superseded = 0
     upgraded = 0
+    source_entries: list[tuple[str, dict]] = []
+    conflicts: list[str] = []
     for src in sources:
         src = Path(src).resolve()
         if not (src / "index.jsonl").is_file():
@@ -394,6 +418,7 @@ def merge_runs(out: Path, sources: List[Path], plan_dir: Optional[Path] = None,
         except ValueError as e:
             raise RunMergeError(str(e)) from None
         for key, entry in src_index.items():
+            source_entries.append((key, entry))
             artifacts = None
             if entry.get("dir"):
                 rel = Path(entry["dir"])
@@ -422,8 +447,8 @@ def merge_runs(out: Path, sources: List[Path], plan_dir: Optional[Path] = None,
             elif artifacts is not None:
                 diffs += OUT.compare_run_dirs(prev_artifacts, artifacts, VOLATILE_FILES)
             if diffs:
-                raise RunMergeError(f"conflicting results for planner key {key} in {prev_src} and {src}: "
-                                    + "; ".join(diffs[:5]))
+                conflicts.append(f"conflicting results for planner key {key} in {prev_src} and {src}: "
+                                 + "; ".join(diffs[:5]))
             if (artifacts is not None
                     and OUT.LEVEL_RANK[OUT.run_level(artifacts)] > OUT.LEVEL_RANK[OUT.run_level(prev_artifacts)]):
                 upgraded += 1
@@ -446,7 +471,8 @@ def merge_runs(out: Path, sources: List[Path], plan_dir: Optional[Path] = None,
 
     warnings: List[str] = []
     if plan_dir is not None:
-        planned = {l["planner_key"] for l in load_plan(plan_dir) if l.get("status") == "planned"}
+        plan_lines = {l["planner_key"]: l for l in load_plan(plan_dir) if l.get("status") == "planned"}
+        planned = set(plan_lines)
         merged_keys = set(entries)
         extra = sorted(merged_keys - planned)
         missing = sorted(planned - merged_keys)
@@ -469,6 +495,31 @@ def merge_runs(out: Path, sources: List[Path], plan_dir: Optional[Path] = None,
             warn(msg)
             warnings.append(msg)
 
+        legacy_contents = {}
+        configs = {}
+        for key, entry in source_entries:
+            line = plan_lines[key]
+            if key not in configs:
+                path = plan_dir / line["toml"] if line.get("toml") else None
+                configs[key] = tomllib.loads(path.read_text()) if path is not None and path.is_file() else {}
+            cfg = configs[key]
+            line["schema"] = cfg.get("schema", line.get("schema"))
+            if field := _stale_field(line, entry):
+                raise RunMergeError(f"stale_entry {key} {field}")
+            if line.get("inputs") is None:
+                locations = input_locations(cfg)
+                snapshot = entry.get("inputs") or {}
+                for field in sorted(locations.keys() - snapshot.keys()):
+                    raise RunMergeError(f"stale_entry {key} {field}")
+                for field, content in snapshot.items():
+                    if field in locations:
+                        path, _ = locations[field]
+                        group = (field, Path(path))
+                        if content != legacy_contents.setdefault(group, content):
+                            raise RunMergeError(f"stale_entry: inconsistent {field} across shards")
+    if conflicts:
+        raise RunMergeError(conflicts[0])
+
     # Seed-independent failure-free infeasibility (arch §10.1), across shards.
     infeasible: Dict[tuple, str] = {}
     for key in sorted(entries):
@@ -486,7 +537,7 @@ def merge_runs(out: Path, sources: List[Path], plan_dir: Optional[Path] = None,
                 meta = entry.get("meta") or {}
                 status = infeasible.get((meta.get("candidate_key"), meta.get("ff_cell")))
                 if status and meta.get("mode") != "failure_free" and entry.get("reason") != "failure-free run infeasible":
-                    entry, artifacts = _skipped_entry(key, meta, status), None
+                    entry, artifacts = _skipped_entry(key, meta, status, entry.get("inputs")), None
                 entry = {k: v for k, v in entry.items() if k != "plan_dir"}
                 if plan_dir is not None:
                     entry["plan_dir"] = str(plan_dir)
@@ -674,17 +725,22 @@ class Runner:
         line, key = r.line, r.line["planner_key"]
         meta = line["meta"]
         entry = {"planner_key": key, "meta": meta, "wall_s": time.time() - r.t0,
-                 "plan_dir": str(Path(self.o.plan_dir).resolve())}
+                 "plan_dir": str(Path(self.o.plan_dir).resolve()), "inputs": line.get("inputs")}
         stderr = (r.work / "stderr.log").read_text(errors="replace")
         if rc == 0 and (r.work / "manifest.json").exists():
             manifest = r.work / "manifest.json"
             m = json.loads(manifest.read_text())
             if r.original_config is not None:
-                relocation_error = _restore_identity(r.work, m, r.original_config)
+                relocation_error = _restore_identity(r.work, m, r.original_config, key)
                 if relocation_error:
                     rc = -1
                     stderr += f"\nerror: {relocation_error}\n"
                     (r.work / "stderr.log").write_text(stderr)
+        if (rc == 0 and line.get("schema") == "run.v3" and (r.work / "manifest.json").exists()
+                and m.get("run_id") != key):
+            rc = -1
+            stderr += f"\nerror: relocation_changed_id: {m.get('run_id')} != {key}\n"
+            (r.work / "stderr.log").write_text(stderr)
         if rc == 0 and (r.work / "manifest.json").exists():
             run_id = m["run_id"]
             if m.get("candidate_id") != meta.get("candidate_key"):
@@ -699,14 +755,15 @@ class Runner:
                     if executed.is_file():
                         provider = tomllib.loads(executed.read_text()).get("provider")
                         if provider:
-                            src = Path(self.o.cwd or self.root) / provider
+                            src = Path(self.o.cwd or self.root) / input_path(provider)
                             if src.is_file():
                                 shutil.copyfile(src, r.work / "provider.toml")
             dest = self.o.runs_dir / run_id
             if dest.exists():
                 shutil.rmtree(dest)
             r.work.rename(dest)
-            entry.update(run_id=run_id, dir=run_id, status=status, reason="", outputs_level=OUT.run_level(dest))
+            entry.update(run_id=run_id if status == "ok" else None, dir=run_id, status=status,
+                         reason="", outputs_level=OUT.run_level(dest))
             if self.o.outputs is not None and entry["outputs_level"] != self.o.outputs:
                 entry["outputs_warning"] = (f"requested outputs level {self.o.outputs}, "
                                             f"the binary wrote {entry['outputs_level']}")
@@ -760,12 +817,21 @@ class Runner:
             ff_cands = [em.get("candidate_key")] + [s.get("candidate_key") for s in em.get("ff_siblings") or []]
             if (em.get("mode") == "failure_free" and meta["candidate_key"] in ff_cands
                     and em.get("cell") == meta.get("ff_cell") and str(e.get("status", "")).startswith("infeasible")):
-                entry = _skipped_entry(line["planner_key"], meta, e["status"])
+                entry = _skipped_entry(line["planner_key"], meta, e["status"], line.get("inputs"))
                 append_index(self.o.runs_dir, entry)
                 index[line["planner_key"]] = entry
                 self.o.log(f"[{e['status']}] {meta['mode']} rep {meta['rep']} {line['planner_key']} (failure-free infeasible)")
                 return True
         return False
+
+    def _verify_inputs(self, lines: List[dict], cache: dict) -> None:
+        for line in lines:
+            if line["status"] != "planned":
+                continue
+            cfg = tomllib.loads((Path(self.o.plan_dir) / line["toml"]).read_text())
+            line["schema"] = cfg.get("schema")
+            relocated = relocate_paths(cfg, self.prefixes)
+            line["inputs"] = snapshot_inputs(relocated, self.o.cwd or self.root, cache, line.get("inputs"))
 
     def run(self) -> dict:
         OUT.check_level(self.o.outputs)
@@ -784,6 +850,12 @@ class Runner:
             with open(index_path, "r+b") as f:
                 f.truncate(trunc)
         lines = load_plan(self.o.plan_dir)
+        content_cache: dict = {}
+        self._verify_inputs(lines, content_cache)
+        for line in lines:
+            key = line["planner_key"]
+            if key in index and _stale_field(line, index[key]):
+                del index[key]
         sharded = self.o.shard is not None and self.o.shard[1] > 1
         if self.o.only not in (None, "failure_free", "failure"):
             raise ValueError(f"only must be 'failure_free' or 'failure', not {self.o.only!r}")
@@ -796,7 +868,7 @@ class Runner:
 
         def todo(mode_ff: bool):
             return [l for l in lines if l["status"] == "planned"
-                    and (l["mode"] == "failure_free") == mode_ff and not is_done(index.get(l["planner_key"]), self.o.retry_errors)]
+                    and (l["mode"] == "failure_free") == mode_ff and not is_done(index.get(l["planner_key"]), self.o.retry_errors, line=l)]
 
         ff = todo(True) if self.o.only != "failure" else []
         if ff:
@@ -808,6 +880,7 @@ class Runner:
         if rest:
             if not sharded and self.o.only is None:
                 lines = self.reduce_if_needed(lines, index)
+                self._verify_inputs(lines, content_cache)
             self._execute(todo(False), index)
         counts: Dict[str, int] = {}
         for l in lines:

@@ -1,7 +1,7 @@
 {
  "schema": "spotlab.ids_v3_vectors.v2",
  "revision": "pricing-providers.md rev. 5 (§4.0.5)",
- "status": "Definitions, relations and the framing/canonical hashes are final for G-ID. ID0 adds the expected run_id/env_id/candidate_id values of id0_vectors and wires this file into cargo test and pytest.",
+ "status": "ID0 vectors include pinned identifiers. Later work packages own later_wp_vectors.",
  "conventions": {
   "content_id": "§4.0.1: file = sha256(bytes); file+sidecar = sha256('spotlab.inputref.v1\\nfile\\0' + H(file) + '\\nsidecar\\0' + H(sidecar) + '\\n'); dir = sha256('spotlab.dirmanifest.v1\\n' + sorted(relpath + '\\0' + H(file) + '\\n')). Lowercase hex.",
   "template": "{{content_id}} in a TOML text and {\"input_ref\": <repo path>} in an op value are replaced by the harness with the InputRef of the materialized input (path as given, sha256 = its content id of the field's kind).",
@@ -18,7 +18,7 @@
    "relocate_all_inputs": "move every materialized input under `prefix` and rewrite every InputRef.path",
    "reformat": "rewrite the TOML text as described; values unchanged"
   },
-  "expect": "changes / same, for run_id, env_id and candidate_id, relative to compare_to (default: the vector's base with its variant ops)."
+  "expect": "diff / same for run_id, env_id and candidate_id, relative to compare_to (default: the vector's base with its variant ops). A vector with compare_ops compares against the same base with those ops instead."
  },
  "bases": {
   "pd": {
@@ -31,14 +31,24 @@
     "every other field verbatim (checked against RunConfig, config.rs:349, field by field)"
    ],
    "v3_toml": "# Golden fixture \"pd\": P/D: spot prefill, on-demand decode, KV hand-offs over the NICs\n# docs/design/outputs.md §8 (WP G); written by tools/goldens/make_fixtures.py.\nschema = \"run.v3\"\nexperiment = \"golden\"\nmode = \"long_horizon\"\nrep = 1\nseed_base = 7\nprovider = { path = \"providers/aws.toml\", sha256 = \"{{content_id}}\" }\nzone = \"us-east-1a\"\n\n[engine]\nmodel = { path = \"catalog/models/llama-3.1-8b-instruct.toml\", sha256 = \"{{content_id}}\" }\nhardware = \"h100\"\nkv_blocks = 20000\n[engine.scheduler]\nmax_num_batched_tokens = 8192\nmax_num_seqs = 64\nenable_chunked_prefill = true\nblock_size = 64\npolicy = \"fcfs\"\n\n[workload]\nfile = { path = \"spotlab/tests/golden/fixtures/w.jsonl\", sha256 = \"{{content_id}}\" }\nform = \"request\"\ncomposition = { op = \"replay\" }\n\n[windows]\nt_warm_s = 0\nt_end_s = 90\n\n[[slo]]\nname = \"interactive\"\nttft = { a_s = 2.0, b_s_per_input_token = 1e-4 }\ntpot_max_s = 0.1\nmax_gap_g_s = 2.0\n\n[timeouts]\nt_abandon_s = 600\n\n[candidate]\npolicy = \"drain\"\npd_ratio = \"1:1\"\n[candidate.prefill]\ninstance_type = \"p5.48xlarge\"\ntp = 4\nreplicas = 2\nspot_fraction = 1.0\n[candidate.decode]\ninstance_type = \"p5.48xlarge\"\ntp = 4\nreplicas = 2\nspot_fraction = 0.0\n\n[lifecycle]\nboot_s = 10\ninit_s = 5\npromotion_latency_s = 3\n\n[runs]\nartifacts = { requests = \"full\", flows = \"full\" }\n\n[environment]\nvictim = \"fraction\"\nnotice = { lead_s = 30 }\ndiscount = 0.6\navailability = \"windowed\"\nprocess = { name = \"scripted\", events = [ { event_id = 5, t_s = 20.0, pool = \"p5.48xlarge|us-east-1a|spot\", severity = { kind = \"fraction\", value = 1.0 } } ] }\n",
-   "parse_scope": "run"
+   "parse_scope": "run",
+   "expected_ids": {
+    "run_id": "85370066e02410e6",
+    "env_id": "cc2d23e8c2bb012d",
+    "candidate_id": "73283bdf1ecb97b3"
+   }
   },
   "ec": {
    "source": "spotlab/tests/golden/fixtures/event_conditioned.toml",
    "v2_toml": "# Golden fixture \"event_conditioned\": event-conditioned arm: one injected 1-victim shock\n# docs/design/outputs.md §8 (WP G); written by tools/goldens/make_fixtures.py.\nschema = \"run.v2\"\nexperiment = \"golden\"\nmode = \"event_conditioned\"\nrep = 1\nseed_base = 7\nprovider = \"providers/aws.toml\"\nzone = \"us-east-1a\"\n\n[engine]\nmodel = \"catalog/models/llama-3.1-8b-instruct.toml\"\nhardware = \"h100\"\nkv_blocks = 20000\n[engine.scheduler]\nmax_num_batched_tokens = 8192\nmax_num_seqs = 64\nenable_chunked_prefill = true\nblock_size = 64\npolicy = \"fcfs\"\n\n[workload]\nfile = \"spotlab/tests/golden/fixtures/w.jsonl\"\nform = \"request\"\ncomposition = { op = \"replay\" }\n\n[windows]\nt_warm_s = 0\nt_end_s = 90\n\n[[slo]]\nname = \"interactive\"\nttft = { a_s = 2.0, b_s_per_input_token = 1e-4 }\ntpot_max_s = 0.1\nmax_gap_g_s = 2.0\n\n[timeouts]\nt_abandon_s = 600\n\n[candidate]\npolicy = \"drain\"\n[candidate.aggregated]\ninstance_type = \"p5.48xlarge\"\ntp = 4\nreplicas = 4\nspot_fraction = 0.5\n\n[lifecycle]\nboot_s = 10\ninit_s = 5\npromotion_latency_s = 3\n\n[runs]\nartifacts = { requests = \"full\", flows = \"full\" }\n\n[environment]\nvictim = \"fraction\"\nnotice = { lead_s = 30 }\ndiscount = 0.6\navailability = \"always\"\nprocess = { name = \"event_conditioned\", k = 1, j = 3, t0_s = 25.0, age_samples_s = [600.0, 1800.0, 3600.0] }\n\n[pair]\npair_id = \"golden-ec\"\narm = \"event\"\nk = 1\nt0_index = 3\nh_rec_s = 60.0",
    "v3_toml": "# Golden fixture \"event_conditioned\": event-conditioned arm: one injected 1-victim shock\n# docs/design/outputs.md §8 (WP G); written by tools/goldens/make_fixtures.py.\nschema = \"run.v3\"\nexperiment = \"golden\"\nmode = \"event_conditioned\"\nrep = 1\nseed_base = 7\nprovider = { path = \"providers/aws.toml\", sha256 = \"{{content_id}}\" }\nzone = \"us-east-1a\"\n\n[engine]\nmodel = { path = \"catalog/models/llama-3.1-8b-instruct.toml\", sha256 = \"{{content_id}}\" }\nhardware = \"h100\"\nkv_blocks = 20000\n[engine.scheduler]\nmax_num_batched_tokens = 8192\nmax_num_seqs = 64\nenable_chunked_prefill = true\nblock_size = 64\npolicy = \"fcfs\"\n\n[workload]\nfile = { path = \"spotlab/tests/golden/fixtures/w.jsonl\", sha256 = \"{{content_id}}\" }\nform = \"request\"\ncomposition = { op = \"replay\" }\n\n[windows]\nt_warm_s = 0\nt_end_s = 90\n\n[[slo]]\nname = \"interactive\"\nttft = { a_s = 2.0, b_s_per_input_token = 1e-4 }\ntpot_max_s = 0.1\nmax_gap_g_s = 2.0\n\n[timeouts]\nt_abandon_s = 600\n\n[candidate]\npolicy = \"drain\"\n[candidate.aggregated]\ninstance_type = \"p5.48xlarge\"\ntp = 4\nreplicas = 4\nspot_fraction = 0.5\n\n[lifecycle]\nboot_s = 10\ninit_s = 5\npromotion_latency_s = 3\n\n[runs]\nartifacts = { requests = \"full\", flows = \"full\" }\n\n[environment]\nvictim = \"fraction\"\nnotice = { lead_s = 30 }\ndiscount = 0.6\navailability = \"always\"\nprocess = { name = \"event_conditioned\", k = 1, j = 3, t0_s = 25.0, age_samples_s = [600.0, 1800.0, 3600.0] }\n\n[pair]\npair_id = \"golden-ec\"\narm = \"event\"\nk = 1\nt0_index = 3\nh_rec_s = 60.0",
    "parse_scope": "run",
-   "why": "the only mode that accepts [pair] (manifest.rs:133)"
+   "why": "the only mode that accepts [pair] (manifest.rs:133)",
+   "expected_ids": {
+    "run_id": "bec40733b14a1e51",
+    "env_id": "5d4125e06fb8576b",
+    "candidate_id": "a26b17e8a3a72832"
+   }
   }
  },
  "variants": {
@@ -112,7 +122,12 @@
     }
    ],
    "parse_scope": "run",
-   "note": "Both roles override [engine].hardware (§4.0.1 precedence). p5en.48xlarge is H200 (providers/aws.toml). Pools are in the default pool_universe (spot and on-demand of each role's type). t_offset_s puts the first trace events inside [0, 90) s."
+   "note": "Both roles override [engine].hardware (§4.0.1 precedence). p5en.48xlarge is H200 (providers/aws.toml). Pools are in the default pool_universe (spot and on-demand of each role's type). t_offset_s puts the first trace events inside [0, 90) s.",
+   "expected_ids": {
+    "run_id": "85275507a02e9961",
+    "env_id": "94a6ccbe78bae4ea",
+    "candidate_id": "646fb15873c755a9"
+   }
   },
   "aisim": {
    "base": "pd",
@@ -135,7 +150,12 @@
     }
    ],
    "parse_scope": "identity",
-   "note": "Synthetic spec and systems tree: parse + `spotlab-run identity` only (the spec is not a real AISim spec, so the run itself is not executed)."
+   "note": "Synthetic spec and systems tree: parse + `spotlab-run identity` only (the spec is not a real AISim spec, so the run itself is not executed).",
+   "expected_ids": {
+    "run_id": "257b1f4d9d2a3d53",
+    "env_id": "cc2d23e8c2bb012d",
+    "candidate_id": "73283bdf1ecb97b3"
+   }
   }
  },
  "inputs": {
@@ -213,6 +233,11 @@
      "run_id": "changes",
      "env_id": "same",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "c51c54c6c74fd966",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    },
    {
@@ -233,6 +258,11 @@
      "run_id": "changes",
      "env_id": "same",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "84d1ec822591e00a",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    },
    {
@@ -254,6 +284,11 @@
      "run_id": "changes",
      "env_id": "same",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "3a58292f11db4b59",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    },
    {
@@ -272,6 +307,11 @@
      "run_id": "changes",
      "env_id": "same",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "d0a6f07e50d2c7db",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    },
    {
@@ -291,7 +331,12 @@
      "env_id": "same",
      "candidate_id": "same"
     },
-    "why": "grouping: reps share env_id and candidate_id"
+    "why": "grouping: reps share env_id and candidate_id",
+    "expected_ids": {
+     "run_id": "47a8b5e499d353de",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
+    }
    },
    {
     "id": "seed_base",
@@ -310,7 +355,12 @@
      "env_id": "same",
      "candidate_id": "same"
     },
-    "why": "survival_seed_base is not in candidate.v3 (§4.0.3)"
+    "why": "survival_seed_base is not in candidate.v3 (§4.0.3)",
+    "expected_ids": {
+     "run_id": "4efe1b43a5169d65",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
+    }
    },
    {
     "id": "survival_seed_base",
@@ -329,6 +379,11 @@
      "run_id": "changes",
      "env_id": "same",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "df5298dbeff5d8e3",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    },
    {
@@ -347,6 +402,11 @@
      "run_id": "changes",
      "env_id": "same",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "b290cd6448bb4ed0",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    },
    {
@@ -369,6 +429,11 @@
      "run_id": "changes",
      "env_id": "same",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "efed8a669dcbd7b1",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    },
    {
@@ -389,7 +454,12 @@
      "env_id": "same",
      "candidate_id": "same"
     },
-    "why": "[pair] is accepted only in mode event_conditioned (manifest.rs:133)"
+    "why": "[pair] is accepted only in mode event_conditioned (manifest.rs:133)",
+    "expected_ids": {
+     "run_id": "3be8672296a99fe1",
+     "env_id": "5d4125e06fb8576b",
+     "candidate_id": "a26b17e8a3a72832"
+    }
    },
    {
     "id": "timeout",
@@ -408,6 +478,11 @@
      "run_id": "changes",
      "env_id": "same",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "06c3498087665cac",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    },
    {
@@ -427,6 +502,11 @@
      "run_id": "changes",
      "env_id": "same",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "ea20ca5b2da7517a",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    },
    {
@@ -447,6 +527,11 @@
      "run_id": "changes",
      "env_id": "same",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "bcda84dbeebbefb0",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    },
    {
@@ -467,6 +552,11 @@
      "run_id": "changes",
      "env_id": "same",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "13e77ed8776dfca0",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    },
    {
@@ -476,14 +566,19 @@
      {
       "op": "replace_input_text",
       "input": "spotlab/tests/golden/fixtures/w.jsonl",
-      "old": "\"output_tokens\":400",
-      "new": "\"output_tokens\":401"
+      "old": "{\"id\":\"00000000\",\"arrival_s\":0.0,\"input_tokens\":1000,\"output_tokens\":400,\"blocks\":[0,2]}\n",
+      "new": "{\"id\":\"00000000\",\"arrival_s\":0.0,\"input_tokens\":1000,\"output_tokens\":401,\"blocks\":[0,2]}\n"
      }
     ],
     "expect": {
      "run_id": "changes",
      "env_id": "same",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "5ced1d9940112847",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    },
    {
@@ -501,6 +596,11 @@
      "run_id": "changes",
      "env_id": "same",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "79b91ee93850783a",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    },
    {
@@ -518,6 +618,11 @@
      "run_id": "changes",
      "env_id": "changes",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "697d1851dd38a4c1",
+     "env_id": "472c1144d915ff1d",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    },
    {
@@ -537,6 +642,11 @@
      "run_id": "changes",
      "env_id": "changes",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "8bb8aaeb9c8d8d78",
+     "env_id": "695287dedc78412f",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    },
    {
@@ -556,6 +666,11 @@
      "run_id": "changes",
      "env_id": "changes",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "b702c15bfc9b0756",
+     "env_id": "06fe4f6f7e5a84e9",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    },
    {
@@ -573,6 +688,11 @@
      "run_id": "changes",
      "env_id": "same",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "6466d79efdc2b98d",
+     "env_id": "94a6ccbe78bae4ea",
+     "candidate_id": "646fb15873c755a9"
     }
    },
    {
@@ -590,6 +710,11 @@
      "run_id": "changes",
      "env_id": "changes",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "a513a2e8c6848b17",
+     "env_id": "7c06937351b7caab",
+     "candidate_id": "646fb15873c755a9"
     }
    },
    {
@@ -607,6 +732,11 @@
      "run_id": "changes",
      "env_id": "changes",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "c89465cd63c60d6a",
+     "env_id": "b366e5d6e5895f67",
+     "candidate_id": "646fb15873c755a9"
     }
    },
    {
@@ -627,6 +757,11 @@
      "run_id": "changes",
      "env_id": "changes",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "fc3d6535d43b0bfe",
+     "env_id": "573b7499de0e27b1",
+     "candidate_id": "646fb15873c755a9"
     }
    },
    {
@@ -644,6 +779,11 @@
      "run_id": "changes",
      "env_id": "same",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "4c3cc4b6d460a1b2",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    },
    {
@@ -662,7 +802,12 @@
      "env_id": "same",
      "candidate_id": "same"
     },
-    "why": "Any file, opened by the pricer or not (§4.0.1 full-manifest verification). Also: a plan made before the edit is refused at resume (plan_stale), and its run.toml fails at load with input_digest_mismatch: engine.systems."
+    "why": "Any file, opened by the pricer or not (§4.0.1 full-manifest verification). Also: a plan made before the edit is refused at resume (plan_stale), and its run.toml fails at load with input_digest_mismatch: engine.systems.",
+    "expected_ids": {
+     "run_id": "c1b91df31ffd753c",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
+    }
    },
    {
     "id": "systems_file_added",
@@ -678,6 +823,11 @@
      "run_id": "changes",
      "env_id": "same",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "7db81e7715ce16d7",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    },
    {
@@ -697,6 +847,11 @@
      "run_id": "changes",
      "env_id": "same",
      "candidate_id": "changes"
+    },
+    "expected_ids": {
+     "run_id": "308a9b32c0a0852a",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "5f318430ae1c4b78"
     }
    },
    {
@@ -716,6 +871,11 @@
      "run_id": "changes",
      "env_id": "same",
      "candidate_id": "changes"
+    },
+    "expected_ids": {
+     "run_id": "cea509bef269b8b5",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "2044b84df52db43e"
     }
    },
    {
@@ -737,7 +897,12 @@
      "env_id": "same",
      "candidate_id": "changes"
     },
-    "why": "grouping: candidates differing in markets share env_id"
+    "why": "grouping: candidates differing in markets share env_id",
+    "expected_ids": {
+     "run_id": "b0512f7ce3bcfa68",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "a6a25aae1c7fcdc8"
+    }
    },
    {
     "id": "standby_one",
@@ -757,6 +922,11 @@
      "run_id": "changes",
      "env_id": "same",
      "candidate_id": "changes"
+    },
+    "expected_ids": {
+     "run_id": "e43b2416b12a31f3",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "5fdec03394678e96"
     }
    },
    {
@@ -777,7 +947,12 @@
      "env_id": "same",
      "candidate_id": "changes"
     },
-    "why": "FloatOrInf: TOML inf literal; non-default (default 0.0)"
+    "why": "FloatOrInf: TOML inf literal; non-default (default 0.0)",
+    "expected_ids": {
+     "run_id": "b93ed3ece295b451",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "16c1dd5973abeac3"
+    }
    }
   ],
   "non_mutations": [
@@ -795,7 +970,12 @@
      "env_id": "same",
      "candidate_id": "same"
     },
-    "why": "every input moved under a new root and every InputRef.path rewritten; content unchanged"
+    "why": "every input moved under a new root and every InputRef.path rewritten; content unchanged",
+    "expected_ids": {
+     "run_id": "85275507a02e9961",
+     "env_id": "94a6ccbe78bae4ea",
+     "candidate_id": "646fb15873c755a9"
+    }
    },
    {
     "id": "explicit_default_policy",
@@ -831,7 +1011,12 @@
      "env_id": "same",
      "candidate_id": "same"
     },
-    "why": "MigrateParams::default (policy/migrate.rs:107), materialized for every policy"
+    "why": "MigrateParams::default (policy/migrate.rs:107), materialized for every policy",
+    "expected_ids": {
+     "run_id": "85370066e02410e6",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
+    }
    },
    {
     "id": "explicit_default_candidate",
@@ -851,7 +1036,12 @@
      "env_id": "same",
      "candidate_id": "same"
     },
-    "why": "policy drain: replace_at default kill (policy/mod.rs:65)"
+    "why": "policy drain: replace_at default kill (policy/mod.rs:65)",
+    "expected_ids": {
+     "run_id": "85370066e02410e6",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
+    }
    },
    {
     "id": "policy_name_moved",
@@ -878,7 +1068,12 @@
      "env_id": "same",
      "candidate_id": "same"
     },
-    "why": "candidate.v3 policy = RunConfig::policy_name() (config.rs:1481)"
+    "why": "candidate.v3 policy = RunConfig::policy_name() (config.rs:1481)",
+    "expected_ids": {
+     "run_id": "85370066e02410e6",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
+    }
    },
    {
     "id": "explicit_inf_default",
@@ -898,7 +1093,12 @@
      "env_id": "same",
      "candidate_id": "same"
     },
-    "why": "Timeouts::t_gap_s default +inf; serialized as \"inf\" (§4.0.2 rule 3)"
+    "why": "Timeouts::t_gap_s default +inf; serialized as \"inf\" (§4.0.2 rule 3)",
+    "expected_ids": {
+     "run_id": "85370066e02410e6",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
+    }
    },
    {
     "id": "explicit_default_il_scheduler",
@@ -928,7 +1128,12 @@
      "env_id": "same",
      "candidate_id": "same"
     },
-    "why": "IL SchedulerConfig defaults (src/config/scheduler.rs)"
+    "why": "IL SchedulerConfig defaults (src/config/scheduler.rs)",
+    "expected_ids": {
+     "run_id": "85370066e02410e6",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
+    }
    },
    {
     "id": "explicit_default_elsewhere",
@@ -962,6 +1167,11 @@
      "run_id": "same",
      "env_id": "same",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "85370066e02410e6",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    },
    {
@@ -982,7 +1192,12 @@
      "env_id": "same",
      "candidate_id": "same"
     },
-    "why": "float field: TOML 90 and 90.0 both serialize as 90.0"
+    "why": "float field: TOML 90 and 90.0 both serialize as 90.0",
+    "expected_ids": {
+     "run_id": "85370066e02410e6",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
+    }
    },
    {
     "id": "key_order_and_comments",
@@ -997,6 +1212,11 @@
      "run_id": "same",
      "env_id": "same",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "85370066e02410e6",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    },
    {
@@ -1019,7 +1239,126 @@
      "env_id": "same",
      "candidate_id": "same"
     },
-    "why": "default = spot and on_demand of each role's type; a set, sorted"
+    "why": "default = spot and on_demand of each role's type; a set, sorted",
+    "expected_ids": {
+     "run_id": "85370066e02410e6",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
+    }
+   },
+   {
+    "id": "spec_acceptance_negative_zero_scalar",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "roles",
+       "decode",
+       "spec"
+      ],
+      "value": {
+       "method": "ngram",
+       "nextn": 2
+      }
+     },
+     {
+      "op": "set_toml_literal",
+      "path": [
+       "roles",
+       "decode",
+       "spec",
+       "acceptance"
+      ],
+      "literal": "-0.0"
+     }
+    ],
+    "compare_ops": [
+     {
+      "op": "set",
+      "path": [
+       "roles",
+       "decode",
+       "spec"
+      ],
+      "value": {
+       "method": "ngram",
+       "nextn": 2
+      }
+     },
+     {
+      "op": "set_toml_literal",
+      "path": [
+       "roles",
+       "decode",
+       "spec",
+       "acceptance"
+      ],
+      "literal": "0.0"
+     }
+    ],
+    "expect": {
+     "run_id": "same",
+     "env_id": "same",
+     "candidate_id": "same"
+    }
+   },
+   {
+    "id": "spec_acceptance_negative_zero_array",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "roles",
+       "decode",
+       "spec"
+      ],
+      "value": {
+       "method": "ngram",
+       "nextn": 2
+      }
+     },
+     {
+      "op": "set_toml_literal",
+      "path": [
+       "roles",
+       "decode",
+       "spec",
+       "acceptance"
+      ],
+      "literal": "[-0.0, 0.5]"
+     }
+    ],
+    "compare_ops": [
+     {
+      "op": "set",
+      "path": [
+       "roles",
+       "decode",
+       "spec"
+      ],
+      "value": {
+       "method": "ngram",
+       "nextn": 2
+      }
+     },
+     {
+      "op": "set_toml_literal",
+      "path": [
+       "roles",
+       "decode",
+       "spec",
+       "acceptance"
+      ],
+      "literal": "[0.0, 0.5]"
+     }
+    ],
+    "expect": {
+     "run_id": "same",
+     "env_id": "same",
+     "candidate_id": "same"
+    }
    },
    {
     "id": "market_mix_equals_resolution",
@@ -1054,7 +1393,12 @@
      "env_id": "same",
      "candidate_id": "same"
     },
-    "why": "decode: p5.48xlarge (8 GPUs), tp 4, 2 replicas -> 2 replicas per instance -> n = 1 active instance; spot_fraction 0 -> 1 on_demand"
+    "why": "decode: p5.48xlarge (8 GPUs), tp 4, 2 replicas -> 2 replicas per instance -> n = 1 active instance; spot_fraction 0 -> 1 on_demand",
+    "expected_ids": {
+     "run_id": "85370066e02410e6",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
+    }
    },
    {
     "id": "standby_market_explicit_default",
@@ -1084,7 +1428,12 @@
      "env_id": "same",
      "candidate_id": "same"
     },
-    "compare_to": "standby_one"
+    "compare_to": "standby_one",
+    "expected_ids": {
+     "run_id": "e43b2416b12a31f3",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "5fdec03394678e96"
+    }
    },
    {
     "id": "dead_engine_hardware_removed",
@@ -1103,7 +1452,12 @@
      "env_id": "same",
      "candidate_id": "same"
     },
-    "why": "both roles set hardware_file, so [engine].hardware is never used"
+    "why": "both roles set hardware_file, so [engine].hardware is never used",
+    "expected_ids": {
+     "run_id": "85275507a02e9961",
+     "env_id": "94a6ccbe78bae4ea",
+     "candidate_id": "646fb15873c755a9"
+    }
    },
    {
     "id": "survival_seed_base_equals_seed_base",
@@ -1122,6 +1476,11 @@
      "run_id": "same",
      "env_id": "same",
      "candidate_id": "same"
+    },
+    "expected_ids": {
+     "run_id": "85370066e02410e6",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    },
    {
@@ -1142,7 +1501,12 @@
      "env_id": "same",
      "candidate_id": "same"
     },
-    "compare_to": "policy_lambda_inf_literal"
+    "compare_to": "policy_lambda_inf_literal",
+    "expected_ids": {
+     "run_id": "b93ed3ece295b451",
+     "env_id": "cc2d23e8c2bb012d",
+     "candidate_id": "16c1dd5973abeac3"
+    }
    }
   ],
   "errors": [
@@ -1210,6 +1574,188 @@
      }
     ],
     "expect_error": "input_not_regular"
+   },
+   {
+    "id": "symlink_systems_root_trailing_slash",
+    "base": "aisim",
+    "ops": [
+     {
+      "op": "add_input_symlink",
+      "input": "synthetic/aisim/systems_link",
+      "target": "systems"
+     },
+     {
+      "op": "set_input_ref",
+      "path": [
+       "engine",
+       "decode",
+       "systems"
+      ],
+      "input": "synthetic/aisim/systems"
+     },
+     {
+      "op": "set",
+      "path": [
+       "engine",
+       "prefill",
+       "systems"
+      ],
+      "value": {
+       "path": "synthetic/aisim/systems_link/",
+       "sha256": "f5582e942459e78a8f3856a116523e4538c8739c77c73dbbec4296a3008b0cdb"
+      }
+     }
+    ],
+    "expect_error": "input_not_regular",
+    "expect_input_error": "engine.prefill.systems"
+   },
+   {
+    "id": "symlink_systems_root_trailing_dot",
+    "base": "aisim",
+    "ops": [
+     {
+      "op": "add_input_symlink",
+      "input": "synthetic/aisim/systems_link",
+      "target": "systems"
+     },
+     {
+      "op": "set_input_ref",
+      "path": [
+       "engine",
+       "decode",
+       "systems"
+      ],
+      "input": "synthetic/aisim/systems"
+     },
+     {
+      "op": "set",
+      "path": [
+       "engine",
+       "prefill",
+       "systems"
+      ],
+      "value": {
+       "path": "synthetic/aisim/systems_link/.",
+       "sha256": "f5582e942459e78a8f3856a116523e4538c8739c77c73dbbec4296a3008b0cdb"
+      }
+     }
+    ],
+    "expect_error": "input_not_regular",
+    "expect_input_error": "engine.prefill.systems"
+   },
+   {
+    "id": "duplicate_market_mix",
+    "base": "ec",
+    "ops": [
+     {
+      "op": "delete",
+      "path": [
+       "candidate",
+       "aggregated",
+       "spot_fraction"
+      ]
+     },
+     {
+      "op": "set",
+      "path": [
+       "candidate",
+       "aggregated",
+       "market_mix"
+      ],
+      "value": [
+       {
+        "slot": "active",
+        "market": "spot",
+        "count": 1
+       },
+       {
+        "slot": "active",
+        "market": "spot",
+        "count": 1
+       }
+      ]
+     }
+    ],
+    "expect_error": "duplicate market_mix"
+   },
+   {
+    "id": "invalid_zero_count_market_mix",
+    "base": "ec",
+    "ops": [
+     {
+      "op": "delete",
+      "path": [
+       "candidate",
+       "aggregated",
+       "spot_fraction"
+      ]
+     },
+     {
+      "op": "set",
+      "path": [
+       "candidate",
+       "aggregated",
+       "market_mix"
+      ],
+      "value": [
+       {
+        "slot": "active",
+        "market": "spot",
+        "count": 2
+       },
+       {
+        "slot": "bogus",
+        "market": "bad",
+        "reservation": "cb-1",
+        "count": 0
+       }
+      ]
+     }
+    ],
+    "expect_error": "unsupported market_mix"
+   },
+   {
+    "id": "invalid_standby_market_at_zero",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "candidate",
+       "decode",
+       "standby"
+      ],
+      "value": 0
+     },
+     {
+      "op": "set",
+      "path": [
+       "candidate",
+       "decode",
+       "standby_market"
+      ],
+      "value": "bogus"
+     }
+    ],
+    "expect_error": "standby_market"
+   },
+   {
+    "id": "trace_misplaced_pool_map",
+    "base": "trace",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "environment",
+       "process",
+       "pool_map"
+      ],
+      "value": {
+       "a|us-east-1a|spot": "b|us-east-1a|spot"
+      }
+     }
+    ],
+    "expect_error": "trace: pool_map without file"
    },
    {
     "id": "wrong_digest",
@@ -1428,6 +1974,10 @@
    "expect": "RunMergeError: stale_entry <key> provider"
   },
   {
+   "id": "v2_pre_id0_missing_fields",
+   "expect": "stale_entry names the first missing field in sorted order"
+  },
+  {
    "id": "v2_pre_id0_shards_inconsistent",
    "steps": [
     "v2 plan without inputs (pre-ID0); run shard A",
@@ -1513,6 +2063,13 @@
    "id": "legacy_g6e_schedule",
    "wp": "R6",
    "expect": "run.v2 burstable g6e.xlarge fixture keeps the schedule model and today's ids"
+  },
+  {
+   "id": "v2_nonfinite_projection",
+   "base": "pd",
+   "field": "t_gap_s",
+   "literal": "inf",
+   "run_id": "28712de785216eb6"
   }
  ],
  "framing_vectors": [

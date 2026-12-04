@@ -659,6 +659,48 @@ Availability config checks (parse time): `unavailable.params` needs `params_sha2
 
 `spotlab-run --mode ff <ff.toml> <out_dir>` is a separate, flat failure-free consistency config (workload file, model TOML, IL hardware, tp, dp_attention, replicas, kv_blocks, spec, systems, `[scheduler]`, `[router]`) used by `tools/validation/`; it writes `requests.jsonl`, `summary.json` (`spotlab.ff_summary.v1`) and `manifest.json` (`spotlab.ff_manifest.v1`).
 
+
+#### run.v3 input references and identity
+
+The run.v3 loader uses the same working-directory convention as run.v2. It accepts each
+file or directory as an inline `InputRef` table such as
+`provider = { path = "providers/aws.toml", sha256 = "<64 lowercase hex digits>" }`.
+For hardware inputs, use `hardware_file` in place of `hardware`; role-level hardware
+overrides replace either inherited form. For availability inputs,
+`environment.unavailable.params` is one InputRef. run.v2 continues to use its
+separate `params_sha256` key.
+
+The loader verifies each effective input using its field's kind. Ordinary files use SHA-256
+of the bytes. Workload and eviction-trace files frame the two digests as
+`spotlab.inputref.v1\nfile\0<H(file)>\nsidecar\0<H(meta)>\n`. AISim systems
+directories hash `spotlab.dirmanifest.v1\n` followed by `<relpath>\0<H(file)>\n`
+records sorted by UTF-8 relative path. Every regular file participates, including hidden
+files. Empty directories contribute no records. The loader rejects symlinks at the directory
+root and within it, as well as non-regular entries.
+
+The loader validates all `market_mix` entries before dropping zero counts from the identity
+projection. Duplicate slot, market and reservation tuples are rejected. Shorthand
+`standby_market` must name a supported market even with zero standby instances.
+For a trace configured with `process.files`, put each `pool_map` on its file entry.
+
+`spotlab-run identity <run.toml>` emits `{run_id, env_id, candidate_id, inputs, r}`.
+`identity --batch` accepts JSON lines with `{"path": "..."}` or
+`{"text": "...", "base": "..."}` and emits one result or `{"error": "..."}` per
+line in order. The execution ID hashes the sorted, compact JSON of the resolved
+semantic config `r`. Input references in `r` contain only `kind` and `sha256`.
+Absent options are omitted, infinities are strings, and floating-point zero is
+canonicalized to positive zero. The run.v2 identity response uses the legacy raw-TOML
+projection, where non-finite floats are encoded as JSON null. A run.v3 manifest uses
+`schema = "run.v3"` and carries the same three IDs as the identity response.
+`spotlab-refstats` emits the same execution ID as `run_config_hash`.
+The full input table and projection rules are in
+[pricing-providers §4.0](design/pricing-providers.md#40-identity-and-reuse-contract-rev-5-gate-g-id).
+
+Plan lines carry input snapshots under `inputs`. run.v3 uses the execution ID as the
+planner key; run.v2 retains its legacy key. Resume checks the planned content against
+the files at their execution locations, and merged index entries must agree with the
+plan snapshot. A successful run.v3 entry must also carry the planned execution ID.
+
 ### 6.2 `manifest.json` and `timing.json`
 
 ```json

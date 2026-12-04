@@ -15,6 +15,11 @@ pub fn refstats(
     horizon_s: f64,
     replace_delay_s: f64,
 ) -> Result<Value, String> {
+    let run_config_hash = if cfg.schema == "run.v3" {
+        cfg.resolve(base)?.run_id
+    } else {
+        id_of(&canonical_json(raw))
+    };
     let seed = rep_seed(cfg.seed_base, cfg.rep);
     let (provider, nominal_lead) = provider_of(cfg, base)?;
     let plans = plan_roles(cfg, &provider.catalog)?;
@@ -43,7 +48,7 @@ pub fn refstats(
     .map_err(|e| e.to_string())?;
     Ok(json!({
         "schema": "refstats.v1",
-        "run_config_hash": id_of(&canonical_json(raw)),
+        "run_config_hash": run_config_hash,
         "horizon_s": horizon_s,
         "replace_delay_s": replace_delay_s,
         "fleet": slots.iter().map(|s| json!({
