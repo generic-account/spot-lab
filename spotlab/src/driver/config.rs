@@ -337,6 +337,9 @@
 //! the regime spec, the injected event) and `declared_hazard_per_instance_day` per universe pool
 //! (trace: the meta reference-fleet hazard; regime: the fully-exposed h; null when undeclared).
 
+#[path = "cp_support.rs"]
+pub mod cp_support;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

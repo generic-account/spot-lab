@@ -1,0 +1,76 @@
+# Closed field sets shared by the Python and Rust cp_support.v1 loaders.
+[header]
+schema = "string"
+engine = "string"
+engine_version = "string"
+tuple = "rows"
+
+[artifact]
+checkpoint = "string"
+checkpoint_revision = "string"
+precision = "string"
+gpu = "string"
+tp = "positive"
+ep = "positive"
+dcp = "positive"
+pcp = "positive"
+kv_dtype = "string"
+dcp_comm = "string"
+patches = "strings"
+artifact = "table"
+
+[run]
+instance_types = "strings"
+role = "string"
+b_phys = "positive"
+interleave = "positive"
+prefix_caching = "bool"
+
+[launch]
+backend = "string"
+runner = "string"
+connector = "string"
+launch_env = "table"
+
+[optional_artifact]
+dcp_skip_rule = "string"
+
+[optional_launch]
+mla_prefill_backend = "string"
+fa_version = "positive"
+
+[metadata]
+id = "string"
+row_digest = "string"
+status = "string"
+launch = "table"
+evidence = "strings"
+
+[artifact_fields]
+bin_sha256 = "string"
+systems_digest = "string"
+aisim_commit = "string"
+aisim_data_rev = "string"
+aisim_system = "string"
+aisim_backend = "string"
+aisim_backend_version = "string"
+
+[launch_fields]
+status = "string"
+log_sha256 = "string"
+config_dump_sha256 = "string"
+date = "string"
+m1_records = "strings"
+
+[launch_env_fields]
+VLLM_USE_DIRECT_DCP_Q_GATHER = "string"
+VLLM_USE_DIRECT_DCP_KV_GATHER = "string"
+
+[match]
+engine_version = "string"
+id = "string"
+instance_type = "string"
+headline = "bool"
+dp_attention = "bool"
+speculative = "bool"
+policy = "string"

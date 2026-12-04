@@ -354,11 +354,20 @@ impl ComputeEngine {
         // TP-attention replica is one rank; a DP-attention replica's ranks
         // each carry their own requests (patch 2b), in one call.
         if let Some(pricer) = &self.pricer {
+            let collect_prefill_rows = pricer.needs_prefill_rows();
             let ranks = match ranks {
-                Some((rank_of, n)) if n > 1 => {
-                    RankBatch::per_rank(batch_requests, tokens_per_request, rank_of, n)
-                }
-                _ => vec![RankBatch::from_batch(batch_requests, tokens_per_request)],
+                Some((rank_of, n)) if n > 1 => RankBatch::per_rank_with_prefill_rows(
+                    batch_requests,
+                    tokens_per_request,
+                    rank_of,
+                    n,
+                    collect_prefill_rows,
+                ),
+                _ => vec![RankBatch::from_batch_with_prefill_rows(
+                    batch_requests,
+                    tokens_per_request,
+                    collect_prefill_rows,
+                )],
             };
             if ranks.iter().any(|r| !r.is_empty()) {
                 cost.time = pricer
@@ -463,6 +472,57 @@ mod tests {
     fn create_test_engine() -> ComputeEngine {
         let config = Config::test_default();
         ComputeEngine::new(config.hardware, config.parallel, config.model)
+    }
+
+    #[test]
+    fn step_cost_collects_prefill_rows_only_when_requested() {
+        #[derive(Debug)]
+        struct CheckingPricer {
+            collect_rows: bool,
+            expected: Vec<RankBatch>,
+        }
+
+        impl StepPricer for CheckingPricer {
+            fn step_time_s(&self, ranks: &[RankBatch]) -> Result<f64, String> {
+                assert_eq!(ranks, self.expected.as_slice());
+                Ok(0.125)
+            }
+
+            fn needs_prefill_rows(&self) -> bool {
+                self.collect_rows
+            }
+        }
+
+        let chunk = create_test_request("chunk", 16, 32);
+        let other = create_test_request("other", 0, 32);
+        let fresh = create_test_request("fresh", 0, 32);
+        let batch = [&chunk, &other, &fresh];
+        let tokens = [1, 4, 8];
+        let rank_of = [2, 0, 2];
+        let mut ranked = RankBatch::per_rank(&batch, &tokens, &rank_of, 3);
+        let mut union = RankBatch::from_batch(&batch, &tokens);
+        for collect_rows in [false, true] {
+            if collect_rows {
+                ranked[0].prefill_rows = vec![(4, 0)];
+                ranked[2].prefill_rows = vec![(1, 16), (8, 0)];
+                union.prefill_rows = vec![(1, 16), (4, 0), (8, 0)];
+            }
+            let engine = create_test_engine().with_pricer(Some(Arc::new(CheckingPricer {
+                collect_rows,
+                expected: ranked.clone(),
+            })));
+            assert_eq!(
+                engine
+                    .step_cost_ranked(&batch, &tokens, Some((&rank_of, 3)))
+                    .time,
+                0.125
+            );
+            let engine = engine.with_pricer(Some(Arc::new(CheckingPricer {
+                collect_rows,
+                expected: vec![union.clone()],
+            })));
+            assert_eq!(engine.step_cost(&batch, &tokens).time, 0.125);
+        }
     }
 
     #[test]

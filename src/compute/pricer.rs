@@ -23,6 +23,8 @@ use crate::request::Request;
 /// * `decode_contexts`: each decoding request's context length including
 ///   the token it consumes this pass, one entry per request;
 /// * `sum_decode_kv_tokens`: the sum of `decode_contexts`.
+/// * `prefill_rows`: (new tokens, past KV tokens) in prefill-bucket order,
+///   collected only when requested by the pricer.
 ///
 /// The pricer turns these raw aggregates into its own query (AISim's
 /// Operations dispatch reads `num_decode_requests` rows at the integer mean
@@ -35,6 +37,7 @@ pub struct RankBatch {
     pub num_decode_requests: u32,
     pub sum_decode_kv_tokens: u32,
     pub decode_contexts: Vec<u32>,
+    pub prefill_rows: Vec<(u32, u32)>,
 }
 
 impl RankBatch {
@@ -42,10 +45,18 @@ impl RankBatch {
     /// requests as they stand before the step runs (as
     /// [`crate::compute::ComputeEngine::step_cost`] receives them).
     pub fn from_batch(batch: &[&Request], tokens: &[u32]) -> Self {
+        Self::from_batch_with_prefill_rows(batch, tokens, false)
+    }
+
+    pub(crate) fn from_batch_with_prefill_rows(
+        batch: &[&Request],
+        tokens: &[u32],
+        collect_prefill_rows: bool,
+    ) -> Self {
         debug_assert_eq!(batch.len(), tokens.len(), "one token count per request");
         let mut rank = RankBatch::default();
         for (req, &n) in batch.iter().zip(tokens) {
-            rank.push(req, n);
+            rank.push(req, n, collect_prefill_rows);
         }
         rank
     }
@@ -61,17 +72,27 @@ impl RankBatch {
         rank_of: &[usize],
         ranks: usize,
     ) -> Vec<Self> {
+        Self::per_rank_with_prefill_rows(batch, tokens, rank_of, ranks, false)
+    }
+
+    pub(crate) fn per_rank_with_prefill_rows(
+        batch: &[&Request],
+        tokens: &[u32],
+        rank_of: &[usize],
+        ranks: usize,
+        collect_prefill_rows: bool,
+    ) -> Vec<Self> {
         debug_assert_eq!(batch.len(), tokens.len(), "one token count per request");
         debug_assert_eq!(batch.len(), rank_of.len(), "one rank per request");
         let mut out = vec![RankBatch::default(); ranks.max(1)];
         for ((req, &n), &r) in batch.iter().zip(tokens).zip(rank_of) {
-            out[r].push(req, n);
+            out[r].push(req, n, collect_prefill_rows);
         }
         out
     }
 
     /// Add `req` computing `n` positions this pass.
-    fn push(&mut self, req: &Request, n: u32) {
+    fn push(&mut self, req: &Request, n: u32, collect_prefill_rows: bool) {
         if n == 0 {
             return;
         }
@@ -79,6 +100,9 @@ impl RankBatch {
             self.num_prefill_requests += 1;
             self.sum_prefill_tokens += n;
             self.sum_prefill_kv_tokens += req.num_computed_tokens;
+            if collect_prefill_rows {
+                self.prefill_rows.push((n, req.num_computed_tokens));
+            }
         } else {
             let context = req.num_computed_tokens + 1;
             self.num_decode_requests += n;
@@ -105,6 +129,11 @@ pub trait StepPricer: Send + Sync + std::fmt::Debug {
     /// slowest rank). An `Err` is a modelling failure the
     /// run cannot recover from (IL panics with its message).
     fn step_time_s(&self, ranks: &[RankBatch]) -> Result<f64, String>;
+
+    /// Whether rank batches should retain individual prefill rows for pricing.
+    fn needs_prefill_rows(&self) -> bool {
+        false
+    }
 
     /// SPOTLAB: patch 16 (spec). The verify width every decode request is
     /// priced at (`nextn + 1`; 1 without speculation), if the pricer fixes
@@ -143,9 +172,21 @@ mod tests {
                 num_decode_requests: 2,
                 sum_decode_kv_tokens: 501 + 1001,
                 decode_contexts: vec![501, 1001],
+                prefill_rows: Vec::new(),
             }
         );
         assert!(RankBatch::from_batch(&[], &[]).is_empty());
+
+        let ranks = RankBatch::per_rank_with_prefill_rows(
+            &[&d1, &chunk, &d2, &fresh],
+            &[1, 1, 1, 300],
+            &[1, 1, 1, 1],
+            2,
+            true,
+        );
+        assert!(ranks[0].is_empty());
+        assert_eq!(ranks[1].prefill_rows, [(1, 4096), (300, 0)]);
+        assert_eq!(ranks[1].decode_contexts, [501, 1001]);
     }
 
     #[test]

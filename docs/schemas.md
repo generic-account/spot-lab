@@ -1329,18 +1329,65 @@ cannot satisfy artifact binding. S1-K2 fills the digests and refreshes the
 row hash. The `launch` table contains `status`, `log_sha256`,
 `config_dump_sha256`, `date`, and the array `m1_records`. The initial
 launch status is `none`, with empty strings for available log, config and
-date slots and an empty record array. Evidence is an array of source URLs
-and repository-relative document paths.
+date slots and an empty record array. Any populated digest field and each
+`m1_records` entry must be 64 lowercase hexadecimal characters.
+`checkpoint`, `checkpoint_revision`, `precision`, `gpu`, `kv_dtype`,
+and all non-digest artifact strings must be non-empty. `instance_types`
+and `evidence` each require a non-empty array of non-empty strings.
+Evidence entries refer to source URLs or repository-relative document paths.
 
 `row_digest` is lowercase SHA-256 hex of the parsed tuple serialized as
-UTF-8 JSON with recursively sorted object keys, no whitespace separators,
-and preserved array order. Exclude exactly the top-level row fields
-`row_digest`, `launch`, `status`, and `evidence`. The row ID and artifact
-table are included. Registry header fields are checked separately. In
-Python the serialization is
-`json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`.
+canonical UTF-8 JSON. Exclude exactly the top-level fields `row_digest`,
+`launch`, `status`, and `evidence`. The row ID and artifact table are included.
+Registry header fields are checked separately.
+
+- Values may be strings of Unicode scalar values, booleans, signed 64-bit
+  integers, arrays, or tables with string keys. Reject floats (including
+  NaN and infinities), nulls, and TOML dates, times, and datetimes at any
+  depth of the payload.
+- Sort every object's keys lexicographically by Unicode code point
+  (equivalently, by unsigned UTF-8 byte order), using the original,
+  unescaped keys. Preserve array order. Emit no inter-token whitespace,
+  BOM, or trailing newline.
+- Emit integers in base 10 with no leading zeros or plus sign, with a
+  minus sign only for negative values. Emit booleans as `true` and `false`.
+- In keys and string values, escape quote and backslash as `\"` and `\\`.
+  Use `\b`, `\f`, `\n`, `\r`, and `\t` for those controls, and lowercase
+  `\u00xx` for the other U+0000–U+001F controls. Emit all other characters
+  as raw, unnormalized UTF-8, including forward slash.
+
 M1 records bind this digest. Recording them in `launch.m1_records` and
 updating evidence leave the digest stable.
+
+The registry loader also recognizes the checked-in slice-1b and excluded
+rows for schema validation and digest computation. The slice-1 matcher
+admits only FA-MLA rows. Slice-1 rows require aggregated TP divisible by
+DCP, PCP 1, block size 16, interleave 1, BF16 KV, `ag_rs`, and patches
+`["A1", "A4"]`. A promoted row uses `launch.status = "launch_verified"`
+and requires populated artifact digests. Wherever `launch.status` is
+`launch_verified`, the date, M1 record array, launch log digest and
+config dump digest must all be populated. S1-F3 verifies the evidence.
+
+The Python and Rust registry diagnostics take a registry TOML path and
+an optional resolved match TOML path.
+
+```sh
+python -m tools.planner.cp_support REGISTRY.toml [MATCH.toml]
+spotlab-run --check-cp-support REGISTRY.toml [MATCH.toml]
+```
+
+Both return a JSON object mapping tuple IDs to recomputed digests when
+given only the registry, or the matched row when given a match document.
+That document supplies `id`, `engine_version`, `headline`,
+`dp_attention`, `speculative`, `policy`, the run-class fields with
+`instance_type` in place of `instance_types`, and the artifact-class
+fields except `artifact.aisim_data_rev` (provenance only). Use resolved
+values from the run and timing artifact. The caller resolves independently
+observable fields and binds fields absent from the compiled spec through
+the reviewed artifact digest. Launch settings come from the reviewed
+row. The diagnostics permit explicit fixture paths. Production callers
+use Python's `load_registry()` or Rust's `Registry::reviewed()` to
+select the checked-in registry independently of the run config.
 
 ### 6.9 CP source audit fixture
 
@@ -1531,9 +1578,24 @@ pub trait RecoveryPolicy: Send {
 // (cache hits + earlier chunks), matching AISim replay's rank_query. Decode KV per arch §8.5 encoding.
 pub struct RankBatch { pub num_prefill_requests: u32, pub sum_prefill_tokens: u32, pub sum_prefill_kv_tokens: u32,
                        pub num_decode_requests: u32, pub sum_decode_kv_tokens: u32,   // authoritative for pricing
-                       pub decode_contexts: Vec<u32> }                               // optional diagnostic; may be empty
+                       pub decode_contexts: Vec<u32>,                                  // one context per decode request in CP mode
+                       pub prefill_rows: Vec<(u32, u32)> }                            // optional (new, past)
 pub trait StepPricer: Send + Sync + std::fmt::Debug { fn step_time_s(&self, ranks: &[RankBatch]) -> Result<f64, String>; }
 ```
+
+For S1-RT, `StepPricer::needs_prefill_rows()` defaults to false. A pricer enabled via
+`AisimPricer::with_cp_rows()` requests prefill rows for its bound `cp_tuple` role
+(including the slice-1 DCP1 baseline). This opt-in requires Operations dispatch
+at verify width 1. The role loader owns the binding in S1-R.
+
+The pricer emits AISim's existing `ScheduledRequestMetrics.extend_lengths` and
+`past_kv_lengths` lists. Prefill-bucket rows come first, including one-token
+chunks, followed by decode-bucket rows. Each bucket retains rank-local order.
+Decode entries use extend 1 and past `context - 1`, and the aggregate
+`sum_decode_kv_tokens` is exact. Idle ranks carry two empty lists. Legacy
+pricers omit the lists and retain their replay encoding. CP encoding rejects
+inconsistent counts and token sums before AISim prices the rank. Patch A4 uses
+the lists for specs that enable the MLA row partition (design/cp.md §4.3).
 
 **Fields owned by the implementing agent** (reviewed at merge): `InstanceTypeSpec`, `Catalog`, `TransferPricing` and `CapacityTerms` mirror §3. `RequestProgress` follows arch §8.1.
 
@@ -1582,10 +1644,29 @@ Engine reports are dispatched to `on_migration` after the engine step (after tha
 
 ## 8. Required IL patches added by this document
 
-Both are reflected in arch §11.2:
+These are reflected in arch §11.2:
 
 - **Patch 10 `cancel_request(id)`** [CORE, small if feasible]. Removes a request from wherever it is in IL (queued, running at the next pass boundary, or mid-handoff), releasing its KV. Used for abandoned sessions and timeouts.
 - **Patch 11 `StepOutcome.committed: Vec<(request_id, tokens, t_end)>`** [CORE]. Emitted when a pass's tokens commit, i.e. at pass end, and only if not rolled back. TPOT, max gap, stall count and the T_gap timeout are computed from it.
+
+- **Patch 18 `Flows` NIC buckets (R2a).** `set_bucket(edge, base, burst, max, initial_fill)`
+  installs fresh credits at the current flow clock. Rates are finite bytes/s, `max`
+  is finite bytes, and `initial_fill` is in [0, 1]. A resume threshold of
+  `min(max, burst − base)` at most one byte installs a fixed base cap. On slot
+  reuse, `set_capacity` removes the old bucket and `set_bucket` replaces it.
+  Change capacity or cancel at the current flow clock after advancing to the
+  desired time. `bucket_level_at(edge, t)` reads credits without mutating
+  state and returns `None` for an unbucketed edge.
+- The first installed bucket enables event-driven latency for the life of
+  the flow graph. Latency expiry admits a transfer to bandwidth sharing.
+  `next_completion_delay` wakes for active bucket boundaries and latency
+  expiries, with a positive clock-resolution floor. Completions
+  retain their event times when crossing several boundaries. Admission and
+  completion projections use the same events. An admitted transfer's
+  `flowing` marks the start of latency at entry, or first bandwidth service
+  when latency is zero. `latency_left` is the unpaid latency at that instant.
+  A stalled projection reports an infinite end. R6 owns run configuration
+  and output wiring.
 
 ---
 
