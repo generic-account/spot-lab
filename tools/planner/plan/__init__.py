@@ -21,133 +21,44 @@ Stages (arch §4.2 P4 + run planner):
 `rate = "calibrate"` is resolved by `calibrate.py` (it needs spotlab-run) and passed in here.
 """
 
-from __future__ import annotations
-
-# Names the module had before it became a package (import surface kept stable).
-import copy
-import hashlib
-import itertools
-import json
-import math
-import tomllib
-from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
-import tomli_w
-from .. import catalog as C
-from .. import defaults as DF
-from .. import search3 as S3
-from .. import speculation as SP
-from ..feasibility import KV_DERIVED, VLLM_DEFAULT, Context, RoleChoice, RoleResult, check_pair, check_role
-from ..ids import canonical_json, id_of, rep_seed, split_of
-
-from .common import (  # noqa: F401
-    MODES,
-    DEFAULT_ZONE,
-    REPO,
-    REPLACE_AT,
-    REPLACE_AT_POLICIES,
-    MIGRATION_POLICIES,
-    MIGRATION_PARAMS,
-    MIGRATION_MODES,
-    POLICY_PARAMS,
-    PlanError,
-    Options,
-    load_spec,
-    _find,
-    spec_hash,
-    resolve,
-    _as_list,
-    options_dict,
-    SIZING_OPTION_KEYS,
-    sizing_options,
+from ..policies import MIGRATION_POLICIES as MIGRATION_POLICIES
+from .candidates import (
+    Candidate as Candidate,
+    assert_candidate_identity as assert_candidate_identity,
+    build_context as build_context,
+    enumerate_candidates as enumerate_candidates,
+    shape_table as shape_table,
 )
-from .candidates import (  # noqa: F401
-    Candidate,
-    _role_choices,
-    _policies,
-    _replace_ats,
-    _migration_axes,
-    _policy_tables,
-    _pd_ok,
-    _id_table,
-    enumerate_candidates,
-    _policy_index,
-    shape_table,
-    _v3_role_choice,
-    enumerate_v3,
-    _engine_signature,
-    assert_candidate_identity,
-    build_context,
+from .cells import (
+    expand_cells as expand_cells,
+    mark_headline as mark_headline,
+    resolve_t_end as resolve_t_end,
+    robustness_cells as robustness_cells,
 )
-from .reduction import (  # noqa: F401
-    dedup_on_demand,
-    apply_reduction,
-    ff_rebill_groups,
+from .common import (
+    DEFAULT_ZONE as DEFAULT_ZONE,
+    Options as Options,
+    PlanError as PlanError,
+    load_spec as load_spec,
+    sizing_options as sizing_options,
+    spec_hash as spec_hash,
 )
-from .network import (  # noqa: F401
-    NETWORK_FLOATS,
-    PER_CLIENT_WORDS,
-    AGGREGATE_WORDS,
-    HANDOFF_PROTOCOLS,
-    _rate,
-    network_section,
-    SHARING_MODES,
-    FLOW_CLASSES,
-    HANDOFF_FLOW_CAPS,
-    _flow_sharing,
+from .network import network_section as network_section
+from .reduction import (
+    apply_reduction as apply_reduction,
+    dedup_on_demand as dedup_on_demand,
+    ff_rebill_groups as ff_rebill_groups,
 )
-from .cells import (  # noqa: F401
-    Cell,
-    _axes,
-    _set_axis,
-    _num,
-    ENV_FLOAT_KEYS,
-    LIFECYCLE_FLOATS,
-    expand_cells,
-    SHAPE_KEYS,
-    _resolve_env,
-    _matches,
-    robustness_cells,
-    provider_variant,
-    cell_model,
-    regime_cycle_s,
-    B_N_REF,
-    B_WINDOW_S,
-    burstiness_B,
-    resolve_t_end,
-    refund_horizon_s,
-    mark_headline,
+from .run_config import (
+    ROLE_ENGINE_KEYS as ROLE_ENGINE_KEYS,
+    ec_k_set as ec_k_set,
+    ec_t0 as ec_t0,
+    engine_section as engine_section,
+    mixed_prefill as mixed_prefill,
+    replace_delay_s as replace_delay_s,
+    run_config as run_config,
+    scheduler_section as scheduler_section,
+    splice_copies as splice_copies,
+    weight_load_s as weight_load_s,
 )
-from .run_config import (  # noqa: F401
-    notice_lead_s,
-    RUN_LIFECYCLE_DEFAULTS,
-    RUN_DESER_GBPS,
-    replace_delay_s,
-    weight_load_s,
-    refstats_key,
-    ensure_refstats,
-    K_COVERAGE_MIN_SHARE,
-    ec_k_set,
-    HAZARD_FREE_PROCESSES,
-    ec_t0,
-    mixed_prefill,
-    scheduler_section,
-    ROLE_ENGINE_KEYS,
-    _role_engine,
-    engine_section,
-    splice_copies,
-    workload_section,
-    run_config,
-    _candidate_network,
-    _floats,
-    PlannedRun,
-    pd_per_instance_note,
-)
-from .stages import (  # noqa: F401
-    plan,
-    _write_candidates,
-    _write_rows,
-    shape_universe,
-    plan_shapes_stage,
-)
+from .stages import plan as plan

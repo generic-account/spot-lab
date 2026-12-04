@@ -33,6 +33,7 @@ from tools.planner import runner as R
 from tools.planner import sizing as SZ
 from tools.planner.feasibility import RoleChoice
 from tools.planner.ids import _fmt_float, canonical_json, id_of
+from tools.planner.plan.candidates import _id_table
 
 
 def _float_bits(x: float) -> int:
@@ -176,7 +177,7 @@ def _rc(role: str, tbl: dict, spec: str = "off") -> RoleChoice:
 
 
 def test_python_ids_equal_rust_manifest_vectors():
-    """Regression test for mismatches (1) and (2): Python `id_of` and `P._id_table` reproduce
+    """Regression test for mismatches (1) and (2): Python `id_of` and `_id_table` reproduce
     Rust's `run_id`, `env_id`, and `candidate_id` across floats in [1e-5, 1e-4), 1e16+, -0.0,
     NaN/inf, `[policy]` migration parameters, and `[roles.*.spec]`."""
     # (A) Existing manifest.rs test vectors (plain and spec).
@@ -192,7 +193,7 @@ spot_fraction = 1.0
     plain = tomllib.loads(plain_toml)
     assert id_of(plain) == "3f468a6b8bb0d868"
     assert id_of(_env_table(plain)) == "0764f8eb30c239b3"
-    assert id_of(P._id_table(plain["candidate"], {"aggregated": _rc("aggregated", plain["candidate"]["aggregated"])})) == "895cd94d0623725c"
+    assert id_of(_id_table(plain["candidate"], {"aggregated": _rc("aggregated", plain["candidate"]["aggregated"])})) == "895cd94d0623725c"
 
     spec_toml = plain_toml + """
 [roles.aggregated.spec]
@@ -203,7 +204,7 @@ draft_checkpoint = "x"
 """
     spec_cfg = tomllib.loads(spec_toml)
     assert id_of(spec_cfg) == "0454a3e0b8a4a7b9"
-    assert id_of(P._id_table(spec_cfg["candidate"],
+    assert id_of(_id_table(spec_cfg["candidate"],
                              {"aggregated": _rc("aggregated", spec_cfg["candidate"]["aggregated"], spec="eagle3-3")})) == "4b21406856afd1c5"
 
     # (B) Mismatch (1): config with SLO b_s_per_input_token = 2e-5 (used in every SLO config).
@@ -238,7 +239,7 @@ standby = 0
     slo_cfg = tomllib.loads(slo_toml)
     assert id_of(slo_cfg) == "51272a0e55ecc8a8"
     assert id_of(_env_table(slo_cfg)) == "23d10b3ec8d0ea70"
-    assert id_of(P._id_table(slo_cfg["candidate"],
+    assert id_of(_id_table(slo_cfg["candidate"],
                              {"aggregated": _rc("aggregated", slo_cfg["candidate"]["aggregated"])})) == "c49374671a99b1f8"
 
     # (C) Mismatches (1) and (2) together: migration candidate with [policy] table and 2e-5 SLO.
@@ -286,7 +287,7 @@ p_finish = 0.5
         "migration_mode": "two_phase",
         "p_finish": 0.5,
     })
-    assert id_of(P._id_table(planner_mig_table,
+    assert id_of(_id_table(planner_mig_table,
                              {"aggregated": _rc("aggregated", mig_cfg["candidate"]["aggregated"])})) == "f6cade31575e7417"
 
     # (D) Migration candidate WITH BOTH [policy] AND [roles.aggregated.spec].
@@ -326,7 +327,7 @@ acceptance = [0.8, 0.5, 0.3]
         "migration_mode": "stop_and_copy",
         "safety_s": 5.0,
     })
-    assert id_of(P._id_table(planner_ms_table,
+    assert id_of(_id_table(planner_ms_table,
                              {"aggregated": _rc("aggregated", ms_cfg["candidate"]["aggregated"], spec="eagle3-3")})) == "0a545b62d95a9498"
 
     # (E) Migration candidate WITHOUT migration axes (no policy_params -> no [policy] table).
@@ -343,7 +344,7 @@ standby = 0
 """
     mig_bare = tomllib.loads(mig_bare_toml)
     assert id_of(mig_bare) == "1066e3474992ed0d"
-    assert id_of(P._id_table(mig_bare["candidate"],
+    assert id_of(_id_table(mig_bare["candidate"],
                              {"aggregated": _rc("aggregated", mig_bare["candidate"]["aggregated"])})) == "f7e537c612170c2f"
 
     # (F) P/D migration candidate with a 2e-5 float inside [policy].
@@ -390,7 +391,7 @@ migration_setup_s = 2e-5
         "prefill": _rc("prefill", pd_cfg["candidate"]["prefill"]),
         "decode": _rc("decode", pd_cfg["candidate"]["decode"]),
     }
-    assert id_of(P._id_table(planner_pd_table, pd_roles)) == "3790a3c46047b6b9"
+    assert id_of(_id_table(planner_pd_table, pd_roles)) == "3790a3c46047b6b9"
 
     # (G) Float torture TOML (0, -0.0, 1e-5..1e-4, 1e15, 1e16, 1.5e16, 0.1+0.2, int vs float, NaN/inf).
     torture_toml = """
@@ -484,7 +485,7 @@ headroom = ["+0"]
     shapes, _ = P.shape_table(sp, ctx)
     unit = SZ.sizing_units(sp, shapes)[0]
     cand = SZ.representative(sp, ctx, unit, 2)
-    assert cand.key == id_of(P._id_table(cand.table, cand.roles))
+    assert cand.key == id_of(_id_table(cand.table, cand.roles))
     # Must match the Rust candidate_id formula on the run.v2 config written for the probe,
     # and equal the main-plan candidate_key for the same size.
     cell = P.expand_cells(dict(sp, environment={}), o)[0]

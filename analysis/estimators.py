@@ -253,6 +253,59 @@ def analytic_r_k(fit_params: Mapping, h_per_day: float, n_ref: int) -> Dict[int,
     return {k: per_day[k] / 86400.0 for k in range(1, n_ref + 1)}
 
 
+def rk_lookup(plan_dir: Path, refstats, analytic_rk: bool):
+    """r_k per (candidate, cell), in order of precedence:
+
+    * ``refstats``: a JSON {cell: {candidate_key: <refstats.v1 path> | {"r_k": {k: rate}}}};
+    * the plan's own reference statistics (``plan.json`` "refstats", written by the planner with
+      ``--refstats-bin``: spotlab-refstats per candidate fleet and hazard cell);
+    * ``analytic_rk``: labeled approximation, the analytic single-pool rates for the spot fleet.
+    """
+    def from_table(table: dict, base: Path):
+        cache = {}
+
+        def f(cand, cell):
+            e = (table.get(cell["key"]) or {}).get(cand)
+            if e is None:
+                return None
+            if isinstance(e, str):
+                p = Path(e) if Path(e).is_absolute() else base / e
+                if p not in cache:
+                    cache[p] = load_reference_stats(p)["r_k"]
+                return cache[p]
+            return {int(k): float(v) for k, v in (e.get("r_k_per_s") or e["r_k"]).items()}
+
+        return f
+
+    if refstats is not None:
+        return from_table(json.loads(Path(refstats).read_text()), Path(refstats).parent)
+    plan_refstats = json.loads((plan_dir / "plan.json").read_text()).get("refstats") or {}
+    if plan_refstats and not analytic_rk:
+        return from_table(plan_refstats, plan_dir)
+    if analytic_rk:
+        cands = pd.read_parquet(plan_dir / "candidates.parquet").set_index("candidate_key")
+
+        def g(cand, cell):
+            if not cell.get("fit") or cell.get("h_per_instance_day") is None:
+                return None
+            params = dict(json.loads(Path(cell["fit"]).read_text())["params"])
+            for a, b in (("pi_t", "pi_T"), ("kappa", "kappa"), ("tau_t_s", "tau_T_s")):
+                if a in (cell.get("shape") or {}):
+                    params[b] = float(cell["shape"][a])
+            row = cands.loc[cand]
+            cols = [f"{r}_spot_instances" for r in ("aggregated", "prefill", "decode")]
+            n = int(sum(row[c] for c in cols if c in row.index and pd.notna(row[c])))
+            return analytic_r_k(params, float(cell["h_per_instance_day"]), max(n, 1))
+
+        return g
+
+    def missing(cand, cell):
+        raise RefStatsError("no r_k: plan without reference statistics (re-plan with --refstats-bin), "
+                            "or pass --refstats / --analytic-rk\n" + REFERENCE_STATS_CLI)
+
+    return missing
+
+
 @dataclass
 class FirstOrder:
     J: Estimate

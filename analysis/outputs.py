@@ -59,7 +59,6 @@ from __future__ import annotations
 import io
 import json
 import math
-import tomllib
 import warnings
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
@@ -71,6 +70,7 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 from tools.common import outputs_schema as S
+from tools.common.run_files import read_json as _read_json, read_toml as _read_toml
 
 from .ff_rebill import check_rebill_metadata, require_rebill_eligible
 
@@ -90,13 +90,6 @@ class LegacyConversionWarning(UserWarning):
 
 
 # ------------------------------------------------------------------------------ catalog
-def _read_json(p: Path):
-    try:
-        return json.loads(Path(p).read_text())
-    except (OSError, ValueError):
-        return None
-
-
 def _entries(runs_dir: Path, plan_dir=None) -> List[dict]:
     """Index entries (latest per planner key, meta rejoined from the main plan as in the ledger),
     plus run dirs without an entry (no planner key)."""
@@ -107,21 +100,13 @@ def _entries(runs_dir: Path, plan_dir=None) -> List[dict]:
         return [{"planner_key": None, "run_id": manifest.get("run_id") or runs_dir.name,
                  "dir": ".", "status": manifest.get("status"), "meta": {}, "_unindexed": True}]
 
-    entries = L.read_index(runs_dir)
-    meta = L.plan_meta(plan_dir if plan_dir is not None else L.find_plan_dir(runs_dir, entries))
-    # Sizing probes dropped by rejoin_meta stay dropped: never re-added as unindexed dirs (ledger.build).
-    seen = {(runs_dir / e["dir"]).resolve() for e in entries
-            if e.get("dir") and (e.get("meta") or {}).get("stage") == "sizing"}
     out = []
-    for e in L.rejoin_meta(entries, meta):
-        out.append(e)
-        if e.get("dir"):
-            seen.add((runs_dir / e["dir"]).resolve())
-    for mf in sorted(runs_dir.glob("*/manifest.json")):
-        if mf.parent.resolve() not in seen and (mf.parent / "summary.json").exists():
-            out.append({"planner_key": None, "run_id": mf.parent.name, "dir": mf.parent.name, "status": None,
+    for entry, d in L._discover_runs(runs_dir, plan_dir, require_summary=True):
+        if entry is not None:
+            out.append(entry)
+        else:
+            out.append({"planner_key": None, "run_id": d.name, "dir": d.name, "status": None,
                         "meta": {}, "_unindexed": True})
-            seen.add(mf.parent.resolve())
     return out
 
 
@@ -170,13 +155,6 @@ class _Run:
 
             self._factors = rebill_factors(_rebill_cfg(self.dir), self.sib_table)
         return self._factors
-
-
-def _read_toml(p: Path):
-    try:
-        return tomllib.loads(Path(p).read_text())
-    except (OSError, ValueError):
-        return None
 
 
 def _rebill_cfg(run_dir: Path) -> dict:

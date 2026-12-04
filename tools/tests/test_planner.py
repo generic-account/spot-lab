@@ -13,6 +13,7 @@ from tools.planner import catalog as C
 from tools.planner import plan as P
 from tools.planner.feasibility import Context, RoleChoice, check_role, round_half_away
 from tools.planner.ids import canonical_json, id_of, rep_seed, split_of
+from tools.planner.plan.candidates import _role_choices
 
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLE = ROOT / "experiments/examples/ff_tiny.toml"
@@ -574,9 +575,9 @@ def test_event_conditioned_refstats_age_files_and_pair(tmp_path):
     assert len((exe.parent / "spotlab-refstats.log").read_text().splitlines()) == 16
     assert before == {p.name: p.read_bytes() for p in (out / "runs").iterdir()}
     # The analysis report takes r_k from the plan's refstats.
-    from analysis.__main__ import _rk_lookup
+    from analysis.estimators import rk_lookup
 
-    f = _rk_lookup(out, None, False)
+    f = rk_lookup(out, None, False)
     cell = s["cells"][0]
     cand = next(iter(s["refstats"][cell["key"]]))
     assert f(cand, cell) == {1: 1e-4, 2: 2e-5}
@@ -960,9 +961,9 @@ def test_dp_attention_candidates():
     assert dpa_rc(8, 8, 1).table()["dp_attention"] is True
     # The search axis.
     s = {"instance_types": ["p5.48xlarge"], "tp": [8], "ep": [8], "replicas": [1]}
-    assert [c.dp_attention for c in P._role_choices("aggregated", dict(s, dp_attention=[False, True]), "moe")] \
+    assert [c.dp_attention for c in _role_choices("aggregated", dict(s, dp_attention=[False, True]), "moe")] \
         == [False, True]
-    assert [c.dp_attention for c in P._role_choices("aggregated", s, "moe")] == [False]
+    assert [c.dp_attention for c in _role_choices("aggregated", s, "moe")] == [False]
 
 
 def test_dp_attention_spec_from_coverage_proxy():

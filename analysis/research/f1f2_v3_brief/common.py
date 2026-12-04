@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import sys
 import tomllib
 from pathlib import Path
 
@@ -21,6 +22,11 @@ import numpy as np
 import pandas as pd
 
 HERE = Path(__file__).resolve().parent
+if not __package__:  # The research scripts also run directly by path.
+    sys.path.insert(0, str(HERE.parents[2]))
+
+from tools.common.run_files import read_json, read_run_index, read_toml, run_dirs
+
 REPO = Path(os.environ.get("SPOTLAB_REPO", "/home/agent/workspace/spot-lab-f1f2"))
 DEFAULT_PLAN = REPO / "burst_plans/f1f2-v3/plan"
 DEFAULT_FF = REPO / "data/runs/f1f2-v3/ff"
@@ -131,13 +137,7 @@ def load_candidates(plan: Path = DEFAULT_PLAN) -> pd.DataFrame:
 
 
 def _meta_index(runs: Path, plan: Path | None) -> dict:
-    idx = {}
-    p = runs / "index.jsonl"
-    if p.exists():
-        for line in p.read_text().splitlines():
-            if line.strip():
-                r = json.loads(line)
-                idx[r["dir"]] = r
+    idx, _ = read_run_index(runs, key="dir")
     if plan is not None and (plan / "plan.jsonl").exists():
         for line in (plan / "plan.jsonl").read_text().splitlines():
             r = json.loads(line)
@@ -153,13 +153,10 @@ def load_runs(runs: Path, plan: Path = DEFAULT_PLAN, with_instances: bool = Fals
     idx = _meta_index(runs, plan)
     cands = load_candidates(plan) if (plan / "candidates.parquet").exists() else None
     rows = []
-    for d in sorted(p for p in runs.iterdir() if p.is_dir()):
-        sp = d / "summary.json"
-        if not sp.exists():
-            continue
-        s = json.loads(sp.read_text())
-        cfg = tomllib.loads((d / "run.toml").read_text()) if (d / "run.toml").exists() else {}
-        man = json.loads((d / "manifest.json").read_text()) if (d / "manifest.json").exists() else {}
+    for d in run_dirs(runs, by_summary=True):
+        s = json.loads((d / "summary.json").read_text())
+        cfg = read_toml(d / "run.toml", strict=True, default={})
+        man = read_json(d / "manifest.json", strict=True, default={})
         meta = (idx.get(d.name) or idx.get(man.get("run_id", "")) or {}).get("meta", {})
         ag = (cfg.get("candidate") or {}).get("aggregated", {})
         env = cfg.get("environment", {})
@@ -192,7 +189,7 @@ def load_runs(runs: Path, plan: Path = DEFAULT_PLAN, with_instances: bool = Fals
             spot_exposure_days=sum(v.get("exposure_instance_days", 0) for k, v in s.get("per_pool", {}).items() if k.endswith("|spot")),
             od_exposure_days=sum(v.get("exposure_instance_days", 0) for k, v in s.get("per_pool", {}).items() if k.endswith("|on_demand")),
             daily_cost_sum=sum(b.get("cost", 0) for b in s.get("daily", [])),
-            wall_s=json.loads((d / "timing.json").read_text()).get("wall_s") if (d / "timing.json").exists() else None,
+            wall_s=read_json(d / "timing.json", strict=True, default={}).get("wall_s"),
             migrations_attempted=(s.get("migrations") or {}).get("attempted", 0),
         )
         for L, v in (s.get("slo") or {}).items():

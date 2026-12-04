@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import json
 import math
 import os
@@ -45,6 +44,7 @@ from typing import Dict, List, Optional, Sequence
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from tools.common.files import sha256_file, trace_sidecar_path  # noqa: E402
 from tools.common.keyhash import keyed_uniform  # noqa: E402
 
 SCHEMA = "env.pool_events.v2"
@@ -54,14 +54,6 @@ DAY = 86400.0
 # --------------------------------------------------------------------------------------
 # helpers
 # --------------------------------------------------------------------------------------
-
-def sha256_file(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 16), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
 
 def write_jsonl(path: str, rows: Sequence[dict]) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -75,15 +67,6 @@ def write_json(path: str, obj: dict) -> None:
     with open(path, "w") as f:
         json.dump(obj, f, indent=2, sort_keys=False)
         f.write("\n")
-
-
-def meta_path_for(jsonl_path: str) -> str:
-    base = jsonl_path
-    for ext in (".jsonl.zst", ".jsonl"):
-        if base.endswith(ext):
-            base = base[: -len(ext)]
-            break
-    return base + ".meta.json"
 
 
 # --------------------------------------------------------------------------------------
@@ -394,7 +377,7 @@ def main(argv=None) -> int:
         meta["source"] = {"dataset": "SpotServe elastic-switch/trace/trace_full/g4dn.csv",
                           "file": os.path.basename(a.input), "sha256": sha256_file(a.input)}
     write_jsonl(a.out, events)
-    write_json(meta_path_for(a.out), meta)
+    write_json(trace_sidecar_path(a.out), meta)
     print(f"{a.out}: {len(events)} events")
     return 0
 

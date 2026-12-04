@@ -19,8 +19,9 @@ from tools.planner import catalog as C
 from tools.planner import plan as P
 from tools.planner import search3 as S3
 from tools.planner import sizing as SZ
-from tools.planner.feasibility import Context, RoleChoice, check_role, check_shape, vllm_batch_defaults
+from tools.planner.feasibility import Context, RoleChoice, RoleResult, check_role, check_shape, vllm_batch_defaults
 from tools.planner.ids import id_of
+from tools.planner.plan.candidates import _id_table
 
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLE = ROOT / "experiments/examples/ff_tiny.toml"
@@ -903,8 +904,8 @@ def test_v3_run_config_accepted_by_spotlab_run(tmp_path):
 def _spec_cand(spec_name: str, sf: float, policy: str) -> "P.Candidate":
     rc = RoleChoice("aggregated", "p5.48xlarge", 1, 1, 1, 8, sf, 0, False, "bf16", "", spec_name)
     table = {"policy": policy, "variant": "bf16", "scheduler_profile": "vllm_default", "aggregated": rc.table()}
-    res = P.RoleResult(True, [], {"spot_instances": int(round(8 * sf))})
-    key = id_of(P._id_table(table, {"aggregated": rc}))
+    res = RoleResult(True, [], {"spot_instances": int(round(8 * sf))})
+    key = id_of(_id_table(table, {"aggregated": rc}))
     return P.Candidate(key, table, {"aggregated": rc}, {"aggregated": res}, True, [])
 
 

@@ -52,7 +52,6 @@ def _plan_opts(a) -> P.Options:
         refstats_horizon_s=a.refstats_horizon_days * 86400.0,
         stage=getattr(a, "stage", "main"), sizing=Path(a.sizing).resolve() if getattr(a, "sizing", None) else None,
         spotlab_bin=Path(a.spotlab_bin).resolve() if getattr(a, "spotlab_bin", None) else None,
-        allow_pending_rust=getattr(a, "allow_pending_rust", False),
     )
 
 

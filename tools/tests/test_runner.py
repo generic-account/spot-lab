@@ -85,7 +85,11 @@ def test_budget_reduction_infeasible_skip_errors_and_resume(tmp_path, fake_bin):
     # data/coverage nor any other data/ can change feasibility. The runner re-plans for budget
     # reduction from plan.json's options; coverage=[] must survive that round trip.
     P.plan(spec, P.Options(root=ROOT, data_root=tmp_path / "nodata", out=tmp_path / "plan", coverage=[], shape_paths=SHAPES))
-    assert json.loads((tmp_path / "plan/plan.json").read_text())["options"]["coverage"] == []
+    plan_json = tmp_path / "plan/plan.json"
+    saved_plan = json.loads(plan_json.read_text())
+    assert saved_plan["options"]["coverage"] == []
+    saved_plan["options"]["allow_pending_rust"] = True  # Legacy saved no-op.
+    plan_json.write_text(json.dumps(saved_plan))
     res = _runner(tmp_path, fake_bin).run()
     plan = json.loads((tmp_path / "plan/plan.json").read_text())
     assert plan["n_after_reduction"] == 4 and len(plan["reduction"]) == 1

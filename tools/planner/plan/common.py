@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
+
+from tools.common.files import sha256_file
 
 from .. import defaults as DF
 from .. import search3 as S3
@@ -88,8 +89,6 @@ class Options:
     stage: str = "main"
     sizing: Optional[Path] = None
     spotlab_bin: Optional[Path] = None
-    # Deprecated, no effect (fixed_concurrency is implemented); kept so stored plan options load.
-    allow_pending_rust: bool = False
 
 
 # ------------------------------------------------------------------------------ spec
@@ -155,7 +154,7 @@ def _find(p: str, bases) -> Path:
 
 
 def spec_hash(path: Path) -> str:
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+    return sha256_file(Path(path))[:16]
 
 
 def resolve(opts: Options, p: str) -> Path:
