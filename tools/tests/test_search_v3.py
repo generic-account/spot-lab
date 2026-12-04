@@ -936,3 +936,92 @@ def test_dedup_on_demand_never_keeps_only_an_oracle():
     keep, log = P.dedup_on_demand(cands)
     assert [c.table["policy"] for c in keep] == ["drain"]
     assert sorted(l.split()[1] for l in log if l.startswith("on_demand_duplicate")) == ["0-oracle", "2-replay"]
+
+
+def test_mixed_discount_trace_plan(tmp_path, caplog):
+    provider = _provider_with_twin(tmp_path, nic_same=True)
+    p = spec(tmp_path, roles="replicas", tp="tp = [4, 8]", types='["p5.48xlarge", "p5twin.48xlarge"]',
+             provider=str(provider), search_extra='variant = ["bf16"]\nff_rebill = true',
+             env_extra='pricing = [{model = "discount"}, {model = "trace"}]', modes='["failure_free"]')
+    p.write_text(p.read_text().replace("h_per_instance_day = [3, 10]", "h_per_instance_day = 3"))
+    out = tmp_path / "o"
+    summary = P.plan(p, opts(out))
+    assert len(summary["cells"]) == 2
+    lines = [json.loads(line) for line in (out / "plan.jsonl").read_text().splitlines()]
+    legacy = [line for line in lines if line["meta"]["axes"]["environment.pricing"]["model"] == "discount"]
+    trace = [line for line in lines if line["meta"]["axes"]["environment.pricing"]["model"] == "trace"]
+    # Two TP choices × two types, three candidates per group after on-demand policy dedup,
+    # and four reps per cell. Shared shapes cannot prune the more expensive type.
+    groups, candidates, reps = 4, 12, 4
+    assert len(legacy) == groups * reps
+    assert len(trace) == candidates * reps
+    assert len(lines) == (groups + candidates) * reps
+    assert len({line["meta"]["cell"] for line in legacy}) == len({line["meta"]["cell"] for line in trace}) == 1
+    assert {line["planner_key"] for line in legacy}.isdisjoint(line["planner_key"] for line in trace)
+    for rep in range(reps):
+        trace_keys = {line["meta"]["candidate_key"] for line in trace if line["rep"] == rep}
+        represented = []
+        for line in legacy:
+            if line["rep"] == rep:
+                meta = line["meta"]
+                assert len(meta["ff_siblings"]) == 2
+                represented.extend([meta["candidate_key"], *(s["candidate_key"] for s in meta["ff_siblings"])])
+        assert len(represented) == len(trace_keys) and set(represented) == trace_keys
+    assert all("ff_siblings" not in line["meta"] for line in trace)
+    assert "dominance_disabled" in caplog.text and "trace" in caplog.text
+
+
+def test_ineligible_ff_alias_keeps_headline_siblings_as_real_runs(tmp_path):
+    p = spec(
+        tmp_path, roles="replicas", tp="tp = [4]", modes='["failure_free"]',
+        search_extra='variant = ["bf16"]\nff_rebill = true\n'
+                     'policy_scope = {fix_policies = ["drain"], except = "headline"}',
+        env_extra='availability = ["always", "windowed"]\n'
+                  'unavailable = {params = "spotlab/tests/fixtures/availability/params_v3.json"}',
+    )
+    p.write_text(p.read_text().replace("h_per_instance_day = [3, 10]", "h_per_instance_day = 3")
+                 .replace("headline_cells = [{ h_per_instance_day = 10 }]",
+                          'headline_cells = [{ availability = "always" }]'))
+    out = tmp_path / "o"
+    summary = P.plan(p, opts(out))
+    assert len(summary["cells"]) == 2
+    assert len({cell["ff_cell"] for cell in summary["cells"]}) == 1
+    lines = [json.loads(line) for line in (out / "plan.jsonl").read_text().splitlines()]
+    # Both drain fleets and the headline-only spot replay fleet are real runs.
+    assert len(lines) == 3 * 4
+    assert all("ff_siblings" not in line["meta"] for line in lines)
+    assert all(line["meta"]["ff_rebill_eligible"] is False for line in lines)
+
+
+@pytest.mark.parametrize("output", ["fleet_mix = true", "subwindow_s = 21600.0",
+                                    "fleet_mix = true\nsubwindow_s = 21600.0"])
+def test_output_flags_keep_failure_free_siblings_as_real_runs(tmp_path, output):
+    p = spec(tmp_path, roles="replicas", tp="tp = [4]", modes='["failure_free"]',
+             search_extra='variant = ["bf16"]\nff_rebill = true', env_extra='availability = "always"')
+    p.write_text(p.read_text().replace("h_per_instance_day = [3, 10]", "h_per_instance_day = 10")
+                 .replace("spot_fraction = [0.0, 1.0]", "spot_fraction = [0.5, 1.0]")
+                 .replace('policy = ["drain", "replay"]', 'policy = ["drain"]')
+                 + f"\n[outputs]\n{output}\n")
+    out = tmp_path / "plan"
+    P.plan(p, opts(out))
+    rows = [json.loads(line) for line in (out / "plan.jsonl").read_text().splitlines()]
+    assert len(rows) == 8
+    assert len({row["meta"]["candidate_key"] for row in rows}) == 2
+    for row in rows:
+        assert row["status"] == "planned"
+        assert row["meta"]["ff_rebill_eligible"] is False
+        assert "ff_siblings" not in row["meta"]
+
+
+def test_semantic_run_identity_refuses_mixed_rebill_eligibility(tmp_path, monkeypatch):
+    from tools.planner.plan import stages
+
+    runs = {
+        key: stages.PlannedRun(key, "planned", "", {"schema": "run.v3"}, meta)
+        for key, meta in (("headline", {"ff_siblings": ["sibling"]}),
+                          ("other", {"ff_rebill_eligible": False}))
+    }
+    identity = {"run_id": "same", "candidate_id": "candidate", "inputs": {}}
+    monkeypatch.setattr(stages, "identity_batch", lambda *args: [identity, identity])
+    with pytest.raises(stages.PlanError, match="conflicting ff_rebill_eligible.*same"):
+        stages.resolve_run_identities(runs, opts(tmp_path))

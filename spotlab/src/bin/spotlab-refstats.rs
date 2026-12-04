@@ -25,12 +25,15 @@
 use std::path::Path;
 use std::process::ExitCode;
 
+#[path = "refstats/availability.rs"]
+mod availability;
+
 use spotlab::driver::build::refstats;
 use spotlab::driver::config::RunConfig;
 use spotlab::driver::record::write_json;
 
 const USAGE: &str =
-    "usage: spotlab-refstats <run.toml> --horizon-s <H> --replace-delay-s <D> --out <stats.json>";
+    "usage: spotlab-refstats <run.toml> --horizon-s <H> --replace-delay-s <D> --out <stats.json>\n       spotlab-refstats --availability --out <stats.json>";
 
 fn parse_args(args: &[String]) -> Result<(String, f64, f64, String), String> {
     let mut cfg = None;
@@ -65,6 +68,15 @@ fn parse_args(args: &[String]) -> Result<(String, f64, f64, String), String> {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|arg| arg == "--availability") {
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        return match args.as_slice() {
+            ["--availability", "--out", out] | ["--out", out, "--availability"] => {
+                availability::run(Path::new(out))
+            }
+            _ => Err("--availability requires only --out <stats.json>".into()),
+        };
+    }
     let (cfg_path, horizon_s, delay_s, out) = parse_args(args)?;
     let text =
         std::fs::read_to_string(&cfg_path).map_err(|e| format!("read {cfg_path}: {e}"))?;

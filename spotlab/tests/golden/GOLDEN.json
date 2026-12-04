@@ -1,6 +1,11 @@
 {
   "design": "docs/design/outputs.md §8 (WP G)",
   "fixtures": {
+    "avail_windows": {
+      "bytes": 63415,
+      "source_commit": "eaea145b7e2077b86bb66b1e6a5827e01c72d737-dirty",
+      "wall_s": 0.19
+    },
     "dp_attention": {
       "bytes": 39870,
       "wall_s": 0.22

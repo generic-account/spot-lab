@@ -686,6 +686,19 @@ reduction_rules = [{ keep_first = "headroom", n = 2 }, { fix = "variant", value 
   and `dominated_by`) and `shapes.json` (pool universe, cells, failure-free cell keys, t_end);
   `size` writes `sizing.json` (`spotlab.sizing.v1`); `plan --stage main --sizing sizing.json`
   refuses any spec / shapes / commit / spotlab-run / option mismatch.
+- **Failure-free rebilling.** With `search.ff_rebill = true`, only a legacy-equivalent resolved
+  cell ([pricing design §4.3](design/pricing-providers.md#43-planner-impact)) emits
+  `meta.ff_siblings` and suppresses those sibling runs. An ineligible cell plans its siblings
+  separately and marks its failure-free lines with `meta.ff_rebill_eligible = false`. Cells with
+  the same failure-free projection share the conservative eligibility decision. Analysis
+  refuses to synthesize siblings for a line bearing that marker or for an incompatible saved
+  run config or provider. Existing eligible lines need no marker.
+- **Pricing guard input.** A resolved pricing model can be tested in a planner cell using a
+  `pricing` table with a `model` field, or swept as a list of those tables. Declare it at the
+  experiment root or under `environment`. Explicit `discount` uses the legacy run encoding.
+  Other models are kept in the planned config as top-level `[pricing]` for separation of planner keys.
+  Rust parses the declaration for identity inspection. Execution and price-file resolution require
+  their respective pricing work packages.
 - **run.v2 `[candidate]`** gains optional `variant` and `scheduler_profile = "kv_derived"`.
 - **`[engine.scheduler]`** (v3): the resolved `max_num_seqs` / `max_num_batched_tokens`,
   `long_prefill_token_threshold`, and `enable_prefix_caching = false` when prefix caching is off.
@@ -1501,6 +1514,47 @@ The MQA prefix in the reordered slots is identified by `mqa_rows` and
 Chunk cases give logical chunk lengths, padded local rows and KV-gather
 counts by DCP width. See the
 [fixture README](../tools/validation/cp/README.md#s1-t1-fa-mla-source-expectations).
+
+### Environment-only availability check
+
+Run `spotlab-refstats --availability --out <stats.json>` from the repository root.
+This mode writes `refstats.availability.v1` for the two design-trigger arms in
+[availability §2.4](design/availability.md#24-environment-only-predictive-check-scope-narrowed).
+It uses the three original AZ fits at their fitted hazards and all-spell T1
+samples, including censored spells at their observed elapsed lengths. The
+committed `spotlab/tests/fixtures/availability/refstats_inputs.json` pins the
+simulation fields from `data/env/fit_<AZ>.json` and the samples from
+`docs/design/availability_fit/results/t1fit.json`.
+
+The output records the inclusive seed start (11), exclusive seed end (311),
+fleet size (4), observation tick (300 s), and ordinary return delay (150 s).
+Each `zones.<AZ>` entry records the fit's hazard per instance-day and the
+simulated duration in days. Its `arms.own_az` and `arms.pooled` share the
+exogenous event stream and keyed draws for each seed. Each arm reports
+`median`, `p05`, and `p95` across seeds for these metrics:
+
+- `below` and `zero` are the fractions of ticks below target and at zero.
+- `ep/day` counts departures from target per observed day.
+- `spells/day` counts completed T1 spells per observed day.
+- `spell_med` is the median completed T1 spell length in seconds. The
+  across-seed band omits replicates with no completed spells and is null if
+  no replicate has a completed spell.
+
+Quantiles use linear interpolation. Observations start at zero, with
+`floor(horizon_s / tick_s)` samples. The replay uses zero notice lead, scale
+one, and `no_extend`. A loss in a window queues a return for the window's end.
+Other losses queue a 150 s return. Each due return is checked again at its
+scheduled time after any tied pool events and before a tied observation tick.
+The command prints the corresponding Python bands from
+`docs/design/availability_fit/results/predcheck.txt` when present. This
+comparison is empirical. The exact regression target is
+`spotlab/tests/fixtures/refstats_availability.json`.
+
+For simulation goldens (`golden.v1`), `GOLDEN_ONLY=<fixture>` on
+`tools/goldens/capture.sh` verifies the other fixtures against the checked-in
+bytes and the current simulator, then updates only the selected fixture and
+its metadata entry. That entry carries `source_commit`, with the top-level
+source commit serving as the fallback provenance for earlier fixtures.
 
 ## 7. Rust core types and traits (`spotlab::core`)
 

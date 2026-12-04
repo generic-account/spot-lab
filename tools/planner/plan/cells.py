@@ -57,7 +57,7 @@ class Cell:
         failure-agnostic, so it pairs with the baseline's failure-free runs (finding 4)."""
         e = self.ff_environment if self.ff_environment is not None else self.environment
         out = {"process": {"name": "none"}, "discount": float(e.get("discount", 0.6))}
-        for k in ("victim", "availability", "notice", "availability_window_start"):
+        for k in ("victim", "availability", "notice", "availability_window_start", "pricing"):
             if k in e:
                 out[k] = copy.deepcopy(e[k])
         if self.availability_bracket:
@@ -198,6 +198,10 @@ def expand_cells(spec: dict, opts: Options) -> List[Cell]:
     lc = spec.get("lifecycle", {})
     nw = spec.get("network", {})
     env = copy.deepcopy(spec.get("environment", {}))
+    if "pricing" in spec:
+        if "pricing" in env:
+            raise PlanError("declare the pricing axis only once")
+        env["pricing"] = copy.deepcopy(spec["pricing"])
     if "process" in env and isinstance(env["process"], dict):
         env["process"] = {k: (str(resolve(opts, v)) if k in ("fit", "file") else v) for k, v in env["process"].items()}
     provider = str(resolve(opts, spec["provider"]))

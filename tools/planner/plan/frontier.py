@@ -98,7 +98,8 @@ class Frontier:
         else:
             # Preserve axes used in the failure-free environment and discard hazard-only axes.
             env = {k: v for k, v in env.items()
-                   if k in ("discount", "victim", "availability", "notice", "availability_window_start")}
+                   if k not in ("process", "h_per_instance_day", "h_by_pool", "shape", "regime_chain", "rho",
+                                "market_h_per_instance_day", "shock_severity_shared", "per_type_hazard_ratio")}
         runs = dict(spec["runs"], modes=["failure_free", "long_horizon"] if self.hazards else ["failure_free"])
         robustness = {"headline_cells": (spec.get("robustness") or {}).get("headline_cells") or []}
         return dict(spec, environment=env, runs=runs, robustness=robustness)

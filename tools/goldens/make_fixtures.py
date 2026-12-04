@@ -155,6 +155,18 @@ def main():
             lead_s=2)
     fixture("drain_notice", "drain", about="drain policy, replacement at the notice",
             candidate='replace_at = "notice"\n' + AGG)
+    fixture("avail_windows", "overprovision_fallback",
+            about="OPF replaces at notice while scripted availability windows are open",
+            candidate='replace_at = "notice"\n' + AGG,
+            env='''availability = "windowed"
+availability_window_start = "event"
+process = { name = "scripted", events = [{ event_id = 5, t_s = 20.0, pool = "p5.48xlarge|us-east-1a|spot", severity = { kind = "fraction", value = 1.0 } }, { event_id = 6, t_s = 40.0, pool = "p5.48xlarge|us-east-1a|spot", severity = { kind = "fraction", value = 1.0 } }] }''',
+            extra='''
+[environment.unavailable]
+params = "spotlab/tests/fixtures/availability/params_v3.json"
+params_sha256 = "b9cb5b5f46e98c551318d875ed3d8fbc13907d8d0eb95f9946536a3a158d2310"
+scale = 1.0
+''')
     fixture("overprovision_fallback", "overprovision_fallback",
             about="one on-demand standby promoted at the kill",
             candidate=AGG + '\nstandby = 1\nstandby_market = "on_demand"')

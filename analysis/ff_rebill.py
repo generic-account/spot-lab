@@ -37,7 +37,11 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional
 
+import numpy as np
 import pandas as pd
+
+from tools.planner.ids import input_path
+from tools.planner.legacy_pricing import legacy_ineligibility, legacy_market_counts, read_provider
 
 ACTIVE_ITEMS = ("serving", "idle", "startup", "noticed", "refunded")
 ROLES = ("aggregated", "prefill", "decode")
@@ -49,8 +53,23 @@ def _prices(provider: str) -> Dict[str, float]:
     return {t["name"]: float(t["on_demand_per_hour"]) for t in d.get("instance_type", []) if t.get("on_demand_per_hour")}
 
 
-def _instances(role: dict) -> int:
-    return int(role["replicas"]) // int(role.get("replicas_per_instance") or 1)
+def require_rebill_eligible(cfg: dict, sib_table: Optional[dict] = None) -> None:
+    """Refuse synthesis when the saved representative or sibling violates §4.3."""
+    try:
+        provider = read_provider(cfg["provider"])
+    except (KeyError, OSError, ValueError) as exc:
+        raise ValueError(f"rebill_ineligible: cannot verify provider: {exc}") from exc
+    reason = legacy_ineligibility(cfg, provider)
+    if reason is None and sib_table is not None:
+        reason = legacy_ineligibility(dict(cfg, candidate=sib_table), provider)
+    if reason is not None:
+        raise ValueError(f"rebill_ineligible: {reason}")
+
+
+def check_rebill_metadata(meta: dict) -> None:
+    eligible = meta.get("ff_rebill_eligible")
+    if isinstance(eligible, (bool, np.bool_)) and not eligible:
+        raise ValueError("rebill_ineligible: the planner marked this cell ineligible")
 
 
 def price_sums_by_role(table: dict, prices: Dict[str, float], discount: float, rpi: Dict[str, int]) -> Dict[str, tuple]:
@@ -63,9 +82,7 @@ def price_sums_by_role(table: dict, prices: Dict[str, float], discount: float, r
             continue
         p = prices[rc["instance_type"]]
         n = int(rc["replicas"]) // int(rpi[r])
-        spot = _round_half_away(float(rc["spot_fraction"]) * n)
-        s = int(rc.get("standby", 0))
-        sm = rc.get("standby_market", "spot")
+        spot, s, sm = legacy_market_counts(rc, n)
         out[r] = ((n - spot) * p + spot * p * (1.0 - discount), s * (p * (1.0 - discount) if sm != "on_demand" else p), n, s)
     return out
 
@@ -94,7 +111,8 @@ def rebill_factors(cfg: dict, sib_table: dict) -> Dict[str, tuple]:
     unchanged. ``cfg`` is the representative's run config with ``provider`` pointing at its
     provider.toml. This is the per-role form of `rebill_row`'s fleet-wide ratio: identical for
     one role, and exact per role for P/D (whose roles' bills need not share one profile)."""
-    prov = cfg["provider"]
+    require_rebill_eligible(cfg, sib_table)
+    prov = input_path(cfg["provider"])
     prices = _prices(prov)
     disc = float((cfg.get("environment") or {}).get("discount", 0.6))
     rep_table = cfg["candidate"]
@@ -106,10 +124,6 @@ def rebill_factors(cfg: dict, sib_table: dict) -> Dict[str, tuple]:
         a1, s1, _, _ = new.get(r, (0.0, 0.0, 0, 0))
         out[r] = (_ratio(a1, a0), _ratio(s1, s0))
     return out
-
-
-def _round_half_away(x: float) -> int:
-    return int(math.floor(x + 0.5)) if x >= 0 else -int(math.floor(-x + 0.5))
 
 
 def _rpi(cfg: dict, table: dict, gpus: Dict[str, int]) -> Dict[str, int]:
@@ -150,7 +164,9 @@ def rebill_row(row: pd.Series, cfg: dict, sib_key: str, sib_table: dict) -> dict
     run config is ``cfg``)."""
     from .ledger import BILL_KEYS, candidate_columns
 
-    prov = cfg["provider"]
+    check_rebill_metadata({"ff_rebill_eligible": row.get("meta_ff_rebill_eligible")})
+    require_rebill_eligible(cfg, sib_table)
+    prov = input_path(cfg["provider"])
     prices = _prices(prov)
     disc = float((cfg.get("environment") or {}).get("discount", 0.6))
     rep_table = cfg["candidate"]
@@ -214,9 +230,7 @@ def rebill_row(row: pd.Series, cfg: dict, sib_key: str, sib_table: dict) -> dict
             if not rc:
                 continue
             n = int(rc["replicas"]) // rpi[r]
-            spot = _round_half_away(float(rc["spot_fraction"]) * n)
-            sbm = rc.get("standby_market", "spot")
-            s = int(rc.get("standby", 0))
+            spot, s, sbm = legacy_market_counts(rc, n)
             zone = next(iter(pools)).split("|")[1]
             for m, cnt in (("spot", spot + (s if sbm != "on_demand" else 0)),
                            ("on_demand", n - spot + (s if sbm == "on_demand" else 0))):
@@ -256,6 +270,7 @@ def expand(df: pd.DataFrame) -> pd.DataFrame:
         sibs = json.loads(row["meta_ff_siblings"]) if isinstance(row["meta_ff_siblings"], str) else row["meta_ff_siblings"]
         if not sibs:
             continue
+        check_rebill_metadata({"ff_rebill_eligible": row.get("meta_ff_rebill_eligible")})
         cfg = None
         if row.get("run_dir"):
             p = Path(row["run_dir"]) / "run.toml"
@@ -265,7 +280,9 @@ def expand(df: pd.DataFrame) -> pd.DataFrame:
                 if provider.is_file():
                     cfg["provider"] = str(provider)
         for s in sibs:
-            if str(row.get("status")) == "ok" and cfg is not None:
+            if str(row.get("status")) == "ok":
+                if cfg is None:
+                    raise ValueError("rebill_ineligible: missing representative run.toml")
                 extra.append(rebill_row(row, cfg, s["candidate_key"], s["table"]))
             else:
                 r = row.to_dict()

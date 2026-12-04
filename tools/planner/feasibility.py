@@ -89,6 +89,7 @@ class Context:
     # experiment.v3: engine variants by name (search-v3 §3.3); None = v2 (one model per experiment).
     variants: Optional[Dict[str, "Variant"]] = None
     v3: bool = False
+    provider_path: Optional[Path] = None
     # experiment `[speculation]` (acceptance table, drafter_kv) and the model's EAGLE-3 draft
     # checkpoint config.json (registry `eagle3_draft_config`), if any.
     speculation: dict = field(default_factory=dict)

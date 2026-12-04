@@ -72,6 +72,8 @@ import pyarrow.parquet as pq
 
 from tools.common import outputs_schema as S
 
+from .ff_rebill import check_rebill_metadata, require_rebill_eligible
+
 INDEX_FILE = "outputs_index.parquet"
 COST_COLS = ("cost_serving_usd", "cost_idle_usd", "cost_standby_usd", "cost_startup_usd", "cost_noticed_usd",
              "cost_refunded_usd")
@@ -207,6 +209,8 @@ def _catalog(runs_dir, plan_dir=None) -> Tuple[List[_Run], set, Dict[str, List[_
         fs = (e.get("meta") or {}).get("ff_siblings")
         if isinstance(fs, str):
             fs = json.loads(fs)
+        if fs:
+            check_rebill_metadata(e.get("meta") or {})
         if k is not None:
             known.add(k)
             known.update(_sibling_key(k, s["candidate_key"]) for s in fs or [])
@@ -225,6 +229,7 @@ def _catalog(runs_dir, plan_dir=None) -> Tuple[List[_Run], set, Dict[str, List[_
             by_key.setdefault(k, []).append(r)
             if e.get("status") == "ok":  # a sibling of a non-ok run has no data (ff_rebill.expand)
                 for s in fs or []:
+                    require_rebill_eligible(_rebill_cfg(d), s["table"])
                     sk = _sibling_key(k, s["candidate_key"])
                     by_key[sk] = [_Run(sk, rid, d, r.outputs, s["table"])]
     return list(real.values()), known, by_key
@@ -327,6 +332,7 @@ def runs_table(runs_dir, plan_dir=None, *, summary: bool = True) -> pd.DataFrame
         fs = row.get("meta_ff_siblings")
         if not fs or row.get("run_dir") is None:
             continue
+        check_rebill_metadata({"ff_rebill_eligible": row.get("meta_ff_rebill_eligible")})
         sibs = json.loads(fs) if isinstance(fs, str) else fs
         for s in sibs or []:
             sk = _sibling_key(row["planner_key"], s["candidate_key"])
