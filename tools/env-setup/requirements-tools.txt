@@ -21,3 +21,4 @@ scipy==1.18.1
 tomli_w==1.2.0
 tzdata==2026.6
 zstandard==0.25.0
+PyYAML==6.0.3

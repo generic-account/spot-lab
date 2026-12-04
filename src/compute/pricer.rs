@@ -116,9 +116,25 @@ impl RankBatch {
     }
 }
 
+/// Cumulative CP pricing counts for a role's pricer. Rank counters sum work
+/// across ranks. `priced_passes` counts successful calls, including memo hits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CpCounters {
+    pub priced_passes: u64,
+    pub mix_plan_passes: u64,
+    pub g1_rows: u64,
+    pub se_cold_rows: u64,
+    pub se_warm_rows: u64,
+    pub mha_rows: u64,
+    pub cold_short_moved: u64,
+    pub head_corr_calls: u64,
+    pub head_corr_floored: u64,
+    pub se_floor_bound: u64,
+}
+
 /// Prices one forward pass of a replica from its ranks' batches.
 ///
-/// Implementations must be deterministic and pure (the same ranks always
+/// Implementations must return deterministic costs (the same ranks always
 /// cost the same), and `Send + Sync` so one pricer can be shared by every
 /// worker of a pool and across simulation threads.
 pub trait StepPricer: Send + Sync + std::fmt::Debug {
@@ -133,6 +149,12 @@ pub trait StepPricer: Send + Sync + std::fmt::Debug {
     /// Whether rank batches should retain individual prefill rows for pricing.
     fn needs_prefill_rows(&self) -> bool {
         false
+    }
+
+    /// CP counts for this pricer, available on CP-bound roles. Read after
+    /// pricing finishes to obtain consistent totals across all fields.
+    fn cp_counters(&self) -> Option<CpCounters> {
+        None
     }
 
     /// SPOTLAB: patch 16 (spec). The verify width every decode request is
