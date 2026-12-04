@@ -70,6 +70,19 @@ class ILModel:
     # Attention projection bytes (Q, K, V, O of the GQA layers), replicated per rank under
     # DP-attention; at the first weight stream's precision.
     attn_weight_bytes: float = 0.0
+    # All-layer bytes for one token stored on one rank, for full-context MLA models.
+    mla_kv_bytes_per_stored_token: Optional[float] = None
+
+    def mla_kv_bytes_per_token_per_rank(self, dcp: int = 1) -> float:
+        """Average rank-local bytes per logical token across a complete DCP stripe.
+
+        A physical block costs B_phys times mla_kv_bytes_per_stored_token.
+        """
+        if self.mla_kv_bytes_per_stored_token is None:
+            raise ValueError(f"{self.name}: expected a full-context MLA model")
+        if type(dcp) is not int or dcp < 1:
+            raise ValueError("dcp must be a positive integer")
+        return self.mla_kv_bytes_per_stored_token / dcp
 
     def kv_bytes(self, tokens: int) -> float:
         """KV bytes of one sequence of ``tokens`` tokens (all ranks)."""
@@ -94,7 +107,16 @@ def load_il_model(path: Path) -> ILModel:
     hidden = int(d.get("hidden_dim", 0))
     wprec = BYTES_PER.get((d.get("weights") or [{}])[0].get("precision", "bf16"), 2.0)
     attn_wb = 0.0
-    for layer in d.get("layers", []):
+    layers = d.get("layers", [])
+    mla_kv = None
+    if layers and all(layer.get("kind") == "mla" and not layer.get("window")
+                      and "history" not in layer for layer in layers):
+        mla_kv = sum(
+            int(layer.get("count", 1)) * (int(layer["latent_dim"]) + int(layer["rope_dim"]))
+            * BYTES_PER[layer["kv_precision"]]
+            for layer in layers
+        )
+    for layer in layers:
         if layer.get("kind") == "attention" and "kv_heads" in layer:
             heads.append(int(layer["heads"]))
             kvh.append(int(layer["kv_heads"]))
@@ -107,7 +129,7 @@ def load_il_model(path: Path) -> ILModel:
             if "heads" in layer:
                 heads.append(int(layer["heads"]))
     return ILModel(d.get("name", Path(path).stem), int(d["max_seq_len"]), wb, heads, kvh, experts, kvl, other,
-                   attn_wb)
+                   attn_wb, mla_kv)
 
 
 def il_gpus_per_node(root: Path, il_hw: str) -> Optional[int]:

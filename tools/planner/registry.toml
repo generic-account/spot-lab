@@ -72,6 +72,12 @@ il_toml = "catalog/models/gpt-oss-120b.toml"
 precision = { mxfp4 = "checkpoint", bf16 = "checkpoint" }
 family = "moe"
 
+[models."kimi-k2.5"]
+coverage_label = "kimi-k2.5"
+il_toml = "catalog/models/kimi-k2.5.toml"
+precision = { bf16 = "checkpoint" }
+family = "moe"
+
 [models."qwen3.5-27b"]
 coverage_label = "qwen3.5-27b"
 il_toml = "spotlab/configs/models/qwen3.5-27b-1m.toml"
