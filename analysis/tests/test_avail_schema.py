@@ -117,6 +117,10 @@ def _mut(fx, f):
     ("sw_t1", lambda s, e, i: s["subwindows"]["items"][1].update(t1_s=46000.0), "t0_s, t1_s"),
     ("sw_n", lambda s, e, i: s["subwindows"]["items"][1].update(n_counted=5199), "Σ n_counted"),
     ("sw_slo", lambda s, e, i: s["subwindows"]["items"][1]["n_slo"].update(interactive=5149), "Σ n_slo"),
+    # review minor 6: a pool with window pool events or window refusals must be in availability.per_pool.
+    ("pool_dropped", lambda s, e, i: s["availability"]["per_pool"].pop(POOL), "missing pool"),
+    ("pool_events_other", lambda s, e, i: s["per_pool"].update({"g7e.24xlarge|us-east-1a|spot": {
+        **s["per_pool"][POOL], "pool_events": 2}}), "missing pool g7e.24xlarge|us-east-1a|spot"),
 ])
 def test_mutations_are_rejected(fx, name, f, needle):
     errs = _mut(fx, f)
@@ -152,6 +156,21 @@ def test_invariant_6_policy_notes(fx):
     assert S.check_policy_note({"note": "recovery", "victim": 1, "phase": "notice", "outcome": "open"}, "n") == []
     assert S.check_policy_note({"note": "recovery", "victim": 1, "phase": "notice", "outcome": "promoted"}, "n")
     assert S.check_policy_note({"note": "rebalance", "od": 1, "spot": None, "transition": "x", "reason": "none"}, "n")
+
+
+def test_review_m5_instances_match_record_rs(fx):
+    """record.rs: censored instances have ended_s null; initiator is provider | user | null;
+    age_at_kill_s = ended_s − running_s for provider kills only; concurrent instances of one pool
+    hold distinct slots; refusals of one (pool, key_ns, slot) count attempts 0, 1, 2, …"""
+    _, evs, insts = fx
+    by = {i["id"]: i for i in insts}
+    assert all(i["ended_s"] is None for i in insts if i["end_kind"] == "censored")
+    assert {i["initiator"] for i in insts} <= {"provider", "user", None} and by[2]["initiator"] == "user"
+    assert by[0]["age_at_kill_s"] == by[0]["ended_s"] - by[0]["running_s"] == 5105.0
+    assert all(i["age_at_kill_s"] is None for i in insts if i["end_kind"] != "provider_kill")
+    assert by[0]["slot"] != by[1]["slot"]
+    att = [e["details"]["attempt"] for e in evs if e["kind"] == "launch_unavailable"]
+    assert att == list(range(len(att)))
 
 
 def test_legacy_runs_without_availability_blocks_still_validate():

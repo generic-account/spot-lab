@@ -215,10 +215,17 @@ def availability_main(argv) -> int:
     ap.add_argument("--slo", default="interactive")
     ap.add_argument("--gate-h", type=float, default=10.0)
     ap.add_argument("--frozen", type=Path, help="availability.json of the base analysis (extension: frozen selection)")
+    ap.add_argument("--fleet-class", type=Path,
+                    help="JSON {candidate_key: fleet class}; default: classify from the plans' candidates.parquet "
+                         "(spot count vs fleet size; ambiguous or unmatched candidates raise)")
+    ap.add_argument("--allow-unchecked-digests", action="store_true",
+                    help="list ok long-horizon runs without an event-stream digest instead of failing")
     a = ap.parse_args(argv)
-    grid = AG.build_grid(a.plan, a.runs, slo=a.slo)
+    fc = json.loads(a.fleet_class.read_text()) if a.fleet_class else None
+    grid = AG.build_grid(a.plan, a.runs, slo=a.slo, fleet_class=fc)
     frozen = json.loads(a.frozen.read_text())["selection"] if a.frozen else None
-    res = AR_.analyze(grid, AR_.Config(gate_h=a.gate_h, slo=a.slo), frozen=frozen)
+    res = AR_.analyze(grid, AR_.Config(gate_h=a.gate_h, slo=a.slo, allow_unchecked_digests=a.allow_unchecked_digests),
+                      frozen=frozen)
     a.out.mkdir(parents=True, exist_ok=True)
     # NaN / Infinity stay as Python's JSON extensions (json.loads reads them back).
     (a.out / "availability.json").write_text(json.dumps(res, indent=1, default=str) + "\n")

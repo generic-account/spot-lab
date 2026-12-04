@@ -61,4 +61,12 @@ Everything below is enforced by `validate_availability_blocks` (exact key sets; 
 9. **Invariants 1–6** of §5, each in its declared scope. In addition (P3): for a pool the run used
    (all its `pool_event` rows are kept by `used_pools.v2`), the per-outcome counters equal the
    row counts in both scopes; window-scope counters never exceed run-scope ones;
-   `refusals_window` counts window refusals with t in [t_warm, t_end).
+   `refusals_window` counts window refusals with t in [t_warm, t_end). Conversely, every pool with
+   `summary.per_pool.pool_events > 0` or with a window refusal has an `availability.per_pool`
+   entry.
+10. **Instance records follow `record.rs` / schemas.md** (not validated here; asserted by
+    `test_review_m5_instances_match_record_rs`): `ended_s` is null for censored instances,
+    `initiator` ∈ {provider, user, null}, `age_at_kill_s = ended_s − running_s` for provider
+    kills only, concurrent instances of one pool hold distinct `slot`s, and the
+    `launch_unavailable` `attempt` counts earlier `can_launch` calls of the same (pool, key_ns,
+    slot). Where R3's fixture differs, record.rs and schemas.md win.

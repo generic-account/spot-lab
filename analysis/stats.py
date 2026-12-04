@@ -183,6 +183,13 @@ def pareto_front(points: np.ndarray, sense: Sequence[str]) -> np.ndarray:
 PAIRED_LEVEL = 0.90
 
 
+def _safe_log(x: float) -> float:
+    """ln x for x > 0 (inf for +inf), −inf for x = 0, NaN for a negative or NaN sum."""
+    if x > 0:
+        return math.log(x) if math.isfinite(x) else math.inf
+    return -math.inf if x == 0 else math.nan
+
+
 def contrast_log_ratio_ci(arms: Sequence[tuple], level: float = PAIRED_LEVEL) -> Estimate:
     """``arms``: [(sign, C, N), ...] with C, N aligned per rep (same length n for every arm).
     A repeated arm (same data, opposite signs) cancels exactly."""
@@ -200,8 +207,8 @@ def contrast_log_ratio_ci(arms: Sequence[tuple], level: float = PAIRED_LEVEL) ->
         sc, sd_ = float(c.sum()), float(d.sum())
         if n == 0 or not (sc > 0 and sd_ > 0 and math.isfinite(sc) and math.isfinite(sd_)):
             finite = False
-            lc = math.log(sc) if sc > 0 else -math.inf
-            ld = math.log(sd_) if sd_ > 0 else -math.inf
+            lc = _safe_log(sc)
+            ld = _safe_log(sd_)
             with np.errstate(invalid="ignore"):
                 L = float(L + s * (lc - ld)) if n else math.nan
             continue

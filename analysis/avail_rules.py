@@ -50,6 +50,10 @@ class SelectionMismatch(RuntimeError):
     """A frozen selection (extension) differs from the selection the data now give."""
 
 
+class RepMismatch(ValueError):
+    """Arms of a paired contrast have different held-out rep sets (the rule is incomplete)."""
+
+
 @dataclass
 class Config:
     gate_h: float = 10.0
@@ -64,6 +68,9 @@ class Config:
     m: float = M_TIER
     degraded_frac: float = 0.9
     slo: str = "interactive"
+    # Off by default: an ok long-horizon run without an event-stream digest raises. On: such runs
+    # are listed as unchecked (legacy runs without `[outputs] event_digest`).
+    allow_unchecked_digests: bool = False
 
 
 # ------------------------------------------------------------------------------ helpers
@@ -133,6 +140,14 @@ class Arm:
                 "reason": self.reason, "reps": list(self.reps), "Q": est_dict(self.Q), "J": self.J}
 
 
+def _check_finite(what: str, *arrays) -> None:
+    """ok units must carry finite C, N, M: a NaN (stale or partial ledger row) raises rather than
+    being dropped from a sum."""
+    for a in arrays:
+        if not np.all(np.isfinite(np.asarray(a, float))):
+            raise ValueError(f"{what}: non-finite C/N/M in an ok unit (stale or partial ledger row)")
+
+
 def classify_values(N: np.ndarray, M: np.ndarray, C: Optional[np.ndarray], q_min: float, level: float):
     """Arm rules 3–6 on pooled values: (class, reason, Q estimate, J)."""
     sM, sN = float(np.sum(M)), float(np.sum(N))
@@ -155,18 +170,31 @@ def classify_arm(units: pd.DataFrame, gating: pd.DataFrame, candidate: str, vari
                  slo: str = "interactive") -> Arm:
     """§6.3 arm outcome of the planned held-out units of one (candidate, variant[, h]).
     ``gating``: the failure-free units that gate it (rule 2). ``reps`` restricts to a rep subset
-    (the F-B comparator on the arm's reps)."""
+    (the F-B comparator on the arm's reps); a requested rep that is not planned makes the arm
+    ``missing`` (fail closed). An arm with any unsupported held-out unit is ``unsupported`` as a
+    whole (its other reps are never pooled alone)."""
     u = units[units["split"] == "heldout"]
-    if reps is not None:
-        u = u[u["rep"].isin(list(reps))]
     arm = Arm(candidate, variant, h, "missing", slo=slo)
+    if reps is not None:
+        want = {int(r) for r in reps}
+        absent = sorted(want - {int(r) for r in u["rep"]})
+        if absent:
+            arm.reps = sorted(want)
+            arm.reason = f"requested held-out reps not planned: {absent}"
+            return arm
+        u = u[u["rep"].isin(list(want))]
     sup = u[u["state"] != "unsupported"]
-    if len(u) and not len(sup):
-        arm.cls, arm.reason = "unsupported", "every planned held-out run is unsupported"
+    if len(sup) < len(u):
+        arm.cls = "unsupported"
+        arm.reason = ("every planned held-out run is unsupported" if not len(sup) else
+                      "unsupported held-out runs: " + ", ".join(sorted(u.loc[u["state"] == "unsupported", "key"])))
         return arm
     if not len(sup):
         arm.reason = "no planned held-out run"
         return arm
+    if sup["rep"].duplicated().any():
+        raise ValueError(f"arm ({candidate}, {variant}, h={h}): several held-out units per rep "
+                         f"({sorted(sup['key'])})")
     arm.reps = sorted(int(r) for r in sup["rep"])
     if (sup["state"] == "missing").any():  # rule 1
         arm.reason = "missing: " + ", ".join(sorted(sup.loc[sup["state"] == "missing", "key"]))
@@ -181,6 +209,7 @@ def classify_arm(units: pd.DataFrame, gating: pd.DataFrame, candidate: str, vari
         return arm
     arm.data = {int(r["rep"]): r for _, r in sup.iterrows()}
     C, N, M = arm.arrays(arm.reps)
+    _check_finite(f"arm ({candidate}, {variant}, h={h})", C, N, M)
     arm.cls, arm.reason, arm.Q, arm.J = classify_values(N, M, C, q_min, level)
     return arm
 
@@ -211,9 +240,14 @@ def select(name: str, scope: pd.DataFrame, removed: Sequence[str], universe: Opt
            q_min: float = Q_MIN) -> Selector:
     """§6.3 selector over ``scope`` (planned units of one mode / variant / cell, all splits).
     ``removed``: candidates with an unsupported unit in the scope's (cell, mode), the same for
-    every variant. ``universe``: the candidates the selector ranges over (None: all in scope)."""
-    cands = sorted(set(scope["candidate"]) if universe is None else set(universe) & set(scope["candidate"]))
+    every variant. ``universe``: the candidates the selector ranges over (None: all in scope). A
+    universe candidate with no selection unit in scope (plan or variant absent) is ``missing``,
+    so the selector is incomplete; an empty universe is incomplete too (fail closed)."""
+    cands = sorted(set(scope["candidate"]) if universe is None else set(universe))
     sel = Selector(name, "incomplete", universe=cands, removed=sorted(set(cands) & set(removed)))
+    if not cands:
+        sel.missing = ["<empty universe>"]
+        return sel
     for c in cands:
         if c in removed:
             continue
@@ -225,10 +259,12 @@ def select(name: str, scope: pd.DataFrame, removed: Sequence[str], universe: Opt
         if not len(u) or (u["state"] != "ok").any():
             sel.missing.append(c)
             continue
-        C, N, M = (float(u[x].sum()) for x in ("C", "N", "M"))
+        _check_finite(f"selector {name}, candidate {c}", u["C"], u["N"], u["M"])
+        C, N, M = (float(u[x].sum(skipna=False)) for x in ("C", "N", "M"))
         J = C / N if N > 0 else math.inf
         Q = N / M if M > 0 else math.nan
-        sel.table[c] = {"J": J, "Q": Q, "n": int(len(u)), "feasible": bool(M > 0 and N > 0 and Q >= q_min)}
+        sel.table[c] = {"J": J, "Q": Q, "n": int(len(u)),
+                        "feasible": bool(M > 0 and N > 0 and Q >= q_min and math.isfinite(J))}
     if sel.missing:
         sel.table = {}
         return sel
@@ -268,18 +304,27 @@ class _Ctx:
         return sorted(set(scope.loc[scope["state"] == "unsupported", "candidate"]))
 
     def gate_candidates(self, h) -> List[str]:
+        """Candidates planned under the base or the alt variant at h (the union: a candidate
+        planned under one only is missing under the other, never dropped)."""
         lh = self.lh_at(h)
-        return sorted(set(lh.loc[lh["variant"] == self.cfg.base, "candidate"]))
+        return sorted(set(lh.loc[lh["variant"].isin([self.cfg.base, self.cfg.alt]), "candidate"]))
 
-    def selector(self, name: str, mode: str, variant: Optional[str], h, universe) -> Selector:
+    def removed_at(self, h) -> List[str]:
+        """Candidates removed at h: an unsupported failure-free unit of the gating cell or an
+        unsupported long-horizon unit of any variant at h. The same removal applies to every
+        selector over gate candidates (c_A, c_F,k, c_σ,k), so c_A never picks a candidate whose
+        held-out arms cannot be run."""
+        return sorted(set(self.removed(self.ff_at(h))) | set(self.removed(self.lh_at(h))))
+
+    def selector(self, name: str, mode: str, variant: Optional[str], h, universe, *, ff_only_removal=False) -> Selector:
         if name in self.selectors:
             return self.selectors[name]
         if mode == "failure_free":
             scope = self.ff_at(h)
-            rm = self.removed(scope)
+            rm = self.removed(scope) if ff_only_removal else self.removed_at(h)
         else:
+            rm = self.removed_at(h)  # every variant of the cell: the same removal for all variants
             at = self.lh_at(h)
-            rm = self.removed(at)  # every variant of the cell: the same removal for all variants
             scope = at[at["variant"] == variant]
         s = select(name, scope, rm, universe, self.cfg.q_min)
         self.selectors[name] = s
@@ -309,11 +354,15 @@ def sel_name(kind: str, h, variant: Optional[str] = None, cls: Optional[str] = N
 
 
 def contrast(signed: Sequence[Tuple[int, Arm]], level: float, half: Optional[int] = None) -> Tuple[Estimate, List[int], str]:
-    """Paired contrast Σ s ln J over the reps common to every arm (they are equal on a complete
-    planned grid; a difference is noted)."""
+    """Paired contrast Σ s ln J over the arms' held-out reps. Every arm must have the same rep
+    set (true on a complete planned grid); a difference raises `RepMismatch` and the caller marks
+    the rule incomplete (no silent intersection)."""
     sets = [set(a.reps) for _, a in signed]
-    reps = sorted(set.intersection(*sets))
-    note = "" if all(s == sets[0] for s in sets) else f"arms' planned held-out reps differ; paired on {reps}"
+    if any(s != sets[0] for s in sets):
+        raise RepMismatch("arms' held-out reps differ: " + "; ".join(
+            f"({a.candidate}, {a.variant}) {sorted(a.reps)}" for _, a in signed))
+    reps = sorted(sets[0])
+    note = ""
     arms = []
     for s, a in signed:
         C, N, _ = a.arrays(reps, half)
@@ -345,7 +394,10 @@ def evaluate_p1(x: _Ctx, alt: str, secondary: bool = False) -> dict:
     if a.cls != "feasible" or b.cls != "feasible":
         st = "incomplete" if _incomplete([], [a, b]) else "not_evaluated"
         return _rule(st, reason=f"arm ({a.candidate}, {cfg.base}) {a.cls}; ({b.candidate}, {alt}) {b.cls}", **base)
-    e, reps, note = contrast([(+1, b), (-1, a)], cfg.level)
+    try:
+        e, reps, note = contrast([(+1, b), (-1, a)], cfg.level)
+    except RepMismatch as err:
+        return _rule("incomplete", reason=str(err), **base)
     t = tier(e, cfg.m)
     return _rule("evaluated", estimate=est_dict(e), reps=reps, note=note, tier=t, halfwidth=halfwidth(e),
                  fired=tier_fires(t) and not secondary, **base)
@@ -367,7 +419,10 @@ def evaluate_p2(x: _Ctx) -> dict:
     if any(a.cls != "feasible" for a in arms):
         st = "incomplete" if _incomplete([], arms) else "not_evaluated"
         return _rule(st, reason="not all four arms feasible", **base)
-    e, reps, note = contrast([(+1, arms[0]), (-1, arms[1]), (-1, arms[2]), (+1, arms[3])], cfg.level)
+    try:
+        e, reps, note = contrast([(+1, arms[0]), (-1, arms[1]), (-1, arms[2]), (+1, arms[3])], cfg.level)
+    except RepMismatch as err:
+        return _rule("incomplete", reason=str(err), **base)
     t = tier(e, cfg.m)
     return _rule("evaluated", estimate=est_dict(e), reps=reps, note=note, tier=t, halfwidth=halfwidth(e),
                  fired=tier_fires(t), **base)
@@ -414,30 +469,45 @@ def evaluate_decision_change(x: _Ctx) -> dict:
     G = x.gate_candidates(h)
     s0 = x.selector(sel_name("c_F", h, v0), "long_horizon", v0, h, G)
     s1 = x.selector(sel_name("c_F", h, v1), "long_horizon", v1, h, G)
+    """F2 decision-change claim. One-sided: switching cost S = ln J_V1(c_F,V0) − ln J_V1(c_F,V1)
+    must be positive at a tier (CI lower > 0); a tier-level negative S (keeping c_F,V0 is cheaper
+    under V1) is reported as ``reversal``, never claimed. The heldout_infeasible alternative also
+    needs (c_F,V1, V1) ``feasible`` (a confirmed switch target)."""
     if s0.status != "chosen" or s1.status != "chosen":
-        return {"claimed": False, "reason": f"selectors {s0.status}/{s1.status}"}
+        return {"claimed": False, "incomplete": "incomplete" in (s0.status, s1.status),
+                "reason": f"selectors {s0.status}/{s1.status}"}
     if s0.chosen == s1.chosen:
-        return {"claimed": False, "reason": "c_F unchanged", "c_F": s0.chosen}
+        return {"claimed": False, "incomplete": False, "reason": "c_F unchanged", "c_F": s0.chosen}
     a, b = x.arm(s0.chosen, v1, h), x.arm(s1.chosen, v1, h)
-    out = {"c_F,V0": s0.chosen, "c_F,V1": s1.chosen, "arms": {s0.chosen: a.cls, s1.chosen: b.cls}}
-    if a.cls == "heldout_infeasible":
-        return dict(out, claimed=True, reason=f"arm ({s0.chosen}, {v1}) heldout_infeasible")
+    out = {"c_F,V0": s0.chosen, "c_F,V1": s1.chosen, "arms": {s0.chosen: a.cls, s1.chosen: b.cls},
+           "incomplete": "missing" in (a.cls, b.cls), "reversal": False}
+    if a.cls == "heldout_infeasible" and b.cls == "feasible":
+        return dict(out, claimed=True, reason=f"arm ({s0.chosen}, {v1}) heldout_infeasible; "
+                                              f"({s1.chosen}, {v1}) feasible")
     if a.cls == "feasible" and b.cls == "feasible":
-        e, reps, note = contrast([(+1, a), (-1, b)], cfg.level)
+        try:
+            e, reps, note = contrast([(+1, a), (-1, b)], cfg.level)
+        except RepMismatch as err:
+            return dict(out, claimed=False, incomplete=True, reason=str(err))
         t = tier(e, cfg.m)
-        return dict(out, claimed=tier_fires(t), switching_cost=est_dict(e), tier=t, reps=reps, note=note,
-                    reason="switching cost S = ln J_V1(c_F,V0) − ln J_V1(c_F,V1)")
+        pos = tier_fires(t) and math.isfinite(e.lo) and e.lo > 0
+        neg = tier_fires(t) and math.isfinite(e.hi) and e.hi < 0
+        return dict(out, claimed=bool(pos), reversal=bool(neg), switching_cost=est_dict(e), tier=t, reps=reps,
+                    note=note, reason="switching cost S = ln J_V1(c_F,V0) − ln J_V1(c_F,V1)"
+                    + ("; negative S (reversal), not claimed" if neg else ""))
     return dict(out, claimed=False, reason="switching-cost arms not both feasible")
 
 
 def _fb_class(x: _Ctx, h, k: str, sigma: str, comparator: Selector) -> dict:
     cfg = x.cfg
+    # Universe from both gate variants at h (a candidate absent under k is missing, not dropped).
     lh = x.lh_at(h)
-    lk = lh[lh["variant"] == k]
+    lk = lh[lh["variant"].isin([cfg.base, cfg.alt])]
+    fcs = lk["fleet_class"]
     if sigma == "envelope":
-        U = sorted(set(lk.loc[lk["fleet_class"] != cfg.od_class, "candidate"]))
+        U = sorted(set(lk.loc[fcs.notna() & (fcs != cfg.od_class), "candidate"]))
     else:
-        U = sorted(set(lk.loc[lk["fleet_class"] == sigma, "candidate"]))
+        U = sorted(set(lk.loc[fcs == sigma, "candidate"]))
     s = x.selector(sel_name("c_sigma", h, k, sigma), "long_horizon", k, h, U)
     out = {"selector": s.outcome(), "class": "unresolved", "incomplete": False}
     if s.status == "incomplete":
@@ -462,8 +532,11 @@ def _fb_class(x: _Ctx, h, k: str, sigma: str, comparator: Selector) -> dict:
     out["comparator"] = {"candidate": comparator.chosen, "class": od.cls}
     if od.cls != "feasible":
         return dict(out, reason=f"comparator {od.cls}", incomplete=od.cls == "missing")
-    e, reps, note = contrast([(+1, a), (-1, od)], cfg.level)
-    out.update(B=est_dict(e), reps=reps, note=note)
+    try:
+        e, reps, note = contrast([(+1, a), (-1, od)], cfg.level)
+    except RepMismatch as err:
+        return dict(out, reason=str(err), incomplete=True)
+    out.update(B=est_dict(e), reps=reps, n=e.n, note=note)
     if math.isfinite(e.hi) and e.hi < 0:
         return dict(out, **{"class": "cheaper"}, reason="")
     if math.isfinite(e.lo) and e.lo > 0:
@@ -477,15 +550,22 @@ def evaluate_fb(x: _Ctx) -> dict:
     table: Dict[str, Dict[str, Dict[str, dict]]] = {}
     comps = {}
     for h in cfg.fb_hs:
-        if not len(x.lh_at(h)):
+        hk = f"{float(h):g}"
+        if not len(x.lh_at(h)):  # a pre-declared F-B cell with no plan: unresolved, incomplete
+            comps[hk] = ("incomplete", None)
+            for sigma in sigmas:
+                for k in (cfg.base, cfg.alt):
+                    table.setdefault(sigma, {}).setdefault(hk, {})[k] = {
+                        "selector": ("incomplete", None), "class": "unresolved", "incomplete": True,
+                        "reason": f"no planned long-horizon unit at h = {hk}"}
             continue
         ffu = x.ff_at(h)
         U_od = sorted(set(ffu.loc[ffu["fleet_class"] == cfg.od_class, "candidate"]))
-        comp = x.selector(sel_name("c_OD", h), "failure_free", None, h, U_od)
-        comps[f"{float(h):g}"] = comp.outcome()
+        comp = x.selector(sel_name("c_OD", h), "failure_free", None, h, U_od, ff_only_removal=True)
+        comps[hk] = comp.outcome()
         for sigma in sigmas:
             for k in (cfg.base, cfg.alt):
-                table.setdefault(sigma, {}).setdefault(f"{float(h):g}", {})[k] = _fb_class(x, h, k, sigma, comp)
+                table.setdefault(sigma, {}).setdefault(hk, {})[k] = _fb_class(x, h, k, sigma, comp)
     fired, incomplete, diffs, crossings, non_monotone = False, False, [], [], []
     for sigma, by_h in table.items():
         for hk, d in by_h.items():
@@ -504,8 +584,18 @@ def evaluate_fb(x: _Ctx) -> dict:
             if any(b < a for a, b in zip(ords, ords[1:])):
                 non_monotone.append({"sigma": sigma, "variant": k, "sequence": seq})
     st = "fired" if fired else ("incomplete" if incomplete else "not_fired")
+    # n per h (the paired held-out rep count of each evaluated cell); after the extension h = 10
+    # rests on reps 3–12 while h = 3 and 30 stay at 3–8 (§6.3), which the report states.
+    n_by_h: Dict[str, List[int]] = {}
+    for by_h in table.values():
+        for hk, d in by_h.items():
+            for k in (cfg.base, cfg.alt):
+                if d[k].get("n") is not None:
+                    n_by_h.setdefault(hk, []).append(int(d[k]["n"]))
+    n_by_h = {hk: sorted(set(v)) for hk, v in n_by_h.items()}
+    n_differs = len({n for v in n_by_h.values() for n in v}) > 1
     return {"status": st, "fired": fired, "table": table, "comparators": comps, "differences": diffs,
-            "crossings": crossings, "non_monotone": non_monotone}
+            "crossings": crossings, "non_monotone": non_monotone, "n_by_h": n_by_h, "n_differs_across_h": n_differs}
 
 
 def extension_rule(p1: dict, p2: dict, m: float = M_TIER) -> dict:
@@ -526,20 +616,28 @@ def extension_rule(p1: dict, p2: dict, m: float = M_TIER) -> dict:
             if why else ""}
 
 
-def event_stream_check(grid: pd.DataFrame, by: Sequence[str] = ("rep", "h")) -> dict:
-    """§3.8/§5: runs sharing the eviction process (rep, hazard cell) and the cutoff must carry the
-    same `summary.event_stream` digest and count; failure-free runs are excluded. Raises
-    `EventStreamMismatch` on any difference. Runs without a digest are reported as unchecked."""
+def event_stream_check(grid: pd.DataFrame, by: Sequence[str] = ("rep", "h"), *, allow_unchecked: bool = False) -> dict:
+    """§3.8/§5: runs sharing the eviction process (rep, hazard cell) must carry the same
+    `summary.event_stream` cutoff, digest and count; failure-free runs are excluded. Raises
+    `EventStreamMismatch` on any difference, including different cutoffs within one (rep, h)
+    (never split into separate groups). An ok long-horizon run without a digest (or cutoff) raises
+    too, unless ``allow_unchecked`` (then it is listed as unchecked)."""
     lh = grid[(grid["mode"] == "long_horizon") & (grid["state"] == "ok")]
-    has = lh[lh["event_stream_sha256"].notna()]
+    absent = lh["event_stream_sha256"].isna() | lh["event_stream_cutoff_s"].isna()
+    unchecked = sorted(lh.loc[absent, "key"])
+    if unchecked and not allow_unchecked:
+        raise EventStreamMismatch(f"{len(unchecked)} ok long-horizon run(s) without an event-stream digest "
+                                  f"(e.g. {unchecked[:3]}); enable [outputs] event_digest or allow unchecked digests")
+    has = lh[~absent]
     groups = 0
-    for keys, g in has.groupby(list(by) + ["event_stream_cutoff_s"], sort=True, dropna=False):
+    for keys, g in has.groupby(list(by), sort=True, dropna=False):
         groups += 1
-        vals = set(zip(g["event_stream_sha256"], g["event_stream_n_events"]))
+        vals = set(zip(g["event_stream_cutoff_s"].astype(float), g["event_stream_sha256"], g["event_stream_n_events"]))
         if len(vals) > 1:
-            detail = sorted({(k, s, n) for k, s, n in zip(g["key"], g["event_stream_sha256"], g["event_stream_n_events"])})
-            raise EventStreamMismatch(f"event stream differs within {dict(zip(list(by) + ['cutoff_s'], keys))}: {detail}")
-    return {"groups": groups, "checked": int(len(has)), "unchecked": sorted(lh.loc[lh["event_stream_sha256"].isna(), "key"])}
+            detail = sorted({(k, float(c), s, n) for k, c, s, n in zip(
+                g["key"], g["event_stream_cutoff_s"], g["event_stream_sha256"], g["event_stream_n_events"])})
+            raise EventStreamMismatch(f"event stream differs within {dict(zip(by, keys))}: {detail}")
+    return {"groups": groups, "checked": int(len(has)), "unchecked": unchecked}
 
 
 def horizon_split(x: _Ctx, p1: dict) -> dict:
@@ -568,8 +666,11 @@ def horizon_split(x: _Ctx, p1: dict) -> dict:
     out["per_half"] = halves
     if not ok:
         return dict(out, computed=False, reason="a per-half arm class is not feasible")
-    early, _, _ = contrast([(+1, b), (-1, a)], cfg.level, half=0)
-    late, _, _ = contrast([(+1, b), (-1, a)], cfg.level, half=1)
+    try:
+        early, _, _ = contrast([(+1, b), (-1, a)], cfg.level, half=0)
+        late, _, _ = contrast([(+1, b), (-1, a)], cfg.level, half=1)
+    except RepMismatch as err:
+        return dict(out, computed=False, reason=str(err))
     d, reps, note = _four_arm_halves(a, b, cfg.level)
     sens = math.isfinite(d.value) and abs(d.value) >= cfg.m and math.isfinite(d.lo) and (d.lo > 0 or d.hi < 0)
     return dict(out, computed=True, L1_early=est_dict(early), L1_late=est_dict(late), delta=est_dict(d), reps=reps,
@@ -578,7 +679,9 @@ def horizon_split(x: _Ctx, p1: dict) -> dict:
 
 def _four_arm_halves(a: Arm, b: Arm, level: float):
     """δ = L₁,late − L₁,early with the four signed half-arm influence terms."""
-    reps = sorted(set(a.reps) & set(b.reps))
+    if set(a.reps) != set(b.reps):
+        raise RepMismatch(f"P1 arms' held-out reps differ: {sorted(a.reps)} vs {sorted(b.reps)}")
+    reps = sorted(a.reps)
     terms = []
     for s, arm, half in ((+1, b, 1), (-1, a, 1), (-1, b, 0), (+1, a, 0)):
         C, N, _ = arm.arrays(reps, half)
@@ -600,9 +703,18 @@ def _half_share(arm: Arm, i: int) -> Optional[dict]:
     return {role: float(np.mean(v)) for role, v in acc.items()} or None
 
 
+def all_lh_arms(x: _Ctx) -> List[Arm]:
+    """Every long-horizon (candidate, variant, h) of the grid, gate and secondary variants (V½,
+    V2, V1-od, V1-cd900, V1-nofb, V0-kill) at every hazard cell."""
+    keys = sorted({(c, v, float(h) if isinstance(h, (int, float)) else h)
+                   for c, v, h in zip(x.lh["candidate"], x.lh["variant"], x.lh["h"])}, key=lambda t: (str(t[2]), t[1], t[0]))
+    return [x.arm(c, v, h) for c, v, h in keys]
+
+
 def spot_degraded(x: _Ctx, arms: Sequence[Arm]) -> List[dict]:
     """"Spot-degraded" (§3.5.3): realized share < 0.9 × configured, per role, on the mean of the
-    arm's held-out runs' `fleet_mix` realized shares (runs with a null share are skipped)."""
+    arm's held-out runs' `fleet_mix` realized shares (runs with a null share are skipped). One
+    mark per (candidate, variant, h, role)."""
     out = []
     for a in arms:
         if not a.data:
@@ -620,7 +732,7 @@ def spot_degraded(x: _Ctx, arms: Sequence[Arm]) -> List[dict]:
             if c <= 0 or role not in real:
                 continue
             mean = float(np.mean(real[role]))
-            out.append({"candidate": a.candidate, "variant": a.variant, "role": role, "configured": c,
+            out.append({"candidate": a.candidate, "variant": a.variant, "h": a.h, "role": role, "configured": c,
                         "realized_mean": mean, "degraded": mean < x.cfg.degraded_frac * c})
     return out
 
@@ -652,8 +764,10 @@ def per_candidate(x: _Ctx) -> List[dict]:
                 continue
             ak = x.arm(c, k, h)
             rec = {"candidate": c, "variant": k, "class_base": a0.cls, "class": ak.cls}
-            if a0.data and ak.data:  # both passed arm rules 1–2 (data is attached only then)
-                reps = sorted(set(a0.reps) & set(ak.reps))
+            if a0.data and ak.data and set(a0.reps) != set(ak.reps):
+                rec["note"] = f"held-out reps differ ({sorted(a0.reps)} vs {sorted(ak.reps)}): not computed"
+            elif a0.data and ak.data:  # both passed arm rules 1–2 (data is attached only then)
+                reps = sorted(a0.reps)
                 Ca, Na, Ma = ak.arrays(reps)
                 Cb, Nb, Mb = a0.arrays(reps)
                 rec["dJ"] = est_dict(contrast_log_ratio_ci([(+1, Ca, Na), (-1, Cb, Nb)], cfg.level))
@@ -666,6 +780,12 @@ def _frozen_check(x: _Ctx, frozen: Optional[dict]) -> None:
     if not frozen:
         return
     bad = []
+    only_frozen = sorted(set(frozen) - set(x.selectors))
+    only_data = sorted(set(x.selectors) - set(frozen))
+    if only_frozen:
+        bad.append(f"selectors frozen but absent from this analysis: {only_frozen}")
+    if only_data:
+        bad.append(f"selectors in this analysis but not frozen: {only_data}")
     for name, (status, chosen) in frozen.items():
         s = x.selectors.get(name)
         if s is None:
@@ -681,7 +801,7 @@ def analyze(grid: pd.DataFrame, cfg: Optional[Config] = None, *, frozen: Optiona
     """Runs every §6.3–6.4 rule on a planned grid. ``frozen``: the base analysis's
     ``selection`` (extension recompute; any difference raises `SelectionMismatch`)."""
     cfg = cfg or Config()
-    stream = event_stream_check(grid)
+    stream = event_stream_check(grid, allow_unchecked=cfg.allow_unchecked_digests)
     x = _Ctx(grid, cfg)
     p1 = evaluate_p1(x, cfg.alt)
     p2 = evaluate_p2(x)
@@ -691,7 +811,8 @@ def analyze(grid: pd.DataFrame, cfg: Optional[Config] = None, *, frozen: Optiona
     sec = {k: evaluate_p1(x, k, secondary=True) for k in cfg.secondary if len(x.lh_at(cfg.gate_h).query("variant == @k"))}
     _frozen_check(x, frozen)
     fired = {"P1": p1["fired"], "P2": p2["fired"], "F-Q": fq["fired"], "F-B": fb["fired"]}
-    gate_arms = [a for (c, v, h, reps), a in x.arms.items() if reps is None and v != "ff"]
+    pc = per_candidate(x)
+    marks = spot_degraded(x, all_lh_arms(x))
     return {
         "label": FINITE_HORIZON_LABEL,
         "config": {"gate_h": cfg.gate_h, "base": cfg.base, "alt": cfg.alt, "q_min": cfg.q_min, "level": cfg.level,
@@ -710,7 +831,7 @@ def analyze(grid: pd.DataFrame, cfg: Optional[Config] = None, *, frozen: Optiona
         "extension": extension_rule(p1, p2, cfg.m) if not frozen else {"extend": False, "reasons": [],
                                                                          "runs": "already extended (once)"},
         "horizon": horizon_split(x, p1),
-        "secondary": {"P1_by_variant": sec, "per_candidate": per_candidate(x)},
-        "spot_degraded": spot_degraded(x, gate_arms),
+        "secondary": {"P1_by_variant": sec, "per_candidate": pc},
+        "spot_degraded": marks,
         "residuals": residuals(grid),
     }

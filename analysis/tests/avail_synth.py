@@ -27,6 +27,14 @@ def describe(line: dict, meta: dict) -> dict:
     return {"variant": meta["t_variant"], "h": meta["t_h"], "spot_fraction": sf, "spot_by_role": {"aggregated": sf}}
 
 
+def fleet_class_by_sf(cand: str, sf) -> str:
+    """Test-only classification of the synthetic candidates (A 1.0, B 0.2, C 0.5, OD 0.0). The
+    analysis itself never classifies by share (avail_grid.fleet_classes_from_candidates)."""
+    if sf is None:
+        raise AG.FleetClassError(f"{cand}: no spot fraction")
+    return {0.0: "on_demand", 1.0: "full_spot", 0.5: "spot_fraction_0.5"}.get(float(sf), "on_demand_base")
+
+
 def split_of(rep: int) -> str:
     return "selection" if rep < 3 else "heldout"
 
@@ -136,7 +144,8 @@ class Exp:
     def grid(self, root: Path, ext_dir: bool = False, fleet_class=None) -> pd.DataFrame:
         dirs, runs, led = self.write(root, ext_dir)
         plan = AG.load_plan_lines(dirs)
-        units = AG.build_units(plan, AG.read_latest_index(runs), describe=describe, fleet_class=fleet_class)
+        units = AG.build_units(plan, AG.read_latest_index(runs), describe=describe,
+                               fleet_class=fleet_class or fleet_class_by_sf)
         return AG.attach_values(units, led)
 
 

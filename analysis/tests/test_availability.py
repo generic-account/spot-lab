@@ -146,7 +146,7 @@ def test_plan_dedup_latest_index_and_states(tmp_path):
     dirs, runs, led = e.write(tmp_path, ext_dir=True)
     plan = AG.load_plan_lines(dirs)
     assert len(plan) == len(e.units)  # base lines repeated in the extension plan are deduplicated
-    units = AG.build_units(plan, AG.read_latest_index(runs), describe=T.describe)
+    units = AG.build_units(plan, AG.read_latest_index(runs), describe=T.describe, fleet_class=T.fleet_class_by_sf)
     st = dict(zip(units["key"], units["state"]))
     assert st["long_horizon:A:V1:10:3"] == "missing" and st["long_horizon:A:V1:10:4"] == "ok"
     assert st["long_horizon:A:V1:10:9"] == "ok"
@@ -177,7 +177,8 @@ def test_ok_unit_without_ledger_row_raises(tmp_path):
     e = T.Exp()
     e.arm("A", "V0", 10.0, reps=(0,))
     dirs, runs, led = e.write(tmp_path)
-    units = AG.build_units(AG.load_plan_lines(dirs), AG.read_latest_index(runs), describe=T.describe)
+    units = AG.build_units(AG.load_plan_lines(dirs), AG.read_latest_index(runs), describe=T.describe,
+                           fleet_class=T.fleet_class_by_sf)
     with pytest.raises(KeyError):
         AG.attach_values(units, led.iloc[0:0])
 
@@ -202,8 +203,61 @@ def test_describe_from_config_variants(tmp_path):
     line = {"planner_key": "k", "status": "planned", "toml": "runs/k.toml", "_plan_dir": str(tmp_path),
             "meta": {"mode": "long_horizon", "rep": 3, "split": "heldout", "candidate_key": "A", "cell": "c",
                      "ff_cell": "f"}}
+    with pytest.raises(FileNotFoundError):  # no candidates.parquet, no mapping: no share-based guess
+        AG.build_units({"k": line}, {"k": {"status": "ok"}})
+    pd.DataFrame([{"candidate_key": "A", "fleet_n": 2, "aggregated_spot_count": 2, "n_min_interactive": 2}]
+                 ).to_parquet(tmp_path / "candidates.parquet")
     u = AG.build_units({"k": line}, {"k": {"status": "ok"}})
     assert (u.loc[0, "variant"], u.loc[0, "h"], u.loc[0, "fleet_class"]) == ("V0", 3.0, "full_spot")
+    # An explicit mapping must cover every candidate.
+    with pytest.raises(AG.FleetClassError):
+        AG.build_units({"k": line}, {"k": {"status": "ok"}}, fleet_class={"B": "full_spot"})
+
+
+# --- review C1: fleet class from the integer spot count, never the share
+def test_fleet_class_from_candidates_g7e_spot_fraction_half():
+    # g7e.24xlarge TP4: N = 17, N_min = 16. spot_fraction 0.5 realizes 9/17 = 0.529 (round half away).
+    df = pd.DataFrame([
+        {"candidate_key": "g-full", "fleet_n": 17, "aggregated_spot_count": 17, "n_min_interactive": 16},
+        {"candidate_key": "g-odb", "fleet_n": 17, "aggregated_spot_count": 1, "n_min_interactive": 16},
+        {"candidate_key": "g-half", "fleet_n": 17, "aggregated_spot_count": 9, "n_min_interactive": 16},
+        {"candidate_key": "g-od", "fleet_n": 16, "aggregated_spot_count": 0, "n_min_interactive": 16},
+        {"candidate_key": "p-half", "fleet_n": 4, "aggregated_spot_count": 2, "n_min_interactive": 3},
+    ])
+    fc = AG.fleet_classes_from_candidates(df)
+    assert fc == {"g-full": "full_spot", "g-odb": "on_demand_base", "g-half": "spot_fraction_0.5",
+                  "g-od": "on_demand", "p-half": "spot_fraction_0.5"}
+    # Ambiguous: N = 4, N_min = 2 → on_demand_base spot = 2 = round(0.5·4).
+    amb = pd.DataFrame([{"candidate_key": "x", "fleet_n": 4, "aggregated_spot_count": 2, "n_min_interactive": 2}])
+    with pytest.raises(AG.FleetClassError):
+        AG.fleet_classes_from_candidates(amb)
+    # Unmatched count raises too (no "anything else is on_demand_base" fallback).
+    un = pd.DataFrame([{"candidate_key": "y", "fleet_n": 17, "aggregated_spot_count": 5, "n_min_interactive": 16}])
+    with pytest.raises(AG.FleetClassError):
+        AG.fleet_classes_from_candidates(un)
+    # P/D rows have no aggregated count: explicit mapping required.
+    pdr = pd.DataFrame([{"candidate_key": "z", "fleet_n": 1, "prefill_spot_count": 1, "decode_spot_count": 1}])
+    with pytest.raises(AG.FleetClassError):
+        AG.fleet_classes_from_candidates(pdr)
+
+
+# --- review C2: the V0-kill bridge is its own variant
+def test_variant_v0_kill_bridge():
+    v = lambda cfg: AG.describe_from_config(cfg, {"mode": "long_horizon"})["variant"]  # noqa: E731
+    env0 = {"availability": "always"}
+    assert v({"environment": env0, "candidate": {"policy": "overprovision_fallback", "replace_at": "notice"}}) == "V0"
+    assert v({"environment": env0, "candidate": {"policy": "overprovision_fallback", "replace_at": "kill"}}) == "V0-kill"
+    assert v({"environment": env0, "candidate": {"policy": "overprovision_fallback"}}) == "V0-kill"  # legacy OPF
+    assert v({"environment": env0, "candidate": {"policy": "drain"}}) == "V0"
+    with pytest.raises(ValueError):
+        v({"environment": env0, "candidate": {"policy": "overprovision_fallback", "replace_at": "never"}})
+
+
+# --- review minor 3: P/D candidates have no single spot fraction
+def test_spot_fraction_single_role_only():
+    pdc = {"candidate": {"prefill": {"replicas": 8, "spot_fraction": 1.0}, "decode": {"replicas": 2, "spot_fraction": 0.5}}}
+    d = AG.describe_from_config(pdc, {"mode": "long_horizon"})
+    assert d["spot_fraction"] is None and d["spot_by_role"] == {"prefill": 1.0, "decode": 0.5}
 
 
 # ------------------------------------------------------------------------------ selectors
@@ -400,9 +454,19 @@ def test_fb_none_confirmation_comparator_and_non_monotone(tmp_path):
     ob = t["on_demand_base"]["10"]
     assert ob["V0"]["class"] == "infeasible" and "every eligible" in ob["V0"]["reason"]
     assert ob["V1"]["class"] == "unresolved" and "without held-out confirmation" in ob["V1"]["reason"]
-    assert t["spot_fraction_0.5"]["10"]["V0"]["reason"] == "no eligible candidate"
-    assert fb["status"] == "not_fired"  # on_demand_base differs only as infeasible vs unresolved: no firing
+    # No spot_fraction_0.5 candidate is planned at all: an empty universe fails closed (review M1).
+    assert t["spot_fraction_0.5"]["10"]["V0"]["reason"] == "selector incomplete"
+    assert fb["status"] == "incomplete"  # on_demand_base differs only as infeasible vs unresolved: no firing
     assert all(d["sigma"] != "on_demand_base" for d in fb["differences"])
+
+
+def test_fb_class_with_no_eligible_candidate_is_unresolved(tmp_path):
+    e = T.standard()
+    for u in e.units:  # C (the only spot_fraction_0.5) has an infeasible V0 selection run → ineligible
+        if u["cand"] == "C" and u["variant"] == "V0" and u["rep"] == 0:
+            u["state"] = "completed_infeasible"
+    d = R.analyze(e.grid(tmp_path))["F-B"]["table"]["spot_fraction_0.5"]["10"]["V0"]
+    assert d["class"] == "unresolved" and not d["incomplete"]
 
 
 def test_fb_comparator_must_be_feasible(tmp_path):
@@ -477,9 +541,23 @@ def test_event_stream_groups_by_cell_and_reports_unchecked(tmp_path):
         if u["h"] == 3.0:
             u["digest"] = f"h3-r{u['rep']}"
     g = e.grid(tmp_path)
+    assert R.event_stream_check(g)["unchecked"] == []
     g.loc[g["key"] == "long_horizon:A:V0:10:4", "event_stream_sha256"] = None
-    out = R.event_stream_check(g)
+    # review M3: a missing digest fails closed unless explicitly allowed.
+    with pytest.raises(R.EventStreamMismatch, match="without an event-stream digest"):
+        R.event_stream_check(g)
+    out = R.event_stream_check(g, allow_unchecked=True)
     assert out["unchecked"] == ["long_horizon:A:V0:10:4"] and out["groups"] == 18
+    with pytest.raises(R.EventStreamMismatch):
+        R.analyze(g)
+    assert R.analyze(g, R.Config(allow_unchecked_digests=True))["event_stream"]["unchecked"]
+
+
+def test_event_stream_different_cutoff_in_one_group_raises(tmp_path):
+    g = T.standard().grid(tmp_path)
+    g.loc[g["key"] == "long_horizon:B:V1:10:5", "event_stream_cutoff_s"] = 40000.0
+    with pytest.raises(R.EventStreamMismatch, match="differs"):
+        R.event_stream_check(g)
 
 
 # ------------------------------------------------------------------------------ early / late
@@ -520,7 +598,7 @@ def test_spot_degraded_marks_and_residuals(tmp_path):
     deg = [d for d in res["spot_degraded"] if d["degraded"]]
     assert [(d["candidate"], d["variant"]) for d in deg] == [("B", "V1")]
     assert res["residuals"]["n_runs"] == 54 and res["residuals"]["max_abs"] == 0.0
-    assert "B V1 aggregated: realized 0.100 < 0.9 × 0.200" in REP.render(res)
+    assert "B V1 h = 10 aggregated: realized 0.100 < 0.9 × 0.200" in REP.render(res)
 
 
 def test_cli_writes_json_and_markdown(tmp_path, monkeypatch):
@@ -535,3 +613,168 @@ def test_cli_writes_json_and_markdown(tmp_path, monkeypatch):
     assert res["trigger"]["v4"] and "finite-horizon pilot" in (out / "availability.md").read_text()
     assert CLI.main(["availability", str(tmp_path / "x" / "runs"), "--plan", str(tmp_path / "x" / "plan"),
                      "--out", str(tmp_path / "o2"), "--frozen", str(out / "availability.json")]) == 0
+
+
+# ============================================================================== review regressions
+def _drop(e, pred):
+    e.units = [u for u in e.units if not pred(u)]
+    return e
+
+
+def test_review_m1_universe_candidate_absent_from_scope_is_incomplete(tmp_path):
+    # C planned under V0 only: c_F,V1 must be incomplete (not silently ranging over A, B).
+    e = _drop(T.standard(), lambda u: u["cand"] == "C" and u["variant"] == "V1")
+    res = R.analyze(e.grid(tmp_path / "a"))
+    s1 = res["selectors"]["c_F/V1@h=10"]
+    assert s1["status"] == "incomplete" and "C" in s1["missing"]
+    assert res["P1"]["status"] == "incomplete" and res["P2"]["status"] == "incomplete"
+    # Candidate planned under V1 only: also part of the universe (base ∪ alt), so c_F,V0 is incomplete.
+    e = _drop(T.standard(), lambda u: u["cand"] == "C" and u["variant"] == "V0")
+    res = R.analyze(e.grid(tmp_path / "b"))
+    assert res["selectors"]["c_F/V0@h=10"]["status"] == "incomplete"
+    # Failure-free plan of a gate candidate absent: c_A incomplete.
+    e = _drop(T.standard(), lambda u: u["cand"] == "B" and u["mode"] == "failure_free")
+    assert R.analyze(e.grid(tmp_path / "c"))["selectors"]["c_A@h=10"]["status"] == "incomplete"
+    # A pre-declared F-B cell with no plan is unresolved and incomplete, not skipped.
+    fb = R.analyze(T.standard().grid(tmp_path / "d"))["F-B"]
+    cell = fb["table"]["full_spot"]["3"]["V0"]
+    assert cell["class"] == "unresolved" and cell["incomplete"]
+    assert fb["status"] in ("incomplete", "fired")
+    # Empty universe: incomplete.
+    assert R.select("x", T.standard().grid(tmp_path / "e").iloc[0:0], [], []).status == "incomplete"
+
+
+def test_review_m2_rep_subset_and_mismatch_fail_closed(tmp_path):
+    g = T.standard().grid(tmp_path)
+    x = R._Ctx(g, R.Config())
+    # A requested rep that is not planned: missing (not a silently smaller pool).
+    a = x.arm("OD", "ff", 10.0, reps=(3, 4, 99))
+    assert a.cls == "missing" and "99" in a.reason
+    # Different rep sets: contrast raises, rules go incomplete.
+    a0, a1 = x.arm("A", "V0", 10.0), x.arm("A", "V1", 10.0)
+    short = R.Arm("A", "V1", 10.0, "feasible", reps=a1.reps[:-1], data=a1.data)
+    with pytest.raises(R.RepMismatch):
+        R.contrast([(+1, short), (-1, a0)], 0.9)
+    e2 = _drop(T.standard(), lambda u: u["cand"] == "A" and u["variant"] == "V1" and u["rep"] == 8)
+    res = R.analyze(e2.grid(tmp_path / "b"))
+    assert res["P1"]["status"] == "incomplete" and "reps differ" in res["P1"]["reason"]
+    assert not res["P1"]["fired"] and res["P2"]["status"] == "incomplete"
+
+
+def test_review_m4_unsupported_removal_and_partial_unsupported_arm(tmp_path):
+    # A long-horizon unit of A unsupported at h = 10: A is removed from c_A too.
+    e = T.standard()
+    for u in e.units:
+        if u["cand"] == "A" and u["variant"] == "V1" and u["rep"] == 5:
+            u["state"] = "unsupported"
+    res = R.analyze(e.grid(tmp_path))
+    sA = res["selectors"]["c_A@h=10"]
+    assert "A" in sA["removed"] and sA["chosen"] != "A"
+    assert "A" in res["selectors"]["c_F/V0@h=10"]["removed"]
+    # A partially unsupported arm is unsupported as a whole (other reps are never pooled alone).
+    x = R._Ctx(e.grid(tmp_path / "b"), R.Config())
+    arm = x.arm("A", "V1", 10.0)
+    assert arm.cls == "unsupported" and "long_horizon:A:V1:10:5" in arm.reason and not arm.data
+
+
+def test_review_m6_spot_degraded_per_h_and_secondary_variants(tmp_path):
+    e = T.standard(hs=(3.0, 10.0))
+    e.arm("B", "V1-od", 10.0, sf=0.2, share=0.05)
+    for u in e.units:
+        if u["cand"] == "B" and u["variant"] == "V1" and u["h"] == 3.0:
+            u["share"] = 0.1
+    res = R.analyze(e.grid(tmp_path))
+    deg = sorted((d["candidate"], d["variant"], d["h"]) for d in res["spot_degraded"] if d["degraded"])
+    assert deg == [("B", "V1", 3.0), ("B", "V1-od", 10.0)]
+    md = REP.render(res)
+    assert "B V1 h = 3 aggregated" in md and "B V1-od h = 10 aggregated" in md
+
+
+def _dc_exp(a_v1_ho: dict, b_v1_ho: dict) -> "T.Exp":
+    e = T.Exp()
+    e.ff("A")
+    e.ff("B")
+    e.arm("A", "V0", 10.0, cost=100.0)
+    e.arm("B", "V0", 10.0, cost=120.0, sf=0.2)
+    e.arm("A", "V1", 10.0, cost=160.0, reps=SEL)
+    e.arm("A", "V1", 10.0, reps=HO, **a_v1_ho)
+    e.arm("B", "V1", 10.0, cost=130.0, sf=0.2, reps=SEL)
+    e.arm("B", "V1", 10.0, sf=0.2, reps=HO, **b_v1_ho)
+    return e
+
+
+def test_review_minor1_decision_change_one_sided_and_target_feasible(tmp_path):
+    # Negative S at a tier (c_F,V0 cheaper under V1 on held-out): reversal, not claimed.
+    dc = R.analyze(_dc_exp({"cost": 100.0}, {"cost": 160.0}).grid(tmp_path / "a"))["decision_change"]
+    assert dc["c_F,V1"] == "B" and dc["switching_cost"]["value"] < 0
+    assert not dc["claimed"] and dc["reversal"]
+    # heldout_infeasible (c_F,V0, V1) needs (c_F,V1, V1) feasible.
+    dc = R.analyze(_dc_exp({"kind": "infeasible"}, {"kind": "unresolved"}).grid(tmp_path / "b"))["decision_change"]
+    assert dc["arms"] == {"A": "heldout_infeasible", "B": "feasibility_unresolved"} and not dc["claimed"]
+    dc = R.analyze(_dc_exp({"kind": "infeasible"}, {"cost": 130.0}).grid(tmp_path / "c"))["decision_change"]
+    assert dc["claimed"]
+
+
+def test_review_minor2_nan_in_ok_unit_raises_and_ledger_status_checked(tmp_path):
+    g = T.standard().grid(tmp_path)
+    bad = g.copy()
+    bad.loc[bad["key"] == "failure_free:A:ff:0:1", "N"] = math.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        R.analyze(bad)
+    bad = g.copy()
+    bad.loc[bad["key"] == "long_horizon:A:V0:10:4", "C"] = math.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        R.analyze(bad)
+    e = T.Exp()
+    e.arm("A", "V0", 10.0, reps=(0,))
+    dirs, runs, led = e.write(tmp_path / "s")
+    units = AG.build_units(AG.load_plan_lines(dirs), AG.read_latest_index(runs), describe=T.describe,
+                           fleet_class=T.fleet_class_by_sf)
+    with pytest.raises(ValueError, match="ledger row status"):
+        AG.attach_values(units, led.assign(status="error"))
+
+
+def test_review_minor4_ledger_meta_merged_over_plan_dirs(tmp_path):
+    from analysis import ledger as L
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    (a / "plan.jsonl").write_text(json.dumps({"planner_key": "k1", "meta": {"rep": 0}}) + "\n")
+    (b / "plan.jsonl").write_text(json.dumps({"planner_key": "k1", "meta": {"rep": 0, "x": 1}}) + "\n"
+                                  + json.dumps({"planner_key": "k9", "meta": {"rep": 9}}) + "\n")
+    assert L.plan_meta([a, b]) == {"k1": {"rep": 0}, "k9": {"rep": 9}}
+    assert L.plan_meta([tmp_path / "none"]) is None
+
+
+def test_review_minor5_contrast_nan_for_nan_or_negative_sums():
+    e = contrast_log_ratio_ci([(+1, [1.0, -5.0], [1.0, 1.0]), (-1, [1.0, 1.0], [1.0, 1.0])])
+    assert math.isnan(e.value) and math.isnan(e.lo)
+    e = contrast_log_ratio_ci([(+1, [1.0, math.nan], [1.0, 1.0]), (-1, [1.0, 1.0], [1.0, 1.0])])
+    assert math.isnan(e.value)
+    e = contrast_log_ratio_ci([(+1, [0.0, 0.0], [1.0, 1.0]), (-1, [1.0, 1.0], [1.0, 1.0])])
+    assert e.value == -math.inf and math.isnan(e.lo)
+
+
+def test_review_minor7_fb_n_per_cell_and_frozen_set_drift(tmp_path):
+    e = T.standard(hs=(3.0, 10.0, 30.0))
+    for c, sf, k in (("A", 1.0, 1.0), ("B", 0.2, 1.2), ("C", 0.5, 1.4)):
+        e.arm(c, "V0", 10.0, cost=100.0 * k, sf=sf, reps=(9, 10, 11, 12), ext=True)
+        e.arm(c, "V1", 10.0, cost=110.0 * k, sf=sf, reps=(9, 10, 11, 12), ext=True)
+    for c, sf, k in (("A", 1.0, 0.8), ("B", 0.2, 0.9), ("C", 0.5, 1.0)):
+        e.ff(c, cost=100.0 * k, sf=sf, reps=(9, 10, 11, 12), ext=True)
+    e.ff("OD", reps=(9, 10, 11, 12), cost=150.0, sf=0.0, ext=True)
+    res = R.analyze(e.grid(tmp_path / "a", ext_dir=True))
+    fb = res["F-B"]
+    assert fb["n_by_h"] == {"3": [6], "10": [10], "30": [6]} and fb["n_differs_across_h"]
+    md = REP.render(res)
+    assert "different n" in md and "n = 6" in md and "n = 10" in md
+    # Frozen selection drift in both directions raises.
+    base = R.analyze(T.standard(hs=(3.0, 10.0, 30.0)).grid(tmp_path / "b"))
+    frozen = dict(base["selection"])
+    with pytest.raises(R.SelectionMismatch, match="absent from this analysis"):
+        R.analyze(T.standard(hs=(3.0, 10.0, 30.0)).grid(tmp_path / "c"),
+                  frozen=dict(frozen, **{"c_F/V9@h=10": ["chosen", "A"]}))
+    with pytest.raises(R.SelectionMismatch, match="not frozen"):
+        R.analyze(T.standard(hs=(3.0, 10.0, 30.0)).grid(tmp_path / "d"),
+                  frozen={k: v for k, v in frozen.items() if not k.startswith("c_OD")})

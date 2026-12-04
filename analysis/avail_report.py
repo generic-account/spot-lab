@@ -22,6 +22,10 @@ def _f(x, nd=4) -> str:
     return str(x)
 
 
+def _hstr(h) -> str:
+    return f"{float(h):g}" if isinstance(h, (int, float)) else str(h)
+
+
 def fmt_log(e: Optional[dict]) -> str:
     """A log-ratio estimate with its 90% CI and the implied percentage change."""
     if not e:
@@ -95,9 +99,15 @@ def render(res: dict) -> str:
             for hk in sorted(by_h, key=float):
                 d = by_h[hk]
                 cell = lambda v: v["class"] + (f" (B = {fmt_log(v.get('B'))})" if v.get("B") else "") + \
+                    f", n = {v['n'] if v.get('n') is not None else '–'}" + \
                     (f" – {v['reason']}" if v["class"] == "unresolved" and v.get("reason") else "")  # noqa: E731
                 out.append(f"| {sigma} | {hk} | {cell(d[cfg['base']])} | {cell(d[cfg['alt']])} |")
         out.append("")
+        if fb.get("n_differs_across_h"):
+            out.append("**Note: classes at different h rest on different n** (" + "; ".join(
+                f"h = {hk}: n = {', '.join(str(n) for n in ns)}"
+                for hk, ns in sorted(fb["n_by_h"].items(), key=lambda t: float(t[0])))
+                + "; §6.3: after the extension only h = 10 has reps 9–12).")
         if fb["crossings"]:
             out.append("Crossing brackets: " + "; ".join(
                 f"{x['sigma']} {x['variant']}: {x['from']} → {x['to']} between h = {x['between_h'][0]:g} and "
@@ -110,7 +120,8 @@ def render(res: dict) -> str:
     dc = res["decision_change"]
     out += ["### Decision-change claim (F2)", "",
             ("Claimed: " if dc["claimed"] else "Not claimed: ") + dc.get("reason", "")
-            + (f"; S = {fmt_log(dc['switching_cost'])}, tier {dc['tier']}" if dc.get("switching_cost") else "") + ".", ""]
+            + (f"; S = {fmt_log(dc['switching_cost'])}, tier {dc['tier']}" if dc.get("switching_cost") else "")
+            + (" (incomplete; rerun once)" if dc.get("incomplete") else "") + ".", ""]
     ex = res["extension"]
     out += ["### Extension rule (pre-declared, once)", "",
             ("Extend: " + "; ".join(ex["reasons"]) + f". Runs: {ex['runs']}." if ex["extend"]
@@ -137,7 +148,7 @@ def render(res: dict) -> str:
         out.append("")
     deg = [d for d in res["spot_degraded"] if d["degraded"]]
     out += ["### Spot-degraded arms", "",
-            ("; ".join(f"{d['candidate']} {d['variant']} {d['role']}: realized {d['realized_mean']:.3f} < 0.9 × "
+            ("; ".join(f"{d['candidate']} {d['variant']} h = {_hstr(d['h'])} {d['role']}: realized {d['realized_mean']:.3f} < 0.9 × "
                        f"{d['configured']:.3f}" for d in deg) if deg else "None (realized share ≥ 0.9 × configured).")
             , ""]
     rs = res["residuals"]

@@ -1091,6 +1091,17 @@ def validate_availability_blocks(summary: dict, instance_events: Sequence[dict],
                         exp = {x: c[f"{x}_{s}"] for x in WINDOW_OUTCOMES}
                         if got != exp:
                             errs.append(f"{w}: {s}-scope outcome counts {exp} != pool_event rows {got}")
+            # The converse of invariants 2 and 3: a pool with window-scoped pool events or with
+            # window refusals must have a per_pool entry (it cannot be dropped silently).
+            per_pool = avail["per_pool"]
+            for pool, pc in sorted((summary.get("per_pool") or {}).items()):
+                pe = (pc or {}).get("pool_events", 0) if isinstance(pc, dict) else 0
+                if _num(pe) and pe > 0 and pool not in per_pool:
+                    errs.append(f"summary.availability.per_pool: missing pool {pool} "
+                                f"(summary.per_pool.pool_events = {pe})")
+            for pool in sorted(p for p in refusals if isinstance(p, str) and p not in per_pool):
+                errs.append(f"summary.availability.per_pool: missing pool {pool} "
+                            f"({len(refusals[pool])} launch_unavailable rows with reason window)")
             if es_ok and _int(es["n_events"]):  # invariant 5
                 if es["n_events"] < sum_events_window or (t_warm == 0 and es["n_events"] != sum_events_window):
                     errs.append(f"invariant 5: event_stream.n_events {es['n_events']} vs Σ events_window "
