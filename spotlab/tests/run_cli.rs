@@ -408,7 +408,8 @@ fn try_run(cfg: &Path, out: &Path) -> bool {
 
 /// Availability WP R2 (docs/design/availability.md §4.1, §4.4): episode windows from the params
 /// fixture (sha-checked) and OPF `[policy]` keys end to end; the manifest records the episode
-/// resolution and the OPF parameters only when given; what R3 / R4 implement is refused.
+/// resolution and the OPF parameters only when given; R3's probe and outputs run; what R4
+/// implements is refused.
 #[test]
 fn availability_params_and_opf_keys_in_manifest() {
     let dir = tmp("avail-r2");
@@ -448,15 +449,31 @@ fn availability_params_and_opf_keys_in_manifest() {
     assert!(m["components"].get("opf").is_none());
     assert!(m["components"]["availability"].get("episodes").is_none());
 
-    // Refused: sha mismatch; probe_s = 180 (R3); [outputs] (R3); spothedge (R4).
-    let bad_sha = ok_unavail.replace("b9cb", "09cb");
+    // R3: the refusal probe and every `[outputs]` flag run (availability.md §3.4, §5).
     let probe = ok_unavail.replace("probe_s = \"oracle\"", "probe_s = 180.0");
-    let outputs = format!("{opf_keys}\n[outputs]\nevent_digest = true");
+    let outputs = format!(
+        "{opf_keys}\n[outputs]\nfleet_mix = true\npolicy_notes = true\nevent_digest = true\nsubwindow_s = 3600.0"
+    );
+    let out = dir.join("r3");
+    run(&config_env(&dir, "overprovision_fallback", &env(&probe, &outputs)), &out);
+    let s = json(&out.join("summary.json"));
+    for k in ["availability", "fleet_mix", "event_stream", "subwindows"] {
+        assert!(s.get(k).is_some(), "summary.{k} missing");
+    }
+    assert_eq!(s["event_stream"]["version"], "pool_event_stream.v1");
+    assert!(s["fleet_mix"]["aggregated"]["rebalance"]["committed"].is_u64());
+    let insts = std::fs::read_to_string(out.join("instances.jsonl")).unwrap();
+    assert!(insts.lines().all(|l| l.contains("\"purpose\"")));
+    let legacy_s = json(&legacy.join("summary.json"));
+    for k in ["availability", "fleet_mix", "event_stream", "subwindows"] {
+        assert!(legacy_s.get(k).is_none(), "legacy summary.{k}");
+    }
+
+    // Refused: sha mismatch; spothedge (R4).
+    let bad_sha = ok_unavail.replace("b9cb", "09cb");
     let spothedge = opf_keys.replace("\"none\"", "\"spothedge\"");
     for (i, (u, p)) in [
         (bad_sha.as_str(), opf_keys),
-        (probe.as_str(), opf_keys),
-        (ok_unavail.as_str(), outputs.as_str()),
         (ok_unavail.as_str(), spothedge.as_str()),
     ]
     .into_iter()

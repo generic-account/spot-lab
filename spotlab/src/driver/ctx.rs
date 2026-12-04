@@ -10,8 +10,8 @@ use inference_lab::simulation::WorkerId;
 use serde_json::json;
 use spotlab_core::{
     Ctx, Endpoint, InstanceId, InstanceView, KeyNs, LaunchDecision, LaunchKey, LaunchOutcome,
-    LaunchRequest, Market, MigrationId, Phase, PoolKey, RequestId, RequestProgress, Role,
-    RunningView, Time, WorkerRef,
+    LaunchPurpose, LaunchRequest, Market, MigrationId, Phase, PolicyNote, PoolKey, RequestId,
+    RequestProgress, Role, RunningView, Time, UnavailReason, WorkerRef,
 };
 
 use super::buffer::Status;
@@ -30,6 +30,8 @@ pub struct LaunchAction {
     pub weights_resident: bool,
     /// `None` = now; `Some(t)` = scheduled.
     pub at: Option<Time>,
+    /// `LaunchRequest.purpose` (instrumentation; availability.md §3.5.3).
+    pub purpose: LaunchPurpose,
 }
 
 /// A deferred policy action.
@@ -52,6 +54,9 @@ pub enum Action {
     },
     CancelMigration(MigrationId),
     Evict(RequestId),
+    /// A typed OPF note (availability.md §3.5.3): an `opf_note` row when applied (with
+    /// `[outputs] policy_notes`); never a `policy_action` row.
+    Note(PolicyNote),
 }
 
 /// The context handed to a policy callback.
@@ -153,6 +158,8 @@ impl<'a> DriverCtx<'a> {
             queued: q,
             running: r,
             kv_used_frac: if n > 0 { kv / n as f64 } else { 0.0 },
+            launched_s: i.launched_s,
+            draining_since: i.draining_since,
         })
     }
 
@@ -319,16 +326,42 @@ impl Ctx for DriverCtx<'_> {
         let at = match decision {
             LaunchDecision::Now => None,
             LaunchDecision::At(t) => Some(spotlab_core::max_time(t, now)),
-            LaunchDecision::Unavailable { until, .. } => {
+            LaunchDecision::Unavailable { until, reason, window_event } => {
+                // availability.md §3.4: with `unavailable.params` the policy sees the probe time
+                // `now + probe_s`, never the true window end (`until_s`); else the true end.
+                let retry = match self.d.p.probe_s {
+                    Some(p) => {
+                        let r = now + p;
+                        if !(r.is_finite() && r > now) {
+                            self.errors.push(format!(
+                                "refusal probe now + probe_s = {r} does not advance past now {now}"
+                            ));
+                            return LaunchOutcome::Unavailable { until: f64::INFINITY };
+                        }
+                        r
+                    }
+                    None => until,
+                };
+                let reason_s = match reason {
+                    UnavailReason::Window => "window",
+                    UnavailReason::Cap => "cap",
+                    UnavailReason::LaunchDraw => "launch_draw",
+                    UnavailReason::OdInSpotWindow => "od_in_spot_window",
+                };
+                if reason == UnavailReason::Window {
+                    self.d.window_refusals.entry(pool.clone()).or_default().push(now);
+                }
                 let (cause, ev) = self.d.cause_of(self.subject);
                 self.d.event(
                     "launch_unavailable",
                     None,
                     ev,
                     json!({ "pool": pool.to_string(), "slot": slot, "attempt": attempt,
-                            "until_s": until, "cause_instance": cause.map(|c| c.0) }),
+                            "until_s": until, "cause_instance": cause.map(|c| c.0),
+                            "reason": reason_s, "window_event_id": window_event.map(|e| e.0),
+                            "retry_at_s": retry, "key_ns": key_ns.to_string() }),
                 );
-                return LaunchOutcome::Unavailable { until };
+                return LaunchOutcome::Unavailable { until: retry };
             }
         };
         self.d.slots.take(&pool, key_ns, slot);
@@ -343,6 +376,7 @@ impl Ctx for DriverCtx<'_> {
             standby: r.standby,
             weights_resident: r.weights_resident,
             at,
+            purpose: r.purpose,
         }));
         match at {
             None => LaunchOutcome::Launched(id),
@@ -369,12 +403,22 @@ impl Ctx for DriverCtx<'_> {
     }
 
     fn set_timer(&mut self, t: Time, tag: u64) {
-        if t < self.d.now {
+        // availability.md §3.5.3 (rev. 7): NaN passed the old `t < now` check; t == now stays
+        // accepted (legacy `hybrid.rs` arms `t.max(now)`).
+        if !t.is_finite() || t < self.d.now {
             self.errors
                 .push(format!("set_timer({t}) before now {}", self.d.now));
             return;
         }
         self.actions.push(Action::Timer(t, tag));
+    }
+
+    fn note(&mut self, n: PolicyNote) {
+        self.actions.push(Action::Note(n));
+    }
+
+    fn fail(&mut self, msg: String) {
+        self.errors.push(msg);
     }
 
     fn workers(&self, inst: InstanceId) -> Vec<WorkerRef> {

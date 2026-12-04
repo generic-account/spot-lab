@@ -10,8 +10,9 @@ use std::io::Write;
 use std::path::Path;
 
 use serde_json::{json, Value};
+use sha2::Digest;
 use spotlab_core::workload::sources::{SessionRecord, SessionStatus};
-use spotlab_core::{Bill, InstanceId, Time};
+use spotlab_core::{Bill, InstanceId, LaunchPurpose, LifecycleState, Market, PoolKey, Role, Time};
 
 use super::buffer::{LReq, Status};
 use super::config::SloConfig;
@@ -359,7 +360,6 @@ impl Driver {
         let mut instances = Vec::new();
         let day = 86400.0;
         let n_days = ((p.t_end - p.t_warm) / day).ceil().max(1.0) as usize;
-        let mut daily_cost = vec![0.0; n_days];
         let mut per_pool: BTreeMap<String, (f64, u64, u64)> = BTreeMap::new();
         for pk in &p.pool_universe {
             per_pool.insert(pk.to_string(), (0.0, 0, 0));
@@ -367,11 +367,6 @@ impl Driver {
         for i in self.insts.values() {
             let b = self.bill(i, window);
             bill.add(&b);
-            for (d, c) in daily_cost.iter_mut().enumerate() {
-                let w0 = p.t_warm + d as f64 * day;
-                let w1 = (w0 + day).min(p.t_end);
-                *c += self.bill(i, (w0, w1)).total;
-            }
             let pk = i.pool().to_string();
             let e = per_pool.entry(pk.clone()).or_insert((0.0, 0, 0));
             if let Some(run) = i.phys.timeline.running_at {
@@ -396,7 +391,7 @@ impl Driver {
                 Some((_, EndKind::ProviderKill)) => i.phys.timeline.age_at_end(),
                 _ => None,
             };
-            instances.push(json!({
+            let mut row = json!({
                 "id": i.id().0, "pool": pk, "zone": i.pool().zone, "role": i.role.to_string(),
                 "key_ns": i.key_ns().to_string(), "slot": i.phys.slot.slot,
                 "market": i.phys.market.to_string(), "standby": i.launched_standby,
@@ -412,7 +407,12 @@ impl Driver {
                 "promote_cause_event_id": i.promote_cause_event_id.map(|e| e.0),
                 "promote_cause_instance": i.promote_cause_instance.map(|c| c.0),
                 "bill": bill_json(&b), "il_workers": i.il_workers,
-            }));
+            });
+            // availability.md §5: only with `[outputs] fleet_mix` (legacy rows unchanged).
+            if p.avail_out.fleet_mix {
+                row["purpose"] = json!(i.purpose.as_str());
+            }
+            instances.push(row);
         }
         for (pool, ts) in &self.pool_event_times {
             let n = ts.iter().filter(|&&t| p.t_warm <= t && t < p.t_end).count() as u64;
@@ -501,8 +501,6 @@ impl Driver {
         let n_l = names.len();
         let mut n_slo = vec![0u64; n_l];
         let mut n_slo_turns = vec![0u64; n_l];
-        let mut daily_counted = vec![0u64; n_days];
-        let mut daily_slo = vec![vec![0u64; n_l]; n_days];
         let (mut n_counted, mut turns_counted, mut completed_units) = (0u64, 0u64, 0u64);
         let mut sessions = Vec::new();
         for u in &units {
@@ -541,13 +539,10 @@ impl Driver {
             if u.completed {
                 completed_units += 1;
             }
-            let d = (((u.start - p.t_warm) / day).floor().max(0.0) as usize).min(n_days - 1);
-            daily_counted[d] += 1;
             for k in 0..n_l {
                 n_slo_turns[k] += u.ok_turns[k];
                 if u.ok[k] {
                     n_slo[k] += 1;
-                    daily_slo[d][k] += 1;
                 }
             }
         }
@@ -567,8 +562,6 @@ impl Driver {
             if let Some(c) = self.provider.transfer.cost_usd(bytes, spotlab_core::PathClass::SameZone) {
                 bill.transfer += c;
                 bill.total += c;
-                let d = (((f.start - p.t_warm) / day) as usize).min(n_days - 1);
-                daily_cost[d] += c;
             }
         }
         // IL patch 8: delivered migrations' `rec` bytes, and the bytes aborted ones moved, priced
@@ -581,8 +574,6 @@ impl Driver {
             if let Some(c) = self.provider.transfer.cost_usd(bytes, spotlab_core::PathClass::SameZone) {
                 bill.transfer += c;
                 bill.total += c;
-                let d = (((t - p.t_warm) / day) as usize).min(n_days - 1);
-                daily_cost[d] += c;
             }
         }
         let transfer_cost = bill.transfer;
@@ -598,15 +589,17 @@ impl Driver {
             })
             .collect();
         let last_partial = (p.t_end - p.t_warm) % day != 0.0;
+        // `summary.daily` and `summary.subwindows` share one code path (availability.md §5).
+        let days = self.periods(day, n_days, &units);
         let daily: Vec<Value> = (0..n_days)
             .map(|d| {
                 let by: serde_json::Map<String, Value> = names
                     .iter()
                     .enumerate()
-                    .map(|(k, n)| (n.to_string(), json!(daily_slo[d][k])))
+                    .map(|(k, n)| (n.to_string(), json!(days.slo[d][k])))
                     .collect();
                 json!({ "day": d, "partial": d + 1 == n_days && last_partial,
-                        "cost": daily_cost[d], "n_counted": daily_counted[d], "n_slo": by })
+                        "cost": days.bills[d].total, "n_counted": days.counted[d], "n_slo": by })
             })
             .collect();
         let per_pool: serde_json::Map<String, Value> = per_pool
@@ -705,6 +698,54 @@ impl Driver {
         }
         s.insert("occupancy".into(), self.occupancy_json());
         s.insert("router".into(), self.router_json());
+        // availability.md §5 (outputs.v1, additive): absent at legacy defaults.
+        let sub = p.avail_out.subwindow_s.map(|dw| {
+            let n = ((p.t_end - p.t_warm) / dw).ceil().max(0.0) as usize;
+            (dw, n, self.periods(dw, n, &units))
+        });
+        if p.avail_out.details {
+            s.insert("availability".into(), self.availability_json());
+        }
+        if p.avail_out.fleet_mix {
+            let wins: Vec<(Time, Time)> = sub.as_ref().map_or_else(Vec::new, |(dw, n, _)| {
+                (0..*n)
+                    .map(|k| {
+                        let w0 = p.t_warm + k as f64 * dw;
+                        (w0, (w0 + dw).min(p.t_end))
+                    })
+                    .collect()
+            });
+            s.insert("fleet_mix".into(), self.fleet_mix_json(&wins));
+        }
+        if let Some((h, n)) = &self.digest {
+            let sha: String = h.clone().finalize().iter().map(|b| format!("{b:02x}")).collect();
+            s.insert(
+                "event_stream".into(),
+                json!({ "version": super::EVENT_STREAM_VERSION, "cutoff_s": p.t_end,
+                        "n_events": n, "sha256": sha }),
+            );
+        }
+        if let Some((dw, n, per)) = &sub {
+            let mut sum = 0.0;
+            let items: Vec<Value> = (0..*n)
+                .map(|k| {
+                    let w0 = p.t_warm + k as f64 * dw;
+                    let b = &per.bills[k];
+                    sum += b.total;
+                    let by: serde_json::Map<String, Value> = names
+                        .iter()
+                        .enumerate()
+                        .map(|(l, nm)| (nm.to_string(), json!(per.slo[k][l])))
+                        .collect();
+                    json!({ "k": k, "t0_s": w0, "t1_s": (w0 + dw).min(p.t_end), "cost": b.total,
+                            "bill": bill_json(b), "n_counted": per.counted[k], "n_slo": by })
+                })
+                .collect();
+            s.insert(
+                "subwindows".into(),
+                json!({ "subwindow_s": dw, "items": items, "residual_cost": cost - sum }),
+            );
+        }
         let instance_events = filter_instance_events(&self.events, &self.insts)
             .map(event_json)
             .collect();
@@ -748,6 +789,214 @@ impl Driver {
             sessions,
             flows,
         }
+    }
+
+    /// Per period w_k = [t_warm + kΔ, min(t_warm + (k+1)Δ, t_end)), k < n: instance bills
+    /// (every category, refunds included), weight-load transfer charged at flow start, migration
+    /// bytes at delivery or abort, and counted / SLO units by start. `summary.daily` (Δ = 1 day,
+    /// n ≥ 1) and `summary.subwindows` (availability.md §5). Summation order per period:
+    /// instances by id, then flows, then migrations (the legacy daily order).
+    pub(crate) fn periods(&self, delta: f64, n: usize, units: &[Unit]) -> Periods {
+        let p = &self.p;
+        let n_l = p.slos.len();
+        let mut out = Periods {
+            bills: vec![Bill::default(); n],
+            counted: vec![0; n],
+            slo: vec![vec![0; n_l]; n],
+        };
+        if n == 0 {
+            return out;
+        }
+        for i in self.insts.values() {
+            for (k, b) in out.bills.iter_mut().enumerate() {
+                let w0 = p.t_warm + k as f64 * delta;
+                let w1 = (w0 + delta).min(p.t_end);
+                b.add(&self.bill(i, (w0, w1)));
+            }
+        }
+        let mut charge = |t: Time, c: f64| {
+            let k = (((t - p.t_warm) / delta) as usize).min(n - 1);
+            out.bills[k].transfer += c;
+            out.bills[k].total += c;
+        };
+        for f in &self.flows {
+            if !(p.t_warm <= f.start && f.start < p.t_end) {
+                continue;
+            }
+            let bytes = match (f.cancelled, f.end) {
+                (true, _) => f.moved.unwrap_or(0),
+                (false, Some(_)) => f.bytes,
+                (false, None) => continue,
+            };
+            if let Some(c) = self.provider.transfer.cost_usd(bytes, spotlab_core::PathClass::SameZone) {
+                charge(f.start, c);
+            }
+        }
+        let ms = &self.mig_stats;
+        for &(t, bytes) in ms.delivered.iter().chain(&ms.aborted_moved) {
+            if !(p.t_warm <= t && t < p.t_end) {
+                continue;
+            }
+            if let Some(c) = self.provider.transfer.cost_usd(bytes, spotlab_core::PathClass::SameZone) {
+                charge(t, c);
+            }
+        }
+        for u in units.iter().filter(|u| u.counted) {
+            let k = (((u.start - p.t_warm) / delta).floor().max(0.0) as usize).min(n - 1);
+            out.counted[k] += 1;
+            for l in 0..n_l {
+                if u.ok[l] {
+                    out.slo[k][l] += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// `summary.availability` (availability.md §5): per pool (every `summary.per_pool` pool),
+    /// counters in the scopes `_window` = [t_warm, t_end) and `_run` = [0, sim_end] by event or
+    /// refusal time; `coverage_s` from the model's merged-union `CoverageTotals`.
+    fn availability_json(&self) -> Value {
+        let p = &self.p;
+        let sim_end = self.obs.sim_end.unwrap_or(self.now);
+        let mut pools: BTreeMap<String, PoolKey> = BTreeMap::new();
+        for pk in p
+            .pool_universe
+            .iter()
+            .chain(self.pool_event_times.keys())
+            .chain(self.window_outcomes.keys())
+            .chain(self.window_refusals.keys())
+        {
+            pools.insert(pk.to_string(), pk.clone());
+        }
+        let win = |t: Time| p.t_warm <= t && t < p.t_end;
+        let run = |t: Time| (0.0..=sim_end).contains(&t);
+        let per_pool: serde_json::Map<String, Value> = pools
+            .into_iter()
+            .map(|(name, pk)| {
+                let outs = self.window_outcomes.get(&pk).map_or(&[][..], |v| v.as_slice());
+                let refs = self.window_refusals.get(&pk).map_or(&[][..], |v| v.as_slice());
+                let count = |sc: &dyn Fn(Time) -> bool, w: Option<u8>| -> u64 {
+                    outs.iter().filter(|(t, o)| sc(*t) && w.is_none_or(|w| w == *o)).count() as u64
+                };
+                let cov = self.avail.coverage(&pk, sim_end);
+                let mut m = serde_json::Map::new();
+                for (sfx, sc) in [("window", &win as &dyn Fn(Time) -> bool), ("run", &run)] {
+                    m.insert(format!("events_{sfx}"), json!(count(sc, None)));
+                    m.insert(format!("opened_{sfx}"), json!(count(sc, Some(super::W_OPENED))));
+                    m.insert(format!("suppressed_{sfx}"), json!(count(sc, Some(super::W_SUPPRESSED))));
+                    m.insert(format!("not_triggered_{sfx}"), json!(count(sc, Some(super::W_NOT_TRIGGERED))));
+                    m.insert(format!("not_applicable_{sfx}"), json!(count(sc, Some(super::W_NOT_APPLICABLE))));
+                    m.insert(format!("refusals_{sfx}"), json!(refs.iter().filter(|t| sc(**t)).count()));
+                }
+                m.insert("coverage_s_window".into(), json!(cov.map_or(0.0, |c| c.coverage_s_window)));
+                m.insert("coverage_s_run".into(), json!(cov.map_or(0.0, |c| c.coverage_s_run)));
+                (name, Value::Object(m))
+            })
+            .collect();
+        json!({ "per_pool": per_pool })
+    }
+
+    /// `summary.fleet_mix` (availability.md §3.5.3 instrumentation, §5): per role, over
+    /// [t_warm, t_end) and each of `wins`.
+    fn fleet_mix_json(&self, wins: &[(Time, Time)]) -> Value {
+        let p = &self.p;
+        let mut roles: Vec<Role> = p.roles.iter().map(|r| r.role).collect();
+        roles.dedup();
+        let mut out = serde_json::Map::new();
+        for role in roles {
+            let segs: Vec<FleetSeg> = self
+                .insts
+                .values()
+                .filter(|i| i.role == role)
+                .flat_map(|i| self.fleet_segments(i))
+                .collect();
+            let n = f64::from(self.n_target.get(&role).copied().unwrap_or(0));
+            let measure = |lo: Time, hi: Time| -> Value {
+                let len = |f: &dyn Fn(&FleetSeg) -> bool| -> f64 {
+                    // Fold from +0.0: an empty f64 `sum()` is -0.0.
+                    segs.iter().filter(|s| f(s)).fold(0.0, |acc, s| acc + (s.b.min(hi) - s.a.max(lo)).max(0.0))
+                };
+                let den = len(&|s| s.serving);
+                let num = len(&|s| s.serving && s.spot);
+                let cover: Vec<(f64, f64)> = segs.iter().filter(|s| s.deficit).map(|s| (s.a, s.b)).collect();
+                json!({
+                    "realized_spot_share": if den > 0.0 { json!(num / den) } else { Value::Null },
+                    "od_fallback_instance_s": len(&|s| s.fallback),
+                    "deficit_s": integrate_deficit(n, &cover, lo, hi),
+                })
+            };
+            let mut m = measure(p.t_warm, p.t_end);
+            let counts = self.rebalance_counts.get(&role);
+            let c = |k: &str| counts.and_then(|c| c.get(k)).copied().unwrap_or(0);
+            let pd = self.policy.as_ref().map(|x| x.probe_deferrals(role)).unwrap_or_default();
+            m["rebalance"] = json!({
+                "prespin_started": c("prespin_started"), "committed": c("committed"),
+                "committed_od_terminated": c("committed_od_terminated"), "abandoned": c("abandoned"),
+                "drained": c("drained"), "drain_timeouts": c("drain_timeouts"),
+                "drain_interrupted": c("drain_interrupted"),
+                "adopted_as_recovery": c("adopted_as_recovery"),
+                "probe_deferred_deficit": pd.deficit, "probe_deferred_budget": pd.budget,
+            });
+            m["subwindows"] = wins
+                .iter()
+                .enumerate()
+                .map(|(k, &(lo, hi))| {
+                    let mut x = measure(lo, hi);
+                    x["k"] = json!(k);
+                    x
+                })
+                .collect();
+            out.insert(role.to_string(), m);
+        }
+        Value::Object(out)
+    }
+
+    /// Piecewise-constant `fleet_mix` indicators of one instance on `[a, b)` segments.
+    fn fleet_segments(&self, i: &Inst) -> Vec<FleetSeg> {
+        let end = i.end.map_or(f64::INFINITY, |e| e.0);
+        let owned = self.owned.get(&i.id()).map_or(&[][..], |v| v.as_slice());
+        let mut cuts: Vec<Time> = vec![i.launched_s, end];
+        cuts.extend(i.phys.timeline.transitions.iter().map(|x| x.0));
+        cuts.extend(i.noticed.map(|n| n.0));
+        cuts.extend(i.draining_since);
+        cuts.extend(i.promote_applied_s);
+        for &(a, b) in owned {
+            cuts.push(a);
+            cuts.extend(b);
+        }
+        cuts.retain(|t| !t.is_nan() && *t >= i.launched_s && *t <= end);
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup();
+        let tr = &i.phys.timeline.transitions;
+        let mut segs = Vec::new();
+        for w in cuts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if b <= a {
+                continue;
+            }
+            let state = tr.iter().rev().find(|x| x.0 <= a).map_or(LifecycleState::Pending, |x| x.1);
+            let active = !i.launched_standby || i.promote_applied_s.is_some_and(|t| a >= t);
+            let committed = i.noticed.is_none_or(|n| a < n.0) && i.draining_since.is_none_or(|d| a < d);
+            let is_owned = owned.iter().any(|&(x, y)| a >= x && y.is_none_or(|y| a < y));
+            let starting = matches!(
+                state,
+                LifecycleState::Pending
+                    | LifecycleState::Booting
+                    | LifecycleState::LoadingWeights
+                    | LifecycleState::Initializing
+                    | LifecycleState::Serving
+            );
+            segs.push(FleetSeg {
+                a,
+                b,
+                deficit: active && committed && !is_owned && (starting || state == LifecycleState::Standby),
+                serving: active && committed && state == LifecycleState::Serving,
+                spot: i.phys.market == Market::Spot,
+                fallback: i.purpose == LaunchPurpose::Fallback,
+            });
+        }
+        segs
     }
 
     /// Requests (turns) counted, released before `t` and not resolved by `t`.
@@ -984,6 +1233,54 @@ pub fn write_artifacts(
         write_jsonl_zst(&dir.join("flows.jsonl.zst"), &a.flows)?;
     }
     Ok(())
+}
+
+/// Per-period costs and units ([`Driver::periods`]).
+pub(crate) struct Periods {
+    pub bills: Vec<Bill>,
+    pub counted: Vec<u64>,
+    pub slo: Vec<Vec<u64>>,
+}
+
+/// One `[a, b)` segment of an instance's `fleet_mix` indicators (the instance is alive on it).
+struct FleetSeg {
+    a: Time,
+    b: Time,
+    /// Counts toward D(R)'s committed capacity (availability.md §3.5.3).
+    deficit: bool,
+    /// In the realized-spot-share denominator: active, `Serving`, no notice, not draining.
+    serving: bool,
+    spot: bool,
+    /// Launched as an on-demand fallback (`od_fallback_instance_s`).
+    fallback: bool,
+}
+
+/// ∫_{lo}^{hi} max(0, n − #{segments covering t}) dt.
+pub(crate) fn integrate_deficit(n: f64, segs: &[(f64, f64)], lo: Time, hi: Time) -> f64 {
+    if hi <= lo {
+        return 0.0;
+    }
+    let mut ev: Vec<(f64, i64)> = Vec::new();
+    for &(a, b) in segs {
+        let (a, b) = (a.max(lo), b.min(hi));
+        if b > a {
+            ev.push((a, 1));
+            ev.push((b, -1));
+        }
+    }
+    ev.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+    let (mut t, mut c, mut acc) = (lo, 0i64, 0.0);
+    for (x, d) in ev {
+        if x > t {
+            acc += (n - c as f64).max(0.0) * (x - t);
+            t = x;
+        }
+        c += d;
+    }
+    if hi > t {
+        acc += (n - c as f64).max(0.0) * (hi - t);
+    }
+    acc
 }
 
 #[cfg(test)]

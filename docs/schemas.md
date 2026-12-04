@@ -639,7 +639,7 @@ One directory per run: `runs/<experiment>/<run_id>/`.
 
 The expanded single-run config (`schema = "run.v2"`). Its keys, defaults and validation are documented in the module doc of `spotlab/src/driver/config.rs` (serde, `deny_unknown_fields`): sections `[engine]` (+ per-role `[engine.prefill]` / `[engine.decode]`), `[workload]`, `[windows]`, `[[slo]]`, `[timeouts]`, `[candidate]` (+ role tables, optional `variant`, `scheduler_profile`), optional `[policy]` (migration parameters; `overprovision_fallback`: `rebalance`, `rebalance_probe_s`, `rebalance_cooldown_s`, `rebalance_budget_frac`, `rebalance_drain_timeout_s`, `od_fallback`, availability.md §4.4), `[lifecycle]`, `[network]` (`weight_source`, `deser_gbps`, `parallel_streams`, `loader`, `burst_s`, `transport_efficiency`, `sharing`, `class_weights`, `class_priority`, `handoff_flow_cap`, `handoff_protocol`), `[environment]` (episode windows: `unavailable = { params, params_sha256, scale, … }` and `launch.on_demand.in_spot_window`, availability.md §4.1), `[runs]`, optional `[outputs]` (`fleet_mix`, `policy_notes`, `event_digest`, `subwindow_s`, availability.md §4.4), optional `[pair]` and `[roles.<role>.spec]`.
 
-Availability config checks (parse time): `unavailable.params` needs `params_sha256` (64 lowercase hex) and excludes `from_fit` / `samples_s`; the other episode keys need `params`; `scale` finite and > 0; `n_ref` ≥ 1; `probe_s` finite and ≥ 1.0 or `"oracle"` (default 180); `rebalance` ∈ {`none`, `spothedge`}; `rebalance_probe_s` and `rebalance_drain_timeout_s` finite and ≥ 1.0; `rebalance_cooldown_s` finite and ≥ 0; `rebalance_budget_frac` ∈ (0, 1]; the OPF keys only with `overprovision_fallback`; `subwindow_s` finite and > 0; `in_spot_window.p_available` ∈ [0, 1]. At build, spotlab-run reads the params file once, refuses a SHA-256 mismatch, and parses that buffer. **Staged (R2 → R3/R4):** until WP R3 lands, `[outputs]` flags and a numeric `probe_s` are refused at build (only `probe_s = "oracle"` runs); until WP R4, OPF with `replace_at = "notice"`, `rebalance = "spothedge"` or `od_fallback = false` is refused. OPF accepts `replace_at = "kill"` (same as absent).
+Availability config checks (parse time): `unavailable.params` needs `params_sha256` (64 lowercase hex) and excludes `from_fit` / `samples_s`; the other episode keys need `params`; `scale` finite and > 0; `n_ref` ≥ 1; `probe_s` finite and ≥ 1.0 or `"oracle"` (default 180); `rebalance` ∈ {`none`, `spothedge`}; `rebalance_probe_s` and `rebalance_drain_timeout_s` finite and ≥ 1.0; `rebalance_cooldown_s` finite and ≥ 0; `rebalance_budget_frac` ∈ (0, 1]; the OPF keys only with `overprovision_fallback`; `subwindow_s` finite and > 0; `in_spot_window.p_available` ∈ [0, 1]. At build, spotlab-run reads the params file once, refuses a SHA-256 mismatch, and parses that buffer. **Staged (R2 → R4):** the `[outputs]` flags and the refusal probe run (WP R3, §6.3a); until WP R4, OPF with `replace_at = "notice"`, `rebalance = "spothedge"` or `od_fallback = false` is refused. OPF accepts `replace_at = "kill"` (same as absent).
 
 `spotlab-run --mode ff <ff.toml> <out_dir>` is a separate, flat failure-free consistency config (workload file, model TOML, IL hardware, tp, dp_attention, replicas, kv_blocks, spec, systems, `[scheduler]`, `[router]`) used by `tools/validation/`; it writes `requests.jsonl`, `summary.json` (`spotlab.ff_summary.v1`) and `manifest.json` (`spotlab.ff_manifest.v1`).
 
@@ -690,7 +690,34 @@ Literal skeleton (exact key names):
 - **Histograms** use log2-spaced buckets, 8 sub-buckets per octave, from 1e-4 s to 1e4 s, plus underflow and overflow counts. They are mergeable across runs.
 - **`event`** is null except in event-conditioned runs.
 - **`migrations`** (IL patch 8, docs/design/migration.md §6): `{ attempted, succeeded, aborted, aborted_by_reason: { <reason>: n }, bytes_migrated, bytes_aborted, bytes_moved_aborted, evictions, dst_preemptions_while_shells_held, recovery_paths: { <recovery_path>: n counted requests } }`. All zero for policies that do not migrate. `transfer_cost` includes `bytes_migrated` and `bytes_moved_aborted` (the bytes aborted migrations' flows moved; same-zone).
+- **`summary.daily`** and `summary.subwindows` (§6.3a) share one code path (`Driver::periods` in `record.rs`): instance bills over each period (every category, refunds and the minimum top-up included), weight-load transfer charged at flow start, migration bytes at delivery or abort, units by start time.
 - **`flows_by_class`** (optional, patch 7): per flow class (`handoff`, `rec`, `wl`, `offload`) over the whole run, all flows including IL hand-offs and offload transfers: `nic_seconds` (bytes over node-NIC edges ÷ edge capacity), `starved_s` (time some backlogged flow of the class got no bandwidth), `mean_slowdown` (null without completions), `completed`, `with_deadline`, `deadline_met`.
+
+### 6.3a Availability outputs (docs/design/availability.md §5; outputs.v1, additive)
+
+All absent at legacy defaults (the 13 goldens are byte-identical). Fixture: `spotlab/tests/fixtures/avail_outputs_v1/` (owned by WP R3, generated by the driver test `avail_outputs_fixture_is_current`, checked by `validate_availability_blocks`); `tools/tests/test_avail_e2e.py` runs `spotlab-run` with every flag and checks the run dir with `validate_run_dir`.
+
+| Where | Addition | Written when |
+|---|---|---|
+| `pool_event` rows | `details.window` = the `WindowOutcome` serde form: `{outcome: "opened", start_s, end1_s, end_s, d_s, u, set}` (`u`, `set` null for an explicit event `unavailable_s`), `{outcome: "suppressed", open_until_s}`, `{outcome: "not_triggered"}`, `{outcome: "not_applicable"}` | `unavailable.params` |
+| `launch_unavailable` rows | `details.reason` ∈ {`window`, `cap`, `launch_draw`, `od_in_spot_window`}, `window_event_id` (the opener the refusal is attributed to, or null), `retry_at_s` (the `until` the policy saw), `key_ns`; `until_s` stays the true end | always (new binary) |
+| `instances.jsonl` | `purpose` ∈ {`initial` (warm-start fleet), `replacement`, `standby`, `fallback`, `rebalance`} from `LaunchRequest.purpose` | `[outputs] fleet_mix` |
+| `instance_events` kind `opf_note` | `details` = the typed `PolicyNote`: `{note: "recovery", victim, phase: notice\|kill\|retry, outcome: promoted\|launched\|adopted\|retry\|open, standby? inst? market? at?}` or `{note: "rebalance", od, spot (id or null), transition, reason: none\|notice\|kill\|refused}`; `instance` = victim or od; `event_id` = the callback's cause. Written when the `Action::Note` is applied, so a note row follows the action rows it describes. Never a `policy_action` row. | `[outputs] policy_notes` |
+| `summary.availability` | `{per_pool: {<PoolKey>: {<c>_window, <c>_run}}}` for c ∈ {`events`, `opened`, `suppressed`, `not_triggered`, `not_applicable`, `coverage_s`, `refusals`}: `_window` counts by event / refusal time in [t_warm, t_end), `_run` in [0, sim_end]; `coverage_s` from the model's merged-union `CoverageTotals` (0 for pools without windows); `refusals` = `launch_unavailable` rows with reason `window`. One entry per `summary.per_pool` pool (the pool universe plus pools with events or refusals). | `unavailable.params` |
+| `summary.fleet_mix` | `{<role>: {…}}` (role names as in `per_role`, e.g. `aggregated`): `realized_spot_share` (null when the denominator is 0), `od_fallback_instance_s`, `deficit_s`, `rebalance: {prespin_started, committed, committed_od_terminated, abandoned, drained, drain_timeouts, drain_interrupted, adopted_as_recovery, probe_deferred_deficit, probe_deferred_budget}`, `subwindows: [{k, realized_spot_share, od_fallback_instance_s, deficit_s}]` (one per `summary.subwindows` item; `[]` without `subwindow_s`) | `[outputs] fleet_mix` |
+| `summary.event_stream` | `{version: "pool_event_stream.v1", cutoff_s: t_end, n_events, sha256}` | `[outputs] event_digest` |
+| `summary.subwindows` | `{subwindow_s, items: [{k, t0_s, t1_s, cost, bill, n_counted, n_slo: {<L>: n}}], residual_cost}`; w_k = [t_warm + kΔ, min(t_warm + (k+1)Δ, t_end)) for k < ⌈(t_end − t_warm)/Δ⌉; `cost` = `bill.total`; `residual_cost` = `summary.bill.total` − Σ cost_k, as computed | `[outputs] subwindow_s` |
+
+**Definitions** (all over [t_warm, t_end) or the sub-window; integrals of piecewise-constant per-instance indicators):
+- **Realized spot share:** ∫ #{alive, active (launched active, or a standby from its `promote_standby`), lifecycle `Serving`, no notice, not policy-draining, market spot} dt ÷ the same without the market condition.
+- **`deficit_s`** = ∫ max(0, D(R)) dt, D(R) = N_target(R) − #{alive, active, no notice, not policy-draining, not rebalance-owned, lifecycle ∈ {Pending, Booting, LoadingWeights, Initializing, Serving} or Standby after `promote_standby`}. N_target(R) = the warm-start fleet's active instances of R. Rebalance ownership runs from the `prespin_started` note naming the instance as `spot` to the `committed`, `committed_od_terminated`, `abandoned` or `adopted_as_recovery` note naming it.
+- **`od_fallback_instance_s`** = ∫ #{alive instances with purpose `fallback`} dt.
+- **Rebalance counts** come from the policy's `rebalance` notes (whether or not `policy_notes` writes them; `fallback_created` and `fallback_interrupted` are not counted); `probe_deferred_*` from `RecoveryPolicy::probe_deferrals(role)` at the run end.
+- **Event stream:** in `Driver::pool_event`, before victim selection and the used-pools filter, every consumed event with t < t_end appends `"{pool}\t{event_id}\t{t.to_bits():016x}\t{severity}\t{unavailable_s}\t{shock_id}\n"` (canonical `serde_json` values, `null` when absent; e.g. `0.0001`, `1.0`, `60.0`) in consumption order (`event_stream_line`). Two candidates of one environment therefore have equal digests whatever pools they use.
+
+**Refusal probe** (availability.md §3.4): with `unavailable.params` and `probe_s` numeric (default 180), a refused launch returns `Unavailable { until: now + probe_s }` to the policy (`retry_at_s`), whatever the reason; `probe_s = "oracle"` and legacy forms return the true end. A probe time that is not finite or not > now is a policy error.
+
+**Drain completion** (availability.md §3.5.4): only for a policy with `wants_drained()`. `Action::Drain` of a live instance sets `draining_since` (in `InstanceView`, never serialized). Drain-complete = live, draining, and the last engine replica retired gracefully (`Removed { killed: false }`), or a drain applied to an instance with no replica. It pushes `Ext::Drained` at now (class `C_DRAINED = 4`, at most once per instance). Step 6a of `process_external(t)`, before the timers: an engine barrier (step every engine event at t) while a tracked drain is outstanding, then every `Drained` wake due by t is removed and `on_drained` dispatched in instance-id order for those still queued, live and draining (stale wakes are consumed silently). Drains applied in a timer or `on_failed` are dispatched at the same t after the timers.
 
 ### 6.4 Optional JSONL artifacts
 
@@ -707,8 +734,8 @@ Written as `.jsonl.zst`; controlled by `[runs].artifacts` and always on for vali
 
 ### 6.5 Always-written JSONL artifacts
 
-- **`instances.jsonl`:** id, pool, zone, role, key_ns, slot, market, standby, weights_resident, launched_s, running_s, ready_s, promoted_s, noticed_s, deadline_s, ended_s, end_kind (`provider_kill`/`user_terminate`/`censored`), initiator, age_at_kill_s, cause_event_id, cause_instance, bill (costed window), il_workers [ ].
-- **`instance_events.jsonl`:** t_s, kind, instance, event_id, details. Outputs-v1 binaries drop `pool_event` rows of pools the run never used or tried (§6.7.5). `kind` is one of: `pool_event`, `notice`, `kill`, `drain`, `kill_workers`, `launch`, `launch_scheduled`, `launch_unavailable`, `ready_join`, `promote`, `terminate`.
+- **`instances.jsonl`:** id, pool, zone, role, key_ns, slot, market, standby, weights_resident, launched_s, running_s, ready_s, promoted_s, noticed_s, deadline_s, ended_s, end_kind (`provider_kill`/`user_terminate`/`censored`), initiator, age_at_kill_s, cause_event_id, cause_instance, bill (costed window), il_workers [ ]; `purpose` only with `[outputs] fleet_mix` (§6.3a).
+- **`instance_events.jsonl`:** t_s, kind, instance, event_id, details. Outputs-v1 binaries drop `pool_event` rows of pools the run never used or tried (§6.7.5). `kind` is one of: `pool_event`, `notice`, `kill`, `drain`, `kill_workers`, `launch`, `launch_scheduled`, `launch_unavailable`, `ready_join`, `promote`, `terminate`, and `opf_note` (only with `[outputs] policy_notes`). `pool_event` details: `pool`, `severity`, `unavailable_s`, and `window` with `unavailable.params`; `launch_unavailable` details: `pool`, `slot`, `attempt`, `until_s`, `cause_instance`, `reason`, `window_event_id`, `retry_at_s`, `key_ns` (§6.3a).
 
 ### 6.6 Validation `validation.v1` (FROZEN)
 
@@ -1332,8 +1359,13 @@ pub trait SessionSource: Send {                                 // closed-loop; 
 // ---- policy ----
 pub struct InstanceView { pub id: InstanceId, pub slot: InstanceSlot, pub market: Market, pub state: LifecycleState,
                           pub notice_deadline: Option<Time>, pub standby: bool, pub weights_resident: bool,
-                          pub queued: u32, pub running: u32, pub kv_used_frac: f64 }
-pub struct LaunchRequest { pub role: Role, pub instance_type: String, pub market: Market, pub standby: bool, pub weights_resident: bool }
+                          pub queued: u32, pub running: u32, pub kv_used_frac: f64,
+                          pub launched_s: Time, pub draining_since: Option<Time> }   // availability.md §4.3; serde default
+pub enum LaunchPurpose { Initial, Replacement /* default */, Standby, Fallback, Rebalance }
+pub struct LaunchRequest { pub role: Role, pub instance_type: String, pub market: Market, pub standby: bool, pub weights_resident: bool,
+                           pub purpose: LaunchPurpose }   // serde default Replacement; instrumentation only
+// PolicyNote { Recovery { victim, phase: RecoveryPhase, outcome: RecoveryOutcome }, Rebalance { od, spot: Option<InstanceId>,
+//   transition: RebalanceTransition, reason: NoteReason } } and ProbeDeferrals { deficit, budget }: spotlab-core types.rs, §6.3a.
 pub enum LaunchOutcome { Launched(InstanceId), Scheduled { id: InstanceId, at: Time }, Unavailable { until: Time } }
 pub enum FailKind { WorkerKilled, NoWorker, Rejected, Dropped, SessionDeadline }
 pub struct FailedInfo { pub id: RequestId, pub instance: Option<InstanceId>, pub reason: FailKind, pub t: Time }
@@ -1346,7 +1378,8 @@ pub struct FailedInfo { pub id: RequestId, pub instance: Option<InstanceId>, pub
 /// include kill_workers or terminate, the driver steps the engine through the push_first kill reports at t and
 /// calls on_failed with them (recursively; terminates because a worker can be killed once).
 /// resubmit/drop_requests accept only ids currently held failed in the buffer (otherwise Error). Failed requests
-/// neither resubmitted nor dropped stay buffered and are subject to T_abandon / T_gap. set_timer(t < now) is an Error.
+/// neither resubmitted nor dropped stay buffered and are subject to T_abandon / T_gap. set_timer(t < now) and
+/// set_timer(non-finite t) are Errors (t == now is accepted).
 /// launch: slot = lowest free slot in (pool, key_ns) at call time; Unavailable does not reserve it; attempt =
 /// number of earlier can_launch calls for (pool, key_ns, slot) in this run. CORE is single-zone (zone from the experiment).
 pub trait Ctx {
@@ -1363,6 +1396,8 @@ pub trait Ctx {
     fn resubmit(&mut self, reqs: &[RequestId], at: Time);
     fn drop_requests(&mut self, reqs: &[RequestId]);            // status "dropped"
     fn set_timer(&mut self, t: Time, tag: u64);
+    fn note(&mut self, n: PolicyNote);                          // buffered as Action::Note; opf_note row (policy_notes)
+    fn fail(&mut self, msg: String) { panic!("policy error: {msg}") }  // driver: the run fails with "policy error: msg"
 }
 pub trait RecoveryPolicy: Send {
     fn name(&self) -> &'static str;
@@ -1373,6 +1408,9 @@ pub trait RecoveryPolicy: Send {
     }
     fn on_ready(&mut self, ctx: &mut dyn Ctx, inst: InstanceId);
     fn on_timer(&mut self, _ctx: &mut dyn Ctx, _tag: u64) {}
+    fn on_drained(&mut self, _ctx: &mut dyn Ctx, _inst: InstanceId) {}   // availability.md §3.5.4 (tracked drains)
+    fn wants_drained(&self) -> bool { false }
+    fn probe_deferrals(&self, _role: Role) -> ProbeDeferrals { ProbeDeferrals::default() }   // summary.fleet_mix
 }
 
 // ---- timing (in IL, patch 2; no AISim types; no anyhow) ----

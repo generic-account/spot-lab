@@ -721,3 +721,61 @@ fn hybrid_policies_reject_concurrent_copies_per_source() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// availability.md §3.5.4 test 3: a P/D drain completes only after its hand-offs
+
+/// Drains the lowest-id prefill instance at timer 1 and terminates it on `on_drained`.
+struct DrainPrefill {
+    log: Arc<Mutex<Vec<(InstanceId, f64)>>>,
+}
+
+impl spotlab_core::RecoveryPolicy for DrainPrefill {
+    fn name(&self) -> &'static str {
+        "drain_prefill"
+    }
+    fn on_notice(&mut self, _: &mut dyn spotlab_core::Ctx, _: InstanceId, _: f64) {}
+    fn on_kill(&mut self, _: &mut dyn spotlab_core::Ctx, _: InstanceId, _: &[spotlab_core::RequestId], _: bool) {}
+    fn on_ready(&mut self, _: &mut dyn spotlab_core::Ctx, _: InstanceId) {}
+    fn on_timer(&mut self, ctx: &mut dyn spotlab_core::Ctx, _: u64) {
+        let p = ctx.instances().into_iter().find(|v| v.slot.key_ns.role() == Role::Prefill).unwrap();
+        ctx.drain(p.id);
+    }
+    fn on_drained(&mut self, ctx: &mut dyn spotlab_core::Ctx, inst: InstanceId) {
+        self.log.lock().unwrap().push((inst, ctx.now()));
+        ctx.terminate(inst);
+    }
+    fn wants_drained(&self) -> bool {
+        true
+    }
+}
+
+/// A prefill instance drained while its hand-offs queue on a slow NIC: `on_drained` fires once,
+/// only after every hand-off from it ended (IL retires a replica with a hand-off in flight only
+/// when the hand-off completes), and every request completes once.
+#[test]
+fn pd_drain_completes_after_in_flight_handoffs() {
+    let dir = tmp("pd_drain");
+    let s = Setup { nic_gbps: 5.0, protocol: "ip", n: 60, input: 4000, dt: 0.2, prefill: (4, 0.0), env: NONE };
+    let (mut d, _) = build(&dir, &s);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    d.policy = Some(Box::new(DrainPrefill { log: log.clone() }));
+    d.wants_drained = true;
+    let t_drain = 3.0;
+    d.ext_push(t_drain, super::C_TIMER, 0, super::Ext::Timer { tag: 1, subject: None });
+    let d = d.run().unwrap().driver;
+    let log = log.lock().unwrap().clone();
+    all_completed_once(&d);
+    assert_eq!(log.len(), 1, "{log:?}");
+    let (x, t) = log[0];
+    let from_x: Vec<_> = handoffs(&d).into_iter().filter(|h| h.src == Some(x)).collect();
+    assert!(
+        from_x.iter().any(|h| h.start <= t_drain && h.end.is_some_and(|e| e > t_drain)),
+        "a hand-off from {x} was in flight at the drain: {:?}",
+        from_x.iter().map(|h| (h.start, h.end)).collect::<Vec<_>>()
+    );
+    let last = from_x.iter().filter_map(|h| h.end).fold(f64::NEG_INFINITY, f64::max);
+    assert!(t >= last, "on_drained at {t} before the last hand-off ended at {last}");
+    let i = d.instances().find(|i| i.id() == x).unwrap();
+    assert_eq!(i.end, Some((t, EndKind::UserTerminate)));
+}

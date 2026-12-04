@@ -1,6 +1,6 @@
 """availability.md §5 output rules (`tools.common.outputs_schema.validate_availability_blocks`) on
-the hand-written outputs fixture `spotlab/tests/fixtures/avail_outputs_v1/` (§4.0 (i); see its
-README for what R3 must match) and on targeted mutations of it."""
+the outputs fixture `spotlab/tests/fixtures/avail_outputs_v1/` (written by the Rust driver, WP R3;
+see its README) and on targeted mutations of it. Mutations are relative to the fixture's values."""
 from __future__ import annotations
 
 import copy
@@ -14,7 +14,8 @@ import pytest
 from tools.common import outputs_schema as S
 
 FIX = Path(__file__).resolve().parents[2] / "spotlab" / "tests" / "fixtures" / "avail_outputs_v1"
-POOL = "p5.48xlarge|us-east-1a|spot"
+POOL = "t1.gpu|z1|spot"
+SIM_END = json.loads((FIX / "sim_end.json").read_text())["sim_end_s"]
 
 
 @pytest.fixture()
@@ -23,7 +24,7 @@ def fx():
             S.read_jsonl(FIX / "instances.jsonl"))
 
 
-def check(summary, evs, insts, sim_end=46800.0):
+def check(summary, evs, insts, sim_end=SIM_END):
     return S.validate_availability_blocks(summary, evs, insts, sim_end_s=sim_end)
 
 
@@ -82,13 +83,17 @@ def _mut(fx, f):
     return check(s, evs, insts)
 
 
+def _bump(d, k, by):
+    d[k] += by
+
+
 @pytest.mark.parametrize("name,f,needle", [
-    ("inv1", lambda s, e, i: s["availability"]["per_pool"][POOL].update(opened_window=2), "invariant 1"),
-    ("inv2", lambda s, e, i: s["per_pool"][POOL].update(pool_events=5), "invariant 2"),
+    ("inv1", lambda s, e, i: _bump(s["availability"]["per_pool"][POOL], "opened_window", 1), "invariant 1"),
+    ("inv2", lambda s, e, i: _bump(s["per_pool"][POOL], "pool_events", -1), "invariant 2"),
     ("inv3", lambda s, e, i: s["availability"]["per_pool"][POOL].update(refusals_run=3, refusals_window=3), "invariant 3"),
     ("inv4w", lambda s, e, i: s["availability"]["per_pool"][POOL].update(coverage_s_window=50000.0,
                                                                          coverage_s_run=50000.0), "invariant 4"),
-    ("inv4r", lambda s, e, i: s["availability"]["per_pool"][POOL].update(coverage_s_run=47000.0), "invariant 4"),
+    ("inv4r", lambda s, e, i: s["availability"]["per_pool"][POOL].update(coverage_s_run=SIM_END + 100.0), "invariant 4"),
     ("inv5", lambda s, e, i: s["event_stream"].update(n_events=3), "invariant 5"),
     ("rows", lambda s, e, i: _pe(e, 4)["details"].update(window={"outcome": "not_applicable"}), "outcome counts"),
     ("no_window", lambda s, e, i: _pe(e, 4)["details"].pop("window"), "without details.window"),
@@ -111,16 +116,17 @@ def _mut(fx, f):
     ("es_version", lambda s, e, i: s["event_stream"].update(version="v0"), "version"),
     ("es_cutoff", lambda s, e, i: s["event_stream"].update(cutoff_s=1.0), "cutoff_s"),
     ("es_sha", lambda s, e, i: s["event_stream"].update(sha256="xyz"), "sha256"),
-    ("sw_residual", lambda s, e, i: s["subwindows"].update(residual_cost=0.0), "residual_cost"),
+    ("sw_residual", lambda s, e, i: _bump(s["subwindows"], "residual_cost", 1.0), "residual_cost"),
     ("sw_count", lambda s, e, i: s["subwindows"]["items"].pop(), "items != ⌈"),
     ("sw_bill", lambda s, e, i: s["subwindows"]["items"][0]["bill"].update(total=1.0), "bill: total"),
-    ("sw_t1", lambda s, e, i: s["subwindows"]["items"][1].update(t1_s=46000.0), "t0_s, t1_s"),
-    ("sw_n", lambda s, e, i: s["subwindows"]["items"][1].update(n_counted=5199), "Σ n_counted"),
-    ("sw_slo", lambda s, e, i: s["subwindows"]["items"][1]["n_slo"].update(interactive=5149), "Σ n_slo"),
+    ("sw_t1", lambda s, e, i: _bump(s["subwindows"]["items"][1], "t1_s", -50.0), "t0_s, t1_s"),
+    ("sw_n", lambda s, e, i: _bump(s["subwindows"]["items"][1], "n_counted", 1), "Σ n_counted"),
+    ("sw_slo", lambda s, e, i: [_bump(s["subwindows"]["items"][1]["n_slo"], k, -1)
+                                for k in list(s["subwindows"]["items"][1]["n_slo"])[:1]], "Σ n_slo"),
     # review minor 6: a pool with window pool events or window refusals must be in availability.per_pool.
     ("pool_dropped", lambda s, e, i: s["availability"]["per_pool"].pop(POOL), "missing pool"),
-    ("pool_events_other", lambda s, e, i: s["per_pool"].update({"g7e.24xlarge|us-east-1a|spot": {
-        **s["per_pool"][POOL], "pool_events": 2}}), "missing pool g7e.24xlarge|us-east-1a|spot"),
+    ("pool_events_other", lambda s, e, i: s["per_pool"].update({"t2.gpu|z1|spot": {
+        **s["per_pool"][POOL], "pool_events": 2}}), "missing pool t2.gpu|z1|spot"),
 ])
 def test_mutations_are_rejected(fx, name, f, needle):
     errs = _mut(fx, f)
@@ -166,9 +172,15 @@ def test_review_m5_instances_match_record_rs(fx):
     by = {i["id"]: i for i in insts}
     assert all(i["ended_s"] is None for i in insts if i["end_kind"] == "censored")
     assert {i["initiator"] for i in insts} <= {"provider", "user", None} and by[2]["initiator"] == "user"
-    assert by[0]["age_at_kill_s"] == by[0]["ended_s"] - by[0]["running_s"] == 5105.0
+    assert by[0]["end_kind"] == "provider_kill"
+    assert by[0]["age_at_kill_s"] == by[0]["ended_s"] - by[0]["running_s"] > 0
     assert all(i["age_at_kill_s"] is None for i in insts if i["end_kind"] != "provider_kill")
-    assert by[0]["slot"] != by[1]["slot"]
+    for a in insts:  # concurrent instances of one pool hold distinct slots
+        for b in insts:
+            if a["id"] < b["id"] and a["pool"] == b["pool"] and \
+                    b["launched_s"] < (a["ended_s"] if a["ended_s"] is not None else float("inf")):
+                assert a["slot"] != b["slot"], (a["id"], b["id"])
+    assert by[1]["pool"] == by[2]["pool"] and by[1]["slot"] != by[2]["slot"]
     att = [e["details"]["attempt"] for e in evs if e["kind"] == "launch_unavailable"]
     assert att == list(range(len(att)))
 

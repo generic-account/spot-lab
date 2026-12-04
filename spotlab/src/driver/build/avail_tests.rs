@@ -113,10 +113,10 @@ fn run_config_fixture_parses() {
     assert_eq!(r["p_trig_mean"].as_f64().unwrap(), tr / ev);
     assert!(ep["trigger_rate"]["per_pool"].get("p5.48xlarge|us-east-1a|on_demand").is_none());
 
-    // Driver build: OPF replace_at = notice / spothedge, the outputs flags and probe_s = 180 are
-    // parsed but refused until R3 / R4 implement them.
+    // Driver build: OPF replace_at = notice / spothedge are parsed but refused until R4
+    // implements them (R3's probe_s and outputs flags build).
     let err = build_driver(&cfg, &repo(), &Default::default()).err().unwrap();
-    assert!(err.contains("WP R"), "{err}");
+    assert!(err.contains("WP R4"), "{err}");
 }
 
 #[test]

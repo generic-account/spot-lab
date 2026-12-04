@@ -41,7 +41,7 @@ use spotlab_core::env::{
 use super::config::{resolve, RoleConfig, RunConfig, UnavailableConfig};
 use super::doubles::ScriptedEnvironment;
 use super::{
-    add_weight_source, Driver, DriverInit, DriverParams, EcAges, FleetEntry, NicBurst, RoleSpec,
+    add_weight_source, AvailOutputs, Driver, DriverInit, DriverParams, EcAges, FleetEntry, NicBurst, RoleSpec,
     WeightLoad, Workload,
 };
 use crate::workload::blocks;
@@ -368,13 +368,6 @@ pub fn build_driver(
     let policy_name = cfg.policy_name()?.to_string();
     let migrate = cfg.migrate_params()?;
     let opf = cfg.opf_params()?;
-    // Parsed and validated here (R2); produced by the driver in WP R3. Refused until then so
-    // a requested output is never silently missing.
-    if cfg.outputs.any_enabled() {
-        return Err("[outputs] fleet_mix / policy_notes / event_digest / subwindow_s are not \
-                    implemented yet (availability WP R3)"
-            .into());
-    }
     // IL patch 8: a migrating policy configures IL's migration mechanism.
     if crate::policy::migrates(&policy_name) {
         engine.set_migration_config(MigrationConfig {
@@ -419,16 +412,17 @@ pub fn build_driver(
         availability,
         info: env_info,
     } = build_environment(cfg, base, seed, nominal_lead, &pool_universe, &fleet_pools)?;
-    // The refusal probe (`until = now + probe_s`, availability.md §3.4) is the driver's, WP R3.
-    // Until then the driver passes the true window end (the oracle), so only that is accepted.
-    if let Some(u) = cfg.environment.unavailable.as_ref().filter(|u| u.params.is_some()) {
-        if let Some(p) = u.probe() {
-            return Err(format!(
-                "unavailable.probe_s = {p}: the refusal probe is not implemented yet \
-                 (availability WP R3); only probe_s = \"oracle\" runs today"
-            ));
-        }
-    }
+    // availability.md §3.4 / §5: the refusal probe and `details.window` / `summary.availability`
+    // exist only with `unavailable.params`; `[outputs]` flags select the rest.
+    let with_params = cfg.environment.unavailable.as_ref().filter(|u| u.params.is_some());
+    let probe_s = with_params.and_then(|u| u.probe());
+    let avail_out = AvailOutputs {
+        details: with_params.is_some(),
+        fleet_mix: cfg.outputs.fleet_mix == Some(true),
+        policy_notes: cfg.outputs.policy_notes == Some(true),
+        event_digest: cfg.outputs.event_digest == Some(true),
+        subwindow_s: cfg.outputs.subwindow_s,
+    };
     let params = DriverParams {
         zone: cfg.zone.clone(),
         t_warm: cfg.windows.t_warm_s,
@@ -447,6 +441,8 @@ pub fn build_driver(
         trace: false,
         ec_ages,
         rec_flow_cap: flow_cap,
+        probe_s,
+        avail_out,
     };
     let info = BuildInfo {
         rep_seed: seed,

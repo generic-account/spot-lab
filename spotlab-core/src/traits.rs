@@ -11,7 +11,7 @@ use crate::error::CoreError;
 use crate::types::{
     Bill, CoverageTotals, Endpoint, FailedInfo, InstanceId, InstanceSlot, InstanceView, LaunchDecision, LaunchKey,
     LaunchOutcome, LaunchRequest, Market, MigrationId, MigrationReport, Notice, Outcome, Peek,
-    PhysicalInstance, PoolEvent, PoolKey, RequestId, RequestProgress, RunningView, Time, WindowOutcome, WorkerRef,
+    PhysicalInstance, PolicyNote, PoolEvent, PoolKey, ProbeDeferrals, Role, RequestId, RequestProgress, RunningView, Time, WindowOutcome, WorkerRef,
 };
 use crate::workload::Release;
 
@@ -181,6 +181,16 @@ pub trait Ctx {
     /// Status "dropped".
     fn drop_requests(&mut self, reqs: &[RequestId]);
     fn set_timer(&mut self, t: Time, tag: u64);
+    /// Typed OPF note (availability.md §3.5.3): buffered as `Action::Note` at the call position,
+    /// written as an `opf_note` row when applied (`[outputs] policy_notes`). Call it after the
+    /// actions it describes. Test doubles ignore it.
+    fn note(&mut self, n: PolicyNote);
+    /// Fail the run with a policy error (availability.md §3.5.3 error channel). The default panics
+    /// (test doubles); the driver records `msg` and the run returns `Err("policy error: …")` after
+    /// the callback.
+    fn fail(&mut self, msg: String) {
+        panic!("policy error: {msg}")
+    }
 
     // ---- decode migration (IL patch 8; docs/design/migration.md §9) ----
 
@@ -291,6 +301,18 @@ pub trait RecoveryPolicy: Send {
     /// engine step that produced them (arch §8.2 step 1); refusals detected while applying a
     /// callback's actions are dispatched right after those actions, at the same t.
     fn on_migration(&mut self, _ctx: &mut dyn Ctx, _ev: &MigrationReport) {}
+    /// A tracked drain completed: every engine replica of `inst` retired gracefully after a
+    /// policy `drain` (availability.md §3.5.4). Called only when [`Self::wants_drained`].
+    fn on_drained(&mut self, _ctx: &mut dyn Ctx, _inst: InstanceId) {}
+    /// Opt-in to drain-complete tracking (`on_drained`); false keeps the driver loop byte-for-byte
+    /// the legacy one.
+    fn wants_drained(&self) -> bool {
+        false
+    }
+    /// End-of-run probe-deferral counters of `role` (`summary.fleet_mix`; availability.md §5).
+    fn probe_deferrals(&self, _role: Role) -> ProbeDeferrals {
+        ProbeDeferrals::default()
+    }
 }
 
 #[cfg(test)]
@@ -331,6 +353,7 @@ mod tests {
         }
         fn drop_requests(&mut self, _: &[RequestId]) {}
         fn set_timer(&mut self, _: Time, _: u64) {}
+        fn note(&mut self, _: PolicyNote) {}
         fn workers(&self, _: InstanceId) -> Vec<WorkerRef> {
             Vec::new()
         }
