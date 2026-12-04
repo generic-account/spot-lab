@@ -1,0 +1,18 @@
+[search.aggregated]
+policy = ["overprovision_fallback"]
+standby = [1]
+
+[environment]
+availability = "windowed"
+
+[environment.unavailable]
+scale = 1.0
+
+[variants.V1-od.environment.launch.on_demand.in_spot_window]
+p_available = 0.0
+
+[variants.V1-cd900.search]
+rebalance_cooldown_s = 900.0
+
+[variants.V1-nofb.search]
+od_fallback = false
