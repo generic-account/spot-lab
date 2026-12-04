@@ -11,12 +11,14 @@ use inference_lab::compute::{RankBatch, StepPricer};
 pub struct AisimPricer {
     engine: Engine,
     dispatch: IterationDispatch,
+    cp_rows: bool,
 }
 
 impl std::fmt::Debug for AisimPricer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AisimPricer")
             .field("dispatch", &dispatch_name(self.dispatch))
+            .field("cp_rows", &self.cp_rows)
             .finish_non_exhaustive()
     }
 }
@@ -42,12 +44,37 @@ impl AisimPricer {
         if matches!(dispatch, IterationDispatch::Unsupported) {
             return Err("compiled engine has no iteration dispatch (Unsupported)".into());
         }
-        Ok(Self { engine, dispatch })
+        Ok(Self {
+            engine,
+            dispatch,
+            cp_rows: false,
+        })
     }
 
     pub fn from_spec_file(spec: &Path, systems_root: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(spec).map_err(|e| format!("read {}: {e}", spec.display()))?;
         Self::from_spec_bytes(&bytes, systems_root)
+    }
+
+    /// Enable row transport for a role bound to a `cp_tuple`, including DCP1.
+    /// The caller establishes the role binding before enabling transport.
+    pub fn with_cp_rows(mut self) -> Result<Self, String> {
+        Self::check_cp_rows_dispatch(self.dispatch)?;
+        self.cp_rows = true;
+        Ok(self)
+    }
+
+    fn check_cp_rows_dispatch(dispatch: IterationDispatch) -> Result<(), String> {
+        if !matches!(
+            dispatch,
+            IterationDispatch::Operations {
+                verify_width: 1,
+                ..
+            }
+        ) {
+            return Err("CP row transport requires Operations dispatch with verify width 1".into());
+        }
+        Ok(())
     }
 
     pub fn dispatch(&self) -> IterationDispatch {
@@ -58,7 +85,8 @@ impl AisimPricer {
         &self.engine
     }
 
-    /// One rank's query, as AISim replay's `rank_query` builds it
+    /// For CP, carry exact aggregates and bucket-ordered per-request lists.
+    /// Otherwise build the query as AISim replay's `rank_query` does
     /// (crates/core/src/python.rs ~1443).
     ///
     /// * Prefill: exact totals; KV = prefix tokens already in KV.
@@ -73,6 +101,21 @@ impl AisimPricer {
     ///   clamps this to the rank's KV bound, which IL does not expose; the
     ///   clamp is omitted (every tuple verified so far dispatches Operations).
     pub fn encode(&self, rank: &RankBatch) -> Result<ForwardPassMetrics, String> {
+        Self::encode_rank(rank, self.dispatch, self.cp_rows)
+    }
+
+    fn encode_rank(
+        rank: &RankBatch,
+        dispatch: IterationDispatch,
+        cp_rows: bool,
+    ) -> Result<ForwardPassMetrics, String> {
+        if cp_rows {
+            Self::check_cp_rows_dispatch(dispatch)?;
+            return Ok(ForwardPassMetrics {
+                scheduled_requests: Self::encode_cp_rows(rank)?,
+                ..Default::default()
+            });
+        }
         let mut m = ScheduledRequestMetrics::default();
         if rank.num_prefill_requests > 0 && rank.sum_prefill_tokens > 0 {
             m.num_prefill_requests = rank.num_prefill_requests;
@@ -80,7 +123,7 @@ impl AisimPricer {
             m.sum_prefill_kv_tokens = rank.sum_prefill_kv_tokens;
         }
         if rank.num_decode_requests > 0 {
-            let (rows, kv) = match self.dispatch {
+            let (rows, kv) = match dispatch {
                 IterationDispatch::Operations { verify_width, .. } => {
                     let b = if rank.decode_contexts.is_empty() {
                         rank.num_decode_requests / verify_width.max(1)
@@ -120,6 +163,57 @@ impl AisimPricer {
         })
     }
 
+    fn encode_cp_rows(rank: &RankBatch) -> Result<ScheduledRequestMetrics, String> {
+        if rank.prefill_rows.len() != rank.num_prefill_requests as usize
+            || rank.decode_contexts.len() != rank.num_decode_requests as usize
+        {
+            return Err("CP row counts must match scheduled requests at verify width 1".into());
+        }
+        // Match A4's u32 token bounds and compare exact totals without wrapping.
+        rank.sum_prefill_tokens
+            .checked_add(rank.num_decode_requests)
+            .ok_or("CP total extend tokens overflow u32")?;
+        let count = rank.prefill_rows.len() + rank.decode_contexts.len();
+        let mut extend = Vec::with_capacity(count);
+        let mut past = Vec::with_capacity(count);
+        let (mut prefill_new, mut prefill_prefix, mut decode_context) = (0_u64, 0_u64, 0_u64);
+        for &(new, prefix) in &rank.prefill_rows {
+            if new == 0 {
+                return Err("CP prefill row must extend by at least one token".into());
+            }
+            new.checked_add(prefix)
+                .ok_or("CP prefill row context overflows u32")?;
+            prefill_new += u64::from(new);
+            prefill_prefix += u64::from(prefix);
+            extend.push(u64::from(new));
+            past.push(u64::from(prefix));
+        }
+        for &context in &rank.decode_contexts {
+            let prefix = context
+                .checked_sub(1)
+                .ok_or("decode context must include the current token")?;
+            decode_context += u64::from(context);
+            extend.push(1);
+            past.push(u64::from(prefix));
+        }
+        if prefill_new != u64::from(rank.sum_prefill_tokens)
+            || prefill_prefix != u64::from(rank.sum_prefill_kv_tokens)
+            || decode_context != u64::from(rank.sum_decode_kv_tokens)
+        {
+            return Err("CP row token sums must match scheduled token aggregates".into());
+        }
+        Ok(ScheduledRequestMetrics {
+            num_prefill_requests: rank.num_prefill_requests,
+            sum_prefill_tokens: rank.sum_prefill_tokens,
+            sum_prefill_kv_tokens: rank.sum_prefill_kv_tokens,
+            num_decode_requests: rank.num_decode_requests,
+            sum_decode_kv_tokens: rank.sum_decode_kv_tokens,
+            extend_lengths: Some(extend),
+            past_kv_lengths: Some(past),
+            ..Default::default()
+        })
+    }
+
     /// The ranks' metrics in rank order, each carrying its attention-DP rank
     /// as `dp_rank` (patch 2b: a DP-attention replica passes every rank,
     /// idle ones empty), as an attention-DP group's telemetry does.
@@ -149,6 +243,10 @@ impl StepPricer for AisimPricer {
         Ok(self.price_ms(ranks)? / 1000.0)
     }
 
+    fn needs_prefill_rows(&self) -> bool {
+        self.cp_rows
+    }
+
     /// SPOTLAB: patch 16 (spec). Operations dispatch prices `nextn + 1`
     /// rows per decode request.
     fn verify_width(&self) -> Option<u32> {
@@ -168,6 +266,250 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CP_DISPATCH: IterationDispatch = IterationDispatch::Operations {
+        verify_width: 1,
+        mixed: true,
+    };
+
+    #[test]
+    fn cp_rows_reject_incompatible_dispatch() {
+        let idle = RankBatch::default();
+        for dispatch in [
+            IterationDispatch::Unsupported,
+            IterationDispatch::WholeModel { sd_round: false },
+            IterationDispatch::WholeModel { sd_round: true },
+            IterationDispatch::Operations {
+                verify_width: 2,
+                mixed: true,
+            },
+        ] {
+            assert!(
+                AisimPricer::encode_rank(&idle, dispatch, true).is_err(),
+                "{dispatch:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cp_rows_encode_idle_rank_with_present_empty_lists() {
+        let metrics = AisimPricer::encode_rank(&RankBatch::default(), CP_DISPATCH, true)
+            .unwrap()
+            .scheduled_requests;
+        assert_eq!(metrics.extend_lengths, Some(Vec::new()));
+        assert_eq!(metrics.past_kv_lengths, Some(Vec::new()));
+    }
+
+    #[test]
+    fn cp_rows_reject_invalid_counts_lengths_and_sums() {
+        let idle = RankBatch::default();
+        let mixed = RankBatch {
+            num_prefill_requests: 1,
+            sum_prefill_tokens: 300,
+            sum_prefill_kv_tokens: 4096,
+            num_decode_requests: 2,
+            sum_decode_kv_tokens: 1503,
+            prefill_rows: vec![(300, 4096)],
+            decode_contexts: vec![501, 1002],
+        };
+        for (case, rank, error) in [
+            (
+                "missing prefill rows on zero-token prefill",
+                RankBatch {
+                    num_prefill_requests: 2,
+                    sum_prefill_kv_tokens: 4096,
+                    ..idle.clone()
+                },
+                "row counts",
+            ),
+            (
+                "missing decode row",
+                RankBatch {
+                    decode_contexts: vec![501],
+                    ..mixed.clone()
+                },
+                "row counts",
+            ),
+            (
+                "zero prefill extend",
+                RankBatch {
+                    num_prefill_requests: 2,
+                    prefill_rows: vec![(0, 4096), (300, 0)],
+                    ..mixed.clone()
+                },
+                "extend by at least one",
+            ),
+            (
+                "zero decode context",
+                RankBatch {
+                    sum_decode_kv_tokens: 501,
+                    decode_contexts: vec![501, 0],
+                    ..mixed.clone()
+                },
+                "include the current token",
+            ),
+            (
+                "prefill new sum mismatch",
+                RankBatch {
+                    sum_prefill_tokens: 299,
+                    ..mixed.clone()
+                },
+                "token sums",
+            ),
+            (
+                "prefill prefix sum mismatch",
+                RankBatch {
+                    sum_prefill_kv_tokens: 4095,
+                    ..mixed.clone()
+                },
+                "token sums",
+            ),
+            (
+                "decode context sum mismatch",
+                RankBatch {
+                    sum_decode_kv_tokens: 1502,
+                    ..mixed.clone()
+                },
+                "token sums",
+            ),
+            (
+                "zero prefill count with new tokens",
+                RankBatch {
+                    sum_prefill_tokens: 300,
+                    ..idle.clone()
+                },
+                "token sums",
+            ),
+            (
+                "zero prefill count with prefix",
+                RankBatch {
+                    sum_prefill_kv_tokens: 4096,
+                    ..idle.clone()
+                },
+                "token sums",
+            ),
+            (
+                "zero decode count with context",
+                RankBatch {
+                    sum_decode_kv_tokens: 500,
+                    ..idle.clone()
+                },
+                "token sums",
+            ),
+            (
+                "decode sum exceeds u32",
+                RankBatch {
+                    num_decode_requests: 2,
+                    sum_decode_kv_tokens: 1,
+                    decode_contexts: vec![u32::MAX, 2],
+                    ..idle.clone()
+                },
+                "token sums",
+            ),
+            (
+                "prefill row context overflow",
+                RankBatch {
+                    num_prefill_requests: 1,
+                    sum_prefill_tokens: 1,
+                    sum_prefill_kv_tokens: u32::MAX,
+                    prefill_rows: vec![(1, u32::MAX)],
+                    ..idle.clone()
+                },
+                "prefill row context overflows",
+            ),
+            (
+                "total extend overflow",
+                RankBatch {
+                    sum_prefill_tokens: u32::MAX,
+                    prefill_rows: vec![(u32::MAX, 0)],
+                    sum_prefill_kv_tokens: 0,
+                    ..mixed
+                },
+                "total extend tokens overflow",
+            ),
+        ] {
+            let actual = AisimPricer::encode_rank(&rank, CP_DISPATCH, true).unwrap_err();
+            assert!(actual.contains(error), "{case}: {actual}");
+        }
+    }
+
+    #[test]
+    fn debug_reports_cp_rows_and_opt_in_checks_dispatch() {
+        use aisim_core::perfmodel::engine::spec::EngineSpec;
+
+        // An op-free estimate-only spec tests construction without timing data.
+        let config = serde_json::from_value(serde_json::json!({
+            "schema_version": aisim_core::ENGINE_CONFIG_SCHEMA_VERSION,
+            "model_name": "MiniMaxAI/MiniMax-M2.5",
+            "system_name": "h100_pcie",
+            "backend": "trtllm",
+            "backend_version": "estimate",
+            "tp_size": 1,
+            "pp_size": 1,
+            "database_mode": "EMPIRICAL",
+            "enable_shared_layer": false
+        }))
+        .unwrap();
+        let spec = EngineSpec::new(config, Vec::new(), Vec::new());
+        let systems = Path::new("../third_party/aisim/python/aisim/src/aisim_core/systems");
+        let p = AisimPricer::from_spec_bytes(&spec.to_bincode().unwrap(), systems).unwrap();
+        assert!(format!("{p:?}").contains("cp_rows: false"));
+        let mut p = p.with_cp_rows().unwrap();
+        assert!(format!("{p:?}").contains("cp_rows: true"));
+        p.dispatch = IterationDispatch::WholeModel { sd_round: false };
+        assert!(p.with_cp_rows().is_err());
+    }
+
+    #[test]
+    fn cp_rows_preserve_exact_aggregates_and_legacy_rounding() {
+        let rank = RankBatch {
+            num_prefill_requests: 2,
+            sum_prefill_tokens: 301,
+            sum_prefill_kv_tokens: 4096,
+            num_decode_requests: 2,
+            sum_decode_kv_tokens: 1503,
+            decode_contexts: vec![501, 1002],
+            prefill_rows: vec![(1, 4096), (300, 0)],
+        };
+        let dispatch = IterationDispatch::Operations {
+            verify_width: 1,
+            mixed: true,
+        };
+        let cp = AisimPricer::encode_rank(&rank, dispatch, true)
+            .unwrap()
+            .scheduled_requests;
+        let extend = cp.extend_lengths.unwrap();
+        let past = cp.past_kv_lengths.unwrap();
+        let prefill = cp.num_prefill_requests as usize;
+        assert_eq!(prefill, 2);
+        assert_eq!(extend, [1, 300, 1, 1]);
+        assert_eq!(past, [4096, 0, 500, 1001]);
+        assert_eq!(extend.len(), prefill + cp.num_decode_requests as usize);
+        assert_eq!(
+            extend.iter().sum::<u64>(),
+            u64::from(cp.sum_prefill_tokens + cp.num_decode_requests)
+        );
+        assert_eq!(
+            past[..prefill].iter().sum::<u64>(),
+            u64::from(cp.sum_prefill_kv_tokens)
+        );
+        assert_eq!(
+            past[prefill..].iter().map(|p| p + 1).sum::<u64>(),
+            u64::from(cp.sum_decode_kv_tokens)
+        );
+        assert_eq!(cp.sum_decode_kv_tokens, 1503);
+
+        let legacy = AisimPricer::encode_rank(&rank, dispatch, false)
+            .unwrap()
+            .scheduled_requests;
+        assert_eq!(legacy.num_prefill_requests, cp.num_prefill_requests);
+        assert_eq!(legacy.sum_prefill_tokens, cp.sum_prefill_tokens);
+        assert_eq!(legacy.sum_prefill_kv_tokens, cp.sum_prefill_kv_tokens);
+        assert_eq!(legacy.num_decode_requests, cp.num_decode_requests);
+        assert_eq!(legacy.sum_decode_kv_tokens, 1502);
+        assert!(legacy.extend_lengths.is_none());
+        assert!(legacy.past_kv_lengths.is_none());
+    }
 
     /// Needs a compiled spec: `SPOTLAB_TEST_SPEC=<spec.bin>
     /// SPOTLAB_TEST_SYSTEMS=<aic systems root>`; skipped otherwise.
@@ -200,6 +542,7 @@ mod tests {
             num_decode_requests: 3,
             sum_decode_kv_tokens: 1000 + 2001 + 3001,
             decode_contexts: vec![1000, 2001, 3001],
+            ..Default::default()
         };
         let m = p.encode(&rank).unwrap().scheduled_requests;
         assert_eq!(

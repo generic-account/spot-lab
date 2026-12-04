@@ -109,6 +109,10 @@ struct Counting {
 }
 
 impl StepPricer for Counting {
+    fn needs_prefill_rows(&self) -> bool {
+        self.inner.needs_prefill_rows()
+    }
+
     fn step_time_s(&self, ranks: &[RankBatch]) -> Result<f64, String> {
         let t = Instant::now();
         let r = self.inner.step_time_s(ranks);
