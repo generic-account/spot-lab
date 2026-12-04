@@ -48,6 +48,9 @@ UNMEASURED_LAUNCH = {
 
 def row_digest(row):
     payload = {key: value for key, value in row.items() if key not in DIGEST_EXCLUSIONS}
+    if isinstance(payload.get("artifact"), dict):
+        # cp.md §6 / schemas.md: the trusted artifact digests keep their keys but hash as "".
+        payload["artifact"] = {**payload["artifact"], "bin_sha256": "", "systems_digest": ""}
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
