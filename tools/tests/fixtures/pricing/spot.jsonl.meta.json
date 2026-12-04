@@ -1,0 +1,13 @@
+{
+  "schema": "prices.spot.v1",
+  "provider": "aws",
+  "region": "us-east-1",
+  "clock": "utc_hour",
+  "t0_utc": "2026-11-01T00:30:00Z",
+  "az_map": {
+    "us-east-1a": "use1-az4"
+  },
+  "currency": "USD",
+  "unit": "per_instance_hour",
+  "source": "synthetic test fixture"
+}

@@ -1,0 +1,4 @@
+{"pool_type": "p5.48xlarge", "zone": "use1-az4", "t_s": -5400, "usd_per_hour": 2}
+{"pool_type": "p5.48xlarge", "zone": "use1-az4", "t_s": 1800, "usd_per_hour": 6}
+{"pool_type": "p5twin.48xlarge", "zone": "use1-az4", "t_s": -5400, "usd_per_hour": 2}
+{"pool_type": "p5twin.48xlarge", "zone": "use1-az4", "t_s": 1800, "usd_per_hour": 6}
