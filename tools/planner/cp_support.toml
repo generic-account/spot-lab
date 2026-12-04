@@ -32,7 +32,7 @@ dcp_comm = "ag_rs"
 prefix_caching = true
 launch_env = { VLLM_USE_DIRECT_DCP_Q_GATHER = "0", VLLM_USE_DIRECT_DCP_KV_GATHER = "0" }
 patches = ["A1", "A4"]
-artifact = { bin_sha256 = "", systems_digest = "", aisim_commit = "8d4c500a", aisim_data_rev = "c231f32b", aisim_system = "h200_sxm", aisim_backend = "vllm", aisim_backend_version = "0.32.0" }
+artifact = { bin_sha256 = "c0ce576058af4d64fad39c39508cdc1fad9dd24b01ab9428b8aa529ba68b5324", systems_digest = "851233bc908278ef699cea5c86108cd30f5bd4b84e401826a1f55fad50fef1eb", aisim_commit = "8d4c500a", aisim_data_rev = "c231f32b", aisim_system = "h200_sxm", aisim_backend = "vllm", aisim_backend_version = "0.32.0" }
 row_digest = "2eaab6a3b00c9eb903997c5dfe92d1005a4b23a5c93af7ab78c3664ff0f5cdcd"
 launch = { status = "none", log_sha256 = "", config_dump_sha256 = "", date = "", m1_records = [] }
 status = "source_checked"
@@ -80,7 +80,7 @@ dcp_comm = "ag_rs"
 prefix_caching = true
 launch_env = { VLLM_USE_DIRECT_DCP_Q_GATHER = "0", VLLM_USE_DIRECT_DCP_KV_GATHER = "0" }
 patches = ["A1", "A4"]
-artifact = { bin_sha256 = "", systems_digest = "", aisim_commit = "8d4c500a", aisim_data_rev = "c231f32b", aisim_system = "h200_sxm", aisim_backend = "vllm", aisim_backend_version = "0.32.0" }
+artifact = { bin_sha256 = "63ee45271e5efd750aae947a3246ee2413d620e9ddb174f6a38df8d76af5290b", systems_digest = "851233bc908278ef699cea5c86108cd30f5bd4b84e401826a1f55fad50fef1eb", aisim_commit = "8d4c500a", aisim_data_rev = "c231f32b", aisim_system = "h200_sxm", aisim_backend = "vllm", aisim_backend_version = "0.32.0" }
 row_digest = "852f70168499ab68c3b1e791e7dccfcecb900eb6d3f3bddd01d14985ee77e73d"
 launch = { status = "none", log_sha256 = "", config_dump_sha256 = "", date = "", m1_records = [] }
 status = "source_checked"
@@ -128,7 +128,7 @@ dcp_comm = "ag_rs"
 prefix_caching = true
 launch_env = { VLLM_USE_DIRECT_DCP_Q_GATHER = "0", VLLM_USE_DIRECT_DCP_KV_GATHER = "0" }
 patches = ["A1", "A4"]
-artifact = { bin_sha256 = "", systems_digest = "", aisim_commit = "8d4c500a", aisim_data_rev = "c231f32b", aisim_system = "h200_sxm", aisim_backend = "vllm", aisim_backend_version = "0.32.0" }
+artifact = { bin_sha256 = "21d8b26f60662717dd49206d0fc001ac7fd63a1a2ba0e1b914d093d45f36c9f0", systems_digest = "851233bc908278ef699cea5c86108cd30f5bd4b84e401826a1f55fad50fef1eb", aisim_commit = "8d4c500a", aisim_data_rev = "c231f32b", aisim_system = "h200_sxm", aisim_backend = "vllm", aisim_backend_version = "0.32.0" }
 row_digest = "b52fe3d03ff79f2a79bcd8b01cc30ee04917957f210b8b7a18758f26f266bd6b"
 launch = { status = "none", log_sha256 = "", config_dump_sha256 = "", date = "", m1_records = [] }
 status = "source_checked"
@@ -176,7 +176,7 @@ dcp_comm = "ag_rs"
 prefix_caching = true
 launch_env = { VLLM_USE_DIRECT_DCP_Q_GATHER = "0", VLLM_USE_DIRECT_DCP_KV_GATHER = "0" }
 patches = ["A1", "A4"]
-artifact = { bin_sha256 = "", systems_digest = "", aisim_commit = "8d4c500a", aisim_data_rev = "c231f32b", aisim_system = "h200_sxm", aisim_backend = "vllm", aisim_backend_version = "0.32.0" }
+artifact = { bin_sha256 = "d756f91d8355f6415bcbbfcfcba0f21e5c9052c568e140f97371fe962364d410", systems_digest = "851233bc908278ef699cea5c86108cd30f5bd4b84e401826a1f55fad50fef1eb", aisim_commit = "8d4c500a", aisim_data_rev = "c231f32b", aisim_system = "h200_sxm", aisim_backend = "vllm", aisim_backend_version = "0.32.0" }
 row_digest = "2056b91ae5771a5c1908c2a7da7edb70f4776645bb08505ad3efcc8644f4a225"
 launch = { status = "none", log_sha256 = "", config_dump_sha256 = "", date = "", m1_records = [] }
 status = "source_checked"

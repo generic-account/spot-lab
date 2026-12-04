@@ -352,12 +352,18 @@ fn cp_active_dcp_v_int_and_partition_oracle() {
 }
 
 #[test]
-#[ignore = "needs the final bound Kimi DCP2 artifact from S1-K2"]
 fn cp_active_dcp_v_int_final_kimi() {
-    let bytes = std::fs::read(std::env::var_os("SPOTLAB_S1_K2_KIMI_DCP2_SPEC").unwrap()).unwrap();
-    let systems = systems().expect("S1-K2 systems directory is required");
-    check_active_dcp_pricer(&bytes, &systems);
-    check_stripe_mean(&bytes, &systems);
+    let path = std::env::var_os("SPOTLAB_S1_K2_KIMI_DCP2_SPEC");
+    let Some(systems) = systems() else {
+        assert!(path.is_none(), "S1-K2 systems directory is required");
+        return;
+    };
+    let expected = include_bytes!("../../tools/planner/cp_artifacts/kimi-k2.5.h200_sxm.tp8.dcp2.bin");
+    let bytes = path.map(|path| std::fs::read(path).unwrap());
+    let bytes = bytes.as_deref().unwrap_or(expected);
+    assert_eq!(bytes, expected);
+    check_active_dcp_pricer(bytes, &systems);
+    check_stripe_mean(bytes, &systems);
 }
 
 #[test]

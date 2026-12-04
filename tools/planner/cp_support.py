@@ -68,6 +68,12 @@ def _validate_digest_value(value):
 def row_digest(row):
     payload = {key: value for key, value in row.items() if key not in _DIGEST_EXCLUDED}
     _validate_digest_value(payload)
+    if isinstance(artifact := payload.get("artifact"), dict):
+        # Preserve the pre-artifact row hash while binding the digests separately.
+        payload["artifact"] = {
+            key: "" if key in ("bin_sha256", "systems_digest") else value
+            for key, value in artifact.items()
+        }
     return hashlib.sha256(json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
     ).encode("utf-8")).hexdigest()

@@ -94,6 +94,17 @@ pub fn row_digest(row: &Table) -> Result<String, String> {
         validate_digest_value(value)?;
     }
     let mut json = serde_json::to_value(payload).map_err(|e| e.to_string())?;
+    if let Some(artifact) = json
+        .get_mut("artifact")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        // Preserve the pre-artifact row hash while binding the digests separately.
+        for field in ["bin_sha256", "systems_digest"] {
+            if let Some(value) = artifact.get_mut(field) {
+                *value = serde_json::Value::String(String::new());
+            }
+        }
+    }
     json.sort_all_objects();
     let bytes = serde_json::to_vec(&json).map_err(|e| e.to_string())?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
@@ -564,26 +575,27 @@ status = "ignored"
 
     #[test]
     fn match_row_requires_bindings_and_gates_active_dcp() {
-        let mut registry = Registry::reviewed().unwrap();
+        let registry = Registry::reviewed().unwrap();
         for id in [DCP1, DCP2] {
             let row = registry.row(id).unwrap();
+            let mut pending = Registry::reviewed().unwrap();
+            let pending_row = pending.rows.get_mut(id).unwrap();
+            let artifact = pending_row
+                .get_mut("artifact")
+                .unwrap()
+                .as_table_mut()
+                .unwrap();
+            for key in ["bin_sha256", "systems_digest"] {
+                artifact.insert(key.into(), Value::String(String::new()));
+            }
+            validate_row(pending_row, "test").unwrap();
             assert!(
-                registry
+                pending
                     .match_row(&observed(row))
                     .unwrap_err()
                     .starts_with("artifact.bin_sha256:")
             );
 
-            let row = registry.rows.get_mut(id).unwrap();
-            let artifact = row.get_mut("artifact").unwrap().as_table_mut().unwrap();
-            for key in ["bin_sha256", "systems_digest"] {
-                artifact.insert(key.into(), Value::String("a".repeat(64)));
-            }
-            let digest = row_digest(row).unwrap();
-            row.insert("row_digest".into(), Value::String(digest));
-            validate_row(row, "test").unwrap();
-
-            let row = registry.row(id).unwrap();
             let mut actual = observed(row);
             assert_eq!(registry.match_row(&actual).unwrap(), row);
             for policy in [

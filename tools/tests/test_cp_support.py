@@ -109,10 +109,13 @@ class RegistryCases:
                 updated = mutate(original)
                 if path in (("launch", "log_sha256"), ("launch", "config_dump_sha256")):
                     updated = "a" * 64
+                artifact_digest = path in (("artifact", "bin_sha256"), ("artifact", "systems_digest"))
+                if artifact_digest:
+                    updated = "c" * 64
                 if path == ("launch", "m1_records"):
                     updated = ["a" * 64]
                 changed = replace(row, path, updated)
-                excluded = path[0] in {"row_digest", "launch", "status", "evidence"}
+                excluded = artifact_digest or path[0] in {"row_digest", "launch", "status", "evidence"}
                 self.assertEqual(row_digest(changed) == row["row_digest"], excluded, path)
                 # These are the legal digest-excluded evidence updates. Unknown enums
                 # and a stale row_digest still fail schema validation.
