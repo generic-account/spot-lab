@@ -130,6 +130,7 @@ def adapt_spotlab(records: list[dict], spec: dict | None = None) -> list[dict]:
                     rates.append(h["wire_bytes"] / (hh["duration"] - lam))
             hops.append(hh)
         tau = b["tau"]
+        stage_tau = b.get("stage_tau")  # per-stage timing only
         if "compute" in b:
             compute = [list(c) if c is not None else [None, None] for c in b["compute"]]
         else:
@@ -140,13 +141,16 @@ def adapt_spotlab(records: list[dict], spec: dict | None = None) -> list[dict]:
                 if s == 0:
                     end = by[0]["start"] if 0 in by and P > 1 else b.get("retire")
                     # stage 0 may finish before its hop starts (receiver busy): duration only
-                    compute.append([None if end is None else end - tau, end])
+                    t0 = stage_tau[0] if stage_tau else tau
+                    compute.append([None if end is None else end - t0, end])
                 else:
                     st = by.get(s - 1, {}).get("end")
-                    compute.append([st, None if st is None else st + tau])
+                    ts = stage_tau[s] if stage_tau else tau
+                    compute.append([st, None if st is None else st + ts])
         out.append({"type": "batch", "seq": k, "rust_seq": b["seq"], "submit_t": b["submit"],
                     "entries": entries, "scheduled_tokens": sum(e["count"] for e in entries),
-                    "tau": tau, "compute": compute, "hops": hops, "retire_t": b.get("retire")})
+                    "tau": tau, **({"stage_tau": stage_tau} if stage_tau else {}),
+                    "compute": compute, "hops": hops, "retire_t": b.get("retire")})
     if rates:
         meta["observed_link_rate_Bps"] = {"min": min(rates), "max": max(rates)}
     arr = {a["id"]: a for a in spec.get("arrivals", [])}

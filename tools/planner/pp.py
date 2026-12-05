@@ -14,6 +14,11 @@ Separate from the legacy PP1 checks: only configured PP roles at width P > 1 use
   divided by that rank's bytes per KV block over its layers, floored. The logical KV block count
   is the minimum over stages (ranks within a stage are identical under these rules).
 
+* **Stage timing** (pp.md §3.2): ``[timing].stage_timing`` = ``per_stage`` (default: τ_s =
+  (n_s/L)·(T − E) + e_s with AISim's embedding / lm_head extras, which spotlab-run reads from the
+  role's own AISim engine) or ``equal`` (τ_s = T/P). The layout records it, so it reaches
+  ``[roles.<role>.pp].stage_timing``, the candidate id and the identity / dominance signatures.
+
 Inputs outside the IL model TOML (vocabulary size, tied embeddings, embedding precision) come
 from the planner registry ``[models.<id>.pp]`` table. APPROXIMATIONS (labeled): decoder layers
 are uniform (equal resident bytes per layer, the remainder after embedding/lm_head); every
@@ -31,6 +36,15 @@ from .catalog import BYTES_PER, ILModel
 DEFAULT_WORKSPACE_GB = 2.0  # pp.md §4 worked numbers [U, swept]: [timing].pp_workspace_gb
 # Embedding / lm_head storage precisions a PP layout accepts (whole-byte, unscaled formats).
 EMBEDDING_PRECISIONS = ("bf16", "fp16", "fp8")
+STAGE_TIMINGS = ("per_stage", "equal")  # [engine.scheduler.pipeline] stage_timing (pp.md §3.2)
+
+
+def stage_timing_of(tm: dict) -> str:
+    """The PP stage-timing mode of a spec's [timing] (default ``per_stage``)."""
+    mode = tm.get("stage_timing", "per_stage")
+    if mode not in STAGE_TIMINGS:
+        raise ValueError(f"[timing].stage_timing {mode!r}: one of {list(STAGE_TIMINGS)}")
+    return str(mode)
 
 
 def workspace_bytes_of(gb: float) -> int:
@@ -107,6 +121,7 @@ class PPLayout:
     inputs: PPInputs
     hbm_bytes: int = 0  # per GPU, the integer spotlab-run sizes from
     stages: List[StageLayout] = field(default_factory=list)
+    stage_timing: str = "per_stage"  # STAGE_TIMINGS
 
     @property
     def kv_blocks(self) -> int:
@@ -132,6 +147,7 @@ class PPLayout:
             "gpu_memory_utilization": float(self.gpu_memory_utilization),
             "hbm_bytes": int(self.hbm_bytes),
             "workspace_bytes": int(self.workspace_bytes),
+            "stage_timing": self.stage_timing,
             "expect": {
                 "kv_heads_per_rank": int(self.kv_heads_per_rank),
                 "kv_head_copies": int(self.kv_head_copies),
@@ -159,12 +175,14 @@ def pp_format_reason(model: ILModel) -> Optional[str]:
 
 def resolve_layout(model: ILModel, inputs: PPInputs, *, tp: int, ep: int, pp: int, hbm_bytes: int,
                    gpu_memory_utilization: float, workspace_bytes: int, block_size: int,
-                   ) -> Tuple[Optional[PPLayout], List[str]]:
+                   stage_timing: str = "per_stage") -> Tuple[Optional[PPLayout], List[str]]:
     """Resolve one PP shape's layout; returns (layout or None, rejection reasons). ``hbm_bytes``
     (per GPU) and ``workspace_bytes`` are integers: the exact values the run config carries."""
     if int(hbm_bytes) != hbm_bytes or int(workspace_bytes) != workspace_bytes:
         raise ValueError("resolve_layout: hbm_bytes and workspace_bytes must be integers")
     hbm_bytes, workspace_bytes = int(hbm_bytes), int(workspace_bytes)
+    if stage_timing not in STAGE_TIMINGS:
+        raise ValueError(f"stage_timing {stage_timing!r}: one of {list(STAGE_TIMINGS)}")
     reasons: List[str] = []
     why = pp_format_reason(model)
     if why:
@@ -212,5 +230,5 @@ def resolve_layout(model: ILModel, inputs: PPInputs, *, tp: int, ep: int, pp: in
         if free <= 0:
             reasons.append(f"pp_hbm_fit:weights:stage{i}")
     layout = PPLayout(pp, tp, ep, block_size, per_rank_heads, copies, gpu_memory_utilization, workspace_bytes,
-                      inputs, stages=stages, hbm_bytes=hbm_bytes)
+                      inputs, stages=stages, hbm_bytes=hbm_bytes, stage_timing=stage_timing)
     return layout, reasons

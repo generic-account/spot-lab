@@ -57,6 +57,11 @@
   "128": 233.13395152644966
  },
  "schema": "pp_ladder.tb.v1",
+ "stage_extras_ms": {
+  "embedding": 0.003023703703703704,
+  "lm_head": 3.1866416656376,
+  "source": "AicEngine.decode_step_per_op(1, 1024, 2): *_embedding + *_embedding_ar, *_logits_gemm"
+ },
  "tuple": {
   "backend": "vllm",
   "backend_version": "0.32.0",
