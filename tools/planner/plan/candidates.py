@@ -237,18 +237,32 @@ def _pd_ok(p: RoleChoice, d: RoleChoice, ratio: str) -> bool:
     return p.replicas * b == d.replicas * a
 
 
-def _id_table(table: dict, roles: Dict[str, RoleChoice]) -> dict:
+def _id_table(table: dict, roles: Dict[str, RoleChoice], results: Optional[Dict[str, RoleResult]] = None) -> dict:
     """The table a candidate id hashes, matching Rust `spotlab::driver::build::manifest::candidate_id`:
     `[candidate]` (without `policy_params`), plus `spec = {role: "<method>-<nextn>"}` for any
     speculating role, wrapped as `{"candidate": cand, "policy": {..., "name": policy}}` when
-    `policy_params` is present (run.v2 `[policy]`)."""
+    `policy_params` is present (run.v2 `[policy]`).
+
+    Configured PP roles (P > 1) add their run config `[roles.<role>.pp]` table (layout inputs and
+    `expect`, field names as written) as `"roles": {role: {"pp": table}}` beside `"candidate"`
+    (wrapping `cand` when there is no `[policy]`), so a layout input that leaves `kv_blocks`
+    unchanged (tied embeddings, workspace, HBM) still changes the id. Legacy and PP1 ids are
+    unchanged."""
     cand = {k: v for k, v in table.items() if k != "policy_params"}
     spec = {r: rc.spec for r, rc in roles.items() if rc.spec != "off"}
     if spec:
         cand["spec"] = spec
+    pp = {r: {"pp": results[r].pp.table()} for r, rc in roles.items()
+          if rc.is_pp and results is not None and r in results and results[r].pp is not None}
     if "policy_params" in table:
-        return {"candidate": cand, "policy": dict(table["policy_params"], name=table["policy"])}
-    return cand
+        out = {"candidate": cand, "policy": dict(table["policy_params"], name=table["policy"])}
+    elif pp:
+        out = {"candidate": cand}
+    else:
+        return cand
+    if pp:
+        out["roles"] = pp
+    return out
 
 
 def enumerate_candidates(spec: dict, ctx: Context, *, shapes: Optional[List[S3.Shape]] = None,
@@ -441,7 +455,7 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
             if ratio is not None:
                 table["pd_ratio"] = ratio
             sc = scope
-            out.append(Candidate(id_of(_id_table(table, rcs)), table, dict(rcs), dict(rr), not (reasons or pr),
+            out.append(Candidate(id_of(_id_table(table, rcs, rr)), table, dict(rcs), dict(rr), not (reasons or pr),
                                  list(reasons) + pr, sc, dict(ex)))
 
     if not headroom:

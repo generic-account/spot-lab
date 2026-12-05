@@ -774,7 +774,16 @@ pp_restart_s = [60.0]                 #   pp_detect_s, pp_restart_s >= 0; pp_loc
 pp_reload = ["local_survivors"]       #   pp_reload = "local_survivors" | "remote_all"
 
 [timing]
-pp_workspace_gb = 2.0                 # per-rank workspace subtracted before KV (pp.md §4) [U]
+pp_workspace_gb = 2.0                 # per-rank workspace subtracted before KV (pp.md §4) [U];
+                                      #   written as integer workspace_bytes = round(gb x 1e9)
+max_num_scheduled_tokens = 8192       # optional PP engine knobs, written to
+cudagraph_mode = "full_and_piecewise" #   [engine.scheduler.pipeline] of PP roles only
+cudagraph_capture_sizes = [1, 2, 4]   #   (absent = pinned vLLM 0.32 defaults)
+# analytic_traversal_s = 0.05         #   gate/debug only
+
+[network]
+pp_hop_latency_us = 100.0             # optional PP hop knobs (package 3), passed through
+pp_hop_streams = 16
 ```
 
 - **Gating.** `[search].multi_instance` is `"none"` or `"pp"`; any other value, or `"pp"` in an
@@ -790,7 +799,9 @@ pp_workspace_gb = 2.0                 # per-rank workspace subtracted before KV 
   vLLM `get_pp_indices`; query heads divide TP; KV heads per rank H/TP (H ≥ TP, H % TP = 0) or one
   head per rank with TP/H copies (H < TP, TP % H = 0), else `pp_kv_heads_layout`; K/V projection
   weights replicated on each owning rank; per stage and rank, `HBM × (1 − workspace_frac) −
-  weights − pp_workspace_gb` over the rank's bytes per KV block, floored; the minimum over stages
+  weights − workspace_bytes` over the rank's bytes per KV block, floored (HBM = the catalog
+  `hbm_gib_per_gpu × 2^30` rounded to integer bytes; `workspace_bytes = round(pp_workspace_gb ×
+  1e9)`; both integers are written to the run config and sized from); the minimum over stages
   is the logical `kv_blocks` and must hold one full `max_model_len` = `model.max_seq_len` sequence
   (`pp_hbm_fit:*`; vLLM's startup check). A `[timing].kv_blocks` override is rejected for PP
   roles (`pp_kv_blocks_override`); a width above the role's `max_instances` is rejected per shape
@@ -798,8 +809,12 @@ pp_workspace_gb = 2.0                 # per-rank workspace subtracted before KV 
   plain unwindowed attention layer group is validated (`pp_kv_format_unvalidated`). The AISim
   timing tuple is the PP1 tuple at the stage-local TP/EP (its whole-model memory fields are
   ignored). No DP-attention or speculation (`pp_dp_attention`, `pp_speculation`), a NIC required
-  (`pp_no_nic`). Registry inputs: `[models.<id>].pp = { vocab_size, tie_word_embeddings,
-  embedding_precision }` (`pp_layout_inputs_missing` without it). Candidate rules:
+  (`pp_no_nic`). `[timing].max_num_scheduled_tokens` above the shape's `max_num_batched_tokens`
+  is `pp_max_num_scheduled_tokens`; an unknown `cudagraph_mode` is a plan error. **P/D with a PP
+  role** is rejected per shape (`pp_pd_unsupported:package4`, and by the pair rule) until PP
+  package 4, so it is never sized or run. Registry inputs: `[models.<id>].pp = { vocab_size,
+  tie_word_embeddings, embedding_precision }` (`embedding_precision` ∈ bf16, fp16, fp8;
+  `pp_layout_inputs_missing` without the table). Candidate rules:
   `<role>:pp_policy:<name>` unless the policy is `vllm_restart`; `policy:pp_params_without_pp_role`;
   `<role>:pp_market_mix_not_whole_groups`.
 - **Counts and sizing.** A PP replica is one placement group of P instances
@@ -812,8 +827,16 @@ pp_workspace_gb = 2.0                 # per-rank workspace subtracted before KV 
   group); legacy-only pairs keep `pd_units`. A PP sizing probe uses the first `vllm_restart`
   policy table in spec order.
 - **Identity and dominance.** `[candidate.<role>]` of a configured PP role gains `pp = P` and
-  `multi_instance = "pp"` (so the candidate id changes with P); the engine-identity check also
-  compares the resolved layout. PP exact dominance adds the ordered layer/weight/KV layout,
+  `multi_instance = "pp"` (so the candidate id changes with P). The planner candidate key of a
+  candidate with configured PP roles also hashes their run config `[roles.<role>.pp]` tables
+  (inputs and `expect`, field names as written): `id_of({"candidate": cand, ["policy": …,]
+  "roles": {role: {"pp": table}}})`, so a layout input that leaves `kv_blocks` unchanged (tied
+  embeddings, workspace, HBM) still changes it; legacy and PP1 keys are unchanged. The run
+  config itself carries the table, so run.v2 `run_id` (the whole config) covers it. **Rust
+  follow-up:** `manifest::candidate_id` and the run.v3 identity projection
+  (`config/identity.rs`) must add the same `roles.<role>.pp` projection for parity (until then
+  run.v3 PP candidate ids resolved through `spotlab-run identity` omit it). The engine-identity
+  check also compares the resolved layout. PP exact dominance adds the ordered layer/weight/KV layout,
   stage-local TP/EP, the resolved `[timing]` graph mode, capture sizes and batch inputs
   (`"unresolved"` when absent) and the `[network]` hop inputs to the base signature (whose catalog
   simulation key already carries fabric, NIC caps, single-flow and burst schedule). Legacy
@@ -868,7 +891,8 @@ vocab_size = 128256                      # registry [models.<id>].pp
 tie_word_embeddings = false
 embedding_precision = "bf16"
 gpu_memory_utilization = 0.9             # 1 - planner workspace_frac
-workspace_bytes = 2000000000             # [timing].pp_workspace_gb x 1e9
+hbm_bytes = 47244640256                  # per-GPU HBM the layout was sized from (catalog, integer)
+workspace_bytes = 2000000000             # round([timing].pp_workspace_gb x 1e9), integer
 [roles.aggregated.pp.expect]             # recomputed by spotlab-run; a mismatch is a build error
 kv_heads_per_rank = 8
 kv_head_copies = 1
@@ -881,8 +905,13 @@ name = "vllm_restart"
 pp_restart_s = 60.0
 ```
 
+A PP role's `[engine.scheduler]` gains `[engine.scheduler.pipeline]` (`max_num_scheduled_tokens`,
+`cudagraph_mode`, `cudagraph_capture_sizes`, `analytic_traversal_s`) when `[timing]` sets any of
+them; `[network]` passes `pp_hop_latency_us` / `pp_hop_streams` through.
+
 Rust (package 6, `driver/config.rs`, `config/identity.rs`, `build/{fleet,manifest}.rs`) must
-accept `[roles.<role>.pp]` for configured PP roles only, recompute the layout from the model TOML's
+accept `[roles.<role>.pp]` for configured PP roles only, size from its `hbm_bytes` (not the IL
+hardware's memory capacity; pending in Rust), recompute the layout from the model TOML's
 geometry plus these inputs (vocabulary, tied embeddings and embedding precision come only from this
 table, sourced from the planner registry, never from the model TOML) under pp.md §4, compare it with `expect` (bytes within rounding; block counts
 exactly) and use `[engine].kv_blocks` as the logical capacity. `candidate_id` already hashes the

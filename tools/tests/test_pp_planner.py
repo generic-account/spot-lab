@@ -15,14 +15,14 @@ from tools.planner import plan as P
 from tools.planner import pp as PPL
 from tools.planner import search3 as S3
 from tools.planner import sizing as SZ
-from tools.planner.feasibility import Context, RoleChoice, check_role, check_shape
+from tools.planner.feasibility import Context, RoleChoice, check_pair, check_role, check_shape
 from tools.planner.ids import id_of
 from tools.planner.layout import MarketCounts, RoleLayout
 from tools.planner.plan.candidates import _id_table
 from tools.tests.test_search_v3 import PROVIDER, REG, ROOT, V3, _fake_sizing, ctx3, opts
 
 GB = 1e9
-L40S = PROVIDER["g6e.2xlarge"].hbm_gib_per_gpu * C.GIB
+L40S = int(round(PROVIDER["g6e.2xlarge"].hbm_gib_per_gpu * C.GIB))
 
 
 def pp_rc(it="g6e.2xlarge", tp=1, ep=1, pp=2, replicas=0, sf=0.0, standby=0, variant="", role="aggregated", **kw):
@@ -94,9 +94,11 @@ def test_pp_md_worked_numbers():
 
 # ----------------------------------------------------------------- spec gating (§7 Search)
 def pp_spec(tmp_path, roles, *, search_extra='variant = ["fp8dyn"]', mi="pp", schema="experiment.v3",
-            modes='["failure_free"]', name="pp.toml"):
-    text = V3.format(provider="providers/aws.toml", timing_extra="", search_extra=search_extra, roles=roles,
-                     env_extra="", modes=modes)
+            modes='["failure_free"]', name="pp.toml", timing_extra="", network_extra=""):
+    text = V3.format(provider="providers/aws.toml", timing_extra=timing_extra, search_extra=search_extra,
+                     roles=roles, env_extra="", modes=modes)
+    if network_extra:
+        text = text.replace("[network]\n", f"[network]\n{network_extra}\n", 1)
     text = text.replace('multi_instance = "none"', f'multi_instance = "{mi}"').replace(
         'schema = "experiment.v3"', f'schema = "{schema}"')
     p = tmp_path / name
@@ -312,34 +314,23 @@ policy = ["vllm_restart"]
 """
 
 
-def test_pd_pp_sizing_probe_and_main_plan_admit_first_increment(tmp_path):
-    """PP2 prefill (g6e.12xlarge) and PP1 decode packed two per p5.48xlarge at 1:2: the first
-    increment is 2 prefill + 1 decode instances, admitted under exactly those per-role bounds in a
-    sizing probe and the main plan (the legacy m = lcm(rpi) rule would need 4 + 2)."""
+def test_pd_with_pp_is_gated_at_the_planner(tmp_path):
+    """P/D with a PP role (here a PP2 prefill) is rejected by spotlab-run until package 4: the PP
+    shape is infeasible with a clear reason, so no unit is sized and no candidate is runnable. The
+    reduced-ratio increment rule itself stays covered by test_pd_increment_reduced_ratio_rule."""
     pairs = 'pd_pairs = [{ prefill = { instance_type = "g6e.12xlarge" }, decode = { instance_type = "p5.48xlarge" } }]'
     p = pp_spec(tmp_path, PD_PP.format(), search_extra=f'variant = ["bf16"]\npd_ratio = ["1:2"]\n{pairs}')
     o = opts(tmp_path / "o")
-    P.plan(p, P.Options(**{**o.__dict__, "stage": "shapes"}))
     sp = P.load_spec(p, ROOT)
     ctx = P.build_context(sp, o)
     shapes, _ = P.shape_table(sp, ctx)
-    (unit,) = SZ.sizing_units(sp, shapes)
-    assert unit.max_n == 1
-    probe = SZ.representative(sp, ctx, unit, 1)
-    assert probe.feasible, probe.reasons
-    assert probe.table["prefill"]["replicas"] == 1 and probe.table["prefill"]["pp"] == 2
-    assert probe.table["decode"]["replicas"] == 2 and "pp" not in probe.table["decode"]
-    assert probe.results["prefill"].derived["instances"] == 2 and probe.results["decode"].derived["instances"] == 1
-    # The largest prefill spot fraction (1.0) as whole groups.
-    assert probe.results["prefill"].derived["spot_instances"] == 2
-    sz = _fake_sizing(p, o, lambda u: {"interactive": 1, "relaxed": 1})
-    P.plan(p, opts(tmp_path / "o", sizing=sz))
-    c = pd.read_parquet(tmp_path / "o/candidates.parquet")
-    assert set(c["fleet_n"]) == {1}, "+1 would exceed the per-role bounds"
-    assert set(c["prefill_replicas"]) == {1} and set(c["decode_replicas"]) == {2}
-    assert set(c["prefill_instances"]) == {2} and set(c["decode_instances"]) == {1}
-    assert set(c["prefill_spot_count"]) <= {0, 2}, "prefill spot counts form whole groups"
-    assert c["feasible"].all()
+    pre = [s for s in shapes if s.role == "prefill" and s.rc.is_pp]
+    assert pre and all(not s.feasible and "pp_pd_unsupported:package4" in s.result.reasons for s in pre)
+    assert SZ.sizing_units(sp, shapes) == []
+    # The pair rule rejects it too (defense in depth for any caller that skips the shape gate).
+    sh = pre[0]
+    dec = next(s for s in shapes if s.role == "decode")
+    assert "pp_pd_unsupported:package4" in check_pair(sh.rc, dec.rc, sh.result, dec.result)
 
 
 def test_aggregated_pp_headroom_sizes_whole_groups(tmp_path):
@@ -387,8 +378,12 @@ def test_pp_run_configs_identity_and_policy_params(tmp_path):
     for key, cfg in cfgs.items():
         role = cfg["candidate"]["aggregated"]
         by_pp.setdefault(role.get("pp", 1), []).append((key, cfg))
-        # The planner key is the Rust run.v2 candidate_id form ([candidate] + [policy]).
-        assert key == id_of({"candidate": cfg["candidate"], "policy": cfg["policy"]})
+        # The planner key: [candidate] + [policy], plus the role's [roles.<role>.pp] table for a
+        # configured PP role (docs/schemas.md "Configured PP roles", identity).
+        ident = {"candidate": cfg["candidate"], "policy": cfg["policy"]}
+        if role.get("multi_instance") == "pp":
+            ident["roles"] = {"aggregated": {"pp": cfg["roles"]["aggregated"]["pp"]}}
+        assert key == id_of(ident)
         assert cfg["policy"]["name"] == "vllm_restart" and cfg["policy"]["pp_reload"] == "remote_all"
         assert cfg["policy"]["pp_restart_s"] in (60.0, 120.0) and isinstance(cfg["policy"]["pp_restart_s"], float)
     # PP2 does not fit one maximum sequence; PP1 does not fit at all; PP3 and PP4 run.
@@ -505,3 +500,155 @@ def test_avail_grid_fleet_class_for_pp_groups():
                         "aggregated_multi_instance": "pp", "aggregated_pp": 3}])
     assert AG.fleet_classes_from_candidates(df, ["on_demand_base"]) == {"k": "on_demand_base"}
     assert AG.fleet_classes_from_candidates(df, ["spot_fraction_0.5"]) == {"k": "spot_fraction_0.5"}
+
+
+# ----------------------------------------------------------------- round 2 (review fixes)
+def _plan_pp(tmp_path, pp="[3]", **kw):
+    """Plan aggregated Llama-70B fp8dyn PP on g6e.2xlarge; return the PP run configs."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    p = pp_spec(tmp_path, agg(pp=pp), **kw)
+    P.plan(p, opts(tmp_path / "o"))
+    lines = [json.loads(l) for l in (tmp_path / "o/plan.jsonl").read_text().splitlines()]
+    cfgs = [(l["meta"]["candidate_key"], tomllib.loads((tmp_path / "o" / l["toml"]).read_text())) for l in lines]
+    return [(k, c) for k, c in cfgs if c["candidate"]["aggregated"].get("multi_instance") == "pp"]
+
+
+def test_pp_table_carries_integer_hbm_and_workspace(tmp_path):
+    """`hbm_bytes` (per GPU) and `workspace_bytes` are the integers the layout was sized from; a
+    fractional workspace (2.00051056649 GB) is rounded once and sized from that integer."""
+    (_, cfg), *_ = _plan_pp(tmp_path, timing_extra="pp_workspace_gb = 2.00051056649")
+    lay = cfg["roles"]["aggregated"]["pp"]
+    assert lay["hbm_bytes"] == L40S and isinstance(lay["hbm_bytes"], int)
+    assert lay["workspace_bytes"] == 2000510566
+    m = C.load_il_model(ROOT / "spotlab/configs/models/llama-3.1-70b-fp8dyn.toml")
+    inp = PPL.PPInputs.from_entry(REG["models"]["llama-3.1-70b"])
+    want, _ = PPL.resolve_layout(m, inp, tp=1, ep=1, pp=3, hbm_bytes=lay["hbm_bytes"], gpu_memory_utilization=0.9,
+                                 workspace_bytes=lay["workspace_bytes"], block_size=16)
+    assert lay == want.table() and cfg["engine"]["kv_blocks"] == want.kv_blocks
+    with pytest.raises(ValueError, match="integers"):
+        PPL.resolve_layout(m, inp, tp=1, ep=1, pp=3, hbm_bytes=L40S, gpu_memory_utilization=0.9,
+                           workspace_bytes=2000510566.49, block_size=16)
+
+
+@pytest.mark.parametrize("prec,ok", [("bf16", True), ("fp16", True), ("fp8", True), ("fp4", False), ("fp32", False)])
+def test_embedding_precision_restricted(prec, ok):
+    entry = {"pp": {"vocab_size": 1000, "embedding_precision": prec}}
+    if ok:
+        assert PPL.PPInputs.from_entry(entry).embedding_precision == prec
+    else:
+        with pytest.raises(ValueError, match="embedding_precision"):
+            PPL.PPInputs.from_entry(entry)
+
+
+def test_pp_identity_includes_the_layout_table(tmp_path):
+    """Candidate keys hash `[roles.<role>.pp]` for configured PP roles: a workspace change of one
+    byte or a tied-embedding toggle changes the key even when kv_blocks does not."""
+    (k0, c0), *_ = _plan_pp(tmp_path / "a")
+    k1, c1 = next((k, c) for k, c in _plan_pp(tmp_path / "b", timing_extra="pp_workspace_gb = 2.000000001")
+                 if c["candidate"] == c0["candidate"] and c.get("policy") == c0.get("policy"))
+    l0, l1 = c0["roles"]["aggregated"]["pp"], c1["roles"]["aggregated"]["pp"]
+    assert l1["workspace_bytes"] == l0["workspace_bytes"] + 1
+    assert c0["engine"]["kv_blocks"] == c1["engine"]["kv_blocks"] and c0["candidate"] == c1["candidate"]
+    assert k0 != k1
+    # Tied embeddings: same table and kv_blocks otherwise (a synthetic layout), different key.
+    (tmp_path / "f").mkdir()
+    ctx = fixture_ctx(tmp_path / "f")
+    rc = replace(pp_rc(it="g6e.2xlarge", tp=1, pp=16), replicas=1)
+    res = check_role(rc, ctx)
+    assert res.pp is not None
+    tied = replace(res, pp=replace(res.pp, inputs=replace(res.pp.inputs, tie_word_embeddings=True)))
+    assert tied.pp.kv_blocks == res.pp.kv_blocks
+    table = {"policy": "vllm_restart", "aggregated": rc.table()}
+    ka = id_of(_id_table(table, {"aggregated": rc}, {"aggregated": res}))
+    kb = id_of(_id_table(table, {"aggregated": rc}, {"aggregated": tied}))
+    assert ka != kb
+    assert _id_table(table, {"aggregated": rc}, {"aggregated": res})["roles"]["aggregated"]["pp"] == res.pp.table()
+    # PP1 / legacy keys are unchanged: no roles projection without a configured PP role.
+    legacy = replace(rc, pp=1, multi_instance="")
+    lt = {"policy": "drain", "aggregated": legacy.table()}
+    assert _id_table(lt, {"aggregated": legacy}, {"aggregated": res}) == lt
+
+
+def test_pipeline_knobs_reach_the_run_config(tmp_path):
+    knobs = ('max_num_scheduled_tokens = 10\ncudagraph_mode = "none"\ncudagraph_capture_sizes = [1, 2, 4]')
+    pp_cfgs = _plan_pp(tmp_path, pp="[1, 3]", timing_extra=knobs)
+    assert pp_cfgs
+    for _, cfg in pp_cfgs:
+        assert cfg["engine"]["scheduler"]["pipeline"] == {
+            "max_num_scheduled_tokens": 10, "cudagraph_mode": "none", "cudagraph_capture_sizes": [1, 2, 4]}
+    # Non-PP roles never carry the table (Rust rejects it there).
+    lines = [json.loads(l) for l in (tmp_path / "o/plan.jsonl").read_text().splitlines()]
+    for l in lines:
+        cfg = tomllib.loads((tmp_path / "o" / l["toml"]).read_text())
+        if cfg["candidate"]["aggregated"].get("multi_instance") != "pp":
+            assert "pipeline" not in cfg["engine"]["scheduler"]
+    # Without the knobs no pipeline table is written (pinned vLLM 0.32 defaults).
+    (_, cfg), *_ = _plan_pp(tmp_path / "d")
+    assert "pipeline" not in cfg["engine"]["scheduler"]
+    from tools.planner.plan.run_config import pipeline_section
+
+    with pytest.raises(P.PlanError, match="cudagraph_mode"):
+        pipeline_section({"cudagraph_mode": "FULL"})
+
+
+def test_pipeline_budget_above_batched_tokens_is_infeasible(tmp_path):
+    p = pp_spec(tmp_path, agg(pp="[3]"), timing_extra="max_num_scheduled_tokens = 100000000")
+    sp = P.load_spec(p, ROOT)
+    shapes, _ = P.shape_table(sp, P.build_context(sp, opts(tmp_path / "o")))
+    pp = [s for s in shapes if s.rc.is_pp]
+    assert pp and all(any(r.startswith("pp_max_num_scheduled_tokens:") for r in s.result.reasons) for s in pp)
+
+
+def test_pp_hop_network_knobs(tmp_path):
+    ctx = fixture_ctx(tmp_path)
+    spec = {"search": {"multi_instance": "pp", "aggregated": {"instance_types": ["g6e.2xlarge"],
+                                                              "tp": [1], "ep": [1], "pp": [16]}},
+            "timing": {}, "network": {}}
+    a = S3.enumerate_shapes(spec, ctx, [""], ["vllm_default"])[0]
+    x0 = S3.pp_dominance_extra(spec, a)
+    assert S3.pp_dominance_extra(dict(spec, network={"pp_hop_latency_us": 50.0}), a) != x0
+    assert S3.pp_dominance_extra(dict(spec, network={"pp_hop_streams": 8}), a) != x0
+    (_, cfg), *_ = _plan_pp(tmp_path / "p", network_extra="pp_hop_latency_us = 50.0\npp_hop_streams = 8")
+    assert cfg["network"]["pp_hop_latency_us"] == 50.0 and cfg["network"]["pp_hop_streams"] == 8
+    assert isinstance(cfg["network"]["pp_hop_streams"], int)
+
+
+def _pp_bin():
+    from tools.tests.test_search_v3 import _bin
+
+    return _bin()
+
+
+@pytest.mark.skipif(_pp_bin() is None, reason="spotlab-run not built (tools/cargo_shared.sh build ...)")
+def test_planner_pp_config_runs_through_the_cli(tmp_path):
+    """End to end: a planner-generated Llama-70B fp8dyn PP3 run config (with pipeline knobs) is
+    accepted by spotlab-run, whose recomputed layout matches `expect` (bytes within 4 B per rank,
+    block counts exactly) and whose manifest records the pipeline knobs."""
+    import subprocess
+
+    import tomli_w
+
+    knobs = 'max_num_scheduled_tokens = 512\ncudagraph_mode = "none"'
+    pp_cfgs = _plan_pp(tmp_path / "p", timing_extra=knobs)
+    _, cfg = pp_cfgs[0]
+    d = tmp_path / "run"
+    d.mkdir()
+    (d / "in.toml").write_text(tomli_w.dumps(cfg))
+    r = subprocess.run([str(_pp_bin()), str(d / "in.toml"), str(d / "out")], capture_output=True, text=True,
+                       cwd=ROOT, timeout=900)
+    if r.returncode != 0 and "hbm_bytes" in r.stderr:
+        pytest.xfail("spotlab-run does not read [roles.<role>.pp].hbm_bytes yet (Rust package 6 change "
+                     f"pending on pp-pkg3): {r.stderr.strip().splitlines()[-1][:300]}")
+    assert r.returncode == 0, r.stderr[-3000:]
+    man = json.loads((d / "out/manifest.json").read_text())
+    engines = man["components"]["engine"]
+    got = next(e["pp"] for e in (engines.values() if isinstance(engines, dict) else engines) if e.get("pp"))
+    want = cfg["roles"]["aggregated"]["pp"]
+    assert got["stage_layers"] == want["stage_layers"]
+    assert got["kv_blocks"] == want["expect"]["kv_blocks"] == cfg["engine"]["kv_blocks"]
+    assert got["kv_heads_per_rank"] == want["expect"]["kv_heads_per_rank"]
+    assert got["kv_head_copies"] == want["expect"]["kv_head_copies"]
+    for key in ("weight_bytes_per_rank", "kv_bytes_per_block_per_rank"):
+        assert len(got[key]) == len(want["expect"][key])
+        assert all(abs(a - b) <= 4 for a, b in zip(got[key], want["expect"][key])), key
+    assert got["timing"]["max_num_scheduled_tokens"] == 512 and got["timing"]["cudagraph_mode"] == "none"

@@ -208,7 +208,7 @@ def representative(spec: dict, ctx, unit: Unit, n: int) -> P.Candidate:
         table["pd_ratio"] = unit.ratio
     res = {r: check_role(rc, ctx) for r, rc in rcs.items()}
     reasons = [f"{r}:{x}" for r, rr in res.items() for x in rr.reasons]
-    return P.Candidate(id_of(_id_table(table, rcs)), table, rcs, res, not reasons, reasons)
+    return P.Candidate(id_of(_id_table(table, rcs, res)), table, rcs, res, not reasons, reasons)
 
 
 def next_needed(unit: Unit, slos: List[str], q_min: float, n_cap: int) -> List[int]:
