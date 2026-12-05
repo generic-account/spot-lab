@@ -772,7 +772,11 @@ fn cli_pp2_stage_timing_is_identical_failure_free_and_eviction_mode() {
         let m = json(&out.join("manifest.json"));
         let pp = &m["components"]["engine"][0]["pp"];
         assert_eq!(pp["stage_layers"], serde_json::json!([16, 16]), "{m:#}");
-        assert!(pp["timing"]["model"].as_str().unwrap().starts_with("equal-stage split"));
+        // Default per-stage timing (pp.md §3.3 A6); this roofline-priced role has no per-op
+        // breakdown, so its extras are zero.
+        assert!(pp["timing"]["model"].as_str().unwrap().starts_with("per-stage"), "{m:#}");
+        assert_eq!(pp["timing"]["stage_split"]["mode"], "per_stage");
+        assert_eq!(pp["timing"]["stage_split"]["extras_s"], serde_json::json!([0.0, 0.0]));
         assert_eq!(pp["timing"]["hop_protocol"], "rdma");
         assert_eq!(pp["timing"]["queue_depth"], 2);
         assert!(pp["timing"]["tp_allgather"].as_str().unwrap().contains("omitted"));
