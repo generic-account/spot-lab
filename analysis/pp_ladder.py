@@ -4,12 +4,13 @@ Closed forms (sync V1 runner, Q = P, stage times τ_s(b) summing to the AISim st
 equal split τ_s = T/P; pp.md §8 item 4):
 
 * **Hop.** One activation hop carries ``rows × n_tensors × hidden × dtype_bytes`` bytes and takes
-  ``x = λ_hop + bytes / r_link`` (`hop_s`); r_link = min(NIC, single-flow × streams × TP).
+  ``x = λ_hop + bytes / r_link`` (`hop_s`); r_link = min(sustained NIC, single-flow × streams × TP).
 * **Lone request.** TTFT = T_prefill(n) + (P − 1)·x_prefill(n) for a one-chunk prompt; TPOT =
   T_decode(1) + (P − 1)·x_decode(1). Both are exact under any stage split (Σ τ_s = T).
-* **Saturated pipeline.** With P batches of b rows in flight, one batch retires every
-  max(τ_max(b), x(b)) (compute-bound when hops overlap), so the decode token rate is ≤
-  b / τ_max(b) = P·b / T(b) under the equal split; a single instance gives b / T(b).
+* **Saturated pipeline.** With P batches of b rows in flight under the sync V1 stage-hold rule, one
+  batch retires every max_s(τ_s + k_s·x(b)), k_s = number of hops adjacent to stage s (1 at the ends,
+  2 in the middle); the decode token rate is b / that (`saturated_rate`); x = 0 gives b / τ_max.
+  Initial fleets are past the NIC burst window, so x uses the baseline rate (`_link_gbps`).
 * **One kill.** A replica whose member is killed at t is down from t to
   t + d + pending + boot + W_s / r_load + pp_restart_s (`expected_downtime_s`), where W_s is the
   replacement's stage weight bytes and r_load = min(per-client, single-flow × streams, deser, NIC).
@@ -35,6 +36,7 @@ LONE_TOL = 0.02      # lone TTFT / TPOT vs closed form (relative)
 SAT_TOL = 0.10       # saturated token rate vs the stage-time prediction (relative)
 DOWN_TOL_S = 1.0     # step 4 downtime: max(1 s, 1 %)
 DOWN_TOL_REL = 0.01
+SAT_CTX = 384.0      # sat workloads: 128 in + 512 out, cohorts ramp 128 -> 640: time-mean context 384
 N_TENSORS = 2        # vLLM PP intermediate tensors: hidden_states + residual (pp.md §8.3)
 DTYPE_BYTES = 2      # BF16 activations
 
@@ -84,9 +86,15 @@ def stage_fracs(P: int, fracs: Optional[Sequence[float]] = None) -> List[float]:
 
 
 def saturated_rate(b: float, T_b: float, P: int, fracs: Optional[Sequence[float]] = None, x: float = 0.0) -> float:
-    """Decode tokens/s of a pipeline with P in-flight batches of b rows: b / max(τ_max, x)."""
-    tau = max(stage_fracs(P, fracs)) * T_b
-    return b / max(tau, x)
+    """Decode tokens/s of a pipeline with P in-flight batches of b rows, under the sync V1 runner's
+    stage-hold rule (src/simulation/engine/pp_stage.rs): a stage holds a batch from the start of the
+    hop into it until its own outgoing hop finishes (the last stage: until its compute finishes),
+    so a stage's period per batch is τ_s + (number of adjacent hops)·x: τ + x at the ends,
+    τ + 2x in the middle. One batch retires every max_s of that: b / max_s(τ_s + k_s·x). With x = 0
+    this is the overlap-free bound b / τ_max."""
+    f = stage_fracs(P, fracs)
+    k = [(1 if s > 0 else 0) + (1 if s < P - 1 else 0) for s in range(P)]
+    return b / max(fr * T_b + ks * x for fr, ks in zip(f, k))
 
 
 def load_rate_gbps(per_client_gbps: float, deser_gbps_per_gpu: float, tp: int, deser_gbps: float,
@@ -249,7 +257,12 @@ def _model_hidden(cfg: dict) -> int:
 
 def _link_gbps(t: dict, tp: int, streams: int) -> float:
     sf = (t.get("single_flow_gbps") or {}).get("ip_placement_group", (t.get("single_flow_gbps") or {}).get("ip", math.inf))
-    nic = (t.get("burst") or {}).get("burst_gbps", t.get("nic_total_gbps", math.inf))
+    # Initial fleets are launched 3601 s before t = 0 (instances.jsonl), past the burst window, so the
+    # sim prices hops at the sustained (baseline) NIC rate. Hops of a replacement launched mid-run
+    # would run at burst_gbps for burst_s (step 4 has none before its first post-rejoin request).
+    b = t.get("burst") or {}
+    nic = min(float(b["baseline_gbps"]), float(t.get("nic_total_gbps", math.inf))) if "baseline_gbps" in b \
+        else t.get("nic_total_gbps", math.inf)
     return min(float(nic), float(sf) * streams * tp)
 
 
@@ -299,7 +312,7 @@ def step2(lone_runs, sat_runs, tb) -> List[dict]:
     """8B TP1 vs PP2: lone closed forms on both; saturated rates vs prediction on both, and the
     PP2/TP1 rate ratio vs the predicted ratio."""
     out = [_lone(r, tb, 1024, 1088.0) for r in _runs(lone_runs).itertuples()]
-    sats = {r.P: _sat(r, tb, 640.0) for r in _runs(sat_runs).itertuples()}
+    sats = {r.P: _sat(r, tb, SAT_CTX) for r in _runs(sat_runs).itertuples()}
     out += list(sats.values())
     if 1 in sats and 2 in sats and all("observed_tok_s" in s for s in sats.values()):
         out.append(check_ratio(sats[2]["observed_tok_s"], sats[1]["observed_tok_s"],
@@ -309,7 +322,7 @@ def step2(lone_runs, sat_runs, tb) -> List[dict]:
 
 def step3(lone_runs, sat_runs, tb) -> List[dict]:
     return [_lone(r, tb, 1024, 1088.0) for r in _runs(lone_runs).itertuples()] + \
-           [_sat(r, tb, 640.0) for r in _runs(sat_runs).itertuples()]
+           [_sat(r, tb, SAT_CTX) for r in _runs(sat_runs).itertuples()]
 
 
 def step4(kill_runs, t_kill: float = 610.0, tb: Optional[dict] = None) -> List[dict]:

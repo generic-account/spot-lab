@@ -153,3 +153,32 @@ The ladder is cheap: steps 2–4 are 8 single runs, minutes of CPU each.
 - **Rows per batch.** The saturated check reads `ts_replica.batch_mean` as rows per batch. If PP replicas report per-stage passes there, the check fails loudly, which is the point.
 - **After the per-stage timing fix,** rerun steps 2–4 with `stage_fracs` from the run config. The lone closed forms are unchanged (Σ τ_s = T). The saturated bound becomes b / τ_last(b). Record both results with their labels.
 - **Smoke status (2026-12-05).** Burst run `a213b73ff95e49b8a84531d8517035bc` (steps 3-lone and 4, on `pp6-planner-fixes` + this work) planned and built fine, but all 3 runs were refused at config load with ``unknown field `hbm_bytes` `` in `[roles.aggregated.pp]`. That is the expected gap until the Rust fix from `pp-pkg3` merges, so we stopped there and used 1 burst run. No sec/sim-hour has been measured yet, so the cost estimate in §6 is still an extrapolation.
+
+### Ladder run (equal-stage), 2026-12-05
+
+Burst run `bf76cdcbceda49e8a0128d2049d7bd4b` (all of steps 1b, 2, 3, 4 in one run via `experiments/pp_ladder/burst_ladder.sh`; commit `f88323e5`, spotlab-run sha256 `ef719fcd9fb5…`; every run loaded, the `hbm_bytes` gap is closed; the five plans (8 runs) took 2–3 s of wall each, plus the two step-1b runs at 0.4 s each). Timing label: vLLM 0.32-class, sync V1 Q = P, equal-stage split, PP hops at the baseline NIC rate. `b72f340bd4587106.bin` was in the dataset.
+
+**First pass with the committed closed forms: steps 2 and 3 failed.** All four mismatches were errors in the prediction, not in the simulator (class b); step 1b and step 4 passed unchanged. Fixes in `analysis/pp_ladder.py` and the tables:
+
+1. *Hop rate.* Lone PP TTFT was 96.4 ms (8B PP2) and 794.9 ms (70B PP5) against 76.3 / 633.9 ms predicted. The excess equals the prefill hop at exactly 5.00 Gbit/s, not 20: initial fleets are launched at t = -3601 s (`instances.jsonl`), past the 300 s burst window, so the sim prices hops at the sustained rate (as pp.md §3.2 and §9 specify). `_link_gbps` now uses `baseline_gbps`. (The note above assumed burst; it does not apply to the initial fleet.) After the fix the lone TTFT and TPOT match to 1e-8.
+2. *Saturated context.* The sat workload is 128 in / 512 out in cohorts, so the time-mean decode context is 384, not 640 (the end-of-life context; `aisim_tb.py` had labelled it a mean). `aisim_tb.py` now adds ctx 384 (tables regenerated with the same pinned AISim; existing entries reproduced bit-for-bit) and `SAT_CTX = 384` is used. TP1 saturated went from +17.5% to -5.7%.
+3. *Stage-hold.* The runner holds a batch in a stage from the start of the hop into it until its own outgoing hop finishes (`pp_stage.rs` header, test `link_bound_three_stages_retire_every_two_hops`), so hops do not overlap compute: period = τ + k·x (k = 1 at the ends, 2 in the middle), not max(τ, x). `saturated_rate` implements this. This is a documented simulator semantic (no async-send overlap), not fitted; but the form was chosen after seeing PP2 at -24% and PP5 at -15% under the overlap form. Whether vLLM overlaps send with the next compute is a modeling question for the owner.
+
+**Final results** (all from the same runs; tolerances as in the table above):
+
+| Check | Predicted | Measured | Tol | Result |
+|---|---|---|---|---|
+| 1b. PP1 vs legacy (TP1, 30 requests) | requests bit-equal, same bill | requests equal, `bill.total` 1.12104 both | exact | pass |
+| 2 lone TP1 TTFT / TPOT | 69.476 ms / 21.930 ms | 69.476 ms / 21.930 ms | 2% | pass |
+| 2 lone PP2 TTFT / TPOT | 96.419 ms / 22.056 ms | 96.419 ms / 22.056 ms | 2% | pass |
+| 2 sat TP1 (b = 255.8) | 5,204 tok/s | 4,908 tok/s (-5.7%) | 10% | pass |
+| 2 sat PP2 (b = 128.0) | 5,904 tok/s | 5,316 tok/s (-9.96%) | 10% | pass, borderline |
+| 2 ratio PP2/TP1 | 1.135 | 1.083 (-4.5%) | 10% | pass |
+| 3 lone PP5 TTFT / TPOT | 794.9 ms / 201.21 ms | 794.9 ms / 201.21 ms | 2% | pass |
+| 3 sat PP5 (b = 51.2) | 957 tok/s | 910 tok/s (-4.9%) | 10% | pass |
+| 4 kill: downtime | 221.80 s (stage 4: 29.48 GB / 8.8 Gbit/s) | 221.80 s, down from 610.0 s | max(1 s, 1%) | pass |
+| 4 kill: failed set / completion | {00000010}, completes after rejoin | same; 0 completions while down; all counted complete | exact | pass |
+
+The 8B PP2 ratio the design predicted (x1.45) does not hold under these timings: with the stage-hold rule and 5 Gbit/s hops the predicted ratio is x1.13 and the measured one x1.08. This is expected, not a failure: PP2 on 2 instances buys little throughput over TP1 on 1 when a hop costs 3.4 ms of every 21.6 ms period.
+
+Caveats: the PP2 saturated point sits at the tolerance edge (the sat run has only 5 steady 10 s intervals, 4 cohorts of 256, so the context is only roughly its time mean); the saturated checks bound prefill mixing only through the tolerance. Per-stage timing (`stage_fracs`) is not yet in; rerun steps 2-3 when it lands.
