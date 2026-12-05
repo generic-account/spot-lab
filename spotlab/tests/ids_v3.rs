@@ -661,6 +661,52 @@ fn identity_rejects_invalid_pool_constant_entries() {
 }
 
 #[test]
+fn cli_identifies_run_v3_aggregated_pp1_vllm_restart() {
+    let root = Scratch::new("aggregated-pp1");
+    let text = materialize(&fixture(), "pd", &[], &root.0);
+    let mut cfg: Value = toml::from_str(&text).unwrap();
+    let candidate = cfg["candidate"].as_table_mut().unwrap();
+    let mut role = candidate.remove("prefill").unwrap();
+    candidate.remove("decode");
+    candidate.remove("pd_ratio");
+    role.as_table_mut().unwrap().insert("multi_instance".into(), "pp".into());
+    candidate.insert("aggregated".into(), role);
+    candidate.insert("policy".into(), "vllm_restart".into());
+    cfg.as_table_mut().unwrap().insert(
+        "policy".into(),
+        toml::from_str(
+            "pp_detect_s = 2.5\npp_restart_s = 45.5\npp_reload = \"local_survivors\"\npp_local_reload_gbps = 12.5",
+        )
+        .unwrap(),
+    );
+    let path = root.0.join("run.toml");
+    write(&path, toml::to_string(&cfg).unwrap());
+    let output = Command::new(env!("CARGO_BIN_EXE_spotlab-run"))
+        .arg("identity")
+        .arg(&path)
+        .current_dir(&root.0)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let id: Json = serde_json::from_slice(&output.stdout).unwrap();
+    let candidate = &id["r"]["candidate"];
+    assert_eq!(candidate["policy"], "vllm_restart");
+    assert_eq!(candidate["replace_at"], "kill");
+    assert_eq!(candidate["roles"]["aggregated"]["multi_instance"], "pp");
+    assert_eq!(candidate["roles"]["aggregated"]["pp"], 1);
+    assert_eq!(
+        candidate["pp_restart"],
+        json!({
+            "pp_detect_s": 2.5,
+            "pp_restart_s": 45.5,
+            "pp_reload": "local_survivors",
+            "pp_local_reload_gbps": 12.5,
+        })
+    );
+    assert!(id["run_id"].is_string());
+}
+
+#[test]
 fn pricing_manifest_uses_canonical_identity_and_omits_empty_digests() {
     let f = fixture();
     let scratch = Scratch::new("pricing-manifest");

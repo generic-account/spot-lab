@@ -44,7 +44,7 @@ use super::config::{
 };
 use super::doubles::ScriptedEnvironment;
 use super::{
-    add_weight_source, AvailOutputs, Driver, DriverInit, DriverParams, EcAges, FleetEntry, NicBurst, RoleSpec,
+    add_weight_source, AvailOutputs, Driver, DriverInit, DriverParams, EcAges, FleetEntry, NicBurst, PpRoleSpec, RoleSpec,
     WeightLoad, Workload,
 };
 use crate::workload::blocks;
@@ -132,6 +132,7 @@ fn build_driver_with(
     engines_by_role: Option<&BTreeMap<Role, RoleEngine>>,
     setup: Option<RunSetup>,
 ) -> Result<(Driver, BuildInfo), String> {
+    cfg.require_pp_connector(&cfg.candidate.roles()?)?;
     let seed = rep_seed(cfg.seed_base, cfg.rep);
     let mut warnings = Vec::new();
     // ---- provider (+ experiment notice override)
@@ -300,18 +301,34 @@ fn build_driver_with(
             // Launch-to-loaded on an otherwise idle network (fetch + deserialization).
             "idle_load_s": bytes as f64 / idle_rate + deser_s,
         }));
+        let load = WeightLoad::Flow { bytes, fetches, cap_bytes_per_s: Some(cap), deser_s };
+        let pp = if cfg.role_uses_pp(rc) {
+            if rc.pp != 1 {
+                return Err(format!("role {role}: PP width > 1 requires a resolved per-stage layout from package 3"));
+            }
+            let policy = &cfg.policy;
+            Some(PpRoleSpec {
+                layout: spotlab_core::LayoutId(k as u64),
+                gpus_per_member: rc.tp,
+                stages: vec![load.clone()],
+                detect_s: policy.pp_detect_s.unwrap_or(0.0),
+                restart_s: policy.pp_restart_s.unwrap_or(60.0),
+                reload: policy.pp_reload.unwrap_or_default(),
+                local_bytes_per_s: policy.pp_local_reload_gbps.map(gbps_to_bytes),
+                deserialize_bytes_per_s: deser_rate,
+                retain_checkpoints: cfg.network.loader == "download_then_deser",
+            })
+        } else {
+            None
+        };
         roles.push(RoleSpec {
             role,
             il_pool: k,
             instance_type: ty.name.clone(),
             replicas_per_instance: p.rpi,
-            load: WeightLoad::Flow {
-                bytes,
-                fetches,
-                cap_bytes_per_s: Some(cap),
-                deser_s,
-            },
+            load,
             nic_burst,
+            pp,
         });
         clusters.push(cluster);
         scheds.push(sched);
@@ -330,7 +347,10 @@ fn build_driver_with(
         let c = clusters.pop().unwrap();
         let s = scheds.pop().unwrap();
         (
-            Topology::aggregated(c, model.clone(), s)?.with_router(&entry_router),
+            match &roles[0].pp {
+                Some(pp) => Topology::aggregated_pp(c, model.clone(), s, pp.stages.len() as u32),
+                None => Topology::aggregated(c, model.clone(), s),
+            }?.with_router(&entry_router),
             json!({ "entry": format!("{entry_router:?}") }),
         )
     } else {
@@ -345,7 +365,10 @@ fn build_driver_with(
             kv_link_bw: cfg.engine.kv_link_bw,
         };
         (
-            Topology::from_disagg_per_pool(&topo, model.clone(), p_sched, d_sched)?
+            Topology::from_disagg_per_pool_with_pp(
+                &topo, model.clone(), p_sched, d_sched,
+                std::array::from_fn(|k| roles[k].pp.as_ref().map(|pp| pp.stages.len() as u32)),
+            )?
                 .with_routers(&entry_router, &decode_router),
             json!({ "entry": format!("{entry_router:?}"), "decode": format!("{decode_router:?}") }),
         )

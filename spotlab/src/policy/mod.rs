@@ -12,6 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod hybrid;
 pub mod migrate;
 mod opf;
+mod pp_restart;
+pub use pp_restart::VllmRestart;
 pub use hybrid::{Hybrid, HybridKind};
 pub use migrate::{MigrateAll, MigrateParams, OutputSurvival, PolicyInputs};
 pub use opf::OverprovisionFallback;
@@ -116,6 +118,7 @@ pub fn by_name(
 ) -> Result<Box<dyn RecoveryPolicy>, String> {
     let r = params.replace_at;
     match (name, r) {
+        ("vllm_restart", r) => Ok(Box::new(VllmRestart::new(r.unwrap_or_default()))),
         ("drain", r) => Ok(Box::new(Drain::new(r.unwrap_or_default()))),
         ("replay", r) => Ok(Box::new(Replay::new(r.unwrap_or_default()))),
         ("migrate_all", r) => Ok(Box::new(MigrateAll::new(

@@ -666,6 +666,9 @@ impl Driver {
             names.iter().enumerate().map(|(k, n)| (n.to_string(), f(k))).collect::<serde_json::Map<_, _>>().into()
         };
         let s = summary.as_object_mut().unwrap();
+        if !self.pp.epochs.is_empty() {
+            s.insert("pp".into(), self.pp_summary());
+        }
         s.insert("slo_fail".into(), per_l(&|k| cats_json(&slo_fail[k])));
         let group_json = |g: &Group| -> Value {
             json!({ "n_counted": g.n_counted, "n_completed": g.n_completed,
@@ -801,6 +804,47 @@ impl Driver {
     /// abort, and counted / SLO units by start. Summation order per period: instances by id, then
     /// flows, then migrations (the legacy daily order).
     ///
+    fn pp_summary(&self) -> Value {
+        use spotlab_core::ReplicaState;
+        #[derive(Default)]
+        struct Totals {
+            orphaned: f64,
+            reconfiguring: f64,
+            serving: BTreeMap<usize, f64>,
+        }
+        let mut totals: BTreeMap<_, Totals> = self.pp.epochs.keys().map(|&r| (r, Totals::default())).collect();
+        let mut last = BTreeMap::new();
+        let mut add = |event: &super::pp::ReplicaEvent, end: f64| {
+            let dt = (end.min(self.p.t_end) - event.time.max(self.p.t_warm)).max(0.0);
+            let role = totals.get_mut(&event.role).unwrap();
+            match event.state {
+                ReplicaState::Orphaned => role.orphaned += dt,
+                ReplicaState::Reconfiguring => role.reconfiguring += dt,
+                ReplicaState::Serving => *role.serving.entry(event.width).or_default() += dt,
+            }
+        };
+        for event in &self.pp.events {
+            if let Some(previous) = last.insert(event.key.replica, event) {
+                add(previous, event.time);
+            }
+        }
+        for event in last.into_values() {
+            add(event, self.p.t_end);
+        }
+        Value::Object(totals.into_iter().map(|(role, totals)| {
+            let spec = self.role_spec(role).unwrap().pp.as_ref().unwrap();
+            (role.to_string(), json!({
+                "orphaned_replica_s": totals.orphaned,
+                "reconfiguring_replica_s": totals.reconfiguring,
+                "serving_replica_s_by_p": totals.serving,
+                "reload": spec.reload,
+                "detect_s": spec.detect_s,
+                "restart_s": spec.restart_s,
+                "local_reload_bytes_per_s": spec.local_bytes_per_s,
+            }))
+        }).collect())
+    }
+
     /// Attribution of a time t: with `legacy_day = Some(Δ)` (`summary.daily`), the pre-R3
     /// quotient arithmetic exactly (units `⌊(t − t_warm)/Δ⌋`, charges `(t − t_warm)/Δ as usize`,
     /// clamped), so daily outputs are bit-identical to pre-R3 for every input. With `None`

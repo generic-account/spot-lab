@@ -47,6 +47,7 @@ pub mod doubles;
 pub mod instances;
 pub mod observe;
 pub mod outputs;
+mod pp;
 pub mod record;
 
 #[cfg(test)]
@@ -82,6 +83,8 @@ use config::{Lifecycle, SloConfig};
 use ctx::{Action, DriverCtx};
 use instances::{EndKind, Inst, NewInst, Replica, Slots, Stage};
 use observe::{ActionRow, MigInfo, Observer};
+use pp::{PpMemberKey, PpState};
+pub use pp::{PpReload, PpRoleSpec};
 
 /// `f64` ordered by `total_cmp` (schemas §0.1), for BTreeMap keys.
 #[derive(Clone, Copy, Debug)]
@@ -182,6 +185,7 @@ struct LoadStage {
 /// Deserialization and init for these replicas on this member wait for the listed stages.
 #[derive(Clone, Debug)]
 struct LoadReadiness {
+    pp: Option<PpMemberKey>,
     required_stages: Vec<usize>,
     replicas: Vec<ReplicaId>,
     deser_s: f64,
@@ -213,6 +217,7 @@ pub struct RoleSpec {
     pub replicas_per_instance: u32,
     pub load: WeightLoad,
     pub nic_burst: Option<NicBurst>,
+    pub pp: Option<PpRoleSpec>,
 }
 
 /// One instance of the warm-start fleet.
@@ -312,6 +317,7 @@ enum Ext {
         inst: InstanceId,
         stage: Stage,
         gen: u64,
+        pp: Option<PpMemberKey>,
     },
     /// A policy timer; `subject` is the instance whose callback set it (the cause of what the
     /// timer's callback launches).
@@ -320,6 +326,7 @@ enum Ext {
     NicCap { edges: Vec<usize>, bytes_per_s: f64 },
     /// A tracked drain completed (availability.md §3.5.4): `on_drained` at step 6a.
     Drained(InstanceId),
+    PpRetry(PpMemberKey, u64),
 }
 
 const C_KILL: u8 = 0;
@@ -328,6 +335,7 @@ const C_TIMER: u8 = 2;
 const C_NIC: u8 = 3;
 /// Appended (availability.md §3.5.4): legacy class values and keys are unchanged.
 const C_DRAINED: u8 = 4;
+const C_PP_RETRY: u8 = 5;
 
 /// Per-pool window outcome indices of `Driver::window_outcomes`.
 pub(crate) const W_OPENED: u8 = 0;
@@ -485,6 +493,7 @@ pub struct Driver {
     pub(crate) n_target: BTreeMap<Role, u32>,
     /// `summary.fleet_mix` rebalance counts, per role, from the policy's notes.
     pub(crate) rebalance_counts: BTreeMap<Role, BTreeMap<&'static str, u64>>,
+    pp: PpState,
     /// Rebalance-owned intervals `[PrespinStarted, end)` per replacement (`None` = still owned).
     pub(crate) owned: BTreeMap<InstanceId, Vec<(Time, Option<Time>)>>,
 }
@@ -583,6 +592,7 @@ impl Driver {
             drain_queued: BTreeSet::new(),
             n_target: BTreeMap::new(),
             rebalance_counts: BTreeMap::new(),
+            pp: PpState::default(),
             owned: BTreeMap::new(),
         };
         d.wants_drained = d.policy.as_ref().is_some_and(|p| p.wants_drained());
@@ -609,6 +619,7 @@ impl Driver {
             cfg.flow_cap_bytes_per_s = Some(cap);
             d.engine.set_migration_config(cfg);
         }
+        d.validate_pp_roles()?;
         d.setup_fleet(&init.fleet)?;
         Ok(d)
     }
@@ -808,6 +819,10 @@ impl Driver {
         // Map initial IL workers to active instances, node by node.
         for spec in self.p.roles.clone() {
             let ids = by_role.remove(&spec.role).unwrap_or_default();
+            if spec.pp.is_some() {
+                self.setup_pp_fleet(&spec, ids)?;
+                continue;
+            }
             let members = self.engine.pool_members(spec.il_pool);
             let mut by_node: BTreeMap<usize, Vec<WorkerId>> = BTreeMap::new();
             {
@@ -841,6 +856,14 @@ impl Driver {
             .map(Inst::id)
             .collect();
         for id in standby {
+            if self.is_pp_instance(id) {
+                let pool = self.insts[&id].pool_id;
+                let node = self.engine.reserve_node(pool)?;
+                let inst = self.insts.get_mut(&id).unwrap();
+                inst.node = Some(node);
+                inst.booted = true;
+                continue;
+            }
             self.add_workers(id)?;
         }
         Ok(())
@@ -907,6 +930,9 @@ impl Driver {
 
     /// Physical attribution for existing IL reports, using the replica's first member.
     fn worker_instance(&self, worker: WorkerId) -> Option<InstanceId> {
+        if let Some(snapshot) = self.pp.history.get(&worker) {
+            return snapshot.members.first().map(|m| m.instance);
+        }
         let id = self.worker_replica.get(&worker)?;
         self.replicas[id.0].view.members.first().map(|m| m.instance)
     }
@@ -938,6 +964,7 @@ impl Driver {
         };
         m(self.env.peek_time());
         m(self.source_peek());
+        m(self.pp_next_external());
         m(self.ext.keys().next().map(|k| k.0 .0));
         if self.gate_open() {
             m(self.buf.next_due());
@@ -1003,7 +1030,9 @@ impl Driver {
     pub fn run(mut self) -> Result<RunOutput, String> {
         loop {
             let t_ext = self.next_external();
-            let t_eng = self.engine.next_event_time();
+            // PP starts are released by the external phase after tie-time
+            // completions, losses and notices have settled.
+            let t_eng = self.engine.next_queued_event_time();
             let t_next = match (t_ext, t_eng) {
                 (None, None) => break,
                 (Some(a), None) | (None, Some(a)) => a,
@@ -1038,7 +1067,7 @@ impl Driver {
 
     /// Advances the engine to `tx` and processes every external event at `tx`.
     pub(crate) fn external_step(&mut self, tx: Time) -> Result<(), String> {
-        let t_eng = self.engine.next_event_time();
+        let t_eng = self.engine.next_queued_event_time();
         // §8.2: advance_to past a pending engine event is a bug.
         assert!(
             t_eng.is_none_or(|te| te > tx),
@@ -1046,7 +1075,13 @@ impl Driver {
         );
         self.engine.advance_to(tx);
         self.now = tx;
-        self.process_external(tx)
+        self.process_external(tx)?;
+        if self.engine.next_queued_event_time().is_none_or(|at| at > tx)
+            && self.ext.first_key_value().is_none_or(|(key, _)| key.0.0 > tx)
+        {
+            self.pp_start()?;
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1268,6 +1303,10 @@ impl Driver {
                 ..
             }) => {
                 self.obs.on_removed(worker.0, self.now, preemptions);
+                if self.pp.history.contains_key(&worker) {
+                    self.pp_worker_removed(worker, killed);
+                    return Ok(infos);
+                }
                 if let Some(&replica) = self.worker_replica.get(&worker) {
                     self.replicas[replica.0].orphan();
                 }
@@ -1350,6 +1389,10 @@ impl Driver {
                 .idx(&id)
                 .ok_or_else(|| format!("failure of unknown request {id}"))?;
             let inst = f.worker.and_then(|w| self.worker_instance(w));
+            let pp = self.pp_failure_role(f.pool, f.worker);
+            if pp.is_some() && !self.pp_accept_failure(i, f.request.submission_attempt) {
+                continue;
+            }
             let r = &mut self.buf.reqs[i];
             r.delivered = f.request.num_output_tokens;
             r.first_token_t = f.request.first_token_time;
@@ -1372,12 +1415,16 @@ impl Driver {
                 r.obs.set_worker(Some(self.obs.leader_of(w.0)));
             }
             self.obs.maybe_held.insert(i);
-            r.recovery.push(RecoveryMark {
+            self.tr(|| format!("failed:{id}"));
+            if let Some(role) = pp {
+                self.pp_hold_failure(role, f.worker, i, reason, f.time);
+                continue;
+            }
+            self.buf.reqs[i].recovery.push(RecoveryMark {
                 t: f.time,
                 kind: "failed",
                 instance: inst,
             });
-            self.tr(|| format!("failed:{id}"));
             out.push(FailedInfo {
                 id: RequestId(id),
                 instance: inst,
@@ -1507,7 +1554,9 @@ impl Driver {
     /// Ends an instance (provider kill or user terminate): kills its workers, records the end,
     /// frees its slot, and steps the kill reports.
     fn end_instance(&mut self, id: InstanceId, kind: EndKind) -> Result<Vec<FailedInfo>, String> {
-        let n = self.kill_il_workers(id)?;
+        let pp = self.is_pp_instance(id);
+        let failures = if pp { self.pp_end_instance(id, kind)? } else { Vec::new() };
+        let n = if pp { 0 } else { self.kill_il_workers(id)? };
         let now = self.now;
         let (pool, ns, slot, age, cause) = {
             let i = self.insts.get_mut(&id).unwrap();
@@ -1528,7 +1577,7 @@ impl Driver {
         };
         self.event(k, Some(id), ev, json!({ "age_s": age }));
         self.tr(|| format!("{k}:{}", id.0));
-        self.drain_kill_reports(n)
+        if pp { Ok(failures) } else { self.drain_kill_reports(n) }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1536,6 +1585,7 @@ impl Driver {
 
     pub(crate) fn process_external(&mut self, t: Time) -> Result<(), String> {
         let mut kills: Vec<KillRec> = Vec::new();
+        self.pp.collecting = true;
         // Deadline kills at t (scheduled by notices), sorted by instance id.
         while let Some((k, _)) = self.ext.first_key_value() {
             if k.0 .0 > t || k.1 != C_KILL {
@@ -1562,10 +1612,12 @@ impl Driver {
         for ev in evs {
             self.pool_event(ev, t, &mut noticed, &mut kills)?;
         }
+        self.pp_finish_losses();
+        self.pp.collecting = false;
         // Step 3: notice re-routes.
         noticed.sort();
         for &id in &noticed {
-            self.reroute(id)?;
+            if self.is_pp_instance(id) { self.pp_drain(id)?; } else { self.reroute(id)?; }
         }
         // Step 4: ready / join stages (+ on_ready).
         self.process_stages(t)?;
@@ -1576,12 +1628,13 @@ impl Driver {
             let (inst, lz) = (k.inst, k.lead_zero);
             self.tr(|| format!("on_kill:{}", inst.0));
             self.dispatch(Some(inst), |p, c| p.on_kill(c, inst, &ids, lz))?;
-            if !k.failures.is_empty() {
+            if !k.failures.is_empty() && !self.is_pp_instance(inst) {
                 let f = k.failures;
                 self.tr(|| format!("on_failed:{}", f.len()));
                 self.dispatch(Some(inst), |p, c| p.on_failed(c, &f))?;
             }
         }
+        self.pp_dispatch()?;
         for id in noticed {
             let i = &self.insts[&id];
             if !i.alive() {
@@ -1591,6 +1644,9 @@ impl Driver {
             self.tr(|| format!("on_notice:{}", id.0));
             self.dispatch(Some(id), |p, c| p.on_notice(c, id, deadline))?;
         }
+        self.pp_finish_drains()?;
+        self.pp_dispatch()?;
+        self.pp_retries(t)?;
         // Step 6a (availability.md §3.5.4): tracked drains only.
         if self.wants_drained {
             self.step_6a(t)?;
@@ -1683,8 +1739,15 @@ impl Driver {
             }
             self.draw_ec_age(v, ev.id);
             // IL patch 8: requests on it at its notice (recovery_path `in_place` unless moved).
+            let pp = self.is_pp_instance(v);
+            let pp_worker = self.pp_notice_worker(v);
             for r in self.buf.reqs.iter_mut() {
-                if r.status == Status::InEngine && r.instance == Some(v) {
+                let on_victim = if pp {
+                    pp_worker.is_some_and(|w| r.obs.worker() == Some(w.0))
+                } else {
+                    r.instance == Some(v)
+                };
+                if r.status == Status::InEngine && on_victim {
                     r.recovery.push(RecoveryMark {
                         t,
                         kind: "noticed",
@@ -1700,6 +1763,12 @@ impl Driver {
             );
             self.tr(|| format!("notice:{}", v.0));
             if lead > 0.0 {
+                if self.is_pp_instance(v) {
+                    self.pp_startup_notice(v)?;
+                    self.ext_push(deadline, C_KILL, v.0, Ext::Kill(v));
+                    noticed.push(v);
+                    continue;
+                }
                 // Stop admission; cancel pending startup stages (weight-load flows).
                 let (pool, starting, fenced) = {
                     let i = self.insts.get_mut(&v).unwrap();
@@ -1824,13 +1893,14 @@ impl Driver {
         !self.drain_queued.is_empty()
             || self.insts.values().any(|i| {
                 i.alive() && i.draining_since.is_some() && !self.drain_woken.contains(&i.id())
+                    && !self.is_pp_instance(i.id())
             })
     }
 
     /// availability.md §3.5.4: the engine barrier, then the `on_drained` batch at t.
     fn step_6a(&mut self, t: Time) -> Result<(), String> {
         if self.tracked_drain_outstanding() {
-            while self.engine.next_event_time() == Some(t) {
+            while self.engine.next_queued_event_time() == Some(t) {
                 let o = self.engine.step()?;
                 self.now = spotlab_core::max_time(self.now, o.time);
                 self.dispatch_engine(o)?;
@@ -1903,6 +1973,10 @@ impl Driver {
             let Ext::NicCap { edges, bytes_per_s } = self.ext.remove(&key).unwrap() else {
                 unreachable!()
             };
+            let id = InstanceId(key.2);
+            if self.is_pp_instance(id) && !self.insts[&id].alive() {
+                continue;
+            }
             for e in edges {
                 self.engine.set_edge_capacity(e, bytes_per_s)?;
             }
@@ -1917,11 +1991,15 @@ impl Driver {
                 .copied()
                 .filter(|k| k.0 .0 <= t);
             let Some(key) = key else { break };
-            let Ext::Stage { inst, stage, gen } = self.ext.remove(&key).unwrap() else {
+            let Ext::Stage { inst, stage, gen, pp } = self.ext.remove(&key).unwrap() else {
                 unreachable!()
             };
             let i = &self.insts[&inst];
             if !i.alive() || i.gen != gen {
+                continue;
+            }
+            if self.is_pp_instance(inst) {
+                self.pp_run_stage(inst, stage, pp)?;
                 continue;
             }
             if let Some(r) = self.run_stage(inst, stage, t)? {
@@ -1940,7 +2018,8 @@ impl Driver {
 
     fn schedule_stage(&mut self, id: InstanceId, stage: Stage, at: Time) {
         let gen = self.insts[&id].gen;
-        self.ext_push(at, C_STAGE, id.0, Ext::Stage { inst: id, stage, gen });
+        let pp = self.insts[&id].load.as_ref().and_then(|load| load.readiness.pp);
+        self.ext_push(at, C_STAGE, id.0, Ext::Stage { inst: id, stage, gen, pp });
     }
 
     /// Runs one stage; returns the instance if it became ready to serve.
@@ -2002,7 +2081,12 @@ impl Driver {
             i.phys.timeline.running_at = Some(t);
             i.set_state(t, LifecycleState::Booting);
         }
-        self.add_workers(id)?;
+        if self.is_pp_instance(id) {
+            let node = self.engine.reserve_node(self.insts[&id].pool_id)?;
+            self.insts.get_mut(&id).unwrap().node = Some(node);
+        } else {
+            self.add_workers(id)?;
+        }
         let role = self.insts[&id].role;
         if let Some(b) = self.role_spec(role).unwrap().nic_burst.clone() {
             let edges = self.nic_total_edges(id)?;
@@ -2131,6 +2215,9 @@ impl Driver {
             && readiness.required_stages.iter().all(|&s| load.pending[s].is_none())
         {
             let t = self.now + readiness.deser_s;
+            if let Some(key) = readiness.pp {
+                self.pp_finish_source_read(key);
+            }
             self.schedule_stage(id, Stage::LoadDone, t);
         }
         Ok(())
@@ -2263,6 +2350,13 @@ impl Driver {
     /// Submits every pending request due by now, if the gate is open (lazily, at the current
     /// time; ties by (due, insertion)).
     fn flush_pending(&mut self) -> Result<(), String> {
+        if self.p.roles.iter().any(|role| role.il_pool == self.engine.entry_pool() && role.pp.is_some()) {
+            return Ok(());
+        }
+        self.submit_pending()
+    }
+
+    fn submit_pending(&mut self) -> Result<(), String> {
         if !self.gate_open() {
             return Ok(());
         }
@@ -2274,13 +2368,14 @@ impl Driver {
             self.buf.pending.remove(&(OrdF64(due), seq));
             let r = &mut self.buf.reqs[i];
             debug_assert_eq!(r.status, Status::Pending);
-            let req = match std::mem::replace(&mut r.payload, Payload::None) {
+            let mut req = match std::mem::replace(&mut r.payload, Payload::None) {
                 Payload::Release(rel) => crate::workload::blocks::to_il_request(&rel, b_kv, rel.output_tokens)?,
                 Payload::Il(q) => q,
                 Payload::None => return Err(format!("{} pending without payload", r.id)),
             };
             r.status = Status::InEngine;
             r.attempts += 1;
+            req.submission_attempt = r.attempts;
             // Run outputs v1 (write-only): a new attempt.
             r.obs.on_submit(self.now);
             let resubmit = r.attempts > 1;
@@ -2365,6 +2460,8 @@ impl Driver {
                 Action::Migrate { .. } => ("migrate", None),
                 Action::CancelMigration(_) => ("cancel_migration", None),
                 Action::Evict(_) => ("evict", None),
+                Action::ReconfigurePp(..) => ("reconfigure_pp", None),
+                Action::AssignPpStandby(..) => ("assign_pp_standby", None),
                 // availability.md §3.5.3: notes are not `policy_action` rows.
                 Action::Note(_) => continue,
             };
@@ -2383,6 +2480,10 @@ impl Driver {
         if !failures.is_empty() {
             self.tr(|| format!("on_failed:{}", failures.len()));
             self.dispatch_dyn(subject, &mut |p, c| p.on_failed(c, &failures))?;
+        }
+        if !self.pp.collecting {
+            self.pp_finish_losses();
+            self.pp_dispatch_actions()?;
         }
         // IL patch 8: refusals (and kill reports' migration aborts) at the same t.
         self.flush_mig_reports()
@@ -2484,6 +2585,61 @@ impl Driver {
         Ok(())
     }
 
+    fn apply_launch(&mut self, l: ctx::LaunchAction, subject: Option<InstanceId>) -> Result<(), String> {
+        let now = self.now;
+        let spec = self.role_spec(l.role).unwrap().clone();
+        let mut inst = Inst::new(NewInst {
+            id: l.id,
+            pool: l.pool.clone(),
+            key_ns: l.key_ns,
+            slot: l.slot,
+            role: l.role,
+            pool_id: spec.il_pool,
+            market: l.market,
+            instance_type: spec.instance_type.clone(),
+            standby: l.standby,
+            weights_resident: l.weights_resident,
+            launched_s: now,
+            purpose: l.purpose,
+        });
+        let (cause_inst, cause_ev) = self.cause_of(subject);
+        inst.cause_instance = cause_inst;
+        inst.cause_event_id = cause_ev;
+        self.insts.insert(l.id, inst);
+        // Provisioning: an availability delay (`At`), then `pending_s` Pending.
+        let pending_start = l.at.unwrap_or(now);
+        let running_at = pending_start + self.p.lifecycle.pending_s;
+        self.insts.get_mut(&l.id).unwrap().pending_start_s = Some(pending_start);
+        match l.at {
+            None => {
+                self.event(
+                    "launch",
+                    Some(l.id),
+                    cause_ev,
+                    json!({ "pool": l.pool.to_string(), "slot": l.slot, "standby": l.standby,
+                            "cause_instance": cause_inst.map(|c| c.0) }),
+                );
+                self.tr(|| format!("launch:{}", l.id.0));
+                if running_at > now {
+                    self.schedule_stage(l.id, Stage::LaunchStart, running_at);
+                } else {
+                    self.start_running(l.id, now)?;
+                }
+            }
+            Some(at) => {
+                self.event(
+                    "launch_scheduled",
+                    Some(l.id),
+                    cause_ev,
+                    json!({ "pool": l.pool.to_string(), "slot": l.slot, "at_s": at,
+                            "cause_instance": cause_inst.map(|c| c.0) }),
+                );
+                self.schedule_stage(l.id, Stage::LaunchStart, running_at);
+            }
+        }
+        Ok(())
+    }
+
     fn apply(
         &mut self,
         actions: Vec<Action>,
@@ -2493,6 +2649,7 @@ impl Driver {
         let now = self.now;
         for a in actions {
             match a {
+                Action::Drain(id) if self.is_pp_instance(id) => self.pp_drain(id)?,
                 Action::Drain(id) => {
                     let tracked = self.wants_drained;
                     let (pool, starting) = {
@@ -2536,6 +2693,9 @@ impl Driver {
                         self.queue_drained(id);
                     }
                 }
+                Action::KillWorkers(id) if self.is_pp_instance(id) => {
+                    self.pp_kill_workers(id)?;
+                }
                 Action::KillWorkers(id) => {
                     if self.wants_drained && self.insts[&id].draining_since.is_some() {
                         return Err(format!(
@@ -2558,59 +2718,19 @@ impl Driver {
                     if !self.insts[&id].alive() {
                         continue;
                     }
-                    failures.extend(self.end_instance(id, EndKind::UserTerminate)?);
-                }
-                Action::Launch(l) => {
-                    let spec = self.role_spec(l.role).unwrap().clone();
-                    let mut inst = Inst::new(NewInst {
-                        id: l.id,
-                        pool: l.pool.clone(),
-                        key_ns: l.key_ns,
-                        slot: l.slot,
-                        role: l.role,
-                        pool_id: spec.il_pool,
-                        market: l.market,
-                        instance_type: spec.instance_type.clone(),
-                        standby: l.standby,
-                        weights_resident: l.weights_resident,
-                        launched_s: now,
-                        purpose: l.purpose,
-                    });
-                    let (cause_inst, cause_ev) = self.cause_of(subject);
-                    inst.cause_instance = cause_inst;
-                    inst.cause_event_id = cause_ev;
-                    self.insts.insert(l.id, inst);
-                    // Provisioning: an availability delay (`At`), then `pending_s` Pending.
-                    let pending_start = l.at.unwrap_or(now);
-                    let running_at = pending_start + self.p.lifecycle.pending_s;
-                    self.insts.get_mut(&l.id).unwrap().pending_start_s = Some(pending_start);
-                    match l.at {
-                        None => {
-                            self.event(
-                                "launch",
-                                Some(l.id),
-                                cause_ev,
-                                json!({ "pool": l.pool.to_string(), "slot": l.slot, "standby": l.standby,
-                                        "cause_instance": cause_inst.map(|c| c.0) }),
-                            );
-                            self.tr(|| format!("launch:{}", l.id.0));
-                            if running_at > now {
-                                self.schedule_stage(l.id, Stage::LaunchStart, running_at);
-                            } else {
-                                self.start_running(l.id, now)?;
-                            }
-                        }
-                        Some(at) => {
-                            self.event(
-                                "launch_scheduled",
-                                Some(l.id),
-                                cause_ev,
-                                json!({ "pool": l.pool.to_string(), "slot": l.slot, "at_s": at,
-                                        "cause_instance": cause_inst.map(|c| c.0) }),
-                            );
-                            self.schedule_stage(l.id, Stage::LaunchStart, running_at);
-                        }
+                    let ended = self.end_instance(id, EndKind::UserTerminate)?;
+                    if !self.is_pp_instance(id) {
+                        failures.extend(ended);
                     }
+                }
+                Action::Launch(l) => self.apply_launch(l, subject)?,
+                Action::ReconfigurePp(id, plan) => {
+                    let result = self.apply_pp_plan(id, plan, subject)?;
+                    self.pp.action_results.push_back((id, result));
+                }
+                Action::AssignPpStandby(id, assignment) => {
+                    let result = self.apply_pp_standby(id, assignment);
+                    self.pp.action_results.push_back((id, result));
                 }
                 Action::Promote(id) => {
                     let lat = self.p.lifecycle.promotion_latency_s;

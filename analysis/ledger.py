@@ -36,7 +36,7 @@ def candidate_columns(cand: dict, roles: Optional[dict] = None) -> dict:
     With the `[roles]` table, include `<role>_spec` ("<method>-<nextn>" or "off").
     """
     out = {"policy": cand.get("policy"), "pd_ratio": cand.get("pd_ratio") or "",
-           "replace_at": cand.get("replace_at") or ("kill" if cand.get("policy") in ("drain", "replay") else "")}
+           "replace_at": cand.get("replace_at") or ("kill" if cand.get("policy") in ("drain", "replay", "vllm_restart") else "")}
     # experiment.v3 identity keys (search-v3 §3.0); omitted at their defaults.
     out["variant"] = cand.get("variant") or ""
     out["scheduler_profile"] = cand.get("scheduler_profile") or "vllm_default"
@@ -47,6 +47,8 @@ def candidate_columns(cand: dict, roles: Optional[dict] = None) -> dict:
         for k in ("instance_type", "tp", "ep", "pp", "replicas", "spot_fraction", "standby", "standby_market"):
             if k in rc:
                 out[f"{role}_{k}"] = rc[k]
+        if rc.get("multi_instance", cand.get("multi_instance")) == "pp":
+            out[f"{role}_multi_instance"] = "pp"
         if "market_mix" in rc:
             counts = MarketCounts.from_mix(rc["market_mix"])
             active_count = counts.total("active")
@@ -64,6 +66,12 @@ def candidate_columns(cand: dict, roles: Optional[dict] = None) -> dict:
 
 def summary_columns(s: dict) -> dict:
     out = {}
+    for role, pp in (s.get("pp") or {}).items():
+        out[f"pp_{role}_orphaned_replica_s"] = pp["orphaned_replica_s"]
+        out[f"pp_{role}_reconfiguring_replica_s"] = pp["reconfiguring_replica_s"]
+        out[f"pp_{role}_reload"] = pp["reload"]
+        for width, seconds in pp["serving_replica_s_by_p"].items():
+            out[f"pp_{role}_serving_p{width}_replica_s"] = seconds
     w = s.get("window") or [math.nan, math.nan]
     out["t_warm_s"], out["t_end_s"] = float(w[0]), float(w[1])
     bill = s.get("bill") or {}

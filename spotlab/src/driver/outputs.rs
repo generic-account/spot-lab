@@ -20,7 +20,7 @@ use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use parquet::schema::types::ColumnPath;
 use serde_json::{json, Value};
-use spotlab_core::{Bill, InstanceId};
+use spotlab_core::{Bill, InstanceId, PpFailureCause, ReplicaState};
 
 use super::buffer::{LReq, Status};
 use super::observe::{bin_slice, Level, ROLE_NAMES};
@@ -116,6 +116,14 @@ impl Table {
         let item = Arc::new(Field::new("item", DataType::UInt32, false));
         let a = ListArray::try_new(item, offsets, Arc::new(values), None).expect("list<u32>");
         self.col(n, false, Arc::new(a));
+    }
+
+    fn list_u64(&mut self, name: &str, child_nullable: bool, lists: Vec<Vec<Option<u64>>>) {
+        let offsets = OffsetBuffer::<i32>::from_lengths(lists.iter().map(Vec::len));
+        let values = UInt64Array::from(lists.into_iter().flatten().collect::<Vec<_>>());
+        let item = Arc::new(Field::new("item", DataType::UInt64, child_nullable));
+        let array = ListArray::try_new(item, offsets, Arc::new(values), None).expect("list<u64>");
+        self.col(name, false, Arc::new(array));
     }
 
     fn rows(&self) -> usize {
@@ -791,6 +799,44 @@ impl Driver {
 
     /// Writes the level's tables and `outputs.json` (last) into `dir` (schemas §6.7.1).
     /// `spotlab` is the producing build's sha (`SPOTLAB_GIT_SHA`).
+    fn pp_replica_events_table(&self) -> Result<Table, String> {
+        let events = &self.pp.events;
+        let mut table = Table::default();
+        table.f64("t_s", events.iter().map(|e| e.time).collect());
+        table.u64("seq", (0..events.len() as u64).collect());
+        table.dict("role", events.iter().map(|e| e.role.as_str()).collect());
+        table.u64("replica_id", events.iter().map(|e| e.key.replica.0 as u64).collect());
+        table.u64("generation", events.iter().map(|e| e.key.generation).collect());
+        table.u64("layout_id", events.iter().map(|e| e.layout.0).collect());
+        table.dict("transition", events.iter().map(|e| e.transition).collect());
+        table.dict("state", events.iter().map(|e| match e.state {
+            ReplicaState::Serving => "serving",
+            ReplicaState::Orphaned => "orphaned",
+            ReplicaState::Reconfiguring => "reconfiguring",
+        }).collect());
+        table.u32("p", events.iter().map(|e| e.width as u32).collect());
+        table.u32n("worker", events.iter().map(|e| e.worker.map(|w| w.0)).collect());
+        table.list_u64("member_ids", false, events.iter()
+            .map(|e| e.members.iter().map(|m| Some(m.0)).collect()).collect());
+        let mut instances = Vec::with_capacity(events.len());
+        let mut pool_events = Vec::with_capacity(events.len());
+        let mut failures = Vec::with_capacity(events.len());
+        for event in events {
+            if let Some(PpFailureCause::PhysicalLoss { victims, .. }) = event.failure.as_ref().map(|f| &f.cause) {
+                instances.push(victims.iter().map(|v| Some(v.instance.0)).collect());
+                pool_events.push(victims.iter().map(|v| v.event.map(|id| id.0)).collect());
+            } else {
+                instances.push(Vec::new());
+                pool_events.push(Vec::new());
+            }
+            failures.push(event.failure.as_ref().map(serde_json::to_string).transpose().map_err(|e| e.to_string())?);
+        }
+        table.list_u64("causal_instance_ids", false, instances);
+        table.list_u64("causal_event_ids", true, pool_events);
+        table.stringn("failure_json", failures.iter().map(|f| f.as_deref()).collect());
+        Ok(table)
+    }
+
     pub fn write_outputs(&self, dir: &Path, spotlab: &str) -> Result<(), String> {
         let level = self.obs.level;
         let sessions = matches!(self.workload, Workload::Sessions(_));
@@ -814,11 +860,15 @@ impl Driver {
         if level == Level::Full {
             put("flows.parquet", "flows.v2", self.flows_table()?)?;
         }
+        let pp = !self.pp.epochs.is_empty();
+        if pp {
+            put("pp_replica_events.parquet", "pp_replica_events.v1", self.pp_replica_events_table()?)?;
+        }
         let (f, r, rep) = level.dt();
         let roles: Vec<&str> = self.active_roles().iter().map(|&k| ROLE_NAMES[k]).collect();
         let slo_names: Vec<&str> = self.p.slos.iter().map(|l| l.name.as_str()).collect();
         let mut o = json!({
-            "schema": "outputs.v1", "level": level.as_str(),
+            "schema": if pp { "outputs.v2" } else { "outputs.v1" }, "level": level.as_str(),
             "workload_form": if sessions { "session" } else { "request" },
             "roles": roles, "slo_names": slo_names,
             "dt_s": { "fleet": f, "role": r, "replica": rep },

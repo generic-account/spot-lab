@@ -1,0 +1,1554 @@
+//! PP membership and restart. Physical boot, execution readiness, and replay
+//! have separate owners so a loss can invalidate each without advancing the others.
+
+use std::collections::VecDeque;
+
+use spotlab_core::{
+    Cutover, ExecutionKey, LaunchOutcome, LaunchRequest, LayoutId, PlanScope, PpActionError,
+    PpActionId, PpActionOutcome, PpFailure, PpFailureCause, PpPhysicalLoss, PpPhysicalLossKind,
+    PpPlan, PpReplicaView, PpRetirement, PpStandbyAssignment, ReplicaTarget, RoleEpoch,
+    SlotOccupancy, SlotTarget,
+};
+
+use super::*;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PpReload {
+    RemoteAll,
+    #[default]
+    LocalSurvivors,
+}
+
+/// A resolved role layout. The production stage layout and timing are supplied by package 3.
+#[derive(Clone, Debug)]
+pub struct PpRoleSpec {
+    pub layout: LayoutId,
+    pub gpus_per_member: u32,
+    pub stages: Vec<WeightLoad>,
+    pub detect_s: f64,
+    pub restart_s: f64,
+    pub reload: PpReload,
+    pub local_bytes_per_s: Option<f64>,
+    pub deserialize_bytes_per_s: f64,
+    /// The loader retains a local checkpoint after a successful remote load.
+    pub retain_checkpoints: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct PpMemberKey {
+    pub execution: ExecutionKey,
+    pub slot: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct MemberIntent {
+    key: PpMemberKey,
+    instance: InstanceId,
+    gen: u64,
+}
+
+#[derive(Clone, Default)]
+struct RepairSlot {
+    occupant: Option<InstanceId>,
+    launch: Option<LaunchRequest>,
+    launch_subject: Option<InstanceId>,
+    physical_gen: Option<u64>,
+    retry: Option<u64>,
+    attached: bool,
+    loading: bool,
+    loaded: bool,
+    ready: bool,
+}
+
+pub(super) struct Group {
+    role: Role,
+    market: Market,
+    layout: LayoutId,
+    slots: Vec<RepairSlot>,
+    worker: Option<WorkerId>,
+    authorized: bool,
+    draining: bool,
+    /// Distinguishes actions queued together against the same slot plan.
+    revision: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct PlacementSnapshot {
+    key: ExecutionKey,
+    role: Role,
+    layout: LayoutId,
+    pub members: Vec<ReplicaMember>,
+}
+
+type Attempt = (usize, u32);
+
+struct Losses {
+    failed: ExecutionKey,
+    successor: ExecutionKey,
+    role: Role,
+    worker: Option<WorkerId>,
+    members: Vec<Option<InstanceId>>,
+    retirement: Option<PpRetirement>,
+    victims: BTreeSet<PpPhysicalLoss>,
+    attempts: Vec<Attempt>,
+    was_serving: bool,
+}
+
+struct Detection {
+    failure: PpFailure,
+    attempts: Vec<Attempt>,
+}
+
+pub(super) struct ReplicaEvent {
+    pub time: Time,
+    pub key: ExecutionKey,
+    pub role: Role,
+    pub transition: &'static str,
+    pub state: ReplicaState,
+    pub width: usize,
+    pub layout: LayoutId,
+    pub worker: Option<WorkerId>,
+    pub members: Vec<InstanceId>,
+    pub failure: Option<PpFailure>,
+}
+
+#[derive(Default)]
+pub(super) struct PpState {
+    pub groups: BTreeMap<ReplicaId, Group>,
+    pub epochs: BTreeMap<Role, RoleEpoch>,
+    pub history: BTreeMap<WorkerId, PlacementSnapshot>,
+    /// Reverse indexes remain independent through the two physical phases.
+    dependencies: BTreeMap<InstanceId, ExecutionKey>,
+    reservations: BTreeMap<InstanceId, PpMemberKey>,
+    sources: BTreeMap<InstanceId, BTreeSet<PpMemberKey>>,
+    #[cfg(test)]
+    pub source_fixture: BTreeMap<(Role, usize), InstanceId>,
+    losses: BTreeMap<ExecutionKey, Losses>,
+    holds: BTreeSet<Attempt>,
+    vacancies: BTreeSet<PpMemberKey>,
+    next_detection: u64,
+    detections: BTreeMap<(OrdF64, Option<ExecutionKey>, u64), Detection>,
+    drains: BTreeSet<ExecutionKey>,
+    loads: BTreeSet<MemberIntent>,
+    activations: BTreeMap<ExecutionKey, WorkerId>,
+    next_action: u64,
+    action_revision: BTreeMap<PpActionId, Option<u64>>,
+    pub action_results: VecDeque<(PpActionId, PpActionOutcome)>,
+    dispatching_actions: bool,
+    pub collecting: bool,
+    pub events: Vec<ReplicaEvent>,
+}
+
+impl Driver {
+    pub(super) fn validate_pp_roles(&mut self) -> Result<(), String> {
+        for spec in &self.p.roles {
+            let Some(pp) = &spec.pp else { continue };
+            if !self.policy.as_ref().unwrap().supports_pp(spec.role) {
+                return Err(format!("policy does not support PP role {}", spec.role));
+            }
+            if spec.replicas_per_instance != 1
+                || pp.stages.is_empty()
+                || pp.gpus_per_member == 0
+                || ![pp.detect_s, pp.restart_s]
+                    .into_iter()
+                    .all(|s| s.is_finite() && s >= 0.0)
+                || pp
+                    .local_bytes_per_s
+                    .is_some_and(|r| !r.is_finite() || r <= 0.0)
+                || pp.deserialize_bytes_per_s.is_nan()
+                || pp.deserialize_bytes_per_s <= 0.0
+            {
+                return Err(format!(
+                    "invalid PP layout or restart parameters for {}",
+                    spec.role
+                ));
+            }
+            self.pp.epochs.insert(spec.role, RoleEpoch(0));
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_pp_instance(&self, id: InstanceId) -> bool {
+        !self.pp.epochs.is_empty()
+            && self
+                .insts
+                .get(&id)
+                .is_some_and(|i| self.pp.epochs.contains_key(&i.role))
+    }
+
+    fn pp_spec(&self, role: Role) -> &PpRoleSpec {
+        self.role_spec(role).unwrap().pp.as_ref().unwrap()
+    }
+
+    fn pp_create(&mut self, role: Role, market: Market) -> ExecutionKey {
+        let pp = self.pp_spec(role);
+        let id = ReplicaId(self.replicas.len());
+        self.pp.groups.insert(
+            id,
+            Group {
+                role,
+                market,
+                layout: pp.layout,
+                slots: vec![RepairSlot::default(); pp.stages.len()],
+                worker: None,
+                authorized: false,
+                draining: false,
+                revision: 0,
+            },
+        );
+        self.replicas.push(Replica {
+            view: ReplicaView {
+                id,
+                generation: 0,
+                state: ReplicaState::Orphaned,
+                members: Vec::new(),
+            },
+        });
+        self.replicas[id.0].key()
+    }
+
+    pub(super) fn setup_pp_fleet(
+        &mut self,
+        spec: &RoleSpec,
+        ids: Vec<InstanceId>,
+    ) -> Result<(), String> {
+        let pp = spec.pp.as_ref().unwrap();
+        let width = pp.stages.len();
+        let workers = self.engine.pool_members(spec.il_pool);
+        if workers.len() * width != ids.len() {
+            return Err(format!(
+                "PP role {}: expected complete groups of {width}",
+                spec.role
+            ));
+        }
+        for ((worker, state), instances) in workers.into_iter().zip(ids.chunks_exact(width)) {
+            let market = self.insts[&instances[0]].phys.market;
+            if state != WorkerState::Active
+                || !instances
+                    .iter()
+                    .all(|id| self.insts[id].phys.market == market)
+            {
+                return Err(format!(
+                    "PP role {}: invalid warm group or mixed market",
+                    spec.role
+                ));
+            }
+            let nodes = self
+                .engine
+                .memory()
+                .lock()
+                .unwrap()
+                .member_nodes(worker.0 as usize)
+                .filter(|nodes| nodes.len() == width)
+                .ok_or_else(|| format!("PP worker {worker} has no ordered member nodes"))?
+                .to_vec();
+            let key = self.pp_create(spec.role, market);
+            for (slot, (&id, node)) in instances.iter().zip(nodes).enumerate() {
+                let inst = self.insts.get_mut(&id).unwrap();
+                inst.node = Some(node);
+                inst.booted = true;
+                if pp.local_bytes_per_s.is_some() {
+                    inst.pp_checkpoint = Some((pp.layout, slot));
+                }
+                self.pp.dependencies.insert(id, key);
+            }
+            self.replicas[key.replica.0].view.state = ReplicaState::Reconfiguring;
+            self.pp_snapshot(key, worker, instances.to_vec());
+            self.replicas[key.replica.0].view.state = ReplicaState::Serving;
+            self.pp_event(key, "joined", Some(worker), instances.to_vec(), None);
+        }
+        if self
+            .insts
+            .values()
+            .any(|i| i.role == spec.role && i.standby && i.phys.weights_resident)
+        {
+            return Err(format!(
+                "PP role {}: standby cannot have resident weights",
+                spec.role
+            ));
+        }
+        Ok(())
+    }
+
+    fn pp_members(
+        &self,
+        role: Role,
+        ids: impl IntoIterator<Item = InstanceId>,
+    ) -> Vec<ReplicaMember> {
+        let slots = self.pp_spec(role).gpus_per_member;
+        ids.into_iter()
+            .map(|instance| ReplicaMember {
+                instance,
+                gpu_slots: (0..slots).collect(),
+            })
+            .collect()
+    }
+
+    fn pp_snapshot(&mut self, key: ExecutionKey, worker: WorkerId, ids: Vec<InstanceId>) {
+        let group = self.pp.groups.get_mut(&key.replica).unwrap();
+        group.worker = Some(worker);
+        let (role, layout) = (group.role, group.layout);
+        let members = self.pp_members(role, ids.iter().copied());
+        self.replicas[key.replica.0].view.members = members.clone();
+        self.pp.history.insert(
+            worker,
+            PlacementSnapshot {
+                key,
+                role,
+                layout,
+                members,
+            },
+        );
+        for &id in &ids {
+            let inst = self.insts.get_mut(&id).unwrap();
+            if !inst.replicas.contains(&key.replica) {
+                inst.replicas.push(key.replica);
+            }
+            inst.workers.push(worker);
+            inst.il_workers.push(worker.0);
+        }
+        self.obs_register(ids[0], &[worker.0]);
+        self.pp_event(key, "attached", Some(worker), ids, None);
+    }
+
+    pub(super) fn pp_view(&self, id: ReplicaId) -> Option<PpReplicaView> {
+        let group = self.pp.groups.get(&id)?;
+        let view = self.replicas[id.0].view.clone();
+        let role = group.role;
+        let slots = group
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(slot, repair)| {
+                if let Some(instance) = repair.occupant {
+                    if repair.attached {
+                        SlotOccupancy::Attached(ReplicaMember {
+                            instance,
+                            gpu_slots: (0..self.pp_spec(role).gpus_per_member).collect(),
+                        })
+                    } else {
+                        SlotOccupancy::PendingLaunch(instance)
+                    }
+                } else if view.state == ReplicaState::Serving && repair.launch.is_none() {
+                    view.members
+                        .get(slot)
+                        .cloned()
+                        .map_or(SlotOccupancy::Vacant, SlotOccupancy::Attached)
+                } else {
+                    SlotOccupancy::Vacant
+                }
+            })
+            .collect();
+        Some(PpReplicaView {
+            view,
+            role,
+            layout: group.layout,
+            market: group.market,
+            instance_type: self.role_spec(role).unwrap().instance_type.clone(),
+            slots,
+        })
+    }
+
+    pub(super) fn pp_historical_view(
+        &self,
+        replica: ReplicaId,
+        id: InstanceId,
+    ) -> Option<ReplicaView> {
+        self.pp
+            .history
+            .values()
+            .rev()
+            .find(|s| s.key.replica == replica && s.members.iter().any(|m| m.instance == id))
+            .map(|s| ReplicaView {
+                id: replica,
+                generation: s.key.generation,
+                state: ReplicaState::Orphaned,
+                members: s.members.clone(),
+            })
+    }
+
+    fn pp_current(&self, key: ExecutionKey) -> bool {
+        self.replicas
+            .get(key.replica.0)
+            .is_some_and(|r| r.key() == key)
+            && self.pp.groups.contains_key(&key.replica)
+    }
+
+    fn pp_available(&self, id: InstanceId) -> bool {
+        self.insts
+            .get(&id)
+            .is_some_and(|i| i.alive() && i.noticed.is_none())
+    }
+
+    fn pp_event(
+        &mut self,
+        key: ExecutionKey,
+        transition: &'static str,
+        worker: Option<WorkerId>,
+        members: Vec<InstanceId>,
+        failure: Option<PpFailure>,
+    ) {
+        let g = &self.pp.groups[&key.replica];
+        self.pp.events.push(ReplicaEvent {
+            time: self.now,
+            key,
+            role: g.role,
+            transition,
+            state: self.replicas[key.replica.0].view.state,
+            width: g.slots.len(),
+            layout: worker
+                .and_then(|w| self.pp.history.get(&w))
+                .map_or(g.layout, |s| s.layout),
+            worker,
+            members,
+            failure,
+        });
+    }
+
+    pub(super) fn pp_action_id(&mut self, key: Option<ExecutionKey>) -> PpActionId {
+        let id = PpActionId(self.pp.next_action);
+        self.pp.next_action += 1;
+        self.pp.action_revision.insert(
+            id,
+            key.and_then(|k| self.pp.groups.get(&k.replica))
+                .map(|g| g.revision),
+        );
+        id
+    }
+
+    fn pp_action_current(
+        &self,
+        key: ExecutionKey,
+        revision: Option<u64>,
+    ) -> Result<(), PpActionError> {
+        if !self.pp_current(key) || revision != Some(self.pp.groups[&key.replica].revision) {
+            return Err(PpActionError::StaleGeneration);
+        }
+        Ok(())
+    }
+
+    fn validate_pp_plan(
+        &self,
+        plan: &PpPlan,
+        revision: Option<u64>,
+    ) -> Result<Market, PpActionError> {
+        use PpActionError::*;
+        if !self.pp.epochs.contains_key(&plan.role) {
+            return Err(Unsupported);
+        }
+        if let PlanScope::RoleWide { expected, .. } = &plan.scope {
+            return Err(if *expected != self.pp.epochs[&plan.role] {
+                StaleRoleEpoch
+            } else {
+                Unsupported
+            });
+        }
+        if plan.cutover != Cutover::WhenStopped {
+            return Err(Unsupported);
+        }
+        let [target] = plan.replicas.as_slice() else {
+            return Err(InvalidPlan);
+        };
+        let spec = self.role_spec(plan.role).unwrap();
+        let pp = spec.pp.as_ref().unwrap();
+        if target.layout != pp.layout || target.slots.len() != pp.stages.len() {
+            return Err(InvalidPlan);
+        }
+        let existing = match target.target {
+            ReplicaTarget::New => None,
+            ReplicaTarget::Existing(key) => {
+                self.pp_action_current(key, revision)?;
+                let group = &self.pp.groups[&key.replica];
+                if group.role != plan.role {
+                    return Err(InvalidPlan);
+                }
+                if group.authorized
+                    || (self.replicas[key.replica.0].view.state == ReplicaState::Serving
+                        && !group.draining)
+                {
+                    return Err(Conflict);
+                }
+                Some((key, group))
+            }
+        };
+        let mut market = existing.map(|(_, g)| g.market);
+        let mut used = BTreeSet::new();
+        for (slot, target) in target.slots.iter().enumerate() {
+            let prior = existing.and_then(|(_, g)| g.slots[slot].occupant);
+            let current = existing.and_then(|(key, _)| {
+                let view = &self.replicas[key.replica.0].view;
+                (view.state == ReplicaState::Serving)
+                    .then(|| view.members.get(slot))
+                    .flatten()
+                    .map(|m| m.instance)
+            });
+            let wanted_market = match target {
+                SlotTarget::Vacant => {
+                    if prior.is_some() {
+                        return Err(Conflict);
+                    }
+                    continue;
+                }
+                SlotTarget::Launch(launch) => {
+                    if launch.role != plan.role
+                        || launch.instance_type != spec.instance_type
+                        || launch.standby
+                        || launch.weights_resident
+                    {
+                        return Err(InvalidPlan);
+                    }
+                    if prior.is_some() || current.is_some_and(|id| self.pp_available(id)) {
+                        return Err(Conflict);
+                    }
+                    launch.market
+                }
+                SlotTarget::KeepReservation(id) | SlotTarget::Use(id) => {
+                    let inst = self
+                        .insts
+                        .get(id)
+                        .filter(|i| i.role == plan.role && self.pp_available(*id))
+                        .ok_or(InvalidPlan)?;
+                    if !used.insert(*id)
+                        || prior.is_some_and(|other| other != *id)
+                        || current.is_some_and(|old| old != *id && self.pp_available(old))
+                    {
+                        return Err(Conflict);
+                    }
+                    if let Some(reservation) = self.pp.reservations.get(id) {
+                        if !existing.is_some_and(|(key, _)| {
+                            reservation.execution == key && reservation.slot == slot
+                        }) {
+                            return Err(Conflict);
+                        }
+                    }
+                    if let Some(owner) = self.pp.dependencies.get(id) {
+                        if !existing.is_some_and(|(key, _)| {
+                            *owner == key
+                                && self.replicas[key.replica.0]
+                                    .view
+                                    .members
+                                    .get(slot)
+                                    .is_some_and(|m| m.instance == *id)
+                        }) {
+                            return Err(Conflict);
+                        }
+                    }
+                    if matches!(target, SlotTarget::KeepReservation(_)) && prior != Some(*id) {
+                        return Err(InvalidPlan);
+                    }
+                    if matches!(target, SlotTarget::Use(_))
+                        && (!inst.booted
+                            || (!inst.standby
+                                && prior != Some(*id)
+                                && !self.pp.dependencies.contains_key(id)))
+                    {
+                        return Err(InvalidPlan);
+                    }
+                    inst.phys.market
+                }
+            };
+            if market
+                .replace(wanted_market)
+                .is_some_and(|m| m != wanted_market)
+            {
+                return Err(InvalidPlan);
+            }
+        }
+        market.ok_or(InvalidPlan)
+    }
+
+    pub(super) fn apply_pp_plan(
+        &mut self,
+        id: PpActionId,
+        plan: PpPlan,
+        subject: Option<InstanceId>,
+    ) -> Result<PpActionOutcome, String> {
+        let revision = self.pp.action_revision.remove(&id).flatten();
+        let market = match self.validate_pp_plan(&plan, revision) {
+            Ok(market) => market,
+            Err(err) => return Ok(PpActionOutcome::Rejected(err)),
+        };
+        let target = plan.replicas.into_iter().next().unwrap();
+        let key = match target.target {
+            ReplicaTarget::Existing(key) => key,
+            ReplicaTarget::New => self.pp_create(plan.role, market),
+        };
+        let stopped = self.replicas[key.replica.0].view.state == ReplicaState::Orphaned;
+        self.pp.groups.get_mut(&key.replica).unwrap().revision += 1;
+        for (slot, target) in target.slots.into_iter().enumerate() {
+            let member = PpMemberKey {
+                execution: key,
+                slot,
+            };
+            match target {
+                SlotTarget::Vacant | SlotTarget::KeepReservation(_) => {}
+                SlotTarget::Use(instance) => {
+                    if stopped || !self.pp.dependencies.contains_key(&instance) {
+                        self.pp_reserve(member, instance);
+                    }
+                }
+                SlotTarget::Launch(req) => {
+                    let entry = &mut self.pp.groups.get_mut(&key.replica).unwrap().slots[slot];
+                    if entry.launch.as_ref() != Some(&req) || entry.retry.is_none() {
+                        entry.launch = Some(req);
+                        entry.retry = None;
+                        let placement = self.replicas[key.replica.0]
+                            .view
+                            .members
+                            .get(slot)
+                            .map(|m| m.instance);
+                        entry.launch_subject = entry.launch_subject.or(placement).or(subject);
+                        self.pp_launch(member)?;
+                    }
+                }
+            }
+        }
+        if stopped {
+            self.replicas[key.replica.0].view.state = ReplicaState::Reconfiguring;
+            self.pp.groups.get_mut(&key.replica).unwrap().authorized = true;
+        }
+        let members = self.pp.groups[&key.replica]
+            .slots
+            .iter()
+            .filter_map(|s| s.occupant)
+            .collect();
+        self.pp_event(key, "planned", None, members, None);
+        if stopped {
+            self.pp_authorize(key);
+        }
+        Ok(PpActionOutcome::Applied {
+            keys: vec![key],
+            transaction: None,
+        })
+    }
+
+    pub(super) fn apply_pp_standby(
+        &mut self,
+        id: PpActionId,
+        assignment: PpStandbyAssignment,
+    ) -> PpActionOutcome {
+        use PpActionError::*;
+        let revision = self.pp.action_revision.remove(&id).flatten();
+        let PpStandbyAssignment {
+            execution,
+            slot,
+            instance,
+        } = assignment;
+        if let Err(err) = self.pp_action_current(execution, revision) {
+            return PpActionOutcome::Rejected(err);
+        }
+        let group = &self.pp.groups[&execution.replica];
+        if !self.insts.get(&instance).is_some_and(|i| {
+            i.standby
+                && i.booted
+                && i.role == group.role
+                && i.phys.market == group.market
+                && self.pp_available(instance)
+                && !i.phys.weights_resident
+        }) || slot >= group.slots.len()
+        {
+            return PpActionOutcome::Rejected(InvalidPlan);
+        }
+        if self.pp.reservations.contains_key(&instance)
+            || self.pp.dependencies.contains_key(&instance)
+            || group.slots[slot].occupant.is_some()
+            || (!group.authorized && !group.draining)
+            || (self.replicas[execution.replica.0].view.state == ReplicaState::Serving
+                && self.replicas[execution.replica.0]
+                    .view
+                    .members
+                    .get(slot)
+                    .is_some_and(|m| self.pp_available(m.instance)))
+        {
+            return PpActionOutcome::Rejected(Conflict);
+        }
+        self.pp.groups.get_mut(&execution.replica).unwrap().revision += 1;
+        let key = PpMemberKey { execution, slot };
+        self.pp_reserve(key, instance);
+        self.pp_install_member(key, instance);
+        PpActionOutcome::Applied {
+            keys: vec![execution],
+            transaction: None,
+        }
+    }
+
+    fn pp_reserve(&mut self, key: PpMemberKey, instance: InstanceId) {
+        self.pp.reservations.insert(instance, key);
+        let entry = &mut self
+            .pp
+            .groups
+            .get_mut(&key.execution.replica)
+            .unwrap()
+            .slots[key.slot];
+        entry.occupant = Some(instance);
+        entry.retry = None;
+    }
+
+    fn pp_launch(&mut self, member: PpMemberKey) -> Result<(), String> {
+        let slot = &mut self
+            .pp
+            .groups
+            .get_mut(&member.execution.replica)
+            .unwrap()
+            .slots[member.slot];
+        slot.retry = None;
+        let Some(req) = slot.launch.clone() else {
+            return Ok(());
+        };
+        let subject = slot.launch_subject;
+        let mut ctx = DriverCtx::new(self, subject);
+        let result = ctx.reserve_launch(req);
+        let (mut actions, errors) = ctx.finish();
+        if let Some(e) = errors.into_iter().next() {
+            return Err(format!("PP launch: {e}"));
+        }
+        match result {
+            LaunchOutcome::Launched(instance) | LaunchOutcome::Scheduled { id: instance, .. } => {
+                self.pp_reserve(member, instance);
+                let Some(Action::Launch(launch)) = actions.pop() else {
+                    unreachable!()
+                };
+                self.apply_launch(launch, subject)?;
+                self.pp_install_member(member, instance);
+            }
+            LaunchOutcome::Unavailable { until } => self.pp_schedule_retry(member, until),
+        }
+        Ok(())
+    }
+
+    fn pp_schedule_retry(&mut self, member: PpMemberKey, until: Time) {
+        let slot = &mut self
+            .pp
+            .groups
+            .get_mut(&member.execution.replica)
+            .unwrap()
+            .slots[member.slot];
+        if slot.retry.is_some() || slot.launch.is_none() {
+            return;
+        }
+        let token = self.ext_seq;
+        slot.retry = Some(token);
+        let at = if until.is_finite() && until > self.now {
+            until
+        } else {
+            self.now + 60.0
+        };
+        self.ext_push(
+            at,
+            C_PP_RETRY,
+            member.execution.replica.0 as u64,
+            Ext::PpRetry(member, token),
+        );
+    }
+
+    pub(super) fn pp_retries(&mut self, t: Time) -> Result<(), String> {
+        let due: Vec<_> = self
+            .ext
+            .iter()
+            .take_while(|(k, _)| k.0 .0 <= t)
+            .filter_map(|(k, e)| matches!(e, Ext::PpRetry(..)).then_some(*k))
+            .collect();
+        for key in due {
+            let Ext::PpRetry(member, token) = self.ext.remove(&key).unwrap() else {
+                unreachable!()
+            };
+            if self.pp_current(member.execution) {
+                let g = &self.pp.groups[&member.execution.replica];
+                let slot = &g.slots[member.slot];
+                if slot.retry == Some(token)
+                    && slot.occupant.is_none()
+                    && (g.authorized || g.draining)
+                {
+                    self.pp_launch(member)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn pp_authorize(&mut self, key: ExecutionKey) {
+        let width = self.pp.groups[&key.replica].slots.len();
+        for slot in 0..width {
+            let member = PpMemberKey {
+                execution: key,
+                slot,
+            };
+            if let Some(id) = self.pp.groups[&key.replica].slots[slot].occupant {
+                self.pp_install_member(member, id);
+            }
+        }
+    }
+
+    fn pp_install_member(&mut self, key: PpMemberKey, instance: InstanceId) {
+        if self.pp.groups[&key.execution.replica].authorized && self.pp_available(instance) {
+            self.pp.dependencies.insert(instance, key.execution);
+            #[cfg(test)]
+            {
+                let role = self.pp.groups[&key.execution.replica].role;
+                if let Some(&source) = self.pp.source_fixture.get(&(role, key.slot)) {
+                    if self.pp_available(source) {
+                        self.pp.sources.entry(source).or_default().insert(key);
+                    }
+                }
+            }
+            self.pp_wake_load(key, instance);
+        }
+    }
+
+    fn pp_wake_load(&mut self, key: PpMemberKey, instance: InstanceId) {
+        let slot = &self.pp.groups[&key.execution.replica].slots[key.slot];
+        if self.insts[&instance].booted && !slot.loading {
+            self.pp.loads.insert(MemberIntent {
+                key,
+                instance,
+                gen: self.insts[&instance].gen,
+            });
+        }
+    }
+
+    fn pp_member_current(&self, key: PpMemberKey, instance: InstanceId) -> bool {
+        self.pp_current(key.execution)
+            && self.pp.groups[&key.execution.replica].authorized
+            && self.pp.groups[&key.execution.replica].slots[key.slot].occupant == Some(instance)
+            && self.pp_available(instance)
+    }
+
+    pub(super) fn pp_run_stage(
+        &mut self,
+        id: InstanceId,
+        stage: Stage,
+        pp: Option<PpMemberKey>,
+    ) -> Result<(), String> {
+        if !self.pp_available(id) {
+            return Ok(());
+        }
+        self.tr(|| format!("stage:{}:{stage:?}", id.0));
+        match stage {
+            Stage::LaunchStart => self.start_running(id, self.now)?,
+            Stage::BootDone => {
+                self.insts.get_mut(&id).unwrap().booted = true;
+                if let Some(&key) = self.pp.reservations.get(&id) {
+                    if self.pp_member_current(key, id) {
+                        self.pp_wake_load(key, id);
+                    }
+                } else if self.insts[&id].standby {
+                    let inst = self.insts.get_mut(&id).unwrap();
+                    inst.set_state(self.now, LifecycleState::Standby);
+                    inst.ready_s = Some(self.now);
+                    self.event("ready_join", Some(id), None, json!({ "standby": true }));
+                }
+            }
+            Stage::LoadDone | Stage::InitDone => {
+                let Some(key) = pp.filter(|&key| self.pp_member_current(key, id)) else {
+                    return Ok(());
+                };
+                if stage == Stage::LoadDone {
+                    self.pp_deserialized(key, id);
+                } else {
+                    self.pp_ready(key, id)?;
+                }
+            }
+            Stage::PromoteDone => return Err("legacy promotion on a PP member".into()),
+        }
+        Ok(())
+    }
+
+    fn pp_deserialized(&mut self, key: PpMemberKey, id: InstanceId) {
+        let group = self.pp.groups.get_mut(&key.execution.replica).unwrap();
+        let slot = &mut group.slots[key.slot];
+        if slot.loaded {
+            return;
+        }
+        slot.loaded = true;
+        let role = group.role;
+        let layout = group.layout;
+        let all_loaded = group.slots.iter().all(|s| s.loaded);
+        if self.pp_spec(role).retain_checkpoints {
+            self.insts.get_mut(&id).unwrap().pp_checkpoint = Some((layout, key.slot));
+        }
+        if all_loaded {
+            let at = self.now + self.pp_spec(role).restart_s;
+            let members: Vec<_> = self.pp.groups[&key.execution.replica]
+                .slots
+                .iter()
+                .map(|s| s.occupant.unwrap())
+                .collect();
+            for member in members {
+                self.insts
+                    .get_mut(&member)
+                    .unwrap()
+                    .set_state(self.now, LifecycleState::Initializing);
+                self.schedule_stage(member, Stage::InitDone, at);
+            }
+        }
+    }
+
+    fn pp_ready(&mut self, key: PpMemberKey, id: InstanceId) -> Result<(), String> {
+        let group = self.pp.groups.get_mut(&key.execution.replica).unwrap();
+        let slot = &mut group.slots[key.slot];
+        if !slot.loaded || slot.ready {
+            return Ok(());
+        }
+        slot.ready = true;
+        self.insts.get_mut(&id).unwrap().load = None;
+        if group.slots.iter().all(|s| s.ready) {
+            let role = group.role;
+            let ids: Vec<_> = group.slots.iter().map(|s| s.occupant.unwrap()).collect();
+            let nodes: Vec<_> = ids.iter().map(|id| self.insts[id].node.unwrap()).collect();
+            let pool = self.role_spec(role).unwrap().il_pool;
+            let worker = self
+                .engine
+                .add_worker_at(pool, Placement::MemberNodes(&nodes), None)?;
+            self.pp_snapshot(key.execution, worker, ids);
+            self.pp.activations.insert(key.execution, worker);
+        }
+        Ok(())
+    }
+
+    pub(super) fn pp_finish_source_read(&mut self, key: PpMemberKey) {
+        self.pp.sources.retain(|_, keys| {
+            keys.remove(&key);
+            !keys.is_empty()
+        });
+    }
+
+    fn pp_start_load(&mut self, intent: MemberIntent) -> Result<(), String> {
+        let MemberIntent { key, instance, gen } = intent;
+        if !self.pp_member_current(key, instance) || self.insts[&instance].gen != gen {
+            return Ok(());
+        }
+        let group = self.pp.groups.get_mut(&key.execution.replica).unwrap();
+        let slot = &mut group.slots[key.slot];
+        if slot.loading {
+            return Ok(());
+        }
+        slot.loading = true;
+        slot.attached = true;
+        slot.physical_gen = Some(gen);
+        let role = group.role;
+        let layout = self.pp_spec(role);
+        let local_rate = (layout.reload == PpReload::LocalSurvivors
+            && self.insts[&instance].pp_checkpoint == Some((layout.layout, key.slot)))
+        .then_some(layout.local_bytes_per_s)
+        .flatten();
+        let source = self.pp.sources.iter().find_map(|(id, keys)| {
+            keys.contains(&key)
+                .then(|| IlEndpoint::Node(self.insts[id].node.unwrap()))
+        });
+        let plan = layout.stages[key.slot].pp_member_plan(
+            &self.insts[&instance],
+            key,
+            local_rate,
+            layout.deserialize_bytes_per_s,
+            source,
+        )?;
+        if plan.stages.is_empty() {
+            self.pp_finish_source_read(key);
+        }
+        self.execute_load_plan(instance, self.now, plan)
+    }
+
+    pub(super) fn pp_next_external(&self) -> Option<Time> {
+        if !self.pp.loads.is_empty()
+            || !self.pp.activations.is_empty()
+            || !self.pp.drains.is_empty()
+            || !self.pp.action_results.is_empty()
+            || self.engine.pp_batch_pending()
+        {
+            return Some(self.now);
+        }
+        self.pp.detections.first_key_value().map(|(k, _)| k.0 .0)
+    }
+
+    pub(super) fn pp_start(&mut self) -> Result<(), String> {
+        // A deferred action during a timer can queue detection after the
+        // dispatch phase of process_external. Settle that work first.
+        if self.pp.detections.first_key_value().is_some_and(|(key, _)| key.0 .0 <= self.now)
+            || !self.pp.drains.is_empty()
+            || !self.pp.action_results.is_empty()
+        {
+            return Ok(());
+        }
+        while let Some(intent) = self.pp.loads.pop_first() {
+            self.pp_start_load(intent)?;
+            if self.engine.next_queued_event_time().is_some_and(|t| t <= self.now)
+                || self
+                    .ext
+                    .first_key_value()
+                    .is_some_and(|(key, _)| key.0 .0 <= self.now)
+            {
+                return Ok(());
+            }
+        }
+        if let Some((key, worker)) = self.pp.activations.pop_first() {
+            if self.pp_current(key) && self.pp.groups[&key.replica].worker == Some(worker) {
+                let group = &self.pp.groups[&key.replica];
+                if group.slots.iter().all(|s| {
+                    s.ready
+                        && s.occupant.is_some_and(|id| {
+                            self.pp_available(id) && s.physical_gen == Some(self.insts[&id].gen)
+                        })
+                }) {
+                    return self.pp_activate(key, worker);
+                }
+            }
+        }
+        if !self.pp.epochs.is_empty() {
+            self.submit_pending()?;
+        }
+        // Submission can enqueue same-time IL arrivals. Drain them and any
+        // ensuing completions before starting the next PP batch.
+        if self.engine.next_queued_event_time().is_none_or(|t| t > self.now) {
+            self.engine.release_pp_batch();
+        }
+        Ok(())
+    }
+
+    fn pp_activate(&mut self, key: ExecutionKey, worker: WorkerId) -> Result<(), String> {
+        self.engine.activate_pp_worker(worker)?;
+        let group = self.pp.groups.get_mut(&key.replica).unwrap();
+        let ids: Vec<_> = group.slots.iter().map(|s| s.occupant.unwrap()).collect();
+        group.authorized = false;
+        group.slots.fill(RepairSlot::default());
+        self.replicas[key.replica.0].view.state = ReplicaState::Serving;
+        self.pp.epochs.get_mut(&group.role).unwrap().0 += 1;
+        for &id in &ids {
+            self.pp.reservations.remove(&id);
+            let inst = self.insts.get_mut(&id).unwrap();
+            if inst.standby {
+                inst.standby = false;
+                inst.promote_applied_s = Some(self.now);
+                inst.promoted_s = Some(self.now);
+            }
+            inst.ready_s.get_or_insert(self.now);
+            inst.draining_since = None;
+            inst.set_state(self.now, LifecycleState::Serving);
+            self.event("ready_join", Some(id), None, json!({ "standby": false }));
+        }
+        self.pp_event(key, "joined", Some(worker), ids, None);
+        self.tr(|| format!("joined:{}", worker.0));
+        self.submit_pending()?;
+        self.dispatch(None, |p, c| p.on_replica_ready(c, key))
+    }
+
+    pub(super) fn pp_notice_worker(&self, instance: InstanceId) -> Option<WorkerId> {
+        let key = self.pp.dependencies.get(&instance)?;
+        self.pp_current(*key).then(|| self.pp.groups[&key.replica].worker).flatten()
+    }
+
+    pub(super) fn pp_failure_role(&self, pool: PoolId, worker: Option<WorkerId>) -> Option<Role> {
+        if let Some(worker) = worker {
+            if let Some(p) = self.pp.history.get(&worker) {
+                return Some(p.role);
+            }
+            if self.worker_replica.contains_key(&worker) {
+                return None;
+            }
+        }
+        self.p
+            .roles
+            .iter()
+            .find(|spec| spec.il_pool == pool && spec.pp.is_some())
+            .map(|s| s.role)
+    }
+
+    pub(super) fn pp_accept_failure(&self, i: usize, attempt: u32) -> bool {
+        let r = &self.buf.reqs[i];
+        r.status == Status::InEngine
+            && r.attempts == attempt
+            && !self.pp.holds.contains(&(i, attempt))
+    }
+
+    pub(super) fn pp_has_hold(&self, i: usize) -> bool {
+        self.pp.holds.contains(&(i, self.buf.reqs[i].attempts))
+    }
+
+    pub(super) fn pp_hold_failure(
+        &mut self,
+        role: Role,
+        worker: Option<WorkerId>,
+        i: usize,
+        reason: FailKind,
+        at: Time,
+    ) {
+        let request = &mut self.buf.reqs[i];
+        let attempt = (i, request.attempts);
+        self.pp.holds.insert(attempt);
+        let key = worker.and_then(|w| self.pp.history.get(&w)).map(|s| s.key);
+        if let Some(loss) = key.and_then(|k| self.pp.losses.get_mut(&k)) {
+            loss.attempts.push(attempt);
+        } else {
+            request.recovery.push(RecoveryMark {
+                t: at,
+                kind: "failed",
+                instance: request.instance,
+            });
+            let id = request.id.clone();
+            self.pp_queue_detection(
+                PpFailure {
+                    role,
+                    failed_execution: key,
+                    expected_repair: None,
+                    cause: PpFailureCause::RequestFailure(reason),
+                    failed: vec![id],
+                    occurred_at: at,
+                    detect_at: at,
+                },
+                vec![attempt],
+            );
+        }
+    }
+
+    pub(super) fn pp_worker_removed(&mut self, worker: WorkerId, killed: bool) {
+        let snapshot = &self.pp.history[&worker];
+        for member in &snapshot.members {
+            self.insts
+                .get_mut(&member.instance)
+                .unwrap()
+                .workers
+                .retain(|w| *w != worker);
+        }
+        if !killed
+            && self.pp_current(snapshot.key)
+            && self.pp.groups[&snapshot.key.replica].worker == Some(worker)
+        {
+            self.pp.drains.insert(snapshot.key);
+        }
+    }
+
+    fn pp_vacate(&mut self, id: InstanceId) {
+        let Some(member) = self.pp.reservations.remove(&id) else {
+            return;
+        };
+        if self.pp_current(member.execution) {
+            let group = self.pp.groups.get_mut(&member.execution.replica).unwrap();
+            let slot = &mut group.slots[member.slot];
+            let launch = slot.launch.take();
+            *slot = RepairSlot {
+                launch,
+                launch_subject: Some(id),
+                ..RepairSlot::default()
+            };
+            self.pp.vacancies.insert(member);
+        }
+    }
+
+    fn pp_execution_owners(&self, id: InstanceId) -> BTreeSet<ExecutionKey> {
+        self.pp
+            .dependencies
+            .get(&id)
+            .copied()
+            .into_iter()
+            .chain(
+                self.pp
+                    .sources
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .map(|k| k.execution),
+            )
+            .collect()
+    }
+
+    pub(super) fn pp_end_instance(
+        &mut self,
+        id: InstanceId,
+        kind: EndKind,
+    ) -> Result<Vec<FailedInfo>, String> {
+        let cause = match kind {
+            EndKind::ProviderKill => PpPhysicalLoss {
+                instance: id,
+                event: self.insts[&id].cause_event_id,
+                kind: PpPhysicalLossKind::ProviderKill,
+            },
+            EndKind::UserTerminate => PpPhysicalLoss {
+                instance: id,
+                event: None,
+                kind: PpPhysicalLossKind::UserTerminate,
+            },
+        };
+        let owners = self.pp_execution_owners(id);
+        // A serving execution and its replacement slot are independent owners.
+        if self
+            .pp
+            .reservations
+            .get(&id)
+            .is_some_and(|k| !owners.contains(&k.execution))
+        {
+            self.pp_vacate(id);
+        }
+        let mut failures = Vec::new();
+        for key in owners {
+            self.pp_invalidate(key, None)?;
+            if let Some(loss) = self.pp.losses.get_mut(&key) {
+                loss.victims.insert(cause.clone());
+                failures.extend(loss.attempts.iter().map(|&(i, _)| {
+                    let r = &self.buf.reqs[i];
+                    FailedInfo {
+                        id: r.id.clone(),
+                        instance: r.instance,
+                        reason: FailKind::WorkerKilled,
+                        t: self.now,
+                    }
+                }));
+            }
+        }
+        self.cancel_load(id)?;
+        if let Some(node) = self.insts[&id].node {
+            self.engine.end_pp_node(node)?;
+        }
+        failures.sort_by(|a, b| a.id.cmp(&b.id));
+        failures.dedup_by(|a, b| a.id == b.id);
+        Ok(failures)
+    }
+
+    pub(super) fn pp_startup_notice(&mut self, id: InstanceId) -> Result<(), String> {
+        let owners = self.pp_execution_owners(id);
+        if self
+            .pp
+            .reservations
+            .get(&id)
+            .is_some_and(|k| !owners.contains(&k.execution))
+        {
+            self.pp_vacate(id);
+        }
+        for key in owners {
+            if self.pp_current(key)
+                && self.replicas[key.replica.0].view.state == ReplicaState::Reconfiguring
+            {
+                self.pp_invalidate(key, Some(PpRetirement::StartupNotice))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn pp_kill_workers(&mut self, id: InstanceId) -> Result<(), String> {
+        if let Some(key) = self.pp.dependencies.get(&id).copied() {
+            self.pp_invalidate(key, Some(PpRetirement::PolicyKillWorkers))?;
+        }
+        Ok(())
+    }
+
+    fn pp_invalidate(
+        &mut self,
+        key: ExecutionKey,
+        retirement: Option<PpRetirement>,
+    ) -> Result<(), String> {
+        if !self.pp_current(key) || self.pp.losses.contains_key(&key) {
+            return Ok(());
+        }
+        let group = self.pp.groups.get_mut(&key.replica).unwrap();
+        let (role, worker, authorized) = (group.role, group.worker.take(), group.authorized);
+        group.authorized = false;
+        group.draining = false;
+        let replica = &mut self.replicas[key.replica.0];
+        let was_serving = replica.view.state == ReplicaState::Serving;
+        let members: Vec<_> = if authorized {
+            group.slots.iter().map(|s| s.occupant).collect()
+        } else {
+            replica
+                .view
+                .members
+                .iter()
+                .map(|m| Some(m.instance))
+                .collect()
+        };
+        let (_, successor) = replica.invalidate();
+        self.pp.activations.remove(&key);
+        self.pp.loads.retain(|intent| intent.key.execution != key);
+        self.pp.drains.remove(&key);
+        // Keep reverse lookups until both physical phases finish. Kill reports
+        // arrive synchronously and are collected under the old execution.
+        self.pp.losses.insert(
+            key,
+            Losses {
+                failed: key,
+                successor,
+                role,
+                worker,
+                members: members.clone(),
+                retirement,
+                victims: BTreeSet::new(),
+                attempts: Vec::new(),
+                was_serving,
+            },
+        );
+        for id in members.into_iter().flatten() {
+            self.cancel_load(id)?;
+            let inst = self.insts.get_mut(&id).unwrap();
+            if !inst.alive() {
+                continue;
+            }
+            if inst.standby {
+                if inst.noticed.is_none() {
+                    inst.set_state(self.now, LifecycleState::Standby);
+                }
+            } else if inst.booted {
+                inst.set_state(self.now, LifecycleState::WorkersKilled);
+            }
+        }
+        if let Some(worker) = worker.filter(|&w| self.engine.worker_state(w).is_some()) {
+            let pool = self.role_spec(role).unwrap().il_pool;
+            self.engine.kill_worker(pool, worker)?;
+            let infos = self.drain_kill_reports(1)?;
+            if !infos.is_empty() {
+                return Err("legacy request failure during PP worker retirement".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn pp_finish_losses(&mut self) {
+        for (_, loss) in std::mem::take(&mut self.pp.losses) {
+            self.pp
+                .dependencies
+                .retain(|_, owner| *owner != loss.failed);
+            self.pp.sources.retain(|_, keys| {
+                keys.retain(|m| m.execution != loss.failed);
+                !keys.is_empty()
+            });
+            let group = &self.pp.groups[&loss.failed.replica];
+            let old_members = &self.replicas[loss.failed.replica.0].view.members;
+            let occupants: Vec<_> = group
+                .slots
+                .iter()
+                .enumerate()
+                .map(|(idx, slot)| {
+                    slot.occupant
+                        .filter(|&id| self.pp_available(id) && !self.insts[&id].standby)
+                        .or_else(|| {
+                            loss.was_serving
+                                .then(|| old_members.get(idx))
+                                .flatten()
+                                .map(|m| m.instance)
+                                .filter(|&id| self.pp_available(id))
+                        })
+                })
+                .collect();
+            self.pp
+                .reservations
+                .retain(|_, owner| owner.execution != loss.failed);
+            self.pp
+                .groups
+                .get_mut(&loss.failed.replica)
+                .unwrap()
+                .slots
+                .fill(RepairSlot::default());
+            for (slot, id) in occupants.into_iter().enumerate() {
+                if let Some(id) = id {
+                    self.pp_reserve(
+                        PpMemberKey {
+                            execution: loss.successor,
+                            slot,
+                        },
+                        id,
+                    );
+                } else if let Some(subject) = loss.members.get(slot).copied().flatten() {
+                    self.pp.groups.get_mut(&loss.failed.replica).unwrap().slots[slot]
+                        .launch_subject = Some(subject);
+                }
+            }
+            if loss.was_serving {
+                self.pp.epochs.get_mut(&loss.role).unwrap().0 += 1;
+            }
+            let members = loss.members.into_iter().flatten().collect();
+            let physical_victim = loss.victims.first().map(|v| v.instance);
+            let cause = if physical_victim.is_some() {
+                PpFailureCause::PhysicalLoss {
+                    victims: loss.victims.into_iter().collect(),
+                    head_lost: false,
+                }
+            } else if let Some(reason) = loss.retirement {
+                PpFailureCause::Retirement(reason)
+            } else {
+                self.pp_event(loss.failed, "drained", loss.worker, members, None);
+                continue;
+            };
+            let detect_s = match &cause {
+                PpFailureCause::PhysicalLoss { victims, .. }
+                    if victims
+                        .iter()
+                        .all(|v| v.kind == PpPhysicalLossKind::ProviderKill) =>
+                {
+                    self.pp_spec(loss.role).detect_s
+                }
+                _ => 0.0,
+            };
+            let mut attempts = loss.attempts;
+            attempts.sort_unstable();
+            attempts.dedup();
+            for &(i, _) in &attempts {
+                let request = &mut self.buf.reqs[i];
+                request.recovery.push(RecoveryMark {
+                    t: self.now,
+                    kind: "failed",
+                    instance: physical_victim.or(request.instance),
+                });
+            }
+            let mut failed: Vec<_> = attempts
+                .iter()
+                .map(|&(i, _)| self.buf.reqs[i].id.clone())
+                .collect();
+            failed.sort();
+            failed.dedup();
+            let failure = PpFailure {
+                role: loss.role,
+                failed_execution: Some(loss.failed),
+                expected_repair: Some(loss.successor),
+                cause,
+                failed,
+                occurred_at: self.now,
+                detect_at: self.now + detect_s,
+            };
+            self.pp_event(
+                loss.failed,
+                "invalidated",
+                loss.worker,
+                members,
+                Some(failure.clone()),
+            );
+            self.pp_queue_detection(failure, attempts);
+        }
+        for member in std::mem::take(&mut self.pp.vacancies) {
+            if self.pp_current(member.execution) {
+                // One retry clock per lost pending reservation. Invalidation
+                // supersedes it if the serving execution also failed at this t.
+                let retry_at = self.now + self.p.probe_s.unwrap_or(60.0);
+                self.pp_schedule_retry(member, retry_at);
+            }
+        }
+    }
+
+    fn pp_queue_detection(&mut self, failure: PpFailure, attempts: Vec<Attempt>) {
+        let seq = self.pp.next_detection;
+        self.pp.next_detection += 1;
+        self.pp.detections.insert(
+            (OrdF64(failure.detect_at), failure.failed_execution, seq),
+            Detection { failure, attempts },
+        );
+    }
+
+    pub(super) fn pp_dispatch_actions(&mut self) -> Result<(), String> {
+        if self.pp.dispatching_actions {
+            return Ok(());
+        }
+        self.pp.dispatching_actions = true;
+        while let Some((id, result)) = self.pp.action_results.pop_front() {
+            self.dispatch(None, |policy, ctx| policy.on_pp_action(ctx, id, &result))?;
+        }
+        self.pp.dispatching_actions = false;
+        Ok(())
+    }
+
+    pub(super) fn pp_dispatch(&mut self) -> Result<(), String> {
+        self.pp_dispatch_actions()?;
+        while self
+            .pp
+            .detections
+            .first_key_value()
+            .is_some_and(|(key, _)| key.0 .0 <= self.now)
+        {
+            let (
+                _,
+                Detection {
+                    mut failure,
+                    attempts,
+                },
+            ) = self.pp.detections.pop_first().unwrap();
+            for (i, attempt) in attempts {
+                let r = &self.buf.reqs[i];
+                if self.pp.holds.remove(&(i, attempt))
+                    && r.attempts == attempt
+                    && r.status == Status::HeldFailed
+                {
+                    self.buf.schedule(i, self.now);
+                }
+            }
+            if let Some(key) = failure.expected_repair {
+                if !self.pp_current(key)
+                    || self.replicas[key.replica.0].view.state != ReplicaState::Orphaned
+                {
+                    failure.expected_repair = None;
+                }
+            }
+            let subject = match &failure.cause {
+                PpFailureCause::PhysicalLoss { victims, .. } => victims.first().map(|v| v.instance),
+                _ => None,
+            };
+            self.dispatch(subject, |policy, ctx| policy.on_pp_failure(ctx, &failure))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn pp_drain(&mut self, id: InstanceId) -> Result<(), String> {
+        let Some(key) = self.pp.dependencies.get(&id).copied() else {
+            return Ok(());
+        };
+        if !self.pp_current(key) {
+            return Ok(());
+        }
+        if self.replicas[key.replica.0].view.state == ReplicaState::Reconfiguring {
+            return self.pp_invalidate(key, Some(PpRetirement::StartupNotice));
+        }
+        let group = self.pp.groups.get_mut(&key.replica).unwrap();
+        let Some(worker) = group.worker else {
+            return Ok(());
+        };
+        let members = &self.pp.history[&worker].members;
+        let deadline = members
+            .iter()
+            .filter_map(|m| self.insts[&m.instance].noticed.map(|n| n.1))
+            .min_by(f64::total_cmp);
+        if let Some(deadline) = deadline {
+            self.engine.set_worker_deadline(worker.0 as usize, deadline);
+        }
+        if group.draining {
+            return Ok(());
+        }
+        group.draining = true;
+        if self.engine.worker_state(worker).is_some() {
+            self.engine.drain_worker(self.insts[&id].pool_id, worker)?;
+        }
+        for member in members {
+            self.insts.get_mut(&member.instance).unwrap().draining_since = Some(self.now);
+        }
+        self.event("drain", Some(id), self.insts[&id].cause_event_id, json!({}));
+        self.reroute(id)
+    }
+
+    pub(super) fn pp_finish_drains(&mut self) -> Result<(), String> {
+        for key in std::mem::take(&mut self.pp.drains) {
+            if self.pp_current(key) {
+                self.pp_invalidate(key, None)?;
+                let successor = self.replicas[key.replica.0].key();
+                self.pp_finish_losses();
+                if let Some(worker) = self
+                    .pp
+                    .history
+                    .iter()
+                    .rev()
+                    .find(|(_, snapshot)| snapshot.key == key)
+                    .map(|(_, snapshot)| snapshot)
+                {
+                    let subject = worker
+                        .members
+                        .iter()
+                        .map(|m| m.instance)
+                        .filter(|id| self.insts[id].noticed.is_some())
+                        .min_by(|a, b| {
+                            self.insts[a]
+                                .noticed
+                                .unwrap()
+                                .1
+                                .total_cmp(&self.insts[b].noticed.unwrap().1)
+                        });
+                    self.dispatch(subject, |policy, ctx| {
+                        policy.on_replica_drained(ctx, successor)
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+}

@@ -92,6 +92,144 @@ pub struct ReplicaView {
     pub members: Vec<ReplicaMember>,
 }
 
+/// An installed or historical execution of a logical replica.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ExecutionKey {
+    pub replica: ReplicaId,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LayoutId(pub u64);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RoleEpoch(pub u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PpActionId(pub u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PpRoleTxnId(pub u64);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlotOccupancy {
+    Vacant,
+    PendingLaunch(InstanceId),
+    Attached(ReplicaMember),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PpReplicaView {
+    pub view: ReplicaView,
+    pub role: Role,
+    pub layout: LayoutId,
+    pub market: Market,
+    pub instance_type: String,
+    pub slots: Vec<SlotOccupancy>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlotTarget {
+    Vacant,
+    Launch(LaunchRequest),
+    KeepReservation(InstanceId),
+    Use(InstanceId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplicaTarget {
+    Existing(ExecutionKey),
+    New,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanScope {
+    Single,
+    RoleWide { expected: RoleEpoch, retire: Vec<ExecutionKey> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cutover {
+    WhenStopped,
+    AtBatchBoundary,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplicaPlan {
+    pub target: ReplicaTarget,
+    pub layout: LayoutId,
+    pub slots: Vec<SlotTarget>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PpPlan {
+    pub role: Role,
+    pub scope: PlanScope,
+    pub cutover: Cutover,
+    pub replicas: Vec<ReplicaPlan>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PpStandbyAssignment {
+    pub execution: ExecutionKey,
+    pub slot: usize,
+    pub instance: InstanceId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PpActionError {
+    Unsupported,
+    InvalidPlan,
+    StaleGeneration,
+    StaleRoleEpoch,
+    Conflict,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PpActionOutcome {
+    Applied { keys: Vec<ExecutionKey>, transaction: Option<PpRoleTxnId> },
+    Rejected(PpActionError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PpPhysicalLossKind {
+    ProviderKill,
+    UserTerminate,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct PpPhysicalLoss {
+    pub instance: InstanceId,
+    pub event: Option<EventId>,
+    pub kind: PpPhysicalLossKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PpRetirement {
+    StartupNotice,
+    PolicyKillWorkers,
+    ReplayAtNotice,
+    Reconfigure,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PpFailureCause {
+    PhysicalLoss { victims: Vec<PpPhysicalLoss>, head_lost: bool },
+    Retirement(PpRetirement),
+    RequestFailure(FailKind),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PpFailure {
+    pub role: Role,
+    pub failed_execution: Option<ExecutionKey>,
+    pub expected_repair: Option<ExecutionKey>,
+    pub cause: PpFailureCause,
+    pub failed: Vec<RequestId>,
+    pub occurred_at: Time,
+    pub detect_at: Time,
+}
+
 /// Pool-event id. Generated ids exceed 2⁵³; always parsed as `u64` (§0.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]

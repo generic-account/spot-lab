@@ -571,7 +571,7 @@ impl MemoryGraph {
                 let nic = cluster.hardware.memory.as_ref()
                     .and_then(|template| template.nic.as_ref())
                     .ok_or_else(|| format!("PP pool {pool} has no NIC template"))?;
-                for _ in 0..cluster.graph_workers().0 {
+                for _ in 0..cluster.num_workers {
                     let nodes: Vec<_> = (0..stages).map(|_| {
                         let node = node_base;
                         node_base += 1;

@@ -42,7 +42,7 @@ import numpy as np
 import pandas as pd
 
 from tools.planner.ids import input_path
-from tools.planner.layout import RoleLayout
+from tools.planner.layout import MarketCounts, RoleLayout, realized_spot
 from tools.planner.legacy_pricing import legacy_ineligibility, legacy_market_counts, read_provider
 
 ACTIVE_ITEMS = ("serving", "idle", "startup", "noticed", "refunded")
@@ -61,9 +61,9 @@ def require_rebill_eligible(cfg: dict, sib_table: Optional[dict] = None) -> None
         provider = read_provider(cfg["provider"])
     except (KeyError, OSError, ValueError) as exc:
         raise ValueError(f"rebill_ineligible: cannot verify provider: {exc}") from exc
-    reason = legacy_ineligibility(cfg, provider)
+    reason = _rebill_ineligibility(cfg, provider)
     if reason is None and sib_table is not None:
-        reason = legacy_ineligibility(dict(cfg, candidate=sib_table), provider)
+        reason = _rebill_ineligibility(dict(cfg, candidate=sib_table), provider)
     if reason is not None:
         raise ValueError(f"rebill_ineligible: {reason}")
 
@@ -74,13 +74,76 @@ def check_rebill_metadata(meta: dict) -> None:
         raise ValueError("rebill_ineligible: the planner marked this cell ineligible")
 
 
+def _pp_width(table: dict, role: dict) -> int | None:
+    if role.get("multi_instance", table.get("multi_instance")) == "pp":
+        return int(role.get("pp", 1))
+    return None
+
+
+def _rebill_ineligibility(cell: dict, provider: dict) -> str | None:
+    """Run the legacy pricing proof with PP active counts expressed in full groups."""
+    cand = cell.get("candidate") or {}
+    if not any(_pp_width(cand, cand[r]) is not None or "multi_instance" in cand[r]
+               for r in ROLES if r in cand):
+        return legacy_ineligibility(cell, provider)
+    proof = dict(cand)
+    pp_roles = set()
+    for role in ROLES:
+        if role not in cand:
+            continue
+        rc = cand[role]
+        normalized = dict(rc)
+        if normalized.get("multi_instance") in ("none", "pp"):
+            normalized.pop("multi_instance")
+        width = _pp_width(cand, rc)
+        if width is not None:
+            pp_roles.add(role)
+            if width < 1 or rc.get("replicas_per_instance", 1) != 1:
+                return f"candidate.{role}: invalid PP replica packing"
+            normalized["replicas_per_instance"] = 1
+            if "market_mix" in rc:
+                mix = rc["market_mix"]
+                if not isinstance(mix, list):
+                    return f"candidate.{role}.market_mix must be a list"
+                groups = []
+                for entry in mix:
+                    if not isinstance(entry, dict):
+                        return f"candidate.{role}.market_mix entries must be tables"
+                    if entry.get("slot") == "active":
+                        count = entry.get("count")
+                        if type(count) is not int or count < 0 or count % width:
+                            return f"candidate.{role}.market_mix active counts must form whole PP groups"
+                        entry = dict(entry, count=count // width)
+                    groups.append(entry)
+                normalized["market_mix"] = groups
+        proof[role] = normalized
+    return legacy_ineligibility(dict(cell, candidate=proof), provider, mixed_standby_roles=pp_roles)
+
+
 def _rebill_layouts(table: dict, rpi: Dict[str, int]) -> Dict[str, RoleLayout]:
     out = {}
     for r in ROLES:
         if rc := table.get(r):
-            layout = RoleLayout.from_role(rc, rpi=int(rpi[r]))
-            n = layout.instances_for_replicas(int(rc["replicas"]))
-            out[r] = replace(layout, markets=legacy_market_counts(rc, n))
+            width = _pp_width(table, rc)
+            if width is None:
+                layout = RoleLayout.from_role(rc, rpi=int(rpi[r]))
+                n = layout.instances_for_replicas(int(rc["replicas"]))
+                out[r] = replace(layout, markets=legacy_market_counts(rc, n))
+                continue
+            if width < 1:
+                raise ValueError("PP width must be positive")
+            groups = int(rc["replicas"])
+            layout = RoleLayout(int(rc.get("tp", 1)), int(rc.get("ep", 1)), width, 1, width)
+            n = layout.instances_for_replicas(groups)
+            if "market_mix" in rc:
+                markets = MarketCounts.from_mix(rc["market_mix"])
+                if markets.total("active") != n or any(markets.count("active", m) % width for m in markets.markets("active")):
+                    raise ValueError("PP active market counts must form whole groups")
+            else:
+                spot = width * realized_spot(groups, rc.get("spot_fraction", 0.0))
+                markets = MarketCounts({("active", "spot"): spot, ("active", "on_demand"): n - spot,
+                                        ("standby", rc.get("standby_market", "spot")): int(rc.get("standby", 0))})
+            out[r] = replace(layout, markets=markets)
     return out
 
 
@@ -92,8 +155,13 @@ def _prices_by_role(table: dict, prices: Dict[str, float], discount: float,
         counts = layout.markets
         n, s = counts.total("active"), counts.total("standby")
         spot, od = counts.count("active", "spot"), counts.count("active", "on_demand")
-        sb_price = p if counts.count("standby", "on_demand") else p * (1.0 - discount)
-        out[r] = (od * p + spot * p * (1.0 - discount), s * sb_price, n, s)
+        if _pp_width(table, table[r]) is not None:
+            standby_price = (counts.count("standby", "on_demand") * p
+                             + counts.count("standby", "spot") * p * (1.0 - discount))
+        else:
+            sb_price = p if counts.count("standby", "on_demand") else p * (1.0 - discount)
+            standby_price = s * sb_price
+        out[r] = (od * p + spot * p * (1.0 - discount), standby_price, n, s)
     return out
 
 
@@ -150,7 +218,9 @@ def _rpi(table: dict, gpus: Dict[str, int]) -> Dict[str, int]:
     out = {}
     for r in ROLES:
         rc = table.get(r)
-        if rc:
+        if rc and _pp_width(table, rc) is not None:
+            out[r] = 1
+        elif rc:
             gpu_count = None if rc.get("replicas_per_instance") else gpus[rc["instance_type"]]
             out[r] = RoleLayout.from_role(rc, gpu_count).replicas_per_instance
     return out
@@ -263,7 +333,7 @@ def rebill_row(row: pd.Series, cfg: dict, sib_key: str, sib_table: dict) -> dict
         out["per_pool"] = json.dumps(dict(sorted(new.items())), separators=(",", ":"), sort_keys=True)
         out["spot_exposure_instance_days"] = spot_exp
     for k in [k for k in out if k.startswith(("aggregated_", "prefill_", "decode_"))
-              and k.split("_", 1)[1] in ("instance_type", "tp", "ep", "pp", "replicas", "spot_fraction", "standby",
+              and k.split("_", 1)[1] in ("instance_type", "tp", "ep", "pp", "replicas", "spot_fraction", "standby", "multi_instance",
                                          "standby_market")]:
         out[k] = None
     out.update(candidate_columns(sib_table))

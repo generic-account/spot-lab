@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use inference_lab::simulation::{PoolId, WorkerId};
 use spotlab_core::{
-    EventId, Initiator, InstanceId, InstanceSlot, KeyNs, LaunchPurpose, LifecycleState, Market,
+    EventId, ExecutionKey, Initiator, InstanceId, InstanceSlot, KeyNs, LaunchPurpose, LifecycleState, Market,
     PhysicalInstance, PoolKey, ReplicaId, ReplicaState, ReplicaView, Role, Time, Timeline,
 };
 
@@ -18,6 +18,17 @@ pub(super) struct Replica {
 }
 
 impl Replica {
+    pub fn key(&self) -> ExecutionKey {
+        ExecutionKey { replica: self.view.id, generation: self.view.generation }
+    }
+
+    pub fn invalidate(&mut self) -> (ExecutionKey, ExecutionKey) {
+        let failed = self.key();
+        self.view.state = ReplicaState::Orphaned;
+        self.view.generation += 1;
+        (failed, self.key())
+    }
+
     pub fn orphan(&mut self) {
         if self.view.state != ReplicaState::Orphaned {
             self.view.state = ReplicaState::Orphaned;
@@ -42,6 +53,10 @@ pub struct Inst {
     pub pool_id: PoolId,
     /// Physical node placement, retained after its workers leave.
     pub(super) node: Option<usize>,
+    /// PP boot completion survives rebinding to a successor execution.
+    pub(super) booted: bool,
+    /// A confirmed checkpoint for this PP layout and stage, independent of GPU residency.
+    pub(super) pp_checkpoint: Option<(spotlab_core::LayoutId, usize)>,
     /// Launched as standby (instances.jsonl `standby`).
     pub launched_standby: bool,
     /// Currently a standby (false after promotion).
@@ -174,6 +189,8 @@ impl Inst {
             role: n.role,
             pool_id: n.pool_id,
             node: None,
+            booted: false,
+            pp_checkpoint: None,
             launched_standby: n.standby,
             standby: n.standby,
             state: LifecycleState::Pending,

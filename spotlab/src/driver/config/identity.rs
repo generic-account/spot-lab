@@ -507,14 +507,15 @@ impl RunConfig {
                 (&a.slot, &a.market, &a.reservation).cmp(&(&b.slot, &b.market, &b.reservation))
             });
             let mix = typed(&mix, "market_mix")?;
-            candidate_roles.insert(
-                role.clone(),
-                json!({
-                    "instance_type": rc.instance_type, "tp": rc.tp, "ep": rc.ep, "pp": rc.pp,
-                    "replicas": rc.replicas, "replicas_per_instance": plan.rpi,
-                    "dp_attention": rc.dp_attention, "market_mix": mix,
-                }),
-            );
+            let mut resolved_role = json!({
+                "instance_type": rc.instance_type, "tp": rc.tp, "ep": rc.ep, "pp": rc.pp,
+                "replicas": rc.replicas, "replicas_per_instance": plan.rpi,
+                "dp_attention": rc.dp_attention, "market_mix": mix,
+            });
+            if self.role_uses_pp(rc) {
+                resolved_role["multi_instance"] = json!("pp");
+            }
+            candidate_roles.insert(role.clone(), resolved_role);
             if let Some(spec) = crate::driver::build::role_spec(self, plan.role)? {
                 let (il, _) = spec.to_il()?;
                 let inference_lab::config::AcceptanceModel::PerPosition { a } = il.acceptance
@@ -566,12 +567,21 @@ impl RunConfig {
                 candidate["opf"] = typed(self.opf_params()?, "policy.opf")?;
             }
             "drain" | "replay" | "migrate_all" | "jit_hybrid" | "admission_hybrid"
-            | "oracle_admission" => {
+            | "oracle_admission" | "vllm_restart" => {
                 let at = self.candidate.replace_at.as_deref().unwrap_or("kill");
                 at.parse::<crate::policy::ReplaceAt>()?;
                 candidate["replace_at"] = json!(at);
             }
             _ => return Err(format!("unknown policy {policy:?}")),
+        }
+        if policy == "vllm_restart" {
+            candidate["pp_restart"] = json!({
+                "pp_detect_s": typed(self.policy.pp_detect_s.unwrap_or(0.0), "pp_detect_s")?,
+                "pp_restart_s": typed(self.policy.pp_restart_s.unwrap_or(60.0), "pp_restart_s")?,
+                "pp_reload": self.policy.pp_reload.unwrap_or_default(),
+                "pp_local_reload_gbps": self.policy.pp_local_reload_gbps
+                    .map(|rate| typed(rate, "pp_local_reload_gbps")).transpose()?,
+            });
         }
         for (key, value) in [
             ("variant", &self.candidate.variant),

@@ -58,8 +58,8 @@ def _values(value):
     return value if isinstance(value, list) else [value]
 
 
-def legacy_market_counts(role, active_instances):
-    """Return legacy slot counts for a resolved role, or None for an unrepresentable mix."""
+def legacy_market_counts(role, active_instances, *, mixed_standby=False):
+    """Validate the explicit slot mix against the supported markets and active count."""
     if "market_mix" not in role:
         market = role.get("standby_market", "spot")
         if market not in MARKETS:
@@ -78,12 +78,12 @@ def legacy_market_counts(role, active_instances):
         if slot not in ("active", "standby") or market not in MARKETS or type(count) is not int or count < 0:
             return None
     counts = MarketCounts.from_mix(mix)
-    if counts.total("active") != active_instances or len(counts.markets("standby")) > 1:
+    if counts.total("active") != active_instances or (not mixed_standby and len(counts.markets("standby")) > 1):
         return None
     return counts
 
 
-def legacy_ineligibility(cell, provider):
+def legacy_ineligibility(cell, provider, *, mixed_standby_roles=()):
     """The first reason a cell is outside §4.3, or None when the legacy proof applies.
 
     The shapes stage can pass unexpanded cell axes, which must all satisfy the proof.
@@ -172,8 +172,10 @@ def legacy_ineligibility(cell, provider):
         if "market_mix" in role:
             gpus = types.get(role.get("instance_type"), {}).get("gpus", 0)
             layout = RoleLayout.from_role(role, gpus)
-            if (not layout.replicas_per_instance
-                    or legacy_market_counts(role, layout.instances_for_replicas(role.get("replicas", 0))) is None):
+            if not layout.replicas_per_instance or legacy_market_counts(
+                role, layout.instances_for_replicas(role.get("replicas", 0)),
+                mixed_standby=name in mixed_standby_roles,
+            ) is None:
                 return f"candidate.{name}.market_mix is outside the legacy markets or slot counts"
     return None
 
