@@ -519,6 +519,16 @@ def fixtures() -> list[dict]:
               "spec": dict(_fx(P=2, cap=4, blocks=10, net={"hop_latency_s": 0.5, "link_rate_Bps": None},
                                arrivals=[_a("A", 0.0, 8, 3)]), case="fx_timeout_at_hop_end"),
               "tie_timeout": (1, 0), "expect": {"no_tokens": ["A"]}})
+    # §3.3 A4 / vLLM BlockPool: a finished request's FULL output blocks are hashed, so they
+    # join the LRU tail when freed (only its partial last block goes to the head). 6 blocks:
+    # V caches a 2-block prefix; F (1 prompt + 1 full output + 1 partial block) finishes; N
+    # needs 3 fresh blocks; W re-sends V's prefix. Reference (A4): N evicts V's second block,
+    # W hits 16 tokens. If output blocks are freed unhashed (head), N reuses them instead and
+    # W hits 32.
+    pv = {"id": "pv", "len": 32}
+    add("fx_output_block_lru", _fx(P=2, cap=64, blocks=6, arrivals=[
+        _a("V", 0.0, 32, 1, prefix=pv), _a("F", 100.0, 16, 18), _a("N", 200.0, 48, 1),
+        _a("W", 300.0, 33, 1, prefix=pv)]))
     # §8.4 closed form: single dependent decode, TPOT = P tau + (P-1) x
     for P, tau, x in ((2, 1.0, 0.25), (4, 0.5, 0.1), (3, 0.2, 0.7)):
         add(f"fx_closed_form_P{P}", _fx(P=P, cap=64, tau=tau,
