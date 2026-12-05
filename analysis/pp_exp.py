@@ -16,9 +16,11 @@ Conventions:
   (`analysis.stats.paired_log_ratio_ci`, `paired_diff_ci`). J = Σ cost / Σ n_slo, Q = Σ n_slo /
   Σ n_counted (estimators.py conventions).
 * **Timing label.** Every timing-derived table carries ``timing_label``; PP rows read
-  "vLLM 0.32-class, sync V1 Q=P, equal-stage split" until the per-stage timing fix lands, after
-  which `timing_mode` reports "per-stage split" from the run config. Results produced under
-  different timing modes must not be pooled (`check_single_timing_mode`).
+  "vLLM 0.32-class, sync V1 Q=P, <split>", where the split is the mode spotlab-run resolved and
+  recorded in ``manifest.json`` (`manifest_stage_split`: "per-stage split" by default, "equal-stage
+  split" when set). Only historical outputs whose manifest lacks the PP timing entry fall back to
+  the run config, defaulting to the equal split. Results produced under different timing modes
+  must not be pooled (`check_single_timing_mode`).
 * **Exposure.** A PP replica fails when any one of its P members is evicted. Under independent
   per-instance losses at rate h the replica loss rate is ≈ P·h (exactly 1 − (1 − p)^P per event
   for a ``fraction`` severity p); correlated events that hit several members of one replica count
@@ -55,26 +57,49 @@ POLICY_PARAMS = ("pp_detect_s", "pp_restart_s", "pp_reload", "pp_local_reload_gb
 
 
 # ------------------------------------------------------------------------------ labels
-def timing_mode(cfg: dict) -> Dict[str, str]:
-    """Runner and stage-split labels of a run config's PP roles ({} for legacy-only runs).
+def manifest_stage_split(manifest: Optional[dict], role: str) -> Optional[dict]:
+    """The stage split spotlab-run resolved for ``role`` (``manifest.json``
+    ``components.engine[].pp.timing``): ``{"mode": "per_stage", "layers", "extras_s"}`` when it
+    recorded ``timing.stage_split``, ``{"mode": "equal"}`` when it recorded PP timing without one
+    (the equal split's legacy form), None when the manifest has no PP timing for the role."""
+    for e in ((manifest or {}).get("components") or {}).get("engine") or []:
+        if e.get("role") != role:
+            continue
+        timing = (e.get("pp") or {}).get("timing")
+        if not timing:
+            continue
+        ss = timing.get("stage_split")
+        if ss is None:
+            return {"mode": "equal"}
+        return {"mode": ss.get("mode", "per_stage"), "layers": [int(n) for n in ss["stage_layers"]],
+                "extras_s": [float(x) for x in ss["extras_s"]]}
+    return None
 
-    ``[roles.<role>.pp]`` carries the stage layout; an explicit ``stage_timing`` /
-    ``stage_time_mode`` value is used verbatim, any other per-stage key means "per-stage split",
-    none means the equal split τ = T(b)/P. The runner is ``[engine.scheduler.pipeline].runner``
-    when present (e.g. an async V2 mode), else the pinned default, sync V1 with Q = P."""
+
+def timing_mode(cfg: dict, manifest: Optional[dict] = None) -> Dict[str, str]:
+    """Runner and stage-split labels of a run's PP roles ({} for legacy-only runs).
+
+    The split is the mode recorded in the run's ``manifest`` (`manifest_stage_split`). Without a
+    manifest PP timing entry (historical outputs, or a config alone) it is inferred from the run
+    config: an explicit ``[roles.<role>.pp]`` ``stage_timing`` / ``stage_time_mode`` value, any
+    other per-stage key means "per-stage split", none means the equal split τ = T(b)/P (what
+    historical outputs ran). The runner is ``[engine.scheduler.pipeline].runner`` when present
+    (e.g. an async V2 mode), else the pinned default, sync V1 with Q = P."""
     out = {}
     for role, rt in (cfg.get("roles") or {}).items():
         pp = (rt or {}).get("pp")
         if not pp:
             continue
-        mode = pp.get("stage_timing", pp.get("stage_time_mode"))
+        pipe = (((cfg.get("engine") or {}).get("scheduler") or {}).get("pipeline") or {})
+        resolved = manifest_stage_split(manifest, role)
+        mode = (resolved["mode"] if resolved
+                else pp.get("stage_timing", pp.get("stage_time_mode", pipe.get("stage_timing"))))
         if mode is None:
             mode = SPLIT_PER_STAGE if any(k in pp for k in PER_STAGE_KEYS) else SPLIT_EQUAL
         elif mode in ("equal", "equal_split"):
             mode = SPLIT_EQUAL
         elif mode in ("per_stage", "per-stage"):
             mode = SPLIT_PER_STAGE
-        pipe = (((cfg.get("engine") or {}).get("scheduler") or {}).get("pipeline") or {})
         runner = pipe.get("runner", PP_RUNNER_DEFAULT)
         depth = pipe.get("depth")
         if depth is not None and str(runner) == PP_RUNNER_DEFAULT:
@@ -83,10 +108,10 @@ def timing_mode(cfg: dict) -> Dict[str, str]:
     return out
 
 
-def timing_label(cfg: dict) -> str:
-    """"vLLM 0.32-class, sync V1 Q=P, equal-stage split" for a PP run, "vLLM 0.32-class" for a
-    legacy run (no stage split)."""
-    modes = sorted(set(timing_mode(cfg).values()))
+def timing_label(cfg: dict, manifest: Optional[dict] = None) -> str:
+    """"vLLM 0.32-class, sync V1 Q=P, per-stage split" for a PP run (the split as `timing_mode`
+    resolves it), "vLLM 0.32-class" for a legacy run (no stage split)."""
+    modes = sorted(set(timing_mode(cfg, manifest).values()))
     return ENGINE_LABEL if not modes else f"{ENGINE_LABEL}, {'; '.join(modes)}"
 
 
@@ -97,14 +122,14 @@ def add_run_columns(df: pd.DataFrame, run_dir_col: str = "run_dir") -> pd.DataFr
     candidate's arm."""
     df = df.copy()
     labels, params = [], {k: [] for k in POLICY_PARAMS}
-    cache: Dict[str, dict] = {}
+    cache: Dict[str, tuple] = {}
     for d in df.get(run_dir_col, pd.Series([None] * len(df), index=df.index)).tolist():
-        cfg = {}
+        cfg, manifest = {}, None
         if isinstance(d, str):
             if d not in cache:
-                cache[d] = read_toml(Path(d) / "run.toml") or {}
-            cfg = cache[d]
-        labels.append(timing_label(cfg) if cfg else None)
+                cache[d] = (read_toml(Path(d) / "run.toml") or {}, read_manifest(d))
+            cfg, manifest = cache[d]
+        labels.append(timing_label(cfg, manifest) if cfg else None)
         pol = cfg.get("policy") or {}
         for k in POLICY_PARAMS:
             params[k].append(pol.get(k))
@@ -116,6 +141,14 @@ def add_run_columns(df: pd.DataFrame, run_dir_col: str = "run_dir") -> pd.DataFr
     df.loc[miss & (arm == "single"), "timing_label"] = ENGINE_LABEL
     df.loc[miss & (arm == "pp"), "timing_label"] = f"{ENGINE_LABEL}, {PP_RUNNER_DEFAULT}, {SPLIT_EQUAL} (assumed)"
     return df
+
+
+def read_manifest(run_dir) -> Optional[dict]:
+    """``<run_dir>/manifest.json``, or None when absent or unreadable."""
+    try:
+        return json.loads((Path(run_dir) / "manifest.json").read_text())
+    except (OSError, ValueError):
+        return None
 
 
 def check_single_timing_mode(df: pd.DataFrame) -> None:

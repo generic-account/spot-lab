@@ -2,6 +2,7 @@
 
     python -m tools.pp_reference.gate_run --out DIR [--cases a,b,...] [--scale 1] [--seed 0]
                                           [--bin bin/spotlab-run] [--fixtures-only|--workloads-only]
+                                          [--stage-timing per_stage|equal]
 
 For every case this writes BOTH inputs from one shared description:
 
@@ -30,6 +31,13 @@ Shared-input translation (every number is computed once here and written to both
   ``(τ·P)/P``). Reference ``affine`` (base + per_token·N + per_context_token·ctx) has no Rust
   form: both sides get the table ``[[0, base], [cap, base + per_token·cap]]`` (exact for every
   N ≤ cap); the per-context term is dropped on both sides (labelled in the report).
+* **Stage timing** (``--stage-timing``, pp.md §3.2). ``equal``: Rust ``stage_timing = "equal"``,
+  the reference's default ``tau = T/P``. ``per_stage`` (default): both sides get the stage layers
+  of the solved layout and the same extras ``e_s`` (Rust ``analytic_stage_extras_s``, reference
+  ``stage_split``): a case's own ``stage_extras_s``, else zero for constant-``tau`` fixtures (their
+  closed forms are written for equal stages; P = 3 still splits 27/27/26 layers), else for
+  workload cases ``e_0 = 0.02·T_min`` and ``e_last = 0.15·T_min`` (``T_min`` = the smallest
+  traversal of the case's T table), so every workload runs on unequal stages.
 * **KV.** ``[engine].kv_blocks`` must equal the PP layout the Rust side recomputes from the
   model and HBM. The driver solves ``workspace_bytes`` (planner ``resolve_layout``, the same f64
   arithmetic) so the tightest stage holds exactly the spec's ``num_blocks``. The gate model's
@@ -159,9 +167,32 @@ def capture_sizes(spec: dict) -> list[int]:
     return sorted({s for s in sizes if s <= mx}) or [1]
 
 
-def shared_inputs(spec: dict) -> tuple[dict, dict]:
+STAGE_TIMINGS = ("per_stage", "equal")
+WORKLOAD_EXTRAS = (0.02, 0.15)  # per_stage workload cases: (e_0, e_last) as fractions of T_min
+
+
+def stage_extras(spec: dict, P: int, T) -> list[float]:
+    """Per-stage extras e_s of a case under per-stage timing (see the module docstring)."""
+    if spec.get("stage_extras_s") is not None:
+        ex = [float(e) for e in spec["stage_extras_s"]]
+        if len(ex) != P:
+            raise ValueError(f"stage_extras_s has {len(ex)} values for P = {P}")
+        return ex
+    if spec.get("stage_time", {}).get("kind", "constant") == "constant":
+        return [0.0] * P
+    t_min = min(t for _, t in T) if isinstance(T, list) else float(T)
+    ex = [0.0] * P
+    ex[0] += WORKLOAD_EXTRAS[0] * t_min
+    ex[-1] += WORKLOAD_EXTRAS[1] * t_min
+    return ex
+
+
+def shared_inputs(spec: dict, stage_timing: str = "per_stage") -> tuple[dict, dict]:
     """(reference spec, Rust parameters) from one reference-style spec."""
+    if stage_timing not in STAGE_TIMINGS:
+        raise ValueError(f"stage timing {stage_timing!r}: one of {STAGE_TIMINGS}")
     s = copy.deepcopy(spec)
+    case_extras = s.pop("stage_extras_s", None)
     # workload.request.v2 must be sorted by arrival; ties keep list order (stable) on both sides
     if s.get("arrivals"):
         s["arrivals"] = sorted(s["arrivals"], key=lambda a: a["t"])
@@ -243,6 +274,10 @@ def shared_inputs(spec: dict) -> tuple[dict, dict]:
                     "cudagraph": {"mode": mode, "capture_sizes": sizes,
                                   "max_capture_size": max(sizes)}}
     s.setdefault("engine", {"loop": "vllm"})
+    extras = None
+    if stage_timing == "per_stage":
+        extras = stage_extras(dict(spec, stage_extras_s=case_extras), P, rust_T)
+        s["stage_split"] = {"layers": list(layout["stage_layers"]), "extras_s": extras}
     timeouts = {a.get("timeout_s") for a in s.get("arrivals", [])}
     if len(timeouts) > 1:
         raise ValueError("per-request timeouts differ; Rust has one t_abandon_s")
@@ -250,7 +285,8 @@ def shared_inputs(spec: dict) -> tuple[dict, dict]:
             "lam_us": lam_us, "T": rust_T, "layout": layout, "max_seq_len": max_len,
             "fixture_model": fixture, "mode": {"eager": "none"}.get(mode, mode),
             "capture_sizes": sizes, "timeout_s": timeouts.pop() if timeouts else None,
-            "longest_request": longest, "note": note}
+            "longest_request": longest, "note": note, "stage_timing": stage_timing,
+            "stage_extras_s": extras}
     return s, rust
 
 
@@ -322,7 +358,10 @@ def write_rust_inputs(d: Path, spec: dict, rust: dict) -> Path:
     sched_cap = b.get("max_num_scheduled_tokens")
     pipe = [f"cudagraph_mode = \"{rust['mode']}\"",
             f"cudagraph_capture_sizes = {rust['capture_sizes']}",
-            f"analytic_traversal_s = {T_toml}"]
+            f"analytic_traversal_s = {T_toml}",
+            f"stage_timing = \"{rust['stage_timing']}\""]
+    if rust.get("stage_extras_s") is not None:
+        pipe.append("analytic_stage_extras_s = [" + ", ".join(repr(float(e)) for e in rust["stage_extras_s"]) + "]")
     if sched_cap is not None:
         pipe.insert(0, f"max_num_scheduled_tokens = {sched_cap}")
     e = lay["expect"]
@@ -406,6 +445,7 @@ embedding_precision = "bf16"
 gpu_memory_utilization = {lay['gpu_memory_utilization']!r}
 hbm_bytes = {lay['hbm_bytes']}
 workspace_bytes = {lay['workspace_bytes']}
+stage_timing = "{rust['stage_timing']}"
 [roles.aggregated.pp.expect]
 kv_heads_per_rank = {e['kv_heads_per_rank']}
 kv_head_copies = {e['kv_head_copies']}
@@ -560,6 +600,23 @@ def fixtures() -> list[dict]:
                                         net={"hop_latency_s": x, "link_rate_Bps": None},
                                         arrivals=[_a("a", 0.0, 8, 5)]),
             closed_form={"P": P, "tau": tau, "lam": x})
+    # Per-stage timing (pp.md §3.2): unequal stage times from explicit extras e_s (zero layers'
+    # share differences at P = 4; 27/27/26 layers at P = 3). Under --stage-timing equal the
+    # extras are ignored and the same expectations reduce to the equal split.
+    # Lone request: TTFT and every ITL = sum tau_s + (P-1) x = T + (P-1) x, whatever the split.
+    for P, tau, x, ex in ((4, 1.0, 0.25, [0.2, 0.0, 0.0, 1.0]), (3, 0.2, 0.7, [0.05, 0.0, 0.3])):
+        add(f"fx_unequal_lone_P{P}", _fx(P=P, cap=64, tau=tau, net={"hop_latency_s": x, "link_rate_Bps": None},
+                                         arrivals=[_a("a", 0.0, 8, 5)], stage_extras_s=ex),
+            closed_form={"P": P, "tau": tau, "lam": x})
+    # Saturated: a long chunked prompt keeps every stage busy; after the fill one batch retires
+    # every max_s(tau_s + k_s x), k_s = the hops a stage holds the batch across (1 at the ends,
+    # 2 in the middle): 1 / max tau_s at x = 0.
+    add("fx_unequal_saturated_P4", _fx(P=4, cap=4, tau=1.0, arrivals=[_a("a", 0.0, 48)],
+                                       stage_extras_s=[0.2, 0.0, 0.0, 1.0]),
+        saturated={"after": 4}, nbatches=12)
+    add("fx_unequal_saturated_P3_hops", _fx(P=3, cap=4, tau=1.0, net={"hop_latency_s": 0.1, "link_rate_Bps": None},
+                                            arrivals=[_a("a", 0.0, 48)], stage_extras_s=[0.0, 0.0, 0.5]),
+        saturated={"after": 3}, nbatches=12)
     return F
 
 
@@ -639,6 +696,23 @@ def closed_form_checks(tr: C.Trace, spec: dict, exp: dict) -> list[str]:
         for rid in exp["no_tokens"]:
             if tr.requests.get(rid, {}).get("token_times"):
                 bad.append(f"{rid} committed tokens after cancel")
+    if "saturated" in exp:
+        # the expected period from the shared spec: tau_s from its stage split (reference
+        # formula; equal split without one) and this trace's own hop durations
+        T = P * tau
+        split = spec.get("stage_split")
+        if split:
+            from .spec import StageSplit
+            taus = StageSplit(split["layers"], split["extras_s"]).taus(T)
+        else:
+            taus = [T / P] * P
+        k = [(s > 0) + (s < P - 1) for s in range(P)]
+        want = max(t + ks * xmax for t, ks in zip(taus, k))
+        got = [b["retire_t"] for b in bs]
+        gaps = [q - p for p, q in zip(got, got[1:])][exp["saturated"]["after"]:]
+        if not gaps or any(not near(g, want, 0) for g in gaps):
+            bad.append(f"saturated retire intervals {sorted(set(round(g, 9) for g in gaps))} != "
+                       f"max_s(tau_s + k_s x) = {want}")
     if "closed_form" in exp:
         cf = exp["closed_form"]
         r = tr.requests["a"]
@@ -651,12 +725,12 @@ def closed_form_checks(tr: C.Trace, spec: dict, exp: dict) -> list[str]:
 
 
 # ---- main -----------------------------------------------------------------------------------------
-def run_case(case: dict, root: Path, binary: Path) -> dict:
+def run_case(case: dict, root: Path, binary: Path, stage_timing: str = "per_stage") -> dict:
     d = root / case["name"]
     d.mkdir(parents=True, exist_ok=True)
-    rep = {"case": case["name"], "kind": case["kind"]}
+    rep = {"case": case["name"], "kind": case["kind"], "stage_timing": stage_timing}
     try:
-        ref_spec, rust = shared_inputs(case["spec"])
+        ref_spec, rust = shared_inputs(case["spec"], stage_timing)
     except ValueError as e:
         rep.update(status="blocked", reason=str(e))
         return rep
@@ -709,6 +783,8 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--fixtures-only", action="store_true")
     ap.add_argument("--workloads-only", action="store_true")
+    ap.add_argument("--stage-timing", choices=STAGE_TIMINGS, default="per_stage",
+                    help="per-stage split with shared extras (default) or the equal-stage split")
     a = ap.parse_args(argv)
     cases = []
     if not a.workloads_only:
@@ -729,7 +805,7 @@ def main(argv=None) -> int:
     for c in cases:
         t0 = time.time()
         try:
-            r = run_case(c, root, Path(a.bin))
+            r = run_case(c, root, Path(a.bin), a.stage_timing)
         except Exception as e:  # keep going; record the failure
             import traceback
             r = {"case": c["name"], "kind": c["kind"], "status": "driver_error",

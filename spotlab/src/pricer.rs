@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use aisim_core::perfmodel::engine::runtime::{Engine, IterationDispatch, PassReport};
 use aisim_core::{ForwardPassMetrics, ScheduledRequestMetrics};
-use inference_lab::compute::{CpCounters, RankBatch, StepPricer};
+use inference_lab::compute::{CpCounters, RankBatch, StageEndOps, StepPricer};
 
 /// Prices IL passes with AISim's compiled engine for one tuple.
 pub struct AisimPricer {
@@ -133,6 +133,49 @@ impl AisimPricer {
 
     pub fn engine(&self) -> &Engine {
         &self.engine
+    }
+
+    /// SPOTLAB: PP per-stage timing (pp.md §3.2). The embedding and `lm_head`
+    /// ops of one decode step at the reference point
+    /// ([`END_OPS_POINT`]), from AISim's per-op breakdown on this engine:
+    /// `*_embedding` + `*_embedding_ar` (the vocab-parallel all-reduce, zero
+    /// at TP 1) and `*_logits_gemm`. Queried once per tuple: AISim's logits
+    /// GEMM is bandwidth-bound and its mixed step prices it at one row
+    /// whatever the batch, and the embedding is at most ~0.2 ms (an 8k-token
+    /// prefill), so a per-batch query would change `τ_s` by well under 1%
+    /// while doubling the per-op walks. Sampling is not an AISim op and is
+    /// not included.
+    pub fn end_ops(&self) -> Result<StageEndOps, String> {
+        let (b, isl, osl) = END_OPS_POINT;
+        let ops = self
+            .engine
+            .decode_step_per_op(b, isl, osl, 1.0)
+            .map_err(|e| format!("AISim per-op breakdown for PP stage extras: {e}"))?;
+        let sum = |pred: &dyn Fn(&str) -> bool| -> (f64, usize) {
+            ops.iter()
+                .filter(|(name, ..)| pred(name))
+                .fold((0.0, 0), |(t, n), (_, ms, ..)| (t + ms, n + 1))
+        };
+        let (embed_ms, n_embed) = sum(&|n| n.ends_with("_embedding") || n.ends_with("_embedding_ar"));
+        let (lm_ms, n_lm) = sum(&|n| n.ends_with("_logits_gemm"));
+        if n_embed == 0 || n_lm == 0 {
+            return Err(format!(
+                "AISim per-op breakdown has no embedding / logits_gemm op ({} ops); use \
+                 [engine.scheduler.pipeline] stage_timing = \"equal\"",
+                ops.len()
+            ));
+        }
+        if !(embed_ms.is_finite() && embed_ms >= 0.0 && lm_ms.is_finite() && lm_ms >= 0.0) {
+            return Err(format!("AISim end-stage ops: embedding {embed_ms} ms, lm_head {lm_ms} ms"));
+        }
+        Ok(StageEndOps {
+            embedding_s: embed_ms / 1000.0,
+            lm_head_s: lm_ms / 1000.0,
+            source: format!(
+                "AISim decode_step_per_op(b={b}, isl={isl}, osl={osl}): *_embedding + \
+                 *_embedding_ar, *_logits_gemm; once per tuple; sampling not modeled (no AISim op)"
+            ),
+        })
     }
 
     /// For CP, carry exact aggregates and bucket-ordered per-request lists.
@@ -296,6 +339,10 @@ impl AisimPricer {
     }
 }
 
+/// `(decode rows, isl, osl)` of the step [`AisimPricer::end_ops`] reads: one
+/// decode row, where the end-stage ops are the largest share of `T(b)`.
+pub const END_OPS_POINT: (u32, u32, u32) = (1, 1024, 2);
+
 impl StepPricer for AisimPricer {
     fn step_time_s(&self, ranks: &[RankBatch]) -> Result<f64, String> {
         Ok(self.price_ms(ranks)? / 1000.0)
@@ -316,6 +363,10 @@ impl StepPricer for AisimPricer {
             IterationDispatch::Operations { verify_width, .. } => Some(verify_width),
             _ => None,
         }
+    }
+
+    fn pp_end_ops(&self) -> Option<Result<StageEndOps, String>> {
+        Some(self.end_ops())
     }
 }
 
@@ -580,6 +631,21 @@ mod tests {
         let spec = std::env::var_os("SPOTLAB_TEST_SPEC")?;
         let systems = std::env::var_os("SPOTLAB_TEST_SYSTEMS")?;
         Some(AisimPricer::from_spec_file(Path::new(&spec), Path::new(&systems)).unwrap())
+    }
+
+    /// PP per-stage extras: AISim's embedding and lm_head ops of one decode
+    /// step, a small positive share of that step.
+    #[test]
+    fn end_ops_are_a_small_positive_share_of_a_decode_step() {
+        let Some(p) = pricer() else {
+            eprintln!("skipped: SPOTLAB_TEST_SPEC / SPOTLAB_TEST_SYSTEMS unset");
+            return;
+        };
+        let ops = p.end_ops().unwrap();
+        eprintln!("end ops: {ops:?}");
+        assert!(ops.embedding_s >= 0.0 && ops.lm_head_s > 0.0);
+        assert!(ops.embedding_s + ops.lm_head_s < 0.05, "{ops:?}");
+        assert!(ops.source.contains("logits_gemm"));
     }
 
     /// The encoding matches the probe's (verified bit-exact against AISim

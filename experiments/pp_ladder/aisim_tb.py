@@ -4,7 +4,9 @@
 Prices one rank's ForwardPassMetrics exactly as `AisimPricer::encode` builds it (verify width 1;
 decode rows at the integer mean context incl. the current token), through the pinned AISim
 `RustForwardPassPerfModel` for one (model, system, TP) tuple of the whole model (pp = 1). The
-ladder checks divide by P for the equal-stage split (`analysis.pp_ladder`).
+ladder checks split T over the stages (`analysis.pp_ladder`) as each run's manifest records it
+(layers and extras). ``--spec`` adds the AISim embedding / lm_head extras ``stage_extras_ms`` for
+reference (pp.md §3.3 A7); the checks take the extras from the manifest, not from this table.
 
     AISIM_DATA_CACHE=$PWD/data/vendor/aisim_data_cache AISIM_DATA_OFFLINE=1 \
     AISIM_OP_LATENCY_LOCAL=$AISIM_DATA_CACHE/ai-dynamo__aisim-data/c231f32bf3510fcd1addfe613d14619a79a4c24e \
@@ -35,6 +37,20 @@ def fpm(prefill: int, n_decode: int, ctx: int) -> dict:
     return {"scheduled_requests": s}
 
 
+def end_ops_ms(spec: Path, systems: str) -> dict:
+    """The per-stage split's extras (pp.md §3.2): AISim's embedding (+ its TP all-reduce) and
+    lm_head (logits GEMM) ops of one decode step (b = 1, isl 1024), the point spotlab-run's
+    `AisimPricer::end_ops` reads on the same compiled spec."""
+    from aisim_core import AicEngine
+
+    e = AicEngine.from_spec(spec.read_bytes(), str(Path(systems).resolve()))
+    ops = e.decode_step_per_op(1, 1024, 2)
+    emb = sum(o[1] for o in ops if o[0].endswith("_embedding") or o[0].endswith("_embedding_ar"))
+    lm = sum(o[1] for o in ops if o[0].endswith("_logits_gemm"))
+    return {"embedding": emb, "lm_head": lm,
+            "source": "AicEngine.decode_step_per_op(1, 1024, 2): *_embedding + *_embedding_ar, *_logits_gemm"}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
@@ -44,6 +60,8 @@ def main() -> None:
     ap.add_argument("--kv-block-size", type=int, default=16)
     ap.add_argument("--systems", required=True)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--spec", type=Path, default=None,
+                    help="compiled AISim spec of the same tuple: adds stage_extras_ms (per-stage split)")
     a = ap.parse_args()
     from aisim_core import RustForwardPassPerfModel
 
@@ -59,6 +77,8 @@ def main() -> None:
                                                                        "backend_version", "tp", "kv_block_size")},
            "prefill_ms": {str(n): ms(n, 0, 0) for n in PREFILL},
            "decode_ms": {str(c): {str(b): ms(0, b, c) for b in DECODE_B} for c in DECODE_CTX}}
+    if a.spec is not None:
+        out["stage_extras_ms"] = end_ops_ms(a.spec, a.systems)
     a.out.write_text(json.dumps(out, indent=1, sort_keys=True) + "\n")
     print(json.dumps({"prefill_ms": out["prefill_ms"], "decode_1": {c: v["1"] for c, v in out["decode_ms"].items()}}))
 

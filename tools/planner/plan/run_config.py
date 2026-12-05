@@ -234,7 +234,8 @@ def scheduler_section(tm: dict, block_size: int, derived: Optional[dict] = None,
 
 # [timing] knobs written to `[engine.scheduler.pipeline]` of a configured PP role (package 3,
 # docs/schemas.md "PP stage timing and memory"); absent keys keep the pinned vLLM 0.32 defaults.
-PIPELINE_KEYS = ("max_num_scheduled_tokens", "cudagraph_mode", "cudagraph_capture_sizes", "analytic_traversal_s")
+PIPELINE_KEYS = ("max_num_scheduled_tokens", "cudagraph_mode", "cudagraph_capture_sizes", "analytic_traversal_s",
+                 "stage_timing", "analytic_stage_extras_s")
 CUDAGRAPH_MODES = ("full_and_piecewise", "piecewise", "none")
 
 
@@ -267,6 +268,18 @@ def pipeline_section(tm: dict) -> dict:
             raise PlanError("[timing].analytic_traversal_s: seconds or [[tokens, seconds], ...]")
         out["analytic_traversal_s"] = (float(a) if not isinstance(a, list)
                                        else [[int(t), float(x)] for t, x in a])
+    if "stage_timing" in tm:  # unset = per_stage in Rust too; [roles.<role>.pp] always records it
+        from ..pp import stage_timing_of
+        try:
+            out["stage_timing"] = stage_timing_of(tm)
+        except ValueError as e:
+            raise PlanError(str(e)) from e
+    if "analytic_stage_extras_s" in tm:  # gate/debug only, with analytic_traversal_s
+        ex = tm["analytic_stage_extras_s"]
+        if not isinstance(ex, list) or not ex or any(isinstance(e, bool) or not isinstance(e, (int, float))
+                                                     or e < 0 for e in ex):
+            raise PlanError("[timing].analytic_stage_extras_s: one seconds value >= 0 per stage")
+        out["analytic_stage_extras_s"] = [float(e) for e in ex]
     return out
 
 

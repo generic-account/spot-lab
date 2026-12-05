@@ -772,7 +772,11 @@ fn cli_pp2_stage_timing_is_identical_failure_free_and_eviction_mode() {
         let m = json(&out.join("manifest.json"));
         let pp = &m["components"]["engine"][0]["pp"];
         assert_eq!(pp["stage_layers"], serde_json::json!([16, 16]), "{m:#}");
-        assert!(pp["timing"]["model"].as_str().unwrap().starts_with("equal-stage split"));
+        // Default per-stage timing (pp.md §3.3 A7); this roofline-priced role has no per-op
+        // breakdown, so its extras are zero.
+        assert!(pp["timing"]["model"].as_str().unwrap().starts_with("per-stage"), "{m:#}");
+        assert_eq!(pp["timing"]["stage_split"]["mode"], "per_stage");
+        assert_eq!(pp["timing"]["stage_split"]["extras_s"], serde_json::json!([0.0, 0.0]));
         assert_eq!(pp["timing"]["hop_protocol"], "rdma");
         assert_eq!(pp["timing"]["queue_depth"], 2);
         assert!(pp["timing"]["tp_allgather"].as_str().unwrap().contains("omitted"));
@@ -785,6 +789,30 @@ fn cli_pp2_stage_timing_is_identical_failure_free_and_eviction_mode() {
     }
     for h in ["ttft", "e2e", "tpot"] {
         assert_eq!(summaries[0]["hist"][h], summaries[1]["hist"][h], "{h} differs between modes");
+    }
+}
+
+/// Review (Codex, med): `stage_timing = "equal"` writes the pre-per-stage manifest exactly:
+/// the legacy `timing.model` string and no `timing.stage_split`.
+#[test]
+fn cli_pp2_equal_stage_timing_keeps_the_legacy_manifest() {
+    let dir = tmp("pp2-equal");
+    let cfg = pp2_config(&dir, "failure_free");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, text + "\n[engine.scheduler.pipeline]\nstage_timing = \"equal\"\n").unwrap();
+    let out = dir.join("out");
+    let output = Command::new(env!("CARGO_BIN_EXE_spotlab-run")).arg(&cfg).arg(&out).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let m = json(&out.join("manifest.json"));
+    let timing = &m["components"]["engine"][0]["pp"]["timing"];
+    assert_eq!(
+        timing["model"],
+        "equal-stage split: tau = T(b)/P of the pp=1 traversal priced at submission",
+        "{m:#}"
+    );
+    assert!(timing.get("stage_split").is_none(), "{m:#}");
+    if std::env::var_os("SPOTLAB_KEEP").is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -30,7 +30,7 @@ mod migration;
 // SPOTLAB: PP (docs/design/pp.md §3.2).
 mod pp_stage;
 pub use pp_stage::{
-    PpBatchRecord, PpComputeRecord, PpHopRecord, PpPoolMeta, PpRequestRecord, PpTiming, PpTrace,
+    PpBatchRecord, PpComputeRecord, PpHopRecord, PpPoolMeta, PpRequestRecord, PpTiming, PpTrace, StageSplit,
 };
 use pp_stage::{PpPipe, PpStart};
 pub use migration::{
