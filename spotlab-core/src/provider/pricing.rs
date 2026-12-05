@@ -49,6 +49,12 @@ impl CatalogPricing {
         }
     }
 
+    /// Validates a pool that bills at a catalog price (on-demand or discount-based spot).
+    pub fn check_pool(&self, pool: &PoolKey) -> Result<(), CoreError> {
+        self.check_priced(&pool.instance_type)
+            .map_err(|_| CoreError::PricePoolMissing { pool: pool.clone() })
+    }
+
     /// $/hour for a type and market, or `None` if unpriced/unknown.
     pub fn price_per_hour(&self, instance_type: &str, m: Market) -> Option<f64> {
         let od = self
@@ -148,6 +154,7 @@ impl PriceClock {
 #[derive(Debug, Deserialize)]
 pub struct PriceMetadata {
     schema: String,
+    pub provider: String,
     pub t0_utc: String,
     pub clock: PriceClock,
     #[serde(default)]

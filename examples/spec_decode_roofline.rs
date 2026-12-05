@@ -48,6 +48,7 @@ fn topology() -> Topology {
         num_workers: 1,
         memory: Default::default(),
         step_cost: Default::default(),
+        replicas_per_node: None,
         pricer: None,
     };
     let sched = SchedulerConfig {

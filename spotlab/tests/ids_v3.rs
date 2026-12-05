@@ -563,7 +563,7 @@ fn run_v3_pricing_reaches_bill_and_manifest() {
         "{\"pool_type\":\"p5.48xlarge\",\"zone\":\"use1-az1\",\"t_s\":-60,\"usd_per_hour\":7200}\n"
     ));
     write(&root.join("spot.meta.json"), json!({
-        "schema": "prices.spot.v1", "t0_utc": "2026-12-04T10:00:00Z", "clock": "utc_hour",
+        "schema": "prices.spot.v1", "provider": "aws", "t0_utc": "2026-12-04T10:00:00Z", "clock": "utc_hour",
         "currency": "USD", "unit": "per_instance_hour", "az_map": {"us-east-1a": "use1-az1"},
     }).to_string());
     write(&root.join("spot.coverage.json"), json!({

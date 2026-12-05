@@ -241,6 +241,7 @@ impl Catalog {
 
 /// Provider bundle of swappable parts, shared across rayon runs (§7). Not serde, not Clone.
 pub struct ProviderModel {
+    pub name: String,
     pub catalog: Arc<Catalog>,
     pub pricing: Arc<dyn Pricing>,
     pub billing: Arc<dyn BillingRules>,
@@ -400,6 +401,7 @@ impl ProviderSpec {
         let catalog = Arc::new(Catalog::new(self.instance_types.iter().cloned())?);
         let pricing = CatalogPricing::new(catalog.clone(), spot_discount)?;
         Ok(ProviderModel {
+            name: self.name.clone(),
             catalog,
             pricing: Arc::new(pricing),
             billing: Arc::new(AwsLinuxV1::from_spec(&self.billing)?),

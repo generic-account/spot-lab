@@ -462,7 +462,7 @@ mod trace_pricing {
         }))).collect();
         std::fs::write(&rows, lines).unwrap();
         std::fs::write(&meta, json!({
-            "schema": "prices.spot.v1", "t0_utc": origin, "clock": clock,
+            "schema": "prices.spot.v1", "provider": "aws", "t0_utc": origin, "clock": clock,
             "currency": "USD", "unit": "per_instance_hour", "az_map": {"us-east-1a": "use1-az1"},
         }).to_string()).unwrap();
         std::fs::write(&coverage, json!({

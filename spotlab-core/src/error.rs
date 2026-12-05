@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use crate::types::PoolKey;
+
 /// Errors raised by parsing, loading and validation in spotlab-core.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -40,6 +42,9 @@ pub enum CoreError {
     /// A semantically invalid value.
     #[error("invalid {field}: {reason}")]
     Invalid { field: String, reason: String },
+
+    #[error("price_pool_missing: {pool}")]
+    PricePoolMissing { pool: PoolKey },
 
     /// The function exists for signature stability but is implemented elsewhere.
     #[error("not implemented in spotlab-core: {0}")]

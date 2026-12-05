@@ -224,6 +224,7 @@ fn build_driver_with(
                 dp_attention: rc.dp_attention,
             },
             num_workers: rc.replicas,
+            replicas_per_node: Some(p.rpi),
             memory: Default::default(),
             step_cost: Default::default(),
             pricer: pricers.get(&role).cloned(),
@@ -434,13 +435,21 @@ fn build_driver_with(
         None => pool_universe_of(cfg, &plans)?,
     };
     // ---- environment (spotlab_core::env)
-    let fleet_pools = pool_counts(&warm_slots(
+    let slots = warm_slots(
         &fleet,
         |r| plans.iter().find(|p| p.role == r).map(|p| p.ty.name.clone()),
         &cfg.zone,
         0.0,
-    )?);
-    fleet::set_pricing(cfg, base, &mut provider, &pool_universe, &fleet_pools)?;
+    )?;
+    let fleet_pools = pool_counts(&slots);
+    fleet::set_pricing(
+        cfg,
+        base,
+        &mut provider,
+        &pool_universe,
+        &slots,
+        (policy_name == "overprovision_fallback").then_some(opf),
+    )?;
     let EnvParts {
         env,
         victim,

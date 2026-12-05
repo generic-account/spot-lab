@@ -119,6 +119,7 @@ impl Deployment {
             num_workers: self.replicas.max(1),
             memory: self.memory.clone(),
             step_cost: self.step_cost,
+            replicas_per_node: None,
             pricer: None,
         }
     }
@@ -329,6 +330,7 @@ impl ModelConfig {
                 num_workers: p.replicas.max(1),
                 memory: p.memory.clone(),
                 step_cost: p.step_cost.unwrap_or(deployment.step_cost),
+                replicas_per_node: None,
                 pricer: None,
             }
             .validate()

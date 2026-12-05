@@ -194,6 +194,175 @@ fn jsonl(path: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
+fn input_ref(path: &Path, kind: spotlab_core::input_id::InputKind) -> String {
+    let digest = spotlab_core::input_id::content_id(path, kind).unwrap();
+    format!("{{ path = {path:?}, sha256 = {digest:?} }}")
+}
+
+fn pricing_v3(text: &str, dir: &Path) -> String {
+    use spotlab_core::input_id::InputKind::{File, FileSidecar};
+
+    [
+        ("provider", repo().join("providers/aws.toml"), File),
+        ("model", repo().join("catalog/models/llama-3.1-8b-instruct.toml"), File),
+        ("file", dir.join("w.jsonl"), FileSidecar),
+    ].into_iter().fold(text.replace("schema = \"run.v2\"", "schema = \"run.v3\""), |text, (key, path, kind)| {
+        text.replace(&format!("{key} = {path:?}"), &format!("{key} = {}", input_ref(&path, kind)))
+    })
+}
+
+#[test]
+fn cleanup_b1_underpacked_warm_instances_and_replacement() {
+    for (name, dp_attention, leaders) in [("tp", false, [0, 1, 2]), ("dp", true, [0, 2, 4])] {
+        let dir = tmp(name);
+        let cfg = config(&dir, "drain");
+        let text = std::fs::read_to_string(&cfg).unwrap().replace(
+            "tp = 4\nreplicas = 4",
+            &format!("tp = 2\nreplicas = 2\nreplicas_per_instance = 1\ndp_attention = {dp_attention}"),
+        );
+        std::fs::write(&cfg, text).unwrap();
+        let out = dir.join("out");
+        run(&cfg, &out);
+        let rows = jsonl(&out.join("instances.jsonl"));
+        assert_eq!(rows.len(), 3);
+        for (i, (row, leader)) in rows.iter().zip(leaders).enumerate() {
+            assert_eq!(row["id"], i);
+            assert_eq!(row["il_workers"], serde_json::json!([leader]));
+        }
+        assert_eq!(rows[0]["end_kind"], "provider_kill");
+        assert_eq!(rows[0]["ended_s"], 50.0);
+        assert_eq!(rows[1]["ready_s"], 0.0);
+        assert_eq!(rows[1]["market"], "on_demand");
+        assert_eq!(rows[2]["launched_s"], 50.0);
+        assert_eq!(rows[2]["cause_instance"], 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(feature = "aisim")]
+#[test]
+fn cleanup_b2_both_modes_reject_mismatched_verify_width() {
+    use aisim_core::perfmodel::engine::spec::EngineSpec;
+
+    let dir = tmp("verify-width");
+    let cfg = config(&dir, "drain");
+    let spec = dir.join("width2.bin");
+    // Setup only; no timing dataset or operation timings are needed.
+    let engine = serde_json::from_value(serde_json::json!({
+        "schema_version": aisim_core::ENGINE_CONFIG_SCHEMA_VERSION,
+        "model_name": "MiniMaxAI/MiniMax-M2.5",
+        "system_name": "h100_pcie",
+        "backend": "trtllm",
+        "backend_version": "estimate",
+        "tp_size": 4,
+        "pp_size": 1,
+        "database_mode": "EMPIRICAL",
+        "enable_shared_layer": false,
+        "nextn": 1,
+    })).unwrap();
+    std::fs::write(&spec, EngineSpec::new(engine, vec![], vec![]).to_bincode().unwrap()).unwrap();
+    let systems = repo().join("third_party/aisim/python/aisim/src/aisim_core/systems");
+    let timing = format!("spec = {spec:?}\nsystems = {systems:?}\n");
+    let text = std::fs::read_to_string(&cfg).unwrap().replace("[engine]\n", &format!("[engine]\n{timing}"));
+    std::fs::write(&cfg, text).unwrap();
+    let ff = dir.join("ff.toml");
+    std::fs::write(&ff, format!(
+        "workload = {:?}\nmodel = {:?}\nhardware = \"h100\"\ntp = 4\nkv_blocks = 20000\n\
+         t_end_s = 0.0\n{timing}[scheduler]\nmax_num_batched_tokens = 8192\n\
+         max_num_seqs = 64\npolicy = \"fcfs\"\nenable_chunked_prefill = true\nblock_size = 64\n",
+        dir.join("w.jsonl"), repo().join("catalog/models/llama-3.1-8b-instruct.toml"),
+    )).unwrap();
+    for (mode, path) in [("run", cfg), ("ff", ff)] {
+        let out = dir.join(mode);
+        let result = Command::new(env!("CARGO_BIN_EXE_spotlab-run"))
+            .args(["--mode", mode]).args([&path, &out]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{mode}: {stderr}");
+        assert!(stderr.contains("the step pricer verifies 2 positions per decode request, the pool's speculation 1"), "{mode}: {stderr}");
+        assert!(!out.exists(), "{mode} wrote run artifacts");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cleanup_b3_checks_catalog_prices_for_reachable_markets() {
+    let dir = tmp("unpriced");
+    let cfg = config(&dir, "overprovision_fallback");
+    let base = std::fs::read_to_string(&cfg).unwrap()
+        .replace("p5.48xlarge", "p5e.48xlarge")
+        .replace("hardware = \"h100\"", "hardware = \"auto\"")
+        .replace("spot_fraction = 0.5", "spot_fraction = 1.0")
+        .replace("t_s = 20.0, pool", "t_s = 20.0, unavailable_s = 30.0, pool")
+        .replace("standby = 1", "standby = 0");
+    let v3 = pricing_v3(&base, &dir);
+    let constant = "\n[pricing]\nmodel = \"pool_constant\"\nspot_usd_per_hour = { \"p5e.48xlarge|us-east-1a\" = 10.0 }\n";
+    for (name, text, market) in [
+        ("discount", base.replace("overprovision_fallback", "drain"), Some("spot")),
+        ("fallback", format!("{v3}{constant}"), Some("on_demand")),
+        ("spot-only", format!("{v3}{constant}\n[policy]\nod_fallback = false\n"), None),
+        ("on-demand", format!("{}{constant}", v3.replace("spot_fraction = 1.0", "spot_fraction = 0.0")), Some("on_demand")),
+    ] {
+        let out = dir.join(name);
+        std::fs::write(&cfg, text).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_spotlab-run"))
+            .arg(&cfg).arg(&out).output().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        if let Some(market) = market {
+            assert_eq!(result.status.code(), Some(1), "{name}: {stderr}");
+            assert!(stderr.contains(&format!("price_pool_missing: p5e.48xlarge|us-east-1a|{market}")), "{name}: {stderr}");
+            assert!(!out.exists(), "{name} wrote run artifacts");
+        } else {
+            assert!(result.status.success(), "{name}: {stderr}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cleanup_b5_rejects_mismatched_price_metadata_provider_in_both_modes() {
+    use spotlab_core::input_id::InputKind::File;
+
+    let dir = tmp("price-provider");
+    let cfg = config(&dir, "drain");
+    let base = std::fs::read_to_string(&cfg).unwrap().replace(
+        "[engine]\n", "t0_utc = \"2026-12-04T10:00:00Z\"\n\n[engine]\n",
+    );
+    let base = pricing_v3(&base, &dir);
+    let meta = dir.join("spot.meta.json");
+    let rows = dir.join("spot.jsonl");
+    let coverage = dir.join("spot.coverage.json");
+    std::fs::write(&rows, r#"{"pool_type":"p5.48xlarge","zone":"us-east-1a","t_s":0,"usd_per_hour":10}"#).unwrap();
+    std::fs::write(&coverage, r#"{"schema":"prices.coverage.v1","coverage":[{"pool_type":"p5.48xlarge","zone":"us-east-1a","intervals":[{"start_s":0,"end_s":90,"end_inclusive":false}]}]}"#).unwrap();
+    for (model, fields) in [
+        ("pool_constant", "spot_usd_per_hour = { \"p5.48xlarge|us-east-1a\" = 10.0 }\n"),
+        ("trace", "quantize = \"none\"\n"),
+    ] {
+        for provider in ["other", "aws"] {
+            std::fs::write(&meta, serde_json::json!({
+                "schema": "prices.spot.v1", "provider": provider,
+                "t0_utc": "2026-12-04T10:00:00Z", "clock": "none",
+                "currency": "USD", "unit": "per_instance_hour",
+            }).to_string()).unwrap();
+            std::fs::write(&cfg, format!(
+                "{base}\n[pricing]\nmodel = {model:?}\nmeta = {}\nrows = {}\ncoverage = {}\n{fields}",
+                input_ref(&meta, File), input_ref(&rows, File), input_ref(&coverage, File),
+            )).unwrap();
+            let out = dir.join(format!("{model}-{provider}"));
+            let result = Command::new(env!("CARGO_BIN_EXE_spotlab-run"))
+                .arg(&cfg).arg(&out).output().unwrap();
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            if provider == "aws" {
+                assert!(result.status.success(), "{model}: {stderr}");
+            } else {
+                assert_eq!(result.status.code(), Some(1), "{model}: {stderr}");
+                assert!(stderr.contains("price_provider_mismatch:"), "{model}: {stderr}");
+                assert!(!out.exists(), "{model} wrote run artifacts");
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// `(t_s, event_id)` of the pool events and notices in instance_events.jsonl.
 fn seen(out: &Path, kind: &str) -> Vec<(f64, u64)> {
     jsonl(&out.join("instance_events.jsonl"))

@@ -73,6 +73,7 @@ fn decode_cluster(num_workers: u32) -> ClusterSpec {
         num_workers,
         memory: Default::default(),
         step_cost: Default::default(),
+        replicas_per_node: None,
         pricer: None,
     }
 }
@@ -141,6 +142,7 @@ fn run_one(cfg: &RunConfig, sessions: &[SessionSpec]) -> RunResult {
         num_workers: cfg.prefill_workers,
         memory: cfg.memory.clone(),
         step_cost: Default::default(),
+        replicas_per_node: None,
         pricer: None,
     };
     let topo = DisaggTopology {

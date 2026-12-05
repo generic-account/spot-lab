@@ -243,6 +243,7 @@ mod tests {
             num_workers: 1,
             memory: MemoryConfig::default(),
             step_cost: Default::default(),
+            replicas_per_node: None,
             pricer: None,
         };
         (cluster, model, sched)
