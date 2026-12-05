@@ -62,6 +62,40 @@ def test_timing_label_equal_then_per_stage():
         X.check_single_timing_mode(mixed)
 
 
+def _manifest(timing):
+    return {"components": {"engine": [{"role": "aggregated", "pp": {"timing": timing}}]}}
+
+
+def test_timing_label_reads_the_resolved_mode_from_the_manifest():
+    # A handwritten PP config with no timing field ran the per-stage default: the manifest says so.
+    bare = {"roles": {"aggregated": {"pp": {"stage_layers": [16] * 5}}}}
+    per = _manifest({"model": "per-stage (AISim layers + embedding/lm_head)",
+                     "stage_split": {"mode": "per_stage", "stage_layers": [16] * 5,
+                                     "extras_s": [1e-5, 0, 0, 0, 3e-3]}})
+    assert X.timing_label(bare, per).endswith("per-stage split")
+    # Equal mode: the legacy manifest form (no stage_split), even if the config is unlabeled.
+    eq = _manifest({"model": "equal-stage split: tau = T(b)/P of the pp=1 traversal priced at submission"})
+    assert X.timing_label(bare, eq).endswith("equal-stage split")
+    assert X.manifest_stage_split(eq, "aggregated") == {"mode": "equal"}
+    # The manifest wins over the config; a historical manifest without PP timing falls back to it.
+    pipe_only = dict(bare, engine={"scheduler": {"pipeline": {"stage_timing": "per_stage"}}})
+    assert X.timing_label(pipe_only, eq).endswith("equal-stage split")
+    assert X.timing_label(pipe_only, {"components": {"engine": [{"role": "aggregated"}]}}).endswith("per-stage split")
+    assert X.timing_label(bare, None).endswith("equal-stage split")
+
+
+def test_ladder_split_comes_from_the_manifest_with_the_engine_fallback():
+    from analysis import pp_ladder as LD
+
+    per = _manifest({"stage_split": {"mode": "per_stage", "stage_layers": [2, 2], "extras_s": [1.0, 3.0]}})
+    assert LD.run_split(per) == ([2, 2], [1.0, 3.0])
+    assert LD.run_split(_manifest({"model": "equal-stage split"})) is None
+    assert LD.run_split(None) is None
+    # T < E: the engine gives the extras T pro rata (StageSplit::stage_times).
+    assert LD.stage_times(2.0, [2, 2], [1.0, 3.0]) == [0.5, 1.5]
+    assert LD.stage_times(6.0, [2, 2], [1.0, 3.0]) == [2.0, 4.0]
+
+
 def test_frontier_flags():
     fr = X.frontier(_ledger(), SLO)
     c1 = fr[fr.meta_cell == "c1"].set_index("meta_candidate_key")

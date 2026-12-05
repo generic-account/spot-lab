@@ -565,3 +565,53 @@ def test_gate_run_rejects_empty_or_unknown_case_selection(tmp_path):
         gate_run.main(["--out", str(tmp_path), "--cases", "no_such_case"])
     with pytest.raises(SystemExit):
         gate_run.main(["--out", str(tmp_path), "--cases", "fx_four_chunks,typo"])
+
+
+# ---- per-stage timing (pp.md §3.2; DECISIONS.md D31) ----------------------------------
+from tools.pp_reference.spec import StageSplit  # noqa: E402
+
+
+@pytest.mark.parametrize("T", [1e-3, 0.2005, 5.11, 37.0])
+@pytest.mark.parametrize("layers", [[20] * 4, [16] * 5, [10] * 8, [13, 13, 13, 14, 14, 13]])
+def test_stage_split_sums_to_the_traversal(T, layers):
+    P = len(layers)
+    extras = [3e-6] + [0.0] * (P - 2) + [3.19e-3]
+    taus = StageSplit(layers, extras).taus(T)
+    assert abs(sum(taus) - T) < 1e-9
+    zero = StageSplit(layers, [0.0] * P).taus(T)
+    if len(set(layers)) == 1:  # zero extras on equal layers: the equal split
+        assert zero == pytest.approx([T / P] * P, rel=1e-15)
+
+
+def test_stage_split_shorter_than_extras_goes_to_the_extras():
+    assert StageSplit([2, 2], [1.0, 3.0]).taus(2.0) == [0.5, 1.5]
+
+
+def test_stage_split_parse_rejects_wrong_lengths():
+    with pytest.raises(ValueError):
+        parse(spec(P=2, stage_split={"layers": [40], "extras_s": [0.0]}))
+
+
+@pytest.mark.parametrize("P,x,extras", [(4, 0.25, [0.2, 0.0, 0.0, 1.0]), (3, 0.7, [0.05, 0.0, 0.3])])
+def test_unequal_stages_keep_the_lone_decode_closed_form(P, x, extras):
+    layers = [80 // P] * P if 80 % P == 0 else [27, 27, 26]
+    s = run(spec(P=P, cap=64, tau=1.0, net={"hop_latency_s": x}, arrivals=[arr("a", 0.0, 8, 5)],
+                 stage_split={"layers": layers, "extras_s": extras}))
+    r = req(s, "a")
+    want = P * 1.0 + (P - 1) * x  # sum tau_s + (P-1) x = T + (P-1) x
+    assert r["ttft"] == pytest.approx(want)
+    assert r["itl"] == pytest.approx([want] * 4)
+    assert s.batches[0].stage_tau != [1.0] * P
+
+
+@pytest.mark.parametrize("x", [0.0, 0.1])
+def test_unequal_stages_saturate_at_the_slowest_stage_hold(x):
+    """After the fill one batch retires every max_s(tau_s + k_s x): k_s = 1 at the ends, 2 in
+    the middle (a stage holds a batch across its inbound and outbound hops)."""
+    layers, extras = [27, 27, 26], [0.0, 0.0, 0.5]
+    s = run(spec(P=3, cap=4, tau=1.0, net={"hop_latency_s": x}, arrivals=[arr("a", 0.0, 48)],
+                 stage_split={"layers": layers, "extras_s": extras}))
+    taus = StageSplit(layers, extras).taus(3.0)
+    want = max(t + k * x for t, k in zip(taus, (1, 2, 1)))
+    gaps = [q - p for p, q in zip(retires(s), retires(s)[1:])][3:]
+    assert gaps and gaps == pytest.approx([want] * len(gaps))

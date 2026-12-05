@@ -536,7 +536,7 @@ def check_pp_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
             model, inputs, tp=rc.tp, ep=rc.ep, pp=rc.pp, hbm_bytes=int(round(t.hbm_gib_per_gpu * GIB)),
             gpu_memory_utilization=1.0 - ctx.workspace_frac,
             workspace_bytes=PPL.workspace_bytes_of(tm.get("pp_workspace_gb", PPL.DEFAULT_WORKSPACE_GB)),
-            block_size=b_kv)
+            block_size=b_kv, stage_timing=PPL.stage_timing_of(tm))
         reasons += why
         pp_layout = pl
         if pl is not None:

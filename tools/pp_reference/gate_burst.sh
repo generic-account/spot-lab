@@ -3,7 +3,8 @@
 #   bash tools/burst/stamp.sh --allow-dirty && \
 #   burst run --queue --wait --max-hours 1.5 --label ppgate -- bash tools/pp_reference/gate_burst.sh
 # Builds spotlab-run, runs the deterministic fixtures and every §8.3 workload case
-# (scale 1, seeds 0..2) through tools.pp_reference.gate_run, writes $BURST_OUT/gate_seed<k>/.
+# (scale 1, seeds 0..2) through tools.pp_reference.gate_run in both stage-timing modes,
+# writes $BURST_OUT/<per_stage|equal>/gate_seed<k>/.
 set -uo pipefail
 export HUB_JOB=1 SPOTLAB_MAIN="$PWD" SPOTLAB_TARGET_DIR="$CARGO_TARGET_DIR" PATH="$CARGO_HOME/bin:$PATH"
 [ -e third_party/aisim ] || { mkdir -p third_party && ln -s "$BURST_ENV/aisim" third_party/aisim; }
@@ -15,11 +16,14 @@ bash tools/cargo_shared.sh build --profile sim -p spotlab > "$OUT/build.log" 2>&
 sha256sum bin/spotlab-run > "$OUT/spotlab-run.sha256"
 "$PY" -m pytest -q tools/tests/test_pp_reference.py > "$OUT/pytest.log" 2>&1; py_rc=$?
 rc=0
-for seed in 0 1 2; do
-  args=(--out "$OUT/gate_seed$seed" --seed "$seed" --scale 1)
-  [ "$seed" = 0 ] || args+=(--workloads-only)
-  "$PY" -m tools.pp_reference.gate_run "${args[@]}" 2>&1 | tee "$OUT/gate_seed$seed.log"
-  [ "${PIPESTATUS[0]}" = 0 ] || rc=1
+# both stage-timing modes (pp.md §3.2): per_stage (default) and the equal-stage split
+for mode in per_stage equal; do
+  for seed in 0 1 2; do
+    args=(--out "$OUT/$mode/gate_seed$seed" --seed "$seed" --scale 1 --stage-timing "$mode")
+    [ "$seed" = 0 ] || args+=(--workloads-only)
+    "$PY" -m tools.pp_reference.gate_run "${args[@]}" 2>&1 | tee "$OUT/${mode}_gate_seed$seed.log"
+    [ "${PIPESTATUS[0]}" = 0 ] || rc=1
+  done
 done
 # keep traces small: drop the Rust run directories (summary artifacts), keep both traces
 find "$OUT" -type d -name rust_out -prune -exec rm -rf {} +

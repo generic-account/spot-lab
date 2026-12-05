@@ -3004,6 +3004,7 @@ mod pp_tests {
             wire_bytes_per_row: 1_000_000,
             graph_mode: inference_lab::config::CudaGraphMode::None,
             capture_sizes: Vec::new(),
+            split: inference_lab::simulation::StageSplit::Equal,
         }
     }
 

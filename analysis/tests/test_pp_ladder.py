@@ -36,8 +36,10 @@ def test_saturated_rate_equal_and_per_stage():
     # per-stage: the slowest stage (last, with lm_head) sets the rate
     f = [0.19, 0.19, 0.19, 0.19, 0.24]
     assert L.saturated_rate(32, 0.24, 5, f) == pytest.approx(32 / (0.24 * 0.24))
-    # link-bound: x > τ
-    assert L.saturated_rate(32, 0.24, 5, x=0.1) == pytest.approx(320.0)
+    # stage-hold (sync V1 runner): a middle stage holds a batch through receive + compute + send
+    assert L.saturated_rate(32, 0.24, 5, x=0.1) == pytest.approx(32 / (0.048 + 2 * 0.1))
+    # P = 2: each stage has one adjacent hop
+    assert L.saturated_rate(32, 0.24, 2, x=0.1) == pytest.approx(32 / (0.12 + 0.1))
     with pytest.raises(ValueError):
         L.stage_fracs(3, [0.5, 0.5])
 

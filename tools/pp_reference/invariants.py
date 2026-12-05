@@ -39,7 +39,8 @@ def check(records: list[dict]) -> list[str]:
             if c[0][0] + EPS < max(free_at[0], b["submit_t"]):
                 errs.append(f"batch {b['seq']}: stage 0 starts before it is free")
             for s in range(P):
-                if abs((c[s][1] - c[s][0]) - b["tau"]) > 1e-6 * max(1.0, b["tau"]):
+                tau = b["stage_tau"][s] if b.get("stage_tau") else b["tau"]
+                if abs((c[s][1] - c[s][0]) - tau) > 1e-6 * max(1.0, tau):
                     errs.append(f"batch {b['seq']} stage {s}: compute != tau")
             for i in range(P - 1):
                 h = hops.get(i)
