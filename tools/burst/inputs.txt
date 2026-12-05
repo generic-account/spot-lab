@@ -34,6 +34,7 @@ timing/specs/3486ee9825fdd833.bin                      # g7e.48xlarge  RTX PRO 6
 timing/specs/f182430c0ce2e09b.bin                      # g6e.12/24xlarge L40S TP4 (legacy tuple; PP stage TP4)
 # PP stage specs (coverage/pp_coverage.json; tools/coverage/pp_coverage.py --specs): plain copies.
 timing/specs/49f728cd6b1b7f15.bin                      # Llama-3.1-70B BF16, g6e 1-GPU L40S TP1
+timing/specs/b72f340bd4587106.bin                      # Llama-3.1-8B BF16, L40S TP1 (PP ladder step 2, pp-exp1.md §7)
 timing/specs/183df721e26c4250.bin                      # Llama-3.1-405B BF16, L40S TP1
 timing/specs/558d9e60f20481d4.bin                      # Llama-3.1-405B BF16, L40S TP4
 timing/specs/eae875f351205338.bin                      # Llama-3.1-405B BF16, RTX PRO 6000 TP1

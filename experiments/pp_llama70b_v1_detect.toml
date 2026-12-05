@@ -1,0 +1,138 @@
+# PP experiment 1, detection-delay sensitivity (docs/design/pp-exp1.md §4; pp.md §9): the PP arm of
+# experiments/pp_llama70b_v1.toml at the headline hazard (10 per instance-day) with
+# pp_detect_s = 5 / 60 / 300 s (uncalibrated sensitivities; the headline 0 s is in the main spec).
+# Same instance list (same pool universe), workload, windows, fit and seed_base as the main spec,
+# so its runs replay the main spec's eviction traces at h = 10 rep by rep: pair on
+# (h_per_instance_day, rep) against the main spec's ledger (pp-exp1.md §6). No single-instance arm
+# (no P = 1 in the pp axis): those rows come from the main spec. Same planner gate as the main
+# spec (per-type pp table); with it use [search.aggregated.pp] default = [], "g6e.2xlarge" = [5, 6, 7, 8].
+schema = "experiment.v3"
+name = "pp-llama70b-v1-detect"
+model = "llama-3.1-70b"
+provider = "providers/aws.toml"
+defaults = "experiments/defaults.toml"
+
+[timing]
+backend = "vllm"
+backend_version = "0.32.0"
+precision = "bf16"
+database_mode = "SILICON"
+nextn = 0
+# max_num_seqs / max_batched_tokens absent = "vllm_default" per GPU tier (search-v3 §3.1).
+# chunk_size absent = vLLM V1 default (chunk = token budget, long_prefill_token_threshold 0).
+# PP engine knobs absent = pinned vLLM 0.32 defaults (sync V1 runner, Q = P; resolved graph
+# dispatch); pp_workspace_gb absent = the planner default.
+kv_block_size = 16                    # matches the coverage tuples / compiled specs
+kv_blocks = 0
+mixed_prefill = true
+prefix_caching = true
+silicon_frac_min = 0.0
+
+[workload]
+file = "data/workloads/mooncake-conversation.c131072.jsonl"
+form = "request"
+composition = { op = "splice", copies = "auto", random_offset = true, ns_mode = "per_copy" }
+
+[windows]
+t_warm_s = 3600                       # = AWS refund horizon (arch §6.2 minimum)
+t_end_s = 46800                       # = f1f2_v3 (numeric; independent of sizing)
+t_sess_max_s = 3600
+
+# Pre-declared in data/runs/first-eviction/report.md ("Pre-declared SLOs"); headline = interactive.
+[[slo]]
+name = "interactive"
+ttft = { a_s = 2.0, b_s_per_input_token = 1.5e-4 }
+tpot_max_s = 0.1
+
+[[slo]]
+name = "relaxed"
+ttft = { a_s = 10.0, b_s_per_input_token = 3e-4 }
+tpot_max_s = 0.2
+
+[timeouts]
+t_abandon_s = 600
+q_min = 0.95
+
+[search]
+multi_instance = "pp"
+_drop_opf_without_standby = true
+variant = ["bf16"]                    # BF16 only (fp8dyn / fp8 are separate experiments)
+concurrency = ["vllm_default"]
+ff_rebill = true                      # one failure-free run per serving group, re-billed
+shape_screen = { enabled = false }    # §3.6 DEFERRED: every feasible shape is searched
+# vllm_restart restart parameters (pp.md §9). Headline pp_detect_s = 0 (immediate-detection lower
+# bound); the uncalibrated 5 / 60 / 300 s sensitivities are in pp_llama70b_v1_detect.toml. They
+# apply to PP candidates only (legacy candidates take no pp_* parameters).
+pp_detect_s = [5.0, 60.0, 300.0]
+pp_restart_s = [60.0]
+pp_reload = ["local_survivors"]
+
+[search.aggregated]
+# F1/F2 v3 instance set (single-instance shapes) + the 1-GPU L40S PP member type.
+instance_types = ["g6e.2xlarge",
+                  "p5.48xlarge", "p5en.48xlarge", "g6e.12xlarge", "g6e.24xlarge", "g6e.48xlarge",
+                  "g7e.12xlarge", "g7e.24xlarge", "g7e.48xlarge"]
+ep = [1]
+# P = 1: legacy single-instance shapes. P = 5..8: configured PP shapes (one stage per instance,
+# TP = the instance's GPUs). P <= 4 on g6e.2xlarge cannot hold one full 131,072-token sequence
+# (pp.md §9), so it is not requested.
+pp = [5, 6, 7, 8]
+fleet = { mode = "headroom", headroom = ["+0", "+1"] }
+# Physical instances. F1/F2 v3 used 24, but PP fleets on 1-GPU L40S are KV-bound on Mooncake
+# (~12k-token mean prompts; PP5 holds ~168k KV tokens per replica): planning arithmetic puts them
+# at ~56 (PP8) to ~105 (PP5) instances at this load, so 24 would make every PP shape infeasible.
+# Single-instance fleets are far below either bound, so their candidates are unchanged.
+max_instances = 128
+spot_fraction = [0.0, 1.0]            # 0.0 = all-on-demand line (failure-free only)
+on_demand_base = ["n_min"]
+standby = [0]                         # PP OPF / standby deferred (pp.md §6.4); none for either arm
+# vllm_restart: the only PP policy (vLLM 0.32-class baseline, restart the whole replica).
+# drain: the matching legacy single-instance baseline (stop routing, replace the instance).
+policy = ["vllm_restart", "drain"]
+replace_at = ["kill", "notice"]
+
+[search.aggregated.tp]                # per-instance-type TP lists: divisors of the GPU count
+default = [1, 2, 4, 8]
+"g6e.2xlarge" = [1]
+"g6e.12xlarge" = [1, 2, 4]
+"g6e.24xlarge" = [1, 2, 4]
+"g7e.12xlarge" = [1, 2]
+"g7e.24xlarge" = [1, 2, 4]
+
+[lifecycle]
+pending_s = ["default"]
+boot_s = ["default"]
+init_s = ["warm"]
+promotion_latency_s = ["default"]
+standby_weights_resident = [true]
+
+[network]
+weight_source_per_client_gbps = ["per_instance"]
+weight_source_aggregate_gbps = ["inf"]
+deser_gbps = ["default"]
+
+[environment]
+process = { name = "regime_compound_k2", fit = "data/env/fit_pooled.json" }   # pooled shape
+h_per_instance_day = [10]
+victim = "fraction"
+availability = "windowed"
+notice = { lead_s = 120, p_zero = 0.0 }
+discount = [0.6]
+
+[runs]
+modes = ["failure_free", "long_horizon"]
+long_horizon = { min_losses = 30, min_regime_cycles = 20, ci_halfwidth = 0.05 }
+seed_base = 20261201                  # = f1f2_v3: same eviction traces per (cell, rep)
+n_selection = 2
+n_heldout = 2
+artifacts = { requests = "none", flows = "none" }
+
+[budget]
+cpu_hours = 80
+sec_per_sim_hour = "measured"
+# Pre-declared before any failure result (static; never ranked on outcomes): drop the +1
+# headroom size, then the H100/H200 single-instance types.
+reduction_rules = [{ keep_first = "headroom", n = 1 }]
+
+[robustness]
+headline_cells = [{ h_per_instance_day = 10 }]

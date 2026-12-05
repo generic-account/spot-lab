@@ -1,0 +1,126 @@
+"""PP validation ladder closed forms and checks (analysis.pp_ladder) on synthetic frames."""
+import math
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from analysis import pp_ladder as L
+
+TB = {"schema": "pp_ladder.tb.v1", "prefill_ms": {"1024": 500.0},
+      "decode_ms": {"640": {"1": 200.0, "32": 240.0, "64": 250.0}, "1088": {"1": 201.0, "32": 241.0, "64": 251.0}}}
+
+
+def test_hop_and_lone_closed_form():
+    # Llama-70B: 1,024 rows x 2 tensors x 8,192 x 2 B = 33.55 MB at 20 Gbit/s + 100 us
+    x = L.hop_s(1024, 8192, 20.0, 100.0)
+    assert x == pytest.approx(1e-4 + 1024 * 2 * 8192 * 2 * 8 / 20e9)
+    cf = L.lone_closed_form(0.5, 0.2, 5, x, 1e-4)
+    assert cf["ttft_s"] == pytest.approx(0.5 + 4 * x)
+    assert cf["tpot_s"] == pytest.approx(0.2 + 4e-4)
+    # pp.md §8.4: P·τ + (P−1)·x with τ = T/P
+    assert L.lone_closed_form(0.0, 4 * 0.05, 4, 0.0, 0.01)["tpot_s"] == pytest.approx(4 * 0.05 + 3 * 0.01)
+
+
+def test_t_decode_interp_and_context():
+    assert L.t_decode_s(TB, 1, 640) == pytest.approx(0.2)
+    assert L.t_decode_s(TB, 48, 640) == pytest.approx(0.245)
+    assert L.t_decode_s(TB, 1, 1000) == pytest.approx(0.201)
+    with pytest.raises(ValueError):
+        L.t_decode_s(TB, 65, 640)
+
+
+def test_saturated_rate_equal_and_per_stage():
+    # P batches of b rows in flight: b / (T/P) under the equal split
+    assert L.saturated_rate(32, 0.24, 5) == pytest.approx(32 / 0.048)
+    # per-stage: the slowest stage (last, with lm_head) sets the rate
+    f = [0.19, 0.19, 0.19, 0.19, 0.24]
+    assert L.saturated_rate(32, 0.24, 5, f) == pytest.approx(32 / (0.24 * 0.24))
+    # link-bound: x > τ
+    assert L.saturated_rate(32, 0.24, 5, x=0.1) == pytest.approx(320.0)
+    with pytest.raises(ValueError):
+        L.stage_fracs(3, [0.5, 0.5])
+
+
+def test_load_rate_and_downtime():
+    r = L.load_rate_gbps(48, 34.4 * 1.1 / 4.3, 1, 34.4, 20, 5, 36)
+    assert r == pytest.approx(8.8)  # the per-GPU deserializer is the bottleneck on g6e.2xlarge
+    e = L.expected_downtime_s(0, 15, 120, 27.5e9, 8.8, 60)
+    assert e["load_s"] == pytest.approx(25.0)
+    assert e["down_s"] == pytest.approx(220.0)
+
+
+def test_lone_in_flight():
+    # gap 60 s; each request runs 0.6 + 127 x 0.2 = 26 s
+    assert L.lone_in_flight(610, 60, 0.6, 0.2, 128, 30) == ["00000010"]
+    assert L.lone_in_flight(640, 60, 0.6, 0.2, 128, 30) == []
+
+
+def test_check_lone():
+    req = pd.DataFrame({"status": ["completed"] * 3, "attempts": [1, 1, 2], "ttft_s": [0.63, 0.64, 9.0],
+                        "tpot_s": [0.201, 0.2012, 0.5]})
+    ok = L.check_lone(req, {"ttft_s": 0.634, "tpot_s": 0.201})
+    assert ok["pass"] and ok["n"] == 2
+    bad = L.check_lone(req, {"ttft_s": 0.5, "tpot_s": 0.201})
+    assert not bad["pass"]
+
+
+def _ts(rate_scale=1.0, P=5, b=32.0):
+    """Steady saturated ts_replica rows (10 s intervals) whose token rate is rate_scale x the
+    equal-split prediction, plus ramp rows that steady_intervals must drop."""
+    pred = L.saturated_rate(b, L.t_decode_s(TB, b, 640), P)
+    rows = [dict(t_lo=0.0, t_hi=10.0, iters=5, waiting=900, batch_mean=10.0, output_tokens=1)]
+    for i in range(1, 9):
+        rows.append(dict(t_lo=10.0 * i, t_hi=10.0 * (i + 1), iters=200, waiting=500, batch_mean=b,
+                         output_tokens=int(round(pred * 10 * rate_scale))))
+    rows.append(dict(t_lo=90.0, t_hi=100.0, iters=3, waiting=0, batch_mean=4.0, output_tokens=5))
+    rows.append(dict(t_lo=100.0, t_hi=110.0, iters=0, waiting=0, batch_mean=np.nan, output_tokens=0))
+    return pd.DataFrame(rows)
+
+
+def test_check_saturated():
+    ok = L.check_saturated(_ts(0.95), TB, 5, ctx=640)
+    assert ok["pass"] and ok["n_intervals"] == 7 and ok["batch_mean"] == 32.0
+    assert ok["rel_err"] == pytest.approx(-0.05, abs=1e-3)
+    assert not L.check_saturated(_ts(0.8), TB, 5, ctx=640)["pass"]
+    assert not L.check_saturated(_ts(1.0).iloc[:2], TB, 5, ctx=640)["pass"]  # no steady intervals
+    r = L.check_ratio(600.0, 400.0, 640.0, 420.0)
+    assert r["pass"] and r["predicted"] == pytest.approx(640 / 420)
+
+
+def _kill_frames(down=220.0, failed_done=850.0, extra_done=None):
+    def ev(t, seq, gen, tr, st, victims=()):
+        return dict(run_id="k", t_s=t, seq=seq, role="aggregated", replica_id=0, generation=gen, layout_id=0,
+                    transition=tr, state=st, p=5, worker=0, member_ids=[1, 2, 3, 4, 5],
+                    causal_instance_ids=list(victims), causal_event_ids=[1] * len(victims), failure_json=None)
+    E = pd.DataFrame([ev(0, 0, 0, "joined", "serving"), ev(610, 1, 0, "invalidated", "orphaned", [3]),
+                      ev(610 + down, 2, 1, "joined", "serving")])
+    rel = np.arange(30) * 60.0
+    e2e = np.full(30, 26.0)
+    rec = [[] for _ in range(30)]
+    e2e[10] = failed_done - 600.0
+    rec[10] = [{"t_s": 610.0, "kind": "failed", "instance": 3}]
+    for i in (11, 12, 13):  # released while down, served after the rejoin
+        e2e[i] = 610 + down + 26.0 * (i - 10) - rel[i]
+    if extra_done is not None:
+        e2e[11] = extra_done - rel[11]
+    R = pd.DataFrame({"req_id": [f"{i:08d}" for i in range(30)], "release_s": rel, "e2e_s": e2e,
+                      "status": ["completed"] * 30, "counted": [True] * 30, "attempts": [1] * 30, "recovery": rec})
+    R.loc[10, "attempts"] = 2
+    return E, R
+
+
+def test_check_kill_pass_and_failures():
+    exp = L.expected_downtime_s(0, 15, 120, 27.5e9, 8.8, 60)
+    E, R = _kill_frames()
+    res = L.check_kill(E, R, t_kill=610.0, expected=exp, expected_failed=["00000010"])
+    assert res["pass"], res["checks"]
+    # downtime off by 5 s > max(1 s, 1 %)
+    E2, R2 = _kill_frames(down=225.0, failed_done=860.0)
+    res2 = L.check_kill(E2, R2, t_kill=610.0, expected=exp, expected_failed=["00000010"])
+    assert not res2["checks"]["down_s"]
+    # a request completing while the replica is down
+    E3, R3 = _kill_frames(extra_done=700.0)
+    assert not L.check_kill(E3, R3, t_kill=610.0, expected=exp, expected_failed=["00000010"])["checks"]["none_completed_while_down"]
+    # wrong hand-computed failed set
+    assert not L.check_kill(E, R, t_kill=610.0, expected=exp, expected_failed=["00000011"])["checks"]["failed_set"]

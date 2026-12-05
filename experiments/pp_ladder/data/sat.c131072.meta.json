@@ -1,0 +1,34 @@
+{
+  "schema": "workload.request.v2",
+  "source": "synthetic: 1000 requests at t = 0, 128 in / 512 out",
+  "source_version": "experiments/pp_ladder/make_workloads.py",
+  "source_file": null,
+  "adapter": "experiments/pp_ladder/make_workloads.py",
+  "block_size": 512,
+  "hash_scope": "global",
+  "max_context": 131072,
+  "context_policy": "filter_requests",
+  "idle_gap_policy": {
+    "name": "none",
+    "g_idle_s": null
+  },
+  "model_policy": "serve_all_as_experiment_model",
+  "gap_definition": "none (open loop)",
+  "dependency_inference": "none",
+  "time_base": "trace",
+  "counts": {
+    "units_in": 1000,
+    "units_out": 1000,
+    "requests_in": 1000,
+    "requests_out": 1000
+  },
+  "removed": {
+    "requests_frac": 0.0,
+    "tokens_frac": 0.0,
+    "sessions_frac": 0.0,
+    "gaps_split": 0,
+    "wall_time_removed_frac": 0.0,
+    "by_model": {}
+  },
+  "duration_s": 1.0
+}

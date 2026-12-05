@@ -1,0 +1,83 @@
+# PP validation ladder, step 2a (docs/design/pp-exp1.md §7): Llama-3.1-8B BF16, failure-free,
+# TP1 on one g6e.2xlarge (legacy P = 1) vs PP2 over 2x g6e.2xlarge, one replica each, isolated
+# requests. Check: python -m analysis.pp_ladder step2 --lone RUNS --sat RUNS_SAT --tb
+# experiments/pp_ladder/tb_llama8b_l40s_tp1.json (closed forms on both shapes, within 2%:
+# TTFT = T_prefill(1024) + (P-1) x_prefill, TPOT = T_decode(1) + (P-1) x_decode).
+# Sibling: l2_llama8b_sat.toml (same shapes, saturated backlog). 2 runs, minutes of CPU.
+schema = "experiment.v3"
+name = "pp-ladder-l2-lone"
+model = "llama-3.1-8b"
+provider = "providers/aws.toml"
+defaults = "experiments/defaults.toml"
+
+[timing]
+backend = "vllm"
+backend_version = "0.32.0"
+precision = "bf16"
+database_mode = "SILICON"
+nextn = 0
+kv_block_size = 16
+kv_blocks = 0
+mixed_prefill = true
+prefix_caching = true
+silicon_frac_min = 0.0
+
+[workload]
+file = "experiments/pp_ladder/data/lone.c131072.jsonl"
+form = "request"
+composition = { op = "replay" }
+
+[windows]
+t_warm_s = 0
+t_end_s = 1800
+t_sess_max_s = 3600
+
+[[slo]]
+name = "interactive"
+ttft = { a_s = 2.0, b_s_per_input_token = 1.5e-4 }
+tpot_max_s = 0.1
+
+[timeouts]
+t_abandon_s = 600
+q_min = 0.0
+
+[search]
+multi_instance = "pp"
+concurrency = ["vllm_default"]
+shape_screen = { enabled = false }
+
+[search.aggregated]
+instance_types = ["g6e.2xlarge"]
+tp = [1]
+ep = [1]
+pp = [1, 2]
+replicas = [1]
+spot_fraction = [0.0]
+standby = [0]
+policy = ["vllm_restart", "drain"]    # vllm_restart for PP2, drain for TP1 (unused: no failures)
+
+[lifecycle]
+pending_s = ["default"]
+boot_s = ["default"]
+init_s = ["warm"]
+promotion_latency_s = ["default"]
+standby_weights_resident = [true]
+
+[network]
+weight_source_per_client_gbps = ["per_instance"]
+weight_source_aggregate_gbps = ["inf"]
+deser_gbps = ["default"]
+
+[environment]
+discount = [0.6]
+
+[runs]
+modes = ["failure_free"]
+seed_base = 20261201
+n_selection = 1
+n_heldout = 0
+artifacts = { requests = "none", flows = "none" }
+
+[budget]
+cpu_hours = 1
+sec_per_sim_hour = "measured"
