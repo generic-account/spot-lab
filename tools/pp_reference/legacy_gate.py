@@ -159,6 +159,8 @@ def fixture_cases() -> list[dict]:
         _fx("fx_cap10_carry", 1000, 10, [_a(n, 0.0, 6, 2) for n in "ABC"]),
         # threshold clips both passes when running + waiting > 1
         _fx("fx_threshold", 1000, 16, [_a("a", 0.0, 20, 2), _a("b", 0.0, 20, 2)], thr=4),
+        # a lone request is not clipped (vLLM: threshold only when running + waiting > 1)
+        _fx("fx_threshold_lone", 1000, 64, [_a("a", 0.0, 40, 2)], thr=8),
         # schedule-time publication of full blocks only: B shares A's prefix but A's first chunk
         # is 10 tokens, so B has no hit at its admission
         _fx("fx_prefix_partial_block", 1000, 64,
