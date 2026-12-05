@@ -8,8 +8,12 @@ The model has one scheduler, one logical KV space and a FIFO of at most `Q` queu
 .venvs/tools/bin/python -m tools.pp_reference SPEC.json [SPEC2.toml ...] --out OUT.jsonl|DIR
 .venvs/tools/bin/python -m tools.pp_reference.workloads --out specs/ [--scale 1] [--seed 0] [--Q-plus-one]
 .venvs/tools/bin/python -m tools.pp_reference.compare REF SIM [--sim-format spotlab] [--events] [--invariants] [--json report.json]
-.venvs/tools/bin/python -m pytest -q tools/tests/test_pp_reference.py
+.venvs/tools/bin/python -m pytest -q tools/tests/test_pp_reference.py tools/tests/test_legacy_gate.py
+.venvs/tools/bin/python -m tools.pp_reference.legacy_gate --out DIR --bin bin/spotlab-run \
+    --mooncake data/workloads/mooncake-conversation.c131072.jsonl     # legacy P=1 gate (D27-D30)
 ```
+
+`legacy_gate.py` runs the reference at P = 1, Q = 1 against a legacy single-instance `spotlab-run` replica on identical inputs, with shared roofline timing from a hardware file (D28) and shared block identities (D29). It pairs per-request TTFT, TPOT, max gap and e2e, because legacy outputs have no per-token times. Result: `docs/design/reviews/legacy-gate-result.md`.
 
 ## Input spec (JSON or TOML)
 

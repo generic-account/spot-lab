@@ -123,6 +123,17 @@ Source citations are to vLLM v0.32.0, as given in pp.md §3.3; `scheduler.py` is
   `link_bound` uses a fast stage on a 5 MB/s link, so that x > P·τ for every batch.
 - **D26. Defaults.** Q defaults to P and the engine loop defaults to `vllm`. The Q = P+1 depth-only run is `workloads --Q-plus-one` (see D0).
 
+## Legacy (P = 1) gate (`legacy_gate.py`)
+
+- **D27. Legacy mode is a configuration, not a code path.** P = 1, Q = 1, no hops (`link_rate_Bps = null`, eager dispatch), `engine.loop = "vllm"`. With Q = 1 the engine schedules, submits, blocks until the batch retires, and schedules again: one synchronous vLLM 0.32 engine (§3.3 A1). Every scheduler rule (skip-not-stall, tail preemption, schedule-time publication, the `num_tokens − 1` hit cap, free at cancel, both budgets and the threshold) is unchanged.
+- **D28. `stage_time.kind = "il_roofline"` (timing input only).** `T = max(floor_s, per_token_s · N) + per_ctx_s · Σ_e (start_e + ⌈count_e / 2⌉)`. This is IL's roofline (`src/compute/engine.rs`) for a dense BF16 model with an fp8 attention stream on hardware with `flops_fp8 = 1e30`, TP1, no fabric. The weight stream is `max(N · 2A / R, W / bw)`; the attention stream is one KV read per entry at its mean causal context. It lets the legacy path, which takes no injected timing function, price batches identically from a hardware file (`legacy_gate.py`).
+- **D29. Explicit block identities (input only).** An arrival may carry `block_hashes`: one opaque identity per full prompt KV block, block 0 first. Blocks past the list use the prefix / per-request rule (D16). `legacy_gate.py` writes the identities legacy hashes (`spotlab/src/workload/blocks.rs`: source block id and offset), so prefix hits are shared on both sides, including the Mooncake trace's tree-shaped reuse. The publication and hit rules are unchanged.
+- **D30. `legacy_quirks` (diagnostic only, default off).** It emulates four legacy IL behaviours that differ from vLLM 0.32. It is used to attribute legacy-gate residues, never as the reference:
+  - `threshold_always`: the threshold clips prefill even when only one request is eligible (vLLM: only when `num_running + num_waiting > 1`, `scheduler.py` `schedule()`).
+  - `prompt_hashes_only`: output blocks are never hashed (vLLM hashes full output blocks too).
+  - `publish_partial_prompt_blocks`: every allocated prompt block is published at schedule time, full or not (vLLM caches `⌊min(computed + scheduled, num_tokens) / bs⌋` full blocks).
+  - `hit_cap_prompt`: hits are capped at `prompt − 1` (vLLM: `num_tokens − 1`).
+
 ## Not modelled
 
 These are out of scope:
