@@ -1,7 +1,7 @@
 # Legacy vLLM 0.32 fixes (L1–L4), duplicate KV copies, B1
 
 **Date:** 2026-12-05.
-**Branch:** `legacy-vllm-fixes` (from main `1222fb5`, merged with `origin/b1-diagnosis` `36ee7d2`).
+**Branch:** `legacy-vllm-fixes` (from main `1222fb5`, merged with `origin/b1-diagnosis` `36ee7d2` and then main `e6261b3`).
 **Follow-up to:** `legacy-gate-result.md` (L1–L4), `recovery-gate-result.md` + `b1/README.md` (B1), and a Codex review of the first fix commit (duplicate copies, reference `kv.py`, PP re-admission test).
 
 ## Verdict
@@ -73,15 +73,22 @@ Checking the new binary against the **old** reference:
 
 ## 3. Gates
 
+Final gates ran on the merged commit `f40b1e2` (this branch plus main `e6261b3`, per-stage PP timing), in one burst run, `bf5053f2e44848cb9948a656211a32cf`. Earlier runs on `6906d7a`/`5af6994` are listed for the record.
+
 | Gate | Command | Result |
 |---|---|---|
-| IL lib tests | `tools/cargo_shared.sh test --profile sim -p inference-lab --lib` (local) | 479 passed |
-| Full test suite | `burst run … -- bash tools/burst/task.sh test`, run `a1c475701bb649fba4ebfc6faecb700a` | FULLTEST |
-| Legacy gate (quirks off) | `tools/pp_reference/legacy_gate_burst.sh`, run `4d11f0b0821a4ba795a9ef6c528e315c` | **PASS, exact on all 36 case runs**: 8 fixtures (including `fx_prefix_partial_block`, `fx_kv_pressure`, `fx_threshold_lone`), 4 Mooncake Stage 1 slices, and 8 workload cases × 3 seeds. Every metric has exact = 1.00 and thr_err = 0. Before the fixes, `mooncake_saturated` was only 0.11 exact. The quirk-emulating reference now **fails** on the three fixed fixtures (min_exact 0.00 / 0.00 / 0.33) and is no longer exact on the Mooncake slices (0.11–0.70): the quirk switches are not needed. pytest_rc 0, gate_rc 0. |
-| PP event gate | `tools/pp_reference/gate_burst.sh`, same run | **PASS**: 47/47 lines, all `events=equal`. This covers the 23 fixtures (including `fx_duplicate_copy_survives`) and the workload cases × 3 seeds. |
-| PP gate, local | `gate_run.py`, all fixtures | 23/23 event-identical, including the new `fx_duplicate_copy_survives` |
-| Recovery gate | `python -m tools.recovery_reference.compare --slices` (local) | Scripted scenarios: the same documented C1 (2 approximate drain fates in s5/s9/s10) and D1 (`promoted_s`) differences as before, nothing new. **Slices: `slice_r2_cluster_drain` 0 / 725 mismatches, `slice_r2_cluster_replay` 0 / 679**. The replay slice's instance-7 late load (B1) is gone. |
-| `golden_reproduces`, pp1 `check` | local | pass; matched |
+| Full test suite | `tools/burst/task.sh test` (in run `bf5053f2…`) | **PASS**: Rust 938 passed / 0 failed (`-p inference-lab -p spotlab-core -p spotlab`); pytest 930 passed, 13 skipped |
+| Legacy gate (quirks off) | `tools/pp_reference/legacy_gate_burst.sh` (same run) | **PASS, exact on all 36 case runs**: 8 fixtures (including `fx_prefix_partial_block`, `fx_kv_pressure`, `fx_threshold_lone`), 4 Mooncake Stage 1 slices, and 8 workload cases × 3 seeds. Every metric has exact = 1.00 and thr_err = 0. Before the fixes, `mooncake_saturated` was only 0.11 exact. The quirk-emulating reference now **fails** on the three fixed fixtures (min_exact 0.00 / 0.00 / 0.33) and is no longer exact on the Mooncake slices (0.11–0.70): the quirk switches are not needed. pytest_rc 0, gate_rc 0. |
+| PP event gate, both stage-timing modes | `tools/pp_reference/gate_burst.sh` (same run) | **PASS**: 102/102 case lines `events=equal` across `equal` and `per_stage` modes × 3 seeds, including `fx_duplicate_copy_survives` in both modes. pytest_rc 0, gate_rc 0. |
+| Recovery gate | `python -m tools.recovery_reference.compare --slices` (local, on `f40b1e2`) | Scripted scenarios: the same documented C1 (2 approximate drain fates in s5/s9/s10) and D1 (`promoted_s`) differences as before, nothing new. **Slices: `slice_r2_cluster_drain` 0 / 725 mismatches, `slice_r2_cluster_replay` 0 / 679**. The replay slice's instance-7 late load (B1) is gone. |
+| `golden_reproduces`, pp1 `check`, IL lib + integration tests | local, on `f40b1e2` | pass. PP1 reference matched (16 fixtures × 3 levels, 18 planner TOMLs). IL 482 lib + 28 `engine_seams` + 5 `fixed_topology_regression`. |
+
+Earlier burst runs:
+- `a1c475701bb649fba4ebfc6faecb700a` (full tests on `6906d7a`) found the two IL integration tests that encoded L1 (§1).
+- `b3246bc2b1874331b0016665f8dfd94f` (`test-rust --no-fail-fast`) confirmed those were the only Rust failures.
+- `4d11f0b0821a4ba795a9ef6c528e315c` (legacy + PP gates on `6906d7a`): same verdicts as the final run.
+- `e0a0e23cb1bb42b48732df28505b0c7c` failed on Colab infrastructure (nothing ran).
+- `7a96f07e4493410e80e81690da464ab4` was cancelled for the main merge.
 
 ## 4. Affected past results
 
