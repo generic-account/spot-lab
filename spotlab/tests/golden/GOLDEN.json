@@ -3,60 +3,73 @@
   "fixtures": {
     "avail_windows": {
       "bytes": 63415,
-      "source_commit": "eaea145b7e2077b86bb66b1e6a5827e01c72d737-dirty",
-      "wall_s": 0.19
+      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
+      "wall_s": 0.33
     },
     "dp_attention": {
-      "bytes": 39870,
-      "wall_s": 0.22
+      "bytes": 60692,
+      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
+      "wall_s": 0.28
     },
     "drain": {
-      "bytes": 40202,
-      "wall_s": 0.48
-    },
-    "drain_notice": {
-      "bytes": 40038,
-      "wall_s": 0.22
-    },
-    "event_conditioned": {
-      "bytes": 40769,
-      "wall_s": 0.19
-    },
-    "jit_hybrid": {
-      "bytes": 42077,
-      "wall_s": 0.19
-    },
-    "kv_preemption": {
-      "bytes": 41427,
+      "bytes": 61000,
+      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
       "wall_s": 0.35
     },
+    "drain_notice": {
+      "bytes": 60302,
+      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
+      "wall_s": 0.21
+    },
+    "event_conditioned": {
+      "bytes": 60995,
+      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
+      "wall_s": 0.38
+    },
+    "jit_hybrid": {
+      "bytes": 62649,
+      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
+      "wall_s": 0.28
+    },
+    "kv_preemption": {
+      "bytes": 71504,
+      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
+      "wall_s": 0.56
+    },
     "migrate_all_stop_and_copy": {
-      "bytes": 42442,
-      "wall_s": 0.15
+      "bytes": 62745,
+      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
+      "wall_s": 0.24
     },
     "migrate_all_two_phase": {
-      "bytes": 42806,
-      "wall_s": 0.15
+      "bytes": 63216,
+      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
+      "wall_s": 0.32
     },
     "overprovision_fallback": {
-      "bytes": 40967,
-      "wall_s": 0.15
+      "bytes": 61252,
+      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
+      "wall_s": 0.38
     },
     "pd": {
-      "bytes": 56148,
-      "wall_s": 0.19
+      "bytes": 81657,
+      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
+      "wall_s": 0.28
     },
     "replay": {
-      "bytes": 40311,
-      "wall_s": 0.18
+      "bytes": 60766,
+      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
+      "wall_s": 0.26
     },
     "sessions": {
-      "bytes": 23500,
-      "wall_s": 0.03
+      "bytes": 39725,
+      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
+      "wall_s": 0.07
     },
     "spec_decode": {
-      "bytes": 40148,
-      "wall_s": 0.19
+      "bytes": 60402,
+      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
+      "wall_s": 0.22
     }
   },
   "il_patches": [
@@ -76,7 +89,8 @@
     "14",
     "15",
     "16",
-    "17"
+    "17",
+    "18"
   ],
   "recaptures": [
     {
@@ -98,9 +112,17 @@
       "previous_source_commit": "bccf2652983b85bd5d63c4c02401afd1e360b4d5",
       "reason": "Weight-load model (3727efb + 20d4768): deserialization per GPU worker up to a host cap (1.1 GB/s/GPU, 4.3 GB/s cap; was a flat 5 GB/s per instance), k copies per instance, streaming = one wl fetch per replica. Moves only load-timing-dependent quantities: replacement ready_s / instance_events t_s, startup vs serving bill split (totals equal up to float rounding), wl flow count and nic_seconds, latencies of requests waiting on the replacement, trace flow lines; manifest weight_load gains fields.",
       "source_commit": "20d4768ed7621793a723acc93853ab0e6755f3aa"
+    },
+    {
+      "moved": [
+        "kv_preemption"
+      ],
+      "previous_source_commit": "20d4768ed7621793a723acc93853ab0e6755f3aa",
+      "reason": "Legacy vLLM 0.32 fixes (docs/design/reviews/legacy-vllm-fixes.md): L1 full-block-only prefix publication, L2 hashed output blocks, L3 lone-request threshold, L4 num_tokens-1 hit cap, separate duplicate KV copies (Codex fb3b089 #1), B1 flow re-arm settle. Moves request timings/KV stats where prefix sharing, chunking, preemption or cancelled weight loads occur. Only kv_preemption moved (requests, trace, SLO counts); the other fixtures only gain summary.json fields added since 20d4768 (hist_by, occupancy, router, slo_fail), with no simulated value changed.",
+      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b"
     }
   ],
   "schema": "golden.v1",
-  "source_commit": "20d4768ed7621793a723acc93853ab0e6755f3aa",
+  "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
   "timing_model": "roofline"
 }
