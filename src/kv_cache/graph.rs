@@ -111,6 +111,22 @@ pub type StoreId = usize;
 pub type WorkerId = usize;
 pub type VertexId = usize;
 
+/// Physical PP membership is independent of the lifetime of a graph worker.
+#[derive(Debug)]
+struct PpNode {
+    pool: usize,
+    live: bool,
+    worker: Option<WorkerId>,
+    contributed_to_cluster_stores: bool,
+}
+
+/// Default cluster-store capacity in a topology with PP placement.
+#[derive(Debug)]
+struct ClusterStoreBandwidth {
+    nodes: u64,
+    per_node: BTreeMap<EdgeId, f64>,
+}
+
 /// One instance of a store: a capacity, an eviction policy, and byte
 /// accounting. What it holds lives in the topology's [`Radix`] tree as
 /// ranges per node, under this store's index.
@@ -152,6 +168,8 @@ pub struct Store {
 pub struct Path {
     pub edges: Vec<EdgeId>,
     pub latency: f64,
+    /// PP endpoints depend on their whole worker even if the route uses only the first NIC.
+    pp_workers: [Option<WorkerId>; 2],
 }
 
 /// One worker's access to one store: the store, the path a promotion
@@ -250,7 +268,11 @@ pub struct MemoryGraph {
     tiers: Vec<Vec<Tier>>,
     gpu_vertex: Vec<VertexId>,
     node_of: Vec<usize>,
+    pp_members: HashMap<WorkerId, Vec<usize>>,
+    pp_nodes: BTreeMap<usize, PpNode>,
+    dead_pp_nic_edges: HashSet<EdgeId>,
     has_reserved_nodes: bool,
+    cluster_store_bandwidth: Option<ClusterStoreBandwidth>,
     /// Hand-off core capacity between the network's ingress and egress
     /// (`DisaggTopology.kv_link_bw`).
     core_edge: Option<EdgeId>,
@@ -339,7 +361,11 @@ impl MemoryGraph {
             tiers: Vec::new(),
             gpu_vertex: Vec::new(),
             node_of: Vec::new(),
+            pp_members: HashMap::new(),
+            pp_nodes: BTreeMap::new(),
+            dead_pp_nic_edges: HashSet::new(),
             has_reserved_nodes: false,
+            cluster_store_bandwidth: None,
             core_edge: None,
             handoff_paths: HashMap::new(),
             migration_paths: HashMap::new(),
@@ -463,7 +489,11 @@ impl MemoryGraph {
                             cur = p;
                         }
                         edges.reverse();
-                        return Some(Path { edges, latency });
+                        return Some(Path {
+                            edges,
+                            latency,
+                            ..Path::default()
+                        });
                     }
                     queue.push_back(h.to);
                 }
@@ -483,26 +513,75 @@ impl MemoryGraph {
         kv_bytes_at: KvBytesFn,
         core_bw: Option<f64>,
     ) -> Result<Self, String> {
+        let pools: Vec<_> = pools.iter().map(|&cluster| (cluster, None)).collect();
+        Self::build_with_pp(&pools, block_size, kv_bytes_at, core_bw)
+    }
+
+    /// Each configured PP pool names its physical node count per replica,
+    /// including when that count is one.
+    pub(crate) fn build_with_pp(
+        pools: &[(&ClusterSpec, Option<u32>)],
+        block_size: u32,
+        kv_bytes_at: KvBytesFn,
+        core_bw: Option<f64>,
+    ) -> Result<Self, String> {
         let bytes_per_block = kv_bytes_at(block_size);
         let mut g = Self::empty_with(block_size, kv_bytes_at);
         g.core_edge = core_bw.map(|bw| g.flows.add_edge("core", bw));
-        let total_nodes: u64 = pools
+        let has_pp = pools.iter().any(|(_, pp)| pp.is_some());
+        let legacy_nodes: u64 = pools
             .iter()
-            .map(|cluster| {
+            .filter(|(_, pp)| pp.is_none())
+            .map(|&(cluster, _)| {
                 let (workers, tp) = cluster.graph_workers();
+                if has_pp {
+                    let placements = workers.div_ceil(cluster.graph_workers_per_node()) as u64;
+                    return placements * Self::legacy_nodes_per_placement(cluster);
+                }
                 if cluster.replicas_per_node.is_some() {
                     return workers.div_ceil(cluster.graph_workers_per_node()) as u64;
                 }
                 let gpus_per_node = cluster.hardware.gpus_per_node().max(1) as u64;
                 (workers as u64 * tp as u64).div_ceil(gpus_per_node)
             })
-            .sum::<u64>()
-            .max(1);
+            .sum();
+        if has_pp {
+            g.cluster_store_bandwidth = Some(ClusterStoreBandwidth {
+                nodes: legacy_nodes,
+                per_node: BTreeMap::new(),
+            });
+        }
         let mut node_base = 0usize;
-        for cluster in pools {
+        for (pool, &(cluster, pp)) in pools.iter().enumerate() {
             let selection = &cluster.memory;
             let policies = selection.policies();
             selection.validate(cluster.hardware.memory.as_ref())?;
+            if let Some(stages) = pp {
+                if stages == 0 {
+                    return Err(format!("PP pool {pool} needs at least one stage"));
+                }
+                let tp = cluster.parallel.tp;
+                let gpus = cluster.hardware.gpus_per_node();
+                if tp == 0 || tp > gpus || (stages > 1 && tp != gpus) {
+                    return Err(format!("PP pool {pool}: TP {tp} does not fit a stage on {gpus} GPUs"));
+                }
+                if cluster.parallel.dp_attention || !selection.is_empty() {
+                    return Err(format!("PP pool {pool} requires HBM-only KV without DP-attention"));
+                }
+                let nic = cluster.hardware.memory.as_ref()
+                    .and_then(|template| template.nic.as_ref())
+                    .ok_or_else(|| format!("PP pool {pool} has no NIC template"))?;
+                for _ in 0..cluster.graph_workers().0 {
+                    let nodes: Vec<_> = (0..stages).map(|_| {
+                        let node = node_base;
+                        node_base += 1;
+                        g.insert_pp_node(pool, node, nic);
+                        node
+                    }).collect();
+                    g.attach_pp_worker(cluster, &nodes);
+                }
+                continue;
+            }
             // Graph-wide policies come from the pools that have tiers; a
             // tier-less pool (a disaggregated decode pool, say) has nothing
             // to say about them.
@@ -517,6 +596,9 @@ impl MemoryGraph {
             // Workers packed node by node. A worker wider than a node spans
             // `nodes_per_worker` nodes and pools their node-scoped stores.
             let workers_per_node = cluster.graph_workers_per_node();
+            let total_nodes = g.cluster_store_bandwidth.as_ref()
+                .map_or(legacy_nodes, |stores| stores.nodes)
+                .max(1);
             for i in 0..num_workers {
                 let node = node_base + i / workers_per_node;
                 g.push_worker(cluster, node, total_nodes, bytes_per_block)?;
@@ -524,6 +606,11 @@ impl MemoryGraph {
             node_base += num_workers.div_ceil(workers_per_node).max(1);
         }
         Ok(g)
+    }
+
+    fn legacy_nodes_per_placement(cluster: &ClusterSpec) -> u64 {
+        let (_, tp) = cluster.graph_workers();
+        u64::from(tp.div_ceil(cluster.hardware.gpus_per_node()).max(1))
     }
 
     /// Add one worker of `cluster` (one graph worker: a whole replica, or
@@ -539,15 +626,8 @@ impl MemoryGraph {
         let selection = &cluster.memory;
         let policies = selection.policies();
         let (_, tp) = cluster.graph_workers();
-        let nodes_per_worker = tp.div_ceil(cluster.hardware.gpus_per_node()).max(1) as u64;
-        let w = self.gpu_vertex.len();
-        self.node_of.push(node);
-        let gv = self.vertex(VertexKey::Gpu(w));
-        self.gpu_vertex.push(gv);
-        self.tiers.push(Vec::new());
-        self.write_of.push(policies.write);
-        self.evict_backed_first
-            .push(policies.hbm_evict_backed_first);
+        let nodes_per_worker = Self::legacy_nodes_per_placement(cluster);
+        let w = self.push_worker_vertex(node, policies.write, policies.hbm_evict_backed_first);
         if let Some(nic) = cluster
             .hardware
             .memory
@@ -573,6 +653,80 @@ impl MemoryGraph {
         Ok(w)
     }
 
+    fn push_worker_vertex(
+        &mut self,
+        node: usize,
+        write: WritePolicy,
+        evict_backed_first: bool,
+    ) -> WorkerId {
+        let w = self.gpu_vertex.len();
+        self.node_of.push(node);
+        let gv = self.vertex(VertexKey::Gpu(w));
+        self.gpu_vertex.push(gv);
+        self.tiers.push(Vec::new());
+        self.write_of.push(write);
+        self.evict_backed_first.push(evict_backed_first);
+        w
+    }
+
+    /// Validate all stages before changing graph workers or node occupancy.
+    pub(crate) fn validate_pp_placement(
+        &self,
+        pool: usize,
+        stages: u32,
+        nodes: &[usize],
+    ) -> Result<(), String> {
+        if nodes.len() != stages as usize {
+            return Err(format!("PP pool {pool} needs {stages} member nodes, got {}", nodes.len()));
+        }
+        let mut seen = HashSet::with_capacity(nodes.len());
+        for &node in nodes {
+            if !seen.insert(node) {
+                return Err(format!("duplicate PP member node {node}"));
+            }
+            let entry = self.pp_nodes.get(&node)
+                .ok_or_else(|| format!("node {node} is not a PP node"))?;
+            if entry.pool != pool {
+                return Err(format!("node {node} belongs to pool {}, not pool {pool}", entry.pool));
+            }
+            self.check_node_live(node)?;
+            if entry.worker.is_some() {
+                return Err(format!("node {node} has no free PP stage GPU slots"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Attach an HBM-only worker after validating all of its member nodes.
+    pub(crate) fn attach_pp_worker(&mut self, cluster: &ClusterSpec, nodes: &[usize]) -> WorkerId {
+        let policies = cluster.memory.policies();
+        let w = self.push_worker_vertex(nodes[0], policies.write, policies.hbm_evict_backed_first);
+        let mut new_nodes = 0;
+        for node in nodes {
+            let entry = self.pp_nodes.get_mut(node).unwrap();
+            entry.worker = Some(w);
+            if !entry.contributed_to_cluster_stores {
+                entry.contributed_to_cluster_stores = true;
+                new_nodes += 1;
+            }
+        }
+        self.pp_members.insert(w, nodes.to_vec());
+        // A physical PP member contributes from its first attachment until it ends.
+        if new_nodes != 0 {
+            let nodes = self.cluster_store_bandwidth.as_ref().unwrap().nodes;
+            self.set_cluster_store_nodes(nodes + new_nodes);
+        }
+        w
+    }
+
+    fn set_cluster_store_nodes(&mut self, nodes: u64) {
+        let stores = self.cluster_store_bandwidth.as_mut().unwrap();
+        stores.nodes = nodes;
+        for (&edge, &bandwidth) in &stores.per_node {
+            self.flows.set_capacity(edge, nodes as f64 * bandwidth);
+        }
+    }
+
     /// Add a worker of `cluster` to the built topology at run time, on
     /// `node`: a node of its own pool with a free GPU, or
     /// [`Self::next_node`] for a fresh one. Its same-node siblings see it
@@ -585,6 +739,17 @@ impl MemoryGraph {
             let r = self.radix.lock().unwrap();
             r.kv_bytes_for_tokens(r.block_size())
         };
+        if let Some(stores) = &self.cluster_store_bandwidth {
+            let fresh = !self.node_of.contains(&node);
+            let new_nodes = if fresh { Self::legacy_nodes_per_placement(cluster) } else { 0 };
+            let total_nodes = stores.nodes + new_nodes;
+            let w = self.push_worker(cluster, node, total_nodes, bytes_per_block)?;
+            self.refresh_peer_tiers(node, w);
+            if fresh {
+                self.set_cluster_store_nodes(total_nodes);
+            }
+            return Ok(w);
+        }
         let (fresh, total_nodes) = if self.has_reserved_nodes {
             // Only nodes with workers contribute to a new cluster store.
             let mut nodes: HashSet<_> = self.node_of.iter().copied().collect();
@@ -641,6 +806,12 @@ impl MemoryGraph {
             }
         }
         self.wake_workers.remove(&w);
+        if let Some(nodes) = self.pp_members.get(&w) {
+            for node in nodes {
+                self.pp_nodes.get_mut(node).unwrap().worker = None;
+            }
+            return;
+        }
         self.refresh_peer_tiers(self.node_of[w], w);
     }
 
@@ -661,6 +832,57 @@ impl MemoryGraph {
         self.ensure_nic(node, template);
         self.has_reserved_nodes = true;
         node
+    }
+
+    fn insert_pp_node(&mut self, pool: usize, node: usize, template: &NicTemplate) {
+        self.ensure_nic(node, template);
+        self.pp_nodes.insert(
+            node,
+            PpNode {
+                pool,
+                live: true,
+                worker: None,
+                contributed_to_cluster_stores: false,
+            },
+        );
+    }
+
+    pub(crate) fn reserve_pp_node(&mut self, pool: usize, template: &NicTemplate) -> usize {
+        let node = self.next_node();
+        self.insert_pp_node(pool, node, template);
+        node
+    }
+
+    /// `None` for nodes outside the PP lifecycle. A retired PP worker's
+    /// members remain live until the driver ends their physical instances.
+    pub fn pp_node_live(&self, node: usize) -> Option<bool> {
+        self.pp_nodes.get(&node).map(|entry| entry.live)
+    }
+
+    pub(crate) fn end_pp_node(&mut self, node: usize) -> Result<(), String> {
+        let entry = self.pp_nodes.get_mut(&node)
+            .ok_or_else(|| format!("node {node} is not a PP node"))?;
+        if entry.worker.is_some() {
+            return Err(format!("retire the PP worker on node {node} before ending the node"));
+        }
+        entry.live = false;
+        if std::mem::take(&mut entry.contributed_to_cluster_stores) {
+            let nodes = self.cluster_store_bandwidth.as_ref().unwrap().nodes;
+            self.set_cluster_store_nodes(nodes - 1);
+        }
+        let nic = &self.nics[&node];
+        for side in [&nic.tx, &nic.rx] {
+            self.dead_pp_nic_edges.insert(side.total);
+            self.dead_pp_nic_edges.extend(side.protocols.values().copied());
+        }
+        Ok(())
+    }
+
+    fn check_node_live(&self, node: usize) -> Result<(), String> {
+        if self.pp_node_live(node) == Some(false) {
+            return Err(format!("PP node {node} is dead"));
+        }
+        Ok(())
     }
 
     /// Re-read the peer-HBM lookup tiers of every live worker on `node`
@@ -745,7 +967,8 @@ impl MemoryGraph {
                     st.bandwidth.map(|b| b * st.stripe as f64),
                 ),
             };
-            self.add_store(
+            let stores_before = self.stores.len();
+            let store = self.add_store(
                 &st.name,
                 st.per,
                 owner,
@@ -755,6 +978,17 @@ impl MemoryGraph {
                 st.latency,
                 eviction,
             );
+            if store == stores_before {
+                if let (Some(stores), Scope::Cluster, None, Some(bandwidth), Some(edge)) = (
+                    &mut self.cluster_store_bandwidth,
+                    st.per,
+                    st.aggregate_bandwidth,
+                    st.bandwidth,
+                    self.stores[store].throughput_edge,
+                ) {
+                    stores.per_node.insert(edge, bandwidth);
+                }
+            }
         }
         // Links: one instance per instance of `from` in this worker's scope.
         for l in &t.links {
@@ -1037,6 +1271,15 @@ impl MemoryGraph {
 
     pub fn node_of(&self, worker: WorkerId) -> usize {
         self.node_of[worker]
+    }
+
+    /// Physical nodes in stage order, retained for historical worker IDs.
+    /// Legacy workers expose their existing representative node only.
+    pub fn member_nodes(&self, worker: WorkerId) -> Option<&[usize]> {
+        if let Some(nodes) = self.pp_members.get(&worker) {
+            return Some(nodes);
+        }
+        self.node_of.get(worker).map(std::slice::from_ref)
     }
 
     pub fn flows(&self) -> &Flows {
@@ -1923,6 +2166,7 @@ impl MemoryGraph {
     /// where it enters the network. Falls back to the core alone when the
     /// hardware gives the GPUs no route (no `[memory]` network links).
     pub fn handoff_path(&mut self, from: WorkerId, to: WorkerId) -> Result<Path, String> {
+        self.check_pp_route_workers(from, to)?;
         if let Some(p) = self.handoff_paths.get(&(from, to)) {
             return Ok(p.clone());
         }
@@ -1962,6 +2206,7 @@ impl MemoryGraph {
     /// takes: through both NICs on [`Self::migration_protocol`] (so it
     /// contends with every other flow on them), else the hand-off route.
     pub fn migration_path(&mut self, from: WorkerId, to: WorkerId) -> Result<Path, String> {
+        self.check_pp_route_workers(from, to)?;
         if let Some(p) = self.migration_paths.get(&(from, to)) {
             return Ok(p.clone());
         }
@@ -1972,6 +2217,7 @@ impl MemoryGraph {
 
     /// [`Self::migration_path`] without caching.
     fn migration_route(&self, from: WorkerId, to: WorkerId) -> Result<Path, String> {
+        self.check_pp_route_workers(from, to)?;
         if let Some(p) = self.migration_paths.get(&(from, to)) {
             return Ok(p.clone());
         }
@@ -2008,6 +2254,7 @@ impl MemoryGraph {
                     Some(core) => Path {
                         edges: vec![core],
                         latency: 0.0,
+                        ..Path::default()
                     },
                     None => {
                         return Err(format!(
@@ -2018,7 +2265,8 @@ impl MemoryGraph {
                 },
             }
         };
-        Ok(path)
+        let pp_workers = [from, to].map(|w| self.pp_members.contains_key(&w).then_some(w));
+        Ok(Path { pp_workers, ..path })
     }
 
     /// SPOTLAB: patch 4. Give `node` its shared NIC (once).
@@ -2073,6 +2321,7 @@ impl MemoryGraph {
         out: bool,
         path: &mut Path,
     ) -> Result<(), String> {
+        self.check_node_live(node)?;
         let nic = self
             .nics
             .get(&node)
@@ -2145,6 +2394,20 @@ impl MemoryGraph {
         if self.retired.contains(&w) {
             return Err(format!("worker {w} has left the memory graph"));
         }
+        if let Some(nodes) = self.pp_members.get(&w) {
+            for &node in nodes {
+                self.check_node_live(node)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_pp_route_workers(&self, from: WorkerId, to: WorkerId) -> Result<(), String> {
+        for w in [from, to] {
+            if self.pp_members.contains_key(&w) {
+                self.check_gpu(w)?;
+            }
+        }
         Ok(())
     }
 
@@ -2156,6 +2419,7 @@ impl MemoryGraph {
     /// template's links to `"network"`. A node endpoint crosses its NIC
     /// directly. An external endpoint's leg is its throughput edge. The
     /// protocol is the external endpoint's, else the NIC's default.
+    /// Cached GPU endpoints in PP pools depend on the worker and all its members.
     pub fn path(&self, src: &Endpoint, dst: &Endpoint) -> Result<Path, String> {
         self.path_via(src, dst, None)
     }
@@ -2176,18 +2440,23 @@ impl MemoryGraph {
             .or_else(|| external_protocol(src))
             .or_else(|| external_protocol(dst));
         let protocol = protocol.as_deref();
+        let pp_workers = [src, dst].map(|end| match end {
+            Endpoint::Gpu(w) if self.pp_members.contains_key(w) => Some(*w),
+            _ => None,
+        });
         if let (Endpoint::Gpu(a), Endpoint::Gpu(b)) = (src, dst) {
             self.check_gpu(*a)?;
             self.check_gpu(*b)?;
             if self.node_of[*a] == self.node_of[*b] {
                 return self
                     .shortest_path(self.gpu_vertex[*a], self.gpu_vertex[*b])
+                    .map(|path| Path { pp_workers, ..path })
                     .ok_or_else(|| {
                         format!("no route from worker {a} to worker {b} in their node")
                     });
             }
         }
-        let mut path = Path::default();
+        let mut path = Path { pp_workers, ..Path::default() };
         self.core_leg(src, protocol, true, &mut path)?;
         self.core_leg(dst, protocol, false, &mut path)?;
         Ok(path)
@@ -2241,6 +2510,7 @@ impl MemoryGraph {
         if !(bytes_per_s >= 0.0) {
             return Err(format!("edge {edge}: capacity must be >= 0"));
         }
+        self.check_nic_edge_live(edge)?;
         self.flows.set_capacity(edge, bytes_per_s);
         Ok(())
     }
@@ -2257,6 +2527,12 @@ impl MemoryGraph {
         cap_bytes_per_s: Option<f64>,
         now: f64,
     ) -> Result<(), String> {
+        for w in path.pp_workers.into_iter().flatten() {
+            self.check_gpu(w)?;
+        }
+        for &edge in &path.edges {
+            self.check_nic_edge_live(edge)?;
+        }
         self.flows.try_submit_capped(
             id.to_string(),
             Owner::External,
@@ -2266,6 +2542,13 @@ impl MemoryGraph {
             cap_bytes_per_s,
             now,
         )
+    }
+
+    fn check_nic_edge_live(&self, edge: EdgeId) -> Result<(), String> {
+        if self.dead_pp_nic_edges.contains(&edge) {
+            return Err(format!("NIC edge {edge} belongs to a dead PP node"));
+        }
+        Ok(())
     }
 
     /// SPOTLAB: patch 4. Abandon the driver flow `id`; an error if no such
@@ -3236,6 +3519,38 @@ bandwidth = 900
             let edge = g.stores()[0].throughput_edge.unwrap();
             assert_eq!(g.flows().edges()[edge].capacity, expected);
         }
+    }
+
+    #[test]
+    fn mixed_cluster_store_counts_warm_and_runtime_pp_nodes_the_same() {
+        let mut legacy = cluster(&["pool"], 1, 1, 1);
+        legacy.hardware.memory = Some(toml::from_str(CLUSTER_MEM).unwrap());
+        let mut pp = cluster(&[], 2, 1, 1);
+        pp.hardware.memory = Some(toml::from_str("[nic]\nbandwidth = 100").unwrap());
+        let build = |pp: &ClusterSpec| {
+            MemoryGraph::build_with_pp(&[(&legacy, None), (pp, Some(2))], 1, Arc::new(|_| 10), None)
+                .unwrap()
+        };
+        let bandwidth = |graph: &MemoryGraph| {
+            graph.flows().edges()[graph.stores()[0].throughput_edge.unwrap()].capacity
+        };
+        let warm = build(&pp);
+        pp.num_workers = 1;
+        let mut runtime = build(&pp);
+        let nic = pp.hardware.memory.as_ref().unwrap().nic.as_ref().unwrap();
+        let a = runtime.reserve_pp_node(1, nic);
+        let b = runtime.reserve_pp_node(1, nic);
+        assert_eq!(bandwidth(&runtime), 30.0);
+        let worker = runtime.attach_pp_worker(&pp, &[a, b]);
+        assert_eq!(bandwidth(&warm), 50.0);
+        assert_eq!(bandwidth(&runtime), bandwidth(&warm));
+
+        runtime.retire_worker(worker);
+        runtime.end_pp_node(b).unwrap();
+        assert_eq!(bandwidth(&runtime), 40.0);
+        let c = runtime.reserve_pp_node(1, nic);
+        runtime.attach_pp_worker(&pp, &[a, c]);
+        assert_eq!(bandwidth(&runtime), bandwidth(&warm));
     }
 
     #[test]

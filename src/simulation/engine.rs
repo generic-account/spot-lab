@@ -126,21 +126,25 @@ pub(crate) struct Worker {
 
 impl Worker {
     /// `graph` is the topology's KV memory graph and `global_id` this
-    /// worker's id in it; the manager is attached to the graph only when
-    /// the worker has tiers there. A DP-attention rank gets `1 / ranks` of
-    /// the replica's KV capacity and the replica-wide compute engine.
+    /// worker's id in it. The manager attaches to the graph when the worker
+    /// has tiers there. A DP-attention rank gets `1 / ranks` of the
+    /// replica's KV capacity and the replica-wide compute engine. PP uses
+    /// a private HBM manager with the supplied logical KV byte budget.
     pub fn new(
         cluster: &ClusterSpec,
         model: ModelSpec,
         scheduler_config: SchedulerConfig,
-        graph: &SharedMemoryGraph,
+        graph: Option<&SharedMemoryGraph>,
         global_id: usize,
         rank: usize,
         ranks: usize,
     ) -> Result<Self, String> {
-        let kv_capacity = cluster
-            .kv_cache_capacity(&scheduler_config, cluster.resident_weight_bytes(&model))
-            / ranks.max(1) as u64;
+        let kv_capacity = if graph.is_some() {
+            cluster.kv_cache_capacity(&scheduler_config, cluster.resident_weight_bytes(&model))
+                / ranks.max(1) as u64
+        } else {
+            scheduler_config.kv_cache_capacity
+        };
 
         // Blocks are the model's content KV per block of tokens (the part
         // that grows for life: full-context layers, compressed history);
@@ -162,8 +166,10 @@ impl Worker {
             scheduler_config.enable_prefix_caching,
         )
         .with_hbm_eviction(policies.hbm_eviction);
-        if graph.lock().unwrap().num_tiers(global_id) > 0 {
-            kv_cache_manager = kv_cache_manager.with_memory(graph.clone(), global_id);
+        if let Some(graph) = graph {
+            if graph.lock().unwrap().num_tiers(global_id) > 0 {
+                kv_cache_manager = kv_cache_manager.with_memory(graph.clone(), global_id);
+            }
         }
         if kv_cache_manager.total_blocks() == 0 {
             return Err(format!(
@@ -237,6 +243,7 @@ impl Worker {
 struct PoolSpec {
     cluster: ClusterSpec,
     scheduler: SchedulerConfig,
+    pp: Option<u32>,
 }
 
 pub(crate) struct WorkerPool {
@@ -512,18 +519,40 @@ impl Topology {
         model: ModelSpec,
         scheduler_config: SchedulerConfig,
     ) -> Result<Self, String> {
-        let memory = MemoryGraph::build(
-            &[&cluster],
+        Self::aggregated_with_pp(cluster, model, scheduler_config, None)
+    }
+
+    /// Build an explicitly configured PP pool, including when `stages == 1`.
+    /// Supply logical KV capacity in `scheduler_config.kv_cache_capacity`
+    /// and fixture timing in `cluster.pricer` or `cluster.step_cost`.
+    pub fn aggregated_pp(
+        cluster: ClusterSpec,
+        model: ModelSpec,
+        scheduler_config: SchedulerConfig,
+        stages: u32,
+    ) -> Result<Self, String> {
+        Self::aggregated_with_pp(cluster, model, scheduler_config, Some(stages))
+    }
+
+    fn aggregated_with_pp(
+        cluster: ClusterSpec,
+        model: ModelSpec,
+        scheduler_config: SchedulerConfig,
+        pp: Option<u32>,
+    ) -> Result<Self, String> {
+        let memory = MemoryGraph::build_with_pp(
+            &[(&cluster, pp)],
             scheduler_config.block_size,
             KVCacheManager::content_curve(&model, scheduler_config.block_size),
             None,
         )?
         .shared_handle();
-        let workers = Self::build_pool(&cluster, &model, &scheduler_config, &memory, 0)?;
         let spec = PoolSpec {
             cluster,
             scheduler: scheduler_config,
+            pp,
         };
+        let workers = Self::build_pool(&spec, &model, &memory, 0)?;
         let pool = WorkerPool::new(workers, spec, &memory.lock().unwrap());
         Ok(Self::new(
             vec![pool],
@@ -560,13 +589,14 @@ impl Topology {
 
     /// The workers of one pool, numbered `first_id..` in the memory graph.
     fn build_pool(
-        cluster: &ClusterSpec,
+        spec: &PoolSpec,
         model: &ModelSpec,
-        scheduler_config: &SchedulerConfig,
         memory: &SharedMemoryGraph,
         first_id: usize,
     ) -> Result<Vec<Worker>, String> {
+        let cluster = &spec.cluster;
         cluster.step_cost.validate()?;
+        let memory = spec.pp.is_none().then_some(memory);
         let n = cluster.num_workers.max(1) as usize;
         let ranks = cluster.kv_ranks() as usize;
         let mut workers = Vec::with_capacity(n * ranks);
@@ -575,7 +605,7 @@ impl Topology {
                 workers.push(Worker::new(
                     cluster,
                     model.clone(),
-                    scheduler_config.clone(),
+                    spec.scheduler.clone(),
                     memory,
                     first_id + w * ranks + r,
                     r,
@@ -604,6 +634,21 @@ impl Topology {
         prefill_scheduler: SchedulerConfig,
         decode_scheduler: SchedulerConfig,
     ) -> Result<Self, String> {
+        Self::from_disagg_per_pool_with_pp(
+            topology, model, prefill_scheduler, decode_scheduler, [None, None],
+        )
+    }
+
+    /// Use `Some(stages)` to configure PP separately for prefill and decode.
+    /// Scheduler capacity and fixture timing use the same inputs as
+    /// [`Self::aggregated_pp`].
+    pub fn from_disagg_per_pool_with_pp(
+        topology: &DisaggTopology,
+        model: ModelSpec,
+        prefill_scheduler: SchedulerConfig,
+        decode_scheduler: SchedulerConfig,
+        [prefill_pp, decode_pp]: [Option<u32>; 2],
+    ) -> Result<Self, String> {
         if prefill_scheduler.block_size != decode_scheduler.block_size {
             return Err(format!(
                 "prefill and decode block_size differ ({} vs {})",
@@ -611,23 +656,26 @@ impl Topology {
             ));
         }
         let block_size = prefill_scheduler.block_size;
-        let memory = MemoryGraph::build(
-            &[&topology.prefill, &topology.decode],
+        let memory = MemoryGraph::build_with_pp(
+            &[(&topology.prefill, prefill_pp), (&topology.decode, decode_pp)],
             block_size,
             KVCacheManager::content_curve(&model, block_size),
             topology.kv_link_bw,
         )?
         .shared_handle();
         let p_count = topology.prefill.graph_workers().0;
-        let p_workers =
-            Self::build_pool(&topology.prefill, &model, &prefill_scheduler, &memory, 0)?;
-        let d_workers = Self::build_pool(
-            &topology.decode,
-            &model,
-            &decode_scheduler,
-            &memory,
-            p_count,
-        )?;
+        let prefill = PoolSpec {
+            cluster: topology.prefill.clone(),
+            scheduler: prefill_scheduler,
+            pp: prefill_pp,
+        };
+        let decode = PoolSpec {
+            cluster: topology.decode.clone(),
+            scheduler: decode_scheduler,
+            pp: decode_pp,
+        };
+        let p_workers = Self::build_pool(&prefill, &model, &memory, 0)?;
+        let d_workers = Self::build_pool(&decode, &model, &memory, p_count)?;
         // Every hand-off route must exist up front (a missing NIC template
         // and no `kv_link_bw` is a config error, not a run-time one).
         let pools = {
@@ -638,13 +686,9 @@ impl Topology {
                     g.handoff_path(p, p_count + d)?;
                 }
             }
-            let spec = |cluster: &ClusterSpec, scheduler: SchedulerConfig| PoolSpec {
-                cluster: cluster.clone(),
-                scheduler,
-            };
             vec![
-                WorkerPool::new(p_workers, spec(&topology.prefill, prefill_scheduler), &g),
-                WorkerPool::new(d_workers, spec(&topology.decode, decode_scheduler), &g),
+                WorkerPool::new(p_workers, prefill, &g),
+                WorkerPool::new(d_workers, decode, &g),
             ]
         };
         Ok(Self::new(
@@ -1109,7 +1153,7 @@ struct PendingPass {
 /// SPOTLAB: patch 3. Where [`Engine::add_worker_at`] puts a new replica's
 /// GPUs in the memory graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Placement {
+pub enum Placement<'a> {
     /// An unallocated node (one instance per node: a freshly
     /// launched instance). A replica wider than a node spills onto further
     /// fresh nodes, as [`Engine::add_worker`] would.
@@ -1117,6 +1161,8 @@ pub enum Placement {
     /// Node `n`, reserved for this pool or holding one of its live workers.
     /// It must have no workers from other pools and room for every rank.
     Node(usize),
+    /// Ordered live nodes of a configured PP pool, one free stage each.
+    MemberNodes(&'a [usize]),
 }
 
 pub struct Engine {
@@ -1525,6 +1571,9 @@ impl Engine {
             .pools
             .get(pool)
             .ok_or_else(|| format!("no pool {pool}"))?;
+        if p.spec.pp.is_some() {
+            return Err(format!("PP pool {pool} requires explicit member-node placement"));
+        }
         let start = p.last_node;
         // An empty pool's initial placement hint can predate a node reservation.
         let start = (start.1 != 0 || !self.reserved_nodes.contains_key(&start.0)).then_some(start);
@@ -1532,16 +1581,28 @@ impl Engine {
     }
 
     /// Reserve a node with the pool's NIC. Its [`Endpoint::Node`] can send and receive
-    /// flows immediately, and workers can be attached later using `Placement::Node`.
+    /// flows immediately. Attach through `Placement::MemberNodes` on PP pools
+    /// and `Placement::Node` on legacy pools.
     pub fn reserve_node(&mut self, pool: PoolId) -> Result<usize, String> {
         let p = self.topology.pools.get(pool).ok_or_else(|| format!("no pool {pool}"))?;
         let nic = p.spec.cluster.hardware.memory
             .as_ref()
             .and_then(|t| t.nic.as_ref())
             .ok_or_else(|| format!("pool {pool} has no NIC template"))?;
-        let node = self.topology.memory.lock().unwrap().add_nic_node(nic);
+        let mut graph = self.topology.memory.lock().unwrap();
+        if p.spec.pp.is_some() {
+            return Ok(graph.reserve_pp_node(pool, nic));
+        }
+        let node = graph.add_nic_node(nic);
         self.reserved_nodes.insert(node, pool);
         Ok(node)
+    }
+
+    /// End the physical instance on a PP node. The caller cancels incident
+    /// transfers and retires its worker first. The node ID and NIC accounting
+    /// remain available, and subsequent routes or capacity updates fail.
+    pub fn end_pp_node(&mut self, node: usize) -> Result<(), String> {
+        self.topology.memory.lock().unwrap().end_pp_node(node)
     }
 
     /// SPOTLAB: patch 3. [`Self::add_worker`] with explicit placement and an
@@ -1550,12 +1611,11 @@ impl Engine {
     /// now, if that has passed), and `None` leaves it
     /// [`WorkerState::Starting`] — no work, invisible to routers — until
     /// [`Self::join_worker_at`] schedules the join. Errors on an unknown
-    /// pool, or a `Node(n)` that is not this pool's or has too few free
-    /// GPUs; nothing is added then.
+    /// pool or an invalid placement.
     pub fn add_worker_at(
         &mut self,
         pool: PoolId,
-        placement: Placement,
+        placement: Placement<'_>,
         ready_at: Option<f64>,
     ) -> Result<WorkerId, String> {
         let p = self
@@ -1563,7 +1623,31 @@ impl Engine {
             .pools
             .get(pool)
             .ok_or_else(|| format!("no pool {pool}"))?;
+        if let Some(stages) = p.spec.pp {
+            let Placement::MemberNodes(nodes) = placement else {
+                return Err(format!("PP pool {pool} requires explicit member-node placement"));
+            };
+            let worker = {
+                let mut graph = self.topology.memory.lock().unwrap();
+                graph.validate_pp_placement(pool, stages, nodes)?;
+                let worker = Worker::new(
+                    &p.spec.cluster,
+                    self.topology.model.clone(),
+                    p.spec.scheduler.clone(),
+                    None,
+                    graph.num_workers(),
+                    0,
+                    1,
+                )?;
+                graph.attach_pp_worker(&p.spec.cluster, nodes);
+                worker
+            };
+            return Ok(self.register_starting_workers(pool, vec![worker], None, ready_at));
+        }
         let start = match placement {
+            Placement::MemberNodes(_) => {
+                return Err(format!("pool {pool} is not configured for PP"));
+            }
             Placement::FreshNode => None,
             Placement::Node(n) => {
                 let ranks = p.spec.cluster.kv_ranks().max(1) as usize;
@@ -2011,7 +2095,6 @@ impl Engine {
         let spec = p.spec.clone();
         let ranks = spec.cluster.kv_ranks().max(1) as usize;
         let per_node = spec.cluster.graph_workers_per_node();
-        let last_node = p.last_node;
         let mut placement = match start {
             Some(start) => start,
             None => (self.topology.memory.lock().unwrap().next_node(), 0),
@@ -2066,17 +2149,13 @@ impl Engine {
                 &spec.cluster,
                 self.topology.model.clone(),
                 spec.scheduler.clone(),
-                &self.topology.memory,
+                Some(&self.topology.memory),
                 gid,
                 rank,
                 ranks,
             );
             match built {
-                Ok(mut w) => {
-                    w.state = WorkerState::Starting;
-                    w.joined = false;
-                    workers.push(w);
-                }
+                Ok(w) => workers.push(w),
                 Err(e) => {
                     let mut g = self.topology.memory.lock().unwrap();
                     for &gid in &gids {
@@ -2086,6 +2165,18 @@ impl Engine {
                 }
             }
         }
+        Ok(self.register_starting_workers(pool, workers, Some(placement), ready_at))
+    }
+
+    fn register_starting_workers(
+        &mut self,
+        pool: PoolId,
+        workers: Vec<Worker>,
+        last_placement: Option<(usize, usize)>,
+        ready_at: Option<f64>,
+    ) -> WorkerId {
+        let role = self.topology.role_for_pool(pool);
+        let ranks = workers.len();
         let id = workers[0].id();
         let p = &mut self.topology.pools[pool];
         let kv_events = p.router.wants_kv_events();
@@ -2096,6 +2187,8 @@ impl Engine {
             .as_ref()
             .map_or((0, 0), |s| (s.config().gamma, s.lookahead()));
         for mut w in workers {
+            w.state = WorkerState::Starting;
+            w.joined = false;
             w.scheduler.kv_cache_manager_mut().set_kv_events(kv_events);
             w.scheduler.set_speculation(spec.0, spec.1);
             self.topology.slot_of.insert(w.id(), (pool, p.slots.len()));
@@ -2112,7 +2205,7 @@ impl Engine {
         p.groups.push((first..first + ranks).collect());
         // SPOTLAB: patch 3. Only a placement at or past the pool's newest
         // node moves it (`add_worker` alone always does).
-        if placement.0 >= last_node.0 {
+        if let Some(placement) = last_placement.filter(|placement| placement.0 >= p.last_node.0) {
             p.last_node = placement;
         }
         if let Some(ready_at) = ready_at {
@@ -2124,7 +2217,7 @@ impl Engine {
                 },
             );
         }
-        Ok(id)
+        id
     }
 
     /// Stop routing new requests to the replica `worker` names (any of its
@@ -4725,6 +4818,182 @@ mod tests {
             }
         }
         iters
+    }
+
+    fn pp_fixture() -> (ClusterSpec, ModelSpec, SchedulerConfig) {
+        let (mut cluster, model, mut scheduler) = cluster(2, false);
+        cluster.hardware.fabric.as_mut().unwrap().gpus_per_node = 2;
+        cluster.hardware.memory = Some(
+            toml::from_str(
+                "[nic]\nbandwidth = 1e9\ndefault_protocol = 'ip'\nhandoff_protocol = 'ip'\n[nic.protocols]\nip = 5e8\n",
+            )
+            .unwrap(),
+        );
+        scheduler.kv_cache_capacity =
+            64 * KVCacheManager::content_curve(&model, scheduler.block_size)(scheduler.block_size);
+        (cluster, model, scheduler)
+    }
+
+    #[test]
+    fn pp_warm_nodes_are_ordered_and_disjoint_from_the_next_pool() {
+        let (mut prefill, model, scheduler) = pp_fixture();
+        prefill.num_workers = 2;
+        let mut decode = prefill.clone();
+        decode.num_workers = 1;
+        let topology = Topology::from_disagg_per_pool_with_pp(
+            &DisaggTopology { prefill, decode, kv_link_bw: Some(1e9) },
+            model,
+            scheduler.clone(),
+            scheduler,
+            [Some(2), None],
+        )
+        .unwrap();
+        let engine = Engine::new(topology);
+        assert_eq!(engine.worker_gpus(WorkerId(0)), Some(4));
+        assert_eq!(engine.worker_gpus(WorkerId(2)), Some(2));
+        let graph = engine.memory().lock().unwrap();
+        assert_eq!(graph.num_workers(), 3);
+        assert_eq!(graph.member_nodes(0), Some([0, 1].as_slice()));
+        assert_eq!(graph.member_nodes(1), Some([2, 3].as_slice()));
+        assert_eq!(graph.member_nodes(2), Some([4].as_slice()));
+        assert_eq!(graph.node_of(1), 2);
+        assert_eq!(graph.next_node(), 5);
+        assert!((0..5).all(|node| graph.nic(node).is_some()));
+        assert!((0..4).all(|node| graph.pp_node_live(node) == Some(true)));
+        assert_eq!(graph.pp_node_live(4), None);
+    }
+
+    #[test]
+    fn pp_retired_worker_releases_live_members_for_reattachment() {
+        let (cluster, model, scheduler) = pp_fixture();
+        let mut engine = Engine::new(Topology::aggregated_pp(cluster, model, scheduler, 2).unwrap());
+        assert!(engine.end_pp_node(1).is_err());
+        engine.kill_worker(0, WorkerId(0)).unwrap();
+        assert_eq!(engine.memory().lock().unwrap().pp_node_live(1), Some(true));
+        let replacement = engine.reserve_node(0).unwrap();
+        assert_eq!(replacement, 2);
+        let worker = engine
+            .add_worker_at(0, Placement::MemberNodes(&[replacement, 1]), None)
+            .unwrap();
+        assert_eq!(engine.worker_state(worker), Some(WorkerState::Starting));
+        let graph = engine.memory().lock().unwrap();
+        assert_eq!(graph.member_nodes(0), Some([0, 1].as_slice()));
+        assert_eq!(graph.member_nodes(worker.0 as usize), Some([2, 1].as_slice()));
+    }
+
+    #[test]
+    fn pp_dead_nodes_reject_placement_routes_and_stale_nic_edges() {
+        let (cluster, model, scheduler) = pp_fixture();
+        let topology = Topology::from_disagg_per_pool_with_pp(
+            &DisaggTopology { prefill: cluster.clone(), decode: cluster, kv_link_bw: Some(1e9) },
+            model,
+            scheduler.clone(),
+            scheduler,
+            [Some(2), Some(1)],
+        )
+        .unwrap();
+        let mut engine = Engine::new(topology);
+        let (dead_node_path, survivor_path, cached_src, cached_dst, tx) = {
+            let mut graph = engine.memory().lock().unwrap();
+            graph.migration_path(0, 1).unwrap();
+            (
+                graph.path(&Endpoint::Node(1), &Endpoint::Network).unwrap(),
+                graph.path(&Endpoint::Node(0), &Endpoint::Network).unwrap(),
+                graph.path(&Endpoint::Gpu(0), &Endpoint::Network).unwrap(),
+                graph.path(&Endpoint::Network, &Endpoint::Gpu(0)).unwrap(),
+                graph.nic(1).unwrap().tx.total,
+            )
+        };
+        assert_eq!(survivor_path.edges, cached_src.edges);
+        engine.kill_worker(0, WorkerId(0)).unwrap();
+        {
+            let mut graph = engine.memory().lock().unwrap();
+            assert!(graph.submit_external("retired", cached_src.clone(), 1, None, 0.0).is_err());
+        }
+        engine.end_pp_node(1).unwrap();
+        let error = engine
+            .add_worker_at(0, Placement::MemberNodes(&[0, 1]), None)
+            .unwrap_err();
+        assert!(error.contains("dead"), "{error}");
+        assert!(engine.set_edge_capacity(tx, 1e9).is_err());
+        let mut graph = engine.memory().lock().unwrap();
+        assert_eq!(graph.pp_node_live(1), Some(false));
+        assert_eq!(graph.next_node(), 3);
+        assert_eq!(graph.nic(1).unwrap().tx.total, tx);
+        assert!(graph.estimate_flow(&Endpoint::Network, &Endpoint::Node(1), 1, None).is_err());
+        assert!(graph.submit_external("dead-node", dead_node_path, 1, None, 0.0).is_err());
+        assert!(graph.submit_external("stale-src", cached_src, 1, None, 0.0).is_err());
+        assert!(graph.submit_external("stale-dst", cached_dst, 1, None, 0.0).is_err());
+        graph.submit_external("survivor", survivor_path, 1, None, 0.0).unwrap();
+        assert!(graph.submit_handoff("handoff", 0, 1, 1, 0.0).is_err());
+        assert!(graph.submit_migration("migration", 0, 1, 1, 0.0, None, 0.0).is_err());
+        assert!(graph.estimate_handoff(0, 1, 1).is_err());
+        assert!(graph.estimate_migration(0, 1, 1, None, None).is_err());
+    }
+
+    #[test]
+    fn pp_invalid_placement_does_not_consume_workers_nodes_or_events() {
+        let (cluster, model, scheduler) = pp_fixture();
+        let mut engine = Engine::new(
+            Topology::from_disagg_per_pool_with_pp(
+                &DisaggTopology { prefill: cluster.clone(), decode: cluster, kv_link_bw: Some(1e9) },
+                model,
+                scheduler.clone(),
+                scheduler,
+                [Some(2), Some(1)],
+            )
+            .unwrap(),
+        );
+        let a = engine.reserve_node(0).unwrap();
+        let b = engine.reserve_node(0).unwrap();
+        let foreign = engine.reserve_node(1).unwrap();
+        let graph_size = |engine: &Engine| {
+            let graph = engine.memory().lock().unwrap();
+            (graph.num_workers(), graph.next_node(), graph.flows().edges().len())
+        };
+        let before = graph_size(&engine);
+        for nodes in [&[a][..], &[a, a], &[a, 1], &[a, foreign], &[a, foreign + 1]] {
+            assert!(engine.add_worker_at(0, Placement::MemberNodes(nodes), Some(5.0)).is_err());
+            assert_eq!(graph_size(&engine), before);
+            assert_eq!(engine.pool_members(0), [(WorkerId(0), WorkerState::Active)]);
+            assert!(engine.events.is_empty());
+        }
+        assert_eq!(
+            engine.add_worker_at(0, Placement::MemberNodes(&[a, b]), None).unwrap(),
+            WorkerId(2),
+        );
+        assert_eq!(
+            engine.add_worker_at(1, Placement::MemberNodes(&[foreign]), None).unwrap(),
+            WorkerId(3),
+        );
+        assert_eq!(engine.worker_gpus(WorkerId(3)), Some(2));
+    }
+
+    #[test]
+    fn pp_fixture_preserves_explicit_kv_and_fixed_pricer_on_attach() {
+        #[derive(Debug)]
+        struct Fixed;
+        impl crate::compute::StepPricer for Fixed {
+            fn step_time_s(&self, _: &[crate::compute::RankBatch]) -> Result<f64, String> {
+                Ok(0.125)
+            }
+        }
+        let (mut cluster, model, scheduler) = pp_fixture();
+        cluster.pricer = Some(std::sync::Arc::new(Fixed));
+        let mut engine = Engine::new(Topology::aggregated_pp(cluster, model, scheduler, 2).unwrap());
+        let slots = |engine: &Engine, slot| {
+            engine.topology.pools[0].worker(slot).scheduler.kv_cache_manager().total_blocks()
+        };
+        assert_eq!(slots(&engine, 0), 64);
+        engine.kill_worker(0, WorkerId(0)).unwrap();
+        let worker = engine.add_worker_at(0, Placement::MemberNodes(&[1, 0]), None).unwrap();
+        assert_eq!(slots(&engine, 1), 64);
+        engine.join_worker_at(worker, 0.0).unwrap();
+        run(&mut engine);
+        engine.submit(Request::new("pp-fixture".into(), 0, 0.0, 16, 1));
+        let iterations = run(&mut engine);
+        assert_eq!(iterations.len(), 1);
+        assert_eq!(iterations[0].iteration_time, 0.125);
     }
 
     #[test]
