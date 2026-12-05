@@ -85,10 +85,6 @@ impl Scheduler {
         self.pp = Some(PpState::default());
     }
 
-    pub(crate) fn is_pp(&self) -> bool {
-        self.pp.is_some()
-    }
-
     fn pp_pins(&self, r: &Request) -> u32 {
         self.pp
             .as_ref()

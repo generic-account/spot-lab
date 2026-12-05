@@ -27,6 +27,10 @@ pub type PoolId = usize;
 
 // SPOTLAB: patch 8
 mod migration;
+// SPOTLAB: PP (docs/design/pp.md §3.2).
+mod pp_stage;
+pub use pp_stage::PpTiming;
+use pp_stage::{PpPipe, PpStart};
 pub use migration::{
     MigrationAbortReason, MigrationConfig, MigrationEvent, MigrationEventKind, MigrationMode,
     HeldRequest, MigrationRefused,
@@ -122,6 +126,8 @@ pub(crate) struct Worker {
     /// A DP replica leader's passes left in a long prompt's decode interval
     /// (`SchedulerConfig::long_prefill_decode_interval`): no rank prefills.
     defer_passes: u32,
+    /// SPOTLAB: PP. The stage pipeline of a PP worker with P > 1.
+    pp: Option<PpPipe>,
 }
 
 impl Worker {
@@ -222,6 +228,7 @@ impl Worker {
             overlap_first_tokens: Vec::new(),
             delay_passes: 0,
             defer_passes: 0,
+            pp: None,
         })
     }
 
@@ -244,6 +251,19 @@ struct PoolSpec {
     cluster: ClusterSpec,
     scheduler: SchedulerConfig,
     pp: Option<u32>,
+    /// SPOTLAB: PP. Stage timing of a PP pool with P > 1, installed on every
+    /// worker built from this spec (warm or reattached).
+    pp_timing: Option<PpTiming>,
+}
+
+impl PoolSpec {
+    /// Make `w` a pipelined worker if this pool has stage timing.
+    fn install_pp(&self, w: &mut Worker) {
+        if let Some(t) = &self.pp_timing {
+            w.scheduler.enable_pp();
+            w.pp = Some(PpPipe::new(t.clone()));
+        }
+    }
 }
 
 pub(crate) struct WorkerPool {
@@ -551,6 +571,7 @@ impl Topology {
             cluster,
             scheduler: scheduler_config,
             pp,
+            pp_timing: None,
         };
         let workers = Self::build_pool(&spec, &model, &memory, 0)?;
         let pool = WorkerPool::new(workers, spec, &memory.lock().unwrap());
@@ -670,11 +691,13 @@ impl Topology {
             cluster: topology.prefill.clone(),
             scheduler: prefill_scheduler,
             pp: prefill_pp,
+            pp_timing: None,
         };
         let decode = PoolSpec {
             cluster: topology.decode.clone(),
             scheduler: decode_scheduler,
             pp: decode_pp,
+            pp_timing: None,
         };
         let p_workers = Self::build_pool(&prefill, &model, &memory, 0)?;
         let p_count = p_workers.len();
@@ -747,6 +770,43 @@ impl Topology {
         self.pools.len()
     }
 
+    /// SPOTLAB: PP. Give configured PP pool `pool` (P > 1) its stage timing
+    /// (docs/design/pp.md §3.2): its workers, warm and attached later, run
+    /// the stage-event pipeline over one logical KV space. P = 1 pools keep
+    /// the legacy pass timing.
+    pub fn with_pp_timing(mut self, pool: PoolId, timing: PpTiming) -> Result<Self, String> {
+        timing.validate()?;
+        let p = self
+            .pools
+            .get_mut(pool)
+            .ok_or_else(|| format!("no pool {pool}"))?;
+        if p.spec.pp != Some(timing.stages) {
+            return Err(format!(
+                "pool {pool} is configured for PP width {:?}, timing for {}",
+                p.spec.pp, timing.stages
+            ));
+        }
+        let sched = &p.spec.scheduler;
+        if !sched.enable_chunked_prefill || sched.balance_set.is_some() || sched.enable_preemption_free {
+            return Err("PP pools with more than one stage need chunked prefill, no balance \
+                        set and no preemption-free admission"
+                .into());
+        }
+        if sched.policy != crate::scheduler::SchedulingPolicy::FCFS {
+            return Err("PP pools with more than one stage schedule FCFS".into());
+        }
+        if p.spec.cluster.parallel.dp_attention {
+            return Err("PP pools do not support DP-attention".into());
+        }
+        sched.pipeline.validate(sched.max_num_batched_tokens)?;
+        p.spec.pp_timing = Some(timing);
+        let spec = p.spec.clone();
+        for w in p.slots.iter_mut().flatten() {
+            spec.install_pp(w);
+        }
+        Ok(self)
+    }
+
     /// The pool arrivals enter: the aggregated pool, or the prefill pool.
     pub fn entry_pool(&self) -> PoolId {
         match self.roles {
@@ -791,6 +851,28 @@ enum EventKind {
     PpBatchStart {
         pool: PoolId,
         worker: usize,
+    },
+    /// SPOTLAB: PP. A released hop intent: start the hop of batch `seq`
+    /// out of stage `boundary` at the settled NIC caps.
+    PpHopStart {
+        pool: PoolId,
+        worker: usize,
+        seq: u64,
+        boundary: usize,
+    },
+    /// SPOTLAB: PP. Stage `stage` finished computing batch `seq`.
+    PpStageDone {
+        pool: PoolId,
+        worker: usize,
+        seq: u64,
+        stage: usize,
+    },
+    /// SPOTLAB: PP. The hop of batch `seq` out of stage `boundary` finished.
+    PpHopDone {
+        pool: PoolId,
+        worker: usize,
+        seq: u64,
+        boundary: usize,
     },
     /// The next transfer on the memory graph (a hand-off or a tier
     /// promotion) is due to complete under the rates in force when it was
@@ -1198,7 +1280,7 @@ pub struct Engine {
     /// worker is currently scheduled in the queue.
     worker_busy: Vec<Vec<bool>>,
     /// PP evaluations eligible after the current time's queued events.
-    pp_batch_starts: VecDeque<(PoolId, usize)>,
+    pp_batch_starts: VecDeque<PpStart>,
     /// Per worker: the time of its armed `PrefetchDue` event, if any.
     prefetch_armed: Vec<Vec<Option<f64>>>,
     /// Hand-off transfers started, bytes moved, and bytes skipped because
@@ -1651,7 +1733,7 @@ impl Engine {
             let worker = {
                 let mut graph = self.topology.memory.lock().unwrap();
                 graph.validate_pp_placement(pool, stages, nodes)?;
-                let worker = Worker::new(
+                let mut worker = Worker::new(
                     &p.spec.cluster,
                     self.topology.model.clone(),
                     p.spec.scheduler.clone(),
@@ -1660,6 +1742,7 @@ impl Engine {
                     0,
                     1,
                 )?;
+                p.spec.install_pp(&mut worker);
                 graph.attach_pp_worker(&p.spec.cluster, nodes);
                 worker
             };
@@ -1882,6 +1965,17 @@ impl Engine {
             Held::Staging => CancelLocation::Staging,
             Held::Refused => CancelLocation::Refused,
         };
+        // SPOTLAB: PP. A pipelined worker drops the attempt now: its
+        // in-flight entries keep their timing and KV pins but commit nothing.
+        if held == Held::Running && self.topology.pools[pool].worker(slot).pp.is_some() {
+            let w = self.topology.pools[pool].worker_mut(slot);
+            w.scheduler
+                .pp_cancel_running(id)
+                .ok_or_else(|| format!("request {id} could not be removed"))?;
+            self.forget_removed_id(pool, slot, id, true, true);
+            self.check_draining();
+            return Ok(CancelOutcome::Removed(location));
+        }
         if matches!(held, Held::Running | Held::Promoting) {
             self.cancelling.insert(id.to_string(), Some((pool, slot)));
             // The pass in flight never commits for it.
@@ -1952,8 +2046,18 @@ impl Engine {
         wake: bool,
         cancelled: bool,
     ) {
+        self.forget_removed_id(pool, slot, &req.request_id, wake, cancelled);
+    }
+
+    fn forget_removed_id(
+        &mut self,
+        pool: PoolId,
+        slot: usize,
+        id: &str,
+        wake: bool,
+        cancelled: bool,
+    ) {
         let now = self.current_time;
-        let id = &req.request_id;
         let p = &mut self.topology.pools[pool];
         let w = p.worker_mut(slot);
         let rank = w.id();
@@ -1969,7 +2073,7 @@ impl Engine {
             self.maybe_wake_worker(pool, slot, now);
         }
         if cancelled {
-            self.cancelled.push(id.clone());
+            self.cancelled.push(id.to_string());
         }
     }
 
@@ -2465,6 +2569,8 @@ impl Engine {
             let w = p.worker(m);
             let gid = w.global_id;
             w.scheduler.is_drained()
+                // SPOTLAB: PP. No submitted batch in flight.
+                && w.pp.as_ref().is_none_or(|p| p.in_flight() == 0)
                 // SPOTLAB: patch 8. Its KV is still being copied out.
                 && !self.mig.frozen_from(w.id())
                 && !(decode && self.parked.values().any(|&(_, s)| s == m))
@@ -2558,12 +2664,15 @@ impl Engine {
             | EventKind::PpBatchStart { pool: p, worker: w }
             | EventKind::PrefetchDue { pool: p, worker: w }
             | EventKind::WorkerJoin { pool: p, worker: w }
-            | EventKind::WorkerRetire { pool: p, worker: w } => *p != pool || !members.contains(w),
+            | EventKind::WorkerRetire { pool: p, worker: w }
+            | EventKind::PpHopStart { pool: p, worker: w, .. }
+            | EventKind::PpStageDone { pool: p, worker: w, .. }
+            | EventKind::PpHopDone { pool: p, worker: w, .. } => *p != pool || !members.contains(w),
             EventKind::HandoffStart(id) => !handoffs.contains(id),
             EventKind::FlowDrain { .. } => false,
             _ => true,
         });
-        self.pp_batch_starts.retain(|&(p, w)| p != pool || w != leader);
+        self.pp_batch_starts.retain(|s| !s.on(pool, leader));
         self.flow_due = None;
         (id, preemptions)
     }
@@ -3091,6 +3200,22 @@ impl Engine {
                     ..StepOutcome::new(now, StepKind::Iteration)
                 }
             }
+            EventKind::PpHopStart { pool, worker, seq, boundary } => {
+                self.pp_start_hop(pool, worker, seq, boundary)?;
+                StepOutcome::new(now, StepKind::Iteration)
+            }
+            EventKind::PpHopDone { pool, worker, seq, boundary } => {
+                self.pp_hop_done(pool, worker, seq, boundary);
+                StepOutcome::new(now, StepKind::Iteration)
+            }
+            EventKind::PpStageDone { pool, worker, seq, stage } => {
+                let (iteration, completions) = self.pp_stage_done(pool, worker, seq, stage);
+                StepOutcome {
+                    iteration,
+                    completions,
+                    ..StepOutcome::new(now, StepKind::Iteration)
+                }
+            }
             EventKind::FlowDrain { generation } => {
                 if generation == self.flow_generation {
                     self.flow_due = None;
@@ -3420,6 +3545,11 @@ impl Engine {
     /// Wake `worker`'s lockstep group (through its leader) at `when`,
     /// unless it is already busy or armed.
     fn maybe_wake_worker(&mut self, pool: PoolId, worker: usize, when: f64) {
+        // SPOTLAB: PP. A pipelined worker queues a formation intent.
+        if self.topology.pools[pool].worker(worker).pp.is_some() {
+            self.pp_wake(pool, worker);
+            return;
+        }
         let leader = self.topology.pools[pool].leader_of(worker);
         if !self.worker_busy[pool][leader] {
             self.worker_busy[pool][leader] = true;
@@ -3440,8 +3570,15 @@ impl Engine {
     /// Release one fixed-timing PP batch evaluation after settling external
     /// events at the current time. Step again before releasing another one.
     pub fn release_pp_batch(&mut self) {
-        if let Some((pool, worker)) = self.pp_batch_starts.pop_front() {
-            self.push(self.current_time, EventKind::PpBatchStart { pool, worker });
+        match self.pp_batch_starts.pop_front() {
+            Some(PpStart::Batch(pool, worker)) => {
+                self.push(self.current_time, EventKind::PpBatchStart { pool, worker })
+            }
+            Some(PpStart::Hop { pool, worker, seq, boundary }) => self.push(
+                self.current_time,
+                EventKind::PpHopStart { pool, worker, seq, boundary },
+            ),
+            None => {}
         }
     }
 
@@ -3455,6 +3592,14 @@ impl Engine {
         // at t=0 when the worker first wakes). Mark idle and re-evaluate.
         self.worker_busy[pool][worker] = false;
         if !self.topology.pools[pool].is_live(worker) {
+            return (None, Vec::new());
+        }
+        // SPOTLAB: PP. A pipelined worker forms batches on its own intents.
+        if self.topology.pools[pool].worker(worker).pp.is_some() {
+            if start {
+                return (None, self.pp_submit(pool, worker));
+            }
+            self.pp_wake(pool, worker);
             return (None, Vec::new());
         }
         let now = self.current_time;
@@ -3492,7 +3637,7 @@ impl Engine {
             let timings = self.finish_worker_requests(pool, role, now, completed);
             self.scratch.group = members;
             self.worker_busy[pool][worker] = true;
-            self.pp_batch_starts.push_back((pool, worker));
+            self.pp_batch_starts.push_back(PpStart::Batch(pool, worker));
             return (None, timings);
         }
 
