@@ -676,6 +676,11 @@ variant = ["bf16", "fp8dyn"]          # registry [models.<id>.variants.<name>]; 
 concurrency = ["vllm_default"]        # + "kv_derived" (sensitivity only)
 ff_rebill = true                      # one failure-free run per serving group, re-billed
 policy_scope = { fix_policies = ["drain@notice", "overprovision_fallback"], except = "headline" }
+# fix_policies entries: a policy label (every policy_params combination of it), the full label
+# with parameters (search3.policy_label(table, params=True), e.g. 'vllm_restart{"pp_detect_s":0.0,...}'),
+# or a table { policy = "vllm_restart", pp_detect_s = 0.0 } matching the label's candidates whose
+# policy_params take those values (a parameter the candidate does not carry matches). Scoping never
+# changes candidate keys; unmatched candidates run at headline cells only.
 shape_screen = { enabled = false }    # §3.6 DEFERRED; only enabled = false is accepted
 pd_pairs = "same_type"                # or [{ prefill = <shape key | table>, decode = ... }]
 spot_fraction_coupling = "same"       # "independent" opt-in (P/D)
@@ -767,7 +772,9 @@ multi_instance = "pp"                 # experiment.v3 only; "none" (default) kee
 [search.aggregated]                   # or [search.prefill] / [search.decode]
 instance_types = ["g6e.2xlarge", "g6e.12xlarge"]
 tp = { default = [1], "g6e.12xlarge" = [4] }   # P > 1 needs TP = the instance's GPUs
-pp = [1, 2, 3, 4]                     # per-role width axis; omitted = [1]; "all" = 1..layer count
+pp = [1, 2, 3, 4]                     # per-role width axis; omitted = [1]; "all" = 1..layer count;
+                                      #   or per type, like tp: { default = [1], "g6e.2xlarge" = [5, 6, 7, 8] }
+                                      #   (a "default" is required; values are lists or "all"; v3 only)
 policy = ["vllm_restart"]             # the only policy that supports configured PP roles
 pp_detect_s = [0.0]                   # optional vllm_restart axes ([search] or every role's table):
 pp_restart_s = [60.0]                 #   pp_detect_s, pp_restart_s >= 0; pp_local_reload_gbps > 0;

@@ -72,10 +72,10 @@ def apply_reduction(cands: List[Candidate], spec: dict, rules: List[dict]) -> Tu
             # Cell-scoped static policy reduction (search-v3 §3.10 lever 2): other policy tables
             # run at headline cells only.
             S3._check_fix_policies(rule, "reduction rule")
-            allowed = set(rule["fix_policies"])
+            allowed = rule["fix_policies"]
             out = []
             for c in keep:
-                if S3.policy_label(c.table) not in allowed and c.scope != "headline":
+                if not any(S3.policy_matches(e, c.table) for e in allowed) and c.scope != "headline":
                     c = copy.copy(c)
                     c.scope = "headline"
                 out.append(c)

@@ -52,6 +52,8 @@ def check_spec(spec: dict) -> bool:
         used += [f"[search.{r}].{k}" for k in V3_ROLE_KEYS if k in search[r]]
         if isinstance(search[r].get("tp"), dict):
             used.append(f"[search.{r}].tp (per-type table)")
+        if isinstance(search[r].get("pp"), dict):
+            used.append(f"[search.{r}].pp (per-type table)")
     tm = spec.get("timing") or {}
     used += [f"[timing].{k}" for k in ("max_num_seqs", "max_batched_tokens") if tm.get(k) == VLLM_DEFAULT]
     if "n_ref_instances" in ((spec.get("runs") or {}).get("long_horizon") or {}):
@@ -91,6 +93,14 @@ def check_spec(spec: dict) -> bool:
             for k, v in tp.items():
                 if not all(isinstance(x, int) and not isinstance(x, bool) for x in as_list(v)):
                     raise SpecError(f"[search.{r}].tp.{k}: a list of integers")
+        ppt = s.get("pp")
+        if isinstance(ppt, dict):
+            if "default" not in ppt:
+                raise SpecError(f"[search.{r}].pp table needs a 'default' list")
+            for k, v in ppt.items():
+                if v != "all" and not all(isinstance(x, int) and not isinstance(x, bool) and x >= 1
+                                          for x in as_list(v)):
+                    raise SpecError(f"[search.{r}].pp.{k}: a list of positive integers or 'all'")
         fl = s.get("fleet")
         if fl is not None:
             if not isinstance(fl, dict) or fl.get("mode") not in FLEET_MODES:
@@ -122,8 +132,21 @@ def check_spec(spec: dict) -> bool:
 
 
 def _check_fix_policies(rule: dict, where: str) -> None:
+    """`{ fix_policies = [...], except = "headline" }`. An entry is a policy label (`"drain@notice"`,
+    every `policy_params` combination of it), the full label with parameters
+    (`policy_label(table, params=True)`), or a table `{ policy = "<label>", <param> = <value>, ... }`
+    that matches the label's candidates whose `policy_params` take those values."""
     if not isinstance(rule.get("fix_policies"), list) or rule.get("except") != "headline":
         raise SpecError(f"{where}: {{ fix_policies = [...], except = 'headline' }}")
+    for e in rule["fix_policies"]:
+        if isinstance(e, str):
+            continue
+        if not isinstance(e, dict) or not isinstance(e.get("policy"), str) or len(e) < 2:
+            raise SpecError(f"{where}: fix_policies entry {e!r}: a policy label or "
+                            "{ policy = '<label>', <param> = <value>, ... }")
+        for k, v in e.items():
+            if k != "policy" and (isinstance(v, (dict, list)) or v is None):
+                raise SpecError(f"{where}: fix_policies entry {e!r}: {k} must be a scalar")
 
 
 def fleet_mode(search: dict, role: str) -> Optional[str]:
@@ -200,11 +223,24 @@ def multi_instance(spec: dict) -> str:
     return str((spec.get("search") or {}).get("multi_instance", "none"))
 
 
-def pp_list(role_spec: dict, ctx: Context, variants: Sequence[str]) -> List[int]:
-    """The per-role `pp` axis under `multi_instance = "pp"` (omitted = [1]); "all" requests every
-    width 1..L, L = the largest decoder layer count over the searched variants. Widths beyond a
-    variant's layer count are rejected per shape (pp_exceeds_layers), not dropped."""
+def pp_values(role_spec: dict, instance_type: str):
+    """The raw `pp` entry for one instance type: a list (or "all"), or the per-type table
+    `{ default = [...], "<type>" = [...] }` resolved like `tp_list` (a static, pre-declared
+    search-space restriction)."""
     v = role_spec.get("pp", [1])
+    if isinstance(v, dict):
+        return v.get(instance_type, v["default"])
+    return v
+
+
+def pp_list(role_spec: dict, ctx: Context, variants: Sequence[str], instance_type: Optional[str] = None) -> List[int]:
+    """The per-role `pp` axis under `multi_instance = "pp"` (omitted = [1]; per-type table resolved
+    for ``instance_type``); "all" requests every width 1..L, L = the largest decoder layer count over
+    the searched variants. Widths beyond a variant's layer count are rejected per shape
+    (pp_exceeds_layers), not dropped."""
+    v = pp_values(role_spec, instance_type) if instance_type is not None else role_spec.get("pp", [1])
+    if isinstance(v, dict):
+        raise SpecError("per-type pp table needs an instance type")
     if v == "all":
         n = max(ctx.variant_of(x).model.n_layers for x in variants)
         return list(range(1, max(n, 1) + 1))
@@ -283,8 +319,8 @@ def enumerate_shapes(spec: dict, ctx: Context, variants: Sequence[str], profiles
     pp_on = multi_instance(spec) == "pp"
     for role in [r for r in ROLES if r in search]:
         s = search[role]
-        pps = pp_list(s, ctx, variants) if pp_on else as_list(s.get("pp", [1]))
         for it in as_list(s["instance_types"]):
+            pps = pp_list(s, ctx, variants, it) if pp_on else as_list(pp_values(s, it))
             for tp in tp_list(s, it):
                 # Speculative decoding: per-role `spec` axis (specdec §4 "Planner"; "off" when absent).
                 for ep, pp, dpa, var, prof, sp in itertools.product(eps_for(s, it, tp), pps,
@@ -519,5 +555,28 @@ def serving_key(table: dict, spec: Optional[dict] = None) -> str:
     return id_of(t)
 
 
-def policy_label(table: dict) -> str:
-    return f"{table['policy']}@{table['replace_at']}" if table.get("replace_at") else table["policy"]
+def policy_label(table: dict, params: bool = False) -> str:
+    """`policy[@replace_at]`; with ``params``, followed by the canonical JSON of the candidate's
+    `policy_params` when it has any (e.g. `vllm_restart{"pp_detect_s":60.0,...}`)."""
+    base = f"{table['policy']}@{table['replace_at']}" if table.get("replace_at") else table["policy"]
+    if params and table.get("policy_params"):
+        return base + canonical_json(table["policy_params"])
+    return base
+
+
+def _param_eq(a, b) -> bool:
+    num = (int, float)
+    if isinstance(a, num) and isinstance(b, num) and not isinstance(a, bool) and not isinstance(b, bool):
+        return float(a) == float(b)
+    return a == b
+
+
+def policy_matches(entry, table: dict) -> bool:
+    """Whether a `fix_policies` entry selects a candidate table (see `_check_fix_policies`). A
+    parameter the candidate does not carry (its policy is not swept along that axis) matches."""
+    if isinstance(entry, str):
+        return entry in (policy_label(table), policy_label(table, params=True))
+    if entry.get("policy") != policy_label(table):
+        return False
+    pp = table.get("policy_params") or {}
+    return all(_param_eq(pp[k], v) for k, v in entry.items() if k != "policy" and k in pp)
