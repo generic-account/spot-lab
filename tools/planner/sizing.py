@@ -11,6 +11,11 @@ Follows the `calibrate` precedent: a tool runs spotlab-run and writes a JSON (`s
 * **Rule** (``smallest_passing_with_failing_predecessor`` v1): per SLO, N_min is the smallest
   evaluated N whose pooled (ratio-of-sums over the selection reps) failure-free Q ≥ q_min and
   whose N − 1 was evaluated and fails (N = 1 needs no predecessor). Q is not assumed monotone in N.
+  "Evaluated" means every probe ok, or a proven infeasibility (status ``infeasible(...)``: fails).
+  A probe execution error (error, timeout, missing) is **unresolved**, never Q = 0: an SLO whose
+  N − 1 is unresolved, or that has no passing size while some size is unresolved, is
+  ``unresolved_slos`` and the unit's status is ``unresolved``; `plan --stage main` refuses it
+  (results audit: an error must not certify N_min or drop a shape).
 * **Search**: one capacity probe at ``n_cap`` units (default 1, saturated) gives
   N₀ = ⌈offered token rate / per-unit completed token rate⌉; then N₀ − 1, N₀, N₀ + 1, stepping
   outward until every SLO's boundary is bracketed. All units advance in lock-step rounds so the
@@ -132,11 +137,17 @@ class Unit:
     shapes: Dict[str, S3.Shape]
     ratio: Optional[str] = None
     max_n: int = 1
-    evaluated: Dict[int, Dict[str, float]] = field(default_factory=dict)  # n -> slo -> pooled Q
+    # n -> slo -> pooled Q of sizes with a valid result: every probe ok, or a proven infeasibility
+    # (a probe classified ``infeasible(...)``, Q = 0 for every SLO).
+    evaluated: Dict[int, Dict[str, float]] = field(default_factory=dict)
+    # n -> reason: sizes whose probes hit an execution error (error, timeout, missing). Never a
+    # capacity decision (results audit): such a size is neither passing nor failing.
+    unresolved: Dict[int, str] = field(default_factory=dict)
     probes: List[dict] = field(default_factory=list)
     n0: Optional[int] = None
     n_min: Dict[str, int] = field(default_factory=dict)
     infeasible_slos: List[str] = field(default_factory=list)
+    unresolved_slos: Dict[str, str] = field(default_factory=dict)
     done: bool = False
 
 
@@ -212,40 +223,91 @@ def representative(spec: dict, ctx, unit: Unit, n: int) -> P.Candidate:
 
 
 def next_needed(unit: Unit, slos: List[str], q_min: float, n_cap: int) -> List[int]:
-    """Sizes still to evaluate for ``unit`` (empty = decided). Pure function of ``unit.evaluated``."""
+    """Sizes still to evaluate for ``unit`` (empty = decided). Pure function of
+    ``unit.evaluated`` and ``unit.unresolved`` (a size whose probe errored was tried: it is not
+    re-requested, and it is not a result)."""
     ev = unit.evaluated
+    tried = set(ev) | set(unit.unresolved)
     if unit.max_n < 1:
         return []
     if unit.n0 is None:
         return [min(n_cap, unit.max_n)]
     need = set()
     start = [n for n in (unit.n0 - 1, unit.n0, unit.n0 + 1) if 1 <= n <= unit.max_n]
-    need |= {n for n in start if n not in ev}
+    need |= {n for n in start if n not in tried}
     if need:
         return sorted(need)
     for slo in slos:
         passing = sorted(n for n, q in ev.items() if q.get(slo, 0.0) >= q_min)
         if not passing:
-            nxt = max(ev) + 1
+            nxt = max(tried) + 1
             if nxt <= unit.max_n:
                 need.add(nxt)
             continue
         p = passing[0]
-        if p > 1 and (p - 1) not in ev:
+        if p > 1 and (p - 1) not in tried:
             need.add(p - 1)
     return sorted(need)
 
 
 def decide(unit: Unit, slos: List[str], q_min: float) -> None:
+    """N_min per SLO: the smallest passing size whose N − 1 has a valid failing result (an ok
+    evaluation below q_min or a proven infeasibility); N = 1 needs none. A predecessor with an
+    execution error leaves the SLO **unresolved** (never certified, never dropped); no passing
+    size is infeasible only when no size is unresolved."""
     ev = unit.evaluated
-    unit.n_min, unit.infeasible_slos = {}, []
+    unit.n_min, unit.infeasible_slos, unit.unresolved_slos = {}, [], {}
     for slo in slos:
         passing = sorted(n for n, q in ev.items() if q.get(slo, 0.0) >= q_min)
         if passing and (passing[0] == 1 or (passing[0] - 1) in ev):
             unit.n_min[slo] = passing[0]
+        elif passing and (passing[0] - 1) in unit.unresolved:
+            p = passing[0]
+            unit.unresolved_slos[slo] = f"N = {p} passes but N - 1 = {p - 1} is unresolved ({unit.unresolved[p - 1]})"
+        elif not passing and unit.unresolved:
+            bad = ", ".join(f"N = {n} ({r})" for n, r in sorted(unit.unresolved.items()))
+            unit.unresolved_slos[slo] = f"no passing size; unresolved probes: {bad}"
         else:
             unit.infeasible_slos.append(slo)
     unit.done = True
+
+
+def unit_status(u: Unit) -> str:
+    """"unresolved" (some SLO undecided because of probe execution errors: the main plan
+    refuses it), "ok" (some N_min) or "infeasible"."""
+    if u.unresolved_slos:
+        return "unresolved"
+    return "ok" if u.n_min else "infeasible"
+
+
+def summary_problem(s, slos: List[str]) -> Optional[str]:
+    """Why a probe's summary cannot certify capacity, or None when it can: a dict with a positive
+    measurement window, n_counted > 0, and numeric q and n_slo for every sized SLO. An ok probe
+    whose summary fails this is unresolved, never a zero (review of the audit fixes)."""
+    if not isinstance(s, dict):
+        return "summary missing"
+    try:
+        w = s.get("window")
+        if not (isinstance(w, (list, tuple)) and len(w) == 2
+                and all(math.isfinite(float(v)) for v in w) and float(w[1]) > float(w[0])):
+            return "summary window invalid"
+        n = s.get("n_counted")
+        if isinstance(n, bool) or not isinstance(n, (int, float)) or not math.isfinite(n) or n <= 0:
+            return "summary n_counted invalid"
+        recorded = s.get("slo")
+        if not isinstance(recorded, dict) or (not slos and not recorded):
+            return "summary lacks SLO results"
+        for slo in slos or list(recorded):
+            r = recorded.get(slo)
+            if not isinstance(r, dict):
+                return f"summary lacks SLO {slo}"
+            for k in ("q", "n_slo"):
+                v = r.get(k)
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                    return f"summary SLO {slo}.{k} invalid"
+    except (TypeError, ValueError):
+        return "summary malformed"
+    return None
 
 
 # run_fn(probes) -> {planner_key: {"status", "run_id", "summary"}}; each probe has keys
@@ -301,8 +363,13 @@ def size(spec_path: Path, opts: P.Options, run_fn: RunFn, *, n_cap: int = 1, max
         for p in probes:
             r = results.get(p["planner_key"]) or {"status": "missing"}
             s = r.get("summary") if r.get("status") == "ok" else None
+            status = r.get("status")
+            if status == "ok":
+                bad = summary_problem(s, slos)
+                if bad:  # an ok run without a usable summary is not a capacity result
+                    status, s = f"invalid_summary ({bad})", None
             rec = {"n": p["n"], "rep": p["meta"]["rep"], "planner_key": p["planner_key"], "run_id": r.get("run_id"),
-                   "status": r.get("status")}
+                   "status": status}
             if s:
                 rec["q"] = {slo: float(((s.get("slo") or {}).get(slo) or {}).get("q", 0.0)) for slo in slos}
                 rec["n_slo"] = {slo: int(((s.get("slo") or {}).get(slo) or {}).get("n_slo", 0)) for slo in slos}
@@ -316,13 +383,20 @@ def size(spec_path: Path, opts: P.Options, run_fn: RunFn, *, n_cap: int = 1, max
         umap = {u.key: u for u in units}
         for (uk, n), recs in by_un.items():
             u = umap[uk]
-            pooled = {}
-            for slo in slos:
-                num = sum(r.get("n_slo", {}).get(slo, 0) for r in recs)
-                den = sum(r.get("n_counted", 0) for r in recs)
-                # A failed / infeasible probe counts as failing (Q = 0).
-                pooled[slo] = (num / den) if den > 0 and all(r.get("status") == "ok" for r in recs) else 0.0
-            u.evaluated[n] = pooled
+            st = [str(r.get("status")) for r in recs]
+            if all(s == "ok" for s in st):
+                pooled = {}
+                for slo in slos:
+                    num = sum(r.get("n_slo", {}).get(slo, 0) for r in recs)
+                    den = sum(r.get("n_counted", 0) for r in recs)
+                    pooled[slo] = (num / den) if den > 0 else 0.0
+                u.evaluated[n] = pooled
+            elif any(s.startswith("infeasible") for s in st):
+                # A proven infeasibility (static / stderr-classified) fails every SLO.
+                u.evaluated[n] = {slo: 0.0 for slo in slos}
+            else:
+                # An execution error (error, timeout, missing) is not a capacity result.
+                u.unresolved[n] = ",".join(sorted(set(s for s in st if s != "ok")))
             if u.n0 is None:
                 r0 = [r for r in recs if r["rep"] == 0 and r.get("status") == "ok"]
                 if r0 and r0[0]["completed_tok_s"] > 0:
@@ -347,19 +421,29 @@ def size(spec_path: Path, opts: P.Options, run_fn: RunFn, *, n_cap: int = 1, max
         "capacity_probe_units": n_cap,
         "ff_cell": cell.ff_key(cell.t_end_s),
         "t_end_s": cell.t_end_s,
-        "units": {u.key: {"kind": u.kind, "shapes": {r: s.key for r, s in u.shapes.items()}, "pd_ratio": u.ratio,
-                          "max_n": u.max_n, "n0": u.n0,
-                          "status": "ok" if u.n_min else "infeasible",
-                          "reason": "" if u.n_min else "fleet:n_min_exceeds_max",
-                          "n_min": dict(sorted(u.n_min.items())), "infeasible_slos": u.infeasible_slos,
-                          "n_min_at_max": sorted(s for s, v in u.n_min.items() if v == u.max_n),
-                          "pooled_q": {str(n): q for n, q in sorted(u.evaluated.items())},
-                          "probes": sorted(u.probes, key=lambda r: (r["n"], r["rep"]))}
-                  for u in sorted(units, key=lambda u: u.key)},
+        "units": {u.key: _unit_record(u) for u in sorted(units, key=lambda u: u.key)},
     }
+    unresolved = {k: v["unresolved_slos"] for k, v in out["units"].items() if v["status"] == "unresolved"}
+    if unresolved:
+        out["unresolved_units"] = sorted(unresolved)
     p = Path(opts.out) / "sizing.json"
     p.write_text(json.dumps(out, indent=1, sort_keys=True) + "\n")
     return out
+
+
+def _unit_record(u: Unit) -> dict:
+    status = unit_status(u)
+    rec = {"kind": u.kind, "shapes": {r: s.key for r, s in u.shapes.items()}, "pd_ratio": u.ratio,
+           "max_n": u.max_n, "n0": u.n0, "status": status,
+           "reason": {"ok": "", "infeasible": "fleet:n_min_exceeds_max", "unresolved": "sizing:probe_execution_error"}[status],
+           "n_min": dict(sorted(u.n_min.items())), "infeasible_slos": u.infeasible_slos,
+           "n_min_at_max": sorted(s for s, v in u.n_min.items() if v == u.max_n),
+           "pooled_q": {str(n): q for n, q in sorted(u.evaluated.items())},
+           "probes": sorted(u.probes, key=lambda r: (r["n"], r["rep"]))}
+    if u.unresolved or u.unresolved_slos:  # only when present: unchanged records otherwise
+        rec["unresolved"] = {str(n): r for n, r in sorted(u.unresolved.items())}
+        rec["unresolved_slos"] = dict(sorted(u.unresolved_slos.items()))
+    return rec
 
 
 def runner_run_fn(plan_dir: Path, runs_dir: Path, bin_path: Path, workers: int = 3, **kw) -> RunFn:
@@ -385,19 +469,31 @@ def runner_run_fn(plan_dir: Path, runs_dir: Path, bin_path: Path, workers: int =
             lines.append({"planner_key": k, "status": "planned", "reason": "", "toml": f"sizing_runs/{k}.toml",
                           "mode": "failure_free", "rep": pr["meta"]["rep"], "split": pr["meta"]["split"],
                           "horizon_s": pr["config"]["windows"]["t_end_s"], "meta": pr["meta"]})
-        todo = [l for l in lines if not R.is_done(index.get(l["planner_key"]), False)]
+        def summary_of(e):
+            if e.get("status") == "ok" and e.get("dir"):
+                try:
+                    return json.loads((Path(runs_dir) / e["dir"] / "summary.json").read_text())
+                except (OSError, ValueError):
+                    return None
+            return None
+
+        retry = bool(kw.get("retry_errors"))
+        slos = {p["planner_key"]: [s["name"] for s in p["config"].get("slo", [])] for p in probes}
+
+        def done(l):
+            e = index.get(l["planner_key"])
+            if not R.is_done(e, retry):
+                return False
+            # --retry-errors also regenerates cached ok probes whose summary is unusable.
+            return not (retry and e.get("status") == "ok" and summary_problem(summary_of(e), slos[l["planner_key"]]))
+
+        todo = [l for l in lines if not done(l)]
         if todo:
             rn._execute(todo, index)
         out = {}
         for l in lines:
             e = index.get(l["planner_key"]) or {}
-            s = None
-            if e.get("status") == "ok" and e.get("dir"):
-                try:
-                    s = json.loads((Path(runs_dir) / e["dir"] / "summary.json").read_text())
-                except (OSError, ValueError):
-                    s = None
-            out[l["planner_key"]] = {"status": e.get("status"), "run_id": e.get("run_id"), "summary": s}
+            out[l["planner_key"]] = {"status": e.get("status"), "run_id": e.get("run_id"), "summary": summary_of(e)}
         return out
 
     return run

@@ -130,7 +130,7 @@ Official pipeline:
   | OPF | 50 | −0.2 pp | +10.0% | 0% |
 
   - Replay and drain differ little, because the driver stops admission at every notice for all policies. Replay then kills the workers; drain finishes in-flight work.
-- **F1 / F2 on partial data.**
+- **F1 / F2 on partial data (exploratory: winners picked on the same draws they are scored on; see the results audit, blocker 1, and docs/design/reviews/results-audit-fixes.md).**
   - F1: the cheapest covered spot fleet meeting q ≥ 0.95 is H100 TP4 ×6 drain@notice at h ≤ 10 (0.40× on-demand), but those draws had 0–1 losses. At h=30 it is H100 TP4 ×10 (0.64×).
   - F2 same-rep regret (`out/p2_f2_regret_same_rep.csv`): the failure-agnostic pick (cheapest ff, mostly H100 TP4 ×6) misses q in 3 of 4 reps at h=10 and in 4 of 4 at h=30.
   - The failure-aware pick costs 1.15–1.41× more at h=10 and 1.10–2.45× at h=30.

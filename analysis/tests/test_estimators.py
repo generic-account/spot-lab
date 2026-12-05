@@ -365,8 +365,8 @@ def test_incomplete_candidate_excluded_and_flagged():
     assert E._argmin_matrix(cands, M, np.arange(10), 0.9) == "c"
 
 
-def test_first_order_uncovered_tail_is_lower_bound():
-    """Finding 6: uncovered r_k mass above the threshold flags J a lower bound."""
+def test_first_order_uncovered_tail_is_flagged():
+    """Finding 6: uncovered r_k mass above the threshold is flagged (no direction: results audit)."""
     ff = pd.DataFrame([_row("a", r, "failure_free", 100.0, 1000, 1000, "FF") for r in range(4)])
     pairs = []
     for j in range(4):
@@ -374,16 +374,16 @@ def test_first_order_uncovered_tail_is_lower_bound():
         pairs.append(dict(pair_id=j, arm="event", k=1, cost=52.0, **{f"n_slo__{SLO}": 490}))
     pairs = pd.DataFrame(pairs)
     fo = E.first_order(ff, pairs, {1: 9e-5, 2: 1e-5}, SLO, resamples=20)
-    assert fo.tail_share_uncovered == pytest.approx(0.1) and fo.lower_bound
+    assert fo.tail_share_uncovered == pytest.approx(0.1) and fo.uncovered
     fo = E.first_order(ff, pairs, {1: 1e-4, 2: 5e-7}, SLO, resamples=20)
-    assert fo.tail_share_uncovered < 0.01 and not fo.lower_bound
+    assert fo.tail_share_uncovered < 0.01 and not fo.uncovered
     fo = E.first_order(ff, pairs, {1: 9e-5, 2: 1e-5}, SLO, resamples=20, uncovered_threshold=0.2)
-    assert not fo.lower_bound
+    assert not fo.uncovered
     ec = pairs.assign(status="ok", mode="event_conditioned", split="selection", meta_cell="EC", meta_candidate_key="a")
     df = pd.concat([ff, ec], ignore_index=True)
     t = E.first_order_table(df, [{"key": "E", "ff_cell": "FF", "ec_cell": "EC"}],
                             lambda c, cell: {1: 9e-5, 2: 1e-5}, SLO, split="selection", resamples=20)
-    assert t.iloc[0].J_bound == "lower_bound" and t.iloc[0].flag_uncovered_tail
+    assert t.iloc[0].J_bound == "uncovered_mass" and t.iloc[0].flag_uncovered_tail
 
 
 def test_oracle_policies_are_never_selected_or_on_a_front():

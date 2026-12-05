@@ -8,9 +8,12 @@ capacity returns at the earliest of
 
 * ``ready_s`` of a non-standby replacement launched for it (``cause_instance == victim.id``; a
   replacement killed before it was ready is followed to its own replacement);
-* ``promoted_s`` of a standby promoted for it. Promotions carry no cause in run.v2, so they are
-  paired by time: each promotion goes to the earliest-noticed unpaired serving victim whose
-  window [noticed_s, ended_s + 600 s] contains it.
+* ``promoted_s`` of a standby promoted for it: the standby whose recorded
+  ``promote_cause_instance`` is the victim (record.rs; the causal attribution, used whenever the
+  records carry the field — results audit blocker 5). Older records without the field fall back
+  to pairing by time: each promotion goes to the earliest-noticed unpaired serving victim whose
+  window [noticed_s, ended_s + 600 s] contains it; clusters say which method attributed them
+  (``promotion_attribution`` = "causal" | "timestamp (legacy records)").
 
 Per cluster: ``k`` (all victims), ``k_serving``, ``recovery_s`` = max over serving victims of
 (return − kill) (negative = capacity back before the kill, e.g. replace-at-notice or standby
@@ -70,16 +73,8 @@ def clusters_from_instances(instances: List[dict], pp_events: Optional[List[dict
     serving = sorted((v for v in killed if v["id"] not in pp_members and _serving_at_kill(v)),
                      key=lambda v: (_f(v.get("noticed_s")) if v.get("noticed_s") is not None else v["ended_s"], v["id"]))
     legacy_ids = {v["id"] for v in serving}
-    promo_of = {}
-    for p in sorted(_f(i["promoted_s"]) for i in instances
-                    if i["id"] not in pp_members and i.get("promoted_s") is not None):
-        for v in serving:
-            if v["id"] in promo_of:
-                continue
-            lo = _f(v.get("noticed_s")) if v.get("noticed_s") is not None else v["ended_s"]
-            if lo <= p <= v["ended_s"] + PROMOTION_SLACK_S:
-                promo_of[v["id"]] = p
-                break
+    promo_of = promotions_by_victim(instances, serving, pp_members)
+    attribution = promotion_attribution(instances)
     repls = {}
     for i in instances:
         if i["id"] not in pp_members and i.get("cause_instance") is not None and not i.get("standby"):
@@ -138,7 +133,40 @@ def clusters_from_instances(instances: List[dict], pp_events: Optional[List[dict
             "censored": cens,
             "pools": sorted({v.get("pool", "") for v in vs}),
             "victims": victims,
+            "promotion_attribution": attribution,
         })
+    return out
+
+
+def promotion_attribution(instances: List[dict]) -> str:
+    """"causal" when the records carry ``promote_cause_instance`` (key present on the rows, even
+    if null for never-promoted instances), else "timestamp (legacy records)"."""
+    return "causal" if any("promote_cause_instance" in i for i in instances) else "timestamp (legacy records)"
+
+
+def promotions_by_victim(instances: List[dict], serving: List[dict], pp_members=frozenset()) -> dict:
+    """victim id -> earliest ``promoted_s`` of a standby promoted for it.
+
+    Causal (``promote_cause_instance`` recorded): exactly the standbys promoted for that victim,
+    whenever the promotion happened (before the kill at a notice, or after it). Legacy records:
+    time pairing (module docstring)."""
+    promoted = [i for i in instances if i["id"] not in pp_members and i.get("promoted_s") is not None]
+    out: dict = {}
+    if promotion_attribution(instances) == "causal":
+        ids = {v["id"] for v in serving}
+        for i in promoted:
+            c = i.get("promote_cause_instance")
+            if c is not None and c in ids:
+                out[c] = min(out.get(c, math.inf), _f(i["promoted_s"]))
+        return out
+    for p in sorted(_f(i["promoted_s"]) for i in promoted):
+        for v in serving:
+            if v["id"] in out:
+                continue
+            lo = _f(v.get("noticed_s")) if v.get("noticed_s") is not None else v["ended_s"]
+            if lo <= p <= v["ended_s"] + PROMOTION_SLACK_S:
+                out[v["id"]] = p
+                break
     return out
 
 

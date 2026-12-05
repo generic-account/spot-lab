@@ -611,6 +611,126 @@ def test_size_end_to_end_with_fake_runs(tmp_path):
     assert probe_keys & main_ff, "probes coinciding with main failure-free runs share their planner_key"
 
 
+def _audit_sizing_run_fn(bad_n, status="error"):
+    """1 tok/s per tp4 instance, demand 5: the true N_min is 5. Probes at ``bad_n`` fail to execute."""
+    def run_fn(probes):
+        out = {}
+        for pr in probes:
+            tbl = pr["config"]["candidate"]["aggregated"]
+            n = tbl["replicas"] // (8 // tbl["tp"])
+            if n == bad_n:
+                out[pr["planner_key"]] = {"status": status, "run_id": None}
+                continue
+            q = min(1.0, n / 5.0)
+            out[pr["planner_key"]] = {"status": "ok", "run_id": "r" + pr["planner_key"], "summary": {
+                "window": [0.0, 1.0], "completed_tokens": min(5.0, float(n)), "offered_tokens": 5.0, "n_counted": 100,
+                "slo": {"interactive": {"n_slo": int(100 * q), "q": q}, "relaxed": {"n_slo": int(100 * q), "q": q}}}}
+        return out
+    return run_fn
+
+
+def _audit_spec(tmp_path, max_n):
+    p = spec(tmp_path, tp="tp = [4]", max_n=max_n)
+    if not (ROOT / "data/env/fit_pooled.json").exists():
+        p.write_text(p.read_text().replace('process = { name = "regime_compound_k2", fit = "data/env/fit_pooled.json" }',
+                                           'process = { name = "regime_compound_k2" }'))
+    return p
+
+
+def test_audit_sizing_probe_error_is_unresolved_not_q0(tmp_path):
+    """Results audit: a timed-out probe at the true N_min = 5 must not become Q = 0 and let N = 6
+    be certified (size 5 skipped); the unit is unresolved, reported, and the main plan refuses it."""
+    p = _audit_spec(tmp_path, 8)
+    o = opts(tmp_path / "o")
+    r = SZ.size(p, o, _audit_sizing_run_fn(5, "timeout"))
+    (u,) = r["units"].values()
+    assert u["n_min"] == {}, "N = 6 must not be certified over an errored N = 5"
+    assert u["status"] == "unresolved" and u["reason"] == "sizing:probe_execution_error"
+    assert u["unresolved"] == {"5": "timeout"} and set(u["unresolved_slos"]) == {"interactive", "relaxed"}
+    assert r["unresolved_units"] == [next(iter(r["units"]))]
+    with pytest.raises(P.PlanError, match="unresolved"):
+        P.plan(p, opts(tmp_path / "o", sizing=tmp_path / "o/sizing.json"))
+    # A proven infeasibility is still a capacity result (Q = 0).
+    r = SZ.size(p, opts(tmp_path / "o2"), _audit_sizing_run_fn(5, "infeasible(oom)"))
+    (u,) = r["units"].values()
+    assert u["status"] == "ok" and u["n_min"]["interactive"] == 6
+
+
+def _invalid_summary_run_fn(bad_n, summary):
+    """``_audit_sizing_run_fn`` but the probes at ``bad_n`` are ok with an unusable summary."""
+    good = _audit_sizing_run_fn(None)
+
+    def run_fn(probes):
+        out = good(probes)
+        for pr in probes:
+            tbl = pr["config"]["candidate"]["aggregated"]
+            if tbl["replicas"] // (8 // tbl["tp"]) == bad_n:
+                out[pr["planner_key"]] = {"status": "ok", "run_id": "r" + pr["planner_key"], "summary": summary}
+        return out
+    return run_fn
+
+
+@pytest.mark.parametrize("summary", [
+    None,  # summary.json missing or unreadable
+    {"window": [0.0, 1.0], "n_counted": 0, "slo": {}},  # nothing counted
+    {"n_counted": 100, "slo": {"interactive": {"n_slo": 100, "q": 1.0}}},  # no window, relaxed missing
+    {"window": [0.0, 1.0], "n_counted": 100, "slo": {"interactive": {"n_slo": "x", "q": 1.0},
+                                                     "relaxed": {"n_slo": 100, "q": 1.0}}},  # malformed
+])
+def test_review_sizing_ok_probe_with_invalid_summary_is_unresolved(tmp_path, summary):
+    """Review of the audit fixes: a cached ok probe whose summary is missing or malformed counted as
+    Q = 0 and could certify N = 6 over N = 5; it is unresolved instead."""
+    p = _audit_spec(tmp_path, 8)
+    r = SZ.size(p, opts(tmp_path / "o"), _invalid_summary_run_fn(5, summary))
+    (u,) = r["units"].values()
+    assert u["n_min"] == {} and u["status"] == "unresolved"
+    assert u["unresolved"]["5"].startswith("invalid_summary")
+    assert SZ.summary_problem(summary, ["interactive", "relaxed"]) is not None
+    assert SZ.summary_problem({"window": [0.0, 1.0], "n_counted": 100, "slo": {
+        "interactive": {"n_slo": 100, "q": 1.0}, "relaxed": {"n_slo": 100, "q": 1.0}}}, ["interactive", "relaxed"]) is None
+
+
+def test_review_sizing_retry_errors_regenerates_invalid_ok_probe(tmp_path, monkeypatch):
+    """``--retry-errors`` re-runs a cached ok probe whose summary is unusable; without it, the
+    cached probe is reused (and size() then reports it unresolved)."""
+    from tools.planner import runner as R
+
+    runs = tmp_path / "runs"
+    (runs / "d_ok").mkdir(parents=True)
+    (runs / "d_ok" / "summary.json").write_text(json.dumps(
+        {"window": [0.0, 1.0], "n_counted": 10, "slo": {"interactive": {"n_slo": 10, "q": 1.0}}}))
+    (runs / "d_bad").mkdir()
+    (runs / "d_bad" / "summary.json").write_text("{not json")
+    for k, d in (("kok", "d_ok"), ("kbad", "d_bad")):
+        R.append_index(runs, {"planner_key": k, "run_id": "r" + k, "status": "ok", "dir": d})
+    executed = []
+
+    class FakeRunner:
+        def __init__(self, o):
+            pass
+
+        def _execute(self, todo, index):
+            for l in todo:
+                executed.append(l["planner_key"])
+                (runs / "d_bad" / "summary.json").write_text((runs / "d_ok" / "summary.json").read_text())
+
+    monkeypatch.setattr(R, "Runner", FakeRunner)
+    probes = [{"planner_key": k, "config": {"windows": {"t_end_s": 10.0}, "mode": "failure_free"},
+               "meta": {"rep": 0, "split": "selection"}} for k in ("kok", "kbad")]
+    out = SZ.runner_run_fn(tmp_path / "plan", runs, tmp_path / "bin")(probes)
+    assert executed == [] and out["kbad"]["summary"] is None, "no retry: the invalid cached probe is reused"
+    out = SZ.runner_run_fn(tmp_path / "plan", runs, tmp_path / "bin", retry_errors=True)(probes)
+    assert executed == ["kbad"], "only the ok probe with an unusable summary is regenerated"
+    assert SZ.summary_problem(out["kbad"]["summary"], ["interactive"]) is None
+
+
+def test_audit_sizing_errors_at_the_cap_do_not_drop_the_shape(tmp_path):
+    p = _audit_spec(tmp_path, 5)
+    r = SZ.size(p, opts(tmp_path / "o"), _audit_sizing_run_fn(5))
+    (u,) = r["units"].values()
+    assert u["status"] == "unresolved" and u["infeasible_slos"] == [], "an execution error is not infeasibility"
+
+
 # ----------------------------------------------------------------- §3.7 P/D
 PD = """[search.prefill]
 instance_types = ["p5.48xlarge", "p5en.48xlarge"]
@@ -808,6 +928,76 @@ def test_rebill_row_total_treats_refunded_as_a_credit():
     rep["bill_total"] = rep["cost"] = 90.0
     out = FR.rebill_row(rep, cfg, "sib", dict(table, policy="replay"))
     assert math.isclose(out["bill_total"], 90.0) and math.isclose(out["cost"], 90.0)
+
+
+def _audit_rebill_case(standby=0):
+    table = {"policy": "drain", "aggregated": {"instance_type": "p5.48xlarge", "tp": 4, "ep": 1, "replicas": 6,
+                                                "spot_fraction": 0.0, "standby": standby}}
+    cfg = {"provider": str(ROOT / "providers/aws.toml"), "environment": {"discount": 0.6}, "candidate": table}
+    sib = dict(table, aggregated=dict(table["aggregated"], spot_fraction=1.0))
+    return table, cfg, sib, FR.rebill_factors(cfg, sib)["aggregated"]
+
+
+def test_audit_rebill_daily_transfer_stays_on_its_day(tmp_path):
+    """Results audit: $100 compute per day, $100 transfer on day 2, compute rebilled at the spot
+    discount → true daily costs $40 / $140 (not the proportional $60 / $120)."""
+    table, cfg, sib, (fa, _) = _audit_rebill_case()
+    assert math.isclose(fa, 0.4, rel_tol=1e-9)
+    (tmp_path / "outputs.json").write_text("{}")
+    pd.DataFrame({"t_lo": [0.0, 86400.0 + 60.0], "dt_s": [60.0, 60.0], "transfer_usd": [0.0, 100.0],
+                  "in_window": [True, True]}).to_parquet(
+        tmp_path / "ts_fleet.parquet")
+    rep = _ff_row(table, 200.0, 3, 0)
+    rep["run_dir"], rep["t_warm_s"] = str(tmp_path), 0.0
+    rep["bill_transfer"], rep["bill_total"], rep["cost"] = 100.0, 300.0, 300.0
+    rep["daily"] = json.dumps([{"day": 0, "cost": 100.0}, {"day": 1, "cost": 200.0}])
+    out = FR.rebill_row(rep, cfg, "sib", sib)
+    days = json.loads(out["daily"])
+    assert [round(b["cost"], 9) for b in days] == [40.0, 140.0]
+    assert math.isclose(sum(b["cost"] for b in days), out["cost"]) and out["daily_rebill"] == "exact"
+    # Without the series: the proportional split, labelled approximate.
+    (tmp_path / "outputs.json").unlink()
+    out = FR.rebill_row(rep, cfg, "sib", sib)
+    assert out["daily_rebill"].startswith("approximate")
+
+
+@pytest.mark.parametrize("with_dt", [True, False])
+def test_review_rebill_transfer_bin_straddling_a_day_boundary_is_approximate(tmp_path, with_dt):
+    """Review of the audit fixes: t_warm = 5 s and 10 s bins put the day boundary at 86,405 s inside
+    the bin starting at 86,400 s; a charge there (e.g. at 86,406 s, day 1) is binned to day 0, so the
+    split is labelled approximate, never exact. A bin starting on or after the boundary is exact."""
+    table, cfg, sib, _ = _audit_rebill_case()
+    (tmp_path / "outputs.json").write_text("{}")
+    rep = _ff_row(table, 200.0, 3, 0)
+    rep["run_dir"], rep["t_warm_s"] = str(tmp_path), 5.0
+    rep["bill_transfer"], rep["bill_total"], rep["cost"] = 100.0, 300.0, 300.0
+    rep["daily"] = json.dumps([{"day": 0, "cost": 200.0}, {"day": 1, "cost": 100.0}])
+    for t_hit, label in ((86400.0, "approximate"), (86410.0, "exact")):
+        frame = {"t_lo": [5.0, 15.0, t_hit], "transfer_usd": [0.0, 0.0, 100.0], "in_window": [True, True, True]}
+        if with_dt:
+            frame["dt_s"] = [10.0, 10.0, 10.0]
+        pd.DataFrame(frame).to_parquet(tmp_path / "ts_fleet.parquet")
+        got, n = FR.daily_transfer(tmp_path, 5.0)
+        assert got == {0 if t_hit < 86405.0 else 1: 100.0} and n == (1 if label == "approximate" else 0)
+        out = FR.rebill_row(rep, cfg, "sib", sib)
+        assert out["daily_rebill"].startswith(label), out["daily_rebill"]
+        assert math.isclose(sum(b["cost"] for b in json.loads(out["daily"])), out["cost"])
+
+
+def test_audit_rebill_standby_startup_at_the_standby_price(tmp_path):
+    """A standby instance's boot / weight load is billed as ``startup``: it rescales by the
+    standby factor, not the active one."""
+    table, cfg, sib, (fa, fs) = _audit_rebill_case(standby=1)
+    assert not math.isclose(fa, fs)
+    inst = [{"id": 0, "role": "aggregated", "standby": False, "bill": {"serving": 300.0, "total": 300.0}},
+            {"id": 1, "role": "aggregated", "standby": True, "bill": {"standby": 50.0, "startup": 20.0, "total": 70.0}}]
+    (tmp_path / "instances.jsonl").write_text("".join(json.dumps(i) + "\n" for i in inst))
+    rep = _ff_row(table, 300.0, 3, 0)
+    rep["run_dir"] = str(tmp_path)
+    rep["bill_standby"], rep["bill_startup"], rep["bill_total"], rep["cost"] = 50.0, 20.0, 370.0, 370.0
+    out = FR.rebill_row(rep, cfg, "sib", sib)
+    assert math.isclose(out["bill_startup"], 20.0 * fs) and math.isclose(out["bill_serving"], 300.0 * fa)
+    assert math.isclose(out["bill_standby"], 50.0 * fs)
 
 
 def _bin():
@@ -1104,3 +1294,38 @@ def test_semantic_run_identity_refuses_mixed_rebill_eligibility(tmp_path, monkey
     monkeypatch.setattr(stages, "identity_batch", lambda *args: [identity, identity])
     with pytest.raises(stages.PlanError, match="conflicting ff_rebill_eligible.*same"):
         stages.resolve_run_identities(runs, opts(tmp_path))
+
+
+@pytest.mark.parametrize("bad", [
+    {"slo": {"interactive": {"n_slo": 10, "q": 1.0}}},
+    {"window": [0.0, float("inf")]},
+    {"n_counted": float("inf")},
+])
+def test_round3_sizing_retry_uses_required_slos_and_finite_summary(tmp_path, monkeypatch, bad):
+    from tools.planner import runner as R
+
+    runs = tmp_path / "runs"
+    (runs / "cached").mkdir(parents=True)
+    file = runs / "cached" / "summary.json"
+    slos = ["interactive", "relaxed"]
+    good = {"window": [0.0, 1.0], "n_counted": 10, "slo": {s: {"n_slo": 10, "q": 1.0} for s in slos}}
+    file.write_text(json.dumps(dict(good, **bad)))
+    R.append_index(runs, {"planner_key": "k", "status": "ok", "dir": "cached"})
+    executed = []
+
+    class FakeRunner:
+        def __init__(self, opts):
+            pass
+
+        def _execute(self, todo, index):
+            executed.extend(row["planner_key"] for row in todo)
+            file.write_text(json.dumps(good))
+
+    monkeypatch.setattr(R, "Runner", FakeRunner)
+    probes = [{"planner_key": "k", "config": {"windows": {"t_end_s": 10.0}, "slo": [{"name": s} for s in slos]},
+               "meta": {"rep": 0, "split": "selection"}}]
+    before = SZ.runner_run_fn(tmp_path / "plan", runs, tmp_path / "bin")(probes)
+    assert executed == []
+    after = SZ.runner_run_fn(tmp_path / "plan", runs, tmp_path / "bin", retry_errors=True)(probes)
+    assert executed == ["k"] and after["k"]["summary"] == good
+    assert SZ.summary_problem(before["k"]["summary"], slos) is not None

@@ -156,6 +156,8 @@ def main(argv=None) -> int:
     p.add_argument("--capacity-probe-units", type=int, default=1)
     p.add_argument("--outputs", choices=OUT.LEVELS, help="spotlab-run --outputs level for the probes (they become "
                                                        "main-plan runs); default: not passed (the binary's default)")
+    p.add_argument("--retry-errors", action="store_true",
+                   help="re-execute probes whose index entry is an error (an errored probe leaves its unit unresolved)")
     p = sub.add_parser("calibrate", help="resolve rate = 'calibrate' with saturation runs")
     plan_args(p)
     p.add_argument("--bin", default=str(_default_bin()))
@@ -230,7 +232,8 @@ def main(argv=None) -> int:
         try:
             spec = P.load_spec(a.spec, o.root)
             outputs = OUT.frontier_level(a.outputs) if "frontier" in spec else a.outputs
-            fn = SZ.runner_run_fn(o.out, a.runs, Path(a.bin), workers=a.workers, outputs=outputs)
+            fn = SZ.runner_run_fn(o.out, a.runs, Path(a.bin), workers=a.workers, outputs=outputs,
+                                  retry_errors=a.retry_errors)
             r = SZ.size(a.spec, o, fn, n_cap=a.capacity_probe_units)
         except (P.PlanError, ValueError) as e:
             print(f"error: {e}", file=sys.stderr)

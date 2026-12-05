@@ -167,7 +167,7 @@ def test_regret_plumbing_into_tables_and_figure(tmp_path):
     prov = F.f2(ctx, tmp_path)
     assert prov["panels"]["a"]["status"] == "ok" and prov["panels"]["b"]["status"] == "ok"
     assert prov["panels"]["c"]["status"] == "insufficient"  # no burstiness axis in the synthetic ledger
-    assert prov["panels"]["e"]["c_A"] == "a" and prov["panels"]["e"]["c_F"] == "b"
+    assert prov["panels"]["e"]["c_A"] == ["a"] and prov["panels"]["e"]["c_F"] == ["b"]  # tied sets
     side = json.loads((tmp_path / "f2_regret_pareto.json").read_text())
     assert side["slo"] == SLO and side["q_min"] == 0.99 and "git_sha" in side and "ledger_sha256" in side
     assert (tmp_path / "f2_regret_pareto.pdf").exists() and (tmp_path / "f2_regret_pareto.png").exists()

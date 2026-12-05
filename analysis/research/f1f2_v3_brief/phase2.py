@@ -8,6 +8,15 @@ the full merged dir once it lands.
   $PY <this dir>/phase2.py --runs data/runs/f1f2-v3/runs --ff data/runs/f1f2-v3/ff
 
 Outputs: out/p2_*.csv, out/phase2_facts.json, charts/p2_*.png.
+
+EXPLORATORY ONLY (results audit, Dec 5, blocker 1). The F1 break-even and F2 regret figures
+here pick winners on whichever runs finished, pooling selection and held-out reps; the same-rep
+F2 chooses and evaluates the failure-aware candidate on the same draw; the failure-free
+denominator of the premiums uses all failure-free seeds although failure-seed coverage is
+uneven. Every output carries ``evidence = exploratory``. The official numbers (choices frozen on
+selection seeds over the planned universe, evaluated on complete, seed-matched held-out reps)
+come from ``python -m analysis report <runs> --plan <plan> --out <dir>`` (f1_envelope / regret
+tables) — see docs/design/reviews/results-audit-fixes.md.
 """
 from __future__ import annotations
 
@@ -25,6 +34,26 @@ from common import (CAVEAT, DEFAULT_PLAN, GPU_COLOR, GPU_LABEL, INK2, OUT, REPO,
 
 Q_MIN = 0.95
 SLO = "interactive"
+EVIDENCE = "exploratory"
+EXPLORATORY_REASON = ("winners picked on finished runs pooling selection and held-out reps; same-rep F2 selects and "
+                      "evaluates on one draw; failure-free denominator over all seeds (results audit blocker 1)")
+def write_csv(df: pd.DataFrame, path, **kw):
+    """Every CSV this brief writes carries ``evidence = exploratory`` (review of the audit fixes)."""
+    df.assign(evidence=EVIDENCE).to_csv(path, **kw)
+    return path
+
+
+def label_figure(fig) -> None:
+    """Stamp a chart as exploratory, so a copied PNG cannot pass for an official figure."""
+    fig.text(0.99, 0.995, "EXPLORATORY: not the official estimator (see results-audit-fixes.md)", ha="right", va="top",
+             fontsize=6.5, color="#b00020")
+
+
+def save_labelled(fig, name: str):
+    label_figure(fig)
+    return save(fig, name)
+
+
 POL_LABEL = {("drain", "kill"): "drain@kill", ("drain", "notice"): "drain@notice", ("replay", "kill"): "replay@kill",
              ("replay", "notice"): "replay@notice", ("overprovision_fallback", None): "OPF (+1 standby)"}
 POL_COLOR = {"drain@kill": "#257de0", "drain@notice": "#7fb2ec", "replay@kill": "#f47230", "replay@notice": "#f7a77d",
@@ -91,7 +120,7 @@ def main():
     lh = df[(df["mode"] == "long_horizon") & (df.process != "none")].copy()
     cands = load_candidates(a.plan)
     prices = provider_prices()
-    facts = dict(n_ff=len(ff), n_lh=len(lh))
+    facts = dict(evidence=EVIDENCE, evidence_reason=EXPLORATORY_REASON, n_ff=len(ff), n_lh=len(lh))
     if lh.empty:
         print("no failure runs")
         return
@@ -106,7 +135,7 @@ def main():
     cov["planned_runs"] = planned.groupby("hazard").size()
     cov["planned_candidates"] = pc
     cov["cand_with_both_splits"] = lh.groupby(["hazard", "candidate_key"]).split.nunique().eq(2).groupby("hazard").sum()
-    cov.to_csv(OUT / f"p2_coverage{tag}.csv")
+    write_csv(cov, OUT / f"p2_coverage{tag}.csv")
     facts["coverage"] = cov.reset_index().to_dict(orient="records")
     print(cov)
 
@@ -124,7 +153,7 @@ def main():
     agg["dispersion_index"] = disp
     agg["share_runs_zero_losses"] = lh.groupby("hazard").provider_losses.apply(lambda s: (s == 0).mean())
     agg["share_runs_below_30_losses"] = lh.groupby("hazard").provider_losses.apply(lambda s: (s < 30).mean())
-    agg.to_csv(OUT / f"p2_losses_vs_hazard{tag}.csv")
+    write_csv(agg, OUT / f"p2_losses_vs_hazard{tag}.csv")
     facts["losses"] = agg.reset_index().round(4).to_dict(orient="records")
     print(agg)
 
@@ -138,7 +167,7 @@ def main():
     repl["boot_load_init"] = repl.ready - repl.running
     repl["load_s_implied"] = repl.boot_load_init - 120 - 60
     rt = repl.dropna(subset=["ready"]).groupby("instance_type")[["pending", "to_ready", "load_s_implied"]].describe(percentiles=[.5, .9]).round(1)
-    rt.to_csv(OUT / f"p2_replacement_times{tag}.csv")
+    write_csv(rt, OUT / f"p2_replacement_times{tag}.csv")
     facts["replacement"] = dict(
         n_replacements=int(len(repl)), never_ready=int(repl.ready.isna().sum()),
         killed_before_ready=int(((repl.end_kind == "provider_kill") & repl.ready.isna()).sum()),
@@ -171,7 +200,7 @@ def main():
     bills = lh[[c for c in lh if c.startswith("bill_")]].sum()
     facts["bill_shares"] = (bills / bills["bill_total"]).round(5).to_dict()
     bills_by_pol = lh.groupby("policy_label")[["bill_serving", "bill_idle", "bill_standby", "bill_startup", "bill_noticed", "bill_refunded", "bill_total"]].sum()
-    (bills_by_pol.div(bills_by_pol.bill_total, axis=0)).round(4).to_csv(OUT / f"p2_bill_shares_by_policy{tag}.csv")
+    write_csv((bills_by_pol.div(bills_by_pol.bill_total, axis=0)).round(4), OUT / f"p2_bill_shares_by_policy{tag}.csv")
 
     # ---------------- 3. SLO impact vs matched failure-free run (same serving group & seed)
     ff["sg"] = list(zip(ff.instance_type, ff.tp, ff.replicas, ff.standby, ff.rep))
@@ -197,7 +226,7 @@ def main():
     lh["deficit"] = 1 - (lh.run.map(served) / (lh.replicas * (t1 - t0))).clip(upper=1)
     lh["deficit_replica_h"] = lh.deficit * lh.replicas * (t1 - t0) / 3600
     lh["ff_headroom"] = lh.q_ff - Q_MIN
-    lh.drop(columns=[c for c in lh if c.startswith("h_")]).to_csv(OUT / f"p2_runs{tag}.csv", index=False)
+    write_csv(lh.drop(columns=[c for c in lh if c.startswith("h_")]), OUT / f"p2_runs{tag}.csv", index=False)
     facts["dq"] = dict(
         matched=int(lh.q_ff.notna().sum()),
         median_dq_by_h=lh.groupby("hazard").dq.median().round(4).to_dict(),
@@ -227,7 +256,7 @@ def main():
                              median_dJ_rel=float(((piv_j.loc[m.index, p] - piv_j.loc[m.index, base]) / piv_j.loc[m.index, base]).median()),
                              share_p_better_J=float((piv_j.loc[m.index, p] < piv_j.loc[m.index, base]).mean())))
     comp = pd.DataFrame(comp)
-    comp.to_csv(OUT / f"p2_policy_matched{tag}.csv", index=False)
+    write_csv(comp, OUT / f"p2_policy_matched{tag}.csv", index=False)
     facts["policy_matched"] = comp.round(4).to_dict(orient="records")
 
     # ---------------- 5. F1 break-even map
@@ -252,7 +281,7 @@ def main():
                          standby=c.aggregated_standby, policy_label=pol_label(c.policy, c.replace_at), q_ff=m.q,
                          J_ff=cost * m.reps / m.nslo))
     ffc = pd.DataFrame(rows)
-    ffc.to_csv(OUT / f"p2_ff_candidates{tag}.csv", index=False)
+    write_csv(ffc, OUT / f"p2_ff_candidates{tag}.csv", index=False)
     feas_ff = ffc[ffc.q_ff >= Q_MIN]
     od = feas_ff[feas_ff.spot_fraction == 0].sort_values("J_ff").iloc[0]
     facts["ondemand_best"] = od[["candidate_key", "instance_type", "tp", "replicas", "J_ff", "q_ff"]].to_dict()
@@ -266,7 +295,7 @@ def main():
     est["refunded_share"] = est.refunded / (est.cost + est.refunded)
     est = est.merge(ffc.drop(columns=["candidate_key"]).assign(candidate_key=ffc.candidate_key), on="candidate_key", how="left")
     est["J_over_ff"] = est.J / est.J_ff
-    est.to_csv(OUT / f"p2_direct_estimates{tag}.csv", index=False)
+    write_csv(est, OUT / f"p2_direct_estimates{tag}.csv", index=False)
     facts["J_inflation_vs_ff"] = est.groupby("hazard").J_over_ff.median().round(4).to_dict()
     facts["share_lh_feasible_by_h"] = est.groupby("hazard").apply(lambda g: float((g.Q >= Q_MIN).mean())).round(3).to_dict()
     facts["share_ff_feasible_covered"] = est.groupby("hazard").apply(lambda g: float((g.q_ff >= Q_MIN).mean())).round(3).to_dict()
@@ -275,7 +304,7 @@ def main():
     best = fam[fam.Q >= Q_MIN].sort_values("J").groupby(["family", "hazard"]).head(1)
     best_ff = ffc[(ffc.q_ff >= Q_MIN) & (ffc.spot_fraction > 0)].assign(
         family=lambda d: d.policy_label + np.where(d.spot_fraction >= 0.999, ", spot 100%", ", spot <100%")).sort_values("J_ff").groupby("family").head(1)
-    best.to_csv(OUT / f"p2_f1_best{tag}.csv", index=False)
+    write_csv(best, OUT / f"p2_f1_best{tag}.csv", index=False)
     facts["f1_best"] = best[["family", "hazard", "instance_type", "tp", "replicas", "spot_fraction", "J", "Q", "reps", "losses", "refunded_share"]].round(5).to_dict(orient="records")
 
     fig, ax = plt.subplots(figsize=(7.6, 4.6))
@@ -306,11 +335,11 @@ def main():
     ax.set_xticklabels(["failure-\nfree", "3", "10", "30"])
     ax.set_xlabel("per-instance hazard h (losses per instance-day, log scale)")
     ax.set_ylabel("\\$ per 1000 SLO-meeting requests (interactive)")
-    ax.set_title("F1 (partial, mostly 1 rep per point): the h ≤ 10 minimum (~0.4x on-demand) is H100 TP4 x6 on lucky\ndraws with 0–1 losses; with 4–14 losses that fleet misses q. At h=30 the minimum is ~0.64x" if "partial" in str(a.runs)
-                 else "F1: cheapest spot fleet meeting q ≥ 0.95, per policy family, vs all-on-demand")
+    ax.set_title("EXPLORATORY F1 (partial, mostly 1 rep per point): the h ≤ 10 minimum (~0.4x on-demand) is H100 TP4 x6 on lucky\ndraws with 0–1 losses; with 4–14 losses that fleet misses q. At h=30 the minimum is ~0.64x" if "partial" in str(a.runs)
+                 else "EXPLORATORY F1: cheapest spot fleet meeting q ≥ 0.95, per policy family, vs all-on-demand")
     fig.text(0.01, -0.07, CAVEAT + ". Min over COVERED candidates only; partial coverage = upper bound on the true envelope.\n"
              "No point is 'usable' by arch §6.3 (regime cycles 3.9 < 20 in a 12 h window).", fontsize=6.5, color=INK2)
-    save(fig, f"p2_f1_breakeven{tag}")
+    save_labelled(fig, f"p2_f1_breakeven{tag}")
 
     # ---------------- 6. F2 regret: failure-agnostic choice vs failure-aware choice (covered set)
     agn = feas_ff[feas_ff.spot_fraction > 0].sort_values("J_ff")
@@ -335,7 +364,7 @@ def main():
                         regret_rel=(a0.J - aw.J) / aw.J if a0.Q >= Q_MIN else math.nan,
                         n_covered=len(g), n_aware_feasible=len(aware_pool)))
     reg = pd.DataFrame(reg)
-    reg.to_csv(OUT / f"p2_f2_regret{tag}.csv", index=False)
+    write_csv(reg, OUT / f"p2_f2_regret{tag}.csv", index=False)
     facts["f2_regret"] = reg.round(5).to_dict(orient="records")
     print(reg.to_string())
 
@@ -356,7 +385,7 @@ def main():
                        aware_J=None if aw is None else aw.J, aware_q=None if aw is None else aw[f"q__{SLO}"],
                        aware_over_agn_J=None if aw is None else aw.J / a0.J))
     rr = pd.DataFrame(rr)
-    rr.to_csv(OUT / f"p2_f2_regret_same_rep{tag}.csv", index=False)
+    write_csv(rr, OUT / f"p2_f2_regret_same_rep{tag}.csv", index=False)
     facts["f2_regret_same_rep"] = rr.round(5).to_dict(orient="records")
     print(rr.to_string())
 
@@ -379,9 +408,9 @@ def main():
     ax.legend(loc="upper left", ncol=2, fontsize=7)
     ax.set_xlabel("failure-free \\$ per 1000 SLO-meeting requests (log)")
     ax.set_ylabel("with failures: \\$ per 1000 SLO-meeting requests (log)")
-    ax.set_title("F2 view (partial): failures shift costs only a little, but push many near-q_min fleets below 0.95")
+    ax.set_title("EXPLORATORY F2 view (partial): failures shift costs only a little, but push many near-q_min fleets below 0.95")
     fig.text(0.01, -0.07, CAVEAT + ". Covered candidates only; dotted = no change.", fontsize=6.5, color=INK2)
-    save(fig, f"p2_f2_scatter{tag}")
+    save_labelled(fig, f"p2_f2_scatter{tag}")
 
     # chart: ΔQ vs replica-losses per replica, by policy
     fig, ax = plt.subplots(figsize=(7.2, 4.4))
@@ -400,7 +429,7 @@ def main():
     ax.set_title("Tight fleets (failure-free q ≤ 0.97) lose ~1.6x their capacity deficit in q;\nfleets with headroom (q > 0.97) lose only ~0.1–0.3x")
     ax.legend(fontsize=7, loc="lower left")
     fig.text(0.01, -0.07, CAVEAT + ". Deficit = replica-hours not admitting work (notice→ready) / total. Matched on (type, TP, replicas, standby, seed).", fontsize=6.5, color=INK2)
-    save(fig, f"p2_dq_vs_losses{tag}")
+    save_labelled(fig, f"p2_dq_vs_losses{tag}")
 
     # chart: losses observed vs expected
     fig, ax = plt.subplots(figsize=(6.8, 4.4))
@@ -415,7 +444,7 @@ def main():
     ax.set_ylabel("observed provider losses per run (+0.3, log)")
     ax.set_title("Losses track h x exposure on average but are strongly over-dispersed (bursty regimes)")
     ax.legend()
-    save(fig, f"p2_losses{tag}")
+    save_labelled(fig, f"p2_losses{tag}")
 
     # chart: replacement time distribution
     fig, ax = plt.subplots(figsize=(6.8, 4.0))
@@ -429,7 +458,7 @@ def main():
     ax.set_xlabel("replacement launch → ready (s)")
     ax.set_ylabel("cumulative share of replacements")
     ax.set_title("Replacement time is nearly deterministic: 223 s for ~90% of replacements on every type\n(15 s pending + 120 s boot + 28 s load + 60 s init); the load is capped by 40 Gbps deserialization, not the NIC")
-    save(fig, f"p2_replacement_time{tag}")
+    save_labelled(fig, f"p2_replacement_time{tag}")
 
     (OUT / f"phase2_facts{tag}.json").write_text(json.dumps(facts, indent=1, default=str))
     print(json.dumps({k: facts[k] for k in facts if k not in ("coverage",)}, indent=1, default=str)[:6000])

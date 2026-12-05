@@ -491,6 +491,9 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
             u = units.get(sh.key)
             if u is None:
                 raise PlanError(f"sizing.json has no entry for shape {sh.key} (re-run `size`)")
+            if u.get("status") == "unresolved":
+                raise PlanError(f"sizing.json: shape {sh.key} is unresolved (probe execution errors: "
+                                f"{u.get('unresolved_slos')}); re-run `size --retry-errors` or fix the probes")
             if u.get("status") != "ok":
                 continue
             n_min = {k: int(v) for k, v in u["n_min"].items()}
@@ -526,6 +529,9 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
                 u = units.get(uk)
                 if u is None:
                     raise PlanError(f"sizing.json has no entry for P/D unit {uk} (re-run `size`)")
+                if u.get("status") == "unresolved":
+                    raise PlanError(f"sizing.json: P/D unit {uk} is unresolved (probe execution errors: "
+                                    f"{u.get('unresolved_slos')}); re-run `size --retry-errors` or fix the probes")
                 if u.get("status") != "ok":
                     continue
                 k_min = {k: int(v) for k, v in u["n_min"].items()}

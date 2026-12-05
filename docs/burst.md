@@ -183,8 +183,10 @@ T="--timing-dir data/timing/specs --systems data/vendor/aisim_data_cache/systems
 
    ```bash
    python -m analysis report  data/runs/f1f2-v3/runs --out data/runs/f1f2-v3/report --plan burst_plans/f1f2-v3/plan
-   python -m analysis figures data/runs/f1f2-v3/runs --out data/runs/f1f2-v3/figs
+   python -m analysis figures data/runs/f1f2-v3/runs --out data/runs/f1f2-v3/figs --plan burst_plans/f1f2-v3/plan
    ```
+
+   `--plan` supplies q_min (the spec's, 0.95 for v3) and the plan join (planned candidate universes, complete seed-matched replications); without it every selection is labeled exploratory.
 
    **Failure-free re-billing:** it reads each failure-free run's `provider.toml`, which the runner copies beside the run. The provider path in `run.toml` belongs to the worker that made the plan.
 

@@ -76,24 +76,35 @@ def find_plan_dir(p: Path) -> Optional[Path]:
 
 
 def load(paths: Sequence[Path], plan_dir: Optional[Path] = None) -> tuple:
-    """(ledger DataFrame, sources [{path, kind, sha256|n_rows}], plan_dir or None)."""
-    frames, sources, plan = [], [], None
+    """(ledger DataFrame, sources [{path, kind, sha256|n_rows, plan_dir}], plan_dir or None).
+
+    An explicit ``plan_dir`` binds every input. Otherwise each input's own plan is found; inputs
+    that resolve to different plans are refused (one report joins one plan; review of the audit
+    fixes), rather than silently joining all of them to the first plan found."""
+    frames, sources, found = [], [], []
     for p in map(Path, paths):
         if p.is_file() and p.suffix == ".parquet":
             df = pd.read_parquet(p)
-            sources.append({"path": str(p), "kind": "ledger", "sha256": _sha256(p), "n_rows": len(df)})
-            plan = plan or find_plan_dir(p.parent)
+            local_plan = plan_dir or find_plan_dir(p.parent)
+            sources.append({"path": str(p), "kind": "ledger", "sha256": _sha256(p), "n_rows": len(df),
+                            "plan_dir": str(local_plan) if local_plan else None})
         elif p.is_dir():
             rd = resolve_runs_dir(p)
             df = L.build(rd, plan_dir=plan_dir)
-            local_plan = plan_dir or find_plan_dir(p)
+            local_plan = plan_dir or find_plan_dir(p) or L.find_plan_dir(rd, L.read_index(rd))
             sources.append({"path": str(rd), "kind": "runs_dir", "n_rows": len(df),
                             "plan_dir": str(local_plan) if local_plan else None})
-            plan = plan or local_plan
         else:
             raise FileNotFoundError(f"{p}: not a ledger .parquet or runs directory")
+        if local_plan is not None:
+            found.append(Path(local_plan).resolve())
         df["source"] = str(p)
         frames.append(df)
+    distinct = sorted(set(found))
+    if plan_dir is None and len(distinct) > 1:
+        raise ValueError("inputs belong to different plans (" + ", ".join(map(str, distinct)) + "): pass --plan for "
+                         "a common plan or analyze each plan's runs separately")
+    plan = Path(plan_dir) if plan_dir is not None else (distinct[0] if distinct else None)
     df = pd.concat(frames, ignore_index=True, sort=False) if frames else pd.DataFrame()
     L.check_timing_model(df)
     return df, sources, plan
@@ -180,7 +191,10 @@ def enrich(df: pd.DataFrame) -> pd.DataFrame:
     mode = _col(df, "mode", "").map(str)
     proc = _col(df, "process_name", "").map(str)
     eff = mode.copy()
-    eff[(mode == "long_horizon") & (proc == "none")] = "failure_free"
+    # A spot-free candidate's substituted failure-free row (estimators.with_spot_free) stands for
+    # its failure-mode run of the failure cell: it stays long-horizon there.
+    sub = _col(df, "spot_free_substitute", False).fillna(False).astype(bool)
+    eff[(mode == "long_horizon") & (proc == "none") & ~sub] = "failure_free"
     eff[(mode == "long_horizon") & (proc == "trace")] = "trace"
     eff[(mode == "long_horizon") & (proc == "event_conditioned")] = "event_unpaired"
     df["eff_mode"] = eff
@@ -261,13 +275,32 @@ class Context:
     git: dict = field(default_factory=lambda: {"git_sha": None, "git_dirty": None})
     ledger_sha256: str = ""
     ledger_path: Optional[str] = None
+    # q_min provenance (analysis.coverage.resolve_q_min) and the variant class this context is
+    # restricted to (None: not partitioned).
+    q_min_info: dict = field(default_factory=dict)
+    variant: Optional[str] = None
     _cache: Dict[str, object] = field(default_factory=dict)
+
+    @property
+    def plan_index(self):
+        """The plan join (analysis.coverage.PlanIndex), None without a plan dir."""
+        if "plan_index" not in self._cache:
+            from ..coverage import PlanIndex
+
+            self._cache["plan_index"] = PlanIndex.load(self.plan_dir) if self.plan_dir else None
+        return self._cache["plan_index"]
+
+    def restrict_variant(self, v: str) -> "Context":
+        """The same context on variant class ``v`` only (precision partition, results audit)."""
+        cache = {k: x for k, x in self._cache.items() if k == "plan_index"}
+        return replace(self, df=self.df[E.variant_classes(self.df) == v], variant=v, _cache=cache)
 
     def with_data(self, data: Optional[pd.DataFrame]) -> Context:
         """Use a prepared ledger frame with fresh computations and the same figure options."""
         if data is None:
             return self
-        return replace(self, df=enrich(data), _cache={})
+        cache = {k: x for k, x in self._cache.items() if k == "plan_index"}
+        return replace(self, df=enrich(data), _cache=cache)
 
     @property
     def ok(self) -> pd.DataFrame:
@@ -316,6 +349,8 @@ class Context:
                                          (v if math.isfinite(v) else "unbounded" for v in definition)))
                                 for definition in self.slo_definitions()],
             "q_min": self.q_min,
+            **{k: v for k, v in self.q_min_info.items() if k != "q_min"},
+            "variant_partition": self.variant,
             "resamples": self.resamples,
             "ttft_overheads_s": list(self.ttft_overheads),
             "n_rows": int(len(self.df)),
@@ -331,7 +366,7 @@ class Context:
         return d
 
 
-def build_context(paths: Sequence[Path], *, slo: Optional[str] = None, q_min: float = 0.99, filters=(),
+def build_context(paths: Sequence[Path], *, slo: Optional[str] = None, q_min: Optional[float] = None, filters=(),
                   resamples: int = 2000, plan_dir: Optional[Path] = None, data_root: Optional[Path] = None,
                   pareto_hazards=None, refstats=None, analytic_rk: bool = False, ledger_out: Optional[Path] = None,
                   ttft_overheads=(0.0, 0.3)) -> Context:
@@ -342,11 +377,18 @@ def build_context(paths: Sequence[Path], *, slo: Optional[str] = None, q_min: fl
         ledger_path = str(ledger_out)
     overheads = sorted({0.0, *map(float, ttft_overheads or ())})
     frame = S_.add_columns(raw, overheads) if any(o > 0 for o in overheads) else raw
+    # Spot-free (all-on-demand) candidates have no failure runs: their failure-free rows stand in
+    # at every paired failure cell, in every report path (results audit blocker 3).
+    frame = E.with_spot_free(frame)
     df = apply_filters(enrich(frame), filters)
-    ctx = Context(df=df, slo=slo or default_slo(df), q_min=q_min, sources=sources, plan_dir=plan_dir or plan,
+    from ..coverage import resolve_q_min
+
+    # q_min from the plan's spec unless given explicitly; an override is recorded (blocker 2).
+    qm = resolve_q_min(plan_dir or plan, q_min)
+    ctx = Context(df=df, slo=slo or default_slo(df), q_min=qm.value, sources=sources, plan_dir=plan_dir or plan,
                   data_root=data_root or find_data_root(paths), filters=list(filters), resamples=resamples,
                   pareto_hazards=list(pareto_hazards) if pareto_hazards else None, refstats=refstats,
-                  analytic_rk=analytic_rk, ttft_overheads=overheads)
+                  analytic_rk=analytic_rk, ttft_overheads=overheads, q_min_info=qm.as_dict())
     ctx.git = git_info(Path(__file__).resolve().parent)
     ctx.ledger_sha256 = ledger_hash(raw)
     ctx.ledger_path = ledger_path

@@ -70,7 +70,89 @@ def _cached(ctx: Context, key: str, fn):
     return ctx._cache[key]
 
 
-# ------------------------------------------------------------------------------ per (cand, cell)
+def ledger_frame(ctx: Context) -> pd.DataFrame:
+    """ctx.df in the estimators' column convention (planner keys, effective mode)."""
+    def f():
+        df = ctx.df.copy()
+        df["meta_candidate_key"] = df["cand"]
+        df["meta_cell"] = df["cell"]
+        df["mode"] = df["eff_mode"]
+        if "policy" not in df.columns:
+            df["policy"] = ""
+        if "split" not in df.columns:
+            df["split"] = ""
+        if "rep" not in df.columns:
+            df["rep"] = np.arange(len(df))
+        return df
+    return _cached(ctx, "ledger_frame", f)
+
+
+def universe(ctx: Context, cell: str) -> Optional[set]:
+    """The cell's planned candidate universe (variant-restricted), None without a plan join."""
+    plan = ctx.plan_index
+    if plan is None or cell not in plan.cells:
+        return None
+    from ..coverage import variant_mapper
+
+    df = ledger_frame(ctx)
+    return plan.universe(cell, variant_of=variant_mapper(df, plan), variant=ctx.variant, df=df)
+
+
+def cell_coverage(ctx: Context, cell: str, split: str, cands=None, *, slo=None):
+    """`coverage.complete_per_rep` of the long-horizon rows of ``cell`` on ``split`` over the
+    planned universe (or ``cands``; without a plan: the candidates observed at the cell)."""
+    from ..coverage import complete_per_rep
+
+    df = ledger_frame(ctx)
+    if cands is None:
+        u = universe(ctx, cell)
+        cands = u if u is not None else set(df.loc[(df["mode"] == "long_horizon") & (df["meta_cell"] == cell), "cand"])
+    plan = ctx.plan_index
+    ffc = plan.ff_cell(cell) if plan is not None else None
+    return complete_per_rep(df, "long_horizon", cell, cands, split, slo or ctx.slo, plan=plan if plan and cell in plan.cells else None,
+                            ff_cell=ffc)
+
+
+def _flag_complete(ctx: Context, t: pd.DataFrame, split: str) -> pd.DataFrame:
+    """Adds ``complete`` / ``incomplete_reason`` / ``evidence`` per (cell, cand) row of a direct
+    table: complete = every planned replication of the split present, ok, finite and
+    seed-matched (results audit blocker 4). Rankings use complete rows only.
+
+    ``evidence`` is "official" only for complete rows of a cell **the plan knows** (a plan for
+    another cell proves nothing here) whose **whole ranking universe** is complete (a planned
+    rival that is missing or incomplete could have been cheaper); else "exploratory" with the
+    reason in ``evidence_reason`` (review of the audit fixes)."""
+    if not len(t):
+        return t
+    t = t.copy()
+    t["complete"], t["incomplete_reason"], t["evidence_reason"] = True, "", ""
+    t["evidence"] = "exploratory"
+    for cell, g in t.groupby("cell"):
+        if split not in ("heldout", "selection"):
+            t.loc[g.index, ["complete", "incomplete_reason"]] = [False, f"split {split}"]
+            t.loc[g.index, "evidence_reason"] = f"split {split}"
+            continue
+        u = universe(ctx, cell)
+        cov = cell_coverage(ctx, cell, split, cands=set(g["cand"]) if u is None else set(g["cand"]) | u)
+        for i, c in zip(g.index, g["cand"]):
+            if u is not None and c not in u:
+                t.at[i, "complete"], t.at[i, "incomplete_reason"] = False, "not in the cell's planned universe"
+            elif c in cov.incomplete:
+                t.at[i, "complete"], t.at[i, "incomplete_reason"] = False, cov.incomplete[c]
+        if u is None:
+            why = "no plan join for this cell"
+        else:
+            bad = sorted(c for c in u if c in cov.incomplete)
+            why = f"{len(bad)}/{len(u)} planned candidates of the cell incomplete" if bad else ""
+        t.loc[g.index, "evidence_reason"] = why
+        t.loc[g.index, "evidence"] = np.where(t.loc[g.index, "complete"].astype(bool) & (why == ""), "official", "exploratory")
+    # Never carry a surviving-rep estimate on an excluded row (it must not be drawn or ranked).
+    bad = ~t["complete"].astype(bool)
+    for col in [c for c in t.columns if c in ("J", "Q", "J_lo", "J_hi", "J_gross") or c.endswith("_p99") or c.startswith(("J@", "Q@"))]:
+        t.loc[bad, col] = math.nan
+    return t
+
+
 def cand_cell_table(ctx: Context, rows: pd.DataFrame, estimator: str) -> pd.DataFrame:
     """One row per (cell, candidate): J with delta-t CI, gross J (before refunds), refunded
     share, Q, latency quantiles, losses per replication, §6.3 usability flags."""
@@ -116,7 +198,16 @@ def cand_cell_table(ctx: Context, rows: pd.DataFrame, estimator: str) -> pd.Data
 def direct(ctx: Context) -> Tuple[pd.DataFrame, str]:
     def f():
         rows, split = ctx.rows("long_horizon")
-        return cand_cell_table(ctx, rows, "direct"), split
+        if split == "heldout" and ctx.slo is not None:
+            df = ledger_frame(ctx)
+            validated = []
+            for cell, group in rows.groupby("cell"):
+                cov = cell_coverage(ctx, cell, split, cands=set(group["cand"]))
+                validated.append(df.iloc[cov.row_positions])
+                # Keep incomplete candidates visible for the exclusion records.
+                validated.append(group[group["cand"].isin(cov.incomplete)])
+            rows = pd.concat(validated, ignore_index=True)
+        return _flag_complete(ctx, cand_cell_table(ctx, rows, "direct"), split), split
     return _cached(ctx, "direct", f)
 
 
@@ -205,6 +296,8 @@ def best_per(t: pd.DataFrame, keys: List[str], q_min: float) -> pd.DataFrame:
     minimal J when none satisfies it)."""
     if not len(t):
         return t
+    if "complete" in t.columns:  # never rank a candidate on its surviving replications
+        t = t[~t["complete"].eq(False)]
     out = []
     for _, g in t.groupby(keys, sort=True, dropna=False):
         ok = g[(g["Q"] >= q_min) & g["J"].notna()]
@@ -273,22 +366,16 @@ def f1_envelope(ctx: Context) -> pd.DataFrame:
     def f():
         if not len(ctx.df) or ctx.slo is None:
             return pd.DataFrame()
-        df = ctx.df.copy()
-        df["meta_candidate_key"] = df["cand"]
-        df["meta_cell"] = df["cell"]
-        df["mode"] = df["eff_mode"]
-        if "policy" not in df.columns:
-            df["policy"] = ""
-        if "split" not in df.columns:
-            df["split"] = ""
-        if "rep" not in df.columns:
-            df["rep"] = np.arange(len(df))
-        env = E.f1_envelope(df, ctx.slo, ctx.q_min)
+        df = ledger_frame(ctx)
+        env = E.f1_envelope(df, ctx.slo, ctx.q_min, plan=ctx.plan_index, variant=ctx.variant)
         if not len(env):
             return env
         ok = df[df["status"].astype(str).eq("ok")]
         cell_cols = [c for c in ("slice", "hazard", "meta_ff_cell") if c in ok.columns]
-        cmeta = ok.groupby(["mode", "meta_cell"], sort=False)[cell_cols].first().reset_index().rename(
+        # Cell metadata from native rows (a substituted spot-free row carries its failure cell's
+        # hazard too, but native rows are the reference).
+        nat = ok[~ok["spot_free_substitute"].fillna(False).astype(bool)] if "spot_free_substitute" in ok else ok
+        cmeta = nat.groupby(["mode", "meta_cell"], sort=False)[cell_cols].first().reset_index().rename(
             columns={"meta_cell": "cell", "meta_ff_cell": "ff_cell"})
         env = env.merge(cmeta, on=["mode", "cell"], how="left")
         if "ff_cell" not in env.columns:
@@ -326,18 +413,38 @@ def f1_envelope(ctx: Context) -> pd.DataFrame:
 
 # ------------------------------------------------------------------------------ regret / Pareto
 def failure_cells(ctx: Context) -> pd.DataFrame:
+    """Failure cells with ok long-horizon rows, plus (with a plan join) every planned failure cell
+    without any, so a cell where every run failed is reported as insufficient coverage instead of
+    vanishing (``planned_no_rows``; review of the audit fixes)."""
+    cols = ["cell", "hazard", "burstiness", "slice", "alt", "n_cands", "has_ff_cell", "planned_no_rows"]
     rows = ctx.ok[ctx.ok["eff_mode"] == "long_horizon"] if len(ctx.ok) else ctx.ok
-    if not len(rows):
-        return pd.DataFrame(columns=["cell", "hazard", "burstiness", "slice", "alt", "n_cands"])
-    g = rows.groupby("cell")
-    t = pd.DataFrame({
-        "hazard": g["hazard"].first(), "burstiness": g["burstiness"].first(), "slice": g["slice"].first(),
-        "alt": g["meta_robustness_alt"].first() if "meta_robustness_alt" in rows else "",
-        "n_cands": g["cand"].nunique(),
-        "has_ff_cell": g["meta_ff_cell"].apply(lambda s: s.notna().any()) if "meta_ff_cell" in rows else False,
-    }).reset_index()
-    t["alt"] = t["alt"].fillna("")
-    return t
+    if len(rows):
+        g = rows.groupby("cell")
+        t = pd.DataFrame({
+            "hazard": g["hazard"].first(), "burstiness": g["burstiness"].first(), "slice": g["slice"].first(),
+            "alt": g["meta_robustness_alt"].first() if "meta_robustness_alt" in rows else "",
+            "n_cands": g["cand"].nunique(),
+            "has_ff_cell": g["meta_ff_cell"].apply(lambda s: s.notna().any()) if "meta_ff_cell" in rows else False,
+        }).reset_index()
+        t["alt"] = t["alt"].fillna("")
+        t["planned_no_rows"] = False
+    else:
+        t = pd.DataFrame(columns=cols)
+    plan = ctx.plan_index
+    if plan is not None:
+        extra = []
+        for c in plan.failure_cells():
+            if c in set(t["cell"]):
+                continue
+            if ctx.variant is not None and not universe(ctx, c):
+                continue  # planned, but not for this variant partition
+            info = plan.cells[c]
+            extra.append({"cell": c, "hazard": info.get("hazard"), "burstiness": math.nan, "slice": f"planned:{c}",
+                          "alt": info.get("alt") or "", "n_cands": 0, "has_ff_cell": info.get("ff_cell") is not None,
+                          "planned_no_rows": True})
+        if extra:
+            t = pd.concat([t, pd.DataFrame(extra)], ignore_index=True)
+    return t[cols] if len(t) else pd.DataFrame(columns=cols)
 
 
 def regret(ctx: Context) -> Tuple[pd.DataFrame, List[str]]:
@@ -349,10 +456,8 @@ def regret(ctx: Context) -> Tuple[pd.DataFrame, List[str]]:
         out = []
         if not len(cells):
             return pd.DataFrame(), ["no long-horizon (direct) runs"]
-        df = ctx.df.copy()
-        df["meta_candidate_key"] = df["cand"]
-        df["meta_cell"] = df["cell"]
-        df["mode"] = df["eff_mode"].where(df["eff_mode"] != "trace", "trace")
+        df = ledger_frame(ctx)
+        plan = ctx.plan_index
         for _, c in cells.iterrows():
             if c["alt"]:
                 continue
@@ -360,12 +465,16 @@ def regret(ctx: Context) -> Tuple[pd.DataFrame, List[str]]:
                 notes.append(f"cell {c['cell']}: no paired failure-free cell (planner meta ff_cell)")
                 continue
             try:
-                r = E.regret(df, c["cell"], ctx.slo, ctx.q_min, resamples=ctx.resamples)
+                p = plan if plan is not None and c["cell"] in plan.cells else None
+                r = E.regret(df, c["cell"], ctx.slo, ctx.q_min, resamples=ctx.resamples, plan=p,
+                             universe=universe(ctx, c["cell"]) if p is not None else None)
             except (KeyError, ValueError, IndexError) as e:
                 notes.append(f"cell {c['cell']}: {e}")
                 continue
             d = r.as_dict()
-            d.update(hazard=c["hazard"], burstiness=c["burstiness"], slice=c["slice"])
+            d.update(hazard=c["hazard"], burstiness=c["burstiness"], slice=c["slice"],
+                     coverage_status="insufficient coverage: no ok failure runs at this planned cell"
+                     if bool(c.get("planned_no_rows")) else "")
             if r.notes:
                 notes.append(f"cell {c['cell']}: {'; '.join(r.notes)}")
             out.append(d)
@@ -374,13 +483,32 @@ def regret(ctx: Context) -> Tuple[pd.DataFrame, List[str]]:
 
 
 def pareto_cell(ctx: Context, cell: str, latency: str = "ttft_p99") -> pd.DataFrame:
+    """Pareto front (J min, latency min, Q max; Q ≥ q_min) over the cell's candidates with
+    complete matched held-out replications (results audit blocker 4). Incomplete candidates and
+    planned candidates without any row are listed with ``excluded_reason`` and never ranked."""
     from .. import pareto as P
 
     t, _ = direct(ctx)
     t = t[t["cell"] == cell].copy()
+    u = universe(ctx, cell)
+    if u is not None:
+        missing = sorted(u - set(t["cand"]))
+        if missing:
+            cov = cell_coverage(ctx, cell, "heldout", cands=missing)
+            extra = pd.DataFrame({"cell": cell, "cand": missing, "label": [m[:8] for m in missing], "complete": False,
+                                  "incomplete_reason": [cov.incomplete.get(m, "no rows") for m in missing],
+                                  "J": math.nan, "Q": math.nan, latency: math.nan,
+                                  "hazard": t["hazard"].iloc[0] if len(t) else math.nan})
+            t = pd.concat([t, extra], ignore_index=True)
     if not len(t):
         return t
-    return P.front(t, {"J": "min", latency: "min", "Q": "max"}, {"Q": (">=", ctx.q_min)})
+    if "complete" not in t.columns:
+        t["complete"], t["incomplete_reason"] = True, ""
+    ok = t["complete"].fillna(False).astype(bool)
+    ranked = P.front(t[ok], {"J": "min", latency: "min", "Q": "max"}, {"Q": (">=", ctx.q_min)}) if ok.any() else t[ok]
+    rest = t[~ok].assign(pareto=False, feasible=False, excluded_reason=t.loc[~ok, "incomplete_reason"])
+    out = pd.concat([ranked.assign(excluded_reason=""), rest], ignore_index=True)
+    return out
 
 
 def pareto_cells(ctx: Context) -> List[str]:
@@ -406,20 +534,67 @@ def pareto_cells(ctx: Context) -> List[str]:
 
 
 # ------------------------------------------------------------------------------ F3
+def _base_cell_of(ctx: Context) -> dict:
+    """Event cell → its base arms' cell (plan.json ``ec_cell`` → ``ec_base_cell``)."""
+    out = {}
+    if ctx.plan_dir is not None and (Path(ctx.plan_dir) / "plan.json").is_file():
+        for c in json.loads((Path(ctx.plan_dir) / "plan.json").read_text()).get("cells") or []:
+            if c.get("ec_cell"):
+                out[c["ec_cell"]] = c.get("ec_base_cell") or c["ec_cell"]
+    return out
+
+
 def pairs(ctx: Context) -> pd.DataFrame:
-    """Event-conditioned pairs: ΔC, ΔN_SLO, Δ(1−Q) and Δ latency quantiles (event − base)."""
+    """Event-conditioned pairs: ΔC, ΔN_SLO, Δ(1−Q) and Δ latency quantiles (event − base).
+
+    One record per **event arm**: each event is paired with the base arm of the same pair_id in
+    its own cell's base cell (several hazard cells share one hazard-free base cell and its
+    pair_ids; results audit). Identical base records (same run key, e.g. one run in two ledgers)
+    are deduplicated; the base must share the event's draw identity (rep, split, seed). An event
+    with no base, conflicting bases or a mismatched draw is not paired; ``.attrs["excluded"]``
+    lists it with the reason (review of the audit fixes: nothing is dropped silently)."""
+    from ..coverage import _s
+
+    excluded: List[dict] = []
+    empty = pd.DataFrame()
+    empty.attrs["excluded"] = excluded
     if not len(ctx.ok) or "pair_id" not in ctx.ok or ctx.slo is None:
-        return pd.DataFrame()
+        return empty
     ec = ctx.ok[(ctx.ok["eff_mode"] == "event_conditioned") & ctx.ok["pair_id"].notna()]
     if not len(ec):
-        return pd.DataFrame()
+        return empty
     n_col = f"n_slo__{ctx.slo}"
+    base_of = _base_cell_of(ctx)
+    bases = ec[ec["arm"] == "base"]
+    run_key = next((k for k in ("planner_key", "run_id", "run_dir") if k in ec.columns), None)
+    draw = ["rep", "split", "rep_seed"]
+    operands = ["cost", "n_counted", n_col, "hist_ttft", "hist_max_gap", "hist_e2e"]
+    comparison = [k for k in draw + operands + ["cell", "k", "t0_index"] if k in ec.columns]
     out = []
-    for pid, g in ec.groupby("pair_id"):
-        b, e = g[g["arm"] == "base"], g[g["arm"] == "event"]
-        if not (len(b) and len(e)):
+    for _, e in ec[ec["arm"] == "event"].sort_values(["cell", "pair_id", "cand"]).iterrows():
+        b = bases[(bases["pair_id"] == e["pair_id"]) & (bases["cand"] == e["cand"])]
+        bc = base_of.get(e["cell"])
+        if bc is not None:
+            b = b[b["cell"] == bc]
+        if run_key is not None and len(b) > 1 and b[run_key].notna().all():
+            b = b.drop_duplicates(subset=[run_key, *comparison])
+        why = None
+        if len(b) == 0:
+            why = "no base arm" + (f" in base cell {bc}" if bc is not None else "")
+        elif len(b) > 1:
+            why = f"{len(b)} conflicting base arms"
+        else:
+            base = b.iloc[0]
+            bad = [k for k in draw if _s(e.get(k)) is None or _s(e.get(k)) != _s(base.get(k))]
+            if bad:
+                why = "base draw differs from the event's: " + ", ".join(
+                    f"{k} (base={base.get(k)}, event={e.get(k)})" for k in bad)
+        if why is not None:
+            excluded.append({"pair_id": str(e["pair_id"]), "cand": str(e["cand"]), "cell": str(e["cell"]),
+                             "k": int(e["k"]) if pd.notna(e.get("k")) else None, "reason": why})
             continue
-        b, e = b.iloc[0], e.iloc[0]
+        b = b.iloc[0]
+        pid = e["pair_id"]
         rec = {"pair_id": pid, "k": int(e["k"]), "cand": e["cand"], "cell": e["cell"], "split": e["split"],
                "dC": e["cost"] - b["cost"], "dN": e[n_col] - b[n_col],
                "dFail": (e["n_counted"] - e[n_col]) - (b["n_counted"] - b[n_col])}
@@ -436,7 +611,9 @@ def pairs(ctx: Context) -> pd.DataFrame:
         for a in ("family", "policy_variant", "net_variant", "standby_n"):
             rec[a] = e.get(a)
         out.append(rec)
-    return pd.DataFrame(out)
+    res = pd.DataFrame(out)
+    res.attrs["excluded"] = excluded
+    return res
 
 
 def pairs_by_k(p: pd.DataFrame, by: Tuple[str, ...] = ("policy_variant",)) -> pd.DataFrame:
@@ -467,6 +644,8 @@ def clusters(ctx: Context) -> pd.DataFrame:
                 continue
             for c in json.loads(r["recovery"]):
                 d = {k: c[k] for k in ("t_kill_s", "k", "k_serving", "recovery_s", "notice_to_ready_s", "lost_capacity_s", "censored")}
+                # Older ledgers (built before the field existed) carry timestamp-paired promotions.
+                d["promotion_attribution"] = c.get("promotion_attribution", "timestamp (legacy records)")
                 for k in ("t_warm_s", "t_end_s"):
                     d[k] = r.get(k)
                 d.update(cand=r["cand"], cell=r["cell"], eff_mode=r["eff_mode"], run=r["label"],
@@ -773,12 +952,10 @@ def robustness(ctx: Context) -> pd.DataFrame:
     def f():
         if not len(ctx.ok) or "meta_headline_cell" not in ctx.df:
             return pd.DataFrame()
-        df = ctx.df.copy()
-        df["meta_candidate_key"] = df["cand"]
-        df["meta_cell"] = df["cell"]
-        df["mode"] = df["eff_mode"]
+        df = ledger_frame(ctx)
         try:
-            return E.robustness_table(df, ctx.slo, ctx.q_min, resamples=min(ctx.resamples, 1000))
+            return E.robustness_table(df, ctx.slo, ctx.q_min, resamples=min(ctx.resamples, 1000), plan=ctx.plan_index,
+                                      variant=ctx.variant)
         except (KeyError, ValueError, IndexError):
             return pd.DataFrame()
     return _cached(ctx, "robust", f)

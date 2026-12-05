@@ -106,7 +106,7 @@ SpotLab is a CPU-only, trace-driven simulator. It answers: *what does it really 
 | Speculative decoding vs AISim | `data/validation/ff-llama3.1-8b-h100-vllm-tp1-spec/report.md`, `ff-dsv4-flash-fp8-h200-vllm-tp4-spec/` | 100% exact (scheduling and pricing); distributional pass |
 | Independent accuracy vs published benchmarks | `data/validation/benchmarks/report.md`, `results.json` | vLLM throughput median 6.9% error; TPOT ~14%; TTFT ~40% low (compute only) |
 | First eviction runs (Llama-70B, 6×p5, 12 h) | `data/runs/first-eviction{,-v2}/report.md` | Independent losses are minor; correlated whole-pool losses hurt (Q −2.5 pp, TTFT p99 240 s); replacing at the notice gives +1.5 pp Q |
-| P/D hand-offs over NICs | `data/runs/handoff-sanity/` | RDMA negligible; TCP single-flow 5 Gbps dominates (Q 0.81 → 0.63) |
+| P/D hand-offs over NICs | `data/runs/handoff-sanity/` | RDMA negligible; TCP single-flow 5 Gbps dominates (failure-free Q 0.812 → 0.632; with evictions 0.654 → 0.505) |
 | Environment fits | `data/env/README.md`, `fit_*.json` | Per-AZ hazards 2.3 / 9.8 / 19 per instance-day; severity unidentified, so it is a sweep axis |
 | Coverage | `data/coverage/coverage.md`, `long_context.json` | AISim measured to 16k prefill / 64k decode, extrapolated beyond (labeled) |
 | Demo figures | `data/figures/first-eviction/` | Pipeline demo (not a sweep) |
@@ -204,9 +204,12 @@ python -m tools.planner plan experiments/f1f2_v3_llama70b_bf16.toml --out $P/pla
 python -m tools.planner size experiments/f1f2_v3_llama70b_bf16.toml --out $P/plan --runs $P/runs ...  # writes sizing.json (pinned to commit + spotlab-run sha256)
 python -m tools.planner plan experiments/f1f2_v3_llama70b_bf16.toml --out $P/plan --stage main --sizing $P/plan/sizing.json ...
 setsid nohup .venvs/tools/bin/python -m tools.planner run $P/plan --runs $P/runs --workers 6 > $P/run.log 2>&1 < /dev/null &   # resumable
-python -m analysis report  $P/runs --out $P/report      # Markdown + CSV (regret_by_variant, f1_envelope, ...)
-python -m analysis figures $P/runs --out $P/figs        # F1–F7 PDF/PNG + provenance JSON
+python -m analysis report  $P/runs --plan $P/plan --out $P/report   # Markdown + CSV (regret, f1_envelope, ...)
+python -m analysis figures $P/runs --plan $P/plan --out $P/figs     # F1–F7 PDF/PNG + provenance JSON
 ```
+
+- **q_min** comes from the plan's spec (`[timeouts] q_min`, 0.95 for v3), else its `sizing.json`; the CLI prints the source. An explicit `--q-min` that differs is recorded as an override in the report and figure provenance.
+- **`--plan`** joins the report to the plan: selections and rankings use each cell's planned candidate universe and complete, seed-matched replications only. Results without the join, or with incomplete coverage, are labeled `exploratory`.
 
 **Parameters:**
 - Llama-3.1-70B BF16, 8 instance types giving 9 feasible shapes;

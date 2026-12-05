@@ -1,7 +1,12 @@
 """CLI: python -m analysis {ledger,report,figures} ...
 
 * ``ledger <runs>``: build ledger.parquet.
-* ``report <runs>`` (legacy CSV mode, ``--slo``/``--q-min`` required, no ``--out``): writes
+* q_min defaults to the plan's (spec ``[timeouts] q_min``, else ``sizing.json``); an explicit
+  ``--q-min`` that differs is recorded as an override (``analysis.coverage.resolve_q_min``).
+* Selections and rankings use the plan's candidate universe per cell and complete, seed-matched
+  replications only (``analysis.coverage``); results without a plan join, or with incomplete
+  coverage, are labeled ``exploratory``.
+* ``report <runs>`` (legacy CSV mode, ``--slo`` required, no ``--out``): writes
   <runs>/report/{failure_free,long_horizon,regret,pareto,cvar,robustness,first_order,
   regret_first_order}.csv and report.json (whatever the ledger supports).
 * Every report / figure path refuses an experiment that mixes timing models
@@ -28,6 +33,7 @@ import pandas as pd
 
 from . import estimators as E
 from . import hist as H
+from . import coverage as COV
 from . import ledger as L
 from .oracle import oracle_candidates
 from .stats import ratio_ci_delta
@@ -57,17 +63,24 @@ check_timing_model = L.check_timing_model
 
 def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = None, refstats=None,
            analytic_rk: bool = False) -> dict:
+    from . import coverage as COV
+
     lp = runs / "ledger.parquet"
-    df = L.build(runs)
+    df = L.build(runs, plan_dir=plan_dir)
     check_timing_model(df)
     L.write(df, lp)
     if len(df) and "meta_cell" not in df.columns:
         raise SystemExit(f"{runs}: no planner metadata (index.jsonl meta); the legacy CSV report needs a planner "
                          "runs dir. Use the Markdown report instead: python -m analysis report <runs> --out <dir>")
     df = E.with_spot_free(df)  # all-on-demand candidates: failure-free rows stand in (no failure runs)
+    pdir = plan_dir or L.find_plan_dir(runs, L.read_index(runs))
+    plan = COV.PlanIndex.load(pdir)
+    qm = COV.resolve_q_min(pdir, q_min)
+    q_min = qm.value
     out = runs / "report"
     out.mkdir(exist_ok=True)
-    res = {"ledger_rows": len(df), "status": df["status"].value_counts().to_dict() if len(df) else {}}
+    res = {"ledger_rows": len(df), "status": df["status"].value_counts().to_dict() if len(df) else {},
+           **qm.as_dict(), "plan_join": str(pdir) if plan is not None else None}
     ff = ff_table(df, slo)
     ff.to_csv(out / "failure_free.csv", index=False)
     cc = E.cand_col(df)
@@ -76,42 +89,89 @@ def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = 
         pr = E._per_rep(g, slo, cc)
         ex = E.incomplete_candidates(df, "failure_free", [cell])
         orc = {c: "oracle" for c in oracle_candidates(df, cc)}  # reference only, never selected
-        res.setdefault("c_A", {})[cell] = E.argmin_J(pr, slo, q_min, exclude={**ex, **orc})
+        # An exact tie is reported as the whole tied set (owner decision), never one pick.
+        _, tied, _ = COV.select(pr, slo, q_min, exclude=set(ex) | set(orc))
+        res.setdefault("c_A", {})[cell] = ";".join(tied) or None
         if ex:
             res.setdefault("incomplete_reps", {})[cell] = ex
-    if (df.get("mode") == "long_horizon").any():
+    native = df[df["mode"].eq("long_horizon")]
+    if "spot_free_substitute" in native.columns:
+        native = native[~native["spot_free_substitute"].fillna(False).astype(bool)]
+    cells = set(native["meta_cell"].dropna())
+    if plan is not None:
+        cells.update(c for c in plan.failure_cells() if plan.ff_cell(c) is not None)
+        cells.update(plan.planned.loc[plan.planned["mode"].eq("long_horizon"), "cell"].dropna())
+    cells = sorted(cells)
+    if cells:
         lh = E.long_horizon_table(df, slo, resamples=resamples)
         lh.to_csv(out / "long_horizon.csv", index=False)
-        cells = sorted(E.ok_rows(df, "long_horizon")["meta_cell"].unique())
-        reg = [E.regret(df, c, slo, q_min, resamples=resamples).as_dict() for c in cells]
-        pdir = plan_dir or L.find_plan_dir(runs, L.read_index(runs))
+        classes = set(E.variant_classes(df))
+        if plan is not None:
+            variant_of = COV.variant_mapper(df, plan)
+            classes.update(variant_of(cand) for cell in cells for cand in plan.universe(cell, df=df))
+        classes = sorted(classes)
+        reg = []
+        vc = E.variant_classes(df)
+
+        def classes_at(c):
+            """Variant classes with candidates at cell ``c`` (planned universe, else observed rows):
+            no empty opposite partitions (review of the audit fixes)."""
+            out_ = []
+            for v in classes:
+                u = E._universe_fn(df, plan, v)(c)
+                if u is not None:
+                    if u:
+                        out_.append(v)
+                elif ((df["meta_cell"] == c) & (vc == v)).any():
+                    out_.append(v)
+            return out_
+
+        for v in classes:
+            sub = df[vc == v]
+            uni = E._universe_fn(df, plan, v)
+            for c in cells:
+                if v not in classes_at(c):
+                    continue
+                u = uni(c)
+                r = E.regret(sub, c, slo, q_min, resamples=resamples, plan=plan if u is not None else None,
+                             universe=u).as_dict()
+                r["variant"] = v or "default"
+                reg.append(r)
         if pdir is not None and (Path(pdir) / "candidates.parquet").exists():
             E.flag_headroom_boundary(reg, pd.read_parquet(Path(pdir) / "candidates.parquet"))
         pd.DataFrame(reg).to_csv(out / "regret.csv", index=False)
         res["regret"] = reg
         # search-v3 §3.12: F2 per variant class (+ pooled, labeled) and F1 envelopes chosen on
         # selection reps, evaluated on held-out reps.
-        if (E.variant_classes(df) != "").any():
-            rv = pd.concat([E.regret_by_variant(df, c, slo, q_min, resamples=resamples) for c in cells],
+        if len(classes) > 1:
+            rv = pd.concat([E.regret_by_variant(df, c, slo, q_min, resamples=resamples, plan=plan,
+                                                variants=classes_at(c)) for c in cells],
                            ignore_index=True)
             rv.to_csv(out / "regret_by_variant.csv", index=False)
             res["regret_by_variant"] = rv.to_dict("records")
-        env = E.f1_envelope(df, slo, q_min)
+        env = pd.concat([E.f1_envelope(df[E.variant_classes(df) == v], slo, q_min, plan=plan, variant=v).assign(
+            variant=v or "default") for v in classes], ignore_index=True)
         env.to_csv(out / "f1_envelope.csv", index=False)
         res["f1_envelope"] = env.to_dict("records")
         par = []
         cv = []
         for c in cells:
-            t = E.pareto(E.pooled_table(df, c, slo), "ttft_p99")
-            t["cell"] = c
-            par.append(t)
+            for v in classes_at(c):
+                sub = df[vc == v]
+                u = E._universe_fn(df, plan, v)(c)
+                t = E.pareto(E.pooled_table(sub, c, slo, plan=plan if u is not None else None, universe=u), "ttft_p99")
+                t["cell"] = c
+                t["variant"] = v or "default"
+                par.append(t)
             for cand, g in E.ok_rows(df, "long_horizon", "heldout").query("meta_cell == @c").groupby(cc):
                 est = E.cvar90(g, slo, resamples=resamples)
                 cv.append({"cell": c, cc: cand, "cvar90": est.value, "lo": est.lo, "hi": est.hi})
         if par:
             pd.concat(par).to_csv(out / "pareto.csv", index=False)
         pd.DataFrame(cv).to_csv(out / "cvar.csv", index=False)
-        rob = E.robustness_table(df, slo, q_min, resamples=min(resamples, 1000))
+        rob = pd.concat([E.robustness_table(df[E.variant_classes(df) == v], slo, q_min, resamples=min(resamples, 1000),
+                                            plan=plan, variant=v).assign(variant=v or "default") for v in classes],
+                        ignore_index=True)
         if len(rob):
             rob.to_csv(out / "robustness.csv", index=False)
     if plan_dir is not None and (df.get("mode") == "event_conditioned").any():
@@ -125,7 +185,7 @@ def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = 
             if cell.get("alt"):
                 continue
             try:
-                reg_fo.append(E.first_order_regret(df, cell, rk_of, slo, q_min, resamples=resamples).as_dict())
+                reg_fo.append(E.first_order_regret(df, cell, rk_of, slo, q_min, resamples=resamples, plan=plan).as_dict())
             except E.RefStatsError:
                 continue
         pd.DataFrame(reg_fo).to_csv(out / "regret_first_order.csv", index=False)
@@ -140,6 +200,23 @@ def _ctx(a):
     return build_context(a.inputs, slo=a.slo, q_min=a.q_min, filters=a.filter, resamples=a.resamples, plan_dir=a.plan,
                          data_root=a.data_root, pareto_hazards=a.pareto_hazards, refstats=a.refstats,
                          analytic_rk=a.analytic_rk, ledger_out=a.out / "ledger.parquet", ttft_overheads=a.ttft_overhead_s)
+
+
+def variant_parts(ctx, out: Path) -> list:
+    """[(context, out dir)]: one per precision variant class (BF16 and FP8 are reported
+    separately; results audit). A single class keeps ``out``; several get
+    ``out/variant-<name>/`` each (the Markdown index links them)."""
+    classes = set(E.variant_classes(ctx.df)) if len(ctx.df) else set()
+    plan = ctx.plan_index
+    if plan is not None and plan.variant:
+        # Planned variants are enumerated from the plan, so a planned partition (e.g. FP8) with no
+        # ledger rows is still reported, as insufficient coverage (review of the audit fixes).
+        vmap = COV.variant_mapper(ctx.df, plan)
+        classes |= {vmap(c) for c in plan.variant}
+    classes = sorted(classes) or [""]
+    if len(classes) <= 1:
+        return [(ctx.restrict_variant(classes[0]) if classes else ctx, out)]
+    return [(ctx.restrict_variant(v), out / f"variant-{v or 'default'}") for v in classes]
 
 
 def _hazards(s: str):
@@ -203,7 +280,9 @@ def main(argv=None) -> int:
     for p in (rp, fp):
         p.add_argument("inputs", nargs="+", type=Path, help="ledger .parquet files and/or runs directories")
         p.add_argument("--slo", help="requirement vector L (default for --out: 'interactive' if present, else the first)")
-        p.add_argument("--q-min", type=float, help="Q floor (pre-registered; default 0.99 for --out)")
+        p.add_argument("--q-min", type=float,
+                       help="Q floor (default: the plan's spec [timeouts] q_min, else its sizing.json; 0.99 without "
+                            "a plan). An explicit value that differs from the plan's is recorded as an override.")
         p.add_argument("--resamples", type=int, default=2000)
         p.add_argument("--plan", type=Path, help="plan dir (plan.json cells) for first-order estimates (default: auto)")
         p.add_argument("--refstats", type=Path, help="reference stats JSON {cell: {candidate: <refstats.v1 path> | {r_k}}} "
@@ -226,27 +305,39 @@ def main(argv=None) -> int:
     if a.cmd == "ledger":
         return L.main([str(a.runs)] + (["--out", str(a.out)] if a.out else []))
     if a.cmd == "figures" or a.out is not None:
-        if a.q_min is None:
-            a.q_min = 0.99
+        from . import mdreport
+
         ctx = _ctx(a)
+        qi = ctx.q_min_info
+        print(f"q_min = {ctx.q_min:g} ({qi.get('q_min_source')})" + (" [OVERRIDE of the plan's value]" if qi.get("q_min_override") else ""))
+        parts = variant_parts(ctx, a.out)
         if a.cmd == "figures":
             from .figures import figs as F
 
-            if a.figure_set == "explore":
-                from .figures import explore
+            for vctx, vout in parts:
+                if not len(vctx.df):
+                    print(f"variant {vctx.variant or 'default'}: insufficient coverage (planned, no ledger rows) -> "
+                          f"{mdreport.write_stub(vctx, vout)}")
+                    continue
+                if a.figure_set == "explore":
+                    from .figures import explore
 
-                res = explore.run(ctx, a.out)
-            else:
-                res = F.run(ctx, a.out, a.only.split(",") if a.only else None)
-            for k, prov in res.items():
-                print(f"{k}: {prov['status']:<12} {', '.join(prov.get('files', []))}")
+                    res = explore.run(vctx, vout)
+                else:
+                    res = F.run(vctx, vout, a.only.split(",") if a.only else None)
+                for k, prov in res.items():
+                    print(f"{k}: {prov['status']:<12} {', '.join(prov.get('files', []))}")
             return 0
-        from . import mdreport
-
-        print(f"report -> {mdreport.run(ctx, a.out, figures=not a.no_figures)}")
+        for vctx, vout in parts:
+            if not len(vctx.df):
+                print(f"report -> {mdreport.write_stub(vctx, vout)} (insufficient coverage)")
+                continue
+            print(f"report -> {mdreport.run(vctx, vout, figures=not a.no_figures)}")
+        if len(parts) > 1:
+            print(f"report -> {mdreport.write_index(ctx, a.out, parts)}")
         return 0
-    if a.slo is None or a.q_min is None or len(a.inputs) != 1:
-        ap.error("legacy report needs exactly one runs dir, --slo and --q-min (or pass --out for the Markdown report)")
+    if a.slo is None or len(a.inputs) != 1:
+        ap.error("legacy report needs exactly one runs dir and --slo (or pass --out for the Markdown report)")
     r = report(a.inputs[0], a.slo, a.q_min, a.resamples, a.plan, a.refstats, a.analytic_rk)
     pd.set_option("display.width", 200)
     print(pd.DataFrame(r["failure_free"]).to_string(max_colwidth=20))
