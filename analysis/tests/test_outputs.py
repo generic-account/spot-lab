@@ -15,6 +15,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from analysis import ff_rebill as FR
+from analysis import ledger as L
 from analysis import outputs as O
 from analysis.tests.fixtures.outputs_v1 import make_fixture as MF
 from tools.common import outputs_schema as S
@@ -469,6 +470,65 @@ def _index(runs):
 
 def _write_index(runs, idx):
     (runs / "index.jsonl").write_text("".join(json.dumps(e) + "\n" for e in idx))
+
+
+@pytest.mark.parametrize("load", [L.build, O.runs_table])
+def test_run_index_ignores_only_torn_tail(tmp_path, capsys, load):
+    runs = _copy(tmp_path)
+    index = runs / "index.jsonl"
+    expected = load(runs)
+    healthy = index.read_bytes()
+    torn = healthy + b'{"planner_key":"\xc3'
+    index.write_bytes(torn)
+    pd.testing.assert_frame_equal(load(runs), expected)
+    assert "warning: ignoring unparsable last line" in capsys.readouterr().err
+    assert index.read_bytes() == torn
+
+    index.write_bytes(torn + b"\n" + healthy.splitlines()[0] + b"\n")
+    with pytest.raises(ValueError, match="unparsable index line"):
+        load(runs)
+
+
+@pytest.mark.parametrize("load", [L.build, O.runs_table])
+def test_run_v3_candidate_market_columns(tmp_path, load):
+    runs = _copy(tmp_path)
+
+    def write_candidate(run, candidate):
+        cfg = runs / run / "run.toml"
+        cfg.write_text(cfg.read_text().replace("run.v2", "run.v3") + candidate)
+
+    for run, market in [(A, "spot"), (C, "on_demand")]:
+        write_candidate(run, f"""
+[candidate.aggregated]
+instance_type = "p5.48xlarge"
+tp = 4
+replicas = 4
+market_mix = [{{slot = "active", market = "{market}", count = 2}}]
+""")
+    write_candidate(B, """
+[candidate.prefill]
+market_mix = [
+    {slot = "active", market = "spot", count = 1},
+    {slot = "active", market = "on_demand", count = 2},
+    {slot = "standby", market = "spot", count = 1},
+    {slot = "standby", market = "on_demand", count = 2},
+]
+[candidate.decode]
+market_mix = [
+    {slot = "active", market = "on_demand", count = 1},
+    {slot = "standby", market = "on_demand", count = 2},
+    {slot = "standby", market = "spot", count = 0},
+]
+""")
+    rt = load(runs).set_index("run_id")
+    assert rt.loc[[A, C], "aggregated_spot_fraction"].tolist() == [1.0, 0.0]
+    assert rt.loc[[A, C], "aggregated_standby"].tolist() == [0, 0]
+    assert rt.loc[B, "prefill_spot_fraction"] == pytest.approx(1 / 3)
+    assert rt.loc[B, "prefill_standby"] == 3
+    assert rt.loc[B, "prefill_standby_market"] == "mixed"
+    assert rt.loc[B, "decode_spot_fraction"] == 0.0
+    assert rt.loc[B, "decode_standby"] == 2
+    assert rt.loc[B, "decode_standby_market"] == "on_demand"
 
 
 def test_g1_01_sizing_probes_stay_excluded(tmp_path):
