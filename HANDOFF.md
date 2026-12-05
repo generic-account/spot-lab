@@ -68,6 +68,25 @@ SpotLab is a CPU-only, trace-driven simulator. It answers: *what does it really 
    - bigger-model enablement;
    - deferred cleanup items: B9 research reader includes sizing probes; provider `on_demand_guaranteed` terms; OPF counts deficits by instance; policy endpoints infer migration intent.
 
+**Owner decisions and queue, Dec 5 evening:**
+- **Fix all legacy-vs-vLLM divergences** (approved). The legacy gate found L1–L4 (`docs/design/reviews/legacy-gate-result.md`):
+  - partial-block prefix publication;
+  - unhashed output blocks;
+  - the long-prefill threshold applied to a lone request;
+  - the hit cap at prompt−1.
+  
+  Apply them as one batch after the PP integration merge (same files). Re-baseline the PP1 reference and goldens deliberately, with a note. Also apply the B1 flow re-arm fix (`b1-diagnosis` branch) in that window.
+- **Performance engineering, two rounds** (approved; schedule once the big chunks land and before sweeps are re-run):
+  1. **Behaviour-preserving speedups.** Profile `spotlab-run` and the planner. Outputs must stay byte-identical, guarded by the PP1 reference and golden checks.
+  2. **Sweep efficiency.** This may change what runs, not what a run computes:
+     - reuse and caching of shared runs;
+     - better sharding;
+     - cheaper sizing;
+     - smarter search.
+     
+     AGENTS.md currently deprioritizes adaptive search because of noise, and requires reduction rules to be static and pre-declared. Any smarter-search proposal must respect that, or be raised to the owner as a rule change.
+- **Frontier vs fixed SLO cutoff:** open owner question. Options: keep both; go all in on frontiers; or report cutoff metrics as curves over a range of targets (orchestrator leans toward the last).
+
 **Capacity:**
 - Codex's 5-hour window is the bottleneck (about 2–3 big jobs per window). Weekly use was ~44% on Dec 5.
 - Antigravity pools are empty until about Dec 9 (Gemini) and Dec 11 (Claude/GPT). Never buy credits.
