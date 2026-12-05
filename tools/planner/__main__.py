@@ -45,6 +45,7 @@ def _plan_opts(a) -> P.Options:
     return P.Options(
         root=Path(a.root).resolve(), data_root=Path(a.data_root).resolve(), out=Path(a.out).resolve(), zone=a.zone,
         coverage=[Path(c) for c in a.coverage] if a.coverage else None,
+        pp_coverage=[Path(c) for c in a.pp_coverage] if getattr(a, "pp_coverage", None) else None,
         max_horizon_s=a.max_horizon_days * 86400.0, first_order_window_s=a.first_order_window_s,
         timing_dir=Path(a.timing_dir) if a.timing_dir else None, systems=Path(a.systems) if a.systems else None,
         shape_paths=json.loads(Path(a.shape_paths).read_text()) if a.shape_paths else None,
@@ -124,6 +125,9 @@ def main(argv=None) -> int:
         p.add_argument("--data-root", default=str(data_root()), help="directory containing data/ (env SPOTLAB_DATA_ROOT)")
         p.add_argument("--zone", default=P.DEFAULT_ZONE)
         p.add_argument("--coverage", nargs="*", help="coverage JSON files (default: <data-root>/data/coverage/{coverage,long_context}.json)")
+        p.add_argument("--pp-coverage", nargs="*",
+                       help="PP-stage coverage JSON files, read by PP roles only after --coverage (default: "
+                            "<data-root>/data/coverage/pp_coverage.json unless --coverage is given)")
         p.add_argument("--max-horizon-days", type=float, default=30.0, help="t_end auto cap; beyond → first-order only")
         p.add_argument("--first-order-window-s", type=float, default=86400.0)
         p.add_argument("--timing-dir", help="compiled AISim specs <sha>.bin → [engine].spec (needs --systems)")

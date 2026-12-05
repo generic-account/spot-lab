@@ -1,0 +1,855 @@
+{
+ "schema": "spotlab.coverage/1",
+ "meta": {
+  "generated": "2026-12-01 22:24 UTC",
+  "aisim": "0.15.0",
+  "data": "ai-dynamo/aisim-data@c231f32b (AISim's shipped pin)"
+ },
+ "key_fields": [
+  "model",
+  "gpu",
+  "backend",
+  "backend_version",
+  "precision",
+  "tp",
+  "ep",
+  "pp",
+  "kv_block_size",
+  "worker_type",
+  "database_mode",
+  "nextn"
+ ],
+ "note": "Test fixture: the four llama3.1-70b / l40s / vllm rows of data/coverage/coverage.json (2026-12-05).",
+ "tuples": [
+  {
+   "label": "llama3.1-70b",
+   "model": "meta-llama/Meta-Llama-3.1-70B",
+   "family": "dense",
+   "gpu": "l40s",
+   "backend": "vllm",
+   "backend_version": "0.32.0",
+   "precision": "checkpoint",
+   "tp": 1,
+   "ep": null,
+   "pp": 1,
+   "kv_block_size": 16,
+   "nextn": 0,
+   "data_source": "pin",
+   "dispatch_kind": null,
+   "model_max_context": 131072,
+   "memory": {
+    "fits": false,
+    "reason": "ValueError: no KV budget: non-KV memory (146339266560 bytes) meets/exceeds the KV-cache memory limit (capacity=48305799168 bytes)",
+    "estimate_s": 0.011
+   },
+   "compile": {
+    "attempted": false
+   },
+   "eval_wall_s": 0.01,
+   "rss_mb": 457.1
+  },
+  {
+   "label": "llama3.1-70b",
+   "model": "meta-llama/Meta-Llama-3.1-70B",
+   "family": "dense",
+   "gpu": "l40s",
+   "backend": "vllm",
+   "backend_version": "0.32.0",
+   "precision": "checkpoint",
+   "tp": 2,
+   "ep": null,
+   "pp": 1,
+   "kv_block_size": 16,
+   "nextn": 0,
+   "data_source": "pin",
+   "dispatch_kind": null,
+   "model_max_context": 131072,
+   "memory": {
+    "fits": false,
+    "reason": "ValueError: no KV budget: non-KV memory (75541512192 bytes) meets/exceeds the KV-cache memory limit (capacity=48305799168 bytes)",
+    "estimate_s": 0.011
+   },
+   "compile": {
+    "attempted": false
+   },
+   "eval_wall_s": 0.01,
+   "rss_mb": 457.1
+  },
+  {
+   "label": "llama3.1-70b",
+   "model": "meta-llama/Meta-Llama-3.1-70B",
+   "family": "dense",
+   "gpu": "l40s",
+   "backend": "vllm",
+   "backend_version": "0.32.0",
+   "precision": "checkpoint",
+   "tp": 4,
+   "ep": null,
+   "pp": 1,
+   "kv_block_size": 16,
+   "nextn": 0,
+   "data_source": "pin",
+   "dispatch_kind": null,
+   "model_max_context": 131072,
+   "memory": {
+    "fits": true,
+    "gpu_capacity_gib": 45.0,
+    "weights_gib_per_rank": 32.85,
+    "kv_gib_per_rank": 3.13,
+    "kv_bytes_per_token_per_rank": 81920,
+    "kvcache_dtype": "bfloat16",
+    "kv_tokens_per_replica": 41000,
+    "fits_one_max_context_request": false,
+    "fits_agentx_median_main_turn": false,
+    "estimate_s": 0.01
+   },
+   "compile": {
+    "ok": true,
+    "database_mode": "SILICON",
+    "compile_s": 0.016,
+    "spec_bytes": 2343,
+    "spec_sha256": "f182430c0ce2e09b",
+    "engine_load_s": 0.0878,
+    "first_query_s": 0.437
+   },
+   "usable": true,
+   "prefill_points": [
+    {
+     "batch": 1,
+     "isl": 2048,
+     "latency_ms": 736.648,
+     "attention_ms": 11.434,
+     "fractions": {
+      "empirical": 0.0571,
+      "mixed": 0.0155,
+      "silicon": 0.9274
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_add_norm_1",
+       "source": "empirical",
+       "share": 0.0214
+      },
+      {
+       "op": "context_add_norm_2",
+       "source": "empirical",
+       "share": 0.0214
+      },
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.0155
+      },
+      {
+       "op": "context_act_gate",
+       "source": "empirical",
+       "share": 0.0142
+      }
+     ],
+     "attn_in_grid": true,
+     "gemm_in_grid": true
+    },
+    {
+     "batch": 1,
+     "isl": 16384,
+     "latency_ms": 6854.398,
+     "attention_ms": 453.788,
+     "fractions": {
+      "empirical": 0.0483,
+      "mixed": 0.0662,
+      "silicon": 0.8855
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.0662
+      },
+      {
+       "op": "context_add_norm_1",
+       "source": "empirical",
+       "share": 0.0182
+      },
+      {
+       "op": "context_add_norm_2",
+       "source": "empirical",
+       "share": 0.0182
+      },
+      {
+       "op": "context_act_gate",
+       "source": "empirical",
+       "share": 0.0119
+      }
+     ],
+     "attn_in_grid": true,
+     "gemm_in_grid": true
+    },
+    {
+     "batch": 1,
+     "isl": 65536,
+     "latency_ms": 30974.839,
+     "attention_ms": 7305.959,
+     "fractions": {
+      "empirical": 0.0427,
+      "mixed": 0.2359,
+      "silicon": 0.7214
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.2359
+      },
+      {
+       "op": "context_add_norm_1",
+       "source": "empirical",
+       "share": 0.0161
+      },
+      {
+       "op": "context_add_norm_2",
+       "source": "empirical",
+       "share": 0.0161
+      },
+      {
+       "op": "context_act_gate",
+       "source": "empirical",
+       "share": 0.0105
+      }
+     ],
+     "attn_in_grid": false,
+     "gemm_in_grid": false
+    },
+    {
+     "batch": 1,
+     "isl": 131072,
+     "latency_ms": 76567.627,
+     "attention_ms": 29231.318,
+     "fractions": {
+      "empirical": 0.0345,
+      "mixed": 0.3818,
+      "silicon": 0.5837
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.3818
+      },
+      {
+       "op": "context_add_norm_1",
+       "source": "empirical",
+       "share": 0.013
+      },
+      {
+       "op": "context_add_norm_2",
+       "source": "empirical",
+       "share": 0.013
+      },
+      {
+       "op": "context_act_gate",
+       "source": "empirical",
+       "share": 0.0085
+      }
+     ],
+     "attn_in_grid": false,
+     "gemm_in_grid": false
+    }
+   ],
+   "decode_points": [
+    {
+     "batch": 1,
+     "context": 2048,
+     "step_ms": 52.3318,
+     "fractions": {
+      "empirical": 0.0142,
+      "silicon": 0.9858
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_add_norm_1",
+       "source": "empirical",
+       "share": 0.0047
+      },
+      {
+       "op": "generation_add_norm_2",
+       "source": "empirical",
+       "share": 0.0047
+      },
+      {
+       "op": "generation_act_gate",
+       "source": "empirical",
+       "share": 0.0047
+      },
+      {
+       "op": "generation_embedding",
+       "source": "empirical",
+       "share": 0.0001
+      }
+     ],
+     "attn_in_grid": true
+    },
+    {
+     "batch": 1,
+     "context": 131072,
+     "step_ms": 68.1224,
+     "fractions": {
+      "empirical": 0.0109,
+      "silicon": 0.9891
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_add_norm_1",
+       "source": "empirical",
+       "share": 0.0036
+      },
+      {
+       "op": "generation_add_norm_2",
+       "source": "empirical",
+       "share": 0.0036
+      },
+      {
+       "op": "generation_act_gate",
+       "source": "empirical",
+       "share": 0.0036
+      },
+      {
+       "op": "generation_embedding",
+       "source": "empirical",
+       "share": 0.0
+      }
+     ],
+     "attn_in_grid": false
+    },
+    {
+     "batch": 32,
+     "context": 8192,
+     "step_ms": 99.4895,
+     "fractions": {
+      "empirical": 0.0138,
+      "silicon": 0.9862
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_add_norm_1",
+       "source": "empirical",
+       "share": 0.0049
+      },
+      {
+       "op": "generation_add_norm_2",
+       "source": "empirical",
+       "share": 0.0049
+      },
+      {
+       "op": "generation_act_gate",
+       "source": "empirical",
+       "share": 0.004
+      },
+      {
+       "op": "generation_embedding",
+       "source": "empirical",
+       "share": 0.0
+      }
+     ],
+     "attn_in_grid": true
+    },
+    {
+     "batch": 128,
+     "context": 2048,
+     "step_ms": 125.2778,
+     "fractions": {
+      "empirical": 0.0264,
+      "silicon": 0.9736
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_add_norm_1",
+       "source": "empirical",
+       "share": 0.0097
+      },
+      {
+       "op": "generation_add_norm_2",
+       "source": "empirical",
+       "share": 0.0097
+      },
+      {
+       "op": "generation_act_gate",
+       "source": "empirical",
+       "share": 0.007
+      },
+      {
+       "op": "generation_embedding",
+       "source": "empirical",
+       "share": 0.0
+      }
+     ],
+     "attn_in_grid": true
+    },
+    {
+     "batch": 64,
+     "context": 32768,
+     "step_ms": 340.7083,
+     "fractions": {
+      "empirical": 0.0059,
+      "silicon": 0.9941
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_add_norm_1",
+       "source": "empirical",
+       "share": 0.0021
+      },
+      {
+       "op": "generation_add_norm_2",
+       "source": "empirical",
+       "share": 0.0021
+      },
+      {
+       "op": "generation_act_gate",
+       "source": "empirical",
+       "share": 0.0016
+      },
+      {
+       "op": "generation_embedding",
+       "source": "empirical",
+       "share": 0.0
+      }
+     ],
+     "attn_in_grid": false
+    }
+   ],
+   "mixed": {
+    "supported": true,
+    "point": {
+     "ctx_tokens": 2048,
+     "gen_tokens": 32,
+     "isl": 8192,
+     "osl": 256
+    },
+    "latency_ms": 799.176,
+    "fractions": {
+     "empirical": 0.0534,
+     "mixed": 0.036,
+     "silicon": 0.9106
+    },
+    "py_call_us_mixed": 15.0,
+    "py_call_us_decode": 20.9
+   },
+   "provenance": {
+    "prefill": {
+     "empirical": 0.0527,
+     "mixed": 0.0408,
+     "silicon": 0.9064
+    },
+    "decode": {
+     "empirical": 0.0142,
+     "silicon": 0.9858
+    },
+    "aggregated": {
+     "empirical": 0.0401,
+     "mixed": 0.0256,
+     "silicon": 0.9343
+    },
+    "prefill_all_points_incl_extrapolated": {
+     "empirical": 0.0457,
+     "mixed": 0.1749,
+     "silicon": 0.7795
+    }
+   },
+   "worker_types": [
+    "aggregated",
+    "prefill",
+    "decode"
+   ],
+   "eval_wall_s": 0.57,
+   "rss_mb": 457.1
+  },
+  {
+   "label": "llama3.1-70b",
+   "model": "meta-llama/Meta-Llama-3.1-70B",
+   "family": "dense",
+   "gpu": "l40s",
+   "backend": "vllm",
+   "backend_version": "0.32.0",
+   "precision": "checkpoint",
+   "tp": 8,
+   "ep": null,
+   "pp": 1,
+   "kv_block_size": 16,
+   "nextn": 0,
+   "data_source": "pin",
+   "dispatch_kind": null,
+   "model_max_context": 131072,
+   "memory": {
+    "fits": true,
+    "gpu_capacity_gib": 45.0,
+    "weights_gib_per_rank": 16.43,
+    "kv_gib_per_rank": 19.55,
+    "kv_bytes_per_token_per_rank": 40960,
+    "kvcache_dtype": "bfloat16",
+    "kv_tokens_per_replica": 512619,
+    "fits_one_max_context_request": true,
+    "fits_agentx_median_main_turn": true,
+    "estimate_s": 0.012
+   },
+   "compile": {
+    "ok": true,
+    "database_mode": "SILICON",
+    "compile_s": 0.019,
+    "spec_bytes": 2343,
+    "spec_sha256": "d539e7b8c16658d9",
+    "engine_load_s": 0.086,
+    "first_query_s": 0.446
+   },
+   "usable": true,
+   "prefill_points": [
+    {
+     "batch": 1,
+     "isl": 2048,
+     "latency_ms": 667.578,
+     "attention_ms": 7.788,
+     "fractions": {
+      "empirical": 0.0553,
+      "mixed": 0.0117,
+      "silicon": 0.933
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_add_norm_1",
+       "source": "empirical",
+       "share": 0.0236
+      },
+      {
+       "op": "context_add_norm_2",
+       "source": "empirical",
+       "share": 0.0236
+      },
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.0117
+      },
+      {
+       "op": "context_act_gate",
+       "source": "empirical",
+       "share": 0.008
+      }
+     ],
+     "attn_in_grid": true,
+     "gemm_in_grid": true
+    },
+    {
+     "batch": 1,
+     "isl": 16384,
+     "latency_ms": 5476.011,
+     "attention_ms": 223.046,
+     "fractions": {
+      "empirical": 0.053,
+      "mixed": 0.0407,
+      "silicon": 0.9062
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.0407
+      },
+      {
+       "op": "context_add_norm_1",
+       "source": "empirical",
+       "share": 0.0227
+      },
+      {
+       "op": "context_add_norm_2",
+       "source": "empirical",
+       "share": 0.0227
+      },
+      {
+       "op": "context_act_gate",
+       "source": "empirical",
+       "share": 0.0075
+      }
+     ],
+     "attn_in_grid": true,
+     "gemm_in_grid": true
+    },
+    {
+     "batch": 1,
+     "isl": 65536,
+     "latency_ms": 24451.675,
+     "attention_ms": 3547.703,
+     "fractions": {
+      "empirical": 0.0474,
+      "mixed": 0.1451,
+      "silicon": 0.8075
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.1451
+      },
+      {
+       "op": "context_add_norm_1",
+       "source": "empirical",
+       "share": 0.0203
+      },
+      {
+       "op": "context_add_norm_2",
+       "source": "empirical",
+       "share": 0.0203
+      },
+      {
+       "op": "context_act_gate",
+       "source": "empirical",
+       "share": 0.0067
+      }
+     ],
+     "attn_in_grid": false,
+     "gemm_in_grid": false
+    },
+    {
+     "batch": 1,
+     "isl": 131072,
+     "latency_ms": 55996.373,
+     "attention_ms": 14189.506,
+     "fractions": {
+      "empirical": 0.0414,
+      "mixed": 0.2534,
+      "silicon": 0.7052
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.2534
+      },
+      {
+       "op": "context_add_norm_1",
+       "source": "empirical",
+       "share": 0.0178
+      },
+      {
+       "op": "context_add_norm_2",
+       "source": "empirical",
+       "share": 0.0178
+      },
+      {
+       "op": "context_act_gate",
+       "source": "empirical",
+       "share": 0.0058
+      }
+     ],
+     "attn_in_grid": false,
+     "gemm_in_grid": false
+    }
+   ],
+   "decode_points": [
+    {
+     "batch": 1,
+     "context": 2048,
+     "step_ms": 29.8028,
+     "fractions": {
+      "empirical": 0.0249,
+      "silicon": 0.9751
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_add_norm_1",
+       "source": "empirical",
+       "share": 0.0083
+      },
+      {
+       "op": "generation_add_norm_2",
+       "source": "empirical",
+       "share": 0.0083
+      },
+      {
+       "op": "generation_act_gate",
+       "source": "empirical",
+       "share": 0.0081
+      },
+      {
+       "op": "generation_embedding",
+       "source": "empirical",
+       "share": 0.0001
+      }
+     ],
+     "attn_in_grid": true
+    },
+    {
+     "batch": 1,
+     "context": 131072,
+     "step_ms": 34.8841,
+     "fractions": {
+      "empirical": 0.0212,
+      "silicon": 0.9788
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_add_norm_1",
+       "source": "empirical",
+       "share": 0.0071
+      },
+      {
+       "op": "generation_add_norm_2",
+       "source": "empirical",
+       "share": 0.0071
+      },
+      {
+       "op": "generation_act_gate",
+       "source": "empirical",
+       "share": 0.007
+      },
+      {
+       "op": "generation_embedding",
+       "source": "empirical",
+       "share": 0.0001
+      }
+     ],
+     "attn_in_grid": false
+    },
+    {
+     "batch": 32,
+     "context": 8192,
+     "step_ms": 64.6219,
+     "fractions": {
+      "empirical": 0.0199,
+      "silicon": 0.9801
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_add_norm_1",
+       "source": "empirical",
+       "share": 0.0075
+      },
+      {
+       "op": "generation_add_norm_2",
+       "source": "empirical",
+       "share": 0.0075
+      },
+      {
+       "op": "generation_act_gate",
+       "source": "empirical",
+       "share": 0.0049
+      },
+      {
+       "op": "generation_embedding",
+       "source": "empirical",
+       "share": 0.0001
+      }
+     ],
+     "attn_in_grid": true
+    },
+    {
+     "batch": 128,
+     "context": 2048,
+     "step_ms": 89.5981,
+     "fractions": {
+      "empirical": 0.0333,
+      "silicon": 0.9667
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_add_norm_1",
+       "source": "empirical",
+       "share": 0.0135
+      },
+      {
+       "op": "generation_add_norm_2",
+       "source": "empirical",
+       "share": 0.0135
+      },
+      {
+       "op": "generation_act_gate",
+       "source": "empirical",
+       "share": 0.0062
+      },
+      {
+       "op": "generation_embedding",
+       "source": "empirical",
+       "share": 0.0001
+      }
+     ],
+     "attn_in_grid": true
+    },
+    {
+     "batch": 64,
+     "context": 32768,
+     "step_ms": 175.7708,
+     "fractions": {
+      "empirical": 0.0106,
+      "silicon": 0.9894
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_add_norm_1",
+       "source": "empirical",
+       "share": 0.0041
+      },
+      {
+       "op": "generation_add_norm_2",
+       "source": "empirical",
+       "share": 0.0041
+      },
+      {
+       "op": "generation_act_gate",
+       "source": "empirical",
+       "share": 0.0023
+      },
+      {
+       "op": "generation_embedding",
+       "source": "empirical",
+       "share": 0.0
+      }
+     ],
+     "attn_in_grid": false
+    }
+   ],
+   "mixed": {
+    "supported": true,
+    "point": {
+     "ctx_tokens": 2048,
+     "gen_tokens": 32,
+     "isl": 8192,
+     "osl": 256
+    },
+    "latency_ms": 699.922,
+    "fractions": {
+     "empirical": 0.0536,
+     "mixed": 0.0222,
+     "silicon": 0.9243
+    },
+    "py_call_us_mixed": 16.4,
+    "py_call_us_decode": 22.5
+   },
+   "provenance": {
+    "prefill": {
+     "empirical": 0.0542,
+     "mixed": 0.0262,
+     "silicon": 0.9196
+    },
+    "decode": {
+     "empirical": 0.022,
+     "silicon": 0.978
+    },
+    "aggregated": {
+     "empirical": 0.0433,
+     "mixed": 0.0161,
+     "silicon": 0.9406
+    },
+    "prefill_all_points_incl_extrapolated": {
+     "empirical": 0.0493,
+     "mixed": 0.1127,
+     "silicon": 0.838
+    }
+   },
+   "worker_types": [
+    "aggregated",
+    "prefill",
+    "decode"
+   ],
+   "eval_wall_s": 0.58,
+   "rss_mb": 457.1
+  }
+ ]
+}

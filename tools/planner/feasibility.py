@@ -104,6 +104,8 @@ class Context:
     # checkpoint config.json (registry `eagle3_draft_config`), if any.
     speculation: dict = field(default_factory=dict)
     eagle3_draft_config: Optional[dict] = None
+    # PP-stage coverage (pp_coverage.json): read by check_pp_shape only, after `coverage`.
+    pp_coverage: Optional[CoverageIndex] = None
 
     def variant_of(self, name: str) -> "Variant":
         if self.variants is not None and name in self.variants:
@@ -488,10 +490,20 @@ def check_pp_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
     max_len = int(model.max_seq_len)
     # --- AISim PP1 compute tuple at the stage-local TP/EP (pp.md §3.2): its whole-model memory
     # check (fits / kv_tokens_per_replica) does not apply to a stage and is ignored.
-    if ctx.coverage is not None:
-        cov = ctx.coverage.find(var.coverage_label, t.gpu, tm.get("backend", "vllm"), var.coverage_precision,
-                                rc.tp, rc.ep, tm.get("backend_version"), tm.get("kv_block_size"), pp=1,
-                                worker_type=rc.role)
+    # Legacy coverage first; the PP-stage index (pp_coverage.json) only when legacy has no usable
+    # row, e.g. a stage TP at which the whole model does not fit one instance.
+    if ctx.coverage is not None or ctx.pp_coverage is not None:
+        def find(index):
+            if index is None:
+                return None
+            return index.find(var.coverage_label, t.gpu, tm.get("backend", "vllm"), var.coverage_precision,
+                              rc.tp, rc.ep, tm.get("backend_version"), tm.get("kv_block_size"), pp=1,
+                              worker_type=rc.role)
+        cov = find(ctx.coverage)
+        if cov is None or not cov.usable:
+            alt = find(ctx.pp_coverage)
+            if alt is not None and (cov is None or alt.usable):
+                cov = alt
         if cov is None:
             reasons.append(f"no_coverage_tuple:{var.coverage_label}/{t.gpu}/tp{rc.tp}/ep{rc.ep}/"
                            f"{var.coverage_precision}/pp1")

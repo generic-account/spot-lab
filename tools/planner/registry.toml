@@ -102,6 +102,28 @@ family = "moe"
 arch = "MOE"
 lifecycle_key = "qwen3_235b_a22b_fp8_tp8"
 pp = { vocab_size = 151936, tie_word_embeddings = false, embedding_precision = "bf16" }   # HF config: vocab 151936, untied; BF16 embeddings (the IL TOML lumps them into the FP8 stream)
+# UNRESOLVED: no coverage row carries the label "qwen3-235b-2507-fp8" (AISim has no 2507
+# config; its 262k context differs from the base checkpoint's 40,960). Deliberately not
+# aliased to the base-checkpoint tuples (qwen3-235b-a22b-fp8).
+
+# Large models that fit no single instance at BF16: planned with PP only (docs/design/pp.md;
+# PP1 compute tuples in data/coverage/pp_coverage.json, tools/coverage/pp_coverage.py).
+# No BF16 lifecycle_key exists for either, so init_s takes the generic default.
+[models."llama-3.1-405b"]
+coverage_label = "llama3.1-405b"
+il_toml = "spotlab/configs/models/llama-3.1-405b.toml"   # 128k context
+precision = { bf16 = "checkpoint" }
+family = "dense"
+arch = "LLAMA"
+pp = { vocab_size = 128256, tie_word_embeddings = false, embedding_precision = "bf16" }   # HF config: vocab 128256, untied
+
+[models."qwen3-235b-a22b"]   # BASE checkpoint Qwen/Qwen3-235B-A22B, BF16, 40,960 native context
+coverage_label = "qwen3-235b-a22b"
+il_toml = "spotlab/configs/models/qwen3-235b-a22b.toml"
+precision = { bf16 = "checkpoint" }
+family = "moe"
+arch = "MOE"
+pp = { vocab_size = 151936, tie_word_embeddings = false, embedding_precision = "bf16" }   # HF config: vocab 151936, untied
 
 [models."dsv4-flash-fp8"]
 coverage_label = "dsv4-flash-fp8"

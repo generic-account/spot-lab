@@ -1,0 +1,33 @@
+# Qwen/Qwen3-235B-A22B (BASE checkpoint, BF16; MoE, GQA), from the HF config.json (AISim's
+# pinned copy, aisim_core/model_configs/Qwen--Qwen3-235B-A22B_config.json): 94 layers,
+# hidden 4096, 64 q / 4 kv heads, head_dim 128, 128 experts (8 active), moe_intermediate
+# 1536, vocab 151936 (untied), max_position_embeddings 40960 (native; no RoPE scaling).
+# Params: 235,093,634,560 resident, 22,190,763,520 active (attention, router, experts,
+# q/k norms, layer norms, embedding + lm_head).
+#
+# max_seq_len is the NATIVE 40,960 context: workloads must be filtered at 40,960
+# (e.g. mooncake-conversation.c40960). Not the 2507-Instruct checkpoint (262,144 native,
+# spotlab/configs/models/qwen3-235b-a22b-instruct-2507-fp8.toml): AISim has no config for
+# 2507, so its coverage stays unresolved and is not aliased to this base checkpoint.
+#
+# KV = 94 x 4 x 128 x 2 x 2 B = 192,512 B/token. Weights are one BF16 stream; expert
+# routing is not modelled here (as the FP8 Qwen3-235B TOMLs), so the planner treats the
+# model as EP = 1. Timing comes from AisimPricer (data/coverage/pp_coverage.json).
+
+name = "Qwen3-235B-A22B"
+hidden_dim = 4096
+max_seq_len = 40960
+attention_precision = "bf16"
+
+[[weights]]
+precision = "bf16"
+active_params = 22190763520
+resident_params = 235093634560
+
+[[layers]]
+kind = "attention"
+count = 94
+heads = 64
+head_dim = 128
+kv_heads = 4
+kv_precision = "bf16"

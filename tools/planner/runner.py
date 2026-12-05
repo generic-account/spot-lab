@@ -658,8 +658,11 @@ class Runner:
         for i in range(1, len(rules) + 1):
             opts = P.Options(**{k: (Path(v) if k in ("root", "data_root", "out", "timing_dir", "systems", "sizing",
                                                      "spotlab_bin") and v else v)
-                                for k, v in po.items() if k not in ("coverage", "data_dir", "allow_pending_rust")},
-                             coverage=[Path(p) for p in po["coverage"]] if po.get("coverage") is not None else None)
+                                for k, v in po.items()
+                                if k not in ("coverage", "pp_coverage", "data_dir", "allow_pending_rust")},
+                             coverage=[Path(p) for p in po["coverage"]] if po.get("coverage") is not None else None,
+                             pp_coverage=([Path(p) for p in po["pp_coverage"]]
+                                          if po.get("pp_coverage") is not None else None))
             P.plan(Path(self.plan_summary["spec"]), opts, reduction=rules[:i])
             self.plan_summary = json.loads((Path(self.o.plan_dir) / "plan.json").read_text())
             lines = load_plan(self.o.plan_dir)

@@ -1,0 +1,492 @@
+{
+ "schema": "timing.coverage.v2",
+ "scope": "pp_stage",
+ "meta": {
+  "generated": "2026-12-05 18:07 UTC",
+  "data_source": "pin",
+  "note": "AISim PP1 compute specs at stage-local TP/EP for PP roles only (docs/design/pp.md \u00a73.2): the whole-model memory check is recorded, not applied. Load into a PP-only coverage index, never into the legacy coverage.json lookup. Test fixture: the L40S TP1 entries (llama3.1-70b, llama3.1-405b, qwen3-235b-a22b) of data/coverage/pp_coverage.json (2026-12-05), bulky probe detail dropped."
+ },
+ "entries": [
+  {
+   "label": "llama3.1-70b",
+   "family": "dense",
+   "worker_types": [
+    "aggregated",
+    "prefill",
+    "decode"
+   ],
+   "data_source": "pin",
+   "dispatch_kind": null,
+   "model_max_context": 131072,
+   "memory": {
+    "fits": false,
+    "reason": "ValueError: no KV budget: non-KV memory (146339266560 bytes) meets/exceeds the KV-cache memory limit (capacity=48305799168 bytes)",
+    "estimate_s": 0.509,
+    "gate": "relaxed_pp_stage"
+   },
+   "coverage_scope": "pp_stage",
+   "pp_only": true,
+   "pp_stage_memory": {
+    "fits": true,
+    "aisim_min_pp": 4,
+    "weights_gib_per_rank": 32.85,
+    "kv_tokens_per_replica": 9047,
+    "source": "aisim.capacity.estimate_num_gpu_blocks(pp_size=P), whole model split over P"
+   },
+   "compile": {
+    "ok": true,
+    "database_mode": "SILICON",
+    "compile_s": 0.027,
+    "spec_bytes": 2343,
+    "probe_sha256_16": "49f728cd6b1b7f15",
+    "engine_load_s": 0.11,
+    "first_query_s": 0.586
+   },
+   "spec_path": "49f728cd6b1b7f15.bin",
+   "usable": true,
+   "mixed": {
+    "supported": true,
+    "point": {
+     "ctx_tokens": 2048,
+     "gen_tokens": 32,
+     "isl": 8192,
+     "osl": 256
+    },
+    "latency_ms": 1463.268,
+    "fractions": {
+     "empirical": 0.0504,
+     "mixed": 0.0778,
+     "silicon": 0.8718
+    },
+    "py_call_us_mixed": 34.1,
+    "py_call_us_decode": 38.0
+   },
+   "provenance": {
+    "prefill": {
+     "empirical": 0.0569,
+     "mixed": 0.1036,
+     "silicon": 0.8395
+    },
+    "decode": {
+     "empirical": 0.0057,
+     "silicon": 0.9943
+    },
+    "aggregated": {
+     "empirical": 0.0377,
+     "mixed": 0.0605,
+     "silicon": 0.9019
+    },
+    "prefill_all_points_incl_extrapolated": {
+     "empirical": 0.0428,
+     "mixed": 0.3289,
+     "silicon": 0.6282
+    }
+   },
+   "pp_purpose": "pp_stage",
+   "runtime_spec": {
+    "ok": true,
+    "file": "llama3.1_70b_l40s_vllm_tp1_kv16.bin",
+    "alias": "49f728cd6b1b7f15.bin",
+    "spec_sha256": "49f728cd6b1b7f15d37e6f714a30ed73634f1a3bca1d7f777a12630c15399b5a"
+   },
+   "eval_wall_s": 3.58,
+   "rss_mb": 313.5,
+   "compiles": true,
+   "mixed_ops_supported": true,
+   "provenance_by_context": [
+    {
+     "phase": "prefill",
+     "context": [
+      1,
+      2048
+     ],
+     "silicon_frac": 0.9108
+    },
+    {
+     "phase": "prefill",
+     "context": [
+      2049,
+      16384
+     ],
+     "silicon_frac": 0.7682
+    },
+    {
+     "phase": "prefill",
+     "context": [
+      16385,
+      65536
+     ],
+     "silicon_frac": 0.4963
+    },
+    {
+     "phase": "prefill",
+     "context": [
+      65537,
+      131072
+     ],
+     "silicon_frac": 0.3377
+    },
+    {
+     "phase": "decode",
+     "context": [
+      1,
+      2048
+     ],
+     "silicon_frac": 0.9856
+    },
+    {
+     "phase": "decode",
+     "context": [
+      2049,
+      8192
+     ],
+     "silicon_frac": 0.995
+    },
+    {
+     "phase": "decode",
+     "context": [
+      8193,
+      32768
+     ],
+     "silicon_frac": 0.9977
+    },
+    {
+     "phase": "decode",
+     "context": [
+      32769,
+      131072
+     ],
+     "silicon_frac": 0.9972
+    }
+   ],
+   "key": {
+    "model": "meta-llama/Meta-Llama-3.1-70B",
+    "gpu": "l40s",
+    "backend": "vllm",
+    "backend_version": "0.32.0",
+    "tp": 1,
+    "ep": null,
+    "pp": 1,
+    "kv_block_size": 16,
+    "nextn": null,
+    "spec_method": null,
+    "draft_checkpoint": null,
+    "precision": "checkpoint",
+    "database_mode": "SILICON"
+   }
+  },
+  {
+   "label": "llama3.1-405b",
+   "family": "dense",
+   "worker_types": [
+    "aggregated",
+    "prefill",
+    "decode"
+   ],
+   "data_source": "pin",
+   "dispatch_kind": null,
+   "model_max_context": 131072,
+   "memory": {
+    "fits": false,
+    "reason": "ValueError: no KV budget: non-KV memory (818409373696 bytes) meets/exceeds the KV-cache memory limit (capacity=48305799168 bytes)",
+    "estimate_s": 0.01,
+    "gate": "relaxed_pp_stage"
+   },
+   "coverage_scope": "pp_stage",
+   "pp_only": true,
+   "pp_stage_memory": {
+    "fits": true,
+    "aisim_min_pp": 23,
+    "weights_gib_per_rank": 32.87,
+    "kv_tokens_per_replica": 2854,
+    "source": "aisim.capacity.estimate_num_gpu_blocks(pp_size=P), whole model split over P"
+   },
+   "compile": {
+    "ok": true,
+    "database_mode": "SILICON",
+    "compile_s": 0.017,
+    "spec_bytes": 2344,
+    "probe_sha256_16": "183df721e26c4250",
+    "engine_load_s": 0.1364,
+    "first_query_s": 0.6
+   },
+   "spec_path": "183df721e26c4250.bin",
+   "usable": true,
+   "mixed": {
+    "supported": true,
+    "point": {
+     "ctx_tokens": 2048,
+     "gen_tokens": 32,
+     "isl": 8192,
+     "osl": 256
+    },
+    "latency_ms": 7353.585,
+    "fractions": {
+     "empirical": 0.0302,
+     "mixed": 0.0527,
+     "silicon": 0.9172
+    },
+    "py_call_us_mixed": 43.1,
+    "py_call_us_decode": 50.6
+   },
+   "provenance": {
+    "prefill": {
+     "empirical": 0.0317,
+     "mixed": 0.059,
+     "silicon": 0.9093
+    },
+    "decode": {
+     "empirical": 0.0035,
+     "silicon": 0.9965
+    },
+    "aggregated": {
+     "empirical": 0.0218,
+     "mixed": 0.0372,
+     "silicon": 0.941
+    },
+    "prefill_all_points_incl_extrapolated": {
+     "empirical": 0.0262,
+     "mixed": 0.2371,
+     "silicon": 0.7367
+    }
+   },
+   "pp_purpose": "survey",
+   "runtime_spec": {
+    "ok": true,
+    "file": "llama3.1_405b_l40s_vllm_tp1_kv16.bin",
+    "alias": "183df721e26c4250.bin",
+    "spec_sha256": "183df721e26c42505f96386faabe84bdc45078240546be02e96b73d8d8ca2db0"
+   },
+   "eval_wall_s": 1.13,
+   "rss_mb": 343.0,
+   "compiles": true,
+   "mixed_ops_supported": true,
+   "provenance_by_context": [
+    {
+     "phase": "prefill",
+     "context": [
+      1,
+      2048
+     ],
+     "silicon_frac": 0.9491
+    },
+    {
+     "phase": "prefill",
+     "context": [
+      2049,
+      16384
+     ],
+     "silicon_frac": 0.8695
+    },
+    {
+     "phase": "prefill",
+     "context": [
+      16385,
+      65536
+     ],
+     "silicon_frac": 0.6444
+    },
+    {
+     "phase": "prefill",
+     "context": [
+      65537,
+      131072
+     ],
+     "silicon_frac": 0.4838
+    },
+    {
+     "phase": "decode",
+     "context": [
+      1,
+      2048
+     ],
+     "silicon_frac": 0.9903
+    },
+    {
+     "phase": "decode",
+     "context": [
+      2049,
+      8192
+     ],
+     "silicon_frac": 0.997
+    },
+    {
+     "phase": "decode",
+     "context": [
+      8193,
+      32768
+     ],
+     "silicon_frac": 0.9974
+    },
+    {
+     "phase": "decode",
+     "context": [
+      32769,
+      131072
+     ],
+     "silicon_frac": 0.999
+    }
+   ],
+   "key": {
+    "model": "meta-llama/Meta-Llama-3.1-405B",
+    "gpu": "l40s",
+    "backend": "vllm",
+    "backend_version": "0.32.0",
+    "tp": 1,
+    "ep": null,
+    "pp": 1,
+    "kv_block_size": 16,
+    "nextn": null,
+    "spec_method": null,
+    "draft_checkpoint": null,
+    "precision": "checkpoint",
+    "database_mode": "SILICON"
+   }
+  },
+  {
+   "label": "qwen3-235b-a22b",
+   "family": "moe",
+   "worker_types": [
+    "aggregated",
+    "prefill",
+    "decode"
+   ],
+   "data_source": "pin",
+   "dispatch_kind": null,
+   "model_max_context": 40960,
+   "memory": {
+    "fits": false,
+    "reason": "ValueError: no KV budget: non-KV memory (475651899392 bytes) meets/exceeds the KV-cache memory limit (capacity=48305799168 bytes)",
+    "estimate_s": 0.009,
+    "gate": "relaxed_pp_stage"
+   },
+   "coverage_scope": "pp_stage",
+   "pp_only": true,
+   "pp_stage_memory": {
+    "fits": true,
+    "aisim_min_pp": 13,
+    "weights_gib_per_rank": 33.6,
+    "kv_tokens_per_replica": 3594,
+    "source": "aisim.capacity.estimate_num_gpu_blocks(pp_size=P), whole model split over P"
+   },
+   "compile": {
+    "ok": true,
+    "database_mode": "SILICON",
+    "compile_s": 0.016,
+    "spec_bytes": 2426,
+    "probe_sha256_16": "f1f18715950317c3",
+    "engine_load_s": 0.0966,
+    "first_query_s": 0.731
+   },
+   "spec_path": "f1f18715950317c3.bin",
+   "usable": true,
+   "mixed": {
+    "supported": true,
+    "point": {
+     "ctx_tokens": 2048,
+     "gen_tokens": 32,
+     "isl": 8192,
+     "osl": 256
+    },
+    "latency_ms": 1213.89,
+    "fractions": {
+     "empirical": 0.0158,
+     "mixed": 0.1733,
+     "silicon": 0.811
+    },
+    "py_call_us_mixed": 35.0,
+    "py_call_us_decode": 30.6
+   },
+   "provenance": {
+    "prefill": {
+     "empirical": 0.0207,
+     "mixed": 0.1991,
+     "silicon": 0.7802
+    },
+    "decode": {
+     "empirical": 0.0033,
+     "mixed": 0.1956,
+     "silicon": 0.8011
+    },
+    "aggregated": {
+     "empirical": 0.0133,
+     "mixed": 0.1893,
+     "silicon": 0.7974
+    },
+    "prefill_all_points_incl_extrapolated": {
+     "empirical": 0.0207,
+     "mixed": 0.1991,
+     "silicon": 0.7802
+    }
+   },
+   "pp_purpose": "survey",
+   "runtime_spec": {
+    "ok": true,
+    "file": "qwen3_235b_a22b_l40s_vllm_tp1_ep1_kv16.bin",
+    "alias": "f1f18715950317c3.bin",
+    "spec_sha256": "f1f18715950317c3b91e1cbc696c0009aa9d8413bfcacc3f58def8948de6ad61"
+   },
+   "eval_wall_s": 1.02,
+   "rss_mb": 525.1,
+   "compiles": true,
+   "mixed_ops_supported": true,
+   "provenance_by_context": [
+    {
+     "phase": "prefill",
+     "context": [
+      1,
+      2048
+     ],
+     "silicon_frac": 0.9416
+    },
+    {
+     "phase": "prefill",
+     "context": [
+      2049,
+      16384
+     ],
+     "silicon_frac": 0.6187
+    },
+    {
+     "phase": "decode",
+     "context": [
+      1,
+      2048
+     ],
+     "silicon_frac": 0.9019
+    },
+    {
+     "phase": "decode",
+     "context": [
+      2049,
+      8192
+     ],
+     "silicon_frac": 0.8818
+    },
+    {
+     "phase": "decode",
+     "context": [
+      8193,
+      32768
+     ],
+     "silicon_frac": 0.486
+    }
+   ],
+   "key": {
+    "model": "Qwen/Qwen3-235B-A22B",
+    "gpu": "l40s",
+    "backend": "vllm",
+    "backend_version": "0.32.0",
+    "tp": 1,
+    "ep": 1,
+    "pp": 1,
+    "kv_block_size": 16,
+    "nextn": null,
+    "spec_method": null,
+    "draft_checkpoint": null,
+    "precision": "checkpoint",
+    "database_mode": "SILICON"
+   }
+  }
+ ]
+}
