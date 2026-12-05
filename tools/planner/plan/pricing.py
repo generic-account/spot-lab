@@ -6,6 +6,7 @@ from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
+from functools import cache
 import hashlib
 from io import BytesIO
 import json
@@ -16,6 +17,7 @@ from zoneinfo import ZoneInfo
 from tools.common.keyhash import keyed_uniform
 
 from ..ids import id_of, rep_seed
+from ..legacy_pricing import read_provider
 from .common import PlanError, resolve
 
 
@@ -278,6 +280,7 @@ def resolve_pricing(cells, spec, opts, universe, horizon_and_window):
     blocks = defaultdict(list)
     baselines = {cell.key: cell for cell in cells if not cell.alt and "pricing" in cell.environment}
     evidence_cache = {}
+    provider_for_cell = cache(read_provider)
     discounts = defaultdict(list)
     for cell in cells:
         declaration = cell.environment.get("pricing")
@@ -311,6 +314,10 @@ def resolve_pricing(cells, spec, opts, universe, horizon_and_window):
             if paths not in evidence_cache:
                 evidence_cache[paths] = PriceEvidence.load(paths)
             evidence = evidence_cache[paths]
+            provider = provider_for_cell(cell.provider)["name"]
+            if evidence.provider != provider:
+                raise PlanError(f"price_provider_mismatch: pricing cell {cell.key} has evidence for "
+                                f"{evidence.provider!r} but uses provider {provider!r}")
             if declaration.get("quantize", evidence.clock.name) != evidence.clock.name:
                 raise ValueError("pricing.quantize disagrees with price metadata clock")
             has_bounds = "start_utc" in declaration or "end_utc" in declaration
