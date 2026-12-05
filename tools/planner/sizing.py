@@ -145,7 +145,9 @@ def sizing_units(spec: dict, shapes: List[S3.Shape]) -> List[Unit]:
         mx = int(search["aggregated"]["max_instances"])
         for sh in shapes:
             if sh.role == "aggregated" and sh.feasible:
-                out.append(Unit(sh.key, "aggregated", {"aggregated": sh}, max_n=mx))
+                # N counts allocation units: instances, or PP placement groups of P instances.
+                u = agg_unit_instances(sh)
+                out.append(Unit(sh.key, "aggregated", {"aggregated": sh}, max_n=mx // u))
         return out
     ps = [s for s in shapes if s.role == "prefill" and s.feasible]
     ds = [s for s in shapes if s.role == "decode" and s.feasible]
@@ -156,11 +158,16 @@ def sizing_units(spec: dict, shapes: List[S3.Shape]) -> List[Unit]:
                     continue
                 if p.result.derived.get("block_size") != d.result.derived.get("block_size"):
                     continue
-                a, b, up, ud = S3.pd_units(p.result.layout, d.result.layout, ratio)
-                mx = min(int(search["prefill"]["max_instances"]) // (a * up),
-                         int(search["decode"]["max_instances"]) // (b * ud))
+                ip, id_ = S3.pd_increment(p.result.layout, d.result.layout, ratio)
+                mx = min(int(search["prefill"]["max_instances"]) // ip,
+                         int(search["decode"]["max_instances"]) // id_)
                 out.append(Unit(S3.unit_key_pd(p, d, ratio), "pd", {"prefill": p, "decode": d}, ratio, max(mx, 0)))
     return out
+
+
+def agg_unit_instances(sh: S3.Shape) -> int:
+    """Instances per aggregated allocation unit: 1, or P for a PP group (pp.md §7 Sizing)."""
+    return sh.result.layout.instances_per_replica if sh.result.layout is not None else 1
 
 
 def representative(spec: dict, ctx, unit: Unit, n: int) -> P.Candidate:
@@ -168,20 +175,27 @@ def representative(spec: dict, ctx, unit: Unit, n: int) -> P.Candidate:
     standby 0 (search-v3 §3.11; the ff_rebill representative uses the same rule)."""
     search = spec["search"]
     roles = list(unit.shapes)
-    pol = _policy_tables(search, roles)[0]
+    tables = _policy_tables(search, roles)
+    pol = tables[0]
+    if any(sh.rc.is_pp for sh in unit.shapes.values()):
+        # A PP probe needs a PP-capable policy: the first such table in spec order.
+        pol = next((t for t in tables if t["policy"] in P.PP_POLICIES), pol)
     rcs = {}
     if unit.kind == "aggregated":
         sh = unit.shapes["aggregated"]
         sf = max(float(x) for x in S3.as_list(search["aggregated"].get("spot_fraction", [0.0])))
-        rcs["aggregated"] = _v3_role_choice(sh, sh.result.layout.replicas_for_instances(n),
-                                           S3.spot_fraction_of(S3.realized_spot(n, sf), n), 0)
+        ni = n * agg_unit_instances(sh)
+        lay = sh.result.layout
+        rcs["aggregated"] = _v3_role_choice(sh, lay.replicas_for_instances(ni),
+                                           S3.spot_fraction_of(lay.spot_instances(ni, sf), ni), 0)
     else:
         p, d = unit.shapes["prefill"], unit.shapes["decode"]
-        a, b, up, ud = S3.pd_units(p.result.layout, d.result.layout, unit.ratio)
-        for role, sh, ni in (("prefill", p, n * a * up), ("decode", d, n * b * ud)):
+        ip, id_ = S3.pd_increment(p.result.layout, d.result.layout, unit.ratio)
+        for role, sh, ni in (("prefill", p, n * ip), ("decode", d, n * id_)):
             sf = max(float(x) for x in S3.as_list(search[role].get("spot_fraction", [0.0])))
-            rcs[role] = _v3_role_choice(sh, sh.result.layout.replicas_for_instances(ni),
-                                       S3.spot_fraction_of(S3.realized_spot(ni, sf), ni), 0)
+            lay = sh.result.layout
+            rcs[role] = _v3_role_choice(sh, lay.replicas_for_instances(ni),
+                                       S3.spot_fraction_of(lay.spot_instances(ni, sf), ni), 0)
     first = next(iter(rcs.values()))
     table = dict(pol, **S3.candidate_extra(first.variant, first.scheduler_profile, ctx.model_entry))
     for r, rc in rcs.items():

@@ -195,6 +195,22 @@ def tp_list(role_spec: dict, instance_type: str) -> List[int]:
     return [int(x) for x in as_list(tp)]
 
 
+def multi_instance(spec: dict) -> str:
+    """[search].multi_instance: "none" (default) or "pp" (pp.md §7)."""
+    return str((spec.get("search") or {}).get("multi_instance", "none"))
+
+
+def pp_list(role_spec: dict, ctx: Context, variants: Sequence[str]) -> List[int]:
+    """The per-role `pp` axis under `multi_instance = "pp"` (omitted = [1]); "all" requests every
+    width 1..L, L = the largest decoder layer count over the searched variants. Widths beyond a
+    variant's layer count are rejected per shape (pp_exceeds_layers), not dropped."""
+    v = role_spec.get("pp", [1])
+    if v == "all":
+        n = max(ctx.variant_of(x).model.n_layers for x in variants)
+        return list(range(1, max(n, 1) + 1))
+    return [int(x) for x in as_list(v)]
+
+
 def ep_list(role_spec: dict, tp: int, family: str) -> List[int]:
     ep_spec = role_spec.get("ep", [1])
     if family == "dense":
@@ -229,7 +245,15 @@ class Shape:
                   "kv_tokens_per_replica", "kv_blocks", "coverage_source", "measured_frac", "silicon_min",
                   "max_num_seqs", "max_num_batched_tokens", "batch_tier", "vllm_version"):
             r[k] = self.result.derived.get(k)
+        if self.rc.is_pp:  # PP columns only on PP rows (legacy rows and shapes_hash unchanged)
+            for k in PP_ROW_KEYS:
+                r[k] = self.result.derived.get(k)
+            r["pp_layout"] = canonical_json(self.result.pp.signature()) if self.result.pp is not None else None
         return r
+
+
+PP_ROW_KEYS = ("instances_per_replica", "pp_stage_layers", "pp_kv_heads_per_rank", "pp_kv_head_copies",
+               "pp_max_weight_gb_per_rank")
 
 
 def shape_key(rc: RoleChoice) -> str:
@@ -256,16 +280,19 @@ def enumerate_shapes(spec: dict, ctx: Context, variants: Sequence[str], profiles
             cov = {c.ep for c in ctx.coverage if c.label in labels and c.gpu == t.gpu and c.tp == tp}
         return [e for e in eps if e in (1, tp) or e in cov]
 
+    pp_on = multi_instance(spec) == "pp"
     for role in [r for r in ROLES if r in search]:
         s = search[role]
+        pps = pp_list(s, ctx, variants) if pp_on else as_list(s.get("pp", [1]))
         for it in as_list(s["instance_types"]):
             for tp in tp_list(s, it):
                 # Speculative decoding: per-role `spec` axis (specdec §4 "Planner"; "off" when absent).
-                for ep, pp, dpa, var, prof, sp in itertools.product(eps_for(s, it, tp), as_list(s.get("pp", [1])),
+                for ep, pp, dpa, var, prof, sp in itertools.product(eps_for(s, it, tp), pps,
                                                                     as_list(s.get("dp_attention", [False])),
                                                                     variants, profiles, SP.values(s)):
                     rc = RoleChoice(role, it, int(tp), int(ep), int(pp), 0, 0.0, 0, bool(dpa), var,
-                                    "" if prof == VLLM_DEFAULT else prof, str(sp))
+                                    "" if prof == VLLM_DEFAULT else prof, str(sp),
+                                    "pp" if pp_on and int(pp) > 1 else "")
                     k = shape_key(rc)
                     if (role, k) in seen:
                         continue
@@ -311,8 +338,11 @@ def apply_dominance(shapes: List[Shape], spec: dict, types: Dict[str, C.Instance
 
     def sig(s: Shape):
         t = types[s.rc.instance_type]
-        return (s.role, t.simulation_key, s.rc.tp, s.rc.ep, s.rc.pp, s.rc.dp_attention, s.rc.variant,
+        base = (s.role, t.simulation_key, s.rc.tp, s.rc.ep, s.rc.pp, s.rc.dp_attention, s.rc.variant,
                 s.rc.scheduler_profile, s.rc.spec, weight_source_rate(spec, t))
+        if not s.rc.is_pp:
+            return base  # legacy signature unchanged
+        return base + (pp_dominance_extra(spec, s),)
 
     groups: Dict[tuple, List[Shape]] = {}
     for s in ok:
@@ -326,6 +356,30 @@ def apply_dominance(shapes: List[Shape], spec: dict, types: Dict[str, C.Instance
                 s.dominated_by = b.key
                 log.append(f"dominated_by:{b.key}: {s.role} {s.rc.instance_type} tp{s.rc.tp} ({s.key})")
     return log
+
+
+# Resolved [timing] / [network] inputs that change PP stage timing or hops (pp.md §3.2, §5, §7).
+PP_TIMING_KEYS = ("cudagraph_mode", "cudagraph_capture_sizes", "max_num_scheduled_tokens", "chunk_size",
+                  "pp_workspace_gb")
+PP_NETWORK_KEYS = ("parallel_streams", "burst_s", "transport_efficiency", "sharing")
+
+
+def pp_dominance_extra(spec: dict, s: Shape) -> str:
+    """The richer PP exact-dominance signature (pp.md §7): the ordered layer/weight/KV layout,
+    stage-local TP/EP, the resolved graph mode and capture sizes and batch budgets ([timing],
+    "unresolved" when absent), and the hop network inputs ([network] streams, burst, efficiency,
+    sharing). The instance's intra-node fabric, NIC protocol caps, ingress/egress, single-flow
+    caps, placement-group behavior and burst schedule are in its catalog simulation key, which
+    the base signature already compares exactly."""
+    tm = spec.get("timing") or {}
+    nw = spec.get("network") or {}
+    pl = s.result.pp
+    return canonical_json({
+        "layout": pl.signature() if pl is not None else None,
+        "stage_tp": s.rc.tp, "stage_ep": s.rc.ep, "pp": s.rc.pp,
+        "timing": {k: tm.get(k, "unresolved") for k in PP_TIMING_KEYS},
+        "network": {k: nw.get(k, "default") for k in PP_NETWORK_KEYS},
+    })
 
 
 def shapes_hash(rows: List[dict]) -> str:
@@ -367,6 +421,16 @@ def fleet_grid(n_min: Dict[str, int], headroom: Sequence[str], max_n: int) -> Li
     return out
 
 
+def role_spot_counts(layout: RoleLayout, n: int, n_mins: Iterable[int], spot_fractions: Sequence[float],
+                     od_base: Sequence[str]) -> List[int]:
+    """`spot_counts` in whole allocation units: a PP role counts groups (n, n_mins in instances,
+    multiples of P) and returns instance counts; a single-member role is `spot_counts`."""
+    w = layout.instances_per_replica
+    if w == 1:
+        return spot_counts(n, n_mins, spot_fractions, od_base)
+    return [x * w for x in spot_counts(n // w, [int(m) // w for m in n_mins], spot_fractions, od_base)]
+
+
 def spot_counts(n: int, n_mins: Iterable[int], spot_fractions: Sequence[float], od_base: Sequence[str]) -> List[int]:
     """Distinct spot-instance counts of a fleet of ``n``: round(sf·n) per spot fraction plus
     N − N_min for on_demand_base = "n_min" (AWS ASG OnDemandBaseCapacity pattern)."""
@@ -374,6 +438,25 @@ def spot_counts(n: int, n_mins: Iterable[int], spot_fractions: Sequence[float], 
     if "n_min" in od_base:
         out |= {n - int(m) for m in n_mins if 0 <= n - int(m) <= n}
     return sorted(out)
+
+
+def pd_increment(prefill: RoleLayout, decode: RoleLayout, ratio: str) -> Tuple[int, int]:
+    """Physical (prefill, decode) instances of one P/D scale increment (k = 1).
+
+    Legacy-only pairs keep `pd_units`: a·u_p and b·u_d. When either role is a PP group
+    (pp.md §7), the replica ratio is reduced to coprime a:b and
+    m = lcm(rpi_p / gcd(rpi_p, a), rpi_d / gcd(rpi_d, b)), rpi = replicas per allocation unit
+    (per instance for PP1, per placement group of P instances for PP, i.e. 1); the increment
+    holds a·m prefill and b·m decode replicas, converted to instances by each role's layout."""
+    if not (prefill.is_pp or decode.is_pp):
+        a, b, up, ud = pd_units(prefill, decode, ratio)
+        return a * up, b * ud
+    a, b = (int(x) for x in ratio.split(":"))
+    g = math.gcd(a, b)
+    a, b = a // g, b // g
+    rp, rd = prefill.replicas_per_instance, decode.replicas_per_instance
+    m = math.lcm(rp // math.gcd(rp, a), rd // math.gcd(rd, b))
+    return prefill.instances_for_replicas(a * m), decode.instances_for_replicas(b * m)
 
 
 def pd_units(prefill: RoleLayout, decode: RoleLayout, ratio: str) -> Tuple[int, int, int, int]:

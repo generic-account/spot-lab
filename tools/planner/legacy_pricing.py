@@ -24,7 +24,7 @@ class_weights class_priority handoff_flow_cap handoff_protocol
 _POLICY = frozenset("""
 policy replace_at max_concurrent_migrations_per_source migration_mode migration_setup_s safety_s
 p_finish replan_s lambda rebalance rebalance_probe_s rebalance_cooldown_s rebalance_budget_frac
-rebalance_drain_timeout_s od_fallback
+rebalance_drain_timeout_s od_fallback pp_detect_s pp_restart_s pp_reload pp_local_reload_gbps
 """.split())
 _SEARCH = _POLICY | frozenset((*ROLES, *"""
 multi_instance variant concurrency pd_pairs pd_ratio spot_fraction_coupling ff_rebill policy_scope

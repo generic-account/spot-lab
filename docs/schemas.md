@@ -531,7 +531,7 @@ q_min = 0.95
 
 [search]                             # roles: [search.aggregated] or [search.prefill] + [search.decode]
 pd_ratio = []                        # P/D only
-multi_instance = "none"              # "none" | "A" | "B"  (§8.8 decision)
+multi_instance = "none"              # "none" | "pp" (experiment.v3 only; §5.2)
 [search.aggregated]
 instance_types = ["p5.48xlarge"]
 tp = [1, 2, 4, 8]
@@ -751,6 +751,65 @@ reduction_rules = [{ keep_first = "headroom", n = 2 }, { fix = "variant", value 
   The tier and vLLM version are in `candidates.parquet`.
 - `keep_first = "replicas"` is invalid with `fleet.mode = "headroom"`.
 
+### 5.2 Pipeline parallelism in the planner (docs/design/pp.md §7, package 6)
+
+```toml
+[search]
+multi_instance = "pp"                 # experiment.v3 only; "none" (default) keeps the legacy search
+
+[search.aggregated]                   # or [search.prefill] / [search.decode]
+instance_types = ["g6e.2xlarge", "g6e.12xlarge"]
+tp = { default = [1], "g6e.12xlarge" = [4] }   # P > 1 needs TP = the instance's GPUs
+pp = [1, 2, 3, 4]                     # per-role width axis; omitted = [1]; "all" = 1..layer count
+policy = ["vllm_restart"]             # the only policy that supports configured PP roles
+pp_detect_s = [0.0]                   # optional vllm_restart axes ([search] or every role's table):
+pp_restart_s = [60.0]                 #   pp_detect_s, pp_restart_s >= 0; pp_local_reload_gbps > 0;
+pp_reload = ["local_survivors"]       #   pp_reload = "local_survivors" | "remote_all"
+
+[timing]
+pp_workspace_gb = 2.0                 # per-rank workspace subtracted before KV (pp.md §4) [U]
+```
+
+- **Gating.** `[search].multi_instance` is `"none"` or `"pp"`; any other value, or `"pp"` in an
+  `experiment.v2` spec, is a plan error. With `"none"` a width `pp > 1` keeps the legacy
+  `pp_deferred:<P>` rejection and legacy specs plan byte-identically. With `"pp"` every requested
+  width P > 1 is a **configured PP shape** (shape key gains `multi_instance = "pp"`); width 1 stays
+  the legacy single-instance shape (no PP keys, legacy identity and memory rules).
+- **Static reduction rule (pre-declared).** For P > 1, one stage per instance with TP = the
+  instance's GPUs (`pp_tp_not_full_node`); stage-local EP = TP when MoE EP is enabled, else 1
+  (`pp_ep_not_stage_local`). Every requested width up to the layer count is checked
+  (`pp_exceeds_layers` beyond it), uneven splits included.
+- **Feasibility** (`feasibility.check_pp_shape`, separate from the PP1 checks): layer split as
+  vLLM `get_pp_indices`; query heads divide TP; KV heads per rank H/TP (H ≥ TP, H % TP = 0) or one
+  head per rank with TP/H copies (H < TP, TP % H = 0), else `pp_kv_heads_layout`; K/V projection
+  weights replicated on each owning rank; per stage and rank, `HBM × (1 − workspace_frac) −
+  weights − pp_workspace_gb` over the rank's bytes per KV block, floored; the minimum over stages
+  is the logical `kv_blocks` and must hold one maximum full sequence (`pp_hbm_fit:*`). Only one
+  plain unwindowed attention layer group is validated (`pp_kv_format_unvalidated`). The AISim
+  timing tuple is the PP1 tuple at the stage-local TP/EP (its whole-model memory fields are
+  ignored). No DP-attention or speculation (`pp_dp_attention`, `pp_speculation`), a NIC required
+  (`pp_no_nic`). Registry inputs: `[models.<id>].pp = { vocab_size, tie_word_embeddings,
+  embedding_precision }` (`pp_layout_inputs_missing` without it). Candidate rules:
+  `<role>:pp_policy:<name>` unless the policy is `vllm_restart`; `policy:pp_params_without_pp_role`;
+  `<role>:pp_market_mix_not_whole_groups`.
+- **Counts and sizing.** A PP replica is one placement group of P instances
+  (`RoleLayout.pp_group`, `replicas_per_instance = 1`, `instances_per_replica = P`). Spot counts
+  round the spot fraction on replicas (half away from zero) and multiply by P; standby counts are
+  physical instances. Aggregated sizing and `fleet_n` count allocation units (PP groups), so
+  `+1` adds P instances and `max_n = max_instances // P`. P/D pairs with a PP role reduce the
+  ratio to coprime a:b and use one increment of `a·m` prefill and `b·m` decode replicas with
+  `m = lcm(rpi_p / gcd(rpi_p, a), rpi_d / gcd(rpi_d, b))` (rpi per allocation unit; 1 for a PP
+  group); legacy-only pairs keep `pd_units`. A PP sizing probe uses the first `vllm_restart`
+  policy table in spec order.
+- **Identity and dominance.** `[candidate.<role>]` of a configured PP role gains `pp = P` and
+  `multi_instance = "pp"` (so the candidate id changes with P); the engine-identity check also
+  compares the resolved layout. PP exact dominance adds the ordered layer/weight/KV layout,
+  stage-local TP/EP, the resolved `[timing]` graph mode, capture sizes and batch inputs
+  (`"unresolved"` when absent) and the `[network]` hop inputs to the base signature (whose catalog
+  simulation key already carries fabric, NIC caps, single-flow and burst schedule). Legacy
+  signatures are unchanged. `candidates.parquet` / `shapes.parquet` gain `pp_*` columns on PP rows
+  only.
+
 ---
 
 ## 6. Run artifacts `run.v2`
@@ -760,6 +819,48 @@ One directory per run: `runs/<experiment>/<run_id>/`.
 ### 6.1 `run.toml`
 
 The expanded single-run config (`schema = "run.v2"`). Its keys, defaults and validation are documented in the module doc of `spotlab/src/driver/config.rs` (serde, `deny_unknown_fields`): sections `[engine]` (+ per-role `[engine.prefill]` / `[engine.decode]`), `[workload]`, `[windows]`, `[[slo]]`, `[timeouts]`, `[candidate]` (+ role tables, optional `variant`, `scheduler_profile`), optional `[policy]` (migration parameters; `overprovision_fallback`: `rebalance`, `rebalance_probe_s`, `rebalance_cooldown_s`, `rebalance_budget_frac`, `rebalance_drain_timeout_s`, `od_fallback`, availability.md §4.4), `[lifecycle]`, `[network]` (`weight_source`, `deser_gbps`, `parallel_streams`, `loader`, `burst_s`, `transport_efficiency`, `sharing`, `class_weights`, `class_priority`, `handoff_flow_cap`, `handoff_protocol`), `[environment]` (episode windows: `unavailable = { params, params_sha256, scale, … }` and `launch.on_demand.in_spot_window`, availability.md §4.1), `[runs]`, optional `[outputs]` (`fleet_mix`, `policy_notes`, `event_digest`, `subwindow_s`, availability.md §4.4), optional `[pair]` and `[roles.<role>.spec]`.
+
+**Configured PP roles (pp.md §6.1, §7; planner package 6).** The planner writes, for a role at
+width P > 1:
+
+```toml
+[candidate.aggregated]
+instance_type = "g6e.2xlarge"
+tp = 1                                   # = the instance's GPUs
+ep = 1                                   # stage-local
+pp = 3
+multi_instance = "pp"                    # role-level selector (Rust RunConfig::role_uses_pp)
+replicas = 2                             # PP replicas (placement groups); instances = replicas x pp
+spot_fraction = 0.5                      # spot = round_half_away(spot_fraction x replicas) x pp
+
+[engine]
+kv_blocks = 8652                         # tightest-stage block count (logical KV capacity in blocks)
+
+[roles.aggregated.pp]                    # layout inputs + the planner's resolved values
+stage_layers = [27, 27, 26]              # layers per stage, stage order (vLLM get_pp_indices)
+vocab_size = 128256                      # registry [models.<id>].pp
+tie_word_embeddings = false
+embedding_precision = "bf16"
+gpu_memory_utilization = 0.9             # 1 - planner workspace_frac
+workspace_bytes = 2000000000             # [timing].pp_workspace_gb x 1e9
+[roles.aggregated.pp.expect]             # recomputed by spotlab-run; a mismatch is a build error
+kv_heads_per_rank = 8
+kv_head_copies = 1
+weight_bytes_per_rank = [25208997274, 23107650970, 24353158349]   # per stage, rounded
+kv_bytes_per_block_per_rank = [1769472, 1769472, 1703936]               # per stage
+kv_blocks = 8652                         # = min over stages = [engine].kv_blocks
+
+[policy]                                 # vllm_restart axes when swept
+name = "vllm_restart"
+pp_restart_s = 60.0
+```
+
+Rust (package 6, `driver/config.rs`, `config/identity.rs`, `build/{fleet,manifest}.rs`) must
+accept `[roles.<role>.pp]` for configured PP roles only, recompute the layout from the model TOML
+plus these inputs under pp.md §4, compare it with `expect` (bytes within rounding; block counts
+exactly) and use `[engine].kv_blocks` as the logical capacity. `candidate_id` already hashes the
+role's `pp` and `multi_instance`. P = 1 configured roles and legacy roles never carry the table.
+The `[engine].spec` of a PP role is the AISim PP1 artifact of the stage-local TP/EP.
 
 Availability config checks (parse time): `unavailable.params` needs `params_sha256` (64 lowercase hex) and excludes `from_fit` / `samples_s`; the other episode keys need `params`; `scale` finite and > 0; `n_ref` ≥ 1; `probe_s` finite and ≥ 1.0 or `"oracle"` (default 180); `rebalance` ∈ {`none`, `spothedge`}; `rebalance_probe_s` and `rebalance_drain_timeout_s` finite and ≥ 1.0; `rebalance_cooldown_s` finite and ≥ 0; `rebalance_budget_frac` ∈ (0, 1]; the OPF keys only with `overprovision_fallback`; `subwindow_s` finite and > 0; `in_spot_window.p_available` ∈ [0, 1]. At build, spotlab-run reads the params file once, refuses a SHA-256 mismatch, and parses that buffer. OPF accepts `replace_at = "kill"` (same as absent) or `"notice"`, and supports both rebalance and fallback settings.
 

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from . import speculation as S
+from . import pp as PPL
 from .catalog import GIB, CoverageIndex, ILModel, InstanceType, il_gpus_per_node
 from .layout import MarketCounts, RoleLayout, round_half_away
 
@@ -36,11 +37,18 @@ class RoleChoice:
     # "eagle3-<n>" | "ngram-<n>". Not part of `[candidate.<role>]`: the run gets
     # `[roles.<role>.spec]` instead.
     spec: str = "off"
+    # "pp": a configured PP role (pp.md §7; `[search] multi_instance = "pp"` and width P > 1).
+    # "" = legacy (single-member replicas; a legacy width > 1 is rejected as pp_deferred).
+    multi_instance: str = ""
+
+    @property
+    def is_pp(self) -> bool:
+        return self.multi_instance == "pp"
 
     def shape(self) -> "RoleChoice":
         """The replica-count-independent shape of this choice (search-v3 §3.4)."""
         return RoleChoice(self.role, self.instance_type, self.tp, self.ep, self.pp, 0, 0.0, 0, self.dp_attention,
-                          self.variant, self.scheduler_profile, self.spec)
+                          self.variant, self.scheduler_profile, self.spec, self.multi_instance)
 
     def shape_table(self) -> dict:
         t = {"instance_type": self.instance_type, "tp": int(self.tp), "ep": int(self.ep), "pp": int(self.pp),
@@ -48,6 +56,8 @@ class RoleChoice:
              "scheduler_profile": self.scheduler_profile or "vllm_default"}
         if self.spec != "off":  # absent when off: existing shape keys are unchanged
             t["spec"] = self.spec
+        if self.is_pp:  # absent for legacy shapes: existing shape keys are unchanged
+            t["multi_instance"] = "pp"
         return t
 
     def table(self) -> dict:
@@ -63,6 +73,11 @@ class RoleChoice:
         }
         if self.dp_attention:
             t["dp_attention"] = True
+        if self.is_pp:
+            # Configured PP role (run config `[candidate.<role>]`, Rust RoleConfig): the width and
+            # the role-level selector. Legacy tables omit both, so their ids are unchanged.
+            t["pp"] = int(self.pp)
+            t["multi_instance"] = "pp"
         return t
 
 
@@ -122,6 +137,8 @@ class RoleResult:
     reasons: List[str] = field(default_factory=list)
     derived: dict = field(default_factory=dict)
     layout: Optional[RoleLayout] = None
+    # Configured PP roles only: the resolved stage layout (pp.md §4; tools/planner/pp.py).
+    pp: Optional["PPL.PPLayout"] = None
 
 
 def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
@@ -143,7 +160,10 @@ def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
         if rc.replicas < 1 or layout.replicas_for_instances(n) != rc.replicas:
             reasons.append(f"packing:{rc.replicas}_replicas_not_multiple_of_{layout.replicas_per_instance}_per_instance")
         else:
-            markets = MarketCounts.from_fraction(n, rc.spot_fraction, rc.standby)
+            if layout.is_pp:
+                markets = MarketCounts.from_groups(n, layout.instances_per_replica, rc.spot_fraction, rc.standby)
+            else:
+                markets = MarketCounts.from_fraction(n, rc.spot_fraction, rc.standby)
             layout = replace(layout, markets=markets)
             der["instances"] = n
             der["spot_instances"] = markets.count("active", "spot")
@@ -156,7 +176,7 @@ def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
              "standby_instances", "gpus_total", "on_demand_usd_per_hour"]
     out = {k: der[k] for k in order if k in der}
     out.update({k: v for k, v in der.items() if k not in out})
-    return RoleResult(not reasons, reasons, out, layout)
+    return RoleResult(not reasons, reasons, out, layout, sh.pp)
 
 
 VLLM_DEFAULT = "vllm_default"
@@ -189,9 +209,28 @@ def vllm_batch_defaults(ctx: Context, gpu: str, *, max_model_len: int, dp_attent
     return {"max_num_seqs": seqs, "max_num_batched_tokens": tokens, "batch_tier": tier, "vllm_version": ver}
 
 
+def _il_hardware(t: InstanceType, ctx: Context, der: dict, reasons: List[str]) -> None:
+    """IL hardware. "auto": spotlab-run derives it (GPU spec must exist). Explicit hardware: the
+    IL hardware's gpus_per_node must equal the instance's GPUs."""
+    il_hw = (ctx.registry.get("il_hardware") or {}).get(t.gpu)
+    if il_hw is None:
+        reasons.append(f"no_il_hardware:{t.gpu}")
+    elif ctx.il_hardware_mode == "auto":
+        der["il_hardware"] = "auto"
+    elif ctx.il_hardware_mode == "registry":
+        der["il_hardware"] = il_hw
+        gpn = il_gpus_per_node(ctx.root, il_hw)
+        if gpn is not None and gpn != t.gpus:
+            reasons.append(f"il_hardware_gpus_per_node:{il_hw}={gpn}!={t.gpus}")
+    else:
+        raise ValueError(f"il_hardware_mode {ctx.il_hardware_mode!r}: 'auto' | 'registry'")
+
+
 def check_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
     """Replica-count-independent rules of one shape (search-v3 §3.4): TP vs heads and GPUs, EP,
     HBM fit of one max unit, coverage tuple and measured_frac, IL hardware, scheduler limits (v3)."""
+    if rc.is_pp:
+        return check_pp_shape(rc, ctx)
     reasons: List[str] = []
     der: dict = {}
     t = ctx.types.get(rc.instance_type)
@@ -250,20 +289,7 @@ def check_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
             reasons.append(f"experts_not_divide_ep:{model.routed_experts}∤{rc.ep}")
     if layout.replicas_per_instance:
         der["replicas_per_instance"] = layout.replicas_per_instance
-    # --- IL hardware. "auto": spotlab-run derives it (GPU spec must exist). Explicit hardware:
-    # the IL hardware's gpus_per_node must equal the instance's GPUs.
-    il_hw = (ctx.registry.get("il_hardware") or {}).get(t.gpu)
-    if il_hw is None:
-        reasons.append(f"no_il_hardware:{t.gpu}")
-    elif ctx.il_hardware_mode == "auto":
-        der["il_hardware"] = "auto"
-    elif ctx.il_hardware_mode == "registry":
-        der["il_hardware"] = il_hw
-        gpn = il_gpus_per_node(ctx.root, il_hw)
-        if gpn is not None and gpn != t.gpus:
-            reasons.append(f"il_hardware_gpus_per_node:{il_hw}={gpn}!={t.gpus}")
-    else:
-        raise ValueError(f"il_hardware_mode {ctx.il_hardware_mode!r}: 'auto' | 'registry'")
+    _il_hardware(t, ctx, der, reasons)
     # --- context (spotlab-run refuses meta.max_context != model.max_seq_len)
     meta_ctx = (ctx.workload.get("meta") or {}).get("max_context")
     if meta_ctx is not None and int(meta_ctx) != model.max_seq_len:
@@ -403,3 +429,112 @@ def check_pair(p: RoleChoice, d: RoleChoice, rp: RoleResult, rd: RoleResult) -> 
     if rp.derived.get("block_size") != rd.derived.get("block_size"):
         reasons.append("pd_block_size_mismatch")
     return reasons
+
+
+def check_pp_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
+    """Shape rules of a configured PP role at width P > 1 (pp.md §4, §7), separate from the
+    legacy PP1 checks: full-node TP (one stage per instance, TP = its GPUs; the pre-declared
+    static reduction rule), P ≤ layers, stage-local EP (EP = TP when MoE EP is enabled, else 1),
+    per-rank KV-head layout, tightest stage/rank HBM fit including one maximum full sequence, a
+    NIC, and the AISim PP1 compute tuple at the stage-local TP/EP (its whole-model memory figures
+    are not used). The engine/connector combination (vllm_restart, no DP-attention or
+    speculation) is checked here per role and per candidate in plan.candidates."""
+    reasons: List[str] = []
+    der: dict = {}
+    t = ctx.types.get(rc.instance_type)
+    if t is None:
+        return RoleResult(False, [f"type_not_in_catalog:{rc.instance_type}"], {"type_missing": True})
+    try:
+        var = ctx.variant_of(rc.variant)
+    except KeyError:
+        return RoleResult(False, [f"unknown_variant:{rc.variant}"], {"type_missing": True})
+    model = var.model
+    layout = RoleLayout.pp_group(rc.tp, rc.ep, rc.pp)
+    der["gpu"] = t.gpu
+    der["gpus_per_instance"] = t.gpus
+    der["replicas_per_instance"] = 1
+    der["instances_per_replica"] = rc.pp
+    der["multi_instance"] = "pp"
+    if t.on_demand_per_hour is None:
+        reasons.append("type_has_no_price")
+    if rc.pp < 2:
+        reasons.append(f"pp_width:{rc.pp}")
+    if rc.tp != t.gpus:
+        reasons.append(f"pp_tp_not_full_node:{rc.tp}!={t.gpus}")
+    if rc.dp_attention:
+        reasons.append("pp_dp_attention")
+    if S.coverage_key(rc.spec)[0] is not None:
+        reasons.append(f"pp_speculation:{rc.spec}")
+    if not t.nic_total_gbps:
+        reasons.append("pp_no_nic")
+    dense = ctx.model_entry.get("family", "dense") == "dense" or not model.routed_experts
+    if dense:
+        if rc.ep != 1:
+            reasons.append(f"ep_on_dense:{rc.ep}")
+    else:
+        if rc.ep not in (1, rc.tp):
+            reasons.append(f"pp_ep_not_stage_local:{rc.ep}∉{{1,{rc.tp}}}")
+        elif model.routed_experts % max(rc.ep, 1) != 0:
+            reasons.append(f"experts_not_divide_ep:{model.routed_experts}∤{rc.ep}")
+    _il_hardware(t, ctx, der, reasons)
+    meta_ctx = (ctx.workload.get("meta") or {}).get("max_context")
+    if meta_ctx is not None and int(meta_ctx) != model.max_seq_len:
+        reasons.append(f"workload_max_context:{meta_ctx}!={model.max_seq_len}")
+    max_unit = int(ctx.workload.get("max_unit_tokens") or model.max_seq_len)
+    der["max_unit_tokens"] = max_unit
+    tm = ctx.timing
+    b_kv = max(int(tm.get("kv_block_size", 16)), 16)
+    der["block_size"] = b_kv
+    # --- AISim PP1 compute tuple at the stage-local TP/EP (pp.md §3.2): its whole-model memory
+    # check (fits / kv_tokens_per_replica) does not apply to a stage and is ignored.
+    if ctx.coverage is not None:
+        cov = ctx.coverage.find(var.coverage_label, t.gpu, tm.get("backend", "vllm"), var.coverage_precision,
+                                rc.tp, rc.ep, tm.get("backend_version"), tm.get("kv_block_size"), pp=1,
+                                worker_type=rc.role)
+        if cov is None:
+            reasons.append(f"no_coverage_tuple:{var.coverage_label}/{t.gpu}/tp{rc.tp}/ep{rc.ep}/"
+                           f"{var.coverage_precision}/pp1")
+        else:
+            der["coverage_source"] = cov.source
+            der["spec_sha"] = cov.spec_sha
+            if not cov.usable:
+                reasons.append("coverage_not_usable")
+            smin = float(tm.get("silicon_frac_min", 0.0))
+            worst, _ = cov.silicon_over(max_unit)
+            der["silicon_min"] = worst
+            phases = {"prefill": ("prefill",), "decode": ("decode",)}.get(rc.role, ("prefill", "decode"))
+            der["measured_frac"] = cov.measured_frac(ctx.workload.get("work") or {}, phases)
+            if smin > 0 and not (worst >= smin):
+                reasons.append(f"silicon_coverage:{worst:.3f}<{smin}")
+            if bool(tm.get("mixed_prefill", True)) and cov.mixed_supported is False:
+                reasons.append("mixed_ops_unsupported")
+    # --- stage layout and rank-local memory (pp.md §4)
+    try:
+        inputs = PPL.PPInputs.from_entry(ctx.model_entry)
+    except ValueError as e:
+        raise ValueError(f"model {ctx.model_entry.get('coverage_label')}: {e}") from e
+    pp_layout = None
+    if inputs is None:
+        reasons.append("pp_layout_inputs_missing")
+    else:
+        pl, why = PPL.resolve_layout(
+            model, inputs, tp=rc.tp, ep=rc.ep, pp=rc.pp, hbm_bytes=t.hbm_gib_per_gpu * GIB,
+            gpu_memory_utilization=1.0 - ctx.workspace_frac,
+            workspace_bytes=float(tm.get("pp_workspace_gb", PPL.DEFAULT_WORKSPACE_GB)) * 1e9, block_size=b_kv)
+        reasons += why
+        pp_layout = pl
+        if pl is not None:
+            der["fit_source"] = "pp_stage_layout"
+            der["pp_stage_layers"] = ",".join(str(e - s) for s, e in (st.layers for st in pl.stages))
+            der["pp_kv_heads_per_rank"] = pl.kv_heads_per_rank
+            der["pp_kv_head_copies"] = pl.kv_head_copies
+            der["pp_max_weight_gb_per_rank"] = round(pl.max_weight_bytes_per_rank / 1e9, 4)
+            kv_tokens = max(pl.kv_blocks, 0) * b_kv
+            der["kv_tokens_per_replica"] = kv_tokens
+            if not why and kv_tokens < max_unit:
+                reasons.append(f"pp_hbm_fit:kv_one_max_unit:{kv_tokens}<{max_unit}")
+    kvb = int(tm.get("kv_blocks", 0) or 0)
+    der["kv_blocks"] = kvb if kvb > 0 else int(der.get("kv_tokens_per_replica", 0)) // b_kv
+    if ctx.v3:
+        _scheduler_limits(rc, ctx, t.gpu, model, der, reasons)
+    return RoleResult(not reasons, reasons, der, layout, pp_layout)
