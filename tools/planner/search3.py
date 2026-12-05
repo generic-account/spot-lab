@@ -252,7 +252,7 @@ def enumerate_shapes(spec: dict, ctx: Context, variants: Sequence[str], profiles
         labels = {ctx.variant_of(v).coverage_label for v in variants}
         cov = set()
         if ctx.coverage is not None and t is not None:
-            cov = {k[6] for k in ctx.coverage.by_key if k[0] in labels and k[1] == t.gpu and k[5] == tp}
+            cov = {c.ep for c in ctx.coverage if c.label in labels and c.gpu == t.gpu and c.tp == tp}
         return [e for e in eps if e in (1, tp) or e in cov]
 
     for role in [r for r in ROLES if r in search]:
@@ -302,16 +302,16 @@ def weight_source_rate(spec: dict, t: C.InstanceType) -> tuple:
 
 def apply_dominance(shapes: List[Shape], spec: dict, types: Dict[str, C.InstanceType]) -> List[str]:
     """Exact dominance (the only shape-level reduction, search-v3 §3.4): drop s when s′ has the
-    same GPU, GPU count, TP/EP/PP/DPA, variant and profile, the same NIC and per-instance
-    weight-source rate, a strictly lower on-demand (hence spot: one discount per cell) price,
+    same instance hardware and network attributes, TP/EP/PP/DPA, variant and profile, the same
+    resolved per-instance weight-source rate, a strictly lower on-demand (hence spot) price,
     and the cell's per_type_hazard_ratio is equal."""
     log: List[str] = []
     ok = [s for s in shapes if s.result.ok]
 
     def sig(s: Shape):
         t = types[s.rc.instance_type]
-        return (s.role, t.gpu, t.gpus, s.rc.tp, s.rc.ep, s.rc.pp, s.rc.dp_attention, s.rc.variant,
-                s.rc.scheduler_profile, s.rc.spec, t.nic_key(), weight_source_rate(spec, t))
+        return (s.role, t.simulation_key, s.rc.tp, s.rc.ep, s.rc.pp, s.rc.dp_attention, s.rc.variant,
+                s.rc.scheduler_profile, s.rc.spec, weight_source_rate(spec, t))
 
     groups: Dict[tuple, List[Shape]] = {}
     for s in ok:

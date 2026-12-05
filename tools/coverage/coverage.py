@@ -350,6 +350,7 @@ def evaluate(label, hf_id, family, extra, gpu, backend, tp, ep, pp, worker_types
         "tp": tp,
         "ep": ep if moe else None,
         "pp": pp,
+        "worker_types": worker_types,
         "kv_block_size": C.KV_BLOCK_SIZE[backend],
         "nextn": 0,
         "data_source": DATA_MODE,
@@ -462,7 +463,6 @@ def evaluate(label, hf_id, family, extra, gpu, backend, tp, ep, pp, worker_types
                            "grid; treat contexts above the measured max as extrapolated",
     }
     rec["warnings"] = dict(cap.msgs)
-    rec["worker_types"] = worker_types
     return rec
 
 

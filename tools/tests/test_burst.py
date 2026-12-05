@@ -449,7 +449,7 @@ def test_engine_spec_keeps_unresolved_sha_symlink_path(tmp_path):
     from tools.tests.test_planner import EXAMPLE, _cov, _opts
 
     cov = _cov()
-    t = next(iter(cov.by_key.values()))
+    t = next(iter(cov))
     t.spec_sha = "00112233aabbccdd"
     spec = P.load_spec(EXAMPLE)
     td = tmp_path / "data/timing/specs"
