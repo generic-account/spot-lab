@@ -121,6 +121,7 @@ PP_STAGE = [
     ("qwen3-32b", "a100_sxm", "vllm", 2, 1, "sanity_a100"),
     # Other large models on 1-GPU / 4-GPU instances (feasibility survey).
     ("llama3.1-70b-fp8dyn", "l40s", "vllm", 1, 1, "survey"),  # FP8 sensitivity, reported apart
+    ("llama3.1-70b-fp8", "l40s", "vllm", 1, 1, "survey"),  # registry variant fp8 (ModelOpt static), apart
     ("llama3.1-405b", "l40s", "vllm", 1, 1, "survey"),
     ("llama3.1-405b", "l40s", "vllm", 4, 1, "survey"),
     ("llama3.1-405b", "rtx_pro_6000_server", "vllm", 1, 1, "survey"),
