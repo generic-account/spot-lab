@@ -447,3 +447,51 @@ def test_cli_run_and_compare(tmp_path, small_traces):
     sim.write_text(json.dumps({"type": "rust_batch"}) + "\n")
     with pytest.raises(ValueError):
         C.load_trace(sim, "spotlab")
+
+
+def _one_token_ref():
+    return run(spec(P=4, cap=4, arrivals=[arr("a", 0.0, 16)])).records()
+
+
+def test_gate_fails_on_empty_or_unfinished_simulator_trace():
+    """A request completed in the reference (one token, so no ITL) but missing or unfinished
+    in the simulator fails the gate instead of passing on empty strata."""
+    ref = C.Trace(_one_token_ref())
+    g = C.gate(ref, C.Trace([{"type": "meta", "P": 4}]))
+    assert not g["passed"] and not g["strata"]["ttft"]["passed"]
+    assert g["strata"]["completion"]["incomplete"] == [{"id": "a", "ref_tokens": 1, "sim_tokens": None}]
+    unfinished = _one_token_ref()
+    for r in unfinished:
+        if r["type"] == "request":
+            r.update(token_times=[], ttft=None, itl=[], status="cancelled")
+    assert not C.gate(ref, C.Trace(unfinished))["passed"]
+    assert C.gate(ref, C.Trace(_one_token_ref()))["passed"]
+
+
+def test_spotlab_adapter_maps_rust_trace():
+    """SPOTLAB_PP_TRACE `kind` records (spotlab/src/driver/pp.rs) map onto pp_trace.v1."""
+    d = spec(P=2, cap=4, arrivals=[arr("a", 0.0, 8, 2)])
+    raw = [
+        {"kind": "batch", "pool": 0, "worker_id": 0, "seq": 0, "submit": 0.0, "tau": 1.0,
+         "entries": [["0/a", 1, 0, 4]],
+         "hops": [{"boundary": 0, "start": 1.0, "end": 1.5, "wire_bytes": 8}], "retire": 2.5},
+        {"kind": "batch", "pool": 0, "worker_id": 0, "seq": 1, "submit": 0.0, "tau": 1.0,
+         "entries": [["0/a", 1, 4, 4]],
+         "hops": [{"boundary": 0, "start": 2.0, "end": 2.5, "wire_bytes": 8}], "retire": None},
+        {"kind": "request", "request_id": "0/a", "arrival": 0.0, "token_times": [3.5, 6.0],
+         "ttft": 3.5, "itl": [2.5]},
+    ]
+    recs = C.adapt_spotlab(raw, d)
+    meta = recs[0]
+    assert meta["type"] == "meta" and meta["P"] == 2 and meta["budgets"] == d["budgets"]
+    assert "batch.compute" in meta["missing_fields"] and "request.prompt" in meta["missing_fields"]
+    b0 = recs[1]
+    assert b0["entries"] == [{"req": "a", "attempt": 0, "start": 0, "count": 4}]
+    assert b0["scheduled_tokens"] == 4 and b0["compute"] == [[0.0, 1.0], [1.5, 2.5]]
+    assert recs[2]["retire_t"] is None
+    r = recs[3]
+    assert r["id"] == "a" and r["prompt"] == 8 and r["status"] == "finished" and r["itl"] == [2.5]
+    t = C.Trace(recs)  # a dropped batch does not break the summary
+    assert t.dropped_batches == 1 and t.summary["num_batches"] == 1
+    with pytest.raises(ValueError):
+        C.adapt_spotlab([{"kind": "mystery"}])
