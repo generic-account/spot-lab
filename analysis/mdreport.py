@@ -109,16 +109,33 @@ def write(ctx: Context, out: Path, figures: Optional[Dict[str, dict]] = None, fi
     L.append(f"- Git: `{ctx.git.get('git_sha')}`" + (" (dirty working tree)" if ctx.git.get("git_dirty") else ""))
     for s in ctx.sources:
         L.append(f"- Source: `{s['path']}` ({s['kind']}, {s['n_rows']} rows" + (f", sha256 `{s['sha256'][:16]}…`" if s.get("sha256") else "") + ")")
-    L.append(f"- SLO (requirement vector) L = **{ctx.slo}**; q_min = **{ctx.q_min:g}**; filters: {ctx.filters or 'none'}")
-    L.append(f"- Plan dir: `{ctx.plan_dir}`; data root (validation, env): `{ctx.data_root}`\n")
+    qi = ctx.q_min_info or {}
+    L.append(f"- SLO (requirement vector) L = **{ctx.slo}**; q_min = **{ctx.q_min:g}** (source: {qi.get('q_min_source', 'given')})"
+             + (f" — **override** of the plan's {qi.get('q_min_plan'):g}" if qi.get("q_min_override") else "")
+             + f"; filters: {ctx.filters or 'none'}")
+    if ctx.variant is not None:
+        L.append(f"- Precision variant class: **{ctx.variant or 'default'}** (variants are reported separately, never pooled)")
+    plan = ctx.plan_index
+    L.append(f"- Plan dir: `{ctx.plan_dir}`" + (" (plan join: planned candidate universes and replications)" if plan is not None
+                                                else " — **no plan join: every selection below is exploratory**")
+             + f"; data root (validation, env): `{ctx.data_root}`\n")
     if len(df):
         tm = sorted(set(df.get("timing_model", pd.Series(dtype=str)).dropna().map(str)))
         L.append(f"- Timing model(s): {', '.join(tm) or 'unknown'} (one per experiment, checked)\n")
-        inv = df.groupby(["eff_mode", "status"]).size().rename("runs").reset_index()
+        sub = df["spot_free_substitute"].fillna(False).astype(bool) if "spot_free_substitute" in df else pd.Series(False, index=df.index)
+        inv = df[~sub].groupby(["eff_mode", "status"]).size().rename("runs").reset_index()
         L.append("### Run inventory\n")
         L.append(md_table(inv, ["eff_mode", "status", "runs"], ["mode (effective)", "status", "runs"]))
         L.append("`eff_mode`: a long-horizon run without a failure process counts as failure-free, one replaying a trace as "
                  "`trace`, an event-conditioned run without a pair block as `event_unpaired` (not usable for §6.4).\n")
+        if sub.any():
+            L.append(f"Spot-free (all-on-demand) candidates have no failure runs: their failure-free rows stand in at each "
+                     f"paired failure cell ({int(sub.sum())} substituted rows, not counted above).\n")
+        if plan is not None:
+            p = plan.planned
+            lhp = p[p["mode"] == "long_horizon"]
+            ran = set(df.loc[(df["eff_mode"] == "long_horizon") & ~sub & (df["status"].astype(str) == "ok"), "planner_key"].dropna())
+            L.append(f"Plan coverage: {len(ran & set(lhp['planner_key']))} of {len(lhp)} planned failure runs have an ok row.\n")
     # ---------------------------------------------------------------- labels
     L.append("## Estimator and extrapolation labels\n")
     L.append("- **direct**: long-horizon simulation (§6.3). Points meeting both §6.3 thresholds (≥ 30 provider losses per "
@@ -137,12 +154,14 @@ def write(ctx: Context, out: Path, figures: Optional[Dict[str, dict]] = None, fi
         L.append(md_table(t, ["label", "family", "n_reps", "J (95% CI)", "Q", *oc, "ttft_p50", "ttft_p99", "e2e_p99", "timing"],
                           ["run / candidate", "family", "reps", f"$/SLO-unit ({ctx.slo})", "Q", *oh, "TTFT p50 s", "TTFT p99 s", "E2E p99 s", "timing"]))
         L.append(_oh_note(ctx, ff))
-        od = ff[ff["spot_frac"] == 0]
-        sp = ff[ff["spot_frac"] > 0]
+        feas = ff[(ff["Q"] >= ctx.q_min) & ff["J"].notna()]
+        od = feas[feas["spot_frac"] == 0]
+        sp = feas[feas["spot_frac"] > 0]
         if len(od) and len(sp):
             a, b = od["J"].min(), sp["J"].min()
-            L.append(f"\n**Key number:** cheapest failure-free spot fleet costs {_fmt(b)} $/SLO-unit vs {_fmt(a)} all-on-demand "
-                     f"({b / a:.2f}×).\n")
+            L.append(f"\n**Key number (failure-free, {ff_split} reps, Q ≥ {ctx.q_min:g}; exploratory: a min over estimates):** "
+                     f"cheapest failure-free spot fleet costs {_fmt(b)} $/SLO-unit vs {_fmt(a)} all-on-demand ({b / a:.2f}×). "
+                     "The selection-chosen, held-out-evaluated comparison is the F1 envelope below.\n")
         ff.to_csv(tables / "failure_free.csv", index=False)
     else:
         L.append("_No failure-free runs._\n")
@@ -192,14 +211,42 @@ def write(ctx: Context, out: Path, figures: Optional[Dict[str, dict]] = None, fi
         s["mean"] = (100 * s["mean"]).round(0)
         L.append("Fitted environment model, predictive check (share of observed statistics inside the simulated 90% band):\n")
         L.append(md_table(s, ["check", "variant", "mean", "count"], ["check", "variant", "covered %", "(AZ, statistic) pairs"]))
+    # ---------------------------------------------------------------- F1 envelope
+    env = C.f1_envelope(ctx)
+    L.append("## F1 envelopes: chosen on selection reps, evaluated on held-out reps\n")
+    if len(env):
+        t = env.copy()
+        t["J (95% CI)"] = [_ci(a, b, c) for a, b, c in zip(t["J"], t["J_lo"], t["J_hi"])]
+        od = t[(t["policy_label"] == "all_on_demand") & t["J"].notna()]
+        ref = float(od.sort_values("J_sel")["J"].iloc[0]) if len(od) else math.nan
+        t["vs all-on-demand"] = t["J"] / ref if math.isfinite(ref) and ref > 0 else math.nan
+        t["coverage"] = [f"{int(a)}/{int(b)}" for a, b in zip(t["n_complete_selection"], t["n_candidates"])]
+        L.append(f"Per (cell, spot class, standby, policy): argmin J s.t. Q ≥ q_min over the class's planned candidates that are "
+                 f"complete on the selection reps, evaluated on the chosen candidate's complete held-out reps (matched seeds). "
+                 f"`premium` = J / the same candidate's failure-free J on the same held-out reps and seeds. "
+                 f"Rows labeled **exploratory** do not meet that rule (reason given).\n")
+        L.append(md_table(t.sort_values(["hazard", "J"], na_position="last") if "hazard" in t else t,
+                          ["hazard", "envelope_family", "chosen", "coverage", "J (95% CI)", "vs all-on-demand", "premium_vs_ff",
+                           "Q", "n_heldout", "evidence", "evidence_reason"],
+                          ["h", "family", "chosen", "selection coverage", f"$/SLO-unit ({ctx.slo})", "× all-on-demand",
+                           "premium vs failure-free", "Q", "held-out reps", "evidence", "why exploratory"], max_rows=80))
+        env.to_csv(tables / "f1_envelope.csv", index=False)
+    else:
+        L.append("_No envelope points._\n")
     # ---------------------------------------------------------------- regret
     reg, notes = C.regret(ctx)
     L.append("## Regret of the failure-agnostic choice (§7.3, F2)\n")
     if len(reg):
         t = reg.copy()
         t["regret (95% CI)"] = [_ci(a, b, c) for a, b, c in zip(t["regret_value"], t["regret_lo"], t["regret_hi"])]
-        L.append(md_table(t, ["cell", "hazard", "c_A", "c_F", "regret (95% CI)", "p_differ", "q_heldout_cA", "cA_violates_qmin", "n_heldout"],
-                          ["cell", "h", "c_A", "c_F", "regret $/SLO-unit", "P(c_A≠c_F)", "Q_held-out(c_A)", "Q(c_A) < q_min", "held-out reps"]))
+        t["coverage A/F"] = [f"{a}/{n}, {f}/{n}" for a, f, n in zip(t["complete_A"], t["complete_F"], t["universe_n"])]
+        L.append("c_A and c_F are frozen on selection reps over the cell's planned candidate universe (all-on-demand candidates "
+                 "included); regret is evaluated on complete, seed-matched held-out reps. **exploratory** rows do not meet that "
+                 "rule.\n")
+        L.append(md_table(t, ["cell", "hazard", "c_A", "c_F", "regret (95% CI)", "p_differ", "q_heldout_cA", "cA_violates_qmin",
+                              "n_heldout", "coverage A/F", "evidence", "evidence_reason"],
+                          ["cell", "h", "c_A", "c_F", "regret $/SLO-unit", "P(c_A≠c_F)", "Q_held-out(c_A)", "Q(c_A) < q_min",
+                           "held-out reps", "selection coverage (A, F)", "evidence", "why exploratory"]))
         reg.to_csv(tables / "regret.csv", index=False)
     else:
         L.append("_No regret estimate._\n")
@@ -227,11 +274,21 @@ def write(ctx: Context, out: Path, figures: Optional[Dict[str, dict]] = None, fi
     pcs = C.pareto_cells(ctx)
     if pcs:
         L.append("### Pareto fronts (J, TTFT p99, Q) with Q ≥ q_min\n")
+        L.append("Only candidates with every planned held-out replication present, ok and seed-matched are ranked; the others "
+                 "are listed as excluded with the reason (never ranked on surviving replications).\n")
         for cell in pcs:
             t = C.pareto_cell(ctx, cell)
-            L.append(f"Cell `{cell}` (h = {_fmt(t['hazard'].iloc[0])}):\n")
-            L.append(md_table(t.sort_values("J"), ["label", "policy_variant", "J", "ttft_p99", "Q", "feasible", "pareto"],
+            n_ex = int((t["excluded_reason"].fillna("") != "").sum()) if "excluded_reason" in t else 0
+            L.append(f"Cell `{cell}` (h = {_fmt(t['hazard'].dropna().iloc[0] if t['hazard'].notna().any() else math.nan)}): "
+                     f"{int(t['pareto'].sum())} on the front, {n_ex} excluded.\n")
+            ranked = t[t["excluded_reason"].fillna("") == ""] if "excluded_reason" in t else t
+            L.append(md_table(ranked.sort_values("J"), ["label", "policy_variant", "J", "ttft_p99", "Q", "feasible", "pareto"],
                               ["run / candidate", "policy", "$/SLO-unit", "TTFT p99 s", "Q", "Q ≥ q_min", "on front"]))
+            ex = t[t["excluded_reason"].fillna("") != ""] if "excluded_reason" in t else t.iloc[:0]
+            if len(ex):
+                L.append(md_table(ex, ["label", "policy_variant", "excluded_reason"], ["excluded candidate", "policy", "reason"],
+                                  max_rows=20))
+            t.to_csv(tables / f"pareto_{cell}.csv", index=False)
     # ---------------------------------------------------------------- policies / F3
     pt = C.policy_table(ctx)
     L.append("## Policy comparison (F4)\n")
@@ -252,6 +309,10 @@ def write(ctx: Context, out: Path, figures: Optional[Dict[str, dict]] = None, fi
             lost_capacity_h=("lost_capacity_s", lambda s: s.mean() / 3600)).reset_index()
         L.append("Per shock cluster: capacity-return delay after the kill (max over serving victims; promoted standbys count "
                  "at `promoted_s`), and after the notice.\n")
+        att = cl["promotion_attribution"].value_counts().to_dict() if "promotion_attribution" in cl else {}
+        L.append("Standby promotions attributed to victims: " + (", ".join(f"{k}: {v} clusters" for k, v in sorted(att.items())) or "n/a")
+                 + " (`causal` = the simulator's recorded promote_cause_instance; `timestamp` = time pairing for "
+                 "records without it).\n")
         L.append(md_table(g, ["policy_variant", "net_variant", "clusters", "mean_k", "kill_to_ready_median", "notice_to_ready_median",
                               "lost_capacity_h", "censored"],
                           ["policy", "network", "clusters", "mean k", "kill→ready median s", "notice→ready median s",
@@ -326,6 +387,23 @@ def write(ctx: Context, out: Path, figures: Optional[Dict[str, dict]] = None, fi
             L.append("")
     p = out / "report.md"
     p.write_text("\n".join(L).rstrip() + "\n")
+    return p
+
+
+def write_index(ctx: Context, out: Path, parts) -> Path:
+    """Top-level report.md linking the per-variant reports (precision variants are reported
+    separately: BF16 headline, FP8 a sensitivity)."""
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    L = ["# SpotLab results report (per precision variant)\n",
+         "Precision variants are reported separately and never pooled into one selection "
+         f"({E.FP8_EQUIVALENCE_LABEL!r} would be needed to pool them; `fp8` is a sensitivity).\n"]
+    for vctx, vout in parts:
+        rel = Path(vout).relative_to(out)
+        role = "sensitivity" if vctx.variant in E.SENSITIVITY_VARIANTS else "headline"
+        L.append(f"- [{vctx.variant or 'default'}]({rel}/report.md) ({role}, {int(len(vctx.df))} ledger rows)")
+    p = out / "report.md"
+    p.write_text("\n".join(L) + "\n")
     return p
 
 

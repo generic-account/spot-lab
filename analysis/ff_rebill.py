@@ -14,15 +14,17 @@ tokens, histograms), bill re-priced per instance class:
 * transfer: unchanged (same flows);
 * ``daily[].cost``: scaled by the row's cost ratio (so Σ daily cost = cost still holds).
 
-Both are applied per role (`rebill_factors`, with the representative's per-role bills from
-``instances.jsonl``), so P/D roles with different bill profiles are exact, and the ledger row
-reconciles with the per-role ``ts_role`` cost series of ``analysis.outputs``.
+Both are applied per role and **per instance class** (`rebill_factors`, with the
+representative's per-role, per-class bills from ``instances.jsonl``): a standby instance's every
+bill category, including the ``startup`` of its boot / weight load (billing.rs ``category``), is
+priced at the standby price, an active instance's at the active price (results audit). P/D roles
+with different bill profiles are exact.
 
-Known limitation (both paths): ``startup`` (and every category but ``standby``) is scaled by the
-active factor, also for standby instances, whose boot / weight load is billed as ``startup``
-(billing.rs ``category``). It matters only when a standby instance boots inside the costed
-window (cold-start windows) and the sibling changes the standby price; the series carry no
-per-instance split to do better.
+Known limitation (``ts_role`` series only): ``analysis.outputs`` rescales the per-role cost series
+per category (``standby`` by the standby factor, the rest by the active factor), since the series
+carry no per-instance split. When a standby instance boots inside the costed window (cold-start
+windows) and the sibling changes the standby price, its series' ``startup`` differs from the
+ledger row; warm-start windows (standbys booted before t_warm) reconcile exactly.
 
 Every billed instance of a failure-free run is billed over the same window, so the ratio is exact
 up to floating-point summation order (acceptance test: tools/tests/test_search_v3.py runs one
@@ -250,6 +252,47 @@ def role_bills(run_dir: Path) -> Optional[Dict[str, Dict[str, float]]]:
     return out
 
 
+def class_bills(run_dir: Path) -> Optional[Dict[str, Dict[str, Dict[str, float]]]]:
+    """Σ of ``instances.jsonl`` bills per role, instance class ("active" | "standby", the
+    instance's ``standby`` launch flag) and category, or None without the file. A standby
+    instance's every category (its boot / weight load is billed as ``startup``) is priced at the
+    standby price, an active instance's at the active price (results audit)."""
+    p = Path(run_dir) / "instances.jsonl"
+    if not p.is_file():
+        return None
+    out: Dict[str, Dict[str, Dict[str, float]]] = {}
+    for line in p.read_text().splitlines():
+        if not line.strip():
+            continue
+        i = json.loads(line)
+        b = out.setdefault(i["role"], {}).setdefault("standby" if i.get("standby") else "active", {})
+        for k, v in (i.get("bill") or {}).items():
+            if k != "total":
+                b[k] = b.get(k, 0.0) + float(v or 0.0)
+    return out
+
+
+def daily_transfer(run_dir: Path, t_warm: float, day_s: float = 86400.0) -> Optional[Dict[int, float]]:
+    """{day: transfer USD} from the run's ``ts_fleet`` series (transfer charged at flow start,
+    the bill's own timing), over in-window rows; None without run outputs."""
+    from tools.common.outputs_schema import TABLES
+
+    d = Path(run_dir)
+    f = d / TABLES["ts_fleet"][0]
+    if not (d / "outputs.json").is_file() or not f.is_file():
+        return None
+    import pyarrow.parquet as pq
+
+    t = pq.read_table(f, columns=["t_lo", "transfer_usd", "in_window"]).to_pandas()
+    t = t[t["in_window"].astype(bool)]
+    out: Dict[int, float] = {}
+    for lo, usd in zip(t["t_lo"], t["transfer_usd"]):
+        if usd:
+            k = int(math.floor((float(lo) - t_warm) / day_s))
+            out[k] = out.get(k, 0.0) + float(usd)
+    return out
+
+
 def rebill_row(row: pd.Series, cfg: dict, sib_key: str, sib_table: dict) -> dict:
     """The sibling's failure-free ledger row derived from the representative's ``row`` (whose
     run config is ``cfg``)."""
@@ -268,15 +311,17 @@ def rebill_row(row: pd.Series, cfg: dict, sib_key: str, sib_table: dict) -> dict
     fa = a1 / a0 if a0 > 0 else (1.0 if a1 == 0 else math.nan)
     fs = s1 / s0 if s0 > 0 else (1.0 if s1 == 0 else math.nan)
     out = row.to_dict()
-    per_role = role_bills(Path(row["run_dir"])) if isinstance(row.get("run_dir"), str) else None
+    per_role = class_bills(Path(row["run_dir"])) if isinstance(row.get("run_dir"), str) else None
     if per_role is not None:
-        # Per role and category (exact for P/D, whose roles' bills need not share one profile);
-        # the same rule as the analysis.outputs ts_role rescale, so the two reconcile.
+        # Per role and instance class (exact for P/D, whose roles' bills need not share one
+        # profile, and for standby boots inside the window: a standby instance's startup is
+        # priced at the standby price). The analysis.outputs ts_role rescale has no per-instance
+        # split and keeps the per-category rule (documented there).
         f = rebill_factors(cfg, sib_table)
         for k in ACTIVE_ITEMS + ("standby",):
             if f"bill_{k}" in out:
-                out[f"bill_{k}"] = sum(b.get(k, 0.0) * f.get(r, (math.nan, math.nan))[1 if k == "standby" else 0]
-                                       for r, b in sorted(per_role.items()))
+                out[f"bill_{k}"] = sum(cls.get(k, 0.0) * f.get(r, (math.nan, math.nan))[1 if c == "standby" else 0]
+                                       for r, by in sorted(per_role.items()) for c, cls in sorted(by.items()))
     else:  # no instances.jsonl: the fleet-wide ratio (exact for one role)
         for k in ACTIVE_ITEMS:
             if f"bill_{k}" in out:
@@ -292,22 +337,40 @@ def rebill_row(row: pd.Series, cfg: dict, sib_key: str, sib_table: dict) -> dict
     itemized = bool(row.get("bill_transfer", 0.0)) or float(row.get("cost", 0.0)) == float(row.get("bill_total", 0.0))
     out["cost"] = out["bill_total"] if itemized else out["bill_total"] + float(row.get("transfer_cost", 0.0) or 0.0)
     # Daily blocks: every billed instance of a failure-free run is billed over the same window,
-    # so each day's billed part scales by the run's billed-cost ratio; transfer (unchanged by the
-    # rebill; its per-day split is unknown, taken proportional to the day's cost) is kept as is.
-    # Σ daily cost = cost is preserved. An undefined ratio (zero billed cost turning non-zero)
-    # writes null day costs rather than non-standard JSON NaN.
+    # so each day's billed part scales by the run's billed-cost ratio; transfer is unchanged by
+    # the rebill and is kept on the day it was charged (timed from the run's ts_fleet series;
+    # results audit). Without that series a multi-day row with transfer splits it proportional to
+    # the day's cost and is labelled ``daily_rebill = "approximate ..."``. Σ daily cost = cost is
+    # preserved. An undefined ratio (zero billed cost turning non-zero) writes null day costs
+    # rather than non-standard JSON NaN.
     if isinstance(row.get("daily"), str):
         c0 = float(row.get("cost", 0.0) or 0.0)
         t0 = float((row.get("bill_transfer", 0.0) if itemized else row.get("transfer_cost", 0.0)) or 0.0)
         b0, b1 = c0 - t0, out["cost"] - t0
         f = b1 / b0 if b0 > 0 else (1.0 if b1 == 0 else None)
         days = json.loads(row["daily"])
+        timed = None
+        if t0 > 0 and isinstance(row.get("run_dir"), str):
+            timed = daily_transfer(Path(row["run_dir"]), float(row.get("t_warm_s", 0.0) or 0.0))
+            if timed is not None and not math.isclose(sum(timed.values()), t0, rel_tol=1e-6, abs_tol=1e-9):
+                timed = None  # series and bill disagree: do not trust the split
+        method = "exact"
+        if t0 > 0 and timed is None and sum(1 for b in days if "cost" in b) > 1:
+            method = "approximate (transfer split proportional to daily cost; no ts_fleet series)"
         for b in days:
             if "cost" in b:
                 d = float(b["cost"] or 0.0)
-                dt = d * t0 / c0 if c0 > 0 else 0.0
+                if t0 <= 0:
+                    dt = 0.0
+                elif timed is not None:
+                    dt = timed.get(int(b.get("day", 0)), 0.0)
+                elif sum(1 for x in days if "cost" in x) == 1:
+                    dt = t0
+                else:
+                    dt = d * t0 / c0 if c0 > 0 else 0.0
                 b["cost"] = None if f is None else (d - dt) * f + dt
         out["daily"] = json.dumps(days, separators=(",", ":"))
+        out["daily_rebill"] = method
     for key, col in (("usd_per_completed_unit", "completed_units"), ("usd_per_delivered_token", "delivered_tokens")):
         if col in out and out[col]:
             out[key] = out["cost"] / float(out[col])

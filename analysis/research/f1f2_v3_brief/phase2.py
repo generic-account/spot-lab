@@ -8,6 +8,15 @@ the full merged dir once it lands.
   $PY <this dir>/phase2.py --runs data/runs/f1f2-v3/runs --ff data/runs/f1f2-v3/ff
 
 Outputs: out/p2_*.csv, out/phase2_facts.json, charts/p2_*.png.
+
+EXPLORATORY ONLY (results audit, Dec 5, blocker 1). The F1 break-even and F2 regret figures
+here pick winners on whichever runs finished, pooling selection and held-out reps; the same-rep
+F2 chooses and evaluates the failure-aware candidate on the same draw; the failure-free
+denominator of the premiums uses all failure-free seeds although failure-seed coverage is
+uneven. Every output carries ``evidence = exploratory``. The official numbers (choices frozen on
+selection seeds over the planned universe, evaluated on complete, seed-matched held-out reps)
+come from ``python -m analysis report <runs> --plan <plan> --out <dir>`` (f1_envelope / regret
+tables) — see docs/design/reviews/results-audit-fixes.md.
 """
 from __future__ import annotations
 
@@ -25,6 +34,9 @@ from common import (CAVEAT, DEFAULT_PLAN, GPU_COLOR, GPU_LABEL, INK2, OUT, REPO,
 
 Q_MIN = 0.95
 SLO = "interactive"
+EVIDENCE = "exploratory"
+EXPLORATORY_REASON = ("winners picked on finished runs pooling selection and held-out reps; same-rep F2 selects and "
+                      "evaluates on one draw; failure-free denominator over all seeds (results audit blocker 1)")
 POL_LABEL = {("drain", "kill"): "drain@kill", ("drain", "notice"): "drain@notice", ("replay", "kill"): "replay@kill",
              ("replay", "notice"): "replay@notice", ("overprovision_fallback", None): "OPF (+1 standby)"}
 POL_COLOR = {"drain@kill": "#257de0", "drain@notice": "#7fb2ec", "replay@kill": "#f47230", "replay@notice": "#f7a77d",
@@ -91,7 +103,7 @@ def main():
     lh = df[(df["mode"] == "long_horizon") & (df.process != "none")].copy()
     cands = load_candidates(a.plan)
     prices = provider_prices()
-    facts = dict(n_ff=len(ff), n_lh=len(lh))
+    facts = dict(evidence=EVIDENCE, evidence_reason=EXPLORATORY_REASON, n_ff=len(ff), n_lh=len(lh))
     if lh.empty:
         print("no failure runs")
         return
@@ -266,7 +278,7 @@ def main():
     est["refunded_share"] = est.refunded / (est.cost + est.refunded)
     est = est.merge(ffc.drop(columns=["candidate_key"]).assign(candidate_key=ffc.candidate_key), on="candidate_key", how="left")
     est["J_over_ff"] = est.J / est.J_ff
-    est.to_csv(OUT / f"p2_direct_estimates{tag}.csv", index=False)
+    est.assign(evidence=EVIDENCE).to_csv(OUT / f"p2_direct_estimates{tag}.csv", index=False)
     facts["J_inflation_vs_ff"] = est.groupby("hazard").J_over_ff.median().round(4).to_dict()
     facts["share_lh_feasible_by_h"] = est.groupby("hazard").apply(lambda g: float((g.Q >= Q_MIN).mean())).round(3).to_dict()
     facts["share_ff_feasible_covered"] = est.groupby("hazard").apply(lambda g: float((g.q_ff >= Q_MIN).mean())).round(3).to_dict()
@@ -275,7 +287,7 @@ def main():
     best = fam[fam.Q >= Q_MIN].sort_values("J").groupby(["family", "hazard"]).head(1)
     best_ff = ffc[(ffc.q_ff >= Q_MIN) & (ffc.spot_fraction > 0)].assign(
         family=lambda d: d.policy_label + np.where(d.spot_fraction >= 0.999, ", spot 100%", ", spot <100%")).sort_values("J_ff").groupby("family").head(1)
-    best.to_csv(OUT / f"p2_f1_best{tag}.csv", index=False)
+    best.assign(evidence=EVIDENCE).to_csv(OUT / f"p2_f1_best{tag}.csv", index=False)
     facts["f1_best"] = best[["family", "hazard", "instance_type", "tp", "replicas", "spot_fraction", "J", "Q", "reps", "losses", "refunded_share"]].round(5).to_dict(orient="records")
 
     fig, ax = plt.subplots(figsize=(7.6, 4.6))
@@ -306,8 +318,8 @@ def main():
     ax.set_xticklabels(["failure-\nfree", "3", "10", "30"])
     ax.set_xlabel("per-instance hazard h (losses per instance-day, log scale)")
     ax.set_ylabel("\\$ per 1000 SLO-meeting requests (interactive)")
-    ax.set_title("F1 (partial, mostly 1 rep per point): the h ≤ 10 minimum (~0.4x on-demand) is H100 TP4 x6 on lucky\ndraws with 0–1 losses; with 4–14 losses that fleet misses q. At h=30 the minimum is ~0.64x" if "partial" in str(a.runs)
-                 else "F1: cheapest spot fleet meeting q ≥ 0.95, per policy family, vs all-on-demand")
+    ax.set_title("EXPLORATORY F1 (partial, mostly 1 rep per point): the h ≤ 10 minimum (~0.4x on-demand) is H100 TP4 x6 on lucky\ndraws with 0–1 losses; with 4–14 losses that fleet misses q. At h=30 the minimum is ~0.64x" if "partial" in str(a.runs)
+                 else "EXPLORATORY F1: cheapest spot fleet meeting q ≥ 0.95, per policy family, vs all-on-demand")
     fig.text(0.01, -0.07, CAVEAT + ". Min over COVERED candidates only; partial coverage = upper bound on the true envelope.\n"
              "No point is 'usable' by arch §6.3 (regime cycles 3.9 < 20 in a 12 h window).", fontsize=6.5, color=INK2)
     save(fig, f"p2_f1_breakeven{tag}")
@@ -335,7 +347,7 @@ def main():
                         regret_rel=(a0.J - aw.J) / aw.J if a0.Q >= Q_MIN else math.nan,
                         n_covered=len(g), n_aware_feasible=len(aware_pool)))
     reg = pd.DataFrame(reg)
-    reg.to_csv(OUT / f"p2_f2_regret{tag}.csv", index=False)
+    reg.assign(evidence=EVIDENCE).to_csv(OUT / f"p2_f2_regret{tag}.csv", index=False)
     facts["f2_regret"] = reg.round(5).to_dict(orient="records")
     print(reg.to_string())
 
@@ -356,7 +368,7 @@ def main():
                        aware_J=None if aw is None else aw.J, aware_q=None if aw is None else aw[f"q__{SLO}"],
                        aware_over_agn_J=None if aw is None else aw.J / a0.J))
     rr = pd.DataFrame(rr)
-    rr.to_csv(OUT / f"p2_f2_regret_same_rep{tag}.csv", index=False)
+    rr.assign(evidence=EVIDENCE).to_csv(OUT / f"p2_f2_regret_same_rep{tag}.csv", index=False)
     facts["f2_regret_same_rep"] = rr.round(5).to_dict(orient="records")
     print(rr.to_string())
 
@@ -379,7 +391,7 @@ def main():
     ax.legend(loc="upper left", ncol=2, fontsize=7)
     ax.set_xlabel("failure-free \\$ per 1000 SLO-meeting requests (log)")
     ax.set_ylabel("with failures: \\$ per 1000 SLO-meeting requests (log)")
-    ax.set_title("F2 view (partial): failures shift costs only a little, but push many near-q_min fleets below 0.95")
+    ax.set_title("EXPLORATORY F2 view (partial): failures shift costs only a little, but push many near-q_min fleets below 0.95")
     fig.text(0.01, -0.07, CAVEAT + ". Covered candidates only; dotted = no change.", fontsize=6.5, color=INK2)
     save(fig, f"p2_f2_scatter{tag}")
 

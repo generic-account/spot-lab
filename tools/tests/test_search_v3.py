@@ -611,6 +611,58 @@ def test_size_end_to_end_with_fake_runs(tmp_path):
     assert probe_keys & main_ff, "probes coinciding with main failure-free runs share their planner_key"
 
 
+def _audit_sizing_run_fn(bad_n, status="error"):
+    """1 tok/s per tp4 instance, demand 5: the true N_min is 5. Probes at ``bad_n`` fail to execute."""
+    def run_fn(probes):
+        out = {}
+        for pr in probes:
+            tbl = pr["config"]["candidate"]["aggregated"]
+            n = tbl["replicas"] // (8 // tbl["tp"])
+            if n == bad_n:
+                out[pr["planner_key"]] = {"status": status, "run_id": None}
+                continue
+            q = min(1.0, n / 5.0)
+            out[pr["planner_key"]] = {"status": "ok", "run_id": "r" + pr["planner_key"], "summary": {
+                "window": [0.0, 1.0], "completed_tokens": min(5.0, float(n)), "offered_tokens": 5.0, "n_counted": 100,
+                "slo": {"interactive": {"n_slo": int(100 * q), "q": q}, "relaxed": {"n_slo": int(100 * q), "q": q}}}}
+        return out
+    return run_fn
+
+
+def _audit_spec(tmp_path, max_n):
+    p = spec(tmp_path, tp="tp = [4]", max_n=max_n)
+    if not (ROOT / "data/env/fit_pooled.json").exists():
+        p.write_text(p.read_text().replace('process = { name = "regime_compound_k2", fit = "data/env/fit_pooled.json" }',
+                                           'process = { name = "regime_compound_k2" }'))
+    return p
+
+
+def test_audit_sizing_probe_error_is_unresolved_not_q0(tmp_path):
+    """Results audit: a timed-out probe at the true N_min = 5 must not become Q = 0 and let N = 6
+    be certified (size 5 skipped); the unit is unresolved, reported, and the main plan refuses it."""
+    p = _audit_spec(tmp_path, 8)
+    o = opts(tmp_path / "o")
+    r = SZ.size(p, o, _audit_sizing_run_fn(5, "timeout"))
+    (u,) = r["units"].values()
+    assert u["n_min"] == {}, "N = 6 must not be certified over an errored N = 5"
+    assert u["status"] == "unresolved" and u["reason"] == "sizing:probe_execution_error"
+    assert u["unresolved"] == {"5": "timeout"} and set(u["unresolved_slos"]) == {"interactive", "relaxed"}
+    assert r["unresolved_units"] == [next(iter(r["units"]))]
+    with pytest.raises(P.PlanError, match="unresolved"):
+        P.plan(p, opts(tmp_path / "o", sizing=tmp_path / "o/sizing.json"))
+    # A proven infeasibility is still a capacity result (Q = 0).
+    r = SZ.size(p, opts(tmp_path / "o2"), _audit_sizing_run_fn(5, "infeasible(oom)"))
+    (u,) = r["units"].values()
+    assert u["status"] == "ok" and u["n_min"]["interactive"] == 6
+
+
+def test_audit_sizing_errors_at_the_cap_do_not_drop_the_shape(tmp_path):
+    p = _audit_spec(tmp_path, 5)
+    r = SZ.size(p, opts(tmp_path / "o"), _audit_sizing_run_fn(5))
+    (u,) = r["units"].values()
+    assert u["status"] == "unresolved" and u["infeasible_slos"] == [], "an execution error is not infeasibility"
+
+
 # ----------------------------------------------------------------- §3.7 P/D
 PD = """[search.prefill]
 instance_types = ["p5.48xlarge", "p5en.48xlarge"]
@@ -808,6 +860,52 @@ def test_rebill_row_total_treats_refunded_as_a_credit():
     rep["bill_total"] = rep["cost"] = 90.0
     out = FR.rebill_row(rep, cfg, "sib", dict(table, policy="replay"))
     assert math.isclose(out["bill_total"], 90.0) and math.isclose(out["cost"], 90.0)
+
+
+def _audit_rebill_case(standby=0):
+    table = {"policy": "drain", "aggregated": {"instance_type": "p5.48xlarge", "tp": 4, "ep": 1, "replicas": 6,
+                                                "spot_fraction": 0.0, "standby": standby}}
+    cfg = {"provider": str(ROOT / "providers/aws.toml"), "environment": {"discount": 0.6}, "candidate": table}
+    sib = dict(table, aggregated=dict(table["aggregated"], spot_fraction=1.0))
+    return table, cfg, sib, FR.rebill_factors(cfg, sib)["aggregated"]
+
+
+def test_audit_rebill_daily_transfer_stays_on_its_day(tmp_path):
+    """Results audit: $100 compute per day, $100 transfer on day 2, compute rebilled at the spot
+    discount → true daily costs $40 / $140 (not the proportional $60 / $120)."""
+    table, cfg, sib, (fa, _) = _audit_rebill_case()
+    assert math.isclose(fa, 0.4, rel_tol=1e-9)
+    (tmp_path / "outputs.json").write_text("{}")
+    pd.DataFrame({"t_lo": [0.0, 86400.0 + 60.0], "transfer_usd": [0.0, 100.0], "in_window": [True, True]}).to_parquet(
+        tmp_path / "ts_fleet.parquet")
+    rep = _ff_row(table, 200.0, 3, 0)
+    rep["run_dir"], rep["t_warm_s"] = str(tmp_path), 0.0
+    rep["bill_transfer"], rep["bill_total"], rep["cost"] = 100.0, 300.0, 300.0
+    rep["daily"] = json.dumps([{"day": 0, "cost": 100.0}, {"day": 1, "cost": 200.0}])
+    out = FR.rebill_row(rep, cfg, "sib", sib)
+    days = json.loads(out["daily"])
+    assert [round(b["cost"], 9) for b in days] == [40.0, 140.0]
+    assert math.isclose(sum(b["cost"] for b in days), out["cost"]) and out["daily_rebill"] == "exact"
+    # Without the series: the proportional split, labelled approximate.
+    (tmp_path / "outputs.json").unlink()
+    out = FR.rebill_row(rep, cfg, "sib", sib)
+    assert out["daily_rebill"].startswith("approximate")
+
+
+def test_audit_rebill_standby_startup_at_the_standby_price(tmp_path):
+    """A standby instance's boot / weight load is billed as ``startup``: it rescales by the
+    standby factor, not the active one."""
+    table, cfg, sib, (fa, fs) = _audit_rebill_case(standby=1)
+    assert not math.isclose(fa, fs)
+    inst = [{"id": 0, "role": "aggregated", "standby": False, "bill": {"serving": 300.0, "total": 300.0}},
+            {"id": 1, "role": "aggregated", "standby": True, "bill": {"standby": 50.0, "startup": 20.0, "total": 70.0}}]
+    (tmp_path / "instances.jsonl").write_text("".join(json.dumps(i) + "\n" for i in inst))
+    rep = _ff_row(table, 300.0, 3, 0)
+    rep["run_dir"] = str(tmp_path)
+    rep["bill_standby"], rep["bill_startup"], rep["bill_total"], rep["cost"] = 50.0, 20.0, 370.0, 370.0
+    out = FR.rebill_row(rep, cfg, "sib", sib)
+    assert math.isclose(out["bill_startup"], 20.0 * fs) and math.isclose(out["bill_serving"], 300.0 * fa)
+    assert math.isclose(out["bill_standby"], 50.0 * fs)
 
 
 def _bin():
