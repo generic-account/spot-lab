@@ -206,13 +206,6 @@ pub struct KVCacheManager {
     /// Enable prefix caching.
     enable_prefix_caching: bool,
 
-    /// SPOTLAB: PP (pp.md §3.3 A4). Hash and publish only content blocks
-    /// that are full at the scheduled frontier, as vLLM's `allocate_slots`
-    /// caches `min(computed + scheduled, num_tokens)` positions' full blocks;
-    /// a partial block stays private until full. Off (the PP1 behavior)
-    /// unless a pipelined scheduler turns it on.
-    full_blocks_only: bool,
-
     /// The pool's KV memory beyond HBM and this worker's id in it, when the
     /// deployment has tiers. Lookups, demotion and promotion transfers go
     /// through it; `None` = HBM only.
@@ -331,7 +324,6 @@ impl KVCacheManager {
             radix: Arc::new(Mutex::new(radix)),
             worker: 0,
             enable_prefix_caching,
-            full_blocks_only: false,
             memory: None,
             leader_active_tiers: HashMap::new(),
             leader_sources: HashMap::new(),
@@ -629,20 +621,13 @@ impl KVCacheManager {
         (in_path, held - in_path)
     }
 
-    /// SPOTLAB: PP. Publish only full content blocks (see `full_blocks_only`).
-    pub(crate) fn set_full_blocks_only(&mut self, on: bool) {
-        self.full_blocks_only = on;
-    }
-
-    /// SPOTLAB: PP (A4). Path blocks in `[held, target)` this request
-    /// computed itself (at or past its admission hits) that resolve to a
-    /// block another request holds live. vLLM V1 caches such a block as a
-    /// duplicate and both physical allocations stay in use, so the request
-    /// takes one anonymous block per duplicate. Legacy and PP1: none.
-    fn pp_dup_blocks(&self, r: &Radix, path: &Path, held: u32, target: u32, cached_tokens: u32) -> u32 {
-        if !self.full_blocks_only {
-            return 0;
-        }
+    /// SPOTLAB: pp.md §3.3 A4 (every P, legacy included). Path blocks in
+    /// `[held, target)` this request computed itself (at or past its
+    /// admission hits) that resolve to a block another request holds live.
+    /// vLLM V1 caches such a block as a duplicate and both physical
+    /// allocations stay in use, so the request takes one anonymous block per
+    /// duplicate.
+    fn dup_blocks(&self, r: &Radix, path: &Path, held: u32, target: u32, cached_tokens: u32) -> u32 {
         let lo = held.max(cached_tokens / self.block_size.max(1));
         let hi = target.min(path.blocks);
         if lo >= hi {
@@ -654,6 +639,12 @@ impl KVCacheManager {
 
     /// For `request` grown to `total_tokens`: its in-path block target and
     /// the private blocks within the hashed range beyond it.
+    ///
+    /// SPOTLAB: pp.md §3.3 A4 (every P, legacy included). Only content
+    /// blocks that are full at the scheduled frontier join the hashed path,
+    /// as vLLM's `allocate_slots` caches the full blocks of
+    /// `min(computed + scheduled, num_tokens)` positions; a partial block
+    /// stays private (anonymous) until it fills.
     fn path_target(&self, request: &Request, total_tokens: u32, in_path_held: u32) -> (u32, u32) {
         let held_total = request.kv_blocks.len() as u32;
         let hashed = if self.enable_prefix_caching {
@@ -664,11 +655,7 @@ impl KVCacheManager {
         let in_hashed = (self.content_blocks_for_tokens(total_tokens) as u32)
             .max(held_total)
             .min(hashed);
-        let in_path = if self.full_blocks_only {
-            in_hashed.min((total_tokens / self.block_size.max(1)).max(in_path_held))
-        } else {
-            in_hashed
-        };
+        let in_path = in_hashed.min((total_tokens / self.block_size.max(1)).max(in_path_held));
         (in_path, in_hashed - in_path)
     }
 
@@ -729,7 +716,7 @@ impl KVCacheManager {
         // Path blocks not yet in the tree are fresh too.
         let missing = in_path_target.saturating_sub(path.blocks);
         let (fresh, hits_on_free) = r.acquire_cost(self.worker, &path, in_path_held, path.blocks);
-        let dup = self.pp_dup_blocks(&r, &path, in_path_held, in_path_target, cached_tokens);
+        let dup = self.dup_blocks(&r, &path, in_path_held, in_path_target, cached_tokens);
         let needed =
             (fresh + hits_on_free + missing + anon_new + aux_new + dup).saturating_sub(anon_freed);
         let fits = r.free_blocks(self.worker) >= needed;
@@ -744,7 +731,22 @@ impl KVCacheManager {
     /// and windows). Returns the content blocks allocated by this call;
     /// `None` (and nothing allocated) if the free blocks can't cover it.
     pub fn allocate_blocks(&mut self, request: &mut Request, num_tokens: u32) -> Option<u32> {
-        self.allocate_inner(request, num_tokens, /*publish_to_hbm=*/ true, false)
+        let shared = request.num_cached_tokens;
+        self.allocate_inner(request, num_tokens, /*publish_to_hbm=*/ true, false, shared)
+    }
+
+    /// [`Self::allocate_blocks`] for a request whose first `shared_tokens`
+    /// positions arrived from elsewhere (a P/D hand-off or a decode
+    /// migration landing): path blocks there that this worker already holds
+    /// are shared by reference (the transfer skipped them), never cached as
+    /// duplicates. Duplicate accounting applies only past them.
+    pub fn allocate_blocks_sharing(
+        &mut self,
+        request: &mut Request,
+        num_tokens: u32,
+        shared_tokens: u32,
+    ) -> Option<u32> {
+        self.allocate_inner(request, num_tokens, true, false, shared_tokens)
     }
 
     /// Allocate content blocks without publishing the request's hashes to
@@ -757,7 +759,7 @@ impl KVCacheManager {
         request: &mut Request,
         num_tokens: u32,
     ) -> Option<u32> {
-        self.allocate_inner(request, num_tokens, /*publish_to_hbm=*/ false, true)
+        self.allocate_inner(request, num_tokens, /*publish_to_hbm=*/ false, true, 0)
     }
 
     fn allocate_inner(
@@ -766,6 +768,7 @@ impl KVCacheManager {
         num_tokens: u32,
         publish: bool,
         reserve: bool,
+        shared_tokens: u32,
     ) -> Option<u32> {
         let total_tokens = request.num_computed_tokens + num_tokens;
         let content_target = self.content_blocks_for_tokens(total_tokens) as u32;
@@ -774,7 +777,7 @@ impl KVCacheManager {
         let (in_path_target, private) = self.path_target(request, total_tokens, in_path_held);
         let anon_target = content_target.max(held_total) - in_path_target;
         let anon_new = anon_target.saturating_sub(anon_held);
-        // SPOTLAB: PP (A4). Private blocks that filled: their anonymous
+        // SPOTLAB: A4. Private blocks that filled: their anonymous
         // block is returned and the full block joins the hashed path.
         let anon_freed = anon_held.saturating_sub(anon_target);
         let aux_new = if reserve {
@@ -822,12 +825,12 @@ impl KVCacheManager {
         let dup = if reserve {
             0
         } else {
-            self.pp_dup_blocks(
+            self.dup_blocks(
                 &r,
                 &request.kv_path,
                 in_path_held,
                 in_path_target,
-                request.num_cached_tokens,
+                shared_tokens,
             )
         };
         let got = r.acquire(
@@ -1015,18 +1018,14 @@ impl KVCacheManager {
                 ..Default::default()
             };
         }
-        // Only the prompt (short of its last token, which is always
-        // computed) can be served from the cache at admission: blocks
-        // beyond it — a session's future output — must not be looked up,
-        // or a request could park to promote what it can never use.
-        // SPOTLAB: PP (A4). With P > 1 the bound is every known token short
-        // of the last (prompt plus surviving output, vLLM's num_tokens − 1):
-        // a preempted request's full output blocks are hashed and hit.
-        let known = if self.full_blocks_only {
-            request.num_prompt_tokens + request.num_output_tokens
-        } else {
-            request.num_prompt_tokens
-        };
+        // Only the known tokens short of the last (always computed) can be
+        // served from the cache at admission: blocks beyond them (a
+        // session's future output) must not be looked up, or a request
+        // could park to promote what it can never use.
+        // SPOTLAB: pp.md §3.3 A4 (every P). The bound is vLLM's
+        // `num_tokens − 1`, prompt plus surviving output: a preempted
+        // request's full output blocks are hashed and hit.
+        let known = request.num_prompt_tokens + request.num_output_tokens;
         let usable = ((known.saturating_sub(1) / self.block_size.max(1)) as usize)
             .min(request.prompt_block_hashes.len());
         let r = self.radix.lock().unwrap();
@@ -1972,6 +1971,9 @@ mod tests {
         let lk = m.peek_prefix_cache(&b);
         assert_eq!((lk.hbm_tokens, lk.total_cached_tokens), (32, 32));
         assert!(!lk.needs_promotion());
+        // Admitted with those hits (else it computed blocks 0 and 1 itself
+        // and they would be duplicates, pp.md §3.3 A4).
+        b.num_cached_tokens = 32;
         assert_eq!(alloc(&mut m, &mut b, 48), 3);
         assert_eq!(
             m.num_free_blocks(),

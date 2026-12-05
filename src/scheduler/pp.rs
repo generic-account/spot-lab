@@ -89,13 +89,6 @@ pub struct PpRetired {
     pub progress: Vec<(String, bool, u32, u32, u32)>,
 }
 
-fn splitmix64(x: u64) -> u64 {
-    let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
-
 fn key(r: &Request) -> (String, u32) {
     (r.request_id.clone(), r.submission_attempt)
 }
@@ -104,7 +97,6 @@ impl Scheduler {
     /// Make this a pipelined (P > 1) PP scheduler.
     pub(crate) fn enable_pp(&mut self) {
         self.pp = Some(PpState::default());
-        self.kv_cache_manager.set_full_blocks_only(true);
     }
 
     fn pp_inflight(&self, r: &Request) -> u32 {
@@ -129,36 +121,6 @@ impl Scheduler {
             .as_ref()
             .and_then(|pp| pp.epochs.get(&key(r)).copied())
             .unwrap_or(0)
-    }
-
-    /// Extend `r`'s block hashes over every full block of its known tokens
-    /// (pp.md §3.3 A4): blocks past the workload's prompt hashes get a
-    /// deterministic per-request hash. Only for requests whose prompt is
-    /// fully hashed, with prefix caching on.
-    fn pp_extend_hashes(config: &SchedulerConfig, r: &mut Request) {
-        let bs = config.block_size.max(1);
-        if !config.enable_prefix_caching
-            || (r.prompt_block_hashes.len() as u32) < r.num_prompt_tokens / bs
-        {
-            return;
-        }
-        let want = (Self::known_tokens(r) / bs) as usize;
-        if r.prompt_block_hashes.len() >= want {
-            return;
-        }
-        let id = r
-            .request_id
-            .bytes()
-            .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
-        // Blocks already held anonymously that gain a hash stay private (off
-        // the hashed path) until the next allocation moves them onto it.
-        let held = r.kv_blocks.len();
-        let before = r.prompt_block_hashes.len();
-        r.kv_private += (held.min(want) - held.min(before)) as u32;
-        while r.prompt_block_hashes.len() < want {
-            let k = r.prompt_block_hashes.len() as u64;
-            r.prompt_block_hashes.push(splitmix64(id ^ splitmix64(k ^ 0x6f75_7470_7574)));
-        }
     }
 
     fn pp_entry(&self, r: &Request, tokens: u32) -> PpEntry {
@@ -204,18 +166,13 @@ impl Scheduler {
             .max_num_scheduled_tokens
             .unwrap_or(batched)
             .min(batched);
-        let threshold = self.config.long_prefill_token_threshold;
-        let cap = if threshold > 0 && self.running.len() + self.waiting.len() > 1 {
-            threshold
-        } else {
-            u32::MAX
-        };
+        let cap = self.long_prefill_cap();
 
         // Running requests first, in order; one with nothing eligible (its
         // work in flight) is skipped (A2).
         let mut idx = 0;
         'running: while idx < self.running.len() && budget > 0 {
-            Self::pp_extend_hashes(&self.config, &mut self.running[idx]);
+            Self::extend_output_hashes(&self.config, &self.kv_cache_manager, &mut self.running[idx]);
             let tokens = Self::pp_new_tokens(&self.running[idx]).min(budget).min(cap);
             if tokens == 0 {
                 idx += 1;
@@ -261,17 +218,16 @@ impl Scheduler {
         if out.preempted > 0 {
             return out;
         }
-        let bs = self.config.block_size.max(1);
         while budget > 0 && self.seqs_held() < self.config.max_num_seqs as usize {
             let Some(pos) = self.pp_next_waiting() else {
                 break;
             };
-            Self::pp_extend_hashes(&self.config, &mut self.waiting[pos]);
+            Self::extend_output_hashes(&self.config, &self.kv_cache_manager, &mut self.waiting[pos]);
             let request = &self.waiting[pos];
             let lookup = self.kv_cache_manager.peek_prefix_cache(request);
             let known = Self::known_tokens(request);
             // A4: hits capped at num_tokens − 1, block-aligned.
-            let cached = (lookup.hbm_tokens.min(known.saturating_sub(1)) / bs) * bs;
+            let cached = self.usable_cached_tokens(request, lookup.hbm_tokens);
             let tokens = known.saturating_sub(cached).min(budget).min(cap);
             if tokens == 0 {
                 break;

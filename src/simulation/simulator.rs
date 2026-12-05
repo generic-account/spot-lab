@@ -984,7 +984,11 @@ mod tests {
         assert!((s1.arrival - (s0.completion + 1.0)).abs() < 1e-9);
         // 216 tokens shared, in whole blocks.
         assert_eq!(s1.shared_tokens, Some((216 / bs) * bs));
-        assert_eq!(s1.cached_tokens, s1.shared_tokens.unwrap());
+        // The re-entry runs on the prefill worker, which cached only the
+        // parent prompt's full blocks: its last, partial prompt block
+        // filled with output on the decode worker (vLLM 0.32 caches full
+        // blocks only; legacy gate L1).
+        assert_eq!(s1.cached_tokens, (200 / bs) * bs);
         assert_eq!(s1.decode_cached_tokens, s1.shared_tokens);
         // Nothing else ran: nothing was written between the parent's
         // completion and this arrival.
@@ -992,17 +996,20 @@ mod tests {
         assert_eq!(s1.reuse_touched_bytes, Some(0));
         let s2 = &rows[2];
         assert_eq!(s2.shared_tokens, Some((276 / bs) * bs));
-        assert_eq!(s2.cached_tokens, s2.shared_tokens.unwrap());
+        assert_eq!(s2.cached_tokens, (260 / bs) * bs);
         assert_eq!(s2.decode_cached_tokens, s2.shared_tokens);
         assert!((s2.arrival - (s1.completion + 0.5)).abs() < 1e-9);
         let summary = simulator.summary();
         let reusable = summary.reusable_kv.unwrap().total;
         assert_eq!(reusable.requests, 2);
+        // Each re-entry's last shared block (the parent's partial prompt
+        // block, filled with output on the decode worker) is a decoder hit
+        // and a prefill miss: one block per re-entry.
         assert_eq!(
-            reusable.decoder_hit_prefill_hit.tokens,
+            reusable.decoder_hit_prefill_hit.tokens + 2 * bs as u64,
             reusable.reusable.tokens
         );
-        assert_eq!(reusable.decoder_hit_prefill_miss.tokens, 0);
+        assert_eq!(reusable.decoder_hit_prefill_miss.tokens, 2 * bs as u64);
         assert_eq!(reusable.decoder_miss_prefill_hit.tokens, 0);
         assert_eq!(reusable.decoder_miss_prefill_miss.tokens, 0);
         let sessions = summary.sessions.unwrap();
