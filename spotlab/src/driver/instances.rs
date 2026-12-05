@@ -9,11 +9,10 @@ use spotlab_core::{
     PhysicalInstance, PoolKey, ReplicaId, ReplicaState, ReplicaView, Role, Time, Timeline,
 };
 
-/// A logical replica and the IL leader of its current or most recent execution.
+/// A logical replica and its execution state.
 #[derive(Debug)]
 pub(super) struct Replica {
     pub view: ReplicaView,
-    pub leader: WorkerId,
 }
 
 impl Replica {
@@ -46,6 +45,8 @@ pub struct Inst {
     pub state: LifecycleState,
     /// Replica placements on this instance, in allocation order, including orphaned ones.
     pub(super) replicas: Vec<ReplicaId>,
+    /// Engine attachments, retained through a startup fence until the removal report.
+    pub(super) workers: Vec<WorkerId>,
     /// Every IL replica ever placed on it (instances.jsonl `il_workers`).
     pub il_workers: Vec<u32>,
     /// Workers whose join is scheduled but not yet reported.
@@ -79,6 +80,12 @@ pub struct Inst {
 impl Inst {
     pub fn id(&self) -> InstanceId {
         self.phys.id
+    }
+
+    /// Live IL replica leaders attached to this instance, in placement order.
+    /// Includes starting and draining workers until the engine removes them.
+    pub fn workers(&self) -> &[WorkerId] {
+        &self.workers
     }
 
     pub fn alive(&self) -> bool {
@@ -167,6 +174,7 @@ impl Inst {
             standby: n.standby,
             state: LifecycleState::Pending,
             replicas: Vec::new(),
+            workers: Vec::new(),
             il_workers: Vec::new(),
             joining: BTreeSet::new(),
             launched_s: n.launched_s,

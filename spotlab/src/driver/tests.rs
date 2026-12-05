@@ -836,7 +836,7 @@ fn kill_after_retire_is_noop() {
     let d = &out.driver;
     let i0 = d.instances().next().unwrap();
     assert_eq!(i0.end, Some((125.0, EndKind::ProviderKill)));
-    assert!(d.instance_workers(i0.id()).next().is_none());
+    assert!(i0.workers().is_empty());
     // No kill reports at 125 (nothing left to kill).
     assert!(!d.trace.iter().any(|s| s == "kill_report@125"));
 }
@@ -1087,10 +1087,49 @@ fn drain_and_replay_replace_standby_with_standby() {
     }
 }
 
-/// Review finding 7: a standby noticed during its promotion latency never joins (its
-/// PromoteDone is voided by the notice).
+/// A standby noticed during promotion never joins, and the policy sees the fence immediately.
 #[test]
 fn notice_during_promotion_voids_promote_done() {
+    struct CheckReplicaOnNotice(OverprovisionFallback);
+
+    impl RecoveryPolicy for CheckReplicaOnNotice {
+        fn name(&self) -> &'static str {
+            self.0.name()
+        }
+
+        fn set_role_targets(&mut self, targets: &BTreeMap<Role, u32>) {
+            self.0.set_role_targets(targets);
+        }
+
+        fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, deadline: Time) {
+            if inst == InstanceId(2) {
+                let replicas = ctx.replicas(inst);
+                assert_eq!(replicas.len(), 1);
+                assert_eq!(replicas[0].state, ReplicaState::Orphaned);
+                assert_eq!(replicas[0].generation, 1);
+            }
+            self.0.on_notice(ctx, inst, deadline);
+        }
+
+        fn on_kill(
+            &mut self,
+            ctx: &mut dyn Ctx,
+            inst: InstanceId,
+            failed: &[RequestId],
+            lead_zero: bool,
+        ) {
+            self.0.on_kill(ctx, inst, failed, lead_zero);
+        }
+
+        fn on_ready(&mut self, ctx: &mut dyn Ctx, inst: InstanceId) {
+            self.0.on_ready(ctx, inst);
+        }
+
+        fn on_timer(&mut self, ctx: &mut dyn Ctx, tag: u64) {
+            self.0.on_timer(ctx, tag);
+        }
+    }
+
     let f = Fx {
         fleet: vec![active(Market::Spot), active(Market::OnDemand), standby(Market::OnDemand)],
         reqs: busy_reqs(200, 0.0, 1.0),
@@ -1100,9 +1139,11 @@ fn notice_during_promotion_voids_promote_done() {
         t_end: 400.0,
         ..Fx::default()
     };
-    let d = driver(f, Box::new(OverprovisionFallback::new(true))).run().unwrap().driver;
+    let policy = CheckReplicaOnNotice(OverprovisionFallback::new(true));
+    let d = driver(f, Box::new(policy)).run().unwrap().driver;
     let k = kinds(&d, 2);
     assert!(k.contains(&(100.0, "promote")) && k.contains(&(110.0, "notice")), "{k:?}");
+    assert!(d.trace.iter().any(|s| s == "on_notice:2"));
     assert!(!k.iter().any(|(_, e)| *e == "ready_join"), "{k:?}");
     let sb = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
     assert_eq!(sb.promoted_s, None);
@@ -1784,14 +1825,9 @@ fn notice_during_weight_load_cancels_the_flow() {
     let r = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
     assert!(r.ready_s.is_none());
     assert!(d.trace.iter().any(|s| s.starts_with("flow_cancel:wl:2:")));
-    // SPOTLAB: patch 7. The notice tagged the instance's workers with its kill deadline
-    // (hand-offs leaving them carry it).
-    let i = &d.insts[&InstanceId(2)];
-    let deadline = i.noticed.unwrap().1;
+    // The cancelled load identifies the worker even after it has retired.
     let g = d.engine.memory().lock().unwrap();
-    for w in d.instance_workers(i.id()) {
-        assert_eq!(g.worker_deadline(w.0 as usize), Some(deadline));
-    }
+    assert_eq!(g.worker_deadline(x.worker as usize), Some(136.0));
 }
 
 /// Review finding 8: transfer is part of bill.total (and so of J); a completed weight load

@@ -855,7 +855,6 @@ impl Driver {
             let end_slot = first_slot + self.engine.worker_gpus(leader).expect("placed worker");
             let id = ReplicaId(self.replicas.len());
             self.replicas.push(Replica {
-                leader,
                 view: ReplicaView {
                     id,
                     generation: 0,
@@ -871,16 +870,14 @@ impl Driver {
             inst.il_workers.push(leader.0);
             first_slot = end_slot;
         }
-        let leader_ids: Vec<u32> = leaders.into_iter().map(|w| w.0).collect();
+        let leader_ids: Vec<u32> = leaders.iter().map(|w| w.0).collect();
+        inst.workers = leaders;
         self.obs_register(instance, &leader_ids);
     }
 
     /// IL leaders still attached to `instance`, including starting and draining replicas.
     fn instance_workers(&self, instance: InstanceId) -> impl Iterator<Item = WorkerId> + '_ {
-        self.insts[&instance].replicas.iter().filter_map(|id| {
-            let replica = &self.replicas[id.0];
-            (replica.view.state != ReplicaState::Orphaned).then_some(replica.leader)
-        })
+        self.insts[&instance].workers().iter().copied()
     }
 
     /// Physical attribution for existing IL reports, using the replica's first member.
@@ -1251,13 +1248,14 @@ impl Driver {
                 }
                 if let Some(id) = self.worker_instance(worker) {
                     if let Some(i) = self.insts.get_mut(&id) {
+                        i.workers.retain(|w| *w != worker);
                         i.joining.remove(&worker);
                         // availability.md §3.5.4 detection point (a): only a graceful retirement.
                         if !killed
                             && self.wants_drained
                             && i.alive()
                             && i.draining_since.is_some()
-                            && self.instance_workers(id).next().is_none()
+                            && i.workers().is_empty()
                         {
                             self.queue_drained(id);
                         }
@@ -1449,20 +1447,17 @@ impl Driver {
     fn kill_il_workers(&mut self, id: InstanceId) -> Result<usize, String> {
         // The driver's own flows touching the instance go first (arch §8.4 "Kill").
         self.cancel_load(id)?;
-        let i = &self.insts[&id];
+        let i = self.insts.get_mut(&id).unwrap();
         let mut n = 0;
-        for replica in &i.replicas {
-            let replica = &mut self.replicas[replica.0];
-            if replica.view.state == ReplicaState::Orphaned {
-                continue;
-            }
-            if self.engine.worker_state(replica.leader).is_some() {
-                self.engine.kill_worker(i.pool_id, replica.leader)?;
+        for &worker in i.workers() {
+            if self.engine.worker_state(worker).is_some() {
+                self.engine.kill_worker(i.pool_id, worker)?;
                 n += 1;
             }
-            replica.orphan();
+            self.replicas[self.worker_replica[&worker].0].orphan();
         }
-        self.insts.get_mut(&id).unwrap().joining.clear();
+        i.workers.clear();
+        i.joining.clear();
         Ok(n)
     }
 
@@ -1681,7 +1676,7 @@ impl Driver {
             self.tr(|| format!("notice:{}", v.0));
             if lead > 0.0 {
                 // Stop admission; cancel pending startup stages (weight-load flows).
-                let (pool, starting) = {
+                let (pool, starting, fenced) = {
                     let i = self.insts.get_mut(&v).unwrap();
                     let starting = matches!(
                         i.state,
@@ -1693,10 +1688,11 @@ impl Driver {
                     // Any pending stage of a non-serving instance is void after the notice,
                     // including a standby's PromoteDone during the promotion latency (its
                     // timeline stays Standby), so it never joins (review finding 7).
-                    if i.state != LifecycleState::Serving {
+                    let fenced = i.state != LifecycleState::Serving;
+                    if fenced {
                         i.gen += 1;
                     }
-                    (i.pool_id, starting)
+                    (i.pool_id, starting, fenced)
                 };
                 let workers: Vec<_> = self.instance_workers(v).collect();
                 if starting {
@@ -1712,6 +1708,13 @@ impl Driver {
                         Some(WorkerState::Active | WorkerState::Starting)
                     ) {
                         self.engine.drain_worker(pool, w)?;
+                    }
+                    // Invalidate the execution now, while the leader stays attached until removal.
+                    if fenced {
+                        let replica = &mut self.replicas[self.worker_replica[&w].0];
+                        if replica.view.state == ReplicaState::Reconfiguring {
+                            replica.orphan();
+                        }
                     }
                 }
                 self.ext_push(deadline, C_KILL, v.0, Ext::Kill(v));
