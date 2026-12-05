@@ -1,0 +1,56 @@
+Draft v5 at `6648a959` fixes the timing recurrence, the same-timestamp start fence, and the repair-reservation races from review 3. One ambiguity remains in the MVP: a normal notice drain must keep forming batches for requests the replica already holds. The later P/D and role-wide recovery packages also have correctness gaps. [Draft v5]
+
+## Ranked findings
+
+### High
+
+1. **Ordinary drain and cutover freeze need different submission rules (§§6.2, 6.4).** The start phase lets a draining or freezing execution finish submitted batches after its submission gate closes. If the same gate closes on a normal notice, a request with a sync decode in flight retires that batch and then stalls with output still due, even if the notice gives it ample time to finish. Current IL drain finishes requests it already holds. **Fix:** close routing and new admission on ordinary drain, and keep forming batches for retained requests. Close batch formation only for cutover freeze. Require the PP FIFO and outstanding handoffs to empty before declaring a graceful drain. Make the graceful-drain fixture require a fresh decode batch after notice. [Start fence], [IL drain]
+
+### Medium
+
+1. **Frozen source storage can be released before cutover salvage (§§6.2, 6.5).** The abort rule protects imported target KV before tearing down unpublished workers. It leaves the ordering for old source-worker teardown implicit. Suppose `[A,B]` is frozen, request X’s A slice is staged, and its B slice is still on B. A dies while still needed for request Y. Synchronous retirement of `[A,B]` can free B’s slice before salvage, forcing X to replay even though its full context was readable on surviving storage. **Fix:** give the transaction ownership of the frozen source extents and their capacity charges before source retirement can free them. Test the split-copy case. Also specify how retirement of a former source affects the role epoch so a satisfied donor deadline can actually leave publication eligible. [Loss collection], [Cutover abort], [Current worker teardown]
+2. **The P/D path inherits the wrong first-token rule for the pinned NIXL deployment (§6.3).** IL currently commits the prefiller’s token when KV arrives. The pinned vLLM NIXL proxy streams the decoder response, and the decoder recomputes the last prompt position after a full remote KV hit before sampling. Reusing IL’s delivery rule would skip that decoder work and can report a first token while the decoder is still queued. **Fix:** specify and test the NIXL first-token path, including `max_tokens = 1` and a busy decoder. Keep the legacy PP1 handoff path isolated. [PP connector design], [IL delivery], [Pinned NIXL proxy](https://github.com/vllm-project/vllm/blob/v0.32.0/tests/v1/kv_connector/nixl_integration/toy_proxy_server.py#L197-L226), [Pinned decoder scheduler](https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/core/sched/scheduler.py#L2910-L2928)
+3. **Hop bytes use scheduled rows where the pinned runner can send padded rows (§§2.5, 3.2).** The V1 runner forwards the graph-padded intermediate tensors to the sender. A 9-row batch dispatched on a 16-row graph sends 16 rows, while the draft charges 9. The independent reference would reproduce the same undercount. **Fix:** price the actual transmitted shape for the pinned graph mode, and add one padded-payload fixture. State explicitly how receiver-side TP all-gather is treated in timing. [Hop formula], [Pinned graph dispatch](https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/cudagraph_dispatcher.py#L118-L140), [Pinned runner](https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/worker/gpu_model_runner.py#L3830-L3899)
+4. **P/D sizing can skip the smallest feasible fleet (§7).** At a `1:2` replica ratio, PP prefill with one replica per group and PP1 decode with two replicas per VM can add one prefill group and one decode VM. The inherited `lcm(1, 2)` rule doubles that increment, potentially excluding the fleet under `max_instances` or overstating its minimum cost. **Fix:** for PP pair sizing use `lcm(rpi_prefill / gcd(rpi_prefill, a), rpi_decode / gcd(rpi_decode, b))` for the reduced ratio `a:b`. Preserve the legacy sizing path for byte identity. [Sizing rule], [Current `pd_units`]
+
+## Review 3 dispositions
+
+| Finding | Status | Reason |
+|---|---|---|
+| High 1 · Receiver readiness | **Resolved** | §§2.5 and 3.2 pin the transport and require both endpoints before the timed device transfer. The revised link-only gate yields `2x, 4x, 6x`. The payload finding above is separate. |
+| High 2 · Same-time NIC rate and refill | **Resolved** | §6.2 records due completions, settles caps and physical events, then revalidates starts. §8.4 exercises the tie through `Driver::run`. |
+| High 3 · Reservation loss and rebinding | **Resolved** | §§6.2 and 6.4 distinguish execution, repair and transaction dependencies. A reservation-only loss vacates its slot, and surviving reservations rebind after both physical phases. |
+| Medium · Retained boot wake-up | **Resolved** | §6.4 latches physical boot and runs the same once-only load check from boot and authorization, including the tie. |
+| Medium · Cancellation at retirement | **Resolved** | §3.2 suppresses progress, tokens, prefixes, completions and handoffs for cancelled entries while preserving submitted timing and pins until retirement or fenced teardown. |
+| Medium · KV ownership on cutover abort | **Partially** | §6.5 protects imported target extents and resolves the last-leg deadline tie. It still needs the ordering for frozen extents on an old source worker. |
+| Review 2 High 3 · Same-time loss record | **Resolved** | §6.2 retains original reverse lookups through both physical phases, including before worker attachment. Settlement and attribution occur once at their respective levels. |
+| Review 2 Medium · Role-wide cutover | **Partially** | §6.5 has one publication point and keeps staged targets unroutable. The old-source teardown and epoch interaction remains open. |
+| Review 2 H5 · Notice, drain and repair | **Resolved** | §6.4 closes the cited boot-before-authorization gap and fences stale repair work. The ordinary-drain submission ambiguity is the new High above. |
+
+## Stage timing and PP1
+
+The stage loop is buildable. A replica holds at most `Q` submitted batches. Each stage has a FIFO cursor, one active compute or outgoing transfer, and receiver readiness for its next batch. Compute completion either enables a hop or retires the batch at the last stage. Hop completion releases the sender and enables downstream compute. The execution generation, batch sequence and stage or boundary index identify each completion.
+
+At submission, construct `RankBatch` from saved offsets, token counts and prefill/decode classifications. Price the full traversal once using the matching AISim `pp=1` artifact at stage-local TP/EP, then use `T(b)/P` per stage. The scheduler advances the scheduled frontier and reserves and pins KV at submission. Retirement advances committed progress and makes completed prefill eligible for handoff. This requires a PP scheduling path because current IL reads live counters and calls `record_progress` during iteration scheduling. [PP timing and KV], [IL progress update]
+
+With zero hop time, uniform `τ`, enough KV and `Q=P`, retirement reopens a slot in time to keep stage 0 fed. One-based batch `i` retires at `(P+i−1)τ`. Four and eight chunks at `P=4` give **7τ** and **11τ**. `270,336 / 8,192 = 33` chunks at `P=16` give **48τ**. The final chunk sets TTFT for these isolated, uncached, aggregated prompts. With `P=Q=3`, zero compute and positive `x`, the middle stage alternates receive and send, giving **2x, 4x, 6x**. [Deterministic gate]
+
+Legacy PP1 is isolated by role configuration. A PP-configured role can run at `P=1` with PP scheduling, lifecycle and v2 output. Legacy-only runs retain the legacy scheduler, join order, identities and v1 output. The pre-change bundle is the right byte-identity acceptance check. [Role selection], [PP1 acceptance]
+
+## Driver event traces
+
+| Case | Current code and v5 result |
+|---|---|
+| **Kill versus due `InitDone` or already-`Starting` worker** | External `InitDone` already loses: `end_instance` ends the VM and bumps `Inst.gen` before step 4 checks the stage. A queued IL `WorkerJoin` can win today because `Driver::run` steps IL on ties, the join updates routing, and `absorb_outcome` flushes buffered work. v5’s driver activation intent runs after kills and positive-lead startup notices. Due inference results still commit first. [Driver loop], [IL join], [Driver flush] |
+| **Deadline A plus zero-lead B** | Today step 1 and step 2b each call `end_instance`, which synchronously drains removal reports for attached workers. v5 retains the original dependency record across both calls, so both VMs settle and one execution failure carries both causes. During billable startup before attachment, the same record carries both causes, zero failed requests and full startup cancellation. [Settlement and phases], [Zero-lead settlement] |
+| **B noticed, A killed, B′ booting** | Current `BootDone` goes straight to load for a non-standby. v5 retains B′ on its physical clock, rebinds after collecting losses, launches only A′, and starts B′’s load once boot and authorization both hold. If B′ also dies in step 2b, it is removed before rebinding. Detached B’s later kill settles billing and refunds only. [Current boot path], [PP repair] |
+| **Standby rollback** | Legacy `InitDone` returns a standby to `Standby`. The PP assignment bypasses that branch, consumes the standby flag at publication, and on rollback clears readiness and fences stale events. The same live VM can then be assigned again. [Current standby branch], [PP assignment] |
+| **Donor loss during cutover** | Current `end_instance` has no transaction-wide donor lookup. v5 removes a dependency when the last leg has finished and its bytes are safely owned before settlement. A still-required donor loss aborts before publication. Imported target KV survives teardown under the recovery record. Frozen extents on old source workers need the ordering in Medium 1. [Donor deadline and abort] |
+
+The design keeps hardware and parallelism uniform within a role, places whole replicas in one AZ, and disables mixed `P′`. Its restart and SpotServe-style recovery labels are accurate. §7 keeps reductions static, preserves the hazard and recovery-rate checks, leaves the shape screen off, and separates BF16 from FP8. Describe coverage within the requested, validated full-node-TP shapes. §8.3 correctly treats reference agreement as implementation consistency. Real PP latency and cost accuracy still require independent measurements. [AGENTS.md], [SpotServe implementation](https://arxiv.org/html/2311.15566v1#S5)
+
+**Nit:** State the uncached, sufficient-KV preconditions directly in the three zero-hop fixtures so they exercise pipeline timing independently of admission and prefix reuse.
+
+HUB_NOTE[done]: Read-only review complete. Checked the Rust event paths, pinned vLLM source, and deterministic timing arithmetic. No files changed and no builds, repository tests, hub jobs, or burst runs were started. AISim decomposition and PP1 byte identity remain implementation acceptance checks.
+
+VERDICT: revise
