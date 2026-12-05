@@ -981,8 +981,150 @@
     "failure_free_run_config": "failure_free",
     "nic_burst_to_baseline": "nic_burst",
     "notice_drain": "drain_notice",
+    "planner_sizing_probe": "sizing",
     "standby_promotion": "overprovision_fallback"
   },
-  "schema": "pp1-reference.v1",
+  "planner": {
+    "aggregated": {
+      "candidate_ids": [
+        "01ba99a25cec7a50",
+        "752295692cf4841c",
+        "8070cd93780e6a36",
+        "99683d52284ca351",
+        "c49374671a99b1f8",
+        "f1ffcdebfbd434f0"
+      ],
+      "runs": [
+        {
+          "candidate_id": "01ba99a25cec7a50",
+          "run_id": "f2a6aaf04eafda1e",
+          "toml": "runs/f2a6aaf04eafda1e.toml",
+          "toml_sha256": "05243f02c3da49dd25d177cc7cc694369da883e770ac96a7a08ab1d803d89b79"
+        },
+        {
+          "candidate_id": "01ba99a25cec7a50",
+          "run_id": "fbb9e85f5b525c76",
+          "toml": "runs/fbb9e85f5b525c76.toml",
+          "toml_sha256": "859f4aa7f402397d22e7c493f95bc6c71d916caf11bb14fae00bba6a2cd7ee9c"
+        },
+        {
+          "candidate_id": "c49374671a99b1f8",
+          "run_id": "d262d6813621b330",
+          "toml": "runs/d262d6813621b330.toml",
+          "toml_sha256": "0fb8b356a873e6188a0a794e42a8a392f7b7b1a7f7e05b5b3eb5cf9c4af07db4"
+        },
+        {
+          "candidate_id": "c49374671a99b1f8",
+          "run_id": "8fa084c0243daf13",
+          "toml": "runs/8fa084c0243daf13.toml",
+          "toml_sha256": "c917444afad6a673c8181df097ce781460a4232e768413cdbe7a4d23ed8d97d3"
+        },
+        {
+          "candidate_id": "f1ffcdebfbd434f0",
+          "run_id": "0f3d39e1df5299ad",
+          "toml": "runs/0f3d39e1df5299ad.toml",
+          "toml_sha256": "f825f4bae42b1229b4901f9f637c0a578118cfd2efe69bd655effde4d5fe7f7c"
+        },
+        {
+          "candidate_id": "f1ffcdebfbd434f0",
+          "run_id": "104b6277a644d0f8",
+          "toml": "runs/104b6277a644d0f8.toml",
+          "toml_sha256": "040222c4155985545140baa293c83f93999441f9b1e2ea064e130e12cdce2af2"
+        }
+      ]
+    },
+    "availability": {
+      "candidate_ids": [
+        "53725489275cb1e0"
+      ],
+      "runs": [
+        {
+          "candidate_id": "53725489275cb1e0",
+          "run_id": "c547d27dd7fdc1d2",
+          "toml": "runs/c547d27dd7fdc1d2.toml",
+          "toml_sha256": "de88f74a09c5b19796b59aa84996b5a7ad3a191e77c9584ec5c0fca7d6e3db3a"
+        },
+        {
+          "candidate_id": "53725489275cb1e0",
+          "run_id": "b029b4d59eef815e",
+          "toml": "runs/b029b4d59eef815e.toml",
+          "toml_sha256": "2059e82644bd439ed8de1c211b531499bc629754fcd54790b40b2a4d647b09c1"
+        },
+        {
+          "candidate_id": "53725489275cb1e0",
+          "run_id": "cd99cbb155d7e948",
+          "toml": "runs/cd99cbb155d7e948.toml",
+          "toml_sha256": "99542d6277009ab4050608e132d03b1fdfe0ab1f3312db6507d5c7e8bbef5d04"
+        },
+        {
+          "candidate_id": "53725489275cb1e0",
+          "run_id": "236c94d08a324942",
+          "toml": "runs/236c94d08a324942.toml",
+          "toml_sha256": "c859c8618d6112704abdaf8721c96005474cc6ede967d4ff3a75dbae364a4a35"
+        },
+        {
+          "candidate_id": "53725489275cb1e0",
+          "run_id": "5b6b2807505923ef",
+          "toml": "runs/5b6b2807505923ef.toml",
+          "toml_sha256": "85aacfabd9d0b7c150712dfd8d985c6b66670bd41525012b14721d9a7c91bcc2"
+        },
+        {
+          "candidate_id": "53725489275cb1e0",
+          "run_id": "d499c0cf1df354f6",
+          "toml": "runs/d499c0cf1df354f6.toml",
+          "toml_sha256": "bc944f722173ea885e4dab9a4c57195331a52da88c196c3d901c5fa625cef64a"
+        },
+        {
+          "candidate_id": "53725489275cb1e0",
+          "run_id": "01ef3032c1fd390c",
+          "toml": "runs/01ef3032c1fd390c.toml",
+          "toml_sha256": "2c218d15e6cdce7f9804f24b90b703281823aff598570cadc834125f27486c35"
+        },
+        {
+          "candidate_id": "53725489275cb1e0",
+          "run_id": "91b74a4f19066b2e",
+          "toml": "runs/91b74a4f19066b2e.toml",
+          "toml_sha256": "ec9ead07632ef419555190e7f49c0cfcecc40212927078a1c9212d35e5eade1c"
+        }
+      ]
+    },
+    "pd": {
+      "candidate_ids": [
+        "d325f86941e3b36a"
+      ],
+      "runs": [
+        {
+          "candidate_id": "d325f86941e3b36a",
+          "run_id": "9e3b91e5b65206e8",
+          "toml": "runs/9e3b91e5b65206e8.toml",
+          "toml_sha256": "10121c7528879f486e40244f60800e00bdd20ec97f2ff8daeb0d3adfb9192cc1"
+        },
+        {
+          "candidate_id": "d325f86941e3b36a",
+          "run_id": "4cd10dc69f2f6d54",
+          "toml": "runs/4cd10dc69f2f6d54.toml",
+          "toml_sha256": "7273dcddeb59e0464de8a548c5caa2886d35498d5d0a17a77a4122e5c838afb5"
+        }
+      ]
+    },
+    "sizing": {
+      "runs": [
+        {
+          "candidate_id": "2c5f849176ad29b0",
+          "run_id": "72ea57041f94f093",
+          "toml": "sizing_runs/72ea57041f94f093.toml",
+          "toml_sha256": "2b0fd5ff01712dd1674661c8d05c0aca2a33cb077a03c35d86b12182e7983947"
+        },
+        {
+          "candidate_id": "2c5f849176ad29b0",
+          "run_id": "a310514f9b04e684",
+          "toml": "sizing_runs/a310514f9b04e684.toml",
+          "toml_sha256": "d99e045308570d63aacd0697dc23a174469983510feef6d547c1ac008baff959"
+        }
+      ]
+    }
+  },
+  "planner_binary_source": "5e3a4722cd52263e97c267bf61f53d01bc915137-dirty",
+  "schema": "pp1-reference.v2",
   "source": "14a890f475e8790242fbbf4452c028c157915aa7"
 }

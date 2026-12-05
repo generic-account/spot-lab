@@ -4848,7 +4848,10 @@ mod tests {
             [Some(2), None],
         )
         .unwrap();
-        let graph = topology.memory().lock().unwrap();
+        let engine = Engine::new(topology);
+        assert_eq!(engine.worker_gpus(WorkerId(0)), Some(4));
+        assert_eq!(engine.worker_gpus(WorkerId(2)), Some(2));
+        let graph = engine.memory().lock().unwrap();
         assert_eq!(graph.num_workers(), 3);
         assert_eq!(graph.member_nodes(0), Some([0, 1].as_slice()));
         assert_eq!(graph.member_nodes(1), Some([2, 3].as_slice()));
@@ -4890,15 +4893,23 @@ mod tests {
         )
         .unwrap();
         let mut engine = Engine::new(topology);
-        let (cached_path, tx) = {
+        let (dead_node_path, survivor_path, cached_src, cached_dst, tx) = {
             let mut graph = engine.memory().lock().unwrap();
             graph.migration_path(0, 1).unwrap();
             (
                 graph.path(&Endpoint::Node(1), &Endpoint::Network).unwrap(),
+                graph.path(&Endpoint::Node(0), &Endpoint::Network).unwrap(),
+                graph.path(&Endpoint::Gpu(0), &Endpoint::Network).unwrap(),
+                graph.path(&Endpoint::Network, &Endpoint::Gpu(0)).unwrap(),
                 graph.nic(1).unwrap().tx.total,
             )
         };
+        assert_eq!(survivor_path.edges, cached_src.edges);
         engine.kill_worker(0, WorkerId(0)).unwrap();
+        {
+            let mut graph = engine.memory().lock().unwrap();
+            assert!(graph.submit_external("retired", cached_src.clone(), 1, None, 0.0).is_err());
+        }
         engine.end_pp_node(1).unwrap();
         let error = engine
             .add_worker_at(0, Placement::MemberNodes(&[0, 1]), None)
@@ -4910,7 +4921,10 @@ mod tests {
         assert_eq!(graph.next_node(), 3);
         assert_eq!(graph.nic(1).unwrap().tx.total, tx);
         assert!(graph.estimate_flow(&Endpoint::Network, &Endpoint::Node(1), 1, None).is_err());
-        assert!(graph.submit_external("stale", cached_path, 1, None, 0.0).is_err());
+        assert!(graph.submit_external("dead-node", dead_node_path, 1, None, 0.0).is_err());
+        assert!(graph.submit_external("stale-src", cached_src, 1, None, 0.0).is_err());
+        assert!(graph.submit_external("stale-dst", cached_dst, 1, None, 0.0).is_err());
+        graph.submit_external("survivor", survivor_path, 1, None, 0.0).unwrap();
         assert!(graph.submit_handoff("handoff", 0, 1, 1, 0.0).is_err());
         assert!(graph.submit_migration("migration", 0, 1, 1, 0.0, None, 0.0).is_err());
         assert!(graph.estimate_handoff(0, 1, 1).is_err());
@@ -4952,6 +4966,7 @@ mod tests {
             engine.add_worker_at(1, Placement::MemberNodes(&[foreign]), None).unwrap(),
             WorkerId(3),
         );
+        assert_eq!(engine.worker_gpus(WorkerId(3)), Some(2));
     }
 
     #[test]

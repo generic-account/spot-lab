@@ -1062,10 +1062,12 @@ impl Engine {
         Some(out)
     }
 
-    /// SPOTLAB: patch 8. GPUs of worker `w` (its replica world size `tp`).
+    /// SPOTLAB: patch 8. GPUs of worker `w` across all its pipeline stages.
     pub fn worker_gpus(&self, w: WorkerId) -> Option<u32> {
         let &(pool, slot) = self.topology.slot_of.get(&w)?;
-        Some(self.topology.pools[pool].worker(slot).compute_engine.parallel().tp.max(1))
+        let pool = &self.topology.pools[pool];
+        let tp = pool.worker(slot).compute_engine.parallel().tp.max(1);
+        Some(tp * pool.spec.pp.unwrap_or(1))
     }
 
     /// SPOTLAB: patch 8. Bytes of a `tokens`-token sequence's KV on worker
