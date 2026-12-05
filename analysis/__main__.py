@@ -94,16 +94,22 @@ def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = 
         res.setdefault("c_A", {})[cell] = ";".join(tied) or None
         if ex:
             res.setdefault("incomplete_reps", {})[cell] = ex
-    if (df.get("mode") == "long_horizon").any():
+    native = df[df["mode"].eq("long_horizon")]
+    if "spot_free_substitute" in native.columns:
+        native = native[~native["spot_free_substitute"].fillna(False).astype(bool)]
+    cells = set(native["meta_cell"].dropna())
+    if plan is not None:
+        cells.update(c for c in plan.failure_cells() if plan.ff_cell(c) is not None)
+        cells.update(plan.planned.loc[plan.planned["mode"].eq("long_horizon"), "cell"].dropna())
+    cells = sorted(cells)
+    if cells:
         lh = E.long_horizon_table(df, slo, resamples=resamples)
         lh.to_csv(out / "long_horizon.csv", index=False)
-        lhn = E.ok_rows(df, "long_horizon")
-        if "spot_free_substitute" in lhn.columns:
-            lhn = lhn[~lhn["spot_free_substitute"].fillna(False).astype(bool)]
-        cells = sorted(lhn["meta_cell"].unique())
-        # F2 per variant class (precision variants are never pooled into one selection; search-v3
-        # §3.12, results audit): regret.csv holds one row per (cell, variant class).
-        classes = sorted(set(E.variant_classes(df)))
+        classes = set(E.variant_classes(df))
+        if plan is not None:
+            variant_of = COV.variant_mapper(df, plan)
+            classes.update(variant_of(cand) for cell in cells for cand in plan.universe(cell, df=df))
+        classes = sorted(classes)
         reg = []
         vc = E.variant_classes(df)
 
@@ -138,7 +144,8 @@ def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = 
         # search-v3 §3.12: F2 per variant class (+ pooled, labeled) and F1 envelopes chosen on
         # selection reps, evaluated on held-out reps.
         if len(classes) > 1:
-            rv = pd.concat([E.regret_by_variant(df, c, slo, q_min, resamples=resamples, plan=plan) for c in cells],
+            rv = pd.concat([E.regret_by_variant(df, c, slo, q_min, resamples=resamples, plan=plan,
+                                                variants=classes_at(c)) for c in cells],
                            ignore_index=True)
             rv.to_csv(out / "regret_by_variant.csv", index=False)
             res["regret_by_variant"] = rv.to_dict("records")
@@ -178,7 +185,7 @@ def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = 
             if cell.get("alt"):
                 continue
             try:
-                reg_fo.append(E.first_order_regret(df, cell, rk_of, slo, q_min, resamples=resamples).as_dict())
+                reg_fo.append(E.first_order_regret(df, cell, rk_of, slo, q_min, resamples=resamples, plan=plan).as_dict())
             except E.RefStatsError:
                 continue
         pd.DataFrame(reg_fo).to_csv(out / "regret_first_order.csv", index=False)

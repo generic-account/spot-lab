@@ -1294,3 +1294,38 @@ def test_semantic_run_identity_refuses_mixed_rebill_eligibility(tmp_path, monkey
     monkeypatch.setattr(stages, "identity_batch", lambda *args: [identity, identity])
     with pytest.raises(stages.PlanError, match="conflicting ff_rebill_eligible.*same"):
         stages.resolve_run_identities(runs, opts(tmp_path))
+
+
+@pytest.mark.parametrize("bad", [
+    {"slo": {"interactive": {"n_slo": 10, "q": 1.0}}},
+    {"window": [0.0, float("inf")]},
+    {"n_counted": float("inf")},
+])
+def test_round3_sizing_retry_uses_required_slos_and_finite_summary(tmp_path, monkeypatch, bad):
+    from tools.planner import runner as R
+
+    runs = tmp_path / "runs"
+    (runs / "cached").mkdir(parents=True)
+    file = runs / "cached" / "summary.json"
+    slos = ["interactive", "relaxed"]
+    good = {"window": [0.0, 1.0], "n_counted": 10, "slo": {s: {"n_slo": 10, "q": 1.0} for s in slos}}
+    file.write_text(json.dumps(dict(good, **bad)))
+    R.append_index(runs, {"planner_key": "k", "status": "ok", "dir": "cached"})
+    executed = []
+
+    class FakeRunner:
+        def __init__(self, opts):
+            pass
+
+        def _execute(self, todo, index):
+            executed.extend(row["planner_key"] for row in todo)
+            file.write_text(json.dumps(good))
+
+    monkeypatch.setattr(R, "Runner", FakeRunner)
+    probes = [{"planner_key": "k", "config": {"windows": {"t_end_s": 10.0}, "slo": [{"name": s} for s in slos]},
+               "meta": {"rep": 0, "split": "selection"}}]
+    before = SZ.runner_run_fn(tmp_path / "plan", runs, tmp_path / "bin")(probes)
+    assert executed == []
+    after = SZ.runner_run_fn(tmp_path / "plan", runs, tmp_path / "bin", retry_errors=True)(probes)
+    assert executed == ["k"] and after["k"]["summary"] == good
+    assert SZ.summary_problem(before["k"]["summary"], slos) is not None

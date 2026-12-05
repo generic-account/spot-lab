@@ -288,11 +288,12 @@ def summary_problem(s, slos: List[str]) -> Optional[str]:
         return "summary missing"
     try:
         w = s.get("window")
-        if not (isinstance(w, (list, tuple)) and len(w) == 2 and float(w[1]) > float(w[0])):
+        if not (isinstance(w, (list, tuple)) and len(w) == 2
+                and all(math.isfinite(float(v)) for v in w) and float(w[1]) > float(w[0])):
             return "summary window invalid"
         n = s.get("n_counted")
-        if isinstance(n, bool) or not isinstance(n, (int, float)) or not n > 0:
-            return "summary n_counted missing or zero"
+        if isinstance(n, bool) or not isinstance(n, (int, float)) or not math.isfinite(n) or n <= 0:
+            return "summary n_counted invalid"
         recorded = s.get("slo")
         if not isinstance(recorded, dict) or (not slos and not recorded):
             return "summary lacks SLO results"
@@ -477,14 +478,14 @@ def runner_run_fn(plan_dir: Path, runs_dir: Path, bin_path: Path, workers: int =
             return None
 
         retry = bool(kw.get("retry_errors"))
-        slos: List[str] = []  # every SLO the summary records (size() re-checks the sized ones)
+        slos = {p["planner_key"]: [s["name"] for s in p["config"].get("slo", [])] for p in probes}
 
         def done(l):
             e = index.get(l["planner_key"])
             if not R.is_done(e, retry):
                 return False
             # --retry-errors also regenerates cached ok probes whose summary is unusable.
-            return not (retry and e.get("status") == "ok" and summary_problem(summary_of(e), slos))
+            return not (retry and e.get("status") == "ok" and summary_problem(summary_of(e), slos[l["planner_key"]]))
 
         todo = [l for l in lines if not done(l)]
         if todo:

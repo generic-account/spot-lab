@@ -223,21 +223,22 @@ def write(ctx: Context, out: Path, figures: Optional[Dict[str, dict]] = None, fi
                            for a, b, c, lo, hi, n in zip(t["J"], t["J_lo"], t["J_hi"], t["J_min"], t["J_max"], t["n_tied"])]
         t["vs all-on-demand"] = [E._range_text(a, b, "{:.3f}") + ("" if ev == "official" or not E._range_text(a, b) else " (exploratory)")
                                  for a, b, ev in zip(t["vs_all_on_demand_min"], t["vs_all_on_demand_max"], t["vs_all_on_demand_evidence"])]
+        t["Q range"] = [E._range_text(a, b, "{:.4f}") for a, b in zip(t["Q_min"], t["Q_max"])]
         t["premium"] = [E._range_text(a, b, "{:.3f}") for a, b in zip(t["premium_min"], t["premium_max"])]
         t["coverage"] = [f"{int(a)}/{int(b)}" for a, b in zip(t["n_complete_selection"], t["n_candidates"])]
         t["chosen (tied set)"] = [str(m) if isinstance(m, str) and m else (str(c) if pd.notna(c) else "") for m, c in
                                   zip(t["chosen_members"], t["chosen"])]
         L.append(f"Per (cell, spot class, standby, policy): argmin J s.t. Q ≥ q_min over the class's planned candidates that are "
                  f"complete on the selection reps, evaluated on held-out reps (matched seeds). An exact tie is reported as the "
-                 f"whole tied set (fleet and policy of each member); its held-out J, premium and ratio are min–max ranges over "
-                 f"the members, undefined if any member lacks complete held-out reps. `premium` = J / the same candidate's "
+                 f"whole tied set (fleet and policy of each member); its held-out J, Q, premium and ratio are min–max ranges over "
+                 f"the members, undefined if any member has an undefined or incomplete held-out operand. `premium` = J / the same candidate's "
                  f"failure-free J on the same held-out reps and seeds; `× all-on-demand` uses the point's own failure-free "
                  f"cell's reference. Rows labeled **exploratory** do not meet that rule (reason given).\n")
         L.append(md_table(t.sort_values(["hazard", "J_min"], na_position="last") if "hazard" in t else t,
                           ["hazard", "envelope_family", "chosen (tied set)", "n_tied", "coverage", "J (95% CI)", "vs all-on-demand",
-                           "premium", "Q_min", "n_heldout", "evidence", "evidence_reason"],
+                           "premium", "Q range", "n_heldout", "evidence", "evidence_reason"],
                           ["h", "family", "chosen (tied set: fleet; policy)", "tied", "selection coverage",
-                           f"$/SLO-unit ({ctx.slo})", "× all-on-demand (own cell)", "premium vs failure-free", "Q (min over set)",
+                           f"$/SLO-unit ({ctx.slo})", "× all-on-demand (own cell)", "premium vs failure-free", "Q (range over set)",
                            "held-out reps", "evidence", "why exploratory"], max_rows=80))
         env.to_csv(tables / "f1_envelope.csv", index=False)
     else:
@@ -251,17 +252,18 @@ def write(ctx: Context, out: Path, figures: Optional[Dict[str, dict]] = None, fi
                                                                    if pd.notna(lo) else str(st))
                                 for a, b, c, lo, hi, st in zip(t["regret_value"], t["regret_lo"], t["regret_hi"], t["regret_min"],
                                                                t["regret_max"], t["regret_range_status"])]
+        t["Q range"] = [E._range_text(a, b, "{:.4f}") for a, b in zip(t["q_heldout_cA_min"], t["q_heldout_cA_max"])]
         t["c_A set"] = [m or a for m, a in zip(t["c_A_members"].fillna(""), t["c_A"].fillna(""))]
         t["c_F set"] = [m or a for m, a in zip(t["c_F_members"].fillna(""), t["c_F"].fillna(""))]
         t["coverage A/F"] = [f"{a}/{n}, {f}/{n}" for a, f, n in zip(t["complete_A"], t["complete_F"], t["universe_n"])]
         L.append("c_A and c_F are frozen on selection reps over the cell's planned candidate universe (all-on-demand candidates "
                  "included); regret is evaluated on complete, seed-matched held-out reps. An exact tie for cheapest is reported as "
                  "the whole tied set (fleet; policy per member), and regret is the min–max over the tied pairs, each member on its "
-                 "own held-out reps (undefined if any member lacks them). **exploratory** rows do not meet that rule.\n")
+                 "own held-out reps (undefined if any member has an undefined or incomplete operand). **exploratory** rows do not meet that rule.\n")
         L.append(md_table(t, ["cell", "hazard", "c_A set", "c_A_n", "c_F set", "c_F_n", "regret (95% CI)", "p_differ",
-                              "q_heldout_cA", "cA_violates_qmin", "n_heldout", "coverage A/F", "evidence", "evidence_reason"],
+                              "Q range", "cA_violates_qmin", "n_heldout", "coverage A/F", "evidence", "evidence_reason"],
                           ["cell", "h", "c_A (tied set: fleet; policy)", "|c_A|", "c_F (tied set)", "|c_F|", "regret $/SLO-unit",
-                           "P(sets disjoint)", "min Q_held-out(c_A)", "any Q(c_A) < q_min", "held-out reps",
+                           "P(sets disjoint)", "range of held-out Q(c_A)", "any Q(c_A) < q_min", "held-out reps",
                            "selection coverage (A, F)", "evidence", "why exploratory"]))
         reg.to_csv(tables / "regret.csv", index=False)
     else:

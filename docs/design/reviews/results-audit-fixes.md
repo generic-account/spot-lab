@@ -101,3 +101,11 @@ The owner's tie decision plus an independent review of bfe77c5. Python only; reg
 | Minor: brief labels | label checked in source only | every CSV the brief writes goes through `write_csv` (adds `evidence = exploratory`; 5 of 11 CSVs lacked it) and every chart through `save_labelled` (stamped EXPLORATORY); the test checks the generated outputs. |
 
 **What changed in the numbers.** Only the presentation of the h = 10 c_A: the 4-member tied set replaces "845c04b1 (ties in `ties_A`)". Every other number in the table above is unchanged by the second round: the all-on-demand reference ($0.014123, official), the two defined h = 10 F1 points (0.634× and 1.138×, singletons), c_F at all hazards, regret undefined everywhere, and the Pareto counts (h = 3 / 10 / 30: 16 / 14 / 17 front points, 47 / 100 / 51 complete, 154 / 425 / 150 excluded). The stricter plan join excluded no additional row on this archive.
+
+## Review of d0975d6 (third round)
+
+- Pareto estimates and F2 panel (f) use the ledger rows that passed coverage for the relevant split and SLO. Planned runs require their declared draw metadata and a readable run TOML when one is referenced.
+- F1 and both regret estimators retain exact tied sets. Held-out costs, attainment and regret use min–max ranges, and an undefined or incomplete operand invalidates the affected estimate. F1 draws tied all-on-demand references and F2 draws tied regret at matched hazards.
+- Legacy CSVs retain planned cells and precision partitions through all-failed long-horizon runs. F3 excludes same-key base conflicts and pairs without verifiable draw identity. Sizing and retry validate the same required SLOs and reject non-finite windows and counts.
+
+The `test_round3_*` cases in `analysis/tests/test_review_fixes.py` and `tools/tests/test_search_v3.py` cover these regressions.

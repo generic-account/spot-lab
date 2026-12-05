@@ -33,9 +33,6 @@ import pandas as pd
 DEFAULT_Q_MIN = 0.99
 OFFICIAL = "official"
 EXPLORATORY = "exploratory"
-# Two J values within this relative distance are a tie; ties go to the lowest candidate key and
-# the tied set is reported (``ties``).
-TIE_REL = 1e-9
 
 
 # ------------------------------------------------------------------------------ q_min
@@ -134,6 +131,7 @@ class PlanIndex:
     variant: Dict[str, str] = field(default_factory=dict)
     spot_free: Set[str] = field(default_factory=set)
     attrs: Optional[pd.DataFrame] = None  # candidates.parquet (indexed by candidate_key)
+    event_arms: Dict[str, List[dict]] = field(default_factory=dict)  # by event or base cell
 
     @classmethod
     def load(cls, plan_dir) -> Optional["PlanIndex"]:
@@ -143,6 +141,7 @@ class PlanIndex:
         if not (plan_dir / "plan.jsonl").is_file():
             return None
         rows = []
+        event_arms: Dict[str, List[dict]] = {}
         lh_head: Dict[str, bool] = {}
         for line in (plan_dir / "plan.jsonl").read_text().splitlines():
             if not line.strip():
@@ -150,6 +149,8 @@ class PlanIndex:
             d = json.loads(line)
             m = d.get("meta") or {}
             mode = m.get("mode") or d.get("mode")
+            if mode == "event_conditioned" and not str(d.get("status", "")).startswith("unsupported"):
+                event_arms.setdefault(m.get("cell"), []).append(dict(m, planner_key=d["planner_key"]))
             if m.get("stage") == "sizing" or mode not in ("failure_free", "long_horizon"):
                 continue
             base = {"mode": mode, "cell": m.get("cell"), "split": m.get("split") or d.get("split"),
@@ -172,7 +173,7 @@ class PlanIndex:
             cells[c["key"]] = {"ff_cell": c.get("ff_cell"), "alt": c.get("alt") or "",
                                "headline": bool(c.get("headline")) or lh_head.get(c["key"], False) or bool(c.get("alt")),
                                "hazard": c.get("h_per_instance_day"), "first_order_only": bool(c.get("first_order_only"))}
-        out = cls(plan_dir, planned.reset_index(drop=True), cells)
+        out = cls(plan_dir, planned.reset_index(drop=True), cells, event_arms=event_arms)
         cp = plan_dir / "candidates.parquet"
         if cp.is_file():
             c = pd.read_parquet(cp)
@@ -185,6 +186,19 @@ class PlanIndex:
         return out
 
     # ---------------------------------------------------------------- queries
+    def event_keys(self, cell: Mapping) -> Dict[tuple, Set[str]]:
+        """Planned keys for each (candidate, split) in an event cell, including its base arms."""
+        events = self.event_arms.get(cell["ec_cell"], [])
+        events = [m for m in events if (m.get("pair") or {}).get("arm") == "event"]
+        pair_ids = {m["pair"]["pair_id"] for m in events}
+        bases = self.event_arms.get(cell.get("ec_base_cell") or cell["ec_cell"], [])
+        bases = [m for m in bases if (m.get("pair") or {}).get("arm") == "base"
+                 and m["pair"]["pair_id"] in pair_ids]
+        keys: Dict[tuple, Set[str]] = {}
+        for m in events + bases:
+            keys.setdefault((m["candidate_key"], m["split"]), set()).add(m["planner_key"])
+        return keys
+
     def ff_cell(self, cell: str) -> Optional[str]:
         return (self.cells.get(cell) or {}).get("ff_cell")
 
@@ -246,8 +260,8 @@ class PlanIndex:
             try:
                 cfg = tomllib.loads(p.read_text())
             except (OSError, ValueError):
-                cache[toml] = None
-                return None
+                cache[toml] = {"unreadable": True}
+                return cache[toml]
             env = cfg.get("environment") or {}
             proc = env.get("process") or {}
             files = proc.get("files") or []
@@ -266,8 +280,7 @@ class PlannedRun:
 
 
 def _s(x) -> Optional[str]:
-    x = None if x is None else str(x)
-    return None if x in (None, "", "nan", "None") else x
+    return None if pd.isna(x) or str(x) in ("", "nan", "None") else str(x)
 
 
 def variant_mapper(df: pd.DataFrame, plan: Optional[PlanIndex]):
@@ -302,8 +315,10 @@ class Coverage:
     """Complete per-replication sums of a candidate set on one (mode, cell, split)."""
     per_rep: pd.DataFrame  # index (cand, rep): cost, n_slo__<slo>, n_counted, rep_seed
     incomplete: Dict[str, str]
-    planned: Dict[str, Dict[int, str]]
+    planned: Dict[str, Dict[int, PlannedRun]]
     source: str  # "plan" | "observed (no plan join)"
+
+    row_positions: List[int] = field(default_factory=list)  # validated rows in the input ledger
 
     @property
     def complete(self) -> List[str]:
@@ -355,6 +370,7 @@ def complete_per_rep(df: pd.DataFrame, mode: str, cell: str, cands: Iterable[str
                         {c: "no ledger rows" for c in cands}, {}, src)
     if ff_cell is None and plan is not None and mode == "long_horizon":
         ff_cell = plan.ff_cell(cell)
+    df = df.reset_index(drop=True)  # keep unambiguous positions even across concatenated ledgers
     base = df[(df["mode"] == mode) & (df["meta_cell"] == cell) & (df["split"] == split)]
     sub = pd.Series(False, index=df.index)
     if "spot_free_substitute" in df.columns:
@@ -371,7 +387,7 @@ def complete_per_rep(df: pd.DataFrame, mode: str, cell: str, cands: Iterable[str
     else:
         planned = {c: plan.planned_reps(mode, cell, c, split) for c in cands}
     has_key = "planner_key" in df.columns
-    out, bad = [], {}
+    out, bad, positions = [], {}, []
     for c in cands:
         want = planned.get(c) or {}
         if not want:
@@ -385,7 +401,7 @@ def complete_per_rep(df: pd.DataFrame, mode: str, cell: str, cands: Iterable[str
             if len(alt) and (plan.is_spot_free(c, df) if plan is not None and plan.attrs is not None
                              else bool(spot_free_mask(alt).all())):
                 g = alt.assign(spot_free_substitute=True)
-        reasons, recs = [], []
+        reasons, recs, matched = [], [], []
         for r, pr in sorted(want.items()):
             rr = g[g["rep"] == r]
             if plan is not None:
@@ -409,7 +425,7 @@ def complete_per_rep(df: pd.DataFrame, mode: str, cell: str, cands: Iterable[str
                 reasons.append(f"rep {r}: {len(okr)} rows")
                 continue
             x = okr.iloc[0]
-            if not (_finite(x["cost"]) and _finite(x[n_col]) and _finite(x["n_counted"]) and float(x["n_counted"]) > 0):
+            if not (_finite(x["cost"]) and _finite(x.get(n_col)) and _finite(x["n_counted"]) and float(x["n_counted"]) > 0):
                 reasons.append(f"rep {r}: non-finite summary")
                 continue
             got = _s(x.get("rep_seed")) if "rep_seed" in x.index else None
@@ -429,14 +445,16 @@ def complete_per_rep(df: pd.DataFrame, mode: str, cell: str, cands: Iterable[str
             if mism:
                 reasons.append(f"rep {r}: draw identity mismatch ({','.join(mism)})")
                 continue
+            matched.append(int(x.name))
             recs.append({cc: c, "rep": int(r), "cost": float(x["cost"]), n_col: float(x[n_col]),
                          "n_counted": float(x["n_counted"]), "rep_seed": got if got is not None else pr.seed})
         if reasons:
             bad[c] = "; ".join(reasons)
         else:
             out.extend(recs)
+            positions.extend(matched)
     pr_ = pd.DataFrame(out, columns=[cc, "rep", "cost", n_col, "n_counted", "rep_seed"]).set_index([cc, "rep"]).sort_index()
-    return Coverage(pr_, bad, planned, src)
+    return Coverage(pr_, bad, planned, src, positions)
 
 
 def _input_mismatch(x: pd.Series, want: Optional[dict]) -> List[str]:
@@ -444,27 +462,26 @@ def _input_mismatch(x: pd.Series, want: Optional[dict]) -> List[str]:
     declared hazard, trace file); a planned trace with no recorded trace is a mismatch."""
     if not want:
         return []
+    if want.get("unreadable"):
+        return ["unreadable planned TOML"]
     out = []
     for col in ("process_name", "trace_file"):
         w = want.get(col)
         g = _s(x.get(col)) if col in x.index else None
-        if col == "process_name" and (w is None or g is None):
-            continue
-        if col == "trace_file" and w is None and g is None:
-            continue
-        if col == "trace_file" and "trace_file" not in x.index and w is None:
+        if col == "process_name" and w is None:
             continue
         if g != w:
             out.append(col)
     w, g = want.get("h_declared"), x.get("h_declared") if "h_declared" in x.index else None
-    if w is not None and g is not None and _finite(g) and not math.isclose(float(g), float(w), rel_tol=1e-9, abs_tol=1e-12):
+    if w is not None and (not _finite(g) or not math.isclose(float(g), float(w), rel_tol=1e-9, abs_tol=1e-12)):
         out.append("h_declared")
     return out
 
 
 def select(per_rep: pd.DataFrame, slo: str, q_min: float, exclude: Iterable[str] = ()) -> Tuple[Optional[str], List[str], float]:
     """(argmin_c J(c) s.t. Q(c) ≥ q_min, tied candidates, J). J = Σ cost / Σ n_slo over the
-    candidate's (complete) replications. Ties (|J − J*| ≤ 1e-9·J*) go to the lowest key."""
+    candidate's (complete) replications. The first key is available for singleton callers.
+    Report the full set of candidates with J equal to the minimum."""
     exclude = set(exclude)
     n_col = f"n_slo__{slo}"
     vals = []
@@ -476,11 +493,13 @@ def select(per_rep: pd.DataFrame, slo: str, q_min: float, exclude: Iterable[str]
             if k <= 0 or n <= 0:
                 continue
             if n / k >= q_min:
-                vals.append((float(g["cost"].sum()) / n, c))
+                j = float(g["cost"].sum()) / n
+                if math.isfinite(j):
+                    vals.append((j, c))
     if not vals:
         return None, [], math.nan
     jmin = min(v for v, _ in vals)
-    ties = sorted(c for v, c in vals if v <= jmin + TIE_REL * abs(jmin))
+    ties = sorted(c for v, c in vals if v == jmin)
     return ties[0], ties, jmin
 
 

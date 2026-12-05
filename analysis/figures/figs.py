@@ -96,6 +96,8 @@ def _env_point_record(r: pd.Series) -> dict:
         "J_lo": float(r["J_lo"]) if pd.notna(r.get("J_lo")) else None,
         "J_hi": float(r["J_hi"]) if pd.notna(r.get("J_hi")) else None,
         "Q": float(r["Q"]) if pd.notna(r.get("Q")) else None,
+        "Q_min": float(r["Q_min"]) if pd.notna(r.get("Q_min")) else None,
+        "Q_max": float(r["Q_max"]) if pd.notna(r.get("Q_max")) else None,
         "J_gross": float(r["J_gross"]) if pd.notna(r.get("J_gross")) else None,
         "n_heldout": int(r["n_heldout"]),
         "usable": bool(r["usable"]) if pd.notna(r.get("usable")) else False,
@@ -164,7 +166,7 @@ def f1(ctx: Context, out_dir: Path, *, data: pd.DataFrame = None) -> dict:
         ys = [float(v) for v in sp["J"] if pd.notna(v) and math.isfinite(v)]
         for col in ("J_lo", "J_hi", "J_gross", "J_min", "J_max"):
             ys += [float(v) for v in sp[col] if pd.notna(v) and math.isfinite(v)]
-        qv = [float(v) for v in sp["Q"] if pd.notna(v) and math.isfinite(v)] + [ctx.q_min]
+        qv = [float(v) for col in ("Q_min", "Q_max") for v in sp[col] if np.isfinite(v)] + [ctx.q_min]
         plotted_pts = []
         for fam, g in sp.groupby("envelope_family", sort=True):
             st = pal.style(fam)
@@ -183,6 +185,9 @@ def f1(ctx: Context, out_dir: Path, *, data: pd.DataFrame = None) -> dict:
                 else:  # tied set: min–max over its members, no single point
                     ax.vlines([r["hazard"]], [r["J_min"]], [r["J_max"]], color=st["color"], lw=2.2, zorder=3)
                     ax.plot([r["hazard"]] * 2, [r["J_min"], r["J_max"]], "_", color=st["color"], ms=7, zorder=3)
+                    if np.isfinite(r["Q_min"]) and np.isfinite(r["Q_max"]):
+                        axq.vlines(r["hazard"], r["Q_min"], r["Q_max"], color=st["color"], lw=1.5)
+                        axq.plot([r["hazard"]] * 2, [r["Q_min"], r["Q_max"]], "_", color=st["color"], ms=5)
                 plotted_pts.append(_env_point_record(r))
             axq.plot(g["hazard"], g["Q"], color=st["color"], linestyle=st["linestyle"], marker="o", ms=3, lw=1.0)
             if oc and oc[0] in g and g[oc[0]].notna().any():
@@ -197,7 +202,7 @@ def f1(ctx: Context, out_dir: Path, *, data: pd.DataFrame = None) -> dict:
         od_cand = od_all[od_all["cell"].astype(str).isin(ff_cells)] if ff_cells and len(od_all) else od_all.iloc[:0]
         if not len(od_cand) and len(od_all):
             od_cand = od_all[od_all["slice"] == sl]
-        od_feas = od_cand[od_cand["feasible"] & np.isfinite(od_cand["J"])] if len(od_cand) else od_cand
+        od_feas = od_cand[od_cand["feasible"] & np.isfinite(od_cand["J_min"]) & np.isfinite(od_cand["J_max"])] if len(od_cand) else od_cand
 
         ylo, yhi = np.nanmin(ys), np.nanmax(ys)
         pad = 0.08 * (yhi - ylo if yhi > ylo else abs(yhi) * 0.2 + 1e-12)
@@ -207,30 +212,31 @@ def f1(ctx: Context, out_dir: Path, *, data: pd.DataFrame = None) -> dict:
         # Break-even ratios come from E.f1_envelope, each against its own failure-free cell's
         # reference (vs_all_on_demand_min/max; never another cell's).
         if len(od_feas):
-            od_feas = od_feas.assign(J=od_feas["J"].where(np.isfinite(od_feas["J"].astype(float)), od_feas["J_min"]))
-        if len(od_feas):
-            b = od_feas.sort_values(["J_sel", "cell"]).iloc[0]
-            od_info = _env_point_record(b)
-            od_all_info = [_env_point_record(x) for _, x in od_feas.sort_values("cell").iterrows()]
-            plot_tables[f"slice{j}_reference"] = od_feas
-            if len(od_feas) > 1:
-                notes.append(f"{len(od_feas)} all-on-demand references (one per failure-free cell); ratios use each point's own")
-                for _, x in od_feas.iterrows():
-                    if x is not b and pd.notna(x["J"]) and x["J"] <= 1.5 * yhi:
-                        ax.axhline(x["J"], color=S.NEUTRAL, lw=0.8, ls=":", zorder=1)
-            if b["J"] <= 1.5 * yhi:
-                ax.axhline(b["J"], color=S.NEUTRAL, lw=1.0, ls=(0, (6, 2)), zorder=1, label="all on-demand (failure-free)")
-                if pd.notna(b["J_lo"]) and pd.notna(b["J_hi"]) and math.isfinite(b["J_lo"]) and math.isfinite(b["J_hi"]):
-                    ax.axhspan(b["J_lo"], b["J_hi"], color=S.NEUTRAL, alpha=0.10, lw=0, zorder=0)
-                    yhi = max(yhi, float(b["J_hi"]) + pad)
-                    ylo = min(ylo, float(b["J_lo"]) - pad)
+            refs = od_feas.sort_values(["J_sel", "cell"])
+            od_all_info = [_env_point_record(x) for _, x in refs.iterrows()]
+            od_info = od_all_info[0]
+            plot_tables[f"slice{j}_reference"] = refs
+            if len(refs) > 1:
+                notes.append(f"{len(refs)} all-on-demand references (one per failure-free cell); ratios use each point's own")
+            for i, (_, ref) in enumerate(refs.iterrows()):
+                lo, hi = ref["J_min"], ref["J_max"]
+                label = "all on-demand (failure-free)" if i == 0 else None
+                if lo > 1.5 * yhi:
+                    value = f"{lo:.4g}–{hi:.4g}" if ref["n_tied"] > 1 else f"{lo:.4g}"
+                    ax.annotate(f"all on-demand: {value} ↑", xy=(0.97, 0.97 - 0.07 * i),
+                                xycoords="axes fraction", ha="right", va="top", fontsize=6, color=S.INK_2)
+                    notes.append(f"all-on-demand J {value} is off-scale (annotated)")
+                    continue
+                if ref["n_tied"] > 1:
+                    ax.axhspan(lo, hi, color=S.NEUTRAL, alpha=0.20, lw=0, zorder=1, label=label)
+                    for endpoint in sorted({lo, hi}):
+                        ax.axhline(endpoint, color=S.NEUTRAL, lw=0.8, ls=":", zorder=1)
                 else:
-                    yhi = max(yhi, float(b["J"]) + pad)
-                    ylo = min(ylo, float(b["J"]) - pad)
-            else:
-                ax.annotate(f"all on-demand: {b['J']:.4g} ↑",
-                            xy=(0.97, 0.97), xycoords="axes fraction", ha="right", va="top", fontsize=6, color=S.INK_2)
-                notes.append(f"all-on-demand J = {b['J']:.4g} is off-scale (annotated)")
+                    ax.axhline(ref["J"], color=S.NEUTRAL, lw=1.0, ls=":" if i else "--", zorder=1, label=label)
+                    if np.isfinite(ref["J_lo"]) and np.isfinite(ref["J_hi"]):
+                        lo, hi = ref["J_lo"], ref["J_hi"]
+                        ax.axhspan(lo, hi, color=S.NEUTRAL, alpha=0.10, lw=0, zorder=0)
+                yhi, ylo = max(yhi, hi + pad), min(ylo, lo - pad)
         elif len(od_cand) and not od_cand["feasible"].any():
             notes.append(f"no all-on-demand candidate satisfied Q ≥ {ctx.q_min:g} on selection reps")
         elif len(od_cand):
@@ -260,7 +266,7 @@ def f1(ctx: Context, out_dir: Path, *, data: pd.DataFrame = None) -> dict:
         n_dir = int(len(sp))
         n_us = int(sp["usable"].fillna(False).astype(bool).sum())
         n_infeas = int((~sp_all["feasible"]).sum())
-        n_no_ho = int((sp_all["feasible"] & sp_all["J"].isna()).sum())
+        n_no_ho = int((sp_all["feasible"] & ~(np.isfinite(sp_all["J_min"]) & np.isfinite(sp_all["J_max"]))).sum())
         n_fam = int(sp["envelope_family"].nunique())
         st_panel = "ok" if n_us == n_dir and n_dir >= 2 * n_fam and n_infeas == 0 and n_no_ho == 0 else "partial"
         if n_us < n_dir:
@@ -323,14 +329,12 @@ def _cA_cF(ctx: Context, cell: str, reg: pd.DataFrame, t: pd.DataFrame) -> tuple
         return _set(r["c_A"]), _set(r["c_F"]), "regret estimator (selection reps)"
     # fallback on shown (ranked) rows: c_F = argmin J s.t. Q ≥ q_min here; c_A = same on failure-free rows of these
     # candidates. Oracle policies are a reference only: never c_A or c_F.
-    from ..coverage import TIE_REL
-
     def tied(f: pd.DataFrame) -> List[str]:
         f = f[np.isfinite(f["J"].astype(float))]
         if not len(f):
             return []
         m = float(f["J"].min())
-        return sorted(f.loc[f["J"] <= m + TIE_REL * abs(m), "cand"])
+        return sorted(f.loc[f["J"] == m, "cand"])
 
     sel = t[~t["oracle"].astype(bool)] if "oracle" in t else t
     cF = tied(sel[(sel["Q"] >= ctx.q_min)])
@@ -467,8 +471,18 @@ def f2(ctx: Context, out_dir: Path, *, data: pd.DataFrame = None) -> dict:
                 continue
             g = g.sort_values("burstiness")
             col = S.CATEGORICAL[i % len(S.CATEGORICAL)]
-            _err(ax, g["burstiness"], g["regret_value"], g["regret_lo"], g["regret_hi"], fmt="o-", color=col, ms=4, lw=1.0,
-                 label=f"h = {h:g}")
+            label = f"h = {h:g}"
+            points = g[g["regret_value"].notna()]
+            tied = g[g["regret_value"].isna()]
+            if len(points):
+                # NaNs at tied cells leave gaps in the point-estimate curve.
+                _err(ax, g["burstiness"], g["regret_value"], g["regret_lo"], g["regret_hi"],
+                     fmt="o-", color=col, ms=4, lw=1.0, label=label)
+            if len(tied):
+                ax.vlines(tied["burstiness"], tied["regret_min"], tied["regret_max"], color=col,
+                          lw=2.0, label=label if points.empty else None)
+                for endpoint in ("regret_min", "regret_max"):
+                    ax.plot(tied["burstiness"], tied[endpoint], "_", color=col, ms=8)
         ax.axhline(0, color=S.NEUTRAL, lw=0.8)
         ax.set_xlabel("burstiness B = P(another loss within ±120 s | loss)")
         ax.set_ylabel("regret ($ per SLO unit)")
@@ -509,16 +523,23 @@ def _front_family_panel(ctx: Context, ax, cells) -> tuple:
     if not cells:
         S.insufficient(ax, "no direct cell", f"({letter}) fronts by requirement")
         return _none("no direct cell"), pd.DataFrame()
-    all_rows, _ = ctx.rows("long_horizon")
-    fam, rows, cell = pd.DataFrame(), all_rows.iloc[:0], None
+    df = C.ledger_frame(ctx)
+    fam, cell = pd.DataFrame(), None
+    slos = P.slo_names(df)
     for c in reversed(cells):
-        r = all_rows[all_rows["cell"] == c]
-        slos = P.slo_names(r)
-        reqs = [P.Requirement(s, ctx.q_min, lat) for s in slos for lat in ("ttft_p99", "e2e_p99")]
-        f = P.front_family(P.pooled_rows(r, "cand"), reqs)
-        if len(f) and f["pareto"].any():
-            fam, rows, cell = f, r, c
-            break
+        fronts = []
+        for slo in slos:
+            cov = C.cell_coverage(ctx, c, "heldout", slo=slo)
+            if cov.row_positions:
+                rows = df.iloc[cov.row_positions]
+                pooled = P.pooled_rows(rows, "cand", slos=[slo])
+                reqs = [P.Requirement(slo, ctx.q_min, lat) for lat in ("ttft_p99", "e2e_p99")]
+                fronts.append(P.front_family(pooled, reqs))
+        if fronts:
+            f = pd.concat(fronts, ignore_index=True)
+            if f["pareto"].any():
+                fam, cell = f, c
+                break
     if cell is None:
         S.insufficient(ax, f"no feasible candidate (Q ≥ {ctx.q_min:g}) for any requirement vector", f"({letter}) fronts by requirement")
         return _none("no feasible candidate"), fam
@@ -535,13 +556,13 @@ def _front_family_panel(ctx: Context, ax, cells) -> tuple:
     ax.set_xlabel("$ / SLO-satisfying unit (under each L)")
     ax.set_ylabel("latency quantile (s)")
     ax.legend(fontsize=5, loc="best")
-    h = rows["hazard"].iloc[0] if len(rows) else math.nan
+    h = df.loc[(df["cell"] == cell) & (df["eff_mode"] == "long_horizon"), "hazard"].iloc[0]
     ax.set_title(f"({letter}) fronts by requirement, h = {h:g}", loc="left")
-    n = int(fam["requirement"].nunique())
-    per = fam.groupby("requirement")["pareto"].sum()
-    if per.min() >= 1:
+    n = 2 * len(slos)
+    feasible = fam.loc[fam["pareto"], "requirement"].nunique()
+    if feasible == n:
         return _ok(f"{n} requirement vectors", cell=cell), fam
-    return _partial(f"{int((per == 0).sum())} of {n} requirement vectors infeasible", cell=cell), fam
+    return _partial(f"{n - feasible} of {n} requirement vectors have no complete feasible candidate", cell=cell), fam
 
 
 # ============================================================================== F3

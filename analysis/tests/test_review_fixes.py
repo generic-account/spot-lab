@@ -369,3 +369,205 @@ def test_review_brief_outputs_are_labelled_exploratory(tmp_path, monkeypatch):
     B.save_labelled(fig, "p2_test")
     plt.close(fig)
     assert any("EXPLORATORY" in t for t in seen["p2_test"])
+
+
+def test_round3_pareto_uses_only_the_validated_run(tmp_path):
+    def add_stale(rows):
+        correct = next(r for r in rows if r["meta_candidate_key"] == "b" and r["rep"] == 2)
+        stale = lrow("b", 2, "long_horizon", 900.0, "E10", 10.0, "FF", n_slo=100, ttft=7.0,
+                     planner_key="stale", trace_file="good", process_name="trace", h_declared=10.0)
+        rows.insert(rows.index(correct), stale)
+
+    expected = _join_case(tmp_path / "clean", lambda rows: None)
+    result = _join_case(tmp_path / "stale", add_stale)
+    pd.testing.assert_series_equal(result.loc["b"], expected.loc["b"])
+
+
+@pytest.mark.parametrize("no_heldout", [False, True])
+def test_round3_f2_panel_f_requires_complete_heldout_rows(tmp_path, no_heldout):
+    from analysis.figures import figs as F
+
+    rows = _pareto_rows(LH3)
+    for row in rows:
+        if row["mode"] == "long_horizon" and row["split"] == "heldout":
+            if no_heldout or (row["meta_cell"] == "E10" and row["meta_candidate_key"] == "b" and row["rep"] == 3):
+                row["status"] = "timeout"
+    runs = [(m, cell, c, r) for c in LH3 for r in REPS
+            for m, cell in (("failure_free", "FF"), ("long_horizon", "E3"), ("long_horizon", "E10"))]
+    plan = write_plan(tmp_path / "plan", runs, [E3, E10], {c: cand_attrs() for c in LH3})
+    panel = F.f2(ctx_of(rows, plan), tmp_path)["panels"]["f"]
+    table = pd.read_csv(tmp_path / "f2_regret_pareto.csv")
+    family = table[table["panel"] == "requirements"]
+    if no_heldout:
+        assert family.empty and panel["status"] == "insufficient"
+    else:
+        assert panel["cell"] == "E10" and set(family["cand"]) == {"a", "c"}
+
+
+@pytest.mark.parametrize("estimator", ["f1", "regret"])
+def test_round3_nan_tied_member_invalidates_heldout_ranges(tmp_path, estimator):
+    rows = [lrow(c, r, "failure_free", 100.0, "FF") for c in "ab" for r in REPS]
+    rows += [lrow(c, r, "long_horizon", 200.0, "E10", 10.0, "FF",
+                  n_slo=0 if c == "b" and r >= N_SEL else 1000) for c in "ab" for r in REPS]
+    runs = [(row["mode"], row["meta_cell"], row["meta_candidate_key"], row["rep"]) for row in rows]
+    plan = PlanIndex.load(write_plan(tmp_path / "plan", runs, [E10], {c: cand_attrs() for c in "ab"}))
+    df = pd.DataFrame(rows)
+    if estimator == "f1":
+        point = E.f1_envelope(df, SLO, 0.95, plan=plan).iloc[0]
+        assert point["chosen"] == "a;b" and point["range_status"].startswith("undefined")
+        assert pd.isna(point[["J_min", "J_max", "premium_min", "premium_max"]]).all()
+        return
+    regret = E.regret(df, "E10", SLO, 0.95, plan=plan, resamples=20).as_dict()
+    assert regret["c_A"] == regret["c_F"] == "a;b"
+    assert regret["regret_range_status"].startswith("undefined")
+    for key in ("regret_min", "regret_max", "J_heldout_cA_min", "J_heldout_cA_max"):
+        assert math.isnan(regret[key])
+
+
+@pytest.mark.parametrize("fields", [{"process_name": None}, {"h_declared": math.nan}])
+def test_round3_plan_join_requires_declared_draw_metadata(tmp_path, fields):
+    t = _join_case(tmp_path, lambda rows: _set(rows, "b", 2, **fields))
+    assert t.loc["a", "complete"] and not t.loc["b", "complete"]
+    assert next(iter(fields)) in t.loc["b", "excluded_reason"]
+
+
+def test_round3_plan_join_rejects_unreadable_planned_toml(tmp_path):
+    rows = [lrow("a", r, "long_horizon", 100.0, "E10", 10.0, "FF",
+                 trace_file="good", process_name="trace", h_declared=10.0) for r in REPS]
+    runs = [("long_horizon", "E10", "a", r) for r in REPS]
+    path = write_plan(tmp_path / "plan", runs, [E10], {"a": cand_attrs()},
+                      toml={("long_horizon", "E10"): PLANNED_TOML})
+    (path / "runs" / f"{pkey('long_horizon', 'E10', 'a', 2)}.toml").unlink()
+    t = E.pooled_table(pd.DataFrame(rows), "E10", SLO, plan=PlanIndex.load(path))
+    assert not t["complete"].iloc[0] and "TOML" in t["excluded_reason"].iloc[0]
+
+
+@pytest.mark.parametrize("figure", ["f1", "f2"])
+def test_round3_f1_and_f2_draw_tied_ranges(tmp_path, monkeypatch, figure):
+    from matplotlib.collections import LineCollection
+    from analysis.figures import figs as F
+
+    attrs = {c: cand_attrs(spot=float(c in "ab")) for c in ("a", "b", "od1", "od2")}
+    rows = [lrow(c, r, "failure_free", 100.0 if c in "ab" else (200.0 if r < N_SEL else cost), "FF",
+                 aggregated_spot_fraction=attrs[c]["aggregated_spot_fraction"])
+            for c, cost in (("a", 100), ("b", 100), ("od1", 170), ("od2", 240)) for r in REPS]
+    cells = [E10, dict(E10, key="E10b")]
+    rows += [lrow(c, r, "long_horizon", 150.0 if r < N_SEL else cost, cell["key"], 10.0, "FF", meta_B=B)
+             for cell, B in zip(cells, (0.1, 0.3)) for c, cost in (("a", 160), ("b", 200)) for r in REPS]
+    runs = [(r["mode"], r["meta_cell"], r["meta_candidate_key"], r["rep"]) for r in rows]
+    plan = write_plan(tmp_path / "plan", runs, cells, attrs)
+    ctx = ctx_of(rows, plan)
+    charts = {}
+    finish = F._finish
+
+    def capture(ctx, fig, out, name, *args, **kwargs):
+        charts[name] = fig.axes
+        return finish(ctx, fig, out, name, *args, **kwargs)
+
+    monkeypatch.setattr(F, "_finish", capture)
+    if figure == "f1":
+        p1 = F.f1(ctx, tmp_path)["panels"]["slice0"]
+        ref = p1["all_on_demand"]
+        assert ref["chosen"] == "od1;od2" and ref["J"] is None
+        assert [ref["J_min"], ref["J_max"]] == pytest.approx([0.17, 0.24])
+        assert p1["n_no_heldout"] == 0
+        ax = charts["f1_breakeven"][0]
+        assert any(np.allclose(p.get_ydata(), [0.24, 0.24]) for p in ax.lines if len(p.get_ydata()) == 2)
+        return
+    p2 = F.f2(ctx, tmp_path)["panels"]["c"]
+    assert p2["status"] == "ok"
+    axc = charts["f2_regret_pareto"][2]
+    segments = [s for coll in axc.collections if isinstance(coll, LineCollection) for s in coll.get_segments() if len(s)]
+    assert len(segments) == 2
+    for segment, B in zip(segments, (0.1, 0.3)):
+        assert segment[:, 0] == pytest.approx([B, B])
+        assert segment[:, 1] == pytest.approx([-0.04, 0.04])
+
+
+@pytest.mark.parametrize("failed_rows_recorded", [True, False])
+def test_round3_csv_preserves_all_failed_planned_cell_and_both_variants(tmp_path, monkeypatch, failed_rows_recorded):
+    variants = {"a": "", "b": "fp8"}
+    rows = [lrow(c, r, "failure_free", 100.0, "FF", variant=v) for c, v in variants.items() for r in REPS]
+    rows += [lrow(c, r, "long_horizon", 100.0, "E10", 10.0, "FF", variant=v, status="timeout")
+             for c, v in variants.items() for r in REPS]
+    runs = [(r["mode"], r["meta_cell"], r["meta_candidate_key"], r["rep"]) for r in rows]
+    plan = write_plan(tmp_path / "plan", runs, [E10], {c: cand_attrs(variant=v) for c, v in variants.items()})
+    if not failed_rows_recorded:
+        rows = [row for row in rows if row["mode"] == "failure_free"]
+    _, out = _report(tmp_path, monkeypatch, rows, plan)
+    for name in ("regret", "regret_by_variant", "pareto"):
+        table = pd.read_csv(out / f"{name}.csv")
+        assert set(zip(table["cell"], table["variant"])) == {("E10", "default"), ("E10", "fp8")}
+    reason = "timeout" if failed_rows_recorded else "missing"
+    assert not table["complete"].any() and table["excluded_reason"].str.contains(reason).all()
+
+
+@pytest.mark.parametrize("mutation", [{"cost": 90.0}, {"rep_seed": "s9"}, {"rep_seed": None}])
+def test_round3_f3_rejects_same_key_conflicts_and_unverifiable_draws(tmp_path, mutation):
+    rows = _ec_rows()
+    if mutation == {"rep_seed": None}:
+        rows[0].update(mutation)
+        reason = "rep_seed"
+    else:
+        rows.append(dict(rows[0], **mutation))
+        reason = "conflicting"
+    p = _ec(rows, (tmp_path / "plan", EC_CELLS))
+    assert p.empty and reason in p.attrs["excluded"][0]["reason"]
+
+
+@pytest.mark.parametrize("tied_F", [False, True])
+def test_round3_first_order_regret_reports_sets_and_heldout_ranges(tied_F):
+    from analysis.tests.test_estimators import SLO as fo_slo, _fo_ledger
+
+    df = _fo_ledger({"a": 40.0, "b": 10.0}, {"a": 100.0, "b": 100.0})
+    if tied_F:
+        same_cost = (df["meta_candidate_key"] == "a") & (df["arm"] == "event") & (df["split"] == "selection")
+        df.loc[same_cost, "cost"] = 60.0
+    cell = {"key": "E", "ff_cell": "FF", "ec_cell": "EC"}
+    result = E.first_order_regret(df, cell, lambda c, cl: {1: 1.0 / 86400.0}, fo_slo, 0.9, resamples=20)
+    d = result.as_dict()
+    assert result.c_A is None and d["c_A"] == "a;b"
+    assert d["c_F"] == ("a;b" if tied_F else "b")
+    assert math.isnan(d["regret_value"])
+    assert d["p_differ"] == 0.0
+    assert d["regret_min"] == pytest.approx((-30.0 if tied_F else 0.0) / 990.0)
+    assert d["regret_max"] == pytest.approx(30.0 / 990.0)
+    assert [d["J_heldout_cA_min"], d["J_heldout_cA_max"]] == pytest.approx([110 / 990, 140 / 990])
+
+    missing = ((df["meta_candidate_key"] == "a") & (df["arm"] == "event") &
+               (df["split"] == "heldout") & (df["t0_index"] == 3))
+    d = E.first_order_regret(df[~missing], cell, lambda c, cl: {1: 1.0 / 86400.0}, fo_slo, 0.9).as_dict()
+    assert d["c_A"] == "a;b" and d["regret_range_status"].startswith("undefined")
+    assert math.isnan(d["regret_min"]) and math.isnan(d["regret_max"])
+
+
+
+def test_round3_first_order_regret_requires_planned_heldout_event_arms(tmp_path):
+    from analysis.tests.test_estimators import SLO as fo_slo, _fo_ledger
+
+    df = _fo_ledger({"a": 40.0, "b": 10.0}, {"a": 100.0, "b": 100.0})
+    cell = {"key": "E", "ff_cell": "FF", "ec_cell": "EC"}
+    ff = df[df["mode"] == "failure_free"]
+    runs = [("failure_free", "FF", c, r) for c, r in zip(ff["meta_candidate_key"], ff["rep"])]
+    path = write_plan(tmp_path / "plan", runs, [cell], {c: cand_attrs() for c in "ab"})
+    df["rep_seed"] = df["rep"].map(lambda r: f"s{r}")
+    df["planner_key"] = pd.Series(index=df.index, dtype=object)
+    with (path / "plan.jsonl").open("a") as file:
+        for i, row in df.iterrows():
+            c, r = row["meta_candidate_key"], row["rep"]
+            if row["mode"] == "failure_free":
+                df.at[i, "planner_key"] = pkey("failure_free", "FF", c, r)
+                continue
+            key = f"{row['pair_id']}-{row['arm']}"
+            df.at[i, "planner_key"] = key
+            meta = {"mode": "event_conditioned", "cell": "EC", "candidate_key": c, "split": row["split"],
+                    "pair": {"pair_id": row["pair_id"], "arm": row["arm"]}}
+            file.write(json.dumps(dict(planner_key=key, status="planned", meta=meta)) + "\n")
+    plan = PlanIndex.load(path)
+    rk = lambda c, cl: {1: 1.0 / 86400.0}
+    full = E.first_order_regret(df, cell, rk, fo_slo, 0.9, plan=plan, resamples=20)
+    assert full.range_status == "ok" and full.set_A == ["a", "b"]
+    missing = df["split"].eq("heldout") & df["t0_index"].eq(3)
+    result = E.first_order_regret(df[~missing], cell, rk, fo_slo, 0.9, plan=plan, resamples=20)
+    assert result.set_A == ["a", "b"] and "incomplete" in result.range_status
+    assert all(math.isnan(v) for v in result.regret_range())

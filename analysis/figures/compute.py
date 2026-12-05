@@ -98,7 +98,7 @@ def universe(ctx: Context, cell: str) -> Optional[set]:
     return plan.universe(cell, variant_of=variant_mapper(df, plan), variant=ctx.variant, df=df)
 
 
-def cell_coverage(ctx: Context, cell: str, split: str, cands=None):
+def cell_coverage(ctx: Context, cell: str, split: str, cands=None, *, slo=None):
     """`coverage.complete_per_rep` of the long-horizon rows of ``cell`` on ``split`` over the
     planned universe (or ``cands``; without a plan: the candidates observed at the cell)."""
     from ..coverage import complete_per_rep
@@ -109,7 +109,7 @@ def cell_coverage(ctx: Context, cell: str, split: str, cands=None):
         cands = u if u is not None else set(df.loc[(df["mode"] == "long_horizon") & (df["meta_cell"] == cell), "cand"])
     plan = ctx.plan_index
     ffc = plan.ff_cell(cell) if plan is not None else None
-    return complete_per_rep(df, "long_horizon", cell, cands, split, ctx.slo, plan=plan if plan and cell in plan.cells else None,
+    return complete_per_rep(df, "long_horizon", cell, cands, split, slo or ctx.slo, plan=plan if plan and cell in plan.cells else None,
                             ff_cell=ffc)
 
 
@@ -198,6 +198,15 @@ def cand_cell_table(ctx: Context, rows: pd.DataFrame, estimator: str) -> pd.Data
 def direct(ctx: Context) -> Tuple[pd.DataFrame, str]:
     def f():
         rows, split = ctx.rows("long_horizon")
+        if split == "heldout" and ctx.slo is not None:
+            df = ledger_frame(ctx)
+            validated = []
+            for cell, group in rows.groupby("cell"):
+                cov = cell_coverage(ctx, cell, split, cands=set(group["cand"]))
+                validated.append(df.iloc[cov.row_positions])
+                # Keep incomplete candidates visible for the exclusion records.
+                validated.append(group[group["cand"].isin(cov.incomplete)])
+            rows = pd.concat(validated, ignore_index=True)
         return _flag_complete(ctx, cand_cell_table(ctx, rows, "direct"), split), split
     return _cached(ctx, "direct", f)
 
@@ -544,6 +553,8 @@ def pairs(ctx: Context) -> pd.DataFrame:
     are deduplicated; the base must share the event's draw identity (rep, split, seed). An event
     with no base, conflicting bases or a mismatched draw is not paired; ``.attrs["excluded"]``
     lists it with the reason (review of the audit fixes: nothing is dropped silently)."""
+    from ..coverage import _s
+
     excluded: List[dict] = []
     empty = pd.DataFrame()
     empty.attrs["excluded"] = excluded
@@ -556,7 +567,9 @@ def pairs(ctx: Context) -> pd.DataFrame:
     base_of = _base_cell_of(ctx)
     bases = ec[ec["arm"] == "base"]
     run_key = next((k for k in ("planner_key", "run_id", "run_dir") if k in ec.columns), None)
-    draw = [k for k in ("rep", "split", "rep_seed") if k in ec.columns]
+    draw = ["rep", "split", "rep_seed"]
+    operands = ["cost", "n_counted", n_col, "hist_ttft", "hist_max_gap", "hist_e2e"]
+    comparison = [k for k in draw + operands + ["cell", "k", "t0_index"] if k in ec.columns]
     out = []
     for _, e in ec[ec["arm"] == "event"].sort_values(["cell", "pair_id", "cand"]).iterrows():
         b = bases[(bases["pair_id"] == e["pair_id"]) & (bases["cand"] == e["cand"])]
@@ -564,16 +577,18 @@ def pairs(ctx: Context) -> pd.DataFrame:
         if bc is not None:
             b = b[b["cell"] == bc]
         if run_key is not None and len(b) > 1 and b[run_key].notna().all():
-            b = b.drop_duplicates(subset=[run_key])
+            b = b.drop_duplicates(subset=[run_key, *comparison])
         why = None
         if len(b) == 0:
             why = "no base arm" + (f" in base cell {bc}" if bc is not None else "")
         elif len(b) > 1:
-            why = f"{len(b)} conflicting base arms (distinct run keys)"
+            why = f"{len(b)} conflicting base arms"
         else:
-            bad = [k for k in draw if pd.notna(e.get(k)) and pd.notna(b.iloc[0].get(k)) and str(e[k]) != str(b.iloc[0][k])]
+            base = b.iloc[0]
+            bad = [k for k in draw if _s(e.get(k)) is None or _s(e.get(k)) != _s(base.get(k))]
             if bad:
-                why = "base draw differs from the event's: " + ", ".join(f"{k} {b.iloc[0][k]} != {e[k]}" for k in bad)
+                why = "base draw differs from the event's: " + ", ".join(
+                    f"{k} (base={base.get(k)}, event={e.get(k)})" for k in bad)
         if why is not None:
             excluded.append({"pair_id": str(e["pair_id"]), "cand": str(e["cand"]), "cell": str(e["cell"]),
                              "k": int(e["k"]) if pd.notna(e.get("k")) else None, "reason": why})
