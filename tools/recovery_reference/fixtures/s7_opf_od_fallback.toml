@@ -1,0 +1,69 @@
+# Recovery-gate scenario "s7_opf_od_fallback": OPF at the notice; spot refused (1000 s window), on-demand fallback
+# Written by tools/recovery_reference/scenarios.py.
+schema = "run.v2"
+experiment = "recovery-gate"
+mode = "long_horizon"
+rep = 1
+seed_base = 7
+provider = "providers/aws.toml"
+zone = "us-east-1a"
+
+[engine]
+model = "catalog/models/llama-3.1-8b-instruct.toml"
+hardware = "h100"
+kv_blocks = 20000
+[engine.scheduler]
+max_num_batched_tokens = 8192
+max_num_seqs = 64
+enable_chunked_prefill = true
+block_size = 64
+policy = "fcfs"
+
+[workload]
+file = "tools/recovery_reference/fixtures/rg.jsonl"
+form = "request"
+composition = { op = "replay" }
+
+[windows]
+t_warm_s = 0
+t_end_s = 600
+
+[[slo]]
+name = "interactive"
+ttft = { a_s = 2.0, b_s_per_input_token = 1e-4 }
+tpot_max_s = 0.1
+max_gap_g_s = 2.0
+
+[timeouts]
+t_abandon_s = 600
+
+[candidate]
+policy = "overprovision_fallback"
+replace_at = "notice"
+[candidate.aggregated]
+instance_type = "p5.48xlarge"
+tp = 8
+replicas = 3
+spot_fraction = 0.34
+
+[lifecycle]
+pending_s = 15
+boot_s = 10
+init_s = 5
+promotion_latency_s = 5
+
+[network]
+deser_gbps = 1000
+deser_gbps_per_gpu = 1000
+parallel_streams = 100
+weight_source = { per_client_gbps = 16, aggregate_gbps = "inf" }
+
+[runs]
+artifacts = { requests = "full", flows = "full" }
+
+[environment]
+victim = "fraction"
+notice = { lead_s = 120 }
+discount = 0.6
+availability = "windowed"
+process = { name = "scripted", events = [ { event_id = 5, t_s = 100.0, pool = "p5.48xlarge|us-east-1a|spot", severity = { kind = "fraction", value = 1.0 }, unavailable_s = 1000.0 } ] }
