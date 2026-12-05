@@ -710,6 +710,8 @@ reduction_rules = [{ keep_first = "headroom", n = 2 }, { fix = "variant", value 
   The planner pins all three inputs separately in run.v3, using the billed
   clock from the metadata. An explicit `quantize` must agree with that
   clock. Coverage applies to every spot pool in the planned pool universe.
+  The metadata `provider` must match `name` in the cell's provider TOML.
+  The planner reports `price_provider_mismatch` when these names differ.
   The planner fails on `price_pool_missing`, `price_no_predecessor`,
   `price_az_unmapped`, `price_no_admissible_start` and `price_window_uncovered`.
 - **Price windows and controls.** Use offset-aware `start_utc` and

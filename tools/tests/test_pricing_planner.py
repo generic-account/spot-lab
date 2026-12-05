@@ -126,6 +126,20 @@ def test_pricing_planning_errors(tmp_path, code):
         P.plan(experiment, _opts(tmp_path / "plan", zone=zone))
 
 
+@pytest.mark.parametrize("model", ["trace", "pool_constant"])
+def test_price_evidence_provider_must_match_cell(tmp_path, binary, model):
+    meta = json.loads(Path(str(PRICES) + ".meta.json").read_text())
+    meta["provider"] = "other_cloud"
+    meta_path = tmp_path / "meta.json"
+    meta_path.write_text(json.dumps(meta))
+    declaration = price_declaration(model, meta=str(meta_path))
+    if model == "pool_constant":
+        declaration.update(start_utc="2026-11-01T00:30:00Z", end_utc="2026-11-01T02:00:00Z")
+    experiment = set_pricing(_fail_spec(tmp_path), declaration)
+    with pytest.raises(P.PlanError, match=r"^price_provider_mismatch: .*'other_cloud'.*'aws'"):
+        P.plan(experiment, _opts(tmp_path / "plan", spotlab_bin=binary))
+
+
 def test_adjacent_coverage_cannot_span_one_run(tmp_path):
     coverage = json.loads(Path(str(PRICES) + ".coverage.json").read_text())
     coverage["coverage"][0]["intervals"] = [
