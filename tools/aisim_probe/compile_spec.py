@@ -36,6 +36,21 @@ import sys
 from pathlib import Path
 
 
+def runtime_spec_bytes(spec: bytes) -> bytes:
+    """The runtime artifact bytes of a compiled spec: ``engine.systems_path`` cleared, encoded
+    as ``compile_spec`` writes it (non-CP specs). Coverage digests hash these bytes, so a probe
+    compiled with an explicit systems root (AIC mode) names the same ``<sha16>.bin`` that
+    ``compile_spec`` stages. Specs without a systems_path come back unchanged."""
+    import aisim_core
+    from aisim_core import _native
+
+    decoded = json.loads(_native.engine_spec_json_from_bincode(bytes(spec)))
+    if decoded["engine"].get("systems_path") is None:
+        return bytes(spec)
+    decoded["engine"]["systems_path"] = None
+    return bytes(aisim_core.engine_spec_bincode_from_json(json.dumps(decoded)))
+
+
 def compile_spec(
     model: str,
     system: str,

@@ -81,7 +81,11 @@ def install_fake_aisim(monkeypatch, tmp_path: Path, *, fail_isl_above=None, comp
 
     core = ModuleType("aisim_core")
     core.__file__ = str(pkg / "__init__.py")
-    core.engine_spec_bincode_from_json = str.encode
+    # Canonical (sorted-key) JSON stands in for bincode: re-encoding a decoded spec is byte-stable.
+    core.engine_spec_bincode_from_json = lambda s: json.dumps(json.loads(s), sort_keys=True).encode()
+    native = ModuleType("aisim_core._native")
+    native.engine_spec_json_from_bincode = bytes.decode
+    core._native = native
     sdk = ModuleType("aisim_core.sdk")
     engine = ModuleType("aisim_core.sdk.engine")
     perf = ModuleType("aisim_core.sdk.perf_database")
@@ -143,7 +147,7 @@ def install_fake_aisim(monkeypatch, tmp_path: Path, *, fail_isl_above=None, comp
 
     engine.compile_engine = compile_engine
     engine.EngineHandle = EngineHandle
-    for name, mod in (("aisim_core", core), ("aisim_core.sdk", sdk), ("aisim_core.sdk.engine", engine),
+    for name, mod in (("aisim_core", core), ("aisim_core._native", native), ("aisim_core.sdk", sdk), ("aisim_core.sdk.engine", engine),
                       ("aisim_core.sdk.perf_database", perf), ("aisim", aisim), ("aisim.capacity", capacity)):
         monkeypatch.setitem(sys.modules, name, mod)
     return calls
@@ -346,6 +350,70 @@ def test_driver_resumes_and_rejects_foreign_rows(ppcov, tmp_path):
     part.write_text(part.read_text() + json.dumps(row) + "\n")
     with pytest.raises(ValueError, match="not a PP-stage record"):
         ppcov.write_report(out)
+
+
+def assert_planner_loads_every_alias(coverage: Path, timing_dir: Path) -> int:
+    """Every usable tuple pp_coverage.json advertises resolves as the planner resolves it
+    (plan/run_config.py: <timing-dir>/<spec_sha>.bin), and the file is that digest's spec."""
+    from tools.planner import catalog
+
+    tuples = [t for t in catalog.load_coverage([coverage]) if t.usable]
+    assert tuples
+    for t in tuples:
+        assert t.spec_sha, (t.label, t.gpu, t.tp)
+        alias = timing_dir / f"{t.spec_sha}.bin"
+        assert alias.is_file(), f"{t.label} {t.gpu} tp{t.tp}: {alias} missing"
+        assert hashlib.sha256(alias.read_bytes()).hexdigest()[:16] == t.spec_sha, alias
+    return len(tuples)
+
+
+def test_rerun_with_specs_stages_rows_evaluated_without(ppcov, tmp_path):
+    from tools.aisim_probe.compile_spec import compile_spec
+
+    out, specs = tmp_path / "cov", tmp_path / "specs"
+    rows = ppcov.run(out)
+    assert all("runtime_spec" not in r for r in rows) and not specs.exists()
+    calls = []
+    rows = ppcov.run(out, specs=specs, evaluate=lambda *a, **k: calls.append(a), compile_fn=compile_spec)
+    assert calls == []  # tuples were not re-evaluated; only their artifacts were staged
+    assert all(r["runtime_spec"]["ok"] for r in rows if r["usable"]), [r.get("runtime_spec") for r in rows]
+    assert assert_planner_loads_every_alias(out / "pp_coverage.json", specs) == sum(r["usable"] for r in rows)
+    # Staged rows are left alone on the next run; a deleted alias is restaged.
+    before = (out / "parts-pp-pin" / "l40s.jsonl").read_text()
+    ppcov.run(out, specs=specs, compile_fn=lambda *a, **k: pytest.fail("restaged a staged row"))
+    assert (out / "parts-pp-pin" / "l40s.jsonl").read_text() == before
+    gone = specs / f"{rows[0]['compile']['probe_sha256_16']}.bin"
+    gone.unlink()
+    ppcov.run(out, specs=specs, compile_fn=compile_spec)
+    assert gone.is_file()
+
+
+def test_aic_mode_probe_digest_names_the_staged_runtime_spec(ppcov, monkeypatch, tmp_path):
+    """With an explicit systems root the probe compile embeds systems_path but compile_spec
+    clears it: the probe digest must hash the runtime bytes, or no alias would ever match."""
+    from tools.aisim_probe.compile_spec import compile_spec
+
+    monkeypatch.setattr(ppcov.COV, "systems_path", lambda: "/fake/aic/systems")
+    out, specs = tmp_path / "cov", tmp_path / "specs"
+    rows = ppcov.run(out, specs=specs, compile_fn=compile_spec)
+    assert all(r["runtime_spec"]["ok"] for r in rows if r["usable"]), [r.get("runtime_spec") for r in rows]
+    assert_planner_loads_every_alias(out / "pp_coverage.json", specs)
+    raw = sys.modules["aisim_core.sdk.engine"].compile_engine(
+        "fake/Dense-70B", "l40s", "vllm", "0.32.0", tp_size=1, kv_block_size=16, systems_path="/fake/aic/systems")
+    rec = next(r for r in rows if r["label"] == "dense-70b" and r["tp"] == 1)
+    assert hashlib.sha256(raw).hexdigest()[:16] != rec["compile"]["probe_sha256_16"]
+
+
+def test_installed_pp_coverage_aliases_load():
+    """The PP coverage this checkout (or a burst worker's staged inputs) carries: every alias it
+    advertises is staged next to it (tools/burst/inputs.txt lists them)."""
+    from tools.paths import data_root
+
+    data = data_root() / "data"
+    coverage = data / "coverage" / "pp_coverage.json"
+    if not coverage.is_file():
+        pytest.skip(f"{coverage} not installed")
+    assert_planner_loads_every_alias(coverage, data / "timing" / "specs")
 
 
 def test_stage_spec_refuses_digest_mismatch(ppcov, tmp_path):
