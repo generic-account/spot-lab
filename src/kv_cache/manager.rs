@@ -621,20 +621,12 @@ impl KVCacheManager {
         (in_path, held - in_path)
     }
 
-    /// SPOTLAB: pp.md §3.3 A4 (every P, legacy included). Path blocks in
-    /// `[held, target)` this request computed itself (at or past its
-    /// admission hits) that resolve to a block another request holds live.
-    /// vLLM V1 caches such a block as a duplicate and both physical
-    /// allocations stay in use, so the request takes one anonymous block per
-    /// duplicate.
-    fn dup_blocks(&self, r: &Radix, path: &Path, held: u32, target: u32, cached_tokens: u32) -> u32 {
-        let lo = held.max(cached_tokens / self.block_size.max(1));
-        let hi = target.min(path.blocks);
-        if lo >= hi {
-            return 0;
-        }
-        let (fresh, hits_on_free) = r.acquire_cost(self.worker, path, lo, hi);
-        (hi - lo).saturating_sub(fresh + hits_on_free)
+    /// SPOTLAB: pp.md §3.3 A4 (every P, legacy included). The first path
+    /// block a request computed itself: past its admission hits (or a
+    /// transferred context). Resident blocks from there on are duplicated,
+    /// not shared (vLLM V1 caches every computed copy).
+    fn own_from(&self, shared_tokens: u32) -> u32 {
+        shared_tokens / self.block_size.max(1)
     }
 
     /// For `request` grown to `total_tokens`: its in-path block target and
@@ -715,10 +707,15 @@ impl KVCacheManager {
         };
         // Path blocks not yet in the tree are fresh too.
         let missing = in_path_target.saturating_sub(path.blocks);
-        let (fresh, hits_on_free) = r.acquire_cost(self.worker, &path, in_path_held, path.blocks);
-        let dup = self.dup_blocks(&r, &path, in_path_held, in_path_target, cached_tokens);
-        let needed =
-            (fresh + hits_on_free + missing + anon_new + aux_new + dup).saturating_sub(anon_freed);
+        let (fresh, hits_on_free, extras) = r.acquire_cost_owned(
+            self.worker,
+            &path,
+            in_path_held,
+            path.blocks,
+            self.own_from(cached_tokens),
+        );
+        let needed = (fresh + hits_on_free + missing + anon_new + aux_new + extras)
+            .saturating_sub(anon_freed);
         let fits = r.free_blocks(self.worker) >= needed;
         if !fits {
             r.note_pin_stall(self.worker, needed);
@@ -822,26 +819,21 @@ impl KVCacheManager {
             request.kv_path.segs.clear();
             request.kv_path.blocks = 0;
         }
-        let dup = if reserve {
-            0
+        let own_from = if reserve {
+            u32::MAX
         } else {
-            self.dup_blocks(
-                &r,
-                &request.kv_path,
-                in_path_held,
-                in_path_target,
-                shared_tokens,
-            )
+            self.own_from(shared_tokens)
         };
-        let got = r.acquire(
+        let got = r.acquire_owned(
             self.worker,
             &request.kv_path,
             in_path_held,
             in_path_target,
-            anon_new + aux_new + dup,
+            anon_new + aux_new,
             publish,
             leader.as_deref(),
             false,
+            own_from,
         );
         let Some(got) = got else {
             if anon_freed > 0 {
@@ -865,7 +857,7 @@ impl KVCacheManager {
         let content_added = content_target.saturating_sub(held_total);
         request.kv_blocks.extend(content_added);
         request.kv_private = private;
-        request.kv_dup += dup;
+        request.kv_extras.extend_from_slice(&got.extras);
         request.aux_blocks.extend(aux_new);
         self.bytes_written += got.fresh_blocks as u64 * self.bytes_per_block;
         self.bytes_touched += (got.fresh_blocks + got.hits_on_free) as u64 * self.bytes_per_block;
@@ -935,16 +927,18 @@ impl KVCacheManager {
     /// before its beginning and what survives is always a prefix.
     pub fn free_request(&mut self, request: &mut Request) {
         let (in_path, anon) = self.content_hold_of(request);
-        let aux = request.aux_blocks.len() as u32 + request.kv_dup;
+        let aux = request.aux_blocks.len() as u32;
+        let extras = std::mem::take(&mut request.kv_extras);
         request.kv_blocks.clear();
         request.aux_blocks.clear();
-        request.kv_dup = 0;
-        if in_path + anon + aux == 0 {
+        if in_path + anon + aux == 0 && extras.is_empty() {
             request.kv_leaf = None;
             request.kv_private = 0;
             return;
         }
         let mut r = self.radix.lock().unwrap();
+        // SPOTLAB (A4): its duplicate copies join the free order first.
+        r.release_extras(self.worker, &extras);
         if in_path > 0 {
             if !Self::rebuild_request_path(&r, request, in_path) {
                 request.kv_path = r.resolve(&request.prompt_block_hashes[..in_path as usize]);
@@ -2218,6 +2212,8 @@ mod tests {
         for _ in 0..2 {
             let mut b = create_test_request("b", 32);
             b.prompt_block_hashes = vec![1, 2];
+            // Admitted with both blocks as hits (A4: else duplicates).
+            b.num_cached_tokens = 32;
             alloc(&mut m, &mut b, 32);
             free(&mut m, &mut b);
         }

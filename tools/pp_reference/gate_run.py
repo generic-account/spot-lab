@@ -554,6 +554,14 @@ def fixtures() -> list[dict]:
     add("fx_lru_single_block_eviction", _fx(P=2, cap=128, blocks=6, arrivals=[
         _a("Z", 0.0, 16, 1, prefix={"id": "p64", "len": 16}), _a("V", 100.0, 64, 1, prefix=p64),
         _a("N", 200.0, 48, 1), _a("W", 300.0, 65, 1, prefix=p64)]))
+    # §3.3 A4 / vLLM BlockHashToBlockMap: duplicate copies. A and B compute the same 16-token
+    # block in 10-token chunks (no hit at admission), so both copies are cached. A finishes
+    # (its copy is free, the first inserted); U recycles that block; C (prefix + 1 token)
+    # must still hit B's live copy (16 tokens), not miss because the hash was dropped.
+    p16 = {"id": "p16", "len": 16}
+    add("fx_duplicate_copy_survives", _fx(P=2, cap=64, thr=10, blocks=3, arrivals=[
+        _a("A", 0.0, 16, 1, prefix=p16), _a("B", 0.0, 16, 20, prefix=p16),
+        _a("U", 8.0, 10, 1), _a("C", 12.0, 17, 1, prefix=p16)]))
     # §8.4 closed form: single dependent decode, TPOT = P tau + (P-1) x
     for P, tau, x in ((2, 1.0, 0.25), (4, 0.5, 0.1), (3, 0.2, 0.7)):
         add(f"fx_closed_form_P{P}", _fx(P=P, cap=64, tau=tau,

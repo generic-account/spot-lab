@@ -10,7 +10,11 @@ Modelled on vLLM 0.32 V1 `BlockPool` / `KVCacheManager` for plain attention:
   scheduler does at schedule time for full blocks up to
   min(computed + scheduled, num_tokens) (§3.3 A4, `kv_cache_manager.py:604-616`);
 * a hit on a free cached block removes it from the free queue (touch);
-* `num_free` counts every block with no reference, cached or not.
+* `num_free` counts every block with no reference, cached or not;
+* duplicate copies (vLLM `BlockHashToBlockMap`): a full block computed by a
+  request whose hash is already cached is cached too, as another copy with its
+  own reference count and free-queue position. A lookup returns the first copy
+  inserted; evicting a copy removes only that block id from its hash.
 
 There are no pins (§3.3 A3): a preempted or cancelled request's blocks are freed
 immediately even with work in flight.
@@ -36,7 +40,7 @@ class KVManager:
     blocks: list[Block] = field(init=False)
     # Free queue: bid -> None, ordered head (next evicted) to tail.
     free: "OrderedDict[int, None]" = field(init=False)
-    cached: dict = field(init=False)  # hash -> bid
+    cached: dict = field(init=False)  # hash -> [bid, ...] in insertion order
 
     def __post_init__(self) -> None:
         if self.num_blocks <= 0 or self.block_size <= 0:
@@ -60,10 +64,10 @@ class KVManager:
             return []
         out = []
         for h in hashes:
-            bid = self.cached.get(h)
-            if bid is None:
+            copies = self.cached.get(h)
+            if not copies:
                 break
-            out.append(bid)
+            out.append(copies[0])
         return out
 
     def hits_in_free_queue(self, bids: list[int]) -> int:
@@ -85,8 +89,10 @@ class KVManager:
         for _ in range(n):
             bid, _ = self.free.popitem(last=False)
             blk = self.blocks[bid]
-            if blk.hash is not None:  # evict a reclaimable cached block
-                if self.cached.get(blk.hash) == bid:
+            if blk.hash is not None:  # evict a reclaimable cached block (this copy only)
+                copies = self.cached[blk.hash]
+                copies.remove(bid)
+                if not copies:
                     del self.cached[blk.hash]
                 blk.hash = None
             blk.ref = 1
@@ -113,22 +119,28 @@ class KVManager:
             self.free.move_to_end(b, last=False)
 
     def publish(self, bid: int, h) -> bool:
-        """Publish `h` for a full committed block. Returns True when newly cached."""
+        """Publish `h` for a full committed block. A hash already cached in another block
+        gains this block as a further copy (vLLM keeps every copy). Returns True when the
+        hash is newly cached (its first copy)."""
         if not self.prefix_caching:
             return False
         blk = self.blocks[bid]
         if blk.hash is not None:
             return False
-        if h in self.cached:  # duplicate content in another block: keep the first
-            return False
         blk.hash = h
-        self.cached[h] = bid
-        return True
+        copies = self.cached.setdefault(h, [])
+        copies.append(bid)
+        return len(copies) == 1
 
     # ---- audit ---------------------------------------------------------------
     def check(self) -> None:
         for blk in self.blocks:
             assert blk.ref >= 0
             assert (blk.ref == 0) == (blk.bid in self.free), blk
-        for h, b in self.cached.items():
-            assert self.blocks[b].hash == h
+        for h, copies in self.cached.items():
+            assert copies and len(set(copies)) == len(copies), (h, copies)
+            for b in copies:
+                assert self.blocks[b].hash == h
+        for blk in self.blocks:
+            if blk.hash is not None:
+                assert blk.bid in self.cached.get(blk.hash, ()), blk

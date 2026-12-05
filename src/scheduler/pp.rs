@@ -648,7 +648,7 @@ mod tests {
         let mut a = s.running()[0].clone();
         assert_eq!((a.request_id.as_str(), a.kv_private), ("a", 1));
         a.lose_worker(0.5);
-        let reset = (a.kv_private, a.kv_dup);
+        let reset = (a.kv_private, a.kv_extras.len());
         // The replay on a fresh worker holds and returns exactly its blocks
         // (with a stale count its first allocation skips the path refs).
         let mut s2 = pp_scheduler(|c| c.max_num_batched_tokens = 64, 100);
@@ -703,7 +703,7 @@ mod tests {
         let b1 = form_submit(&mut s, 0.0);
         assert_eq!(shape(&b1), vec![("a", 10, 10), ("b", 10, 10)]);
         assert_eq!(s.kv_cache_manager().num_free_blocks(), 100 - 4);
-        assert_eq!(s.running()[1].kv_dup, 1);
+        assert_eq!(s.running()[1].kv_extras.len(), 1);
         drain_serial(&mut s, 1.0);
         assert_eq!(s.kv_cache_manager().num_free_blocks(), 100);
     }
@@ -752,5 +752,167 @@ mod tests {
             assert!(r.tokens.is_empty() && r.progress.is_empty() && r.completed.is_empty());
         }
         assert_eq!(s.kv_cache_manager().num_free_blocks(), 100);
+    }
+
+    /// Codex review of fb3b089, item 3 (pp.md §3.3 A3 + A4): `x` (no
+    /// hashes, admitted first) grows across a block boundary while the FCFS
+    /// tail `a` (16-token hashed prompt) has a decode in flight, so `a` is
+    /// preempted with stale output. After that output drains, `a`
+    /// re-admits from its surviving cached blocks. Returns `a`'s committed
+    /// output tokens at re-admission and its first re-admitted entry.
+    fn pp_preempt_and_readmit(x_prompt: u32, x_output: u32, blocks: u64) -> (u32, (String, u32, u32)) {
+        let mut s = pp_scheduler(|c| c.max_num_batched_tokens = 64, blocks);
+        s.add_request(req("x", x_prompt, x_output));
+        let b0 = form_submit(&mut s, 0.0);
+        let mut a = req("a", 16, 40);
+        a.prompt_block_hashes = vec![9];
+        s.add_request(a);
+        let b1 = form_submit(&mut s, 0.0);
+        let mut queue = std::collections::VecDeque::from([b0, b1]);
+        let mut now = 0.0;
+        let mut preempted = false;
+        for _ in 0..10_000 {
+            now += 0.1;
+            if queue.len() < 2 {
+                let f = s.form_pp_batch(now);
+                preempted |= f.preempted > 0;
+                s.submit_pp_batch(&f.entries, now);
+                let b: Vec<PpEntry> = f.entries.into_iter().map(|(_, e)| e).collect();
+                if let Some(e) = b.iter().find(|e| e.request_id == "a" && preempted) {
+                    let outputs = s.running().iter().find(|r| r.request_id == "a").unwrap().num_output_tokens;
+                    return (outputs, (e.request_id.clone(), e.start, e.tokens));
+                }
+                if !b.is_empty() {
+                    queue.push_back(b);
+                    continue;
+                }
+            }
+            let b = queue.pop_front().expect("progress");
+            s.retire_pp_batch(&b, now);
+        }
+        panic!("a was never re-admitted after a preemption");
+    }
+
+    #[test]
+    fn readmission_after_a_stale_drain_schedules_past_surviving_output_blocks() {
+        // 20 committed tokens (the 20th delivered by the stale entry): 36
+        // known, blocks 0 (prompt) and 1 (output) survive cached, so the
+        // re-admission computes positions [32, 36).
+        assert_eq!(pp_preempt_and_readmit(29, 21, 6), (20, ("a".into(), 32, 4)));
+        // Block-aligned known length (32): the final token is excluded from
+        // the hit, so only block 0 hits and block 1 is recomputed.
+        assert_eq!(pp_preempt_and_readmit(33, 18, 5), (16, ("a".into(), 16, 16)));
+    }
+
+    /// Codex review of fb3b089, item 1 (pp.md §3.3 A4): A and B each compute
+    /// the same 16-token block (chunks of 10, no hit at admission), so both
+    /// copies are cached, in 2 KV blocks. A is cancelled while B is live.
+    fn two_copies_then_cancel_first() -> (Scheduler, Vec<Vec<PpEntry>>) {
+        let mut s = pp_scheduler(
+            |c| {
+                c.max_num_batched_tokens = 64;
+                c.long_prefill_token_threshold = 10;
+            },
+            2,
+        );
+        let mut a = req("a", 16, 1);
+        a.prompt_block_hashes = vec![1];
+        let mut b = req("b", 16, 1);
+        b.prompt_block_hashes = vec![1];
+        s.add_request(a);
+        s.add_request(b);
+        let b0 = form_submit(&mut s, 0.0);
+        assert_eq!(shape(&b0), vec![("a", 0, 10), ("b", 0, 10)]);
+        let b1 = form_submit(&mut s, 0.0);
+        assert_eq!(shape(&b1), vec![("a", 10, 6), ("b", 10, 6)]);
+        assert_eq!(s.running()[1].kv_extras.len(), 1, "b holds its own copy");
+        assert_eq!(s.kv_cache_manager().num_free_blocks(), 0);
+        assert_eq!(s.pp_cancel_running("a"), Some(()));
+        (s, vec![b0, b1])
+    }
+
+    #[test]
+    fn a_freed_first_copy_is_free_while_a_duplicate_is_held() {
+        // vLLM: A's copy (the first cached) is free once A is cancelled; B
+        // holds its own. A 17-token C with that prefix hits A's free copy
+        // and needs one more block for position 16: it waits.
+        let (mut s, _) = two_copies_then_cancel_first();
+        assert_eq!(s.kv_cache_manager().num_free_blocks(), 1);
+        let mut c = req("c", 17, 1);
+        c.prompt_block_hashes = vec![1];
+        assert_eq!(s.kv_cache_manager().peek_prefix_cache(&c).hbm_tokens, 16);
+        s.add_request(c);
+        assert!(s.form_pp_batch(1.0).entries.is_empty(), "c must wait");
+        assert_eq!(s.waiting()[0].request_id, "c");
+        // An unrelated one-block request is admitted: it recycles A's free
+        // copy (B keeps its own), and the prefix still hits.
+        let (mut s, _) = two_copies_then_cancel_first();
+        s.add_request(req("u", 10, 1));
+        assert_eq!(shape(&form_submit(&mut s, 1.0)), vec![("u", 0, 10)]);
+        let mut c = req("c", 17, 1);
+        c.prompt_block_hashes = vec![1];
+        assert_eq!(s.kv_cache_manager().peek_prefix_cache(&c).hbm_tokens, 16);
+    }
+
+    #[test]
+    fn a_freed_duplicate_joins_the_lru_tail_not_the_head() {
+        // Y's block is cached and freed first; then A and B compute copies of
+        // block [1]; B (the duplicate's owner) is cancelled while A is live.
+        // vLLM frees B's copy to the LRU tail, so one new block recycles Y's
+        // (the LRU head), not B's copy.
+        let mut s = pp_scheduler(
+            |c| {
+                c.max_num_batched_tokens = 64;
+                c.long_prefill_token_threshold = 10;
+            },
+            3,
+        );
+        let mut y = req("y", 16, 1);
+        y.prompt_block_hashes = vec![7];
+        s.add_request(y);
+        drain_serial(&mut s, 0.0);
+        for id in ["a", "b"] {
+            let mut r = req(id, 16, 1);
+            r.prompt_block_hashes = vec![1];
+            s.add_request(r);
+        }
+        form_submit(&mut s, 10.0);
+        form_submit(&mut s, 10.0);
+        assert_eq!(s.running()[1].kv_extras.len(), 1);
+        let mut y17 = req("y17", 17, 1);
+        y17.prompt_block_hashes = vec![7];
+        assert_eq!(s.kv_cache_manager().peek_prefix_cache(&y17).hbm_tokens, 16);
+        assert_eq!(s.pp_cancel_running("b"), Some(()));
+        assert_eq!(s.kv_cache_manager().num_free_blocks(), 2);
+        s.add_request(req("u", 10, 1));
+        assert_eq!(shape(&form_submit(&mut s, 11.0)), vec![("u", 0, 10)]);
+        assert_eq!(s.kv_cache_manager().peek_prefix_cache(&y17).hbm_tokens, 0, "Y went first");
+        let mut c = req("c", 17, 1);
+        c.prompt_block_hashes = vec![1];
+        assert_eq!(s.kv_cache_manager().peek_prefix_cache(&c).hbm_tokens, 16);
+    }
+
+    #[test]
+    fn both_copies_are_cached_and_evicted_oldest_first() {
+        // After B finishes too, both copies are free cached blocks: A's
+        // (freed first) is evicted first and the prefix still hits B's.
+        let (mut s, inflight) = two_copies_then_cancel_first();
+        for b in &inflight {
+            s.retire_pp_batch(b, 0.5);
+        }
+        drain_serial(&mut s, 1.0);
+        assert_eq!(s.kv_cache_manager().num_free_blocks(), 2);
+        let mut c = req("c", 17, 1);
+        c.prompt_block_hashes = vec![1];
+        assert_eq!(s.kv_cache_manager().peek_prefix_cache(&c).hbm_tokens, 16);
+        // One unrelated block recycles the oldest copy; the prefix survives.
+        s.add_request(req("u", 10, 1));
+        drain_serial(&mut s, 10.0);
+        assert_eq!(s.kv_cache_manager().peek_prefix_cache(&c).hbm_tokens, 16);
+        // Two more (u's unhashed block first, then the last copy): gone.
+        s.add_request(req("v", 20, 1));
+        drain_serial(&mut s, 20.0);
+        assert_eq!(s.kv_cache_manager().peek_prefix_cache(&c).hbm_tokens, 0);
+        assert_eq!(s.kv_cache_manager().num_free_blocks(), 2);
     }
 }

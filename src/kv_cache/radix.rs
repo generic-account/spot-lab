@@ -245,6 +245,39 @@ struct WorkerMeta {
     state_order: BTreeSet<(u64, u64, u64)>,
     /// Sum of the checkpoints' weights: free (evictable) blocks.
     state_blocks: u32,
+    /// SPOTLAB: A4 duplicate copies, by the block's cumulative hash.
+    dups: FxHashMap<u64, DupSet>,
+    /// Free order of free extras `(key, seq, hash, id)` and ghost first
+    /// copies (`id == 0`), interleaved with the content runs by stamp.
+    dup_order: BTreeSet<(u64, u64, u64, u64)>,
+    /// Free extras plus ghost first copies: evictable blocks.
+    dup_free: u32,
+    /// Live (held) extra id -> its hash.
+    extra_hash: FxHashMap<u64, u64>,
+    next_extra: u64,
+}
+
+/// SPOTLAB: pp.md §3.3 A4 (Codex review of fb3b089, item 1). Extra
+/// physical copies of one cached block on one worker. vLLM 0.32's
+/// `BlockHashToBlockMap` keeps every cached copy of a hash, each with its own
+/// reference count and free-queue position, and a lookup returns the first
+/// one inserted. The tree's resident block stands for that first copy;
+/// `extras` are the later ones, in insertion order. Each extra is held only
+/// by the request that computed it (`free == None`) or sits in the free
+/// order (`free == Some(stamp)`). The first copy is a *ghost* when only
+/// extra owners pin it in the tree (their prefix references cover it): free
+/// in vLLM terms, so it counts as free, is evictable at `ghost`'s stamp, and
+/// a hit on it costs a free block.
+#[derive(Debug, Default)]
+struct DupSet {
+    extras: Vec<Extra>,
+    ghost: Option<(u64, u64)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Extra {
+    id: u64,
+    free: Option<(u64, u64)>,
 }
 
 /// SPOTLAB: patch 13. One boundary state checkpoint in a worker's HBM:
@@ -389,6 +422,8 @@ pub struct Acquired {
     pub fresh_blocks: u32,
     /// Free-but-cached blocks pulled back into use.
     pub hits_on_free: u32,
+    /// SPOTLAB (A4): ids of the duplicate copies this request now holds.
+    pub extras: Vec<u64>,
 }
 
 /// A region a store evicted or expired.
@@ -518,6 +553,11 @@ impl Radix {
             states: FxHashMap::default(),
             state_order: BTreeSet::new(),
             state_blocks: 0,
+            dups: FxHashMap::default(),
+            dup_order: BTreeSet::new(),
+            dup_free: 0,
+            extra_hash: FxHashMap::default(),
+            next_extra: 1,
         });
     }
 
@@ -582,6 +622,10 @@ impl Radix {
         m.states.clear();
         m.state_order.clear();
         m.state_blocks = 0;
+        m.dups.clear();
+        m.dup_order.clear();
+        m.dup_free = 0;
+        m.extra_hash.clear();
         m.source_version = m.source_version.wrapping_add(1);
         self.landing_nodes.retain(|(worker, _), _| *worker != w);
         for node in touched {
@@ -638,10 +682,139 @@ impl Radix {
     }
 
     /// Free blocks of worker `w`: never used plus free runs (plus, SPOTLAB
-    /// patch 13, cached boundary state checkpoints, which are evictable).
+    /// patch 13, cached boundary state checkpoints, which are evictable,
+    /// and, A4, free duplicate copies and ghost first copies).
     pub fn free_blocks(&self, w: WorkerId) -> u32 {
         let m = self.w(w);
-        m.unused + m.free_in_runs + m.state_blocks
+        m.unused + m.free_in_runs + m.state_blocks + m.dup_free
+    }
+
+    // ------------------------------------------------------------------
+    // SPOTLAB: pp.md §3.3 A4. Duplicate copies (see [`DupSet`]).
+
+    /// Live requests on `w` whose prefix references cover position `pos`
+    /// of `node`.
+    fn holders_at(&self, w: WorkerId, node: NodeId, pos: u32) -> u32 {
+        self.nodes[node as usize]
+            .hbm
+            .get(&w)
+            .map_or(0, |h| h.refs.range(pos + 1..).map(|(_, c)| *c).sum())
+    }
+
+    /// The hash of `node`'s block `pos` when worker `w` tracks copies of it.
+    fn dup_hash(&self, w: WorkerId, node: NodeId, pos: u32) -> Option<u64> {
+        let m = self.w(w);
+        if m.dups.is_empty() {
+            return None;
+        }
+        let hash = *self.nodes[node as usize].hashes.get(pos as usize)?;
+        m.dups.contains_key(&hash).then_some(hash)
+    }
+
+    fn next_stamp(&mut self, w: WorkerId) -> (u64, u64) {
+        let key = self.state_key(w);
+        let m = self.wm(w);
+        m.seq += 1;
+        (key, m.seq)
+    }
+
+    /// Re-derive whether the first copy at `node`/`pos` is a ghost (pinned
+    /// only by extra owners). A new ghost takes `stamp`, or now. A ghost
+    /// whose last holder left hands its stamp to a free extra (copies are
+    /// interchangeable: only the multiset of free stamps matters) and the
+    /// first copy itself becomes an ordinary free run.
+    fn dup_check(&mut self, w: WorkerId, node: NodeId, pos: u32, stamp: Option<(u64, u64)>) {
+        let Some(hash) = self.dup_hash(w, node, pos) else {
+            return;
+        };
+        let holders = self.holders_at(w, node, pos);
+        let fresh_stamp = match stamp {
+            Some(s) => s,
+            None => self.next_stamp(w),
+        };
+        let m = self.wm(w);
+        let set = m.dups.get_mut(&hash).expect("tracked above");
+        let live = set.extras.iter().filter(|e| e.free.is_none()).count() as u32;
+        let ghost = holders > 0 && holders == live;
+        match (ghost, set.ghost) {
+            (true, None) => {
+                set.ghost = Some(fresh_stamp);
+                m.dup_order.insert((fresh_stamp.0, fresh_stamp.1, hash, 0));
+                m.dup_free += 1;
+            }
+            (false, Some(g)) => {
+                set.ghost = None;
+                m.dup_order.remove(&(g.0, g.1, hash, 0));
+                m.dup_free -= 1;
+                if holders == 0 {
+                    if let Some(e) = set
+                        .extras
+                        .iter_mut()
+                        .filter(|e| e.free.is_some())
+                        .max_by_key(|e| e.free)
+                    {
+                        let old = e.free.expect("free");
+                        if old > g {
+                            m.dup_order.remove(&(old.0, old.1, hash, e.id));
+                            m.dup_order.insert((g.0, g.1, hash, e.id));
+                            e.free = Some(g);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if set.extras.is_empty() && set.ghost.is_none() {
+            m.dups.remove(&hash);
+        }
+    }
+
+    /// The requests owning `ids` released them: each extra joins the free
+    /// order (tail first: the last id gets the oldest stamp). Ids promoted
+    /// to first copy meanwhile are gone and skipped.
+    pub fn release_extras(&mut self, w: WorkerId, ids: &[u64]) {
+        for &id in ids.iter().rev() {
+            let Some(hash) = self.wm(w).extra_hash.remove(&id) else {
+                continue;
+            };
+            let st = self.next_stamp(w);
+            let m = self.wm(w);
+            let set = m.dups.get_mut(&hash).expect("live extra has a set");
+            let e = set.extras.iter_mut().find(|e| e.id == id).expect("live extra");
+            e.free = Some(st);
+            m.dup_order.insert((st.0, st.1, hash, id));
+            m.dup_free += 1;
+        }
+    }
+
+    /// Recycle the free-order entry `(hash, id)`: a free extra goes; a ghost
+    /// first copy goes and the oldest extra becomes the first copy (its
+    /// owner, if live, now holds the tree block it already pinned).
+    fn evict_dup(&mut self, w: WorkerId, key: u64, seq: u64, hash: u64, id: u64) {
+        let m = self.wm(w);
+        m.dup_order.remove(&(key, seq, hash, id));
+        m.dup_free -= 1;
+        let set = m.dups.get_mut(&hash).expect("ordered copy has a set");
+        if id != 0 {
+            set.extras.retain(|e| e.id != id);
+        } else {
+            set.ghost = None;
+            let first = set.extras.remove(0);
+            match first.free {
+                None => {
+                    m.extra_hash.remove(&first.id);
+                }
+                Some(f) => {
+                    // The new first copy is free: still a ghost.
+                    m.dup_order.remove(&(f.0, f.1, hash, first.id));
+                    m.dup_order.insert((f.0, f.1, hash, 0));
+                    set.ghost = Some(f);
+                }
+            }
+        }
+        if set.extras.is_empty() && set.ghost.is_none() {
+            m.dups.remove(&hash);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -2042,9 +2215,27 @@ impl Radix {
     /// `(fresh blocks, hits on free-but-cached blocks)` — the blocks the
     /// free set must supply. The dry run of [`Self::acquire`]'s first pass.
     pub fn acquire_cost(&self, w: WorkerId, path: &Path, held: u32, upto: u32) -> (u32, u32) {
+        let (fresh, hits_on_free, _) = self.acquire_cost_owned(w, path, held, upto, u32::MAX);
+        (fresh, hits_on_free)
+    }
+
+    /// [`Self::acquire_cost`] for a request that computed positions from
+    /// `own_from` on itself (SPOTLAB, A4): there a resident block (held,
+    /// ghost or free) is not taken but duplicated, one new block each
+    /// (`extras`); below it, hits on a ghost first copy cost a free block.
+    /// Returns `(fresh, hits_on_free, extras)`.
+    pub fn acquire_cost_owned(
+        &self,
+        w: WorkerId,
+        path: &Path,
+        held: u32,
+        upto: u32,
+        own_from: u32,
+    ) -> (u32, u32, u32) {
         let upto = upto.min(path.blocks);
         let mut fresh = 0u32;
         let mut hits_on_free = 0u32;
+        let mut extras = 0u32;
         let mut acc = 0u32;
         for seg in &path.segs {
             let (a, b) = (
@@ -2052,6 +2243,7 @@ impl Radix {
                 upto.saturating_sub(acc).min(seg.len),
             );
             if a < b {
+                let own = own_from.saturating_sub(acc).clamp(a, b);
                 let node = &self.nodes[seg.node as usize];
                 let h = node.hbm.get(&w);
                 let resident = h.map_or(0, |h| h.resident);
@@ -2063,7 +2255,7 @@ impl Radix {
                     fresh += b - covered.max(a);
                 }
                 if let Some(h) = h {
-                    let hb = b.min(resident);
+                    let hb = own.min(resident);
                     for r in &h.runs {
                         let s = r.start.max(a);
                         let e = r.end.min(hb);
@@ -2071,11 +2263,17 @@ impl Radix {
                             hits_on_free += e - s;
                         }
                     }
+                    for p in a..hb {
+                        if let Some(hash) = self.dup_hash(w, seg.node, p) {
+                            hits_on_free += u32::from(self.w(w).dups[&hash].ghost.is_some());
+                        }
+                    }
+                    extras += b.min(resident).saturating_sub(own);
                 }
             }
             acc += seg.len;
         }
-        (fresh, hits_on_free)
+        (fresh, hits_on_free, extras)
     }
 
     /// Take blocks `[held, upto)` of `path` for a request on worker `w`
@@ -2096,43 +2294,33 @@ impl Radix {
         leader: Option<&str>,
         now_seq: bool,
     ) -> Option<Acquired> {
+        self.acquire_owned(w, path, held, upto, anon, publish, leader, now_seq, u32::MAX)
+    }
+
+    /// [`Self::acquire`] for a request that computed positions from
+    /// `own_from` on itself (SPOTLAB, A4, see [`Self::acquire_cost_owned`]):
+    /// each resident block there gets a new duplicate copy held by this
+    /// request (ids in [`Acquired::extras`]); a free first copy it lands on
+    /// stays free as a ghost at its stamp.
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_owned(
+        &mut self,
+        w: WorkerId,
+        path: &Path,
+        held: u32,
+        upto: u32,
+        anon: u32,
+        publish: bool,
+        leader: Option<&str>,
+        now_seq: bool,
+        own_from: u32,
+    ) -> Option<Acquired> {
         let _ = now_seq;
         let upto = upto.min(path.blocks);
-        // Pass 1: count fresh and hits-on-free over [held, upto).
-        let mut fresh = anon;
-        let mut hits_on_free = 0u32;
-        let mut acc = 0u32;
-        for seg in &path.segs {
-            let (a, b) = (
-                held.saturating_sub(acc).min(seg.len),
-                upto.saturating_sub(acc).min(seg.len),
-            );
-            if a < b {
-                let node = &self.nodes[seg.node as usize];
-                let h = node.hbm.get(&w);
-                let resident = h.map_or(0, |h| h.resident);
-                let landing_end = h
-                    .and_then(|h| h.landing_at(resident.max(a)).map(|l| l.end))
-                    .unwrap_or(resident);
-                let covered = resident.max(landing_end).min(b);
-                // Fresh: positions in [max(a, covered), b).
-                if b > covered.max(a) {
-                    fresh += b - covered.max(a);
-                }
-                // Hits on free: free runs overlapping [a, min(b, resident)).
-                if let Some(h) = h {
-                    let hb = b.min(resident);
-                    for r in &h.runs {
-                        let s = r.start.max(a);
-                        let e = r.end.min(hb);
-                        if s < e {
-                            hits_on_free += e - s;
-                        }
-                    }
-                }
-            }
-            acc += seg.len;
-        }
+        // Pass 1: count fresh, hits-on-free and duplicates over [held, upto).
+        let (path_fresh, hits_on_free, n_extras) =
+            self.acquire_cost_owned(w, path, held, upto, own_from);
+        let fresh = anon + path_fresh + n_extras;
         let needed = fresh + hits_on_free;
         if self.free_blocks(w) < needed {
             self.note_pin_stall(w, needed);
@@ -2146,13 +2334,27 @@ impl Radix {
         let mut landing_nodes = Vec::new();
 
         // Pass 2: pin refs, consume runs, record hits.
-        acc = 0;
+        // SPOTLAB (A4): own-region positions consumed from free runs, with
+        // their stamps, and the own-region resident positions to duplicate.
+        let mut own_free: Vec<(NodeId, u32, (u64, u64))> = Vec::new();
+        let mut own_resident: Vec<(NodeId, u32)> = Vec::new();
+        let mut hit_ghosts: Vec<(NodeId, u32)> = Vec::new();
+        let mut acc = 0u32;
         for seg in &path.segs {
             let (a, b) = (
                 held.saturating_sub(acc).min(seg.len),
                 upto.saturating_sub(acc).min(seg.len),
             );
             if a < b {
+                let own = own_from.saturating_sub(acc).clamp(a, b);
+                if !self.w(w).dups.is_empty() {
+                    let hb = own.min(self.nodes[seg.node as usize].hbm.get(&w).map_or(0, |h| h.resident));
+                    for p in a..hb {
+                        if self.dup_hash(w, seg.node, p).is_some() {
+                            hit_ghosts.push((seg.node, p));
+                        }
+                    }
+                }
                 self.order_remove(w, seg.node);
                 let node = &mut self.nodes[seg.node as usize];
                 let h = node.hbm.entry(w).or_default();
@@ -2181,6 +2383,9 @@ impl Radix {
                     let s = r.start.max(a);
                     let e = r.end.min(hb);
                     consumed += e - s;
+                    for p in s.max(own)..e {
+                        own_free.push((seg.node, p, (r.key, r.seq)));
+                    }
                     if r.start < s {
                         kept.push(Run { end: s, ..r });
                     }
@@ -2190,8 +2395,14 @@ impl Radix {
                 }
                 kept.sort_by_key(|r| r.start);
                 h.runs = kept;
+                for p in own..hb {
+                    own_resident.push((seg.node, p));
+                }
                 // Hits: breakpoints over [a, hb) — a hit covers the prefix
                 // [0, hb) but positions < a were counted when first held.
+                // SPOTLAB (A4): positions this request computed itself are
+                // duplicates, not hits.
+                let hb = hb.min(own);
                 if hb > a {
                     let mut new_hits = Vec::new();
                     let mut cur = 0u32;
@@ -2244,6 +2455,24 @@ impl Radix {
                 self.order_refresh(w, seg.node);
             }
             acc += seg.len;
+        }
+        // SPOTLAB (A4): a hit on a ghost first copy takes it out of the free
+        // order; each own-region resident block gets this request's extra
+        // copy; a free first copy it landed on stays free as a ghost.
+        for (node, p) in hit_ghosts {
+            self.dup_check(w, node, p, None);
+        }
+        let stamps: FxHashMap<(NodeId, u32), (u64, u64)> =
+            own_free.into_iter().map(|(n, p, st)| ((n, p), st)).collect();
+        for (node, p) in own_resident {
+            let hash = self.nodes[node as usize].hashes[p as usize];
+            let m = self.wm(w);
+            let id = m.next_extra;
+            m.next_extra += 1;
+            m.extra_hash.insert(id, hash);
+            m.dups.entry(hash).or_default().extras.push(Extra { id, free: None });
+            out.extras.push(id);
+            self.dup_check(w, node, p, stamps.get(&(node, p)).copied());
         }
 
         // Pass 3: allocate fresh blocks (evicting as needed), then extend
@@ -2351,6 +2580,18 @@ impl Radix {
                 }
             }
             let content = chosen.or_else(|| self.w(w).order.iter().next().copied());
+            // SPOTLAB (A4): a free duplicate copy or ghost first copy freed
+            // before both other candidates goes first, one block.
+            if let Some(&(key, seq, hash, id)) = self.w(w).dup_order.iter().next() {
+                let state = self.w(w).state_order.iter().next().copied();
+                if content.is_none_or(|e| (key, seq) < (e.0, e.1))
+                    && state.is_none_or(|s| (key, seq) < (s.0, s.1))
+                {
+                    self.evict_dup(w, key, seq, hash, id);
+                    need -= 1;
+                    continue;
+                }
+            }
             // SPOTLAB: patch 13. A boundary state checkpoint freed before
             // the content candidate goes first, whole; blocks it frees past
             // the need return to the never-used pool.
@@ -2375,7 +2616,68 @@ impl Radix {
             let node = &mut self.nodes[node_id as usize];
             let h = node.hbm.get_mut(&w).unwrap();
             let tail = h.runs.pop().unwrap();
+            // SPOTLAB (A4): the tail block of a hash with free duplicate
+            // copies is not lost: one copy goes and the tree block carries
+            // its stamp on (copies are interchangeable).
+            let tail_hash = node.hashes[(tail.end - 1) as usize];
+            if let Some(set) = self.workers[w]
+                .as_mut()
+                .expect("registered worker")
+                .dups
+                .get_mut(&tail_hash)
+            {
+                let (i, e) = set
+                    .extras
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, e)| e.free.map(|f| (i, (f, e.id))))
+                    .min_by_key(|&(_, (f, _))| f)
+                    .expect("an unpinned first copy's extras are all free");
+                set.extras.remove(i);
+                let empty = set.extras.is_empty() && set.ghost.is_none();
+                let ((key, seq), id) = e;
+                let h = node.hbm.get_mut(&w).unwrap();
+                if tail.end - tail.start > 1 {
+                    h.runs.push(Run {
+                        end: tail.end - 1,
+                        ..tail
+                    });
+                }
+                h.runs.push(Run {
+                    start: tail.end - 1,
+                    end: tail.end,
+                    seq,
+                    key,
+                });
+                let m = self.wm(w);
+                m.dup_order.remove(&(key, seq, tail_hash, id));
+                m.dup_free -= 1;
+                if empty {
+                    m.dups.remove(&tail_hash);
+                }
+                need -= 1;
+                self.order_refresh(w, node_id);
+                continue;
+            }
             let take = (tail.end - tail.start).min(need);
+            let take = if self.w(w).dups.is_empty() {
+                take
+            } else {
+                // One block at a time past a tracked hash.
+                let node = &self.nodes[node_id as usize];
+                let mut t = 1;
+                while t < take
+                    && !self
+                        .w(w)
+                        .dups
+                        .contains_key(&node.hashes[(tail.end - 1 - t) as usize])
+                {
+                    t += 1;
+                }
+                t
+            };
+            let node = &mut self.nodes[node_id as usize];
+            let h = node.hbm.get_mut(&w).unwrap();
             let evict_start = tail.end - take;
             // Must be the resident tail: runs are non-increasing in stamp
             // and free runs end at `resident`.
@@ -2462,6 +2764,15 @@ impl Radix {
                     h.refs.remove(&end_here);
                 }
             }
+            // SPOTLAB (A4): positions this release uncovers may leave a
+            // first copy held only by extra owners (or by nobody).
+            if !self.workers[w].as_ref().expect("registered worker").dups.is_empty() {
+                for p in 0..end_here {
+                    self.dup_check(w, seg.node, p, None);
+                }
+            }
+            let node = &mut self.nodes[seg.node as usize];
+            let h = node.hbm.entry(w).or_default();
             let new_pinned = h.pinned();
             let freed_end = old_pinned.min(h.resident);
             let mut freed_blocks = 0u32;
