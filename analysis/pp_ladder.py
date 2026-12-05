@@ -1,10 +1,12 @@
 """PP validation ladder checks (docs/design/pp-exp1.md §7; specs experiments/pp_ladder/).
 
 Closed forms (sync V1 runner, Q = P, stage times τ_s(b) summing to the AISim step time T(b);
-pp.md §3.2, §8 item 4). Per-stage split (the run config's ``stage_timing = "per_stage"``):
-τ_s = (n_s/L)·(T − E) + e_s with the stage layers n_s of ``[roles.<role>.pp].stage_layers`` and
-the AISim embedding (stage 0) and lm_head (last stage) extras of the tb table (``stage_extras_ms``),
-E = Σ e_s; equal split (``"equal"``, or a run config without ``stage_timing``): τ_s = T/P.
+pp.md §3.2, §8 item 4). The split is the one spotlab-run resolved and recorded in the run's
+``manifest.json`` (`analysis.pp_exp.manifest_stage_split`). Per-stage: τ_s = (n_s/L)·(T − E) + e_s
+with the manifest's stage layers n_s and extras e_s (AISim embedding on stage 0 and lm_head on the
+last stage; injected or zero for analytic / roofline runs), E = Σ e_s, and τ_s = T·e_s/E when
+T < E, as in the engine. Equal: τ_s = T/P. A run whose manifest has no PP timing entry
+(historical output) ran the equal split.
 
 * **Hop.** One activation hop carries ``rows × n_tensors × hidden × dtype_bytes`` bytes and takes
   ``x = λ_hop + bytes / r_link`` (`hop_s`); r_link = min(sustained NIC, single-flow × streams × TP).
@@ -33,7 +35,7 @@ from typing import Dict, Iterable, List, Optional, Sequence
 import numpy as np
 import pandas as pd
 
-from .pp_exp import timing_label
+from .pp_exp import manifest_stage_split, read_manifest, timing_label
 
 LONE_TOL = 0.02      # lone TTFT / TPOT vs closed form (relative)
 SAT_TOL = 0.10       # saturated token rate vs the stage-time prediction (relative)
@@ -89,29 +91,25 @@ def stage_fracs(P: int, fracs: Optional[Sequence[float]] = None) -> List[float]:
 
 
 def stage_times(T_b: float, layers: Sequence[int], extras: Sequence[float]) -> List[float]:
-    """Per-stage split of a traversal T_b (pp.md §3.2): τ_s = (n_s/L)·(T_b − E) + e_s, Σ τ_s = T_b."""
+    """Per-stage split of a traversal T_b (pp.md §3.2): τ_s = (n_s/L)·(T_b − E) + e_s, Σ τ_s = T_b.
+    When T_b < E the extras take T_b pro rata and the layers nothing (τ_s = T_b·e_s/E), as in
+    the engine (`StageSplit::stage_times`)."""
     if len(layers) != len(extras):
         raise ValueError("stage layers and extras must have one entry per stage")
     E, L = float(sum(extras)), float(sum(layers))
+    if T_b < E:
+        return [e * (T_b / E) for e in extras]
     return [n / L * (T_b - E) + e for n, e in zip(layers, extras)]
 
 
-def run_split(cfg: dict, tb: dict, role: str = "aggregated"):
-    """(layers, extras_s) of a run's per-stage split, or None for the equal split. A run config
-    without ``stage_timing`` predates the per-stage timing and ran the equal split."""
-    pp = ((cfg.get("roles") or {}).get(role) or {}).get("pp") or {}
-    pipe = (((cfg.get("engine") or {}).get("scheduler") or {}).get("pipeline") or {})
-    mode = pp.get("stage_timing", pipe.get("stage_timing"))
-    if mode != "per_stage" or not pp.get("stage_layers"):
+def run_split(manifest: Optional[dict], role: str = "aggregated"):
+    """(layers, extras_s) of the per-stage split spotlab-run resolved for ``role`` (its
+    ``manifest.json``), or None for the equal split, including a manifest without a PP timing
+    entry (historical outputs ran the equal split)."""
+    ss = manifest_stage_split(manifest, role)
+    if ss is None or ss["mode"] != "per_stage":
         return None
-    ex = tb.get("stage_extras_ms")
-    if ex is None:
-        raise ValueError("per-stage run but the tb table has no stage_extras_ms (aisim_tb.py --spec)")
-    layers = [int(n) for n in pp["stage_layers"]]
-    extras = [0.0] * len(layers)
-    extras[0] += float(ex["embedding"]) / 1e3
-    extras[-1] += float(ex["lm_head"]) / 1e3
-    return layers, extras
+    return ss["layers"], ss["extras_s"]
 
 
 def saturated_rate(b: float, T_b: float, P: int, fracs: Optional[Sequence[float]] = None, x: float = 0.0,
@@ -315,9 +313,10 @@ def _run_inputs(row) -> dict:
     t = _provider_type(cfg, cand["instance_type"])
     nw = cfg.get("network") or {}
     streams = int(nw.get("pp_hop_streams", 16))
-    return {"cfg": cfg, "hidden": _model_hidden(cfg), "tp": int(cand["tp"]), "P": int(cand.get("pp", 1)),
-            "link_gbps": _link_gbps(t, int(cand["tp"]), streams), "lat_us": float(nw.get("pp_hop_latency_us", 100.0)),
-            "type": t, "label": timing_label(cfg)}
+    manifest = read_manifest(row.run_dir)
+    return {"cfg": cfg, "manifest": manifest, "hidden": _model_hidden(cfg), "tp": int(cand["tp"]),
+            "P": int(cand.get("pp", 1)), "link_gbps": _link_gbps(t, int(cand["tp"]), streams),
+            "lat_us": float(nw.get("pp_hop_latency_us", 100.0)), "type": t, "label": timing_label(cfg, manifest)}
 
 
 def _lone(row, tb, n_in: int, ctx: float) -> dict:
@@ -339,7 +338,7 @@ def _sat(row, tb, ctx: float) -> dict:
     P = I["P"]
     ts = O.load_timeseries(row.run_dir, "replica")  # one row per leader worker and interval
     hop = (lambda b: hop_s(b, I["hidden"], I["link_gbps"], I["lat_us"])) if P > 1 else None
-    split = run_split(I["cfg"], tb) if P > 1 else None
+    split = run_split(I["manifest"]) if P > 1 else None
     return dict(check_saturated(ts, tb, P, ctx=ctx, hop=hop, split=split, label=I["label"]), run_id=row.run_id, P=P,
                 stage_split="per_stage" if split else "equal")
 

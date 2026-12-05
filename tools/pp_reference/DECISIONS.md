@@ -136,7 +136,7 @@ Source citations are to vLLM v0.32.0, as given in pp.md §3.3; `scheduler.py` is
 
 ## Per-stage timing
 
-- **D31. `stage_split` (pp.md §3.3 A6).** Optional `{"layers": [n_s], "extras_s": [e_s]}`, one entry per stage. Stage `s` computes for `tau_s = (n_s / L)·(T − E) + e_s` with `L = Σ n_s` and `E = Σ e_s`, written from the pp.md formula. When `T < E` the stage times are `T·e_s / E` (the layers get nothing; pp.md states this pro-rata rule for injected analytic traversals). Absent: every stage takes `T/P`. Batches carry `stage_tau`; `tau` stays `T/P`. The gate driver (`gate_run.py --stage-timing`) passes the same layers (from the solved layout) and extras to both sides.
+- **D31. `stage_split` (pp.md §3.3 A7).** Optional `{"layers": [n_s], "extras_s": [e_s]}`, one entry per stage. Stage `s` computes for `tau_s = (n_s / L)·(T − E) + e_s` with `L = Σ n_s` and `E = Σ e_s`, written from the pp.md formula. When `T < E` the stage times are `T·e_s / E` (the layers get nothing; pp.md states this pro-rata rule for injected analytic traversals). Absent: every stage takes `T/P`. Batches carry `stage_tau`; `tau` stays `T/P`. The gate driver (`gate_run.py --stage-timing`) passes the same layers (from the solved layout) and extras to both sides.
 
 ## Not modelled
 

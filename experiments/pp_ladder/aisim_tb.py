@@ -4,8 +4,9 @@
 Prices one rank's ForwardPassMetrics exactly as `AisimPricer::encode` builds it (verify width 1;
 decode rows at the integer mean context incl. the current token), through the pinned AISim
 `RustForwardPassPerfModel` for one (model, system, TP) tuple of the whole model (pp = 1). The
-ladder checks split T over the stages (`analysis.pp_ladder`): T/P for the equal-stage split,
-or the per-stage split with the AISim embedding / lm_head extras ``stage_extras_ms`` (``--spec``).
+ladder checks split T over the stages (`analysis.pp_ladder`) as each run's manifest records it
+(layers and extras). ``--spec`` adds the AISim embedding / lm_head extras ``stage_extras_ms`` for
+reference (pp.md §3.3 A7); the checks take the extras from the manifest, not from this table.
 
     AISIM_DATA_CACHE=$PWD/data/vendor/aisim_data_cache AISIM_DATA_OFFLINE=1 \
     AISIM_OP_LATENCY_LOCAL=$AISIM_DATA_CACHE/ai-dynamo__aisim-data/c231f32bf3510fcd1addfe613d14619a79a4c24e \
