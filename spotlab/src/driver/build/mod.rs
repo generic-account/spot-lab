@@ -132,6 +132,7 @@ fn build_driver_with(
     engines_by_role: Option<&BTreeMap<Role, RoleEngine>>,
     setup: Option<RunSetup>,
 ) -> Result<(Driver, BuildInfo), String> {
+    cfg.require_pp_connector(&cfg.candidate.roles()?)?;
     let seed = rep_seed(cfg.seed_base, cfg.rep);
     let mut warnings = Vec::new();
     // ---- provider (+ experiment notice override)

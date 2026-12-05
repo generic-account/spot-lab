@@ -1413,16 +1413,16 @@ impl Driver {
                 r.obs.set_worker(Some(self.obs.leader_of(w.0)));
             }
             self.obs.maybe_held.insert(i);
-            r.recovery.push(RecoveryMark {
-                t: f.time,
-                kind: "failed",
-                instance: inst,
-            });
             self.tr(|| format!("failed:{id}"));
             if let Some(role) = pp {
                 self.pp_hold_failure(role, f.worker, i, reason, f.time);
                 continue;
             }
+            self.buf.reqs[i].recovery.push(RecoveryMark {
+                t: f.time,
+                kind: "failed",
+                instance: inst,
+            });
             out.push(FailedInfo {
                 id: RequestId(id),
                 instance: inst,
@@ -1737,8 +1737,15 @@ impl Driver {
             }
             self.draw_ec_age(v, ev.id);
             // IL patch 8: requests on it at its notice (recovery_path `in_place` unless moved).
+            let pp = self.is_pp_instance(v);
+            let pp_worker = self.pp_notice_worker(v);
             for r in self.buf.reqs.iter_mut() {
-                if r.status == Status::InEngine && r.instance == Some(v) {
+                let on_victim = if pp {
+                    pp_worker.is_some_and(|w| r.obs.worker() == Some(w.0))
+                } else {
+                    r.instance == Some(v)
+                };
+                if r.status == Status::InEngine && on_victim {
                     r.recovery.push(RecoveryMark {
                         t,
                         kind: "noticed",
@@ -2709,7 +2716,10 @@ impl Driver {
                     if !self.insts[&id].alive() {
                         continue;
                     }
-                    failures.extend(self.end_instance(id, EndKind::UserTerminate)?);
+                    let ended = self.end_instance(id, EndKind::UserTerminate)?;
+                    if !self.is_pp_instance(id) {
+                        failures.extend(ended);
+                    }
                 }
                 Action::Launch(l) => self.apply_launch(l, subject)?,
                 Action::ReconfigurePp(id, plan) => {

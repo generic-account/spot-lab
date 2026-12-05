@@ -1973,6 +1973,13 @@ impl RunConfig {
         role.multi_instance.as_deref().or(self.candidate.multi_instance.as_deref()) == Some("pp")
     }
 
+    pub(super) fn require_pp_connector(&self, roles: &[(Role, &RoleConfig)]) -> Result<(), String> {
+        if roles.len() > 1 && roles.iter().any(|(_, role)| self.role_uses_pp(role)) {
+            return Err("PP P/D requires the package 4 connector".into());
+        }
+        Ok(())
+    }
+
     fn validate_engines(&self) -> Result<BTreeMap<Role, RoleEngine>, String> {
         if self.schema != "run.v3" && (self.pricing.is_some() || self.t0_utc.is_some()) {
             return Err("[pricing] and t0_utc require run.v3".into());
@@ -2105,7 +2112,7 @@ impl RunConfig {
             .map(|(role, _)| Ok((*role, self.engine.for_role(*role)?)))
             .collect::<Result<_, String>>()?;
         let mut has_pp = false;
-        for (role, r) in roles {
+        for &(role, r) in &roles {
             for value in [self.candidate.multi_instance.as_deref(), r.multi_instance.as_deref()].into_iter().flatten() {
                 if !matches!(value, "none" | "pp") {
                     return Err(format!("role {role}: multi_instance must be none or pp"));
@@ -2128,6 +2135,7 @@ impl RunConfig {
                 return Err(format!("role {role}: CLI PP width > 1 requires package 3 stage timing and capacity"));
             }
         }
+        self.require_pp_connector(&roles)?;
         let pp_policy = &self.policy;
         if !has_pp && (pp_policy.pp_detect_s.is_some() || pp_policy.pp_restart_s.is_some()
             || pp_policy.pp_reload.is_some() || pp_policy.pp_local_reload_gbps.is_some())

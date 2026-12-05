@@ -481,6 +481,17 @@ fn assert_engine_empty(d: &Driver) {
     }
 }
 
+#[test]
+fn legacy_empty_resubmit_records_policy_action() {
+    let mut d = driver(Fx::default(), Box::new(Drain::new(ReplaceAt::Kill)));
+    d.set_outputs_level(super::observe::Level::Full);
+    d.dispatch(None, |_, c| c.resubmit(&[], c.now())).unwrap();
+    let row = d.obs.actions.last().expect("empty resubmit policy action");
+    assert_eq!(row.kind, "policy_action");
+    assert_eq!(row.action, Some("resubmit"));
+    assert_eq!(row.n, Some(0));
+}
+
 fn busy_reqs(n: usize, t0: f64, dt: f64) -> Vec<(f64, u32, u32)> {
     (0..n).map(|k| (t0 + dt * k as f64, 64, 2000)).collect()
 }
@@ -2951,6 +2962,52 @@ mod pp_tests {
         assert!(log.lock().unwrap().failure[0].1.failed.is_empty());
     }
 
+    fn queued_successor_at_boundary(lead: Time) -> Driver {
+        let mut fx = fixtures(2);
+        fx.max_num_seqs = 1;
+        fx.reqs = vec![(0.0, 64, 1), (0.25, 64, 1)];
+        let (d, _) = scenario(fx, Some(ReplaceAt::Kill), &[(2, 1.0, &[1], lead)], vec![]);
+        let d = d.run().unwrap().driver;
+        assert_no_dup_or_loss(&d);
+        assert_eq!(d.requests()[0].first_commit_t, Some(1.0));
+        let queued = &d.requests()[1];
+        assert!(queued.release_t + f64::from(queued.obs.first_sched_s().unwrap()) > 1.0,
+                "the queued request started on the old execution");
+        d
+    }
+
+    #[test]
+    fn pp_notice_at_batch_boundary_reroutes_queued_successor() {
+        let d = queued_successor_at_boundary(20.0);
+        assert!(d.requests()[1].recovery.iter().any(|m| m.kind == "reroute" && m.t == 1.0));
+    }
+
+    #[test]
+    fn pp_zero_lead_kill_at_batch_boundary_prevents_queued_successor_start() {
+        let d = queued_successor_at_boundary(0.0);
+        assert_eq!(d.insts[&InstanceId(1)].end, Some((1.0, EndKind::ProviderKill)));
+    }
+
+    #[test]
+    fn pp_recovery_path_tracks_nonrepresentative_physical_victims() {
+        let cases: &[(&[(u64, Time, &[u64], f64)], &str, &str)] = &[
+            (&[(1, 1.5, &[1], 18.5)], "noticed", "in_place"),
+            (&[(1, 1.5, &[0], 18.5), (2, 3.0, &[1], 0.0)], "failed", "recomputed_at_kill"),
+        ];
+        for &(physical, mark, path) in cases {
+            let mut fx = fixtures(2);
+            fx.reqs = vec![(0.0, 64, 5)];
+            let (d, _) = scenario(fx, Some(ReplaceAt::Kill), physical, vec![]);
+            let d = d.run().unwrap().driver;
+            assert_no_dup_or_loss(&d);
+            let artifacts = d.artifacts(true);
+            assert_eq!(artifacts.requests[0]["recovery_path"], path);
+            assert_eq!(artifacts.summary["migrations"]["recovery_paths"][path], 1);
+            assert!(d.requests()[0].recovery.iter().any(|m| m.kind == mark
+                && m.instance == Some(InstanceId(1))));
+        }
+    }
+
     #[test]
     fn booting_member_nic_cap_is_fenced_on_death() {
         let mut fx = fixtures(2);
@@ -3210,6 +3267,7 @@ mod pp_tests {
             let d = d.run().unwrap().driver;
             let log = log.lock().unwrap();
             assert_eq!(log.failure.len(), 1);
+            assert_eq!(log.legacy_failed, 0);
             let (t, f) = &log.failure[0];
             assert_eq!(*t, 2.0);
             assert_eq!(f.failed.len(), 1);

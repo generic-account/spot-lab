@@ -311,3 +311,63 @@ def test_pp_rebill_uses_physical_members_and_rounds_whole_groups():
     assert "whole PP groups" in _rebill_ineligibility({"candidate": table}, provider)
     with pytest.raises(ValueError, match="whole groups"):
         price_sums_by_role(table, {"test": 2.0}, 0.5, {"aggregated": 1})
+
+
+def test_pp_rebill_accepts_mixed_standby_markets():
+    from analysis.ff_rebill import _rebill_ineligibility, price_sums_by_role
+
+    mix = [
+        {"slot": "active", "market": "spot", "count": 4},
+        {"slot": "active", "market": "on_demand", "count": 2},
+        {"slot": "standby", "market": "spot", "count": 1},
+        {"slot": "standby", "market": "on_demand", "count": 1},
+    ]
+    table = {"aggregated": dict(instance_type="test", tp=1, pp=2, replicas=3,
+                                multi_instance="pp", market_mix=mix)}
+    provider = {"schema": "provider.v2", "billing": {"rules": "aws_linux_v1", "granularity_s": 1,
+                "refund": {"kind": "none"}}, "instance_type": [{"name": "test", "gpus": 1}]}
+    assert _rebill_ineligibility({"candidate": table}, provider) is None
+    assert price_sums_by_role(table, {"test": 2.0}, 0.5, {"aggregated": 1}) == {
+        "aggregated": (8.0, 3.0, 6, 2)
+    }
+    table["aggregated"].update(multi_instance="none", pp=1, replicas=6)
+    assert "market_mix" in _rebill_ineligibility({"candidate": table}, provider)
+
+
+def test_pp_ledger_counts_execution_loss_once_and_keeps_detached_vm_settlement(tmp_path):
+    from analysis.ledger import row_for_run
+
+    pool = "test|us-east-1a|spot"
+    instances = [
+        dict(id=0, ready_s=0, noticed_s=3, ended_s=3, end_kind="provider_kill", bill={"refunded": 0.01}),
+        dict(id=1, ready_s=0, noticed_s=1, ended_s=20, end_kind="provider_kill", bill={"refunded": 0.02}),
+        dict(id=2, ready_s=12, cause_instance=1),
+        dict(id=3, ready_s=12, cause_instance=0),
+    ]
+    (tmp_path / "instances.jsonl").write_text("".join(
+        json.dumps(dict(i, pool=pool, role="aggregated")) + "\n" for i in instances
+    ))
+    (tmp_path / "summary.json").write_text(json.dumps({
+        "bill": {"refunded": sum(i["bill"]["refunded"] for i in instances[:2])},
+        "per_pool": {pool: {"provider_losses": 2}},
+    }))
+    joined = dict(t_s=0, seq=0, role="aggregated", replica_id=0, generation=0, layout_id=12,
+                  transition="joined", state="serving", p=2, worker=0, member_ids=[0, 1],
+                  causal_instance_ids=[], causal_event_ids=[], failure_json=None)
+    invalidated = dict(joined, t_s=3, seq=1, transition="invalidated", state="orphaned",
+                       causal_instance_ids=[0], causal_event_ids=[2])
+    repaired = dict(joined, t_s=12, seq=2, generation=1, worker=1, member_ids=[3, 2])
+    name, schema = S.TABLES["pp_replica_events"]
+    table = pa.Table.from_pylist([joined, invalidated, repaired], schema=S.arrow_schema("pp_replica_events", []))
+    pq.write_table(table, tmp_path / name)
+    (tmp_path / "outputs.json").write_text(json.dumps({"schema": S.PP_OUTPUTS_SCHEMA, "files": {
+        name: dict(schema=schema, rows=table.num_rows, bytes=(tmp_path / name).stat().st_size),
+    }}))
+
+    row = row_for_run(tmp_path)
+    assert row["provider_losses"] == 2
+    assert row["bill_refunded"] == pytest.approx(0.03)
+    assert row["n_victims_recovered"] == 1
+    first, second = json.loads(row["recovery"])
+    assert (first["k"], first["k_serving"], first["kill_to_ready_s"]) == (1, 1, 9)
+    assert (second["k"], second["k_serving"], second["victims"]) == (1, 0, [])

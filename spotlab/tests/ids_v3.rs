@@ -661,6 +661,32 @@ fn identity_rejects_invalid_pool_constant_entries() {
 }
 
 #[test]
+fn cli_identifies_run_v3_aggregated_pp1_vllm_restart() {
+    let root = Scratch::new("aggregated-pp1");
+    let text = materialize(&fixture(), "pd", &[], &root.0);
+    let mut cfg: Value = toml::from_str(&text).unwrap();
+    let candidate = cfg["candidate"].as_table_mut().unwrap();
+    let mut role = candidate.remove("prefill").unwrap();
+    candidate.remove("decode");
+    candidate.remove("pd_ratio");
+    role.as_table_mut().unwrap().insert("multi_instance".into(), "pp".into());
+    candidate.insert("aggregated".into(), role);
+    candidate.insert("policy".into(), "vllm_restart".into());
+    let path = root.0.join("run.toml");
+    write(&path, toml::to_string(&cfg).unwrap());
+    let output = Command::new(env!("CARGO_BIN_EXE_spotlab-run"))
+        .arg("identity")
+        .arg(&path)
+        .current_dir(&root.0)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let id: Json = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(id["r"]["candidate"]["policy"], "vllm_restart");
+    assert!(id["run_id"].is_string());
+}
+
+#[test]
 fn pricing_manifest_uses_canonical_identity_and_omits_empty_digests() {
     let f = fixture();
     let scratch = Scratch::new("pricing-manifest");

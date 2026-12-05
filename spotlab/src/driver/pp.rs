@@ -954,6 +954,7 @@ impl Driver {
             || !self.pp.activations.is_empty()
             || !self.pp.drains.is_empty()
             || !self.pp.action_results.is_empty()
+            || self.engine.pp_batch_pending()
         {
             return Some(self.now);
         }
@@ -961,6 +962,14 @@ impl Driver {
     }
 
     pub(super) fn pp_start(&mut self) -> Result<(), String> {
+        // A deferred action during a timer can queue detection after the
+        // dispatch phase of process_external. Settle that work first.
+        if self.pp.detections.first_key_value().is_some_and(|(key, _)| key.0 .0 <= self.now)
+            || !self.pp.drains.is_empty()
+            || !self.pp.action_results.is_empty()
+        {
+            return Ok(());
+        }
         while let Some(intent) = self.pp.loads.pop_first() {
             self.pp_start_load(intent)?;
             if self.engine.next_event_time().is_some_and(|t| t <= self.now)
@@ -987,6 +996,11 @@ impl Driver {
         }
         if !self.pp.epochs.is_empty() {
             self.submit_pending()?;
+        }
+        // Submission can enqueue same-time IL arrivals. Drain them and any
+        // ensuing completions before starting the next PP batch.
+        if self.engine.next_event_time().is_none_or(|t| t > self.now) {
+            self.engine.release_pp_batch();
         }
         Ok(())
     }
@@ -1016,6 +1030,11 @@ impl Driver {
         self.tr(|| format!("joined:{}", worker.0));
         self.submit_pending()?;
         self.dispatch(None, |p, c| p.on_replica_ready(c, key))
+    }
+
+    pub(super) fn pp_notice_worker(&self, instance: InstanceId) -> Option<WorkerId> {
+        let key = self.pp.dependencies.get(&instance)?;
+        self.pp_current(*key).then(|| self.pp.groups[&key.replica].worker).flatten()
     }
 
     pub(super) fn pp_failure_role(&self, pool: PoolId, worker: Option<WorkerId>) -> Option<Role> {
@@ -1053,20 +1072,26 @@ impl Driver {
         reason: FailKind,
         at: Time,
     ) {
-        let request = &self.buf.reqs[i];
+        let request = &mut self.buf.reqs[i];
         let attempt = (i, request.attempts);
         self.pp.holds.insert(attempt);
         let key = worker.and_then(|w| self.pp.history.get(&w)).map(|s| s.key);
         if let Some(loss) = key.and_then(|k| self.pp.losses.get_mut(&k)) {
             loss.attempts.push(attempt);
         } else {
+            request.recovery.push(RecoveryMark {
+                t: at,
+                kind: "failed",
+                instance: request.instance,
+            });
+            let id = request.id.clone();
             self.pp_queue_detection(
                 PpFailure {
                     role,
                     failed_execution: key,
                     expected_repair: None,
                     cause: PpFailureCause::RequestFailure(reason),
-                    failed: vec![request.id.clone()],
+                    failed: vec![id],
                     occurred_at: at,
                     detect_at: at,
                 },
@@ -1328,7 +1353,8 @@ impl Driver {
                 self.pp.epochs.get_mut(&loss.role).unwrap().0 += 1;
             }
             let members = loss.members.into_iter().flatten().collect();
-            let cause = if !loss.victims.is_empty() {
+            let physical_victim = loss.victims.first().map(|v| v.instance);
+            let cause = if physical_victim.is_some() {
                 PpFailureCause::PhysicalLoss {
                     victims: loss.victims.into_iter().collect(),
                     head_lost: false,
@@ -1352,6 +1378,14 @@ impl Driver {
             let mut attempts = loss.attempts;
             attempts.sort_unstable();
             attempts.dedup();
+            for &(i, _) in &attempts {
+                let request = &mut self.buf.reqs[i];
+                request.recovery.push(RecoveryMark {
+                    t: self.now,
+                    kind: "failed",
+                    instance: physical_victim.or(request.instance),
+                });
+            }
             let mut failed: Vec<_> = attempts
                 .iter()
                 .map(|&(i, _)| self.buf.reqs[i].id.clone())

@@ -600,6 +600,26 @@ impl Scheduler {
         self.prefetches = still_flying;
     }
 
+    /// Reap requests that finished the previous pass, without admitting or
+    /// running any work. PP uses this at the completion side of its fence.
+    pub(crate) fn reap_finished(&mut self, now: f64, completed: &mut Vec<Request>) {
+        let mut idx = 0;
+        while idx < self.running.len() {
+            if self.running[idx].is_finished() {
+                let mut req = self.running.remove(idx);
+                // Publish a session's re-entry to the cache before freeing
+                // its blocks, so the outlook policies see the marks.
+                let outlook = req.outlook_at(now);
+                self.kv_cache_manager.set_request_outlook(&mut req, outlook);
+                self.plan_prefetch(&req, now);
+                self.kv_cache_manager.free_request(&mut req);
+                completed.push(req);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
     /// Main scheduling function, called once per iteration.
     pub fn schedule(&mut self, current_time: f64) -> ScheduleDecision {
         self.schedule_step(current_time, StepPlan::Auto)
@@ -624,26 +644,8 @@ impl Scheduler {
         let mut token_budget = self.config.max_num_batched_tokens;
         decision.completed.append(&mut self.rejected);
 
-        // Phase 0: reap finished requests, freeing their blocks BEFORE any
-        // allocation this pass. Within a step, retirement must precede
-        // growth: a request later in `running` may have finished, and an
-        // earlier request's allocation should be able to use those blocks.
-        let mut idx = 0;
-        while idx < self.running.len() {
-            if self.running[idx].is_finished() {
-                let mut req = self.running.remove(idx);
-                // A session step announces its re-entry to the cache
-                // before its blocks go back on the free list, so the
-                // outlook policies see the marks as the blocks are freed.
-                let outlook = req.outlook_at(current_time);
-                self.kv_cache_manager.set_request_outlook(&mut req, outlook);
-                self.plan_prefetch(&req, current_time);
-                self.kv_cache_manager.free_request(&mut req);
-                decision.completed.push(req);
-            } else {
-                idx += 1;
-            }
-        }
+        // Phase 0: free finished requests' blocks before any new allocation.
+        self.reap_finished(current_time, &mut decision.completed);
 
         // Prefetches due now start before admission competes for the
         // free blocks they land in.

@@ -1,8 +1,10 @@
-"""Per-loss recovery timelines from ``instances.jsonl`` (docs/schemas.md §6.5), for F3/F4.
+"""Per-loss recovery timelines for F3/F4 (docs/schemas.md §6.5 and §6.7.8).
 
 A *shock cluster* is the set of our instances killed at one timestamp (arch §6.4: all events with
-equal timestamp; one pool event's victims share its deadline). For each **serving** victim (not a
-standby that was never promoted), capacity returns at the earliest of
+equal timestamp; one pool event's victims share its deadline). For PP, each invalidated serving
+execution with a causal provider kill contributes one loss, attributed to its first causal provider
+victim. Capacity returns at the next join of that replica. For each legacy serving victim,
+capacity returns at the earliest of
 
 * ``ready_s`` of a non-standby replacement launched for it (``cause_instance == victim.id``; a
   replacement killed before it was ready is followed to its own replacement);
@@ -39,14 +41,36 @@ def _serving_at_kill(v: dict) -> bool:
     return p is not None and p <= v["ended_s"]
 
 
-def clusters_from_instances(instances: List[dict]) -> List[dict]:
+def _pp_execution_losses(events: List[dict], killed: dict) -> tuple[set[int], dict]:
+    """Identify PP members and index serving execution losses by causal provider victim."""
+    members = {i for e in events for i in e["member_ids"]}
+    joined = {(e["replica_id"], e["generation"]) for e in events if e["transition"] == "joined"}
+    next_join = {}
+    losses = {}
+    for e in sorted(events, key=lambda e: e["seq"], reverse=True):
+        replica, generation = e["replica_id"], e["generation"]
+        if e["transition"] == "joined":
+            next_join[replica] = (generation, e["t_s"])
+        elif e["transition"] == "invalidated" and (replica, generation) in joined:
+            victim = next((i for i in e["causal_instance_ids"]
+                           if i in killed and killed[i]["ended_s"] == e["t_s"]), None)
+            if victim is not None:
+                successor, ready = next_join.get(replica, (generation, math.inf))
+                losses.setdefault(victim, []).append(ready if successor > generation else math.inf)
+    return members, losses
+
+
+def clusters_from_instances(instances: List[dict], pp_events: Optional[List[dict]] = None) -> List[dict]:
     killed = [i for i in instances if i.get("end_kind") == "provider_kill" and i.get("ended_s") is not None]
     if not killed:
         return []
-    serving = sorted((v for v in killed if _serving_at_kill(v)),
+    pp_members, pp_losses = _pp_execution_losses(pp_events or [], {i["id"]: i for i in killed})
+    serving = sorted((v for v in killed if v["id"] not in pp_members and _serving_at_kill(v)),
                      key=lambda v: (_f(v.get("noticed_s")) if v.get("noticed_s") is not None else v["ended_s"], v["id"]))
+    legacy_ids = {v["id"] for v in serving}
     promo_of = {}
-    for p in sorted(_f(i["promoted_s"]) for i in instances if i.get("promoted_s") is not None):
+    for p in sorted(_f(i["promoted_s"]) for i in instances
+                    if i["id"] not in pp_members and i.get("promoted_s") is not None):
         for v in serving:
             if v["id"] in promo_of:
                 continue
@@ -56,7 +80,7 @@ def clusters_from_instances(instances: List[dict]) -> List[dict]:
                 break
     repls = {}
     for i in instances:
-        if i.get("cause_instance") is not None and not i.get("standby"):
+        if i["id"] not in pp_members and i.get("cause_instance") is not None and not i.get("standby"):
             repls.setdefault(i["cause_instance"], []).append(i)
 
     def returns(vid: int, depth: int = 0) -> float:
@@ -78,13 +102,18 @@ def clusters_from_instances(instances: List[dict]) -> List[dict]:
     out = []
     for t, vs in sorted(groups.items()):
         rec, n2r, lost, cens, victims = [], [], 0.0, False, []
-        sv = [v for v in vs if _serving_at_kill(v)]
-        for v in sv:
-            r = returns(v["id"])
+        losses = []
+        for v in vs:
+            vid = v["id"]
+            if vid in legacy_ids:
+                r = returns(vid)
+                losses.append((v, r, "promotion" if promo_of.get(vid, math.inf) <= r else "replacement"))
+            losses.extend((v, ready, "replacement") for ready in pp_losses.get(vid, ()))
+        for v, r, via in losses:
             n = float(v["noticed_s"]) if v.get("noticed_s") is not None else math.nan
             victims.append({"id": v["id"], "kill_to_ready_s": r - t if math.isfinite(r) else math.nan,
                             "notice_to_ready_s": r - n if math.isfinite(r) else math.nan,
-                            "via": "promotion" if promo_of.get(v["id"], math.inf) <= r else "replacement"})
+                            "via": via})
             if not math.isfinite(r):
                 cens = True
                 continue
@@ -92,14 +121,14 @@ def clusters_from_instances(instances: List[dict]) -> List[dict]:
             if v.get("noticed_s") is not None:
                 n2r.append(r - float(v["noticed_s"]))
             lost += max(0.0, r - t)
-        if not sv:
+        if not losses:
             recovery = 0.0
         else:
             recovery = max(rec) if rec and not cens else math.nan
         out.append({
             "t_kill_s": t,
             "k": len(vs),
-            "k_serving": len(sv),
+            "k_serving": len(losses),
             "recovery_s": recovery,
             "kill_to_ready_s": recovery,
             "notice_to_ready_s": max(n2r) if n2r and not cens else math.nan,
@@ -138,4 +167,21 @@ def clusters_for_run(run_dir: Path) -> Optional[List[dict]]:
         inst = [json.loads(line) for line in p.read_text().splitlines() if line.strip()]
     except (OSError, ValueError):
         return None
-    return clusters_from_instances(inst)
+    pp_events = None
+    outputs_path = run_dir / "outputs.json"
+    if outputs_path.is_file() and any(i.get("end_kind") == "provider_kill" for i in inst):
+        from tools.common.outputs_schema import PP_OUTPUTS_SCHEMA, TABLES
+
+        try:
+            manifest = json.loads(outputs_path.read_text())
+            if manifest.get("schema") == PP_OUTPUTS_SCHEMA:
+                import pyarrow.parquet as pq
+
+                name, _ = TABLES["pp_replica_events"]
+                pp_events = pq.read_table(run_dir / name, columns=[
+                    "seq", "t_s", "transition", "replica_id", "generation",
+                    "member_ids", "causal_instance_ids",
+                ]).to_pylist()
+        except (OSError, ValueError):
+            return None
+    return clusters_from_instances(inst, pp_events)

@@ -87,6 +87,7 @@ def _rebill_ineligibility(cell: dict, provider: dict) -> str | None:
                for r in ROLES if r in cand):
         return legacy_ineligibility(cell, provider)
     proof = dict(cand)
+    pp_roles = set()
     for role in ROLES:
         if role not in cand:
             continue
@@ -96,6 +97,7 @@ def _rebill_ineligibility(cell: dict, provider: dict) -> str | None:
             normalized.pop("multi_instance")
         width = _pp_width(cand, rc)
         if width is not None:
+            pp_roles.add(role)
             if width < 1 or rc.get("replicas_per_instance", 1) != 1:
                 return f"candidate.{role}: invalid PP replica packing"
             normalized["replicas_per_instance"] = 1
@@ -115,7 +117,7 @@ def _rebill_ineligibility(cell: dict, provider: dict) -> str | None:
                     groups.append(entry)
                 normalized["market_mix"] = groups
         proof[role] = normalized
-    return legacy_ineligibility(dict(cell, candidate=proof), provider)
+    return legacy_ineligibility(dict(cell, candidate=proof), provider, mixed_standby_roles=pp_roles)
 
 
 def _rebill_layouts(table: dict, rpi: Dict[str, int]) -> Dict[str, RoleLayout]:

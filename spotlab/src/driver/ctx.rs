@@ -464,13 +464,13 @@ impl Ctx for DriverCtx<'_> {
     }
 
     fn resubmit(&mut self, reqs: &[RequestId], at: Time) {
-        let reqs: Vec<_> = reqs.iter().filter(|req| {
+        let eligible: Vec<_> = reqs.iter().filter(|req| {
             self.d.buf.index.get(*req).is_none_or(|&i| !self.d.pp_has_hold(i))
         }).cloned().collect();
-        if reqs.is_empty() {
+        if eligible.is_empty() && !reqs.is_empty() {
             return;
         }
-        if let Some(idx) = self.held_failed(&reqs, "resubmit") {
+        if let Some(idx) = self.held_failed(&eligible, "resubmit") {
             self.actions.push(Action::Resubmit(idx, at));
         }
     }

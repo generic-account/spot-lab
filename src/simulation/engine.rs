@@ -5,7 +5,7 @@
 //! pump it by alternating `next_event_time` / `submit` / `step`.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 
 use super::spec::{DepthSample, DraftPlan, PlanCosts, SpecPlanner};
 use crate::compute::ComputeEngine;
@@ -785,6 +785,10 @@ enum EventKind {
         pool: PoolId,
         worker: usize,
     },
+    PpBatchStart {
+        pool: PoolId,
+        worker: usize,
+    },
     /// The next transfer on the memory graph (a hand-off or a tier
     /// promotion) is due to complete under the rates in force when it was
     /// scheduled. `generation` invalidates events made stale by a later
@@ -1187,9 +1191,11 @@ pub struct Engine {
     /// due; only the event carrying the current generation is acted on.
     flow_generation: u64,
     flow_due: Option<f64>,
-    /// `worker_busy[pool][worker]` is true iff a `WorkerReady` for that
+    /// `worker_busy[pool][worker]` is true iff an evaluation for that
     /// worker is currently scheduled in the queue.
     worker_busy: Vec<Vec<bool>>,
+    /// PP evaluations waiting for the driver's external-event fence.
+    pp_batch_starts: VecDeque<(PoolId, usize)>,
     /// Per worker: the time of its armed `PrefetchDue` event, if any.
     prefetch_armed: Vec<Vec<Option<f64>>>,
     /// Hand-off transfers started, bytes moved, and bytes skipped because
@@ -1291,6 +1297,7 @@ impl Engine {
             flow_generation: 0,
             flow_due: None,
             worker_busy,
+            pp_batch_starts: VecDeque::new(),
             prefetch_armed,
             handoff_stats: HandoffStats::default(),
             reusable_kv_by_decode_worker: vec![ReusableKvStats::default(); decode_workers],
@@ -2534,6 +2541,7 @@ impl Engine {
             .retain(|p| p.pool != pool || p.leader != leader);
         self.events.retain(|e| match &e.kind {
             EventKind::WorkerReady { pool: p, worker: w }
+            | EventKind::PpBatchStart { pool: p, worker: w }
             | EventKind::PrefetchDue { pool: p, worker: w }
             | EventKind::WorkerJoin { pool: p, worker: w }
             | EventKind::WorkerRetire { pool: p, worker: w } => *p != pool || !members.contains(w),
@@ -2541,6 +2549,7 @@ impl Engine {
             EventKind::FlowDrain { .. } => false,
             _ => true,
         });
+        self.pp_batch_starts.retain(|&(p, w)| p != pool || w != leader);
         self.flow_due = None;
         (id, preemptions)
     }
@@ -3053,8 +3062,9 @@ impl Engine {
                 self.handle_arrival(*req)?;
                 StepOutcome::new(now, StepKind::Arrival)
             }
-            EventKind::WorkerReady { pool, worker } => {
-                let (iteration, completions) = self.handle_worker_ready(pool, worker);
+            EventKind::WorkerReady { pool, worker } | EventKind::PpBatchStart { pool, worker } => {
+                let start = matches!(ev.kind, EventKind::PpBatchStart { .. });
+                let (iteration, completions) = self.handle_worker_ready(pool, worker, start);
                 StepOutcome {
                     iteration,
                     completions,
@@ -3403,10 +3413,23 @@ impl Engine {
         }
     }
 
+    pub fn pp_batch_pending(&self) -> bool {
+        !self.pp_batch_starts.is_empty()
+    }
+
+    /// Release one fixed-timing PP batch evaluation after settling external
+    /// events at the current time. Step again before releasing another one.
+    pub fn release_pp_batch(&mut self) {
+        if let Some((pool, worker)) = self.pp_batch_starts.pop_front() {
+            self.push(self.current_time, EventKind::PpBatchStart { pool, worker });
+        }
+    }
+
     fn handle_worker_ready(
         &mut self,
         pool: PoolId,
         worker: usize,
+        start: bool,
     ) -> (Option<IterationInfo>, Vec<RequestTiming>) {
         // `WorkerReady` fires at the END of the worker's prior iteration (or
         // at t=0 when the worker first wakes). Mark idle and re-evaluate.
@@ -3433,6 +3456,26 @@ impl Engine {
             self.migration_boundary(pool, &members);
         }
         self.worker_busy[pool][worker] = false;
+
+        if self.topology.pools[pool].spec.pp.is_some() && !start {
+            // Commit the prior pass and publish its completions. Leave
+            // retained and waiting requests with the scheduler until the
+            // driver settles member losses, notices and cancellations.
+            let mut completed = Vec::new();
+            for &m in &members {
+                let w = self.topology.pools[pool].worker_mut(m);
+                w.overlap_first_tokens.clear();
+                w.scheduler.reap_finished(now, &mut completed);
+                self.report_first_tokens(pool, m);
+                self.flush_kv_events(pool, m);
+            }
+            self.settle_passes(pool, worker, false);
+            let timings = self.finish_worker_requests(pool, role, now, completed);
+            self.scratch.group = members;
+            self.worker_busy[pool][worker] = true;
+            self.pp_batch_starts.push_back((pool, worker));
+            return (None, timings);
+        }
 
         // Under an overlap scheduler the previous iteration's first tokens
         // wait for this iteration (below); the rest are out now.
@@ -3506,20 +3549,7 @@ impl Engine {
         // ran *during* this step, so they start at `end_time`: each gets its
         // own event there (queued before this worker's next `WorkerReady`,
         // so it fires first at that instant).
-        let mut timings = Vec::with_capacity(outcome.completed.len());
-        for req in outcome.completed {
-            if matches!(role, PoolRole::DisaggPrefill) {
-                self.record_session_prefill_work(&req);
-            }
-            if let Some(on) = req.worker {
-                self.topology.pools[pool].router.on_request_complete(
-                    &req.request_id,
-                    WorkerId(on),
-                    now,
-                );
-            }
-            timings.push(self.finalise(req, now));
-        }
+        let timings = self.finish_worker_requests(pool, role, now, outcome.completed);
         // The schedules' allocations and evictions happened now too.
         for &m in &members {
             self.flush_kv_events(pool, m);
@@ -3578,8 +3608,32 @@ impl Engine {
         }
         self.scratch.group = members;
         // SPOTLAB: patch 11. The previous pass ended now: its tokens commit.
-        self.settle_passes(pool, worker, false);
+        if !start {
+            self.settle_passes(pool, worker, false);
+        }
         (outcome.iteration, timings)
+    }
+
+    fn finish_worker_requests(
+        &mut self,
+        pool: PoolId,
+        role: PoolRole,
+        now: f64,
+        completed: Vec<Request>,
+    ) -> Vec<RequestTiming> {
+        completed.into_iter().map(|req| {
+            if matches!(role, PoolRole::DisaggPrefill) {
+                self.record_session_prefill_work(&req);
+            }
+            if let Some(on) = req.worker {
+                self.topology.pools[pool].router.on_request_complete(
+                    &req.request_id,
+                    WorkerId(on),
+                    now,
+                );
+            }
+            self.finalise(req, now)
+        }).collect()
     }
 
     /// SPOTLAB: patch 8. Preemptions so far on the group `members`.
