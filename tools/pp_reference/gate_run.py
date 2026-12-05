@@ -520,6 +520,14 @@ def fixtures() -> list[dict]:
               "spec": dict(_fx(P=2, cap=4, blocks=10, net={"hop_latency_s": 0.5, "link_rate_Bps": None},
                                arrivals=[_a("A", 0.0, 8, 3)]), case="fx_timeout_at_hop_end"),
               "tie_timeout": (1, 0), "expect": {"no_tokens": ["A"]}})
+    # Zero-duration variant: tau = 0, so the last stage's compute would complete at the hop
+    # end itself. §6.2 settles the tied timeout before any compute starts: no token, and the
+    # batch still retires at its physical time.
+    F.append({"name": "fx_timeout_tie_zero_tau", "kind": "fixture",
+              "spec": dict(_fx(P=2, cap=64, tau=0.0, blocks=10,
+                               net={"hop_latency_s": 1.0, "link_rate_Bps": None},
+                               arrivals=[_a("A", 0.0, 4, 1)]), case="fx_timeout_tie_zero_tau"),
+              "tie_timeout": (0, 0), "expect": {"no_tokens": ["A"], "nbatches": 1}})
     # §3.3 A4 / vLLM BlockPool: a finished request's FULL output blocks are hashed, so they
     # join the LRU tail when freed (only its partial last block goes to the head). 6 blocks:
     # V caches a 2-block prefix; F (1 prompt + 1 full output + 1 partial block) finishes; N
@@ -530,6 +538,22 @@ def fixtures() -> list[dict]:
     add("fx_output_block_lru", _fx(P=2, cap=64, blocks=6, arrivals=[
         _a("V", 0.0, 32, 1, prefix=pv), _a("F", 100.0, 16, 18), _a("N", 200.0, 48, 1),
         _a("W", 300.0, 33, 1, prefix=pv)]))
+    # Same, but F's output block fills exactly at its last scheduled position (17 outputs:
+    # positions 16..31), so no later allocation follows. vLLM's allocate_slots caches that
+    # block when position 31 is scheduled (computed + scheduled = 32); it is hashed when F
+    # frees it and joins the LRU tail. Reference: W hits 16 tokens.
+    add("fx_output_block_filled_last", _fx(P=2, cap=64, blocks=6, arrivals=[
+        _a("V", 0.0, 32, 1, prefix=pv), _a("F", 100.0, 16, 17), _a("N", 200.0, 48, 1),
+        _a("W", 300.0, 33, 1, prefix=pv)]))
+    # §3.3 A4 / vLLM BlockPool: eviction takes ONE block at a time from the free-queue head.
+    # 6 blocks. Z caches block 0 of prefix p64 (16 tokens); V extends the same prefix to 4
+    # blocks (a prefix-tree path of two segments: [0] shared with Z, [1..3] V's own) and frees
+    # them tail first; N needs 3 blocks: the 2 never-used ones and V's block 3. W re-sends
+    # p64: reference hits 48 tokens. Evicting V's whole [1..3] segment would leave 16.
+    p64 = {"id": "p64", "len": 64}
+    add("fx_lru_single_block_eviction", _fx(P=2, cap=128, blocks=6, arrivals=[
+        _a("Z", 0.0, 16, 1, prefix={"id": "p64", "len": 16}), _a("V", 100.0, 64, 1, prefix=p64),
+        _a("N", 200.0, 48, 1), _a("W", 300.0, 65, 1, prefix=p64)]))
     # §8.4 closed form: single dependent decode, TPOT = P tau + (P-1) x
     for P, tau, x in ((2, 1.0, 0.25), (4, 0.5, 0.1), (3, 0.2, 0.7)):
         add(f"fx_closed_form_P{P}", _fx(P=P, cap=64, tau=tau,
@@ -692,8 +716,13 @@ def main(argv=None) -> int:
     if not a.fixtures_only:
         cases += workload_cases(a.scale, a.seed)
     if a.cases:
-        want = set(a.cases.split(","))
+        want = {x for x in a.cases.split(",") if x}
+        unknown = sorted(want - {c["name"] for c in cases})
+        if unknown:
+            raise SystemExit(f"unknown or deselected cases: {', '.join(unknown)}")
         cases = [c for c in cases if c["name"] in want]
+    if not cases:  # an empty run must not report success
+        raise SystemExit("no cases selected")
     root = Path(a.out)
     root.mkdir(parents=True, exist_ok=True)
     reports = []

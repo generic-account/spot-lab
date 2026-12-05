@@ -261,19 +261,36 @@ def gate(ref: Trace, sim: Trace) -> dict:
     strata = {"ttft": _stratum(ttft, miss["ttft"]),
               "ttft_long": _stratum(ttft_long, miss["ttft_long"]),
               "itl": _stratum(itl, miss["itl"])}
-    # completion: every request that delivered tokens in the reference must be present in the
-    # simulator with the same number of committed tokens (a missing or unfinished request
-    # fails the gate even when it has no ITL and its TTFT stratum would otherwise be empty)
+    # completion: every reference request (whatever its outcome) must appear in the simulator
+    # with the same arrival, the same number of committed tokens (zero included: a cancelled or
+    # rejected request that gains a token fails) and the same terminal status. A missing record
+    # fails even when the request has no TTFT/ITL. When the simulator trace carries no status
+    # (the adapter derives it), only finished vs not finished is compared.
+    status_observed = "request.status" not in (sim.meta.get("missing_fields") or [])
     incomplete = []
     for rid, r in ref.requests.items():
-        n_ref = len(r.get("token_times") or [])
         s = sim.requests.get(rid)
-        n_sim = len(s.get("token_times") or []) if s else None
-        if n_ref and n_sim != n_ref:
-            incomplete.append({"id": rid, "ref_tokens": n_ref, "sim_tokens": n_sim})
+        n_ref = len(r.get("token_times") or [])
+        if s is None:
+            incomplete.append({"id": rid, "why": "missing", "ref_tokens": n_ref,
+                               "ref_status": r.get("status")})
+            continue
+        n_sim = len(s.get("token_times") or [])
+        why = []
+        if n_sim != n_ref:
+            why.append(f"tokens {n_ref} vs {n_sim}")
+        if abs(r["arrival"] - s["arrival"]) > EVENT_TOL * max(1.0, abs(r["arrival"])):
+            why.append(f"arrival {r['arrival']} vs {s['arrival']}")
+        rs_, ss_ = r.get("status"), s.get("status")
+        same = rs_ == ss_ if status_observed else (rs_ == "finished") == (ss_ == "finished")
+        if not same:
+            why.append(f"status {rs_} vs {ss_}")
+        if why:
+            incomplete.append({"id": rid, "why": "; ".join(why)})
     extra = sorted(set(sim.requests) - set(ref.requests))
     strata["completion"] = {"n": len(ref.requests), "unmatched": len(incomplete) + len(extra),
                             "applicable": True, "passed": not incomplete and not extra,
+                            "status_observed": status_observed,
                             "incomplete": incomplete[:20], "unknown_sim_requests": extra[:20]}
     rs, ss = ref.summary, sim.summary
     side = {}
@@ -294,8 +311,11 @@ def _entry_key(e: dict) -> tuple:
 
 def compare_events(ref: Trace, sim: Trace, tol: float = EVENT_TOL) -> dict:
     """Batch-by-batch equality of submitted entries, hop timing, wire bytes and
-    retirement. Returns {"equal": bool, "mismatches": [...] (first 20)}."""
+    retirement, plus per-stage compute [start, end] when the simulator trace records it
+    (derived compute intervals are not evidence and are skipped; `compute_compared` says
+    which). Returns {"equal": bool, "mismatches": [...] (first 20), ...}."""
     mism = []
+    compute_observed = "batch.compute" not in (sim.meta.get("missing_fields") or [])
     if len(ref.batches) != len(sim.batches):
         mism.append(f"batch count {len(ref.batches)} vs {len(sim.batches)}")
 
@@ -321,7 +341,16 @@ def compare_events(ref: Trace, sim: Trace, tol: float = EVENT_TOL) -> dict:
                     mism.append(f"batch {k} hop {i}: {f} {rh[i][f]} vs {sh[i][f]}")
             if rh[i]["wire_bytes"] != sh[i]["wire_bytes"]:
                 mism.append(f"batch {k} hop {i}: wire_bytes {rh[i]['wire_bytes']} vs {sh[i]['wire_bytes']}")
-    return {"equal": not mism, "mismatches": mism[:20], "num_mismatches": len(mism)}
+        if compute_observed:
+            rc, sc = rb.get("compute") or [], sb.get("compute") or []
+            if len(rc) != len(sc):
+                mism.append(f"batch {k}: compute stages {len(rc)} vs {len(sc)}")
+            for st, (a, b) in enumerate(zip(rc, sc)):
+                for j, f in enumerate(("start", "end")):
+                    if not close(a[j], b[j]):
+                        mism.append(f"batch {k} stage {st}: compute {f} {a[j]} vs {b[j]}")
+    return {"equal": not mism, "mismatches": mism[:20], "num_mismatches": len(mism),
+            "compute_compared": compute_observed}
 
 
 # ---- CLI ---------------------------------------------------------------------------
