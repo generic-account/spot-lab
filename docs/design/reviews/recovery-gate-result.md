@@ -106,6 +106,8 @@ Fixtures: `tools/recovery_reference/fixtures/slice_r2_cluster_{drain,replay}.tom
 
 ### B1 (b, suspected Rust bug): a weight load completes late after a sibling instance's load is cancelled
 
+> **Update:** root cause found. The real trigger is not the cancel. `Flows::ensure_rates` re-arms completions from stale bytes after a lazy fast-path `advance`. A patch and tests are in `docs/design/reviews/b1/README.md`. The "mechanism" and "affected results" paragraphs below are superseded by that file.
+
 In `slice_r2_cluster_replay`, replacements 6 and 7 are launched at 1082.37 s, are running at 1097.37 s, and start their `wl:` flows at 1217.37 s (2 flows each, 141.1 GB, 2.5 GB/s per flow). At 1241.005 s the trace notices instance 6. The driver's `drain` (`cancelled_startup: true`) cancels 6's flows; `moved_bytes` = 59.095 GB, correct for 23.64 s at 2.5 GB/s.
 
 - Instance 7's flows should complete at 1217.37 + 56.44 = **1273.81 s**.
