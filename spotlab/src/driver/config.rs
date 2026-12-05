@@ -2187,6 +2187,12 @@ impl RunConfig {
                 ));
             }
         }
+        // A `[roles.<role>.pp]` table for a role the run does not have would only change ids.
+        for (name, x) in &self.roles {
+            if x.pp.is_some() && !roles.iter().any(|(role, _)| role.to_string() == *name) {
+                return Err(format!("[roles.{name}.pp]: no role {name} in this run's candidate"));
+            }
+        }
         if self.network.pp_hop_latency_us.is_some_and(|l| !(l.is_finite() && l >= 0.0)) {
             return Err("[network] pp_hop_latency_us must be finite and >= 0".into());
         }

@@ -3071,6 +3071,33 @@ mod pp_tests {
     }
 
     #[test]
+    fn pp_member_kill_with_a_private_partial_block_replays_cleanly() {
+        // Codex review 2, item 1: an 8200-token hashed prompt chunks at 8192, so its second
+        // chunk leaves block 512 partial (private) in flight when member 1 dies. The
+        // resubmitted request re-prefills on the replacement with no stale private count.
+        let t0 = staged_submit_t();
+        let mut fx = fixtures(2);
+        fx.fleet.clear();
+        fx.pp_timing = Some(staged());
+        fx.net = Some((1e9, 1e9, 1e12));
+        fx.nic_burst = Some(NicBurst { burst_bytes_per_s: 1e9, baseline_bytes_per_s: 1e8, burst_s: 1e6 });
+        fx.reqs = vec![(0.0, 8200, 2)];
+        let create = plan(ReplicaTarget::New, vec![launch(), launch()]);
+        let kills: Vec<(u64, Time, &[u64], f64)> = vec![(2, t0 + 0.25, &[1u64][..], 0.0)];
+        let (d, log) = scenario(
+            fx, Some(ReplaceAt::Kill), &kills, vec![(0.0, Command::Plans(vec![create]))],
+        );
+        let d = d.run().unwrap().driver;
+        assert_no_dup_or_loss(&d);
+        assert_eq!(log.lock().unwrap().failure.len(), 1);
+        let r = &d.requests()[0];
+        assert!(r.attempts >= 1 && r.first_commit_t.unwrap() > t0 + 1.0, "{:?}", r.first_commit_t);
+        // Every live member's KV is whole again: the replay held and returned exactly its blocks.
+        let free: Vec<u64> = (0..64).filter_map(|w| d.engine.worker_free_blocks(WorkerId(w))).collect();
+        assert!(!free.is_empty() && free.iter().all(|&f| f == 2048), "{free:?}");
+    }
+
+    #[test]
     fn pp_kill_tied_with_hop_readiness_starts_no_hop_and_replays() {
         // Member 1 dies as stage 0 finishes: the killed execution starts no hop and never
         // commits; the request completes once, on the replacement execution.

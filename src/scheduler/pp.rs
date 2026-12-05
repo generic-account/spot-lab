@@ -281,7 +281,7 @@ impl Scheduler {
                 AdmissionRule::FullSequence => chunk_end.max(known),
                 AdmissionRule::FirstChunk => chunk_end,
             };
-            if !self.kv_cache_manager.can_grow_to(request, gate) {
+            if !self.kv_cache_manager.can_grow_to_cached(request, gate, cached) {
                 break;
             }
             let mut request = self.waiting.remove(pos).unwrap();
@@ -680,6 +680,103 @@ mod tests {
         let b = drain_serial(&mut s, 300.0);
         assert_eq!(shape(&b[0]), vec![("w", 16, 17)]);
         assert_eq!(s.kv_cache_manager().num_free_blocks(), 6);
+    }
+
+    #[test]
+    fn a_lost_worker_resets_the_private_split_and_the_request_replays() {
+        // Codex review 2, item 1: a chunked, hashed prompt holds a private
+        // partial block when its worker is lost; the resubmitted request
+        // must carry no stale private count into a fresh worker.
+        let mut s = shared_prefix_scheduler();
+        form_submit(&mut s, 0.0);
+        let mut a = s.running()[0].clone();
+        assert_eq!((a.request_id.as_str(), a.kv_private), ("a", 1));
+        a.lose_worker(0.5);
+        let reset = (a.kv_private, a.kv_dup);
+        // The replay on a fresh worker holds and returns exactly its blocks
+        // (with a stale count its first allocation skips the path refs).
+        let mut s2 = pp_scheduler(|c| c.max_num_batched_tokens = 64, 100);
+        s2.add_request(a);
+        let b = form_submit(&mut s2, 1.0);
+        assert_eq!(s2.kv_cache_manager().num_free_blocks(), 100 - 2);
+        s2.retire_pp_batch(&b, 1.5);
+        drain_serial(&mut s2, 2.0);
+        assert_eq!(s2.kv_cache_manager().num_free_blocks(), 100);
+        assert_eq!(reset, (0, 0));
+    }
+
+    #[test]
+    fn readmission_hits_surviving_output_blocks_past_the_prompt() {
+        // Codex review 2, item 2 (pp.md §3.3 A4): the lookup bound is every
+        // known token short of the last, so a preempted request with a full
+        // output block hits it on re-admission (vLLM num_tokens − 1).
+        let mut s = pp_scheduler(|c| c.max_num_batched_tokens = 64, 100);
+        let mut a = req("a", 16, 40);
+        a.prompt_block_hashes = vec![9];
+        s.add_request(a);
+        let mut now = 0.0;
+        while s.running().first().is_none_or(|r| r.num_output_tokens < 20) {
+            let b = form_submit(&mut s, now);
+            s.retire_pp_batch(&b, now + 0.5);
+            now += 1.0;
+        }
+        let snap = s.running()[0].clone();
+        assert_eq!(snap.num_output_tokens, 20);
+        assert_eq!(s.pp_cancel_running("a"), Some(()));
+        // 36 known tokens: blocks 0 (prompt) and 1 (output) are full and cached.
+        assert_eq!(s.kv_cache_manager().peek_prefix_cache(&snap).hbm_tokens, 32);
+    }
+
+    #[test]
+    fn a_block_two_live_requests_both_computed_is_held_twice() {
+        // Codex review 2, item 3: A and B share block 0 and both fill it in
+        // the same batch. vLLM V1 caches B's copy as a duplicate and keeps
+        // both allocations: 4 blocks (A's 0 and 1, B's copy of 0 and its 1),
+        // not 3 (B sharing A's block 0).
+        let mut s = pp_scheduler(
+            |c| {
+                c.max_num_batched_tokens = 64;
+                c.long_prefill_token_threshold = 10;
+            },
+            100,
+        );
+        s.add_request(hashed("a", &[1, 2]));
+        s.add_request(hashed("b", &[1, 3]));
+        let b0 = form_submit(&mut s, 0.0);
+        assert_eq!(shape(&b0), vec![("a", 0, 10), ("b", 0, 10)]);
+        let b1 = form_submit(&mut s, 0.0);
+        assert_eq!(shape(&b1), vec![("a", 10, 10), ("b", 10, 10)]);
+        assert_eq!(s.kv_cache_manager().num_free_blocks(), 100 - 4);
+        assert_eq!(s.running()[1].kv_dup, 1);
+        drain_serial(&mut s, 1.0);
+        assert_eq!(s.kv_cache_manager().num_free_blocks(), 100);
+    }
+
+    #[test]
+    fn a_duplicate_block_counts_against_tight_capacity() {
+        // Item 3 at capacity: 3 blocks admit A and B (one block each in
+        // use); A's block 1 takes the last free block, and B's duplicate of
+        // block 0 needs a fourth, so B (the tail) is preempted.
+        let mut s = pp_scheduler(
+            |c| {
+                c.max_num_batched_tokens = 64;
+                c.long_prefill_token_threshold = 10;
+            },
+            3,
+        );
+        s.add_request(hashed("a", &[1, 2]));
+        s.add_request(hashed("b", &[1, 3]));
+        let b0 = form_submit(&mut s, 0.0);
+        assert_eq!(shape(&b0), vec![("a", 0, 10), ("b", 0, 10)]);
+        let f = s.form_pp_batch(0.0);
+        assert_eq!(f.preempted, 1);
+        s.submit_pp_batch(&f.entries, 0.0);
+        let b1: Vec<PpEntry> = f.entries.into_iter().map(|(_, e)| e).collect();
+        assert_eq!(shape(&b1), vec![("a", 10, 10)]);
+        s.retire_pp_batch(&b0, 0.5);
+        s.retire_pp_batch(&b1, 0.6);
+        drain_serial(&mut s, 1.0);
+        assert_eq!(s.kv_cache_manager().num_free_blocks(), 3);
     }
 
     #[test]

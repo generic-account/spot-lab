@@ -853,6 +853,13 @@ fn cli_pp2_rejects_a_layout_that_does_not_match_expect() {
         .map(|_| ())
         .unwrap_err();
     assert!(err.contains("requires [roles.aggregated.pp]"), "{err}");
+    // A PP table for a role the run does not have is rejected (it would only change ids).
+    let pp = text.split("\n[roles.aggregated.pp]").nth(1).unwrap();
+    let stray = format!("{text}\n[roles.decode.pp]{}", pp.replace("[roles.aggregated.pp.expect]", "[roles.decode.pp.expect]"));
+    let err = spotlab::driver::config::RunConfig::from_toml_str(&stray)
+        .map(|_| ())
+        .unwrap_err();
+    assert!(err.contains("[roles.decode.pp]: no role decode"), "{err}");
 }
 
 #[test]
