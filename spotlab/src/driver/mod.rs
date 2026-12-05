@@ -1030,7 +1030,9 @@ impl Driver {
     pub fn run(mut self) -> Result<RunOutput, String> {
         loop {
             let t_ext = self.next_external();
-            let t_eng = self.engine.next_event_time();
+            // PP starts are released by the external phase after tie-time
+            // completions, losses and notices have settled.
+            let t_eng = self.engine.next_queued_event_time();
             let t_next = match (t_ext, t_eng) {
                 (None, None) => break,
                 (Some(a), None) | (None, Some(a)) => a,
@@ -1065,7 +1067,7 @@ impl Driver {
 
     /// Advances the engine to `tx` and processes every external event at `tx`.
     pub(crate) fn external_step(&mut self, tx: Time) -> Result<(), String> {
-        let t_eng = self.engine.next_event_time();
+        let t_eng = self.engine.next_queued_event_time();
         // §8.2: advance_to past a pending engine event is a bug.
         assert!(
             t_eng.is_none_or(|te| te > tx),
@@ -1074,7 +1076,7 @@ impl Driver {
         self.engine.advance_to(tx);
         self.now = tx;
         self.process_external(tx)?;
-        if self.engine.next_event_time().is_none_or(|at| at > tx)
+        if self.engine.next_queued_event_time().is_none_or(|at| at > tx)
             && self.ext.first_key_value().is_none_or(|(key, _)| key.0.0 > tx)
         {
             self.pp_start()?;
@@ -1898,7 +1900,7 @@ impl Driver {
     /// availability.md §3.5.4: the engine barrier, then the `on_drained` batch at t.
     fn step_6a(&mut self, t: Time) -> Result<(), String> {
         if self.tracked_drain_outstanding() {
-            while self.engine.next_event_time() == Some(t) {
+            while self.engine.next_queued_event_time() == Some(t) {
                 let o = self.engine.step()?;
                 self.now = spotlab_core::max_time(self.now, o.time);
                 self.dispatch_engine(o)?;

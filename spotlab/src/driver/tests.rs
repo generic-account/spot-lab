@@ -2905,9 +2905,9 @@ mod pp_tests {
     }
 
     fn before(d: &mut Driver, until: Time) {
-        while let Some(t) = d.engine.next_event_time().into_iter().chain(d.next_external()).min_by(f64::total_cmp) {
+        while let Some(t) = d.engine.next_queued_event_time().into_iter().chain(d.next_external()).min_by(f64::total_cmp) {
             if t >= until { break; }
-            if d.engine.next_event_time() == Some(t) {
+            if d.engine.next_queued_event_time() == Some(t) {
                 let o = d.engine.step().unwrap();
                 d.now = o.time;
                 d.dispatch_engine(o).unwrap();

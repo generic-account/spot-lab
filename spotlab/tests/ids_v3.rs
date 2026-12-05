@@ -672,6 +672,13 @@ fn cli_identifies_run_v3_aggregated_pp1_vllm_restart() {
     role.as_table_mut().unwrap().insert("multi_instance".into(), "pp".into());
     candidate.insert("aggregated".into(), role);
     candidate.insert("policy".into(), "vllm_restart".into());
+    cfg.as_table_mut().unwrap().insert(
+        "policy".into(),
+        toml::from_str(
+            "pp_detect_s = 2.5\npp_restart_s = 45.5\npp_reload = \"local_survivors\"\npp_local_reload_gbps = 12.5",
+        )
+        .unwrap(),
+    );
     let path = root.0.join("run.toml");
     write(&path, toml::to_string(&cfg).unwrap());
     let output = Command::new(env!("CARGO_BIN_EXE_spotlab-run"))
@@ -682,7 +689,20 @@ fn cli_identifies_run_v3_aggregated_pp1_vllm_restart() {
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let id: Json = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(id["r"]["candidate"]["policy"], "vllm_restart");
+    let candidate = &id["r"]["candidate"];
+    assert_eq!(candidate["policy"], "vllm_restart");
+    assert_eq!(candidate["replace_at"], "kill");
+    assert_eq!(candidate["roles"]["aggregated"]["multi_instance"], "pp");
+    assert_eq!(candidate["roles"]["aggregated"]["pp"], 1);
+    assert_eq!(
+        candidate["pp_restart"],
+        json!({
+            "pp_detect_s": 2.5,
+            "pp_restart_s": 45.5,
+            "pp_reload": "local_survivors",
+            "pp_local_reload_gbps": 12.5,
+        })
+    );
     assert!(id["run_id"].is_string());
 }
 

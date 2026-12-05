@@ -334,6 +334,27 @@ def test_pp_rebill_accepts_mixed_standby_markets():
     assert "market_mix" in _rebill_ineligibility({"candidate": table}, provider)
 
 
+@pytest.mark.parametrize("outputs", [None, "{invalid", "[]"], ids=["missing", "malformed", "non-object"])
+def test_legacy_ledger_recovers_from_instances_with_invalid_outputs(tmp_path, outputs):
+    from analysis.ledger import row_for_run
+
+    instances = [
+        dict(id=0, ready_s=0, noticed_s=1, ended_s=3, end_kind="provider_kill"),
+        dict(id=1, ready_s=12, cause_instance=0),
+    ]
+    (tmp_path / "instances.jsonl").write_text("".join(json.dumps(i) + "\n" for i in instances))
+    if outputs is not None:
+        (tmp_path / "outputs.json").write_text(outputs)
+
+    row = row_for_run(tmp_path)
+    assert row["n_victims_recovered"] == 1
+    cluster, = json.loads(row["recovery"])
+    assert cluster["k_serving"] == 1
+    assert cluster["victims"] == [
+        {"id": 0, "kill_to_ready_s": 9, "notice_to_ready_s": 11, "via": "replacement"}
+    ]
+
+
 def test_pp_ledger_counts_execution_loss_once_and_keeps_detached_vm_settlement(tmp_path):
     from analysis.ledger import row_for_run
 

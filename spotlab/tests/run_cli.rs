@@ -149,6 +149,33 @@ fn cli_rejects_run_v2_pd_with_configured_pp1_prefill() {
     assert!(err.contains("PP P/D requires the package 4 connector"), "{err}");
 }
 
+#[test]
+fn cli_rejects_overlap_scheduling_for_configured_pp1() {
+    let dir = tmp("pp1-overlap");
+    let cfg = config_env(&dir, "replay", "process = { name = \"none\" }");
+    let legacy = std::fs::read_to_string(&cfg).unwrap().replace(
+        "[engine.scheduler]",
+        "[engine.scheduler]\noverlap_schedule = true",
+    );
+    spotlab::driver::config::RunConfig::from_toml_str(&legacy).unwrap();
+
+    let pp = legacy
+        .replace("policy = \"replay\"", "policy = \"vllm_restart\"")
+        .replace("[candidate.aggregated]", "[candidate.aggregated]\nmulti_instance = \"pp\"");
+    std::fs::write(&cfg, pp).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_spotlab-run"))
+        .arg(cfg)
+        .arg(dir.join("out"))
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{err}");
+    assert!(
+        err.contains("role aggregated: overlap_schedule = true is not supported for configured PP roles"),
+        "{err}"
+    );
+}
+
 fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("spotlab-run-cli-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);

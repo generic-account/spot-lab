@@ -24,6 +24,8 @@ import math
 from pathlib import Path
 from typing import List, Optional
 
+from tools.common.run_files import read_json
+
 PROMOTION_SLACK_S = 600.0
 
 
@@ -159,8 +161,9 @@ def victim_summary(clusters: List[dict]) -> dict:
 
 
 def clusters_for_run(run_dir: Path) -> Optional[List[dict]]:
-    """Clusters of one run directory; None when ``instances.jsonl`` is absent or unreadable."""
-    p = Path(run_dir) / "instances.jsonl"
+    """Clusters for one run, or None if the required history is unreadable."""
+    run_dir = Path(run_dir)
+    p = run_dir / "instances.jsonl"
     if not p.exists():
         return None
     try:
@@ -168,20 +171,23 @@ def clusters_for_run(run_dir: Path) -> Optional[List[dict]]:
     except (OSError, ValueError):
         return None
     pp_events = None
-    outputs_path = run_dir / "outputs.json"
-    if outputs_path.is_file() and any(i.get("end_kind") == "provider_kill" for i in inst):
+    manifest = (
+        read_json(run_dir / "outputs.json")
+        if any(i.get("end_kind") == "provider_kill" for i in inst)
+        else None
+    )
+    if isinstance(manifest, dict):
         from tools.common.outputs_schema import PP_OUTPUTS_SCHEMA, TABLES
 
-        try:
-            manifest = json.loads(outputs_path.read_text())
-            if manifest.get("schema") == PP_OUTPUTS_SCHEMA:
-                import pyarrow.parquet as pq
+        if manifest.get("schema") == PP_OUTPUTS_SCHEMA:
+            import pyarrow.parquet as pq
 
+            try:
                 name, _ = TABLES["pp_replica_events"]
                 pp_events = pq.read_table(run_dir / name, columns=[
                     "seq", "t_s", "transition", "replica_id", "generation",
                     "member_ids", "causal_instance_ids",
                 ]).to_pylist()
-        except (OSError, ValueError):
-            return None
+            except (OSError, ValueError):
+                return None
     return clusters_from_instances(inst, pp_events)

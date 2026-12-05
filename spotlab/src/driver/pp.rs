@@ -972,7 +972,7 @@ impl Driver {
         }
         while let Some(intent) = self.pp.loads.pop_first() {
             self.pp_start_load(intent)?;
-            if self.engine.next_event_time().is_some_and(|t| t <= self.now)
+            if self.engine.next_queued_event_time().is_some_and(|t| t <= self.now)
                 || self
                     .ext
                     .first_key_value()
@@ -999,7 +999,7 @@ impl Driver {
         }
         // Submission can enqueue same-time IL arrivals. Drain them and any
         // ensuing completions before starting the next PP batch.
-        if self.engine.next_event_time().is_none_or(|t| t > self.now) {
+        if self.engine.next_queued_event_time().is_none_or(|t| t > self.now) {
             self.engine.release_pp_batch();
         }
         Ok(())

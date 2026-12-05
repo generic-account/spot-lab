@@ -2110,7 +2110,7 @@ impl RunConfig {
         let engines = roles
             .iter()
             .map(|(role, _)| Ok((*role, self.engine.for_role(*role)?)))
-            .collect::<Result<_, String>>()?;
+            .collect::<Result<BTreeMap<_, _>, String>>()?;
         let mut has_pp = false;
         for &(role, r) in &roles {
             for value in [self.candidate.multi_instance.as_deref(), r.multi_instance.as_deref()].into_iter().flatten() {
@@ -2120,6 +2120,11 @@ impl RunConfig {
             }
             let pp = self.role_uses_pp(r);
             has_pp |= pp;
+            if pp && engines[&role].scheduler.overlap_schedule {
+                return Err(format!(
+                    "role {role}: overlap_schedule = true is not supported for configured PP roles"
+                ));
+            }
             if pp && (name != "vllm_restart" || r.dp_attention || self.roles.get(&role.to_string()).is_some_and(|r| r.spec.is_some())
                 )
             {

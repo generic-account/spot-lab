@@ -594,6 +594,9 @@ impl Topology {
         memory: &SharedMemoryGraph,
         first_id: usize,
     ) -> Result<Vec<Worker>, String> {
+        if spec.pp.is_some() && spec.scheduler.overlap_schedule {
+            return Err("overlap_schedule = true is not supported for configured PP pools".into());
+        }
         let cluster = &spec.cluster;
         cluster.step_cost.validate()?;
         let memory = spec.pp.is_none().then_some(memory);
@@ -1194,7 +1197,7 @@ pub struct Engine {
     /// `worker_busy[pool][worker]` is true iff an evaluation for that
     /// worker is currently scheduled in the queue.
     worker_busy: Vec<Vec<bool>>,
-    /// PP evaluations waiting for the driver's external-event fence.
+    /// PP evaluations eligible after the current time's queued events.
     pp_batch_starts: VecDeque<(PoolId, usize)>,
     /// Per worker: the time of its armed `PrefetchDue` event, if any.
     prefetch_armed: Vec<Vec<Option<f64>>>,
@@ -1485,7 +1488,18 @@ impl Engine {
         }
     }
 
+    /// Time of the next standalone step, including eligible PP batch starts.
     pub fn next_event_time(&self) -> Option<f64> {
+        let queued = self.next_queued_event_time();
+        if self.pp_batch_pending() && queued.is_none_or(|at| at > self.current_time) {
+            return Some(self.current_time);
+        }
+        queued
+    }
+
+    /// Time of the next heap event. A driver with external events uses this
+    /// until it can release pending PP starts with [`Self::release_pp_batch`].
+    pub fn next_queued_event_time(&self) -> Option<f64> {
         self.events.peek().map(|e| e.time)
     }
 
@@ -3016,19 +3030,25 @@ impl Engine {
         }
     }
 
-    /// Whether any work is in flight. `false` when the heap is empty AND
-    /// every pool has no running/waiting requests AND no parked handoffs.
+    /// Whether there are no queued events, pending PP starts, requests,
+    /// parked handoffs or migrations.
     pub fn is_idle(&self) -> bool {
         self.events.is_empty()
+            && !self.pp_batch_pending()
             && self.parked.is_empty()
             && self.mig.is_empty()
             && self.aggregate_running() == 0
             && self.aggregate_waiting() == 0
     }
 
-    /// Pop the next event and process it. Returns information about what
-    /// happened, including any completed requests.
+    /// Process the next event, releasing a PP start if the queued events at
+    /// the current time have settled. Returns any completed requests.
     pub fn step(&mut self) -> Result<StepOutcome, String> {
+        if self.pp_batch_pending()
+            && self.next_queued_event_time().is_none_or(|at| at > self.current_time)
+        {
+            self.release_pp_batch();
+        }
         let ev = self.events.pop().ok_or_else(|| {
             format!(
                 "step called with empty event queue (running={}, waiting={}, parked={}, t={})",
@@ -3464,7 +3484,6 @@ impl Engine {
             let mut completed = Vec::new();
             for &m in &members {
                 let w = self.topology.pools[pool].worker_mut(m);
-                w.overlap_first_tokens.clear();
                 w.scheduler.reap_finished(now, &mut completed);
                 self.report_first_tokens(pool, m);
                 self.flush_kv_events(pool, m);
@@ -5069,6 +5088,36 @@ mod tests {
         let iterations = run(&mut engine);
         assert_eq!(iterations.len(), 1);
         assert_eq!(iterations[0].iteration_time, 0.125);
+    }
+
+    #[test]
+    fn next_event_time_exposes_pending_pp_batch_start() {
+        let (cluster, model, scheduler) = pp_fixture();
+        let mut engine = Engine::new(Topology::aggregated_pp(cluster, model, scheduler, 2).unwrap());
+        engine.submit(Request::new("first".into(), 0, 0.0, 16, 1));
+        assert_eq!(engine.step().unwrap().kind, StepKind::Arrival);
+        assert!(engine.step().unwrap().iteration.is_none());
+        assert!(engine.pp_batch_pending());
+        assert!(!engine.is_idle());
+        assert_eq!(engine.next_queued_event_time(), None);
+        assert_eq!(engine.next_event_time(), Some(0.0));
+
+        engine.submit(Request::new("future".into(), 0, 10.0, 16, 1));
+        assert_eq!(engine.next_queued_event_time(), Some(10.0));
+        assert_eq!(engine.next_event_time(), Some(0.0));
+        engine.submit(Request::new("same-time".into(), 0, 0.0, 16, 1));
+        assert_eq!(engine.step().unwrap().kind, StepKind::Arrival);
+        assert_eq!(engine.next_event_time(), Some(0.0));
+        assert!(engine.step().unwrap().iteration.is_some());
+
+        let mut completed = 0;
+        while let Some(at) = engine.next_event_time() {
+            let outcome = engine.step().unwrap();
+            assert_eq!(outcome.time, at);
+            completed += outcome.completions.len();
+        }
+        assert_eq!(completed, 3);
+        assert!(engine.is_idle());
     }
 
     #[test]
