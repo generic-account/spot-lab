@@ -104,7 +104,7 @@ SpotLab is a CPU-only, trace-driven simulator. It answers: *what does it really 
    - **PP over small instances:** now in progress (see §1a).
      - **On the timeline (user, 2026-12-04: PP and big models are important):** SpotServe-style re-parallelization of survivors, as a recovery policy that ships with PP and with multi-instance large-model replicas, plus serving from degraded fleets. Motivation: a broken multi-instance replica leaves billed instances idle for hours, which can move average cost per request. Not needed for single-instance replicas, which current shapes are.
    - **AWS pricing accuracy** (not started): spot price history, Capacity Blocks, Savings Plans, network burst-credit token bucket (the user approved modeling it), storage and transfer.
-   - **Frontier mode** (approved, not designed): per-shape latency–throughput–cost frontiers; eviction-shifted frontiers; compare with Epoch / InferenceMAX.
+   - **Frontier mode:** designed and implemented (`docs/design/frontier.md`; load-sweep planner stage and fixed_concurrency). Spec: `experiments/frontier_llama70b_bf16.toml`. The sweep has not been run yet. Frontiers are the intended headline; the fixed q_min objective survives only in the older F1/F2 analysis. Run it after the Dec 5 analysis-audit fixes (`docs/design/reviews/results-audit-dec5.md`).
    - **Prefill CP:** `docs/design/cp.md`, draft. Recommendation: defer, since it only runs on Hopper and is MLA-only in vLLM.
 6. **Stretch:**
    - heterogeneous P/D experiments (the mechanism exists);
