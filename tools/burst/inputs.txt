@@ -14,13 +14,12 @@ workloads/mooncake-conversation.c131072.meta.json      # planner: context histog
 env/fit_pooled.json                                    # planner cells (regime_compound_k2 shape); spotlab-run eviction process
 
 # Coverage: the planner's default --coverage (<data-root>/data/coverage/{coverage,long_context}.json).
-coverage/coverage.json                                 # planner feasibility, measured_frac, spec sha256 per (hardware, tp)
+coverage/coverage.json                                 # planner feasibility, measured_frac, timing artifact references
 coverage/long_context.json                             # planner long-context extension (default coverage input)
 
-# Compiled AISim specs (--timing-dir): planner checks <sha>.bin exists and writes it into
-# [engine].spec; spotlab-run loads it. One per feasible (GPU, TP) of the shapes stage (9 shapes).
-# 2026-12-03: only the two H100 specs exist in data/; the others must be compiled first
-# (tools/aisim_probe/compile_spec.py), and stage_inputs.sh refuses until they exist.
+# Compiled AISim specs (--timing-dir): stage the bin filenames referenced by coverage below.
+# Legacy coverage derives these aliases from compile.spec_sha256. stage_inputs.sh requires
+# each listed file and stages symlink targets under the listed names.
 timing/specs/98cb898703e19bca.bin                      # p5.48xlarge   H100 TP4
 timing/specs/76c7ab3dff63c7f1.bin                      # p5.48xlarge   H100 TP8
 timing/specs/02a27454843415a7.bin                      # p5en.48xlarge H200 TP2

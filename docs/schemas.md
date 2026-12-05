@@ -443,18 +443,22 @@ Run.v2 retains its existing discount and manifest formats.
 ```json
 { "schema": "timing.coverage.v2", "aisim_commit": "8d4c500a…", "aic_commit": "6cd6f968…",
   "entries": [ {
-    "key": { "model": "llama-3.1-8b", "gpu": "h100_sxm", "backend": "vllm", "backend_version": "…",
-             "precision": "bf16", "tp": 1, "ep": 1, "kv_block_size": 16, "worker_type": "aggregated",
+    "label": "llama3.1-8b",
+    "key": { "model": "meta-llama/Meta-Llama-3.1-8B", "gpu": "h100_sxm", "backend": "vllm", "backend_version": "0.32.0",
+             "precision": "checkpoint", "tp": 1, "ep": 1, "pp": 1, "kv_block_size": 16,
              "database_mode": "SILICON", "nextn": 0 },
-    "spec_path": "timing/<sha>.bin", "compiles": true,
-    "provenance_by_context": [ { "context": [1, 8192], "batch": [1, 256], "silicon_frac": 0.98, "interp_frac": 0.02, "analytical_frac": 0.0 } ],
+    "spec_path": "c05295949f764920.bin", "compiles": true, "usable": true,
+    "worker_types": ["aggregated", "prefill", "decode"],
+    "provenance_by_context": [ { "phase": "prefill", "context": [1, 8192], "silicon_frac": 0.98 } ],
     "model_max_context": 131072,
-    "fits": { "weights_gib_per_gpu": 15.0, "kv_gib_per_gpu_free": 50.0 },
-    "dispatch_kind": null, "mixed_ops_supported": null,
-    "load_s": 0.5, "notes": "" } ] }
+    "memory": { "fits": true, "weights_gib_per_rank": 15.0, "kv_tokens_per_replica": 467000 },
+    "dispatch_kind": null, "mixed_ops_supported": true } ] }
 ```
 
-- `dispatch_kind` and `mixed_ops_supported` are filled by the Rust probe (patch A1).
+- Each `entries` row represents one probe tuple. `worker_types` lists the roles covered by that row, or is null when the input supplies no role restriction. Rows retain probe order. Long-context reports carry candidate metadata alongside the top-level `entries`.
+- `spec_path` is the bin filename relative to the planner's `--timing-dir`, or null when coverage supplies no runtime artifact. It may name an alias. The legacy tuples reader uses `<compile.spec_sha256>.bin`, which names the artifact using the short probe digest. The normalized record calls that diagnostic digest `compile.probe_sha256_16`. The compiler sidecar's full `spec_sha256` hashes the written bytes after clearing `systems_path`.
+- The planner also reads legacy `spotlab.coverage/1` tuples and `spotlab.long_context.v1` candidate entries. Legacy long-context rows supply coverage evidence with a null `spec_path`.
+- `dispatch_kind` is reserved for the Rust probe (patch A1). `mixed_ops_supported` records the mixed-step probe result when available.
 - A tuple is usable iff it compiles **and passes the probe queries**.
 - **Extrapolation is accepted and labeled** (user decision, 2026-12-01). The planner records, per run, the workload-weighted measured-data fraction: the share of priced work inside AISim's measured ranges.
 - `measured_frac` is written to every run's `plan.jsonl` meta and to the ledger column of the same name (null when no coverage tuple or no per-request lengths, e.g. session-form workloads). It is an **approximation**: priced work is token-weighted (prefill = input tokens at context ≈ input; decode = output tokens at context ≈ input + output/2), binned to 1024-token contexts, and each bin takes the `silicon_frac` of the coverage context bucket containing it (minimum over overlapping buckets; 0 beyond the last bucket). Batch composition and per-step time are ignored. P/D candidates weight the prefill role's value and the decode role's value by the workload's prefill/decode token totals.

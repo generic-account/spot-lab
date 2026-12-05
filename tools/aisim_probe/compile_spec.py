@@ -13,7 +13,9 @@ The spec's ``engine.systems_path`` is cleared before encoding so that the
 ``systems_root`` passed to ``Engine::from_spec_bytes`` at runtime is
 authoritative (a set ``systems_path`` would silently override it). A JSON
 sidecar ``<out>.json`` records the tuple, the resolved backend version, the
-spec's SHA-256 and the systems_path that was cleared.
+written bytes' full SHA-256 and the systems_path that was cleared. For coverage
+artifacts, use the filename in the coverage entry's ``spec_path`` as ``--out``
+under the planner's timing directory. That filename may be a historical alias.
 
 SPOTLAB: patch 16 (spec). Speculative schemes (docs/design/specdec.md §3.3):
 ``--spec-method mtp`` compiles ``nextn`` (the MTP module inside the generation
