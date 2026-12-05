@@ -136,7 +136,7 @@ def solve_layout(model_path: Path, P: int, tp: int, hbm_bytes: float, blocks: in
     m = load_il_model(model_path)
     inp = PPInputs(VOCAB, False, "bf16")
     kw = dict(tp=tp, ep=1, pp=P, hbm_bytes=hbm_bytes, gpu_memory_utilization=gmu, block_size=BS)
-    lay, why = resolve_layout(m, inp, workspace_bytes=0.0, **kw)
+    lay, why = resolve_layout(m, inp, workspace_bytes=0, **kw)
     if lay is None or why:
         return None, why
     need = max(s.weight_bytes_per_rank + s.kv_bytes_per_block_per_rank * (blocks + 0.5)
@@ -144,7 +144,7 @@ def solve_layout(model_path: Path, P: int, tp: int, hbm_bytes: float, blocks: in
     ws = math.floor(hbm_bytes * gmu - need)
     if ws < 0:
         return None, [f"kv target {blocks} does not fit"]
-    lay, why = resolve_layout(m, inp, workspace_bytes=float(ws), **kw)
+    lay, why = resolve_layout(m, inp, workspace_bytes=int(ws), **kw)
     if lay is None or why or lay.kv_blocks != blocks:
         return None, why or [f"solved {lay.kv_blocks if lay else None} != {blocks}"]
     return lay.table(), []
@@ -215,7 +215,7 @@ def shared_inputs(spec: dict) -> tuple[dict, dict]:
         inst = aws_instance(name)
         if inst["gpus"] != tp:
             continue
-        hbm = inst["hbm_gib_per_gpu"] * 2 ** 30
+        hbm = int(round(inst["hbm_gib_per_gpu"] * 2 ** 30))
         mt = model_toml(max_len, fixture)
         tmp = Path(os.environ.get("TMPDIR", "/tmp")) / f"ppgate_model_{os.getpid()}.toml"
         tmp.write_text(mt)
@@ -404,6 +404,7 @@ vocab_size = {lay['vocab_size']}
 tie_word_embeddings = false
 embedding_precision = "bf16"
 gpu_memory_utilization = {lay['gpu_memory_utilization']!r}
+hbm_bytes = {lay['hbm_bytes']}
 workspace_bytes = {lay['workspace_bytes']}
 [roles.aggregated.pp.expect]
 kv_heads_per_rank = {e['kv_heads_per_rank']}
