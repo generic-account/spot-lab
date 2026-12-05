@@ -1,4 +1,4 @@
-# HANDOFF: SpotLab (state as of 2026-12-02)
+# HANDOFF: SpotLab (state as of 2026-12-05; §1a is the newest)
 
 **Read `AGENTS.md` first.** It covers the durable rules: how the user wants work run, and the binding scope and modeling decisions. This file covers goals, state, results, next steps, setup and runbooks.
 
@@ -40,6 +40,45 @@ SpotLab is a CPU-only, trace-driven simulator. It answers: *what does it really 
 - independent-review fixes for migration over NICs, estimate path, seq limits, speculation-aware estimates, shared-NIC pruning, spec identity;
 - the cleanup pass: `spotlab-ff` became `spotlab-run --mode ff`, one-off tools went to `tools/archive/`, `build.rs` and `plan.py` were split, and `arch.md` was condensed.
 
+## 1a. Orchestrator state, 2026-12-05 ~17:40 UTC (newest; read before §1 and §3)
+
+**Merged on main (pushed):**
+- **Cleanup pass complete:** `docs/design/cleanup.md` (waves R/P/X/M, bugs B1–B8). Its last section lists the PP seams the reviews raised.
+- **PP design v6 approved** after five adversarial rounds: `docs/design/pp.md`, reviews in `docs/design/reviews/`.
+- **PP package 1** (node ownership, member placement) and **PP package 2** (replica membership, `vllm_restart` baseline, `outputs.v2` for configured PP roles). Each went through review and fix rounds and passed the full gate.
+- **PP1 byte-identity guard:** `tools/goldens/pp1_reference.py check tools/goldens/pp1_reference.json`, base `14a890f`. It covers 16 CLI fixtures at three output levels plus 18 planner TOMLs and IDs. Run it on Colab with `$BURST_ENV/venv/bin/python` after building `bin/spotlab-run`. A template script is in the orchestrator scratchpad as `refcheck.sh`: set the env, link aisim, build, then check.
+- **Owner decisions (8626fd5, in AGENTS.md and pp.md):**
+  - Recovery strategies are compared options: (a) full-size restart; (b) SpotServe role-wide, labeled as a research system; (c) restart smaller on survivors, a stock-vLLM mechanism.
+  - Mixed shapes in a role are allowed only transiently after recovery.
+  - Detection delay is tunable for all roles.
+  - Stage 1 plot redo is deferred.
+  - Validate PP on Llama-70B first; bigger machines and models come later.
+
+**In flight / queued:**
+1. **PP package 3** (stage-event timing, AISim pp=1 pricing at T(b)/P, per-rank KV, §8.3 gate, §8.4 NIC tie). A send_later reminder fires at 18:35 UTC to start it on Codex, branch `pp-pkg3` from main. The merge DAG is `1 → 2 → 3 → §8.3 gate → 6 → 4 → 5`.
+2. **Package 6, Python planner side:** a Claude Opus subagent is working in its own worktree (search `pp` axis, EP/KV-head feasibility, whole-group sizing with the reduced-ratio LCM rule, PP identity and dominance, run-config fields). Its Rust parts wait for package 3. Review its branch before merging.
+3. **Legacy detection delay** (`[policy].detect_s`, default 0): queued until package 3 merges, because it needs an engine-level deferred kill. Design:
+   - `kill_worker_deferred` plus `finish_removal`: the dead worker stays routable but inert until kill + d.
+   - A driver `Ext::Detect` event for zero-lead kills only.
+   - In-flight requests fail at the kill but reach the policy at detection. Arrivals in the window fail at detection.
+   - The router choice is a sensitivity: load-aware routers send extra traffic to the dead replica.
+4. **Later:**
+   - packages 4 (P/D KV transport, NIXL first token) and 5 (recovery options a, b, c);
+   - a simplification pass over the new PP code;
+   - bigger-model enablement;
+   - deferred cleanup items: B9 research reader includes sizing probes; provider `on_demand_guaranteed` terms; OPF counts deficits by instance; policy endpoints infer migration intent.
+
+**Capacity:**
+- Codex's 5-hour window is the bottleneck (about 2–3 big jobs per window). Weekly use was ~44% on Dec 5.
+- Antigravity pools are empty until about Dec 9 (Gemini) and Dec 11 (Claude/GPT). Never buy credits.
+- **Claude implementers are now allowed** (owner, Dec 5), via Agent subagents with worktree isolation; hub `claude` is read-only. Claude weekly was at 83% on Dec 5 and resets naturally Tue Dec 8 09:00 UTC. **Tell the owner when it runs out:** they will claim a weekly reset if that is well before the natural one.
+
+**Working rules learned this week:**
+- Write hub prompts with a quoted heredoc (`<<'EOF'`).
+- Commit only a patch's own paths. Never commit `tools/burst/COMMIT`.
+- Codex jobs can die on the 5-hour limit (`usage_limit_reached`). Salvage the worktree's `git diff`.
+- Reviews: Codex read-only at high effort. For design work, iterate review and revise until approved.
+
 ## 2. Key results and where they live (`data/`, not in git; copied to the server)
 
 | Result | Location | Headline |
@@ -62,7 +101,7 @@ SpotLab is a CPU-only, trace-driven simulator. It answers: *what does it really 
 3. **Smarter migration policies** `jit_hybrid`, `admission_hybrid`, `oracle_admission` are implemented (`docs/design/migration.md` §4; readings in `spotlab/src/policy/hybrid.rs`). Next, the **F3/F4 migration and network sweep:** migrate vs recompute vs drain across hazard, NIC tier, sharing mode, notice length; Mooncake and AgentX/DeepSeek-V4.
 4. **DeepSeek-V4 aggregated sweep** (~171 CPU-h, recommended next compute). FP8-dynamic Llama as a separate later experiment.
 5. **Paused designs.** These need adversarial review, then implementation:
-   - **PP over small instances:** `docs/design/pp.md`, draft v1, unreviewed. The user wants this direction.
+   - **PP over small instances:** now in progress (see §1a).
      - **On the timeline (user, 2026-12-04: PP and big models are important):** SpotServe-style re-parallelization of survivors, as a recovery policy that ships with PP and with multi-instance large-model replicas, plus serving from degraded fleets. Motivation: a broken multi-instance replica leaves billed instances idle for hours, which can move average cost per request. Not needed for single-instance replicas, which current shapes are.
    - **AWS pricing accuracy** (not started): spot price history, Capacity Blocks, Savings Plans, network burst-credit token bucket (the user approved modeling it), storage and transfer.
    - **Frontier mode** (approved, not designed): per-shape latency–throughput–cost frontiers; eviction-shifted frontiers; compare with Epoch / InferenceMAX.
