@@ -2,6 +2,7 @@
 //! summary `event` object.
 
 use super::*;
+use crate::driver::config::RunIdentity;
 
 /// Rep seed (schemas §0.5): `key_hash(seed_base, ["rep", U(i)])`.
 pub fn rep_seed(seed_base: u64, rep: u64) -> u64 {
@@ -75,16 +76,7 @@ pub fn candidate_id(raw: &toml::Value) -> String {
     }
 }
 
-/// `manifest.json` (schemas §6.2).
-pub fn manifest(
-    cfg: &RunConfig,
-    raw: &toml::Value,
-    info: &BuildInfo,
-    commits: Value,
-    consumed: (u64, u64),
-    status: &str,
-    pair: Option<&Value>,
-) -> Value {
+pub(in crate::driver) fn legacy_ids(raw: &toml::Value) -> (String, String, String) {
     let section = |k: &str| raw.get(k).cloned().unwrap_or(toml::Value::Table(Default::default()));
     let run_id = id_of(&canonical_json(raw));
     let candidate_id = candidate_id(raw);
@@ -93,6 +85,28 @@ pub fn manifest(
         env.insert(k.into(), section(k));
     }
     let env_id = id_of(&canonical_json(&toml::Value::Table(env)));
+    (run_id, env_id, candidate_id)
+}
+
+/// `manifest.json` (schemas §6.2).
+pub fn manifest(
+    cfg: &RunConfig,
+    identity: &RunIdentity,
+    info: &BuildInfo,
+    commits: Value,
+    consumed: (u64, u64),
+    status: &str,
+    pair: Option<&Value>,
+) -> Value {
+    let (schema, run_id, env_id, candidate_id) = match identity {
+        RunIdentity::V2(raw) => {
+            let (run_id, env_id, candidate_id) = legacy_ids(raw);
+            ("run.v2", run_id, env_id, candidate_id)
+        }
+        RunIdentity::V3(ids) => (
+            "run.v3", ids.run_id.clone(), ids.env_id.clone(), ids.candidate_id.clone(),
+        ),
+    };
     let mut components = json!({
         "workload": info.workload,
         "process": info.environment["process"],
@@ -113,8 +127,24 @@ pub fn manifest(
             components["opf"] = serde_json::to_value(o).unwrap_or(Value::Null);
         }
     }
+    if let RunIdentity::V3(ids) = identity {
+        let provider = &mut components["provider"];
+        if let Some(pricing) = ids.r.get("pricing") {
+            provider["pricing"] = pricing.clone();
+            let input_digests: BTreeMap<_, _> = ids.inputs.iter()
+                .filter(|(field, _)| field.starts_with("pricing."))
+                .map(|(field, input)| (field, &input["sha256"]))
+                .collect();
+            if !input_digests.is_empty() {
+                provider["input_digests"] = json!(input_digests);
+            }
+        }
+        if let Some(t0) = ids.r.get("t0_utc") {
+            provider["t0_utc"] = t0.clone();
+        }
+    }
     let mut m = json!({
-        "schema": "run.v2", "run_id": run_id, "experiment": cfg.experiment,
+        "schema": schema, "run_id": run_id, "experiment": cfg.experiment,
         "candidate_id": candidate_id, "env_id": env_id, "mode": cfg.mode, "rep": cfg.rep,
         "split": cfg.split, "commits": commits, "il_patches": IL_PATCHES,
         "timing_keys": [], "router": info.router, "components": components,

@@ -32,6 +32,9 @@ pub struct RolePlan {
     /// Active instances, of which the first `n_spot` are spot.
     pub n_inst: u32,
     pub n_spot: u32,
+    // Spot-first order within each slot also determines warm-start instance IDs.
+    // Legacy standby-market errors are reported when the fleet is built.
+    pub(in crate::driver) market_mix: Result<[(bool, Market, u32); 4], String>,
 }
 
 /// Packs every role of the candidate onto its instance type (see the module docs).
@@ -53,9 +56,10 @@ pub fn plan_roles(cfg: &RunConfig, catalog: &Catalog) -> Result<Vec<RolePlan>, S
             ));
         }
         let n_inst = rc.replicas / rpi;
-        let n_spot = if let Some(mix) = &rc.market_mix {
+        let (n_spot, standby) = if let Some(mix) = &rc.market_mix {
             let mut active = 0u64;
             let mut spot = 0u64;
+            let mut standby = (0, 0);
             let mut seen = BTreeMap::new();
             for entry in mix {
                 if !matches!(entry.market.as_str(), "spot" | "on_demand")
@@ -72,17 +76,25 @@ pub fn plan_roles(cfg: &RunConfig, catalog: &Catalog) -> Result<Vec<RolePlan>, S
                     if entry.market == "spot" {
                         spot += u64::from(entry.count);
                     }
+                } else if entry.market == "spot" {
+                    standby.0 = entry.count;
+                } else {
+                    standby.1 = entry.count;
                 }
             }
             if active != u64::from(n_inst) {
                 return Err(format!("role {role}: market_mix has {active} active instances, expected {n_inst}"));
             }
-            spot as u32
+            (spot as u32, Ok(standby))
         } else {
+            let standby = standby_market(rc).map(|market| match market {
+                Market::Spot => (rc.standby, 0),
+                Market::OnDemand => (0, rc.standby),
+            });
             if cfg.schema == "run.v3" {
-                standby_market(&rc)?;
+                standby.as_ref().map_err(Clone::clone)?;
             }
-            (rc.spot_fraction * f64::from(n_inst)).round() as u32
+            ((rc.spot_fraction * f64::from(n_inst)).round() as u32, standby)
         };
         out.push(RolePlan {
             role,
@@ -91,6 +103,12 @@ pub fn plan_roles(cfg: &RunConfig, catalog: &Catalog) -> Result<Vec<RolePlan>, S
             rpi,
             n_inst,
             n_spot,
+            market_mix: standby.map(|(spot, on_demand)| [
+                (false, Market::Spot, n_spot.min(n_inst)),
+                (false, Market::OnDemand, n_inst.saturating_sub(n_spot)),
+                (true, Market::Spot, spot),
+                (true, Market::OnDemand, on_demand),
+            ]),
         });
     }
     Ok(out)
@@ -101,35 +119,15 @@ pub fn plan_roles(cfg: &RunConfig, catalog: &Catalog) -> Result<Vec<RolePlan>, S
 pub fn fleet_of(cfg: &RunConfig, plans: &[RolePlan]) -> Result<Vec<FleetEntry>, String> {
     let mut fleet = Vec::new();
     for p in plans {
-        for j in 0..p.n_inst {
-            fleet.push(FleetEntry {
-                role: p.role,
-                market: if j < p.n_spot { Market::Spot } else { Market::OnDemand },
-                standby: false,
-                weights_resident: true,
-            });
-        }
-        if let Some(mix) = &p.cfg.market_mix {
-            for (name, market) in [("spot", Market::Spot), ("on_demand", Market::OnDemand)] {
-                for entry in mix.iter().filter(|e| e.slot == "standby" && e.market == name) {
-                    for _ in 0..entry.count {
-                        fleet.push(FleetEntry {
-                            role: p.role, market, standby: true,
-                            weights_resident: cfg.lifecycle.standby_weights_resident,
-                        });
-                    }
-                }
+        for &(standby, market, count) in p.market_mix.as_ref().map_err(Clone::clone)? {
+            for _ in 0..count {
+                fleet.push(FleetEntry {
+                    role: p.role,
+                    market,
+                    standby,
+                    weights_resident: !standby || cfg.lifecycle.standby_weights_resident,
+                });
             }
-            continue;
-        }
-        let sb_market = standby_market(&p.cfg)?;
-        for _ in 0..p.cfg.standby {
-            fleet.push(FleetEntry {
-                role: p.role,
-                market: sb_market,
-                standby: true,
-                weights_resident: cfg.lifecycle.standby_weights_resident,
-            });
         }
     }
     Ok(fleet)

@@ -41,20 +41,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use inference_lab::compute::{RankBatch, StepPricer};
-use inference_lab::config::{
-    ClusterSpec, ModelSpec, ParallelConfig, RouterConfig, SchedulerConfig,
-};
+use inference_lab::config::{ClusterSpec, ParallelConfig, RouterConfig, SchedulerConfig};
 use inference_lab::simulation::{Engine, Topology};
 use serde::Deserialize;
 use serde_json::json;
-use spotlab_core::workload::sources::{RequestComposition, RequestFile, RequestSource, Window};
+use spotlab_core::workload::sources::{RequestComposition, RequestSource, Window};
 use spotlab_core::EventStream;
 
+use crate::driver::build::{load_model, open_request_file, size_scheduler, IL_PATCHES};
+use crate::driver::config::resolve;
 use crate::pricer::{dispatch_name, AisimPricer};
 use crate::stats::summarize;
 use crate::workload::blocks;
-
-use crate::driver::build::IL_PATCHES;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -139,14 +137,6 @@ impl StepPricer for Counting {
     }
 }
 
-fn resolve(base: &Path, p: &Path) -> PathBuf {
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        base.join(p)
-    }
-}
-
 struct Done {
     line: usize,
     id: String,
@@ -174,30 +164,9 @@ pub fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     // Paths are relative to the current directory.
     let base = std::env::current_dir().map_err(|e| e.to_string())?;
 
-    let model_path = resolve(&base, &cfg.model);
-    let model: ModelSpec = toml::from_str(
-        &std::fs::read_to_string(&model_path)
-            .map_err(|e| format!("read {}: {e}", model_path.display()))?,
-    )
-    .map_err(|e| format!("{}: {e}", model_path.display()))?;
-    model.validate()?;
-
-    let workload_path = resolve(&base, &cfg.workload);
-    let file = RequestFile::open(&workload_path).map_err(|e| e.to_string())?;
-    let meta = file.meta().clone();
-    // `source_version` is not part of the core sidecar struct; read it for the manifest.
-    let source_version: Option<String> = std::fs::read_to_string(
-        spotlab_core::workload::sources::meta_path(&workload_path),
-    )
-    .ok()
-    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-    .and_then(|v| v.get("source_version").and_then(|x| x.as_str()).map(String::from));
-    if meta.max_context != u64::from(model.max_seq_len) {
-        return Err(format!(
-            "workload max_context {} != model max context {} (schemas §1.1)",
-            meta.max_context, model.max_seq_len
-        ));
-    }
+    let model = load_model(&resolve(&base, &cfg.model))?;
+    let file = open_request_file(&resolve(&base, &cfg.workload), &model)?;
+    let meta = file.meta();
     let t_end = cfg.t_end_s.unwrap_or(f64::INFINITY);
 
     let t_load = Instant::now();
@@ -217,15 +186,8 @@ pub fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     });
     let load_s = t_load.elapsed().as_secs_f64();
 
-    let mut sched = cfg.scheduler.clone();
-    let b_kv = blocks::hashing_block_size(sched.block_size);
-    sched.block_size = b_kv;
-    sched.max_model_len = Some(model.max_seq_len);
-    // The KV manager counts blocks of `kv_block_bytes` (content KV of a
-    // block); `kv_storage_bytes` adds the sliding-window bytes and would
-    // over-size capacity for windowed models (DeepSeek-V4: 4.1x).
-    let kv_block_bytes = model.kv_block_bytes(b_kv);
-    sched.kv_cache_capacity = cfg.kv_blocks * kv_block_bytes;
+    let sched = size_scheduler(cfg.scheduler, &model, cfg.kv_blocks);
+    let b_kv = sched.block_size;
 
     let mut cluster: ClusterSpec = toml::from_str(&format!("hardware = {:?}", cfg.hardware))
         .map_err(|e| format!("hardware {:?}: {e}", cfg.hardware))?;
@@ -461,7 +423,7 @@ pub fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
         "kv": {
             "block_size": b_kv,
             "blocks_per_replica": cfg.kv_blocks,
-            "block_bytes": kv_block_bytes,
+            "block_bytes": model.kv_block_bytes(b_kv),
             "capacity_bytes": kv_capacity_bytes,
             "active_frac": summarize(kv_active),
             "resident_prefix_frac": summarize(kv_resident),
@@ -493,7 +455,7 @@ pub fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
         "il_patches": IL_PATCHES,
         "config": cfg_path.display().to_string(),
         "workload": cfg.workload, "workload_source": meta.source,
-        "workload_source_version": source_version,
+        "workload_source_version": meta.source_version,
         "t_end_s": cfg.t_end_s, "model": model.name, "hardware": cfg.hardware,
         "tp": cfg.tp, "dp_attention": cfg.dp_attention, "replicas": cfg.replicas, "router": format!("{router:?}"),
         "scheduler": format!("{sched:?}"),

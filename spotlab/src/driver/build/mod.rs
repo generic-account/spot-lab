@@ -18,7 +18,7 @@ use std::sync::Arc;
 use inference_lab::compute::StepPricer;
 use inference_lab::config::{
     ClusterSpec, DisaggTopology, FabricConfig, FabricLink, HardwareConfig, LinkTemplate,
-    ModelSpec, NicTemplate, ParallelConfig,
+    ModelSpec, NicTemplate, ParallelConfig, SchedulerConfig,
 };
 use inference_lab::simulation::{Engine, MigrationConfig, MigrationMode, Topology};
 use serde_json::{json, Value};
@@ -39,7 +39,9 @@ use spotlab_core::env::{
 };
 
 use self::hardware::resolve_hardware_input;
-use super::config::{resolve, RoleConfig, RunConfig, UnavailableConfig};
+use super::config::{
+    resolve, ResolvedRun, RoleConfig, RoleEngine, RunConfig, RunIdentity, RunSetup, UnavailableConfig,
+};
 use super::doubles::ScriptedEnvironment;
 use super::{
     add_weight_source, AvailOutputs, Driver, DriverInit, DriverParams, EcAges, FleetEntry, NicBurst, RoleSpec,
@@ -61,6 +63,7 @@ pub use fleet::*;
 pub use hardware::*;
 pub use manifest::*;
 pub use network::*;
+pub(crate) use workload::open_request_file;
 use workload::*;
 
 /// Every IL patch compiled into this build (arch §11.2; `SPOTLAB: patch N` in `src/`), as
@@ -104,14 +107,50 @@ pub fn build_driver(
     base: &Path,
     pricers: &RolePricers,
 ) -> Result<(Driver, BuildInfo), String> {
+    build_driver_with(cfg, base, pricers, None, None)
+}
+
+impl ResolvedRun<'_> {
+    pub fn load_pricers(&self) -> Result<(RolePricers, String), String> {
+        load_pricers_with(&self.cfg, self.base, Some(&self.engines))
+    }
+
+    pub fn build_driver(
+        self,
+        pricers: &RolePricers,
+    ) -> Result<(Driver, BuildInfo, RunConfig, RunIdentity), String> {
+        let (driver, info) =
+            build_driver_with(&self.cfg, self.base, pricers, Some(&self.engines), self.setup)?;
+        Ok((driver, info, self.cfg, self.identity))
+    }
+}
+
+fn build_driver_with(
+    cfg: &RunConfig,
+    base: &Path,
+    pricers: &RolePricers,
+    engines_by_role: Option<&BTreeMap<Role, RoleEngine>>,
+    setup: Option<RunSetup>,
+) -> Result<(Driver, BuildInfo), String> {
     let seed = rep_seed(cfg.seed_base, cfg.rep);
     let mut warnings = Vec::new();
     // ---- provider (+ experiment notice override)
-    let (mut provider, nominal_lead) = provider_of(cfg, base)?;
+    let (mut provider, nominal_lead, plans, pools) = match setup {
+        Some(RunSetup { provider, nominal_lead, plans, pools }) => {
+            (provider, nominal_lead, Some(plans), Some(pools))
+        }
+        None => {
+            let (provider, nominal_lead) = provider_of(cfg, base)?;
+            (provider, nominal_lead, None, None)
+        }
+    };
     // ---- model
     let model = load_model(&resolve(base, &cfg.engine.model))?;
     // ---- roles, packing, fleet
-    let plans = plan_roles(cfg, &provider.catalog)?;
+    let plans = match plans {
+        Some(plans) => plans,
+        None => plan_roles(cfg, &provider.catalog)?,
+    };
     let mut clusters = Vec::new();
     let mut scheds = Vec::new();
     let mut roles = Vec::new();
@@ -156,14 +195,11 @@ pub fn build_driver(
     handoff.cap = flow_cap;
     for (k, p) in plans.iter().enumerate() {
         let (role, rc, ty) = (p.role, &p.cfg, &p.ty);
-        let re = cfg.engine.for_role(role)?;
-        let mut sched = re.scheduler.clone();
-        let b_kv = blocks::hashing_block_size(sched.block_size);
-        sched.block_size = b_kv;
-        sched.max_model_len = Some(model.max_seq_len);
-        sched.kv_cache_capacity = kv_capacity_bytes(&model, re.kv_blocks, b_kv);
+        let re = cfg.role_engine(role, engines_by_role)?;
+        let sched = size_scheduler(re.scheduler.clone(), &model, re.kv_blocks);
+        let b_kv = sched.block_size;
         let hardware = resolve_hardware_input(
-            &re.hardware, re.hardware_is_file || re.hardware.ends_with(".toml"), ty, base, eff,
+            &re.hardware, re.hardware_is_file(), ty, base, eff,
         )
             .map_err(|e| format!("role {role}: {e}"))?;
         // SPOTLAB: patch 16 (spec). `[roles.<role>.spec]`, labeled in the manifest.
@@ -393,7 +429,10 @@ pub fn build_driver(
         &inputs,
     )?;
     // ---- pool universe
-    let pool_universe = pool_universe_of(cfg, &plans)?;
+    let pool_universe = match pools {
+        Some(pools) => pools,
+        None => pool_universe_of(cfg, &plans)?,
+    };
     // ---- environment (spotlab_core::env)
     let fleet_pools = pool_counts(&warm_slots(
         &fleet,

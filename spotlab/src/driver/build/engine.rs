@@ -25,13 +25,21 @@ pub fn role_spec(cfg: &RunConfig, role: Role) -> Result<Option<crate::driver::co
 /// Per-role AISim pricers of `[engine]` (`spec` + `systems` per role; a spec file shared by
 /// roles is loaded once) and the timing-model label: `"aisim"` when every role has a spec,
 /// `"roofline"` when none has. Mixing is an error.
-#[cfg(feature = "aisim")]
 pub fn load_pricers(cfg: &RunConfig, base: &Path) -> Result<(RolePricers, String), String> {
+    load_pricers_with(cfg, base, None)
+}
+
+#[cfg(feature = "aisim")]
+pub(super) fn load_pricers_with(
+    cfg: &RunConfig,
+    base: &Path,
+    engines: Option<&BTreeMap<Role, RoleEngine>>,
+) -> Result<(RolePricers, String), String> {
     let mut out = RolePricers::new();
     let mut cache: BTreeMap<(PathBuf, PathBuf), Arc<dyn StepPricer>> = BTreeMap::new();
     let roles = cfg.candidate.roles()?;
     for (role, _) in &roles {
-        let re = cfg.engine.for_role(*role)?;
+        let re = cfg.role_engine(*role, engines)?;
         match (&re.spec, &re.systems) {
             (Some(spec), Some(systems)) => {
                 let key = (resolve(base, spec), resolve(base, systems));
@@ -50,9 +58,13 @@ pub fn load_pricers(cfg: &RunConfig, base: &Path) -> Result<(RolePricers, String
 
 /// Without the `aisim` feature: roofline only (`[engine].spec` is an error).
 #[cfg(not(feature = "aisim"))]
-pub fn load_pricers(cfg: &RunConfig, _base: &Path) -> Result<(RolePricers, String), String> {
+pub(super) fn load_pricers_with(
+    cfg: &RunConfig,
+    _base: &Path,
+    engines: Option<&BTreeMap<Role, RoleEngine>>,
+) -> Result<(RolePricers, String), String> {
     for (role, _) in cfg.candidate.roles()? {
-        if cfg.engine.for_role(role)?.spec.is_some() {
+        if cfg.role_engine(role, engines)?.spec.is_some() {
             return Err("[engine].spec needs the `aisim` feature".into());
         }
     }

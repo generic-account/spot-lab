@@ -349,7 +349,8 @@ use spotlab_core::env::{LaunchParams, RegimeChainMode, ShapeOverrides};
 use spotlab_core::{PoolEvent, Role};
 
 mod identity;
-pub use identity::{identify, ContentCache, InputRef, MarketEntry, Resolved};
+pub use identity::{identify, ContentCache, InputRef, MarketEntry, Resolved, ResolvedRun, RunIdentity};
+pub(super) use identity::RunSetup;
 
 pub const RUN_SCHEMA: &str = "run.v2";
 
@@ -598,7 +599,7 @@ fn d_mode() -> String {
 #[serde(deny_unknown_fields)]
 pub struct EngineConfig {
     #[serde(skip)]
-    pub(crate) hardware_is_file: bool,
+    hardware_ref: Option<&'static str>,
     /// IL `ModelSpec` TOML (one model for every role).
     pub model: PathBuf,
     /// `"auto"` (derived from the provider catalog), an IL hardware catalog name, or a path to
@@ -639,7 +640,7 @@ pub struct EngineConfig {
 #[serde(deny_unknown_fields)]
 pub struct EnginePins {
     #[serde(skip)]
-    pub(crate) hardware_is_file: bool,
+    hardware_ref: Option<&'static str>,
     #[serde(default)]
     pub hardware: Option<String>,
     #[serde(default)]
@@ -655,12 +656,18 @@ pub struct EnginePins {
 /// The effective engine of one role.
 #[derive(Debug, Clone)]
 pub struct RoleEngine {
-    pub(crate) hardware_is_file: bool,
     pub hardware: String,
+    pub(crate) hardware_ref: Option<&'static str>,
     pub kv_blocks: u64,
     pub spec: Option<PathBuf>,
     pub systems: Option<PathBuf>,
     pub scheduler: inference_lab::config::SchedulerConfig,
+}
+
+impl RoleEngine {
+    pub(super) fn hardware_is_file(&self) -> bool {
+        self.hardware_ref.is_some() || self.hardware.ends_with(".toml")
+    }
 }
 
 impl EngineConfig {
@@ -688,11 +695,12 @@ impl EngineConfig {
         };
         let empty = EnginePins::default();
         let pins = pins.unwrap_or(&empty);
-        let hardware = pins
-            .hardware
-            .clone()
-            .or_else(|| self.hardware.clone())
-            .ok_or_else(|| format!("[engine] role {role}: no hardware"))?;
+        let (hardware, hardware_ref) = if pins.hardware.is_some() {
+            (&pins.hardware, pins.hardware_ref)
+        } else {
+            (&self.hardware, self.hardware_ref)
+        };
+        let hardware = hardware.clone().ok_or_else(|| format!("[engine] role {role}: no hardware"))?;
         let kv_blocks = pins
             .kv_blocks
             .or(self.kv_blocks)
@@ -708,12 +716,8 @@ impl EngineConfig {
             .try_into()
             .map_err(|e| format!("[engine] role {role} scheduler: {e}"))?;
         Ok(RoleEngine {
-            hardware_is_file: if pins.hardware.is_some() {
-                pins.hardware_is_file
-            } else {
-                self.hardware_is_file
-            },
             hardware,
+            hardware_ref,
             kv_blocks,
             spec: pins.spec.clone().or_else(|| self.spec.clone()),
             systems: pins.systems.clone().or_else(|| self.systems.clone()),
@@ -1897,10 +1901,27 @@ impl RunConfig {
     }
 
     pub fn from_toml_str(s: &str) -> Result<Self, String> {
-        let raw: toml::Value = toml::from_str(s).map_err(|e| e.to_string())?;
+        Self::parse(s).map(|(cfg, _, _)| cfg)
+    }
+
+    fn parse(s: &str) -> Result<(Self, Option<toml::Value>, BTreeMap<Role, RoleEngine>), String> {
+        let raw = toml::from_str(s).map_err(|e| e.to_string())?;
+        Self::parse_raw(s, raw)
+    }
+
+    fn parse_raw(
+        s: &str,
+        raw: toml::Value,
+    ) -> Result<(Self, Option<toml::Value>, BTreeMap<Role, RoleEngine>), String> {
         if raw.get("schema").and_then(toml::Value::as_str) == Some("run.v3") {
-            return identity::parse_v3(raw).map_err(|e| format!("config_error: {e}"));
+            return (|| {
+                let cfg = identity::parse_v3(raw)?;
+                let engines = cfg.validate_engines()?;
+                Ok((cfg, None, engines))
+            })()
+            .map_err(|e: String| format!("config_error: {e}"));
         }
+        // Parse legacy typed configs from the text to preserve source locations in errors.
         let cfg: RunConfig = toml::from_str(s).map_err(|e| e.to_string())?;
         if cfg.schema != RUN_SCHEMA {
             return Err(format!(
@@ -1908,8 +1929,8 @@ impl RunConfig {
                 cfg.schema
             ));
         }
-        cfg.validate()?;
-        Ok(cfg)
+        let engines = cfg.validate_engines()?;
+        Ok((cfg, Some(raw), engines))
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -1922,6 +1943,22 @@ impl RunConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_engines().map(|_| ())
+    }
+
+    pub(super) fn role_engine<'a>(
+        &self,
+        role: Role,
+        engines: Option<&'a BTreeMap<Role, RoleEngine>>,
+    ) -> Result<std::borrow::Cow<'a, RoleEngine>, String> {
+        use std::borrow::Cow;
+        match engines {
+            Some(engines) => Ok(Cow::Borrowed(&engines[&role])),
+            None => self.engine.for_role(role).map(Cow::Owned),
+        }
+    }
+
+    fn validate_engines(&self) -> Result<BTreeMap<Role, RoleEngine>, String> {
         if self.schema != "run.v3" && (self.pricing.is_some() || self.t0_utc.is_some()) {
             return Err("[pricing] and t0_utc require run.v3".into());
         }
@@ -2048,9 +2085,10 @@ impl RunConfig {
         if roles.len() == 1 && (self.engine.prefill.is_some() || self.engine.decode.is_some()) {
             return Err("[engine.prefill] / [engine.decode] need a P/D candidate".into());
         }
-        for (role, _) in &roles {
-            self.engine.for_role(*role)?;
-        }
+        let engines = roles
+            .iter()
+            .map(|(role, _)| Ok((*role, self.engine.for_role(*role)?)))
+            .collect::<Result<_, String>>()?;
         for (_, r) in roles {
             if !(0.0..=1.0).contains(&r.spot_fraction) {
                 return Err("spot_fraction must lie in [0, 1]".into());
@@ -2071,7 +2109,7 @@ impl RunConfig {
                 ));
             }
         }
-        Ok(())
+        Ok(engines)
     }
 }
 

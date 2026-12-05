@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn check_context(max_context: u64, model: &ModelSpec) -> Result<(), String> {
+fn check_context(max_context: u64, model: &ModelSpec) -> Result<(), String> {
     if max_context != u64::from(model.max_seq_len) {
         return Err(format!(
             "workload max_context {max_context} != model max context {} (schemas §1.1)",
@@ -10,6 +10,12 @@ pub(super) fn check_context(max_context: u64, model: &ModelSpec) -> Result<(), S
         ));
     }
     Ok(())
+}
+
+pub(crate) fn open_request_file(path: &Path, model: &ModelSpec) -> Result<RequestFile, String> {
+    let file = RequestFile::open(path).map_err(|e| e.to_string())?;
+    check_context(file.meta().max_context, model)?;
+    Ok(file)
 }
 
 /// Open-loop request-form source (`replay` / `splice`).
@@ -20,8 +26,7 @@ pub(super) fn request_workload(
     seed: u64,
     window: Window,
 ) -> Result<(Workload, Value), String> {
-    let file = RequestFile::open(&resolve(base, &cfg.workload.file)).map_err(|e| e.to_string())?;
-    check_context(file.meta().max_context, model)?;
+    let file = open_request_file(&resolve(base, &cfg.workload.file), model)?;
     let c = &cfg.workload.composition;
     let comp = match c.op.as_str() {
         "replay" => RequestComposition::Replay,

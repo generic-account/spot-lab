@@ -66,6 +66,9 @@ impl Window {
 pub struct Meta {
     pub schema: String,
     pub source: String,
+    /// Optional provenance for the failure-free manifest.
+    #[serde(skip)]
+    pub source_version: Option<String>,
     pub block_size: u32,
     #[serde(default = "default_hash_scope")]
     pub hash_scope: String,
@@ -93,11 +96,9 @@ pub fn meta_path(path: &Path) -> PathBuf {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
-    let stem = name
-        .strip_suffix(".jsonl.zst")
-        .or_else(|| name.strip_suffix(".jsonl"))
-        .unwrap_or(name);
-    path.with_file_name(format!("{stem}.meta.json"))
+    // Apply the legacy suffix rule to the filename only. Identity hashing applies it
+    // to the full path, which differs for e.g. a trailing slash or a non-UTF-8 filename.
+    path.with_file_name(crate::env::trace::meta_path_for(Path::new(name)))
 }
 
 /// Reads and checks the sidecar of `path` (§0.3: exact major version, unknown fields ignored).
@@ -107,7 +108,7 @@ pub fn read_meta(path: &Path, expected: &'static str) -> Result<Meta, CoreError>
         path: mp.clone(),
         source,
     })?;
-    let meta: Meta = serde_json::from_str(&text)
+    let mut meta: Meta = serde_json::from_str(&text)
         .map_err(|e| CoreError::invalid(mp.display().to_string(), e.to_string()))?;
     if meta.schema != expected {
         return Err(CoreError::Schema {
@@ -118,6 +119,11 @@ pub fn read_meta(path: &Path, expected: &'static str) -> Result<Meta, CoreError>
     if meta.block_size == 0 {
         return Err(CoreError::invalid("block_size", "must be > 0"));
     }
+    // Preserve the FF manifest's Value semantics (including duplicate keys and non-string
+    // versions) without reading the sidecar twice or changing typed metadata validation.
+    meta.source_version = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v.get("source_version").and_then(|x| x.as_str()).map(String::from));
     Ok(meta)
 }
 
