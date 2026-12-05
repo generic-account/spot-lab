@@ -16,7 +16,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 
 use crate::error::CoreError;
 use crate::keyhash::{key_hash, KeyPart};
@@ -101,6 +102,51 @@ pub fn meta_path(path: &Path) -> PathBuf {
     path.with_file_name(crate::env::trace::meta_path_for(Path::new(name)))
 }
 
+struct SourceVersion(Option<String>);
+
+impl<'de> Deserialize<'de> for SourceVersion {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            SourceVersion,
+            #[serde(other)]
+            Unknown,
+        }
+
+        struct SourceVersionVisitor;
+
+        impl<'de> Visitor<'de> for SourceVersionVisitor {
+            type Value = SourceVersion;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a workload sidecar object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<SourceVersion, A::Error> {
+                let mut version = None;
+                while let Some(field) = map.next_key()? {
+                    match field {
+                        Field::SourceVersion => {
+                            // The FF manifest uses the last value, and only strings are versions.
+                            version = match map.next_value()? {
+                                serde_json::Value::String(version) => Some(version),
+                                _ => None,
+                            };
+                        }
+                        Field::Unknown => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(SourceVersion(version))
+            }
+        }
+
+        deserializer.deserialize_map(SourceVersionVisitor)
+    }
+}
+
 /// Reads and checks the sidecar of `path` (§0.3: exact major version, unknown fields ignored).
 pub fn read_meta(path: &Path, expected: &'static str) -> Result<Meta, CoreError> {
     let mp = meta_path(path);
@@ -119,11 +165,9 @@ pub fn read_meta(path: &Path, expected: &'static str) -> Result<Meta, CoreError>
     if meta.block_size == 0 {
         return Err(CoreError::invalid("block_size", "must be > 0"));
     }
-    // Preserve the FF manifest's Value semantics (including duplicate keys and non-string
-    // versions) without reading the sidecar twice or changing typed metadata validation.
-    meta.source_version = serde_json::from_str::<serde_json::Value>(&text)
+    meta.source_version = serde_json::from_str::<SourceVersion>(&text)
         .ok()
-        .and_then(|v| v.get("source_version").and_then(|x| x.as_str()).map(String::from));
+        .and_then(|version| version.0);
     Ok(meta)
 }
 

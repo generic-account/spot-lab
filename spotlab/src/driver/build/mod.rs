@@ -315,7 +315,7 @@ fn build_driver_with(
         clusters.push(cluster);
         scheds.push(sched);
     }
-    let fleet = fleet_of(cfg, &plans)?;
+    let fleet = fleet_of_resolved(cfg, &plans)?;
     let b_kv = scheds[0].block_size;
     if scheds.iter().any(|s| s.block_size != b_kv) {
         return Err(format!(

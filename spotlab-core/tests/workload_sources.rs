@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use spotlab_core::workload::sources::{
-    meta_path, namespace, NsMode, RequestComposition, RequestFile, RequestSource, SessionComposition,
-    SessionFile, SessionFormSource, SessionRecord, SessionStatus, Window,
+    meta_path, namespace, read_meta, NsMode, RequestComposition, RequestFile, RequestSource,
+    SessionComposition, SessionFile, SessionFormSource, SessionRecord, SessionStatus, Window,
+    REQUEST_SCHEMA,
 };
 use spotlab_core::{
     key_hash, keyed_uniform, EventStream, FailKind, KeyPart, Outcome, Peek, Release, RequestId,
@@ -34,6 +35,26 @@ fn tmpdir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("spotlab-src-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     d
+}
+
+#[test]
+fn sidecar_source_version_uses_last_value_if_string() {
+    let dir = tmpdir("source-version");
+    let path = dir.join("w.jsonl");
+    for (last_value, expected) in [(r#""current""#, Some("current")), ("[1, 2]", None)] {
+        std::fs::write(
+            meta_path(&path),
+            format!(
+                r#"{{"schema":"workload.request.v2","source":"synthetic","block_size":4,
+                     "max_context":1000,"source_version":"old","extra":{{"unused":[1,2,3]}},
+                     "source_version":{last_value}}}"#
+            ),
+        )
+        .unwrap();
+        let meta = read_meta(&path, REQUEST_SCHEMA).unwrap();
+        assert_eq!(meta.source_version.as_deref(), expected);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Writes a request-form file: (arrival, input tokens) per line, block size 4, ids = line index.

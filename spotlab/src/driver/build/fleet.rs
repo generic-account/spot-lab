@@ -115,22 +115,56 @@ pub fn plan_roles(cfg: &RunConfig, catalog: &Catalog) -> Result<Vec<RolePlan>, S
 }
 
 /// The warm-start fleet of `plans`: per role, its active instances (spot first) then its
-/// standby instances.
+/// standby instances. Uses the current plan fields so callers can adjust packing after planning.
 pub fn fleet_of(cfg: &RunConfig, plans: &[RolePlan]) -> Result<Vec<FleetEntry>, String> {
     let mut fleet = Vec::new();
     for p in plans {
-        for &(standby, market, count) in p.market_mix.as_ref().map_err(Clone::clone)? {
-            for _ in 0..count {
-                fleet.push(FleetEntry {
-                    role: p.role,
-                    market,
-                    standby,
-                    weights_resident: !standby || cfg.lifecycle.standby_weights_resident,
-                });
+        let mut append = |standby, market, count| {
+            append_fleet(cfg, &mut fleet, p.role, standby, market, count);
+        };
+        append(false, Market::Spot, p.n_spot.min(p.n_inst));
+        append(false, Market::OnDemand, p.n_inst.saturating_sub(p.n_spot));
+        if let Some(mix) = &p.cfg.market_mix {
+            for (name, market) in [("spot", Market::Spot), ("on_demand", Market::OnDemand)] {
+                for entry in mix.iter().filter(|e| e.slot == "standby" && e.market == name) {
+                    append(true, market, entry.count);
+                }
             }
+        } else {
+            append(true, standby_market(&p.cfg)?, p.cfg.standby);
         }
     }
     Ok(fleet)
+}
+
+/// The warm-start fleet for the driver's unmodified, internally resolved plans.
+pub(super) fn fleet_of_resolved(
+    cfg: &RunConfig,
+    plans: &[RolePlan],
+) -> Result<Vec<FleetEntry>, String> {
+    let mut fleet = Vec::new();
+    for p in plans {
+        for &(standby, market, count) in p.market_mix.as_ref().map_err(Clone::clone)? {
+            append_fleet(cfg, &mut fleet, p.role, standby, market, count);
+        }
+    }
+    Ok(fleet)
+}
+
+fn append_fleet(
+    cfg: &RunConfig,
+    fleet: &mut Vec<FleetEntry>,
+    role: Role,
+    standby: bool,
+    market: Market,
+    count: u32,
+) {
+    fleet.extend((0..count).map(|_| FleetEntry {
+        role,
+        market,
+        standby,
+        weights_resident: !standby || cfg.lifecycle.standby_weights_resident,
+    }));
 }
 
 fn standby_market(cfg: &RoleConfig) -> Result<Market, String> {
