@@ -29,8 +29,11 @@ BILL_KEYS = ("serving", "idle", "standby", "startup", "noticed", "refunded", "tr
 
 
 def candidate_columns(cand: dict, roles: Optional[dict] = None) -> dict:
-    """Ledger candidate columns of a run.v2 `[candidate]`; with its `[roles]` table, each role's
-    speculation as `<role>_spec` ("<method>-<nextn>", "off" when the role does not speculate)."""
+    """Ledger candidate columns, including the realized active spot share of explicit mixes.
+
+    Standby fleets using multiple markets have standby_market "mixed".
+    With the `[roles]` table, include `<role>_spec` ("<method>-<nextn>" or "off").
+    """
     out = {"policy": cand.get("policy"), "pd_ratio": cand.get("pd_ratio") or "",
            "replace_at": cand.get("replace_at") or ("kill" if cand.get("policy") in ("drain", "replay") else "")}
     # experiment.v3 identity keys (search-v3 §3.0); omitted at their defaults.
@@ -43,6 +46,16 @@ def candidate_columns(cand: dict, roles: Optional[dict] = None) -> dict:
         for k in ("instance_type", "tp", "ep", "pp", "replicas", "spot_fraction", "standby", "standby_market"):
             if k in rc:
                 out[f"{role}_{k}"] = rc[k]
+        if "market_mix" in rc:
+            active = [e for e in rc["market_mix"] if e["slot"] == "active"]
+            active_count = sum(e["count"] for e in active)
+            if active_count:
+                out[f"{role}_spot_fraction"] = sum(e["count"] for e in active if e["market"] == "spot") / active_count
+            standby = [e for e in rc["market_mix"] if e["slot"] == "standby" and e["count"]]
+            out[f"{role}_standby"] = sum(e["count"] for e in standby)
+            markets = {e["market"] for e in standby}
+            if markets:
+                out[f"{role}_standby_market"] = next(iter(markets)) if len(markets) == 1 else "mixed"
         if roles is not None:
             s = (roles.get(role) or {}).get("spec")
             out[f"{role}_spec"] = f"{s['method']}-{int(s['nextn'])}" if s else "off"
@@ -296,7 +309,7 @@ def row_for_run(run_dir: Path, entry: Optional[dict] = None) -> dict:
 
 
 def read_index(runs_dir: Path) -> List[dict]:
-    latest, _ = read_run_index(runs_dir)
+    latest, _ = read_run_index(runs_dir, recover_tail=True)
     return [latest[k] for k in sorted(latest)]
 
 

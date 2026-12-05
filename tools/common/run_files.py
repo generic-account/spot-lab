@@ -14,8 +14,8 @@ def read_run_index(
 ) -> tuple[dict, int | None]:
     """Last entry per key, in first-key order, and the byte offset of a recoverable tail.
 
-    Analysis uses the original text reader semantics. Runner recovery validates planner keys
-    and reports byte offsets so resume can truncate an unparsable final nonblank line.
+    Recovery validates index keys and reports byte offsets so the runner can truncate an
+    unparsable final nonblank line on resume. Reading without recovery uses text semantics.
     """
     path = runs_dir / "index.jsonl"
     latest = {}
