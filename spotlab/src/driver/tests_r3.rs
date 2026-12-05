@@ -833,7 +833,7 @@ fn subwindow_boundary_bills_by_hand() {
         instance: InstanceId(2),
         src: "s3".into(),
         dst: "instance:2".into(),
-        worker: 0,
+        worker: Some(0),
         bytes: 2 * gib,
         start: 119.0,
         end: Some(125.0),

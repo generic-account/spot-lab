@@ -167,6 +167,33 @@ pub enum WeightLoad {
     },
 }
 
+struct LoadPlan {
+    stages: Vec<LoadStage>,
+    readiness: LoadReadiness,
+}
+
+struct LoadStage {
+    bytes: u64,
+    src: IlEndpoint,
+    dst: IlEndpoint,
+    cap_bytes_per_s: Option<f64>,
+}
+
+/// Deserialization and init for these replicas on this member wait for the listed stages.
+#[derive(Clone, Debug)]
+struct LoadReadiness {
+    required_stages: Vec<usize>,
+    replicas: Vec<ReplicaId>,
+    deser_s: f64,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveLoad {
+    readiness: LoadReadiness,
+    /// By stage index, the in-flight entry in Driver::flows.
+    pending: Vec<Option<usize>>,
+}
+
 /// Burstable NIC terms of a role's instance type (arch §8.6): the node NIC's total edges run at
 /// the burst rate from launch for `burst_s`, then at the baseline (bytes/s).
 #[derive(Clone, Debug, PartialEq)]
@@ -316,8 +343,8 @@ pub struct FlowRec {
     pub instance: InstanceId,
     pub src: String,
     pub dst: String,
-    /// IL worker (memory-graph GPU) at the destination.
-    pub worker: u32,
+    /// IL worker at the destination, when the flow targets its GPU.
+    pub worker: Option<u32>,
     pub bytes: u64,
     pub start: Time,
     pub end: Option<Time>,
@@ -789,20 +816,20 @@ impl Driver {
                     by_node.entry(g.node_of(w.0 as usize)).or_default().push(*w);
                 }
             }
-            let groups: Vec<Vec<WorkerId>> = by_node.into_values().collect();
             let rpi = spec.replicas_per_instance as usize;
-            if groups.len() != ids.len() || groups.iter().any(|g| g.len() != rpi) {
+            if by_node.len() != ids.len() || by_node.values().any(|g| g.len() != rpi) {
                 return Err(format!(
                     "role {}: engine has {} workers on {} nodes {:?}, expected {} instances x {rpi} \
                      replicas (IL gpus_per_node must equal the instance's GPUs)",
                     spec.role,
                     members.len(),
-                    groups.len(),
-                    groups.iter().map(Vec::len).collect::<Vec<_>>(),
+                    by_node.len(),
+                    by_node.values().map(Vec::len).collect::<Vec<_>>(),
                     ids.len()
                 ));
             }
-            for (id, ws) in ids.into_iter().zip(groups) {
+            for (id, (node, ws)) in ids.into_iter().zip(by_node) {
+                self.insts.get_mut(&id).unwrap().node = Some(node);
                 self.register_replicas(id, ws, ReplicaState::Serving);
             }
         }
@@ -827,17 +854,15 @@ impl Driver {
             (i.pool_id, i.role)
         };
         let rpi = self.role_spec(role).unwrap().replicas_per_instance;
-        let mut ws: Vec<WorkerId> = Vec::new();
-        for k in 0..rpi {
-            let placement = if k == 0 {
-                Placement::FreshNode
-            } else {
-                let n = self.engine.memory().lock().unwrap().node_of(ws[0].0 as usize);
-                Placement::Node(n)
-            };
+        let mut ws = Vec::new();
+        let mut node = None;
+        for _ in 0..rpi {
+            let placement = node.map_or(Placement::FreshNode, Placement::Node);
             let w = self.engine.add_worker_at(pool_id, placement, None)?;
+            node.get_or_insert_with(|| self.engine.memory().lock().unwrap().node_of(w.0 as usize));
             ws.push(w);
         }
+        self.insts.get_mut(&id).unwrap().node = node;
         self.register_replicas(id, ws, ReplicaState::Reconfiguring);
         Ok(())
     }
@@ -1951,18 +1976,19 @@ impl Driver {
                 self.schedule_stage(id, Stage::InitDone, t + lc.init_s);
             }
             Stage::InitDone => {
+                let load = self.insts.get_mut(&id).unwrap().load.take().expect("initialized load");
                 if standby {
                     let i = self.insts.get_mut(&id).unwrap();
                     i.set_state(t, LifecycleState::Standby);
                     i.ready_s = Some(t);
                     self.event("ready_join", Some(id), None, json!({ "standby": true }));
                 } else {
-                    self.join(id, t)?;
+                    self.join(id, t, Some(&load.readiness.replicas))?;
                     return Ok(Some(id));
                 }
             }
             Stage::PromoteDone => {
-                self.join(id, t)?;
+                self.join(id, t, None)?;
                 return Ok(Some(id));
             }
         }
@@ -2000,11 +2026,8 @@ impl Driver {
 
     /// The total-capacity edges (tx, rx) of the NIC of `id`'s node.
     fn nic_total_edges(&self, id: InstanceId) -> Result<Vec<usize>, String> {
-        let w = self.instance_workers(id)
-            .next()
-            .ok_or_else(|| format!("instance {id} has no worker"))?;
+        let node = self.insts[&id].node.ok_or_else(|| format!("instance {id} has no node"))?;
         let g = self.engine.memory().lock().unwrap();
-        let node = g.node_of(w.0 as usize);
         let nic = g
             .nic(node)
             .ok_or_else(|| format!("instance {id}: node {node} has no NIC ([memory.nic])"))?;
@@ -2014,58 +2037,66 @@ impl Driver {
     /// Starts loading `id`'s weights at `t` (state `LoadingWeights`): a fixed duration, or the
     /// instance's `wl:` flows (see [`WeightLoad::Flow`]).
     fn start_load(&mut self, id: InstanceId, t: Time) -> Result<(), String> {
-        let role = self.insts[&id].role;
-        let load = self.role_spec(role).unwrap().load.clone();
+        let inst = &self.insts[&id];
+        let plan = self.role_spec(inst.role).unwrap().load.single_member_plan(inst)?;
+        self.execute_load_plan(id, t, plan)
+    }
+
+    fn execute_load_plan(&mut self, id: InstanceId, t: Time, plan: LoadPlan) -> Result<(), String> {
         self.insts
             .get_mut(&id)
             .unwrap()
             .set_state(t, LifecycleState::LoadingWeights);
-        match load {
-            #[cfg(test)]
-            WeightLoad::Fixed { s } => self.schedule_stage(id, Stage::LoadDone, t + s),
-            WeightLoad::Flow {
-                bytes,
-                fetches,
-                cap_bytes_per_s,
-                ..
-            } => {
-                let workers: Vec<_> = self.instance_workers(id).collect();
-                if workers.is_empty() {
-                    return Err(format!("instance {id} loads weights without a worker"));
-                }
-                let mut fids = Vec::with_capacity(fetches.max(1) as usize);
-                for j in 0..fetches.max(1) as usize {
-                    // One flow per replica process (to its leader GPU), round-robin if fewer.
-                    let w = workers[j % workers.len()];
-                    let fid = format!("wl:{}:{}", id.0, self.flows.len());
-                    self.engine.submit_flow(
-                        &fid,
-                        IlEndpoint::External(WEIGHT_SOURCE.into()),
-                        IlEndpoint::Gpu(w.0 as usize),
-                        bytes,
-                        cap_bytes_per_s,
-                    )?;
-                    self.tr(|| format!("flow_start:{fid}"));
-                    self.flow_index.insert(fid.clone(), self.flows.len());
-                    self.flows.push(FlowRec {
-                        id: fid.clone(),
-                        class: "wl",
-                        instance: id,
-                        src: format!("external:{WEIGHT_SOURCE}"),
-                        dst: format!("instance:{}", id.0),
-                        worker: w.0,
-                        bytes,
-                        start: t,
-                        end: None,
-                        cancelled: false,
-                        deadline_t: None,
-                        stat: None,
-                        moved: None,
-                    });
-                    fids.push(fid);
-                }
-                self.insts.get_mut(&id).unwrap().load_flow = fids;
+        let LoadPlan { stages, readiness } = plan;
+        let immediate = readiness.required_stages.is_empty().then(|| t + readiness.deser_s);
+        self.insts.get_mut(&id).unwrap().load = Some(ActiveLoad {
+            readiness,
+            pending: vec![None; stages.len()],
+        });
+        for (stage_index, stage) in stages.into_iter().enumerate() {
+            let k = self.flows.len();
+            let fid = format!("wl:{}:{k}", id.0);
+            let src = match &stage.src {
+                IlEndpoint::External(name) => format!("external:{name}"),
+                IlEndpoint::Gpu(w) => format!("worker:{w}"),
+                IlEndpoint::Node(node) => format!("node:{node}"),
+                IlEndpoint::Network => "network".into(),
+            };
+            let worker = match stage.dst {
+                IlEndpoint::Gpu(w) => Some(w as u32),
+                _ => None,
+            };
+            if let Err(err) = self.engine.submit_flow(
+                &fid,
+                stage.src,
+                stage.dst,
+                stage.bytes,
+                stage.cap_bytes_per_s,
+            ) {
+                self.cancel_load(id)?;
+                return Err(err);
             }
+            self.tr(|| format!("flow_start:{fid}"));
+            self.flow_index.insert(fid.clone(), k);
+            self.flows.push(FlowRec {
+                id: fid,
+                class: "wl",
+                instance: id,
+                src,
+                dst: format!("instance:{}", id.0),
+                worker,
+                bytes: stage.bytes,
+                start: t,
+                end: None,
+                cancelled: false,
+                deadline_t: None,
+                stat: None,
+                moved: None,
+            });
+            self.insts.get_mut(&id).unwrap().load.as_mut().unwrap().pending[stage_index] = Some(k);
+        }
+        if let Some(at) = immediate {
+            self.schedule_stage(id, Stage::LoadDone, at);
         }
         Ok(())
     }
@@ -2089,36 +2120,28 @@ impl Driver {
         self.flows[k].stat = stat;
         let id = self.flows[k].instance;
         self.tr(|| format!("flow_done:{fid}"));
-        let i = &self.insts[&id];
-        if !i.alive() || !i.load_flow.iter().any(|f| f == fid) {
+        let i = self.insts.get_mut(&id).unwrap();
+        let Some(load) = i.load.as_mut() else { return Ok(()) };
+        let Some(stage) = load.pending.iter().position(|&flow| flow == Some(k)) else {
             return Ok(());
-        }
-        // Deserialization starts once every fetch of the load has arrived.
-        self.insts
-            .get_mut(&id)
-            .unwrap()
-            .load_flow
-            .retain(|f| f != fid);
-        if !self.insts[&id].load_flow.is_empty() {
-            return Ok(());
-        }
-        let i = &self.insts[&id];
-        let deser = match &self.role_spec(i.role).unwrap().load {
-            WeightLoad::Flow { deser_s, .. } => *deser_s,
-            #[cfg(test)]
-            WeightLoad::Fixed { .. } => 0.0,
         };
-        let t = self.now + deser;
-        self.schedule_stage(id, Stage::LoadDone, t);
+        load.pending[stage] = None;
+        let readiness = &load.readiness;
+        if readiness.required_stages.contains(&stage)
+            && readiness.required_stages.iter().all(|&s| load.pending[s].is_none())
+        {
+            let t = self.now + readiness.deser_s;
+            self.schedule_stage(id, Stage::LoadDone, t);
+        }
         Ok(())
     }
 
     /// Cancels `id`'s weight-load flows still in flight (notice or kill during loading).
     fn cancel_load(&mut self, id: InstanceId) -> Result<(), String> {
-        let fids = std::mem::take(&mut self.insts.get_mut(&id).unwrap().load_flow);
-        for fid in fids {
-            let k = self.flow_index[&fid];
+        let Some(load) = self.insts.get_mut(&id).unwrap().load.take() else { return Ok(()) };
+        for k in load.pending.into_iter().flatten() {
             if self.flows[k].end.is_none() {
+                let fid = self.flows[k].id.clone();
                 // An error means it finished in the graph and awaits its report: all bytes moved.
                 let rem = self.engine.cancel_flow_remaining(&fid).unwrap_or(0.0);
                 let bytes = self.flows[k].bytes;
@@ -2147,9 +2170,12 @@ impl Driver {
         }
     }
 
-    /// Schedules the join of every replica of `id` at t; the instance serves from t.
-    fn join(&mut self, id: InstanceId, t: Time) -> Result<(), String> {
-        let workers: Vec<_> = self.instance_workers(id).collect();
+    /// Schedules the joins at t; a resident standby promotion uses all attached replicas.
+    fn join(&mut self, id: InstanceId, t: Time, replicas: Option<&[ReplicaId]>) -> Result<(), String> {
+        let workers: Vec<_> = self
+            .instance_workers(id)
+            .filter(|w| replicas.is_none_or(|ids| ids.contains(&self.worker_replica[w])))
+            .collect();
         for &w in &workers {
             self.engine.join_worker_at(w, t)?;
         }

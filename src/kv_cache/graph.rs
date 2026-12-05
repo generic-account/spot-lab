@@ -52,6 +52,8 @@ pub enum Endpoint {
     /// A graph worker's GPU: its memory-graph id (the engine's
     /// `WorkerId.0`) — a whole replica, or one DP-attention rank.
     Gpu(WorkerId),
+    /// A node's shared NIC, which can exist before any worker is attached.
+    Node(usize),
     /// An external endpoint added with [`MemoryGraph::add_external`].
     External(String),
 }
@@ -581,8 +583,10 @@ impl MemoryGraph {
             let r = self.radix.lock().unwrap();
             r.kv_bytes_for_tokens(r.block_size())
         };
-        let fresh = node >= self.next_node();
-        let total_nodes = self.next_node().max(node + 1) as u64;
+        let next_node = self.next_node();
+        let fresh = node >= next_node
+            || (self.nics.contains_key(&node) && !self.node_of.contains(&node));
+        let total_nodes = next_node.max(node + 1) as u64;
         let w = self.push_worker(cluster, node, total_nodes, bytes_per_block)?;
         self.refresh_peer_tiers(node, w);
         if let (true, Some(t)) = (fresh, cluster.hardware.memory.as_ref()) {
@@ -626,10 +630,22 @@ impl MemoryGraph {
         self.refresh_peer_tiers(self.node_of[w], w);
     }
 
-    /// The first node no worker has used: where a worker that fits on no
-    /// existing node of its pool goes.
+    /// The next unallocated node index, including nodes reserved for their NIC.
     pub fn next_node(&self) -> usize {
-        self.node_of.iter().max().map_or(0, |&n| n + 1)
+        let last_nic = self.nics.last_key_value().map(|(&node, _)| node);
+        self.node_of
+            .iter()
+            .copied()
+            .max()
+            .max(last_nic)
+            .map_or(0, |n| n + 1)
+    }
+
+    /// Allocate a node NIC without instantiating any worker or KV stores.
+    pub(crate) fn add_nic_node(&mut self, template: &NicTemplate) -> usize {
+        let node = self.next_node();
+        self.ensure_nic(node, template);
+        node
     }
 
     /// Re-read the peer-HBM lookup tiers of every live worker on `node`
@@ -2071,6 +2087,7 @@ impl MemoryGraph {
     ) -> Result<(), String> {
         match end {
             Endpoint::Network => Ok(()),
+            Endpoint::Node(node) => self.nic_leg(*node, protocol, out, path),
             Endpoint::External(name) => {
                 let x = self
                     .externals
@@ -2121,9 +2138,9 @@ impl MemoryGraph {
     /// otherwise out of `src` to the (non-blocking) network core and on to
     /// `dst`. A GPU's leg crosses its node's shared NIC — the protocol's
     /// sub-cap edge and the total edge — or, on a node without one, the
-    /// template's links to `"network"`; an external endpoint's leg is its
-    /// throughput edge. The protocol is the external endpoint's, else the
-    /// NIC's default.
+    /// template's links to `"network"`. A node endpoint crosses its NIC
+    /// directly. An external endpoint's leg is its throughput edge. The
+    /// protocol is the external endpoint's, else the NIC's default.
     pub fn path(&self, src: &Endpoint, dst: &Endpoint) -> Result<Path, String> {
         self.path_via(src, dst, None)
     }
