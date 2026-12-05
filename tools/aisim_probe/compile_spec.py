@@ -55,8 +55,19 @@ def compile_spec(
     spec_method: str | None = None,
     draft_checkpoint: str | None = None,
     draft_config: dict | None = None,
+    database_mode: str | None = None,
+    pp_stage: bool = False,
 ) -> tuple[bytes, dict]:
-    """Return (bincode spec bytes with systems_path cleared, metadata)."""
+    """Return (bincode spec bytes with systems_path cleared, metadata).
+
+    ``pp_stage`` marks a PP1 compute spec compiled for PP stages at the stage-local TP/EP
+    (docs/design/pp.md §3.2, §7): the spec bytes are the plain PP1 spec (this function never
+    checks whole-model memory fit); the sidecar gains ``coverage_scope = "pp_stage"``.
+    ``database_mode`` (SILICON | HYBRID) matches a coverage probe that needed HYBRID; unset,
+    AISim's default applies. Neither option changes the output when left at its default.
+    """
+    if pp_stage and (cp_tuple is not None or attention_dp != 1 or nextn != 0 or spec_method is not None):
+        raise ValueError("pp_stage compiles the plain PP1 compute spec (no CP, attention DP or speculation)")
     if cp_tuple is not None:
         from tools.aisim_probe.cp_artifact import (
             A4_EXTRA, capacity, compiler_options, compiler_row, decoded_identity, systems_digest,
@@ -114,6 +125,7 @@ def compile_spec(
             **({"speculation": speculation} if speculation is not None else {}),
             kv_block_size=kv_block_size,
             systems_path=systems_path,
+            **({"database_mode": database_mode} if database_mode else {}),
             # e.g. "fp8": dynamic FP8 GEMMs on a BF16 checkpoint (coverage label *-fp8dyn).
             **({"gemm_quant_mode": gemm_quant_mode} if gemm_quant_mode else {}),
         )
@@ -140,6 +152,7 @@ def compile_spec(
         **captured,
         "spec_sha256": hashlib.sha256(spec).hexdigest(),
         "spec_bytes": len(spec),
+        **({"coverage_scope": "pp_stage"} if pp_stage else {}),
     }
     if cp_tuple is not None:
         from aisim_core import _native
@@ -216,6 +229,10 @@ def main() -> int:
     parser.add_argument("--spec-method", choices=["mtp", "eagle3", "ngram"], help="speculative scheme (with --nextn)")
     parser.add_argument("--draft-checkpoint", help="eagle3: draft checkpoint id (HF repo id)")
     parser.add_argument("--draft-config", type=Path, help="eagle3: the draft checkpoint's config.json (offline)")
+    parser.add_argument("--database-mode", choices=["SILICON", "HYBRID"],
+                        help="AISim database mode (default: AISim's); match the coverage probe's")
+    parser.add_argument("--pp-stage", action="store_true",
+                        help="PP1 compute spec for PP stages (pp.md §7): tags the sidecar coverage_scope")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
@@ -246,6 +263,8 @@ def main() -> int:
             spec_method=args.spec_method,
             draft_checkpoint=args.draft_checkpoint,
             draft_config=json.loads(args.draft_config.read_text()) if args.draft_config else None,
+            database_mode=args.database_mode,
+            pp_stage=args.pp_stage,
         )
     args.out.write_bytes(spec)
     args.out.with_suffix(args.out.suffix + ".json").write_text(json.dumps(meta, indent=2) + "\n")

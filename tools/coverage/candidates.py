@@ -99,3 +99,38 @@ MIXED_POINT = dict(ctx_tokens=2048, gen_tokens=32, isl=8192, osl=256)
 
 # AgentX: main-turn median input (arch.md §12.1)
 AGENTX_MAIN_TURN_MEDIAN = 254_080
+
+# ----------------------------------------------------------------------------- PP stages
+# PP-stage coverage (tools/coverage/pp_coverage.py; docs/design/pp.md §3.2, §7 "Feasibility"):
+# AISim PP1 compute specs at a stage-local TP/EP whose whole model does not fit one instance.
+# Kept apart from MODELS / EXTRA so the legacy sweep, its keys and coverage.json are unchanged.
+# Labels reuse MODELS where the checkpoint is the same; PP_STAGE_MODELS adds checkpoints that
+# only PP needs.
+PP_STAGE_MODELS = [
+    ("qwen3-235b-a22b", "Qwen/Qwen3-235B-A22B", "moe", {}),  # BF16 checkpoint
+]
+
+# (label, gpu, backend, tp, ep, purpose). ep = 1 for dense models.
+PP_STAGE = [
+    # Needed first: Llama-3.1-70B BF16 on 1-GPU L40S (g6e.2xlarge-class), PP >= 4. (L40S TP4
+    # already has a usable legacy tuple: coverage.json, probe digest f182430c0ce2e09b.)
+    ("llama3.1-70b", "l40s", "vllm", 1, 1, "pp_stage"),
+    # pp.md §8 item 6 (community A100 point): Qwen3-32B PP2 (stage TP1) vs TP2. AISim's pinned
+    # A100 tables are vLLM 0.14.0 only, so these carry backend_version 0.14.0.
+    ("qwen3-32b", "a100_sxm", "vllm", 1, 1, "sanity_a100"),
+    ("qwen3-32b", "a100_sxm", "vllm", 2, 1, "sanity_a100"),
+    # Other large models on 1-GPU / 4-GPU instances (feasibility survey).
+    ("llama3.1-70b-fp8dyn", "l40s", "vllm", 1, 1, "survey"),  # FP8 sensitivity, reported apart
+    ("llama3.1-405b", "l40s", "vllm", 1, 1, "survey"),
+    ("llama3.1-405b", "l40s", "vllm", 4, 1, "survey"),
+    ("llama3.1-405b", "rtx_pro_6000_server", "vllm", 1, 1, "survey"),
+    ("llama3.1-405b", "h100_sxm", "vllm", 1, 1, "survey"),
+    ("qwen3-235b-a22b", "l40s", "vllm", 1, 1, "survey"),
+    ("qwen3-235b-a22b", "rtx_pro_6000_server", "vllm", 1, 1, "survey"),
+    ("qwen3-235b-a22b", "h100_sxm", "vllm", 1, 1, "survey"),
+    ("qwen3-235b-a22b-fp8", "l40s", "vllm", 1, 1, "survey"),
+    ("qwen3-235b-a22b-fp8", "l40s", "vllm", 4, 1, "survey"),
+    ("qwen3-235b-a22b-fp8", "l40s", "vllm", 4, 4, "survey"),
+    ("qwen3.5-397b-a17b", "l40s", "vllm", 1, 1, "survey"),
+    ("deepseek-v4-flash-fp8", "rtx_pro_6000_server", "vllm", 1, 1, "survey"),
+]

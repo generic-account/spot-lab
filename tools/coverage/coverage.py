@@ -194,10 +194,12 @@ def grid_envelope(gpu, backend, version, info, tp, ep) -> dict:
         for name, t in (("ctx", ctx), ("gen", gen)):
             if t is None:
                 continue
-            sel = t[(t.num_heads == h) & (t.num_key_value_heads == kv) & (t.head_dim == hd) & (t.window_size == 0)]
+            # Older tables (e.g. A100 vLLM 0.14.0) have no window_size column: no sliding windows.
+            full = (t.window_size == 0) if "window_size" in t.columns else True
+            sel = t[(t.num_heads == h) & (t.num_key_value_heads == kv) & (t.head_dim == hd) & full]
             env[f"{name}_attn_shape_exact"] = bool(len(sel))
             if not len(sel):
-                sel = t[(t.head_dim == hd) & (t.window_size == 0)]
+                sel = t[(t.head_dim == hd) & full]
                 if not len(sel):
                     sel = t
             if name == "ctx":
@@ -331,7 +333,34 @@ def probe(eng, env, maxctx, comp) -> dict:
     return {"prefill": prefill, "decode": decode, "errs": errs, "mixed": mixed}
 
 
-def evaluate(label, hf_id, family, extra, gpu, backend, tp, ep, pp, worker_types, cap) -> dict:
+def pp_stage_memory(estimate, kwargs, max_pp) -> dict:
+    """PP-stage relaxation of the whole-model memory check (docs/design/pp.md §7 "Feasibility").
+
+    AISim's own memory model at ``pp_size = P`` for P = 1, 2, ... ``max_pp``: the smallest P whose
+    per-stage weights leave a KV budget. Informational only: the planner sizes stages with its own
+    §4 layout (tools/planner/pp.py), not with these figures."""
+    for p in range(1, max_pp + 1):
+        diag: dict = {}
+        try:
+            blocks = estimate(pp_size=p, diagnostics=diag, **kwargs)
+        except Exception as e:  # noqa: BLE001
+            last = f"{type(e).__name__}: {str(e)[:200]}"
+            continue
+        mb = diag.get("memory_breakdown", {})
+        return {
+            "fits": True,
+            "aisim_min_pp": p,
+            "weights_gib_per_rank": round(mb.get("weights_bytes", 0) / 2**30, 2),
+            "kv_tokens_per_replica": int(diag.get("total_kv_size_tokens") or blocks * kwargs["block_size"]),
+            "source": "aisim.capacity.estimate_num_gpu_blocks(pp_size=P), whole model split over P",
+        }
+    return {"fits": False, "scanned_max_pp": max_pp, "last_reason": last}
+
+
+def evaluate(label, hf_id, family, extra, gpu, backend, tp, ep, pp, worker_types, cap, *, pp_stage=False) -> dict:
+    """One coverage key. ``pp_stage=True`` (tools/coverage/pp_coverage.py) compiles the PP1 compute
+    spec even when the whole-model memory check fails, records that check instead of gating on it,
+    and tags the record PP-only. ``pp_stage=False`` is the legacy path, unchanged."""
     from aisim.capacity import estimate_num_gpu_blocks
     from aisim_core.sdk.engine import EngineHandle, compile_engine
 
@@ -387,7 +416,20 @@ def evaluate(label, hf_id, family, extra, gpu, backend, tp, ep, pp, worker_types
     except Exception as e:  # noqa: BLE001
         rec["memory"] = {"fits": False, "reason": f"{type(e).__name__}: {str(e)[:300]}"}
     rec["memory"]["estimate_s"] = round(time.time() - t0, 3)
-    if not rec["memory"]["fits"]:
+    if pp_stage:
+        if pp != 1:
+            raise ValueError("pp_stage compiles the PP1 compute spec (pp = 1)")
+        # Tag only: the key stays the PP1 tuple's key, so lookups use the legacy key fields.
+        rec["coverage_scope"] = "pp_stage"
+        rec["pp_only"] = not rec["memory"]["fits"]
+        rec["memory"]["gate"] = "relaxed_pp_stage"
+        rec["pp_stage_memory"] = pp_stage_memory(estimate_num_gpu_blocks, dict(
+            backend_name=backend, system=gpu, model_path=hf_id, tp_size=tp, block_size=C.KV_BLOCK_SIZE[backend],
+            max_num_batched_tokens=8192, backend_version=version, systems_path=sp,
+            moe_tp_size=(tp // ep) if moe else None, moe_ep_size=ep if moe else None,
+            gemm_dtype=extra.get("gemm_quant_mode"),
+        ), int(info["num_layers"] or 1))
+    elif not rec["memory"]["fits"]:
         rec["compile"] = {"attempted": False}
         return rec
     # ---- compile

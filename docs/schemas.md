@@ -463,6 +463,12 @@ Run.v2 retains its existing discount and manifest formats.
 - **Extrapolation is accepted and labeled** (user decision, 2026-12-01). The planner records, per run, the workload-weighted measured-data fraction: the share of priced work inside AISim's measured ranges.
 - `measured_frac` is written to every run's `plan.jsonl` meta and to the ledger column of the same name (null when no coverage tuple or no per-request lengths, e.g. session-form workloads). It is an **approximation**: priced work is token-weighted (prefill = input tokens at context ≈ input; decode = output tokens at context ≈ input + output/2), binned to 1024-token contexts, and each bin takes the `silicon_frac` of the coverage context bucket containing it (minimum over overlapping buckets; 0 beyond the last bucket). Batch composition and per-step time are ignored. P/D candidates weight the prefill role's value and the decode role's value by the workload's prefill/decode token totals.
 - `timing.silicon_frac_min` defaults to **0**. It is a sensitivity filter only, never a CORE rejection rule.
+- **PP-stage coverage** (`data/coverage/pp_coverage.json`, `tools/coverage/pp_coverage.py`; pp.md §3.2, §7): the same schema, with top-level `"scope": "pp_stage"`. Each entry is the AISim **PP1** compute tuple (`key.pp = 1`) at a stage-local TP/EP, compiled even when AISim's whole-model memory check fails. Entry fields beyond the above:
+  - `coverage_scope = "pp_stage"`; `pp_only`: true when the whole model does not fit one instance at that TP (`memory.fits = false`, `memory.reason` kept; `memory.gate = "relaxed_pp_stage"`).
+  - `pp_stage_memory`: AISim's memory model rerun at `pp_size = 1, 2, …`: `aisim_min_pp`, `weights_gib_per_rank`, `kv_tokens_per_replica` at that P (or `fits = false`). Informational; PP roles size stages with the planner's §4 layout.
+  - `pp_purpose` (`pp_stage` | `sanity_a100` | `survey`) and `runtime_spec` (`file`, `alias` = `spec_path`, full `spec_sha256`; the staged spec equals the probe compile).
+  - Everything else (`usable`, `provenance_by_context`, hence `measured_frac`) is computed exactly as for legacy tuples.
+  - Load it only into the PP roles' coverage lookup. The legacy `coverage.json` lookup, its ids and artifact references never read it.
 
 ---
 

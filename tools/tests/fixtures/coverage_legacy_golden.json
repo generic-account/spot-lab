@@ -1,0 +1,1427 @@
+{
+ "generated_by": "tools/coverage/coverage.py and candidates.py at main 0fe1f36 (pre-PP), fake AISim of tools/tests/test_pp_coverage.py; timing fields stripped",
+ "candidates_sha256": "78cd9665ff19246f6bf114b348bbde5749666c53b772cc8449e4077b438c4af8",
+ "records": [
+  {
+   "label": "dense-70b",
+   "model": "fake/Dense-70B",
+   "family": "dense",
+   "gpu": "l40s",
+   "backend": "vllm",
+   "backend_version": "0.32.0",
+   "precision": "checkpoint",
+   "tp": 4,
+   "ep": null,
+   "pp": 1,
+   "worker_types": [
+    "aggregated",
+    "prefill",
+    "decode"
+   ],
+   "kv_block_size": 16,
+   "nextn": 0,
+   "data_source": "pin",
+   "dispatch_kind": null,
+   "model_max_context": 131072,
+   "arch": {
+    "architecture": "LlamaForCausalLM",
+    "max_position_embeddings": 131072,
+    "num_layers": 80,
+    "num_attention_heads": 64,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "hidden_size": 8192,
+    "num_experts": null,
+    "experts_per_token": null,
+    "moe_intermediate_size": null,
+    "kv_lora_rank": null,
+    "full_attention_interval": null,
+    "sliding_window": null
+   },
+   "aisim_support_matrix": null,
+   "memory": {
+    "fits": true,
+    "gpu_capacity_gib": 44.7,
+    "weights_gib_per_rank": 32.6,
+    "kv_gib_per_rank": 5.77,
+    "kv_bytes_per_token_per_rank": 40960,
+    "kvcache_dtype": "bfloat16",
+    "kv_tokens_per_replica": 151360,
+    "fits_one_max_context_request": true,
+    "fits_agentx_median_main_turn": false
+   },
+   "silicon_grid": {
+    "gemm_max_m_tokens": 32768,
+    "attention_table": "gqa",
+    "attn_rank_shape": [
+     16,
+     2,
+     128
+    ],
+    "ctx_attn_shape_exact": false,
+    "ctx_attn_max_isl_b1": 16384,
+    "ctx_attn_max_tokens": 16384,
+    "gen_attn_shape_exact": false,
+    "gen_attn_max_kv_by_batch": {
+     "1": 32768,
+     "4": 8192
+    }
+   },
+   "compile_attempts": {
+    "SILICON": {
+     "compile_ok": true,
+     "query_errors": 0,
+     "first_error": null
+    }
+   },
+   "compile": {
+    "ok": true,
+    "database_mode": "SILICON",
+    "spec_bytes": 251,
+    "probe_sha256_16": "91eeecdd5eefd598"
+   },
+   "spec_path": "91eeecdd5eefd598.bin",
+   "usable": true,
+   "prefill_points": [
+    {
+     "batch": 1,
+     "isl": 2048,
+     "latency_ms": 12.595,
+     "attention_ms": 3.072,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "context_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": true,
+     "gemm_in_grid": true
+    },
+    {
+     "batch": 1,
+     "isl": 16384,
+     "latency_ms": 100.762,
+     "attention_ms": 24.576,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "context_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": true,
+     "gemm_in_grid": true
+    },
+    {
+     "batch": 1,
+     "isl": 65536,
+     "latency_ms": 403.046,
+     "attention_ms": 98.304,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "context_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": false,
+     "gemm_in_grid": false
+    },
+    {
+     "batch": 1,
+     "isl": 131072,
+     "latency_ms": 806.093,
+     "attention_ms": 196.608,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "context_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": false,
+     "gemm_in_grid": false
+    }
+   ],
+   "decode_points": [
+    {
+     "batch": 1,
+     "context": 2048,
+     "step_ms": 0.203,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "generation_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": true
+    },
+    {
+     "batch": 1,
+     "context": 131072,
+     "step_ms": 12.6014,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "generation_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": false
+    },
+    {
+     "batch": 32,
+     "context": 8192,
+     "step_ms": 25.3872,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "generation_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": null
+    },
+    {
+     "batch": 128,
+     "context": 2048,
+     "step_ms": 25.9776,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "generation_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": null
+    },
+    {
+     "batch": 64,
+     "context": 32768,
+     "step_ms": 201.9168,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "generation_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": null
+    }
+   ],
+   "prefill_attention_ratio_128k_over_16k": 8.0,
+   "mixed": {
+    "supported": true,
+    "point": {
+     "ctx_tokens": 2048,
+     "gen_tokens": 32,
+     "isl": 8192,
+     "osl": 256
+    },
+    "latency_ms": 12.792,
+    "fractions": {
+     "empirical": 0.0195,
+     "mixed": 0.394,
+     "silicon": 0.5864
+    }
+   },
+   "provenance": {
+    "prefill": {
+     "empirical": 0.0244,
+     "mixed": 0.2439,
+     "silicon": 0.7317
+    },
+    "decode": {
+     "empirical": 0.0244,
+     "mixed": 0.2439,
+     "silicon": 0.7317
+    },
+    "aggregated": {
+     "empirical": 0.0228,
+     "mixed": 0.2939,
+     "silicon": 0.6833
+    },
+    "prefill_all_points_incl_extrapolated": {
+     "empirical": 0.0244,
+     "mixed": 0.2439,
+     "silicon": 0.7317
+    }
+   },
+   "supported_ranges": {
+    "prefill_context_measured_max": 16384,
+    "prefill_tokens_per_step_measured_max": 16384,
+    "decode_kv_measured_max_by_batch": {
+     "1": 32768,
+     "4": 8192
+    },
+    "decode_batch_measured_max": 4,
+    "model_max_context": 131072,
+    "beyond_measured": "AISim keeps the tuple's source label (silicon/mixed) when it extrapolates past the grid; treat contexts above the measured max as extrapolated"
+   },
+   "warnings": {}
+  },
+  {
+   "label": "dense-70b",
+   "model": "fake/Dense-70B",
+   "family": "dense",
+   "gpu": "l40s",
+   "backend": "vllm",
+   "backend_version": "0.32.0",
+   "precision": "checkpoint",
+   "tp": 1,
+   "ep": null,
+   "pp": 1,
+   "worker_types": [
+    "aggregated",
+    "prefill",
+    "decode"
+   ],
+   "kv_block_size": 16,
+   "nextn": 0,
+   "data_source": "pin",
+   "dispatch_kind": null,
+   "model_max_context": 131072,
+   "arch": {
+    "architecture": "LlamaForCausalLM",
+    "max_position_embeddings": 131072,
+    "num_layers": 80,
+    "num_attention_heads": 64,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "hidden_size": 8192,
+    "num_experts": null,
+    "experts_per_token": null,
+    "moe_intermediate_size": null,
+    "kv_lora_rank": null,
+    "full_attention_interval": null,
+    "sliding_window": null
+   },
+   "aisim_support_matrix": null,
+   "memory": {
+    "fits": false,
+    "reason": "ValueError: no KV budget: non-KV memory (140000000000 bytes) meets/exceeds the limit"
+   },
+   "compile": {
+    "attempted": false
+   }
+  },
+  {
+   "label": "dense-8b",
+   "model": "fake/Dense-8B",
+   "family": "dense",
+   "gpu": "l40s",
+   "backend": "vllm",
+   "backend_version": "0.32.0",
+   "precision": "checkpoint",
+   "tp": 1,
+   "ep": null,
+   "pp": 1,
+   "worker_types": [
+    "aggregated",
+    "prefill",
+    "decode"
+   ],
+   "kv_block_size": 16,
+   "nextn": 0,
+   "data_source": "pin",
+   "dispatch_kind": null,
+   "model_max_context": 131072,
+   "arch": {
+    "architecture": "LlamaForCausalLM",
+    "max_position_embeddings": 131072,
+    "num_layers": 32,
+    "num_attention_heads": 32,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "hidden_size": 4096,
+    "num_experts": null,
+    "experts_per_token": null,
+    "moe_intermediate_size": null,
+    "kv_lora_rank": null,
+    "full_attention_interval": null,
+    "sliding_window": null
+   },
+   "aisim_support_matrix": null,
+   "memory": {
+    "fits": true,
+    "gpu_capacity_gib": 44.7,
+    "weights_gib_per_rank": 14.9,
+    "kv_gib_per_rank": 23.47,
+    "kv_bytes_per_token_per_rank": 16384,
+    "kvcache_dtype": "bfloat16",
+    "kv_tokens_per_replica": 1538080,
+    "fits_one_max_context_request": true,
+    "fits_agentx_median_main_turn": true
+   },
+   "silicon_grid": {
+    "gemm_max_m_tokens": 32768,
+    "attention_table": "gqa",
+    "attn_rank_shape": [
+     32,
+     8,
+     128
+    ],
+    "ctx_attn_shape_exact": true,
+    "ctx_attn_max_isl_b1": 16384,
+    "ctx_attn_max_tokens": 16384,
+    "gen_attn_shape_exact": true,
+    "gen_attn_max_kv_by_batch": {
+     "1": 32768,
+     "4": 8192
+    }
+   },
+   "compile_attempts": {
+    "SILICON": {
+     "compile_ok": true,
+     "query_errors": 0,
+     "first_error": null
+    }
+   },
+   "compile": {
+    "ok": true,
+    "database_mode": "SILICON",
+    "spec_bytes": 250,
+    "probe_sha256_16": "4bab910680112f87"
+   },
+   "spec_path": "4bab910680112f87.bin",
+   "usable": true,
+   "prefill_points": [
+    {
+     "batch": 1,
+     "isl": 2048,
+     "latency_ms": 12.595,
+     "attention_ms": 3.072,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "context_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": true,
+     "gemm_in_grid": true
+    },
+    {
+     "batch": 1,
+     "isl": 16384,
+     "latency_ms": 100.762,
+     "attention_ms": 24.576,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "context_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": true,
+     "gemm_in_grid": true
+    },
+    {
+     "batch": 1,
+     "isl": 65536,
+     "latency_ms": 403.046,
+     "attention_ms": 98.304,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "context_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": false,
+     "gemm_in_grid": false
+    },
+    {
+     "batch": 1,
+     "isl": 131072,
+     "latency_ms": 806.093,
+     "attention_ms": 196.608,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "context_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": false,
+     "gemm_in_grid": false
+    }
+   ],
+   "decode_points": [
+    {
+     "batch": 1,
+     "context": 2048,
+     "step_ms": 0.203,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "generation_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": true
+    },
+    {
+     "batch": 1,
+     "context": 131072,
+     "step_ms": 12.6014,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "generation_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": false
+    },
+    {
+     "batch": 32,
+     "context": 8192,
+     "step_ms": 25.3872,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "generation_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": null
+    },
+    {
+     "batch": 128,
+     "context": 2048,
+     "step_ms": 25.9776,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "generation_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": null
+    },
+    {
+     "batch": 64,
+     "context": 32768,
+     "step_ms": 201.9168,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "generation_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": null
+    }
+   ],
+   "prefill_attention_ratio_128k_over_16k": 8.0,
+   "mixed": {
+    "supported": true,
+    "point": {
+     "ctx_tokens": 2048,
+     "gen_tokens": 32,
+     "isl": 8192,
+     "osl": 256
+    },
+    "latency_ms": 12.792,
+    "fractions": {
+     "empirical": 0.0195,
+     "mixed": 0.394,
+     "silicon": 0.5864
+    }
+   },
+   "provenance": {
+    "prefill": {
+     "empirical": 0.0244,
+     "mixed": 0.2439,
+     "silicon": 0.7317
+    },
+    "decode": {
+     "empirical": 0.0244,
+     "mixed": 0.2439,
+     "silicon": 0.7317
+    },
+    "aggregated": {
+     "empirical": 0.0228,
+     "mixed": 0.2939,
+     "silicon": 0.6833
+    },
+    "prefill_all_points_incl_extrapolated": {
+     "empirical": 0.0244,
+     "mixed": 0.2439,
+     "silicon": 0.7317
+    }
+   },
+   "supported_ranges": {
+    "prefill_context_measured_max": 16384,
+    "prefill_tokens_per_step_measured_max": 16384,
+    "decode_kv_measured_max_by_batch": {
+     "1": 32768,
+     "4": 8192
+    },
+    "decode_batch_measured_max": 4,
+    "model_max_context": 131072,
+    "beyond_measured": "AISim keeps the tuple's source label (silicon/mixed) when it extrapolates past the grid; treat contexts above the measured max as extrapolated"
+   },
+   "warnings": {}
+  },
+  {
+   "label": "dense-70b-fp8dyn",
+   "model": "fake/Dense-70B",
+   "family": "dense",
+   "gpu": "l40s",
+   "backend": "vllm",
+   "backend_version": "0.32.0",
+   "precision": "fp8",
+   "tp": 2,
+   "ep": null,
+   "pp": 1,
+   "worker_types": [
+    "aggregated",
+    "prefill",
+    "decode"
+   ],
+   "kv_block_size": 16,
+   "nextn": 0,
+   "data_source": "pin",
+   "dispatch_kind": null,
+   "model_max_context": 131072,
+   "arch": {
+    "architecture": "LlamaForCausalLM",
+    "max_position_embeddings": 131072,
+    "num_layers": 80,
+    "num_attention_heads": 64,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "hidden_size": 8192,
+    "num_experts": null,
+    "experts_per_token": null,
+    "moe_intermediate_size": null,
+    "kv_lora_rank": null,
+    "full_attention_interval": null,
+    "sliding_window": null
+   },
+   "aisim_support_matrix": null,
+   "memory": {
+    "fits": true,
+    "gpu_capacity_gib": 44.7,
+    "weights_gib_per_rank": 32.6,
+    "kv_gib_per_rank": 5.77,
+    "kv_bytes_per_token_per_rank": 40960,
+    "kvcache_dtype": "bfloat16",
+    "kv_tokens_per_replica": 151360,
+    "fits_one_max_context_request": true,
+    "fits_agentx_median_main_turn": false
+   },
+   "silicon_grid": {
+    "gemm_max_m_tokens": 32768,
+    "attention_table": "gqa",
+    "attn_rank_shape": [
+     32,
+     4,
+     128
+    ],
+    "ctx_attn_shape_exact": false,
+    "ctx_attn_max_isl_b1": 16384,
+    "ctx_attn_max_tokens": 16384,
+    "gen_attn_shape_exact": false,
+    "gen_attn_max_kv_by_batch": {
+     "1": 32768,
+     "4": 8192
+    }
+   },
+   "compile_attempts": {
+    "SILICON": {
+     "compile_ok": true,
+     "query_errors": 0,
+     "first_error": null
+    }
+   },
+   "compile": {
+    "ok": true,
+    "database_mode": "SILICON",
+    "spec_bytes": 252,
+    "probe_sha256_16": "86470f08a9e3d62f"
+   },
+   "spec_path": "86470f08a9e3d62f.bin",
+   "usable": true,
+   "prefill_points": [
+    {
+     "batch": 1,
+     "isl": 2048,
+     "latency_ms": 9.236,
+     "attention_ms": 2.253,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "context_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": true,
+     "gemm_in_grid": true
+    },
+    {
+     "batch": 1,
+     "isl": 16384,
+     "latency_ms": 73.892,
+     "attention_ms": 18.022,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "context_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": true,
+     "gemm_in_grid": true
+    },
+    {
+     "batch": 1,
+     "isl": 65536,
+     "latency_ms": 295.567,
+     "attention_ms": 72.09,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "context_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": false,
+     "gemm_in_grid": false
+    },
+    {
+     "batch": 1,
+     "isl": 131072,
+     "latency_ms": 591.135,
+     "attention_ms": 144.179,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "context_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": false,
+     "gemm_in_grid": false
+    }
+   ],
+   "decode_points": [
+    {
+     "batch": 1,
+     "context": 2048,
+     "step_ms": 0.1488,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "generation_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": true
+    },
+    {
+     "batch": 1,
+     "context": 131072,
+     "step_ms": 9.241,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "generation_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": false
+    },
+    {
+     "batch": 32,
+     "context": 8192,
+     "step_ms": 18.6173,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "generation_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": null
+    },
+    {
+     "batch": 128,
+     "context": 2048,
+     "step_ms": 19.0502,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "generation_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": null
+    },
+    {
+     "batch": 64,
+     "context": 32768,
+     "step_ms": 148.0723,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "generation_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": null
+    }
+   ],
+   "prefill_attention_ratio_128k_over_16k": 8.0,
+   "mixed": {
+    "supported": true,
+    "point": {
+     "ctx_tokens": 2048,
+     "gen_tokens": 32,
+     "isl": 8192,
+     "osl": 256
+    },
+    "latency_ms": 9.381,
+    "fractions": {
+     "empirical": 0.0195,
+     "mixed": 0.394,
+     "silicon": 0.5864
+    }
+   },
+   "provenance": {
+    "prefill": {
+     "empirical": 0.0244,
+     "mixed": 0.2439,
+     "silicon": 0.7317
+    },
+    "decode": {
+     "empirical": 0.0244,
+     "mixed": 0.2439,
+     "silicon": 0.7317
+    },
+    "aggregated": {
+     "empirical": 0.0228,
+     "mixed": 0.2939,
+     "silicon": 0.6833
+    },
+    "prefill_all_points_incl_extrapolated": {
+     "empirical": 0.0244,
+     "mixed": 0.2439,
+     "silicon": 0.7317
+    }
+   },
+   "supported_ranges": {
+    "prefill_context_measured_max": 16384,
+    "prefill_tokens_per_step_measured_max": 16384,
+    "decode_kv_measured_max_by_batch": {
+     "1": 32768,
+     "4": 8192
+    },
+    "decode_batch_measured_max": 4,
+    "model_max_context": 131072,
+    "beyond_measured": "AISim keeps the tuple's source label (silicon/mixed) when it extrapolates past the grid; treat contexts above the measured max as extrapolated"
+   },
+   "warnings": {}
+  },
+  {
+   "label": "moe-30b",
+   "model": "fake/MoE-30B",
+   "family": "moe",
+   "gpu": "l40s",
+   "backend": "vllm",
+   "backend_version": "0.32.0",
+   "precision": "checkpoint",
+   "tp": 2,
+   "ep": 2,
+   "pp": 1,
+   "worker_types": [
+    "aggregated",
+    "prefill",
+    "decode"
+   ],
+   "kv_block_size": 16,
+   "nextn": 0,
+   "data_source": "pin",
+   "dispatch_kind": null,
+   "model_max_context": 40960,
+   "arch": {
+    "architecture": "Qwen3MoeForCausalLM",
+    "max_position_embeddings": 40960,
+    "num_layers": 48,
+    "num_attention_heads": 32,
+    "num_key_value_heads": 4,
+    "head_dim": 128,
+    "hidden_size": 2048,
+    "num_experts": 128,
+    "experts_per_token": 8,
+    "moe_intermediate_size": null,
+    "kv_lora_rank": null,
+    "full_attention_interval": null,
+    "sliding_window": null
+   },
+   "aisim_support_matrix": null,
+   "memory": {
+    "fits": true,
+    "gpu_capacity_gib": 44.7,
+    "weights_gib_per_rank": 27.94,
+    "kv_gib_per_rank": 10.43,
+    "kv_bytes_per_token_per_rank": 24576,
+    "kvcache_dtype": "bfloat16",
+    "kv_tokens_per_replica": 455728,
+    "fits_one_max_context_request": true,
+    "fits_agentx_median_main_turn": true
+   },
+   "silicon_grid": {
+    "gemm_max_m_tokens": 32768,
+    "attention_table": "gqa",
+    "attn_rank_shape": [
+     16,
+     2,
+     128
+    ],
+    "ctx_attn_shape_exact": false,
+    "ctx_attn_max_isl_b1": 16384,
+    "ctx_attn_max_tokens": 16384,
+    "gen_attn_shape_exact": false,
+    "gen_attn_max_kv_by_batch": {
+     "1": 32768,
+     "4": 8192
+    },
+    "moe_shape_exact": false,
+    "moe_max_tokens": 16384,
+    "moe_dtypes_measured": [
+     "bfloat16"
+    ]
+   },
+   "compile_attempts": {
+    "SILICON": {
+     "compile_ok": true,
+     "query_errors": 0,
+     "first_error": null
+    }
+   },
+   "compile": {
+    "ok": true,
+    "database_mode": "SILICON",
+    "spec_bytes": 243,
+    "probe_sha256_16": "1aaee9c0a4d52284"
+   },
+   "spec_path": "1aaee9c0a4d52284.bin",
+   "usable": true,
+   "prefill_points": [
+    {
+     "batch": 1,
+     "isl": 2048,
+     "latency_ms": 12.595,
+     "attention_ms": 3.072,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "context_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": true,
+     "gemm_in_grid": true
+    },
+    {
+     "batch": 1,
+     "isl": 16384,
+     "latency_ms": 100.762,
+     "attention_ms": 24.576,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "context_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "context_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": true,
+     "gemm_in_grid": true
+    }
+   ],
+   "decode_points": [
+    {
+     "batch": 1,
+     "context": 2048,
+     "step_ms": 0.203,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "generation_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": true
+    },
+    {
+     "batch": 32,
+     "context": 8192,
+     "step_ms": 25.3872,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "generation_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": null
+    },
+    {
+     "batch": 128,
+     "context": 2048,
+     "step_ms": 25.9776,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "generation_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": null
+    },
+    {
+     "batch": 64,
+     "context": 32768,
+     "step_ms": 201.9168,
+     "fractions": {
+      "empirical": 0.0244,
+      "mixed": 0.2439,
+      "silicon": 0.7317
+     },
+     "top_non_silicon": [
+      {
+       "op": "generation_attention",
+       "source": "mixed",
+       "share": 0.2439
+      },
+      {
+       "op": "generation_add_norm",
+       "source": "empirical",
+       "share": 0.0244
+      }
+     ],
+     "attn_in_grid": null
+    }
+   ],
+   "mixed": {
+    "supported": true,
+    "point": {
+     "ctx_tokens": 2048,
+     "gen_tokens": 32,
+     "isl": 8192,
+     "osl": 256
+    },
+    "latency_ms": 12.792,
+    "fractions": {
+     "empirical": 0.0195,
+     "mixed": 0.394,
+     "silicon": 0.5864
+    }
+   },
+   "provenance": {
+    "prefill": {
+     "empirical": 0.0244,
+     "mixed": 0.2439,
+     "silicon": 0.7317
+    },
+    "decode": {
+     "empirical": 0.0244,
+     "mixed": 0.2439,
+     "silicon": 0.7317
+    },
+    "aggregated": {
+     "empirical": 0.0228,
+     "mixed": 0.2939,
+     "silicon": 0.6833
+    },
+    "prefill_all_points_incl_extrapolated": {
+     "empirical": 0.0244,
+     "mixed": 0.2439,
+     "silicon": 0.7317
+    }
+   },
+   "supported_ranges": {
+    "prefill_context_measured_max": 16384,
+    "prefill_tokens_per_step_measured_max": 16384,
+    "decode_kv_measured_max_by_batch": {
+     "1": 32768,
+     "4": 8192
+    },
+    "decode_batch_measured_max": 4,
+    "model_max_context": 40960,
+    "beyond_measured": "AISim keeps the tuple's source label (silicon/mixed) when it extrapolates past the grid; treat contexts above the measured max as extrapolated"
+   },
+   "warnings": {}
+  },
+  {
+   "label": "moe-235b",
+   "model": "fake/MoE-235B",
+   "family": "moe",
+   "gpu": "l40s",
+   "backend": "vllm",
+   "backend_version": "0.32.0",
+   "precision": "checkpoint",
+   "tp": 1,
+   "ep": 1,
+   "pp": 1,
+   "worker_types": [
+    "aggregated",
+    "prefill",
+    "decode"
+   ],
+   "kv_block_size": 16,
+   "nextn": 0,
+   "data_source": "pin",
+   "dispatch_kind": null,
+   "model_max_context": 40960,
+   "arch": {
+    "architecture": "Qwen3MoeForCausalLM",
+    "max_position_embeddings": 40960,
+    "num_layers": 94,
+    "num_attention_heads": 64,
+    "num_key_value_heads": 4,
+    "head_dim": 128,
+    "hidden_size": 4096,
+    "num_experts": 128,
+    "experts_per_token": 8,
+    "moe_intermediate_size": 1536,
+    "kv_lora_rank": null,
+    "full_attention_interval": null,
+    "sliding_window": null
+   },
+   "aisim_support_matrix": null,
+   "memory": {
+    "fits": false,
+    "reason": "ValueError: no KV budget: non-KV memory (470000000000 bytes) meets/exceeds the limit"
+   },
+   "compile": {
+    "attempted": false
+   }
+  }
+ ]
+}
