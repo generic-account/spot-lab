@@ -67,3 +67,14 @@ PP execution, survivor re-sharding and degraded serving come after M1–M3. They
 - **Provider scope:** one provider per run. Replicas are whole per zone. Rust owns billing.
 - **Recovery contract:** one membership interface. The vLLM restart is the baseline; SpotServe-style re-sharding is a separately labeled policy.
 - **PP timing:** round model versus stage-event engine. Decided in the PP design review, not in this pass.
+
+## Status (Dec 5) and seams handed to the PP design
+
+All packages above are merged (main `b29bbdc`). Golden outputs were byte-identical through M3. The M1 and M3 reviews raised these items for multi-instance replicas. Each is a PP or re-sharding design input, not a current bug:
+
+- **Readiness:** `LoadReadiness` gates one instance. PP needs a replica-level barrier keyed by (replica ID, generation), fed by each member's init. A second loss or a re-shard must invalidate stale completions. Today the physical instance's generation fences readiness.
+- **Join bookkeeping:** `joining` is set on the scheduling instance but cleared via the first member. A stale entry can keep the pool gate open with zero serving workers.
+- **Placement history on re-shard:** moving replica R from `[A, B, C]` to `[B]` under the same ID must keep old workers attributed to A. A later loss of C must not kill R's new leader. Today registration always creates a new ID.
+- **Node liveness:** `Endpoint::Node` can address a PP member's NIC. However, `Placement::Node` refuses to reattach once the last worker on an unreserved warm survivor retires. A reserved node also stays usable after its instance dies. Re-sharding needs physical node liveness independent of workers, placement over an ordered set of member nodes, and hand-off and migration routes across member NICs.
+- **Load plans:** `LoadPlan` stages are per member today, built by a single-member adapter. PP needs per-member plan construction.
+- **Still deferred:** on-demand-guaranteed provider terms (X1); research reader includes sizing probes (B9); OPF counts deficits by instance; policy endpoints still infer migration intent from worker-to-worker transfers.
