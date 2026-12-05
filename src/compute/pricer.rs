@@ -163,6 +163,25 @@ pub trait StepPricer: Send + Sync + std::fmt::Debug {
     fn verify_width(&self) -> Option<u32> {
         None
     }
+
+    /// SPOTLAB: PP per-stage timing (pp.md §3.2). The pricer's own times of
+    /// the ops a pipeline places on its end stages: the input embedding
+    /// (stage 0) and the `lm_head` (the last stage), from its per-op
+    /// breakdown. `None`: the pricer has no per-op breakdown.
+    fn pp_end_ops(&self) -> Option<Result<StageEndOps, String>> {
+        None
+    }
+}
+
+/// SPOTLAB: the end-stage ops of one step ([`StepPricer::pp_end_ops`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StageEndOps {
+    /// Input embedding (and its TP all-reduce), seconds: stage 0.
+    pub embedding_s: f64,
+    /// `lm_head` (logits GEMM), seconds: the last stage.
+    pub lm_head_s: f64,
+    /// Where the values come from (the manifest label).
+    pub source: String,
 }
 
 #[cfg(test)]

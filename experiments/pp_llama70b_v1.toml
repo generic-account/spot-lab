@@ -5,7 +5,7 @@
 # experiments/f1f2_v3_llama70b_bf16.toml, so eviction traces are paired per (h, rep) and the
 # single-instance rows are comparable with F1/F2 v3. Headline pp_detect_s = 0; the 5/60/300 s
 # sensitivities are experiments/pp_llama70b_v1_detect.toml (headline hazard only, same traces).
-# Timing label: "vLLM 0.32-class, sync V1 Q=P, equal-stage split". BF16 only (FP8 is separate).
+# Timing label: "vLLM 0.32-class, sync V1 Q=P, per-stage split" ([timing].stage_timing default; "equal" for the equal split). BF16 only (FP8 is separate).
 #
 # GATES: run only after the PP gate (pp.md §8.3) and the validation ladder (pp-exp1.md §7) pass,
 # and after the planner gains a per-instance-type `pp` table (pp-exp1.md §5). Until then the

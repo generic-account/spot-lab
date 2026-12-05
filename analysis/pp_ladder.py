@@ -1,15 +1,21 @@
 """PP validation ladder checks (docs/design/pp-exp1.md §7; specs experiments/pp_ladder/).
 
 Closed forms (sync V1 runner, Q = P, stage times τ_s(b) summing to the AISim step time T(b);
-equal split τ_s = T/P; pp.md §8 item 4):
+pp.md §3.2, §8 item 4). The split is the one spotlab-run resolved and recorded in the run's
+``manifest.json`` (`analysis.pp_exp.manifest_stage_split`). Per-stage: τ_s = (n_s/L)·(T − E) + e_s
+with the manifest's stage layers n_s and extras e_s (AISim embedding on stage 0 and lm_head on the
+last stage; injected or zero for analytic / roofline runs), E = Σ e_s, and τ_s = T·e_s/E when
+T < E, as in the engine. Equal: τ_s = T/P. A run whose manifest has no PP timing entry
+(historical output) ran the equal split.
 
 * **Hop.** One activation hop carries ``rows × n_tensors × hidden × dtype_bytes`` bytes and takes
-  ``x = λ_hop + bytes / r_link`` (`hop_s`); r_link = min(NIC, single-flow × streams × TP).
+  ``x = λ_hop + bytes / r_link`` (`hop_s`); r_link = min(sustained NIC, single-flow × streams × TP).
 * **Lone request.** TTFT = T_prefill(n) + (P − 1)·x_prefill(n) for a one-chunk prompt; TPOT =
   T_decode(1) + (P − 1)·x_decode(1). Both are exact under any stage split (Σ τ_s = T).
-* **Saturated pipeline.** With P batches of b rows in flight, one batch retires every
-  max(τ_max(b), x(b)) (compute-bound when hops overlap), so the decode token rate is ≤
-  b / τ_max(b) = P·b / T(b) under the equal split; a single instance gives b / T(b).
+* **Saturated pipeline.** With P batches of b rows in flight under the sync V1 stage-hold rule, one
+  batch retires every max_s(τ_s + k_s·x(b)), k_s = number of hops adjacent to stage s (1 at the ends,
+  2 in the middle); the decode token rate is b / that (`saturated_rate`); x = 0 gives b / τ_max.
+  Initial fleets are past the NIC burst window, so x uses the baseline rate (`_link_gbps`).
 * **One kill.** A replica whose member is killed at t is down from t to
   t + d + pending + boot + W_s / r_load + pp_restart_s (`expected_downtime_s`), where W_s is the
   replacement's stage weight bytes and r_load = min(per-client, single-flow × streams, deser, NIC).
@@ -29,12 +35,13 @@ from typing import Dict, Iterable, List, Optional, Sequence
 import numpy as np
 import pandas as pd
 
-from .pp_exp import timing_label
+from .pp_exp import manifest_stage_split, read_manifest, timing_label
 
 LONE_TOL = 0.02      # lone TTFT / TPOT vs closed form (relative)
 SAT_TOL = 0.10       # saturated token rate vs the stage-time prediction (relative)
 DOWN_TOL_S = 1.0     # step 4 downtime: max(1 s, 1 %)
 DOWN_TOL_REL = 0.01
+SAT_CTX = 384.0      # sat workloads: 128 in + 512 out, cohorts ramp 128 -> 640: time-mean context 384
 N_TENSORS = 2        # vLLM PP intermediate tensors: hidden_states + residual (pp.md §8.3)
 DTYPE_BYTES = 2      # BF16 activations
 
@@ -83,10 +90,42 @@ def stage_fracs(P: int, fracs: Optional[Sequence[float]] = None) -> List[float]:
     return list(fracs)
 
 
-def saturated_rate(b: float, T_b: float, P: int, fracs: Optional[Sequence[float]] = None, x: float = 0.0) -> float:
-    """Decode tokens/s of a pipeline with P in-flight batches of b rows: b / max(τ_max, x)."""
-    tau = max(stage_fracs(P, fracs)) * T_b
-    return b / max(tau, x)
+def stage_times(T_b: float, layers: Sequence[int], extras: Sequence[float]) -> List[float]:
+    """Per-stage split of a traversal T_b (pp.md §3.2): τ_s = (n_s/L)·(T_b − E) + e_s, Σ τ_s = T_b.
+    When T_b < E the extras take T_b pro rata and the layers nothing (τ_s = T_b·e_s/E), as in
+    the engine (`StageSplit::stage_times`)."""
+    if len(layers) != len(extras):
+        raise ValueError("stage layers and extras must have one entry per stage")
+    E, L = float(sum(extras)), float(sum(layers))
+    if T_b < E:
+        return [e * (T_b / E) for e in extras]
+    return [n / L * (T_b - E) + e for n, e in zip(layers, extras)]
+
+
+def run_split(manifest: Optional[dict], role: str = "aggregated"):
+    """(layers, extras_s) of the per-stage split spotlab-run resolved for ``role`` (its
+    ``manifest.json``), or None for the equal split, including a manifest without a PP timing
+    entry (historical outputs ran the equal split)."""
+    ss = manifest_stage_split(manifest, role)
+    if ss is None or ss["mode"] != "per_stage":
+        return None
+    return ss["layers"], ss["extras_s"]
+
+
+def saturated_rate(b: float, T_b: float, P: int, fracs: Optional[Sequence[float]] = None, x: float = 0.0,
+                   split=None) -> float:
+    """Decode tokens/s of a pipeline with P in-flight batches of b rows, under the sync V1 runner's
+    stage-hold rule (src/simulation/engine/pp_stage.rs): a stage holds a batch from the start of the
+    hop into it until its own outgoing hop finishes (the last stage: until its compute finishes),
+    so a stage's period per batch is τ_s + (number of adjacent hops)·x: τ + x at the ends,
+    τ + 2x in the middle. One batch retires every max_s of that: b / max_s(τ_s + k_s·x). With x = 0
+    this is the overlap-free bound b / τ_max. ``split`` = (layers, extras_s) uses the per-stage
+    τ_s (`stage_times`) instead of ``fracs``."""
+    taus = stage_times(T_b, *split) if split is not None else [fr * T_b for fr in stage_fracs(P, fracs)]
+    if len(taus) != P:
+        raise ValueError(f"{len(taus)} stage times for P = {P}")
+    k = [(1 if s > 0 else 0) + (1 if s < P - 1 else 0) for s in range(P)]
+    return b / max(t + ks * x for t, ks in zip(taus, k))
 
 
 def load_rate_gbps(per_client_gbps: float, deser_gbps_per_gpu: float, tp: int, deser_gbps: float,
@@ -127,6 +166,7 @@ def steady_intervals(ts: pd.DataFrame, min_waiting: int = 1) -> pd.DataFrame:
 
 
 def check_saturated(ts: pd.DataFrame, tb: dict, P: int, *, ctx: float, fracs: Optional[Sequence[float]] = None,
+                    split=None,
                     hop: Optional[callable] = None, tol: float = SAT_TOL, label: str = "") -> dict:
     """Σ output tokens / Σ interval seconds over the steady intervals vs Σ predicted rate × dt,
     predicted per interval at that interval's mean batch (``batch_mean`` = rows per pass). Passes
@@ -136,7 +176,7 @@ def check_saturated(ts: pd.DataFrame, tb: dict, P: int, *, ctx: float, fracs: Op
     if not len(s):
         return {"check": "saturated", "pass": False, "why": "no steady saturated intervals", "timing_label": label}
     dt = (s["t_hi"] - s["t_lo"]).astype(float)
-    pred = np.array([saturated_rate(b, t_decode_s(tb, b, ctx), P, fracs, hop(b) if hop else 0.0)
+    pred = np.array([saturated_rate(b, t_decode_s(tb, b, ctx), P, fracs, hop(b) if hop else 0.0, split)
                      for b in s["batch_mean"].astype(float)])
     obs_rate = float(s["output_tokens"].astype(float).sum() / dt.sum())
     pred_rate = float((pred * dt).sum() / dt.sum())
@@ -249,7 +289,12 @@ def _model_hidden(cfg: dict) -> int:
 
 def _link_gbps(t: dict, tp: int, streams: int) -> float:
     sf = (t.get("single_flow_gbps") or {}).get("ip_placement_group", (t.get("single_flow_gbps") or {}).get("ip", math.inf))
-    nic = (t.get("burst") or {}).get("burst_gbps", t.get("nic_total_gbps", math.inf))
+    # Initial fleets are launched 3601 s before t = 0 (instances.jsonl), past the burst window, so the
+    # sim prices hops at the sustained (baseline) NIC rate. Hops of a replacement launched mid-run
+    # would run at burst_gbps for burst_s (step 4 has none before its first post-rejoin request).
+    b = t.get("burst") or {}
+    nic = min(float(b["baseline_gbps"]), float(t.get("nic_total_gbps", math.inf))) if "baseline_gbps" in b \
+        else t.get("nic_total_gbps", math.inf)
     return min(float(nic), float(sf) * streams * tp)
 
 
@@ -268,9 +313,10 @@ def _run_inputs(row) -> dict:
     t = _provider_type(cfg, cand["instance_type"])
     nw = cfg.get("network") or {}
     streams = int(nw.get("pp_hop_streams", 16))
-    return {"cfg": cfg, "hidden": _model_hidden(cfg), "tp": int(cand["tp"]), "P": int(cand.get("pp", 1)),
-            "link_gbps": _link_gbps(t, int(cand["tp"]), streams), "lat_us": float(nw.get("pp_hop_latency_us", 100.0)),
-            "type": t, "label": timing_label(cfg)}
+    manifest = read_manifest(row.run_dir)
+    return {"cfg": cfg, "manifest": manifest, "hidden": _model_hidden(cfg), "tp": int(cand["tp"]),
+            "P": int(cand.get("pp", 1)), "link_gbps": _link_gbps(t, int(cand["tp"]), streams),
+            "lat_us": float(nw.get("pp_hop_latency_us", 100.0)), "type": t, "label": timing_label(cfg, manifest)}
 
 
 def _lone(row, tb, n_in: int, ctx: float) -> dict:
@@ -292,14 +338,16 @@ def _sat(row, tb, ctx: float) -> dict:
     P = I["P"]
     ts = O.load_timeseries(row.run_dir, "replica")  # one row per leader worker and interval
     hop = (lambda b: hop_s(b, I["hidden"], I["link_gbps"], I["lat_us"])) if P > 1 else None
-    return dict(check_saturated(ts, tb, P, ctx=ctx, hop=hop, label=I["label"]), run_id=row.run_id, P=P)
+    split = run_split(I["manifest"]) if P > 1 else None
+    return dict(check_saturated(ts, tb, P, ctx=ctx, hop=hop, split=split, label=I["label"]), run_id=row.run_id, P=P,
+                stage_split="per_stage" if split else "equal")
 
 
 def step2(lone_runs, sat_runs, tb) -> List[dict]:
     """8B TP1 vs PP2: lone closed forms on both; saturated rates vs prediction on both, and the
     PP2/TP1 rate ratio vs the predicted ratio."""
     out = [_lone(r, tb, 1024, 1088.0) for r in _runs(lone_runs).itertuples()]
-    sats = {r.P: _sat(r, tb, 640.0) for r in _runs(sat_runs).itertuples()}
+    sats = {r.P: _sat(r, tb, SAT_CTX) for r in _runs(sat_runs).itertuples()}
     out += list(sats.values())
     if 1 in sats and 2 in sats and all("observed_tok_s" in s for s in sats.values()):
         out.append(check_ratio(sats[2]["observed_tok_s"], sats[1]["observed_tok_s"],
@@ -309,7 +357,7 @@ def step2(lone_runs, sat_runs, tb) -> List[dict]:
 
 def step3(lone_runs, sat_runs, tb) -> List[dict]:
     return [_lone(r, tb, 1024, 1088.0) for r in _runs(lone_runs).itertuples()] + \
-           [_sat(r, tb, 640.0) for r in _runs(sat_runs).itertuples()]
+           [_sat(r, tb, SAT_CTX) for r in _runs(sat_runs).itertuples()]
 
 
 def step4(kill_runs, t_kill: float = 610.0, tb: Optional[dict] = None) -> List[dict]:

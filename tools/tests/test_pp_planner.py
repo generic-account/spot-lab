@@ -740,3 +740,27 @@ def test_policy_scope_by_params_limits_runs_to_headline_cells(tmp_path):
         cells.setdefault(cfg["policy"]["pp_detect_s"], set()).add(l["meta"].get("cell"))
     assert len(cells[0.0]) == 2, cells
     assert len(cells[5.0]) == len(cells[60.0]) == 1 and cells[5.0] == cells[60.0] < cells[0.0], cells
+
+
+def test_stage_timing_reaches_the_pp_table_pipeline_and_identity(tmp_path):
+    """pp.md §3.2: [timing].stage_timing (default per_stage) is recorded in [roles.<role>.pp]
+    (so it enters the candidate id), written to [engine.scheduler.pipeline] when set, and part
+    of the PP dominance signature."""
+    (k0, c0), *_ = _plan_pp(tmp_path / "d")
+    assert c0["roles"]["aggregated"]["pp"]["stage_timing"] == "per_stage"
+    assert "pipeline" not in c0["engine"]["scheduler"]
+    (k1, c1), *_ = _plan_pp(tmp_path / "e", timing_extra='stage_timing = "equal"')
+    assert c1["roles"]["aggregated"]["pp"]["stage_timing"] == "equal"
+    assert c1["engine"]["scheduler"]["pipeline"] == {"stage_timing": "equal"}
+    assert k0 != k1  # the candidate id hashes the [roles.<role>.pp] table
+    from tools.planner.plan.run_config import pipeline_section
+
+    with pytest.raises(P.PlanError, match="stage_timing"):
+        pipeline_section({"stage_timing": "fancy"})
+    with pytest.raises(P.PlanError, match="analytic_stage_extras_s"):
+        pipeline_section({"analytic_stage_extras_s": [-1.0]})
+    spec = {"search": {"multi_instance": "pp", "aggregated": {"instance_types": ["g6e.2xlarge"],
+                                                              "tp": [1], "ep": [1], "pp": [16]}},
+            "timing": {}, "network": {}}
+    a = S3.enumerate_shapes(spec, fixture_ctx(tmp_path), [""], ["vllm_default"])[0]
+    assert S3.pp_dominance_extra(dict(spec, timing={"stage_timing": "equal"}), a) != S3.pp_dominance_extra(spec, a)

@@ -787,6 +787,9 @@ max_num_scheduled_tokens = 8192       # optional PP engine knobs, written to
 cudagraph_mode = "full_and_piecewise" #   [engine.scheduler.pipeline] of PP roles only
 cudagraph_capture_sizes = [1, 2, 4]   #   (absent = pinned vLLM 0.32 defaults)
 # analytic_traversal_s = 0.05         #   gate/debug only
+# stage_timing = "per_stage"          #   per_stage (default) | equal (pp.md §3.2); recorded in
+                                      #   [roles.<role>.pp].stage_timing (candidate id, identity)
+# analytic_stage_extras_s = [0, 0.01] #   gate/debug only (with analytic_traversal_s)
 
 [network]
 pp_hop_latency_us = 100.0             # optional PP hop knobs (package 3), passed through
@@ -844,8 +847,8 @@ pp_hop_streams = 16
   (`config/identity.rs`) must add the same `roles.<role>.pp` projection for parity (until then
   run.v3 PP candidate ids resolved through `spotlab-run identity` omit it). The engine-identity
   check also compares the resolved layout. PP exact dominance adds the ordered layer/weight/KV layout,
-  stage-local TP/EP, the resolved `[timing]` graph mode, capture sizes and batch inputs
-  (`"unresolved"` when absent) and the `[network]` hop inputs to the base signature (whose catalog
+  stage-local TP/EP, the resolved `[timing]` graph mode, capture sizes, batch inputs and stage
+  timing (`"unresolved"` when absent) and the `[network]` hop inputs to the base signature (whose catalog
   simulation key already carries fabric, NIC caps, single-flow and burst schedule). Legacy
   signatures are unchanged. `candidates.parquet` / `shapes.parquet` gain `pp_*` columns on PP rows
   only.
@@ -870,14 +873,19 @@ cudagraph_capture_sizes = [1, 2, 4]    # default vLLM's list up to min(2·max_nu
 analytic_traversal_s = 0.05            # debug/gate only: injected full traversal T, a constant or
                                        # [[tokens, seconds], …] (piecewise linear in the rank's
                                        # prefill tokens + decode requests); replaces the pricer
+stage_timing = "per_stage"             # | "equal"; default per_stage (see below)
+analytic_stage_extras_s = [0.0, 0.01]  # debug/gate only, with analytic_traversal_s and per_stage:
+                                       # the extras e_s, one per stage (default zeros)
 ```
+
+**Stage timing** (pp.md §3.2). Each batch is priced once on the role's pp = 1 pricer as the full traversal `T(b)`. `per_stage` (default): stage `s` computes for `τ_s(b) = (n_s/L)·(T(b) − E) + e_s`, with `n_s` the layout's layers per stage (`L = Σ n_s`) and extras `e_s`: AISim's embedding op (`*_embedding` + `*_embedding_ar`) on stage 0 and its `lm_head` op (`*_logits_gemm`) on the last stage, read once per tuple from the role's own AISim engine (`decode_step_per_op` at one decode row, isl 1024), `E = Σ e_s`, so `Σ τ_s = T(b)`. Sampling is not an AISim op and is not modeled. A traversal shorter than `E` (an injected analytic `T` only) goes to the extras pro rata. Without a per-op pricer (roofline) the extras are zero. `equal`: `τ_s = T(b)/P` (the MVP's equal-stage split; byte-identical to builds before per-stage timing). When `[roles.<role>.pp].stage_timing` is present it must equal the resolved mode.
 
 Engine semantics follow pp.md §3.3: the engine loop is vLLM's `step_with_batch_queue` (an empty formation takes a zero-duration queue slot; the loop blocks on the oldest batch while the queue is full or after an empty formation); a running request whose work is in flight is skipped; on KV allocation failure the FCFS running tail is preempted even with work in flight (blocks freed at once, stale outputs still deliver their sampled token, re-admission after they drain); cancellation frees blocks at once. Stock async V2 (`Q = P + 1`) is not modeled.
 
-Hops: `x = pp_hop_latency_us + wire_bytes / r_link`; wire bytes = transmitted rows (graph-padded or eager) × 2 tensors × hidden × activation bytes; `r_link` = min(sender tx and receiver rx NIC caps at hop start, total and protocol sub-cap; per-hop cap = catalog single-flow limit (`rdma`, or `ip_placement_group` else `ip`) × `pp_hop_streams` × TP × transport efficiency). The hop protocol is `rdma` when the instance has a catalog RDMA sub-cap, else `ip` (NIC total when the catalog has no protocol caps). `manifest.components.engine[k].pp` records the resolved layout (`stage_layers`, `weight_bytes_per_rank`, `kv_bytes_per_block_per_rank`, `stage_kv_blocks`, `kv_blocks`, `tightest_stage`, …), its approximation label, and `timing` (labels `equal-stage split` and the omitted receive-side TP all-gather, engine and runner labels, queue depth, graph mode and capture sizes, hop protocol, latency, streams and cap, and the traversal source: `pricer` or `analytic`); `weight_load[k].pp_stage_bytes` the per-stage resident bytes each member loads. Setting `SPOTLAB_PP_TRACE=<path>` makes `spotlab-run` write a stage-event trace as JSONL; results are unchanged. Lines, in order:
+Hops: `x = pp_hop_latency_us + wire_bytes / r_link`; wire bytes = transmitted rows (graph-padded or eager) × 2 tensors × hidden × activation bytes; `r_link` = min(sender tx and receiver rx NIC caps at hop start, total and protocol sub-cap; per-hop cap = catalog single-flow limit (`rdma`, or `ip_placement_group` else `ip`) × `pp_hop_streams` × TP × transport efficiency). The hop protocol is `rdma` when the instance has a catalog RDMA sub-cap, else `ip` (NIC total when the catalog has no protocol caps). `manifest.components.engine[k].pp` records the resolved layout (`stage_layers`, `weight_bytes_per_rank`, `kv_bytes_per_block_per_rank`, `stage_kv_blocks`, `kv_blocks`, `tightest_stage`, …), its approximation label, and `timing` (`model`: `per-stage (AISim layers + embedding/lm_head)`, `equal-stage split: tau = T(b)/P of the pp=1 traversal priced at submission` (equal mode: the legacy string, and no `stage_split`), or for gate/debug `per-stage (analytic traversal + injected extras; gate/debug)` / `per-stage (layers only; the pricer has no per-op breakdown)`; `stage_split` (per-stage modes only) with `mode`, `stage_layers`, `extras_s`, `extras_source`, `end_ops` {`embedding_s`, `lm_head_s`} and the sampling note; the omitted receive-side TP all-gather label, engine and runner labels, queue depth, graph mode and capture sizes, hop protocol, latency, streams and cap, and the traversal source: `pricer` or `analytic`); `weight_load[k].pp_stage_bytes` the per-stage resident bytes each member loads. Setting `SPOTLAB_PP_TRACE=<path>` makes `spotlab-run` write a stage-event trace as JSONL; results are unchanged. Lines, in order:
 
 - `{"kind": "meta", "pool", "P", "Q", "budgets": {"max_num_batched_tokens", "max_num_scheduled_tokens", "long_prefill_token_threshold", "max_num_seqs"}, "kv": {"num_blocks", "block_size"}, "network": {"hop_latency_s", "wire_bytes_per_row", "graph_mode"}}`: one per traced pool;
-- `{"kind": "batch", "pool", "worker_id", "seq", "submit", "tau", "entries": [[request, attempt, start, positions], …], "compute": [[start, end] per stage, null if never started], "hops": [{"boundary", "start", "end", "wire_bytes"}, …], "retire"}`: one per submitted batch; `end`/`retire` are null when the worker was removed first (a cancelled request's batches still run to retirement, §3.3 A5);
+- `{"kind": "batch", "pool", "worker_id", "seq", "submit", "tau" (T/P), ["stage_tau": [τ_s per stage], per-stage timing only], "entries": [[request, attempt, start, positions], …], "compute": [[start, end] per stage, null if never started], "hops": [{"boundary", "start", "end", "wire_bytes"}, …], "retire"}`: one per submitted batch; `end`/`retire` are null when the worker was removed first (a cancelled request's batches still run to retirement, §3.3 A5);
 - `{"kind": "request", "request_id", "arrival", "prompt", "output_target", "token_times", "ttft", "itl"}`: one per request.
 
 Field names follow the `pp_trace.v1` reference (`tools/pp_reference`) where it has one.
@@ -908,6 +916,9 @@ embedding_precision = "bf16"            # bf16 | fp16 | fp8
 hbm_bytes = 47244640256                  # catalog hbm_gib_per_gpu x 2^30, integer (required; Rust sizes from it)
 gpu_memory_utilization = 0.9             # 1 - planner workspace_frac
 workspace_bytes = 2000000000             # round([timing].pp_workspace_gb x 1e9), integer; both sides size from it
+stage_timing = "per_stage"               # [timing].stage_timing (default per_stage); must match the resolved
+                                         #   [engine.scheduler.pipeline] stage_timing; enters the candidate id
+                                         #   (see "Stage-timing compatibility scope" below)
 [roles.aggregated.pp.expect]             # recomputed by spotlab-run; a mismatch is a build error
 kv_heads_per_rank = 8
 kv_head_copies = 1
@@ -921,8 +932,15 @@ pp_restart_s = 60.0
 ```
 
 A PP role's `[engine.scheduler]` gains `[engine.scheduler.pipeline]` (`max_num_scheduled_tokens`,
-`cudagraph_mode`, `cudagraph_capture_sizes`, `analytic_traversal_s`) when `[timing]` sets any of
-them; `[network]` passes `pp_hop_latency_us` / `pp_hop_streams` through.
+`cudagraph_mode`, `cudagraph_capture_sizes`, `analytic_traversal_s`, `stage_timing`,
+`analytic_stage_extras_s`) when `[timing]` sets any of them; `[network]` passes `pp_hop_latency_us` / `pp_hop_streams` through.
+
+**Stage-timing compatibility scope.** Planner-written PP tables now carry `stage_timing`, so every PP
+candidate id, run config and `run_id` changes from builds before per-stage timing, in both modes
+(intended: the timing mode is part of the candidate). What stays byte-identical in `equal` mode is
+spotlab-run's behaviour and outputs for a given run config: event timing, traces and every output
+file, with the manifest's legacy `timing.model` string and no `timing.stage_split`. PP1 and legacy
+candidates are unchanged.
 
 Rust (package 6, `driver/config.rs`, `config/identity.rs`, `build/{fleet,manifest}.rs`) must
 accept `[roles.<role>.pp]` for configured PP roles only, size from its `hbm_bytes` (not the IL

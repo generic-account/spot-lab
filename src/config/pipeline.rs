@@ -70,6 +70,11 @@ pub struct PpRoleTable {
     pub gpu_memory_utilization: f64,
     /// Integer bytes; both sides size from this integer.
     pub workspace_bytes: u64,
+    /// The planner's record of the stage timing (`per_stage` / `equal`);
+    /// when present it must equal the role's resolved
+    /// `[engine.scheduler.pipeline] stage_timing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_timing: Option<StageTiming>,
     pub expect: PpExpect,
 }
 
@@ -224,6 +229,48 @@ pub struct PipelineSettings {
     /// Gate/debug: an analytic traversal time replacing the pool's pricer (labeled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analytic_traversal_s: Option<AnalyticTraversal>,
+    /// How a batch's full traversal `T(b)` splits over the stages (pp.md §3.2);
+    /// unset = [`StageTiming::PerStage`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_timing: Option<StageTiming>,
+    /// Gate/debug, with `analytic_traversal_s` only: the per-stage extras
+    /// `e_s` (seconds, one per stage) of the per-stage split, in place of
+    /// AISim's embedding / `lm_head` ops. Unset = zero extras.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analytic_stage_extras_s: Option<Vec<f64>>,
+}
+
+/// SPOTLAB: PP stage timing (pp.md §3.2). The split of a batch's full
+/// traversal `T(b)` over the `P` stages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageTiming {
+    /// `τ_s(b) = (n_s / L)·(T(b) − E) + e_s`: stage `s` takes its layers'
+    /// share of the traversal without the per-stage extras `e_s` (AISim's
+    /// embedding on stage 0, its `lm_head` on the last stage), plus its own
+    /// extras; `E = Σ e_s`, so `Σ τ_s = T(b)`.
+    #[default]
+    PerStage,
+    /// `τ_s(b) = T(b) / P` on every stage (the MVP's equal-stage split).
+    Equal,
+}
+
+impl StageTiming {
+    /// The manifest / results label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PerStage => "per-stage (AISim layers + embedding/lm_head)",
+            Self::Equal => "equal-stage split",
+        }
+    }
+
+    /// The config spelling (`per_stage` / `equal`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::PerStage => "per_stage",
+            Self::Equal => "equal",
+        }
+    }
 }
 
 impl PipelineSettings {
@@ -263,6 +310,17 @@ impl PipelineSettings {
         }
         if let Some(a) = &self.analytic_traversal_s {
             a.validate()?;
+        }
+        if let Some(extras) = &self.analytic_stage_extras_s {
+            if self.analytic_traversal_s.is_none() {
+                return Err("[scheduler.pipeline] analytic_stage_extras_s needs analytic_traversal_s".into());
+            }
+            if self.stage_timing == Some(StageTiming::Equal) {
+                return Err("[scheduler.pipeline] analytic_stage_extras_s needs stage_timing = \"per_stage\"".into());
+            }
+            if extras.is_empty() || !extras.iter().all(|e| e.is_finite() && *e >= 0.0) {
+                return Err("[scheduler.pipeline] analytic_stage_extras_s: one finite value >= 0 per stage".into());
+            }
         }
         if let Some(sizes) = &self.cudagraph_capture_sizes {
             if sizes.is_empty() || sizes.contains(&0) {

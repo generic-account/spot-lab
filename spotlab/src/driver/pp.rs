@@ -24,7 +24,7 @@ pub enum PpReload {
 /// trace of every pipelined PP worker and writes it there as JSONL (debug and the pp.md §8.3
 /// gate; results are unchanged), documented in docs/schemas.md §6.1: one `{"kind": "meta", …}`
 /// line per traced pool (`P`, `Q`, `budgets`, `kv`, `network`), one `{"kind": "batch", …}`
-/// line per submitted batch (submit time, `tau`, entries `[request, attempt, start,
+/// line per submitted batch (submit time, `tau` = T/P, `stage_tau` under per-stage timing, entries `[request, attempt, start,
 /// positions]`, per-stage `compute` `[start, end]`, hops `{boundary, start, end, wire_bytes}`,
 /// retire time or null if dropped), then one `{"kind": "request", …}` line per request
 /// (arrival, `prompt`, `output_target`, committed token times, TTFT and inter-token

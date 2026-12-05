@@ -110,6 +110,10 @@ class Batch:
     compute: list
     hops: list
     retire_t: float | None = None
+    stage_tau: list | None = None  # per-stage times (None: every stage takes tau)
+
+    def tau_at(self, s: int) -> float:
+        return self.tau if self.stage_tau is None else self.stage_tau[s]
 
     @property
     def scheduled_tokens(self) -> int:
@@ -120,6 +124,7 @@ class Batch:
                 "entries": [e.to_json() for e in self.entries],
                 "scheduled_tokens": self.scheduled_tokens, "rows": self.rows,
                 "graph": self.graph, "T": self.T, "tau": self.tau,
+                **({} if self.stage_tau is None else {"stage_tau": self.stage_tau}),
                 "compute": self.compute, "hops": self.hops, "retire_t": self.retire_t}
 
 
@@ -365,11 +370,11 @@ class Sim:
         for e in entries:
             e.req.inflight += 1
         assert len(self.fifo) < self.Q, "queue entry pushed onto a full FIFO"
-        T, tau = sp.stage.stage_time(entries, self.P)
+        T, tau, taus = sp.stage_times(entries)
         rows, graph = dispatch_rows(sp.net, entries)
         b = Batch(len(self.batches), self.now, entries, T, tau, rows, graph,
                   wire_bytes(sp.net, rows) if self.P > 1 else 0,
-                  [[None, None] for _ in range(self.P)], [])
+                  [[None, None] for _ in range(self.P)], [], stage_tau=taus)
         self.batches.append(b)
         self.fifo.append(b)
 
@@ -443,7 +448,7 @@ class Sim:
             b = self.batches[s0.nxt]
             s0.state = "compute"
             b.compute[0][0] = self.now
-            self._push(self.now + b.tau, _COMPLETE, "compute", (0, s0.nxt))
+            self._push(self.now + b.tau_at(0), _COMPLETE, "compute", (0, s0.nxt))
             changed = True
         for s in range(1, self.P):
             st = self.stages[s]
@@ -451,7 +456,7 @@ class Sim:
                 b = self.batches[st.nxt]
                 st.state = "compute"
                 b.compute[s][0] = self.now
-                self._push(self.now + b.tau, _COMPLETE, "compute", (s, st.nxt))
+                self._push(self.now + b.tau_at(s), _COMPLETE, "compute", (s, st.nxt))
                 changed = True
         for i in range(self.P - 1):
             snd, rcv = self.stages[i], self.stages[i + 1]

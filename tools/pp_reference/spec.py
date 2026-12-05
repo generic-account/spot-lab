@@ -80,6 +80,23 @@ class StageTime:
         return T, T / P
 
 
+@dataclass
+class StageSplit:
+    """Per-stage split of the full traversal (pp.md §3.2, per-stage timing):
+    tau_s = (layers_s / sum(layers)) * (T - E) + extras_s, E = sum(extras), so the stage
+    times add up to T. When T < E the whole of T goes to the extras in proportion to them
+    (DECISIONS.md D31)."""
+    layers: list[int]
+    extras_s: list[float]
+
+    def taus(self, T: float) -> list[float]:
+        E = sum(self.extras_s)
+        if T < E:
+            return [T * e / E for e in self.extras_s]
+        L = sum(self.layers)
+        return [(T - E) * n / L + e for n, e in zip(self.layers, self.extras_s)]
+
+
 def _interp(points, x):
     """Piecewise-linear T(tokens): clamped below the first point, extended along
     the last segment above the last point (DECISIONS.md D13)."""
@@ -135,6 +152,13 @@ class Spec:
     # Diagnostic only (DECISIONS.md D30): emulate legacy IL behaviours that differ from vLLM
     # 0.32, to attribute legacy-gate residues. Empty = vLLM semantics (the default).
     legacy_quirks: frozenset = frozenset()
+    # Per-stage timing (DECISIONS.md D31); None = equal-stage split tau = T/P.
+    split: StageSplit | None = None
+
+    def stage_times(self, entries) -> tuple[float, float, list[float] | None]:
+        """(T, mean tau = T/P, per-stage taus or None under the equal split)."""
+        T, tau = self.stage.stage_time(entries, self.P)
+        return T, tau, (None if self.split is None else self.split.taus(T))
 
 
 LEGACY_QUIRKS = ("threshold_always", "prompt_hashes_only", "publish_partial_prompt_blocks",
@@ -240,6 +264,14 @@ def parse(d: dict) -> Spec:
     loop = eng.get("loop", "vllm")
     if loop not in ("vllm", "refill_on_events"):
         raise ValueError("engine.loop: expected vllm|refill_on_events")
+    split = None
+    if d.get("stage_split") is not None:
+        ss = d["stage_split"]
+        layers = [int(n) for n in _get(ss, "layers")]
+        extras = [float(e) for e in ss.get("extras_s", [0.0] * len(layers))]
+        if len(layers) != P or len(extras) != P or min(layers) < 1 or min(extras) < 0:
+            raise ValueError("stage_split: P layer counts >= 1 and P extras >= 0")
+        split = StageSplit(layers, extras)
     mml = b.get("max_model_len")
     quirks = frozenset(k for k, v in (d.get("legacy_quirks") or {}).items() if v)
     if quirks - set(LEGACY_QUIRKS):
@@ -254,7 +286,7 @@ def parse(d: dict) -> Spec:
         prefix_caching=bool(kv.get("prefix_caching", True)),
         stage=stage, net=net, engine_loop=loop, arrivals=arrivals, clients=clients,
         long_prompt_tokens=int(d.get("long_prompt_tokens", 262_144)),
-        legacy_quirks=quirks,
+        legacy_quirks=quirks, split=split,
     )
 
 
