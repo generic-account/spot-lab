@@ -19,7 +19,7 @@ SpotLab is a CPU-only, trace-driven simulator for the economics of LLM inference
    - **Shared infrastructure there is not ours:** the hub, burst, sandboxes, permissions, provider CLIs and `~/orchestrator` belong to the `agent-hub` session. Report problems to it via SendMessage (job/run ID, command, exact error, what you ruled out), and forward subagents' `HUB_NOTE[blocked]: infra: …` notes. Don't modify or work around it. Project config (this repo, `burst.toml`, repo scripts) is ours.
 2. **Adversarial review.** Every spec, schema, or non-obvious architectural decision gets reviewed by an adversarial subagent before anyone builds on it, possibly over several rounds. Integrated batches also get an independent review for semantic merge bugs; parallel branches have produced real ones.
 3. **Balance.** Weigh modularity and cleanliness against getting real, validated runs soon.
-4. **Executive summaries.** When asked for one, use exactly four parts: **Completed** (since the user last meaningfully interacted), **Still running**, **Decisions needed** (say "none" if none), **Next steps**.
+4. **Executive summaries.** When asked for one, use exactly four parts: **Completed** (a list, each item with a short description), **In progress**, **What comes next**, **Questions / blockers** (say "none" if none).
 5. **Git.**
    - Commit freely.
    - Pushing branches and main to `origin` (private GitHub) is allowed. No tags or releases unless the user asks. `upstream` is Doubleword Inference Lab.

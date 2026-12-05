@@ -41,6 +41,17 @@ timing/specs/df71c99e4f51e042.bin                      # Llama-3.1-405B BF16, H1
 timing/specs/f1f18715950317c3.bin                      # Qwen3-235B-A22B BF16, L40S TP1
 timing/specs/7c35b25df5dca485.bin                      # Qwen3-235B-A22B BF16, RTX PRO 6000 TP1
 timing/specs/ad82e24cd535e5b9.bin                      # Qwen3-235B-A22B BF16, H100 TP1
+# The other aliases pp_coverage.json advertises (FP8 sensitivity and survey tuples; no planner
+# registry entry yet). Listed so the staged coverage never names a spec the dataset lacks.
+timing/specs/88e916e678275c95.bin                      # Llama-3.1-70B FP8 (dynamic), L40S TP1
+timing/specs/db41e4120b8704e2.bin                      # Llama-3.1-70B FP8 (ModelOpt), L40S TP1
+timing/specs/02f8b7c0cd2b5a72.bin                      # Qwen3-235B-A22B FP8, L40S TP1
+timing/specs/64e35a6cc3763b9d.bin                      # Qwen3-235B-A22B FP8, L40S TP4
+timing/specs/e4f865d74bc6ddc6.bin                      # Qwen3-235B-A22B FP8, L40S TP4 EP4
+timing/specs/dc03a0bf0a12f028.bin                      # Qwen3.5-397B-A17B, L40S TP1
+timing/specs/75b552fa8eaaf310.bin                      # Qwen3-32B, A100 TP1
+timing/specs/d6a6d97dc0d99b4e.bin                      # Qwen3-32B, A100 TP2
+timing/specs/fc99885901ae0763.bin                      # DeepSeek-V4-Flash FP8, RTX PRO 6000 TP1
 
 # AISim systems root (--systems; written into [engine].systems, read by spotlab-run's AISim
 # pricer). Shared top-level files whole, plus the data of the four GPUs above; the other

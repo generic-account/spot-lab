@@ -20,6 +20,8 @@ With `--specs DIR` each usable record's runtime spec is compiled by
 `tools/aisim_probe/compile_spec.py` (`pp_stage=True`, the probe's database mode) into
 `DIR/<label>_<gpu>_<backend>_tp<tp>[_ep<ep>]_kv<b>.bin` plus the `<sha16>.bin` name the planner
 looks up (a copy, not a symlink), and the probe digest is checked against the spec's SHA-256.
+Staging is a separate pass over the parts files after evaluation, so a rerun with `--specs`
+stages rows that an earlier run evaluated without it.
 
 Outputs are separate from the legacy ones: `<out>/parts-pp-<mode>/<gpu>.jsonl` (resumable) and
 `<out>/pp_coverage.json` (schema `timing.coverage.v2`, readable by
@@ -35,6 +37,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import hashlib
 import io
 import json
 import logging
@@ -126,11 +129,6 @@ def run(out: Path, labels=None, gpus=None, specs: Path | None = None, evaluate=N
             rec = evaluate(label, hf_id, family, extra, gpu, backend, tp, ep, 1, list(WORKERS),
                            cap=cap, pp_stage=True)
             rec["pp_purpose"] = purpose
-            if specs is not None and rec.get("usable"):
-                try:
-                    rec["runtime_spec"] = stage_spec(rec, extra, specs, compile_fn)
-                except Exception as e:  # noqa: BLE001
-                    rec["runtime_spec"] = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:300]}"}
         rec["eval_wall_s"] = round(time.time() - t0, 2)
         rec["rss_mb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
         with path.open("a") as f:
@@ -139,7 +137,46 @@ def run(out: Path, labels=None, gpus=None, specs: Path | None = None, evaluate=N
                   else "compiled" if (rec.get("compile") or {}).get("ok") else "FAIL")
         print(f"{i + 1}/{len(todo)} {label} {gpu} {backend} tp{tp} ep{ep}: {status} "
               f"(whole-model fit {rec['memory']['fits']}) {rec['eval_wall_s']}s", flush=True)
+    if specs is not None:
+        stage_all(out, specs, {(t[0], t[4], t[5], t[6], t[7] or 1) for t in todo}, compile_fn)
     return write_report(out)
+
+
+def staged(rec: dict, specs: Path) -> bool:
+    """The record's runtime spec and its <sha16>.bin alias are on disk and match the probe digest."""
+    digest = rec["compile"]["probe_sha256_16"]
+    alias, name = specs / f"{digest}.bin", specs / spec_name(rec)
+    return ((rec.get("runtime_spec") or {}).get("ok") is True and alias.is_file() and name.is_file()
+            and (specs / (name.name + ".json")).is_file()
+            and hashlib.sha256(alias.read_bytes()).hexdigest()[:16] == digest)
+
+
+def stage_all(out: Path, specs: Path, keys: set, compile_fn=None) -> int:
+    """Stage the runtime spec of every usable part row in ``keys`` that is not staged yet.
+
+    Runs over the parts files independently of evaluation, so a resumed run (rows evaluated
+    earlier, possibly without ``--specs``) still writes every alias ``pp_coverage.json``
+    advertises. A parts file is rewritten (atomically) only when one of its rows changed."""
+    by = models()
+    n = 0
+    for path in sorted((out / f"parts-pp-{COV.DATA_MODE}").glob("*.jsonl")):
+        rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        changed = False
+        for rec in rows:
+            if not rec.get("usable") or part_key(rec) not in keys or staged(rec, specs):
+                continue
+            try:
+                rec["runtime_spec"] = stage_spec(rec, by[rec["label"]][3], specs, compile_fn)
+            except Exception as e:  # noqa: BLE001
+                rec["runtime_spec"] = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:300]}"}
+            changed = True
+            n += 1
+            print(f"staged {part_key(rec)}: {rec['runtime_spec']}", flush=True)
+        if changed:
+            tmp = path.with_suffix(".jsonl.tmp")
+            tmp.write_text("".join(json.dumps(rec) + "\n" for rec in rows))
+            tmp.replace(path)
+    return n
 
 
 def load_parts(out: Path) -> list:

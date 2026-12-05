@@ -456,7 +456,7 @@ Run.v2 retains its existing discount and manifest formats.
 ```
 
 - Each `entries` row represents one probe tuple. `worker_types` lists the roles covered by that row, or is null when the input supplies no role restriction. Rows retain probe order. Long-context reports carry candidate metadata alongside the top-level `entries`.
-- `spec_path` is the bin filename relative to the planner's `--timing-dir`, or null when coverage supplies no runtime artifact. It may name an alias. The legacy tuples reader uses `<compile.spec_sha256>.bin`, which names the artifact using the short probe digest. The normalized record calls that diagnostic digest `compile.probe_sha256_16`. The compiler sidecar's full `spec_sha256` hashes the written bytes after clearing `systems_path`.
+- `spec_path` is the bin filename relative to the planner's `--timing-dir`, or null when coverage supplies no runtime artifact. It may name an alias. The legacy tuples reader uses `<compile.spec_sha256>.bin`, which names the artifact using the short probe digest. The normalized record calls that diagnostic digest `compile.probe_sha256_16`. The compiler sidecar's full `spec_sha256` hashes the written bytes after clearing `systems_path`; the probe digest hashes the same runtime bytes (`systems_path` cleared, so AIC-mode probes compiled with an explicit systems root name the staged artifact).
 - The planner also reads legacy `spotlab.coverage/1` tuples and `spotlab.long_context.v1` candidate entries. Legacy long-context rows supply coverage evidence with a null `spec_path`.
 - `dispatch_kind` is reserved for the Rust probe (patch A1). `mixed_ops_supported` records the mixed-step probe result when available.
 - A tuple is usable iff it compiles **and passes the probe queries**.
