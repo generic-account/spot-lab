@@ -26,14 +26,20 @@ def _split(rep):
     return "selection" if rep < N_SEL else "heldout"
 
 
+def pkey(mode, cell, cand, rep):
+    return f"pk-{mode}-{cell}-{cand}-{rep}"
+
+
 def lrow(cand, rep, mode, cost, cell, h=0.0, ff_cell=None, n_slo=1000, **kw):
     kw.setdefault("rep_seed", f"s{rep}")
+    kw.setdefault("planner_key", pkey(mode, cell, cand, rep))
     kw.setdefault("env_id", f"env-{rep}")
     return _frow(cand, rep, mode, cost, n_slo, cell, h, ff_cell=ff_cell, n_sel=N_SEL, **kw)
 
 
-def write_plan(d: Path, runs, cells, cands, *, sizing_q=None, spec=None):
-    """runs: [(mode, cell, cand, rep)]; cells: plan.json cells; cands: {key: candidates.parquet attrs}."""
+def write_plan(d: Path, runs, cells, cands, *, sizing_q=None, spec=None, toml=None):
+    """runs: [(mode, cell, cand, rep)]; cells: plan.json cells; cands: {key: candidates.parquet attrs};
+    toml: optional {(mode, cell): run TOML text} written per planned run."""
     d.mkdir(parents=True, exist_ok=True)
     head = {c["key"] for c in cells if c.get("headline")}
     lines = []
@@ -42,7 +48,13 @@ def write_plan(d: Path, runs, cells, cands, *, sizing_q=None, spec=None):
                 "rep_seed": f"s{rep}"}
         if mode == "long_horizon":
             meta["headline_cell"] = cell if cell in head else ""
-        lines.append(json.dumps({"planner_key": f"pk{i:04d}", "status": "planned", "mode": mode, "meta": meta}))
+        key = pkey(mode, cell, cand, rep)
+        line = {"planner_key": key, "status": "planned", "mode": mode, "meta": meta}
+        if toml and (mode, cell) in toml:
+            (d / "runs").mkdir(exist_ok=True)
+            (d / "runs" / f"{key}.toml").write_text(toml[(mode, cell)])
+            line["toml"] = f"runs/{key}.toml"
+        lines.append(json.dumps(line))
     (d / "plan.jsonl").write_text("\n".join(lines) + "\n")
     doc = {"cells": cells}
     if spec is not None:

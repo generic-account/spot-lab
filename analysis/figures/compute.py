@@ -116,15 +116,21 @@ def cell_coverage(ctx: Context, cell: str, split: str, cands=None):
 def _flag_complete(ctx: Context, t: pd.DataFrame, split: str) -> pd.DataFrame:
     """Adds ``complete`` / ``incomplete_reason`` / ``evidence`` per (cell, cand) row of a direct
     table: complete = every planned replication of the split present, ok, finite and
-    seed-matched (results audit blocker 4). Rankings use complete rows only."""
+    seed-matched (results audit blocker 4). Rankings use complete rows only.
+
+    ``evidence`` is "official" only for complete rows of a cell **the plan knows** (a plan for
+    another cell proves nothing here) whose **whole ranking universe** is complete (a planned
+    rival that is missing or incomplete could have been cheaper); else "exploratory" with the
+    reason in ``evidence_reason`` (review of the audit fixes)."""
     if not len(t):
         return t
     t = t.copy()
-    t["complete"], t["incomplete_reason"] = True, ""
-    plan_ok = ctx.plan_index is not None
+    t["complete"], t["incomplete_reason"], t["evidence_reason"] = True, "", ""
+    t["evidence"] = "exploratory"
     for cell, g in t.groupby("cell"):
         if split not in ("heldout", "selection"):
             t.loc[g.index, ["complete", "incomplete_reason"]] = [False, f"split {split}"]
+            t.loc[g.index, "evidence_reason"] = f"split {split}"
             continue
         u = universe(ctx, cell)
         cov = cell_coverage(ctx, cell, split, cands=set(g["cand"]) if u is None else set(g["cand"]) | u)
@@ -133,11 +139,20 @@ def _flag_complete(ctx: Context, t: pd.DataFrame, split: str) -> pd.DataFrame:
                 t.at[i, "complete"], t.at[i, "incomplete_reason"] = False, "not in the cell's planned universe"
             elif c in cov.incomplete:
                 t.at[i, "complete"], t.at[i, "incomplete_reason"] = False, cov.incomplete[c]
-    t["evidence"] = np.where(t["complete"] & plan_ok, "official", "exploratory")
+        if u is None:
+            why = "no plan join for this cell"
+        else:
+            bad = sorted(c for c in u if c in cov.incomplete)
+            why = f"{len(bad)}/{len(u)} planned candidates of the cell incomplete" if bad else ""
+        t.loc[g.index, "evidence_reason"] = why
+        t.loc[g.index, "evidence"] = np.where(t.loc[g.index, "complete"].astype(bool) & (why == ""), "official", "exploratory")
+    # Never carry a surviving-rep estimate on an excluded row (it must not be drawn or ranked).
+    bad = ~t["complete"].astype(bool)
+    for col in [c for c in t.columns if c in ("J", "Q", "J_lo", "J_hi", "J_gross") or c.endswith("_p99") or c.startswith(("J@", "Q@"))]:
+        t.loc[bad, col] = math.nan
     return t
 
 
-# ------------------------------------------------------------------------------ per (cand, cell)
 def cand_cell_table(ctx: Context, rows: pd.DataFrame, estimator: str) -> pd.DataFrame:
     """One row per (cell, candidate): J with delta-t CI, gross J (before refunds), refunded
     share, Q, latency quantiles, losses per replication, §6.3 usability flags."""
@@ -389,18 +404,38 @@ def f1_envelope(ctx: Context) -> pd.DataFrame:
 
 # ------------------------------------------------------------------------------ regret / Pareto
 def failure_cells(ctx: Context) -> pd.DataFrame:
+    """Failure cells with ok long-horizon rows, plus (with a plan join) every planned failure cell
+    without any, so a cell where every run failed is reported as insufficient coverage instead of
+    vanishing (``planned_no_rows``; review of the audit fixes)."""
+    cols = ["cell", "hazard", "burstiness", "slice", "alt", "n_cands", "has_ff_cell", "planned_no_rows"]
     rows = ctx.ok[ctx.ok["eff_mode"] == "long_horizon"] if len(ctx.ok) else ctx.ok
-    if not len(rows):
-        return pd.DataFrame(columns=["cell", "hazard", "burstiness", "slice", "alt", "n_cands"])
-    g = rows.groupby("cell")
-    t = pd.DataFrame({
-        "hazard": g["hazard"].first(), "burstiness": g["burstiness"].first(), "slice": g["slice"].first(),
-        "alt": g["meta_robustness_alt"].first() if "meta_robustness_alt" in rows else "",
-        "n_cands": g["cand"].nunique(),
-        "has_ff_cell": g["meta_ff_cell"].apply(lambda s: s.notna().any()) if "meta_ff_cell" in rows else False,
-    }).reset_index()
-    t["alt"] = t["alt"].fillna("")
-    return t
+    if len(rows):
+        g = rows.groupby("cell")
+        t = pd.DataFrame({
+            "hazard": g["hazard"].first(), "burstiness": g["burstiness"].first(), "slice": g["slice"].first(),
+            "alt": g["meta_robustness_alt"].first() if "meta_robustness_alt" in rows else "",
+            "n_cands": g["cand"].nunique(),
+            "has_ff_cell": g["meta_ff_cell"].apply(lambda s: s.notna().any()) if "meta_ff_cell" in rows else False,
+        }).reset_index()
+        t["alt"] = t["alt"].fillna("")
+        t["planned_no_rows"] = False
+    else:
+        t = pd.DataFrame(columns=cols)
+    plan = ctx.plan_index
+    if plan is not None:
+        extra = []
+        for c in plan.failure_cells():
+            if c in set(t["cell"]):
+                continue
+            if ctx.variant is not None and not universe(ctx, c):
+                continue  # planned, but not for this variant partition
+            info = plan.cells[c]
+            extra.append({"cell": c, "hazard": info.get("hazard"), "burstiness": math.nan, "slice": f"planned:{c}",
+                          "alt": info.get("alt") or "", "n_cands": 0, "has_ff_cell": info.get("ff_cell") is not None,
+                          "planned_no_rows": True})
+        if extra:
+            t = pd.concat([t, pd.DataFrame(extra)], ignore_index=True)
+    return t[cols] if len(t) else pd.DataFrame(columns=cols)
 
 
 def regret(ctx: Context) -> Tuple[pd.DataFrame, List[str]]:
@@ -428,7 +463,9 @@ def regret(ctx: Context) -> Tuple[pd.DataFrame, List[str]]:
                 notes.append(f"cell {c['cell']}: {e}")
                 continue
             d = r.as_dict()
-            d.update(hazard=c["hazard"], burstiness=c["burstiness"], slice=c["slice"])
+            d.update(hazard=c["hazard"], burstiness=c["burstiness"], slice=c["slice"],
+                     coverage_status="insufficient coverage: no ok failure runs at this planned cell"
+                     if bool(c.get("planned_no_rows")) else "")
             if r.notes:
                 notes.append(f"cell {c['cell']}: {'; '.join(r.notes)}")
             out.append(d)
@@ -503,22 +540,43 @@ def pairs(ctx: Context) -> pd.DataFrame:
 
     One record per **event arm**: each event is paired with the base arm of the same pair_id in
     its own cell's base cell (several hazard cells share one hazard-free base cell and its
-    pair_ids; results audit). An event without exactly one such base is skipped."""
+    pair_ids; results audit). Identical base records (same run key, e.g. one run in two ledgers)
+    are deduplicated; the base must share the event's draw identity (rep, split, seed). An event
+    with no base, conflicting bases or a mismatched draw is not paired; ``.attrs["excluded"]``
+    lists it with the reason (review of the audit fixes: nothing is dropped silently)."""
+    excluded: List[dict] = []
+    empty = pd.DataFrame()
+    empty.attrs["excluded"] = excluded
     if not len(ctx.ok) or "pair_id" not in ctx.ok or ctx.slo is None:
-        return pd.DataFrame()
+        return empty
     ec = ctx.ok[(ctx.ok["eff_mode"] == "event_conditioned") & ctx.ok["pair_id"].notna()]
     if not len(ec):
-        return pd.DataFrame()
+        return empty
     n_col = f"n_slo__{ctx.slo}"
     base_of = _base_cell_of(ctx)
     bases = ec[ec["arm"] == "base"]
+    run_key = next((k for k in ("planner_key", "run_id", "run_dir") if k in ec.columns), None)
+    draw = [k for k in ("rep", "split", "rep_seed") if k in ec.columns]
     out = []
     for _, e in ec[ec["arm"] == "event"].sort_values(["cell", "pair_id", "cand"]).iterrows():
         b = bases[(bases["pair_id"] == e["pair_id"]) & (bases["cand"] == e["cand"])]
         bc = base_of.get(e["cell"])
         if bc is not None:
             b = b[b["cell"] == bc]
-        if len(b) != 1:
+        if run_key is not None and len(b) > 1 and b[run_key].notna().all():
+            b = b.drop_duplicates(subset=[run_key])
+        why = None
+        if len(b) == 0:
+            why = "no base arm" + (f" in base cell {bc}" if bc is not None else "")
+        elif len(b) > 1:
+            why = f"{len(b)} conflicting base arms (distinct run keys)"
+        else:
+            bad = [k for k in draw if pd.notna(e.get(k)) and pd.notna(b.iloc[0].get(k)) and str(e[k]) != str(b.iloc[0][k])]
+            if bad:
+                why = "base draw differs from the event's: " + ", ".join(f"{k} {b.iloc[0][k]} != {e[k]}" for k in bad)
+        if why is not None:
+            excluded.append({"pair_id": str(e["pair_id"]), "cand": str(e["cand"]), "cell": str(e["cell"]),
+                             "k": int(e["k"]) if pd.notna(e.get("k")) else None, "reason": why})
             continue
         b = b.iloc[0]
         pid = e["pair_id"]
@@ -538,7 +596,9 @@ def pairs(ctx: Context) -> pd.DataFrame:
         for a in ("family", "policy_variant", "net_variant", "standby_n"):
             rec[a] = e.get(a)
         out.append(rec)
-    return pd.DataFrame(out)
+    res = pd.DataFrame(out)
+    res.attrs["excluded"] = excluded
+    return res
 
 
 def pairs_by_k(p: pd.DataFrame, by: Tuple[str, ...] = ("policy_variant",)) -> pd.DataFrame:

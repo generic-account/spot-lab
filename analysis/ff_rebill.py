@@ -38,7 +38,7 @@ import tomllib
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -272,9 +272,15 @@ def class_bills(run_dir: Path) -> Optional[Dict[str, Dict[str, Dict[str, float]]
     return out
 
 
-def daily_transfer(run_dir: Path, t_warm: float, day_s: float = 86400.0) -> Optional[Dict[int, float]]:
-    """{day: transfer USD} from the run's ``ts_fleet`` series (transfer charged at flow start,
-    the bill's own timing), over in-window rows; None without run outputs."""
+def daily_transfer(run_dir: Path, t_warm: float, day_s: float = 86400.0) -> Optional[Tuple[Dict[int, float], int]]:
+    """({day: transfer USD}, n_straddling) from the run's ``ts_fleet`` series (transfer charged at
+    flow start, the bill's own timing), over in-window rows; None without run outputs.
+
+    A bin is assigned to the day its start falls in. A nonzero bin ``[t_lo, t_lo + dt)`` that
+    contains a day boundary ``t_warm + k·day_s`` in its interior may hold a charge from either
+    day (e.g. t_warm = 5 s, 10 s bins: the bin at 86,400 s spans the boundary at 86,405 s);
+    ``n_straddling`` counts those bins, and the caller then labels the split approximate (review
+    of the audit fixes). The bin width is the series' ``dt_s``, else the spacing of ``t_lo``."""
     from tools.common.outputs_schema import TABLES
 
     d = Path(run_dir)
@@ -283,14 +289,27 @@ def daily_transfer(run_dir: Path, t_warm: float, day_s: float = 86400.0) -> Opti
         return None
     import pyarrow.parquet as pq
 
-    t = pq.read_table(f, columns=["t_lo", "transfer_usd", "in_window"]).to_pandas()
-    t = t[t["in_window"].astype(bool)]
+    names = set(pq.read_schema(f).names)
+    cols = ["t_lo", "transfer_usd", "in_window"] + (["dt_s"] if "dt_s" in names else [])
+    t = pq.read_table(f, columns=cols).to_pandas()
+    if "dt_s" in t:
+        dts = t["dt_s"].astype(float).to_numpy()
+    else:
+        lo = np.sort(t["t_lo"].astype(float).unique())
+        gaps = np.diff(lo)
+        step = float(gaps[gaps > 0].min()) if (gaps > 0).any() else math.inf  # one bin: width unknown
+        dts = np.full(len(t), step)
+    keep = t["in_window"].astype(bool).to_numpy()
     out: Dict[int, float] = {}
-    for lo, usd in zip(t["t_lo"], t["transfer_usd"]):
+    straddling = 0
+    for lo, usd, dt in zip(t["t_lo"][keep], t["transfer_usd"][keep], dts[keep]):
         if usd:
-            k = int(math.floor((float(lo) - t_warm) / day_s))
+            x = (float(lo) - t_warm) / day_s
+            k = int(math.floor(x))
             out[k] = out.get(k, 0.0) + float(usd)
-    return out
+            if not math.isfinite(dt) or float(lo) + float(dt) > t_warm + (k + 1) * day_s + 1e-9:
+                straddling += 1
+    return out, straddling
 
 
 def rebill_row(row: pd.Series, cfg: dict, sib_key: str, sib_table: dict) -> dict:
@@ -349,14 +368,20 @@ def rebill_row(row: pd.Series, cfg: dict, sib_key: str, sib_table: dict) -> dict
         b0, b1 = c0 - t0, out["cost"] - t0
         f = b1 / b0 if b0 > 0 else (1.0 if b1 == 0 else None)
         days = json.loads(row["daily"])
-        timed = None
+        timed, straddling = None, 0
         if t0 > 0 and isinstance(row.get("run_dir"), str):
-            timed = daily_transfer(Path(row["run_dir"]), float(row.get("t_warm_s", 0.0) or 0.0))
+            got = daily_transfer(Path(row["run_dir"]), float(row.get("t_warm_s", 0.0) or 0.0))
+            if got is not None:
+                timed, straddling = got
             if timed is not None and not math.isclose(sum(timed.values()), t0, rel_tol=1e-6, abs_tol=1e-9):
                 timed = None  # series and bill disagree: do not trust the split
         method = "exact"
-        if t0 > 0 and timed is None and sum(1 for b in days if "cost" in b) > 1:
+        multi_day = sum(1 for b in days if "cost" in b) > 1
+        if t0 > 0 and timed is None and multi_day:
             method = "approximate (transfer split proportional to daily cost; no ts_fleet series)"
+        elif timed is not None and straddling and multi_day:
+            method = (f"approximate ({straddling} transfer bin(s) straddle a day boundary; each charged to the day "
+                      f"its bin starts in)")
         for b in days:
             if "cost" in b:
                 d = float(b["cost"] or 0.0)

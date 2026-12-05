@@ -19,7 +19,7 @@ import os
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -530,18 +530,56 @@ class RegretResult:
     ties_A: List[str] = field(default_factory=list)
     ties_F: List[str] = field(default_factory=list)
     heldout_seeds: List[str] = field(default_factory=list)
-    J_heldout_cA: float = math.nan
-    J_heldout_cF: float = math.nan
+    # Owner decision (Dec 5): an exact tie for cheapest is reported as the whole tied set (c_A /
+    # c_F above are internal keys only, never shown as "the" choice); values evaluated on
+    # held-out reps are ranges over the tied pairs, each member on its own matched held-out reps.
+    J_sel_A: float = math.nan
+    J_sel_F: float = math.nan
+    members_A: Dict[str, str] = field(default_factory=dict)
+    members_F: Dict[str, str] = field(default_factory=dict)
+    regret_min: float = math.nan
+    regret_max: float = math.nan
+    regret_min_pair: str = ""
+    regret_max_pair: str = ""
+    range_status: str = ""
+    J_heldout_A: Dict[str, float] = field(default_factory=dict)
+    J_heldout_F: Dict[str, float] = field(default_factory=dict)
+
+    @property
+    def set_A(self) -> List[str]:
+        return list(self.ties_A) or ([self.c_A] if self.c_A else [])
+
+    @property
+    def set_F(self) -> List[str]:
+        return list(self.ties_F) or ([self.c_F] if self.c_F else [])
+
+    def regret_range(self) -> Tuple[float, float]:
+        """(min, max) regret over the tied pairs; the point estimate when there is no range."""
+        if np.isfinite(self.regret_min) and np.isfinite(self.regret_max):
+            return self.regret_min, self.regret_max
+        v = self.regret.value
+        return (v, v) if v is not None and np.isfinite(v) else (math.nan, math.nan)
 
     def as_dict(self) -> dict:
-        d = {k: getattr(self, k) for k in ("cell", "c_A", "c_F", "p_differ", "q_heldout_cA", "cA_violates_qmin", "n_heldout", "estimator")}
+        sa, sf = self.set_A, self.set_F
+        lo, hi = self.regret_range()
+        jA, jF = list(self.J_heldout_A.values()), list(self.J_heldout_F.values())
+        d = {"cell": self.cell, "c_A": ";".join(sa) or None, "c_F": ";".join(sf) or None,
+             "c_A_n": len(sa), "c_F_n": len(sf),
+             "c_A_members": " | ".join(f"{c}: {self.members_A.get(c, '')}" for c in sa),
+             "c_F_members": " | ".join(f"{c}: {self.members_F.get(c, '')}" for c in sf),
+             "J_sel_cA": self.J_sel_A, "J_sel_cF": self.J_sel_F,
+             "p_differ": self.p_differ, "q_heldout_cA": self.q_heldout_cA, "cA_violates_qmin": self.cA_violates_qmin,
+             "n_heldout": self.n_heldout, "estimator": self.estimator}
         d.update({f"regret_{k}": v for k, v in self.regret.as_dict().items()})
+        d.update(regret_min=lo, regret_max=hi, regret_min_pair=self.regret_min_pair, regret_max_pair=self.regret_max_pair,
+                 regret_range_status=self.range_status or ("ok" if np.isfinite(lo) else "undefined"))
         d["notes"] = "; ".join(self.notes)
         d["incomplete_reps"] = "; ".join(f"{c}: {r}" for c, r in sorted(self.incomplete_reps.items()))
         d.update(evidence=self.evidence, evidence_reason=self.evidence_reason, universe_n=self.universe_n,
-                 complete_A=self.complete_A, complete_F=self.complete_F, ties_A=";".join(self.ties_A),
-                 ties_F=";".join(self.ties_F), heldout_seeds=";".join(self.heldout_seeds),
-                 J_heldout_cA=self.J_heldout_cA, J_heldout_cF=self.J_heldout_cF)
+                 complete_A=self.complete_A, complete_F=self.complete_F, heldout_seeds=";".join(self.heldout_seeds),
+                 J_heldout_cA_min=min(jA) if jA else math.nan, J_heldout_cA_max=max(jA) if jA else math.nan,
+                 J_heldout_cF_min=min(jF) if jF else math.nan, J_heldout_cF_max=max(jF) if jF else math.nan)
         return d
 
 
@@ -630,18 +668,20 @@ def regret(
         incomplete[c] = "; ".join(x for x in (incomplete.get(c), f"{failure_mode} selection {r}") if x)
     if incomplete:
         notes.append(f"{len(incomplete)} candidate(s) excluded for incomplete replications")
-    c_A, ties_A, _ = COV.select(A_sel.per_rep, slo, q_min)
-    c_F, ties_F, _ = COV.select(F_sel.per_rep, slo, q_min)
+    c_A, ties_A, j_A = COV.select(A_sel.per_rep, slo, q_min)
+    c_F, ties_F, j_F = COV.select(F_sel.per_rep, slo, q_min)
     problems = []
     if len(A_sel.complete) < len(U):
         problems.append(f"failure-free selection covers {len(A_sel.complete)}/{len(U)} candidates")
     if len(F_sel.complete) < len(U):
         problems.append(f"{failure_mode} selection covers {len(F_sel.complete)}/{len(U)} candidates")
     if len(ties_A) > 1 or len(ties_F) > 1:
-        notes.append("tie in " + ", ".join(n for n, t in (("c_A", ties_A), ("c_F", ties_F)) if len(t) > 1)
-                     + ": lowest candidate key chosen")
+        notes.append("exact tie in " + ", ".join(f"{n} ({len(t)} candidates)" for n, t in (("c_A", ties_A), ("c_F", ties_F))
+                                                 if len(t) > 1) + ": the whole tied set is reported; held-out values are ranges")
+    desc = candidate_descriptions(df, set(ties_A) | set(ties_F), plan)
     res = dict(universe_n=len(U), complete_A=len(A_sel.complete), complete_F=len(F_sel.complete),
-               ties_A=ties_A, ties_F=ties_F)
+               ties_A=ties_A, ties_F=ties_F, J_sel_A=j_A, J_sel_F=j_F,
+               members_A={c: desc.get(c, "") for c in ties_A}, members_F={c: desc.get(c, "") for c in ties_F})
 
     def done(est=nan_est, p_differ=math.nan, q_a=math.nan, viol=False, n=0, extra=(), **kw):
         ev, why = COV.label(plan is not None, problems + list(extra))
@@ -650,44 +690,114 @@ def regret(
 
     if c_A is None or c_F is None:
         notes.append("no candidate satisfies q_min" + (" failure-free" if c_A is None else " at this cell"))
-        return done(extra=["no choice"])
-    HO = COV.complete_per_rep(df, failure_mode, cell, sorted({c_A, c_F}), "heldout", slo, plan=plan, ff_cell=ff0)
-    if c_A in HO.incomplete or c_F in HO.incomplete:
-        for c, r in HO.incomplete.items():
-            incomplete[c] = "; ".join(x for x in (incomplete.get(c), f"{failure_mode} heldout {r}") if x)
-        which = [n for n, c in (("c_A", c_A), ("c_F", c_F)) if c in HO.incomplete]
-        notes.append(f"held-out replications incomplete for {', '.join(which)}: regret undefined")
-        return done(extra=[f"held-out incomplete for {', '.join(which)}"])
-    a, f = HO.per_rep.loc[c_A], HO.per_rep.loc[c_F]
-    ka = list(zip(a.index, a["rep_seed"].astype(str)))
-    kf = list(zip(f.index, f["rep_seed"].astype(str)))
-    if ka != kf:
-        notes.append(f"held-out reps of c_A {ka} and c_F {kf} differ: regret undefined")
-        return done(extra=["held-out reps unmatched"])
+        return done(extra=["no choice"], range_status="undefined: no choice")
+    # Every member of both tied sets is evaluated on its own held-out reps; they must all be
+    # complete and matched (same reps and saved seeds), else the range is undefined.
+    members = sorted(set(ties_A) | set(ties_F))
+    HO = COV.complete_per_rep(df, failure_mode, cell, members, "heldout", slo, plan=plan, ff_cell=ff0)
+    miss = [c for c in members if c in HO.incomplete]
+    if miss:
+        for c in miss:
+            incomplete[c] = "; ".join(x for x in (incomplete.get(c), f"{failure_mode} heldout {HO.incomplete[c]}") if x)
+        which = [n for n, t in (("c_A", ties_A), ("c_F", ties_F)) if set(t) & set(miss)]
+        why = f"held-out incomplete for {', '.join(which)} ({', '.join(miss)})"
+        notes.append(why + ": regret undefined")
+        return done(extra=[f"held-out incomplete for {', '.join(which)}"], range_status="undefined: " + why)
+    keys = {c: list(zip(HO.per_rep.loc[c].index, HO.per_rep.loc[c]["rep_seed"].astype(str))) for c in members}
+    k0 = keys[members[0]]
+    if any(k != k0 for k in keys.values()):
+        why = "held-out reps of the tied candidates differ: " + "; ".join(f"{c} {k}" for c, k in keys.items())
+        notes.append(why + ": regret undefined")
+        return done(extra=["held-out reps unmatched"], range_status="undefined: held-out reps unmatched")
     n_col = f"n_slo__{slo}"
-    aC, aN, fC, fN = (x.to_numpy(float) for x in (a["cost"], a[n_col], f["cost"], f[n_col]))
+    Jho = {c: ratio_of_sums(HO.per_rep.loc[c]["cost"], HO.per_rep.loc[c][n_col]) for c in members}
+    Qho = {c: ratio_of_sums(HO.per_rep.loc[c][n_col], HO.per_rep.loc[c]["n_counted"]) for c in members}
+    pairs = sorted(((Jho[a] - Jho[f], a, f) for a in ties_A for f in ties_F), key=lambda t: (t[0], t[1], t[2]))
+    lo, hi = pairs[0], pairs[-1]
+    rng = dict(regret_min=lo[0], regret_max=hi[0], regret_min_pair=f"{lo[1]} vs {lo[2]}",
+               regret_max_pair=f"{hi[1]} vs {hi[2]}", range_status="ok",
+               J_heldout_A={c: Jho[c] for c in ties_A}, J_heldout_F={c: Jho[c] for c in ties_F})
+    q_a = min(Qho[c] for c in ties_A)
+    est = nan_est
+    if len(ties_A) == 1 and len(ties_F) == 1:
+        a, f = HO.per_rep.loc[c_A], HO.per_rep.loc[c_F]
+        aC, aN, fC, fN = (x.to_numpy(float) for x in (a["cost"], a[n_col], f["cost"], f[n_col]))
 
-    def stat(i):
-        return ratio_of_sums(aC[i], aN[i]) - ratio_of_sums(fC[i], fN[i])
+        def stat(i):
+            return ratio_of_sums(aC[i], aN[i]) - ratio_of_sums(fC[i], fN[i])
 
-    est = bootstrap(stat, len(ka), resamples=resamples, seed=seed)
-    q_a = ratio_of_sums(aN, a["n_counted"].to_numpy(float))
-    # P(c_A ≠ c_F): bootstrap the selection replications (paired seeds: same rep indices), over
-    # the complete candidates only.
+        est = bootstrap(stat, len(k0), resamples=resamples, seed=seed)
+    # P(the failure-agnostic and failure-aware tied sets are disjoint): bootstrap the selection
+    # replications (paired seeds: same rep indices), over the complete candidates only.
     sel_reps = sorted(set(A_sel.per_rep.index.get_level_values(1)) | set(F_sel.per_rep.index.get_level_values(1)))
     ca_c, ca_m = _matrix(A_sel.per_rep, slo, sel_reps)
     cf_c, cf_m = _matrix(F_sel.per_rep, slo, sel_reps)
-    rng = np.random.default_rng(seed + 1)
+    rng_ = np.random.default_rng(seed + 1)
     differ = []
     for _ in range(min(resamples, 1000)):
-        draw = rng.integers(0, len(sel_reps), len(sel_reps))
-        differ.append(_argmin_matrix(ca_c, ca_m, draw, q_min) != _argmin_matrix(cf_c, cf_m, draw, q_min))
+        draw = rng_.integers(0, len(sel_reps), len(sel_reps))
+        sa, sf = _argmin_set_matrix(ca_c, ca_m, draw, q_min), _argmin_set_matrix(cf_c, cf_m, draw, q_min)
+        differ.append(not (sa & sf))
     p_differ = float(np.mean(differ)) if differ else math.nan
-    if len(ka) < 2:
-        notes.append(f"{len(ka)} held-out rep(s): no replication CI")
-    return done(est, p_differ, q_a, bool(q_a < q_min), len(ka),
-                heldout_seeds=[f"{r}:{s}" for r, s in ka],
-                J_heldout_cA=ratio_of_sums(aC, aN), J_heldout_cF=ratio_of_sums(fC, fN))
+    if len(k0) < 2:
+        notes.append(f"{len(k0)} held-out rep(s): no replication CI")
+    return done(est, p_differ, q_a, bool(any(Qho[c] < q_min for c in ties_A)), len(k0),
+                heldout_seeds=[f"{r}:{s}" for r, s in k0], **rng)
+
+
+def _argmin_set_matrix(cands, M, idx, q_min) -> set:
+    """The tied argmin set (relative 1e-9, `coverage.TIE_REL`) of `_argmin_matrix`."""
+    from .coverage import TIE_REL
+
+    if not cands:
+        return set()
+    C, N, K = (np.sum(M[j][:, idx], axis=1) for j in range(3))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        q = np.where(K > 0, N / K, 0.0)
+        J = np.where(N > 0, C / N, np.inf)
+    J = np.where((q >= q_min) & (K > 0) & np.isfinite(C + N + K), J, np.inf)
+    m = float(np.min(J))
+    if not np.isfinite(m):
+        return set()
+    return {cands[i] for i in np.flatnonzero(J <= m + TIE_REL * abs(m))}
+
+
+_ROLE_ATTRS = ("spot_fraction", "standby", "replicas", "instance_type", "tp", "ep")
+
+
+def candidate_descriptions(df: pd.DataFrame, cands: Iterable[str], plan=None) -> Dict[str, str]:
+    """cand -> "fleet; policy" text (per role: instance type, TP/EP, replicas, spot share,
+    standby), for reporting tied sets."""
+    cands = sorted(set(cands))
+    if not cands:
+        return {}
+    t = _cand_attr_frame(df, plan, cands)
+    out = {}
+    for c in cands:
+        r = t.loc[c]
+        roles = []
+        for role in ("aggregated", "prefill", "decode"):
+            if pd.isna(r.get(f"{role}_replicas", math.nan)) and pd.isna(r.get(f"{role}_spot_fraction", math.nan)):
+                continue
+            it = r.get(f"{role}_instance_type")
+            tp, ep = r.get(f"{role}_tp"), r.get(f"{role}_ep")
+            rep, sf, sb = r.get(f"{role}_replicas"), r.get(f"{role}_spot_fraction"), r.get(f"{role}_standby")
+            par = "".join(f"{n}{int(v)}" for n, v in (("TP", tp), ("EP", ep)) if pd.notna(v) and (n == "TP" or int(v) > 1))
+            s = " ".join(x for x in (str(it) if pd.notna(it) else "", par,
+                                     f"x{int(rep)} replicas" if pd.notna(rep) else "") if x)
+            s += f", spot {float(sf):.0%}" if pd.notna(sf) else ""
+            s += f", standby {int(sb)}" if pd.notna(sb) else ""
+            roles.append(("" if role == "aggregated" else f"{role}: ") + s)
+        pol = str(r.get("policy") or "")
+        ra = str(r.get("replace_at") or "")
+        out[c] = "; ".join(roles) + (f"; {pol}@{ra}" if ra else (f"; {pol}" if pol else ""))
+    return out
+
+
+def _range_text(lo: float, hi: float, fmt: str = "{:.6g}") -> str:
+    if not (np.isfinite(lo) and np.isfinite(hi)):
+        return ""
+    return fmt.format(lo) if lo == hi else f"{fmt.format(lo)} to {fmt.format(hi)}"
 
 
 def _drop(per_rep: pd.DataFrame, exclude: Iterable[str]) -> pd.DataFrame:
@@ -863,9 +973,10 @@ def pooled_table(df: pd.DataFrame, cell: str, slo: str, *, mode: str = "long_hor
     cands = set(universe) if universe is not None else set(rows[cc])
     cov = COV.complete_per_rep(df, mode, cell, cands, split, slo, plan=plan)
     out = []
+    lat_cols = [f"{metric}_p{int(round(q * 100))}" for metric, q in latency]
     for c in sorted(cov.incomplete):
         out.append({cc: c, "J": math.nan, "Q": math.nan, "n_reps": int((rows[cc] == c).sum()), "complete": False,
-                    "excluded_reason": cov.incomplete[c]})
+                    "excluded_reason": cov.incomplete[c], **{k: math.nan for k in lat_cols}})
     keep = set(cov.per_rep.index)  # exactly the planned (candidate, rep) pairs
     rows = rows[[(c, r) in keep for c, r in zip(rows[cc], rows["rep"])]]
     for c, g in rows.groupby(cc, sort=True):
@@ -876,18 +987,27 @@ def pooled_table(df: pd.DataFrame, cell: str, slo: str, *, mode: str = "long_hor
             merged = H.merge(json.loads(s) for s in g[f"hist_{metric}"])
             rec[f"{metric}_p{int(round(q * 100))}"] = H.quantile(merged, q)
         out.append(rec)
-    return pd.DataFrame(out)
+    # A stable schema even when no candidate is complete (review: the CSV path must not crash).
+    cols = [cc, "J", "Q", "n_reps", "complete", "excluded_reason", "policy", *lat_cols]
+    t = pd.DataFrame(out)
+    for c in cols:
+        if c not in t.columns:
+            t[c] = pd.Series(dtype=object if c in (cc, "excluded_reason", "policy") else float)
+    return t[cols + [c for c in t.columns if c not in cols]]
 
 
 def pareto(table: pd.DataFrame, latency_col: str) -> pd.DataFrame:
     """Adds `pareto` (bool) over (J min, latency min, Q max) and `oracle` (bool). Oracle policies
     are reference points only: never on the front and never dominating a candidate."""
     t = table.copy()
-    orc = oracle_mask(t).to_numpy(bool)
+    orc = oracle_mask(t).to_numpy(bool) if len(t) else np.zeros(0, bool)
     t["oracle"] = orc
+    # Only complete candidates are ranked (results audit blocker 4); incomplete rows stay listed.
+    ok = t["complete"].fillna(False).astype(bool).to_numpy() if "complete" in t else np.ones(len(t), bool)
+    rank = ~orc & ok
     on = np.zeros(len(t), bool)
-    if (~orc).any():
-        on[~orc] = pareto_front(t.loc[~orc, ["J", latency_col, "Q"]].to_numpy(float), ["min", "min", "max"])
+    if rank.any():
+        on[rank] = pareto_front(t.loc[rank, ["J", latency_col, "Q"]].to_numpy(float), ["min", "min", "max"])
     t["pareto"] = on
     return t
 
@@ -928,19 +1048,36 @@ def cvar90(rows: pd.DataFrame, slo: str, *, alpha: float = 0.9, resamples: int =
 
 
 # ---------------------------------------------------------------------------- §7.4
-def _estimable(c_A, c_F, regret_value) -> bool:
-    """Both choices exist and the regret is finite (None == None is not an agreement)."""
-    return c_A is not None and c_F is not None and regret_value is not None and bool(np.isfinite(regret_value))
+def _estimable(r: "RegretResult") -> bool:
+    """Both tied sets exist and the regret (range) is finite (None == None is not an agreement)."""
+    lo, hi = r.regret_range()
+    return bool(r.set_A) and bool(r.set_F) and bool(np.isfinite(lo) and np.isfinite(hi))
+
+
+def _range_sign(r: "RegretResult") -> str:
+    """'+', '-', '0' or 'mixed' (a range over a tied set that spans zero)."""
+    lo, hi = r.regret_range()
+    if lo > 0:
+        return "+"
+    if hi < 0:
+        return "-"
+    return "0" if lo == 0 and hi == 0 else "mixed"
+
+
+def _rob_rec(r: "RegretResult") -> dict:
+    lo, hi = r.regret_range()
+    return dict(c_A=";".join(r.set_A) or None, c_F=";".join(r.set_F) or None, regret=r.regret.value,
+                regret_lo=r.regret.lo, regret_hi=r.regret.hi, regret_min=lo, regret_max=hi)
 
 
 def _robustness_insufficient(base: "RegretResult", recs: List[dict]) -> str:
     """Why a headline cell's robustness verdict cannot be given ("" when it can)."""
     if not recs:
         return "no robustness alternatives with failure runs"
-    if base.c_A is None or base.c_F is None or not np.isfinite(base.regret.value):
+    if not _estimable(base):
         return "baseline regret not estimable"
     bad = [x["alternative"] for x in recs
-           if x["c_A"] is None or x["c_F"] is None or not np.isfinite(x["regret"])]
+           if x["c_A"] is None or x["c_F"] is None or not (np.isfinite(x["regret_min"]) and np.isfinite(x["regret_max"]))]
     if bad:
         return "regret not estimable for: " + ", ".join(map(str, bad))
     return ""
@@ -950,7 +1087,8 @@ def robustness_table(df: pd.DataFrame, slo: str, q_min: float, *, failure_mode: 
                      resamples: int = 1000, seed: int = 0, plan=None, variant: Optional[str] = None) -> pd.DataFrame:
     """For each headline cell (``meta_headline_cell``), compare the baseline cell with every
     alternative cell (``meta_robustness_alt`` ≠ ""). Robust iff, for every alternative,
-    whether c_A = c_F agrees with the baseline and the regret sign agrees; ``robust`` is None and
+    whether the tied sets of c_A and c_F overlap agrees with the baseline and the regret sign
+    agrees (the sign of a range over tied sets; a range spanning zero agrees with nothing); ``robust`` is None and
     ``status = "insufficient"`` (reason in ``note``) when there is no alternative or any regret
     (baseline or alternative) is not estimable. Alternatives have no
     failure-free runs of their own: c_A is chosen on the baseline's failure-free cell (it is
@@ -970,28 +1108,27 @@ def robustness_table(df: pd.DataFrame, slo: str, q_min: float, *, failure_mode: 
         hrows = g[g["meta_cell"] == head]
         base_ff = list(hrows["meta_ff_cell"].dropna().unique()) if "meta_ff_cell" in hrows else []
         alts = sorted(c for c in g["meta_cell"].unique() if c != head)
-        base_ok = _estimable(base.c_A, base.c_F, base.regret.value)
+        base_ok = _estimable(base)
         recs = []
         for c in alts:
             r = regret(df, c, slo, q_min, failure_mode=failure_mode, resamples=resamples, seed=seed,
                        ff_cells=base_ff, plan=plan if uni(c) is not None else None, universe=uni(c))
             label = g.loc[g["meta_cell"] == c, "meta_robustness_alt"].iloc[0]
             # Agreement is undefined (None) when either side is not estimable.
-            if base_ok and _estimable(r.c_A, r.c_F, r.regret.value):
-                same_dec = bool((r.c_A == r.c_F) == (base.c_A == base.c_F))
-                same_sign = bool(np.sign(r.regret.value) == np.sign(base.regret.value))
+            if base_ok and _estimable(r):
+                same_dec = bool(bool(set(r.set_A) & set(r.set_F)) == bool(set(base.set_A) & set(base.set_F)))
+                sb, sr = _range_sign(base), _range_sign(r)
+                same_sign = bool(sb == sr and sb != "mixed")
             else:
                 same_dec = same_sign = None
-            recs.append(dict(headline_cell=head, alternative=label, cell=c, c_A=r.c_A, c_F=r.c_F,
-                             regret=r.regret.value, regret_lo=r.regret.lo, regret_hi=r.regret.hi,
+            recs.append(dict(headline_cell=head, alternative=label, cell=c, **_rob_rec(r),
                              decision_agrees=same_dec, sign_agrees=same_sign))
         # Insufficient (robust = None) without alternatives or when any regret is not estimable:
         # "all agree" over an empty or undefined set is not evidence of robustness.
         why = _robustness_insufficient(base, recs)
         robust = None if why else all(x["decision_agrees"] and x["sign_agrees"] for x in recs)
         status = "insufficient" if why else "ok"
-        rows.append(dict(headline_cell=head, alternative="(baseline)", cell=head, c_A=base.c_A, c_F=base.c_F,
-                         regret=base.regret.value, regret_lo=base.regret.lo, regret_hi=base.regret.hi,
+        rows.append(dict(headline_cell=head, alternative="(baseline)", cell=head, **_rob_rec(base),
                          decision_agrees=True if base_ok else None, sign_agrees=True if base_ok else None,
                          robust=robust, status=status, note=why))
         for x in recs:
@@ -1080,7 +1217,7 @@ def _cand_attr_frame(df: pd.DataFrame, plan, cands: Iterable[str]) -> pd.DataFra
     cands = sorted(set(cands))
     have = df[df[cc].isin(cands)].drop_duplicates(cc).set_index(cc) if len(df) else pd.DataFrame()
     cols = [c for c in df.columns if c in ("policy", "replace_at", "variant") or
-            (c.startswith(("aggregated_", "prefill_", "decode_")) and c.split("_", 1)[1] in ("spot_fraction", "standby", "replicas"))]
+            (c.startswith(("aggregated_", "prefill_", "decode_")) and c.split("_", 1)[1] in _ROLE_ATTRS)]
     rows = []
     for c in cands:
         if c in have.index:
@@ -1088,7 +1225,7 @@ def _cand_attr_frame(df: pd.DataFrame, plan, cands: Iterable[str]) -> pd.DataFra
         elif plan is not None and plan.attrs is not None and c in plan.attrs.index:
             a = plan.attrs.loc[c]
             r = {k: a[k] for k in a.index if k in ("policy", "replace_at") or
-                 (k.startswith(("aggregated_", "prefill_", "decode_")) and k.split("_", 1)[1] in ("spot_fraction", "standby", "replicas"))}
+                 (k.startswith(("aggregated_", "prefill_", "decode_")) and k.split("_", 1)[1] in _ROLE_ATTRS)}
             if not r.get("replace_at") and r.get("policy") in ("drain", "replay", "vllm_restart"):
                 r["replace_at"] = "kill"  # ledger.candidate_columns default
         else:
@@ -1136,32 +1273,61 @@ def f1_envelope(df: pd.DataFrame, slo: str, q_min: float, *, failure_mode: str =
         problems = list(extra_problems)
         if len(sel.complete) < len(members):
             problems.append(f"selection covers {len(sel.complete)}/{len(members)} class members")
-        rec = dict(keys, mode=mode, chosen=c, n_candidates=len(members), n_complete_selection=len(sel.complete),
-                   ties=";".join(ties), oracle=is_oracle_policy(keys.get("policy_label", "").split("@", 1)[0]),
+        desc = candidate_descriptions(df, ties, plan)
+        # Owner decision (Dec 5): an exact tie is reported as the whole tied set; held-out values
+        # are ranges over its members (each on its own matched held-out reps).
+        rec = dict(keys, mode=mode, chosen=";".join(ties) or None, n_tied=len(ties),
+                   chosen_members=" | ".join(f"{t}: {desc.get(t, '')}" for t in ties),
+                   n_candidates=len(members), n_complete_selection=len(sel.complete),
+                   oracle=is_oracle_policy(keys.get("policy_label", "").split("@", 1)[0]),
                    incomplete="; ".join(f"{k}: {v}" for k, v in sorted(sel.incomplete.items())))
         nan = dict(J_sel=math.nan, J=math.nan, J_lo=math.nan, J_hi=math.nan, Q=math.nan, n_heldout=0,
-                   J_ff_matched=math.nan, premium_vs_ff=math.nan, heldout_seeds="")
+                   J_min=math.nan, J_max=math.nan, J_min_member="", J_max_member="", Q_min=math.nan,
+                   J_ff_matched=math.nan, premium_vs_ff=math.nan, premium_min=math.nan, premium_max=math.nan,
+                   heldout_seeds="", range_status="")
         if c is None:
-            rec.update(nan, feasible=False)
+            rec.update(nan, feasible=False, range_status="undefined: no eligible member")
             problems.append("no eligible member meets q_min on selection")
         else:
-            ho = COV.complete_per_rep(df, mode, cell, [c], "heldout", slo, plan=plan, ff_cell=ff_cell)
             rec.update(nan, feasible=True, J_sel=j_sel)
-            if c in ho.incomplete:
-                problems.append(f"chosen held-out incomplete ({ho.incomplete[c]})")
+            ho = COV.complete_per_rep(df, mode, cell, ties, "heldout", slo, plan=plan, ff_cell=ff_cell)
+            miss = [t for t in ties if t in ho.incomplete]
+            keys_ = {t: list(zip(ho.per_rep.loc[t].index, ho.per_rep.loc[t]["rep_seed"].astype(str)))
+                     for t in ties if t not in ho.incomplete}
+            if miss:
+                why = "chosen held-out incomplete (" + "; ".join(f"{t}: {ho.incomplete[t]}" for t in miss) + ")"
+                problems.append(why)
+                rec["range_status"] = "undefined: " + why
+            elif any(k != keys_[ties[0]] for k in keys_.values()):
+                problems.append("held-out reps of the tied members differ")
+                rec["range_status"] = "undefined: held-out reps of the tied members differ"
             else:
-                h = ho.per_rep.loc[c]
-                est = ratio_ci_delta(h["cost"], h[n_col])
-                rec.update(J=est.value, J_lo=est.lo, J_hi=est.hi, Q=ratio_of_sums(h[n_col], h["n_counted"]),
-                           n_heldout=len(h), heldout_seeds=";".join(f"{r}:{s}" for r, s in zip(h.index, h["rep_seed"])))
-                if mode != "failure_free" and ff_cell is not None:
-                    ffh = COV.complete_per_rep(df, "failure_free", ff_cell, [c], "heldout", slo, plan=plan)
-                    if c not in ffh.incomplete:
-                        g = ffh.per_rep.loc[c]
-                        same = list(zip(g.index, g["rep_seed"].astype(str))) == list(zip(h.index, h["rep_seed"].astype(str)))
-                        if same:
+                Js, Qs, prem = {}, {}, {}
+                ffh = (COV.complete_per_rep(df, "failure_free", ff_cell, ties, "heldout", slo, plan=plan)
+                       if mode != "failure_free" and ff_cell is not None else None)
+                for t in ties:
+                    h = ho.per_rep.loc[t]
+                    Js[t] = ratio_of_sums(h["cost"], h[n_col])
+                    Qs[t] = ratio_of_sums(h[n_col], h["n_counted"])
+                    if ffh is not None and t not in ffh.incomplete:
+                        g = ffh.per_rep.loc[t]
+                        if list(zip(g.index, g["rep_seed"].astype(str))) == keys_[t]:
                             jf = ratio_of_sums(g["cost"], g[n_col])
-                            rec.update(J_ff_matched=jf, premium_vs_ff=rec["J"] / jf if jf > 0 else math.nan)
+                            prem[t] = (jf, Js[t] / jf if jf > 0 else math.nan)
+                lo = min(ties, key=lambda t: (Js[t], t))
+                hi = max(ties, key=lambda t: (Js[t], t))
+                k0 = keys_[ties[0]]
+                rec.update(J_min=Js[lo], J_max=Js[hi], J_min_member=lo, J_max_member=hi, Q_min=min(Qs.values()),
+                           n_heldout=len(k0), heldout_seeds=";".join(f"{r}:{s}" for r, s in k0), range_status="ok")
+                if len(prem) == len(ties) and prem:
+                    pv = [p for _, p in prem.values()]
+                    rec.update(premium_min=min(pv), premium_max=max(pv))
+                if len(ties) == 1:
+                    h = ho.per_rep.loc[c]
+                    est = ratio_ci_delta(h["cost"], h[n_col])
+                    rec.update(J=est.value, J_lo=est.lo, J_hi=est.hi, Q=Qs[c])
+                    if c in prem:
+                        rec.update(J_ff_matched=prem[c][0], premium_vs_ff=prem[c][1])
         ev, why = COV.label(plan is not None, problems)
         rec.update(evidence=ev, evidence_reason=why)
         out.append(rec)
@@ -1190,8 +1356,8 @@ def f1_envelope(df: pd.DataFrame, slo: str, q_min: float, *, failure_mode: str =
         for (sc, sb, pl), g in ec.groupby(["spot_class", "standby_n", "policy_label"], sort=True):
             if sc == "0":
                 continue  # all on-demand: the failure-free all_on_demand line below
-            point(g.index, {"cell": cell, "spot_class": sc, "standby_n": int(sb), "policy_label": pl}, failure_mode,
-                  cell, ffc)
+            point(g.index, {"cell": cell, "ref_cell": ffc, "spot_class": sc, "standby_n": int(sb), "policy_label": pl},
+                  failure_mode, cell, ffc)
     # All-on-demand reference per failure-free cell.
     by_ff: Dict[str, List[str]] = {}
     for cell, ffc in ff_of.items():
@@ -1212,11 +1378,36 @@ def f1_envelope(df: pd.DataFrame, slo: str, q_min: float, *, failure_mode: str =
         M -= set(oracle_candidates(df, cc))  # an oracle row never stands in for the fleet
         if not M:
             continue
-        point(M, {"cell": ffc, "spot_class": "0", "standby_n": 0, "policy_label": "all_on_demand"}, "failure_free",
-              ffc, None)
-    cols = ["cell", "spot_class", "standby_n", "policy_label", "mode", "chosen", "n_candidates", "n_complete_selection",
-            "ties", "oracle", "incomplete", "J_sel", "J", "J_lo", "J_hi", "Q", "n_heldout", "J_ff_matched",
-            "premium_vs_ff", "heldout_seeds", "feasible", "evidence", "evidence_reason"]
+        point(M, {"cell": ffc, "ref_cell": ffc, "spot_class": "0", "standby_n": 0, "policy_label": "all_on_demand"},
+              "failure_free", ffc, None)
+    # Break-even ratio per point against the all-on-demand reference of its **own** failure-free
+    # cell (review: never another cell's); a range when either side is a tied set; official only
+    # when both operands are; undefined without a reference.
+    refs = {r["cell"]: r for r in out if r.get("policy_label") == "all_on_demand"}
+    for r in out:
+        if r.get("policy_label") == "all_on_demand":
+            r.update(vs_all_on_demand_min=math.nan, vs_all_on_demand_max=math.nan, vs_all_on_demand_evidence="",
+                     vs_all_on_demand_reason="reference row")
+            continue
+        ref = refs.get(r.get("ref_cell"))
+        lo, hi = r.get("J_min", math.nan), r.get("J_max", math.nan)
+        if ref is None:
+            r.update(vs_all_on_demand_min=math.nan, vs_all_on_demand_max=math.nan, vs_all_on_demand_evidence="exploratory",
+                     vs_all_on_demand_reason=f"no all-on-demand reference for failure-free cell {r.get('ref_cell')}")
+            continue
+        rlo, rhi = ref.get("J_min", math.nan), ref.get("J_max", math.nan)
+        ok = all(np.isfinite(x) and x > 0 for x in (rlo, rhi)) and np.isfinite(lo) and np.isfinite(hi)
+        why = [w for w, bad in (("point undefined", not (np.isfinite(lo) and np.isfinite(hi))),
+                                ("reference undefined", not all(np.isfinite(x) for x in (rlo, rhi)))) if bad]
+        both = r.get("evidence") == "official" and ref.get("evidence") == "official"
+        r.update(vs_all_on_demand_min=lo / rhi if ok else math.nan, vs_all_on_demand_max=hi / rlo if ok else math.nan,
+                 vs_all_on_demand_evidence="official" if ok and both else "exploratory",
+                 vs_all_on_demand_reason="; ".join(why + ([] if both else ["an operand is exploratory"])))
+    cols = ["cell", "ref_cell", "spot_class", "standby_n", "policy_label", "mode", "chosen", "n_tied", "chosen_members",
+            "n_candidates", "n_complete_selection", "oracle", "incomplete", "J_sel", "J", "J_lo", "J_hi", "Q",
+            "J_min", "J_max", "J_min_member", "J_max_member", "Q_min", "n_heldout", "J_ff_matched", "premium_vs_ff",
+            "premium_min", "premium_max", "vs_all_on_demand_min", "vs_all_on_demand_max", "vs_all_on_demand_evidence",
+            "vs_all_on_demand_reason", "heldout_seeds", "range_status", "feasible", "evidence", "evidence_reason"]
     return pd.DataFrame(out, columns=cols)
 
 

@@ -33,6 +33,7 @@ import pandas as pd
 
 from . import estimators as E
 from . import hist as H
+from . import coverage as COV
 from . import ledger as L
 from .oracle import oracle_candidates
 from .stats import ratio_ci_delta
@@ -88,7 +89,9 @@ def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = 
         pr = E._per_rep(g, slo, cc)
         ex = E.incomplete_candidates(df, "failure_free", [cell])
         orc = {c: "oracle" for c in oracle_candidates(df, cc)}  # reference only, never selected
-        res.setdefault("c_A", {})[cell] = E.argmin_J(pr, slo, q_min, exclude={**ex, **orc})
+        # An exact tie is reported as the whole tied set (owner decision), never one pick.
+        _, tied, _ = COV.select(pr, slo, q_min, exclude=set(ex) | set(orc))
+        res.setdefault("c_A", {})[cell] = ";".join(tied) or None
         if ex:
             res.setdefault("incomplete_reps", {})[cell] = ex
     if (df.get("mode") == "long_horizon").any():
@@ -102,10 +105,27 @@ def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = 
         # §3.12, results audit): regret.csv holds one row per (cell, variant class).
         classes = sorted(set(E.variant_classes(df)))
         reg = []
+        vc = E.variant_classes(df)
+
+        def classes_at(c):
+            """Variant classes with candidates at cell ``c`` (planned universe, else observed rows):
+            no empty opposite partitions (review of the audit fixes)."""
+            out_ = []
+            for v in classes:
+                u = E._universe_fn(df, plan, v)(c)
+                if u is not None:
+                    if u:
+                        out_.append(v)
+                elif ((df["meta_cell"] == c) & (vc == v)).any():
+                    out_.append(v)
+            return out_
+
         for v in classes:
-            sub = df[E.variant_classes(df) == v]
+            sub = df[vc == v]
             uni = E._universe_fn(df, plan, v)
             for c in cells:
+                if v not in classes_at(c):
+                    continue
                 u = uni(c)
                 r = E.regret(sub, c, slo, q_min, resamples=resamples, plan=plan if u is not None else None,
                              universe=u).as_dict()
@@ -129,8 +149,8 @@ def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = 
         par = []
         cv = []
         for c in cells:
-            for v in classes:
-                sub = df[E.variant_classes(df) == v]
+            for v in classes_at(c):
+                sub = df[vc == v]
                 u = E._universe_fn(df, plan, v)(c)
                 t = E.pareto(E.pooled_table(sub, c, slo, plan=plan if u is not None else None, universe=u), "ttft_p99")
                 t["cell"] = c
@@ -179,7 +199,14 @@ def variant_parts(ctx, out: Path) -> list:
     """[(context, out dir)]: one per precision variant class (BF16 and FP8 are reported
     separately; results audit). A single class keeps ``out``; several get
     ``out/variant-<name>/`` each (the Markdown index links them)."""
-    classes = sorted(set(E.variant_classes(ctx.df))) if len(ctx.df) else [""]
+    classes = set(E.variant_classes(ctx.df)) if len(ctx.df) else set()
+    plan = ctx.plan_index
+    if plan is not None and plan.variant:
+        # Planned variants are enumerated from the plan, so a planned partition (e.g. FP8) with no
+        # ledger rows is still reported, as insufficient coverage (review of the audit fixes).
+        vmap = COV.variant_mapper(ctx.df, plan)
+        classes |= {vmap(c) for c in plan.variant}
+    classes = sorted(classes) or [""]
     if len(classes) <= 1:
         return [(ctx.restrict_variant(classes[0]) if classes else ctx, out)]
     return [(ctx.restrict_variant(v), out / f"variant-{v or 'default'}") for v in classes]
@@ -271,6 +298,8 @@ def main(argv=None) -> int:
     if a.cmd == "ledger":
         return L.main([str(a.runs)] + (["--out", str(a.out)] if a.out else []))
     if a.cmd == "figures" or a.out is not None:
+        from . import mdreport
+
         ctx = _ctx(a)
         qi = ctx.q_min_info
         print(f"q_min = {ctx.q_min:g} ({qi.get('q_min_source')})" + (" [OVERRIDE of the plan's value]" if qi.get("q_min_override") else ""))
@@ -279,6 +308,10 @@ def main(argv=None) -> int:
             from .figures import figs as F
 
             for vctx, vout in parts:
+                if not len(vctx.df):
+                    print(f"variant {vctx.variant or 'default'}: insufficient coverage (planned, no ledger rows) -> "
+                          f"{mdreport.write_stub(vctx, vout)}")
+                    continue
                 if a.figure_set == "explore":
                     from .figures import explore
 
@@ -288,9 +321,10 @@ def main(argv=None) -> int:
                 for k, prov in res.items():
                     print(f"{k}: {prov['status']:<12} {', '.join(prov.get('files', []))}")
             return 0
-        from . import mdreport
-
         for vctx, vout in parts:
+            if not len(vctx.df):
+                print(f"report -> {mdreport.write_stub(vctx, vout)} (insufficient coverage)")
+                continue
             print(f"report -> {mdreport.run(vctx, vout, figures=not a.no_figures)}")
         if len(parts) > 1:
             print(f"report -> {mdreport.write_index(ctx, a.out, parts)}")

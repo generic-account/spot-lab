@@ -154,7 +154,7 @@ class PlanIndex:
                 continue
             base = {"mode": mode, "cell": m.get("cell"), "split": m.get("split") or d.get("split"),
                     "rep": int(m.get("rep", d.get("rep"))), "rep_seed": str(m.get("rep_seed", "")),
-                    "planner_key": d["planner_key"], "status": d.get("status", "planned")}
+                    "planner_key": d["planner_key"], "status": d.get("status", "planned"), "toml": d.get("toml")}
             rows.append(dict(base, cand=m.get("candidate_key")))
             if mode == "failure_free":
                 for s in m.get("ff_siblings") or []:
@@ -162,7 +162,8 @@ class PlanIndex:
                                      planner_key=f"{d['planner_key']}+rebill:{s['candidate_key']}"))
             else:
                 lh_head[m.get("cell")] = lh_head.get(m.get("cell"), False) or bool(m.get("headline_cell"))
-        planned = pd.DataFrame(rows, columns=["mode", "cell", "split", "rep", "rep_seed", "planner_key", "status", "cand"])
+        planned = pd.DataFrame(rows, columns=["mode", "cell", "split", "rep", "rep_seed", "planner_key", "status", "cand",
+                                              "toml"])
         planned = planned[~planned["status"].astype(str).str.startswith("unsupported")]
         cells = {}
         pj = plan_dir / "plan.json"
@@ -221,16 +222,52 @@ class PlanIndex:
             u = {c for c in u if variant_of(c) == variant}
         return u
 
-    def planned_reps(self, mode: str, cell: str, cand: str, split: str) -> Dict[int, str]:
-        """{rep: saved seed} planned for (mode, cell, cand, split). A spot-free candidate's
-        long-horizon replications are its paired failure-free cell's."""
+    def planned_reps(self, mode: str, cell: str, cand: str, split: str) -> Dict[int, "PlannedRun"]:
+        """{rep: PlannedRun(seed, planner_key, toml)} planned for (mode, cell, cand, split). A
+        spot-free candidate's long-horizon replications are its paired failure-free cell's."""
         p = self.planned
         m = (p["mode"] == mode) & (p["cell"] == cell) & (p["cand"] == cand) & (p["split"] == split)
         if mode == "long_horizon" and not m.any():
             ffc = self.ff_cell(cell)
             m = (p["mode"] == "failure_free") & (p["cell"] == ffc) & (p["cand"] == cand) & (p["split"] == split)
         g = p[m]
-        return {int(r): str(s) for r, s in zip(g["rep"], g["rep_seed"])}
+        return {int(r): PlannedRun(_s(s), str(k), t if isinstance(t, str) and t else None)
+                for r, s, k, t in zip(g["rep"], g["rep_seed"], g["planner_key"], g["toml"])}
+
+    def planned_inputs(self, toml: Optional[str]) -> Optional[dict]:
+        """The planned run's inputs that identify its draw: {process_name, h_declared, trace_file}
+        from its run TOML (None without one)."""
+        if not toml:
+            return None
+        cache = self.__dict__.setdefault("_inputs", {})
+        if toml not in cache:
+            p = Path(toml)
+            p = p if p.is_absolute() else self.plan_dir / p
+            try:
+                cfg = tomllib.loads(p.read_text())
+            except (OSError, ValueError):
+                cache[toml] = None
+                return None
+            env = cfg.get("environment") or {}
+            proc = env.get("process") or {}
+            files = proc.get("files") or []
+            f0 = files[0].get("file") if files and isinstance(files[0], dict) else None
+            h = env.get("h_per_instance_day")
+            cache[toml] = {"process_name": proc.get("name"), "trace_file": Path(f0).stem if f0 else None,
+                           "h_declared": float(h) if h is not None else (0.0 if proc.get("name") == "none" else None)}
+        return cache[toml]
+
+
+@dataclass(frozen=True)
+class PlannedRun:
+    seed: Optional[str]
+    key: str
+    toml: Optional[str] = None
+
+
+def _s(x) -> Optional[str]:
+    x = None if x is None else str(x)
+    return None if x in (None, "", "nan", "None") else x
 
 
 def variant_mapper(df: pd.DataFrame, plan: Optional[PlanIndex]):
@@ -286,11 +323,23 @@ def _modal(s: pd.Series):
     return s.mode().iloc[0] if len(s) else None
 
 
+def _key_matches(got, want: str) -> bool:
+    return isinstance(got, str) and got == want
+
+
 def complete_per_rep(df: pd.DataFrame, mode: str, cell: str, cands: Iterable[str], split: str, slo: str,
                      plan: Optional[PlanIndex] = None, ff_cell: Optional[str] = None) -> Coverage:
     """Per-(candidate, rep) sums for the candidates of ``cands`` whose planned replications on
-    (``mode``, ``cell``, ``split``) are all present exactly once, ok, finite, with the planned
-    seed and the cell's draw identity; the others are in ``incomplete`` with the reason.
+    (``mode``, ``cell``, ``split``) are all present exactly once, ok and finite; the others are in
+    ``incomplete`` with the reason.
+
+    With a plan (results audit; review of the plan join) a row counts for a planned replication
+    only if it is **that planned run**: its ``planner_key`` equals the planned key (a rebilled
+    sibling's ``<key>+rebill:<sibling>``), its recorded seed equals the planned seed (a missing
+    recorded seed is a mismatch when the plan declares one), and its process, hazard and trace
+    equal the planned run TOML's. Without a plan the replications observed for the cell (union
+    over candidates) are the reference and the draw identity is the cell's modal ``env_id`` /
+    ``trace_file`` per rep (results labelled exploratory by the callers).
 
     ``mode = long_horizon``: a spot-free candidate's rows are the substituted failure-free rows
     (``estimators.with_spot_free``) or, if absent, its failure-free rows of ``ff_cell``.
@@ -300,29 +349,28 @@ def complete_per_rep(df: pd.DataFrame, mode: str, cell: str, cands: Iterable[str
     cc = cand_col(df)
     n_col = f"n_slo__{slo}"
     cands = sorted(set(cands))
+    src = "plan" if plan is not None else "observed (no plan join)"
     if not len(df):
         return Coverage(pd.DataFrame(columns=["cost", n_col, "n_counted", "rep_seed"]),
-                        {c: "no ledger rows" for c in cands}, {}, "plan" if plan else "observed (no plan join)")
+                        {c: "no ledger rows" for c in cands}, {}, src)
     if ff_cell is None and plan is not None and mode == "long_horizon":
         ff_cell = plan.ff_cell(cell)
     base = df[(df["mode"] == mode) & (df["meta_cell"] == cell) & (df["split"] == split)]
     sub = pd.Series(False, index=df.index)
     if "spot_free_substitute" in df.columns:
         sub = df["spot_free_substitute"].fillna(False).astype(bool)
-    native = base[~sub.reindex(base.index, fill_value=False)]
-    # Draw identity of each rep in this (mode, cell, split): the modal env_id / trace_file of
-    # native (non-substituted) rows.
     ident = {}
-    for col in ("env_id", "trace_file"):
-        if col in native.columns:
-            ident[col] = native.groupby("rep")[col].agg(_modal).to_dict()
-    obs_seed = native.groupby("rep")["rep_seed"].agg(_modal).to_dict() if "rep_seed" in native.columns else {}
     if plan is None:
-        # Observed replications for the cell: the union over candidates (all statuses).
+        native = base[~sub.reindex(base.index, fill_value=False)]
+        for col in ("env_id", "trace_file"):
+            if col in native.columns:
+                ident[col] = native.groupby("rep")[col].agg(_modal).to_dict()
+        obs_seed = native.groupby("rep")["rep_seed"].agg(_modal).to_dict() if "rep_seed" in native.columns else {}
         reps = sorted(int(r) for r in base["rep"].dropna().unique())
-        planned = {c: {r: obs_seed.get(r) for r in reps} for c in cands}
+        planned = {c: {r: PlannedRun(_s(obs_seed.get(r)), "") for r in reps} for c in cands}
     else:
         planned = {c: plan.planned_reps(mode, cell, c, split) for c in cands}
+    has_key = "planner_key" in df.columns
     out, bad = [], {}
     for c in cands:
         want = planned.get(c) or {}
@@ -338,8 +386,18 @@ def complete_per_rep(df: pd.DataFrame, mode: str, cell: str, cands: Iterable[str
                              else bool(spot_free_mask(alt).all())):
                 g = alt.assign(spot_free_substitute=True)
         reasons, recs = [], []
-        for r, seed in sorted(want.items()):
+        for r, pr in sorted(want.items()):
             rr = g[g["rep"] == r]
+            if plan is not None:
+                if not has_key:
+                    reasons.append(f"rep {r}: no planner_key in the ledger (cannot match the plan)")
+                    continue
+                other = rr[~rr["planner_key"].map(lambda k: _key_matches(k, pr.key))]
+                rr = rr[rr["planner_key"].map(lambda k: _key_matches(k, pr.key))]
+                if not len(rr):
+                    reasons.append(f"rep {r}: missing" + (f" (row with unplanned key {other['planner_key'].iloc[0]})"
+                                                          if len(other) else ""))
+                    continue
             okr = rr[rr["status"].astype(str) == "ok"]
             if not len(rr):
                 reasons.append(f"rep {r}: missing")
@@ -354,25 +412,54 @@ def complete_per_rep(df: pd.DataFrame, mode: str, cell: str, cands: Iterable[str
             if not (_finite(x["cost"]) and _finite(x[n_col]) and _finite(x["n_counted"]) and float(x["n_counted"]) > 0):
                 reasons.append(f"rep {r}: non-finite summary")
                 continue
-            got = str(x.get("rep_seed")) if "rep_seed" in x.index and pd.notna(x.get("rep_seed")) else None
-            if seed not in (None, "", "None") and got not in (None, "", "None") and got != str(seed):
-                reasons.append(f"rep {r}: seed {got} != planned {seed}")
-                continue
+            got = _s(x.get("rep_seed")) if "rep_seed" in x.index else None
+            if pr.seed is not None and got != pr.seed:
+                if got is None and plan is None:
+                    pass  # observed reference without a recorded seed: nothing to compare
+                else:
+                    reasons.append(f"rep {r}: seed {got if got is not None else '(not recorded)'} != planned {pr.seed}")
+                    continue
             is_sub = bool(x.get("spot_free_substitute")) if "spot_free_substitute" in x.index else False
-            mism = [col for col, by in ident.items()
-                    if not (is_sub and col == "env_id") and by.get(r) is not None and col in x.index
-                    and pd.notna(x[col]) and str(x[col]) not in ("", "nan", "None") and str(x[col]) != by[r]]
+            if plan is not None:
+                mism = _input_mismatch(x, plan.planned_inputs(pr.toml))
+            else:
+                mism = [col for col, by in ident.items()
+                        if not (is_sub and col == "env_id") and by.get(r) is not None and col in x.index
+                        and pd.notna(x[col]) and str(x[col]) not in ("", "nan", "None") and str(x[col]) != by[r]]
             if mism:
                 reasons.append(f"rep {r}: draw identity mismatch ({','.join(mism)})")
                 continue
             recs.append({cc: c, "rep": int(r), "cost": float(x["cost"]), n_col: float(x[n_col]),
-                         "n_counted": float(x["n_counted"]), "rep_seed": got if got is not None else seed})
+                         "n_counted": float(x["n_counted"]), "rep_seed": got if got is not None else pr.seed})
         if reasons:
             bad[c] = "; ".join(reasons)
         else:
             out.extend(recs)
-    pr = pd.DataFrame(out, columns=[cc, "rep", "cost", n_col, "n_counted", "rep_seed"]).set_index([cc, "rep"]).sort_index()
-    return Coverage(pr, bad, planned, "plan" if plan is not None else "observed (no plan join)")
+    pr_ = pd.DataFrame(out, columns=[cc, "rep", "cost", n_col, "n_counted", "rep_seed"]).set_index([cc, "rep"]).sort_index()
+    return Coverage(pr_, bad, planned, src)
+
+
+def _input_mismatch(x: pd.Series, want: Optional[dict]) -> List[str]:
+    """Columns of ledger row ``x`` that differ from the planned run's inputs (process name,
+    declared hazard, trace file); a planned trace with no recorded trace is a mismatch."""
+    if not want:
+        return []
+    out = []
+    for col in ("process_name", "trace_file"):
+        w = want.get(col)
+        g = _s(x.get(col)) if col in x.index else None
+        if col == "process_name" and (w is None or g is None):
+            continue
+        if col == "trace_file" and w is None and g is None:
+            continue
+        if col == "trace_file" and "trace_file" not in x.index and w is None:
+            continue
+        if g != w:
+            out.append(col)
+    w, g = want.get("h_declared"), x.get("h_declared") if "h_declared" in x.index else None
+    if w is not None and g is not None and _finite(g) and not math.isclose(float(g), float(w), rel_tol=1e-9, abs_tol=1e-12):
+        out.append("h_declared")
+    return out
 
 
 def select(per_rep: pd.DataFrame, slo: str, q_min: float, exclude: Iterable[str] = ()) -> Tuple[Optional[str], List[str], float]:

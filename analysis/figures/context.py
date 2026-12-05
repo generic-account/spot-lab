@@ -76,24 +76,35 @@ def find_plan_dir(p: Path) -> Optional[Path]:
 
 
 def load(paths: Sequence[Path], plan_dir: Optional[Path] = None) -> tuple:
-    """(ledger DataFrame, sources [{path, kind, sha256|n_rows}], plan_dir or None)."""
-    frames, sources, plan = [], [], None
+    """(ledger DataFrame, sources [{path, kind, sha256|n_rows, plan_dir}], plan_dir or None).
+
+    An explicit ``plan_dir`` binds every input. Otherwise each input's own plan is found; inputs
+    that resolve to different plans are refused (one report joins one plan; review of the audit
+    fixes), rather than silently joining all of them to the first plan found."""
+    frames, sources, found = [], [], []
     for p in map(Path, paths):
         if p.is_file() and p.suffix == ".parquet":
             df = pd.read_parquet(p)
-            sources.append({"path": str(p), "kind": "ledger", "sha256": _sha256(p), "n_rows": len(df)})
-            plan = plan or find_plan_dir(p.parent)
+            local_plan = plan_dir or find_plan_dir(p.parent)
+            sources.append({"path": str(p), "kind": "ledger", "sha256": _sha256(p), "n_rows": len(df),
+                            "plan_dir": str(local_plan) if local_plan else None})
         elif p.is_dir():
             rd = resolve_runs_dir(p)
             df = L.build(rd, plan_dir=plan_dir)
-            local_plan = plan_dir or find_plan_dir(p)
+            local_plan = plan_dir or find_plan_dir(p) or L.find_plan_dir(rd, L.read_index(rd))
             sources.append({"path": str(rd), "kind": "runs_dir", "n_rows": len(df),
                             "plan_dir": str(local_plan) if local_plan else None})
-            plan = plan or local_plan
         else:
             raise FileNotFoundError(f"{p}: not a ledger .parquet or runs directory")
+        if local_plan is not None:
+            found.append(Path(local_plan).resolve())
         df["source"] = str(p)
         frames.append(df)
+    distinct = sorted(set(found))
+    if plan_dir is None and len(distinct) > 1:
+        raise ValueError("inputs belong to different plans (" + ", ".join(map(str, distinct)) + "): pass --plan for "
+                         "a common plan or analyze each plan's runs separately")
+    plan = Path(plan_dir) if plan_dir is not None else (distinct[0] if distinct else None)
     df = pd.concat(frames, ignore_index=True, sort=False) if frames else pd.DataFrame()
     L.check_timing_model(df)
     return df, sources, plan

@@ -656,6 +656,74 @@ def test_audit_sizing_probe_error_is_unresolved_not_q0(tmp_path):
     assert u["status"] == "ok" and u["n_min"]["interactive"] == 6
 
 
+def _invalid_summary_run_fn(bad_n, summary):
+    """``_audit_sizing_run_fn`` but the probes at ``bad_n`` are ok with an unusable summary."""
+    good = _audit_sizing_run_fn(None)
+
+    def run_fn(probes):
+        out = good(probes)
+        for pr in probes:
+            tbl = pr["config"]["candidate"]["aggregated"]
+            if tbl["replicas"] // (8 // tbl["tp"]) == bad_n:
+                out[pr["planner_key"]] = {"status": "ok", "run_id": "r" + pr["planner_key"], "summary": summary}
+        return out
+    return run_fn
+
+
+@pytest.mark.parametrize("summary", [
+    None,  # summary.json missing or unreadable
+    {"window": [0.0, 1.0], "n_counted": 0, "slo": {}},  # nothing counted
+    {"n_counted": 100, "slo": {"interactive": {"n_slo": 100, "q": 1.0}}},  # no window, relaxed missing
+    {"window": [0.0, 1.0], "n_counted": 100, "slo": {"interactive": {"n_slo": "x", "q": 1.0},
+                                                     "relaxed": {"n_slo": 100, "q": 1.0}}},  # malformed
+])
+def test_review_sizing_ok_probe_with_invalid_summary_is_unresolved(tmp_path, summary):
+    """Review of the audit fixes: a cached ok probe whose summary is missing or malformed counted as
+    Q = 0 and could certify N = 6 over N = 5; it is unresolved instead."""
+    p = _audit_spec(tmp_path, 8)
+    r = SZ.size(p, opts(tmp_path / "o"), _invalid_summary_run_fn(5, summary))
+    (u,) = r["units"].values()
+    assert u["n_min"] == {} and u["status"] == "unresolved"
+    assert u["unresolved"]["5"].startswith("invalid_summary")
+    assert SZ.summary_problem(summary, ["interactive", "relaxed"]) is not None
+    assert SZ.summary_problem({"window": [0.0, 1.0], "n_counted": 100, "slo": {
+        "interactive": {"n_slo": 100, "q": 1.0}, "relaxed": {"n_slo": 100, "q": 1.0}}}, ["interactive", "relaxed"]) is None
+
+
+def test_review_sizing_retry_errors_regenerates_invalid_ok_probe(tmp_path, monkeypatch):
+    """``--retry-errors`` re-runs a cached ok probe whose summary is unusable; without it, the
+    cached probe is reused (and size() then reports it unresolved)."""
+    from tools.planner import runner as R
+
+    runs = tmp_path / "runs"
+    (runs / "d_ok").mkdir(parents=True)
+    (runs / "d_ok" / "summary.json").write_text(json.dumps(
+        {"window": [0.0, 1.0], "n_counted": 10, "slo": {"interactive": {"n_slo": 10, "q": 1.0}}}))
+    (runs / "d_bad").mkdir()
+    (runs / "d_bad" / "summary.json").write_text("{not json")
+    for k, d in (("kok", "d_ok"), ("kbad", "d_bad")):
+        R.append_index(runs, {"planner_key": k, "run_id": "r" + k, "status": "ok", "dir": d})
+    executed = []
+
+    class FakeRunner:
+        def __init__(self, o):
+            pass
+
+        def _execute(self, todo, index):
+            for l in todo:
+                executed.append(l["planner_key"])
+                (runs / "d_bad" / "summary.json").write_text((runs / "d_ok" / "summary.json").read_text())
+
+    monkeypatch.setattr(R, "Runner", FakeRunner)
+    probes = [{"planner_key": k, "config": {"windows": {"t_end_s": 10.0}, "mode": "failure_free"},
+               "meta": {"rep": 0, "split": "selection"}} for k in ("kok", "kbad")]
+    out = SZ.runner_run_fn(tmp_path / "plan", runs, tmp_path / "bin")(probes)
+    assert executed == [] and out["kbad"]["summary"] is None, "no retry: the invalid cached probe is reused"
+    out = SZ.runner_run_fn(tmp_path / "plan", runs, tmp_path / "bin", retry_errors=True)(probes)
+    assert executed == ["kbad"], "only the ok probe with an unusable summary is regenerated"
+    assert SZ.summary_problem(out["kbad"]["summary"], ["interactive"]) is None
+
+
 def test_audit_sizing_errors_at_the_cap_do_not_drop_the_shape(tmp_path):
     p = _audit_spec(tmp_path, 5)
     r = SZ.size(p, opts(tmp_path / "o"), _audit_sizing_run_fn(5))
@@ -876,7 +944,8 @@ def test_audit_rebill_daily_transfer_stays_on_its_day(tmp_path):
     table, cfg, sib, (fa, _) = _audit_rebill_case()
     assert math.isclose(fa, 0.4, rel_tol=1e-9)
     (tmp_path / "outputs.json").write_text("{}")
-    pd.DataFrame({"t_lo": [0.0, 86400.0 + 60.0], "transfer_usd": [0.0, 100.0], "in_window": [True, True]}).to_parquet(
+    pd.DataFrame({"t_lo": [0.0, 86400.0 + 60.0], "dt_s": [60.0, 60.0], "transfer_usd": [0.0, 100.0],
+                  "in_window": [True, True]}).to_parquet(
         tmp_path / "ts_fleet.parquet")
     rep = _ff_row(table, 200.0, 3, 0)
     rep["run_dir"], rep["t_warm_s"] = str(tmp_path), 0.0
@@ -890,6 +959,29 @@ def test_audit_rebill_daily_transfer_stays_on_its_day(tmp_path):
     (tmp_path / "outputs.json").unlink()
     out = FR.rebill_row(rep, cfg, "sib", sib)
     assert out["daily_rebill"].startswith("approximate")
+
+
+@pytest.mark.parametrize("with_dt", [True, False])
+def test_review_rebill_transfer_bin_straddling_a_day_boundary_is_approximate(tmp_path, with_dt):
+    """Review of the audit fixes: t_warm = 5 s and 10 s bins put the day boundary at 86,405 s inside
+    the bin starting at 86,400 s; a charge there (e.g. at 86,406 s, day 1) is binned to day 0, so the
+    split is labelled approximate, never exact. A bin starting on or after the boundary is exact."""
+    table, cfg, sib, _ = _audit_rebill_case()
+    (tmp_path / "outputs.json").write_text("{}")
+    rep = _ff_row(table, 200.0, 3, 0)
+    rep["run_dir"], rep["t_warm_s"] = str(tmp_path), 5.0
+    rep["bill_transfer"], rep["bill_total"], rep["cost"] = 100.0, 300.0, 300.0
+    rep["daily"] = json.dumps([{"day": 0, "cost": 200.0}, {"day": 1, "cost": 100.0}])
+    for t_hit, label in ((86400.0, "approximate"), (86410.0, "exact")):
+        frame = {"t_lo": [5.0, 15.0, t_hit], "transfer_usd": [0.0, 0.0, 100.0], "in_window": [True, True, True]}
+        if with_dt:
+            frame["dt_s"] = [10.0, 10.0, 10.0]
+        pd.DataFrame(frame).to_parquet(tmp_path / "ts_fleet.parquet")
+        got, n = FR.daily_transfer(tmp_path, 5.0)
+        assert got == {0 if t_hit < 86405.0 else 1: 100.0} and n == (1 if label == "approximate" else 0)
+        out = FR.rebill_row(rep, cfg, "sib", sib)
+        assert out["daily_rebill"].startswith(label), out["daily_rebill"]
+        assert math.isclose(sum(b["cost"] for b in json.loads(out["daily"])), out["cost"])
 
 
 def test_audit_rebill_standby_startup_at_the_standby_price(tmp_path):

@@ -280,6 +280,35 @@ def unit_status(u: Unit) -> str:
     return "ok" if u.n_min else "infeasible"
 
 
+def summary_problem(s, slos: List[str]) -> Optional[str]:
+    """Why a probe's summary cannot certify capacity, or None when it can: a dict with a positive
+    measurement window, n_counted > 0, and numeric q and n_slo for every sized SLO. An ok probe
+    whose summary fails this is unresolved, never a zero (review of the audit fixes)."""
+    if not isinstance(s, dict):
+        return "summary missing"
+    try:
+        w = s.get("window")
+        if not (isinstance(w, (list, tuple)) and len(w) == 2 and float(w[1]) > float(w[0])):
+            return "summary window invalid"
+        n = s.get("n_counted")
+        if isinstance(n, bool) or not isinstance(n, (int, float)) or not n > 0:
+            return "summary n_counted missing or zero"
+        recorded = s.get("slo")
+        if not isinstance(recorded, dict) or (not slos and not recorded):
+            return "summary lacks SLO results"
+        for slo in slos or list(recorded):
+            r = recorded.get(slo)
+            if not isinstance(r, dict):
+                return f"summary lacks SLO {slo}"
+            for k in ("q", "n_slo"):
+                v = r.get(k)
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                    return f"summary SLO {slo}.{k} invalid"
+    except (TypeError, ValueError):
+        return "summary malformed"
+    return None
+
+
 # run_fn(probes) -> {planner_key: {"status", "run_id", "summary"}}; each probe has keys
 # planner_key, config, meta.
 RunFn = Callable[[List[dict]], Dict[str, dict]]
@@ -333,8 +362,13 @@ def size(spec_path: Path, opts: P.Options, run_fn: RunFn, *, n_cap: int = 1, max
         for p in probes:
             r = results.get(p["planner_key"]) or {"status": "missing"}
             s = r.get("summary") if r.get("status") == "ok" else None
+            status = r.get("status")
+            if status == "ok":
+                bad = summary_problem(s, slos)
+                if bad:  # an ok run without a usable summary is not a capacity result
+                    status, s = f"invalid_summary ({bad})", None
             rec = {"n": p["n"], "rep": p["meta"]["rep"], "planner_key": p["planner_key"], "run_id": r.get("run_id"),
-                   "status": r.get("status")}
+                   "status": status}
             if s:
                 rec["q"] = {slo: float(((s.get("slo") or {}).get(slo) or {}).get("q", 0.0)) for slo in slos}
                 rec["n_slo"] = {slo: int(((s.get("slo") or {}).get(slo) or {}).get("n_slo", 0)) for slo in slos}
@@ -434,19 +468,31 @@ def runner_run_fn(plan_dir: Path, runs_dir: Path, bin_path: Path, workers: int =
             lines.append({"planner_key": k, "status": "planned", "reason": "", "toml": f"sizing_runs/{k}.toml",
                           "mode": "failure_free", "rep": pr["meta"]["rep"], "split": pr["meta"]["split"],
                           "horizon_s": pr["config"]["windows"]["t_end_s"], "meta": pr["meta"]})
-        todo = [l for l in lines if not R.is_done(index.get(l["planner_key"]), bool(kw.get("retry_errors")))]
+        def summary_of(e):
+            if e.get("status") == "ok" and e.get("dir"):
+                try:
+                    return json.loads((Path(runs_dir) / e["dir"] / "summary.json").read_text())
+                except (OSError, ValueError):
+                    return None
+            return None
+
+        retry = bool(kw.get("retry_errors"))
+        slos: List[str] = []  # every SLO the summary records (size() re-checks the sized ones)
+
+        def done(l):
+            e = index.get(l["planner_key"])
+            if not R.is_done(e, retry):
+                return False
+            # --retry-errors also regenerates cached ok probes whose summary is unusable.
+            return not (retry and e.get("status") == "ok" and summary_problem(summary_of(e), slos))
+
+        todo = [l for l in lines if not done(l)]
         if todo:
             rn._execute(todo, index)
         out = {}
         for l in lines:
             e = index.get(l["planner_key"]) or {}
-            s = None
-            if e.get("status") == "ok" and e.get("dir"):
-                try:
-                    s = json.loads((Path(runs_dir) / e["dir"] / "summary.json").read_text())
-                except (OSError, ValueError):
-                    s = None
-            out[l["planner_key"]] = {"status": e.get("status"), "run_id": e.get("run_id"), "summary": s}
+            out[l["planner_key"]] = {"status": e.get("status"), "run_id": e.get("run_id"), "summary": summary_of(e)}
         return out
 
     return run
