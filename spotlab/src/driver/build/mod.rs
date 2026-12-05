@@ -821,7 +821,7 @@ fn pp_stage_split(
         };
     let info = json!({
         "mode": mode.name(), "label": label,
-        "tau": "tau_s = (n_s/L)(T(b) - E) + e_s, E = sum e_s (sum tau_s = T(b)); T(b) = the pp=1             traversal priced at submission",
+        "tau": "tau_s = (n_s/L)(T(b) - E) + e_s, E = sum e_s (sum tau_s = T(b)); T(b) = the pp=1 traversal priced at submission",
         "stage_layers": layers, "extras_s": extras_s, "extras_source": source, "end_ops": ops,
         "sampling": "not modeled (not an AISim op)",
     });
