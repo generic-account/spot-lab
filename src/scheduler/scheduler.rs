@@ -9,6 +9,11 @@ use crate::request::Request;
 use ordered_float::OrderedFloat;
 use std::collections::VecDeque;
 
+// SPOTLAB: PP (docs/design/pp.md §3.2).
+#[path = "pp.rs"]
+mod pp;
+pub use pp::{PpEntry, PpFormed, PpRetired};
+
 /// What became of a request offered to the staged-read path. Every arm
 /// that hands the request back must change some admission input before the
 /// caller retries it, or hold it without retrying this pass — retrying on
@@ -120,6 +125,8 @@ pub struct Scheduler {
     /// positions (vLLM `num_lookahead_tokens`, AISim `slot_end`).
     spec_nextn: u32,
     spec_lookahead: u32,
+    /// SPOTLAB: PP. Pipelined batch state of a PP worker with P > 1.
+    pp: Option<pp::PpState>,
 }
 
 /// `(request, from, tokens) -> seconds`.
@@ -184,6 +191,7 @@ impl Scheduler {
             inbound: Vec::new(),
             spec_nextn: 0,
             spec_lookahead: 0,
+            pp: None,
         }
     }
 

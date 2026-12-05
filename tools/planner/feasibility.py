@@ -428,6 +428,8 @@ def check_pair(p: RoleChoice, d: RoleChoice, rp: RoleResult, rd: RoleResult) -> 
     per-role `[engine.prefill]` / `[engine.decode]` tables. KV layouts are compatible when the
     model, KV precision and block size are shared (always true here)."""
     reasons = []
+    if p.is_pp or d.is_pp:  # spotlab-run rejects P/D with PP until package 4
+        reasons.append("pp_pd_unsupported:package4")
     if rp.derived.get("block_size") != rd.derived.get("block_size"):
         reasons.append("pd_block_size_mismatch")
     return reasons
@@ -531,9 +533,10 @@ def check_pp_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
         reasons.append("pp_layout_inputs_missing")
     else:
         pl, why = PPL.resolve_layout(
-            model, inputs, tp=rc.tp, ep=rc.ep, pp=rc.pp, hbm_bytes=t.hbm_gib_per_gpu * GIB,
+            model, inputs, tp=rc.tp, ep=rc.ep, pp=rc.pp, hbm_bytes=int(round(t.hbm_gib_per_gpu * GIB)),
             gpu_memory_utilization=1.0 - ctx.workspace_frac,
-            workspace_bytes=float(tm.get("pp_workspace_gb", PPL.DEFAULT_WORKSPACE_GB)) * 1e9, block_size=b_kv)
+            workspace_bytes=PPL.workspace_bytes_of(tm.get("pp_workspace_gb", PPL.DEFAULT_WORKSPACE_GB)),
+            block_size=b_kv)
         reasons += why
         pp_layout = pl
         if pl is not None:
@@ -552,4 +555,8 @@ def check_pp_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
     der["kv_blocks"] = pp_layout.kv_blocks if pp_layout is not None else 0
     if ctx.v3:
         _scheduler_limits(rc, ctx, t.gpu, model, der, reasons)
+        # [engine.scheduler.pipeline] budget: 1 <= max_num_scheduled_tokens <= max_num_batched_tokens.
+        sched = tm.get("max_num_scheduled_tokens")
+        if sched is not None and "max_num_batched_tokens" in der and int(sched) > der["max_num_batched_tokens"]:
+            reasons.append(f"pp_max_num_scheduled_tokens:{int(sched)}>{der['max_num_batched_tokens']}")
     return RoleResult(not reasons, reasons, der, layout, pp_layout)

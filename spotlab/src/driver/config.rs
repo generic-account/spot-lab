@@ -93,6 +93,10 @@
 //! handoff_flow_cap = "protocol"    # | "none": hand-off + rec flows capped per flow (realistic default;
 //!                                  #   "none" only for the IL bit-identity regression / ablations)
 //! handoff_protocol = "auto"        # P/D: "auto" | "ip" | "rdma" | "off" (see below)
+//! pp_hop_latency_us = 100          # PP activation hop fixed latency λ_hop, µs [U, swept]; default
+//!                                  #   100 (ENA/sockets) or 30 (EFA, catalog RDMA sub-cap)
+//! pp_hop_streams = 16              # NCCL sockets per PP hop (per-hop cap = single-flow × streams
+//!                                  #   × TP); default 16 = NCCL's AWS socket default [U, swept]
 //!
 //! [environment]
 //! process = { name = "none" }       # failure-free; other processes below
@@ -475,6 +479,11 @@ fn default_price_stat() -> PriceStat {
 pub struct RoleExtras {
     #[serde(default)]
     pub spec: Option<SpecRole>,
+    /// SPOTLAB: PP. `[roles.<role>.pp]` of a configured PP role with width > 1: the stage
+    /// layout inputs and the planner's resolved values (docs/schemas.md §6.1), recomputed and
+    /// checked at build (pp.md §4, §6.1).
+    #[serde(default)]
+    pub pp: Option<inference_lab::config::PpRoleTable>,
 }
 
 /// Conditional acceptance per draft position: one rate for every position (IL `Constant`,
@@ -989,6 +998,14 @@ pub struct Network {
     /// (and per-flow cap) its decode migrations take across both NICs; otherwise ignored.
     #[serde(default = "d_handoff_protocol")]
     pub handoff_protocol: String,
+    /// SPOTLAB: PP. Fixed latency of one activation hop between PP stages, µs (pp.md §3.2:
+    /// swept over ENA 100, EFA 30, EFA-GDR 15) [U]. Unset: 100 on the IP protocol, 30 on RDMA.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pp_hop_latency_us: Option<f64>,
+    /// SPOTLAB: PP. NCCL sockets of one activation hop: its rate cap is the protocol's
+    /// catalog single-flow limit × streams × TP (pp.md §3.2, §5.1). Unset: 16 [U].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pp_hop_streams: Option<u32>,
 }
 
 fn d_sharing() -> String {
@@ -1273,6 +1290,8 @@ impl Default for Network {
             class_priority: BTreeMap::new(),
             handoff_flow_cap: d_handoff_flow_cap(),
             handoff_protocol: d_handoff_protocol(),
+            pp_hop_latency_us: None,
+            pp_hop_streams: None,
         }
     }
 }
@@ -2136,9 +2155,49 @@ impl RunConfig {
             if r.pp == 0 || (!pp && r.pp != 1) {
                 return Err(format!("role {role}: width must be positive and PP width > 1 requires multi_instance = pp"));
             }
+            // SPOTLAB: PP package 3. Width > 1 (aggregated; P/D is package 4 and rejected by
+            // `require_pp_connector`) carries `[roles.<role>.pp]`, and `[engine].kv_blocks` is
+            // its tightest-stage block count.
+            let table = self.roles.get(&role.to_string()).and_then(|x| x.pp.as_ref());
             if r.pp > 1 {
-                return Err(format!("role {role}: CLI PP width > 1 requires package 3 stage timing and capacity"));
+                let t = table.ok_or_else(|| {
+                    format!("role {role}: PP width {} requires [roles.{role}.pp] (stage layout inputs and expect)", r.pp)
+                })?;
+                t.validate().map_err(|e| format!("role {role}: {e}"))?;
+                if t.stage_layers.len() != r.pp as usize {
+                    return Err(format!(
+                        "role {role}: [roles.{role}.pp] stage_layers has {} stages, PP width is {}",
+                        t.stage_layers.len(),
+                        r.pp
+                    ));
+                }
+                if engines[&role].kv_blocks != t.expect.kv_blocks {
+                    return Err(format!(
+                        "role {role}: [engine] kv_blocks = {} must equal [roles.{role}.pp.expect] kv_blocks = {} \
+                         (the tightest stage's block count)",
+                        engines[&role].kv_blocks, t.expect.kv_blocks
+                    ));
+                }
+            } else if table.is_some() {
+                return Err(format!("role {role}: [roles.{role}.pp] applies only to configured PP roles with width > 1"));
             }
+            if r.pp <= 1 && !engines[&role].scheduler.pipeline.is_unset() {
+                return Err(format!(
+                    "role {role}: [scheduler.pipeline] applies only to configured PP roles with width > 1"
+                ));
+            }
+        }
+        // A `[roles.<role>.pp]` table for a role the run does not have would only change ids.
+        for (name, x) in &self.roles {
+            if x.pp.is_some() && !roles.iter().any(|(role, _)| role.to_string() == *name) {
+                return Err(format!("[roles.{name}.pp]: no role {name} in this run's candidate"));
+            }
+        }
+        if self.network.pp_hop_latency_us.is_some_and(|l| !(l.is_finite() && l >= 0.0)) {
+            return Err("[network] pp_hop_latency_us must be finite and >= 0".into());
+        }
+        if self.network.pp_hop_streams == Some(0) {
+            return Err("[network] pp_hop_streams must be >= 1".into());
         }
         self.require_pp_connector(&roles)?;
         let pp_policy = &self.policy;

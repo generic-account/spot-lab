@@ -66,6 +66,7 @@ fn scheduler(max_num_seqs: u32) -> SchedulerConfig {
         balance_set: None,
         admission: Default::default(),
         handoff_bytes: Default::default(),
+        pipeline: Default::default(),
         enable_prefix_caching: true,
     }
 }

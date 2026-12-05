@@ -322,6 +322,24 @@ fn canonical(value: &Value, field: &str) -> Result<Json, String> {
 }
 
 // TOML's serializer preserves floating-point infinities and omits absent table fields.
+/// The run.v3 candidate projection: `r.candidate`, plus (configured PP roles only)
+/// `{"candidate": …, "roles": {role: {"pp": table}}}` with each role's `[roles.<role>.pp]`
+/// (the legacy `manifest::candidate_id` and planner `_id_table` form). PP1 is unchanged.
+fn candidate_identity(r: &Json) -> Json {
+    let pp: serde_json::Map<String, Json> = r
+        .get("roles")
+        .and_then(Json::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(role, t)| Some((role.clone(), json!({"pp": t.get("pp")?.clone()}))))
+        .collect();
+    if pp.is_empty() {
+        r["candidate"].clone()
+    } else {
+        json!({"candidate": r["candidate"], "roles": pp})
+    }
+}
+
 fn typed(value: impl Serialize, field: &str) -> Result<Json, String> {
     let value = Value::try_from(value).map_err(|e| format!("{field}: {e}"))?;
     canonical(&value, field)
@@ -423,7 +441,7 @@ impl RunConfig {
         let ids = Resolved {
             run_id: id(&r.to_string()),
             env_id: id(&env.to_string()),
-            candidate_id: id(&r["candidate"].to_string()),
+            candidate_id: id(&candidate_identity(&r).to_string()),
             inputs,
             r,
         };
@@ -534,7 +552,13 @@ impl RunConfig {
                 if let Some(checkpoint) = spec.draft_checkpoint {
                     resolved["draft_checkpoint"] = json!(checkpoint);
                 }
-                specs.insert(role, json!({"spec": resolved}));
+                specs.insert(role.clone(), json!({"spec": resolved}));
+            }
+            // SPOTLAB: PP package 3. A configured PP role's `[roles.<role>.pp]` (layout inputs
+            // and expect, run config field names) is execution identity; absent for PP1.
+            if let Some(table) = self.roles.get(&role).and_then(|r| r.pp.as_ref()) {
+                let entry = specs.entry(role.clone()).or_insert_with(|| json!({}));
+                entry["pp"] = typed(table, &format!("roles.{role}.pp"))?;
             }
         }
         let mut engine = json!({

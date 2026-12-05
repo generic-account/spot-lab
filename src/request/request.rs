@@ -115,6 +115,16 @@ pub struct Request {
     /// identified by the request's block hashes.
     pub kv_blocks: KvHold,
 
+    /// SPOTLAB: PP (pp.md §3.3 A4). Held content blocks within the hashed
+    /// prompt range kept private (anonymous) because they are not yet full
+    /// at the scheduled frontier; they join the hashed path once full.
+    /// Always 0 unless the manager publishes full blocks only.
+    pub(crate) kv_private: u32,
+    /// SPOTLAB: PP (A4). Anonymous blocks this request holds as its own
+    /// physical copy of a full block it computed that another live request
+    /// had already published (vLLM V1 keeps both allocations).
+    pub(crate) kv_dup: u32,
+
     /// Auxiliary KV blocks: fixed per-sequence state and sliding windows.
     /// Unshared; released with the request. A count.
     pub aux_blocks: KvHold,
@@ -273,6 +283,8 @@ impl Request {
             session: None,
             worker: None,
             kv_blocks: KvHold::default(),
+            kv_private: 0,
+            kv_dup: 0,
             aux_blocks: KvHold::default(),
             kv_leaf: None,
             kv_path: Path::default(),
@@ -452,6 +464,9 @@ impl Request {
         self.aux_blocks.clear();
         self.kv_leaf = None;
         self.kv_path = Path::default();
+        // SPOTLAB: PP (A4). The private/duplicate split went with the blocks.
+        self.kv_private = 0;
+        self.kv_dup = 0;
         self.worker = None;
         self.ready_at = None;
         self.load_overlap_credit = 0.0;

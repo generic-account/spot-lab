@@ -232,6 +232,44 @@ def scheduler_section(tm: dict, block_size: int, derived: Optional[dict] = None,
     return out
 
 
+# [timing] knobs written to `[engine.scheduler.pipeline]` of a configured PP role (package 3,
+# docs/schemas.md "PP stage timing and memory"); absent keys keep the pinned vLLM 0.32 defaults.
+PIPELINE_KEYS = ("max_num_scheduled_tokens", "cudagraph_mode", "cudagraph_capture_sizes", "analytic_traversal_s")
+CUDAGRAPH_MODES = ("full_and_piecewise", "piecewise", "none")
+
+
+def _pos_int(v, what: str) -> int:
+    if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+        raise PlanError(f"[timing].{what}: a positive integer, got {v!r}")
+    return int(v)
+
+
+def pipeline_section(tm: dict) -> dict:
+    """`[engine.scheduler.pipeline]` from [timing] (PP roles only; Rust rejects it elsewhere).
+    `max_num_scheduled_tokens` <= the shape's `max_num_batched_tokens` is a feasibility rule
+    (`pp_max_num_scheduled_tokens`)."""
+    out: dict = {}
+    if "max_num_scheduled_tokens" in tm:
+        out["max_num_scheduled_tokens"] = _pos_int(tm["max_num_scheduled_tokens"], "max_num_scheduled_tokens")
+    if "cudagraph_mode" in tm:
+        mode = tm["cudagraph_mode"]
+        if mode not in CUDAGRAPH_MODES:
+            raise PlanError(f"[timing].cudagraph_mode {mode!r}: one of {list(CUDAGRAPH_MODES)}")
+        out["cudagraph_mode"] = str(mode)
+    if "cudagraph_capture_sizes" in tm:
+        sizes = tm["cudagraph_capture_sizes"]
+        if not isinstance(sizes, list) or not sizes:
+            raise PlanError("[timing].cudagraph_capture_sizes: a nonempty list of positive integers")
+        out["cudagraph_capture_sizes"] = [_pos_int(x, "cudagraph_capture_sizes") for x in sizes]
+    if "analytic_traversal_s" in tm:  # gate/debug only (labeled in the manifest)
+        a = tm["analytic_traversal_s"]
+        if isinstance(a, bool) or not isinstance(a, (int, float, list)):
+            raise PlanError("[timing].analytic_traversal_s: seconds or [[tokens, seconds], ...]")
+        out["analytic_traversal_s"] = (float(a) if not isinstance(a, list)
+                                       else [[int(t), float(x)] for t, x in a])
+    return out
+
+
 ROLE_ENGINE_KEYS = ("hardware", "spec", "kv_blocks", "scheduler")
 
 
@@ -244,6 +282,10 @@ def _role_engine(spec: dict, cand: Candidate, role: str, opts: Options) -> dict:
         "scheduler": scheduler_section(spec["timing"], int(spec["timing"].get("kv_block_size", 16)), d,
                                        bool(spec.get("_v3"))),
     }
+    if cand.roles[role].is_pp:
+        pipeline = pipeline_section(spec["timing"])
+        if pipeline:
+            e["scheduler"]["pipeline"] = pipeline
     sha = d.get("spec_sha")
     if opts.timing_dir or opts.systems:
         # An [engine] without spec silently prices with IL's roofline: never let that happen

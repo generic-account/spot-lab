@@ -4,7 +4,7 @@ use super::MemoryTemplate;
 
 /// Numeric precision a kernel runs at. Hardware tracks one FLOP rate per
 /// precision; models declare which precision each compute stream uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Precision {
     Fp4,

@@ -125,7 +125,7 @@ class Batch:
 
 @dataclass
 class Stage:
-    state: str = "idle"  # idle | compute | send_wait | hop
+    state: str = "idle"  # idle | hop | recv_done | compute | send_wait
     nxt: int = 0  # index of the next batch this stage processes
 
 
@@ -429,9 +429,12 @@ class Sim:
         snd, rcv = self.stages[i], self.stages[i + 1]
         snd.state = "idle"
         snd.nxt += 1
-        rcv.state = "compute"
-        b.compute[i + 1][0] = self.now
-        self._push(self.now + b.tau, _COMPLETE, "compute", (i + 1, k))
+        # §6.2: a completion only makes the receiver's compute eligible; the compute
+        # starts in the start phase, after timeouts and arrivals at this timestamp
+        # settle (with tau = 0 it would otherwise retire and commit before a tied
+        # cancellation).
+        assert rcv.nxt == k
+        rcv.state = "recv_done"
 
     def _stage_starts(self) -> bool:
         changed = False
@@ -442,6 +445,14 @@ class Sim:
             b.compute[0][0] = self.now
             self._push(self.now + b.tau, _COMPLETE, "compute", (0, s0.nxt))
             changed = True
+        for s in range(1, self.P):
+            st = self.stages[s]
+            if st.state == "recv_done":
+                b = self.batches[st.nxt]
+                st.state = "compute"
+                b.compute[s][0] = self.now
+                self._push(self.now + b.tau, _COMPLETE, "compute", (s, st.nxt))
+                changed = True
         for i in range(self.P - 1):
             snd, rcv = self.stages[i], self.stages[i + 1]
             if snd.state == "send_wait" and rcv.state == "idle" and rcv.nxt == snd.nxt:

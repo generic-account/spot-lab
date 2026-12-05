@@ -65,15 +65,33 @@ pub fn candidate_id(raw: &toml::Value) -> String {
             t.insert("spec".into(), toml::Value::Table(spec));
         }
     }
-    match raw.get("policy") {
-        None => id_of(&canonical_json(&cand)),
-        Some(p) => {
-            let mut t = toml::map::Map::new();
-            t.insert("candidate".into(), cand);
-            t.insert("policy".into(), p.clone());
-            id_of(&canonical_json(&toml::Value::Table(t)))
-        }
+    // SPOTLAB: PP package 3/6. Configured PP roles add their `[roles.<role>.pp]` table as
+    // written (inputs and `expect`): `{"candidate", ["policy"], "roles": {role: {"pp": table}}}`
+    // (planner `_id_table`). Legacy and PP1 ids are unchanged.
+    let pp: toml::map::Map<String, toml::Value> = raw
+        .get("roles")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flatten()
+        .filter_map(|(role, t)| {
+            let table = t.get("pp")?.clone();
+            let mut m = toml::map::Map::new();
+            m.insert("pp".into(), table);
+            Some((role.clone(), toml::Value::Table(m)))
+        })
+        .collect();
+    if raw.get("policy").is_none() && pp.is_empty() {
+        return id_of(&canonical_json(&cand));
     }
+    let mut t = toml::map::Map::new();
+    t.insert("candidate".into(), cand);
+    if let Some(p) = raw.get("policy") {
+        t.insert("policy".into(), p.clone());
+    }
+    if !pp.is_empty() {
+        t.insert("roles".into(), toml::Value::Table(pp));
+    }
+    id_of(&canonical_json(&toml::Value::Table(t)))
 }
 
 pub(in crate::driver) fn legacy_ids(raw: &toml::Value) -> (String, String, String) {

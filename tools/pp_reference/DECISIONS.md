@@ -34,9 +34,9 @@ Source citations are to vLLM v0.32.0, as given in pp.md §3.3; `scheduler.py` is
 - **D6. Timestamp phases.** Each timestamp runs, in order:
   1. Complete: hop and compute completions, retirements and commits.
   2. Settle: timeouts, then arrivals.
-  3. Start: engine loop, then stage-0 computes and hops.
+  3. Start: engine loop, then stage-0 computes, receiver computes whose inbound hop completed, and hops.
 
-  This repeats while zero-duration completions remain at that timestamp (§6.2).
+  This repeats while zero-duration completions remain at that timestamp (§6.2). *Superseded (gate review, Dec 5):* a hop completion used to start the receiver's compute inside the complete phase, so with τ = 0 a batch could retire and commit before a cancellation tied at that timestamp. A hop completion now only marks the receiver ready; its compute starts in the start phase, at the same simulation time, after timeouts settle (as the Rust engine does).
 
 ## Engine loop
 

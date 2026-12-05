@@ -105,6 +105,7 @@ fn scheduler(max_num_seqs: u32) -> SchedulerConfig {
         balance_set: None,
         admission: Default::default(),
         handoff_bytes: Default::default(),
+        pipeline: Default::default(),
         enable_prefix_caching: true,
     }
 }
@@ -258,6 +259,10 @@ fn releases(spec: &[(f64, u32, u32)], t_end: f64) -> Vec<Release> {
 
 struct Fx {
     pp: Option<PpRoleSpec>,
+    /// PP package 3: stage-event timing of the PP pool (chunked prefill on).
+    pp_timing: Option<inference_lab::simulation::PpTiming>,
+    /// The PP pool's fixed full traversal per batch, seconds (default 1).
+    pp_traversal_s: f64,
     fleet: Vec<FleetEntry>,
     events: Vec<PoolEvent>,
     unsorted_events: bool,
@@ -297,6 +302,8 @@ impl Default for Fx {
     fn default() -> Self {
         Fx {
             pp: None,
+            pp_timing: None,
+            pp_traversal_s: 1.0,
             fleet: vec![active(Market::Spot), active(Market::Spot)],
             events: Vec::new(),
             unsorted_events: false,
@@ -349,11 +356,11 @@ fn standby(m: Market) -> FleetEntry {
 }
 
 #[derive(Debug)]
-struct PpFixedStep;
+struct PpFixedStep(f64);
 
 impl inference_lab::compute::StepPricer for PpFixedStep {
     fn step_time_s(&self, _: &[inference_lab::compute::RankBatch]) -> Result<f64, String> {
-        Ok(1.0)
+        Ok(self.0)
     }
 }
 
@@ -364,8 +371,15 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
     let topology = if let Some(pp) = &fx.pp {
         let width = pp.stages.len() as u32;
         let mut cluster = cluster_nic(n_active / width, Some(fx.net.map_or((1e9, 1e9), |(t, ip, _)| (t, ip))));
-        cluster.pricer = Some(Arc::new(PpFixedStep));
-        Topology::aggregated_pp(cluster, model(), sched, width)
+        cluster.pricer = Some(Arc::new(PpFixedStep(fx.pp_traversal_s)));
+        match fx.pp_timing.clone() {
+            Some(timing) => {
+                sched.enable_chunked_prefill = true;
+                Topology::aggregated_pp(cluster, model(), sched, width)
+                    .and_then(|t| t.with_pp_timing(0, timing))
+            }
+            None => Topology::aggregated_pp(cluster, model(), sched, width),
+        }
     } else {
         let cluster = if fx.nic_handoff {
             cluster_nic_h(n_active, fx.net.map(|(t, ip, _)| (t, ip)), true)
@@ -2974,6 +2988,167 @@ mod pp_tests {
         assert!(queued.release_t + f64::from(queued.obs.first_sched_s().unwrap()) > 1.0,
                 "the queued request started on the old execution");
         d
+    }
+
+    // ---- PP package 3: stage-event timing through Driver::run (pp.md §8.4).
+
+    /// P = 2 stage timing: τ = 0.5 (the fixed 1 s traversal split in two), no hop latency,
+    /// 1 MB per row eager: a 64-token prompt sends 64 MB per hop.
+    fn staged() -> inference_lab::simulation::PpTiming {
+        inference_lab::simulation::PpTiming {
+            stages: 2,
+            depth: 2,
+            hop_latency_s: 0.0,
+            hop_flow_cap: None,
+            hop_protocol: None,
+            wire_bytes_per_row: 1_000_000,
+            graph_mode: inference_lab::config::CudaGraphMode::None,
+            capture_sizes: Vec::new(),
+        }
+    }
+
+    /// One 64-token prompt on a staged P = 2 replica launched at t = 0 (so its NICs get the
+    /// burst schedule) whose NICs drop from 1e9 to 1e8 B/s at `burst_s` after launch; `kill` =
+    /// a zero-lead kill of member 1 at that time.
+    fn nic_tie(burst_s: f64, kill: bool) -> (Driver, Arc<Mutex<PpLog>>) {
+        staged_tie(1.0, burst_s, kill.then_some(burst_s))
+    }
+
+    /// [`nic_tie`] with traversal `traversal_s` and an optional zero-lead kill of member 1 at
+    /// `kill_at`, the stage-event trace on.
+    fn staged_tie(traversal_s: f64, burst_s: f64, kill_at: Option<f64>) -> (Driver, Arc<Mutex<PpLog>>) {
+        let kill = kill_at.is_some();
+        let mut fx = fixtures(2);
+        fx.fleet.clear();
+        fx.pp_timing = Some(staged());
+        fx.pp_traversal_s = traversal_s;
+        fx.net = Some((1e9, 1e9, 1e12));
+        fx.nic_burst = Some(NicBurst { burst_bytes_per_s: 1e9, baseline_bytes_per_s: 1e8, burst_s });
+        fx.reqs = vec![(0.0, 64, 1)];
+        let create = plan(ReplicaTarget::New, vec![launch(), launch()]);
+        let kills: Vec<(u64, Time, &[u64], f64)> =
+            kill_at.map(|t| (2, t, &[1u64][..], 0.0)).into_iter().collect();
+        let (mut d, log) = scenario(
+            fx, kill.then_some(ReplaceAt::Kill), &kills, vec![(0.0, Command::Plans(vec![create]))],
+        );
+        d.engine.enable_pp_trace();
+        let out = d.run().unwrap().driver;
+        (out, log)
+    }
+
+    /// The submission time of the prompt's batch on the new replica (the burst never ends).
+    fn staged_submit_t() -> f64 {
+        let (d, _) = nic_tie(1e6, false);
+        assert_no_dup_or_loss(&d);
+        let r = &d.requests()[0];
+        let t = r.obs.first_submit_t().unwrap();
+        // Burst-rate hop: 64e6 / 1e9.
+        assert!((r.first_commit_t.unwrap() - (t + 0.5 + 0.064 + 0.5)).abs() < 1e-9);
+        t
+    }
+
+    #[test]
+    fn pp_hop_tied_with_nic_cap_starts_at_the_baseline_rate() {
+        // Stage 0 computes [t0, t0 + 0.5); the burst ends exactly then, as the hop becomes
+        // ready: the cap change applies first and the hop runs 64e6 / 1e8 = 0.64 s.
+        let t0 = staged_submit_t();
+        let (d, _) = nic_tie(t0 + 0.5, false);
+        assert_no_dup_or_loss(&d);
+        assert!(d.trace.iter().any(|s| s == "nic_cap:0"), "{:?}", d.trace);
+        let t = d.requests()[0].first_commit_t.unwrap();
+        assert!((t - (t0 + 0.5 + 0.64 + 0.5)).abs() < 1e-9, "{t} {t0}");
+    }
+
+    #[test]
+    fn pp_hop_started_before_the_nic_cap_keeps_its_rate() {
+        // The hop starts at t0 + 0.5 at 1e9 B/s (0.064 s); the drop 0.02 s later leaves it.
+        let t0 = staged_submit_t();
+        let (d, _) = nic_tie(t0 + 0.52, false);
+        assert_no_dup_or_loss(&d);
+        assert!(d.trace.iter().any(|s| s == "nic_cap:0"), "{:?}", d.trace);
+        let t = d.requests()[0].first_commit_t.unwrap();
+        assert!((t - (t0 + 0.5 + 0.064 + 0.5)).abs() < 1e-9, "{t} {t0}");
+    }
+
+    #[test]
+    fn pp_member_kill_with_a_private_partial_block_replays_cleanly() {
+        // Codex review 2, item 1: an 8200-token hashed prompt chunks at 8192, so its second
+        // chunk leaves block 512 partial (private) in flight when member 1 dies. The
+        // resubmitted request re-prefills on the replacement with no stale private count.
+        let t0 = staged_submit_t();
+        let mut fx = fixtures(2);
+        fx.fleet.clear();
+        fx.pp_timing = Some(staged());
+        fx.net = Some((1e9, 1e9, 1e12));
+        fx.nic_burst = Some(NicBurst { burst_bytes_per_s: 1e9, baseline_bytes_per_s: 1e8, burst_s: 1e6 });
+        fx.reqs = vec![(0.0, 8200, 2)];
+        let create = plan(ReplicaTarget::New, vec![launch(), launch()]);
+        let kills: Vec<(u64, Time, &[u64], f64)> = vec![(2, t0 + 0.25, &[1u64][..], 0.0)];
+        let (d, log) = scenario(
+            fx, Some(ReplaceAt::Kill), &kills, vec![(0.0, Command::Plans(vec![create]))],
+        );
+        let d = d.run().unwrap().driver;
+        assert_no_dup_or_loss(&d);
+        assert_eq!(log.lock().unwrap().failure.len(), 1);
+        let r = &d.requests()[0];
+        assert!(r.attempts >= 1 && r.first_commit_t.unwrap() > t0 + 1.0, "{:?}", r.first_commit_t);
+        // Every live member's KV is whole again: the replay held and returned exactly its blocks.
+        let free: Vec<u64> = (0..64).filter_map(|w| d.engine.worker_free_blocks(WorkerId(w))).collect();
+        assert!(!free.is_empty() && free.iter().all(|&f| f == 2048), "{free:?}");
+    }
+
+    #[test]
+    fn pp_kill_tied_with_hop_readiness_starts_no_hop_and_replays() {
+        // Member 1 dies as stage 0 finishes: the killed execution starts no hop and never
+        // commits; the request completes once, on the replacement execution.
+        let t0 = staged_submit_t();
+        let (d, log) = nic_tie(t0 + 0.5, true);
+        assert_no_dup_or_loss(&d);
+        let log = log.lock().unwrap();
+        assert_eq!(log.failure[0].0, t0 + 0.5);
+        assert_eq!(log.failure[0].1.failed_execution, Some(key(0)));
+        let r = &d.requests()[0];
+        assert!(r.first_commit_t.unwrap() > t0 + 1.64, "{:?}", r.first_commit_t);
+        assert!(r.attempts >= 1);
+    }
+
+    #[test]
+    fn pp_zero_compute_hop_completion_tied_with_kill_commits_nothing_on_the_old_execution() {
+        // τ = 0 and a 0.064 s hop (64e6 B at 1e9 B/s): the old execution's hop finishes at
+        // t0 + 0.064, exactly when member 1 dies. The stage-1 compute start is an intent
+        // released after the kill settles: it never starts and nothing commits at t.
+        let (probe, _) = staged_tie(0.0, 1e6, None);
+        assert_no_dup_or_loss(&probe);
+        let r = &probe.requests()[0];
+        let t0 = r.obs.first_submit_t().unwrap();
+        let t = t0 + 0.064;
+        assert!((r.first_commit_t.unwrap() - t).abs() < 1e-9, "{:?} {t0}", r.first_commit_t);
+
+        let (mut d, log) = staged_tie(0.0, 1e6, Some(t));
+        assert_no_dup_or_loss(&d);
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.failure[0].0, t);
+            assert_eq!(log.failure[0].1.failed_execution, Some(key(0)));
+        }
+        let trace = d.engine.take_pp_trace().unwrap();
+        let old = trace.batches[0].worker_id;
+        let first = &trace.batches[0];
+        assert_eq!(first.submit, t0);
+        assert_eq!(first.hops.len(), 1);
+        assert_eq!(first.hops[0].end, Some(t), "{first:?}");
+        for b in trace.batches.iter().filter(|b| b.worker_id == old) {
+            assert!(b.retire.is_none(), "old execution retired {b:?}");
+            assert!(b.computes.iter().all(|c| c.stage == 0), "stage 1 computed {b:?}");
+        }
+        // The only commit is on the replacement execution, after the kill.
+        assert_eq!(trace.requests.len(), 1);
+        let times = &trace.requests.values().next().unwrap().token_times;
+        assert_eq!(times.len(), 1, "{times:?}");
+        assert!(times[0] > t);
+        assert!(trace.batches.iter().any(|b| b.worker_id != old && b.retire == Some(times[0])));
+        let r = &d.requests()[0];
+        assert!(r.first_commit_t.unwrap() > t && r.attempts >= 1);
     }
 
     #[test]

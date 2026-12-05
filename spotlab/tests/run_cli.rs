@@ -706,3 +706,185 @@ fn availability_params_and_opf_keys_in_manifest() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// PP package 3: a configured aggregated PP2 role (TP8 per stage on p5.48xlarge) runs end to
+/// end with its `[roles.aggregated.pp]` layout check, and its stage timing is identical in a
+/// failure-free run and an eviction-mode run with no events (pp.md §6.7 package 3).
+fn pp2_config(dir: &Path, mode: &str) -> PathBuf {
+    use inference_lab::config::{ModelSpec, PpLayout, PpLayoutInputs, PpModelInputs, Precision};
+    let cfg = config_env(dir, "vllm_restart", "process = { name = \"none\" }");
+    let model: ModelSpec = toml::from_str(
+        &std::fs::read_to_string(repo().join("catalog/models/llama-3.1-8b-instruct.toml")).unwrap(),
+    )
+    .unwrap();
+    // p5.48xlarge: 80 GiB per GPU (hardware = "auto" takes it from the provider catalog).
+    let layout = PpLayout::resolve(
+        &model,
+        PpLayoutInputs {
+            model: PpModelInputs {
+                vocab_size: 128_256,
+                tie_word_embeddings: false,
+                embedding_precision: Precision::Bf16,
+            },
+            stages: 2,
+            tp: 8,
+            ep: 1,
+            hbm_bytes: 80 << 30,
+            gpu_memory_utilization: 0.9,
+            workspace_bytes: 2_000_000_000,
+            block_size: 64,
+            max_model_len: model.max_seq_len,
+        },
+    )
+    .unwrap();
+    let list = |v: Vec<u64>| v.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+    let table = format!(
+        "\n[roles.aggregated.pp]\nstage_layers = [16, 16]\nvocab_size = 128256\n\
+         tie_word_embeddings = false\nembedding_precision = \"bf16\"\nhbm_bytes = 85899345920\n\
+         gpu_memory_utilization = 0.9\nworkspace_bytes = 2000000000\n[roles.aggregated.pp.expect]\nkv_heads_per_rank = 1\n\
+         kv_head_copies = 1\nweight_bytes_per_rank = [{}]\nkv_bytes_per_block_per_rank = [{}]\n\
+         kv_blocks = {}\n",
+        list(layout.stages.iter().map(|s| s.weight_bytes_per_rank.round() as u64).collect()),
+        list(layout.stages.iter().map(|s| s.kv_bytes_per_block_per_rank.round() as u64).collect()),
+        layout.blocks,
+    );
+    let text = std::fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("mode = \"long_horizon\"", &format!("mode = {mode:?}"))
+        .replace("hardware = \"h100\"", "hardware = \"auto\"")
+        .replace("kv_blocks = 20000", &format!("kv_blocks = {}", layout.blocks))
+        .replace("tp = 4\n", "tp = 8\npp = 2\nmulti_instance = \"pp\"\n")
+        .replace("replicas = 4\n", "replicas = 2\n")
+        + &table;
+    std::fs::write(&cfg, text).unwrap();
+    cfg
+}
+
+#[test]
+fn cli_pp2_stage_timing_is_identical_failure_free_and_eviction_mode() {
+    let mut summaries = Vec::new();
+    for mode in ["failure_free", "long_horizon"] {
+        let dir = tmp(&format!("pp2-{mode}"));
+        let cfg = pp2_config(&dir, mode);
+        let out = dir.join("out");
+        let output = Command::new(env!("CARGO_BIN_EXE_spotlab-run")).arg(&cfg).arg(&out).output().unwrap();
+        assert!(output.status.success(), "{mode}: {}", String::from_utf8_lossy(&output.stderr));
+        let m = json(&out.join("manifest.json"));
+        let pp = &m["components"]["engine"][0]["pp"];
+        assert_eq!(pp["stage_layers"], serde_json::json!([16, 16]), "{m:#}");
+        assert!(pp["timing"]["model"].as_str().unwrap().starts_with("equal-stage split"));
+        assert_eq!(pp["timing"]["hop_protocol"], "rdma");
+        assert_eq!(pp["timing"]["queue_depth"], 2);
+        assert!(pp["timing"]["tp_allgather"].as_str().unwrap().contains("omitted"));
+        let s = json(&out.join("summary.json"));
+        assert_eq!(s["n_counted"], 60, "{mode}");
+        summaries.push(s);
+        if std::env::var_os("SPOTLAB_KEEP").is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+    for h in ["ttft", "e2e", "tpot"] {
+        assert_eq!(summaries[0]["hist"][h], summaries[1]["hist"][h], "{h} differs between modes");
+    }
+}
+
+#[test]
+fn cli_pp2_analytic_traversal_labels_timing_and_writes_the_gate_trace() {
+    let dir = tmp("pp2-analytic");
+    let cfg = pp2_config(&dir, "failure_free");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, text + "\n[engine.scheduler.pipeline]\nanalytic_traversal_s = 0.05\n").unwrap();
+    let out = dir.join("out");
+    let trace = dir.join("trace.jsonl");
+    let output = Command::new(env!("CARGO_BIN_EXE_spotlab-run"))
+        .env("SPOTLAB_PP_TRACE", &trace)
+        .arg(&cfg)
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let m = json(&out.join("manifest.json"));
+    assert_eq!(m["timing_model"], "analytic", "{m:#}");
+    let pp = &m["components"]["engine"][0]["pp"];
+    assert!(pp["timing"]["traversal"]["source"].as_str().unwrap().starts_with("analytic"));
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&trace)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let meta = &lines[0];
+    assert_eq!(meta["kind"], "meta");
+    assert_eq!((meta["P"].as_u64(), meta["Q"].as_u64()), (Some(2), Some(2)));
+    let budgets = &meta["budgets"];
+    assert_eq!(budgets["max_num_batched_tokens"], 8192);
+    assert_eq!(budgets["max_num_scheduled_tokens"], 8192);
+    assert!(budgets["long_prefill_token_threshold"].is_u64() && budgets["max_num_seqs"].is_u64());
+    let batch = lines.iter().find(|l| l["kind"] == "batch").unwrap();
+    assert!((batch["tau"].as_f64().unwrap() - 0.025).abs() < 1e-12);
+    let compute = batch["compute"].as_array().unwrap();
+    assert_eq!(compute.len(), 2);
+    for c in compute {
+        let (s, e) = (c[0].as_f64().unwrap(), c[1].as_f64().unwrap());
+        assert!((e - s - 0.025).abs() < 1e-9, "{c}");
+    }
+    let req = lines.iter().find(|l| l["kind"] == "request").unwrap();
+    assert!(req["prompt"].as_u64().unwrap() > 0 && req["output_target"].as_u64().unwrap() > 0);
+    assert_eq!(req["token_times"].as_array().unwrap().len() as u64, req["output_target"].as_u64().unwrap());
+    if std::env::var_os("SPOTLAB_KEEP").is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn cli_pp2_rejects_a_layout_that_does_not_match_expect() {
+    let dir = tmp("pp2-expect");
+    let cfg = pp2_config(&dir, "failure_free");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    // The planner's expect is off by one block (and [engine].kv_blocks follows it).
+    let blocks: u64 = text.lines().find_map(|l| l.strip_prefix("kv_blocks = ")).unwrap().parse().unwrap();
+    std::fs::write(&cfg, text.replace(&format!("kv_blocks = {blocks}"), &format!("kv_blocks = {}", blocks + 1))).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_spotlab-run")).arg(&cfg).arg(dir.join("out")).output().unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{err}");
+    assert!(err.contains("expect does not match the recomputed PP layout"), "{err}");
+    // A PP width > 1 without the table is rejected at parse.
+    let bare = text.split("\n[roles.aggregated.pp]").next().unwrap().to_string();
+    let err = spotlab::driver::config::RunConfig::from_toml_str(&bare)
+        .map(|_| ())
+        .unwrap_err();
+    assert!(err.contains("requires [roles.aggregated.pp]"), "{err}");
+    // A PP table for a role the run does not have is rejected (it would only change ids).
+    let pp = text.split("\n[roles.aggregated.pp]").nth(1).unwrap();
+    let stray = format!("{text}\n[roles.decode.pp]{}", pp.replace("[roles.aggregated.pp.expect]", "[roles.decode.pp.expect]"));
+    let err = spotlab::driver::config::RunConfig::from_toml_str(&stray)
+        .map(|_| ())
+        .unwrap_err();
+    assert!(err.contains("[roles.decode.pp]: no role decode"), "{err}");
+}
+
+#[test]
+fn cli_ff_mode_rejects_pipeline_parallelism() {
+    let dir = tmp("ff-pp");
+    let base = "workload = \"w.jsonl\"\nmodel = \"m.toml\"\nhardware = \"h100\"\nkv_blocks = 100\n\
+                spec = \"s.bin\"\nsystems = \"sys\"\n[scheduler]\nmax_num_batched_tokens = 8192\n\
+                max_num_seqs = 64\nblock_size = 64\npolicy = \"fcfs\"\nenable_chunked_prefill = true\n";
+    for extra in [
+        "[scheduler.pipeline]\ncudagraph_mode = \"none\"\n",
+        "[roles.aggregated.pp]\nstage_layers = [16, 16]\nvocab_size = 128256\nhbm_bytes = 85899345920\n\
+         gpu_memory_utilization = 0.9\nworkspace_bytes = 2000000000\n[roles.aggregated.pp.expect]\n\
+         kv_heads_per_rank = 1\nkv_head_copies = 1\nweight_bytes_per_rank = [1, 1]\n\
+         kv_bytes_per_block_per_rank = [1, 1]\nkv_blocks = 100\n",
+    ] {
+        let cfg = dir.join("ff.toml");
+        std::fs::write(&cfg, format!("{base}{extra}")).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_spotlab-run"))
+            .args(["--mode", "ff"])
+            .arg(&cfg)
+            .arg(dir.join("out"))
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{err}");
+        assert!(err.contains("--mode ff does not run pipeline parallelism"), "{err}");
+    }
+}

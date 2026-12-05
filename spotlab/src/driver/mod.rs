@@ -84,7 +84,7 @@ use ctx::{Action, DriverCtx};
 use instances::{EndKind, Inst, NewInst, Replica, Slots, Stage};
 use observe::{ActionRow, MigInfo, Observer};
 use pp::{PpMemberKey, PpState};
-pub use pp::{PpReload, PpRoleSpec};
+pub use pp::{write_pp_trace, PpReload, PpRoleSpec, PP_TRACE_ENV};
 
 /// `f64` ordered by `total_cmp` (schemas §0.1), for BTreeMap keys.
 #[derive(Clone, Copy, Debug)]
@@ -998,12 +998,16 @@ impl Driver {
             return true;
         }
         let base = self.tail_end();
+        // SPOTLAB: PP package 3. A cancelled request's batches still occupy compute and hops
+        // (pp.md §3.3 A5): run their stage events to retirement first.
+        let pp_busy = self.engine.pp_batches_in_flight();
         match self.workload {
-            Workload::Sessions(_) => t_next > base.max(p.t_end + p.t_sess_max),
+            Workload::Sessions(_) => t_next > base.max(p.t_end + p.t_sess_max) && !pp_busy,
             Workload::Open(_) => {
                 t_next > base
                     && self.counted_unresolved == 0
                     && self.source_peek().is_none_or(|s| s >= p.t_end)
+                    && !pp_busy
             }
         }
     }
@@ -1059,6 +1063,12 @@ impl Driver {
         }
         let sim_end = spotlab_core::max_time(self.now, self.tail_end());
         self.obs_finish(sim_end);
+        // SPOTLAB: PP package 3. Debug/gate trace of the stage-event engine.
+        if let Some(path) = std::env::var_os(PP_TRACE_ENV) {
+            if let Some(trace) = self.engine.take_pp_trace() {
+                pp::write_pp_trace(&trace, std::path::Path::new(&path))?;
+            }
+        }
         Ok(RunOutput {
             driver: self,
             sim_end,

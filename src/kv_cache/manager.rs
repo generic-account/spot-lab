@@ -206,6 +206,13 @@ pub struct KVCacheManager {
     /// Enable prefix caching.
     enable_prefix_caching: bool,
 
+    /// SPOTLAB: PP (pp.md §3.3 A4). Hash and publish only content blocks
+    /// that are full at the scheduled frontier, as vLLM's `allocate_slots`
+    /// caches `min(computed + scheduled, num_tokens)` positions' full blocks;
+    /// a partial block stays private until full. Off (the PP1 behavior)
+    /// unless a pipelined scheduler turns it on.
+    full_blocks_only: bool,
+
     /// The pool's KV memory beyond HBM and this worker's id in it, when the
     /// deployment has tiers. Lookups, demotion and promotion transfers go
     /// through it; `None` = HBM only.
@@ -324,6 +331,7 @@ impl KVCacheManager {
             radix: Arc::new(Mutex::new(radix)),
             worker: 0,
             enable_prefix_caching,
+            full_blocks_only: false,
             memory: None,
             leader_active_tiers: HashMap::new(),
             leader_sources: HashMap::new(),
@@ -612,11 +620,56 @@ impl KVCacheManager {
     fn content_hold_of(&self, request: &Request) -> (u32, u32) {
         let held = request.kv_blocks.len() as u32;
         let in_path = if self.enable_prefix_caching {
-            held.min(request.prompt_block_hashes.len() as u32)
+            let hashed = held.min(request.prompt_block_hashes.len() as u32);
+            debug_assert!(request.kv_private <= hashed, "stale kv_private");
+            hashed.saturating_sub(request.kv_private)
         } else {
             0
         };
         (in_path, held - in_path)
+    }
+
+    /// SPOTLAB: PP. Publish only full content blocks (see `full_blocks_only`).
+    pub(crate) fn set_full_blocks_only(&mut self, on: bool) {
+        self.full_blocks_only = on;
+    }
+
+    /// SPOTLAB: PP (A4). Path blocks in `[held, target)` this request
+    /// computed itself (at or past its admission hits) that resolve to a
+    /// block another request holds live. vLLM V1 caches such a block as a
+    /// duplicate and both physical allocations stay in use, so the request
+    /// takes one anonymous block per duplicate. Legacy and PP1: none.
+    fn pp_dup_blocks(&self, r: &Radix, path: &Path, held: u32, target: u32, cached_tokens: u32) -> u32 {
+        if !self.full_blocks_only {
+            return 0;
+        }
+        let lo = held.max(cached_tokens / self.block_size.max(1));
+        let hi = target.min(path.blocks);
+        if lo >= hi {
+            return 0;
+        }
+        let (fresh, hits_on_free) = r.acquire_cost(self.worker, path, lo, hi);
+        (hi - lo).saturating_sub(fresh + hits_on_free)
+    }
+
+    /// For `request` grown to `total_tokens`: its in-path block target and
+    /// the private blocks within the hashed range beyond it.
+    fn path_target(&self, request: &Request, total_tokens: u32, in_path_held: u32) -> (u32, u32) {
+        let held_total = request.kv_blocks.len() as u32;
+        let hashed = if self.enable_prefix_caching {
+            request.prompt_block_hashes.len() as u32
+        } else {
+            0
+        };
+        let in_hashed = (self.content_blocks_for_tokens(total_tokens) as u32)
+            .max(held_total)
+            .min(hashed);
+        let in_path = if self.full_blocks_only {
+            in_hashed.min((total_tokens / self.block_size.max(1)).max(in_path_held))
+        } else {
+            in_hashed
+        };
+        (in_path, in_hashed - in_path)
     }
 
     /// Materialise `[0, upto)` into the request's reusable path buffer from
@@ -647,16 +700,25 @@ impl KVCacheManager {
     /// This is the check `allocate_blocks` applies; the scheduler uses it
     /// before admitting a request without mutating anything.
     pub fn can_grow_to(&self, request: &Request, total_tokens: u32) -> bool {
+        self.can_grow_to_cached(request, total_tokens, request.num_cached_tokens)
+    }
+
+    /// [`Self::can_grow_to`] for a request about to be admitted with
+    /// `cached_tokens` prefix hits (PP: the duplicate count depends on it).
+    pub(crate) fn can_grow_to_cached(
+        &self,
+        request: &Request,
+        total_tokens: u32,
+        cached_tokens: u32,
+    ) -> bool {
         let content_target = self.content_blocks_for_tokens(total_tokens) as u32;
         let (in_path_held, anon_held) = self.content_hold_of(request);
-        let hashed = if self.enable_prefix_caching {
-            request.prompt_block_hashes.len() as u32
-        } else {
-            0
-        };
         let held_total = request.kv_blocks.len() as u32;
-        let in_path_target = content_target.max(held_total).min(hashed);
-        let anon_new = (content_target.max(held_total) - in_path_target).saturating_sub(anon_held);
+        let (in_path_target, _) = self.path_target(request, total_tokens, in_path_held);
+        let anon_target = content_target.max(held_total) - in_path_target;
+        let anon_new = anon_target.saturating_sub(anon_held);
+        // Private blocks that fill and join the path free their anonymous block.
+        let anon_freed = anon_held.saturating_sub(anon_target);
         let aux_new = self.aux_blocks_needed(request, total_tokens) as u32;
         let mut r = self.radix.lock().unwrap();
         let path = if in_path_target > 0 {
@@ -667,7 +729,9 @@ impl KVCacheManager {
         // Path blocks not yet in the tree are fresh too.
         let missing = in_path_target.saturating_sub(path.blocks);
         let (fresh, hits_on_free) = r.acquire_cost(self.worker, &path, in_path_held, path.blocks);
-        let needed = fresh + hits_on_free + missing + anon_new + aux_new;
+        let dup = self.pp_dup_blocks(&r, &path, in_path_held, in_path_target, cached_tokens);
+        let needed =
+            (fresh + hits_on_free + missing + anon_new + aux_new + dup).saturating_sub(anon_freed);
         let fits = r.free_blocks(self.worker) >= needed;
         if !fits {
             r.note_pin_stall(self.worker, needed);
@@ -707,20 +771,18 @@ impl KVCacheManager {
         let content_target = self.content_blocks_for_tokens(total_tokens) as u32;
         let (in_path_held, anon_held) = self.content_hold_of(request);
         let held_total = request.kv_blocks.len() as u32;
-        let hashed = if self.enable_prefix_caching {
-            request.prompt_block_hashes.len() as u32
-        } else {
-            0
-        };
-        let in_path_target = content_target.max(held_total).min(hashed);
+        let (in_path_target, private) = self.path_target(request, total_tokens, in_path_held);
         let anon_target = content_target.max(held_total) - in_path_target;
         let anon_new = anon_target.saturating_sub(anon_held);
+        // SPOTLAB: PP (A4). Private blocks that filled: their anonymous
+        // block is returned and the full block joins the hashed path.
+        let anon_freed = anon_held.saturating_sub(anon_target);
         let aux_new = if reserve {
             0
         } else {
             self.aux_blocks_needed(request, total_tokens) as u32
         };
-        if content_target <= held_total && aux_new == 0 {
+        if content_target <= held_total && aux_new == 0 && anon_freed == 0 {
             return Some(0);
         }
         let leader = if reserve {
@@ -730,6 +792,9 @@ impl KVCacheManager {
         };
 
         let mut r = self.radix.lock().unwrap();
+        if anon_freed > 0 {
+            r.release(self.worker, &Path::default(), 0, anon_freed);
+        }
         if in_path_target > 0 {
             let hashes = &request.prompt_block_hashes[..in_path_target as usize];
             let from_leaf = request.kv_leaf.is_some_and(|leaf| {
@@ -754,16 +819,35 @@ impl KVCacheManager {
             request.kv_path.segs.clear();
             request.kv_path.blocks = 0;
         }
+        let dup = if reserve {
+            0
+        } else {
+            self.pp_dup_blocks(
+                &r,
+                &request.kv_path,
+                in_path_held,
+                in_path_target,
+                request.num_cached_tokens,
+            )
+        };
         let got = r.acquire(
             self.worker,
             &request.kv_path,
             in_path_held,
             in_path_target,
-            anon_new + aux_new,
+            anon_new + aux_new + dup,
             publish,
             leader.as_deref(),
             false,
-        )?;
+        );
+        let Some(got) = got else {
+            if anon_freed > 0 {
+                // Undo the release: reacquire the anonymous blocks it freed.
+                let back = r.acquire(self.worker, &Path::default(), 0, 0, anon_freed, true, None, false);
+                debug_assert!(back.is_some(), "re-acquiring just-released blocks");
+            }
+            return None;
+        };
         request.kv_leaf = request.kv_path.segs.last().map(|seg| KvLeaf {
             node: seg.node,
             blocks: request.kv_path.blocks,
@@ -777,6 +861,8 @@ impl KVCacheManager {
         drop(r);
         let content_added = content_target.saturating_sub(held_total);
         request.kv_blocks.extend(content_added);
+        request.kv_private = private;
+        request.kv_dup += dup;
         request.aux_blocks.extend(aux_new);
         self.bytes_written += got.fresh_blocks as u64 * self.bytes_per_block;
         self.bytes_touched += (got.fresh_blocks + got.hits_on_free) as u64 * self.bytes_per_block;
@@ -846,11 +932,13 @@ impl KVCacheManager {
     /// before its beginning and what survives is always a prefix.
     pub fn free_request(&mut self, request: &mut Request) {
         let (in_path, anon) = self.content_hold_of(request);
-        let aux = request.aux_blocks.len() as u32;
+        let aux = request.aux_blocks.len() as u32 + request.kv_dup;
         request.kv_blocks.clear();
         request.aux_blocks.clear();
+        request.kv_dup = 0;
         if in_path + anon + aux == 0 {
             request.kv_leaf = None;
+            request.kv_private = 0;
             return;
         }
         let mut r = self.radix.lock().unwrap();
@@ -864,6 +952,7 @@ impl KVCacheManager {
         }
         r.release(self.worker, &request.kv_path, in_path, anon + aux);
         request.kv_leaf = None;
+        request.kv_private = 0;
     }
 
     /// KV bytes written into HBM so far (every fresh block allocation).
@@ -930,8 +1019,15 @@ impl KVCacheManager {
         // computed) can be served from the cache at admission: blocks
         // beyond it — a session's future output — must not be looked up,
         // or a request could park to promote what it can never use.
-        let usable = ((request.num_prompt_tokens.saturating_sub(1) / self.block_size.max(1))
-            as usize)
+        // SPOTLAB: PP (A4). With P > 1 the bound is every known token short
+        // of the last (prompt plus surviving output, vLLM's num_tokens − 1):
+        // a preempted request's full output blocks are hashed and hit.
+        let known = if self.full_blocks_only {
+            request.num_prompt_tokens + request.num_output_tokens
+        } else {
+            request.num_prompt_tokens
+        };
+        let usable = ((known.saturating_sub(1) / self.block_size.max(1)) as usize)
             .min(request.prompt_block_hashes.len());
         let r = self.radix.lock().unwrap();
         let lk = r.lookup(self.worker, &request.prompt_block_hashes[..usable]);

@@ -302,6 +302,11 @@ def enumerate_shapes(spec: dict, ctx: Context, variants: Sequence[str], profiles
                         # One replica needs P instances: a static per-shape bound (pp.md §7).
                         res.reasons.append(f"pp_exceeds_max_instances:{rc.pp}>{int(s['max_instances'])}")
                         res.ok = False
+                    if rc.is_pp and role != "aggregated":
+                        # P/D with a PP role: spotlab-run rejects it until PP package 4, so it is
+                        # never sized or run (pp.md §7).
+                        res.reasons.append("pp_pd_unsupported:package4")
+                        res.ok = False
                     out.append(Shape(role, rc, k, res))
     return out
 
@@ -365,8 +370,9 @@ def apply_dominance(shapes: List[Shape], spec: dict, types: Dict[str, C.Instance
 
 # Resolved [timing] / [network] inputs that change PP stage timing or hops (pp.md §3.2, §5, §7).
 PP_TIMING_KEYS = ("cudagraph_mode", "cudagraph_capture_sizes", "max_num_scheduled_tokens", "chunk_size",
-                  "pp_workspace_gb")
-PP_NETWORK_KEYS = ("parallel_streams", "burst_s", "transport_efficiency", "sharing")
+                  "pp_workspace_gb", "analytic_traversal_s")
+PP_NETWORK_KEYS = ("parallel_streams", "burst_s", "transport_efficiency", "sharing", "pp_hop_latency_us",
+                   "pp_hop_streams")
 
 
 def pp_dominance_extra(spec: dict, s: Shape) -> str:

@@ -29,6 +29,14 @@ from typing import List, Optional, Tuple
 from .catalog import BYTES_PER, ILModel
 
 DEFAULT_WORKSPACE_GB = 2.0  # pp.md §4 worked numbers [U, swept]: [timing].pp_workspace_gb
+# Embedding / lm_head storage precisions a PP layout accepts (whole-byte, unscaled formats).
+EMBEDDING_PRECISIONS = ("bf16", "fp16", "fp8")
+
+
+def workspace_bytes_of(gb: float) -> int:
+    """The integer per-rank workspace written to ``[roles.<role>.pp].workspace_bytes``; the
+    planner sizes from this same integer so Rust recomputes identical block counts."""
+    return int(round(float(gb) * 1e9))
 
 
 def stage_layers(n_layers: int, pp: int) -> List[int]:
@@ -72,8 +80,8 @@ class PPInputs:
         if not isinstance(t, dict) or "vocab_size" not in t:
             return None
         prec = str(t.get("embedding_precision", "bf16"))
-        if prec not in BYTES_PER:
-            raise ValueError(f"registry pp.embedding_precision {prec!r}: one of {sorted(BYTES_PER)}")
+        if prec not in EMBEDDING_PRECISIONS:
+            raise ValueError(f"registry pp.embedding_precision {prec!r}: one of {list(EMBEDDING_PRECISIONS)}")
         return cls(int(t["vocab_size"]), bool(t.get("tie_word_embeddings", False)), prec)
 
 
@@ -95,8 +103,9 @@ class PPLayout:
     kv_heads_per_rank: int
     kv_head_copies: int
     gpu_memory_utilization: float
-    workspace_bytes: float
+    workspace_bytes: int
     inputs: PPInputs
+    hbm_bytes: int = 0  # per GPU, the integer spotlab-run sizes from
     stages: List[StageLayout] = field(default_factory=list)
 
     @property
@@ -121,7 +130,8 @@ class PPLayout:
             "tie_word_embeddings": bool(self.inputs.tie_word_embeddings),
             "embedding_precision": self.inputs.embedding_precision,
             "gpu_memory_utilization": float(self.gpu_memory_utilization),
-            "workspace_bytes": int(round(self.workspace_bytes)),
+            "hbm_bytes": int(self.hbm_bytes),
+            "workspace_bytes": int(self.workspace_bytes),
             "expect": {
                 "kv_heads_per_rank": int(self.kv_heads_per_rank),
                 "kv_head_copies": int(self.kv_head_copies),
@@ -147,10 +157,14 @@ def pp_format_reason(model: ILModel) -> Optional[str]:
     return None
 
 
-def resolve_layout(model: ILModel, inputs: PPInputs, *, tp: int, ep: int, pp: int, hbm_bytes: float,
-                   gpu_memory_utilization: float, workspace_bytes: float, block_size: int,
+def resolve_layout(model: ILModel, inputs: PPInputs, *, tp: int, ep: int, pp: int, hbm_bytes: int,
+                   gpu_memory_utilization: float, workspace_bytes: int, block_size: int,
                    ) -> Tuple[Optional[PPLayout], List[str]]:
-    """Resolve one PP shape's layout; returns (layout or None, rejection reasons)."""
+    """Resolve one PP shape's layout; returns (layout or None, rejection reasons). ``hbm_bytes``
+    (per GPU) and ``workspace_bytes`` are integers: the exact values the run config carries."""
+    if int(hbm_bytes) != hbm_bytes or int(workspace_bytes) != workspace_bytes:
+        raise ValueError("resolve_layout: hbm_bytes and workspace_bytes must be integers")
+    hbm_bytes, workspace_bytes = int(hbm_bytes), int(workspace_bytes)
     reasons: List[str] = []
     why = pp_format_reason(model)
     if why:
@@ -198,5 +212,5 @@ def resolve_layout(model: ILModel, inputs: PPInputs, *, tp: int, ep: int, pp: in
         if free <= 0:
             reasons.append(f"pp_hbm_fit:weights:stage{i}")
     layout = PPLayout(pp, tp, ep, block_size, per_rank_heads, copies, gpu_memory_utilization, workspace_bytes,
-                      inputs, stages)
+                      inputs, stages=stages, hbm_bytes=hbm_bytes)
     return layout, reasons

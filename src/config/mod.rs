@@ -3,6 +3,7 @@ pub mod hardware;
 pub mod memory;
 pub mod model;
 pub mod parallel;
+pub mod pipeline;
 pub mod router;
 pub mod scheduler;
 pub mod speculative;
@@ -23,6 +24,12 @@ pub use model::{
     WeightStream,
 };
 pub use parallel::ParallelConfig;
+pub use pipeline::{
+    default_capture_sizes, pp_layer_partition, transmitted_rows, AnalyticTraversal, CudaGraphMode,
+    PipelineSettings,
+    PpExpect, PpLayout, PpLayoutInputs, PpModelInputs, PpRoleTable, PpStage, BYTE_TOLERANCE,
+    PP_INTERMEDIATE_TENSORS,
+};
 pub use router::RouterConfig;
 pub use scheduler::{AdmissionRule, BalanceSet, HandoffBytes, SchedulerConfig};
 pub use speculative::{
@@ -337,6 +344,7 @@ impl Config {
             balance_set: None,
             admission: Default::default(),
             handoff_bytes: Default::default(),
+            pipeline: Default::default(),
             enable_prefix_caching: true,
         };
         scheduler.set_default_prefill_threshold(model.max_seq_len);
