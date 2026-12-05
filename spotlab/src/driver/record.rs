@@ -271,6 +271,7 @@ impl Driver {
     /// then migrations by delivery time, then partial migrations by abort time. Each group
     /// follows record order.
     pub(super) fn transfer_charges(&self, window: Range<Time>) -> impl Iterator<Item = (Time, f64)> + '_ {
+        let path: PathClass = PathClass::SameZone;
         let loads = self.flows.iter().filter_map(|f| {
             let bytes = match (f.cancelled, f.end) {
                 (true, _) => f.moved.unwrap_or(0),
@@ -284,7 +285,7 @@ impl Driver {
             if !window.contains(&t) {
                 return None;
             }
-            self.provider.transfer.cost_usd(bytes, PathClass::SameZone).map(|cost| (t, cost))
+            self.provider.transfer.cost_usd(bytes, path).map(|cost| (t, cost))
         })
     }
 

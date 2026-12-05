@@ -65,6 +65,7 @@ use inference_lab::simulation::{
 };
 use serde_json::json;
 use inference_lab::simulation::{MigrationAbortReason, MigrationEventKind};
+use spotlab_core::provider::LaunchLocation;
 use spotlab_core::{
     AbortReason, Availability, EnvironmentProcess, EventId, FailKind, FailedInfo, InstanceId,
     LifecycleState, Market, MigrationId, MigrationKind, MigrationReport, OpenLoopSource, Outcome,
@@ -199,7 +200,7 @@ pub struct FleetEntry {
 /// Run parameters the loop needs.
 #[derive(Clone, Debug)]
 pub struct DriverParams {
-    pub zone: String,
+    pub location: LaunchLocation,
     pub t_warm: Time,
     pub t_end: Time,
     pub t_sess_max: Time,
@@ -735,7 +736,7 @@ impl Driver {
         let warm_slots = build::warm_slots(
             fleet,
             |r| self.role_spec(r).map(|s| s.instance_type.clone()),
-            &self.p.zone,
+            &self.p.location,
             h + 1.0,
         )?;
         for (f, ws) in fleet.iter().zip(warm_slots) {

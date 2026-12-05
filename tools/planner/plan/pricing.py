@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 from tools.common.keyhash import keyed_uniform
 
 from ..ids import id_of, rep_seed
-from ..legacy_pricing import read_provider
+from ..catalog import read_provider
 from .common import PlanError, resolve
 
 

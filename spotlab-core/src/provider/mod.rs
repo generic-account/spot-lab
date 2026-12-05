@@ -13,13 +13,13 @@ mod pricing;
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::traits::{BillingRules, NoticeModel, Pricing};
-use crate::types::{DeadlineAction, PathClass};
+use crate::types::{DeadlineAction, Market, PathClass, PoolKey};
 
 pub use billing::AwsLinuxV1;
 pub use notice::LeadMixture;
@@ -31,6 +31,42 @@ pub const PROVIDER_SCHEMA: &str = "provider.v2";
 /// Bytes per billed GB in transfer pricing. AWS bills data transfer per GB where
 /// 1 GB = 2³⁰ bytes.
 pub const BYTES_PER_GB: f64 = 1_073_741_824.0;
+
+/// Location of a whole replica. A run currently uses one zone in its selected provider.
+#[derive(Clone, Debug)]
+pub struct LaunchLocation(String);
+
+impl LaunchLocation {
+    pub fn new(zone: impl Into<String>) -> Self {
+        Self(zone.into())
+    }
+
+    pub fn pool(&self, instance_type: &str, market: Market) -> Result<PoolKey, CoreError> {
+        PoolKey::new(instance_type, self.0.clone(), market)
+    }
+}
+
+/// Accelerator bindings shared with the planner. Timing and scheduler selections are emitted
+/// by the planner; Rust uses the IL preset when resolving `hardware = "auto"`.
+#[derive(Debug, Deserialize)]
+pub struct AcceleratorBinding {
+    pub il_hardware: String,
+    pub aisim_system: String,
+    pub batch_tier: BTreeMap<String, String>,
+}
+
+pub fn accelerator_binding(gpu: &str) -> Result<Option<&'static AcceleratorBinding>, String> {
+    #[derive(Deserialize)]
+    struct Registry {
+        accelerators: BTreeMap<String, AcceleratorBinding>,
+    }
+    static REGISTRY: OnceLock<Result<Registry, toml::de::Error>> = OnceLock::new();
+    REGISTRY
+        .get_or_init(|| toml::from_str(include_str!("../../../tools/planner/registry.toml")))
+        .as_ref()
+        .map(|registry| registry.accelerators.get(gpu))
+        .map_err(|err| format!("accelerator registry: {err}"))
+}
 
 // ---------------------------------------------------------------------------------------------
 // file format
@@ -118,8 +154,7 @@ impl TransferPricing {
     }
 }
 
-/// `[capacity]`: capacity terms consumed by the availability model. Reservations / capacity
-/// blocks are T2.
+/// `[capacity]`: provider terms. The experiment separately selects its availability model.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CapacityTerms {
     /// Whether on-demand launches are guaranteed (AWS: no, without reservations).
@@ -250,6 +285,55 @@ pub struct ProviderModel {
     pub capacity: CapacityTerms,
 }
 
+/// Validated provider terms and the implementations selected by its TOML. Run-specific
+/// pricing and notice parameters are applied when constructing the provider model.
+pub struct ProviderDescription {
+    name: String,
+    catalog: Arc<Catalog>,
+    billing: Arc<dyn BillingRules>,
+    notice: SelectedNotice,
+    transfer: TransferPricing,
+    capacity: CapacityTerms,
+}
+
+enum SelectedNotice {
+    LeadMixture(LeadMixture),
+}
+
+impl ProviderDescription {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        ProviderSpec::read(path.as_ref())?.describe()
+    }
+
+    /// Spot price is on-demand × (1 − `spot_discount`). The notice override is (lead, p_zero).
+    pub fn build(
+        self,
+        spot_discount: f64,
+        notice_override: Option<(f64, f64)>,
+    ) -> Result<(ProviderModel, f64), CoreError> {
+        let pricing = CatalogPricing::new(self.catalog.clone(), spot_discount)?;
+        let notice = match self.notice {
+            SelectedNotice::LeadMixture(default) => match notice_override {
+                None => default,
+                Some((lead, p_zero)) => LeadMixture::new(lead, p_zero, DeadlineAction::Terminate)?,
+            },
+        };
+        let lead_s = notice.lead_s();
+        Ok((
+            ProviderModel {
+                name: self.name,
+                catalog: self.catalog,
+                pricing: Arc::new(pricing),
+                billing: self.billing,
+                notice: Arc::new(notice),
+                transfer: self.transfer,
+                capacity: self.capacity,
+            },
+            lead_s,
+        ))
+    }
+}
+
 impl std::fmt::Debug for ProviderModel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProviderModel")
@@ -335,6 +419,12 @@ impl ProviderSpec {
     /// Parses and validates a `provider.v2` TOML document. Unknown fields are ignored; an unknown
     /// schema major version is rejected (§0.3).
     pub fn from_toml_str(s: &str) -> Result<Self, CoreError> {
+        let spec = Self::parse(s)?;
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    fn parse(s: &str) -> Result<Self, CoreError> {
         #[derive(Deserialize)]
         struct Head {
             schema: String,
@@ -346,44 +436,52 @@ impl ProviderSpec {
                 found: head.schema,
             });
         }
-        let spec: ProviderSpec = toml::from_str(s)?;
-        spec.validate()?;
-        Ok(spec)
+        Ok(toml::from_str(s)?)
     }
 
     /// Reads and parses a `provider.v2` file.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, CoreError> {
-        let path = path.as_ref();
+        let spec = Self::read(path.as_ref())?;
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    fn read(path: &Path) -> Result<Self, CoreError> {
         let s = std::fs::read_to_string(path).map_err(|source| CoreError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        Self::from_toml_str(&s)
+        Self::parse(&s)
     }
 
     /// Validates value ranges and implementation ids.
     pub fn validate(&self) -> Result<(), CoreError> {
-        if self.billing.rules != AwsLinuxV1::ID {
-            return Err(CoreError::UnknownImpl {
-                component: "billing.rules",
-                name: self.billing.rules.clone(),
-            });
-        }
-        if !(self.billing.granularity_s.is_finite() && self.billing.granularity_s > 0.0) {
-            return Err(CoreError::invalid("billing.granularity_s", "must be > 0"));
-        }
-        check_finite_nonneg("billing.minimum_s", self.billing.minimum_s)?;
-        if let RefundSpec::ProviderKillWithin { horizon_s, .. } = self.billing.refund {
-            check_finite_nonneg("billing.refund.horizon_s", horizon_s)?;
-        }
-        if self.notice.model != LeadMixture::ID {
-            return Err(CoreError::UnknownImpl {
-                component: "notice.model",
-                name: self.notice.model.clone(),
-            });
-        }
-        // LeadMixture::new validates lead_s, p_zero and the deadline action.
-        LeadMixture::new(self.notice.lead_s, self.notice.p_zero, self.notice.action)?;
+        self.describe().map(|_| ())
+    }
+
+    fn describe(&self) -> Result<ProviderDescription, CoreError> {
+        let billing: Arc<dyn BillingRules> = match self.billing.rules.as_str() {
+            AwsLinuxV1::ID => Arc::new(self.billing.aws_linux()?),
+            name => {
+                return Err(CoreError::UnknownImpl {
+                    component: "billing.rules",
+                    name: name.into(),
+                })
+            }
+        };
+        let notice = match self.notice.model.as_str() {
+            LeadMixture::ID => SelectedNotice::LeadMixture(LeadMixture::new(
+                self.notice.lead_s,
+                self.notice.p_zero,
+                self.notice.action,
+            )?),
+            name => {
+                return Err(CoreError::UnknownImpl {
+                    component: "notice.model",
+                    name: name.into(),
+                })
+            }
+        };
         check_finite_nonneg("transfer.same_zone_per_gb", self.transfer.same_zone_per_gb)?;
         check_finite_nonneg(
             "transfer.cross_zone_per_gb_each_way",
@@ -392,26 +490,33 @@ impl ProviderSpec {
         for t in &self.instance_types {
             t.validate()?;
         }
-        Catalog::new(self.instance_types.iter().cloned()).map(|_| ())
+        Ok(ProviderDescription {
+            name: self.name.clone(),
+            catalog: Arc::new(Catalog::new(self.instance_types.iter().cloned())?),
+            billing,
+            notice,
+            transfer: self.transfer.clone(),
+            capacity: self.capacity.clone(),
+        })
     }
 
     /// Builds the provider model with spot price = on-demand × (1 − `spot_discount`).
     pub fn build(&self, spot_discount: f64) -> Result<ProviderModel, CoreError> {
-        self.validate()?;
-        let catalog = Arc::new(Catalog::new(self.instance_types.iter().cloned())?);
-        let pricing = CatalogPricing::new(catalog.clone(), spot_discount)?;
-        Ok(ProviderModel {
-            name: self.name.clone(),
-            catalog,
-            pricing: Arc::new(pricing),
-            billing: Arc::new(AwsLinuxV1::from_spec(&self.billing)?),
-            notice: Arc::new(LeadMixture::new(
-                self.notice.lead_s,
-                self.notice.p_zero,
-                self.notice.action,
-            )?),
-            transfer: self.transfer.clone(),
-            capacity: self.capacity.clone(),
-        })
+        self.describe()?
+            .build(spot_discount, None)
+            .map(|(model, _)| model)
+    }
+}
+
+impl BillingSpec {
+    fn aws_linux(&self) -> Result<AwsLinuxV1, CoreError> {
+        if !(self.granularity_s.is_finite() && self.granularity_s > 0.0) {
+            return Err(CoreError::invalid("billing.granularity_s", "must be > 0"));
+        }
+        check_finite_nonneg("billing.minimum_s", self.minimum_s)?;
+        if let RefundSpec::ProviderKillWithin { horizon_s, .. } = self.refund {
+            check_finite_nonneg("billing.refund.horizon_s", horizon_s)?;
+        }
+        AwsLinuxV1::new(self.granularity_s, self.minimum_s, self.refund.clone())
     }
 }
