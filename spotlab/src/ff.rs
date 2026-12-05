@@ -111,6 +111,10 @@ impl StepPricer for Counting {
         self.inner.needs_prefill_rows()
     }
 
+    fn verify_width(&self) -> Option<u32> {
+        self.inner.verify_width()
+    }
+
     fn step_time_s(&self, ranks: &[RankBatch]) -> Result<f64, String> {
         let t = Instant::now();
         let r = self.inner.step_time_s(ranks);

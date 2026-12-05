@@ -28,6 +28,10 @@ pub struct ClusterSpec {
     /// Number of identical workers in this pool. Defaults to 1.
     #[serde(default = "default_num_workers")]
     pub num_workers: u32,
+    /// Explicit replicas per node for provider-managed fleets. Set programmatically;
+    /// standalone IL deployments use the hardware's full packing capacity.
+    #[serde(skip)]
+    pub replicas_per_node: Option<u32>,
     /// KV tiers beyond HBM, chosen from the hardware's `[memory]` stores.
     #[serde(default)]
     pub memory: MemoryConfig,
@@ -49,6 +53,7 @@ impl std::fmt::Debug for ClusterSpec {
             .field("hardware", &self.hardware)
             .field("parallel", &self.parallel)
             .field("num_workers", &self.num_workers)
+            .field("replicas_per_node", &self.replicas_per_node)
             .field("memory", &self.memory)
             .field("step_cost", &self.step_cost)
             .field("pricer", &self.pricer)
@@ -100,6 +105,12 @@ impl ClusterSpec {
         let (tp, ep) = (self.parallel.tp, self.parallel.ep);
         if tp == 0 || ep == 0 || tp % ep != 0 {
             return Err(format!("ep = {ep} must divide tp = {tp}"));
+        }
+        if let Some(count) = self.replicas_per_node {
+            let max = self.hardware.gpus_per_node() / tp;
+            if count == 0 || count > max {
+                return Err(format!("replicas_per_node = {count} must be in 1..={max}"));
+            }
         }
         for (name, g) in [("tp", tp), ("ep", ep)] {
             if g <= 1 {
@@ -158,6 +169,9 @@ impl ClusterSpec {
     /// Graph workers one node holds: workers are packed node by node, and
     /// one wider than a node spans several nodes on its own.
     pub fn graph_workers_per_node(&self) -> usize {
+        if let Some(replicas) = self.replicas_per_node {
+            return replicas as usize * self.kv_ranks() as usize;
+        }
         let (_, tp) = self.graph_workers();
         (self.hardware.gpus_per_node() / tp).max(1) as usize
     }

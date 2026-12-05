@@ -486,6 +486,9 @@ impl MemoryGraph {
             .iter()
             .map(|cluster| {
                 let (workers, tp) = cluster.graph_workers();
+                if cluster.replicas_per_node.is_some() {
+                    return workers.div_ceil(cluster.graph_workers_per_node()) as u64;
+                }
                 let gpus_per_node = cluster.hardware.gpus_per_node().max(1) as u64;
                 (workers as u64 * tp as u64).div_ceil(gpus_per_node)
             })
@@ -2862,6 +2865,7 @@ latency = 0.25
             num_workers,
             memory: sel,
             step_cost: Default::default(),
+            replicas_per_node: None,
             pricer: None,
         }
     }

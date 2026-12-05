@@ -2,6 +2,9 @@
 //! the warm-start slots shared with `spotlab-refstats`.
 
 use super::*;
+use std::collections::BTreeSet;
+
+use spotlab_core::provider::PriceMetadata;
 
 /// The provider model of a run (with the `[environment].notice` override) and its nominal
 /// notice lead.
@@ -238,37 +241,63 @@ pub fn pool_counts(slots: &[InstanceSlot]) -> BTreeMap<PoolKey, u32> {
     m
 }
 
+fn load_price_metadata(path: &Path, provider: &str) -> Result<PriceMetadata, String> {
+    let meta = PriceMetadata::load(path)?;
+    if meta.provider != provider {
+        return Err(format!(
+            "price_provider_mismatch: {} has evidence for {:?} but the run uses provider {provider:?}",
+            path.display(), meta.provider,
+        ));
+    }
+    Ok(meta)
+}
+
 /// Install the resolved spot pricing policy before the driver can bill any instance.
 pub(super) fn set_pricing(
     cfg: &RunConfig,
     base: &Path,
     provider: &mut ProviderModel,
     universe: &[PoolKey],
-    warm_fleet: &BTreeMap<PoolKey, u32>,
+    warm_fleet: &[InstanceSlot],
+    opf: Option<crate::policy::OpfParams>,
 ) -> Result<(), String> {
     use super::super::config::PricingConfig;
-    use spotlab_core::provider::{price_timestamp, PoolConstant, PriceMetadata, Trace};
+    use spotlab_core::provider::{price_timestamp, PoolConstant, Trace};
     use spotlab_core::CatalogPricing;
 
-    let Some(config) = &cfg.pricing else { return Ok(()) };
-    if matches!(config, PricingConfig::Discount) {
-        return Ok(());
+    let mut reachable = BTreeSet::new();
+    for slot in warm_fleet {
+        let pool = &slot.pool;
+        reachable.insert(pool.clone());
+        if let Some(opf) = opf {
+            // OPF replenishes standbys on spot and may replace lost spot capacity on demand.
+            if matches!(slot.key_ns, KeyNs::Standby(_)) {
+                reachable.insert(PoolKey { market: Market::Spot, ..pool.clone() });
+            }
+            if pool.market == Market::Spot && opf.od_fallback {
+                reachable.insert(PoolKey { market: Market::OnDemand, ..pool.clone() });
+            }
+        }
     }
     let catalog = CatalogPricing::new(provider.catalog.clone(), cfg.environment.discount)
         .map_err(|e| e.to_string())?;
-    // Include actual fleet pools even when the caller supplied a universe.
-    let mut pools: Vec<_> = universe
+    let discount = matches!(cfg.pricing, None | Some(PricingConfig::Discount));
+    for pool in &reachable {
+        if discount || pool.market == Market::OnDemand {
+            catalog.check_pool(pool).map_err(|e| e.to_string())?;
+        }
+    }
+    // Include reachable spot pools even when the caller supplied a narrower universe.
+    let pools: BTreeSet<_> = universe
         .iter()
-        .chain(warm_fleet.keys())
+        .chain(&reachable)
         .filter(|pool| pool.market == Market::Spot)
         .collect();
-    pools.sort_unstable();
-    pools.dedup();
-    provider.pricing = match config {
-        PricingConfig::Discount => unreachable!(),
-        PricingConfig::PoolConstant { spot_usd_per_hour, meta, quantize, .. } => {
+    provider.pricing = match &cfg.pricing {
+        None | Some(PricingConfig::Discount) => return Ok(()),
+        Some(PricingConfig::PoolConstant { spot_usd_per_hour, meta, quantize, .. }) => {
             let az_map = if let Some(meta) = meta {
-                let meta = PriceMetadata::load(&resolve(base, meta))?;
+                let meta = load_price_metadata(&resolve(base, meta), &provider.name)?;
                 if quantize.is_some_and(|clock| clock != meta.clock) {
                     return Err("pricing.quantize disagrees with price metadata clock".into());
                 }
@@ -282,16 +311,16 @@ pub(super) fn set_pricing(
             }
             Arc::new(price)
         }
-        PricingConfig::Trace {
+        Some(PricingConfig::Trace {
             rows,
             meta,
             coverage,
             quantize,
             ..
-        } => {
+        }) => {
             let price = Trace::load(
                 catalog, &resolve(base, rows),
-                PriceMetadata::load(&resolve(base, meta))?,
+                load_price_metadata(&resolve(base, meta), &provider.name)?,
                 &resolve(base, coverage),
                 price_timestamp(cfg.t0_utc.as_deref().ok_or("trace pricing requires t0_utc")?)?,
                 *quantize,
