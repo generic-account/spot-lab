@@ -66,6 +66,7 @@ pub fn closed_loop_config(
             enable_cascade_attention: false,
             balance_set: None,
             admission: Default::default(),
+            pipeline: Default::default(),
             handoff_bytes: Default::default(),
             enable_prefix_caching: true,
         },

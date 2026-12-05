@@ -18,9 +18,9 @@ use std::sync::Arc;
 use inference_lab::compute::StepPricer;
 use inference_lab::config::{
     ClusterSpec, DisaggTopology, FabricConfig, FabricLink, HardwareConfig, LinkTemplate,
-    ModelSpec, NicTemplate, ParallelConfig, SchedulerConfig,
+    ModelSpec, NicTemplate, ParallelConfig, PpLayout, PpLayoutInputs, SchedulerConfig,
 };
-use inference_lab::simulation::{Engine, MigrationConfig, MigrationMode, Topology};
+use inference_lab::simulation::{Engine, MigrationConfig, MigrationMode, PpTiming, Topology};
 use serde_json::{json, Value};
 use spotlab_core::provider::LaunchLocation;
 use spotlab_core::workload::sources::{
@@ -157,6 +157,8 @@ fn build_driver_with(
     let mut roles = Vec::new();
     let mut weight_load = Vec::new();
     let mut engines = Vec::new();
+    // SPOTLAB: PP. Stage timing per role (configured PP roles with width > 1).
+    let mut pp_timings: Vec<Option<PpTiming>> = Vec::new();
     let eff = cfg.network.transport_efficiency;
     if !(eff > 0.0 && eff <= 1.0) {
         return Err(format!("network.transport_efficiency {eff} must lie in (0, 1]"));
@@ -255,27 +257,33 @@ fn build_driver_with(
         } else {
             deser_host_cap.min(f64::from(gpus_loading) * deser_per_gpu)
         };
-        let streams = cfg.network.parallel_streams.resolve(bytes);
         let (per_client_gbps, per_client_from) =
             wsrc.per_client_gbps.resolve(ty.weight_source_gbps);
         let per_client = gbps_to_bytes(per_client_gbps) * eff;
-        let single_flow = ty
-            .single_flow_gbps
-            .ip
-            .map(|sf| gbps_to_bytes(sf * f64::from(streams)) * eff);
-        let (fetches, mut cap, deser_s) = match cfg.network.loader.as_str() {
-            // Download and host→GPU copy overlap: each flow runs at min(network, deser) shares.
-            "streaming" => (p.rpi.max(1), (per_client / k_copies).min(deser_rate / k_copies), 0.0),
-            "download_then_deser" => (1, per_client, k_copies * bytes as f64 / deser_rate),
-            l => {
-                return Err(format!(
-                    "network.loader {l:?}: \"streaming\" or \"download_then_deser\""
-                ))
+        // One member's load of `bytes` (the whole model; a PP stage's resident bytes):
+        // (streams, fetches, per-flow cap, deser_s).
+        let load_of = |bytes: u64| -> Result<(u32, u32, f64, f64), String> {
+            let streams = cfg.network.parallel_streams.resolve(bytes);
+            let single_flow = ty
+                .single_flow_gbps
+                .ip
+                .map(|sf| gbps_to_bytes(sf * f64::from(streams)) * eff);
+            let (fetches, mut cap, deser_s) = match cfg.network.loader.as_str() {
+                // Download and host→GPU copy overlap: each flow runs at min(network, deser) shares.
+                "streaming" => (p.rpi.max(1), (per_client / k_copies).min(deser_rate / k_copies), 0.0),
+                "download_then_deser" => (1, per_client, k_copies * bytes as f64 / deser_rate),
+                l => {
+                    return Err(format!(
+                        "network.loader {l:?}: \"streaming\" or \"download_then_deser\""
+                    ))
+                }
+            };
+            if let Some(sf) = single_flow {
+                cap = cap.min(sf);
             }
+            Ok((streams, fetches, cap, deser_s))
         };
-        if let Some(sf) = single_flow {
-            cap = cap.min(sf);
-        }
+        let (streams, fetches, cap, deser_s) = load_of(bytes)?;
         // An idle network at launch: the per-flow cap, and the fetches' equal shares of the
         // shared store, the NIC total (burst rate if burstable) and its IP sub-cap.
         let nic_at_launch = nic_burst.as_ref().map_or(nic.bandwidth, |b| b.burst_bytes_per_s);
@@ -302,15 +310,42 @@ fn build_driver_with(
             "idle_load_s": bytes as f64 / idle_rate + deser_s,
         }));
         let load = WeightLoad::Flow { bytes, fetches, cap_bytes_per_s: Some(cap), deser_s };
+        // SPOTLAB: PP package 3. Width > 1: the stage layout (pp.md §4) recomputed from the
+        // model and `[roles.<role>.pp]`, checked against the planner's `expect`; per-stage
+        // resident weight loads; the stage-event timing (§3.2).
+        let pp_layout = if cfg.role_uses_pp(rc) && rc.pp > 1 {
+            // Gate/debug: an injected analytic traversal T(b) replaces the role's pricer.
+            if let Some(a) = &sched.pipeline.analytic_traversal_s {
+                cluster.pricer = Some(Arc::new(a.clone()));
+            }
+            let (layout, timing, info) = pp_stage_setup(cfg, role, rc, ty, &model, &cluster, &sched, re.kv_blocks, eff)?;
+            engines.last_mut().expect("this role's engine entry")["pp"] = info;
+            pp_timings.push(Some(timing));
+            Some(layout)
+        } else {
+            pp_timings.push(None);
+            None
+        };
         let pp = if cfg.role_uses_pp(rc) {
-            if rc.pp != 1 {
-                return Err(format!("role {role}: PP width > 1 requires a resolved per-stage layout from package 3"));
+            let stages = match &pp_layout {
+                Some(layout) => (0..layout.stages.len())
+                    .map(|s| {
+                        let bytes = layout.stage_weight_bytes(s);
+                        let (_, fetches, cap, deser_s) = load_of(bytes)?;
+                        Ok(WeightLoad::Flow { bytes, fetches, cap_bytes_per_s: Some(cap), deser_s })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+                None => vec![load.clone()],
+            };
+            if let Some(layout) = &pp_layout {
+                weight_load.last_mut().expect("this role's weight load")["pp_stage_bytes"] =
+                    json!((0..layout.stages.len()).map(|s| layout.stage_weight_bytes(s)).collect::<Vec<_>>());
             }
             let policy = &cfg.policy;
             Some(PpRoleSpec {
                 layout: spotlab_core::LayoutId(k as u64),
                 gpus_per_member: rc.tp,
-                stages: vec![load.clone()],
+                stages,
                 detect_s: policy.pp_detect_s.unwrap_or(0.0),
                 restart_s: policy.pp_restart_s.unwrap_or(60.0),
                 reload: policy.pp_reload.unwrap_or_default(),
@@ -347,9 +382,11 @@ fn build_driver_with(
         let c = clusters.pop().unwrap();
         let s = scheds.pop().unwrap();
         (
-            match &roles[0].pp {
-                Some(pp) => Topology::aggregated_pp(c, model.clone(), s, pp.stages.len() as u32),
-                None => Topology::aggregated(c, model.clone(), s),
+            match (&roles[0].pp, pp_timings.pop().flatten()) {
+                (Some(pp), Some(timing)) => Topology::aggregated_pp(c, model.clone(), s, pp.stages.len() as u32)?
+                    .with_pp_timing(0, timing),
+                (Some(pp), None) => Topology::aggregated_pp(c, model.clone(), s, pp.stages.len() as u32),
+                (None, _) => Topology::aggregated(c, model.clone(), s),
             }?.with_router(&entry_router),
             json!({ "entry": format!("{entry_router:?}") }),
         )
@@ -374,6 +411,10 @@ fn build_driver_with(
         )
     };
     let mut engine = Engine::new(topology);
+    // SPOTLAB: PP package 3. Opt-in stage-event trace (`SPOTLAB_PP_TRACE`).
+    if std::env::var_os(super::PP_TRACE_ENV).is_some() {
+        engine.enable_pp_trace();
+    }
     // SPOTLAB: patch 16 (spec). Aggregated and decode roles speculate (acceptance keyed by the
     // rep seed); a prefill role's spec only selects its compiled pricer. Setup fails unless
     // every decode-capable pool's pricer verifies at nextn + 1 (1 without speculation).
@@ -695,4 +736,118 @@ kv_precision = "bf16"
         assert_eq!(kv_capacity_bytes(&swa, 1000, 64), 1000 * 64 * per_token);
         assert_eq!(swa.kv_storage_bytes(64), 4 * swa.kv_block_bytes(64));
     }
+}
+
+/// SPOTLAB: PP package 3. A configured PP role with width > 1: resolve its stage layout from
+/// the model and `[roles.<role>.pp]` (pp.md §4), check it against the planner's `expect` and
+/// `[engine].kv_blocks`, and build its stage-event timing (§3.2) and manifest entry.
+#[allow(clippy::too_many_arguments)]
+fn pp_stage_setup(
+    cfg: &RunConfig,
+    role: Role,
+    rc: &RoleConfig,
+    ty: &spotlab_core::InstanceTypeSpec,
+    model: &ModelSpec,
+    cluster: &ClusterSpec,
+    sched: &SchedulerConfig,
+    kv_blocks: u64,
+    eff: f64,
+) -> Result<(PpLayout, PpTiming, Value), String> {
+    let table = cfg
+        .roles
+        .get(&role.to_string())
+        .and_then(|r| r.pp.as_ref())
+        .ok_or_else(|| format!("role {role}: PP width {} requires [roles.{role}.pp]", rc.pp))?;
+    let layout = PpLayout::resolve(
+        model,
+        PpLayoutInputs {
+            model: table.model_inputs(),
+            stages: rc.pp,
+            tp: rc.tp,
+            ep: rc.ep,
+            hbm_bytes: cluster.hardware.memory_capacity,
+            gpu_memory_utilization: table.gpu_memory_utilization,
+            workspace_bytes: table.workspace_bytes,
+            block_size: sched.block_size,
+            max_model_len: model.max_seq_len,
+        },
+    )
+    .map_err(|e| format!("role {role}: {e}"))?;
+    layout.check(table).map_err(|e| format!("role {role}: {e}"))?;
+    if layout.blocks != kv_blocks {
+        return Err(format!(
+            "role {role}: [engine] kv_blocks = {kv_blocks}, the resolved PP layout holds {} on its \
+             tightest stage",
+            layout.blocks
+        ));
+    }
+    // Hops: NCCL over EFA (RDMA) when the instance has a catalog RDMA sub-cap, else sockets
+    // over IP; NIC total only when the catalog has no protocol caps. Members share one cluster
+    // placement group (pp.md §5.4), so IP streams take the placement-group single-flow limit.
+    let caps = &ty.nic_protocol_cap_gbps;
+    let protocol = if caps.rdma.is_some() {
+        Some("rdma")
+    } else if caps.ip.is_some() {
+        Some("ip")
+    } else {
+        None
+    };
+    let latency_us = cfg
+        .network
+        .pp_hop_latency_us
+        .unwrap_or(if protocol == Some("rdma") { 30.0 } else { 100.0 });
+    let streams = cfg.network.pp_hop_streams.unwrap_or(16);
+    let sf = &ty.single_flow_gbps;
+    let (per_stream, per_stream_from) = match protocol {
+        Some("rdma") => (sf.rdma, "catalog single_flow_gbps.rdma (none: NIC caps only) [U]"),
+        _ if sf.ip_placement_group.is_some() => (sf.ip_placement_group, "catalog single_flow_gbps.ip_placement_group"),
+        _ => (sf.ip, "catalog single_flow_gbps.ip"),
+    };
+    let flow_cap = per_stream.map(|g| gbps_to_bytes(g * f64::from(streams) * f64::from(rc.tp)) * eff);
+    let pl = &sched.pipeline;
+    let timing = PpTiming {
+        stages: rc.pp,
+        depth: pl.queue_depth(rc.pp),
+        hop_latency_s: latency_us * 1e-6,
+        hop_flow_cap: flow_cap,
+        hop_protocol: protocol.map(str::to_string),
+        wire_bytes_per_row: layout.wire_bytes_per_row,
+        graph_mode: pl.mode(),
+        capture_sizes: pl.capture_sizes(sched.max_num_seqs, sched.max_num_batched_tokens),
+    };
+    let info = json!({
+        "stage_layers": layout.stages.iter().map(|s| s.layers()).collect::<Vec<_>>(),
+        "tp": layout.tp, "ep": layout.ep,
+        "kv_heads_per_rank": layout.kv_heads_per_rank, "kv_head_copies": layout.kv_head_copies,
+        "weight_bytes_per_rank": layout.stages.iter().map(|s| s.weight_bytes_per_rank.round() as u64).collect::<Vec<_>>(),
+        "kv_bytes_per_block_per_rank": layout.stages.iter().map(|s| s.kv_bytes_per_block_per_rank.round() as u64).collect::<Vec<_>>(),
+        "stage_kv_blocks": layout.stages.iter().map(|s| s.blocks).collect::<Vec<_>>(),
+        "kv_blocks": layout.blocks, "tightest_stage": layout.tightest_stage(),
+        "usable_bytes_per_gpu": layout.usable_bytes_per_gpu, "workspace_bytes": layout.workspace_bytes,
+        "layout_approximation": "uniform decoder layers; precision bytes (scale groups ignored); \
+            non-K/V weights shard evenly over TP; norms ignored",
+        "timing": {
+            "model": "equal-stage split: tau = T(b)/P of the pp=1 traversal priced at submission",
+            "traversal": match &pl.analytic_traversal_s {
+                Some(a) => json!({ "source": "analytic (injected; gate/debug)", "seconds": a }),
+                None => json!({ "source": "pricer" }),
+            },
+            "engine": "vLLM 0.32-class step_with_batch_queue: empty formations take \
+                zero-duration slots, blocks on the oldest batch, FIFO retirement",
+            "runner": "sync V1, Q = P (VLLM_USE_V2_MODEL_RUNNER=0; stock async V2 not modeled)",
+            "queue_depth": timing.depth,
+            "max_num_scheduled_tokens": pl.max_num_scheduled_tokens.unwrap_or(sched.max_num_batched_tokens),
+            "cudagraph_mode": timing.graph_mode,
+            "cudagraph_capture_sizes": timing.capture_sizes,
+            "wire_bytes_per_row": timing.wire_bytes_per_row,
+            "hop_protocol": timing.hop_protocol,
+            "hop_latency_s": timing.hop_latency_s,
+            "hop_streams": streams,
+            "hop_per_stream_gbps": per_stream, "hop_per_stream_from": per_stream_from,
+            "hop_flow_cap_bytes_per_s": timing.hop_flow_cap,
+            "hop_rate": "min(sender tx, receiver rx NIC caps at hop start, flow cap), held for the send",
+            "tp_allgather": if rc.tp > 1 { "receive-side TP all-gather omitted (zero-time)" } else { "n/a (TP 1)" },
+        },
+    });
+    Ok((layout, timing, info))
 }

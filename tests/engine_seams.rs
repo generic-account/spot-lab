@@ -68,6 +68,7 @@ fn scheduler(kv_blocks: u64, chunked: bool) -> SchedulerConfig {
         balance_set: None,
         admission: Default::default(),
         handoff_bytes: Default::default(),
+        pipeline: Default::default(),
         enable_prefix_caching: true,
     }
 }

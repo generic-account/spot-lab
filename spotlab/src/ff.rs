@@ -165,6 +165,13 @@ pub fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
         .map_err(|e| format!("read {}: {e}", cfg_path.display()))?;
     let cfg: RunConfig =
         toml::from_str(&text).map_err(|e| format!("{}: {e}", cfg_path.display()))?;
+    // SPOTLAB: PP package 3. The flat consistency config runs legacy single-instance replicas
+    // only; configured PP (stage layout, stage timing) goes through the run-config builder.
+    if cfg.roles.get("aggregated").is_some_and(|r| r.pp.is_some()) || !cfg.scheduler.pipeline.is_unset() {
+        return Err("--mode ff does not run pipeline parallelism ([roles.aggregated.pp], \
+                    [scheduler.pipeline]); use a run config"
+            .into());
+    }
     // Paths are relative to the current directory.
     let base = std::env::current_dir().map_err(|e| e.to_string())?;
 

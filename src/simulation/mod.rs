@@ -20,7 +20,7 @@ pub mod spec;
 pub use engine::{
     Engine, EvictOutcome, FailedRequest, FailureReason, HandoffEnd, HandoffFlow, HandoffStats,
     HeldRequest, IterationInfo, MigrationAbortReason, MigrationConfig, MigrationEvent,
-    MigrationEventKind, MigrationMode, MigrationRefused, Placement, PoolId,
+    MigrationEventKind, MigrationMode, MigrationRefused, Placement, PoolId, PpBatchRecord, PpHopRecord, PpRequestRecord, PpTiming, PpTrace,
     RequestProgress, RequestTiming, StepKind, StepOutcome, Topology, WorkerEvent, WorkerGauge,
     WorkerId, WorkerState,
 };
@@ -231,6 +231,7 @@ mod tests {
             balance_set: None,
             admission: Default::default(),
             handoff_bytes: Default::default(),
+            pipeline: Default::default(),
             enable_prefix_caching: true,
         };
         let cluster = ClusterSpec {

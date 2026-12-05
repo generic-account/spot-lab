@@ -20,7 +20,37 @@ pub enum PpReload {
     LocalSurvivors,
 }
 
-/// A resolved role layout. The production stage layout and timing are supplied by package 3.
+/// SPOTLAB: PP package 3. When set (a file path), `spotlab-run` records the stage-event
+/// trace of every pipelined PP worker and writes it there as JSONL (debug and the pp.md §8.3
+/// gate; results are unchanged): one `{"kind": "batch", …}` line per submitted batch (submit
+/// time, entries `[request, attempt, start, positions]`, hops `{boundary, start, end,
+/// wire_bytes}`, retire time or null if dropped), then one `{"kind": "request", …}` line per
+/// request (arrival, committed token times, TTFT and inter-token intervals).
+pub const PP_TRACE_ENV: &str = "SPOTLAB_PP_TRACE";
+
+/// Write `trace` as JSONL (see [`PP_TRACE_ENV`]).
+pub fn write_pp_trace(trace: &inference_lab::simulation::PpTrace, path: &std::path::Path) -> Result<(), String> {
+    use std::io::Write;
+    let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut out = std::io::BufWriter::new(file);
+    let mut line = |v: serde_json::Value| writeln!(out, "{v}").map_err(|e| e.to_string());
+    for b in &trace.batches {
+        let mut v = serde_json::to_value(b).map_err(|e| e.to_string())?;
+        v["kind"] = "batch".into();
+        line(v)?;
+    }
+    for (id, r) in &trace.requests {
+        let ttft = r.token_times.first().map(|t| t - r.arrival);
+        let itl: Vec<f64> = r.token_times.windows(2).map(|w| w[1] - w[0]).collect();
+        line(serde_json::json!({
+            "kind": "request", "request_id": id, "arrival": r.arrival,
+            "token_times": r.token_times, "ttft": ttft, "itl": itl,
+        }))?;
+    }
+    out.flush().map_err(|e| e.to_string())
+}
+
+/// A resolved role layout (stage weights and timing from package 3).
 #[derive(Clone, Debug)]
 pub struct PpRoleSpec {
     pub layout: LayoutId,

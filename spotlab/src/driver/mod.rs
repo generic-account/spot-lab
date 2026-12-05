@@ -84,7 +84,7 @@ use ctx::{Action, DriverCtx};
 use instances::{EndKind, Inst, NewInst, Replica, Slots, Stage};
 use observe::{ActionRow, MigInfo, Observer};
 use pp::{PpMemberKey, PpState};
-pub use pp::{PpReload, PpRoleSpec};
+pub use pp::{write_pp_trace, PpReload, PpRoleSpec, PP_TRACE_ENV};
 
 /// `f64` ordered by `total_cmp` (schemas §0.1), for BTreeMap keys.
 #[derive(Clone, Copy, Debug)]
@@ -1059,6 +1059,12 @@ impl Driver {
         }
         let sim_end = spotlab_core::max_time(self.now, self.tail_end());
         self.obs_finish(sim_end);
+        // SPOTLAB: PP package 3. Debug/gate trace of the stage-event engine.
+        if let Some(path) = std::env::var_os(PP_TRACE_ENV) {
+            if let Some(trace) = self.engine.take_pp_trace() {
+                pp::write_pp_trace(&trace, std::path::Path::new(&path))?;
+            }
+        }
         Ok(RunOutput {
             driver: self,
             sim_end,

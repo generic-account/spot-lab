@@ -1,0 +1,557 @@
+//! SPOTLAB: PP (docs/design/pp.md §2.2, §3.2, §3.3). Batch formation for a
+//! pipelined replica with more than one stage: vLLM 0.32 V1's one scheduler
+//! feeding a bounded FIFO of in-flight batches (sync V1, `Q = P`).
+//!
+//! * The scheduled frontier (`num_computed_tokens`) advances when a batch is
+//!   submitted; output tokens (the committed frontier) only when it retires.
+//!   Known, unscheduled prompt positions can enter the next batch while
+//!   earlier chunks fly; a request whose scheduled frontier reached its
+//!   known tokens waits for the sampled token (sync scheduling) and is
+//!   skipped meanwhile (§3.3 A2).
+//! * Each batch starts with fresh budgets: `max_num_batched_tokens` and
+//!   `max_num_scheduled_tokens` (every token consumes one of each), and
+//!   `long_prefill_token_threshold` caps a chunk only when positive and
+//!   more than one request is running or waiting. Admitted requests count
+//!   once across the pipeline against `max_num_seqs`.
+//! * KV (§3.3 A3): whole-sequence admission as configured. On a running
+//!   request's allocation failure the scheduler preempts the FCFS running
+//!   tail, even with work in flight, and frees its blocks now. The outputs
+//!   of its in-flight entries come back stale: they still deliver their
+//!   sampled token but record no progress, and the request is not
+//!   re-admitted until they drain. Preempting the request being grown ends
+//!   the running pass; any preemption skips the waiting pass, which also
+//!   stops at the first request failing the KV gate.
+//! * Prefix hashes publish at schedule time (§3.3 A4), as vLLM's
+//!   `allocate_slots` caches full blocks up to the scheduled frontier; hits
+//!   are capped at `num_tokens − 1`, block-aligned. A later batch reads them
+//!   only after the earlier batch wrote them, since every stage runs batches
+//!   in FIFO order; a fenced worker discards its whole KV.
+//! * Cancellation frees the blocks at once (§3.3 A5); in-flight entries
+//!   keep their timing and their outputs are ignored.
+//!
+//! PP pools are HBM-only and run without speculation, DP-attention or the
+//! overlap scheduler (rejected at configuration).
+
+use std::collections::HashMap;
+
+use super::*;
+
+/// Per-scheduler PP state.
+#[derive(Debug, Default)]
+pub(crate) struct PpState {
+    /// In-flight entries per `(request, attempt)`.
+    inflight: HashMap<(String, u32), u32>,
+    /// Preemptions with entries in flight per `(request, attempt)`: entries
+    /// of an older epoch are stale.
+    epochs: HashMap<(String, u32), u32>,
+}
+
+/// One request's share of a submitted batch: `tokens` positions from
+/// `start`, classified at submission. `samples`: the entry reaches the
+/// request's known tokens, so its retirement samples the next token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PpEntry {
+    pub request_id: String,
+    pub attempt: u32,
+    pub start: u32,
+    pub tokens: u32,
+    pub prefill: bool,
+    pub samples: bool,
+    /// The request's preemption epoch at formation.
+    pub epoch: u32,
+}
+
+/// What [`Scheduler::form_pp_batch`] selected.
+#[derive(Debug, Default)]
+pub struct PpFormed {
+    /// `(running index, entry)` in running order, then admissions. Indices
+    /// stay valid until [`Scheduler::submit_pp_batch`].
+    pub entries: Vec<(usize, PpEntry)>,
+    /// Requests refused at submission (context larger than the KV cache).
+    pub completed: Vec<Request>,
+    pub preempted: usize,
+}
+
+/// What a batch's retirement committed.
+#[derive(Debug, Default)]
+pub struct PpRetired {
+    /// Output tokens committed now, per request, in entry order.
+    pub tokens: Vec<(String, u32)>,
+    /// Requests whose prefill (or resume recompute) sampled a token now.
+    pub prefilled: Vec<String>,
+    /// Requests finished now, reaped with their KV freed.
+    pub completed: Vec<Request>,
+    /// Per live entry: `(request, was prefill, start, tokens, output)`.
+    pub progress: Vec<(String, bool, u32, u32, u32)>,
+}
+
+fn key(r: &Request) -> (String, u32) {
+    (r.request_id.clone(), r.submission_attempt)
+}
+
+impl Scheduler {
+    /// Make this a pipelined (P > 1) PP scheduler.
+    pub(crate) fn enable_pp(&mut self) {
+        self.pp = Some(PpState::default());
+    }
+
+    fn pp_inflight(&self, r: &Request) -> u32 {
+        self.pp
+            .as_ref()
+            .and_then(|p| p.inflight.get(&key(r)))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// New positions `r` may compute now: its known tokens past the
+    /// scheduled frontier (0 once finished or awaiting a sampled token).
+    fn pp_new_tokens(r: &Request) -> u32 {
+        if r.is_finished() {
+            return 0;
+        }
+        Self::known_tokens(r).saturating_sub(r.num_computed_tokens)
+    }
+
+    fn pp_epoch(&self, r: &Request) -> u32 {
+        self.pp
+            .as_ref()
+            .and_then(|pp| pp.epochs.get(&key(r)).copied())
+            .unwrap_or(0)
+    }
+
+    fn pp_entry(&self, r: &Request, tokens: u32) -> PpEntry {
+        PpEntry {
+            epoch: self.pp_epoch(r),
+            request_id: r.request_id.clone(),
+            attempt: r.submission_attempt,
+            start: r.num_computed_tokens,
+            tokens,
+            prefill: r.is_prefill(),
+            samples: r.num_computed_tokens + tokens >= Self::known_tokens(r),
+        }
+    }
+
+    /// The waiting request to admit next: the policy's pick, skipping
+    /// preempted requests whose stale output is still in flight (A3). FCFS
+    /// takes the first such request in queue order.
+    fn pp_next_waiting(&self) -> Option<usize> {
+        let first = self.waiting.iter().position(|r| self.pp_inflight(r) == 0)?;
+        if first == 0 {
+            return Some(self.select_next_waiting_request());
+        }
+        match self.policy {
+            SchedulingPolicy::FCFS | SchedulingPolicy::Priority => Some(first),
+            // Other policies only see a drained queue; with output in flight
+            // they wait for it.
+            _ => None,
+        }
+    }
+
+    /// Form the next batch (pp.md §3.2 as amended by §3.3). Allocates KV for
+    /// the selected positions but leaves the scheduled frontier where it is,
+    /// so the caller can price the batch from the requests as they stand;
+    /// then [`Self::submit_pp_batch`].
+    pub(crate) fn form_pp_batch(&mut self, now: f64) -> PpFormed {
+        let mut out = PpFormed::default();
+        self.kv_cache_manager.begin_step();
+        out.completed.append(&mut self.rejected);
+        let batched = self.config.max_num_batched_tokens;
+        let mut budget = self
+            .config
+            .pipeline
+            .max_num_scheduled_tokens
+            .unwrap_or(batched)
+            .min(batched);
+        let threshold = self.config.long_prefill_token_threshold;
+        let cap = if threshold > 0 && self.running.len() + self.waiting.len() > 1 {
+            threshold
+        } else {
+            u32::MAX
+        };
+
+        // Running requests first, in order; one with nothing eligible (its
+        // work in flight) is skipped (A2).
+        let mut idx = 0;
+        'running: while idx < self.running.len() && budget > 0 {
+            let tokens = Self::pp_new_tokens(&self.running[idx]).min(budget).min(cap);
+            if tokens == 0 {
+                idx += 1;
+                continue;
+            }
+            loop {
+                let need = self.kv_cache_manager.blocks_needed(&self.running[idx], tokens);
+                // Free blocks include unreferenced cached ones, which the
+                // allocation reclaims.
+                if need == 0 || self.kv_cache_manager.num_free_blocks() >= need {
+                    break;
+                }
+                // A3: preempt the FCFS tail, in flight or not (never one
+                // selected in this batch: those precede `idx`).
+                let tail = self.running.len() - 1;
+                let mut victim = self.running.remove(tail);
+                if self.pp_inflight(&victim) > 0 {
+                    let k = key(&victim);
+                    *self.pp.as_mut().unwrap().epochs.entry(k).or_default() += 1;
+                }
+                self.preempt_request(&mut victim);
+                self.waiting.push_front(victim);
+                out.preempted += 1;
+                if tail == idx {
+                    // The request being grown: the running pass ends.
+                    break 'running;
+                }
+            }
+            self.kv_cache_manager
+                .allocate_blocks(&mut self.running[idx], tokens)
+                .expect("free-block check above guarantees allocation");
+            let r = &self.running[idx];
+            let before = r.num_computed_tokens;
+            self.kv_cache_manager
+                .publish_boundary_states(r, before, before + tokens);
+            out.entries.push((idx, self.pp_entry(r, tokens)));
+            budget -= tokens;
+            idx += 1;
+        }
+
+        // Then admissions (FCFS), unless growth preempted. A preempted
+        // request waits until its stale output drains.
+        if out.preempted > 0 {
+            return out;
+        }
+        let bs = self.config.block_size.max(1);
+        while budget > 0 && self.seqs_held() < self.config.max_num_seqs as usize {
+            let Some(pos) = self.pp_next_waiting() else {
+                break;
+            };
+            let request = &self.waiting[pos];
+            let lookup = self.kv_cache_manager.peek_prefix_cache(request);
+            let known = Self::known_tokens(request);
+            // A4: hits capped at num_tokens − 1, block-aligned.
+            let cached = (lookup.hbm_tokens.min(known.saturating_sub(1)) / bs) * bs;
+            let tokens = known.saturating_sub(cached).min(budget).min(cap);
+            if tokens == 0 {
+                break;
+            }
+            let chunk_end = cached + tokens;
+            let gate = match self.config.admission {
+                AdmissionRule::FullSequence => chunk_end.max(known),
+                AdmissionRule::FirstChunk => chunk_end,
+            };
+            if !self.kv_cache_manager.can_grow_to(request, gate) {
+                break;
+            }
+            let mut request = self.waiting.remove(pos).unwrap();
+            self.kv_cache_manager.record_prefix_lookup(&lookup);
+            request.num_cached_tokens = cached;
+            match request.lookup.as_mut() {
+                Some(l) => l.lookups += 1,
+                None => {
+                    request.lookup = Some(crate::request::LookupRecord {
+                        at: now,
+                        hbm_tokens: cached,
+                        tier_tokens: 0,
+                        promote_start: None,
+                        promote_land: None,
+                        lookups: 1,
+                    })
+                }
+            }
+            request.num_computed_tokens = cached;
+            self.kv_cache_manager.touch_boundary_state(&request, cached);
+            self.kv_cache_manager
+                .allocate_blocks(&mut request, tokens)
+                .expect("free-block check above guarantees allocation");
+            self.kv_cache_manager
+                .publish_boundary_states(&request, cached, chunk_end);
+            out.entries.push((self.running.len(), self.pp_entry(&request, tokens)));
+            self.running.push(request);
+            budget -= tokens;
+        }
+        out
+    }
+
+    /// Submit the formed batch: advance each request's scheduled frontier
+    /// and count its entry in flight until it retires.
+    pub(crate) fn submit_pp_batch(&mut self, entries: &[(usize, PpEntry)], now: f64) {
+        let pp = self.pp.as_mut().expect("a PP scheduler");
+        for (idx, e) in entries {
+            let r = &mut self.running[*idx];
+            debug_assert_eq!(r.request_id, e.request_id);
+            r.num_computed_tokens += e.tokens;
+            r.last_pass.get_or_insert((now, 0));
+            *pp.inflight.entry((e.request_id.clone(), e.attempt)).or_default() += 1;
+        }
+    }
+
+    /// Retire a batch at its final-stage completion: commit the sampled
+    /// tokens and progress of live entries, deliver stale entries' sampled
+    /// tokens to their preempted requests (no progress), ignore cancelled
+    /// attempts' outputs, and reap finished requests.
+    pub(crate) fn retire_pp_batch(&mut self, entries: &[PpEntry], now: f64) -> PpRetired {
+        let mut out = PpRetired::default();
+        for e in entries {
+            let pp = self.pp.as_mut().expect("a PP scheduler");
+            let k = (e.request_id.clone(), e.attempt);
+            if let Some(n) = pp.inflight.get_mut(&k) {
+                *n -= 1;
+                if *n == 0 {
+                    pp.inflight.remove(&k);
+                }
+            }
+            let current = pp.epochs.get(&k).copied().unwrap_or(0);
+            let same = |r: &Request| r.request_id == e.request_id && r.submission_attempt == e.attempt;
+            if e.epoch == current {
+                let Some(i) = self.running.iter().position(same) else {
+                    continue; // cancelled
+                };
+                let r = &mut self.running[i];
+                let mut produced = 0;
+                if e.samples && !r.is_finished() {
+                    if r.num_output_tokens == 0 && r.first_token_time.is_none() {
+                        r.first_token_time = Some(now);
+                    }
+                    r.num_output_tokens += 1;
+                    r.resuming = false;
+                    produced = 1;
+                    out.tokens.push((e.request_id.clone(), 1));
+                    if e.prefill {
+                        out.prefilled.push(e.request_id.clone());
+                    }
+                }
+                r.last_pass = Some((now, produced));
+                out.progress
+                    .push((e.request_id.clone(), e.prefill, e.start, e.tokens, produced));
+            } else if e.samples {
+                // Stale (A3): the preempted request, waiting for its drain,
+                // still receives the sampled token; its recompute covers it.
+                let Some(i) = self.waiting.iter().position(same) else {
+                    continue; // cancelled since
+                };
+                let r = &mut self.waiting[i];
+                if r.is_finished() {
+                    continue;
+                }
+                if r.num_output_tokens == 0 && r.first_token_time.is_none() {
+                    r.first_token_time = Some(now);
+                }
+                r.num_output_tokens += 1;
+                out.tokens.push((e.request_id.clone(), 1));
+                if r.is_finished() {
+                    // Its blocks were freed at preemption.
+                    let r = self.waiting.remove(i).unwrap();
+                    out.completed.push(r);
+                }
+            }
+        }
+        self.reap_finished(now, &mut out.completed);
+        out
+    }
+
+    /// Cancel running `request_id` now (A5): it leaves `running` and its
+    /// blocks free; outputs of its in-flight entries are ignored.
+    pub(crate) fn pp_cancel_running(&mut self, request_id: &str) -> Option<()> {
+        let i = self.running.iter().position(|r| r.request_id == request_id)?;
+        let mut r = self.running.remove(i);
+        self.kv_cache_manager.free_request(&mut r);
+        Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    /// A PP scheduler over the test model with `blocks` KV blocks.
+    fn pp_scheduler(edit: impl FnOnce(&mut SchedulerConfig), blocks: u64) -> Scheduler {
+        let mut config = Config::test_default();
+        config.scheduler.enable_chunked_prefill = true;
+        config.scheduler.long_prefill_token_threshold = 0;
+        config.scheduler.admission = AdmissionRule::FullSequence;
+        edit(&mut config.scheduler);
+        let model = config.model.clone();
+        let bs = config.scheduler.block_size;
+        let bytes = blocks * model.kv_block_bytes(bs);
+        let state = config.model.per_sequence_state_bytes();
+        let kv = KVCacheManager::new(bytes, bs, move |t| model.kv_storage_bytes(t), state, true);
+        let mut s = Scheduler::new(config.scheduler, kv);
+        s.enable_pp();
+        s
+    }
+
+    fn req(id: &str, prompt: u32, output: u32) -> Request {
+        Request::new(id.into(), 0, 0.0, prompt, output)
+    }
+
+    fn form_submit(s: &mut Scheduler, now: f64) -> Vec<PpEntry> {
+        let f = s.form_pp_batch(now);
+        s.submit_pp_batch(&f.entries, now);
+        f.entries.into_iter().map(|(_, e)| e).collect()
+    }
+
+    fn shape(es: &[PpEntry]) -> Vec<(&str, u32, u32)> {
+        es.iter().map(|e| (e.request_id.as_str(), e.start, e.tokens)).collect()
+    }
+
+    #[test]
+    fn prompt_chunks_flow_while_earlier_chunks_fly_and_decode_waits_for_its_token() {
+        let mut s = pp_scheduler(|c| c.max_num_batched_tokens = 10, 1000);
+        s.add_request(req("a", 25, 3));
+        let b0 = form_submit(&mut s, 0.0);
+        let b1 = form_submit(&mut s, 0.0);
+        let b2 = form_submit(&mut s, 0.0);
+        assert_eq!(shape(&b0), vec![("a", 0, 10)]);
+        assert_eq!(shape(&b1), vec![("a", 10, 10)]);
+        assert_eq!(shape(&b2), vec![("a", 20, 5)]);
+        assert!(b2[0].samples && !b1[0].samples);
+        // The prompt frontier is exhausted: nothing more until a token.
+        assert!(s.form_pp_batch(0.0).entries.is_empty());
+        assert!(s.retire_pp_batch(&b0, 1.0).tokens.is_empty());
+        assert!(s.retire_pp_batch(&b1, 2.0).tokens.is_empty());
+        let r = s.retire_pp_batch(&b2, 3.0);
+        assert_eq!(r.tokens, vec![("a".to_string(), 1)]);
+        assert_eq!(r.prefilled, vec!["a".to_string()]);
+        assert_eq!(s.running()[0].first_token_time, Some(3.0));
+        // One decode position, then wait again.
+        let d = form_submit(&mut s, 3.0);
+        assert_eq!(shape(&d), vec![("a", 25, 1)]);
+        assert!(!d[0].prefill && d[0].samples);
+        assert!(s.form_pp_batch(3.0).entries.is_empty());
+        s.retire_pp_batch(&d, 4.0);
+        let d = form_submit(&mut s, 4.0);
+        let r = s.retire_pp_batch(&d, 5.0);
+        assert_eq!(r.completed.len(), 1);
+        assert_eq!(r.completed[0].num_output_tokens, 3);
+    }
+
+    #[test]
+    fn three_prompts_share_a_ten_token_cap_and_carry_positions_over() {
+        // pp.md §8.3: P = 2, cap 10, three prompts with 6 eligible tokens each.
+        let mut s = pp_scheduler(|c| c.max_num_batched_tokens = 10, 1000);
+        for id in ["a", "b", "c"] {
+            s.add_request(req(id, 6, 4));
+        }
+        let b0 = form_submit(&mut s, 0.0);
+        let b1 = form_submit(&mut s, 0.0);
+        assert_eq!(shape(&b0), vec![("a", 0, 6), ("b", 0, 4)]);
+        assert_eq!(shape(&b1), vec![("b", 4, 2), ("c", 0, 6)]);
+        for b in [&b0, &b1] {
+            assert!(b.iter().map(|e| e.tokens).sum::<u32>() <= 10);
+        }
+    }
+
+    #[test]
+    fn input_and_scheduled_caps_and_the_threshold() {
+        // pp.md §8.3: isolated 20-token prompt, input cap 16, scheduled cap
+        // 10, threshold 4: two 10-token chunks.
+        let edit = |c: &mut SchedulerConfig| {
+            c.max_num_batched_tokens = 16;
+            c.pipeline.max_num_scheduled_tokens = Some(10);
+            c.long_prefill_token_threshold = 4;
+        };
+        let mut s = pp_scheduler(edit, 1000);
+        s.add_request(req("a", 20, 2));
+        assert_eq!(shape(&form_submit(&mut s, 0.0)), vec![("a", 0, 10)]);
+        assert_eq!(shape(&form_submit(&mut s, 0.0)), vec![("a", 10, 10)]);
+        // With another request waiting, the 4-token threshold applies, and
+        // both batch caps still hold.
+        let mut s = pp_scheduler(edit, 1000);
+        s.add_request(req("a", 20, 2));
+        s.add_request(req("b", 20, 2));
+        let b = form_submit(&mut s, 0.0);
+        assert_eq!(shape(&b), vec![("a", 0, 4), ("b", 0, 4)]);
+        let b = form_submit(&mut s, 0.0);
+        assert_eq!(shape(&b), vec![("a", 4, 4), ("b", 4, 4)]);
+    }
+
+    #[test]
+    fn kv_pressure_preempts_an_in_flight_tail_and_drains_its_stale_output() {
+        // pp.md §8.3 KV-pressure row, per §3.3 A3. Block size 16, 5 blocks:
+        // "a" (prompt 40, 3 blocks, spanning two in-flight batches) and "b"
+        // (prompt 31 + outputs, two blocks, growing into a third).
+        let mut s = pp_scheduler(|c| c.max_num_batched_tokens = 32, 5);
+        assert_eq!(s.config().block_size, 16);
+        s.add_request(req("b", 31, 40));
+        let b = form_submit(&mut s, 0.0);
+        s.retire_pp_batch(&b, 0.5);
+        s.add_request(req("a", 40, 2));
+        let b0 = form_submit(&mut s, 1.0);
+        assert_eq!(shape(&b0), vec![("b", 31, 1), ("a", 0, 31)]);
+        let b1 = form_submit(&mut s, 1.0);
+        assert_eq!(shape(&b1), vec![("a", 31, 9)]);
+        s.retire_pp_batch(&b0, 2.0);
+        // b's position 32 needs a third block: none free. The FCFS tail "a"
+        // has b1 in flight but is preempted anyway, its blocks freed now;
+        // the batch admits nothing.
+        s.add_request(req("c", 4, 2));
+        let f = s.form_pp_batch(2.0);
+        assert_eq!(f.preempted, 1);
+        assert_eq!(shape(&f.entries.iter().map(|e| e.1.clone()).collect::<Vec<_>>()), vec![("b", 32, 1)]);
+        s.submit_pp_batch(&f.entries, 2.0);
+        let d = f.entries.into_iter().map(|e| e.1).collect::<Vec<_>>();
+        assert_eq!(s.num_preemptions(), 1);
+        assert_eq!(s.kv_cache_manager().num_free_blocks(), 2);
+        let a = &s.waiting()[0];
+        assert_eq!((a.request_id.as_str(), a.num_output_tokens, a.num_computed_tokens), ("a", 0, 0));
+        // While its stale chunk flies, "a" is not re-admitted; "c" behind
+        // it is (b waits for its token).
+        let c = form_submit(&mut s, 2.1);
+        assert_eq!(shape(&c), vec![("c", 0, 4)]);
+        assert_eq!(s.waiting()[0].request_id, "a");
+        // The stale chunk drains: it delivers a's sampled token, records no
+        // progress, and a waits for recompute over prompt + 1.
+        let r = s.retire_pp_batch(&b1, 3.0);
+        assert_eq!(r.tokens, vec![("a".to_string(), 1)]);
+        assert!(r.progress.is_empty() && r.prefilled.is_empty(), "{r:?}");
+        let a = &s.waiting()[0];
+        assert_eq!((a.num_output_tokens, a.num_computed_tokens, a.first_token_time), (1, 0, Some(3.0)));
+        // Run to completion in FIFO order (depth 2): no duplicate tokens,
+        // no leaked blocks.
+        let mut tokens: HashMap<String, u32> = HashMap::from([("a".to_string(), 1), ("b".into(), 2)]);
+        let mut done = Vec::new();
+        let mut queue = std::collections::VecDeque::from([d, c]);
+        let mut now = 3.0;
+        for _ in 0..10_000 {
+            if queue.is_empty() && s.running().is_empty() && s.waiting().is_empty() {
+                break;
+            }
+            now += 0.1;
+            if queue.len() < 2 {
+                let b = form_submit(&mut s, now);
+                if !b.is_empty() {
+                    queue.push_back(b);
+                    continue;
+                }
+            }
+            let b = queue.pop_front().expect("progress");
+            let r = s.retire_pp_batch(&b, now);
+            for (id, n) in r.tokens {
+                *tokens.entry(id).or_default() += n;
+            }
+            done.extend(r.completed);
+        }
+        let outputs: HashMap<_, _> = done.iter().map(|r| (r.request_id.clone(), r.num_output_tokens)).collect();
+        assert_eq!(outputs, HashMap::from([("a".to_string(), 2), ("b".into(), 40), ("c".into(), 2)]));
+        assert_eq!(tokens, outputs);
+        assert_eq!(s.kv_cache_manager().num_free_blocks(), 5);
+    }
+
+    #[test]
+    fn cancellation_frees_kv_now_and_ignores_in_flight_outputs() {
+        // pp.md §3.3 A5.
+        let mut s = pp_scheduler(|c| c.max_num_batched_tokens = 16, 100);
+        s.add_request(req("a", 40, 2));
+        let b0 = form_submit(&mut s, 0.0);
+        let b1 = form_submit(&mut s, 0.0);
+        assert!(s.kv_cache_manager().num_free_blocks() < 100);
+        assert_eq!(s.pp_cancel_running("a"), Some(()));
+        assert_eq!(s.kv_cache_manager().num_free_blocks(), 100);
+        assert!(s.is_drained());
+        assert!(s.form_pp_batch(0.0).entries.is_empty());
+        for b in [&b0, &b1] {
+            let r = s.retire_pp_batch(b, 1.0);
+            assert!(r.tokens.is_empty() && r.progress.is_empty() && r.completed.is_empty());
+        }
+        assert_eq!(s.kv_cache_manager().num_free_blocks(), 100);
+    }
+}
