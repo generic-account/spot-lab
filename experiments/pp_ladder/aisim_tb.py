@@ -22,7 +22,7 @@ import json
 from pathlib import Path
 
 PREFILL = [128, 1024]
-DECODE_CTX = [640, 1088]          # sat: mean of 128 + U(0, 512); lone: 1024 + ~64
+DECODE_CTX = [384, 640, 1088]     # sat: mean of 128 + U(0, 512) = 384 (640 is the end-of-life context); lone: 1024 + ~64
 DECODE_B = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 160, 192, 224, 256]
 
 
