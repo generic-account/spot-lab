@@ -20,7 +20,7 @@ pub mod spec;
 pub use engine::{
     Engine, EvictOutcome, FailedRequest, FailureReason, HandoffEnd, HandoffFlow, HandoffStats,
     HeldRequest, IterationInfo, MigrationAbortReason, MigrationConfig, MigrationEvent,
-    MigrationEventKind, MigrationMode, MigrationRefused, Placement, PoolId, PpBatchRecord, PpHopRecord, PpRequestRecord, PpTiming, PpTrace,
+    MigrationEventKind, MigrationMode, MigrationRefused, Placement, PoolId, PpBatchRecord, PpComputeRecord, PpHopRecord, PpPoolMeta, PpRequestRecord, PpTiming, PpTrace,
     RequestProgress, RequestTiming, StepKind, StepOutcome, Topology, WorkerEvent, WorkerGauge,
     WorkerId, WorkerState,
 };

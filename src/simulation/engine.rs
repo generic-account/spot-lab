@@ -29,7 +29,9 @@ pub type PoolId = usize;
 mod migration;
 // SPOTLAB: PP (docs/design/pp.md §3.2).
 mod pp_stage;
-pub use pp_stage::{PpBatchRecord, PpHopRecord, PpRequestRecord, PpTiming, PpTrace};
+pub use pp_stage::{
+    PpBatchRecord, PpComputeRecord, PpHopRecord, PpPoolMeta, PpRequestRecord, PpTiming, PpTrace,
+};
 use pp_stage::{PpPipe, PpStart};
 pub use migration::{
     MigrationAbortReason, MigrationConfig, MigrationEvent, MigrationEventKind, MigrationMode,
@@ -859,6 +861,14 @@ enum EventKind {
         worker: usize,
         seq: u64,
         boundary: usize,
+    },
+    /// SPOTLAB: PP. A released compute intent: stage `stage` starts
+    /// computing batch `seq`.
+    PpComputeStart {
+        pool: PoolId,
+        worker: usize,
+        seq: u64,
+        stage: usize,
     },
     /// SPOTLAB: PP. Stage `stage` finished computing batch `seq`.
     PpStageDone {
@@ -2669,6 +2679,7 @@ impl Engine {
             | EventKind::WorkerJoin { pool: p, worker: w }
             | EventKind::WorkerRetire { pool: p, worker: w }
             | EventKind::PpHopStart { pool: p, worker: w, .. }
+            | EventKind::PpComputeStart { pool: p, worker: w, .. }
             | EventKind::PpStageDone { pool: p, worker: w, .. }
             | EventKind::PpHopDone { pool: p, worker: w, .. } => *p != pool || !members.contains(w),
             EventKind::HandoffStart(id) => !handoffs.contains(id),
@@ -3211,6 +3222,10 @@ impl Engine {
                 self.pp_hop_done(pool, worker, seq, boundary);
                 StepOutcome::new(now, StepKind::Iteration)
             }
+            EventKind::PpComputeStart { pool, worker, seq, stage } => {
+                self.pp_start_compute(pool, worker, seq, stage);
+                StepOutcome::new(now, StepKind::Iteration)
+            }
             EventKind::PpStageDone { pool, worker, seq, stage } => {
                 let (iteration, completions) = self.pp_stage_done(pool, worker, seq, stage);
                 StepOutcome {
@@ -3580,6 +3595,10 @@ impl Engine {
             Some(PpStart::Hop { pool, worker, seq, boundary }) => self.push(
                 self.current_time,
                 EventKind::PpHopStart { pool, worker, seq, boundary },
+            ),
+            Some(PpStart::Compute { pool, worker, seq, stage }) => self.push(
+                self.current_time,
+                EventKind::PpComputeStart { pool, worker, seq, stage },
             ),
             None => {}
         }

@@ -830,7 +830,7 @@ One directory per run: `runs/<experiment>/<run_id>/`.
 
 The expanded single-run config (`schema = "run.v2"`). Its keys, defaults and validation are documented in the module doc of `spotlab/src/driver/config.rs` (serde, `deny_unknown_fields`): sections `[engine]` (+ per-role `[engine.prefill]` / `[engine.decode]`), `[workload]`, `[windows]`, `[[slo]]`, `[timeouts]`, `[candidate]` (+ role tables, optional `variant`, `scheduler_profile`), optional `[policy]` (migration parameters; `overprovision_fallback`: `rebalance`, `rebalance_probe_s`, `rebalance_cooldown_s`, `rebalance_budget_frac`, `rebalance_drain_timeout_s`, `od_fallback`, availability.md §4.4), `[lifecycle]`, `[network]` (`weight_source`, `deser_gbps`, `parallel_streams`, `loader`, `burst_s`, `transport_efficiency`, `sharing`, `class_weights`, `class_priority`, `handoff_flow_cap`, `handoff_protocol`, PP: `pp_hop_latency_us`, `pp_hop_streams`), `[environment]` (episode windows: `unavailable = { params, params_sha256, scale, … }` and `launch.on_demand.in_spot_window`, availability.md §4.1), `[runs]`, optional `[outputs]` (`fleet_mix`, `policy_notes`, `event_digest`, `subwindow_s`, availability.md §4.4), optional `[pair]` and `[roles.<role>.spec]`.
 
-**PP stage timing and memory (pp.md §3.2–3.3, §4; package 3).** A configured aggregated PP role with width P > 1 (`multi_instance = "pp"`, `vllm_restart`) must carry `[roles.<role>.pp]` (the planner's stage layout inputs and `expect`; written by package 6) and `[engine].kv_blocks` equal to `expect.kv_blocks`. spotlab-run recomputes the layout from the model TOML, the table's inputs and the instance HBM (`PpLayout::resolve`, the planner's arithmetic in f64), and refuses the run unless the stage split, head layout and block counts match exactly and bytes within 4 B per rank. The table is rejected on P = 1 and legacy roles; P/D with PP stays rejected (package 4). Optional engine knobs, rejected on non-PP roles and in `--mode ff`:
+**PP stage timing and memory (pp.md §3.2–3.3, §4; package 3).** A configured aggregated PP role with width P > 1 (`multi_instance = "pp"`, `vllm_restart`) must carry `[roles.<role>.pp]` (the planner's stage layout inputs and `expect`; written by package 6) and `[engine].kv_blocks` equal to `expect.kv_blocks`. spotlab-run recomputes the layout from the model TOML, the table's inputs and its `hbm_bytes` (not the hardware preset; `PpLayout::resolve`, the planner's arithmetic in f64), and refuses the run unless the stage split, head layout and block counts match exactly and bytes within 4 B per rank. The table is rejected on P = 1 and legacy roles; P/D with PP stays rejected (package 4). Optional engine knobs, rejected on non-PP roles and in `--mode ff`:
 
 ```toml
 [engine.scheduler.pipeline]            # defaults = pinned vLLM 0.32, sync V1 runner (Q = P)
@@ -844,7 +844,13 @@ analytic_traversal_s = 0.05            # debug/gate only: injected full traversa
 
 Engine semantics follow pp.md §3.3: the engine loop is vLLM's `step_with_batch_queue` (an empty formation takes a zero-duration queue slot; the loop blocks on the oldest batch while the queue is full or after an empty formation); a running request whose work is in flight is skipped; on KV allocation failure the FCFS running tail is preempted even with work in flight (blocks freed at once, stale outputs still deliver their sampled token, re-admission after they drain); cancellation frees blocks at once. Stock async V2 (`Q = P + 1`) is not modeled.
 
-Hops: `x = pp_hop_latency_us + wire_bytes / r_link`; wire bytes = transmitted rows (graph-padded or eager) × 2 tensors × hidden × activation bytes; `r_link` = min(sender tx and receiver rx NIC caps at hop start, total and protocol sub-cap; per-hop cap = catalog single-flow limit (`rdma`, or `ip_placement_group` else `ip`) × `pp_hop_streams` × TP × transport efficiency). The hop protocol is `rdma` when the instance has a catalog RDMA sub-cap, else `ip` (NIC total when the catalog has no protocol caps). `manifest.components.engine[k].pp` records the resolved layout (`stage_layers`, `weight_bytes_per_rank`, `kv_bytes_per_block_per_rank`, `stage_kv_blocks`, `kv_blocks`, `tightest_stage`, …), its approximation label, and `timing` (labels `equal-stage split` and the omitted receive-side TP all-gather, engine and runner labels, queue depth, graph mode and capture sizes, hop protocol, latency, streams and cap, and the traversal source: `pricer` or `analytic`); `weight_load[k].pp_stage_bytes` the per-stage resident bytes each member loads. Setting `SPOTLAB_PP_TRACE=<path>` makes `spotlab-run` write a stage-event trace as JSONL (one `batch` line per submitted batch: submit, `tau`, entries `[request, attempt, start, positions]`, hops `{boundary, start, end, wire_bytes}`, retire; one `request` line per request: arrival, token times, TTFT, inter-token intervals); results are unchanged.
+Hops: `x = pp_hop_latency_us + wire_bytes / r_link`; wire bytes = transmitted rows (graph-padded or eager) × 2 tensors × hidden × activation bytes; `r_link` = min(sender tx and receiver rx NIC caps at hop start, total and protocol sub-cap; per-hop cap = catalog single-flow limit (`rdma`, or `ip_placement_group` else `ip`) × `pp_hop_streams` × TP × transport efficiency). The hop protocol is `rdma` when the instance has a catalog RDMA sub-cap, else `ip` (NIC total when the catalog has no protocol caps). `manifest.components.engine[k].pp` records the resolved layout (`stage_layers`, `weight_bytes_per_rank`, `kv_bytes_per_block_per_rank`, `stage_kv_blocks`, `kv_blocks`, `tightest_stage`, …), its approximation label, and `timing` (labels `equal-stage split` and the omitted receive-side TP all-gather, engine and runner labels, queue depth, graph mode and capture sizes, hop protocol, latency, streams and cap, and the traversal source: `pricer` or `analytic`); `weight_load[k].pp_stage_bytes` the per-stage resident bytes each member loads. Setting `SPOTLAB_PP_TRACE=<path>` makes `spotlab-run` write a stage-event trace as JSONL; results are unchanged. Lines, in order:
+
+- `{"kind": "meta", "pool", "stages" (P), "queue_depth" (Q), "max_num_batched_tokens", "max_num_scheduled_tokens", "long_prefill_token_threshold", "max_num_seqs", "block_size", "kv_blocks", "hop_latency_s", "wire_bytes_per_row", "graph_mode"}`: one per traced pool;
+- `{"kind": "batch", "pool", "worker_id", "seq", "submit", "tau", "entries": [[request, attempt, start, positions], …], "computes": [{"stage", "start", "end"}, …], "hops": [{"boundary", "start", "end", "wire_bytes"}, …], "retire"}`: one per submitted batch; `end`/`retire` are null when the worker was removed first;
+- `{"kind": "request", "request_id", "arrival", "prompt_tokens", "output_tokens" (target), "token_times", "ttft", "itl"}`: one per request.
+
+`manifest.timing_model` is `analytic` when every role is a PP pool timed by `analytic_traversal_s` (`analytic+aisim` / `analytic+roofline` when only some are), else `aisim` or `roofline`.
 
 **Configured PP roles (pp.md §6.1, §7; planner package 6).** The planner writes, for a role at
 width P > 1:
@@ -866,9 +872,10 @@ kv_blocks = 8652                         # tightest-stage block count (logical K
 stage_layers = [27, 27, 26]              # layers per stage, stage order (vLLM get_pp_indices)
 vocab_size = 128256                      # registry [models.<id>].pp
 tie_word_embeddings = false
-embedding_precision = "bf16"
+embedding_precision = "bf16"            # bf16 | fp16 | fp8
+hbm_bytes = 47244640256                  # HBM per GPU the planner sized with (required; Rust sizes from it)
 gpu_memory_utilization = 0.9             # 1 - planner workspace_frac
-workspace_bytes = 2000000000             # [timing].pp_workspace_gb x 1e9
+workspace_bytes = 2000000000             # integer bytes ([timing].pp_workspace_gb x 1e9); both sides size from it
 [roles.aggregated.pp.expect]             # recomputed by spotlab-run; a mismatch is a build error
 kv_heads_per_rank = 8
 kv_head_copies = 1
@@ -887,6 +894,9 @@ geometry plus these inputs (vocabulary, tied embeddings and embedding precision 
 table, sourced from the planner registry, never from the model TOML) under pp.md §4, compare it with `expect` (bytes within rounding; block counts
 exactly) and use `[engine].kv_blocks` as the logical capacity. `candidate_id` already hashes the
 role's `pp` and `multi_instance`. P = 1 configured roles and legacy roles never carry the table.
+The table is run identity: the run.v3 semantic projection carries it verbatim (run config field
+names) at `roles.<role>.pp`, next to `roles.<role>.spec`, so any input or `expect` change changes
+`run_id`; PP1 projections are unchanged.
 The `[engine].spec` of a PP role is the AISim PP1 artifact of the stage-local TP/EP.
 
 Availability config checks (parse time): `unavailable.params` needs `params_sha256` (64 lowercase hex) and excludes `from_fit` / `samples_s`; the other episode keys need `params`; `scale` finite and > 0; `n_ref` ≥ 1; `probe_s` finite and ≥ 1.0 or `"oracle"` (default 180); `rebalance` ∈ {`none`, `spothedge`}; `rebalance_probe_s` and `rebalance_drain_timeout_s` finite and ≥ 1.0; `rebalance_cooldown_s` finite and ≥ 0; `rebalance_budget_frac` ∈ (0, 1]; the OPF keys only with `overprovision_fallback`; `subwindow_s` finite and > 0; `in_spot_window.p_available` ∈ [0, 1]. At build, spotlab-run reads the params file once, refuses a SHA-256 mismatch, and parses that buffer. OPF accepts `replace_at = "kill"` (same as absent) or `"notice"`, and supports both rebalance and fallback settings.
@@ -941,7 +951,7 @@ plan snapshot. A successful run.v3 entry must also carry the planned execution I
 { "schema": "run.v2", "run_id": "…", "experiment": "…", "candidate_id": "…", "env_id": "…",
   "mode": "long_horizon", "rep": 3, "split": "selection | heldout",
   "pair": { "pair_id": "…", "arm": "base | event", "k": 2, "t0_s": 0.0, "t0_index": 0, "victim_ages_s": [], "cost_window": [0.0, 0.0] },
-  "commits": { "spotlab": "…" }, "il_patches": ["1", "2", "2b", "3", "4", "5", "6", "7", "8", "10", "11", "12", "13", "14", "15", "16", "17"], "timing_model": "aisim | roofline",
+  "commits": { "spotlab": "…" }, "il_patches": ["1", "2", "2b", "3", "4", "5", "6", "7", "8", "10", "11", "12", "13", "14", "15", "16", "17"], "timing_model": "aisim | roofline | analytic | analytic+<aisim|roofline>",
   "timing_keys": [], "router": { "entry": "kv_aware", "decode": "kv_aware_decode" },
   "components": { "workload": {}, "process": {}, "victim": "fraction", "availability": {}, "provider": {}, "policy": "drain",
                   "replace_at": null, "weight_load": {}, "engine": {}, "flow_sharing": {}, "handoff": {} },

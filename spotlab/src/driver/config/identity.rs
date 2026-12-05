@@ -534,7 +534,13 @@ impl RunConfig {
                 if let Some(checkpoint) = spec.draft_checkpoint {
                     resolved["draft_checkpoint"] = json!(checkpoint);
                 }
-                specs.insert(role, json!({"spec": resolved}));
+                specs.insert(role.clone(), json!({"spec": resolved}));
+            }
+            // SPOTLAB: PP package 3. A configured PP role's `[roles.<role>.pp]` (layout inputs
+            // and expect, run config field names) is execution identity; absent for PP1.
+            if let Some(table) = self.roles.get(&role).and_then(|r| r.pp.as_ref()) {
+                let entry = specs.entry(role.clone()).or_insert_with(|| json!({}));
+                entry["pp"] = typed(table, &format!("roles.{role}.pp"))?;
             }
         }
         let mut engine = json!({

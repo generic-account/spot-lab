@@ -53,7 +53,7 @@ pub struct PpModelInputs {
 /// Run config `[roles.<role>.pp]` of a configured PP role with P > 1
 /// (docs/schemas.md §6.1 "Configured PP roles"): the layout inputs the
 /// planner resolved, and the values it expects spotlab-run to recompute.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PpRoleTable {
     /// Layers per stage, stage order (must equal vLLM `get_pp_indices`).
@@ -61,15 +61,20 @@ pub struct PpRoleTable {
     pub vocab_size: u64,
     #[serde(default)]
     pub tie_word_embeddings: bool,
+    /// `bf16`, `fp16` or `fp8`.
     #[serde(default = "bf16")]
     pub embedding_precision: Precision,
+    /// HBM bytes per GPU the planner sized the stages with; spotlab-run sizes
+    /// from this value, not its hardware preset.
+    pub hbm_bytes: u64,
     pub gpu_memory_utilization: f64,
+    /// Integer bytes; both sides size from this integer.
     pub workspace_bytes: u64,
     pub expect: PpExpect,
 }
 
 /// `[roles.<role>.pp.expect]`: the planner's resolved layout.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PpExpect {
     pub kv_heads_per_rank: u32,
@@ -95,6 +100,18 @@ impl PpRoleTable {
         }
         if self.vocab_size == 0 {
             return Err("[roles.<role>.pp] vocab_size must be positive".into());
+        }
+        if self.hbm_bytes == 0 {
+            return Err("[roles.<role>.pp] hbm_bytes must be positive".into());
+        }
+        if !matches!(
+            self.embedding_precision,
+            Precision::Bf16 | Precision::Fp16 | Precision::Fp8
+        ) {
+            return Err(format!(
+                "[roles.<role>.pp] embedding_precision {:?}: one of bf16, fp16, fp8",
+                self.embedding_precision
+            ));
         }
         let p = self.stage_layers.len();
         let e = &self.expect;
@@ -733,14 +750,32 @@ mod tests {
                 .unwrap();
         let table: PpRoleTable = toml::from_str(
             "stage_layers = [27, 27, 26]\nvocab_size = 128256\ntie_word_embeddings = false\n\
-             embedding_precision = \"bf16\"\ngpu_memory_utilization = 0.9\nworkspace_bytes = 2000000000\n\
-             [expect]\nkv_heads_per_rank = 8\nkv_head_copies = 1\n\
+             embedding_precision = \"bf16\"\nhbm_bytes = 47244640256\ngpu_memory_utilization = 0.9\n\
+             workspace_bytes = 2000000000\n[expect]\nkv_heads_per_rank = 8\nkv_head_copies = 1\n\
              weight_bytes_per_rank = [25208997274, 23107650970, 24353158349]\n\
              kv_bytes_per_block_per_rank = [1769472, 1769472, 1703936]\nkv_blocks = 8652\n",
         )
         .unwrap();
         table.validate().unwrap();
         let inputs = PpLayoutInputs { model: table.model_inputs(), ..l40s(3, 1, 8192) };
+        assert_eq!(table.hbm_bytes, inputs.hbm_bytes);
+        // hbm_bytes is required; the embedding precision is bf16, fp16 or fp8.
+        let text = toml::to_string(&table).unwrap();
+        let without: Result<PpRoleTable, _> =
+            toml::from_str(&text.replace("hbm_bytes = 47244640256\n", ""));
+        assert!(without.is_err());
+        let fp32: PpRoleTable = toml::from_str(
+            &text.replace("embedding_precision = \"bf16\"", "embedding_precision = \"fp32\""),
+        )
+        .unwrap();
+        assert!(fp32.validate().is_err());
+        for ok in ["fp16", "fp8"] {
+            let t: PpRoleTable = toml::from_str(
+                &text.replace("embedding_precision = \"bf16\"", &format!("embedding_precision = {ok:?}")),
+            )
+            .unwrap();
+            t.validate().unwrap();
+        }
         // 44 GiB: the catalog's L40S hbm_gib_per_gpu.
         let l = PpLayout::resolve(&fp8dyn, inputs).unwrap();
         l.check(&table).unwrap();

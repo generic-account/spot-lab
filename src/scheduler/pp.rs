@@ -93,6 +93,7 @@ impl Scheduler {
     /// Make this a pipelined (P > 1) PP scheduler.
     pub(crate) fn enable_pp(&mut self) {
         self.pp = Some(PpState::default());
+        self.kv_cache_manager.set_full_blocks_only(true);
     }
 
     fn pp_inflight(&self, r: &Request) -> u32 {
@@ -534,6 +535,66 @@ mod tests {
         assert_eq!(outputs, HashMap::from([("a".to_string(), 2), ("b".into(), 40), ("c".into(), 2)]));
         assert_eq!(tokens, outputs);
         assert_eq!(s.kv_cache_manager().num_free_blocks(), 5);
+    }
+
+    fn hashed(id: &str, hashes: &[u64]) -> Request {
+        let mut r = req(id, 32, 2);
+        r.prompt_block_hashes = hashes.to_vec();
+        r
+    }
+
+    /// Two 32-token prompts sharing their first 16-token block, a 10-token
+    /// chunk threshold, and an unrelated request so the threshold applies.
+    fn shared_prefix_scheduler() -> Scheduler {
+        let mut s = pp_scheduler(
+            |c| {
+                c.max_num_batched_tokens = 64;
+                c.long_prefill_token_threshold = 10;
+            },
+            100,
+        );
+        assert_eq!(s.config().block_size, 16);
+        s.add_request(hashed("a", &[1, 2]));
+        s.add_request(hashed("c", &[7, 8]));
+        s
+    }
+
+    #[test]
+    fn only_full_blocks_at_the_scheduled_frontier_publish_prefixes() {
+        // pp.md §3.3 A4: A's first chunk schedules positions [0, 10) of its
+        // first block; the partial block stays private.
+        let mut s = shared_prefix_scheduler();
+        let b0 = form_submit(&mut s, 0.0);
+        assert_eq!(shape(&b0), vec![("a", 0, 10), ("c", 0, 10)]);
+        let b = hashed("b", &[1, 3]);
+        assert_eq!(s.kv_cache_manager().peek_prefix_cache(&b).hbm_tokens, 0);
+        // A's second chunk fills block 0 (frontier 20): B, admitted in the
+        // same batch, hits exactly that full block.
+        s.add_request(b);
+        let b1 = form_submit(&mut s, 0.0);
+        assert_eq!(shape(&b1), vec![("a", 10, 10), ("c", 10, 10), ("b", 16, 10)]);
+        // Blocks: a 2, c 2, b 1 private + 1 shared (block 0 counted once).
+        assert_eq!(s.kv_cache_manager().num_free_blocks(), 100 - 5);
+    }
+
+    #[test]
+    fn a_cancelled_partial_prefix_is_never_published() {
+        let mut s = shared_prefix_scheduler();
+        let b0 = form_submit(&mut s, 0.0);
+        assert_eq!(shape(&b0), vec![("a", 0, 10), ("c", 0, 10)]);
+        // A is cancelled with its first chunk in flight: its private block
+        // is freed, and nothing of it was ever published.
+        assert_eq!(s.pp_cancel_running("a"), Some(()));
+        assert_eq!(s.kv_cache_manager().num_free_blocks(), 100 - 1);
+        let b = hashed("b", &[1, 3]);
+        assert_eq!(s.kv_cache_manager().peek_prefix_cache(&b).hbm_tokens, 0);
+        s.add_request(b);
+        let b1 = form_submit(&mut s, 0.0);
+        assert_eq!(shape(&b1), vec![("c", 10, 10), ("b", 0, 10)]);
+        for b in [&b0, &b1] {
+            s.retire_pp_batch(b, 1.0);
+        }
+        assert_eq!(s.kv_cache_manager().num_free_blocks(), 100 - 3);
     }
 
     #[test]

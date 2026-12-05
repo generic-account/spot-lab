@@ -740,8 +740,8 @@ fn pp2_config(dir: &Path, mode: &str) -> PathBuf {
     let list = |v: Vec<u64>| v.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
     let table = format!(
         "\n[roles.aggregated.pp]\nstage_layers = [16, 16]\nvocab_size = 128256\n\
-         tie_word_embeddings = false\nembedding_precision = \"bf16\"\ngpu_memory_utilization = 0.9\n\
-         workspace_bytes = 2000000000\n[roles.aggregated.pp.expect]\nkv_heads_per_rank = 1\n\
+         tie_word_embeddings = false\nembedding_precision = \"bf16\"\nhbm_bytes = 85899345920\n\
+         gpu_memory_utilization = 0.9\nworkspace_bytes = 2000000000\n[roles.aggregated.pp.expect]\nkv_heads_per_rank = 1\n\
          kv_head_copies = 1\nweight_bytes_per_rank = [{}]\nkv_bytes_per_block_per_rank = [{}]\n\
          kv_blocks = {}\n",
         list(layout.stages.iter().map(|s| s.weight_bytes_per_rank.round() as u64).collect()),
@@ -789,6 +789,52 @@ fn cli_pp2_stage_timing_is_identical_failure_free_and_eviction_mode() {
 }
 
 #[test]
+fn cli_pp2_analytic_traversal_labels_timing_and_writes_the_gate_trace() {
+    let dir = tmp("pp2-analytic");
+    let cfg = pp2_config(&dir, "failure_free");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, text + "\n[engine.scheduler.pipeline]\nanalytic_traversal_s = 0.05\n").unwrap();
+    let out = dir.join("out");
+    let trace = dir.join("trace.jsonl");
+    let output = Command::new(env!("CARGO_BIN_EXE_spotlab-run"))
+        .env("SPOTLAB_PP_TRACE", &trace)
+        .arg(&cfg)
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let m = json(&out.join("manifest.json"));
+    assert_eq!(m["timing_model"], "analytic", "{m:#}");
+    let pp = &m["components"]["engine"][0]["pp"];
+    assert!(pp["timing"]["traversal"]["source"].as_str().unwrap().starts_with("analytic"));
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&trace)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let meta = &lines[0];
+    assert_eq!(meta["kind"], "meta");
+    assert_eq!((meta["stages"].as_u64(), meta["queue_depth"].as_u64()), (Some(2), Some(2)));
+    assert_eq!(meta["max_num_batched_tokens"], 8192);
+    assert_eq!(meta["max_num_scheduled_tokens"], 8192);
+    assert!(meta["long_prefill_token_threshold"].is_u64() && meta["max_num_seqs"].is_u64());
+    let batch = lines.iter().find(|l| l["kind"] == "batch").unwrap();
+    assert!((batch["tau"].as_f64().unwrap() - 0.025).abs() < 1e-12);
+    let computes = batch["computes"].as_array().unwrap();
+    assert_eq!(computes.iter().map(|c| c["stage"].as_u64().unwrap()).collect::<Vec<_>>(), vec![0, 1]);
+    for c in computes {
+        let (s, e) = (c["start"].as_f64().unwrap(), c["end"].as_f64().unwrap());
+        assert!((e - s - 0.025).abs() < 1e-9, "{c}");
+    }
+    let req = lines.iter().find(|l| l["kind"] == "request").unwrap();
+    assert!(req["prompt_tokens"].as_u64().unwrap() > 0 && req["output_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(req["token_times"].as_array().unwrap().len() as u64, req["output_tokens"].as_u64().unwrap());
+    if std::env::var_os("SPOTLAB_KEEP").is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
 fn cli_pp2_rejects_a_layout_that_does_not_match_expect() {
     let dir = tmp("pp2-expect");
     let cfg = pp2_config(&dir, "failure_free");
@@ -816,7 +862,7 @@ fn cli_ff_mode_rejects_pipeline_parallelism() {
                 max_num_seqs = 64\nblock_size = 64\npolicy = \"fcfs\"\nenable_chunked_prefill = true\n";
     for extra in [
         "[scheduler.pipeline]\ncudagraph_mode = \"none\"\n",
-        "[roles.aggregated.pp]\nstage_layers = [16, 16]\nvocab_size = 128256\n\
+        "[roles.aggregated.pp]\nstage_layers = [16, 16]\nvocab_size = 128256\nhbm_bytes = 85899345920\n\
          gpu_memory_utilization = 0.9\nworkspace_bytes = 2000000000\n[roles.aggregated.pp.expect]\n\
          kv_heads_per_rank = 1\nkv_head_copies = 1\nweight_bytes_per_rank = [1, 1]\n\
          kv_bytes_per_block_per_rank = [1, 1]\nkv_blocks = 100\n",

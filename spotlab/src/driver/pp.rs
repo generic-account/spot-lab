@@ -22,10 +22,13 @@ pub enum PpReload {
 
 /// SPOTLAB: PP package 3. When set (a file path), `spotlab-run` records the stage-event
 /// trace of every pipelined PP worker and writes it there as JSONL (debug and the pp.md §8.3
-/// gate; results are unchanged): one `{"kind": "batch", …}` line per submitted batch (submit
-/// time, entries `[request, attempt, start, positions]`, hops `{boundary, start, end,
-/// wire_bytes}`, retire time or null if dropped), then one `{"kind": "request", …}` line per
-/// request (arrival, committed token times, TTFT and inter-token intervals).
+/// gate; results are unchanged), documented in docs/schemas.md §6.1: one `{"kind": "meta", …}`
+/// line per traced pool (P, Q and the batch budgets), one `{"kind": "batch", …}` line per
+/// submitted batch (submit time, `tau`, entries `[request, attempt, start, positions]`,
+/// per-stage `computes` `{stage, start, end}`, hops `{boundary, start, end, wire_bytes}`,
+/// retire time or null if dropped), then one `{"kind": "request", …}` line per request
+/// (arrival, prompt length, output target, committed token times, TTFT and inter-token
+/// intervals).
 pub const PP_TRACE_ENV: &str = "SPOTLAB_PP_TRACE";
 
 /// Write `trace` as JSONL (see [`PP_TRACE_ENV`]).
@@ -34,6 +37,11 @@ pub fn write_pp_trace(trace: &inference_lab::simulation::PpTrace, path: &std::pa
     let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut out = std::io::BufWriter::new(file);
     let mut line = |v: serde_json::Value| writeln!(out, "{v}").map_err(|e| e.to_string());
+    for m in trace.pools.values() {
+        let mut v = serde_json::to_value(m).map_err(|e| e.to_string())?;
+        v["kind"] = "meta".into();
+        line(v)?;
+    }
     for b in &trace.batches {
         let mut v = serde_json::to_value(b).map_err(|e| e.to_string())?;
         v["kind"] = "batch".into();
@@ -44,6 +52,7 @@ pub fn write_pp_trace(trace: &inference_lab::simulation::PpTrace, path: &std::pa
         let itl: Vec<f64> = r.token_times.windows(2).map(|w| w[1] - w[0]).collect();
         line(serde_json::json!({
             "kind": "request", "request_id": id, "arrival": r.arrival,
+            "prompt_tokens": r.prompt_tokens, "output_tokens": r.output_tokens,
             "token_times": r.token_times, "ttft": ttft, "itl": itl,
         }))?;
     }

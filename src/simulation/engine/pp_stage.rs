@@ -15,6 +15,9 @@
 //! stage runs batches in FIFO order:
 //!
 //! * stage 0 starts its next compute once its previous send finished;
+//! * compute starts, like hop starts, are intents released after the driver
+//!   settles the timestamp (§6.2): a hop completion at `t` never commits a
+//!   (zero-compute) retirement ahead of a kill or timeout tied at `t`;
 //! * a stage holds a batch from the start of the hop into it (its posted
 //!   receive) until its own outgoing hop finishes, or its compute finishes
 //!   on the last stage;
@@ -81,6 +84,15 @@ impl PpTiming {
     }
 }
 
+/// One stage's compute of a traced batch.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PpComputeRecord {
+    pub stage: usize,
+    pub start: f64,
+    /// `None`: the worker was removed with the compute in flight.
+    pub end: Option<f64>,
+}
+
 /// One hop of a traced batch.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PpHopRecord {
@@ -104,6 +116,8 @@ pub struct PpBatchRecord {
     pub tau: f64,
     /// `(request, attempt, start position, positions)` in batch order.
     pub entries: Vec<(String, u32, u32, u32)>,
+    /// Per-stage compute intervals, in start order.
+    pub computes: Vec<PpComputeRecord>,
     pub hops: Vec<PpHopRecord>,
     /// Last-stage completion; `None` if the batch was dropped (worker removed).
     pub retire: Option<f64>,
@@ -113,12 +127,37 @@ pub struct PpBatchRecord {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct PpRequestRecord {
     pub arrival: f64,
+    /// Prompt length, tokens.
+    pub prompt_tokens: u32,
+    /// Output target (`max_output_tokens`).
+    pub output_tokens: u32,
     pub token_times: Vec<f64>,
+}
+
+/// One traced PP pool's configuration (recorded at its first batch).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PpPoolMeta {
+    pub pool: PoolId,
+    /// Stages `P`.
+    pub stages: u32,
+    /// Batch queue depth `Q`.
+    pub queue_depth: usize,
+    pub max_num_batched_tokens: u32,
+    pub max_num_scheduled_tokens: u32,
+    pub long_prefill_token_threshold: u32,
+    pub max_num_seqs: u32,
+    pub block_size: u32,
+    /// KV blocks of the tightest rank.
+    pub kv_blocks: usize,
+    pub hop_latency_s: f64,
+    pub wire_bytes_per_row: u64,
+    pub graph_mode: CudaGraphMode,
 }
 
 /// The opt-in stage-event trace of every pipelined worker (pp.md §8.3 gate inputs).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct PpTrace {
+    pub pools: BTreeMap<PoolId, PpPoolMeta>,
     pub batches: Vec<PpBatchRecord>,
     pub requests: BTreeMap<String, PpRequestRecord>,
 }
@@ -128,6 +167,8 @@ pub struct PpTrace {
 enum At {
     /// Waiting for stage 0.
     Queued,
+    /// Holds this stage; its compute-start intent is queued.
+    Ready(usize),
     Computing(usize),
     /// Computed on this stage, its hop not started (an intent may be queued).
     Computed(usize),
@@ -204,12 +245,21 @@ pub(crate) enum PpStart {
         seq: u64,
         boundary: usize,
     },
+    /// Start stage `stage`'s compute of batch `seq`.
+    Compute {
+        pool: PoolId,
+        worker: usize,
+        seq: u64,
+        stage: usize,
+    },
 }
 
 impl PpStart {
     pub(crate) fn on(&self, pool: PoolId, worker: usize) -> bool {
         match *self {
-            PpStart::Batch(p, w) | PpStart::Hop { pool: p, worker: w, .. } => p == pool && w == worker,
+            PpStart::Batch(p, w)
+            | PpStart::Hop { pool: p, worker: w, .. }
+            | PpStart::Compute { pool: p, worker: w, .. } => p == pool && w == worker,
         }
     }
 }
@@ -299,16 +349,46 @@ impl Engine {
                 );
                 (t, bw, fl)
             };
-            let arrivals: Vec<(String, f64)> = if tracing {
+            let arrivals: Vec<(String, PpRequestRecord)> = if tracing {
                 let running = w.scheduler.running();
                 formed
                     .entries
                     .iter()
-                    .map(|(i, e)| (e.request_id.clone(), running[*i].arrival_time))
+                    .map(|(i, e)| {
+                        let r = &running[*i];
+                        (e.request_id.clone(), PpRequestRecord {
+                            arrival: r.arrival_time,
+                            prompt_tokens: r.num_prompt_tokens,
+                            output_tokens: r.max_output_tokens,
+                            token_times: Vec::new(),
+                        })
+                    })
                     .collect()
             } else {
                 Vec::new()
             };
+            let meta = tracing.then(|| {
+                let c = w.scheduler.config();
+                let pipe = w.pp.as_ref().unwrap();
+                PpPoolMeta {
+                    pool,
+                    stages: pipe.timing.stages,
+                    queue_depth: pipe.timing.depth,
+                    max_num_batched_tokens: c.max_num_batched_tokens,
+                    max_num_scheduled_tokens: c
+                        .pipeline
+                        .max_num_scheduled_tokens
+                        .unwrap_or(c.max_num_batched_tokens)
+                        .min(c.max_num_batched_tokens),
+                    long_prefill_token_threshold: c.long_prefill_token_threshold,
+                    max_num_seqs: c.max_num_seqs,
+                    block_size: c.block_size,
+                    kv_blocks: w.scheduler.kv_cache_manager().total_blocks(),
+                    hop_latency_s: pipe.timing.hop_latency_s,
+                    wire_bytes_per_row: pipe.timing.wire_bytes_per_row,
+                    graph_mode: pipe.timing.graph_mode,
+                }
+            });
             w.scheduler.submit_pp_batch(&formed.entries, now);
             let rows: u32 = formed.entries.iter().map(|(_, e)| e.tokens).sum();
             let worker_id = w.global_id;
@@ -330,10 +410,12 @@ impl Engine {
                             .iter()
                             .map(|(_, e)| (e.request_id.clone(), e.attempt, e.start, e.tokens))
                             .collect(),
+                        computes: Vec::new(),
                         hops: Vec::new(),
                         retire: None,
                     },
                     arrivals,
+                    meta,
                 ));
             }
             pipe.slots.push_back(Some(seq));
@@ -351,12 +433,12 @@ impl Engine {
             });
             submitted = true;
         }
-        if let (Some((rec, arrivals)), Some(trace)) = (record, self.pp_trace.as_mut()) {
-            for (id, arrival) in arrivals {
-                trace.requests.entry(id).or_insert_with(|| PpRequestRecord {
-                    arrival,
-                    token_times: Vec::new(),
-                });
+        if let (Some((rec, arrivals, meta)), Some(trace)) = (record, self.pp_trace.as_mut()) {
+            if let Some(meta) = meta {
+                trace.pools.entry(pool).or_insert(meta);
+            }
+            for (id, r) in arrivals {
+                trace.requests.entry(id).or_insert(r);
             }
             trace.batches.push(rec);
             let k = trace.batches.len() - 1;
@@ -396,8 +478,6 @@ impl Engine {
 
     /// Start every compute that is ready and queue every hop that is ready.
     fn pp_advance(&mut self, pool: PoolId, slot: usize) {
-        let now = self.current_time;
-        let mut computes = Vec::new();
         let mut hops = Vec::new();
         let Some(pipe) = self.pipe_mut(pool, slot) else {
             return;
@@ -405,9 +485,9 @@ impl Engine {
         let last = pipe.holder.len() - 1;
         if pipe.holder[0].is_none() {
             if let Some(b) = pipe.batches.iter_mut().find(|b| b.at == At::Queued) {
-                b.at = At::Computing(0);
+                b.at = At::Ready(0);
                 pipe.holder[0] = Some(b.seq);
-                computes.push((b.seq, 0, now + b.tau));
+                hops.push(PpStart::Compute { pool, worker: slot, seq: b.seq, stage: 0 });
             }
         }
         for b in pipe.batches.iter_mut() {
@@ -418,10 +498,28 @@ impl Engine {
                 }
             }
         }
-        for (seq, stage, at) in computes {
-            self.push(at, EventKind::PpStageDone { pool, worker: slot, seq, stage });
-        }
         self.pp_batch_starts.extend(hops);
+    }
+
+    /// Release a queued compute start: stage `stage` computes batch `seq`
+    /// for `τ`.
+    pub(super) fn pp_start_compute(&mut self, pool: PoolId, slot: usize, seq: u64, stage: usize) {
+        let now = self.current_time;
+        let Some(pipe) = self.pipe_mut(pool, slot) else {
+            return;
+        };
+        let Some(b) = pipe.batch_mut(seq) else {
+            return;
+        };
+        if b.at != At::Ready(stage) {
+            return;
+        }
+        b.at = At::Computing(stage);
+        let at = now + b.tau;
+        if let (Some(k), Some(trace)) = (b.trace, self.pp_trace.as_mut()) {
+            trace.batches[k].computes.push(PpComputeRecord { stage, start: now, end: None });
+        }
+        self.push(at, EventKind::PpStageDone { pool, worker: slot, seq, stage });
     }
 
     /// Release a queued hop: price it from the NIC caps in force now.
@@ -502,14 +600,18 @@ impl Engine {
         pipe.holder[boundary] = None;
         let b = pipe.batch_mut(seq).expect("a hopping batch");
         debug_assert_eq!(b.at, At::Hopping(boundary));
-        b.at = At::Computing(boundary + 1);
-        let at = now + b.tau;
+        b.at = At::Ready(boundary + 1);
         if let (Some(k), Some(trace)) = (b.trace, self.pp_trace.as_mut()) {
             if let Some(h) = trace.batches[k].hops.iter_mut().rev().find(|h| h.boundary == boundary) {
                 h.end = Some(now);
             }
         }
-        self.push(at, EventKind::PpStageDone { pool, worker: slot, seq, stage: boundary + 1 });
+        self.pp_batch_starts.push_back(PpStart::Compute {
+            pool,
+            worker: slot,
+            seq,
+            stage: boundary + 1,
+        });
         self.pp_advance(pool, slot);
     }
 
@@ -521,9 +623,17 @@ impl Engine {
         seq: u64,
         stage: usize,
     ) -> (Option<IterationInfo>, Vec<RequestTiming>) {
+        let now = self.current_time;
         let Some(pipe) = self.pipe_mut(pool, slot) else {
             return (None, Vec::new());
         };
+        let trace_k = pipe.batch_mut(seq).and_then(|b| b.trace);
+        if let (Some(k), Some(trace)) = (trace_k, self.pp_trace.as_mut()) {
+            if let Some(c) = trace.batches[k].computes.iter_mut().rev().find(|c| c.stage == stage) {
+                c.end = Some(now);
+            }
+        }
+        let pipe = self.pipe_mut(pool, slot).unwrap();
         let last = pipe.holder.len() - 1;
         if stage < last {
             pipe.batch_mut(seq).expect("a computing batch").at = At::Computed(stage);
@@ -873,7 +983,13 @@ mod tests {
         assert_eq!(b0.hops.len(), 3);
         assert_eq!(b0.hops[0].wire_bytes, 640);
         assert!(b0.hops.iter().all(|h| h.end.is_some()));
+        assert_eq!(b0.computes.len(), 4);
+        assert!(b0.computes.iter().enumerate().all(|(k, c)| c.stage == k && c.end.is_some()));
+        assert_eq!(b0.computes[0].start, 0.0);
+        let meta = &t.pools[&0];
+        assert_eq!((meta.stages, meta.queue_depth, meta.max_num_batched_tokens), (4, 4, 64));
         let r = &t.requests["p"];
+        assert_eq!((r.prompt_tokens, r.output_tokens), (256, 2));
         assert_eq!(r.arrival, 0.0);
         // The last chunk queues behind earlier hops (7 + 9x); the decode's
         // one padded row hops 10 B.

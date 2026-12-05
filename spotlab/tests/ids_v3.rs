@@ -706,6 +706,66 @@ fn cli_identifies_run_v3_aggregated_pp1_vllm_restart() {
     assert!(id["run_id"].is_string());
 }
 
+/// The run.v3 `pd` fixture as an aggregated configured PP role of width `pp`.
+fn aggregated_pp(root: &Path, pp: i64, table: Option<&str>) -> String {
+    let text = materialize(&fixture(), "pd", &[], root);
+    let mut cfg: Value = toml::from_str(&text).unwrap();
+    let candidate = cfg["candidate"].as_table_mut().unwrap();
+    let mut role = candidate.remove("prefill").unwrap();
+    candidate.remove("decode");
+    candidate.remove("pd_ratio");
+    let r = role.as_table_mut().unwrap();
+    r.insert("multi_instance".into(), "pp".into());
+    r.insert("pp".into(), Value::Integer(pp));
+    if pp > 1 {
+        // One stage per p5.48xlarge.
+        r.insert("tp".into(), Value::Integer(8));
+    }
+    candidate.insert("aggregated".into(), role);
+    candidate.insert("policy".into(), "vllm_restart".into());
+    let mut text = toml::to_string(&cfg).unwrap();
+    if let Some(table) = table {
+        text.push_str(table);
+    }
+    text
+}
+
+#[test]
+fn configured_pp_layout_table_is_run_identity() {
+    // pp3 review: `[roles.<role>.pp]` changes (embedding ties, workspace, HBM) that keep the
+    // block count must still change the run ID; PP1 carries no such key.
+    let root = Scratch::new("pp-table");
+    let pp1 = aggregated_pp(&root.0, 1, None);
+    let mut cache = ContentCache::default();
+    let id1 = identify(&pp1, &root.0, &mut cache).unwrap();
+    assert!(id1.r.get("roles").and_then(|r| r.get("aggregated")).is_none(), "{}", id1.r);
+
+    let blocks = toml::from_str::<Value>(&pp1).unwrap()["engine"]["kv_blocks"].as_integer().unwrap();
+    let table = format!(
+        "\n[roles.aggregated.pp]\nstage_layers = [16, 16]\nvocab_size = 128256\n\
+         tie_word_embeddings = false\nembedding_precision = \"bf16\"\nhbm_bytes = 85899345920\n\
+         gpu_memory_utilization = 0.9\nworkspace_bytes = 2000000000\n[roles.aggregated.pp.expect]\n\
+         kv_heads_per_rank = 1\nkv_head_copies = 1\nweight_bytes_per_rank = [10, 10]\n\
+         kv_bytes_per_block_per_rank = [4, 4]\nkv_blocks = {blocks}\n"
+    );
+    let base = aggregated_pp(&root.0, 2, Some(&table));
+    let id = identify(&base, &root.0, &mut cache).unwrap();
+    let pp = &id.r["roles"]["aggregated"]["pp"];
+    assert_eq!(pp["stage_layers"], json!([16, 16]));
+    assert_eq!(pp["hbm_bytes"], json!(85899345920u64));
+    assert_eq!(pp["workspace_bytes"], json!(2000000000u64));
+    assert_eq!(pp["expect"]["kv_blocks"], json!(blocks));
+    for (from, to) in [
+        ("tie_word_embeddings = false", "tie_word_embeddings = true"),
+        ("workspace_bytes = 2000000000", "workspace_bytes = 2000000001"),
+        ("hbm_bytes = 85899345920", "hbm_bytes = 85899345921"),
+        ("weight_bytes_per_rank = [10, 10]", "weight_bytes_per_rank = [10, 11]"),
+    ] {
+        let other = identify(&base.replace(from, to), &root.0, &mut cache).unwrap();
+        assert_ne!(other.run_id, id.run_id, "{to}");
+    }
+}
+
 #[test]
 fn pricing_manifest_uses_canonical_identity_and_omits_empty_digests() {
     let f = fixture();

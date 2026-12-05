@@ -115,6 +115,12 @@ pub struct Request {
     /// identified by the request's block hashes.
     pub kv_blocks: KvHold,
 
+    /// SPOTLAB: PP (pp.md §3.3 A4). Held content blocks within the hashed
+    /// prompt range kept private (anonymous) because they are not yet full
+    /// at the scheduled frontier; they join the hashed path once full.
+    /// Always 0 unless the manager publishes full blocks only.
+    pub(crate) kv_private: u32,
+
     /// Auxiliary KV blocks: fixed per-sequence state and sliding windows.
     /// Unshared; released with the request. A count.
     pub aux_blocks: KvHold,
@@ -273,6 +279,7 @@ impl Request {
             session: None,
             worker: None,
             kv_blocks: KvHold::default(),
+            kv_private: 0,
             aux_blocks: KvHold::default(),
             kv_leaf: None,
             kv_path: Path::default(),

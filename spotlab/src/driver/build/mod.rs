@@ -111,8 +111,28 @@ pub fn build_driver(
 }
 
 impl ResolvedRun<'_> {
+    /// The role pricers and the run's `timing_model` label: `aisim` or `roofline`, or
+    /// `analytic` when every role is a PP pool timed by an injected
+    /// `analytic_traversal_s` (`analytic+<label>` when only some are).
     pub fn load_pricers(&self) -> Result<(RolePricers, String), String> {
-        load_pricers_with(&self.cfg, self.base, Some(&self.engines))
+        let (pricers, label) = load_pricers_with(&self.cfg, self.base, Some(&self.engines))?;
+        let roles = self.cfg.candidate.roles()?;
+        let mut analytic = 0;
+        for (role, rc) in &roles {
+            let re = self.cfg.role_engine(*role, Some(&self.engines))?;
+            if self.cfg.role_uses_pp(rc)
+                && rc.pp > 1
+                && re.scheduler.pipeline.analytic_traversal_s.is_some()
+            {
+                analytic += 1;
+            }
+        }
+        let label = match analytic {
+            0 => label,
+            n if n == roles.len() => "analytic".into(),
+            _ => format!("analytic+{label}"),
+        };
+        Ok((pricers, label))
     }
 
     pub fn build_driver(
@@ -765,7 +785,8 @@ fn pp_stage_setup(
             stages: rc.pp,
             tp: rc.tp,
             ep: rc.ep,
-            hbm_bytes: cluster.hardware.memory_capacity,
+            // The planner's HBM per GPU (pp.md §4), not the hardware preset.
+            hbm_bytes: table.hbm_bytes,
             gpu_memory_utilization: table.gpu_memory_utilization,
             workspace_bytes: table.workspace_bytes,
             block_size: sched.block_size,
