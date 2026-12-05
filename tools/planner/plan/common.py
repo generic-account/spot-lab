@@ -73,6 +73,10 @@ class Options:
     out: Path
     zone: str = DEFAULT_ZONE
     coverage: Optional[List[Path]] = None  # default: <data_root>/data/coverage/{coverage,long_context}.json
+    # PP-stage coverage (docs/schemas.md §4 "PP-stage coverage"): a separate index that only
+    # configured PP roles read, after the legacy one. Default: <data_root>/data/coverage/
+    # pp_coverage.json when `coverage` is defaulted too; none when `coverage` is explicit.
+    pp_coverage: Optional[List[Path]] = None
     max_horizon_s: float = 30 * 86400.0  # cap for t_end auto; beyond → first-order only (§6.3/§6.4)
     first_order_window_s: float = 86400.0  # failure-free window for first-order-only cells
     timing_dir: Optional[Path] = None  # compiled AISim specs <sha>.bin (+ systems) → [engine].spec
@@ -207,6 +211,8 @@ def options_dict(opts: Options) -> dict:
     # Run configs resolve symlinks, so data/ can appear outside either logical root.
     d["data_dir"] = str((opts.data_root / "data").resolve())
     d["coverage"] = [str(Path(p).resolve()) for p in opts.coverage] if opts.coverage is not None else None
+    if opts.pp_coverage is not None:  # absent by default: existing plan.json / sizing keys unchanged
+        d["pp_coverage"] = [str(Path(p).resolve()) for p in opts.pp_coverage]
     # v3 staging (absent for v2 plans: their plan.json is unchanged). The sizing path is persisted
     # so the runner's budget re-plan reuses it instead of re-sizing (search-v3 §3.11).
     for k in ("sizing", "spotlab_bin"):
@@ -225,4 +231,7 @@ SIZING_OPTION_KEYS = ("root", "data_root", "data_dir", "zone", "coverage", "max_
 
 def sizing_options(opts: Options) -> dict:
     d = options_dict(opts)
-    return {k: d.get(k) for k in SIZING_OPTION_KEYS}
+    out = {k: d.get(k) for k in SIZING_OPTION_KEYS}
+    if "pp_coverage" in d:  # only when set explicitly (legacy sizing.json stays comparable)
+        out["pp_coverage"] = d["pp_coverage"]
+    return out

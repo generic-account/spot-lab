@@ -469,6 +469,7 @@ Run.v2 retains its existing discount and manifest formats.
   - `pp_purpose` (`pp_stage` | `sanity_a100` | `survey`) and `runtime_spec` (`file`, `alias` = `spec_path`, full `spec_sha256`; the staged spec equals the probe compile).
   - Everything else (`usable`, `provenance_by_context`, hence `measured_frac`) is computed exactly as for legacy tuples.
   - Load it only into the PP roles' coverage lookup. The legacy `coverage.json` lookup, its ids and artifact references never read it.
+  - Planner: `--pp-coverage` / `Options.pp_coverage` (default `<data-root>/data/coverage/pp_coverage.json` when `--coverage` is defaulted too; none when `--coverage` is explicit) builds `Context.pp_coverage`. `check_pp_shape` uses the legacy row when it is usable and otherwise the PP-stage row; legacy shapes never consult it. The option is written to `plan.json` options and sizing options only when set.
 
 ---
 

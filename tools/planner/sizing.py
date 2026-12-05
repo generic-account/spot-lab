@@ -82,6 +82,8 @@ def _portable_options(options: dict) -> dict:
     root, data_root = Path("/repo"), Path("/data-root")
     prefixes = path_prefixes(options, root, data_root)
     paths = {k: relocate_paths(options.get(k), prefixes) for k in ("coverage", "timing_dir", "systems")}
+    if "pp_coverage" in options:  # only when set explicitly (sizing_options)
+        paths["pp_coverage"] = relocate_paths(options["pp_coverage"], prefixes)
     return dict(options, **paths, root=str(root), data_root=str(data_root), data_dir=str(data_root / "data"))
 
 

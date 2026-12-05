@@ -582,11 +582,18 @@ def build_context(spec: dict, opts: Options) -> Context:
     types = C.load_provider(provider_path)
     il = C.load_il_model(resolve(opts, entry["il_toml"]))
     cov_paths = opts.coverage
+    pp_paths = opts.pp_coverage
     if cov_paths is None:
         base = opts.data_root / "data" / "coverage"
         cov_paths = [base / "coverage.json", base / "long_context.json"]
+        if pp_paths is None:
+            pp_paths = [base / "pp_coverage.json"]
     tuples = C.load_coverage(cov_paths)
     cov = C.CoverageIndex(tuples) if tuples else None
+    # A separate index: PP-stage rows share the PP1 key of legacy no-fit rows and must never
+    # enter the legacy lookup (docs/schemas.md §4 "PP-stage coverage").
+    pp_tuples = C.load_coverage(pp_paths or [])
+    pp_cov = C.CoverageIndex(pp_tuples) if pp_tuples else None
     wl = C.workload_stats(str(resolve(opts, spec["workload"]["file"])))
     draft_cfg = None
     if entry.get("eagle3_draft_config"):
@@ -595,7 +602,7 @@ def build_context(spec: dict, opts: Options) -> Context:
         draft_cfg = json.loads(p.read_text()) if p.exists() else None
     ctx = Context(opts.root, types, il, entry, cov, spec["timing"], wl, reg, il_hardware_mode=opts.il_hardware,
                   speculation=dict(spec.get("speculation") or {}), eagle3_draft_config=draft_cfg,
-                  provider_path=provider_path)
+                  provider_path=provider_path, pp_coverage=pp_cov)
     if spec.get("_v3"):
         ctx.v3 = True
         if entry.get("variants"):

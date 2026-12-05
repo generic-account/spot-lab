@@ -8,6 +8,8 @@
 # Workload: [workload].file of the spec.
 workloads/mooncake-conversation.c131072.jsonl          # planner workload stats (rate, splice); spotlab-run arrivals
 workloads/mooncake-conversation.c131072.meta.json      # planner: context histogram and splice duration (<file>.meta.json)
+workloads/mooncake-conversation.c40960.jsonl           # Qwen3-235B-A22B base (40,960 native context; tools/adapters/mooncake.py)
+workloads/mooncake-conversation.c40960.meta.json       # its sidecar
 
 # Environment: [environment].process.fit of the spec.
 # Add tools/burst/inputs-availability.txt when staging a windowed-availability experiment.
@@ -16,6 +18,7 @@ env/fit_pooled.json                                    # planner cells (regime_c
 # Coverage: the planner's default --coverage (<data-root>/data/coverage/{coverage,long_context}.json).
 coverage/coverage.json                                 # planner feasibility, measured_frac, timing artifact references
 coverage/long_context.json                             # planner long-context extension (default coverage input)
+coverage/pp_coverage.json                              # PP-stage tuples (default --pp-coverage; PP roles only)
 
 # Compiled AISim specs (--timing-dir): stage the bin filenames referenced by coverage below.
 # Legacy coverage derives these aliases from compile.spec_sha256. stage_inputs.sh requires
@@ -28,6 +31,16 @@ timing/specs/34fca0d3faf34518.bin                      # p5en.48xlarge H200 TP8
 timing/specs/d539e7b8c16658d9.bin                      # g6e.48xlarge  L40S TP8
 timing/specs/bd5d0f6e0b4ac773.bin                      # g7e.24/48xlarge RTX PRO 6000 TP4
 timing/specs/3486ee9825fdd833.bin                      # g7e.48xlarge  RTX PRO 6000 TP8
+timing/specs/f182430c0ce2e09b.bin                      # g6e.12/24xlarge L40S TP4 (legacy tuple; PP stage TP4)
+# PP stage specs (coverage/pp_coverage.json; tools/coverage/pp_coverage.py --specs): plain copies.
+timing/specs/49f728cd6b1b7f15.bin                      # Llama-3.1-70B BF16, g6e 1-GPU L40S TP1
+timing/specs/183df721e26c4250.bin                      # Llama-3.1-405B BF16, L40S TP1
+timing/specs/558d9e60f20481d4.bin                      # Llama-3.1-405B BF16, L40S TP4
+timing/specs/eae875f351205338.bin                      # Llama-3.1-405B BF16, RTX PRO 6000 TP1
+timing/specs/df71c99e4f51e042.bin                      # Llama-3.1-405B BF16, H100 TP1
+timing/specs/f1f18715950317c3.bin                      # Qwen3-235B-A22B BF16, L40S TP1
+timing/specs/7c35b25df5dca485.bin                      # Qwen3-235B-A22B BF16, RTX PRO 6000 TP1
+timing/specs/ad82e24cd535e5b9.bin                      # Qwen3-235B-A22B BF16, H100 TP1
 
 # AISim systems root (--systems; written into [engine].systems, read by spotlab-run's AISim
 # pricer). Shared top-level files whole, plus the data of the four GPUs above; the other

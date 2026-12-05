@@ -1,0 +1,27 @@
+# meta-llama/Meta-Llama-3.1-405B (BF16), from the HF config.json (AISim's pinned copy,
+# aisim_core/model_configs/meta-llama--Meta-Llama-3.1-405B_config.json): 126 layers,
+# hidden 16384, 128 q / 8 kv heads, head_dim 128, intermediate 53248, vocab 128256
+# (untied), max_position_embeddings 131072 (llama3 RoPE scaling, native 128k).
+# Params 405,853,388,800 (bf16; attention + SwiGLU MLP + norms + embedding + lm_head).
+# KV = 2 * 126 * 8 * 128 * 2 B = 516,096 B/token for the whole model.
+# Does not fit one 8-GPU H100 instance at BF16: PP shapes only (docs/design/pp.md;
+# coverage: data/coverage/pp_coverage.json). Timing comes from AisimPricer; this file
+# only sets KV geometry and memory.
+
+name = "Llama-3.1-405B"
+hidden_dim = 16384
+max_seq_len = 131072
+attention_precision = "bf16"
+
+[[weights]]
+precision = "bf16"
+active_params = 405853388800
+resident_params = 405853388800
+
+[[layers]]
+kind = "attention"
+count = 126
+heads = 128
+head_dim = 128
+kv_heads = 8
+kv_precision = "bf16"
