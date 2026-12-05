@@ -409,7 +409,12 @@ impl Flows {
     /// SPOTLAB: patch 4. Set an edge's capacity, from the last advance on
     /// (advance to the time of the change first); rates are recomputed.
     pub fn set_capacity(&mut self, edge: EdgeId, bytes_per_sec: f64) {
-        self.settle_bucket_clock();
+        if self.bucket_mode {
+            self.settle_bucket_clock();
+        } else {
+            // Attribute the lazy interval to the capacity in effect during it.
+            self.integrate(self.now);
+        }
         self.buckets.remove(&edge);
         self.edges[edge].capacity = bytes_per_sec;
         self.rates_dirty = true;
@@ -655,7 +660,7 @@ impl Flows {
         if self.rates_dirty {
             // SPOTLAB (B1): the fast path of `advance` moves `self.now` without
             // settling each transfer, and `add_edge` / `mark_nic` /
-            // `set_capacity` / `cancel` / `tag` set `rates_dirty` without
+            // `cancel` / `tag` set `rates_dirty` without
             // settling either. `next_done_at` below is `self.now + remaining /
             // rate`, so settle every transfer to `self.now` under its old
             // rate first; otherwise the completion is armed late by the time
@@ -2546,6 +2551,25 @@ mod tests {
         assert!(f.advance(9.5).is_empty());
         let done = f.advance(10.0);
         assert_eq!(done, vec![(Owner::External, "wl:a".to_string())], "completes at t = 10");
+    }
+
+    #[test]
+    fn capacity_change_charges_lazy_nic_seconds_at_the_old_capacity() {
+        let mut f = Flows::new();
+        let edge = f.add_edge("nic", 1.0);
+        f.mark_nic(edge);
+        f.submit("wl:a".into(), Owner::External, vec![edge], 10, 0.0, 0.0);
+        assert!(f.advance(0.0).is_empty());
+        assert!(f.advance(4.0).is_empty());
+        assert_eq!(f.edges()[edge].bytes_moved, 0.0, "advance stayed lazy");
+
+        f.set_capacity(edge, 2.0);
+        assert_eq!(f.next_completion_delay(), Some(3.0));
+        assert_eq!(f.edges()[edge].bytes_moved, 4.0);
+        assert_eq!(f.class_stats[FlowClass::Wl.idx()].nic_seconds, 4.0);
+        assert_eq!(f.advance(7.0), vec![(Owner::External, "wl:a".to_string())]);
+        assert_eq!(f.edges()[edge].bytes_moved, 10.0);
+        assert_eq!(f.class_stats[FlowClass::Wl.idx()].nic_seconds, 7.0);
     }
 
     /// The same through `next_completion_delay` directly (no advance between

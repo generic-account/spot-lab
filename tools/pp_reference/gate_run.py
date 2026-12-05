@@ -602,6 +602,26 @@ def fixtures() -> list[dict]:
     add("fx_duplicate_copy_survives", _fx(P=2, cap=64, thr=10, blocks=3, arrivals=[
         _a("A", 0.0, 16, 1, prefix=p16), _a("B", 0.0, 16, 20, prefix=p16),
         _a("U", 8.0, 10, 1), _a("C", 12.0, 17, 1, prefix=p16)]))
+    # A and B start X independently. When A needs a decode slot, it preempts B,
+    # whose blocks [X', Y] are released. A's slot evicts Y while A still holds X.
+    px = {"id": "dup-order", "len": 16}
+    pxy = {"id": "dup-order", "len": 32}
+    add("fx_duplicate_mixed_release_order", _fx(P=3, cap=24, thr=11, blocks=3, arrivals=[
+        _a("A", 0.0, 16, 2, prefix=px),
+        _a("B", 0.0, 32, 1, prefix=pxy),
+        _a("probe", 30.0, 33, 1, prefix=pxy)]),
+        first_starts={"A": 0, "B": 0, "probe": 16})
+    # Both copies of X are resident before A and Z finish. B later cancels.
+    # Free order is X, Z, X'.
+    # H hits the first X and needs one more slot. This evicts Z, which V probes.
+    pz = {"id": "dup-order-z", "len": 16}
+    add("fx_duplicate_hit_preserves_copy_age", _fx(P=4, cap=39, thr=15, blocks=3, arrivals=[
+        _a("A", 0.0, 16, 1, prefix=px, timeout_s=6.1),
+        _a("Z", 0.0, 16, 1, prefix=pz, timeout_s=6.1),
+        _a("B", 0.1, 16, 1, prefix=px, timeout_s=6.1),
+        _a("H", 20.0, 17, 1, prefix=px, timeout_s=6.1),
+        _a("V", 30.0, 17, 1, prefix=pz, timeout_s=6.1)]),
+        first_starts={"A": 0, "B": 0, "H": 16, "V": 0})
     # §8.4 closed form: single dependent decode, TPOT = P tau + (P-1) x
     for P, tau, x in ((2, 1.0, 0.25), (4, 0.5, 0.1), (3, 0.2, 0.7)):
         add(f"fx_closed_form_P{P}", _fx(P=P, cap=64, tau=tau,
@@ -696,6 +716,10 @@ def closed_form_checks(tr: C.Trace, spec: dict, exp: dict) -> list[str]:
         got = [[[e["req"], e["start"], e["count"]] for e in b["entries"]] for b in bs]
         if got[:len(exp["entries_prefix"])] != exp["entries_prefix"]:
             bad.append(f"entries {got[:len(exp['entries_prefix'])]} != {exp['entries_prefix']}")
+    for rid, want in exp.get("first_starts", {}).items():
+        got = next((e["start"] for b in bs for e in b["entries"] if e["req"] == rid), None)
+        if got != want:
+            bad.append(f"{rid} first start {got} != {want}")
     if "max_tokens" in exp and any(sum(e["count"] for e in b["entries"]) > exp["max_tokens"] for b in bs):
         bad.append(f"a batch exceeds {exp['max_tokens']} tokens")
     if "max_entry" in exp and any(e["count"] > exp["max_entry"] for b in bs for e in b["entries"]):

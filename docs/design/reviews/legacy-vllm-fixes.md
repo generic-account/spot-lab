@@ -112,3 +112,13 @@ Earlier burst runs:
 ## 7. Open item
 
 The radix change (`DupSet`, ghosts, the re-stamp in `take_free`) has had only a self-review, because this task ran without subagents. An independent review is recommended before the next sweep.
+
+## 8. Round 2 — physical copies, publication frontier and NIC accounting
+
+The round-1 claim about substituting copies does not hold. A hit removes the first published surviving copy from the free queue. Switching its release stamp with a duplicate's can change which unrelated hash is evicted.
+
+Round 2 replaces `DupSet`, ghosts and stamp substitution with physical copy records. The change stays within the KV allocation and ownership path. Each copy holds its own refcount, and release queues zero-ref copies in reverse request order across both shared and independently computed blocks. A peer reader takes a ref on the same first copy as a local hit. Recycling removes only the selected copy and advances the source version even if the hash survives. The radix still indexes prefixes and tier ranges, and prefix lookup stops at the first missing hash.
+
+Legacy scheduling passes the scheduled frontier separately from lookahead reservation and caps publication at the known sequence length (A4). A NIC capacity change settles elapsed transfers before applying the new divisor to NIC-seconds.
+
+Five Rust regressions cover the original scenarios. The two duplicate LRU cases also run through the PP event gate, with explicit expected starting offsets. The Python reference already releases physical blocks in reverse order and retains the first surviving copy in publication order.

@@ -794,9 +794,10 @@ impl Scheduler {
                         break;
                     }
                     let extra = if pad { self.spec_nextn } else { 0 };
-                    if !self.kv_cache_manager.can_grow_to_cached(
+                    if !self.kv_cache_manager.can_reserve_to(
                         request,
                         computed + tokens_to_schedule + self.spec_lookahead,
+                        computed + tokens_to_schedule,
                         computed,
                     ) {
                         break;
@@ -807,9 +808,10 @@ impl Scheduler {
                     // reference (they were skipped by the transfer); the
                     // rest are fresh and publish the prompt's hashes here.
                     self.kv_cache_manager
-                        .allocate_blocks_sharing(
+                        .allocate_with_lookahead(
                             &mut request,
-                            tokens_to_schedule + self.spec_lookahead,
+                            tokens_to_schedule,
+                            self.spec_lookahead,
                             computed,
                         )
                         .expect("free-block check above guarantees allocation");
@@ -1025,9 +1027,12 @@ impl Scheduler {
                 if !self
                     .kv_cache_manager
                     .can_grow_to_cached(request, gate_tokens, cached_tokens)
-                    || !self
-                        .kv_cache_manager
-                        .can_grow_to_cached(request, slot_end, cached_tokens)
+                    || !self.kv_cache_manager.can_reserve_to(
+                        request,
+                        slot_end,
+                        chunk_end,
+                        cached_tokens,
+                    )
                 {
                     // Nothing runs and nothing is in flight, so no block will
                     // free itself: the KV is held by other waiting requests'
@@ -1073,7 +1078,12 @@ impl Scheduler {
                 self.kv_cache_manager
                     .touch_boundary_state(&request, cached_tokens);
                 self.kv_cache_manager
-                    .allocate_blocks(&mut request, tokens_to_schedule + self.spec_lookahead)
+                    .allocate_with_lookahead(
+                        &mut request,
+                        tokens_to_schedule,
+                        self.spec_lookahead,
+                        cached_tokens,
+                    )
                     .expect("free-block check above guarantees allocation");
                 self.kv_cache_manager
                     .publish_boundary_states(&request, cached_tokens, chunk_end);
@@ -1184,10 +1194,13 @@ impl Scheduler {
 
             // SPOTLAB: A4 / L1. Allocate even with no new block: a private
             // (partial) block that fills this step joins the hashed path.
+            let cached = self.running[idx].num_cached_tokens;
             self.kv_cache_manager
-                .allocate_blocks(
+                .allocate_with_lookahead(
                     &mut self.running[idx],
-                    tokens_to_schedule + self.spec_lookahead,
+                    tokens_to_schedule,
+                    self.spec_lookahead,
+                    cached,
                 )
                 .expect("free-block check above guarantees allocation");
             // SPOTLAB: patch 16 (spec). A decode pass verifies its bonus
@@ -3636,6 +3649,36 @@ mod tests {
         let steps = 1 + rest.iter().filter(|b| !b.is_empty()).count();
         assert_eq!(steps, 7);
         assert_eq!(s.kv_cache_manager().num_free_blocks(), 1000);
+    }
+
+    #[test]
+    fn legacy_lookahead_cannot_publish_a_session_extension_hash() {
+        let mut s = legacy_cached(|c| c.max_num_batched_tokens = 64, 8);
+        s.set_speculation(1, 1);
+        let mut a = hashed_request("A", 31, 1, &[1, 2]);
+        a.session = Some(Box::new(crate::request::SessionStep {
+            session: 0,
+            step: 0,
+            gap: 0.0,
+            shared_tokens: 0,
+            shared_prefill_tokens: 0,
+            shared_decode_tokens: 0,
+            kind: None,
+            parent_bytes_written: None,
+            reuse_distance_bytes: None,
+            parent_bytes_touched: None,
+            reuse_touched_bytes: None,
+            next_gap: None,
+            next_shared_tokens: 32,
+        }));
+        s.add_request(a);
+        assert_eq!(legacy_step(&mut s, 0.0), sh(&[("A", 0, 31)]));
+        assert_eq!(s.running()[0].kv_blocks.len(), 2);
+        let probe = hashed_request("probe", 33, 1, &[1, 2]);
+        assert_eq!(
+            s.kv_cache_manager().peek_prefix_cache(&probe).hbm_tokens,
+            16
+        );
     }
 
     #[test]

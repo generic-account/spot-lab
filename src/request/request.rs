@@ -123,8 +123,8 @@ pub struct Request {
     /// SPOTLAB: pp.md §3.3 A4. Ids of the duplicate copies this request
     /// holds: its own physical copy of each full block it computed whose
     /// hash was already cached (vLLM V1 keeps every copy, each with its own
-    /// reference count and free-queue position; see the radix `DupSet`).
-    pub(crate) kv_extras: Vec<u64>,
+    /// reference count and free-queue position). Entries are (hash, copy id).
+    pub(crate) kv_extras: Vec<(u64, u64)>,
 
     /// Auxiliary KV blocks: fixed per-sequence state and sliding windows.
     /// Unshared; released with the request. A count.

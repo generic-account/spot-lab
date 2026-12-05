@@ -1,31 +1,7 @@
-//! The topology's KV state as a radix tree over block hashes.
-//!
-//! Every request's KV is a root → leaf path of the tree; a node is a run of
-//! consecutive blocks no request diverges inside. State is kept per node as
-//! *ranges* rather than per block: for each worker, the HBM-resident prefix,
-//! the live requests pinning it, its free portion as stamped runs, and any
-//! landing (in-flight promotion) ranges; for each store, the ranges held,
-//! stamped for eviction. Two requests ending at different positions of the
-//! same node leave a breakpoint, so a node carries as many runs as distinct
-//! ends touched it — a handful — instead of one entry per block.
-//!
-//! Along one path, free-time stamps are non-increasing with position (a
-//! request that ends at `E` frees everything before `E` at once), so the
-//! least recently freed run of a node is always its tail and eviction never
-//! punches a hole in HBM. Stores may hold non-prefix ranges (write-back
-//! writes tails first); a lookup only sees the prefix reachable from
-//! position 0.
-//!
-//! Block hashes are cumulative (a hash identifies a chain position), so two
-//! hash sequences agree on a prefix exactly when they agree at its last
-//! position: comparisons are per node boundary, divergence points by binary
-//! search, never per block.
-//!
-//! A lookup tier may also be peer HBM. Unlike a store it owns no ranges:
-//! lookup reads sibling workers' resident prefixes directly and returns the
-//! concrete source worker with each span. Fetch-source references share the
-//! HBM pin boundary with live requests, so recycling cannot pass a span a
-//! promotion is reading.
+//! The radix indexes cumulative block hashes and tier ranges. Each worker
+//! tracks its published HBM copies separately, with one refcount and free
+//! order entry per copy. A prefix lookup stops at the first missing hash;
+//! a later hash can remain cached after an earlier one has been evicted.
 
 use crate::config::{EvictionPolicy, HbmEviction};
 use rustc_hash::FxHashMap;
@@ -77,16 +53,6 @@ pub struct Path {
     pub blocks: u32,
 }
 
-/// A free (unpinned, resident) run of a node's blocks in a worker's HBM,
-/// stamped for eviction order.
-#[derive(Debug, Clone, Copy)]
-struct Run {
-    start: u32,
-    end: u32,
-    seq: u64,
-    key: u64,
-}
-
 /// Blocks reserved in HBM for a promotion in flight.
 #[derive(Debug, Clone)]
 struct Landing {
@@ -98,45 +64,48 @@ struct Landing {
 /// One worker's view of one node.
 #[derive(Debug, Clone, Default)]
 struct HbmState {
-    /// Blocks `[0, resident)` are in HBM (fresh, hit, or promoted).
-    resident: u32,
-    /// Live requests ending at each node offset (`end → count`); positions
-    /// below the largest end are pinned.
+    /// Published positions. Eviction can leave holes within the node.
+    resident: BTreeSet<u32>,
+    /// Request ends, used to count references to a landing when it publishes.
     refs: BTreeMap<u32, u32>,
-    /// Promotion readers pinning another worker's HBM as a source. Like
-    /// request references these pin a prefix: HBM residency is contiguous,
-    /// so a protected middle span necessarily protects everything before it.
-    fetch_refs: BTreeMap<u32, u32>,
-    /// Free portion `[pinned, resident)` as runs, ascending by position,
-    /// stamps non-increasing.
-    runs: Vec<Run>,
-    /// Ranges beyond `resident` reserved for promotions in flight.
+    /// Ranges reserved for promotions in flight.
     landing: Vec<Landing>,
-    /// HBM hit counts as breakpoints `(end, count)`, ascending by end,
-    /// counts non-increasing (a hit covers a prefix).
+    /// HBM hit counts as breakpoints `(end, count)`, ascending by end.
     hits: Vec<(u32, u32)>,
 }
 
 impl HbmState {
-    fn pinned(&self) -> u32 {
-        self.refs
-            .keys()
-            .chain(self.fetch_refs.keys())
-            .next_back()
-            .copied()
-            .unwrap_or(0)
+    fn is_empty(&self) -> bool {
+        self.resident.is_empty() && self.refs.is_empty() && self.landing.is_empty()
     }
 
-    fn is_empty(&self) -> bool {
-        self.resident == 0
-            && self.refs.is_empty()
-            && self.fetch_refs.is_empty()
-            && self.landing.is_empty()
+    fn resident_end(&self, start: u32, limit: u32) -> u32 {
+        let mut end = start;
+        for &pos in self.resident.range(start..limit) {
+            if pos != end {
+                break;
+            }
+            end += 1;
+        }
+        end
     }
 
     /// The landing range starting exactly at `resident`, if any.
     fn landing_at(&self, at: u32) -> Option<&Landing> {
         self.landing.iter().find(|l| l.start == at)
+    }
+
+    fn landing_covers(&self, pos: u32) -> bool {
+        self.landing.iter().any(|l| l.start <= pos && pos < l.end)
+    }
+
+    fn remove_ref(&mut self, end: u32) {
+        if let Some(count) = self.refs.get_mut(&end) {
+            *count -= 1;
+            if *count == 0 {
+                self.refs.remove(&end);
+            }
+        }
     }
 }
 
@@ -216,17 +185,13 @@ impl Node {
     }
 }
 
-/// Order entry: `(key, seq, node)`; the node's evictable tail run.
-type HbmOrder = BTreeSet<(u64, u64, NodeId)>;
-
 #[derive(Debug)]
 struct WorkerMeta {
     total: u32,
     /// Blocks never used.
     unused: u32,
-    /// Sum of free-run lengths.
-    free_in_runs: u32,
-    order: HbmOrder,
+    /// Free published copies ordered by (policy key, release sequence, hash, id).
+    order: BTreeSet<(u64, u64, u64, u64)>,
     seq: u64,
     policy: HbmEviction,
     backed_first: bool,
@@ -241,48 +206,32 @@ struct WorkerMeta {
     /// cumulative hash of the boundary's last block (see [`StateEntry`]).
     states: FxHashMap<u64, StateEntry>,
     /// Their free order, `(key, seq, hash)`: stamped from `seq` like the
-    /// content runs, so recycling interleaves the two by recency.
+    /// content copies, so recycling interleaves the two by recency.
     state_order: BTreeSet<(u64, u64, u64)>,
     /// Sum of the checkpoints' weights: free (evictable) blocks.
     state_blocks: u32,
-    /// SPOTLAB: A4 duplicate copies, by the block's cumulative hash.
-    dups: FxHashMap<u64, DupSet>,
-    /// Free order of free extras `(key, seq, hash, id)` and ghost first
-    /// copies (`id == 0`), interleaved with the content runs by stamp.
-    dup_order: BTreeSet<(u64, u64, u64, u64)>,
-    /// Free extras plus ghost first copies: evictable blocks.
-    dup_free: u32,
-    /// Live (held) extra id -> its hash.
-    extra_hash: FxHashMap<u64, u64>,
-    next_extra: u64,
+    cached: FxHashMap<u64, CachedBlock>,
+    next_copy: u64,
 }
 
-/// SPOTLAB: pp.md §3.3 A4 (Codex review of fb3b089, item 1). Extra
-/// physical copies of one cached block on one worker. vLLM 0.32's
-/// `BlockHashToBlockMap` keeps every cached copy of a hash, each with its own
-/// reference count and free-queue position, and a lookup returns the first
-/// one inserted. The tree's resident block stands for that first copy;
-/// `extras` are the later ones, in insertion order. Each extra is held only
-/// by the request that computed it (`free == None`) or sits in the free
-/// order (`free == Some(stamp)`). The first copy is a *ghost* when only
-/// extra owners pin it in the tree (their prefix references cover it): free
-/// in vLLM terms, so it counts as free, is evictable at `ghost`'s stamp, and
-/// a hit on it costs a free block.
-#[derive(Debug, Default)]
-struct DupSet {
-    extras: Vec<Extra>,
-    ghost: Option<(u64, u64)>,
+#[derive(Debug)]
+struct CachedBlock {
+    node: NodeId,
+    pos: u32,
+    /// In publication order. Cache hits always use the first surviving copy.
+    copies: Vec<BlockCopy>,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Extra {
+#[derive(Debug)]
+struct BlockCopy {
     id: u64,
+    refs: u32,
     free: Option<(u64, u64)>,
 }
 
 /// SPOTLAB: patch 13. One boundary state checkpoint in a worker's HBM:
 /// `weight` blocks cached and unreferenced, recycled whole in free order
-/// with the content runs (AISim's grouped state copy, vLLM's SWA tail and
+/// with the content copies (AISim's grouped state copy, vLLM's SWA tail and
 /// compressor-state blocks of one boundary).
 #[derive(Debug, Clone, Copy)]
 struct StateEntry {
@@ -423,7 +372,7 @@ pub struct Acquired {
     /// Free-but-cached blocks pulled back into use.
     pub hits_on_free: u32,
     /// SPOTLAB (A4): ids of the duplicate copies this request now holds.
-    pub extras: Vec<u64>,
+    pub extras: Vec<(u64, u64)>,
 }
 
 /// A region a store evicted or expired.
@@ -542,7 +491,6 @@ impl Radix {
         self.workers[w] = Some(WorkerMeta {
             total,
             unused: total,
-            free_in_runs: 0,
             order: BTreeSet::new(),
             seq: 0,
             policy,
@@ -553,11 +501,8 @@ impl Radix {
             states: FxHashMap::default(),
             state_order: BTreeSet::new(),
             state_blocks: 0,
-            dups: FxHashMap::default(),
-            dup_order: BTreeSet::new(),
-            dup_free: 0,
-            extra_hash: FxHashMap::default(),
-            next_extra: 1,
+            cached: FxHashMap::default(),
+            next_copy: 1,
         });
     }
 
@@ -615,17 +560,13 @@ impl Radix {
         let m = self.wm(w);
         m.total = 0;
         m.unused = 0;
-        m.free_in_runs = 0;
         m.order.clear();
         m.tiers.clear();
         m.fetch_pins = 0;
         m.states.clear();
         m.state_order.clear();
         m.state_blocks = 0;
-        m.dups.clear();
-        m.dup_order.clear();
-        m.dup_free = 0;
-        m.extra_hash.clear();
+        m.cached.clear();
         m.source_version = m.source_version.wrapping_add(1);
         self.landing_nodes.retain(|(worker, _), _| *worker != w);
         for node in touched {
@@ -681,140 +622,73 @@ impl Radix {
         self.workers[w].as_mut().expect("registered worker")
     }
 
-    /// Free blocks of worker `w`: never used plus free runs (plus, SPOTLAB
-    /// patch 13, cached boundary state checkpoints, which are evictable,
-    /// and, A4, free duplicate copies and ghost first copies).
+    /// Free blocks include blank slots, reclaimable content and checkpoints.
     pub fn free_blocks(&self, w: WorkerId) -> u32 {
         let m = self.w(w);
-        m.unused + m.free_in_runs + m.state_blocks + m.dup_free
+        m.unused + m.order.len() as u32 + m.state_blocks
     }
 
-    // ------------------------------------------------------------------
-    // SPOTLAB: pp.md §3.3 A4. Duplicate copies (see [`DupSet`]).
-
-    /// Live requests on `w` whose prefix references cover position `pos`
-    /// of `node`.
-    fn holders_at(&self, w: WorkerId, node: NodeId, pos: u32) -> u32 {
-        self.nodes[node as usize]
-            .hbm
-            .get(&w)
-            .map_or(0, |h| h.refs.range(pos + 1..).map(|(_, c)| *c).sum())
-    }
-
-    /// The hash of `node`'s block `pos` when worker `w` tracks copies of it.
-    fn dup_hash(&self, w: WorkerId, node: NodeId, pos: u32) -> Option<u64> {
-        let m = self.w(w);
-        if m.dups.is_empty() {
-            return None;
-        }
-        let hash = *self.nodes[node as usize].hashes.get(pos as usize)?;
-        m.dups.contains_key(&hash).then_some(hash)
-    }
-
-    fn next_stamp(&mut self, w: WorkerId) -> (u64, u64) {
-        let key = self.state_key(w);
+    fn hold_first_copy(&mut self, w: WorkerId, hash: u64) {
         let m = self.wm(w);
-        m.seq += 1;
-        (key, m.seq)
+        let copy = &mut m.cached.get_mut(&hash).expect("resident block").copies[0];
+        if let Some((key, seq)) = copy.free.take() {
+            m.order.remove(&(key, seq, hash, copy.id));
+        }
+        copy.refs += 1;
     }
 
-    /// Re-derive whether the first copy at `node`/`pos` is a ghost (pinned
-    /// only by extra owners). A new ghost takes `stamp`, or now. A ghost
-    /// whose last holder left hands its stamp to a free extra (copies are
-    /// interchangeable: only the multiset of free stamps matters) and the
-    /// first copy itself becomes an ordinary free run.
-    fn dup_check(&mut self, w: WorkerId, node: NodeId, pos: u32, stamp: Option<(u64, u64)>) {
-        let Some(hash) = self.dup_hash(w, node, pos) else {
-            return;
+    fn release_copy(&mut self, w: WorkerId, hash: u64, id: Option<u64>) {
+        let (node, pos) = {
+            let block = &self.w(w).cached[&hash];
+            (block.node, block.pos)
         };
-        let holders = self.holders_at(w, node, pos);
-        let fresh_stamp = match stamp {
-            Some(s) => s,
-            None => self.next_stamp(w),
-        };
-        let m = self.wm(w);
-        let set = m.dups.get_mut(&hash).expect("tracked above");
-        let live = set.extras.iter().filter(|e| e.free.is_none()).count() as u32;
-        let ghost = holders > 0 && holders == live;
-        match (ghost, set.ghost) {
-            (true, None) => {
-                set.ghost = Some(fresh_stamp);
-                m.dup_order.insert((fresh_stamp.0, fresh_stamp.1, hash, 0));
-                m.dup_free += 1;
-            }
-            (false, Some(g)) => {
-                set.ghost = None;
-                m.dup_order.remove(&(g.0, g.1, hash, 0));
-                m.dup_free -= 1;
-                if holders == 0 {
-                    if let Some(e) = set
-                        .extras
-                        .iter_mut()
-                        .filter(|e| e.free.is_some())
-                        .max_by_key(|e| e.free)
-                    {
-                        let old = e.free.expect("free");
-                        if old > g {
-                            m.dup_order.remove(&(old.0, old.1, hash, e.id));
-                            m.dup_order.insert((g.0, g.1, hash, e.id));
-                            e.free = Some(g);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        if set.extras.is_empty() && set.ghost.is_none() {
-            m.dups.remove(&hash);
-        }
-    }
-
-    /// The requests owning `ids` released them: each extra joins the free
-    /// order (tail first: the last id gets the oldest stamp). Ids promoted
-    /// to first copy meanwhile are gone and skipped.
-    pub fn release_extras(&mut self, w: WorkerId, ids: &[u64]) {
-        for &id in ids.iter().rev() {
-            let Some(hash) = self.wm(w).extra_hash.remove(&id) else {
-                continue;
-            };
-            let st = self.next_stamp(w);
-            let m = self.wm(w);
-            let set = m.dups.get_mut(&hash).expect("live extra has a set");
-            let e = set.extras.iter_mut().find(|e| e.id == id).expect("live extra");
-            e.free = Some(st);
-            m.dup_order.insert((st.0, st.1, hash, id));
-            m.dup_free += 1;
-        }
-    }
-
-    /// Recycle the free-order entry `(hash, id)`: a free extra goes; a ghost
-    /// first copy goes and the oldest extra becomes the first copy (its
-    /// owner, if live, now holds the tree block it already pinned).
-    fn evict_dup(&mut self, w: WorkerId, key: u64, seq: u64, hash: u64, id: u64) {
-        let m = self.wm(w);
-        m.dup_order.remove(&(key, seq, hash, id));
-        m.dup_free -= 1;
-        let set = m.dups.get_mut(&hash).expect("ordered copy has a set");
-        if id != 0 {
-            set.extras.retain(|e| e.id != id);
+        let key = if matches!(self.w(w).policy, HbmEviction::Outlook {}) {
+            self.nodes[node as usize].outlook_key_at(pos).0
         } else {
-            set.ghost = None;
-            let first = set.extras.remove(0);
-            match first.free {
-                None => {
-                    m.extra_hash.remove(&first.id);
-                }
-                Some(f) => {
-                    // The new first copy is free: still a ghost.
-                    m.dup_order.remove(&(f.0, f.1, hash, first.id));
-                    m.dup_order.insert((f.0, f.1, hash, 0));
-                    set.ghost = Some(f);
-                }
-            }
+            0
+        };
+        let m = self.wm(w);
+        let copies = &mut m.cached.get_mut(&hash).unwrap().copies;
+        let copy = match id {
+            Some(id) => copies
+                .iter_mut()
+                .find(|copy| copy.id == id)
+                .expect("held copy"),
+            None => &mut copies[0],
+        };
+        copy.refs = copy.refs.checked_sub(1).expect("releasing a held copy");
+        if copy.refs == 0 {
+            m.seq += 1;
+            copy.free = Some((key, m.seq));
+            m.order.insert((key, m.seq, hash, copy.id));
         }
-        if set.extras.is_empty() && set.ghost.is_none() {
-            m.dups.remove(&hash);
+    }
+
+    fn publish_copy(&mut self, w: WorkerId, node: NodeId, pos: u32, refs: u32) -> (u64, bool) {
+        let hash = self.nodes[node as usize].hashes[pos as usize];
+        let m = self.wm(w);
+        let id = m.next_copy;
+        m.next_copy += 1;
+        let block = m.cached.entry(hash).or_insert_with(|| CachedBlock {
+            node,
+            pos,
+            copies: Vec::new(),
+        });
+        let first = block.copies.is_empty();
+        block.copies.push(BlockCopy {
+            id,
+            refs,
+            free: None,
+        });
+        if first {
+            self.nodes[node as usize]
+                .hbm
+                .entry(w)
+                .or_default()
+                .resident
+                .insert(pos);
         }
+        (id, first)
     }
 
     // ------------------------------------------------------------------
@@ -1272,10 +1146,8 @@ impl Radix {
             debug_assert_eq!(pos as u32, self.nodes[cur as usize].depth + node_len);
             let next = hashes[pos];
             let Some(child) = self.nodes[cur as usize].child(next) else {
-                // Backed-first HBM recycling deliberately looks ahead by node
-                // tail-runs. Keep its node boundaries stable; otherwise a
-                // compacted run changes which backed block is selected. With
-                // no such state, extending a childless leaf is range-equivalent.
+                // Keep existing node boundaries for tiered demotion and
+                // backed-first workers.
                 let append_in_place = {
                     let node = &self.nodes[cur as usize];
                     node.children.is_empty()
@@ -1382,14 +1254,16 @@ impl Radix {
         // HBM state per worker.
         let workers: Vec<WorkerId> = self.nodes[node as usize].hbm.keys().copied().collect();
         for w in workers {
-            // Drop this node's order entry; re-add both after the split.
-            self.order_remove(w, node);
             let mut head = self.nodes[node as usize].hbm.remove(&w).unwrap();
-            let mut tail_state = HbmState {
-                resident: head.resident.saturating_sub(k),
-                ..Default::default()
-            };
-            head.resident = head.resident.min(k);
+            let tail_positions = head.resident.split_off(&k);
+            let mut tail_state = HbmState::default();
+            for pos in tail_positions {
+                let hash = self.nodes[tail as usize].hashes[(pos - k) as usize];
+                let block = self.wm(w).cached.get_mut(&hash).unwrap();
+                block.node = tail;
+                block.pos = pos - k;
+                tail_state.resident.insert(pos - k);
+            }
             // Refs: ends beyond k pin the whole head and continue in the tail.
             let mut head_refs = BTreeMap::new();
             for (&end, &c) in &head.refs {
@@ -1401,36 +1275,6 @@ impl Radix {
                 }
             }
             head.refs = head_refs;
-            let mut head_fetch_refs = BTreeMap::new();
-            for (&end, &c) in &head.fetch_refs {
-                if end > k {
-                    *head_fetch_refs.entry(k).or_insert(0) += c;
-                    *tail_state.fetch_refs.entry(end - k).or_insert(0) += c;
-                } else {
-                    *head_fetch_refs.entry(end).or_insert(0) += c;
-                }
-            }
-            head.fetch_refs = head_fetch_refs;
-            let mut head_runs = Vec::new();
-            for r in head.runs.drain(..) {
-                if r.end <= k {
-                    head_runs.push(r);
-                } else if r.start >= k {
-                    tail_state.runs.push(Run {
-                        start: r.start - k,
-                        end: r.end - k,
-                        ..r
-                    });
-                } else {
-                    head_runs.push(Run { end: k, ..r });
-                    tail_state.runs.push(Run {
-                        start: 0,
-                        end: r.end - k,
-                        ..r
-                    });
-                }
-            }
-            head.runs = head_runs;
             let mut head_landing = Vec::new();
             for l in head.landing.drain(..) {
                 if l.end <= k {
@@ -1469,8 +1313,6 @@ impl Radix {
             if !tail_state.is_empty() || !tail_state.hits.is_empty() {
                 self.nodes[tail as usize].hbm.insert(w, tail_state);
             }
-            self.order_refresh(w, node);
-            self.order_refresh(w, tail);
         }
 
         // Store state.
@@ -1632,8 +1474,7 @@ impl Radix {
             (Some((t, u)), Some((t2, u2))) if u == k && t == t2 => Some((t, k + u2)),
             _ => return,
         };
-        // HBM states must chain: the child's residency needs the node fully
-        // resident; the node's refs at k cover the child's refs.
+        // Endpoint references in the parent must cover the child's refs.
         let workers: Vec<WorkerId> = n.hbm.keys().chain(c.hbm.keys()).copied().collect();
         let mut workers_dedup = workers.clone();
         workers_dedup.sort_unstable();
@@ -1641,20 +1482,10 @@ impl Radix {
         for &w in &workers_dedup {
             let hp = n.hbm.get(&w);
             let hc = c.hbm.get(&w);
-            let (rp, refs_at_k, fetch_refs_at_k) = hp.map_or((0, 0, 0), |h| {
-                (
-                    h.resident,
-                    h.refs.get(&k).copied().unwrap_or(0),
-                    h.fetch_refs.get(&k).copied().unwrap_or(0),
-                )
-            });
+            let refs_at_k = hp.and_then(|h| h.refs.get(&k)).copied().unwrap_or(0);
             if let Some(hc) = hc {
                 let child_refs: u32 = hc.refs.values().sum();
-                let child_fetch_refs: u32 = hc.fetch_refs.values().sum();
-                if (hc.resident > 0 || !hc.landing.is_empty()) && rp < k {
-                    return;
-                }
-                if child_refs > refs_at_k || child_fetch_refs > fetch_refs_at_k {
+                if child_refs > refs_at_k {
                     return;
                 }
                 if !hc.landing.is_empty() && hp.is_some_and(|h| !h.landing.is_empty()) {
@@ -1682,13 +1513,11 @@ impl Radix {
         for &(_, gc) in &cn.children {
             self.nodes[gc as usize].parent = Some(node);
         }
-        // Order entries of both nodes go, and come back for the merged one.
-        for &w in &workers_dedup {
-            self.order_remove(w, node);
-            if let Some(hc) = cn.hbm.get(&w) {
-                if let Some(tail) = hc.runs.last() {
-                    self.wm(w).order.remove(&(tail.key, tail.seq, child));
-                }
+        for (&w, hc) in &cn.hbm {
+            for &pos in &hc.resident {
+                let block = self.wm(w).cached.get_mut(&cn.hashes[pos as usize]).unwrap();
+                block.node = node;
+                block.pos = k + pos;
             }
         }
         let n = &mut self.nodes[node as usize];
@@ -1697,9 +1526,8 @@ impl Radix {
         n.outlook = outlook;
         for (w, hc) in cn.hbm.drain() {
             let hp = n.hbm.entry(w).or_default();
-            if hc.resident > 0 {
-                hp.resident = k + hc.resident;
-            }
+            hp.resident
+                .extend(hc.resident.into_iter().map(|pos| k + pos));
             let child_refs: u32 = hc.refs.values().sum();
             if child_refs > 0 {
                 let e = hp.refs.get_mut(&k).unwrap();
@@ -1710,24 +1538,6 @@ impl Radix {
             }
             for (end, cnt) in hc.refs {
                 *hp.refs.entry(k + end).or_insert(0) += cnt;
-            }
-            let child_fetch_refs: u32 = hc.fetch_refs.values().sum();
-            if child_fetch_refs > 0 {
-                let e = hp.fetch_refs.get_mut(&k).unwrap();
-                *e -= child_fetch_refs;
-                if *e == 0 {
-                    hp.fetch_refs.remove(&k);
-                }
-            }
-            for (end, cnt) in hc.fetch_refs {
-                *hp.fetch_refs.entry(k + end).or_insert(0) += cnt;
-            }
-            for r in hc.runs {
-                hp.runs.push(Run {
-                    start: k + r.start,
-                    end: k + r.end,
-                    ..r
-                });
             }
             for l in hc.landing {
                 hp.landing.push(Landing {
@@ -1776,9 +1586,6 @@ impl Radix {
                     .or_insert(0) += count;
             }
         }
-        for &w in &workers_dedup {
-            self.order_refresh(w, node);
-        }
         for nodes in self.landing_nodes.values_mut() {
             if nodes.contains(&child) {
                 nodes.retain(|&id| id != child);
@@ -1786,30 +1593,6 @@ impl Radix {
                 nodes.sort_unstable();
                 nodes.dedup();
             }
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Order bookkeeping (HBM)
-
-    fn order_remove(&mut self, w: WorkerId, node: NodeId) {
-        let Some(h) = self.nodes[node as usize].hbm.get(&w) else {
-            return;
-        };
-        if let Some(tail) = h.runs.last() {
-            let e = (tail.key, tail.seq, node);
-            self.wm(w).order.remove(&e);
-        }
-    }
-
-    /// (Re)insert `node`'s order entry from its tail run.
-    fn order_refresh(&mut self, w: WorkerId, node: NodeId) {
-        let Some(h) = self.nodes[node as usize].hbm.get(&w) else {
-            return;
-        };
-        if let Some(tail) = h.runs.last() {
-            let e = (tail.key, tail.seq, node);
-            self.wm(w).order.insert(e);
         }
     }
 
@@ -1862,7 +1645,7 @@ impl Radix {
             let seg = path.segs[i];
             let node = &self.nodes[seg.node as usize];
             let h = node.hbm.get(&w);
-            let resident = h.map_or(0, |h| h.resident).min(seg.len);
+            let resident = h.map_or(0, |h| h.resident_end(0, seg.len));
             lk.hbm += resident;
             if resident < seg.len {
                 if let Some(h) = h {
@@ -1882,7 +1665,7 @@ impl Radix {
                                 let s2 = path.segs[i];
                                 let n2 = &self.nodes[s2.node as usize];
                                 let Some(h2) = n2.hbm.get(&w) else { break };
-                                if h2.resident > 0 {
+                                if h2.resident.contains(&0) {
                                     break;
                                 }
                                 let Some(l2) = h2.landing_at(0) else { break };
@@ -1942,8 +1725,10 @@ impl Radix {
                         }
                         RadixTier::PeerHbm(peers) => {
                             for &peer in peers {
-                                let resident =
-                                    node.hbm.get(&peer).map_or(0, |h| h.resident).min(seg.len);
+                                let resident = node
+                                    .hbm
+                                    .get(&peer)
+                                    .map_or(off, |h| h.resident_end(off, seg.len));
                                 if off < resident {
                                     found = Some((ti, resident, TierSource::PeerHbm(peer)));
                                     break;
@@ -2003,8 +1788,7 @@ impl Radix {
             let r = self.nodes[seg.node as usize]
                 .hbm
                 .get(&w)
-                .map_or(0, |h| h.resident)
-                .min(seg.len);
+                .map_or(0, |h| h.resident_end(0, seg.len));
             n += r;
             if r < seg.len {
                 break;
@@ -2021,8 +1805,7 @@ impl Radix {
             TierSource::PeerHbm(w) => self.nodes[span.node as usize]
                 .hbm
                 .get(&w)
-                .map_or(0, |h| h.resident.saturating_sub(span.start))
-                .min(span.len()),
+                .map_or(0, |h| h.resident_end(span.start, span.end) - span.start),
             TierSource::Store(s) => {
                 let Some(ts) = self.nodes[span.node as usize].tiers.get(&s) else {
                     return 0;
@@ -2090,111 +1873,22 @@ impl Radix {
     }
 
     fn pin_hbm_source(&mut self, w: WorkerId, span: Span) {
-        self.order_remove(w, span.node);
-        let old_pinned = self.nodes[span.node as usize]
-            .hbm
-            .get(&w)
-            .map_or(0, HbmState::pinned);
-        let mut consumed = 0u32;
-        {
-            let Some(h) = self.nodes[span.node as usize].hbm.get_mut(&w) else {
-                return;
-            };
-            *h.fetch_refs.entry(span.end).or_insert(0) += 1;
-            let new_pinned = h.pinned().min(h.resident);
-            if new_pinned > old_pinned {
-                let mut kept = Vec::with_capacity(h.runs.len());
-                for r in h.runs.drain(..) {
-                    // Only cut runs that overlap the newly pinned interval.
-                    // Extending a later stamped run back to `new_pinned`
-                    // would overlap the preceding run; after eviction that
-                    // leaves an order entry for an HBM state already removed.
-                    if r.end <= old_pinned || r.start >= new_pinned {
-                        kept.push(r);
-                        continue;
-                    }
-                    let s = r.start.max(old_pinned);
-                    let e = r.end.min(new_pinned);
-                    if s < e {
-                        consumed += e - s;
-                    }
-                    if r.start < s {
-                        kept.push(Run { end: s, ..r });
-                    }
-                    if e < r.end {
-                        kept.push(Run { start: e, ..r });
-                    }
-                }
-                kept.sort_by_key(|r| r.start);
-                h.runs = kept;
-            }
+        for pos in span.start..span.end {
+            let hash = self.nodes[span.node as usize].hashes[pos as usize];
+            self.hold_first_copy(w, hash);
         }
-        self.wm(w).fetch_pins += 1;
-        self.wm(w).free_in_runs -= consumed;
-        self.order_refresh(w, span.node);
+        self.wm(w).fetch_pins += span.len();
     }
 
     fn unpin_hbm_source(&mut self, w: WorkerId, span: Span) {
-        self.order_remove(w, span.node);
-        let old_pinned = self.nodes[span.node as usize]
-            .hbm
-            .get(&w)
-            .map_or(0, HbmState::pinned);
-        let seq = {
-            let m = self.wm(w);
-            m.seq += 1;
-            m.seq
-        };
-        let outlook_ordered = matches!(self.w(w).policy, HbmEviction::Outlook {});
-        let mut freed = 0u32;
-        let mut unpinned = false;
-        {
-            let node = &mut self.nodes[span.node as usize];
-            let boundary = outlook_ordered.then(|| node.outlook_boundary()).flatten();
-            let (key_lo, key_hi) = if outlook_ordered {
-                (node.outlook_key_at(0).0, node.outlook_key_at(u32::MAX).0)
-            } else {
-                (0, 0)
-            };
-            let Some(h) = node.hbm.get_mut(&w) else {
-                return;
-            };
-            if let Some(n) = h.fetch_refs.get_mut(&span.end) {
-                unpinned = true;
-                *n -= 1;
-                if *n == 0 {
-                    h.fetch_refs.remove(&span.end);
-                }
-            }
-            let new_pinned = h.pinned();
-            let free_end = old_pinned.min(h.resident);
-            if new_pinned < free_end {
-                let mut pieces = Vec::new();
-                match boundary {
-                    Some(u) if new_pinned < u && u < free_end => {
-                        pieces.push((new_pinned, u, key_lo));
-                        pieces.push((u, free_end, key_hi));
-                    }
-                    Some(u) if free_end <= u => pieces.push((new_pinned, free_end, key_lo)),
-                    _ => pieces.push((new_pinned, free_end, key_hi)),
-                }
-                for (start, end, key) in pieces {
-                    freed += end - start;
-                    h.runs.push(Run {
-                        start,
-                        end,
-                        seq,
-                        key,
-                    });
-                }
-                h.runs.sort_by_key(|r| r.start);
-            }
+        if self.w(w).total == 0 {
+            return;
         }
-        if unpinned {
-            self.wm(w).fetch_pins -= 1;
+        for pos in (span.start..span.end).rev() {
+            let hash = self.nodes[span.node as usize].hashes[pos as usize];
+            self.release_copy(w, hash, None);
         }
-        self.wm(w).free_in_runs += freed;
-        self.order_refresh(w, span.node);
+        self.wm(w).fetch_pins -= span.len();
     }
 
     /// Record an allocation attempt that could have recycled blocks but is
@@ -2219,11 +1913,7 @@ impl Radix {
         (fresh, hits_on_free)
     }
 
-    /// [`Self::acquire_cost`] for a request that computed positions from
-    /// `own_from` on itself (SPOTLAB, A4): there a resident block (held,
-    /// ghost or free) is not taken but duplicated, one new block each
-    /// (`extras`); below it, hits on a ghost first copy cost a free block.
-    /// Returns `(fresh, hits_on_free, extras)`.
+    /// Count fresh blocks, free hits and independent copies.
     pub fn acquire_cost_owned(
         &self,
         w: WorkerId,
@@ -2232,43 +1922,22 @@ impl Radix {
         upto: u32,
         own_from: u32,
     ) -> (u32, u32, u32) {
-        let upto = upto.min(path.blocks);
-        let mut fresh = 0u32;
-        let mut hits_on_free = 0u32;
-        let mut extras = 0u32;
-        let mut acc = 0u32;
+        let mut fresh = 0;
+        let mut hits_on_free = 0;
+        let mut extras = 0;
+        let mut acc = 0;
         for seg in &path.segs {
-            let (a, b) = (
-                held.saturating_sub(acc).min(seg.len),
-                upto.saturating_sub(acc).min(seg.len),
-            );
-            if a < b {
-                let own = own_from.saturating_sub(acc).clamp(a, b);
-                let node = &self.nodes[seg.node as usize];
-                let h = node.hbm.get(&w);
-                let resident = h.map_or(0, |h| h.resident);
-                let landing_end = h
-                    .and_then(|h| h.landing_at(resident.max(a)).map(|l| l.end))
-                    .unwrap_or(resident);
-                let covered = resident.max(landing_end).min(b);
-                if b > covered.max(a) {
-                    fresh += b - covered.max(a);
-                }
-                if let Some(h) = h {
-                    let hb = own.min(resident);
-                    for r in &h.runs {
-                        let s = r.start.max(a);
-                        let e = r.end.min(hb);
-                        if s < e {
-                            hits_on_free += e - s;
-                        }
+            let node = &self.nodes[seg.node as usize];
+            for pos in held.saturating_sub(acc)..upto.saturating_sub(acc).min(seg.len) {
+                let hash = node.hashes[pos as usize];
+                if let Some(block) = self.w(w).cached.get(&hash) {
+                    if acc + pos >= own_from {
+                        extras += 1;
+                    } else {
+                        hits_on_free += u32::from(block.copies[0].refs == 0);
                     }
-                    for p in a..hb {
-                        if let Some(hash) = self.dup_hash(w, seg.node, p) {
-                            hits_on_free += u32::from(self.w(w).dups[&hash].ghost.is_some());
-                        }
-                    }
-                    extras += b.min(resident).saturating_sub(own);
+                } else if !node.hbm.get(&w).is_some_and(|h| h.landing_covers(pos)) {
+                    fresh += 1;
                 }
             }
             acc += seg.len;
@@ -2297,11 +1966,8 @@ impl Radix {
         self.acquire_owned(w, path, held, upto, anon, publish, leader, now_seq, u32::MAX)
     }
 
-    /// [`Self::acquire`] for a request that computed positions from
-    /// `own_from` on itself (SPOTLAB, A4, see [`Self::acquire_cost_owned`]):
-    /// each resident block there gets a new duplicate copy held by this
-    /// request (ids in [`Acquired::extras`]); a free first copy it lands on
-    /// stays free as a ghost at its stamp.
+    /// Positions at or beyond `own_from` need independent copies even
+    /// when their hashes are already cached.
     #[allow(clippy::too_many_arguments)]
     pub fn acquire_owned(
         &mut self,
@@ -2312,18 +1978,15 @@ impl Radix {
         anon: u32,
         publish: bool,
         leader: Option<&str>,
-        now_seq: bool,
+        _now_seq: bool,
         own_from: u32,
     ) -> Option<Acquired> {
-        let _ = now_seq;
         let upto = upto.min(path.blocks);
-        // Pass 1: count fresh, hits-on-free and duplicates over [held, upto).
-        let (path_fresh, hits_on_free, n_extras) =
+        let (missing, hits_on_free, duplicates) =
             self.acquire_cost_owned(w, path, held, upto, own_from);
-        let fresh = anon + path_fresh + n_extras;
-        let needed = fresh + hits_on_free;
-        if self.free_blocks(w) < needed {
-            self.note_pin_stall(w, needed);
+        let fresh = anon + missing + duplicates;
+        if self.free_blocks(w) < fresh + hits_on_free {
+            self.note_pin_stall(w, fresh + hits_on_free);
             return None;
         }
         let mut out = Acquired {
@@ -2331,271 +1994,165 @@ impl Radix {
             hits_on_free,
             ..Default::default()
         };
-        let mut landing_nodes = Vec::new();
-
-        // Pass 2: pin refs, consume runs, record hits.
-        // SPOTLAB (A4): own-region positions consumed from free runs, with
-        // their stamps, and the own-region resident positions to duplicate.
-        let mut own_free: Vec<(NodeId, u32, (u64, u64))> = Vec::new();
-        let mut own_resident: Vec<(NodeId, u32)> = Vec::new();
-        let mut hit_ghosts: Vec<(NodeId, u32)> = Vec::new();
-        let mut acc = 0u32;
+        let mut pending = Vec::new();
+        let mut hit_spans = Vec::new();
+        let mut acc = 0;
         for seg in &path.segs {
-            let (a, b) = (
-                held.saturating_sub(acc).min(seg.len),
-                upto.saturating_sub(acc).min(seg.len),
-            );
-            if a < b {
-                let own = own_from.saturating_sub(acc).clamp(a, b);
-                if !self.w(w).dups.is_empty() {
-                    let hb = own.min(self.nodes[seg.node as usize].hbm.get(&w).map_or(0, |h| h.resident));
-                    for p in a..hb {
-                        if self.dup_hash(w, seg.node, p).is_some() {
-                            hit_ghosts.push((seg.node, p));
-                        }
-                    }
+            let a = held.saturating_sub(acc).min(seg.len);
+            let b = upto.saturating_sub(acc).min(seg.len);
+            for pos in a..b {
+                let node = &self.nodes[seg.node as usize];
+                let hash = node.hashes[pos as usize];
+                let resident = self.w(w).cached.contains_key(&hash);
+                if resident && acc + pos < own_from {
+                    self.hold_first_copy(w, hash);
+                    Self::extend_span(&mut hit_spans, seg.node, pos);
+                } else if resident || !node.hbm.get(&w).is_some_and(|h| h.landing_covers(pos)) {
+                    pending.push((seg.node, pos, resident));
                 }
-                self.order_remove(w, seg.node);
-                let node = &mut self.nodes[seg.node as usize];
-                let h = node.hbm.entry(w).or_default();
-                // Refs: move this request's end from a (if it had one) to b.
-                if held > 0 && a > 0 {
-                    // The request's previous end in this node was `a` if it
-                    // ended here, else its end was the node length (`a`
-                    // == seg.len handled by a<b false).
-                    if let Some(c) = h.refs.get_mut(&a) {
-                        *c -= 1;
-                        if *c == 0 {
-                            h.refs.remove(&a);
-                        }
-                    }
+            }
+            if a < b {
+                let h = self.nodes[seg.node as usize].hbm.entry(w).or_default();
+                if a > 0 {
+                    h.remove_ref(a);
                 }
                 *h.refs.entry(b).or_insert(0) += 1;
-                // Consume free runs in [a, min(b, resident)).
-                let hb = b.min(h.resident);
-                let mut consumed = 0u32;
-                let mut kept = Vec::with_capacity(h.runs.len());
-                for r in h.runs.drain(..) {
-                    if r.end <= a || r.start >= hb {
-                        kept.push(r);
-                        continue;
-                    }
-                    let s = r.start.max(a);
-                    let e = r.end.min(hb);
-                    consumed += e - s;
-                    for p in s.max(own)..e {
-                        own_free.push((seg.node, p, (r.key, r.seq)));
-                    }
-                    if r.start < s {
-                        kept.push(Run { end: s, ..r });
-                    }
-                    if e < r.end {
-                        kept.push(Run { start: e, ..r });
-                    }
-                }
-                kept.sort_by_key(|r| r.start);
-                h.runs = kept;
-                for p in own..hb {
-                    own_resident.push((seg.node, p));
-                }
-                // Hits: breakpoints over [a, hb) — a hit covers the prefix
-                // [0, hb) but positions < a were counted when first held.
-                // SPOTLAB (A4): positions this request computed itself are
-                // duplicates, not hits.
-                let hb = hb.min(own);
-                if hb > a {
-                    let mut new_hits = Vec::new();
-                    let mut cur = 0u32;
-                    let mut old = h.hits.clone();
-                    if old.last().is_none_or(|&(e, _)| e < hb) {
-                        old.push((hb.max(old.last().map_or(0, |&(e, _)| e)), 0));
-                    }
-                    for (end, c) in old {
-                        // segment (cur, end]
-                        let seg_start = cur;
-                        let seg_end = end;
-                        if seg_end <= a || seg_start >= hb {
-                            new_hits.push((seg_end, c));
-                        } else {
-                            // Split at a and hb.
-                            if seg_start < a {
-                                new_hits.push((a, c));
-                            }
-                            let s = seg_start.max(a);
-                            let e = seg_end.min(hb);
-                            new_hits.push((e, c + 1));
-                            out.hits.push((
-                                Span {
-                                    node: seg.node,
-                                    start: s,
-                                    end: e,
-                                },
-                                c + 1,
-                            ));
-                            if seg_end > hb {
-                                new_hits.push((seg_end, c));
-                            }
-                        }
-                        cur = end;
-                    }
-                    // Merge equal adjacent counts.
-                    let mut merged: Vec<(u32, u32)> = Vec::new();
-                    for (e, c) in new_hits {
-                        if let Some(last) = merged.last_mut() {
-                            if last.1 == c {
-                                last.0 = e;
-                                continue;
-                            }
-                        }
-                        merged.push((e, c));
-                    }
-                    h.hits = merged;
-                }
-                self.wm(w).free_in_runs -= consumed;
-                self.order_refresh(w, seg.node);
             }
             acc += seg.len;
-        }
-        // SPOTLAB (A4): a hit on a ghost first copy takes it out of the free
-        // order; each own-region resident block gets this request's extra
-        // copy; a free first copy it landed on stays free as a ghost.
-        for (node, p) in hit_ghosts {
-            self.dup_check(w, node, p, None);
-        }
-        let stamps: FxHashMap<(NodeId, u32), (u64, u64)> =
-            own_free.into_iter().map(|(n, p, st)| ((n, p), st)).collect();
-        for (node, p) in own_resident {
-            let hash = self.nodes[node as usize].hashes[p as usize];
-            let m = self.wm(w);
-            let id = m.next_extra;
-            m.next_extra += 1;
-            m.extra_hash.insert(id, hash);
-            m.dups.entry(hash).or_default().extras.push(Extra { id, free: None });
-            out.extras.push(id);
-            self.dup_check(w, node, p, stamps.get(&(node, p)).copied());
         }
 
-        // Pass 3: allocate fresh blocks (evicting as needed), then extend
-        // resident / landing.
-        if fresh > 0 {
-            let evicted = self.take_free(w, fresh);
-            out.evicted = evicted;
+        for span in hit_spans {
+            let h = self.nodes[span.node as usize].hbm.get_mut(&w).unwrap();
+            Self::record_hits(h, span.node, span.start, span.end, &mut out.hits);
         }
-        acc = 0;
-        for seg in &path.segs {
-            let (a, b) = (
-                held.saturating_sub(acc).min(seg.len),
-                upto.saturating_sub(acc).min(seg.len),
-            );
-            if a < b {
-                let node = &mut self.nodes[seg.node as usize];
-                let h = node.hbm.entry(w).or_default();
-                let resident = h.resident;
-                let landing_end = h
-                    .landing_at(resident.max(a))
-                    .map(|l| l.end)
-                    .unwrap_or(resident);
-                let covered = resident.max(landing_end);
-                if b > covered.max(a) {
-                    let s = covered.max(a);
-                    if publish {
-                        // Fresh content: everything up to b becomes resident
-                        // (a landing range ending at s must have landed).
-                        h.resident = b;
-                        out.produced.push(Span {
-                            node: seg.node,
-                            start: s,
-                            end: b,
-                        });
-                    } else {
-                        h.landing.push(Landing {
-                            start: s,
-                            end: b,
-                            leader: leader.unwrap_or("").to_string(),
-                        });
-                        landing_nodes.push(seg.node);
-                    }
+        // Protect all hits before taking free slots. Publish the new copies
+        // after eviction, even if a recycled slot held the same hash.
+        out.evicted = self.take_free(w, fresh);
+        if publish {
+            for (node, pos, duplicate) in pending {
+                let (id, first) = self.publish_copy(w, node, pos, 1);
+                if duplicate {
+                    let hash = self.nodes[node as usize].hashes[pos as usize];
+                    out.extras.push((hash, id));
+                }
+                if first {
+                    Self::extend_span(&mut out.produced, node, pos);
                 }
             }
-            acc += seg.len;
-        }
-        if let Some(leader) = leader.filter(|_| !landing_nodes.is_empty()) {
-            let nodes = self
-                .landing_nodes
-                .entry((w, leader.to_string()))
-                .or_default();
-            nodes.extend(landing_nodes);
-            nodes.sort_unstable();
-            nodes.dedup();
+        } else {
+            let mut spans = Vec::new();
+            for (node, pos, _) in pending {
+                Self::extend_span(&mut spans, node, pos);
+            }
+            let leader = leader.unwrap_or("");
+            for span in spans {
+                self.nodes[span.node as usize]
+                    .hbm
+                    .get_mut(&w)
+                    .unwrap()
+                    .landing
+                    .push(Landing {
+                        start: span.start,
+                        end: span.end,
+                        leader: leader.to_string(),
+                    });
+                let nodes = self
+                    .landing_nodes
+                    .entry((w, leader.to_string()))
+                    .or_default();
+                if !nodes.contains(&span.node) {
+                    nodes.push(span.node);
+                }
+            }
         }
         Some(out)
     }
 
-    /// Recycle `n` blocks for worker `w`: never-used first, then the free
-    /// order (LRU / outlook), tails first; with `backed_first`, a run a tier
-    /// already holds within 16 blocks of the front goes before the front.
-    fn take_free(&mut self, w: WorkerId, n: u32) -> Vec<HbmEvicted> {
-        let mut out = Vec::new();
-        let mut need = n;
-        {
-            let m = self.wm(w);
-            let from_unused = m.unused.min(need);
-            m.unused -= from_unused;
-            need -= from_unused;
+    fn extend_span(spans: &mut Vec<Span>, node: NodeId, pos: u32) {
+        if let Some(span) = spans.last_mut().filter(|s| s.node == node && s.end == pos) {
+            span.end += 1;
+        } else {
+            spans.push(Span {
+                node,
+                start: pos,
+                end: pos + 1,
+            });
         }
+    }
+
+    fn record_hits(h: &mut HbmState, node: NodeId, a: u32, b: u32, out: &mut Vec<(Span, u32)>) {
+        let old = std::mem::take(&mut h.hits);
+        let mut start = 0;
+        for (end, count) in old.into_iter().chain(std::iter::once((b, 0))) {
+            if end <= start {
+                continue;
+            }
+            if start < b && end > a {
+                if start < a {
+                    h.hits.push((a, count));
+                }
+                let stop = end.min(b);
+                h.hits.push((stop, count + 1));
+                out.push((
+                    Span {
+                        node,
+                        start: start.max(a),
+                        end: stop,
+                    },
+                    count + 1,
+                ));
+                if end > b {
+                    h.hits.push((end, count));
+                }
+            } else {
+                h.hits.push((end, count));
+            }
+            start = end;
+        }
+        h.hits.dedup_by(|later, earlier| {
+            if later.1 == earlier.1 {
+                earlier.0 = later.0;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Blank slots precede cached copies. Outlook and backed-first keep
+    /// their custom priorities over the same physical copies.
+    fn take_free(&mut self, w: WorkerId, n: u32) -> Vec<HbmEvicted> {
+        let mut out: Vec<HbmEvicted> = Vec::new();
+        let blank = self.w(w).unused.min(n);
+        self.wm(w).unused -= blank;
+        let mut need = n - blank;
         while need > 0 {
-            let backed_first = self.w(w).backed_first;
-            let tiers: Vec<StoreId> = self
-                .w(w)
-                .tiers
-                .iter()
-                .filter_map(|t| match t {
-                    RadixTier::Store(s) => Some(*s),
-                    RadixTier::PeerHbm(_) => None,
-                })
-                .collect();
-            // Candidate: front of the order, or a backed run within 16 blocks.
-            let mut chosen: Option<(u64, u64, NodeId)> = None;
-            if backed_first && !tiers.is_empty() {
-                let mut seen = 0u32;
-                for &e in self.w(w).order.iter() {
-                    let node = &self.nodes[e.2 as usize];
-                    let h = &node.hbm[&w];
-                    let tail = *h.runs.last().unwrap();
-                    let backed = tiers.iter().any(|s| {
-                        node.tiers.get(s).is_some_and(|ts| {
-                            ts.ranges
-                                .iter()
-                                .any(|r| r.start < tail.end && tail.end <= r.end)
+            let m = self.w(w);
+            let content = m.order.first().copied();
+            let content = if m.backed_first {
+                m.order
+                    .iter()
+                    .take(16)
+                    .copied()
+                    .find(|&(_, _, hash, _)| {
+                        let block = &m.cached[&hash];
+                        m.tiers.iter().any(|tier| match tier {
+                            RadixTier::Store(store) => self.nodes[block.node as usize]
+                                .tiers
+                                .get(store)
+                                .is_some_and(|ts| {
+                                    ts.ranges
+                                        .iter()
+                                        .any(|r| r.start <= block.pos && block.pos < r.end)
+                                }),
+                            RadixTier::PeerHbm(_) => false,
                         })
-                    });
-                    if backed {
-                        chosen = Some(e);
-                        break;
-                    }
-                    seen += tail.end - tail.start;
-                    if seen >= 16 {
-                        break;
-                    }
-                }
-            }
-            let content = chosen.or_else(|| self.w(w).order.iter().next().copied());
-            // SPOTLAB (A4): a free duplicate copy or ghost first copy freed
-            // before both other candidates goes first, one block.
-            if let Some(&(key, seq, hash, id)) = self.w(w).dup_order.iter().next() {
-                let state = self.w(w).state_order.iter().next().copied();
-                if content.is_none_or(|e| (key, seq) < (e.0, e.1))
-                    && state.is_none_or(|s| (key, seq) < (s.0, s.1))
-                {
-                    self.evict_dup(w, key, seq, hash, id);
-                    need -= 1;
-                    continue;
-                }
-            }
-            // SPOTLAB: patch 13. A boundary state checkpoint freed before
-            // the content candidate goes first, whole; blocks it frees past
-            // the need return to the never-used pool.
-            if let Some(&(key, seq, hash)) = self.w(w).state_order.iter().next() {
+                    })
+                    .or(content)
+            } else {
+                content
+            };
+            if let Some(&(key, seq, hash)) = m.state_order.first() {
                 if content.is_none_or(|e| (key, seq) < (e.0, e.1)) {
                     let m = self.wm(w);
                     m.state_order.remove(&(key, seq, hash));
@@ -2607,205 +2164,85 @@ impl Radix {
                     continue;
                 }
             }
-            let e = match content {
-                Some(e) => e,
-                None => break, // caller checked capacity; nothing free
-            };
-            self.wm(w).order.remove(&e);
-            let node_id = e.2;
-            let node = &mut self.nodes[node_id as usize];
-            let h = node.hbm.get_mut(&w).unwrap();
-            let tail = h.runs.pop().unwrap();
-            // SPOTLAB (A4): the tail block of a hash with free duplicate
-            // copies is not lost: one copy goes and the tree block carries
-            // its stamp on (copies are interchangeable).
-            let tail_hash = node.hashes[(tail.end - 1) as usize];
-            if let Some(set) = self.workers[w]
-                .as_mut()
-                .expect("registered worker")
-                .dups
-                .get_mut(&tail_hash)
-            {
-                let (i, e) = set
-                    .extras
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, e)| e.free.map(|f| (i, (f, e.id))))
-                    .min_by_key(|&(_, (f, _))| f)
-                    .expect("an unpinned first copy's extras are all free");
-                set.extras.remove(i);
-                let empty = set.extras.is_empty() && set.ghost.is_none();
-                let ((key, seq), id) = e;
-                let h = node.hbm.get_mut(&w).unwrap();
-                if tail.end - tail.start > 1 {
-                    h.runs.push(Run {
-                        end: tail.end - 1,
-                        ..tail
-                    });
-                }
-                h.runs.push(Run {
-                    start: tail.end - 1,
-                    end: tail.end,
-                    seq,
-                    key,
-                });
-                let m = self.wm(w);
-                m.dup_order.remove(&(key, seq, tail_hash, id));
-                m.dup_free -= 1;
-                if empty {
-                    m.dups.remove(&tail_hash);
-                }
-                need -= 1;
-                self.order_refresh(w, node_id);
+            let entry = content.expect("checked available capacity");
+            let (_, _, hash, id) = entry;
+            let m = self.wm(w);
+            m.order.remove(&entry);
+            m.source_version = m.source_version.wrapping_add(1);
+            let block = m.cached.get_mut(&hash).unwrap();
+            block.copies.retain(|copy| copy.id != id);
+            need -= 1;
+            if !block.copies.is_empty() {
                 continue;
             }
-            let take = (tail.end - tail.start).min(need);
-            let take = if self.w(w).dups.is_empty() {
-                take
+            let CachedBlock { node, pos, .. } = m.cached.remove(&hash).unwrap();
+            let n = &mut self.nodes[node as usize];
+            let h = n.hbm.get_mut(&w).unwrap();
+            h.resident.remove(&pos);
+            if h.is_empty() {
+                n.hbm.remove(&w);
+            }
+            let next_arrival = n.outlook_key_at(pos).1;
+            if let Some(last) = out.last_mut().filter(|e| {
+                e.span.node == node && e.span.start == pos + 1 && e.next_arrival == next_arrival
+            }) {
+                last.span.start = pos;
             } else {
-                // One block at a time past a tracked hash.
-                let node = &self.nodes[node_id as usize];
-                let mut t = 1;
-                while t < take
-                    && !self
-                        .w(w)
-                        .dups
-                        .contains_key(&node.hashes[(tail.end - 1 - t) as usize])
-                {
-                    t += 1;
-                }
-                t
-            };
-            let node = &mut self.nodes[node_id as usize];
-            let h = node.hbm.get_mut(&w).unwrap();
-            let evict_start = tail.end - take;
-            // Must be the resident tail: runs are non-increasing in stamp
-            // and free runs end at `resident`.
-            debug_assert_eq!(tail.end, h.resident, "free tail run ends at resident");
-            h.resident = evict_start;
-            if evict_start > tail.start {
-                h.runs.push(Run {
-                    end: evict_start,
-                    ..tail
+                out.push(HbmEvicted {
+                    span: Span {
+                        node,
+                        start: pos,
+                        end: pos + 1,
+                    },
+                    next_arrival,
                 });
             }
-            let next_arrival = node.outlook_key_at(evict_start).1;
-            out.push(HbmEvicted {
-                span: Span {
-                    node: node_id,
-                    start: evict_start,
-                    end: tail.end,
-                },
-                next_arrival,
-            });
-            need -= take;
-            self.wm(w).free_in_runs -= take;
-            self.order_refresh(w, node_id);
-            let empty = self.nodes[node_id as usize]
-                .hbm
-                .get(&w)
-                .is_some_and(|h| h.is_empty());
-            if empty {
-                self.nodes[node_id as usize].hbm.remove(&w);
-            }
-        }
-        if !out.is_empty() {
-            let version = self.w(w).source_version.wrapping_add(1);
-            self.wm(w).source_version = version;
         }
         out
     }
 
-    /// A request on worker `w` holding `[0, held)` of `path` (plus `anon`
-    /// unhashed blocks) is done with them: unpin, and turn what nothing
-    /// else pins into free runs stamped now.
     pub fn release(&mut self, w: WorkerId, path: &Path, held: u32, anon: u32) {
-        let held = held.min(path.blocks);
-        {
-            let m = self.wm(w);
-            m.unused += anon;
-        }
-        // Leaf first: the tail of a chain gets the oldest stamp of this
-        // release, so eviction takes it before the head.
-        let mut starts = Vec::with_capacity(path.segs.len());
-        let mut acc = 0u32;
-        for seg in &path.segs {
-            starts.push(acc);
-            acc += seg.len;
-        }
-        for (seg, acc) in path.segs.iter().zip(starts).rev() {
-            if acc >= held {
+        self.release_owned(w, path, held, anon, &[]);
+    }
+
+    /// Release each request block in reverse token order, including any
+    /// independently computed copies interleaved with shared copies. An
+    /// implicit first copy stays first while held. Independently computed
+    /// copies are addressed by ID because the first copy may be evicted.
+    pub fn release_owned(
+        &mut self,
+        w: WorkerId,
+        path: &Path,
+        held: u32,
+        anon: u32,
+        extras: &[(u64, u64)],
+    ) {
+        self.wm(w).unused += anon;
+        let mut extras = extras.iter().rev().peekable();
+        let mut acc = path.blocks;
+        for seg in path.segs.iter().rev() {
+            acc -= seg.len;
+            let end = held.saturating_sub(acc).min(seg.len);
+            if end == 0 {
                 continue;
             }
-            let end_here = (held - acc).min(seg.len);
-            self.order_remove(w, seg.node);
-            let seq = {
-                let m = self.wm(w);
-                m.seq += 1;
-                m.seq
-            };
-            let outlook_ordered = matches!(self.w(w).policy, HbmEviction::Outlook {});
-            let node = &mut self.nodes[seg.node as usize];
-            let outlook_boundary = if outlook_ordered {
-                node.outlook_boundary()
-            } else {
-                None
-            };
-            let (key_lo, key_hi) = if outlook_ordered {
-                (node.outlook_key_at(0).0, node.outlook_key_at(u32::MAX).0)
-            } else {
-                (0, 0)
-            };
-            let h = node.hbm.entry(w).or_default();
-            let old_pinned = h.pinned();
-            if let Some(c) = h.refs.get_mut(&end_here) {
-                *c -= 1;
-                if *c == 0 {
-                    h.refs.remove(&end_here);
+            for pos in (0..end).rev() {
+                let hash = self.nodes[seg.node as usize].hashes[pos as usize];
+                let id = extras.next_if(|&&(h, _)| h == hash).map(|&(_, id)| id);
+                if self.w(w).cached.contains_key(&hash) {
+                    self.release_copy(w, hash, id);
                 }
             }
-            // SPOTLAB (A4): positions this release uncovers may leave a
-            // first copy held only by extra owners (or by nobody).
-            if !self.workers[w].as_ref().expect("registered worker").dups.is_empty() {
-                for p in 0..end_here {
-                    self.dup_check(w, seg.node, p, None);
-                }
-            }
-            let node = &mut self.nodes[seg.node as usize];
-            let h = node.hbm.entry(w).or_default();
-            let new_pinned = h.pinned();
-            let freed_end = old_pinned.min(h.resident);
-            let mut freed_blocks = 0u32;
-            if new_pinned < freed_end {
-                // New free region [new_pinned, freed_end): newest stamp, so
-                // it goes at the front (positions lowest). Split at the
-                // outlook boundary so keys stay per run.
-                let mut pieces = Vec::new();
-                match outlook_boundary {
-                    Some(u) if new_pinned < u && u < freed_end => {
-                        pieces.push((new_pinned, u, key_lo));
-                        pieces.push((u, freed_end, key_hi));
-                    }
-                    Some(u) if freed_end <= u => pieces.push((new_pinned, freed_end, key_lo)),
-                    _ => pieces.push((new_pinned, freed_end, key_hi)),
-                }
-                let mut runs = Vec::with_capacity(h.runs.len() + 2);
-                for (s, e, key) in pieces {
-                    freed_blocks += e - s;
-                    runs.push(Run {
-                        start: s,
-                        end: e,
-                        seq,
-                        key,
-                    });
-                }
-                runs.append(&mut h.runs);
-                runs.sort_by_key(|r| r.start);
-                h.runs = runs;
-            }
-            self.wm(w).free_in_runs += freed_blocks;
-            self.order_refresh(w, seg.node);
+            self.nodes[seg.node as usize]
+                .hbm
+                .entry(w)
+                .or_default()
+                .remove_ref(end);
         }
+        debug_assert!(
+            extras.next().is_none(),
+            "every duplicate belongs to the held path"
+        );
     }
 
     /// Landing blocks `[from, upto)` of `path` for `leader` arrived in
@@ -2819,41 +2256,27 @@ impl Radix {
                 break;
             }
             let b = (upto - acc).min(seg.len);
-            let node = &mut self.nodes[seg.node as usize];
-            if let Some(h) = node.hbm.get_mut(&w) {
-                let before = h.resident;
-                let mut new_landing = Vec::new();
-                for l in h.landing.drain(..) {
-                    if l.start < b && l.start >= h.resident.min(l.start) {
-                        // Landing range that starts within [resident, b).
-                        let e = l.end.min(b);
-                        if l.start <= h.resident.max(l.start) && e > h.resident {
-                            h.resident = h.resident.max(e);
-                        }
-                        if l.end > b {
-                            new_landing.push(Landing {
-                                start: b,
-                                end: l.end,
-                                leader: l.leader,
-                            });
-                        }
-                    } else {
-                        new_landing.push(l);
-                    }
+            let Some(h) = self.nodes[seg.node as usize].hbm.get_mut(&w) else {
+                acc += seg.len;
+                continue;
+            };
+            let mut arrived = Vec::new();
+            h.landing.retain_mut(|l| {
+                for pos in l.start..l.end.min(b) {
+                    let refs = h.refs.range(pos + 1..).map(|(_, count)| count).sum::<u32>();
+                    arrived.push((pos, refs));
                 }
-                h.landing = new_landing;
-                // Contiguity: resident cannot exceed what is landed;
-                // ensure resident >= b if the path was landing up to b.
-                if h.resident < b && h.landing.iter().all(|l| l.start >= b) {
-                    h.resident = h.resident.max(b.min(h.resident.max(b)));
+                l.start = l.start.max(b);
+                l.start < l.end
+            });
+            for (pos, refs) in arrived {
+                let (id, _) = self.publish_copy(w, seg.node, pos, refs.max(1));
+                if refs == 0 {
+                    // A landing may finish after its request released it.
+                    let hash = self.nodes[seg.node as usize].hashes[pos as usize];
+                    self.release_copy(w, hash, Some(id));
                 }
-                if h.resident > before {
-                    made_resident.push(Span {
-                        node: seg.node,
-                        start: before,
-                        end: h.resident,
-                    });
-                }
+                Self::extend_span(&mut made_resident, seg.node, pos);
             }
             acc += seg.len;
         }
@@ -2880,33 +2303,35 @@ impl Radix {
             self.landing_nodes.remove(&(w, leader.to_string()));
             return made_resident;
         }
-        let mut returned = 0u32;
-        let mut acc = 0u32;
-        for seg in &path.segs {
+        let mut returned = 0;
+        let mut acc = path.blocks;
+        for seg in path.segs.iter().rev() {
+            acc -= seg.len;
             let old_end = reserved.saturating_sub(acc).min(seg.len);
             let new_end = upto.saturating_sub(acc).min(seg.len);
-            acc += seg.len;
             if new_end == old_end {
                 continue;
             }
-            self.order_remove(w, seg.node);
-            if let Some(h) = self.nodes[seg.node as usize].hbm.get_mut(&w) {
-                if old_end > 0 {
-                    if let Some(n) = h.refs.get_mut(&old_end) {
-                        *n -= 1;
-                        if *n == 0 {
-                            h.refs.remove(&old_end);
-                        }
-                    }
+            for pos in (new_end..old_end).rev() {
+                let hash = self.nodes[seg.node as usize].hashes[pos as usize];
+                if self.w(w).cached.contains_key(&hash) {
+                    self.release_copy(w, hash, None);
                 }
+            }
+            if let Some(h) = self.nodes[seg.node as usize].hbm.get_mut(&w) {
+                h.remove_ref(old_end);
                 if new_end > 0 {
                     *h.refs.entry(new_end).or_insert(0) += 1;
                 }
-                h.landing
-                    .retain(|l| !(l.leader == leader && l.start >= new_end && l.start < old_end));
-                returned += old_end - new_end;
+                h.landing.retain(|l| {
+                    if l.leader == leader && l.start >= new_end && l.start < old_end {
+                        returned += l.end - l.start;
+                        false
+                    } else {
+                        true
+                    }
+                });
             }
-            self.order_refresh(w, seg.node);
         }
         self.wm(w).unused += returned;
         self.landing_nodes.remove(&(w, leader.to_string()));
@@ -2928,7 +2353,7 @@ impl Radix {
 
     /// Announce that positions `[0, shared)` of `path` re-enter at
     /// `next_arrival` (`None`: the trajectory is over — clear marks). Free
-    /// runs and store ranges of those nodes are re-keyed.
+    /// copies and store ranges of those nodes are re-keyed.
     pub fn set_outlook(&mut self, path: &Path, next_arrival: Option<f64>, shared: u32) {
         let mut acc = 0u32;
         for seg in &path.segs {
@@ -2941,38 +2366,28 @@ impl Radix {
             // A `None` mark clears the node's outlook outright: the
             // trajectory is over (or the step announces nothing).
             node.outlook = mark;
-            // Re-key HBM runs on every outlook-ordered worker.
+            // Re-key HBM copies on every outlook-ordered worker.
             let workers: Vec<WorkerId> = self.nodes[node_id as usize].hbm.keys().copied().collect();
             for w in workers {
                 if !matches!(self.w(w).policy, HbmEviction::Outlook {}) {
                     continue;
                 }
-                self.order_remove(w, node_id);
-                let node = &mut self.nodes[node_id as usize];
-                let boundary = node.outlook_boundary();
-                let (klo, khi) = (node.outlook_key_at(0).0, node.outlook_key_at(u32::MAX).0);
-                let h = node.hbm.get_mut(&w).unwrap();
-                let mut runs = Vec::with_capacity(h.runs.len() + 1);
-                for r in h.runs.drain(..) {
-                    match boundary {
-                        Some(u) if r.start < u && u < r.end => {
-                            runs.push(Run {
-                                end: u,
-                                key: klo,
-                                ..r
-                            });
-                            runs.push(Run {
-                                start: u,
-                                key: khi,
-                                ..r
-                            });
+                let node = &self.nodes[node_id as usize];
+                let entries: Vec<_> = node.hbm[&w]
+                    .resident
+                    .iter()
+                    .map(|&pos| (node.hashes[pos as usize], node.outlook_key_at(pos).0))
+                    .collect();
+                let m = self.wm(w);
+                for (hash, key) in entries {
+                    for copy in &mut m.cached.get_mut(&hash).unwrap().copies {
+                        if let Some((old, seq)) = copy.free {
+                            m.order.remove(&(old, seq, hash, copy.id));
+                            m.order.insert((key, seq, hash, copy.id));
+                            copy.free = Some((key, seq));
                         }
-                        Some(u) if r.end <= u => runs.push(Run { key: klo, ..r }),
-                        _ => runs.push(Run { key: khi, ..r }),
                     }
                 }
-                h.runs = runs;
-                self.order_refresh(w, node_id);
             }
             // Re-key store ranges.
             let stores: Vec<StoreId> = self.nodes[node_id as usize].tiers.keys().copied().collect();
@@ -3682,15 +3097,9 @@ impl Radix {
         self.nodes.iter().filter(|n| n.alive).count()
     }
 
-    /// Whether the block of `hash` (wherever it sits on a path) is resident
-    /// in worker `w`'s HBM. Test helper: scans the tree.
+    /// Whether this worker has at least one cached copy of the hash.
     pub fn hbm_contains(&self, w: WorkerId, hash: u64) -> bool {
-        self.nodes.iter().filter(|n| n.alive).any(|n| {
-            n.hashes
-                .iter()
-                .position(|&h| h == hash)
-                .is_some_and(|off| n.hbm.get(&w).is_some_and(|h| h.resident > off as u32))
-        })
+        self.w(w).cached.contains_key(&hash)
     }
 
     /// Whether store `s` holds the block of `hash`. Test helper.
@@ -3741,29 +3150,17 @@ impl Radix {
     /// The cumulative hash of every block resident in worker `w`'s HBM,
     /// sorted: what its prefix cache can serve right now.
     pub fn resident_hashes(&self, w: WorkerId) -> Vec<u64> {
-        let mut out: Vec<u64> = self
-            .nodes
-            .iter()
-            .filter(|n| n.alive)
-            .filter_map(|n| {
-                n.hbm
-                    .get(&w)
-                    .map(|h| &n.hashes[..(h.resident as usize).min(n.hashes.len())])
-            })
-            .flatten()
-            .copied()
-            .collect();
+        let mut out: Vec<u64> = self.w(w).cached.keys().copied().collect();
         out.sort_unstable();
         out
     }
 
-    /// Blocks resident in worker `w`'s HBM (all nodes), for utilisation.
+    /// Physical published blocks, including independent copies.
     pub fn resident_blocks(&self, w: WorkerId) -> u32 {
-        self.nodes
-            .iter()
-            .filter(|n| n.alive)
-            .filter_map(|n| n.hbm.get(&w))
-            .map(|h| h.resident)
+        self.w(w)
+            .cached
+            .values()
+            .map(|block| block.copies.len() as u32)
             .sum()
     }
 }
@@ -3917,6 +3314,70 @@ mod tests {
                 .iter()
                 .any(|range| range.id == id && range.start == start));
         }
+    }
+
+    #[test]
+    fn peer_reader_keeps_the_first_physical_copy_pinned_after_owner_release() {
+        let mut r = radix();
+        r.register_worker(0, 3, HbmEviction::Lru {}, false);
+        let x = r.insert(&[1]);
+        let z = r.insert(&[2]);
+        r.acquire(0, &x, 0, 1, 0, true, None, false).unwrap();
+        let first_id = r.w(0).cached[&1].copies[0].id;
+        let b = r
+            .acquire_owned(0, &x, 0, 1, 0, true, None, false, 0)
+            .unwrap();
+        r.acquire(0, &z, 0, 1, 0, true, None, false).unwrap();
+
+        let span = r.span_of_hash(1).unwrap();
+        let source = TierSource::PeerHbm(0);
+        r.pin_source(source, span);
+        r.release(0, &x, 1, 0); // A cancels; B owns its independent copy.
+        r.release(0, &z, 1, 0);
+        assert_eq!(r.free_blocks(0), 1);
+        r.acquire(0, &Path::default(), 0, 0, 1, true, None, false)
+            .unwrap();
+        assert!(!r.hbm_contains(0, 2), "recycle Z, the only free block");
+        assert_eq!(r.w(0).cached[&1].copies[0].id, first_id);
+        assert_eq!(r.source_prefix(source, span), 1);
+
+        r.unpin_source(source, span);
+        let version = r.source_version(source);
+        r.acquire(0, &Path::default(), 0, 0, 1, true, None, false)
+            .unwrap();
+        assert_ne!(r.source_version(source), version);
+        assert_eq!(r.w(0).cached[&1].copies[0].id, b.extras[0].1);
+    }
+
+    #[test]
+    fn hitting_first_copy_keeps_its_original_free_order_until_touched() {
+        let mut r = radix();
+        r.register_worker(0, 3, HbmEviction::Lru {}, false);
+        let x = r.insert(&[1]);
+        let z = r.insert(&[2]);
+        r.acquire(0, &x, 0, 1, 0, true, None, false).unwrap();
+        let first_id = r.w(0).cached[&1].copies[0].id;
+        let b = r
+            .acquire_owned(0, &x, 0, 1, 0, true, None, false, 0)
+            .unwrap();
+        r.acquire(0, &z, 0, 1, 0, true, None, false).unwrap();
+        r.release(0, &x, 1, 0);
+        r.release(0, &z, 1, 0);
+        r.release_owned(0, &x, 1, 0, &b.extras);
+
+        assert_eq!(
+            r.acquire(0, &x, 0, 1, 0, true, None, false)
+                .unwrap()
+                .hits_on_free,
+            1
+        );
+        r.acquire(0, &Path::default(), 0, 0, 1, true, None, false)
+            .unwrap();
+        assert!(!r.hbm_contains(0, 2), "Z is now the oldest free block");
+        let copies = &r.w(0).cached[&1].copies;
+        assert_eq!(copies.len(), 2);
+        assert_eq!((copies[0].id, copies[0].refs), (first_id, 1));
+        assert_eq!(copies[1].id, b.extras[0].1);
     }
 
     #[test]
