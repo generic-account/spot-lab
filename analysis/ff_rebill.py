@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import math
 import tomllib
+from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -41,6 +42,7 @@ import numpy as np
 import pandas as pd
 
 from tools.planner.ids import input_path
+from tools.planner.layout import RoleLayout
 from tools.planner.legacy_pricing import legacy_ineligibility, legacy_market_counts, read_provider
 
 ACTIVE_ITEMS = ("serving", "idle", "startup", "noticed", "refunded")
@@ -72,27 +74,45 @@ def check_rebill_metadata(meta: dict) -> None:
         raise ValueError("rebill_ineligible: the planner marked this cell ineligible")
 
 
+def _rebill_layouts(table: dict, rpi: Dict[str, int]) -> Dict[str, RoleLayout]:
+    out = {}
+    for r in ROLES:
+        if rc := table.get(r):
+            layout = RoleLayout.from_role(rc, rpi=int(rpi[r]))
+            n = layout.instances_for_replicas(int(rc["replicas"]))
+            out[r] = replace(layout, markets=legacy_market_counts(rc, n))
+    return out
+
+
+def _prices_by_role(table: dict, prices: Dict[str, float], discount: float,
+                    layouts: Dict[str, RoleLayout]) -> Dict[str, tuple]:
+    out = {}
+    for r, layout in layouts.items():
+        p = prices[table[r]["instance_type"]]
+        counts = layout.markets
+        n, s = counts.total("active"), counts.total("standby")
+        spot, od = counts.count("active", "spot"), counts.count("active", "on_demand")
+        sb_price = p if counts.count("standby", "on_demand") else p * (1.0 - discount)
+        out[r] = (od * p + spot * p * (1.0 - discount), s * sb_price, n, s)
+    return out
+
+
 def price_sums_by_role(table: dict, prices: Dict[str, float], discount: float, rpi: Dict[str, int]) -> Dict[str, tuple]:
     """Per active role: (active $/h, standby $/h, active instances, standby instances). Used to
     rescale ``ts_role`` cost series of ff_rebill siblings per role (analysis.outputs)."""
-    out = {}
-    for r in ROLES:
-        rc = table.get(r)
-        if not rc:
-            continue
-        p = prices[rc["instance_type"]]
-        n = int(rc["replicas"]) // int(rpi[r])
-        spot, s, sm = legacy_market_counts(rc, n)
-        out[r] = ((n - spot) * p + spot * p * (1.0 - discount), s * (p * (1.0 - discount) if sm != "on_demand" else p), n, s)
-    return out
+    return _prices_by_role(table, prices, discount, _rebill_layouts(table, rpi))
 
 
 def price_sums(table: dict, prices: Dict[str, float], discount: float, rpi: Dict[str, int]) -> tuple:
     """(active $/h, standby $/h, active instances, standby instances) of a candidate table.
     ``rpi``: replicas per instance by role (GPUs / TP)."""
+    return _fleet_prices(price_sums_by_role(table, prices, discount, rpi))
+
+
+def _fleet_prices(by_role: Dict[str, tuple]) -> tuple:
     act = sb = 0.0
     n_act = n_sb = 0
-    for a, b, n, s in price_sums_by_role(table, prices, discount, rpi).values():
+    for a, b, n, s in by_role.values():
         act += a
         sb += b
         n_act += n
@@ -116,7 +136,7 @@ def rebill_factors(cfg: dict, sib_table: dict) -> Dict[str, tuple]:
     prices = _prices(prov)
     disc = float((cfg.get("environment") or {}).get("discount", 0.6))
     rep_table = cfg["candidate"]
-    rpi = _rpi(cfg, rep_table, _gpus(prov))
+    rpi = _rpi(rep_table, _gpus(prov))
     old = price_sums_by_role(rep_table, prices, disc, rpi)
     new = price_sums_by_role(sib_table, prices, disc, rpi)
     out = {}
@@ -126,12 +146,13 @@ def rebill_factors(cfg: dict, sib_table: dict) -> Dict[str, tuple]:
     return out
 
 
-def _rpi(cfg: dict, table: dict, gpus: Dict[str, int]) -> Dict[str, int]:
+def _rpi(table: dict, gpus: Dict[str, int]) -> Dict[str, int]:
     out = {}
     for r in ROLES:
         rc = table.get(r)
         if rc:
-            out[r] = int(rc.get("replicas_per_instance") or gpus[rc["instance_type"]] // int(rc.get("tp", 1)))
+            gpu_count = None if rc.get("replicas_per_instance") else gpus[rc["instance_type"]]
+            out[r] = RoleLayout.from_role(rc, gpu_count).replicas_per_instance
     return out
 
 
@@ -170,9 +191,10 @@ def rebill_row(row: pd.Series, cfg: dict, sib_key: str, sib_table: dict) -> dict
     prices = _prices(prov)
     disc = float((cfg.get("environment") or {}).get("discount", 0.6))
     rep_table = cfg["candidate"]
-    rpi = _rpi(cfg, rep_table, _gpus(prov))
+    rpi = _rpi(rep_table, _gpus(prov))
+    sib_layouts = _rebill_layouts(sib_table, rpi)
     a0, s0, n_a, n_s = price_sums(rep_table, prices, disc, rpi)
-    a1, s1, _, _ = price_sums(sib_table, prices, disc, rpi)
+    a1, s1, _, _ = _fleet_prices(_prices_by_role(sib_table, prices, disc, sib_layouts))
     fa = a1 / a0 if a0 > 0 else (1.0 if a1 == 0 else math.nan)
     fs = s1 / s0 if s0 > 0 else (1.0 if s1 == 0 else math.nan)
     out = row.to_dict()
@@ -225,15 +247,12 @@ def rebill_row(row: pd.Series, cfg: dict, sib_key: str, sib_table: dict) -> dict
         days = sum(float(v.get("exposure_instance_days", 0.0)) for v in pools.values()) / (n_a + n_s)
         new = {}
         spot_exp = 0.0
-        for r in ROLES:
-            rc = sib_table.get(r)
-            if not rc:
-                continue
-            n = int(rc["replicas"]) // rpi[r]
-            spot, s, sbm = legacy_market_counts(rc, n)
+        for r, layout in sib_layouts.items():
+            rc = sib_table[r]
+            counts = layout.markets
             zone = next(iter(pools)).split("|")[1]
-            for m, cnt in (("spot", spot + (s if sbm != "on_demand" else 0)),
-                           ("on_demand", n - spot + (s if sbm == "on_demand" else 0))):
+            for m in ("spot", "on_demand"):
+                cnt = counts.count("active", m) + counts.count("standby", m)
                 k = f"{rc['instance_type']}|{zone}|{m}"
                 e = new.setdefault(k, {"exposure_instance_days": 0.0, "pool_events": 0, "provider_losses": 0})
                 e["exposure_instance_days"] += cnt * days

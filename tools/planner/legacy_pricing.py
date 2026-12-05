@@ -1,10 +1,10 @@
 """Shared eligibility contract for legacy dominance and failure-free rebilling."""
 
-import math
 import tomllib
 from pathlib import Path
 
 from .ids import input_path
+from .layout import MarketCounts, RoleLayout
 
 ROLES = ("aggregated", "prefill", "decode")
 MARKETS = ("spot", "on_demand")
@@ -71,26 +71,23 @@ def legacy_market_counts(role, active_instances):
         market = role.get("standby_market", "spot")
         if market not in MARKETS:
             return None
-        spot = math.floor(float(role.get("spot_fraction", 0.0)) * active_instances + 0.5)
-        return spot, role.get("standby", 0), market
+        return MarketCounts.from_fraction(active_instances, role.get("spot_fraction", 0.0),
+                                          role.get("standby", 0), market, legacy=True)
     if {"spot_fraction", "standby", "standby_market"} & role.keys():
         return None
     mix = role["market_mix"]
     if not isinstance(mix, list):
         return None
-    counts = {}
     for entry in mix:
         if not isinstance(entry, dict) or set(entry) != {"slot", "market", "count"}:
             return None
         slot, market, count = entry["slot"], entry["market"], entry["count"]
         if slot not in ("active", "standby") or market not in MARKETS or type(count) is not int or count < 0:
             return None
-        counts[slot, market] = counts.get((slot, market), 0) + count
-    spot, od = (counts.get(("active", market), 0) for market in MARKETS)
-    standby_spot, standby_od = (counts.get(("standby", market), 0) for market in MARKETS)
-    if spot + od != active_instances or (standby_spot and standby_od):
+    counts = MarketCounts.from_mix(mix)
+    if counts.total("active") != active_instances or len(counts.markets("standby")) > 1:
         return None
-    return spot, standby_spot + standby_od, "on_demand" if standby_od else "spot"
+    return counts
 
 
 def legacy_ineligibility(cell, provider):
@@ -180,8 +177,9 @@ def legacy_ineligibility(cell, provider):
             return f"candidate.{name}.standby_market is outside the legacy markets"
         if "market_mix" in role:
             gpus = types.get(role.get("instance_type"), {}).get("gpus", 0)
-            rpi = role.get("replicas_per_instance") or gpus // role.get("tp", 1)
-            if not rpi or legacy_market_counts(role, role.get("replicas", 0) // rpi) is None:
+            layout = RoleLayout.from_role(role, gpus)
+            if (not layout.replicas_per_instance
+                    or legacy_market_counts(role, layout.instances_for_replicas(role.get("replicas", 0))) is None):
                 return f"candidate.{name}.market_mix is outside the legacy markets or slot counts"
     return None
 

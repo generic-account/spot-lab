@@ -156,8 +156,7 @@ def sizing_units(spec: dict, shapes: List[S3.Shape]) -> List[Unit]:
                     continue
                 if p.result.derived.get("block_size") != d.result.derived.get("block_size"):
                     continue
-                a, b, up, ud = S3.pd_units(int(p.result.derived["replicas_per_instance"]),
-                                            int(d.result.derived["replicas_per_instance"]), ratio)
+                a, b, up, ud = S3.pd_units(p.result.layout, d.result.layout, ratio)
                 mx = min(int(search["prefill"]["max_instances"]) // (a * up),
                          int(search["decode"]["max_instances"]) // (b * ud))
                 out.append(Unit(S3.unit_key_pd(p, d, ratio), "pd", {"prefill": p, "decode": d}, ratio, max(mx, 0)))
@@ -173,16 +172,16 @@ def representative(spec: dict, ctx, unit: Unit, n: int) -> P.Candidate:
     rcs = {}
     if unit.kind == "aggregated":
         sh = unit.shapes["aggregated"]
-        rpi = int(sh.result.derived["replicas_per_instance"])
         sf = max(float(x) for x in S3.as_list(search["aggregated"].get("spot_fraction", [0.0])))
-        rcs["aggregated"] = _v3_role_choice(sh, n * rpi, S3.spot_fraction_of(S3.realized_spot(n, sf), n), 0)
+        rcs["aggregated"] = _v3_role_choice(sh, sh.result.layout.replicas_for_instances(n),
+                                           S3.spot_fraction_of(S3.realized_spot(n, sf), n), 0)
     else:
         p, d = unit.shapes["prefill"], unit.shapes["decode"]
-        rpi_p, rpi_d = int(p.result.derived["replicas_per_instance"]), int(d.result.derived["replicas_per_instance"])
-        a, b, up, ud = S3.pd_units(rpi_p, rpi_d, unit.ratio)
-        for role, sh, ni, rpi in (("prefill", p, n * a * up, rpi_p), ("decode", d, n * b * ud, rpi_d)):
+        a, b, up, ud = S3.pd_units(p.result.layout, d.result.layout, unit.ratio)
+        for role, sh, ni in (("prefill", p, n * a * up), ("decode", d, n * b * ud)):
             sf = max(float(x) for x in S3.as_list(search[role].get("spot_fraction", [0.0])))
-            rcs[role] = _v3_role_choice(sh, ni * rpi, S3.spot_fraction_of(S3.realized_spot(ni, sf), ni), 0)
+            rcs[role] = _v3_role_choice(sh, sh.result.layout.replicas_for_instances(ni),
+                                       S3.spot_fraction_of(S3.realized_spot(ni, sf), ni), 0)
     first = next(iter(rcs.values()))
     table = dict(pol, **S3.candidate_extra(first.variant, first.scheduler_profile, ctx.model_entry))
     for r, rc in rcs.items():
