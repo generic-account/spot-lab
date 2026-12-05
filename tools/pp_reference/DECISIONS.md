@@ -1,106 +1,136 @@
 # Interpretation decisions: PP stage-event reference
 
-This reference is built from `docs/design/pp.md` (Draft v6) and the legacy scheduler on main (`src/scheduler/scheduler.rs`), without reading the Rust PP implementation. Where pp.md was silent or ambiguous I took the reading closest to vLLM 0.32 V1 (sync scheduling, RayExecutorV2, NCCL). A divergence between the Rust implementation and this list is what the gate should surface. Each entry says whether the Rust side must match it for the gate to be meaningful.
+This reference is built from `docs/design/pp.md`, including the §3.3 amendments (commit bfd50ae), and the legacy scheduler on main (`src/scheduler/scheduler.rs`). It was written without reading the Rust PP implementation. Where pp.md was silent I took the reading closest to vLLM v0.32.0. A divergence between the Rust implementation and this list is what the gate should surface.
 
-**FLAG** marks a point where pp.md is ambiguous, or seems to differ from vLLM 0.32. The owner or the package-3 implementer should check those first.
+Source citations are to vLLM v0.32.0, as given in pp.md §3.3; `scheduler.py` is `vllm/v1/core/sched/scheduler.py`.
+
+- **Superseded:** an entry marked *Superseded (§3.3 Ax)* reverses what the first version of this reference did.
+- **FLAG:** ambiguous, or still open.
+
+## Runner mode
+
+- **D0. Sync V1, Q = P (§3.3 A0).** The reference models the sync V1 runner (`VLLM_USE_V2_MODEL_RUNNER=0`), which is what pp.md §2 pins and labels as non-stock. Output placeholders are not modelled. Stock 0.32 runs async V2 with `Q = P + 1`, where a decode becomes eligible again at `current_step + P`. That mode is a follow-up. `workloads --Q-plus-one` changes only the depth, with sync eligibility. It is not the async mode.
 
 ## Stage events (pp.md §3.2 "Pipeline")
 
-- **D1. Serial stage workers.** Each stage processes submitted batches in FIFO order, as one serial sequence `[recv b] → compute b → [send b]`.
+- **D1. Serial stage workers.** Each stage runs `[recv b] → compute b → [send b]` serially, in FIFO order.
   - Stage 0 starts its next compute only after its previous send finishes.
   - A middle stage posts its next receive only after its previous send finishes.
-  - The last stage receives again after its previous compute finishes.
-  - A stage cannot compute batch k+1 while it is still sending batch k. This follows pp.md literally and matches the §8.3 "middle stage alternates receive and send" fixture. Must match.
-- **D2. Hop fences.** A hop on boundary i starts at the first timestamp where stage i has finished computing batch k *and* stage i+1 is idle with batch k as its next batch.
-  - Sender and receiver are both occupied for the hop.
-  - The receiver's compute starts exactly at the hop's end.
-  - The hop is timed `x = λ + wire_bytes / r(t_start)`, and the rate at hop start is held for the whole send.
-  - A rate step due at exactly the hop start applies to that hop, because settle runs before start (pp.md §6.2).
-  - Receive-side TP all-gather takes zero time (pp.md §3.2).
-  - Must match.
-- **D3. `r_link` is an input.** The reference takes `r_link` as an already-resolved bytes/s figure (optionally a step schedule). It does not derive `min(egress, ingress, single_flow × streams × TP)`. That derivation belongs to planner/driver config, and the gate should feed both sides the same resolved figure. Wire bytes are the sum over TP rank slices: `tensors × rows × hidden × dtype_bytes`, which assumes even slices.
-- **D4. Shared stage timing.** The stage time is a shared analytic function, not AISim.
-  - The options are `constant` (τ given directly), `table` (T by scheduled tokens) or `affine` (T = a + b·N + c·Σctx + d·seqs), with τ = T/P.
-  - The table is piecewise-linear, clamped below its first point and extended along its last segment above.
-  - The reference cannot call `AisimPricer`. For the workload gate, the Rust side must therefore run the PP path with the same injected stage-time function (package 2 already has an injected fixed-timing path). The alternative is to emit `T` per batch and compare only scheduling under timing taken from the trace.
-  - **FLAG:** pp.md §8.3 says "driven by the same … timing inputs" and doesn't say which. I assumed an injected function.
-- **D5. Zero overheads.** Scheduler CPU time, output processing and token delivery take zero time. A token's commit time is its batch's retirement time.
-- **D6. Timestamp phases.** At each timestamp (pp.md §6.2) the order is:
-  1. Complete: compute and hop completions, then retirements and commits.
+  - The last stage can receive again once its previous compute finishes.
+  - This matches the §8.3 "middle stage alternates receive and send" fixture.
+- **D2. Hop fences and timing.**
+  - A hop on boundary i starts when stage i has finished computing batch k *and* stage i+1 is idle with k as its next batch. Both stages stay occupied for the hop, and the receiver's compute starts at the hop's end.
+  - Hop time is `x = λ + wire_bytes / r(t_start)`, with the rate held for the whole hop.
+  - A rate step due exactly at the hop start applies to that hop, because settle runs before start (§6.2).
+  - The receive-side TP all-gather takes zero time.
+- **D3. Resolved link rate.** `r_link` is an input, already resolved and in bytes/s (optionally a step schedule). The `min(egress, ingress, single_flow × streams × TP)` derivation belongs to config, and both sides should be fed the same figure. Wire bytes are `tensors × rows × hidden × dtype_bytes`, summed over even TP rank slices.
+- **D4. Shared stage-time function.** Stage time comes from a shared analytic function, with τ = T/P:
+  - `constant`;
+  - `table` (T by scheduled tokens, piecewise-linear, clamped below and extended above);
+  - `affine`.
+
+  The reference cannot call `AisimPricer`, so the Rust side must run the gate with the same injected function. **FLAG:** pp.md §8.3 says "the same … timing inputs" without naming them.
+- **D5. Zero overheads.** Scheduling and output processing take no time, and a token commits at its batch's retirement. **Unverified (§3.3):** whether `RayExecutorV2` returns empty-batch futures instantly. The reference assumes it does.
+- **D6. Timestamp phases.** Each timestamp runs, in order:
+  1. Complete: hop and compute completions, retirements and commits.
   2. Settle: timeouts, then arrivals.
-  3. Start: batch formation, then stage-0 computes and hops.
-  4. Repeat while zero-duration completions remain at that timestamp.
+  3. Start: engine loop, then stage-0 computes and hops.
 
-  So results due at a cancellation timestamp commit first, and a batch can be submitted at the same instant a retirement frees its slot.
+  This repeats while zero-duration completions remain at that timestamp (§6.2).
 
-## Batch formation (pp.md §2.2, §3.2 "Budgets and eligibility")
+## Engine loop
 
-- **D7. Refill triggers.** By default (`engine.loop = "spec"`) the scheduler forms batches whenever the FIFO has room and an arrival, retirement or cancellation has happened. It keeps forming until the FIFO is full or a formation comes back empty.
-  - **FLAG (possible vLLM divergence).** vLLM 0.32 `EngineCore.step_with_batch_queue` *blocks on the oldest in-flight future* once a `schedule()` call returns no tokens or the queue is full. It drains the input queue only between steps, so an arrival during that block waits for the head batch to retire, which adds up to about one stage traversal of TTFT at low load.
-  - pp.md §3.2 says "Refill on arrivals, retirements or KV release", so the spec reading is the default. `engine.loop = "block_on_head"` models the vLLM loop instead; the test `test_block_on_head_loop_defers_arrivals_until_retirement` shows the difference.
-  - Not modelled: in vLLM the empty no-work future also occupies a queue slot until it is popped.
-- **D8. Two budgets.** `max_num_batched_tokens` (input) and `max_num_scheduled_tokens` are separate per-batch budgets, and every token draws one from each. The effective cap is therefore their minimum.
-  - **FLAG:** as written in pp.md the input budget is redundant. If vLLM 0.32 charges something to only one of them (encoder inputs, spec tokens), that isn't modelled.
-- **D9. Prefill threshold.** `long_prefill_token_threshold` applies when it is greater than 0 and `len(running) + len(waiting) > 1`, counted once at the start of batch formation, before any preemptions in that formation. It clips every request's new tokens, running or waiting; decodes are 1 token and unaffected. Cancelled and rejected requests aren't counted.
-- **D10. Eligibility.** A request's eligible tokens are `prompt + committed_outputs − scheduled_frontier` (sync scheduling, so there are no output placeholders).
-  - Prompt chunks become eligible as soon as earlier chunks are *submitted*.
-  - A token is sampled only by the entry whose end equals the known-token count. Partial-prefill samples are discarded.
-  - After a sampled token commits, the next decode becomes eligible at that retirement.
-- **D11. Running pass.** Running requests are visited in admission (FCFS) order, and those with no eligible tokens are skipped. A request appears at most once per batch.
-- **D12. Waiting pass.** The waiting pass is FCFS with head-of-line blocking: the first request that fails the KV gate ends the pass, as in the legacy scheduler. `max_num_seqs` counts admitted (running) requests.
-- **D13. Graph dispatch.**
-  - *Uniform decode* follows vLLM's rule: every entry has exactly 1 scheduled token, whatever its prefill/decode label. A 1-token prefill chunk mixed with decodes still counts as uniform.
-  - `full_and_piecewise` and `piecewise` pad *any* batch of N ≤ max capture size to the smallest capture size ≥ N. `full_decode_only` pads only uniform batches. Above the largest capture size the batch runs eager with N rows.
-  - One capture-size list is used for both FULL and PIECEWISE. vLLM can cap FULL decode sizes separately; that isn't modelled.
-- **D14. Entry labels.** An entry is labelled `decode` when it has 1 token and starts at or past the prompt length, and `prefill` otherwise. The label only appears in traces; timing does not use it.
+- **D7. Default loop is `vllm` (§3.3 A1; `core.py:698-811`, `1547-1616`).** *Superseded (§3.3 A1).* This models `EngineCore.step_with_batch_queue`.
+  1. While unblocked and requests exist (`running` or `waiting`), schedule a batch.
+  2. A non-empty batch is submitted. If the queue still has room and its oldest entry is not done, schedule again.
+  3. An empty schedule pushes a zero-duration queue entry (`_Empty`), which takes a FIFO slot (logged as `empty_slot`).
+  4. The engine then "pops the oldest entry". An empty oldest entry is done at once, so it is popped and the loop goes back to step 1. A real batch blocks the engine until it retires. Arrivals and timeouts during the block are processed (§6.2 settle) but cannot be scheduled until that retirement.
+  5. If nothing is schedulable and no real batch is in flight, vLLM would busy-spin; the reference instead idles until the next external event.
 
-## KV (pp.md §3.2 "KV pressure", §4)
+  The queue holds at most Q entries, counting empties. FIFO depth in the summary counts only real batches. `engine.loop = "refill_on_events"` keeps the pre-amendment §3.2 loop (refill on arrival, retirement or cancel; no blocking; no empty entries) as a sensitivity.
 
-- **D15. Block pool.** The block pool behaves like vLLM's `BlockPool`.
-  - There is a single LRU free queue. Released blocks are appended in reverse request order, so a request's tail block is evicted first.
-  - Allocation pops from the head and evicts any cached hash.
-  - A prefix hit on a free cached block removes it from the queue. "Free" includes reclaimable cached blocks.
-- **D16. Prefix publication and hits.**
-  - Full blocks are published only for *committed* positions, at retirement.
-  - A hit is the longest published run from block 0, cut to the block-aligned `min(hit, known − 1)`.
-  - Hit tokens count as both scheduled and committed at admission.
-  - Block identity is a shared `prefix.id` for blocks wholly inside `prefix.len`; beyond that it is per request. A request's own committed blocks are therefore reusable when it is recomputed after preemption, as vLLM does.
+## Batch formation (pp.md §2.2, §3.2, §3.3)
+
+- **D8. Two budgets.** `max_num_batched_tokens` and `max_num_scheduled_tokens` are separate budgets, and each token draws one from both, so the effective cap is their minimum. §3.3 confirms the two are identical without speculative decoding.
+- **D9. Threshold.** `long_prefill_token_threshold` is applied when it is > 0 and `num_running + num_waiting > 1`, counted once per formation before that formation's preemptions (`schedule()`: `num_eligible_reqs = num_running + num_waiting`). It clips every request in both passes. The adaptive threshold is off.
+- **D10. Eligibility and sampling.**
+  - Eligible tokens are `num_tokens − scheduled_frontier`, where `num_tokens` is the prompt plus delivered output.
+  - An entry samples a token only if, when it was scheduled, it reached the last known position. This mirrors the runner discarding partial-prefill samples by comparing the scheduled length with `num_tokens`.
+  - A sampled token is delivered at retirement.
+- **D11. Running pass (§3.3 A2; `scheduler.py:755-770`).**
+  - Running requests are visited in FCFS order.
+  - A request with `num_new_tokens == 0` (its work is in flight) is skipped, and later requests are still scheduled.
+  - A request appears at most once per batch.
+  - *Superseded:* the earlier pinned-tail stall is removed.
+- **D12. Waiting pass.**
+  - It runs only if no preemption happened in this formation (`scheduler.py:900`).
+  - It is FCFS. The first request that fails the KV gate ends the pass.
+  - A request with stale output still in flight is *skipped* (`skip_request`, then `continue`, `scheduler.py:934-938`). It keeps its place at the head, and requests behind it can still be admitted.
+  - `max_num_seqs` counts running requests.
+- **D13. Graph dispatch (§3.3 "Unchanged").** Let N be the scheduled tokens. Uniform decode means every entry has exactly 1 token (qlen = 1). The padded size is the smallest capture size ≥ N.
+  - **FULL:** uniform decode, in mode `full_and_piecewise` or `full_decode_only`, when the padded size is ≤ `max_num_seqs · qlen`.
+  - **PIECEWISE:** otherwise, in mode `full_and_piecewise` or `piecewise`, up to the max capture size.
+  - **Eager:** with N rows, above the max capture size or when no mode applies. `full_decode_only` without a FULL key falls back to eager.
+  - The default max capture size is `min(2·max_num_seqs·qlen, 512)`, capped at `max_num_batched_tokens`. On Blackwell it is 1024; pass `cudagraph.max_capture_size` explicitly.
+  - Default capture sizes follow vLLM's list `[1, 2, 4] + range(8, 256, 8) + range(256, max+1, 16)`, filtered to the max capture size. An explicit list is filtered the same way. A single list serves both FULL and PIECEWISE.
+- **D14. Entry labels.** `kind` is `decode` when an entry has 1 token and starts at or past the prompt length, and `prefill` otherwise. It is only a label. The invariant checker checks the sampled-token dependency directly: every scheduled position must be known at submit time.
+
+## KV (pp.md §3.2 "KV pressure", §3.3 A3–A5, §4)
+
+- **D15. Block pool (§3.3 A4).** The block pool behaves like vLLM's `BlockPool`. Allocation pops from the head of one free queue and evicts any cached hash.
+  - A freed *hashed* block joins the LRU tail; a request's blocks are freed in reverse order, so its tail block is evicted first.
+  - A freed *unhashed* block goes to the head and is reused first.
+  - A hit on a free cached block removes it from the queue.
+  - "Free" counts every unreferenced block.
+- **D16. Schedule-time publication (§3.3 A4; `kv_cache_manager.py:604-616`).** *Superseded (§3.3 A4).*
+  - When an entry is scheduled, full blocks up to `min(computed + scheduled, num_tokens)` are published. Another request can therefore hit blocks whose batch is still in flight, including later in the same formation.
+  - Hits are capped at `num_tokens − 1` and block-aligned, and hit tokens count as computed.
+  - Block identity is a shared `prefix.id` inside `prefix.len`, and per-request beyond it, so a preempted request can hit its own surviving blocks.
   - When two blocks have the same hash, the first one keeps it.
-- **D17. Full-sequence admission.** Admission uses `admission = "full_sequence"`: a waiting request is admitted only if `blocks_for(max(chunk_end, known)) − hits ≤ free − hits_in_free_queue`. Only the chunk's blocks are allocated, following the legacy scheduler's `FullSequence` gate.
-- **D18. Growth, preemption and stall.**
-  - A running request that needs `k` more blocks than are free makes the scheduler look at the FCFS running tail.
-  - If the tail has no in-flight entry (it is unpinned) and has not been selected in this batch, the tail is preempted. That may be the request itself. The tail's blocks are released, its frontiers reset, its committed output kept, and it is requeued at the waiting head.
-  - Otherwise formation *stalls*: the batch stops growing, whatever was selected is submitted, and no waiting admission happens. Running requests later in the order are not visited either, even ones that would need no blocks.
-  - A batch that preempted or stalled admits nothing from the waiting queue.
-  - **FLAG (labelled conservative rule).** vLLM 0.32 has no pinning; it would preempt a request with in-flight work. In the saturated workload this rule produces stall events, and a deeper queue (Q = P+1) cuts mean FIFO depth from 3.4 to 2.0 at equal throughput.
-- **D19. Pins.** Pins are tracked per request: a request with any in-flight entry cannot be preempted. Each entry records `pinned_blocks = blocks_for(start + count)` (its read and write blocks) for the trace. This is equivalent to per-block pin counts because preemption is the only path that releases a live request's blocks.
-- **D20. Cancellation (timeouts).**
-  - The request leaves `running`/`waiting` immediately and its `max_num_seqs` slot is freed.
-  - Its in-flight entries keep their compute and hop timing.
-  - At their retirement those entries publish nothing and commit no tokens; the request's blocks are released after the last one retires.
-  - Positions committed *before* the cancel stay published.
-  - The P/D handoff path is out of scope (aggregated only).
-- **D21. Finishing.** A request finishes at the retirement that commits its last output token. Its blocks are released in the same complete phase, before formation at that timestamp.
-- **D22. Rejection.** A request with `prompt + output > max_model_len`, or whose full sequence needs more blocks than the KV capacity, is rejected at arrival. The legacy scheduler rejects contexts larger than the cache; using `prompt + output` rather than the prompt alone is my choice, and it avoids preemption livelock.
+- **D17. Full-sequence admission.** A waiting request is admitted only if `blocks_for(request.num_tokens) − hits ≤ free − hits_in_free_queue`. `num_tokens` is the prompt plus delivered output, as in vLLM's `allocate_slots(..., full_sequence_must_fit=True)`. Only the chunk's blocks are allocated. (Earlier versions computed `max(chunk_end, num_tokens)`, which is the same value since `chunk_end ≤ num_tokens`. The code now uses `num_tokens` directly.)
+- **D18. Preemption (§3.3 A3; `scheduler.py:771-848`, `1571-1620`).** *Superseded (§3.3 A3).*
+  1. On allocation failure, preempt the FCFS tail (`running.pop()`), whether or not it has work in flight.
+  2. Free the victim's blocks immediately, reset its computed tokens to 0, and requeue it at the waiting head with its delivered output kept. Its in-flight entries become *stale*: the reference bumps the request's `gen`, and entries from an older `gen` are stale.
+  3. Stale entries keep their compute and hop timing. At retirement a stale entry whose schedule-time `samples` flag is set still delivers its token, and the stop check applies. This is non-drop mode: `_update_request_with_output` runs for stale output when `drop_stale_output` is false, and it is false without a KV connector.
+  4. Re-admission waits until the stale count reaches zero (D12).
+  5. If the victim is the request being grown, the running pass ends.
+  6. Any preemption skips the waiting pass.
+- **D19. No pins.** *Superseded (§3.3 A3).* There are no pins. **FLAG:** the §3.2 "KV pressure" bullet still contains "An entry pins its read and write blocks until retirement or fenced teardown", which contradicts "There are no pins" in the same bullet and in §3.3. The reference follows §3.3. vLLM defers block frees only when `defer_block_free` is set (an async KV connector, `_request_blocks_can_be_freed`). That doesn't apply to aggregated PP without a connector, but it matters for a P/D connector.
+- **D20. Cancellation (§3.3 A5; `scheduler.py:2699-2744`).** *Superseded (§3.3 A5).*
+  - At the timeout, the request leaves `running`/`waiting` and its blocks are freed.
+  - Its in-flight entries keep their timing, and their outputs are ignored: no tokens, progress or completion.
+  - Anything published at schedule time before the cancel stays cached.
+  - **FLAG:** the §8.3 timeout row still says "pin release at retirement". The reference follows A5, with blocks freed at cancel.
+  - Handoff paths are out of scope (aggregated only).
+- **D21. Finishing.** A request finishes when a delivery reaches its output target. That delivery may come from a live or a stale entry; a preempted request can finish from waiting. Its blocks are released in the complete phase.
+- **D22. Rejection.** A request is rejected at arrival when `prompt + output > max_model_len`, or when its full sequence exceeds the KV capacity.
 
 ## Workloads and gate (pp.md §8.3 bullets)
 
-- **D23. Paired per-request errors.** The gate statistic is computed on paired, per-request errors.
-  - For TTFT this is `|sim − ref| / ref` per request; for ITL it is per (request, token index).
-  - p50 must be ≤ 10% and p95 ≤ 25%.
-  - A request or token present in one trace but missing from the other fails the stratum.
-  - Long-prompt TTFT (prompt ≥ `long_prompt_tokens`, default 262,144) is a separate stratum, and non-long TTFT excludes those prompts.
-  - Relative errors of the p50/p95 *distribution quantiles* are reported but not gated.
-  - **FLAG:** "absolute relative error at p50/p95" could mean either; the paired reading is stricter.
-- **D24. Closed loop.** A client issues its next request `think_s` after the previous one finishes, is cancelled or is rejected. The Rust side needs the same rule, or it should replay the reference's realized arrivals, which are in the `request` records.
-- **D25. Workload timing.** Workload timing and link numbers in `workloads.base()` are illustrative and shared, not calibrated:
+- **D23. Gate statistic.** The gate uses paired, per-request absolute relative errors.
+  - TTFT is paired per request; ITL is paired per (request, token index).
+  - The thresholds are p50 ≤ 10% and p95 ≤ 25%.
+  - An item missing on one side fails the stratum.
+  - Long-prompt TTFT is a separate stratum.
+  - Errors of the distribution quantiles are reported but not gated.
+  - **FLAG:** this is the stricter reading of pp.md's wording.
+- **D24. Closed loop.** A client's next request comes `think_s` after the previous one finishes, is cancelled or is rejected.
+- **D25. Shared workload numbers.** Workload timing and link numbers are illustrative and shared:
   - a Llama-70B-class affine T(b);
-  - the g6e.2xlarge burst link at 2.5 GB/s with λ = 100 µs;
-  - vLLM's default capture sizes up to 512.
+  - 2.5 GB/s and 100 µs;
+  - vLLM's default capture sizes.
 
-  The `link_bound` case swaps in a fast stage on a 5 MB/s link so that x > P·τ for every batch.
-- **D26. Q = P+1.** Q defaults to P. The Q = P+1 depth-only sensitivity is `workloads --Q-plus-one`, with the same eligibility rules (no async output placeholders).
+  `link_bound` uses a fast stage on a 5 MB/s link, so that x > P·τ for every batch.
+- **D26. Defaults.** Q defaults to P and the engine loop defaults to `vllm`. The Q = P+1 depth-only run is `workloads --Q-plus-one` (see D0).
 
 ## Not modelled
 
-These are out of scope for the reference: generation fences, failures, replay attempts, handoffs, async scheduling placeholders, speculative decoding, `max_num_partial_prefills`, hybrid/MLA KV formats, stage imbalance, NIC contention and burst-credit accounting. Network rates are given as a step schedule only.
+These are out of scope:
+- generation fences and failures;
+- replay attempts;
+- handoffs and deferred frees with KV connectors;
+- async scheduling placeholders and drop-mode stale output;
+- speculative decoding;
+- `max_num_partial_prefills`;
+- MLA and hybrid KV;
+- stage imbalance and NIC contention.

@@ -37,7 +37,7 @@ def base(P: int = 4, Q: int | None = None) -> dict:
         "network": {"hop_latency_s": 100e-6, "link_rate_Bps": 2.5e9, "tensors": 2,
                     "hidden": 8192, "dtype_bytes": 2,
                     "cudagraph": {"mode": "full_and_piecewise", "capture_sizes": CAPTURE_SIZES}},
-        "engine": {"loop": "spec"},
+        "engine": {"loop": "vllm"},
         "arrivals": [],
     }
 

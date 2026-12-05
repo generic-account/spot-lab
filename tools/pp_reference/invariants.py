@@ -67,11 +67,15 @@ def check(records: list[dict]) -> list[str]:
     for rid, items in by_req.items():
         r = reqs.get(rid)
         tokens = r["token_times"] if r else []
+        for b, e in items:
+            # sampled-token dependency: every scheduled position must be known
+            # (prompt or a token already delivered) when the batch is submitted
+            if r is not None:
+                known = r["prompt"] + sum(1 for t in tokens if t <= b["submit_t"] + EPS)
+                if e["start"] + e["count"] > known:
+                    errs.append(f"{rid}: positions up to {e['start'] + e['count']} scheduled at "
+                                f"{b['submit_t']} with only {known} known")
         for (b0, e0), (b1, e1) in zip(items, items[1:]):
-            if e1["kind"] == "decode" and e1["start"] > 0:
-                # a decode needs the previous position's sampled token
-                if b1["submit_t"] + EPS < b0["retire_t"]:
-                    errs.append(f"{rid}: decode at {e1['start']} submitted before previous result")
             end0 = e0["start"] + e0["count"]
             if e1["start"] > end0:
                 errs.append(f"{rid}: gap between offsets {e0['start']}+{e0['count']} and {e1['start']}")

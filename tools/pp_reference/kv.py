@@ -2,18 +2,18 @@
 
 Modelled on vLLM 0.32 V1 `BlockPool` / `KVCacheManager` for plain attention:
 
-* one free-block queue; freed blocks are appended (a request's blocks in reverse
-  order so its tail is evicted first) and allocation pops from the head, evicting
-  the block's prefix hash if it had one;
-* a block is reusable as a prefix hit only once its hash is *published*, which the
-  reference does only for committed positions (pp.md §3.2 "Publish reusable
-  prefixes only for committed positions");
+* one free-block queue; allocation pops from the head, evicting the block's
+  prefix hash if it had one; freed hashed blocks join the LRU tail (a request's
+  blocks in reverse order so its tail is evicted first), freed unhashed blocks go
+  to the head and are reused first (pp.md §3.3 A4);
+* a block is reusable as a prefix hit once its hash is *published*, which the
+  scheduler does at schedule time for full blocks up to
+  min(computed + scheduled, num_tokens) (§3.3 A4, `kv_cache_manager.py:604-616`);
 * a hit on a free cached block removes it from the free queue (touch);
-* `num_free` counts every block with no reference, cached or not: reclaiming an
-  unpinned cache block is just popping it.
+* `num_free` counts every block with no reference, cached or not.
 
-Pins are tracked at request level by the scheduler (a request with an in-flight
-entry cannot release blocks); see DECISIONS.md D9.
+There are no pins (§3.3 A3): a preempted or cancelled request's blocks are freed
+immediately even with work in flight.
 """
 from __future__ import annotations
 
@@ -94,14 +94,23 @@ class KVManager:
         return out
 
     def release(self, bids: list[int]) -> None:
-        """Drop one reference per block; blocks reaching zero join the free tail
-        in reverse request order (vLLM `free_blocks(reversed(...))`)."""
+        """Drop one reference per block, visiting the request's blocks in reverse
+        (vLLM `free_blocks(reversed(...))`). Blocks reaching zero: hashed ones join
+        the LRU tail (reclaimable cache), unhashed ones go to the head so they are
+        reused first (pp.md §3.3 A4)."""
+        unhashed = []
         for b in reversed(bids):
             blk = self.blocks[b]
             assert blk.ref > 0, f"double release of block {b}"
             blk.ref -= 1
             if blk.ref == 0:
-                self.free[b] = None
+                if blk.hash is None:
+                    unhashed.append(b)
+                else:
+                    self.free[b] = None
+        for b in reversed(unhashed):  # head order == reversed-request order
+            self.free[b] = None
+            self.free.move_to_end(b, last=False)
 
     def publish(self, bid: int, h) -> bool:
         """Publish `h` for a full committed block. Returns True when newly cached."""

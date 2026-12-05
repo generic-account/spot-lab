@@ -89,6 +89,8 @@ class Network:
     dtype_bytes: int = 2
     graph_mode: str = "eager"
     capture_sizes: list[int] = field(default_factory=list)
+    max_capture_size: int = 0  # resolved; capture_sizes are filtered to <= this
+    max_num_seqs: int = 256  # FULL keys exist only for padded size <= max_num_seqs * qlen
 
     def rate_at(self, t: float) -> float | None:
         r = self.link_rate_Bps
@@ -117,6 +119,12 @@ class Spec:
     arrivals: list[Arrival]
     clients: Clients | None
     long_prompt_tokens: int
+
+
+def default_capture_sizes(max_size: int) -> list[int]:
+    """vLLM's default cudagraph capture sizes, filtered to <= max_size."""
+    sizes = [1, 2, 4] + list(range(8, 256, 8)) + list(range(256, max(max_size, 256) + 1, 16))
+    return [c for c in sizes if c <= max_size]
 
 
 def _get(d: dict, key: str, default: Any = ...):
@@ -169,10 +177,18 @@ def parse(d: dict) -> Spec:
         rate_schedule=sorted((float(t), float(r)) for t, r in n.get("rate_schedule", [])),
         tensors=int(n.get("tensors", 2)), hidden=int(n.get("hidden", 8192)),
         dtype_bytes=int(n.get("dtype_bytes", 2)), graph_mode=mode,
-        capture_sizes=sorted(int(c) for c in g.get("capture_sizes", [])),
     )
-    if mode != "eager" and not net.capture_sizes:
-        raise ValueError("network.cudagraph.capture_sizes required unless mode = eager")
+    # pp.md §3.3: default max capture size min(2 * max_num_seqs * qlen, 512)
+    # (1024 on Blackwell: pass max_capture_size), capped at max_num_batched_tokens
+    max_seqs = int(b.get("max_num_seqs", 256))
+    mcs = g.get("max_capture_size")
+    mcs = min(2 * max_seqs, 512) if mcs is None else int(mcs)
+    mcs = min(mcs, inp)
+    sizes = g.get("capture_sizes")
+    sizes = default_capture_sizes(mcs) if sizes is None else sorted(int(c) for c in sizes)
+    net.capture_sizes = [c for c in sizes if c <= mcs]
+    net.max_capture_size = mcs
+    net.max_num_seqs = max_seqs
     arrivals = []
     for i, a in enumerate(d.get("arrivals", [])):
         pre = a.get("prefix") or {}
@@ -195,9 +211,9 @@ def parse(d: dict) -> Spec:
                           stagger_s=float(c.get("stagger_s", 0.0)),
                           prefix_id=pre.get("id"), prefix_len=int(pre.get("len", 0)))
     eng = d.get("engine", {})
-    loop = eng.get("loop", "spec")
-    if loop not in ("spec", "block_on_head"):
-        raise ValueError("engine.loop: expected spec|block_on_head")
+    loop = eng.get("loop", "vllm")
+    if loop not in ("vllm", "refill_on_events"):
+        raise ValueError("engine.loop: expected vllm|refill_on_events")
     mml = b.get("max_model_len")
     return Spec(
         case=str(d.get("case", "unnamed")), P=P, Q=Q,

@@ -23,6 +23,7 @@ def spec(P=4, Q=None, cap=4, sched_cap=None, thr=0, blocks=10_000, bs=4, tau=TAU
          "kv": {"num_blocks": blocks, "block_size": bs},
          "stage_time": stage or {"kind": "constant", "tau": tau},
          "network": net or {}, "arrivals": list(arrivals)}
+    d["budgets"].update(extra.pop("budgets_extra", {}))
     d.update(extra)
     return d
 
@@ -90,17 +91,41 @@ def test_link_bound_three_stages_retire_every_2x():
                    ("recv", 4, 5), ("send", 5, 6)]
 
 
+def _decodes(n):
+    return [Entry(None, 0, 0, 10, 1, "decode", 0, True) for _ in range(n)]
+
+
+def _net(mode, max_seqs=256, cap=2048, **g):
+    return parse(spec(P=2, cap=cap, budgets_extra={"max_num_seqs": max_seqs},
+                      net={**LLAMA_NET, "cudagraph": {"mode": mode, **g}})).net
+
+
+def test_graph_dispatch_full_key_cap_and_default_max_capture_size():
+    # default sizes: max capture = min(2 * max_num_seqs, 512) capped at the input cap
+    assert _net("full_and_piecewise").max_capture_size == 512
+    assert _net("full_and_piecewise", max_seqs=64).max_capture_size == 128
+    assert _net("full_and_piecewise", cap=100).max_capture_size == 100
+    # FULL needs a key with padded size <= max_num_seqs; otherwise PIECEWISE
+    assert dispatch_rows(_net("full_and_piecewise", max_seqs=16), _decodes(9)) == (16, "full")
+    assert dispatch_rows(_net("full_and_piecewise", max_seqs=12), _decodes(9)) == (16, "piecewise")
+    assert dispatch_rows(_net("full_decode_only", max_seqs=12), _decodes(9)) == (9, "eager")
+    # above the max capture size: eager with the scheduled rows
+    assert dispatch_rows(_net("full_and_piecewise", max_seqs=4), _decodes(9)) == (9, "eager")
+    mixed = [Entry(None, 0, 0, 0, 7, "prefill", 0, False)] + _decodes(2)
+    assert dispatch_rows(_net("full_and_piecewise"), mixed) == (16, "piecewise")
+
+
 LLAMA_NET = {"hop_latency_s": 100e-6, "link_rate_Bps": 2.5e9, "tensors": 2, "hidden": 8192,
              "dtype_bytes": 2}
 
 
 def test_llama70b_pp2_wire_bytes_padded_vs_eager():
-    e9 = [Entry(None, 0, 10, 1, "decode", 0, 1) for _ in range(9)]
-    g = parse(spec(P=2, net={**LLAMA_NET, "cudagraph": {"mode": "full_and_piecewise",
-                                                         "capture_sizes": CAPTURE_SIZES}})).net
+    e9 = _decodes(9)
+    g = parse(spec(P=2, cap=2048, net={**LLAMA_NET, "cudagraph": {
+        "mode": "full_and_piecewise", "capture_sizes": CAPTURE_SIZES}})).net
     assert dispatch_rows(g, e9) == (16, "full")
     assert wire_bytes(g, 16) == 524_288
-    eager = parse(spec(P=2, net={**LLAMA_NET, "cudagraph": {"mode": "eager"}})).net
+    eager = parse(spec(P=2, cap=2048, net={**LLAMA_NET, "cudagraph": {"mode": "eager"}})).net
     assert dispatch_rows(eager, e9) == (9, "eager")
     assert wire_bytes(eager, 9) == 294_912
 
@@ -144,53 +169,98 @@ def test_twenty_token_prompt_two_chunks_then_threshold():
 
 
 def _kv_pressure_spec():
-    # bs 4, 5 blocks. A (4+4) runs first; B (16+2) spans two in-flight chunks and is
-    # the FCFS tail; C waits behind.
+    # bs 4, 5 blocks. A (4+4) runs first; B (16+2) spans three in-flight batches and
+    # is the FCFS tail; C (arrives during the engine block) waits behind.
     return spec(P=3, cap=8, blocks=5, bs=4, arrivals=[
-        arr("A", 0.0, 4, 4), arr("B", 0.1, 16, 2), arr("C", 0.2, 2, 1)])
+        arr("A", 0.0, 4, 4), arr("B", 0.0, 16, 2), arr("C", 0.5, 2, 1)])
 
 
-def test_kv_pressure_pinned_tail_stalls_then_preempts_and_recomputes():
+def test_kv_pressure_preempts_in_flight_tail_with_stale_drain():
+    """pp.md §8.3 KV row as amended by §3.3 A3."""
     s = run(_kv_pressure_spec())
     ev = [(x["t"], x["event"], x.get("req")) for x in s.sched_log]
-    # B's two chunks keep their own ids, offsets and pins while both are in flight
-    b1, b2 = s.batches[1], s.batches[2]
-    assert [(e.req.id, e.start, e.count, e.pinned_blocks) for e in b1.entries] == [("B", 0, 8, 2)]
-    assert [(e.req.id, e.start, e.count, e.pinned_blocks) for e in b2.entries] == [("B", 8, 8, 4)]
-    assert b1.submit_t == b2.submit_t == 0.1
-    # A's growth stalls while the tail B is pinned: no preemption, no admission
-    assert (3.0, "stall", "A") in ev and (4.0, "stall", "A") in ev
-    assert not any(e in ("preempt", "admit") and 0.1 < t < 5.0 for t, e, _ in ev)
-    assert not any(b.submit_t in (3.0, 4.0) for b in s.batches)
-    # after B's last chunk retires (unpinned), the retry preempts it
-    assert (5.0, "preempt", "B") in ev
-    assert [(e.req.id, e.start, e.count) for e in s.batches[3].entries] == [("A", 4, 1)]
-    # B recomputes from its own committed prefix that survived (12 of 16 tokens;
-    # A's growth evicted only B's unpinned tail block) and keeps its first token
-    assert (14.0, "admit", "B") in ev
-    assert [(e.req.id, e.start, e.count) for e in s.batches[6].entries] == [("B", 12, 5)]
+    # B's prompt spans in-flight batches 0..2, each entry with its own offsets
+    assert entries(s)[:3] == [[("A", 0, 4), ("B", 0, 4)], [("B", 4, 8)], [("B", 12, 4)]]
+    assert [b.submit_t for b in s.batches[:3]] == [0.0, 0.0, 0.0]
+    # A's growth at t=3 preempts the tail B although B has two batches in flight;
+    # B's blocks are freed immediately and A grows into them
+    assert (3.0, "preempt", "B") in ev
+    pre = next(x for x in s.sched_log if x["event"] == "preempt")
+    assert pre["stale_inflight"] == 2
+    assert entries(s)[3] == [("A", 4, 1)] and s.batches[3].submit_t == 3.0
+    # no waiting admission in the batch that preempted (C would fit), C next batch
+    assert not any(e == "admit" and t == 3.0 for t, e, _ in ev)
+    assert (4.0, "admit", "C") in ev
+    # B's in-flight outputs return stale and drain; the stale final prompt chunk
+    # still delivers B's first token
+    assert [e.stale for e in s.batches[1].entries + s.batches[2].entries] == [True, True]
+    assert s.batches[2].retire_t == 5.0
     rb = req(s, "B")
-    assert rb["token_times"] == [5.0, 17.0] and rb["preemptions"] == 1
-    assert req(s, "A")["token_times"] == [3.0, 8.0, 11.0, 14.0]
-    assert req(s, "C")["token_times"] == [20.0]
-    # no leaked references or reservations
+    assert rb["token_times"][0] == 5.0
+    # not re-admitted before the drain (t=5), even when C is admitted at t=4
+    readmit = [t for t, e, r in ev if e == "admit" and r == "B"][1]
+    assert readmit >= 5.0
+    # recompute from B's surviving schedule-time-published prefix (blocks 0-1;
+    # A and C reused the freed blocks 3 and 2), no duplicate tokens
+    assert readmit == 12.0
+    assert entries(s)[7:] == [[("B", 8, 8)], [("B", 16, 1)]]
+    assert rb["token_times"] == [5.0, 16.0] and rb["preemptions"] == 1
+    assert req(s, "A")["token_times"] == [3.0, 6.0, 9.0, 12.0]
+    assert req(s, "C")["token_times"] == [7.0]
+    # no leaked blocks
     assert s.kv.num_free == 5 and all(blk.ref == 0 for blk in s.kv.blocks)
 
 
-def test_stall_skips_waiting_admissions_in_that_batch():
-    sim = Sim(parse(spec(P=2, cap=8, blocks=6, bs=4)))
-    kv = sim.kv
+def _unit_sim(blocks):
+    sim = Sim(parse(spec(P=2, cap=8, blocks=blocks, bs=4)))
+    return sim, sim.kv
+
+
+def test_preemption_ignores_in_flight_work_and_skips_waiting_pass():
+    sim, kv = _unit_sim(6)
     a = Req("A", 0.0, 12, 1, state="running", scheduled=4, committed=4, blocks=kv.allocate(1))
     b = Req("B", 0.0, 16, 1, state="running", scheduled=8, blocks=kv.allocate(4), inflight=1)
     c = Req("C", 0.0, 2, 1, state="waiting")
     sim.running, sim.waiting = [a, b], type(sim.waiting)([c])
-    assert kv.num_free == 1  # C alone would fit
-    assert sim.form_batch() == []  # A needs 2, tail B pinned: stall, C skipped
-    assert sim.waiting[0] is c and c.state == "waiting" and b.state == "running"
-    assert sim.sched_log[-1]["event"] == "stall"
+    got = sim.form_batch()  # A needs 2 blocks, 1 free: preempt in-flight tail B
+    assert [(e.req.id, e.start, e.count) for e in got] == [("A", 4, 8)]
+    assert b.state == "waiting" and b.stale == 1 and b.blocks == [] and b.gen == 1
+    assert list(sim.waiting) == [b, c]  # preempted at the head; C not admitted
+    # while B's stale output is in flight it is skipped, and C behind it admitted
+    got = sim.form_batch()
+    assert [e.req.id for e in got] == ["C"] and sim.waiting[0] is b
+
+
+def test_self_preemption_ends_the_running_pass():
+    sim, kv = _unit_sim(2)
+    x = Req("X", 0.0, 4, 2, state="running", scheduled=4, committed=4, blocks=kv.allocate(1))
+    x.out_times = [1.0]  # needs its decode
+    a = Req("A", 0.0, 8, 1, state="running", scheduled=4, committed=4, blocks=kv.allocate(1))
+    sim.running = [a, x]
+    # A (head) needs 1 block, 0 free: tail X preempted, A grows; X never scheduled
+    got = sim.form_batch()
+    assert [e.req.id for e in got] == ["A"] and x.state == "waiting"
+    sim2, kv2 = _unit_sim(2)
+    p = Req("P", 0.0, 4, 2, state="running", scheduled=4, committed=4, blocks=kv2.allocate(1))
+    p.out_times = [1.0]
+    q = Req("Q", 0.0, 4, 2, state="running", scheduled=4, committed=4, blocks=kv2.allocate(1))
+    q.out_times = [1.0]
+    sim2.running = [p, q]
+    kv2.allocate(0)
+    # both need a block, none free: P preempts Q (tail) and grows; then the pass ends
+    assert [e.req.id for e in sim2.form_batch()] == ["P"]
+    # now P is alone and the tail: growing past capacity preempts itself, pass ends
+    sim3, kv3 = _unit_sim(1)
+    r = Req("R", 0.0, 4, 2, state="running", scheduled=4, committed=4, blocks=kv3.allocate(1))
+    r.out_times = [1.0]
+    w = Req("W", 0.0, 1, 1, state="waiting")
+    sim3.running, sim3.waiting = [r], type(sim3.waiting)([w])
+    assert sim3.form_batch() == []
+    assert list(sim3.waiting) == [r, w] and kv3.num_free == 1  # W skipped too
 
 
 def test_timeout_with_final_chunk_in_flight():
+    """pp.md §8.3 timeout row with §3.3 A4/A5: blocks freed at cancel."""
     base = spec(P=4, cap=4, blocks=10, arrivals=[arr("A", 0.0, 16, 3)])
     ref = run(base)
     timed = copy.deepcopy(base)
@@ -202,10 +272,12 @@ def test_timeout_with_final_chunk_in_flight():
     assert [b.hops for b in s.batches] == [b.hops for b in ref.batches[:4]]
     r = req(s, "A")
     assert r["status"] == "cancelled" and r["token_times"] == [] and r["ttft"] is None
-    # prefixes published only for positions committed before the cancel (8 tokens)
-    assert set(s.kv.cached) == {("r", "A", 0), ("r", "A", 1)}
+    # publication happened at schedule time only; nothing published after the cancel
+    assert all(t == 0.0 for t, _ in s.publish_log) and len(s.publish_log) == 4
     assert not any(x["event"] in ("finish", "admit") and x["t"] > 5.5 for x in s.sched_log)
-    # pins released at the final retirement
+    # blocks freed at cancel, while two entries are still in flight
+    cancel = next(x for x in s.sched_log if x["event"] == "cancel")
+    assert cancel["t"] == 5.5 and cancel["inflight"] == 2 and cancel["free_after"] == 10
     assert s.kv.num_free == 10
 
 
@@ -234,20 +306,28 @@ def test_hop_priced_at_start_rate_including_a_tie():
     assert h["rate_Bps"] == 1e6 and h["end"] == pytest.approx(2.0)
 
 
-def test_prefix_hits_only_on_committed_positions():
+def test_prefix_published_at_schedule_time():
+    """§3.3 A4: B hits A's blocks at t=0 while A's batch is still in flight."""
     pre = {"id": "sys", "len": 64}
-    s = run(spec(P=2, cap=64, bs=16, arrivals=[
-        arr("A", 0.0, 64, 1, prefix=pre), arr("B", 0.5, 64, 1, prefix=pre),
-        arr("C", 3.0, 64, 1, prefix=pre)]))
-    cached = {x["req"]: x["cached"] for x in s.sched_log if x["event"] == "admit"}
-    assert cached == {"A": 0, "B": 0, "C": 48}  # B arrives while A is in flight
+    s = run(spec(P=2, Q=2, cap=64, bs=16, arrivals=[
+        arr("A", 0.0, 64, 1, prefix=pre), arr("B", 0.0, 64, 1, prefix=pre)]))
+    cached = {x["req"]: (x["t"], x["cached"]) for x in s.sched_log if x["event"] == "admit"}
+    assert cached == {"A": (0.0, 0), "B": (0.0, 48)}  # hit capped at num_tokens-1, aligned
+    assert entries(s) == [[("A", 0, 64)], [("B", 48, 16)]]
 
 
-def test_block_on_head_loop_defers_arrivals_until_retirement():
+def test_engine_loop_blocks_on_head_and_empty_schedules_take_a_slot():
     d = spec(P=2, Q=2, cap=64, arrivals=[arr("A", 0.0, 4, 1), arr("B", 0.5, 4, 1)])
+    # default vLLM loop: the empty schedule fills the queue, B waits for A's retirement
+    s = run(d)
+    assert [b.submit_t for b in s.batches] == [0.0, 2.0]
+    assert any(x["event"] == "empty_slot" and x["t"] == 0.0 for x in s.sched_log)
+    # pre-amendment refill-on-events loop (sensitivity)
+    d["engine"] = {"loop": "refill_on_events"}
     assert [b.submit_t for b in run(d).batches] == [0.0, 0.5]
-    d["engine"] = {"loop": "block_on_head"}
-    assert [b.submit_t for b in run(d).batches] == [0.0, 2.0]
+    # four equal chunks: one empty slot at each of the retirements at 4, 5, 6 tau
+    s = run(spec(P=4, cap=4, arrivals=[arr("a", 0.0, 16)]))
+    assert [x["t"] for x in s.sched_log if x["event"] == "empty_slot"] == [4.0, 5.0, 6.0]
 
 
 def test_q_plus_one_is_depth_only():

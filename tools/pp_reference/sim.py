@@ -1,15 +1,21 @@
-"""Stage-event reference model for PP (docs/design/pp.md §3.2, §8.3 item 3).
+"""Stage-event reference model for PP (docs/design/pp.md §3.2 as amended by §3.3,
+§8.3 item 3).
 
 Independent of the Rust implementation: one scheduler, one logical KV space, a
-bounded FIFO of at most Q submitted batches, and P serial stage workers. Each
-worker runs `[recv b] compute b [send b]` per batch in submission order; a hop on
+bounded FIFO of at most Q queue entries, and P serial stage workers. Each worker
+runs `[recv b] compute b [send b]` per batch in submission order; a hop on
 boundary i starts only when stage i has finished computing that batch *and*
 stage i+1 is ready to receive it (both endpoint fences). Batches retire in
 submission order at final-stage completion. Interpretation choices are recorded
 in DECISIONS.md (tags D1..).
 
+Engine loop (§3.3 A1, default `engine.loop = "vllm"`): `step_with_batch_queue`
+schedules whenever the queue has room; an empty schedule is a zero-duration queue
+entry that occupies a slot; when the queue is full or the schedule was empty, the
+engine blocks on the oldest entry, and arrivals wait for that retirement.
+
 Timestamp phases (pp.md §6.2): complete (compute/hop completions, retirements),
-settle (timeouts, then arrivals), start (batch formation, stage computes, hops),
+settle (timeouts, then arrivals), start (engine loop, stage computes, hops),
 repeated until no zero-duration completion remains at the timestamp.
 """
 from __future__ import annotations
@@ -29,6 +35,14 @@ SCHEMA = "pp_trace.v1"
 _COMPLETE, _TIMEOUT, _ARRIVAL = 0, 1, 2
 
 
+class _Empty:
+    """A zero-duration queue entry from an empty schedule (§3.3 A1)."""
+    __slots__ = ("t",)
+
+    def __init__(self, t: float):
+        self.t = t
+
+
 @dataclass(eq=False)
 class Req:
     id: str
@@ -43,17 +57,17 @@ class Req:
     state: str = "new"  # waiting | running | finished | cancelled | rejected
     out_times: list = field(default_factory=list)
     scheduled: int = 0  # scheduled frontier (vLLM num_computed_tokens)
-    committed: int = 0  # committed frontier (advanced at retirement)
+    committed: int = 0  # committed frontier (advanced at live retirement)
     blocks: list = field(default_factory=list)
     published: int = 0  # blocks [0, published) carry a published hash
-    inflight: int = 0  # outstanding batch entries (pins)
+    inflight: int = 0  # outstanding batch entries (live or stale)
+    gen: int = 0  # bumped at each preemption; older entries are stale
+    stale: int = 0  # stale entries still in flight (vLLM num_stale_output_tokens > 0)
     preemptions: int = 0
-    admitted_at: list = field(default_factory=list)
-    cached_at_admit: list = field(default_factory=list)
 
     @property
     def known(self) -> int:
-        """vLLM request.num_tokens: prompt plus committed output."""
+        """vLLM request.num_tokens: prompt plus output delivered so far."""
         return self.prompt + len(self.out_times)
 
     def block_hash(self, i: int, bs: int):
@@ -66,16 +80,18 @@ class Req:
 class Entry:
     req: Req
     attempt: int
+    gen: int
     start: int
     count: int
     kind: str
     new_blocks: int
-    pinned_blocks: int
+    samples: bool  # computes the last known position, so it samples a token
+    stale: bool = False  # set at retirement
 
     def to_json(self) -> dict:
         return {"req": self.req.id, "attempt": self.attempt, "start": self.start,
                 "count": self.count, "kind": self.kind, "new_blocks": self.new_blocks,
-                "pinned_blocks": self.pinned_blocks}
+                "samples": self.samples, "stale": self.stale}
 
 
 @dataclass(eq=False)
@@ -110,25 +126,30 @@ class Stage:
     nxt: int = 0  # index of the next batch this stage processes
 
 
-def dispatch_rows(spec_net, entries) -> tuple[int, str]:
-    """Transmitted rows from the pinned CUDA-graph dispatch (pp.md §2.5, §3.2)."""
+def dispatch_rows(net, entries) -> tuple[int, str]:
+    """Transmitted rows from the pinned CUDA-graph dispatch (pp.md §2.5, §3.3).
+
+    FULL only for uniform decode (every entry 1 token, qlen = 1) with a FULL key:
+    padded size <= max_num_seqs * qlen. Otherwise PIECEWISE up to the max capture
+    size; eager (scheduled rows) above it or when no mode applies."""
     n = sum(e.count for e in entries)
-    mode = spec_net.graph_mode
-    if mode == "eager":
+    mode = net.graph_mode
+    if mode == "eager" or n > net.max_capture_size:
         return n, "eager"
-    uniform = all(e.count == 1 for e in entries)  # uniform_decode_query_len = 1
-    full_ok = uniform and mode in ("full_and_piecewise", "full_decode_only")
-    pw_ok = mode in ("full_and_piecewise", "piecewise")
-    if full_ok or pw_ok:
-        for c in spec_net.capture_sizes:
-            if c >= n:
-                return c, "full" if full_ok else "piecewise"
+    pad = next((c for c in net.capture_sizes if c >= n), None)
+    if pad is None:
+        return n, "eager"
+    uniform = all(e.count == 1 for e in entries)
+    if uniform and mode in ("full_and_piecewise", "full_decode_only") and pad <= net.max_num_seqs:
+        return pad, "full"
+    if mode in ("full_and_piecewise", "piecewise"):
+        return pad, "piecewise"
     return n, "eager"
 
 
-def wire_bytes(spec_net, rows: int) -> int:
+def wire_bytes(net, rows: int) -> int:
     """Bytes on the wire per boundary, summed over TP rank slices (pp.md §3.2)."""
-    return spec_net.tensors * rows * spec_net.hidden * spec_net.dtype_bytes
+    return net.tensors * rows * net.hidden * net.dtype_bytes
 
 
 class Sim:
@@ -138,16 +159,16 @@ class Sim:
         self.P, self.Q = spec.P, spec.Q
         self.stages = [Stage() for _ in range(self.P)]
         self.batches: list[Batch] = []
-        self.fifo: deque[Batch] = deque()
+        self.fifo: deque = deque()  # Batch or _Empty
         self.running: list[Req] = []
         self.waiting: deque[Req] = deque()
         self.reqs: dict[str, Req] = {}
         self.heap: list = []
         self._seq = 0
-        self.dirty = True
-        self.blocked = False  # engine.loop = block_on_head
+        self.dirty = True  # refill_on_events loop only
+        self.blocked = False
         self.sched_log: list[dict] = []
-        self.depth_log: list[tuple[float, int]] = []
+        self.publish_log: list[tuple[float, object]] = []
         self.now = 0.0
         self._client_left: dict[int, int] = {}
 
@@ -198,31 +219,47 @@ class Sim:
             r.blocks = []
         r.published = 0
 
+    def _finish(self, r: Req, state: str) -> None:
+        if r.state == "running":
+            self.running.remove(r)
+        elif r.state == "waiting":
+            self.waiting.remove(r)
+        self._release_blocks(r)
+        r.state = state
+        self.dirty = True
+
     def _cancel(self, r: Req) -> None:
+        """§3.3 A5: blocks freed at cancel; in-flight entries keep their timing
+        and their outputs are ignored."""
         if r.state not in ("waiting", "running"):
             return
-        if r.state == "waiting":
-            self.waiting.remove(r)
-            self._release_blocks(r)  # a waiting request holds none; defensive
-        else:
-            self.running.remove(r)
-            if r.inflight == 0:
-                self._release_blocks(r)
-        r.state = "cancelled"
-        self._log("cancel", r, inflight=r.inflight)
-        self.dirty = True
+        self._finish(r, "cancelled")
+        self._log("cancel", r, inflight=r.inflight, free_after=self.kv.num_free)
         self._client_next(r)
 
     def _preempt(self, r: Req) -> None:
+        """§3.3 A3: free blocks now; in-flight entries become stale."""
         self.running.remove(r)
         self._release_blocks(r)
         r.scheduled = r.committed = 0
+        r.gen += 1
+        r.stale = r.inflight
         r.preemptions += 1
         r.state = "waiting"
         self.waiting.appendleft(r)
-        self._log("preempt", r, committed_output=len(r.out_times))
+        self._log("preempt", r, stale_inflight=r.stale, delivered_output=len(r.out_times))
 
-    # ---- batch formation (pp.md §3.2 budgets / eligibility / KV pressure) --
+    def _publish_scheduled(self, r: Req) -> None:
+        """§3.3 A4: cache full blocks up to min(computed + scheduled, num_tokens)."""
+        bs = self.kv.block_size
+        full = min(r.scheduled, r.known) // bs
+        while r.published < full:
+            h = r.block_hash(r.published, bs)
+            if self.kv.publish(r.blocks[r.published], h):
+                self.publish_log.append((self.now, h))
+            r.published += 1
+
+    # ---- batch formation (pp.md §3.2 budgets / eligibility, §3.3 A2-A4) ----
     def form_batch(self) -> list[Entry]:
         sp = self.spec
         kv = self.kv
@@ -230,9 +267,8 @@ class Sim:
         sc_budget = sp.max_num_scheduled_tokens
         thr = sp.long_prefill_token_threshold
         thr_on = thr > 0 and len(self.running) + len(self.waiting) > 1
-        picks: list[tuple[Req, int, int, int]] = []  # (req, start, count, new_blocks)
-        selected: set[int] = set()
-        preempted = stalled = False
+        picks: list[tuple[Req, int, int, int, bool]] = []
+        preempted = False
 
         def clip(n: int) -> int:
             n = min(n, in_budget, sc_budget)
@@ -242,78 +278,80 @@ class Sim:
         while i < len(self.running) and min(in_budget, sc_budget) > 0:
             r = self.running[i]
             elig = r.known - r.scheduled
-            if elig <= 0:
+            if elig <= 0:  # A2: work in flight -> skip, not a stall
                 i += 1
                 continue
             n = clip(elig)
             need = kv.blocks_for(r.scheduled + n) - len(r.blocks)
+            victim_self = False
             while need > kv.num_free:
-                tail = self.running[-1]
-                if tail.inflight > 0 or id(tail) in selected:
-                    stalled = True
-                    self._log("stall", r, need=need, free=kv.num_free, tail=tail.id)
-                    break
+                tail = self.running[-1]  # A3: FCFS tail, in-flight work or not
                 self._preempt(tail)
                 preempted = True
                 if tail is r:
+                    victim_self = True
                     break
-            if stalled:
+            if victim_self:  # A3: the request being grown was the victim
                 break
-            if r.state != "running":  # preempted itself
-                continue
             new = kv.allocate(need) if need > 0 else []
             r.blocks.extend(new)
-            picks.append((r, r.scheduled, n, len(new)))
-            selected.add(id(r))
+            samples = r.scheduled + n == r.known
+            picks.append((r, r.scheduled, n, len(new), samples))
             r.scheduled += n
+            self._publish_scheduled(r)
             in_budget -= n
             sc_budget -= n
             i += 1
 
-        if not preempted and not stalled:
-            while self.waiting and min(in_budget, sc_budget) > 0:
+        if not preempted:  # A3: any preemption skips the waiting pass
+            j = 0
+            while j < len(self.waiting) and min(in_budget, sc_budget) > 0:
                 if len(self.running) >= sp.max_num_seqs:
                     break
-                r = self.waiting[0]
+                r = self.waiting[j]
+                if r.stale > 0:  # A3: re-admission waits for stale output to drain
+                    j += 1
+                    continue
                 bs = kv.block_size
-                hashes = [r.block_hash(j, bs) for j in range(r.known // bs)]
+                hashes = [r.block_hash(k, bs) for k in range(r.known // bs)]
                 hit = kv.lookup(hashes)
                 cached = (min(len(hit) * bs, r.known - 1) // bs) * bs
                 hit = hit[: cached // bs]
                 n = clip(r.known - cached)
                 chunk_end = cached + n
-                gate = max(chunk_end, r.known)  # admission = "full_sequence"
-                need_gate = kv.blocks_for(gate) - len(hit)
+                # admission = "full_sequence": the request's known total tokens
+                # (vLLM request.num_tokens) must fit, less its hits
+                need_gate = kv.blocks_for(r.known) - len(hit)
                 avail = kv.num_free - kv.hits_in_free_queue(hit)
                 if need_gate > avail:
-                    break
-                self.waiting.popleft()
+                    break  # first KV-gate failure ends the waiting pass
+                del self.waiting[j]
                 kv.touch(hit)
                 new = kv.allocate(kv.blocks_for(chunk_end) - len(hit))
                 r.blocks = list(hit) + new
                 r.published = len(hit)
                 r.scheduled = r.committed = cached
                 r.state = "running"
-                r.admitted_at.append(self.now)
-                r.cached_at_admit.append(cached)
                 self.running.append(r)
                 self._log("admit", r, cached=cached)
-                picks.append((r, cached, n, len(new)))
-                r.scheduled += n
+                samples = chunk_end == r.known
+                picks.append((r, cached, n, len(new), samples))
+                r.scheduled = chunk_end
+                self._publish_scheduled(r)
                 in_budget -= n
                 sc_budget -= n
 
         entries = []
-        for r, start, n, new in picks:
+        for r, start, n, new, samples in picks:
             kind = "decode" if n == 1 and start >= r.prompt else "prefill"
-            entries.append(Entry(r, r.attempt, start, n, kind, new,
-                                 pinned_blocks=kv.blocks_for(start + n)))
+            entries.append(Entry(r, r.attempt, r.gen, start, n, kind, new, samples))
         return entries
 
     def _submit(self, entries: list[Entry]) -> None:
         sp = self.spec
         for e in entries:
             e.req.inflight += 1
+        assert len(self.fifo) < self.Q, "queue entry pushed onto a full FIFO"
         T, tau = sp.stage.stage_time(entries, self.P)
         rows, graph = dispatch_rows(sp.net, entries)
         b = Batch(len(self.batches), self.now, entries, T, tau, rows, graph,
@@ -321,41 +359,38 @@ class Sim:
                   [[None, None] for _ in range(self.P)], [])
         self.batches.append(b)
         self.fifo.append(b)
-        self.depth_log.append((self.now, len(self.fifo)))
 
     # ---- retirement ---------------------------------------------------------
     def _retire(self, b: Batch) -> None:
+        while self.fifo and isinstance(self.fifo[0], _Empty):
+            self.fifo.popleft()
         assert self.fifo and self.fifo[0] is b, "retirement out of submission order"
         self.fifo.popleft()
         b.retire_t = self.now
-        self.depth_log.append((self.now, len(self.fifo)))
-        bs = self.kv.block_size
         for e in b.entries:
             r = e.req
             r.inflight -= 1
-            if r.state != "running" or e.attempt != r.attempt:
-                # cancelled / superseded: keep physical timing, publish nothing,
-                # release pins; free blocks after the last reference
-                if r.inflight == 0 and r.state != "running":
-                    self._release_blocks(r)
+            if r.state in ("cancelled", "finished", "rejected"):
+                continue  # A5: output ignored
+            if e.gen != r.gen:
+                # A3: stale output drains; a sampled token is still delivered
+                e.stale = True
+                r.stale -= 1
+                if e.samples:
+                    self._deliver(r)
                 continue
-            end = e.start + e.count
-            assert end > r.committed or end == r.committed == 0, (r.id, end, r.committed)
-            r.committed = end
-            full = r.committed // bs
-            while r.published < full:
-                self.kv.publish(r.blocks[r.published], r.block_hash(r.published, bs))
-                r.published += 1
-            if end == r.known:  # last known position computed: one token sampled
-                r.out_times.append(self.now)
-                if len(r.out_times) >= r.max_out:
-                    r.state = "finished"
-                    self.running.remove(r)
-                    self._release_blocks(r)
-                    self._log("finish", r)
-                    self._client_next(r)
+            r.committed = e.start + e.count
+            if e.samples:
+                self._deliver(r)
         self.dirty = True
         self.blocked = False
+
+    def _deliver(self, r: Req) -> None:
+        r.out_times.append(self.now)
+        if len(r.out_times) >= r.max_out:
+            self._finish(r, "finished")
+            self._log("finish", r)
+            self._client_next(r)
 
     # ---- stage machinery -----------------------------------------------------
     def _hop_time(self, b: Batch) -> tuple[float, float | None]:
@@ -407,28 +442,60 @@ class Sim:
                 changed = True
         return changed
 
-    def _starts(self) -> bool:
-        progressed = False
-        while True:
-            changed = False
-            can_form = self.dirty and not (self.spec.engine_loop == "block_on_head" and self.blocked)
-            if can_form:
-                self.dirty = False
-                while len(self.fifo) < self.Q:
-                    entries = self.form_batch()
-                    if not entries:
-                        if self.fifo:
-                            self.blocked = True
-                        break
+    def _engine_vllm(self) -> bool:
+        """One pass of `EngineCore.step_with_batch_queue` until it blocks or idles
+        (§3.3 A1)."""
+        changed = False
+        while not self.blocked:
+            if self.running or self.waiting:  # scheduler.has_requests()
+                entries = self.form_batch()
+                if entries:
                     self._submit(entries)
                     changed = True
-                if len(self.fifo) >= self.Q:
-                    self.blocked = True
+                    head_done = isinstance(self.fifo[0], _Empty)
+                    if len(self.fifo) < self.Q and not head_done:
+                        continue  # schedule again without blocking
+                elif not any(isinstance(x, Batch) for x in self.fifo):
+                    # nothing in flight and nothing schedulable: only an external
+                    # event can change that (vLLM busy-spins here)
+                    self.fifo.clear()
+                    return changed
+                else:
+                    assert len(self.fifo) < self.Q
+                    self.fifo.append(_Empty(self.now))
+                    self._log("empty_slot", depth=len(self.fifo))
+            elif not self.fifo:
+                return changed  # idle
+            # block on (pop) the oldest queue entry
+            if isinstance(self.fifo[0], _Empty):
+                self.fifo.popleft()  # zero-duration: done immediately
+                continue
+            self.blocked = True
+        return changed
+
+    def _engine_refill(self) -> bool:
+        """Pre-amendment pp.md §3.2 loop: refill on arrivals, retirements and KV
+        release, never blocking; kept as a sensitivity (DECISIONS.md D7)."""
+        if not self.dirty:
+            return False
+        self.dirty = False
+        changed = False
+        while len(self.fifo) < self.Q:
+            entries = self.form_batch()
+            if not entries:
+                break
+            self._submit(entries)
+            changed = True
+        return changed
+
+    def _starts(self) -> None:
+        engine = self._engine_vllm if self.spec.engine_loop == "vllm" else self._engine_refill
+        while True:
+            changed = engine()
             if self._stage_starts():
                 changed = True
             if not changed:
-                return progressed
-            progressed = True
+                return
 
     # ---- driver ------------------------------------------------------------------
     def run(self) -> "Sim":
@@ -462,9 +529,10 @@ class Sim:
                         self._arrive(*p)
                 # start
                 self._starts()
-        assert not self.fifo, "batches left in flight"
+        assert not any(isinstance(x, Batch) for x in self.fifo), "batches left in flight"
         for r in self.reqs.values():
-            assert r.inflight == 0
+            assert r.inflight == 0 and r.stale == 0, r.id
+            assert r.state in ("finished", "cancelled", "rejected"), (r.id, r.state)
         return self
 
     # ---- outputs ------------------------------------------------------------------
@@ -499,7 +567,8 @@ class Sim:
                 "kv": {"num_blocks": sp.num_blocks, "block_size": sp.block_size},
                 "network": {"hop_latency_s": sp.net.hop_latency_s,
                             "link_rate_Bps": sp.net.link_rate_Bps,
-                            "graph_mode": sp.net.graph_mode}}
+                            "graph_mode": sp.net.graph_mode,
+                            "max_capture_size": sp.net.max_capture_size}}
         reqs = self.request_records()
         bj = self.batches_json()
         return [meta, *bj, *reqs, *self.sched_log, {"type": "summary", **summarize(bj, reqs, sp.P)}]
@@ -511,7 +580,8 @@ class Sim:
 
 
 def summarize(batches: list[dict], reqs: list[dict], P: int) -> dict:
-    """Throughput and occupancy from batch and request records (either source)."""
+    """Throughput and occupancy from batch and request records (either source).
+    FIFO depth counts submitted (non-empty) batches."""
     if not batches:
         return {"num_batches": 0}
     t0 = min([r["arrival"] for r in reqs] + [b["submit_t"] for b in batches])
@@ -519,7 +589,6 @@ def summarize(batches: list[dict], reqs: list[dict], P: int) -> dict:
     span = t1 - t0
     out_tok = sum(len(r["token_times"]) for r in reqs)
     sched_tok = sum(b["scheduled_tokens"] for b in batches)
-    # time-weighted FIFO depth from submit/retire edges
     edges = sorted([(b["submit_t"], 1) for b in batches] + [(b["retire_t"], -1) for b in batches],
                    key=lambda e: (e[0], e[1]))
     depth = area = 0.0

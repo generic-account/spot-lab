@@ -1,8 +1,8 @@
 # PP stage-event reference (`tools/pp_reference`)
 
-An independent reference model for the PP stage-event gate, `docs/design/pp.md` §8.3 item 3. It is built only from pp.md (§2, §3.2, §4, §5, §8.3–8.4) and the legacy scheduler on main, with no knowledge of the Rust PP code. Each interpretation choice is listed in [`DECISIONS.md`](DECISIONS.md). Those choices are what the gate is meant to surface.
+An independent reference model for the PP stage-event gate, `docs/design/pp.md` §8.3 item 3. It is built only from pp.md (§2, §3.2, §4, §5, §8.3–8.4) and the legacy scheduler on main, with no knowledge of the Rust PP code. It follows the §3.3 amendments (vLLM v0.32.0 source check). Each interpretation choice is listed in [`DECISIONS.md`](DECISIONS.md). Those choices are what the gate is meant to surface.
 
-The model has one scheduler, one logical KV space and a FIFO of at most `Q` submitted batches. It runs `P` serial stage workers, and each worker runs `[recv b] compute b [send b]` per batch in submission order. A hop starts only once the sender has computed the batch *and* the receiver is ready for that batch. Batches retire in order at last-stage completion.
+The model has one scheduler, one logical KV space and a FIFO of at most `Q` queue entries; an empty schedule is a zero-duration entry that takes a slot, and the engine blocks on the oldest entry (pp.md §3.3 A1). It runs `P` serial stage workers, and each worker runs `[recv b] compute b [send b]` per batch in submission order. A hop starts only once the sender has computed the batch *and* the receiver is ready for that batch. Batches retire in order at last-stage completion.
 
 ```
 .venvs/tools/bin/python -m tools.pp_reference SPEC.json [SPEC2.toml ...] --out OUT.jsonl|DIR
@@ -35,9 +35,10 @@ The model has one scheduler, one logical KV space and a FIFO of at most `Q` subm
     "rate_schedule": [[300.0, 6.25e8]],     // optional [t, rate] steps; rate at hop start is held
     "tensors": 2, "hidden": 8192, "dtype_bytes": 2,
     "cudagraph": {"mode": "full_and_piecewise",   // eager | piecewise | full_decode_only | full_and_piecewise
-                  "capture_sizes": [1, 2, 4, 8, 16, 24, 32]}
+                  "capture_sizes": [1, 2, 4, 8, 16, 24, 32],   // optional; default = vLLM's list
+                  "max_capture_size": null}   // default min(2*max_num_seqs, 512), capped at max_num_batched_tokens
   },
-  "engine": {"loop": "spec"},               // "spec" (pp.md §3.2 refill triggers) | "block_on_head" (vLLM loop)
+  "engine": {"loop": "vllm"},               // "vllm" (§3.3 A1, default) | "refill_on_events" (pre-amendment sensitivity)
   "long_prompt_tokens": 262144,             // TTFT long-prompt stratum boundary
   "arrivals": [
     {"id": "r0", "t": 0.0, "prompt": 512, "output": 64,
@@ -49,7 +50,7 @@ The model has one scheduler, one logical KV space and a FIFO of at most `Q` subm
 }
 ```
 
-Per-stage time is `tau(b) = T(b)/P` (equal-stage split). Hop time is `x(b) = hop_latency_s + wire_bytes(b) / r(t_start)`. Wire bytes are `tensors × rows × hidden × dtype_bytes`, where `rows` comes from the CUDA-graph dispatch: the padded capture size on a graph hit, or the scheduled tokens when eager.
+Per-stage time is `tau(b) = T(b)/P` (equal-stage split). Hop time is `x(b) = hop_latency_s + wire_bytes(b) / r(t_start)`. Wire bytes are `tensors × rows × hidden × dtype_bytes`, where `rows` comes from the CUDA-graph dispatch: the padded capture size on a graph hit (FULL for uniform decode when the padded size is ≤ `max_num_seqs`, otherwise PIECEWISE up to the max capture size), or the scheduled tokens when eager.
 
 ## Trace schema (`pp_trace.v1`, JSONL)
 
@@ -62,6 +63,7 @@ Per-stage time is `tau(b) = T(b)/P` (equal-stage split). Hop time is `x(b) = hop
 | `request` (one per request) | `id`, `arrival`, `prompt`, `status` (`finished`/`cancelled`/`rejected`), `token_times` (commit time of each output token), `ttft` (`token_times[0] − arrival` or null), `itl` (consecutive `token_times` differences) | gate |
 | | `output_target`, `preemptions` | `--invariants` |
 | `batch` (one per submitted batch) | `seq` (submission order), `submit_t`, `entries[{req, attempt, start, count}]`, `hops[{boundary, start, end, wire_bytes}]` (one per boundary `0..P−2`), `retire_t` | `--events` |
-| | `scheduled_tokens`, `tau`, `compute[[start, end] per stage]`, `entries[].kind` (`prefill`/`decode`), `hops[].duration` | throughput/occupancy, `--invariants` |
+| | `scheduled_tokens`, `tau`, `compute[[start, end] per stage]`, `hops[].duration` | throughput/occupancy, `--invariants` |
+| | `entries[].samples` (entry computes the last known position), `entries[].stale` (output returned after the request was preempted, §3.3 A3), `entries[].kind` | diagnostics |
 
-The reference also emits `rows`, `graph`, `T`, `entries[].new_blocks`/`pinned_blocks` and `hops[].rate_Bps` on batches. It writes `sched` records (`admit`, `stall`, `preempt`, `cancel`, `reject`, `finish`) and a `summary`. Times are seconds on the simulation clock. Request IDs must match between the two traces.
+The reference also emits `rows`, `graph`, `T`, `entries[].new_blocks` and `hops[].rate_Bps` on batches. It writes `sched` records (`admit`, `preempt`, `cancel`, `reject`, `finish`, `empty_slot`) and a `summary`. Batch `seq` numbers count real batches only; empty queue entries appear only as `empty_slot` records. Times are seconds on the simulation clock. Request IDs must match between the two traces.
