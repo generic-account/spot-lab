@@ -449,6 +449,22 @@ def test_cli_run_and_compare(tmp_path, small_traces):
         C.load_trace(sim, "spotlab")
 
 
+def test_zero_duration_compute_tied_with_timeout_commits_nothing():
+    """§6.2: completions, then settle (timeouts), then starts. The last hop lands at t=1,
+    exactly when A times out; with tau = 0 the receiver's compute would finish at t=1 too,
+    but it may only start after the timeout settled, so A commits no token. The batch
+    keeps its physical timing (A5)."""
+    s = run(spec(P=2, cap=64, tau=0.0, net={"hop_latency_s": 1.0},
+                 arrivals=[arr("a", 0.0, 4, 1, timeout_s=1.0)]))
+    r = req(s, "a")
+    assert r["status"] == "cancelled" and r["token_times"] == [] and r["ttft"] is None
+    assert retires(s) == [1.0]
+    assert s.batches[0].compute[1] == [1.0, 1.0]
+    # without the timeout the same batch delivers its token at t=1
+    s = run(spec(P=2, cap=64, tau=0.0, net={"hop_latency_s": 1.0}, arrivals=[arr("a", 0.0, 4, 1)]))
+    assert req(s, "a")["token_times"] == [1.0]
+
+
 def _one_token_ref():
     return run(spec(P=4, cap=4, arrivals=[arr("a", 0.0, 16)])).records()
 
@@ -459,7 +475,8 @@ def test_gate_fails_on_empty_or_unfinished_simulator_trace():
     ref = C.Trace(_one_token_ref())
     g = C.gate(ref, C.Trace([{"type": "meta", "P": 4}]))
     assert not g["passed"] and not g["strata"]["ttft"]["passed"]
-    assert g["strata"]["completion"]["incomplete"] == [{"id": "a", "ref_tokens": 1, "sim_tokens": None}]
+    assert g["strata"]["completion"]["incomplete"] == [
+        {"id": "a", "why": "missing", "ref_tokens": 1, "ref_status": "finished"}]
     unfinished = _one_token_ref()
     for r in unfinished:
         if r["type"] == "request":
@@ -495,3 +512,56 @@ def test_spotlab_adapter_maps_rust_trace():
     assert t.dropped_batches == 1 and t.summary["num_batches"] == 1
     with pytest.raises(ValueError):
         C.adapt_spotlab([{"kind": "mystery"}])
+
+
+def _cancel_ref():
+    """A finishes (3 tokens); B times out with zero tokens."""
+    return run(spec(P=2, cap=8, arrivals=[arr("A", 0.0, 8, 3),
+                                          arr("B", 0.0, 64, 2, timeout_s=1.5)])).records()
+
+
+def test_gate_compares_zero_token_and_cancelled_requests():
+    recs = _cancel_ref()
+    ref = C.Trace(recs)
+    b = next(r for r in recs if r["type"] == "request" and r["id"] == "B")
+    assert b["status"] == "cancelled" and b["token_times"] == []
+    assert C.gate(ref, C.Trace(copy.deepcopy(recs)))["passed"]
+    # a cancelled request's record removed from the simulator trace
+    dropped = [r for r in copy.deepcopy(recs) if not (r["type"] == "request" and r["id"] == "B")]
+    g = C.gate(ref, C.Trace(dropped))
+    assert not g["passed"] and g["strata"]["completion"]["incomplete"][0]["why"] == "missing"
+    # one token injected into the expected zero-token request
+    inj = copy.deepcopy(recs)
+    for r in inj:
+        if r["type"] == "request" and r["id"] == "B":
+            r.update(token_times=[2.0], ttft=2.0)
+    assert not C.gate(ref, C.Trace(inj))["passed"]
+    # terminal status and arrival are compared
+    for field, val in (("status", "finished"), ("arrival", 0.25)):
+        bad = copy.deepcopy(recs)
+        next(r for r in bad if r["type"] == "request" and r["id"] == "B")[field] = val
+        assert not C.gate(ref, C.Trace(bad))["passed"], field
+
+
+def test_compare_events_checks_recorded_compute_edges():
+    recs = _cancel_ref()
+    ref = C.Trace(recs)
+    bad = copy.deepcopy(recs)
+    b = next(r for r in bad if r["type"] == "batch")
+    b["compute"][1][0] += 1e-3  # receiver compute start moved; hops and retirement unchanged
+    ev = C.compare_events(ref, C.Trace(bad))
+    assert ev["compute_compared"] and not ev["equal"]
+    assert any("compute start" in m for m in ev["mismatches"])
+    # a simulator trace whose compute intervals were derived does not count as evidence
+    der = copy.deepcopy(bad)
+    der[0]["missing_fields"] = ["batch.compute"]
+    ev = C.compare_events(ref, C.Trace(der))
+    assert not ev["compute_compared"] and ev["equal"]
+
+
+def test_gate_run_rejects_empty_or_unknown_case_selection(tmp_path):
+    from tools.pp_reference import gate_run
+    with pytest.raises(SystemExit):
+        gate_run.main(["--out", str(tmp_path), "--cases", "no_such_case"])
+    with pytest.raises(SystemExit):
+        gate_run.main(["--out", str(tmp_path), "--cases", "fx_four_chunks,typo"])

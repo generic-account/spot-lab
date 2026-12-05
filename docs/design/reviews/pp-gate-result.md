@@ -1,5 +1,69 @@
 # PP stage-event gate: result (pp.md §8 item 3)
 
+## Final round: `pp-integ2` (aa54fd5) + `pp-gate-final`
+
+**Verdict: FAIL, one open Rust bug (M4).** Everything else is event-identical to the reference.
+
+- **Runs.** Local, on `pp-gate-final` (= `pp-integ2` plus the reference and gate fixes below). The coordinator skipped the burst gate for this round, because the next Rust round will be gated on a newer branch. Burst run `f4649f91…` on aa54fd5 was cancelled for that reason.
+- **Fixtures.** All 22 deterministic fixtures pass with batch-level event equality. Event equality now includes per-stage compute [start, end], which the Rust trace now records. Since the first round:
+  - M1, M2 and M3 are fixed in Rust (package 3, 7503b04 and earlier);
+  - five fixtures were added: `fx_output_block_filled_last`, `fx_lru_single_block_eviction`, `fx_timeout_tie_zero_tau`, `fx_output_block_lru` and `fx_timeout_at_hop_end`.
+- **Workloads, seed 0, scale 1.** All 8 cases pass and are event-identical, with 0 TTFT/ITL error.
+- **Workloads, seed 2 `saturated`.** Passes on statistics (TTFT error p50 2.2e-4, p95 9.3e-4; ITL 0) but has 24,879 event mismatches (12,440 before compute edges were compared). This is **M4**.
+- **Reference tests:** 32 passed.
+- **Q = P + 1: deferred.** pp.md §8.3 asks for a depth-only sensitivity at Q = P + 1. Rust supports only sync V1 with Q = P (`PipelineSettings::queue_depth`); stock async V2 (Q = P + 1, output placeholders) is a later mode. The driver refuses Q ≠ P specs. Rerun the sensitivity when the async mode lands.
+
+### M4: PP re-admission caps prefix hits at the prompt (Rust bug, fix in progress)
+
+- **Classification:** (b).
+- **First divergence:** batch 285 at t = 26.6879 s, saturated seed 2. Batches 0–284 are identical.
+  - Reference entry: `(r73, 336, 21)`.
+  - Rust entry: `(r73, 288, 69)`.
+- **History of r73** (prompt 296, output 238):
+  1. Preempted at 25.37 with 60 tokens delivered.
+  2. Re-admitted at 26.168 with no cache hit; recomputes `(0, 356)`, covering 22 full blocks.
+  3. Preempted again at 26.303 with that chunk in flight. The stale chunk delivers token 61.
+  4. Re-admitted at 26.688.
+- **Hits at the 26.688 re-admission:** the reference hits 21 blocks (336 tokens; one block evicted in between). Rust hits 288, exactly the prompt's full blocks.
+- **Evidence (temporary instrumentation, not committed):**
+  - Right after the 26.168 allocation, Rust holds 23 blocks, has 22 block hashes and `kv_private = 0`, yet `peek_prefix_cache` already returns 288.
+  - Right after the 26.303 free it returns 288 again, with only 1 block consumed by 26.644.
+  - So the four output-hashed blocks are never counted as hits. Eviction and publication are not the cause.
+  - Two other hypotheses were ruled out with new fixtures, which now pass on both sides:
+    - `fx_output_block_filled_last`: a full output block published with no later allocation;
+    - `fx_lru_single_block_eviction`: whole radix segments evicted instead of single blocks.
+- **Cause** (agrees with the independent read-only analysis): the PP re-admission path caps prefix hits at the prompt instead of `num_tokens − 1`.
+- **Which side matches the spec:** the reference. §3.3 A4 caps hits at `num_tokens − 1` (block-aligned), where `num_tokens` includes delivered output, and vLLM's request block hasher covers generated tokens.
+- **Status:** the package-3 agent is fixing the Rust side.
+
+### R1: reference started receiver compute in the complete phase (reference bug, fixed here)
+
+- **Classification:** (c). Fixed on this branch as instructed.
+- **Bug:** `Sim._on_hop_done` (tools/pp_reference/sim.py) started the receiver's compute inside the complete phase. With τ = 0 that compute completed in the same complete loop, so the batch retired and committed a token before a timeout tied at that timestamp settled.
+- **Reproducer:** P = 2, τ = 0, `hop_latency_s = 1`, request `a` (prompt 4, output 1) with `timeout_s = 1.0`.
+  - The pre-fix reference gives `finished, token_times [1.0]`.
+  - Rust and the fixed reference give `cancelled, []`, with the batch still retiring at 1.0.
+- **Matches §6.2:** Rust. The order is complete, then settle (timeouts), then start; §8.4 / A5 say cancelled outputs are ignored.
+- **Fix:** a hop completion now only marks the receiver `recv_done`, and `_stage_starts` begins its compute in the start phase at the same time. DECISIONS.md D6 is updated.
+- **Tests:** `test_zero_duration_compute_tied_with_timeout_commits_nothing` and the gate fixture `fx_timeout_tie_zero_tau`, both event-identical with Rust.
+
+### Gate hardening (review findings, fixed here)
+
+- **Completion stratum.** Compares *every* reference request, cancelled and zero-token ones included:
+  - presence;
+  - arrival time;
+  - committed token count (zero included);
+  - terminal status. When the simulator trace has no `status`, only finished vs not finished is compared.
+
+  Removing a cancelled request's record, or injecting a token into a zero-token request, now fails.
+- **Compute edges.** `compare_events` compares per-stage compute [start, end] whenever the simulator records it. Compute intervals the adapter derived are skipped and flagged (`compute_compared`).
+- **Case selection.** `gate_run` rejects unknown case names and empty selections.
+- **Tests:** `test_gate_compares_zero_token_and_cancelled_requests`, `test_compare_events_checks_recorded_compute_edges` and `test_gate_run_rejects_empty_or_unknown_case_selection`.
+
+---
+
+# First round (`pp-gate-run`, Dec 5)
+
 **Run:** Dec 5, branch `pp-gate-run` (from `pp3-integ` dc5bf2a). Burst run `c1ade4d1c0184fb5bf216f60b1cae26a` (Colab, 277 s): `spotlab-run` sha256 `827b6a36…7a22da`, stamped commit `e5b2ce6`; reference tests 28 passed. Two fixtures added afterwards (`fx_output_block_lru`, and the reproducers below) were run locally with the same driver.
 
 **Verdict: FAIL on the deterministic checks, PASS on every workload gate.**
