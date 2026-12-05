@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import collections
 import json
 import sys
 
@@ -24,7 +25,8 @@ def fmt_tokens(n):
 
 def entry_row(e):
     m = e["memory"]
-    key = f"{e['gpu']} {e['backend']} TP{e['tp']}" + (f" EP{e['ep']}" if e.get("ep") else "")
+    k = e.get("key", e)
+    key = f"{k['gpu']} {k['backend']} TP{k['tp']}" + (f" EP{k['ep']}" if k.get("ep") else "")
     if not m.get("fits"):
         return f"| {key} | no fit | | | | | | | |"
     if not e.get("usable"):
@@ -37,7 +39,7 @@ def entry_row(e):
     r1m = curve.get(str(1024 * K), {}).get("requests_per_replica")
     c8, c1m = cp.get(8 * K, {}), cp.get(1024 * K, {})
     d64, d1m = dc.get((1, 64 * K), {}), dc.get((1, 1024 * K), {})
-    return (f"| {key} | {e['database_mode']} | {m['weights_gib_per_rank']} | {fmt_tokens(m['kv_tokens_per_replica'])} / {r1m} | "
+    return (f"| {key} | {k['database_mode']} | {m['weights_gib_per_rank']} | {fmt_tokens(m['kv_tokens_per_replica'])} / {r1m} | "
             f"{pct(c8.get('fractions', {}).get('silicon'))}/{pct(c8.get('measured_frac'))} → "
             f"{pct(c1m.get('fractions', {}).get('silicon'))}/{pct(c1m.get('measured_frac'))} | "
             f"{pct(d64.get('fractions', {}).get('silicon'))}/{pct(d64.get('measured_frac'))} → "
@@ -49,6 +51,9 @@ def entry_row(e):
 
 def main():
     data = json.load(open(sys.argv[1]))
+    entries_by_label = collections.defaultdict(list)
+    for entry in data.get("entries", []):
+        entries_by_label[entry["label"]].append(entry)
     only = sys.argv[sys.argv.index("--label") + 1] if "--label" in sys.argv else None
     for c in data["candidates"]:
         if only and c["label"] != only:
@@ -61,13 +66,14 @@ def main():
             print(f"IL TOML `{il['toml']}`: content KV {il['content_bytes_per_token']} B/token (whole model), "
                   f"window {one['window_bytes'] / 1e6:.1f} MB + state {one['state_bytes'] / 1e6:.1f} MB per request; "
                   f"1M-token request = {one['total_bytes'] / 2**30:.2f} GiB.\n")
-        if not c["entries"]:
+        entries = c.get("entries", entries_by_label[c["label"]])
+        if not entries:
             print("(not evaluated)\n")
             continue
         print("| Key | Mode | Weights GiB/rank | KV tok/replica / 1M-req per replica | Chunk-prefill sil/meas % @8k → @1M "
               "| Decode b1 sil/meas % @64k → @1M | TTFT s 256k / 1M (8k chunks) | Decode b1 ms 64k / 1M | Decode b4@256k ms |")
         print("|---|---|---|---|---|---|---|---|---|")
-        for e in c["entries"]:
+        for e in entries:
             print(entry_row(e))
 
 

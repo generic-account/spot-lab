@@ -15,7 +15,12 @@ import argparse
 import collections
 import datetime as dt
 import json
+import sys
 from pathlib import Path
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools.coverage.records import SCHEMA, coverage_entry
 
 HERE = Path(__file__).resolve().parent
 GPU_ORDER = ["h100_sxm", "h200_sxm", "l40s", "rtx_pro_6000_server", "b200_sxm"]
@@ -26,34 +31,6 @@ def load(out: Path, mode: str):
     for f in sorted((out / f"parts-{mode}").glob("*.jsonl")):
         rows += [json.loads(line) for line in f.open()]
     return rows
-
-
-def flatten(rows):
-    """One entry per arch.md §4.2 key, i.e. per worker_type."""
-    entries = []
-    for r in rows:
-        wts = r.get("worker_types") or ["aggregated", "prefill", "decode"]
-        for wt in wts:
-            e = {
-                "key": {
-                    "model": r["model"], "gpu": r["gpu"], "backend": r["backend"],
-                    "backend_version": r["backend_version"], "precision": r["precision"],
-                    "tp": r["tp"], "ep": r["ep"], "pp": r["pp"], "kv_block_size": r["kv_block_size"],
-                    "worker_type": wt, "database_mode": (r.get("compile") or {}).get("database_mode"),
-                    "nextn": 0,
-                },
-                "label": r["label"], "family": r["family"], "data_source": r.get("data_source"),
-                "fits_memory": r["memory"]["fits"],
-                "compiles": bool((r.get("compile") or {}).get("ok")),
-                "usable": bool(r.get("usable")),
-                "dispatch_kind": None,
-                "mixed_ops_supported": (r.get("mixed") or {}).get("supported"),
-                "provenance": (r.get("provenance") or {}).get(
-                    {"aggregated": "aggregated", "prefill": "prefill", "decode": "decode"}[wt]),
-                "spec_sha256": (r.get("compile") or {}).get("spec_sha256"),
-            }
-            entries.append(e)
-    return entries
 
 
 def pctf(d, k):
@@ -228,18 +205,15 @@ def main():
         else "aiconfigurator@6cd6f968 systems tables",
     }
     doc = {
-        "schema": "spotlab.coverage/1",
+        "schema": SCHEMA,
         "meta": meta,
-        "key_fields": ["model", "gpu", "backend", "backend_version", "precision", "tp", "ep", "pp",
-                       "kv_block_size", "worker_type", "database_mode", "nextn"],
         "notes": {
             "dispatch_kind": "null: needs a Rust accessor on the compiled spec (arch.md §4.2); filled by a later Rust step",
             "provenance": "latency-weighted share by AISim per-op source at in-grid probe points; categories "
                           "silicon / empirical / mixed / analytical(sol, estimated)",
         },
-        "entries": flatten(rows),
-        "tuples": rows,
-        "secondary_aic_repo_data": {"tuples": aic_rows} if aic_rows else None,
+        "entries": [coverage_entry(row) for row in rows],
+        "secondary_aic_repo_data": {"entries": [coverage_entry(row) for row in aic_rows]} if aic_rows else None,
     }
     (out / "coverage.json").write_text(json.dumps(doc, indent=1))
     notes = (HERE / "coverage_notes.md").read_text() if (HERE / "coverage_notes.md").exists() else ""

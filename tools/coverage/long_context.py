@@ -47,6 +47,9 @@ sys.path.insert(0, str(HERE))
 import candidates as C  # noqa: E402
 
 REPO = HERE.parent.parent
+if not __package__:
+    sys.path.insert(0, str(REPO))
+from tools.coverage.records import SCHEMA, coverage_entry
 
 K = 1024
 CHUNK = 8192
@@ -589,7 +592,7 @@ def main():
     # merge
     import aisim
 
-    result = {"schema": "spotlab.long_context.v1", "aisim_version": getattr(aisim, "__version__", None),
+    result = {"schema": SCHEMA, "aisim_version": getattr(aisim, "__version__", None),
               "aisim_commit": "8d4c500a", "data_pin": "ai-dynamo/aisim-data@c231f32bf3510fcd1addfe613d14619a79a4c24e",
               "probe": {"chunk": CHUNK, "chunk_context_ends": CHUNK_ENDS, "monolithic_isl": MONO_ISL,
                         "decode_points": DECODE_POINTS, "ttft_lengths": TTFT_LENGTHS},
@@ -602,14 +605,15 @@ def main():
                                "over_262144": {"requests": 0.3019, "tokens": 0.6717},
                                "over_524288": {"requests": 0.1122, "tokens": 0.3495},
                                "over_786432": {"requests": 0.024, "tokens": 0.0938}},
-              "candidates": []}
+              "candidates": [], "entries": []}
     for cand in CANDIDATES:
         path = parts / f"{cand['label']}.jsonl"
         recs = [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
         result["candidates"].append({
             "label": cand["label"], "model": cand["hf"], "family": cand["family"], "role": cand["role"],
             "max_context": cand["max_context"], "context_source": cand["context_source"],
-            "compile_extra": cand["extra"], "il": il_section(cand), "entries": recs})
+            "compile_extra": cand["extra"], "il": il_section(cand)})
+        result["entries"].extend(coverage_entry(row, long_context=True) for row in recs)
     (out / "long_context.json").write_text(json.dumps(result, indent=1))
     print("wrote", out / "long_context.json")
 

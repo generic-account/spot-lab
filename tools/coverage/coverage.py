@@ -408,7 +408,7 @@ def evaluate(label, hf_id, family, extra, gpu, backend, tp, ep, pp, worker_types
             attempts[mode] = {"compile_ok": False, "error": f"{type(e).__name__}: {str(e)[:400]}"}
             continue
         comp = {"ok": True, "database_mode": mode, "compile_s": round(time.time() - t0, 3),
-                "spec_bytes": len(spec), "spec_sha256": hashlib.sha256(spec).hexdigest()[:16]}
+                "spec_bytes": len(spec), "probe_sha256_16": hashlib.sha256(spec).hexdigest()[:16]}
         t0 = time.time()
         eng = EngineHandle(spec, systems_path=sp)
         comp["engine_load_s"] = round(time.time() - t0, 4)
@@ -428,6 +428,8 @@ def evaluate(label, hf_id, family, extra, gpu, backend, tp, ep, pp, worker_types
         return rec
     comp, res, n_err = best
     rec["compile"] = comp
+    # Preserve the historical filename used to stage the separately compiled runtime spec.
+    rec["spec_path"] = f"{comp['probe_sha256_16']}.bin"
     rec["usable"] = n_err == 0
     prefill, decode, errs = res["prefill"], res["decode"], res["errs"]
     rec["prefill_points"] = prefill

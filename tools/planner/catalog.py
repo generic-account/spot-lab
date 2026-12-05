@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from tools.common.files import trace_sidecar_path
+from tools.coverage.records import SCHEMA, coverage_entry
 
 REGISTRY = Path(__file__).with_name("registry.toml")
 GIB = float(1 << 30)
@@ -205,26 +206,15 @@ class CovTuple:
         return num / den if den > 0 else None
 
 
-def _buckets_from_points(points, ctx_key, phase, batch1_only=False):
-    by_ctx: Dict[int, float] = {}
-    for p in points or []:
-        if batch1_only and p.get("batch", 1) != 1:
-            continue
-        s = (p.get("fractions") or {}).get("silicon", 0.0)
-        c = int(p[ctx_key])
-        by_ctx[c] = min(by_ctx.get(c, 1.0), s)
-    out, prev = [], 0
-    for c in sorted(by_ctx):
-        out.append((phase, prev + 1, c, by_ctx[c]))
-        prev = c
-    return out
-
-
-def _spec_fields(t: dict) -> dict:
-    nextn = int(t.get("nextn") or (t.get("key") or {}).get("nextn") or 0)
-    method = t.get("spec_method") or (t.get("key") or {}).get("spec_method")
-    return {"nextn": nextn, "spec_method": (method or "mtp") if nextn else None,
-            "draft_checkpoint": t.get("draft_checkpoint") or (t.get("key") or {}).get("draft_checkpoint")}
+def _coverage_entries(doc):
+    if doc.get("schema") == SCHEMA:
+        yield from doc.get("entries", [])
+        return
+    for row in doc.get("tuples", []):  # spotlab.coverage/1
+        yield coverage_entry(row)
+    for candidate in doc.get("candidates", []):  # spotlab.long_context.v1
+        for row in candidate.get("entries", []):
+            yield coverage_entry(row, long_context=True)
 
 
 def load_coverage(paths: List[Path]) -> List[CovTuple]:
@@ -233,30 +223,27 @@ def load_coverage(paths: List[Path]) -> List[CovTuple]:
         path = Path(path)
         if not path.exists():
             continue
-        d = json.loads(path.read_text())
-        for t in d.get("tuples", []):  # coverage.json (spotlab.coverage/1)
-            mem = t.get("memory") or {}
-            b = _buckets_from_points(t.get("prefill_points"), "isl", "prefill", batch1_only=True)
-            b += _buckets_from_points(t.get("decode_points"), "context", "decode")
+        for entry in _coverage_entries(json.loads(path.read_text())):
+            key = entry["key"]
+            mem = entry.get("memory") or {}
+            buckets = [
+                ("prefill" if b["phase"].startswith("prefill") else "decode",
+                 int(b["context"][0]), int(b["context"][1]), b["silicon_frac"])
+                for b in entry.get("provenance_by_context", [])
+            ]
+            spec_path = entry.get("spec_path")
+            if spec_path is not None and not spec_path.endswith(".bin"):
+                raise ValueError(f"{path}: timing spec_path must end in .bin: {spec_path!r}")
+            nextn = int(key.get("nextn") or 0)
             out.append(CovTuple(
-                t["label"], t["gpu"], t["backend"], str(t["backend_version"]), t["precision"], int(t["tp"]),
-                int(t["ep"] or 1), int(t["kv_block_size"]), bool(t.get("usable")), t.get("worker_types"),
-                (t.get("mixed") or {}).get("supported"), mem.get("fits"), mem.get("gpu_capacity_gib"),
-                mem.get("weights_gib_per_rank"), mem.get("kv_tokens_per_replica"), t.get("model_max_context"),
-                b, f"{path.name}", (t.get("compile") or {}).get("spec_sha256"),
-                **_spec_fields(t)))
-        for cand in d.get("candidates", []):  # long_context.json
-            for e in cand.get("entries", []):
-                mem = e.get("memory") or {}
-                b = []
-                for pb in e.get("provenance_by_context", []):
-                    ph = "prefill" if pb["phase"].startswith("prefill") else "decode"
-                    b.append((ph, int(pb["context"][0]), int(pb["context"][1]), float(pb["silicon_frac"])))
-                out.append(CovTuple(
-                    e["label"], e["gpu"], e["backend"], str(e["backend_version"]), "checkpoint", int(e["tp"]),
-                    int(e.get("ep") or 1), int(e["kv_block_size"]), bool(e.get("usable")), None,
-                    None, mem.get("fits"), mem.get("gpu_capacity_gib"), mem.get("weights_gib_per_rank"),
-                    mem.get("kv_tokens_per_replica"), e.get("model_max_context"), b, f"{path.name}"))
+                entry["label"], key["gpu"], key["backend"], str(key["backend_version"]),
+                key["precision"], int(key["tp"]), int(key.get("ep") or 1), int(key["kv_block_size"]),
+                bool(entry.get("usable")), entry.get("worker_types"), entry.get("mixed_ops_supported"),
+                mem.get("fits"), mem.get("gpu_capacity_gib"), mem.get("weights_gib_per_rank"),
+                mem.get("kv_tokens_per_replica"), entry.get("model_max_context"), buckets, path.name,
+                # Existing plan metadata and attention-DP naming use the bin stem.
+                spec_path.removesuffix(".bin") if spec_path is not None else None, nextn,
+                (key.get("spec_method") or "mtp") if nextn else None, key.get("draft_checkpoint")))
     return out
 
 
