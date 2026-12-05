@@ -42,23 +42,139 @@ def read_jsonl(path: str | Path) -> list[dict]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def adapt_reference(records: list[dict]) -> list[dict]:
+def adapt_reference(records: list[dict], spec: dict | None = None) -> list[dict]:
     return records
 
 
-def adapt_spotlab(records: list[dict]) -> list[dict]:
-    """ADAPTER POINT for the Rust simulator's PP trace.
+def adapt_spotlab(records: list[dict], spec: dict | None = None) -> list[dict]:
+    """Map the Rust simulator's `SPOTLAB_PP_TRACE` JSONL onto pp_trace.v1.
 
-    Map the simulator's per-batch and per-request records onto pp_trace.v1 here
-    (field list in README.md). Until the Rust emitter exists, records that already
-    carry `type` in {meta,batch,request} pass through unchanged; anything else is
+    Rust records carry `kind` (`batch` | `request` | `meta`):
+
+    * batch: `seq`, `submit`, `tau`, `entries` as `[request, attempt, start, positions]`,
+      `hops[{boundary, start, end, wire_bytes}]`, `retire` (null if dropped), plus `pool` and
+      `worker_id`; optionally `compute` (per-stage [start, end]).
+    * request: `request_id`, `arrival`, `token_times`, `ttft`, `itl`; optionally `prompt` and
+      `output_target`.
+    * meta (optional): `P`, `Q`, `budgets`.
+
+    Fields the trace does not carry are taken from `spec` (the shared reference spec the gate
+    driver wrote for both sides) and listed in `meta.missing_fields`, so a report shows what was
+    derived rather than observed:
+
+    * `scheduled_tokens` = sum of entry positions (always derivable);
+    * `compute` (absent): stage s > 0 starts at its inbound hop end (the receiver computes as
+      soon as the hop lands, §3.2), stage 0 ends at its outbound hop start at the latest; each
+      lasts `tau`. Only durations feed occupancy, and those are exact;
+    * request `prompt`/`output_target`/`status` from the spec's arrivals; without a spec,
+      `prompt` is null and `status` is `finished` when tokens were committed;
+    * `seq` is renumbered 0.. in Rust submission order (the reference counts real batches only,
+      as Rust does).
+
+    Records that already carry `type` (pp_trace.v1) pass through unchanged. Anything else is
     rejected so a format drift cannot silently pass the gate."""
-    known = {"meta", "batch", "request", "sched", "summary"}
-    bad = {r.get("type") for r in records} - known
+    known_v1 = {"meta", "batch", "request", "sched", "summary"}
+    if all("type" in r for r in records):
+        bad = {r.get("type") for r in records} - known_v1
+        if bad:
+            raise ValueError(f"spotlab adapter: unmapped record types {sorted(map(str, bad))}")
+        return records
+    bad = {r.get("kind") for r in records if "type" not in r} - {"batch", "request", "meta"}
     if bad:
-        raise ValueError(f"spotlab adapter: unmapped record types {sorted(map(str, bad))}; "
+        raise ValueError(f"spotlab adapter: unmapped record kinds {sorted(map(str, bad))}; "
                          "extend adapt_spotlab()")
-    return records
+    spec = spec or {}
+    missing: set[str] = set()
+
+    def rid_of(x: str) -> str:
+        # Rust runtime ids are "<copy or draw index>/<workload id>" (spotlab::workload)
+        head, sep, tail = x.partition("/")
+        return tail if sep and head.isdigit() else x
+
+    rmeta = next((r for r in records if r.get("kind") == "meta"), {})
+    P = rmeta.get("P", spec.get("pipeline", {}).get("P"))
+    Q = rmeta.get("Q", spec.get("pipeline", {}).get("Q", P))
+    if "P" not in rmeta:
+        missing.add("meta.P")
+    if "Q" not in rmeta:
+        missing.add("meta.Q")
+    budgets = rmeta.get("budgets")
+    if budgets is None:
+        missing.add("meta.budgets")
+        budgets = spec.get("budgets", {})
+    workers = {(r.get("pool"), r.get("worker_id")) for r in records if r.get("kind") == "batch"}
+    if len(workers) > 1:
+        raise ValueError(f"spotlab adapter: {len(workers)} PP workers in one trace; the gate "
+                         "compares one replica")
+    meta = {"type": "meta", "schema": "pp_trace.v1", "source": "spotlab",
+            "case": spec.get("case", rmeta.get("case", "unnamed")), "P": P, "Q": Q,
+            "long_prompt_tokens": spec.get("long_prompt_tokens",
+                                           rmeta.get("long_prompt_tokens", 262_144)),
+            "budgets": budgets}
+    out: list[dict] = [meta]
+    batches = sorted((r for r in records if r.get("kind") == "batch"), key=lambda b: b["seq"])
+    rates = []
+    for k, b in enumerate(batches):
+        # Rust `attempt` is the 1-based submission (replay) attempt; pp_trace.v1 counts from 0.
+        # Neither is the preemption epoch.
+        entries = [{"req": rid_of(e[0]), "attempt": e[1] - 1, "start": e[2], "count": e[3]}
+                   for e in b["entries"]]
+        hops = []
+        for h in sorted(b.get("hops", []), key=lambda h: h["boundary"]):
+            hh = {"boundary": h["boundary"], "start": h["start"], "end": h["end"],
+                  "wire_bytes": h["wire_bytes"]}
+            if h["end"] is not None:
+                hh["duration"] = h["end"] - h["start"]
+                lam = spec.get("network", {}).get("hop_latency_s")
+                if lam is not None and hh["duration"] > lam and h["wire_bytes"]:
+                    rates.append(h["wire_bytes"] / (hh["duration"] - lam))
+            hops.append(hh)
+        tau = b["tau"]
+        if "compute" in b:
+            compute = [list(c) if c is not None else [None, None] for c in b["compute"]]
+        else:
+            missing.add("batch.compute")
+            by = {h["boundary"]: h for h in hops}
+            compute = []
+            for s in range(P or 0):
+                if s == 0:
+                    end = by[0]["start"] if 0 in by and P > 1 else b.get("retire")
+                    # stage 0 may finish before its hop starts (receiver busy): duration only
+                    compute.append([None if end is None else end - tau, end])
+                else:
+                    st = by.get(s - 1, {}).get("end")
+                    compute.append([st, None if st is None else st + tau])
+        out.append({"type": "batch", "seq": k, "rust_seq": b["seq"], "submit_t": b["submit"],
+                    "entries": entries, "scheduled_tokens": sum(e["count"] for e in entries),
+                    "tau": tau, "compute": compute, "hops": hops, "retire_t": b.get("retire")})
+    if rates:
+        meta["observed_link_rate_Bps"] = {"min": min(rates), "max": max(rates)}
+    arr = {a["id"]: a for a in spec.get("arrivals", [])}
+    for r in records:
+        if r.get("kind") != "request":
+            continue
+        rid = rid_of(r["request_id"])
+        tt = list(r.get("token_times") or [])
+        a = arr.get(rid, {})
+        prompt = r.get("prompt", a.get("prompt"))
+        target = r.get("output_target", a.get("output"))
+        if "prompt" not in r:
+            missing.add("request.prompt")
+        if "output_target" not in r:
+            missing.add("request.output_target")
+        if "status" in r:
+            status = r["status"]
+        else:
+            missing.add("request.status")
+            status = "finished" if tt and (target is None or len(tt) >= target) else (
+                "cancelled" if tt or a.get("timeout_s") is not None else "unfinished")
+        out.append({"type": "request", "id": rid, "arrival": r["arrival"], "prompt": prompt,
+                    "output_target": target, "status": status, "token_times": tt,
+                    "ttft": (tt[0] - r["arrival"]) if tt else None,
+                    "itl": [q - p for p, q in zip(tt, tt[1:])],
+                    "preemptions": r.get("preemptions", 0)})
+    meta["missing_fields"] = sorted(missing)
+    return out
 
 
 ADAPTERS = {"reference": adapt_reference, "spotlab": adapt_spotlab}
@@ -71,15 +187,19 @@ class Trace:
         self.batches = sorted((r for r in records if r["type"] == "batch"), key=lambda b: b["seq"])
         self.requests = {r["id"]: r for r in records if r["type"] == "request"}
         P = self.meta.get("P", 1)
-        self.summary = summarize(self.batches, list(self.requests.values()), P)
+        # batches dropped before retirement (retire_t null) carry no retirement edge
+        done = [b for b in self.batches if b.get("retire_t") is not None]
+        self.summary = summarize(done, list(self.requests.values()), P)
+        self.dropped_batches = len(self.batches) - len(done)
 
     @property
     def case(self) -> str:
         return self.meta.get("case", "unnamed")
 
 
-def load_trace(path, fmt: str = "reference") -> Trace:
-    return Trace(ADAPTERS[fmt](read_jsonl(path)))
+def load_trace(path, fmt: str = "reference", spec: dict | None = None) -> Trace:
+    recs = read_jsonl(path)
+    return Trace(adapt_spotlab(recs, spec) if fmt == "spotlab" else ADAPTERS[fmt](recs))
 
 
 # ---- statistics -----------------------------------------------------------------
@@ -106,7 +226,8 @@ def _stratum(pairs: list[tuple[float, float]], unmatched: int) -> dict:
     sims = [s for _, s in pairs]
     out = {"n": len(pairs), "unmatched": unmatched}
     if not pairs:
-        out.update(applicable=False, passed=True)
+        # nothing paired: passes only if nothing was missing on the simulator side
+        out.update(applicable=False, passed=unmatched == 0)
         return out
     p50, p95 = quantile(errs, 0.5), quantile(errs, 0.95)
     out.update(
@@ -140,6 +261,20 @@ def gate(ref: Trace, sim: Trace) -> dict:
     strata = {"ttft": _stratum(ttft, miss["ttft"]),
               "ttft_long": _stratum(ttft_long, miss["ttft_long"]),
               "itl": _stratum(itl, miss["itl"])}
+    # completion: every request that delivered tokens in the reference must be present in the
+    # simulator with the same number of committed tokens (a missing or unfinished request
+    # fails the gate even when it has no ITL and its TTFT stratum would otherwise be empty)
+    incomplete = []
+    for rid, r in ref.requests.items():
+        n_ref = len(r.get("token_times") or [])
+        s = sim.requests.get(rid)
+        n_sim = len(s.get("token_times") or []) if s else None
+        if n_ref and n_sim != n_ref:
+            incomplete.append({"id": rid, "ref_tokens": n_ref, "sim_tokens": n_sim})
+    extra = sorted(set(sim.requests) - set(ref.requests))
+    strata["completion"] = {"n": len(ref.requests), "unmatched": len(incomplete) + len(extra),
+                            "applicable": True, "passed": not incomplete and not extra,
+                            "incomplete": incomplete[:20], "unknown_sim_requests": extra[:20]}
     rs, ss = ref.summary, sim.summary
     side = {}
     for k in ("output_throughput_tok_s", "scheduled_throughput_tok_s", "mean_fifo_depth", "makespan"):
@@ -221,10 +356,12 @@ def main(argv=None) -> int:
     ap.add_argument("--events", action="store_true", help="also require batch-level event equality")
     ap.add_argument("--invariants", action="store_true", help="also run structural checks on SIM")
     ap.add_argument("--json", help="write the full report as JSON here")
+    ap.add_argument("--spec", help="shared spec JSON (fills fields the spotlab trace lacks)")
     args = ap.parse_args(argv)
     report, ok = [], True
     for rp, sp in _pairs(Path(args.ref), Path(args.sim)):
-        ref, sim = load_trace(rp), load_trace(sp, args.sim_format)
+        spec = json.loads(Path(args.spec).read_text()) if args.spec else None
+        ref, sim = load_trace(rp), load_trace(sp, args.sim_format, spec)
         g = gate(ref, sim)
         if args.events:
             g["events"] = compare_events(ref, sim)
@@ -237,6 +374,10 @@ def main(argv=None) -> int:
         print(f"[{g['case']}] {'PASS' if g['passed'] else 'FAIL'}  ({rp.name})")
         for name in ("ttft", "ttft_long", "itl"):
             print(f"  {name:9s} {_fmt(g['strata'][name])}")
+        comp = g["strata"]["completion"]
+        if not comp["passed"]:
+            print(f"  completion FAIL incomplete={comp['incomplete'][:5]} "
+                  f"unknown={comp['unknown_sim_requests'][:5]}")
         for k, v in g["throughput_occupancy"].items():
             if "rel_err" in v:
                 print(f"  {k}: ref={v['ref']:.4g} sim={v['sim']:.4g} rel_err={v['rel_err']:.4f}")
