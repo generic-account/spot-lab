@@ -231,7 +231,9 @@ fn cleanup_b1_underpacked_warm_instances_and_replacement() {
         }
         assert_eq!(rows[0]["end_kind"], "provider_kill");
         assert_eq!(rows[0]["ended_s"], 50.0);
-        assert_eq!(rows[1]["ready_s"], 0.0);
+        // Warm instances are ready before the window opens, like instance 0.
+        assert_eq!(rows[1]["ready_s"], rows[0]["ready_s"]);
+        assert!(rows[1]["ready_s"].as_f64().unwrap() <= 0.0);
         assert_eq!(rows[1]["market"], "on_demand");
         assert_eq!(rows[2]["launched_s"], 50.0);
         assert_eq!(rows[2]["cause_instance"], 0);
