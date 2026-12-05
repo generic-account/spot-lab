@@ -34,6 +34,7 @@ SpotLab is a CPU-only, trace-driven simulator for the economics of LLM inference
 - **Realism.** Model only real-world deployments.
   - Heterogeneity is at the *role* level only: prefill vs decode may use different hardware, parallelism, pricing or recovery.
   - No mixed hardware within a role, and no per-layer sharding.
+  - Planned fleets use one shape per role. After a recovery, a role may temporarily serve mixed shapes (e.g. a replica restarted smaller on its survivors behind the same router); report time spent degraded. Recovery strategies are compared options, not a fixed assumption.
   - Only model mechanisms a real engine ships (vLLM 0.32-class by default), labeled by engine.
 - **vLLM semantics are the default:**
   - whole-sequence admission (`admission = "full_sequence"`);
