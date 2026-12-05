@@ -1827,7 +1827,7 @@ fn notice_during_weight_load_cancels_the_flow() {
     assert!(d.trace.iter().any(|s| s.starts_with("flow_cancel:wl:2:")));
     // The cancelled load identifies the worker even after it has retired.
     let g = d.engine.memory().lock().unwrap();
-    assert_eq!(g.worker_deadline(x.worker as usize), Some(136.0));
+    assert_eq!(g.worker_deadline(x.worker.unwrap() as usize), Some(136.0));
 }
 
 /// Review finding 8: transfer is part of bill.total (and so of J); a completed weight load

@@ -1,6 +1,50 @@
 //! Instance NICs and the P/D hand-off network.
 
+use inference_lab::kv_cache::Endpoint;
+
 use super::*;
+use crate::driver::{instances::Inst, LoadPlan, LoadReadiness, LoadStage, WEIGHT_SOURCE};
+
+impl WeightLoad {
+    /// Resolve the current loaders for the one-member replica layout.
+    pub(in crate::driver) fn single_member_plan(&self, inst: &Inst) -> Result<LoadPlan, String> {
+        let (stages, deser_s) = match *self {
+            #[cfg(test)]
+            Self::Fixed { s } => (Vec::new(), s),
+            Self::Flow {
+                bytes,
+                fetches,
+                cap_bytes_per_s,
+                deser_s,
+            } => {
+                let workers = inst.workers();
+                if workers.is_empty() {
+                    return Err(format!("instance {} loads weights without a worker", inst.id()));
+                }
+                let stages: Vec<_> = workers
+                    .iter()
+                    .cycle()
+                    .take(fetches.max(1) as usize)
+                    .map(|w| LoadStage {
+                        bytes,
+                        src: Endpoint::External(WEIGHT_SOURCE.into()),
+                        dst: Endpoint::Gpu(w.0 as usize),
+                        cap_bytes_per_s,
+                    })
+                    .collect();
+                (stages, deser_s)
+            }
+        };
+        Ok(LoadPlan {
+            readiness: LoadReadiness {
+                required_stages: (0..stages.len()).collect(),
+                replicas: inst.replicas.clone(),
+                deser_s,
+            },
+            stages,
+        })
+    }
+}
 
 /// The NIC of `ty` as IL's node-shared `[memory.nic]` (arch §8.6), in bytes/s scaled by the
 /// transport efficiency: a total edge at the sustained rate (burstable types: the baseline), and

@@ -1110,17 +1110,19 @@ struct PendingPass {
 /// GPUs in the memory graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
-    /// A node no worker has ever used (one instance per node: a freshly
+    /// An unallocated node (one instance per node: a freshly
     /// launched instance). A replica wider than a node spills onto further
     /// fresh nodes, as [`Engine::add_worker`] would.
     FreshNode,
-    /// Node `n`, which must hold a live worker of the same pool, none of
-    /// another pool, and room for every rank of the replica.
+    /// Node `n`, reserved for this pool or holding one of its live workers.
+    /// It must have no workers from other pools and room for every rank.
     Node(usize),
 }
 
 pub struct Engine {
     topology: Topology,
+    /// Worker-independent NIC nodes and the pools allowed to place workers on them.
+    reserved_nodes: HashMap<usize, PoolId>,
     events: BinaryHeap<TimedEvent>,
     /// Requests whose prefill pass on the P pool is under way, to start
     /// their hand-off when it ends (their `HandoffStart`).
@@ -1233,6 +1235,7 @@ impl Engine {
         };
         Self {
             topology,
+            reserved_nodes: HashMap::new(),
             events: BinaryHeap::new(),
             queued_handoffs: HashMap::new(),
             parked: HashMap::new(),
@@ -1523,7 +1526,22 @@ impl Engine {
             .get(pool)
             .ok_or_else(|| format!("no pool {pool}"))?;
         let start = p.last_node;
-        self.add_worker_from(pool, Some(start), Some(ready_at_s))
+        // An empty pool's initial placement hint can predate a node reservation.
+        let start = (start.1 != 0 || !self.reserved_nodes.contains_key(&start.0)).then_some(start);
+        self.add_worker_from(pool, start, Some(ready_at_s))
+    }
+
+    /// Reserve a node with the pool's NIC. Its [`Endpoint::Node`] can send and receive
+    /// flows immediately, and workers can be attached later using `Placement::Node`.
+    pub fn reserve_node(&mut self, pool: PoolId) -> Result<usize, String> {
+        let p = self.topology.pools.get(pool).ok_or_else(|| format!("no pool {pool}"))?;
+        let nic = p.spec.cluster.hardware.memory
+            .as_ref()
+            .and_then(|t| t.nic.as_ref())
+            .ok_or_else(|| format!("pool {pool} has no NIC template"))?;
+        let node = self.topology.memory.lock().unwrap().add_nic_node(nic);
+        self.reserved_nodes.insert(node, pool);
+        Ok(node)
     }
 
     /// SPOTLAB: patch 3. [`Self::add_worker`] with explicit placement and an
@@ -1559,7 +1577,10 @@ impl Engine {
                     .iter()
                     .enumerate()
                     .any(|(q, other)| q != pool && other.live().any(|w| on_node(w)));
-                if mine == 0 || foreign {
+                let reserved = self.reserved_nodes.get(&n);
+                if foreign || reserved.is_some_and(|&q| q != pool)
+                    || (mine == 0 && reserved.is_none())
+                {
                     return Err(format!("node {n} holds no live worker of pool {pool} only"));
                 }
                 if mine + ranks > per_node {

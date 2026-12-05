@@ -104,6 +104,24 @@ pub fn visible_max_output(max_model_len: Option<u32>, prompt: u32, generated: u3
 }
 
 impl<'a> DriverCtx<'a> {
+    /// Resolve a policy endpoint using the legacy GPU view of an instance. Same-node
+    /// copies and hardware with per-GPU network links depend on that view.
+    fn resolve_flow_endpoint(&self, endpoint: &Endpoint) -> Option<IlEndpoint> {
+        match endpoint {
+            Endpoint::Instance(id) => {
+                self.d.insts.get(id).filter(|i| i.alive())?;
+                self.d.instance_workers(*id)
+                    .next()
+                    .map(|w| IlEndpoint::Gpu(w.0 as usize))
+            }
+            Endpoint::External(name) => Some(IlEndpoint::External(name.clone())),
+            Endpoint::Worker(w) => self.d
+                .engine
+                .worker_state(WorkerId(w.0))
+                .map(|_| IlEndpoint::Gpu(w.0 as usize)),
+        }
+    }
+
     pub fn new(d: &'a mut Driver, subject: Option<InstanceId>) -> Self {
         let mut load = BTreeMap::new();
         for pool in d.engine.hbm_pool_stats() {
@@ -239,24 +257,7 @@ impl Ctx for DriverCtx<'_> {
     /// get now: an instance maps to the GPU of its first live IL replica (`None` without one),
     /// an external endpoint to IL's external vertex of that name (`None` if unknown).
     fn flow_estimate_s(&self, bytes: u64, src: &Endpoint, dst: &Endpoint) -> Option<f64> {
-        let map = |e: &Endpoint| -> Option<IlEndpoint> {
-            match e {
-                Endpoint::Instance(id) => {
-                    self.d.insts.get(id).filter(|i| i.alive())?;
-                    self.d
-                        .instance_workers(*id)
-                        .next()
-                        .map(|w| IlEndpoint::Gpu(w.0 as usize))
-                }
-                Endpoint::External(name) => Some(IlEndpoint::External(name.clone())),
-                Endpoint::Worker(w) => self
-                    .d
-                    .engine
-                    .worker_state(WorkerId(w.0))
-                    .map(|_| IlEndpoint::Gpu(w.0 as usize)),
-            }
-        };
-        let (s, d) = (map(src)?, map(dst)?);
+        let (s, d) = (self.resolve_flow_endpoint(src)?, self.resolve_flow_endpoint(dst)?);
         let g = self.d.engine.memory();
         let g = g.lock().unwrap();
         if let (Endpoint::Worker(a), Endpoint::Worker(b)) = (src, dst) {

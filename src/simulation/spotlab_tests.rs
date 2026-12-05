@@ -1210,6 +1210,29 @@ fn flow_done(e: &mut Engine) -> Vec<(String, f64)> {
     done
 }
 
+#[test]
+fn p4_loads_through_a_reserved_nic_before_worker_placement() {
+    let mut e = networked(1, 1, 1e12);
+    let pool = e.entry_pool();
+    let reserved = e.reserve_node(pool).unwrap();
+    assert_eq!(reserved, 1);
+    assert_eq!(e.pool_members(pool).len(), 1);
+
+    e.submit_flow("wl:nic", s3(), Endpoint::Node(reserved), 3_000_000_000, None)
+        .unwrap();
+    assert_eq!(flow_done(&mut e), vec![("wl:nic".into(), 1.0)]);
+
+    let fresh = e.add_worker_at(pool, Placement::FreshNode, None).unwrap();
+    assert_eq!(node(&e, fresh), 2);
+    let attached = e.add_worker_at(pool, Placement::Node(reserved), None).unwrap();
+    assert_eq!(node(&e, attached), reserved);
+    let g = e.memory().lock().unwrap();
+    let direct = g.path(&s3(), &Endpoint::Node(reserved)).unwrap();
+    let via_worker = g.path(&s3(), &Endpoint::Gpu(attached.0 as usize)).unwrap();
+    assert_eq!(direct.edges, via_worker.edges);
+    assert_eq!(direct.latency, via_worker.latency);
+}
+
 /// Two weight loads into GPUs of one node share its NIC's IP sub-cap: each
 /// gets half. Both complete, reported by the step at their time, though
 /// the engine is otherwise idle.

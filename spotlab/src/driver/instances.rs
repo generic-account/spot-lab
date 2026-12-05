@@ -9,6 +9,8 @@ use spotlab_core::{
     PhysicalInstance, PoolKey, ReplicaId, ReplicaState, ReplicaView, Role, Time, Timeline,
 };
 
+use super::ActiveLoad;
+
 /// A logical replica and its execution state.
 #[derive(Debug)]
 pub(super) struct Replica {
@@ -38,6 +40,8 @@ pub struct Inst {
     pub role: Role,
     /// IL pool of its role.
     pub pool_id: PoolId,
+    /// Physical node placement, retained after its workers leave.
+    pub(super) node: Option<usize>,
     /// Launched as standby (instances.jsonl `standby`).
     pub launched_standby: bool,
     /// Currently a standby (false after promotion).
@@ -64,8 +68,7 @@ pub struct Inst {
     /// Cause of the standby promotion (the instance whose loss it covers, and its event).
     pub promote_cause_instance: Option<InstanceId>,
     pub promote_cause_event_id: Option<EventId>,
-    /// In-flight weight-load flow ids (streaming: one per replica).
-    pub load_flow: Vec<String>,
+    pub(super) load: Option<ActiveLoad>,
     /// Bumped to invalidate scheduled lifecycle stages (kill, notice during startup).
     pub gen: u64,
     /// Time a policy `drain` was first applied to the live instance (availability.md §3.5.4);
@@ -170,6 +173,7 @@ impl Inst {
             },
             role: n.role,
             pool_id: n.pool_id,
+            node: None,
             launched_standby: n.standby,
             standby: n.standby,
             state: LifecycleState::Pending,
@@ -188,7 +192,7 @@ impl Inst {
             cause_instance: None,
             promote_cause_instance: None,
             promote_cause_event_id: None,
-            load_flow: Vec::new(),
+            load: None,
             gen: 0,
             draining_since: None,
             promote_applied_s: None,

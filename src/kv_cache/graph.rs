@@ -52,6 +52,8 @@ pub enum Endpoint {
     /// A graph worker's GPU: its memory-graph id (the engine's
     /// `WorkerId.0`) — a whole replica, or one DP-attention rank.
     Gpu(WorkerId),
+    /// A node's shared NIC, which can exist before any worker is attached.
+    Node(usize),
     /// An external endpoint added with [`MemoryGraph::add_external`].
     External(String),
 }
@@ -248,6 +250,7 @@ pub struct MemoryGraph {
     tiers: Vec<Vec<Tier>>,
     gpu_vertex: Vec<VertexId>,
     node_of: Vec<usize>,
+    has_reserved_nodes: bool,
     /// Hand-off core capacity between the network's ingress and egress
     /// (`DisaggTopology.kv_link_bw`).
     core_edge: Option<EdgeId>,
@@ -336,6 +339,7 @@ impl MemoryGraph {
             tiers: Vec::new(),
             gpu_vertex: Vec::new(),
             node_of: Vec::new(),
+            has_reserved_nodes: false,
             core_edge: None,
             handoff_paths: HashMap::new(),
             migration_paths: HashMap::new(),
@@ -581,11 +585,26 @@ impl MemoryGraph {
             let r = self.radix.lock().unwrap();
             r.kv_bytes_for_tokens(r.block_size())
         };
-        let fresh = node >= self.next_node();
-        let total_nodes = self.next_node().max(node + 1) as u64;
+        let (fresh, total_nodes) = if self.has_reserved_nodes {
+            // Only nodes with workers contribute to a new cluster store.
+            let mut nodes: HashSet<_> = self.node_of.iter().copied().collect();
+            let fresh = nodes.insert(node);
+            (fresh, nodes.len() as u64)
+        } else {
+            let next_node = self.next_node();
+            (node >= next_node, next_node.max(node + 1) as u64)
+        };
+        let stores_before = self.stores.len();
         let w = self.push_worker(cluster, node, total_nodes, bytes_per_block)?;
         self.refresh_peer_tiers(node, w);
         if let (true, Some(t)) = (fresh, cluster.hardware.memory.as_ref()) {
+            // In a graph with reservations, newly created stores already
+            // include this node. Keep the legacy widening for other graphs.
+            let stores_to_widen = if self.has_reserved_nodes {
+                &self.stores[..stores_before]
+            } else {
+                &self.stores[..]
+            };
             for st in &t.stores {
                 let (Scope::Cluster, None, Some(bandwidth)) =
                     (st.per, st.aggregate_bandwidth, st.bandwidth)
@@ -596,8 +615,7 @@ impl MemoryGraph {
                     .vertex_index
                     .get(&VertexKey::Named(st.name.clone(), 0))
                     .copied();
-                let edge = self
-                    .stores
+                let edge = stores_to_widen
                     .iter()
                     .find(|s| Some(s.vertex) == vertex)
                     .and_then(|s| s.throughput_edge);
@@ -626,10 +644,23 @@ impl MemoryGraph {
         self.refresh_peer_tiers(self.node_of[w], w);
     }
 
-    /// The first node no worker has used: where a worker that fits on no
-    /// existing node of its pool goes.
+    /// The next unallocated node index, including nodes reserved for their NIC.
     pub fn next_node(&self) -> usize {
-        self.node_of.iter().max().map_or(0, |&n| n + 1)
+        let last_nic = self.nics.last_key_value().map(|(&node, _)| node);
+        self.node_of
+            .iter()
+            .copied()
+            .max()
+            .max(last_nic)
+            .map_or(0, |n| n + 1)
+    }
+
+    /// Allocate a node NIC without instantiating any worker or KV stores.
+    pub(crate) fn add_nic_node(&mut self, template: &NicTemplate) -> usize {
+        let node = self.next_node();
+        self.ensure_nic(node, template);
+        self.has_reserved_nodes = true;
+        node
     }
 
     /// Re-read the peer-HBM lookup tiers of every live worker on `node`
@@ -2071,6 +2102,7 @@ impl MemoryGraph {
     ) -> Result<(), String> {
         match end {
             Endpoint::Network => Ok(()),
+            Endpoint::Node(node) => self.nic_leg(*node, protocol, out, path),
             Endpoint::External(name) => {
                 let x = self
                     .externals
@@ -2121,9 +2153,9 @@ impl MemoryGraph {
     /// otherwise out of `src` to the (non-blocking) network core and on to
     /// `dst`. A GPU's leg crosses its node's shared NIC — the protocol's
     /// sub-cap edge and the total edge — or, on a node without one, the
-    /// template's links to `"network"`; an external endpoint's leg is its
-    /// throughput edge. The protocol is the external endpoint's, else the
-    /// NIC's default.
+    /// template's links to `"network"`. A node endpoint crosses its NIC
+    /// directly. An external endpoint's leg is its throughput edge. The
+    /// protocol is the external endpoint's, else the NIC's default.
     pub fn path(&self, src: &Endpoint, dst: &Endpoint) -> Result<Path, String> {
         self.path_via(src, dst, None)
     }
@@ -3184,6 +3216,26 @@ bandwidth = 900
         );
         // One access can stripe over two bandwidth units, but no more.
         assert!(close(g.estimate_promotion(3, 0, 100), 2.75 + 5.0));
+    }
+
+    #[test]
+    fn cluster_store_counts_reserved_nodes_once_when_workers_attach() {
+        let mut c = cluster(&["pool"], 0, 1, 2);
+        let mut template: MemoryTemplate =
+            toml::from_str(&format!("{CLUSTER_MEM}\n[nic]\nbandwidth = 100")).unwrap();
+        template.gpus_per_node = Some(2);
+        let mut g = build10(&[], None).unwrap();
+        let nic = template.nic.as_ref().unwrap();
+        let first = g.add_nic_node(nic);
+        let second = g.add_nic_node(nic);
+        c.hardware.memory = Some(template);
+
+        let fresh = g.next_node();
+        for (node, expected) in [(second, 10.0), (first, 20.0), (first, 20.0), (fresh, 30.0)] {
+            g.add_worker(&c, node).unwrap();
+            let edge = g.stores()[0].throughput_edge.unwrap();
+            assert_eq!(g.flows().edges()[edge].capacity, expected);
+        }
     }
 
     #[test]
