@@ -14,8 +14,9 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import catalog as C
 from . import speculation as SP
-from .feasibility import KV_DERIVED, VLLM_DEFAULT, Context, RoleChoice, RoleResult, Variant, check_shape, round_half_away
+from .feasibility import KV_DERIVED, VLLM_DEFAULT, Context, RoleChoice, RoleResult, Variant, check_shape
 from .ids import canonical_json, id_of
+from .layout import RoleLayout, realized_spot
 
 V2_SCHEMA = "experiment.v2"
 V3_SCHEMA = "experiment.v3"
@@ -337,10 +338,6 @@ def shapes_hash(rows: List[dict]) -> str:
 
 
 # ------------------------------------------------------------------------------ fleets
-def realized_spot(n: int, sf: float) -> int:
-    return round_half_away(float(sf) * n)
-
-
 def spot_fraction_of(spot: int, n: int) -> float:
     return float(spot) / float(n) if n > 0 else 0.0
 
@@ -379,17 +376,13 @@ def spot_counts(n: int, n_mins: Iterable[int], spot_fractions: Sequence[float], 
     return sorted(out)
 
 
-def lcm(a: int, b: int) -> int:
-    return a * b // math.gcd(a, b)
-
-
-def pd_units(rpi_p: int, rpi_d: int, ratio: str) -> Tuple[int, int, int, int]:
+def pd_units(prefill: RoleLayout, decode: RoleLayout, ratio: str) -> Tuple[int, int, int, int]:
     """P/D k-scaling (search-v3 §3.7): a replica group holds m = lcm(rpi_p, rpi_d) replicas per
     ratio unit, so prefill = k·a·m replicas = k·a·u_p instances and decode = k·b·u_d instances,
     with u = m / rpi. Returns (a, b, u_p, u_d)."""
     a, b = (int(x) for x in ratio.split(":"))
-    m = lcm(rpi_p, rpi_d)
-    return a, b, m // rpi_p, m // rpi_d
+    m = math.lcm(prefill.replicas_per_instance, decode.replicas_per_instance)
+    return a, b, prefill.instances_for_replicas(m), decode.instances_for_replicas(m)
 
 
 def pair_allowed(spec: dict, p: Shape, d: Shape) -> bool:

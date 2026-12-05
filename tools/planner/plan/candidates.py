@@ -15,6 +15,7 @@ from .. import search3 as S3
 from .. import speculation as SP
 from ..feasibility import VLLM_DEFAULT, Context, RoleChoice, RoleResult, check_pair, check_role
 from ..ids import canonical_json, id_of
+from ..layout import MarketCounts
 from ..legacy_pricing import legacy_ineligibility, read_provider
 from .common import MIGRATION_MODES, MIGRATION_PARAMS, OPF_PARAMS, POLICY_PARAMS, Options, PlanError, REPLACE_AT, REPLACE_AT_POLICIES, _as_list, resolve
 
@@ -67,28 +68,28 @@ class Candidate:
             return round((per["prefill"] + per["decode"]) / 2, 4)
         return round((per["prefill"] * pre + per["decode"] * dec) / (pre + dec), 4)
 
+    @staticmethod
+    def _spot_instances(res: RoleResult) -> int:
+        markets = res.layout.markets if res.layout else None
+        if markets is None:
+            return res.derived.get("spot_standby", 0)
+        return markets.count("active", "spot") + markets.count("standby", "spot")
+
     def spot_fleet(self) -> int:
         """Spot instances incl. spot standby (standby_market defaults to spot)."""
-        n = 0
-        for role, res in self.results.items():
-            n += int(res.derived.get("spot_instances", 0)) + int(res.derived.get("spot_standby", res.derived.get("standby_instances", 0)))
-        return n
+        return sum(self._spot_instances(res) for res in self.results.values())
 
     def spot_types(self) -> List[str]:
         """Instance types with ≥ 1 spot (or standby) instance: one spot pool each."""
-        out = set()
-        for role, res in self.results.items():
-            n = int(res.derived.get("spot_instances", 0)) + int(res.derived.get("spot_standby", res.derived.get("standby_instances", 0)))
-            if n > 0 and role in self.roles:
-                out.add(self.roles[role].instance_type)
-        return sorted(out)
+        return sorted({self.roles[r].instance_type for r, res in self.results.items()
+                       if r in self.roles and self._spot_instances(res) > 0})
 
     def v3_table(self) -> dict:
         """Materialize a single market representation for execution and pairing."""
         table = dict(self.table)
         for name in sorted(self.roles):
             role = table[name]
-            mix = resolved_market_mix(role, self.results[name].derived)
+            mix = role["market_mix"] if "market_mix" in role else self.results[name].layout.markets.table()
             table[name] = {k: v for k, v in role.items()
                            if k not in ("spot_fraction", "standby", "standby_market")}
             table[name]["market_mix"] = mix
@@ -343,19 +344,8 @@ def market_mix_choices(role, config):
             if (slot, market) in entries:
                 raise PlanError(f"search.{role}.market_mix: duplicate {slot}/{market}")
             entries[slot, market] = count
-        choices.append([dict(slot=slot, market=market, count=count)
-                        for (slot, market), count in sorted(entries.items()) if count])
+        choices.append(MarketCounts(dict(sorted(entries.items()))))
     return choices
-
-
-def resolved_market_mix(role, derived):
-    """Resolve legacy fraction/standby sugar using the packed instance count."""
-    if "market_mix" in role:
-        return role["market_mix"]
-    spot = derived["spot_instances"]
-    counts = [("active", "on_demand", derived["instances"] - spot), ("active", "spot", spot),
-              ("standby", role.get("standby_market", "spot"), derived["standby_instances"])]
-    return [dict(slot=slot, market=market, count=count) for slot, market, count in counts if count]
 
 
 def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optional[dict]) -> List[Candidate]:
@@ -390,23 +380,25 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
         for values in itertools.product(*(mixes[r] for r in rcs)):
             explicit = {r: mix for r, mix in zip(rcs, values) if mix is not None}
             resolved = dict(rcs)
-            for r, mix in explicit.items():
+            for r, markets in explicit.items():
                 rc = rcs[r]
-                counts = {(e["slot"], e["market"]): e["count"] for e in mix}
-                active = sum(count for (slot, _), count in counts.items() if slot == "active")
-                packed = res(rc).derived.get("instances")
+                active = markets.total("active")
+                layout = res(rc).layout
+                packed = layout.markets.total("active") if layout and layout.markets else None
                 if packed is not None and active != packed:
                     raise PlanError(f"search.{r}.market_mix: {active} active instances, expected {packed}")
-                standby = sum(count for (slot, _), count in counts.items() if slot == "standby")
-                resolved[r] = replace(rc, spot_fraction=counts.get(("active", "spot"), 0) / max(active, 1),
-                                      standby=standby)
+                resolved[r] = replace(rc, spot_fraction=markets.count("active", "spot") / max(active, 1),
+                                      standby=markets.total("standby"))
             append_candidates(resolved, shs, ratio, scope, extra, explicit)
 
     def append_candidates(rcs, shs, ratio, scope, extra, explicit):
         rr = {r: res(rc) for r, rc in rcs.items()}
-        for r, mix in explicit.items():
-            spot_standby = sum(e["count"] for e in mix if e["slot"] == "standby" and e["market"] == "spot")
-            rr[r] = replace(rr[r], derived=dict(rr[r].derived, spot_standby=spot_standby))
+        for r, markets in explicit.items():
+            layout = rr[r].layout
+            if layout and layout.markets:
+                layout = replace(layout, markets=markets)
+            rr[r] = replace(rr[r], layout=layout,
+                            derived=dict(rr[r].derived, spot_standby=markets.count("standby", "spot")))
         reasons = [f"{r}:{x}" for r, x2 in rr.items() for x in x2.reasons]
         reasons += [f"{r}:dominated_by:{sh.dominated_by}" for r, sh in shs.items() if sh.dominated_by]
         if ratio is not None:
@@ -422,7 +414,7 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
                 if r in explicit:
                     table[r].pop("spot_fraction")
                     table[r].pop("standby")
-                    table[r]["market_mix"] = explicit[r]
+                    table[r]["market_mix"] = explicit[r].table()
             if ratio is not None:
                 table["pd_ratio"] = ratio
             sc = scope
@@ -465,12 +457,12 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
             if u.get("status") != "ok":
                 continue
             n_min = {k: int(v) for k, v in u["n_min"].items()}
-            rpi = int(sh.result.derived["replicas_per_instance"])
+            layout = sh.result.layout
             for sc in S3.fleet_grid(n_min, heads, int(s["max_instances"])):
                 for spot in S3.spot_counts(sc.n, n_min.values(), S3.as_list(s.get("spot_fraction", [0.0])),
                                            S3.as_list(s.get("on_demand_base", []))):
                     for sb in S3.as_list(s.get("standby", [0])):
-                        rc = _v3_role_choice(sh, sc.n * rpi, S3.spot_fraction_of(spot, sc.n), sb)
+                        rc = _v3_role_choice(sh, layout.replicas_for_instances(sc.n), S3.spot_fraction_of(spot, sc.n), sb)
                         ex = {"unit_key": sh.key, "fleet_n": sc.n, "headroom_labels": ";".join(sc.labels),
                               "aggregated_spot_count": spot,
                               "n_min_at_max": any(v == int(s["max_instances"]) for v in n_min.values()),
@@ -494,9 +486,8 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
                 if u.get("status") != "ok":
                     continue
                 k_min = {k: int(v) for k, v in u["n_min"].items()}
-                rpi_p = int(p.result.derived["replicas_per_instance"])
-                rpi_d = int(d.result.derived["replicas_per_instance"])
-                a, b, up, ud = S3.pd_units(rpi_p, rpi_d, ratio)
+                lp, ld = p.result.layout, d.result.layout
+                a, b, up, ud = S3.pd_units(lp, ld, ratio)
                 for sc in S3.fleet_grid(k_min, heads, 10 ** 9):
                     n_p, n_d = sc.n * a * up, sc.n * b * ud
                     if n_p > int(ps["max_instances"]) or n_d > int(ds["max_instances"]):
@@ -515,8 +506,8 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
                                                             S3.spot_counts(n_d, min_d, sfd, odd)))
                     for (sp, sd), sbp, sbd in itertools.product(spot_pairs, S3.as_list(ps.get("standby", [0])),
                                                                 S3.as_list(ds.get("standby", [0]))):
-                        pc = _v3_role_choice(p, n_p * rpi_p, S3.spot_fraction_of(sp, n_p), sbp)
-                        dc = _v3_role_choice(d, n_d * rpi_d, S3.spot_fraction_of(sd, n_d), sbd)
+                        pc = _v3_role_choice(p, lp.replicas_for_instances(n_p), S3.spot_fraction_of(sp, n_p), sbp)
+                        dc = _v3_role_choice(d, ld.replicas_for_instances(n_d), S3.spot_fraction_of(sd, n_d), sbd)
                         ex = {"unit_key": uk, "fleet_n": sc.n, "headroom_labels": ";".join(sc.labels),
                               "prefill_spot_count": sp, "decode_spot_count": sd,
                               **{f"n_min_{k}": v for k, v in sorted(k_min.items())}}

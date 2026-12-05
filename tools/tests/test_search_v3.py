@@ -23,6 +23,7 @@ from tools.planner import search3 as S3
 from tools.planner import sizing as SZ
 from tools.planner.feasibility import Context, RoleChoice, RoleResult, check_role, check_shape, vllm_batch_defaults
 from tools.planner.ids import id_of
+from tools.planner.layout import MarketCounts, RoleLayout
 from tools.planner.plan.candidates import _id_table
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -635,8 +636,18 @@ policy = ["drain"]
 
 
 def test_pd_units_and_pairs():
-    assert S3.pd_units(2, 2, "1:2") == (1, 2, 1, 1)
-    assert S3.pd_units(1, 2, "1:1") == (1, 1, 2, 1), "lcm(1, 2) replicas per group: 2 prefill instances, 1 decode"
+    packed = RoleLayout.on_instance(4, 1, 1, 8)
+    single = RoleLayout.on_instance(8, 1, 1, 8)
+    assert S3.pd_units(packed, packed, "1:2") == (1, 2, 1, 1)
+    assert S3.pd_units(single, packed, "1:1") == (1, 1, 2, 1)
+
+
+def test_layout_represents_multiple_members():
+    layout = RoleLayout(tp=4, ep=1, pp=2, replicas_per_instance=1, instances_per_replica=2)
+    assert layout.gpus_per_replica == 8
+    assert list(layout.member_slots) == [0, 1]
+    assert layout.instances_for_replicas(3) == 6
+    assert layout.replicas_for_instances(6) == 3
 
 
 def test_pd_k_scaling_same_type_and_coupling(tmp_path):
@@ -653,7 +664,9 @@ def test_pd_k_scaling_same_type_and_coupling(tmp_path):
         assert set(c["fleet_n"]) == {1, 2}
         for _, r in c.iterrows():
             k, rpi_p, rpi_d = r["fleet_n"], 8 // r["prefill_tp"], 8 // r["decode_tp"]
-            a, b, up, ud = S3.pd_units(rpi_p, rpi_d, "1:2")
+            lp = RoleLayout.on_instance(r["prefill_tp"], 1, 1, 8)
+            ld = RoleLayout.on_instance(r["decode_tp"], 1, 1, 8)
+            a, b, up, ud = S3.pd_units(lp, ld, "1:2")
             assert r["prefill_replicas"] == k * a * up * rpi_p and r["decode_replicas"] == k * b * ud * rpi_d
             assert 2 * r["prefill_replicas"] == r["decode_replicas"]
         pairs = set(zip(c["prefill_spot_count"], c["decode_spot_count"], c["fleet_n"]))
@@ -959,7 +972,7 @@ def test_v3_run_config_accepted_by_spotlab_run(tmp_path):
 def _spec_cand(spec_name: str, sf: float, policy: str) -> "P.Candidate":
     rc = RoleChoice("aggregated", "p5.48xlarge", 1, 1, 1, 8, sf, 0, False, "bf16", "", spec_name)
     table = {"policy": policy, "variant": "bf16", "scheduler_profile": "vllm_default", "aggregated": rc.table()}
-    res = RoleResult(True, [], {"spot_instances": int(round(8 * sf))})
+    res = RoleResult(True, layout=RoleLayout(1, 1, 1, 1, markets=MarketCounts.from_fraction(8, sf, 0)))
     key = id_of(_id_table(table, {"aggregated": rc}))
     return P.Candidate(key, table, {"aggregated": rc}, {"aggregated": res}, True, [])
 

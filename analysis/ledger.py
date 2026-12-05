@@ -21,6 +21,7 @@ from typing import Iterable, List, Optional
 import pandas as pd
 
 from tools.common.run_files import read_json as _read_json, read_run_index, read_toml as _read_toml, run_dirs
+from tools.planner.layout import MarketCounts
 
 from .recovery import clusters_for_run, victim_summary
 
@@ -47,15 +48,14 @@ def candidate_columns(cand: dict, roles: Optional[dict] = None) -> dict:
             if k in rc:
                 out[f"{role}_{k}"] = rc[k]
         if "market_mix" in rc:
-            active = [e for e in rc["market_mix"] if e["slot"] == "active"]
-            active_count = sum(e["count"] for e in active)
+            counts = MarketCounts.from_mix(rc["market_mix"])
+            active_count = counts.total("active")
             if active_count:
-                out[f"{role}_spot_fraction"] = sum(e["count"] for e in active if e["market"] == "spot") / active_count
-            standby = [e for e in rc["market_mix"] if e["slot"] == "standby" and e["count"]]
-            out[f"{role}_standby"] = sum(e["count"] for e in standby)
-            markets = {e["market"] for e in standby}
+                out[f"{role}_spot_fraction"] = counts.count("active", "spot") / active_count
+            out[f"{role}_standby"] = counts.total("standby")
+            markets = counts.markets("standby")
             if markets:
-                out[f"{role}_standby_market"] = next(iter(markets)) if len(markets) == 1 else "mixed"
+                out[f"{role}_standby_market"] = markets[0] if len(markets) == 1 else "mixed"
         if roles is not None:
             s = (roles.get(role) or {}).get("spec")
             out[f"{role}_spec"] = f"{s['method']}-{int(s['nextn'])}" if s else "off"

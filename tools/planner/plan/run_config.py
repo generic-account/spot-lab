@@ -17,6 +17,7 @@ from .. import defaults as DF
 from .. import search3 as S3
 from .. import speculation as SP
 from ..ids import content_id, id_of, input_locations, input_path, split_of
+from ..layout import RoleLayout
 from .common import Options, PlanError, _as_list, resolve
 from .candidates import Candidate
 from .cells import Cell, refund_horizon_s
@@ -54,21 +55,22 @@ def weight_load_s(nw: dict, role: dict, itype: Optional[dict], weight_bytes: flo
     min(deser_gbps, k*tp * per-GPU rate) (deser_scope "per_instance" or unknown GPUs: deser_gbps);
     "streaming": k fetches of the bytes, each at min(per-client/k, single-flow x streams,
     aggregate/k, D/k); "download_then_deser": one fetch at min(per-client, single-flow x streams,
-    aggregate), then k * bytes / D. Network terms x transport_efficiency; deser is not."""
+    aggregate), then k * bytes / D. Network terms x transport_efficiency; deser is not.
+    Each member loads a full model today, since planned replicas have one member."""
     if weight_bytes <= 0:
         return 0.0
     gb = weight_bytes * 8.0 / 1e9  # Gbit
     eff = float(nw.get("transport_efficiency", 1.0))
-    tp = int(role.get("tp", 1))
     gpus = int(itype["gpus"]) if itype and "gpus" in itype else None
-    k = max(1, int(role.get("replicas_per_instance") or (gpus // tp if gpus else 1)))
+    layout = RoleLayout.from_role(role, gpus or None)
+    k = max(1, layout.replicas_per_instance)
     host = float(nw.get("deser_gbps", RUN_DESER_GBPS))
     pg = nw.get("deser_gbps_per_gpu", "auto")
     pg = host * RUN_DESER_PER_GPU_FRAC if pg == "auto" else float(pg)
     if nw.get("deser_scope", "per_gpu") == "per_instance" or gpus is None:
         D = host
     else:
-        D = min(host, min(k * tp, gpus) * pg)
+        D = min(host, min(k * layout.tp, gpus) * pg)
     ws = nw.get("weight_source") or {}
     pc = ws.get("per_client_gbps", "catalog")
     if pc == "catalog":

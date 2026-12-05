@@ -5,18 +5,13 @@ first failure, so `candidates.parquet` shows all reasons for a rejection.
 """
 from __future__ import annotations
 
-import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from . import speculation as S
 from .catalog import GIB, CoverageIndex, ILModel, InstanceType, il_gpus_per_node
-
-
-def round_half_away(x: float) -> int:
-    """Rust `f64::round` (half away from zero); Python's round() is banker's rounding."""
-    return int(math.floor(x + 0.5)) if x >= 0 else -int(math.floor(-x + 0.5))
+from .layout import MarketCounts, RoleLayout, round_half_away
 
 
 @dataclass(frozen=True)
@@ -126,6 +121,7 @@ class RoleResult:
     ok: bool
     reasons: List[str] = field(default_factory=list)
     derived: dict = field(default_factory=dict)
+    layout: Optional[RoleLayout] = None
 
 
 def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
@@ -135,21 +131,22 @@ def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
         return RoleResult(False, list(sh.reasons), {})
     reasons = list(sh.reasons)
     der = dict(sh.derived)
+    layout = sh.layout
     t = ctx.types[rc.instance_type]
     if not 0.0 <= rc.spot_fraction <= 1.0:
         reasons.append(f"spot_fraction_range:{rc.spot_fraction}")
     if rc.standby < 0:
         reasons.append("standby_negative")
     # --- packing
-    if rc.tp >= 1 and t.gpus % rc.tp == 0:
-        rpi = t.gpus // rc.tp
-        der["replicas_per_instance"] = rpi
-        if rc.replicas < 1 or rc.replicas % rpi != 0:
-            reasons.append(f"packing:{rc.replicas}_replicas_not_multiple_of_{rpi}_per_instance")
+    if layout.replicas_per_instance:
+        n = layout.instances_for_replicas(rc.replicas)
+        if rc.replicas < 1 or layout.replicas_for_instances(n) != rc.replicas:
+            reasons.append(f"packing:{rc.replicas}_replicas_not_multiple_of_{layout.replicas_per_instance}_per_instance")
         else:
-            n = rc.replicas // rpi
+            markets = MarketCounts.from_fraction(n, rc.spot_fraction, rc.standby)
+            layout = replace(layout, markets=markets)
             der["instances"] = n
-            der["spot_instances"] = round_half_away(rc.spot_fraction * n)
+            der["spot_instances"] = markets.count("active", "spot")
             der["standby_instances"] = rc.standby
             der["gpus_total"] = (n + rc.standby) * t.gpus
             if t.on_demand_per_hour is not None:
@@ -159,7 +156,7 @@ def check_role(rc: RoleChoice, ctx: Context) -> RoleResult:
              "standby_instances", "gpus_total", "on_demand_usd_per_hour"]
     out = {k: der[k] for k in order if k in der}
     out.update({k: v for k, v in der.items() if k not in out})
-    return RoleResult(not reasons, reasons, out)
+    return RoleResult(not reasons, reasons, out, layout)
 
 
 VLLM_DEFAULT = "vllm_default"
@@ -221,9 +218,10 @@ def check_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
     if rc.pp != 1:
         reasons.append(f"pp_deferred:{rc.pp}")
     # --- TP / EP
+    layout = RoleLayout.on_instance(rc.tp, rc.ep, rc.pp, t.gpus, exact=True)
     if rc.tp < 1 or rc.tp > t.gpus:
         reasons.append(f"tp_exceeds_gpus:{rc.tp}>{t.gpus}")
-    elif t.gpus % rc.tp != 0:
+    elif not layout.replicas_per_instance:
         reasons.append(f"tp_not_divide_gpus:{rc.tp}∤{t.gpus}")
     if rc.dp_attention:
         # tp ranks of one GPU each, attention unsharded: heads need not divide tp.
@@ -250,8 +248,8 @@ def check_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
             reasons.append(f"ep_not_divide_tp:{rc.ep}∤{rc.tp}")
         if model.routed_experts % max(rc.ep, 1) != 0:
             reasons.append(f"experts_not_divide_ep:{model.routed_experts}∤{rc.ep}")
-    if rc.tp >= 1 and t.gpus % rc.tp == 0:
-        der["replicas_per_instance"] = t.gpus // rc.tp
+    if layout.replicas_per_instance:
+        der["replicas_per_instance"] = layout.replicas_per_instance
     # --- IL hardware. "auto": spotlab-run derives it (GPU spec must exist). Explicit hardware:
     # the IL hardware's gpus_per_node must equal the instance's GPUs.
     il_hw = (ctx.registry.get("il_hardware") or {}).get(t.gpu)
@@ -362,7 +360,7 @@ def check_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
     der["kv_blocks"] = kvb if kvb > 0 else int(der.get("kv_tokens_per_replica", 0)) // b_kv
     if ctx.v3:
         _scheduler_limits(rc, ctx, t.gpu, model, der, reasons)
-    return RoleResult(not reasons, reasons, der)
+    return RoleResult(not reasons, reasons, der, layout)
 
 
 def _scheduler_limits(rc: RoleChoice, ctx: Context, gpu: str, model: ILModel, der: dict, reasons: List[str]) -> None:
