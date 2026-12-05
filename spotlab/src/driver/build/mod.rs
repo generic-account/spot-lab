@@ -20,7 +20,7 @@ use inference_lab::config::{
     ClusterSpec, DisaggTopology, FabricConfig, FabricLink, HardwareConfig, LinkTemplate,
     ModelSpec, NicTemplate, ParallelConfig, PpLayout, PpLayoutInputs, SchedulerConfig,
 };
-use inference_lab::simulation::{Engine, MigrationConfig, MigrationMode, PpTiming, Topology};
+use inference_lab::simulation::{Engine, MigrationConfig, MigrationMode, PpTiming, StageSplit, Topology};
 use serde_json::{json, Value};
 use spotlab_core::provider::LaunchLocation;
 use spotlab_core::workload::sources::{
@@ -758,6 +758,76 @@ kv_precision = "bf16"
     }
 }
 
+/// SPOTLAB: PP stage timing (pp.md §3.2). The role's split of the pp = 1 traversal `T(b)` over
+/// its stages and its manifest entry. `per_stage` (default): `τ_s = (n_s/L)·(T − E) + e_s` with
+/// `n_s` the layout's layers and the extras `e_s` from the pricer's own embedding (stage 0) and
+/// `lm_head` (last stage) ops, queried once per tuple ([`crate::pricer::AisimPricer::end_ops`]);
+/// an injected analytic traversal takes `analytic_stage_extras_s` (zero when unset). `equal`:
+/// `τ_s = T/P`. `[roles.<role>.pp].stage_timing`, when the planner wrote it, must agree.
+fn pp_stage_split(
+    role: Role,
+    table: &inference_lab::config::PpRoleTable,
+    layout: &PpLayout,
+    cluster: &ClusterSpec,
+    pl: &inference_lab::config::PipelineSettings,
+) -> Result<(StageSplit, Value), String> {
+    use inference_lab::config::StageTiming;
+    let mode = pl.stage_timing.unwrap_or_default();
+    if let Some(want) = table.stage_timing {
+        if want != mode {
+            return Err(format!(
+                "role {role}: [roles.{role}.pp] stage_timing = \"{}\" but [engine.scheduler.pipeline] \
+                 resolves to \"{}\"",
+                want.name(),
+                mode.name()
+            ));
+        }
+    }
+    let p = layout.stages.len();
+    if mode == StageTiming::Equal {
+        let info = json!({ "mode": mode.name(), "label": mode.label(),
+            "tau": "T(b)/P of the pp=1 traversal priced at submission" });
+        return Ok((StageSplit::Equal, info));
+    }
+    let layers: Vec<u32> = layout.stages.iter().map(|s| s.layers()).collect();
+    let (extras_s, label, source, ops): (Vec<f64>, String, String, Value) =
+        if pl.analytic_traversal_s.is_some() {
+            let extras = pl.analytic_stage_extras_s.clone().unwrap_or_else(|| vec![0.0; p]);
+            if extras.len() != p {
+                return Err(format!(
+                    "role {role}: analytic_stage_extras_s has {} values for {p} stages",
+                    extras.len()
+                ));
+            }
+            let label = "per-stage (analytic traversal + injected extras; gate/debug)".to_string();
+            (extras, label, "analytic_stage_extras_s (injected; gate/debug)".into(), Value::Null)
+        } else {
+            match cluster.pricer.as_ref().and_then(|pr| pr.pp_end_ops()) {
+                Some(ops) => {
+                    let ops = ops.map_err(|e| format!("role {role}: {e}"))?;
+                    let mut extras = vec![0.0; p];
+                    extras[0] += ops.embedding_s;
+                    extras[p - 1] += ops.lm_head_s;
+                    let o = json!({ "embedding_s": ops.embedding_s, "lm_head_s": ops.lm_head_s });
+                    (extras, mode.label().to_string(), ops.source, o)
+                }
+                None => (
+                    vec![0.0; p],
+                    "per-stage (layers only; the pricer has no per-op breakdown)".to_string(),
+                    "none: the role's pricer has no per-op breakdown (roofline); zero extras".into(),
+                    Value::Null,
+                ),
+            }
+        };
+    let info = json!({
+        "mode": mode.name(), "label": label,
+        "tau": "tau_s = (n_s/L)(T(b) - E) + e_s, E = sum e_s (sum tau_s = T(b)); T(b) = the pp=1             traversal priced at submission",
+        "stage_layers": layers, "extras_s": extras_s, "extras_source": source, "end_ops": ops,
+        "sampling": "not modeled (not an AISim op)",
+    });
+    Ok((StageSplit::PerStage { layers, extras_s }, info))
+}
+
 /// SPOTLAB: PP package 3. A configured PP role with width > 1: resolve its stage layout from
 /// the model and `[roles.<role>.pp]` (pp.md §4), check it against the planner's `expect` and
 /// `[engine].kv_blocks`, and build its stage-event timing (§3.2) and manifest entry.
@@ -826,6 +896,7 @@ fn pp_stage_setup(
     };
     let flow_cap = per_stream.map(|g| gbps_to_bytes(g * f64::from(streams) * f64::from(rc.tp)) * eff);
     let pl = &sched.pipeline;
+    let (split, split_info) = pp_stage_split(role, table, &layout, cluster, pl)?;
     let timing = PpTiming {
         stages: rc.pp,
         depth: pl.queue_depth(rc.pp),
@@ -835,6 +906,7 @@ fn pp_stage_setup(
         wire_bytes_per_row: layout.wire_bytes_per_row,
         graph_mode: pl.mode(),
         capture_sizes: pl.capture_sizes(sched.max_num_seqs, sched.max_num_batched_tokens),
+        split,
     };
     let info = json!({
         "stage_layers": layout.stages.iter().map(|s| s.layers()).collect::<Vec<_>>(),
@@ -848,7 +920,8 @@ fn pp_stage_setup(
         "layout_approximation": "uniform decoder layers; precision bytes (scale groups ignored); \
             non-K/V weights shard evenly over TP; norms ignored",
         "timing": {
-            "model": "equal-stage split: tau = T(b)/P of the pp=1 traversal priced at submission",
+            "model": split_info["label"].clone(),
+            "stage_split": split_info,
             "traversal": match &pl.analytic_traversal_s {
                 Some(a) => json!({ "source": "analytic (injected; gate/debug)", "seconds": a }),
                 None => json!({ "source": "pricer" }),

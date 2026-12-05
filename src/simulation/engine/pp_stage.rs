@@ -11,7 +11,10 @@
 //! KV releases during the block wait for the retirement. Each formation is
 //! an intent released after the driver settles the timestamp. At submission a batch is priced
 //! once on the pool's pp = 1 step pricer as the full traversal `T(b)` and
-//! split evenly, `τ(b) = T(b)/P` per stage ("equal-stage split"). Each
+//! split over the stages by [`StageSplit`]: per stage (default),
+//! `τ_s(b) = (n_s/L)·(T(b) − E) + e_s` with AISim's embedding on stage 0
+//! and `lm_head` on the last stage as the extras `e_s` (`E = Σ e_s`, so
+//! `Σ τ_s = T(b)`), or the equal-stage split `τ_s(b) = T(b)/P`. Each
 //! stage runs batches in FIFO order:
 //!
 //! * stage 0 starts its next compute once its previous send finished;
@@ -58,6 +61,92 @@ pub struct PpTiming {
     pub graph_mode: CudaGraphMode,
     /// Captured batch sizes, ascending.
     pub capture_sizes: Vec<u32>,
+    /// How `T(b)` splits over the stages.
+    pub split: StageSplit,
+}
+
+/// SPOTLAB: PP stage timing (pp.md §3.2). How a batch's full traversal
+/// `T(b)` (the pp = 1 price) splits over the `P` stages.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StageSplit {
+    /// `τ_s(b) = T(b) / P` ("equal-stage split").
+    Equal,
+    /// `τ_s(b) = (n_s / L)·(T(b) − E) + e_s`, `L = Σ n_s`, `E = Σ e_s`:
+    /// each stage takes its decoder layers' share of the traversal without
+    /// the extras, plus its own extras (AISim's embedding on stage 0, its
+    /// `lm_head` on the last stage). `Σ τ_s = T(b)`. Zero extras on equal
+    /// layer counts give exactly `T(b) / P`. A traversal shorter than `E`
+    /// (an injected analytic `T` only; AISim's `T(b)` contains both ops)
+    /// goes to the extras pro rata and leaves the layers nothing.
+    PerStage {
+        /// Decoder layers per stage `n_s`, stage order.
+        layers: Vec<u32>,
+        /// Per-stage extras `e_s`, seconds.
+        extras_s: Vec<f64>,
+    },
+}
+
+impl StageSplit {
+    fn validate(&self, stages: u32) -> Result<(), String> {
+        if let Self::PerStage { layers, extras_s } = self {
+            let n = stages as usize;
+            if layers.len() != n || extras_s.len() != n {
+                return Err(format!(
+                    "PP per-stage timing needs {n} layer counts and {n} extras (got {} / {})",
+                    layers.len(),
+                    extras_s.len()
+                ));
+            }
+            if layers.contains(&0) {
+                return Err("PP per-stage timing: every stage needs at least one layer".into());
+            }
+            if !extras_s.iter().all(|e| e.is_finite() && *e >= 0.0) {
+                return Err("PP per-stage extras must be finite and >= 0".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The per-stage compute times `τ_s` of a batch whose full traversal is
+    /// `t` seconds.
+    pub fn stage_times(&self, stages: u32, t: f64) -> Vec<f64> {
+        match self {
+            Self::Equal => vec![t / f64::from(stages); stages as usize],
+            Self::PerStage { layers, extras_s } => {
+                let extras: f64 = extras_s.iter().sum();
+                if t < extras {
+                    return extras_s.iter().map(|e| e * (t / extras)).collect();
+                }
+                let body = t - extras;
+                let total: u32 = layers.iter().sum();
+                layers
+                    .iter()
+                    .zip(extras_s)
+                    .map(|(&n, &e)| {
+                        // n/L in lowest terms: equal layer counts give
+                        // body·1/P, bit-identical to the equal split.
+                        let g = gcd(n, total);
+                        body * f64::from(n / g) / f64::from(total / g) + e
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// The manifest label.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Equal => "equal-stage split",
+            Self::PerStage { .. } => "per-stage (AISim layers + embedding/lm_head)",
+        }
+    }
+}
+
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a.max(1)
 }
 
 impl PpTiming {
@@ -74,7 +163,7 @@ impl PpTiming {
         if self.hop_flow_cap.is_some_and(|c| !(c > 0.0)) {
             return Err("PP hop flow cap must be positive".into());
         }
-        Ok(())
+        self.split.validate(self.stages)
     }
 
     /// Wire bytes of a batch of `rows` scheduled tokens.
@@ -112,8 +201,13 @@ pub struct PpBatchRecord {
     pub worker_id: usize,
     pub seq: u64,
     pub submit: f64,
-    /// Per-stage compute time `T(b) / P`.
+    /// Mean per-stage compute time `T(b) / P` (every stage's under the
+    /// equal split).
     pub tau: f64,
+    /// Per-stage compute times `τ_s` under the per-stage split (absent
+    /// under the equal split).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage_tau: Option<Vec<f64>>,
     /// `(request, attempt, start position, positions)` in batch order.
     pub entries: Vec<(String, u32, u32, u32)>,
     /// Per-stage compute intervals, in start order.
@@ -180,7 +274,8 @@ enum At {
 struct Batch {
     seq: u64,
     entries: Vec<PpEntry>,
-    tau: f64,
+    /// Per-stage compute times `τ_s`.
+    taus: Vec<f64>,
     wire_bytes: u64,
     submitted: f64,
     at: At,
@@ -397,6 +492,7 @@ impl Engine {
             pipe.next_seq += 1;
             let wire_bytes = pipe.timing.wire_bytes(rows);
             let tau = t / f64::from(stages);
+            let taus = pipe.timing.split.stage_times(stages, t);
             if tracing {
                 record = Some((
                     PpBatchRecord {
@@ -405,6 +501,8 @@ impl Engine {
                         seq,
                         submit: now,
                         tau,
+                        stage_tau: matches!(pipe.timing.split, StageSplit::PerStage { .. })
+                            .then(|| taus.clone()),
                         entries: formed
                             .entries
                             .iter()
@@ -422,7 +520,7 @@ impl Engine {
             pipe.batches.push_back(Batch {
                 seq,
                 entries: formed.entries.into_iter().map(|(_, e)| e).collect(),
-                tau,
+                taus,
                 wire_bytes,
                 submitted: now,
                 at: At::Queued,
@@ -502,7 +600,7 @@ impl Engine {
     }
 
     /// Release a queued compute start: stage `stage` computes batch `seq`
-    /// for `τ`.
+    /// for `τ_s`.
     pub(super) fn pp_start_compute(&mut self, pool: PoolId, slot: usize, seq: u64, stage: usize) {
         let now = self.current_time;
         let Some(pipe) = self.pipe_mut(pool, slot) else {
@@ -515,7 +613,7 @@ impl Engine {
             return;
         }
         b.at = At::Computing(stage);
-        let at = now + b.tau;
+        let at = now + b.taus[stage];
         if let (Some(k), Some(trace)) = (b.trace, self.pp_trace.as_mut()) {
             trace.batches[k].computes.push(PpComputeRecord { stage, start: now, end: None });
         }
@@ -743,6 +841,7 @@ mod tests {
         wire_bytes_per_row: u64,
         chunk: u32,
         mode: CudaGraphMode,
+        split: StageSplit,
     }
 
     impl Fx {
@@ -754,6 +853,7 @@ mod tests {
                 wire_bytes_per_row: 0,
                 chunk,
                 mode: CudaGraphMode::FullAndPiecewise,
+                split: StageSplit::Equal,
             }
         }
 
@@ -795,6 +895,7 @@ mod tests {
                 wire_bytes_per_row: self.wire_bytes_per_row,
                 graph_mode: self.mode,
                 capture_sizes: default_capture_sizes(s.max_num_seqs, s.max_num_batched_tokens),
+                split: self.split.clone(),
             };
             let topo = Topology::aggregated_pp(cluster, base.model.clone(), s, self.stages)
                 .unwrap()
@@ -1022,5 +1123,81 @@ mod tests {
         let r = &failed[0].request;
         assert_eq!(r.num_output_tokens, committed);
         assert_eq!(r.num_computed_tokens, 0);
+    }
+
+    #[test]
+    fn per_stage_times_sum_to_the_traversal_and_zero_extras_are_the_equal_split() {
+        let per = |layers: Vec<u32>, extras_s: Vec<f64>| StageSplit::PerStage { layers, extras_s };
+        for &t in &[1e-3, 0.2005897, 0.29794567, 5.1114782, 37.0] {
+            for p in [2u32, 4, 5, 8, 16] {
+                let layers = vec![80 / p; p as usize];
+                // Zero extras on equal layers: bit-identical to T/P.
+                let zero = per(layers.clone(), vec![0.0; p as usize]).stage_times(p, t);
+                assert_eq!(zero, StageSplit::Equal.stage_times(p, t), "P={p} T={t}");
+                // AISim-like extras: embedding first, lm_head last.
+                let mut extras = vec![0.0; p as usize];
+                extras[0] = 3e-6;
+                extras[p as usize - 1] = 3.1866e-3;
+                let taus = per(layers, extras.clone()).stage_times(p, t);
+                assert!((taus.iter().sum::<f64>() - t).abs() < 1e-9, "P={p} T={t}");
+                if t > 0.01 && p > 2 {
+                    assert!(taus[p as usize - 1] > taus[1] && taus[0] >= taus[1]);
+                }
+            }
+            // vLLM's split of 80 layers over 6 stages, with extras.
+            let taus = per(vec![13, 13, 13, 14, 14, 13], vec![1e-4, 0.0, 0.0, 0.0, 0.0, 3e-3]).stage_times(6, t);
+            assert!((taus.iter().sum::<f64>() - t).abs() < 1e-9);
+        }
+        // A traversal shorter than the extras goes to the extras pro rata.
+        let taus = per(vec![2, 2], vec![1.0, 3.0]).stage_times(2, 2.0);
+        assert_eq!(taus, vec![0.5, 1.5]);
+    }
+
+    fn unequal(stages: u32) -> StageSplit {
+        // T = 4: body 2.8 over equal layers, +0.2 on stage 0, +1.0 on the last.
+        let mut extras_s = vec![0.0; stages as usize];
+        extras_s[0] = 0.2;
+        extras_s[stages as usize - 1] = 1.0;
+        StageSplit::PerStage { layers: vec![20; stages as usize], extras_s }
+    }
+
+    #[test]
+    fn unequal_stages_keep_the_lone_decode_closed_form() {
+        // TPOT = Σ τ_s + (P−1)·x = T + (P−1)·x whatever the split.
+        let mut fx = Fx::new(4, 1.0, 0.25, 64);
+        fx.split = unequal(4);
+        let mut e = fx.engine();
+        e.enable_pp_trace();
+        e.submit(Request::new("d".into(), 0, 0.0, 64, 4));
+        let mut out = Out::default();
+        run(&mut e, &mut out);
+        let step = 4.0 + 3.0 * 0.25;
+        assert!(close(&out.retire, &times(1..=4, step)), "{:?}", out.retire);
+        let trace = e.take_pp_trace().unwrap();
+        let b0 = &trace.batches[0];
+        let want = [0.9, 0.7, 0.7, 1.7];
+        assert!(close(b0.stage_tau.as_deref().unwrap(), &want), "{:?}", b0.stage_tau);
+        for c in &b0.computes {
+            assert!((c.end.unwrap() - c.start - want[c.stage]).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn unequal_stages_saturate_at_the_slowest_stage() {
+        // A 12-chunk prompt keeps the pipeline full: after the fill one batch
+        // retires every max τ_s = 1.7 (equal split: every T/P = 1.0).
+        for (split, interval) in [(unequal(4), 1.7), (StageSplit::Equal, 1.0)] {
+            let mut fx = Fx::new(4, 1.0, 0.0, 64);
+            fx.split = split;
+            let mut e = fx.engine();
+            e.submit(Request::new("p".into(), 0, 0.0, 64 * 12, 1));
+            let mut out = Out::default();
+            run(&mut e, &mut out);
+            assert_eq!(out.retire.len(), 12);
+            assert!((out.retire[0] - 4.0).abs() < 1e-9, "{:?}", out.retire);
+            for w in out.retire[1..].windows(2) {
+                assert!((w[1] - w[0] - interval).abs() < 1e-9, "{:?}", out.retire);
+            }
+        }
     }
 }
