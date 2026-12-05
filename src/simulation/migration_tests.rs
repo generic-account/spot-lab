@@ -12,6 +12,7 @@ use crate::scheduler::SchedulingPolicy;
 
 fn model() -> ModelSpec {
     ModelSpec {
+        pipeline: None,
         name: "test-dense".into(),
         hidden_dim: 1024,
         max_seq_len: 8192,
@@ -61,6 +62,7 @@ fn scheduler(max_num_seqs: u32, kv_blocks: u64) -> SchedulerConfig {
         admission: Default::default(),
         enable_prefix_caching: true,
         handoff_bytes: Default::default(),
+        pipeline: Default::default(),
     }
 }
 

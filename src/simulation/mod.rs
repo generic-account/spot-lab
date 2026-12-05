@@ -186,6 +186,7 @@ mod tests {
             fabric: None,
         };
         let model = ModelSpec {
+            pipeline: None,
             name: "test-dense".into(),
             hidden_dim: 1024,
             max_seq_len: 4096,
@@ -231,6 +232,7 @@ mod tests {
             balance_set: None,
             admission: Default::default(),
             handoff_bytes: Default::default(),
+            pipeline: Default::default(),
             enable_prefix_caching: true,
         };
         let cluster = ClusterSpec {

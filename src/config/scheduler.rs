@@ -1,6 +1,8 @@
 use crate::scheduler::SchedulingPolicy;
 use serde::{Deserialize, Serialize};
 
+use super::pipeline::PipelineSettings;
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SchedulerConfig {
@@ -145,6 +147,11 @@ pub struct SchedulerConfig {
     /// prefill (source) worker's scheduler.
     #[serde(default)]
     pub handoff_bytes: HandoffBytes,
+
+    /// SPOTLAB: PP engine settings (`[scheduler.pipeline]`), read only by
+    /// configured PP pools with more than one stage (docs/design/pp.md §3.2).
+    #[serde(default, skip_serializing_if = "PipelineSettings::is_unset")]
+    pub pipeline: PipelineSettings,
 }
 
 /// SPOTLAB: patch 8. Sizing of a P/D hand-off transfer of an `n`-token

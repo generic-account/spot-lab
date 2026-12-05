@@ -30,6 +30,7 @@ fn hardware() -> HardwareConfig {
 
 fn model() -> ModelSpec {
     ModelSpec {
+        pipeline: None,
         name: "test-dense".into(),
         hidden_dim: 1024,
         max_seq_len: 4096,
@@ -92,6 +93,7 @@ fn scheduler(kv_blocks: u64) -> SchedulerConfig {
         // SPOTLAB: patch 8. The disaggregated fingerprint was recorded with
         // the original hand-off sizing.
         handoff_bytes: HandoffBytes::Legacy,
+        pipeline: Default::default(),
         enable_prefix_caching: true,
     }
 }

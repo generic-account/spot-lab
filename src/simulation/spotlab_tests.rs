@@ -18,6 +18,7 @@ use std::collections::HashMap;
 
 fn model() -> ModelSpec {
     ModelSpec {
+        pipeline: None,
         name: "test-dense".into(),
         hidden_dim: 1024,
         max_seq_len: 4096,
@@ -66,6 +67,7 @@ fn scheduler(max_num_seqs: u32) -> SchedulerConfig {
         balance_set: None,
         admission: Default::default(),
         handoff_bytes: Default::default(),
+        pipeline: Default::default(),
         enable_prefix_caching: true,
     }
 }
