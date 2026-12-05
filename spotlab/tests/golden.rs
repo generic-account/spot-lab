@@ -25,8 +25,9 @@ use std::process::Command;
 use std::time::Instant;
 
 use serde_json::{json, Value};
-use spotlab::driver::build::{build_driver, load_pricers};
+use spotlab::driver::build::{build_driver, fleet_of, load_pricers, plan_roles, provider_of};
 use spotlab::driver::config::RunConfig;
+use spotlab_core::{Market, Role};
 
 /// The fixtures (`golden/fixtures/<name>.toml`, written by `tools/goldens/make_fixtures.py`).
 const FIXTURES: &[&str] = &[
@@ -103,6 +104,27 @@ fn golden_root() -> PathBuf {
 
 fn fixture_path(name: &str) -> PathBuf {
     golden_root().join("fixtures").join(format!("{name}.toml"))
+}
+
+#[test]
+fn fleet_of_uses_edited_prefill_plan() {
+    let text = std::fs::read_to_string(fixture_path("pd")).unwrap();
+    let cfg = RunConfig::from_toml_str(&text).unwrap();
+    let (provider, _) = provider_of(&cfg, &repo()).unwrap();
+    let mut plans = plan_roles(&cfg, &provider.catalog).unwrap();
+    let prefill = plans.iter_mut().find(|p| p.role == Role::Prefill).unwrap();
+    assert_eq!(prefill.n_spot, 1);
+    prefill.n_spot = 0;
+    prefill.cfg.spot_fraction = 0.0;
+
+    let fleet = fleet_of(&cfg, &plans).unwrap();
+    let prefill: Vec<_> = fleet
+        .iter()
+        .filter(|entry| entry.role == Role::Prefill)
+        .collect();
+    assert_eq!(prefill.len(), 1);
+    assert_eq!(prefill[0].market, Market::OnDemand);
+    assert!(!prefill[0].standby);
 }
 
 fn tmp(name: &str) -> PathBuf {

@@ -28,8 +28,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use serde_json::json;
-use spotlab::driver::build::{build_driver, event_summary, load_pricers, manifest, pair_block};
-use spotlab::driver::config::{identify, ContentCache, RunConfig};
+use spotlab::driver::build::{event_summary, manifest, pair_block};
+use spotlab::driver::config::{identify, ContentCache, ResolvedRun};
 use spotlab::driver::observe::Level;
 use spotlab::driver::record::{write_artifacts, write_json};
 
@@ -45,12 +45,10 @@ fn run(cfg_path: &Path, out: &Path, level: Level) -> Result<(), String> {
     let wall = Instant::now();
     let text = std::fs::read_to_string(cfg_path)
         .map_err(|e| format!("read {}: {e}", cfg_path.display()))?;
-    let cfg = RunConfig::from_toml_str(&text).map_err(|e| format!("{}: {e}", cfg_path.display()))?;
-    let raw: toml::Value = toml::from_str(&text).map_err(|e| e.to_string())?;
     let base = std::env::current_dir().map_err(|e| e.to_string())?;
-    let identity = if cfg.schema == "run.v3" { Some(cfg.resolve(&base)?) } else { None };
-    let (pricers, timing_model) = load_pricers(&cfg, &base)?;
-    let (mut driver, info) = build_driver(&cfg, &base, &pricers)?;
+    let run = ResolvedRun::parse(&text, cfg_path, &base)?;
+    let (pricers, timing_model) = run.load_pricers()?;
+    let (mut driver, info, cfg, identity) = run.build_driver(&pricers)?;
     driver.set_outputs_level(level);
     if level == Level::Full {
         // flows.v2 lists hand-offs. Recording them never changes the simulation.
@@ -77,34 +75,13 @@ fn run(cfg_path: &Path, out: &Path, level: Level) -> Result<(), String> {
     let commits = json!({ "spotlab": sha });
     let mut m = manifest(
         &cfg,
-        &raw,
+        &identity,
         &info,
         commits,
         (d.consumed_pool_events(), d.consumed_releases()),
         "ok",
         pair.as_ref(),
     );
-    if let Some(identity) = identity {
-        m["schema"] = json!(cfg.schema);
-        m["run_id"] = json!(identity.run_id);
-        m["env_id"] = json!(identity.env_id);
-        m["candidate_id"] = json!(identity.candidate_id);
-        if let Some(pricing) = identity.r.get("pricing") {
-            m["components"]["provider"]["pricing"] = pricing.clone();
-            let input_digests: std::collections::BTreeMap<_, _> = identity
-                .inputs
-                .iter()
-                .filter(|(field, _)| field.starts_with("pricing."))
-                .map(|(field, input)| (field, &input["sha256"]))
-                .collect();
-            if !input_digests.is_empty() {
-                m["components"]["provider"]["input_digests"] = json!(input_digests);
-            }
-        }
-        if let Some(t0) = identity.r.get("t0_utc") {
-            m["components"]["provider"]["t0_utc"] = t0.clone();
-        }
-    }
     // The timing model is a run property, not a commit: top level (analysis reads both).
     m["timing_model"] = json!(timing_model);
     write_json(&out.join("manifest.json"), &m)?;

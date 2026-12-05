@@ -1,15 +1,14 @@
-//! run.v3 input verification and semantic identity. The execution config keeps the
-//! existing path-based build interface; checked InputRefs are retained alongside it.
+//! Run input verification and versioned identity.
 
 use super::*;
 use crate::driver::build::{
-    candidate_id, canonical_json, plan_roles, pool_universe_of, provider_of,
+    canonical_json, legacy_ids, plan_roles, pool_universe_of, provider_of, RolePlan,
 };
 use serde::Serialize;
 use serde_json::{json, Value as Json};
 use spotlab_core::input_id::{content_id, InputKind};
-use spotlab_core::{key_hash, KeyPart};
-use toml::{Table, Value};
+use spotlab_core::{key_hash, KeyPart, PoolKey, ProviderModel};
+use toml::Value;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +34,42 @@ pub struct Resolved {
     pub candidate_id: String,
     pub inputs: BTreeMap<String, Json>,
     pub r: Json,
+}
+
+pub enum RunIdentity {
+    V2(Value),
+    V3(Resolved),
+}
+
+pub(in crate::driver) struct RunSetup {
+    pub provider: ProviderModel,
+    pub nominal_lead: f64,
+    pub plans: Vec<RolePlan>,
+    pub pools: Vec<PoolKey>,
+}
+
+/// Validated execution config, selected role inputs, and the setup used for v3 identity.
+pub struct ResolvedRun<'a> {
+    pub(in crate::driver) cfg: RunConfig,
+    pub(in crate::driver) base: &'a Path,
+    pub(in crate::driver) engines: BTreeMap<Role, RoleEngine>,
+    pub(in crate::driver) identity: RunIdentity,
+    pub(in crate::driver) setup: Option<RunSetup>,
+}
+
+impl<'a> ResolvedRun<'a> {
+    pub fn parse(text: &str, path: &Path, base: &'a Path) -> Result<Self, String> {
+        let (cfg, raw, engines) =
+            RunConfig::parse(text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (identity, setup) = match raw {
+            Some(raw) => (RunIdentity::V2(raw), None),
+            None => {
+                let (ids, setup) = cfg.resolve_v3(base, &engines, &mut ContentCache::default())?;
+                (RunIdentity::V3(ids), Some(setup))
+            }
+        };
+        Ok(Self { cfg, base, engines, identity, setup })
+    }
 }
 
 /// One invocation's verified content hashes, shared by batch entries and roles.
@@ -228,15 +263,15 @@ pub(super) fn parse_v3(mut raw: Value) -> Result<RunConfig, String> {
     if cfg.environment.process.name.is_empty() {
         cfg.environment.process.name = d_none();
     }
-    cfg.engine.hardware_is_file = input_refs.contains_key("engine.hardware_file");
+    let hardware_ref = |field: &'static str| input_refs.contains_key(field).then_some(field);
+    cfg.engine.hardware_ref = hardware_ref("engine.hardware_file");
     if let Some(pins) = &mut cfg.engine.prefill {
-        pins.hardware_is_file = input_refs.contains_key("engine.prefill.hardware_file");
+        pins.hardware_ref = hardware_ref("engine.prefill.hardware_file");
     }
     if let Some(pins) = &mut cfg.engine.decode {
-        pins.hardware_is_file = input_refs.contains_key("engine.decode.hardware_file");
+        pins.hardware_ref = hardware_ref("engine.decode.hardware_file");
     }
     cfg.input_refs = input_refs;
-    cfg.validate()?;
     Ok(cfg)
 }
 
@@ -330,16 +365,31 @@ fn cached_content(
 impl RunConfig {
     /// Resolve run.v3 with a fresh content cache.
     pub fn resolve(&self, base: &Path) -> Result<Resolved, String> {
-        self.resolve_cached(base, &mut ContentCache::default())
-    }
-
-    fn resolve_cached(&self, base: &Path, cache: &mut ContentCache) -> Result<Resolved, String> {
         if self.schema != "run.v3" {
             return Err("resolve requires run.v3".into());
         }
+        let engines = self.candidate.roles()?.into_iter()
+            .map(|(role, _)| Ok((role, self.engine.for_role(role)?)))
+            .collect::<Result<_, String>>()
+            .map_err(|e| format!("config_error: {e}"))?;
+        self.resolve_v3(base, &engines, &mut ContentCache::default())
+            .map(|(ids, _)| ids)
+    }
+
+    fn resolve_v3(
+        &self,
+        base: &Path,
+        engines: &BTreeMap<Role, RoleEngine>,
+        cache: &mut ContentCache,
+    ) -> Result<(Resolved, RunSetup), String> {
         let mut inputs = BTreeMap::new();
         for (field, reference) in &self.input_refs {
-            if self.shadowed_input(field)? {
+            let shadowed = if field == "engine.hardware_file" {
+                engines.values().all(|engine| engine.hardware_ref != Some(field.as_str()))
+            } else {
+                self.shadowed_input(field)?
+            };
+            if shadowed {
                 continue;
             }
             let kind = match field.rsplit('.').next().unwrap_or(field) {
@@ -354,9 +404,15 @@ impl RunConfig {
             }
             inputs.insert(field.clone(), json!({"kind": kind, "sha256": sha256}));
         }
-        let r = self
-            .semantic_config(base, &inputs)
-            .map_err(|e| format!("config_error: {e}"))?;
+        let (r, setup) = (|| {
+            let (provider, nominal_lead) = provider_of(self, base)?;
+            let plans = plan_roles(self, &provider.catalog)?;
+            let pools = pool_universe_of(self, &plans)?;
+            let setup = RunSetup { provider, nominal_lead, plans, pools };
+            let r = self.semantic_config(engines, &setup, &inputs)?;
+            Ok((r, setup))
+        })()
+        .map_err(|e: String| format!("config_error: {e}"))?;
         let mut env = json!({
             "environment": r["environment"], "lifecycle": r["lifecycle"],
             "network": r["network"], "provider": r["provider"],
@@ -364,20 +420,21 @@ impl RunConfig {
         if let Some(pricing) = r.get("pricing") {
             env["pricing"] = pricing.clone();
         }
-        Ok(Resolved {
+        let ids = Resolved {
             run_id: id(&r.to_string()),
             env_id: id(&env.to_string()),
             candidate_id: id(&r["candidate"].to_string()),
             inputs,
             r,
-        })
+        };
+        Ok((ids, setup))
     }
 
     fn shadowed_input(&self, field: &str) -> Result<bool, String> {
         let Some(key) = field.strip_prefix("engine.") else {
             return Ok(false);
         };
-        if !matches!(key, "hardware" | "hardware_file" | "spec" | "systems") {
+        if !matches!(key, "hardware" | "spec" | "systems") {
             return Ok(false);
         }
         Ok(self.candidate.roles()?.iter().all(|(role, _)| {
@@ -387,7 +444,7 @@ impl RunConfig {
                 Role::Aggregated => None,
             };
             pins.is_some_and(|pins| match key {
-                "hardware" | "hardware_file" => pins.hardware.is_some(),
+                "hardware" => pins.hardware.is_some(),
                 "spec" => pins.spec.is_some(),
                 _ => pins.systems.is_some(),
             })
@@ -396,12 +453,12 @@ impl RunConfig {
 
     fn semantic_config(
         &self,
-        base: &Path,
+        engines: &BTreeMap<Role, RoleEngine>,
+        setup: &RunSetup,
         inputs: &BTreeMap<String, Json>,
     ) -> Result<Json, String> {
-        let (provider, _) = provider_of(self, base)?;
-        let plans = plan_roles(self, &provider.catalog)?;
-        let mut pools: Vec<_> = pool_universe_of(self, &plans)?
+        let plans = &setup.plans;
+        let mut pools: Vec<_> = setup.pools
             .iter()
             .map(ToString::to_string)
             .collect();
@@ -410,27 +467,16 @@ impl RunConfig {
         let mut candidate_roles = serde_json::Map::new();
         let mut specs = serde_json::Map::new();
         let mut spec_labels = serde_json::Map::new();
-        for plan in &plans {
+        for plan in plans {
             let role = plan.role.to_string();
-            let engine = self.engine.for_role(plan.role)?;
+            let engine = &engines[&plan.role];
             let input = |key: &str| {
                 inputs
                     .get(&format!("engine.{role}.{key}"))
                     .or_else(|| inputs.get(&format!("engine.{key}")))
             };
-            let role_hardware = match plan.role {
-                Role::Prefill => self.engine.prefill.as_ref(),
-                Role::Decode => self.engine.decode.as_ref(),
-                Role::Aggregated => None,
-            }
-            .is_some_and(|pins| pins.hardware.is_some());
-            let hardware_file = if role_hardware {
-                inputs.get(&format!("engine.{role}.hardware_file"))
-            } else {
-                inputs.get("engine.hardware_file")
-            };
-            let hardware = match hardware_file {
-                Some(file) => json!({"file": file}),
+            let hardware = match engine.hardware_ref {
+                Some(field) => json!({"file": inputs[field]}),
                 None if engine.hardware == "auto" => json!({"auto": true}),
                 None => json!({"catalog": engine.hardware}),
             };
@@ -445,29 +491,18 @@ impl RunConfig {
             }
             engine_roles.insert(role.clone(), resolved_engine);
             let rc = &plan.cfg;
-            let mut mix = rc.market_mix.clone().unwrap_or_else(|| {
-                vec![
-                    MarketEntry {
-                        slot: "active".into(),
-                        market: "spot".into(),
-                        reservation: None,
-                        count: plan.n_spot,
-                    },
-                    MarketEntry {
-                        slot: "active".into(),
-                        market: "on_demand".into(),
-                        reservation: None,
-                        count: plan.n_inst - plan.n_spot,
-                    },
-                    MarketEntry {
-                        slot: "standby".into(),
-                        market: rc.standby_market.as_deref().unwrap_or("spot").into(),
-                        reservation: None,
-                        count: rc.standby,
-                    },
-                ]
-            });
-            mix.retain(|entry| entry.count != 0);
+            let mut mix: Vec<_> = plan.market_mix
+                .as_ref()
+                .map_err(Clone::clone)?
+                .iter()
+                .filter(|(_, _, count)| *count != 0)
+                .map(|&(standby, market, count)| MarketEntry {
+                    slot: if standby { "standby" } else { "active" }.into(),
+                    market: market.to_string(),
+                    reservation: None,
+                    count,
+                })
+                .collect();
             mix.sort_by(|a, b| {
                 (&a.slot, &a.market, &a.reservation).cmp(&(&b.slot, &b.market, &b.reservation))
             });
@@ -762,12 +797,10 @@ fn number_or(value: Option<&Value>, default: &str, field: &str) -> Result<Json, 
 /// Resolve the identity of a v3 config, or report the legacy v2 hashes and input snapshot.
 pub fn identify(text: &str, base: &Path, cache: &mut ContentCache) -> Result<Resolved, String> {
     let raw: Value = toml::from_str(text).map_err(|e| format!("config_error: {e}"))?;
-    if raw.get("schema").and_then(Value::as_str) == Some("run.v3") {
-        return parse_v3(raw)
-            .map_err(|e| format!("config_error: {e}"))?
-            .resolve_cached(base, cache);
-    }
-    let cfg = RunConfig::from_toml_str(text)?;
+    let (cfg, raw, engines) = RunConfig::parse_raw(text, raw)?;
+    let Some(raw) = raw else {
+        return cfg.resolve_v3(base, &engines, cache).map(|(ids, _)| ids);
+    };
     let mut input_copy = raw.clone();
     let mut inputs = BTreeMap::new();
     for (field, kind) in input_fields(&raw) {
@@ -781,21 +814,11 @@ pub fn identify(text: &str, base: &Path, cache: &mut ContentCache) -> Result<Res
             inputs.insert(field, json!({"kind": kind, "sha256": sha256}));
         }
     }
-    let env: Table = ["environment", "lifecycle", "network", "provider"]
-        .into_iter()
-        .map(|key| {
-            (
-                key.into(),
-                raw.get(key)
-                    .cloned()
-                    .unwrap_or_else(|| Value::Table(Table::new())),
-            )
-        })
-        .collect();
+    let (run_id, env_id, candidate_id) = legacy_ids(&raw);
     Ok(Resolved {
-        run_id: id(&canonical_json(&raw)),
-        candidate_id: candidate_id(&raw),
-        env_id: id(&canonical_json(&Value::Table(env))),
+        run_id,
+        candidate_id,
+        env_id,
         inputs,
         r: serde_json::from_str(&canonical_json(&raw)).map_err(|e| e.to_string())?,
     })

@@ -10,13 +10,24 @@ pub fn kv_capacity_bytes(model: &ModelSpec, kv_blocks: u64, block_size: u32) -> 
     kv_blocks * model.kv_block_bytes(block_size)
 }
 
-pub(super) fn load_model(path: &Path) -> Result<ModelSpec, String> {
+pub(crate) fn load_model(path: &Path) -> Result<ModelSpec, String> {
     let model: ModelSpec = toml::from_str(
         &std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?,
     )
     .map_err(|e| format!("{}: {e}", path.display()))?;
     model.validate()?;
     Ok(model)
+}
+
+pub(crate) fn size_scheduler(
+    mut scheduler: SchedulerConfig,
+    model: &ModelSpec,
+    kv_blocks: u64,
+) -> SchedulerConfig {
+    scheduler.block_size = blocks::hashing_block_size(scheduler.block_size);
+    scheduler.max_model_len = Some(model.max_seq_len);
+    scheduler.kv_cache_capacity = kv_capacity_bytes(model, kv_blocks, scheduler.block_size);
+    scheduler
 }
 
 /// IL hardware catalog name of a provider-catalog GPU (an AIC system name).
