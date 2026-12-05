@@ -46,7 +46,7 @@ SpotLab is a CPU-only, trace-driven simulator. It answers: *what does it really 
 - **Cleanup pass complete:** `docs/design/cleanup.md` (waves R/P/X/M, bugs B1–B8). Its last section lists the PP seams the reviews raised.
 - **PP design v6 approved** after five adversarial rounds: `docs/design/pp.md`, reviews in `docs/design/reviews/`.
 - **PP package 1** (node ownership, member placement) and **PP package 2** (replica membership, `vllm_restart` baseline, `outputs.v2` for configured PP roles). Each went through review and fix rounds and passed the full gate.
-- **PP1 byte-identity guard:** `tools/goldens/pp1_reference.py check tools/goldens/pp1_reference.json`, base `14a890f`. It covers 16 CLI fixtures at three output levels plus 18 planner TOMLs and IDs. Run it on Colab with `$BURST_ENV/venv/bin/python` after building `bin/spotlab-run`. A template script is in the orchestrator scratchpad as `refcheck.sh`: set the env, link aisim, build, then check.
+- **PP1 byte-identity guard:** `tools/goldens/pp1_reference.py check tools/goldens/pp1_reference.json`, base `b6f6362` (recaptured for the legacy vLLM fixes, docs/design/reviews/legacy-vllm-fixes.md; was `14a890f`). It covers 16 CLI fixtures at three output levels plus 18 planner TOMLs and IDs. Run it on Colab with `$BURST_ENV/venv/bin/python` after building `bin/spotlab-run`. A template script is in the orchestrator scratchpad as `refcheck.sh`: set the env, link aisim, build, then check.
 - **Owner decisions (8626fd5, in AGENTS.md and pp.md):**
   - Recovery strategies are compared options: (a) full-size restart; (b) SpotServe role-wide, labeled as a research system; (c) restart smaller on survivors, a stock-vLLM mechanism.
   - Mixed shapes in a role are allowed only transiently after recovery.
