@@ -102,6 +102,9 @@ class ILModel:
     attn_weight_bytes: float = 0.0
     # All-layer bytes for one token stored on one rank, for full-context MLA models.
     mla_kv_bytes_per_stored_token: Optional[float] = None
+    # Decoder layers (sum of the IL TOML's [[layers]] counts) and hidden width; PP stage layout.
+    n_layers: int = 0
+    hidden_dim: int = 0
 
     def mla_kv_bytes_per_token_per_rank(self, dcp: int = 1) -> float:
         """Average rank-local bytes per logical token across a complete DCP stripe.
@@ -159,7 +162,7 @@ def load_il_model(path: Path) -> ILModel:
             if "heads" in layer:
                 heads.append(int(layer["heads"]))
     return ILModel(d.get("name", Path(path).stem), int(d["max_seq_len"]), wb, heads, kvh, experts, kvl, other,
-                   attn_wb, mla_kv)
+                   attn_wb, mla_kv, sum(int(layer.get("count", 1)) for layer in layers), hidden)
 
 
 def il_gpus_per_node(root: Path, il_hw: str) -> Optional[int]:

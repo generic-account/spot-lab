@@ -35,6 +35,19 @@ class MarketCounts:
         return cls({("active", "on_demand"): instances - spot, ("active", "spot"): spot,
                     ("standby", standby_market): standby})
 
+    @classmethod
+    def from_groups(cls, instances: int, width: int, spot_fraction: float, standby: int,
+                    standby_market: str = "spot") -> "MarketCounts":
+        """PP counts (pp.md §7): round the spot fraction on replicas (groups of ``width``
+        instances), then multiply by the width. Standby counts are physical instances."""
+        spot = realized_spot(instances // width, spot_fraction) * width
+        return cls({("active", "on_demand"): instances - spot, ("active", "spot"): spot,
+                    ("standby", standby_market): standby})
+
+    def whole_groups(self, width: int) -> bool:
+        """Every active market count forms whole groups of ``width`` instances."""
+        return all(self.count("active", m) % width == 0 for m in self.markets("active"))
+
     def count(self, slot: str, market: str) -> int:
         return self.counts.get((slot, market), 0)
 
@@ -84,8 +97,30 @@ class RoleLayout:
         return cls(tp, ep, pp, rpi)
 
     @classmethod
+    def pp_group(cls, tp: int, ep: int, pp: int) -> "RoleLayout":
+        """A configured PP replica (pp.md §7): P member instances, one stage each with TP equal to
+        the instance's GPUs, one replica per placement group (the allocation unit)."""
+        return cls(tp, ep, pp, 1, pp)
+
+    @property
+    def is_pp(self) -> bool:
+        """Multi-member layout (a configured PP role at width > 1)."""
+        return self.instances_per_replica > 1
+
+    def spot_instances(self, instances: int, spot_fraction: float) -> int:
+        """Spot active instances of ``instances`` in whole allocation units: the half-away rounding
+        applies to replicas (PP groups), then counts are multiplied by P (pp.md §7 Counts). A
+        single-member layout keeps the per-instance rule."""
+        if not self.is_pp:
+            return realized_spot(instances, spot_fraction)
+        return realized_spot(instances // self.instances_per_replica, spot_fraction) * self.instances_per_replica
+
+    @classmethod
     def from_role(cls, role: dict, gpus: int | None = None, *, rpi: int | None = None) -> "RoleLayout":
-        """Read packing from a saved role, honoring the historical override."""
+        """Read packing from a saved role, honoring the historical override. A role configured
+        for PP (``multi_instance = "pp"``) at width > 1 is one placement group per replica."""
+        if role.get("multi_instance") == "pp" and int(role.get("pp", 1)) > 1:
+            return cls.pp_group(int(role.get("tp", 1)), int(role.get("ep", 1)), int(role["pp"]))
         if rpi is None and role.get("replicas_per_instance"):
             rpi = int(role["replicas_per_instance"])
         return cls.on_instance(int(role.get("tp", 1)), int(role.get("ep", 1)), int(role.get("pp", 1)), gpus, rpi)

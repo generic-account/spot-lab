@@ -17,7 +17,8 @@ from ..feasibility import VLLM_DEFAULT, Context, RoleChoice, RoleResult, check_p
 from ..ids import canonical_json, id_of
 from ..layout import MarketCounts
 from ..legacy_pricing import legacy_ineligibility, read_provider
-from .common import MIGRATION_MODES, MIGRATION_PARAMS, OPF_PARAMS, POLICY_PARAMS, Options, PlanError, REPLACE_AT, REPLACE_AT_POLICIES, _as_list, resolve
+from .common import (MIGRATION_MODES, MIGRATION_PARAMS, OPF_PARAMS, POLICY_PARAMS, PP_PARAMS, PP_POLICIES, PP_RELOAD,
+                     Options, PlanError, REPLACE_AT, REPLACE_AT_POLICIES, _as_list, resolve)
 
 
 # ------------------------------------------------------------------------------ candidates
@@ -180,6 +181,10 @@ def _migration_axes(search: dict, roles: List[str], params=MIGRATION_PARAMS) -> 
                 ok = v == "inf" or (isinstance(v, int) and not isinstance(v, bool) and v >= 1)
             elif k == "migration_mode":
                 ok = v in MIGRATION_MODES
+            elif k == "pp_reload":
+                ok = v in PP_RELOAD
+            elif k == "pp_local_reload_gbps":
+                ok = type(v) in (int, float) and math.isfinite(v) and v > 0
             elif k == "p_finish":
                 ok = isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= v <= 1.0
             elif k in ("replan_s", "lambda"):  # replan_s > 0, lambda >= 0; "inf" (or inf) allowed
@@ -191,7 +196,8 @@ def _migration_axes(search: dict, roles: List[str], params=MIGRATION_PARAMS) -> 
                 raise PlanError(f"{k} {v!r}: invalid value")
         # Infinity travels as "inf" (candidate keys hold finite numbers only; run.v2 reads both).
         axes[k] = ["inf" if v == "inf" or (isinstance(v, float) and math.isinf(v)) else
-                   float(v) if k in ("migration_setup_s", "safety_s", "p_finish", "replan_s", "lambda", *OPF_PARAMS[1:-1]) else v
+                   float(v) if k in ("migration_setup_s", "safety_s", "p_finish", "replan_s", "lambda", *OPF_PARAMS[1:-1],
+                                     "pp_detect_s", "pp_restart_s", "pp_local_reload_gbps") else v
                    for v in vals]
     return axes
 
@@ -199,7 +205,7 @@ def _migration_axes(search: dict, roles: List[str], params=MIGRATION_PARAMS) -> 
 def _policy_tables(search: dict, roles: List[str], *, availability: bool = False) -> List[dict]:
     """Expand each policy over only the candidate-level axes it reads."""
     ras = _replace_ats(search, roles)
-    axes = _migration_axes(search, roles, MIGRATION_PARAMS + OPF_PARAMS)
+    axes = _migration_axes(search, roles, MIGRATION_PARAMS + OPF_PARAMS + PP_PARAMS)
     opf_enabled = availability or any(k in axes for k in OPF_PARAMS)
     out = []
     for pol in _policies(search, roles):
@@ -213,6 +219,16 @@ def _policy_tables(search: dict, roles: List[str], *, availability: bool = False
         for t in base:
             for combo in itertools.product(*(axes[k] for k in names)):
                 out.append(dict(t, policy_params=dict(zip(names, combo))))
+    return out
+
+
+def pp_policy_reasons(pol: dict, rcs: Dict[str, RoleChoice]) -> List[str]:
+    """Candidate-level PP engine/policy rules (Rust RunConfig::validate_engines): a configured
+    PP role needs a PP-capable policy (vllm_restart); PP restart parameters need a PP role."""
+    out = [f"{r}:pp_policy:{pol['policy']}" for r, rc in rcs.items()
+           if rc.is_pp and pol["policy"] not in PP_POLICIES]
+    if not any(rc.is_pp for rc in rcs.values()) and set(pol.get("policy_params") or {}) & set(PP_PARAMS):
+        out.append("policy:pp_params_without_pp_role")
     return out
 
 
@@ -305,6 +321,10 @@ def shape_table(spec: dict, ctx: Context) -> Tuple[List[S3.Shape], List[str]]:
     variants = S3.variant_names(spec, ctx.model_entry)
     profiles = S3.as_list(spec["search"].get("concurrency", [VLLM_DEFAULT]))
     shapes = S3.enumerate_shapes(spec, ctx, variants, profiles)
+    roles = [r for r in S3.ROLES if r in spec["search"]]
+    if any(s.rc.is_pp for s in shapes) and not any(
+            t["policy"] in PP_POLICIES for t in _policy_tables(spec["search"], roles, availability=_availability_configured(spec))):
+        raise PlanError(f"PP shapes need a PP-capable policy in the spec ({list(PP_POLICIES)})")
     provider = read_provider(ctx.provider_path or ctx.root / spec["provider"])
     reason = legacy_ineligibility(spec, provider)
     if reason is None and not S3.equal_hazard_ratio(spec):
@@ -318,7 +338,7 @@ def shape_table(spec: dict, ctx: Context) -> Tuple[List[S3.Shape], List[str]]:
 def _v3_role_choice(sh: S3.Shape, replicas: int, sf: float, standby: int) -> RoleChoice:
     r = sh.rc
     return RoleChoice(r.role, r.instance_type, r.tp, r.ep, r.pp, int(replicas), float(sf), int(standby),
-                      r.dp_attention, r.variant, r.scheduler_profile, r.spec)
+                      r.dp_attention, r.variant, r.scheduler_profile, r.spec, r.multi_instance)
 
 
 def market_mix_choices(role, config):
@@ -403,11 +423,14 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
         reasons += [f"{r}:dominated_by:{sh.dominated_by}" for r, sh in shs.items() if sh.dominated_by]
         if ratio is not None:
             reasons += check_pair(rcs["prefill"], rcs["decode"], rr["prefill"], rr["decode"])
+        reasons += [f"{r}:pp_market_mix_not_whole_groups" for r, markets in explicit.items()
+                    if rcs[r].is_pp and not markets.whole_groups(rcs[r].pp)]
         first = next(iter(rcs.values()))
         cx = S3.candidate_extra(first.variant, first.scheduler_profile, entry)
         ex = {"variant": first.variant, "scheduler_profile": first.scheduler_profile or VLLM_DEFAULT,
               **{f"{r}_shape_key": sh.key for r, sh in shs.items()}, **extra}
         for pol in policies:
+            pr = pp_policy_reasons(pol, rcs)
             table = dict(pol, **cx)
             for r, rc in rcs.items():
                 table[r] = rc.table()
@@ -418,8 +441,8 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
             if ratio is not None:
                 table["pd_ratio"] = ratio
             sc = scope
-            out.append(Candidate(id_of(_id_table(table, rcs)), table, dict(rcs), dict(rr), not reasons,
-                                 list(reasons), sc, dict(ex)))
+            out.append(Candidate(id_of(_id_table(table, rcs)), table, dict(rcs), dict(rr), not (reasons or pr),
+                                 list(reasons) + pr, sc, dict(ex)))
 
     if not headroom:
         if roles == ["aggregated"]:
@@ -458,14 +481,20 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
                 continue
             n_min = {k: int(v) for k, v in u["n_min"].items()}
             layout = sh.result.layout
-            for sc in S3.fleet_grid(n_min, heads, int(s["max_instances"])):
-                for spot in S3.spot_counts(sc.n, n_min.values(), S3.as_list(s.get("spot_fraction", [0.0])),
-                                           S3.as_list(s.get("on_demand_base", []))):
+            # Sizes are allocation units (instances, or PP groups of w = P instances; pp.md §7).
+            w = layout.instances_per_replica
+            max_units = int(s["max_instances"]) // w
+            for sc in S3.fleet_grid(n_min, heads, max_units):
+                n_inst = sc.n * w
+                for spot in S3.role_spot_counts(layout, n_inst, [v * w for v in n_min.values()],
+                                                S3.as_list(s.get("spot_fraction", [0.0])),
+                                                S3.as_list(s.get("on_demand_base", []))):
                     for sb in S3.as_list(s.get("standby", [0])):
-                        rc = _v3_role_choice(sh, layout.replicas_for_instances(sc.n), S3.spot_fraction_of(spot, sc.n), sb)
+                        rc = _v3_role_choice(sh, layout.replicas_for_instances(n_inst),
+                                             S3.spot_fraction_of(spot, n_inst), sb)
                         ex = {"unit_key": sh.key, "fleet_n": sc.n, "headroom_labels": ";".join(sc.labels),
                               "aggregated_spot_count": spot,
-                              "n_min_at_max": any(v == int(s["max_instances"]) for v in n_min.values()),
+                              "n_min_at_max": any(v == max_units for v in n_min.values()),
                               **{f"n_min_{k}": v for k, v in sorted(n_min.items())}}
                         make({"aggregated": rc}, {"aggregated": sh}, None, "headline" if sc.headline_only else "all", ex)
     else:
@@ -487,23 +516,23 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
                     continue
                 k_min = {k: int(v) for k, v in u["n_min"].items()}
                 lp, ld = p.result.layout, d.result.layout
-                a, b, up, ud = S3.pd_units(lp, ld, ratio)
+                inc_p, inc_d = S3.pd_increment(lp, ld, ratio)
                 for sc in S3.fleet_grid(k_min, heads, 10 ** 9):
-                    n_p, n_d = sc.n * a * up, sc.n * b * ud
+                    n_p, n_d = sc.n * inc_p, sc.n * inc_d
                     if n_p > int(ps["max_instances"]) or n_d > int(ds["max_instances"]):
                         continue
-                    min_p = [km * a * up for km in k_min.values()]
-                    min_d = [km * b * ud for km in k_min.values()]
+                    min_p = [km * inc_p for km in k_min.values()]
+                    min_d = [km * inc_d for km in k_min.values()]
                     sfp, sfd = S3.as_list(ps.get("spot_fraction", [0.0])), S3.as_list(ds.get("spot_fraction", [0.0]))
                     odp, odd = S3.as_list(ps.get("on_demand_base", [])), S3.as_list(ds.get("on_demand_base", []))
                     if coupling == "same":
-                        pairs = {(S3.realized_spot(n_p, f), S3.realized_spot(n_d, f)) for f in sfp}
+                        pairs = {(lp.spot_instances(n_p, f), ld.spot_instances(n_d, f)) for f in sfp}
                         if "n_min" in odp or "n_min" in odd:
                             pairs |= {(n_p - mp, n_d - md) for mp, md in zip(min_p, min_d) if mp <= n_p and md <= n_d}
                         spot_pairs = sorted(pairs)
                     else:
-                        spot_pairs = list(itertools.product(S3.spot_counts(n_p, min_p, sfp, odp),
-                                                            S3.spot_counts(n_d, min_d, sfd, odd)))
+                        spot_pairs = list(itertools.product(S3.role_spot_counts(lp, n_p, min_p, sfp, odp),
+                                                            S3.role_spot_counts(ld, n_d, min_d, sfd, odd)))
                     for (sp, sd), sbp, sbd in itertools.product(spot_pairs, S3.as_list(ps.get("standby", [0])),
                                                                 S3.as_list(ds.get("standby", [0]))):
                         pc = _v3_role_choice(p, lp.replicas_for_instances(n_p), S3.spot_fraction_of(sp, n_p), sbp)
@@ -527,6 +556,8 @@ def _engine_signature(c: Candidate) -> str:
         eng[r] = {"variant": rc.variant, "profile": rc.scheduler_profile,
                   **{k: d.get(k) for k in ("max_num_seqs", "max_num_batched_tokens", "kv_blocks", "il_hardware",
                                            "spec_sha") if d.get(k) is not None}}
+        if rc.is_pp and c.results[r].pp is not None:  # PP identity: the resolved layout (pp.md §7)
+            eng[r]["pp_layout"] = c.results[r].pp.signature()
     return canonical_json({"table": c.table, "engine": eng})
 
 

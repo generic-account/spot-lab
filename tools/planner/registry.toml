@@ -14,6 +14,11 @@
 #   arch           = AISim model family; EAGLE-3 is priceable for "LLAMA" only
 #   eagle3_draft   = EAGLE-3 draft checkpoint id; eagle3_draft_config = its config.json
 #                    (relative to the data root), for the drafter's KV and weights
+#   Pipeline parallelism (docs/design/pp.md §4; tools/planner/pp.py), optional table `pp`:
+#   pp = { vocab_size, tie_word_embeddings = false, embedding_precision = "bf16" }: the stage
+#                    layout inputs the IL TOML lacks (embedding on stage 0, lm_head on the last
+#                    stage). A model without it is rejected for PP widths > 1
+#                    (pp_layout_inputs_missing). Same for every variant of the model.
 
 [models."llama-3.1-8b"]
 coverage_label = "llama3.1-8b"
@@ -24,6 +29,7 @@ lifecycle_key = "llama3_8b_bf16_tp1"
 arch = "LLAMA"
 eagle3_draft = "yuhuili/EAGLE3-LLaMA3.1-Instruct-8B"
 eagle3_draft_config = "data/vendor/eagle3/llama3.1-8b-eagle3.config.json"
+pp = { vocab_size = 128256, tie_word_embeddings = false, embedding_precision = "bf16" }   # HF config: vocab 128256, untied
 
 [models."llama-3.1-70b"]
 coverage_label = "llama3.1-70b"
@@ -33,6 +39,7 @@ family = "dense"
 lifecycle_key = "llama3_70b_bf16_tp8"
 arch = "LLAMA"
 default_variant = "bf16"
+pp = { vocab_size = 128256, tie_word_embeddings = false, embedding_precision = "bf16" }   # HF config: vocab 128256, untied; BF16 embeddings in every variant
 
 # Engine variants (experiment.v3 [search].variant; docs/design/search-v3.md §3.3). Each variant
 # applies to every role of a candidate. kv_dtype: vLLM v0.32.0 `--kv-cache-dtype auto` for the
@@ -94,6 +101,7 @@ precision = { fp8 = "checkpoint" }
 family = "moe"
 arch = "MOE"
 lifecycle_key = "qwen3_235b_a22b_fp8_tp8"
+pp = { vocab_size = 151936, tie_word_embeddings = false, embedding_precision = "bf16" }   # HF config: vocab 151936, untied; BF16 embeddings (the IL TOML lumps them into the FP8 stream)
 
 [models."dsv4-flash-fp8"]
 coverage_label = "dsv4-flash-fp8"

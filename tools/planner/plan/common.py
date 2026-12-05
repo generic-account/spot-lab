@@ -44,8 +44,14 @@ _MIGRATION_BASE = MIGRATION_PARAMS[:5]
 _HYBRID_BASE = tuple(k for k in _MIGRATION_BASE if k != "max_concurrent_migrations_per_source")
 OPF_PARAMS = ("rebalance", "rebalance_probe_s", "rebalance_cooldown_s", "rebalance_budget_frac",
               "rebalance_drain_timeout_s", "od_fallback")
+# PP restart parameters (run [policy], pp.md §6.4/§9; Rust PolicySection): read by vllm_restart,
+# the only policy that supports configured PP roles today.
+PP_POLICIES = ("vllm_restart",)
+PP_PARAMS = ("pp_detect_s", "pp_restart_s", "pp_reload", "pp_local_reload_gbps")
+PP_RELOAD = ("local_survivors", "remote_all")
 POLICY_PARAMS = {
     "overprovision_fallback": OPF_PARAMS,
+    "vllm_restart": PP_PARAMS,
     "migrate_all": _MIGRATION_BASE,
     "jit_hybrid": _HYBRID_BASE + ("replan_s",),
     "admission_hybrid": _HYBRID_BASE + ("replan_s", "lambda"),
@@ -131,8 +137,7 @@ def load_spec(path: Path, root: Optional[Path] = None) -> dict:
         raise PlanError("[environment] is required unless modes = ['failure_free']")
     if failure and "long_horizon" in modes and "long_horizon" not in spec["runs"]:
         raise PlanError("[runs].long_horizon thresholds are required for long_horizon runs")
-    if spec["search"].get("multi_instance", "none") != "none":
-        raise PlanError("multi_instance != 'none' is DEFER (arch §8.8)")
+    _check_multi_instance(spec, path)
     if (spec["search"].get("_drop_opf_without_standby")
             and (spec.get("environment", {}).get("unavailable") or {}).get("params")):
         raise PlanError("_drop_opf_without_standby is incompatible with environment.unavailable.params")
@@ -141,6 +146,28 @@ def load_spec(path: Path, root: Optional[Path] = None) -> dict:
         if v not in ("none", "full"):
             raise PlanError(f"artifacts.{k} = {v!r}: spotlab-run supports only 'none' | 'full'")
     return spec
+
+
+def _check_multi_instance(spec: dict, path) -> None:
+    """[search].multi_instance (pp.md §7): "none" (default; a per-role width > 1 stays a
+    `pp_deferred` rejection, as before) or "pp" (experiment.v3 only): every requested width
+    P > 1 of a role's `pp` axis (omitted = [1]; "all" = 1..layer count) is a configured PP
+    shape. Width 1 stays the legacy single-instance shape."""
+    search = spec["search"]
+    mi = search.get("multi_instance", "none")
+    if mi not in ("none", "pp"):
+        raise PlanError(f"{path}: [search].multi_instance {mi!r}: 'none' or 'pp'")
+    roles = [r for r in S3.ROLES if r in search]
+    for r in roles:
+        v = search[r].get("pp", [1])
+        if v == "all":
+            if mi != "pp":
+                raise PlanError(f"{path}: [search.{r}].pp = 'all' needs multi_instance = 'pp'")
+            continue
+        if mi == "pp" and not all(isinstance(x, int) and not isinstance(x, bool) and x >= 1 for x in _as_list(v)):
+            raise PlanError(f"{path}: [search.{r}].pp: a list of positive integers or 'all'")
+    if mi == "pp" and not spec.get("_v3"):
+        raise PlanError(f"{path}: multi_instance = 'pp' needs schema experiment.v3")
 
 
 def _find(p: str, bases) -> Path:

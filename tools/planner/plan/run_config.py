@@ -56,7 +56,7 @@ def weight_load_s(nw: dict, role: dict, itype: Optional[dict], weight_bytes: flo
     "streaming": k fetches of the bytes, each at min(per-client/k, single-flow x streams,
     aggregate/k, D/k); "download_then_deser": one fetch at min(per-client, single-flow x streams,
     aggregate), then k * bytes / D. Network terms x transport_efficiency; deser is not.
-    Each member loads a full model today, since planned replicas have one member."""
+    A legacy member loads the full model; a PP member its stage (`_member_weight_bytes`)."""
     if weight_bytes <= 0:
         return 0.0
     gb = weight_bytes * 8.0 / 1e9  # Gbit
@@ -92,6 +92,16 @@ def weight_load_s(nw: dict, role: dict, itype: Optional[dict], weight_bytes: flo
     return gb / rate
 
 
+def _member_weight_bytes(cfg: dict, role: Optional[str], weight_bytes: float) -> float:
+    """Bytes one member instance of ``role`` loads: a configured PP role's largest stage (all its
+    TP ranks, from `[roles.<role>.pp]`), else the whole model."""
+    pp = ((cfg.get("roles") or {}).get(role) or {}).get("pp") if role else None
+    if not pp:
+        return weight_bytes
+    tp = int((cfg.get("candidate") or {}).get(role, {}).get("tp", 1))
+    return float(max(pp["expect"]["weight_bytes_per_rank"])) * tp
+
+
 def replace_delay_s(cfg: dict, weight_bytes: float) -> float:
     """APPROXIMATION for reference statistics: seconds a killed slot stays empty = pending + boot
     + weight load (`weight_load_s`, uncontended; the slowest role's instance) + init, minus the
@@ -101,9 +111,11 @@ def replace_delay_s(cfg: dict, weight_bytes: float) -> float:
     lc = dict(RUN_LIFECYCLE_DEFAULTS, **{k: v for k, v in (cfg.get("lifecycle") or {}).items() if k in RUN_LIFECYCLE_DEFAULTS})
     nw = cfg.get("network") or {}
     cand = cfg.get("candidate") or {}
-    roles = [cand[r] for r in ("aggregated", "prefill", "decode") if isinstance(cand.get(r), dict)] or [{}]
+    names = [r for r in ("aggregated", "prefill", "decode") if isinstance(cand.get(r), dict)]
+    roles = [cand[r] for r in names] or [{}]
     types = _provider_types(cfg) if any("instance_type" in r for r in roles) else {}
-    load = max(weight_load_s(nw, r, types.get(r.get("instance_type")), weight_bytes) for r in roles)
+    load = max(weight_load_s(nw, r, types.get(r.get("instance_type")), _member_weight_bytes(cfg, n, weight_bytes))
+               for n, r in zip(names or [None], roles))
     d = float(lc["pending_s"]) + float(lc["boot_s"]) + load + float(lc["init_s"])
     if cand.get("replace_at") == "notice":
         d = max(0.0, d - notice_lead_s(cfg))
@@ -227,7 +239,8 @@ def _role_engine(spec: dict, cand: Candidate, role: str, opts: Options) -> dict:
     d = cand.results[role].derived
     e = {
         "hardware": d["il_hardware"],
-        "kv_blocks": int(d["kv_blocks"]),
+        # A configured PP role always takes its layout's tightest-stage count (= expect.kv_blocks).
+        "kv_blocks": int(cand.results[role].pp.kv_blocks if cand.roles[role].is_pp else d["kv_blocks"]),
         "scheduler": scheduler_section(spec["timing"], int(spec["timing"].get("kv_block_size", 16)), d,
                                        bool(spec.get("_v3"))),
     }
@@ -359,6 +372,14 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
     # Speculative decoding: run.v2 `[roles.<role>.spec]` (specdec §3.1).
     entry = C.load_registry()["models"][spec["model"]]
     roles = {r: {"spec": SP.role_table(spec, entry, rc.spec)} for r, rc in cand.roles.items() if rc.spec != "off"}
+    # Configured PP roles: `[roles.<role>.pp]`, the stage layout inputs and the planner's resolved
+    # values that spotlab-run recomputes and must match (docs/schemas.md §5, pp.md §6.1).
+    for r, rc in cand.roles.items():
+        if rc.is_pp:
+            pl = cand.results[r].pp
+            if pl is None:
+                raise PlanError(f"{cand.key} {r}: configured PP role without a resolved stage layout")
+            roles.setdefault(r, {})["pp"] = pl.table()
     if roles:
         cfg["roles"] = roles
     return cfg
