@@ -3581,6 +3581,16 @@ impl Engine {
         }
     }
 
+    /// SPOTLAB: PP. Whether any live pipelined worker has a submitted batch
+    /// still in flight (e.g. a cancelled request's, A5): its stage events
+    /// must run to retirement before the run may end.
+    pub fn pp_batches_in_flight(&self) -> bool {
+        self.topology
+            .pools
+            .iter()
+            .any(|p| p.live().any(|w| w.pp.as_ref().is_some_and(|pp| pp.in_flight() > 0)))
+    }
+
     pub fn pp_batch_pending(&self) -> bool {
         !self.pp_batch_starts.is_empty()
     }

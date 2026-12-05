@@ -23,7 +23,11 @@
 //!   stops at the first request failing the KV gate.
 //! * Prefix hashes publish at schedule time (§3.3 A4), as vLLM's
 //!   `allocate_slots` caches full blocks up to the scheduled frontier; hits
-//!   are capped at `num_tokens − 1`, block-aligned. A later batch reads them
+//!   are capped at `num_tokens − 1`, block-aligned. As vLLM's request block
+//!   hasher covers generated tokens too, every full block of prompt plus
+//!   delivered output is hashed (output blocks with a per-request synthetic
+//!   hash): freed full output blocks join the LRU tail instead of being
+//!   reused first, and a preempted request can hit its own output blocks. A later batch reads them
 //!   only after the earlier batch wrote them, since every stage runs batches
 //!   in FIFO order; a fenced worker discards its whole KV.
 //! * Cancellation frees the blocks at once (§3.3 A5); in-flight entries
@@ -85,6 +89,13 @@ pub struct PpRetired {
     pub progress: Vec<(String, bool, u32, u32, u32)>,
 }
 
+fn splitmix64(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 fn key(r: &Request) -> (String, u32) {
     (r.request_id.clone(), r.submission_attempt)
 }
@@ -118,6 +129,36 @@ impl Scheduler {
             .as_ref()
             .and_then(|pp| pp.epochs.get(&key(r)).copied())
             .unwrap_or(0)
+    }
+
+    /// Extend `r`'s block hashes over every full block of its known tokens
+    /// (pp.md §3.3 A4): blocks past the workload's prompt hashes get a
+    /// deterministic per-request hash. Only for requests whose prompt is
+    /// fully hashed, with prefix caching on.
+    fn pp_extend_hashes(config: &SchedulerConfig, r: &mut Request) {
+        let bs = config.block_size.max(1);
+        if !config.enable_prefix_caching
+            || (r.prompt_block_hashes.len() as u32) < r.num_prompt_tokens / bs
+        {
+            return;
+        }
+        let want = (Self::known_tokens(r) / bs) as usize;
+        if r.prompt_block_hashes.len() >= want {
+            return;
+        }
+        let id = r
+            .request_id
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+        // Blocks already held anonymously that gain a hash stay private (off
+        // the hashed path) until the next allocation moves them onto it.
+        let held = r.kv_blocks.len();
+        let before = r.prompt_block_hashes.len();
+        r.kv_private += (held.min(want) - held.min(before)) as u32;
+        while r.prompt_block_hashes.len() < want {
+            let k = r.prompt_block_hashes.len() as u64;
+            r.prompt_block_hashes.push(splitmix64(id ^ splitmix64(k ^ 0x6f75_7470_7574)));
+        }
     }
 
     fn pp_entry(&self, r: &Request, tokens: u32) -> PpEntry {
@@ -174,6 +215,7 @@ impl Scheduler {
         // work in flight) is skipped (A2).
         let mut idx = 0;
         'running: while idx < self.running.len() && budget > 0 {
+            Self::pp_extend_hashes(&self.config, &mut self.running[idx]);
             let tokens = Self::pp_new_tokens(&self.running[idx]).min(budget).min(cap);
             if tokens == 0 {
                 idx += 1;
@@ -224,6 +266,7 @@ impl Scheduler {
             let Some(pos) = self.pp_next_waiting() else {
                 break;
             };
+            Self::pp_extend_hashes(&self.config, &mut self.waiting[pos]);
             let request = &self.waiting[pos];
             let lookup = self.kv_cache_manager.peek_prefix_cache(request);
             let known = Self::known_tokens(request);
@@ -595,6 +638,48 @@ mod tests {
             s.retire_pp_batch(b, 1.0);
         }
         assert_eq!(s.kv_cache_manager().num_free_blocks(), 100 - 3);
+    }
+
+    /// Run everything queued to completion one batch at a time; returns the batches.
+    fn drain_serial(s: &mut Scheduler, now: f64) -> Vec<Vec<PpEntry>> {
+        let mut out = Vec::new();
+        for k in 0..10_000 {
+            if s.running().is_empty() && s.waiting().is_empty() {
+                return out;
+            }
+            let b = form_submit(s, now + k as f64);
+            assert!(!b.is_empty(), "no progress");
+            s.retire_pp_batch(&b, now + k as f64 + 0.5);
+            out.push(b);
+        }
+        panic!("did not drain");
+    }
+
+    #[test]
+    fn freed_full_output_blocks_are_hashed_and_join_the_lru_tail() {
+        // pp.md §3.3 A4, gate fixture fx_output_block_lru: 6 blocks of 16.
+        let mut s = pp_scheduler(|c| c.max_num_batched_tokens = 64, 6);
+        let with = |id: &str, prompt: u32, out: u32, hashes: &[u64]| {
+            let mut r = req(id, prompt, out);
+            r.prompt_block_hashes = hashes.to_vec();
+            r
+        };
+        // V: the 32-token prefix pv (2 blocks), cached after it finishes.
+        s.add_request(with("v", 32, 1, &[1, 2]));
+        drain_serial(&mut s, 0.0);
+        // F: 1 prompt block, a full output block and a partial one. Its full
+        // output block is hashed: freed to the LRU tail, after V's blocks.
+        s.add_request(with("f", 16, 18, &[3]));
+        drain_serial(&mut s, 100.0);
+        // N takes 3 blocks: F's unhashed partial block, the never-used block,
+        // then the LRU head: V's second block.
+        s.add_request(with("n", 48, 1, &[4, 5, 6]));
+        drain_serial(&mut s, 200.0);
+        // W (pv + 1 token) hits only V's first block.
+        s.add_request(with("w", 33, 1, &[1, 2]));
+        let b = drain_serial(&mut s, 300.0);
+        assert_eq!(shape(&b[0]), vec![("w", 16, 17)]);
+        assert_eq!(s.kv_cache_manager().num_free_blocks(), 6);
     }
 
     #[test]

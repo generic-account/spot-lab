@@ -814,21 +814,22 @@ fn cli_pp2_analytic_traversal_labels_timing_and_writes_the_gate_trace() {
         .collect();
     let meta = &lines[0];
     assert_eq!(meta["kind"], "meta");
-    assert_eq!((meta["stages"].as_u64(), meta["queue_depth"].as_u64()), (Some(2), Some(2)));
-    assert_eq!(meta["max_num_batched_tokens"], 8192);
-    assert_eq!(meta["max_num_scheduled_tokens"], 8192);
-    assert!(meta["long_prefill_token_threshold"].is_u64() && meta["max_num_seqs"].is_u64());
+    assert_eq!((meta["P"].as_u64(), meta["Q"].as_u64()), (Some(2), Some(2)));
+    let budgets = &meta["budgets"];
+    assert_eq!(budgets["max_num_batched_tokens"], 8192);
+    assert_eq!(budgets["max_num_scheduled_tokens"], 8192);
+    assert!(budgets["long_prefill_token_threshold"].is_u64() && budgets["max_num_seqs"].is_u64());
     let batch = lines.iter().find(|l| l["kind"] == "batch").unwrap();
     assert!((batch["tau"].as_f64().unwrap() - 0.025).abs() < 1e-12);
-    let computes = batch["computes"].as_array().unwrap();
-    assert_eq!(computes.iter().map(|c| c["stage"].as_u64().unwrap()).collect::<Vec<_>>(), vec![0, 1]);
-    for c in computes {
-        let (s, e) = (c["start"].as_f64().unwrap(), c["end"].as_f64().unwrap());
+    let compute = batch["compute"].as_array().unwrap();
+    assert_eq!(compute.len(), 2);
+    for c in compute {
+        let (s, e) = (c[0].as_f64().unwrap(), c[1].as_f64().unwrap());
         assert!((e - s - 0.025).abs() < 1e-9, "{c}");
     }
     let req = lines.iter().find(|l| l["kind"] == "request").unwrap();
-    assert!(req["prompt_tokens"].as_u64().unwrap() > 0 && req["output_tokens"].as_u64().unwrap() > 0);
-    assert_eq!(req["token_times"].as_array().unwrap().len() as u64, req["output_tokens"].as_u64().unwrap());
+    assert!(req["prompt"].as_u64().unwrap() > 0 && req["output_target"].as_u64().unwrap() > 0);
+    assert_eq!(req["token_times"].as_array().unwrap().len() as u64, req["output_target"].as_u64().unwrap());
     if std::env::var_os("SPOTLAB_KEEP").is_none() {
         let _ = std::fs::remove_dir_all(&dir);
     }
