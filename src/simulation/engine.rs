@@ -29,7 +29,7 @@ pub type PoolId = usize;
 mod migration;
 // SPOTLAB: PP (docs/design/pp.md §3.2).
 mod pp_stage;
-pub use pp_stage::PpTiming;
+pub use pp_stage::{PpBatchRecord, PpHopRecord, PpRequestRecord, PpTiming, PpTrace};
 use pp_stage::{PpPipe, PpStart};
 pub use migration::{
     MigrationAbortReason, MigrationConfig, MigrationEvent, MigrationEventKind, MigrationMode,
@@ -1281,6 +1281,8 @@ pub struct Engine {
     worker_busy: Vec<Vec<bool>>,
     /// PP evaluations eligible after the current time's queued events.
     pp_batch_starts: VecDeque<PpStart>,
+    /// SPOTLAB: PP. Opt-in stage-event trace ([`Engine::enable_pp_trace`]).
+    pp_trace: Option<PpTrace>,
     /// Per worker: the time of its armed `PrefetchDue` event, if any.
     prefetch_armed: Vec<Vec<Option<f64>>>,
     /// Hand-off transfers started, bytes moved, and bytes skipped because
@@ -1383,6 +1385,7 @@ impl Engine {
             flow_due: None,
             worker_busy,
             pp_batch_starts: VecDeque::new(),
+            pp_trace: None,
             prefetch_armed,
             handoff_stats: HandoffStats::default(),
             reusable_kv_by_decode_worker: vec![ReusableKvStats::default(); decode_workers],

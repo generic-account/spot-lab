@@ -128,6 +128,66 @@ pub enum CudaGraphMode {
     None,
 }
 
+/// An injected analytic full-traversal time `T(b)` for a PP pool (the §8.3 gate's shared
+/// timing), used instead of the pool's pricer; each stage takes `T(b) / P`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum AnalyticTraversal {
+    /// The same `T` seconds for every batch.
+    Constant(f64),
+    /// `[[scheduled_tokens, seconds], ...]` ascending: piecewise-linear in the batch's total
+    /// scheduled tokens, clamped at both ends.
+    Table(Vec<(u32, f64)>),
+}
+
+impl AnalyticTraversal {
+    pub fn validate(&self) -> Result<(), String> {
+        let ok = |t: f64| t.is_finite() && t >= 0.0;
+        match self {
+            Self::Constant(t) if ok(*t) => Ok(()),
+            Self::Table(rows)
+                if !rows.is_empty()
+                    && rows.iter().all(|&(_, t)| ok(t))
+                    && rows.windows(2).all(|w| w[0].0 < w[1].0) =>
+            {
+                Ok(())
+            }
+            _ => Err("[scheduler.pipeline] analytic_traversal_s: seconds >= 0, or a nonempty \
+                      [[tokens, seconds]] table with strictly ascending tokens"
+                .into()),
+        }
+    }
+
+    /// `T(b)` for a batch of `tokens` scheduled tokens.
+    pub fn seconds(&self, tokens: u32) -> f64 {
+        match self {
+            Self::Constant(t) => *t,
+            Self::Table(rows) => {
+                let i = rows.partition_point(|&(n, _)| n <= tokens);
+                if i == 0 {
+                    return rows[0].1;
+                }
+                if i == rows.len() {
+                    return rows[i - 1].1;
+                }
+                let ((n0, t0), (n1, t1)) = (rows[i - 1], rows[i]);
+                t0 + (t1 - t0) * f64::from(tokens - n0) / f64::from(n1 - n0)
+            }
+        }
+    }
+}
+
+impl crate::compute::StepPricer for AnalyticTraversal {
+    fn step_time_s(&self, ranks: &[crate::compute::RankBatch]) -> Result<f64, String> {
+        let tokens: u32 = ranks
+            .iter()
+            .map(|r| r.sum_prefill_tokens + r.num_decode_requests)
+            .max()
+            .unwrap_or(0);
+        Ok(self.seconds(tokens))
+    }
+}
+
 /// SPOTLAB: PP engine settings of a scheduler (`[engine.scheduler.pipeline]`).
 /// Read only by configured PP pools with more than one stage; every field
 /// defaults to the pinned vLLM 0.32 V1 behaviour.
@@ -138,17 +198,15 @@ pub struct PipelineSettings {
     /// unset = `max_num_batched_tokens`. `1 ≤ scheduled ≤ batched`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_num_scheduled_tokens: Option<u32>,
-    /// vLLM async scheduling: a batch queue of depth `P + 1` instead of the
-    /// sync depth `P` (a depth-only sensitivity: token eligibility stays
-    /// sync).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub async_scheduling: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cudagraph_mode: Option<CudaGraphMode>,
     /// Captured batch sizes; unset = vLLM's default list for
     /// `max_num_seqs` ([`default_capture_sizes`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cudagraph_capture_sizes: Option<Vec<u32>>,
+    /// Gate/debug: an analytic traversal time replacing the pool's pricer (labeled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analytic_traversal_s: Option<AnalyticTraversal>,
 }
 
 impl PipelineSettings {
@@ -160,17 +218,18 @@ impl PipelineSettings {
         self.cudagraph_mode.unwrap_or_default()
     }
 
-    /// Batch queue depth for `stages` stages.
+    /// Batch queue depth for `stages` stages: sync V1, `Q = P` (pp.md §3.3 A0;
+    /// stock async V2 with `Q = P + 1` is a follow-up mode).
     pub fn queue_depth(&self, stages: u32) -> usize {
-        stages as usize + usize::from(self.async_scheduling.unwrap_or(false))
+        stages as usize
     }
 
     /// The resolved capture sizes, ascending.
-    pub fn capture_sizes(&self, max_num_seqs: u32) -> Vec<u32> {
+    pub fn capture_sizes(&self, max_num_seqs: u32, max_num_batched_tokens: u32) -> Vec<u32> {
         let mut sizes = self
             .cudagraph_capture_sizes
             .clone()
-            .unwrap_or_else(|| default_capture_sizes(max_num_seqs));
+            .unwrap_or_else(|| default_capture_sizes(max_num_seqs, max_num_batched_tokens));
         sizes.sort_unstable();
         sizes.dedup();
         sizes
@@ -185,6 +244,9 @@ impl PipelineSettings {
                 ));
             }
         }
+        if let Some(a) = &self.analytic_traversal_s {
+            a.validate()?;
+        }
         if let Some(sizes) = &self.cudagraph_capture_sizes {
             if sizes.is_empty() || sizes.contains(&0) {
                 return Err("[scheduler.pipeline] cudagraph_capture_sizes must be positive and nonempty".into());
@@ -196,9 +258,11 @@ impl PipelineSettings {
 
 /// vLLM's default CUDA graph capture sizes (`VllmConfig._set_cudagraph_sizes`):
 /// `[1, 2, 4] + range(8, 256, 8) + range(256, max + 1, 16)` up to
-/// `max_cudagraph_capture_size = min(2 × max_num_seqs, 512)`.
-pub fn default_capture_sizes(max_num_seqs: u32) -> Vec<u32> {
-    let max = (2 * max_num_seqs).min(512).max(1);
+/// `max_cudagraph_capture_size = min(2 × max_num_seqs × qlen, 512)` (qlen 1
+/// without speculation; 1024 on Blackwell is not modeled), capped at
+/// `max_num_batched_tokens` (pp.md §3.3).
+pub fn default_capture_sizes(max_num_seqs: u32, max_num_batched_tokens: u32) -> Vec<u32> {
+    let max = (2 * max_num_seqs).min(512).min(max_num_batched_tokens).max(1);
     let mut sizes: Vec<u32> = vec![1, 2, 4];
     sizes.extend((8..256).step_by(8));
     sizes.extend((256..=max).step_by(16));
@@ -208,7 +272,10 @@ pub fn default_capture_sizes(max_num_seqs: u32) -> Vec<u32> {
 
 /// The rows a stage transmits for a batch of `rows` scheduled tokens: the
 /// padded descriptor on a graph hit, the scheduled count on eager fallback
-/// (graphs off, or more rows than the largest capture size).
+/// (graphs off, or more rows than the largest capture size). pp.md §3.3:
+/// FULL graphs serve uniform decode with padded size ≤ `max_num_seqs`, and
+/// PIECEWISE graphs everything else up to the largest capture size; both pad
+/// to the same capture list, so the wire rows depend only on `rows`.
 pub fn transmitted_rows(mode: CudaGraphMode, capture_sizes: &[u32], rows: u32) -> u32 {
     if mode == CudaGraphMode::None {
         return rows;
@@ -623,7 +690,7 @@ mod tests {
 
     #[test]
     fn graph_padding_and_capture_sizes() {
-        let sizes = default_capture_sizes(256);
+        let sizes = default_capture_sizes(256, 8192);
         assert_eq!(&sizes[..6], &[1, 2, 4, 8, 16, 24]);
         assert_eq!(*sizes.last().unwrap(), 512);
         assert!(!sizes.contains(&9));
@@ -632,9 +699,28 @@ mod tests {
         assert_eq!(transmitted_rows(CudaGraphMode::None, &sizes, 9), 9);
         // Larger than the largest capture: eager.
         assert_eq!(transmitted_rows(CudaGraphMode::Piecewise, &sizes, 2048), 2048);
+        // The default max capture size is capped at max_num_batched_tokens.
+        assert_eq!(*default_capture_sizes(256, 64).last().unwrap(), 64);
+        assert_eq!(*default_capture_sizes(16, 8192).last().unwrap(), 32);
         let wire = 2 * 8192 * 2;
         assert_eq!(16 * wire, 524_288);
         assert_eq!(9 * wire, 294_912);
+    }
+
+    #[test]
+    fn analytic_traversal_constant_and_table() {
+        assert_eq!(AnalyticTraversal::Constant(0.25).seconds(9), 0.25);
+        let t: PipelineSettings =
+            toml::from_str("analytic_traversal_s = [[1, 0.1], [101, 0.3]]").unwrap();
+        let a = t.analytic_traversal_s.clone().unwrap();
+        a.validate().unwrap();
+        assert_eq!(a.seconds(0), 0.1);
+        assert!((a.seconds(51) - 0.2).abs() < 1e-12);
+        assert_eq!(a.seconds(1000), 0.3);
+        let c: PipelineSettings = toml::from_str("analytic_traversal_s = 0.5").unwrap();
+        assert_eq!(c.analytic_traversal_s, Some(AnalyticTraversal::Constant(0.5)));
+        assert!(AnalyticTraversal::Table(vec![(5, 0.1), (5, 0.2)]).validate().is_err());
+        assert!(AnalyticTraversal::Constant(-1.0).validate().is_err());
     }
 
     #[test]

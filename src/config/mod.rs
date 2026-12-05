@@ -25,7 +25,8 @@ pub use model::{
 };
 pub use parallel::ParallelConfig;
 pub use pipeline::{
-    default_capture_sizes, pp_layer_partition, transmitted_rows, CudaGraphMode, PipelineSettings,
+    default_capture_sizes, pp_layer_partition, transmitted_rows, AnalyticTraversal, CudaGraphMode,
+    PipelineSettings,
     PpExpect, PpLayout, PpLayoutInputs, PpModelInputs, PpRoleTable, PpStage, BYTE_TOLERANCE,
     PP_INTERMEDIATE_TENSORS,
 };

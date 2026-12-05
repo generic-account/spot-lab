@@ -815,7 +815,7 @@ fn cli_ff_mode_rejects_pipeline_parallelism() {
                 spec = \"s.bin\"\nsystems = \"sys\"\n[scheduler]\nmax_num_batched_tokens = 8192\n\
                 max_num_seqs = 64\nblock_size = 64\npolicy = \"fcfs\"\nenable_chunked_prefill = true\n";
     for extra in [
-        "[scheduler.pipeline]\nasync_scheduling = true\n",
+        "[scheduler.pipeline]\ncudagraph_mode = \"none\"\n",
         "[roles.aggregated.pp]\nstage_layers = [16, 16]\nvocab_size = 128256\n\
          gpu_memory_utilization = 0.9\nworkspace_bytes = 2000000000\n[roles.aggregated.pp.expect]\n\
          kv_heads_per_rank = 1\nkv_head_copies = 1\nweight_bytes_per_rank = [1, 1]\n\

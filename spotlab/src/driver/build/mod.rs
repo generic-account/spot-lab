@@ -314,6 +314,10 @@ fn build_driver_with(
         // model and `[roles.<role>.pp]`, checked against the planner's `expect`; per-stage
         // resident weight loads; the stage-event timing (§3.2).
         let pp_layout = if cfg.role_uses_pp(rc) && rc.pp > 1 {
+            // Gate/debug: an injected analytic traversal T(b) replaces the role's pricer.
+            if let Some(a) = &sched.pipeline.analytic_traversal_s {
+                cluster.pricer = Some(Arc::new(a.clone()));
+            }
             let (layout, timing, info) = pp_stage_setup(cfg, role, rc, ty, &model, &cluster, &sched, re.kv_blocks, eff)?;
             engines.last_mut().expect("this role's engine entry")["pp"] = info;
             pp_timings.push(Some(timing));
@@ -407,6 +411,10 @@ fn build_driver_with(
         )
     };
     let mut engine = Engine::new(topology);
+    // SPOTLAB: PP package 3. Opt-in stage-event trace (`SPOTLAB_PP_TRACE`).
+    if std::env::var_os(super::PP_TRACE_ENV).is_some() {
+        engine.enable_pp_trace();
+    }
     // SPOTLAB: patch 16 (spec). Aggregated and decode roles speculate (acceptance keyed by the
     // rep seed); a prefill role's spec only selects its compiled pricer. Setup fails unless
     // every decode-capable pool's pricer verifies at nextn + 1 (1 without speculation).
@@ -805,7 +813,7 @@ fn pp_stage_setup(
         hop_protocol: protocol.map(str::to_string),
         wire_bytes_per_row: layout.wire_bytes_per_row,
         graph_mode: pl.mode(),
-        capture_sizes: pl.capture_sizes(sched.max_num_seqs),
+        capture_sizes: pl.capture_sizes(sched.max_num_seqs, sched.max_num_batched_tokens),
     };
     let info = json!({
         "stage_layers": layout.stages.iter().map(|s| s.layers()).collect::<Vec<_>>(),
@@ -820,9 +828,14 @@ fn pp_stage_setup(
             non-K/V weights shard evenly over TP; norms ignored",
         "timing": {
             "model": "equal-stage split: tau = T(b)/P of the pp=1 traversal priced at submission",
-            "engine": "vLLM 0.32-class V1 batch queue, FIFO retirement",
+            "traversal": match &pl.analytic_traversal_s {
+                Some(a) => json!({ "source": "analytic (injected; gate/debug)", "seconds": a }),
+                None => json!({ "source": "pricer" }),
+            },
+            "engine": "vLLM 0.32-class step_with_batch_queue: empty formations take \
+                zero-duration slots, blocks on the oldest batch, FIFO retirement",
+            "runner": "sync V1, Q = P (VLLM_USE_V2_MODEL_RUNNER=0; stock async V2 not modeled)",
             "queue_depth": timing.depth,
-            "async_scheduling": pl.async_scheduling.unwrap_or(false),
             "max_num_scheduled_tokens": pl.max_num_scheduled_tokens.unwrap_or(sched.max_num_batched_tokens),
             "cudagraph_mode": timing.graph_mode,
             "cudagraph_capture_sizes": timing.capture_sizes,

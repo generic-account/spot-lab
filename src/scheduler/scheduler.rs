@@ -1631,8 +1631,6 @@ impl Scheduler {
             && self.pending_transfers.is_empty()
             && self.pending_storage.is_empty()
             && self.rejected.is_empty()
-            // SPOTLAB: PP. Cancelled requests still pinned by in-flight batches.
-            && self.pp_cancelled_pinned() == 0
     }
 
     /// Abandon every KV transfer in flight for this worker — stages its
