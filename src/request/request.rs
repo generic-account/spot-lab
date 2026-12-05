@@ -45,6 +45,9 @@ pub struct Request {
     /// Unique request ID.
     pub request_id: String,
 
+    /// Driver attempt identity, retained in reports and across engine-local preemptions.
+    pub submission_attempt: u32,
+
     /// Client priority (lower = higher priority).
     pub priority: i32,
 
@@ -254,6 +257,7 @@ impl Request {
         let max_output_tokens = max_output_tokens.max(1);
         Self {
             request_id,
+            submission_attempt: 0,
             priority,
             arrival_time,
             num_prompt_tokens,

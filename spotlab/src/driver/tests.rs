@@ -257,6 +257,7 @@ fn releases(spec: &[(f64, u32, u32)], t_end: f64) -> Vec<Release> {
 }
 
 struct Fx {
+    pp: Option<PpRoleSpec>,
     fleet: Vec<FleetEntry>,
     events: Vec<PoolEvent>,
     unsorted_events: bool,
@@ -295,6 +296,7 @@ struct Fx {
 impl Default for Fx {
     fn default() -> Self {
         Fx {
+            pp: None,
             fleet: vec![active(Market::Spot), active(Market::Spot)],
             events: Vec::new(),
             unsorted_events: false,
@@ -346,25 +348,33 @@ fn standby(m: Market) -> FleetEntry {
     }
 }
 
+#[derive(Debug)]
+struct PpFixedStep;
+
+impl inference_lab::compute::StepPricer for PpFixedStep {
+    fn step_time_s(&self, _: &[inference_lab::compute::RankBatch]) -> Result<f64, String> {
+        Ok(1.0)
+    }
+}
+
 fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
     let n_active = fx.fleet.iter().filter(|f| !f.standby).count() as u32;
-    let engine = Engine::new(
-        Topology::aggregated(
-            if fx.nic_handoff {
-                cluster_nic_h(n_active, fx.net.map(|(t, ip, _)| (t, ip)), true)
-            } else {
-                cluster_nic(n_active, fx.net.map(|(t, ip, _)| (t, ip)))
-            },
-            model(),
-            {
-                let mut s = scheduler(fx.max_num_seqs);
-                s.kv_cache_capacity = fx.kv_blocks * model().kv_block_bytes(16);
-                s
-            },
-        )
-        .unwrap()
-        .with_router(&RouterConfig::RoundRobin {}),
-    );
+    let mut sched = scheduler(fx.max_num_seqs);
+    sched.kv_cache_capacity = fx.kv_blocks * model().kv_block_bytes(16);
+    let topology = if let Some(pp) = &fx.pp {
+        let width = pp.stages.len() as u32;
+        let mut cluster = cluster_nic(n_active / width, Some(fx.net.map_or((1e9, 1e9), |(t, ip, _)| (t, ip))));
+        cluster.pricer = Some(Arc::new(PpFixedStep));
+        Topology::aggregated_pp(cluster, model(), sched, width)
+    } else {
+        let cluster = if fx.nic_handoff {
+            cluster_nic_h(n_active, fx.net.map(|(t, ip, _)| (t, ip)), true)
+        } else {
+            cluster_nic(n_active, fx.net.map(|(t, ip, _)| (t, ip)))
+        };
+        Topology::aggregated(cluster, model(), sched)
+    };
+    let engine = Engine::new(topology.unwrap().with_router(&RouterConfig::RoundRobin {}));
     if let Some((_, _, src)) = fx.net {
         add_weight_source(&engine, src).unwrap();
     }
@@ -396,6 +406,7 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
             il_pool: 0,
             instance_type: TY.into(),
             replicas_per_instance: 1,
+            pp: fx.pp,
             load: fx.load.clone(),
             nic_burst: fx.nic_burst.clone(),
         }],
@@ -2730,3 +2741,622 @@ mod r3;
 
 #[path = "tests_r4.rs"]
 mod r4;
+
+mod pp_tests {
+    use super::*;
+    use crate::policy::VllmRestart;
+    use inference_lab::request::Request;
+    use spotlab_core::{
+        Cutover, ExecutionKey, LaunchDecision, LaunchKey, LaunchRequest, LayoutId, PlanScope,
+        PpActionError, PpActionId, PpActionOutcome, PpFailure, PpFailureCause, PpPhysicalLossKind,
+        PpPlan, PpRetirement, PpStandbyAssignment, ReplicaPlan, ReplicaTarget, SlotTarget,
+        UnavailReason,
+    };
+
+    #[derive(Default)]
+    struct PpLog {
+        failure: Vec<(Time, PpFailure)>,
+        ready: Vec<(Time, ExecutionKey)>,
+        drained: Vec<(Time, ExecutionKey)>,
+        actions: Vec<PpActionOutcome>,
+        legacy_failed: usize,
+    }
+
+    enum Command {
+        Plans(Vec<PpPlan>),
+        Assign(PpStandbyAssignment),
+        Terminate(InstanceId),
+        KillWorkers(InstanceId),
+    }
+
+    struct Policy {
+        baseline: Option<VllmRestart>,
+        log: Arc<Mutex<PpLog>>,
+        commands: BTreeMap<u64, Command>,
+    }
+
+    impl RecoveryPolicy for Policy {
+        fn name(&self) -> &'static str { "vllm_restart" }
+        fn supports_pp(&self, _: Role) -> bool { true }
+        fn on_notice(&mut self, c: &mut dyn Ctx, id: InstanceId, deadline: Time) {
+            if let Some(p) = &mut self.baseline { p.on_notice(c, id, deadline); }
+        }
+        fn on_kill(&mut self, _: &mut dyn Ctx, _: InstanceId, _: &[RequestId], _: bool) {}
+        fn on_ready(&mut self, _: &mut dyn Ctx, _: InstanceId) {}
+        fn on_failed(&mut self, _: &mut dyn Ctx, _: &[FailedInfo]) {
+            self.log.lock().unwrap().legacy_failed += 1;
+        }
+        fn on_pp_failure(&mut self, c: &mut dyn Ctx, f: &PpFailure) {
+            self.log.lock().unwrap().failure.push((c.now(), f.clone()));
+            if let Some(p) = &mut self.baseline { p.on_pp_failure(c, f); }
+        }
+        fn on_replica_ready(&mut self, c: &mut dyn Ctx, key: ExecutionKey) {
+            self.log.lock().unwrap().ready.push((c.now(), key));
+        }
+        fn on_replica_drained(&mut self, c: &mut dyn Ctx, key: ExecutionKey) {
+            self.log.lock().unwrap().drained.push((c.now(), key));
+            if let Some(p) = &mut self.baseline { p.on_replica_drained(c, key); }
+        }
+        fn on_pp_action(&mut self, _: &mut dyn Ctx, _: PpActionId, result: &PpActionOutcome) {
+            self.log.lock().unwrap().actions.push(result.clone());
+        }
+        fn on_timer(&mut self, c: &mut dyn Ctx, tag: u64) {
+            match self.commands.remove(&tag).unwrap() {
+                Command::Plans(ps) => for p in ps { c.reconfigure_pp(p).unwrap(); },
+                Command::Assign(a) => { c.assign_pp_standby(a).unwrap(); }
+                Command::Terminate(id) => c.terminate(id),
+                Command::KillWorkers(id) => c.kill_workers(id),
+            }
+        }
+    }
+
+    type KillScript = BTreeMap<EventId, (Vec<InstanceId>, f64)>;
+    struct KillEvents(Arc<KillScript>);
+
+    impl spotlab_core::VictimModel for KillEvents {
+        fn select(&mut self, ev: &PoolEvent, exposed: &[InstanceSlot], _: u64) -> Vec<InstanceId> {
+            let victims = &self.0[&ev.id].0;
+            for id in victims {
+                assert!(exposed.iter().any(|s| s.instance == *id), "event {} victim {id} not exposed", ev.id.0);
+            }
+            victims.clone()
+        }
+        fn crn_keys(&self) -> &'static str { "fixture" }
+    }
+
+    impl NoticeModel for KillEvents {
+        fn notice(&self, ev: &PoolEvent, _: &InstanceSlot, _: u64) -> Notice {
+            Notice {
+                lead_s: self.0[&ev.id].1,
+                action: spotlab_core::DeadlineAction::Terminate,
+                early_signal_s: None,
+            }
+        }
+    }
+
+    fn fixtures(width: usize) -> Fx {
+        Fx {
+            fleet: vec![active(Market::Spot); width],
+            pp: Some(PpRoleSpec {
+                layout: LayoutId(12), gpus_per_member: 1, stages: vec![WeightLoad::Fixed { s: 3.0 }; width],
+                detect_s: 0.0, restart_s: 1.0, reload: PpReload::RemoteAll,
+                local_bytes_per_s: None, deserialize_bytes_per_s: 100.0, retain_checkpoints: false,
+            }),
+            t_end: 40.0,
+            ..Fx::default()
+        }
+    }
+
+    fn scenario(
+        mut fx: Fx, baseline: Option<ReplaceAt>, physical: &[(u64, Time, &[u64], f64)],
+        timers: Vec<(Time, Command)>,
+    ) -> (Driver, Arc<Mutex<PpLog>>) {
+        let script = Arc::new(physical.iter().map(|&(id, _, victims, lead)| {
+            (EventId(id), (victims.iter().copied().map(InstanceId).collect(), lead))
+        }).collect());
+        fx.events = physical.iter().map(|&(id, t, _, _)| ev(id, t, spot_pool(), 1.0)).collect();
+        fx.victim = Some(Box::new(KillEvents(Arc::clone(&script))));
+        fx.notice = Some(Arc::new(KillEvents(script)));
+        let log = Arc::new(Mutex::new(PpLog::default()));
+        let (times, commands): (Vec<_>, BTreeMap<_, _>) = timers.into_iter().enumerate()
+            .map(|(k, (t, command))| ((t, k as u64), (k as u64, command))).unzip();
+        let mut driver = driver(fx, Box::new(Policy {
+            baseline: baseline.map(VllmRestart::new), log: Arc::clone(&log), commands,
+        }));
+        for (t, tag) in times {
+            driver.ext_push(t, C_TIMER, tag, Ext::Timer { tag, subject: None });
+        }
+        (driver, log)
+    }
+
+    fn launch() -> SlotTarget {
+        SlotTarget::Launch(LaunchRequest {
+            role: Role::Aggregated, instance_type: TY.into(), market: Market::Spot,
+            standby: false, weights_resident: false, purpose: spotlab_core::LaunchPurpose::Replacement,
+        })
+    }
+
+    fn plan(target: ReplicaTarget, slots: Vec<SlotTarget>) -> PpPlan {
+        PpPlan {
+            role: Role::Aggregated, scope: PlanScope::Single, cutover: Cutover::WhenStopped,
+            replicas: vec![ReplicaPlan { target, slots, layout: LayoutId(12) }],
+        }
+    }
+
+    fn key(generation: u64) -> ExecutionKey {
+        ExecutionKey { replica: ReplicaId(0), generation }
+    }
+
+    fn deadline(d: &mut Driver, id: u64, event: u64, at: Time) {
+        let inst = InstanceId(id);
+        if let Some(i) = d.insts.get_mut(&inst) { i.cause_event_id = Some(EventId(event)); }
+        d.ext_push(at, C_KILL, id, Ext::Kill(inst));
+    }
+
+    fn before(d: &mut Driver, until: Time) {
+        while let Some(t) = d.engine.next_event_time().into_iter().chain(d.next_external()).min_by(f64::total_cmp) {
+            if t >= until { break; }
+            if d.engine.next_event_time() == Some(t) {
+                let o = d.engine.step().unwrap();
+                d.now = o.time;
+                d.dispatch_engine(o).unwrap();
+            } else {
+                d.external_step(t).unwrap();
+            }
+        }
+    }
+
+    fn victims(f: &PpFailure) -> Vec<(u64, Option<u64>, PpPhysicalLossKind)> {
+        let PpFailureCause::PhysicalLoss { victims, head_lost: false } = &f.cause else { panic!("{f:?}") };
+        victims.iter().map(|v| (v.instance.0, v.event.map(|e| e.0), v.kind)).collect()
+    }
+
+    #[test]
+    fn join_fence_checks_due_init_starting_worker_and_notice() {
+        for (pre_attached, lead) in [(false, 0.0), (true, 0.0), (true, 5.0)] {
+            let mut fx = fixtures(2);
+            fx.fleet.clear();
+            fx.reqs = vec![(0.0, 32, 1)];
+            let create = plan(ReplicaTarget::New, vec![launch(), launch()]);
+            let (mut d, log) = scenario(fx, Some(ReplaceAt::Kill), &[(5, 9.0, &[1], lead)],
+                vec![(0.0, Command::Plans(vec![create]))]);
+            if pre_attached {
+                before(&mut d, 9.0);
+                d.engine.advance_to(9.0);
+                d.now = 9.0;
+                d.process_stages(9.0).unwrap();
+                assert_eq!(d.engine.worker_state(WorkerId(0)), Some(WorkerState::Starting));
+                assert!(!d.pool_active(0));
+                assert_eq!(d.requests()[0].attempts, 0);
+            }
+            let d = d.run().unwrap().driver;
+            let loss = &log.lock().unwrap().failure[0].1;
+            assert_eq!(loss.failed_execution, Some(key(0)));
+            assert!(matches!(loss.cause, PpFailureCause::Retirement(PpRetirement::StartupNotice)) == (lead > 0.0));
+            assert_eq!(d.pp.events.iter().filter(|e| e.key == key(0) && e.transition == "joined").count(), 0);
+            assert!(!d.pp.events.iter().any(|e| e.key == key(0) && e.transition == "attached") || pre_attached);
+            assert!(d.requests()[0].obs.first_submit_t().unwrap() > 9.0);
+            assert_no_dup_or_loss(&d);
+        }
+    }
+
+    #[test]
+    fn completion_at_loss_timestamp_commits_before_retirement() {
+        let mut fx = fixtures(2);
+        fx.reqs = vec![(0.0, 64, 1)];
+        let (d, log) = scenario(fx, None, &[(2, 1.0, &[1], 0.0)], vec![]);
+        let d = d.run().unwrap().driver;
+        assert_no_dup_or_loss(&d);
+        assert_eq!(d.requests()[0].first_commit_t, Some(1.0));
+        assert!(log.lock().unwrap().failure[0].1.failed.is_empty());
+    }
+
+    #[test]
+    fn booting_member_nic_cap_is_fenced_on_death() {
+        let mut fx = fixtures(2);
+        fx.fleet.clear();
+        fx.nic_burst = Some(NicBurst { burst_bytes_per_s: 1e9, baseline_bytes_per_s: 5e8, burst_s: 2.0 });
+        let new = plan(ReplicaTarget::New, vec![launch(), launch()]);
+        let (d, _) = scenario(fx, None, &[(2, 2.0, &[1], 0.0)], vec![(0.0, Command::Plans(vec![new]))]);
+        let d = d.run().unwrap().driver;
+        assert_eq!(d.insts[&InstanceId(1)].end, Some((2.0, EndKind::ProviderKill)));
+        assert!(d.trace.iter().any(|s| s == "nic_cap:0"));
+        assert!(!d.trace.iter().any(|s| s == "nic_cap:1"));
+    }
+
+    #[test]
+    fn deadline_and_pool_losses_collect_one_original_execution() {
+        let mut fx = fixtures(2);
+        fx.reqs = vec![(0.0, 64, 20), (0.0, 64, 20)];
+        let (d, log) = scenario(fx, Some(ReplaceAt::Kill), &[(90, 2.0, &[0], 2.0), (91, 4.0, &[1], 0.0)], vec![]);
+        let d = d.run().unwrap().driver;
+        let log = log.lock().unwrap();
+        assert_eq!(log.failure.len(), 1);
+        let (at, f) = &log.failure[0];
+        assert_eq!(*at, 4.0);
+        assert_eq!(f.failed_execution, Some(key(0)));
+        assert_eq!(f.expected_repair, Some(key(1)));
+        assert_eq!(victims(f), vec![(0, Some(90), PpPhysicalLossKind::ProviderKill), (1, Some(91), PpPhysicalLossKind::ProviderKill)]);
+        assert_eq!(f.failed, d.requests().iter().map(|r| r.id.clone()).collect::<Vec<_>>());
+        assert_eq!(d.replicas[0].view.generation, 1);
+        assert_eq!(d.trace.iter().filter(|s| s.starts_with("kill_report@")).count(), 1);
+        for id in [0, 1] { assert_eq!(d.insts[&InstanceId(id)].end, Some((4.0, EndKind::ProviderKill))); }
+        assert_eq!(log.legacy_failed, 0);
+        assert_no_dup_or_loss(&d);
+    }
+
+    #[test]
+    fn startup_losses_collect_without_worker_and_cancel_all_member_flows() {
+        let mut fx = fixtures(2);
+        fx.fleet.clear();
+        fx.net = Some((100.0, 100.0, 100.0));
+        fx.pp.as_mut().unwrap().stages.fill(WeightLoad::Flow {
+            bytes: 10_000, fetches: 1, cap_bytes_per_s: Some(100.0), deser_s: 1.0,
+        });
+        let new = plan(ReplicaTarget::New, vec![launch(), launch()]);
+        let (mut d, log) = scenario(fx, None, &[(91, 7.0, &[1], 0.0)], vec![(0.0, Command::Plans(vec![new]))]);
+        before(&mut d, 7.0);
+        deadline(&mut d, 0, 90, 7.0);
+        let d = d.run().unwrap().driver;
+        let log = log.lock().unwrap();
+        assert_eq!(log.failure.len(), 1);
+        let f = &log.failure[0].1;
+        assert_eq!(f.failed_execution, Some(key(0)));
+        assert_eq!(victims(f), vec![(0, Some(90), PpPhysicalLossKind::ProviderKill), (1, Some(91), PpPhysicalLossKind::ProviderKill)]);
+        assert!(f.failed.is_empty());
+        assert!(d.pp.history.is_empty());
+        assert_eq!(d.flows.len(), 2);
+        assert!(d.flows.iter().all(|f| f.cancelled && f.end == Some(7.0) && f.moved == Some(100)));
+    }
+
+    #[test]
+    fn startup_donor_loss_is_attributed_and_cancels_the_read() {
+        let mut fx = fixtures(2);
+        let mut donor = standby(Market::Spot);
+        donor.weights_resident = false;
+        fx.fleet = vec![donor];
+        fx.net = Some((100.0, 100.0, 100.0));
+        fx.pp.as_mut().unwrap().stages.fill(WeightLoad::Flow {
+            bytes: 10_000, fetches: 1, cap_bytes_per_s: Some(100.0), deser_s: 1.0,
+        });
+        let (mut d, log) = scenario(fx, None, &[(4, 7.0, &[0], 0.0)],
+            vec![(0.0, Command::Plans(vec![plan(ReplicaTarget::New, vec![launch(), launch()])]))]);
+        d.pp.source_fixture.insert((Role::Aggregated, 1), InstanceId(0));
+        let d = d.run().unwrap().driver;
+        let f = &log.lock().unwrap().failure[0].1;
+        assert_eq!(victims(f), vec![(0, Some(4), PpPhysicalLossKind::ProviderKill)]);
+        assert!(f.failed.is_empty());
+        assert!(d.flows.iter().any(|f| f.src == "node:0" && f.cancelled && f.moved.unwrap() > 0));
+        assert!(d.flows.iter().all(|f| f.cancelled));
+    }
+
+    #[test]
+    fn reservation_loss_alone_and_tied_with_an_execution_loss() {
+        for tied in [false, true] {
+            let mut fx = fixtures(2);
+            fx.reqs = vec![(0.0, 64, 5)];
+            let (mut d, log) = scenario(fx, Some(ReplaceAt::Notice), &[(1, 1.5, &[1], 14.0), (2, 3.0, &[2], 0.0)], vec![]);
+            if tied { deadline(&mut d, 0, 90, 3.0); }
+            let d = d.run().unwrap().driver;
+            let log = log.lock().unwrap();
+            assert_eq!(d.insts[&InstanceId(2)].end, Some((3.0, EndKind::ProviderKill)));
+            assert_eq!(d.replicas[0].view.generation, 1);
+            let members = &d.replicas[0].view.members;
+            assert!(!members.iter().any(|m| m.instance == InstanceId(2)));
+            if tied {
+                assert_eq!(log.failure.len(), 1);
+                assert_eq!(victims(&log.failure[0].1), vec![(0, Some(90), PpPhysicalLossKind::ProviderKill)]);
+                assert_eq!(log.failure[0].1.failed.len(), 1);
+                assert!(log.drained.is_empty());
+                assert_eq!(d.insts.len(), 5);
+                assert_eq!(d.insts[&InstanceId(0)].end, Some((3.0, EndKind::ProviderKill)));
+            } else {
+                assert!(log.failure.is_empty());
+                assert_eq!(log.drained, vec![(5.0, key(1))]);
+                assert_eq!(d.insts.len(), 4);
+                assert_eq!(members[0].instance, InstanceId(0));
+            }
+            assert_no_dup_or_loss(&d);
+        }
+    }
+
+    #[test]
+    fn graceful_notice_drain_runs_retained_decode_and_reroutes_unstarted() {
+        let mut fx = fixtures(2);
+        fx.max_num_seqs = 1;
+        fx.reqs = vec![(0.0, 64, 5), (0.2, 64, 1), (2.0, 64, 1)];
+        let (d, log) = scenario(fx, Some(ReplaceAt::Kill), &[(1, 1.5, &[1], 20.0)], vec![]);
+        let d = d.run().unwrap().driver;
+        assert_no_dup_or_loss(&d);
+        let log = log.lock().unwrap();
+        assert_eq!(log.drained, vec![(5.0, key(1))]);
+        assert!(log.failure.is_empty());
+        assert_eq!(d.requests()[0].last_commit_t, Some(5.0));
+        assert!(d.requests()[1].recovery.iter().any(|r| r.kind == "reroute"));
+        assert!(d.requests()[1..].iter().all(|r| r.first_token_t.unwrap() > 5.0 && r.instance != Some(InstanceId(1))));
+        assert_eq!(d.requests()[2].attempts, 1);
+    }
+
+    #[test]
+    fn prebooted_repair_loads_once_before_after_or_at_authorization() {
+        for boot in [2.0, 4.0, 6.0] {
+            let mut fx = fixtures(2);
+            fx.lifecycle.boot_s = boot;
+            fx.pp.as_mut().unwrap().detect_s = 2.0;
+            fx.reqs = vec![(0.0, 64, 10)];
+            let (d, log) = scenario(fx, Some(ReplaceAt::Notice), &[(1, 1.0, &[1], 22.0), (2, 3.0, &[0], 0.0)], vec![]);
+            let d = d.run().unwrap().driver;
+            let inst = &d.insts[&InstanceId(2)];
+            let loads: Vec<_> = inst.phys.timeline.transitions.iter().filter(|(_, s)| *s == LifecycleState::LoadingWeights).collect();
+            assert_eq!(loads, vec![&((1.0_f64 + boot).max(5.0), LifecycleState::LoadingWeights)]);
+            assert_eq!(d.replicas[0].view.members[1].instance, InstanceId(2));
+            assert_eq!(d.insts.len(), 4);
+            let log = log.lock().unwrap();
+            assert_eq!(log.failure.len(), 1);
+            assert_eq!(log.failure[0].0, 5.0);
+            assert!(log.drained.is_empty());
+            assert_eq!(log.ready.len(), 1);
+            assert_no_dup_or_loss(&d);
+        }
+    }
+
+    #[test]
+    fn aborted_standby_assignment_can_be_reused_for_pp_load_and_init() {
+        let mut fx = fixtures(2);
+        let mut spare = standby(Market::Spot);
+        spare.weights_resident = false;
+        fx.fleet = vec![spare];
+        let stand = |generation| Command::Assign(PpStandbyAssignment {
+            execution: key(generation), slot: 0, instance: InstanceId(0),
+        });
+        let (d, log) = scenario(fx, None, &[(1, 2.0, &[1], 0.0)], vec![
+            (0.0, Command::Plans(vec![plan(ReplicaTarget::New, vec![SlotTarget::Vacant, launch()])])),
+            (1.0, stand(0)),
+            (3.0, Command::Plans(vec![plan(ReplicaTarget::Existing(key(1)), vec![SlotTarget::Vacant, launch()])])),
+            (4.0, stand(1)),
+        ]);
+        let d = d.run().unwrap().driver;
+        let inst = &d.insts[&InstanceId(0)];
+        assert!(!inst.standby);
+        assert!(inst.promoted_s.is_some());
+        let states = &inst.phys.timeline.transitions;
+        assert!(states.contains(&(2.0, LifecycleState::Standby)));
+        assert!(states.contains(&(1.0, LifecycleState::LoadingWeights)));
+        assert!(states.contains(&(4.0, LifecycleState::LoadingWeights)));
+        assert!(states.iter().any(|(_, s)| *s == LifecycleState::Initializing));
+        assert_eq!(log.lock().unwrap().actions.len(), 4);
+    }
+
+    struct RefuseUntil(Time);
+
+    impl Availability for RefuseUntil {
+        fn on_event(&mut self, _: &PoolEvent) -> WindowOutcome { WindowOutcome::NotApplicable }
+        fn can_launch(&mut self, t: Time, _: &LaunchKey, _: u32) -> LaunchDecision {
+            if t >= self.0 { LaunchDecision::Now } else {
+                LaunchDecision::Unavailable { until: self.0, reason: UnavailReason::Cap, window_event: None }
+            }
+        }
+    }
+
+    #[test]
+    fn new_replica_launches_all_slots_with_one_retry_and_coordinated_init() {
+        let mut fx = fixtures(2);
+        fx.fleet.clear();
+        fx.availability = Some(Box::new(RefuseUntil(4.0)));
+        let (d, log) = scenario(fx, None, &[], vec![(0.0, Command::Plans(vec![plan(ReplicaTarget::New, vec![launch(), launch()])]))]);
+        let d = d.run().unwrap().driver;
+        assert_eq!(log.lock().unwrap().ready, vec![(13.0, key(0))]);
+        assert_eq!(d.insts.len(), 2);
+        assert_eq!(d.events.iter().filter(|e| e.kind == "launch_unavailable").count(), 2);
+        assert!(d.insts.values().all(|i| i.running_s == Some(4.0) && i.ready_s == Some(13.0)));
+    }
+
+    fn report(d: &Driver, index: usize, worker: Option<WorkerId>, reason: FailureReason) -> FailedRequest {
+        let r = &d.requests()[index];
+        let mut request = Request::new(r.id.0.clone(), 0, r.release_t, r.input_tokens, r.output_tokens);
+        request.submission_attempt = r.attempts;
+        request.num_output_tokens = r.committed;
+        request.first_token_time = r.first_token_t;
+        FailedRequest { request, worker, pool: 0, reason, time: d.now }
+    }
+
+    fn step(d: &Driver, worker_event: Option<WorkerEvent>, failed: Vec<FailedRequest>) -> StepOutcome {
+        StepOutcome {
+            time: d.now, kind: StepKind::WorkerRemoved, worker_event, failed, iteration: None,
+            completions: vec![], committed: vec![], cancelled: vec![], flow_completions: vec![],
+            migrations: vec![], handoffs: vec![],
+        }
+    }
+
+    #[test]
+    fn replay_hold_survives_duplicate_deferred_resubmit_timeout_and_superseding_generation() {
+        let mut fx = fixtures(2);
+        fx.fleet.extend(vec![active(Market::OnDemand); 2]);
+        fx.pp.as_mut().unwrap().detect_s = 5.0;
+        fx.reqs = vec![(0.0, 64, 10), (0.0, 64, 10), (0.1, 64, 10)];
+        fx.max_num_seqs = 1;
+        fx.t_abandon = 4.0;
+        let repair = plan(ReplicaTarget::Existing(key(1)), vec![SlotTarget::KeepReservation(InstanceId(0)), launch()]);
+        let (mut d, log) = scenario(fx, None, &[(1, 2.0, &[1], 0.0)], vec![
+            (3.0, Command::Plans(vec![repair])), (4.0, Command::Terminate(InstanceId(4))),
+        ]);
+        before(&mut d, 3.0);
+        let held: Vec<_> = d.requests().iter().enumerate().filter(|(_, r)| r.status == Status::HeldFailed)
+            .map(|(i, r)| (i, r.id.clone())).collect();
+        assert!(!held.is_empty());
+        let duplicate = report(&d, held[0].0, Some(WorkerId(0)), FailureReason::WorkerKilled);
+        d.dispatch_engine(step(&d, None, vec![duplicate.clone()])).unwrap();
+        d.dispatch(None, |_, c| c.resubmit(&[held[0].1.clone()], c.now())).unwrap();
+        for (i, _) in &held { assert_eq!(d.requests()[*i].status, Status::HeldFailed); }
+        before(&mut d, 8.0);
+        assert_eq!(d.replicas[0].view.generation, 2);
+        assert!(log.lock().unwrap().failure.iter().any(|(t, f)| *t == 7.0
+            && f.failed_execution == Some(key(0)) && f.expected_repair.is_none()));
+        d.dispatch_engine(step(&d, None, vec![duplicate])).unwrap();
+        let d = d.run().unwrap().driver;
+        assert!(d.requests().iter().any(|r| r.status == Status::TimedOut && r.attempts == 1));
+        assert!(d.requests().iter().any(|r| r.status == Status::Completed && r.attempts == 2));
+        assert!(d.requests().iter().all(|r| r.attempts <= 2));
+    }
+
+    #[test]
+    fn deferred_terminate_and_kill_workers_have_distinct_causes() {
+        for user in [false, true] {
+            let mut fx = fixtures(2);
+            fx.pp.as_mut().unwrap().detect_s = 9.0;
+            fx.reqs = vec![(0.0, 64, 5)];
+            let action = if user { Command::Terminate(InstanceId(1)) } else { Command::KillWorkers(InstanceId(1)) };
+            let (d, log) = scenario(fx, Some(ReplaceAt::Kill), &[], vec![(2.0, action)]);
+            let d = d.run().unwrap().driver;
+            let log = log.lock().unwrap();
+            assert_eq!(log.failure.len(), 1);
+            let (t, f) = &log.failure[0];
+            assert_eq!(*t, 2.0);
+            assert_eq!(f.failed.len(), 1);
+            if user {
+                assert_eq!(d.insts[&InstanceId(1)].end, Some((2.0, EndKind::UserTerminate)));
+                assert_eq!(victims(f), vec![(1, None, PpPhysicalLossKind::UserTerminate)]);
+            } else {
+                assert_eq!(f.cause, PpFailureCause::Retirement(PpRetirement::PolicyKillWorkers));
+                assert!(d.insts[&InstanceId(1)].alive());
+            }
+            assert_no_dup_or_loss(&d);
+        }
+    }
+
+    #[test]
+    fn workerless_request_report_replays_without_membership_repair() {
+        let mut fx = fixtures(2);
+        fx.reqs = vec![(0.0, 64, 1)];
+        let (mut d, log) = scenario(fx, Some(ReplaceAt::Kill), &[], vec![]);
+        d.pull_sources(0.0).unwrap();
+        d.buf.pending.clear();
+        let request = &mut d.buf.reqs[0];
+        request.status = Status::InEngine;
+        request.attempts = 1;
+        request.obs.on_submit(0.0);
+        let failure = report(&d, 0, None, FailureReason::NoWorker);
+        d.dispatch_engine(step(&d, None, vec![failure.clone(), failure])).unwrap();
+        let d = d.run().unwrap().driver;
+        let log = log.lock().unwrap();
+        assert_eq!(log.failure.len(), 1);
+        let (t, f) = &log.failure[0];
+        assert_eq!(*t, 0.0);
+        assert_eq!(f.cause, PpFailureCause::RequestFailure(FailKind::NoWorker));
+        assert!(f.expected_repair.is_none() && f.failed_execution.is_none());
+        assert_eq!(d.replicas[0].view.generation, 0);
+        assert_eq!(d.requests()[0].attempts, 2);
+        assert_no_dup_or_loss(&d);
+    }
+
+    #[test]
+    fn competing_deferred_plans_reject_stale_without_double_reserving() {
+        let mut fx = fixtures(2);
+        fx.fleet.clear();
+        let repair = plan(ReplicaTarget::Existing(key(1)), vec![launch(), SlotTarget::KeepReservation(InstanceId(1))]);
+        let (d, log) = scenario(fx, None, &[(1, 2.0, &[0], 0.0)], vec![
+            (0.0, Command::Plans(vec![plan(ReplicaTarget::New, vec![launch(), launch()])])),
+            (3.0, Command::Plans(vec![repair.clone(), repair])),
+        ]);
+        let d = d.run().unwrap().driver;
+        assert_eq!(d.insts.len(), 3);
+        let log = log.lock().unwrap();
+        assert_eq!(log.actions[1], PpActionOutcome::Applied { keys: vec![key(1)], transaction: None });
+        assert_eq!(log.actions[2], PpActionOutcome::Rejected(PpActionError::StaleGeneration));
+        assert_eq!(log.ready.len(), 1);
+    }
+
+    #[test]
+    fn death_during_coordinated_init_invalidates_all_member_readiness() {
+        let mut fx = fixtures(2);
+        fx.fleet.clear();
+        fx.pp.as_mut().unwrap().restart_s = 4.0;
+        let new = plan(ReplicaTarget::New, vec![launch(), launch()]);
+        let (d, log) = scenario(fx, Some(ReplaceAt::Kill), &[(1, 10.0, &[1], 0.0)], vec![(0.0, Command::Plans(vec![new]))]);
+        let d = d.run().unwrap().driver;
+        assert_eq!(log.lock().unwrap().ready, vec![(22.0, key(1))]);
+        assert!(d.pp.events.iter().all(|e| e.key != key(0) || e.transition != "attached"));
+        assert_eq!(d.replicas[0].view.members[0].instance, InstanceId(0));
+        assert_eq!(d.insts.len(), 3);
+    }
+
+    #[test]
+    fn stale_removal_cannot_change_reattached_replica_or_attribution() {
+        let (d, _) = scenario(fixtures(2), Some(ReplaceAt::Kill), &[(1, 1.0, &[0], 0.0)], vec![]);
+        let mut d = d.run().unwrap().driver;
+        assert_eq!(d.worker_instance(WorkerId(0)), Some(InstanceId(0)));
+        assert_eq!(d.worker_instance(WorkerId(1)), Some(InstanceId(2)));
+        let removal = WorkerEvent::Removed { pool: 0, worker: WorkerId(0), killed: false, preemptions: 0 };
+        d.dispatch_engine(step(&d, Some(removal), vec![])).unwrap();
+        assert_eq!(d.replicas[0].key(), key(1));
+        assert!(d.insts[&InstanceId(1)].workers().contains(&WorkerId(1)));
+        assert_eq!(d.pp_historical_view(ReplicaId(0), InstanceId(0)).unwrap().generation, 0);
+        assert_eq!(d.engine.worker_state(WorkerId(1)), Some(WorkerState::Active));
+    }
+
+    #[test]
+    fn physical_loss_takes_precedence_over_a_same_time_startup_notice() {
+        let mut fx = fixtures(2);
+        fx.fleet.clear();
+        let new = plan(ReplicaTarget::New, vec![launch(), launch()]);
+        let (d, log) = scenario(fx, None, &[(1, 7.0, &[0], 3.0), (2, 7.0, &[1], 0.0)],
+            vec![(0.0, Command::Plans(vec![new]))]);
+        let d = d.run().unwrap().driver;
+        let log = log.lock().unwrap();
+        assert_eq!(log.failure.len(), 1);
+        assert_eq!(victims(&log.failure[0].1), vec![(1, Some(2), PpPhysicalLossKind::ProviderKill)]);
+        assert_eq!(d.insts[&InstanceId(0)].end, Some((10.0, EndKind::ProviderKill)));
+        assert_eq!(d.replicas[0].view.generation, 1);
+    }
+
+    #[test]
+    fn local_reload_requires_confirmed_stage_checkpoint_and_charges_deserialize() {
+        for reload in [PpReload::LocalSurvivors, PpReload::RemoteAll] {
+            let mut fx = fixtures(2);
+            fx.net = Some((100.0, 100.0, 100.0));
+            let pp = fx.pp.as_mut().unwrap();
+            pp.reload = reload;
+            pp.local_bytes_per_s = Some(1000.0);
+            pp.deserialize_bytes_per_s = 10.0;
+            pp.stages.fill(WeightLoad::Flow {
+                bytes: 100, fetches: 1, cap_bytes_per_s: Some(100.0), deser_s: 0.5,
+            });
+            let (d, log) = scenario(fx, Some(ReplaceAt::Kill), &[(1, 1.0, &[1], 0.0)], vec![]);
+            let d = d.run().unwrap().driver;
+            let log = log.lock().unwrap();
+            if reload == PpReload::LocalSurvivors {
+                assert_eq!(d.flows.len(), 1);
+                assert_eq!(log.ready, vec![(12.0, key(1))]);
+            } else {
+                assert_eq!(d.flows.len(), 2);
+                assert_eq!(log.ready, vec![(8.5, key(1))]);
+            }
+            assert!(d.flows.iter().any(|f| f.instance == InstanceId(2)));
+            assert!(d.insts[&InstanceId(2)].pp_checkpoint.is_none());
+        }
+    }
+
+    #[test]
+    fn configured_pp1_uses_membership_and_v2_output_at_every_level() {
+        let dir = std::env::temp_dir().join(format!("spotlab-pp-output-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut history = None;
+        for level in [observe::Level::Minimal, observe::Level::Standard, observe::Level::Full] {
+            let (mut d, _) = scenario(fixtures(1), Some(ReplaceAt::Kill), &[(1, 1.0, &[0], 0.0)], vec![]);
+            d.set_outputs_level(level);
+            let d = d.run().unwrap().driver;
+            let summary = d.artifacts(false).summary;
+            assert_eq!(summary["pp"]["aggregated"]["serving_replica_s_by_p"]["1"], json!(31.0));
+            assert_eq!(summary["pp"]["aggregated"]["reconfiguring_replica_s"], json!(9.0));
+            assert_eq!(d.replicas[0].key(), key(1));
+            d.write_outputs(&dir, "fixture").unwrap();
+            let o: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("outputs.json")).unwrap()).unwrap();
+            assert_eq!(o["schema"], "outputs.v2");
+            assert_eq!(o["files"]["pp_replica_events.parquet"]["rows"], json!(6));
+            let bytes = std::fs::read(dir.join("pp_replica_events.parquet")).unwrap();
+            if let Some(prev) = &history { assert_eq!(prev, &bytes); }
+            history = Some(bytes);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

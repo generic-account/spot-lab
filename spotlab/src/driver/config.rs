@@ -867,6 +867,9 @@ pub struct RoleConfig {
     /// rank from its own batch). The spec must be compiled with `attention_dp_size = tp`.
     #[serde(default)]
     pub dp_attention: bool,
+    /// Overrides the candidate default for this role, including at width one.
+    #[serde(default)]
+    pub multi_instance: Option<String>,
     #[serde(default = "one")]
     pub pp: u32,
     /// Replicas (IL workers) of this role.
@@ -1733,6 +1736,14 @@ impl CountOrInf {
 #[serde(deny_unknown_fields)]
 pub struct PolicySection {
     #[serde(default)]
+    pub pp_detect_s: Option<f64>,
+    #[serde(default)]
+    pub pp_restart_s: Option<f64>,
+    #[serde(default)]
+    pub pp_reload: Option<super::PpReload>,
+    #[serde(default)]
+    pub pp_local_reload_gbps: Option<f64>,
+    #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub max_concurrent_migrations_per_source: Option<CountOrInf>,
@@ -1958,6 +1969,10 @@ impl RunConfig {
         }
     }
 
+    pub(crate) fn role_uses_pp(&self, role: &RoleConfig) -> bool {
+        role.multi_instance.as_deref().or(self.candidate.multi_instance.as_deref()) == Some("pp")
+    }
+
     fn validate_engines(&self) -> Result<BTreeMap<Role, RoleEngine>, String> {
         if self.schema != "run.v3" && (self.pricing.is_some() || self.t0_utc.is_some()) {
             return Err("[pricing] and t0_utc require run.v3".into());
@@ -2089,13 +2104,43 @@ impl RunConfig {
             .iter()
             .map(|(role, _)| Ok((*role, self.engine.for_role(*role)?)))
             .collect::<Result<_, String>>()?;
-        for (_, r) in roles {
+        let mut has_pp = false;
+        for (role, r) in roles {
+            for value in [self.candidate.multi_instance.as_deref(), r.multi_instance.as_deref()].into_iter().flatten() {
+                if !matches!(value, "none" | "pp") {
+                    return Err(format!("role {role}: multi_instance must be none or pp"));
+                }
+            }
+            let pp = self.role_uses_pp(r);
+            has_pp |= pp;
+            if pp && (name != "vllm_restart" || r.dp_attention || self.roles.get(&role.to_string()).is_some_and(|r| r.spec.is_some())
+                )
+            {
+                return Err(format!("role {role}: PP requires vllm_restart, without DP-attention or speculation"));
+            }
             if !(0.0..=1.0).contains(&r.spot_fraction) {
                 return Err("spot_fraction must lie in [0, 1]".into());
             }
-            if r.pp != 1 {
-                return Err("pp > 1 is DEFER (arch §8.8)".into());
+            if r.pp == 0 || (!pp && r.pp != 1) {
+                return Err(format!("role {role}: width must be positive and PP width > 1 requires multi_instance = pp"));
             }
+            if r.pp > 1 {
+                return Err(format!("role {role}: CLI PP width > 1 requires package 3 stage timing and capacity"));
+            }
+        }
+        let pp_policy = &self.policy;
+        if !has_pp && (pp_policy.pp_detect_s.is_some() || pp_policy.pp_restart_s.is_some()
+            || pp_policy.pp_reload.is_some() || pp_policy.pp_local_reload_gbps.is_some())
+        {
+            return Err("PP restart parameters require a configured PP role".into());
+        }
+        for (key, s) in [("pp_detect_s", pp_policy.pp_detect_s), ("pp_restart_s", pp_policy.pp_restart_s)] {
+            if s.is_some_and(|s| !s.is_finite() || s < 0.0) {
+                return Err(format!("[policy] {key} must be finite and nonnegative"));
+            }
+        }
+        if pp_policy.pp_local_reload_gbps.is_some_and(|rate| !rate.is_finite() || rate <= 0.0) {
+            return Err("[policy] pp_local_reload_gbps must be finite and positive".into());
         }
         for a in [
             &self.runs.artifacts.requests,

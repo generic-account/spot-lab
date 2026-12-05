@@ -46,14 +46,22 @@ pub fn plan_roles(cfg: &RunConfig, catalog: &Catalog) -> Result<Vec<RolePlan>, S
         if rc.tp == 0 || ty.gpus % rc.tp != 0 {
             return Err(format!("tp {} must divide {} GPUs", rc.tp, ty.gpus));
         }
-        let rpi = rc.replicas_per_instance.unwrap_or(ty.gpus / rc.tp);
+        let pp = cfg.role_uses_pp(rc);
+        if pp && (rc.pp == 0 || rc.replicas_per_instance.is_some_and(|rpi| rpi != 1)
+            || (rc.pp > 1 && rc.tp != ty.gpus))
+        {
+            return Err(format!("role {role}: invalid PP member packing"));
+        }
+        let rpi = if pp { 1 } else { rc.replicas_per_instance.unwrap_or(ty.gpus / rc.tp) };
         if rpi == 0 || rpi > ty.gpus / rc.tp || rc.replicas % rpi != 0 || rc.replicas == 0 {
             return Err(format!(
                 "role {role}: {} replicas do not pack into instances of {rpi} replicas",
                 rc.replicas
             ));
         }
-        let n_inst = rc.replicas / rpi;
+        let width = if pp { rc.pp } else { 1 };
+        let groups = rc.replicas / rpi;
+        let n_inst = groups.checked_mul(width).ok_or_else(|| format!("role {role}: fleet exceeds u32"))?;
         let (n_spot, standby) = if let Some(mix) = &rc.market_mix {
             let mut active = 0u64;
             let mut spot = 0u64;
@@ -83,6 +91,9 @@ pub fn plan_roles(cfg: &RunConfig, catalog: &Catalog) -> Result<Vec<RolePlan>, S
             if active != u64::from(n_inst) {
                 return Err(format!("role {role}: market_mix has {active} active instances, expected {n_inst}"));
             }
+            if spot % u64::from(width) != 0 {
+                return Err(format!("role {role}: active markets must each form whole PP groups"));
+            }
             (spot as u32, Ok(standby))
         } else {
             let standby = standby_market(rc).map(|market| match market {
@@ -92,7 +103,7 @@ pub fn plan_roles(cfg: &RunConfig, catalog: &Catalog) -> Result<Vec<RolePlan>, S
             if cfg.schema == "run.v3" {
                 standby.as_ref().map_err(Clone::clone)?;
             }
-            ((rc.spot_fraction * f64::from(n_inst)).round() as u32, standby)
+            ((rc.spot_fraction * f64::from(groups)).round() as u32 * width, standby)
         };
         out.push(RolePlan {
             role,

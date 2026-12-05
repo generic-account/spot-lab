@@ -27,7 +27,7 @@ def test_fixture_covers_every_table_and_scenario():
     for run in (A, B):
         o = json.loads((run / "outputs.json").read_text())
         seen |= set(S.tables_for(o["level"], o["workload_form"]))
-    assert seen == set(S.TABLES)
+    assert seen == set(S.tables_for("full", "session"))
     req = S.read_table(A / "requests.parquet").to_pydict()
     assert {"completed", "timed_out", "censored"} <= set(req["status"])
     assert {"in_place", "recomputed_at_kill"} <= set(req["recovery_path"])
@@ -236,3 +236,78 @@ def test_session_checks(tmp_path):
     s["session_slo_fail"]["interactive"]["met"] += 1
     (d / "summary.json").write_text(json.dumps(s))
     assert any("session_slo_fail" in e for e in S.validate_run_dir(d))
+
+
+def test_pp_v2_reader_validator_and_backfill_with_v1(tmp_path):
+    from analysis import ledger, outputs
+    from tools.planner import outputs as merge
+
+    def make_pp(parent, level):
+        d = MF.write_run(parent, "A", level)
+        manifest = d / "outputs.json"
+        o = json.loads(manifest.read_text())
+        assert S.validate_run_dir(d) == []
+        assert S.TABLES["pp_replica_events"][0] not in o["files"]
+        summary_path = d / "summary.json"
+        summary = json.loads(summary_path.read_text())
+        lo, hi = summary["window"]
+        place = dict(t_s=lo, seq=0, role="aggregated", replica_id=0, generation=0, layout_id=12,
+                     transition="attached", state="reconfiguring", p=1, worker=0, member_ids=[0],
+                     causal_instance_ids=[], causal_event_ids=[], failure_json=None)
+        joined = dict(place, seq=1, transition="joined", state="serving")
+        failure = {"role": "aggregated", "failed_execution": {"replica": 0, "generation": 0},
+                   "expected_repair": {"replica": 0, "generation": 1}, "failed": ["0/test"],
+                   "cause": {"physical_loss": {"head_lost": False, "victims": [
+                       {"instance": 0, "event": None, "kind": "user_terminate"}]}},
+                   "occurred_at": hi - 1, "detect_at": hi - 1}
+        lost = dict(place, seq=2, t_s=hi - 1, transition="invalidated", state="orphaned",
+                    causal_instance_ids=[0], causal_event_ids=[None], failure_json=json.dumps(failure))
+        rows = [place, joined, lost]
+        table = pa.Table.from_pylist(rows, schema=S.arrow_schema("pp_replica_events", []))
+        name, schema = S.TABLES["pp_replica_events"]
+        pq.write_table(table, d / name)
+        o["schema"] = S.PP_OUTPUTS_SCHEMA
+        o["files"][name] = dict(schema=schema, rows=table.num_rows, bytes=(d / name).stat().st_size)
+        manifest.write_text(json.dumps(o))
+        summary["pp"] = {"aggregated": {
+            "orphaned_replica_s": 1, "reconfiguring_replica_s": 0,
+            "serving_replica_s_by_p": {"1": hi - lo - 1},
+            "reload": "remote_all", "detect_s": 0, "restart_s": 60, "local_reload_bytes_per_s": None,
+        }}
+        summary_path.write_text(json.dumps(summary))
+        return d
+
+    root = tmp_path / "runs"
+    d = make_pp(root, "standard")
+    v1 = MF.write_run(root, "B", "full")
+    assert S.validate_run_dir(d) == S.validate_run_dir(v1) == []
+    events = outputs.load_pp_replica_events(root)
+    assert list(events["seq"]) == [0, 1, 2]
+    assert set(events["run_id"]) == {d.name}
+    assert list(events.iloc[2]["causal_instance_ids"]) == [0]
+    assert ledger.summary_columns(json.loads((d / "summary.json").read_text()))["pp_aggregated_orphaned_replica_s"] == 1
+    full = make_pp(tmp_path / "backfill", "full")
+    assert merge.compare_run_dirs(d, full) == []
+    merge.install_backfill(d, full)
+    assert merge.run_level(d) == "full"
+    assert S.validate_run_dir(d) == []
+    _rewrite(d, "pp_replica_events", lambda t: t.slice(1))
+    assert any("seq must be contiguous" in e for e in S.validate_run_dir(d))
+
+
+def test_pp_rebill_uses_physical_members_and_rounds_whole_groups():
+    from analysis.ff_rebill import _rebill_ineligibility, price_sums_by_role
+
+    rc = dict(instance_type="test", tp=1, pp=2, replicas=3, spot_fraction=0.5, standby=1)
+    table = dict(aggregated=dict(rc, multi_instance="pp"))
+    provider = {"schema": "provider.v2", "billing": {"rules": "aws_linux_v1", "granularity_s": 1,
+                "refund": {"kind": "none"}}, "instance_type": [{"name": "test", "gpus": 1}]}
+    assert _rebill_ineligibility({"candidate": table}, provider) is None
+    assert price_sums_by_role(table, {"test": 2.0}, 0.5, {"aggregated": 1}) == {
+        "aggregated": (8.0, 1.0, 6, 1)
+    }
+    table["aggregated"]["market_mix"] = [{"slot": "active", "market": "spot", "count": 3},
+                                          {"slot": "active", "market": "on_demand", "count": 3}]
+    assert "whole PP groups" in _rebill_ineligibility({"candidate": table}, provider)
+    with pytest.raises(ValueError, match="whole groups"):
+        price_sums_by_role(table, {"test": 2.0}, 0.5, {"aggregated": 1})

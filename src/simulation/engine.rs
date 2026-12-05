@@ -597,7 +597,7 @@ impl Topology {
         let cluster = &spec.cluster;
         cluster.step_cost.validate()?;
         let memory = spec.pp.is_none().then_some(memory);
-        let n = cluster.num_workers.max(1) as usize;
+        let n = if spec.pp.is_some() { cluster.num_workers } else { cluster.num_workers.max(1) } as usize;
         let ranks = cluster.kv_ranks() as usize;
         let mut workers = Vec::with_capacity(n * ranks);
         for w in 0..n {
@@ -663,7 +663,6 @@ impl Topology {
             topology.kv_link_bw,
         )?
         .shared_handle();
-        let p_count = topology.prefill.graph_workers().0;
         let prefill = PoolSpec {
             cluster: topology.prefill.clone(),
             scheduler: prefill_scheduler,
@@ -675,12 +674,13 @@ impl Topology {
             pp: decode_pp,
         };
         let p_workers = Self::build_pool(&prefill, &model, &memory, 0)?;
+        let p_count = p_workers.len();
         let d_workers = Self::build_pool(&decode, &model, &memory, p_count)?;
         // Every hand-off route must exist up front (a missing NIC template
         // and no `kv_link_bw` is a config error, not a run-time one).
         let pools = {
             let mut g = memory.lock().unwrap();
-            let d_count = topology.decode.graph_workers().0;
+            let d_count = d_workers.len();
             for p in 0..p_count {
                 for d in 0..d_count {
                     g.handoff_path(p, p_count + d)?;
@@ -1707,6 +1707,27 @@ impl Engine {
                 worker: leader,
             },
         );
+        Ok(())
+    }
+
+    /// Publish a PP worker at the driver's start fence, after the physical
+    /// events and NIC updates at the current engine timestamp have settled.
+    pub fn activate_pp_worker(&mut self, worker: WorkerId) -> Result<(), String> {
+        let &(pool, slot) = self.topology.slot_of.get(&worker)
+            .ok_or_else(|| format!("no worker {worker} in the topology"))?;
+        let p = &self.topology.pools[pool];
+        if p.spec.pp.is_none() {
+            return Err(format!("worker {worker} is not a PP worker"));
+        }
+        let graph = self.topology.memory.lock().unwrap();
+        if !graph.member_nodes(worker.0 as usize).is_some_and(|nodes| {
+            nodes.iter().all(|&node| graph.pp_node_live(node) == Some(true))
+        }) {
+            return Err(format!("worker {worker} has a dead PP member"));
+        }
+        drop(graph);
+        self.join_worker(pool, p.leader_of(slot))
+            .ok_or_else(|| format!("PP worker {worker} is not Starting"))?;
         Ok(())
     }
 

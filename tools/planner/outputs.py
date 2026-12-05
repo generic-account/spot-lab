@@ -202,6 +202,13 @@ def compare_core(a: Path, b: Path, level_a: Optional[str] = None, level_b: Optio
             continue
         if not same:
             diffs.append(f"{name}: differs")
+    # PP history is a lifecycle artifact written identically at every v2 level.
+    pp_name = S.TABLES["pp_replica_events"][0]
+    pp_a, pp_b = a / pp_name, b / pp_name
+    if la != "legacy" and lb != "legacy" and pp_a.is_file() != pp_b.is_file():
+        diffs.append(f"{pp_name}: present in one run only")
+    elif pp_a.is_file() and pp_b.is_file() and pp_a.read_bytes() != pp_b.read_bytes():
+        diffs.append(f"{pp_name}: differs")
     return diffs
 
 
@@ -237,7 +244,7 @@ def compare_run_dirs(a: Path, b: Path, volatile: Sequence[str] = ()) -> List[str
         for rel in sorted(outs - fs):
             diffs.append(f"{rel}: listed in outputs.json but missing in {side} run dir")
     if la == lb and la != "legacy":
-        for rel in sorted((fa & oa) | (fb & ob)):
+        for rel in sorted(((fa & oa) | (fb & ob)) - {S.TABLES["pp_replica_events"][0]}):
             if (rel in fa) != (rel in fb):
                 diffs.append(f"{rel}: present in {'first' if rel in fa else 'second'} only (same level {la})")
             elif rel == OUTPUTS_JSON:

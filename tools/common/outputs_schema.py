@@ -27,6 +27,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 OUTPUTS_SCHEMA = "outputs.v1"
+PP_OUTPUTS_SCHEMA = "outputs.v2"
 LEVELS = ("minimal", "standard", "full")
 LEVEL_RANK = {"legacy": 0, "minimal": 1, "standard": 2, "full": 3}
 INSTANCE_EVENTS_FILTER = "used_pools.v2"
@@ -48,10 +49,11 @@ TABLES = {
     "ts_role": ("ts_role.parquet", "ts_role.v1"),
     "ts_replica": ("ts_replica.parquet", "ts_replica.v1"),
     "actions": ("actions.parquet", "actions.v1"),
+    "pp_replica_events": ("pp_replica_events.parquet", "pp_replica_events.v1"),
 }
 
 
-def tables_for(level: str, workload_form: str) -> List[str]:
+def tables_for(level: str, workload_form: str, schema: str = OUTPUTS_SCHEMA) -> List[str]:
     """Tables a run at `level` writes. `sessions` only for `workload_form == "session"`."""
     if level not in LEVELS:
         raise ValueError(f"unknown output level {level!r}")
@@ -60,6 +62,8 @@ def tables_for(level: str, workload_form: str) -> List[str]:
         out += ["ts_replica", "requests"] + (["sessions"] if workload_form == "session" else [])
     if level == "full":
         out.append("flows")
+    if schema == PP_OUTPUTS_SCHEMA:
+        out.append("pp_replica_events")
     return out
 
 
@@ -85,7 +89,7 @@ HANDOFF_OUTCOMES = ("delivered", "cancelled", "source_killed", "destination_kill
 ACTION_KINDS = ("mig_begin", "mig_frozen", "mig_delivered", "mig_aborted", "mig_refused",
                 "evict_request", "reroute", "resubmit", "policy_action")
 POLICY_ACTIONS = ("drain", "kill_workers", "terminate", "launch", "promote", "resubmit", "drop",
-                  "timer", "migrate", "cancel_migration", "evict")
+                  "timer", "migrate", "cancel_migration", "evict", "reconfigure_pp", "assign_pp_standby")
 ABORT_REASONS = ("no_capacity", "precondition", "source_killed", "dest_killed", "finished",
                  "preempted", "cancelled", "policy")
 
@@ -99,6 +103,9 @@ ENUMS = {
     ("ts_role", "role"): ROLES,
     ("ts_replica", "role"): ROLES,
     ("ts_replica", "state"): REPLICA_STATES,
+    ("pp_replica_events", "role"): ROLES,
+    ("pp_replica_events", "transition"): ("planned", "attached", "joined", "drained", "invalidated"),
+    ("pp_replica_events", "state"): ("orphaned", "reconfiguring", "serving"),
     ("actions", "kind"): ACTION_KINDS,
     ("actions", "action"): POLICY_ACTIONS,
     ("actions", "reason"): ABORT_REASONS + ("notice",),
@@ -128,6 +135,8 @@ class Col:
 _ARROW = {
     "bool": pa.bool_(), "u8": pa.uint8(), "u16": pa.uint16(), "u32": pa.uint32(), "u64": pa.uint64(),
     "f32": pa.float32(), "f64": pa.float64(), "string": pa.string(), "dict": pa.string(),
+    "list<u64>": pa.list_(pa.field("item", pa.uint64(), nullable=False)),
+    "list<u64?>": pa.list_(pa.field("item", pa.uint64(), nullable=True)),
     "list<u32>": pa.list_(pa.field("item", pa.uint32(), nullable=False)),
     "list<recovery>": pa.list_(pa.field("item", pa.struct([
         pa.field("t_s", pa.float64(), nullable=False),
@@ -314,9 +323,27 @@ ACTIONS = [
     Col("action", "dict", True, "-", "policy_action: " + " | ".join(POLICY_ACTIONS)),
 ]
 
+PP_REPLICA_EVENTS = [
+    Col("t_s", "f64", False, "s", "simulated timestamp"),
+    Col("seq", "u64", False, "-", "PP event sequence in this run"),
+    Col("role", "dict", False, "-", "configured PP role"),
+    Col("replica_id", "u64", False, "-", "logical replica ID"),
+    Col("generation", "u64", False, "-", "execution generation, retiring key on invalidation and drain"),
+    Col("layout_id", "u64", False, "-", "role layout"),
+    Col("transition", "dict", False, "-", "planned, attached, joined, drained or invalidated"),
+    Col("state", "dict", False, "-", "resulting state"),
+    Col("p", "u32", False, "members", "number of slots in the layout"),
+    Col("worker", "u32", True, "-", "historical IL leader, where attached"),
+    Col("member_ids", "list<u64>", False, "-", "known members in stage order"),
+    Col("causal_instance_ids", "list<u64>", False, "-", "physical loss victims, sorted"),
+    Col("causal_event_ids", "list<u64?>", False, "-", "event ID paired with each victim, null for user termination"),
+    Col("failure_json", "string", True, "-", "serialized PpFailure for invalidated executions"),
+]
+
 COLUMNS: Dict[str, List[Col]] = {
     "requests": REQUESTS, "sessions": SESSIONS, "flows": FLOWS, "ts_fleet": TS_FLEET,
     "ts_role": TS_ROLE, "ts_replica": TS_REPLICA, "actions": ACTIONS,
+    "pp_replica_events": PP_REPLICA_EVENTS,
 }
 
 # Row order every writer must produce (ties never occur for the keys given).
@@ -328,6 +355,7 @@ ROW_ORDER = {
     "ts_role": "(t_lo, role) ascending, role in the order aggregated, prefill, decode",
     "ts_replica": "(t_lo, worker) ascending",
     "actions": "emission order (t_s non-decreasing)",
+    "pp_replica_events": "(t_s, seq) ascending",
 }
 
 
@@ -561,8 +589,8 @@ def validate_outputs_json(o: dict) -> List[str]:
     if a is not None and (not isinstance(a, dict) or not a or set(a) - set(ANOMALIES)
                           or not all(isinstance(v, int) and v > 0 for v in a.values())):
         errs.append(f"outputs.json: anomalies must be a non-empty object of positive counts over {list(ANOMALIES)}")
-    if o["schema"] != OUTPUTS_SCHEMA:
-        errs.append(f"outputs.json: schema {o['schema']!r} != {OUTPUTS_SCHEMA!r}")
+    if o["schema"] not in (OUTPUTS_SCHEMA, PP_OUTPUTS_SCHEMA):
+        errs.append(f"outputs.json: unknown schema {o['schema']!r}")
     if o["level"] not in LEVELS:
         errs.append(f"outputs.json: level {o['level']!r}")
         return errs
@@ -576,7 +604,7 @@ def validate_outputs_json(o: dict) -> List[str]:
         errs.append("outputs.json: cost_attribution")
     if o["roles"] not in (["aggregated"], ["prefill", "decode"]):
         errs.append(f"outputs.json: roles {o['roles']!r} must be [aggregated] or [prefill, decode]")
-    want = {TABLES[t][0]: TABLES[t][1] for t in tables_for(o["level"], o["workload_form"])}
+    want = {TABLES[t][0]: TABLES[t][1] for t in tables_for(o["level"], o["workload_form"], o["schema"])}
     if set(o["files"]) != set(want):
         errs.append(f"outputs.json: files {sorted(o['files'])} != {sorted(want)}")
     for f, meta in o["files"].items():
@@ -642,6 +670,43 @@ def validate_table(t: pa.Table, table: str, slo_names: Sequence[str]) -> List[st
                 if (st != "completed") != (m == SLO_NOT_COMPLETED) or m > 8 or (m & 8 and m != 8):
                     errs.append(f"requests row {k}: slo_fail_{L} = {m} inconsistent with status {st}")
                     break
+    if table == "pp_replica_events":
+        placements = {}
+        if d["seq"] != list(range(t.num_rows)):
+            errs.append("pp_replica_events: seq must be contiguous from zero")
+        for i, row in enumerate(t.to_pylist()):
+            transition, state, worker = row["transition"], row["state"], row["worker"]
+            members = row["member_ids"]
+            victims, events = row["causal_instance_ids"], row["causal_event_ids"]
+            if not 0 < row["p"] or len(members) > row["p"] or len(set(members)) != len(members):
+                errs.append(f"pp_replica_events row {i}: invalid member list")
+            if transition in ("attached", "joined"):
+                if len(members) != row["p"] or worker is None:
+                    errs.append(f"pp_replica_events row {i}: incomplete worker placement")
+            if worker is not None:
+                placement = (row["role"], row["replica_id"], row["generation"], row["layout_id"], members)
+                if placements.setdefault(worker, placement) != placement:
+                    errs.append(f"pp_replica_events row {i}: inconsistent historical worker placement")
+            if ((transition in ("drained", "invalidated") and state != "orphaned")
+                    or (transition == "joined" and state != "serving")
+                    or (transition == "attached" and state != "reconfiguring")):
+                errs.append(f"pp_replica_events row {i}: invalid resulting state")
+            failure = row["failure_json"]
+            if (failure is None) != (transition != "invalidated"):
+                errs.append(f"pp_replica_events row {i}: invalid failure attribution")
+            try:
+                failure = json.loads(failure) if failure is not None else {}
+                physical = failure.get("cause", {}).get("physical_loss", {})
+                pairs = [(v["instance"], v["event"]) for v in physical.get("victims", [])]
+                if (len(victims) != len(events) or pairs != list(zip(victims, events))
+                        or pairs != sorted(set(pairs), key=lambda p: (p[0], -1 if p[1] is None else p[1]))):
+                    errs.append(f"pp_replica_events row {i}: inconsistent causal victim/event pairs")
+                if failure and (failure["failed_execution"] != {"replica": row["replica_id"], "generation": row["generation"]}
+                                or failure["failed"] != sorted(set(failure["failed"]))
+                                or failure["occurred_at"] != row["t_s"] or failure["detect_at"] < row["t_s"]):
+                    errs.append(f"pp_replica_events row {i}: inconsistent failure record")
+            except (ValueError, TypeError, KeyError, AttributeError):
+                errs.append(f"pp_replica_events row {i}: malformed failure record")
     if table.startswith("ts_") and t.num_rows:
         for k, (a, b) in enumerate(zip(d["t_lo"], d["t_hi"])):
             if not a < b:
@@ -657,6 +722,8 @@ def _check_order(table: str, d: dict) -> List[str]:
         key = list(zip(d["copy"], [s.encode() for s in d["unit"]]))
     elif table == "flows":
         key = list(zip(d["start_s"], d["id"]))
+    elif table == "pp_replica_events":
+        key = list(zip(d["t_s"], d["seq"]))
     elif table == "ts_fleet":
         key = d["t_lo"]
     elif table == "ts_role":
@@ -696,6 +763,51 @@ def _check_grid(d: dict, dt: float, window, sim_end_min: float, where: str, tile
     return errs
 
 
+def _check_pp_summary(summary, events, roles):
+    pp = summary.get("pp")
+    if not isinstance(pp, dict) or not pp or not set(pp) <= set(roles):
+        return ["summary.pp: expected PP roles from outputs.json"]
+    if not set(events.get("role", ())) <= set(pp):
+        return ["pp_replica_events: role missing from summary.pp"]
+    errs = []
+    lo, hi = summary["window"]
+    totals = {r: {"orphaned_replica_s": 0.0, "reconfiguring_replica_s": 0.0, "serving_replica_s_by_p": {}}
+              for r in pp}
+    last = {}
+
+    def add(prev, end):
+        t, role, state, p = prev
+        dt = max(0, min(end, hi) - max(t, lo))
+        if state == "serving":
+            by_p = totals[role]["serving_replica_s_by_p"]
+            by_p[str(p)] = by_p.get(str(p), 0.0) + dt
+        else:
+            totals[role][f"{state}_replica_s"] += dt
+
+    for replica, t, r, s, p in zip(*(events[k] for k in ("replica_id", "t_s", "role", "state", "p"))):
+        if replica in last:
+            add(last[replica], t)
+        last[replica] = (t, r, s, p)
+    for prev in last.values():
+        add(prev, hi)
+    for role, entry in pp.items():
+        try:
+            if (entry["reload"] not in ("remote_all", "local_survivors")
+                    or not all(math.isfinite(entry[k]) and entry[k] >= 0 for k in ("detect_s", "restart_s"))
+                    or (entry["local_reload_bytes_per_s"] is not None
+                        and not (0 < entry["local_reload_bytes_per_s"] < math.inf))):
+                errs.append(f"summary.pp.{role}: invalid restart parameters")
+            for k, expected in totals[role].items():
+                got = entry[k]
+                equal = (set(got) == set(expected) and all(math.isclose(got[p], v, abs_tol=1e-9)
+                         for p, v in expected.items())) if isinstance(expected, dict) else math.isclose(got, expected, abs_tol=1e-9)
+                if not equal:
+                    errs.append(f"summary.pp.{role}.{k}: differs from replica events")
+        except (TypeError, KeyError):
+            errs.append(f"summary.pp.{role}: malformed totals")
+    return errs
+
+
 def validate_run_dir(run_dir: Path) -> List[str]:
     """Validates an outputs-v1 run directory: outputs.json, every listed table against its frozen
     schema, the summary additions, the instance_events filter, and the cross-file invariants of
@@ -714,7 +826,7 @@ def validate_run_dir(run_dir: Path) -> List[str]:
         errs.append("outputs.json slo_names != summary.slo keys")
     errs += validate_summary_additions(summary, slo, o["workload_form"], o["roles"])
     t: Dict[str, dict] = {}
-    for name in tables_for(o["level"], o["workload_form"]):
+    for name in tables_for(o["level"], o["workload_form"], o["schema"]):
         fname, _ = TABLES[name]
         fp = run_dir / fname
         if not fp.is_file():
@@ -726,6 +838,10 @@ def validate_run_dir(run_dir: Path) -> List[str]:
             errs.append(f"outputs.json files.{fname}: rows/bytes do not match the file")
         errs += validate_table(tab, name, slo)
         t[name] = _normalize(tab).to_pydict()
+    if o["schema"] == PP_OUTPUTS_SCHEMA and "pp_replica_events" in t and not errs:
+        errs += _check_pp_summary(summary, t["pp_replica_events"], o["roles"])
+    elif o["schema"] == OUTPUTS_SCHEMA and "pp" in summary:
+        errs.append("summary.pp requires outputs.v2")
     insts = read_jsonl(run_dir / "instances.jsonl")
     evs = read_jsonl(run_dir / "instance_events.jsonl")
     if filter_instance_events(evs, insts) != evs:
@@ -1285,6 +1401,7 @@ _TITLES = {
     "ts_role": "`ts_role.parquet` (`ts_role.v1`): one row per (interval, role)",
     "ts_replica": "`ts_replica.parquet` (`ts_replica.v1`): one row per (interval, replica)",
     "actions": "`actions.parquet` (`actions.v1`): one row per action",
+    "pp_replica_events": "`pp_replica_events.parquet` (`pp_replica_events.v1`, v2 only): one row per PP lifecycle transition",
 }
 
 

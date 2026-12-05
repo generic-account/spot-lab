@@ -3,7 +3,7 @@
 use inference_lab::kv_cache::Endpoint;
 
 use super::*;
-use crate::driver::{instances::Inst, LoadPlan, LoadReadiness, LoadStage, WEIGHT_SOURCE};
+use crate::driver::{instances::Inst, LoadPlan, LoadReadiness, LoadStage, PpMemberKey, WEIGHT_SOURCE};
 
 impl WeightLoad {
     /// Resolve the current loaders for the one-member replica layout.
@@ -37,6 +37,7 @@ impl WeightLoad {
         };
         Ok(LoadPlan {
             readiness: LoadReadiness {
+                pp: None,
                 required_stages: (0..stages.len()).collect(),
                 replicas: inst.replicas.clone(),
                 deser_s,
@@ -44,6 +45,40 @@ impl WeightLoad {
             stages,
         })
     }
+    pub(in crate::driver) fn pp_member_plan(
+        &self,
+        inst: &Inst,
+        member: PpMemberKey,
+        local_rate: Option<f64>,
+        deserialize_rate: f64,
+        source: Option<Endpoint>,
+    ) -> Result<LoadPlan, String> {
+        let node = inst.node.ok_or_else(|| format!("PP member {} has no node", inst.id()))?;
+        let (stages, deser_s) = match *self {
+            #[cfg(test)]
+            Self::Fixed { s } => (Vec::new(), s),
+            Self::Flow { bytes, cap_bytes_per_s, deser_s, .. } => match local_rate {
+                Some(rate) if source.is_none() => (Vec::new(), bytes as f64 / rate.min(deserialize_rate)),
+                _ if bytes == 0 => (Vec::new(), deser_s),
+                _ => (vec![LoadStage {
+                    bytes,
+                    src: source.unwrap_or_else(|| Endpoint::External(WEIGHT_SOURCE.into())),
+                    dst: Endpoint::Node(node),
+                    cap_bytes_per_s,
+                }], deser_s),
+            }
+        };
+        Ok(LoadPlan {
+            readiness: LoadReadiness {
+                pp: Some(member),
+                required_stages: (0..stages.len()).collect(),
+                replicas: vec![member.execution.replica],
+                deser_s,
+            },
+            stages,
+        })
+    }
+
 }
 
 /// The NIC of `ty` as IL's node-shared `[memory.nic]` (arch §8.6), in bytes/s scaled by the

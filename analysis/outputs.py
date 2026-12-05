@@ -1,4 +1,4 @@
-"""Run outputs v1 loaders (docs/design/outputs.md §7; contract docs/schemas.md §6.7).
+"""Run outputs v1 and v2 loaders (docs/design/outputs.md §7; contract docs/schemas.md §6.7).
 
 Read-only, lazy pyarrow loaders over the run dirs of a runs directory, in place, in the spirit of
 `analysis.ledger.load_ledger`. Every frame carries ``run_id`` (the run dir holding the data);
@@ -644,6 +644,12 @@ def load_flows(runs_dir, run_ids: RunsArg = None, columns=None, filter=None, *, 
                plan_dir=None) -> pd.DataFrame:
     """``flows`` (``full`` level, or legacy ``flows.jsonl.zst``)."""
     return _load(runs_dir, "flows", run_ids, columns, filter, join, legacy, plan_dir)
+
+
+def load_pp_replica_events(runs_dir, run_ids: RunsArg = None, columns=None, filter=None, *,
+                           join=None, plan_dir=None) -> pd.DataFrame:
+    """PP execution history. Join worker attribution within each run on ``(run_id, worker)``."""
+    return _load(runs_dir, "pp_replica_events", run_ids, columns, filter, join, False, plan_dir)
 
 
 def load_timeseries(runs_dir, scope: str = "fleet", run_ids: RunsArg = None, columns=None, filter=None, *,

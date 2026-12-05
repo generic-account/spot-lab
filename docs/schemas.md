@@ -918,7 +918,7 @@ Written as `.jsonl.zst`; controlled by `[runs].artifacts` and always on for vali
 - `validation.jsonl` joins both sides on file line index. Per side: `ttft_s`, `e2e_s`, `mean_tpot_s`, `cached_tokens`, and status.
 - `validation_summary.json` reports relative errors (mean, p50, p90, p99) for TTFT, TPOT and E2E, plus throughput, prefix hit rate and the count of unmatched requests.
 
-### 6.7 Run outputs `outputs.v1` (WP S; G0 review round 1 answered)
+### 6.7 Run outputs `outputs.v1` and `outputs.v2`
 
 Design and rationale: `docs/design/outputs.md` (rev. 2).
 
@@ -991,7 +991,7 @@ Legacy `[runs].artifacts` (§6.4) is unchanged and orthogonal to the level.
 - `dict` is UTF-8 that writers dictionary-encode. Readers normalize `dictionary<int32, string>` to `string`.
 - `list<u32>` has non-null items.
 - `list<recovery>` is `list<struct<t_s: f64 not null, kind: string not null, instance: u64>>` with non-null items.
-- List child fields are named `item` and are non-nullable (`pa.list_(pa.field("item", T, nullable=False))`); the validator compares full types, child field included.
+- List child fields are named `item`. Items are non-nullable except in `list<u64?>` for v2 causal event IDs. The validator compares full types, including the child field.
 - **Narrow integers saturate** (`attempts`, `stall_count`, `num_preemptions`, `turns_*`: u16 at 65535). `copy` > u32::MAX is a writer error.
 
 **Null** is the Arrow field's `nullable` flag, and must match exactly. A non-nullable column contains no nulls.
@@ -1248,7 +1248,26 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `n` | u32 | yes | requests | policy_action resubmit/drop: number of requests |
 | `reason` | dict | yes | - | abort/refusal reason: no_capacity / precondition / source_killed / dest_killed / finished / preempted / cancelled / policy; reroute: notice |
 | `policy` | dict | yes | - | policy name (policy_action rows) |
-| `action` | dict | yes | - | policy_action: drain / kill_workers / terminate / launch / promote / resubmit / drop / timer / migrate / cancel_migration / evict |
+| `action` | dict | yes | - | policy_action: drain / kill_workers / terminate / launch / promote / resubmit / drop / timer / migrate / cancel_migration / evict / reconfigure_pp / assign_pp_standby |
+
+**`pp_replica_events.parquet` (`pp_replica_events.v1`, v2 only): one row per PP lifecycle transition.** Row order: (t_s, seq) ascending.
+
+| Column | Type | Null | Unit | Meaning |
+|---|---|---|---|---|
+| `t_s` | f64 | no | s | simulated timestamp |
+| `seq` | u64 | no | - | PP event sequence in this run |
+| `role` | dict | no | - | configured PP role |
+| `replica_id` | u64 | no | - | logical replica ID |
+| `generation` | u64 | no | - | execution generation, retiring key on invalidation and drain |
+| `layout_id` | u64 | no | - | role layout |
+| `transition` | dict | no | - | planned, attached, joined, drained or invalidated |
+| `state` | dict | no | - | resulting state |
+| `p` | u32 | no | members | number of slots in the layout |
+| `worker` | u32 | yes | - | historical IL leader, where attached |
+| `member_ids` | list<u64> | no | - | known members in stage order |
+| `causal_instance_ids` | list<u64> | no | - | physical loss victims, sorted |
+| `causal_event_ids` | list<u64?> | no | - | event ID paired with each victim, null for user termination |
+| `failure_json` | string | yes | - | serialized PpFailure for invalidated executions |
 <!-- END generated -->
 
 **`sessions.parquet` and `fixed_concurrency`.** The `fixed_concurrency` client slot (§5) is not a `sessions.v2` column. The simulator keeps it in memory as `SessionRecord.slot`. Proposed `sessions.v3`: a nullable u32 `slot` column, null outside `fixed_concurrency`. Not implemented: it would change the outputs v1 contract.
@@ -1404,6 +1423,53 @@ Keys (`SUMMARY_V1_KEYS`):
 | `c0000000000000c3` | legacy | run A as an older binary wrote it: no `outputs.json`, no summary additions, unfiltered `instance_events`, `requests.jsonl.zst` |
 
 `make_fixture.write_run(dir, name, level, window=…, drop_requests=…)` produces other levels and the edge cases the tests use: `minimal` for merge tests, a zero-length window, no requests, and scenario `O` (`d0000000000000d4`, not committed): a total outage with an instance killed before it is ready, a `ts_replica` gap, a buffered request and a `launch_unavailable` fallback pool. The toy billing is AWS-like (60 s minimum, first-hour refund), so run A's kill interval [60, 70) carries the refund settlement. Regenerate with `.venvs/tools/bin/python -m analysis.tests.fixtures.outputs_v1.make_fixture`. Validate any run dir with `python -m tools.common.outputs_schema RUN_DIR…`.
+
+#### 6.7.8 PP membership outputs
+
+A configured PP role selects `outputs.v2`, including when its width is one. The
+candidate's `multi_instance = "pp"` supplies the default for its roles.
+A role can override it with `multi_instance = "none"` or `"pp"`. Every v2 level
+includes `pp_replica_events.parquet` (`pp_replica_events.v1`) in addition to the
+tables listed in §6.7.1. The existing table schemas and physical settlement
+rules also apply to v2. A legacy-only run writes v1.
+
+Each PP row describes one logical replica transition. A planned row can list
+fewer member IDs than the target width if some slots are vacant. Attached and
+joined rows list every member in stage order. An invalidated or drained row
+names the retiring generation and shows the resulting `orphaned` state.
+An invalidated row carries the structured `PpFailure` in `failure_json`,
+including the old execution, expected successor at invalidation, sorted
+request IDs, causal kind, occurrence and detection times. The physical victim
+and event columns are parallel lists. Their event entry is null for a user
+termination. A startup retirement can have no worker, and a policy retirement
+has empty physical-victim lists. Workerless request-local failures have no
+replica transition. In PP, `actions.parquet` also recognizes `reconfigure_pp`
+and `assign_pp_standby`.
+
+Join request worker fields to the attached or joined row using the run and
+worker IDs. A request placed on `[A,B]` keeps A in its placement field even
+when B is the physical victim. Individual launch, kill, refund and transfer
+records retain their physical attribution. Merge and backfill compare PP
+history across output levels. Readers accept v1 and older runs without a PP
+table.
+
+Only PP runs write `summary.pp`. Its keys are configured PP roles. Each role
+records `orphaned_replica_s`, `reconfiguring_replica_s` and
+`serving_replica_s_by_p`, in replica-seconds clipped to the costed window.
+Serving includes ordinary drain until removal. The role also records
+`reload`, `detect_s`, `restart_s` and nullable `local_reload_bytes_per_s`.
+
+The `vllm_restart` controller accepts `[policy].pp_detect_s` (0 s by default)
+and `pp_restart_s` (60 s by default). It runs one coordinated init after all
+members finish loading. `pp_reload = "local_survivors"` uses a confirmed
+same-stage checkpoint at `pp_local_reload_gbps`, subject to the deserialize
+cap, with remote fallback. Setting the local rate models warm members with
+checkpoint residency. Download-then-deserialize retains a checkpoint on new
+members after loading. `"remote_all"` always uses the remote loader.
+`replace_at = "notice"` can boot a replacement during drain. Its load waits
+for repair authorization. PP standbys are nonresident and use typed slot
+assignment. Production CLI widths greater than one await stage timing and
+memory sizing. Driver fixtures inject a resolved layout, timing and KV capacity.
 
 ---
 

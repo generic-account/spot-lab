@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::types::{
+    ExecutionKey, PpActionError, PpActionId, PpActionOutcome, PpFailure, PpPlan,
+    PpReplicaView, PpStandbyAssignment, ReplicaId, RoleEpoch,
     Bill, CoverageTotals, Endpoint, FailedInfo, InstanceId, InstanceSlot, InstanceView, LaunchDecision, LaunchKey,
     LaunchOutcome, LaunchRequest, MigrationId, MigrationReport, Notice, Outcome, Peek,
     PhysicalInstance, PolicyNote, PoolEvent, PoolKey, ProbeDeferrals, ReplicaView, RequestId,
@@ -168,6 +170,16 @@ pub trait SessionSource: Send {
 /// reserve it; attempt = number of earlier `can_launch` calls for (pool, key_ns, slot) in this run.
 /// CORE is single-zone (zone from the experiment).
 pub trait Ctx {
+    fn pp_replica(&self, _id: ReplicaId) -> Option<PpReplicaView> { None }
+    fn pp_role_replicas(&self, _role: Role) -> Vec<PpReplicaView> { Vec::new() }
+    fn pp_role_epoch(&self, _role: Role) -> Option<RoleEpoch> { None }
+    fn reconfigure_pp(&mut self, _plan: PpPlan) -> Result<PpActionId, PpActionError> {
+        Err(PpActionError::Unsupported)
+    }
+    fn assign_pp_standby(&mut self, _assignment: PpStandbyAssignment) -> Result<PpActionId, PpActionError> {
+        Err(PpActionError::Unsupported)
+    }
+
     fn now(&self) -> Time;
     /// Owned, sorted by id.
     fn instances(&self) -> Vec<InstanceView>;
@@ -289,6 +301,12 @@ pub trait Ctx {
 
 /// Recovery policy (§5.5).
 pub trait RecoveryPolicy: Send {
+    fn supports_pp(&self, _role: Role) -> bool { false }
+    fn on_pp_action(&mut self, _ctx: &mut dyn Ctx, _id: PpActionId, _outcome: &PpActionOutcome) {}
+    fn on_pp_failure(&mut self, _ctx: &mut dyn Ctx, _failure: &PpFailure) {}
+    fn on_replica_drained(&mut self, _ctx: &mut dyn Ctx, _execution: ExecutionKey) {}
+    fn on_replica_ready(&mut self, _ctx: &mut dyn Ctx, _execution: ExecutionKey) {}
+
     fn name(&self) -> &'static str;
     fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, deadline: Time);
     /// `failed` is informational; the failures arrive via `on_failed`.

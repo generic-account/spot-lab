@@ -14,6 +14,11 @@ use spotlab_core::{
     RequestId, RequestProgress, Role, RunningView, Time, UnavailReason, WorkerRef,
 };
 
+use spotlab_core::{
+    PpActionError, PpActionId, PpPlan, PpReplicaView, PpStandbyAssignment,
+    ReplicaId, ReplicaTarget, RoleEpoch,
+};
+
 use super::buffer::Status;
 use super::Driver;
 
@@ -41,6 +46,8 @@ pub enum Action {
     KillWorkers(InstanceId),
     Terminate(InstanceId),
     Launch(LaunchAction),
+    ReconfigurePp(PpActionId, PpPlan),
+    AssignPpStandby(PpActionId, PpStandbyAssignment),
     Promote(InstanceId),
     /// Buffer indices.
     Resubmit(Vec<usize>, Time),
@@ -109,7 +116,10 @@ impl<'a> DriverCtx<'a> {
     fn resolve_flow_endpoint(&self, endpoint: &Endpoint) -> Option<IlEndpoint> {
         match endpoint {
             Endpoint::Instance(id) => {
-                self.d.insts.get(id).filter(|i| i.alive())?;
+                let inst = self.d.insts.get(id).filter(|i| i.alive())?;
+                if self.d.is_pp_instance(*id) {
+                    return inst.node.map(IlEndpoint::Node);
+                }
                 self.d.instance_workers(*id)
                     .next()
                     .map(|w| IlEndpoint::Gpu(w.0 as usize))
@@ -211,90 +221,8 @@ impl<'a> DriverCtx<'a> {
     }
 }
 
-impl Ctx for DriverCtx<'_> {
-    fn now(&self) -> Time {
-        self.d.now
-    }
-
-    /// Live (not ended) instances, sorted by id.
-    fn instances(&self) -> Vec<InstanceView> {
-        self.d
-            .insts
-            .values()
-            .filter(|i| i.alive())
-            .filter_map(|i| self.view(i.id()))
-            .collect()
-    }
-
-    /// Any known instance, ended ones included (state `Ended`); `None` for ids launched in this
-    /// callback.
-    fn instance(&self, id: InstanceId) -> Option<InstanceView> {
-        self.view(id)
-    }
-
-    fn request_progress(&self, r: &RequestId) -> Option<RequestProgress> {
-        let q = self.d.buf.get(r)?;
-        Some(RequestProgress {
-            id: q.id.clone(),
-            unit: q.unit.clone(),
-            release_t: q.release_t,
-            input_tokens: q.input_tokens,
-            // Live commits (patch 11) count before completion (review M1).
-            committed_output_tokens: q.delivered.max(q.committed),
-            first_token_t: q.first_token_t,
-            attempts: q.attempts,
-            instance: if q.status == Status::InEngine {
-                q.instance
-            } else {
-                None
-            },
-            buffered_failed: q.status == Status::HeldFailed,
-            last_commit_t: q.last_commit_t,
-        })
-    }
-
-    /// IL's estimate (patch 4 `MemoryGraph::estimate_flow`) for a new flow at the share it would
-    /// get now: an instance maps to the GPU of its first live IL replica (`None` without one),
-    /// an external endpoint to IL's external vertex of that name (`None` if unknown).
-    fn flow_estimate_s(&self, bytes: u64, src: &Endpoint, dst: &Endpoint) -> Option<f64> {
-        let (s, d) = (self.resolve_flow_endpoint(src)?, self.resolve_flow_endpoint(dst)?);
-        let g = self.d.engine.memory();
-        let g = g.lock().unwrap();
-        if let (Endpoint::Worker(a), Endpoint::Worker(b)) = (src, dst) {
-            // A worker-to-worker copy is a decode migration: estimate it on the path
-            // `submit_migration` takes (node NICs, or the hand-off route with its core edge),
-            // with the source's notice deadline (review M1).
-            let (a, b) = (a.0 as usize, b.0 as usize);
-            return g
-                .estimate_migration(a, b, bytes, self.d.p.rec_flow_cap, g.worker_deadline(a))
-                .ok();
-        }
-        g.estimate_flow(&s, &d, bytes, self.d.p.rec_flow_cap).ok()
-    }
-
-    fn drain(&mut self, inst: InstanceId) {
-        if self.check_instance(inst, "drain") {
-            self.actions.push(Action::Drain(inst));
-        }
-    }
-
-    fn kill_workers(&mut self, inst: InstanceId) {
-        if self.check_instance(inst, "kill_workers") {
-            if self.d.wants_drained && self.d.insts[&inst].draining_since.is_some() {
-                self.errors.push(format!("kill_workers({}): instance is draining or drained", inst.0));
-                return;
-            }
-            self.actions.push(Action::KillWorkers(inst));
-        }
-    }
-
-    fn terminate(&mut self, inst: InstanceId) {
-        if self.check_instance(inst, "terminate") {
-            self.actions.push(Action::Terminate(inst));
-        }
-    }
-
-    fn launch(&mut self, r: LaunchRequest) -> LaunchOutcome {
+impl DriverCtx<'_> {
+    pub(super) fn reserve_launch(&mut self, r: LaunchRequest) -> LaunchOutcome {
         let now = self.d.now;
         let Some(spec) = self.d.p.roles.iter().find(|s| s.role == r.role).cloned() else {
             self.errors
@@ -395,7 +323,133 @@ impl Ctx for DriverCtx<'_> {
         }
     }
 
+}
+
+impl Ctx for DriverCtx<'_> {
+    fn now(&self) -> Time {
+        self.d.now
+    }
+
+    /// Live (not ended) instances, sorted by id.
+    fn instances(&self) -> Vec<InstanceView> {
+        self.d
+            .insts
+            .values()
+            .filter(|i| i.alive())
+            .filter_map(|i| self.view(i.id()))
+            .collect()
+    }
+
+    /// Any known instance, ended ones included (state `Ended`); `None` for ids launched in this
+    /// callback.
+    fn instance(&self, id: InstanceId) -> Option<InstanceView> {
+        self.view(id)
+    }
+
+    fn pp_replica(&self, id: ReplicaId) -> Option<PpReplicaView> {
+        self.d.pp_view(id)
+    }
+
+    fn pp_role_replicas(&self, role: Role) -> Vec<PpReplicaView> {
+        self.d.pp.groups.keys().filter_map(|&id| self.d.pp_view(id))
+            .filter(|v| v.role == role).collect()
+    }
+
+    fn pp_role_epoch(&self, role: Role) -> Option<RoleEpoch> {
+        self.d.pp.epochs.get(&role).copied()
+    }
+
+    fn reconfigure_pp(&mut self, plan: PpPlan) -> Result<PpActionId, PpActionError> {
+        let key = plan.replicas.first().and_then(|plan| match plan.target {
+            ReplicaTarget::Existing(key) => Some(key),
+            ReplicaTarget::New => None,
+        });
+        let id = self.d.pp_action_id(key);
+        self.actions.push(Action::ReconfigurePp(id, plan));
+        Ok(id)
+    }
+
+    fn assign_pp_standby(&mut self, assignment: PpStandbyAssignment) -> Result<PpActionId, PpActionError> {
+        let id = self.d.pp_action_id(Some(assignment.execution));
+        self.actions.push(Action::AssignPpStandby(id, assignment));
+        Ok(id)
+    }
+
+    fn request_progress(&self, r: &RequestId) -> Option<RequestProgress> {
+        let q = self.d.buf.get(r)?;
+        Some(RequestProgress {
+            id: q.id.clone(),
+            unit: q.unit.clone(),
+            release_t: q.release_t,
+            input_tokens: q.input_tokens,
+            // Live commits (patch 11) count before completion (review M1).
+            committed_output_tokens: q.delivered.max(q.committed),
+            first_token_t: q.first_token_t,
+            attempts: q.attempts,
+            instance: if q.status == Status::InEngine {
+                q.instance
+            } else {
+                None
+            },
+            buffered_failed: q.status == Status::HeldFailed,
+            last_commit_t: q.last_commit_t,
+        })
+    }
+
+    /// IL's estimate (patch 4 `MemoryGraph::estimate_flow`) for a new flow at the share it would
+    /// get now: an instance maps to the GPU of its first live IL replica (`None` without one),
+    /// an external endpoint to IL's external vertex of that name (`None` if unknown).
+    fn flow_estimate_s(&self, bytes: u64, src: &Endpoint, dst: &Endpoint) -> Option<f64> {
+        let (s, d) = (self.resolve_flow_endpoint(src)?, self.resolve_flow_endpoint(dst)?);
+        let g = self.d.engine.memory();
+        let g = g.lock().unwrap();
+        if let (Endpoint::Worker(a), Endpoint::Worker(b)) = (src, dst) {
+            // A worker-to-worker copy is a decode migration: estimate it on the path
+            // `submit_migration` takes (node NICs, or the hand-off route with its core edge),
+            // with the source's notice deadline (review M1).
+            let (a, b) = (a.0 as usize, b.0 as usize);
+            return g
+                .estimate_migration(a, b, bytes, self.d.p.rec_flow_cap, g.worker_deadline(a))
+                .ok();
+        }
+        g.estimate_flow(&s, &d, bytes, self.d.p.rec_flow_cap).ok()
+    }
+
+    fn drain(&mut self, inst: InstanceId) {
+        if self.check_instance(inst, "drain") {
+            self.actions.push(Action::Drain(inst));
+        }
+    }
+
+    fn kill_workers(&mut self, inst: InstanceId) {
+        if self.check_instance(inst, "kill_workers") {
+            if self.d.wants_drained && self.d.insts[&inst].draining_since.is_some() {
+                self.errors.push(format!("kill_workers({}): instance is draining or drained", inst.0));
+                return;
+            }
+            self.actions.push(Action::KillWorkers(inst));
+        }
+    }
+
+    fn terminate(&mut self, inst: InstanceId) {
+        if self.check_instance(inst, "terminate") {
+            self.actions.push(Action::Terminate(inst));
+        }
+    }
+
+    fn launch(&mut self, r: LaunchRequest) -> LaunchOutcome {
+        if self.d.pp.epochs.contains_key(&r.role) && (!r.standby || r.weights_resident) {
+            self.errors.push("PP active launches require a typed slot plan and standbys must be nonresident".into());
+            return LaunchOutcome::Unavailable { until: f64::INFINITY };
+        }
+        self.reserve_launch(r)
+    }
+
     fn promote_standby(&mut self, inst: InstanceId) {
+        if self.d.is_pp_instance(inst) {
+            self.errors.push("PP standbys require a typed slot assignment".into());
+            return;
+        }
         if self.check_instance(inst, "promote_standby") {
             // availability.md §3.5.4: once a tracked drain has started, the instance is terminal
             // except for `terminate` (a drain buffered in this callback is caught when applied).
@@ -410,7 +464,13 @@ impl Ctx for DriverCtx<'_> {
     }
 
     fn resubmit(&mut self, reqs: &[RequestId], at: Time) {
-        if let Some(idx) = self.held_failed(reqs, "resubmit") {
+        let reqs: Vec<_> = reqs.iter().filter(|req| {
+            self.d.buf.index.get(*req).is_none_or(|&i| !self.d.pp_has_hold(i))
+        }).cloned().collect();
+        if reqs.is_empty() {
+            return;
+        }
+        if let Some(idx) = self.held_failed(&reqs, "resubmit") {
             self.actions.push(Action::Resubmit(idx, at));
         }
     }
@@ -446,7 +506,14 @@ impl Ctx for DriverCtx<'_> {
         };
         i.replicas
             .iter()
-            .map(|id| self.d.replicas[id.0].view.clone())
+            .filter_map(|id| {
+                let view = &self.d.replicas[id.0].view;
+                if !self.d.pp.groups.contains_key(id) || view.members.iter().any(|m| m.instance == inst) {
+                    Some(view.clone())
+                } else {
+                    self.d.pp_historical_view(*id, inst)
+                }
+            })
             .collect()
     }
 
