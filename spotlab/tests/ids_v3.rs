@@ -739,6 +739,9 @@ fn configured_pp_layout_table_is_run_identity() {
     let mut cache = ContentCache::default();
     let id1 = identify(&pp1, &root.0, &mut cache).unwrap();
     assert!(id1.r.get("roles").and_then(|r| r.get("aggregated")).is_none(), "{}", id1.r);
+    // PP1: the candidate projection is r.candidate alone, as before.
+    let v3_id = |j: &Json| format!("{:016x}", key_hash(0, &[KeyPart::S(&j.to_string())]));
+    assert_eq!(id1.candidate_id, v3_id(&id1.r["candidate"]));
 
     let blocks = toml::from_str::<Value>(&pp1).unwrap()["engine"]["kv_blocks"].as_integer().unwrap();
     let table = format!(
@@ -755,6 +758,10 @@ fn configured_pp_layout_table_is_run_identity() {
     assert_eq!(pp["hbm_bytes"], json!(85899345920u64));
     assert_eq!(pp["workspace_bytes"], json!(2000000000u64));
     assert_eq!(pp["expect"]["kv_blocks"], json!(blocks));
+    assert_eq!(
+        id.candidate_id,
+        v3_id(&json!({"candidate": id.r["candidate"], "roles": {"aggregated": {"pp": pp}}}))
+    );
     for (from, to) in [
         ("tie_word_embeddings = false", "tie_word_embeddings = true"),
         ("workspace_bytes = 2000000000", "workspace_bytes = 2000000001"),
@@ -763,6 +770,7 @@ fn configured_pp_layout_table_is_run_identity() {
     ] {
         let other = identify(&base.replace(from, to), &root.0, &mut cache).unwrap();
         assert_ne!(other.run_id, id.run_id, "{to}");
+        assert_ne!(other.candidate_id, id.candidate_id, "{to}");
     }
 }
 

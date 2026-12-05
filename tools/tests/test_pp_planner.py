@@ -630,17 +630,15 @@ def test_planner_pp_config_runs_through_the_cli(tmp_path):
 
     knobs = 'max_num_scheduled_tokens = 512\ncudagraph_mode = "none"'
     pp_cfgs = _plan_pp(tmp_path / "p", timing_extra=knobs)
-    _, cfg = pp_cfgs[0]
+    key, cfg = pp_cfgs[0]
     d = tmp_path / "run"
     d.mkdir()
     (d / "in.toml").write_text(tomli_w.dumps(cfg))
     r = subprocess.run([str(_pp_bin()), str(d / "in.toml"), str(d / "out")], capture_output=True, text=True,
                        cwd=ROOT, timeout=900)
-    if r.returncode != 0 and "hbm_bytes" in r.stderr:
-        pytest.xfail("spotlab-run does not read [roles.<role>.pp].hbm_bytes yet (Rust package 6 change "
-                     f"pending on pp-pkg3): {r.stderr.strip().splitlines()[-1][:300]}")
     assert r.returncode == 0, r.stderr[-3000:]
     man = json.loads((d / "out/manifest.json").read_text())
+    assert man["candidate_id"] == key  # runner.py's candidate_id == candidate_key check
     engines = man["components"]["engine"]
     got = next(e["pp"] for e in (engines.values() if isinstance(engines, dict) else engines) if e.get("pp"))
     want = cfg["roles"]["aggregated"]["pp"]
