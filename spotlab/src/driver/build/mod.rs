@@ -22,14 +22,14 @@ use inference_lab::config::{
 };
 use inference_lab::simulation::{Engine, MigrationConfig, MigrationMode, Topology};
 use serde_json::{json, Value};
+use spotlab_core::provider::LaunchLocation;
 use spotlab_core::workload::sources::{
     NsMode, RequestComposition, RequestFile, RequestSource, SessionComposition, SessionFile,
     SessionFormSource, Window,
 };
 use spotlab_core::{
-    key_hash, Availability, Catalog, DeadlineAction, EnvironmentProcess, InstanceSlot,
-    InstanceTypeSpec, IntraNode, KeyNs, KeyPart, LeadMixture, Market, PoolKey, ProviderModel,
-    ProviderSpec, Role, VictimModel,
+    key_hash, Availability, Catalog, EnvironmentProcess, InstanceSlot, InstanceTypeSpec,
+    IntraNode, KeyNs, KeyPart, Market, PoolKey, ProviderModel, Role, VictimModel,
 };
 
 use spotlab_core::env::{
@@ -435,10 +435,11 @@ fn build_driver_with(
         None => pool_universe_of(cfg, &plans)?,
     };
     // ---- environment (spotlab_core::env)
+    let location = LaunchLocation::new(&cfg.zone);
     let slots = warm_slots(
         &fleet,
         |r| plans.iter().find(|p| p.role == r).map(|p| p.ty.name.clone()),
-        &cfg.zone,
+        &location,
         0.0,
     )?;
     let fleet_pools = pool_counts(&slots);
@@ -468,7 +469,7 @@ fn build_driver_with(
         subwindow_s: cfg.outputs.subwindow_s,
     };
     let params = DriverParams {
-        zone: cfg.zone.clone(),
+        location,
         t_warm: cfg.windows.t_warm_s,
         t_end: cfg.windows.t_end_s,
         t_sess_max: cfg.windows.t_sess_max_s,
@@ -585,7 +586,7 @@ kv_precision = "bf16"
 
     fn aws() -> ProviderModel {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../providers/aws.toml");
-        ProviderSpec::load(p).unwrap().build(0.6).unwrap()
+        spotlab_core::ProviderSpec::load(p).unwrap().build(0.6).unwrap()
     }
 
     /// `hardware = "auto"`: every catalog shape gets IL hardware with its GPU count, HBM, fabric
@@ -632,9 +633,10 @@ kv_precision = "bf16"
         assert_eq!(rtx.gpus_per_node(), 2);
         let h100 = resolve_hardware("auto", &g("p5.48xlarge"), base, 1.0).unwrap();
         assert!(h100.fabric.unwrap().scale_up.in_network_reduction);
-        assert_eq!(il_gpu_name("h200_sxm"), "h200");
-        assert_eq!(il_gpu_name("rtx_pro_6000_server"), "rtx-pro-6000");
-        assert_eq!(il_gpu_name("l40s"), "l40s");
+        assert_eq!(il_gpu_name("h200_sxm").unwrap(), "h200");
+        assert_eq!(il_gpu_name("rtx_pro_6000_server").unwrap(), "rtx-pro-6000");
+        assert_eq!(il_gpu_name("l40s").unwrap(), "l40s");
+        assert_eq!(il_gpu_name("b300_sxm").unwrap(), "b300");
         // Explicit names still work and are checked against the instance's GPUs.
         assert!(resolve_hardware("h100", &g("p5.48xlarge"), base, 1.0).is_ok());
         let e = resolve_hardware("h100", &g("g6e.12xlarge"), base, 1.0).unwrap_err();

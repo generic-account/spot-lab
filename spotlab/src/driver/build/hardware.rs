@@ -1,6 +1,7 @@
 //! IL hardware for a role: catalog GPU names, `hardware = "auto"`, KV capacity, model loading.
 
 use super::*;
+use spotlab_core::provider::accelerator_binding;
 
 /// KV capacity of `kv_blocks` scheduler blocks of `block_size` tokens: blocks are counted in
 /// [`ModelSpec::kv_block_bytes`] (the content KV of a block), the unit IL's KV manager uses.
@@ -31,16 +32,15 @@ pub(crate) fn size_scheduler(
 }
 
 /// IL hardware catalog name of a provider-catalog GPU (an AIC system name).
-pub fn il_gpu_name(gpu: &str) -> String {
-    match gpu {
-        "h100_sxm" => "h100".into(),
-        "h200_sxm" => "h200".into(),
-        "rtx_pro_6000_server" => "rtx-pro-6000".into(),
-        g => g
+pub fn il_gpu_name(gpu: &str) -> Result<String, String> {
+    Ok(match accelerator_binding(gpu)? {
+        Some(binding) => binding.il_hardware.clone(),
+        // Older custom provider catalogs may spell unregistered GPUs as IL preset aliases.
+        None => gpu
             .trim_end_matches("_sxm")
             .trim_end_matches("_server")
             .replace('_', "-"),
-    }
+    })
 }
 
 /// The IL hardware of `ty` for `hardware = "auto"` (arch §8.6): the GPU's compute spec (FLOP
@@ -52,7 +52,7 @@ pub fn il_gpu_name(gpu: &str) -> String {
 /// the sustained total), scaled by `eff`. The node-shared NIC itself (sub-caps, burst) is added
 /// by the driver for every hardware choice.
 pub fn auto_hardware(ty: &InstanceTypeSpec, eff: f64) -> Result<HardwareConfig, String> {
-    let name = il_gpu_name(&ty.gpu);
+    let name = il_gpu_name(&ty.gpu)?;
     let mut hw = inference_lab::catalog::hardware(&name)
         .map_err(|e| format!("hardware = \"auto\" for {} (GPU {}): {e}", ty.name, ty.gpu))?;
     let entry_fabric = hw

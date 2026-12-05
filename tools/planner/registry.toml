@@ -111,42 +111,45 @@ family = "moe"
 lifecycle_key = "deepseek_v4_flash_fp8_tp8"
 mtp_heads = 1
 
-# AIC system name (provider `gpu`) -> IL hardware catalog name. GPUs listed here have a GPU spec,
-# so [engine].hardware = "auto" (the planner default) lets spotlab-run derive the IL hardware from
-# the provider catalog (GPUs per instance, NIC) + this GPU's spec. With explicit hardware
-# (planner option il_hardware = "registry") the name below is written and its gpus_per_node
-# must equal the instance's GPU count.
-[il_hardware]
-h100_sxm = "h100"
-h200_sxm = "h200"
-b200_sxm = "b200"
-rtx_pro_6000_server = "rtx-pro-6000"
-l40s = "l40s"   # catalog/hardware/l40s.toml; gpus_per_node = 4 (g6e.12xl/24xl), so g6e needs hardware = "auto"
+# Provider `gpu` -> IL catalog preset, AISim system key and scheduler tier by vLLM version.
+# Rust uses the preset as the base for `hardware = "auto"` and overlays the instance shape.
+# Explicit registry hardware still requires the preset's GPU count to match the instance.
+[accelerators.h100_sxm]
+il_hardware = "h100"
+aisim_system = "h100_sxm"
+batch_tier = { "0.32.0" = "ge70", "0.19.0" = "ge70" }
+
+[accelerators.h200_sxm]
+il_hardware = "h200"
+aisim_system = "h200_sxm"
+batch_tier = { "0.32.0" = "ge70", "0.19.0" = "ge70" }
+
+[accelerators.b200_sxm]
+il_hardware = "b200"
+aisim_system = "b200_sxm"
+batch_tier = { "0.32.0" = "ge160", "0.19.0" = "ge70" }
+
+[accelerators.rtx_pro_6000_server]
+il_hardware = "rtx-pro-6000"
+aisim_system = "rtx_pro_6000_server"
+batch_tier = { "0.32.0" = "ge70", "0.19.0" = "ge70" }
+
+[accelerators.l40s]
+il_hardware = "l40s"
+aisim_system = "l40s"
+batch_tier = { "0.32.0" = "small", "0.19.0" = "small" }
 
 # vLLM EngineArgs.get_batch_defaults (usage context OPENAI_API_SERVER = `vllm serve`,
 # performance_mode != "throughput"; "throughput" doubles both values), keyed by the
-# experiment's [timing].backend_version (search-v3 §3.1). [vllm_batch_tier."<version>".gpu]
-# maps the provider GPU to a tier; a GPU missing there has no vllm_default.
+# experiment's [timing].backend_version (search-v3 §3.1).
 # v0.32.0 (tag 5df63a72), vllm/engine/arg_utils.py: device memory >= 160 GiB -> 16384 / 1024,
 # >= 70 GiB (not A100) -> 8192 / 1024, else 2048 / 256.
 [vllm_batch_tier."0.32.0".tiers]
 ge160 = { max_num_batched_tokens = 16384, max_num_seqs = 1024 }
 ge70 = { max_num_batched_tokens = 8192, max_num_seqs = 1024 }
 small = { max_num_batched_tokens = 2048, max_num_seqs = 256 }
-[vllm_batch_tier."0.32.0".gpu]
-b200_sxm = "ge160"
-h100_sxm = "ge70"
-h200_sxm = "ge70"
-rtx_pro_6000_server = "ge70"
-l40s = "small"
 
 # v0.19.0: no ge160 tier (B200 falls in ge70).
 [vllm_batch_tier."0.19.0".tiers]
 ge70 = { max_num_batched_tokens = 8192, max_num_seqs = 1024 }
 small = { max_num_batched_tokens = 2048, max_num_seqs = 256 }
-[vllm_batch_tier."0.19.0".gpu]
-b200_sxm = "ge70"
-h100_sxm = "ge70"
-h200_sxm = "ge70"
-rtx_pro_6000_server = "ge70"
-l40s = "small"

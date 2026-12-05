@@ -304,7 +304,7 @@ impl Ctx for DriverCtx<'_> {
             ));
             return LaunchOutcome::Unavailable { until: f64::INFINITY };
         }
-        let pool = match PoolKey::new(&r.instance_type, self.d.p.zone.clone(), r.market) {
+        let pool = match self.d.p.location.pool(&r.instance_type, r.market) {
             Ok(p) => p,
             Err(e) => {
                 self.errors.push(format!("launch: {e}"));

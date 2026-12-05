@@ -381,7 +381,7 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
         None => Box::new(ScriptedEnvironment::new(fx.events)),
     };
     let params = DriverParams {
-        zone: ZONE.into(),
+        location: spotlab_core::provider::LaunchLocation::new(ZONE),
         t_warm: fx.t_warm,
         t_end: fx.t_end,
         t_sess_max: 3600.0,

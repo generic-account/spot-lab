@@ -1,9 +1,6 @@
 """Shared eligibility contract for legacy dominance and failure-free rebilling."""
 
-import tomllib
-from pathlib import Path
-
-from .ids import input_path
+from .catalog import read_provider as read_provider
 from .layout import MarketCounts, RoleLayout
 
 ROLES = ("aggregated", "prefill", "decode")
@@ -48,10 +45,6 @@ market_mix
 """.split())
 _CANDIDATE = frozenset((*ROLES, "policy", "replace_at", "pd_ratio", "multi_instance", "variant",
                         "scheduler_profile", "policy_params"))
-
-
-def read_provider(ref):
-    return tomllib.loads(Path(input_path(ref)).read_text())
 
 
 def _unknown(table, allowed, path):
@@ -142,6 +135,7 @@ def legacy_ineligibility(cell, provider):
                           ("notice", {"model", "lead_s", "p_zero", "action"})):
         if reason := _unknown(provider.get(section, {}), keys, f"provider.{section}."):
             return reason
+    # The legacy proof assumes the AWS terms even though the driver does not apply this field.
     if provider.get("capacity", {}).get("on_demand_guaranteed", False):
         return "provider.capacity.on_demand_guaranteed changes launch eligibility"
     types = {}

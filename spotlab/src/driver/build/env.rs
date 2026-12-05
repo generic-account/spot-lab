@@ -29,7 +29,7 @@ pub fn refstats(
     let slots = warm_slots(
         &fleet,
         |r| plans.iter().find(|p| p.role == r).map(|p| p.ty.name.clone()),
-        &cfg.zone,
+        &LaunchLocation::new(&cfg.zone),
         age,
     )?;
     let EnvParts {

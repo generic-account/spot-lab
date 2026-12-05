@@ -4,24 +4,19 @@
 use super::*;
 use std::collections::BTreeSet;
 
-use spotlab_core::provider::PriceMetadata;
+use spotlab_core::provider::{PriceMetadata, ProviderDescription};
 
 /// The provider model of a run (with the `[environment].notice` override) and its nominal
 /// notice lead.
 pub fn provider_of(cfg: &RunConfig, base: &Path) -> Result<(ProviderModel, f64), String> {
-    let pspec = ProviderSpec::load(resolve(base, &cfg.provider)).map_err(|e| e.to_string())?;
-    let mut provider = pspec
-        .build(cfg.environment.discount)
-        .map_err(|e| e.to_string())?;
-    let mut nominal_lead = pspec.notice.lead_s;
-    if let Some(n) = &cfg.environment.notice {
-        provider.notice = Arc::new(
-            LeadMixture::new(n.lead_s, n.p_zero, DeadlineAction::Terminate)
-                .map_err(|e| e.to_string())?,
-        );
-        nominal_lead = n.lead_s;
-    }
-    Ok((provider, nominal_lead))
+    let notice = cfg
+        .environment
+        .notice
+        .as_ref()
+        .map(|n| (n.lead_s, n.p_zero));
+    ProviderDescription::load(resolve(base, &cfg.provider))
+        .and_then(|provider| provider.build(cfg.environment.discount, notice))
+        .map_err(|e| e.to_string())
 }
 
 /// One role's packing (arch §10.1).
@@ -182,10 +177,11 @@ fn standby_market(cfg: &RoleConfig) -> Result<Market, String> {
 /// role's type.
 pub fn pool_universe_of(cfg: &RunConfig, plans: &[RolePlan]) -> Result<Vec<PoolKey>, String> {
     let mut pool_universe: Vec<PoolKey> = if cfg.pool_universe.is_empty() {
+        let location = LaunchLocation::new(&cfg.zone);
         let mut v = Vec::new();
         for p in plans {
             for m in [Market::Spot, Market::OnDemand] {
-                v.push(PoolKey::new(&p.ty.name, cfg.zone.clone(), m).map_err(|e| e.to_string())?);
+                v.push(location.pool(&p.ty.name, m).map_err(|e| e.to_string())?);
             }
         }
         v
@@ -206,14 +202,14 @@ pub fn pool_universe_of(cfg: &RunConfig, plans: &[RolePlan]) -> Result<Vec<PoolK
 pub fn warm_slots(
     fleet: &[FleetEntry],
     type_of: impl Fn(Role) -> Option<String>,
-    zone: &str,
+    location: &LaunchLocation,
     age_s: f64,
 ) -> Result<Vec<InstanceSlot>, String> {
     let mut next: BTreeMap<(PoolKey, KeyNs), u32> = BTreeMap::new();
     let mut out = Vec::with_capacity(fleet.len());
     for (i, f) in fleet.iter().enumerate() {
         let ty = type_of(f.role).ok_or_else(|| format!("fleet role {} has no spec", f.role))?;
-        let pool = PoolKey::new(&ty, zone.to_string(), f.market).map_err(|e| e.to_string())?;
+        let pool = location.pool(&ty, f.market).map_err(|e| e.to_string())?;
         let ns = if f.standby {
             KeyNs::Standby(f.role)
         } else {

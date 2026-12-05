@@ -12,6 +12,8 @@ from typing import Dict, List, Optional, Tuple
 from tools.common.files import trace_sidecar_path
 from tools.coverage.records import SCHEMA, coverage_entry
 
+from .ids import input_path
+
 REGISTRY = Path(__file__).with_name("registry.toml")
 GIB = float(1 << 30)
 
@@ -45,8 +47,13 @@ def _freeze_catalog_value(value):
     return value
 
 
+def read_provider(ref):
+    return tomllib.loads(Path(input_path(ref)).read_text())
+
+
 def load_provider(path: Path) -> Dict[str, InstanceType]:
-    d = tomllib.loads(Path(path).read_text())
+    d = read_provider(path)
+    accelerators = load_registry().get("accelerators", {})
     out = {}
     for t in d.get("instance_type", []):
         caps = tuple(sorted((str(k), float(v)) for k, v in (t.get("nic_protocol_cap_gbps") or {}).items()))
@@ -55,8 +62,9 @@ def load_provider(path: Path) -> Dict[str, InstanceType]:
         simulation_key = _freeze_catalog_value({
             k: v for k, v in t.items() if k not in {"name", "on_demand_per_hour", "weight_source_gbps"}
         })
+        gpu = accelerators.get(t["gpu"], {}).get("aisim_system", t["gpu"])
         out[t["name"]] = InstanceType(
-            t["name"], t["gpu"], int(t["gpus"]), float(t["hbm_gib_per_gpu"]), t.get("intra_node", ""),
+            t["name"], gpu, int(t["gpus"]), float(t["hbm_gib_per_gpu"]), t.get("intra_node", ""),
             t.get("on_demand_per_hour"), simulation_key,
             float(t["nic_total_gbps"]) if t.get("nic_total_gbps") is not None else None, caps,
             float(t["weight_source_gbps"]) if t.get("weight_source_gbps") is not None else None,
@@ -66,7 +74,15 @@ def load_provider(path: Path) -> Dict[str, InstanceType]:
 
 # ------------------------------------------------------------------------------ registry
 def load_registry(path: Path = REGISTRY) -> dict:
-    return tomllib.loads(Path(path).read_text())
+    registry = tomllib.loads(Path(path).read_text())
+    # Project the shared bindings onto the planner's existing scheduler and hardware lookups.
+    if "accelerators" in registry:
+        bindings = registry["accelerators"].values()
+        registry["il_hardware"] = {b["aisim_system"]: b["il_hardware"] for b in bindings}
+        for version, table in registry["vllm_batch_tier"].items():
+            table["gpu"] = {b["aisim_system"]: b["batch_tier"][version]
+                            for b in bindings if version in b["batch_tier"]}
+    return registry
 
 
 # ------------------------------------------------------------------------------ IL model
