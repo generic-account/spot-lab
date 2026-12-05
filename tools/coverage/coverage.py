@@ -47,6 +47,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import candidates as C  # noqa: E402
 
+if str(Path(__file__).resolve().parents[2]) not in sys.path:  # tools.aisim_probe when run as a script
+    sys.path.append(str(Path(__file__).resolve().parents[2]))
+
 SOURCE_CATEGORY = {
     "silicon": "silicon",
     "empirical": "empirical",
@@ -362,6 +365,7 @@ def evaluate(label, hf_id, family, extra, gpu, backend, tp, ep, pp, worker_types
     spec even when the whole-model memory check fails, records that check instead of gating on it,
     and tags the record PP-only. ``pp_stage=False`` is the legacy path, unchanged."""
     from aisim.capacity import estimate_num_gpu_blocks
+    from tools.aisim_probe.compile_spec import runtime_spec_bytes
     from aisim_core.sdk.engine import EngineHandle, compile_engine
 
     sp = systems_path()
@@ -450,8 +454,12 @@ def evaluate(label, hf_id, family, extra, gpu, backend, tp, ep, pp, worker_types
         except Exception as e:  # noqa: BLE001
             attempts[mode] = {"compile_ok": False, "error": f"{type(e).__name__}: {str(e)[:400]}"}
             continue
+        # Digest of the runtime artifact (systems_path cleared, as compile_spec writes it): the
+        # planner looks the spec up as <timing-dir>/<probe_sha256_16>.bin. Identical to the raw
+        # bytes in pin mode, where no systems_path is set.
+        runtime = runtime_spec_bytes(spec)
         comp = {"ok": True, "database_mode": mode, "compile_s": round(time.time() - t0, 3),
-                "spec_bytes": len(spec), "probe_sha256_16": hashlib.sha256(spec).hexdigest()[:16]}
+                "spec_bytes": len(runtime), "probe_sha256_16": hashlib.sha256(runtime).hexdigest()[:16]}
         t0 = time.time()
         eng = EngineHandle(spec, systems_path=sp)
         comp["engine_load_s"] = round(time.time() - t0, 4)
