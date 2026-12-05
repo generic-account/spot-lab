@@ -30,6 +30,8 @@ The model has one scheduler, one logical KV space and a FIFO of at most `Q` queu
   },
   "kv": {"num_blocks": 3250, "block_size": 16, "prefix_caching": true},
   "stage_time": {"kind": "constant", "tau": 1.0},
+  "stage_split": {"layers": [20, 20, 20, 20],          // optional per-stage timing (D31); absent =
+                  "extras_s": [0.0, 0.0, 0.0, 0.003]}, //   equal split tau = T/P
   //   {"kind": "table",  "points": [[tokens, T], ...]}             full traversal T(b), tau = T/P
   //   {"kind": "affine", "base": a, "per_token": b,
   //    "per_context_token": c, "per_seq": d}                       T = a + b*N + c*sum(ctx) + d*seqs
@@ -54,7 +56,7 @@ The model has one scheduler, one logical KV space and a FIFO of at most `Q` queu
 }
 ```
 
-Per-stage time is `tau(b) = T(b)/P` (equal-stage split). Hop time is `x(b) = hop_latency_s + wire_bytes(b) / r(t_start)`. Wire bytes are `tensors × rows × hidden × dtype_bytes`, where `rows` comes from the CUDA-graph dispatch: the padded capture size on a graph hit (FULL for uniform decode when the padded size is ≤ `max_num_seqs`, otherwise PIECEWISE up to the max capture size), or the scheduled tokens when eager.
+Per-stage time is `tau(b) = T(b)/P` (equal-stage split), or with `stage_split` `tau_s(b) = (layers_s/L)·(T(b) − E) + extras_s`, `E = Σ extras_s` (pp.md §3.3 A6, D31). Batches then also carry `stage_tau`. Hop time is `x(b) = hop_latency_s + wire_bytes(b) / r(t_start)`. Wire bytes are `tensors × rows × hidden × dtype_bytes`, where `rows` comes from the CUDA-graph dispatch: the padded capture size on a graph hit (FULL for uniform decode when the padded size is ≤ `max_num_seqs`, otherwise PIECEWISE up to the max capture size), or the scheduled tokens when eager.
 
 ## Trace schema (`pp_trace.v1`, JSONL)
 
