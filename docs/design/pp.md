@@ -1,12 +1,6 @@
 # Design: multi-instance replicas with pipeline parallelism (PP)
 
-Status: **draft v1 for adversarial review.** Replaces arch.md §8.8 Option A (heuristic bracket) with a V1-faithful "micro-batch round" model. Patch 9 in §11.2 is re-scoped by §4.
-
-- **Inputs:**
-  - arch.md §8.5–§8.8, §11.2;
-  - docs/design/search-v3.md §3.9;
-  - scratchpad `research-mtp-kvtier.md` part C;
-  - scratchpad `research-sail-search.md` (audit item: PP rejected at `tools/planner/feasibility.py:85-86` and `spotlab/src/driver/config.rs:1112-1113`).
+**Draft v2 for adversarial review**, based on the Dec 5 cleanup through `b29bbdc`. The round model supersedes the heuristic bracket in arch.md §8.8. §6 specifies the implementation of patch 9 and its driver integration.
 
 ## 1. Goal and scope
 
@@ -14,7 +8,7 @@ Serve models whose weights exceed one cheap instance (Llama-3.1-70B BF16/FP8, Qw
 
 - **Target shapes:** 1-GPU g6e/g7e.{2,4,8}xlarge, 4-GPU g6e.12xlarge, and 2× p5-class for the largest models.
 - **Role-level only:** every stage has the same instance type and TP; layers are split the way vLLM splits them.
-- **Non-goals:** heterogeneous stages, per-layer placement, cross-AZ replicas (§5), SpotServe-style re-parallelization (T3), and PP combined with DP-attention or speculative decoding (rejected in v1).
+- **Non-goals:** heterogeneous stages, per-layer placement, cross-AZ replicas (§5), intra-node PP, cross-node TP/EP, and PP combined with DP-attention, context parallelism or speculative decoding. §6.5 covers survivor re-parallelization as an opt-in SpotServe-style policy.
 
 ## 2. Reference semantics: vLLM 0.32 (V1 engine)
 
@@ -25,7 +19,7 @@ The task brief's "virtual engines" are **V0** semantics. V0 had one scheduler pe
 3. **One logical KV space, sized by the tightest rank:** "Change the num_blocks of each worker to the smallest among all workers" (`get_kv_cache_configs`, [kv_cache_utils.py](https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/v1/core/kv_cache_utils.py)). Each stage stores only its own layers' KV.
 4. **Layer split** ([`get_pp_indices`](https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/distributed/utils.py)): ⌊L/P⌋ layers per stage, with the remainder going to stages −2, −3, … (never the last); `VLLM_PP_LAYER_PARTITION` overrides it. The embedding is on stage 0; the norm and `lm_head` are on the last stage ([llama.py](https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/model_executor/models/llama.py)).
 5. **Payload.** `IntermediateTensors{hidden_states, residual}` are **two** [tokens × hidden] BF16 tensors (llama.py). Each TP rank sends 1/tp of them over NCCL, and the receiver all-gathers over its TP group ([parallel_state.py](https://raw.githubusercontent.com/vllm-project/vllm/v0.32.0/vllm/distributed/parallel_state.py) `send_tensor_dict`).
-6. **Failure.** No PP stage replacement exists: vLLM's elastic work resizes DP/EP only ([Elastic EP](https://vllm.ai/blog/2026-05-14-elastic-expert-parallelism)). A lost rank breaks the NCCL group, so every stage restarts and all KV is lost [U: absence of evidence; fault-tolerance RFC #30112 is open].
+6. **Failure.** A rank loss shuts down the distributed executor. Model the deployment controller recreating the full engine on the repaired allocation with empty KV (§6.4). [vLLM 0.32 Ray executor](https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/executor/ray_executor_v2.py#L472-L483).
 
 **Consequences:**
 
@@ -100,7 +94,7 @@ R = max( max(Σ_i τ_i, Σ_i x_i) + (P−1)·max_i x_i ,   max_i ( P·τ_i + (P�
 - **DeepSeek-V4-Flash** (FP4 experts, ≈ 146 GB from the catalog's resident parameters [approx]) fits PP2 × g7e.2xl (1× 96 GB, $6.73 for both). The single-instance alternative is g7e.12xl TP2 at $8.29.
   - Its RTX PRO 6000 coverage tuples are currently `usable = false`, so it cannot run until coverage is fixed.
 
-**Takeaway:** PP opens shapes that are **cheaper per GPU-hour** but **KV-thin at minimal P**. This is why the KV model must be V1's shared pool (rejecting M1) and why the planner tries P_min and P_min + 1 (§7).
+**Takeaway:** PP opens shapes that are **cheaper per GPU-hour** but **KV-thin at minimal P**. The tightest stage sets the shared KV capacity. Additional feasible stages can change both KV headroom and network cost (§7).
 
 ## 5. Network
 
@@ -127,19 +121,13 @@ R = max( max(Σ_i τ_i, Σ_i x_i) + (P−1)·max_i x_i ,   max_i ( P·τ_i + (P�
 | Prefill chunk of 2048 | 64 MB | 26 ms | 107 ms | ≈ 0.3–0.4 s |
 
 - **Hops are a 3–30% tax per boundary.** Whether the NIC runs at burst or baseline decides which end applies.
-- **Mean activation traffic is small:** about 2.3 k tok/s × 32 KB ≈ 0.6 Gb/s, far below the 5 Gb/s baseline. Real AWS burst credits would therefore stay topped up.
-- arch §8.6's CORE rule ("ignore credit refill") would pin PP replicas to baseline after 5 minutes, which is **strongly pessimistic** for exactly the small-instance shapes PP is for.
-- **Decision needed:**
-  - Default proposed: hops use the burst rate.
-  - A token-bucket audit (bytes per instance over time vs. AWS credit accrual) is recorded per run, and a run is flagged if the bucket would have emptied.
-  - Pessimistic sensitivity: baseline.
+- At 2.3 k tok/s × 32 KB, one activation boundary averages about 0.6 Gb/s. For g6e.2xl, the existing schedule drops to 5 Gb/s after five minutes. The real credit balance also depends on other traffic on the same NIC.
+- Default to the existing burst-to-baseline schedule. Sweep sustained burst as an optimistic PP hop-rate sensitivity and record per-NIC activation bytes to audit it (§9).
 
 ### 5.3 Contention
 
-- **Activations are priced inline, not as flows.** This keeps arch §8.6's "PP activations: not flows". The rate is frozen at pass start as:
-  - the current NIC capacity,
-  - minus a max-min share already taken by active driver/IL flows on that member's NIC (read through `Engine::memory()`, patch 6) [T2; CORE uses the free NIC].
-- **Reverse direction:** activations do not slow other flows; at ≤ 1 Gb/s mean this is labeled. Weight loads never overlap activations, because the replica is down while any member loads.
+- Price activations inline at pass start. For each adjacent pair, use the source egress and destination ingress on the selected protocol, the total NIC caps and the §3.2 flow limit. Use the slowest boundary for the round's single link rate. Use the configured capacities for the initial inline model. Keep residual-rate pricing open (§9).
+- Activations do not reserve bandwidth or slow allocator flows. Keep that approximation labeled. A group issues no rounds while its own members are loading for a restart or re-shard.
 
 ### 5.4 Placement
 
@@ -149,68 +137,70 @@ R = max( max(Σ_i τ_i, Σ_i x_i) + (P−1)·max_i x_i ,   max_i ( P·τ_i + (P�
 
 ## 6. IL and driver implementation
 
-### 6.1 How IL represents replicas today
+### 6.1 Layout, physical nodes and round execution
 
-- **`ClusterSpec`** (`src/config/topology.rs:19-43`) is a pool of `num_workers` identical replicas with `ParallelConfig{tp, ep, dp_attention}` (`src/config/parallel.rs:31-44`); `pp` does not exist.
-- **A replica wider than a node** is already one graph worker on one node index that "pools their node-scoped stores" (`src/kv_cache/graph.rs:497-503, 522`). However:
-  - `next_node()` returns max(node_of) + 1 (`graph.rs:615-617`), and the build loop advances `node_base` by workers, not by nodes (`graph.rs:504`). A k-node replica therefore reserves one index.
-  - The NIC is ensured only for that node (`graph.rs:531-537`).
-- **One batch in flight per worker:** `worker_busy` (`src/simulation/engine.rs:1038-1040`). A′ needs no change here: one round is one pass.
-- **Pricer interface:** `StepPricer::step_time_s(&[RankBatch])` (`src/compute/pricer.rs:100-107`). `RankBatch::per_rank(batch, tokens, rank_of)` (`pricer.rs:58`) already splits a pass by a caller-supplied assignment (patch 2b).
-- **Driver:** `Inst.workers` lists the IL replicas per instance (`spotlab/src/driver/instances.rs:31-32`); `RoleConfig.pp` exists but is rejected (`config.rs:555, 1112-1113`).
+- Resolve an ordered stage layout in `RolePlan` / `RoleSpec` (`spotlab/src/driver/build/fleet.rs`, `driver/mod.rs`). Stage index is the position in a complete `ReplicaView.members`. Keep `ReplicaMember { instance, gpu_slots }` in `spotlab-core/src/types.rs`. The resolved layout includes contiguous layer ranges, stage weight bytes, per-layer KV sizing and the tightest-stage block count (§4). Use the same inputs in planner and Rust and reject a mismatch at build time.
+- Extend `Topology::aggregated`, `Topology::from_disagg_per_pool` and `Topology::build_pool` (`src/simulation/engine.rs`) with an explicit PP construction path. Keep `ParallelConfig` and `ClusterSpec::graph_workers` on the stage-local TP/EP semantics. A PP replica has one IL worker, scheduler and KV owner. Set logical `SchedulerConfig.kv_cache_capacity` to the tightest-stage block count times the logical full-model bytes per block. Get the latter from `KVCacheManager::content_curve(model, block_size)(block_size)` for plain attention. Model-specific layouts must also reserve each stage's window and per-sequence state where applicable. Keep compute bandwidth stage-local and report total GPUs (`tp × P`) through `Engine::worker_gpus`.
+- Extend `MemoryGraph::build`, `push_worker` and `next_node` (`src/kv_cache/graph.rs`) to allocate and remember the ordered physical nodes of each PP worker. The graph holds one NIC per instance and keeps `node_of` as the first-member compatibility accessor. Each PP warm replica consumes P distinct node IDs, and the following pool starts after its last node. `Driver::setup_fleet` maps the existing `warm_slots` order within each role, market and placement group onto those ordered nodes. Reject incomplete groups.
+- Record every PP node's owning pool and live/dead state independently of graph workers. Extend `Engine::reserve_node` and `Placement` / `Engine::add_worker_at` with ordered member-node placement and validate pool, liveness, uniqueness and GPU slots before attaching the worker. A booting member gets its NIC through `Driver::start_running` even with zero workers. A warm survivor remains live and attachable after `MemoryGraph::retire_worker`. End the node in `Driver::end_instance` after canceling incident transfers and retiring its execution. Check node liveness in the graph's `nic_leg` and in cached route callers, so both submission and estimation reject dead nodes. Keep their IDs and accounting edges append-only. Fence stale `Ext::NicCap` updates on death. PP starts with HBM-only KV. Legacy node stores and packed placements keep their current path.
+- Keep one `worker_busy` pass per replica. In `Engine::run_iteration_in` and `Scheduler::schedule_step`, give PP the §3.2 round budget and retain the original per-request chunk cap and global `max_num_seqs`. Derive the deterministic LPT assignment once per PP pass and pass it through `Engine::price_step`, `ComputeEngine::step_cost_ranked` and `RankBatch::per_rank`. A per-worker `PpPricer` calls `AisimPricer::price_ms` on each non-empty batch separately, then composes R. Empty batches have zero compute and hop cost. Supply the generation's ordered NIC capacity snapshot from the engine before pricing, with no graph lock held during the predictor call. Use the same round cost in `Engine::prefill_estimate_s` and `decode_step_estimate_s`. Keep the PP1 pricer call and event ordering. A resized worker takes layout, KV capacity and pricer from its execution and keeps the same role pool and router. A degraded P′ = 1 execution still uses PP membership and recovery for its configured role.
 
-### 6.2 Patch 9 (re-scoped)
+### 6.2 Membership, readiness and joins
 
-| # | Change | Size |
+**One membership API.** Extend `Ctx::replicas` in `spotlab-core/src/traits.rs` with lookup by `ReplicaId` and one generation-checked reconfiguration action, implemented by `DriverCtx` and applied via `Action` in `driver/ctx.rs` and `Driver::apply` in `driver/mod.rs`. A request names the replica, expected generation, approved layout and ordered member assignments. A slot can be vacant while availability retries, assigned to a pending launch ID, or attached to a live instance. Both policies use that action. The driver owns validation, reservation, lifecycle events and IL attachment. Availability still uses `Ctx::launch` and per-instance retry keys. Validate generation, layout and slot ownership before reserving nodes. Revalidate at cutover and join. While an old worker is serving, a plan may reserve and boot additions without changing its execution or starting its barrier. Cut over on failure or at a policy-selected round boundary. Transfer only still-valid booted or pending reservations to the new generation, with a fresh barrier. Keep physical `RecoveryPolicy::on_notice` / `on_kill` and billing callbacks per instance. Add a PP-only replica-loss callback in `Driver::process_external` at step 5, after the physical kill/failure callbacks and before notices. It sees the full same-time loss set and runs once per affected replica. Loss of a pending replacement or required donor also reopens its plan, even when no worker removal report is due.
+
+- Extend `Replica` in `driver/instances.rs` and refactor `Driver::register_replicas` into initial ID allocation and attachment of a new execution to the existing ID. Store target slots explicitly as `Option<InstanceId>` entries while vacancies remain. Keep `ReplicaView.members` as the last complete placement until publishing a complete new one. Maintain separate reverse indexes for live attachments and planned assignments, so booting targets and vacant slots cannot be mistaken for serving members. Keep append-only execution snapshots, with `worker_replica` resolving each IL leader to its generation and ordered members. `Driver::worker_instance` reads the first member of that snapshot for legacy attribution, and `Inst.il_workers` records every attachment on each member. Return current and last orphaned placements from `Ctx::replicas(inst)` using the placement index. Historical reporting uses snapshots, including for delayed removals. If R moves from `[A, B, C]` to `[B]`, old reports still attribute to A, and C's later loss cannot affect R's new execution.
+- `Serving` starts at the accepted IL `WorkerEvent::Joined` and includes drain. Loss or abandonment invalidates the current execution and increments `ReplicaView.generation` once via `Replica::orphan`. `Orphaned` keeps the last placement for attribution while the policy waits. An accepted plan uses the new generation in `Reconfiguring`. Superseding an in-progress or serving execution invalidates its generation first. In `Driver::pool_event`, `reroute` and `kill_il_workers`, deduplicate IL actions by replica execution, use the earliest member deadline for drain and outgoing KV, and keep per-instance notices, kills and refunds. A loss or notice fencing startup during reconfiguration invalidates the barrier, even before an IL worker exists. Later losses while already orphaned still update the vacant slots and the survivor inventory.
+- Add a readiness barrier to `Replica` keyed by `(ReplicaId, generation)` with one required bit per member slot. Extend `LoadReadiness` and `ActiveLoad` plus the PP stage events scheduled by `schedule_stage` / consumed by `process_stages` and `run_stage` to carry the execution key, member slot and physical `Inst.gen`. Member `InitDone` sets its bit idempotently if the expected instance still occupies that slot, is alive and has received no notice. Invalidation clears the barrier, cancels the generation's loads and pending join across all members, and retires any starting worker. Late load, init and worker reports can close accounting for the old execution only. `on_flow_done` verifies both generations and the active plan's flow ID before scheduling another stage. At a same-time external kill and member init, the removal wins under the existing external event order.
+- Once all required bits are set, attach the new worker to the ordered nodes if it is still uncreated. `Driver::join` then schedules exactly one `Engine::join_worker_at` for PP. Store the pending join on that execution, replacing `Inst.joining` for PP. `Driver::absorb_outcome` clears the exact pending entry on `Joined` or `Removed` and promotes only a matching current generation. Remove live attachments using the old execution's member list. Before invalidating a pending join, retire its starting worker so IL cannot activate it later. `pool_active` / `gate_open` consult actual active IL workers for PP and flush buffered work from the accepted join report. Emit PP ready/serving transitions once per execution and update all participating member timelines at that join. Dispatch the PP replica-ready callback after the accepted join. Keep physical PP1 `on_ready` ordering.
+
+### 6.3 Member loads and transfer routes
+
+- In `driver/build/network.rs`, keep `WeightLoad::single_member_plan` as the PP1 adapter. Add PP plan construction from the assigned stage and the policy's residency plan. `Driver::start_load` / `execute_load_plan` build one `LoadPlan` per member, with ordered `LoadStage` entries carrying bytes, source, cap and destination `Endpoint::Node(Inst.node)`. The default external plan fetches the stage's resident weight bytes through the existing streaming loader, recalculating per-client, streams and host/per-GPU deserialize limits for that stage. Keep the shared external store edge and preserve PP1 flow IDs and order. A reused stage can have zero fetches and still owes init. A peer copy debits both members' NICs and the core if configured. Enforce the destination's aggregate load/deserialize cap across concurrent legs. Invalidation uses `cancel_load` across the affected execution, including any plans that depend on a dead source. Record partial bytes once.
+- Build a common layer-to-member transfer plan for PP. Intersect source and destination ownership ranges and sum the KV bytes of those layers per node pair. For P/D, subtract only the content blocks already resident at the destination, as in `Engine::start_handoff`. For migration, include the full sequence content and any supported layer-owned metadata. Compute integer bytes from tensor ownership and assert that the legs sum to the existing logical transfer size for supported formats. Start with plain attention KV and matching TP, block size and dtype across a transfer. Add hybrid/window/state formats and heterogeneous TP only with a validated connector and byte mapping.
+- Extend `MemoryGraph::{handoff_path,migration_path,submit_handoff,submit_migration,estimate_handoff,estimate_migration,project_migration_queue}` for PP plans. Each pair uses its source NIC egress, the configured protocol sub-caps, the core and the destination NIC ingress. Submit the legs together to the existing allocator with their class, deadline and per-pair cap. A PP-to-PP migration with matching stages uses P corresponding pairs. A PP prefill to PP1 decode uses P sources sharing one ingress. Use the same leg set and shared-edge contention for estimates and queued projections, with completion at the last leg. Order legs by source and destination slot and give them stable child IDs of the logical transfer. A zero-byte transfer completes without NIC work. Keep single-leg PP1 routes and IDs. Reject NIC-off for enabled PP transfers.
+- In IL extend `start_handoff` / `end_handoff_flow` and `src/simulation/engine/migration.rs` (`project_migration`, `start_phase1`, `freeze_migration`, `migration_flows_done`, `abort_migration`). Keep one logical request transfer, source pin and destination reservation. Finish or deliver once after every required leg, and cancel the remaining legs on a member loss or abort. Preserve existing failure and rollback semantics and report actual moved bytes per leg and one logical outcome. Use explicit transfer intent in PP via `Ctx::handoff_estimate_s` and `Ctx::migration_after_projection` in `DriverCtx`. Keep the legacy worker-to-worker inference in `flow_estimate_s` for PP1. Resolve a PP instance endpoint to its live node even before any worker joins.
+- Enable PP P/D first for **vLLM NIXL** with PP on prefill and PP1 on decode. The transfer planner also supports multi-member destinations for **SpotServe-style** context migration. Enable PP decode migration only under a named policy with demonstrated PP support. [vLLM 0.32 NIXL compatibility](https://docs.vllm.ai/en/v0.32.0/features/nixl_connector_compatibility/#pipeline-parallelism), [SpotServe §§3.3–4](https://arxiv.org/html/2311.15566v1#S3).
+
+### 6.4 vLLM 0.32-class baseline — restart the whole replica
+
+Use `vllm_restart` as the default PP membership policy.
+
+1. On notice, drain the replica and re-route unstarted requests as in arch §8.4. `replace_at = "notice"` may provision and boot in advance. The default is `"kill"`. Provider loss and refund eligibility attach to the individual victims.
+2. On first loss, retire the one IL worker if still present, roll back its uncommitted round and discard all KV, including prefix blocks. Report the logical failures once with existing committed progress and replay them through the normal buffer. Survivors remain running, billed and unavailable for admission.
+3. Fill all missing slots in the same market, role and placement group. Retain survivor nodes and the order of the surviving slots. Once the old worker is gone and all selected members are booted, reload every stage from the configured checkpoint source. After the last member deserializes, run coordinated init. Use `pp_restart_s` for the elapsed init budget (including rendezvous and graph capture), then let each successful member init report feed the barrier. A measured local-checkpoint variant can substitute local reload time on survivors. No old stage worker or KV survives the restart.
+4. A booted, unassigned same-market standby can fill one member slot and takes the stage load before init. Keep vacant slots reserved to one pending launch or standby each. Correlated losses refill all vacated slots without creating an extra replica. Initial PP support uses the existing drain/replay routing semantics with this replacement controller. Replay can retire the worker at notice, while the provider still kills and settles each noticed instance at its own deadline. Defer PP `overprovision_fallback` until it can account for missing slots and whole-replica serving deficits separately. Maintain per-instance billing and add PP-only time in orphaned membership and time serving at each P.
+
+### 6.5 SpotServe-style policy — re-shard and serve on survivors
+
+Select the opt-in `spotserve_reshard` membership policy to model the dynamic re-parallelization of the published FasterTransformer-based SpotServe system. SpotLab uses §3 timing and the vLLM-style admission model for comparison. [SpotServe §§3–5](https://arxiv.org/html/2311.15566v1#S3), [SpotServe artifact](https://github.com/Hsword/SpotServe).
+
+- On loss, try the largest feasible P′ smaller than the failed layout using only that replica's live survivors without notices. Keep the same role, hardware, TP and EP and require coverage, all layers and the original maximum context at the new layout's KV capacity (§4). Include P′ = 1 when feasible. Pick a deterministic maximum-weight assignment of survivor nodes to ordered stage slots by resident weight bytes reused. Break ties by instance ID. If no smaller layout fits, stay orphaned and repair the last serving layout from available capacity. Continue to seek the original target once serving. The smaller layout has its own block count, round width and hop rates and serves normally once joined.
+- Reuse weights already on their target nodes. Copy the remaining available shard bytes over real member NICs and reload missing ranges from the checkpoint store. In `LoadPlan`, represent both kinds of fetch and any local work explicitly. Use a deterministic transfer order that fits the per-member staging budget and releases source-only weights as their last copy completes. If staging cannot fit, rebuild from the checkpoint rather than assume free HBM. A donor disappearing invalidates dependent work. Replan from confirmed residency on live nodes, or cold reload. This models SpotServe's weight redistribution and slow fallback after unexpected loss.
+- First policy package uses the unexpected-loss path and replays requests from committed tokens with empty KV. For the separately enabled grace-period path, freeze at a completed round and export admitted requests' committed KV to temporary buffers on the source nodes before retiring the old worker. Account for those buffers against staging memory and fence them by the source execution. Reserve destination blocks and sequence slots before copying. Attempt only contexts projected to land before the earliest departure, choosing the most advanced requests first with request-ID ties. Import a context once all its legs land, preserving committed tokens. Release failed reservations and replay incomplete contexts on expiry or source loss. Gate the new join on member init and resolution of these transfers. This conservative cutover models a subset of SpotServe's stateful recovery and leaves progressive startup overlap out of the timing.
+- Use the same membership action for shrink and later restore. Request capacity asynchronously, keep the smaller replica serving until all required additions have booted, then switch at a round boundary. Superseded timers and loads carry the old execution key. Track missing physical slots and serving layout separately, so a degraded worker counts as a routable replica with its actual capacity. A discarded member remains billed until it ends or is used again, and its historical placement stays queryable.
+
+### 6.6 Implementation order and acceptance
+
+Each package is independently testable with a synthetic fixture and local targeted tests. Keep PP config gated until its required packages land. Review the interfaces before implementation and independently review the integrated batch.
+
+| Package | File scope | Acceptance |
 |---|---|---|
-| 9a | `ParallelConfig.pp` (default 1). `graph_workers` GPUs = tp·pp; nodes_per_worker uses it. `validate`: pp > 1 requires `dp_attention = false`, a pricer, and `kv_cache_capacity > 0`. Fix the node-index reservation (`next_node` / `node_base` advance by nodes_per_worker). | ~40 LOC |
-| 9b | With pp > 1, `ComputeEngine::step_cost_ranked` (`src/compute/engine.rs:302`) builds the P micro-batches with an LPT `rank_of` and calls the pricer with P entries. The pricer knows it is a PP pricer, so no new flag is needed. | ~40 LOC |
-| 9c | `Endpoint::Member(worker, k)` plus a NIC per member, with capacities from the member's instance type. Driver weight loads target the member. P/D hand-off and migration of a PP worker use the replica's aggregate NIC = Σ members, since stages transfer their KV slices in parallel [labeled approximation]. | ~80 LOC |
-| 9d [T2] | `suspend_worker(w)` / `resume_worker(w, t)`: fail requests as kill does (progress kept, patches 11/12) but keep freed prefix-cache blocks, for the `kept_prefix` flag (§6.3). | ~100 LOC |
-| S1 | spotlab `PpPricer` wrapping `AisimPricer` (§3.2), a link-rate table updated by the driver at NIC-capacity events (arch §8.2 step 4), and hop audit counters. | ~150 LOC |
-| S2 | Driver replica groups (§6.3) | ~300 LOC |
-| S3 | `compile_spec.py`/coverage: per-stage memory filter; record `pp` in candidates. | small |
+| 1. Node ownership and placement | `src/kv_cache/graph.rs`, `src/simulation/engine.rs` | Build warm PP2 plus a second pool with nonoverlapping nodes. Attach to a worker-free survivor, refuse a dead reserved node, and verify that retiring a worker leaves its live NIC usable. Bad placements leave no partial attachment. |
+| 2. Membership and baseline restart | `spotlab-core/src/{types,traits}.rs`, `spotlab/src/driver/{mod,instances,ctx,observe,record,outputs,tests}.rs`, `driver/build/{mod,fleet,network}.rs`, `spotlab/src/policy/` | Drive a PP2 fixture with fixed timing. Lose a non-first member, lose both at one timestamp, lose a replacement during load/init, and process a stale join and stale removal after reattachment. Assert one failure set, no early join or open gate, stage bytes and correct member billing/refunds. Exercise booted standby and launch unavailability. |
+| 3. Round timing and memory | `src/{compute,config,scheduler}/`, `src/simulation/engine.rs`, `spotlab/src/pricer.rs`, `driver/{config.rs,build/{mod,engine}.rs}` | Check uneven stages and the tightest-stage capacity, one admission domain, max context, deterministic micro-batches, §8 round cases, per-member NIC cap changes and rollback on a mid-round kill. Run the same layout in failure-free and eviction modes. |
+| 4. KV transport | `src/kv_cache/graph.rs`, `src/simulation/{engine.rs,engine/migration.rs,migration_tests.rs}`, `src/kv_cache/flows.rs`, `spotlab/src/driver/{ctx,mod}.rs`, `driver/build/network.rs` | PP prefill → PP1 shares one ingress. PP migration uses matching member pairs in the transfer fixture. Test unequal bytes, destination prefix skip, both migration phases, estimates versus simulated contended completion, and cancellation of a non-first leg without a partial landing or leaked reservation. |
+| 5. SpotServe-style recovery | `spotlab/src/policy/`, `spotlab/src/driver/{mod,instances,ctx,observe,record,outputs,tests}.rs`, `driver/build/network.rs` and package 4's KV transport interfaces | Test `[A,B,C] → [B]`, old-worker attribution to A, late loss of C, and PP1 degraded service alongside full-size workers. Test no feasible shrink, missing weights, donor loss, transfer workspace limits and expansion without an early shutdown. Test the grace-period path separately with full-context landing, deadline expiry and replay. |
+| 6. Planner and run integration | §7 Python files, `spotlab/src/driver/{config.rs,config/identity.rs,build/{fleet,manifest}.rs}`, `tools/tests/`, `spotlab/tests/` | Check planner/Rust parity for uneven layouts and market counts, sizing with whole groups, PP identity and replacement-delay inputs. Run the planned candidate through the CLI and analysis readers. |
 
-**Effort:** ≈ 3–4 d including tests, versus arch's prerequisite + A at 1–1.5 d. The extra buys V1-faithful KV and TPOT.
-
-### 6.3 Replica groups, kills and restarts (driver)
-
-- **Groups.** A PP replica is a `ReplicaGroup { worker, members: [InstanceId; P], stage_of }`. Each member `Inst.workers` contains the group's single IL worker, and the driver keeps an instance → (worker, k) map. arch §8.1's "exactly one IL node per instance" becomes "one IL node per replica group, one member NIC per instance".
-- **Notice to any member:** `drain_worker` + `take_unstarted` on the whole replica, then `on_notice(group)`. The other members are marked `group_noticed`; they are not refund-eligible.
-- **Kill of any member:**
-  1. `kill_worker` on the replica. In-flight requests fail with progress kept (patches 1/11/12), and the round rolls back.
-  2. Survivors become **`Orphaned`**: running, billed, not serving.
-  3. **A partial replica is worthless.** The missing layers cannot be served, and re-sharding among survivors is SpotServe-style T3.
-- **Restore (`pp_restore = replace_member`, the default).**
-  - Launch one replacement in the same pool and placement group (availability model): boot, then a stage weight-load flow of W_s bytes on `Member(new, k)`. Meanwhile the survivors pay `pp_restart_s` (vLLM engine restart: local weight reload, init, CUDA graphs; swept 30–120 s [U]). The group is ready at max(replacement loaded + init, kill + `pp_restart_s`).
-  - Then `add_worker_at(pool, FreshNode, None)` → `join_worker_at`.
-  - **KV is lost** (`pp_kv_on_restore = lost`, vLLM-faithful). `kept_prefix` (patch 9d) is a labeled upper bound for a hypothetical hot-swap engine, and it also skips the survivors' re-init.
-- **Alternatives:** `relaunch_group` (terminate the survivors and launch P new instances); `orphan_timeout_s` (terminate the survivors when no replacement can be launched).
-- **Billing** is per instance. Orphan time is its own §7.1 bill category, "PP orphan".
-
-### 6.4 Policies at replica granularity
-
-| Policy | PP behavior |
-|---|---|
-| Drain | The replica serves until the member's kill. |
-| Replay | At notice, kill the replica's IL worker. All members keep running until the provider kill (one member), or are terminated by the user (the others, at the policy's choice). |
-| Overprovision/standby | Standby counts **instances**. A generic standby (same type, same placement group, booted, no weights) can replace any stage: promotion = stage weight load + restart. Stage-pinned standby (weights resident) saves the load but covers one stage; it is a parameter. `replace_at = notice` uses the 2-min notice to preload the stage, so only `pp_restart_s` remains. |
-| Migration (patch 8) | Destination: another replica of the pool. Bytes are unchanged (whole-sequence KV). The path is the aggregate NIC (9c): P parallel stage-to-stage slices. |
-| [T2] peer load | The same stage of another replica holds identical weights, so the stage can be loaded from that peer at the placement-group NIC rate instead of S3. |
-
-**Failure domain:** with per-instance hazard h, a PP replica fails at ≈ P·h. Under pool-correlated bulk events its members die together. Both effects come from the existing victim mapping, applied per member slot.
+For every relevant package, require `spotlab/tests/golden.rs::golden_reproduces` and compare pre/post PP1 plan TOMLs, candidate/run IDs and Parquet bytes using the same inputs and output level. Keep PP1 event order, flow IDs, market rounding and serializers. The byte comparisons cover aggregated, P/D and PP1 migration and include a failure-free run. Provider guarantee terms and the research reader's sizing-probe filter from cleanup remain independent work.
 
 ## 7. Planner
 
-- **Shape** = (instance type, `tp` = GPUs per instance when pp > 1, `pp`, `ep` | tp within a stage, precision, `kv_dtype`). `dp_attention = false` and no speculative decoding when pp > 1.
-- **`pp` axis:**
-  - P_min(type) = the smallest P passing §4 at `max_model_len`;
-  - search pp ∈ {1 if feasible, P_min, P_min + 1}, capped at `pp_max` (default 8) and at the layer count;
-  - divisibility is not required (vLLM splits unevenly).
-  - A larger P is dominated: it equals more replicas at P_min with a larger failure domain, so it is pruned, as in HTDYM.
-- **Feasibility:** per-stage memory and KV (§4); TP divides heads and experts divide EP; silicon coverage of (model, GPU, tp, ep, pp = 1); all members in one pool.
-- **Fleet:** instances = replicas × P. N_min bisection (search-v3 §3.5) steps by P. The spot fraction applies **per replica**: all members share a market. Mixed-market replicas are excluded as unrealistic.
-- **Screen** (search-v3 §3.6): add "best PP shape per size class" to the kept classes, because PP shapes trade a lower $/GPU against a P× kill rate, which only eviction runs reveal.
+- **Search.** Use `tools/planner/search3.py::enumerate_shapes` and the existing per-role `pp` axis (omitted means `[1]`). Allow `multi_instance = "pp"` in `plan/common.py::load_spec` and require that opt-in for PP shapes. In Rust, lift the `pp != 1` guard in `RunConfig::validate_engines` for the same opt-in after validating the layout and supported feature combinations. For PP experiments enumerate every feasible requested P up to the layer count and the declared search cap (default 8). Allow uneven splits. Retain every feasible P under the existing static rules and include stage layout and NIC/fabric behavior in any equivalence check. Keep the failure-free shape screen off by default. Keep BF16 and FP8 separate.
+- **Feasibility.** Extend `tools/planner/feasibility.py::{check_shape,check_role,check_pair}`, the coverage tools under `tools/coverage/` and `tools/aisim_probe/compile_spec.py`. Use §4 per-stage weights, workspace and KV, including the maximum full sequence. Require stage-local TP = GPUs per member for P > 1, valid TP heads and EP divisibility, payload width, a NIC and a supported engine/connector combination. Compile the matching AISim PP1 compute spec even when its whole-model memory check would fail. Keep PP layout feasibility distinct from PP1 artifact lookup, including worker type, precision and measured coverage. Report `measured_frac` and validate the same pins in Rust `RunConfig::validate` and `build_driver_with`. Resolve restart and re-shard layouts up front, with identical admission assumptions.
+- **Counts.** Add a multi-member factory to `tools/planner/layout.py::RoleLayout` and extend `from_role` to dispatch to it for PP. Set `instances_per_replica = P` and `replicas_per_instance = 1`. Use `member_slots` to construct stage order. Keep `MarketCounts` in physical instances. Round the spot fraction on *replicas* with the current half-away rule, multiply the market counts by P and validate that each explicit active-market count forms whole groups. Standby counts are physical instances. Match Rust `build/fleet.rs::plan_roles` / `fleet_of_resolved` and retain the PP1 round-trip in `analysis/{ledger,ff_rebill}.py`.
+- **Sizing and IDs.** Use `sizing.py::{sizing_units,representative,next_needed}` and `search3.py::pd_units` to size in complete allocation units. One added aggregated PP replica costs P instances. For the existing P/D replica ratio `a:b`, let `m = lcm(rpi_prefill, rpi_decode)`. Each increment adds `a × m` and `b × m` replicas and converts both through their role layouts. Apply headroom in those units and enforce `max_instances` on resulting physical counts. Use run-config `mode = "failure_free"` for sizing through the same driver as eviction runs. Validation of the round model belongs to §8. Extend `plan/{candidates,run_config}.py` and Rust `config/identity.rs` to record PP layout, recovery policy and restart parameters. Keep `replace_delay_s` / `refstats_key` on the physical slot exposure clock. For PP, a replacement becomes exposed when billable, so its slot-delay approximation uses provisioning and pending up to that point. Record replica outage separately through load, init and join. Include the PP layout and recovery pins in PP run identity and retain the sizing commit and binary pins.
 
 ## 8. Validation
 
@@ -233,12 +223,12 @@ R = max( max(Σ_i τ_i, Σ_i x_i) + (P−1)·max_i x_i ,   max_i ( P·τ_i + (P�
 
 ## 9. Open questions
 
-1. **A′ vs. B.** Is the round model's TTFT bias ((P−1)·τ/2) and LPT partition acceptable for headline F-results? Or must B land before PP shapes enter the headline set? Proposed: A′ for the planner and sensitivity; headline only if §8.3 passes.
-2. **Burst credits (§5.2).** Burst with audit (proposed) or baseline (arch's CORE rule)? This choice flips g6e.2xl PP shapes' TTFT by up to about 25% on prefill.
-3. **Stage imbalance.** Should T_lm (lm_head) be priced as a separate last-stage term from AISim's op breakdown, if the runtime exposes per-op times, instead of the labeled ≤ 4% bias?
-4. **`pp_restart_s` evidence.** We need measured vLLM multi-node restart times (Ray placement-group recreate + init + CUDA graphs). Without them, the sweep range 30–120 s dominates the kill-loss results for PP shapes.
-5. **Hot-swap.** Should `kept_prefix` (9d) be built at all? No engine offers it.
-6. **Intra-node PP** (TP4 × PP2 inside a PCIe g6e.48xl). The same mechanism works with link = host PCIe. Is it in scope, given arch §8.8's earlier exclusion?
-7. **DeepSeek-V4.** The `pp_tensors` width under hyper-connections, and EP coverage inside small stages.
-8. **Runner.** With the V2 model runner (queue depth P + 1), hops are partly hidden and R loses the (P−1)·x term. Which runner do we pin?
-9. **Companion:** prefill context parallelism is in docs/design/cp.md.
+| Owner decision | Proposed default |
+|---|---|
+| Headline timing and runner | Pin vLLM 0.32 V1, sync scheduling, depth P. Keep §3 and use it in headline results only if the reference-pipeline tolerances in §8 pass. Keep equal stage compute with the labeled final-stage bias until per-op evidence warrants another model. |
+| LPT and the per-batch cap | Keep the round model for review. A 2 × 10-token round with three 6-token chunks fits the round budget but cannot fit in two 10-token batches. Include this and skewed prompt mixes in §8. Compare to the V1 reference with a hard per-batch cap. If it materially changes intervals or feasibility, agree on cap-aware admission (defer a chunk before allocating its KV) before headline use. |
+| Hops and burst credits | Use the catalog burst-to-baseline schedule. Sweep hop latency as in §3 and show audited sustained burst as a sensitivity. Revisit the default with provider credit measurements. Before subtracting current flow occupancy, specify wake-up and repricing for saturated NICs so a frozen zero rate cannot strand a round. |
+| vLLM restart evidence | Default `pp_restart_s = 60` after weight loading (30/120 s sensitivity). Measure the pinned executor's rendezvous, init and graph capture separately from reload. Use remote reload in the baseline until local checkpoint residence and reload time are measured. Mark restart-sensitive results accordingly. |
+| SpotServe milestone | Ship post-loss survivor re-shard and committed-token replay as the first opt-in policy. Add grace-period KV recovery after per-leg abort and memory-budget tests pass. Start with validated dense-model layouts. |
+| Transport and policy combinations | Enable NIXL PP prefill to PP1 decode for verified compatible KV layouts. Keep PP decode migration under SpotServe-style context switching until a named PP-capable deployment is verified. Start with same-market groups and generic booted standbys. Defer PP OPF until replica-aware deficits are available. |
+| Large-model coverage | Require model-specific stage byte accounting, intermediate tensor widths (including DeepSeek-V4 hyper-connections), and usable AISim coverage before enabling each tuple. Start validation with Llama-70B and keep intra-node PP, wide EP and CP combinations out of this release. |
