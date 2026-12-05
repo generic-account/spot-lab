@@ -1,0 +1,74 @@
+# Recovery-gate real slice: SkyPilot us-west-2c R2-cluster trace at offset 1015755.6103 s (10 pool
+# events in the costed window), first-eviction candidate on current keys: Llama-3.1-70B, AISim
+# timing, p5.48xlarge TP4 x 12 replicas (6 instances), all spot; 3 costed hours.
+# Paths under data/ (not in git); run from a checkout that has data/.
+schema = "run.v2"
+experiment = "recovery-gate"
+mode = "long_horizon"
+rep = 0
+split = "selection"
+seed_base = 20261201
+provider = "providers/aws.toml"
+zone = "us-west-2c"
+
+[engine]
+model = "data/runs/first-eviction/model/llama-3.1-70b-instruct.toml"
+hardware = "h100"
+kv_blocks = 7000
+spec = "data/runs/first-eviction/spec/llama3.1_70b_h100_vllm_tp4_kv64.bin"
+systems = "data/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f"
+[engine.scheduler]
+max_num_batched_tokens = 8192
+max_num_seqs = 256
+policy = "fcfs"
+enable_chunked_prefill = true
+mix_prefill_with_decode = true
+long_prefill_token_threshold = 0
+max_num_partial_prefills = 1
+block_size = 64
+admission = "full_sequence"
+
+[workload]
+file = "data/workloads/mooncake-conversation.c131072.jsonl"
+form = "request"
+composition = { op = "splice", copies = 4, random_offset = true, ns_mode = "per_copy" }
+
+[windows]
+t_warm_s = 3600.0
+t_end_s = 14400.0
+
+[[slo]]
+name = "interactive"
+ttft = { a_s = 2.0, b_s_per_input_token = 1.5e-4 }
+tpot_max_s = 0.1
+
+[timeouts]
+t_abandon_s = 600.0
+
+[candidate]
+policy = "replay"
+replace_at = "notice"
+[candidate.aggregated]
+instance_type = "p5.48xlarge"
+tp = 4
+replicas = 12
+spot_fraction = 1.0
+
+[lifecycle]
+pending_s = 15.0
+boot_s = 120.0
+init_s = 60.0
+promotion_latency_s = 5.0
+
+[network]
+deser_gbps = 40.0
+weight_source = { per_client_gbps = 48.0, aggregate_gbps = "inf" }
+
+[runs]
+artifacts = { requests = "full" }
+
+[environment]
+victim = "fraction"
+discount = 0.6
+availability = "windowed"
+process = { name = "trace", file = "data/env/skypilot_us-west-2c_R2_cluster.jsonl", t_offset_s = 1015755.6103, pool_map = { "skypilot:p3.2xlarge|us-west-2c" = "p5.48xlarge|us-west-2c|spot" } }

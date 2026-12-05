@@ -1,0 +1,352 @@
+"""Run scripted scenarios through bin/spotlab-run and the reference model; compare field by field.
+
+    python -m tools.recovery_reference.compare [--bin bin/spotlab-run] [--out DIR] [--only NAME ...]
+
+The adapter half (`sim_*`) reads only the documented run outputs: instances.jsonl,
+instance_events.jsonl, summary.json (schemas §6.3, §6.5) and requests / ts_role parquet (§6.7.2).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+from . import config as rconfig
+from .model import (CATS, FFRequest, Instance, Simulation, availability, bill, fleet_bill,
+                    request_fates)
+
+ROOT = Path(__file__).resolve().parents[2]
+FIX = ROOT / "tools/recovery_reference/fixtures"
+FF_SCENARIO = "s1_no_evictions"
+TOL = 1e-6  # relative, money and seconds
+
+# ---------------------------------------------------------------------------------------------
+# Adapter: simulator outputs -> comparable records
+# ---------------------------------------------------------------------------------------------
+
+
+def _jsonl(p: Path):
+    return [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
+
+
+def sim_instances(run_dir: Path):
+    rows = {r["id"]: r for r in _jsonl(run_dir / "instances.jsonl")}
+    evs = _jsonl(run_dir / "instance_events.jsonl")
+    joins, kw = {}, {}
+    for e in evs:
+        if e["kind"] == "ready_join":
+            joins.setdefault(e["instance"], e["t_s"])
+        if e["kind"] == "kill_workers":
+            kw.setdefault(e["instance"], e["t_s"])
+    return rows, joins, kw, evs
+
+
+def sim_as_reference_instances(rows, joins, kw, promo_latency):
+    """Rebuild reference `Instance`s from simulator rows (for the shared availability integral)."""
+    out = []
+    for i, r in sorted(rows.items()):
+        ready = r["ready_s"] if r["ready_s"] is not None else float("inf")
+        inst = Instance(i, r["market"], r["standby"], r["launched_s"], r["running_s"] if r["running_s"] is not None else r["launched_s"],
+                        ready, noticed_s=r["noticed_s"], deadline_s=r["deadline_s"], ended_s=r["ended_s"],
+                        end_kind=r["end_kind"], promoted_s=r["promoted_s"])
+        inst._promotion_latency = promo_latency
+        inst.workers_killed_s = kw.get(i)
+        # serving start as the simulator logged it (ready_join); standby: join after promotion
+        j = joins.get(i)
+        if r["standby"]:
+            # simulator `promoted_s` is the serving join (promote action + promotion latency),
+            # see the recovery-gate review, finding "promoted_s"; the reference adds the latency itself
+            if r["promoted_s"] is not None:
+                inst.promoted_s = r["promoted_s"] - promo_latency
+        else:
+            # warm-start instances are ready at t = 0 with no ready_join row (schemas §6.2)
+            inst.ready_s = j if j is not None else (r["ready_s"] if r["ready_s"] is not None and r["ready_s"] <= 0 else float("inf"))
+            if r["ready_s"] is not None and j is not None and abs(j - r["ready_s"]) > 1e-9:
+                inst._join_mismatch = (r["ready_s"], j)
+        out.append(inst)
+    return out
+
+
+def sim_requests(run_dir: Path):
+    import pyarrow.parquet as pq
+    p = run_dir / "requests.parquet"
+    if not p.exists():
+        return None
+    return pq.read_table(p).to_pylist()
+
+
+def sim_ts_role_replica_s(run_dir: Path, t_warm, t_end):
+    import pyarrow.parquet as pq
+    p = run_dir / "ts_role.parquet"
+    if not p.exists():
+        return None
+    s = 0.0
+    for r in pq.read_table(p, columns=["t_lo", "t_hi", "replicas_serving"]).to_pylist():
+        lo, hi = max(r["t_lo"], t_warm), min(r["t_hi"], t_end)
+        if hi > lo:
+            s += r["replicas_serving"] * (hi - lo)
+    return s
+
+
+# ---------------------------------------------------------------------------------------------
+# Comparison
+# ---------------------------------------------------------------------------------------------
+
+
+def close(a, b, tol=TOL, abs_tol=1e-9):
+    if a is None or b is None:
+        return a is b
+    if isinstance(a, str) or isinstance(b, str):
+        return a == b
+    return abs(a - b) <= max(abs_tol, tol * max(abs(a), abs(b)))
+
+
+class Diff:
+    def __init__(self):
+        self.rows = []  # (scope, field, reference, simulator, ok)
+
+    def add(self, scope, field, ref, sim, ok=None, tol=TOL, abs_tol=1e-9):
+        if ok is None:
+            ok = close(ref, sim, tol, abs_tol)
+        self.rows.append((scope, field, ref, sim, bool(ok)))
+
+    @property
+    def mismatches(self):
+        return [r for r in self.rows if not r[4]]
+
+
+def run_sim(binary: Path, toml: Path, out: Path, level="full"):
+    if (out / "summary.json").exists():
+        return
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [str(binary), "--outputs", level, str(toml), str(out)]
+    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)} failed:\n{r.stderr[-4000:]}")
+
+
+def ff_requests(ff_dir: Path):
+    reqs = sim_requests(ff_dir)
+    out = []
+    for r in reqs:
+        rel = r["release_s"]
+        out.append(FFRequest(f'{r["copy"]}/{r["req_id"]}', r["instance"], rel,
+                             None if r["first_sched_s"] is None else rel + r["first_sched_s"],
+                             None if r["e2e_s"] is None else rel + r["e2e_s"]))
+    return out
+
+
+def sim_fates(reqs):
+    out = {}
+    for r in reqs:
+        kinds = [m["kind"] for m in r["recovery"]]
+        rid = f'{r["copy"]}/{r["req_id"]}'
+        if r["recovery_path"] is not None:
+            out[rid] = r["recovery_path"]
+        elif "reroute" in kinds:
+            out[rid] = "reroute"
+    return out
+
+
+def sim_realized_victims(evs):
+    """[(event_id, t_notice, lead, [victim ids])] from the simulator's notice rows."""
+    by = {}
+    for e in evs:
+        if e["kind"] == "notice":
+            k = (e["t_s"], e["event_id"])
+            by.setdefault(k, [e["details"]["lead_s"], []])[1].append(e["instance"])
+    return [(eid, t, lead, sorted(v)) for (t, eid), (lead, v) in sorted(by.items())]
+
+
+def slice_request_checks(d: Diff, reqs, ref, policy):
+    """Rule checks for runs whose request placement the reference cannot predict (trace slices):
+    every failure happens on a reference victim at its kill (drain) or notice (replay), and every
+    failed attempt of a counted request is replayed."""
+    by_id = {i.id: i for i in ref.insts}
+    n_fail = n_bad = n_resub = n_reroute = 0
+    for r in reqs:
+        for m in r["recovery"]:
+            if m["kind"] == "resubmit":
+                n_resub += 1
+            if m["kind"] == "reroute":
+                n_reroute += 1
+            if m["kind"] != "failed":
+                continue
+            n_fail += 1
+            v = by_id.get(m["instance"])
+            want = None if v is None else (v.noticed_s if policy.name == "replay" else v.ended_s)
+            if want is None or abs(m["t_s"] - want) > 1e-9:
+                n_bad += 1
+    d.add("requests", "failures not at a reference victim's notice/kill", 0, n_bad, ok=n_bad == 0)
+    # re-routed (queued at the notice) requests are resubmitted too
+    d.add("requests", "failed + rerouted == resubmissions", n_fail + n_reroute, n_resub,
+          ok=n_fail + n_reroute == n_resub)
+    n_not_done = sum(1 for r in reqs if r["counted"] and r["status"] != "completed")
+    d.add("requests", "counted requests not completed (info)", 0, n_not_done, ok=True)
+    from collections import Counter
+    return {"failed_attempts": n_fail, "resubmits": n_resub,
+            "requests_failed_once_or_more": sum(1 for r in reqs if any(m["kind"] == "failed" for m in r["recovery"])),
+            "recovery_paths": dict(Counter(r["recovery_path"] for r in reqs if r["recovery_path"])),
+            "reroutes": sum(1 for r in reqs for m in r["recovery"] if m["kind"] == "reroute"),
+            "counted_not_completed": n_not_done,
+            "status": dict(Counter(r["status"] for r in reqs))}
+
+
+def compare(name: str, sim_dir: Path, ff: list | None) -> tuple:
+    rows, joins, kw, evs = sim_instances(sim_dir)
+    is_trace = name.startswith("slice_")
+    sc = rconfig.load(FIX / f"{name}.toml", ROOT, sim_realized_victims(evs))
+    ref = Simulation(sc).run()
+    d = Diff()
+    if is_trace:
+        d.add("victims", "realized victims not exposed under the reference rule", [], ref.not_exposed,
+              ok=not ref.not_exposed)
+    summ = json.loads((sim_dir / "summary.json").read_text())
+
+    # ---- instance set and lifecycle ----
+    d.add("fleet", "n_instances", len(ref.insts), len(rows), ok=len(ref.insts) == len(rows))
+    for ri in ref.insts:
+        s = rows.get(ri.id)
+        sc_ = f"inst {ri.id}"
+        if s is None:
+            d.add(sc_, "exists", True, False, ok=False)
+            continue
+        d.add(sc_, "market", ri.market, s["market"], ok=ri.market == s["market"])
+        d.add(sc_, "standby", ri.standby, s["standby"], ok=ri.standby == s["standby"])
+        for f_ref, f_sim in (("launched_s", "launched_s"), ("running_s", "running_s"),
+                             ("ready_s", "ready_s"), ("promoted_s", "promoted_s"),
+                             ("noticed_s", "noticed_s"), ("deadline_s", "deadline_s"),
+                             ("ended_s", "ended_s")):
+            rv = getattr(ri, f_ref)
+            sv = s[f_sim]
+            if f_ref == "ready_s" and not ri.standby and (
+                    (ri.ended_s is not None and ri.ready_s >= ri.ended_s)
+                    or (ri.noticed_s is not None and ri.noticed_s <= ri.ready_s)):
+                rv = None  # never ready: killed or noticed during startup (finding D2)
+            d.add(sc_, f_ref, rv, sv)
+        d.add(sc_, "end_kind", ri.end_kind, s["end_kind"], ok=ri.end_kind == s["end_kind"])
+        if ri.cause_instance is not None or s.get("cause_instance") is not None:
+            d.add(sc_, "cause_instance", ri.cause_instance, s.get("cause_instance"))
+        if not ri.standby and ri.id in joins:
+            d.add(sc_, "ready_join_t", ri.ready_s, joins[ri.id])
+        if ri.workers_killed_s is not None or ri.id in kw:
+            d.add(sc_, "kill_workers_t", ri.workers_killed_s, kw.get(ri.id))
+        rb = bill(ri, sc.terms, sc.t_warm, sc.t_end)
+        for c in CATS + ("refunded", "total"):
+            d.add(sc_, f"bill.{c}", rb[c], s["bill"][c])
+
+    # ---- fleet bill ----
+    fb = fleet_bill(ref.insts, sc.terms, sc.t_warm, sc.t_end)
+    for c in CATS + ("refunded", "transfer", "total"):
+        d.add("summary", f"bill.{c}", fb[c], summ["bill"][c])
+
+    # ---- availability ----
+    f = sc.fleet
+    sim_insts = sim_as_reference_instances(rows, joins, kw, sc.startup.promotion_latency_s)
+    av = {}
+    for healthy in (False, True):
+        tag = "healthy" if healthy else "serving"
+        a_ref = availability(ref.insts, f.k, f.replicas, sc.t_warm, sc.t_end, healthy)
+        a_sim = availability(sim_insts, f.k, f.replicas, sc.t_warm, sc.t_end, healthy)
+        av[tag] = (a_ref, a_sim)
+        for key in ("replica_s", "degraded_s", "down_s"):
+            d.add("availability", f"{tag}.{key}", a_ref[key], a_sim[key])
+    ts = sim_ts_role_replica_s(sim_dir, sc.t_warm, sc.t_end)
+    if ts is not None:
+        # 1 s grid gauge. A drained replica retires once empty (before the kill), so the
+        # simulator's replicas_serving lies between the healthy and the serving integrals.
+        n_tr = sum(1 for e in evs if e["kind"] in ("kill", "ready_join", "kill_workers", "promote", "notice"))
+        slack = f.k * (n_tr + 1) * 1.0
+        lo, hi = av["healthy"][0]["replica_s"], av["serving"][0]["replica_s"]
+        d.add("availability", "replica_s healthy<=ts_role<=serving (1 s grid)", f"[{lo:.2f}, {hi:.2f}]", ts,
+              ok=lo - slack <= ts <= hi + slack)
+
+    # ---- request fates ----
+    fates_out = None
+    reqs = sim_requests(sim_dir)
+    if is_trace and reqs is not None:
+        fates_out = slice_request_checks(d, reqs, ref, sc.policy)
+    elif ff is not None and reqs is not None:
+        pred = request_fates(ff, ref.insts, sc.policy)
+        got = sim_fates(reqs)
+        # failure-free placement only covers the initial fleet; ignore later instances' requests
+        keys = sorted(set(pred) | set(got))
+        n_mis = n_approx_mis = 0
+        mis = []
+        for k in keys:
+            p = pred.get(k, (None, False))
+            g = got.get(k)
+            if p[0] != g:
+                if p[1]:
+                    n_approx_mis += 1
+                else:
+                    n_mis += 1
+                mis.append((k, p[0], p[1], g))
+        cnt = lambda m, v: sum(1 for x in m.values() if (x[0] if isinstance(x, tuple) else x) == v)
+        for kind in ("reroute", "in_place", "recomputed_at_notice", "recomputed_at_kill"):
+            d.add("requests", f"n_{kind}", cnt(pred, kind), cnt(got, kind),
+                  ok=cnt(pred, kind) == cnt(got, kind))
+        n_failed_attempts = sum(sum(1 for m in r["recovery"] if m["kind"] == "failed") for r in reqs)
+        d.add("requests", "failed attempts (sim) vs predicted fails",
+              sum(1 for x in pred.values() if x[0].startswith("recomputed")), n_failed_attempts,
+              ok=sum(1 for x in pred.values() if x[0].startswith("recomputed")) == n_failed_attempts)
+        n_not_done = sum(1 for r in reqs if r["counted"] and r["status"] != "completed")
+        d.add("requests", "counted requests not completed", 0, n_not_done, ok=n_not_done == 0)
+        fates_out = {"n_exact_mismatch": n_mis, "n_approx_mismatch": n_approx_mis, "mismatches": mis[:50]}
+    return sc, ref, d, fates_out
+
+
+def fmt(x):
+    if x is None:
+        return "null"
+    if isinstance(x, float):
+        return f"{x:.6g}"
+    return str(x)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bin", default=str(ROOT / "bin/spotlab-run"))
+    ap.add_argument("--out", default=str(ROOT / "target-sim/recovery-gate"))
+    ap.add_argument("--only", nargs="*")
+    ap.add_argument("--json", help="write the full comparison here")
+    ap.add_argument("--slices", action="store_true", help="also the real-trace slices (need data/)")
+    a = ap.parse_args(argv)
+    out = Path(a.out)
+    if not (FIX / "rg.jsonl").exists():  # generated (not committed): scenarios.workload
+        from .scenarios import workload
+        workload(FIX)
+    names = sorted(p.stem for p in FIX.glob("s*.toml") if not p.stem.startswith("slice_"))
+    if a.slices:
+        names += sorted(p.stem for p in FIX.glob("slice_*.toml"))
+    if a.only:
+        names = [n for n in names if n in a.only]
+    run_sim(Path(a.bin), FIX / f"{FF_SCENARIO}.toml", out / FF_SCENARIO)
+    ff = ff_requests(out / FF_SCENARIO)
+    report = {}
+    worst = 0
+    for n in names:
+        run_sim(Path(a.bin), FIX / f"{n}.toml", out / n)
+        sc, ref, d, fates = compare(n, out / n, ff)
+        mm = d.mismatches
+        worst = max(worst, len(mm))
+        print(f"== {n}: {len(d.rows)} fields, {len(mm)} mismatches")
+        for scope, field, r, s, ok in mm:
+            print(f"   MISMATCH {scope:14} {field:42} ref={fmt(r):>14} sim={fmt(s):>14}")
+        if fates and "failed_attempts" in fates:
+            print(f"   requests: {fates}")
+        elif fates:
+            print(f"   request fates: exact mismatches {fates['n_exact_mismatch']}, "
+                  f"approx (drain, FF-completion > deadline) mismatches {fates['n_approx_mismatch']}")
+        report[n] = {"rows": d.rows, "fates": fates,
+                     "ref_instances": [{k: v for k, v in vars(i).items() if not k.startswith("_")} for i in ref.insts]}
+    if a.json:
+        Path(a.json).write_text(json.dumps(report, indent=1, default=str))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
