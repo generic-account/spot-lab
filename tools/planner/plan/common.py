@@ -164,12 +164,16 @@ def _check_multi_instance(spec: dict, path) -> None:
     roles = [r for r in S3.ROLES if r in search]
     for r in roles:
         v = search[r].get("pp", [1])
-        if v == "all":
-            if mi != "pp":
-                raise PlanError(f"{path}: [search.{r}].pp = 'all' needs multi_instance = 'pp'")
-            continue
-        if mi == "pp" and not all(isinstance(x, int) and not isinstance(x, bool) and x >= 1 for x in _as_list(v)):
-            raise PlanError(f"{path}: [search.{r}].pp: a list of positive integers or 'all'")
+        # A per-type table `{ default = [...], "<type>" = [...] }` (experiment.v3, search3.check_spec).
+        for key, vv in (v.items() if isinstance(v, dict) else [("", v)]):
+            where = f"[search.{r}].pp" + (f".{key}" if key else "")
+            if vv == "all":
+                if mi != "pp":
+                    raise PlanError(f"{path}: {where} = 'all' needs multi_instance = 'pp'")
+                continue
+            if mi == "pp" and not all(isinstance(x, int) and not isinstance(x, bool) and x >= 1
+                                      for x in _as_list(vv)):
+                raise PlanError(f"{path}: {where}: a list of positive integers or 'all'")
     if mi == "pp" and not spec.get("_v3"):
         raise PlanError(f"{path}: multi_instance = 'pp' needs schema experiment.v3")
 

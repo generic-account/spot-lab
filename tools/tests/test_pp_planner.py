@@ -650,3 +650,93 @@ def test_planner_pp_config_runs_through_the_cli(tmp_path):
         assert len(got[key]) == len(want["expect"][key])
         assert all(abs(a - b) <= 4 for a, b in zip(got[key], want["expect"][key])), key
     assert got["timing"]["max_num_scheduled_tokens"] == 512 and got["timing"]["cudagraph_mode"] == "none"
+
+
+# ----------------------------------------------------------------- pp-exp1 planner scope
+PP_TABLE = """[search.aggregated]
+instance_types = ["g6e.2xlarge", "g6e.12xlarge"]
+tp = {{ default = [1], "g6e.12xlarge" = [4] }}
+ep = [1]
+pp = {pp}
+replicas = [2]
+spot_fraction = [0.5]
+standby = [0]
+policy = ["vllm_restart"]
+"""
+
+
+def test_per_type_pp_table(tmp_path):
+    """`[search.aggregated.pp] default = [1], "<type>" = [...]` mirrors the per-type tp table: the
+    PP widths apply to the named type only (a static, pre-declared search-space restriction)."""
+    p = pp_spec(tmp_path, PP_TABLE.format(pp='{ default = [1], "g6e.2xlarge" = [3, 4] }'),
+                search_extra='variant = ["bf16"]')
+    sp = P.load_spec(p, ROOT)
+    shapes, _ = P.shape_table(sp, P.build_context(sp, opts(tmp_path / "o")))
+    got = sorted({(s.rc.instance_type, s.rc.tp, s.rc.pp) for s in shapes})
+    assert got == [("g6e.12xlarge", 4, 1), ("g6e.2xlarge", 1, 3), ("g6e.2xlarge", 1, 4)]
+    assert all(s.rc.is_pp for s in shapes if s.rc.pp > 1)
+    # "all" per type, and the plain list form still works.
+    p = pp_spec(tmp_path, PP_TABLE.format(pp='{ default = [1], "g6e.2xlarge" = "all" }'),
+                search_extra='variant = ["bf16"]', name="all.toml")
+    sp = P.load_spec(p, ROOT)
+    shapes, _ = P.shape_table(sp, P.build_context(sp, opts(tmp_path / "o2")))
+    assert {s.rc.pp for s in shapes if s.rc.instance_type == "g6e.2xlarge"} == set(range(1, 81))
+    assert {s.rc.pp for s in shapes if s.rc.instance_type == "g6e.12xlarge"} == {1}
+    p = pp_spec(tmp_path, PP_TABLE.format(pp="[1, 3]"), search_extra='variant = ["bf16"]', name="list.toml")
+    sp = P.load_spec(p, ROOT)
+    shapes, _ = P.shape_table(sp, P.build_context(sp, opts(tmp_path / "o3")))
+    assert {(s.rc.instance_type, s.rc.pp) for s in shapes} == {("g6e.2xlarge", 1), ("g6e.2xlarge", 3),
+                                                              ("g6e.12xlarge", 1), ("g6e.12xlarge", 3)}
+    # Validation: a default is required, values are positive integers or "all", v3 only.
+    for bad, msg in (('{ "g6e.2xlarge" = [3] }', "needs a 'default'"), ('{ default = [0] }', "positive integers")):
+        with pytest.raises((P.PlanError, S3.SpecError), match=msg):
+            P.load_spec(pp_spec(tmp_path, PP_TABLE.format(pp=bad), name="bad.toml"), ROOT)
+    with pytest.raises((P.PlanError, S3.SpecError), match="experiment.v3 keys"):
+        P.load_spec(pp_spec(tmp_path, PP_TABLE.format(pp='{ default = [1] }'), schema="experiment.v2",
+                            search_extra="", name="v2.toml"), ROOT)
+
+
+DETECT = 'pp_detect_s = [0.0, 5.0, 60.0]\npp_restart_s = [60.0]\npp_reload = ["local_survivors"]'
+
+
+def test_policy_scope_by_policy_params(tmp_path):
+    """`fix_policies` entries can name policy parameters: detect-delay sensitivities run at headline
+    cells only within one spec. Candidate keys are unchanged by the scope."""
+    scope = 'policy_scope = { fix_policies = [{ policy = "vllm_restart", pp_detect_s = 0 }], except = "headline" }'
+    p = pp_spec(tmp_path, agg(pp="[3]", extra=DETECT), search_extra=f'variant = ["fp8dyn"]\n{scope}')
+    sp = P.load_spec(p, ROOT)
+    ctx = P.build_context(sp, opts(tmp_path / "o"))
+    cands = [c for c in P.enumerate_candidates(sp, ctx) if c.feasible]
+    assert {c.table["policy_params"]["pp_detect_s"] for c in cands} == {0.0, 5.0, 60.0}
+    keep, _ = P.apply_reduction(cands, sp, [sp["search"]["policy_scope"]])
+    assert [c.key for c in keep] == [c.key for c in cands], "scope never changes identity or membership"
+    for c in keep:
+        assert c.scope == ("all" if c.table["policy_params"]["pp_detect_s"] == 0.0 else "headline")
+    # The full label with parameters as a string entry selects exactly one combination.
+    c0 = next(c for c in cands if c.table["policy_params"]["pp_detect_s"] == 5.0)
+    label = S3.policy_label(c0.table, params=True)
+    assert label.startswith("vllm_restart{") and S3.policy_label(c0.table) == "vllm_restart"
+    keep, _ = P.apply_reduction(cands, sp, [{"fix_policies": [label], "except": "headline"}])
+    assert {c.key for c in keep if c.scope == "all"} == {c.key for c in cands
+                                                          if c.table["policy_params"] == c0.table["policy_params"]}
+    # A bare label keeps every parameter combination (unchanged behavior).
+    keep, _ = P.apply_reduction(cands, sp, [{"fix_policies": ["vllm_restart"], "except": "headline"}])
+    assert all(c.scope == "all" for c in keep)
+    with pytest.raises(S3.SpecError, match="fix_policies entry"):
+        S3._check_fix_policies({"fix_policies": [{"pp_detect_s": 0}], "except": "headline"}, "x")
+
+
+def test_policy_scope_by_params_limits_runs_to_headline_cells(tmp_path):
+    scope = 'policy_scope = { fix_policies = [{ policy = "vllm_restart", pp_detect_s = 0.0 }], except = "headline" }'
+    p = pp_spec(tmp_path, agg(pp="[3]", extra=DETECT), search_extra=f'variant = ["fp8dyn"]\n{scope}',
+                modes='["failure_free", "long_horizon"]')
+    P.plan(p, opts(tmp_path / "o"))
+    lines = [json.loads(l) for l in (tmp_path / "o/plan.jsonl").read_text().splitlines()]
+    cells = {}
+    for l in lines:
+        if l["meta"]["mode"] == "failure_free":
+            continue
+        cfg = tomllib.loads((tmp_path / "o" / l["toml"]).read_text())
+        cells.setdefault(cfg["policy"]["pp_detect_s"], set()).add(l["meta"].get("cell"))
+    assert len(cells[0.0]) == 2, cells
+    assert len(cells[5.0]) == len(cells[60.0]) == 1 and cells[5.0] == cells[60.0] < cells[0.0], cells
