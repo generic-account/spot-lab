@@ -20,6 +20,9 @@ class Arrival:
     prefix_id: str | None = None
     prefix_len: int = 0
     timeout_s: float | None = None
+    # Optional explicit identities of the prompt's full KV blocks, block 0 first
+    # (DECISIONS.md D29). Blocks past the list use the prefix / per-request rule.
+    block_hashes: list | None = None
 
 
 @dataclass
@@ -39,13 +42,18 @@ class Clients:
 
 @dataclass
 class StageTime:
-    kind: str  # constant | table | affine
+    kind: str  # constant | table | affine | il_roofline
     tau: float = 0.0  # constant: per-stage time
     points: list[tuple[float, float]] = field(default_factory=list)  # table: (tokens, T)
     base: float = 0.0  # affine: T = base + per_token*N + per_context_token*sum(ctx)
     per_token: float = 0.0
     per_context_token: float = 0.0
     per_seq: float = 0.0
+    # il_roofline (DECISIONS.md D28): T = max(floor_s, per_token_s*N)
+    #                                    + per_ctx_s * sum(start + ceil(count/2))
+    floor_s: float = 0.0
+    per_token_s: float = 0.0
+    per_ctx_s: float = 0.0
 
     def full_traversal(self, entries) -> float:
         """T(b) for a batch (entries carry .start and .count)."""
@@ -57,6 +65,11 @@ class StageTime:
             ctx = sum(e.count * e.start + e.count * (e.count + 1) / 2 for e in entries)
             return (self.base + self.per_token * n + self.per_context_token * ctx
                     + self.per_seq * len(entries))
+        if self.kind == "il_roofline":
+            # weight stream max(read floor, matmul compute) plus one KV read per
+            # entry at its mean causal context start + ceil(count/2)
+            ctx = sum(e.start + -(-e.count // 2) for e in entries)
+            return max(self.floor_s, self.per_token_s * n) + self.per_ctx_s * ctx
         raise AssertionError(self.kind)
 
     def stage_time(self, entries, P: int) -> tuple[float, float]:
@@ -119,6 +132,13 @@ class Spec:
     arrivals: list[Arrival]
     clients: Clients | None
     long_prompt_tokens: int
+    # Diagnostic only (DECISIONS.md D30): emulate legacy IL behaviours that differ from vLLM
+    # 0.32, to attribute legacy-gate residues. Empty = vLLM semantics (the default).
+    legacy_quirks: frozenset = frozenset()
+
+
+LEGACY_QUIRKS = ("threshold_always", "prompt_hashes_only", "publish_partial_prompt_blocks",
+                 "hit_cap_prompt")
 
 
 def default_capture_sizes(max_size: int) -> list[int]:
@@ -162,8 +182,12 @@ def parse(d: dict) -> Spec:
                           per_token=float(st.get("per_token", 0.0)),
                           per_context_token=float(st.get("per_context_token", 0.0)),
                           per_seq=float(st.get("per_seq", 0.0)))
+    elif kind == "il_roofline":
+        stage = StageTime("il_roofline", floor_s=float(st.get("floor_s", 0.0)),
+                          per_token_s=float(st.get("per_token_s", 0.0)),
+                          per_ctx_s=float(st.get("per_ctx_s", 0.0)))
     else:
-        raise ValueError(f"stage_time.kind {kind!r}: expected constant|table|affine")
+        raise ValueError(f"stage_time.kind {kind!r}: expected constant|table|affine|il_roofline")
     n = d.get("network", {})
     g = n.get("cudagraph", {"mode": "eager"})
     mode = g.get("mode", "eager")
@@ -195,7 +219,9 @@ def parse(d: dict) -> Spec:
         arrivals.append(Arrival(
             id=str(a.get("id", f"r{i}")), t=float(_get(a, "t")), prompt=int(_get(a, "prompt")),
             output=int(_get(a, "output")), prefix_id=pre.get("id"), prefix_len=int(pre.get("len", 0)),
-            timeout_s=None if a.get("timeout_s") is None else float(a["timeout_s"])))
+            timeout_s=None if a.get("timeout_s") is None else float(a["timeout_s"]),
+            block_hashes=None if a.get("block_hashes") is None else
+            [tuple(h) if isinstance(h, list) else h for h in a["block_hashes"]]))
     for a in arrivals:
         if a.prompt < 1 or a.output < 1:
             raise ValueError(f"arrival {a.id}: prompt and output must be >= 1")
@@ -215,6 +241,9 @@ def parse(d: dict) -> Spec:
     if loop not in ("vllm", "refill_on_events"):
         raise ValueError("engine.loop: expected vllm|refill_on_events")
     mml = b.get("max_model_len")
+    quirks = frozenset(k for k, v in (d.get("legacy_quirks") or {}).items() if v)
+    if quirks - set(LEGACY_QUIRKS):
+        raise ValueError(f"legacy_quirks: unknown {sorted(quirks - set(LEGACY_QUIRKS))}")
     return Spec(
         case=str(d.get("case", "unnamed")), P=P, Q=Q,
         max_num_batched_tokens=inp, max_num_scheduled_tokens=sched,
@@ -225,6 +254,7 @@ def parse(d: dict) -> Spec:
         prefix_caching=bool(kv.get("prefix_caching", True)),
         stage=stage, net=net, engine_loop=loop, arrivals=arrivals, clients=clients,
         long_prompt_tokens=int(d.get("long_prompt_tokens", 262_144)),
+        legacy_quirks=quirks,
     )
 
 

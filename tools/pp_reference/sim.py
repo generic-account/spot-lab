@@ -64,6 +64,7 @@ class Req:
     gen: int = 0  # bumped at each preemption; older entries are stale
     stale: int = 0  # stale entries still in flight (vLLM num_stale_output_tokens > 0)
     preemptions: int = 0
+    hashes: list | None = None  # explicit full-prompt-block identities (D29)
 
     @property
     def known(self) -> int:
@@ -71,6 +72,8 @@ class Req:
         return self.prompt + len(self.out_times)
 
     def block_hash(self, i: int, bs: int):
+        if self.hashes is not None and i < len(self.hashes):
+            return ("h", self.hashes[i])
         if self.prefix_id is not None and (i + 1) * bs <= self.prefix_len:
             return ("p", self.prefix_id, i)
         return ("r", self.id, i)
@@ -188,6 +191,7 @@ class Sim:
     def _arrive(self, a: Arrival, client: int | None = None) -> None:
         r = Req(a.id, a.t, a.prompt, a.output, a.prefix_id, a.prefix_len,
                 None if a.timeout_s is None else a.t + a.timeout_s, client)
+        r.hashes = a.block_hashes
         self.reqs[r.id] = r
         total = r.prompt + r.max_out
         mml = self.spec.max_model_len
@@ -253,6 +257,12 @@ class Sim:
         """§3.3 A4: cache full blocks up to min(computed + scheduled, num_tokens)."""
         bs = self.kv.block_size
         full = min(r.scheduled, r.known) // bs
+        q = self.spec.legacy_quirks
+        if "publish_partial_prompt_blocks" in q:  # D30: allocated prompt blocks, full or not
+            full = -(-min(r.scheduled, r.known) // bs)
+        if "prompt_hashes_only" in q:  # D30: no output-block hashes
+            full = min(full, -(-r.prompt // bs))
+        full = min(full, len(r.blocks))
         while r.published < full:
             h = r.block_hash(r.published, bs)
             if self.kv.publish(r.blocks[r.published], h):
@@ -266,13 +276,14 @@ class Sim:
         in_budget = sp.max_num_batched_tokens
         sc_budget = sp.max_num_scheduled_tokens
         thr = sp.long_prefill_token_threshold
-        thr_on = thr > 0 and len(self.running) + len(self.waiting) > 1
+        thr_on = thr > 0 and (len(self.running) + len(self.waiting) > 1
+                              or "threshold_always" in sp.legacy_quirks)
         picks: list[tuple[Req, int, int, int, bool]] = []
         preempted = False
 
-        def clip(n: int) -> int:
+        def clip(n: int, prefill: bool = True) -> int:
             n = min(n, in_budget, sc_budget)
-            return min(n, thr) if thr_on else n
+            return min(n, thr) if thr_on and prefill else n
 
         i = 0
         while i < len(self.running) and min(in_budget, sc_budget) > 0:
@@ -281,7 +292,8 @@ class Sim:
             if elig <= 0:  # A2: work in flight -> skip, not a stall
                 i += 1
                 continue
-            n = clip(elig)
+            # D30 threshold_always: legacy clips prefill only (computed < known); vLLM clips any
+            n = clip(elig, "threshold_always" not in sp.legacy_quirks or r.scheduled < r.known - 1)
             need = kv.blocks_for(r.scheduled + n) - len(r.blocks)
             victim_self = False
             while need > kv.num_free:
@@ -315,7 +327,8 @@ class Sim:
                 bs = kv.block_size
                 hashes = [r.block_hash(k, bs) for k in range(r.known // bs)]
                 hit = kv.lookup(hashes)
-                cached = (min(len(hit) * bs, r.known - 1) // bs) * bs
+                cap = r.prompt - 1 if "hit_cap_prompt" in sp.legacy_quirks else r.known - 1
+                cached = (min(len(hit) * bs, cap) // bs) * bs
                 hit = hit[: cached // bs]
                 n = clip(r.known - cached)
                 chunk_end = cached + n
