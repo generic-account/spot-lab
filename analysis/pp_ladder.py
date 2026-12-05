@@ -1,0 +1,394 @@
+"""PP validation ladder checks (docs/design/pp-exp1.md §7; specs experiments/pp_ladder/).
+
+Closed forms (sync V1 runner, Q = P, stage times τ_s(b) summing to the AISim step time T(b);
+equal split τ_s = T/P; pp.md §8 item 4):
+
+* **Hop.** One activation hop carries ``rows × n_tensors × hidden × dtype_bytes`` bytes and takes
+  ``x = λ_hop + bytes / r_link`` (`hop_s`); r_link = min(NIC, single-flow × streams × TP).
+* **Lone request.** TTFT = T_prefill(n) + (P − 1)·x_prefill(n) for a one-chunk prompt; TPOT =
+  T_decode(1) + (P − 1)·x_decode(1). Both are exact under any stage split (Σ τ_s = T).
+* **Saturated pipeline.** With P batches of b rows in flight, one batch retires every
+  max(τ_max(b), x(b)) (compute-bound when hops overlap), so the decode token rate is ≤
+  b / τ_max(b) = P·b / T(b) under the equal split; a single instance gives b / T(b).
+* **One kill.** A replica whose member is killed at t is down from t to
+  t + d + pending + boot + W_s / r_load + pp_restart_s (`expected_downtime_s`), where W_s is the
+  replacement's stage weight bytes and r_load = min(per-client, single-flow × streams, deser, NIC).
+
+Each ``check_*`` returns a dict with ``pass`` (bool), the observed and predicted values, the
+tolerance and ``timing_label``; the CLI exits 1 when any check fails. Inputs are the frames of
+the existing readers (`analysis.outputs`), and the AISim step-time table written by
+``experiments/pp_ladder/aisim_tb.py`` (``pp_ladder.tb.v1``).
+"""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence
+
+import numpy as np
+import pandas as pd
+
+from .pp_exp import timing_label
+
+LONE_TOL = 0.02      # lone TTFT / TPOT vs closed form (relative)
+SAT_TOL = 0.10       # saturated token rate vs the stage-time prediction (relative)
+DOWN_TOL_S = 1.0     # step 4 downtime: max(1 s, 1 %)
+DOWN_TOL_REL = 0.01
+N_TENSORS = 2        # vLLM PP intermediate tensors: hidden_states + residual (pp.md §8.3)
+DTYPE_BYTES = 2      # BF16 activations
+
+
+# ------------------------------------------------------------------------------ AISim table
+def load_tb(path) -> dict:
+    d = json.loads(Path(path).read_text())
+    if d.get("schema") != "pp_ladder.tb.v1":
+        raise ValueError(f"{path}: not a pp_ladder.tb.v1 table")
+    return d
+
+
+def t_decode_s(tb: dict, b: float, ctx: Optional[float] = None) -> float:
+    """T_decode(b) in seconds, linear in b between the table's batch points, at the table context
+    nearest ``ctx`` (AISim decode time is nearly flat in context at these lengths)."""
+    tabs = tb["decode_ms"]
+    c = min(tabs, key=lambda k: abs(float(k) - ctx)) if ctx is not None else sorted(tabs, key=float)[0]
+    pts = sorted((float(k), float(v)) for k, v in tabs[c].items())
+    xs, ys = zip(*pts)
+    if b < xs[0] or b > xs[-1]:
+        raise ValueError(f"batch {b} outside the table [{xs[0]}, {xs[-1]}]")
+    return float(np.interp(b, xs, ys)) / 1e3
+
+
+def t_prefill_s(tb: dict, n: int) -> float:
+    return float(tb["prefill_ms"][str(int(n))]) / 1e3
+
+
+# ------------------------------------------------------------------------------ closed forms
+def hop_s(rows: float, hidden: int, link_gbps: float, latency_us: float = 100.0,
+          n_tensors: int = N_TENSORS, dtype_bytes: int = DTYPE_BYTES) -> float:
+    """One PP activation hop: λ + rows·n_tensors·hidden·dtype_bytes / r_link."""
+    return latency_us * 1e-6 + rows * n_tensors * hidden * dtype_bytes * 8.0 / (link_gbps * 1e9)
+
+
+def lone_closed_form(t_prefill: float, t_decode1: float, P: int, x_prefill: float, x_decode: float) -> Dict[str, float]:
+    return {"ttft_s": t_prefill + (P - 1) * x_prefill, "tpot_s": t_decode1 + (P - 1) * x_decode}
+
+
+def stage_fracs(P: int, fracs: Optional[Sequence[float]] = None) -> List[float]:
+    """Per-stage share of T(b): equal 1/P unless a per-stage vector is given (sums to 1)."""
+    if fracs is None:
+        return [1.0 / P] * P
+    if len(fracs) != P or abs(sum(fracs) - 1.0) > 1e-9:
+        raise ValueError("stage fractions must have P entries summing to 1")
+    return list(fracs)
+
+
+def saturated_rate(b: float, T_b: float, P: int, fracs: Optional[Sequence[float]] = None, x: float = 0.0) -> float:
+    """Decode tokens/s of a pipeline with P in-flight batches of b rows: b / max(τ_max, x)."""
+    tau = max(stage_fracs(P, fracs)) * T_b
+    return b / max(tau, x)
+
+
+def load_rate_gbps(per_client_gbps: float, deser_gbps_per_gpu: float, tp: int, deser_gbps: float,
+                   nic_gbps: float, single_flow_gbps: float = math.inf, streams: int = 1) -> float:
+    """Streaming loader rate of one member: min(per-client, single-flow × streams, deser, NIC)
+    with deser = min(deser_gbps, TP × deser_gbps_per_gpu) (docs/schemas run.v2 [network])."""
+    deser = min(deser_gbps, tp * deser_gbps_per_gpu)
+    return min(per_client_gbps, single_flow_gbps * streams, deser, nic_gbps)
+
+
+def expected_downtime_s(detect_s: float, pending_s: float, boot_s: float, stage_bytes: float, load_gbps: float,
+                        restart_s: float) -> Dict[str, float]:
+    load = stage_bytes * 8.0 / (load_gbps * 1e9)
+    return {"detect_s": detect_s, "pending_s": pending_s, "boot_s": boot_s, "load_s": load, "restart_s": restart_s,
+            "down_s": detect_s + pending_s + boot_s + load + restart_s}
+
+
+# ------------------------------------------------------------------------------ checks
+def _rel(obs: float, pred: float) -> float:
+    return (obs - pred) / pred if pred else math.nan
+
+
+def check_lone(req: pd.DataFrame, pred: Dict[str, float], tol: float = LONE_TOL, label: str = "") -> dict:
+    """Median TTFT / TPOT of completed single-attempt requests vs the closed form."""
+    r = req[(req["status"] == "completed") & (req["attempts"].fillna(1) <= 1)]
+    obs = {"ttft_s": float(r["ttft_s"].median()), "tpot_s": float(r["tpot_s"].median())}
+    rel = {k: _rel(obs[k], pred[k]) for k in obs}
+    return {"check": "lone", "n": int(len(r)), "observed": obs, "predicted": pred, "rel_err": rel, "tol": tol,
+            "pass": bool(len(r) > 0 and all(abs(v) <= tol for v in rel.values())), "timing_label": label}
+
+
+def steady_intervals(ts: pd.DataFrame, min_waiting: int = 1) -> pd.DataFrame:
+    """ts_replica rows of a saturated steady state: serving, passes started, a non-empty waiting
+    queue (backlog), dropping the first and last such interval (ramp / drain edges)."""
+    s = ts[(ts["iters"] > 0) & (ts["waiting"].fillna(0) >= min_waiting) & ts["batch_mean"].notna()]
+    s = s.sort_values("t_lo")
+    return s.iloc[1:-1] if len(s) > 2 else s.iloc[0:0]
+
+
+def check_saturated(ts: pd.DataFrame, tb: dict, P: int, *, ctx: float, fracs: Optional[Sequence[float]] = None,
+                    hop: Optional[callable] = None, tol: float = SAT_TOL, label: str = "") -> dict:
+    """Σ output tokens / Σ interval seconds over the steady intervals vs Σ predicted rate × dt,
+    predicted per interval at that interval's mean batch (``batch_mean`` = rows per pass). Passes
+    when within ``tol`` and not above the bound by more than ``tol`` (the bound b / τ_max ignores
+    prefill mixing and hop stalls, so the observation should sit at or just below it)."""
+    s = steady_intervals(ts)
+    if not len(s):
+        return {"check": "saturated", "pass": False, "why": "no steady saturated intervals", "timing_label": label}
+    dt = (s["t_hi"] - s["t_lo"]).astype(float)
+    pred = np.array([saturated_rate(b, t_decode_s(tb, b, ctx), P, fracs, hop(b) if hop else 0.0)
+                     for b in s["batch_mean"].astype(float)])
+    obs_rate = float(s["output_tokens"].astype(float).sum() / dt.sum())
+    pred_rate = float((pred * dt).sum() / dt.sum())
+    rel = _rel(obs_rate, pred_rate)
+    return {"check": "saturated", "n_intervals": int(len(s)), "batch_mean": float((s["batch_mean"] * dt).sum() / dt.sum()),
+            "observed_tok_s": obs_rate, "predicted_tok_s": pred_rate, "rel_err": rel, "tol": tol,
+            "pass": bool(abs(rel) <= tol), "timing_label": label}
+
+
+def check_ratio(obs_pp: float, obs_single: float, pred_pp: float, pred_single: float, tol: float = SAT_TOL) -> dict:
+    """Step 2b: the PP / single throughput ratio vs the predicted ratio."""
+    o, p = obs_pp / obs_single, pred_pp / pred_single
+    return {"check": "ratio", "observed": o, "predicted": p, "rel_err": _rel(o, p), "tol": tol,
+            "pass": bool(abs(_rel(o, p)) <= tol)}
+
+
+def check_kill(ev: pd.DataFrame, req: pd.DataFrame, *, t_kill: float, expected: Dict[str, float],
+               expected_failed: Sequence[str], tol_s: float = DOWN_TOL_S, tol_rel: float = DOWN_TOL_REL,
+               label: str = "") -> dict:
+    """Step 4: exactly one provider-caused episode, starting at ``t_kill`` with one victim and
+    rejoined after ``expected["down_s"]`` (± max(tol_s, tol_rel × down)); the requests carrying a
+    ``failed`` recovery mark at t_kill are exactly ``expected_failed`` (the hand-computed set in
+    flight at the kill) and each completes after the rejoin; no request completes while the
+    replica is down; every counted request completes."""
+    from .pp_exp import replica_episodes
+
+    eps = replica_episodes(ev)
+    prov = eps[eps["cause"] == "provider"]
+    res = {"check": "kill", "timing_label": label, "expected": dict(expected, failed=sorted(expected_failed))}
+    if len(prov) != 1:
+        return dict(res, **{"pass": False, "why": f"{len(prov)} provider episodes (want 1)"})
+    e = prov.iloc[0]
+    down, t_up = float(e["down_s"]), float(e["t_up"])
+    tol = max(tol_s, tol_rel * expected["down_s"])
+    done_at = req["release_s"].astype(float) + req["e2e_s"].astype(float)
+    marks = req["recovery"].apply(lambda m: any(x["kind"] == "failed" and abs(x["t_s"] - t_kill) <= 1e-6
+                                                for x in (list(m) if m is not None else [])))
+    failed = req[marks]
+    counted = req[req["counted"].astype(bool)]
+    n_while_down = int(((req["status"] == "completed") & (done_at > t_kill) & (done_at < t_up)).sum())
+    checks = {
+        "t_down": abs(float(e["t_down"]) - t_kill) <= 1e-6,
+        "one_victim": int(e["n_victims"]) == 1,
+        "down_s": (not bool(e["censored"])) and abs(down - expected["down_s"]) <= tol,
+        "failed_set": set(failed["req_id"]) == set(expected_failed),
+        "failed_completed_after_rejoin": bool(len(failed)) and bool(
+            (failed["status"].eq("completed") & (done_at[marks] >= t_up)).all()),
+        "none_completed_while_down": n_while_down == 0,
+        "all_counted_completed": bool(len(counted)) and bool(counted["status"].eq("completed").all()),
+    }
+    return dict(res, observed={"t_down": float(e["t_down"]), "t_up": t_up, "down_s": down,
+                               "n_victims": int(e["n_victims"]), "failed": sorted(failed["req_id"]),
+                               "completed_while_down": n_while_down},
+                tol_s=tol, checks=checks, **{"pass": bool(all(checks.values()))})
+
+
+IDENTITY_COLS = ("req_id", "copy", "release_s", "status", "attempts", "ttft_s", "tpot_s", "e2e_s", "delivered_tokens")
+
+
+def check_identity(req_legacy: pd.DataFrame, req_pp1: pd.DataFrame, cost_legacy: float, cost_pp1: float) -> dict:
+    """Step 1b: a configured PP role at P = 1 reproduces the legacy run exactly: the same requests
+    with bit-equal status, attempts, TTFT, TPOT, e2e and delivered tokens, and the same bill."""
+    cols = [c for c in IDENTITY_COLS if c in req_legacy.columns and c in req_pp1.columns]
+    a = req_legacy[cols].sort_values(["req_id", "copy"] if "copy" in cols else ["req_id"]).reset_index(drop=True)
+    b = req_pp1[cols].sort_values(["req_id", "copy"] if "copy" in cols else ["req_id"]).reset_index(drop=True)
+    same_rows = len(a) == len(b) and bool(a.equals(b))
+    diff = [] if same_rows or len(a) != len(b) else [c for c in cols if not a[c].equals(b[c])]
+    checks = {"requests_equal": same_rows, "cost_equal": cost_legacy == cost_pp1}
+    return {"check": "identity", "n": int(len(a)), "n_pp1": int(len(b)), "differing_columns": diff,
+            "cost": [cost_legacy, cost_pp1], "checks": checks, "pass": all(checks.values())}
+
+
+def lone_in_flight(t_kill: float, gap_s: float, ttft_s: float, tpot_s: float, n_out: int, n_req: int) -> List[str]:
+    """Hand calculation of the lone workload's request ids in flight at ``t_kill`` (requests
+    released every ``gap_s``, each running TTFT + (n_out − 1)·TPOT when undisturbed)."""
+    run_s = ttft_s + (n_out - 1) * tpot_s
+    return [f"{i:08d}" for i in range(n_req) if i * gap_s <= t_kill < i * gap_s + run_s]
+
+
+# ------------------------------------------------------------------------------ CLI (reads runs)
+def _cfg(run_dir) -> dict:
+    from tools.common.run_files import read_toml
+
+    return read_toml(Path(run_dir) / "run.toml") or {}
+
+
+def _provider_type(cfg: dict, it: str) -> dict:
+    from tools.common.run_files import read_toml
+
+    p = Path(cfg["provider"])
+    if not p.is_file():  # plans embed absolute paths of the planning machine (burst workers)
+        p = Path(__file__).resolve().parents[1] / "providers" / p.name
+    prov = read_toml(p) or {}
+    for t in prov.get("instance_type", []):
+        if t.get("name") == it:
+            return t
+    raise KeyError(it)
+
+
+def _model_hidden(cfg: dict) -> int:
+    from tools.common.run_files import read_toml
+
+    p = Path(cfg["engine"]["model"])
+    if not p.is_file():
+        root = Path(__file__).resolve().parents[1]
+        p = next((q for q in (root / "spotlab/configs/models" / p.name, root / "catalog/models" / p.name) if q.is_file()), p)
+    m = read_toml(p) or {}
+    return int(m.get("hidden_dim") or m.get("hidden_size"))
+
+
+def _link_gbps(t: dict, tp: int, streams: int) -> float:
+    sf = (t.get("single_flow_gbps") or {}).get("ip_placement_group", (t.get("single_flow_gbps") or {}).get("ip", math.inf))
+    nic = (t.get("burst") or {}).get("burst_gbps", t.get("nic_total_gbps", math.inf))
+    return min(float(nic), float(sf) * streams * tp)
+
+
+def _runs(runs_dir) -> pd.DataFrame:
+    from . import outputs as O
+
+    rt = O.runs_table(runs_dir)
+    rt = rt[rt["status"].astype(str).eq("ok") & rt["run_dir"].notna()].copy()
+    rt["P"] = rt.get("aggregated_pp", pd.Series(1, index=rt.index)).fillna(1).astype(int)
+    return rt
+
+
+def _run_inputs(row) -> dict:
+    cfg = _cfg(row.run_dir)
+    cand = cfg["candidate"]["aggregated"]
+    t = _provider_type(cfg, cand["instance_type"])
+    nw = cfg.get("network") or {}
+    streams = int(nw.get("pp_hop_streams", 16))
+    return {"cfg": cfg, "hidden": _model_hidden(cfg), "tp": int(cand["tp"]), "P": int(cand.get("pp", 1)),
+            "link_gbps": _link_gbps(t, int(cand["tp"]), streams), "lat_us": float(nw.get("pp_hop_latency_us", 100.0)),
+            "type": t, "label": timing_label(cfg)}
+
+
+def _lone(row, tb, n_in: int, ctx: float) -> dict:
+    from . import outputs as O
+
+    I = _run_inputs(row)
+    P = I["P"]
+    xp = hop_s(n_in, I["hidden"], I["link_gbps"], I["lat_us"]) if P > 1 else 0.0
+    xd = hop_s(1, I["hidden"], I["link_gbps"], I["lat_us"]) if P > 1 else 0.0
+    pred = lone_closed_form(t_prefill_s(tb, n_in), t_decode_s(tb, 1, ctx), P, xp, xd)
+    req = O.load_requests(row.run_dir)
+    return dict(check_lone(req, pred, label=I["label"]), run_id=row.run_id, P=P, x_prefill_s=xp, x_decode_s=xd)
+
+
+def _sat(row, tb, ctx: float) -> dict:
+    from . import outputs as O
+
+    I = _run_inputs(row)
+    P = I["P"]
+    ts = O.load_timeseries(row.run_dir, "replica")  # one row per leader worker and interval
+    hop = (lambda b: hop_s(b, I["hidden"], I["link_gbps"], I["lat_us"])) if P > 1 else None
+    return dict(check_saturated(ts, tb, P, ctx=ctx, hop=hop, label=I["label"]), run_id=row.run_id, P=P)
+
+
+def step2(lone_runs, sat_runs, tb) -> List[dict]:
+    """8B TP1 vs PP2: lone closed forms on both; saturated rates vs prediction on both, and the
+    PP2/TP1 rate ratio vs the predicted ratio."""
+    out = [_lone(r, tb, 1024, 1088.0) for r in _runs(lone_runs).itertuples()]
+    sats = {r.P: _sat(r, tb, 640.0) for r in _runs(sat_runs).itertuples()}
+    out += list(sats.values())
+    if 1 in sats and 2 in sats and all("observed_tok_s" in s for s in sats.values()):
+        out.append(check_ratio(sats[2]["observed_tok_s"], sats[1]["observed_tok_s"],
+                               sats[2]["predicted_tok_s"], sats[1]["predicted_tok_s"]))
+    return out
+
+
+def step3(lone_runs, sat_runs, tb) -> List[dict]:
+    return [_lone(r, tb, 1024, 1088.0) for r in _runs(lone_runs).itertuples()] + \
+           [_sat(r, tb, 640.0) for r in _runs(sat_runs).itertuples()]
+
+
+def step4(kill_runs, t_kill: float = 610.0, tb: Optional[dict] = None) -> List[dict]:
+    from . import outputs as O
+
+    rt = _runs(kill_runs)
+    rows = rt[rt["mode"] == "long_horizon"]
+    out = []
+    for row in rows.itertuples():
+        I = _run_inputs(row)
+        cfg, t = I["cfg"], I["type"]
+        ev = O.load_pp_replica_events(row.run_dir)
+        req = O.load_requests(row.run_dir)
+        pol, lc, nw = cfg.get("policy") or {}, cfg.get("lifecycle") or {}, cfg.get("network") or {}
+        pp = cfg["roles"]["aggregated"]["pp"]
+        wb = pp["expect"]["weight_bytes_per_rank"]
+        inv = ev[(ev["transition"] == "invalidated")]
+        stage = 0
+        if len(inv):
+            r0 = inv.iloc[0]
+            members = list(r0["member_ids"])
+            victims = list(r0["causal_instance_ids"])
+            stage = members.index(victims[0]) if victims and victims[0] in members else 0
+        deser = float(nw.get("deser_gbps", 34.4))
+        per_gpu = nw.get("deser_gbps_per_gpu", "auto")
+        per_gpu = deser * 1.1 / 4.3 if per_gpu == "auto" else float(per_gpu)
+        per_client = float(t.get("weight_source_gbps", 48.0))
+        streams = math.ceil(sum(wb) / 1e9 / 4)
+        sf = float((t.get("single_flow_gbps") or {}).get("ip", math.inf))
+        nic = float((t.get("burst") or {}).get("burst_gbps", t.get("nic_total_gbps", math.inf)))
+        r = load_rate_gbps(per_client, per_gpu, I["tp"], deser, nic, sf, streams)
+        exp = expected_downtime_s(float(pol.get("pp_detect_s", 0.0)), float(lc["pending_s"]), float(lc["boot_s"]),
+                                  float(wb[stage]), r, float(pol.get("pp_restart_s", 60.0)))
+        exp.update(stage=stage, load_gbps=r)
+        # Hand calculation of the in-flight set: lone workload (60 s gap, 1,024 in / 128 out)
+        # with the step-3 closed forms at P (AISim T, hop x).
+        hid, lg, lat = I["hidden"], I["link_gbps"], I["lat_us"]
+        P = I["P"]
+        if tb is not None:
+            cf = lone_closed_form(t_prefill_s(tb, 1024), t_decode_s(tb, 1, 1088.0), P, hop_s(1024, hid, lg, lat),
+                                  hop_s(1, hid, lg, lat))
+        else:
+            cf = {"ttft_s": 1.0, "tpot_s": 0.25}  # coarse: only the in-flight set depends on it
+        want = lone_in_flight(t_kill, 60.0, cf["ttft_s"], cf["tpot_s"], 128, 30)
+        out.append(dict(check_kill(ev, req, t_kill=t_kill, expected=exp, expected_failed=want, label=I["label"]),
+                        run_id=row.run_id))
+    return out
+
+
+def main(argv: Optional[Iterable[str]] = None) -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(prog="python -m analysis.pp_ladder")
+    sub = ap.add_subparsers(dest="step", required=True)
+    for s in ("step2", "step3"):
+        p = sub.add_parser(s)
+        p.add_argument("--lone", required=True, help="runs dir of the *_lone spec")
+        p.add_argument("--sat", required=True, help="runs dir of the *_sat spec")
+        p.add_argument("--tb", required=True, help="pp_ladder.tb.v1 JSON (aisim_tb.py)")
+    p = sub.add_parser("step4")
+    p.add_argument("--kill", required=True, help="runs dir of l4_llama70b_pp5_kill")
+    p.add_argument("--t-kill", type=float, default=610.0)
+    p.add_argument("--tb", default=None, help="pp_ladder.tb.v1 JSON for the 70B tuple (in-flight set)")
+    p = sub.add_parser("step1")
+    p.add_argument("--legacy", required=True, help="spotlab-run output dir of the legacy TP1 run")
+    p.add_argument("--pp1", required=True, help="output dir of the same config with multi_instance = \"pp\"")
+    a = ap.parse_args(list(argv) if argv is not None else None)
+    if a.step == "step1":
+        from . import outputs as O
+
+        cost = lambda d: float(json.loads((Path(d) / "summary.json").read_text())["bill"]["total"])  # noqa: E731
+        res = [check_identity(O.load_requests(a.legacy), O.load_requests(a.pp1), cost(a.legacy), cost(a.pp1))]
+    elif a.step == "step4":
+        res = step4(a.kill, a.t_kill, load_tb(a.tb) if a.tb else None)
+    else:
+        res = (step2 if a.step == "step2" else step3)(a.lone, a.sat, load_tb(a.tb))
+    print(json.dumps(res, indent=1, default=str))
+    return 0 if res and all(r.get("pass") for r in res) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
