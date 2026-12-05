@@ -1046,13 +1046,17 @@ fn kv_events_carry_the_requests_local_hashes() {
     );
     let a = hashed("a", 0.0, 7, 3, 1, 2);
     let b = hashed("b", 1.0, 7, 3, 2, 2);
+    // Only full blocks are published (vLLM 0.32): each prompt ends in a
+    // 13-token block that its 2 outputs never fill, so it is never stored.
     let expected: HashSet<(u64, u64)> = [&a, &b]
         .iter()
         .flat_map(|r| {
+            let full = (r.num_prompt_tokens / 16) as usize;
             r.prompt_local_block_hashes
                 .iter()
                 .copied()
                 .zip(r.prompt_block_hashes.iter().copied())
+                .take(full)
         })
         .collect();
     e.submit(a);
@@ -1065,7 +1069,7 @@ fn kv_events_carry_the_requests_local_hashes() {
         .iter()
         .map(|(&seq, &local)| (local, seq))
         .collect();
-    assert_eq!(stored, expected, "a's 4 blocks, then b's 2 new ones");
+    assert_eq!(stored, expected, "a's 3 full blocks, then b's 1 new full one");
 }
 
 // ----------------------------------------------------------------------

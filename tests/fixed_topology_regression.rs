@@ -4,6 +4,9 @@
 //! transcendental maths on the dense test model) and fingerprints every
 //! completion's timings bit for bit; the expected fingerprints were recorded
 //! on the engine as it was before the runtime lifecycle and router hooks.
+//! The four prefix-caching scenarios were re-recorded for the vLLM 0.32 KV
+//! fixes (full blocks only, hashed output blocks, duplicate copies; see
+//! docs/design/reviews/legacy-vllm-fixes.md): same completions, small timing moves.
 
 use inference_lab::config::{
     AdmissionRule, ClusterSpec, HandoffBytes, DisaggTopology, FabricConfig, FabricLink, HardwareConfig,
@@ -183,7 +186,7 @@ fn aggregated_kv_aware_replicas_are_unchanged() {
     let topo = Topology::aggregated(cluster(3), model(), scheduler(96))
         .unwrap()
         .with_router(&RouterConfig::KvAware { load_weight: 1.0 });
-    check("aggregated", Engine::new(topo), (120, 16014108449991987902));
+    check("aggregated", Engine::new(topo), (120, 322906296778080199));
 }
 
 #[test]
@@ -208,7 +211,7 @@ bandwidth = 5e10
         .with_router(&RouterConfig::PrefixAffinity {
             max_load_ratio: Some(1.5),
         });
-    check("tiered", Engine::new(topo), (120, 7988753875509582485));
+    check("tiered", Engine::new(topo), (120, 2723658918842195056));
 }
 
 #[test]
@@ -224,7 +227,7 @@ fn disaggregated_kv_aware_pools_are_unchanged() {
             &RouterConfig::KvAware { load_weight: 1.0 },
             &RouterConfig::KvAwareDecode { load_weight: 64.0 },
         );
-    check("disagg", Engine::new(topo), (120, 8325524301835990393));
+    check("disagg", Engine::new(topo), (120, 6668626245591758949));
 }
 
 #[test]
@@ -249,7 +252,7 @@ fn dp_attention_ranks_with_time_correction_are_unchanged() {
         .with_router(&RouterConfig::LeastLoaded {});
     let mut engine = Engine::new(topo);
     engine.set_time_correction(1.3, 0.001);
-    check("dp_attention", engine, (120, 1422235514954314074));
+    check("dp_attention", engine, (120, 3387427614404800244));
 }
 
 #[test]
