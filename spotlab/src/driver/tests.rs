@@ -531,7 +531,19 @@ fn rule2_two_phases_and_kill_reports_before_reroute() {
         notice: Some(Arc::new(LeadBySlot)),
         ..Fx::default()
     };
-    let out = driver(f, pol).run().unwrap();
+    let mut d = driver(f, pol);
+    let victim = InstanceId(0);
+    let before = ctx::DriverCtx::new(&mut d, None).replicas(victim);
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].state, ReplicaState::Serving);
+    assert_eq!(before[0].generation, 0);
+    assert_eq!(before[0].members, vec![ReplicaMember { instance: victim, gpu_slots: vec![0] }]);
+    let mut out = d.run().unwrap();
+    let after = ctx::DriverCtx::new(&mut out.driver, None).replicas(victim);
+    let mut expected = before[0].clone();
+    expected.state = ReplicaState::Orphaned;
+    expected.generation = 1;
+    assert_eq!(after, vec![expected]);
     let tr = &out.driver.trace;
     // Instance 0 (slot 0): zero lead; instance 1: lead 120.
     let n0 = pos(tr, "notice:0");
@@ -824,7 +836,7 @@ fn kill_after_retire_is_noop() {
     let d = &out.driver;
     let i0 = d.instances().next().unwrap();
     assert_eq!(i0.end, Some((125.0, EndKind::ProviderKill)));
-    assert!(i0.workers.is_empty());
+    assert!(d.instance_workers(i0.id()).next().is_none());
     // No kill reports at 125 (nothing left to kill).
     assert!(!d.trace.iter().any(|s| s == "kill_report@125"));
 }
@@ -1777,7 +1789,7 @@ fn notice_during_weight_load_cancels_the_flow() {
     let i = &d.insts[&InstanceId(2)];
     let deadline = i.noticed.unwrap().1;
     let g = d.engine.memory().lock().unwrap();
-    for w in &i.workers {
+    for w in d.instance_workers(i.id()) {
         assert_eq!(g.worker_deadline(w.0 as usize), Some(deadline));
     }
 }

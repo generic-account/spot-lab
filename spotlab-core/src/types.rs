@@ -58,6 +58,40 @@ pub fn sort_times(ts: &mut [Time]) {
 #[serde(transparent)]
 pub struct InstanceId(pub u64);
 
+/// Logical replica identity, allocated independently of instances and engine workers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ReplicaId(pub usize);
+
+/// The GPU slots assigned to one member of a replica, in placement order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaMember {
+    pub instance: InstanceId,
+    pub gpu_slots: Vec<u32>,
+}
+
+/// Execution state of a logical replica. Physical instance lifecycle is tracked separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplicaState {
+    /// Joined the engine, possibly draining.
+    Serving,
+    /// Has a placement and is waiting to join, including an unpromoted standby.
+    Reconfiguring,
+    /// Its execution ended. The last placement remains available for attribution.
+    Orphaned,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaView {
+    pub id: ReplicaId,
+    /// Execution epoch. Invalidated once when this execution is orphaned.
+    pub generation: u64,
+    pub state: ReplicaState,
+    /// Members in placement order. Today there is one member per replica.
+    pub members: Vec<ReplicaMember>,
+}
+
 /// Pool-event id. Generated ids exceed 2⁵³; always parsed as `u64` (§0.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]

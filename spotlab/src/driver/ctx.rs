@@ -10,8 +10,8 @@ use inference_lab::simulation::WorkerId;
 use serde_json::json;
 use spotlab_core::{
     Ctx, Endpoint, InstanceId, InstanceView, KeyNs, LaunchDecision, LaunchKey, LaunchOutcome,
-    LaunchPurpose, LaunchRequest, Market, MigrationId, Phase, PolicyNote, PoolKey, RequestId,
-    RequestProgress, Role, RunningView, Time, UnavailReason, WorkerRef,
+    LaunchPurpose, LaunchRequest, Market, MigrationId, Phase, PolicyNote, PoolKey, ReplicaView,
+    RequestId, RequestProgress, Role, RunningView, Time, UnavailReason, WorkerRef,
 };
 
 use super::buffer::Status;
@@ -139,7 +139,7 @@ impl<'a> DriverCtx<'a> {
     fn view(&self, id: InstanceId) -> Option<InstanceView> {
         let i = self.d.insts.get(&id)?;
         let (mut q, mut r, mut kv, mut n) = (0, 0, 0.0, 0);
-        for w in &i.workers {
+        for w in self.d.instance_workers(id) {
             if let Some(&(wq, wr, wk)) = self.load.get(&w.0) {
                 q += wq;
                 r += wr;
@@ -242,8 +242,11 @@ impl Ctx for DriverCtx<'_> {
         let map = |e: &Endpoint| -> Option<IlEndpoint> {
             match e {
                 Endpoint::Instance(id) => {
-                    let i = self.d.insts.get(id).filter(|i| i.alive())?;
-                    i.workers.first().map(|w| IlEndpoint::Gpu(w.0 as usize))
+                    self.d.insts.get(id).filter(|i| i.alive())?;
+                    self.d
+                        .instance_workers(*id)
+                        .next()
+                        .map(|w| IlEndpoint::Gpu(w.0 as usize))
                 }
                 Endpoint::External(name) => Some(IlEndpoint::External(name.clone())),
                 Endpoint::Worker(w) => self
@@ -436,14 +439,24 @@ impl Ctx for DriverCtx<'_> {
         self.errors.push(msg);
     }
 
-    fn workers(&self, inst: InstanceId) -> Vec<WorkerRef> {
-        let Some(i) = self.d.insts.get(&inst).filter(|i| i.alive()) else {
+    fn replicas(&self, inst: InstanceId) -> Vec<ReplicaView> {
+        let Some(i) = self.d.insts.get(&inst) else {
             return Vec::new();
         };
-        let mut out: Vec<WorkerRef> = i
-            .workers
+        i.replicas
             .iter()
-            .filter(|w| self.d.engine.worker_state(**w).is_some())
+            .map(|id| self.d.replicas[id.0].view.clone())
+            .collect()
+    }
+
+    fn workers(&self, inst: InstanceId) -> Vec<WorkerRef> {
+        if !self.d.insts.get(&inst).is_some_and(|i| i.alive()) {
+            return Vec::new();
+        }
+        let mut out: Vec<WorkerRef> = self
+            .d
+            .instance_workers(inst)
+            .filter(|w| self.d.engine.worker_state(*w).is_some())
             .map(|w| WorkerRef(w.0))
             .collect();
         out.sort();

@@ -11,7 +11,8 @@ use crate::error::CoreError;
 use crate::types::{
     Bill, CoverageTotals, Endpoint, FailedInfo, InstanceId, InstanceSlot, InstanceView, LaunchDecision, LaunchKey,
     LaunchOutcome, LaunchRequest, MigrationId, MigrationReport, Notice, Outcome, Peek,
-    PhysicalInstance, PolicyNote, PoolEvent, PoolKey, ProbeDeferrals, Role, RequestId, RequestProgress, RunningView, Time, WindowOutcome, WorkerRef,
+    PhysicalInstance, PolicyNote, PoolEvent, PoolKey, ProbeDeferrals, ReplicaView, RequestId,
+    RequestProgress, Role, RunningView, Time, WindowOutcome, WorkerRef,
 };
 use crate::workload::Release;
 
@@ -171,6 +172,10 @@ pub trait Ctx {
     /// Owned, sorted by id.
     fn instances(&self) -> Vec<InstanceView>;
     fn instance(&self, id: InstanceId) -> Option<InstanceView>;
+    /// Replicas placed on `inst`, in placement order, including orphaned placements.
+    fn replicas(&self, _inst: InstanceId) -> Vec<ReplicaView> {
+        Vec::new()
+    }
     fn request_progress(&self, r: &RequestId) -> Option<RequestProgress>;
     /// `None` until IL patch 4 merges.
     fn flow_estimate_s(&self, bytes: u64, src: &Endpoint, dst: &Endpoint) -> Option<f64>;
@@ -199,7 +204,7 @@ pub trait Ctx {
 
     // ---- decode migration (IL patch 8; docs/design/migration.md §9) ----
 
-    /// The live IL workers (ranks) of `inst`, sorted.
+    /// The live IL replica leaders of `inst`, sorted.
     fn workers(&self, inst: InstanceId) -> Vec<WorkerRef>;
     /// Requests held by worker `w` (running, then waiting), sorted by id.
     fn worker_requests(&self, w: WorkerRef) -> Vec<RunningView>;
