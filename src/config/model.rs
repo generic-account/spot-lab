@@ -47,10 +47,6 @@ pub struct ModelSpec {
     pub weights: Vec<WeightStream>,
     /// Token-mixing layer classes. At least one.
     pub layers: Vec<LayerClass>,
-    /// SPOTLAB: PP. Per-stage byte accounting facts (docs/design/pp.md §4);
-    /// required only for pipeline parallelism with more than one stage.
-    #[serde(default)]
-    pub pipeline: Option<super::pipeline::PipelineBytes>,
 }
 
 /// Weights read HBM -> SM every forward pass, at one precision.
@@ -873,7 +869,6 @@ mod tests {
         kv_heads: u32,
     ) -> ModelSpec {
         ModelSpec {
-            pipeline: None,
             name: "dense".into(),
             hidden_dim: hidden,
             max_seq_len: 8192,

@@ -12,39 +12,104 @@
 //! utilization, resident rank weights and workspace. Only plain full-context
 //! GQA/MHA attention (one attention layer class, no sliding window, separate
 //! K and V) has validated sizing here; other formats are rejected.
+//!
+//! The arithmetic mirrors the planner (`tools/planner/pp.py::resolve_layout`)
+//! operation for operation in f64, so the run config's `expect` block
+//! ([`PpRoleTable`]) is reproduced: bytes within rounding, block counts
+//! exactly. APPROXIMATIONS (labeled, shared with the planner): decoder layers
+//! hold equal resident bytes (the remainder after embedding and `lm_head`);
+//! weight bytes are `resident_params x precision bytes` (quantization scale
+//! groups ignored); every non-K/V-projection weight shards evenly over TP;
+//! norms are ignored.
 
 use serde::{Deserialize, Serialize};
 
 use super::{LayerClass, ModelSpec, Precision};
 
-/// Model facts per-stage byte accounting needs beyond the roofline spec: a
-/// model TOML's optional `[pipeline]` table (required for PP with P > 1).
+/// `IntermediateTensors` a stage sends per boundary, each `[rows x hidden]` at
+/// the model's activation bytes (Llama-class decoders: `hidden_states` and
+/// `residual`).
+pub const PP_INTERMEDIATE_TENSORS: u64 = 2;
+
+/// Per-rank byte tolerance of [`PpLayout::check`] against the planner's
+/// `expect`: both sides compute in f64 and the planner rounds to integers, so
+/// a few bytes of float drift per rank are accepted. Block counts must match
+/// exactly.
+pub const BYTE_TOLERANCE: f64 = 4.0;
+
+/// Model facts the stage layout needs beyond the IL model TOML. They come
+/// from the planner registry through the run config (`[roles.<role>.pp]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PpModelInputs {
+    /// Vocabulary rows of the input embedding and the `lm_head`.
+    pub vocab_size: u64,
+    /// `tie_word_embeddings`: stored once in the checkpoint, resident on both
+    /// end stages.
+    pub tie_word_embeddings: bool,
+    /// Storage precision of the embedding and `lm_head`.
+    pub embedding_precision: Precision,
+}
+
+/// Run config `[roles.<role>.pp]` of a configured PP role with P > 1
+/// (docs/schemas.md §6.1 "Configured PP roles"): the layout inputs the
+/// planner resolved, and the values it expects spotlab-run to recompute.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PipelineBytes {
-    /// Vocabulary rows of the input embedding and the `lm_head`.
-    pub vocab_size: u32,
-    /// `tie_word_embeddings`: the last stage holds its own copy of the
-    /// embedding as `lm_head` (counted on both end stages, once in the
-    /// model's resident bytes).
+pub struct PpRoleTable {
+    /// Layers per stage, stage order (must equal vLLM `get_pp_indices`).
+    pub stage_layers: Vec<u32>,
+    pub vocab_size: u64,
     #[serde(default)]
     pub tie_word_embeddings: bool,
-    /// Storage precision of the embedding and `lm_head` (BF16 in the FP8
-    /// checkpoints SpotLab plans, which exclude `lm_head` from quantization).
     #[serde(default = "bf16")]
     pub embedding_precision: Precision,
-    /// `IntermediateTensors` sent per stage boundary, each `[rows × hidden]`
-    /// at `activation_bytes` (Llama: `hidden_states` and `residual`).
-    #[serde(default = "two")]
-    pub intermediate_tensors: u32,
+    pub gpu_memory_utilization: f64,
+    pub workspace_bytes: u64,
+    pub expect: PpExpect,
+}
+
+/// `[roles.<role>.pp.expect]`: the planner's resolved layout.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PpExpect {
+    pub kv_heads_per_rank: u32,
+    pub kv_head_copies: u32,
+    pub weight_bytes_per_rank: Vec<u64>,
+    pub kv_bytes_per_block_per_rank: Vec<u64>,
+    pub kv_blocks: u64,
+}
+
+impl PpRoleTable {
+    pub fn model_inputs(&self) -> PpModelInputs {
+        PpModelInputs {
+            vocab_size: self.vocab_size,
+            tie_word_embeddings: self.tie_word_embeddings,
+            embedding_precision: self.embedding_precision,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let u = self.gpu_memory_utilization;
+        if !(u.is_finite() && u > 0.0 && u <= 1.0) {
+            return Err(format!("[roles.<role>.pp] gpu_memory_utilization = {u} must lie in (0, 1]"));
+        }
+        if self.vocab_size == 0 {
+            return Err("[roles.<role>.pp] vocab_size must be positive".into());
+        }
+        let p = self.stage_layers.len();
+        let e = &self.expect;
+        if p < 2 || e.weight_bytes_per_rank.len() != p || e.kv_bytes_per_block_per_rank.len() != p {
+            return Err(format!(
+                "[roles.<role>.pp] needs >= 2 stages and per-stage expect lists of the same \
+                 length (stage_layers has {p})"
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn bf16() -> Precision {
     Precision::Bf16
-}
-
-fn two() -> u32 {
-    2
 }
 
 /// vLLM CUDA graph mode (`compilation_config.cudagraph_mode`), pinned per
@@ -84,19 +149,11 @@ pub struct PipelineSettings {
     /// `max_num_seqs` ([`default_capture_sizes`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cudagraph_capture_sizes: Option<Vec<u32>>,
-    /// Per-GPU memory outside weights and KV (activation peak, graph pool,
-    /// non-torch allocations), GB (1e9 bytes); unset = 2 GB [U, swept].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_gb: Option<f64>,
 }
 
 impl PipelineSettings {
     pub fn is_unset(&self) -> bool {
         *self == Self::default()
-    }
-
-    pub fn workspace_bytes(&self) -> u64 {
-        (self.workspace_gb.unwrap_or(2.0) * 1e9) as u64
     }
 
     pub fn mode(&self) -> CudaGraphMode {
@@ -131,11 +188,6 @@ impl PipelineSettings {
         if let Some(sizes) = &self.cudagraph_capture_sizes {
             if sizes.is_empty() || sizes.contains(&0) {
                 return Err("[scheduler.pipeline] cudagraph_capture_sizes must be positive and nonempty".into());
-            }
-        }
-        if let Some(w) = self.workspace_gb {
-            if !(w.is_finite() && w >= 0.0) {
-                return Err(format!("[scheduler.pipeline] workspace_gb = {w} must be finite and >= 0"));
             }
         }
         Ok(())
@@ -186,6 +238,7 @@ pub fn pp_layer_partition(layers: u32, stages: u32) -> Result<Vec<u32>, String> 
 /// Inputs to [`PpLayout::resolve`].
 #[derive(Debug, Clone, Copy)]
 pub struct PpLayoutInputs {
+    pub model: PpModelInputs,
     pub stages: u32,
     /// Stage-local TP (= GPUs per instance).
     pub tp: u32,
@@ -209,8 +262,8 @@ pub struct PpStage {
     pub end_layer: u32,
     pub embedding: bool,
     pub lm_head: bool,
-    pub weight_bytes_per_rank: u64,
-    pub kv_bytes_per_block_per_rank: u64,
+    pub weight_bytes_per_rank: f64,
+    pub kv_bytes_per_block_per_rank: f64,
     /// Blocks this stage's ranks could hold on their own.
     pub blocks: u64,
 }
@@ -231,7 +284,7 @@ pub struct PpLayout {
     pub kv_heads_per_rank: u32,
     pub kv_head_copies: u32,
     /// Usable bytes per GPU: `HBM × gpu_memory_utilization`.
-    pub usable_bytes_per_gpu: u64,
+    pub usable_bytes_per_gpu: f64,
     pub workspace_bytes: u64,
     /// The tightest stage's block count: the logical KV space.
     pub blocks: u64,
@@ -251,14 +304,8 @@ impl PpLayout {
     /// and workspace leave no KV, or a tightest capacity below one full
     /// `max_model_len` sequence.
     pub fn resolve(model: &ModelSpec, inputs: PpLayoutInputs) -> Result<Self, String> {
-        let pb = model.pipeline.as_ref().ok_or_else(|| {
-            format!(
-                "model {}: PP needs a [pipeline] table (vocab_size, tie_word_embeddings, \
-                 embedding_precision) for per-stage byte accounting",
-                model.name
-            )
-        })?;
         let PpLayoutInputs { stages, tp, ep, .. } = inputs;
+        let mi = inputs.model;
         if tp == 0 || stages == 0 || inputs.block_size == 0 {
             return Err("PP layout needs positive tp, stages and block size".into());
         }
@@ -284,10 +331,10 @@ impl PpLayout {
                 model.name
             ));
         };
-        let (layers, heads, head_dim, h) = (*count, *heads, *head_dim, *kv_heads);
-        if heads % tp != 0 || model.hidden_dim % tp != 0 {
+        let (layers, hq, hd, h) = (*count, *heads, *head_dim, *kv_heads);
+        if hq % tp != 0 || model.hidden_dim % tp != 0 {
             return Err(format!(
-                "PP: query heads ({heads}) and hidden ({}) must divide over TP {tp}",
+                "PP: query heads ({hq}) and hidden ({}) must divide over TP {tp}",
                 model.hidden_dim
             ));
         }
@@ -300,59 +347,71 @@ impl PpLayout {
         };
         let parts = pp_layer_partition(layers, stages)?;
 
-        // Resident bytes: embedding and lm_head at their precision, the rest
-        // split evenly over the layers.
-        let total = model.weight_residency_bytes();
-        let embed = (f64::from(pb.vocab_size)
-            * f64::from(model.hidden_dim)
-            * pb.embedding_precision.bytes_per_value()) as u64;
-        let head_in_total = if pb.tie_word_embeddings { 0 } else { embed };
-        let layer_pool = total
-            .checked_sub(embed + head_in_total)
-            .ok_or_else(|| format!("model {}: embedding exceeds resident bytes", model.name))?;
-        let per_layer = layer_pool / u64::from(layers);
-        // K/V projections are replicated with the heads when H < TP.
-        let wbytes = model
+        // f64 in the planner's operation order (module doc).
+        let hidden = f64::from(model.hidden_dim);
+        let weight_bytes: f64 = model
             .weights
             .iter()
-            .max_by_key(|w| w.resident_params)
-            .map_or(2.0, |w| w.precision.bytes_per_value());
-        let kv_proj = (2.0 * f64::from(model.hidden_dim) * f64::from(h * head_dim) * wbytes) as u64;
-        let per_layer_rank = (per_layer.saturating_sub(kv_proj)) / u64::from(tp)
-            + kv_proj * u64::from(kv_heads_per_rank) / u64::from(h);
-        let kv_per_block_layer_rank = (2.0
-            * f64::from(kv_heads_per_rank * head_dim)
-            * kv_precision.bytes_per_value()
-            * f64::from(inputs.block_size)) as u64;
+            .map(|w| w.resident_params as f64 * w.precision.bytes_per_value())
+            .sum();
+        let embed = mi.vocab_size as f64 * hidden * mi.embedding_precision.bytes_per_value();
+        let lm_head = embed;
+        let body = weight_bytes - embed - if mi.tie_word_embeddings { 0.0 } else { lm_head };
+        if body <= 0.0 {
+            return Err(format!(
+                "model {}: embedding and lm_head exceed its resident weight bytes",
+                model.name
+            ));
+        }
+        let per_layer = body / f64::from(layers);
+        // K/V projections of one layer (whole model): 2 x hidden x kv_heads x
+        // head_dim x wbytes, wbytes = the first weight stream's precision
+        // (computed as the planner does: the K/V share of the Q/K/V/O
+        // projection bytes). Replicated with their heads on each owning rank.
+        let wprec = model.weights.first().map_or(2.0, |w| w.precision.bytes_per_value());
+        let attn = (u64::from(layers)
+            * u64::from(model.hidden_dim)
+            * u64::from(hd)
+            * u64::from(2 * hq + 2 * h)) as f64
+            * wprec;
+        let kv_proj = attn / f64::from(layers) * f64::from(h) / f64::from(hq + h);
+        let layer_rank = (per_layer - kv_proj) / f64::from(tp)
+            + kv_proj * f64::from(kv_heads_per_rank) / f64::from(h);
+        let kv_tok_layer_rank =
+            2.0 * f64::from(kv_heads_per_rank) * f64::from(hd) * kv_precision.bytes_per_value();
+        let usable = inputs.hbm_bytes as f64 * inputs.gpu_memory_utilization;
+        let budget = usable - inputs.workspace_bytes as f64;
 
-        let usable = (inputs.hbm_bytes as f64 * inputs.gpu_memory_utilization) as u64;
         let mut out = Vec::with_capacity(parts.len());
         let mut first = 0;
         for (s, &n) in parts.iter().enumerate() {
             let embedding = s == 0;
-            let lm_head = s + 1 == parts.len();
-            let weights = u64::from(n) * per_layer_rank
-                + if embedding { embed / u64::from(tp) } else { 0 }
-                + if lm_head { embed / u64::from(tp) } else { 0 };
-            let kv_block = u64::from(n) * kv_per_block_layer_rank;
-            let free = usable
-                .checked_sub(weights + inputs.workspace_bytes)
-                .ok_or_else(|| {
-                    format!(
-                        "PP stage {s}: rank weights {weights} B plus workspace {} B exceed \
-                         usable HBM {usable} B",
-                        inputs.workspace_bytes
-                    )
-                })?;
-            let blocks = free / kv_block.max(1);
+            let last = s + 1 == parts.len();
+            let mut w = f64::from(n) * layer_rank;
+            if embedding {
+                w += embed / f64::from(tp);
+            }
+            if last {
+                w += lm_head / f64::from(tp);
+            }
+            let per_block =
+                (u64::from(inputs.block_size) * u64::from(n)) as f64 * kv_tok_layer_rank;
+            let free = budget - w;
+            if free <= 0.0 {
+                return Err(format!(
+                    "PP stage {s}: rank weights {w:.0} B plus workspace {} B exceed usable \
+                     HBM {usable:.0} B",
+                    inputs.workspace_bytes
+                ));
+            }
             out.push(PpStage {
                 first_layer: first,
                 end_layer: first + n,
                 embedding,
-                lm_head,
-                weight_bytes_per_rank: weights,
-                kv_bytes_per_block_per_rank: kv_block,
-                blocks,
+                lm_head: last,
+                weight_bytes_per_rank: w,
+                kv_bytes_per_block_per_rank: per_block,
+                blocks: (free / per_block).floor() as u64,
             });
             first += n;
         }
@@ -366,8 +425,9 @@ impl PpLayout {
             ));
         }
         let logical_block_bytes = model.kv_block_bytes(inputs.block_size);
-        let wire_bytes_per_row =
-            u64::from(pb.intermediate_tensors) * u64::from(model.hidden_dim) * u64::from(model.activation_bytes);
+        let wire_bytes_per_row = PP_INTERMEDIATE_TENSORS
+            * u64::from(model.hidden_dim)
+            * u64::from(model.activation_bytes);
         Ok(Self {
             stages: out,
             tp,
@@ -384,10 +444,53 @@ impl PpLayout {
         })
     }
 
+    /// Check this layout against a run config's `[roles.<role>.pp]`: the
+    /// stage split exactly, bytes within [`BYTE_TOLERANCE`] per rank, block counts and
+    /// head layout exactly.
+    pub fn check(&self, table: &PpRoleTable) -> Result<(), String> {
+        let e = &table.expect;
+        let layers: Vec<u32> = self.stages.iter().map(PpStage::layers).collect();
+        let mut bad = Vec::new();
+        if layers != table.stage_layers {
+            bad.push(format!("stage_layers {layers:?} vs {:?}", table.stage_layers));
+        }
+        if (self.kv_heads_per_rank, self.kv_head_copies) != (e.kv_heads_per_rank, e.kv_head_copies) {
+            bad.push(format!(
+                "kv heads per rank/copies ({}, {}) vs ({}, {})",
+                self.kv_heads_per_rank, self.kv_head_copies, e.kv_heads_per_rank, e.kv_head_copies
+            ));
+        }
+        let near = |a: &[f64], b: &[u64]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, &y)| (x - y as f64).abs() <= BYTE_TOLERANCE)
+        };
+        let w: Vec<f64> = self.stages.iter().map(|s| s.weight_bytes_per_rank).collect();
+        if !near(&w, &e.weight_bytes_per_rank) {
+            bad.push(format!("weight_bytes_per_rank {w:.0?} vs {:?}", e.weight_bytes_per_rank));
+        }
+        let k: Vec<f64> = self.stages.iter().map(|s| s.kv_bytes_per_block_per_rank).collect();
+        if !near(&k, &e.kv_bytes_per_block_per_rank) {
+            bad.push(format!(
+                "kv_bytes_per_block_per_rank {k:.0?} vs {:?}",
+                e.kv_bytes_per_block_per_rank
+            ));
+        }
+        if self.blocks != e.kv_blocks {
+            bad.push(format!("kv_blocks {} vs {}", self.blocks, e.kv_blocks));
+        }
+        if bad.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "[roles.<role>.pp] expect does not match the recomputed PP layout: {}",
+                bad.join("; ")
+            ))
+        }
+    }
+
     /// Resident weight bytes of stage `s` across its TP ranks (what its
     /// member loads).
     pub fn stage_weight_bytes(&self, s: usize) -> u64 {
-        self.stages[s].weight_bytes_per_rank * u64::from(self.tp)
+        (self.stages[s].weight_bytes_per_rank * f64::from(self.tp)).round() as u64
     }
 
     /// The tightest stage.
@@ -409,13 +512,11 @@ mod tests {
     fn llama70b(fp8: bool) -> ModelSpec {
         let toml = if fp8 {
             "name = \"l70-fp8\"\nhidden_dim = 8192\nmax_seq_len = 131072\nattention_precision = \"fp8\"\n\
-             [pipeline]\nvocab_size = 128256\n\
              [[weights]]\nprecision = \"fp8\"\nactive_params = 68451041280\nresident_params = 68451041280\n\
              [[weights]]\nprecision = \"bf16\"\nactive_params = 2102665216\nresident_params = 2102665216\n\
              [[layers]]\nkind = \"attention\"\ncount = 80\nheads = 64\nhead_dim = 128\nkv_heads = 8\nkv_precision = \"bf16\"\n"
         } else {
             "name = \"l70\"\nhidden_dim = 8192\nmax_seq_len = 131072\nattention_precision = \"bf16\"\n\
-             [pipeline]\nvocab_size = 128256\n\
              [[weights]]\nprecision = \"bf16\"\nactive_params = 70553706496\nresident_params = 70553706496\n\
              [[layers]]\nkind = \"attention\"\ncount = 80\nheads = 64\nhead_dim = 128\nkv_heads = 8\nkv_precision = \"bf16\"\n"
         };
@@ -426,6 +527,11 @@ mod tests {
 
     fn l40s(stages: u32, tp: u32, max_model_len: u32) -> PpLayoutInputs {
         PpLayoutInputs {
+            model: PpModelInputs {
+                vocab_size: 128_256,
+                tie_word_embeddings: false,
+                embedding_precision: Precision::Bf16,
+            },
             stages,
             tp,
             ep: 1,
@@ -455,8 +561,8 @@ mod tests {
         let layers: Vec<u32> = l.stages.iter().map(PpStage::layers).collect();
         assert_eq!(layers, vec![27, 27, 26]);
         assert!((l.stages[0].embedding, l.stages[2].lm_head) == (true, true));
-        let max_w = l.stages.iter().map(|s| s.weight_bytes_per_rank).max().unwrap();
-        assert!((max_w as f64 / 1e9 - 25.2).abs() < 0.1, "{max_w}");
+        let max_w = l.stages.iter().map(|s| s.weight_bytes_per_rank).fold(0.0, f64::max);
+        assert!((max_w / 1e9 - 25.2).abs() < 0.1, "{max_w}");
         // Stage 1 (27 layers, no embedding) holds less weight than stage 0
         // but more KV per block than stage 2; the tightest stage sets the
         // logical capacity and every other stage could hold at least it.
@@ -473,10 +579,10 @@ mod tests {
     fn bf16_pp4_rank_bytes_match_the_worked_table() {
         let l = PpLayout::resolve(&llama70b(false), l40s(4, 1, 8192)).unwrap();
         // 20 layers × 1.711 GB + 2.1 GB embedding = 36.3 GB on stage 0.
-        let w0 = l.stages[0].weight_bytes_per_rank as f64 / 1e9;
+        let w0 = l.stages[0].weight_bytes_per_rank / 1e9;
         assert!((w0 - 36.3).abs() < 0.1, "{w0}");
         // 80 KiB per token per rank (20 layers × 4 KiB).
-        assert_eq!(l.stages[1].kv_bytes_per_block_per_rank, 20 * 4096 * 16);
+        assert_eq!(l.stages[1].kv_bytes_per_block_per_rank, f64::from(20 * 4096 * 16));
         let tokens = l.blocks * 16;
         assert!((48_000..56_000).contains(&tokens), "{tokens}");
         // Ends hold the embedding / lm_head: the middle stages are roomier.
@@ -505,7 +611,7 @@ mod tests {
         }
         let l = PpLayout::resolve(&m, PpLayoutInputs { hbm_bytes: 48 * 1_073_741_824, ..l40s(2, 4, 8192) }).unwrap();
         assert_eq!((l.kv_heads_per_rank, l.kv_head_copies), (1, 2));
-        assert_eq!(l.stages[0].kv_bytes_per_block_per_rank, 40 * 2 * 128 * 2 * 16);
+        assert_eq!(l.stages[0].kv_bytes_per_block_per_rank, f64::from(40 * 2 * 128 * 2 * 16));
         // Three KV heads at TP4: rejected.
         if let LayerClass::Attention { kv_heads, .. } = &mut m.layers[0] {
             *kv_heads = 3;
@@ -532,9 +638,40 @@ mod tests {
     }
 
     #[test]
-    fn a_model_without_pipeline_facts_or_with_mla_is_rejected() {
-        let mut m = llama70b(false);
-        m.pipeline = None;
-        assert!(PpLayout::resolve(&m, l40s(4, 1, 8192)).unwrap_err().contains("[pipeline]"));
+    fn reproduces_the_planner_expect_table() {
+        // docs/schemas.md §6.1 example (planner tools/planner/pp.py): the
+        // checked-in fp8dyn variant (FP8 weights, BF16 scales and KV), PP3 on
+        // g6e.2xlarge (L40S), block 16.
+        let fp8dyn: ModelSpec =
+            toml::from_str(include_str!("../../spotlab/configs/models/llama-3.1-70b-fp8dyn.toml"))
+                .unwrap();
+        let table: PpRoleTable = toml::from_str(
+            "stage_layers = [27, 27, 26]\nvocab_size = 128256\ntie_word_embeddings = false\n\
+             embedding_precision = \"bf16\"\ngpu_memory_utilization = 0.9\nworkspace_bytes = 2000000000\n\
+             [expect]\nkv_heads_per_rank = 8\nkv_head_copies = 1\n\
+             weight_bytes_per_rank = [25208997274, 23107650970, 24353158349]\n\
+             kv_bytes_per_block_per_rank = [1769472, 1769472, 1703936]\nkv_blocks = 8652\n",
+        )
+        .unwrap();
+        table.validate().unwrap();
+        let inputs = PpLayoutInputs { model: table.model_inputs(), ..l40s(3, 1, 8192) };
+        // 44 GiB: the catalog's L40S hbm_gib_per_gpu.
+        let l = PpLayout::resolve(&fp8dyn, inputs).unwrap();
+        l.check(&table).unwrap();
+        assert_eq!(l.blocks, 8652);
+        assert_eq!(l.tightest_stage(), 0);
+        let mut wrong = table.clone();
+        wrong.expect.kv_blocks += 1;
+        assert!(l.check(&wrong).unwrap_err().contains("kv_blocks"));
+        let mut wrong = table.clone();
+        wrong.expect.weight_bytes_per_rank[1] += 5;
+        assert!(l.check(&wrong).unwrap_err().contains("weight_bytes_per_rank"));
+        let mut wrong = table.clone();
+        wrong.stage_layers = vec![26, 27, 27];
+        assert!(l.check(&wrong).unwrap_err().contains("stage_layers"));
+        // A larger HBM changes blocks but never the bytes.
+        let big = PpLayout::resolve(&fp8dyn, PpLayoutInputs { hbm_bytes: 48 << 30, ..inputs }).unwrap();
+        assert!(big.blocks > l.blocks);
+        assert_eq!(big.stages[1].weight_bytes_per_rank, l.stages[1].weight_bytes_per_rank);
     }
 }

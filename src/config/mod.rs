@@ -25,8 +25,9 @@ pub use model::{
 };
 pub use parallel::ParallelConfig;
 pub use pipeline::{
-    default_capture_sizes, pp_layer_partition, transmitted_rows, CudaGraphMode, PipelineBytes,
-    PipelineSettings, PpLayout, PpLayoutInputs, PpStage,
+    default_capture_sizes, pp_layer_partition, transmitted_rows, CudaGraphMode, PipelineSettings,
+    PpExpect, PpLayout, PpLayoutInputs, PpModelInputs, PpRoleTable, PpStage, BYTE_TOLERANCE,
+    PP_INTERMEDIATE_TENSORS,
 };
 pub use router::RouterConfig;
 pub use scheduler::{AdmissionRule, BalanceSet, HandoffBytes, SchedulerConfig};
@@ -296,7 +297,6 @@ impl Config {
         let parallel = ParallelConfig::default();
 
         let model = ModelSpec {
-            pipeline: None,
             name: "Test Model".to_string(),
             hidden_dim: 4096,
             max_seq_len: 2048,

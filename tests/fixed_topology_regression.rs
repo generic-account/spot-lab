@@ -30,7 +30,6 @@ fn hardware() -> HardwareConfig {
 
 fn model() -> ModelSpec {
     ModelSpec {
-        pipeline: None,
         name: "test-dense".into(),
         hidden_dim: 1024,
         max_seq_len: 4096,

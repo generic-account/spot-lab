@@ -57,7 +57,6 @@ on_demand_per_hour = 3.6
 
 fn model() -> ModelSpec {
     ModelSpec {
-        pipeline: None,
         name: "test-dense".into(),
         hidden_dim: 1024,
         max_seq_len: 8192,
