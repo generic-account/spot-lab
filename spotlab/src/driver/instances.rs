@@ -1,4 +1,4 @@
-//! Instance manager state: physical instances, their lifecycle, CRN slots and IL workers
+//! Physical instances, their lifecycle and CRN slots, and logical replica placements
 //! (arch §8.1, §8.4; schemas §7 `PhysicalInstance`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -6,8 +6,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use inference_lab::simulation::{PoolId, WorkerId};
 use spotlab_core::{
     EventId, Initiator, InstanceId, InstanceSlot, KeyNs, LaunchPurpose, LifecycleState, Market,
-    PhysicalInstance, PoolKey, Role, Time, Timeline,
+    PhysicalInstance, PoolKey, ReplicaId, ReplicaState, ReplicaView, Role, Time, Timeline,
 };
+
+/// A logical replica and its execution state.
+#[derive(Debug)]
+pub(super) struct Replica {
+    pub view: ReplicaView,
+}
+
+impl Replica {
+    pub fn orphan(&mut self) {
+        if self.view.state != ReplicaState::Orphaned {
+            self.view.state = ReplicaState::Orphaned;
+            self.view.generation += 1;
+        }
+    }
+}
 
 /// How an instance ended (instances.jsonl `end_kind`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,8 +43,10 @@ pub struct Inst {
     /// Currently a standby (false after promotion).
     pub standby: bool,
     pub state: LifecycleState,
-    /// Live IL replicas (leader ids) on this instance.
-    pub workers: Vec<WorkerId>,
+    /// Replica placements on this instance, in allocation order, including orphaned ones.
+    pub(super) replicas: Vec<ReplicaId>,
+    /// Engine attachments, retained through a startup fence until the removal report.
+    pub(super) workers: Vec<WorkerId>,
     /// Every IL replica ever placed on it (instances.jsonl `il_workers`).
     pub il_workers: Vec<u32>,
     /// Workers whose join is scheduled but not yet reported.
@@ -63,6 +80,12 @@ pub struct Inst {
 impl Inst {
     pub fn id(&self) -> InstanceId {
         self.phys.id
+    }
+
+    /// Live IL replica leaders attached to this instance, in placement order.
+    /// Includes starting and draining workers until the engine removes them.
+    pub fn workers(&self) -> &[WorkerId] {
+        &self.workers
     }
 
     pub fn alive(&self) -> bool {
@@ -150,6 +173,7 @@ impl Inst {
             launched_standby: n.standby,
             standby: n.standby,
             state: LifecycleState::Pending,
+            replicas: Vec::new(),
             workers: Vec::new(),
             il_workers: Vec::new(),
             joining: BTreeSet::new(),

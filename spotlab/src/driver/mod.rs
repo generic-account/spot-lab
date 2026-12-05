@@ -69,8 +69,8 @@ use spotlab_core::provider::LaunchLocation;
 use spotlab_core::{
     AbortReason, Availability, EnvironmentProcess, EventId, FailKind, FailedInfo, InstanceId,
     LifecycleState, Market, MigrationId, MigrationKind, MigrationReport, OpenLoopSource, Outcome,
-    Peek, PoolEvent, PoolKey, ProviderModel, RecoveryPolicy, RequestId, Role, SessionSource,
-    Time, Timeline, VictimModel, WindowOutcome, WorkerRef,
+    Peek, PoolEvent, PoolKey, ProviderModel, RecoveryPolicy, ReplicaId, ReplicaMember, ReplicaState,
+    ReplicaView, RequestId, Role, SessionSource, Time, Timeline, VictimModel, WindowOutcome, WorkerRef,
 };
 use spotlab_core::{PolicyNote, RebalanceTransition};
 use sha2::{Digest, Sha256};
@@ -80,7 +80,7 @@ use spotlab_core::workload::sources::{SessionFormSource, SessionRecord};
 use buffer::{Buffer, Payload, RecoveryMark, Status};
 use config::{Lifecycle, SloConfig};
 use ctx::{Action, DriverCtx};
-use instances::{EndKind, Inst, NewInst, Slots, Stage};
+use instances::{EndKind, Inst, NewInst, Replica, Slots, Stage};
 use observe::{ActionRow, MigInfo, Observer};
 
 /// `f64` ordered by `total_cmp` (schemas §0.1), for BTreeMap keys.
@@ -404,7 +404,9 @@ pub struct Driver {
     pub(crate) insts: BTreeMap<InstanceId, Inst>,
     pub(crate) slots: Slots,
     next_inst: u64,
-    worker_inst: BTreeMap<u32, InstanceId>,
+    replicas: Vec<Replica>,
+    /// Legacy attribution keys on IL leaders. Retain them for reports after worker removal.
+    worker_replica: BTreeMap<WorkerId, ReplicaId>,
     ext: BTreeMap<(OrdF64, u8, u64, u64), Ext>,
     /// Stop at t_end when no provider kill can occur in the refund tail (see `tail_end`).
     pub(crate) skip_idle_tail: bool,
@@ -520,7 +522,8 @@ impl Driver {
             insts: BTreeMap::new(),
             slots: Slots::default(),
             next_inst: 0,
-            worker_inst: BTreeMap::new(),
+            replicas: Vec::new(),
+            worker_replica: BTreeMap::new(),
             ext: BTreeMap::new(),
             skip_idle_tail: true,
             ext_seq: 0,
@@ -601,8 +604,8 @@ impl Driver {
         let (from, to) = (h.from as u32, h.to as u32);
         HandoffRec {
             request: h.request_id.clone(),
-            src: self.worker_inst.get(&from).copied(),
-            dst: self.worker_inst.get(&to).copied(),
+            src: self.worker_instance(WorkerId(from)),
+            dst: self.worker_instance(WorkerId(to)),
             src_worker: from,
             dst_worker: to,
             bytes: h.bytes,
@@ -800,14 +803,7 @@ impl Driver {
                 ));
             }
             for (id, ws) in ids.into_iter().zip(groups) {
-                for w in &ws {
-                    self.worker_inst.insert(w.0, id);
-                }
-                let leaders: Vec<u32> = ws.iter().map(|w| w.0).collect();
-                let inst = self.insts.get_mut(&id).unwrap();
-                inst.il_workers = ws.iter().map(|w| w.0).collect();
-                inst.workers = ws;
-                self.obs_register(id, &leaders);
+                self.register_replicas(id, ws, ReplicaState::Serving);
             }
         }
         // Standby instances: starting workers on fresh nodes.
@@ -831,25 +827,63 @@ impl Driver {
             (i.pool_id, i.role)
         };
         let rpi = self.role_spec(role).unwrap().replicas_per_instance;
-        let mut ws = Vec::new();
+        let mut ws: Vec<WorkerId> = Vec::new();
         for k in 0..rpi {
             let placement = if k == 0 {
                 Placement::FreshNode
             } else {
-                let n = self.engine.memory().lock().unwrap().node_of(ws[0] as usize);
+                let n = self.engine.memory().lock().unwrap().node_of(ws[0].0 as usize);
                 Placement::Node(n)
             };
             let w = self.engine.add_worker_at(pool_id, placement, None)?;
-            ws.push(w.0);
+            ws.push(w);
         }
-        for &w in &ws {
-            self.worker_inst.insert(w, id);
-        }
-        let inst = self.insts.get_mut(&id).unwrap();
-        inst.workers = ws.iter().map(|&w| WorkerId(w)).collect();
-        inst.il_workers.extend(ws.iter().copied());
-        self.obs_register(id, &ws);
+        self.register_replicas(id, ws, ReplicaState::Reconfiguring);
         Ok(())
+    }
+
+    /// Records the packed layout in the same order IL places replica leaders on the node.
+    fn register_replicas(
+        &mut self,
+        instance: InstanceId,
+        leaders: Vec<WorkerId>,
+        state: ReplicaState,
+    ) {
+        let inst = self.insts.get_mut(&instance).unwrap();
+        let mut first_slot = 0;
+        for &leader in &leaders {
+            let end_slot = first_slot + self.engine.worker_gpus(leader).expect("placed worker");
+            let id = ReplicaId(self.replicas.len());
+            self.replicas.push(Replica {
+                view: ReplicaView {
+                    id,
+                    generation: 0,
+                    state,
+                    members: vec![ReplicaMember {
+                        instance,
+                        gpu_slots: (first_slot..end_slot).collect(),
+                    }],
+                },
+            });
+            self.worker_replica.insert(leader, id);
+            inst.replicas.push(id);
+            inst.il_workers.push(leader.0);
+            first_slot = end_slot;
+        }
+        let leader_ids: Vec<u32> = leaders.iter().map(|w| w.0).collect();
+        inst.workers = leaders;
+        self.obs_register(instance, &leader_ids);
+    }
+
+    /// IL leaders still attached to `instance`, including starting and draining replicas.
+    fn instance_workers(&self, instance: InstanceId) -> impl Iterator<Item = WorkerId> + '_ {
+        self.insts[&instance].workers().iter().copied()
+    }
+
+    /// Physical attribution for existing IL reports, using the replica's first member.
+    fn worker_instance(&self, worker: WorkerId) -> Option<InstanceId> {
+        let id = self.worker_replica.get(&worker)?;
+        self.replicas[id.0].view.members.first().map(|m| m.instance)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1012,7 +1046,7 @@ impl Driver {
         self.mig_dispatching = true;
         let mut res = Ok(());
         while let Some(r) = self.mig_reports.pop_front() {
-            let subject = self.worker_inst.get(&r.src.0).copied();
+            let subject = self.worker_instance(WorkerId(r.src.0));
             self.tr(|| format!("on_migration:{}:{:?}", r.id.0, r.kind));
             res = self.dispatch(subject, |p, c| p.on_migration(c, &r));
             if res.is_err() {
@@ -1068,7 +1102,7 @@ impl Driver {
                 self.mig_stats.succeeded += 1;
                 self.mig_stats.bytes_migrated += rec.bytes;
                 self.mig_stats.delivered.push((t, rec.bytes));
-                let inst = self.worker_inst.get(&ev.dst.0).copied();
+                let inst = self.worker_instance(ev.dst);
                 let r = &mut self.buf.reqs[i];
                 r.pause_from = rec.last_commit;
                 r.migration_bytes.push(rec.bytes);
@@ -1121,7 +1155,7 @@ impl Driver {
     /// membership change. Returns the failures for the policy.
     fn absorb_outcome(&mut self, o: StepOutcome) -> Result<Vec<FailedInfo>, String> {
         if let Some(it) = &o.iteration {
-            let inst = self.worker_inst.get(&it.worker_id.0).copied();
+            let inst = self.worker_instance(it.worker_id);
             // Run outputs v1: prefill entries of entry-pool passes give the scheduling times
             // (write-only LReq.obs fields; `RequestId: Borrow<str>` makes the lookup free).
             let leader = it.worker_id.0;
@@ -1193,10 +1227,11 @@ impl Driver {
         }
         match o.worker_event {
             Some(WorkerEvent::Joined { worker, .. }) => {
-                if let Some(&id) = self.worker_inst.get(&worker.0) {
-                    if let Some(i) = self.insts.get_mut(&id) {
-                        i.joining.remove(&worker);
-                    }
+                if let Some(&replica) = self.worker_replica.get(&worker) {
+                    self.replicas[replica.0].view.state = ReplicaState::Serving;
+                }
+                if let Some(i) = self.worker_instance(worker).and_then(|id| self.insts.get_mut(&id)) {
+                    i.joining.remove(&worker);
                 }
                 self.tr(|| format!("joined:{}", worker.0));
                 self.flush_pending()?;
@@ -1208,19 +1243,22 @@ impl Driver {
                 ..
             }) => {
                 self.obs.on_removed(worker.0, self.now, preemptions);
-                if let Some(&id) = self.worker_inst.get(&worker.0) {
-                    let mut drained = false;
+                if let Some(&replica) = self.worker_replica.get(&worker) {
+                    self.replicas[replica.0].orphan();
+                }
+                if let Some(id) = self.worker_instance(worker) {
                     if let Some(i) = self.insts.get_mut(&id) {
                         i.workers.retain(|w| *w != worker);
                         i.joining.remove(&worker);
                         // availability.md §3.5.4 detection point (a): only a graceful retirement.
-                        drained = !killed
+                        if !killed
+                            && self.wants_drained
                             && i.alive()
                             && i.draining_since.is_some()
-                            && i.workers.is_empty();
-                    }
-                    if drained && self.wants_drained {
-                        self.queue_drained(id);
+                            && i.workers().is_empty()
+                        {
+                            self.queue_drained(id);
+                        }
                     }
                 }
             }
@@ -1236,13 +1274,14 @@ impl Driver {
             .ok_or_else(|| format!("completion of unknown request {}", c.request_id))?;
         let now = self.now;
         self.buf.set_gap_deadline(i, None);
+        let instance = c.worker.and_then(|w| self.worker_instance(WorkerId(w)));
         let r = &mut self.buf.reqs[i];
         r.delivered = c.num_output_tokens;
         r.first_token_t = Some(c.first_token_time);
         r.completion_t = Some(c.completion_time);
         r.cached_per_attempt.push(c.num_cached_tokens);
-        if let Some(w) = c.worker {
-            r.instance = self.worker_inst.get(&w).copied();
+        if c.worker.is_some() {
+            r.instance = instance;
         }
         // Run outputs v1 (write-only).
         if let Some(w) = c.worker {
@@ -1285,7 +1324,7 @@ impl Driver {
                 .buf
                 .idx(&id)
                 .ok_or_else(|| format!("failure of unknown request {id}"))?;
-            let inst = f.worker.and_then(|w| self.worker_inst.get(&w.0).copied());
+            let inst = f.worker.and_then(|w| self.worker_instance(w));
             let r = &mut self.buf.reqs[i];
             r.delivered = f.request.num_output_tokens;
             r.first_token_t = f.request.first_token_time;
@@ -1403,23 +1442,20 @@ impl Driver {
     // -----------------------------------------------------------------------------------------
     // kills
 
-    /// Kills every live IL worker of `id` (checking `worker_state` first: a worker that already
-    /// drained and retired is a no-op). Returns the number of kill reports to step.
+    /// Orphans each replica on `id` once, even if another member also loses its instance.
+    /// Returns the number of kill reports to step.
     fn kill_il_workers(&mut self, id: InstanceId) -> Result<usize, String> {
         // The driver's own flows touching the instance go first (arch §8.4 "Kill").
         self.cancel_load(id)?;
-        let (pool, workers) = {
-            let i = &self.insts[&id];
-            (i.pool_id, i.workers.clone())
-        };
+        let i = self.insts.get_mut(&id).unwrap();
         let mut n = 0;
-        for w in workers {
-            if self.engine.worker_state(w).is_some() {
-                self.engine.kill_worker(pool, w)?;
+        for &worker in i.workers() {
+            if self.engine.worker_state(worker).is_some() {
+                self.engine.kill_worker(i.pool_id, worker)?;
                 n += 1;
             }
+            self.replicas[self.worker_replica[&worker].0].orphan();
         }
-        let i = self.insts.get_mut(&id).unwrap();
         i.workers.clear();
         i.joining.clear();
         Ok(n)
@@ -1640,7 +1676,7 @@ impl Driver {
             self.tr(|| format!("notice:{}", v.0));
             if lead > 0.0 {
                 // Stop admission; cancel pending startup stages (weight-load flows).
-                let (pool, workers, starting) = {
+                let (pool, starting, fenced) = {
                     let i = self.insts.get_mut(&v).unwrap();
                     let starting = matches!(
                         i.state,
@@ -1652,11 +1688,13 @@ impl Driver {
                     // Any pending stage of a non-serving instance is void after the notice,
                     // including a standby's PromoteDone during the promotion latency (its
                     // timeline stays Standby), so it never joins (review finding 7).
-                    if i.state != LifecycleState::Serving {
+                    let fenced = i.state != LifecycleState::Serving;
+                    if fenced {
                         i.gen += 1;
                     }
-                    (i.pool_id, i.workers.clone(), starting)
+                    (i.pool_id, starting, fenced)
                 };
+                let workers: Vec<_> = self.instance_workers(v).collect();
                 if starting {
                     self.cancel_load(v)?;
                     self.event("drain", Some(v), Some(ev.id), json!({ "cancelled_startup": true }));
@@ -1670,6 +1708,13 @@ impl Driver {
                         Some(WorkerState::Active | WorkerState::Starting)
                     ) {
                         self.engine.drain_worker(pool, w)?;
+                    }
+                    // Invalidate the execution now, while the leader stays attached until removal.
+                    if fenced {
+                        let replica = &mut self.replicas[self.worker_replica[&w].0];
+                        if replica.view.state == ReplicaState::Reconfiguring {
+                            replica.orphan();
+                        }
                     }
                 }
                 self.ext_push(deadline, C_KILL, v.0, Ext::Kill(v));
@@ -1692,13 +1737,12 @@ impl Driver {
 
     /// Step 3: unstarted requests of a noticed instance go back through the buffer.
     fn reroute(&mut self, id: InstanceId) -> Result<(), String> {
-        let (pool, workers) = {
-            let i = &self.insts[&id];
-            if !i.alive() {
-                return Ok(());
-            }
-            (i.pool_id, i.workers.clone())
-        };
+        let i = &self.insts[&id];
+        if !i.alive() {
+            return Ok(());
+        }
+        let pool = i.pool_id;
+        let workers: Vec<_> = self.instance_workers(id).collect();
         let now = self.now;
         for w in workers {
             if self.engine.worker_state(w).is_none() {
@@ -1956,9 +2000,8 @@ impl Driver {
 
     /// The total-capacity edges (tx, rx) of the NIC of `id`'s node.
     fn nic_total_edges(&self, id: InstanceId) -> Result<Vec<usize>, String> {
-        let w = *self.insts[&id]
-            .workers
-            .first()
+        let w = self.instance_workers(id)
+            .next()
             .ok_or_else(|| format!("instance {id} has no worker"))?;
         let g = self.engine.memory().lock().unwrap();
         let node = g.node_of(w.0 as usize);
@@ -1986,7 +2029,7 @@ impl Driver {
                 cap_bytes_per_s,
                 ..
             } => {
-                let workers = self.insts[&id].workers.clone();
+                let workers: Vec<_> = self.instance_workers(id).collect();
                 if workers.is_empty() {
                     return Err(format!("instance {id} loads weights without a worker"));
                 }
@@ -2106,7 +2149,7 @@ impl Driver {
 
     /// Schedules the join of every replica of `id` at t; the instance serves from t.
     fn join(&mut self, id: InstanceId, t: Time) -> Result<(), String> {
-        let workers = self.insts[&id].workers.clone();
+        let workers: Vec<_> = self.instance_workers(id).collect();
         for &w in &workers {
             self.engine.join_worker_at(w, t)?;
         }
@@ -2331,9 +2374,8 @@ impl Driver {
             .map_or(WorkerRef(u32::MAX), |w| WorkerRef(w.0));
         // The driver rejects noticed (or ended) destinations: IL knows no notices.
         let dst_ok = self
-            .worker_inst
-            .get(&dst.0)
-            .and_then(|d| self.insts.get(d))
+            .worker_instance(WorkerId(dst.0))
+            .and_then(|id| self.insts.get(&id))
             .is_some_and(|d| d.alive() && d.noticed.is_none());
         let refused = if !in_engine {
             Some((AbortReason::Precondition, format!("{req} is not in the engine")))
@@ -2427,7 +2469,7 @@ impl Driver {
             match a {
                 Action::Drain(id) => {
                     let tracked = self.wants_drained;
-                    let (pool, workers, starting) = {
+                    let (pool, starting) = {
                         let i = self.insts.get_mut(&id).unwrap();
                         if !i.alive() {
                             continue;
@@ -2446,8 +2488,9 @@ impl Driver {
                         if tracked && i.state != LifecycleState::Serving {
                             i.gen += 1;
                         }
-                        (i.pool_id, i.workers.clone(), starting)
+                        (i.pool_id, starting)
                     };
+                    let workers: Vec<_> = self.instance_workers(id).collect();
                     if tracked && starting {
                         self.cancel_load(id)?;
                     }
