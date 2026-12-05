@@ -30,13 +30,19 @@ class InstanceType:
     hbm_gib_per_gpu: float
     intra_node: str
     on_demand_per_hour: Optional[float]
-    # NIC (exact shape dominance compares these; search-v3 §3.4). None = not in the catalog.
+    simulation_key: tuple
+    # None = not in the catalog.
     nic_total_gbps: Optional[float] = None
     nic_protocol_caps: Tuple[Tuple[str, float], ...] = ()
     weight_source_gbps: Optional[float] = None  # catalog per-client weight-source rate
 
-    def nic_key(self) -> tuple:
-        return (self.nic_total_gbps, self.nic_protocol_caps)
+
+def _freeze_catalog_value(value):
+    if isinstance(value, dict):
+        return tuple(sorted((k, _freeze_catalog_value(v)) for k, v in value.items()))
+    if isinstance(value, list):
+        return tuple(_freeze_catalog_value(v) for v in value)
+    return value
 
 
 def load_provider(path: Path) -> Dict[str, InstanceType]:
@@ -44,9 +50,14 @@ def load_provider(path: Path) -> Dict[str, InstanceType]:
     out = {}
     for t in d.get("instance_type", []):
         caps = tuple(sorted((str(k), float(v)) for k, v in (t.get("nic_protocol_cap_gbps") or {}).items()))
+        # Compare the same catalog entry Rust reads so new simulator fields participate automatically.
+        # Price is the objective; the spec resolves weight-source rates separately for each network cell.
+        simulation_key = _freeze_catalog_value({
+            k: v for k, v in t.items() if k not in {"name", "on_demand_per_hour", "weight_source_gbps"}
+        })
         out[t["name"]] = InstanceType(
             t["name"], t["gpu"], int(t["gpus"]), float(t["hbm_gib_per_gpu"]), t.get("intra_node", ""),
-            t.get("on_demand_per_hour"),
+            t.get("on_demand_per_hour"), simulation_key,
             float(t["nic_total_gbps"]) if t.get("nic_total_gbps") is not None else None, caps,
             float(t["weight_source_gbps"]) if t.get("weight_source_gbps") is not None else None,
         )
@@ -171,6 +182,7 @@ class CovTuple:
     nextn: int = 0
     spec_method: Optional[str] = None
     draft_checkpoint: Optional[str] = None
+    pp: int = 1
 
     def silicon_over(self, max_ctx: int) -> Tuple[float, List[str]]:
         """Min silicon fraction over the buckets the context range [1, max_ctx] reaches."""
@@ -243,50 +255,58 @@ def load_coverage(paths: List[Path]) -> List[CovTuple]:
                 mem.get("kv_tokens_per_replica"), entry.get("model_max_context"), buckets, path.name,
                 # Existing plan metadata and attention-DP naming use the bin stem.
                 spec_path.removesuffix(".bin") if spec_path is not None else None, nextn,
-                (key.get("spec_method") or "mtp") if nextn else None, key.get("draft_checkpoint")))
+                (key.get("spec_method") or "mtp") if nextn else None, key.get("draft_checkpoint"),
+                pp=int(key.get("pp") or 1)))
     return out
 
 
 class CoverageIndex:
-    """Coverage tuples keyed by (label, gpu, backend, backend_version, precision, tp, ep,
-    kv_block_size) (search-v3 §3.8: without version and block size a 32-block or other-version
-    entry could shadow the one the experiment runs)."""
+    """Index each shape's coverage by backend version, KV block size and worker types."""
 
     def __init__(self, tuples: List[CovTuple]):
-        self.by_key: Dict[tuple, CovTuple] = {}
+        self._by_shape: Dict[tuple, Dict[tuple, CovTuple]] = {}
         for t in tuples:
-            k = (t.label, t.gpu, t.backend, t.backend_version, t.precision, t.tp, t.ep, t.kv_block_size,
-                 t.spec_method, t.nextn)
-            # Prefer the first usable entry per key (coverage.json before long_context.json).
-            if k not in self.by_key or (t.usable and not self.by_key[k].usable):
-                self.by_key[k] = t
+            shape = (t.label, t.gpu, t.backend, t.precision, t.tp, t.ep, t.pp, t.spec_method, t.nextn)
+            workers = None if t.worker_types is None else frozenset(t.worker_types)
+            key = (t.backend_version, t.kv_block_size, workers)
+            entries = self._by_shape.setdefault(shape, {})
+            if key not in entries:
+                entries[key] = t
+            elif t.usable and not entries[key].usable:
+                # Keep usable records in file order when several keys match one worker.
+                del entries[key]
+                entries[key] = t
 
     def find(self, label, gpu, backend, precision, tp, ep, backend_version=None, kv_block_size=None,
-             spec=(None, 0)):
-        """The tuple for this key. An unspecified ``backend_version`` (None, "", "…") or
-        ``kv_block_size`` (None / 0) matches any; among several matches the first usable one in
-        file order wins. ``spec`` = (spec_method, nextn); (None, 0) = no speculation."""
-        sm, sn = spec[0], int(spec[1])
-        anyv = not backend_version or backend_version in ("…", "")
-        if not anyv and kv_block_size:
-            return self.by_key.get((label, gpu, backend, str(backend_version), precision, tp, ep, int(kv_block_size),
-                                    sm, sn))
+             spec=(None, 0), *, pp=1, worker_type="aggregated"):
+        """Find the first usable matching row, or the first matching row if none is usable.
+
+        Unspecified version and block size match any value. Legacy rows without worker types
+        match any worker at their PP. ``spec`` is (spec_method, nextn).
+        """
+        shape = (label, gpu, backend, precision, tp, ep, pp, spec[0], int(spec[1]))
+        version = str(backend_version) if backend_version and backend_version != "…" else None
+        block = int(kv_block_size) if kv_block_size else None
         best = None
-        for k, t in self.by_key.items():
-            if k[0] != label or k[1] != gpu or k[2] != backend or k[4] != precision or k[5] != tp or k[6] != ep:
+        for (v, b, workers), t in self._by_shape.get(shape, {}).items():
+            if version is not None and v != version:
                 continue
-            if k[8] != sm or k[9] != sn:
+            if block is not None and b != block:
                 continue
-            if not anyv and k[3] != str(backend_version):
+            if workers is not None and worker_type not in workers:
                 continue
-            if kv_block_size and k[7] != int(kv_block_size):
-                continue
-            if best is None or (t.usable and not best.usable):
+            if t.usable:
+                return t
+            if best is None:
                 best = t
         return best
 
+    def __iter__(self):
+        for entries in self._by_shape.values():
+            yield from entries.values()
+
     def __len__(self):
-        return len(self.by_key)
+        return sum(map(len, self._by_shape.values()))
 
 
 # ------------------------------------------------------------------------------ workload

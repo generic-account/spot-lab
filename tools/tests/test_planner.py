@@ -150,7 +150,7 @@ def test_extrapolation_labeled_not_rejected():
     work = {("prefill", 1024 + 512): 1000.0, ("prefill", 100_000 + 512 - 512 % 1024): 1000.0, ("decode", 1536): 500.0}
     r = check_role(rc(), ctx(coverage=_cov(), timing={"silicon_frac_min": 0.0}, max_unit=100_000))
     assert r.ok and r.derived["silicon_min"] == pytest.approx(0.3)
-    cov = _cov().by_key[next(iter(_cov().by_key))]
+    cov = next(iter(_cov()))
     # prefill: 1000 @0.82 + 1000 @0.3 ; decode: 500 @0.95  -> (820+300+475)/2500
     assert cov.measured_frac(work) == pytest.approx((820 + 300 + 475) / 2500)
     assert cov.measured_frac(work, ("prefill",)) == pytest.approx(0.56)
@@ -890,7 +890,7 @@ def test_spot_free_candidates_failure_free_only(tmp_path):
 def test_missing_aisim_spec_is_an_error(tmp_path):
     """A missing compiled spec must not silently fall back to roofline timing."""
     cov = _cov()
-    t = next(iter(cov.by_key.values()))
+    t = next(iter(cov))
     t.spec_sha = "00112233aabbccdd"
     spec = P.load_spec(EXAMPLE)
     td = tmp_path / "specs"

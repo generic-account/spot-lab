@@ -281,7 +281,8 @@ def check_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
     cov = None
     if ctx.coverage is not None:
         cov = ctx.coverage.find(label, t.gpu, tm.get("backend", "vllm"), prec,
-                                rc.tp, rc.ep, tm.get("backend_version"), tm.get("kv_block_size"), spec=spec_key)
+                                rc.tp, rc.ep, tm.get("backend_version"), tm.get("kv_block_size"), spec=spec_key,
+                                pp=rc.pp, worker_type=rc.role)
         if cov is None:
             reasons.append(f"no_coverage_tuple:{label}/{t.gpu}/tp{rc.tp}/ep{rc.ep}/{prec}"
                            + (f"/{rc.spec}" if spec_key[0] else ""))
@@ -296,8 +297,6 @@ def check_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
                 der["spec_sha"] = f"{cov.spec_sha}.adp{rc.tp}"
             if not cov.usable:
                 reasons.append("coverage_not_usable")
-            if cov.worker_types is not None and rc.role not in cov.worker_types:
-                reasons.append(f"worker_type_unsupported:{rc.role}")
             smin = float(tm.get("silicon_frac_min", 0.0))
             worst, which = cov.silicon_over(max_unit)
             der["silicon_min"] = worst

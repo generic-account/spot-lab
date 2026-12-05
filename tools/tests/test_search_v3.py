@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import tomllib
+from dataclasses import replace
 from pathlib import Path
 
 import pandas as pd
@@ -14,6 +15,7 @@ import pytest
 from analysis import estimators as E
 from analysis import ff_rebill as FR
 from analysis import ledger as L
+from tools.coverage.records import SCHEMA, coverage_entry
 from tools.paths import data_root, main_checkout
 from tools.planner import catalog as C
 from tools.planner import plan as P
@@ -310,6 +312,35 @@ def test_coverage_key_includes_version_and_block_size():
     assert idx.find("m", "h100_sxm", "vllm", "checkpoint", 4, 1, None, None) is not None
 
 
+@pytest.mark.parametrize("normalized", [False, True])
+def test_shape_selects_coverage_for_its_pp_and_worker(tmp_path, normalized):
+    row = dict(label="llama3.1-70b", gpu="h100_sxm", backend="sglang", backend_version="0.5.23",
+               precision="checkpoint", tp=4, ep=1, pp=1, kv_block_size=16)
+    rows = [
+        dict(row, worker_types=["prefill"], usable=False, spec_path="pp1-prefill.bin"),
+        dict(row, pp=2, worker_types=["prefill"], usable=True, spec_path="pp2-prefill.bin"),
+        dict(row, worker_types=["decode"], usable=True, spec_path="pp1-decode.bin"),
+    ]
+    path = tmp_path / "coverage.json"
+    doc = {"schema": SCHEMA, "entries": [coverage_entry(r) for r in rows]} if normalized else {"tuples": rows}
+    path.write_text(json.dumps(doc))
+    context = ctx3(timing={"backend": "sglang", "backend_version": "0.5.23",
+                           "max_num_seqs": 256, "max_batched_tokens": 8192},
+                   coverage=C.CoverageIndex(C.load_coverage([path])))
+    prefill = replace(rc(), role="prefill")
+    pp1 = check_shape(prefill, context)
+    assert pp1.derived["spec_sha"] == "pp1-prefill"
+    assert pp1.reasons == ["coverage_not_usable"]
+    pp2 = check_shape(replace(prefill, pp=2), context)
+    assert pp2.derived["spec_sha"] == "pp2-prefill"
+    assert pp2.reasons == ["pp_deferred:2"]
+    decode = check_shape(replace(prefill, role="decode"), context)
+    assert decode.ok and decode.derived["spec_sha"] == "pp1-decode"
+    aggregated = check_shape(rc(), context)
+    assert aggregated.reasons == ["no_coverage_tuple:llama3.1-70b/h100_sxm/tp4/ep1/checkpoint"]
+    assert "spec_sha" not in aggregated.derived
+
+
 def test_dp_attention_rejected_for_non_gqa_kv():
     entry = REG["models"]["dsv4-flash-fp8"]
     il = C.load_il_model(ROOT / entry["il_toml"])
@@ -355,6 +386,7 @@ hbm_gib_per_gpu = 80
 intra_node = "nvlink"
 nic_total_gbps = {nic}
 nic_protocol_cap_gbps = {{ ip = 800, rdma = 3200 }}
+burst = {{ baseline_gbps = 3200, burst_gbps = 3200, burst_s = 0 }}
 single_flow_gbps = {{ ip = 5, ip_placement_group = 10, ip_ena_express = 25, rdma = 400 }}
 on_demand_per_hour = {price}
 weight_source_gbps = 48
@@ -384,6 +416,29 @@ def test_exact_dominance(tmp_path):
                 env_extra='per_type_hazard_ratio = { mode = "ratios", ratios = { "p5.48xlarge" = 1.0, "p5twin.48xlarge" = 2.0 } }'),
            opts(tmp_path / "o3", stage="shapes"))
     assert not pd.read_parquet(tmp_path / "o3/shapes.parquet")["dominated_by"].astype(bool).any()
+
+
+@pytest.mark.parametrize(("original", "different"), [
+    ("hbm_gib_per_gpu = 80", "hbm_gib_per_gpu = 72"),
+    ('intra_node = "nvlink"', 'intra_node = "pcie"'),
+    ("{ ip = 5,", "{ ip = 2,"),
+    ("rdma = 400 }", "rdma = 200 }"),
+    ("baseline_gbps = 1600", "baseline_gbps = 800"),
+    ("burst_gbps = 3200", "burst_gbps = 2000"),
+    ("burst_s = 300", "burst_s = 60"),
+])
+def test_exact_dominance_requires_matching_instance_attributes(tmp_path, original, different):
+    provider = _provider_with_twin(tmp_path)
+    text = provider.read_text().replace("baseline_gbps = 3200, burst_gbps = 3200, burst_s = 0",
+                                        "baseline_gbps = 1600, burst_gbps = 3200, burst_s = 300")
+    base, twin = text.rsplit("[[instance_type]]", 1)
+    assert original in twin
+    provider.write_text(base + "[[instance_type]]" + twin.replace(original, different))
+    experiment = spec(tmp_path, types='["p5.48xlarge", "p5twin.48xlarge"]', tp="tp = [4]",
+                      provider=str(provider))
+    doc = P.plan(experiment, opts(tmp_path / "plan", stage="shapes"))
+    assert {row["instance_type"] for row in doc["rows"] if row["feasible"]} == {"p5.48xlarge", "p5twin.48xlarge"}
+    assert doc["dominance"] == []
 
 
 def test_eight_type_llama_drops_nothing_by_dominance(tmp_path):
