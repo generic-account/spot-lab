@@ -179,7 +179,9 @@ def representative(spec: dict, ctx, unit: Unit, n: int) -> P.Candidate:
     pol = tables[0]
     if any(sh.rc.is_pp for sh in unit.shapes.values()):
         # A PP probe needs a PP-capable policy: the first such table in spec order.
-        pol = next((t for t in tables if t["policy"] in P.PP_POLICIES), pol)
+        pol = next((t for t in tables if t["policy"] in P.PP_POLICIES), None)
+        if pol is None:
+            raise P.PlanError(f"PP shapes need a PP-capable policy in the spec ({list(P.PP_POLICIES)})")
     rcs = {}
     if unit.kind == "aggregated":
         sh = unit.shapes["aggregated"]

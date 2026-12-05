@@ -297,7 +297,12 @@ def enumerate_shapes(spec: dict, ctx: Context, variants: Sequence[str], profiles
                     if (role, k) in seen:
                         continue
                     seen.add((role, k))
-                    out.append(Shape(role, rc, k, check_shape(rc, ctx)))
+                    res = check_shape(rc, ctx)
+                    if rc.is_pp and "max_instances" in s and rc.pp > int(s["max_instances"]):
+                        # One replica needs P instances: a static per-shape bound (pp.md §7).
+                        res.reasons.append(f"pp_exceeds_max_instances:{rc.pp}>{int(s['max_instances'])}")
+                        res.ok = False
+                    out.append(Shape(role, rc, k, res))
     return out
 
 

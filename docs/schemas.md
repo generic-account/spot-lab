@@ -784,7 +784,10 @@ pp_workspace_gb = 2.0                 # per-rank workspace subtracted before KV 
   head per rank with TP/H copies (H < TP, TP % H = 0), else `pp_kv_heads_layout`; K/V projection
   weights replicated on each owning rank; per stage and rank, `HBM × (1 − workspace_frac) −
   weights − pp_workspace_gb` over the rank's bytes per KV block, floored; the minimum over stages
-  is the logical `kv_blocks` and must hold one maximum full sequence (`pp_hbm_fit:*`). Only one
+  is the logical `kv_blocks` and must hold one full `max_model_len` = `model.max_seq_len` sequence
+  (`pp_hbm_fit:*`; vLLM's startup check). A `[timing].kv_blocks` override is rejected for PP
+  roles (`pp_kv_blocks_override`); a width above the role's `max_instances` is rejected per shape
+  (`pp_exceeds_max_instances`); PP shapes without a `vllm_restart` policy in the spec are a plan error. Only one
   plain unwindowed attention layer group is validated (`pp_kv_format_unvalidated`). The AISim
   timing tuple is the PP1 tuple at the stage-local TP/EP (its whole-model memory fields are
   ignored). No DP-attention or speculation (`pp_dp_attention`, `pp_speculation`), a NIC required
@@ -856,8 +859,9 @@ pp_restart_s = 60.0
 ```
 
 Rust (package 6, `driver/config.rs`, `config/identity.rs`, `build/{fleet,manifest}.rs`) must
-accept `[roles.<role>.pp]` for configured PP roles only, recompute the layout from the model TOML
-plus these inputs under pp.md §4, compare it with `expect` (bytes within rounding; block counts
+accept `[roles.<role>.pp]` for configured PP roles only, recompute the layout from the model TOML's
+geometry plus these inputs (vocabulary, tied embeddings and embedding precision come only from this
+table, sourced from the planner registry, never from the model TOML) under pp.md §4, compare it with `expect` (bytes within rounding; block counts
 exactly) and use `[engine].kv_blocks` as the logical capacity. `candidate_id` already hashes the
 role's `pp` and `multi_instance`. P = 1 configured roles and legacy roles never carry the table.
 The `[engine].spec` of a PP role is the AISim PP1 artifact of the stage-local TP/EP.

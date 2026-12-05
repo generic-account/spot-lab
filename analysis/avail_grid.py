@@ -171,13 +171,22 @@ class FleetClassError(ValueError):
     """A candidate's fleet class cannot be determined unambiguously (pass an explicit mapping)."""
 
 
-def role_fleet_class(n: int, spot: int, n_mins: Sequence[int], classes: Sequence[str] = DEFAULT_FLEET_CLASSES) -> str:
+def role_fleet_class(n: int, spot: int, n_mins: Sequence[int], classes: Sequence[str] = DEFAULT_FLEET_CLASSES,
+                     width: int = 1) -> str:
     """§6.2 fleet class of a fleet of ``n`` instances with ``spot`` spot instances: ``on_demand``
     (spot = 0), ``full_spot`` (spot = n), ``on_demand_base`` (spot = n − N_min for some SLO),
     ``spot_fraction_<f>`` (spot = round_half_away(f·n), the planner's realized count). Matching two
-    of the configured classes, or none, raises `FleetClassError`."""
+    of the configured classes, or none, raises `FleetClassError`.
+
+    ``width`` > 1 is a PP role (pp.md §7): ``n``, ``spot`` and ``n_mins`` are instances in whole
+    groups of ``width``, and the planner rounds the spot fraction on groups, so the class is decided
+    on group counts (as ``ff_rebill``)."""
     from tools.planner.search3 import realized_spot
 
+    if width > 1:
+        if n % width or spot % width or any(int(m) % width for m in n_mins):
+            raise FleetClassError(f"PP fleet of {n} with {spot} spot does not form whole groups of {width}")
+        n, spot, n_mins = n // width, spot // width, [int(m) // width for m in n_mins]
     if spot == 0:
         return "on_demand"
     if spot == n:
@@ -214,7 +223,12 @@ def fleet_classes_from_candidates(df: pd.DataFrame, classes: Sequence[str] = DEF
             raise FleetClassError(f"{k}: no aggregated spot count in candidates.parquet (P/D or pre-v3 "
                                   "plan): pass an explicit fleet-class mapping")
         n_mins = [] if pd.isna(r[col]) else [int(r[col])]
-        out[k] = role_fleet_class(int(r["fleet_n"]), int(r["aggregated_spot_count"]), n_mins, classes)
+        # A PP role's fleet_n and n_min count groups of P instances; its spot count is instances.
+        w = 1
+        if "aggregated_multi_instance" in df.columns and r["aggregated_multi_instance"] == "pp":
+            w = int(r["aggregated_pp"])
+        out[k] = role_fleet_class(int(r["fleet_n"]) * w, int(r["aggregated_spot_count"]), [m * w for m in n_mins],
+                                  classes, width=w)
     return out
 
 

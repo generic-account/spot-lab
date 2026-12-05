@@ -457,8 +457,6 @@ def check_pp_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
     der["multi_instance"] = "pp"
     if t.on_demand_per_hour is None:
         reasons.append("type_has_no_price")
-    if rc.pp < 2:
-        reasons.append(f"pp_width:{rc.pp}")
     if rc.tp != t.gpus:
         reasons.append(f"pp_tp_not_full_node:{rc.tp}!={t.gpus}")
     if rc.dp_attention:
@@ -485,6 +483,9 @@ def check_pp_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
     tm = ctx.timing
     b_kv = max(int(tm.get("kv_block_size", 16)), 16)
     der["block_size"] = b_kv
+    # The capacity rule uses the engine's max_model_len (= model.max_seq_len, as the Rust
+    # scheduler and vLLM's startup check), not the workload's longest request.
+    max_len = int(model.max_seq_len)
     # --- AISim PP1 compute tuple at the stage-local TP/EP (pp.md §3.2): its whole-model memory
     # check (fits / kv_tokens_per_replica) does not apply to a stage and is ignored.
     if ctx.coverage is not None:
@@ -531,10 +532,12 @@ def check_pp_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
             der["pp_max_weight_gb_per_rank"] = round(pl.max_weight_bytes_per_rank / 1e9, 4)
             kv_tokens = max(pl.kv_blocks, 0) * b_kv
             der["kv_tokens_per_replica"] = kv_tokens
-            if not why and kv_tokens < max_unit:
-                reasons.append(f"pp_hbm_fit:kv_one_max_unit:{kv_tokens}<{max_unit}")
-    kvb = int(tm.get("kv_blocks", 0) or 0)
-    der["kv_blocks"] = kvb if kvb > 0 else int(der.get("kv_tokens_per_replica", 0)) // b_kv
+            if not why and kv_tokens < max_len:
+                reasons.append(f"pp_hbm_fit:kv_max_model_len:{kv_tokens}<{max_len}")
+    # The logical capacity is always the layout's tightest-stage block count.
+    if int(tm.get("kv_blocks", 0) or 0) > 0:
+        reasons.append("pp_kv_blocks_override")
+    der["kv_blocks"] = pp_layout.kv_blocks if pp_layout is not None else 0
     if ctx.v3:
         _scheduler_limits(rc, ctx, t.gpu, model, der, reasons)
     return RoleResult(not reasons, reasons, der, layout, pp_layout)

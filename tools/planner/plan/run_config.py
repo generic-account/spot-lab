@@ -239,7 +239,8 @@ def _role_engine(spec: dict, cand: Candidate, role: str, opts: Options) -> dict:
     d = cand.results[role].derived
     e = {
         "hardware": d["il_hardware"],
-        "kv_blocks": int(d["kv_blocks"]),
+        # A configured PP role always takes its layout's tightest-stage count (= expect.kv_blocks).
+        "kv_blocks": int(cand.results[role].pp.kv_blocks if cand.roles[role].is_pp else d["kv_blocks"]),
         "scheduler": scheduler_section(spec["timing"], int(spec["timing"].get("kv_block_size", 16)), d,
                                        bool(spec.get("_v3"))),
     }

@@ -321,6 +321,10 @@ def shape_table(spec: dict, ctx: Context) -> Tuple[List[S3.Shape], List[str]]:
     variants = S3.variant_names(spec, ctx.model_entry)
     profiles = S3.as_list(spec["search"].get("concurrency", [VLLM_DEFAULT]))
     shapes = S3.enumerate_shapes(spec, ctx, variants, profiles)
+    roles = [r for r in S3.ROLES if r in spec["search"]]
+    if any(s.rc.is_pp for s in shapes) and not any(
+            t["policy"] in PP_POLICIES for t in _policy_tables(spec["search"], roles, availability=_availability_configured(spec))):
+        raise PlanError(f"PP shapes need a PP-capable policy in the spec ({list(PP_POLICIES)})")
     provider = read_provider(ctx.provider_path or ctx.root / spec["provider"])
     reason = legacy_ineligibility(spec, provider)
     if reason is None and not S3.equal_hazard_ratio(spec):

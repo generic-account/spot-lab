@@ -31,7 +31,7 @@ def pp_rc(it="g6e.2xlarge", tp=1, ep=1, pp=2, replicas=0, sf=0.0, standby=0, var
 
 
 def fixture_ctx(tmp_path, *, kv_heads=4, heads=64, layers=94, params=235e9, experts=128, family="moe",
-                max_unit=32768, max_seq=262144, pp=True, hidden=4096):
+                max_unit=32768, max_seq=32768, pp=True, hidden=4096):
     """A Qwen3-235B-A22B-shaped BF16 fixture (the registry carries only the FP8 checkpoint)."""
     routing = f"routing = {{ routed_experts = {experts}, experts_per_token = 8 }}\n" if experts else ""
     toml = (f'name = "fixture"\nhidden_dim = {hidden}\nmax_seq_len = {max_seq}\nattention_precision = "bf16"\n\n'
@@ -232,10 +232,13 @@ def test_rejected_pp_layouts(tmp_path):
     assert {"pp_dp_attention", "pp_speculation:mtp-1"} <= set(r.reasons)
     assert "experts_not_divide_ep:6∤4" in check_shape(
         pp_rc("g6e.12xlarge", tp=4, ep=4, pp=2), fixture_ctx(tmp_path, experts=6, params=60e9, layers=48)).reasons
-    # One maximum full sequence must fit the tightest stage.
-    tight = fixture_ctx(tmp_path, max_unit=262144, params=70e9, layers=48)
+    # One full max_model_len sequence (model.max_seq_len, as vLLM's startup check) must fit the
+    # tightest stage, even when the workload's longest request is short.
+    tight = fixture_ctx(tmp_path, max_unit=1000, max_seq=262144, params=70e9, layers=48)
     r = check_shape(pp_rc("g6e.2xlarge", pp=4), tight)
-    assert any(x.startswith("pp_hbm_fit:kv_one_max_unit:") for x in r.reasons)
+    assert any(x.startswith("pp_hbm_fit:kv_max_model_len:") for x in r.reasons), r.reasons
+    assert check_shape(pp_rc("g6e.2xlarge", pp=4), fixture_ctx(tmp_path, max_unit=1000, max_seq=131072,
+                                                               params=70e9, layers=48)).ok
     assert "pp_layout_inputs_missing" in check_shape(pp_rc(pp=4), fixture_ctx(tmp_path, pp=False)).reasons
     # Dense model: EP must be 1.
     dense = fixture_ctx(tmp_path, experts=0, family="dense", params=60e9, layers=48)
@@ -464,3 +467,41 @@ def test_replace_delay_uses_the_largest_stage(tmp_path):
     assert P.weight_load_s(nw, cfg["candidate"]["aggregated"], itype, member) < \
         P.weight_load_s(nw, cfg["candidate"]["aggregated"], itype, wb)
     assert P.replace_delay_s(cfg, wb) < P.replace_delay_s(legacy, wb)
+
+
+def test_kv_blocks_override_rejected_for_pp(tmp_path):
+    ctx = fixture_ctx(tmp_path)
+    ctx.timing["kv_blocks"] = 1234
+    r = check_shape(pp_rc(pp=16), ctx)
+    assert "pp_kv_blocks_override" in r.reasons and r.derived["kv_blocks"] == r.pp.kv_blocks != 1234
+
+
+def test_width_beyond_max_instances_rejected_per_shape(tmp_path):
+    ctx = fixture_ctx(tmp_path)
+    spec = {"search": {"multi_instance": "pp", "aggregated": {"instance_types": ["g6e.2xlarge"], "tp": [1],
+                                                              "ep": [1], "pp": [16, 20], "max_instances": 16}}}
+    by_pp = {s.rc.pp: s for s in S3.enumerate_shapes(spec, ctx, [""], ["vllm_default"])}
+    assert by_pp[16].result.ok
+    assert not by_pp[20].result.ok and "pp_exceeds_max_instances:20>16" in by_pp[20].result.reasons
+
+
+def test_pp_shapes_without_vllm_restart_policy_refused(tmp_path):
+    p = pp_spec(tmp_path, agg(policy='["drain"]'))
+    with pytest.raises(P.PlanError, match="PP-capable policy"):
+        P.plan(p, opts(tmp_path / "o"))
+
+
+def test_avail_grid_fleet_class_for_pp_groups():
+    from analysis import avail_grid as AG
+
+    classes = ["on_demand", "full_spot", "on_demand_base", "spot_fraction_0.5"]
+    # P = 3, 9 instances (3 groups), f = 0.5: the planner rounds on groups -> 2 groups = 6 spot.
+    assert AG.role_fleet_class(9, 6, [], classes, width=3) == "spot_fraction_0.5"
+    # on_demand_base in groups: N_min = 1 group (3 instances) -> 2 groups spot.
+    assert AG.role_fleet_class(9, 6, [3], ["on_demand_base"], width=3) == "on_demand_base"
+    with pytest.raises(AG.FleetClassError):
+        AG.role_fleet_class(9, 5, [], classes, width=3)
+    df = pd.DataFrame([{"candidate_key": "k", "fleet_n": 3, "aggregated_spot_count": 6, "n_min_interactive": 1,
+                        "aggregated_multi_instance": "pp", "aggregated_pp": 3}])
+    assert AG.fleet_classes_from_candidates(df, ["on_demand_base"]) == {"k": "on_demand_base"}
+    assert AG.fleet_classes_from_candidates(df, ["spot_fraction_0.5"]) == {"k": "spot_fraction_0.5"}
