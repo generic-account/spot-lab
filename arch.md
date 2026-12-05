@@ -430,7 +430,7 @@ pending (unbilled) → running (billed) → boot (const) → weight load (flow) 
 
 - **Notice:** mark noticed and `drain_worker`; take and re-route unstarted requests; `on_notice`.
 - **Kill:** kill every IL worker on the instance (IL cancels hand-offs, releases KV, rolls back the in-flight pass); the driver cancels its `wl:` flows; failed requests go to the buffer with progress.
-- **Replacement:** `add_worker_at(pool, FreshNode)` [PATCH 3]; boot → weight-load flow → init → `join_worker_at` [PATCH 3]. `replace_at = "kill"` (default) or `"notice"` launches at the kill or at the notice.
+- **Replacement:** `add_worker_at(pool, FreshNode)` [PATCH 3]; boot → weight-load flow → init → `join_worker_at` [PATCH 3]. `replace_at = "kill"` (default) or `"notice"` launches at the kill or at the notice. A replacement noticed before it is ready never joins: its startup is voided (its `drain` row has `cancelled_startup: true`), `ready_s` stays null in `instances.jsonl`, and billing is unchanged (noticed precedence, §5.3).
 - **Standby:** pre-launched, billed and exposed; weights resident or not; promotion = join after a promotion latency.
 
 **Policies** (`spotlab::policy`):
