@@ -151,6 +151,27 @@ def gpus_per_replica(df: pd.DataFrame, role: str = "aggregated") -> pd.Series:
 
 
 # ------------------------------------------------------------------------------ frontier
+def _cell_keys(df: pd.DataFrame, by: Sequence[str]) -> List[str]:
+    """``by`` with ``meta_cell`` replaced by the ledger's ``env_key`` when the runs carry no
+    planner meta (unindexed run dirs); missing ``rep`` is filled with 0 by the callers."""
+    out = []
+    for k in by:
+        if k == "meta_cell" and (k not in df.columns or df[k].isna().all()) and "env_key" in df.columns:
+            k = "env_key"
+        out.append(k)
+    return out
+
+
+def _prep(df: pd.DataFrame, mode: Optional[str], split: Optional[str] = None) -> pd.DataFrame:
+    if mode is not None and "mode" in df.columns and not df["mode"].eq(mode).any():
+        mode = None  # e.g. hand-run dirs without a planner mode
+    rows = annotate(ok_rows(df, mode=mode, split=split))
+    if "rep" not in rows.columns:
+        rows["rep"] = 0
+    rows["rep"] = rows["rep"].fillna(0)
+    return rows
+
+
 def _pooled(rows: pd.DataFrame, slo: str, cc: str, keys: Sequence[str]) -> pd.DataFrame:
     g = rows.groupby(list(keys) + [cc], dropna=False)
     out = g[["cost", f"n_slo__{slo}", "n_counted"]].sum()
@@ -180,7 +201,8 @@ def frontier(df: pd.DataFrame, slo: str, *, mode: str = "long_horizon", split: O
     """Cost vs SLO-goodput frontier per cell: one row per candidate with pooled J ($ per SLO-met
     request) and Q (SLO attainment), flagged ``front_all`` (nondominated over both arms,
     min J / max Q) and ``front_arm`` (within its arm)."""
-    rows = annotate(ok_rows(df, mode=mode, split=split))
+    rows = _prep(df, mode, split)
+    by = _cell_keys(rows, by)
     if not len(rows):
         return pd.DataFrame()
     pooled = _pooled(rows, slo, cand_col(rows), by)
@@ -224,7 +246,8 @@ def paired_vs_single(df: pd.DataFrame, slo: str, q_min: float, *, mode: str = "l
     ``eval_split`` reps (selection ≠ evaluation, as for regret). With ``eval_split=None`` both
     use every rep. Columns: ``log_J_ratio`` (ln J_pp − ln J_single; < 0 = PP cheaper per
     SLO-met request) with its paired-delta-t CI, ``dQ`` (Q_pp − Q_single) with CI, ``n_reps``."""
-    rows_all = annotate(ok_rows(df, mode=mode))
+    rows_all = _prep(df, mode)
+    by = _cell_keys(rows_all, by)
     if not len(rows_all):
         return pd.DataFrame()
     cc = cand_col(rows_all)
@@ -355,8 +378,9 @@ def degraded_time(df: pd.DataFrame, role: str = "aggregated") -> pd.DataFrame:
     out.loc[~has, ["serving_full_s", "serving_degraded_s"]] = np.nan
     out["down_frac"] = (orph.fillna(0) + reconf.fillna(0)) / total
     out["degraded_frac"] = degr / total
-    keep = [c for c in ("run_id", "planner_key", cand_col(df) if len(df.columns) else None, "meta_cell", "rep", "P")
+    keep = [c for c in ("run_id", "planner_key", cand_col(df) if len(df.columns) else None, "meta_cell", "rep")
             if c and c in df.columns]
+    out.insert(0, "P", P.to_numpy())
     return pd.concat([df[keep].reset_index(drop=True), out.reset_index(drop=True)], axis=1)
 
 
@@ -371,7 +395,8 @@ def eviction_exposure(df: pd.DataFrame, episodes: pd.DataFrame, *, mode: str = "
     prediction is ≈ P, lower values mean losses cluster on replicas (several members of one
     replica in one event). ``victims_per_loss`` = mean physical victims per replica loss.
     PP rows only (single-instance replicas have amplification 1 by construction)."""
-    rows = annotate(ok_rows(df, mode=mode))
+    rows = _prep(df, mode)
+    by = _cell_keys(rows, by)
     rows = rows[rows["arm"] == "pp"]
     if not len(rows):
         return pd.DataFrame()
@@ -452,9 +477,14 @@ def report(runs_dir, out, slo: str = "interactive", q_min: float = 0.95, plan_di
     try:
         req = O.load_requests(runs_dir, join=["candidate_key", "mode"], plan_dir=plan_dir,
                               columns=["counted", "status", "ttft_s", "tpot_s"])
-        lab = led[["run_id", "timing_label"]].dropna().drop_duplicates("run_id") if "run_id" in led else None
-        if lab is not None:
-            req = req.merge(lab, on="run_id", how="left")
+        # requests carry run_id = the run dir name; the ledger keys runs by manifest id and dir
+        lab = {}
+        for d, rid, l in zip(led.get("run_dir", []), led.get("run_id", []), led["timing_label"]):
+            if isinstance(d, str):
+                lab[Path(d).name] = l
+            if isinstance(rid, str):
+                lab.setdefault(rid, l)
+        req["timing_label"] = req["run_id"].map(lab)
         lat = latency_table(req, ["candidate_key", "mode", "timing_label"])
     except Exception:  # noqa: BLE001 (minimal outputs: no requests table)
         pass
@@ -470,7 +500,7 @@ def report(runs_dir, out, slo: str = "interactive", q_min: float = 0.95, plan_di
           _md(pv, ["meta_cell", "pp_shape", "pp_detect_s", "single_shape", "n_reps", "J_ratio", "log_J_lo", "log_J_hi",
                    "dQ", "dQ_lo", "dQ_hi"]),
           "\n## Frontier (pooled J, Q)\n",
-          _md(fr, ["meta_cell", "arm", "shape", "pp_detect_s", "aggregated_replicas", "J", "Q", "front_all", "front_arm"]),
+          _md(fr, ["meta_cell", "env_key", "arm", "shape", "pp_detect_s", "aggregated_replicas", "J", "Q", "front_all", "front_arm"]),
           "\n## Eviction exposure by P\n",
           _md(ex, ["meta_cell", "shape", "P", "inst_loss_rate", "replica_loss_rate", "amplification", "victims_per_loss"]),
           "\n## Degraded / down replica time\n",

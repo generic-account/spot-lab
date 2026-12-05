@@ -193,6 +193,22 @@ def check_kill(ev: pd.DataFrame, req: pd.DataFrame, *, t_kill: float, expected: 
                 tol_s=tol, checks=checks, **{"pass": bool(all(checks.values()))})
 
 
+IDENTITY_COLS = ("req_id", "copy", "release_s", "status", "attempts", "ttft_s", "tpot_s", "e2e_s", "delivered_tokens")
+
+
+def check_identity(req_legacy: pd.DataFrame, req_pp1: pd.DataFrame, cost_legacy: float, cost_pp1: float) -> dict:
+    """Step 1b: a configured PP role at P = 1 reproduces the legacy run exactly: the same requests
+    with bit-equal status, attempts, TTFT, TPOT, e2e and delivered tokens, and the same bill."""
+    cols = [c for c in IDENTITY_COLS if c in req_legacy.columns and c in req_pp1.columns]
+    a = req_legacy[cols].sort_values(["req_id", "copy"] if "copy" in cols else ["req_id"]).reset_index(drop=True)
+    b = req_pp1[cols].sort_values(["req_id", "copy"] if "copy" in cols else ["req_id"]).reset_index(drop=True)
+    same_rows = len(a) == len(b) and bool(a.equals(b))
+    diff = [] if same_rows or len(a) != len(b) else [c for c in cols if not a[c].equals(b[c])]
+    checks = {"requests_equal": same_rows, "cost_equal": cost_legacy == cost_pp1}
+    return {"check": "identity", "n": int(len(a)), "n_pp1": int(len(b)), "differing_columns": diff,
+            "cost": [cost_legacy, cost_pp1], "checks": checks, "pass": all(checks.values())}
+
+
 def lone_in_flight(t_kill: float, gap_s: float, ttft_s: float, tpot_s: float, n_out: int, n_req: int) -> List[str]:
     """Hand calculation of the lone workload's request ids in flight at ``t_kill`` (requests
     released every ``gap_s``, each running TTFT + (n_out − 1)·TPOT when undisturbed)."""
@@ -357,8 +373,16 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     p.add_argument("--kill", required=True, help="runs dir of l4_llama70b_pp5_kill")
     p.add_argument("--t-kill", type=float, default=610.0)
     p.add_argument("--tb", default=None, help="pp_ladder.tb.v1 JSON for the 70B tuple (in-flight set)")
+    p = sub.add_parser("step1")
+    p.add_argument("--legacy", required=True, help="spotlab-run output dir of the legacy TP1 run")
+    p.add_argument("--pp1", required=True, help="output dir of the same config with multi_instance = \"pp\"")
     a = ap.parse_args(list(argv) if argv is not None else None)
-    if a.step == "step4":
+    if a.step == "step1":
+        from . import outputs as O
+
+        cost = lambda d: float(json.loads((Path(d) / "summary.json").read_text())["bill"]["total"])  # noqa: E731
+        res = [check_identity(O.load_requests(a.legacy), O.load_requests(a.pp1), cost(a.legacy), cost(a.pp1))]
+    elif a.step == "step4":
         res = step4(a.kill, a.t_kill, load_tb(a.tb) if a.tb else None)
     else:
         res = (step2 if a.step == "step2" else step3)(a.lone, a.sat, load_tb(a.tb))

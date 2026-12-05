@@ -124,3 +124,15 @@ def test_check_kill_pass_and_failures():
     assert not L.check_kill(E3, R3, t_kill=610.0, expected=exp, expected_failed=["00000010"])["checks"]["none_completed_while_down"]
     # wrong hand-computed failed set
     assert not L.check_kill(E, R, t_kill=610.0, expected=exp, expected_failed=["00000011"])["checks"]["failed_set"]
+
+
+def test_check_identity():
+    req = pd.DataFrame({"req_id": ["a", "b"], "copy": [0, 0], "release_s": [0.0, 1.0], "status": ["completed"] * 2,
+                        "attempts": [1, 1], "ttft_s": [0.1, 0.2], "tpot_s": [0.02, 0.03], "e2e_s": [3.0, 4.0],
+                        "delivered_tokens": [100, 120]})
+    assert L.check_identity(req, req.iloc[::-1].copy(), 5.0, 5.0)["pass"]
+    other = req.copy()
+    other.loc[1, "tpot_s"] = 0.0300001
+    res = L.check_identity(req, other, 5.0, 5.0)
+    assert not res["pass"] and res["differing_columns"] == ["tpot_s"]
+    assert not L.check_identity(req, req, 5.0, 5.01)["checks"]["cost_equal"]
