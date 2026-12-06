@@ -121,7 +121,7 @@ def load_run(run_dir) -> dict:
     ps = pd.read_parquet(run_dir / PASSES)
     e = pd.read_parquet(run_dir / ENTRIES)
     if ps[["pool", "worker"]].drop_duplicates().shape[0] > 1:
-        raise ValueError(f"{run_dir}: passes on more than one pool/worker; the replay needs one replica")
+        raise ValueError(f"{run_dir}: passes on more than one pool/worker (several replicas, or a replica replaced or re-formed after a kill, e.g. pp_shrink_restart at another width); the replay checks one fixed-width execution only")
     n = len(ps)
     if not np.array_equal(ps["pass"].to_numpy(), np.arange(n)):
         raise ValueError(f"{run_dir}: {PASSES}: pass must be 0, 1, 2, ... in row order")
@@ -158,6 +158,10 @@ def load_run(run_dir) -> dict:
         [v if v is not None else [] for v in lists(c)] for c in ("r", "num_output", "prefill", "dropped"))
     cfg = tomllib.loads((run_dir / "run.toml").read_text())
     P = int(((cfg.get("candidate") or {}).get("aggregated") or {}).get("pp", 1))
+    runner = (((cfg.get("engine") or {}).get("scheduler") or {}).get("pipeline") or {}).get("runner")
+    if runner not in (None, "sync_v1") or ("pp_step" in ps and ps["pp_step"].notna().any()):
+        raise ValueError(f"{run_dir}: async PP runner ({runner or 'pp_step recorded'}): the pass replay "
+                         "models the sync V1 Q = P loop only; it does not check async_v2 runs")
     out = {"run_dir": run_dir, "cfg": cfg, "P": P, "passes": passes, "requests": req, "stages": None}
     if P > 1:
         out["stages"] = _stage_lists(pd.read_parquet(run_dir / STAGES), passes, P, run_dir)
@@ -169,6 +173,10 @@ def _stage_lists(st: pd.DataFrame, passes: pd.DataFrame, P: int, run_dir) -> pd.
     n = len(passes)
     if passes["pp_seq"].isna().any():
         raise ValueError(f"{run_dir}: a P = {P} run with a pass that is not a pipelined PP pass")
+    if "stages" in st and (st["stages"] != P).any():
+        w = sorted(set(int(v) for v in st["stages"]))
+        raise ValueError(f"{run_dir}: pipeline width changed during the run (widths {w}, configured P = {P}; "
+                         "e.g. pp_shrink_restart): the pass replay checks one fixed-width execution only")
     key = st["pass"].to_numpy() * P + st["stage"].to_numpy()
     if len(st) != n * P or not np.array_equal(key, np.arange(n * P)):
         raise ValueError(f"{run_dir}: {STAGES}: {P} stage rows per pass, in (pass, stage) order, expected")

@@ -159,6 +159,11 @@ SCENARIOS = {
                               router="round_robin"),
     "s3rr_kill0_drain": dict(about="one spot kill with zero notice, drain, round-robin router", lead_s=0,
                              events=[ev(5, 100.0)], router="round_robin"),
+    # The kill lands exactly on the release of request 000999 (100.27 s), which the failure-free
+    # round-robin run places on the victim: the kill is applied before arrivals at the same t, so
+    # it is never in flight; with d > 0 the router still sends it to the dead replica.
+    "s3rrt_kill0_at_arrival": dict(about="zero-notice spot kill exactly at an arrival on the victim, drain, "
+                                   "round-robin router", lead_s=0, events=[ev(5, 100.27)], router="round_robin"),
     "s4rr_corr2_kill0": dict(about="two spot instances killed at the same instant with zero notice, drain, "
                              "round-robin router (simultaneous deferred kills)", spot_fraction=0.67, lead_s=0,
                              events=[ev(5, 100.0)], router="round_robin"),

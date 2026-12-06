@@ -552,7 +552,8 @@ def check_pp_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
             model, inputs, tp=rc.tp, ep=rc.ep, pp=rc.pp, hbm_bytes=int(round(t.hbm_gib_per_gpu * GIB)),
             gpu_memory_utilization=1.0 - ctx.workspace_frac,
             workspace_bytes=PPL.workspace_bytes_of(tm.get("pp_workspace_gb", PPL.DEFAULT_WORKSPACE_GB)),
-            block_size=b_kv, stage_timing=PPL.stage_timing_of(tm))
+            block_size=b_kv, stage_timing=PPL.stage_timing_of(tm), runner=PPL.runner_of(tm),
+            async_stop=PPL.async_stop_of(tm))
         reasons += why
         pp_layout = pl
         if pl is not None:
@@ -565,6 +566,9 @@ def check_pp_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
             der["kv_tokens_per_replica"] = kv_tokens
             if not why and kv_tokens < max_len:
                 reasons.append(f"pp_hbm_fit:kv_max_model_len:{kv_tokens}<{max_len}")
+            if not why and kv_tokens >= max_len:
+                pl.shrinks = PPL.shrink_layouts(model, pl, max_len)
+                der["pp_shrink_widths"] = ",".join(str(s.pp) for s in pl.shrinks)
     # The logical capacity is always the layout's tightest-stage block count.
     if int(tm.get("kv_blocks", 0) or 0) > 0:
         reasons.append("pp_kv_blocks_override")

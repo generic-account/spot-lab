@@ -117,6 +117,33 @@ pub struct PpRoleSpec {
     pub deserialize_bytes_per_s: f64,
     /// The loader retains a local checkpoint after a successful remote load.
     pub retain_checkpoints: bool,
+    /// Prevalidated narrower layouts (pp.md §6.5 "Restart smaller on survivors"),
+    /// strictly decreasing width. Empty unless the policy shrinks.
+    pub shrinks: Vec<PpShrinkSpec>,
+}
+
+/// One prevalidated narrower layout of a PP role: its id and per-stage loads.
+#[derive(Clone, Debug)]
+pub struct PpShrinkSpec {
+    pub layout: LayoutId,
+    pub stages: Vec<WeightLoad>,
+}
+
+impl PpRoleSpec {
+    /// Per-stage loads of `layout` (the planned layout or a shrink layout).
+    pub fn layout_stages(&self, layout: LayoutId) -> Option<&[WeightLoad]> {
+        if layout == self.layout {
+            return Some(&self.stages);
+        }
+        self.shrinks.iter().find(|s| s.layout == layout).map(|s| s.stages.as_slice())
+    }
+
+    /// Every layout of the role with its width, planned first.
+    pub fn layouts(&self) -> Vec<(LayoutId, usize)> {
+        std::iter::once((self.layout, self.stages.len()))
+            .chain(self.shrinks.iter().map(|s| (s.layout, s.stages.len())))
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -159,9 +186,9 @@ pub(super) struct Group {
 
 #[derive(Clone)]
 pub(super) struct PlacementSnapshot {
-    key: ExecutionKey,
+    pub key: ExecutionKey,
     role: Role,
-    layout: LayoutId,
+    pub layout: LayoutId,
     pub members: Vec<ReplicaMember>,
 }
 
@@ -333,7 +360,7 @@ impl Driver {
                 inst.node = Some(node);
                 inst.booted = true;
                 if pp.local_bytes_per_s.is_some() {
-                    inst.pp_checkpoint = Some((pp.layout, slot));
+                    inst.pp_checkpoint.insert((pp.layout, slot));
                 }
                 self.pp.dependencies.insert(id, key);
             }
@@ -480,7 +507,10 @@ impl Driver {
             role: g.role,
             transition,
             state: self.replicas[key.replica.0].view.state,
-            width: g.slots.len(),
+            // The actual P of the execution the event describes (a re-slot changes it).
+            width: worker
+                .and_then(|w| self.pp.history.get(&w))
+                .map_or(g.slots.len(), |s| s.members.len()),
             layout: worker
                 .and_then(|w| self.pp.history.get(&w))
                 .map_or(g.layout, |s| s.layout),
@@ -536,10 +566,13 @@ impl Driver {
         };
         let spec = self.role_spec(plan.role).unwrap();
         let pp = spec.pp.as_ref().unwrap();
-        if target.layout != pp.layout || target.slots.len() != pp.stages.len() {
+        let width = pp.layout_stages(target.layout).ok_or(InvalidPlan)?.len();
+        if target.slots.len() != width {
             return Err(InvalidPlan);
         }
         let existing = match target.target {
+            // Planned fleets and new replicas use the planned shape only.
+            ReplicaTarget::New if target.layout != pp.layout => return Err(InvalidPlan),
             ReplicaTarget::New => None,
             ReplicaTarget::Existing(key) => {
                 self.pp_action_current(key, revision)?;
@@ -552,6 +585,9 @@ impl Driver {
                         && !group.draining)
                 {
                     return Err(Conflict);
+                }
+                if group.layout != target.layout {
+                    return self.validate_pp_relayout(plan, key, spec.instance_type.as_str());
                 }
                 Some((key, group))
             }
@@ -642,6 +678,67 @@ impl Driver {
         market.ok_or(InvalidPlan)
     }
 
+    /// SPOTLAB: PP recovery (pp.md §6.5 "Restart smaller on survivors"). A plan that changes a
+    /// stopped replica's layout (shrink to P' < P, or restore to P) re-slots its members: the
+    /// new engine re-splits the layers, so slot indexes carry no stage identity across it.
+    /// `Use` names a survivor this execution reserved (any old slot) or a booted, unassigned
+    /// standby; `Launch` fills a slot; `KeepReservation` is not meaningful and is rejected.
+    /// Old reservations the plan drops must be booted (they are released, still billed).
+    fn validate_pp_relayout(
+        &self,
+        plan: &PpPlan,
+        key: ExecutionKey,
+        instance_type: &str,
+    ) -> Result<Market, PpActionError> {
+        use PpActionError::*;
+        let group = &self.pp.groups[&key.replica];
+        if self.replicas[key.replica.0].view.state != ReplicaState::Orphaned {
+            return Err(Conflict);
+        }
+        let mut used = BTreeSet::new();
+        for target in &plan.replicas[0].slots {
+            match target {
+                SlotTarget::Vacant => {}
+                SlotTarget::KeepReservation(_) => return Err(InvalidPlan),
+                SlotTarget::Launch(launch) => {
+                    if launch.role != plan.role
+                        || launch.instance_type != instance_type
+                        || launch.standby
+                        || launch.weights_resident
+                        || launch.market != group.market
+                    {
+                        return Err(InvalidPlan);
+                    }
+                }
+                SlotTarget::Use(id) => {
+                    let inst = self
+                        .insts
+                        .get(id)
+                        .filter(|i| i.role == plan.role && i.booted && self.pp_available(*id))
+                        .ok_or(InvalidPlan)?;
+                    if inst.phys.market != group.market {
+                        return Err(InvalidPlan);
+                    }
+                    if !used.insert(*id) || self.pp.dependencies.contains_key(id) {
+                        return Err(Conflict);
+                    }
+                    match self.pp.reservations.get(id) {
+                        Some(r) if r.execution == key => {}
+                        Some(_) => return Err(Conflict),
+                        None if inst.standby => {}
+                        None => return Err(InvalidPlan),
+                    }
+                }
+            }
+        }
+        if group.slots.iter().any(|s| {
+            s.occupant.is_some_and(|id| !used.contains(&id) && !self.insts[&id].booted)
+        }) {
+            return Err(Conflict);
+        }
+        Ok(group.market)
+    }
+
     pub(super) fn apply_pp_plan(
         &mut self,
         id: PpActionId,
@@ -660,6 +757,16 @@ impl Driver {
         };
         let stopped = self.replicas[key.replica.0].view.state == ReplicaState::Orphaned;
         self.pp.groups.get_mut(&key.replica).unwrap().revision += 1;
+        if self.pp.groups[&key.replica].layout != target.layout {
+            // Re-slot (validated): release the old reservations, then reserve per the plan.
+            let group = self.pp.groups.get_mut(&key.replica).unwrap();
+            let old = std::mem::take(&mut group.slots);
+            group.slots = vec![RepairSlot::default(); target.slots.len()];
+            group.layout = target.layout;
+            for id in old.iter().filter_map(|s| s.occupant) {
+                self.pp.reservations.remove(&id);
+            }
+        }
         for (slot, target) in target.slots.into_iter().enumerate() {
             let member = PpMemberKey {
                 execution: key,
@@ -839,7 +946,8 @@ impl Driver {
             };
             if self.pp_current(member.execution) {
                 let g = &self.pp.groups[&member.execution.replica];
-                let slot = &g.slots[member.slot];
+                // A re-slot may have narrowed the plan since this retry was armed.
+                let Some(slot) = g.slots.get(member.slot) else { continue };
                 if slot.retry == Some(token)
                     && slot.occupant.is_none()
                     && (g.authorized || g.draining)
@@ -903,9 +1011,9 @@ impl Driver {
         id: InstanceId,
         stage: Stage,
         pp: Option<PpMemberKey>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<InstanceId>, String> {
         if !self.pp_available(id) {
-            return Ok(());
+            return Ok(None);
         }
         self.tr(|| format!("stage:{}:{stage:?}", id.0));
         match stage {
@@ -921,11 +1029,14 @@ impl Driver {
                     inst.set_state(self.now, LifecycleState::Standby);
                     inst.ready_s = Some(self.now);
                     self.event("ready_join", Some(id), None, json!({ "standby": true }));
+                    // A booted, unassigned standby is ready for a typed slot assignment or a
+                    // `Use` slot: the policy hears `on_ready` after this phase's stages.
+                    return Ok(Some(id));
                 }
             }
             Stage::LoadDone | Stage::InitDone => {
                 let Some(key) = pp.filter(|&key| self.pp_member_current(key, id)) else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 if stage == Stage::LoadDone {
                     self.pp_deserialized(key, id);
@@ -935,7 +1046,7 @@ impl Driver {
             }
             Stage::PromoteDone => return Err("legacy promotion on a PP member".into()),
         }
-        Ok(())
+        Ok(None)
     }
 
     fn pp_deserialized(&mut self, key: PpMemberKey, id: InstanceId) {
@@ -949,7 +1060,7 @@ impl Driver {
         let layout = group.layout;
         let all_loaded = group.slots.iter().all(|s| s.loaded);
         if self.pp_spec(role).retain_checkpoints {
-            self.insts.get_mut(&id).unwrap().pp_checkpoint = Some((layout, key.slot));
+            self.insts.get_mut(&id).unwrap().pp_checkpoint.insert((layout, key.slot));
         }
         if all_loaded {
             let at = self.now + self.pp_spec(role).restart_s;
@@ -1010,17 +1121,20 @@ impl Driver {
         slot.loading = true;
         slot.attached = true;
         slot.physical_gen = Some(gen);
-        let role = group.role;
+        let (role, group_layout) = (group.role, group.layout);
         let layout = self.pp_spec(role);
+        // A survivor reloads locally only from a confirmed checkpoint of this exact stage of
+        // this layout; a re-split (shrink or restore) stage falls back to the remote loader.
         let local_rate = (layout.reload == PpReload::LocalSurvivors
-            && self.insts[&instance].pp_checkpoint == Some((layout.layout, key.slot)))
+            && self.insts[&instance].pp_checkpoint.contains(&(group_layout, key.slot)))
         .then_some(layout.local_bytes_per_s)
         .flatten();
         let source = self.pp.sources.iter().find_map(|(id, keys)| {
             keys.contains(&key)
                 .then(|| IlEndpoint::Node(self.insts[id].node.unwrap()))
         });
-        let plan = layout.stages[key.slot].pp_member_plan(
+        let stages = layout.layout_stages(group_layout).expect("validated plan layout");
+        let plan = stages[key.slot].pp_member_plan(
             &self.insts[&instance],
             key,
             local_rate,

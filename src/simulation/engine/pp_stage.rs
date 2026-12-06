@@ -33,6 +33,18 @@
 //!   only then do its sampled tokens commit and its FIFO slot reopen.
 //!
 //! The receive-side TP all-gather is zero-time (labeled for TP > 1).
+//!
+//! Async V2 (`runner = "async_v2"`, pp.md §3.3 A8): `Q = P + 1`, and every
+//! formation is a scheduler step. The loop schedules again after any
+//! formation, empty or not, while the queue has room and the step executed
+//! or requests remain (vLLM `core.py:750-758`); without requests (or
+//! pending finished/aborted ids, which cost one cleanup step) it forms
+//! nothing. An empty formation with nothing in flight idles unless a running
+//! request only waits for its decode step. V2's sampled-token ring: every
+//! step consumes a slot, so stage 0 starts step `T` only after the latest
+//! unretired step `S <= T − P` retired whose batch carried a needed sampling
+//! row still live at the end of formation `S + P − 1` (zero-time broadcast,
+//! labeled).
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -210,6 +222,13 @@ pub struct PpBatchRecord {
     pub stage_tau: Option<Vec<f64>>,
     /// `(request, attempt, start position, positions)` in batch order.
     pub entries: Vec<(String, u32, u32, u32)>,
+    /// Async V2: the batch's scheduler step (absent under sync V1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<u64>,
+    /// Async V2: the batch (seq) whose retirement stage 0 waits for (the
+    /// sampled-token ring, pp.md §3.3 A8).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ring_dep: Option<u64>,
     /// Per-stage compute intervals, in start order.
     pub computes: Vec<PpComputeRecord>,
     pub hops: Vec<PpHopRecord>,
@@ -246,6 +265,9 @@ pub struct PpPoolMeta {
     pub hop_latency_s: f64,
     pub wire_bytes_per_row: u64,
     pub graph_mode: CudaGraphMode,
+    /// Async V2: the runner (absent under sync V1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runner: Option<String>,
 }
 
 /// The opt-in stage-event trace of every pipelined worker (pp.md §8.3 gate inputs).
@@ -289,6 +311,13 @@ struct Batch {
     /// retirement (`IterationInfo::pp`; write-only).
     compute_log: Vec<(f64, f64)>,
     hop_log: Vec<(f64, f64)>,
+    /// Async V2: the scheduler step that formed this batch (0 under sync).
+    step: u64,
+    /// Async V2: stage 0 starts this batch only after batch `dep` retired.
+    dep: Option<u64>,
+    /// Async V2: a sampling entry was live at the end of formation
+    /// `step + P − 1`, so step `step + P` waits for this batch.
+    ring_live: bool,
 }
 
 /// One PP worker's pipeline.
@@ -422,12 +451,24 @@ impl Engine {
             self.migration_boundary(pool, &[slot]);
         }
         let w = self.topology.pools[pool].worker_mut(slot);
+        let asynch = w.scheduler.pp_is_async();
+        if asynch && !w.scheduler.pp_has_requests() {
+            // A8: vLLM calls `schedule()` only with requests (no step): the
+            // loop consumes its oldest entry or idles.
+            let rejected = w.scheduler.pp_take_rejected();
+            let timings = self.finish_worker_requests(pool, role, now, rejected);
+            self.pp_next_step(pool, slot, false);
+            return timings;
+        }
         let formed = w.scheduler.form_pp_batch(now);
         let mut submitted = false;
         let mut record = None;
         if formed.entries.is_empty() {
+            // A8: a request waiting only for its decode step becomes
+            // eligible by stepping, so the async loop keeps an empty entry.
+            let gated = asynch && w.scheduler.pp_any_step_gated();
             let pipe = w.pp.as_mut().unwrap();
-            if pipe.batches.is_empty() {
+            if pipe.batches.is_empty() && !gated {
                 // Nothing in flight: the loop idles until woken.
                 pipe.slots.clear();
             } else {
@@ -490,6 +531,7 @@ impl Engine {
                     hop_latency_s: pipe.timing.hop_latency_s,
                     wire_bytes_per_row: pipe.timing.wire_bytes_per_row,
                     graph_mode: pipe.timing.graph_mode,
+                    runner: asynch.then(|| "async_v2".to_string()),
                 }
             });
             w.scheduler.submit_pp_batch(&formed.entries, now);
@@ -501,6 +543,18 @@ impl Engine {
             let wire_bytes = pipe.timing.wire_bytes(rows);
             let tau = t / f64::from(stages);
             let taus = pipe.timing.split.stage_times(stages, t);
+            // A8: V2's sampled-token ring. Every step consumes its slot,
+            // zero-row steps included, so stage 0 waits for the latest
+            // unretired step S <= T − P with a live needed row.
+            let dep = if asynch {
+                pipe.batches
+                    .iter()
+                    .filter(|b| b.step + u64::from(stages) <= formed.step && b.ring_live)
+                    .max_by_key(|b| b.step)
+                    .map(|b| b.seq)
+            } else {
+                None
+            };
             if tracing {
                 record = Some((
                     PpBatchRecord {
@@ -516,6 +570,8 @@ impl Engine {
                             .iter()
                             .map(|(_, e)| (e.request_id.clone(), e.attempt, e.start, e.tokens))
                             .collect(),
+                        step: asynch.then_some(formed.step),
+                        ring_dep: dep,
                         computes: Vec::new(),
                         hops: Vec::new(),
                         retire: None,
@@ -538,8 +594,30 @@ impl Engine {
                 trace: None,
                 compute_log: vec![(f64::NAN, f64::NAN); stages as usize],
                 hop_log: vec![(f64::NAN, f64::NAN); stages as usize - 1],
+                step: formed.step,
+                dep,
+                ring_live: false,
             });
             submitted = true;
+        }
+        if asynch && formed.step + 1 > u64::from(stages) {
+            // A8: whether step `formed.step + 1` waits for the batch formed
+            // P − 1 steps ago: frees known by the end of this formation reach
+            // the workers before that step consumes its ring slot.
+            let target = formed.step + 1 - u64::from(stages);
+            let w = self.topology.pools[pool].worker(slot);
+            let live = w
+                .pp
+                .as_ref()
+                .unwrap()
+                .batches
+                .iter()
+                .find(|b| b.step == target)
+                .map(|b| w.scheduler.pp_any_sampler_live(&b.entries));
+            if let Some(live) = live {
+                let pipe = self.pipe_mut(pool, slot).unwrap();
+                pipe.batches.iter_mut().find(|b| b.step == target).unwrap().ring_live = live;
+            }
         }
         if let (Some((rec, arrivals, meta)), Some(trace)) = (record, self.pp_trace.as_mut()) {
             if let Some(meta) = meta {
@@ -567,6 +645,13 @@ impl Engine {
     /// oldest entry is in flight (after a real batch only); else consume
     /// the oldest entry, at once if empty, else block on it.
     fn pp_next_step(&mut self, pool: PoolId, slot: usize, submitted: bool) {
+        let (asynch, has_requests) = match self.pipe(pool, slot) {
+            Some(_) => {
+                let s = &self.topology.pools[pool].worker(slot).scheduler;
+                (s.pp_is_async(), s.pp_has_requests())
+            }
+            None => return,
+        };
         let Some(pipe) = self.pipe_mut(pool, slot) else {
             return;
         };
@@ -574,6 +659,20 @@ impl Engine {
             return; // idle
         }
         let head_in_flight = matches!(pipe.slots.front(), Some(Some(_)));
+        if asynch {
+            // A8 (vLLM `core.py:750-767`): schedule again while the queue has
+            // room and the step executed or requests remain; else consume the
+            // oldest entry.
+            if pipe.slots.len() < pipe.timing.depth && (submitted || has_requests) {
+                self.pp_wake(pool, slot);
+            } else if head_in_flight {
+                pipe.blocked = true;
+            } else {
+                pipe.slots.pop_front();
+                self.pp_wake(pool, slot);
+            }
+            return;
+        }
         if submitted && pipe.slots.len() < pipe.timing.depth && head_in_flight {
             self.pp_wake(pool, slot);
         } else if head_in_flight {
@@ -592,10 +691,17 @@ impl Engine {
         };
         let last = pipe.holder.len() - 1;
         if pipe.holder[0].is_none() {
-            if let Some(b) = pipe.batches.iter_mut().find(|b| b.at == At::Queued) {
-                b.at = At::Ready(0);
-                pipe.holder[0] = Some(b.seq);
-                hops.push(PpStart::Compute { pool, worker: slot, seq: b.seq, stage: 0 });
+            if let Some(i) = pipe.batches.iter().position(|b| b.at == At::Queued) {
+                // A8: the sampled-token ring (async V2 only; sync has no dep).
+                let ready = pipe.batches[i]
+                    .dep
+                    .is_none_or(|d| !pipe.batches.iter().any(|x| x.seq == d));
+                if ready {
+                    let b = &mut pipe.batches[i];
+                    b.at = At::Ready(0);
+                    pipe.holder[0] = Some(b.seq);
+                    hops.push(PpStart::Compute { pool, worker: slot, seq: b.seq, stage: 0 });
+                }
             }
         }
         for b in pipe.batches.iter_mut() {
@@ -771,6 +877,7 @@ impl Engine {
         let now = self.current_time;
         let role = self.topology.role_for_pool(pool);
         let w = self.topology.pools[pool].worker_mut(slot);
+        let asynch = w.scheduler.pp_is_async();
         let mut retired = w.scheduler.retire_pp_batch(&b.entries, now);
         // SPOTLAB: PP package 4. A NIXL prefill replica's tokens are internal.
         Self::pd_strip_prefill_outputs(role, &mut retired);
@@ -814,7 +921,8 @@ impl Engine {
                 num_output,
             })
             .collect::<Vec<RequestProgress>>();
-        // Entries whose request left while the pass was in flight (rare: only then a set).
+        // Entries whose request left while the pass was in flight: cancelled, preempted or, under
+        // async V2, finished before a decode formed after its EOS (wasted). Only then a set.
         let dropped = if progress.len() == b.entries.len() {
             Vec::new()
         } else {
@@ -846,6 +954,7 @@ impl Engine {
             dropped,
             pp: Some(Box::new(PpPassTimes {
                 seq: b.seq,
+                step: asynch.then_some(b.step),
                 taus: b.taus,
                 compute: b.compute_log,
                 hops: b.hop_log,
@@ -938,7 +1047,7 @@ mod tests {
             edit(&mut s);
             let timing = PpTiming {
                 stages: self.stages,
-                depth: self.stages as usize,
+                depth: s.pipeline.queue_depth(self.stages),
                 hop_latency_s: self.hop_latency_s,
                 hop_flow_cap: None,
                 hop_protocol: None,
@@ -1037,6 +1146,59 @@ mod tests {
         let tokens: u32 = out.committed.iter().map(|c| c.tokens).sum();
         assert_eq!(tokens, 4);
         assert!((out.done[0].completion_time - 4.0 * step).abs() < 1e-9);
+    }
+
+    /// pp.md §3.3 A8: under async V2 a lone request's decode is formed P
+    /// steps after its previous sampling entry, before that token returns,
+    /// and stage 0 waits for that batch's retirement (the sampled-token
+    /// ring): TPOT stays `P·τ + (P−1)·x`. With EOS one more decode is formed
+    /// and wasted; with `max_tokens` the skip rule forms none.
+    #[test]
+    fn async_v2_lone_decode_keeps_the_sync_tpot_and_wastes_one_decode_at_eos() {
+        use crate::config::{AsyncStop, PpRunner};
+        let step = 4.0 + 3.0 * 0.25;
+        for (stop, batches) in [(None, 5u32), (Some(AsyncStop::MaxTokens), 4)] {
+            let e_edit = |c: &mut crate::config::SchedulerConfig| {
+                c.pipeline.runner = Some(PpRunner::AsyncV2);
+                c.pipeline.async_stop = stop;
+            };
+            let mut e = Fx::new(4, 1.0, 0.25, 64).engine_with(e_edit);
+            e.enable_pp_trace();
+            e.submit(Request::new("d".into(), 0, 0.0, 64, 4));
+            let mut out = Out::default();
+            run(&mut e, &mut out);
+            assert!(close(&out.retire, &times(1..=batches, step)), "{stop:?}: {:?}", out.retire);
+            let tokens: u32 = out.committed.iter().map(|c| c.tokens).sum();
+            assert_eq!(tokens, 4, "{stop:?}");
+            assert!((out.done[0].completion_time - 4.0 * step).abs() < 1e-9, "{stop:?}");
+            let trace = e.take_pp_trace().unwrap();
+            assert_eq!(trace.pools[&0].queue_depth, 5);
+            assert_eq!(trace.pools[&0].runner.as_deref(), Some("async_v2"));
+            // Steps 1, 5, 9, ...: one decode every P = 4 steps, each formed
+            // while the previous batch is in flight and tied to it by the ring.
+            let steps: Vec<u64> = trace.batches.iter().map(|b| b.step.unwrap()).collect();
+            assert_eq!(steps, (0..u64::from(batches)).map(|k| 1 + 4 * k).collect::<Vec<_>>());
+            for (k, b) in trace.batches.iter().enumerate().skip(1) {
+                assert_eq!(b.ring_dep, Some(k as u64 - 1), "{stop:?}");
+                assert!(b.submit < trace.batches[k - 1].retire.unwrap(), "{stop:?}: formed early");
+            }
+        }
+    }
+
+    /// pp.md §8.3 depth-only sensitivity: sync V1 at `Q = P + 1` keeps sync
+    /// eligibility; the four-chunk fill is unchanged.
+    #[test]
+    fn sync_v1_depth_p_plus_one_keeps_the_four_chunk_fill() {
+        let mut e = Fx::new(4, 1.0, 0.0, 64).engine_with(|c| c.pipeline.queue_depth = Some(5));
+        e.enable_pp_trace();
+        e.submit(Request::new("p".into(), 0, 0.0, 256, 2));
+        let mut out = Out::default();
+        run(&mut e, &mut out);
+        // The decode waits for the prompt's token: retires 4τ after it.
+        assert!(close(&out.retire, &[4.0, 5.0, 6.0, 7.0, 11.0]), "{:?}", out.retire);
+        let trace = e.take_pp_trace().unwrap();
+        assert_eq!(trace.pools[&0].queue_depth, 5);
+        assert!(trace.pools[&0].runner.is_none() && trace.batches.iter().all(|b| b.step.is_none()));
     }
 
     #[test]

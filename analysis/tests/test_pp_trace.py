@@ -82,12 +82,12 @@ def _run_dir(tmp_path, P=2, perturb=None):
     passes, rows, stages = [], [], []
     for k in range(rounds):
         passes.append({"pass": k, "pool": 0, "worker": 0, "start_s": r["submit"][k], "end_s": r["retire"][k],
-                       "entries": len(req[k]), "rows": len(req[k]), "pp_seq": k})
+                       "entries": len(req[k]), "rows": len(req[k]), "pp_seq": k, "pp_step": None})
         for q in req[k]:
             rows.append({"pass": k, "copy": 0, "req_id": f"{q:08d}", "prefill": k < 2, "context_tokens": 128 + k // 2,
                          "num_tokens": 1, "num_output": 1, "dropped": False})
         for s in range(P):
-            stages.append({"pass": k, "stage": s, "tau_s": taus[k][s],
+            stages.append({"pass": k, "stage": s, "stages": P, "tau_s": taus[k][s],
                            "compute_start_s": r["c_start"][k, s], "compute_end_s": r["c_end"][k, s],
                            "hop_start_s": r["h_start"][k, s] if s < P - 1 else np.nan,
                            "hop_end_s": r["h_end"][k, s] if s < P - 1 else np.nan,
@@ -190,4 +190,22 @@ def test_load_run_rejects_entries_not_matching_passes(tmp_path):
     ps.loc[3, "entries"] = 3
     ps.to_parquet(d / PT.PASSES)
     with pytest.raises(ValueError, match="rows per pass"):
+        PT.load_run(d)
+
+
+def test_load_run_refuses_async_and_width_changes(tmp_path):
+    """The replay is sync V1 with one fixed width: an async_v2 run or a re-formed (shrunk) replica is
+    refused, not misreported."""
+    d, _, _ = _run_dir(tmp_path)
+    ps = pd.read_parquet(d / PT.PASSES)
+    ps["pp_step"] = pd.array(range(len(ps)), dtype="UInt64")
+    ps.to_parquet(d / PT.PASSES)
+    with pytest.raises(ValueError, match="async"):
+        PT.load_run(d)
+    (tmp_path / "w").mkdir()
+    d, _, _ = _run_dir(tmp_path / "w")
+    st = pd.read_parquet(d / PT.STAGES)
+    st.loc[st["pass"] >= 20, "stages"] = 1
+    st.to_parquet(d / PT.STAGES)
+    with pytest.raises(ValueError, match="width changed"):
         PT.load_run(d)

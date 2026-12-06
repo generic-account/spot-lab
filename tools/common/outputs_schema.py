@@ -357,6 +357,7 @@ PASSES = [
     Col("entries", "u16", False, "requests", "pass_entries rows of the pass (saturates)"),
     Col("rows", "u32", False, "tokens", "positions computed: sum of the entries' num_tokens (saturates)"),
     Col("pp_seq", "u64", True, "-", "pipelined PP pass: batch submission sequence on the worker; null otherwise"),
+    Col("pp_step", "u64", True, "-", "async V2 PP pass: the scheduler step that formed it (zero-row steps form no pass: gaps); null under sync V1 and otherwise"),
 ]
 
 PASS_ENTRIES = [
@@ -367,12 +368,13 @@ PASS_ENTRIES = [
     Col("context_tokens", "u32", False, "tokens", "positions resident before the pass (prefix KV of a prefill chunk; context of a decode)"),
     Col("num_tokens", "u32", False, "tokens", "positions computed: the prefill chunk or the decode verify width"),
     Col("num_output", "u16", False, "tokens", "output tokens the pass produced for the entry (saturates)"),
-    Col("dropped", "bool", False, "-", "pipelined PP pass: the request was cancelled or preempted while the pass was in flight (computed and priced at submission, num_output 0)"),
+    Col("dropped", "bool", False, "-", "pipelined PP pass: the request left while the pass was in flight (cancelled, preempted, or async V2: finished before a decode formed after its EOS, a wasted row); computed and priced at submission, num_output 0"),
 ]
 
 PP_STAGES = [
     Col("pass", "u64", False, "-", "the retired pipelined PP pass (joins passes.parquet)"),
     Col("stage", "u16", False, "-", "pipeline stage 0..P-1"),
+    Col("stages", "u16", False, "-", "P of the execution that ran the pass (a re-formed replica, e.g. pp_shrink_restart, has its own)"),
     Col("tau_s", "f64", False, "s", "planned compute time of the stage (per-stage split, else T/P)"),
     Col("compute_start_s", "f64", False, "s (abs)", "stage compute start"),
     Col("compute_end_s", "f64", False, "s (abs)", "stage compute end"),

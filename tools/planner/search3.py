@@ -412,6 +412,15 @@ PP_NETWORK_KEYS = ("parallel_streams", "burst_s", "transport_efficiency", "shari
                    "pp_hop_streams")
 
 
+def pp_runner_signature(tm: dict) -> dict:
+    """pp.md §3.3 A8: the runner keys, normalized and only when not the default, so sync V1
+    (explicit or implied; its stop rule unused) keeps the pre-A8 signature and async V2 always
+    names its stop rule."""
+    if tm.get("pp_runner", "sync_v1") == "sync_v1":
+        return {}
+    return {"pp_runner": tm["pp_runner"], "pp_async_stop": tm.get("pp_async_stop", "eos")}
+
+
 def pp_dominance_extra(spec: dict, s: Shape) -> str:
     """The richer PP exact-dominance signature (pp.md §7): the ordered layer/weight/KV layout,
     stage-local TP/EP, the resolved graph mode and capture sizes and batch budgets ([timing],
@@ -425,7 +434,7 @@ def pp_dominance_extra(spec: dict, s: Shape) -> str:
     return canonical_json({
         "layout": pl.signature() if pl is not None else None,
         "stage_tp": s.rc.tp, "stage_ep": s.rc.ep, "pp": s.rc.pp,
-        "timing": {k: tm.get(k, "unresolved") for k in PP_TIMING_KEYS},
+        "timing": {**{k: tm.get(k, "unresolved") for k in PP_TIMING_KEYS}, **pp_runner_signature(tm)},
         "network": {k: nw.get(k, "default") for k in PP_NETWORK_KEYS},
     })
 

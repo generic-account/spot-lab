@@ -68,6 +68,7 @@ struct PassRows {
     entries: Vec<u16>,
     rows: Vec<u32>,
     pp_seq: Vec<Option<u64>>,
+    pp_step: Vec<Option<u64>>,
 }
 
 #[derive(Default)]
@@ -86,6 +87,7 @@ struct EntryRows {
 struct StageRows {
     pass: Vec<u64>,
     stage: Vec<u16>,
+    stages: Vec<u16>,
     tau: Vec<f64>,
     c_start: Vec<f64>,
     c_end: Vec<f64>,
@@ -127,6 +129,7 @@ impl PassSink {
         let rows: u64 = it.progress.iter().chain(&it.dropped).map(|e| u64::from(e.num_tokens)).sum();
         p.rows.push(rows.min(u64::from(u32::MAX)) as u32);
         p.pp_seq.push(it.pp.as_ref().map(|t| t.seq));
+        p.pp_step.push(it.pp.as_ref().and_then(|t| t.step));
         let e = &mut self.entries.1;
         let flagged = it.progress.iter().map(|x| (x, false)).chain(it.dropped.iter().map(|x| (x, true)));
         for (x, dropped) in flagged {
@@ -142,10 +145,12 @@ impl PassSink {
         }
         if let Some(t) = &it.pp {
             let s = &mut self.stages.1;
+            let width = sat16(t.taus.len() as u64);
             for (k, (&tau, &(c0, c1))) in t.taus.iter().zip(&t.compute).enumerate() {
                 let hop = t.hops.get(k);
                 s.pass.push(pass);
                 s.stage.push(sat16(k as u64));
+                s.stages.push(width);
                 s.tau.push(tau);
                 s.c_start.push(c0);
                 s.c_end.push(c1);
@@ -170,6 +175,7 @@ impl PassSink {
             t.u16("entries", r.entries);
             t.u32("rows", r.rows);
             t.u64n("pp_seq", r.pp_seq);
+            t.u64n("pp_step", r.pp_step);
             self.passes.0.put(t)?;
         }
         if all || self.entries.1.pass.len() >= FLUSH {
@@ -190,6 +196,7 @@ impl PassSink {
             let mut t = Table::default();
             t.u64("pass", r.pass);
             t.u16("stage", r.stage);
+            t.u16("stages", r.stages);
             t.f64("tau_s", r.tau);
             t.f64("compute_start_s", r.c_start);
             t.f64("compute_end_s", r.c_end);

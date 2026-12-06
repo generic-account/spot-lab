@@ -784,10 +784,12 @@ tp = { default = [1], "g6e.12xlarge" = [4] }   # P > 1 needs TP = the instance's
 pp = [1, 2, 3, 4]                     # per-role width axis; omitted = [1]; "all" = 1..layer count;
                                       #   or per type, like tp: { default = [1], "g6e.2xlarge" = [5, 6, 7, 8] }
                                       #   (a "default" is required; values are lists or "all"; v3 only)
-policy = ["vllm_restart"]             # the only policy that supports configured PP roles
-pp_detect_s = [0.0]                   # optional vllm_restart axes ([search] or every role's table):
+policy = ["vllm_restart"]             # PP policies: vllm_restart, pp_shrink_restart (pp.md §6.5)
+pp_detect_s = [0.0]                   # optional PP axes ([search] or every role's table):
 pp_restart_s = [60.0]                 #   pp_detect_s, pp_restart_s >= 0; pp_local_reload_gbps > 0;
 pp_reload = ["local_survivors"]       #   pp_reload = "local_survivors" | "remote_all"
+# pp_shrink_grace_s = [0.0]           # pp_shrink_restart only: >= 0 s to wait for a replacement
+# pp_restore = ["drain"]              #   before shrinking; restore "drain" | "restart"
 
 [timing]
 pp_workspace_gb = 2.0                 # per-rank workspace subtracted before KV (pp.md §4) [U];
@@ -939,10 +941,25 @@ weight_bytes_per_rank = [25208997274, 23107650970, 24353158349]   # per stage, r
 kv_bytes_per_block_per_rank = [1769472, 1769472, 1703936]               # per stage
 kv_blocks = 8652                         # = min over stages = [engine].kv_blocks
 
-[policy]                                 # vllm_restart axes when swept
-name = "vllm_restart"
+[[roles.aggregated.pp.shrink]]           # pp_shrink_restart only: each narrower P' that fits one
+stage_layers = [40, 40]                  #   max_seq_len sequence (strictly decreasing widths < P;
+[roles.aggregated.pp.shrink.expect]      #   the planner stops at the first misfit); same inputs as
+kv_heads_per_rank = 8                    #   the parent table, recomputed and checked like it
+kv_head_copies = 1
+weight_bytes_per_rank = [37227208704, 37227208704]
+kv_bytes_per_block_per_rank = [2621440, 2621440]
+kv_blocks = 3901
+
+[policy]                                 # PP policy axes when swept
+name = "vllm_restart"                    # or "pp_shrink_restart" (+ pp_shrink_grace_s, pp_restore)
 pp_restart_s = 60.0
 ```
+
+The shrink entries are optional and appear only on `pp_shrink_restart` candidates, where they are
+run identity (they sit inside `[roles.<role>.pp]`); a shrink table under any other policy is a
+build error. Shrink layout `layout_id` = 100·P′ + role index (the planned layout is the role
+index). The manifest's `components.engine[..].pp.shrink` lists each resolved P′ (stage layers,
+weight bytes, stage KV blocks, queue depth, stage split). The example's numbers are illustrative.
 
 A PP role's `[engine.scheduler]` gains `[engine.scheduler.pipeline]` (`max_num_scheduled_tokens`,
 `cudagraph_mode`, `cudagraph_capture_sizes`, `analytic_traversal_s`, `stage_timing`,
@@ -1489,6 +1506,7 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `entries` | u16 | no | requests | pass_entries rows of the pass (saturates) |
 | `rows` | u32 | no | tokens | positions computed: sum of the entries' num_tokens (saturates) |
 | `pp_seq` | u64 | yes | - | pipelined PP pass: batch submission sequence on the worker; null otherwise |
+| `pp_step` | u64 | yes | - | async V2 PP pass: the scheduler step that formed it (zero-row steps form no pass: gaps); null under sync V1 and otherwise |
 
 **`pass_entries.parquet` (`pass_entries.v1`, `--passes` only): one row per entry of a pass.** Row order: pass non-decreasing, entries in batch order.
 
@@ -1501,7 +1519,7 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `context_tokens` | u32 | no | tokens | positions resident before the pass (prefix KV of a prefill chunk; context of a decode) |
 | `num_tokens` | u32 | no | tokens | positions computed: the prefill chunk or the decode verify width |
 | `num_output` | u16 | no | tokens | output tokens the pass produced for the entry (saturates) |
-| `dropped` | bool | no | - | pipelined PP pass: the request was cancelled or preempted while the pass was in flight (computed and priced at submission, num_output 0) |
+| `dropped` | bool | no | - | pipelined PP pass: the request left while the pass was in flight (cancelled, preempted, or async V2: finished before a decode formed after its EOS, a wasted row); computed and priced at submission, num_output 0 |
 
 **`pp_stages.parquet` (`pp_stages.v1`, `--passes` only): one row per stage of a retired pipelined PP pass.** Row order: (pass, stage) ascending.
 
@@ -1509,6 +1527,7 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 |---|---|---|---|---|
 | `pass` | u64 | no | - | the retired pipelined PP pass (joins passes.parquet) |
 | `stage` | u16 | no | - | pipeline stage 0..P-1 |
+| `stages` | u16 | no | - | P of the execution that ran the pass (a re-formed replica, e.g. pp_shrink_restart, has its own) |
 | `tau_s` | f64 | no | s | planned compute time of the stage (per-stage split, else T/P) |
 | `compute_start_s` | f64 | no | s (abs) | stage compute start |
 | `compute_end_s` | f64 | no | s (abs) | stage compute end |
@@ -1722,6 +1741,18 @@ for repair authorization. PP standbys are nonresident and use typed slot
 assignment. Production CLI widths greater than one await stage timing and
 memory sizing. Driver fixtures inject a resolved layout, timing and KV capacity.
 
+`pp_shrink_restart` (pp.md §6.5, option (c), stock-vLLM restart smaller on survivors; not
+SpotServe) accepts the same keys plus `pp_shrink_grace_s` (≥ 0, default 0) and `pp_restore`
+(`"drain"` default | `"restart"`); both are rejected under other policies and enter run identity
+(`candidate.pp_shrink`). On a member loss it launches each replacement as an owned nonresident
+standby. If a prevalidated P′ = survivors layout exists and no replacement booted within the
+grace, it re-forms the replica on the survivors at P′ (reload + coordinated init; KV lost,
+replay). When the standbys have booted, it restores P by the same path (drain or immediate
+restart, then reload + init). Without a feasible P′ it behaves exactly as `vllm_restart`.
+`pp_replica_events.p` and `layout_id` are the actual layout of each execution, and
+`summary.pp.serving_replica_s_by_p` gains the P′ entries (time degraded). Stage checkpoints are
+per (layout, slot), so `local_survivors` never reuses a survivor's checkpoint for a re-split stage.
+
 #### 6.7.9 Per-pass tables (`--passes`)
 
 `spotlab-run --passes` adds three tables at any level: every engine pass of every pool (PP and P = 1)
@@ -1745,6 +1776,15 @@ The columns are in the generated tables of §6.7.2. `passes` has one row per pas
 per entry (request, prefill flag, context, tokens computed, outputs, `dropped`). `pp_stages` has P
 rows per retired pipelined PP pass (planned `tau_s`, compute and outbound hop times, `wire_bytes`)
 and is empty when no pool is pipelined. All three join on `pass`.
+
+- **Async V2** (`runner = "async_v2"`). `passes.pp_step` is the scheduler step that formed the pass.
+  Zero-row steps (empty and cleanup formations) form no batch and have no rows, so they are the
+  gaps in a worker's `pp_step` sequence. A decode formed after its request's EOS (the async stop
+  rule's wasted row) retires with its request gone, as a `dropped` entry.
+- **Width.** `pp_stages.stages` is the P of the execution that ran the pass. A replica re-formed at
+  another width (`pp_shrink_restart`) has a new execution, with its own width.
+- **Pass replay** (`analysis/pp_trace.py`). It covers one fixed-width sync V1 execution, and refuses
+  async V2 runs and width changes with an error rather than misreporting them.
 
 **Size.** Measured on a 13 h Llama-3.1-70B BF16 fleet run: p5 TP4 × 6 replicas, P = 1, Mooncake
 workload, `standard` level. About 546k passes per hour (91k per replica-hour) with 7.6 entries each.

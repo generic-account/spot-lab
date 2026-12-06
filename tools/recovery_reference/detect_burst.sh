@@ -28,7 +28,7 @@ Z="$OUT/zero"
 mkdir -p "$Z"
 # No pipe: a failed launch must reach zero_rc (a piped loop runs in a subshell).
 zero_rc=0
-for n in s3_kill0_drain s3rr_kill0_drain s4rr_corr2_kill0 s8_post_window_refund; do
+for n in s3_kill0_drain s3rr_kill0_drain s3rrt_kill0_at_arrival s4rr_corr2_kill0 s8_post_window_refund; do
   "$PY" -c "from pathlib import Path; from tools.recovery_reference.compare import detect_variant, FIX; detect_variant(FIX / '$n.toml', 0.0, Path('$Z'))" \
     || { echo "FAIL variant $n"; zero_rc=1; }
   bin/spotlab-run --outputs full "tools/recovery_reference/fixtures/$n.toml" "$Z/$n.a" > /dev/null 2>&1 \

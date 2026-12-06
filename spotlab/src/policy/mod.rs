@@ -13,7 +13,9 @@ pub mod hybrid;
 pub mod migrate;
 mod opf;
 mod pp_restart;
+mod pp_shrink;
 pub use pp_restart::VllmRestart;
+pub use pp_shrink::{PpRestore, PpShrinkRestart, ShrinkParams};
 pub use hybrid::{Hybrid, HybridKind};
 pub use migrate::{MigrateAll, MigrateParams, OutputSurvival, PolicyInputs};
 pub use opf::OverprovisionFallback;
@@ -106,6 +108,8 @@ pub struct PolicyParams {
     pub migrate: MigrateParams,
     /// `overprovision_fallback` (availability.md §3.5.3).
     pub opf: OpfParams,
+    /// `pp_shrink_restart` (pp.md §6.5 "Restart smaller on survivors").
+    pub shrink: ShrinkParams,
 }
 
 /// Builds a policy by its experiment name. `replace_at` applies to `drain`, `replay`, the
@@ -119,6 +123,7 @@ pub fn by_name(
     let r = params.replace_at;
     match (name, r) {
         ("vllm_restart", r) => Ok(Box::new(VllmRestart::new(r.unwrap_or_default()))),
+        ("pp_shrink_restart", r) => Ok(Box::new(PpShrinkRestart::new(r.unwrap_or_default(), params.shrink))),
         ("drain", r) => Ok(Box::new(Drain::new(r.unwrap_or_default()))),
         ("replay", r) => Ok(Box::new(Replay::new(r.unwrap_or_default()))),
         ("migrate_all", r) => Ok(Box::new(MigrateAll::new(
@@ -146,6 +151,17 @@ pub fn by_name(
         }
         _ => Err(format!("unknown policy {name:?}")),
     }
+}
+
+/// Whether policy `name` supports configured PP roles (pp.md §6.4–§6.5).
+pub fn supports_pp(name: &str) -> bool {
+    matches!(name, "vllm_restart" | "pp_shrink_restart")
+}
+
+/// Whether policy `name` restarts PP replicas smaller on survivors (it alone reads
+/// `[[roles.<role>.pp.shrink]]` layouts).
+pub fn shrinks(name: &str) -> bool {
+    name == "pp_shrink_restart"
 }
 
 /// Whether policy `name` migrates decode requests (the driver then configures IL's migration
