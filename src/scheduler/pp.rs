@@ -222,6 +222,24 @@ impl Scheduler {
         self.pp_mark_freed();
     }
 
+    /// SPOTLAB: detection delay (arch §8.9). Forget every in-flight entry
+    /// and async V2 placeholder (the worker was killed); the stage count
+    /// stays.
+    pub(crate) fn pp_reset(&mut self) {
+        if let Some(pp) = self.pp.as_mut() {
+            *pp = PpState { stages: pp.stages, ..PpState::default() };
+        }
+    }
+
+    /// Async V2 placeholders and in-flight entries outstanding, summed over
+    /// request attempts (tests).
+    #[cfg(test)]
+    pub(crate) fn pp_outstanding(&self) -> (u32, u32) {
+        self.pp.as_ref().map_or((0, 0), |pp| {
+            (pp.asynch.values().map(|a| a.placeholders).sum(), pp.inflight.values().sum())
+        })
+    }
+
     /// Requests refused at submission, taken without forming a batch.
     pub(crate) fn pp_take_rejected(&mut self) -> Vec<Request> {
         std::mem::take(&mut self.rejected)

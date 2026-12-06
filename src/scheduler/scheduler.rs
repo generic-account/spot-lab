@@ -1840,6 +1840,24 @@ impl Scheduler {
         out
     }
 
+    /// SPOTLAB: detection delay (arch §8.9). After [`Self::take_all_requests`]
+    /// on a killed worker that stays routable until detection: drop what
+    /// still holds KV or batch state here (migration shells, hand-off pins,
+    /// prefetches, PP in-flight and async V2 state) and let a private HBM's
+    /// blocks go. Counters (preemptions, prefix-cache and HBM statistics)
+    /// stay for the removal report.
+    pub(crate) fn tear_down_after_kill(&mut self) {
+        self.inbound.clear();
+        self.handoff_pins.clear();
+        self.prefetch_plans.clear();
+        self.prefetches.clear();
+        self.pending_prefetch_storage.clear();
+        self.spare_batch.clear();
+        self.gated = false;
+        self.pp_reset();
+        self.kv_cache_manager.release_private_hbm();
+    }
+
     /// SPOTLAB: patch 10. Which queue holds `request_id` here, if any.
     pub(crate) fn locate(&self, request_id: &str) -> Option<Held> {
         let is = |r: &Request| r.request_id == request_id;
