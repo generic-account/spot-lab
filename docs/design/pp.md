@@ -1,6 +1,6 @@
 # Design: multi-instance replicas with pipeline parallelism (PP)
 
-**Draft v6**. §3 adopts stage-event timing (arch.md §8.8, Option B). §6 specifies patch 9 and its driver integration. [First review](reviews/pp-v2-review1.md), [second review](reviews/pp-v3-review2.md), [third review](reviews/pp-v4-review3.md), [fourth review](reviews/pp-v5-review4.md).
+**Status (2026-12-06): implemented design.** §9 is the decision log, with every owner decision and review amendment since v6; where §9 and an earlier section differ, §9 wins. Built: multi-instance replicas, stage-event timing, the sync V1 and async V2 runners, NIXL P/D with PP prefill, PP→PP KV transport, recovery options (a), (b) and (c), detection delay, per-pass tables and the planner axis. See arch.md §8.8 for the summary. Text below dates from **Draft v6**. §3 adopts stage-event timing (arch.md §8.8, Option B). §6 specifies patch 9 and its driver integration. [First review](reviews/pp-v2-review1.md), [second review](reviews/pp-v3-review2.md), [third review](reviews/pp-v4-review3.md), [fourth review](reviews/pp-v5-review4.md).
 
 ## 1. Goal and scope
 

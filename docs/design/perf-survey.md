@@ -2,7 +2,7 @@
 
 Status: survey only, no code changed. Base: `a5ca97f` (origin/main, 2026-12-05). Author: perf-survey agent.
 
-This survey supports the two performance-engineering rounds in HANDOFF.md §1a:
+This survey supports the two performance-engineering rounds in HANDOFF.md §3 (item 3):
 1. **Round 1:** behaviour-preserving speedups. Outputs stay byte-identical, guarded by `tools/goldens/pp1_reference.py check` and `spotlab/tests/golden.rs`.
 2. **Round 2:** sweep efficiency. It may change *what runs*, never *what a run computes*.
 

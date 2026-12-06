@@ -1,6 +1,6 @@
 # Run outputs v1: record once, analyse many times (design, rev. 2)
 
-Status: **design, not implemented.**
+Status (2026-12-06): **implemented** (outputs.v1 at `minimal`, `standard` and `full`; outputs.v2 for configured PP roles; per-pass tables with `--passes`). Code: `spotlab/src/driver/{observe,outputs,passes}.rs`, `tools/planner/outputs.py`, `analysis/outputs.py`. This document is the rationale, still at rev. 2 and not revised for what shipped.
 - **Interfaces are frozen in `docs/schemas.md` §6.7** (source of truth: `tools/common/outputs_schema.py`); where this rationale doc and §6.7 differ, §6.7 wins (e.g. `ts_fleet.committed_tokens`, cost attribution `final_bill_split.v1`, no `rec_arrival_s`, the exact `outputs.json` keys).
 - **Rev. 2** answers the adversarial review of `c7dba36`. The responses are in Appendix A.
 - It also folds in the F1 research brief ("Data flexibility"; recommendations 3, 4 and 7).
