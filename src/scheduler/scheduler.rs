@@ -1,18 +1,36 @@
-use super::{decision::ScheduleDecision, decision::ScheduledSeq, policy::SchedulingPolicy};
-use crate::config::{
-    AdmissionRule, LoadOverlap, PrefetchPolicy, PromoteFill, SchedulerConfig, SourcePolicy,
-    StoragePrefetchPolicy,
+use super::batch_types::{
+    BatchEntry, EntryOutcome, EntrySpec, FormOptions, FormedBatch, InflightState, ReqKey,
+    RetiredBatch, SpecCommit,
 };
+use super::{decision::ScheduledSeq, policy::SchedulingPolicy};
+use crate::config::{
+    AdmissionRule, AsyncStop, LoadOverlap, PpRunner, PrefetchPolicy, PromoteFill,
+    SchedulerConfig, SourcePolicy, StoragePrefetchPolicy,
+};
+use std::sync::Arc;
 use crate::kv_cache::manager::StageStart;
 use crate::kv_cache::{KVCacheManager, PrefixCacheLookup};
 use crate::request::Request;
 use ordered_float::OrderedFloat;
 use std::collections::VecDeque;
 
+// CONV-DELETE: the old engine's PP batch path (oracle for the equivalence
+// harness). Delete this block, `pp.rs`, `legacy_compat.rs` and
+// `equivalence_tests.rs` at integration.
 // SPOTLAB: PP (docs/design/pp.md §3.2).
 #[path = "pp.rs"]
 mod pp;
 pub use pp::{PpEntry, PpEntryOutcome, PpFormed, PpRetired};
+#[path = "legacy_compat.rs"]
+mod legacy_compat;
+#[cfg(test)]
+#[path = "equivalence_tests.rs"]
+mod equivalence_tests;
+// CONV-DELETE end
+
+#[cfg(test)]
+#[path = "batch_tests.rs"]
+mod batch_tests;
 
 /// What became of a request offered to the staged-read path. Every arm
 /// that hands the request back must change some admission input before the
@@ -111,7 +129,19 @@ pub struct Scheduler {
 
     /// A spent batch handed back by [`Self::recycle_batch`], reused by the
     /// next pass so a steady decode loop does not allocate one per step.
+    // CONV-DELETE (legacy `schedule_step` only).
     spare_batch: Vec<ScheduledSeq>,
+
+    /// Convergence §2(a). Last `ReqKey` interned here (keys start at 1;
+    /// `ReqKey(0)` means "not interned on this scheduler").
+    next_key: u32,
+    /// Async V2: scheduler steps formed so far (vLLM `current_step`).
+    step: u64,
+    /// Async V2: finished, aborted or handed-off ids not yet carried by a
+    /// schedule (vLLM `finished_req_ids`; [`Self::has_requests`] counts them).
+    pending_free: bool,
+    /// Pipeline depth `P` of the last formation (the async V2 stagger).
+    stages: u32,
 
     /// SPOTLAB: patch 8. Reservation shells of decode migrations inbound
     /// to this worker (id `mig:{req}`): they hold the KV blocks the
@@ -145,6 +175,28 @@ pub struct Scheduler {
     prefill_cap: u32,
 }
 
+/// Which running requests a running pass of [`Scheduler::form_batch`]
+/// serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunningRows {
+    /// Every running request (mixed prefill and decode batches).
+    All,
+    /// Only requests still computing their prompt.
+    Prefill,
+    /// Only requests past their prompt.
+    Decode,
+}
+
+impl RunningRows {
+    fn takes(self, request: &Request) -> bool {
+        match self {
+            RunningRows::All => true,
+            RunningRows::Prefill => request.is_prefill(),
+            RunningRows::Decode => !request.is_prefill(),
+        }
+    }
+}
+
 /// `(request, from, tokens) -> seconds`.
 pub type RecomputeFn = Box<dyn Fn(&Request, u32, u32) -> f64 + Send + Sync>;
 
@@ -159,26 +211,6 @@ pub enum StepPlan {
     Decode,
 }
 
-/// Which running requests a Phase 1 pass of [`Scheduler::schedule`] serves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RunningPass {
-    /// Every running request (mixed prefill and decode batches).
-    All,
-    /// Only requests still computing their prompt.
-    Prefill,
-    /// Only requests past their prompt.
-    Decode,
-}
-
-impl RunningPass {
-    fn takes(self, request: &Request) -> bool {
-        match self {
-            RunningPass::All => true,
-            RunningPass::Prefill => request.is_prefill(),
-            RunningPass::Decode => !request.is_prefill(),
-        }
-    }
-}
 
 impl Scheduler {
     pub fn new(config: SchedulerConfig, kv_cache_manager: KVCacheManager) -> Self {
@@ -211,6 +243,10 @@ impl Scheduler {
             spec_lookahead: 0,
             pp: None,
             prefill_cap: u32::MAX,
+            next_key: 0,
+            step: 0,
+            pending_free: false,
+            stages: 1,
         }
     }
 
@@ -219,38 +255,6 @@ impl Scheduler {
     pub fn set_speculation(&mut self, nextn: u32, lookahead: u32) {
         self.spec_nextn = nextn;
         self.spec_lookahead = if nextn > 0 { lookahead } else { 0 };
-    }
-
-    /// SPOTLAB: patch 16 (spec). Whether `request`, admitted from
-    /// `waiting` with `computed` positions resident after cache hits, is
-    /// padded to `1 + nextn` positions with no valid draft (vLLM 0.32 /
-    /// AISim `plan_mtp_work`): exactly one known token left, no prefill
-    /// scheduled yet this pass, and something already scheduled or
-    /// computed.
-    fn spec_pads(
-        &self,
-        request: &Request,
-        computed: u32,
-        decision: &ScheduleDecision,
-        running_scheduled: bool,
-    ) -> bool {
-        self.spec_nextn > 0
-            && Self::known_tokens(request).saturating_sub(computed) == 1
-            && (computed > 0 || running_scheduled)
-            && !decision.batch.iter().any(|s| {
-                let r = &self.running[s.idx];
-                r.num_computed_tokens < r.num_prompt_tokens
-            })
-    }
-
-    /// SPOTLAB: patch 16 (spec). Record what `running[idx]`'s pass computes
-    /// past its known sequence: `extra` positions, of which `valid` are
-    /// drafts verification may accept.
-    fn set_spec_work(&mut self, idx: usize, extra: u32, valid: u32) {
-        let r = &mut self.running[idx];
-        r.spec_extra = extra;
-        r.spec_valid_drafts = valid;
-        r.spec_pad = false;
     }
 
     /// Set the prefetch policy.
@@ -648,32 +652,214 @@ impl Scheduler {
         }
     }
 
-    /// Main scheduling function, called once per iteration.
-    pub fn schedule(&mut self, current_time: f64) -> ScheduleDecision {
-        self.schedule_step(current_time, StepPlan::Auto)
+    // ---- Convergence §2(a): one batch path at every pipeline depth ----
+    //
+    // `form_batch` → (caller prices) → `submit_batch` → … → `retire_batch`,
+    // with up to `Q` submitted batches in flight (vLLM V1
+    // `step_with_batch_queue`: `Q = 1` sync P = 1, `Q = 2` async P = 1,
+    // `Q = P` sync PP, `Q = P + 1` async V2). Decisions fixed by the lead:
+    //
+    // * Commit at retirement: `form_batch` leaves `num_computed_tokens`
+    //   alone, `submit_batch` advances the scheduled frontier and the
+    //   in-flight counters, `retire_batch` commits outputs, first-token
+    //   time, the length stop, prefill completion and async output-arrival
+    //   caching, and reaps.
+    // * One admission path. Its in-flight rules (skip a request whose
+    //   scheduled frontier reached its known tokens + placeholders, stale
+    //   epochs, async placeholders/stagger, skip waiting requests with
+    //   stale output in flight) are no-ops when nothing is in flight, so at
+    //   sync P = 1 (Q = 1) a formation equals the legacy `schedule_step`.
+    // * Row lengths: a pipelined or async formation (`P > 1` or async V2)
+    //   schedules every known token past the frontier (vLLM
+    //   `num_tokens_with_spec + placeholders − num_computed`), capping every
+    //   row at the long-prefill threshold and the batch at
+    //   `max_num_scheduled_tokens`; sync P = 1 keeps the legacy pass rule
+    //   (prefill to `prefill_len`, then `1 + draft` decode rows). They
+    //   differ only for a request carrying outputs without a resume flag (a
+    //   resubmission after a lost worker), which the pass path prefills one
+    //   row short and then decodes. Kept for P = 1 golden stability.
+
+    /// Whether this scheduler runs the async V2 runner (config
+    /// `pipeline.runner = "async_v2"`, any P).
+    pub(crate) fn is_async_v2(&self) -> bool {
+        self.config.pipeline.runner() == PpRunner::AsyncV2
     }
 
-    /// [`Self::schedule`] with the step's kind fixed by the caller, as a
-    /// DP-attention replica fixes it for all its ranks: `Prefill` gives the
-    /// running chunked prompts their next chunk and admits waiting requests
-    /// only if `admit`; `Decode` advances only requests past their prompt.
-    pub fn schedule_step(&mut self, current_time: f64, plan: StepPlan) -> ScheduleDecision {
-        // Promote any pending KV transfers whose deadline has passed; their
-        // KV is now resident in HBM and they can be scheduled normally.
-        self.promote_finished_transfers(current_time);
+    /// Give `r` a fresh attempt identity on this scheduler (a new `ReqKey`,
+    /// nothing in flight) and refresh its shared id.
+    fn intern(&mut self, r: &mut Request) {
+        self.next_key += 1;
+        r.inflight = InflightState {
+            key: ReqKey(self.next_key),
+            ..InflightState::default()
+        };
+        if *r.rid != *r.request_id {
+            r.rid = Arc::from(r.request_id.as_str());
+        }
+    }
+
+    /// Requests that reached a queue without [`Self::add_request_at`] or
+    /// [`Self::readmit_running`] (tests, legacy paths) are interned lazily.
+    fn ensure_interned(&mut self, idx: usize) {
+        if self.running[idx].inflight.key.0 == 0 {
+            let mut r = std::mem::replace(
+                &mut self.running[idx],
+                Request::new(String::new(), 0, 0.0, 0, 1),
+            );
+            self.intern(&mut r);
+            self.running[idx] = r;
+        }
+    }
+
+    /// Positions `r` (scheduled frontier `computed`) may compute in this
+    /// formation, for a running row (see the row-length note above).
+    fn row_tokens(&self, r: &Request, computed: u32, budget: u32, pipelined: bool, asynch: bool) -> u32 {
+        let ph = u32::from(r.inflight.placeholders);
+        if pipelined {
+            if r.is_finished() {
+                return 0;
+            }
+            let n = (Self::known_tokens(r) + ph).saturating_sub(computed);
+            // Async V2 clips at `max_model_len − 1` (vLLM scheduler.py:714-721).
+            let n = match self.config.max_model_len {
+                Some(m) if asynch => n.min(m.saturating_sub(computed + 1)),
+                _ => n,
+            };
+            return n.min(budget).min(self.prefill_cap);
+        }
+        // In-flight rule (sync scheduling): a request waits for the token
+        // its in-flight entry samples. Never true at Q = 1.
+        if r.inflight.entries > 0 && computed >= Self::known_tokens(r) + ph {
+            return 0;
+        }
+        self.tokens_to_schedule_from(r, computed, budget)
+    }
+
+    /// Async V2 running-pass skips (vLLM `scheduler.py:660-684`): the length
+    /// skip once the in-flight decode yields the cap's last token (either
+    /// stop mode), and the decode stagger.
+    fn async_skip(&self, r: &Request, step: u64) -> bool {
+        let ph = u64::from(r.inflight.placeholders);
+        if ph > 0
+            && (u64::from(r.num_computed_tokens) + 2).saturating_sub(ph)
+                >= u64::from(r.num_prompt_tokens).saturating_add(self.async_cap(r))
+        {
+            return true;
+        }
+        step < r.inflight.next_eligible_step
+    }
+
+    /// The batch entry for `r`'s `tokens` positions from its scheduled
+    /// frontier.
+    fn make_entry(&self, r: &Request, tokens: u32, spec: EntrySpec, asynch: bool) -> BatchEntry {
+        let prefill = r.is_prefill();
+        let ph = u32::from(r.inflight.placeholders);
+        let samples = r.num_computed_tokens + tokens - spec.extra >= Self::known_tokens(r) + ph;
+        // A8 need-sampled mask (vLLM pp_utils.py:38-52): a final prefill row
+        // whose one token reaches the length cap is not read back. A NIXL
+        // prefill call's sampling row is its last known token, whose one
+        // token is its cap's last.
+        let last_row = match r.pd_base {
+            Some(_) => Self::known_tokens(r),
+            None => r.prefill_len(),
+        };
+        let needed = samples
+            && !(asynch
+                && (prefill || r.pd_base.is_some())
+                && u64::from(last_row) + 1
+                    >= u64::from(r.num_prompt_tokens).saturating_add(self.async_cap(r)));
+        BatchEntry {
+            rank: 0,
+            key: r.inflight.key,
+            request_id: Arc::clone(&r.rid),
+            attempt: r.submission_attempt,
+            start: r.num_computed_tokens,
+            tokens,
+            prefill,
+            samples,
+            needed,
+            epoch: r.inflight.preempt_epoch,
+            spec,
+        }
+    }
+
+    /// The waiting request to admit next: the policy's pick, skipping
+    /// preempted requests whose stale output is still in flight (pp.md §3.3
+    /// A3). With such a request queued, FCFS/priority take the first
+    /// drained one in queue order; other policies wait for the drain.
+    fn next_waiting(&self) -> Option<usize> {
+        if self.waiting.is_empty() {
+            return None;
+        }
+        if !self.waiting.iter().any(|r| r.inflight.entries > 0) {
+            return Some(self.select_next_waiting_request());
+        }
+        let first = self.waiting.iter().position(|r| r.inflight.entries == 0)?;
+        match self.policy {
+            SchedulingPolicy::FCFS | SchedulingPolicy::Priority => Some(first),
+            _ => None,
+        }
+    }
+
+    /// Whether `request`, admitted from `waiting` with `computed` positions
+    /// resident after cache hits, is padded to `1 + nextn` positions with no
+    /// valid draft (vLLM 0.32 / AISim `plan_mtp_work`; SPOTLAB patch 16).
+    fn spec_pads_in(&self, request: &Request, computed: u32, formed: &FormedBatch, running_scheduled: bool) -> bool {
+        self.spec_nextn > 0
+            && Self::known_tokens(request).saturating_sub(computed) == 1
+            && (computed > 0 || running_scheduled)
+            && !formed.entries.iter().any(|(idx, _)| {
+                let r = &self.running[*idx];
+                r.num_computed_tokens < r.num_prompt_tokens
+            })
+    }
+
+    /// Collect landed tier/storage promotions, run preemption and
+    /// admission, allocate KV blocks and publish boundary states for the
+    /// next batch. Leaves `num_computed_tokens` unchanged so the caller can
+    /// price the batch from the requests as they stand; then
+    /// [`Self::submit_batch`].
+    ///
+    /// `FormedBatch::rejected` carries the prompts refused at submission
+    /// and (defensively) any finished request not reaped at retirement
+    /// (normally none): both complete now.
+    pub(crate) fn form_batch(&mut self, current_time: f64, opts: FormOptions) -> FormedBatch {
+        let stages = opts.stages.max(1);
+        self.stages = stages;
+        let asynch = opts.async_v2;
+        let pipelined = stages > 1 || asynch;
+        let mut out = FormedBatch::default();
+        // The pass path collects landed promotions every pass; a pipeline
+        // (no tiers at P > 1) only when it has tier work.
+        if !pipelined
+            || !self.pending_transfers.is_empty()
+            || !self.pending_storage.is_empty()
+            || !self.prefetches.is_empty()
+        {
+            self.promote_finished_transfers(current_time);
+        }
         // SPOTLAB: patch 13. Boundary state checkpoints published by the
         // previous step become visible to this step's lookups.
         self.kv_cache_manager.begin_step();
-
-        let mut decision = ScheduleDecision {
-            batch: std::mem::take(&mut self.spare_batch),
-            ..ScheduleDecision::default()
+        out.rejected.append(&mut self.rejected);
+        self.reap_finished(current_time, &mut out.rejected);
+        if asynch {
+            // Every formation is one scheduler step (A8); it carries the
+            // finished/aborted ids (cleanup step).
+            self.step += 1;
+            out.step = self.step;
+            self.pending_free = false;
+        }
+        let batched = self.config.max_num_batched_tokens;
+        let mut token_budget = if pipelined {
+            self.config
+                .pipeline
+                .max_num_scheduled_tokens
+                .unwrap_or(batched)
+                .min(batched)
+        } else {
+            batched
         };
-        let mut token_budget = self.config.max_num_batched_tokens;
-        decision.completed.append(&mut self.rejected);
-
-        // Phase 0: free finished requests' blocks before any new allocation.
-        self.reap_finished(current_time, &mut decision.completed);
         // SPOTLAB: vLLM 0.32 applies the long-prefill threshold only when
         // there is someone to starve (legacy gate L3).
         self.prefill_cap = if self.config.enable_chunked_prefill {
@@ -681,36 +867,31 @@ impl Scheduler {
         } else {
             u32::MAX
         };
-
-        // Prefetches due now start before admission competes for the
-        // free blocks they land in.
+        // Prefetches due now start before admission competes for the free
+        // blocks they land in.
         self.fire_due_prefetches(current_time);
 
-        // Phase 1: schedule RUNNING requests, preempting under KV pressure.
-        // Without mixed batches (SGLang) this pass forms a prefill step: the
-        // running chunked prompts now, admissions below; decodes wait.
+        // Running requests first. Without mixed batches (SGLang) this pass
+        // forms a prefill step: the running chunked prompts now, admissions
+        // below; decodes wait.
         let alternate = !self.config.mix_prefill_with_decode;
-        let pass = match plan {
-            StepPlan::Auto if alternate => RunningPass::Prefill,
-            StepPlan::Auto => RunningPass::All,
-            StepPlan::Prefill { .. } => RunningPass::Prefill,
-            StepPlan::Decode => RunningPass::Decode,
+        let rows = match opts.plan {
+            StepPlan::Auto if alternate => RunningRows::Prefill,
+            StepPlan::Auto => RunningRows::All,
+            StepPlan::Prefill { .. } => RunningRows::Prefill,
+            StepPlan::Decode => RunningRows::Decode,
         };
-        self.schedule_running(current_time, &mut decision, &mut token_budget, pass);
-        // SPOTLAB: patch 16 (spec). Whether a running request is scheduled
-        // (padding of a waiting request needs one, or computed positions).
-        let running_scheduled = !decision.batch.is_empty();
-        let admit = match plan {
+        self.form_running(current_time, &mut out, &mut token_budget, rows, pipelined, asynch);
+        let running_scheduled = !out.entries.is_empty();
+        let admit = match opts.plan {
             StepPlan::Auto => true,
             StepPlan::Prefill { admit } => admit,
             StepPlan::Decode => false,
         };
 
-        // HiCache best-effort storage prefetching runs only while the request
-        // is genuinely queued. Once an admission slot and token budget exist,
-        // stop its unfinished stage and let the normal lookup use whatever
-        // closer prefix has already landed.
-        if decision.num_preempted == 0
+        // HiCache best-effort storage prefetching runs only while the
+        // request is genuinely queued (see the legacy pass path).
+        if out.preempted == 0
             && token_budget > 0
             && self.seqs_held() < self.config.max_num_seqs as usize
             && matches!(self.storage_prefetch, StoragePrefetchPolicy::BestEffort {})
@@ -724,9 +905,7 @@ impl Scheduler {
             self.waiting.push_front(request);
         }
 
-        // Balance-set hysteresis: cross into the held state at the high
-        // watermark, leave it only once the running working set drains below
-        // the low watermark. Evaluated once per pass, before admission.
+        // Balance-set hysteresis, once per pass before admission.
         if let Some(bs) = self.config.balance_set {
             let cap = self.kv_cache_manager.total_blocks() as f64;
             let committed = self.committed_working_set_blocks() as f64;
@@ -737,334 +916,264 @@ impl Scheduler {
             }
         }
 
-        // Phase 2: admit WAITING requests (only if nothing was preempted:
-        // preemption means KV is full, so admitting would just be preempted
-        // again).
-        if admit && decision.num_preempted == 0 {
-            while !self.waiting.is_empty() && token_budget > 0 {
-                if self.seqs_held() >= self.config.max_num_seqs as usize {
+        // Admit waiting requests, unless something was preempted (KV is
+        // full: an admission would just be preempted again).
+        if admit && out.preempted == 0 {
+            self.form_admissions(current_time, &mut out, &mut token_budget, running_scheduled, pipelined, asynch);
+        }
+
+        // No prefill could be formed: this step decodes.
+        if opts.plan == StepPlan::Auto && alternate && out.entries.is_empty() {
+            self.form_running(current_time, &mut out, &mut token_budget, RunningRows::Decode, pipelined, asynch);
+        }
+        out
+    }
+
+    /// The running rows of [`Self::form_batch`]: give the running requests
+    /// `rows` selects their next positions, preempting under KV pressure.
+    fn form_running(
+        &mut self,
+        current_time: f64,
+        out: &mut FormedBatch,
+        token_budget: &mut u32,
+        rows: RunningRows,
+        pipelined: bool,
+        asynch: bool,
+    ) {
+        let mut idx = 0;
+        while idx < self.running.len() && *token_budget > 0 {
+            if !rows.takes(&self.running[idx]) {
+                idx += 1;
+                continue;
+            }
+            // SPOTLAB: A4 / L2. Hash the request's newly full output blocks.
+            Self::extend_output_hashes(&self.config, &self.kv_cache_manager, &mut self.running[idx]);
+            if asynch && self.async_skip(&self.running[idx], out.step) {
+                idx += 1;
+                continue;
+            }
+            // SPOTLAB: patch 16 (spec). A migrated request lands straight in
+            // `running` flagged `spec_pad`: its first decode pass is padded
+            // to `1 + nextn` positions, no valid draft, when the budget
+            // allows it.
+            let r = &self.running[idx];
+            let landing_pad = !pipelined
+                && self.spec_nextn > 0
+                && r.spec_pad
+                && !r.is_prefill()
+                && Self::known_tokens(r).saturating_sub(r.num_computed_tokens) == 1
+                && *token_budget >= 1 + self.spec_nextn;
+            let tokens = if landing_pad {
+                1 + self.spec_nextn
+            } else {
+                self.row_tokens(r, r.num_computed_tokens, *token_budget, pipelined, asynch)
+            };
+            if tokens == 0 {
+                idx += 1;
+                continue;
+            }
+            // SPOTLAB: patch 16 (spec). Lookahead slots past the pass.
+            let blocks_needed = self
+                .kv_cache_manager
+                .blocks_needed(&self.running[idx], tokens + self.spec_lookahead);
+            // A running request outranks the prefixes waiting requests hold
+            // from earlier promotions: give those up before preempting.
+            if blocks_needed > 0 && self.kv_cache_manager.num_free_blocks() < blocks_needed {
+                self.release_waiting_kv(usize::MAX, blocks_needed);
+            }
+            if blocks_needed > 0 && self.kv_cache_manager.num_free_blocks() < blocks_needed {
+                if self.config.enable_preemption_free {
+                    log::error!(
+                        "preemption-free admission violated at t={current_time}: \
+                         request {} needs {blocks_needed} blocks, {} free",
+                        self.running[idx].request_id,
+                        self.kv_cache_manager.num_free_blocks()
+                    );
+                }
+                // Victims are at positions >= idx (earlier ones are in the
+                // batch by index). pp.md §3.3 A3: a victim with entries in
+                // flight is preempted anyway; its outputs come back stale
+                // (`Request::preempt` moves its epoch on).
+                if let Some(victim) = self.select_preemption_victim(idx) {
+                    let mut preempted = self.running.remove(victim);
+                    self.preempt_request(&mut preempted);
+                    // vLLM puts preempted requests back at the head of the
+                    // waiting queue.
+                    self.waiting.push_front(preempted);
+                    out.preempted += 1;
+                    // Re-evaluate at idx (the next request if this one was
+                    // the victim).
+                    continue;
+                }
+                idx += 1;
+                continue;
+            }
+            self.ensure_interned(idx);
+            // SPOTLAB: A4 / L1. Allocate even with no new block: a private
+            // (partial) block that fills this step joins the hashed path.
+            let cached = self.running[idx].num_cached_tokens;
+            self.kv_cache_manager
+                .allocate_with_lookahead(&mut self.running[idx], tokens, self.spec_lookahead, cached)
+                .expect("free-block check above guarantees allocation");
+            // SPOTLAB: patch 16 (spec). A decode pass verifies its bonus
+            // position plus the (possibly trimmed) drafts.
+            let r = &mut self.running[idx];
+            let drafts = if pipelined || r.is_prefill() { 0 } else { tokens - 1 };
+            r.spec_pad = false;
+            let spec = EntrySpec {
+                extra: drafts,
+                valid_drafts: if landing_pad { 0 } else { drafts },
+                round_commits: r.pending_round_commits,
+            };
+            let r = &self.running[idx];
+            let before = r.num_computed_tokens;
+            // SPOTLAB: patch 13.
+            self.kv_cache_manager
+                .publish_boundary_states(r, before, before + tokens - drafts);
+            out.entries.push((idx, self.make_entry(r, tokens, spec, asynch)));
+            *token_budget -= tokens;
+            idx += 1;
+        }
+    }
+
+    /// The admission rows of [`Self::form_batch`].
+    fn form_admissions(
+        &mut self,
+        current_time: f64,
+        out: &mut FormedBatch,
+        token_budget: &mut u32,
+        running_scheduled: bool,
+        pipelined: bool,
+        asynch: bool,
+    ) {
+        while *token_budget > 0 {
+            if self.seqs_held() >= self.config.max_num_seqs as usize {
+                break;
+            }
+            let Some(selected_idx) = self.next_waiting() else {
+                break;
+            };
+            // Balance set: hold the queue while gated, and never let an
+            // admission push the running working set past the high watermark
+            // (one request always runs).
+            if let Some(bs) = self.config.balance_set {
+                if self.gated {
                     break;
                 }
-
-                // Balance set: hold the queue while gated, and never let an
-                // admission push the running working set past the high
-                // watermark. The held request keeps its arrival time, so its
-                // wait is charged to its latency — the cost of not
-                // overcommitting.
-                if let Some(bs) = self.config.balance_set {
-                    if self.gated {
-                        break;
-                    }
-                    let cap = self.kv_cache_manager.total_blocks() as f64;
-                    let committed = self.committed_working_set_blocks();
-                    let need = self.kv_cache_manager.blocks_for_context(
-                        self.waiting[self.select_next_waiting_request()].num_prompt_tokens,
-                    );
-                    // Always keep one request making progress: a working set
-                    // larger than the watermark (or the whole cache) must
-                    // still run alone, or it starves forever. The gate only
-                    // holds a request when something is already resident.
-                    if committed > 0 && committed + need > (bs.high * cap) as usize {
-                        self.gated = true;
-                        break;
-                    }
+                let cap = self.kv_cache_manager.total_blocks() as f64;
+                let committed = self.committed_working_set_blocks();
+                let need = self
+                    .kv_cache_manager
+                    .blocks_for_context(self.waiting[selected_idx].num_prompt_tokens);
+                if committed > 0 && committed + need > (bs.high * cap) as usize {
+                    self.gated = true;
+                    break;
                 }
+            }
+            // SPOTLAB: A4 / L2. A resumed request's full output blocks.
+            Self::extend_output_hashes(&self.config, &self.kv_cache_manager, &mut self.waiting[selected_idx]);
+            self.recheck_released_handoff_skip(selected_idx);
+            let request = &self.waiting[selected_idx];
 
-                let selected_idx = self.select_next_waiting_request();
-                // SPOTLAB: A4 / L2. A resumed request's full output blocks.
-                Self::extend_output_hashes(
-                    &self.config,
-                    &self.kv_cache_manager,
-                    &mut self.waiting[selected_idx],
-                );
-                self.recheck_released_handoff_skip(selected_idx);
-                let request = &self.waiting[selected_idx];
+            if self.config.enable_preemption_free && !self.can_admit_without_preemption(request) {
+                break; // Can't admit without risking future preemption need
+            }
 
-                if self.config.enable_preemption_free && !self.can_admit_without_preemption(request)
-                {
-                    break; // Can't admit without risking future preemption need
+            // KV for the first `num_computed_tokens` positions arrived from
+            // outside this worker (a disaggregated hand-off): resident,
+            // needing blocks but no compute.
+            if request.num_computed_tokens > 0 && request.kv_blocks.is_empty() {
+                // SPOTLAB: patch 16 (spec). A delivered request with one
+                // known token left is padded to `1 + nextn` positions.
+                let computed = request.num_computed_tokens;
+                let pad = !pipelined && self.spec_pads_in(request, computed, out, running_scheduled);
+                if pad && *token_budget < 1 + self.spec_nextn {
+                    break;
                 }
-
-                // KV for the first `num_computed_tokens` positions arrived
-                // from outside this worker (a disaggregated hand-off): it is
-                // resident, needs blocks, and needs no compute. A preempted
-                // request never takes this path (preemption zeroes
-                // `num_computed_tokens`); a request parked on a tier
-                // promotion holds its reserved blocks so it doesn't either.
-                if request.num_computed_tokens > 0 && request.kv_blocks.is_empty() {
-                    // SPOTLAB: patch 16 (spec). A delivered request with one
-                    // known token left is padded to `1 + nextn` positions,
-                    // no valid draft; short of that budget, admission stops.
-                    let computed = request.num_computed_tokens;
-                    let pad = self.spec_pads(request, computed, &decision, running_scheduled);
-                    if pad && token_budget < 1 + self.spec_nextn {
-                        break;
-                    }
-                    let tokens_to_schedule = if pad {
-                        1 + self.spec_nextn
-                    } else {
-                        self.tokens_to_schedule(request, token_budget)
-                    };
-                    if tokens_to_schedule == 0 {
-                        break;
-                    }
-                    let extra = if pad { self.spec_nextn } else { 0 };
-                    if !self.kv_cache_manager.can_reserve_to(
-                        request,
-                        computed + tokens_to_schedule + self.spec_lookahead,
-                        computed + tokens_to_schedule,
-                        computed,
-                    ) {
-                        if self.release_handoff_pins_when_stuck() {
-                            continue;
-                        }
-                        break;
-                    }
-                    let mut request = self.waiting.remove(selected_idx).unwrap();
-                    // Blocks for the transferred context plus this step.
-                    // Prompt blocks this worker already holds are shared by
-                    // reference (they were skipped by the transfer); the
-                    // rest are fresh and publish the prompt's hashes here.
-                    self.kv_cache_manager
-                        .allocate_with_lookahead(
-                            &mut request,
-                            tokens_to_schedule,
-                            self.spec_lookahead,
-                            computed,
-                        )
-                        .expect("free-block check above guarantees allocation");
-                    // SPOTLAB: PP package 4 (review). Its blocks now hold
-                    // the skipped prefix: the hand-off's hold goes.
-                    self.release_handoff_pin(&request.request_id);
-                    // SPOTLAB: patch 13.
-                    self.kv_cache_manager.publish_boundary_states(
-                        &request,
-                        computed,
-                        computed + tokens_to_schedule - extra,
-                    );
-                    decision.batch.push(ScheduledSeq {
-                        idx: self.running.len(),
-                        num_tokens: tokens_to_schedule,
-                    });
-                    token_budget -= tokens_to_schedule;
-                    self.running.push(request);
-                    self.set_spec_work(self.running.len() - 1, extra, 0);
-                    continue;
-                }
-
-                let mut lookup = self.kv_cache_manager.peek_prefix_cache(request);
-                if request.storage_prefetch_abandoned {
-                    self.kv_cache_manager.discard_unstaged_sources(&mut lookup);
-                }
-                // Fetch or recompute the tier-held part: recomputing
-                // shrinks the lookup to the HBM + in-flight prefix (the
-                // tier keeps its copy).
-                let resident = lookup.hbm_tokens + lookup.in_flight_tokens;
-                if self.recompute_instead(request, &lookup, resident) {
-                    let recomputed: u32 = lookup.promote_tokens_per_tier.iter().sum();
-                    self.kv_cache_manager.record_recompute(recomputed);
-                    lookup.total_cached_tokens = resident;
-                    lookup
-                        .promote_tokens_per_tier
-                        .iter_mut()
-                        .for_each(|t| *t = 0);
-                    lookup
-                        .promote_bytes_per_tier
-                        .iter_mut()
-                        .for_each(|b| *b = 0);
-                }
-                let cached_tokens = self.usable_cached_tokens(request, lookup.total_cached_tokens);
-
-                // HiCache stages an external-store hit into the next closer
-                // store before allocating any destination HBM. Re-run the
-                // lookup after the stage lands; a hierarchy with more than
-                // three levels repeats this one level at a time.
-                if lookup.needs_promotion() && self.kv_cache_manager.needs_staging(&lookup) {
-                    let request = self.waiting.remove(selected_idx).unwrap();
-                    match self.park_on_storage_stage(request, &lookup, cached_tokens, current_time)
-                    {
-                        StagePark::Parked => continue,
-                        StagePark::Proceed(request) => {
-                            self.waiting.insert(selected_idx, request);
-                            // The source changed between lookup and submit.
-                            // Re-run lookup rather than falling through with
-                            // the stale result.
-                            continue;
-                        }
-                        StagePark::Blocked(request) => {
-                            // The destination store is full of pinned blocks
-                            // (or the copy is arriving from another request's
-                            // stage). A stage completion / consumption frees
-                            // the room and re-runs a schedule pass, which
-                            // retries this request. Do NOT `continue` here:
-                            // nothing about the store can change within this
-                            // pass, so re-selecting the same head spins
-                            // forever.
-                            self.waiting.insert(selected_idx, request);
-                            break;
-                        }
-                        StagePark::Fallback(mut request) => {
-                            // The external prefix can never be staged. Mark
-                            // the prefetch abandoned so the next iteration
-                            // truncates the lookup to the reachable prefix
-                            // and recomputes the external suffix — a changed
-                            // input, so the retry terminates.
-                            request.storage_prefetch_abandoned = true;
-                            self.waiting.insert(selected_idx, request);
-                            continue;
-                        }
-                    }
-                }
-
-                // If part of the prefix lives in a slower tier (or is in
-                // flight for another request), kick off / join an async
-                // promotion: reserve HBM blocks for the cached portion and
-                // park the request until the transfer completes. The
-                // running batch is unaffected (PCIe runs in parallel with
-                // HBM).
-                if (lookup.needs_promotion() || lookup.needs_join()) && cached_tokens > 0 {
-                    // Each request reserves its own landing blocks; blocks
-                    // already in flight for a leader are shared by
-                    // reference. Bytes/PCIe cost is only paid for the
-                    // spillover portion; the in-flight portion is joined.
-                    // Promote only what can then run: a landing that fits
-                    // but leaves no room for the rest of the prompt would
-                    // sit on the KV while running requests starve (and be
-                    // released and re-promoted every time one grows).
-                    if !self.kv_cache_manager.can_grow_to_cached(
-                        request,
-                        request.num_prompt_tokens,
-                        cached_tokens,
-                    ) {
-                        // Nothing runs and nothing is in flight, so no block
-                        // will free itself: the HBM is held by other waiting
-                        // requests' landed promotions. Give those up (tier
-                        // copies stay) from the back of the queue until this
-                        // one fits — the rule the resident path applies below.
-                        let need = self
-                            .kv_cache_manager
-                            .blocks_for_context(request.num_prompt_tokens)
-                            .saturating_sub(request.kv_blocks.len() + request.aux_blocks.len());
-                        if self.running.is_empty()
-                            && self.pending_transfers.is_empty()
-                            && self.release_waiting_kv(selected_idx, need)
-                        {
-                            continue;
-                        }
-                        if self.release_handoff_pins_when_stuck() {
-                            continue;
-                        }
-                        break;
-                    }
-                    let mut request = self.waiting.remove(selected_idx).unwrap();
-                    self.kv_cache_manager.record_prefix_lookup(&lookup);
-                    request.num_cached_tokens = cached_tokens;
-                    let tier_tokens: u32 = lookup.promote_tokens_per_tier.iter().sum();
-                    match request.lookup.as_mut() {
-                        Some(l) => {
-                            l.lookups += 1;
-                            if l.promote_start.is_none() {
-                                l.promote_start = Some(current_time);
-                            }
-                        }
-                        None => {
-                            request.lookup = Some(crate::request::LookupRecord {
-                                at: current_time,
-                                hbm_tokens: resident.min(cached_tokens),
-                                tier_tokens,
-                                promote_start: Some(current_time),
-                                promote_land: None,
-                                lookups: 1,
-                            })
-                        }
-                    }
-                    // A request back from an earlier promotion already holds
-                    // (and has computed) that prefix; reserve only the
-                    // positions beyond it — a sibling on a node-shared tier
-                    // may have backed more of its prompt since.
-                    let beyond_held = cached_tokens.saturating_sub(request.num_computed_tokens);
-                    self.kv_cache_manager
-                        .reserve_blocks_for_transfer(&mut request, beyond_held)
-                        .expect("blocks_needed already verified against capacity");
-
-                    // Two paths, possibly both: start a transfer for the
-                    // spillover portion, and/or join an existing one for
-                    // the in-flight portion.
-                    if lookup.needs_promotion() {
-                        self.kv_cache_manager.start_transfer(
-                            request.request_id.clone(),
-                            &lookup,
-                            &request.prompt_block_hashes,
-                            current_time,
-                        );
-                    } else {
-                        self.kv_cache_manager
-                            .join_transfer(request.request_id.clone(), &lookup);
-                    }
-                    // Its ready time is projected on demand (see
-                    // `earliest_pending_ready`): the memory graph's drain
-                    // event wakes the worker when the transfer completes.
-                    request.load_started_at = (self.load_overlap == LoadOverlap::Layerwise
-                        && self.promote_fill.stages())
-                    .then_some(current_time);
-                    self.pending_transfers.push(request);
-                    continue;
-                }
-
-                // Cached prefix already resident in HBM: skip its compute.
-                // The blocks are still allocated (by reference) so the
-                // request holds them for its lifetime.
-                // SPOTLAB: patch 16 (spec). A fully cached prompt with one
-                // known token left is padded like a delivered request.
-                let pad = self.spec_pads(request, cached_tokens, &decision, running_scheduled);
-                if pad && token_budget < 1 + self.spec_nextn {
+                let tokens = if pad {
+                    1 + self.spec_nextn
+                } else {
+                    self.row_tokens(request, computed, *token_budget, pipelined, asynch)
+                };
+                if tokens == 0 {
                     break;
                 }
                 let extra = if pad { self.spec_nextn } else { 0 };
-                let tokens_to_schedule = if pad {
-                    1 + self.spec_nextn
-                } else {
-                    self.tokens_to_schedule_from(request, cached_tokens, token_budget)
-                };
-                if tokens_to_schedule == 0 {
+                if !self.kv_cache_manager.can_reserve_to(
+                    request,
+                    computed + tokens + self.spec_lookahead,
+                    computed + tokens,
+                    computed,
+                ) {
+                    if self.release_handoff_pins_when_stuck() {
+                        continue;
+                    }
                     break;
                 }
-                // Cached-prefix blocks held by running requests are shared by
-                // reference and cost no free blocks; a promoted request already
-                // holds its own. Same rule as the allocation below.
-                // SPOTLAB: under `AdmissionRule::FullSequence` the whole known
-                // sequence must fit before the first chunk is tested (vLLM
-                // >= 0.19 `allocate_slots(full_sequence_must_fit=True)`).
-                // Failing either test leaves the request waiting.
-                let chunk_end = cached_tokens + tokens_to_schedule - extra;
-                let gate_tokens = match self.config.admission {
-                    AdmissionRule::FullSequence => chunk_end.max(Self::known_tokens(request)),
-                    AdmissionRule::FirstChunk => chunk_end,
-                };
-                // SPOTLAB: patch 16 (spec). The pass's positions plus its
-                // lookahead slots must fit (AISim `allocate_native_with_slots`;
-                // a waiting request never preempts for them).
-                let slot_end = cached_tokens + tokens_to_schedule + self.spec_lookahead;
-                // SPOTLAB: A4. The admission hits are shared; blocks computed
-                // past them that another request already published are
-                // duplicates (they need blocks of their own).
+                let mut request = self.waiting.remove(selected_idx).unwrap();
+                // Blocks for the transferred context plus this step; prompt
+                // blocks held here are shared by reference.
+                self.kv_cache_manager
+                    .allocate_with_lookahead(&mut request, tokens, self.spec_lookahead, computed)
+                    .expect("free-block check above guarantees allocation");
+                // SPOTLAB: PP package 4 (review). The hand-off's hold goes.
+                self.release_handoff_pin(&request.request_id);
+                // SPOTLAB: patch 13.
+                self.kv_cache_manager
+                    .publish_boundary_states(&request, computed, computed + tokens - extra);
+                self.push_admitted(out, request, tokens, extra, asynch);
+                *token_budget -= tokens;
+                continue;
+            }
+
+            let mut lookup = self.kv_cache_manager.peek_prefix_cache(request);
+            if request.storage_prefetch_abandoned {
+                self.kv_cache_manager.discard_unstaged_sources(&mut lookup);
+            }
+            // Fetch or recompute the tier-held part.
+            let resident = lookup.hbm_tokens + lookup.in_flight_tokens;
+            if self.recompute_instead(request, &lookup, resident) {
+                let recomputed: u32 = lookup.promote_tokens_per_tier.iter().sum();
+                self.kv_cache_manager.record_recompute(recomputed);
+                lookup.total_cached_tokens = resident;
+                lookup.promote_tokens_per_tier.iter_mut().for_each(|t| *t = 0);
+                lookup.promote_bytes_per_tier.iter_mut().for_each(|b| *b = 0);
+            }
+            let cached_tokens = self.usable_cached_tokens(request, lookup.total_cached_tokens);
+
+            // HiCache stages an external-store hit into the next closer
+            // store before allocating any destination HBM.
+            if lookup.needs_promotion() && self.kv_cache_manager.needs_staging(&lookup) {
+                let request = self.waiting.remove(selected_idx).unwrap();
+                match self.park_on_storage_stage(request, &lookup, cached_tokens, current_time) {
+                    StagePark::Parked => continue,
+                    StagePark::Proceed(request) => {
+                        self.waiting.insert(selected_idx, request);
+                        continue;
+                    }
+                    StagePark::Blocked(request) => {
+                        // Nothing about the store changes within this pass.
+                        self.waiting.insert(selected_idx, request);
+                        break;
+                    }
+                    StagePark::Fallback(mut request) => {
+                        request.storage_prefetch_abandoned = true;
+                        self.waiting.insert(selected_idx, request);
+                        continue;
+                    }
+                }
+            }
+
+            // Part of the prefix in a slower tier (or in flight for another
+            // request): start or join an async promotion and park.
+            if (lookup.needs_promotion() || lookup.needs_join()) && cached_tokens > 0 {
                 if !self
                     .kv_cache_manager
-                    .can_grow_to_cached(request, gate_tokens, cached_tokens)
-                    || !self.kv_cache_manager.can_reserve_to(
-                        request,
-                        slot_end,
-                        chunk_end,
-                        cached_tokens,
-                    )
+                    .can_grow_to_cached(request, request.num_prompt_tokens, cached_tokens)
                 {
-                    // Nothing runs and nothing is in flight, so no block will
-                    // free itself: the KV is held by other waiting requests'
-                    // promoted prefixes. Give those up (tier copies stay)
-                    // from the back of the queue until this one fits.
                     let need = self
                         .kv_cache_manager
-                        .blocks_for_context(gate_tokens)
+                        .blocks_for_context(request.num_prompt_tokens)
                         .saturating_sub(request.kv_blocks.len() + request.aux_blocks.len());
                     if self.running.is_empty()
                         && self.pending_transfers.is_empty()
@@ -1075,183 +1184,497 @@ impl Scheduler {
                     if self.release_handoff_pins_when_stuck() {
                         continue;
                     }
-                    break; // Can't fit, stop scheduling new requests
+                    break;
                 }
-
                 let mut request = self.waiting.remove(selected_idx).unwrap();
-                // A request re-admitted after a tier promotion already holds
-                // its landing blocks and recorded its lookup when it parked.
-                if request.kv_blocks.is_empty() {
-                    self.kv_cache_manager.record_prefix_lookup(&lookup);
-                }
+                self.kv_cache_manager.record_prefix_lookup(&lookup);
                 request.num_cached_tokens = cached_tokens;
+                let tier_tokens: u32 = lookup.promote_tokens_per_tier.iter().sum();
                 match request.lookup.as_mut() {
-                    Some(l) => l.lookups += 1,
+                    Some(l) => {
+                        l.lookups += 1;
+                        if l.promote_start.is_none() {
+                            l.promote_start = Some(current_time);
+                        }
+                    }
                     None => {
                         request.lookup = Some(crate::request::LookupRecord {
                             at: current_time,
-                            hbm_tokens: cached_tokens,
-                            tier_tokens: 0,
-                            promote_start: None,
+                            hbm_tokens: resident.min(cached_tokens),
+                            tier_tokens,
+                            promote_start: Some(current_time),
                             promote_land: None,
                             lookups: 1,
                         })
                     }
                 }
-                request.num_computed_tokens = cached_tokens;
-                // SPOTLAB: patch 13. The hit resumes from the checkpoint at
-                // its boundary (refreshed before the allocation can recycle
-                // it); the chunk then checkpoints the boundaries it crosses.
+                let beyond_held = cached_tokens.saturating_sub(request.num_computed_tokens);
                 self.kv_cache_manager
-                    .touch_boundary_state(&request, cached_tokens);
-                self.kv_cache_manager
-                    .allocate_with_lookahead(
-                        &mut request,
-                        tokens_to_schedule,
-                        self.spec_lookahead,
-                        cached_tokens,
-                    )
-                    .expect("free-block check above guarantees allocation");
-                self.kv_cache_manager
-                    .publish_boundary_states(&request, cached_tokens, chunk_end);
-
-                decision.batch.push(ScheduledSeq {
-                    idx: self.running.len(),
-                    num_tokens: tokens_to_schedule,
-                });
-                token_budget -= tokens_to_schedule;
-                self.running.push(request);
-                self.set_spec_work(self.running.len() - 1, extra, 0);
-            }
-        }
-
-        // No prefill could be formed: this step decodes.
-        if plan == StepPlan::Auto && alternate && decision.batch.is_empty() {
-            self.schedule_running(
-                current_time,
-                &mut decision,
-                &mut token_budget,
-                RunningPass::Decode,
-            );
-        }
-
-        decision
-    }
-
-    /// Phase 1 of [`Self::schedule`]: give the running requests `pass`
-    /// selects their next positions, preempting under KV pressure.
-    fn schedule_running(
-        &mut self,
-        current_time: f64,
-        decision: &mut ScheduleDecision,
-        token_budget: &mut u32,
-        pass: RunningPass,
-    ) {
-        let mut idx = 0;
-        while idx < self.running.len() && *token_budget > 0 {
-            if !pass.takes(&self.running[idx]) {
-                idx += 1;
+                    .reserve_blocks_for_transfer(&mut request, beyond_held)
+                    .expect("blocks_needed already verified against capacity");
+                if lookup.needs_promotion() {
+                    self.kv_cache_manager.start_transfer(
+                        request.request_id.clone(),
+                        &lookup,
+                        &request.prompt_block_hashes,
+                        current_time,
+                    );
+                } else {
+                    self.kv_cache_manager
+                        .join_transfer(request.request_id.clone(), &lookup);
+                }
+                request.load_started_at = (self.load_overlap == LoadOverlap::Layerwise
+                    && self.promote_fill.stages())
+                .then_some(current_time);
+                self.pending_transfers.push(request);
                 continue;
             }
-            // SPOTLAB: A4 / L2. Hash the request's newly full output blocks.
-            Self::extend_output_hashes(
-                &self.config,
-                &self.kv_cache_manager,
-                &mut self.running[idx],
-            );
-            // SPOTLAB: patch 16 (spec). A migrated request lands straight in
-            // `running` (patch 8) flagged `spec_pad` (Amendment A1): its first
-            // decode pass is padded to `1 + nextn` positions, no valid draft,
-            // when the budget allows it.
-            let r = &self.running[idx];
-            let landing_pad = self.spec_nextn > 0
-                && r.spec_pad
-                && !r.is_prefill()
-                && Self::known_tokens(r).saturating_sub(r.num_computed_tokens) == 1
-                && *token_budget >= 1 + self.spec_nextn;
-            let tokens_to_schedule = if landing_pad {
-                1 + self.spec_nextn
-            } else {
-                self.tokens_to_schedule(&self.running[idx], *token_budget)
-            };
-            // SPOTLAB: patch 16 (spec). Lookahead slots past the pass.
-            let blocks_needed = self
-                .kv_cache_manager
-                .blocks_needed(&self.running[idx], tokens_to_schedule + self.spec_lookahead);
 
-            // A running request outranks the prefixes waiting requests hold
-            // from earlier promotions (their tier copies stay): give those
-            // up before preempting anything that has computed state.
-            if blocks_needed > 0 && self.kv_cache_manager.num_free_blocks() < blocks_needed {
-                self.release_waiting_kv(usize::MAX, blocks_needed);
+            // Cached prefix already resident in HBM: skip its compute.
+            // SPOTLAB: patch 16 (spec). A fully cached prompt with one known
+            // token left is padded like a delivered request.
+            let pad = !pipelined && self.spec_pads_in(request, cached_tokens, out, running_scheduled);
+            if pad && *token_budget < 1 + self.spec_nextn {
+                break;
             }
-            if blocks_needed > 0 && self.kv_cache_manager.num_free_blocks() < blocks_needed {
-                if self.config.enable_preemption_free {
-                    // Admission control guarantees every admitted request can
-                    // grow to its bound without preemption; reaching here
-                    // means that projection was violated. Fall through to
-                    // preemption rather than wedge the worker.
-                    log::error!(
-                        "preemption-free admission violated at t={current_time}: \
-                         request {} needs {blocks_needed} blocks, {} free",
-                        self.running[idx].request_id,
-                        self.kv_cache_manager.num_free_blocks()
-                    );
-                }
-                // Victims are restricted to positions >= idx: earlier
-                // positions are already recorded in the decision by index,
-                // and removing one would invalidate those indices.
-                if let Some(victim) = self.select_preemption_victim(idx) {
-                    let mut preempted = self.running.remove(victim);
-                    self.preempt_request(&mut preempted);
-                    // vLLM puts preempted requests back at the head of the
-                    // waiting queue; push_back would starve them behind the
-                    // whole arrival backlog.
-                    self.waiting.push_front(preempted);
-                    decision.num_preempted += 1;
-                    // Victim was at >= idx, so recorded indices stay valid.
-                    // If we preempted ourselves, running[idx] is now the
-                    // next request; either way, re-evaluate at idx.
+            let extra = if pad { self.spec_nextn } else { 0 };
+            let tokens = if pad {
+                1 + self.spec_nextn
+            } else if pipelined {
+                // vLLM: every known token past the hit (A4).
+                Self::known_tokens(request)
+                    .saturating_sub(cached_tokens)
+                    .min(*token_budget)
+                    .min(self.prefill_cap)
+            } else {
+                self.tokens_to_schedule_from(request, cached_tokens, *token_budget)
+            };
+            if tokens == 0 {
+                break;
+            }
+            // SPOTLAB: under `AdmissionRule::FullSequence` the whole known
+            // sequence must fit before the first chunk is tested (vLLM
+            // >= 0.19 `allocate_slots(full_sequence_must_fit=True)`).
+            let chunk_end = cached_tokens + tokens - extra;
+            let gate_tokens = match self.config.admission {
+                AdmissionRule::FullSequence => chunk_end.max(Self::known_tokens(request)),
+                AdmissionRule::FirstChunk => chunk_end,
+            };
+            // SPOTLAB: patch 16 (spec). The pass's positions plus its
+            // lookahead slots must fit.
+            let slot_end = cached_tokens + tokens + self.spec_lookahead;
+            if !self
+                .kv_cache_manager
+                .can_grow_to_cached(request, gate_tokens, cached_tokens)
+                || !self
+                    .kv_cache_manager
+                    .can_reserve_to(request, slot_end, chunk_end, cached_tokens)
+            {
+                let need = self
+                    .kv_cache_manager
+                    .blocks_for_context(gate_tokens)
+                    .saturating_sub(request.kv_blocks.len() + request.aux_blocks.len());
+                if self.running.is_empty()
+                    && self.pending_transfers.is_empty()
+                    && self.release_waiting_kv(selected_idx, need)
+                {
                     continue;
                 }
-                // Nothing left to preempt; skip this request this step.
-                idx += 1;
-                continue;
+                if self.release_handoff_pins_when_stuck() {
+                    continue;
+                }
+                break; // Can't fit, stop scheduling new requests
             }
 
-            // SPOTLAB: A4 / L1. Allocate even with no new block: a private
-            // (partial) block that fills this step joins the hashed path.
-            let cached = self.running[idx].num_cached_tokens;
-            self.kv_cache_manager
-                .allocate_with_lookahead(
-                    &mut self.running[idx],
-                    tokens_to_schedule,
-                    self.spec_lookahead,
-                    cached,
-                )
-                .expect("free-block check above guarantees allocation");
-            // SPOTLAB: patch 16 (spec). A decode pass verifies its bonus
-            // position plus the (possibly trimmed) drafts.
-            let drafts = if self.running[idx].is_prefill() {
-                0
-            } else {
-                tokens_to_schedule.saturating_sub(1)
-            };
-            self.set_spec_work(idx, drafts, if landing_pad { 0 } else { drafts });
+            let mut request = self.waiting.remove(selected_idx).unwrap();
+            // A request re-admitted after a tier promotion already recorded
+            // its lookup when it parked.
+            if request.kv_blocks.is_empty() {
+                self.kv_cache_manager.record_prefix_lookup(&lookup);
+            }
+            request.num_cached_tokens = cached_tokens;
+            match request.lookup.as_mut() {
+                Some(l) => l.lookups += 1,
+                None => {
+                    request.lookup = Some(crate::request::LookupRecord {
+                        at: current_time,
+                        hbm_tokens: cached_tokens,
+                        tier_tokens: 0,
+                        promote_start: None,
+                        promote_land: None,
+                        lookups: 1,
+                    })
+                }
+            }
+            request.num_computed_tokens = cached_tokens;
             // SPOTLAB: patch 13.
-            let before = self.running[idx].num_computed_tokens;
-            self.kv_cache_manager.publish_boundary_states(
-                &self.running[idx],
-                before,
-                before + tokens_to_schedule - drafts,
-            );
+            self.kv_cache_manager.touch_boundary_state(&request, cached_tokens);
+            self.kv_cache_manager
+                .allocate_with_lookahead(&mut request, tokens, self.spec_lookahead, cached_tokens)
+                .expect("free-block check above guarantees allocation");
+            self.kv_cache_manager
+                .publish_boundary_states(&request, cached_tokens, chunk_end);
+            self.push_admitted(out, request, tokens, extra, asynch);
+            *token_budget -= tokens;
+        }
+    }
 
-            decision.batch.push(ScheduledSeq {
-                idx,
-                num_tokens: tokens_to_schedule,
-            });
-            *token_budget -= tokens_to_schedule;
-            idx += 1;
+    /// Append an admitted request to `running` with its batch entry.
+    fn push_admitted(&mut self, out: &mut FormedBatch, mut request: Request, tokens: u32, extra: u32, asynch: bool) {
+        if request.inflight.key.0 == 0 {
+            self.intern(&mut request);
+        }
+        request.spec_pad = false;
+        let spec = EntrySpec {
+            extra,
+            valid_drafts: 0,
+            round_commits: request.pending_round_commits,
+        };
+        let entry = self.make_entry(&request, tokens, spec, asynch);
+        out.entries.push((self.running.len(), entry));
+        self.running.push(request);
+    }
+
+    /// Submit a formed batch: advance each request's scheduled frontier and
+    /// count its entry in flight until it retires. Async V2: a sampling
+    /// entry adds an output placeholder and staggers the request's next
+    /// decode by `P` steps (A8).
+    pub(crate) fn submit_batch(&mut self, formed: &FormedBatch, _now: f64) {
+        let asynch = formed.step > 0;
+        let next_eligible = self.step + u64::from(self.stages);
+        for (idx, e) in &formed.entries {
+            let r = &mut self.running[*idx];
+            debug_assert_eq!(r.inflight.key, e.key, "submit_batch: stale running index");
+            r.num_computed_tokens += e.tokens;
+            r.inflight.entries += 1;
+            r.inflight.tokens += e.tokens;
+            r.ran_here = true;
+            // The load-overlap credit was spent pricing this batch.
+            r.load_overlap_credit = 0.0;
+            if asynch && e.samples {
+                r.inflight.placeholders += 1;
+                r.inflight.next_eligible_step = next_eligible;
+            }
+        }
+    }
+
+    /// The running index of the attempt `key`, scanning from `hint` (entries
+    /// retire in running order, so a batch costs one pass over `running`).
+    fn find_running(&self, key: ReqKey, hint: &mut usize) -> Option<usize> {
+        let n = self.running.len();
+        for k in 0..n {
+            let i = (*hint + k) % n;
+            if self.running[i].inflight.key == key {
+                *hint = i + 1;
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Retire a batch at its final-stage completion (commit at retirement):
+    /// commit the progress and sampled tokens of live entries (spec decode:
+    /// the bonus token plus `spec_commits[j].accepted_drafts`, capped at the
+    /// output left and at `max_model_len`; the rejected drafts' positions
+    /// leave the scheduled frontier), deliver stale entries' sampled tokens
+    /// to their preempted requests (no progress), ignore gone attempts'
+    /// outputs (cancelled, finished, handed off), cache full blocks on
+    /// output arrival (async V2), and reap finished requests.
+    pub(crate) fn retire_batch(&mut self, entries: &[BatchEntry], spec_commits: &[SpecCommit], now: f64) -> RetiredBatch {
+        let mut out = RetiredBatch::default();
+        out.outcomes.reserve(entries.len());
+        let asynch = self.is_async_v2();
+        let mut hint = 0usize;
+        for (j, e) in entries.iter().enumerate() {
+            if let Some(i) = self.find_running(e.key, &mut hint) {
+                let r = &mut self.running[i];
+                r.inflight.entries = r.inflight.entries.saturating_sub(1);
+                r.inflight.tokens = r.inflight.tokens.saturating_sub(e.tokens);
+                if e.epoch != r.inflight.preempt_epoch {
+                    // Readmission waits for stale output to drain; defensive.
+                    out.outcomes.push(EntryOutcome::Stale { delivered: 0 });
+                    continue;
+                }
+                let finished_before = r.is_finished();
+                // Positions this entry retires: a prefill row its chunk (less
+                // padding), a decode row its bonus token plus the accepted
+                // drafts, capped at the output left (vLLM truncates at the
+                // length limit; the NIXL prefill call is exempt).
+                let accepted = spec_commits.get(j).map_or(0, |c| c.accepted_drafts);
+                let adv = if e.prefill || (e.spec.extra == 0 && accepted == 0) {
+                    e.tokens - e.spec.extra
+                } else {
+                    let mut target = r.target_output_tokens;
+                    if let (Some(m), None) = (self.config.max_model_len, r.pd_base) {
+                        target = target.min(m.saturating_sub(r.num_prompt_tokens));
+                    }
+                    (e.tokens - e.spec.extra + accepted)
+                        .min(target.saturating_sub(r.num_output_tokens).max(1))
+                        .min(e.tokens)
+                };
+                // vLLM `num_computed_tokens -= num_rejected` (spec decode,
+                // Q = 1 only: the entry is the request's newest).
+                r.num_computed_tokens -= e.tokens - adv;
+                let produced = r.commit_through(e.start + adv, now);
+                if e.samples && !finished_before {
+                    r.inflight.placeholders = r.inflight.placeholders.saturating_sub(1);
+                }
+                if produced > 0 {
+                    // SPOTLAB: vLLM `check_stop` at `max_model_len` (pp.md §9).
+                    Self::length_stop(&self.config, r);
+                    out.committed_tokens.push((Arc::clone(&e.request_id), produced));
+                    if e.prefill {
+                        out.prefilled.push(Arc::clone(&e.request_id));
+                    }
+                    if asynch {
+                        // A8 output-arrival caching (vLLM async_scheduler.py:
+                        // 58-77): cache the full blocks of `computed −
+                        // placeholders` positions, the new token hashed.
+                        // Publication only: the frontier is restored.
+                        let ph = u32::from(r.inflight.placeholders);
+                        Self::extend_output_hashes(&self.config, &self.kv_cache_manager, r);
+                        let computed = r.num_computed_tokens;
+                        r.num_computed_tokens = computed.saturating_sub(ph);
+                        let got = self.kv_cache_manager.allocate_blocks(r, 0);
+                        r.num_computed_tokens = computed;
+                        debug_assert_eq!(got, Some(0), "arrival caching allocates nothing");
+                    }
+                }
+                out.progress
+                    .push((Arc::clone(&e.request_id), e.prefill, e.start, e.tokens, produced));
+                out.outcomes.push(EntryOutcome::Live);
+            } else if let Some(i) = self.waiting.iter().position(|r| r.inflight.key == e.key) {
+                // Stale (A3): the preempted request, waiting for its drain,
+                // still receives the sampled token; its recompute covers it.
+                let r = &mut self.waiting[i];
+                r.inflight.entries = r.inflight.entries.saturating_sub(1);
+                r.inflight.tokens = r.inflight.tokens.saturating_sub(e.tokens);
+                if !e.samples || r.is_finished() {
+                    out.outcomes.push(EntryOutcome::Stale { delivered: 0 });
+                    continue;
+                }
+                if r.num_output_tokens == 0 && r.first_token_time.is_none() {
+                    r.first_token_time = Some(now);
+                }
+                r.num_output_tokens += 1;
+                Self::length_stop(&self.config, r);
+                out.committed_tokens.push((Arc::clone(&e.request_id), 1));
+                out.outcomes.push(EntryOutcome::Stale { delivered: 1 });
+                if r.is_finished() {
+                    // Its blocks were freed at preemption.
+                    let r = self.waiting.remove(i).unwrap();
+                    out.completed.push(r);
+                }
+            } else {
+                // Cancelled, finished or handed off: output ignored.
+                out.outcomes.push(EntryOutcome::Gone);
+            }
+        }
+        // Reap as the next legacy pass would: landed promotions first.
+        if self.running.iter().any(Request::is_finished) {
+            if !self.pending_transfers.is_empty()
+                || !self.pending_storage.is_empty()
+                || !self.prefetches.is_empty()
+            {
+                self.promote_finished_transfers(now);
+            }
+            self.reap_finished(now, &mut out.completed);
+        }
+        if asynch && !out.completed.is_empty() {
+            self.pending_free = true;
+        }
+        out
+    }
+
+    /// vLLM free-now cancellation of running `request_id` (pp.md §3.3 A5),
+    /// at every P: it leaves `running` and its KV frees now; its in-flight
+    /// entries retire as [`EntryOutcome::Gone`].
+    pub(crate) fn cancel_running(&mut self, request_id: &str) -> Option<()> {
+        let i = self.running.iter().position(|r| r.request_id == request_id)?;
+        let mut r = self.running.remove(i);
+        self.kv_cache_manager.free_request(&mut r);
+        self.release_handoff_pin(request_id);
+        self.mark_freed();
+        Some(())
+    }
+
+    /// Async V2: a finish, abort or hand-off queues its id for the next
+    /// schedule (a possibly zero-row cleanup step).
+    fn mark_freed(&mut self) {
+        if self.is_async_v2() {
+            self.pending_free = true;
+        }
+    }
+
+    /// Disaggregated prefill: remove and return every running request whose
+    /// prefill has retired (`retired_frontier >= prefill_len`, and a NIXL
+    /// prefill call has sampled its internal token), with no entry in
+    /// flight, and not finished. They keep their blocks until the hand-off
+    /// drains ([`Self::release_handed_off`]).
+    pub(crate) fn take_handoff_ready(&mut self) -> Vec<Request> {
+        let mut handed = Vec::new();
+        let mut i = 0;
+        while i < self.running.len() {
+            let r = &self.running[i];
+            if r.pd_sampled()
+                && self.retired_frontier(r) >= r.prefill_len()
+                && !r.is_finished()
+                && r.inflight.entries == 0
+            {
+                handed.push(self.running.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        if !handed.is_empty() {
+            self.mark_freed();
+        }
+        handed
+    }
+
+    /// Rewind every in-flight batch on a worker kill (before
+    /// [`Self::take_all_requests`]): each request's scheduled frontier
+    /// drops back to its retired frontier and nothing stays in flight.
+    pub(crate) fn rewind_inflight(&mut self) {
+        for r in self.running.iter_mut().chain(self.waiting.iter_mut()) {
+            r.num_computed_tokens = r.num_computed_tokens.saturating_sub(r.inflight.tokens);
+            r.inflight = InflightState {
+                key: r.inflight.key,
+                ..InflightState::default()
+            };
+        }
+        self.pending_free = false;
+    }
+
+    /// Async V2: whether any needed sampling row of `entries` still belongs
+    /// to a live attempt (running, not preempted since): vLLM's sampled-
+    /// token ring skips a step whose needed rows were all freed (A8).
+    pub(crate) fn any_sampler_live(&self, entries: &[BatchEntry]) -> bool {
+        let mut hint = 0;
+        entries.iter().any(|e| {
+            e.needed
+                && self
+                    .find_running(e.key, &mut hint)
+                    .is_some_and(|i| self.running[i].inflight.preempt_epoch == e.epoch)
+        })
+    }
+
+    /// vLLM `has_requests()`: anything running, queued or parked, or (async
+    /// V2) finished/aborted ids the next schedule must carry.
+    pub(crate) fn has_requests(&self) -> bool {
+        !self.running.is_empty()
+            || !self.waiting.is_empty()
+            || !self.pending_transfers.is_empty()
+            || !self.pending_storage.is_empty()
+            || self.pending_free
+    }
+
+    /// Async V2: whether a running request waits for its decode step after
+    /// the last formation, so stepping the engine alone makes it eligible.
+    pub(crate) fn any_step_gated(&self) -> bool {
+        self.running
+            .iter()
+            .any(|r| r.inflight.next_eligible_step > self.step)
+    }
+
+    /// Requests refused at submission, taken without forming a batch.
+    pub(crate) fn take_rejected(&mut self) -> Vec<Request> {
+        std::mem::take(&mut self.rejected)
+    }
+
+    /// Entries of `request_id` still in flight here (B6: a request may leave
+    /// its worker, by hand-off or migration freeze, only with none).
+    pub(crate) fn entries_in_flight(&self, request_id: &str) -> u32 {
+        self.running
+            .iter()
+            .chain(self.waiting.iter())
+            .filter(|r| r.request_id == request_id)
+            .map(|r| u32::from(r.inflight.entries))
+            .sum()
+    }
+
+    /// `r`'s retired frontier: the positions whose batches completed (the
+    /// scheduled frontier less its positions in flight). KV is computed only
+    /// up to here.
+    pub(crate) fn retired_frontier(&self, r: &Request) -> u32 {
+        r.num_computed_tokens.saturating_sub(r.inflight.tokens)
+    }
+
+    /// Async V2 placeholders and in-flight entries outstanding, summed over
+    /// the queued requests (tests).
+    #[cfg(test)]
+    pub(crate) fn inflight_outstanding(&self) -> (u32, u32) {
+        self.running.iter().chain(self.waiting.iter()).fold((0, 0), |(p, e), r| {
+            (p + u32::from(r.inflight.placeholders), e + u32::from(r.inflight.entries))
+        })
+    }
+
+    // ---- Length limits (vLLM input processor / `check_stop`), every P ----
+
+    /// vLLM admission (input processor), every runner and PP depth: with a
+    /// serving `max_model_len`, a prompt of `max_model_len` or more is
+    /// refused (pp.md §9 "Length stop at `max_model_len`").
+    pub(crate) fn refuses_prompt(&self, r: &Request) -> bool {
+        self.config.max_model_len.is_some_and(|m| r.num_prompt_tokens >= m)
+    }
+
+    /// Positions `r` computes at most: the length stop at `max_model_len`
+    /// bounds them at `max_model_len − 1`.
+    pub(crate) fn context_positions(&self, r: &Request) -> u32 {
+        let planned = r.planned_positions();
+        match self.config.max_model_len {
+            Some(m) => planned.min(m.saturating_sub(1)),
+            None => planned,
+        }
+    }
+
+    /// Positions the scheduler plans `r` for (prompt + max output, its
+    /// visible bound), capped like `context_positions` by the length stop
+    /// at `max_model_len − 1`: the preemption-free gate's footprint.
+    pub(crate) fn peak_context_positions(&self, r: &Request) -> u32 {
+        let total = r.total_tokens();
+        match self.config.max_model_len {
+            Some(m) => total.min(m.saturating_sub(1)),
+            None => total,
+        }
+    }
+
+    /// vLLM `check_stop` (sched/utils.py:114-118), every runner and PP
+    /// depth: a request ends once prompt + output reaches `max_model_len`
+    /// (LENGTH_CAPPED): its target becomes the tokens it has.
+    /// Review r3: a NIXL prefill call (`pd_base`) is not stopped here: its
+    /// one internal token is its whole budget (vLLM `max_tokens = 1`) and it
+    /// hands off either way; the client's target stays for the decoder,
+    /// which applies its own length limit.
+    pub(crate) fn length_stop(config: &SchedulerConfig, r: &mut Request) {
+        if config
+            .max_model_len
+            .is_some_and(|m| r.num_prompt_tokens + r.num_output_tokens >= m)
+            && !r.is_finished()
+            && r.pd_base.is_none()
+        {
+            r.target_output_tokens = r.num_output_tokens;
+        }
+    }
+
+    /// Async V2: the request's output length cap (vLLM `max_tokens`): the
+    /// trace length under `async_stop = "max_tokens"`, else vLLM's default
+    /// `max_model_len − prompt` (the EOS position is the trace length, below
+    /// it); never above `max_model_len − prompt` (pp.md §3.3 A8).
+    pub(crate) fn async_cap(&self, r: &Request) -> u64 {
+        let room = self
+            .config
+            .max_model_len
+            .map_or(u64::MAX, |m| u64::from(m.saturating_sub(r.num_prompt_tokens)));
+        let cap = match self.config.pipeline.async_stop() {
+            AsyncStop::MaxTokens => room.min(u64::from(r.max_output_tokens)),
+            AsyncStop::Eos => room,
+        };
+        // Review r3: a NIXL prefill call samples one internal token (vLLM's
+        // P/D proxy sends `max_tokens = 1`): its cap is its outputs + 1.
+        match r.pd_base {
+            Some(b) => cap.min(u64::from(b) + 1),
+            None => cap,
         }
     }
 
@@ -1495,6 +1918,7 @@ impl Scheduler {
     /// Add a new request to the waiting queue at the scheduler's current
     /// time. `request.arrival_time` remains the latency-accounting origin.
     pub fn add_request_at(&mut self, mut request: Request, current_time: f64) {
+        self.intern(&mut request);
         // A context that can never fit in this worker's KV cache would
         // wait forever (admitted, preempted, re-queued): refuse it now.
         // SPOTLAB: patch 16 (spec): the last pass's drafts and lookahead.
@@ -1502,7 +1926,7 @@ impl Scheduler {
         // max_model_len − 1, and a prompt of max_model_len or more is
         // refused (pp.md §9).
         let mut needed = self.kv_cache_manager.blocks_for_context(
-            self.pp_context_positions(&request) + self.spec_nextn + self.spec_lookahead,
+            self.context_positions(&request) + self.spec_nextn + self.spec_lookahead,
         );
         // The preemption-free gate admits a request only once its capped
         // peak fits: refuse one that cannot fit even an empty worker
@@ -1513,7 +1937,7 @@ impl Scheduler {
                     .blocks_for_context(self.peak_context_positions(&request)),
             );
         }
-        if needed > self.kv_cache_manager.total_blocks() || self.pp_refuses_prompt(&request) {
+        if needed > self.kv_cache_manager.total_blocks() || self.refuses_prompt(&request) {
             request.rejected = true;
             // Review r3: a refused hand-off's hold goes with it.
             self.release_handoff_pin(&request.request_id);
@@ -1552,27 +1976,6 @@ impl Scheduler {
         self.add_request_at(request, arrival);
     }
 
-    /// Record that running request `idx` computed `num_tokens` positions in
-    /// the pass ending at `time`. Returns the output tokens it generated.
-    pub fn record_progress(&mut self, idx: usize, num_tokens: u32, time: f64) -> u32 {
-        let request = &mut self.running[idx];
-        request.load_overlap_credit = 0.0;
-        let produced = request.record_generated_tokens(num_tokens, time);
-        // SPOTLAB: vLLM `check_stop` at `max_model_len` (pp.md §9).
-        if produced > 0 {
-            Self::pp_length_stop(&self.config, request);
-        }
-        request.last_pass = Some((time, produced));
-        produced
-    }
-
-    /// Hand back a [`ScheduleDecision::batch`] the caller has finished with,
-    /// for the next pass to reuse.
-    pub fn recycle_batch(&mut self, mut batch: Vec<ScheduledSeq>) {
-        batch.clear();
-        self.spare_batch = batch;
-    }
-
     /// Set the speculative draft plan for the decode set (running requests
     /// that are neither prefilling nor finished), in `running` order.
     /// `plans` must have one entry per decode request; each entry is
@@ -1588,27 +1991,6 @@ impl Scheduler {
             }
         }
         debug_assert_eq!(k, plans.len(), "one draft plan per decode request");
-    }
-
-    /// Remove and return every running request whose prefill is complete and
-    /// which still has output to generate. Used by a disaggregated prefill
-    /// worker to hand requests to the decode pool. The requests keep their
-    /// KV blocks here: the transfer reads them, and the engine releases
-    /// them with `release_handed_off` when it drains (as a P worker holds
-    /// its blocks until the connector is done with them).
-    pub fn take_prefill_complete(&mut self) -> Vec<Request> {
-        let mut handed = Vec::new();
-        let mut keep = Vec::with_capacity(self.running.len());
-        for r in self.running.drain(..) {
-            // SPOTLAB: review r5: the same NIXL completion as the pipeline's.
-            if !r.is_prefill() && !r.is_finished() && r.pd_sampled() {
-                handed.push(r);
-            } else {
-                keep.push(r);
-            }
-        }
-        self.running = keep;
-        handed
     }
 
     /// A handed-off request's transfer has drained: release the KV it held
@@ -1811,7 +2193,8 @@ impl Scheduler {
     /// holds blocks was promoted into them). Moving it elsewhere loses
     /// nothing and duplicates nothing.
     fn is_unstarted(request: &Request) -> bool {
-        request.last_pass.is_none()
+        !request.ran_here
+            && request.last_pass.is_none() // CONV-DELETE (this line)
             && request.num_computed_tokens == 0
             && request.kv_blocks.is_empty()
             && request.aux_blocks.is_empty()
@@ -1872,7 +2255,9 @@ impl Scheduler {
         self.pending_prefetch_storage.clear();
         self.spare_batch.clear();
         self.gated = false;
-        self.pp_reset();
+        self.pp_reset(); // CONV-DELETE (this line)
+        self.step = 0;
+        self.pending_free = false;
         self.kv_cache_manager.release_private_hbm();
     }
 
@@ -1978,7 +2363,8 @@ impl Scheduler {
     /// migrated request landing here, or one whose migration was aborted
     /// after its freeze returning to its source with its KV). Appended, so
     /// it is the FCFS preemption victim, as on admission.
-    pub fn readmit_running(&mut self, req: Request) {
+    pub fn readmit_running(&mut self, mut req: Request) {
+        self.intern(&mut req);
         self.running.push(req);
     }
 
@@ -2011,6 +2397,8 @@ impl Scheduler {
         };
         self.kv_cache_manager.free_request(&mut req);
         self.release_handoff_pin(request_id);
+        // Async V2: the abort rides the next schedule (cleanup step).
+        self.mark_freed();
         Some(req)
     }
 
@@ -2140,17 +2528,90 @@ mod tests {
         )
     }
 
-    fn scheduler_from(config: Config, kv: KVCacheManager) -> Scheduler {
-        Scheduler::new(config.scheduler, kv)
+    fn scheduler_from(config: Config, kv: KVCacheManager) -> Q1 {
+        Q1::from(Scheduler::new(config.scheduler, kv))
     }
 
-    fn create_test_scheduler() -> Scheduler {
+    /// Convergence: a sync P = 1 (Q = 1) driver over the unified path with
+    /// the legacy test vocabulary. `schedule` forms a batch and reports the
+    /// requests completed since the last pass (refused prompts first, then
+    /// the previous retirement's finishers, as the legacy pass reaped them);
+    /// `apply` submits the formed batch and retires it (commit at
+    /// retirement: finished requests leave `running` at `apply`).
+    struct Q1 {
+        s: Scheduler,
+        done: Vec<Request>,
+        formed: Option<FormedBatch>,
+    }
+
+    /// One scheduled row, as the legacy `ScheduledSeq`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Seq {
+        idx: usize,
+        num_tokens: u32,
+    }
+
+    #[derive(Debug, Default)]
+    struct Decision {
+        batch: Vec<Seq>,
+        completed: Vec<Request>,
+        num_preempted: usize,
+    }
+
+    impl From<Scheduler> for Q1 {
+        fn from(s: Scheduler) -> Self {
+            Q1 { s, done: Vec::new(), formed: None }
+        }
+    }
+
+    impl std::ops::Deref for Q1 {
+        type Target = Scheduler;
+        fn deref(&self) -> &Scheduler {
+            &self.s
+        }
+    }
+
+    impl std::ops::DerefMut for Q1 {
+        fn deref_mut(&mut self) -> &mut Scheduler {
+            &mut self.s
+        }
+    }
+
+    impl Q1 {
+        fn with_source(self, source: SourcePolicy, est: Option<RecomputeFn>) -> Self {
+            Q1 { s: self.s.with_source(source, est), ..self }
+        }
+        fn with_hicache(self, fill: PromoteFill, policy: StoragePrefetchPolicy, overlap: LoadOverlap) -> Self {
+            Q1 { s: self.s.with_hicache(fill, policy, overlap), ..self }
+        }
+        fn with_prefetch(self, prefetch: PrefetchPolicy) -> Self {
+            Q1 { s: self.s.with_prefetch(prefetch), ..self }
+        }
+        fn schedule(&mut self, t: f64) -> Decision {
+            self.schedule_step(t, StepPlan::Auto)
+        }
+        fn schedule_step(&mut self, t: f64, plan: StepPlan) -> Decision {
+            let f = self.s.form_batch(t, FormOptions { plan, async_v2: false, stages: 1 });
+            let mut completed = Vec::new();
+            completed.extend(f.rejected.iter().cloned());
+            completed.append(&mut self.done);
+            let d = Decision {
+                batch: f.entries.iter().map(|(idx, e)| Seq { idx: *idx, num_tokens: e.tokens }).collect(),
+                completed,
+                num_preempted: f.preempted,
+            };
+            self.formed = Some(f);
+            d
+        }
+    }
+
+    fn create_test_scheduler() -> Q1 {
         let config = Config::test_default();
         let kv = kv_manager(&config, config.scheduler.kv_cache_capacity, false);
         scheduler_from(config, kv)
     }
 
-    fn create_scheduler_with_policy(policy: &str) -> Scheduler {
+    fn create_scheduler_with_policy(policy: &str) -> Q1 {
         let mut config = Config::test_default();
         config.scheduler.policy = policy.parse().unwrap();
         let kv = kv_manager(&config, config.scheduler.kv_cache_capacity, false);
@@ -2159,7 +2620,7 @@ mod tests {
 
     /// Scheduler whose KV holds exactly `blocks` blocks (test model, no
     /// prefix caching).
-    fn scheduler_with_blocks(policy: &str, blocks: u64) -> Scheduler {
+    fn scheduler_with_blocks(policy: &str, blocks: u64) -> Q1 {
         let mut config = Config::test_default();
         config.scheduler.policy = policy.parse().unwrap();
         let per_block = config.model.kv_storage_bytes(config.scheduler.block_size);
@@ -2173,10 +2634,13 @@ mod tests {
 
     /// Apply a decision as the engine would: every batch entry computes its
     /// scheduled positions.
-    fn apply(scheduler: &mut Scheduler, decision: &ScheduleDecision, time: f64) {
-        for s in &decision.batch {
-            scheduler.record_progress(s.idx, s.num_tokens, time);
-        }
+    fn apply(scheduler: &mut Q1, _decision: &Decision, time: f64) -> RetiredBatch {
+        let f = scheduler.formed.take().expect("apply follows schedule");
+        scheduler.s.submit_batch(&f, time);
+        let entries: Vec<BatchEntry> = f.entries.into_iter().map(|(_, e)| e).collect();
+        let r = scheduler.s.retire_batch(&entries, &[], time);
+        scheduler.done.extend(r.completed.iter().cloned());
+        r
     }
 
     fn running_ids(scheduler: &Scheduler) -> Vec<&str> {
@@ -2198,7 +2662,7 @@ mod tests {
     #[test]
     fn nixl_replay_hands_off_the_same_rows_and_blocks_at_p1_and_in_the_pipeline() {
       for budget in [256u32, 63] {
-        let mk = |pp: bool| {
+        let run = |stages: u32| {
             let mut config = Config::test_default();
             config.scheduler.block_size = 16;
             config.scheduler.enable_chunked_prefill = true;
@@ -2206,64 +2670,39 @@ mod tests {
             config.scheduler.max_num_batched_tokens = budget;
             let per_block = config.model.kv_storage_bytes(16);
             let kv = kv_manager(&config, 1000 * per_block, false);
-            let mut s = scheduler_from(config, kv);
-            if pp {
-                s.enable_pp(2);
-            }
+            let mut s = Scheduler::new(config.scheduler, kv);
             let mut r = create_test_request("r", 61, 10);
             r.num_output_tokens = 4;
             r.pd_base = Some(4);
             s.add_request(r);
-            s
-        };
-        // (prefill rows scheduled, rows scheduled, computed at hand-off,
-        // outputs at hand-off, content blocks a cold decoder pulls)
-        let summary = |s: &Scheduler, rows: (u32, u32), r: &Request| {
-            (rows.0, rows.1, r.num_computed_tokens, r.num_output_tokens,
+            let (mut pre, mut all) = (0, 0);
+            let mut handed = Vec::new();
+            for step in 0..10 {
+                let now = f64::from(step);
+                let f = s.form_batch(now, FormOptions { plan: StepPlan::Auto, async_v2: false, stages });
+                s.submit_batch(&f, now);
+                let es: Vec<_> = f.entries.into_iter().map(|(_, e)| e).collect();
+                for e in &es {
+                    pre += if e.prefill { e.tokens } else { 0 };
+                    all += e.tokens;
+                }
+                s.retire_batch(&es, &[], now + 0.5);
+                handed = s.take_handoff_ready();
+                if !handed.is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(handed.len(), 1);
+            // (prefill rows scheduled, rows scheduled, computed at hand-off,
+            // outputs at hand-off, content blocks a cold decoder pulls)
+            let r = &handed[0];
+            (pre, all, r.num_computed_tokens, r.num_output_tokens,
              s.kv_cache_manager().content_blocks_for_tokens(r.num_computed_tokens))
         };
-        // The pass path (a P' = 1 restart, or any non-PP prefill replica).
-        let mut s = mk(false);
-        let (mut pre, mut all) = (0, 0);
-        let mut handed = Vec::new();
-        for step in 0..10 {
-            let now = f64::from(step);
-            let d = s.schedule(now);
-            for e in &d.batch {
-                if s.running()[e.idx].is_prefill() {
-                    pre += e.num_tokens;
-                }
-                all += e.num_tokens;
-                s.record_progress(e.idx, e.num_tokens, now + 0.5);
-            }
-            handed = s.take_prefill_complete();
-            if !handed.is_empty() {
-                break;
-            }
-        }
-        assert_eq!(handed.len(), 1);
-        let pass = summary(&s, (pre, all), &handed[0]);
-        // The pipeline (P = 2, sync V1).
-        let mut s = mk(true);
-        let (mut pre, mut all) = (0, 0);
-        let mut handed = Vec::new();
-        for step in 0..10 {
-            let now = f64::from(step);
-            let f = s.form_pp_batch(now);
-            s.submit_pp_batch(&f.entries, now);
-            let es: Vec<_> = f.entries.into_iter().map(|(_, e)| e).collect();
-            for e in &es {
-                pre += if e.prefill { e.tokens } else { 0 };
-                all += e.tokens;
-            }
-            s.retire_pp_batch(&es, now + 0.5);
-            handed = s.take_pp_prefill_complete();
-            if !handed.is_empty() {
-                break;
-            }
-        }
-        assert_eq!(handed.len(), 1);
-        let pipe = summary(&s, (pre, all), &handed[0]);
+        // The pass path (a P' = 1 restart, or any non-PP prefill replica)
+        // and the pipeline (P = 2, sync V1).
+        let pass = run(1);
+        let pipe = run(2);
         assert_eq!(pipe, (65, 65, 65, 5, 5), "pipeline, budget {budget}");
         assert_eq!(pass, pipe, "pass path (P' = 1) vs pipeline, budget {budget}");
       }
@@ -2374,7 +2813,7 @@ mod tests {
         bw: f64,
         source: SourcePolicy,
         recompute_per_token: f64,
-    ) -> (Scheduler, u64) {
+    ) -> (Q1, u64) {
         let config = Config::test_default();
         let block_size = config.scheduler.block_size;
         let per_block = config.model.kv_storage_bytes(block_size);
@@ -2405,7 +2844,7 @@ mod tests {
 
     /// Two external tiers with one cached block in the slower tier. The
     /// stage takes one second and the final host-to-HBM leg half a second.
-    fn hicache_scheduler(policy: StoragePrefetchPolicy) -> (Scheduler, u32, u64) {
+    fn hicache_scheduler(policy: StoragePrefetchPolicy) -> (Q1, u32, u64) {
         let config = Config::test_default();
         let block_size = config.scheduler.block_size;
         let per_block = config.model.kv_storage_bytes(block_size);
@@ -2425,7 +2864,7 @@ mod tests {
 
     /// Three external tiers, so a deepest hit takes two store-to-store legs
     /// before its final HBM load.
-    fn deep_hicache_scheduler(policy: StoragePrefetchPolicy) -> (Scheduler, u32, u64) {
+    fn deep_hicache_scheduler(policy: StoragePrefetchPolicy) -> (Q1, u32, u64) {
         let config = Config::test_default();
         let block_size = config.scheduler.block_size;
         let per_block = config.model.kv_storage_bytes(block_size);
@@ -3456,7 +3895,7 @@ mod tests {
         assert_eq!(scheduler.waiting[idx1].max_output_tokens, 10);
     }
 
-    fn create_scheduler_with_preemption_free() -> Scheduler {
+    fn create_scheduler_with_preemption_free() -> Q1 {
         let mut config = Config::test_default();
         config.scheduler.enable_preemption_free = true;
         let kv = kv_manager(&config, config.scheduler.kv_cache_capacity, false);
@@ -3465,7 +3904,7 @@ mod tests {
 
     /// SPOTLAB: FCFS scheduler over `blocks` KV blocks of 16 tokens, a
     /// `budget`-token step and the given admission rule.
-    fn scheduler_with_admission(blocks: u64, budget: u32, rule: AdmissionRule) -> Scheduler {
+    fn scheduler_with_admission(blocks: u64, budget: u32, rule: AdmissionRule) -> Q1 {
         let mut config = Config::test_default();
         config.scheduler.max_num_batched_tokens = budget;
         config.scheduler.admission = rule;
@@ -3785,27 +4224,28 @@ mod tests {
 
     #[test]
     fn test_take_prefill_complete_hands_off_and_holds_kv_until_released() {
-        let mut scheduler = create_test_scheduler();
+        let mut config = Config::test_default();
+        config.scheduler.max_num_batched_tokens = 48;
+        let kv = kv_manager(&config, config.scheduler.kv_cache_capacity, false);
+        let mut scheduler = scheduler_from(config, kv);
         scheduler.add_request(create_test_request("done", 16, 5));
         scheduler.add_request(create_test_request("mid", 64, 5));
         scheduler.add_request(create_test_request("one", 16, 1));
         let d = scheduler.schedule(0.0);
-        // Give `mid` only part of its prefill.
-        for s in &d.batch {
-            let tokens = if s.idx == 1 { 16 } else { s.num_tokens };
-            scheduler.record_progress(s.idx, tokens, 1.0);
-        }
+        // The budget gives `mid` only part of its prefill.
+        assert_eq!(d.batch.iter().map(|s| s.num_tokens).collect::<Vec<_>>(), vec![16, 32]);
+        apply(&mut scheduler, &d, 1.0);
         let free_before = scheduler.kv_cache_manager().num_free_blocks();
-        let handed = scheduler.take_prefill_complete();
+        let handed = scheduler.take_handoff_ready();
         let ids: Vec<&str> = handed.iter().map(|r| r.request_id.as_str()).collect();
-        // `done` finished prefill with output left; `one` is finished (stays
-        // to be reaped); `mid` is still prefilling.
+        // `done` finished prefill with output left; `mid` is still
+        // prefilling (`one` was not admitted: no budget left).
         assert_eq!(ids, vec!["done"]);
         // The blocks stay allocated (the transfer reads them) until the
         // engine releases them.
         assert!(!handed[0].kv_blocks.is_empty());
         assert_eq!(scheduler.kv_cache_manager().num_free_blocks(), free_before);
-        assert_eq!(running_ids(&scheduler), vec!["mid", "one"]);
+        assert_eq!(running_ids(&scheduler), vec!["mid"]);
         let mut done = handed.into_iter().next().unwrap();
         scheduler.release_handed_off(&mut done);
         assert!(done.kv_blocks.is_empty());
@@ -3823,7 +4263,7 @@ mod tests {
         s.add_request(create_test_request("fresh", 64, 4));
         // A preempted request waiting to resume ran a pass here.
         let mut resumed = create_test_request("resumed", 64, 4);
-        resumed.last_pass = Some((0.1, 1));
+        resumed.ran_here = true;
         resumed.num_output_tokens = 1;
         s.waiting.push_back(resumed);
         // A waiting request holding the blocks a promotion landed in.
@@ -3856,7 +4296,7 @@ mod tests {
 
     /// A legacy (non-pipelined) scheduler with prefix caching and chunked
     /// prefill over exactly `blocks` KV blocks of 16 tokens.
-    fn legacy_cached(edit: impl FnOnce(&mut SchedulerConfig), blocks: u64) -> Scheduler {
+    fn legacy_cached(edit: impl FnOnce(&mut SchedulerConfig), blocks: u64) -> Q1 {
         let mut config = Config::test_default();
         config.scheduler.enable_chunked_prefill = true;
         config.scheduler.long_prefill_token_threshold = 0;
@@ -3875,7 +4315,7 @@ mod tests {
     }
 
     /// One engine step at `t`: schedule, then compute every scheduled entry.
-    fn legacy_step(s: &mut Scheduler, t: f64) -> Vec<(String, u32, u32)> {
+    fn legacy_step(s: &mut Q1, t: f64) -> Vec<(String, u32, u32)> {
         let d = s.schedule(t);
         let shape = d
             .batch
@@ -3889,7 +4329,7 @@ mod tests {
         shape
     }
 
-    fn legacy_drain(s: &mut Scheduler, t0: f64) -> Vec<Vec<(String, u32, u32)>> {
+    fn legacy_drain(s: &mut Q1, t0: f64) -> Vec<Vec<(String, u32, u32)>> {
         let mut out = Vec::new();
         for k in 0..10_000 {
             if s.running().is_empty() && s.waiting().is_empty() {

@@ -544,6 +544,13 @@ impl Request {
         self.spec_valid_drafts = 0;
     }
 
+    /// Clear per-pass bookkeeping for writers outside this file (a NIXL
+    /// landing in `pd.rs`). Convergence: the only pass state left is the old
+    /// engine's `last_pass`; once that is deleted this is a no-op.
+    pub(crate) fn clear_pass_state(&mut self) {
+        self.last_pass = None; // CONV-DELETE (body becomes empty)
+    }
+
     /// SPOTLAB: patch 1. The output this request produced never reached
     /// the client (a disaggregated request whose first token was to travel
     /// with a KV hand-off that never completed): forget it, so the request
