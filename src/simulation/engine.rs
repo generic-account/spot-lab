@@ -2644,6 +2644,9 @@ impl Engine {
         for &m in &members {
             let w = self.topology.pools[pool].worker_mut(m);
             w.scheduler.abandon_transfers();
+            // Its private KV and batch state go now; the id, the router's
+            // view and the counters stay until `finish_removal`.
+            w.scheduler.tear_down_after_kill();
             if let Some(pipe) = w.pp.as_mut() {
                 pipe.clear();
             }
