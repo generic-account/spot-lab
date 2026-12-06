@@ -220,7 +220,7 @@ A real vLLM deployment does run batches above the capture size eagerly, so the m
   - 405B FP8 fits a single p5 at PP1 (318k KV tokens). FP8 p5 PP2 is therefore a capacity choice, not a necessity.
   - Qwen on g6e.48xlarge needs PP2 (it does not fit one L40S node), so that is the real Qwen PP case.
   - Qwen p5 PP1 fits but is KV-bound on the saturated workload. Qwen p5 PP2 versus PP1 is mostly a KV-capacity comparison.
-- **Replay scope.** The replay needs one replica (one pool, one worker) and failure-free runs: a PP batch lost with its worker never retires and is absent from the per-pass tables. The Rust `PpLayout` weight split was not changed for replicated K/V projections; only the planner's fallback memory fit was.
+- **Replay scope.** The replay checks one fixed-width sync V1 execution: one replica (one pool, one worker) and failure-free runs, since a PP batch lost with its worker never retires and is absent from the per-pass tables. It refuses, with an error, async V2 runs (`runner = "async_v2"`, or `pp_step` recorded), several workers (a replaced or re-formed replica, e.g. `pp_shrink_restart`) and width changes (`pp_stages.stages`). The Rust `PpLayout` split already replicates the K/V projections (`kv_proj · kv_heads_per_rank / kv_heads` per rank), as the planner PP path does; only the planner fallback fit and the drafter KV needed the fix.
 
 ## 6. Ready for a sweep
 
