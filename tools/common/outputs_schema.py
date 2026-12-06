@@ -117,6 +117,7 @@ ENUMS = {
     ("actions", "kind"): ACTION_KINDS,
     ("actions", "action"): POLICY_ACTIONS,
     ("actions", "reason"): ABORT_REASONS + ("notice",),
+    ("pass_entries", "outcome"): ("live", "stale", "cancelled", "wasted"),
 }
 
 # slo_fail_<L> bits. Requests: TTFT > bound, TPOT > TPOT_max, max gap > g, not completed (then
@@ -368,7 +369,7 @@ PASS_ENTRIES = [
     Col("context_tokens", "u32", False, "tokens", "positions resident before the pass (prefix KV of a prefill chunk; context of a decode)"),
     Col("num_tokens", "u32", False, "tokens", "positions computed: the prefill chunk or the decode verify width"),
     Col("num_output", "u16", False, "tokens", "output tokens the pass produced for the entry (saturates)"),
-    Col("dropped", "bool", False, "-", "pipelined PP pass: the request left while the pass was in flight (cancelled, preempted, or async V2: finished before a decode formed after its EOS, a wasted row); computed and priced at submission, num_output 0"),
+    Col("outcome", "dict", False, "-", "live (its attempt live at retirement; every non-PP entry) | stale (pipelined PP: the request was preempted while the entry was in flight; num_output is the sampled token still delivered, 0 or 1) | cancelled (cancelled while in flight; num_output 0) | wasted (async V2: the request finished before this decode, formed past its EOS, retired; num_output 0). Non-live entries were computed and priced at submission"),
 ]
 
 PP_STAGES = [

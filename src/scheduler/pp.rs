@@ -129,6 +129,20 @@ pub struct PpRetired {
     pub completed: Vec<Request>,
     /// Per live entry: `(request, was prefill, start, tokens, output)`.
     pub progress: Vec<(String, bool, u32, u32, u32)>,
+    /// SPOTLAB: per-pass tables. How each entry of the batch ended, in entry order (write-only).
+    pub outcomes: Vec<PpEntryOutcome>,
+}
+
+/// SPOTLAB: per-pass tables. The retirement outcome of one batch entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PpEntryOutcome {
+    /// Its attempt is live: progress (and its token, if it sampled) committed.
+    Live,
+    /// Stale (A3): its request was preempted while the entry was in flight; `delivered` sampled
+    /// tokens (0 or 1) still reached the waiting request.
+    Stale { delivered: u32 },
+    /// Its attempt is gone (cancelled, or finished before the entry retired): output ignored.
+    Gone,
 }
 
 fn key(r: &Request) -> (String, u32) {
@@ -558,6 +572,7 @@ impl Scheduler {
             let same = |r: &Request| r.request_id == e.request_id && r.submission_attempt == e.attempt;
             if e.epoch == current {
                 let Some(i) = self.running.iter().position(same) else {
+                    out.outcomes.push(PpEntryOutcome::Gone);
                     continue; // cancelled
                 };
                 let r = &mut self.running[i];
@@ -596,14 +611,17 @@ impl Scheduler {
                 r.last_pass = Some((now, produced));
                 out.progress
                     .push((e.request_id.clone(), e.prefill, e.start, e.tokens, produced));
+                out.outcomes.push(PpEntryOutcome::Live);
             } else if e.samples {
                 // Stale (A3): the preempted request, waiting for its drain,
                 // still receives the sampled token; its recompute covers it.
                 let Some(i) = self.waiting.iter().position(same) else {
+                    out.outcomes.push(PpEntryOutcome::Gone);
                     continue; // cancelled since
                 };
                 let r = &mut self.waiting[i];
                 if r.is_finished() {
+                    out.outcomes.push(PpEntryOutcome::Stale { delivered: 0 });
                     continue;
                 }
                 if r.num_output_tokens == 0 && r.first_token_time.is_none() {
@@ -614,11 +632,14 @@ impl Scheduler {
                     Self::pp_length_stop(&self.config, r);
                 }
                 out.tokens.push((e.request_id.clone(), 1));
+                out.outcomes.push(PpEntryOutcome::Stale { delivered: 1 });
                 if r.is_finished() {
                     // Its blocks were freed at preemption.
                     let r = self.waiting.remove(i).unwrap();
                     out.completed.push(r);
                 }
+            } else {
+                out.outcomes.push(PpEntryOutcome::Stale { delivered: 0 });
             }
         }
         self.reap_finished(now, &mut out.completed);

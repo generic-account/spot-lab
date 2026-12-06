@@ -6,4 +6,4 @@ pub mod scheduler;
 
 pub use decision::{ScheduleDecision, ScheduledSeq};
 pub use policy::SchedulingPolicy;
-pub use scheduler::{PpEntry, PpFormed, PpRetired, RecomputeFn, Scheduler, StepPlan};
+pub use scheduler::{PpEntry, PpEntryOutcome, PpFormed, PpRetired, RecomputeFn, Scheduler, StepPlan};

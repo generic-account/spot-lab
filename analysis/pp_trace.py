@@ -118,6 +118,8 @@ def load_run(run_dir) -> dict:
     if not (run_dir / PASSES).exists():
         raise FileNotFoundError(f"{run_dir}: no {PASSES} (run spotlab-run with --passes; planner "
                                 f"`[outputs] passes = true` or `run --passes`)")
+    cfg = tomllib.loads((run_dir / "run.toml").read_text())
+    _check_replayable(run_dir, cfg)
     ps = pd.read_parquet(run_dir / PASSES)
     e = pd.read_parquet(run_dir / ENTRIES)
     if ps[["pool", "worker"]].drop_duplicates().shape[0] > 1:
@@ -154,18 +156,45 @@ def load_run(run_dir) -> dict:
     if not np.array_equal(full(g["num_tokens"].sum()), passes["rows"].to_numpy()):
         raise ValueError(f"{run_dir}: passes.rows != the sum of its entries' num_tokens")
     lists = lambda c: list(full(g[c].apply(list), None))  # noqa: E731
-    passes["req"], passes["nout"], passes["pre"], passes["dropped"] = (
-        [v if v is not None else [] for v in lists(c)] for c in ("r", "num_output", "prefill", "dropped"))
-    cfg = tomllib.loads((run_dir / "run.toml").read_text())
+    e["live"] = e["outcome"].astype(str).eq("live")
+    g = e.groupby("pass", sort=True)
+    passes["req"], passes["nout"], passes["pre"], passes["live"] = (
+        [v if v is not None else [] for v in lists(c)] for c in ("r", "num_output", "prefill", "live"))
     P = int(((cfg.get("candidate") or {}).get("aggregated") or {}).get("pp", 1))
-    runner = (((cfg.get("engine") or {}).get("scheduler") or {}).get("pipeline") or {}).get("runner")
-    if runner not in (None, "sync_v1") or ("pp_step" in ps and ps["pp_step"].notna().any()):
-        raise ValueError(f"{run_dir}: async PP runner ({runner or 'pp_step recorded'}): the pass replay "
-                         "models the sync V1 Q = P loop only; it does not check async_v2 runs")
+    if "pp_step" in ps and ps["pp_step"].notna().any():
+        raise ValueError(f"{run_dir}: async PP runner (pp_step recorded): the pass replay models the "
+                         "sync V1 Q = P loop only; it does not check async_v2 runs")
     out = {"run_dir": run_dir, "cfg": cfg, "P": P, "passes": passes, "requests": req, "stages": None}
     if P > 1:
         out["stages"] = _stage_lists(pd.read_parquet(run_dir / STAGES), passes, P, run_dir)
     return out
+
+
+def _runners(node) -> List[str]:
+    """Every `runner` value anywhere in a run config (global and role-scoped pipelines)."""
+    if isinstance(node, dict):
+        out = [str(v) for k, v in node.items() if k == "runner" and not isinstance(v, (dict, list))]
+        return out + [r for v in node.values() for r in _runners(v)]
+    if isinstance(node, list):
+        return [r for v in node for r in _runners(v)]
+    return []
+
+
+def _check_replayable(run_dir: Path, cfg: dict) -> None:
+    """The replay covers aggregated, sync V1 runs only: refuse P/D (disaggregated) runs and any
+    async runner, global or role-scoped, before reading a pass."""
+    roles = None
+    if (run_dir / "outputs.json").exists():
+        roles = json.loads((run_dir / "outputs.json").read_text()).get("roles")
+    disagg = [k for k in ("prefill", "decode")
+              if k in (cfg.get("candidate") or {}) or k in (cfg.get("engine") or {})]
+    if (roles is not None and roles != ["aggregated"]) or disagg:
+        raise ValueError(f"{run_dir}: a P/D (disaggregated) run (roles {roles}, sections {disagg}): the pass "
+                         "replay supports aggregated runs only")
+    asyn = sorted(set(r for r in _runners(cfg) if r != "sync_v1"))
+    if asyn:
+        raise ValueError(f"{run_dir}: async PP runner ({', '.join(asyn)}): the pass replay models the sync V1 "
+                         "Q = P loop only; it does not check async_v2 runs")
 
 
 def _stage_lists(st: pd.DataFrame, passes: pd.DataFrame, P: int, run_dir) -> pd.DataFrame:
@@ -342,7 +371,7 @@ def check(run: dict, T_s: np.ndarray, stage_times: Callable[[float], List[float]
     arrival = rq["release_s"].to_numpy(float) + buf.to_numpy()
     # A non-final prefill chunk, or an entry whose request left in flight, does not hold its request.
     cont = [[(bool(pf) and o == 0) or bool(dr) for pf, o, dr in zip(pf_k, no_k, dr_k)]
-            for pf_k, no_k, dr_k in zip(p["pre"], p["nout"], p["dropped"])]
+            for pf_k, no_k, dr_k in zip(p["pre"], p["nout"], [[not v for v in k] for k in p["live"]])]
     r = replay(list(p["req"]), arrival, taus, list(x), P, cont=cont)
     out: Dict[str, object] = {"check": "pass_replay", "P": P, "Q": P, "n_passes": n, "timing_label": label,
                               "order": _order(run), "diverged": r["diverged"]}

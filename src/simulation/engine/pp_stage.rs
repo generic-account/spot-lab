@@ -52,7 +52,7 @@ use serde::Serialize;
 
 use super::*;
 use crate::config::{transmitted_rows, CudaGraphMode};
-use crate::scheduler::PpEntry;
+use crate::scheduler::{PpEntry, PpEntryOutcome};
 
 /// Stage timing of a PP pool with `stages > 1` (resolved by the caller from
 /// the pinned engine and the instance network).
@@ -342,6 +342,9 @@ pub(crate) struct PpPipe {
     /// The loop blocks on the oldest entry, a batch in flight, until it
     /// retires.
     blocked: bool,
+    /// Per-pass tables (write-only): requests that finished with entries still in flight, and
+    /// how many; those entries retire as wasted (async V2).
+    finished_inflight: BTreeMap<String, u32>,
 }
 
 impl PpPipe {
@@ -355,6 +358,7 @@ impl PpPipe {
             slots: VecDeque::new(),
             start_queued: false,
             blocked: false,
+            finished_inflight: BTreeMap::new(),
         }
     }
 
@@ -886,6 +890,9 @@ impl Engine {
         let w = self.topology.pools[pool].worker_mut(slot);
         let asynch = w.scheduler.pp_is_async();
         let mut retired = w.scheduler.retire_pp_batch(&b.entries, now);
+        // Per-pass tables (write-only): the per-entry outcomes and the requests finished now.
+        let retired_outcomes = std::mem::take(&mut retired.outcomes);
+        let retired_completed: Vec<String> = retired.completed.iter().map(|r| r.request_id.clone()).collect();
         // SPOTLAB: PP package 4. A NIXL prefill replica's tokens are internal.
         Self::pd_strip_prefill_outputs(role, &mut retired);
         if !retired.prefilled.is_empty() {
@@ -928,25 +935,51 @@ impl Engine {
                 num_output,
             })
             .collect::<Vec<RequestProgress>>();
-        // Entries whose request left while the pass was in flight: cancelled, preempted or, under
-        // async V2, finished before a decode formed after its EOS (wasted). Only then a set.
-        let dropped = if progress.len() == b.entries.len() {
-            Vec::new()
-        } else {
-            let kept: std::collections::HashSet<&str> =
-                progress.iter().map(|p| p.request_id.as_str()).collect();
-            b.entries
-                .iter()
-                .filter(|e| !kept.contains(e.request_id.as_str()))
-                .map(|e| RequestProgress {
+        // Entries whose attempt was not live at retirement (schemas §6.7.9): stale (preempted in
+        // flight; a sampled token may still be delivered), wasted (async V2: the request finished
+        // with this entry still in flight) or cancelled.
+        let mut dropped = Vec::new();
+        let pipe = self.topology.pools[pool].worker_mut(slot).pp.as_mut();
+        for (e, o) in b.entries.iter().zip(&retired_outcomes) {
+            let (end, out) = match *o {
+                PpEntryOutcome::Live => continue,
+                PpEntryOutcome::Stale { delivered } => (PassEntryEnd::Stale, delivered),
+                PpEntryOutcome::Gone => {
+                    let wasted = pipe.as_ref().is_some_and(|p| p.finished_inflight.contains_key(&e.request_id));
+                    (if wasted { PassEntryEnd::Wasted } else { PassEntryEnd::Cancelled }, 0)
+                }
+            };
+            dropped.push((
+                RequestProgress {
                     request_id: e.request_id.clone(),
                     was_prefill: e.prefill,
                     context_tokens: e.start,
                     num_tokens: e.tokens,
-                    num_output: 0,
-                })
-                .collect()
-        };
+                    num_output: out,
+                },
+                end,
+            ));
+        }
+        if let Some(p) = pipe {
+            // Wasted entries consume the count; a request that finished now with later entries
+            // still in flight starts one.
+            for (e, o) in b.entries.iter().zip(&retired_outcomes) {
+                if *o == PpEntryOutcome::Gone {
+                    if let Some(n) = p.finished_inflight.get_mut(&e.request_id) {
+                        *n -= 1;
+                        if *n == 0 {
+                            p.finished_inflight.remove(&e.request_id);
+                        }
+                    }
+                }
+            }
+            for id in &retired_completed {
+                let n = p.batches.iter().filter(|x| x.entries.iter().any(|e| &e.request_id == id)).count() as u32;
+                if n > 0 {
+                    p.finished_inflight.insert(id.clone(), n);
+                }
+            }
+        }
         let info = IterationInfo {
             pool,
             worker: slot,
@@ -1198,6 +1231,55 @@ mod tests {
                 assert!(b.submit < trace.batches[k - 1].retire.unwrap(), "{stop:?}: formed early");
             }
         }
+    }
+
+    /// Per-pass tables (schemas §6.7.9; review r4): the async V2 preemption fixture of
+    /// `scheduler/pp.rs` (`async_v2_preemption_zeroes_placeholders_and_stale_tokens_still_arrive`,
+    /// 3 blocks of 16) run through the engine. Request b is preempted with its step-3 decode in
+    /// flight; that stale decode still delivers b's 2nd token, so the pass's entry for it is
+    /// `Stale` with `num_output` 1, and the outputs summed over every pass entry (live and not)
+    /// equal the tokens delivered. The EOS stop wastes a decode (`Wasted`, 0 output).
+    #[test]
+    fn async_v2_pass_entries_carry_stale_deliveries_and_wasted_rows() {
+        use crate::config::PpRunner;
+        use crate::kv_cache::KVCacheManager;
+        use crate::scheduler::Scheduler;
+        let mut e = Fx::new(2, 1.0, 0.0, 64).engine_with(|c| c.pipeline.runner = Some(PpRunner::AsyncV2));
+        {
+            let w = e.topology.pools[0].worker_mut(0);
+            let mut c = w.scheduler.config().clone();
+            c.enable_chunked_prefill = true;
+            c.long_prefill_token_threshold = 0;
+            c.admission = crate::config::AdmissionRule::FullSequence;
+            let model = Config::test_default().model;
+            let bs = c.block_size;
+            let bytes = 3 * model.kv_block_bytes(bs);
+            let state = model.per_sequence_state_bytes();
+            let kv = KVCacheManager::new(bytes, bs, move |t| model.kv_storage_bytes(t), state, true);
+            let mut sch = Scheduler::new(c, kv);
+            sch.enable_pp(2);
+            w.scheduler = sch;
+        }
+        e.submit(Request::new("a".into(), 0, 0.0, 16, 20));
+        e.submit(Request::new("b".into(), 0, 0.0, 15, 3));
+        let (mut out_sum, mut committed) = (0u64, 0u64);
+        let mut ends = Vec::new();
+        while !e.is_idle() {
+            let o = e.step().unwrap();
+            if let Some(it) = &o.iteration {
+                out_sum += it.progress.iter().map(|p| u64::from(p.num_output)).sum::<u64>();
+                for (p, k) in &it.dropped {
+                    out_sum += u64::from(p.num_output);
+                    ends.push((p.request_id.clone(), *k, p.num_output));
+                }
+            }
+            committed += o.committed.iter().map(|c| u64::from(c.tokens)).sum::<u64>();
+        }
+        assert_eq!(committed, 23, "{ends:?}");
+        assert_eq!(out_sum, committed, "{ends:?}");
+        assert!(ends.iter().any(|(id, k, n)| id == "b" && *k == PassEntryEnd::Stale && *n == 1), "{ends:?}");
+        assert!(ends.iter().any(|(_, k, n)| *k == PassEntryEnd::Wasted && *n == 0), "{ends:?}");
+        assert!(ends.iter().all(|(_, k, _)| *k != PassEntryEnd::Cancelled), "{ends:?}");
     }
 
     /// pp.md §8.3 depth-only sensitivity: sync V1 at `Q = P + 1` keeps sync

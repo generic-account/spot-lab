@@ -85,7 +85,7 @@ def _run_dir(tmp_path, P=2, perturb=None):
                        "entries": len(req[k]), "rows": len(req[k]), "pp_seq": k, "pp_step": None})
         for q in req[k]:
             rows.append({"pass": k, "copy": 0, "req_id": f"{q:08d}", "prefill": k < 2, "context_tokens": 128 + k // 2,
-                         "num_tokens": 1, "num_output": 1, "dropped": False})
+                         "num_tokens": 1, "num_output": 1, "outcome": "live"})
         for s in range(P):
             stages.append({"pass": k, "stage": s, "stages": P, "tau_s": taus[k][s],
                            "compute_start_s": r["c_start"][k, s], "compute_end_s": r["c_end"][k, s],
@@ -208,4 +208,21 @@ def test_load_run_refuses_async_and_width_changes(tmp_path):
     st.loc[st["pass"] >= 20, "stages"] = 1
     st.to_parquet(d / PT.STAGES)
     with pytest.raises(ValueError, match="width changed"):
+        PT.load_run(d)
+
+
+def test_load_run_refuses_pd_and_role_scoped_async(tmp_path):
+    """Review (r4): a shrunk async P/D run looks like P = 1 to the single-worker guard; the replay
+    must refuse P/D runs and role-scoped async runners at entry."""
+    d, _, _ = _run_dir(tmp_path)
+    toml = (d / "run.toml").read_text()
+    (d / "run.toml").write_text(toml + '[engine.prefill.scheduler.pipeline]\nrunner = "async_v2"\n')
+    with pytest.raises(ValueError, match="P/D"):
+        PT.load_run(d)
+    (d / "run.toml").write_text(toml + '[engine.x.scheduler.pipeline]\nrunner = "async_v2"\n')
+    with pytest.raises(ValueError, match="async"):
+        PT.load_run(d)
+    (d / "run.toml").write_text(toml)
+    (d / "outputs.json").write_text('{"roles": ["prefill", "decode"]}')
+    with pytest.raises(ValueError, match="aggregated runs only"):
         PT.load_run(d)

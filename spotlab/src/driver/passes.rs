@@ -8,7 +8,7 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use inference_lab::simulation::IterationInfo;
+use inference_lab::simulation::{IterationInfo, PassEntryEnd};
 use parquet::arrow::ArrowWriter;
 use serde_json::{json, Value};
 
@@ -80,7 +80,7 @@ struct EntryRows {
     context_tokens: Vec<u32>,
     num_tokens: Vec<u32>,
     num_output: Vec<u16>,
-    dropped: Vec<bool>,
+    outcome: Vec<&'static str>,
 }
 
 #[derive(Default)]
@@ -126,13 +126,18 @@ impl PassSink {
         p.start.push(it.start_time);
         p.end.push(it.end_time);
         p.entries.push(sat16((it.progress.len() + it.dropped.len()) as u64));
-        let rows: u64 = it.progress.iter().chain(&it.dropped).map(|e| u64::from(e.num_tokens)).sum();
+        let rows: u64 = it.progress.iter().chain(it.dropped.iter().map(|d| &d.0)).map(|e| u64::from(e.num_tokens)).sum();
         p.rows.push(rows.min(u64::from(u32::MAX)) as u32);
         p.pp_seq.push(it.pp.as_ref().map(|t| t.seq));
         p.pp_step.push(it.pp.as_ref().and_then(|t| t.step));
         let e = &mut self.entries.1;
-        let flagged = it.progress.iter().map(|x| (x, false)).chain(it.dropped.iter().map(|x| (x, true)));
-        for (x, dropped) in flagged {
+        let end = |k: PassEntryEnd| match k {
+            PassEntryEnd::Stale => "stale",
+            PassEntryEnd::Cancelled => "cancelled",
+            PassEntryEnd::Wasted => "wasted",
+        };
+        let flagged = it.progress.iter().map(|x| (x, "live")).chain(it.dropped.iter().map(|(x, k)| (x, end(*k))));
+        for (x, outcome) in flagged {
             let (copy, req) = split_id(&x.request_id)?;
             e.pass.push(pass);
             e.copy.push(copy);
@@ -141,7 +146,7 @@ impl PassSink {
             e.context_tokens.push(x.context_tokens);
             e.num_tokens.push(x.num_tokens);
             e.num_output.push(sat16(u64::from(x.num_output)));
-            e.dropped.push(dropped);
+            e.outcome.push(outcome);
         }
         if let Some(t) = &it.pp {
             let s = &mut self.stages.1;
@@ -188,7 +193,7 @@ impl PassSink {
             t.u32("context_tokens", r.context_tokens);
             t.u32("num_tokens", r.num_tokens);
             t.u16("num_output", r.num_output);
-            t.boolean("dropped", r.dropped);
+            t.dict("outcome", r.outcome);
             self.entries.0.put(t)?;
         }
         if all || self.stages.1.pass.len() >= FLUSH {

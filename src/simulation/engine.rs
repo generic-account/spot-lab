@@ -1115,9 +1115,22 @@ pub struct IterationInfo {
     /// SPOTLAB: per-pass tables (schemas §6.7.9). Entries of a pipelined PP pass whose request was
     /// cancelled or preempted while the pass was in flight: computed and priced at submission,
     /// no output (`num_output` 0). Not in `progress`; empty for every other pass.
-    pub dropped: Vec<RequestProgress>,
+    pub dropped: Vec<(RequestProgress, PassEntryEnd)>,
     /// SPOTLAB: per-pass tables. The stage times of a retired pipelined PP pass; `None` otherwise.
     pub pp: Option<Box<PpPassTimes>>,
+}
+
+/// SPOTLAB: per-pass tables (schemas §6.7.9). How an entry of a retired pipelined PP pass ended
+/// when its attempt was no longer live at retirement (`IterationInfo::dropped`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassEntryEnd {
+    /// Its request was preempted while the entry was in flight; `num_output` is the sampled
+    /// token still delivered to it (0 or 1).
+    Stale,
+    /// Its request was cancelled (timeout, abort) while the entry was in flight.
+    Cancelled,
+    /// Async V2: its request finished (EOS) before this decode, formed past the stop, retired.
+    Wasted,
 }
 
 /// SPOTLAB: per-pass tables (schemas §6.7.9). Stage times of one retired pipelined PP batch.
