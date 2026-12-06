@@ -204,3 +204,78 @@ fn pending_detection_keeps_the_idle_tail() {
     assert!(log.lock().unwrap().contains(&"on_kill:0:true:0@760".to_string()));
     assert!(out.sim_end >= 760.0, "{}", out.sim_end);
 }
+
+/// A kill just inside the refund horizon whose detection lands past it. t_end = 600, horizon
+/// 3600 s, so the tail ends at 4200; the zero-lead kill is at 4190 and detect_s = 60 puts the
+/// detection at 4250 > 4200: it must still run (and launch the replacement at 4250).
+#[test]
+fn detection_past_the_refund_horizon_is_processed() {
+    let (pol, log) = logged(Drain::default(), false);
+    let mut f = fx(vec![active(Market::Spot)], vec![(0.0, 64, 200)], 60.0);
+    f.t_end = 600.0;
+    f.events = vec![ev(1, 4190.0, spot_pool(), 1.0)];
+    let out = driver(f, pol).run().unwrap();
+    let d = &out.driver;
+    assert_eq!(kinds(d, 0), vec![(4190.0, "notice"), (4190.0, "kill"), (4250.0, "detect")]);
+    assert_eq!(kinds(d, 1), vec![(4250.0, "launch")]);
+    assert!(log.lock().unwrap().contains(&"on_kill:0:true:0@4250".to_string()));
+}
+
+/// An arrival exactly at the kill time (t = 1). Round robin over [worker 0 (spot), worker 1
+/// (on-demand)]: A@0 → 0, B@0.5 → 1, C@1 → 0. The kill (§8.2 step 2) comes before arrivals at
+/// the same t (step 7), so C is not in flight at the kill. With d = 5 the router still sees
+/// worker 0: C parks on the dead replica and fails at detection, 6. With d = 0 worker 0 is gone
+/// when C arrives: C goes to worker 1 and never fails; only A fails, at 1.
+#[test]
+fn arrival_at_the_kill_time_is_not_in_flight() {
+    let reqs = || vec![(0.0, 64, 2000), (0.5, 64, 2000), (1.0, 64, 2000)];
+    let fleet = || vec![active(Market::Spot), active(Market::OnDemand)];
+    for (dly, c_fails) in [(5.0, vec![6.0]), (0.0, vec![])] {
+        let (pol, _log) = logged(Drain::default(), false);
+        let out = driver(fx(fleet(), reqs(), dly), pol).run().unwrap();
+        let d = &out.driver;
+        assert_eq!(marks(req_at(d, 0.0), "failed"), vec![1.0], "d = {dly}");
+        assert_eq!(marks(req_at(d, 0.5), "failed"), Vec::<f64>::new(), "d = {dly}");
+        assert_eq!(marks(req_at(d, 1.0), "failed"), c_fails, "d = {dly}");
+        if dly > 0.0 {
+            let det = detection(d);
+            assert_eq!(det["routed_to_dead"], 1);
+            assert_eq!(det["failed_at_detect"], 1);
+        }
+        assert_no_dup_or_loss(d);
+    }
+}
+
+/// Mixed notice and deferred kill in one event (arch §8.2 step 3 with §8.9). Fleet: spot slot 0
+/// (zero lead, deferred kill, d = 5), spot slot 1 (120 s notice), on-demand; one sequence per
+/// worker. Round robin at 0 sends r0..r5 to workers 0,1,2,0,1,2; r3, r4, r5 wait. At t = 1, r0
+/// and r3 fail with worker 0 (held). Worker 1's waiting r4 is re-routed at the notice and
+/// resubmitted at 1; the router still sees worker 0 (not yet detected) and round robin's next
+/// slot is worker 0, so r4 parks there and fails at its detection, 6.
+#[test]
+fn notice_reroute_can_land_on_an_undetected_dead_replica() {
+    let (pol, _log) = logged(Drain::default(), false);
+    let fleet = vec![active(Market::Spot), active(Market::Spot), active(Market::OnDemand)];
+    let mut f = fx(fleet, (0..6).map(|_| (0.0, 64, 2000)).collect(), 5.0);
+    f.notice = Some(Arc::new(LeadBySlot));
+    f.max_num_seqs = 1;
+    let out = driver(f, pol).run().unwrap();
+    let d = &out.driver;
+    let by_id = |n: usize| {
+        d.requests()
+            .iter()
+            .find(|r| r.id.0 == format!("0/{n:08}"))
+            .unwrap_or_else(|| panic!("no request {n}"))
+    };
+    assert_eq!(marks(by_id(0), "failed"), vec![1.0]);
+    assert_eq!(marks(by_id(3), "failed"), vec![1.0]);
+    let r4 = by_id(4);
+    assert_eq!(marks(r4, "reroute"), vec![1.0], "{:?}", r4.recovery);
+    assert_eq!(marks(r4, "failed"), vec![6.0], "{:?}", r4.recovery);
+    let f4 = r4.recovery.iter().find(|m| m.kind == "failed").unwrap();
+    assert_eq!(f4.instance, Some(InstanceId(0)));
+    let det = detection(d);
+    assert_eq!(det["routed_to_dead"], 1);
+    assert_eq!(det["failed_at_detect"], 1);
+    assert_no_dup_or_loss(d);
+}

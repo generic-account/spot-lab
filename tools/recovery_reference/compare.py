@@ -146,16 +146,118 @@ def ff_requests(ff_dir: Path):
     return out
 
 
-def sim_fates(reqs):
+EPS = 1e-9
+FINAL = ("timed_out", "dropped", "rejected")  # a failed attempt may end here instead of a resubmit
+
+
+def rid_of(r) -> str:
+    return f'{r["copy"]}/{r["req_id"]}'
+
+
+def victim_fates(reqs, insts) -> dict:
+    """{rid: fate} of each request's attempt on an initial noticed instance, from its recovery
+    marks on that instance only (attempts on later instances do not hide it): `reroute`,
+    `recomputed_at_notice` (failed at a positive-lead notice), `recomputed_at_kill` (failed at the
+    kill or, deferred, at detection), `in_place` (noticed there and neither)."""
+    vict = {i.id: i for i in insts if i.purpose == "initial" and i.noticed_s is not None}
     out = {}
     for r in reqs:
-        kinds = [m["kind"] for m in r["recovery"]]
-        rid = f'{r["copy"]}/{r["req_id"]}'
-        if r["recovery_path"] is not None:
-            out[rid] = r["recovery_path"]
-        elif "reroute" in kinds:
-            out[rid] = "reroute"
+        on = [m for m in r["recovery"] if m.get("instance") in vict]
+        if not on:
+            continue
+        kinds = [m["kind"] for m in on]
+        if "reroute" in kinds:
+            out[rid_of(r)] = "reroute"
+        elif "failed" in kinds:
+            f = next(m for m in on if m["kind"] == "failed")
+            v = vict[f["instance"]]
+            at_notice = v.deadline_s > v.noticed_s and abs(f["t_s"] - v.noticed_s) <= EPS
+            out[rid_of(r)] = "recomputed_at_notice" if at_notice else "recomputed_at_kill"
+        elif "noticed" in kinds:
+            out[rid_of(r)] = "in_place"
     return out
+
+
+def attempt_invariants(d: Diff, reqs, insts) -> dict:
+    """Exact per-attempt rules, whatever the router and however approximate the fate prediction
+    (arch §8.2, §8.9). Every `failed` mark is on a reference instance, while it serves (not before
+    its serving start), at one of its loss times: the kill, the detection of a deferred kill, the
+    notice or the workers' kill (replay); an attempt fails at most once (a second failure needs a
+    resubmit in between); and every failure is followed by a resubmit or ends the request with a
+    final non-completed status (timed out, dropped, rejected)."""
+    by_id = {i.id: i for i in insts}
+    bad = {"unknown": [], "time": [], "before_serving": [], "twice": [], "unresolved": []}
+    n_fail = 0
+    for r in reqs:
+        rid = rid_of(r)
+        failed = False
+        for m in r["recovery"]:
+            k = m["kind"]
+            if k == "resubmit":
+                failed = False
+                continue
+            if k != "failed":
+                continue
+            n_fail += 1
+            if failed:
+                bad["twice"].append(rid)
+            failed = True
+            v = by_id.get(m.get("instance"))
+            if v is None:
+                bad["unknown"].append(rid)
+                continue
+            t = m["t_s"]
+            ok_t = [x for x in (v.ended_s, v.detected_s, v.noticed_s, v.workers_killed_s) if x is not None]
+            if not any(abs(t - x) <= EPS for x in ok_t):
+                bad["time"].append(rid)
+            start = v.serving_from
+            if start is None or t < start - EPS:
+                bad["before_serving"].append(rid)
+        if failed and r["status"] not in FINAL:
+            bad["unresolved"].append(rid)
+    d.add("attempts", "failures on an unknown instance", [], bad["unknown"][:5], ok=not bad["unknown"])
+    d.add("attempts", "failures not at a kill / detection / notice of their instance", [],
+          bad["time"][:5], ok=not bad["time"])
+    d.add("attempts", "failures before their instance serves", [], bad["before_serving"][:5],
+          ok=not bad["before_serving"])
+    d.add("attempts", "attempts failing twice (no resubmit between)", [], bad["twice"][:5], ok=not bad["twice"])
+    d.add("attempts", "failures without a resubmit or a final status", [], bad["unresolved"][:5],
+          ok=not bad["unresolved"])
+    return {"failed_marks": n_fail, **{k: len(v) for k, v in bad.items()}}
+
+
+def detection_totals(d: Diff, reqs, evs, summ) -> None:
+    """Exact detection counters under every router (arch §8.9): each `detect` row's
+    failed_at_kill / failed_at_detect equal the failed marks on that instance at its kill / its
+    detection; summary.failed_at_detect is their sum; and every request routed to a dead replica
+    fails at its detection (routed_to_dead == failed_at_detect) unless it ended (timed out,
+    dropped) while parked, which can only lower failed_at_detect by that many."""
+    rows = [e for e in evs if e["kind"] == "detect"]
+    marks = [(m["instance"], m["t_s"]) for r in reqs for m in r["recovery"] if m["kind"] == "failed"]
+    tot_det = tot_routed = 0
+    for e in rows:
+        i, td, tk = e["instance"], e["t_s"], e["details"]["kill_s"]
+        n_k = sum(1 for j, t in marks if j == i and abs(t - tk) <= EPS)
+        n_d = sum(1 for j, t in marks if j == i and abs(t - td) <= EPS)
+        d.add(f"inst {i}", "detect.failed_at_kill == failed marks at the kill",
+              e["details"]["failed_at_kill"], n_k, ok=e["details"]["failed_at_kill"] == n_k)
+        d.add(f"inst {i}", "detect.failed_at_detect == failed marks at detection",
+              e["details"]["failed_at_detect"], n_d, ok=e["details"]["failed_at_detect"] == n_d)
+        tot_det += n_d
+        tot_routed += e["details"]["routed_to_dead"]
+    sd = summ.get("detection") or {}
+    if not rows and not sd:
+        return
+    d.add("detection", "summary.failed_at_detect == failed marks at detection", tot_det,
+          sd.get("failed_at_detect"), ok=sd.get("failed_at_detect") == tot_det)
+    d.add("detection", "summary.routed_to_dead == detect rows", tot_routed, sd.get("routed_to_dead"),
+          ok=sd.get("routed_to_dead") == tot_routed)
+    wins = [(e["details"]["kill_s"], e["t_s"]) for e in rows]
+    exits = sum(1 for r in reqs if r["status"] in FINAL and r["final_s"] is not None
+                and any(a - EPS <= r["final_s"] < b + EPS for a, b in wins))
+    gap = (sd.get("routed_to_dead") or 0) - (sd.get("failed_at_detect") or 0)
+    d.add("detection", "routed_to_dead - failed_at_detect (requests ending while parked)",
+          f"0..{exits}" if exits else 0, gap, ok=0 <= gap <= exits)
 
 
 def sim_realized_victims(evs):
@@ -188,6 +290,7 @@ def slice_request_checks(d: Diff, reqs, ref, policy):
             if want is None or abs(m["t_s"] - want) > 1e-9:
                 n_bad += 1
     d.add("requests", "failures not at a reference victim's notice/kill", 0, n_bad, ok=n_bad == 0)
+    attempt_invariants(d, reqs, ref.insts)
     # re-routed (queued at the notice) requests are resubmitted too
     d.add("requests", "failed + rerouted == resubmissions", n_fail + n_reroute, n_resub,
           ok=n_fail + n_reroute == n_resub)
@@ -271,9 +374,7 @@ def detection_checks(d: Diff, sc, ref, summ, evs, reqs, ff):
               ok=sd.get("routed_to_dead") == n_win)
         d.add("detection", "summary.failed_at_detect (round robin)", n_win, sd.get("failed_at_detect"),
               ok=sd.get("failed_at_detect") == n_win)
-    else:
-        ok = (sd.get("failed_at_detect") or 0) <= (sd.get("routed_to_dead") or 0)
-        d.add("detection", "failed_at_detect <= routed_to_dead", True, ok, ok=ok)
+    detection_totals(d, reqs, evs, summ)
 
 
 def compare(name: str, sim_dir: Path, ff: list | None, toml: Path | None = None) -> tuple:
@@ -358,53 +459,47 @@ def compare(name: str, sim_dir: Path, ff: list | None, toml: Path | None = None)
         fates_out = slice_request_checks(d, reqs, ref, sc.policy)
     elif ff is not None and reqs is not None:
         pred = request_fates(ff, ref.insts, sc.policy, sc.router)
-        got = sim_fates(reqs)
-        # failure-free placement only covers the initial fleet; ignore later instances' requests
+        # Fates of the attempts on initial noticed instances, from their marks there only: a
+        # later attempt on a replacement (outside the reference, e.g. s8 at d = 60) does not hide
+        # them; its own failures are held to the exact rules of attempt_invariants.
+        got = victim_fates(reqs, ref.insts)
         keys = sorted(set(pred) | set(got))
         n_mis = n_approx_mis = 0
         mis = []
-        # Outside the reference: requests failing on a later (non-initial) instance, which it
-        # assumes gets no failure-free work (e.g. s8 at d = 60: the replacement's backlog at its
-        # kill). Not compared; counted in their own row.
-        later_ids = {i.id for i in ref.insts if i.purpose != "initial"}
-        later = {f'{r["copy"]}/{r["req_id"]}' for r in reqs
-                 if any(m["kind"] == "failed" and m.get("instance") in later_ids for m in r["recovery"])}
-        # load-aware routers: requests released in a detection window may or may not reach the
-        # dead replica, so they are approx (wherever the failure-free run placed them)
+        # Load-aware routers: which requests released in a detection window reach the dead
+        # replica is not predictable, so their fates are approx (timing / replica only: the
+        # attempt rules below still apply to them).
         window = (detection_window_rids(ff, ref.insts, sc.policy)
                   if sc.router != "round_robin" else set())
+        approx = window | {k for k, x in pred.items() if x[1]}
         for k in keys:
-            if k in later:
-                continue
             p = pred.get(k, (None, False))
             g = got.get(k)
             if p[0] != g:
-                if p[1] or k in window:
+                if k in approx:
                     n_approx_mis += 1
                 else:
                     n_mis += 1
-                mis.append((k, p[0], p[1] or k in window, g))
-        # The count rows compare exact predictions only (approx ones are counted above).
-        skip = later | window | {k for k, x in pred.items() if x[1]}
+                mis.append((k, p[0], k in approx, g))
+        # Count rows over the exact predictions; the approx ones are counted above.
         cnt = lambda m, v: sum(1 for k, x in m.items()
-                               if k not in skip and (x[0] if isinstance(x, tuple) else x) == v)
+                               if k not in approx and (x[0] if isinstance(x, tuple) else x) == v)
         for kind in ("reroute", "in_place", "recomputed_at_notice", "recomputed_at_kill"):
             d.add("requests", f"n_{kind}", cnt(pred, kind), cnt(got, kind),
                   ok=cnt(pred, kind) == cnt(got, kind))
-        pred = {k: x for k, x in pred.items() if k not in skip}
-        n_failed_attempts = sum(sum(1 for m in r["recovery"] if m["kind"] == "failed")
-                                for r in reqs if f'{r["copy"]}/{r["req_id"]}' not in skip)
-        d.add("requests", "requests left out of counts (approx / window / later instance)",
-              len(skip), len(skip), ok=True)
-        if later:
-            d.add("requests", "requests failing on later instances (not predicted)", None, len(later), ok=True)
-        d.add("requests", "failed attempts (sim) vs predicted fails",
-              sum(1 for x in pred.values() if x[0].startswith("recomputed")), n_failed_attempts,
-              ok=sum(1 for x in pred.values() if x[0].startswith("recomputed")) == n_failed_attempts)
+        initial = {i.id for i in ref.insts if i.purpose == "initial"}
+        n_init_fail = sum(1 for r in reqs if rid_of(r) not in approx for m in r["recovery"]
+                          if m["kind"] == "failed" and m.get("instance") in initial)
+        n_pred_fail = sum(1 for k, x in pred.items() if k not in approx and x[0].startswith("recomputed"))
+        d.add("requests", "failed attempts on initial instances (exact predictions)", n_pred_fail,
+              n_init_fail, ok=n_pred_fail == n_init_fail)
+        d.add("requests", "requests with an approx fate (info)", len(approx), len(approx), ok=True)
         d.add("requests", "exact request-fate mismatches", 0, n_mis, ok=n_mis == 0)
+        inv = attempt_invariants(d, reqs, ref.insts)
         n_not_done = sum(1 for r in reqs if r["counted"] and r["status"] != "completed")
         d.add("requests", "counted requests not completed", 0, n_not_done, ok=n_not_done == 0)
-        fates_out = {"n_exact_mismatch": n_mis, "n_approx_mismatch": n_approx_mis, "mismatches": mis[:50]}
+        fates_out = {"n_exact_mismatch": n_mis, "n_approx_mismatch": n_approx_mis, "mismatches": mis[:50],
+                     "attempts": inv}
     if not is_trace:
         detection_checks(d, sc, ref, summ, evs, reqs, ff)
     return sc, ref, d, fates_out

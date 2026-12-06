@@ -1039,11 +1039,21 @@ impl Driver {
         // A pending detection (arch §8.9) launches the replacement: the tail must reach it.
         let kill_pending = self.ext.values().any(|e| matches!(e, Ext::Kill(_) | Ext::Detect(_)));
         let env_in_tail = self.env.peek_time().is_some_and(|t| t < full);
-        if self.skip_idle_tail && !kill_pending && !env_in_tail {
+        let base = if self.skip_idle_tail && !kill_pending && !env_in_tail {
             p.t_end
         } else {
             full
-        }
+        };
+        // A detection pending for a kill already applied (so at or before the horizon) is
+        // processed even when it lands past the horizon (t_k + d > t_end + H); `max_tail` still
+        // caps the run.
+        let last_detect = self
+            .ext
+            .keys()
+            .filter(|k| k.1 == C_DETECT)
+            .map(|k| k.0 .0)
+            .fold(f64::NEG_INFINITY, f64::max);
+        base.max(last_detect)
     }
 
     /// Runs to the stop condition (arch §6.2: max(t_end + refund horizon, resolution of all
