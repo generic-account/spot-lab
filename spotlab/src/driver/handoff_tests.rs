@@ -936,7 +936,7 @@ fn shrunk_nixl_prefill_hands_off_to_a_pp1_decoder() {
         .collect();
     assert_eq!(killed.len(), 1, "{killed:?}");
     let joined: Vec<(f64, usize)> =
-        d.pp.events.iter().filter(|e| e.transition == "joined").map(|e| (e.time, e.width)).collect();
+        d.rt.events.iter().filter(|e| e.transition == "joined").map(|e| (e.time, e.width)).collect();
     let shrunk = joined.iter().find(|j| j.1 == 1).expect("a P' = 1 join").0;
     let restored = joined.iter().find(|j| j.1 == 2 && j.0 > shrunk).map_or(f64::INFINITY, |j| j.0);
     // The survivor hands off as a P' = 1 NIXL prefill while shrunk.
@@ -1043,7 +1043,7 @@ fn spotserve_nixl_prefill_reshards_under_handoff_traffic() {
     assert!(ss["reconfigurations"].as_u64().unwrap() >= 1, "{ss:#}");
     assert_eq!(ss["planned_replicas"], serde_json::json!(2), "{ss:#}");
     let joined: Vec<(f64, usize)> =
-        d.pp.events.iter().filter(|e| e.transition == "joined").map(|e| (e.time, e.width)).collect();
+        d.rt.events.iter().filter(|e| e.transition == "joined").map(|e| (e.time, e.width)).collect();
     let restore = joined.iter().find(|j| j.0 > 5.0 && j.1 == 2).expect("restored at P = 2").0;
     // The healthy replica kept handing off until the restore froze it, and again after.
     let delivered: Vec<_> = handoffs(&d).into_iter().filter(|h| h.outcome == Some("delivered")).collect();

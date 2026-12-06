@@ -666,7 +666,7 @@ impl Driver {
             names.iter().enumerate().map(|(k, n)| (n.to_string(), f(k))).collect::<serde_json::Map<_, _>>().into()
         };
         let s = summary.as_object_mut().unwrap();
-        if !self.pp.epochs.is_empty() {
+        if !self.pp_roles().is_empty() {
             s.insert("pp".into(), self.pp_summary());
         }
         // arch §8.9: only with a detection delay.
@@ -816,9 +816,9 @@ impl Driver {
             reconfiguring: f64,
             serving: BTreeMap<usize, f64>,
         }
-        let mut totals: BTreeMap<_, Totals> = self.pp.epochs.keys().map(|&r| (r, Totals::default())).collect();
+        let mut totals: BTreeMap<_, Totals> = self.pp_roles().into_iter().map(|r| (r, Totals::default())).collect();
         let mut last = BTreeMap::new();
-        let mut add = |event: &super::pp::ReplicaEvent, end: f64| {
+        let mut add = |event: &super::runtime::ReplicaEvent, end: f64| {
             let dt = (end.min(self.p.t_end) - event.time.max(self.p.t_warm)).max(0.0);
             let role = totals.get_mut(&event.role).unwrap();
             match event.state {
@@ -827,7 +827,7 @@ impl Driver {
                 ReplicaState::Serving => *role.serving.entry(event.width).or_default() += dt,
             }
         };
-        for event in &self.pp.events {
+        for event in self.pp_replica_events() {
             if let Some(previous) = last.insert(event.key.replica, event) {
                 add(previous, event.time);
             }
@@ -842,7 +842,7 @@ impl Driver {
                 "reconfiguring_replica_s": totals.reconfiguring,
                 "serving_replica_s_by_p": totals.serving,
                 "reload": spec.reload,
-                "detect_s": spec.detect_s,
+                "detect_s": self.role_spec(role).unwrap().detect_s,
                 "restart_s": spec.restart_s,
                 "local_reload_bytes_per_s": spec.local_bytes_per_s,
             });

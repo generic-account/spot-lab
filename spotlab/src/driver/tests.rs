@@ -459,6 +459,7 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
             pp: fx.pp,
             load: fx.load.clone(),
             nic_burst: fx.nic_burst.clone(),
+            detect_s: fx.detect_s,
         }],
         slos: vec![SloConfig {
             name: "loose".into(),
@@ -476,7 +477,6 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
         rec_flow_cap: None,
         probe_s: fx.probe_s,
         avail_out: fx.avail_out,
-        detect_s: fx.detect_s,
     };
     Driver::new(DriverInit {
         params,
@@ -909,7 +909,7 @@ fn kill_after_retire_is_noop() {
     let d = &out.driver;
     let i0 = d.instances().next().unwrap();
     assert_eq!(i0.end, Some((125.0, EndKind::ProviderKill)));
-    assert!(i0.workers().is_empty());
+    assert!(d.inst_workers(i0.id()).is_empty());
     // No kill reports at 125 (nothing left to kill).
     assert!(!d.trace.iter().any(|s| s == "kill_report@125"));
 }
@@ -2904,7 +2904,7 @@ mod pp_tests {
             fleet: vec![active(Market::Spot); width],
             pp: Some(PpRoleSpec {
                 layout: LayoutId(12), gpus_per_member: 1, stages: vec![WeightLoad::Fixed { s: 3.0 }; width],
-                detect_s: 0.0, restart_s: 1.0, reload: PpReload::RemoteAll,
+                restart_s: 1.0, reload: PpReload::RemoteAll,
                 local_bytes_per_s: None, deserialize_bytes_per_s: 100.0, retain_checkpoints: false, shrinks: Vec::new(), reshard: None,
             }),
             t_end: 40.0,
@@ -2998,8 +2998,8 @@ mod pp_tests {
             let loss = &log.lock().unwrap().failure[0].1;
             assert_eq!(loss.failed_execution, Some(key(0)));
             assert!(matches!(loss.cause, PpFailureCause::Retirement(PpRetirement::StartupNotice)) == (lead > 0.0));
-            assert_eq!(d.pp.events.iter().filter(|e| e.key == key(0) && e.transition == "joined").count(), 0);
-            assert!(!d.pp.events.iter().any(|e| e.key == key(0) && e.transition == "attached") || pre_attached);
+            assert_eq!(d.rt.events.iter().filter(|e| e.key == key(0) && e.transition == "joined").count(), 0);
+            assert!(!d.rt.events.iter().any(|e| e.key == key(0) && e.transition == "attached") || pre_attached);
             assert!(d.requests()[0].obs.first_submit_t().unwrap() > 9.0);
             assert_no_dup_or_loss(&d);
         }
@@ -3251,7 +3251,7 @@ mod pp_tests {
         assert_eq!(f.expected_repair, Some(key(1)));
         assert_eq!(victims(f), vec![(0, Some(90), PpPhysicalLossKind::ProviderKill), (1, Some(91), PpPhysicalLossKind::ProviderKill)]);
         assert_eq!(f.failed, d.requests().iter().map(|r| r.id.clone()).collect::<Vec<_>>());
-        assert_eq!(d.replicas[0].view.generation, 1);
+        assert_eq!(d.rt.replicas[0].generation, 1);
         assert_eq!(d.trace.iter().filter(|s| s.starts_with("kill_report@")).count(), 1);
         for id in [0, 1] { assert_eq!(d.insts[&InstanceId(id)].end, Some((4.0, EndKind::ProviderKill))); }
         assert_eq!(log.legacy_failed, 0);
@@ -3277,7 +3277,7 @@ mod pp_tests {
         assert_eq!(f.failed_execution, Some(key(0)));
         assert_eq!(victims(f), vec![(0, Some(90), PpPhysicalLossKind::ProviderKill), (1, Some(91), PpPhysicalLossKind::ProviderKill)]);
         assert!(f.failed.is_empty());
-        assert!(d.pp.history.is_empty());
+        assert!(d.rt.worker_to_exec.is_empty());
         assert_eq!(d.flows.len(), 2);
         assert!(d.flows.iter().all(|f| f.cancelled && f.end == Some(7.0) && f.moved == Some(100)));
     }
@@ -3294,7 +3294,7 @@ mod pp_tests {
         });
         let (mut d, log) = scenario(fx, None, &[(4, 7.0, &[0], 0.0)],
             vec![(0.0, Command::Plans(vec![plan(ReplicaTarget::New, vec![launch(), launch()])]))]);
-        d.pp.source_fixture.insert((Role::Aggregated, 1), InstanceId(0));
+        d.rt.source_fixture.insert((Role::Aggregated, 1), InstanceId(0));
         let d = d.run().unwrap().driver;
         let f = &log.lock().unwrap().failure[0].1;
         assert_eq!(victims(f), vec![(0, Some(4), PpPhysicalLossKind::ProviderKill)]);
@@ -3313,8 +3313,8 @@ mod pp_tests {
             let d = d.run().unwrap().driver;
             let log = log.lock().unwrap();
             assert_eq!(d.insts[&InstanceId(2)].end, Some((3.0, EndKind::ProviderKill)));
-            assert_eq!(d.replicas[0].view.generation, 1);
-            let members = &d.replicas[0].view.members;
+            assert_eq!(d.rt.replicas[0].generation, 1);
+            let members = &d.rt.replicas[0].members;
             assert!(!members.iter().any(|m| m.instance == InstanceId(2)));
             if tied {
                 assert_eq!(log.failure.len(), 1);
@@ -3355,14 +3355,14 @@ mod pp_tests {
         for boot in [2.0, 4.0, 6.0] {
             let mut fx = fixtures(2);
             fx.lifecycle.boot_s = boot;
-            fx.pp.as_mut().unwrap().detect_s = 2.0;
+            fx.detect_s = 2.0;
             fx.reqs = vec![(0.0, 64, 10)];
             let (d, log) = scenario(fx, Some(ReplaceAt::Notice), &[(1, 1.0, &[1], 22.0), (2, 3.0, &[0], 0.0)], vec![]);
             let d = d.run().unwrap().driver;
             let inst = &d.insts[&InstanceId(2)];
             let loads: Vec<_> = inst.phys.timeline.transitions.iter().filter(|(_, s)| *s == LifecycleState::LoadingWeights).collect();
             assert_eq!(loads, vec![&((1.0_f64 + boot).max(5.0), LifecycleState::LoadingWeights)]);
-            assert_eq!(d.replicas[0].view.members[1].instance, InstanceId(2));
+            assert_eq!(d.rt.replicas[0].members[1].instance, InstanceId(2));
             assert_eq!(d.insts.len(), 4);
             let log = log.lock().unwrap();
             assert_eq!(log.failure.len(), 1);
@@ -3445,7 +3445,7 @@ mod pp_tests {
     fn replay_hold_survives_duplicate_deferred_resubmit_timeout_and_superseding_generation() {
         let mut fx = fixtures(2);
         fx.fleet.extend(vec![active(Market::OnDemand); 2]);
-        fx.pp.as_mut().unwrap().detect_s = 5.0;
+        fx.detect_s = 5.0;
         fx.reqs = vec![(0.0, 64, 10), (0.0, 64, 10), (0.1, 64, 10)];
         fx.max_num_seqs = 1;
         fx.t_abandon = 4.0;
@@ -3462,7 +3462,7 @@ mod pp_tests {
         d.dispatch(None, |_, c| c.resubmit(&[held[0].1.clone()], c.now())).unwrap();
         for (i, _) in &held { assert_eq!(d.requests()[*i].status, Status::HeldFailed); }
         before(&mut d, 8.0);
-        assert_eq!(d.replicas[0].view.generation, 2);
+        assert_eq!(d.rt.replicas[0].generation, 2);
         assert!(log.lock().unwrap().failure.iter().any(|(t, f)| *t == 7.0
             && f.failed_execution == Some(key(0)) && f.expected_repair.is_none()));
         d.dispatch_engine(step(&d, None, vec![duplicate])).unwrap();
@@ -3481,7 +3481,7 @@ mod pp_tests {
     fn pp_detect_s_delays_only_zero_lead_kills_and_keeps_the_dead_worker_routable() {
         for lead in [3.0, 0.0] {
             let mut fx = fixtures(2);
-            fx.pp.as_mut().unwrap().detect_s = 5.0;
+            fx.detect_s = 5.0;
             fx.reqs = vec![(0.0, 64, 2000), (3.0, 64, 4)];
             fx.t_end = 200.0;
             let (d, log) = scenario(fx, Some(ReplaceAt::Kill), &[(1, 2.0, &[1], lead)], vec![]);
@@ -3518,7 +3518,7 @@ mod pp_tests {
     #[test]
     fn pp_startup_loss_detection_without_worker_extends_the_tail() {
         let mut fx = fixtures(2);
-        fx.pp.as_mut().unwrap().detect_s = 10.0;
+        fx.detect_s = 10.0;
         fx.reqs = vec![];
         fx.t_end = 25.0;
         let (d, log) = scenario(fx, Some(ReplaceAt::Kill), &[(1, 2.0, &[1], 0.0), (2, 18.5, &[2], 0.0)], vec![]);
@@ -3534,7 +3534,7 @@ mod pp_tests {
     fn deferred_terminate_and_kill_workers_have_distinct_causes() {
         for user in [false, true] {
             let mut fx = fixtures(2);
-            fx.pp.as_mut().unwrap().detect_s = 9.0;
+            fx.detect_s = 9.0;
             fx.reqs = vec![(0.0, 64, 5)];
             let action = if user { Command::Terminate(InstanceId(1)) } else { Command::KillWorkers(InstanceId(1)) };
             let (d, log) = scenario(fx, Some(ReplaceAt::Kill), &[], vec![(2.0, action)]);
@@ -3576,7 +3576,7 @@ mod pp_tests {
         assert_eq!(*t, 0.0);
         assert_eq!(f.cause, PpFailureCause::RequestFailure(FailKind::NoWorker));
         assert!(f.expected_repair.is_none() && f.failed_execution.is_none());
-        assert_eq!(d.replicas[0].view.generation, 0);
+        assert_eq!(d.rt.replicas[0].generation, 0);
         assert_eq!(d.requests()[0].attempts, 2);
         assert_no_dup_or_loss(&d);
     }
@@ -3607,8 +3607,8 @@ mod pp_tests {
         let (d, log) = scenario(fx, Some(ReplaceAt::Kill), &[(1, 10.0, &[1], 0.0)], vec![(0.0, Command::Plans(vec![new]))]);
         let d = d.run().unwrap().driver;
         assert_eq!(log.lock().unwrap().ready, vec![(22.0, key(1))]);
-        assert!(d.pp.events.iter().all(|e| e.key != key(0) || e.transition != "attached"));
-        assert_eq!(d.replicas[0].view.members[0].instance, InstanceId(0));
+        assert!(d.rt.events.iter().all(|e| e.key != key(0) || e.transition != "attached"));
+        assert_eq!(d.rt.replicas[0].members[0].instance, InstanceId(0));
         assert_eq!(d.insts.len(), 3);
     }
 
@@ -3620,9 +3620,9 @@ mod pp_tests {
         assert_eq!(d.worker_instance(WorkerId(1)), Some(InstanceId(2)));
         let removal = WorkerEvent::Removed { pool: 0, worker: WorkerId(0), killed: false, preemptions: 0 };
         d.dispatch_engine(step(&d, Some(removal), vec![])).unwrap();
-        assert_eq!(d.replicas[0].key(), key(1));
-        assert!(d.insts[&InstanceId(1)].workers().contains(&WorkerId(1)));
-        assert_eq!(d.pp_historical_view(ReplicaId(0), InstanceId(0)).unwrap().generation, 0);
+        assert_eq!(d.rt.replicas[0].key(), key(1));
+        assert!(d.inst_workers(InstanceId(1)).contains(&WorkerId(1)));
+        assert_eq!(d.rt_historical_view(ReplicaId(0), InstanceId(0)).unwrap().generation, 0);
         assert_eq!(d.engine.worker_state(WorkerId(1)), Some(WorkerState::Active));
     }
 
@@ -3638,7 +3638,7 @@ mod pp_tests {
         assert_eq!(log.failure.len(), 1);
         assert_eq!(victims(&log.failure[0].1), vec![(1, Some(2), PpPhysicalLossKind::ProviderKill)]);
         assert_eq!(d.insts[&InstanceId(0)].end, Some((10.0, EndKind::ProviderKill)));
-        assert_eq!(d.replicas[0].view.generation, 1);
+        assert_eq!(d.rt.replicas[0].generation, 1);
     }
 
     #[test]
@@ -3680,7 +3680,7 @@ mod pp_tests {
             let summary = d.artifacts(false).summary;
             assert_eq!(summary["pp"]["aggregated"]["serving_replica_s_by_p"]["1"], json!(31.0));
             assert_eq!(summary["pp"]["aggregated"]["reconfiguring_replica_s"], json!(9.0));
-            assert_eq!(d.replicas[0].key(), key(1));
+            assert_eq!(d.rt.replicas[0].key(), key(1));
             d.write_outputs(&dir, "fixture").unwrap();
             let o: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("outputs.json")).unwrap()).unwrap();
             assert_eq!(o["schema"], "outputs.v2");
@@ -3761,7 +3761,7 @@ mod pp_tests {
         }
 
         fn widths(d: &Driver) -> Vec<(Time, &'static str, usize)> {
-            d.pp.events.iter().map(|e| (e.time, e.transition, e.width)).collect()
+            d.rt.events.iter().map(|e| (e.time, e.transition, e.width)).collect()
         }
 
         fn by_p(d: &Driver) -> serde_json::Value {
@@ -3789,11 +3789,11 @@ mod pp_tests {
             assert_eq!(by_p(&c)["serving_replica_s_by_p"], json!({ "3": 1.0, "4": 31.0 }));
             assert_eq!(by_p(&c)["reconfiguring_replica_s"], json!(8.0));
             // Survivors keep stage order on P' = 3, then return to their planned slots.
-            let members = |d: &Driver, k: ExecutionKey| d.pp.history.values().find(|s| s.key == k)
+            let members = |d: &Driver, k: ExecutionKey| d.rt.worker_to_exec.values().find(|s| s.key == k)
                 .map(|s| s.members.iter().map(|m| m.instance.0).collect::<Vec<_>>()).unwrap();
             assert_eq!(members(&c, key(1)), vec![0, 2, 3]);
             assert_eq!(members(&c, key(2)), vec![0, 4, 2, 3]);
-            assert_eq!(c.pp.history.values().find(|s| s.key == key(1)).unwrap().layout, LayoutId(312));
+            assert_eq!(c.rt.worker_to_exec.values().find(|s| s.key == key(1)).unwrap().layout, LayoutId(312));
             // One replacement each; (c) holds it as an idle standby from boot to restore.
             assert_eq!(a.insts.len(), 5);
             assert_eq!(c.insts.len(), 5);
@@ -3859,7 +3859,7 @@ mod pp_tests {
             assert_eq!(joined(&c), vec![(0.0, 4), (9.0, 3), (22.5, 4)], "{:?}", widths(&c));
             assert_eq!(c.insts.len(), 6);
             assert_eq!(c.insts[&InstanceId(5)].launched_s, 13.5);
-            let m: Vec<u64> = c.replicas[0].view.members.iter().map(|m| m.instance.0).collect();
+            let m: Vec<u64> = c.rt.replicas[0].members.iter().map(|m| m.instance.0).collect();
             assert_eq!(m, vec![4, 5, 2, 3]);
             assert!(c.insts.values().filter(|i| i.alive()).all(|i| !i.standby),
                 "a live standby is left over: {:?}", c.insts.values().filter(|i| i.alive() && i.standby).map(|i| i.phys.id).collect::<Vec<_>>());
@@ -3875,7 +3875,7 @@ mod pp_tests {
         #[test]
         fn standby_boot_does_not_act_before_the_loss_is_detected() {
             let mut fx = fx4(&[3, 2]);
-            fx.pp.as_mut().unwrap().detect_s = 30.0;
+            fx.detect_s = 30.0;
             fx.t_end = 100.0;
             let (c, log) = run(fx, Some(ShrinkParams::default()), &[(1, 5.0, &[1], 0.0), (2, 39.5, &[0], 0.0)]);
             assert_eq!(joined(&c), vec![(0.0, 4), (39.0, 3), (73.5, 2), (78.5, 4)], "{:?}", widths(&c));
@@ -3896,7 +3896,7 @@ mod pp_tests {
         #[test]
         fn zero_lead_standby_loss_reaches_the_policy_at_detection() {
             let mut fx = fx4(&[3]);
-            fx.pp.as_mut().unwrap().detect_s = 10.0;
+            fx.detect_s = 10.0;
             fx.t_end = 80.0;
             let (c, _) = run(fx, Some(ShrinkParams::default()), &[(1, 5.0, &[1], 0.0), (2, 19.5, &[4], 0.0)]);
             assert_eq!(c.insts[&InstanceId(4)].launched_s, 15.0);
@@ -3914,7 +3914,7 @@ mod pp_tests {
         #[test]
         fn deferred_standby_kill_notice_extends_the_tail() {
             let mut fx = fx4(&[3]);
-            fx.pp.as_mut().unwrap().detect_s = 10.0;
+            fx.detect_s = 10.0;
             fx.t_end = 25.0;
             let (c, _) = run(fx, Some(ShrinkParams::default()), &[(1, 5.0, &[1], 0.0), (2, 19.5, &[4], 0.0)]);
             assert_eq!(c.insts[&InstanceId(4)].end, Some((19.5, EndKind::ProviderKill)));
@@ -3962,7 +3962,7 @@ mod pp_tests {
                         assert_eq!(log.ready.last().unwrap().0, 14.0);
                     }
                 }
-                assert_eq!(c.replicas[0].view.members.len(), 4);
+                assert_eq!(c.rt.replicas[0].members.len(), 4);
                 assert_no_dup_or_loss(&c);
             }
         }
@@ -3987,7 +3987,7 @@ mod pp_tests {
         #[test]
         fn notice_before_detection_counts_only_known_losses() {
             let mut fx = fx4(&[3, 2]);
-            fx.pp.as_mut().unwrap().detect_s = 10.0;
+            fx.detect_s = 10.0;
             fx.t_end = 60.0;
             let (c, _) = run_at(fx, Some(ShrinkParams::default()), &[(1, 5.0, &[1], 0.0), (2, 7.0, &[2], 20.0)],
                 ReplaceAt::Notice);
@@ -3999,7 +3999,7 @@ mod pp_tests {
             // P' = 2 on [0, 3]: load 3 + init 1 -> 19; standby 5 boots at 20: drain (idle) and
             // restore [0, 4, 5, 3], load + init -> 24.
             assert_eq!(joined(&c), vec![(0.0, 4), (19.0, 2), (24.0, 4)], "{:?}", widths(&c));
-            assert_eq!(c.replicas[0].view.members.len(), 4);
+            assert_eq!(c.rt.replicas[0].members.len(), 4);
             assert_no_dup_or_loss(&c);
         }
 
@@ -4048,7 +4048,7 @@ mod pp_tests {
             // Shrink: three remote re-split stages. Restore: survivors local, replacement remote.
             assert_eq!(c.flows.len(), 4);
             assert_eq!([by_inst(0), by_inst(2), by_inst(3), by_inst(4)], [1, 1, 1, 1]);
-            assert_eq!(c.replicas[0].view.members.len(), 4);
+            assert_eq!(c.rt.replicas[0].members.len(), 4);
         }
     }
 
@@ -4145,7 +4145,7 @@ mod pp_tests {
         }
 
         fn events(d: &Driver) -> Vec<(Time, &'static str, u64, usize, Vec<u64>)> {
-            d.pp.events.iter()
+            d.rt.events.iter()
                 .map(|e| (e.time, e.transition, e.key.replica.0 as u64, e.width, e.members.iter().map(|m| m.0).collect()))
                 .collect()
         }
@@ -4205,7 +4205,7 @@ mod pp_tests {
             // One replacement, nothing idle left billed.
             assert_eq!(d.insts.len(), 9);
             assert!(d.insts.values().filter(|i| i.alive()).all(|i| !i.standby));
-            assert_eq!(d.replicas.iter().filter(|r| r.view.state == ReplicaState::Serving).count(), 2);
+            assert_eq!(d.rt.replicas.iter().filter(|r| r.state == ReplicaState::Serving).count(), 2);
             assert_no_dup_or_loss(&d);
         }
 
@@ -4237,7 +4237,7 @@ mod pp_tests {
         #[test]
         fn reshard_waits_for_detection() {
             let mut fx = fx2x4();
-            fx.pp.as_mut().unwrap().detect_s = 3.0;
+            fx.detect_s = 3.0;
             fx.reqs = vec![(0.0, 64, 40), (0.0, 64, 40), (0.0, 64, 40), (0.0, 64, 40)];
             let (d, log) = run(fx, &[(1, 5.0, &[1], 0.0)], true);
             let ev = events(&d);
@@ -4273,11 +4273,11 @@ mod pp_tests {
             assert!(!launched.is_empty());
             assert!(launched.iter().all(|i| i.phys.market == Market::OnDemand), "{:?}",
                 launched.iter().map(|i| (i.phys.id.0, i.phys.market)).collect::<Vec<_>>());
-            let serving: Vec<_> = d.replicas.iter().filter(|r| r.view.state == ReplicaState::Serving).collect();
+            let serving: Vec<_> = d.rt.replicas.iter().filter(|r| r.state == ReplicaState::Serving).collect();
             assert_eq!(serving.len(), 2, "{:?}", events(&d));
             let mut markets: Vec<Market> = serving.iter().map(|r| {
-                assert_eq!(r.view.members.len(), 4);
-                let m: BTreeSet<_> = r.view.members.iter().map(|m| d.insts[&m.instance].phys.market).collect();
+                assert_eq!(r.members.len(), 4);
+                let m: BTreeSet<_> = r.members.iter().map(|m| d.insts[&m.instance].phys.market).collect();
                 assert_eq!(m.len(), 1, "a replica mixes markets: {m:?}");
                 *m.iter().next().unwrap()
             }).collect();
@@ -4294,7 +4294,7 @@ mod pp_tests {
         fn attached_standby_loss_waits_for_detection() {
             let mk = || {
                 let mut fx = fx2x4();
-                fx.pp.as_mut().unwrap().detect_s = 3.0;
+                fx.detect_s = 3.0;
                 fx.reqs = four_reqs();
                 fx
             };
@@ -4313,7 +4313,7 @@ mod pp_tests {
             fx.t_end = 120.0;
             let (c, _) = run(fx, &[(1, 5.0, &[1], 0.0), (2, tk, &[8], 0.0)], true);
             assert!(c.insts.values().any(|i| i.launched_s >= tk + 3.0 - 1e-9), "{:?}", events(&c));
-            assert_eq!(c.replicas.iter().filter(|r| r.view.state == ReplicaState::Serving && r.view.members.len() == 4).count(), 2, "{:?}", events(&c));
+            assert_eq!(c.rt.replicas.iter().filter(|r| r.state == ReplicaState::Serving && r.members.len() == 4).count(), 2, "{:?}", events(&c));
         }
 
         /// Review fix (item 3): the fence covers frozen sources that are not targets. A notice on
@@ -4335,7 +4335,7 @@ mod pp_tests {
             fx.t_end = 120.0;
             let (b, _) = run(fx, &[(1, 5.0, &[1], 0.0), (2, (5.0 + cut) / 2.0, &[left[0]], 30.0)], true);
             assert!(ss(&b)["aborted"].as_u64().unwrap() >= 1, "{} {:?}", ss(&b), events(&b));
-            assert_eq!(b.replicas.iter().filter(|r| r.view.state == ReplicaState::Serving && r.view.members.len() == 4).count(), 2, "{:?}", events(&b));
+            assert_eq!(b.rt.replicas.iter().filter(|r| r.state == ReplicaState::Serving && r.members.len() == 4).count(), 2, "{:?}", events(&b));
             assert_no_dup_or_loss(&b);
         }
 
@@ -4409,7 +4409,7 @@ mod pp_tests {
         #[test]
         fn second_loss_during_staging_with_detection_delay() {
             let mut fx = Fx { reqs: four_reqs(), ..fx2x4() };
-            fx.pp.as_mut().unwrap().detect_s = 3.0;
+            fx.detect_s = 3.0;
             let (d, log) = run(fx, &[(1, 5.0, &[1], 0.0), (2, 8.5, &[5], 0.0)], true);
             let failures: Vec<Time> = log.lock().unwrap().failure.iter().map(|f| f.0).collect();
             assert!(failures.contains(&8.0) && failures.contains(&11.5), "{failures:?}");
@@ -4443,7 +4443,7 @@ mod pp_tests {
         fn held_publication_yields_to_detection() {
             let mk = || {
                 let mut fx = Fx { reqs: four_reqs(), ..fx2x4() };
-                fx.pp.as_mut().unwrap().detect_s = 3.0;
+                fx.detect_s = 3.0;
                 fx.fleet.push(FleetEntry { role: Role::Aggregated, market: Market::Spot, standby: true, weights_resident: false });
                 fx
             };
@@ -4479,7 +4479,7 @@ mod pp_tests {
         fn dead_donor_leg_stops_and_holds_until_detection() {
             let mk = || {
                 let mut fx = Fx { reqs: four_reqs(), ..fx2x4() };
-                fx.pp.as_mut().unwrap().detect_s = 3.0;
+                fx.detect_s = 3.0;
                 fx.net = Some((1e9, 1e6, 1e9));
                 fx.handoff_proto = Some("ip");
                 fx.t_end = 120.0;
@@ -4533,7 +4533,7 @@ mod pp_tests {
         #[test]
         fn deficits_wait_for_the_kill_notification() {
             let mut fx = Fx { reqs: four_reqs(), ..fx2x4() };
-            fx.pp.as_mut().unwrap().detect_s = 3.0;
+            fx.detect_s = 3.0;
             let (d, _) = run_pr(fx, &[(1, 5.0, spot_pool(), &[1], 0.0), (2, 6.0, spot_pool(), &[6], 30.0)], true, ReplaceAt::Notice);
             let at = |t: f64| d.insts.values().filter(|i| i.launched_s == t).count();
             assert_eq!(at(6.0), 1, "{:?}", d.insts.values().map(|i| i.launched_s).collect::<Vec<_>>());
@@ -4549,7 +4549,7 @@ mod pp_tests {
         fn standby_lost_between_freeze_and_cutover_is_replaced() {
             let mk = || {
                 let mut fx = Fx { reqs: four_reqs(), ..fx2x4() };
-                fx.pp.as_mut().unwrap().detect_s = 3.0;
+                fx.detect_s = 3.0;
                 fx.t_end = 120.0;
                 fx
             };
@@ -4562,7 +4562,7 @@ mod pp_tests {
             let (b, _) = run(mk(), &[(1, 5.0, &[1], 0.0), (2, tk, &[8], 0.0)], true);
             assert!(b.insts.values().any(|i| (i.launched_s - (tk + 3.0)).abs() < 1e-9), "{:?}",
                 b.insts.values().map(|i| i.launched_s).collect::<Vec<_>>());
-            assert_eq!(b.replicas.iter().filter(|r| r.view.state == ReplicaState::Serving && r.view.members.len() == 4).count(), 2, "{:?}", events(&b));
+            assert_eq!(b.rt.replicas.iter().filter(|r| r.state == ReplicaState::Serving && r.members.len() == 4).count(), 2, "{:?}", events(&b));
             assert_no_dup_or_loss(&b);
         }
 
@@ -4573,7 +4573,7 @@ mod pp_tests {
         #[test]
         fn known_notice_aborts_despite_an_unrelated_undetected_loss() {
             let mut fx = Fx { reqs: four_reqs(), ..fx2x4() };
-            fx.pp.as_mut().unwrap().detect_s = 3.0;
+            fx.detect_s = 3.0;
             let (d, log) = run(fx, &[(1, 5.0, &[1], 0.0), (2, 8.1, &[8], 0.0), (3, 8.2, &[0], 30.0)], true);
             assert!(ss(&d)["aborted"].as_u64().unwrap() >= 1, "{}", ss(&d));
             let first = log.lock().unwrap().failure.iter()

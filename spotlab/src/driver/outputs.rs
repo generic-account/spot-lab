@@ -805,7 +805,7 @@ impl Driver {
     /// Writes the level's tables and `outputs.json` (last) into `dir` (schemas §6.7.1).
     /// `spotlab` is the producing build's sha (`SPOTLAB_GIT_SHA`).
     fn pp_replica_events_table(&self) -> Result<Table, String> {
-        let events = &self.pp.events;
+        let events = self.pp_replica_events();
         let mut table = Table::default();
         table.f64("t_s", events.iter().map(|e| e.time).collect());
         table.u64("seq", (0..events.len() as u64).collect());
@@ -865,7 +865,7 @@ impl Driver {
         if level == Level::Full {
             put("flows.parquet", "flows.v2", self.flows_table()?)?;
         }
-        let pp = !self.pp.epochs.is_empty();
+        let pp = !self.pp_roles().is_empty();
         if pp {
             put("pp_replica_events.parquet", "pp_replica_events.v1", self.pp_replica_events_table()?)?;
         }

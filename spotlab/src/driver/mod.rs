@@ -2413,7 +2413,7 @@ impl Driver {
                 );
                 self.tr(|| format!("launch:{}", l.id.0));
                 if running_at > now {
-                    self.schedule_stage(l.id, Stage::LaunchStart, running_at);
+                    self.schedule_stage(l.id, Stage::LaunchStart, running_at, Vec::new());
                 } else {
                     self.start_running(l.id, now)?;
                 }
@@ -2426,7 +2426,7 @@ impl Driver {
                     json!({ "pool": l.pool.to_string(), "slot": l.slot, "at_s": at,
                             "cause_instance": cause_inst.map(|c| c.0) }),
                 );
-                self.schedule_stage(l.id, Stage::LaunchStart, running_at);
+                self.schedule_stage(l.id, Stage::LaunchStart, running_at, Vec::new());
             }
         }
         Ok(())

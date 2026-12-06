@@ -476,7 +476,7 @@ fn drained_fences_pending_and_starting_launches() {
         assert_eq!(ds.len(), 1, "{log:#?}");
         assert!(!log.iter().any(|s| s.starts_with("on_ready:2")), "{log:#?}");
         let i2 = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
-        let workers = i2.workers();
+        let workers = d.inst_workers(i2.id());
         assert!(i2.end.is_none() && workers.is_empty(), "{workers:?}");
         if pending_s > 0.0 {
             assert!(!d.trace.iter().any(|s| s.starts_with("stage:2:")), "{:#?}", d.trace);

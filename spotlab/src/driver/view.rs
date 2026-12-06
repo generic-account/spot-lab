@@ -40,7 +40,7 @@ pub mod shim {
 
     /// Spec §2(f) `ReplicaView` (replaces the old `{ id, generation, state, members }`).
     /// WP0's version derives `Serialize`/`Deserialize`.
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq)]
     pub struct ReplicaView {
         pub key: ExecutionKey,
         pub role: Role,

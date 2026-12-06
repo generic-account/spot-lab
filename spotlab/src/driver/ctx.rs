@@ -116,13 +116,8 @@ impl<'a> DriverCtx<'a> {
     fn resolve_flow_endpoint(&self, endpoint: &Endpoint) -> Option<IlEndpoint> {
         match endpoint {
             Endpoint::Instance(id) => {
-                let inst = self.d.insts.get(id).filter(|i| i.alive())?;
-                if self.d.is_pp_instance(*id) {
-                    return inst.node.map(IlEndpoint::Node);
-                }
-                self.d.instance_workers(*id)
-                    .next()
-                    .map(|w| IlEndpoint::Gpu(w.0 as usize))
+                self.d.insts.get(id).filter(|i| i.alive())?;
+                self.d.rt_flow_endpoint(*id)
             }
             Endpoint::External(name) => Some(IlEndpoint::External(name.clone())),
             Endpoint::Worker(w) => self.d
@@ -167,7 +162,7 @@ impl<'a> DriverCtx<'a> {
     fn view(&self, id: InstanceId) -> Option<InstanceView> {
         let i = self.d.insts.get(&id)?;
         let (mut q, mut r, mut kv, mut n) = (0, 0, 0.0, 0);
-        for w in self.d.instance_workers(id) {
+        for w in self.d.inst_workers(id) {
             if let Some(&(wq, wr, wk)) = self.load.get(&w.0) {
                 q += wq;
                 r += wr;
@@ -351,12 +346,15 @@ impl Ctx for DriverCtx<'_> {
     }
 
     fn pp_role_replicas(&self, role: Role) -> Vec<PpReplicaView> {
-        self.d.pp.groups.keys().filter_map(|&id| self.d.pp_view(id))
+        if !self.d.replica_api(role) {
+            return Vec::new();
+        }
+        (0..self.d.rt.replicas.len()).filter_map(|id| self.d.pp_view(ReplicaId(id)))
             .filter(|v| v.role == role).collect()
     }
 
     fn pp_role_epoch(&self, role: Role) -> Option<RoleEpoch> {
-        self.d.pp.epochs.get(&role).copied()
+        self.d.replica_api(role).then(|| self.d.rt.role_epochs.get(&role).copied()).flatten()
     }
 
     fn pp_layouts(&self, role: Role) -> Vec<(spotlab_core::LayoutId, usize)> {
@@ -380,7 +378,7 @@ impl Ctx for DriverCtx<'_> {
     }
 
     fn pp_planned_placement(&self, role: Role) -> Vec<((String, spotlab_core::Market), usize)> {
-        self.d.pp.warm.get(&role).map_or_else(Vec::new, |w| w.1.iter().map(|(k, &n)| (k.clone(), n)).collect())
+        self.d.rt.warm.get(&role).map_or_else(Vec::new, |w| w.1.iter().map(|(k, &n)| (k.clone(), n)).collect())
     }
 
     fn reconfigure_pp(&mut self, plan: PpPlan) -> Result<PpActionId, PpActionError> {
@@ -465,7 +463,7 @@ impl Ctx for DriverCtx<'_> {
     }
 
     fn launch(&mut self, r: LaunchRequest) -> LaunchOutcome {
-        if self.d.pp.epochs.contains_key(&r.role) && (!r.standby || r.weights_resident) {
+        if self.d.replica_api(r.role) && (!r.standby || r.weights_resident) {
             self.errors.push("PP active launches require a typed slot plan and standbys must be nonresident".into());
             return LaunchOutcome::Unavailable { until: f64::INFINITY };
         }
@@ -473,7 +471,7 @@ impl Ctx for DriverCtx<'_> {
     }
 
     fn promote_standby(&mut self, inst: InstanceId) {
-        if self.d.is_pp_instance(inst) {
+        if self.d.insts.get(&inst).is_some_and(|i| self.d.replica_api(i.role)) {
             self.errors.push("PP standbys require a typed slot assignment".into());
             return;
         }
@@ -492,7 +490,7 @@ impl Ctx for DriverCtx<'_> {
 
     fn resubmit(&mut self, reqs: &[RequestId], at: Time) {
         let eligible: Vec<_> = reqs.iter().filter(|req| {
-            self.d.buf.index.get(*req).is_none_or(|&i| !self.d.pp_has_hold(i) && !self.d.detect_has_hold(i))
+            self.d.buf.index.get(*req).is_none_or(|&i| !self.d.loss_has_hold(i))
         }).cloned().collect();
         if eligible.is_empty() && !reqs.is_empty() {
             return;
@@ -528,20 +526,7 @@ impl Ctx for DriverCtx<'_> {
     }
 
     fn replicas(&self, inst: InstanceId) -> Vec<ReplicaView> {
-        let Some(i) = self.d.insts.get(&inst) else {
-            return Vec::new();
-        };
-        i.replicas
-            .iter()
-            .filter_map(|id| {
-                let view = &self.d.replicas[id.0].view;
-                if !self.d.pp.groups.contains_key(id) || view.members.iter().any(|m| m.instance == inst) {
-                    Some(view.clone())
-                } else {
-                    self.d.pp_historical_view(*id, inst)
-                }
-            })
-            .collect()
+        self.d.rt_instance_replicas(inst)
     }
 
     fn workers(&self, inst: InstanceId) -> Vec<WorkerRef> {
@@ -550,7 +535,8 @@ impl Ctx for DriverCtx<'_> {
         }
         let mut out: Vec<WorkerRef> = self
             .d
-            .instance_workers(inst)
+            .inst_workers(inst)
+            .into_iter()
             .filter(|w| self.d.engine.worker_state(*w).is_some())
             .map(|w| WorkerRef(w.0))
             .collect();

@@ -87,7 +87,7 @@ impl PpRoleSpec {
 /// The engine attachment of one execution: its worker's placement (kept after the worker
 /// leaves, for attribution of late reports).
 #[derive(Clone)]
-pub(super) struct Attachment {
+pub(crate) struct Attachment {
     pub key: ExecutionKey,
     pub role: Role,
     pub layout: LayoutId,
@@ -101,7 +101,7 @@ struct LoadIntent {
     gen: u64,
 }
 
-pub(super) struct ReplicaEvent {
+pub(crate) struct ReplicaEvent {
     pub time: Time,
     pub key: ExecutionKey,
     pub role: Role,
@@ -481,6 +481,44 @@ impl Driver {
             })
     }
 
+    /// Every replica that ever had `inst` as a member, `ReplicaId` order: its current view if
+    /// `inst` is still a member, else its last attachment on `inst` (orphaned).
+    pub(super) fn rt_instance_replicas(&self, inst: InstanceId) -> Vec<ReplicaView> {
+        if !self.insts.contains_key(&inst) {
+            return Vec::new();
+        }
+        let ids: BTreeSet<ReplicaId> = self
+            .rt
+            .worker_to_exec
+            .values()
+            .filter(|a| a.members.iter().any(|m| m.instance == inst))
+            .map(|a| a.key.replica)
+            .chain(self.rt.member_to_execs.get(&inst).into_iter().flatten().map(|k| k.replica))
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| {
+                let r = &self.rt.replicas[id.0];
+                if r.members.iter().any(|m| m.instance == inst) {
+                    Some(r.view())
+                } else {
+                    self.rt_historical_view(id, inst)
+                }
+            })
+            .collect()
+    }
+
+    /// The memory-graph endpoint of `id` for policy flows: the GPU of its width-1 replica's
+    /// worker when it has one (same-node copies and per-GPU links depend on it), else its node.
+    pub(super) fn rt_flow_endpoint(&self, id: InstanceId) -> Option<IlEndpoint> {
+        let width1 = self.rt_execs_on(id).first().is_some_and(|&k| self.replica(k).slots.len() == 1);
+        if width1 {
+            if let Some(w) = self.inst_workers(id).first() {
+                return Some(IlEndpoint::Gpu(w.0 as usize));
+            }
+        }
+        self.insts.get(&id)?.node.map(IlEndpoint::Node)
+    }
+
     pub(super) fn rt_current(&self, key: ExecutionKey) -> bool {
         self.rt.replicas.get(key.replica.0).is_some_and(|r| r.key() == key)
     }
@@ -489,7 +527,7 @@ impl Driver {
         self.insts.get(&id).is_some_and(|i| i.alive() && i.noticed.is_none())
     }
 
-    fn rt_event(
+    pub(super) fn rt_event(
         &mut self,
         key: ExecutionKey,
         transition: &'static str,
@@ -1423,10 +1461,12 @@ impl Driver {
         let mut report = EndReport::default();
         for key in owners {
             report.reported.extend(self.rt_invalidate_as(key, None, defer)?);
+            let Some(role) = self.loss.losses.get(&key).map(|l| l.role) else { continue };
+            let (replica_api, pool) = (self.replica_api(role), self.role_spec(role).unwrap().il_pool);
             if let Some(loss) = self.loss.losses.get_mut(&key) {
                 loss.victims.insert(cause.clone());
-                if !self.replica_api(loss.role) {
-                    report.dead.extend(loss.dead.take().map(|w| (self.role_spec(loss.role).unwrap().il_pool, w)));
+                if !replica_api {
+                    report.dead.extend(loss.dead.take().map(|w| (pool, w)));
                 }
                 let attempts = loss.attempts.clone();
                 report.held.extend(attempts.iter().map(|&(i, _)| {
@@ -1640,14 +1680,15 @@ impl Driver {
         Ok(())
     }
 
-    /// The worker of the current execution of `key`'s replica, if any (attribution).
-    pub(super) fn rt_worker_of(&self, worker: WorkerId) -> Option<&Attachment> {
-        self.rt.worker_to_exec.get(&worker)
+    /// Roles with a configured PP layout (outputs.v2 `pp` blocks, until outputs.v3).
+    pub(super) fn pp_roles(&self) -> Vec<Role> {
+        self.p.roles.iter().filter(|r| r.pp.is_some()).map(|r| r.role).collect()
     }
 
-    /// The replica's current state (read-only accessor for outputs).
-    pub(super) fn rt_epoch(&self, role: Role) -> Option<RoleEpoch> {
-        self.rt.role_epochs.get(&role).copied()
+    /// Replica events of PP roles (outputs.v2 `pp_replica_events`, until outputs.v3).
+    pub(super) fn pp_replica_events(&self) -> Vec<&ReplicaEvent> {
+        let roles = self.pp_roles();
+        self.rt.events.iter().filter(|e| roles.contains(&e.role)).collect()
     }
 }
 

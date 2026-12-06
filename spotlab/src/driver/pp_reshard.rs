@@ -43,7 +43,7 @@
 //! resolved per-flow cap.
 
 use inference_lab::request::Request;
-use spotlab_core::{PpRoleTxnId, PpStageInfo};
+use spotlab_core::{PpFailureCause, PpRoleTxnId, PpStageInfo};
 
 use super::*;
 use crate::policy::reshard_plan as rp;
