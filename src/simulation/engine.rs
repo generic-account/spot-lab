@@ -280,6 +280,8 @@ struct PoolSpec {
     /// Prevalidated narrower layouts a worker of this pool may attach with,
     /// keyed by stage count. Empty unless a shrink policy configured them.
     pp_variants: Vec<PpVariant>,
+    /// SPOTLAB: PP recovery. Set on the spec of a P = 1 shrink variant only.
+    p1_restart: bool,
 }
 
 /// SPOTLAB: PP recovery. A narrower prevalidated layout of a PP pool: a
@@ -293,11 +295,15 @@ pub struct PpVariant {
 }
 
 impl PoolSpec {
-    /// Make `w` a pipelined worker if this pool has stage timing.
+    /// Make `w` a pipelined worker if this pool has stage timing. A P = 1
+    /// shrink variant (`p1_restart`) keeps pass timing but vLLM's async
+    /// admission and length rules (pp.md §9).
     fn install_pp(&self, w: &mut Worker) {
         if let Some(t) = &self.pp_timing {
             w.scheduler.enable_pp(t.stages);
             w.pp = Some(PpPipe::new(t.clone()));
+        } else if self.p1_restart {
+            w.scheduler.enable_async_p1();
         }
     }
 
@@ -312,6 +318,7 @@ impl PoolSpec {
         spec.pp = Some(stages);
         spec.scheduler.kv_cache_capacity = v.kv_cache_capacity;
         spec.pp_timing = v.timing.clone();
+        spec.p1_restart = stages == 1;
         spec.pp_variants.clear();
         Some(spec)
     }
@@ -645,6 +652,7 @@ impl Topology {
             pp,
             pp_timing: None,
             pp_variants: Vec::new(),
+            p1_restart: false,
         };
         let workers = Self::build_pool(&spec, &model, &memory, 0)?;
         let pool = WorkerPool::new(workers, spec, &memory.lock().unwrap());
@@ -766,6 +774,7 @@ impl Topology {
             pp: prefill_pp,
             pp_timing: None,
             pp_variants: Vec::new(),
+            p1_restart: false,
         };
         let decode = PoolSpec {
             cluster: topology.decode.clone(),
@@ -773,6 +782,7 @@ impl Topology {
             pp: decode_pp,
             pp_timing: None,
             pp_variants: Vec::new(),
+            p1_restart: false,
         };
         let p_workers = Self::build_pool(&prefill, &model, &memory, 0)?;
         let p_count = p_workers.len();
@@ -5552,6 +5562,33 @@ mod tests {
         let full_worker = engine.add_worker_at(0, Placement::MemberNodes(&[spare, 1]), None).unwrap();
         assert_eq!(blocks(&engine, full_worker), 64);
         assert_eq!(engine.worker_gpus(full_worker), Some(4));
+    }
+
+    /// SPOTLAB: PP recovery (pp.md §9). A survivor restarted at P = 1 from
+    /// an async V2 PP pool keeps vLLM's async admission refusal: a prompt of
+    /// max_model_len is refused, one shorter admitted.
+    #[test]
+    fn pp_variant_p1_of_an_async_pool_keeps_the_prompt_refusal() {
+        let (cluster, model, mut scheduler) = pp_fixture();
+        scheduler.max_model_len = Some(24);
+        scheduler.pipeline.runner = Some(crate::config::PpRunner::AsyncV2);
+        let full = scheduler.kv_cache_capacity;
+        let topology = Topology::aggregated_pp(cluster, model, scheduler, 2)
+            .unwrap()
+            .with_pp_variant(0, PpVariant { stages: 1, kv_cache_capacity: full / 2, timing: None })
+            .unwrap();
+        let mut engine = Engine::new(topology);
+        engine.kill_worker(0, WorkerId(0)).unwrap();
+        let narrow = engine.add_worker_at(0, Placement::MemberNodes(&[1]), None).unwrap();
+        let (pool, slot) = engine.topology.slot_of[&narrow];
+        let s = &mut engine.topology.pools[pool].worker_mut(slot).scheduler;
+        s.add_request_at(Request::new("at_len".into(), 0, 0.0, 24, 1), 0.0);
+        s.add_request_at(Request::new("below".into(), 0, 0.0, 23, 1), 0.0);
+        let d = s.schedule(0.0);
+        let refused: Vec<&str> =
+            d.completed.iter().filter(|r| r.rejected).map(|r| r.request_id.as_str()).collect();
+        assert_eq!(refused, vec!["at_len"]);
+        assert_eq!(d.batch.len(), 1);
     }
 
     #[test]

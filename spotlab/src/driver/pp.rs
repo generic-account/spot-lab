@@ -23,8 +23,9 @@ pub enum PpReload {
 /// SPOTLAB: PP package 3. When set (a file path), `spotlab-run` records the stage-event
 /// trace of every pipelined PP worker and writes it there as JSONL (debug and the pp.md §8.3
 /// gate; results are unchanged), documented in docs/schemas.md §6.1: one `{"kind": "meta", …}`
-/// line per traced pool (`P`, `Q`, `budgets`, `kv`, `network`), one `{"kind": "batch", …}`
-/// line per submitted batch (submit time, `tau` = T/P, `stage_tau` under per-stage timing, entries `[request, attempt, start,
+/// line per traced pool and stage count (`P`, `Q`, `budgets`, `kv`, `network`; a shrunk
+/// restart adds its layout's line), one `{"kind": "batch", …}` line per submitted batch
+/// (`stages` = its worker's `P`, submit time, `tau` = T/P, `stage_tau` under per-stage timing, entries `[request, attempt, start,
 /// positions]`, per-stage `compute` `[start, end]`, hops `{boundary, start, end, wire_bytes}`,
 /// retire time or null if dropped), then one `{"kind": "request", …}` line per request
 /// (arrival, `prompt`, `output_target`, committed token times, TTFT and inter-token
@@ -62,7 +63,7 @@ pub fn write_pp_trace(
     for b in &trace.batches {
         let mut v = serde_json::to_value(b).map_err(|e| e.to_string())?;
         // Per-stage [start, end] in stage order (null where a stage never started).
-        let stages = trace.pools.get(&b.pool).map_or(0, |m| m.stages as usize);
+        let stages = b.stages as usize;
         let mut compute = vec![serde_json::Value::Null; stages.max(b.computes.len())];
         for c in &b.computes {
             compute[c.stage] = serde_json::json!([c.start, c.end]);
