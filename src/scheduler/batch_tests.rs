@@ -386,7 +386,7 @@ fn hashed(id: &str, hashes: &[u64]) -> Request {
 
 /// Two 32-token prompts sharing their first 16-token block, a 10-token
 /// chunk threshold, and an unrelated request so the threshold applies.
-fn shared_prefix_scheduler() -> Scheduler {
+fn shared_prefix_scheduler() -> Pp {
     let mut s = pp_scheduler(
         |c| {
             c.max_num_batched_tokens = 64;

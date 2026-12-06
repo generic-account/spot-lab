@@ -97,7 +97,7 @@ fn p1_scheduler(c: &P1Case) -> Scheduler {
     config.scheduler.max_model_len = c.mml;
     config.scheduler.mix_prefill_with_decode = c.mix;
     if c.balance {
-        config.scheduler.balance_set = Some(BalanceSet { high: 0.7, low: Some(0.5) });
+        config.scheduler.balance_set = Some(BalanceSet { high: 0.7, low: 0.5 });
     }
     let k = kv(&config, c.blocks, true);
     let mut s = Scheduler::new(config.scheduler, k);
