@@ -140,24 +140,16 @@ def test_check_identity():
     assert not L.check_identity(req, req, 5.0, 5.01)["checks"]["cost_equal"]
 
 
-def test_pipeline_batches_and_unequal_rate():
-    assert L.pipeline_batches(512.0, float("nan"), 2) == [512.0, 512.0]
-    assert L.pipeline_batches(512.0, 524.0, 2) == [524.0, 500.0]
-    assert L.pipeline_batches(100.0, 130.0, 3) == [130.0, 85.0, 85.0]
-    # equal batches, small x: reduces to saturated_rate
-    T = lambda b: 0.01 + 1e-4 * b  # noqa: E731
-    split = ([40, 40], [0.0, 0.0])
-    for x in (0.0, 1e-4):
-        eq = L.saturated_rate_batches([64.0, 64.0], T, 2, lambda b, x=x: x, split)
-        assert eq == pytest.approx(L.saturated_rate(64.0, T(64.0), 2, None, x, split))
-    # a step in T between the two batches: the larger batch's dependency cycle binds
-    Ts = lambda b: 0.085 if b <= 512 else 0.124  # noqa: E731
-    r = L.saturated_rate_batches([524.0, 500.0], Ts, 2, lambda b: 1e-3, split)
-    assert r == pytest.approx(1024.0 / (0.124 + 1e-3))
-
-
 def test_steady_intervals_decode_only():
-    ts = pd.DataFrame({"t_lo": [0, 1, 2, 3, 4], "t_hi": [1, 2, 3, 4, 5], "iters": [5] * 5, "waiting": [3] * 5,
-                       "batch_mean": [8.0] * 5, "prefill_tokens": [0, 100, 0, 0, 0]})
-    assert list(L.steady_intervals(ts)["t_lo"]) == [1, 2, 3]
-    assert list(L.steady_intervals(ts, decode_only=True)["t_lo"]) == [2, 3]
+    """Pure decode = no prefill in the interval nor its neighbours (a pass is counted where it starts
+    and may run into the next interval); missing fields and passes as long as an interval fail."""
+    ts = pd.DataFrame({"t_lo": [0, 1, 2, 3, 4, 5], "t_hi": [1, 2, 3, 4, 5, 6], "iters": [5] * 6, "waiting": [3] * 6,
+                       "batch_mean": [8.0] * 6, "prefill_tokens": [0, 100, 0, 0, 0, 0], "busy_s": [0.5] * 6})
+    assert list(L.steady_intervals(ts)["t_lo"]) == [1, 2, 3, 4]
+    assert list(L.steady_intervals(ts, decode_only=True)["t_lo"]) == [3, 4]
+    with pytest.raises(ValueError, match="nulls"):
+        L.steady_intervals(ts.assign(prefill_tokens=[0, None, 0, 0, 0, 0]), decode_only=True)
+    with pytest.raises(ValueError, match="no busy_s"):
+        L.steady_intervals(ts.drop(columns="busy_s"), decode_only=True)
+    with pytest.raises(ValueError, match="not shorter"):
+        L.steady_intervals(ts.assign(busy_s=[5.0] * 6), decode_only=True)

@@ -75,6 +75,15 @@ def main() -> None:
     ap.add_argument("--spec", type=Path, default=None,
                     help="compiled AISim spec of the same tuple: adds stage_extras_ms (per-stage split)")
     a = ap.parse_args()
+    if a.moe_tp is not None and a.moe_ep is None:
+        ap.error("--moe-tp needs --moe-ep (expert TP is set together with the stage-local EP)")
+    if a.moe_ep is not None and a.tp % a.moe_ep:
+        ap.error(f"--moe-ep {a.moe_ep} does not divide --tp {a.tp}")
+    if a.moe_ep is not None and a.moe_tp is not None and a.moe_tp * a.moe_ep != a.tp:
+        ap.error(f"--moe-tp {a.moe_tp} x --moe-ep {a.moe_ep} != --tp {a.tp}")
+    grid = [DECODE_B[-1]] + DECODE_B_BIG
+    if a.max_batch not in grid:
+        ap.error(f"--max-batch {a.max_batch} is not a batch point; use one of {grid}")
     from aisim_core import RustForwardPassPerfModel
 
     cfg = {"model": a.model, "system": a.system, "backend": "vllm", "backend_version": a.backend_version,

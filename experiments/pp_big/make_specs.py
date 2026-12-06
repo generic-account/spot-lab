@@ -25,6 +25,25 @@ ARMS = {
     "qwen235b_bf16": ("qwen3-235b-a22b", "", 40960, ["p5.48xlarge", "g6e.48xlarge"], "[8]", "[1, 8]",
                       "[2]", "Qwen3-235B-A22B BF16, TP8 x PP2, EP = 8 (stage-local EP = TP) and EP = 1"),
 }
+# Further arms, lone/sat or sat only, no survey: (model, variant, ctx, types, tp, ep, pp, note, kinds,
+# extra [timing] lines).
+SEQ512 = "max_num_seqs = 512   # sensitivity: vllm_default is 1,024 on H100 / RTX PRO 6000 (pp-big-models.md §4)\n"
+EXTRA_ARMS = {
+    # The single-node baseline of the Qwen p5 PP2 shapes (4 KV heads over TP8, replicated as vLLM does).
+    "qwen235b_bf16_pp1": ("qwen3-235b-a22b", "", 40960, ["p5.48xlarge"], "[8]", "[1, 8]", "[1]",
+                          "Qwen3-235B-A22B BF16, TP8 on one p5.48xlarge (PP1 baseline), EP = 8 and EP = 1",
+                          ("lone", "sat"), ""),
+    # max_num_seqs = 512 sensitivity of every 1,024-sequence (H100 / RTX PRO 6000) shape.
+    "llama405b_bf16_seq512": ("llama-3.1-405b", "bf16", 131072, ["p5.48xlarge", "g7e.48xlarge"], "[8]", "[1]",
+                              "[2]", "Llama-3.1-405B BF16, TP8 x PP2 on p5 / g7e.48xlarge, max_num_seqs = 512",
+                              ("sat",), SEQ512),
+    "llama405b_fp8dyn_seq512": ("llama-3.1-405b", "fp8dyn", 131072, ["p5.48xlarge"], "[8]", "[1]", "[2]",
+                                "Llama-3.1-405B FP8-dynamic (sensitivity), TP8 x PP2 on p5, max_num_seqs = 512",
+                                ("sat",), SEQ512),
+    "qwen235b_bf16_seq512": ("qwen3-235b-a22b", "", 40960, ["p5.48xlarge"], "[8]", "[1, 8]", "[1, 2]",
+                             "Qwen3-235B-A22B BF16, TP8 x PP1 / PP2 on p5, EP = 8 and EP = 1, max_num_seqs = 512",
+                             ("sat",), SEQ512),
+}
 SURVEY_PP = "[1, 2, 3, 4, 5, 6]"
 
 TEMPLATE = '''# Big-model PP ladder ({kind}; docs/design/pp-big-models.md): {note}.
@@ -46,7 +65,7 @@ kv_blocks = 0
 mixed_prefill = true
 prefix_caching = true
 silicon_frac_min = 0.0
-
+{timing_extra}
 [workload]
 file = "{wl_file}"
 form = "request"
@@ -117,14 +136,18 @@ KINDS = (
 
 
 def main() -> None:
-    for arm, (model, variant, ctx, types, tp, ep, pp, note) in ARMS.items():
+    arms = {a: v + (("survey", "lone", "sat"), "") for a, v in ARMS.items()}
+    arms.update(EXTRA_ARMS)
+    for arm, (model, variant, ctx, types, tp, ep, pp, note, kinds, timing_extra) in arms.items():
         for kind, wl, survey, what in KINDS:
+            if kind not in kinds:
+                continue
             wl_file = (f"data/workloads/mooncake-conversation.c{ctx}.jsonl" if wl == "mooncake"
                        else f"experiments/pp_ladder/data/{wl}.c{ctx}.jsonl")
             text = TEMPLATE.format(kind=kind, note=note, what=what, arm=arm, model=model, wl_file=wl_file,
                                    variant=f'variant = ["{variant}"]\n' if variant else "",
                                    types="[" + ", ".join(f'"{t}"' for t in types) + "]", tp=tp, ep=ep,
-                                   pp=SURVEY_PP if survey else pp)
+                                   pp=SURVEY_PP if survey else pp, timing_extra=timing_extra)
             out = HERE / f"{arm}_{kind}.toml"
             out.write_text(text)
             print(out)

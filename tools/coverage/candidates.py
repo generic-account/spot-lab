@@ -91,6 +91,17 @@ EXTRA = [
     for g in ("h100_sxm", "h200_sxm")
 ]
 
+# Legacy (whole-model, PP1) keys of PP-stage checkpoints: the single-node baseline of a PP
+# shape (docs/design/pp-big-models.md). Labels from PP_STAGE_MODELS; kept apart from EXTRA so the
+# legacy sweep's candidate data (and its golden) is unchanged. Qwen3-235B-A22B BF16 on one
+# p5.48xlarge, TP8 at EP1 / EP8: 4 KV heads over TP8, which vLLM replicates (two ranks per head);
+# AISim's memory model holds one head per rank.
+PP1_BASELINE = [
+    dict(label="qwen3-235b-a22b", gpu="h100_sxm", backend="vllm", tp=8, ep=ep, pp=1,
+         worker_types=["aggregated", "prefill", "decode"])
+    for ep in (1, 8)
+]
+
 # Representative points (tokens). Prefill points use batch 1; decode points use
 # run_static's generation phase at the given batch and context.
 PREFILL_ISL = [2048, 16384, 65536, 131072, 262144]

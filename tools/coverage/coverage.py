@@ -535,8 +535,8 @@ def candidate_list(gpus, labels):
                             continue
                         out.append((label, hf_id, family, extra, gpu, backend, tp, ep, 1,
                                     ["aggregated", "prefill", "decode"]))
-    models = {m[0]: m for m in C.MODELS}
-    for x in C.EXTRA:
+    models = {m[0]: m for m in C.MODELS + C.PP_STAGE_MODELS}
+    for x in C.EXTRA + C.PP1_BASELINE:
         if x["gpu"] in gpus and (not labels or x["label"] in labels):
             label, hf_id, family, extra = models[x["label"]]
             out.append((label, hf_id, family, extra, x["gpu"], x["backend"], x["tp"], x["ep"], x["pp"],
