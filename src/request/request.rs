@@ -192,13 +192,6 @@ pub struct Request {
     /// speculative decoding is disabled).
     pub pending_draft_len: u32,
 
-    /// The end time of the last pass that advanced this request, and the
-    /// output tokens it produced. The engine applies a pass's progress when
-    /// the pass starts, so until that end time comes the tokens are not yet
-    /// produced (see [`Request::lose_worker`]).
-    // CONV-DELETE (old engine's `PendingPass` path only).
-    pub(crate) last_pass: Option<(f64, u32)>,
-
     /// SPOTLAB: patch 12. Resuming after a preemption with output already
     /// generated: as vLLM's resume step (`num_new_tokens = num_tokens -
     /// num_computed_tokens`), the recompute covers every known token —
@@ -220,13 +213,6 @@ pub struct Request {
     /// valid draft (vLLM 0.32 / AISim native MTP). Set by the engine at
     /// delivery, consumed by the first schedule.
     pub spec_pad: bool,
-    /// SPOTLAB: patch 16 (spec). Of the positions scheduled for the pass in
-    /// flight: those past the known sequence (valid drafts plus padding),
-    /// and of those the drafts verification may accept.
-    // CONV-DELETE (legacy `schedule_step` scratch; the new path carries
-    // these in `BatchEntry::spec`).
-    pub(crate) spec_extra: u32,
-    pub(crate) spec_valid_drafts: u32,
 
     /// Convergence §2(a): `request_id` as a shared string, cloned into every
     /// `BatchEntry` without allocating. Kept equal to `request_id` by the
@@ -332,9 +318,6 @@ impl Request {
             pending_draft_len: 0,
             pending_round_commits: None,
             spec_pad: false,
-            spec_extra: 0,
-            spec_valid_drafts: 0,
-            last_pass: None,
             resuming: false,
         }
     }
@@ -495,29 +478,14 @@ impl Request {
             .unwrap_or(self.prompt_block_hashes[n])
     }
 
-    /// The worker holding this request is gone at `now`, and its KV with
-    /// it: the request holds nothing anywhere. A pass still running at
-    /// `now` never finished, so the tokens it was producing are taken back
-    /// (and the first token with them, if that was the one). Tokens
-    /// produced before survive, so a resubmitted request re-prefills its
-    /// prompt plus the tokens already generated and carries on decoding
-    /// (request migration), its first token time the one the client saw.
-    ///
-    /// Convergence (commit at retirement): outputs and `first_token_time`
-    /// hold only retired tokens, so the `last_pass` take-back below never
-    /// fires on the new path. CONV-DELETE at integration: drop the
-    /// `last_pass` block and the `now` argument (spec §2(a): `lose_worker()`).
-    pub fn lose_worker(&mut self, now: f64) {
-        // CONV-DELETE begin
-        if let Some((end, produced)) = self.last_pass.take() {
-            if end > now {
-                self.num_output_tokens -= produced.min(self.num_output_tokens);
-                if self.num_output_tokens == 0 {
-                    self.first_token_time = None;
-                }
-            }
-        }
-        // CONV-DELETE end
+    /// The worker holding this request is gone, and its KV with it: the
+    /// request holds nothing anywhere. Outputs and `first_token_time` hold
+    /// only retired tokens (convergence: commit at retirement), so a pass
+    /// still running took nothing yet. Tokens produced before survive, so a
+    /// resubmitted request re-prefills its prompt plus the tokens already
+    /// generated and carries on decoding (request migration), its first
+    /// token time the one the client saw.
+    pub fn lose_worker(&mut self) {
         self.num_computed_tokens = 0;
         self.num_cached_tokens = 0;
         self.inflight = InflightState::default();
@@ -540,17 +508,12 @@ impl Request {
         self.pending_round_commits = None;
         // SPOTLAB: patch 16 (spec).
         self.spec_pad = false;
-        self.spec_extra = 0;
-        self.spec_valid_drafts = 0;
     }
 
     /// Clear per-pass bookkeeping for writers outside this file (a NIXL
-    /// landing in `pd.rs`). Convergence: the only pass state left is the old
-    /// engine's `last_pass`; once that is deleted this is a no-op.
-    #[allow(dead_code)] // `engine/pd.rs` switches to it with the KV-transport work
-    pub(crate) fn clear_pass_state(&mut self) {
-        self.last_pass = None; // CONV-DELETE (body becomes empty)
-    }
+    /// landing in `pd.rs`). Convergence: outputs commit at retirement, so no
+    /// per-pass state is left to clear; kept as the one hook for such state.
+    pub(crate) fn clear_pass_state(&mut self) {}
 
     /// SPOTLAB: patch 1. The output this request produced never reached
     /// the client (a disaggregated request whose first token was to travel
@@ -589,8 +552,6 @@ impl Request {
         self.pending_round_commits = None;
         // SPOTLAB: patch 16 (spec).
         self.spec_pad = false;
-        self.spec_extra = 0;
-        self.spec_valid_drafts = 0;
     }
 }
 

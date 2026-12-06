@@ -199,7 +199,7 @@ impl Engine {
         }
         let known = req.num_prompt_tokens + base;
         req.num_computed_tokens = req.num_computed_tokens.min(known.saturating_sub(1));
-        req.last_pass = None;
+        req.clear_pass_state();
         req.handoff_done_time = Some(now);
     }
 

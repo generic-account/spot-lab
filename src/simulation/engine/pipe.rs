@@ -47,7 +47,6 @@ use serde::Serialize;
 
 use super::*;
 use crate::config::{transmitted_rows, AsyncStop, CudaGraphMode};
-use crate::scheduler::compat_shim::PipeContract; // CONV-SHIM: delete at the conv-sched merge
 use crate::scheduler::{BatchEntry, EntryOutcome, FormOptions, FormedBatch, SpecCommit};
 
 // ---------------------------------------------------------------------------------------------

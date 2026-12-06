@@ -1760,7 +1760,7 @@ fn pp_handoff_waits_for_the_final_prompt_row_to_retire() {
 
 fn pp_in_flight(e: &Engine, id: &str) -> u32 {
     let (p, s) = slot(e, e.request_worker(id).unwrap());
-    e.topology.pools[p].worker(s).scheduler.pp_entries_in_flight(id)
+    e.topology.pools[p].worker(s).scheduler.entries_in_flight(id)
 }
 
 /// Review: phase 1 of a two-phase PP migration copies only the retired
@@ -2330,7 +2330,6 @@ fn a_prefill_shrunk_to_pp1_hands_off_in_one_leg() {
 /// uncommitted tokens: every token is produced once, and nothing of `a` commits on the source
 /// after its freeze.
 #[test]
-#[ignore = "needs conv-sched"]
 fn async_p1_migration_waits_for_inflight_entries() {
     let mut s = scheduler(16, 512);
     s.pipeline.runner = Some(crate::config::PpRunner::AsyncV2);

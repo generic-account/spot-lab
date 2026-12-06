@@ -22,7 +22,6 @@ pub use crate::router::WorkerId;
 use crate::router::{build_router, PrefixSignal, Router, RouterStats, WorkerSignal};
 use crate::scheduler::scheduler::Held;
 use crate::scheduler::{RecomputeFn, Scheduler, StepPlan};
-use crate::scheduler::compat_shim::PipeContract; // CONV-SHIM: delete at the conv-sched merge
 
 pub type PoolId = usize;
 
@@ -304,20 +303,12 @@ impl PoolSpec {
                 queue_depth: t.depth,
                 mode: mode(asynch),
             },
-            None => {
-                // CONV-SHIM: P = 1 async V2 needs the unified scheduler (conv-sched).
-                let asynch = asynch && crate::scheduler::compat_shim::P1_ASYNC_V2;
-                PipeConfig { timeline: Timeline::Pass, queue_depth: if asynch { 2 } else { 1 }, mode: mode(asynch) }
-            }
+            None => PipeConfig { timeline: Timeline::Pass, queue_depth: if asynch { 2 } else { 1 }, mode: mode(asynch) },
         }
     }
 
-    /// Give `w` its executor if it leads a replica (rank 0); a pipelined (P >= 2) worker's
-    /// scheduler runs the pipelined path.
+    /// Give `w` its executor if it leads a replica (rank 0).
     fn install_pipe(&self, w: &mut Worker) {
-        if let Some(t) = &self.pp_timing {
-            w.scheduler.enable_pp(t.stages);
-        }
         w.pipe = (w.rank == 0).then(|| BatchPipe::new(self.pipe_config()));
     }
 
@@ -2020,7 +2011,7 @@ impl Engine {
             let rank = w.id();
             for mut req in w.scheduler.take_unstarted() {
                 p.router.on_request_complete(&req.request_id, rank, now);
-                req.lose_worker(now);
+                req.lose_worker();
                 taken.push(req);
             }
         }
@@ -2159,15 +2150,9 @@ impl Engine {
             .scheduler
             .cancel_request(id, now)
             .ok_or_else(|| format!("request {id} could not be removed"))?;
-        let stages = self.pipe(pool, self.topology.pools[pool].leader_of(slot)).is_some_and(BatchPipe::is_stages);
-        let w = self.topology.pools[pool].worker_mut(slot);
-        if held == Held::Waiting && stages {
-            // SPOTLAB: PP. Drop its async state; the abort id rides the
-            // next (cleanup) step under async V2 (pp.md §3.3 A8).
-            w.scheduler.after_waiting_cancel(&req);
-            if w.scheduler.is_async_v2() {
-                self.pipe_wake(pool, slot);
-            }
+        // Async V2 (pp.md §3.3 A8): the abort id rides the next (cleanup) step.
+        if self.topology.pools[pool].worker(slot).scheduler.is_async_v2() {
+            self.pipe_wake(pool, slot);
         }
         self.forget_removed(pool, slot, &req, true, true);
         self.check_draining();
@@ -3766,9 +3751,9 @@ impl Engine {
         // SPOTLAB: patch 8. An eviction fails the request as evicted; the
         // pass it was in when evicted never commits.
         let mut reason = reason;
-        if let Some(at) = self.mig.evicting.remove(&req.request_id) {
+        if self.mig.evicting.remove(&req.request_id).is_some() {
             self.cancelling.remove(&req.request_id);
-            req.lose_worker(at);
+            req.lose_worker();
             reason = FailureReason::Evicted;
         } else if self.cancelling.remove(&req.request_id).is_some() {
             self.cancelled.push(req.request_id);
@@ -3777,7 +3762,7 @@ impl Engine {
         // SPOTLAB: patch 12. Tokens sampled on the prefill side whose
         // hand-off never completed never reached the client (carried tokens
         // are counted at retirement only).
-        req.lose_worker(self.current_time);
+        req.lose_worker();
         if let Some(n) = carried {
             req.num_output_tokens -= n.min(req.num_output_tokens);
         }
@@ -4793,11 +4778,10 @@ mod tests {
         let s = &mut engine.topology.pools[pool].worker_mut(slot).scheduler;
         s.add_request_at(Request::new("at_len".into(), 0, 0.0, 24, 1), 0.0);
         s.add_request_at(Request::new("below".into(), 0, 0.0, 23, 1), 0.0);
-        let d = s.schedule(0.0);
-        let refused: Vec<&str> =
-            d.completed.iter().filter(|r| r.rejected).map(|r| r.request_id.as_str()).collect();
+        let d = s.form_batch(0.0, crate::scheduler::FormOptions { stages: 1, ..Default::default() });
+        let refused: Vec<&str> = d.rejected.iter().map(|r| r.request_id.as_str()).collect();
         assert_eq!(refused, vec!["at_len"]);
-        assert_eq!(d.batch.len(), 1);
+        assert_eq!(d.entries.len(), 1);
     }
 
     #[test]

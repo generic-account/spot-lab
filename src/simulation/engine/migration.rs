@@ -26,7 +26,6 @@ use std::collections::{BTreeMap, HashMap};
 use super::{CancelLocation, CancelOutcome, Engine, EventKind, FailureReason, PoolId, WorkerId};
 use crate::request::Request;
 use crate::scheduler::scheduler::Held;
-use crate::scheduler::compat_shim::PipeContract; // CONV-SHIM: delete at the conv-sched merge
 
 /// SPOTLAB: patch 8. How a migration copies the KV (§3.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1205,12 +1204,9 @@ impl Engine {
             .scheduler
             .cancel_request(id, now)
             .ok_or_else(|| format!("request {id} could not be removed"))?;
-        if held == Held::Running {
-            // Its async V2 state goes as with a cancel (the abort rides the next step).
-            w.scheduler.after_waiting_cancel(&req);
-            if w.scheduler.is_async_v2() {
-                self.pipe_wake(pool, slot);
-            }
+        // Async V2: the abort rides the next (cleanup) step, as with a cancel.
+        if w.scheduler.is_async_v2() {
+            self.pipe_wake(pool, slot);
         }
         self.forget_removed(pool, slot, &req, true, false);
         self.fail(req, pool, Some(rank), FailureReason::Evicted);

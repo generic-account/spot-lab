@@ -772,7 +772,6 @@ bandwidth = 1e12
     // frontier mid-pass; the compat shim advances it only at retirement, so a decoder's 1-token
     // NIXL recompute pass counts as load while in flight and the pile-up below disappears.
     #[test]
-    #[ignore = "needs conv-sched"]
     fn decode_router_is_separate_and_kv_aware_decode_spreads_and_prefers_holders() {
         // The prefill-side kv_aware policy has almost no load signal on a
         // decode pool (under default NIXL decoders only run a 1-token recompute

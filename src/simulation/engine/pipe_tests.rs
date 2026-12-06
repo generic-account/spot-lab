@@ -238,9 +238,7 @@ fn async_v2_pass_entries_carry_stale_deliveries_and_wasted_rows() {
         let bytes = 3 * model.kv_block_bytes(bs);
         let state = model.per_sequence_state_bytes();
         let kv = KVCacheManager::new(bytes, bs, move |t| model.kv_storage_bytes(t), state, true);
-        let mut sch = Scheduler::new(c, kv);
-        sch.enable_pp(2);
-        w.scheduler = sch;
+        w.scheduler = Scheduler::new(c, kv);
     }
     e.submit(Request::new("a".into(), 0, 0.0, 16, 20));
     e.submit(Request::new("b".into(), 0, 0.0, 15, 3));
@@ -500,7 +498,7 @@ fn async_v2_deferred_kill_frees_private_kv_and_replays_cleanly() {
     for id in ids {
         e.submit(Request::new(id.into(), 0, 0.0, 64, 20));
     }
-    let outstanding = |e: &Engine, slot: usize| e.topology.pools[0].worker(slot).scheduler.pp_outstanding();
+    let outstanding = |e: &Engine, slot: usize| e.topology.pools[0].worker(slot).scheduler.inflight_outstanding();
     let hbm = |e: &Engine, w: WorkerId| {
         let s = e.hbm_pool_stats().remove(0).workers.into_iter().find(|s| s.worker == w.0).unwrap();
         (s.active_or_reserved_bytes, s.resident_prefix_bytes)
@@ -523,7 +521,7 @@ fn async_v2_deferred_kill_frees_private_kv_and_replays_cleanly() {
     let mgr = e.topology.pools[0].worker(0).scheduler.kv_cache_manager();
     assert_eq!(mgr.num_free_blocks(), mgr.total_blocks());
     assert_eq!(outstanding(&e, 0), (0, 0));
-    assert!(!e.topology.pools[0].worker(0).scheduler.pp_has_requests());
+    assert!(!e.topology.pools[0].worker(0).scheduler.has_requests());
     assert_eq!((e.aggregate_preemptions(), e.kv_bytes_written()), (preemptions, written));
     let o = e.step().unwrap();
     assert_eq!(o.kind, StepKind::Report);
@@ -556,7 +554,7 @@ fn async_v2_deferred_kill_frees_private_kv_and_replays_cleanly() {
     done.sort();
     assert_eq!(done, ids);
     assert_eq!(hbm(&e, w).0, 0);
-    assert_eq!(e.topology.pools[0].worker(e.topology.slot_of[&w].1).scheduler.pp_outstanding(), (0, 0));
+    assert_eq!(e.topology.pools[0].worker(e.topology.slot_of[&w].1).scheduler.inflight_outstanding(), (0, 0));
 }
 
 #[test]
@@ -683,7 +681,6 @@ fn queue_depth_is_one_p1_p_sync_pp_and_p_plus_one_async() {
 
 /// `Q = 2` for async V2 at P = 1 (decision 3).
 #[test]
-#[ignore = "needs conv-sched"]
 fn queue_depth_is_two_for_async_v2_at_p1() {
     use crate::config::PpRunner;
     let e = Engine::new(p1_topology(1.0, |c| c.pipeline.runner = Some(PpRunner::AsyncV2)));
@@ -848,7 +845,6 @@ fn standalone_step_self_flushes_with_no_fence_set() {
 /// Stepping rule 4 at `Q = 2`: the boundary hooks run in every Form, with a batch still in
 /// flight: a cancel takes effect at the next Form, free-now.
 #[test]
-#[ignore = "needs conv-sched"]
 fn boundary_hooks_run_at_q2_with_a_batch_in_flight() {
     use crate::config::PpRunner;
     let mut e = Engine::new(p1_topology(1.0, |c| c.pipeline.runner = Some(PpRunner::AsyncV2)));

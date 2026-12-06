@@ -2,7 +2,7 @@ use super::batch_types::{
     BatchEntry, EntryOutcome, EntrySpec, FormOptions, FormedBatch, InflightState, ReqKey,
     RetiredBatch, SpecCommit,
 };
-use super::{decision::ScheduledSeq, policy::SchedulingPolicy};
+use super::policy::SchedulingPolicy;
 use crate::config::{
     AdmissionRule, AsyncStop, LoadOverlap, PpRunner, PrefetchPolicy, PromoteFill,
     SchedulerConfig, SourcePolicy, StoragePrefetchPolicy,
@@ -14,19 +14,6 @@ use crate::request::Request;
 use ordered_float::OrderedFloat;
 use std::collections::VecDeque;
 
-// CONV-DELETE: the old engine's PP batch path (oracle for the equivalence
-// harness). Delete this block, `pp.rs`, `legacy_compat.rs` and
-// `equivalence_tests.rs` at integration.
-// SPOTLAB: PP (docs/design/pp.md §3.2).
-#[path = "pp.rs"]
-mod pp;
-pub use pp::{PpEntry, PpEntryOutcome, PpFormed, PpRetired};
-#[path = "legacy_compat.rs"]
-mod legacy_compat;
-#[cfg(test)]
-#[path = "equivalence_tests.rs"]
-mod equivalence_tests;
-// CONV-DELETE end
 
 #[cfg(test)]
 #[path = "batch_tests.rs"]
@@ -127,10 +114,6 @@ pub struct Scheduler {
     /// falls back below the low watermark (hysteresis).
     gated: bool,
 
-    /// A spent batch handed back by [`Self::recycle_batch`], reused by the
-    /// next pass so a steady decode loop does not allocate one per step.
-    // CONV-DELETE (legacy `schedule_step` only).
-    spare_batch: Vec<ScheduledSeq>,
 
     /// Convergence §2(a). Last `ReqKey` interned here (keys start at 1;
     /// `ReqKey(0)` means "not interned on this scheduler").
@@ -166,8 +149,6 @@ pub struct Scheduler {
     /// positions (vLLM `num_lookahead_tokens`, AISim `slot_end`).
     spec_nextn: u32,
     spec_lookahead: u32,
-    /// SPOTLAB: PP. Pipelined batch state of a PP worker with P > 1.
-    pp: Option<pp::PpState>,
     /// SPOTLAB: vLLM 0.32 `schedule()`. This step's cap on a prefill chunk:
     /// `long_prefill_token_threshold` when positive and more than one
     /// request is running or waiting, else unbounded (u32::MAX). Set once
@@ -235,13 +216,11 @@ impl Scheduler {
             next_prefetch_seq: 0,
             rejected: Vec::new(),
             gated: false,
-            spare_batch: Vec::new(),
             inbound: Vec::new(),
             handoff_pins: std::collections::HashMap::new(),
             released_handoff_skips: std::collections::HashMap::new(),
             spec_nextn: 0,
             spec_lookahead: 0,
-            pp: None,
             prefill_cap: u32::MAX,
             next_key: 0,
             step: 0,
@@ -2194,7 +2173,6 @@ impl Scheduler {
     /// nothing and duplicates nothing.
     fn is_unstarted(request: &Request) -> bool {
         !request.ran_here
-            && request.last_pass.is_none() // CONV-DELETE (this line)
             && request.num_computed_tokens == 0
             && request.kv_blocks.is_empty()
             && request.aux_blocks.is_empty()
@@ -2253,9 +2231,7 @@ impl Scheduler {
         self.prefetch_plans.clear();
         self.prefetches.clear();
         self.pending_prefetch_storage.clear();
-        self.spare_batch.clear();
         self.gated = false;
-        self.pp_reset(); // CONV-DELETE (this line)
         self.step = 0;
         self.pending_free = false;
         self.kv_cache_manager.release_private_hbm();
@@ -4279,8 +4255,8 @@ mod tests {
         // A resubmitted request (lost its worker) is unstarted again.
         let mut again = create_test_request("again", 64, 4);
         again.record_generated_tokens(64, 0.05);
-        again.last_pass = Some((0.05, 1));
-        again.lose_worker(0.2);
+        again.ran_here = true;
+        again.lose_worker();
         assert_eq!(again.num_output_tokens, 1);
         s.add_request(again);
         let taken: Vec<String> = s

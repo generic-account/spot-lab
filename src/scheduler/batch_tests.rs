@@ -489,7 +489,7 @@ fn a_lost_worker_resets_the_private_split_and_the_request_replays() {
     form_submit(&mut s, 0.0);
     let mut a = s.running()[0].clone();
     assert_eq!((a.request_id.as_str(), a.kv_private), ("a", 1));
-    a.lose_worker(0.5);
+    a.lose_worker();
     let reset = (a.kv_private, a.kv_copies.len());
     // The replay on a fresh worker holds and returns exactly its blocks
     // (with a stale count its first allocation skips the path refs).
