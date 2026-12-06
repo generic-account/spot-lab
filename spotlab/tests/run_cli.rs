@@ -895,7 +895,7 @@ fn cli_pp2_analytic_traversal_labels_timing_and_writes_the_gate_trace() {
     }
 }
 
-/// `--passes` adds `passes.parquet`, `pass_entries.parquet` and `pp_stages.parquet` (listed in `outputs.json` with
+/// `--passes` adds `passes.parquet`, `pass_entries.parquet` and `pass_stages.parquet` (listed in `outputs.json` with
 /// `"passes": true`) and changes nothing else: every other file is byte-identical to a run without
 /// it (timing.json holds wall times and is skipped). Sync V1 and async V2 PP2.
 #[test]
@@ -935,7 +935,7 @@ fn passes_flag_case(runner: &str) {
         v
     };
     let mut expected = names(&plain);
-    expected.extend(["passes.parquet", "pass_entries.parquet", "pp_stages.parquet"].map(String::from));
+    expected.extend(["passes.parquet", "pass_entries.parquet", "pass_stages.parquet"].map(String::from));
     expected.sort();
     assert_eq!(names(&with), expected);
     for n in names(&plain) {
@@ -945,7 +945,7 @@ fn passes_flag_case(runner: &str) {
     }
     let mut o = json(&with.join("outputs.json"));
     assert_eq!(o["passes"], true);
-    let tables = [("passes.parquet", "passes.v1"), ("pass_entries.parquet", "pass_entries.v1"), ("pp_stages.parquet", "pp_stages.v1")];
+    let tables = [("passes.parquet", "passes.v2"), ("pass_entries.parquet", "pass_entries.v1"), ("pass_stages.parquet", "pass_stages.v1")];
     for (f, schema) in tables {
         assert_eq!(o["files"][f]["schema"], schema);
         assert!(o["files"][f]["rows"].as_u64().unwrap() > 0, "{f}");
@@ -1125,7 +1125,7 @@ fn cli_pp2_spotserve_zero_lead_kill() {
     let output = Command::new(env!("CARGO_BIN_EXE_spotlab-run")).arg(&cfg).arg(&out).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let s = json(&out.join("summary.json"));
-    let ss = &s["pp"]["aggregated"]["spotserve"];
+    let ss = &s["replicas"]["aggregated"]["spotserve"];
     eprintln!("spotserve summary: {ss:#}");
     assert_eq!(ss["cutover"], "serialized", "{ss:#}");
     assert_eq!(ss["planned_replicas"], 2, "{ss:#}");

@@ -1166,7 +1166,7 @@ per-pass tables at any level (§6.7.9).
 
 | Level | Tables written (besides the always-written `summary.json`, `instances.jsonl`, `instance_events.jsonl`, `manifest.json`, `timing.json`, `outputs.json`) | Intervals (s): fleet / role / replica |
 |---|---|---|
-| `minimal` | `actions`, `ts_fleet`, `ts_role` | 60 / 60 / – |
+| `minimal` | `actions`, `ts_fleet`, `ts_role`, `replica_events` | 60 / 60 / – |
 | `standard` | + `ts_replica`, `requests`, `sessions` (closed loop only) | 10 / 10 / 10 |
 | `full` | + `flows` | 1 / 1 / 10 |
 
@@ -1175,7 +1175,7 @@ Legacy `[runs].artifacts` (§6.4) is unchanged and orthogonal to the level.
 **`outputs.json`** (written last; key order free):
 
 ```json
-{ "schema": "outputs.v1", "level": "standard", "workload_form": "request", "roles": ["aggregated"],
+{ "schema": "outputs.v3", "level": "standard", "workload_form": "request", "roles": ["aggregated"],
   "slo_names": ["interactive", "relaxed"],
   "dt_s": { "fleet": 10.0, "role": 10.0, "replica": 10.0 },
   "files": { "requests.parquet": { "rows": 147000, "bytes": 4400000, "schema": "requests.v3" } },
@@ -1435,17 +1435,19 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `cost_refunded_usd` | f64 | no | USD | refunds (positive number), in the settlement interval (§6.7.3) |
 | `cost_total_usd` | f64 | no | USD | serving+idle+standby+startup+noticed − refunded (transfer excluded) |
 
-**`ts_replica.parquet` (`ts_replica.v1`): one row per (interval, replica).** Row order: (t_lo, worker) ascending.
+**`ts_replica.parquet` (`ts_replica.v2`): one row per (interval, replica member).** Row order: (t_lo, worker, member_slot) ascending.
 
 | Column | Type | Null | Unit | Meaning |
 |---|---|---|---|---|
 | `t_lo` | f64 | no | s (abs) | interval start (inclusive) |
 | `t_hi` | f64 | no | s (abs) | interval end (exclusive; the last interval is closed and ends at sim_end) |
-| `worker` | u32 | no | - | IL worker id of the replica leader |
-| `instance` | u64 | no | - | hosting instance |
+| `worker` | u32 | no | - | IL worker id of the replica's execution (its leader) |
+| `replica_id` | u64 | no | - | logical replica (joins replica_events) |
+| `member_slot` | u16 | no | - | member slot 0..W-1 of this row's instance in the replica (stage order); 0 for a width-1 replica |
+| `instance` | u64 | no | - | the member instance of this row |
 | `role` | dict | no | - | aggregated / prefill / decode |
-| `state` | dict | no | - | gauge, first match of: ended (removed in the interval; at sim_end: the closed last interval) / noticed (instance noticed) / draining / serving (joined) / standby (instance lifecycle Standby, incl. promotion latency) / starting |
-| `running` | u32 | yes | requests | gauge: Σ over DP ranks; null if ended |
+| `state` | dict | no | - | gauge of this member, first match of: ended (removed in the interval; at sim_end: the closed last interval) / noticed (this instance noticed) / draining / serving (joined) / standby (instance lifecycle Standby, incl. promotion latency) / starting |
+| `running` | u32 | yes | requests | gauge of the replica's execution, as every gauge and counter below repeated on each member row (take member_slot = 0 rows for replica or fleet totals): Σ over DP ranks; null if ended |
 | `waiting` | u32 | yes | requests | gauge; null if ended |
 | `inbound` | u32 | yes | requests | gauge: migration inbound shells; null if ended |
 | `kv_util` | f32 | yes | fraction | gauge: used / total KV blocks over ranks; null if ended |
@@ -1476,40 +1478,41 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `n` | u32 | yes | requests | policy_action resubmit/drop: number of requests |
 | `reason` | dict | yes | - | abort/refusal reason: no_capacity / precondition / source_killed / dest_killed / finished / preempted / cancelled / policy; reroute: notice |
 | `policy` | dict | yes | - | policy name (policy_action rows) |
-| `action` | dict | yes | - | policy_action: drain / kill_workers / terminate / launch / promote / resubmit / drop / timer / migrate / cancel_migration / evict / reconfigure_pp / assign_pp_standby |
+| `action` | dict | yes | - | policy_action: drain / kill_workers / terminate / launch / promote / resubmit / drop / timer / migrate / cancel_migration / evict / reconfigure / drain_replica / launch_standby / reconfigure_pp / assign_pp_standby |
 
-**`pp_replica_events.parquet` (`pp_replica_events.v1`, v2 only): one row per PP lifecycle transition.** Row order: (t_s, seq) ascending.
+**`replica_events.parquet` (`replica_events.v1`, every level, §6.7.8): one row per replica lifecycle transition.** Row order: (t_s, seq) ascending.
 
 | Column | Type | Null | Unit | Meaning |
 |---|---|---|---|---|
 | `t_s` | f64 | no | s | simulated timestamp |
-| `seq` | u64 | no | - | PP event sequence in this run |
-| `role` | dict | no | - | configured PP role |
+| `seq` | u64 | no | - | replica event sequence in this run |
+| `role` | dict | no | - | configured role |
 | `replica_id` | u64 | no | - | logical replica ID |
 | `generation` | u64 | no | - | execution generation, retiring key on invalidation and drain |
 | `layout_id` | u64 | no | - | role layout |
 | `transition` | dict | no | - | planned, attached, joined, drained or invalidated |
 | `state` | dict | no | - | resulting state |
-| `p` | u32 | no | members | number of slots in the layout |
+| `p` | u32 | no | members | number of slots in the layout (pipeline width W; 1 for a single-instance replica) |
 | `worker` | u32 | yes | - | historical IL leader, where attached |
 | `member_ids` | list<u64> | no | - | known members in stage order |
 | `causal_instance_ids` | list<u64> | no | - | physical loss victims, sorted |
 | `causal_event_ids` | list<u64?> | no | - | event ID paired with each victim, null for user termination |
-| `failure_json` | string | yes | - | serialized PpFailure for invalidated executions |
+| `failure_json` | string | yes | - | serialized ReplicaLost for invalidated executions (outputs.v2: PpFailure) |
 
-**`passes.parquet` (`passes.v1`, `--passes` only, §6.7.9): one row per engine pass.** Row order: pass ascending (0, 1, 2, ...).
+**`passes.parquet` (`passes.v2`, `--passes` only, §6.7.9): one row per retired engine pass.** Row order: pass ascending (0, 1, 2, ...).
 
 | Column | Type | Null | Unit | Meaning |
 |---|---|---|---|---|
-| `pass` | u64 | no | - | pass number: 0, 1, 2, ... in report order (a pipelined PP pass at retirement, any other at its start) |
+| `pass` | u64 | no | - | pass number: 0, 1, 2, ... in report order (retirement order) |
 | `pool` | u8 | no | - | IL pool of the pass |
 | `worker` | u32 | no | - | IL global worker id (leader) that ran the pass |
-| `start_s` | f64 | no | s (abs) | pass start; a pipelined PP pass: its submission |
-| `end_s` | f64 | no | s (abs) | pass end; a pipelined PP pass: its retirement (passes lost in flight with their worker are absent) |
+| `replica_id` | u64 | no | - | logical replica of that worker (joins replica_events) |
+| `start_s` | f64 | no | s (abs) | pass start: its submission |
+| `end_s` | f64 | no | s (abs) | pass end: its retirement (passes lost in flight with their worker are absent) |
 | `entries` | u16 | no | requests | pass_entries rows of the pass (saturates) |
 | `rows` | u32 | no | tokens | positions computed: sum of the entries' num_tokens (saturates) |
-| `pp_seq` | u64 | yes | - | pipelined PP pass: batch submission sequence on the worker; null otherwise |
-| `pp_step` | u64 | yes | - | async V2 PP pass: the scheduler step that formed it (zero-row steps form no pass: gaps); null under sync V1 and otherwise |
+| `seq` | u64 | no | - | batch submission sequence on the worker |
+| `step` | u64 | yes | - | async runner: the scheduler step that formed the pass (zero-row steps form no pass: gaps); null under the sync runner |
 
 **`pass_entries.parquet` (`pass_entries.v1`, `--passes` only): one row per entry of a pass.** Row order: pass non-decreasing, entries in batch order.
 
@@ -1522,16 +1525,16 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `context_tokens` | u32 | no | tokens | positions resident before the pass (prefix KV of a prefill chunk; context of a decode) |
 | `num_tokens` | u32 | no | tokens | positions computed: the prefill chunk or the decode verify width |
 | `num_output` | u16 | no | tokens | output tokens the pass produced for the entry (saturates) |
-| `outcome` | dict | no | - | live (its attempt live at retirement; every non-PP entry) / stale (pipelined PP: the request was preempted while the entry was in flight; num_output is the sampled token still delivered, 0 or 1) / cancelled (cancelled while in flight; num_output 0) / wasted (async V2: the request finished before this decode, formed past its EOS, retired; num_output 0). Non-live entries were computed and priced at submission |
+| `outcome` | dict | no | - | live (its attempt live at retirement) / stale (the request was preempted while the entry was in flight; num_output is the sampled token still delivered, 0 or 1) / cancelled (cancelled while in flight; num_output 0) / wasted (async V2: the request finished before this decode, formed past its EOS, retired; num_output 0). Non-live entries were computed and priced at submission |
 
-**`pp_stages.parquet` (`pp_stages.v1`, `--passes` only): one row per stage of a retired pipelined PP pass.** Row order: (pass, stage) ascending.
+**`pass_stages.parquet` (`pass_stages.v1`, `--passes` only): one row per stage of a retired pass.** Row order: (pass, stage) ascending.
 
 | Column | Type | Null | Unit | Meaning |
 |---|---|---|---|---|
-| `pass` | u64 | no | - | the retired pipelined PP pass (joins passes.parquet) |
-| `stage` | u16 | no | - | pipeline stage 0..P-1 |
+| `pass` | u64 | no | - | the retired pass (joins passes.parquet) |
+| `stage` | u16 | no | - | pipeline stage 0..P-1 (a width-1 pass has the one stage 0) |
 | `stages` | u16 | no | - | P of the execution that ran the pass (a re-formed replica, e.g. pp_shrink_restart, has its own) |
-| `tau_s` | f64 | no | s | planned compute time of the stage (per-stage split, else T/P) |
+| `tau_s` | f64 | no | s | planned compute time of the stage (per-stage split, else T/P; the pass time at P = 1) |
 | `compute_start_s` | f64 | no | s (abs) | stage compute start |
 | `compute_end_s` | f64 | no | s (abs) | stage compute end |
 | `hop_start_s` | f64 | yes | s (abs) | start of the hop out of this stage; null on the last stage |
@@ -1693,44 +1696,57 @@ Keys (`SUMMARY_V1_KEYS`):
 
 `make_fixture.write_run(dir, name, level, window=…, drop_requests=…)` produces other levels and the edge cases the tests use: `minimal` for merge tests, a zero-length window, no requests, and scenario `O` (`d0000000000000d4`, not committed): a total outage with an instance killed before it is ready, a `ts_replica` gap, a buffered request and a `launch_unavailable` fallback pool. The toy billing is AWS-like (60 s minimum, first-hour refund), so run A's kill interval [60, 70) carries the refund settlement. Regenerate with `.venvs/tools/bin/python -m analysis.tests.fixtures.outputs_v1.make_fixture`. Validate any run dir with `python -m tools.common.outputs_schema RUN_DIR…`.
 
-#### 6.7.8 PP membership outputs
+#### 6.7.8 Replica history and summary (`outputs.v3`)
 
-A configured PP role selects `outputs.v2`, including when its width is one. The
-candidate's `multi_instance = "pp"` supplies the default for its roles.
-A role can override it with `multi_instance = "none"` or `"pp"`. Every v2 level
-includes `pp_replica_events.parquet` (`pp_replica_events.v1`) in addition to the
-tables listed in §6.7.1. The existing table schemas and physical settlement
-rules also apply to v2. A legacy-only run writes v1.
+Every run writes `outputs.v3`, whatever its pipeline width (convergence.md §2(g)). A
+single-instance replica is a replica of width 1. Every level includes
+`replica_events.parquet` (`replica_events.v1`) for every role, in addition to the
+tables listed in §6.7.1.
 
-Each PP row describes one logical replica transition. A planned row can list
+Each row describes one logical replica transition. A planned row can list
 fewer member IDs than the target width if some slots are vacant. Attached and
 joined rows list every member in stage order. An invalidated or drained row
 names the retiring generation and shows the resulting `orphaned` state.
-An invalidated row carries the structured `PpFailure` in `failure_json`,
-including the old execution, expected successor at invalidation, sorted
-request IDs, causal kind, occurrence and detection times. The physical victim
-and event columns are parallel lists. Their event entry is null for a user
-termination. A startup retirement can have no worker, and a policy retirement
-has empty physical-victim lists. Workerless request-local failures have no
-replica transition. In PP, `actions.parquet` also recognizes `reconfigure_pp`
-and `assign_pp_standby`.
+An invalidated row carries the structured `ReplicaLost` in `failure_json`:
+the old execution, the expected successor at invalidation, the lost attempts
+in replay order (`failures`: kill-time attempts, then arrivals during a
+detection window), the cause, `lead_zero`, and the occurrence and detection
+times. The physical victim and event columns are parallel lists. Their event
+entry is null for a user termination. A startup retirement can have no worker,
+and a policy retirement has empty physical-victim lists. Request-local failures
+without a worker have no replica transition.
 
-Join request worker fields to the attached or joined row using the run and
-worker IDs. A request placed on `[A,B]` keeps A in its placement field even
-when B is the physical victim. Individual launch, kill, refund and transfer
-records retain their physical attribution. Merge and backfill compare PP
-history across output levels. Readers accept v1 and older runs without a PP
-table.
+`ts_replica.parquet` (`ts_replica.v2`) has one row per interval and member of a
+replica: `replica_id`, `member_slot` and that member's `instance`. `state` is the
+member's own (noticed, draining, serving, ...). The gauges and counters are the
+replica's execution and repeat on each member row, so per-replica and fleet totals
+take the `member_slot = 0` rows. Request `worker` fields join the attached or joined
+row on the run and worker IDs. A request placed on `[A,B]` keeps A (stage 0) as its
+entry and hand-off source instance and B (the last stage) as its completion instance.
+Individual launch, kill, refund and transfer records retain their physical attribution.
 
-Only runs with `[policy] detect_s` > 0 write `summary.detection` (arch.md §8.9):
-`{detect_s, deferred_kills, routed_to_dead, failed_at_detect}`, counted over the whole run.
-Without it the key is absent, so outputs stay byte-identical.
+`summary.replicas` has one entry per configured role: `planned_width`,
+`orphaned_replica_s`, `reconfiguring_replica_s`, `serving_replica_s_by_p` (by the
+width actually served) and `degraded_replica_s` (orphaned + reconfiguring + serving
+below the planned width), in replica-seconds clipped to the costed window and equal
+to the integral of `replica_events`; and the role's `detect_s`, `init_s` and `reload`.
+Serving includes ordinary drain until removal. A `pp_spotserve` role adds `spotserve`.
 
-Only PP runs write `summary.pp`. Its keys are configured PP roles. Each role
-records `orphaned_replica_s`, `reconfiguring_replica_s` and
-`serving_replica_s_by_p`, in replica-seconds clipped to the costed window.
-Serving includes ordinary drain until removal. The role also records
-`reload`, `detect_s`, `restart_s` and nullable `local_reload_bytes_per_s`.
+`summary.detection` is present exactly when some role has `detect_s` > 0 (arch.md §8.9):
+`{deferred_kills, routed_to_dead, failed_at_detect, by_role}`, counted over the whole
+run, with `by_role.<role> = {detect_s, deferred_kills, routed_to_dead, failed_at_detect}`
+for every role and the top-level counters their sums.
+
+**Older directories.** Sweeps written before the convergence are `outputs.v1`
+(single-instance runs: no replica history, `ts_replica.v1` with one row per replica) or
+`outputs.v2` (a configured PP role: v1 plus `pp_replica_events.parquet`, `summary.pp`
+with `restart_s` and `local_reload_bytes_per_s`, and a flat `summary.detection` with
+`detect_s`). Their per-pass tables are `passes.v1` (`pp_seq`, `pp_step`, null outside
+PP) and `pp_stages.parquet`. `tools.common.outputs_schema` validates each directory
+against the schema it declares, and the `analysis.outputs` loaders present all of them
+in the v3 shape (`load_pp_replica_events` is an alias of `load_replica_events`;
+`outputs_schema.role_replica_summaries` and `failure_record` read either form). Merge
+and backfill compare the replica history across output levels.
 
 The `vllm_restart` controller accepts `[policy].pp_detect_s` (0 s by default)
 and `pp_restart_s` (60 s by default). It runs one coordinated init after all
@@ -1788,8 +1804,8 @@ Runs with other policies have no `spotserve` key, so their outputs are byte-iden
 
 #### 6.7.9 Per-pass tables (`--passes`)
 
-`spotlab-run --passes` adds three tables at any level: every engine pass of every pool (PP and P = 1)
-with its entries and, for pipelined PP passes, its per-stage times. The flag is off by default, and
+`spotlab-run --passes` adds three tables at any level: every engine pass of every pool, at every
+pipeline width, with its entries and its per-stage times (one stage at P = 1). The flag is off by default, and
 without it the outputs are byte-identical to a run that never had it. With it, every other file
 except `timing.json` and `outputs.json` stays byte-identical (`run_cli` test). `outputs.json` then
 carries `"passes": true` and lists the three files. `--passes` with `--mode ff` exits 2. Like the
@@ -1800,28 +1816,30 @@ level, the flag is never part of `run.toml`, `run_id`, planner keys or `spec_has
   every run of the plan gets the flag. Backfill keeps it for runs that had it.
 - **Writing.** The tables are streamed while the run goes, in batches of 65,536 rows (one row group
   each, the §6.7 writer properties), so memory stays bounded. Recording never changes the simulation.
-- **Report order.** A pipelined PP pass is reported when it retires; any other pass when it starts.
-  `pass` numbers passes 0, 1, 2, ... in that order. A PP batch lost in flight with its worker (a
-  kill) never retires and is absent from all three tables.
+- **Report order.** A pass is reported when it retires. `pass` numbers passes 0, 1, 2, ... in that
+  order. A batch lost in flight with its worker (a kill) never retires and is absent from all
+  three tables.
 
 The columns are in the generated tables of §6.7.2. `passes` has one row per pass (`pass`,
-`pool`, `worker`, `start_s`, `end_s`, `entries`, `rows`, `pp_seq`). `pass_entries` has one row
-per entry (request, prefill flag, context, tokens computed, outputs, `outcome`). `pp_stages` has P
-rows per retired pipelined PP pass (planned `tau_s`, compute and outbound hop times, `wire_bytes`)
-and is empty when no pool is pipelined. All three join on `pass`.
+`pool`, `worker`, `replica_id`, `start_s`, `end_s`, `entries`, `rows`, `seq`). `pass_entries` has
+one row per entry (request, prefill flag, context, tokens computed, outputs, `outcome`).
+`pass_stages` has P rows per retired pass (planned `tau_s`, compute and outbound hop times,
+`wire_bytes`); a P = 1 pass has its one stage, with null hop columns. All three join on `pass`.
+Runs older than `outputs.v3` wrote `passes.v1` (`pp_seq`, `pp_step`) and `pp_stages.parquet`
+(pipelined PP passes only); `analysis/pp_trace.py` reads both.
 
-- **Async V2** (`runner = "async_v2"`). `passes.pp_step` is the scheduler step that formed the pass.
+- **Async V2** (`runner = "async_v2"`). `passes.step` is the scheduler step that formed the pass.
   Zero-row steps (empty and cleanup formations) form no batch and have no rows, so they are the
-  gaps in a worker's `pp_step` sequence. A decode formed after its request's EOS (the async stop
+  gaps in a worker's `step` sequence. A decode formed after its request's EOS (the async stop
   rule's wasted row) retires with its request gone, as a `wasted` entry.
 - **Entry outcome** (`pass_entries.outcome`), from the scheduler's retirement of each entry:
   `live`; `stale` (preempted while in flight, its sampled token still delivered: `num_output` 1,
   or 0 for a row that samples nothing); `cancelled`; `wasted`. Summed over all entries, `num_output`
   equals the tokens delivered.
-- **Width.** `pp_stages.stages` is the P of the execution that ran the pass. A replica re-formed at
+- **Width.** `pass_stages.stages` is the P of the execution that ran the pass. A replica re-formed at
   another width (`pp_shrink_restart`) has a new execution, with its own width.
 - **Pass replay** (`analysis/pp_trace.py`). It covers one fixed-width sync V1 execution, and refuses
-  P/D (disaggregated) runs, async V2 runs (any `runner`, global or role-scoped, or `pp_step`
+  P/D (disaggregated) runs, async V2 runs (any `runner`, global or role-scoped, or `step`
   recorded) and width changes with an error rather than misreporting them.
 
 **Size.** Measured on a 13 h Llama-3.1-70B BF16 fleet run: p5 TP4 × 6 replicas, P = 1, Mooncake

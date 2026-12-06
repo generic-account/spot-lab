@@ -66,12 +66,22 @@ def candidate_columns(cand: dict, roles: Optional[dict] = None) -> dict:
 
 def summary_columns(s: dict) -> dict:
     out = {}
-    for role, pp in (s.get("pp") or {}).items():
-        out[f"pp_{role}_orphaned_replica_s"] = pp["orphaned_replica_s"]
-        out[f"pp_{role}_reconfiguring_replica_s"] = pp["reconfiguring_replica_s"]
-        out[f"pp_{role}_reload"] = pp["reload"]
-        for width, seconds in pp["serving_replica_s_by_p"].items():
-            out[f"pp_{role}_serving_p{width}_replica_s"] = seconds
+    from tools.common.outputs_schema import role_replica_summaries
+
+    # Per-role replica summary (`summary.replicas`; `summary.pp` of outputs.v2 runs reads the same).
+    for role, rep in role_replica_summaries(s).items():
+        pfx = f"replicas_{role}_"
+        out[pfx + "planned_width"] = rep["planned_width"]
+        out[pfx + "orphaned_replica_s"] = rep["orphaned_replica_s"]
+        out[pfx + "reconfiguring_replica_s"] = rep["reconfiguring_replica_s"]
+        out[pfx + "degraded_replica_s"] = rep["degraded_replica_s"]
+        out[pfx + "reload"] = rep["reload"]
+        for width, seconds in rep["serving_replica_s_by_p"].items():
+            out[f"{pfx}serving_p{width}_replica_s"] = seconds
+    det = s.get("detection")
+    if det:
+        for k in ("deferred_kills", "routed_to_dead", "failed_at_detect"):
+            out[f"detection_{k}"] = det[k]
     w = s.get("window") or [math.nan, math.nan]
     out["t_warm_s"], out["t_end_s"] = float(w[0]), float(w[1])
     bill = s.get("bill") or {}

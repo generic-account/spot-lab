@@ -1,14 +1,14 @@
 //! Per-pass tables (`spotlab-run --passes`, schemas §6.7.9), streamed to Parquet while the run
 //! goes: every engine pass the driver absorbs is one `passes.parquet` row, its entries are
-//! `pass_entries.parquet` rows and, for a retired pipelined PP pass, its stages are
-//! `pp_stages.parquet` rows. Rows are buffered and written in batches of [`FLUSH`] rows (one row
+//! `pass_entries.parquet` rows and its stages are `pass_stages.parquet` rows (one at P = 1). Rows are buffered and written in batches of [`FLUSH`] rows (one row
 //! group each, outputs.rs writer properties), so memory stays bounded however long the run.
 //! Write-only: recording never changes the simulation.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use inference_lab::simulation::{IterationInfo, PassEntryEnd};
+use inference_lab::simulation::{IterationInfo, PassEntryEnd, PassStageTimes};
 use parquet::arrow::ArrowWriter;
 use serde_json::{json, Value};
 
@@ -63,12 +63,13 @@ struct PassRows {
     pass: Vec<u64>,
     pool: Vec<u8>,
     worker: Vec<u32>,
+    replica_id: Vec<u64>,
     start: Vec<f64>,
     end: Vec<f64>,
     entries: Vec<u16>,
     rows: Vec<u32>,
-    pp_seq: Vec<Option<u64>>,
-    pp_step: Vec<Option<u64>>,
+    seq: Vec<u64>,
+    step: Vec<Option<u64>>,
 }
 
 #[derive(Default)]
@@ -99,6 +100,8 @@ struct StageRows {
 /// The three streamed per-pass tables of one run.
 pub(crate) struct PassSink {
     next: u64,
+    /// Next submission sequence per worker, for passes the engine reports without stage times.
+    seqs: BTreeMap<u32, u64>,
     passes: (Sink, PassRows),
     entries: (Sink, EntryRows),
     stages: (Sink, StageRows),
@@ -109,27 +112,51 @@ impl PassSink {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         Ok(PassSink {
             next: 0,
-            passes: (Sink::new(dir, "passes.parquet", "passes.v1"), PassRows::default()),
+            seqs: BTreeMap::new(),
+            passes: (Sink::new(dir, "passes.parquet", "passes.v2"), PassRows::default()),
             entries: (Sink::new(dir, "pass_entries.parquet", "pass_entries.v1"), EntryRows::default()),
-            stages: (Sink::new(dir, "pp_stages.parquet", "pp_stages.v1"), StageRows::default()),
+            stages: (Sink::new(dir, "pass_stages.parquet", "pass_stages.v1"), StageRows::default()),
         })
     }
 
-    /// Records one absorbed pass (a PP pass at retirement, any other at its start).
-    pub(crate) fn record(&mut self, it: &IterationInfo) -> Result<(), String> {
+    /// Records one retired pass of logical replica `replica_id`.
+    pub(crate) fn record(&mut self, it: &IterationInfo, replica_id: u64) -> Result<(), String> {
         let pass = self.next;
         self.next += 1;
+        // A pass without stage times (an engine that does not report them at P = 1) is its one
+        // stage: the whole pass, no hop.
+        let one;
+        let t = match &it.stages {
+            Some(t) => {
+                self.seqs.insert(it.worker_id.0, t.seq + 1);
+                &**t
+            }
+            None => {
+                let seq = self.seqs.entry(it.worker_id.0).or_default();
+                one = PassStageTimes {
+                    seq: *seq,
+                    step: None,
+                    taus: vec![it.end_time - it.start_time],
+                    compute: vec![(it.start_time, it.end_time)],
+                    hops: Vec::new(),
+                    wire_bytes: 0,
+                };
+                *seq += 1;
+                &one
+            }
+        };
         let p = &mut self.passes.1;
         p.pass.push(pass);
         p.pool.push(it.pool.min(usize::from(u8::MAX)) as u8);
         p.worker.push(it.worker_id.0);
+        p.replica_id.push(replica_id);
         p.start.push(it.start_time);
         p.end.push(it.end_time);
         p.entries.push(sat16((it.progress.len() + it.dropped.len()) as u64));
         let rows: u64 = it.progress.iter().chain(it.dropped.iter().map(|d| &d.0)).map(|e| u64::from(e.num_tokens)).sum();
         p.rows.push(rows.min(u64::from(u32::MAX)) as u32);
-        p.pp_seq.push(it.stages.as_ref().map(|t| t.seq));
-        p.pp_step.push(it.stages.as_ref().and_then(|t| t.step));
+        p.seq.push(t.seq);
+        p.step.push(t.step);
         let e = &mut self.entries.1;
         let end = |k: PassEntryEnd| match k {
             PassEntryEnd::Stale => "stale",
@@ -148,7 +175,7 @@ impl PassSink {
             e.num_output.push(sat16(u64::from(x.num_output)));
             e.outcome.push(outcome);
         }
-        if let Some(t) = &it.stages {
+        {
             let s = &mut self.stages.1;
             let width = sat16(t.taus.len() as u64);
             for (k, (&tau, &(c0, c1))) in t.taus.iter().zip(&t.compute).enumerate() {
@@ -175,12 +202,13 @@ impl PassSink {
             t.u64("pass", r.pass);
             t.u8("pool", r.pool);
             t.u32("worker", r.worker);
+            t.u64("replica_id", r.replica_id);
             t.f64("start_s", r.start);
             t.f64("end_s", r.end);
             t.u16("entries", r.entries);
             t.u32("rows", r.rows);
-            t.u64n("pp_seq", r.pp_seq);
-            t.u64n("pp_step", r.pp_step);
+            t.u64("seq", r.seq);
+            t.u64n("step", r.step);
             self.passes.0.put(t)?;
         }
         if all || self.entries.1.pass.len() >= FLUSH {

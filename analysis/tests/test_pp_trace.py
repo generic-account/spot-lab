@@ -1,5 +1,7 @@
 """Pass replay (analysis/pp_trace.py): the rule-derived replay and the checks that must catch a run
 whose timing does not follow the sync V1 Q = P pipeline."""
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -66,9 +68,10 @@ def test_vllm_capture_sizes_and_wire_bytes():
 
 
 # ------------------------------------------------------------------------------ end to end
-def _run_dir(tmp_path, P=2, perturb=None):
+def _run_dir(tmp_path, P=2, perturb=None, legacy=False):
     """A synthetic --passes run (schemas §6.7.9) of a 70B PP2 replica written from the rule replay
-    itself, then optionally perturbed the way a broken simulator would differ."""
+    itself, then optionally perturbed the way a broken simulator would differ. ``legacy``: the
+    directory as a binary older than outputs.v3 wrote it (``pp_stages.parquet``, ``pp_seq``)."""
     n_req, rounds = 4, 40
     arr = np.zeros(n_req)
     # requests {0, 2} and {1, 3} alternate
@@ -82,7 +85,7 @@ def _run_dir(tmp_path, P=2, perturb=None):
     passes, rows, stages = [], [], []
     for k in range(rounds):
         passes.append({"pass": k, "pool": 0, "worker": 0, "start_s": r["submit"][k], "end_s": r["retire"][k],
-                       "entries": len(req[k]), "rows": len(req[k]), "pp_seq": k, "pp_step": None})
+                       "replica_id": 0, "entries": len(req[k]), "rows": len(req[k]), "seq": k, "step": None})
         for q in req[k]:
             rows.append({"pass": k, "copy": 0, "req_id": f"{q:08d}", "prefill": k < 2, "context_tokens": 128 + k // 2,
                          "num_tokens": 1, "num_output": 1, "outcome": "live"})
@@ -105,9 +108,13 @@ def _run_dir(tmp_path, P=2, perturb=None):
                        "delivered_tokens": n_out.reindex(ids).to_numpy()})
     d = tmp_path / "run"
     d.mkdir(exist_ok=True)
+    if legacy:
+        ps = ps.drop(columns="replica_id").rename(columns={"seq": "pp_seq", "step": "pp_step"})
+    else:
+        (d / "outputs.json").write_text(json.dumps({"schema": "outputs.v3", "roles": ["aggregated"]}))
     ps.to_parquet(d / PT.PASSES)
     e.to_parquet(d / PT.ENTRIES)
-    st.to_parquet(d / PT.STAGES)
+    st.to_parquet(d / ("pp_stages.parquet" if legacy else PT.STAGES))
     rq.to_parquet(d / "requests.parquet")
     (d / "run.toml").write_text('[engine]\nmodel = "m/llama-3.1-70b.toml"\n[engine.scheduler]\nmax_num_seqs = 256\n'
                                 f'[candidate.aggregated]\npp = {P}\n')
@@ -155,7 +162,7 @@ def _swap_times(ps, e, st):  # two retirement times out of report order
 
 
 def _swap_seq(ps, e, st):  # batch 7 retired before batch 6 (out of submission order)
-    ps.loc[6, "pp_seq"], ps.loc[7, "pp_seq"] = 7, 6
+    ps.loc[6, "seq"], ps.loc[7, "seq"] = 7, 6
 
 
 @pytest.mark.parametrize("perturb,key", [(_swap_times, "retire_times_non_decreasing"),
@@ -184,6 +191,19 @@ def test_load_run_rejects_missing_tables_and_foreign_entries(tmp_path):
         PT.load_run(d)
 
 
+def test_load_run_reads_pre_v3_pass_tables(tmp_path):
+    """Sweeps written before outputs.v3 name the stage table pp_stages and the columns pp_seq / pp_step."""
+    (tmp_path / "new").mkdir()
+    (tmp_path / "old").mkdir()
+    new = PT.load_run(_run_dir(tmp_path / "new")[0])
+    d, T, hop = _run_dir(tmp_path / "old", legacy=True)
+    assert (d / "pp_stages.parquet").exists() and not (d / PT.STAGES).exists()
+    old = PT.load_run(d)
+    assert old["passes"]["seq"].tolist() == new["passes"]["seq"].tolist() == list(range(40))
+    pd.testing.assert_frame_equal(old["stages"], new["stages"])
+    assert _check(d, T, hop)["pass"]
+
+
 def test_load_run_rejects_entries_not_matching_passes(tmp_path):
     d, _, _ = _run_dir(tmp_path)
     ps = pd.read_parquet(d / PT.PASSES)
@@ -198,7 +218,7 @@ def test_load_run_refuses_async_and_width_changes(tmp_path):
     refused, not misreported."""
     d, _, _ = _run_dir(tmp_path)
     ps = pd.read_parquet(d / PT.PASSES)
-    ps["pp_step"] = pd.array(range(len(ps)), dtype="UInt64")
+    ps["step"] = pd.array(range(len(ps)), dtype="UInt64")
     ps.to_parquet(d / PT.PASSES)
     with pytest.raises(ValueError, match="async"):
         PT.load_run(d)

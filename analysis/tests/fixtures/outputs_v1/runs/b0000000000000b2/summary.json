@@ -1885,6 +1885,32 @@
   },
   "offered_tokens": 22200,
   "per_pool": {},
+  "replicas": {
+    "decode": {
+      "degraded_replica_s": 4.0,
+      "detect_s": 0.0,
+      "init_s": 2.0,
+      "orphaned_replica_s": 0.0,
+      "planned_width": 1,
+      "reconfiguring_replica_s": 4.0,
+      "reload": "remote_all",
+      "serving_replica_s_by_p": {
+        "1": 25.0
+      }
+    },
+    "prefill": {
+      "degraded_replica_s": 4.0,
+      "detect_s": 0.0,
+      "init_s": 2.0,
+      "orphaned_replica_s": 0.0,
+      "planned_width": 1,
+      "reconfiguring_replica_s": 4.0,
+      "reload": "remote_all",
+      "serving_replica_s_by_p": {
+        "1": 25.0
+      }
+    }
+  },
   "schema": "summary.v1",
   "secondary": {
     "usd_per_completed_unit": null,
