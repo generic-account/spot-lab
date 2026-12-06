@@ -82,14 +82,23 @@ pub enum ReplicaState {
     Orphaned,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A logical replica as a recovery policy sees it (convergence.md §2f): width `W >= 1`, keyed by
+/// its installed execution. Before detection of a hidden loss this is the pre-kill snapshot.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReplicaView {
-    pub id: ReplicaId,
-    /// Execution epoch. Invalidated once when this execution is orphaned.
-    pub generation: u64,
+    pub key: ExecutionKey,
+    pub role: Role,
+    pub layout: LayoutId,
+    pub market: Market,
+    pub instance_type: String,
     pub state: ReplicaState,
-    /// Members in placement order. Today there is one member per replica.
+    /// Attached members in slot order (`slots` without the vacant and pending ones).
     pub members: Vec<ReplicaMember>,
+    /// One entry per member slot of the layout (`len == W`).
+    pub slots: Vec<SlotOccupancy>,
+    /// Leader worker ref(s) while `Serving` (possibly draining); empty otherwise.
+    pub workers: Vec<WorkerRef>,
+    pub draining_since: Option<Time>,
 }
 
 /// An installed or historical execution of a logical replica.
@@ -99,43 +108,39 @@ pub struct ExecutionKey {
     pub generation: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct LayoutId(pub u64);
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct RoleEpoch(pub u64);
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PpActionId(pub u64);
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PpRoleTxnId(pub u64);
+/// Id of one `Ctx::reconfigure` call; its outcome arrives through `RecoveryPolicy::on_action`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ActionId(pub u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RoleTxnId(pub u64);
 
-/// One stage of a prevalidated PP layout (pp.md §6.5, SpotServe-style re-shard inputs): its
+/// One stage of a prevalidated layout (pp.md §6.5, SpotServe-style re-shard inputs): its
 /// decoder layer count and resident weight bytes per member (all TP ranks). `embed_bytes` (stage
 /// 0) and `head_bytes` (the last stage) are the parts of `weight_bytes` that are the embedding
 /// and the lm_head; the rest is the stage's decoder layers, split evenly. Embedding, each decoder
 /// layer and lm_head are the stable byte units a re-shard retains, copies or reloads.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PpStageInfo {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageInfo {
     pub layers: u32,
     pub weight_bytes: u64,
     pub embed_bytes: u64,
     pub head_bytes: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SlotOccupancy {
     Vacant,
     PendingLaunch(InstanceId),
     Attached(ReplicaMember),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PpReplicaView {
-    pub view: ReplicaView,
-    pub role: Role,
-    pub layout: LayoutId,
-    pub market: Market,
-    pub instance_type: String,
-    pub slots: Vec<SlotOccupancy>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,6 +149,10 @@ pub enum SlotTarget {
     Launch(LaunchRequest),
     KeepReservation(InstanceId),
     Use(InstanceId),
+    /// Promotes a booted, unassigned standby instance into this slot (convergence.md §2f;
+    /// absorbs `assign_pp_standby` and `promote_standby`). For packed W = 1, one [`Plan`] places
+    /// k width-1 replicas on the same instance.
+    PromoteStandby(InstanceId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,74 +180,101 @@ pub struct ReplicaPlan {
     pub slots: Vec<SlotTarget>,
 }
 
+/// A membership change for `Ctx::reconfigure`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PpPlan {
+pub struct Plan {
     pub role: Role,
     pub scope: PlanScope,
     pub cutover: Cutover,
     pub replicas: Vec<ReplicaPlan>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PpStandbyAssignment {
-    pub execution: ExecutionKey,
-    pub slot: usize,
-    pub instance: InstanceId,
+/// What `Ctx::reconfigure` returns synchronously. `launches` has one entry per
+/// [`SlotTarget::Launch`] in the plan, in `(replica index, slot)` order, with the outcome
+/// `can_launch` gave at call time: `Launched`/`Scheduled` carry the new instance id,
+/// `Unavailable { until }` lets the policy fall back or arm a retry. An `Unavailable` slot stays
+/// vacant; the rest of the plan still applies.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlanTicket {
+    pub id: ActionId,
+    pub launches: Vec<(usize, usize, LaunchOutcome)>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PpActionError {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionError {
     Unsupported,
     InvalidPlan,
     StaleGeneration,
     StaleRoleEpoch,
+    /// A `Use`/`PromoteStandby` target is not available (dead, noticed or already assigned).
+    UnavailableTarget,
     Conflict,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PpActionOutcome {
-    Applied { keys: Vec<ExecutionKey>, transaction: Option<PpRoleTxnId> },
-    Rejected(PpActionError),
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionOutcome {
+    Applied { keys: Vec<ExecutionKey>, transaction: Option<RoleTxnId> },
+    Rejected(ActionError),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PpPhysicalLossKind {
+pub enum PhysicalLossKind {
     ProviderKill,
     UserTerminate,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-pub struct PpPhysicalLoss {
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PhysicalLoss {
     pub instance: InstanceId,
     pub event: Option<EventId>,
-    pub kind: PpPhysicalLossKind,
+    pub kind: PhysicalLossKind,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PpRetirement {
+pub enum RetirementKind {
     StartupNotice,
     PolicyKillWorkers,
     ReplayAtNotice,
     Reconfigure,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// Why a replica (or an unassigned standby) was lost (convergence.md §2f).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PpFailureCause {
-    PhysicalLoss { victims: Vec<PpPhysicalLoss>, head_lost: bool },
-    Retirement(PpRetirement),
-    RequestFailure(FailKind),
+pub enum LossCause {
+    PhysicalLoss { victims: Vec<PhysicalLoss>, head_lost: bool },
+    Retirement(RetirementKind),
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct PpFailure {
+/// One request attempt lost with a replica, in replay order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LostRequest {
+    /// Buffer index (the stable replay-order key).
+    pub req_idx: usize,
+    pub id: RequestId,
+    pub attempt: u32,
+    pub instance: Option<InstanceId>,
+    pub reason: FailKind,
+    /// `t_k` for kill-time failures; `t_d` for arrivals in the detection window.
+    pub failed_at: Time,
+}
+
+/// A replica loss as delivered to `RecoveryPolicy::on_replica_lost` at detection.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReplicaLost {
     pub role: Role,
+    /// `None` only for an unassigned standby loss (no execution affected).
     pub failed_execution: Option<ExecutionKey>,
+    /// Next execution generation eligible for `reconfigure`, if `failed_execution.is_some()`.
     pub expected_repair: Option<ExecutionKey>,
-    pub cause: PpFailureCause,
-    pub failed: Vec<RequestId>,
+    pub cause: LossCause,
+    /// Replay list: kill-time attempts first, then window arrivals, in removal order.
+    pub failures: Vec<LostRequest>,
+    pub lead_zero: bool,
     pub occurred_at: Time,
     pub detect_at: Time,
 }

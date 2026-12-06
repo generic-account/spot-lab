@@ -4,6 +4,7 @@ pub mod free_queue;
 pub mod graph;
 pub mod manager;
 pub mod radix;
+pub mod transfer_types;
 
 pub use block::Block;
 pub use flows::{

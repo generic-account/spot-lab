@@ -1046,7 +1046,7 @@ impl Engine {
             flops_util: b.flops_util,
             progress,
             dropped,
-            pp: Some(Box::new(PpPassTimes {
+            stages: Some(Box::new(PassStageTimes {
                 seq: b.seq,
                 step: asynch.then_some(b.step),
                 taus: b.taus,

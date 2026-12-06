@@ -16,13 +16,8 @@ use super::*;
 mod reshard;
 pub(super) use reshard::{SsStats, SsTxn};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PpReload {
-    RemoteAll,
-    #[default]
-    LocalSurvivors,
-}
+/// Old name of [`ReloadMode`](super::readout::ReloadMode).
+pub use super::readout::ReloadMode as PpReload;
 
 /// SPOTLAB: PP package 3. When set (a file path), `spotlab-run` records the stage-event
 /// trace of every pipelined PP worker and writes it there as JSONL (debug and the pp.md §8.3
@@ -674,6 +669,8 @@ impl Driver {
                     }
                     continue;
                 }
+                // The unified contract's standby promotion; this driver takes `assign_pp_standby`.
+                SlotTarget::PromoteStandby(_) => return Err(InvalidPlan),
                 SlotTarget::Launch(launch) => {
                     if launch.role != plan.role
                         || launch.instance_type != spec.instance_type
@@ -763,7 +760,7 @@ impl Driver {
         for target in &plan.replicas[0].slots {
             match target {
                 SlotTarget::Vacant => {}
-                SlotTarget::KeepReservation(_) => return Err(InvalidPlan),
+                SlotTarget::KeepReservation(_) | SlotTarget::PromoteStandby(_) => return Err(InvalidPlan),
                 SlotTarget::Launch(launch) => {
                     if launch.role != plan.role
                         || launch.instance_type != instance_type
@@ -844,6 +841,7 @@ impl Driver {
             };
             match target {
                 SlotTarget::Vacant | SlotTarget::KeepReservation(_) => {}
+                SlotTarget::PromoteStandby(_) => unreachable!("rejected when the plan was validated"),
                 SlotTarget::Use(instance) => {
                     if stopped || !self.pp.dependencies.contains_key(&instance) {
                         self.pp_reserve(member, instance);
