@@ -549,6 +549,9 @@ def check_pp_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
             der["kv_tokens_per_replica"] = kv_tokens
             if not why and kv_tokens < max_len:
                 reasons.append(f"pp_hbm_fit:kv_max_model_len:{kv_tokens}<{max_len}")
+            if not why and kv_tokens >= max_len:
+                pl.shrinks = PPL.shrink_layouts(model, pl, max_len)
+                der["pp_shrink_widths"] = ",".join(str(s.pp) for s in pl.shrinks)
     # The logical capacity is always the layout's tightest-stage block count.
     if int(tm.get("kv_blocks", 0) or 0) > 0:
         reasons.append("pp_kv_blocks_override")

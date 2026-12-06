@@ -591,20 +591,26 @@ impl RunConfig {
                 candidate["opf"] = typed(self.opf_params()?, "policy.opf")?;
             }
             "drain" | "replay" | "migrate_all" | "jit_hybrid" | "admission_hybrid"
-            | "oracle_admission" | "vllm_restart" => {
+            | "oracle_admission" | "vllm_restart" | "pp_shrink_restart" => {
                 let at = self.candidate.replace_at.as_deref().unwrap_or("kill");
                 at.parse::<crate::policy::ReplaceAt>()?;
                 candidate["replace_at"] = json!(at);
             }
             _ => return Err(format!("unknown policy {policy:?}")),
         }
-        if policy == "vllm_restart" {
+        if crate::policy::supports_pp(policy) {
             candidate["pp_restart"] = json!({
                 "pp_detect_s": typed(self.policy.pp_detect_s.unwrap_or(0.0), "pp_detect_s")?,
                 "pp_restart_s": typed(self.policy.pp_restart_s.unwrap_or(60.0), "pp_restart_s")?,
                 "pp_reload": self.policy.pp_reload.unwrap_or_default(),
                 "pp_local_reload_gbps": self.policy.pp_local_reload_gbps
                     .map(|rate| typed(rate, "pp_local_reload_gbps")).transpose()?,
+            });
+        }
+        if crate::policy::shrinks(policy) {
+            candidate["pp_shrink"] = json!({
+                "pp_shrink_grace_s": typed(self.policy.pp_shrink_grace_s.unwrap_or(0.0), "pp_shrink_grace_s")?,
+                "pp_restore": self.policy.pp_restore.unwrap_or_default(),
             });
         }
         for (key, value) in [

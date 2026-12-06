@@ -122,6 +122,9 @@ class PPLayout:
     hbm_bytes: int = 0  # per GPU, the integer spotlab-run sizes from
     stages: List[StageLayout] = field(default_factory=list)
     stage_timing: str = "per_stage"  # STAGE_TIMINGS
+    # Prevalidated narrower restart layouts P' < P (pp.md §6.5 "Restart smaller on survivors"),
+    # decreasing width; filled by feasibility, written to the run config only for a shrink policy.
+    shrinks: List["PPLayout"] = field(default_factory=list, compare=False, repr=False)
 
     @property
     def kv_blocks(self) -> int:
@@ -157,10 +160,34 @@ class PPLayout:
             },
         }
 
+    def shrink_tables(self) -> List[dict]:
+        """run config ``[[roles.<role>.pp.shrink]]``: each narrower layout's split and the
+        planner's resolved values (layout inputs are the parent table's)."""
+        return [{"stage_layers": t["stage_layers"], "expect": t["expect"]}
+                for t in (s.table() for s in self.shrinks)]
+
     def signature(self) -> dict:
         """Identity / dominance form of the layout (ordered layer, weight and KV layout)."""
         t = self.table()
         return dict(t, expect=dict(t["expect"], stage_kv_blocks=[int(s.kv_blocks) for s in self.stages]))
+
+
+def shrink_layouts(model: ILModel, layout: "PPLayout", max_len: int) -> List["PPLayout"]:
+    """Narrower layouts P' < P a replica may restart on after losing members (pp.md §6.5, §7
+    "Resolve and validate restart and re-shard layouts up front"): the same model, TP/EP,
+    HBM, workspace, block size and stage timing, each holding one ``max_len`` sequence on its
+    tightest stage (the max-context rule). Decreasing width; a width that does not fit is
+    omitted (and every narrower one then fails too: fewer stages only add weight per stage)."""
+    out = []
+    for q in range(layout.pp - 1, 0, -1):
+        pl, why = resolve_layout(
+            model, layout.inputs, tp=layout.tp, ep=layout.ep, pp=q, hbm_bytes=layout.hbm_bytes,
+            gpu_memory_utilization=layout.gpu_memory_utilization, workspace_bytes=layout.workspace_bytes,
+            block_size=layout.block_size, stage_timing=layout.stage_timing)
+        if pl is None or why or pl.kv_blocks * layout.block_size < max_len:
+            break
+        out.append(pl)
+    return out
 
 
 def pp_format_reason(model: ILModel) -> Optional[str]:

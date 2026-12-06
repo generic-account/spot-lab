@@ -56,7 +56,9 @@ pub struct Inst {
     /// PP boot completion survives rebinding to a successor execution.
     pub(super) booted: bool,
     /// A confirmed checkpoint for this PP layout and stage, independent of GPU residency.
-    pub(super) pp_checkpoint: Option<(spotlab_core::LayoutId, usize)>,
+    /// Confirmed local stage checkpoints `(layout, slot)` (PP reload; a survivor that
+    /// reloaded a shrink layout keeps its planned-layout checkpoint too).
+    pub(super) pp_checkpoint: BTreeSet<(spotlab_core::LayoutId, usize)>,
     /// Launched as standby (instances.jsonl `standby`).
     pub launched_standby: bool,
     /// Currently a standby (false after promotion).
@@ -190,7 +192,7 @@ impl Inst {
             pool_id: n.pool_id,
             node: None,
             booted: false,
-            pp_checkpoint: None,
+            pp_checkpoint: BTreeSet::new(),
             launched_standby: n.standby,
             standby: n.standby,
             state: LifecycleState::Pending,

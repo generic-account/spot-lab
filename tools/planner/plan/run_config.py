@@ -18,7 +18,7 @@ from .. import search3 as S3
 from .. import speculation as SP
 from ..ids import content_id, id_of, input_locations, input_path, split_of
 from ..layout import RoleLayout
-from .common import Options, PlanError, _as_list, resolve
+from .common import SHRINK_POLICIES, Options, PlanError, _as_list, resolve
 from .candidates import Candidate
 from .cells import Cell, refund_horizon_s
 
@@ -434,7 +434,11 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
             pl = cand.results[r].pp
             if pl is None:
                 raise PlanError(f"{cand.key} {r}: configured PP role without a resolved stage layout")
-            roles.setdefault(r, {})["pp"] = pl.table()
+            table = pl.table()
+            # pp_shrink_restart alone reads the prevalidated narrower layouts (pp.md §6.5).
+            if cand.table.get("policy") in SHRINK_POLICIES and pl.shrinks:
+                table["shrink"] = pl.shrink_tables()
+            roles.setdefault(r, {})["pp"] = table
     if roles:
         cfg["roles"] = roles
     return cfg

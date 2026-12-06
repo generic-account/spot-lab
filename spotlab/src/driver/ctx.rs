@@ -359,6 +359,10 @@ impl Ctx for DriverCtx<'_> {
         self.d.pp.epochs.get(&role).copied()
     }
 
+    fn pp_layouts(&self, role: Role) -> Vec<(spotlab_core::LayoutId, usize)> {
+        self.d.role_spec(role).and_then(|s| s.pp.as_ref()).map_or_else(Vec::new, |pp| pp.layouts())
+    }
+
     fn reconfigure_pp(&mut self, plan: PpPlan) -> Result<PpActionId, PpActionError> {
         let key = plan.replicas.first().and_then(|plan| match plan.target {
             ReplicaTarget::Existing(key) => Some(key),

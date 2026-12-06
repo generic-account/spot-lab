@@ -46,12 +46,17 @@ OPF_PARAMS = ("rebalance", "rebalance_probe_s", "rebalance_cooldown_s", "rebalan
               "rebalance_drain_timeout_s", "od_fallback")
 # PP restart parameters (run [policy], pp.md §6.4/§9; Rust PolicySection): read by vllm_restart,
 # the only policy that supports configured PP roles today.
-PP_POLICIES = ("vllm_restart",)
+PP_POLICIES = ("vllm_restart", "pp_shrink_restart")
 PP_PARAMS = ("pp_detect_s", "pp_restart_s", "pp_reload", "pp_local_reload_gbps")
 PP_RELOAD = ("local_survivors", "remote_all")
+# Restart smaller on survivors (pp.md §6.5; Rust policy::PpShrinkRestart): its own parameters.
+SHRINK_POLICIES = ("pp_shrink_restart",)
+SHRINK_PARAMS = ("pp_shrink_grace_s", "pp_restore")
+PP_RESTORE = ("drain", "restart")
 POLICY_PARAMS = {
     "overprovision_fallback": OPF_PARAMS,
     "vllm_restart": PP_PARAMS,
+    "pp_shrink_restart": PP_PARAMS + SHRINK_PARAMS,
     "migrate_all": _MIGRATION_BASE,
     "jit_hybrid": _HYBRID_BASE + ("replan_s",),
     "admission_hybrid": _HYBRID_BASE + ("replan_s", "lambda"),

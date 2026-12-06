@@ -84,7 +84,7 @@ use ctx::{Action, DriverCtx};
 use instances::{EndKind, Inst, NewInst, Replica, Slots, Stage};
 use observe::{ActionRow, MigInfo, Observer};
 use pp::{PpMemberKey, PpState};
-pub use pp::{write_pp_trace, PpReload, PpRoleSpec, PP_TRACE_ENV};
+pub use pp::{write_pp_trace, PpReload, PpRoleSpec, PpShrinkSpec, PP_TRACE_ENV};
 
 /// `f64` ordered by `total_cmp` (schemas §0.1), for BTreeMap keys.
 #[derive(Clone, Copy, Debug)]
@@ -2009,7 +2009,7 @@ impl Driver {
                 continue;
             }
             if self.is_pp_instance(inst) {
-                self.pp_run_stage(inst, stage, pp)?;
+                ready.extend(self.pp_run_stage(inst, stage, pp)?);
                 continue;
             }
             if let Some(r) = self.run_stage(inst, stage, t)? {
