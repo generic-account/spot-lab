@@ -799,7 +799,7 @@ fn tie_hop_and_nic_burst_expiry() {
     assert!(e.has_pending_starts(), "the hop intent waits for the fence");
     let edge = {
         let g = e.topology.memory.lock().unwrap();
-        let from = g.member_nodes(WorkerId(0)).unwrap()[0];
+        let from = g.member_nodes(0).unwrap()[0];
         g.nic(from).unwrap().tx.total
     };
     // The burst expires: the sender's NIC drops to its baseline 1e8 (< the 5e8 protocol cap).

@@ -46,7 +46,7 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use super::*;
-use crate::config::{transmitted_rows, AsyncStop, CudaGraphMode, PpRunner};
+use crate::config::{transmitted_rows, AsyncStop, CudaGraphMode};
 use crate::scheduler::compat_shim::PipeContract; // CONV-SHIM: delete at the conv-sched merge
 use crate::scheduler::{BatchEntry, EntryOutcome, FormOptions, FormedBatch, SpecCommit};
 
@@ -422,8 +422,6 @@ struct Batch {
     /// Per-stage compute times `τ_s` (`[t]` at P = 1).
     taus: Vec<f64>,
     wire_bytes: u64,
-    /// Submission time.
-    submitted: f64,
     /// `Pass`: when the replica starts executing it (`max(submitted, busy_until)`).
     start: f64,
     at: At,
@@ -497,6 +495,7 @@ impl BatchPipe {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn config(&self) -> &PipeConfig {
         &self.cfg
     }
@@ -982,7 +981,6 @@ impl Engine {
             spec,
             taus,
             wire_bytes,
-            submitted: now,
             start,
             at: At::Queued,
             hop_queued: false,

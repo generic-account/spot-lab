@@ -898,8 +898,10 @@ fn p11_a_rolled_back_pass_commits_nothing() {
     while e.next_event_time().unwrap() < kill_at {
         before.push(e.step().unwrap());
     }
-    // The pass now running on the victim, which the kill interrupts.
-    let doomed = iterations(&before).last().unwrap().end_time;
+    // The pass now running on the victim, which the kill interrupts. (Moved, conv-pipe: an
+    // iteration is reported at its retirement now, so the running pass is the next event.)
+    assert!(e.has_batches_in_flight());
+    let doomed = e.next_event_time().unwrap();
     assert!(doomed > e.current_time());
     e.kill_worker(0, victim).unwrap();
     let out = e.step().unwrap();
@@ -1023,10 +1025,10 @@ fn ids_of(done: &[RequestTiming]) -> Vec<&str> {
     done.iter().map(|t| t.request_id.as_str()).collect()
 }
 
-/// A running request leaves at the next pass boundary: the pass in flight
-/// commits nothing for it, it never completes, its KV is freed.
+/// A running request is removed now (convergence §2(b), vLLM free-now; moved from "at the next
+/// pass boundary"): the pass in flight commits nothing for it, it never completes, its KV is freed.
 #[test]
-fn p10_cancel_a_running_request_at_the_next_pass_boundary() {
+fn p10_cancel_a_running_request_now() {
     let mut e = aggregated(1, 1, 16);
     e.submit(Request::new("a".into(), 0, 0.0, 512, 32));
     e.submit(Request::new("b".into(), 0, 0.0, 512, 32));
@@ -1037,9 +1039,9 @@ fn p10_cancel_a_running_request_at_the_next_pass_boundary() {
     assert_eq!(held(&e, "a"), Some(Held::Running));
     assert_eq!(
         e.cancel_request("a"),
-        Ok(CancelOutcome::Deferred(CancelLocation::Running))
+        Ok(CancelOutcome::Removed(CancelLocation::Running))
     );
-    assert!(e.cancel_request("a").is_err(), "already being cancelled");
+    assert!(e.cancel_request("a").is_err(), "already cancelled");
     let rest = run(&mut e);
     assert!(!committed(&rest).contains_key("a"), "no further token");
     assert_eq!(cancelled(&rest), vec!["a"]);

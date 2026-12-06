@@ -283,8 +283,7 @@ fn begin_refuses_bad_preconditions_and_no_capacity() {
 
 /// A queued request finishes while it waits behind its source's head: at
 /// the next boundary its migration aborts `Finished`, the shell goes, and it
-/// completes on its source. (A request whose final pass is in flight is not
-/// a decoding request any more: `begin_migration` refuses it.)
+/// completes on its source.
 #[test]
 fn a_request_finishing_before_its_freeze_aborts_finished() {
     let mut e = pd(1e8);
@@ -310,14 +309,26 @@ fn a_request_finishing_before_its_freeze_aborts_finished() {
     assert_eq!(inbound(&e, dst), 0);
 }
 
+/// Convergence (commit at retirement): a request whose final pass is in flight still holds
+/// only its retired tokens, so `begin_migration` accepts it; the pass retires it at its
+/// boundary, before any freeze, and the migration aborts `Finished`. (Before the convergence
+/// the pass's tokens counted at formation and `begin_migration` refused it.)
 #[test]
-fn begin_refuses_a_request_whose_final_pass_is_in_flight() {
+fn a_request_whose_final_pass_is_in_flight_aborts_finished() {
     let mut e = pd(1e9);
     e.submit(Request::new("a".into(), 0, 0.0, 1000, 21));
-    decode_until(&mut e, "a", 21);
+    decode_until(&mut e, "a", 20);
+    while !e.has_batches_in_flight() {
+        e.step().unwrap();
+    }
     let src = e.request_worker("a").unwrap();
-    let r = e.begin_migration("a", other(&e, src), 1).unwrap_err();
-    assert_eq!(r.reason, MigrationAbortReason::Precondition);
+    e.begin_migration("a", other(&e, src), 1).unwrap();
+    let outs = run(&mut e);
+    let ev = migs(&outs);
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert!(matches!(ev[0].kind, MigrationEventKind::Aborted { reason: MigrationAbortReason::Finished, .. }));
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+    assert_eq!((done[0].worker, done[0].num_output_tokens), (Some(src.0), 21));
 }
 
 /// Preempted (its KV lost) before the freeze: aborts `Preempted`.
@@ -656,7 +667,7 @@ fn cancel_while_queued_aborts_and_defers_as_usual() {
     e.begin_migration("a", dst, 1).unwrap();
     assert_eq!(
         e.cancel_request("a"),
-        Ok(CancelOutcome::Deferred(CancelLocation::Running))
+        Ok(CancelOutcome::Removed(CancelLocation::Running))
     );
     assert_eq!(inbound(&e, dst), 0);
     let outs = run(&mut e);
@@ -905,7 +916,7 @@ fn evicting_a_running_prefill_is_deferred_to_its_boundary() {
     }
     assert_eq!(
         e.evict_request("a"),
-        Ok(CancelOutcome::Deferred(CancelLocation::Running))
+        Ok(CancelOutcome::Removed(CancelLocation::Running))
     );
     let outs = run(&mut e);
     let failed: Vec<&FailedRequest> = outs.iter().flat_map(|o| o.failed.iter()).collect();
@@ -970,7 +981,7 @@ fn worker_requests_hide_a_request_being_evicted() {
     assert!(ids(&e).contains(&"a".to_string()));
     assert_eq!(
         e.evict_request("a"),
-        Ok(CancelOutcome::Deferred(CancelLocation::Running))
+        Ok(CancelOutcome::Removed(CancelLocation::Running))
     );
     assert!(!ids(&e).contains(&"a".to_string()), "{:?}", ids(&e));
     assert!(ids(&e).contains(&"b".to_string()));
@@ -2345,4 +2356,27 @@ fn async_p1_migration_waits_for_inflight_entries() {
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].num_output_tokens, 300);
     assert_eq!(committed(&outs, "a"), 300);
+}
+
+/// Convergence §2(b): a P = 1 prefill's hand-off is emitted at the retirement of its last
+/// prompt pass (`take_handoff_ready` → `start_handoff` inside the retirement step), not one
+/// event later: each hand-off starts at its request's prefill retirement.
+#[test]
+fn p1_handoff_starts_at_the_prefill_retirement() {
+    let mut e = pd(1e9);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 5));
+    e.submit(Request::new("b".into(), 0, 0.01, 300, 5));
+    let outs = run(&mut e);
+    let h = handoffs(&outs);
+    assert_eq!(h.len(), 2, "{h:?}");
+    for f in &h {
+        let last_prefill = progress_of(&outs, &f.request_id, e.entry_pool())
+            .iter()
+            .filter(|p| p.1)
+            .map(|p| p.0)
+            .fold(f64::MIN, f64::max);
+        assert!(near(f.start, last_prefill), "{f:?} vs {last_prefill}");
+    }
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+    assert_eq!(done.len(), 2);
 }

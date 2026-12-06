@@ -2027,15 +2027,25 @@ impl Engine {
     /// fails. Removed at once when nothing is using what it holds: a
     /// pending arrival, a waiting or staging (its stage abandoned) or
     /// refused request, a hand-off on the link (the transfer cancelled, its
-    /// source's KV freed). Deferred to the next pass boundary of its worker
-    /// otherwise — running (the pass in flight uses its KV; that pass's
-    /// tokens never commit), its prefill pass running with its hand-off
-    /// queued, or parked on a KV promotion (it leaves once the promotion
-    /// lands). A kill before that boundary completes the cancellation
-    /// instead of failing the request. Errors, changing nothing, for an id
-    /// the engine does not hold (unknown, completed, failed, or already
-    /// cancelled or being cancelled).
+    /// source's KV freed), and (convergence §2(b), vLLM free-now) a running
+    /// request at every P: its KV is freed at once and its entries in flight
+    /// keep their timing but commit nothing. Deferred to the next pass
+    /// boundary of its worker only when parked on a KV promotion (it leaves
+    /// once the promotion lands). A kill before that boundary completes the
+    /// cancellation instead of failing the request. Errors, changing nothing,
+    /// for an id the engine does not hold (unknown, completed, failed, or
+    /// already cancelled or being cancelled). A removed id is listed in the
+    /// next step's [`StepOutcome::cancelled`]; if nothing else is pending, a
+    /// `Report` step at the current time carries it.
     pub fn cancel_request(&mut self, id: &str) -> Result<CancelOutcome, String> {
+        let r = self.cancel_request_inner(id);
+        if r.is_ok() && !self.cancelled.is_empty() && self.events.is_empty() && !self.has_pending_starts() {
+            self.push_first(EventKind::Report);
+        }
+        r
+    }
+
+    fn cancel_request_inner(&mut self, id: &str) -> Result<CancelOutcome, String> {
         if self.cancelling.contains_key(id) {
             return Err(format!("request {id} is already being cancelled"));
         }
@@ -2486,7 +2496,11 @@ impl Engine {
                 ranks,
             );
             match built {
-                Ok(w) => workers.push(w),
+                Ok(mut w) => {
+                    // Its executor (rank 0 leads the replica).
+                    spec.install_pipe(&mut w);
+                    workers.push(w)
+                }
                 Err(e) => {
                     let mut g = self.topology.memory.lock().unwrap();
                     for &gid in &gids {
@@ -4902,14 +4916,15 @@ mod tests {
         assert_eq!(iterations[0].iteration_time, 0.125);
     }
 
+    /// Moved (conv-pipe): a pending start is a Form intent queued by the arrival (every P), run by
+    /// the next `step`; a same-time arrival queued before it pops first and joins the batch.
     #[test]
-    fn next_event_time_exposes_pending_pp_batch_start() {
+    fn next_event_time_exposes_pending_batch_start() {
         let (cluster, model, scheduler) = pp_fixture();
         let mut engine = Engine::new(Topology::aggregated_pp(cluster, model, scheduler, 2).unwrap());
         engine.submit(Request::new("first".into(), 0, 0.0, 16, 1));
         assert_eq!(engine.step().unwrap().kind, StepKind::Arrival);
-        assert!(engine.step().unwrap().iteration.is_none());
-        assert!(engine.pp_batch_pending());
+        assert!(engine.has_pending_starts());
         assert!(!engine.is_idle());
         assert_eq!(engine.next_queued_event_time(), None);
         assert_eq!(engine.next_event_time(), Some(0.0));
@@ -4920,14 +4935,20 @@ mod tests {
         engine.submit(Request::new("same-time".into(), 0, 0.0, 16, 1));
         assert_eq!(engine.step().unwrap().kind, StepKind::Arrival);
         assert_eq!(engine.next_event_time(), Some(0.0));
-        assert!(engine.step().unwrap().iteration.is_some());
+        assert!(engine.step().unwrap().iteration.is_none());
+        assert!(!engine.has_pending_starts());
 
         let mut completed = 0;
+        let mut first_batch = None;
         while let Some(at) = engine.next_event_time() {
             let outcome = engine.step().unwrap();
             assert_eq!(outcome.time, at);
+            if let Some(it) = &outcome.iteration {
+                first_batch.get_or_insert(it.batch_size);
+            }
             completed += outcome.completions.len();
         }
+        assert_eq!(first_batch, Some(2), "the same-time arrival joined the first batch");
         assert_eq!(completed, 3);
         assert!(engine.is_idle());
     }
