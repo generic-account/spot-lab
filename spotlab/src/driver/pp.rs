@@ -246,6 +246,10 @@ pub(super) struct PpState {
     vacancies: BTreeSet<PpMemberKey>,
     next_detection: u64,
     detections: BTreeMap<(OrdF64, Option<ExecutionKey>, u64), Detection>,
+    /// Zero-lead provider kills of PP instances whose `on_kill` waits for their detection
+    /// (arch §8.9, as legacy `[policy].detect_s`): keyed by detection time, with the failures
+    /// reported at the kill.
+    kill_notices: BTreeMap<(OrdF64, InstanceId), Vec<FailedInfo>>,
     /// The failed execution whose dead worker is being removed at its detection, and the
     /// attempts routed to that worker while it was dead.
     detecting: Option<(ExecutionKey, Vec<Attempt>)>,
@@ -1156,15 +1160,48 @@ impl Driver {
         self.execute_load_plan(instance, self.now, plan)
     }
 
-    /// The latest pending detection that removes a dead, still-routable worker (arch §8.9): as
-    /// for legacy roles, the run reaches it so what was routed there resolves.
-    pub(super) fn pp_last_dead_detection(&self) -> Time {
+    /// The latest pending PP detection (arch §8.9): every queued loss detection, with or without
+    /// a dead routable worker, and every deferred zero-lead `on_kill`. As for legacy roles, the
+    /// run reaches it so the policy learns of the loss (and what was routed to a dead worker
+    /// resolves); `max_tail` still caps the run.
+    pub(super) fn pp_last_detection(&self) -> Time {
         self.pp
             .detections
-            .iter()
-            .filter(|(_, d)| d.dead.is_some())
-            .map(|(k, _)| k.0 .0)
+            .keys()
+            .map(|k| k.0 .0)
+            .chain(self.pp.kill_notices.keys().map(|k| k.0 .0))
             .fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// Whether a PP detection or deferred kill notification is pending.
+    pub(super) fn pp_detection_pending(&self) -> bool {
+        !self.pp.detections.is_empty() || !self.pp.kill_notices.is_empty()
+    }
+
+    /// Whether the policy hears of `id`'s provider kill only at its detection: a zero-lead kill
+    /// of a PP instance whose role has `pp_detect_s > 0` (arch §8.9). The physical effects
+    /// (capacity, billing) stay at the kill.
+    pub(super) fn pp_defers_kill_notice(&self, id: InstanceId) -> bool {
+        self.is_pp_instance(id)
+            && self.pp_zero_lead(id)
+            && self.pp_spec(self.insts[&id].role).detect_s > 0.0
+    }
+
+    /// Queues `id`'s `on_kill` (with `failures`) for its detection.
+    pub(super) fn pp_defer_kill_notice(&mut self, id: InstanceId, failures: Vec<FailedInfo>) {
+        let at = self.now + self.pp_spec(self.insts[&id].role).detect_s;
+        self.pp.kill_notices.insert((OrdF64(at), id), failures);
+    }
+
+    /// §8.2 step 1b: the deferred PP kill notifications due at `t`, by instance id.
+    pub(super) fn pp_kill_notices_due(&mut self, t: Time) -> Vec<(InstanceId, Vec<FailedInfo>)> {
+        let mut due = Vec::new();
+        while self.pp.kill_notices.first_key_value().is_some_and(|(k, _)| k.0 .0 <= t) {
+            let ((_, id), failures) = self.pp.kill_notices.pop_first().unwrap();
+            due.push((id, failures));
+        }
+        due.sort_by_key(|(id, _)| *id);
+        due
     }
 
     pub(super) fn pp_next_external(&self) -> Option<Time> {
@@ -1176,7 +1213,12 @@ impl Driver {
         {
             return Some(self.now);
         }
-        self.pp.detections.first_key_value().map(|(k, _)| k.0 .0)
+        let detection = self.pp.detections.first_key_value().map(|(k, _)| k.0 .0);
+        let notice = self.pp.kill_notices.first_key_value().map(|(k, _)| k.0 .0);
+        match (detection, notice) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     pub(super) fn pp_start(&mut self) -> Result<(), String> {
