@@ -1949,6 +1949,69 @@ fn legacy_handoff_holds_the_skipped_prefix_on_the_decoder() {
     assert_eq!(sched.kv_cache_manager().num_free_blocks(), total as usize);
 }
 
+/// Review w3 A: a landed hand-off whose hold gives way before its admission
+/// recomputes the skipped prefix the decoder then evicts. "c" leaves [1, 2]
+/// cached on an 8-block decoder; "b" (prompt [1, 2, 3]) skips them and is on
+/// the wire when "a" (a delivered context of all 8 blocks) is queued ahead
+/// of it. At b's landing both wait: a cannot fit beside b's hold, nothing
+/// runs, so the hold goes and a's blocks evict [1, 2]. b must then recompute
+/// its prompt instead of decoding on its old frontier. Both connectors:
+/// legacy (plain P/D) and NIXL (PP prefill).
+#[test]
+fn a_landed_handoff_recomputes_a_prefix_evicted_after_its_hold_went() {
+    for nixl in [false, true] {
+        let mut e = if nixl { pp_pd_small_decoder(2.0, 0.5, 8) } else { pd_with(1, 1e9, scheduler(16, 8)) };
+        assert_eq!(e.handoff_connector() == HandoffConnector::Nixl, nixl);
+        e.submit(hashed_req("c", 0.0, &[1, 2], 2));
+        e.submit(hashed_req("b", 20.0, &[1, 2, 3], 2));
+        let mut outs = Vec::new();
+        while !e.handoff_flows_in_flight().iter().any(|f| f.request_id == "b") {
+            outs.push(e.step().unwrap());
+        }
+        let (p, s) = slot(&e, decoders(&e)[0]);
+        let sched = &mut e.topology.pools[p].worker_mut(s).scheduler;
+        let total = sched.kv_cache_manager().total_blocks() as u32;
+        assert_eq!(total, 8);
+        assert_eq!(sched.kv_cache_manager().hbm_prefix_tokens(&[1, 2, 3]), 32);
+        // a: KV delivered for all but its last position; it needs every block.
+        let mut a = Request::new("a".into(), 0, 20.0, total * 16, 1);
+        a.prompt_block_hashes = (100..100 + total as u64).collect();
+        a.num_computed_tokens = total * 16 - 1;
+        sched.add_request_at(a, 20.0);
+        outs.extend(run(&mut e));
+        let b_first = outs
+            .iter()
+            .filter_map(|o| o.iteration.as_ref())
+            .filter(|it| it.pool == p)
+            .flat_map(|it| it.progress.iter())
+            .find(|r| r.request_id == "b")
+            .expect("b runs on the decoder");
+        // The whole prompt is recomputed (unfixed: 1 position at 48 / 47).
+        assert_eq!((b_first.context_tokens, b_first.num_tokens), (0, 48), "nixl={nixl}");
+        let done = outs.iter().flat_map(|o| o.completions.iter()).filter(|t| t.request_id == "b").count();
+        assert_eq!(done, 1, "nixl={nixl}");
+    }
+}
+
+/// [`pp_pd`] with a `decode_blocks`-block decoder.
+fn pp_pd_small_decoder(t_prefill: f64, t_decode: f64, decode_blocks: u64) -> Engine {
+    let ps = pp_sched();
+    let topo = DisaggTopology {
+        prefill: nic_cluster(1, t_prefill),
+        decode: nic_cluster(1, t_decode),
+        kv_link_bw: Some(1e12),
+    };
+    let timing = pp_timing(2, &ps);
+    let t = Topology::from_disagg_per_pool_with_pp(&topo, model(), ps, scheduler(4, decode_blocks), [Some(2), None])
+        .unwrap()
+        .with_pp_timing(0, timing)
+        .unwrap()
+        .with_router(&RouterConfig::RoundRobin {});
+    let mut e = Engine::new(t);
+    e.set_pool_kv_layers(0, vec![5, 3]).unwrap();
+    e
+}
+
 /// Review: a completed two-phase PP copy reports its phase-1 legs on the
 /// `Completed` event (they sum to the phase-1 bytes) and leaves no folded
 /// completion record behind in the graph for either phase.
