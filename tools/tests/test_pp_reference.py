@@ -498,6 +498,10 @@ def test_spotlab_adapter_maps_rust_trace():
         {"kind": "request", "request_id": "0/a", "arrival": 0.0, "token_times": [3.5, 6.0],
          "ttft": 3.5, "itl": [2.5]},
     ]
+    # P/D hand-off lines (per-leg bytes for the P/D gate) are not pp_trace.v1: dropped.
+    handoff = {"kind": "handoff", "request_id": "0/a", "start": 2.5, "end": 3.0, "bytes": 8,
+               "outcome": "delivered", "legs": []}
+    assert C.adapt_spotlab(raw + [handoff], d) == C.adapt_spotlab(raw, d)
     recs = C.adapt_spotlab(raw, d)
     meta = recs[0]
     assert meta["type"] == "meta" and meta["P"] == 2 and meta["budgets"] == d["budgets"]

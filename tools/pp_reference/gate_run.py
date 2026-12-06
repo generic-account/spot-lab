@@ -909,6 +909,13 @@ def run_pd_case(case: dict, root: Path, binary: Path, stage_timing: str = "per_s
     fl = pd.read_parquet(d / "rust_out" / "flows.parquet")
     fl = fl[fl["class"] == "handoff"].set_index("req_id")
     man = json.loads((d / "rust_out" / "manifest.json").read_text())["components"]["handoff"]
+    # Per-leg bytes from the trace's hand-off lines (review: not only the aggregate).
+    rust_legs = {}
+    for line in (d / "rust_raw.jsonl").read_text().splitlines():
+        rec = json.loads(line)
+        if rec.get("kind") == "handoff":
+            head, sep, tail = rec["request_id"].partition("/")
+            rust_legs[tail if sep and head.isdigit() else rec["request_id"]] = rec
     bad = []
     if man.get("connector") != "nixl" or man.get("kv_layers") != [src_layers, None]:
         bad.append(f"manifest handoff {man.get('connector')} {man.get('kv_layers')}")
@@ -920,10 +927,18 @@ def run_pd_case(case: dict, root: Path, binary: Path, stage_timing: str = "per_s
     for h in hs:
         r = rq.loc[h.id]
         rel = float(r["release_s"])
+        rl = rust_legs.get(h.id, {}).get("legs", [])
         got = {"retire": rel + float(r["prefill_done_s"]), "land": rel + float(r["handoff_done_s"]),
                "first_token": rel + float(r["ttft_s"]),
-               "bytes": int(fl.loc[h.id, "bytes"]) if h.id in fl.index else 0}
+               "bytes": int(fl.loc[h.id, "bytes"]) if h.id in fl.index else 0,
+               "legs": [[g["src_slot"], g["dst_slot"], g["layers"], g["bytes"]] for g in rl],
+               "legs_moved": [g["moved"] for g in rl]}
         rows.append({"id": h.id, **got})
+        want_legs = [list(x) for x in h.legs]
+        if got["legs"] != want_legs:
+            bad.append(f"{h.id}: legs {got['legs']} vs reference {want_legs}")
+        if got["legs_moved"] != [x[3] for x in h.legs]:
+            bad.append(f"{h.id}: legs moved {got['legs_moved']} vs sizes {[x[3] for x in h.legs]}")
         if r["status"] != "completed":
             bad.append(f"{h.id}: status {r['status']}")
         if not near(got["retire"], h.start):

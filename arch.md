@@ -486,7 +486,7 @@ pending (unbilled) → running (billed) → boot (const) → weight load (flow) 
 
 | Class | Status | Note |
 |---|---|---|
-| P/D KV hand-off | done (patch 15) | With `handoff_protocol` ≠ `"off"` (default `"auto"`: RDMA if every role's type has an RDMA sub-cap, else IP), a hand-off between instances crosses source NIC egress, the core and destination ingress, capped per flow. Same-node hand-offs stay intra-node. A PP prefill (PP package 4, pp.md §6.7) hands off over NIXL: one leg per prefill stage carrying its own layers' KV (bytes split by layer ownership), all into the decoder's NIC (shared ingress, max-min), blocks the decoder holds skipped; the transfer lands at its last leg and the decoder's recompute of the last prompt row gives the first token. `"off"` is rejected with a PP prefill. |
+| P/D KV hand-off | done (patch 15) | With `handoff_protocol` ≠ `"off"` (default `"auto"`: RDMA if every role's type has an RDMA sub-cap, else IP), a hand-off between instances crosses source NIC egress, the core and destination ingress, capped per flow. Same-node hand-offs stay intra-node. A PP prefill (PP package 4, pp.md §6.7) hands off over NIXL: one leg per prefill stage carrying its own layers' KV (bytes split by layer ownership), all into the decoder's NIC (shared ingress, max-min), blocks the decoder holds skipped (and held there until admission); the transfer lands at its last leg and the decoder's recompute of the last prompt row gives the first token. `"off"` is rejected with a PP prefill. |
 | Weight loading (`wl:`) | done | |
 | Decode migration (`rec:`) | done (patch 8) | §8.4. Between layered PP workers (engine API, PP package 4) a copy is one leg per stage pair; the driver still rejects migrating policies on PP roles. |
 | Offload tiers | [UP] | |

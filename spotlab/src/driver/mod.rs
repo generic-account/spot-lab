@@ -536,6 +536,9 @@ pub struct HandoffRec {
     pub deadline_met: Option<bool>,
     pub slack_at_completion: Option<f64>,
     pub slowdown: Option<f64>,
+    /// SPOTLAB: PP package 4 (review). A layer-sliced (NIXL) hand-off's legs with the bytes
+    /// each moved (empty for a single flow). Written only to the `SPOTLAB_PP_TRACE` trace.
+    pub legs: Vec<inference_lab::kv_cache::KvLeg>,
 }
 
 /// Result of a run.
@@ -660,6 +663,7 @@ impl Driver {
             deadline_met: h.deadline_met,
             slack_at_completion: h.slack_at_completion,
             slowdown: h.slowdown,
+            legs: h.legs.clone(),
         }
     }
 
@@ -1066,7 +1070,7 @@ impl Driver {
         // SPOTLAB: PP package 3. Debug/gate trace of the stage-event engine.
         if let Some(path) = std::env::var_os(PP_TRACE_ENV) {
             if let Some(trace) = self.engine.take_pp_trace() {
-                pp::write_pp_trace(&trace, std::path::Path::new(&path))?;
+                pp::write_pp_trace(&trace, &self.handoff_flows(), std::path::Path::new(&path))?;
             }
         }
         Ok(RunOutput {
