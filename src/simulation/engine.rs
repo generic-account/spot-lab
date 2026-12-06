@@ -2441,7 +2441,9 @@ impl Engine {
             None => (self.topology.memory.lock().unwrap().next_node(), 0),
         };
         // A disaggregated pool's ranks must reach, or be reached from,
-        // every live rank of the other pool.
+        // every live rank of the other pool. SPOTLAB: arch §8.9. A dead,
+        // not yet removed rank stays routable but has left the memory
+        // graph: no hand-off ever runs to or from it, so it is skipped.
         let role = self.topology.role_for_pool(pool);
         let other = match (role, self.topology.decode_pool()) {
             (PoolRole::DisaggPrefill, Some(decode)) => Some(decode),
@@ -2449,7 +2451,11 @@ impl Engine {
             _ => None,
         };
         let others: Vec<usize> = other.map_or_else(Vec::new, |o| {
-            self.topology.pools[o].live().map(|w| w.global_id).collect()
+            self.topology.pools[o]
+                .live()
+                .filter(|w| w.dead.is_none())
+                .map(|w| w.global_id)
+                .collect()
         });
         let gids = {
             let mut g = self.topology.memory.lock().unwrap();
