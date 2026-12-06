@@ -233,8 +233,9 @@ class Sim:
         mml = self.spec.max_model_len
         if mml is not None:
             # vLLM refuses a prompt of max_model_len or more and length-caps the rest, under
-            # either runner (D22 revised; pp.md §9 "Length stop at max_model_len")
-            bad = r.prompt >= mml or self.kv.blocks_for(min(total, mml)) > self.kv.num_blocks
+            # either runner (D22 revised; pp.md §9 "Length stop at max_model_len"): the stop
+            # bounds the positions at max_model_len - 1 (the async clip), as Rust admits
+            bad = r.prompt >= mml or self.kv.blocks_for(min(total, mml - 1)) > self.kv.num_blocks
         else:
             bad = self.kv.blocks_for(total) > self.kv.num_blocks
         if bad:
