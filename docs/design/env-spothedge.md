@@ -1,6 +1,6 @@
 # SpotHedge traces vs SpotLab's environment model
 
-Status: analysis complete. No simulator behaviour changed. The proposals in §6 are for the owner to decide.
+Status: analysis complete. No simulator behaviour changed. The proposals in §6 were put to the owner. **Decisions (2026-12-06):** multi-zone placement is wanted, so changes 1–3 (P1 regional pool hierarchy, P2 region-coupled availability, P3 pool-wipe severity) go with it, none built yet; change 4 (P4, slow hazard heterogeneity and age dependence) is **not approved**. P5 and P6 need no decision.
 Script: `analysis/research/spothedge/` (`run.py` makes every table below; tests in `analysis/tests/test_spothedge.py`).
 Data: SpotHedge artifact `MaoZiming/spothedge_ae@df02263` (`data/`), stored only under `data/raw/spothedge/` (no licence file; never committed).
 Reproduce:

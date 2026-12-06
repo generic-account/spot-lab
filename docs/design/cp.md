@@ -1,6 +1,6 @@
 # Design: context parallelism (CP): decode CP (DCP) and prefill CP (PCP)
 
-Status: **rev. 8.1, for a confirm review.**
+Status (2026-12-06): **slice-1 groundwork merged; the rest is parked (owner).** Merged: AISim patch A4, Kimi-K2.5 DCP artifacts and `cp_support` loaders, exact per-row CP pricing, decode-CP pass reporting. Not built: the remaining slice-1 integration and everything after it (slice 1b, prefill CP). The text below is **rev. 8.1**, written for a confirm review.
 - **The owner chose MLA-first** (OQ 9). Slice 1 is **Kimi-K2.5 on p5en, TP8/EP8**:
   - baseline DCP1;
   - first active width **DCP2** (rev. 7; it was DCP8 in rev. 6);
