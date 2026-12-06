@@ -1314,6 +1314,17 @@ impl Scheduler {
         self.running.push(request);
     }
 
+    /// Standalone driver (examples, no engine): form one P = 1 batch at
+    /// `now`, submit it and retire it at once (a zero-length pass). Returns
+    /// the number of entries run.
+    pub fn run_pass_at(&mut self, now: f64) -> usize {
+        let formed = self.form_batch(now, FormOptions { stages: 1, ..Default::default() });
+        self.submit_batch(&formed, now);
+        let entries: Vec<BatchEntry> = formed.entries.iter().map(|(_, e)| e.clone()).collect();
+        self.retire_batch(&entries, &[], now);
+        entries.len()
+    }
+
     /// Submit a formed batch: advance each request's scheduled frontier and
     /// count its entry in flight until it retires. Async V2: a sampling
     /// entry adds an output placeholder and staggers the request's next
