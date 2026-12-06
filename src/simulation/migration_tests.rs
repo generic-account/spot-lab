@@ -1604,6 +1604,14 @@ fn pp_kv_transfer_estimates_and_queue_projection_match_under_contention() {
     let q = g.project_kv_queue(&["m1".to_string()], 1, &[spec(b2)], 0.0).unwrap();
     let m2_hand = hand + b2 as f64 * 5.0 / 8.0 / 2.5e8;
     assert!((q[0].enter - hand).abs() < 1e-9 && (q[0].end - m2_hand).abs() < 1e-9, "{q:?}");
+    // Review: a zero-byte copy waits for the slot too, completing as it
+    // enters (behind m1; behind m1 then m2 when queued after m2), and
+    // holds no slot (m2 behind it still enters at m1's end).
+    let q = g.project_kv_queue(&["m1".to_string()], 1, &[spec(0), spec(b2)], 0.0).unwrap();
+    assert!((q[0].enter - hand).abs() < 1e-9 && q[0].end == q[0].enter, "{q:?}");
+    assert!((q[1].enter - hand).abs() < 1e-9 && (q[1].end - m2_hand).abs() < 1e-9, "{q:?}");
+    let q = g.project_kv_queue(&["m1".to_string()], 1, &[spec(b2), spec(0)], 0.0).unwrap();
+    assert!((q[1].enter - m2_hand).abs() < 1e-9 && q[1].end == q[1].enter, "{q:?}");
     // Run it: m1 reported once, at its last leg; then m2.
     let mut t = 0.0;
     let mut done_m1 = None;

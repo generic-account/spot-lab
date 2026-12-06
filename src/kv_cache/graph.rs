@@ -3553,15 +3553,8 @@ impl MemoryGraph {
             let logical = self.kv_leg_parent.get(flow).map(String::as_str).unwrap_or(flow);
             active.iter().position(|a| a == logical).map(|k| k as u64)
         };
-        let mut out = self.flows.project_group_admission_at(now, &key_of, slots, &groups);
-        // A zero-byte transfer completes as it enters (no legs to project).
-        for (o, g) in out.iter_mut().zip(&groups) {
-            if g.is_empty() {
-                let t = now.max(self.flows.now());
-                *o = Admitted { enter: t, flowing: t, latency_left: 0.0, end: t };
-            }
-        }
-        Ok(out)
+        // A zero-byte transfer completes as it enters, once a slot frees.
+        Ok(self.flows.project_group_admission_at(now, &key_of, slots, &groups))
     }
 
     /// The deadline-tagged source of in-flight transfer `id`'s legs.
