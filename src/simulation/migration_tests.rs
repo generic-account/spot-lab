@@ -1868,3 +1868,28 @@ fn pp_handoff_holds_the_skipped_prefix_on_the_decoder() {
     let sched = &e.topology.pools[p].worker(s).scheduler;
     assert_eq!(sched.kv_cache_manager().num_free_blocks(), total as usize);
 }
+
+/// Review: a completed two-phase PP copy reports its phase-1 legs on the
+/// `Completed` event (they sum to the phase-1 bytes) and leaves no folded
+/// completion record behind in the graph for either phase.
+#[test]
+fn pp_two_phase_reports_phase1_legs_and_drains_its_stats() {
+    let mut e = pp_pair(0.02, MigrationMode::TwoPhase);
+    e.submit(Request::new("a".into(), 0, 0.0, 600, 200));
+    pp_decode_until(&mut e, "a", 3);
+    let src = e.request_worker("a").unwrap();
+    let dst = if src == WorkerId(0) { WorkerId(1) } else { WorkerId(0) };
+    e.begin_migration("a", dst, 2).unwrap();
+    let outs = run(&mut e);
+    let ev = migs(&outs);
+    let MigrationEventKind::Frozen { bytes, delta_bytes, .. } = ev[0].kind else { panic!("{ev:?}") };
+    assert!(ev[0].phase1_legs.is_empty());
+    let done = &ev[1];
+    assert!(matches!(done.kind, MigrationEventKind::Completed { .. }), "{ev:?}");
+    assert_eq!(done.phase1_legs.len(), 2, "{done:?}");
+    assert_eq!(done.phase1_legs.iter().map(|l| l.bytes).sum::<u64>(), bytes - delta_bytes);
+    assert!(done.phase1_legs.iter().all(|l| l.moved == l.bytes && l.id.contains(":p1@")));
+    let mut g = e.memory().lock().unwrap();
+    assert!(g.take_transfer_stat("rec:mig:a:1:p1").is_none());
+    assert!(g.take_transfer_stat("rec:mig:a:1").is_none());
+}

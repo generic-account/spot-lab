@@ -137,6 +137,10 @@ pub struct MigrationEvent {
     /// cancelled one when `Aborted`) with the bytes each moved; empty for a
     /// single-flow copy and for `Frozen`.
     pub legs: Vec<crate::kv_cache::KvLeg>,
+    /// SPOTLAB: PP package 4 (review). `two_phase` layer-sliced copy: the
+    /// completed phase-1 flow's legs, on the `Completed` or `Aborted` event
+    /// that ends a migration past phase 1 (empty otherwise).
+    pub phase1_legs: Vec<crate::kv_cache::KvLeg>,
 }
 
 /// SPOTLAB: patch 8. A `begin_migration` the engine refused (nothing held).
@@ -228,6 +232,9 @@ pub(crate) struct MigrationState {
     pub(crate) evicting: HashMap<String, f64>,
     /// Preemptions on workers holding an inbound shell.
     pub(crate) dst_preemptions: u64,
+    /// SPOTLAB: PP package 4 (review). Completed phase-1 legs per
+    /// migration id (layer-sliced copies), reported when it ends.
+    phase1_legs: HashMap<u64, Vec<crate::kv_cache::KvLeg>>,
 }
 
 impl MigrationState {
@@ -752,6 +759,7 @@ impl Engine {
             dst: m.dst,
             kind: MigrationEventKind::Aborted { t: now, reason, moved },
             legs,
+            phase1_legs: self.mig.phase1_legs.remove(&id).unwrap_or_default(),
         });
         self.advance_migration_queue(key);
         req
@@ -904,6 +912,7 @@ impl Engine {
                 delta_bytes: bytes,
             },
             legs: Vec::new(),
+            phase1_legs: Vec::new(),
         });
     }
 
@@ -915,10 +924,16 @@ impl Engine {
             let Some(id) = self.mig.flows.remove(&flow) else {
                 continue;
             };
-            // SPOTLAB: PP package 4. Phase-1 legs are collected here; the
-            // final flow's go with its `Completed` event.
+            // SPOTLAB: PP package 4. Phase-1 legs are kept for the event
+            // that ends the migration; the final flow's go with its
+            // `Completed` event. A layer-sliced flow's folded completion
+            // record is drained either way (review).
             if matches!(self.mig.by_id[&id].stage, Stage::Phase1 { .. }) {
-                self.pd_take_legs(&flow);
+                let legs = self.pd_take_legs(&flow);
+                if !legs.is_empty() {
+                    self.topology.memory.lock().unwrap().take_transfer_stat(&flow);
+                    self.mig.phase1_legs.insert(id, legs);
+                }
             }
             match self.mig.by_id[&id].stage {
                 Stage::Phase1 { n0, bytes, .. } => {
@@ -951,6 +966,10 @@ impl Engine {
             unreachable!("delivered before its freeze")
         };
         let legs = self.pd_take_legs(&flow);
+        if !legs.is_empty() {
+            self.topology.memory.lock().unwrap().take_transfer_stat(&flow);
+        }
+        let phase1_legs = self.mig.phase1_legs.remove(&id).unwrap_or_default();
         let mut req = *req;
         let p = &mut self.topology.pools[m.pool];
         // 1. The source lets its KV go (its hashes stay hittable there).
@@ -986,6 +1005,7 @@ impl Engine {
             dst: m.dst,
             kind: MigrationEventKind::Completed { t: now },
             legs,
+            phase1_legs,
         });
         self.advance_migration_queue(key);
     }
