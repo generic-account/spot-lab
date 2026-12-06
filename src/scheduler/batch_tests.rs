@@ -620,9 +620,9 @@ fn pp_preempt_and_readmit(x_prompt: u32, x_output: u32, blocks: u64) -> (u32, (S
             preempted |= f.preempted > 0;
             s.submit_pp_batch(&f.entries, now);
             let b: Vec<BatchEntry> = f.entries.into_iter().map(|(_, e)| e).collect();
-            if let Some(e) = b.iter().find(|e| e.request_id == "a" && preempted) {
+            if let Some(e) = b.iter().find(|e| &*e.request_id == "a" && preempted) {
                 let outputs = s.running().iter().find(|r| r.request_id == "a").unwrap().num_output_tokens;
-                return (outputs, (e.request_id.clone(), e.start, e.tokens));
+                return (outputs, (e.request_id.to_string(), e.start, e.tokens));
             }
             if !b.is_empty() {
                 queue.push_back(b);
