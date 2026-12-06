@@ -407,16 +407,19 @@ impl Ctx for DriverCtx<'_> {
         let (s, d) = (self.resolve_flow_endpoint(src)?, self.resolve_flow_endpoint(dst)?);
         let g = self.d.engine.memory();
         let g = g.lock().unwrap();
-        if let (Endpoint::Worker(a), Endpoint::Worker(b)) = (src, dst) {
-            // A worker-to-worker copy is a decode migration: estimate it on the path
-            // `submit_migration` takes (node NICs, or the hand-off route with its core edge),
-            // with the source's notice deadline (review M1).
-            let (a, b) = (a.0 as usize, b.0 as usize);
-            return g
-                .estimate_migration(a, b, bytes, self.d.p.rec_flow_cap, g.worker_deadline(a))
-                .ok();
-        }
         g.estimate_flow(&s, &d, bytes, self.d.p.rec_flow_cap).ok()
+    }
+
+    fn migration_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
+        self.d.engine.worker_state(WorkerId(src.0))?;
+        self.d.engine.worker_state(WorkerId(dst.0))?;
+        // On the path `submit_migration` takes (node NICs, or the hand-off route with its core
+        // edge), with the source's notice deadline (review M1).
+        let g = self.d.engine.memory();
+        let g = g.lock().unwrap();
+        let (a, b) = (src.0 as usize, dst.0 as usize);
+        g.estimate_migration(a, b, bytes, self.d.p.rec_flow_cap, g.worker_deadline(a))
+            .ok()
     }
 
     fn drain(&mut self, inst: InstanceId) {

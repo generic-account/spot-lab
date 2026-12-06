@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use spotlab_core::{
-    AbortReason, Ctx, Endpoint, InstanceId, LifecycleState, MigrationKind, MigrationReport, Phase,
+    AbortReason, Ctx, InstanceId, LifecycleState, MigrationKind, MigrationReport, Phase,
     RecoveryPolicy, RequestId, Role, Time, WorkerRef,
 };
 
@@ -265,7 +265,7 @@ pub fn prune_to_deadline_after(
     (cands, pruned, Vec::new())
 }
 
-/// The policy's own bytes towards each destination worker's rx link (§4: `flow_estimate_s`
+/// The policy's own bytes towards each destination worker's rx link (§4: `migration_estimate_s`
 /// cannot see migrations not yet started): every worker of an instance shares its node NIC, so
 /// each is charged the bytes in flight towards any worker of that instance.
 pub fn link_queued(
@@ -296,7 +296,7 @@ pub fn copy_estimate_s(
     bytes: u64,
 ) -> f64 {
     let flow = probe
-        .and_then(|d| ctx.flow_estimate_s(bytes, &Endpoint::Worker(src), &Endpoint::Worker(d)))
+        .and_then(|d| ctx.migration_estimate_s(bytes, src, d))
         .unwrap_or(0.0);
     setup_s + flow
 }
@@ -389,7 +389,7 @@ pub fn pick_destination(
     need_blocks: u64,
     queued: &BTreeMap<WorkerRef, u64>,
 ) -> Option<WorkerRef> {
-    let est = |b: u64, d: WorkerRef| ctx.flow_estimate_s(b, &Endpoint::Worker(src), &Endpoint::Worker(d));
+    let est = |b: u64, d: WorkerRef| ctx.migration_estimate_s(b, src, d);
     pick_destination_by(ctx, src, role, bytes, need_blocks, queued, &est)
 }
 

@@ -2160,7 +2160,8 @@ pub trait Ctx {
     fn instances(&self) -> Vec<InstanceView>;                   // owned, sorted by id
     fn instance(&self, id: InstanceId) -> Option<InstanceView>;
     fn request_progress(&self, r: &RequestId) -> Option<RequestProgress>;
-    fn flow_estimate_s(&self, bytes: u64, src: &Endpoint, dst: &Endpoint) -> Option<f64>;
+    fn flow_estimate_s(&self, bytes: u64, src: &Endpoint, dst: &Endpoint) -> Option<f64>;  // generic rec flow; infers no intent
+    fn migration_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64>;  // decode migration (submit_migration path, src deadline); default flow_estimate_s
     fn drain(&mut self, inst: InstanceId);
     fn kill_workers(&mut self, inst: InstanceId);               // IL workers only; instance stays (provider-terminated later)
     fn terminate(&mut self, inst: InstanceId);                  // user-initiated (billed; forfeits refund)
@@ -2250,7 +2251,7 @@ fn migrate(&mut self, req: &RequestId, dst: WorkerRef) -> MigrationId;   // defe
 fn cancel_migration(&mut self, id: MigrationId);                  // after the freeze: Error
 fn evict(&mut self, req: &RequestId);                             // deferred; fails Evicted
 fn oracle_target_output_tokens(&self, req: &RequestId) -> Option<u32> { None }  // oracle_* policies ONLY (driver: None for others)
-fn migration_after_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64>; // copy after src node's in-flight migrations (default flow_estimate_s)
+fn migration_after_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64>; // copy after src node's in-flight migrations (default migration_estimate_s)
 fn worker_gpus(&self, w: WorkerRef) -> Option<u32> { None }        // replica world size (tp)
 fn kv_bytes_for_tokens(&self, w: WorkerRef, tokens: u32) -> Option<u64> { None }  // KV bytes of a tokens-long sequence on w
 // RunningView.max_output_tokens = max_model_len − prompt (vLLM's default max_tokens; u32::MAX without max_model_len), never the target.

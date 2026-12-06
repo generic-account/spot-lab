@@ -192,8 +192,16 @@ pub trait Ctx {
         Vec::new()
     }
     fn request_progress(&self, r: &RequestId) -> Option<RequestProgress>;
-    /// `None` until IL patch 4 merges.
+    /// Seconds a generic `rec`-class flow of `bytes` from `src` to `dst` would take from now. It
+    /// infers no transfer intent from the endpoint kinds: a decode migration is priced by
+    /// [`Ctx::migration_estimate_s`], a hand-off by [`Ctx::handoff_estimate_s`].
     fn flow_estimate_s(&self, bytes: u64, src: &Endpoint, dst: &Endpoint) -> Option<f64>;
+    /// Seconds a decode-migration copy of `bytes` from worker `src` to worker `dst` would take
+    /// from now, on the path, cap and source notice deadline `submit_migration` uses, sharing the
+    /// network with the flows in flight. Default: `flow_estimate_s` between the two workers.
+    fn migration_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
+        self.flow_estimate_s(bytes, &Endpoint::Worker(src), &Endpoint::Worker(dst))
+    }
     fn drain(&mut self, inst: InstanceId);
     /// IL workers only; the instance stays (provider-terminated later).
     fn kill_workers(&mut self, inst: InstanceId);
@@ -259,11 +267,11 @@ pub trait Ctx {
         None
     }
     /// Seconds a decode-migration copy of `bytes` from `src` to `dst` takes once started: the
-    /// seconds of [`Ctx::migration_after_projection`] ([`Ctx::flow_estimate_s`] would share the
-    /// NIC with the copies ahead of it, or under a priority fill queue behind them). Default:
-    /// `flow_estimate_s`.
+    /// seconds of [`Ctx::migration_after_projection`] ([`Ctx::migration_estimate_s`] would share
+    /// the NIC with the copies ahead of it, or under a priority fill queue behind them). Default:
+    /// `migration_estimate_s`.
     fn migration_after_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
-        self.flow_estimate_s(bytes, &Endpoint::Worker(src), &Endpoint::Worker(dst))
+        self.migration_estimate_s(bytes, src, dst)
     }
     /// Projected `(start, seconds)` of a decode-migration copy of `bytes` from `src` to `dst`
     /// requested now, by the engine's own admission rule: it joins `src`'s replica's migration

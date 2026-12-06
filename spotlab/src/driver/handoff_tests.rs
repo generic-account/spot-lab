@@ -10,7 +10,7 @@ use super::build::{build_driver, RolePricers};
 use super::buffer::Status;
 use super::config::{FloatOrInf, InfStr, RunConfig};
 use super::instances::EndKind;
-use spotlab_core::{Endpoint, InstanceId, Role};
+use spotlab_core::{InstanceId, Role};
 use super::{Driver, FlowRec, HandoffRec, WEIGHT_SOURCE};
 
 fn repo() -> PathBuf {
@@ -509,7 +509,7 @@ fn aggregated_migrations_contend_with_a_weight_load() {
 }
 
 /// Probe for M1: at the notice, migrates the first decode request of the noticed worker to the
-/// other instance, recording `Ctx::flow_estimate_s` of its bytes then; records the freeze (t,
+/// other instance, recording `Ctx::migration_estimate_s` of its bytes then; records the freeze (t,
 /// bytes) and completion t.
 struct EstProbe {
     log: Arc<Mutex<Vec<(String, f64, u64)>>>,
@@ -520,23 +520,25 @@ impl spotlab_core::RecoveryPolicy for EstProbe {
         "est_probe"
     }
     fn on_notice(&mut self, ctx: &mut dyn spotlab_core::Ctx, inst: InstanceId, _: f64) {
+        use spotlab_core::Endpoint;
         let src = ctx.workers(inst)[0];
-        let dst = ctx
-            .instances()
-            .into_iter()
-            .find(|v| v.id != inst)
-            .map(|v| ctx.workers(v.id)[0])
-            .unwrap();
+        let other = ctx.instances().into_iter().find(|v| v.id != inst).unwrap().id;
+        let dst = ctx.workers(other)[0];
         let r = ctx
             .worker_requests(src)
             .into_iter()
             .find(|r| r.phase == spotlab_core::Phase::Decode)
             .expect("a decoding request");
         let bytes = ctx.migration_bytes(&r.id).unwrap();
-        let est = ctx
-            .flow_estimate_s(bytes, &Endpoint::Worker(src), &Endpoint::Worker(dst))
-            .unwrap();
+        let est = ctx.migration_estimate_s(bytes, src, dst).unwrap();
         self.log.lock().unwrap().push(("est".into(), est, bytes));
+        // A generic flow between the two workers infers no migration intent: it is the flow
+        // between their instances (each resolves to its first worker's GPU).
+        let flow = |a: Endpoint, b: Endpoint| ctx.flow_estimate_s(bytes, &a, &b).unwrap();
+        let w = flow(Endpoint::Worker(src), Endpoint::Worker(dst));
+        let i = flow(Endpoint::Instance(inst), Endpoint::Instance(other));
+        self.log.lock().unwrap().push(("flow_w".into(), w, bytes));
+        self.log.lock().unwrap().push(("flow_i".into(), i, bytes));
         ctx.migrate(&r.id, dst);
     }
     fn on_migration(&mut self, _: &mut dyn spotlab_core::Ctx, ev: &spotlab_core::MigrationReport) {
@@ -564,6 +566,9 @@ fn probe_estimate(ty: &str, protocol: &str) -> (f64, f64, u64) {
     let (est, est_bytes) = (get("est").1, get("est").2);
     let (t0, bytes) = (get("frozen").1, get("frozen").2);
     let t1 = get("completed").1;
+    // Cleanup (explicit migration intent): `flow_estimate_s` between two workers is the generic
+    // flow between their instances, not a migration estimate inferred from the endpoint kinds.
+    assert_eq!(get("flow_w").1, get("flow_i").1, "{log:?}");
     let setup = crate::policy::MigrateParams::default().migration_setup_s;
     // Idle path, no NIC latency: the flow time is linear in bytes.
     (setup + est * bytes as f64 / est_bytes as f64, t1 - t0, bytes)
