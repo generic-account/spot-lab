@@ -301,3 +301,61 @@ def test_step5_fails_loudly_on_a_missing_or_failed_arm(monkeypatch, tmp_path):
         {"run_id": ["a"], "status": ["ok"], "run_dir": [str(tmp_path)], "mode": ["failure_free"]}))
     res = L.step5(tmp_path)
     assert [r["check"] for r in res] == ["arms"] and not res[0]["pass"]
+
+
+def _hop_inputs(manifest):
+    """A PP4 TP2 run whose manifest hop differs from the legacy formula: CUDA-graph padding
+    (1 row -> 1, 3 rows -> 4, 1,024 rows eager), wire bytes per row from the manifest, an RDMA
+    sub-cap, a flow cap and transport efficiency 0.9."""
+    t = {"name": "x", "nic_total_gbps": 400.0, "nic_protocol_cap_gbps": {"rdma": 200.0},
+         "single_flow_gbps": {"ip": 5.0}}
+    cfg = {"network": {"transport_efficiency": 0.9}}
+    return {"cfg": cfg, "manifest": manifest, "hidden": 8192, "tp": 2, "P": 4, "type": t,
+            "link_gbps": L._link_gbps(t, 2, 16), "lat_us": 100.0, "label": "test"}
+
+
+HOP_MANIFEST = {"components": {"engine": [{"role": "aggregated", "pp": {"timing": {
+    "hop_latency_s": 2e-5, "wire_bytes_per_row": 2 * 8192 * 2, "hop_protocol": "rdma",
+    "hop_flow_cap_bytes_per_s": 9e9, "cudagraph_mode": "full_and_piecewise",
+    "cudagraph_capture_sizes": [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]}}}]}}
+
+
+def test_run_hop_uses_the_engine_rule_and_falls_back_only_without_a_manifest_entry():
+    I = _hop_inputs(HOP_MANIFEST)
+    h = L.hop_model(I["cfg"], HOP_MANIFEST, I["type"])
+    assert h["rate_Bps"] == pytest.approx(min(200e9 / 8 * 0.9, 9e9))
+    hop = L.run_hop(I)
+    assert hop(1) == pytest.approx(L.hop_x(h, 1))
+    assert hop(3) == pytest.approx(2e-5 + 4 * 32768 / 9e9)  # padded to the capture size 4
+    assert hop(1024) == pytest.approx(L.hop_x(h, 1024))
+    assert hop(1024) != pytest.approx(L.hop_s(1024, 8192, I["link_gbps"], 100.0), rel=1e-3)
+    legacy = L.run_hop(_hop_inputs({"components": {"engine": []}}))  # historical run: no PP timing
+    assert legacy(1024) == pytest.approx(L.hop_s(1024, 8192, I["link_gbps"], 100.0))
+    assert L.run_hop(dict(I, P=1)) is None
+
+
+def test_step4_in_flight_closed_form_uses_the_manifest_hop(monkeypatch, tmp_path):
+    """Step 4's lone closed form (the hand-computed in-flight set) prices hops as the engine does
+    (`hop_model` + `hop_x`), not with the legacy rows x 2 x hidden x 2 B formula."""
+    from analysis import outputs as O
+
+    I = _hop_inputs(HOP_MANIFEST)
+    I["cfg"].update({"lifecycle": {"pending_s": 15.0, "boot_s": 120.0},
+                     "roles": {"aggregated": {"pp": {"expect": {"weight_bytes_per_rank": [1e9] * 4}}}}})
+    monkeypatch.setattr(L, "_runs", lambda d, strict=True: pd.DataFrame(
+        {"run_id": ["k"], "run_dir": [str(tmp_path)], "mode": ["long_horizon"], "P": [4]}))
+    monkeypatch.setattr(L, "_run_inputs", lambda row: I)
+    monkeypatch.setattr(O, "load_pp_replica_events", lambda d: pd.DataFrame({"transition": []}))
+    monkeypatch.setattr(O, "load_requests", lambda d: pd.DataFrame())
+    monkeypatch.setattr(L, "check_kill", lambda ev, req, **kw: {"pass": True})
+    seen = {}
+
+    def spy(t_kill, gap_s, ttft_s, tpot_s, n_out, n_req):
+        seen.update(ttft_s=ttft_s, tpot_s=tpot_s)
+        return []
+
+    monkeypatch.setattr(L, "lone_in_flight", spy)
+    L.step4(tmp_path, tb=TB)
+    h = L.hop_model(I["cfg"], HOP_MANIFEST, I["type"])
+    assert seen["ttft_s"] == pytest.approx(0.5 + 3 * L.hop_x(h, 1024), rel=1e-12)
+    assert seen["tpot_s"] == pytest.approx(0.201 + 3 * L.hop_x(h, 1), rel=1e-12)

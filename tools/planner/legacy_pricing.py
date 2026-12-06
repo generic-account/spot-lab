@@ -136,7 +136,7 @@ def legacy_ineligibility(cell, provider, *, mixed_standby_roles=()):
                           ("notice", {"model", "lead_s", "p_zero", "action"})):
         if reason := _unknown(provider.get(section, {}), keys, f"provider.{section}."):
             return reason
-    # The legacy proof assumes the AWS terms even though the driver does not apply this field.
+    # The legacy proof assumes the AWS terms: with the guarantee the driver never refuses an on-demand launch.
     if provider.get("capacity", {}).get("on_demand_guaranteed", False):
         return "provider.capacity.on_demand_guaranteed changes launch eligibility"
     types = {}
