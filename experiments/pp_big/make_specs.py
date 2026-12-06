@@ -3,8 +3,8 @@
 
     python experiments/pp_big/make_specs.py
 
-Per arm: ``<arm>_survey.toml`` (the `shapes` stage over P = 1..6 on the arm's instance types: a
-feasibility table, never run), and ``<arm>_lone.toml`` / ``<arm>_sat.toml`` (the selected shapes,
+Per arm: ``<arm>_survey.toml`` (the `shapes` stage over P = 1..6 on the arm's instance types and the
+Mooncake conversation workload a sweep would use: a feasibility and measured_frac table, never run), and ``<arm>_lone.toml`` / ``<arm>_sat.toml`` (the selected shapes,
 failure-free, one on-demand replica each, lone and saturated (``sat4k``: a backlog for 1,024-sequence tiers)
 workloads of experiments/pp_ladder).
 BF16 and FP8 are separate arms (AGENTS.md: FP8 is a sensitivity, reported apart).
@@ -48,7 +48,7 @@ prefix_caching = true
 silicon_frac_min = 0.0
 
 [workload]
-file = "experiments/pp_ladder/data/{wl}.c{ctx}.jsonl"
+file = "{wl_file}"
 form = "request"
 composition = {{ op = "replay" }}
 
@@ -109,7 +109,8 @@ sec_per_sim_hour = "measured"
 '''
 
 KINDS = (
-    ("survey", "lone", True, "Feasibility only: plan with --stage shapes, never run."),
+    ("survey", "mooncake", True, "Feasibility only (plan with --stage shapes, never run), on the sweep "
+     "workload so measured_frac and max_unit_tokens are the sweep's."),
     ("lone", "lone", False, "Lone requests: TTFT / TPOT vs the closed form (python -m analysis.pp_ladder big)."),
     ("sat", "sat4k", False, "Saturated backlog: decode rate vs the stage-hold bound (python -m analysis.pp_ladder big)."),
 )
@@ -118,7 +119,9 @@ KINDS = (
 def main() -> None:
     for arm, (model, variant, ctx, types, tp, ep, pp, note) in ARMS.items():
         for kind, wl, survey, what in KINDS:
-            text = TEMPLATE.format(kind=kind, note=note, what=what, arm=arm, model=model, wl=wl, ctx=ctx,
+            wl_file = (f"data/workloads/mooncake-conversation.c{ctx}.jsonl" if wl == "mooncake"
+                       else f"experiments/pp_ladder/data/{wl}.c{ctx}.jsonl")
+            text = TEMPLATE.format(kind=kind, note=note, what=what, arm=arm, model=model, wl_file=wl_file,
                                    variant=f'variant = ["{variant}"]\n' if variant else "",
                                    types="[" + ", ".join(f'"{t}"' for t in types) + "]", tp=tp, ep=ep,
                                    pp=SURVEY_PP if survey else pp)
