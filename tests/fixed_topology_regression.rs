@@ -227,7 +227,8 @@ fn disaggregated_kv_aware_pools_are_unchanged() {
             &RouterConfig::KvAware { load_weight: 1.0 },
             &RouterConfig::KvAwareDecode { load_weight: 64.0 },
         );
-    check("disagg", Engine::new(topo), (120, 6668626245591758949));
+    // WP3: default P/D connector is now Nixl at every P (was FirstTokenWithKv at P = 1).
+    check("disagg", Engine::new(topo), (120, 14970096204873410167));
 }
 
 #[test]

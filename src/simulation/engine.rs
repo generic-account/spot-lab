@@ -1109,7 +1109,7 @@ pub struct IterationInfo {
     /// no output (`num_output` 0). Not in `progress`; empty for every other pass.
     pub dropped: Vec<(RequestProgress, PassEntryEnd)>,
     /// SPOTLAB: per-pass tables. The stage times of a retired pipelined PP pass; `None` otherwise.
-    pub pp: Option<Box<PpPassTimes>>,
+    pub stages: Option<Box<PassStageTimes>>,
 }
 
 /// SPOTLAB: per-pass tables (schemas §6.7.9). How an entry of a retired pipelined PP pass ended
@@ -1125,9 +1125,9 @@ pub enum PassEntryEnd {
     Wasted,
 }
 
-/// SPOTLAB: per-pass tables (schemas §6.7.9). Stage times of one retired pipelined PP batch.
+/// SPOTLAB: per-pass tables (schemas §6.7.9). Stage times of one retired batch.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PpPassTimes {
+pub struct PassStageTimes {
     /// Submission sequence on the worker.
     pub seq: u64,
     /// Async V2: the scheduler step that formed the batch (`None` under sync V1). Zero-row steps
@@ -1142,6 +1142,20 @@ pub struct PpPassTimes {
     /// Bytes of each hop across the TP slices.
     pub wire_bytes: u64,
 }
+
+/// Perf-gate counters of the batch pipe (docs/design/convergence.md §2b): at `P = 1` with no
+/// spin, `pass_events <= passes_retired`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PassEventStats {
+    /// Engine events popped for batch execution (`BatchRetire`, `StageDone`, `HopDone`).
+    /// `WorkerWake` events are not counted.
+    pub pass_events: u64,
+    /// Non-empty batches retired.
+    pub passes_retired: u64,
+}
+
+/// Old name of [`PassStageTimes`].
+pub type PpPassTimes = PassStageTimes;
 
 /// What kind of event drove this step. Useful for drivers that want to filter
 /// (e.g. throttle progress callbacks to iteration ends only).
@@ -1411,6 +1425,9 @@ pub enum Placement<'a> {
     Node(usize),
     /// Ordered live nodes of a configured PP pool, one free stage each.
     MemberNodes(&'a [usize]),
+    /// The member nodes of one replica of any width `W = nodes.len() >= 1` (convergence.md
+    /// §2b): one node is [`Placement::Node`], two or more are [`Placement::MemberNodes`].
+    Nodes(&'a [usize]),
 }
 
 pub struct Engine {
@@ -1491,6 +1508,9 @@ pub struct Engine {
     flow_completions: Vec<String>,
     /// SPOTLAB: patch 8. Decode migrations.
     mig: migration::MigrationState,
+    /// Earliest pending external event time the driver reported
+    /// ([`Engine::set_external_fence`]); `None` = none pending.
+    external_fence: Option<f64>,
 }
 
 /// Per-iteration working buffers (see [`Engine::run_iteration`]); empty
@@ -1568,6 +1588,7 @@ impl Engine {
             handoff_carry: HashMap::new(),
             flow_completions: Vec::new(),
             mig: migration::MigrationState::default(),
+            external_fence: None,
         }
     }
 
@@ -1859,18 +1880,31 @@ impl Engine {
             .ok_or_else(|| format!("pool {pool} has no NIC template"))?;
         let mut graph = self.topology.memory.lock().unwrap();
         if p.spec.pp.is_some() {
+            #[allow(deprecated)]
             return Ok(graph.reserve_pp_node(pool, nic));
         }
-        let node = graph.add_nic_node(nic);
+        let node = graph.reserve_node(pool, nic);
         self.reserved_nodes.insert(node, pool);
         Ok(node)
     }
 
-    /// End the physical instance on a PP node. The caller cancels incident
-    /// transfers and retires its worker first. The node ID and NIC accounting
-    /// remain available, and subsequent routes or capacity updates fail.
+    /// End the physical instance on `node`. The caller cancels incident
+    /// transfers and retires every worker on `node` first. The node ID and NIC
+    /// edges remain for read-only estimates while rejecting new placement,
+    /// routes, flow submission, and capacity updates.
+    pub fn end_node(&mut self, node: usize) -> Result<(), String> {
+        self.topology.memory.lock().unwrap().end_node(node)?;
+        self.reserved_nodes.remove(&node);
+        Ok(())
+    }
+
+    /// Deprecated alias for [`Self::end_node`].
+    #[deprecated(note = "use Engine::end_node")]
     pub fn end_pp_node(&mut self, node: usize) -> Result<(), String> {
-        self.topology.memory.lock().unwrap().end_pp_node(node)
+        #[allow(deprecated)]
+        self.topology.memory.lock().unwrap().end_pp_node(node)?;
+        self.reserved_nodes.remove(&node);
+        Ok(())
     }
 
     /// SPOTLAB: patch 3. [`Self::add_worker`] with explicit placement and an
@@ -1886,6 +1920,12 @@ impl Engine {
         placement: Placement<'_>,
         ready_at: Option<f64>,
     ) -> Result<WorkerId, String> {
+        let placement = match placement {
+            Placement::Nodes([]) => return Err("Placement::Nodes needs at least one node".into()),
+            Placement::Nodes(&[n]) => Placement::Node(n),
+            Placement::Nodes(nodes) => Placement::MemberNodes(nodes),
+            other => other,
+        };
         let p = self
             .topology
             .pools
@@ -1914,7 +1954,7 @@ impl Engine {
                     1,
                 )?;
                 spec.install_pp(&mut worker);
-                graph.attach_pp_worker(&spec.cluster, nodes);
+                graph.attach_worker(pool, &spec.cluster, nodes)?;
                 worker
             };
             return Ok(self.register_starting_workers(pool, vec![worker], None, ready_at));
@@ -1923,11 +1963,15 @@ impl Engine {
             Placement::MemberNodes(_) => {
                 return Err(format!("pool {pool} is not configured for PP"));
             }
+            Placement::Nodes(_) => unreachable!("normalized above"),
             Placement::FreshNode => None,
             Placement::Node(n) => {
                 let ranks = p.spec.cluster.kv_ranks().max(1) as usize;
                 let per_node = p.spec.cluster.graph_workers_per_node();
                 let g = self.topology.memory.lock().unwrap();
+                if g.node_live(n) == Some(false) {
+                    return Err(format!("node {n} is dead"));
+                }
                 let on_node = |w: &Worker| g.node_of(w.global_id) == n;
                 let mine = p.live().filter(|w| on_node(w)).count();
                 let foreign = self
@@ -3950,6 +3994,77 @@ impl Engine {
         }
     }
 
+    // ---- Convergence façades (docs/design/convergence.md §2b) --------------------------------
+    //
+    // The final engine ↔ driver signatures for every pipeline width. Until the unified batch
+    // pipe lands they delegate to the per-width code that exists today.
+
+    /// Activate the [`WorkerState::Starting`] replica `worker` names now, at the driver's start
+    /// fence (after the physical events and NIC updates at the current time have settled).
+    pub fn activate_worker(&mut self, worker: WorkerId) -> Result<(), String> {
+        let &(pool, slot) = self
+            .topology
+            .slot_of
+            .get(&worker)
+            .ok_or_else(|| format!("no worker {worker} in the topology"))?;
+        let p = &self.topology.pools[pool];
+        if p.spec.pp.is_some() {
+            return self.activate_pp_worker(worker);
+        }
+        let leader = p.leader_of(slot);
+        self.join_worker(pool, leader)
+            .ok_or_else(|| format!("worker {worker} is not Starting"))?;
+        Ok(())
+    }
+
+    /// Stop forming new batches on `worker`; batches in flight retire, then
+    /// [`Self::worker_quiesced`] turns true. Routing and admission are the caller's to close.
+    pub fn freeze_worker(&mut self, worker: WorkerId) -> Result<(), String> {
+        self.freeze_pp_worker(worker)
+    }
+
+    /// A frozen worker with no batch in flight.
+    pub fn worker_quiesced(&self, worker: WorkerId) -> bool {
+        self.pp_quiesced(worker)
+    }
+
+    /// Tell the engine the earliest pending external event time, excluding its own pending
+    /// starts (`None` = none pending). Stored only for now: the unified pipe reads it to decide
+    /// whether a retiring `P = 1` batch may chain straight into the next formation.
+    pub fn set_external_fence(&mut self, t_ext: Option<f64>) {
+        self.external_fence = t_ext;
+    }
+
+    /// The fence last set by [`Self::set_external_fence`].
+    pub fn external_fence(&self) -> Option<f64> {
+        self.external_fence
+    }
+
+    /// Whether a start is held back until the events queued at the current time have settled.
+    pub fn has_pending_starts(&self) -> bool {
+        self.pp_batch_pending()
+    }
+
+    /// Whether any live worker has a submitted batch still in flight.
+    pub fn has_batches_in_flight(&self) -> bool {
+        self.pp_batches_in_flight()
+    }
+
+    /// Run one held start at the current time. `Ok(None)` when none is pending, else the
+    /// outcome of running it (possibly empty).
+    pub fn flush_next_start(&mut self) -> Result<Option<StepOutcome>, String> {
+        if !self.has_pending_starts() {
+            return Ok(None);
+        }
+        self.release_pp_batch();
+        self.step().map(Some)
+    }
+
+    /// Perf-gate counters of the unified pipe. Zeros until it lands.
+    pub fn pass_event_stats(&self) -> PassEventStats {
+        PassEventStats::default()
+    }
+
     /// SPOTLAB: PP. Whether any live pipelined worker has a submitted batch
     /// still in flight (e.g. a cancelled request's, A5): its stage events
     /// must run to retirement before the run may end.
@@ -4812,7 +4927,7 @@ impl Engine {
                 flops_util,
                 progress,
                 dropped: Vec::new(),
-                pp: None,
+                stages: None,
             }),
             completed,
             handed_off,
@@ -5060,19 +5175,11 @@ impl Engine {
         self.handoff_stats.bytes += kv_bytes;
         self.handoff_stats.bytes_skipped += full_bytes - kv_bytes;
         let to = self.topology.pools[decode].worker(worker_idx).global_id;
-        // SPOTLAB: PP package 4. A PP prefill's stages each send their layers.
-        // Review r3: a submission error is fatal to the run; the decoder's
-        // hold goes first so no state outlives it.
-        let submitted = match self.pd_submit_handoff(&id, (sp, from), (decode, to), kv_bytes, prefill_done_at) {
-            Ok(true) => Ok(true),
-            Ok(false) => {
-                let mut g = self.topology.memory.lock().unwrap();
-                g.submit_handoff(&id, from, to, kv_bytes, prefill_done_at)
-                    .map(|_| g.handoff_via_nics(from, to))
-            }
-            Err(e) => Err(e),
-        };
-        let via_nics = match submitted {
+        // SPOTLAB: PP package 4 & convergence WP3. Every P/D hand-off goes
+        // through the unified KV transport (`submit_kv_transfer`). Review r3:
+        // a submission error is fatal to the run; the decoder's hold goes
+        // first so no state outlives it.
+        let via_nics = match self.pd_submit_handoff(&id, (sp, from), (decode, to), kv_bytes, prefill_done_at) {
             Ok(v) => v,
             Err(e) => {
                 self.release_handoff_pin(&id, worker_idx);
@@ -5745,15 +5852,15 @@ mod tests {
         assert_eq!(graph.pp_node_live(1), Some(false));
         assert_eq!(graph.next_node(), 3);
         assert_eq!(graph.nic(1).unwrap().tx.total, tx);
-        assert!(graph.estimate_flow(&Endpoint::Network, &Endpoint::Node(1), 1, None).is_err());
+        assert!(graph.estimate_flow(&Endpoint::Network, &Endpoint::Node(1), 1, None).unwrap().is_finite());
         assert!(graph.submit_external("dead-node", dead_node_path, 1, None, 0.0).is_err());
         assert!(graph.submit_external("stale-src", cached_src, 1, None, 0.0).is_err());
         assert!(graph.submit_external("stale-dst", cached_dst, 1, None, 0.0).is_err());
         graph.submit_external("survivor", survivor_path, 1, None, 0.0).unwrap();
         assert!(graph.submit_handoff("handoff", 0, 1, 1, 0.0).is_err());
         assert!(graph.submit_migration("migration", 0, 1, 1, 0.0, None, 0.0).is_err());
-        assert!(graph.estimate_handoff(0, 1, 1).is_err());
-        assert!(graph.estimate_migration(0, 1, 1, None, None).is_err());
+        assert!(graph.estimate_handoff(0, 1, 1).unwrap().is_finite());
+        assert!(graph.estimate_migration(0, 1, 1, None, None).unwrap().is_finite());
     }
 
     #[test]

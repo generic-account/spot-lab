@@ -16,6 +16,7 @@ mod pp_restart;
 mod pp_shrink;
 mod pp_spotserve;
 pub mod reshard_plan;
+pub mod tags;
 pub use pp_restart::VllmRestart;
 pub use pp_spotserve::PpSpotServe;
 pub use pp_shrink::{PpRestore, PpShrinkRestart, ShrinkParams};
@@ -24,9 +25,9 @@ pub use migrate::{MigrateAll, MigrateParams, OutputSurvival, PolicyInputs};
 pub use opf::OverprovisionFallback;
 
 use spotlab_core::{
-    Ctx, InstanceId, InstanceView, LaunchOutcome, LaunchPurpose, LaunchRequest, RecoveryPolicy,
-    RequestId, Time,
+    InstanceId, InstanceView, LaunchOutcome, LaunchPurpose, LaunchRequest, RequestId, Time,
 };
+use spotlab_core::legacy::{Ctx, RecoveryPolicy};
 
 /// When `Drain` and `Replay` launch the replacement of a lost instance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

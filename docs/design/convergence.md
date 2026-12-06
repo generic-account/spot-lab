@@ -48,7 +48,7 @@ One serving path runs every deployment: a single-instance replica is simply widt
 
 - **Legacy traits.** The pre-convergence `Ctx`/`RecoveryPolicy` and the types only they use live in `spotlab_core::legacy` (`legacy::{Ctx, RecoveryPolicy, ReplicaView, PpReplicaView, PpStandbyAssignment, PpFailure, PpFailureCause}`). The driver and the 7 policies import them from there until the Wave B merge deletes the module. WP6 adds `policy::build_v3()` beside `policy::build()`; the driver switches over at the Wave B merge.
 - **New traits and types** are at the crate root of `spotlab-core` under their final names (§2f).
-- **Renames** keep the old name as a re-export in `legacy` until Wave B: `Plan` (`PpPlan`), `ActionId` (`PpActionId`), `ActionError` (`PpActionError`), `ActionOutcome` (`PpActionOutcome`), `RoleTxnId` (`PpRoleTxnId`), `StageInfo` (`PpStageInfo`), `PhysicalLoss` (`PpPhysicalLoss`), `PhysicalLossKind` (`PpPhysicalLossKind`), `RetirementKind` (`PpRetirement`), and in IL `PassStageTimes` (`PpPassTimes`). New code uses only the final names.
+- **Renames** keep the old name as a re-export in `legacy` (and, for the `Pp*` type names only, at the crate root) until Wave B: `Plan` (`PpPlan`), `ActionId` (`PpActionId`), `ActionError` (`PpActionError`), `ActionOutcome` (`PpActionOutcome`), `RoleTxnId` (`PpRoleTxnId`), `StageInfo` (`PpStageInfo`), `PhysicalLoss` (`PpPhysicalLoss`), `PhysicalLossKind` (`PpPhysicalLossKind`), `RetirementKind` (`PpRetirement`), and in IL `PassStageTimes` (`PpPassTimes`). New code uses only the final names.
 - **Engine façades.** `Engine` has every §2(b) method with its final signature from WP0 on. Until the engine lead's branch lands they delegate to existing code:
 
   | Façade | WP0 body |
@@ -63,11 +63,11 @@ One serving path runs every deployment: a single-instance replica is simply widt
   | `handoff_connector` | derived from `pp` as today |
   | `Placement::Nodes(&[usize])` | len 1 → `Node`, len ≥ 2 → `MemberNodes` |
 
-- **Contract files** owned by WP0 and frozen after it (changes go through the coordinator): `src/scheduler/batch_types.rs`, `src/kv_cache/transfer_types.rs`, the type-only part of `src/simulation/engine/pipe.rs`, `spotlab-core/src/{types,traits,legacy}.rs`, `spotlab/src/driver/readout.rs`, `spotlab/src/policy/tags.rs`.
+- **Contract files** owned by WP0 and frozen after it (changes go through the coordinator): `spotlab-core/src/{types,traits,legacy}.rs`, `spotlab/src/driver/readout.rs`, `spotlab/src/policy/tags.rs`. `src/scheduler/batch_types.rs` (engine lead) and `src/kv_cache/transfer_types.rs` (WP3) are contract files of their owners. WP0 does not touch `engine/pipe.rs` or `engine/pd.rs`: `PassEventStats` sits in `engine.rs` until the engine lead moves it into `pipe.rs`, and `transfer_types::HandoffConnector` is defined but unwired until WP3 replaces the `pd.rs` enum with it.
 
 ### (a) Scheduler ↔ Executor (`src/request/request.rs`, `src/scheduler/batch_types.rs`, `src/scheduler/scheduler.rs`)
 
-`Request` (`src/request/request.rs:44`) deletes `last_pass: Option<(f64, u32)>` and adds inline in-flight state. `ReqKey` and `InflightState` are defined in `src/scheduler/batch_types.rs` (contract file):
+`Request` (`src/request/request.rs:44`) deletes `last_pass: Option<(f64, u32)>` and adds inline in-flight state. `ReqKey` and `InflightState` are defined in `src/scheduler/batch_types.rs` (the engine lead's contract file):
 
 ```rust
 /// Interned per-scheduler handle for O(1) attempt identity (replaces `(String, u32)` map keys).
@@ -93,7 +93,7 @@ pub struct InflightState {
 
 On `Request`:
 - Add `pub(crate) inflight: InflightState;` (reset to `Default` in `lose_worker`; `preempt()` zeroes `placeholders` and keeps `entries`/`tokens`/`next_eligible_step`, bumping `preempt_epoch` if `entries > 0`).
-- Remove `Request::last_pass`. Until WP1 removes the field, every writer outside `request.rs` goes through `Request::clear_pass_state()` (added in WP0; `pd.rs:246` uses it), so WP1 can delete the field without touching WP3's file *(r1 B8)*.
+- Remove `Request::last_pass`. Until WP1 removes the field, every writer outside `request.rs` goes through `Request::clear_pass_state()` (added in WP0; WP3 switches `pd.rs:246` to it), so WP1 can delete the field without touching WP3's file *(r1 B8)*.
 - `Request::record_generated_tokens` stays `pub(crate)`: `retire_batch` calls it, and so do `pricer.rs:201` and `step_cost.rs:207` *(r1 B8)*.
 - `Request::lose_worker(&mut self)` takes no `now: f64` argument: commit-at-retirement means `num_output_tokens` and `first_token_time` hold only retired tokens; `lose_worker` simply clears `num_computed_tokens`, `inflight`, KV holds, and spec scratch.
 
@@ -351,8 +351,8 @@ impl Engine {
 ### (c) KV Transport & Connector (`src/kv_cache/transfer_types.rs`, `src/kv_cache/graph.rs`, `src/simulation/engine/pd.rs`)
 
 ```rust
-// src/kv_cache/transfer_types.rs (re-exported from crate::kv_cache and crate::simulation::engine;
-// WP0 moves the enum here from pd.rs and adds the serde derives and the default)
+// src/kv_cache/transfer_types.rs (WP0 defines it; WP3 replaces the pd.rs enum with it and
+// re-exports it from crate::kv_cache and crate::simulation::engine)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -658,7 +658,8 @@ impl<'a> ControllerView<'a> {
 
 /// REPLACES the old `ReplicaView { id, generation, state, members }` (now `legacy::ReplicaView`;
 /// its users were `Ctx::replicas(inst)`, `PpReplicaView::view`, `driver/{instances,ctx,pp,mod}.rs`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+// No `Eq`: `draining_since` is an `f64` time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReplicaView {
     pub key: ExecutionKey,
     pub role: Role,
