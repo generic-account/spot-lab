@@ -6,10 +6,13 @@
 //! `vllm_restart` is `drain` under its old name.
 
 pub mod api;
+mod opf;
 pub(crate) mod repair;
 
 use api::{Ctx, ExecutionKey, InstanceId, RecoveryPolicy, ReplicaLost, Time};
 use repair::{resubmit_lost, Repair};
+
+pub use opf::OverprovisionFallback;
 
 use super::{PolicyInputs, PolicyParams, ReplaceAt};
 
@@ -109,9 +112,14 @@ pub fn build_v3(
         "drain" => Ok(Box::new(Drain::new(at))),
         "vllm_restart" => Ok(Box::new(Drain::named("vllm_restart", at))),
         "replay" => Ok(Box::new(Replay::new(at))),
+        "overprovision_fallback" => {
+            Ok(Box::new(OverprovisionFallback::new(params.standby_weights_resident, at, params.opf)))
+        }
         _ => Err(format!("unknown policy {name:?}")),
     }
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod opf_tests;

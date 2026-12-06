@@ -66,7 +66,7 @@ pub(crate) fn available(ctx: &dyn Ctx, id: InstanceId) -> bool {
 }
 
 /// Alive, under notice.
-fn noticed_alive(ctx: &dyn Ctx, id: InstanceId) -> bool {
+pub(crate) fn noticed_alive(ctx: &dyn Ctx, id: InstanceId) -> bool {
     ctx.instance(id).is_some_and(|v| {
         v.notice_deadline.is_some()
             && !matches!(v.state, LifecycleState::Stopped | LifecycleState::Ended)
