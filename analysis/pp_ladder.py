@@ -11,8 +11,11 @@ last stage; injected or zero for analytic / roofline runs), E = Σ e_s, and τ_s
 T < E, as in the engine. Equal: τ_s = T/P. A run whose manifest has no PP timing entry
 (historical output) ran the equal split.
 
-* **Hop.** One activation hop carries ``rows × n_tensors × hidden × dtype_bytes`` bytes and takes
-  ``x = λ_hop + bytes / r_link`` (`hop_s`); r_link = min(sustained NIC, single-flow × streams × TP).
+* **Hop.** Every step prices a hop with the engine's rule (`run_hop`): `hop_model` + `hop_x`, as in
+  the big-model path below, from the run's manifest PP timing entry. Only a historical run
+  without that entry falls back to the legacy form: ``rows × n_tensors × hidden × dtype_bytes``
+  bytes, ``x = λ_hop + bytes / r_link`` (`hop_s`), r_link = min(sustained NIC, single-flow ×
+  streams × TP). The two agree at TP1 without CUDA-graph padding and transport efficiency 1.
 * **Lone request.** TTFT = T_prefill(n) + (P − 1)·x_prefill(n) for a one-chunk prompt; TPOT =
   T_decode(1) + (P − 1)·x_decode(1). Both are exact under any stage split (Σ τ_s = T).
 * **Saturated pipeline.** With P batches of b rows in flight under the sync V1 stage-hold rule, one
@@ -381,14 +384,36 @@ def _run_inputs(row) -> dict:
             "lat_us": float(nw.get("pp_hop_latency_us", 100.0)), "type": t, "label": timing_label(cfg, manifest)}
 
 
+def run_hop(I: dict):
+    """``rows -> x`` for one activation hop of a run (`_run_inputs`), or None at P = 1. The engine's
+    rule (`hop_model` + `hop_x`: manifest wire bytes per row, CUDA-graph padded rows, protocol
+    sub-cap, flow cap × TP, transport efficiency) whenever the manifest has a PP timing entry; the
+    legacy `hop_s` (rows × n_tensors × hidden × dtype_bytes at `_link_gbps`) only for historical
+    runs without one."""
+    if I["P"] <= 1:
+        return None
+    if manifest_hop(I["manifest"]) is not None:
+        h = hop_model(I["cfg"], I["manifest"], I["type"])
+        return lambda rows: hop_x(h, rows)
+    return lambda rows: hop_s(rows, I["hidden"], I["link_gbps"], I["lat_us"])
+
+
+def lone_prediction(I: dict, tb: dict, n_in: int = 1024, ctx: float = 1088.0) -> Dict[str, float]:
+    """Lone closed form of a run (`lone_closed_form`) with its hop (`run_hop`), plus the hops."""
+    hop = run_hop(I)
+    xp, xd = (hop(n_in), hop(1)) if hop else (0.0, 0.0)
+    return dict(lone_closed_form(t_prefill_s(tb, n_in), t_decode_s(tb, 1, ctx), I["P"], xp, xd),
+                x_prefill_s=xp, x_decode_s=xd)
+
+
 def _lone(row, tb, n_in: int, ctx: float) -> dict:
     from . import outputs as O
 
     I = _run_inputs(row)
     P = I["P"]
-    xp = hop_s(n_in, I["hidden"], I["link_gbps"], I["lat_us"]) if P > 1 else 0.0
-    xd = hop_s(1, I["hidden"], I["link_gbps"], I["lat_us"]) if P > 1 else 0.0
-    pred = lone_closed_form(t_prefill_s(tb, n_in), t_decode_s(tb, 1, ctx), P, xp, xd)
+    lp = lone_prediction(I, tb, n_in, ctx)
+    xp, xd = lp.pop("x_prefill_s"), lp.pop("x_decode_s")
+    pred = lp
     req = O.load_requests(row.run_dir)
     return dict(check_lone(req, pred, label=I["label"]), run_id=row.run_id, P=P, x_prefill_s=xp, x_decode_s=xd)
 
@@ -399,7 +424,7 @@ def _sat(row, tb, ctx: float) -> dict:
     I = _run_inputs(row)
     P = I["P"]
     ts = O.load_timeseries(row.run_dir, "replica")  # one row per leader worker and interval
-    hop = (lambda b: hop_s(b, I["hidden"], I["link_gbps"], I["lat_us"])) if P > 1 else None
+    hop = run_hop(I)
     split = run_split(I["manifest"]) if P > 1 else None
     return dict(check_saturated(ts, tb, P, ctx=ctx, hop=hop, split=split, label=I["label"]), run_id=row.run_id, P=P,
                 stage_split="per_stage" if split else "equal")
@@ -456,11 +481,8 @@ def step4(kill_runs, t_kill: float = 610.0, tb: Optional[dict] = None) -> List[d
         exp.update(stage=stage, load_gbps=r)
         # Hand calculation of the in-flight set: lone workload (60 s gap, 1,024 in / 128 out)
         # with the step-3 closed forms at P (AISim T, hop x).
-        hid, lg, lat = I["hidden"], I["link_gbps"], I["lat_us"]
-        P = I["P"]
         if tb is not None:
-            cf = lone_closed_form(t_prefill_s(tb, 1024), t_decode_s(tb, 1, 1088.0), P, hop_s(1024, hid, lg, lat),
-                                  hop_s(1, hid, lg, lat))
+            cf = lone_prediction(I, tb, 1024, 1088.0)
         else:
             cf = {"ttft_s": 1.0, "tpot_s": 0.25}  # coarse: only the in-flight set depends on it
         want = lone_in_flight(t_kill, 60.0, cf["ttft_s"], cf["tpot_s"], 128, 30)
@@ -652,9 +674,7 @@ def _step5_run(row, t_kill: float, tb: Optional[dict]):
     bill = (float(summary["bill"]["total"]), len(insts))
     P = I["P"]
     if tb is not None:
-        hid, lg, lat = I["hidden"], I["link_gbps"], I["lat_us"]
-        cf = lone_closed_form(t_prefill_s(tb, 1024), t_decode_s(tb, 1, 1088.0), P, hop_s(1024, hid, lg, lat),
-                              hop_s(1, hid, lg, lat))
+        cf = lone_prediction(I, tb, 1024, 1088.0)
     else:
         cf = {"ttft_s": 1.0, "tpot_s": 0.25}  # coarse: only the in-flight set depends on it
     want = lone_in_flight(t_kill, 60.0, cf["ttft_s"], cf["tpot_s"], 128, 30)
