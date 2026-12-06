@@ -282,7 +282,7 @@ impl PoolSpec {
     /// Make `w` a pipelined worker if this pool has stage timing.
     fn install_pp(&self, w: &mut Worker) {
         if let Some(t) = &self.pp_timing {
-            w.scheduler.enable_pp();
+            w.scheduler.enable_pp(t.stages);
             w.pp = Some(PpPipe::new(t.clone()));
         }
     }
@@ -2044,7 +2044,12 @@ impl Engine {
             w.scheduler
                 .pp_cancel_running(id)
                 .ok_or_else(|| format!("request {id} could not be removed"))?;
+            let asynch = w.scheduler.pp_is_async();
             self.forget_removed_id(pool, slot, id, true, true);
+            if asynch {
+                // pp.md §3.3 A8: the abort id rides the next (cleanup) step.
+                self.pp_wake(pool, slot);
+            }
             self.check_draining();
             return Ok(CancelOutcome::Removed(location));
         }
@@ -2064,6 +2069,14 @@ impl Engine {
             .scheduler
             .cancel_request(id, now)
             .ok_or_else(|| format!("request {id} could not be removed"))?;
+        if held == Held::Waiting && w.pp.is_some() {
+            // SPOTLAB: PP. Drop its async state; the abort id rides the
+            // next (cleanup) step under async V2 (pp.md §3.3 A8).
+            w.scheduler.pp_forget_cancelled(&req);
+            if w.scheduler.pp_is_async() {
+                self.pp_wake(pool, slot);
+            }
+        }
         self.forget_removed(pool, slot, &req, true, true);
         self.check_draining();
         Ok(CancelOutcome::Removed(location))

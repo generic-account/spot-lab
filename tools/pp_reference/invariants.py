@@ -11,6 +11,7 @@ EPS = 1e-9
 def check(records: list[dict]) -> list[str]:
     meta = next(r for r in records if r["type"] == "meta")
     P, Q = meta["P"], meta["Q"]
+    asynch = meta.get("runner") == "async_v2"  # pp.md §3.3 A8 (DECISIONS.md D32)
     bud = meta.get("budgets", {})
     cap = min(bud.get("max_num_batched_tokens", 1 << 62), bud.get("max_num_scheduled_tokens", 1 << 62))
     batches = sorted((r for r in records if r["type"] == "batch"), key=lambda b: b["seq"])
@@ -68,11 +69,14 @@ def check(records: list[dict]) -> list[str]:
     for rid, items in by_req.items():
         r = reqs.get(rid)
         tokens = r["token_times"] if r else []
-        for b, e in items:
+        for k, (b, e) in enumerate(items):
             # sampled-token dependency: every scheduled position must be known
-            # (prompt or a token already delivered) when the batch is submitted
+            # (prompt or a token already delivered) when the batch is submitted; async V2
+            # may run one placeholder position ahead per earlier entry still in flight
             if r is not None:
                 known = r["prompt"] + sum(1 for t in tokens if t <= b["submit_t"] + EPS)
+                if asynch:
+                    known += sum(1 for b0, _ in items[:k] if b0["retire_t"] > b["submit_t"] + EPS)
                 if e["start"] + e["count"] > known:
                     errs.append(f"{rid}: positions up to {e['start'] + e['count']} scheduled at "
                                 f"{b['submit_t']} with only {known} known")
@@ -83,7 +87,12 @@ def check(records: list[dict]) -> list[str]:
             elif e1["start"] < end0 and not (r and r.get("preemptions", 0) > 0):
                 # restarting below the frontier is only legal after a preemption
                 errs.append(f"{rid}: offset {e1['start']} repeats positions without a preemption")
-        if r and r["status"] == "finished" and len(tokens) != r["output_target"]:
+        if asynch:  # A8 decode cadence: a request's decodes are at least P steps apart
+            dec = [b["step"] for b, e in items if e["count"] == 1 and r and e["start"] >= r["prompt"]]
+            if any(q - p < P for p, q in zip(dec, dec[1:])):
+                errs.append(f"{rid}: decodes closer than P = {P} steps ({dec[:8]})")
+        if (r and r["status"] == "finished" and len(tokens) != r["output_target"]
+                and not (r.get("length_capped") and len(tokens) < r["output_target"])):
             errs.append(f"{rid}: finished with {len(tokens)} != {r['output_target']} tokens")
         if r and any(b - a < -EPS for a, b in zip(tokens, tokens[1:])):
             errs.append(f"{rid}: token times not monotone")

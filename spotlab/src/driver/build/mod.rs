@@ -1013,6 +1013,26 @@ fn pp_stage_setup(
     let flow_cap = per_stream.map(|g| gbps_to_bytes(g * f64::from(streams) * f64::from(rc.tp)) * eff);
     let pl = &sched.pipeline;
     let (split, split_info) = pp_stage_split(role, table, &layout, cluster.pricer.as_deref(), pl)?;
+    // SPOTLAB: pp.md §3.3 A8. The planner records a non-default runner; absent means sync V1.
+    let runner = pl.runner();
+    if table.runner.unwrap_or_default() != runner {
+        return Err(format!(
+            "role {role}: [roles.{role}.pp] runner = \"{}\" but [engine.scheduler.pipeline] resolves to \"{}\"",
+            table.runner.unwrap_or_default().name(),
+            runner.name()
+        ));
+    }
+    if let Some(stop) = table.async_stop {
+        if runner != inference_lab::config::PpRunner::AsyncV2 || stop != pl.async_stop() {
+            return Err(format!(
+                "role {role}: [roles.{role}.pp] async_stop = \"{}\" but [engine.scheduler.pipeline] resolves to \
+                 runner \"{}\", async_stop \"{}\"",
+                stop.name(),
+                runner.name(),
+                pl.async_stop().name()
+            ));
+        }
+    }
     let timing = PpTiming {
         stages: rc.pp,
         depth: pl.queue_depth(rc.pp),
@@ -1043,7 +1063,7 @@ fn pp_stage_setup(
             },
             "engine": "vLLM 0.32-class step_with_batch_queue: empty formations take \
                 zero-duration slots, blocks on the oldest batch, FIFO retirement",
-            "runner": "sync V1, Q = P (VLLM_USE_V2_MODEL_RUNNER=0; stock async V2 not modeled)",
+            "runner": pp_runner_label(pl, timing.depth),
             "queue_depth": timing.depth,
             "max_num_scheduled_tokens": pl.max_num_scheduled_tokens.unwrap_or(sched.max_num_batched_tokens),
             "cudagraph_mode": timing.graph_mode,
@@ -1062,5 +1082,30 @@ fn pp_stage_setup(
     if let Some(split_info) = split_info {
         info["timing"]["stage_split"] = split_info;
     }
+    if runner == inference_lab::config::PpRunner::AsyncV2 {
+        info["timing"]["runner_mode"] = json!(runner.name());
+        info["timing"]["async_stop"] = json!(pl.async_stop().name());
+        info["timing"]["sampled_token_broadcast"] =
+            json!("zero-time; stage 0 starts step T after step T-P retires when T-P sampled a live request");
+    }
     Ok((layout, timing, info))
+}
+
+/// SPOTLAB: the manifest `timing.runner` label (pp.md §3.3 A0, A8). The sync V1 string is
+/// unchanged from the MVP so default manifests stay byte-identical.
+fn pp_runner_label(pl: &inference_lab::config::PipelineSettings, depth: usize) -> String {
+    use inference_lab::config::PpRunner;
+    match (pl.runner(), pl.queue_depth) {
+        (PpRunner::SyncV1, None) => {
+            "sync V1, Q = P (VLLM_USE_V2_MODEL_RUNNER=0; stock async V2 not modeled)".to_string()
+        }
+        (PpRunner::SyncV1, Some(_)) => {
+            format!("sync V1, Q = {depth} (depth-only sensitivity, gate/debug; VLLM_USE_V2_MODEL_RUNNER=0)")
+        }
+        (PpRunner::AsyncV2, _) => format!(
+            "async V2, Q = P + 1 = {depth} (stock: Model Runner V2 + async scheduling; output placeholders, \
+             decode every P steps, stop = {})",
+            pl.async_stop().name()
+        ),
+    }
 }

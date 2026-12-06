@@ -678,3 +678,187 @@ def test_pd_prefix_skip_counts_resident_leading_blocks_only():
     assert hs["x0"].land == pytest.approx(8.0)
     assert hs["x2"].land == 10.1
     assert hs["x1"].land == pytest.approx(14.0)
+
+# ---- async V2 runner (pp.md §3.3 A8, DECISIONS.md D32) ----------------------------------------
+def _async(stop="eos", P=4, **kw):
+    d = spec(P=P, Q=P + 1, **kw)
+    d["pipeline"].update(runner="async_v2", async_stop=stop)
+    return d
+
+
+@pytest.mark.parametrize("stop,n", [("eos", 5), ("max_tokens", 4)])
+def test_async_lone_decode_keeps_tpot_and_wastes_one_decode_only_at_eos(stop, n):
+    x = 0.25
+    s = run(_async(stop, cap=64, net={"hop_latency_s": x}, arrivals=[arr("a", 0.0, 64, 4)]))
+    bj = s.batches_json()
+    per = 4 * TAU + 3 * x
+    assert [b["retire_t"] for b in bj] == pytest.approx([per * (k + 1) for k in range(n)])
+    assert [b["step"] for b in bj] == [1 + 4 * k for k in range(n)]
+    assert [b["ring_dep"] for b in bj] == [None] + list(range(n - 1))
+    # each decode is formed before the previous token returns, and waits for it at stage 0
+    assert all(q["submit_t"] < p["retire_t"] and q["compute"][0][0] == pytest.approx(p["retire_t"])
+               for p, q in zip(bj, bj[1:]))
+    r = s.request_records()[0]
+    assert r["token_times"] == pytest.approx([per * (k + 1) for k in range(4)])
+    assert r["ttft"] == pytest.approx(per) and r["itl"] == pytest.approx([per] * 3)
+
+
+def test_async_depth_only_sync_q_p_plus_1_matches_sync():
+    a = [arr("a", 0.0, 16, 2), arr("b", 0.5, 6, 3)]
+    s4, s5 = run(spec(P=4, cap=4, arrivals=a)), run(spec(P=4, Q=5, cap=4, arrivals=a))
+    strip = lambda s: [(b["submit_t"], b["retire_t"], [(e["req"], e["start"], e["count"]) for e in b["entries"]])
+                       for b in s.batches_json()]
+    assert strip(s4) == strip(s5)
+
+
+def test_async_preemption_zeroes_placeholders_and_stale_tokens_still_arrive():
+    a = [arr("A", 0.0, 16, 20), arr("B", 0.0, 16, 20), arr("C", 0.0, 16, 4)]
+    seen = []
+    orig = Sim._preempt
+
+    def spy(self, r):
+        seen.append((r.id, r.placeholders, r.inflight, self.step))
+        orig(self, r)
+        assert r.placeholders == 0
+
+    Sim._preempt = spy
+    try:
+        s = run(_async(P=2, cap=64, blocks=4, bs=16, arrivals=a))
+    finally:
+        Sim._preempt = orig
+    # C preempted at step 3 while its prefill token is in flight (one placeholder)
+    assert seen[0] == ("C", 1, 1, 3)
+    assert any(rid == "B" and ph == 1 for rid, ph, _, _ in seen)
+    recs = {r["id"]: r for r in s.request_records()}
+    assert recs["C"]["token_times"][0] == pytest.approx(2.0)  # stale prefill token delivered
+    assert all(r["status"] == "finished" and r["preemptions"] >= (r["id"] != "A") for r in recs.values())
+
+
+def test_async_parse_rules():
+    d = spec(P=2)
+    d["pipeline"] = {"P": 2, "runner": "async_v2"}  # Q defaults to P + 1
+    assert parse(d).Q == 3 and parse(d).async_stop == "eos"
+    with pytest.raises(ValueError, match="Q = P \\+ 1"):
+        parse(_async(P=2) | {"pipeline": {"P": 2, "Q": 2, "runner": "async_v2"}})
+    with pytest.raises(ValueError, match="async_stop needs"):
+        parse(spec(P=2) | {"pipeline": {"P": 2, "async_stop": "eos"}})
+    with pytest.raises(ValueError, match="engine.loop"):
+        parse(_async(P=2) | {"engine": {"loop": "refill_on_events"}})
+
+
+def test_async_ring_skips_a_step_whose_samplers_finished():
+    # one-token requests: the decode formed for the placeholder after the last token is the
+    # only follower; a new request formed P steps after a finished one does not wait for it
+    s = run(_async(P=2, cap=64, arrivals=[arr("a", 0.0, 8, 1), arr("b", 10.0, 8, 1)]))
+    bj = s.batches_json()
+    b_first = next(b for b in bj if b["entries"][0]["req"] == "b")
+    assert b_first["ring_dep"] is None
+    assert b_first["compute"][0][0] == pytest.approx(10.0)
+
+
+def _deps(s):
+    return [b["ring_dep"] for b in s.batches_json()]
+
+
+def test_async_ring_ignores_a_live_step_whose_samplers_finished_meanwhile():
+    # B's EOS decode (step 3) is still in flight when A's second chunk (step 5) is formed, but
+    # B's token arrived at the end of formation 4, so step 3's slot holds no live row: step 5
+    # does not wait for it. A ring that ignores liveness would make step 5 depend on step 3.
+    d = _async(P=2, cap=8, bs=16, blocks=100, arrivals=[
+        arr("B", 0.0, 3, 1, timeout_s=2.5), arr("A", 0.5, 10, 5, timeout_s=2.5)])
+    s = run(d)
+    assert [b["step"] for b in s.batches_json()] == [1, 3, 4, 5]
+    assert _deps(s) == [None, 0, None, None]
+
+    def no_liveness(self):
+        b = self.by_step.get(self.step + 1 - self.P)
+        if b is not None and b.retire_t is None:
+            b.ring_live = any(e.needed for e in b.entries)
+
+    orig = Sim._ring_check
+    Sim._ring_check = no_liveness
+    try:
+        assert _deps(run(d)) == [None, 0, None, 1]
+    finally:
+        Sim._ring_check = orig
+
+
+@pytest.mark.parametrize("prompt,blocks", [(31, 2), (15, 1)])
+def test_async_eos_cap_at_max_model_len_skips_the_extra_decode(prompt, blocks):
+    # EOS mode caps at max_model_len - prompt = 1: the prefill token reaches it, so no decode
+    # is formed for the placeholder (vLLM applies the length skip whatever the stop reason).
+    d = _async(P=2, cap=64, bs=16, blocks=blocks, arrivals=[arr("A", 0.0, prompt, 1)],
+               budgets_extra={"max_model_len": 16 * blocks})
+    s = run(d)
+    assert len(s.batches_json()) == 1
+    assert s.request_records()[0]["status"] == "finished"
+
+
+def test_async_eos_wastes_at_most_one_decode_and_max_model_len_clips():
+    # 20-token prompt at max_model_len 24: cap 4 under EOS; the trace stops after 2 tokens,
+    # so one decode is wasted. With a 3-token trace, the 4th position is the clip/cap edge.
+    for out, raw in ((2, 3), (3, 4), (4, 4)):
+        s = run(_async(P=2, cap=64, bs=8, blocks=3, arrivals=[arr("A", 0.0, 20, out)],
+                       budgets_extra={"max_model_len": 24}))
+        bj = s.batches_json()
+        assert len(bj) == raw, (out, len(bj))
+        assert max(e["start"] + e["count"] for b in bj for e in b["entries"]) <= 24
+
+
+def test_async_capped_final_prefill_row_is_not_needed_by_the_ring():
+    # A (1-token prompt, capped at 1 output) samples its last token in its final prefill
+    # row: vLLM's need-sampled mask drops that row, so B's last chunk (step 3) has no dep.
+    s = run(_async("max_tokens", P=2, cap=1, bs=16, blocks=100,
+                   arrivals=[arr("A", 0.0, 1, 1), arr("B", 0.0, 2, 1)]))
+    bj = s.batches_json()
+    assert [[e["req"] for e in b["entries"]] for b in bj] == [["A"], ["B"], ["B"]]
+    assert _deps(s) == [None, None, None]
+    assert [e.needed for b in s.batches for e in b.entries] == [False, False, False]
+
+
+@pytest.mark.parametrize("timeout,steps", [(None, [1, 3, 5, 7, 9, 11]), (1.5, [1, 3, 5, 7])])
+def test_async_finish_or_abort_costs_one_zero_row_cleanup_step(timeout, steps):
+    kw = {} if timeout is None else {"timeout_s": timeout}
+    s = run(_async(P=2, cap=64, bs=16, arrivals=[arr("A", 0.0, 16, 2 if timeout is None else 3, **kw),
+                                                 arr("B", 50.0, 16, 2, **kw)]))
+    assert [b["step"] for b in s.batches_json()] == steps
+
+
+def test_async_output_arrival_caches_the_final_full_block():
+    # pp.md §3.3 A8: F's last output block fills at its final (capped) token, which is never
+    # scheduled. vLLM caches it when the token arrives (async_scheduler), so F frees it
+    # hashed to the LRU tail; N evicts V's second block instead and W hits 16, not 32.
+    pv = {"id": "pv", "len": 32}
+    d = _async("max_tokens", P=2, cap=64, bs=16, blocks=6, budgets_extra={"max_model_len": 96},
+               arrivals=[arr("V", 0.0, 32, 1, prefix=pv), arr("F", 100.0, 16, 17),
+                         arr("N", 200.0, 48, 1), arr("W", 300.0, 33, 1, prefix=pv)])
+
+    def w_start(s):
+        return next(e["start"] for b in s.batches_json() for e in b["entries"] if e["req"] == "W")
+
+    assert w_start(run(d)) == 16
+    orig = Sim._publish_upto
+    Sim._publish_upto = lambda self, r, n: None
+    try:
+        assert w_start(run(d)) == 32
+    finally:
+        Sim._publish_upto = orig
+
+
+@pytest.mark.parametrize("stop", ["eos", "max_tokens"])
+def test_async_request_stops_at_max_model_len(stop):
+    # vLLM check_stop: prompt + output >= max_model_len ends the request (LENGTH_CAPPED); a
+    # prompt of max_model_len or more is refused at admission.
+    s = run(_async(stop, P=2, cap=64, bs=16, blocks=100, budgets_extra={"max_model_len": 32},
+                   arrivals=[arr("A", 0.0, 31, 2), arr("L", 0.0, 32, 1)]))
+    recs = {r["id"]: r for r in s.request_records()}
+    assert recs["A"]["status"] == "finished" and len(recs["A"]["token_times"]) == 1
+    assert recs["A"]["length_capped"] is True
+    assert recs["L"]["status"] == "rejected"
+    assert len(s.batches_json()) == 1
+
+
+def test_async_ring_scan_keeps_only_in_flight_steps():
+    s = run(_async(P=2, cap=64, arrivals=[arr(f"r{i}", float(i), 8, 4) for i in range(6)]))
+    assert s.by_step == {}  # every batch retired: nothing left to scan
+    assert len(s.batches_json()) > 6
