@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::types::{
     ExecutionKey, PpActionError, PpActionId, PpActionOutcome, PpFailure, PpPlan,
-    LayoutId, PpReplicaView, PpStandbyAssignment, ReplicaId, RoleEpoch,
+    LayoutId, PpReplicaView, PpRoleTxnId, PpStageInfo, PpStandbyAssignment, ReplicaId, RoleEpoch,
     Bill, CoverageTotals, Endpoint, FailedInfo, InstanceId, InstanceSlot, InstanceView, LaunchDecision, LaunchKey,
     LaunchOutcome, LaunchRequest, MigrationId, MigrationReport, Notice, Outcome, Peek,
     PhysicalInstance, PolicyNote, PoolEvent, PoolKey, ProbeDeferrals, ReplicaView, RequestId,
@@ -182,6 +182,18 @@ pub trait Ctx {
     fn assign_pp_standby(&mut self, _assignment: PpStandbyAssignment) -> Result<PpActionId, PpActionError> {
         Err(PpActionError::Unsupported)
     }
+    /// SPOTLAB: PP recovery (b), SpotServe-style re-shard (pp.md §6.5). Per-stage decoder
+    /// layers and weight bytes of one of the role's prevalidated layouts.
+    fn pp_layout_stages(&self, _role: Role, _layout: LayoutId) -> Vec<PpStageInfo> { Vec::new() }
+    /// The PP stage `(layout, slot)` whose weights are GPU-resident on `inst` (its last loaded
+    /// stage, kept while the instance lives), if any.
+    fn pp_resident(&self, _inst: InstanceId) -> Option<(LayoutId, usize)> { None }
+    /// Logical bytes of the decoding contexts the serving replica `id` holds (0 otherwise).
+    fn pp_replica_kv_bytes(&self, _id: ReplicaId) -> u64 { 0 }
+    /// The role-wide transaction in flight for `role`, if any.
+    fn pp_transaction(&self, _role: Role) -> Option<PpRoleTxnId> { None }
+    /// The warm fleet's replica members of `role` per (zone, market) (its planned placement).
+    fn pp_planned_placement(&self, _role: Role) -> Vec<((String, crate::types::Market), usize)> { Vec::new() }
 
     fn now(&self) -> Time;
     /// Owned, sorted by id.

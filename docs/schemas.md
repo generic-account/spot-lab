@@ -784,12 +784,13 @@ tp = { default = [1], "g6e.12xlarge" = [4] }   # P > 1 needs TP = the instance's
 pp = [1, 2, 3, 4]                     # per-role width axis; omitted = [1]; "all" = 1..layer count;
                                       #   or per type, like tp: { default = [1], "g6e.2xlarge" = [5, 6, 7, 8] }
                                       #   (a "default" is required; values are lists or "all"; v3 only)
-policy = ["vllm_restart"]             # PP policies: vllm_restart, pp_shrink_restart (pp.md §6.5)
+policy = ["vllm_restart"]             # PP policies: vllm_restart, pp_shrink_restart, pp_spotserve (pp.md §6.5)
 pp_detect_s = [0.0]                   # optional PP axes ([search] or every role's table):
 pp_restart_s = [60.0]                 #   pp_detect_s, pp_restart_s >= 0; pp_local_reload_gbps > 0;
 pp_reload = ["local_survivors"]       #   pp_reload = "local_survivors" | "remote_all"
 # pp_shrink_grace_s = [0.0]           # pp_shrink_restart only: >= 0 s to wait for a replacement
 # pp_restore = ["drain"]              #   before shrinking; restore "drain" | "restart"
+# spotserve_init_s = [60.0]           # pp_spotserve only: >= 0 s reconfiguration setup (default pp_restart_s)
 
 [timing]
 pp_workspace_gb = 2.0                 # per-rank workspace subtracted before KV (pp.md §4) [U];
@@ -951,11 +952,13 @@ kv_bytes_per_block_per_rank = [2621440, 2621440]
 kv_blocks = 3901
 
 [policy]                                 # PP policy axes when swept
-name = "vllm_restart"                    # or "pp_shrink_restart" (+ pp_shrink_grace_s, pp_restore)
+name = "vllm_restart"                    # or "pp_shrink_restart" (+ pp_shrink_grace_s, pp_restore),
+                                         # or "pp_spotserve" (+ spotserve_init_s)
 pp_restart_s = 60.0
 ```
 
-The shrink entries are optional and appear only on `pp_shrink_restart` candidates, where they are
+The shrink entries are optional and appear only on `pp_shrink_restart` and `pp_spotserve`
+candidates (for `pp_spotserve` they are the re-shard's candidate layouts), where they are
 run identity (they sit inside `[roles.<role>.pp]`); a shrink table under any other policy is a
 build error. Shrink layout `layout_id` = 100·P′ + role index (the planned layout is the role
 index). The manifest's `components.engine[..].pp.shrink` lists each resolved P′ (stage layers,
@@ -1117,7 +1120,7 @@ Written as `.jsonl.zst`; controlled by `[runs].artifacts` and always on for vali
   - `max_gap_s` across a kill is measured from the last committed token before the kill to the next token after resubmission.
   - `max_gap_s` and `stall_count` are null when patch 11 is absent.
 - **`sessions`:** id, start_s, turns_total, turns_released, turns_completed, status (`completed`/`abandoned`/`censored`), makespan_s, rec_makespan_s, counted, slo_ok_by_L.
-- **`flows`:** id, class (`handoff`/`wl`/`rec`), src, dst, bytes, start_s, end_s, cancelled, and (patch 7) deadline_t, deadline_met, slack_at_completion (deadline − end), slowdown (actual ÷ alone-on-path at submission). The last four are null until completion; the deadline ones are also null without a deadline. A PP KV transfer (PP package 4: a NIXL hand-off from a PP prefill, or a PP→PP migration copy) is one row: `bytes` is the logical transfer, `end_s` its last leg, and `slowdown` is against the whole transfer alone (its legs sharing only with each other), not against each leg alone. Per-leg records (member pair, layers, bytes moved) are engine outputs (`HandoffFlow.legs`, `MigrationEvent.legs`, and for a two-phase copy `MigrationEvent.phase1_legs` on its ending event), not written to `flows`; hand-off legs also go to the opt-in `SPOTLAB_PP_TRACE`.
+- **`flows`:** id, class (`handoff`/`wl`/`rec`; `rec` is produced only by `pp_spotserve` re-shard KV legs, ids `rec:ss:<instance>:<k>`, while its weight legs are `wl`, ids `wl:ss:<instance>:<k>`), src, dst, bytes, start_s, end_s, cancelled, and (patch 7) deadline_t, deadline_met, slack_at_completion (deadline − end), slowdown (actual ÷ alone-on-path at submission). The last four are null until completion; the deadline ones are also null without a deadline. A PP KV transfer (PP package 4: a NIXL hand-off from a PP prefill, or a PP→PP migration copy) is one row: `bytes` is the logical transfer, `end_s` its last leg, and `slowdown` is against the whole transfer alone (its legs sharing only with each other), not against each leg alone. Per-leg records (member pair, layers, bytes moved) are engine outputs (`HandoffFlow.legs`, `MigrationEvent.legs`, and for a two-phase copy `MigrationEvent.phase1_legs` on its ending event), not written to `flows`; hand-off legs also go to the opt-in `SPOTLAB_PP_TRACE`.
   - `handoff` lines (P/D, IL patch 15) add request, src_worker, dst_instance, via_nics and outcome (`delivered`/`cancelled`/`source_killed`/`destination_killed`; null while in flight at the run end, then end_s is null); `instance` is the source instance, `worker` the destination IL worker. `cancelled` = the flow was cut (outcome ≠ delivered).
 
 ### 6.5 Always-written JSONL artifacts
@@ -1346,7 +1349,7 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | Column | Type | Null | Unit | Meaning |
 |---|---|---|---|---|
 | `id` | string | no | - | flow id (`wl:…`, `rec:…`, `ho:<request>:<k>`) |
-| `class` | dict | no | - | wl / rec / handoff (rec reserved: no producer today; engine-owned migrations are not driver flows) |
+| `class` | dict | no | - | wl / rec / handoff (rec: pp_spotserve re-shard KV legs only; engine-owned migrations are not driver flows) |
 | `src` | dict | no | - | source endpoint (`external:weights`, `instance:<id>`) |
 | `dst` | dict | no | - | destination endpoint |
 | `instance` | u64 | yes | - | owning instance (hand-offs: source instance) |
@@ -1752,6 +1755,35 @@ restart, then reload + init). Without a feasible P′ it behaves exactly as `vll
 `pp_replica_events.p` and `layout_id` are the actual layout of each execution, and
 `summary.pp.serving_replica_s_by_p` gains the P′ entries (time degraded). Stage checkpoints are
 per (layout, slot), so `local_survivors` never reuses a survivor's checkpoint for a re-split stage.
+
+`pp_spotserve` (pp.md §6.5, option (b), a labeled SpotServe-style research policy, not stock
+vLLM) accepts the `vllm_restart` keys plus `spotserve_init_s` (≥ 0; default `pp_restart_s`, i.e.
+60 s), rejected under other policies and part of run identity (`candidate.pp_spotserve`). It needs
+a PP role of width ≥ 2 (a run without one is rejected), no replicated KV heads, and re-parallelizes a role as one transaction: uniform (D, P) among the planned and
+`[[roles.<role>.pp.shrink]]` layouts, Kuhn–Munkres device mapping (whole replicas per zone and
+market), peer weight copies (`wl`) and KV layer slices (`rec`) over the network, checkpoint reads
+for the rest, one `spotserve_init_s`, and one publication (serialized cutover; unmigrated requests
+replay). Replacements are owned standbys as in `pp_shrink_restart`; once they boot the role
+re-plans and restores its planned shape. Its runs add `summary.pp.<role>.spotserve`:
+
+| key | meaning |
+|---|---|
+| `reconfigurations`, `aborted` | published and aborted transactions |
+| `reconfiguring_role_s` | role-seconds from a transaction's apply to its publication or abort |
+| `planned_replicas` | the warm fleet's replica count (the degraded baseline) |
+| `degraded_s` | role time (costed window) with fewer replicas serving at the planned width than `planned_replicas` |
+| `idle_billed_instance_s` | running instance-seconds of the role minus the unique live instances attached to a non-orphaned replica, integrated over time (standbys, devices left unused by a re-shard) |
+| `kv_migrated_requests`, `kv_exported_bytes` | decoding contexts exported at cutover; their full KV bytes |
+| `kv_wire_planned_bytes`, `kv_retained_planned_bytes` | of those bytes, layer slices planned as `rec` flows and slices kept on the same device |
+| `kv_wire_moved_bytes` | bytes of completed, uncancelled `rec:ss:` flows |
+| `kv_landed_bytes` | exported KV bytes that landed on their targets at publication |
+| `replayed_contexts`, `staging_dropped_replicas` | exported contexts that replayed (did not fit, or an abort); target replicas whose contexts the staging check (HBM or layout KV capacity) dropped |
+| `weight_retained_bytes` | target stage weight bytes kept resident |
+| `weight_peer_planned_bytes`, `weight_checkpoint_planned_bytes` | target stage weight bytes planned from a peer or the checkpoint |
+| `weight_peer_moved_bytes`, `weight_checkpoint_moved_bytes` | bytes of completed, uncancelled `wl:ss:` flows from a peer node or the checkpoint |
+| `init_s`, `cutover` | the resolved `spotserve_init_s`; `"serialized"` (a pessimistic outage sensitivity, pp.md §9) |
+
+Runs with other policies have no `spotserve` key, so their outputs are byte-identical.
 
 #### 6.7.9 Per-pass tables (`--passes`)
 

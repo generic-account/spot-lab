@@ -87,7 +87,7 @@ use detect::DetectState;
 use instances::{EndKind, Inst, NewInst, Replica, Slots, Stage};
 use observe::{ActionRow, MigInfo, Observer};
 use pp::{PpMemberKey, PpState};
-pub use pp::{write_pp_trace, PpReload, PpRoleSpec, PpShrinkSpec, PP_TRACE_ENV};
+pub use pp::{write_pp_trace, PpReload, PpReshardSpec, PpRoleSpec, PpShrinkSpec, PP_TRACE_ENV};
 
 /// `f64` ordered by `total_cmp` (schemas §0.1), for BTreeMap keys.
 #[derive(Clone, Copy, Debug)]
@@ -183,6 +183,19 @@ struct LoadStage {
     src: IlEndpoint,
     dst: IlEndpoint,
     cap_bytes_per_s: Option<f64>,
+    /// SPOTLAB: PP recovery (b). A re-shard leg (`wl:ss:` weights, `rec:ss:` KV) or a plain
+    /// weight load.
+    kind: LoadKind,
+}
+
+/// SPOTLAB: PP recovery (b). What a [`LoadStage`] moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadKind {
+    Weights,
+    /// A re-shard's weight leg (peer copy or checkpoint read).
+    ReshardWeights,
+    /// A re-shard's KV layer slice (`rec` class).
+    ReshardKv,
 }
 
 /// Deserialization and init for these replicas on this member wait for the listed stages.
@@ -1516,6 +1529,13 @@ impl Driver {
     /// cancelled (patch 10), releasing its KV — at once, or at its worker's next pass boundary
     /// (`cancel_pending` until `StepOutcome.cancelled` reports it).
     fn end_request(&mut self, i: usize, s: Status) -> Result<(), String> {
+        // SPOTLAB: PP recovery (b). A context owned by a re-shard transaction is not in IL.
+        if self.buf.reqs[i].status == Status::InEngine && self.pp_txn_drop_context(i) {
+            self.set_final(i, s);
+            let r = &mut self.buf.reqs[i];
+            r.delivered = r.delivered.max(r.committed);
+            return Ok(());
+        }
         if self.buf.reqs[i].status == Status::InEngine {
             let id = self.buf.reqs[i].id.0.clone();
             // Run outputs v1 (read-only lookup, write-only field): where it was held.
@@ -2241,7 +2261,11 @@ impl Driver {
         });
         for (stage_index, stage) in stages.into_iter().enumerate() {
             let k = self.flows.len();
-            let fid = format!("wl:{}:{k}", id.0);
+            let (class, fid) = match stage.kind {
+                LoadKind::Weights => ("wl", format!("wl:{}:{k}", id.0)),
+                LoadKind::ReshardWeights => ("wl", format!("wl:ss:{}:{k}", id.0)),
+                LoadKind::ReshardKv => ("rec", format!("rec:ss:{}:{k}", id.0)),
+            };
             let src = match &stage.src {
                 IlEndpoint::External(name) => format!("external:{name}"),
                 IlEndpoint::Gpu(w) => format!("worker:{w}"),
@@ -2252,13 +2276,15 @@ impl Driver {
                 IlEndpoint::Gpu(w) => Some(w as u32),
                 _ => None,
             };
-            if let Err(err) = self.engine.submit_flow(
-                &fid,
-                stage.src,
-                stage.dst,
-                stage.bytes,
-                stage.cap_bytes_per_s,
-            ) {
+            // A re-shard's node-to-node leg takes the PP fabric path (protocol sub-cap and core
+            // edge); everything else the generic route.
+            let submitted = match (stage.kind, &stage.src, &stage.dst) {
+                (LoadKind::ReshardWeights | LoadKind::ReshardKv, IlEndpoint::Node(a), IlEndpoint::Node(b)) => {
+                    self.engine.submit_pp_fabric_flow(&fid, *a, *b, stage.bytes, stage.cap_bytes_per_s)
+                }
+                _ => self.engine.submit_flow(&fid, stage.src, stage.dst, stage.bytes, stage.cap_bytes_per_s),
+            };
+            if let Err(err) = submitted {
                 self.cancel_load(id)?;
                 return Err(err);
             }
@@ -2266,7 +2292,7 @@ impl Driver {
             self.flow_index.insert(fid.clone(), k);
             self.flows.push(FlowRec {
                 id: fid,
-                class: "wl",
+                class,
                 instance: id,
                 src,
                 dst: format!("instance:{}", id.0),
@@ -2306,6 +2332,7 @@ impl Driver {
         self.flows[k].stat = stat;
         let id = self.flows[k].instance;
         self.tr(|| format!("flow_done:{fid}"));
+        self.pp_txn_leg_done(fid);
         let i = self.insts.get_mut(&id).unwrap();
         let Some(load) = i.load.as_mut() else { return Ok(()) };
         let Some(stage) = load.pending.iter().position(|&flow| flow == Some(k)) else {

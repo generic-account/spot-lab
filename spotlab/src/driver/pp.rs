@@ -12,6 +12,10 @@ use spotlab_core::{
 
 use super::*;
 
+#[path = "pp_reshard.rs"]
+mod reshard;
+pub(super) use reshard::{SsStats, SsTxn};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PpReload {
@@ -121,6 +125,24 @@ pub struct PpRoleSpec {
     /// Prevalidated narrower layouts (pp.md §6.5 "Restart smaller on survivors"),
     /// strictly decreasing width. Empty unless the policy shrinks.
     pub shrinks: Vec<PpShrinkSpec>,
+    /// `pp_spotserve` (pp.md §6.5, option (b)): the re-shard inputs. `None` for other policies.
+    pub reshard: Option<PpReshardSpec>,
+}
+
+/// Inputs of the SpotServe-style role-wide re-shard (pp.md §6.5, option (b)).
+#[derive(Clone, Debug)]
+pub struct PpReshardSpec {
+    /// `spotserve_init_s`: reconfiguration setup after the last member's load.
+    pub init_s: f64,
+    /// Decoder layers and resident weight bytes per stage of every layout of the role.
+    pub stages: BTreeMap<LayoutId, Vec<spotlab_core::PpStageInfo>>,
+    /// Usable HBM per member (`(HBM × utilization − workspace) × TP`) for the staging check;
+    /// `None` leaves staging unchecked (fixtures).
+    pub member_capacity_bytes: Option<u64>,
+    /// KV capacity (logical bytes) of each layout's engine: a target's contexts must fit.
+    pub kv_capacity: BTreeMap<LayoutId, u64>,
+    /// Per-flow cap of peer weight copies and KV legs (the transport's single-flow limit × TP).
+    pub flow_cap_bytes_per_s: Option<f64>,
 }
 
 /// One prevalidated narrower layout of a PP role: its id and per-stage loads.
@@ -183,6 +205,11 @@ pub(super) struct Group {
     draining: bool,
     /// Distinguishes actions queued together against the same slot plan.
     revision: u64,
+    /// SPOTLAB: PP recovery (b). Coordinated init override (`spotserve_init_s`) of a re-shard
+    /// target; `None` = `pp_restart_s`.
+    init_s: Option<f64>,
+    /// SPOTLAB: PP recovery (b). Part of the role's in-flight re-shard transaction.
+    txn: bool,
 }
 
 #[derive(Clone)]
@@ -210,8 +237,8 @@ struct Losses {
     dead: Option<WorkerId>,
 }
 
-struct Detection {
-    failure: PpFailure,
+pub(super) struct Detection {
+    pub(super) failure: PpFailure,
     attempts: Vec<Attempt>,
     /// The dead, still-routable worker the router notices at this detection.
     dead: Option<WorkerId>,
@@ -245,11 +272,11 @@ pub(super) struct PpState {
     holds: BTreeSet<Attempt>,
     vacancies: BTreeSet<PpMemberKey>,
     next_detection: u64,
-    detections: BTreeMap<(OrdF64, Option<ExecutionKey>, u64), Detection>,
+    pub(super) detections: BTreeMap<(OrdF64, Option<ExecutionKey>, u64), Detection>,
     /// Zero-lead provider kills of PP instances whose `on_kill` waits for their detection
     /// (arch §8.9, as legacy `[policy].detect_s`): keyed by detection time, with the failures
     /// reported at the kill.
-    kill_notices: BTreeMap<(OrdF64, InstanceId), Vec<FailedInfo>>,
+    pub(super) kill_notices: BTreeMap<(OrdF64, InstanceId), Vec<FailedInfo>>,
     /// The failed execution whose dead worker is being removed at its detection, and the
     /// attempts routed to that worker while it was dead.
     detecting: Option<(ExecutionKey, Vec<Attempt>)>,
@@ -262,6 +289,14 @@ pub(super) struct PpState {
     dispatching_actions: bool,
     pub collecting: bool,
     pub events: Vec<ReplicaEvent>,
+    /// SPOTLAB: PP recovery (b). The in-flight role-wide re-shard (one per run: one role).
+    pub(super) txn: Option<SsTxn>,
+    next_txn: u64,
+    /// SPOTLAB: PP recovery (b). Re-shard totals by role (`summary.pp.<role>.spotserve`).
+    pub(super) ss: BTreeMap<Role, SsStats>,
+    /// The warm fleet per PP role: its replica count and member devices per (zone, market)
+    /// (`pp_spotserve`'s planned placement and the `spotserve` summary baseline).
+    pub(super) warm: BTreeMap<Role, (usize, BTreeMap<(String, Market), usize>)>,
 }
 
 impl Driver {
@@ -319,6 +354,8 @@ impl Driver {
                 authorized: false,
                 draining: false,
                 revision: 0,
+                init_s: None,
+                txn: false,
             },
         );
         self.replicas.push(Replica {
@@ -368,6 +405,12 @@ impl Driver {
                 .ok_or_else(|| format!("PP worker {worker} has no ordered member nodes"))?
                 .to_vec();
             let key = self.pp_create(spec.role, market);
+            let warm = self.pp.warm.entry(spec.role).or_default();
+            warm.0 += 1;
+            for id in instances {
+                let zone = self.insts[id].phys.slot.pool.zone.clone();
+                *warm.1.entry((zone, market)).or_default() += 1;
+            }
             for (slot, (&id, node)) in instances.iter().zip(nodes).enumerate() {
                 let inst = self.insts.get_mut(&id).unwrap();
                 inst.node = Some(node);
@@ -375,6 +418,7 @@ impl Driver {
                 if pp.local_bytes_per_s.is_some() {
                     inst.pp_checkpoint.insert((pp.layout, slot));
                 }
+                inst.pp_resident = Some((pp.layout, slot));
                 self.pp.dependencies.insert(id, key);
             }
             self.replicas[key.replica.0].view.state = ReplicaState::Reconfiguring;
@@ -565,6 +609,7 @@ impl Driver {
             return Err(Unsupported);
         }
         if let PlanScope::RoleWide { expected, .. } = &plan.scope {
+            // Role-wide plans go through `apply_pp_rolewide` (pp_spotserve only).
             return Err(if *expected != self.pp.epochs[&plan.role] {
                 StaleRoleEpoch
             } else {
@@ -758,6 +803,12 @@ impl Driver {
         plan: PpPlan,
         subject: Option<InstanceId>,
     ) -> Result<PpActionOutcome, String> {
+        if matches!(plan.scope, PlanScope::RoleWide { .. })
+            && self.role_spec(plan.role).and_then(|s| s.pp.as_ref()).is_some_and(|p| p.reshard.is_some())
+        {
+            self.pp.action_revision.remove(&id);
+            return self.apply_pp_rolewide(plan);
+        }
         let revision = self.pp.action_revision.remove(&id).flatten();
         let market = match self.validate_pp_plan(&plan, revision) {
             Ok(market) => market,
@@ -1072,11 +1123,12 @@ impl Driver {
         let role = group.role;
         let layout = group.layout;
         let all_loaded = group.slots.iter().all(|s| s.loaded);
+        let init_s = group.init_s;
         if self.pp_spec(role).retain_checkpoints {
             self.insts.get_mut(&id).unwrap().pp_checkpoint.insert((layout, key.slot));
         }
         if all_loaded {
-            let at = self.now + self.pp_spec(role).restart_s;
+            let at = self.now + init_s.unwrap_or(self.pp_spec(role).restart_s);
             let members: Vec<_> = self.pp.groups[&key.execution.replica]
                 .slots
                 .iter()
@@ -1135,6 +1187,15 @@ impl Driver {
         slot.attached = true;
         slot.physical_gen = Some(gen);
         let (role, group_layout) = (group.role, group.layout);
+        if let Some((plan, donors)) = self.pp_txn_load_plan(key, instance)? {
+            if plan.stages.is_empty() {
+                self.pp_finish_source_read(key);
+            }
+            let first = self.flows.len();
+            self.execute_load_plan(instance, self.now, plan)?;
+            self.pp_txn_register_legs(first, donors);
+            return Ok(());
+        }
         let layout = self.pp_spec(role);
         // A survivor reloads locally only from a confirmed checkpoint of this exact stage of
         // this layout; a re-split (shrink or restore) stage falls back to the remote loader.
@@ -1206,10 +1267,11 @@ impl Driver {
 
     pub(super) fn pp_next_external(&self) -> Option<Time> {
         if !self.pp.loads.is_empty()
-            || !self.pp.activations.is_empty()
+            || self.pp_activation_due()
             || !self.pp.drains.is_empty()
             || !self.pp.action_results.is_empty()
             || self.engine.pp_batch_pending()
+            || self.pp_txn_due()
         {
             return Some(self.now);
         }
@@ -1221,6 +1283,16 @@ impl Driver {
         }
     }
 
+    /// A queued activation `pp_start` can act on now. A re-shard target waits (not due) until
+    /// every target of its transaction has one; without `pp_spotserve` no group is `txn`.
+    fn pp_activation_due(&self) -> bool {
+        let txn = |k: &ExecutionKey| self.pp.groups.get(&k.replica).is_some_and(|g| g.txn);
+        self.pp.activations.keys().any(|k| !txn(k))
+            || self.pp.txn.as_ref().is_some_and(|t| {
+                t.staging && !t.keys.is_empty() && t.keys.iter().all(|k| self.pp.activations.contains_key(k))
+            })
+    }
+
     pub(super) fn pp_start(&mut self) -> Result<(), String> {
         // A deferred action during a timer can queue detection after the
         // dispatch phase of process_external. Settle that work first.
@@ -1228,6 +1300,9 @@ impl Driver {
             || !self.pp.drains.is_empty()
             || !self.pp.action_results.is_empty()
         {
+            return Ok(());
+        }
+        if self.pp_txn_step()? {
             return Ok(());
         }
         while let Some(intent) = self.pp.loads.pop_first() {
@@ -1241,7 +1316,18 @@ impl Driver {
                 return Ok(());
             }
         }
-        if let Some((key, worker)) = self.pp.activations.pop_first() {
+        if self.pp_txn_publish()? {
+            return Ok(());
+        }
+        // Re-shard targets publish together (above); others activate one at a time.
+        let next = self
+            .pp
+            .activations
+            .iter()
+            .find(|(k, _)| !self.pp.groups.get(&k.replica).is_some_and(|g| g.txn))
+            .map(|(&k, &w)| (k, w));
+        if let Some((key, worker)) = next {
+            self.pp.activations.remove(&key);
             if self.pp_current(key) && self.pp.groups[&key.replica].worker == Some(worker) {
                 let group = &self.pp.groups[&key.replica];
                 if group.slots.iter().all(|s| {
@@ -1273,9 +1359,11 @@ impl Driver {
         group.slots.fill(RepairSlot::default());
         self.replicas[key.replica.0].view.state = ReplicaState::Serving;
         self.pp.epochs.get_mut(&group.role).unwrap().0 += 1;
-        for &id in &ids {
+        let layout = self.pp.groups[&key.replica].layout;
+        for (slot, &id) in ids.iter().enumerate() {
             self.pp.reservations.remove(&id);
             let inst = self.insts.get_mut(&id).unwrap();
+            inst.pp_resident = Some((layout, slot));
             if inst.standby {
                 inst.standby = false;
                 inst.promote_applied_s = Some(self.now);
@@ -1743,6 +1831,7 @@ impl Driver {
                 self.pp_schedule_retry(member, retry_at);
             }
         }
+        self.pp_txn_check_abort();
     }
 
     fn pp_queue_detection(

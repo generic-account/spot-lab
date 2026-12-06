@@ -108,6 +108,19 @@ pub struct PpActionId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PpRoleTxnId(pub u64);
 
+/// One stage of a prevalidated PP layout (pp.md §6.5, SpotServe-style re-shard inputs): its
+/// decoder layer count and resident weight bytes per member (all TP ranks). `embed_bytes` (stage
+/// 0) and `head_bytes` (the last stage) are the parts of `weight_bytes` that are the embedding
+/// and the lm_head; the rest is the stage's decoder layers, split evenly. Embedding, each decoder
+/// layer and lm_head are the stable byte units a re-shard retains, copies or reloads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PpStageInfo {
+    pub layers: u32,
+    pub weight_bytes: u64,
+    pub embed_bytes: u64,
+    pub head_bytes: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlotOccupancy {
     Vacant,

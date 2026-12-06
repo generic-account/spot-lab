@@ -210,7 +210,10 @@ fn build_driver_with(
     );
     let wsrc = cfg.network.weight_source();
     let aggregate = gbps_to_bytes(wsrc.aggregate_gbps.gbps()) * eff;
-    let migrates = crate::policy::migrates(cfg.policy_name()?);
+    // SPOTLAB: PP recovery (b). A re-sharding aggregated candidate moves KV between nodes too:
+    // its NICs name a migration protocol as a migrating candidate's do (the PP fabric path).
+    let reshards = crate::policy::reshards(cfg.policy_name()?);
+    let migrates = crate::policy::migrates(cfg.policy_name()?) || reshards;
     let mut handoff = handoff_net(&cfg.network.handoff_protocol, &plans, eff, migrates)?;
     warnings.extend(handoff.warnings.iter().cloned());
     // SPOTLAB: patch 7. Flow sharing; `handoff_flow_cap = "protocol"` (default) keeps the
@@ -396,6 +399,57 @@ fn build_driver_with(
                     .collect::<Result<Vec<_>, String>>()?,
                 None => Vec::new(),
             };
+            // SPOTLAB: PP recovery (b). The re-shard reads every layout's stage layers and
+            // weights, and the per-member usable HBM for its staging check.
+            let reshard = match &pp_layout {
+                Some((planned, narrower)) if reshards => {
+                    // Review fix: no validated stage mapping for replicated KV heads yet (their
+                    // physical footprint is `kv_head_copies` × the logical bytes staged).
+                    if let Some(l) = std::iter::once(planned).chain(narrower.iter().map(|n| &n.0)).find(|l| l.kv_head_copies > 1) {
+                        return Err(format!(
+                            "role {role}: pp_spotserve does not support replicated KV heads \
+                             ({} copies per head at TP {}); no validated re-shard mapping yet",
+                            l.kv_head_copies, l.tp
+                        ));
+                    }
+                    let embed = planned.embed_bytes.round() as u64;
+                    let info = |l: &PpLayout| {
+                        (0..l.stages.len())
+                            .map(|s| spotlab_core::PpStageInfo {
+                                layers: l.stages[s].layers(),
+                                weight_bytes: l.stage_weight_bytes(s),
+                                embed_bytes: if l.stages[s].embedding { embed } else { 0 },
+                                head_bytes: if l.stages[s].lm_head { embed } else { 0 },
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let mut stages_by = BTreeMap::new();
+                    let mut kv_capacity = BTreeMap::new();
+                    stages_by.insert(spotlab_core::LayoutId(k as u64), info(planned));
+                    kv_capacity.insert(spotlab_core::LayoutId(k as u64), planned.kv_cache_capacity);
+                    for (l, _, _) in narrower {
+                        let id = spotlab_core::LayoutId(100 * l.stages.len() as u64 + k as u64);
+                        stages_by.insert(id, info(l));
+                        kv_capacity.insert(id, l.kv_cache_capacity);
+                    }
+                    let usable = (planned.usable_bytes_per_gpu - planned.workspace_bytes as f64).max(0.0);
+                    // Review fix: the per-flow cap of this role's transport alone (not resolved
+                    // across both P/D roles).
+                    let flow_cap = if cfg.network.protocol_flow_cap()? {
+                        handoff_net(&cfg.network.handoff_protocol, &plans[k..=k], eff, true)?.cap
+                    } else {
+                        None
+                    };
+                    Some(crate::driver::PpReshardSpec {
+                        init_s: cfg.policy.spotserve_init_s.or(cfg.policy.pp_restart_s).unwrap_or(60.0),
+                        stages: stages_by,
+                        member_capacity_bytes: Some((usable * f64::from(planned.tp)).floor() as u64),
+                        kv_capacity,
+                        flow_cap_bytes_per_s: flow_cap,
+                    })
+                }
+                _ => None,
+            };
             let pp_layout = pp_layout.as_ref().map(|(l, _)| l);
             pp_stage_layers.push(pp_layout.map(|l| {
                 l.stages.iter().map(|s| s.end_layer - s.first_layer).collect()
@@ -416,6 +470,7 @@ fn build_driver_with(
                 deserialize_bytes_per_s: deser_rate,
                 retain_checkpoints: cfg.network.loader == "download_then_deser",
                 shrinks,
+                reshard,
             })
         } else {
             pp_stage_layers.push(None);
@@ -1024,10 +1079,10 @@ fn pp_shrink_setup(
     if table.shrink.is_empty() {
         return Ok(Vec::new());
     }
-    if !crate::policy::shrinks(cfg.policy_name()?) {
+    if !crate::policy::reads_narrower_layouts(cfg.policy_name()?) {
         return Err(format!(
             "role {role}: [[roles.{role}.pp.shrink]] layouts need a shrink-capable policy \
-             (pp_shrink_restart)"
+             (pp_shrink_restart or pp_spotserve)"
         ));
     }
     let pl = &sched.pipeline;

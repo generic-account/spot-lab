@@ -486,6 +486,28 @@ def test_shrink_candidate_id_hashes_the_written_pp_table(tmp_path):
     assert n_shrink, "no candidate carried shrink layouts"
 
 
+def test_spotserve_policy_reads_narrower_layouts_and_init_s(tmp_path):
+    """pp_spotserve (pp.md §6.5 option (b)): its candidates carry the same prevalidated narrower
+    layouts as pp_shrink_restart (the re-shard's candidate layouts), take spotserve_init_s but no
+    shrink parameters, and their keys hash the written PP table as spotlab-run does."""
+    p = pp_spec(tmp_path, agg(policy='["pp_spotserve"]',
+                              extra='spotserve_init_s = [0, 45]\npp_shrink_grace_s = [30]'))
+    P.plan(p, opts(tmp_path / "o"))
+    lines = [json.loads(l) for l in (tmp_path / "o/plan.jsonl").read_text().splitlines()]
+    seen = set()
+    for l in lines:
+        cfg = tomllib.loads((tmp_path / "o" / l["toml"]).read_text())
+        assert cfg["candidate"]["policy"] == "pp_spotserve"
+        width = cfg["candidate"]["aggregated"]["pp"]
+        lay = cfg["roles"]["aggregated"]["pp"]
+        pol = cfg["policy"]
+        assert "pp_shrink_grace_s" not in pol and isinstance(pol["spotserve_init_s"], float)
+        assert [len(s["stage_layers"]) for s in lay.get("shrink", [])] == ([3] if width == 4 else [])
+        assert l["meta"]["candidate_key"] == _rust_candidate_id(cfg)
+        seen.add((width, pol["spotserve_init_s"]))
+    assert seen == {(w, s) for w in (3, 4) for s in (0.0, 45.0)}
+
+
 def test_shrink_candidate_id_matches_spotlab_run(tmp_path):
     """End to end: spotlab-run's manifest `candidate_id` of a shrink candidate is the planner key."""
     import subprocess
@@ -949,3 +971,22 @@ def test_detect_s_axis_needs_a_legacy_role(tmp_path):
     assert {det(c) for c in pp3 if c.feasible} == {0.0}
     assert all((why in c.reasons) == (det(c) == 5.0) for c in pp3)
     assert not any(why in c.reasons for c in legacy)
+
+
+def test_spotserve_needs_a_pp_role_and_unreplicated_kv_heads():
+    """Review fix: pp_spotserve on a run without a PP role is rejected (the Rust config refuses
+    it), and so is a PP role with replicated KV heads (the Rust build has no validated re-shard
+    mapping for them)."""
+    from types import SimpleNamespace as NS
+
+    from tools.planner.plan.candidates import pp_policy_reasons
+
+    pol = {"policy": "pp_spotserve"}
+    legacy = {"aggregated": NS(is_pp=False)}
+    assert pp_policy_reasons(pol, legacy) == ["policy:pp_spotserve_without_pp_role"]
+    assert pp_policy_reasons({"policy": "vllm_restart"}, legacy) == []
+    pp = {"aggregated": NS(is_pp=True)}
+    res = lambda copies: {"aggregated": NS(pp=NS(kv_head_copies=copies))}
+    assert pp_policy_reasons(pol, pp, res(1)) == []
+    assert pp_policy_reasons(pol, pp, res(2)) == ["aggregated:pp_spotserve_replicated_kv_heads"]
+    assert pp_policy_reasons({"policy": "pp_shrink_restart"}, pp, res(2)) == []

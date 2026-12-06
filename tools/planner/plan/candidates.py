@@ -18,7 +18,7 @@ from ..ids import canonical_json, id_of
 from ..layout import MarketCounts
 from ..legacy_pricing import legacy_ineligibility, read_provider
 from .common import (DETECT_PARAMS, MIGRATION_MODES, MIGRATION_PARAMS, OPF_PARAMS, POLICY_PARAMS, PP_PARAMS, PP_POLICIES,
-                     PP_RELOAD, PP_RESTORE, SHRINK_PARAMS, SHRINK_POLICIES,
+                     NARROWER_LAYOUT_POLICIES, PP_RELOAD, PP_RESTORE, SHRINK_PARAMS, SPOTSERVE_PARAMS,
                      Options, PlanError, REPLACE_AT, REPLACE_AT_POLICIES, _as_list, resolve)
 
 
@@ -203,7 +203,7 @@ def _migration_axes(search: dict, roles: List[str], params=MIGRATION_PARAMS) -> 
         axes[k] = ["inf" if v == "inf" or (isinstance(v, float) and math.isinf(v)) else
                    float(v) if k in ("migration_setup_s", "safety_s", "p_finish", "replan_s", "lambda", *OPF_PARAMS[1:-1],
                                      "pp_detect_s", "pp_restart_s", "pp_local_reload_gbps",
-                                     "pp_shrink_grace_s", "detect_s") else v
+                                     "pp_shrink_grace_s", "spotserve_init_s", "detect_s") else v
                    for v in vals]
     return axes
 
@@ -211,7 +211,8 @@ def _migration_axes(search: dict, roles: List[str], params=MIGRATION_PARAMS) -> 
 def _policy_tables(search: dict, roles: List[str], *, availability: bool = False) -> List[dict]:
     """Expand each policy over only the candidate-level axes it reads."""
     ras = _replace_ats(search, roles)
-    axes = _migration_axes(search, roles, MIGRATION_PARAMS + OPF_PARAMS + PP_PARAMS + SHRINK_PARAMS + DETECT_PARAMS)
+    axes = _migration_axes(search, roles, MIGRATION_PARAMS + OPF_PARAMS + PP_PARAMS + SHRINK_PARAMS + SPOTSERVE_PARAMS
+                           + DETECT_PARAMS)
     opf_enabled = availability or any(k in axes for k in OPF_PARAMS)
     out = []
     for pol in _policies(search, roles):
@@ -230,12 +231,22 @@ def _policy_tables(search: dict, roles: List[str], *, availability: bool = False
     return out
 
 
-def pp_policy_reasons(pol: dict, rcs: Dict[str, RoleChoice]) -> List[str]:
-    """Candidate-level PP engine/policy rules (Rust RunConfig::validate_engines): a configured
-    PP role needs a PP-capable policy (vllm_restart); PP restart parameters need a PP role."""
+def pp_policy_reasons(pol: dict, rcs: Dict[str, RoleChoice],
+                      results: Optional[Dict[str, RoleResult]] = None) -> List[str]:
+    """Candidate-level PP engine/policy rules (Rust RunConfig::validate_engines and build): a
+    configured PP role needs a PP-capable policy (vllm_restart); PP restart parameters need a PP
+    role; pp_spotserve needs a PP role and (Rust build) no replicated KV heads."""
     out = [f"{r}:pp_policy:{pol['policy']}" for r, rc in rcs.items()
            if rc.is_pp and pol["policy"] not in PP_POLICIES]
-    if not any(rc.is_pp for rc in rcs.values()) and set(pol.get("policy_params") or {}) & set(PP_PARAMS + SHRINK_PARAMS):
+    if pol["policy"] == "pp_spotserve":
+        if not any(rc.is_pp for rc in rcs.values()):
+            out.append("policy:pp_spotserve_without_pp_role")
+        # pp.md §9: no validated re-shard mapping for replicated KV heads (narrower layouts
+        # share the planned TP, hence its copy count).
+        out += [f"{r}:pp_spotserve_replicated_kv_heads" for r, rc in rcs.items()
+                if rc.is_pp and results is not None and r in results and results[r].pp is not None
+                and results[r].pp.kv_head_copies > 1]
+    if not any(rc.is_pp for rc in rcs.values()) and set(pol.get("policy_params") or {}) & set(PP_PARAMS + SHRINK_PARAMS + SPOTSERVE_PARAMS):
         out.append("policy:pp_params_without_pp_role")
     # detect_s applies to legacy roles only (arch §8.9)
     if all(rc.is_pp for rc in rcs.values()) and "detect_s" in (pol.get("policy_params") or {}):
@@ -263,7 +274,7 @@ def _id_table(table: dict, roles: Dict[str, RoleChoice], results: Optional[Dict[
     spec = {r: rc.spec for r, rc in roles.items() if rc.spec != "off"}
     if spec:
         cand["spec"] = spec
-    shrink = table.get("policy") in SHRINK_POLICIES
+    shrink = table.get("policy") in NARROWER_LAYOUT_POLICIES
     pp = {r: {"pp": results[r].pp.run_table(shrink)} for r, rc in roles.items()
           if rc.is_pp and results is not None and r in results and results[r].pp is not None}
     if "policy_params" in table:
@@ -456,7 +467,7 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
         ex = {"variant": first.variant, "scheduler_profile": first.scheduler_profile or VLLM_DEFAULT,
               **{f"{r}_shape_key": sh.key for r, sh in shs.items()}, **extra}
         for pol in policies:
-            pr = pp_policy_reasons(pol, rcs)
+            pr = pp_policy_reasons(pol, rcs, rr)
             table = dict(pol, **cx)
             for r, rc in rcs.items():
                 table[r] = rc.table()
