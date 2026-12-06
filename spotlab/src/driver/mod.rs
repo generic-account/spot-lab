@@ -48,6 +48,7 @@ pub mod doubles;
 pub mod instances;
 pub mod observe;
 pub mod outputs;
+pub mod readout;
 mod passes;
 mod pp;
 pub mod record;

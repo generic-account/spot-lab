@@ -1,5 +1,8 @@
 //! Contract types of the unified KV transport (docs/design/convergence.md §2c).
 //!
+//! Not wired in yet: the engine still uses the connector enum in `simulation/engine/pd.rs`,
+//! which this one replaces when the connector becomes configuration.
+//!
 //! The transfer contract itself is [`super::KvTransferKind`], [`super::KvTransferSpec`] and
 //! [`super::KvLeg`] (`graph.rs`): a single-flow transfer is the one-leg case.
 

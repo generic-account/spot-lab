@@ -6,8 +6,8 @@ pub mod policy;
 pub mod scheduler;
 
 pub use batch_types::{
-    BatchEntry, EntryOutcome, EntrySpec, FormOptions, FormedBatch, InflightState, ReqKey,
-    RetiredBatch, SpecCommit,
+    BatchEntry, EntryOutcome, EntrySpec, FormOptions, FormedBatch, InflightState, ReqKey, RetiredBatch,
+    SpecCommit,
 };
 pub use decision::{ScheduleDecision, ScheduledSeq};
 pub use policy::SchedulingPolicy;

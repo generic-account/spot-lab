@@ -33,9 +33,6 @@ pub use pp_stage::{
     PpBatchRecord, PpComputeRecord, PpHopRecord, PpPoolMeta, PpRequestRecord, PpTiming, PpTrace, StageSplit,
 };
 use pp_stage::{PpPipe, PpStart};
-// Convergence (docs/design/convergence.md §2b): the unified batch pipe's contract types.
-mod pipe;
-pub use pipe::{PassEventStats, PipeConfig, QueueMode, StageTiming, Timeline};
 // SPOTLAB: PP package 4 (docs/design/pp.md §6.3).
 mod pd;
 pub use pd::HandoffConnector;
@@ -1144,6 +1141,17 @@ pub struct PassStageTimes {
     pub hops: Vec<(f64, f64)>,
     /// Bytes of each hop across the TP slices.
     pub wire_bytes: u64,
+}
+
+/// Perf-gate counters of the batch pipe (docs/design/convergence.md §2b): at `P = 1` with no
+/// spin, `pass_events <= passes_retired`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PassEventStats {
+    /// Engine events popped for batch execution (`BatchRetire`, `StageDone`, `HopDone`).
+    /// `WorkerWake` events are not counted.
+    pub pass_events: u64,
+    /// Non-empty batches retired.
+    pub passes_retired: u64,
 }
 
 /// Old name of [`PassStageTimes`].

@@ -16,13 +16,8 @@ use super::*;
 mod reshard;
 pub(super) use reshard::{SsStats, SsTxn};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PpReload {
-    RemoteAll,
-    #[default]
-    LocalSurvivors,
-}
+/// Old name of [`ReloadMode`](super::readout::ReloadMode).
+pub use super::readout::ReloadMode as PpReload;
 
 /// SPOTLAB: PP package 3. When set (a file path), `spotlab-run` records the stage-event
 /// trace of every pipelined PP worker and writes it there as JSONL (debug and the pp.md §8.3
