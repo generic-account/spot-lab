@@ -1,7 +1,10 @@
 """PP validation ladder checks (docs/design/pp-exp1.md §7; specs experiments/pp_ladder/).
 
 Closed forms (sync V1 runner, Q = P, stage times τ_s(b) summing to the AISim step time T(b);
-pp.md §3.2, §8 item 4). The split is the one spotlab-run resolved and recorded in the run's
+pp.md §3.2, §8 item 4). They hold unchanged under the async V2 runner (pp.md §3.3 A8): a request's
+next decode waits at stage 0 for its own previous step (the sampled-token ring), so lone TTFT/TPOT
+are the same, and the saturated bound is per batch of the measured rows; the runner label comes
+from the manifest (`analysis.pp_exp.manifest_runner`). The split is the one spotlab-run resolved and recorded in the run's
 ``manifest.json`` (`analysis.pp_exp.manifest_stage_split`). Per-stage: τ_s = (n_s/L)·(T − E) + e_s
 with the manifest's stage layers n_s and extras e_s (AISim embedding on stage 0 and lm_head on the
 last stage; injected or zero for analytic / roofline runs), E = Σ e_s, and τ_s = T·e_s/E when
