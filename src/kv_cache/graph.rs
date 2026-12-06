@@ -3242,6 +3242,12 @@ impl MemoryGraph {
     }
 
     /// The nodes of `w`'s members in stage order (one for a PP1 worker).
+    /// SPOTLAB: PP package 4 (review r3). How many member nodes `w` runs on
+    /// (its actual width: a worker restarted smaller has fewer).
+    pub fn kv_member_count(&self, w: WorkerId) -> usize {
+        self.pp_members.get(&w).map_or(1, Vec::len)
+    }
+
     fn kv_member_nodes(&self, w: WorkerId) -> Vec<usize> {
         match self.pp_members.get(&w) {
             Some(nodes) => nodes.clone(),

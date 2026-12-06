@@ -990,7 +990,7 @@ def pd_fixtures() -> list[dict]:
     add("pd_overlap_p3", _fx(P=3, cap=512, tau=0.02,
                              arrivals=[_a(f"r{i}", 0.005 * i, 4096, output=2) for i in range(4)]))
     # Prefix skip: x1 shares the first half of x0's blocks (resident after x0 landed); x2 shares
-    # all of them, sends nothing and lands at its retirement.
+    # all of them but still sends its last block (vLLM's local hit stops at num_tokens − 1).
     add("pd_prefix_skip_p2", _fx(P=2, cap=128, tau=0.1, arrivals=[
         _a("x0", 0.0, 512, output=2, prefix={"id": "x", "len": 512}),
         _a("x1", 5.0, 512, output=2, prefix={"id": "x", "len": 256}),

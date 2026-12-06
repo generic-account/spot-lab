@@ -161,7 +161,7 @@ REQUESTS = [
     Col("output_tokens", "u32", False, "tokens", "target output tokens"),
     Col("delivered_tokens", "u32", False, "tokens", "delivered output tokens (completions + failure progress)"),
     Col("cached_tokens", "list<u32>", False, "tokens", "prefix-cache hit per completed or failed attempt, in order (re-routed, timed-out, censored and rejected attempts add none)"),
-    Col("decode_cached_tokens", "u32", True, "tokens", "P/D: prompt tokens resident on the decoder at hand-off; null otherwise or if not completed"),
+    Col("decode_cached_tokens", "u32", True, "tokens", "P/D: prompt tokens resident on the decoder at hand-off (not sent); under NIXL (PP prefill) capped at `known − 1`, block-aligned, as vLLM's local hit; null otherwise or if not completed"),
     Col("ttft_s", "f32", True, "s", "first committed token − release; null before a first token and for rejected"),
     Col("tpot_s", "f32", True, "s", "(last − first commit) / (committed − 1); completed requests with > 1 token only"),
     Col("max_gap_s", "f32", True, "s", "largest gap between consecutive commits (across kills); null before a first token and for rejected"),

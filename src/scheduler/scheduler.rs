@@ -813,6 +813,9 @@ impl Scheduler {
                         computed + tokens_to_schedule,
                         computed,
                     ) {
+                        if self.release_handoff_pins_when_stuck() {
+                            continue;
+                        }
                         break;
                     }
                     let mut request = self.waiting.remove(selected_idx).unwrap();
@@ -946,6 +949,9 @@ impl Scheduler {
                         {
                             continue;
                         }
+                        if self.release_handoff_pins_when_stuck() {
+                            continue;
+                        }
                         break;
                     }
                     let mut request = self.waiting.remove(selected_idx).unwrap();
@@ -1062,6 +1068,9 @@ impl Scheduler {
                         && self.pending_transfers.is_empty()
                         && self.release_waiting_kv(selected_idx, need)
                     {
+                        continue;
+                    }
+                    if self.release_handoff_pins_when_stuck() {
                         continue;
                     }
                     break; // Can't fit, stop scheduling new requests
@@ -1493,6 +1502,8 @@ impl Scheduler {
         );
         if needed > self.kv_cache_manager.total_blocks() || self.pp_refuses_prompt(&request) {
             request.rejected = true;
+            // Review r3: a refused hand-off's hold goes with it.
+            self.release_handoff_pin(&request.request_id);
             self.rejected.push(request);
             return;
         }
@@ -1961,6 +1972,7 @@ impl Scheduler {
             self.kv_cache_manager.cancel_staging(request_id);
             self.pending_storage.remove(i)
         } else if let Some(i) = self.rejected.iter().position(is) {
+            self.release_handoff_pin(request_id);
             return Some(self.rejected.remove(i));
         } else {
             return None;
@@ -1987,12 +1999,30 @@ impl Scheduler {
             1,
         );
         pin.prompt_block_hashes = req.prompt_block_hashes.clone();
-        if self.kv_cache_manager.allocate_blocks_sharing(&mut pin, tokens, tokens).is_none() {
+        // Review r3: by reference only (no aux blocks, no hit recorded).
+        if !self.kv_cache_manager.hold_resident_prefix(&mut pin, tokens) {
             return false;
         }
         pin.num_computed_tokens = tokens;
         if let Some(mut old) = self.handoff_pins.insert(req.request_id.clone(), pin) {
             self.kv_cache_manager.free_request(&mut old);
+        }
+        true
+    }
+
+    /// SPOTLAB: PP package 4 (review r3). The waiting head cannot fit, and
+    /// nothing runs or promotes, so no block frees itself: the hand-off
+    /// holds give way (all of them), as the tier promotions' do. A hand-off
+    /// whose skipped prefix is then evicted recomputes it on landing
+    /// (labeled approximation; vLLM allocates before the pull instead).
+    /// Returns whether any hold went.
+    fn release_handoff_pins_when_stuck(&mut self) -> bool {
+        if !self.running.is_empty() || !self.pending_transfers.is_empty() || self.handoff_pins.is_empty() {
+            return false;
+        }
+        let ids: Vec<String> = self.handoff_pins.keys().cloned().collect();
+        for id in ids {
+            self.release_handoff_pin(&id);
         }
         true
     }
@@ -3831,5 +3861,57 @@ mod tests {
         // Block-aligned known length (32): the final token is excluded, so
         // only block 0 hits and block 1 (16 positions) is recomputed.
         assert_eq!(legacy_readmit_after(16), sh(&[("a", 16, 16)]));
+    }
+
+    /// Review r3 (FCFS deadlock): B's hand-off holds a cached block that A,
+    /// delivered at the queue head, needs (A's context is the whole pool).
+    /// Nothing runs, so no block frees itself: the hold gives way and A is
+    /// admitted; B's later landing recomputes what was evicted.
+    #[test]
+    fn a_handoff_hold_gives_way_to_a_stuck_queue_head() {
+        let config = Config::test_default();
+        let bs = config.scheduler.block_size;
+        let per_block = config.model.kv_storage_bytes(bs);
+        let kv = kv_manager(&config, 8 * per_block, true);
+        let mut s = scheduler_from(config, kv);
+        // Block [7] cached (free, unreferenced).
+        let mut c = create_test_request("c", 2 * bs, 1);
+        c.prompt_block_hashes = vec![7, 9];
+        s.kv_cache_manager_mut().allocate_blocks(&mut c, 2 * bs).unwrap();
+        s.kv_cache_manager_mut().free_request(&mut c);
+        let mut b = create_test_request("b", 2 * bs, 1);
+        b.prompt_block_hashes = vec![7, 8];
+        assert!(s.pin_handoff_prefix(&b, bs));
+        // A: delivered (context resident elsewhere), all 8 blocks.
+        let mut a = create_test_request("a", 8 * bs, 1);
+        a.prompt_block_hashes = (100..108).collect();
+        a.num_computed_tokens = 8 * bs - 1;
+        s.add_request_at(a, 0.0);
+        let d = s.schedule(0.0);
+        assert_eq!(d.batch.len(), 1, "A is admitted");
+        assert!(!s.release_handoff_pin("b"), "B's hold went");
+    }
+
+    /// Review r3: a hand-off refused at the decoder (context over capacity)
+    /// lets go of its hold.
+    #[test]
+    fn a_refused_handoff_lets_go_of_its_hold() {
+        let config = Config::test_default();
+        let bs = config.scheduler.block_size;
+        let per_block = config.model.kv_storage_bytes(bs);
+        let kv = kv_manager(&config, 8 * per_block, true);
+        let mut s = scheduler_from(config, kv);
+        let mut c = create_test_request("c", 2 * bs, 1);
+        c.prompt_block_hashes = vec![7, 9];
+        s.kv_cache_manager_mut().allocate_blocks(&mut c, 2 * bs).unwrap();
+        s.kv_cache_manager_mut().free_request(&mut c);
+        let mut b = create_test_request("b", 20 * bs, 1);
+        b.prompt_block_hashes = vec![7];
+        assert!(s.pin_handoff_prefix(&b, bs));
+        let total = s.kv_cache_manager().total_blocks();
+        assert!(s.kv_cache_manager().num_free_blocks() < total);
+        s.add_request_at(b, 0.0);
+        assert_eq!(s.kv_cache_manager().num_free_blocks(), total);
+        assert!(!s.release_handoff_pin("b"));
     }
 }
