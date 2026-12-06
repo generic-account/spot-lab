@@ -20,13 +20,19 @@ use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use parquet::schema::types::ColumnPath;
 use serde_json::{json, Value};
-use spotlab_core::{Bill, InstanceId, PpFailureCause, ReplicaState};
+use spotlab_core::{Bill, InstanceId, LossCause, ReplicaState, Role, Time};
 
 use super::buffer::{LReq, Status};
 use super::observe::{bin_slice, Level, ROLE_NAMES};
 use super::record::{metrics, recovery_path, slo_mask, status_str};
+use super::readout::{ReplicaEventRec, RoleDetectStats, RoleReplicaSummary, RuntimeReadout};
 use super::{Driver, Workload};
 
+// TEMPORARY (WP7): `Driver::readout()` until the driver lead implements `RuntimeReadout`.
+#[path = "readout_shim.rs"]
+mod readout_shim;
+
+pub const OUTPUTS_SCHEMA: &str = "outputs.v3";
 pub const INSTANCE_EVENTS_FILTER: &str = "used_pools.v2";
 pub const COST_ATTRIBUTION: &str = "final_bill_split.v1";
 
@@ -752,6 +758,8 @@ impl Driver {
         t.f64("t_lo", rows.iter().map(|r| r.0).collect());
         t.f64("t_hi", rows.iter().map(|r| r.1).collect());
         t.u32("worker", rows.iter().map(|r| r.2.worker).collect());
+        t.u64("replica_id", rows.iter().map(|r| r.2.replica_id).collect());
+        t.u16("member_slot", rows.iter().map(|r| r.2.slot).collect());
         t.u64("instance", rows.iter().map(|r| r.2.instance.0).collect());
         t.dict("role", rows.iter().map(|r| ROLE_NAMES[r.2.role]).collect());
         t.dict("state", rows.iter().map(|r| r.2.state).collect());
@@ -804,44 +812,6 @@ impl Driver {
 
     /// Writes the level's tables and `outputs.json` (last) into `dir` (schemas §6.7.1).
     /// `spotlab` is the producing build's sha (`SPOTLAB_GIT_SHA`).
-    fn pp_replica_events_table(&self) -> Result<Table, String> {
-        let events = &self.pp.events;
-        let mut table = Table::default();
-        table.f64("t_s", events.iter().map(|e| e.time).collect());
-        table.u64("seq", (0..events.len() as u64).collect());
-        table.dict("role", events.iter().map(|e| e.role.as_str()).collect());
-        table.u64("replica_id", events.iter().map(|e| e.key.replica.0 as u64).collect());
-        table.u64("generation", events.iter().map(|e| e.key.generation).collect());
-        table.u64("layout_id", events.iter().map(|e| e.layout.0).collect());
-        table.dict("transition", events.iter().map(|e| e.transition).collect());
-        table.dict("state", events.iter().map(|e| match e.state {
-            ReplicaState::Serving => "serving",
-            ReplicaState::Orphaned => "orphaned",
-            ReplicaState::Reconfiguring => "reconfiguring",
-        }).collect());
-        table.u32("p", events.iter().map(|e| e.width as u32).collect());
-        table.u32n("worker", events.iter().map(|e| e.worker.map(|w| w.0)).collect());
-        table.list_u64("member_ids", false, events.iter()
-            .map(|e| e.members.iter().map(|m| Some(m.0)).collect()).collect());
-        let mut instances = Vec::with_capacity(events.len());
-        let mut pool_events = Vec::with_capacity(events.len());
-        let mut failures = Vec::with_capacity(events.len());
-        for event in events {
-            if let Some(PpFailureCause::PhysicalLoss { victims, .. }) = event.failure.as_ref().map(|f| &f.cause) {
-                instances.push(victims.iter().map(|v| Some(v.instance.0)).collect());
-                pool_events.push(victims.iter().map(|v| v.event.map(|id| id.0)).collect());
-            } else {
-                instances.push(Vec::new());
-                pool_events.push(Vec::new());
-            }
-            failures.push(event.failure.as_ref().map(serde_json::to_string).transpose().map_err(|e| e.to_string())?);
-        }
-        table.list_u64("causal_instance_ids", false, instances);
-        table.list_u64("causal_event_ids", true, pool_events);
-        table.stringn("failure_json", failures.iter().map(|f| f.as_deref()).collect());
-        Ok(table)
-    }
-
     pub fn write_outputs(&self, dir: &Path, spotlab: &str) -> Result<(), String> {
         let level = self.obs.level;
         let sessions = matches!(self.workload, Workload::Sessions(_));
@@ -856,7 +826,7 @@ impl Driver {
         put("ts_fleet.parquet", "ts_fleet.v1", self.ts_fleet_table(&masks))?;
         put("ts_role.parquet", "ts_role.v1", self.ts_role_table())?;
         if level >= Level::Standard {
-            put("ts_replica.parquet", "ts_replica.v1", self.ts_replica_table())?;
+            put("ts_replica.parquet", "ts_replica.v2", self.ts_replica_table())?;
             put("requests.parquet", "requests.v3", self.requests_table()?)?;
             if sessions {
                 put("sessions.parquet", "sessions.v2", self.sessions_table()?)?;
@@ -865,10 +835,7 @@ impl Driver {
         if level == Level::Full {
             put("flows.parquet", "flows.v2", self.flows_table()?)?;
         }
-        let pp = !self.pp.epochs.is_empty();
-        if pp {
-            put("pp_replica_events.parquet", "pp_replica_events.v1", self.pp_replica_events_table()?)?;
-        }
+        put("replica_events.parquet", "replica_events.v1", replica_events_table(&self.readout())?)?;
         // Per-pass tables (schemas §6.7.9): streamed during the run, closed at its end.
         for (name, entry) in &self.pass_files {
             files.insert(name.clone(), entry.clone());
@@ -877,7 +844,7 @@ impl Driver {
         let roles: Vec<&str> = self.active_roles().iter().map(|&k| ROLE_NAMES[k]).collect();
         let slo_names: Vec<&str> = self.p.slos.iter().map(|l| l.name.as_str()).collect();
         let mut o = json!({
-            "schema": if pp { "outputs.v2" } else { "outputs.v1" }, "level": level.as_str(),
+            "schema": OUTPUTS_SCHEMA, "level": level.as_str(),
             "workload_form": if sessions { "session" } else { "request" },
             "roles": roles, "slo_names": slo_names,
             "dt_s": { "fleet": f, "role": r, "replica": rep },
@@ -894,6 +861,285 @@ impl Driver {
             o["anomalies"] = json!({ "unknown_replica": self.obs.unknown_replica });
         }
         super::record::write_json(&dir.join("outputs.json"), &o)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// replica history (outputs.v3, convergence.md §2(g)): written only through `RuntimeReadout`
+
+pub(crate) fn state_str(s: ReplicaState) -> &'static str {
+    match s {
+        ReplicaState::Serving => "serving",
+        ReplicaState::Orphaned => "orphaned",
+        ReplicaState::Reconfiguring => "reconfiguring",
+    }
+}
+
+/// `replica_events.parquet` (`replica_events.v1`): every transition of every role, in emission
+/// order (`seq`).
+pub(crate) fn replica_events_table(r: &dyn RuntimeReadout) -> Result<Table, String> {
+    let events = r.replica_events();
+    let mut t = Table::default();
+    t.f64("t_s", events.iter().map(|e| e.time).collect());
+    t.u64("seq", (0..events.len() as u64).collect());
+    t.dict("role", events.iter().map(|e| e.role.as_str()).collect());
+    t.u64("replica_id", events.iter().map(|e| e.key.replica.0 as u64).collect());
+    t.u64("generation", events.iter().map(|e| e.key.generation).collect());
+    t.u64("layout_id", events.iter().map(|e| e.layout.0).collect());
+    t.dict("transition", events.iter().map(|e| e.transition).collect());
+    t.dict("state", events.iter().map(|e| state_str(e.state)).collect());
+    t.u32("p", events.iter().map(|e| sat32(e.width as u64)).collect());
+    t.u32n("worker", events.iter().map(|e| e.worker).collect());
+    t.list_u64("member_ids", false, events.iter().map(|e| e.members.iter().map(|m| Some(m.0)).collect()).collect());
+    let mut instances = Vec::with_capacity(events.len());
+    let mut pool_events = Vec::with_capacity(events.len());
+    let mut failures = Vec::with_capacity(events.len());
+    for e in events {
+        match e.failure.as_ref().map(|f| &f.cause) {
+            Some(LossCause::PhysicalLoss { victims, .. }) => {
+                instances.push(victims.iter().map(|v| Some(v.instance.0)).collect());
+                pool_events.push(victims.iter().map(|v| v.event.map(|id| id.0)).collect());
+            }
+            _ => {
+                instances.push(Vec::new());
+                pool_events.push(Vec::new());
+            }
+        }
+        failures.push(e.failure.as_ref().map(serde_json::to_string).transpose().map_err(|e| e.to_string())?);
+    }
+    t.list_u64("causal_instance_ids", false, instances);
+    t.list_u64("causal_event_ids", true, pool_events);
+    t.stringn("failure_json", failures.iter().map(|f| f.as_deref()).collect());
+    Ok(t)
+}
+
+/// Adds `role`'s replica-seconds over `[lo, hi]` to `s`, integrating `events` (each replica in the
+/// state of its latest event until its next one, the last until `hi`): `orphaned_replica_s`,
+/// `reconfiguring_replica_s`, `serving_replica_s_by_p` (by the width served) and
+/// `degraded_replica_s` (those two plus serving below `s.planned_width`). Serving includes
+/// ordinary drain until removal.
+pub(crate) fn integrate_replica_events(events: &[ReplicaEventRec], role: Role, lo: Time, hi: Time, s: &mut RoleReplicaSummary) {
+    let mut add = |e: &ReplicaEventRec, end: Time| {
+        let dt = (end.min(hi) - e.time.max(lo)).max(0.0);
+        match e.state {
+            ReplicaState::Orphaned => s.orphaned_replica_s += dt,
+            ReplicaState::Reconfiguring => s.reconfiguring_replica_s += dt,
+            ReplicaState::Serving => *s.serving_replica_s_by_p.entry(e.width).or_default() += dt,
+        }
+    };
+    let mut last = std::collections::BTreeMap::new();
+    for e in events.iter().filter(|e| e.role == role) {
+        if let Some(prev) = last.insert(e.key.replica, e) {
+            add(prev, e.time);
+        }
+    }
+    for e in last.into_values() {
+        add(e, hi);
+    }
+    let below: f64 = s.serving_replica_s_by_p.range(..s.planned_width).map(|(_, v)| v).sum();
+    s.degraded_replica_s = s.orphaned_replica_s + s.reconfiguring_replica_s + below;
+}
+
+/// `summary.replicas`: `role -> RoleReplicaSummary` for every configured role.
+pub(crate) fn replicas_summary(r: &dyn RuntimeReadout, end: Time) -> Value {
+    Value::Object(
+        r.roles()
+            .into_iter()
+            .map(|role| (role.as_str().to_string(), serde_json::to_value(r.role_replica_summary(role, end)).expect("summary")))
+            .collect(),
+    )
+}
+
+/// `summary.detection`: present exactly when some role has `detect_s > 0`; the counters summed
+/// over roles plus `by_role` over every role.
+pub(crate) fn detection_summary(stats: &std::collections::BTreeMap<Role, RoleDetectStats>) -> Option<Value> {
+    if !stats.values().any(|s| s.detect_s > 0.0) {
+        return None;
+    }
+    let sum = |f: fn(&RoleDetectStats) -> u64| stats.values().map(f).sum::<u64>();
+    let by_role: serde_json::Map<String, Value> = stats
+        .iter()
+        .map(|(role, s)| (role.as_str().to_string(), serde_json::to_value(s).expect("stats")))
+        .collect();
+    Some(json!({
+        "deferred_kills": sum(|s| s.deferred_kills),
+        "routed_to_dead": sum(|s| s.routed_to_dead),
+        "failed_at_detect": sum(|s| s.failed_at_detect),
+        "by_role": by_role,
+    }))
+}
+
+#[cfg(test)]
+mod readout_tests {
+    //! The outputs.v3 writers against a fixture [`RuntimeReadout`] (convergence.md §2(g)).
+    use std::collections::BTreeMap;
+
+    use arrow_array::Array;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use spotlab_core::{
+        EventId, ExecutionKey, LayoutId, PhysicalLoss, PhysicalLossKind, ReplicaId, ReplicaLost,
+    };
+
+    use super::*;
+    use crate::driver::readout::{MemberRow, PipeEnd, ReloadMode};
+
+    #[derive(Default)]
+    struct Fx {
+        events: Vec<ReplicaEventRec>,
+        stats: BTreeMap<Role, RoleDetectStats>,
+        planned: BTreeMap<Role, usize>,
+    }
+
+    impl RuntimeReadout for Fx {
+        fn roles(&self) -> Vec<Role> {
+            self.planned.keys().copied().collect()
+        }
+        fn replica_events(&self) -> &[ReplicaEventRec] {
+            &self.events
+        }
+        fn role_replica_summary(&self, role: Role, end: Time) -> RoleReplicaSummary {
+            let mut s = RoleReplicaSummary { planned_width: self.planned[&role], reload: ReloadMode::LocalSurvivors, ..Default::default() };
+            integrate_replica_events(&self.events, role, 0.0, end, &mut s);
+            s
+        }
+        fn detect_stats(&self) -> BTreeMap<Role, RoleDetectStats> {
+            self.stats.clone()
+        }
+        fn replica_members(&self) -> Vec<MemberRow> {
+            Vec::new()
+        }
+        fn worker_execution(&self, _: u32) -> Option<ExecutionKey> {
+            None
+        }
+        fn worker_instance(&self, _: u32, _: PipeEnd) -> Option<InstanceId> {
+            None
+        }
+    }
+
+    fn key(r: usize, g: u64) -> ExecutionKey {
+        ExecutionKey { replica: ReplicaId(r), generation: g }
+    }
+
+    fn ev(t: f64, k: ExecutionKey, role: Role, tr: &'static str, st: ReplicaState, w: usize, worker: Option<u32>, m: &[u64]) -> ReplicaEventRec {
+        ReplicaEventRec {
+            time: t,
+            key: k,
+            role,
+            transition: tr,
+            state: st,
+            width: w,
+            layout: LayoutId(w as u64),
+            worker,
+            members: m.iter().map(|&i| InstanceId(i)).collect(),
+            failure: None,
+        }
+    }
+
+    /// A width-1 decode replica and a width-2 prefill replica that loses member 11 at t = 50 and
+    /// restarts shrunk to width 1 at t = 70.
+    fn fixture() -> Fx {
+        use ReplicaState::*;
+        let (a, b) = (Role::Prefill, Role::Decode);
+        let mut lost = ev(50.0, key(0, 0), a, "invalidated", Orphaned, 2, Some(3), &[10, 11]);
+        lost.failure = Some(ReplicaLost {
+            role: a,
+            failed_execution: Some(key(0, 0)),
+            expected_repair: Some(key(0, 1)),
+            cause: LossCause::PhysicalLoss {
+                victims: vec![PhysicalLoss { instance: InstanceId(11), event: Some(EventId(7)), kind: PhysicalLossKind::ProviderKill }],
+                head_lost: false,
+            },
+            failures: Vec::new(),
+            lead_zero: true,
+            occurred_at: 50.0,
+            detect_at: 50.0,
+        });
+        let events = vec![
+            ev(0.0, key(0, 0), a, "planned", Reconfiguring, 2, None, &[10, 11]),
+            ev(0.0, key(1, 0), b, "planned", Reconfiguring, 1, None, &[20]),
+            ev(10.0, key(0, 0), a, "attached", Reconfiguring, 2, Some(3), &[10, 11]),
+            ev(10.0, key(1, 0), b, "attached", Reconfiguring, 1, Some(4), &[20]),
+            ev(20.0, key(0, 0), a, "joined", Serving, 2, Some(3), &[10, 11]),
+            ev(20.0, key(1, 0), b, "joined", Serving, 1, Some(4), &[20]),
+            lost,
+            ev(60.0, key(0, 1), a, "attached", Reconfiguring, 1, Some(5), &[10]),
+            ev(70.0, key(0, 1), a, "joined", Serving, 1, Some(5), &[10]),
+        ];
+        Fx { events, planned: [(a, 2), (b, 1)].into(), ..Default::default() }
+    }
+
+    #[test]
+    fn replica_events_table_every_role_and_width() {
+        let fx = fixture();
+        let dir = std::env::temp_dir().join(format!("spotlab-v3-events-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("replica_events.parquet");
+        let (rows, _) = replica_events_table(&fx).unwrap().write(&path).unwrap();
+        assert_eq!(rows, 9);
+        let batch = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&path).unwrap())
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let names: Vec<_> = batch.schema().fields().iter().map(|f| f.name().clone()).collect();
+        assert_eq!(names, [
+            "t_s", "seq", "role", "replica_id", "generation", "layout_id", "transition", "state", "p",
+            "worker", "member_ids", "causal_instance_ids", "causal_event_ids", "failure_json",
+        ]);
+        let p = batch.column_by_name("p").unwrap().as_any().downcast_ref::<UInt32Array>().unwrap();
+        assert_eq!(p.values().to_vec(), [2, 1, 2, 1, 2, 1, 2, 1, 1]);
+        let fj = batch.column_by_name("failure_json").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(fj.null_count(), 8);
+        let f: Value = serde_json::from_str(fj.value(6)).unwrap();
+        assert_eq!(f["failed_execution"], json!({ "replica": 0, "generation": 0 }));
+        assert!(f["failures"].is_array() && f["lead_zero"] == json!(true), "{f}");
+        let victims = batch.column_by_name("causal_instance_ids").unwrap().as_any().downcast_ref::<ListArray>().unwrap();
+        assert_eq!(victims.value(6).as_any().downcast_ref::<UInt64Array>().unwrap().values().to_vec(), [11]);
+        assert_eq!(victims.value(0).len(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replica_summary_integrates_events_with_degraded_time() {
+        let fx = fixture();
+        let s = replicas_summary(&fx, 100.0);
+        let pre = &s["prefill"];
+        assert_eq!(pre["planned_width"], json!(2));
+        // reconfiguring [0, 20) + [60, 70); orphaned [50, 60); serving P=2 [20, 50), P=1 [70, 100).
+        assert_eq!(pre["reconfiguring_replica_s"], json!(30.0));
+        assert_eq!(pre["orphaned_replica_s"], json!(10.0));
+        assert_eq!(pre["serving_replica_s_by_p"], json!({ "1": 30.0, "2": 30.0 }));
+        assert_eq!(pre["degraded_replica_s"], json!(70.0));
+        assert_eq!(pre["reload"], json!("local_survivors"));
+        assert!(pre.get("spotserve").is_none());
+        let dec = &s["decode"];
+        assert_eq!(dec["serving_replica_s_by_p"], json!({ "1": 80.0 }));
+        assert_eq!(dec["degraded_replica_s"], json!(20.0));
+        // Clipped to the window.
+        let mut clipped = RoleReplicaSummary { planned_width: 1, ..Default::default() };
+        integrate_replica_events(&fx.events, Role::Decode, 30.0, 40.0, &mut clipped);
+        assert_eq!(clipped.serving_replica_s_by_p, [(1, 10.0)].into());
+        assert_eq!(clipped.degraded_replica_s, 0.0);
+    }
+
+    #[test]
+    fn detection_summary_present_iff_some_role_delays() {
+        let mut stats: BTreeMap<Role, RoleDetectStats> =
+            [(Role::Prefill, RoleDetectStats::default()), (Role::Decode, RoleDetectStats::default())].into();
+        assert_eq!(detection_summary(&stats), None);
+        let p = stats.get_mut(&Role::Prefill).unwrap();
+        p.detect_s = 5.0;
+        p.deferred_kills = 2;
+        p.failed_at_detect = 3;
+        stats.get_mut(&Role::Decode).unwrap().routed_to_dead = 4;
+        let d = detection_summary(&stats).unwrap();
+        assert_eq!(d["deferred_kills"], json!(2));
+        assert_eq!(d["routed_to_dead"], json!(4));
+        assert_eq!(d["failed_at_detect"], json!(3));
+        assert_eq!(d["by_role"]["decode"], json!({ "detect_s": 0.0, "deferred_kills": 0, "routed_to_dead": 4, "failed_at_detect": 0 }));
+        assert_eq!(d["by_role"]["prefill"]["detect_s"], json!(5.0));
     }
 }
 
