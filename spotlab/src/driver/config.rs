@@ -1769,6 +1769,13 @@ pub struct PolicySection {
     pub pp_reload: Option<super::PpReload>,
     #[serde(default)]
     pub pp_local_reload_gbps: Option<f64>,
+    /// `pp_shrink_restart` (pp.md §6.5): seconds after an outage is first evaluated before a
+    /// replica shrinks onto its survivors, unless its replacements boot first (default 0).
+    #[serde(default)]
+    pub pp_shrink_grace_s: Option<f64>,
+    /// `pp_shrink_restart`: how the narrower engine is replaced at `P` (`drain` | `restart`).
+    #[serde(default)]
+    pub pp_restore: Option<crate::policy::PpRestore>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -2184,10 +2191,12 @@ impl RunConfig {
                     "role {role}: overlap_schedule = true is not supported for configured PP roles"
                 ));
             }
-            if pp && (name != "vllm_restart" || r.dp_attention || self.roles.get(&role.to_string()).is_some_and(|r| r.spec.is_some())
+            if pp && (!crate::policy::supports_pp(name) || r.dp_attention || self.roles.get(&role.to_string()).is_some_and(|r| r.spec.is_some())
                 )
             {
-                return Err(format!("role {role}: PP requires vllm_restart, without DP-attention or speculation"));
+                return Err(format!(
+                    "role {role}: PP requires vllm_restart or pp_shrink_restart, without DP-attention or speculation"
+                ));
             }
             if !(0.0..=1.0).contains(&r.spot_fraction) {
                 return Err("spot_fraction must lie in [0, 1]".into());
@@ -2257,6 +2266,14 @@ impl RunConfig {
         }
         if pp_policy.pp_local_reload_gbps.is_some_and(|rate| !rate.is_finite() || rate <= 0.0) {
             return Err("[policy] pp_local_reload_gbps must be finite and positive".into());
+        }
+        if (pp_policy.pp_shrink_grace_s.is_some() || pp_policy.pp_restore.is_some())
+            && !crate::policy::shrinks(name)
+        {
+            return Err("[policy] pp_shrink_grace_s and pp_restore apply only to pp_shrink_restart".into());
+        }
+        if pp_policy.pp_shrink_grace_s.is_some_and(|s| !s.is_finite() || s < 0.0) {
+            return Err("[policy] pp_shrink_grace_s must be finite and nonnegative".into());
         }
         for a in [
             &self.runs.artifacts.requests,

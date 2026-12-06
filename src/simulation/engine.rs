@@ -276,15 +276,44 @@ struct PoolSpec {
     /// SPOTLAB: PP. Stage timing of a PP pool with P > 1, installed on every
     /// worker built from this spec (warm or reattached).
     pp_timing: Option<PpTiming>,
+    /// SPOTLAB: PP recovery (pp.md §6.5 "Restart smaller on survivors").
+    /// Prevalidated narrower layouts a worker of this pool may attach with,
+    /// keyed by stage count. Empty unless a shrink policy configured them.
+    pp_variants: Vec<PpVariant>,
+}
+
+/// SPOTLAB: PP recovery. A narrower prevalidated layout of a PP pool: a
+/// worker attached on `stages` member nodes gets this logical KV capacity
+/// and, for `stages > 1`, this stage timing (P = 1 keeps pass timing).
+#[derive(Clone, Debug)]
+pub struct PpVariant {
+    pub stages: u32,
+    pub kv_cache_capacity: u64,
+    pub timing: Option<PpTiming>,
 }
 
 impl PoolSpec {
     /// Make `w` a pipelined worker if this pool has stage timing.
     fn install_pp(&self, w: &mut Worker) {
         if let Some(t) = &self.pp_timing {
-            w.scheduler.enable_pp();
+            w.scheduler.enable_pp(t.stages);
             w.pp = Some(PpPipe::new(t.clone()));
         }
+    }
+
+    /// The spec a PP worker on `stages` member nodes is built from: this
+    /// one at the configured width, else the matching variant.
+    fn pp_width(&self, stages: u32) -> Option<PoolSpec> {
+        if self.pp == Some(stages) {
+            return Some(self.clone());
+        }
+        let v = self.pp_variants.iter().find(|v| v.stages == stages)?;
+        let mut spec = self.clone();
+        spec.pp = Some(stages);
+        spec.scheduler.kv_cache_capacity = v.kv_cache_capacity;
+        spec.pp_timing = v.timing.clone();
+        spec.pp_variants.clear();
+        Some(spec)
     }
 }
 
@@ -615,6 +644,7 @@ impl Topology {
             scheduler: scheduler_config,
             pp,
             pp_timing: None,
+            pp_variants: Vec::new(),
         };
         let workers = Self::build_pool(&spec, &model, &memory, 0)?;
         let pool = WorkerPool::new(workers, spec, &memory.lock().unwrap());
@@ -735,12 +765,14 @@ impl Topology {
             scheduler: prefill_scheduler,
             pp: prefill_pp,
             pp_timing: None,
+            pp_variants: Vec::new(),
         };
         let decode = PoolSpec {
             cluster: topology.decode.clone(),
             scheduler: decode_scheduler,
             pp: decode_pp,
             pp_timing: None,
+            pp_variants: Vec::new(),
         };
         let p_workers = Self::build_pool(&prefill, &model, &memory, 0)?;
         let p_count = p_workers.len();
@@ -811,6 +843,39 @@ impl Topology {
     /// Number of pools: one aggregated, or prefill then decode.
     pub fn num_pools(&self) -> usize {
         self.pools.len()
+    }
+
+    /// SPOTLAB: PP recovery (pp.md §6.5). Register a prevalidated narrower
+    /// layout of configured PP pool `pool`: a worker later attached on
+    /// `variant.stages` member nodes uses its KV capacity and timing.
+    pub fn with_pp_variant(mut self, pool: PoolId, variant: PpVariant) -> Result<Self, String> {
+        let p = self.pools.get_mut(pool).ok_or_else(|| format!("no pool {pool}"))?;
+        let Some(width) = p.spec.pp else {
+            return Err(format!("pool {pool} is not configured for PP"));
+        };
+        if variant.stages == 0 || variant.stages >= width
+            || p.spec.pp_variants.iter().any(|v| v.stages == variant.stages)
+        {
+            return Err(format!(
+                "pool {pool}: PP variant width {} must be unique and in [1, {width})",
+                variant.stages
+            ));
+        }
+        if variant.kv_cache_capacity == 0 {
+            return Err(format!("pool {pool}: PP variant width {} has no KV", variant.stages));
+        }
+        // `None` keeps pass timing (width 1, or a fixture pool without stage timing).
+        if let Some(t) = &variant.timing {
+            if variant.stages < 2 || t.stages != variant.stages {
+                return Err(format!(
+                    "pool {pool}: PP variant width {} has stage timing for {}",
+                    variant.stages, t.stages
+                ));
+            }
+            t.validate()?;
+        }
+        p.spec.pp_variants.push(variant);
+        Ok(self)
     }
 
     /// SPOTLAB: PP. Give configured PP pool `pool` (P > 1) its stage timing
@@ -1791,20 +1856,26 @@ impl Engine {
             let Placement::MemberNodes(nodes) = placement else {
                 return Err(format!("PP pool {pool} requires explicit member-node placement"));
             };
+            // SPOTLAB: PP recovery. A prevalidated narrower layout attaches
+            // on fewer member nodes; any other width is rejected below.
+            let width = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+            let spec = p.spec.pp_width(width);
             let worker = {
                 let mut graph = self.topology.memory.lock().unwrap();
-                graph.validate_pp_placement(pool, stages, nodes)?;
+                // An unconfigured width fails here with the configured width's message.
+                graph.validate_pp_placement(pool, if spec.is_some() { width } else { stages }, nodes)?;
+                let spec = spec.expect("validated width");
                 let mut worker = Worker::new(
-                    &p.spec.cluster,
+                    &spec.cluster,
                     self.topology.model.clone(),
-                    p.spec.scheduler.clone(),
+                    spec.scheduler.clone(),
                     None,
                     graph.num_workers(),
                     0,
                     1,
                 )?;
-                p.spec.install_pp(&mut worker);
-                graph.attach_pp_worker(&p.spec.cluster, nodes);
+                spec.install_pp(&mut worker);
+                graph.attach_pp_worker(&spec.cluster, nodes);
                 worker
             };
             return Ok(self.register_starting_workers(pool, vec![worker], None, ready_at));
@@ -2044,7 +2115,12 @@ impl Engine {
             w.scheduler
                 .pp_cancel_running(id)
                 .ok_or_else(|| format!("request {id} could not be removed"))?;
+            let asynch = w.scheduler.pp_is_async();
             self.forget_removed_id(pool, slot, id, true, true);
+            if asynch {
+                // pp.md §3.3 A8: the abort id rides the next (cleanup) step.
+                self.pp_wake(pool, slot);
+            }
             self.check_draining();
             return Ok(CancelOutcome::Removed(location));
         }
@@ -2064,6 +2140,14 @@ impl Engine {
             .scheduler
             .cancel_request(id, now)
             .ok_or_else(|| format!("request {id} could not be removed"))?;
+        if held == Held::Waiting && w.pp.is_some() {
+            // SPOTLAB: PP. Drop its async state; the abort id rides the
+            // next (cleanup) step under async V2 (pp.md §3.3 A8).
+            w.scheduler.pp_forget_cancelled(&req);
+            if w.scheduler.pp_is_async() {
+                self.pp_wake(pool, slot);
+            }
+        }
         self.forget_removed(pool, slot, &req, true, true);
         self.check_draining();
         Ok(CancelOutcome::Removed(location))
@@ -5468,6 +5552,44 @@ mod tests {
         let graph = engine.memory().lock().unwrap();
         assert_eq!(graph.member_nodes(0), Some([0, 1].as_slice()));
         assert_eq!(graph.member_nodes(worker.0 as usize), Some([2, 1].as_slice()));
+    }
+
+    /// SPOTLAB: PP recovery. A survivor restarts alone on a registered
+    /// narrower layout with that layout's KV capacity; unregistered widths
+    /// keep the configured width's rejection.
+    #[test]
+    fn pp_variant_attaches_narrower_worker_on_survivors() {
+        let (cluster, model, scheduler) = pp_fixture();
+        let full = scheduler.kv_cache_capacity;
+        let topology = Topology::aggregated_pp(cluster, model, scheduler, 2)
+            .unwrap()
+            .with_pp_variant(0, PpVariant { stages: 1, kv_cache_capacity: full / 2, timing: None })
+            .unwrap();
+        assert!(Topology::aggregated_pp(pp_fixture().0, pp_fixture().1, pp_fixture().2, 2)
+            .unwrap()
+            .with_pp_variant(0, PpVariant { stages: 2, kv_cache_capacity: 1, timing: None })
+            .is_err());
+        let mut engine = Engine::new(topology);
+        engine.kill_worker(0, WorkerId(0)).unwrap();
+        let spare = engine.reserve_node(0).unwrap();
+        let err = engine
+            .add_worker_at(0, Placement::MemberNodes(&[spare, 1, 0]), None)
+            .unwrap_err();
+        assert!(err.contains("needs 2 member nodes"), "{err}");
+        let narrow = engine.add_worker_at(0, Placement::MemberNodes(&[1]), None).unwrap();
+        assert_eq!(engine.worker_gpus(narrow), Some(2));
+        let blocks = |engine: &Engine, w: WorkerId| {
+            let (pool, slot) = engine.topology.slot_of[&w];
+            engine.topology.pools[pool].worker(slot).scheduler.kv_cache_manager().total_blocks()
+        };
+        let (pool, slot) = engine.topology.slot_of[&narrow];
+        assert!(engine.topology.pools[pool].worker(slot).pp.is_none());
+        assert_eq!(blocks(&engine, narrow), 32);
+        // The configured width still attaches after the narrow worker retires.
+        engine.kill_worker(0, narrow).unwrap();
+        let full_worker = engine.add_worker_at(0, Placement::MemberNodes(&[spare, 1]), None).unwrap();
+        assert_eq!(blocks(&engine, full_worker), 64);
+        assert_eq!(engine.worker_gpus(full_worker), Some(4));
     }
 
     #[test]

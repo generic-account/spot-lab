@@ -1,7 +1,10 @@
 """PP validation ladder checks (docs/design/pp-exp1.md §7; specs experiments/pp_ladder/).
 
 Closed forms (sync V1 runner, Q = P, stage times τ_s(b) summing to the AISim step time T(b);
-pp.md §3.2, §8 item 4). The split is the one spotlab-run resolved and recorded in the run's
+pp.md §3.2, §8 item 4). They hold unchanged under the async V2 runner (pp.md §3.3 A8): a request's
+next decode waits at stage 0 for its own previous step (the sampled-token ring), so lone TTFT/TPOT
+are the same, and the saturated bound is per batch of the measured rows; the runner label comes
+from the manifest (`analysis.pp_exp.manifest_runner`). The split is the one spotlab-run resolved and recorded in the run's
 ``manifest.json`` (`analysis.pp_exp.manifest_stage_split`). Per-stage: τ_s = (n_s/L)·(T − E) + e_s
 with the manifest's stage layers n_s and extras e_s (AISim embedding on stage 0 and lm_head on the
 last stage; injected or zero for analytic / roofline runs), E = Σ e_s, and τ_s = T·e_s/E when
@@ -465,6 +468,222 @@ def step4(kill_runs, t_kill: float = 610.0, tb: Optional[dict] = None) -> List[d
     return out
 
 
+# ------------------------------------------------------------------------------ step 5: shrink (pp.md §6.5)
+def member_load_rate(bytes_: float, wl: dict, sf_ip_gbps: float, launched_s: float, t_s: float) -> float:
+    """Hand calculation of one PP member's streaming weight-load rate (bytes/s) for a stage of
+    ``bytes_`` starting at ``t_s`` on an otherwise idle network: min(per-client, deser,
+    single-flow × streams, NIC), streams = ceil(GB / 4) ("auto"), the NIC at its burst rate within
+    ``burst_s`` of launch and the baseline after (initial fleets launch 3601 s before 0). Rates are
+    the run's resolved inputs (manifest ``components.weight_load``: bytes/s, transport efficiency
+    applied) and the provider's single-flow cap."""
+    eff = 1.0  # [network].transport_efficiency default; the manifest rates already carry it
+    streams = max(1, math.ceil(bytes_ / 1e9 / 4.0))
+    nb = wl.get("nic_burst")
+    if nb:
+        nic = nb["burst_bytes_per_s"] if t_s - launched_s < nb["burst_s"] else nb["baseline_bytes_per_s"]
+    else:
+        nic = wl["nic_bytes_per_s"]
+    return min(wl["per_client_bytes_per_s"], wl["deser_bytes_per_s"], sf_ip_gbps * streams * 1e9 / 8.0 * eff, nic)
+
+
+def shrink_timeline(*, t_kill: float, victim_slot: int, members: Sequence[int], launched: Dict[int, float],
+                    standby: int, w_full: Sequence[float], w_shrink: Sequence[float], wl: dict, sf_ip_gbps: float,
+                    detect_s: float, pending_s: float, boot_s: float, restart_s: float,
+                    t_drain: Optional[float] = None) -> Dict[str, float]:
+    """Closed form of option (c) under remote_all (pp.md §6.5): survivors (home-slot order) load the
+    P' = P − 1 re-split stages from ``t_kill + detect`` and init: shrink join = t0 + max_i
+    W'_i / r_i + restart; the replacement standby launches at t0 and boots at t0 + pending + boot;
+    the shrunk replica drains at ``t_drain`` (≥ the boot; the end of in-flight work, observed) and
+    every member loads its planned stage again: restore join = t_drain + max_s W_s / r_s + restart.
+    Option (a) on the same loss: down = detect + pending + boot + W_victim / r_replacement + restart."""
+    t0 = t_kill + detect_s
+    surv = [m for i, m in enumerate(members) if i != victim_slot]
+    load1 = max(w_shrink[i] / member_load_rate(w_shrink[i], wl, sf_ip_gbps, launched[m], t0) for i, m in enumerate(surv))
+    boot = t0 + pending_s + boot_s
+    out = {"t_shrink_join": t0 + load1 + restart_s, "shrink_load_s": load1, "t_standby_ready": boot}
+    r_rep = member_load_rate(w_full[victim_slot], wl, sf_ip_gbps, t0, boot)
+    out["a_load_s"] = w_full[victim_slot] / r_rep
+    out["a_down_s"] = detect_s + pending_s + boot_s + out["a_load_s"] + restart_s
+    if t_drain is not None:
+        full = list(members)
+        full[victim_slot] = standby
+        launched = {**launched, standby: t0}
+        load2 = max(w_full[s] / member_load_rate(w_full[s], wl, sf_ip_gbps, launched[m], t_drain)
+                    for s, m in enumerate(full))
+        out.update(t_drain=t_drain, restore_load_s=load2, t_restore_join=t_drain + load2 + restart_s)
+    return out
+
+
+def _instances(run_dir) -> List[dict]:
+    return [json.loads(l) for l in (Path(run_dir) / "instances.jsonl").read_text().splitlines() if l.strip()]
+
+
+def check_shrink(ev: pd.DataFrame, req: pd.DataFrame, summary: dict, insts: List[dict], *, cfg: dict, wl: dict,
+                 pp_info: dict, sf_ip_gbps: float, t_kill: float, expected_failed: Sequence[str],
+                 t_end: float, tol_s: float = 1e-3) -> dict:
+    """Step 5, option (c) run: the event sequence invalidated (1 victim) → planned P' → joined P'
+    → drained → planned P → joined P at the closed-form times (`shrink_timeline`); the drain is at
+    the standby's boot or, if work is in flight then, at the last in-flight completion; the
+    failed set at t_kill is the hand-computed in-flight set, replayed after the shrink join; no
+    request completes while the replica is down; ``summary.pp`` serving time by P and
+    reconfiguring time equal the timeline's."""
+    pol, lc = cfg.get("policy") or {}, cfg.get("lifecycle") or {}
+    ev = ev.sort_values(["t_s", "seq"]).reset_index(drop=True)
+    seq = list(ev["transition"])
+    want_seq = ["attached", "joined", "invalidated", "planned", "attached", "joined", "drained", "planned",
+                "attached", "joined"]
+    res = {"check": "shrink", "observed_transitions": seq}
+    if seq != want_seq:
+        return dict(res, **{"pass": False, "why": "transition sequence"})
+    inv, plan1, join1, drn, join2 = (ev.iloc[i] for i in (2, 3, 5, 6, 9))
+    members = [int(x) for x in inv["member_ids"]]
+    victim = [int(x) for x in inv["causal_instance_ids"]]
+    P = len(members)
+    shrink = (pp_info.get("shrink") or [None])[0]
+    w_full = [float(x) for x in pp_info["weight_bytes_per_rank"]]
+    w_shrink = [float(x) for x in shrink["weight_bytes_per_rank"]]
+    vslot = members.index(victim[0])
+    launched = {int(i["id"]): float(i["launched_s"]) for i in insts}
+    new = [int(i["id"]) for i in insts if float(i["launched_s"]) > 0]
+    standby = new[0] if len(new) == 1 else -1
+    done_at = req["release_s"].astype(float) + req["e2e_s"].astype(float)
+    ok_done = req["status"].eq("completed")
+    base = dict(t_kill=t_kill, victim_slot=vslot, members=members, launched=launched, standby=standby,
+                w_full=w_full, w_shrink=w_shrink, wl=wl, sf_ip_gbps=sf_ip_gbps,
+                detect_s=float(pol.get("pp_detect_s", 0.0)), pending_s=float(lc["pending_s"]),
+                boot_s=float(lc["boot_s"]), restart_s=float(pol.get("pp_restart_s", 60.0)))
+    pre = shrink_timeline(**base)
+    # The drain: at the standby's boot, or the last completion of work in flight then.
+    boot = pre["t_standby_ready"]
+    # The drain starts at the standby's boot (routing to the P' engine closes) and ends when the
+    # work routed to it has finished; requests already queued there still run (graceful drain).
+    # Requests served by the P' engine are those whose final attempt ran on its IL worker
+    # (`worker` of its joined row). Their routing time is the final attempt's engine submission,
+    # release + buffer_s + lost_s (first submission, plus the time lost to earlier attempts), not
+    # its first prefill (`sched_s`), which a queued request reaches after the drain began. None
+    # may be routed there after the drain started.
+    w1 = join1["worker"]
+    if w1 is not None and not pd.isna(w1):
+        on_p1 = ok_done & (req["worker"].astype("Int64") == int(w1)).fillna(False)
+    else:
+        on_p1 = pd.Series(False, index=req.index)
+    routed = req["release_s"].astype(float) + req["buffer_s"].astype(float).fillna(0.0) \
+        + req["lost_s"].astype(float).fillna(0.0)
+    late = on_p1 & (routed > boot + 1e-6)
+    t_drain = max(boot, float(done_at[on_p1].max())) if on_p1.any() else boot
+    exp = shrink_timeline(**base, t_drain=t_drain)
+    marks = req["recovery"].apply(lambda m: any(x["kind"] == "failed" and abs(x["t_s"] - t_kill) <= 1e-6
+                                                for x in (list(m) if m is not None else [])))
+    failed = req[marks]
+    t1, td, t2 = float(join1["t_s"]), float(drn["t_s"]), float(join2["t_s"])
+    # Open intervals: the drain is the last in-flight completion (pp.md §6.5 restore = drain).
+    down = ((done_at > t_kill + 1e-6) & (done_at < t1)) | ((done_at > td + 1e-6) & (done_at < t2))
+    by_p = {int(k): float(v) for k, v in (summary["pp"]["aggregated"]["serving_replica_s_by_p"] or {}).items()}
+    want_by_p = {P - 1: exp["t_drain"] - exp["t_shrink_join"],
+                 P: t_kill + (t_end - exp["t_restore_join"])}
+    reconf = float(summary["pp"]["aggregated"]["reconfiguring_replica_s"])
+    want_reconf = (exp["t_shrink_join"] - t_kill) + (exp["t_restore_join"] - exp["t_drain"])
+    checks = {
+        "one_victim": len(victim) == 1 and abs(float(inv["t_s"]) - t_kill) <= 1e-6,
+        "shrink_plan": int(plan1["p"]) == P - 1 and int(plan1["layout_id"]) == 100 * (P - 1)
+        and [int(x) for x in plan1["member_ids"]] == [m for m in members if m not in victim],
+        "shrink_join": abs(t1 - exp["t_shrink_join"]) <= tol_s,
+        "drain": abs(td - exp["t_drain"]) <= tol_s and td >= boot - 1e-9,
+        "no_routing_after_drain_start": not bool(late.any()),
+        "served_by_p_prime": bool(on_p1.any()),
+        "restore_members": [int(x) for x in join2["member_ids"]] == [standby if m in victim else m for m in members]
+        and int(join2["layout_id"]) == 0 and int(join2["p"]) == P,
+        "restore_join": abs(t2 - exp["t_restore_join"]) <= tol_s,
+        "failed_set": set(failed["req_id"]) == set(expected_failed),
+        "failed_replayed_after_shrink_join": bool(len(failed)) and bool(
+            (failed["status"].eq("completed") & (done_at[marks] >= t1)).all()),
+        "none_completed_while_down": int((ok_done & down).sum()) == 0,
+        "all_counted_completed": bool(req[req["counted"].astype(bool)]["status"].eq("completed").all()),
+        "serving_by_p": set(by_p) == set(want_by_p) and all(abs(by_p[k] - v) <= 2 * tol_s for k, v in want_by_p.items()),
+        "reconfiguring": abs(reconf - want_reconf) <= 2 * tol_s,
+    }
+    return dict(res, expected=dict(exp, failed=sorted(expected_failed), serving_by_p=want_by_p, reconfiguring=want_reconf),
+                observed={"t_shrink_join": t1, "t_drain": td, "t_restore_join": t2, "failed": sorted(failed["req_id"]),
+                          "serving_by_p": by_p, "reconfiguring": reconf},
+                checks=checks, **{"pass": bool(all(checks.values()))})
+
+
+def step5(runs_dir, t_kill: float = 610.0, tb: Optional[dict] = None) -> List[dict]:
+    """Step 5 (pp.md §6.5): the kill runs of l5_llama70b_pp6_shrink, (a) vllm_restart and (c)
+    pp_shrink_restart, against the hand calculation; plus (a) and (c) bill the same instance-seconds
+    (the replacement launches at the kill in both) and so the same total."""
+    from . import outputs as O
+
+    rt = _runs(runs_dir, strict=True)  # a failed or missing arm is an error, not dropped
+    rows = rt[rt["mode"] == "long_horizon"]
+    out, bills = [], {}
+    for row in rows.itertuples():
+        r, pol_name, bill = _step5_run(row, t_kill, tb)
+        bills[pol_name] = bill
+        out.append(r)
+    arms = sorted(r["policy"] for r in out)
+    if arms != ["pp_shrink_restart", "vllm_restart"]:
+        out.append({"check": "arms", "pass": False, "observed": arms,
+                    "why": "want exactly one kill run per policy (vllm_restart, pp_shrink_restart)"})
+    if {"vllm_restart", "pp_shrink_restart"} <= set(bills):
+        a, c = bills["vllm_restart"], bills["pp_shrink_restart"]
+        out.append({"check": "bill", "pass": abs(a[0] - c[0]) <= 1e-9 * max(1.0, a[0]) and a[1] == c[1],
+                    "observed": {"vllm_restart": a, "pp_shrink_restart": c},
+                    "why": "the replacement launches at the kill under both options: same instance-seconds"})
+    return out
+
+
+def _step5_run(row, t_kill: float, tb: Optional[dict]):
+    """One step-5 kill run: (check result, policy, (bill total, instance count))."""
+    from . import outputs as O
+
+    I = _run_inputs(row)
+    cfg = I["cfg"]
+    pol_name = cfg["candidate"]["policy"]
+    comp = I["manifest"]["components"]
+    wl = next(w for w in comp["weight_load"] if w["role"] == "aggregated")
+    pp_info = comp["engine"][0]["pp"]
+    sf_ip = float((I["type"].get("single_flow_gbps") or {}).get("ip", math.inf))
+    ev = O.load_pp_replica_events(row.run_dir)
+    req = O.load_requests(row.run_dir)
+    summary = json.loads((Path(row.run_dir) / "summary.json").read_text())
+    insts = _instances(row.run_dir)
+    bill = (float(summary["bill"]["total"]), len(insts))
+    P = I["P"]
+    if tb is not None:
+        hid, lg, lat = I["hidden"], I["link_gbps"], I["lat_us"]
+        cf = lone_closed_form(t_prefill_s(tb, 1024), t_decode_s(tb, 1, 1088.0), P, hop_s(1024, hid, lg, lat),
+                              hop_s(1, hid, lg, lat))
+    else:
+        cf = {"ttft_s": 1.0, "tpot_s": 0.25}  # coarse: only the in-flight set depends on it
+    want = lone_in_flight(t_kill, 60.0, cf["ttft_s"], cf["tpot_s"], 128, 30)
+    t_end = float((cfg.get("windows") or {}).get("t_end_s", 1800.0))
+    if pol_name == "pp_shrink_restart":
+        r = check_shrink(ev, req, summary, insts, cfg=cfg, wl=wl, pp_info=pp_info, sf_ip_gbps=sf_ip,
+                         t_kill=t_kill, expected_failed=want, t_end=t_end)
+    else:
+        inv = ev[ev["transition"] == "invalidated"]
+        members = [int(x) for x in inv.iloc[0]["member_ids"]] if len(inv) else []
+        victims = [int(x) for x in inv.iloc[0]["causal_instance_ids"]] if len(inv) else []
+        vslot = members.index(victims[0]) if victims else 0
+        pol, lc = cfg.get("policy") or {}, cfg.get("lifecycle") or {}
+        tl = shrink_timeline(t_kill=t_kill, victim_slot=vslot, members=members,
+                             launched={int(i["id"]): float(i["launched_s"]) for i in insts}, standby=-1,
+                             w_full=[float(x) for x in pp_info["weight_bytes_per_rank"]],
+                             w_shrink=[float(x) for x in pp_info["weight_bytes_per_rank"]][:-1], wl=wl,
+                             sf_ip_gbps=sf_ip, detect_s=float(pol.get("pp_detect_s", 0.0)),
+                             pending_s=float(lc["pending_s"]), boot_s=float(lc["boot_s"]),
+                             restart_s=float(pol.get("pp_restart_s", 60.0)))
+        exp = {"down_s": tl["a_down_s"], "load_s": tl["a_load_s"], "stage": vslot}
+        r = check_kill(ev, req, t_kill=t_kill, expected=exp, expected_failed=want, tol_s=1e-3, tol_rel=0.0,
+                       label=I["label"])
+        by_p = {int(k): float(v) for k, v in summary["pp"]["aggregated"]["serving_replica_s_by_p"].items()}
+        ok = set(by_p) == {P} and abs(by_p[P] - (t_kill + t_end - t_kill - tl["a_down_s"])) <= 2e-3
+        r["checks"]["serving_by_p"] = ok
+        r["pass"] = bool(r["pass"] and ok)
+    return dict(r, run_id=row.run_id, policy=pol_name), pol_name, bill
+
+
 # ------------------------------------------------------------------------------ big models (TP > 1, MoE)
 def transmitted_rows(mode: Optional[str], sizes: Sequence[int], rows: int) -> int:
     """Rows a stage sends for ``rows`` scheduled tokens (Rust `config::pipeline::transmitted_rows`):
@@ -622,6 +841,10 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     p.add_argument("--kill", required=True, help="runs dir of l4_llama70b_pp5_kill")
     p.add_argument("--t-kill", type=float, default=610.0)
     p.add_argument("--tb", default=None, help="pp_ladder.tb.v1 JSON for the 70B tuple (in-flight set)")
+    p = sub.add_parser("step5")
+    p.add_argument("--runs", required=True, help="runs dir of l5_llama70b_pp6_shrink")
+    p.add_argument("--t-kill", type=float, default=610.0)
+    p.add_argument("--tb", default=None, help="pp_ladder.tb.v1 JSON for the 70B tuple (in-flight set)")
     p = sub.add_parser("big", help="big-model / multi-GPU-stage PP shapes (docs/design/pp-big-models.md)")
     p.add_argument("--lone", nargs="*", default=[], help="runs dirs of the *_lone specs (any number of shapes)")
     p.add_argument("--sat", nargs="*", default=[], help="runs dirs of the *_sat specs")
@@ -635,6 +858,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
 
         cost = lambda d: float(json.loads((Path(d) / "summary.json").read_text())["bill"]["total"])  # noqa: E731
         res = [check_identity(O.load_requests(a.legacy), O.load_requests(a.pp1), cost(a.legacy), cost(a.pp1))]
+    elif a.step == "step5":
+        res = step5(a.runs, a.t_kill, load_tb(a.tb) if a.tb else None)
     elif a.step == "big":
         res = big(a.lone, a.sat, load_tables(a.tables))
     elif a.step == "step4":

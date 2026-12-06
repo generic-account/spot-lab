@@ -14,6 +14,22 @@ schedules whenever the queue has room; an empty schedule is a zero-duration queu
 entry that occupies a slot; when the queue is full or the schedule was empty, the
 engine blocks on the oldest entry, and arrivals wait for that retirement.
 
+Async V2 runner (§3.3 A8, `pipeline.runner = "async_v2"`, DECISIONS.md D32): every
+`schedule()` call is a numbered step. A request that samples gets one output placeholder
+(one more schedulable position) and may not be scheduled again by the running pass
+for P steps. The length cap (max_tokens: the trace length under `async_stop =
+"max_tokens"`, else max_model_len - prompt) always applies: a request whose decode in
+flight yields the cap-th token is skipped, and positions are clipped at max_model_len - 1;
+a request stops once prompt + output reaches max_model_len (vLLM check_stop), and a prompt
+of max_model_len or more is refused; an earlier stop (EOS: the trace length) wastes the
+decode already formed. After any
+schedule the loop schedules again while the queue has room and the step executed or
+requests remain; a finish or abort adds one cleanup step. A live sampled token of a
+running request publishes its full blocks up to scheduled - placeholders. Stage 0
+starts the batch of step T only after the latest step S <= T - P retired whose batch had
+a needed sampling row (not a final prefill reaching the cap) of a request still live at
+the end of formation S + P - 1.
+
 Timestamp phases (pp.md §6.2): complete (compute/hop completions, retirements),
 settle (timeouts, then arrivals), start (engine loop, stage computes, hops),
 repeated until no zero-duration completion remains at the timestamp.
@@ -65,6 +81,10 @@ class Req:
     stale: int = 0  # stale entries still in flight (vLLM num_stale_output_tokens > 0)
     preemptions: int = 0
     hashes: list | None = None  # explicit full-prompt-block identities (D29)
+    placeholders: int = 0  # A8: sampled tokens still in flight (vLLM num_output_placeholders)
+    eligible_step: int = 0  # A8: the running pass skips the request before this step
+    length_capped: bool = False  # A8: stopped at max_model_len before its trace length
+    prefill_len: int = 0  # A8: known tokens at the last (re)admission (vLLM prefill_len)
 
     @property
     def known(self) -> int:
@@ -90,6 +110,7 @@ class Entry:
     new_blocks: int
     samples: bool  # computes the last known position, so it samples a token
     stale: bool = False  # set at retirement
+    needed: bool = True  # A8 ring mask: a sampling row whose token a later step needs
 
     def to_json(self) -> dict:
         return {"req": self.req.id, "attempt": self.attempt, "start": self.start,
@@ -111,6 +132,9 @@ class Batch:
     hops: list
     retire_t: float | None = None
     stage_tau: list | None = None  # per-stage times (None: every stage takes tau)
+    step: int | None = None  # A8: scheduler step that formed it (async only)
+    waits_for: "Batch | None" = None  # A8: unretired batch stage 0 waits for (the ring)
+    ring_live: bool = False  # A8: sampled a live request as of the end of step + P - 1
 
     def tau_at(self, s: int) -> float:
         return self.tau if self.stage_tau is None else self.stage_tau[s]
@@ -125,6 +149,9 @@ class Batch:
                 "scheduled_tokens": self.scheduled_tokens, "rows": self.rows,
                 "graph": self.graph, "T": self.T, "tau": self.tau,
                 **({} if self.stage_tau is None else {"stage_tau": self.stage_tau}),
+                **({} if self.step is None else
+                   {"step": self.step,
+                    "ring_dep": None if self.waits_for is None else self.waits_for.seq}),
                 "compute": self.compute, "hops": self.hops, "retire_t": self.retire_t}
 
 
@@ -179,6 +206,10 @@ class Sim:
         self.publish_log: list[tuple[float, object]] = []
         self.now = 0.0
         self._client_left: dict[int, int] = {}
+        self.asynch = spec.runner == "async_v2"
+        self.step = 0  # A8: vLLM scheduler current_step (counted under async only)
+        self.by_step: dict[int, Batch] = {}
+        self.pending_free = False  # A8: finished/aborted ids not yet sent in a step
 
     # ---- event queue -----------------------------------------------------
     def _push(self, t: float, prio: int, kind: str, payload) -> None:
@@ -200,7 +231,12 @@ class Sim:
         self.reqs[r.id] = r
         total = r.prompt + r.max_out
         mml = self.spec.max_model_len
-        if (mml is not None and total > mml) or self.kv.blocks_for(total) > self.kv.num_blocks:
+        if self.asynch and mml is not None:
+            # A8: vLLM refuses a prompt of max_model_len or more and length-caps the rest
+            bad = r.prompt >= mml or self.kv.blocks_for(min(total, mml)) > self.kv.num_blocks
+        else:
+            bad = (mml is not None and total > mml) or self.kv.blocks_for(total) > self.kv.num_blocks
+        if bad:
             r.state = "rejected"
             self._log("reject", r)
             self._client_next(r)
@@ -236,6 +272,7 @@ class Sim:
         self._release_blocks(r)
         r.state = state
         self.dirty = True
+        self.pending_free = True  # A8: the next schedule carries its id
 
     def _cancel(self, r: Req) -> None:
         """§3.3 A5: blocks freed at cancel; in-flight entries keep their timing
@@ -254,6 +291,7 @@ class Sim:
         r.gen += 1
         r.stale = r.inflight
         r.preemptions += 1
+        r.placeholders = 0  # A8: zeroed; eligible_step is kept
         r.state = "waiting"
         self.waiting.appendleft(r)
         self._log("preempt", r, stale_inflight=r.stale, delivered_output=len(r.out_times))
@@ -293,7 +331,17 @@ class Sim:
         i = 0
         while i < len(self.running) and min(in_budget, sc_budget) > 0:
             r = self.running[i]
-            elig = r.known - r.scheduled
+            if self.asynch:
+                if (r.placeholders > 0
+                        and r.scheduled + 2 - r.placeholders >= r.prompt + self._cap(r)):
+                    i += 1  # A8: the decode in flight yields the cap-th token
+                    continue
+                if self.step < r.eligible_step:
+                    i += 1  # A8: one decode every P steps
+                    continue
+            elig = r.known + r.placeholders - r.scheduled
+            if self.asynch and sp.max_model_len is not None:
+                elig = min(elig, sp.max_model_len - r.scheduled - 1)  # A8: max_model_len clip
             if elig <= 0:  # A2: work in flight -> skip, not a stall
                 i += 1
                 continue
@@ -312,7 +360,7 @@ class Sim:
                 break
             new = kv.allocate(need) if need > 0 else []
             r.blocks.extend(new)
-            samples = r.scheduled + n == r.known
+            samples = r.scheduled + n == r.known + r.placeholders
             picks.append((r, r.scheduled, n, len(new), samples))
             r.scheduled += n
             self._publish_scheduled(r)
@@ -349,6 +397,7 @@ class Sim:
                 r.blocks = list(hit) + new
                 r.published = len(hit)
                 r.scheduled = r.committed = cached
+                r.prefill_len = r.known
                 r.state = "running"
                 self.running.append(r)
                 self._log("admit", r, cached=cached)
@@ -362,8 +411,19 @@ class Sim:
         entries = []
         for r, start, n, new, samples in picks:
             kind = "decode" if n == 1 and start >= r.prompt else "prefill"
-            entries.append(Entry(r, r.attempt, r.gen, start, n, kind, new, samples))
+            # A8 ring mask: a final prefill row whose one token reaches the cap is not needed
+            needed = samples and not (self.asynch and start < r.prefill_len
+                                      and r.prefill_len + 1 >= r.prompt + self._cap(r))
+            entries.append(Entry(r, r.attempt, r.gen, start, n, kind, new, samples, needed=needed))
         return entries
+
+    def _cap(self, r: Req) -> float:
+        """A8: the request's output length cap (vLLM max_tokens): the trace length under
+        `async_stop = "max_tokens"`, else vLLM's default max_model_len - prompt; never
+        above max_model_len - prompt."""
+        mml = self.spec.max_model_len
+        room = float("inf") if mml is None else mml - r.prompt
+        return min(r.max_out, room) if self.spec.async_stop == "max_tokens" else room
 
     def _submit(self, entries: list[Entry]) -> None:
         sp = self.spec
@@ -377,6 +437,27 @@ class Sim:
                   [[None, None] for _ in range(self.P)], [], stage_tau=taus)
         self.batches.append(b)
         self.fifo.append(b)
+        if self.asynch:
+            b.step = self.step
+            self.by_step[b.step] = b
+            # A8: every step consumed its ring slot, zero-row ones included, so stage 0
+            # waits for the latest live unretired batch of a step <= T - P (in flight only)
+            live = [x for x in self.fifo if isinstance(x, Batch) and x is not b
+                    and x.step <= b.step - self.P and x.ring_live and x.retire_t is None]
+            if live:
+                b.waits_for = max(live, key=lambda x: x.step)
+            for e in entries:
+                if e.samples:  # not a non-final prefill chunk
+                    e.req.placeholders += 1
+                    e.req.eligible_step = self.step + self.P
+
+    def _ring_check(self) -> None:
+        """A8: at the end of step s, decide whether step s + 1 waits for step s + 1 - P:
+        it does when that batch sampled a request whose attempt is still live."""
+        b = self.by_step.get(self.step + 1 - self.P)
+        if b is not None and b.retire_t is None:
+            b.ring_live = any(e.needed and e.req.state == "running" and e.gen == e.req.gen
+                              for e in b.entries)
 
     # ---- retirement ---------------------------------------------------------
     def _retire(self, b: Batch) -> None:
@@ -385,6 +466,7 @@ class Sim:
         assert self.fifo and self.fifo[0] is b, "retirement out of submission order"
         self.fifo.popleft()
         b.retire_t = self.now
+        self.by_step.pop(b.step, None)  # A8: only in-flight steps are looked up
         for e in b.entries:
             r = e.req
             r.inflight -= 1
@@ -399,13 +481,32 @@ class Sim:
                 continue
             r.committed = e.start + e.count
             if e.samples:
+                if self.asynch:
+                    assert r.placeholders > 0, r.id
+                    r.placeholders -= 1
+                    if r.state == "running":
+                        self._publish_upto(r, r.scheduled - r.placeholders)
                 self._deliver(r)
         self.dirty = True
         self.blocked = False
 
+    def _publish_upto(self, r: Req, n: int) -> None:
+        """A8: output-arrival caching: publish the full blocks of the first n positions."""
+        bs = self.kv.block_size
+        full = min(n // bs, len(r.blocks))
+        while r.published < full:
+            h = r.block_hash(r.published, bs)
+            if self.kv.publish(r.blocks[r.published], h):
+                self.publish_log.append((self.now, h))
+            r.published += 1
+
     def _deliver(self, r: Req) -> None:
         r.out_times.append(self.now)
-        if len(r.out_times) >= r.max_out:
+        mml = self.spec.max_model_len
+        if len(r.out_times) >= r.max_out or (
+                self.asynch and mml is not None and r.prompt + len(r.out_times) >= mml):
+            # A8: vLLM check_stop also ends a request at max_model_len (LENGTH_CAPPED)
+            r.length_capped = len(r.out_times) < r.max_out
             self._finish(r, "finished")
             self._log("finish", r)
             self._client_next(r)
@@ -444,7 +545,9 @@ class Sim:
     def _stage_starts(self) -> bool:
         changed = False
         s0 = self.stages[0]
-        if s0.state == "idle" and s0.nxt < len(self.batches):
+        if (s0.state == "idle" and s0.nxt < len(self.batches)
+                and (self.batches[s0.nxt].waits_for is None
+                     or self.batches[s0.nxt].waits_for.retire_t is not None)):
             b = self.batches[s0.nxt]
             s0.state = "compute"
             b.compute[0][0] = self.now
@@ -502,6 +605,37 @@ class Sim:
             self.blocked = True
         return changed
 
+    def _engine_async(self) -> bool:
+        """A8: `step_with_batch_queue` with async scheduling. Every schedule is a step;
+        after one the loop schedules again while the queue has room and the step ran a
+        batch or requests remain, else it blocks on (pops) the oldest entry."""
+        changed = False
+        while not self.blocked:
+            if self.running or self.waiting or self.pending_free:
+                self.step += 1
+                self.pending_free = False  # A8: this step carries the finished ids
+                entries = self.form_batch()
+                if entries:
+                    self._submit(entries)
+                    changed = True
+                elif (not any(isinstance(x, Batch) for x in self.fifo)
+                      and not any(self.step < r.eligible_step for r in self.running)):
+                    self.fifo.clear()  # only an external event can change this
+                    return changed
+                else:
+                    self.fifo.append(_Empty(self.now))
+                    self._log("empty_slot", depth=len(self.fifo), step=self.step)
+                self._ring_check()
+                if len(self.fifo) < self.Q and (entries or self.running or self.waiting):
+                    continue
+            elif not self.fifo:
+                return changed
+            if isinstance(self.fifo[0], _Empty):
+                self.fifo.popleft()
+                continue
+            self.blocked = True
+        return changed
+
     def _engine_refill(self) -> bool:
         """Pre-amendment pp.md §3.2 loop: refill on arrivals, retirements and KV
         release, never blocking; kept as a sensitivity (DECISIONS.md D7)."""
@@ -518,7 +652,8 @@ class Sim:
         return changed
 
     def _starts(self) -> None:
-        engine = self._engine_vllm if self.spec.engine_loop == "vllm" else self._engine_refill
+        engine = (self._engine_async if self.asynch else
+                  self._engine_vllm if self.spec.engine_loop == "vllm" else self._engine_refill)
         while True:
             changed = engine()
             if self._stage_starts():
@@ -575,6 +710,7 @@ class Sim:
                 "ttft": (tt[0] - r.arrival) if tt else None,
                 "itl": [b - a for a, b in zip(tt, tt[1:])], "preemptions": r.preemptions,
                 "long_prompt": r.prompt >= self.spec.long_prompt_tokens,
+                **({"length_capped": True} if r.length_capped else {}),
             })
         return out
 
@@ -588,6 +724,7 @@ class Sim:
         sp = self.spec
         meta = {"type": "meta", "schema": SCHEMA, "source": "reference", "case": sp.case,
                 "P": sp.P, "Q": sp.Q, "engine_loop": sp.engine_loop,
+                **({"runner": sp.runner, "async_stop": sp.async_stop} if self.asynch else {}),
                 "long_prompt_tokens": sp.long_prompt_tokens,
                 "budgets": {"max_num_batched_tokens": sp.max_num_batched_tokens,
                             "max_num_scheduled_tokens": sp.max_num_scheduled_tokens,

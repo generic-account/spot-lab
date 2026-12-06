@@ -111,12 +111,14 @@ def adapt_spotlab(records: list[dict], spec: dict | None = None) -> list[dict]:
                          "compares one replica")
     meta = {"type": "meta", "schema": "pp_trace.v1", "source": "spotlab",
             "case": spec.get("case", rmeta.get("case", "unnamed")), "P": P, "Q": Q,
+            **({"runner": rmeta["runner"]} if rmeta.get("runner") else {}),
             "long_prompt_tokens": spec.get("long_prompt_tokens",
                                            rmeta.get("long_prompt_tokens", 262_144)),
             "budgets": budgets}
     out: list[dict] = [meta]
     batches = sorted((r for r in records if r.get("kind") == "batch"), key=lambda b: b["seq"])
     rates = []
+    kseq = {b["seq"]: k for k, b in enumerate(batches)}  # Rust seq -> trace index (ring_dep)
     for k, b in enumerate(batches):
         # Rust `attempt` is the 1-based submission (replay) attempt; pp_trace.v1 counts from 0.
         # Neither is the preemption epoch.
@@ -153,10 +155,17 @@ def adapt_spotlab(records: list[dict], spec: dict | None = None) -> list[dict]:
         out.append({"type": "batch", "seq": k, "rust_seq": b["seq"], "submit_t": b["submit"],
                     "entries": entries, "scheduled_tokens": sum(e["count"] for e in entries),
                     "tau": tau, **({"stage_tau": stage_tau} if stage_tau else {}),
+                    # async V2 (pp.md §3.3 A8, DECISIONS.md D32): scheduler step, ring wait
+                    **({} if b.get("step") is None else
+                       {"step": b["step"], "ring_dep": None if b.get("ring_dep") is None
+                        else kseq[b["ring_dep"]]}),
                     "compute": compute, "hops": hops, "retire_t": b.get("retire")})
     if rates:
         meta["observed_link_rate_Bps"] = {"min": min(rates), "max": max(rates)}
     arr = {a["id"]: a for a in spec.get("arrivals", [])}
+    # A8: under async V2 a request also finishes at max_model_len (vLLM check_stop)
+    mml = (spec.get("budgets") or {}).get("max_model_len") \
+        if (spec.get("pipeline") or {}).get("runner") == "async_v2" else None
     for r in records:
         if r.get("kind") != "request":
             continue
@@ -173,7 +182,8 @@ def adapt_spotlab(records: list[dict], spec: dict | None = None) -> list[dict]:
             status = r["status"]
         else:
             missing.add("request.status")
-            status = "finished" if tt and (target is None or len(tt) >= target) else (
+            capped = mml is not None and prompt is not None and tt and prompt + len(tt) >= mml
+            status = "finished" if tt and (target is None or len(tt) >= target or capped) else (
                 "cancelled" if tt or a.get("timeout_s") is not None else "unfinished")
         out.append({"type": "request", "id": rid, "arrival": r["arrival"], "prompt": prompt,
                     "output_target": target, "status": status, "token_times": tt,
@@ -338,6 +348,9 @@ def compare_events(ref: Trace, sim: Trace, tol: float = EVENT_TOL) -> dict:
             mism.append(f"batch {k}: submit_t {rb['submit_t']} vs {sb['submit_t']}")
         if not close(rb["retire_t"], sb["retire_t"]):
             mism.append(f"batch {k}: retire_t {rb['retire_t']} vs {sb['retire_t']}")
+        for f in ("step", "ring_dep"):  # async V2 only (absent under sync on both sides)
+            if rb.get(f) != sb.get(f):
+                mism.append(f"batch {k}: {f} {rb.get(f)} vs {sb.get(f)}")
         rh = {h["boundary"]: h for h in rb.get("hops", [])}
         sh = {h["boundary"]: h for h in sb.get("hops", [])}
         if set(rh) != set(sh):

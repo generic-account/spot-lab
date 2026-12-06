@@ -185,3 +185,16 @@ def test_latency_table():
     lt = X.latency_table(req, ["cand"]).set_index("cand")
     assert lt.loc["a", "n"] == 3 and lt.loc["a", "ttft_p50_s"] == 2.0 and lt.loc["b", "n"] == 1
     assert lt.loc["a", "tpot_p99_s"] == pytest.approx(np.quantile([0.1, 0.2, 0.3], 0.99))
+
+
+def test_runner_label_reads_the_async_mode_from_the_manifest():
+    bare = {"roles": {"aggregated": {"pp": {"stage_layers": [16] * 5}}}}
+    split = {"mode": "per_stage", "stage_layers": [16] * 5, "extras_s": [0] * 5}
+    asy = _manifest({"model": "per-stage (AISim layers + embedding/lm_head)", "runner_mode": "async_v2",
+                     "async_stop": "eos", "runner": "async V2, Q = P + 1 = 6 (...)", "stage_split": split})
+    assert X.manifest_runner(asy, "aggregated") == "async V2 Q=P+1, stop=eos"
+    assert X.timing_label(bare, asy) == "vLLM 0.32-class, async V2 Q=P+1, stop=eos, per-stage split"
+    syn = _manifest({"model": "per-stage", "runner": "sync V1, Q = P (...)", "stage_split": split})
+    assert X.manifest_runner(syn, "aggregated") == X.PP_RUNNER_DEFAULT
+    cfg = dict(bare, engine={"scheduler": {"pipeline": {"runner": "async_v2", "async_stop": "max_tokens"}}})
+    assert X.timing_label(cfg) == "vLLM 0.32-class, async V2 Q=P+1, stop=max_tokens, equal-stage split"

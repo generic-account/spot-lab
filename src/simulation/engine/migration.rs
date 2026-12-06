@@ -1224,7 +1224,12 @@ impl Engine {
         let &(pool, slot) = self.topology.slot_of.get(&w)?;
         let pool = &self.topology.pools[pool];
         let tp = pool.worker(slot).compute_engine.parallel().tp.max(1);
-        Some(tp * pool.spec.pp.unwrap_or(1))
+        // SPOTLAB: PP recovery. A narrower variant worker has fewer members.
+        let members = pool.spec.pp.and_then(|_| {
+            let g = self.topology.memory.lock().unwrap();
+            g.member_nodes(w.0 as usize).map(|m| m.len() as u32)
+        });
+        Some(tp * members.or(pool.spec.pp).unwrap_or(1))
     }
 
     /// SPOTLAB: patch 8. Bytes of a `tokens`-token sequence's KV on worker

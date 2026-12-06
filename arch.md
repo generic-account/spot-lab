@@ -556,7 +556,9 @@ Not CORE: IL runs one batch per worker; AISim prices PP as a full traversal with
 - Same: billing and physical settlement at the loss; failed work held, then replayed and repaired at detection; held requests that time out stay final; the policy hears about the loss once, at detection.
 - Different: (1) a dead PP replica leaves routing at the loss (only the controller is late), whereas a dead legacy replica stays routable until detection (the router is late); (2) `pp_detect_s` also delays the deadline kill that follows a positive notice, while legacy `detect_s` applies to zero-lead kills only. Both differences are flagged for owner review.
 
-**Identity.** `detect_s` enters the run identity (`config/identity.rs`, planner `run_config`) only when non-zero, so existing IDs are unchanged. The planner sweeps it as a `[search]` / role-table axis, like `pp_detect_s`.
+**Run tail.** A pending detection keeps the run going: the idle refund tail is not skipped while one is pending, and a detection whose kill fell inside `t_end + horizon` runs even when `t_k + d` lands past it (`max_tail_s` still caps the run).
+
+**Identity.** `detect_s` enters the run identity (`config/identity.rs`, planner `run_config`) only when non-zero, so existing IDs are unchanged; an explicit `detect_s = 0` is normalized away on every path (run manifest, `spotlab-run identity` and `identity --batch`, planner candidates and reference-statistics keys). The planner sweeps it as a `[search]` / role-table axis, like `pp_detect_s`.
 
 ---
 
