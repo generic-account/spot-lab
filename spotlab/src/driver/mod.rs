@@ -1066,7 +1066,8 @@ impl Driver {
         let p = &self.p;
         let full = p.t_end + self.refund_horizon();
         // A pending detection (arch §8.9) launches the replacement: the tail must reach it.
-        let kill_pending = self.ext.values().any(|e| matches!(e, Ext::Kill(_) | Ext::Detect(_)));
+        let kill_pending = self.ext.values().any(|e| matches!(e, Ext::Kill(_) | Ext::Detect(_)))
+            || self.pp_detection_pending();
         let env_in_tail = self.env.peek_time().is_some_and(|t| t < full);
         let base = if self.skip_idle_tail && !kill_pending && !env_in_tail {
             p.t_end
@@ -1082,7 +1083,7 @@ impl Driver {
             .filter(|k| k.1 == C_DETECT)
             .map(|k| k.0 .0)
             .fold(f64::NEG_INFINITY, f64::max);
-        base.max(last_detect).max(self.pp_last_dead_detection())
+        base.max(last_detect).max(self.pp_last_detection())
     }
 
     /// Runs to the stop condition (arch §6.2: max(t_end + refund horizon, resolution of all
@@ -1705,6 +1706,13 @@ impl Driver {
             let k = self.detect(id)?;
             kills.push(k);
         }
+        for (inst, failures) in self.pp_kill_notices_due(t) {
+            kills.push(KillRec {
+                inst,
+                failures,
+                lead_zero: true,
+            });
+        }
         // Step 2: pool events at t in event_id order, two phases each.
         let mut evs = Vec::new();
         while self.env.peek_time().is_some_and(|x| x <= t) {
@@ -1928,6 +1936,12 @@ impl Driver {
                 continue;
             }
             let failures = self.end_instance(v, EndKind::ProviderKill)?;
+            // PP roles with `pp_detect_s > 0`: the instance ends now, but the policy hears
+            // `on_kill` (a standby's loss included) only at its detection.
+            if self.pp_defers_kill_notice(v) {
+                self.pp_defer_kill_notice(v, failures);
+                continue;
+            }
             kills.push(KillRec {
                 inst: v,
                 failures,

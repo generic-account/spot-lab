@@ -1558,6 +1558,79 @@ mod tests {
         assert!(e.is_idle());
     }
 
+    /// Review: a deferred kill of an async V2 PP worker with decode
+    /// placeholders and entries in flight tears down its private KV and
+    /// async state at the physical kill (blocks free, nothing outstanding,
+    /// counters kept), while it stays routable: its requests fail once at
+    /// the kill, resubmitted ones park and fail at removal, and replayed on
+    /// a replacement every request completes with its blocks free at the end.
+    #[test]
+    fn async_v2_deferred_kill_frees_private_kv_and_replays_cleanly() {
+        use crate::config::PpRunner;
+        let mut e = Fx::new(2, 1.0, 0.0, 64).engine_with(|c| c.pipeline.runner = Some(PpRunner::AsyncV2));
+        let ids = ["a", "b", "c"];
+        for id in ids {
+            e.submit(Request::new(id.into(), 0, 0.0, 64, 20));
+        }
+        let outstanding = |e: &Engine, slot: usize| e.topology.pools[0].worker(slot).scheduler.pp_outstanding();
+        let hbm = |e: &Engine, w: WorkerId| {
+            let s = e.hbm_pool_stats().remove(0).workers.into_iter().find(|s| s.worker == w.0).unwrap();
+            (s.active_or_reserved_bytes, s.resident_prefix_bytes)
+        };
+        let mut committed = 0u32;
+        while !(committed >= 6 && e.pp_batches_in_flight() && outstanding(&e, 0).0 > 0) {
+            let o = e.step().unwrap();
+            committed += o.committed.iter().map(|c| c.tokens).sum::<u32>();
+            assert!(o.failed.is_empty() && o.kind != StepKind::Report);
+        }
+        let (busy, _) = hbm(&e, WorkerId(0));
+        assert!(busy > 0);
+        assert!(outstanding(&e, 0).1 > 0);
+        let preemptions = e.aggregate_preemptions();
+        let written = e.kv_bytes_written();
+        e.kill_worker_deferred(0, WorkerId(0)).unwrap();
+        // Physical kill: KV and async state gone, worker and counters kept.
+        assert!(e.worker_dead(WorkerId(0)));
+        assert_eq!(hbm(&e, WorkerId(0)), (0, 0));
+        let mgr = e.topology.pools[0].worker(0).scheduler.kv_cache_manager();
+        assert_eq!(mgr.num_free_blocks(), mgr.total_blocks());
+        assert_eq!(outstanding(&e, 0), (0, 0));
+        assert!(!e.topology.pools[0].worker(0).scheduler.pp_has_requests());
+        assert_eq!((e.aggregate_preemptions(), e.kv_bytes_written()), (preemptions, written));
+        let o = e.step().unwrap();
+        assert_eq!(o.kind, StepKind::Report);
+        let mut failed: Vec<Request> = o.failed.iter().map(|f| f.request.clone()).collect();
+        failed.sort_by(|x, y| x.request_id.cmp(&y.request_id));
+        assert_eq!(failed.iter().map(|r| r.request_id.as_str()).collect::<Vec<_>>(), ids);
+        // Resubmitted while dead: parked, never run, blocks stay free.
+        for r in &failed {
+            e.submit(r.clone());
+        }
+        while e.dead_parked() < ids.len() {
+            let o = e.step().unwrap();
+            assert!(o.committed.is_empty() && o.failed.is_empty() && o.iteration.is_none());
+        }
+        assert_eq!(hbm(&e, WorkerId(0)), (0, 0));
+        assert_eq!(e.finish_removal(0, WorkerId(0)).unwrap(), ids.len() as u64);
+        let o = e.step().unwrap();
+        assert_eq!(o.kind, StepKind::WorkerRemoved);
+        assert_eq!(o.failed.len(), ids.len());
+        let replay: Vec<Request> = o.failed.iter().map(|f| f.request.clone()).collect();
+        // Replay on a replacement over the same member nodes.
+        let now = e.current_time();
+        let w = e.add_worker_at(0, Placement::MemberNodes(&[0, 1]), Some(now)).unwrap();
+        for r in replay {
+            e.submit(r);
+        }
+        let mut out = Out::default();
+        run(&mut e, &mut out);
+        let mut done: Vec<&str> = out.done.iter().map(|d| d.request_id.as_str()).collect();
+        done.sort();
+        assert_eq!(done, ids);
+        assert_eq!(hbm(&e, w).0, 0);
+        assert_eq!(e.topology.pools[0].worker(e.topology.slot_of[&w].1).scheduler.pp_outstanding(), (0, 0));
+    }
+
     #[test]
     fn per_stage_times_sum_to_the_traversal_and_zero_extras_are_the_equal_split() {
         let per = |layers: Vec<u32>, extras_s: Vec<f64>| StageSplit::PerStage { layers, extras_s };

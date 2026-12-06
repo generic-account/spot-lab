@@ -360,6 +360,11 @@ impl Driver {
             .detections
             .values()
             .any(|d| d.failure.role == role && d.failure.detect_at > self.now)
+            || self
+                .pp
+                .kill_notices
+                .keys()
+                .any(|(at, id)| at.0 > self.now && self.insts.get(id).is_some_and(|i| i.role == role))
     }
 
     /// The fence is broken and the controller knows it: abort now.

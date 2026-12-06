@@ -1867,6 +1867,39 @@ fn p16_all_rejected_commits_one_per_pass() {
     assert_eq!(dec, vec![(3, 1); 4]);
 }
 
+/// vLLM's length stop truncates accepted tokens at `max_model_len`, under
+/// the plain and the overlap (async) runner alike. Prompt 27 of
+/// max_model_len 32 leaves room for 5 outputs: prefill (1), a full round
+/// (+3), then a round that accepts 2 drafts + bonus but commits only 1.
+/// Without the cap that round commits 3 (7 outputs, 34 positions). The
+/// verify stays priced at its scheduled width.
+#[test]
+fn p16_spec_commit_capped_at_max_model_len() {
+    for overlap in [false, true] {
+        let mut s = scheduler(16);
+        s.max_model_len = Some(32);
+        s.overlap_schedule = overlap;
+        let (mut e, pricer) = width_priced(Some(3), s);
+        e.enable_speculative_on(0, spec_fixed(2, vec![1.0, 1.0]), 7, 2)
+            .unwrap();
+        e.submit(Request::new("a".into(), 0, 0.0, 27, 100));
+        let out = run(&mut e);
+        let dec: Vec<(u32, u32)> = iterations(&out)
+            .iter()
+            .flat_map(|i| i.progress.iter())
+            .filter(|p| !p.was_prefill)
+            .map(|p| (p.num_tokens, p.num_output))
+            .collect();
+        assert_eq!(dec, vec![(3, 3), (3, 1)], "overlap {overlap}");
+        assert_eq!(completions(&out)[0].num_output_tokens, 5, "overlap {overlap}");
+        let seen = pricer.seen.lock().unwrap();
+        assert!(seen
+            .iter()
+            .filter(|r| r.num_decode_requests > 0)
+            .all(|r| r.num_decode_requests == 3));
+    }
+}
+
 /// A short token budget trims the drafts to `budget - 1`; trimmed drafts
 /// cannot be accepted.
 #[test]

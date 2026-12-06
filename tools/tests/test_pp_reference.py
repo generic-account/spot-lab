@@ -861,6 +861,21 @@ def test_async_request_stops_at_max_model_len(stop):
     assert len(s.batches_json()) == 1
 
 
+@pytest.mark.parametrize("stop", [None, "eos", "max_tokens"])
+def test_admission_counts_positions_capped_at_max_model_len_minus_one(stop):
+    # Review w3 B: prompt 16 / output 2 at max_model_len 17 computes at most 16 positions (the
+    # length stop ends it at its first token), so one 16-token block fits it; counting
+    # min(total, max_model_len) = 17 positions rejected it at a block boundary. A prompt of
+    # max_model_len is still refused.
+    kw = dict(P=2, cap=64, bs=16, blocks=1, budgets_extra={"max_model_len": 17},
+              arrivals=[arr("A", 0.0, 16, 2), arr("L", 0.0, 17, 1)])
+    s = run(spec(Q=2, **kw) if stop is None else _async(stop, **kw))
+    recs = {r["id"]: r for r in s.request_records()}
+    assert recs["A"]["status"] == "finished" and len(recs["A"]["token_times"]) == 1
+    assert recs["A"]["length_capped"] is True
+    assert recs["L"]["status"] == "rejected"
+
+
 def test_async_ring_scan_keeps_only_in_flight_steps():
     s = run(_async(P=2, cap=64, arrivals=[arr(f"r{i}", float(i), 8, 4) for i in range(6)]))
     assert s.by_step == {}  # every batch retired: nothing left to scan

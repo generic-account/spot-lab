@@ -2463,7 +2463,9 @@ impl Engine {
             None => (self.topology.memory.lock().unwrap().next_node(), 0),
         };
         // A disaggregated pool's ranks must reach, or be reached from,
-        // every live rank of the other pool.
+        // every live rank of the other pool. SPOTLAB: arch §8.9. A dead,
+        // not yet removed rank stays routable but has left the memory
+        // graph: no hand-off ever runs to or from it, so it is skipped.
         let role = self.topology.role_for_pool(pool);
         let other = match (role, self.topology.decode_pool()) {
             (PoolRole::DisaggPrefill, Some(decode)) => Some(decode),
@@ -2471,7 +2473,11 @@ impl Engine {
             _ => None,
         };
         let others: Vec<usize> = other.map_or_else(Vec::new, |o| {
-            self.topology.pools[o].live().map(|w| w.global_id).collect()
+            self.topology.pools[o]
+                .live()
+                .filter(|w| w.dead.is_none())
+                .map(|w| w.global_id)
+                .collect()
         });
         let gids = {
             let mut g = self.topology.memory.lock().unwrap();
@@ -2660,6 +2666,9 @@ impl Engine {
         for &m in &members {
             let w = self.topology.pools[pool].worker_mut(m);
             w.scheduler.abandon_transfers();
+            // Its private KV and batch state go now; the id, the router's
+            // view and the counters stay until `finish_removal`.
+            w.scheduler.tear_down_after_kill();
             if let Some(pipe) = w.pp.as_mut() {
                 pipe.clear();
             }
@@ -4612,7 +4621,15 @@ impl Engine {
             let adv = if progress[j].was_prefill {
                 tokens - extra
             } else {
-                let target = w.scheduler.running()[idx].target_output_tokens;
+                let req = &w.scheduler.running()[idx];
+                let mut target = req.target_output_tokens;
+                // vLLM truncates accepted tokens at the length limit
+                // (`check_stop`): never commit past `max_model_len` (the
+                // NIXL prefill call is exempt, as in `pp_length_stop`). The
+                // verify stays priced at its scheduled width.
+                if let (Some(m), None) = (w.scheduler.config().max_model_len, req.pd_base) {
+                    target = target.min(m.saturating_sub(req.num_prompt_tokens));
+                }
                 (tokens - extra + accepted_extra[j]).min(target.saturating_sub(n_out).max(1))
             };
             progress[j].num_output = w.scheduler.record_progress(idx, adv, end_time);

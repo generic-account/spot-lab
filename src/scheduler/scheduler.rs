@@ -126,6 +126,11 @@ pub struct Scheduler {
     /// vLLM allocates (and so references) a decode request's blocks,
     /// prefix hits included, before it pulls.
     handoff_pins: std::collections::HashMap<String, Request>,
+    /// Review w3 A: hand-offs whose hold gave way to a stuck queue, with
+    /// the prefix tokens their transfer skipped. Residency is rechecked at
+    /// admission: an eviction after the release (even after landing) must
+    /// not let the request skip rows this decoder no longer holds.
+    released_handoff_skips: std::collections::HashMap<String, u32>,
     /// SPOTLAB: patch 16 (spec). Speculation depth `nextn` (0 = off) and
     /// the lookahead KV slots every pass reserves past its scheduled
     /// positions (vLLM `num_lookahead_tokens`, AISim `slot_end`).
@@ -201,6 +206,7 @@ impl Scheduler {
             spare_batch: Vec::new(),
             inbound: Vec::new(),
             handoff_pins: std::collections::HashMap::new(),
+            released_handoff_skips: std::collections::HashMap::new(),
             spec_nextn: 0,
             spec_lookahead: 0,
             pp: None,
@@ -771,6 +777,7 @@ impl Scheduler {
                     &self.kv_cache_manager,
                     &mut self.waiting[selected_idx],
                 );
+                self.recheck_released_handoff_skip(selected_idx);
                 let request = &self.waiting[selected_idx];
 
                 if self.config.enable_preemption_free && !self.can_admit_without_preemption(request)
@@ -1377,19 +1384,20 @@ impl Scheduler {
     }
 
     /// Whether admitting `request` keeps every running request able to grow
-    /// to its bound (prompt + max output) without preemption. Conservative:
-    /// assumes all sequences reach their peak simultaneously.
+    /// to its bound (prompt + max output, capped at `max_model_len − 1` by
+    /// the length stop) without preemption. Conservative: assumes all
+    /// sequences reach their peak simultaneously.
     pub(crate) fn can_admit_without_preemption(&self, request: &Request) -> bool {
         // SPOTLAB: patch 8. An inbound migration shell counts at its peak.
         let running_peak: usize = self
             .running
             .iter()
             .chain(&self.inbound)
-            .map(|r| self.kv_cache_manager.blocks_for_context(r.total_tokens()))
+            .map(|r| self.kv_cache_manager.blocks_for_context(self.peak_context_positions(r)))
             .sum();
         let new_peak = self
             .kv_cache_manager
-            .blocks_for_context(request.total_tokens());
+            .blocks_for_context(self.peak_context_positions(request));
         running_peak + new_peak <= self.kv_cache_manager.total_blocks()
     }
 
@@ -1493,9 +1501,18 @@ impl Scheduler {
         // SPOTLAB: vLLM's length stop bounds the positions at
         // max_model_len − 1, and a prompt of max_model_len or more is
         // refused (pp.md §9).
-        let needed = self.kv_cache_manager.blocks_for_context(
+        let mut needed = self.kv_cache_manager.blocks_for_context(
             self.pp_context_positions(&request) + self.spec_nextn + self.spec_lookahead,
         );
+        // The preemption-free gate admits a request only once its capped
+        // peak fits: refuse one that cannot fit even an empty worker
+        // rather than leave it stuck at the head.
+        if self.config.enable_preemption_free {
+            needed = needed.max(
+                self.kv_cache_manager
+                    .blocks_for_context(self.peak_context_positions(&request)),
+            );
+        }
         if needed > self.kv_cache_manager.total_blocks() || self.pp_refuses_prompt(&request) {
             request.rejected = true;
             // Review r3: a refused hand-off's hold goes with it.
@@ -1840,6 +1857,25 @@ impl Scheduler {
         out
     }
 
+    /// SPOTLAB: detection delay (arch §8.9). After [`Self::take_all_requests`]
+    /// on a killed worker that stays routable until detection: drop what
+    /// still holds KV or batch state here (migration shells, hand-off pins,
+    /// prefetches, PP in-flight and async V2 state) and let a private HBM's
+    /// blocks go. Counters (preemptions, prefix-cache and HBM statistics)
+    /// stay for the removal report.
+    pub(crate) fn tear_down_after_kill(&mut self) {
+        self.inbound.clear();
+        self.handoff_pins.clear();
+        self.released_handoff_skips.clear();
+        self.prefetch_plans.clear();
+        self.prefetches.clear();
+        self.pending_prefetch_storage.clear();
+        self.spare_batch.clear();
+        self.gated = false;
+        self.pp_reset();
+        self.kv_cache_manager.release_private_hbm();
+    }
+
     /// SPOTLAB: patch 10. Which queue holds `request_id` here, if any.
     pub(crate) fn locate(&self, request_id: &str) -> Option<Held> {
         let is = |r: &Request| r.request_id == request_id;
@@ -2018,14 +2054,45 @@ impl Scheduler {
         }
         let ids: Vec<String> = self.handoff_pins.keys().cloned().collect();
         for id in ids {
+            let skipped = self.handoff_pins[&id].num_computed_tokens;
             self.release_handoff_pin(&id);
+            self.released_handoff_skips.insert(id, skipped);
         }
         true
+    }
+
+    /// Review w3 A: before the waiting request at `idx` is admitted, a
+    /// hand-off whose hold went (`release_handoff_pins_when_stuck`) keeps
+    /// only the skipped prefix still resident here; past the first missing
+    /// row it recomputes (the transferred rows beyond it are dropped, as at
+    /// landing in `deliver_drained`). A request left with nothing computed
+    /// takes the ordinary admission path.
+    fn recheck_released_handoff_skip(&mut self, idx: usize) {
+        let request = &self.waiting[idx];
+        if request.num_computed_tokens == 0 || !request.kv_blocks.is_empty() {
+            return;
+        }
+        let Some(&skipped) = self.released_handoff_skips.get(&request.request_id) else {
+            return;
+        };
+        let have = self
+            .kv_cache_manager
+            .hbm_prefix_tokens(&request.prompt_block_hashes)
+            .min(skipped);
+        if have < skipped {
+            let request = &mut self.waiting[idx];
+            request.num_computed_tokens = request.num_computed_tokens.min(have);
+            if request.num_computed_tokens == 0 {
+                let id = request.request_id.clone();
+                self.released_handoff_skips.remove(&id);
+            }
+        }
     }
 
     /// SPOTLAB: PP package 4 (review). Let go of `request_id`'s hand-off
     /// hold, if any; returns whether there was one.
     pub(crate) fn release_handoff_pin(&mut self, request_id: &str) -> bool {
+        self.released_handoff_skips.remove(request_id);
         match self.handoff_pins.remove(request_id) {
             Some(mut pin) => {
                 self.kv_cache_manager.free_request(&mut pin);
@@ -3535,6 +3602,45 @@ mod tests {
         );
         assert_eq!(scheduler.num_running(), 1);
         assert_eq!(scheduler.num_waiting(), 1);
+    }
+
+    /// Review w3 B: the preemption-free gate plans for the same capped
+    /// footprint submission accepts. Two 16-token blocks, max_model_len 32,
+    /// prompt 30 / output 16: submission accepts min(46, 31) = 31 positions
+    /// (2 blocks); the gate used to require 46 (3 blocks) and the head
+    /// never ran, even on an empty worker.
+    #[test]
+    fn preemption_free_admits_a_length_capped_request_that_fits() {
+        let mut config = Config::test_default();
+        config.scheduler.enable_preemption_free = true;
+        config.scheduler.max_model_len = Some(32);
+        let per_block = config.model.kv_storage_bytes(config.scheduler.block_size);
+        let kv = kv_manager(&config, 2 * per_block, false);
+        let mut s = scheduler_from(config, kv);
+        assert_eq!(s.kv_cache_manager().total_blocks(), 2);
+        s.add_request(create_test_request("a", 30, 16));
+        assert_eq!(s.num_waiting(), 1, "submission accepts the capped context");
+        let d = s.schedule(0.0);
+        assert_eq!(running_ids(&s), vec!["a"]);
+        assert_eq!(d.batch.len(), 1);
+    }
+
+    /// Review w3 B: without a `max_model_len`, a request whose gate
+    /// footprint (prompt + max output) can never fit is refused at
+    /// submission instead of blocking the queue: 16 + 1 = 17 positions need
+    /// 2 blocks of a 1-block cache, although its 16 computed positions fit.
+    #[test]
+    fn preemption_free_refuses_a_request_its_gate_can_never_admit() {
+        let mut config = Config::test_default();
+        config.scheduler.enable_preemption_free = true;
+        let per_block = config.model.kv_storage_bytes(config.scheduler.block_size);
+        let kv = kv_manager(&config, per_block, false);
+        let mut s = scheduler_from(config, kv);
+        assert_eq!(s.kv_cache_manager().total_blocks(), 1);
+        s.add_request(create_test_request("a", 16, 1));
+        assert_eq!(s.num_waiting(), 0);
+        let d = s.schedule(0.0);
+        assert!(d.completed.iter().any(|r| r.request_id == "a" && r.rejected));
     }
 
     #[test]

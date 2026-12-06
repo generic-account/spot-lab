@@ -3510,6 +3510,26 @@ mod pp_tests {
         }
     }
 
+    /// Review fix: every pending PP detection extends the tail, not only one with a dead
+    /// routable worker. PP2, pp_detect_s = 10, no requests, `t_end` = 25: member 1 is killed
+    /// with zero lead at 2 (detected at 12), its replacement (2) boots at 17 and is killed with
+    /// zero lead at 18.5 while loading (no worker yet). That startup loss is detected at 28.5,
+    /// after `t_end`, with nothing else pending: the run still reaches it.
+    #[test]
+    fn pp_startup_loss_detection_without_worker_extends_the_tail() {
+        let mut fx = fixtures(2);
+        fx.pp.as_mut().unwrap().detect_s = 10.0;
+        fx.reqs = vec![];
+        fx.t_end = 25.0;
+        let (d, log) = scenario(fx, Some(ReplaceAt::Kill), &[(1, 2.0, &[1], 0.0), (2, 18.5, &[2], 0.0)], vec![]);
+        let out = d.run().unwrap();
+        let log = log.lock().unwrap();
+        let times: Vec<(Time, Time)> = log.failure.iter().map(|(t, f)| (*t, f.occurred_at)).collect();
+        assert_eq!(times, vec![(12.0, 2.0), (28.5, 18.5)], "{:?}", log.failure);
+        assert!(out.sim_end >= 28.5, "{}", out.sim_end);
+        assert_eq!(out.driver.insts[&InstanceId(2)].end, Some((18.5, EndKind::ProviderKill)));
+    }
+
     #[test]
     fn deferred_terminate_and_kill_workers_have_distinct_causes() {
         for user in [false, true] {
@@ -3866,6 +3886,39 @@ mod pp_tests {
             let failures: Vec<Time> = log.lock().unwrap().failure.iter().map(|f| f.0).collect();
             assert_eq!(failures, vec![35.0, 69.5]);
             assert_no_dup_or_loss(&c);
+        }
+
+        /// Review fix: a zero-lead kill reaches the policy only at its detection, a standby's
+        /// loss included. PP4 (P' = 3), pp_detect_s = 10: member 1 lost at 5, detected at 15:
+        /// shrink to [0,2,3] (joins 19) and standby 4 launched (boots 20). Standby 4 is killed
+        /// with zero lead at 19.5 while P' = 3 serves: its capacity and billing end at 19.5, but
+        /// `pp_shrink_restart` learns of it (and launches standby 5) only at 29.5.
+        #[test]
+        fn zero_lead_standby_loss_reaches_the_policy_at_detection() {
+            let mut fx = fx4(&[3]);
+            fx.pp.as_mut().unwrap().detect_s = 10.0;
+            fx.t_end = 80.0;
+            let (c, _) = run(fx, Some(ShrinkParams::default()), &[(1, 5.0, &[1], 0.0), (2, 19.5, &[4], 0.0)]);
+            assert_eq!(c.insts[&InstanceId(4)].launched_s, 15.0);
+            assert_eq!(c.insts[&InstanceId(4)].end, Some((19.5, EndKind::ProviderKill)));
+            assert_eq!(c.insts[&InstanceId(5)].launched_s, 29.5, "{:?}", widths(&c));
+            assert_eq!(c.insts.len(), 6);
+            // P' = 3 joins at 19; standby 5 boots at 34.5: restore [0,5,2,3] joins at 38.5.
+            assert_eq!(joined(&c), vec![(0.0, 4), (19.0, 3), (38.5, 4)], "{:?}", widths(&c));
+            assert_no_dup_or_loss(&c);
+        }
+
+        /// Review fix: a deferred kill notification extends the tail like a detection. As
+        /// above with `t_end` = 25: the standby loss (no execution, so no PP detection) is
+        /// noticed at 29.5, past `t_end` with nothing else pending; the run still reaches it.
+        #[test]
+        fn deferred_standby_kill_notice_extends_the_tail() {
+            let mut fx = fx4(&[3]);
+            fx.pp.as_mut().unwrap().detect_s = 10.0;
+            fx.t_end = 25.0;
+            let (c, _) = run(fx, Some(ShrinkParams::default()), &[(1, 5.0, &[1], 0.0), (2, 19.5, &[4], 0.0)]);
+            assert_eq!(c.insts[&InstanceId(4)].end, Some((19.5, EndKind::ProviderKill)));
+            assert_eq!(c.insts.get(&InstanceId(5)).map(|i| i.launched_s), Some(29.5), "{:?}", widths(&c));
         }
 
         /// A grace period longer than the replacement's boot: the replica waits and restarts
