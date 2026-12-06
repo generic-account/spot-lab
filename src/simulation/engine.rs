@@ -1092,7 +1092,7 @@ pub struct RequestProgress {
 }
 
 /// Information about the iteration that ran during a `step` call. Present
-/// when the popped event was a `WorkerReady` that resulted in scheduled work.
+/// when the popped event retired a batch (`BatchRetire`, or `StageDone` at the last stage).
 #[derive(Debug, Clone)]
 pub struct IterationInfo {
     pub pool: PoolId,
@@ -1137,7 +1137,6 @@ pub enum StepKind {
     Arrival,
     Iteration,
     LinkComplete,
-    HandoffStart,
     PrefetchDue,
     /// A replica added with [`Engine::add_worker`] became ready.
     WorkerJoined,
@@ -1572,6 +1571,14 @@ impl Engine {
             .pools
             .get(pool)
             .ok_or_else(|| format!("no pool {pool}"))?;
+        // Decision 3 (convergence §2(b)): vLLM rejects speculative decoding with the async V2
+        // runner at any P, and with pipeline parallelism (P > 1).
+        if p.spec.scheduler.pipeline.runner() == crate::config::PpRunner::AsyncV2 {
+            return Err(format!("pool {pool}: speculative decoding is not supported with runner = \"async_v2\""));
+        }
+        if p.spec.pp_timing.is_some() {
+            return Err(format!("pool {pool}: speculative decoding is not supported with pipeline parallelism (P > 1)"));
+        }
         if p.spec.cluster.pricer.is_some() {
             if cfg.measured_cost.is_some() {
                 return Err(
@@ -3805,7 +3812,7 @@ impl Engine {
     /// Arm each member's next prefetch plan as its own event, so it fires whether or not the
     /// replica is busy then. Requests parked on a KV promotion need no timer: the memory
     /// graph's `FlowDrain` wakes the replica when the transfer completes.
-    fn arm_prefetch(&mut self, pool: PoolId, members: &[usize]) {
+    pub(super) fn arm_prefetch(&mut self, pool: PoolId, members: &[usize]) {
         let now = self.current_time;
         for &m in members {
             if let Some(t) = self.topology.pools[pool].worker(m).scheduler.next_prefetch_at() {
@@ -4533,7 +4540,7 @@ fn classify_reusable_kv(model: &ModelSpec, observation: ReusableKvObservation) -
 /// decode requests `parts[m]` at `width` positions each: the union batch on
 /// the replica's step cost plus, across DP-attention ranks priced on the
 /// roofline, the attention skew — the slowest rank's own-GPU attention over
-/// the mean rank's — as [`Engine::run_iteration`] charges it. One part is a
+/// the mean rank's — as the executor's pricing charges it. One part is a
 /// replica without DP-attention. What the draft planner weighs each
 /// candidate depth by. SPOTLAB: patch 2b. A step pricer prices the parts
 /// as the replica's ranks, one batch each.
@@ -4744,7 +4751,7 @@ mod tests {
             engine.topology.pools[pool].worker(slot).scheduler.kv_cache_manager().total_blocks()
         };
         let (pool, slot) = engine.topology.slot_of[&narrow];
-        assert!(engine.topology.pools[pool].worker(slot).pp.is_none());
+        assert!(!engine.topology.pools[pool].worker(slot).pipe.as_ref().unwrap().is_stages());
         assert_eq!(blocks(&engine, narrow), 32);
         // The configured width still attaches after the narrow worker retires.
         engine.kill_worker(0, narrow).unwrap();

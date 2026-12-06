@@ -2307,3 +2307,42 @@ fn a_prefill_shrunk_to_pp1_hands_off_in_one_leg() {
     assert_eq!(h.bytes, 4 * BLOCK_BYTES);
     assert_eq!(h.legs.iter().map(|l| (l.layers, l.bytes)).collect::<Vec<_>>(), vec![(8, 4 * BLOCK_BYTES)]);
 }
+
+/// Convergence stepping rule 5: under async V2 at P = 1 (`Q = 2`) a request freezes for a
+/// migration only with none of its entries in flight, so the source never freezes KV of
+/// uncommitted tokens: every token is produced once, and nothing of `a` commits on the source
+/// after its freeze.
+#[test]
+#[ignore = "needs conv-sched"]
+fn async_p1_migration_waits_for_inflight_entries() {
+    let mut s = scheduler(16, 512);
+    s.pipeline.runner = Some(crate::config::PpRunner::AsyncV2);
+    let mut e = pd_with(2, 1e9, s);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    let mut outs = decode_until(&mut e, "a", 20);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    e.begin_migration("a", dst, 3).unwrap();
+    let mut t_freeze = None;
+    for o in run(&mut e) {
+        for m in &o.migrations {
+            if let MigrationEventKind::Frozen { t, .. } = m.kind {
+                t_freeze = Some(t);
+            }
+        }
+        outs.push(o);
+    }
+    let tf = t_freeze.expect("a froze");
+    let src_after: usize = outs
+        .iter()
+        .filter_map(|o| o.iteration.as_ref())
+        .filter(|it| it.worker_id == src && it.end_time > tf)
+        .flat_map(|it| it.progress.iter())
+        .filter(|p| p.request_id == "a")
+        .count();
+    assert_eq!(src_after, 0, "no entry of a retires on the source after the freeze");
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].num_output_tokens, 300);
+    assert_eq!(committed(&outs, "a"), 300);
+}

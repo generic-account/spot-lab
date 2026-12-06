@@ -893,6 +893,9 @@ impl Engine {
         for &m in &members {
             self.flush_kv_events(pool, m);
         }
+        // Each member's next prefetch plan fires as its own event, busy or not (as legacy armed
+        // it after every scheduling pass, empty ones included).
+        self.arm_prefetch(pool, &members);
 
         if formed.is_empty() {
             if !is_stages {
