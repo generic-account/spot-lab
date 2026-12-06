@@ -29,7 +29,7 @@ fn marks(r: &buffer::LReq, kind: &str) -> Vec<f64> {
 }
 
 fn detection(d: &Driver) -> serde_json::Value {
-    d.detection_summary().expect("summary.detection with detect_s > 0")
+    crate::driver::outputs::detection_summary(&crate::driver::readout::RuntimeReadout::detect_stats(d)).expect("summary.detection with detect_s > 0")
 }
 
 /// A lone request in flight at the kill fails at t_k = 1, is held, and reaches the policy with
@@ -131,7 +131,7 @@ fn zero_detect_s_is_the_immediate_path() {
     let d = &out.driver;
     assert_eq!(kinds(d, 0), vec![(1.0, "notice"), (1.0, "kill")]);
     assert_eq!(kinds(d, 1), vec![(1.0, "launch"), (14.0, "ready_join")]);
-    assert!(d.detection_summary().is_none());
+    assert!(crate::driver::outputs::detection_summary(&crate::driver::readout::RuntimeReadout::detect_stats(d)).is_none());
     assert!(log.lock().unwrap().contains(&"on_kill:0:true:1@1".to_string()));
 }
 

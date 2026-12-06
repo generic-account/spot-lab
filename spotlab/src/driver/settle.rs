@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use inference_lab::simulation::WorkerId;
 use serde_json::json;
 use spotlab_core::{
-    ExecutionKey, InstanceId, LifecycleState, PpPhysicalLossKind, ReplicaState, Role, SlotOccupancy,
-    Time,
+    ExecutionKey, InstanceId, LifecycleState, LossCause, LostRequest, PpPhysicalLossKind, ReplicaLost, ReplicaState,
+    Role, SlotOccupancy, Time,
 };
 
 use super::buffer::{RecoveryMark, Status};
@@ -69,6 +69,9 @@ pub(crate) struct Settlement {
     pub detected: Vec<DetectedLoss>,
     /// Request-only failures of replica-keyed roles (dispatched as `on_pp_failure`).
     pub request_failures: Vec<(Role, Option<ExecutionKey>, LostAttempt)>,
+    /// Each failed execution's "invalidated" event row and head (slot-0) member, until its
+    /// detection fills the row's `ReplicaLost`.
+    pub invalidated_rows: BTreeMap<ExecutionKey, (usize, Option<InstanceId>)>,
 }
 
 impl Driver {
@@ -216,7 +219,7 @@ impl Driver {
                 for (key, l) in losses {
                     self.rt_release_failed(key, &l);
                     let members = l.members.iter().flatten().copied().collect();
-                    self.rt_event(key, "drained", l.worker, members, None);
+                    self.rt_event(key, "drained", l.worker, members);
                 }
                 continue;
             }
@@ -261,7 +264,8 @@ impl Driver {
                     r.recovery.push(RecoveryMark { t: now, kind: "failed", instance: at });
                 }
                 self.settle.failed_members.insert(key, members.clone());
-                self.rt_event(key, "invalidated", l.worker, members, None);
+                let row = self.rt_event(key, "invalidated", l.worker, members);
+                self.settle.invalidated_rows.insert(key, (row, l.members.first().copied().flatten()));
                 affected.push(AffectedExecution {
                     failed_key: key,
                     successor_key: l.successor,
@@ -408,8 +412,48 @@ impl Driver {
                 self.tr(|| format!("detect:{}", id.0));
             }
         }
+        self.rt_record_replica_lost(&detected);
         self.settle.detected.push(detected);
         Ok(())
+    }
+
+    /// Fills each affected execution's "invalidated" row with its `ReplicaLost` (outputs.v3
+    /// `replica_events.failure`): the cause and the replay list as detection delivers them.
+    fn rt_record_replica_lost(&mut self, d: &DetectedLoss) {
+        for e in &d.executions {
+            let Some((row, head)) = self.settle.invalidated_rows.remove(&e.failed_key) else { continue };
+            let head_lost = head.is_some_and(|h| d.victims.iter().any(|v| v.instance == h));
+            let cause = match (d.victims.is_empty(), d.retirement) {
+                (false, _) => LossCause::PhysicalLoss { victims: d.victims.clone(), head_lost },
+                (true, Some(kind)) => LossCause::Retirement(kind),
+                (true, None) => continue,
+            };
+            let repair = Some(e.successor_key).filter(|&k| {
+                self.rt_current(k) && self.rt.replicas[k.replica.0].state == ReplicaState::Orphaned
+            });
+            let failures = e
+                .failures
+                .iter()
+                .map(|f| LostRequest {
+                    req_idx: f.req_idx,
+                    id: f.id.clone(),
+                    attempt: f.attempt,
+                    instance: self.buf.reqs[f.req_idx].instance,
+                    reason: f.reason,
+                    failed_at: f.failed_at,
+                })
+                .collect();
+            self.rt.events[row].failure = Some(ReplicaLost {
+                role: d.role,
+                failed_execution: Some(e.failed_key),
+                expected_repair: repair,
+                cause,
+                failures,
+                lead_zero: d.lead_zero,
+                occurred_at: d.occurred_at,
+                detect_at: d.detect_at,
+            });
+        }
     }
 
     /// Phase 5a: pending action outcomes, then every cause due now, reach the policy.
@@ -417,19 +461,5 @@ impl Driver {
         self.pp_dispatch_actions()?;
         self.rt_detect_due(self.now, false)?;
         self.dispatch_detected(false)
-    }
-
-    /// `summary.detection` (arch §8.9), only when some role has `detect_s > 0`.
-    pub(crate) fn detection_summary(&self) -> Option<serde_json::Value> {
-        let d = self.p.roles.iter().map(|r| r.detect_s).fold(0.0, f64::max);
-        (d > 0.0).then(|| {
-            let s = self.loss.stats_total();
-            json!({
-                "detect_s": d,
-                "deferred_kills": s.deferred_kills,
-                "routed_to_dead": s.routed_to_dead,
-                "failed_at_detect": s.failed_at_detect,
-            })
-        })
     }
 }

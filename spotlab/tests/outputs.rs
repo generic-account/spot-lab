@@ -1,5 +1,6 @@
-//! Run outputs v1 (docs/design/outputs.md §8; schemas §6.7): level invariance, determinism,
-//! the §2.4 time-series conservation invariants, and `requests.parquet` vs the legacy JSON.
+//! Run outputs (docs/design/outputs.md §8; schemas §6.7; `outputs.v3`, convergence.md §2(g)):
+//! level invariance, determinism, the §2.4 time-series conservation invariants,
+//! `requests.parquet` vs the legacy JSON, and the v3 replica outputs of width-1 runs.
 //!
 //! Runs the golden fixtures (`tests/golden/fixtures/*.toml`, small and fast) both with the real
 //! binary and in process. Run with `cargo test -p spotlab outputs_`.
@@ -180,6 +181,7 @@ fn outputs_level_invariance() {
             "manifest.json",
             "run.toml",
             "actions.parquet",
+            "replica_events.parquet",
             "requests.jsonl.zst",
             "sessions.jsonl.zst",
             "flows.jsonl.zst",
@@ -394,5 +396,46 @@ fn outputs_requests_parquet_matches_json() {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// `outputs.v3` on width-1 runs (convergence.md §2(g)): the schema, `replica_events.parquet` at
+/// every level, `summary.replicas` for every role (no `summary.pp`), and per-member
+/// `ts_replica.v2` columns (one member, slot 0, a replica id per worker).
+#[test]
+fn outputs_v3_width_one() {
+    for name in ["replay", "pd"] {
+        for level in [Level::Minimal, Level::Standard] {
+            let Run { art, dir, .. } = run_written(name, level);
+            let ctx = format!("{name}@{}", level.as_str());
+            let o: Value = serde_json::from_slice(&std::fs::read(dir.join("outputs.json")).unwrap()).unwrap();
+            assert_eq!(o["schema"], "outputs.v3", "{ctx}");
+            assert_eq!(o["files"]["replica_events.parquet"]["schema"], "replica_events.v1", "{ctx}");
+            Tab::read(&dir.join("replica_events.parquet"));
+            let roles: Vec<&str> = o["roles"].as_array().unwrap().iter().map(|r| r.as_str().unwrap()).collect();
+            let reps = art.summary["replicas"].as_object().unwrap_or_else(|| panic!("{ctx}: no summary.replicas"));
+            let mut have: Vec<&str> = reps.keys().map(String::as_str).collect();
+            let mut want = roles.clone();
+            have.sort();
+            want.sort();
+            assert_eq!(have, want, "{ctx}");
+            for (role, r) in reps {
+                assert_eq!(r["planned_width"], 1, "{ctx}: {role}");
+            }
+            assert!(art.summary.get("pp").is_none(), "{ctx}");
+            assert!(art.summary.get("detection").is_none(), "{ctx}: no role delays detection");
+            if level == Level::Standard {
+                assert_eq!(o["files"]["ts_replica.parquet"]["schema"], "ts_replica.v2", "{ctx}");
+                let ts = Tab::read(&dir.join("ts_replica.parquet"));
+                assert!(ts.len() > 0, "{ctx}");
+                assert!(ts.num("member_slot").iter().all(|&s| s == 0.0), "{ctx}: width-1 members are slot 0");
+                let (w, id) = (ts.num("worker"), ts.num("replica_id"));
+                let mut by_worker = BTreeMap::new();
+                for (w, id) in w.iter().zip(&id) {
+                    assert_eq!(*by_worker.entry(*w as u64).or_insert(*id), *id, "{ctx}: one replica per worker");
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

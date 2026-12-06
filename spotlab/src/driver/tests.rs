@@ -3669,7 +3669,7 @@ mod pp_tests {
     }
 
     #[test]
-    fn configured_pp1_uses_membership_and_v2_output_at_every_level() {
+    fn configured_pp1_uses_membership_and_v3_output_at_every_level() {
         let dir = std::env::temp_dir().join(format!("spotlab-pp-output-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut history = None;
@@ -3678,14 +3678,14 @@ mod pp_tests {
             d.set_outputs_level(level);
             let d = d.run().unwrap().driver;
             let summary = d.artifacts(false).summary;
-            assert_eq!(summary["pp"]["aggregated"]["serving_replica_s_by_p"]["1"], json!(31.0));
-            assert_eq!(summary["pp"]["aggregated"]["reconfiguring_replica_s"], json!(9.0));
+            assert_eq!(summary["replicas"]["aggregated"]["serving_replica_s_by_p"]["1"], json!(31.0));
+            assert_eq!(summary["replicas"]["aggregated"]["reconfiguring_replica_s"], json!(9.0));
             assert_eq!(d.rt.replicas[0].key(), key(1));
             d.write_outputs(&dir, "fixture").unwrap();
             let o: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("outputs.json")).unwrap()).unwrap();
-            assert_eq!(o["schema"], "outputs.v2");
-            assert_eq!(o["files"]["pp_replica_events.parquet"]["rows"], json!(6));
-            let bytes = std::fs::read(dir.join("pp_replica_events.parquet")).unwrap();
+            assert_eq!(o["schema"], "outputs.v3");
+            assert_eq!(o["files"]["replica_events.parquet"]["rows"], json!(6));
+            let bytes = std::fs::read(dir.join("replica_events.parquet")).unwrap();
             if let Some(prev) = &history { assert_eq!(prev, &bytes); }
             history = Some(bytes);
         }
@@ -3765,7 +3765,7 @@ mod pp_tests {
         }
 
         fn by_p(d: &Driver) -> serde_json::Value {
-            d.artifacts(false).summary["pp"]["aggregated"].clone()
+            d.artifacts(false).summary["replicas"]["aggregated"].clone()
         }
 
         fn joined(d: &Driver) -> Vec<(Time, usize)> {
@@ -4151,7 +4151,7 @@ mod pp_tests {
         }
 
         fn ss(d: &Driver) -> serde_json::Value {
-            d.artifacts(false).summary["pp"]["aggregated"]["spotserve"].clone()
+            d.artifacts(false).summary["replicas"]["aggregated"]["spotserve"].clone()
         }
 
         /// Kill -> re-shard -> publish, with KV migration, replay and restore. 2 x PP4, member 1
@@ -4635,7 +4635,7 @@ mod pp_tests {
             let mut a = fx2x4();
             a.pp.as_mut().unwrap().reshard = None;
             let (d, _) = run(a, &[(1, 5.0, &[1], 0.0)], false);
-            assert!(d.artifacts(false).summary["pp"]["aggregated"].get("spotserve").is_none());
+            assert!(d.artifacts(false).summary["replicas"]["aggregated"].get("spotserve").is_none());
         }
     }
 }

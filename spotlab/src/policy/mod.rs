@@ -17,6 +17,8 @@ mod pp_shrink;
 mod pp_spotserve;
 pub mod reshard_plan;
 pub mod tags;
+pub mod v3;
+pub use v3::build_v3;
 pub use pp_restart::VllmRestart;
 pub use pp_spotserve::PpSpotServe;
 pub use pp_shrink::{PpRestore, PpShrinkRestart, ShrinkParams};

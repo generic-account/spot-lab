@@ -563,7 +563,7 @@ impl Driver {
                 self.rt_reserve(MemberKey { execution: key, slot }, d);
             }
             self.rt.replicas[key.replica.0].state = ReplicaState::Reconfiguring;
-            self.rt_event(key, "planned", None, target.devices.clone(), None);
+            self.rt_event(key, "planned", None, target.devices.clone());
             keys.push(key);
         }
         txn.keys = keys;
@@ -904,7 +904,7 @@ impl Driver {
                 inst.set_state(self.now, LifecycleState::Serving);
                 self.event("ready_join", Some(id), None, json!({ "standby": false }));
             }
-            self.rt_event(key, "joined", Some(worker), ids.clone(), None);
+            self.rt_event(key, "joined", Some(worker), ids.clone());
             workers.push((worker, ids[0]));
         }
         self.ss_clear_flags(txn.role);

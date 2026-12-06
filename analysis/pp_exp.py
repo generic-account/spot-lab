@@ -3,7 +3,7 @@
 
 Every function takes the frames the existing readers return: the ledger (`analysis.ledger.build`,
 one row per run: cost, ``n_slo__<L>``, ``n_counted``, candidate columns, ``meta_cell``, ``rep``,
-``pp_<role>_*`` from ``summary.pp``), ``pp_replica_events`` (`analysis.outputs.load_pp_replica_events`)
+``replicas_<role>_*`` from ``summary.replicas``), ``replica_events`` (`analysis.outputs.load_replica_events`)
 and ``requests`` (`analysis.outputs.load_requests`). Nothing here re-reads run files except
 `add_run_columns` (``run.toml`` policy parameters and the timing label, which the ledger lacks).
 
@@ -352,7 +352,7 @@ def paired_vs_single(df: pd.DataFrame, slo: str, q_min: float, *, mode: str = "l
 
 # ------------------------------------------------------------------------------ replica downtime
 def replica_episodes(ev: pd.DataFrame, window: Optional[Dict[str, tuple]] = None) -> pd.DataFrame:
-    """Down episodes per PP replica from ``pp_replica_events``: each ``invalidated`` or
+    """Down episodes per replica from ``replica_events``: each ``invalidated`` or
     ``drained`` transition opens an episode that the replica's next ``joined`` closes.
 
     Columns: ``run_id, role, replica_id, generation, t_down, t_up`` (NaN if not rejoined before the
@@ -417,12 +417,12 @@ def replica_downtime(episodes: pd.DataFrame, by: Sequence[str] = ("run_id", "rol
 
 # ------------------------------------------------------------------------------ degraded time
 def degraded_time(df: pd.DataFrame, role: str = "aggregated") -> pd.DataFrame:
-    """Per run, from ``summary.pp`` (ledger ``pp_<role>_*`` columns, replica-seconds clipped to the
+    """Per run, from ``summary.replicas`` (ledger ``replicas_<role>_*`` columns, replica-seconds clipped to the
     costed window): ``orphaned_s``, ``reconfiguring_s``, ``serving_full_s`` (serving at the
     planned P), ``serving_degraded_s`` (serving at P′ < P: restart-smaller recovery, when
     enabled), and the shares of replica-time ``down_frac`` = (orphaned + reconfiguring) / total
     and ``degraded_frac`` = serving_degraded / total. Legacy rows (no PP summary) get NaN."""
-    pfx = f"pp_{role}_"
+    pfx = f"replicas_{role}_"
     P = pp_width(df, role)
     serving_cols = [c for c in df.columns if c.startswith(pfx + "serving_p") and c.endswith("_replica_s")]
     width = {c: int(c[len(pfx + "serving_p"):-len("_replica_s")]) for c in serving_cols}
@@ -528,8 +528,8 @@ def report(runs_dir, out, slo: str = "interactive", q_min: float = 0.95, plan_di
     fr = frontier(led, slo)
     pv = paired_vs_single(led, slo, q_min)
     try:
-        ev = O.load_pp_replica_events(runs_dir, plan_dir=plan_dir)
-    except Exception:  # noqa: BLE001 (no PP runs / no v2 outputs)
+        ev = O.load_replica_events(runs_dir, plan_dir=plan_dir)
+    except Exception:  # noqa: BLE001 (no run with a replica history)
         ev = pd.DataFrame()
     win = {r.run_id: (r.t_warm_s, r.t_end_s) for r in led.itertuples() if isinstance(getattr(r, "run_id", None), str)}
     eps = replica_episodes(ev, win)

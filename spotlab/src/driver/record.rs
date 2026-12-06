@@ -18,6 +18,7 @@ use spotlab_core::{Bill, InstanceId, LaunchPurpose, LifecycleState, Market, Path
 use super::buffer::{LReq, Status};
 use super::config::SloConfig;
 use super::instances::{EndKind, Inst};
+use super::readout::RuntimeReadout;
 use super::{Driver, InstanceEvent};
 
 /// Log2-spaced histogram, 8 sub-buckets per octave over [1e-4 s, 1e4 s), plus under/overflow
@@ -666,11 +667,11 @@ impl Driver {
             names.iter().enumerate().map(|(k, n)| (n.to_string(), f(k))).collect::<serde_json::Map<_, _>>().into()
         };
         let s = summary.as_object_mut().unwrap();
-        if !self.pp_roles().is_empty() {
-            s.insert("pp".into(), self.pp_summary());
-        }
-        // arch §8.9: only with a detection delay.
-        if let Some(d) = self.detection_summary() {
+        // outputs.v3 (convergence.md §2(g)): every role's replica summary; detection counters
+        // whenever some role has a detection delay (arch §8.9).
+        let readout = self.readout();
+        s.insert("replicas".into(), super::outputs::replicas_summary(readout, self.p.t_end));
+        if let Some(d) = super::outputs::detection_summary(&readout.detect_stats()) {
             s.insert("detection".into(), d);
         }
         s.insert("slo_fail".into(), per_l(&|k| cats_json(&slo_fail[k])));
@@ -808,52 +809,6 @@ impl Driver {
     /// abort, and counted / SLO units by start. Summation order per period: instances by id, then
     /// flows, then migrations (the legacy daily order).
     ///
-    fn pp_summary(&self) -> Value {
-        use spotlab_core::ReplicaState;
-        #[derive(Default)]
-        struct Totals {
-            orphaned: f64,
-            reconfiguring: f64,
-            serving: BTreeMap<usize, f64>,
-        }
-        let mut totals: BTreeMap<_, Totals> = self.pp_roles().into_iter().map(|r| (r, Totals::default())).collect();
-        let mut last = BTreeMap::new();
-        let mut add = |event: &super::runtime::ReplicaEvent, end: f64| {
-            let dt = (end.min(self.p.t_end) - event.time.max(self.p.t_warm)).max(0.0);
-            let role = totals.get_mut(&event.role).unwrap();
-            match event.state {
-                ReplicaState::Orphaned => role.orphaned += dt,
-                ReplicaState::Reconfiguring => role.reconfiguring += dt,
-                ReplicaState::Serving => *role.serving.entry(event.width).or_default() += dt,
-            }
-        };
-        for event in self.pp_replica_events() {
-            if let Some(previous) = last.insert(event.key.replica, event) {
-                add(previous, event.time);
-            }
-        }
-        for event in last.into_values() {
-            add(event, self.p.t_end);
-        }
-        Value::Object(totals.into_iter().map(|(role, totals)| {
-            let spec = self.role_spec(role).unwrap().pp.as_ref().unwrap();
-            let mut entry = json!({
-                "orphaned_replica_s": totals.orphaned,
-                "reconfiguring_replica_s": totals.reconfiguring,
-                "serving_replica_s_by_p": totals.serving,
-                "reload": spec.reload,
-                "detect_s": self.role_spec(role).unwrap().detect_s,
-                "restart_s": spec.restart_s,
-                "local_reload_bytes_per_s": spec.local_bytes_per_s,
-            });
-            // SPOTLAB: PP recovery (b). Only `pp_spotserve` runs carry the re-shard block.
-            if let Some(r) = &spec.reshard {
-                entry["spotserve"] = self.ss_summary(role, r.init_s, spec.stages.len());
-            }
-            (role.to_string(), entry)
-        }).collect())
-    }
-
     /// Attribution of a time t: with `legacy_day = Some(Δ)` (`summary.daily`), the pre-R3
     /// quotient arithmetic exactly (units `⌊(t − t_warm)/Δ⌋`, charges `(t − t_warm)/Δ as usize`,
     /// clamped), so daily outputs are bit-identical to pre-R3 for every input. With `None`

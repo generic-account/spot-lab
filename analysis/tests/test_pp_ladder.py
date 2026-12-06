@@ -345,7 +345,7 @@ def test_step4_in_flight_closed_form_uses_the_manifest_hop(monkeypatch, tmp_path
     monkeypatch.setattr(L, "_runs", lambda d, strict=True: pd.DataFrame(
         {"run_id": ["k"], "run_dir": [str(tmp_path)], "mode": ["long_horizon"], "P": [4]}))
     monkeypatch.setattr(L, "_run_inputs", lambda row: I)
-    monkeypatch.setattr(O, "load_pp_replica_events", lambda d: pd.DataFrame({"transition": []}))
+    monkeypatch.setattr(O, "load_replica_events", lambda d: pd.DataFrame({"transition": []}))
     monkeypatch.setattr(O, "load_requests", lambda d: pd.DataFrame())
     monkeypatch.setattr(L, "check_kill", lambda ev, req, **kw: {"pass": True})
     seen = {}

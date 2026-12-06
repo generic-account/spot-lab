@@ -12,6 +12,11 @@
       "rows": 5,
       "schema": "actions.v1"
     },
+    "replica_events.parquet": {
+      "bytes": 5909,
+      "rows": 7,
+      "schema": "replica_events.v1"
+    },
     "requests.parquet": {
       "bytes": 13239,
       "rows": 30,
@@ -23,9 +28,9 @@
       "schema": "ts_fleet.v1"
     },
     "ts_replica.parquet": {
-      "bytes": 5829,
+      "bytes": 6365,
       "rows": 31,
-      "schema": "ts_replica.v1"
+      "schema": "ts_replica.v2"
     },
     "ts_role.parquet": {
       "bytes": 8323,
@@ -38,7 +43,7 @@
   "roles": [
     "aggregated"
   ],
-  "schema": "outputs.v1",
+  "schema": "outputs.v3",
   "slo_names": [
     "interactive",
     "relaxed"

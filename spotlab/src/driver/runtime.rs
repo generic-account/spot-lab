@@ -15,6 +15,7 @@ use spotlab_core::{
 };
 
 use super::instances::{LayoutSpec, MemberKey, MemberSlot};
+use super::readout::{MemberRow, PipeEnd, ReplicaEventRec, RoleDetectStats, RoleReplicaSummary, RuntimeReadout};
 use super::*;
 
 #[path = "pp_reshard.rs"]
@@ -96,19 +97,6 @@ struct LoadIntent {
     gen: u64,
 }
 
-pub(crate) struct ReplicaEvent {
-    pub time: Time,
-    pub key: ExecutionKey,
-    pub role: Role,
-    pub transition: &'static str,
-    pub state: ReplicaState,
-    pub width: usize,
-    pub layout: LayoutId,
-    pub worker: Option<WorkerId>,
-    pub members: Vec<InstanceId>,
-    pub failure: Option<PpFailure>,
-}
-
 /// Replica membership and lifecycle state of a run (spec §2(d)).
 #[derive(Default)]
 pub(crate) struct ReplicaRuntime {
@@ -137,7 +125,7 @@ pub(crate) struct ReplicaRuntime {
     pub action_results: VecDeque<(PpActionId, PpActionOutcome)>,
     dispatching_actions: bool,
     pub collecting: bool,
-    pub events: Vec<ReplicaEvent>,
+    pub events: Vec<ReplicaEventRec>,
     /// SPOTLAB: PP recovery (b). The in-flight role-wide re-shard (one per run: one role).
     pub(super) txn: Option<SsTxn>,
     next_txn: u64,
@@ -324,7 +312,7 @@ impl Driver {
                 self.replica_mut(key).state = ReplicaState::Reconfiguring;
                 self.rt_attach_record(key, worker, members.clone());
                 self.replica_mut(key).state = ReplicaState::Serving;
-                self.rt_event(key, "joined", Some(worker), members, None);
+                self.rt_event(key, "joined", Some(worker), members);
             }
             if spec.pp.is_some()
                 && self.insts.values().any(|i| i.role == spec.role && i.standby && i.phys.weights_resident)
@@ -430,7 +418,7 @@ impl Driver {
             self.insts.get_mut(&id).unwrap().il_workers.push(worker.0);
         }
         self.obs_register(ids[0], &[worker.0]);
-        self.rt_event(key, "attached", Some(worker), ids, None);
+        self.rt_event(key, "attached", Some(worker), ids);
     }
 
     pub(super) fn pp_view(&self, id: ReplicaId) -> Option<PpReplicaView> {
@@ -532,11 +520,10 @@ impl Driver {
         transition: &'static str,
         worker: Option<WorkerId>,
         members: Vec<InstanceId>,
-        failure: Option<PpFailure>,
-    ) {
+    ) -> usize {
         let r = &self.rt.replicas[key.replica.0];
         let attached = worker.and_then(|w| self.rt.worker_to_exec.get(&w));
-        self.rt.events.push(ReplicaEvent {
+        self.rt.events.push(ReplicaEventRec {
             time: self.now,
             key,
             role: r.role,
@@ -545,10 +532,12 @@ impl Driver {
             // The actual P of the execution the event describes (a re-slot changes it).
             width: attached.map_or(r.slots.len(), |s| s.members.len()),
             layout: attached.map_or(r.layout, |s| s.layout),
-            worker,
+            worker: worker.map(|w| w.0),
             members,
-            failure,
+            // Set at detection, from the cause's `ReplicaLost` ("invalidated" rows).
+            failure: None,
         });
+        self.rt.events.len() - 1
     }
 
     // ---------------------------------------------------------------------------------------
@@ -796,7 +785,7 @@ impl Driver {
             r.authorized = true;
         }
         let members = self.replica(key).slots.iter().filter_map(|s| s.occupant).collect();
-        self.rt_event(key, "planned", None, members, None);
+        self.rt_event(key, "planned", None, members);
         if stopped {
             self.rt_authorize(key);
         }
@@ -872,7 +861,7 @@ impl Driver {
             r.init_s_override = init_s;
             let member = MemberKey { execution: key, slot: 0 };
             self.rt_reserve(member, instance);
-            self.rt_event(key, "planned", None, vec![instance], None);
+            self.rt_event(key, "planned", None, vec![instance]);
             self.rt_install_member(member, instance);
         }
     }
@@ -1296,7 +1285,7 @@ impl Driver {
                 self.event("ready_join", Some(id), None, json!({ "standby": false }));
             }
         }
-        self.rt_event(key, "joined", Some(worker), ids.clone(), None);
+        self.rt_event(key, "joined", Some(worker), ids.clone());
         self.tr(|| format!("joined:{}", worker.0));
         Ok(ids)
     }
@@ -1649,15 +1638,83 @@ impl Driver {
         self.rt.dispatching_actions = false;
         Ok(())
     }
+}
 
-    /// Roles with a configured PP layout (outputs.v2 `pp` blocks, until outputs.v3).
-    pub(super) fn pp_roles(&self) -> Vec<Role> {
-        self.p.roles.iter().filter(|r| r.pp.is_some()).map(|r| r.role).collect()
+// -------------------------------------------------------------------------------------------
+// readout (spec §2(g)): what the output writers read
+
+impl Driver {
+    /// The runtime as the output writers read it (convergence.md §2(g)).
+    pub(crate) fn readout(&self) -> &Self {
+        self
+    }
+}
+
+impl RuntimeReadout for Driver {
+    fn roles(&self) -> Vec<Role> {
+        let mut v: Vec<Role> = self.p.roles.iter().map(|r| r.role).collect();
+        v.sort();
+        v.dedup();
+        v
     }
 
-    /// Replica events of PP roles (outputs.v2 `pp_replica_events`, until outputs.v3).
-    pub(super) fn pp_replica_events(&self) -> Vec<&ReplicaEvent> {
-        let roles = self.pp_roles();
-        self.rt.events.iter().filter(|e| roles.contains(&e.role)).collect()
+    fn replica_events(&self) -> &[ReplicaEventRec] {
+        &self.rt.events
+    }
+
+    fn role_replica_summary(&self, role: Role, end: Time) -> RoleReplicaSummary {
+        let planned = self.rt.planned(role);
+        let reshard = self.role_spec(role).and_then(|s| s.pp.as_ref()).and_then(|p| p.reshard.as_ref());
+        let mut s = RoleReplicaSummary {
+            planned_width: planned.width,
+            detect_s: self.role_detect_s(role),
+            init_s: planned.init_s,
+            reload: planned.reload,
+            spotserve: reshard.map(|r| self.ss_summary(role, r.init_s, planned.width)),
+            ..Default::default()
+        };
+        super::outputs::integrate_replica_events(&self.rt.events, role, self.p.t_warm, end.min(self.p.t_end), &mut s);
+        s
+    }
+
+    fn detect_stats(&self) -> BTreeMap<Role, RoleDetectStats> {
+        self.roles()
+            .into_iter()
+            .map(|role| (role, {
+                let s = self.loss.stats(role);
+                RoleDetectStats {
+                    detect_s: self.role_detect_s(role),
+                    deferred_kills: s.deferred_kills,
+                    routed_to_dead: s.routed_to_dead,
+                    failed_at_detect: s.failed_at_detect,
+                }
+            }))
+            .collect()
+    }
+
+    fn replica_members(&self) -> Vec<MemberRow> {
+        let mut rows = Vec::new();
+        for r in &self.rt.replicas {
+            let Some(w) = r.worker else { continue };
+            let Some(a) = self.rt.worker_to_exec.get(&w).filter(|a| a.key == r.key()) else { continue };
+            for (slot, m) in a.members.iter().enumerate() {
+                rows.push(MemberRow { key: a.key, role: a.role, slot: slot as u16, instance: m.instance, worker: Some(w.0) });
+            }
+        }
+        rows.sort_by_key(|r| (r.key, r.slot));
+        rows
+    }
+
+    fn worker_execution(&self, worker: u32) -> Option<ExecutionKey> {
+        self.rt.worker_to_exec.get(&WorkerId(worker)).map(|a| a.key)
+    }
+
+    fn worker_instance(&self, worker: u32, end: PipeEnd) -> Option<InstanceId> {
+        let a = self.rt.worker_to_exec.get(&WorkerId(worker))?;
+        match end {
+            PipeEnd::First => a.members.first(),
+            PipeEnd::Last => a.members.last(),
+        }
+        .map(|m| m.instance)
     }
 }

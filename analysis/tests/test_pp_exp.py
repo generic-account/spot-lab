@@ -152,10 +152,10 @@ def test_replica_episodes_and_downtime():
 
 def test_degraded_time_from_summary_columns():
     df = pd.DataFrame({"run_id": ["a", "b"], "aggregated_pp": [5, np.nan], "aggregated_tp": [1, 8],
-                       "pp_aggregated_orphaned_replica_s": [100.0, np.nan],
-                       "pp_aggregated_reconfiguring_replica_s": [50.0, np.nan],
-                       "pp_aggregated_serving_p5_replica_s": [800.0, np.nan],
-                       "pp_aggregated_serving_p4_replica_s": [50.0, np.nan]})
+                       "replicas_aggregated_orphaned_replica_s": [100.0, np.nan],
+                       "replicas_aggregated_reconfiguring_replica_s": [50.0, np.nan],
+                       "replicas_aggregated_serving_p5_replica_s": [800.0, np.nan],
+                       "replicas_aggregated_serving_p4_replica_s": [50.0, np.nan]})
     d = X.degraded_time(df).set_index("run_id")
     assert d.loc["a", "down_frac"] == pytest.approx(150 / 1000)
     assert d.loc["a", "degraded_frac"] == pytest.approx(50 / 1000)

@@ -79,7 +79,7 @@ use spotlab_core::provider::LaunchLocation;
 use spotlab_core::{
     AbortReason, Availability, EnvironmentProcess, EventId, FailKind, FailedInfo, InstanceId,
     LifecycleState, Market, MigrationId, MigrationKind, MigrationReport, OpenLoopSource, Outcome,
-    Peek, PoolEvent, PoolKey, PpFailure, PpPhysicalLossKind, ProviderModel,
+    Peek, PoolEvent, PoolKey, PpPhysicalLossKind, ProviderModel,
     ReplicaId, ReplicaMember, ReplicaState, RequestId, Role, SessionSource, Time, Timeline, VictimModel, WindowOutcome, WorkerRef,
 };
 use spotlab_core::legacy::{RecoveryPolicy, ReplicaView};
@@ -667,7 +667,7 @@ impl Driver {
     }
 
     /// Stream every pass into `dir` (`passes.parquet`, `pass_entries.parquet`,
-    /// `pp_stages.parquet`; schemas §6.7.9), or stop recording (`None`, the default). Recording
+    /// `pass_stages.parquet`; schemas §6.7.9), or stop recording (`None`, the default). Recording
     /// never changes the simulation.
     pub fn set_record_passes(&mut self, dir: Option<&std::path::Path>) -> Result<(), String> {
         self.pass_sink = dir.map(passes::PassSink::new).transpose()?;
@@ -1184,8 +1184,11 @@ impl Driver {
             let entry = self.obs.entry_pool == Some(it.pool);
             let pd = self.obs.pd;
             self.obs.on_pass(it);
-            if let Some(sink) = self.pass_sink.as_mut() {
-                sink.record(it)?;
+            if self.pass_sink.is_some() {
+                // WP7: passes.replica_id (outputs.v3) through the runtime readout.
+                let replica = readout::RuntimeReadout::worker_execution(self.readout(), leader)
+                    .map_or(u64::from(leader), |k| k.replica.0 as u64);
+                self.pass_sink.as_mut().unwrap().record(it, replica)?;
             }
             for p in &it.progress {
                 let sched = p.was_prefill && entry;

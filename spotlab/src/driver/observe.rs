@@ -25,6 +25,7 @@ use spotlab_core::{EventId, InstanceId, LifecycleState, Role, Time};
 
 use super::buffer::Status;
 use super::instances::Inst;
+use super::readout::RuntimeReadout;
 use super::Driver;
 use inference_lab::simulation::Engine;
 
@@ -153,6 +154,10 @@ pub struct Rep {
     settled: [f64; 2],
     /// Preemption count already attributed (replica series).
     last_preempt: u64,
+    /// Logical replica and members in slot order, as last read from the runtime
+    /// (`RuntimeReadout::replica_members`); kept after the replica leaves the runtime.
+    replica: Option<u64>,
+    members: Vec<InstanceId>,
 }
 
 /// Start-attributed and pro-rata counters of one replica in one interval.
@@ -232,6 +237,9 @@ pub struct RoleRow {
 #[derive(Clone, Debug)]
 pub struct RepRow {
     pub worker: u32,
+    pub replica_id: u64,
+    /// Member slot of `instance` in the replica (stage order).
+    pub slot: u16,
     pub instance: InstanceId,
     pub role: usize,
     pub state: &'static str,
@@ -372,6 +380,8 @@ impl Observer {
                 pass: None,
                 settled: [t, t],
                 last_preempt: 0,
+                replica: None,
+                members: Vec::new(),
             },
         );
     }
@@ -708,6 +718,25 @@ impl Observer {
     fn close_rep(&mut self, d: &Driver, b: f64, s: &Sample) {
         let lo = self.g_rep.as_ref().unwrap().lo;
         let leaders: Vec<u32> = self.reps.keys().copied().collect();
+        // Per-member attribution (ts_replica.v2): refresh each leader's replica and members.
+        let readout = d.readout();
+        let mut current: BTreeMap<u32, (u64, Vec<InstanceId>)> = BTreeMap::new();
+        for m in readout.replica_members() {
+            let Some(w) = m.worker else { continue };
+            let e = current.entry(w).or_insert_with(|| (m.key.replica.0 as u64, Vec::new()));
+            if e.1.len() <= usize::from(m.slot) {
+                e.1.resize(usize::from(m.slot) + 1, m.instance);
+            }
+            e.1[usize::from(m.slot)] = m.instance;
+        }
+        for (l, rep) in self.reps.iter_mut() {
+            if let Some((id, members)) = current.remove(l) {
+                rep.replica = Some(id);
+                rep.members = members;
+            } else if rep.replica.is_none() {
+                rep.replica = readout.worker_execution(*l).map(|k| k.replica.0 as u64);
+            }
+        }
         let mut rows = Vec::new();
         for l in leaders {
             self.settle_series(l, 1, b);
@@ -733,14 +762,26 @@ impl Observer {
                 }
             }
             let rep = &self.reps[&l];
-            rows.push(RepRow {
-                worker: l,
-                instance: rep.inst,
-                role: rep.role,
-                state,
-                gauge,
-                acc,
-            });
+            let replica_id = match rep.replica {
+                Some(id) => id,
+                None => {
+                    self.unknown_replica += 1;
+                    u64::from(l)
+                }
+            };
+            let members = if rep.members.is_empty() { std::slice::from_ref(&rep.inst) } else { &rep.members[..] };
+            for (slot, &inst) in members.iter().enumerate() {
+                rows.push(RepRow {
+                    worker: l,
+                    replica_id,
+                    slot: slot.min(usize::from(u16::MAX)) as u16,
+                    instance: inst,
+                    role: rep.role,
+                    state: if inst == rep.inst { state } else { member_state(d, l, rep, inst) },
+                    gauge,
+                    acc: acc.clone(),
+                });
+            }
         }
         // Counters of replicas no longer known (should not happen) are dropped.
         self.rep_open.clear();
@@ -797,11 +838,17 @@ fn is_serving(engine: &Engine, insts: &BTreeMap<InstanceId, Inst>, leader: u32, 
 /// ts_replica `state`, first match of: ended / noticed / draining / serving / standby /
 /// starting (schemas §6.7.2).
 pub fn rep_state(d: &Driver, leader: u32, rep: &Rep) -> &'static str {
+    member_state(d, leader, rep, rep.inst)
+}
+
+/// [`rep_state`] for member `member` of `rep`: the replica's execution state, with that member's
+/// own notice and standby lifecycle (ts_replica.v2).
+pub fn member_state(d: &Driver, leader: u32, rep: &Rep, member: InstanceId) -> &'static str {
     // arch §8.9: a dead replica awaiting detection serves nothing; its instance has ended.
     if rep.removed.is_some() || d.engine.worker_dead(WorkerId(leader)) {
         return "ended";
     }
-    let inst = d.insts.get(&rep.inst);
+    let inst = d.insts.get(&member);
     if inst.is_some_and(|i| i.noticed.is_some()) {
         return "noticed";
     }

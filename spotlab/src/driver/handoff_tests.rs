@@ -820,7 +820,7 @@ process = { name = "scripted", events = [ { event_id = 1, t_s = 5.0, pool = "t.p
     assert_eq!(killed.len(), 1, "{killed:?}");
     let (victim, t_k) = killed[0];
     assert_eq!(t_k, 5.0);
-    let det = d.detection_summary().unwrap();
+    let det = crate::driver::outputs::detection_summary(&crate::driver::readout::RuntimeReadout::detect_stats(&d)).unwrap();
     let routed = det["routed_to_dead"].as_u64().unwrap();
     assert!(routed > 0, "{det}");
     assert_eq!(det["failed_at_detect"].as_u64().unwrap(), routed, "{det}");
@@ -946,7 +946,7 @@ fn shrunk_nixl_prefill_hands_off_to_a_pp1_decoder() {
         .collect();
     assert!(!survivor.is_empty(), "no hand-off from the shrunk replica: {joined:?}");
     assert!(survivor.iter().all(|h| h.src.is_some_and(|s| !killed.contains(&s)) && h.via_nics));
-    let by_p = &d.artifacts(false).summary["pp"]["prefill"]["serving_replica_s_by_p"];
+    let by_p = &d.artifacts(false).summary["replicas"]["prefill"]["serving_replica_s_by_p"];
     assert!(by_p["1"].as_f64().unwrap() > 0.0, "{by_p}");
     all_completed_once(&d);
 }
@@ -1039,7 +1039,7 @@ fn spotserve_nixl_prefill_reshards_under_handoff_traffic() {
     let d = d.run().unwrap().driver;
     let killed = d.instances().filter(|i| i.end.is_some_and(|e| e.1 == EndKind::ProviderKill)).count();
     assert_eq!(killed, 1);
-    let ss = &d.artifacts(false).summary["pp"]["prefill"]["spotserve"];
+    let ss = &d.artifacts(false).summary["replicas"]["prefill"]["spotserve"];
     assert!(ss["reconfigurations"].as_u64().unwrap() >= 1, "{ss:#}");
     assert_eq!(ss["planned_replicas"], serde_json::json!(2), "{ss:#}");
     let joined: Vec<(f64, usize)> =
