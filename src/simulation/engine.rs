@@ -4590,7 +4590,15 @@ impl Engine {
             let adv = if progress[j].was_prefill {
                 tokens - extra
             } else {
-                let target = w.scheduler.running()[idx].target_output_tokens;
+                let req = &w.scheduler.running()[idx];
+                let mut target = req.target_output_tokens;
+                // vLLM truncates accepted tokens at the length limit
+                // (`check_stop`): never commit past `max_model_len` (the
+                // NIXL prefill call is exempt, as in `pp_length_stop`). The
+                // verify stays priced at its scheduled width.
+                if let (Some(m), None) = (w.scheduler.config().max_model_len, req.pd_base) {
+                    target = target.min(m.saturating_sub(req.num_prompt_tokens));
+                }
                 (tokens - extra + accepted_extra[j]).min(target.saturating_sub(n_out).max(1))
             };
             progress[j].num_output = w.scheduler.record_progress(idx, adv, end_time);
