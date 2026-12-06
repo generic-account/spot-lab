@@ -128,8 +128,8 @@ impl PassSink {
         p.entries.push(sat16((it.progress.len() + it.dropped.len()) as u64));
         let rows: u64 = it.progress.iter().chain(it.dropped.iter().map(|d| &d.0)).map(|e| u64::from(e.num_tokens)).sum();
         p.rows.push(rows.min(u64::from(u32::MAX)) as u32);
-        p.pp_seq.push(it.pp.as_ref().map(|t| t.seq));
-        p.pp_step.push(it.pp.as_ref().and_then(|t| t.step));
+        p.pp_seq.push(it.stages.as_ref().map(|t| t.seq));
+        p.pp_step.push(it.stages.as_ref().and_then(|t| t.step));
         let e = &mut self.entries.1;
         let end = |k: PassEntryEnd| match k {
             PassEntryEnd::Stale => "stale",
@@ -148,7 +148,7 @@ impl PassSink {
             e.num_output.push(sat16(u64::from(x.num_output)));
             e.outcome.push(outcome);
         }
-        if let Some(t) = &it.pp {
+        if let Some(t) = &it.stages {
             let s = &mut self.stages.1;
             let width = sat16(t.taus.len() as u64);
             for (k, (&tau, &(c0, c1))) in t.taus.iter().zip(&t.compute).enumerate() {

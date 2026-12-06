@@ -48,7 +48,7 @@ One serving path runs every deployment: a single-instance replica is simply widt
 
 - **Legacy traits.** The pre-convergence `Ctx`/`RecoveryPolicy` and the types only they use live in `spotlab_core::legacy` (`legacy::{Ctx, RecoveryPolicy, ReplicaView, PpReplicaView, PpStandbyAssignment, PpFailure, PpFailureCause}`). The driver and the 7 policies import them from there until the Wave B merge deletes the module. WP6 adds `policy::build_v3()` beside `policy::build()`; the driver switches over at the Wave B merge.
 - **New traits and types** are at the crate root of `spotlab-core` under their final names (§2f).
-- **Renames** keep the old name as a re-export in `legacy` until Wave B: `Plan` (`PpPlan`), `ActionId` (`PpActionId`), `ActionError` (`PpActionError`), `ActionOutcome` (`PpActionOutcome`), `RoleTxnId` (`PpRoleTxnId`), `StageInfo` (`PpStageInfo`), `PhysicalLoss` (`PpPhysicalLoss`), `PhysicalLossKind` (`PpPhysicalLossKind`), `RetirementKind` (`PpRetirement`), and in IL `PassStageTimes` (`PpPassTimes`). New code uses only the final names.
+- **Renames** keep the old name as a re-export in `legacy` (and, for the `Pp*` type names only, at the crate root) until Wave B: `Plan` (`PpPlan`), `ActionId` (`PpActionId`), `ActionError` (`PpActionError`), `ActionOutcome` (`PpActionOutcome`), `RoleTxnId` (`PpRoleTxnId`), `StageInfo` (`PpStageInfo`), `PhysicalLoss` (`PpPhysicalLoss`), `PhysicalLossKind` (`PpPhysicalLossKind`), `RetirementKind` (`PpRetirement`), and in IL `PassStageTimes` (`PpPassTimes`). New code uses only the final names.
 - **Engine façades.** `Engine` has every §2(b) method with its final signature from WP0 on. Until the engine lead's branch lands they delegate to existing code:
 
   | Façade | WP0 body |
@@ -658,7 +658,8 @@ impl<'a> ControllerView<'a> {
 
 /// REPLACES the old `ReplicaView { id, generation, state, members }` (now `legacy::ReplicaView`;
 /// its users were `Ctx::replicas(inst)`, `PpReplicaView::view`, `driver/{instances,ctx,pp,mod}.rs`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+// No `Eq`: `draining_since` is an `f64` time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReplicaView {
     pub key: ExecutionKey,
     pub role: Role,

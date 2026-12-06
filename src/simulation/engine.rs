@@ -33,6 +33,9 @@ pub use pp_stage::{
     PpBatchRecord, PpComputeRecord, PpHopRecord, PpPoolMeta, PpRequestRecord, PpTiming, PpTrace, StageSplit,
 };
 use pp_stage::{PpPipe, PpStart};
+// Convergence (docs/design/convergence.md §2b): the unified batch pipe's contract types.
+mod pipe;
+pub use pipe::{PassEventStats, PipeConfig, QueueMode, StageTiming, Timeline};
 // SPOTLAB: PP package 4 (docs/design/pp.md §6.3).
 mod pd;
 pub use pd::HandoffConnector;
@@ -1109,7 +1112,7 @@ pub struct IterationInfo {
     /// no output (`num_output` 0). Not in `progress`; empty for every other pass.
     pub dropped: Vec<(RequestProgress, PassEntryEnd)>,
     /// SPOTLAB: per-pass tables. The stage times of a retired pipelined PP pass; `None` otherwise.
-    pub pp: Option<Box<PpPassTimes>>,
+    pub stages: Option<Box<PassStageTimes>>,
 }
 
 /// SPOTLAB: per-pass tables (schemas §6.7.9). How an entry of a retired pipelined PP pass ended
@@ -1125,9 +1128,9 @@ pub enum PassEntryEnd {
     Wasted,
 }
 
-/// SPOTLAB: per-pass tables (schemas §6.7.9). Stage times of one retired pipelined PP batch.
+/// SPOTLAB: per-pass tables (schemas §6.7.9). Stage times of one retired batch.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PpPassTimes {
+pub struct PassStageTimes {
     /// Submission sequence on the worker.
     pub seq: u64,
     /// Async V2: the scheduler step that formed the batch (`None` under sync V1). Zero-row steps
@@ -1142,6 +1145,9 @@ pub struct PpPassTimes {
     /// Bytes of each hop across the TP slices.
     pub wire_bytes: u64,
 }
+
+/// Old name of [`PassStageTimes`].
+pub type PpPassTimes = PassStageTimes;
 
 /// What kind of event drove this step. Useful for drivers that want to filter
 /// (e.g. throttle progress callbacks to iteration ends only).
@@ -1411,6 +1417,9 @@ pub enum Placement<'a> {
     Node(usize),
     /// Ordered live nodes of a configured PP pool, one free stage each.
     MemberNodes(&'a [usize]),
+    /// The member nodes of one replica of any width `W = nodes.len() >= 1` (convergence.md
+    /// §2b): one node is [`Placement::Node`], two or more are [`Placement::MemberNodes`].
+    Nodes(&'a [usize]),
 }
 
 pub struct Engine {
@@ -1491,6 +1500,9 @@ pub struct Engine {
     flow_completions: Vec<String>,
     /// SPOTLAB: patch 8. Decode migrations.
     mig: migration::MigrationState,
+    /// Earliest pending external event time the driver reported
+    /// ([`Engine::set_external_fence`]); `None` = none pending.
+    external_fence: Option<f64>,
 }
 
 /// Per-iteration working buffers (see [`Engine::run_iteration`]); empty
@@ -1568,6 +1580,7 @@ impl Engine {
             handoff_carry: HashMap::new(),
             flow_completions: Vec::new(),
             mig: migration::MigrationState::default(),
+            external_fence: None,
         }
     }
 
@@ -1886,6 +1899,12 @@ impl Engine {
         placement: Placement<'_>,
         ready_at: Option<f64>,
     ) -> Result<WorkerId, String> {
+        let placement = match placement {
+            Placement::Nodes([]) => return Err("Placement::Nodes needs at least one node".into()),
+            Placement::Nodes(&[n]) => Placement::Node(n),
+            Placement::Nodes(nodes) => Placement::MemberNodes(nodes),
+            other => other,
+        };
         let p = self
             .topology
             .pools
@@ -1923,6 +1942,7 @@ impl Engine {
             Placement::MemberNodes(_) => {
                 return Err(format!("pool {pool} is not configured for PP"));
             }
+            Placement::Nodes(_) => unreachable!("normalized above"),
             Placement::FreshNode => None,
             Placement::Node(n) => {
                 let ranks = p.spec.cluster.kv_ranks().max(1) as usize;
@@ -3950,6 +3970,84 @@ impl Engine {
         }
     }
 
+    // ---- Convergence façades (docs/design/convergence.md §2b) --------------------------------
+    //
+    // The final engine ↔ driver signatures for every pipeline width. Until the unified batch
+    // pipe lands they delegate to the per-width code that exists today.
+
+    /// Mark a physical instance's node dead: its id and NIC accounting stay, and later routes
+    /// or capacity updates through it fail. The caller cancels incident transfers and retires
+    /// its workers first.
+    pub fn end_node(&mut self, node: usize) -> Result<(), String> {
+        self.end_pp_node(node)
+    }
+
+    /// Activate the [`WorkerState::Starting`] replica `worker` names now, at the driver's start
+    /// fence (after the physical events and NIC updates at the current time have settled).
+    pub fn activate_worker(&mut self, worker: WorkerId) -> Result<(), String> {
+        let &(pool, slot) = self
+            .topology
+            .slot_of
+            .get(&worker)
+            .ok_or_else(|| format!("no worker {worker} in the topology"))?;
+        let p = &self.topology.pools[pool];
+        if p.spec.pp.is_some() {
+            return self.activate_pp_worker(worker);
+        }
+        let leader = p.leader_of(slot);
+        self.join_worker(pool, leader)
+            .ok_or_else(|| format!("worker {worker} is not Starting"))?;
+        Ok(())
+    }
+
+    /// Stop forming new batches on `worker`; batches in flight retire, then
+    /// [`Self::worker_quiesced`] turns true. Routing and admission are the caller's to close.
+    pub fn freeze_worker(&mut self, worker: WorkerId) -> Result<(), String> {
+        self.freeze_pp_worker(worker)
+    }
+
+    /// A frozen worker with no batch in flight.
+    pub fn worker_quiesced(&self, worker: WorkerId) -> bool {
+        self.pp_quiesced(worker)
+    }
+
+    /// Tell the engine the earliest pending external event time, excluding its own pending
+    /// starts (`None` = none pending). Stored only for now: the unified pipe reads it to decide
+    /// whether a retiring `P = 1` batch may chain straight into the next formation.
+    pub fn set_external_fence(&mut self, t_ext: Option<f64>) {
+        self.external_fence = t_ext;
+    }
+
+    /// The fence last set by [`Self::set_external_fence`].
+    pub fn external_fence(&self) -> Option<f64> {
+        self.external_fence
+    }
+
+    /// Whether a start is held back until the events queued at the current time have settled.
+    pub fn has_pending_starts(&self) -> bool {
+        self.pp_batch_pending()
+    }
+
+    /// Whether any live worker has a submitted batch still in flight.
+    pub fn has_batches_in_flight(&self) -> bool {
+        self.pp_batches_in_flight()
+    }
+
+    /// Run one held start at the current time. `Ok(None)` when none is pending, else the
+    /// outcome of running it (possibly empty).
+    pub fn flush_next_start(&mut self) -> Result<Option<StepOutcome>, String> {
+        if !self.has_pending_starts() {
+            return Ok(None);
+        }
+        self.release_pp_batch();
+        self.step().map(Some)
+    }
+
+    /// Perf-gate counters of the unified pipe. Zeros until it lands.
+    pub fn pass_event_stats(&self) -> PassEventStats {
+        PassEventStats::default()
+    }
+
     /// SPOTLAB: PP. Whether any live pipelined worker has a submitted batch
     /// still in flight (e.g. a cancelled request's, A5): its stage events
     /// must run to retirement before the run may end.
@@ -4812,7 +4910,7 @@ impl Engine {
                 flops_util,
                 progress,
                 dropped: Vec::new(),
-                pp: None,
+                stages: None,
             }),
             completed,
             handed_off,

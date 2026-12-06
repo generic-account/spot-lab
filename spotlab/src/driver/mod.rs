@@ -72,9 +72,10 @@ use spotlab_core::provider::LaunchLocation;
 use spotlab_core::{
     AbortReason, Availability, EnvironmentProcess, EventId, FailKind, FailedInfo, InstanceId,
     LifecycleState, Market, MigrationId, MigrationKind, MigrationReport, OpenLoopSource, Outcome,
-    Peek, PoolEvent, PoolKey, ProviderModel, RecoveryPolicy, ReplicaId, ReplicaMember, ReplicaState,
-    ReplicaView, RequestId, Role, SessionSource, Time, Timeline, VictimModel, WindowOutcome, WorkerRef,
+    Peek, PoolEvent, PoolKey, ProviderModel, ReplicaId, ReplicaMember, ReplicaState,
+    RequestId, Role, SessionSource, Time, Timeline, VictimModel, WindowOutcome, WorkerRef,
 };
+use spotlab_core::legacy::{RecoveryPolicy, ReplicaView};
 use spotlab_core::{PolicyNote, RebalanceTransition};
 use sha2::{Digest, Sha256};
 
@@ -2543,7 +2544,7 @@ impl Driver {
     /// `kill_workers` / `terminate` among them.
     fn dispatch<F>(&mut self, subject: Option<InstanceId>, f: F) -> Result<(), String>
     where
-        F: FnOnce(&mut dyn RecoveryPolicy, &mut dyn spotlab_core::Ctx),
+        F: FnOnce(&mut dyn RecoveryPolicy, &mut dyn spotlab_core::legacy::Ctx),
     {
         let mut f = Some(f);
         self.dispatch_dyn(subject, &mut |p, c| (f.take().expect("called once"))(p, c))
@@ -2552,7 +2553,7 @@ impl Driver {
     fn dispatch_dyn(
         &mut self,
         subject: Option<InstanceId>,
-        f: &mut dyn FnMut(&mut dyn RecoveryPolicy, &mut dyn spotlab_core::Ctx),
+        f: &mut dyn FnMut(&mut dyn RecoveryPolicy, &mut dyn spotlab_core::legacy::Ctx),
     ) -> Result<(), String> {
         let mut policy = self.policy.take().expect("policy re-entered");
         let pname = policy.name();

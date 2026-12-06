@@ -25,29 +25,9 @@
 //!   output, so TTFT includes the transfer, decoder queueing and compute.
 
 use super::*;
+pub use crate::kv_cache::HandoffConnector;
 use crate::kv_cache::{KvLeg, KvTransferKind, KvTransferSpec};
 use crate::scheduler::PpRetired;
-
-/// SPOTLAB: PP package 4. The prefill → decode KV connector's semantics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum HandoffConnector {
-    /// IL's legacy hand-off: the prefill pass's first token travels with
-    /// the KV and reaches the client on delivery (Dynamo / SGLang P/D).
-    #[default]
-    FirstTokenWithKv,
-    /// vLLM 0.32 NIXL: the prefill-side token is internal; the decoder
-    /// recomputes the last input position and samples the first token.
-    Nixl,
-}
-
-impl HandoffConnector {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::FirstTokenWithKv => "first_token_with_kv",
-            Self::Nixl => "nixl",
-        }
-    }
-}
 
 /// SPOTLAB: PP package 4. Per-engine P/D transport state.
 #[derive(Debug, Default)]
@@ -243,7 +223,7 @@ impl Engine {
         }
         let known = req.num_prompt_tokens + base;
         req.num_computed_tokens = req.num_computed_tokens.min(known.saturating_sub(1));
-        req.last_pass = None;
+        req.clear_pass_state();
         req.handoff_done_time = Some(now);
     }
 

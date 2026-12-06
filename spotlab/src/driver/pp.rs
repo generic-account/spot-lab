@@ -674,6 +674,8 @@ impl Driver {
                     }
                     continue;
                 }
+                // The unified contract's standby promotion; this driver takes `assign_pp_standby`.
+                SlotTarget::PromoteStandby(_) => return Err(InvalidPlan),
                 SlotTarget::Launch(launch) => {
                     if launch.role != plan.role
                         || launch.instance_type != spec.instance_type
@@ -763,7 +765,7 @@ impl Driver {
         for target in &plan.replicas[0].slots {
             match target {
                 SlotTarget::Vacant => {}
-                SlotTarget::KeepReservation(_) => return Err(InvalidPlan),
+                SlotTarget::KeepReservation(_) | SlotTarget::PromoteStandby(_) => return Err(InvalidPlan),
                 SlotTarget::Launch(launch) => {
                     if launch.role != plan.role
                         || launch.instance_type != instance_type
@@ -844,6 +846,7 @@ impl Driver {
             };
             match target {
                 SlotTarget::Vacant | SlotTarget::KeepReservation(_) => {}
+                SlotTarget::PromoteStandby(_) => unreachable!("rejected when the plan was validated"),
                 SlotTarget::Use(instance) => {
                     if stopped || !self.pp.dependencies.contains_key(&instance) {
                         self.pp_reserve(member, instance);

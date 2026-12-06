@@ -467,6 +467,12 @@ impl Request {
             .unwrap_or(self.prompt_block_hashes[n])
     }
 
+    /// Forget the request's last pass, so nothing of it can be taken back later (its tokens
+    /// are settled). The one way code outside this file clears that state.
+    pub(crate) fn clear_pass_state(&mut self) {
+        self.last_pass = None;
+    }
+
     /// The worker holding this request is gone at `now`, and its KV with
     /// it: the request holds nothing anywhere. A pass still running at
     /// `now` never finished, so the tokens it was producing are taken back

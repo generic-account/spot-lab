@@ -24,9 +24,9 @@ pub use migrate::{MigrateAll, MigrateParams, OutputSurvival, PolicyInputs};
 pub use opf::OverprovisionFallback;
 
 use spotlab_core::{
-    Ctx, InstanceId, InstanceView, LaunchOutcome, LaunchPurpose, LaunchRequest, RecoveryPolicy,
-    RequestId, Time,
+    InstanceId, InstanceView, LaunchOutcome, LaunchPurpose, LaunchRequest, RequestId, Time,
 };
+use spotlab_core::legacy::{Ctx, RecoveryPolicy};
 
 /// When `Drain` and `Replay` launch the replacement of a lost instance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

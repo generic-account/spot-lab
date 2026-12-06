@@ -1,10 +1,11 @@
 //! External repair controller for the vLLM restart baseline.
 
 use spotlab_core::{
-    Ctx, Cutover, ExecutionKey, InstanceId, LaunchPurpose, LaunchRequest, PlanScope, PpFailure,
-    PpPlan, PpReplicaView, RecoveryPolicy, ReplicaPlan, ReplicaTarget, RequestId, Role,
+    Cutover, ExecutionKey, InstanceId, LaunchPurpose, LaunchRequest, PlanScope, PpFailure,
+    PpPlan, PpReplicaView, ReplicaPlan, ReplicaTarget, RequestId, Role,
     SlotOccupancy, SlotTarget, Time,
 };
+use spotlab_core::legacy::{Ctx, RecoveryPolicy};
 
 use super::{Drain, ReplaceAt};
 

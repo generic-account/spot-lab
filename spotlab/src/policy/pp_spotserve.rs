@@ -28,11 +28,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use spotlab_core::{
-    Ctx, Cutover, ExecutionKey, InstanceId, LaunchOutcome, LaunchPurpose, LaunchRequest,
+    Cutover, ExecutionKey, InstanceId, LaunchOutcome, LaunchPurpose, LaunchRequest,
     LifecycleState, Market, PlanScope, PpActionId, PpActionOutcome, PpFailure, PpFailureCause, PpPlan,
-    PpRetirement, RecoveryPolicy, ReplicaPlan, ReplicaState, ReplicaTarget, RequestId, Role,
+    PpRetirement, ReplicaPlan, ReplicaState, ReplicaTarget, RequestId, Role,
     SlotOccupancy, SlotTarget, Time,
 };
+use spotlab_core::legacy::{Ctx, RecoveryPolicy};
 
 use super::reshard_plan::{self as rp, Device, OldReplica, Target};
 use super::{Drain, ReplaceAt, RETRY_S};

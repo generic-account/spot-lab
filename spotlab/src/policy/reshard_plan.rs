@@ -340,7 +340,7 @@ fn kv_reuse(
 }
 
 /// Plan the role: the best `(D, P)` over `layouts` (planned first, then narrower, as
-/// [`spotlab_core::Ctx::pp_layouts`] lists them) for `devices`, with targets and mapping.
+/// [`spotlab_core::legacy::Ctx::pp_layouts`] lists them) for `devices`, with targets and mapping.
 /// `planned` is the planned device count per `(zone, market)` (the warm fleet's replica
 /// members); a group never serves on more. `None` when no layout of width ≥ 2 fits one replica.
 pub fn plan(
