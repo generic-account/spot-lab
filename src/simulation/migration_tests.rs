@@ -1168,7 +1168,13 @@ fn pp_sched() -> SchedulerConfig {
 }
 
 fn pp_pd(t_prefill: f64, t_decode: f64, decode_seqs: u32) -> Engine {
-    let ps = pp_sched();
+    pp_pd_with(t_prefill, t_decode, decode_seqs, |_| {})
+}
+
+/// [`pp_pd`] with the prefill scheduler edited.
+fn pp_pd_with(t_prefill: f64, t_decode: f64, decode_seqs: u32, edit: impl FnOnce(&mut SchedulerConfig)) -> Engine {
+    let mut ps = pp_sched();
+    edit(&mut ps);
     let topo = DisaggTopology {
         prefill: nic_cluster(1, t_prefill),
         decode: nic_cluster(1, t_decode),
@@ -1662,4 +1668,108 @@ fn layer_leg_plan_intersects_ranges_and_apportions_bytes_exactly() {
     let legs = layer_leg_plan(&[3, 3, 1], &[7], 10).unwrap();
     assert_eq!(legs.iter().map(|l| l.3).sum::<u64>(), 10);
     assert!(layer_leg_plan(&[5, 3], &[7], 1).is_err());
+}
+
+/// Review item 3: the hand-off waits for the batch carrying the final prompt
+/// row to retire. A 2,049-token prompt under a 2,048-token budget runs as
+/// chunks of 2,048 and 1; the request must not leave at row 2,048 (128
+/// blocks) but after the second chunk retires, sending all 129 blocks.
+#[test]
+fn pp_handoff_waits_for_the_final_prompt_row_to_retire() {
+    let mut e = pp_pd_with(2.0, 0.5, 4, |s| s.max_num_batched_tokens = 2048);
+    e.submit(Request::new("a".into(), 0, 0.0, 2049, 1));
+    let outs = run(&mut e);
+    let h = handoffs(&outs);
+    assert_eq!(h.len(), 1, "{h:?}");
+    assert_eq!(h[0].bytes, 129 * BLOCK_BYTES, "{:?}", h[0]);
+    // tau = 1: chunk 1 retires at 2, chunk 2 (submitted at 1) at 3.
+    assert!(near(h[0].start, 3.0), "{:?}", h[0]);
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).filter(|t| t.request_id == "a").collect();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].num_output_tokens, 1);
+}
+
+fn pp_in_flight(e: &Engine, id: &str) -> u32 {
+    let (p, s) = slot(e, e.request_worker(id).unwrap());
+    e.topology.pools[p].worker(s).scheduler.pp_entries_in_flight(id)
+}
+
+/// Review: phase 1 of a two-phase PP migration copies only the retired
+/// frontier. Begun while a decode entry is in flight (pass 2 s; phase 1 of
+/// ~5 blocks lands in milliseconds, long before it retires), the in-flight
+/// row's block is not computed at copy time, so the delta at the freeze
+/// resends it: at least one block.
+#[test]
+fn pp_two_phase_phase1_copies_only_retired_rows() {
+    let mut e = pp_pair(2.0, MigrationMode::TwoPhase);
+    e.set_migration_config(MigrationConfig {
+        mode: MigrationMode::TwoPhase,
+        setup_s: 0.0,
+        ..MigrationConfig::default()
+    });
+    e.submit(Request::new("a".into(), 0, 0.0, 70, 50));
+    pp_decode_until(&mut e, "a", 3);
+    while pp_in_flight(&e, "a") == 0 {
+        e.step().unwrap();
+    }
+    let src = e.request_worker("a").unwrap();
+    let dst = if src == WorkerId(0) { WorkerId(1) } else { WorkerId(0) };
+    e.begin_migration("a", dst, 7).unwrap();
+    let outs = run(&mut e);
+    let ev = migs(&outs);
+    let MigrationEventKind::Frozen { delta_bytes, .. } = ev[0].kind else { panic!("{ev:?}") };
+    assert!(delta_bytes >= BLOCK_BYTES, "{ev:?}");
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+    assert_eq!(done[0].num_output_tokens, 50);
+}
+
+/// Review: a PP copy with no route for its legs (the NIC names no hand-off
+/// or migration protocol) is refused at `begin_migration`, before the
+/// request leaves its source; it finishes there.
+#[test]
+fn pp_stop_and_copy_without_a_route_is_refused_up_front() {
+    let s = pp_sched();
+    let timing = pp_timing(2, &s);
+    let mut c = nic_cluster(2, 0.02);
+    c.hardware.memory = Some(
+        toml::from_str("[nic]\nbandwidth = 1e9\ndefault_protocol = 'ip'\n[nic.protocols]\nip = 5e8\n").unwrap(),
+    );
+    let topo = Topology::aggregated_pp(c, model(), s, 2)
+        .unwrap()
+        .with_pp_timing(0, timing)
+        .unwrap()
+        .with_router(&RouterConfig::RoundRobin {});
+    let mut e = Engine::new(topo);
+    e.set_pool_kv_layers(0, vec![5, 3]).unwrap();
+    e.set_migration_config(MigrationConfig { mode: MigrationMode::StopAndCopy, ..MigrationConfig::default() });
+    e.submit(Request::new("a".into(), 0, 0.0, 64, 20));
+    pp_decode_until(&mut e, "a", 3);
+    let src = e.request_worker("a").unwrap();
+    let dst = if src == WorkerId(0) { WorkerId(1) } else { WorkerId(0) };
+    let err = e.begin_migration("a", dst, 1).unwrap_err();
+    assert_eq!(err.reason, MigrationAbortReason::Precondition);
+    assert!(err.message.contains("route"), "{}", err.message);
+    let outs = run(&mut e);
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+    assert_eq!((done[0].num_output_tokens, done[0].worker), (20, Some(src.0)));
+    assert_eq!(e.migrations_in_flight(), 0);
+}
+
+/// Review: grouped submission is atomic. Leg 1's id is taken by another
+/// flow, so the transfer is refused and leg 0 is not left in flight.
+#[test]
+fn pp_kv_transfer_with_a_colliding_leg_submits_nothing() {
+    use crate::kv_cache::{KvTransferKind, KvTransferSpec};
+    let e = pp_pair(0.02, MigrationMode::StopAndCopy);
+    let mut g = e.memory().lock().unwrap();
+    let dst_nodes = g.member_nodes(1).unwrap().to_vec();
+    let bg = g.path_via(&Endpoint::Network, &Endpoint::Node(dst_nodes[1]), Some("ip")).unwrap();
+    g.submit_external("x@1>1", bg, 1 << 30, None, 0.0).unwrap();
+    let fl = [5u32, 3];
+    let kind = KvTransferKind::Migration { setup_s: 0.0, cap_bytes_per_s: None };
+    let spec = KvTransferSpec { from: 0, from_layers: &fl, to: 1, to_layers: &fl, bytes: 8 * BLOCK_BYTES, kind };
+    assert!(g.submit_kv_transfer("x", &spec, 0.0).is_err());
+    assert!(!g.flows().contains("x@0>0"));
+    assert!(!g.is_kv_transfer("x"));
+    assert_eq!(g.flows().num_in_flight(), 1);
 }

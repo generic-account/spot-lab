@@ -210,6 +210,13 @@ impl Flows {
         self.in_flight.contains_key(id)
     }
 
+    /// SPOTLAB: PP package 4 (review). Whether [`Self::try_submit_capped`]
+    /// would refuse `id` for `owner` as a duplicate (in flight, or completed
+    /// and uncollected).
+    pub fn id_taken(&self, id: &str, owner: Owner) -> bool {
+        self.in_flight.contains_key(id) || self.completed.get(&owner).is_some_and(|s| s.contains(id))
+    }
+
     pub fn now(&self) -> f64 {
         self.now
     }

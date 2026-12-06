@@ -530,6 +530,30 @@ impl Engine {
         if p.worker(dst_slot).state != super::WorkerState::Active {
             return Err(pre(format!("{dst} is not active")));
         }
+        // SPOTLAB: PP package 4 (review). A layer-sliced copy needs a route
+        // for every leg: refuse now rather than fail at the freeze, after
+        // the request has left its source.
+        if let Some((fl, tl)) = self.kv_transfer_layers(pool, pool) {
+            let cfg = self.mig.cfg;
+            let spec = crate::kv_cache::KvTransferSpec {
+                from: p.worker(src_slot).id().0 as usize,
+                from_layers: &fl,
+                to: dst.0 as usize,
+                to_layers: &tl,
+                bytes: 1,
+                kind: crate::kv_cache::KvTransferKind::Migration {
+                    setup_s: cfg.setup_s,
+                    cap_bytes_per_s: cfg.flow_cap_bytes_per_s,
+                },
+            };
+            self.topology
+                .memory
+                .lock()
+                .unwrap()
+                .plan_kv_transfer("route-check", &spec)
+                .map_err(|m| pre(format!("{req_id}: no KV route to {dst}: {m}")))?;
+        }
+        let p = &self.topology.pools[pool];
         let src_w = p.worker(src_slot);
         let src = src_w.id();
         let req = src_w
@@ -639,12 +663,16 @@ impl Engine {
         let now = self.current_time;
         let m = &self.mig.by_id[&id];
         let w = self.topology.pools[m.pool].worker(m.src_slot);
+        // SPOTLAB: PP package 4 (review). A pipelined source has computed KV
+        // only up to its retired frontier: rows of batches still in flight
+        // are copied by the delta.
+        let pp = w.pp.is_some();
         let Some(n0) = w
             .scheduler
             .running()
             .iter()
             .find(|r| r.request_id == m.req_id)
-            .map(|r| r.num_computed_tokens)
+            .map(|r| if pp { w.scheduler.pp_retired_frontier(r) } else { r.num_computed_tokens })
         else {
             // Not running (preempted): the next boundary aborts it.
             return;

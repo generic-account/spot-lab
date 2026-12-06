@@ -3368,6 +3368,17 @@ impl MemoryGraph {
                 return Err(format!("KV transfer {id}: rate cap must be > 0"));
             }
         }
+        // Validate every leg before submitting any (review): a refused leg
+        // leaves nothing behind.
+        if let Some((leg, _, _)) = plan
+            .iter()
+            .find(|(leg, _, _)| leg.bytes > 0 && (self.flows.id_taken(&leg.id, owner) || self.kv_leg_parent.contains_key(&leg.id)))
+        {
+            return Err(format!("KV transfer {id}: leg {} is already in flight", leg.id));
+        }
+        if let Some((leg, _, _)) = plan.iter().find(|(leg, _, cap)| leg.bytes > 0 && cap.is_some_and(|c| !(c > 0.0))) {
+            return Err(format!("KV transfer {id}: leg {}: rate cap must be > 0", leg.id));
+        }
         let deadline = self.worker_deadlines.get(&spec.from).copied();
         let mut left = BTreeSet::new();
         for (k, (leg, path, cap)) in plan.iter().enumerate() {
