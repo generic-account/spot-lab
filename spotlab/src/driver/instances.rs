@@ -5,36 +5,114 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use inference_lab::simulation::{PoolId, WorkerId};
 use spotlab_core::{
-    EventId, ExecutionKey, Initiator, InstanceId, InstanceSlot, KeyNs, LaunchPurpose, LifecycleState, Market,
-    PhysicalInstance, PoolKey, ReplicaId, ReplicaState, ReplicaView, Role, Time, Timeline,
+    EventId, ExecutionKey, Initiator, InstanceId, InstanceSlot, KeyNs, LaunchPurpose, LaunchRequest, LayoutId,
+    LifecycleState, Market, PhysicalInstance, PoolKey, ReplicaId, ReplicaMember, ReplicaState, ReplicaView, Role,
+    Time, Timeline,
 };
 
 use super::ActiveLoad;
 
-/// A logical replica and its execution state.
-#[derive(Debug)]
-pub(super) struct Replica {
-    pub view: ReplicaView,
+/// A member of a replica: `(execution, slot)`; packed width-1 replicas have slot 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct MemberKey {
+    pub execution: ExecutionKey,
+    pub slot: usize,
+}
+
+/// One member slot of a replica's repair plan (spec §2(d)): who fills it and how far its
+/// member lifecycle (load, init) has progressed for the current execution.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MemberSlot {
+    pub occupant: Option<InstanceId>,
+    /// The launch that fills the slot (retried while refused).
+    pub launch_req: Option<LaunchRequest>,
+    /// The instance whose loss this launch replaces (cause attribution).
+    pub launch_subject: Option<InstanceId>,
+    pub physical_gen: Option<u64>,
+    /// Token of the armed refusal-retry timer.
+    pub retry: Option<u64>,
+    pub attached: bool,
+    pub loading: bool,
+    pub loaded: bool,
+    pub ready: bool,
+}
+
+/// Logical replica: width `W >= 1` (`slots.len()` = its layout's width). Owns the execution
+/// key, the repair plan (`slots`), the serving placement (`members`) and the engine worker.
+#[derive(Clone, Debug)]
+pub(crate) struct Replica {
+    pub id: ReplicaId,
+    pub role: Role,
+    pub market: Market,
+    pub layout: LayoutId,
+    pub generation: u64,
+    pub state: ReplicaState,
+    pub slots: Vec<MemberSlot>,
+    /// Members of the attached (or last attached) execution, in stage order.
+    pub members: Vec<ReplicaMember>,
+    pub worker: Option<WorkerId>,
+    /// A stopped execution authorized to restart by a plan.
+    pub authorized: bool,
+    pub draining: bool,
+    /// Distinguishes actions queued together against the same slot plan.
+    pub revision: u64,
+    /// Coordinated init override (`spotserve_init_s`, a resident promotion's zero init).
+    pub init_s_override: Option<f64>,
+    /// Part of the role's in-flight re-shard transaction.
+    pub in_txn: bool,
 }
 
 impl Replica {
+    pub fn new(id: ReplicaId, role: Role, market: Market, layout: LayoutId, width: usize) -> Self {
+        Replica {
+            id,
+            role,
+            market,
+            layout,
+            generation: 0,
+            state: ReplicaState::Orphaned,
+            slots: vec![MemberSlot::default(); width],
+            members: Vec::new(),
+            worker: None,
+            authorized: false,
+            draining: false,
+            revision: 0,
+            init_s_override: None,
+            in_txn: false,
+        }
+    }
+
     pub fn key(&self) -> ExecutionKey {
-        ExecutionKey { replica: self.view.id, generation: self.view.generation }
+        ExecutionKey { replica: self.id, generation: self.generation }
+    }
+
+    pub fn view(&self) -> ReplicaView {
+        ReplicaView { id: self.id, generation: self.generation, state: self.state, members: self.members.clone() }
     }
 
     pub fn invalidate(&mut self) -> (ExecutionKey, ExecutionKey) {
         let failed = self.key();
-        self.view.state = ReplicaState::Orphaned;
-        self.view.generation += 1;
+        self.state = ReplicaState::Orphaned;
+        self.generation += 1;
         (failed, self.key())
     }
+}
 
-    pub fn orphan(&mut self) {
-        if self.view.state != ReplicaState::Orphaned {
-            self.view.state = ReplicaState::Orphaned;
-            self.view.generation += 1;
-        }
-    }
+/// Per-layout static parameters, one struct for `W = 1` and `W >= 2` (spec §2(d)).
+#[derive(Clone, Debug)]
+pub struct LayoutSpec {
+    pub id: LayoutId,
+    /// `W >= 1`.
+    pub width: usize,
+    pub gpus_per_member: u32,
+    /// Per-member weight loads (`len == width`).
+    pub stages: Vec<super::WeightLoad>,
+    /// `lifecycle.init_s` (planned width-1 layouts) or `pp_restart_s`.
+    pub init_s: f64,
+    pub reload: super::PpReload,
+    pub local_bytes_per_s: Option<f64>,
+    pub deser_bytes_per_s: f64,
+    pub retain_checkpoints: bool,
 }
 
 /// How an instance ended (instances.jsonl `end_kind`).
@@ -55,26 +133,22 @@ pub struct Inst {
     pub(super) node: Option<usize>,
     /// PP boot completion survives rebinding to a successor execution.
     pub(super) booted: bool,
-    /// A confirmed checkpoint for this PP layout and stage, independent of GPU residency.
-    /// Confirmed local stage checkpoints `(layout, slot)` (PP reload; a survivor that
-    /// reloaded a shrink layout keeps its planned-layout checkpoint too).
-    pub(super) pp_checkpoint: BTreeSet<(spotlab_core::LayoutId, usize)>,
-    /// GPU-resident PP stage `(layout, slot)`: the last stage this instance served, kept while
-    /// it lives and cleared when a re-shard reloads it (read by `pp_spotserve` only).
-    pub(super) pp_resident: Option<(spotlab_core::LayoutId, usize)>,
+    /// Confirmed local stage checkpoints `(layout, slot)`, independent of GPU residency (a
+    /// survivor that reloaded a shrink layout keeps its planned-layout checkpoint too).
+    pub(super) checkpoints: BTreeSet<(spotlab_core::LayoutId, usize)>,
+    /// GPU-resident stage `(layout, slot)`: the last stage this instance served, kept while it
+    /// lives and cleared when a re-shard reloads it.
+    pub(super) resident_stage: Option<(spotlab_core::LayoutId, usize)>,
+    /// Packed width-1 executions bound to this instance's disjoint GPU slices (instance-keyed
+    /// roles), in slice order; `None` once a slice's replica left.
+    pub(super) gpu_slices: Vec<Option<ExecutionKey>>,
     /// Launched as standby (instances.jsonl `standby`).
     pub launched_standby: bool,
     /// Currently a standby (false after promotion).
     pub standby: bool,
     pub state: LifecycleState,
-    /// Replica placements on this instance, in allocation order, including orphaned ones.
-    pub(super) replicas: Vec<ReplicaId>,
-    /// Engine attachments, retained through a startup fence until the removal report.
-    pub(super) workers: Vec<WorkerId>,
     /// Every IL replica ever placed on it (instances.jsonl `il_workers`).
     pub il_workers: Vec<u32>,
-    /// Workers whose join is scheduled but not yet reported.
-    pub joining: BTreeSet<WorkerId>,
     pub launched_s: Time,
     /// Provisioning (`Pending`) start: the launch, or the `LaunchDecision::At` time.
     pub pending_start_s: Option<Time>,
@@ -103,12 +177,6 @@ pub struct Inst {
 impl Inst {
     pub fn id(&self) -> InstanceId {
         self.phys.id
-    }
-
-    /// Live IL replica leaders attached to this instance, in placement order.
-    /// Includes starting and draining workers until the engine removes them.
-    pub fn workers(&self) -> &[WorkerId] {
-        &self.workers
     }
 
     pub fn alive(&self) -> bool {
@@ -195,15 +263,13 @@ impl Inst {
             pool_id: n.pool_id,
             node: None,
             booted: false,
-            pp_checkpoint: BTreeSet::new(),
-            pp_resident: None,
+            checkpoints: BTreeSet::new(),
+            resident_stage: None,
+            gpu_slices: Vec::new(),
             launched_standby: n.standby,
             standby: n.standby,
             state: LifecycleState::Pending,
-            replicas: Vec::new(),
-            workers: Vec::new(),
             il_workers: Vec::new(),
-            joining: BTreeSet::new(),
             launched_s: n.launched_s,
             pending_start_s: None,
             running_s: None,
@@ -275,5 +341,4 @@ pub enum Stage {
     BootDone,
     LoadDone,
     InitDone,
-    PromoteDone,
 }

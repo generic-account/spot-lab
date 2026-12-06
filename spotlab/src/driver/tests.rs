@@ -3664,7 +3664,7 @@ mod pp_tests {
                 assert_eq!(log.ready, vec![(8.5, key(1))]);
             }
             assert!(d.flows.iter().any(|f| f.instance == InstanceId(2)));
-            assert!(d.insts[&InstanceId(2)].pp_checkpoint.is_empty());
+            assert!(d.insts[&InstanceId(2)].checkpoints.is_empty());
         }
     }
 
