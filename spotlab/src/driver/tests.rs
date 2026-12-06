@@ -418,11 +418,10 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
             Ok(t)
         })
     } else {
-        let cluster = if fx.nic_handoff {
-            cluster_nic_h(n_active, fx.net.map(|(t, ip, _)| (t, ip)), true)
-        } else {
-            cluster_nic(n_active, fx.net.map(|(t, ip, _)| (t, ip)))
-        };
+        // Every instance has a NIC node (one lifecycle for every width): fixtures without a
+        // network get an effectively unlimited one.
+        let nic = Some(fx.net.map_or((1e15, 1e15), |(t, ip, _)| (t, ip)));
+        let cluster = if fx.nic_handoff { cluster_nic_h(n_active, nic, true) } else { cluster_nic(n_active, nic) };
         Topology::aggregated(cluster, model(), sched)
     };
     let engine = Engine::new(topology.unwrap().with_router(&RouterConfig::RoundRobin {}));
