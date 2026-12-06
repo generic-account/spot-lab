@@ -74,6 +74,11 @@ struct Track {
     /// `on_replica_drained`). An orphaned replica is acted on only once its stop is reported:
     /// a physical loss orphans it at the kill, `pp_detect_s` before the controller may know.
     detected: Option<u64>,
+    /// This incident was handed to the baseline (a notice with no narrower layout fitting):
+    /// every decision until the replica is back at the planned width is `vllm_restart`'s, so
+    /// the baseline's reserved replacements and this policy's standbys never cover the same
+    /// vacancies.
+    baseline: bool,
 }
 
 pub struct PpShrinkRestart {
@@ -241,6 +246,10 @@ impl PpShrinkRestart {
         }
         let (survivors, pending): (Vec<_>, Vec<_>) =
             occupants.into_iter().partition(|&(_, id)| booted(ctx, id));
+        if self.tracks[&replica].baseline {
+            VllmRestart::plan(ctx, view, false);
+            return;
+        }
         let owns = !self.tracks[&replica].standbys.is_empty();
         // At the planned width with no replacements of ours: shrink when a narrower layout
         // fits, else exactly the baseline (its launches, reservations and launch keys).
@@ -410,18 +419,31 @@ impl RecoveryPolicy for PpShrinkRestart {
             let Some(view) = Self::replica_of(ctx, inst) else { return };
             let layouts = ctx.pp_layouts(view.role);
             let Some(&(full, width)) = layouts.first() else { return };
-            let noticed = view
+            if self.tracks.get(&view.view.id).is_some_and(|t| t.baseline) {
+                self.base.on_notice(ctx, inst, deadline);
+                return;
+            }
+            // Survivors as the controller knows them: live unnoticed members, plus members lost
+            // in a stop not yet detected (`pp_detect_s`; a zero-lead kill also carries a notice
+            // deadline). Noticed live members and detected losses are unavailable.
+            let act = self.actionable(&view);
+            let survivors = view
                 .view
                 .members
                 .iter()
-                .filter(|m| ctx.instance(m.instance).is_some_and(|v| v.notice_deadline.is_some()))
+                .filter(|m| match ctx.instance(m.instance) {
+                    Some(v) if !matches!(v.state, LifecycleState::Stopped | LifecycleState::Ended) => {
+                        v.notice_deadline.is_none()
+                    }
+                    _ => !act,
+                })
                 .count();
-            let survivors = view.view.members.len().saturating_sub(noticed);
             let have = self.tracks.get(&view.view.id).map_or(0, |t| t.standbys.len());
             let fits = survivors > 0 && layouts.iter().any(|&(_, w)| w == survivors && w < width);
             if view.layout == full && have == 0 && !fits {
-                // No narrower layout fits: exactly the baseline (an active replacement reserved
-                // in the noticed slot, active launch keys).
+                // No narrower layout fits: this incident is the baseline's (an active
+                // replacement reserved in the noticed slot, active launch keys), to the end.
+                self.tracks.entry(view.view.id).or_default().baseline = true;
                 self.base.on_notice(ctx, inst, deadline);
                 return;
             }
@@ -500,6 +522,7 @@ impl RecoveryPolicy for PpShrinkRestart {
         track.restoring = false;
         track.shrink_at = None;
         if view.layout == full {
+            track.baseline = false;
             // Back at the planned width: release replacements nobody needs any more.
             track.home = view
                 .view

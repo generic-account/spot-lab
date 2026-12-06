@@ -3858,6 +3858,59 @@ mod pp_tests {
             assert_eq!(log.lock().unwrap().failure.len(), 2);
         }
 
+        /// Review fix (re-review 1): with `replace_at = "notice"` a notice counts only the
+        /// controller's known losses. PP4 (P' = 3, 2), pp_detect_s = 10: member 1 is killed at 5
+        /// with no notice (detected at 15); member 2 is noticed at 7 (killed at 27). At 7 the
+        /// loss of 1 is not yet known: one standby (4) for the noticed member, not two. At the
+        /// detection (15) the replica, with survivors 0 and 3 (2 is noticed), shrinks to P' = 2
+        /// and launches the second standby (5) then; P' = 2 joins at 19, P = 4 at 24.
+        #[test]
+        fn notice_before_detection_counts_only_known_losses() {
+            let mut fx = fx4(&[3, 2]);
+            fx.pp.as_mut().unwrap().detect_s = 10.0;
+            fx.t_end = 60.0;
+            let (c, _) = run_at(fx, Some(ShrinkParams::default()), &[(1, 5.0, &[1], 0.0), (2, 7.0, &[2], 20.0)],
+                ReplaceAt::Notice);
+            let launches: Vec<(u64, Time)> = c.insts.iter().filter(|(_, i)| i.launched_standby)
+                .map(|(id, i)| (id.0, i.launched_s)).collect();
+            assert_eq!(launches, vec![(4, 7.0), (5, 15.0)], "{:?}", widths(&c));
+            let planned: Vec<_> = widths(&c).into_iter().filter(|e| e.1 == "planned").map(|e| (e.0, e.2)).collect();
+            assert_eq!(planned[0], (15.0, 2), "{:?}", widths(&c));
+            // P' = 2 on [0, 3]: load 3 + init 1 -> 19; standby 5 boots at 20: drain (idle) and
+            // restore [0, 4, 5, 3], load + init -> 24.
+            assert_eq!(joined(&c), vec![(0.0, 4), (19.0, 2), (24.0, 4)], "{:?}", widths(&c));
+            assert_eq!(c.replicas[0].view.members.len(), 4);
+            assert_no_dup_or_loss(&c);
+        }
+
+        /// Review fix (re-review 2): one path per incident. A PP4 role whose only narrower
+        /// layout is P' = 2, notices staggered at 5 and 7 (kills at 15 and 17), requests in
+        /// flight. The first notice leaves 3 survivors (no layout): the incident is the
+        /// baseline's, and the second notice (2 survivors, P' = 2 would fit) stays on it: the
+        /// run equals `vllm_restart` (events, summary, requests, instances), with no standby
+        /// launched next to the baseline's reserved replacements.
+        #[test]
+        fn staggered_notices_stay_on_one_path() {
+            let mk = || {
+                let mut f = fx4(&[2]);
+                f.reqs = vec![(0.0, 64, 20), (2.0, 64, 20), (4.0, 64, 20)];
+                f
+            };
+            let ev: &[(u64, Time, &[u64], f64)] = &[(1, 5.0, &[1], 10.0), (2, 7.0, &[2], 10.0)];
+            let (a, _) = run_at(mk(), None, ev, ReplaceAt::Notice);
+            let (c, _) = run_at(mk(), Some(ShrinkParams::default()), ev, ReplaceAt::Notice);
+            assert_eq!(widths(&a), widths(&c));
+            assert_eq!(by_p(&a), by_p(&c));
+            let done = |d: &Driver| d.requests().iter()
+                .map(|r| (r.id.clone(), r.attempts, r.obs.first_submit_t())).collect::<Vec<_>>();
+            assert_eq!(done(&a), done(&c));
+            let insts = |d: &Driver| d.insts.iter()
+                .map(|(id, i)| (id.0, i.launched_standby, i.launched_s, i.ready_s)).collect::<Vec<_>>();
+            assert_eq!(insts(&a), insts(&c));
+            assert!(c.insts.values().all(|i| !i.launched_standby));
+            assert_no_dup_or_loss(&c);
+        }
+
         /// Survivors reload a re-split stage remotely (their checkpoint is for the planned
         /// layout) and reload their home stage locally at the restore.
         #[test]

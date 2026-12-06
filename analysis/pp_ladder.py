@@ -552,17 +552,21 @@ def check_shrink(ev: pd.DataFrame, req: pd.DataFrame, summary: dict, insts: List
     pre = shrink_timeline(**base)
     # The drain: at the standby's boot, or the last completion of work in flight then.
     boot = pre["t_standby_ready"]
-    # The drain starts at the standby's boot and ends when the work the P' engine admitted has
-    # finished. Requests served by the P' engine are those whose final attempt ran on its IL
-    # worker (`worker` of its joined row); their admission is release + sched_s (the final
-    # attempt's first schedule). None may be admitted after the drain started.
+    # The drain starts at the standby's boot (routing to the P' engine closes) and ends when the
+    # work routed to it has finished; requests already queued there still run (graceful drain).
+    # Requests served by the P' engine are those whose final attempt ran on its IL worker
+    # (`worker` of its joined row). Their routing time is the final attempt's engine submission,
+    # release + buffer_s + lost_s (first submission, plus the time lost to earlier attempts), not
+    # its first prefill (`sched_s`), which a queued request reaches after the drain began. None
+    # may be routed there after the drain started.
     w1 = join1["worker"]
     if w1 is not None and not pd.isna(w1):
         on_p1 = ok_done & (req["worker"].astype("Int64") == int(w1)).fillna(False)
     else:
         on_p1 = pd.Series(False, index=req.index)
-    admit = req["release_s"].astype(float) + req["sched_s"].astype(float)
-    late = on_p1 & (admit > boot + 1e-6)
+    routed = req["release_s"].astype(float) + req["buffer_s"].astype(float).fillna(0.0) \
+        + req["lost_s"].astype(float).fillna(0.0)
+    late = on_p1 & (routed > boot + 1e-6)
     t_drain = max(boot, float(done_at[on_p1].max())) if on_p1.any() else boot
     exp = shrink_timeline(**base, t_drain=t_drain)
     marks = req["recovery"].apply(lambda m: any(x["kind"] == "failed" and abs(x["t_s"] - t_kill) <= 1e-6
@@ -582,7 +586,7 @@ def check_shrink(ev: pd.DataFrame, req: pd.DataFrame, summary: dict, insts: List
         and [int(x) for x in plan1["member_ids"]] == [m for m in members if m not in victim],
         "shrink_join": abs(t1 - exp["t_shrink_join"]) <= tol_s,
         "drain": abs(td - exp["t_drain"]) <= tol_s and td >= boot - 1e-9,
-        "no_admission_after_drain_start": not bool(late.any()),
+        "no_routing_after_drain_start": not bool(late.any()),
         "served_by_p_prime": bool(on_p1.any()),
         "restore_members": [int(x) for x in join2["member_ids"]] == [standby if m in victim else m for m in members]
         and int(join2["layout_id"]) == 0 and int(join2["p"]) == P,
@@ -611,51 +615,9 @@ def step5(runs_dir, t_kill: float = 610.0, tb: Optional[dict] = None) -> List[di
     rows = rt[rt["mode"] == "long_horizon"]
     out, bills = [], {}
     for row in rows.itertuples():
-        I = _run_inputs(row)
-        cfg = I["cfg"]
-        pol_name = cfg["candidate"]["policy"]
-        comp = I["manifest"]["components"]
-        wl = next(w for w in comp["weight_load"] if w["role"] == "aggregated")
-        pp_info = comp["engine"][0]["pp"]
-        sf_ip = float((I["type"].get("single_flow_gbps") or {}).get("ip", math.inf))
-        ev = O.load_pp_replica_events(row.run_dir)
-        req = O.load_requests(row.run_dir)
-        summary = json.loads((Path(row.run_dir) / "summary.json").read_text())
-        insts = _instances(row.run_dir)
-        bills[pol_name] = (float(summary["bill"]["total"]), len(insts))
-        P = I["P"]
-        if tb is not None:
-            hid, lg, lat = I["hidden"], I["link_gbps"], I["lat_us"]
-            cf = lone_closed_form(t_prefill_s(tb, 1024), t_decode_s(tb, 1, 1088.0), P, hop_s(1024, hid, lg, lat),
-                                  hop_s(1, hid, lg, lat))
-        else:
-            cf = {"ttft_s": 1.0, "tpot_s": 0.25}  # coarse: only the in-flight set depends on it
-        want = lone_in_flight(t_kill, 60.0, cf["ttft_s"], cf["tpot_s"], 128, 30)
-        t_end = float((cfg.get("windows") or {}).get("t_end_s", 1800.0))
-        if pol_name == "pp_shrink_restart":
-            r = check_shrink(ev, req, summary, insts, cfg=cfg, wl=wl, pp_info=pp_info, sf_ip_gbps=sf_ip,
-                             t_kill=t_kill, expected_failed=want, t_end=t_end)
-        else:
-            inv = ev[ev["transition"] == "invalidated"]
-            members = [int(x) for x in inv.iloc[0]["member_ids"]] if len(inv) else []
-            victims = [int(x) for x in inv.iloc[0]["causal_instance_ids"]] if len(inv) else []
-            vslot = members.index(victims[0]) if victims else 0
-            pol, lc = cfg.get("policy") or {}, cfg.get("lifecycle") or {}
-            tl = shrink_timeline(t_kill=t_kill, victim_slot=vslot, members=members,
-                                 launched={int(i["id"]): float(i["launched_s"]) for i in insts}, standby=-1,
-                                 w_full=[float(x) for x in pp_info["weight_bytes_per_rank"]],
-                                 w_shrink=[float(x) for x in pp_info["weight_bytes_per_rank"]][:-1], wl=wl,
-                                 sf_ip_gbps=sf_ip, detect_s=float(pol.get("pp_detect_s", 0.0)),
-                                 pending_s=float(lc["pending_s"]), boot_s=float(lc["boot_s"]),
-                                 restart_s=float(pol.get("pp_restart_s", 60.0)))
-            exp = {"down_s": tl["a_down_s"], "load_s": tl["a_load_s"], "stage": vslot}
-            r = check_kill(ev, req, t_kill=t_kill, expected=exp, expected_failed=want, tol_s=1e-3, tol_rel=0.0,
-                           label=I["label"])
-            by_p = {int(k): float(v) for k, v in summary["pp"]["aggregated"]["serving_replica_s_by_p"].items()}
-            ok = set(by_p) == {P} and abs(by_p[P] - (t_kill + t_end - t_kill - tl["a_down_s"])) <= 2e-3
-            r["checks"]["serving_by_p"] = ok
-            r["pass"] = bool(r["pass"] and ok)
-        out.append(dict(r, run_id=row.run_id, policy=pol_name))
+        r, pol_name, bill = _step5_run(row, t_kill, tb)
+        bills[pol_name] = bill
+        out.append(r)
     arms = sorted(r["policy"] for r in out)
     if arms != ["pp_shrink_restart", "vllm_restart"]:
         out.append({"check": "arms", "pass": False, "observed": arms,
@@ -666,6 +628,57 @@ def step5(runs_dir, t_kill: float = 610.0, tb: Optional[dict] = None) -> List[di
                     "observed": {"vllm_restart": a, "pp_shrink_restart": c},
                     "why": "the replacement launches at the kill under both options: same instance-seconds"})
     return out
+
+
+def _step5_run(row, t_kill: float, tb: Optional[dict]):
+    """One step-5 kill run: (check result, policy, (bill total, instance count))."""
+    from . import outputs as O
+
+    I = _run_inputs(row)
+    cfg = I["cfg"]
+    pol_name = cfg["candidate"]["policy"]
+    comp = I["manifest"]["components"]
+    wl = next(w for w in comp["weight_load"] if w["role"] == "aggregated")
+    pp_info = comp["engine"][0]["pp"]
+    sf_ip = float((I["type"].get("single_flow_gbps") or {}).get("ip", math.inf))
+    ev = O.load_pp_replica_events(row.run_dir)
+    req = O.load_requests(row.run_dir)
+    summary = json.loads((Path(row.run_dir) / "summary.json").read_text())
+    insts = _instances(row.run_dir)
+    bill = (float(summary["bill"]["total"]), len(insts))
+    P = I["P"]
+    if tb is not None:
+        hid, lg, lat = I["hidden"], I["link_gbps"], I["lat_us"]
+        cf = lone_closed_form(t_prefill_s(tb, 1024), t_decode_s(tb, 1, 1088.0), P, hop_s(1024, hid, lg, lat),
+                              hop_s(1, hid, lg, lat))
+    else:
+        cf = {"ttft_s": 1.0, "tpot_s": 0.25}  # coarse: only the in-flight set depends on it
+    want = lone_in_flight(t_kill, 60.0, cf["ttft_s"], cf["tpot_s"], 128, 30)
+    t_end = float((cfg.get("windows") or {}).get("t_end_s", 1800.0))
+    if pol_name == "pp_shrink_restart":
+        r = check_shrink(ev, req, summary, insts, cfg=cfg, wl=wl, pp_info=pp_info, sf_ip_gbps=sf_ip,
+                         t_kill=t_kill, expected_failed=want, t_end=t_end)
+    else:
+        inv = ev[ev["transition"] == "invalidated"]
+        members = [int(x) for x in inv.iloc[0]["member_ids"]] if len(inv) else []
+        victims = [int(x) for x in inv.iloc[0]["causal_instance_ids"]] if len(inv) else []
+        vslot = members.index(victims[0]) if victims else 0
+        pol, lc = cfg.get("policy") or {}, cfg.get("lifecycle") or {}
+        tl = shrink_timeline(t_kill=t_kill, victim_slot=vslot, members=members,
+                             launched={int(i["id"]): float(i["launched_s"]) for i in insts}, standby=-1,
+                             w_full=[float(x) for x in pp_info["weight_bytes_per_rank"]],
+                             w_shrink=[float(x) for x in pp_info["weight_bytes_per_rank"]][:-1], wl=wl,
+                             sf_ip_gbps=sf_ip, detect_s=float(pol.get("pp_detect_s", 0.0)),
+                             pending_s=float(lc["pending_s"]), boot_s=float(lc["boot_s"]),
+                             restart_s=float(pol.get("pp_restart_s", 60.0)))
+        exp = {"down_s": tl["a_down_s"], "load_s": tl["a_load_s"], "stage": vslot}
+        r = check_kill(ev, req, t_kill=t_kill, expected=exp, expected_failed=want, tol_s=1e-3, tol_rel=0.0,
+                       label=I["label"])
+        by_p = {int(k): float(v) for k, v in summary["pp"]["aggregated"]["serving_replica_s_by_p"].items()}
+        ok = set(by_p) == {P} and abs(by_p[P] - (t_kill + t_end - t_kill - tl["a_down_s"])) <= 2e-3
+        r["checks"]["serving_by_p"] = ok
+        r["pass"] = bool(r["pass"] and ok)
+    return dict(r, run_id=row.run_id, policy=pol_name), pol_name, bill
 
 
 # ------------------------------------------------------------------------------ big models (TP > 1, MoE)
