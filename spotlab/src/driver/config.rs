@@ -639,6 +639,10 @@ pub struct EngineConfig {
     /// P/D: capacity of the network core between pools, bytes/s.
     #[serde(default)]
     pub kv_link_bw: Option<f64>,
+    /// P/D hand-off connector: `"nixl"` (default at every `P`) or
+    /// `"first_token_with_kv"` (SGLang / Dynamo opt-in).
+    #[serde(default)]
+    pub handoff_connector: Option<inference_lab::kv_cache::HandoffConnector>,
     /// P/D: prefill-role overrides of the per-role keys.
     #[serde(default)]
     pub prefill: Option<EnginePins>,
@@ -690,6 +694,12 @@ impl EngineConfig {
 
     pub(crate) fn decode_router(&self) -> inference_lab::config::RouterConfig {
         self.decode_router.clone().unwrap_or(inference_lab::config::RouterConfig::KvAwareDecode { load_weight: 1.0 })
+    }
+
+    /// Effective P/D hand-off connector (`Nixl` default at every `P`;
+    /// `FirstTokenWithKv` is the SGLang / Dynamo opt-in).
+    pub fn handoff_connector(&self) -> inference_lab::kv_cache::HandoffConnector {
+        self.handoff_connector.unwrap_or_default()
     }
 
     /// The effective engine of `role`: `[engine.<role>]` keys over `[engine]` keys (scheduler
@@ -2016,7 +2026,13 @@ impl RunConfig {
     /// (`handoff_protocol` not `"off"`); the driver's KV is plain. A PP decode role (PP→PP
     /// hand-off) is package 5.
     pub(super) fn require_pp_connector(&self, roles: &[(Role, &RoleConfig)]) -> Result<(), String> {
-        if roles.len() <= 1 || !roles.iter().any(|(_, role)| self.role_uses_pp(role)) {
+        if roles.len() <= 1 {
+            if self.engine.handoff_connector.is_some() {
+                return Err("[engine] handoff_connector requires a P/D candidate".into());
+            }
+            return Ok(());
+        }
+        if !roles.iter().any(|(_, role)| self.role_uses_pp(role)) {
             return Ok(());
         }
         for (role, rc) in roles {
@@ -2525,5 +2541,26 @@ mod tests {
         assert!(bad("method = \"eagle3\"\nnextn = 2"), "eagle3 needs its draft checkpoint");
         assert!(bad("method = \"mtp\"\nnextn = 2\nacceptance = [1.5]"));
         assert!(bad("method = \"mtp\"\nnextn = 2\ndrafter_kv = \"maybe\""));
+    }
+
+    #[test]
+    fn engine_handoff_connector_parsing_and_default() {
+        use inference_lab::kv_cache::HandoffConnector;
+        let e = engine("");
+        assert_eq!(e.handoff_connector, None);
+        assert_eq!(e.handoff_connector(), HandoffConnector::Nixl);
+
+        let e = engine("handoff_connector = \"nixl\"\n");
+        assert_eq!(e.handoff_connector, Some(HandoffConnector::Nixl));
+        assert_eq!(e.handoff_connector(), HandoffConnector::Nixl);
+
+        let e = engine("handoff_connector = \"first_token_with_kv\"\n");
+        assert_eq!(e.handoff_connector, Some(HandoffConnector::FirstTokenWithKv));
+        assert_eq!(e.handoff_connector(), HandoffConnector::FirstTokenWithKv);
+
+        assert!(toml::from_str::<EngineConfig>(
+            "model = \"m.toml\"\nhandoff_connector = \"mooncake\"\n"
+        )
+        .is_err());
     }
 }
