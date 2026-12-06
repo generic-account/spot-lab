@@ -23,6 +23,17 @@ T < E, as in the engine. Equal: τ_s = T/P. A run whose manifest has no PP timin
   t + d + pending + boot + W_s / r_load + pp_restart_s (`expected_downtime_s`), where W_s is the
   replacement's stage weight bytes and r_load = min(per-client, single-flow × streams, deser, NIC).
 
+* **Big models / multi-GPU stages** (`big`, docs/design/pp-big-models.md). The same closed forms
+  per run, with the AISim table picked by the run's engine spec (``--tables`` index) and the hop
+  taken from the run's manifest and the catalog as spotlab-run prices it: x = λ + rows_tx ×
+  wire_bytes_per_row / r, rows_tx = the padded CUDA-graph descriptor (`transmitted_rows`), r =
+  min(NIC side cap: sustained NIC total ∧ the hop protocol's sub-cap (EFA RDMA where the catalog
+  has one, else IP), flow cap = per-stream × streams × TP) × transport efficiency. At TP > 1 each
+  rank sends its 1/TP slice on its own NCCL pair: the flow cap scales with TP and
+  wire_bytes_per_row sums the slices (pp.md §3.2, §3.3 A6). The receive-side TP all-gather is
+  zero-time (pp.md §3.2, labeled). MoE stages need nothing extra: T(b) is AISim's at the
+  stage-local EP.
+
 Each ``check_*`` returns a dict with ``pass`` (bool), the observed and predicted values, the
 tolerance and ``timing_label``; the CLI exits 1 when any check fails. Inputs are the frames of
 the existing readers (`analysis.outputs`), and the AISim step-time table written by
@@ -160,24 +171,60 @@ def check_lone(req: pd.DataFrame, pred: Dict[str, float], tol: float = LONE_TOL,
             "pass": bool(len(r) > 0 and all(abs(v) <= tol for v in rel.values())), "timing_label": label}
 
 
-def steady_intervals(ts: pd.DataFrame, min_waiting: int = 1) -> pd.DataFrame:
+def steady_intervals(ts: pd.DataFrame, min_waiting: int = 1, decode_only: bool = False) -> pd.DataFrame:
     """ts_replica rows of a saturated steady state: serving, passes started, a non-empty waiting
-    queue (backlog), dropping the first and last such interval (ramp / drain edges)."""
+    queue (backlog), dropping the first and last such interval (ramp / drain edges).
+
+    ``decode_only`` keeps an interval only when no pass overlapping it carries prefill tokens. A pass
+    is counted (``prefill_tokens``, ``iters``) in the interval holding its start, so a mixed pass
+    that starts in the previous interval can run into this one: an interval qualifies when it and
+    both neighbours have zero prefill tokens, which is exact while every pass is shorter than an
+    interval (checked: busy time per pass below the interval length). Missing fields are errors."""
     s = ts[(ts["iters"] > 0) & (ts["waiting"].fillna(0) >= min_waiting) & ts["batch_mean"].notna()]
     s = s.sort_values("t_lo")
-    return s.iloc[1:-1] if len(s) > 2 else s.iloc[0:0]
+    s = s.iloc[1:-1] if len(s) > 2 else s.iloc[0:0]
+    if decode_only:
+        for c in ("prefill_tokens", "busy_s", "iters", "t_lo", "t_hi"):
+            if c not in ts.columns:
+                raise ValueError(f"ts_replica has no {c} column: cannot classify pure-decode intervals")
+        a = ts.sort_values("t_lo").reset_index(drop=True)
+        if a["prefill_tokens"].isna().any():
+            raise ValueError("ts_replica prefill_tokens has nulls: cannot classify pure-decode intervals")
+        dt = (a["t_hi"] - a["t_lo"]).astype(float)
+        it = a["iters"].astype(float)
+        longest = (a["busy_s"].astype(float) / it.where(it > 0)).max()
+        if not (longest < dt.min()):
+            raise ValueError(f"a pass ({longest} s mean) is not shorter than an interval ({dt.min()} s)")
+        pre = a["prefill_tokens"].astype(float).to_numpy()
+        clean = (pre == 0)
+        clean[1:] &= pre[:-1] == 0
+        clean[:-1] &= pre[1:] == 0
+        keep = set(a.loc[clean, "t_lo"].astype(float))
+        s = s[s["t_lo"].astype(float).isin(keep)]
+    return s
 
 
 def check_saturated(ts: pd.DataFrame, tb: dict, P: int, *, ctx: float, fracs: Optional[Sequence[float]] = None,
                     split=None,
-                    hop: Optional[callable] = None, tol: float = SAT_TOL, label: str = "") -> dict:
+                    hop: Optional[callable] = None, tol: float = SAT_TOL, label: str = "",
+                    decode_only: bool = False) -> dict:
     """Σ output tokens / Σ interval seconds over the steady intervals vs Σ predicted rate × dt,
     predicted per interval at that interval's mean batch (``batch_mean`` = rows per pass). Passes
     when within ``tol`` and not above the bound by more than ``tol`` (the bound b / τ_max ignores
-    prefill mixing and hop stalls, so the observation should sit at or just below it)."""
-    s = steady_intervals(ts)
+    prefill mixing and hop stalls, so the observation should sit at or just below it). Exact for
+    P = 1 with ``decode_only`` (one pass at a time); for P > 1 interval aggregates cannot identify
+    the batches in flight, and the big-model checks use the trace replay (analysis/pp_trace.py)."""
+    s = steady_intervals(ts, decode_only=decode_only)
     if not len(s):
-        return {"check": "saturated", "pass": False, "why": "no steady saturated intervals", "timing_label": label}
+        why = "no steady saturated intervals"
+        if decode_only:
+            b = steady_intervals(ts)
+            pre = int(b["preemptions"].fillna(0).sum()) if "preemptions" in b.columns else 0
+            if len(b):
+                why = (f"no pure-decode steady interval: every backlogged interval (of {len(b)}) has prefill or a "
+                       f"neighbour with prefill; {pre} preemptions (KV-bound) in them, so the decode bound does "
+                       f"not apply")
+        return {"check": "saturated", "pass": False, "applicable": False, "why": why, "timing_label": label}
     dt = (s["t_hi"] - s["t_lo"]).astype(float)
     pred = np.array([saturated_rate(b, t_decode_s(tb, b, ctx), P, fracs, hop(b) if hop else 0.0, split)
                      for b in s["batch_mean"].astype(float)])
@@ -301,11 +348,22 @@ def _link_gbps(t: dict, tp: int, streams: int) -> float:
     return min(float(nic), float(sf) * streams * tp)
 
 
-def _runs(runs_dir) -> pd.DataFrame:
+def _runs(runs_dir, strict: bool = False) -> pd.DataFrame:
+    """The ok runs of a runs dir. ``strict``: a missing or empty dir, or any run that is not ok,
+    is an error (the big-model checks must not pass by dropping a shape)."""
     from . import outputs as O
 
+    if strict and not (Path(runs_dir) / "index.jsonl").exists():
+        raise FileNotFoundError(f"{runs_dir}: no runs index (the runs did not happen)")
     rt = O.runs_table(runs_dir)
-    rt = rt[rt["status"].astype(str).eq("ok") & rt["run_dir"].notna()].copy()
+    ok = rt["status"].astype(str).eq("ok") & rt["run_dir"].notna()
+    if strict:
+        if not len(rt):
+            raise ValueError(f"{runs_dir}: no runs")
+        if not ok.all():
+            bad = rt.loc[~ok, [c for c in ("run_id", "status") if c in rt.columns]].to_dict("records")
+            raise ValueError(f"{runs_dir}: runs not ok: {bad}")
+    rt = rt[ok].copy()
     rt["P"] = rt.get("aggregated_pp", pd.Series(1, index=rt.index)).fillna(1).astype(int)
     return rt
 
@@ -410,6 +468,149 @@ def step4(kill_runs, t_kill: float = 610.0, tb: Optional[dict] = None) -> List[d
     return out
 
 
+# ------------------------------------------------------------------------------ big models (TP > 1, MoE)
+def transmitted_rows(mode: Optional[str], sizes: Sequence[int], rows: int) -> int:
+    """Rows a stage sends for ``rows`` scheduled tokens (Rust `config::pipeline::transmitted_rows`):
+    the smallest capture size >= rows on a CUDA-graph hit, the scheduled rows when eager (graphs
+    off, or more rows than the largest capture size)."""
+    if not mode or str(mode).lower() == "none":
+        return int(rows)
+    return int(next((int(s) for s in sizes if int(s) >= rows), int(rows)))
+
+
+def nic_side_gbps(t: dict, protocol: Optional[str]) -> float:
+    """One NIC side's capacity for a PP hop: the sustained NIC total (the burst baseline when the
+    catalog has a burst schedule: initial fleets start past the burst window) and, when the hop
+    runs on a protocol with a catalog sub-cap, that sub-cap."""
+    total = float(t.get("nic_total_gbps", math.inf))
+    b = t.get("burst") or {}
+    if "baseline_gbps" in b:
+        total = min(total, float(b["baseline_gbps"]))
+    cap = (t.get("nic_protocol_cap_gbps") or {}).get(protocol) if protocol else None
+    return min(total, float(cap)) if cap is not None else total
+
+
+def manifest_hop(manifest: Optional[dict], role: str = "aggregated") -> Optional[dict]:
+    """The PP timing spotlab-run resolved for ``role`` (manifest ``components.engine[].pp.timing``)."""
+    for e in ((manifest or {}).get("components") or {}).get("engine") or []:
+        if e.get("role") == role and (e.get("pp") or {}).get("timing"):
+            return e["pp"]["timing"]
+    return None
+
+
+def hop_model(cfg: dict, manifest: Optional[dict], t: dict, role: str = "aggregated") -> dict:
+    """Hop parameters of one PP role: latency, wire bytes per row and CUDA-graph padding from the
+    manifest; rate = min(NIC side cap × transport efficiency, the manifest's flow cap, which
+    already carries the efficiency)."""
+    tm = manifest_hop(manifest, role)
+    if tm is None:
+        raise ValueError("run manifest has no PP timing for role " + role)
+    eff = float((cfg.get("network") or {}).get("transport_efficiency", 1.0))
+    nic = nic_side_gbps(t, tm.get("hop_protocol")) * 1e9 / 8.0 * eff
+    flow = tm.get("hop_flow_cap_bytes_per_s")
+    rate = min(nic, float(flow)) if flow is not None else nic
+    return {"latency_s": float(tm["hop_latency_s"]), "rate_Bps": rate, "nic_Bps": nic, "flow_cap_Bps": flow,
+            "wire_bytes_per_row": int(tm["wire_bytes_per_row"]), "graph_mode": tm.get("cudagraph_mode"),
+            "capture_sizes": [int(x) for x in tm.get("cudagraph_capture_sizes") or []],
+            "protocol": tm.get("hop_protocol"), "streams": tm.get("hop_streams")}
+
+
+def hop_x(h: dict, rows: float) -> float:
+    """One hop of ``rows`` scheduled tokens under `hop_model` ``h`` (rows rounded up, then padded)."""
+    n = transmitted_rows(h["graph_mode"], h["capture_sizes"], int(math.ceil(rows - 1e-9)))
+    return h["latency_s"] + n * h["wire_bytes_per_row"] / h["rate_Bps"]
+
+
+def load_tables(index_path) -> Dict[str, dict]:
+    """``{spec_sha16: pp_ladder.tb.v1 table}`` from an index JSON ``{"tables": {sha16: path}}``
+    (paths relative to the index)."""
+    ip = Path(index_path)
+    idx = json.loads(ip.read_text())
+    return {sha: load_tb(ip.parent / rel) for sha, rel in idx["tables"].items()}
+
+
+def _spec_sha16(cfg: dict) -> str:
+    return Path(str((cfg.get("engine") or {}).get("spec", ""))).stem[:16]
+
+
+def feasibility(cfg: dict, role: str = "aggregated") -> dict:
+    """Per-rank memory and KV capacity of a PP run config (``[roles.<role>.pp]``, which spotlab-run
+    recomputes and must match at load). A PP1 (single-instance) run has no layout: its KV capacity
+    is the engine's ``kv_blocks`` (planner: the coverage tuple's AISim memory model)."""
+    if "pp" not in ((cfg.get("roles") or {}).get(role) or {}):
+        eng = cfg.get("engine") or {}
+        bs = int((eng.get("scheduler") or {}).get("block_size", 16))
+        kvb = int(eng["kv_blocks"])
+        return {"stage_layers": None, "kv_blocks": kvb, "kv_tokens": kvb * bs, "source": "engine.kv_blocks (PP1)"}
+    pp = cfg["roles"][role]["pp"]
+    ex = pp["expect"]
+    bs = int(((cfg.get("engine") or {}).get("scheduler") or {}).get("block_size", 16))
+    return {"stage_layers": list(pp["stage_layers"]), "hbm_bytes_per_gpu": int(pp["hbm_bytes"]),
+            "gpu_memory_utilization": float(pp["gpu_memory_utilization"]),
+            "weight_gb_per_rank": [round(w / 1e9, 3) for w in ex["weight_bytes_per_rank"]],
+            "kv_heads_per_rank": int(ex["kv_heads_per_rank"]), "kv_head_copies": int(ex["kv_head_copies"]),
+            "kv_blocks": int(ex["kv_blocks"]), "kv_tokens": int(ex["kv_blocks"]) * bs}
+
+
+def _big_inputs(row, tables: Dict[str, dict]) -> dict:
+    cfg = _cfg(row.run_dir)
+    cand = cfg["candidate"]["aggregated"]
+    t = _provider_type(cfg, cand["instance_type"])
+    manifest = read_manifest(row.run_dir)
+    sha = _spec_sha16(cfg)
+    if sha not in tables:
+        raise KeyError(f"run {row.run_id}: no T(b) table for engine spec {sha} (see the --tables index)")
+    P = int(cand.get("pp", 1))
+    variant = (cfg.get("candidate") or {}).get("variant")
+    return {"cfg": cfg, "manifest": manifest, "tb": tables[sha], "spec": sha, "type": t, "P": P,
+            "shape": f"{cand['instance_type']} TP{cand['tp']} EP{cand.get('ep', 1)} PP{P}" + (f" {variant}" if variant else ""),
+            "hop": hop_model(cfg, manifest, t) if P > 1 else None, "label": timing_label(cfg, manifest)}
+
+
+def big(lone_runs, sat_runs, tables: Dict[str, dict], n_in: int = 1024, lone_ctx: float = 1088.0,
+        sat_ctx: float = SAT_CTX) -> List[dict]:
+    """Lone and saturated checks of each big-model run (one replica, failure-free), labeled by shape,
+    with the run's feasibility figures (`feasibility`). Saturated checks: P > 1 by the trace replay
+    (analysis/pp_trace.py; the run dir needs ``pp_passes.parquet`` and ``pp_passes.priced.json``),
+    P = 1 by the pure-decode interval bound (one pass at a time). Every runs dir must exist and hold
+    only ok runs; a missing input is an error, not a skipped shape."""
+    from . import outputs as O
+    from . import pp_trace as PT
+
+    def rows(dirs):
+        dirs = [dirs] if isinstance(dirs, (str, Path)) else list(dirs or [])
+        return [r for d in dirs for r in _runs(d, strict=True).itertuples()]
+
+    out = []
+    for row in rows(lone_runs):
+        I = _big_inputs(row, tables)
+        P, h, tb = I["P"], I["hop"], I["tb"]
+        xp = hop_x(h, n_in) if h else 0.0
+        xd = hop_x(h, 1) if h else 0.0
+        pred = lone_closed_form(t_prefill_s(tb, n_in), t_decode_s(tb, 1, lone_ctx), P, xp, xd)
+        r = check_lone(O.load_requests(row.run_dir), pred, label=I["label"])
+        out.append(dict(r, run_id=row.run_id, shape=I["shape"], spec=I["spec"], P=P, x_prefill_s=xp,
+                        x_decode_s=xd, hop=h, feasibility=feasibility(I["cfg"])))
+    for row in rows(sat_runs):
+        I = _big_inputs(row, tables)
+        P, h = I["P"], I["hop"]
+        ts = O.load_timeseries(row.run_dir, "replica")
+        if P > 1:
+            split = run_split(I["manifest"])
+            if split is None:
+                raise ValueError(f"run {row.run_id}: no per-stage split in the manifest")
+            r = PT.check(PT.load_passes(row.run_dir), PT.load_priced(row.run_dir),
+                         lambda T, split=split: stage_times(T, *split), lambda n, h=h: hop_x(h, n),
+                         PT.steady_window(ts), label=I["label"])
+        else:
+            r = check_saturated(ts, I["tb"], 1, ctx=sat_ctx, label=I["label"], decode_only=True)
+        cfg = I["cfg"]
+        seqs = ((cfg.get("engine") or {}).get("scheduler") or {}).get("max_num_seqs")
+        out.append(dict(r, run_id=row.run_id, shape=I["shape"], spec=I["spec"], P=P, max_num_seqs=seqs,
+                        feasibility=feasibility(cfg)))
+    return out
+
+
 def main(argv: Optional[Iterable[str]] = None) -> int:
     import argparse
 
@@ -424,6 +625,10 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     p.add_argument("--kill", required=True, help="runs dir of l4_llama70b_pp5_kill")
     p.add_argument("--t-kill", type=float, default=610.0)
     p.add_argument("--tb", default=None, help="pp_ladder.tb.v1 JSON for the 70B tuple (in-flight set)")
+    p = sub.add_parser("big", help="big-model / multi-GPU-stage PP shapes (docs/design/pp-big-models.md)")
+    p.add_argument("--lone", nargs="*", default=[], help="runs dirs of the *_lone specs (any number of shapes)")
+    p.add_argument("--sat", nargs="*", default=[], help="runs dirs of the *_sat specs")
+    p.add_argument("--tables", required=True, help="index JSON {tables: {spec_sha16: tb.json}} (experiments/pp_big)")
     p = sub.add_parser("step1")
     p.add_argument("--legacy", required=True, help="spotlab-run output dir of the legacy TP1 run")
     p.add_argument("--pp1", required=True, help="output dir of the same config with multi_instance = \"pp\"")
@@ -433,6 +638,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
 
         cost = lambda d: float(json.loads((Path(d) / "summary.json").read_text())["bill"]["total"])  # noqa: E731
         res = [check_identity(O.load_requests(a.legacy), O.load_requests(a.pp1), cost(a.legacy), cost(a.pp1))]
+    elif a.step == "big":
+        res = big(a.lone, a.sat, load_tables(a.tables))
     elif a.step == "step4":
         res = step4(a.kill, a.t_kill, load_tb(a.tb) if a.tb else None)
     else:

@@ -278,7 +278,9 @@ def check_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
             if h % rc.tp != 0:
                 reasons.append(f"tp_not_divide_heads:{rc.tp}∤{h}")
         for h in sorted(set(model.kv_heads)):
-            if h % rc.tp != 0:
+            # vLLM shards KV heads when TP divides them and replicates each head on TP/h ranks
+            # when h divides TP (one head per rank; KV sized by `ILModel.kv_bytes_per_rank`).
+            if h % rc.tp != 0 and rc.tp % h != 0:
                 reasons.append(f"tp_not_divide_kv_heads:{rc.tp}∤{h}")
     dense = ctx.model_entry.get("family", "dense") == "dense" or not model.routed_experts
     if dense:
@@ -360,9 +362,15 @@ def check_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
     else:
         tp = max(rc.tp, 1)
         free = hbm * (1 - ctx.workspace_frac) - model.weight_bytes / tp
-        need = model.kv_bytes(max_unit) / tp
         der["fit_source"] = "il_toml"
-        per_tok = model.kv_bytes(1) / tp
+        if model.kv_replicated(tp):
+            # Fewer KV heads than ranks: each rank holds a whole head (vLLM replication).
+            need = model.kv_bytes_per_rank(max_unit, tp)
+            per_tok = model.kv_bytes_per_rank(1, tp)
+            der["kv_replicated"] = True
+        else:
+            need = model.kv_bytes(max_unit) / tp
+            per_tok = model.kv_bytes(1) / tp
         der["kv_tokens_per_replica"] = int(max(free, 0) / per_tok) if per_tok > 0 else 0
         if free <= 0:
             reasons.append("hbm_fit:weights")
@@ -379,7 +387,10 @@ def check_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
             else:
                 kv_extra, wbytes = S.drafter_bytes(model, spec_key[0], dcfg)
                 tp = max(rc.tp, 1)
-                per_tok = model.kv_bytes(1) / (1 if rc.dp_attention else tp)
+                if not rc.dp_attention and model.kv_replicated(tp):
+                    per_tok = model.kv_bytes_per_rank(1, tp)
+                else:
+                    per_tok = model.kv_bytes(1) / (1 if rc.dp_attention else tp)
                 der["drafter_kv_bytes_per_token"] = kv_extra
                 der["drafter_weight_bytes"] = wbytes
                 der["kv_tokens_per_replica"] = S.adjust_capacity(

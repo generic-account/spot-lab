@@ -115,7 +115,26 @@ il_toml = "spotlab/configs/models/llama-3.1-405b.toml"   # 128k context
 precision = { bf16 = "checkpoint" }
 family = "dense"
 arch = "LLAMA"
-pp = { vocab_size = 128256, tie_word_embeddings = false, embedding_precision = "bf16" }   # HF config: vocab 128256, untied
+default_variant = "bf16"
+pp = { vocab_size = 128256, tie_word_embeddings = false, embedding_precision = "bf16" }   # HF config: vocab 128256, untied; BF16 embeddings in every variant
+
+[models."llama-3.1-405b".variants.bf16]
+checkpoint = "meta-llama/Llama-3.1-405B"
+coverage_label = "llama3.1-405b"
+coverage_precision = "checkpoint"
+il_toml = "spotlab/configs/models/llama-3.1-405b.toml"
+kv_dtype = "bf16"
+role = "headline"
+
+# FP8 sensitivity (AGENTS.md: reported separately from BF16). Coverage label llama3.1-405b-fp8 =
+# the Meta config priced with gemm_quant_mode = fp8 (as llama3.1-70b-fp8dyn).
+[models."llama-3.1-405b".variants.fp8dyn]
+checkpoint = "RedHatAI/Meta-Llama-3.1-405B-Instruct-FP8-dynamic"   # llm-compressor FP8_DYNAMIC, pre-quantized
+coverage_label = "llama3.1-405b-fp8"
+coverage_precision = "fp8"
+il_toml = "spotlab/configs/models/llama-3.1-405b-fp8dyn.toml"
+kv_dtype = "bf16"
+role = "sensitivity"
 
 [models."qwen3-235b-a22b"]   # BASE checkpoint Qwen/Qwen3-235B-A22B, BF16, 40,960 native context
 coverage_label = "qwen3-235b-a22b"

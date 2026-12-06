@@ -62,6 +62,23 @@ def test_tp_rules():
     assert "tp_exceeds_gpus:4>1" in reasons(check_role(rc("g6e.xlarge", tp=4, replicas=1), ctx()))
 
 
+def test_replicated_kv_heads():
+    """TP above the KV-head count is legal when the heads divide TP (vLLM replicates each head on
+    tp / kv_heads ranks); each rank then holds one whole head, so per-rank KV is not KV / tp."""
+    q = ctx("qwen3-235b-a22b", max_unit=40960, max_context=40960)
+    il = q.model
+    assert set(il.kv_heads) == {4}
+    r = check_role(rc(tp=8, ep=8, replicas=1), q)
+    assert not any(x.startswith("tp_not_divide_kv_heads") for x in r.reasons)
+    assert r.derived["fit_source"] == "il_toml" and r.derived["kv_replicated"] is True
+    assert il.kv_replicated(8) and not il.kv_replicated(4)
+    assert il.kv_bytes_per_rank(1, 8) == pytest.approx(il.kv_bytes(1) / 4)
+    assert il.kv_bytes_per_rank(1, 4) == pytest.approx(il.kv_bytes(1) / 4)
+    assert il.kv_bytes_per_rank(1, 2) == pytest.approx(il.kv_bytes(1) / 2)
+    # Heads that neither divide nor are divided by TP stay rejected (8 KV heads, TP 3; TP 16 > 8 GPUs).
+    assert "tp_not_divide_kv_heads:3∤8" in reasons(check_role(rc(tp=3, replicas=6), ctx()))
+
+
 def test_ep_rules():
     assert "ep_on_dense:2" in reasons(check_role(rc(tp=2, ep=2, replicas=4), ctx()))
     moe = ctx("gpt-oss-120b", max_unit=1000)
