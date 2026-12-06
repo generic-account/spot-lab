@@ -267,7 +267,8 @@ def shared_inputs(spec: dict, stage_timing: str = "per_stage") -> tuple[dict, di
     max_len = kv["num_blocks"] * BS
     longest = max([a["prompt"] + a["output"] for a in s.get("arrivals", [])]
                   + ([s["clients"]["prompt"] + s["clients"]["output"]] if "clients" in s else [0]))
-    b["max_model_len"] = None
+    # Rust serves at the model max_seq_len (= max_len): the same limit on both sides (A8 cap, clip)
+    b["max_model_len"] = max_len
     layout, hw = None, None
     for name, tp in HARDWARE:
         inst = aws_instance(name)
@@ -707,6 +708,44 @@ def fixtures() -> list[dict]:
                                              _a("C", 0.0, 16, 4)],
             pipeline={"P": 2, "Q": 3, "runner": "async_v2", "async_stop": "eos"}),
         recomputed=["B", "C"])
+    # Review fixes (pp.md §3.3 A8 revised Dec 6); each fails under the pre-revision rules.
+    def a2(stop="eos"):
+        return {"P": 2, "Q": 3, "runner": "async_v2", "async_stop": stop}
+    # EOS cap = max_model_len - prompt (32 - 31 = 1): the cap is reached by the prefill
+    # token, so the skip fires and nothing is wasted (was: one wasted decode).
+    add("fx_async_eos_cap_at_max_model_len",
+        _fx(P=2, cap=64, blocks=2, arrivals=[_a("A", 0.0, 31, 1)], pipeline=a2()),
+        raw_nbatches=1, wasted={"A": 0})
+    # Need-sampled mask: A's final prefill row samples its capped last token (1 + 1 >= 1 + 1),
+    # so its slot holds no needed row; B's last chunk does not wait for it (was: ring_dep 0).
+    add("fx_async_ring_prefill_cap_mask",
+        _fx(P=2, cap=1, blocks=100, arrivals=[_a("A", 0.0, 1, 1), _a("B", 0.0, 2, 1)],
+            pipeline=a2("max_tokens")),
+        ring_deps=[None, None, None])
+    # Ring liveness: B's EOS decode (step 3) is dead once B's token arrives, so A's second
+    # chunk (step 5) does not wait for it (a ring that ignores liveness gives ring_dep 1).
+    add("fx_async_ring_skips_dead_sampler",
+        _fx(P=2, cap=8, blocks=100, arrivals=[_a("B", 0.0, 3, 1, timeout_s=2.5),
+                                              _a("A", 0.5, 10, 5, timeout_s=2.5)],
+            pipeline=a2()),
+        ring_deps=[None, 0, None, None])
+    # Cleanup step: A's finish puts its id in the next (zero-row) step, which consumes a
+    # step number; B arriving later starts after it (was: steps 6, 8, 10).
+    add("fx_async_cleanup_step",
+        _fx(P=2, cap=64, arrivals=[_a("A", 0.0, 16, 2), _a("B", 50.0, 16, 2)], pipeline=a2()),
+        steps=[1, 3, 5, 7, 9, 11])
+    # Same for an abort (timeout) id: one cleanup step after the cancellation (was: 4, 6).
+    add("fx_async_abort_cleanup",
+        _fx(P=2, cap=64, arrivals=[_a("A", 0.0, 16, 3, timeout_s=1.5),
+                                   _a("B", 50.0, 16, 2, timeout_s=1.5)], pipeline=a2()),
+        steps=[1, 3, 5, 7])
+    # Output-arrival caching: F's last output block fills at its final (capped) token, which
+    # is never scheduled; vLLM caches it when the token arrives, so it is hashed when freed
+    # and joins the LRU tail: N evicts V's second block, W hits 16 (was: 32).
+    add("fx_async_output_arrival_publish", _fx(P=2, cap=64, blocks=6, arrivals=[
+        _a("V", 0.0, 32, 1, prefix=pv), _a("F", 100.0, 16, 17), _a("N", 200.0, 48, 1),
+        _a("W", 300.0, 33, 1, prefix=pv)], pipeline=a2("max_tokens")),
+        first_starts={"W": 16})
     return F
 
 
@@ -754,6 +793,8 @@ def closed_form_checks(tr: C.Trace, spec: dict, exp: dict) -> list[str]:
             bad.append(f"{rid} wasted entries {got} != {want}")
     if "steps" in exp and [b.get("step") for b in raw] != exp["steps"]:
         bad.append(f"steps {[b.get('step') for b in raw]} != {exp['steps']}")
+    if "ring_deps" in exp and [b.get("ring_dep") for b in raw] != exp["ring_deps"]:
+        bad.append(f"ring_deps {[b.get('ring_dep') for b in raw]} != {exp['ring_deps']}")
     if exp.get("chained"):
         for p, q in zip(raw, raw[1:]):
             if not (q["submit_t"] < p["retire_t"]) or q.get("ring_dep") != p["seq"]:

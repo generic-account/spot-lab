@@ -710,3 +710,92 @@ def test_async_ring_skips_a_step_whose_samplers_finished():
     b_first = next(b for b in bj if b["entries"][0]["req"] == "b")
     assert b_first["ring_dep"] is None
     assert b_first["compute"][0][0] == pytest.approx(10.0)
+
+
+def _deps(s):
+    return [b["ring_dep"] for b in s.batches_json()]
+
+
+def test_async_ring_ignores_a_live_step_whose_samplers_finished_meanwhile():
+    # B's EOS decode (step 3) is still in flight when A's second chunk (step 5) is formed, but
+    # B's token arrived at the end of formation 4, so step 3's slot holds no live row: step 5
+    # does not wait for it. A ring that ignores liveness would make step 5 depend on step 3.
+    d = _async(P=2, cap=8, bs=16, blocks=100, arrivals=[
+        arr("B", 0.0, 3, 1, timeout_s=2.5), arr("A", 0.5, 10, 5, timeout_s=2.5)])
+    s = run(d)
+    assert [b["step"] for b in s.batches_json()] == [1, 3, 4, 5]
+    assert _deps(s) == [None, 0, None, None]
+
+    def no_liveness(self):
+        b = self.by_step.get(self.step + 1 - self.P)
+        if b is not None and b.retire_t is None:
+            b.ring_live = any(e.needed for e in b.entries)
+
+    orig = Sim._ring_check
+    Sim._ring_check = no_liveness
+    try:
+        assert _deps(run(d)) == [None, 0, None, 1]
+    finally:
+        Sim._ring_check = orig
+
+
+@pytest.mark.parametrize("prompt,blocks", [(31, 2), (15, 1)])
+def test_async_eos_cap_at_max_model_len_skips_the_extra_decode(prompt, blocks):
+    # EOS mode caps at max_model_len - prompt = 1: the prefill token reaches it, so no decode
+    # is formed for the placeholder (vLLM applies the length skip whatever the stop reason).
+    d = _async(P=2, cap=64, bs=16, blocks=blocks, arrivals=[arr("A", 0.0, prompt, 1)],
+               budgets_extra={"max_model_len": 16 * blocks})
+    s = run(d)
+    assert len(s.batches_json()) == 1
+    assert s.request_records()[0]["status"] == "finished"
+
+
+def test_async_eos_wastes_at_most_one_decode_and_max_model_len_clips():
+    # 20-token prompt at max_model_len 24: cap 4 under EOS; the trace stops after 2 tokens,
+    # so one decode is wasted. With a 3-token trace, the 4th position is the clip/cap edge.
+    for out, raw in ((2, 3), (3, 4), (4, 4)):
+        s = run(_async(P=2, cap=64, bs=8, blocks=3, arrivals=[arr("A", 0.0, 20, out)],
+                       budgets_extra={"max_model_len": 24}))
+        bj = s.batches_json()
+        assert len(bj) == raw, (out, len(bj))
+        assert max(e["start"] + e["count"] for b in bj for e in b["entries"]) <= 24
+
+
+def test_async_capped_final_prefill_row_is_not_needed_by_the_ring():
+    # A (1-token prompt, capped at 1 output) samples its last token in its final prefill
+    # row: vLLM's need-sampled mask drops that row, so B's last chunk (step 3) has no dep.
+    s = run(_async("max_tokens", P=2, cap=1, bs=16, blocks=100,
+                   arrivals=[arr("A", 0.0, 1, 1), arr("B", 0.0, 2, 1)]))
+    bj = s.batches_json()
+    assert [[e["req"] for e in b["entries"]] for b in bj] == [["A"], ["B"], ["B"]]
+    assert _deps(s) == [None, None, None]
+    assert [e.needed for b in s.batches for e in b.entries] == [False, False, False]
+
+
+@pytest.mark.parametrize("timeout,steps", [(None, [1, 3, 5, 7, 9, 11]), (1.5, [1, 3, 5, 7])])
+def test_async_finish_or_abort_costs_one_zero_row_cleanup_step(timeout, steps):
+    kw = {} if timeout is None else {"timeout_s": timeout}
+    s = run(_async(P=2, cap=64, bs=16, arrivals=[arr("A", 0.0, 16, 2 if timeout is None else 3, **kw),
+                                                 arr("B", 50.0, 16, 2, **kw)]))
+    assert [b["step"] for b in s.batches_json()] == steps
+
+
+def test_async_output_arrival_caches_the_final_full_block():
+    # pp.md §3.3 A8: F's last output block fills at its final (capped) token, which is never
+    # scheduled. vLLM caches it when the token arrives (async_scheduler), so F frees it
+    # hashed to the LRU tail; N evicts V's second block instead and W hits 16, not 32.
+    pv = {"id": "pv", "len": 32}
+    d = _async("max_tokens", P=2, cap=64, bs=16, blocks=6, budgets_extra={"max_model_len": 96},
+               arrivals=[arr("V", 0.0, 32, 1, prefix=pv), arr("F", 100.0, 16, 17),
+                         arr("N", 200.0, 48, 1), arr("W", 300.0, 33, 1, prefix=pv)])
+
+    def w_start(s):
+        return next(e["start"] for b in s.batches_json() for e in b["entries"] if e["req"] == "W")
+
+    assert w_start(run(d)) == 16
+    orig = Sim._publish_upto
+    Sim._publish_upto = lambda self, r, n: None
+    try:
+        assert w_start(run(d)) == 32
+    finally:
+        Sim._publish_upto = orig
