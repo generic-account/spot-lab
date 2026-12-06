@@ -1588,7 +1588,8 @@ impl Scheduler {
         let mut handed = Vec::new();
         let mut keep = Vec::with_capacity(self.running.len());
         for r in self.running.drain(..) {
-            if !r.is_prefill() && !r.is_finished() {
+            // SPOTLAB: review r5: the same NIXL completion as the pipeline's.
+            if !r.is_prefill() && !r.is_finished() && r.pd_sampled() {
                 handed.push(r);
             } else {
                 keep.push(r);
@@ -2122,6 +2123,88 @@ mod tests {
             .iter()
             .map(|r| r.request_id.as_str())
             .collect()
+    }
+
+    /// Review r5 (pp.md §6.5 / §9): a NIXL prefill call of a request with a
+    /// 61-token prompt and k = 4 retained outputs, replayed on a prefill
+    /// replica, hands off the same KV whether that replica is pipelined
+    /// (P = 2, sync V1) or a P' = 1 restart (the pass scheduler): all 65 known
+    /// positions are computed as prefill, the internal token is sampled, and
+    /// a cold decoder pulls 5 blocks of 16 (the pass path stopped at row 64
+    /// and sent 4). Budget 63 chunks the prompt: the last known row runs
+    /// alone and is still a prefill row on both paths.
+    #[test]
+    fn nixl_replay_hands_off_the_same_rows_and_blocks_at_p1_and_in_the_pipeline() {
+      for budget in [256u32, 63] {
+        let mk = |pp: bool| {
+            let mut config = Config::test_default();
+            config.scheduler.block_size = 16;
+            config.scheduler.enable_chunked_prefill = true;
+            config.scheduler.long_prefill_token_threshold = 0;
+            config.scheduler.max_num_batched_tokens = budget;
+            let per_block = config.model.kv_storage_bytes(16);
+            let kv = kv_manager(&config, 1000 * per_block, false);
+            let mut s = scheduler_from(config, kv);
+            if pp {
+                s.enable_pp(2);
+            }
+            let mut r = create_test_request("r", 61, 10);
+            r.num_output_tokens = 4;
+            r.pd_base = Some(4);
+            s.add_request(r);
+            s
+        };
+        // (prefill rows scheduled, rows scheduled, computed at hand-off,
+        // outputs at hand-off, content blocks a cold decoder pulls)
+        let summary = |s: &Scheduler, rows: (u32, u32), r: &Request| {
+            (rows.0, rows.1, r.num_computed_tokens, r.num_output_tokens,
+             s.kv_cache_manager().content_blocks_for_tokens(r.num_computed_tokens))
+        };
+        // The pass path (a P' = 1 restart, or any non-PP prefill replica).
+        let mut s = mk(false);
+        let (mut pre, mut all) = (0, 0);
+        let mut handed = Vec::new();
+        for step in 0..10 {
+            let now = f64::from(step);
+            let d = s.schedule(now);
+            for e in &d.batch {
+                if s.running()[e.idx].is_prefill() {
+                    pre += e.num_tokens;
+                }
+                all += e.num_tokens;
+                s.record_progress(e.idx, e.num_tokens, now + 0.5);
+            }
+            handed = s.take_prefill_complete();
+            if !handed.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(handed.len(), 1);
+        let pass = summary(&s, (pre, all), &handed[0]);
+        // The pipeline (P = 2, sync V1).
+        let mut s = mk(true);
+        let (mut pre, mut all) = (0, 0);
+        let mut handed = Vec::new();
+        for step in 0..10 {
+            let now = f64::from(step);
+            let f = s.form_pp_batch(now);
+            s.submit_pp_batch(&f.entries, now);
+            let es: Vec<_> = f.entries.into_iter().map(|(_, e)| e).collect();
+            for e in &es {
+                pre += if e.prefill { e.tokens } else { 0 };
+                all += e.tokens;
+            }
+            s.retire_pp_batch(&es, now + 0.5);
+            handed = s.take_pp_prefill_complete();
+            if !handed.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(handed.len(), 1);
+        let pipe = summary(&s, (pre, all), &handed[0]);
+        assert_eq!(pipe, (65, 65, 65, 5, 5), "pipeline, budget {budget}");
+        assert_eq!(pass, pipe, "pass path (P' = 1) vs pipeline, budget {budget}");
+      }
     }
 
     #[test]

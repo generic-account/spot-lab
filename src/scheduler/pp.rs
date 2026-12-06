@@ -700,10 +700,9 @@ impl Scheduler {
             // frontier, not the scheduled one, reaches the prefill length.
             // Review r3: a NIXL prefill call (`pd_base`) is complete once its
             // internal sample has retired, i.e. its pass through the last
-            // known token: a resumed request's prefill length (`P + k − 1`)
-            // stops one row short of it.
-            let sampled = r.pd_base.is_none_or(|b| r.num_output_tokens > b);
-            if sampled
+            // known token (review r5: its prefill length is `P + k`, every
+            // known token, in this and the pass path alike).
+            if r.pd_sampled()
                 && self.pp_retired_frontier(r) >= r.prefill_len()
                 && !r.is_finished()
                 && self.pp_inflight(r) == 0
@@ -1465,8 +1464,8 @@ mod tests {
     }
 
     /// Review r3 (fix 3, resumed): a NIXL prefill call of a request carrying
-    /// k = 3 outputs (prompt 61: prefill length P + k − 1 = 63) whose first
-    /// chunk ends exactly there and retires with nothing in flight is not yet
+    /// k = 3 outputs (prompt 61: 64 known tokens, all prefill since review r5) whose first
+    /// chunk ends one row short (budget 63) and retires with nothing in flight is not yet
     /// complete: its pass through the last known token (row 63) must sample
     /// first.
     #[test]
@@ -1475,7 +1474,7 @@ mod tests {
         let mut r = req("r", 61, 10);
         r.num_output_tokens = 3;
         r.pd_base = Some(3);
-        assert_eq!(r.prefill_len(), 63);
+        assert_eq!(r.prefill_len(), 64); // review r5: every known token is prefill
         s.add_request(r);
         let b0 = form_submit(&mut s, 0.0);
         assert_eq!(shape(&b0), vec![("r", 0, 63)]);
@@ -1483,7 +1482,7 @@ mod tests {
         assert!(s.take_pp_prefill_complete().is_empty(), "complete before its sample");
         let b1 = form_submit(&mut s, 1.0);
         assert_eq!(shape(&b1), vec![("r", 63, 1)]);
-        assert!(b1[0].samples);
+        assert!(b1[0].samples && b1[0].prefill);
         s.retire_pp_batch(&b1, 2.0);
         let done = s.take_pp_prefill_complete();
         assert_eq!(done.len(), 1);

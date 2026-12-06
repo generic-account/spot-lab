@@ -340,7 +340,23 @@ impl Request {
     pub fn prefill_len(&self) -> u32 {
         // SPOTLAB: patch 12. A resume after preemption recomputes the last
         // output token too and samples the next one in the same pass.
-        self.num_prompt_tokens + self.num_output_tokens.saturating_sub(1) + u32::from(self.resuming)
+        // SPOTLAB: review r5. A NIXL prefill call carrying k > 0 client
+        // outputs that has not sampled yet prefills every known token: vLLM's
+        // P/D proxy sends them as its prompt (`max_tokens = 1`), so the prefill
+        // instance computes all P + k positions and samples its one internal
+        // token from the last before the KV is pulled.
+        let unsampled_call = self.pd_base.is_some_and(|b| b > 0 && self.num_output_tokens == b);
+        self.num_prompt_tokens
+            + self.num_output_tokens.saturating_sub(1)
+            + u32::from(self.resuming || unsampled_call)
+    }
+
+    /// SPOTLAB: review r5. A NIXL prefill call (`pd_base`) is ready to hand
+    /// off only once its internal token is sampled (its pass through the
+    /// last known token); any other request has no such condition. Shared by
+    /// the pass and pipelined prefill hand-offs.
+    pub fn pd_sampled(&self) -> bool {
+        self.pd_base.is_none_or(|b| self.num_output_tokens > b)
     }
 
     /// Whether the next pass is (re)prefill rather than decode.
