@@ -6,7 +6,8 @@
 #
 # Each worktree builds into its own <worktree>/target-sim. rustc invocations go through sccache with a
 # cache shared by all worktrees (<main>/.sccache), so a fresh worktree gets mostly cache hits instead of
-# a 9-18 min cold build. At most 2 cargo invocations run concurrently (RAM), via two flock slot files.
+# a 9-18 min cold build. At most 2 cargo invocations run concurrently (CPU), via two flock slot files,
+# plus one reserved priority slot for CARGO_PRIORITY=1 (see below).
 # If sccache is missing, falls back to the old scheme (one shared target-shared/ + global lock + clean).
 set -euo pipefail
 
@@ -119,9 +120,13 @@ if [ "$MODE" = legacy ]; then
 fi
 
 # 2-slot limit on concurrent cargo invocations: take the first free slot lock, else poll.
+# CARGO_PRIORITY=1 (the coordinator's critical-path package only) may also take a third,
+# reserved slot "P", so one build at the head of the queue never waits behind the others.
+# The box is CPU-bound (8 cores); more general slots would only slow every build.
 SLOT_DIR="$SCCACHE_DIR/locks"
+SLOTS="0 1"; [ "${CARGO_PRIORITY:-0}" = 1 ] && SLOTS="P 0 1"
 while :; do
-  for i in 0 1; do
+  for i in $SLOTS; do
     exec 9>"$SLOT_DIR/slot$i.lock"
     if flock -n 9; then break 2; fi
     exec 9>&-
