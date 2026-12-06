@@ -349,7 +349,7 @@ weight_source_gbps = 48         # optional: per-client weight-source throughput 
 - Spot prices come from the experiment's `discount` axis (or a T2 price trace).
 - **Optional fields:**
   - `on_demand_per_hour`, `burst`, `nic_protocol_cap_gbps.*`, `single_flow_gbps.*` and `weight_source_gbps` may be absent, meaning unknown (the driver's `"catalog"` weight source then falls back to 48 Gbps). A type without a price is rejected at planning time.
-  - An optional `[capacity] on_demand_guaranteed = false` section is accepted.
+  - An optional `[capacity] on_demand_guaranteed = false` section is accepted. With `true` (e.g. an on-demand capacity reservation), the availability model never refuses an on-demand launch: a window or cap on the on-demand pool is overridden and the launch happens after `launch.on_demand.delay_s`; `launch.on_demand.p_available` or `in_spot_window.p_available` below 1 is a config error; the manifest availability record gets `on_demand_guaranteed = true`. Reservation billing (paying for unused reserved capacity) is not modelled.
   - There is no egress price: `transfer_cost(Egress)` returns None.
 - `billing.refund.causes` is the optional set of eligible causes for
   `kind = "provider_kill_within"`. The supported causes are `capacity` and

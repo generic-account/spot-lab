@@ -21,8 +21,8 @@ pub mod trace;
 pub mod victim;
 
 pub use availability::{
-    norm_ppf, AlwaysAvailable, DurationDist, LaunchParams, Opener, Overlap, Trigger, UnavailFallback,
-    WindowParams, WindowStart, Windowed, WindowedSpec,
+    norm_ppf, AlwaysAvailable, DurationDist, LaunchParams, OnDemandGuaranteed, Opener, Overlap,
+    Trigger, UnavailFallback, WindowParams, WindowStart, Windowed, WindowedSpec,
 };
 pub use avail_params::{
     regime_trigger_rate_per_day, DurationChoice, ParamsFileV3, ParamsOverrides, ResolvedChoices,
