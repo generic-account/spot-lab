@@ -85,7 +85,7 @@ SpotLab is a CPU-only, trace-driven simulator. It answers: *what does it really 
      - smarter search.
      
      AGENTS.md currently deprioritizes adaptive search because of noise, and requires reduction rules to be static and pre-declared. Any smarter-search proposal must respect that, or be raised to the owner as a rule change.
-- **Frontier vs fixed SLO cutoff:** open owner question. Options: keep both; go all in on frontiers; or report cutoff metrics as curves over a range of targets (orchestrator leans toward the last).
+- **Frontier vs fixed SLO cutoff:** decided Dec 6. The frontier view is the headline. Cutoff numbers are secondary read-outs at pre-declared bars (example graphs: `docs/design/headline-examples.md`).
 
 **Capacity:**
 - Codex's 5-hour window is the bottleneck (about 2–3 big jobs per window). Weekly use was ~44% on Dec 5.
@@ -123,7 +123,7 @@ SpotLab is a CPU-only, trace-driven simulator. It answers: *what does it really 
    - **PP over small instances:** now in progress (see §1a).
      - **On the timeline (user, 2026-12-04: PP and big models are important):** SpotServe-style re-parallelization of survivors, as a recovery policy that ships with PP and with multi-instance large-model replicas, plus serving from degraded fleets. Motivation: a broken multi-instance replica leaves billed instances idle for hours, which can move average cost per request. Not needed for single-instance replicas, which current shapes are.
    - **AWS pricing accuracy** (not started): spot price history, Capacity Blocks, Savings Plans, network burst-credit token bucket (the user approved modeling it), storage and transfer.
-   - **Frontier mode:** designed and implemented (`docs/design/frontier.md`; load-sweep planner stage and fixed_concurrency). Spec: `experiments/frontier_llama70b_bf16.toml`. The sweep has not been run yet. Frontiers run alongside the q_min-constrained objective (arch.md §7), which also drives headroom sizing. Whether frontiers replace it as the headline is an open owner decision (Dec 5). Run it after the Dec 5 analysis-audit fixes (`docs/design/reviews/results-audit-dec5.md`).
+   - **Frontier mode:** designed and implemented (`docs/design/frontier.md`; load-sweep planner stage and fixed_concurrency). Spec: `experiments/frontier_llama70b_bf16.toml`. The sweep has not been run yet. Frontiers run alongside the q_min-constrained objective (arch.md §7), which also drives headroom sizing. Frontiers are the headline (owner decision, Dec 6); the q_min objective still drives headroom sizing and gives the secondary cutoff read-outs. Run it after the Dec 5 analysis-audit fixes (`docs/design/reviews/results-audit-dec5.md`).
    - **Prefill CP:** `docs/design/cp.md`, draft. Recommendation: defer, since it only runs on Hopper and is MLA-only in vLLM.
 6. **Stretch:**
    - heterogeneous P/D experiments (the mechanism exists);
