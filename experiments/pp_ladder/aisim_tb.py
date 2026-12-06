@@ -14,6 +14,11 @@ reference (pp.md §3.3 A7); the checks take the extras from the manifest, not fr
         --system l40s --tp 1 --systems data/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f \
         --out experiments/pp_ladder/tb_llama70b_l40s_tp1.json
 
+Big-model tuples (docs/design/pp-big-models.md) add ``--moe-tp/--moe-ep`` (stage-local EP of an MoE
+model), ``--gemm-quant-mode fp8`` (FP8-dynamic GEMMs, coverage labels ``*-fp8``/``*-fp8dyn``) and
+``--max-batch`` (decode batch points up to 1024 for 1,024-sequence tiers); without them the
+config and batch points are the original ones, so the committed tables reproduce bit for bit.
+
 Output (``pp_ladder.tb.v1``): ``prefill_ms[str(n)]`` = one uncached n-token prefill pass;
 ``decode_ms[str(ctx)][str(b)]`` = b decode rows at mean context ctx.
 """
@@ -26,6 +31,9 @@ from pathlib import Path
 PREFILL = [128, 1024]
 DECODE_CTX = [384, 640, 1088]     # sat: mean of 128 + U(0, 512) = 384 (640 is the end-of-life context); lone: 1024 + ~64
 DECODE_B = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 160, 192, 224, 256]
+# --max-batch > 256. 513..576: AISim's dense decode step has a jump between 512 and 513 rows (e.g.
+# Llama-3.1-405B FP8 H100 TP8: 84.9 -> 123.9 ms), which linear interpolation must not smooth over.
+DECODE_B_BIG = [320, 384, 448, 512, 513, 520, 528, 536, 544, 576, 640, 768, 896, 1024]
 
 
 def fpm(prefill: int, n_decode: int, ctx: int) -> dict:
@@ -60,23 +68,42 @@ def main() -> None:
     ap.add_argument("--kv-block-size", type=int, default=16)
     ap.add_argument("--systems", required=True)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--moe-tp", type=int, default=None, help="MoE: expert TP (TP / EP)")
+    ap.add_argument("--moe-ep", type=int, default=None, help="MoE: expert parallel size (stage-local EP)")
+    ap.add_argument("--gemm-quant-mode", default=None, help='e.g. "fp8": dynamic FP8 GEMMs (as compile_spec.py)')
+    ap.add_argument("--max-batch", type=int, default=256, help="largest decode batch point (256 or up to 1024)")
     ap.add_argument("--spec", type=Path, default=None,
                     help="compiled AISim spec of the same tuple: adds stage_extras_ms (per-stage split)")
     a = ap.parse_args()
+    if a.moe_tp is not None and a.moe_ep is None:
+        ap.error("--moe-tp needs --moe-ep (expert TP is set together with the stage-local EP)")
+    if a.moe_ep is not None and a.tp % a.moe_ep:
+        ap.error(f"--moe-ep {a.moe_ep} does not divide --tp {a.tp}")
+    if a.moe_ep is not None and a.moe_tp is not None and a.moe_tp * a.moe_ep != a.tp:
+        ap.error(f"--moe-tp {a.moe_tp} x --moe-ep {a.moe_ep} != --tp {a.tp}")
+    grid = [DECODE_B[-1]] + DECODE_B_BIG
+    if a.max_batch not in grid:
+        ap.error(f"--max-batch {a.max_batch} is not a batch point; use one of {grid}")
     from aisim_core import RustForwardPassPerfModel
 
     cfg = {"model": a.model, "system": a.system, "backend": "vllm", "backend_version": a.backend_version,
            "worker_type": "aggregated", "estimation_mode": "op_level", "kv_block_size": a.kv_block_size,
            "tp": a.tp, "attention_dp": 1, "systems_paths": [str(Path(a.systems).resolve())]}
+    if a.moe_ep is not None:
+        cfg.update(moe_tp_size=a.moe_tp if a.moe_tp is not None else a.tp // a.moe_ep, moe_ep_size=a.moe_ep)
+    if a.gemm_quant_mode:
+        cfg["gemm_quant_mode"] = a.gemm_quant_mode
+    batches = DECODE_B + [b for b in DECODE_B_BIG if b <= a.max_batch]
     m = RustForwardPassPerfModel.best_available(json.dumps(cfg))
 
     def ms(p: int, b: int, c: int) -> float:
         return float(m.estimate_forward_pass_time_ms(json.dumps(fpm(p, b, c))))
 
-    out = {"schema": "pp_ladder.tb.v1", "tuple": {k: cfg[k] for k in ("model", "system", "backend",
-                                                                       "backend_version", "tp", "kv_block_size")},
+    keys = ("model", "system", "backend", "backend_version", "tp", "kv_block_size", "moe_tp_size", "moe_ep_size",
+            "gemm_quant_mode")
+    out = {"schema": "pp_ladder.tb.v1", "tuple": {k: cfg[k] for k in keys if k in cfg},
            "prefill_ms": {str(n): ms(n, 0, 0) for n in PREFILL},
-           "decode_ms": {str(c): {str(b): ms(0, b, c) for b in DECODE_B} for c in DECODE_CTX}}
+           "decode_ms": {str(c): {str(b): ms(0, b, c) for b in batches} for c in DECODE_CTX}}
     if a.spec is not None:
         out["stage_extras_ms"] = end_ops_ms(a.spec, a.systems)
     a.out.write_text(json.dumps(out, indent=1, sort_keys=True) + "\n")

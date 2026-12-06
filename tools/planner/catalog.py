@@ -125,6 +125,20 @@ class ILModel:
             b += count * 2 * kvh * hd * by * t
         return b
 
+    def kv_replicated(self, tp: int) -> bool:
+        """Whether some attention layer has fewer KV heads than ``tp`` ranks (vLLM then
+        replicates each KV head on tp / kv_heads ranks)."""
+        return any(kvh < tp for _, kvh, _, _, _ in self.kv_layers)
+
+    def kv_bytes_per_rank(self, tokens: int, tp: int) -> float:
+        """KV bytes of one sequence on one of ``tp`` ranks: max(kv_heads / tp, 1) heads per
+        layer (sharded when TP divides the heads, one replicated head when the heads divide TP)."""
+        b = 0.0
+        for count, kvh, hd, by, win in self.kv_layers:
+            t = min(tokens, win) if win else tokens
+            b += count * 2 * max(kvh / tp, 1.0) * hd * by * t
+        return b
+
 
 def load_il_model(path: Path) -> ILModel:
     d = tomllib.loads(Path(path).read_text())
