@@ -1,14 +1,29 @@
-# Multi-zone placement and regional eviction coupling (design, rev. 3)
+# Multi-zone placement and regional eviction coupling (design, rev. 4)
 
-Status: **draft rev. 3.** Spec only; no code changes. Rev. 3 answers the Codex review of rev. 2
-(`825f619`) in **Appendix D**; Appendix C keeps the rev. 1 answers. Contracts are in Appendix A,
-fitting and calibration in Appendix B.
+Status: **draft rev. 4.** Spec only; no code changes. Rev. 4 applies all 6 major and 2 minor
+findings from the confirmation review of rev. 3 (`99694b6`); Appendix D keeps the rev. 2 answers
+and Appendix C the rev. 1 answers. Contracts are in Appendix A, fitting and calibration in
+Appendix B.
 
 Builds on: `docs/design/env-spothedge.md` (evidence; P1–P3, P6), `docs/design/availability.md`
 (windows, OPF, paired inference §6.3), `docs/design/pricing-providers.md` §4.0 (ID0 identity,
 merged in `0207e9c`), `docs/design/frontier.md`, `docs/design/search-v3.md` §4, arch.md §5.2,
-§5.3, §8.4, §8.6, §10, §12. **Assumption:** the legacy/PP convergence design is not yet published.
-§6 states what this design assumes about it.
+§5.3, §8.4, §8.6, §10, §12. Coordinates with: `docs/design/convergence.md` on branch `converge`
+(Convergence Spec v2, `0af7def`, unifying legacy and PP serving into one path). §6 and §10 state
+which multizone packages touch convergence-rewritten files and land after convergence.
+
+### Rev. 4 changelog (fixes from rev. 3 confirmation review)
+
+| # | Severity | Finding | Fix in rev. 4 | Where |
+|---|---|---|---|---|
+| 1 | Major | `calib_key` included `region_coupling`, breaking shared calibration across M2 arms | Strip `region_coupling` and `region_coupling_reuse_az` (alongside `regional_outage.calib`) from `calib_key` | §5, B.4, A.5 |
+| 2 | Major | B.4 validation had ≥ 41% false-failure rate, unpinned $u_p$ seeds/window, unclear failure fallback; B.2 omitted `us-west-2` | Tighten bisection tol to `≤ 0.001`; pin `[7 d, 67 d)` window and seeds `1001–1200` for $u_p$; validate paired $\text{occ}_{\text{val}} - u_{\text{val}}$ on `2001–2100` via Bonferroni $(1 - 0.05/\|P\|)$ CI overlapping `[-0.005, 0.005]` with `\|mean\| ≤ 0.010`; fall back to `additive` on infeasibility or validation failure; add AWS3 `us-west-2` (3 AZs) set plus `pooled` fallback | §3.2, O4, A.4, B.2–B.4 |
+| 3 | Major | Single-AZ reuse lacked a config field; whole-run byte-identity impossible under `Driver::run` | Add `[environment] region_coupling_reuse_az` (projected into `R`, stripped from `calib_key`); drop whole-run byte-identity in favour of exact active-AZ stream byte-identity + stated serving/billing equivalence | §3, §5, §9.1, A.0–A.1, A.5 |
+| 4 | Major | $\Delta_Q$ sign inverted/ambiguous and departed from ratio-of-sums; zero-output Holm conditionally shifted $\alpha$ | Write $\Delta_Q = 100 \cdot \text{mean}_c [(Q_{\text{spread3}} - Q_{\text{single}})_{\text{coupled}} - (Q_{\text{spread3}} - Q_{\text{single}})_{\text{control}}]$ with ratio-of-sums influence (`stats.py:229–244`); set $p_{\text{cost}} = 1.0$ inside 2-endpoint Holm on $\Sigma\text{tok} = 0$ or $\Sigma\text{cost} = 0$ | §9.2 |
+| 5 | Major | `wl:` charge rule stated full bytes on cancel, contradicting `main` (`record.rs:273–290`) | Align §2.4 and A.2 to `main` (`f.start`, `f.bytes` on completion, `f.moved` on cancel, uncharged if still in flight at `sim_end`); state window vs full-run reconciliation filters (`outputs.rs:583`) | §2.4, A.2, A.5 |
+| 6 | Major | C3 (`E-1`) edits `src/kv_cache/graph.rs` (convergence WP3 seam); C2 overlaps WP4; convergence status stale | Cite `origin/converge:docs/design/convergence.md` (`0af7def`); note C3 edits `graph.rs` + `flows.rs`; classify all packages touching convergence-rewritten files (C2, C3, L1–L5) to land after convergence; fix stale citations | §6, §10, §11 |
+| 7 | Minor | B.1 operational gaps (base shape, per-AZ $h$, SE definitions, $w_C = 0$); ambiguous §3.4 collector retry | Pin AWS2 `w = 0` excised base shape, $w_C = 0$, collector-calibrated per-AZ $h_z$, bootstrap SE of 200-seed median (`sim SE`) and 1-day block bootstrap (`trace SE`); rewrite §3.4 collector retry unambiguously | §3.3–3.4, B.1 |
+| 8 | Minor | `rep_seed` / pilot seed / $n = \max$ wording; validation-before-normalization & `fit` load in `identity.rs`; refstats key extends existing; `RegimeCompound` $t=0$ burn-in; O15 `104` vs `107` | Apply all five targeted clarifications and verify code citations against `main` (`0b56388`) | O15, §5, §9.1–9.2, A.1 |
 
 ## 0. Goals, scope, decisions
 
@@ -39,7 +54,7 @@ cost of correlated evictions? Today every run is single-zone (arch §13).
 | O1 | Prices across zones | **Equal** (headline) | Offering-covered, provenance-pinned per-AZ prices; shared fallbacks visible per pool |
 | O2 | Hazard across zones | **Equal h_p** | 20× stress with the three enumerated cyclic assignments (§9.3) |
 | O3 | Outage starts | **Independent Poisson** | Shock-triggered, marginals measured |
-| O4 | Refusal occupancy with B2 on | **Held** via post-suppression thinning (§3.2) **if the S0 feasibility gate passes**; otherwise B2 runs **additive**, occupancy reported and labelled | Always additive |
+| O4 | Refusal occupancy with B2 on | **Held** via post-suppression thinning (§3.2) **if the S0 feasibility gate and B.4 validation pass**; otherwise B2 runs **additive**, occupancy reported and labelled | Always additive |
 | O5 | AWS3 tick | **195 s** | 300 s for rates and durations |
 | O6 | Wipe weight in S0 | **Collector-selected w_T from the pooled excised fit** (§3.3); if unidentified, **w_T = 0.2** labelled "scenario" | Grid {0 same base, 0.2, 0.5}; per-AZ fits |
 | O7 | P/D replacement | **Home-zone pinning** with zone-aware entry routing | Group relocation (later) |
@@ -50,7 +65,7 @@ cost of correlated evictions? Today every run is single-zone (arch §13).
 | O12 | Sizing | **Reuse single-zone N_min per shape only where FF equivalence passes for every reused preset** (each rotated single AZ, spread3, spread3_xreg); P/D sized per placement | Size each placement |
 | O13 | ρ grid | **Static simplex**, validated per resolved pool | — |
 | O14 | AZs | **Pinned AZ IDs**; single control **rotates** by rep; a **stable matched-fleet key** pairs rotations (§5) | — |
-| O15 | Authorization | **S0 only** (variance pilot + main block at the frozen count, upper bound ≈ 2.4k runs, ≈ 104–245 CPU-h, §9.4); S5 is the recommended next stage, authorized separately | — |
+| O15 | Authorization | **S0 only** (variance pilot + main block at the frozen count, upper bound ≈ 2.4k runs, ≈ 107–245 CPU-h, §9.4); S5 is the recommended next stage, authorized separately | — |
 | O16 (new) | Primary claim | "Spreading helps more under dependence" needs **either** endpoint to reject its materiality null after Holm; "on cost and attainment" needs **both** | Require both |
 
 ## 1. Evidence (labels: strong / moderate / weak)
@@ -138,9 +153,10 @@ admission and submission (Appendix A.2).
 
 - **Links** are directed: AZ→AZ edges, and store(R)→region(R′) edges for regional stores.
 - Cross-AZ forces IP.
-- **Charge clocks are unchanged from main** (A.2): `wl:` at submission, full bytes; `rec:` at
-  delivery or abort, bytes moved. A charge is in the cost window iff its charge time is in
-  [t_warm, t_end).
+- **Charge clocks and bytes are unchanged from main** (`spotlab/src/driver/record.rs:273–290`, A.2):
+  `wl:` stamped at submission (`f.start`), charging `f.bytes` on completion, `f.moved` on
+  cancellation, and uncharged if still in flight at `sim_end`; `rec:` stamped at delivery (bytes)
+  or abort (bytes moved). A charge enters `bill.transfer` iff its charge time is in `[t_warm, t_end)`.
 
 ### 2.5 Prices
 
@@ -162,10 +178,11 @@ pool a launch policy may reach: all placement zones × types × markets.
 ## 3. Environment changes (B)
 
 All are exogenous. **CRN contract:** pairing holds within a fixed environment variant, universe
-and cutoff. No draw identity is claimed across variants, except the single-AZ stream reuse of
-§9.1, which is exact by construction. `[environment] regions` maps zones to regions.
-`[environment] region_coupling = "regional" | "independent_az"` selects the M2 arm. It applies to
-B1 and B2 and is operative whenever either is on.
+and cutoff. No draw identity is claimed across variants, except the single-AZ active-stream reuse
+of §9.1, which is exact by construction. `[environment] regions` maps zones to regions.
+`[environment] region_coupling = "regional" | "independent_az"` selects the M2 arm, with optional
+`region_coupling_reuse_az = { "<region>" = "<az>" }` (allowed only under `"independent_az"`,
+§9.1). It applies to B1 and B2 and is operative whenever either is on.
 
 ### 3.1 B1: region-level ρ
 
@@ -201,16 +218,20 @@ B1 and B2 and is operative whenever either is on.
   Retained sets nest in s_p on every seeded path, so refusal occupancy (the exact union of
   window and outage intervals) is monotone and bisection is valid. This is a **different process**
   from "fewer triggers"; it is labelled, and s_p = 1 is today's process exactly.
-- **Target.** u_p is the occupancy with B2 off at the same h, shape, ρ, scale and windows
-  (`params_v3.json` pooled set, `reference_loss`, n_ref 4).
-- **Calibration** (B.4): bisection on calibration seeds to ±0.005 absolute, then validation on
-  disjoint seeds. One s_p set is used by both M2 arms.
-- **Infeasible:** a_R > u_p, or a pool without windows whose target ≠ its outage occupancy.
-- **S0 feasibility gate** (environment-only, before S0): measure u_p at h = 10 under the central
-  environment and the fitted a_R.
-  - If every S0 pool is feasible, B2 runs held.
-  - If not, S0 runs B2 **additive** (s_p = 1), with occupancy reported and the label "regional
-    outages add refusal occupancy". O4's default changes accordingly.
+- **Target.** u_p is the refusal-union occupancy on `[7 d, 67 d)` with B2 off at the same h, shape,
+  ρ, scale and windows (`params_v3.json` pooled set, `reference_loss`, n_ref 4).
+- **Calibration** (B.4): bisection on calibration seeds `1001–1200` to `≤ 0.001` absolute (or
+  bracket `< 1e-3`), then paired validation on disjoint seeds `2001–2100`. One s_p set is used by
+  both M2 arms (`calib_key` strips `region_coupling` and `region_coupling_reuse_az`, §5).
+- **Infeasible:** a_R > u_p (on calibration seeds, `occ(0) > u_p`), or a pool without windows
+  whose target ≠ its outage occupancy.
+- **S0 feasibility gate and fallback** (environment-only, before S0): run B.4 at h = 10 for the
+  five S0 AZs under the central environment and fitted regional outage sets.
+  - If every S0 pool is feasible **and passes B.4 validation**, B2 runs **held** (`mode = "held"`).
+  - If any pool is infeasible **or fails B.4 validation**, B2 falls back to **additive** (`mode =
+    "additive"`, s_p = 1, recording `infeasible[]` / `failed_val[]` in the artifact), with realized
+    occupancy reported and the label "regional outages add refusal occupancy". O4's default changes
+    accordingly.
   - The gate result is written into the plan before any S0 run.
 
 ### 3.3 B3: pool-wipe severity
@@ -238,9 +259,9 @@ B1 and B2 and is operative whenever either is on.
 - **Fit (B.1).** The compound emission is exact for fixed exposure and regime within a bin. The
   fitter uses net drops of the previous tick's live count, and regimes switch within a bin, so the
   fit is **labelled an approximation**.
-- **Collector decision rule** (B.1), before S0: simulate the AWS2 collector at each grid w and pick
-  by a frozen distance. That choice overrides the likelihood winner; a flat curve means
-  "unidentified", and O6's fallback applies.
+- **Collector decision rule** (B.1), before S0: fix $w_C = 0$, simulate the AWS2 collector at each
+  grid $w_T$ and pick by a frozen distance. That choice overrides the likelihood winner; a flat
+  curve means "unidentified", and O6's fallback applies.
 - **Frozen for S0:** artifact `fit_aws2_pooled.json`, excised clock. The pooled shape and w apply
   to every spot pool, and the experiment sets h.
 
@@ -253,14 +274,15 @@ calibration artifact is absent (`calib = "none"`, s_p = 1), so calibration can r
 |---|---|
 | **Invariant** (fully exposed, no recovery) | analytic h_p, cluster sizes, inter-event timing, outage occupancy at scale 1 |
 | **Refusal union** | exact interval union of windows and outages per pool (calibration target) |
-| **AWS2 collector** | N = 16 per pool, 300 s tick; relaunch at kill + 150 s, or at refusal end, retried on the 180 s probe; a kill exactly on a tick boundary belongs to the later tick; realized live-exposure hazard; net-count statistics |
+| **AWS2 collector** | N = 16 per pool, 300 s tick; on kill, attempt relaunch at `t_kill` — if accepted, live at `t_kill + 150 s`; if refused, retry every 180 s (non-oracle finite probe) until accepted at `t_acc`, then live at `t_acc + 150 s`; a kill exactly on a tick boundary belongs to the later tick; realized live-exposure hazard; net-count statistics |
 | **AWS3 probe** | one probe per pool per 195 s (300 s sensitivity), obtainable = not refused |
 
 - `--kill-times` writes `refstats.kills.v1`.
 - Calibration vs prediction is frozen in B.3. Trace uncertainty and simulated predictive intervals
   are reported separately, as diagnostics.
-- The refstats **cache key** includes the resolved placement, universe and environment R
-  (A.1). Today's key ignores placement (`run_config.py:135`).
+- The refstats **cache key** extends the existing key (`tools/planner/plan/run_config.py:135–145`)
+  with the resolved placement, universe, environment R and observer protocol (A.1). Today's key
+  ignores placement.
 
 ### 3.5 Where fits live
 
@@ -284,7 +306,7 @@ The sample is Appendix A.0. It is committed as a parse-tested fixture.
 
 - **Promotion to run.v3** happens when any of these is operative:
   - a non-normalized placement;
-  - `az_map`, `regions` or `region_coupling`;
+  - `az_map`, `regions`, `region_coupling` or `region_coupling_reuse_az`;
   - `rho.frac_of_max` (any value);
   - `rho_region` with a non-zero fraction;
   - `regime_chain = "per_region"`;
@@ -292,7 +314,14 @@ The sample is Appendix A.0. It is committed as a parse-tested fixture.
   - `shape.sev_wipe`, or an `env.fit.v3` fit;
   - `[network.inter_zone]`.
 
-  Today promotion triggers only on pricing or `market_mix` (`run_config.py:430`).
+  Today promotion triggers only on pricing or `market_mix` (`tools/planner/plan/run_config.py:435`).
+- **Validation and normalization order.** Input verification and config validation run **before**
+  normalization: invalid combinations (such as P/D `launch ≠ same_zone` on a 1-zone placement) are
+  rejected rather than silently dropped, and `InputRef` files/digests (including
+  `regional_outage.params` and `.calib`) are verified at load before `regional_outage.scale = 0`
+  normalizes the block away. Inside `resolve_v3` (`spotlab/src/driver/config/identity.rs:446–453`)
+  and `run_config.py`, C1 must load and parse the verified `process.fit` JSON to check the
+  `env.fit.v3` / zero-wipe normalization and populate `resolved_markets`.
 - **Normalization** (each normal form gives the absent form's R):
 
   | Key | Normalizes to absent when |
@@ -300,8 +329,9 @@ The sample is Appendix A.0. It is committed as a parse-tested fixture.
   | placement | one zone equal to top-level `zone` |
   | `rho_region.frac_of_max = 0` | and `regime_chain ≠ per_region` |
   | `shape.sev_wipe = {C: 0, T: 0}` | and the fit has zero wipe (or is v2) |
-  | `regional_outage.scale = 0` | always (the calib reference is dropped too) |
+  | `regional_outage.scale = 0` | always (the calib reference is dropped too, after verification) |
   | `region_coupling` | B1 and B2 both absent |
+  | `region_coupling_reuse_az` | empty, or `region_coupling` absent |
 
   `rho.frac_of_max = x` is **not** normalized to `Value(x)`: it resolves per pool, which differs
   when h_p differ.
@@ -310,38 +340,49 @@ The sample is Appendix A.0. It is committed as a parse-tested fixture.
   - The planner emits `meta.matched_fleet_key` = `id_of(candidate.v3 with placement replaced by
     {preset, k, launch, assign})` and `meta.preset`. Rotated singles share it, and the ledger
     pairs by it.
-  - The v3 final remap (`stages.py:35`) maps rebill siblings by (provisional key, resolved
-    placement, rep), so each sibling gets the candidate id of its physical placement.
+  - The v3 final remap (`tools/planner/plan/stages.py:33–50`) maps rebill siblings by (provisional
+    key, resolved placement, rep), so each sibling gets the candidate id of its physical placement.
 - **Inputs.** `regional_outage.params` and `.calib` are kind `file` in the Rust and Python
   inventories, verified at load. Fits use `process.fit`.
-- **Calibration key.** `calib_key` = `id_of(canonical_json(R_env without
-  regional_outage.calib))`, plus the calibration protocol (seeds, horizon, tolerance). It is
+- **Calibration key.** `calib_key` = `id_of(canonical_json(R_env with regional_outage.calib,
+  region_coupling, and region_coupling_reuse_az stripped))`, plus the calibration protocol (seeds,
+  measurement window, tolerance). Stripping `region_coupling` and `region_coupling_reuse_az` guarantees
+  both M2 arms (`regional` and `independent_az`) share one `calib_key` and one artifact; it is
   computable before the artifact exists, and the artifact records it.
-- **Cell-level network.** `[network.inter_zone]`, `az_map`, `regions` and `region_coupling` are
-  identical for every run of a cell's arm.
+- **Cell-level network.** `[network.inter_zone]`, `az_map`, `regions` and `region_coupling` mode
+  are identical for every run of a cell's arm (`region_coupling_reuse_az` varies with the rep's
+  rotated AZ `r mod 3` on the `independent_az` arm and is stripped from `calib_key`).
 - **Byte-identity holds within a schema** (run.v2 untouched; run.v3 without new keys identical to
   main).
 
 ## 6. Engine and driver touch points; convergence
 
-**Assumptions about the legacy/PP convergence** (design not yet published): one replica
-abstraction with ordered member placements; one launch choke point (`reserve_launch`); one
-physical node reservation path; one transfer submission path. If it differs, only the
-integration packages (L*) retarget.
+**Coordination with `converge` (`docs/design/convergence.md`, Convergence Spec v2, `0af7def`):**
+the serving core is being unified on branch `converge` into one serving path (`P = 1` as a
+degenerate pipeline, WP0–WP7): one `MemoryGraph` node per physical `Inst` (`Engine::reserve_node`,
+WP3/WP4), unified KV transfers (`submit_kv_transfer` / `estimate_kv_transfer` / `project_kv_queue`
+in `src/kv_cache/graph.rs`, WP3), one `ReplicaRuntime` + `LossPipeline` + `ControllerView`
+(WP4/WP5, deleting `spotlab/src/driver/pp.rs` and `detect.rs`), replica-keyed `RecoveryPolicy`
+with `reconfigure(Plan)` / `SlotTarget::Launch(LaunchRequest)` / `PromoteStandby` /
+`launch_standby` (WP0/WP6, deleting `policy/pp_restart.rs`), and unified `outputs.v3` (WP7).
 
-| ID | Location | Change | Package |
+Every multizone package that edits a file rewritten by convergence (**C2, C3, and L1–L5**)
+**lands after convergence** against those unified seams. `main` (`0b56388`) line citations below
+anchor the pre-convergence behavior alongside each row's convergence target.
+
+| ID | Location (`main` `0b56388` → `converge` `0af7def`) | Change | Package |
 |---|---|---|---|
-| D-1 | **Pure fleet resolver** used by `build/fleet.rs` (`pool_universe_of`, `warm_slots`, `set_pricing` reachability), `build/mod.rs:597`, refstats `build/env.rs:11–32` | Returns pools, unit → home zone, slots and the reachable set | C2 |
-| D-2 | `ctx.rs` `reserve_launch` (:225/:239), reached by `Ctx::launch` and `pp_launch` (`pp.rs:892/943`) | `resolve_zone(origin, role, market)` per §2.3 | L2 |
-| D-3 | `types.rs` `LaunchRequest`, `InstanceView` | `origin`; `home_zone`, `unit_id` | C1 (types), L2 (use) |
-| D-4 | `policy/mod.rs` `replacement_of` (:202), `opf.rs` (:194–326), `pp_restart.rs`, `pp_shrink.rs`; `pp_spotserve.rs` | Origin propagation; OPF standby eligibility; refusal for multi-zone `pp_spotserve` | L2 |
-| D-5 | IL `Engine::reserve_node` (`engine.rs:1854`) and its driver callers | Zone fixed at reservation | L1 |
-| D-6 | `build/network.rs`, `execute_load_plan`, `apply_migrate`, `record.rs` `transfer_charges` | `resolve_path`; persisted charges | L4 |
-| D-7 | `policy/migrate.rs` | `migration_scope` filter | L4 |
-| D-8 | `observe.rs`, `outputs.rs`, `record.rs` | §2.6 outputs | L5 |
-| D-9 | `build/env.rs` `build_environment` (:299, dispatch :443) | Region markets, coupling copies, outage source (`Composed(Windowed, RegionalOutage)`), thinning, wipe reader contract | **C4** |
-| E-1 | IL `Flows` | Zone labels, directed AZ and store edges, path insertion (isolated engine feature with its own tests) | C3 |
-| E-2 | IL request eligibility (entry, decoder choice at `engine.rs:4943–4947`) | Zone filter, `NoWorker` race, service-restored wakeup | L3 |
+| D-1 | **Pure fleet resolver** wired into `build/fleet.rs` (`pool_universe_of`, `warm_slots`, `set_pricing` reachability), `build/mod.rs:647–667`, refstats `build/env.rs:11–34` (`build/{fleet,mod}.rs` rewritten by convergence **WP4**) | Returns pools, unit → home zone, slots and the reachable set | **C2** (after convergence) |
+| D-2 | `ctx.rs` `reserve_launch` (`:225`, `:239`), reached by `Ctx::launch` and `pp_launch` (`pp.rs:943–956`) → unified `runtime.rs` / `ctx.rs` (`reconfigure(Plan)` / `launch_standby`, **WP4/WP5**) | `resolve_zone(origin, role, market)` per §2.3 | L2 (after convergence) |
+| D-3 | `spotlab-core/src/types.rs` `LaunchRequest`, `InstanceView` (rewritten by convergence **WP0**, carried inside `SlotTarget::Launch(LaunchRequest)` in `Plan`) | `origin`; `home_zone`, `unit_id` | **L2** (after convergence) |
+| D-4 | `policy/mod.rs` `replacement_of` (`:217`), `opf.rs` (`:191–330`), `pp_shrink.rs`, `pp_spotserve.rs` (`pp_restart.rs` deleted by **WP6**, absorbed into unified `Drain`) | Origin propagation; OPF standby eligibility; refusal for multi-zone `pp_spotserve` | L2 (after convergence) |
+| D-5 | IL `Engine::reserve_node` (`src/simulation/engine.rs:1854`, **WP3**) and its `driver/runtime.rs` callers (**WP4**) | Zone fixed at physical node reservation | L1 (after convergence) |
+| D-6 | `spotlab/src/driver/build/network.rs` (**WP3**), `execute_load_plan` / `apply_migrate` (**WP4**), `record.rs` `transfer_charges` (`:273–290`, **WP7**) | `resolve_path`; persisted charges | L4 (after convergence) |
+| D-7 | `spotlab/src/policy/migrate.rs` (**WP6**) | `migration_scope` filter | L4 (after convergence) |
+| D-8 | `spotlab/src/driver/{observe,outputs,record}.rs` (`outputs.v3`, **WP7**) | §2.6 outputs | L5 (after convergence) |
+| D-9 | `spotlab/src/driver/build/env.rs` `build_environment` (`:299`, dispatch `:443`) — disjoint from convergence | Region markets, coupling copies, outage source (`Composed(Windowed, RegionalOutage)`), thinning, wipe reader contract | **C4** (pre-convergence) |
+| E-1 | IL **`src/kv_cache/graph.rs`** (`Endpoint` `:49`, `MemoryGraph` `:260`, unified `submit_kv_transfer` `:3357`, rewritten by convergence **WP3**) + `src/kv_cache/flows.rs` (`:113`) | Node zone labels, directed AZ and store edges, `resolve_path`, path insertion + isolated tests | **C3** (after convergence) |
+| E-2 | IL request eligibility (entry, decoder choice at `src/simulation/engine.rs:4943–4947` / `engine/pd.rs`, **WP2/WP3**) | Zone filter, `NoWorker` race, service-restored wakeup | L3 (after convergence) |
 
 **Integration gate:**
 - warm and pending nodes in several zones;
@@ -398,12 +439,32 @@ dependence than when they do not, at the same per-AZ process.
   outage proposals and durations, and (shock-start) the copy's raw shocks, including shocks with
   no receiving pool.
 - Under `per_region`, z's local arrivals are modulated by **its copy's** chain.
-- All copies share the simulation clock and the −7 d burn-in.
+- All copies share the simulation clock: Poisson `RegionalOutage` streams use the −7 d burn-in,
+  while `RegimeCompound` starts at t = 0 (`spotlab-core/src/env/regime.rs:158`), so under the
+  `start = "shock"` sensitivity both shocks and shock-triggered outages start at t = 0 (no
+  negative-time shocks; B.4 calibration measures over `[7 d, 67 d)` so both processes burn in).
 - Copies are namespaced `@region:<R>@az:<az_id>`: generator bases, shock ids and mark keys (A.3).
   No id is shared between copies.
-- **Single-AZ reuse.** In rep r, the rotation AZ (r mod 3) uses R's **original** stream; the other
-  AZs use copies. With the same workload seed, the single arm is **byte-identical across the two
-  arms** (asserted), so its term drops out of the interaction's noise.
+- **Single-AZ reuse (`region_coupling_reuse_az`).** Optional config map
+  `[environment] region_coupling_reuse_az = { "<region>" = "<az>" }` (allowed only when
+  `region_coupling = "independent_az"`, validated that `<az>` belongs to `<region>`). Any AZ listed
+  as `region_coupling_reuse_az[R]` uses R's **original** regional stream (`@region:<R>`) instead
+  of a copy; all other AZs of R use copies (`@region:<R>@az:<az_id>`). In rep r, the planner sets
+  `region_coupling_reuse_az = { <primary_region> = rotate[r mod 3] }`.
+- **Equivalence scope across the two `single` arms (replacing whole-run byte-identity).** Because
+  `single` carries the multi-AZ `pool_universe` (§7) and `Driver::run` / `pool_event`
+  (`spotlab/src/driver/mod.rs:1091–1155, 1795–1831`) processes every universe pool's events into
+  `summary.event_stream`, `summary.availability`, `summary.per_region`,
+  `summary.regional_outage_digest`, and `instance_events.jsonl` (and `manifest.json` records
+  `region_coupling` / `env_id`), whole-run byte-identity is **not** claimed. Instead, with the same
+  workload seed and `region_coupling_reuse_az`, the control asserts:
+  1. **Active-AZ stream byte-identity:** the active AZ's pool-event stream and regional-outage
+     episodes are byte-identical between the `regional` and `independent_az` `single` arms.
+  2. **Serving and billing equivalence:** active-AZ `provider_losses`, `refusals`, `n_slo`,
+     `n_counted`, and `committed_tokens` match identically, and `bill.total` matches within `1e-9`
+     relative tolerance (accounting for any floating-point ULP drift from unused-AZ ticks in
+     `obs_tick` / `Flows::advance`). The 4-arm paired influence (§9.2) still includes both `single`
+     terms verbatim, so `single` variance cancels without assuming algebraic drop-out.
 - **Validation** (refstats, per AZ, between arms): the kill-count law per tick and per hour,
   refusal-spell lengths, kill/refusal overlap, lagged follow-on (next tick, ±5 min); and
   cross-AZ lift ≈ 1 in the control.
@@ -412,32 +473,44 @@ dependence than when they do not, at the same per-AZ process.
 
 - **Panel (S0):** 4 shapes × 3 sizes (§9.4), aggregated, BF16, h = 10, 1× load, central
   environment, `same_zone`, held-out reps.
-- **Rep alignment:** rep r uses `seed_base + r` for the workload and environment in all four arms
-  (single and spread3 × coupled and control), rotation AZ (r mod 3), and the single-AZ reuse of §9.1.
+- **Rep alignment:** rep r uses `rep_seed(seed_base, r) = key_hash(seed_base, ["rep", r])`
+  (`tools/planner/ids.py:79–81`) for the workload and environment in all four arms (single and
+  spread3 × coupled and control), rotation AZ (`r mod 3`), and `region_coupling_reuse_az` (§9.1).
 - **Cost:** C = Σ_r costed-window `bill.total` / Σ_r in-window `ts_fleet.committed_tokens`.
 - **Estimand (cost):** Δ = mean_c [log(C_single/C_spread3)_coupled − log(C_single/C_spread3)_control].
-  **Positive means spreading helps more under dependence.**
-- **Estimand (attainment):** Δ_Q, the same difference-in-differences on Q = n_slo / n_counted for
-  SLO **`interactive`**, in percentage points.
+  **Positive means spreading lowers cost more under dependence.**
+- **Estimand (attainment):**
+  Δ_Q = 100 · mean_c [(Q_spread3 − Q_single)_coupled − (Q_spread3 − Q_single)_control],
+  in percentage points, where Q_ca = (Σ_r n_slo,car) / (Σ_r n_counted,car) for SLO **`interactive`**
+  (arch.md §7.1, `analysis/stats.py:229–244`). **Positive means spreading improves attainment more
+  under dependence** (aligned with right-tailed H0_Q).
 - **Inference:**
-  - For candidate c and arm a, the per-rep ratio-of-sums influence is
-    φ_car = n·(cost_car/Σcost_ca − tok_car/Σtok_ca).
-  - Per rep, ψ_r = mean_c Σ_a s_a·φ_car (Δ_Q likewise, with per-rep Q differences).
-  - SE = sd(ψ)/√n; one-sided t with n − 1 df. This generalizes `contrast_log_ratio_ci`
-    (`analysis/stats.py:193`).
+  - Cost: per-rep ratio-of-sums influence φ_car = n·(cost_car/Σcost_ca − tok_car/Σtok_ca) with arm
+    signs s_single,coupled = +1, s_spread3,coupled = −1, s_single,control = −1,
+    s_spread3,control = +1; per rep, ψ_r = mean_c Σ_a s_a·φ_car.
+  - Attainment: per-rep ratio-of-sums influence
+    φ^Q_car = 100·(n_slo,car − Q_ca·n_counted,car) / mean_r(n_counted,car) (`paired_diff_ci`,
+    `analysis/stats.py:229–244`) with arm signs s^Q_spread3,coupled = +1, s^Q_single,coupled = −1,
+    s^Q_spread3,control = −1, s^Q_single,control = +1; per rep, ψ^Q_r = mean_c Σ_a s^Q_a·φ^Q_car.
+  - For each endpoint, SE = sd(ψ)/√n; one-sided t with n − 1 df. This generalizes
+    `contrast_log_ratio_ci` (`analysis/stats.py:193–221`) and `paired_diff_ci` (`:229–244`).
 - **Nulls:** H0_cost: Δ ≤ log 1.05; H0_Q: Δ_Q ≤ 2 pp. Holm over the two one-sided p-values at
   family level 0.10 (first cutoff 0.05). The claim rule is O16. 90% intervals are descriptive.
   The margins are practical thresholds (a 5% change in the ratio of placement benefits; a 2 pp
   attainment interaction), not power-derived.
-- **Zero output:** candidates never leave the cost panel. If any arm of any candidate has
-  Σ tok = 0, the cost endpoint is `undefined` (reported, not tested) and Holm runs on Δ_Q alone.
-  Missing runs make the contrast `incomplete`.
+- **Zero output / zero cost:** candidates never leave the panel. If any arm of any candidate has
+  Σ tok = 0 or Σ cost = 0 (all spot instances refunded, which yields −∞ in `analysis/stats.py:208`),
+  the cost endpoint is marked `undefined` (reported, not rejected) and assigned **p_cost = 1.0**
+  inside the 2-endpoint Holm procedure (preserving Δ_Q's first cutoff at 0.05 without
+  outcome-conditional α inflation). Symmetrically, if any arm of any candidate has Σ n_counted = 0,
+  Δ_Q is `undefined` with p_Q = 1.0 inside Holm. Missing runs make the contrast `incomplete`.
 - **Power and the frozen count.**
-  - A **variance pilot** on disjoint seeds (`seed_base` 900–905, 6 reps, the four primary arms)
-    estimates sd(ψ) for both endpoints. Its runs never enter inference.
-  - The held-out count n is then frozen, **before any held-out run executes**, as the smallest
-    n ∈ {12, 16, 20, 24} giving ≥ 80% noncentral-t power at α = 0.05 for true effects of 10%
-    (cost) and 4 pp (Q).
+  - A **variance pilot** on a disjoint `seed_base` (`seed_base = 900`, reps `r = 0..5`, 6 reps so
+    AZ rotation `r mod 3` covers all three AZs twice, the four primary arms) estimates sd(ψ) for
+    both endpoints. Its runs never enter held-out inference (which uses a separate `seed_base`).
+  - The held-out count n is then frozen, **before any held-out run executes**, as
+    n = max(n_cost, n_Q), the smallest n ∈ {12, 16, 20, 24} giving ≥ 80% noncentral-t power at
+    α = 0.05 for true effects of 10% (cost) and 4 pp (Q).
   - If 24 is insufficient, n = 24 and the primary is labelled underpowered.
   - The review's conditional figures (≈ 45–49% power at n = 12 with SDs of 0.10 log and 4 pp)
     motivate the pilot.
@@ -508,36 +581,39 @@ dependence than when they do not, at the same per-AZ process.
 
 ## 10. Work packages
 
-**Core: pure config and core, no lifecycle; can land before convergence.**
+Packages are partitioned by whether they touch files rewritten on branch `converge`
+(`docs/design/convergence.md`, `0af7def`, WP0–WP7):
 
-| WP | Scope | Depends | Size |
-|---|---|---|---|
-| MZ0 | Pin transfer terms, latency, EFA, offerings, AZ IDs | — | S |
-| C1 | run.v3 keys, validation, R, inventories, normalization, promotion, `matched_fleet_key`, A.0 fixture, `ids_v3.json` vectors; `LaunchOrigin` and view types | design approved | M |
-| C2 | Pure fleet resolver (D-1), wired into build, refstats and pricing | C1 | M |
-| C3 | IL Flows directed edges and `resolve_path` (E-1, A.2), isolated tests | C1 | M |
-| C4 | Env core + **D-9**: B1 markets, `per_region`, coupling copies (A.3); B2 schedule and thinning; B3 mixture and reader contract; Python parity | C1 | L |
-| C5 | refstats `--collector`, four observers, kills output, cache key | C2; validation needs C4 | M |
-| C6 | Fits: `fit_regime.py --wipe` (B.1), `fit_regional.py` (B.2), `calibrate-env` (B.4) | C4, C5 | M |
+**Pre-convergence (disjoint from `converge`; can land in parallel with convergence).**
 
-**Integration (lifecycle; after convergence, on its boundaries).**
+| WP | Scope | Convergence overlap | Depends | Size |
+|---|---|---|---|---|
+| MZ0 | Pin transfer terms, latency, EFA, offerings, AZ IDs (`providers/aws.toml`, docs) | None | — | S |
+| C1 | run.v3 keys, validation, R, inventories, normalization, promotion, `matched_fleet_key`, `calib_key`, A.0 fixture, `ids_v3.json` vectors; load verified `process.fit` in `identity.rs` (`:446–453`) & `run_config.py`; pure placement-resolver helper (`build/placement.rs`) | Minor rebase only on `config.rs` (`LaunchOrigin`/`InstanceView` moved to L2 because WP0 rewrites `spotlab-core/src/types.rs`) | design approved | M |
+| C4 | Env core + **D-9** (`spotlab-core/src/env/*`, `driver/build/env.rs`, `tools/env/*`): B1 markets, `per_region`, coupling copies & `region_coupling_reuse_az` (A.3); B2 schedule and thinning; B3 mixture and reader contract; Python parity | None | C1 | L |
+| C5 | refstats `--collector`, four observers, kills output, cache key (`bin/spotlab-refstats.rs`, `bin/refstats/*`, `driver/build/env.rs:11–34`, `run_config.py`) | None (uses C1's pure placement-resolver helper) | C1; validation needs C4 | M |
+| C6 | Fits: `fit_regime.py --wipe` (B.1), `fit_regional.py` (B.2), `calibrate-env` (B.4) | None | C4, C5 | M |
+| VAL | B.3 diagnostics, coupling validation, S0 feasibility gate, B3 collector rule (environment-only) | None | C5, C6 | S–M |
 
-| WP | Scope | Depends | Size |
-|---|---|---|---|
-| L1 | Physical reservation zone (D-5) | C2, convergence | S–M |
-| L2 | Launch origin, `resolve_zone`, OPF standby rules, PP pinning, `pp_spotserve` refusal (D-2–D-4) | L1 | M |
-| L3 | P/D eligibility, race, wakeup (E-2) | L1 | M |
-| L4 | Transfer submission and charges via `resolve_path`, `migration_scope` (D-6, D-7) | C3, L1 | M |
-| L5 | Outputs (D-8), validators, readers | L2–L4 | S–M |
-| PL | Planner axis, rotation, matched key, remap, equivalence-gated sizing, rebill | C1, L5 | M |
-| VAL | B.3 diagnostics, coupling validation, S0 feasibility gate, B3 collector rule | C5, C6 | S–M |
-| EXP | S0 spec, pilot, frozen n, estimators, figures | PL, VAL | M |
+**Post-convergence (touches files rewritten by `converge` WP0–WP7; lands after convergence).**
+
+| WP | Scope | Convergence WP overwritten | Depends | Size |
+|---|---|---|---|---|
+| C2 | Wire pure fleet resolver (D-1) into `build/fleet.rs`, `build/mod.rs:647–667`, and pricing | **WP4** (`driver-runtime`: `build/{fleet,mod}.rs`) | C1, convergence | S–M |
+| C3 | IL `src/kv_cache/graph.rs` + `flows.rs`: node zone labels, directed AZ/store edges, `resolve_path` (E-1, A.2), isolated tests | **WP3** (`kv-transport`: `src/kv_cache/graph.rs`) | C1, convergence | M |
+| L1 | Physical reservation zone (D-5: `Engine::reserve_node`, `driver/runtime.rs`) | **WP2, WP3, WP4** | C2, convergence | S–M |
+| L2 | `LaunchOrigin`/`InstanceView` (`spotlab-core/src/types.rs`), `resolve_zone`, OPF standby rules, PP pinning, `pp_spotserve` refusal (D-2–D-4) on `reconfigure(Plan)` + `ControllerView` | **WP0, WP4, WP5, WP6** | L1 | M |
+| L3 | P/D eligibility, race, wakeup (E-2: `engine.rs`, `engine/pd.rs`) | **WP2, WP3** | L1 | M |
+| L4 | Transfer submission and charges via `resolve_path`, `migration_scope` (D-6, D-7: `build/network.rs`, `runtime.rs`, `record.rs`, `policy/migrate.rs`) | **WP3, WP4, WP6, WP7** | C3, L1 | M |
+| L5 | Outputs (D-8: `outputs.v3` additions in `observe.rs`, `outputs.rs`, `record.rs`), validators, readers | **WP7** (`outputs-analysis`) | L2–L4 | S–M |
+| PL | Planner axis, rotation, matched key, remap, equivalence-gated sizing, rebill | Downstream of L5 | C1, L5 | M |
+| EXP | S0 spec, pilot, frozen n, estimators, figures | Downstream of PL, VAL | PL, VAL | M |
 
 **Gates:**
-- adversarial review of rev. 3;
+- rev. 4 sign-off;
 - byte-identity on every merge;
 - the integration gate (§6);
-- semantic-merge review after the core and integration groups;
+- semantic-merge review after the pre-convergence and post-convergence groups;
 - VAL before EXP;
 - owner authorization of S0.
 
@@ -545,10 +621,12 @@ dependence than when they do not, at the same per-AZ process.
 
 - **Collector semantics** (net counts, relaunches) bias wipes and occupancies in unsigned directions.
 - **B2 at h = 10** may be infeasible as held (the rev. 1 proxy needed h = 641). The gate decides,
-  with the additive fallback.
+  with the additive fallback (also triggered by B.4 validation failure).
 - **w_T may be unidentified**; the scenario value is labelled.
 - **Power:** the pilot may show n = 24 is insufficient; the primary is then labelled underpowered.
-- **The convergence design may move seams;** only the L* packages retarget.
+- **Convergence rebase risk:** `converge` (`0af7def`) rewrites `graph.rs`, `build/{fleet,mod}.rs`,
+  `driver/*`, `policy/*`, and `outputs.v3`; sequencing C2, C3, and L1–L5 after convergence avoids
+  merge conflicts while MZ0, C1, C4–C6, and VAL proceed immediately.
 
 ---
 
@@ -564,6 +642,8 @@ zone = "us-east-1a"
 az_map = { "us-east-1a" = "use1-az4", "us-east-1b" = "use1-az6", "us-east-1c" = "use1-az1" }
 regions = { "us-east-1a" = "us-east-1", "us-east-1b" = "us-east-1", "us-east-1c" = "us-east-1" }
 region_coupling = "regional"
+# On independent_az control runs, the planner also sets:
+# region_coupling_reuse_az = { "us-east-1" = "us-east-1a" }
 regime_chain = "independent"
 rho = { frac_of_max = 0.0 }
 rho_region = { frac_of_max = 0.5 }
@@ -592,17 +672,22 @@ migration_scope = "same_zone"
 - Zones are distinct, in `az_map` and `regions`, and offering-compatible.
 - `rho_region`, `regional_outage`, `region_coupling` and `per_region` need `regions`.
   `shared` with `regions` is refused.
+- `region_coupling_reuse_az` is allowed only when `region_coupling = "independent_az"`; each key
+  must appear in `regions` values and each value must map to that region in `regions`.
 - `launch ≠ same_zone` with P/D is refused. Spread-k with fewer than k units is refused.
-  Multi-zone `pp_spotserve` is refused.
+  Multi-zone `pp_spotserve` is refused. Validation runs before normalization (§5).
 - Every reachable cross-region path needs a price.
 - R gains:
-  - `environment.{az_map, regions, region_coupling, regime_chain, rho (frac form), rho_region,
-    shape.sev_wipe, regional_outage{params, calib, scale, start}, resolved_markets{h_M,
-    h_R by region, rho by pool}}`;
+  - `environment.{az_map, regions, region_coupling, region_coupling_reuse_az, regime_chain,
+    rho (frac form), rho_region, shape.sev_wipe, regional_outage{params, calib, scale, start},
+    resolved_markets{h_M, h_R by region, rho by pool}}`;
   - `candidate.placement`;
   - `network.inter_zone`.
 - `env_id` takes the environment and network parts; `candidate_id` takes the physical placement.
-- The refstats cache key = `id_of` over (R_env, universe, resolved placement, observer protocol).
+- The refstats cache key **extends** the existing key (`fleet`, `provider`, `zone`, `seed_base`,
+  `rep`, `horizon_s`, `replace_delay_s`, optional `detect_s` in
+  `tools/planner/plan/run_config.py:135–145`) with `R_env`, `pool_universe`, resolved placement,
+  and observer protocol (leaving keys of runs without multizone fields unchanged).
 
 ### A.2 Path contract
 
@@ -614,14 +699,18 @@ migration_scope = "same_zone"
     R ≠ R′ → NIC.
 - **Per-flow cap** = min(single-flow limit × streams, per-client cap, directed link cap).
 - **Latency:** once per flow at setup; twice for `two_phase` migration.
-- **Charges:**
-  - `wl:` at submission, full bytes (as main; an S3 read cancelled early is over-charged,
-    labelled);
-  - `rec:` at delivery or abort, bytes moved (as main).
+- **Charges (unchanged from main, `spotlab/src/driver/record.rs:273–290`):**
+  - `wl:` stamped at submission (`f.start`), charging `f.bytes` on completion (`!cancelled &&
+    end.is_some()`), `f.moved.unwrap_or(0)` on cancellation (`cancelled`), and uncharged if still
+    in flight at `sim_end` (`!cancelled && end.is_none()`);
+  - `rec:` stamped at delivery (`bytes`) or abort (`bytes moved`).
   - Price: `out` to the source zone or region, `in` to the destination zone.
   - The window rule is §2.4: no proration.
-- **Reconciliation:** run totals and window totals separately, per class and overall:
-  Σ flow `usd` = `bill.transfer` = Σ in-window `ts_fleet.transfer_usd`.
+- **Reconciliation** (per class and overall, matching `spotlab/src/driver/outputs.rs:583, 908–968`):
+  - **Costed window (`charge_t ∈ [t_warm, t_end)`):** Σ in-window flow `usd` = `bill.transfer` =
+    Σ in-window `ts_fleet.transfer_usd`.
+  - **Full run (`charge_t < t_end`):** Σ flow `usd` (excluding in-flight unfinished `wl:`) =
+    Σ `ts_fleet.transfer_usd`.
 
 ### A.3 Keys
 
@@ -644,23 +733,24 @@ byte-identical.
 - `env.regional.v1`: `{schema, source{dataset, tick_s}, defaults{start, duration, overlap}, sets{<name>:
   {rate_per_day, lognormal{mu, sigma}, a, a_ci90, joint_spells_s, censored_s}}, region_map, fit,
   caveats}`.
-- `env.regional_calib.v1`: `{schema, calib_key, protocol{seeds_cal, seeds_val, horizon_d,
-  tol}, per_pool{<pool>: {s, target, achieved, achieved_val, ci90}}, infeasible[], mode: held |
-  additive}`.
+- `env.regional_calib.v1`: `{schema, calib_key, protocol{seeds_cal, seeds_val,
+  measurement_window_d, tol_cal, tol_val, fwer_alpha}, per_pool{<pool>: {s, target_cal,
+  achieved_cal, target_val, achieved_val, diff_val, ci_bonf}}, infeasible[], failed_val[],
+  mode: held | additive}`.
 
 ### A.5 Tests
 
 | Area | Test |
 |---|---|
-| Identity | Promotion list; normal forms; matched key stable across rotations; remap by placement; refstats key; A.0 parses; Rust/Python parity |
+| Identity | Promotion list; validation before normalization; `InputRef` verified before dropping `scale = 0`; normal forms; `calib_key` invariant to `region_coupling` / `region_coupling_reuse_az`; matched key stable across rotations; remap by placement; refstats key extends existing; A.0 parses; Rust/Python parity |
 | Assignment | Counts; markets; integral P/D groups with PP members; rotation |
 | Launch | Origin through notice/kill/retry/OPF fallback/rebalance; standby eligibility; unique probe list; attempts for tried pools only; `At(t)`; all-refused contract; `pp_spotserve` refusal |
 | P/D | Eligible-zone entry (property); local decoder; race; all-ineligible wakeup; detection delay |
-| Paths | Routes, caps, latency, directed store edge; charge clocks; window boundary; reconciliation |
+| Paths | Routes, caps, latency, directed store edge; charge clocks (incl. cancelled `wl:` charging `f.moved` and unfinished in-flight `wl:` uncharged); window boundary; in-window and full-run reconciliation |
 | B1 | h_p per grid point; cluster sizes and timing (invariant); realized live hazard (collector); `shared` refused |
-| B2 | Monotone occupancy in s_p on fixed seeds; bisection convergence; validation on disjoint seeds; infeasible detection; schedule independent of probes; digest |
+| B2 | Monotone occupancy in s_p on fixed seeds; bisection convergence (`≤ 0.001`); paired validation on disjoint seeds (Bonferroni CI); infeasible and validation-failure additive fallback; schedule independent of probes; digest |
 | B3 | Reader matrix; precedence; [0, 1] validation; mixture-law vectors (Python = Rust); h preserved; w = 0 same-base identity |
-| Coupling | Single arm byte-identical across arms; per-AZ joint law (§9.1); cross-AZ lift ≈ 1 |
+| Coupling | Single arm active-AZ event/outage stream byte-identical and serving/billing metrics equivalent across arms (§9.1); per-AZ joint law (§9.1); cross-AZ lift ≈ 1 |
 | FF equivalence | Every reused preset per shape |
 | Integration | §6 gate |
 
@@ -670,19 +760,34 @@ byte-identical.
 
 - **Data:** AWS2 (us-east-2b, us-west-2a, us-west-2c; N = 16; 300 s), net drops (R2).
 - **Emission:** `model.py` compound with ψ_r(0) = 1, ψ_r(k) = (1 − w_r)·E_Beta[(1 − f)^k] for
-  k ≥ 1; labelled an approximation (net drops, within-bin switching).
-- **Profile:** anchored base shape, frozen grid {0, 0.05, 0.1, 0.2, 0.3, 0.5}; excised and elapsed
-  clocks; per AZ and pooled. An LRT only with a parametric bootstrap.
+  k ≥ 1; labelled an approximation (net drops, within-bin switching). **$w_C = 0$ is fixed**;
+  only the turbulent-regime wipe weight $w_T$ is swept.
+- **Profile:** base non-wipe shape `(q_CT, q_TC, sev_c, sev_t)` anchored to the AWS2 `w = 0`
+  excised MLE fit (per AZ for per-AZ fits, pooled for `fit_aws2_pooled.json`; `data/env/fit_pooled.json`
+  from AWS1 checked as a sensitivity); frozen grid $w_T \in \{0, 0.05, 0.1, 0.2, 0.3, 0.5\}$;
+  excised and elapsed clocks; per AZ and pooled. An LRT only with a parametric bootstrap.
 - **Collector decision rule** (frozen):
-  1. For each grid w, run the AWS2 collector observer (200 seeds, trace lengths).
-  2. Distance D(w) = Σ over {all-16 fraction, next-tick follow-on, multi-loss fraction} of
-     ((sim median − trace)/√(trace SE² + sim SE²))², pooled over the three AZs.
-  3. Choose argmin D. If every grid point is within D_min + 2, w is **unidentified** (O6 fallback).
+  1. At each grid $w_T$, hold each AWS2 AZ's hazard $h_z$ at its collector-calibrated realized
+     live-exposure loss rate (the rate solver adjusts $\lambda_r$ via $\bar{m}_r = w_r + (1-w_r)m_r$
+     so total loss rate stays fixed across $w_T$), and run the AWS2 collector observer (200 seeds,
+     trace lengths).
+  2. Distance $D(w_T) = \Sigma$ over {all-16 fraction, next-tick follow-on, multi-loss fraction} of
+     $((\text{sim median} - \text{trace}) / \sqrt{\text{trace SE}^2 + \text{sim SE}^2})^2$,
+     pooled over the three AZs, where **`sim SE`** is the bootstrap SE of the 200-seed simulated
+     median (1,000 seed resamples, not per-seed SD) and **`trace SE`** is the 1-day block
+     bootstrap SE of the trace statistic (1,000 resamples; 3-day block bootstrap is reported as a
+     sensitivity in B.3).
+  3. Choose $\arg\min D$. If every grid point is within $D_{\min} + 2$, $w_T$ is **unidentified**
+     (O6 fallback: $w_T = 0.2$, labelled "scenario").
   4. The collector choice overrides the likelihood winner.
 
 ### B.2 B2 regional fit (simulated method of moments)
 
-- **Data:** AWS3 us-east-1 (4 AZs) and us-east-2 (2), 195 s.
+- **Data:** AWS3 `us-east-1` (4 AZs), `us-east-2` (2 AZs), and **`us-west-2` (3 AZs:
+  `us-west-2{a,b,c}`)**, 195 s. `env.regional.v1` stores one fitted set per AWS3 region plus a
+  `pooled` fallback set for regions outside AWS3; `region_map` maps each S0 region (`us-east-1`,
+  `us-east-2`, `us-west-2`) to its own fitted set (caveat recorded for `us-west-2`'s small AWS3
+  per-AZ marginals: 3.9% all-empty vs 0.12% independent).
 - **Parameters:** μ_R and lognormal (μ_D, σ_D).
 - **Moments:** joint all-AZ unobtainable fraction; joint spell median and p90; per-AZ fraction
   (local windows at the scenario's per-pool calibration).
@@ -695,9 +800,9 @@ byte-identical.
 |---|---|---|
 | Per-AZ loss rate | AWS2 collector | calibration |
 | Same-region lift | AWS2 collector, AWS3 probe | scenario anchor for the ρ midpoint |
-| Joint fraction, joint spells, per-AZ fraction (us-east-1, us-east-2) | AWS3 probe | calibration (B2) |
+| Joint fraction, joint spells, per-AZ fraction (us-east-1, us-east-2, us-west-2) | AWS3 probe | calibration (B2) |
 | All-16, next-tick, multi-loss | AWS2 collector | calibration (B3 rule) |
-| AWS2 us-west-2 both-empty 0.334 | AWS2 collector | prediction (AWS2 reuse by B3 declared) |
+| AWS2 us-west-2 both-empty 0.334 | AWS2 collector | prediction (AWS2 reuse by B3 and AWS3 us-west-2 fit declared) |
 | Obtainability series r; joint spell tails | AWS3 probe | prediction |
 | Cross-region lift per pair (us-east-1 ↔ us-east-2 shown) | AWS3 probe | prediction |
 | All-9 fraction 0.79% | AWS3 probe | prediction; frac_g sensitivity |
@@ -709,16 +814,33 @@ byte-identical.
 
 ### B.4 B2 occupancy calibration
 
-- **Inputs:** a config with `calib = "none"`, its `calib_key`, the target u_p from a B2-off
-  environment-only run (refusal-union observer).
-- **Bisection** on s_p ∈ [0, 1]:
-  - calibration seeds 1001–1200, 60-day horizon after burn-in;
-  - stop when |occ − u_p| ≤ 0.005 or the interval < 1e-3.
-- **Validation:** seeds 2001–2100. The achieved 90% CI must contain u_p; otherwise the cell fails.
-- **Infeasible:** occupancy at s_p = 0 exceeds u_p.
-- **Feasibility gate (S0):** the same procedure at h = 10 for the five S0 AZs. Result `held` or
-  `additive` (§3.2).
-- One artifact per `calib_key`; both M2 arms read it.
+- **Inputs:** a config with `calib = "none"`, its `calib_key` (computed from `R_env` with
+  `regional_outage.calib`, `region_coupling`, and `region_coupling_reuse_az` stripped, §5), and
+  the refusal-union observer evaluated over the pinned 60-day measurement interval **`[7 d, 67 d)`**
+  (7-day forward warmup on `[0, 7 d)` so both `Windowed` — driven by `RegimeCompound` starting at
+  `t = 0`, `spotlab-core/src/env/regime.rs:158` — and `RegionalOutage` reach stationarity).
+- **Target estimation & bisection** on $s_p \in [0, 1]$ (calibration seeds **`1001–1200`**):
+  - Estimate target $\hat{u}_{\text{cal},p}$ on seeds `1001–1200` over `[7 d, 67 d)` with B2 off
+    (`regional_outage.scale = 0`).
+  - Bisect $s_p \in [0, 1]$ on the same seeds `1001–1200` over `[7 d, 67 d)`; stop when
+    $|\widehat{\text{occ}}_{\text{cal},p}(s_p) - \hat{u}_{\text{cal},p}| \le 0.001$ or bracket
+    width $< 10^{-3}$.
+- **Infeasible:** $\widehat{\text{occ}}_{\text{cal},p}(0) > \hat{u}_{\text{cal},p}$, or a pool
+  without windows whose target ≠ its outage occupancy.
+- **Validation** on disjoint seeds **`2001–2100`** (same `[7 d, 67 d)` window):
+  - Run both B2-on (at calibrated $s_p$) and B2-off on the same validation seeds `2001–2100`,
+    forming the per-seed paired difference $d_{p,i} = \text{occ}_{\text{val},p,i}(s_p) - u_{\text{val},p,i}$.
+  - Pool $p$ passes iff $|\bar{d}_p| \le 0.010$ **and** the Bonferroni-adjusted paired
+    $(1 - 0.05/|P|)$ t-interval (99 df; $|P|$ = number of calibrated pools in the cell) overlaps
+    $[-0.005, 0.005]$. This bounds the familywise false-failure rate at $\le 5\%$ on the
+    $\pm 0.005$ tolerance boundary (and $< 1\%$ under exact calibration) while catching genuine
+    calibration bias.
+- **Fallback on failure (S0 feasibility gate & all cells):** if every pool is feasible and passes
+  validation, the artifact records `mode = "held"` with the calibrated $s_p$. If any pool is
+  infeasible **or fails validation**, record the offending pools in `infeasible[]` / `failed_val[]`
+  and fall back to **`mode = "additive"`** ($s_p = 1$, realized refusal occupancy reported and
+  labelled "regional outages add refusal occupancy", §3.2).
+- One artifact per `calib_key`; both M2 arms (`regional` and `independent_az`) read it.
 
 ## Appendix C. Answers to the Codex review of rev. 1 (`8324e83`)
 
