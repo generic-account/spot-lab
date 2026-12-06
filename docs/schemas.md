@@ -560,6 +560,15 @@ replace_at = ["kill", "notice"]      # optional candidate dimension; drain / rep
 # p_finish = [0.5]
 # replan_s = [2.0]                            # jit_hybrid / admission_hybrid / oracle_admission; > 0 | "inf"
 # lambda = [0.0]                              # admission_hybrid / oracle_admission; >= 0 | "inf" (pure work)
+# detect_s = [0.0, 5.0, 60.0, 300.0]          # router detection delay of zero-lead kills of legacy roles (arch §8.9),
+#                                             #   finite >= 0; read by every policy for its legacy roles
+#                                             #   (vllm_restart: a candidate with no legacy role rejects a non-zero
+#                                             #   value, policy:detect_s_without_legacy_role); written as run
+#                                             #   [policy] detect_s when non-zero (0 is never written, so it leaves
+#                                             #   candidate keys, run ids and reference-statistics keys unchanged;
+#                                             #   a policy_scope entry detect_s = 0 matches it); 5/60/300 are
+#                                             #   uncalibrated sensitivities (real routers may retry or
+#                                             #   circuit-break earlier)
 
 [speculation]                        # optional; used by roles whose spec != "off"
 acceptance = { mtp = [0.85, 0.3] }   # per method, per position (conditional); default AISim's [0.85, 0.3]
@@ -861,7 +870,7 @@ One directory per run: `runs/<experiment>/<run_id>/`.
 
 ### 6.1 `run.toml`
 
-The expanded single-run config (`schema = "run.v2"`). Its keys, defaults and validation are documented in the module doc of `spotlab/src/driver/config.rs` (serde, `deny_unknown_fields`): sections `[engine]` (+ per-role `[engine.prefill]` / `[engine.decode]`), `[workload]`, `[windows]`, `[[slo]]`, `[timeouts]`, `[candidate]` (+ role tables, optional `variant`, `scheduler_profile`), optional `[policy]` (migration parameters; `overprovision_fallback`: `rebalance`, `rebalance_probe_s`, `rebalance_cooldown_s`, `rebalance_budget_frac`, `rebalance_drain_timeout_s`, `od_fallback`, availability.md §4.4), `[lifecycle]`, `[network]` (`weight_source`, `deser_gbps`, `parallel_streams`, `loader`, `burst_s`, `transport_efficiency`, `sharing`, `class_weights`, `class_priority`, `handoff_flow_cap`, `handoff_protocol`, PP: `pp_hop_latency_us`, `pp_hop_streams`), `[environment]` (episode windows: `unavailable = { params, params_sha256, scale, … }` and `launch.on_demand.in_spot_window`, availability.md §4.1), `[runs]`, optional `[outputs]` (`fleet_mix`, `policy_notes`, `event_digest`, `subwindow_s`, availability.md §4.4), optional `[pair]` and `[roles.<role>.spec]`.
+The expanded single-run config (`schema = "run.v2"`). Its keys, defaults and validation are documented in the module doc of `spotlab/src/driver/config.rs` (serde, `deny_unknown_fields`): sections `[engine]` (+ per-role `[engine.prefill]` / `[engine.decode]`), `[workload]`, `[windows]`, `[[slo]]`, `[timeouts]`, `[candidate]` (+ role tables, optional `variant`, `scheduler_profile`), optional `[policy]` (migration parameters; `detect_s`, the router detection delay of zero-lead kills of legacy roles, s, finite ≥ 0, default 0, arch.md §8.9, entering the run identity only when non-zero (an explicit 0 leaves run.v2 and run.v3 ids unchanged); `overprovision_fallback`: `rebalance`, `rebalance_probe_s`, `rebalance_cooldown_s`, `rebalance_budget_frac`, `rebalance_drain_timeout_s`, `od_fallback`, availability.md §4.4), `[lifecycle]`, `[network]` (`weight_source`, `deser_gbps`, `parallel_streams`, `loader`, `burst_s`, `transport_efficiency`, `sharing`, `class_weights`, `class_priority`, `handoff_flow_cap`, `handoff_protocol`, PP: `pp_hop_latency_us`, `pp_hop_streams`), `[environment]` (episode windows: `unavailable = { params, params_sha256, scale, … }` and `launch.on_demand.in_spot_window`, availability.md §4.1), `[runs]`, optional `[outputs]` (`fleet_mix`, `policy_notes`, `event_digest`, `subwindow_s`, availability.md §4.4), optional `[pair]` and `[roles.<role>.spec]`.
 
 **PP stage timing and memory (pp.md §3.2–3.3, §4; package 3).** A configured aggregated PP role with width P > 1 (`multi_instance = "pp"`, `vllm_restart`) must carry `[roles.<role>.pp]` (the planner's stage layout inputs and `expect`; written by package 6) and `[engine].kv_blocks` equal to `expect.kv_blocks`. spotlab-run recomputes the layout from the model TOML, the table's inputs and its `hbm_bytes` (not the hardware preset; `PpLayout::resolve`, the planner's arithmetic in f64), and refuses the run unless the stage split, head layout and block counts match exactly and bytes within 4 B per rank. The table is rejected on P = 1 and legacy roles; P/D with PP stays rejected (package 4). Optional engine knobs, rejected on non-PP roles and in `--mode ff`:
 
@@ -1094,7 +1103,7 @@ Written as `.jsonl.zst`; controlled by `[runs].artifacts` and always on for vali
 
 - **`instances.jsonl`:** id, pool, zone, role, key_ns, slot, market, standby, weights_resident, launched_s, running_s, ready_s, promoted_s, noticed_s, deadline_s, ended_s, end_kind (`provider_kill`/`user_terminate`/`censored`), initiator, age_at_kill_s, cause_event_id, cause_instance, bill (costed window), il_workers [ ]; `purpose` only with `[outputs] fleet_mix` (§6.3a). `promoted_s` is when the promoted standby joins serving (the promote action time + `promotion_latency_s`, equal to its `ready_join` time); the `promote` event row in `instance_events.jsonl` carries the action time. `ready_s` is null for a replacement that is noticed (or drained) before it is ready, because it never joins (arch.md §8.4).
   Run.v3 ended-instance rows add `kill_cause` (`capacity` or `user`). Censored rows omit the field.
-- **`instance_events.jsonl`:** t_s, kind, instance, event_id, details. Outputs-v1 binaries drop `pool_event` rows of pools the run never used or tried (§6.7.5). `kind` is one of: `pool_event`, `notice`, `kill`, `drain`, `kill_workers`, `launch`, `launch_scheduled`, `launch_unavailable`, `ready_join`, `promote`, `terminate`, and `opf_note` (only with `[outputs] policy_notes`). `pool_event` details: `pool`, `severity`, `unavailable_s`, and `window` with `unavailable.params`; `launch_unavailable` details: `pool`, `slot`, `attempt`, `until_s`, `cause_instance`, `reason`, `window_event_id`, `retry_at_s`, `key_ns` (§6.3a).
+- **`instance_events.jsonl`:** t_s, kind, instance, event_id, details. Outputs-v1 binaries drop `pool_event` rows of pools the run never used or tried (§6.7.5). `kind` is one of: `pool_event`, `notice`, `kill`, `drain`, `kill_workers`, `launch`, `launch_scheduled`, `launch_unavailable`, `ready_join`, `promote`, `terminate`, `detect` (only with `[policy] detect_s` > 0), and `opf_note` (only with `[outputs] policy_notes`). `detect` (arch.md §8.9): one row per deferred zero-lead kill, at its detection time; details `kill_s`, `detect_s`, `failed_at_kill` (failures held at the kill), `routed_to_dead` (requests and P/D hand-offs delivered to the dead replica during the window), `failed_at_detect` (those still parked at detection); the instance's `kill` row stays at the kill time, where its bill ends. `pool_event` details: `pool`, `severity`, `unavailable_s`, and `window` with `unavailable.params`; `launch_unavailable` details: `pool`, `slot`, `attempt`, `until_s`, `cause_instance`, `reason`, `window_event_id`, `retry_at_s`, `key_ns` (§6.3a).
 
 ### 6.6 Validation `validation.v1` (FROZEN)
 
@@ -1645,6 +1654,10 @@ when B is the physical victim. Individual launch, kill, refund and transfer
 records retain their physical attribution. Merge and backfill compare PP
 history across output levels. Readers accept v1 and older runs without a PP
 table.
+
+Only runs with `[policy] detect_s` > 0 write `summary.detection` (arch.md §8.9):
+`{detect_s, deferred_kills, routed_to_dead, failed_at_detect}`, counted over the whole run.
+Without it the key is absent, so outputs stay byte-identical.
 
 Only PP runs write `summary.pp`. Its keys are configured PP roles. Each role
 records `orphaned_replica_s`, `reconfiguring_replica_s` and

@@ -11,6 +11,7 @@ import pytest
 from tools.common.keyhash import key_hash
 from tools.planner import catalog as C
 from tools.planner import plan as P
+from tools.planner import search3 as S3
 from tools.planner.feasibility import Context, RoleChoice, check_role, round_half_away
 from tools.planner.ids import canonical_json, id_of, rep_seed, split_of
 from tools.planner.plan.candidates import _role_choices
@@ -644,6 +645,23 @@ def test_replace_delay():
     assert P.replace_delay_s(cfg, 16e9) == pytest.approx(15 + 120 + 8 + 35)
     cfg["candidate"]["replace_at"] = "notice"
     assert P.replace_delay_s(cfg, 16e9) == pytest.approx(15 + 120 + 8 + 35 - 120)
+    # arch §8.9: a detection delay matters only with zero lead (the slot stays empty d longer)
+    cfg["policy"] = {"name": "drain", "detect_s": 60.0}
+    assert P.replace_delay_s(cfg, 16e9) == pytest.approx(15 + 120 + 8 + 35 - 120)
+    cfg["environment"]["notice"]["lead_s"] = 0.0
+    del cfg["candidate"]["replace_at"]
+    assert P.replace_delay_s(cfg, 16e9) == pytest.approx(15 + 120 + 8 + 35 + 60)
+    cfg["policy"]["detect_s"] = 0.0
+    assert P.replace_delay_s(cfg, 16e9) == pytest.approx(15 + 120 + 8 + 35)
+
+
+def test_refstats_key_separates_detect_s():
+    from tools.planner.plan.run_config import refstats_key
+    cfg = {"environment": {"x": 1}, "candidate": {"aggregated": {"replicas": 2}}, "pool_universe": [],
+           "provider": "p", "zone": "z", "seed_base": 1, "rep": 0}
+    k0 = refstats_key(cfg, 3600.0, 200.0)
+    assert refstats_key(dict(cfg, policy={"name": "drain", "detect_s": 0.0}), 3600.0, 200.0) == k0
+    assert refstats_key(dict(cfg, policy={"name": "drain", "detect_s": 60.0}), 3600.0, 200.0) != k0
 
 
 def test_weight_load_mirrors_driver():
@@ -867,6 +885,40 @@ def test_hybrid_migration_policies_take_only_their_params(tmp_path):
         bad = _spec_with(tmp_path, 'policy = ["drain"]', f'policy = ["jit_hybrid"]\n{bad_axis}', name="bad.toml")
         sb = P.load_spec(bad)
         with pytest.raises(P.PlanError, match=bad_axis.split()[0]):
+            P.enumerate_candidates(sb, P.build_context(sb, _opts(tmp_path)))
+
+
+# ------------------------------------------- arch §8.9: router detection delay axis (detect_s)
+def test_detect_s_axis_multiplies_legacy_policies_and_reaches_run_policy(tmp_path):
+    spec = _spec_with(tmp_path, 'policy = ["drain"]',
+                      'policy = ["drain", "replay"]\ndetect_s = [0, 5.0, 60.0]')
+    sp = P.load_spec(spec)
+    cands = [c for c in P.enumerate_candidates(sp, P.build_context(sp, _opts(tmp_path))) if c.feasible]
+    by = {p: [c for c in cands if c.table["policy"] == p] for p in ("drain", "replay")}
+    assert by["drain"] and len(by["drain"]) == len(by["replay"])
+    det = lambda c: (c.table.get("policy_params") or {}).get("detect_s")
+    for p in by:
+        # zero is the run default: never written, so the d = 0 candidates carry no [policy]
+        assert sorted(det(c) for c in by[p] if det(c) is not None) == sorted([5.0, 60.0] * (len(by[p]) // 3))
+        assert all("policy_params" not in c.table for c in by[p] if det(c) is None)
+    assert len({c.key for c in cands}) == len(cands)  # in the candidate identity
+    # d = 0 candidates are the candidates of the same spec without the axis (same keys)
+    plain = _spec_with(tmp_path, 'policy = ["drain"]', 'policy = ["drain", "replay"]', name="plain.toml")
+    pp_ = P.load_spec(plain)
+    plain_keys = {c.key for c in P.enumerate_candidates(pp_, P.build_context(pp_, _opts(tmp_path))) if c.feasible}
+    assert {c.key for c in cands if det(c) is None} == plain_keys
+    P.plan(spec, _opts(tmp_path / "plan"))
+    cfgs = [cfg for _, cfg in _plan_cfgs(tmp_path / "plan")]
+    assert {(cfg.get("policy") or {}).get("detect_s") for cfg in cfgs} == {None, 5.0, 60.0}
+    assert all(cfg["policy"]["name"] == cfg["candidate"]["policy"] for cfg in cfgs if "policy" in cfg)
+    # A scope entry naming detect_s = 5 does not select the d = 0 candidates (which omit it).
+    d0 = next(c for c in cands if det(c) is None)
+    assert S3.policy_matches({"policy": d0.table["policy"], "detect_s": 0.0}, d0.table)
+    assert not S3.policy_matches({"policy": d0.table["policy"], "detect_s": 5.0}, d0.table)
+    for bad_axis in ('detect_s = [-1.0]', 'detect_s = [inf]'):
+        bad = _spec_with(tmp_path, 'policy = ["drain"]', f'policy = ["drain"]\n{bad_axis}', name="bad.toml")
+        sb = P.load_spec(bad)
+        with pytest.raises(P.PlanError, match="detect_s"):
             P.enumerate_candidates(sb, P.build_context(sb, _opts(tmp_path)))
 
 

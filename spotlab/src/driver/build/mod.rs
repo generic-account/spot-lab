@@ -572,6 +572,7 @@ fn build_driver_with(
         rec_flow_cap: flow_cap,
         probe_s,
         avail_out,
+        detect_s: cfg.policy.detect_s.unwrap_or(0.0),
     };
     let info = BuildInfo {
         rep_seed: seed,

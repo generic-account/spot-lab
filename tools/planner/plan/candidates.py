@@ -17,7 +17,7 @@ from ..feasibility import VLLM_DEFAULT, Context, RoleChoice, RoleResult, check_p
 from ..ids import canonical_json, id_of
 from ..layout import MarketCounts
 from ..legacy_pricing import legacy_ineligibility, read_provider
-from .common import (MIGRATION_MODES, MIGRATION_PARAMS, OPF_PARAMS, POLICY_PARAMS, PP_PARAMS, PP_POLICIES, PP_RELOAD,
+from .common import (DETECT_PARAMS, MIGRATION_MODES, MIGRATION_PARAMS, OPF_PARAMS, POLICY_PARAMS, PP_PARAMS, PP_POLICIES, PP_RELOAD,
                      Options, PlanError, REPLACE_AT, REPLACE_AT_POLICIES, _as_list, resolve)
 
 
@@ -185,6 +185,8 @@ def _migration_axes(search: dict, roles: List[str], params=MIGRATION_PARAMS) -> 
                 ok = v in PP_RELOAD
             elif k == "pp_local_reload_gbps":
                 ok = type(v) in (int, float) and math.isfinite(v) and v > 0
+            elif k == "detect_s":
+                ok = type(v) in (int, float) and math.isfinite(v) and v >= 0
             elif k == "p_finish":
                 ok = isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= v <= 1.0
             elif k in ("replan_s", "lambda"):  # replan_s > 0, lambda >= 0; "inf" (or inf) allowed
@@ -197,7 +199,7 @@ def _migration_axes(search: dict, roles: List[str], params=MIGRATION_PARAMS) -> 
         # Infinity travels as "inf" (candidate keys hold finite numbers only; run.v2 reads both).
         axes[k] = ["inf" if v == "inf" or (isinstance(v, float) and math.isinf(v)) else
                    float(v) if k in ("migration_setup_s", "safety_s", "p_finish", "replan_s", "lambda", *OPF_PARAMS[1:-1],
-                                     "pp_detect_s", "pp_restart_s", "pp_local_reload_gbps") else v
+                                     "pp_detect_s", "pp_restart_s", "pp_local_reload_gbps", "detect_s") else v
                    for v in vals]
     return axes
 
@@ -205,7 +207,7 @@ def _migration_axes(search: dict, roles: List[str], params=MIGRATION_PARAMS) -> 
 def _policy_tables(search: dict, roles: List[str], *, availability: bool = False) -> List[dict]:
     """Expand each policy over only the candidate-level axes it reads."""
     ras = _replace_ats(search, roles)
-    axes = _migration_axes(search, roles, MIGRATION_PARAMS + OPF_PARAMS + PP_PARAMS)
+    axes = _migration_axes(search, roles, MIGRATION_PARAMS + OPF_PARAMS + PP_PARAMS + DETECT_PARAMS)
     opf_enabled = availability or any(k in axes for k in OPF_PARAMS)
     out = []
     for pol in _policies(search, roles):
@@ -218,7 +220,9 @@ def _policy_tables(search: dict, roles: List[str], *, availability: bool = False
             continue
         for t in base:
             for combo in itertools.product(*(axes[k] for k in names)):
-                out.append(dict(t, policy_params=dict(zip(names, combo))))
+                # detect_s = 0 is the run default: omitted, so it leaves ids unchanged (arch §8.9)
+                params = {k: v for k, v in zip(names, combo) if not (k == "detect_s" and v == 0.0)}
+                out.append(dict(t, policy_params=params) if params else dict(t))
     return out
 
 
@@ -229,6 +233,9 @@ def pp_policy_reasons(pol: dict, rcs: Dict[str, RoleChoice]) -> List[str]:
            if rc.is_pp and pol["policy"] not in PP_POLICIES]
     if not any(rc.is_pp for rc in rcs.values()) and set(pol.get("policy_params") or {}) & set(PP_PARAMS):
         out.append("policy:pp_params_without_pp_role")
+    # detect_s applies to legacy roles only (arch §8.9)
+    if all(rc.is_pp for rc in rcs.values()) and "detect_s" in (pol.get("policy_params") or {}):
+        out.append("policy:detect_s_without_legacy_role")
     return out
 
 
