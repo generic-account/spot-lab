@@ -222,13 +222,37 @@ def test_check_shrink_pass_and_late_admission():
 def test_step5_fails_loudly_on_a_missing_or_failed_arm(monkeypatch, tmp_path):
     from analysis import outputs as O
 
+    # No runs at all (no index): an error.
+    with pytest.raises(FileNotFoundError):
+        L.step5(tmp_path)
+    (tmp_path / "index.jsonl").write_text("")
     # A failed run is an error, not a silently dropped arm.
     monkeypatch.setattr(O, "runs_table", lambda d: pd.DataFrame(
         {"run_id": ["a", "b"], "status": ["ok", "failed"], "run_dir": [str(tmp_path), None], "mode": ["long_horizon"] * 2}))
     with pytest.raises(ValueError, match="not ok"):
-        L._runs(tmp_path)
+        L.step5(tmp_path)
     # No kill run at all for either policy: the arms check fails.
     monkeypatch.setattr(O, "runs_table", lambda d: pd.DataFrame(
         {"run_id": ["a"], "status": ["ok"], "run_dir": [str(tmp_path)], "mode": ["failure_free"]}))
     res = L.step5(tmp_path)
     assert [r["check"] for r in res] == ["arms"] and not res[0]["pass"]
+
+
+def test_steady_intervals_decode_only():
+    """Pure decode = no prefill in the interval nor its neighbours (a pass is counted where it starts
+    and may run into the next interval); missing fields and passes as long as an interval fail."""
+    ts = pd.DataFrame({"t_lo": [0, 1, 2, 3, 4, 5], "t_hi": [1, 2, 3, 4, 5, 6], "iters": [5] * 6, "waiting": [3] * 6,
+                       "batch_mean": [8.0] * 6, "prefill_tokens": [0, 100, 0, 0, 0, 0], "busy_s": [0.5] * 6})
+    assert list(L.steady_intervals(ts)["t_lo"]) == [1, 2, 3, 4]
+    assert list(L.steady_intervals(ts, decode_only=True)["t_lo"]) == [3, 4]
+    with pytest.raises(ValueError, match="nulls"):
+        L.steady_intervals(ts.assign(prefill_tokens=[0, None, 0, 0, 0, 0]), decode_only=True)
+    with pytest.raises(ValueError, match="no busy_s"):
+        L.steady_intervals(ts.drop(columns="busy_s"), decode_only=True)
+    with pytest.raises(ValueError, match="not shorter"):
+        L.steady_intervals(ts.assign(busy_s=[5.0] * 6), decode_only=True)
+    # every backlogged interval has prefill nearby: not applicable (and not a pass), with the preemptions
+    kv = ts.assign(prefill_tokens=[0, 100, 0, 100, 0, 0], preemptions=[0, 2, 3, 4, 5, 0])
+    r = L.check_saturated(kv, TB, 1, ctx=640, decode_only=True)
+    assert not r["pass"] and r["applicable"] is False
+    assert "of 4" in r["why"] and "14 preemptions" in r["why"]
