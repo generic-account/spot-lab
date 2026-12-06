@@ -159,6 +159,9 @@ SCENARIOS = {
                               router="round_robin"),
     "s3rr_kill0_drain": dict(about="one spot kill with zero notice, drain, round-robin router", lead_s=0,
                              events=[ev(5, 100.0)], router="round_robin"),
+    "s4rr_corr2_kill0": dict(about="two spot instances killed at the same instant with zero notice, drain, "
+                             "round-robin router (simultaneous deferred kills)", spot_fraction=0.67, lead_s=0,
+                             events=[ev(5, 100.0)], router="round_robin"),
     "s6z_standby_promote_kill0": dict(about="OPF, one on-demand standby promoted at a zero-notice kill",
                                       policy="overprovision_fallback", standby=1, standby_market="on_demand",
                                       lead_s=0, events=[ev(5, 100.0)], router="round_robin"),

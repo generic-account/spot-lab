@@ -167,3 +167,40 @@ fn held_failure_is_not_resubmitted_before_detection() {
     assert_eq!(marks(r, "resubmit"), vec![6.0], "{:?}", r.recovery);
     assert_eq!(r.status, Status::Completed);
 }
+
+/// The pass in flight at the kill is cut at the kill in the outputs. One request A@0 keeps
+/// instance 0 busy back to back from 0; the kill at 1 rolls the running pass back. A's gap
+/// timeout (t_gap 5) ends it inside the window [1, 61), so nothing runs after the kill
+/// (the replacement launched at 61 gets no work): the summed pass time is exactly 1 - 0 = 1,
+/// not the rolled-back pass's scheduled end.
+#[test]
+fn killed_pass_is_cut_at_the_kill_not_at_detection() {
+    let (pol, _log) = logged(Drain::default(), false);
+    let mut f = fx(vec![active(Market::Spot)], vec![(0.0, 64, 2000)], 60.0);
+    f.t_gap = 5.0;
+    let out = driver(f, pol).run().unwrap();
+    let d = &out.driver;
+    assert_eq!(req_at(d, 0.0).status, Status::TimedOut);
+    assert_eq!(kinds(d, 0), vec![(1.0, "notice"), (1.0, "kill"), (61.0, "detect")]);
+    let pass_time = d.observer().pass_time;
+    assert!((pass_time - 1.0).abs() < 1e-9, "pass time {pass_time}");
+}
+
+/// A detection pending past `t_end` keeps the refund tail alive. t_end = 600, the zero-lead
+/// kill is at 700 (in the tail, by the environment event), detect_s = 60: the detection at 760
+/// must run and launch the replacement. (Without it the run stopped at 700.)
+#[test]
+fn pending_detection_keeps_the_idle_tail() {
+    let (pol, log) = logged(Drain::default(), false);
+    let mut f = fx(vec![active(Market::Spot)], vec![(0.0, 64, 200)], 60.0);
+    f.t_end = 600.0;
+    f.events = vec![ev(1, 700.0, spot_pool(), 1.0)];
+    let out = driver(f, pol).run().unwrap();
+    let d = &out.driver;
+    assert_eq!(kinds(d, 0), vec![(700.0, "notice"), (700.0, "kill"), (760.0, "detect")]);
+    // Nothing is pending after the detection, so the idle tail ends before the replacement is
+    // ready (773): only its launch is in the run.
+    assert_eq!(kinds(d, 1), vec![(760.0, "launch")]);
+    assert!(log.lock().unwrap().contains(&"on_kill:0:true:0@760".to_string()));
+    assert!(out.sim_end >= 760.0, "{}", out.sim_end);
+}

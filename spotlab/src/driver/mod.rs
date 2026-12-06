@@ -1025,14 +1025,15 @@ impl Driver {
     }
 
     /// End of the refund-resolution tail: `t_end + refund horizon`, or `t_end` when no provider
-    /// kill can occur in `[t_end, t_end + horizon)`: no pending (noticed) kill and no
+    /// kill can occur in `[t_end, t_end + horizon)`: no pending (noticed) kill or detection and no
     /// environment event before `t_end + horizon` (e.g. processes `none`, `event_conditioned`
     /// once their shock has passed). Then no refund can resolve in the tail and the bills are
     /// identical without simulating it.
     fn tail_end(&self) -> Time {
         let p = &self.p;
         let full = p.t_end + self.refund_horizon();
-        let kill_pending = self.ext.values().any(|e| matches!(e, Ext::Kill(_)));
+        // A pending detection (arch §8.9) launches the replacement: the tail must reach it.
+        let kill_pending = self.ext.values().any(|e| matches!(e, Ext::Kill(_) | Ext::Detect(_)));
         let env_in_tail = self.env.peek_time().is_some_and(|t| t < full);
         if self.skip_idle_tail && !kill_pending && !env_in_tail {
             p.t_end

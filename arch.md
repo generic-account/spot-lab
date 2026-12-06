@@ -407,7 +407,7 @@ loop:
 1. Engine events (IL's `push_first` puts kill reports first).
 1b. Detections due at t (legacy `[policy].detect_s` > 0 only, §8.9), by instance id: finish the removal of the dead replicas and step their removal reports.
 2. Eviction events in `event_id` order: (2a) select victims and mark them noticed; (2b) apply zero-lead kills and step the engine through their kill reports, so failed requests reach the buffer first. With `detect_s` > 0 a legacy zero-lead kill is deferred instead (§8.9): no `on_kill` at t.
-3. Notice re-routes of unstarted requests, only to instances neither noticed nor killed.
+3. Notice re-routes of unstarted requests, only to instances the router sees as live: not noticed and not removed. With `detect_s` > 0 that includes a replica killed without notice but not yet detected (§8.9): the router has not noticed, so a re-route can land on it and fail at its detection.
 4. Ready/join events and NIC capacity changes.
 5. `on_kill` for all kills and detections at t, then `on_notice` for noticed instances still alive (zero-lead victims get `on_kill` only, at detection when `detect_s` > 0).
 6. Timers.
@@ -519,7 +519,7 @@ Not CORE: IL runs one batch per worker; AISim prices PP as a full traversal with
 
 ### 8.9 Failure detection delay for legacy roles
 
-**Owner decision (Dec 5; HANDOFF §1a, pp.md §9).** Detection delay is a tunable input for every role. Legacy (non-PP) roles take `[policy].detect_s` (s, ≥ 0, default 0), modelling the router's health-check interval: a replica that dies without notice keeps receiving traffic until the router notices. PP roles keep `[policy].pp_detect_s` (pp.md §6.4). Sensitivities: 5, 60 and 300 s, **uncalibrated**. With `detect_s = 0` nothing below runs and outputs are byte-identical to the previous behaviour.
+**Owner decision (Dec 5; HANDOFF §1a, pp.md §9).** Detection delay is a tunable input for every role. Legacy (non-PP) roles take `[policy].detect_s` (s, ≥ 0, default 0), modelling the router's health-check interval: a replica that dies without notice keeps receiving traffic until the router notices. PP roles keep `[policy].pp_detect_s` (pp.md §6.4). Sensitivities: 5, 60 and 300 s, **uncalibrated; real routers may retry or circuit-break earlier** (a failed connection or a 5xx can take a replica out of rotation before the health check does). With `detect_s = 0` nothing below runs and outputs are byte-identical to the previous behaviour.
 
 **Scope.** Only **zero-lead provider kills** of legacy instances are deferred. With a positive notice the instance is already draining and out of routing when its deadline kill lands, so the controller knows the kill time and the graceful paths (§8.4) apply unchanged. User terminations and policy `kill_workers` are known to the controller and are immediate.
 
@@ -532,7 +532,7 @@ Not CORE: IL runs one batch per worker; AISim prices PP as a full traversal with
 | Requests | Failures are absorbed (status `HeldFailed`, recovery mark `failed` at `t_k`) and **held for detection**: `Ctx::resubmit` cannot claim them early | Held requests may time out or be dropped (session deadline) and then stay final | Still-held failures from `t_k`, plus the window's failures, reach the policy |
 | Policy | Nothing | Other callbacks see the instance as ended | `on_kill(inst, failed, lead_zero = true)`, then `on_failed` with the same failures (§8.2 step 5) |
 
-**Router signal of a dead replica.** The engine offers it like any routable replica, with `running = 0`, `waiting` = inbox length, `queued_prefill_tokens` = the inbox's uncomputed prompt tokens, `kv_util = 0`, all KV free and no cached prefix (its HBM is gone). Load-aware routers (`kv_aware`, `least_loaded`, `kv_aware_decode`) therefore see an idle replica and send it **extra** traffic until its inbox catches up with the live replicas' load; `round_robin` sends it exactly its share. Router-internal state (e.g. KV-event indexes) is untouched until removal. The router choice is a **sensitivity**, recorded in the run config as today.
+**Router signal of a dead replica.** The engine offers it like any routable replica, with `running = 0`, `waiting` = inbox length, `queued_prefill_tokens` = the inbox's uncomputed prompt tokens, `kv_util = 0`, all KV free and no cached prefix (its HBM is gone). Load-aware routers (`kv_aware`, `least_loaded`, `kv_aware_decode`) see no running work but a growing queue, so how much they send it depends on the router's score: in the scripted reference scenarios (`s3`, `s8`) `kv_aware` sent it about one request, after which the inbox's queued prompt tokens deterred it; `round_robin` sends it exactly its share. Router-internal state (e.g. KV-event indexes) is untouched until removal. The router choice is a **sensitivity**, recorded in the run config as today.
 
 **Replacement timing.** Repair starts at detection, matching pp.md §6.4 step 2 ("start loss-triggered repair at detection"). Under `replace_at = "kill"` the replacement is launched in the `on_kill` callback at `t_d`. A zero-lead kill has no notice, so `replace_at = "notice"` also launches at `t_d`. A spot launch refused by the availability model at `t_d` retries as today.
 

@@ -494,7 +494,8 @@ def request_fates(ff: list, insts, policy: Policy, router: str = "kv_aware") -> 
             continue
         tn, tk = v.noticed_s, v.deadline_s
         for r in ff:
-            if r.instance != v.id or r.release_s > tn:
+            # arch §8.2: the notice / kill (steps 2-5) comes before arrivals at the same t (step 7)
+            if r.instance != v.id or r.release_s >= tn:
                 continue
             if r.done_s is not None and r.done_s <= tn:
                 continue
@@ -510,13 +511,13 @@ def request_fates(ff: list, insts, policy: Policy, router: str = "kv_aware") -> 
                 fates[r.rid] = ("recomputed_at_kill", True)
         if policy.detect_s > 0 and tk == tn:
             for r in ff:
-                if r.instance == v.id and tn < r.release_s < tn + policy.detect_s:
+                if r.instance == v.id and tn <= r.release_s < tn + policy.detect_s:
                     fates[r.rid] = ("recomputed_at_kill", router != "round_robin")
     return fates
 
 
 def detection_window_rids(ff: list, insts, policy: Policy) -> set:
-    """Requests released inside a zero-lead victim's detection window (t, t + d), wherever the
+    """Requests released inside a zero-lead victim's detection window [t, t + d), wherever the
     failure-free run placed them. Under a load-aware router any of them may be routed to the dead
     replica (its signal looks idle-ish), so their fates are not predictable one by one."""
     out = set()
@@ -526,16 +527,17 @@ def detection_window_rids(ff: list, insts, policy: Policy) -> set:
         if v.noticed_s is None or v.purpose != "initial" or v.noticed_s != v.deadline_s:
             continue
         t = v.deadline_s
-        out.update(r.rid for r in ff if t < r.release_s < t + policy.detect_s)
+        out.update(r.rid for r in ff if t <= r.release_s < t + policy.detect_s)
     return out
 
 
 def failure_times(ff: list, insts, policy: Policy, router: str = "kv_aware") -> dict:
-    """Predicted first failure time per request on a zero-lead victim: {rid: (t, exact)}.
+    """Predicted first failure per request on a zero-lead victim: {rid: (t, exact, victim id)}.
 
-    In flight (released by the kill, not done): the kill time, exact for every router (routing is
-    identical to the failure-free run until the kill). Routed to the dead replica during the
-    detection window (d > 0): the detection time, exact under round robin only.
+    In flight (released before the kill, not done by it): the kill time, exact for every router
+    (routing is identical to the failure-free run until the kill). Released in [t_k, t_d) and
+    routed to the dead replica (d > 0; the kill is applied before arrivals at t_k, the detection
+    before arrivals at t_d): the detection time, exact under round robin only.
     """
     out = {}
     for v in insts:
@@ -546,8 +548,8 @@ def failure_times(ff: list, insts, policy: Policy, router: str = "kv_aware") -> 
         for r in ff:
             if r.instance != v.id:
                 continue
-            if r.release_s <= tk and not (r.done_s is not None and r.done_s <= tk):
-                out[r.rid] = (tk, True)
-            elif policy.detect_s > 0 and tk < r.release_s < td:
-                out[r.rid] = (td, router == "round_robin")
+            if r.release_s < tk and not (r.done_s is not None and r.done_s <= tk):
+                out[r.rid] = (tk, True, v.id)
+            elif policy.detect_s > 0 and tk <= r.release_s < td:
+                out[r.rid] = (td, router == "round_robin", v.id)
     return out

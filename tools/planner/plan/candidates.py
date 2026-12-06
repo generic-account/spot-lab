@@ -220,7 +220,9 @@ def _policy_tables(search: dict, roles: List[str], *, availability: bool = False
             continue
         for t in base:
             for combo in itertools.product(*(axes[k] for k in names)):
-                out.append(dict(t, policy_params=dict(zip(names, combo))))
+                # detect_s = 0 is the run default: omitted, so it leaves ids unchanged (arch §8.9)
+                params = {k: v for k, v in zip(names, combo) if not (k == "detect_s" and v == 0.0)}
+                out.append(dict(t, policy_params=params) if params else dict(t))
     return out
 
 
@@ -231,6 +233,9 @@ def pp_policy_reasons(pol: dict, rcs: Dict[str, RoleChoice]) -> List[str]:
            if rc.is_pp and pol["policy"] not in PP_POLICIES]
     if not any(rc.is_pp for rc in rcs.values()) and set(pol.get("policy_params") or {}) & set(PP_PARAMS):
         out.append("policy:pp_params_without_pp_role")
+    # detect_s applies to legacy roles only (arch §8.9)
+    if all(rc.is_pp for rc in rcs.values()) and "detect_s" in (pol.get("policy_params") or {}):
+        out.append("policy:detect_s_without_legacy_role")
     return out
 
 

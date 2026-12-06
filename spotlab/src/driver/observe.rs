@@ -464,6 +464,13 @@ impl Observer {
         }
     }
 
+    /// A deferred kill (arch §8.9) at `t`: the engine rolled back `leader`'s pass in flight, so
+    /// its busy time and occupancy end at `t`, not at the pass's scheduled end. The replica is
+    /// removed (`on_removed`) only at its detection.
+    pub fn on_killed(&mut self, leader: u32, t: f64) {
+        self.settle(leader, None, Some(t));
+    }
+
     /// `WorkerEvent::Removed` at `t`: the pass in flight is cut at `t`; the final preemption
     /// count (IL patch 17) closes the replica's preemption counter.
     pub fn on_removed(&mut self, leader: u32, t: f64, preemptions: u64) {

@@ -2463,9 +2463,14 @@ impl Engine {
     /// carries them (reason [`FailureReason::WorkerKilled`], `worker` the
     /// rank), free to be resubmitted. The router hears
     /// [`Router::on_worker_removed`] at once, and the replica's pending
-    /// events are dropped.
+    /// events are dropped. A replica already dead
+    /// ([`Engine::kill_worker_deferred`]) is removed as
+    /// [`Engine::finish_removal`] does: what was routed to it fails too.
     pub fn kill_worker(&mut self, pool: PoolId, worker: WorkerId) -> Result<(), String> {
         let leader = self.lifecycle_slot(pool, worker)?;
+        if self.topology.pools[pool].worker(leader).dead.is_some() {
+            return self.finish_removal(pool, worker).map(|_| ());
+        }
         let queued = self.fail_replica_work(pool, leader);
         let (replica, preemptions) = self.remove_worker(pool, leader, &queued);
         self.push_first(EventKind::WorkerKilled {
@@ -2548,6 +2553,18 @@ impl Engine {
             preemptions,
         });
         Ok(routed)
+    }
+
+    /// SPOTLAB: detection delay (arch §8.9). Requests parked on dead,
+    /// not yet removed replicas.
+    pub fn dead_parked(&self) -> usize {
+        self.topology
+            .pools
+            .iter()
+            .flat_map(|p| p.live())
+            .filter_map(|w| w.dead.as_ref())
+            .map(|d| d.requests.len())
+            .sum()
     }
 
     /// SPOTLAB: detection delay (arch §8.9). Whether `worker` is a rank of a
@@ -3297,7 +3314,8 @@ impl Engine {
         let mut used = 0.0_f64;
         let mut total = 0.0_f64;
         for pool in &self.topology.pools {
-            for worker in pool.live() {
+            // SPOTLAB: arch §8.9. A dead replica's HBM is retired.
+            for worker in pool.live().filter(|w| w.dead.is_none()) {
                 let mgr = worker.scheduler.kv_cache_manager();
                 let u = mgr.utilization();
                 let cap = mgr.total_blocks() as f64;
@@ -3313,9 +3331,10 @@ impl Engine {
     }
 
     /// Whether there are no queued events, pending PP starts, requests,
-    /// parked handoffs or migrations.
+    /// parked handoffs, migrations or requests parked on dead replicas.
     pub fn is_idle(&self) -> bool {
         self.events.is_empty()
+            && self.dead_parked() == 0
             && !self.pp_batch_pending()
             && self.parked.is_empty()
             && self.mig.is_empty()

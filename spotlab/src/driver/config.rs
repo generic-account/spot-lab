@@ -357,6 +357,8 @@ use spotlab_core::{PoolEvent, Role};
 mod identity;
 pub use identity::{identify, ContentCache, InputRef, MarketEntry, Resolved, ResolvedRun, RunIdentity};
 pub(super) use identity::RunSetup;
+#[cfg(test)]
+pub(in crate::driver) use identity::without_zero_detect;
 
 pub const RUN_SCHEMA: &str = "run.v2";
 

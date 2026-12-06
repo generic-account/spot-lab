@@ -63,6 +63,7 @@ impl Driver {
             self.engine.kill_worker_deferred(pool, w)?;
             n += 1;
             if self.engine.worker_dead(w) {
+                self.obs.on_killed(w.0, self.now);
                 dead.push(w);
             } else {
                 self.replicas[self.worker_replica[&w].0].orphan();

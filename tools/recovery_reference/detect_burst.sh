@@ -26,18 +26,23 @@ tail -20 "$OUT/pp1.log"
 "$PY" -m tools.recovery_reference.scenarios
 Z="$OUT/zero"
 mkdir -p "$Z"
+# No pipe: a failed launch must reach zero_rc (a piped loop runs in a subshell).
 zero_rc=0
-for n in s3_kill0_drain s3rr_kill0_drain s8_post_window_refund; do
-  "$PY" -c "from pathlib import Path; from tools.recovery_reference.compare import detect_variant, FIX; detect_variant(FIX / '$n.toml', 0.0, Path('$Z'))"
-  bin/spotlab-run --outputs full "tools/recovery_reference/fixtures/$n.toml" "$Z/$n.a" > /dev/null 2>&1 || zero_rc=1
-  bin/spotlab-run --outputs full "$Z/$n@d0.toml" "$Z/$n.b" > /dev/null 2>&1 || zero_rc=1
-  for f in summary.json instances.jsonl instance_events.jsonl requests.parquet flows.parquet ts_role.parquet ts_fleet.parquet; do
+for n in s3_kill0_drain s3rr_kill0_drain s4rr_corr2_kill0 s8_post_window_refund; do
+  "$PY" -c "from pathlib import Path; from tools.recovery_reference.compare import detect_variant, FIX; detect_variant(FIX / '$n.toml', 0.0, Path('$Z'))" \
+    || { echo "FAIL variant $n"; zero_rc=1; }
+  bin/spotlab-run --outputs full "tools/recovery_reference/fixtures/$n.toml" "$Z/$n.a" > /dev/null 2>&1 \
+    || { echo "FAIL run $n.a"; zero_rc=1; }
+  bin/spotlab-run --outputs full "$Z/$n@d0.toml" "$Z/$n.b" > /dev/null 2>&1 \
+    || { echo "FAIL run $n.b"; zero_rc=1; }
+  for f in manifest.json summary.json instances.jsonl instance_events.jsonl requests.parquet flows.parquet \
+           ts_role.parquet ts_fleet.parquet ts_replica.parquet actions.parquet; do
     if [ -e "$Z/$n.a/$f" ] || [ -e "$Z/$n.b/$f" ]; then
-      cmp -s "$Z/$n.a/$f" "$Z/$n.b/$f" && echo "same $n $f" || { echo "DIFF $n $f"; zero_rc=1; }
+      if cmp -s "$Z/$n.a/$f" "$Z/$n.b/$f"; then echo "same $n $f"; else echo "DIFF $n $f"; zero_rc=1; fi
     fi
   done
-done 2>&1 | tee "$OUT/zero.log"
-grep -q '^DIFF' "$OUT/zero.log" && zero_rc=1
+done > "$OUT/zero.log" 2>&1
+cat "$OUT/zero.log"
 
 "$PY" -m tools.recovery_reference.compare --out "$OUT/rg" --detect-s 0 5 60 --json "$OUT/rg.json" > "$OUT/rg.log" 2>&1
 rg_rc=$?
@@ -46,4 +51,5 @@ grep -E '^== |MISMATCH|request fates' "$OUT/rg.log"
 rm -rf "$OUT/rg" "$Z"/*.a "$Z"/*.b
 printf '{"task":"detect","pp1_rc":%s,"zero_rc":%s,"rg_rc":%s,"wall_s":%s}\n' \
   "$pp1_rc" "$zero_rc" "$rg_rc" "$(( $(date +%s) - start ))" > "$OUT/metrics.json"
-exit 0
+# Any failed check fails the task (metrics.json says which).
+[ "$pp1_rc" = 0 ] && [ "$zero_rc" = 0 ] && [ "$rg_rc" = 0 ]

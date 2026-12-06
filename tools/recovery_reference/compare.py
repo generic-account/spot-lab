@@ -253,7 +253,8 @@ def detection_checks(d: Diff, sc, ref, summ, evs, reqs, ff):
             got[f'{r["copy"]}/{r["req_id"]}'] = (f["t_s"], f["instance"])
     for v in victims.values():
         tk, td = v.ended_s, v.detected_s
-        ref_kill = sorted(k for k, (t, _) in pred.items() if t == tk)
+        # by victim, not by time alone: simultaneous kills share t_k
+        ref_kill = sorted(k for k, (t, _, i) in pred.items() if i == v.id and t == tk)
         sim_kill = sorted(k for k, (t, i) in got.items() if i == v.id and abs(t - tk) <= 1e-9)
         d.add(f"inst {v.id}", "failed at kill (set)", len(ref_kill), len(sim_kill), ok=ref_kill == sim_kill)
         sim_det = sorted(k for k, (t, i) in got.items() if i == v.id and abs(t - td) <= 1e-9)
@@ -261,11 +262,11 @@ def detection_checks(d: Diff, sc, ref, summ, evs, reqs, ff):
                        if i == v.id and abs(t - tk) > 1e-9 and abs(t - td) > 1e-9)
         d.add(f"inst {v.id}", "failures neither at kill nor at detection", [], other, ok=not other)
         if rr:
-            ref_det = sorted(k for k, (t, _) in pred.items() if t == td)
+            ref_det = sorted(k for k, (t, _, i) in pred.items() if i == v.id and t == td)
             d.add(f"inst {v.id}", "failed at detection (set, round robin)", len(ref_det), len(sim_det),
                   ok=ref_det == sim_det)
     if rr:
-        n_win = sum(1 for t, _ in pred.values() if any(t == v.detected_s for v in victims.values()))
+        n_win = sum(1 for t, _, i in pred.values() if i in victims and t == victims[i].detected_s)
         d.add("detection", "summary.routed_to_dead (round robin)", n_win, sd.get("routed_to_dead"),
               ok=sd.get("routed_to_dead") == n_win)
         d.add("detection", "summary.failed_at_detect (round robin)", n_win, sd.get("failed_at_detect"),
@@ -308,6 +309,10 @@ def compare(name: str, sim_dir: Path, ff: list | None, toml: Path | None = None)
                     (ri.ended_s is not None and ri.ready_s >= ri.ended_s)
                     or (ri.noticed_s is not None and ri.noticed_s <= ri.ready_s)):
                 rv = None  # never ready: killed or noticed during startup (finding D2)
+            if f_ref == "promoted_s" and rv is not None:
+                # simulator `promoted_s` is the serving join: promote action + promotion latency
+                # (recovery-gate review, finding "promoted_s"; see sim_as_reference_instances)
+                rv += ri._promotion_latency
             d.add(sc_, f_ref, rv, sv)
         d.add(sc_, "end_kind", ri.end_kind, s["end_kind"], ok=ri.end_kind == s["end_kind"])
         if ri.cause_instance is not None or s.get("cause_instance") is not None:
@@ -358,19 +363,29 @@ def compare(name: str, sim_dir: Path, ff: list | None, toml: Path | None = None)
         keys = sorted(set(pred) | set(got))
         n_mis = n_approx_mis = 0
         mis = []
+        # Outside the reference: requests failing on a later (non-initial) instance, which it
+        # assumes gets no failure-free work (e.g. s8 at d = 60: the replacement's backlog at its
+        # kill). Not compared; counted in their own row.
+        later_ids = {i.id for i in ref.insts if i.purpose != "initial"}
+        later = {f'{r["copy"]}/{r["req_id"]}' for r in reqs
+                 if any(m["kind"] == "failed" and m.get("instance") in later_ids for m in r["recovery"])}
+        # load-aware routers: requests released in a detection window may or may not reach the
+        # dead replica, so they are approx (wherever the failure-free run placed them)
+        window = (detection_window_rids(ff, ref.insts, sc.policy)
+                  if sc.router != "round_robin" else set())
         for k in keys:
+            if k in later:
+                continue
             p = pred.get(k, (None, False))
             g = got.get(k)
             if p[0] != g:
-                if p[1]:
+                if p[1] or k in window:
                     n_approx_mis += 1
                 else:
                     n_mis += 1
-                mis.append((k, p[0], p[1], g))
-        # load-aware routers: requests released in a detection window may or may not reach the
-        # dead replica, so the count rows leave them out on both sides (still listed above as approx)
-        skip = (detection_window_rids(ff, ref.insts, sc.policy)
-                if sc.router != "round_robin" else set())
+                mis.append((k, p[0], p[1] or k in window, g))
+        # The count rows compare exact predictions only (approx ones are counted above).
+        skip = later | window | {k for k, x in pred.items() if x[1]}
         cnt = lambda m, v: sum(1 for k, x in m.items()
                                if k not in skip and (x[0] if isinstance(x, tuple) else x) == v)
         for kind in ("reroute", "in_place", "recomputed_at_notice", "recomputed_at_kill"):
@@ -379,12 +394,14 @@ def compare(name: str, sim_dir: Path, ff: list | None, toml: Path | None = None)
         pred = {k: x for k, x in pred.items() if k not in skip}
         n_failed_attempts = sum(sum(1 for m in r["recovery"] if m["kind"] == "failed")
                                 for r in reqs if f'{r["copy"]}/{r["req_id"]}' not in skip)
-        if skip:
-            d.add("requests", "detection-window requests left out of counts (load-aware router)",
-                  len(skip), len(skip), ok=True)
+        d.add("requests", "requests left out of counts (approx / window / later instance)",
+              len(skip), len(skip), ok=True)
+        if later:
+            d.add("requests", "requests failing on later instances (not predicted)", None, len(later), ok=True)
         d.add("requests", "failed attempts (sim) vs predicted fails",
               sum(1 for x in pred.values() if x[0].startswith("recomputed")), n_failed_attempts,
               ok=sum(1 for x in pred.values() if x[0].startswith("recomputed")) == n_failed_attempts)
+        d.add("requests", "exact request-fate mismatches", 0, n_mis, ok=n_mis == 0)
         n_not_done = sum(1 for r in reqs if r["counted"] and r["status"] != "completed")
         d.add("requests", "counted requests not completed", 0, n_not_done, ok=n_not_done == 0)
         fates_out = {"n_exact_mismatch": n_mis, "n_approx_mismatch": n_approx_mis, "mismatches": mis[:50]}
@@ -450,7 +467,8 @@ def main(argv=None):
                      "ref_instances": [{k: v for k, v in vars(i).items() if not k.startswith("_")} for i in ref.insts]}
     if a.json:
         Path(a.json).write_text(json.dumps(report, indent=1, default=str))
-    return 0
+    # Any mismatch row (including exact request-fate mismatches) fails the check.
+    return 1 if worst else 0
 
 
 if __name__ == "__main__":
