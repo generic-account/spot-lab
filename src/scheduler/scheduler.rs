@@ -510,10 +510,11 @@ impl Scheduler {
                     .kv_cache_manager
                     .content_blocks_for_tokens(req.num_cached_tokens)
                     .min(landed_blocks as usize);
+                let cached_blocks = self
+                    .kv_cache_manager
+                    .publish_transferred_blocks(&mut req, cached_blocks);
                 req.num_cached_tokens =
                     (cached_blocks as u32).saturating_mul(self.kv_cache_manager.block_size());
-                self.kv_cache_manager
-                    .publish_transferred_blocks(&mut req, cached_blocks);
                 if self.load_overlap == LoadOverlap::Layerwise && self.promote_fill.stages() {
                     req.load_overlap_credit = req
                         .load_started_at

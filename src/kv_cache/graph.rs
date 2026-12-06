@@ -191,14 +191,15 @@ impl Tier {
 }
 
 #[derive(Debug, Clone)]
-struct PendingPin {
-    source: TierSource,
-    /// Original spans for direct graph/test submissions without a request
-    /// path; manager submissions use the stable landing/range form below.
-    spans: Vec<Span>,
-    worker: WorkerId,
-    leader: String,
-    ranges: Option<Vec<TierSourceRange>>,
+enum PendingPin {
+    Store {
+        store: StoreId,
+        id: u64,
+    },
+    Peer {
+        worker: WorkerId,
+        copies: Vec<Vec<(u64, u64)>>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1600,7 +1601,7 @@ impl MemoryGraph {
             {
                 let mut radix = self.radix.lock().unwrap();
                 for &span in &spans {
-                    radix.unpin_source(TierSource::Store(store), span);
+                    radix.unpin_store_span(store, span);
                 }
             }
             self.radix.lock().unwrap().trim_store_after_unpin(store);
@@ -1905,7 +1906,7 @@ impl MemoryGraph {
                 // (in flight and after landing) so a competing stage or an
                 // in-flight write cannot evict it before the request's
                 // final load consumes it.
-                radix.pin_source(TierSource::Store(destination), missing);
+                radix.pin_store_span(destination, missing);
             }
         }
         debug_assert!(!entries.is_empty(), "need > 0 guarantees entries");
@@ -1928,7 +1929,7 @@ impl MemoryGraph {
             {
                 let mut radix = self.radix.lock().unwrap();
                 for &span in &entries {
-                    radix.unpin_source(TierSource::Store(destination), span);
+                    radix.unpin_store_span(destination, span);
                 }
             }
             self.radix
@@ -1953,19 +1954,12 @@ impl MemoryGraph {
         // A stage requires a stable source: unlike the legacy direct mode,
         // losing this store copy mid-flow cannot be represented as a partial
         // destination-store landing.
-        let mut radix = self.radix.lock().unwrap();
-        for &span in spans {
-            radix.pin_source(TierSource::Store(source), span);
-        }
-        drop(radix);
+        let pin = self.radix.lock().unwrap().pin_store_promotion(source, spans);
         self.pending_pins.insert(
             id.clone(),
-            PendingPin {
-                source: TierSource::Store(source),
-                spans: spans.to_vec(),
-                worker,
-                leader: request.to_string(),
-                ranges: None,
+            PendingPin::Store {
+                store: source,
+                id: pin,
             },
         );
         self.flows.submit_capped(
@@ -1990,7 +1984,7 @@ impl MemoryGraph {
             {
                 let mut radix = self.radix.lock().unwrap();
                 for span in &fill.entries {
-                    radix.unpin_source(TierSource::Store(fill.destination), *span);
+                    radix.unpin_store_span(fill.destination, *span);
                 }
                 for span in &fill.entries {
                     radix.store_remove(fill.destination, *span);
@@ -2009,28 +2003,16 @@ impl MemoryGraph {
         let Some(pin) = self.pending_pins.remove(id) else {
             return;
         };
-        let evicted = {
-            let mut radix = self.radix.lock().unwrap();
-            let mut evicted = Vec::new();
-            let spans = if let Some(ranges) = pin.ranges {
-                radix.landing_source_spans(pin.worker, &pin.leader, &ranges)
-            } else {
-                pin.spans
-                    .into_iter()
-                    .map(|span| (pin.source, span))
-                    .collect()
-            };
-            for (source, span) in spans {
-                evicted.extend(radix.unpin_source(source, span));
+        let mut radix = self.radix.lock().unwrap();
+        match pin {
+            PendingPin::Peer { worker, copies } => {
+                for span in copies {
+                    radix.unpin_peer_source(worker, &span);
+                }
+                self.wake_workers.insert(worker);
             }
-            evicted
-        };
-        match pin.source {
-            TierSource::PeerHbm(source) => {
-                self.wake_workers.insert(source);
-            }
-            TierSource::Store(store) => {
-                debug_assert!(evicted.is_empty());
+            PendingPin::Store { store, id } => {
+                radix.unpin_store_promotion(store, id);
                 self.deferred_store_trims.insert(store);
             }
         }
@@ -2132,19 +2114,24 @@ impl MemoryGraph {
                     .collect(),
                 None => spans.to_vec(),
             };
-            for &span in &pin_spans {
-                r.pin_source(source, span);
-            }
-            self.pending_pins.insert(
-                id.clone(),
-                PendingPin {
-                    source,
-                    spans: pin_spans,
-                    worker,
-                    leader: request.to_string(),
-                    ranges: ranges.map(|ranges| ranges.to_vec()),
+            let pin = match source {
+                TierSource::Store(store) => PendingPin::Store {
+                    store,
+                    id: r.pin_store_promotion(store, &pin_spans),
                 },
-            );
+                TierSource::PeerHbm(worker) => {
+                    let copies = pin_spans
+                        .into_iter()
+                        .map(|span| {
+                            let mut copies = Vec::with_capacity(span.len() as usize);
+                            r.pin_peer_source(worker, span, &mut copies);
+                            copies
+                        })
+                        .collect();
+                    PendingPin::Peer { worker, copies }
+                }
+            };
+            self.pending_pins.insert(id.clone(), pin);
         }
         if matches!(source, TierSource::PeerHbm(_)) {
             self.peer_hbm_bytes_promoted = self.peer_hbm_bytes_promoted.saturating_add(bytes);
@@ -3246,6 +3233,17 @@ bandwidth = 900
         hbm_blocks: u64,
         pin: bool,
     ) -> (SharedMemoryGraph, Vec<KVCacheManager>) {
+        peer_managers_with_block_size(workers, gpus_per_node, hbm_blocks, pin, 1)
+    }
+
+    fn peer_managers_with_block_size(
+        workers: u32,
+        gpus_per_node: u32,
+        hbm_blocks: u64,
+        pin: bool,
+        block_size: u32,
+    ) -> (SharedMemoryGraph, Vec<KVCacheManager>) {
+        let kv_bytes = move |tokens: u32| 10 * tokens.div_ceil(block_size) as u64;
         let memory = if pin {
             PEER_MEM.to_string()
         } else {
@@ -3254,12 +3252,12 @@ bandwidth = 900
         let mut cluster = cluster(&[], workers, 1, gpus_per_node);
         cluster.hardware = hardware(&memory, gpus_per_node);
         cluster.memory = toml::from_str("tiers = [\"peer_hbm\"]").unwrap();
-        let graph = MemoryGraph::build(&[&cluster], 1, Arc::new(|t| 10 * t as u64), None)
+        let graph = MemoryGraph::build(&[&cluster], block_size, Arc::new(kv_bytes), None)
             .unwrap()
             .shared_handle();
         let managers = (0..workers as usize)
             .map(|worker| {
-                KVCacheManager::new(hbm_blocks * 10, 1, |t| 10 * t as u64, 0, true)
+                KVCacheManager::new(hbm_blocks * 10, block_size, kv_bytes, 0, true)
                     .with_memory(graph.clone(), worker)
             })
             .collect();
@@ -3398,6 +3396,109 @@ bandwidth = 900
             .expect("source eviction order remains consistent after unpin");
     }
 
+    fn start_peer_fetch(manager: &mut KVCacheManager, request: &mut Request, now: f64) {
+        let lookup = manager.peek_prefix_cache(request);
+        assert!(lookup.needs_promotion());
+        request.num_cached_tokens = lookup.total_cached_tokens;
+        manager
+            .reserve_blocks_for_transfer(request, lookup.total_cached_tokens)
+            .unwrap();
+        manager.start_transfer(
+            request.request_id.clone(),
+            &lookup,
+            &request.prompt_block_hashes,
+            now,
+        );
+    }
+
+    #[test]
+    fn unpinned_peer_fetch_rejects_a_surviving_duplicate_of_its_recycled_source() {
+        let (_graph, mut managers) = peer_managers(2, 2, 2, false);
+        let mut first = request("first", &[1]);
+        let mut duplicate = request("duplicate", &[1]);
+        managers[0].allocate_blocks(&mut first, 1).unwrap();
+        managers[0].allocate_blocks(&mut duplicate, 1).unwrap();
+        managers[0].free_request(&mut first);
+
+        let mut fetch = request("fetch", &[1]);
+        start_peer_fetch(&mut managers[1], &mut fetch, 0.0);
+        let mut replacement = request("replacement", &[9]);
+        managers[0].allocate_blocks(&mut replacement, 1).unwrap();
+        assert_eq!(managers[0].peek_prefix_cache(&fetch).hbm_tokens, 1);
+
+        let done = managers[1].advance_transfers(1.0).unwrap();
+        assert_eq!(done.hbm["fetch"], 0);
+        assert_eq!(managers[1].publish_transferred_blocks(&mut fetch, 0), 0);
+        assert_eq!(managers[1].peek_prefix_cache(&fetch).hbm_tokens, 0);
+    }
+
+    #[test]
+    fn faster_peer_extension_does_not_strand_the_original_readers_pins() {
+        let (_graph, mut managers) = peer_managers(2, 2, 4, true);
+        let mut source = request("source", &[1, 2, 3, 4]);
+        managers[0].allocate_blocks(&mut source, 4).unwrap();
+        managers[0].free_request(&mut source);
+
+        let mut original = request("original", &[1, 2, 3]);
+        start_peer_fetch(&mut managers[1], &mut original, 0.0);
+        assert_eq!(managers[0].num_free_blocks(), 1);
+        let mut extension = request("extension", &[1, 2, 3, 4]);
+        let lookup = managers[1].peek_prefix_cache(&extension);
+        assert_eq!(lookup.in_flight_tokens, 3);
+        assert_eq!(lookup.promote_tokens_per_tier, vec![1]);
+        start_peer_fetch(&mut managers[1], &mut extension, 1.0 / 900.0);
+        assert_eq!(managers[0].num_free_blocks(), 0);
+
+        let done = managers[1].advance_transfers(25.0 / 900.0).unwrap();
+        assert_eq!(done.hbm.get("original"), None);
+        assert_eq!(done.hbm["extension"], 4);
+        managers[1].publish_transferred_blocks(&mut extension, 4);
+        assert_eq!(managers[1].peek_prefix_cache(&extension).hbm_tokens, 4);
+        assert_eq!(managers[0].num_free_blocks(), 1);
+
+        let done = managers[1].advance_transfers(1.0).unwrap();
+        assert_eq!(done.hbm["original"], 3);
+        managers[1].publish_transferred_blocks(&mut original, 3);
+        assert_eq!(managers[0].num_free_blocks(), 4);
+        let mut replacement = request("replacement", &[5, 6, 7, 8]);
+        managers[0].allocate_blocks(&mut replacement, 4).unwrap();
+    }
+
+    #[test]
+    fn partial_prefill_releases_its_own_copy_after_a_peer_promotion_fails() {
+        let (graph, mut managers) = peer_managers_with_block_size(2, 2, 2, true, 16);
+        let make = |id: &str| {
+            let mut request = Request::new(id.into(), 0, 0.0, 17, 1);
+            request.prompt_block_hashes = vec![1];
+            request
+        };
+        let mut source = make("source");
+        managers[0].allocate_blocks(&mut source, 16).unwrap();
+        let mut running = make("running");
+        managers[1].allocate_blocks(&mut running, 8).unwrap();
+        running.num_computed_tokens = 8;
+        assert_eq!(managers[1].peek_prefix_cache(&running).hbm_tokens, 0);
+        let mut fetch = make("fetch");
+        start_peer_fetch(&mut managers[1], &mut fetch, 0.0);
+        managers[1].allocate_blocks(&mut running, 8).unwrap();
+
+        graph.lock().unwrap().retire_worker(0);
+        let done = managers[1].advance_transfers(1.0).unwrap();
+        assert_eq!(done.hbm["fetch"], 0);
+        managers[1].publish_transferred_blocks(&mut fetch, 0);
+        fetch.num_cached_tokens = 0;
+        managers[1].allocate_blocks(&mut fetch, 16).unwrap();
+        managers[1].free_request(&mut running);
+        assert_eq!(managers[1].num_free_blocks(), 1);
+
+        let mut replacement = make("replacement");
+        replacement.prompt_block_hashes = vec![9];
+        managers[1].allocate_blocks(&mut replacement, 16).unwrap();
+        assert_eq!(managers[1].peek_prefix_cache(&fetch).hbm_tokens, 16);
+        managers[1].free_request(&mut fetch);
+        assert_eq!(managers[1].num_free_blocks(), 1);
+    }
+
     #[test]
     fn an_unpinned_evicted_source_partially_lands_and_recomputes() {
         let (graph, mut managers) = peer_managers(2, 2, 2, false);
@@ -3417,6 +3518,7 @@ bandwidth = 900
         // Reusing the first block splits the in-flight source's radix node;
         // allocating the divergent tail then evicts only its second block.
         let mut replacement = request("replacement", &[1, 9]);
+        replacement.num_cached_tokens = 1;
         managers[0]
             .allocate_blocks(&mut replacement, 2)
             .expect("unpinned source is evictable while the fetch is in flight");

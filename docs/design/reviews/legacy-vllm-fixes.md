@@ -122,3 +122,19 @@ Round 2 replaces `DupSet`, ghosts and stamp substitution with physical copy reco
 Legacy scheduling passes the scheduled frontier separately from lookahead reservation and caps publication at the known sequence length (A4). A NIC capacity change settles elapsed transfers before applying the new divisor to NIC-seconds.
 
 Five Rust regressions cover the original scenarios. The two duplicate LRU cases also run through the PP event gate, with explicit expected starting offsets. The Python reference already releases physical blocks in reverse order and retains the first surviving copy in publication order.
+
+## 9. Round 3 — tiered promotion ownership
+
+- Peer fetches remember the physical source copies selected at submission. If a source generation changes before completion, only the prefix whose selected copies survive can land. A surviving duplicate cannot substitute for a recycled copy.
+- Each transfer owns its source pins. Peer pins carry copy IDs and store source pins carry a pin ID that survives radix splits and merges. An extension can consume an earlier transfer's destination landing tags while the earlier transfer retains and releases its own pins.
+- Requests hold copy IDs for both resident and reserved blocks. A reservation keeps its ID on publication. A running request that fills a private block beside a pending landing publishes its own copy, and release walks the request's copies in reverse token order.
+
+Three Rust regressions exercise an unpinned fetch after recycling its source, a one-block extension that drains before the three-block original fetch, and a P=1 prefill that releases its copy after a failed peer fetch recomputes the same hash.
+
+The existing split-node partial-landing test now takes a cache hit on the first block before allocating a divergent suffix. This keeps the selected first source copy held while the second is recycled, so the test still checks a one-block landing.
+
+The final tree passed 132 KV-cache tests, 16 PP scheduler tests, the promotion-cancellation test, and all 28 engine-seam tests. All five fixed-topology fingerprints matched exactly.
+
+The full-suite burst (`1b1a885a9901444c9c473639a2bd4a60`) ran before the split-node test setup was corrected. Rust stopped at that test after 489 passes, before the golden comparison. Python reported 930 passes and 13 skips.
+
+The PP event gate (`6b8a1744ef144f8c8cea726220d05c64`) matched all 106 case traces across both timing modes. Its 55 Python reference tests passed. The gate used a snapshot taken before the final tiered lookup and pin cleanup changes. The SpotLab golden comparison and standalone PP1 reference check remain outstanding.

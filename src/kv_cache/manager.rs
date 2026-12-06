@@ -66,7 +66,59 @@ struct PromotionSources {
     /// Absolute end of the blocks actually reserved as a destination landing.
     reserved_blocks: u32,
     ranges: Vec<TierSourceRange>,
+    hashes: Vec<u64>,
+    peer_copies: HashMap<(WorkerId, u64), u64>,
     source_versions: Vec<(TierSource, u64)>,
+}
+
+impl PromotionSources {
+    fn surviving_prefix(&self, radix: &Radix) -> u32 {
+        let path = radix.resolve(&self.hashes);
+        let mut survived = 0;
+        for range in &self.ranges {
+            let count = match range.source {
+                TierSource::PeerHbm(worker) => {
+                    self.hashes[range.start as usize..range.end as usize]
+                        .iter()
+                        .take_while(|&&hash| {
+                            self.peer_copies
+                                .get(&(worker, hash))
+                                .is_some_and(|&id| radix.has_copy(worker, hash, id))
+                        })
+                        .count() as u32
+                }
+                TierSource::Store(_) => {
+                    let mut count = 0;
+                    let mut offset = 0;
+                    for seg in &path.segs {
+                        let start = range.start.saturating_sub(offset);
+                        let end = range.end.saturating_sub(offset).min(seg.len);
+                        if start < end {
+                            let present = radix.source_prefix(
+                                range.source,
+                                Span {
+                                    node: seg.node,
+                                    start,
+                                    end,
+                                },
+                            );
+                            count += present;
+                            if present < end - start {
+                                break;
+                            }
+                        }
+                        offset += seg.len;
+                    }
+                    count
+                }
+            };
+            survived += count;
+            if count < range.end - range.start {
+                break;
+            }
+        }
+        survived
+    }
 }
 
 struct PromotionGroup {
@@ -823,7 +875,7 @@ impl KVCacheManager {
 
         let mut r = self.radix.lock().unwrap();
         if anon_freed > 0 {
-            r.release(self.worker, &Path::default(), 0, anon_freed);
+            r.release_anonymous(self.worker, anon_freed);
         }
         if in_path_target > 0 {
             let hashes = &request.prompt_block_hashes[..in_path_target as usize];
@@ -887,7 +939,7 @@ impl KVCacheManager {
         let content_added = content_target.saturating_sub(held_total);
         request.kv_blocks.extend(content_added);
         request.kv_private = private;
-        request.kv_extras.extend_from_slice(&got.extras);
+        request.kv_copies.extend(got.copies);
         request.aux_blocks.extend(aux_new);
         self.bytes_written += got.fresh_blocks as u64 * self.bytes_per_block;
         self.bytes_touched += (got.fresh_blocks + got.hits_on_free) as u64 * self.bytes_per_block;
@@ -913,41 +965,46 @@ impl KVCacheManager {
     /// A completed transfer's blocks (the first `cached_blocks` content
     /// blocks of `request`) landed in HBM: subsequent lookups see them as
     /// resident.
-    pub fn publish_transferred_blocks(&mut self, request: &mut Request, cached_blocks: usize) {
+    pub fn publish_transferred_blocks(
+        &mut self,
+        request: &mut Request,
+        cached_blocks: usize,
+    ) -> usize {
         if !self.enable_prefix_caching || request.kv_blocks.is_empty() {
-            return;
+            return cached_blocks;
         }
-        let reserved = request
-            .kv_blocks
-            .len()
-            .min(request.prompt_block_hashes.len());
-        let landed = cached_blocks.min(reserved);
+        let reserved = request.kv_copies.len();
+        let anonymous = request.kv_blocks.len() - reserved;
         let mut r = self.radix.lock().unwrap();
         if !Self::rebuild_request_path(&r, request, reserved as u32) {
             request.kv_path = r.resolve(&request.prompt_block_hashes[..reserved]);
         }
-        let made_resident = r.landed_partial(
+        let (made_resident, landed) = r.landed_partial(
             self.worker,
             &request.kv_path,
             &request.request_id,
-            reserved as u32,
-            landed as u32,
+            &request.kv_copies,
+            cached_blocks.min(reserved) as u32,
         );
         if let Some(events) = self.kv_events.as_mut() {
             record_stored(request, &made_resident, events);
         }
-        let spans = path_spans(&request.kv_path, landed as u32);
+        let spans = path_spans(&request.kv_path, landed);
+        r.release_anonymous(self.worker, anonymous as u32);
         drop(r);
-        request.kv_blocks.truncate(landed as u32);
+        request.kv_blocks.truncate(landed);
+        request.kv_copies.truncate(landed as usize);
+        request.kv_private = 0;
         request.kv_leaf = spans.last().map(|span| KvLeaf {
             node: span.node,
-            blocks: landed as u32,
+            blocks: landed,
         });
         if let Some((g, w)) = &self.memory {
             g.lock()
                 .unwrap()
                 .promoted_batch(*w, &request.request_id, &spans);
         }
+        landed as usize
     }
 
     /// Release everything `request` holds (preemption, completion or a
@@ -957,10 +1014,10 @@ impl KVCacheManager {
     pub fn free_request(&mut self, request: &mut Request) {
         let (in_path, anon) = self.content_hold_of(request);
         let aux = request.aux_blocks.len() as u32;
-        let extras = std::mem::take(&mut request.kv_extras);
+        let copies = std::mem::take(&mut request.kv_copies);
         request.kv_blocks.clear();
         request.aux_blocks.clear();
-        if in_path + anon + aux == 0 && extras.is_empty() {
+        if in_path + anon + aux == 0 && copies.is_empty() {
             request.kv_leaf = None;
             request.kv_private = 0;
             return;
@@ -974,7 +1031,7 @@ impl KVCacheManager {
             request.kv_path.segs.clear();
             request.kv_path.blocks = 0;
         }
-        r.release_owned(self.worker, &request.kv_path, in_path, anon + aux, &extras);
+        r.release_owned(self.worker, &request.kv_path, anon + aux, &copies);
         request.kv_leaf = None;
         request.kv_private = 0;
     }
@@ -1537,7 +1594,7 @@ impl KVCacheManager {
         &mut self,
         request_id: String,
         lookup: &PrefixCacheLookup,
-        _hashes: &[u64],
+        hashes: &[u64],
         current_time: f64,
     ) {
         let mut active_transfers = 0u32;
@@ -1612,7 +1669,7 @@ impl KVCacheManager {
         }
         if active_transfers > 0 {
             let mut cursor = base_blocks;
-            let ranges = lookup
+            let ranges: Vec<_> = lookup
                 .tier_spans
                 .iter()
                 .filter_map(|item| {
@@ -1625,6 +1682,28 @@ impl KVCacheManager {
                     })
                 })
                 .collect();
+            let hashes = hashes[..reserved_blocks as usize].to_vec();
+            let peer_copies = {
+                let radix = self.radix.lock().unwrap();
+                ranges
+                    .iter()
+                    .flat_map(|range| {
+                        let radix = &radix;
+                        let peer = match range.source {
+                            TierSource::PeerHbm(worker) => Some(worker),
+                            TierSource::Store(_) => None,
+                        };
+                        hashes[range.start as usize..range.end as usize]
+                            .iter()
+                            .filter_map(move |&hash| {
+                                let worker = peer?;
+                                radix
+                                    .first_copy(worker, hash)
+                                    .map(|id| ((worker, hash), id))
+                            })
+                    })
+                    .collect()
+            };
             self.leader_active_tiers
                 .insert(request_id.clone(), active_transfers);
             self.leader_sources.insert(
@@ -1634,6 +1713,8 @@ impl KVCacheManager {
                     expected_blocks: lookup_blocks,
                     reserved_blocks,
                     ranges,
+                    hashes,
+                    peer_copies,
                     source_versions,
                 },
             );
@@ -1694,34 +1775,32 @@ impl KVCacheManager {
                 if *active == 0 {
                     self.leader_active_tiers.remove(&leader);
                     self.leader_transfer_ids.remove(&leader);
-                    let landed = self
-                        .leader_sources
-                        .remove(&leader)
-                        .map(|sources| {
-                            let source_blocks =
-                                sources.reserved_blocks.saturating_sub(sources.base_blocks);
-                            let survived = {
-                                let r = self.radix.lock().unwrap();
-                                if sources
-                                    .source_versions
-                                    .iter()
-                                    .all(|&(source, version)| r.source_version(source) == version)
-                                {
-                                    source_blocks
-                                } else {
-                                    r.source_landing_prefix(self.worker, &leader, &sources.ranges)
+                    let landed =
+                        self.leader_sources
+                            .remove(&leader)
+                            .map(|sources| {
+                                let source_blocks =
+                                    sources.reserved_blocks.saturating_sub(sources.base_blocks);
+                                let survived = {
+                                    let r = self.radix.lock().unwrap();
+                                    if sources.source_versions.iter().all(|&(source, version)| {
+                                        r.source_version(source) == version
+                                    }) {
+                                        source_blocks
+                                    } else {
+                                        sources.surviving_prefix(&r)
+                                    }
+                                };
+                                let missing = source_blocks.saturating_sub(survived);
+                                let landed = sources.expected_blocks.saturating_sub(missing);
+                                let mut g = self.memory.as_ref().unwrap().0.lock().unwrap();
+                                g.settle_source_pins();
+                                if missing > 0 {
+                                    g.record_partial_landing();
                                 }
-                            };
-                            let missing = source_blocks.saturating_sub(survived);
-                            let landed = sources.expected_blocks.saturating_sub(missing);
-                            let mut g = self.memory.as_ref().unwrap().0.lock().unwrap();
-                            g.settle_source_pins();
-                            if missing > 0 {
-                                g.record_partial_landing();
-                            }
-                            landed
-                        })
-                        .unwrap_or(0);
+                                landed
+                            })
+                            .unwrap_or(0);
                     if let Some(joiners) = self.leader_joiners.remove(&leader) {
                         for joiner in joiners {
                             self.joiner_to_leader.remove(&joiner);
@@ -2402,7 +2481,7 @@ mod landing_tests {
         run_chunk(&mut m, &mut b, 0, 8);
         run_chunk(&mut m, &mut a, 0, 16);
         run_chunk(&mut m, &mut b, 8, 24);
-        assert_eq!(b.kv_extras.len(), 1);
+        assert_ne!(a.kv_copies[0], b.kv_copies[0]);
         m.free_request(&mut b);
 
         let mut unrelated = hashed_request("U", &[3], 16);

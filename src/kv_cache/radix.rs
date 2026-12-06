@@ -66,7 +66,7 @@ struct Landing {
 struct HbmState {
     /// Published positions. Eviction can leave holes within the node.
     resident: BTreeSet<u32>,
-    /// Request ends, used to count references to a landing when it publishes.
+    /// Request ends, used to maintain paths during radix compaction.
     refs: BTreeMap<u32, u32>,
     /// Ranges reserved for promotions in flight.
     landing: Vec<Landing>,
@@ -90,13 +90,9 @@ impl HbmState {
         end
     }
 
-    /// The landing range starting exactly at `resident`, if any.
+    /// The landing range covering the first nonresident position, if any.
     fn landing_at(&self, at: u32) -> Option<&Landing> {
-        self.landing.iter().find(|l| l.start == at)
-    }
-
-    fn landing_covers(&self, pos: u32) -> bool {
-        self.landing.iter().any(|l| l.start <= pos && pos < l.end)
+        self.landing.iter().find(|l| l.start <= at && at < l.end)
     }
 
     fn remove_ref(&mut self, end: u32) {
@@ -212,6 +208,7 @@ struct WorkerMeta {
     state_blocks: u32,
     cached: FxHashMap<u64, CachedBlock>,
     next_copy: u64,
+    landing_copies: FxHashMap<u64, BlockCopy>,
 }
 
 #[derive(Debug)]
@@ -258,7 +255,8 @@ struct StoreMeta {
     /// Exact source spans protected by in-flight promotions. A pinned
     /// store range is skipped wholesale by eviction; this can temporarily
     /// leave the store over capacity until the reader drains.
-    pins: BTreeMap<(NodeId, u32, u32), u32>,
+    pins: BTreeMap<(NodeId, u32, u32, u64), u32>,
+    next_pin: u64,
     /// Total blocks protected by `pins`. Tracked alongside the pin map so
     /// stage admission can ask how much room a store has left without
     /// touching the LRU. A conservative sum of protected spans (overlapping
@@ -371,8 +369,8 @@ pub struct Acquired {
     pub fresh_blocks: u32,
     /// Free-but-cached blocks pulled back into use.
     pub hits_on_free: u32,
-    /// SPOTLAB (A4): ids of the duplicate copies this request now holds.
-    pub extras: Vec<(u64, u64)>,
+    /// Physical copy IDs in request order, including reserved landings.
+    pub copies: Vec<u64>,
 }
 
 /// A region a store evicted or expired.
@@ -503,6 +501,7 @@ impl Radix {
             state_blocks: 0,
             cached: FxHashMap::default(),
             next_copy: 1,
+            landing_copies: FxHashMap::default(),
         });
     }
 
@@ -567,6 +566,7 @@ impl Radix {
         m.state_order.clear();
         m.state_blocks = 0;
         m.cached.clear();
+        m.landing_copies.clear();
         m.source_version = m.source_version.wrapping_add(1);
         self.landing_nodes.retain(|(worker, _), _| *worker != w);
         for node in touched {
@@ -584,6 +584,7 @@ impl Radix {
             seq: 0,
             eviction,
             pins: BTreeMap::new(),
+            next_pin: 1,
             pinned_blocks: 0,
             source_version: 0,
         });
@@ -628,16 +629,17 @@ impl Radix {
         m.unused + m.order.len() as u32 + m.state_blocks
     }
 
-    fn hold_first_copy(&mut self, w: WorkerId, hash: u64) {
+    fn hold_first_copy(&mut self, w: WorkerId, hash: u64) -> u64 {
         let m = self.wm(w);
         let copy = &mut m.cached.get_mut(&hash).expect("resident block").copies[0];
         if let Some((key, seq)) = copy.free.take() {
             m.order.remove(&(key, seq, hash, copy.id));
         }
         copy.refs += 1;
+        copy.id
     }
 
-    fn release_copy(&mut self, w: WorkerId, hash: u64, id: Option<u64>) {
+    fn release_copy(&mut self, w: WorkerId, hash: u64, id: u64) {
         let (node, pos) = {
             let block = &self.w(w).cached[&hash];
             (block.node, block.pos)
@@ -649,13 +651,10 @@ impl Radix {
         };
         let m = self.wm(w);
         let copies = &mut m.cached.get_mut(&hash).unwrap().copies;
-        let copy = match id {
-            Some(id) => copies
-                .iter_mut()
-                .find(|copy| copy.id == id)
-                .expect("held copy"),
-            None => &mut copies[0],
-        };
+        let copy = copies
+            .iter_mut()
+            .find(|copy| copy.id == id)
+            .expect("held copy");
         copy.refs = copy.refs.checked_sub(1).expect("releasing a held copy");
         if copy.refs == 0 {
             m.seq += 1;
@@ -664,22 +663,27 @@ impl Radix {
         }
     }
 
-    fn publish_copy(&mut self, w: WorkerId, node: NodeId, pos: u32, refs: u32) -> (u64, bool) {
-        let hash = self.nodes[node as usize].hashes[pos as usize];
+    fn new_copy(&mut self, w: WorkerId) -> BlockCopy {
         let m = self.wm(w);
         let id = m.next_copy;
         m.next_copy += 1;
+        BlockCopy {
+            id,
+            refs: 1,
+            free: None,
+        }
+    }
+
+    fn publish_copy(&mut self, w: WorkerId, node: NodeId, pos: u32, copy: BlockCopy) -> bool {
+        let hash = self.nodes[node as usize].hashes[pos as usize];
+        let m = self.wm(w);
         let block = m.cached.entry(hash).or_insert_with(|| CachedBlock {
             node,
             pos,
             copies: Vec::new(),
         });
         let first = block.copies.is_empty();
-        block.copies.push(BlockCopy {
-            id,
-            refs,
-            free: None,
-        });
+        block.copies.push(copy);
         if first {
             self.nodes[node as usize]
                 .hbm
@@ -688,7 +692,7 @@ impl Radix {
                 .resident
                 .insert(pos);
         }
-        (id, first)
+        first
     }
 
     // ------------------------------------------------------------------
@@ -900,8 +904,8 @@ impl Radix {
             .max()
     }
 
-    /// Re-resolve source spans through the destination's stable landing tags.
-    /// Used to release pins after a tree split without retaining prompt hashes.
+    /// Resolve source spans for the slots owned by this transfer at submission.
+    /// Landing tags can move with radix splits or be consumed at publication.
     pub fn landing_source_spans(
         &self,
         w: WorkerId,
@@ -929,7 +933,8 @@ impl Radix {
                 let Some(&(absolute, span)) = landings.get(landing_index) else {
                     break;
                 };
-                if absolute > cursor {
+                cursor = cursor.max(absolute);
+                if cursor >= range.end {
                     break;
                 }
                 let offset = cursor - absolute;
@@ -946,56 +951,6 @@ impl Radix {
             }
         }
         out
-    }
-
-    /// Surviving prefix of the ordered sources for one landing. The lookup
-    /// stops at the first missing source block even if a later range remains.
-    pub fn source_landing_prefix(
-        &self,
-        w: WorkerId,
-        leader: &str,
-        ranges: &[TierSourceRange],
-    ) -> u32 {
-        let Some((from, upto)) = ranges
-            .first()
-            .zip(ranges.last())
-            .map(|(first, last)| (first.start, last.end))
-        else {
-            return 0;
-        };
-        let landings = self.landing_spans_between(w, leader, from, upto);
-        let mut landing_index = 0usize;
-        let mut survived = 0u32;
-        for range in ranges {
-            let mut cursor = range.start;
-            while cursor < range.end {
-                while landing_index < landings.len()
-                    && landings[landing_index].0 + landings[landing_index].1.len() <= cursor
-                {
-                    landing_index += 1;
-                }
-                let Some(&(absolute, span)) = landings.get(landing_index) else {
-                    return survived;
-                };
-                if absolute > cursor {
-                    return survived;
-                }
-                let offset = cursor - absolute;
-                let take = (span.len() - offset).min(range.end - cursor);
-                let source_span = Span {
-                    start: span.start + offset,
-                    end: span.start + offset + take,
-                    ..span
-                };
-                let count = self.source_prefix(range.source, source_span);
-                survived += count;
-                cursor += count;
-                if count < take {
-                    return survived;
-                }
-            }
-        }
-        survived
     }
 
     /// The path for `hashes`, inserting what is missing (splitting a node
@@ -1382,21 +1337,21 @@ impl Radix {
             let pins: Vec<_> = self.stores[s]
                 .pins
                 .iter()
-                .filter(|&(&(n, _, _), _)| n == node)
+                .filter(|&(&(n, _, _, _), _)| n == node)
                 .map(|(&key, &count)| (key, count))
                 .collect();
-            for ((_, start, end), count) in pins {
-                self.stores[s].pins.remove(&(node, start, end));
+            for ((_, start, end, id), count) in pins {
+                self.stores[s].pins.remove(&(node, start, end, id));
                 if start < k {
                     *self.stores[s]
                         .pins
-                        .entry((node, start, end.min(k)))
+                        .entry((node, start, end.min(k), id))
                         .or_insert(0) += count;
                 }
                 if end > k {
                     *self.stores[s]
                         .pins
-                        .entry((tail, start.saturating_sub(k), end - k))
+                        .entry((tail, start.saturating_sub(k), end - k, id))
                         .or_insert(0) += count;
                 }
             }
@@ -1575,14 +1530,14 @@ impl Radix {
             let pins: Vec<_> = self.stores[s]
                 .pins
                 .iter()
-                .filter(|&(&(n, _, _), _)| n == child)
+                .filter(|&(&(n, _, _, _), _)| n == child)
                 .map(|(&key, &count)| (key, count))
                 .collect();
-            for ((_, start, end), count) in pins {
-                self.stores[s].pins.remove(&(child, start, end));
+            for ((_, start, end, id), count) in pins {
+                self.stores[s].pins.remove(&(child, start, end, id));
                 *self.stores[s]
                     .pins
-                    .entry((node, k + start, k + end))
+                    .entry((node, k + start, k + end, id))
                     .or_insert(0) += count;
             }
         }
@@ -1665,9 +1620,6 @@ impl Radix {
                                 let s2 = path.segs[i];
                                 let n2 = &self.nodes[s2.node as usize];
                                 let Some(h2) = n2.hbm.get(&w) else { break };
-                                if h2.resident.contains(&0) {
-                                    break;
-                                }
                                 let Some(l2) = h2.landing_at(0) else { break };
                                 if l2.leader != l.leader {
                                     break;
@@ -1825,18 +1777,39 @@ impl Radix {
         }
     }
 
-    /// Protect a promotion source until its flow drains.
-    pub fn pin_source(&mut self, source: TierSource, span: Span) {
-        match source {
-            TierSource::PeerHbm(w) => self.pin_hbm_source(w, span),
-            TierSource::Store(s) => {
-                *self.stores[s]
-                    .pins
-                    .entry((span.node, span.start, span.end))
-                    .or_insert(0) += 1;
-                self.stores[s].pinned_blocks += span.len();
-            }
+    pub(crate) fn pin_store_span(&mut self, store: StoreId, span: Span) {
+        let store = &mut self.stores[store];
+        *store
+            .pins
+            .entry((span.node, span.start, span.end, 0))
+            .or_insert(0) += 1;
+        store.pinned_blocks += span.len();
+    }
+
+    /// A transfer owns these pins even if another request consumes
+    /// its landing tags. Radix splits and merges preserve the pin ID.
+    pub(crate) fn pin_store_promotion(&mut self, store: StoreId, spans: &[Span]) -> u64 {
+        let store = &mut self.stores[store];
+        let id = store.next_pin;
+        store.next_pin += 1;
+        for span in spans {
+            *store
+                .pins
+                .entry((span.node, span.start, span.end, id))
+                .or_insert(0) += 1;
+            store.pinned_blocks += span.len();
         }
+        id
+    }
+
+    pub(crate) fn unpin_store_promotion(&mut self, store: StoreId, id: u64) {
+        let store = &mut self.stores[store];
+        store.pins.retain(|&(_, start, end, pin), &mut count| {
+            if pin == id {
+                store.pinned_blocks -= (end - start) * count;
+            }
+            pin != id
+        });
     }
 
     /// Whether an in-flight reader currently protects any of `span` in a
@@ -1845,26 +1818,15 @@ impl Radix {
         self.store_range_pinned(s, span.node, span.start, span.end)
     }
 
-    /// Release a source pin. Store pins can have left their store
-    /// temporarily over capacity; return the evictions now unblocked.
-    pub fn unpin_source(&mut self, source: TierSource, span: Span) -> Vec<TierEvicted> {
-        match source {
-            TierSource::PeerHbm(w) => {
-                self.unpin_hbm_source(w, span);
-                Vec::new()
+    pub(crate) fn unpin_store_span(&mut self, store: StoreId, span: Span) {
+        let store = &mut self.stores[store];
+        let key = (span.node, span.start, span.end, 0);
+        if let Some(count) = store.pins.get_mut(&key) {
+            *count -= 1;
+            if *count == 0 {
+                store.pins.remove(&key);
             }
-            TierSource::Store(s) => {
-                let key = (span.node, span.start, span.end);
-                if let Some(n) = self.stores[s].pins.get_mut(&key) {
-                    *n -= 1;
-                    if *n == 0 {
-                        self.stores[s].pins.remove(&key);
-                    }
-                    self.stores[s].pinned_blocks =
-                        self.stores[s].pinned_blocks.saturating_sub(span.len());
-                }
-                Vec::new()
-            }
+            store.pinned_blocks -= span.len();
         }
     }
 
@@ -1872,23 +1834,38 @@ impl Radix {
         self.store_trim_capacity(store)
     }
 
-    fn pin_hbm_source(&mut self, w: WorkerId, span: Span) {
+    pub(crate) fn first_copy(&self, w: WorkerId, hash: u64) -> Option<u64> {
+        self.w(w).cached.get(&hash).map(|block| block.copies[0].id)
+    }
+
+    pub(crate) fn has_copy(&self, w: WorkerId, hash: u64, id: u64) -> bool {
+        self.w(w)
+            .cached
+            .get(&hash)
+            .is_some_and(|block| block.copies.iter().any(|copy| copy.id == id))
+    }
+
+    pub(crate) fn pin_peer_source(
+        &mut self,
+        w: WorkerId,
+        span: Span,
+        copies: &mut Vec<(u64, u64)>,
+    ) {
         for pos in span.start..span.end {
             let hash = self.nodes[span.node as usize].hashes[pos as usize];
-            self.hold_first_copy(w, hash);
+            copies.push((hash, self.hold_first_copy(w, hash)));
         }
         self.wm(w).fetch_pins += span.len();
     }
 
-    fn unpin_hbm_source(&mut self, w: WorkerId, span: Span) {
+    pub(crate) fn unpin_peer_source(&mut self, w: WorkerId, copies: &[(u64, u64)]) {
         if self.w(w).total == 0 {
             return;
         }
-        for pos in (span.start..span.end).rev() {
-            let hash = self.nodes[span.node as usize].hashes[pos as usize];
-            self.release_copy(w, hash, None);
+        for &(hash, id) in copies.iter().rev() {
+            self.release_copy(w, hash, id);
         }
-        self.wm(w).fetch_pins -= span.len();
+        self.wm(w).fetch_pins -= copies.len() as u32;
     }
 
     /// Record an allocation attempt that could have recycled blocks but is
@@ -1936,7 +1913,7 @@ impl Radix {
                     } else {
                         hits_on_free += u32::from(block.copies[0].refs == 0);
                     }
-                } else if !node.hbm.get(&w).is_some_and(|h| h.landing_covers(pos)) {
+                } else if acc + pos >= own_from || !self.w(w).landing_copies.contains_key(&hash) {
                     fresh += 1;
                 }
             }
@@ -2003,12 +1980,20 @@ impl Radix {
             for pos in a..b {
                 let node = &self.nodes[seg.node as usize];
                 let hash = node.hashes[pos as usize];
-                let resident = self.w(w).cached.contains_key(&hash);
-                if resident && acc + pos < own_from {
-                    self.hold_first_copy(w, hash);
+                if self.w(w).cached.contains_key(&hash) && acc + pos < own_from {
+                    out.copies.push(self.hold_first_copy(w, hash));
                     Self::extend_span(&mut hit_spans, seg.node, pos);
-                } else if resident || !node.hbm.get(&w).is_some_and(|h| h.landing_covers(pos)) {
-                    pending.push((seg.node, pos, resident));
+                } else if let Some(copy) = self
+                    .wm(w)
+                    .landing_copies
+                    .get_mut(&hash)
+                    .filter(|_| acc + pos < own_from)
+                {
+                    copy.refs += 1;
+                    out.copies.push(copy.id);
+                } else {
+                    pending.push((out.copies.len(), seg.node, pos));
+                    out.copies.push(0);
                 }
             }
             if a < b {
@@ -2028,22 +2013,21 @@ impl Radix {
         // Protect all hits before taking free slots. Publish the new copies
         // after eviction, even if a recycled slot held the same hash.
         out.evicted = self.take_free(w, fresh);
-        if publish {
-            for (node, pos, duplicate) in pending {
-                let (id, first) = self.publish_copy(w, node, pos, 1);
-                if duplicate {
-                    let hash = self.nodes[node as usize].hashes[pos as usize];
-                    out.extras.push((hash, id));
-                }
-                if first {
+        let mut spans = Vec::new();
+        for (index, node, pos) in pending {
+            let copy = self.new_copy(w);
+            out.copies[index] = copy.id;
+            if publish {
+                if self.publish_copy(w, node, pos, copy) {
                     Self::extend_span(&mut out.produced, node, pos);
                 }
-            }
-        } else {
-            let mut spans = Vec::new();
-            for (node, pos, _) in pending {
+            } else {
+                let hash = self.nodes[node as usize].hashes[pos as usize];
+                self.wm(w).landing_copies.insert(hash, copy);
                 Self::extend_span(&mut spans, node, pos);
             }
+        }
+        if !publish {
             let leader = leader.unwrap_or("");
             for span in spans {
                 self.nodes[span.node as usize]
@@ -2201,141 +2185,172 @@ impl Radix {
         out
     }
 
-    pub fn release(&mut self, w: WorkerId, path: &Path, held: u32, anon: u32) {
-        self.release_owned(w, path, held, anon, &[]);
+    pub fn release_anonymous(&mut self, w: WorkerId, count: u32) {
+        self.wm(w).unused += count;
     }
 
-    /// Release each request block in reverse token order, including any
-    /// independently computed copies interleaved with shared copies. An
-    /// implicit first copy stays first while held. Independently computed
-    /// copies are addressed by ID because the first copy may be evicted.
-    pub fn release_owned(
-        &mut self,
-        w: WorkerId,
-        path: &Path,
-        held: u32,
-        anon: u32,
-        extras: &[(u64, u64)],
-    ) {
-        self.wm(w).unused += anon;
-        let mut extras = extras.iter().rev().peekable();
+    #[cfg(test)]
+    fn release(&mut self, w: WorkerId, path: &Path, held: u32, anon: u32) {
+        let copies: Vec<_> = path
+            .segs
+            .iter()
+            .flat_map(|seg| self.nodes[seg.node as usize].hashes[..seg.len as usize].iter())
+            .take(held as usize)
+            .map(|&hash| self.first_copy(w, hash).unwrap())
+            .collect();
+        self.release_owned(w, path, anon, &copies);
+    }
+
+    pub fn release_owned(&mut self, w: WorkerId, path: &Path, anon: u32, copies: &[u64]) {
+        self.release_anonymous(w, anon);
+        self.release_suffix(w, path, copies, 0);
+    }
+
+    /// Release in reverse request order. A failed landing may already have
+    /// discarded the reservation, including references from other waiters.
+    fn release_suffix(&mut self, w: WorkerId, path: &Path, copies: &[u64], keep: u32) {
         let mut acc = path.blocks;
         for seg in path.segs.iter().rev() {
             acc -= seg.len;
-            let end = held.saturating_sub(acc).min(seg.len);
-            if end == 0 {
+            let end = (copies.len() as u32).saturating_sub(acc).min(seg.len);
+            let start = keep.saturating_sub(acc);
+            if start >= end {
                 continue;
             }
-            for pos in (0..end).rev() {
+            for pos in (start..end).rev() {
                 let hash = self.nodes[seg.node as usize].hashes[pos as usize];
-                let id = extras.next_if(|&&(h, _)| h == hash).map(|&(_, id)| id);
-                if self.w(w).cached.contains_key(&hash) {
+                let id = copies[(acc + pos) as usize];
+                if self.has_copy(w, hash, id) {
                     self.release_copy(w, hash, id);
+                } else if let Some(copy) = self
+                    .wm(w)
+                    .landing_copies
+                    .get_mut(&hash)
+                    .filter(|copy| copy.id == id)
+                {
+                    copy.refs = copy.refs.checked_sub(1).expect("releasing a held landing");
                 }
             }
-            self.nodes[seg.node as usize]
-                .hbm
-                .entry(w)
-                .or_default()
-                .remove_ref(end);
+            let h = self.nodes[seg.node as usize].hbm.entry(w).or_default();
+            h.remove_ref(end);
+            if start > 0 {
+                *h.refs.entry(start).or_insert(0) += 1;
+            }
         }
-        debug_assert!(
-            extras.next().is_none(),
-            "every duplicate belongs to the held path"
-        );
     }
 
-    /// Landing blocks `[from, upto)` of `path` for `leader` arrived in
-    /// worker `w`'s HBM: they are resident now. Returns the regions that
-    /// became resident, in path order.
-    pub fn landed(&mut self, w: WorkerId, path: &Path, upto: u32) -> Vec<Span> {
-        let mut made_resident = Vec::new();
-        let mut acc = 0u32;
+    /// Remove the landing tags for the selected physical copies and return
+    /// their slots. A request can hold a resident copy beside a landing for
+    /// the same hash, or share a landing started by an earlier transfer.
+    fn take_landings(
+        &mut self,
+        w: WorkerId,
+        path: &Path,
+        copies: &[u64],
+        from: u32,
+        upto: u32,
+        leader: Option<&str>,
+    ) -> Vec<(NodeId, u32, BlockCopy)> {
+        let mut removed = Vec::new();
+        let mut offset = 0;
         for seg in &path.segs {
-            if acc >= upto {
+            if offset >= upto {
                 break;
             }
-            let b = (upto - acc).min(seg.len);
-            let Some(h) = self.nodes[seg.node as usize].hbm.get_mut(&w) else {
-                acc += seg.len;
-                continue;
-            };
-            let mut arrived = Vec::new();
-            h.landing.retain_mut(|l| {
-                for pos in l.start..l.end.min(b) {
-                    let refs = h.refs.range(pos + 1..).map(|(_, count)| count).sum::<u32>();
-                    arrived.push((pos, refs));
+            let start = from.saturating_sub(offset);
+            let end = (upto - offset).min(seg.len);
+            let node = &mut self.nodes[seg.node as usize];
+            let worker = self.workers[w].as_mut().unwrap();
+            if let Some(h) = node.hbm.get_mut(&w).filter(|h| !h.landing.is_empty()) {
+                let mut remaining = Vec::new();
+                for mut landing in h.landing.drain(..) {
+                    let mut keep = landing.start;
+                    if leader.is_none_or(|leader| leader == landing.leader) {
+                        for pos in landing.start.max(start)..landing.end.min(end) {
+                            let hash = node.hashes[pos as usize];
+                            if worker.landing_copies[&hash].id == copies[(offset + pos) as usize] {
+                                if keep < pos {
+                                    remaining.push(Landing {
+                                        start: keep,
+                                        end: pos,
+                                        leader: landing.leader.clone(),
+                                    });
+                                }
+                                removed.push((
+                                    seg.node,
+                                    pos,
+                                    worker.landing_copies.remove(&hash).unwrap(),
+                                ));
+                                keep = pos + 1;
+                            }
+                        }
+                    }
+                    if keep < landing.end {
+                        landing.start = keep;
+                        remaining.push(landing);
+                    }
                 }
-                l.start = l.start.max(b);
-                l.start < l.end
-            });
-            for (pos, refs) in arrived {
-                let (id, _) = self.publish_copy(w, seg.node, pos, refs.max(1));
-                if refs == 0 {
-                    // A landing may finish after its request released it.
-                    let hash = self.nodes[seg.node as usize].hashes[pos as usize];
-                    self.release_copy(w, hash, Some(id));
-                }
-                Self::extend_span(&mut made_resident, seg.node, pos);
+                h.landing = remaining;
             }
-            acc += seg.len;
+            offset += seg.len;
+        }
+        removed
+    }
+
+    fn landed(&mut self, w: WorkerId, path: &Path, copies: &[u64], upto: u32) -> Vec<Span> {
+        let mut made_resident = Vec::new();
+        for (node, pos, mut copy) in self.take_landings(w, path, copies, 0, upto, None) {
+            let id = copy.id;
+            let unheld = copy.refs == 0;
+            copy.refs = copy.refs.max(1);
+            if self.publish_copy(w, node, pos, copy) {
+                Self::extend_span(&mut made_resident, node, pos);
+            }
+            if unheld {
+                let hash = self.nodes[node as usize].hashes[pos as usize];
+                self.release_copy(w, hash, id);
+            }
         }
         made_resident
     }
 
-    /// Complete a promotion whose reservation covered `reserved` blocks but
+    /// Complete a promotion whose reservation covered `copies` but
     /// whose source only survived through `upto`. The surviving prefix is
     /// landed; the suffix reservation and this request's references to it
     /// are released as blank capacity rather than publishing stale KV.
-    /// Returns the regions that became resident (see [`Self::landed`]).
+    /// Returns the regions that became resident and the usable prefix length.
     pub fn landed_partial(
         &mut self,
         w: WorkerId,
         path: &Path,
         leader: &str,
-        reserved: u32,
+        copies: &[u64],
         upto: u32,
-    ) -> Vec<Span> {
-        let reserved = reserved.min(path.blocks);
-        let upto = upto.min(reserved);
-        let made_resident = self.landed(w, path, upto);
-        if upto == reserved {
-            self.landing_nodes.remove(&(w, leader.to_string()));
-            return made_resident;
+    ) -> (Vec<Span>, u32) {
+        let reserved = copies.len() as u32;
+        let upto = path
+            .segs
+            .iter()
+            .flat_map(|seg| self.nodes[seg.node as usize].hashes[..seg.len as usize].iter())
+            .zip(copies)
+            .take(upto as usize)
+            .take_while(|&(&hash, &id)| {
+                self.has_copy(w, hash, id)
+                    || self
+                        .w(w)
+                        .landing_copies
+                        .get(&hash)
+                        .is_some_and(|copy| copy.id == id)
+            })
+            .count() as u32;
+        let made_resident = self.landed(w, path, copies, upto);
+        if upto < reserved {
+            self.release_suffix(w, path, copies, upto);
+            let returned = self.take_landings(w, path, copies, upto, reserved, Some(leader));
+            self.release_anonymous(w, returned.len() as u32);
         }
-        let mut returned = 0;
-        let mut acc = path.blocks;
-        for seg in path.segs.iter().rev() {
-            acc -= seg.len;
-            let old_end = reserved.saturating_sub(acc).min(seg.len);
-            let new_end = upto.saturating_sub(acc).min(seg.len);
-            if new_end == old_end {
-                continue;
-            }
-            for pos in (new_end..old_end).rev() {
-                let hash = self.nodes[seg.node as usize].hashes[pos as usize];
-                if self.w(w).cached.contains_key(&hash) {
-                    self.release_copy(w, hash, None);
-                }
-            }
-            if let Some(h) = self.nodes[seg.node as usize].hbm.get_mut(&w) {
-                h.remove_ref(old_end);
-                if new_end > 0 {
-                    *h.refs.entry(new_end).or_insert(0) += 1;
-                }
-                h.landing.retain(|l| {
-                    if l.leader == leader && l.start >= new_end && l.start < old_end {
-                        returned += l.end - l.start;
-                        false
-                    } else {
-                        true
-                    }
-                });
-            }
-        }
-        self.wm(w).unused += returned;
         self.landing_nodes.remove(&(w, leader.to_string()));
-        made_resident
+        (made_resident, upto)
     }
 
     /// Whether worker `w` has a landing range for `leader` on `path`.
@@ -2610,8 +2625,8 @@ impl Radix {
     fn store_range_pinned(&self, s: StoreId, node: NodeId, start: u32, end: u32) -> bool {
         self.stores[s]
             .pins
-            .range((node, 0, 0)..(node, end, 0))
-            .any(|(&(_, _, b), &count)| count > 0 && start < b)
+            .range((node, 0, 0, 0)..(node, end, 0, 0))
+            .any(|(&(_, _, b, _), &count)| count > 0 && start < b)
     }
 
     /// Evict until `s` meets its capacity, skipping every range protected by
@@ -3331,7 +3346,8 @@ mod tests {
 
         let span = r.span_of_hash(1).unwrap();
         let source = TierSource::PeerHbm(0);
-        r.pin_source(source, span);
+        let mut pins = Vec::new();
+        r.pin_peer_source(0, span, &mut pins);
         r.release(0, &x, 1, 0); // A cancels; B owns its independent copy.
         r.release(0, &z, 1, 0);
         assert_eq!(r.free_blocks(0), 1);
@@ -3341,12 +3357,12 @@ mod tests {
         assert_eq!(r.w(0).cached[&1].copies[0].id, first_id);
         assert_eq!(r.source_prefix(source, span), 1);
 
-        r.unpin_source(source, span);
+        r.unpin_peer_source(0, &pins);
         let version = r.source_version(source);
         r.acquire(0, &Path::default(), 0, 0, 1, true, None, false)
             .unwrap();
         assert_ne!(r.source_version(source), version);
-        assert_eq!(r.w(0).cached[&1].copies[0].id, b.extras[0].1);
+        assert_eq!(r.w(0).cached[&1].copies[0].id, b.copies[0]);
     }
 
     #[test]
@@ -3363,7 +3379,7 @@ mod tests {
         r.acquire(0, &z, 0, 1, 0, true, None, false).unwrap();
         r.release(0, &x, 1, 0);
         r.release(0, &z, 1, 0);
-        r.release_owned(0, &x, 1, 0, &b.extras);
+        r.release_owned(0, &x, 0, &b.copies);
 
         assert_eq!(
             r.acquire(0, &x, 0, 1, 0, true, None, false)
@@ -3377,7 +3393,7 @@ mod tests {
         let copies = &r.w(0).cached[&1].copies;
         assert_eq!(copies.len(), 2);
         assert_eq!((copies[0].id, copies[0].refs), (first_id, 1));
-        assert_eq!(copies[1].id, b.extras[0].1);
+        assert_eq!(copies[1].id, b.copies[0]);
     }
 
     #[test]
@@ -3563,7 +3579,7 @@ mod tests {
         // A joiner sees the whole landing range even though it spans nodes.
         let lk2 = r.lookup(0, &[1, 2, 3, 4, 5]);
         assert_eq!((lk2.hbm, lk2.landing), (0, 4));
-        r.landed(0, &p, 4);
+        r.landed(0, &p, &got.copies, 4);
         let lk = r.lookup(0, &[1, 2, 3, 4]);
         assert_eq!((lk.hbm, lk.landing), (4, 0));
         assert_eq!(r.resident_prefix(0, &[1, 2, 3, 4]), 4);
@@ -3624,7 +3640,7 @@ mod tests {
         let lk = r.lookup(0, &[1, 2, 3]);
         assert_eq!((lk.hbm, lk.landing), (0, 2));
         assert_eq!(lk.leader.as_deref(), Some("L"));
-        r.landed(0, &a, 2);
+        r.landed(0, &a, &got.copies, 2);
         let lk = r.lookup(0, &[1, 2, 3]);
         assert_eq!((lk.hbm, lk.landing), (2, 0));
         assert!(r.free_blocks(0) == 2);

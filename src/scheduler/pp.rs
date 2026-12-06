@@ -648,7 +648,7 @@ mod tests {
         let mut a = s.running()[0].clone();
         assert_eq!((a.request_id.as_str(), a.kv_private), ("a", 1));
         a.lose_worker(0.5);
-        let reset = (a.kv_private, a.kv_extras.len());
+        let reset = (a.kv_private, a.kv_copies.len());
         // The replay on a fresh worker holds and returns exactly its blocks
         // (with a stale count its first allocation skips the path refs).
         let mut s2 = pp_scheduler(|c| c.max_num_batched_tokens = 64, 100);
@@ -703,7 +703,7 @@ mod tests {
         let b1 = form_submit(&mut s, 0.0);
         assert_eq!(shape(&b1), vec![("a", 10, 10), ("b", 10, 10)]);
         assert_eq!(s.kv_cache_manager().num_free_blocks(), 100 - 4);
-        assert_eq!(s.running()[1].kv_extras.len(), 1);
+        assert_ne!(s.running()[0].kv_copies[0], s.running()[1].kv_copies[0]);
         drain_serial(&mut s, 1.0);
         assert_eq!(s.kv_cache_manager().num_free_blocks(), 100);
     }
@@ -825,7 +825,7 @@ mod tests {
         assert_eq!(shape(&b0), vec![("a", 0, 10), ("b", 0, 10)]);
         let b1 = form_submit(&mut s, 0.0);
         assert_eq!(shape(&b1), vec![("a", 10, 6), ("b", 10, 6)]);
-        assert_eq!(s.running()[1].kv_extras.len(), 1, "b holds its own copy");
+        assert_ne!(s.running()[0].kv_copies[0], s.running()[1].kv_copies[0]);
         assert_eq!(s.kv_cache_manager().num_free_blocks(), 0);
         assert_eq!(s.pp_cancel_running("a"), Some(()));
         (s, vec![b0, b1])
@@ -878,7 +878,7 @@ mod tests {
         }
         form_submit(&mut s, 10.0);
         form_submit(&mut s, 10.0);
-        assert_eq!(s.running()[1].kv_extras.len(), 1);
+        assert_ne!(s.running()[0].kv_copies[0], s.running()[1].kv_copies[0]);
         let mut y17 = req("y17", 17, 1);
         y17.prompt_block_hashes = vec![7];
         assert_eq!(s.kv_cache_manager().peek_prefix_cache(&y17).hbm_tokens, 16);
