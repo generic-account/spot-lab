@@ -151,6 +151,37 @@ impl Scheduler {
             || self.pp.as_ref().is_some_and(|pp| pp.pending_free)
     }
 
+    /// Async V2 admission (vLLM input processor): a prompt of
+    /// `max_model_len` or more is refused.
+    pub(crate) fn pp_refuses_prompt(&self, r: &Request) -> bool {
+        self.pp.is_some()
+            && self.pp_is_async()
+            && self.config.max_model_len.is_some_and(|m| r.num_prompt_tokens >= m)
+    }
+
+    /// Positions `r` computes at most: under async V2 the length stop at
+    /// `max_model_len` bounds them at `max_model_len − 1`.
+    pub(crate) fn pp_context_positions(&self, r: &Request) -> u32 {
+        let planned = r.planned_positions();
+        match self.config.max_model_len {
+            Some(m) if self.pp.is_some() && self.pp_is_async() => planned.min(m.saturating_sub(1)),
+            _ => planned,
+        }
+    }
+
+    /// Async V2: vLLM `check_stop` (sched/utils.py:114-118) also ends a
+    /// request once prompt + output reaches `max_model_len` (LENGTH_CAPPED):
+    /// its target becomes the tokens it has.
+    fn pp_length_stop(config: &SchedulerConfig, r: &mut Request) {
+        if config
+            .max_model_len
+            .is_some_and(|m| r.num_prompt_tokens + r.num_output_tokens >= m)
+            && !r.is_finished()
+        {
+            r.target_output_tokens = r.num_output_tokens;
+        }
+    }
+
     /// Async V2: a finish or abort queues its id for the next schedule.
     fn pp_mark_freed(&mut self) {
         if self.pp_is_async() {
@@ -501,6 +532,9 @@ impl Scheduler {
                         a.placeholders = a.placeholders.saturating_sub(1);
                     }
                     r.num_output_tokens += 1;
+                    if asynch {
+                        Self::pp_length_stop(&self.config, r);
+                    }
                     r.resuming = false;
                     produced = 1;
                     out.tokens.push((e.request_id.clone(), 1));
@@ -538,6 +572,9 @@ impl Scheduler {
                     r.first_token_time = Some(now);
                 }
                 r.num_output_tokens += 1;
+                if asynch {
+                    Self::pp_length_stop(&self.config, r);
+                }
                 out.tokens.push((e.request_id.clone(), 1));
                 if r.is_finished() {
                     // Its blocks were freed at preemption.
@@ -1358,5 +1395,57 @@ mod tests {
 
     fn b_is_last(s: &Scheduler) -> bool {
         s.running().first().is_some_and(|r| r.num_computed_tokens >= 32)
+    }
+
+    #[test]
+    fn async_v2_stops_at_max_model_len_instead_of_stalling() {
+        // Codex re-review: max_model_len 32, prompt 31, 2-token trace. The
+        // clip leaves no row for a second token, so the request must finish
+        // at its first (vLLM check_stop, LENGTH_CAPPED), in both stop modes.
+        for stop in [None, Some(AsyncStop::MaxTokens)] {
+            let mut s = async_mml(stop, 100, 64, 32);
+            s.add_request(req("a", 31, 2));
+            let b1 = form_submit(&mut s, 0.0);
+            assert_eq!(shape(&b1), vec![("a", 0, 31)]);
+            assert!(!b1[0].needed);
+            for _ in 0..3 {
+                assert!(form_submit(&mut s, 0.0).is_empty());
+            }
+            let r = s.retire_pp_batch(&b1, 1.0);
+            assert_eq!(r.completed.len(), 1);
+            assert_eq!(r.completed[0].num_output_tokens, 1);
+            assert!(s.running().is_empty() && s.pp.as_ref().unwrap().asynch.is_empty());
+        }
+    }
+
+    #[test]
+    fn async_v2_refuses_a_prompt_at_max_model_len_and_admits_one_that_overruns_it() {
+        let mut s = async_mml(None, 100, 64, 32);
+        s.add_request(req("long", 32, 1));
+        // A request whose trace runs past the limit is admitted (length-capped).
+        s.add_request(req("over", 20, 40));
+        assert_eq!(s.pp_take_rejected().iter().map(|r| r.request_id.as_str()).collect::<Vec<_>>(), vec!["long"]);
+        assert_eq!(shape(&form_submit(&mut s, 0.0)), vec![("over", 0, 20)]);
+    }
+
+    #[test]
+    fn sync_v1_runs_past_max_model_len_without_stalling() {
+        // Sync V1 (and PP1) never clip at max_model_len, so they cannot stall:
+        // the trace length is served (the driver's context policy filters
+        // over-limit requests in practice).
+        let mut s = pp_scheduler(
+            |c| {
+                c.max_num_batched_tokens = 64;
+                c.max_model_len = Some(32);
+            },
+            100,
+        );
+        s.add_request(req("a", 31, 2));
+        let b1 = form_submit(&mut s, 0.0);
+        s.retire_pp_batch(&b1, 1.0);
+        let b2 = form_submit(&mut s, 1.0);
+        assert_eq!(shape(&b2), vec![("a", 31, 1)]);
+        let r = s.retire_pp_batch(&b2, 2.0);
+        assert_eq!(r.completed[0].num_output_tokens, 2);
     }
 }

@@ -91,7 +91,8 @@ def check(records: list[dict]) -> list[str]:
             dec = [b["step"] for b, e in items if e["count"] == 1 and r and e["start"] >= r["prompt"]]
             if any(q - p < P for p, q in zip(dec, dec[1:])):
                 errs.append(f"{rid}: decodes closer than P = {P} steps ({dec[:8]})")
-        if r and r["status"] == "finished" and len(tokens) != r["output_target"]:
+        if (r and r["status"] == "finished" and len(tokens) != r["output_target"]
+                and not (r.get("length_capped") and len(tokens) < r["output_target"])):
             errs.append(f"{rid}: finished with {len(tokens)} != {r['output_target']} tokens")
         if r and any(b - a < -EPS for a, b in zip(tokens, tokens[1:])):
             errs.append(f"{rid}: token times not monotone")

@@ -49,7 +49,8 @@ Shared-input translation (every number is computed once here and written to both
 * **KV.** ``[engine].kv_blocks`` must equal the PP layout the Rust side recomputes from the
   model and HBM. The driver solves ``workspace_bytes`` (planner ``resolve_layout``, the same f64
   arithmetic) so the tightest stage holds exactly the spec's ``num_blocks``. The gate model's
-  ``max_seq_len`` is ``num_blocks × block_size``. Rust's hashing block size is at least 16
+  ``max_seq_len`` (the serving ``max_model_len``) is the spec's ``budgets.max_model_len``, by
+  default ``num_blocks × block_size``. Rust's hashing block size is at least 16
   (``spotlab::workload::blocks``), so fixtures run at block size 16 (the KV-pressure fixture is
   rescaled ×4 in prompt tokens and caps).
 * **CUDA graphs.** Capture sizes are filtered to ``min(2·max_num_seqs, 512,
@@ -263,11 +264,13 @@ def shared_inputs(spec: dict, stage_timing: str = "per_stage") -> tuple[dict, di
             pts.append([cap, y1 + (y1 - y0) * (cap - x1) / (x1 - x0)])
         rust_T = pts
         s["stage_time"] = {"kind": "table", "points": pts}
-    # model / hardware / KV
-    max_len = kv["num_blocks"] * BS
+    # model / hardware / KV. The serving limit is the model's max_seq_len, which production
+    # passes as max_model_len; a spec may set it below the KV capacity (default: equal).
+    max_len = int(b.get("max_model_len") or kv["num_blocks"] * BS)
     longest = max([a["prompt"] + a["output"] for a in s.get("arrivals", [])]
                   + ([s["clients"]["prompt"] + s["clients"]["output"]] if "clients" in s else [0]))
-    # Rust serves at the model max_seq_len (= max_len): the same limit on both sides (A8 cap, clip)
+    # Rust serves at the model max_seq_len (= max_len): the same limit on both sides (A8 cap,
+    # clip, length stop)
     b["max_model_len"] = max_len
     layout, hw = None, None
     for name, tp in HARDWARE:
@@ -739,6 +742,15 @@ def fixtures() -> list[dict]:
         _fx(P=2, cap=64, arrivals=[_a("A", 0.0, 16, 3, timeout_s=1.5),
                                    _a("B", 50.0, 16, 2, timeout_s=1.5)], pipeline=a2()),
         steps=[1, 3, 5, 7])
+    # Serving limit below KV capacity (A8 length stop, vLLM check_stop): served at 32 tokens
+    # with 100 blocks, a 31-token prompt with a 2-token trace stops at its first output (was:
+    # stalled, the clip allowing no row for its second token).
+    for stop in ("eos", "max_tokens"):
+        fx = _fx(P=2, cap=64, blocks=100, arrivals=[_a("A", 0.0, 31, 2), _a("B", 0.0, 8, 3)],
+                 pipeline=a2(stop))
+        fx["budgets"]["max_model_len"] = 32
+        add(f"fx_async_model_len_stop_{stop}", fx, raw_nbatches=4 if stop == "eos" else 3,
+            outputs={"A": 1, "B": 3}, wasted={"A": 0})
     # Output-arrival caching: F's last output block fills at its final (capped) token, which
     # is never scheduled; vLLM caches it when the token arrives, so it is hashed when freed
     # and joins the LRU tail: N evicts V's second block, W hits 16 (was: 32).
@@ -793,6 +805,10 @@ def closed_form_checks(tr: C.Trace, spec: dict, exp: dict) -> list[str]:
             bad.append(f"{rid} wasted entries {got} != {want}")
     if "steps" in exp and [b.get("step") for b in raw] != exp["steps"]:
         bad.append(f"steps {[b.get('step') for b in raw]} != {exp['steps']}")
+    for rid, want in exp.get("outputs", {}).items():
+        got = len(tr.requests.get(rid, {}).get("token_times") or [])
+        if got != want:
+            bad.append(f"{rid} outputs {got} != {want}")
     if "ring_deps" in exp and [b.get("ring_dep") for b in raw] != exp["ring_deps"]:
         bad.append(f"ring_deps {[b.get('ring_dep') for b in raw]} != {exp['ring_deps']}")
     if exp.get("chained"):

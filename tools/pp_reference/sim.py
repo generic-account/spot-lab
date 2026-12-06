@@ -20,7 +20,9 @@ Async V2 runner (§3.3 A8, `pipeline.runner = "async_v2"`, DECISIONS.md D32): ev
 for P steps. The length cap (max_tokens: the trace length under `async_stop =
 "max_tokens"`, else max_model_len - prompt) always applies: a request whose decode in
 flight yields the cap-th token is skipped, and positions are clipped at max_model_len - 1;
-an earlier stop (EOS: the trace length) wastes the decode already formed. After any
+a request stops once prompt + output reaches max_model_len (vLLM check_stop), and a prompt
+of max_model_len or more is refused; an earlier stop (EOS: the trace length) wastes the
+decode already formed. After any
 schedule the loop schedules again while the queue has room and the step executed or
 requests remain; a finish or abort adds one cleanup step. A live sampled token of a
 running request publishes its full blocks up to scheduled - placeholders. Stage 0
@@ -81,6 +83,7 @@ class Req:
     hashes: list | None = None  # explicit full-prompt-block identities (D29)
     placeholders: int = 0  # A8: sampled tokens still in flight (vLLM num_output_placeholders)
     eligible_step: int = 0  # A8: the running pass skips the request before this step
+    length_capped: bool = False  # A8: stopped at max_model_len before its trace length
     prefill_len: int = 0  # A8: known tokens at the last (re)admission (vLLM prefill_len)
 
     @property
@@ -228,7 +231,12 @@ class Sim:
         self.reqs[r.id] = r
         total = r.prompt + r.max_out
         mml = self.spec.max_model_len
-        if (mml is not None and total > mml) or self.kv.blocks_for(total) > self.kv.num_blocks:
+        if self.asynch and mml is not None:
+            # A8: vLLM refuses a prompt of max_model_len or more and length-caps the rest
+            bad = r.prompt >= mml or self.kv.blocks_for(min(total, mml)) > self.kv.num_blocks
+        else:
+            bad = (mml is not None and total > mml) or self.kv.blocks_for(total) > self.kv.num_blocks
+        if bad:
             r.state = "rejected"
             self._log("reject", r)
             self._client_next(r)
@@ -433,9 +441,9 @@ class Sim:
             b.step = self.step
             self.by_step[b.step] = b
             # A8: every step consumed its ring slot, zero-row ones included, so stage 0
-            # waits for the latest live unretired batch of a step <= T - P
-            live = [x for s, x in self.by_step.items()
-                    if s <= b.step - self.P and x.ring_live and x.retire_t is None]
+            # waits for the latest live unretired batch of a step <= T - P (in flight only)
+            live = [x for x in self.fifo if isinstance(x, Batch) and x is not b
+                    and x.step <= b.step - self.P and x.ring_live and x.retire_t is None]
             if live:
                 b.waits_for = max(live, key=lambda x: x.step)
             for e in entries:
@@ -458,6 +466,7 @@ class Sim:
         assert self.fifo and self.fifo[0] is b, "retirement out of submission order"
         self.fifo.popleft()
         b.retire_t = self.now
+        self.by_step.pop(b.step, None)  # A8: only in-flight steps are looked up
         for e in b.entries:
             r = e.req
             r.inflight -= 1
@@ -493,7 +502,11 @@ class Sim:
 
     def _deliver(self, r: Req) -> None:
         r.out_times.append(self.now)
-        if len(r.out_times) >= r.max_out:
+        mml = self.spec.max_model_len
+        if len(r.out_times) >= r.max_out or (
+                self.asynch and mml is not None and r.prompt + len(r.out_times) >= mml):
+            # A8: vLLM check_stop also ends a request at max_model_len (LENGTH_CAPPED)
+            r.length_capped = len(r.out_times) < r.max_out
             self._finish(r, "finished")
             self._log("finish", r)
             self._client_next(r)
@@ -697,6 +710,7 @@ class Sim:
                 "ttft": (tt[0] - r.arrival) if tt else None,
                 "itl": [b - a for a, b in zip(tt, tt[1:])], "preemptions": r.preemptions,
                 "long_prompt": r.prompt >= self.spec.long_prompt_tokens,
+                **({"length_capped": True} if r.length_capped else {}),
             })
         return out
 

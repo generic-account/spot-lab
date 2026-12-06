@@ -1471,10 +1471,12 @@ impl Scheduler {
         // A context that can never fit in this worker's KV cache would
         // wait forever (admitted, preempted, re-queued): refuse it now.
         // SPOTLAB: patch 16 (spec): the last pass's drafts and lookahead.
+        // SPOTLAB: PP async V2 (pp.md §3.3 A8) bounds the positions at
+        // max_model_len − 1 and refuses a prompt of max_model_len or more.
         let needed = self.kv_cache_manager.blocks_for_context(
-            request.planned_positions() + self.spec_nextn + self.spec_lookahead,
+            self.pp_context_positions(&request) + self.spec_nextn + self.spec_lookahead,
         );
-        if needed > self.kv_cache_manager.total_blocks() {
+        if needed > self.kv_cache_manager.total_blocks() || self.pp_refuses_prompt(&request) {
             request.rejected = true;
             self.rejected.push(request);
             return;

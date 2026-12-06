@@ -799,3 +799,22 @@ def test_async_output_arrival_caches_the_final_full_block():
         assert w_start(run(d)) == 32
     finally:
         Sim._publish_upto = orig
+
+
+@pytest.mark.parametrize("stop", ["eos", "max_tokens"])
+def test_async_request_stops_at_max_model_len(stop):
+    # vLLM check_stop: prompt + output >= max_model_len ends the request (LENGTH_CAPPED); a
+    # prompt of max_model_len or more is refused at admission.
+    s = run(_async(stop, P=2, cap=64, bs=16, blocks=100, budgets_extra={"max_model_len": 32},
+                   arrivals=[arr("A", 0.0, 31, 2), arr("L", 0.0, 32, 1)]))
+    recs = {r["id"]: r for r in s.request_records()}
+    assert recs["A"]["status"] == "finished" and len(recs["A"]["token_times"]) == 1
+    assert recs["A"]["length_capped"] is True
+    assert recs["L"]["status"] == "rejected"
+    assert len(s.batches_json()) == 1
+
+
+def test_async_ring_scan_keeps_only_in_flight_steps():
+    s = run(_async(P=2, cap=64, arrivals=[arr(f"r{i}", float(i), 8, 4) for i in range(6)]))
+    assert s.by_step == {}  # every batch retired: nothing left to scan
+    assert len(s.batches_json()) > 6

@@ -160,6 +160,9 @@ def adapt_spotlab(records: list[dict], spec: dict | None = None) -> list[dict]:
     if rates:
         meta["observed_link_rate_Bps"] = {"min": min(rates), "max": max(rates)}
     arr = {a["id"]: a for a in spec.get("arrivals", [])}
+    # A8: under async V2 a request also finishes at max_model_len (vLLM check_stop)
+    mml = (spec.get("budgets") or {}).get("max_model_len") \
+        if (spec.get("pipeline") or {}).get("runner") == "async_v2" else None
     for r in records:
         if r.get("kind") != "request":
             continue
@@ -176,7 +179,8 @@ def adapt_spotlab(records: list[dict], spec: dict | None = None) -> list[dict]:
             status = r["status"]
         else:
             missing.add("request.status")
-            status = "finished" if tt and (target is None or len(tt) >= target) else (
+            capped = mml is not None and prompt is not None and tt and prompt + len(tt) >= mml
+            status = "finished" if tt and (target is None or len(tt) >= target or capped) else (
                 "cancelled" if tt or a.get("timeout_s") is not None else "unfinished")
         out.append({"type": "request", "id": rid, "arrival": r["arrival"], "prompt": prompt,
                     "output_target": target, "status": status, "token_times": tt,
