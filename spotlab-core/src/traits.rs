@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::types::{
     ExecutionKey, PpActionError, PpActionId, PpActionOutcome, PpFailure, PpPlan,
-    PpReplicaView, PpStandbyAssignment, ReplicaId, RoleEpoch,
+    LayoutId, PpReplicaView, PpStandbyAssignment, ReplicaId, RoleEpoch,
     Bill, CoverageTotals, Endpoint, FailedInfo, InstanceId, InstanceSlot, InstanceView, LaunchDecision, LaunchKey,
     LaunchOutcome, LaunchRequest, MigrationId, MigrationReport, Notice, Outcome, Peek,
     PhysicalInstance, PolicyNote, PoolEvent, PoolKey, ProbeDeferrals, ReplicaView, RequestId,
@@ -173,6 +173,9 @@ pub trait Ctx {
     fn pp_replica(&self, _id: ReplicaId) -> Option<PpReplicaView> { None }
     fn pp_role_replicas(&self, _role: Role) -> Vec<PpReplicaView> { Vec::new() }
     fn pp_role_epoch(&self, _role: Role) -> Option<RoleEpoch> { None }
+    /// The role's prevalidated layouts with their widths, the planned layout first, then any
+    /// narrower restart layouts (pp.md §6.5 "Restart smaller on survivors") by decreasing width.
+    fn pp_layouts(&self, _role: Role) -> Vec<(LayoutId, usize)> { Vec::new() }
     fn reconfigure_pp(&mut self, _plan: PpPlan) -> Result<PpActionId, PpActionError> {
         Err(PpActionError::Unsupported)
     }

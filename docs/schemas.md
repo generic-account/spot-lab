@@ -784,10 +784,12 @@ tp = { default = [1], "g6e.12xlarge" = [4] }   # P > 1 needs TP = the instance's
 pp = [1, 2, 3, 4]                     # per-role width axis; omitted = [1]; "all" = 1..layer count;
                                       #   or per type, like tp: { default = [1], "g6e.2xlarge" = [5, 6, 7, 8] }
                                       #   (a "default" is required; values are lists or "all"; v3 only)
-policy = ["vllm_restart"]             # the only policy that supports configured PP roles
-pp_detect_s = [0.0]                   # optional vllm_restart axes ([search] or every role's table):
+policy = ["vllm_restart"]             # PP policies: vllm_restart, pp_shrink_restart (pp.md §6.5)
+pp_detect_s = [0.0]                   # optional PP axes ([search] or every role's table):
 pp_restart_s = [60.0]                 #   pp_detect_s, pp_restart_s >= 0; pp_local_reload_gbps > 0;
 pp_reload = ["local_survivors"]       #   pp_reload = "local_survivors" | "remote_all"
+# pp_shrink_grace_s = [0.0]           # pp_shrink_restart only: >= 0 s to wait for a replacement
+# pp_restore = ["drain"]              #   before shrinking; restore "drain" | "restart"
 
 [timing]
 pp_workspace_gb = 2.0                 # per-rank workspace subtracted before KV (pp.md §4) [U];
@@ -939,10 +941,25 @@ weight_bytes_per_rank = [25208997274, 23107650970, 24353158349]   # per stage, r
 kv_bytes_per_block_per_rank = [1769472, 1769472, 1703936]               # per stage
 kv_blocks = 8652                         # = min over stages = [engine].kv_blocks
 
-[policy]                                 # vllm_restart axes when swept
-name = "vllm_restart"
+[[roles.aggregated.pp.shrink]]           # pp_shrink_restart only: each narrower P' that fits one
+stage_layers = [40, 40]                  #   max_seq_len sequence (strictly decreasing widths < P;
+[roles.aggregated.pp.shrink.expect]      #   the planner stops at the first misfit); same inputs as
+kv_heads_per_rank = 8                    #   the parent table, recomputed and checked like it
+kv_head_copies = 1
+weight_bytes_per_rank = [37227208704, 37227208704]
+kv_bytes_per_block_per_rank = [2621440, 2621440]
+kv_blocks = 3901
+
+[policy]                                 # PP policy axes when swept
+name = "vllm_restart"                    # or "pp_shrink_restart" (+ pp_shrink_grace_s, pp_restore)
 pp_restart_s = 60.0
 ```
+
+The shrink entries are optional and appear only on `pp_shrink_restart` candidates, where they are
+run identity (they sit inside `[roles.<role>.pp]`); a shrink table under any other policy is a
+build error. Shrink layout `layout_id` = 100·P′ + role index (the planned layout is the role
+index). The manifest's `components.engine[..].pp.shrink` lists each resolved P′ (stage layers,
+weight bytes, stage KV blocks, queue depth, stage split). The example's numbers are illustrative.
 
 A PP role's `[engine.scheduler]` gains `[engine.scheduler.pipeline]` (`max_num_scheduled_tokens`,
 `cudagraph_mode`, `cudagraph_capture_sizes`, `analytic_traversal_s`, `stage_timing`,
@@ -1680,6 +1697,18 @@ members after loading. `"remote_all"` always uses the remote loader.
 for repair authorization. PP standbys are nonresident and use typed slot
 assignment. Production CLI widths greater than one await stage timing and
 memory sizing. Driver fixtures inject a resolved layout, timing and KV capacity.
+
+`pp_shrink_restart` (pp.md §6.5, option (c), stock-vLLM restart smaller on survivors; not
+SpotServe) accepts the same keys plus `pp_shrink_grace_s` (≥ 0, default 0) and `pp_restore`
+(`"drain"` default | `"restart"`); both are rejected under other policies and enter run identity
+(`candidate.pp_shrink`). On a member loss it launches each replacement as an owned nonresident
+standby. If a prevalidated P′ = survivors layout exists and no replacement booted within the
+grace, it re-forms the replica on the survivors at P′ (reload + coordinated init; KV lost,
+replay). When the standbys have booted, it restores P by the same path (drain or immediate
+restart, then reload + init). Without a feasible P′ it behaves exactly as `vllm_restart`.
+`pp_replica_events.p` and `layout_id` are the actual layout of each execution, and
+`summary.pp.serving_replica_s_by_p` gains the P′ entries (time degraded). Stage checkpoints are
+per (layout, slot), so `local_survivors` never reuses a survivor's checkpoint for a re-split stage.
 
 ---
 

@@ -27,7 +27,7 @@ pub use parallel::ParallelConfig;
 pub use pipeline::{
     default_capture_sizes, pp_layer_partition, transmitted_rows, AnalyticTraversal, AsyncStop, CudaGraphMode,
     PipelineSettings, PpRunner,
-    PpExpect, PpLayout, PpLayoutInputs, PpModelInputs, PpRoleTable, PpStage, StageTiming, BYTE_TOLERANCE,
+    PpExpect, PpLayout, PpLayoutInputs, PpModelInputs, PpRoleTable, PpShrinkTable, PpStage, StageTiming, BYTE_TOLERANCE,
     PP_INTERMEDIATE_TENSORS,
 };
 pub use router::RouterConfig;

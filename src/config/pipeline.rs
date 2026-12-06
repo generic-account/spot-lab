@@ -85,6 +85,33 @@ pub struct PpRoleTable {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub async_stop: Option<AsyncStop>,
     pub expect: PpExpect,
+    /// SPOTLAB: PP recovery (pp.md §6.5 "Restart smaller on survivors").
+    /// Narrower layouts a replica may restart on after losing members,
+    /// resolved by the planner from the same inputs and admission settings
+    /// (each must admit one `max_model_len` sequence). Written only for a
+    /// shrink-capable policy; absent from every other run config.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shrink: Vec<PpShrinkTable>,
+}
+
+/// `[[roles.<role>.pp.shrink]]`: one prevalidated narrower layout P' < P.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PpShrinkTable {
+    pub stage_layers: Vec<u32>,
+    pub expect: PpExpect,
+}
+
+impl PpShrinkTable {
+    /// This entry as a full table with the parent's layout inputs.
+    pub fn as_table(&self, parent: &PpRoleTable) -> PpRoleTable {
+        PpRoleTable {
+            stage_layers: self.stage_layers.clone(),
+            expect: self.expect.clone(),
+            shrink: Vec::new(),
+            ..parent.clone()
+        }
+    }
 }
 
 /// `[roles.<role>.pp.expect]`: the planner's resolved layout.
@@ -134,6 +161,20 @@ impl PpRoleTable {
                 "[roles.<role>.pp] needs >= 2 stages and per-stage expect lists of the same \
                  length (stage_layers has {p})"
             ));
+        }
+        let mut last = p;
+        for s in &self.shrink {
+            let q = s.stage_layers.len();
+            let e = &s.expect;
+            if q == 0 || q >= last || e.weight_bytes_per_rank.len() != q
+                || e.kv_bytes_per_block_per_rank.len() != q
+            {
+                return Err(format!(
+                    "[roles.<role>.pp] shrink layouts need strictly decreasing widths below {p} \
+                     and per-stage expect lists of the same length (got width {q})"
+                ));
+            }
+            last = q;
         }
         Ok(())
     }

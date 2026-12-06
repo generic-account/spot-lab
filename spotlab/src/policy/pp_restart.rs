@@ -21,7 +21,7 @@ impl VllmRestart {
         }
     }
 
-    fn plan(ctx: &mut dyn Ctx, view: PpReplicaView, preboot: bool) {
+    pub(super) fn plan(ctx: &mut dyn Ctx, view: PpReplicaView, preboot: bool) {
         let execution = ExecutionKey {
             replica: view.view.id,
             generation: view.view.generation,

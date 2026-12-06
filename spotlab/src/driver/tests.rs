@@ -383,6 +383,17 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
             }
             None => Topology::aggregated_pp(cluster, model(), sched, width),
         }
+        .and_then(|mut t| {
+            // PP recovery fixtures: narrower layouts keep the fixture's KV and pass timing.
+            for s in &pp.shrinks {
+                t = t.with_pp_variant(0, inference_lab::simulation::PpVariant {
+                    stages: s.stages.len() as u32,
+                    kv_cache_capacity: fx.kv_blocks * model().kv_block_bytes(16),
+                    timing: None,
+                })?;
+            }
+            Ok(t)
+        })
     } else {
         let cluster = if fx.nic_handoff {
             cluster_nic_h(n_active, fx.net.map(|(t, ip, _)| (t, ip)), true)
@@ -2872,7 +2883,7 @@ mod pp_tests {
             pp: Some(PpRoleSpec {
                 layout: LayoutId(12), gpus_per_member: 1, stages: vec![WeightLoad::Fixed { s: 3.0 }; width],
                 detect_s: 0.0, restart_s: 1.0, reload: PpReload::RemoteAll,
-                local_bytes_per_s: None, deserialize_bytes_per_s: 100.0, retain_checkpoints: false,
+                local_bytes_per_s: None, deserialize_bytes_per_s: 100.0, retain_checkpoints: false, shrinks: Vec::new(),
             }),
             t_end: 40.0,
             ..Fx::default()
@@ -3573,7 +3584,7 @@ mod pp_tests {
                 assert_eq!(log.ready, vec![(8.5, key(1))]);
             }
             assert!(d.flows.iter().any(|f| f.instance == InstanceId(2)));
-            assert!(d.insts[&InstanceId(2)].pp_checkpoint.is_none());
+            assert!(d.insts[&InstanceId(2)].pp_checkpoint.is_empty());
         }
     }
 
@@ -3599,5 +3610,332 @@ mod pp_tests {
             history = Some(bytes);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// PP recovery option (c), `pp_shrink_restart` (pp.md §6.5 "Restart smaller on survivors").
+    mod shrink {
+        use super::*;
+        use crate::policy::{PpRestore, PpShrinkRestart, ShrinkParams};
+
+        struct Logged<P: RecoveryPolicy> { inner: P, log: Arc<Mutex<PpLog>> }
+
+        impl<P: RecoveryPolicy> RecoveryPolicy for Logged<P> {
+            fn name(&self) -> &'static str { self.inner.name() }
+            fn supports_pp(&self, r: Role) -> bool { self.inner.supports_pp(r) }
+            fn on_notice(&mut self, c: &mut dyn Ctx, id: InstanceId, d: Time) { self.inner.on_notice(c, id, d) }
+            fn on_kill(&mut self, c: &mut dyn Ctx, id: InstanceId, f: &[RequestId], z: bool) { self.inner.on_kill(c, id, f, z) }
+            fn on_ready(&mut self, c: &mut dyn Ctx, id: InstanceId) { self.inner.on_ready(c, id) }
+            fn on_timer(&mut self, c: &mut dyn Ctx, tag: u64) { self.inner.on_timer(c, tag) }
+            fn on_failed(&mut self, _: &mut dyn Ctx, _: &[FailedInfo]) { self.log.lock().unwrap().legacy_failed += 1; }
+            fn on_pp_failure(&mut self, c: &mut dyn Ctx, f: &PpFailure) {
+                self.log.lock().unwrap().failure.push((c.now(), f.clone()));
+                self.inner.on_pp_failure(c, f);
+            }
+            fn on_replica_ready(&mut self, c: &mut dyn Ctx, key: ExecutionKey) {
+                self.log.lock().unwrap().ready.push((c.now(), key));
+                self.inner.on_replica_ready(c, key);
+            }
+            fn on_replica_drained(&mut self, c: &mut dyn Ctx, key: ExecutionKey) {
+                self.log.lock().unwrap().drained.push((c.now(), key));
+                self.inner.on_replica_drained(c, key);
+            }
+            fn on_pp_action(&mut self, c: &mut dyn Ctx, id: PpActionId, r: &PpActionOutcome) {
+                self.log.lock().unwrap().actions.push(r.clone());
+                self.inner.on_pp_action(c, id, r);
+            }
+        }
+
+        /// PP4 with prevalidated narrower layouts of `widths` (ids 100 x width + 12).
+        fn fx4(widths: &[usize]) -> Fx {
+            let mut fx = fixtures(4);
+            let pp = fx.pp.as_mut().unwrap();
+            pp.shrinks = widths.iter().map(|&w| crate::driver::PpShrinkSpec {
+                layout: LayoutId(100 * w as u64 + 12),
+                stages: vec![WeightLoad::Fixed { s: 3.0 }; w],
+            }).collect();
+            fx
+        }
+
+        fn run(
+            fx: Fx, policy: Option<ShrinkParams>, physical: &[(u64, Time, &[u64], f64)],
+        ) -> (Driver, Arc<Mutex<PpLog>>) {
+            run_at(fx, policy, physical, ReplaceAt::Kill)
+        }
+
+        fn run_at(
+            mut fx: Fx, policy: Option<ShrinkParams>, physical: &[(u64, Time, &[u64], f64)], at: ReplaceAt,
+        ) -> (Driver, Arc<Mutex<PpLog>>) {
+            let script = Arc::new(physical.iter().map(|&(id, _, victims, lead)| {
+                (EventId(id), (victims.iter().copied().map(InstanceId).collect(), lead))
+            }).collect());
+            fx.events = physical.iter().map(|&(id, t, _, _)| ev(id, t, spot_pool(), 1.0)).collect();
+            fx.victim = Some(Box::new(KillEvents(Arc::clone(&script))));
+            fx.notice = Some(Arc::new(KillEvents(script)));
+            let log = Arc::new(Mutex::new(PpLog::default()));
+            let inner: Box<dyn RecoveryPolicy> = match policy {
+                Some(p) => Box::new(Logged { inner: PpShrinkRestart::new(at, p), log: Arc::clone(&log) }),
+                None => Box::new(Logged { inner: VllmRestart::new(at), log: Arc::clone(&log) }),
+            };
+            let d = driver(fx, inner).run().unwrap().driver;
+            (d, log)
+        }
+
+        fn widths(d: &Driver) -> Vec<(Time, &'static str, usize)> {
+            d.pp.events.iter().map(|e| (e.time, e.transition, e.width)).collect()
+        }
+
+        fn by_p(d: &Driver) -> serde_json::Value {
+            d.artifacts(false).summary["pp"]["aggregated"].clone()
+        }
+
+        fn joined(d: &Driver) -> Vec<(Time, usize)> {
+            widths(d).into_iter().filter(|e| e.1 == "joined").map(|e| (e.0, e.2)).collect()
+        }
+
+        /// Closed form, PP4, one member lost at t = 5 with detection 0: (a) restarts at P = 4
+        /// after pending + boot (5 s) + load (3 s) + init (1 s), joining at 14 s; (c) serves
+        /// P = 3 after reload + init (4 s, at 9 s), then restores when the replacement boots
+        /// (10 s; drain of an idle engine is immediate): load + init again, P = 4 at 14 s.
+        #[test]
+        fn pp4_member_loss_shrinks_then_restores_versus_full_restart() {
+            let (a, alog) = run(fx4(&[3]), None, &[(1, 5.0, &[1], 0.0)]);
+            let (c, clog) = run(fx4(&[3]), Some(ShrinkParams::default()), &[(1, 5.0, &[1], 0.0)]);
+            assert_eq!(alog.lock().unwrap().ready, vec![(14.0, key(1))]);
+            assert_eq!(by_p(&a)["serving_replica_s_by_p"], json!({ "4": 31.0 }));
+            assert_eq!(by_p(&a)["reconfiguring_replica_s"], json!(9.0));
+            assert_eq!(clog.lock().unwrap().ready, vec![(9.0, key(1)), (14.0, key(2))]);
+            assert_eq!(joined(&c), vec![(0.0, 4), (9.0, 3), (14.0, 4)], "{:?}", widths(&c));
+            assert!(widths(&c).contains(&(10.0, "drained", 3)), "{:?}", widths(&c));
+            assert_eq!(by_p(&c)["serving_replica_s_by_p"], json!({ "3": 1.0, "4": 31.0 }));
+            assert_eq!(by_p(&c)["reconfiguring_replica_s"], json!(8.0));
+            // Survivors keep stage order on P' = 3, then return to their planned slots.
+            let members = |d: &Driver, k: ExecutionKey| d.pp.history.values().find(|s| s.key == k)
+                .map(|s| s.members.iter().map(|m| m.instance.0).collect::<Vec<_>>()).unwrap();
+            assert_eq!(members(&c, key(1)), vec![0, 2, 3]);
+            assert_eq!(members(&c, key(2)), vec![0, 4, 2, 3]);
+            assert_eq!(c.pp.history.values().find(|s| s.key == key(1)).unwrap().layout, LayoutId(312));
+            // One replacement each; (c) holds it as an idle standby from boot to restore.
+            assert_eq!(a.insts.len(), 5);
+            assert_eq!(c.insts.len(), 5);
+            assert!(clog.lock().unwrap().actions.iter().all(|r| matches!(r, PpActionOutcome::Applied { .. })));
+        }
+
+        /// Availability keyed by launch namespace: standby keys are refused until `0`, active
+        /// keys launch at once (a policy that launches in the other namespace diverges).
+        struct RefuseStandbyUntil(Time);
+
+        impl Availability for RefuseStandbyUntil {
+            fn on_event(&mut self, _: &PoolEvent) -> WindowOutcome { WindowOutcome::NotApplicable }
+            fn can_launch(&mut self, t: Time, k: &LaunchKey, _: u32) -> LaunchDecision {
+                if t >= self.0 || matches!(k.key_ns, spotlab_core::KeyNs::Active(_)) { LaunchDecision::Now } else {
+                    LaunchDecision::Unavailable { until: self.0, reason: UnavailReason::Cap, window_event: None }
+                }
+            }
+        }
+
+        /// No prevalidated layout for the survivor count: identical to `vllm_restart` (events,
+        /// summary, requests, instances and their launch namespaces), under `replace_at` kill
+        /// and notice (2 s lead), with and without namespace-keyed availability.
+        #[test]
+        fn infeasible_shrink_is_the_baseline() {
+            for (shrinks, victims) in [(&[][..], &[1u64][..]), (&[3][..], &[1, 2][..])] {
+                for (at, lead) in [(ReplaceAt::Kill, 0.0), (ReplaceAt::Notice, 2.0)] {
+                    for keyed in [false, true] {
+                        let mk = || {
+                            let mut f = fx4(shrinks);
+                            f.reqs = vec![(0.0, 64, 20), (2.0, 64, 20)];
+                            if keyed {
+                                f.availability = Some(Box::new(RefuseStandbyUntil(20.0)));
+                            }
+                            f
+                        };
+                        let (a, _) = run_at(mk(), None, &[(1, 5.0, victims, lead)], at);
+                        let (c, _) = run_at(mk(), Some(ShrinkParams::default()), &[(1, 5.0, victims, lead)], at);
+                        let case = format!("{shrinks:?} {victims:?} {at:?} keyed={keyed}");
+                        assert_eq!(widths(&a), widths(&c), "{case}");
+                        assert_eq!(by_p(&a), by_p(&c), "{case}");
+                        let done = |d: &Driver| d.requests().iter()
+                            .map(|r| (r.id.clone(), r.attempts, r.obs.first_submit_t())).collect::<Vec<_>>();
+                        assert_eq!(done(&a), done(&c), "{case}");
+                        let insts = |d: &Driver| d.insts.iter()
+                            .map(|(id, i)| (id.0, i.launched_standby, i.launched_s, i.ready_s)).collect::<Vec<_>>();
+                        assert_eq!(insts(&a), insts(&c), "{case}");
+                        assert_no_dup_or_loss(&c);
+                    }
+                }
+            }
+        }
+
+        /// Review fix: a restore interrupted during init keeps the replacement standby. PP4,
+        /// member 1 lost at 5: P' = 3 joins at 9 ([0,2,3]); standby 4 boots at 10, the idle
+        /// P' = 3 drains at once, and the P = 4 restore ([0,4,2,3]) loads 10-13 and inits
+        /// 13-14. Survivor 0 dies at 13.5 (init): the restore fails, 4 returns to the standby
+        /// pool, and the repair counts it, launching one replacement (5, 13.5 -> booted 18.5),
+        /// not two; P = 4 ([4,5,2,3]) loads 18.5-21.5, inits, joins at 22.5. Six instances, no
+        /// idle billed standby left.
+        #[test]
+        fn interrupted_restore_keeps_its_standby() {
+            let (c, _) = run(fx4(&[3]), Some(ShrinkParams::default()), &[(1, 5.0, &[1], 0.0), (2, 13.5, &[0], 0.0)]);
+            assert_eq!(joined(&c), vec![(0.0, 4), (9.0, 3), (22.5, 4)], "{:?}", widths(&c));
+            assert_eq!(c.insts.len(), 6);
+            assert_eq!(c.insts[&InstanceId(5)].launched_s, 13.5);
+            let m: Vec<u64> = c.replicas[0].view.members.iter().map(|m| m.instance.0).collect();
+            assert_eq!(m, vec![4, 5, 2, 3]);
+            assert!(c.insts.values().filter(|i| i.alive()).all(|i| !i.standby),
+                "a live standby is left over: {:?}", c.insts.values().filter(|i| i.alive() && i.standby).map(|i| i.phys.id).collect::<Vec<_>>());
+            assert_no_dup_or_loss(&c);
+        }
+
+        /// Review fix: the policy acts on a loss only at its detection. PP4 with P' = 3 and 2,
+        /// pp_detect_s = 30. Member 1 lost at 5, detected at 35: shrink to [0,2,3] (load 35-38,
+        /// init, joins 39) and standby 4 launched (boots 40). Member 0 lost at 39.5, 0.5 s
+        /// before that boot, detected at 69.5. Standby 4's boot at 40 must not start a repair:
+        /// at 69.5 the replica shrinks to [2,3] (joins 73.5) and launches standby 5 (boots
+        /// 74.5); the idle P'' = 2 drains then and restores P = 4 ([4,5,2,3]) at 78.5.
+        #[test]
+        fn standby_boot_does_not_act_before_the_loss_is_detected() {
+            let mut fx = fx4(&[3, 2]);
+            fx.pp.as_mut().unwrap().detect_s = 30.0;
+            fx.t_end = 100.0;
+            let (c, log) = run(fx, Some(ShrinkParams::default()), &[(1, 5.0, &[1], 0.0), (2, 39.5, &[0], 0.0)]);
+            assert_eq!(joined(&c), vec![(0.0, 4), (39.0, 3), (73.5, 2), (78.5, 4)], "{:?}", widths(&c));
+            let planned: Vec<_> = widths(&c).into_iter().filter(|e| e.1 == "planned").map(|e| (e.0, e.2)).collect();
+            assert_eq!(planned, vec![(35.0, 3), (69.5, 2), (74.5, 4)]);
+            assert_eq!(c.insts[&InstanceId(5)].launched_s, 69.5);
+            assert_eq!(c.insts.len(), 6);
+            let failures: Vec<Time> = log.lock().unwrap().failure.iter().map(|f| f.0).collect();
+            assert_eq!(failures, vec![35.0, 69.5]);
+            assert_no_dup_or_loss(&c);
+        }
+
+        /// A grace period longer than the replacement's boot: the replica waits and restarts
+        /// once at P = 4 with the booted standby (no narrower engine).
+        #[test]
+        fn grace_longer_than_boot_waits_for_the_replacement() {
+            let p = ShrinkParams { grace_s: 30.0, restore: PpRestore::Drain };
+            let (c, log) = run(fx4(&[3, 2]), Some(p), &[(1, 5.0, &[1], 0.0)]);
+            assert_eq!(log.lock().unwrap().ready, vec![(14.0, key(1))]);
+            assert_eq!(by_p(&c)["serving_replica_s_by_p"], json!({ "4": 31.0 }));
+            assert_eq!(by_p(&c)["orphaned_replica_s"], json!(5.0));
+            assert_eq!(by_p(&c)["reconfiguring_replica_s"], json!(4.0));
+        }
+
+        /// Restore modes with a request in flight on the narrower engine at the replacement's
+        /// boot: `drain` finishes it first (no failure), `restart` retires the engine at once and
+        /// replays it (one policy retirement, the same request set).
+        #[test]
+        fn restore_drain_finishes_in_flight_restart_replays() {
+            for restore in [PpRestore::Drain, PpRestore::Restart] {
+                let mut fx = fx4(&[3]);
+                fx.reqs = vec![(9.5, 64, 8)];
+                let p = ShrinkParams { grace_s: 0.0, restore };
+                let (c, log) = run(fx, Some(p), &[(1, 5.0, &[1], 0.0)]);
+                let log = log.lock().unwrap();
+                let retired: Vec<_> = log.failure.iter().filter(|(_, f)| matches!(f.cause,
+                    PpFailureCause::Retirement(PpRetirement::PolicyKillWorkers))).collect();
+                let r = &c.requests()[0];
+                match restore {
+                    PpRestore::Drain => {
+                        assert!(retired.is_empty());
+                        assert_eq!(r.attempts, 1);
+                        assert_eq!(log.drained.len(), 1);
+                        assert!(log.drained[0].0 > 10.0, "{:?}", log.drained);
+                    }
+                    PpRestore::Restart => {
+                        assert_eq!(retired.len(), 1);
+                        assert_eq!(retired[0].0, 10.0);
+                        assert_eq!(retired[0].1.failed, vec![r.id.clone()]);
+                        assert_eq!(r.attempts, 2);
+                        assert_eq!(log.ready.last().unwrap().0, 14.0);
+                    }
+                }
+                assert_eq!(c.replicas[0].view.members.len(), 4);
+                assert_no_dup_or_loss(&c);
+            }
+        }
+
+        /// A second loss while shrunk shrinks again when P'' is prevalidated, and the restore
+        /// waits for both replacements.
+        #[test]
+        fn second_loss_while_shrunk_shrinks_again_and_restores_with_two_standbys() {
+            let (c, log) = run(fx4(&[3, 2]), Some(ShrinkParams::default()),
+                &[(1, 5.0, &[1], 0.0), (2, 9.5, &[2], 0.0)]);
+            assert_eq!(joined(&c), vec![(0.0, 4), (9.0, 3), (13.5, 2), (18.5, 4)], "{:?}", widths(&c));
+            assert_eq!(c.insts.len(), 6);
+            assert_eq!(log.lock().unwrap().failure.len(), 2);
+        }
+
+        /// Review fix (re-review 1): with `replace_at = "notice"` a notice counts only the
+        /// controller's known losses. PP4 (P' = 3, 2), pp_detect_s = 10: member 1 is killed at 5
+        /// with no notice (detected at 15); member 2 is noticed at 7 (killed at 27). At 7 the
+        /// loss of 1 is not yet known: one standby (4) for the noticed member, not two. At the
+        /// detection (15) the replica, with survivors 0 and 3 (2 is noticed), shrinks to P' = 2
+        /// and launches the second standby (5) then; P' = 2 joins at 19, P = 4 at 24.
+        #[test]
+        fn notice_before_detection_counts_only_known_losses() {
+            let mut fx = fx4(&[3, 2]);
+            fx.pp.as_mut().unwrap().detect_s = 10.0;
+            fx.t_end = 60.0;
+            let (c, _) = run_at(fx, Some(ShrinkParams::default()), &[(1, 5.0, &[1], 0.0), (2, 7.0, &[2], 20.0)],
+                ReplaceAt::Notice);
+            let launches: Vec<(u64, Time)> = c.insts.iter().filter(|(_, i)| i.launched_standby)
+                .map(|(id, i)| (id.0, i.launched_s)).collect();
+            assert_eq!(launches, vec![(4, 7.0), (5, 15.0)], "{:?}", widths(&c));
+            let planned: Vec<_> = widths(&c).into_iter().filter(|e| e.1 == "planned").map(|e| (e.0, e.2)).collect();
+            assert_eq!(planned[0], (15.0, 2), "{:?}", widths(&c));
+            // P' = 2 on [0, 3]: load 3 + init 1 -> 19; standby 5 boots at 20: drain (idle) and
+            // restore [0, 4, 5, 3], load + init -> 24.
+            assert_eq!(joined(&c), vec![(0.0, 4), (19.0, 2), (24.0, 4)], "{:?}", widths(&c));
+            assert_eq!(c.replicas[0].view.members.len(), 4);
+            assert_no_dup_or_loss(&c);
+        }
+
+        /// Review fix (re-review 2): one path per incident. A PP4 role whose only narrower
+        /// layout is P' = 2, notices staggered at 5 and 7 (kills at 15 and 17), requests in
+        /// flight. The first notice leaves 3 survivors (no layout): the incident is the
+        /// baseline's, and the second notice (2 survivors, P' = 2 would fit) stays on it: the
+        /// run equals `vllm_restart` (events, summary, requests, instances), with no standby
+        /// launched next to the baseline's reserved replacements.
+        #[test]
+        fn staggered_notices_stay_on_one_path() {
+            let mk = || {
+                let mut f = fx4(&[2]);
+                f.reqs = vec![(0.0, 64, 20), (2.0, 64, 20), (4.0, 64, 20)];
+                f
+            };
+            let ev: &[(u64, Time, &[u64], f64)] = &[(1, 5.0, &[1], 10.0), (2, 7.0, &[2], 10.0)];
+            let (a, _) = run_at(mk(), None, ev, ReplaceAt::Notice);
+            let (c, _) = run_at(mk(), Some(ShrinkParams::default()), ev, ReplaceAt::Notice);
+            assert_eq!(widths(&a), widths(&c));
+            assert_eq!(by_p(&a), by_p(&c));
+            let done = |d: &Driver| d.requests().iter()
+                .map(|r| (r.id.clone(), r.attempts, r.obs.first_submit_t())).collect::<Vec<_>>();
+            assert_eq!(done(&a), done(&c));
+            let insts = |d: &Driver| d.insts.iter()
+                .map(|(id, i)| (id.0, i.launched_standby, i.launched_s, i.ready_s)).collect::<Vec<_>>();
+            assert_eq!(insts(&a), insts(&c));
+            assert!(c.insts.values().all(|i| !i.launched_standby));
+            assert_no_dup_or_loss(&c);
+        }
+
+        /// Survivors reload a re-split stage remotely (their checkpoint is for the planned
+        /// layout) and reload their home stage locally at the restore.
+        #[test]
+        fn local_survivors_reload_only_matching_stage_checkpoints() {
+            let mut fx = fx4(&[3]);
+            fx.net = Some((100.0, 100.0, 100.0));
+            let pp = fx.pp.as_mut().unwrap();
+            pp.reload = PpReload::LocalSurvivors;
+            pp.local_bytes_per_s = Some(1000.0);
+            let flow = WeightLoad::Flow { bytes: 100, fetches: 1, cap_bytes_per_s: Some(100.0), deser_s: 0.0 };
+            pp.stages.fill(flow.clone());
+            pp.shrinks[0].stages.fill(flow);
+            let (c, _) = run(fx, Some(ShrinkParams::default()), &[(1, 5.0, &[1], 0.0)]);
+            let by_inst = |id: u64| c.flows.iter().filter(|f| f.instance == InstanceId(id)).count();
+            // Shrink: three remote re-split stages. Restore: survivors local, replacement remote.
+            assert_eq!(c.flows.len(), 4);
+            assert_eq!([by_inst(0), by_inst(2), by_inst(3), by_inst(4)], [1, 1, 1, 1]);
+            assert_eq!(c.replicas[0].view.members.len(), 4);
+        }
     }
 }

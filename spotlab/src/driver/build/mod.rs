@@ -44,7 +44,7 @@ use super::config::{
 };
 use super::doubles::ScriptedEnvironment;
 use super::{
-    add_weight_source, AvailOutputs, Driver, DriverInit, DriverParams, EcAges, FleetEntry, NicBurst, PpRoleSpec, RoleSpec,
+    add_weight_source, AvailOutputs, Driver, DriverInit, DriverParams, EcAges, FleetEntry, NicBurst, PpRoleSpec, PpShrinkSpec, RoleSpec,
     WeightLoad, Workload,
 };
 use crate::workload::blocks;
@@ -181,6 +181,8 @@ fn build_driver_with(
     let mut pp_timings: Vec<Option<PpTiming>> = Vec::new();
     // SPOTLAB: PP package 4. Decoder layers per stage, per role (width > 1).
     let mut pp_stage_layers: Vec<Option<Vec<u32>>> = Vec::new();
+    // SPOTLAB: PP recovery. Prevalidated narrower layouts per role (shrink policy only).
+    let mut pp_variants: Vec<Vec<inference_lab::simulation::PpVariant>> = Vec::new();
     let eff = cfg.network.transport_efficiency;
     if !(eff > 0.0 && eff <= 1.0) {
         return Err(format!("network.transport_efficiency {eff} must lie in (0, 1]"));
@@ -340,29 +342,58 @@ fn build_driver_with(
             if let Some(a) = &sched.pipeline.analytic_traversal_s {
                 cluster.pricer = Some(Arc::new(a.clone()));
             }
-            let (layout, timing, info) = pp_stage_setup(cfg, role, rc, ty, &model, &cluster, &sched, re.kv_blocks, eff)?;
+            let (layout, timing, mut info) = pp_stage_setup(cfg, role, rc, ty, &model, &cluster, &sched, re.kv_blocks, eff)?;
+            let shrinks = pp_shrink_setup(cfg, role, &model, &cluster, &sched, &layout, &timing)?;
+            if !shrinks.is_empty() {
+                info["shrink"] = json!(shrinks.iter().map(|(l, _, i)| {
+                    let mut i = i.clone();
+                    i["kv_blocks"] = json!(l.blocks);
+                    i
+                }).collect::<Vec<_>>());
+            }
             engines.last_mut().expect("this role's engine entry")["pp"] = info;
             pp_timings.push(Some(timing));
-            Some(layout)
+            pp_variants.push(shrinks.iter().map(|(l, t, _)| inference_lab::simulation::PpVariant {
+                stages: l.stages.len() as u32,
+                kv_cache_capacity: l.kv_cache_capacity,
+                timing: t.clone(),
+            }).collect());
+            Some((layout, shrinks))
         } else {
             pp_timings.push(None);
+            pp_variants.push(Vec::new());
             None
         };
         let pp = if cfg.role_uses_pp(rc) {
-            let stages = match &pp_layout {
-                Some(layout) => (0..layout.stages.len())
+            let stage_loads = |layout: &PpLayout| {
+                (0..layout.stages.len())
                     .map(|s| {
                         let bytes = layout.stage_weight_bytes(s);
                         let (_, fetches, cap, deser_s) = load_of(bytes)?;
                         Ok(WeightLoad::Flow { bytes, fetches, cap_bytes_per_s: Some(cap), deser_s })
                     })
-                    .collect::<Result<Vec<_>, String>>()?,
+                    .collect::<Result<Vec<_>, String>>()
+            };
+            let stages = match &pp_layout {
+                Some((layout, _)) => stage_loads(layout)?,
                 None => vec![load.clone()],
             };
-            pp_stage_layers.push(pp_layout.as_ref().map(|l| {
+            // Shrink layout ids: 100 x width + the planned layout's id (docs/schemas.md).
+            let shrinks = match &pp_layout {
+                Some((_, shrinks)) => shrinks
+                    .iter()
+                    .map(|(l, _, _)| Ok(PpShrinkSpec {
+                        layout: spotlab_core::LayoutId(100 * l.stages.len() as u64 + k as u64),
+                        stages: stage_loads(l)?,
+                    }))
+                    .collect::<Result<Vec<_>, String>>()?,
+                None => Vec::new(),
+            };
+            let pp_layout = pp_layout.as_ref().map(|(l, _)| l);
+            pp_stage_layers.push(pp_layout.map(|l| {
                 l.stages.iter().map(|s| s.end_layer - s.first_layer).collect()
             }));
-            if let Some(layout) = &pp_layout {
+            if let Some(layout) = pp_layout {
                 weight_load.last_mut().expect("this role's weight load")["pp_stage_bytes"] =
                     json!((0..layout.stages.len()).map(|s| layout.stage_weight_bytes(s)).collect::<Vec<_>>());
             }
@@ -377,6 +408,7 @@ fn build_driver_with(
                 local_bytes_per_s: policy.pp_local_reload_gbps.map(gbps_to_bytes),
                 deserialize_bytes_per_s: deser_rate,
                 retain_checkpoints: cfg.network.loader == "download_then_deser",
+                shrinks,
             })
         } else {
             pp_stage_layers.push(None);
@@ -442,6 +474,12 @@ fn build_driver_with(
             json!({ "entry": format!("{entry_router:?}"), "decode": format!("{decode_router:?}") }),
         )
     };
+    let mut topology = topology;
+    for (k, variants) in pp_variants.into_iter().enumerate() {
+        for v in variants {
+            topology = topology.with_pp_variant(k, v)?;
+        }
+    }
     let mut engine = Engine::new(topology);
     // SPOTLAB: PP package 4. Layer ownership of each P/D PP pool: KV hand-offs
     // are split into one leg per stage (NIXL).
@@ -531,6 +569,10 @@ fn build_driver_with(
             replace_at,
             migrate,
             opf,
+            shrink: crate::policy::ShrinkParams {
+                grace_s: cfg.policy.pp_shrink_grace_s.unwrap_or(0.0),
+                restore: cfg.policy.pp_restore.unwrap_or_default(),
+            },
         },
         &inputs,
     )?;
@@ -943,6 +985,68 @@ fn pp_stage_split(
 /// `stage_timing = "equal"` manifests stay byte-identical (no `timing.stage_split` either).
 pub(crate) const EQUAL_SPLIT_MODEL: &str =
     "equal-stage split: tau = T(b)/P of the pp=1 traversal priced at submission";
+
+/// SPOTLAB: PP recovery (pp.md §6.5, §7). Resolve each `[[roles.<role>.pp.shrink]]` layout
+/// from the planned layout's inputs and admission settings (the same HBM, workspace, block
+/// size and `max_model_len`), check it against the planner's `expect`, and derive its stage
+/// timing from the planned timing (same hops; width, depth and split of the narrower layout;
+/// none at width 1, which keeps pass timing). Returns (layout, timing, manifest info).
+fn pp_shrink_setup(
+    cfg: &RunConfig,
+    role: Role,
+    model: &ModelSpec,
+    cluster: &ClusterSpec,
+    sched: &SchedulerConfig,
+    planned: &PpLayout,
+    timing: &PpTiming,
+) -> Result<Vec<(PpLayout, Option<PpTiming>, Value)>, String> {
+    let table = cfg.roles.get(&role.to_string()).and_then(|r| r.pp.as_ref()).expect("PP table");
+    if table.shrink.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !crate::policy::shrinks(cfg.policy_name()?) {
+        return Err(format!(
+            "role {role}: [[roles.{role}.pp.shrink]] layouts need a shrink-capable policy \
+             (pp_shrink_restart)"
+        ));
+    }
+    let pl = &sched.pipeline;
+    table.shrink.iter().map(|entry| {
+        let width = entry.stage_layers.len() as u32;
+        let sub = entry.as_table(table);
+        let layout = PpLayout::resolve(
+            model,
+            PpLayoutInputs {
+                model: sub.model_inputs(),
+                stages: width,
+                tp: planned.tp,
+                ep: planned.ep,
+                hbm_bytes: sub.hbm_bytes,
+                gpu_memory_utilization: sub.gpu_memory_utilization,
+                workspace_bytes: sub.workspace_bytes,
+                block_size: sched.block_size,
+                max_model_len: model.max_seq_len,
+            },
+        )
+        .map_err(|e| format!("role {role}: shrink layout P' = {width}: {e}"))?;
+        layout.check(&sub).map_err(|e| format!("role {role}: shrink layout P' = {width}: {e}"))?;
+        let (t, split_info) = if width > 1 {
+            let (split, info) = pp_stage_split(role, &sub, &layout, cluster.pricer.as_deref(), pl)?;
+            (Some(PpTiming { stages: width, depth: pl.queue_depth(width), split, ..timing.clone() }), info)
+        } else {
+            (None, None)
+        };
+        let info = json!({
+            "p": width,
+            "stage_layers": layout.stages.iter().map(|s| s.layers()).collect::<Vec<_>>(),
+            "weight_bytes_per_rank": layout.stages.iter().map(|s| s.weight_bytes_per_rank.round() as u64).collect::<Vec<_>>(),
+            "stage_kv_blocks": layout.stages.iter().map(|s| s.blocks).collect::<Vec<_>>(),
+            "queue_depth": t.as_ref().map(|t| t.depth),
+            "stage_split": split_info,
+        });
+        Ok((layout, t, info))
+    }).collect()
+}
 
 /// SPOTLAB: PP package 3. A configured PP role with width > 1: resolve its stage layout from
 /// the model and `[roles.<role>.pp]` (pp.md §4), check it against the planner's `expect` and

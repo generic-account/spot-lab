@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# One-burst-run driver for validation ladder steps 1b-4 (docs/design/pp-exp1.md §7):
-#   burst run --wait --max-hours H -- bash experiments/pp_ladder/burst_ladder.sh
+# One-burst-run driver for validation ladder steps 1b-5 (docs/design/pp-exp1.md §7, pp.md §6.5):
+#   burst run --wait --max-hours H -- bash experiments/pp_ladder/burst_ladder.sh [SPEC_NAME ...]
+# With spec names (e.g. l5_llama70b_pp6_shrink) only those are planned and run.
 # Plans the five specs with task.sh (which builds the binary), runs step 1b's two direct
 # spotlab-run invocations, then runs the five plans concurrently. Outputs under $BURST_OUT:
 # plans/<name>/, runs_<name>/, step1/{legacy,pp1}/.
@@ -8,7 +9,9 @@ set -uo pipefail
 cd -- "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 T="--timing-dir data/timing/specs --systems data/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f --no-refstats"
 python=$BURST_ENV/venv/bin/python
-names=(l2_llama8b_lone l2_llama8b_sat l3_llama70b_pp5_lone l3_llama70b_pp5_sat l4_llama70b_pp5_kill)
+names=(l2_llama8b_lone l2_llama8b_sat l3_llama70b_pp5_lone l3_llama70b_pp5_sat l4_llama70b_pp5_kill
+       l5_llama70b_pp6_shrink)
+(( $# )) && names=("$@")
 mkdir -p "$BURST_OUT/plans"
 for n in "${names[@]}"; do
     bash tools/burst/task.sh plan "experiments/pp_ladder/$n.toml" --stage main $T || echo "PLAN FAILED $n"
@@ -41,4 +44,9 @@ for n in "${names[@]}"; do
     pids+=($!)
 done
 wait
+if [[ -d $BURST_OUT/runs_l5_llama70b_pp6_shrink ]]; then
+    "$python" -m analysis.pp_ladder step5 --runs "$BURST_OUT/runs_l5_llama70b_pp6_shrink" \
+        --tb experiments/pp_ladder/tb_llama70b_l40s_tp1.json > "$BURST_OUT/step5.json"
+    echo "step5 exit $?"
+fi
 echo ladder done

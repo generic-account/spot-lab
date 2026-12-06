@@ -420,6 +420,121 @@ def test_pp_run_configs_identity_and_policy_params(tmp_path):
     assert len(legacy) and not legacy["feasible"].any()
 
 
+def test_shrink_policy_writes_prevalidated_narrower_layouts(tmp_path):
+    """pp_shrink_restart (pp.md §6.5): each PP candidate carries every narrower layout that fits
+    one max_model_len sequence under the same inputs (here PP4 -> [3]; PP2 does not fit), with
+    the planner's expect values Rust recomputes; vllm_restart candidates carry none."""
+    p = pp_spec(tmp_path, agg(policy='["vllm_restart", "pp_shrink_restart"]',
+                              extra='pp_shrink_grace_s = [0, 30]\npp_restore = ["drain", "restart"]'))
+    P.plan(p, opts(tmp_path / "o"))
+    lines = [json.loads(l) for l in (tmp_path / "o/plan.jsonl").read_text().splitlines()]
+    cfgs = [tomllib.loads((tmp_path / "o" / l["toml"]).read_text()) for l in lines]
+    seen = set()
+    for cfg in cfgs:
+        width = cfg["candidate"]["aggregated"]["pp"]
+        lay = cfg["roles"]["aggregated"]["pp"]
+        pol = cfg.get("policy", {})
+        if cfg["candidate"]["policy"] == "vllm_restart":
+            assert "shrink" not in lay and "pp_shrink_grace_s" not in pol
+            continue
+        seen.add((width, pol["pp_shrink_grace_s"], pol["pp_restore"]))
+        assert isinstance(pol["pp_shrink_grace_s"], float)
+        want = [3] if width == 4 else []
+        assert [len(s["stage_layers"]) for s in lay.get("shrink", [])] == want
+        for s in lay.get("shrink", []):
+            assert s["stage_layers"] == PPL.stage_layers(80, len(s["stage_layers"]))
+            assert s["expect"]["kv_blocks"] > 0 and len(s["expect"]["weight_bytes_per_rank"]) == 3
+            assert set(s) == {"stage_layers", "expect"}
+    assert seen == {(w, g, r) for w in (3, 4) for g in (0.0, 30.0) for r in ("drain", "restart")}
+
+
+def _rust_candidate_id(cfg: dict) -> str:
+    """Python mirror of Rust `driver::build::manifest::candidate_id` on a written run config:
+    `[candidate]` (+ speculation), `[policy]` when present, and every role's `[roles.<role>.pp]`
+    exactly as written."""
+    cand = dict(cfg["candidate"])
+    spec = {r: f"{t['spec']['method']}-{t['spec']['nextn']}" for r, t in (cfg.get("roles") or {}).items()
+            if isinstance(t.get("spec"), dict) and "method" in t["spec"] and "nextn" in t["spec"]}
+    if spec:
+        cand["spec"] = spec
+    pp = {r: {"pp": t["pp"]} for r, t in (cfg.get("roles") or {}).items() if "pp" in t}
+    if "policy" not in cfg and not pp:
+        return id_of(cand)
+    out = {"candidate": cand}
+    if "policy" in cfg:
+        out["policy"] = cfg["policy"]
+    if pp:
+        out["roles"] = pp
+    return id_of(out)
+
+
+def test_shrink_candidate_id_hashes_the_written_pp_table(tmp_path):
+    """Review fix: the planner candidate key of a pp_shrink_restart candidate hashes the
+    `[roles.<role>.pp]` table as written (with its `shrink` entries), as spotlab-run does;
+    vllm_restart ids are the pre-shrink ids (`table()` alone)."""
+    p = pp_spec(tmp_path, agg(policy='["vllm_restart", "pp_shrink_restart"]'))
+    P.plan(p, opts(tmp_path / "o"))
+    lines = [json.loads(l) for l in (tmp_path / "o/plan.jsonl").read_text().splitlines()]
+    n_shrink = 0
+    for l in lines:
+        cfg = tomllib.loads((tmp_path / "o" / l["toml"]).read_text())
+        lay = cfg["roles"]["aggregated"]["pp"]
+        assert l["meta"]["candidate_key"] == _rust_candidate_id(cfg), (cfg["candidate"]["policy"], lay.get("shrink"))
+        n_shrink += bool(lay.get("shrink"))
+        if cfg["candidate"]["policy"] == "vllm_restart":
+            assert "shrink" not in lay
+    assert n_shrink, "no candidate carried shrink layouts"
+
+
+def test_shrink_candidate_id_matches_spotlab_run(tmp_path):
+    """End to end: spotlab-run's manifest `candidate_id` of a shrink candidate is the planner key."""
+    import subprocess
+
+    from tools.tests.test_search_v3 import _bin
+
+    if _bin() is None:
+        pytest.skip("spotlab-run not built (tools/cargo_shared.sh build ...)")
+
+    import tomli_w
+
+    p = pp_spec(tmp_path, agg(policy='["pp_shrink_restart"]'))
+    P.plan(p, opts(tmp_path / "o"))
+    lines = [json.loads(l) for l in (tmp_path / "o/plan.jsonl").read_text().splitlines()]
+    for l in lines:
+        cfg = tomllib.loads((tmp_path / "o" / l["toml"]).read_text())
+        if not cfg["roles"]["aggregated"]["pp"].get("shrink"):
+            continue
+        d = tmp_path / "run"
+        d.mkdir()
+        (d / "in.toml").write_text(tomli_w.dumps(cfg))
+        r = subprocess.run([str(_bin()), str(d / "in.toml"), str(d / "out")], capture_output=True, text=True,
+                           cwd=ROOT, timeout=900)
+        assert r.returncode == 0, r.stderr[-3000:]
+        assert json.loads((d / "out/manifest.json").read_text())["candidate_id"] == l["meta"]["candidate_key"]
+        return
+    pytest.fail("no shrink candidate planned")
+
+
+def test_shrink_layouts_are_monotone_and_fit_max_context(tmp_path):
+    ctx = fixture_ctx(tmp_path)
+    model = ctx.model
+    inputs = PPL.PPInputs.from_entry(ctx.model_entry)
+    for pp in range(2, 9):
+        pl, why = PPL.resolve_layout(model, inputs, tp=4, ep=4, pp=pp, hbm_bytes=48 << 30,
+                                     gpu_memory_utilization=0.9, workspace_bytes=2_000_000_000, block_size=16)
+        if pl is None or why:
+            continue
+        out = PPL.shrink_layouts(model, pl, model.max_seq_len)
+        widths = [s.pp for s in out]
+        assert widths == list(range(pp - 1, pp - 1 - len(widths), -1))
+        assert all(s.kv_blocks * 16 >= model.max_seq_len for s in out)
+        if widths:
+            nxt, why2 = PPL.resolve_layout(model, inputs, tp=4, ep=4, pp=widths[-1] - 1, hbm_bytes=48 << 30,
+                                           gpu_memory_utilization=0.9, workspace_bytes=2_000_000_000,
+                                           block_size=16) if widths[-1] > 1 else (None, ["end"])
+            assert nxt is None or why2 or nxt.kv_blocks * 16 < model.max_seq_len
+
+
 def test_pp_params_need_a_pp_role(tmp_path):
     p = pp_spec(tmp_path, agg(pp="[1]", extra="pp_detect_s = [5]"), search_extra='variant = ["bf16"]').read_text()
     p = p.replace('instance_types = ["g6e.2xlarge"]', 'instance_types = ["p5.48xlarge"]').replace("tp = [1]", "tp = [4]")
