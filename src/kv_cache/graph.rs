@@ -30,10 +30,10 @@
 //! The graph is shared by the topology's workers behind a mutex; the
 //! engine is single-threaded, so the lock only serialises.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use super::flows::{Admitted, EdgeId, FlowClass, Flows, Owner, PendingFlow, SharingPolicy};
+use super::flows::{Admitted, EdgeId, FlowClass, FlowStat, Flows, Owner, PendingFlow, SharingPolicy};
 use super::radix::{
     HbmEvicted, KvBytesFn, NodeId, Radix, RadixTier, SharedRadix, Span, TierEvicted, TierSource,
     TierSourceRange,
@@ -334,8 +334,148 @@ pub struct MemoryGraph {
     /// SPOTLAB: patch 7. Deadlines of noticed workers: hand-offs leaving
     /// them are tagged with it.
     worker_deadlines: HashMap<WorkerId, f64>,
+    /// SPOTLAB: PP package 4. Layer-sliced KV transfers in flight, by
+    /// logical id; each leg's flow id maps to its transfer.
+    kv_transfers: HashMap<String, KvTransfer>,
+    kv_leg_parent: HashMap<String, String>,
+    /// Logical transfers completed (last leg, or zero bytes) and not yet
+    /// collected, per owner; their folded completion records.
+    kv_done: HashMap<Owner, HashSet<String>>,
+    kv_stats: HashMap<String, FlowStat>,
+    /// Ended transfers' legs (moved bytes), until collected.
+    kv_ended_legs: HashMap<String, Vec<KvLeg>>,
 }
 
+
+/// SPOTLAB: PP package 4 (docs/design/pp.md §6.3). What a layer-sliced KV
+/// transfer between PP workers carries, which sets its flow class, NIC
+/// protocol and per-leg cap.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum KvTransferKind {
+    /// Prefill → decode hand-off: `handoff` class, owned by
+    /// [`Owner::Handoff`]; each leg takes its source NIC's
+    /// `handoff_protocol` and per-flow cap (`handoff_flow_cap`).
+    Handoff,
+    /// Context migration (decode migration, SpotServe reconfiguration):
+    /// `rec` class, owned by [`Owner::Migration`]; each leg takes its source
+    /// NIC's `migration_protocol` (else `handoff_protocol`), pays `setup_s`
+    /// on top of the path latency and carries `cap_bytes_per_s`.
+    Migration {
+        setup_s: f64,
+        cap_bytes_per_s: Option<f64>,
+    },
+}
+
+impl KvTransferKind {
+    fn owner(self) -> Owner {
+        match self {
+            Self::Handoff => Owner::Handoff,
+            Self::Migration { .. } => Owner::Migration,
+        }
+    }
+
+    fn class(self) -> FlowClass {
+        match self {
+            Self::Handoff => FlowClass::Handoff,
+            Self::Migration { .. } => FlowClass::Rec,
+        }
+    }
+}
+
+/// SPOTLAB: PP package 4. One logical KV transfer between two workers whose
+/// members own contiguous decoder-layer ranges: `from_layers[i]` layers on
+/// `from`'s member `i` (stage order; `[L]` for a one-member worker), the same
+/// for `to`. `bytes` is the logical transfer size (all layers, after any
+/// prefix skip); the legs split it by layer ownership.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KvTransferSpec<'a> {
+    pub from: WorkerId,
+    pub from_layers: &'a [u32],
+    pub to: WorkerId,
+    pub to_layers: &'a [u32],
+    pub bytes: u64,
+    pub kind: KvTransferKind,
+}
+
+/// SPOTLAB: PP package 4. One leg of a layer-sliced KV transfer: the bytes of
+/// the `layers` both `src_slot` (a member of the source) and `dst_slot` (a
+/// member of the destination) own, from `src_node` to `dst_node`. `id` is the
+/// leg's flow id, a stable child of the logical transfer's id.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvLeg {
+    pub id: String,
+    pub src_slot: usize,
+    pub dst_slot: usize,
+    pub src_node: usize,
+    pub dst_node: usize,
+    pub layers: u32,
+    pub bytes: u64,
+    /// Bytes this leg moved: `bytes` once it completed, else what it sent
+    /// before a cancellation (set when the transfer ends).
+    pub moved: u64,
+}
+
+/// The flow id of leg `(src slot, dst slot)` of logical transfer `id`.
+pub fn kv_leg_id(id: &str, src_slot: usize, dst_slot: usize) -> String {
+    format!("{id}@{src_slot}>{dst_slot}")
+}
+
+/// SPOTLAB: PP package 4. The layer-to-member plan of a transfer of `bytes`
+/// from members owning `src` layers each (stage order) to members owning
+/// `dst` layers each: one `(src slot, dst slot, layers, bytes)` per pair of
+/// members whose contiguous layer ranges intersect, ordered by source then
+/// destination slot. A leg's bytes are its layers' share of `bytes`, exactly
+/// apportioned so the legs sum to `bytes` (`⌊B·b/L⌋ − ⌊B·a/L⌋` for the layer
+/// range `[a, b)`; exact per-layer bytes when `L` divides `B`, as plain
+/// attention KV does). Both sides must own the same number of layers.
+pub fn layer_leg_plan(
+    src: &[u32],
+    dst: &[u32],
+    bytes: u64,
+) -> Result<Vec<(usize, usize, u32, u64)>, String> {
+    let total: u64 = src.iter().map(|&n| u64::from(n)).sum();
+    let total_dst: u64 = dst.iter().map(|&n| u64::from(n)).sum();
+    if src.is_empty() || dst.is_empty() || src.contains(&0) || dst.contains(&0) {
+        return Err("KV transfer plan: every member must own at least one layer".into());
+    }
+    if total != total_dst {
+        return Err(format!(
+            "KV transfer plan: source owns {total} layers, destination {total_dst}"
+        ));
+    }
+    let at = |layer: u64| -> u64 { ((u128::from(bytes) * u128::from(layer)) / u128::from(total)) as u64 };
+    let bounds = |v: &[u32]| -> Vec<u64> {
+        std::iter::once(0)
+            .chain(v.iter().scan(0u64, |acc, &n| {
+                *acc += u64::from(n);
+                Some(*acc)
+            }))
+            .collect()
+    };
+    let (sb, db) = (bounds(src), bounds(dst));
+    let mut legs = Vec::new();
+    for si in 0..src.len() {
+        for dj in 0..dst.len() {
+            let (lo, hi) = (sb[si].max(db[dj]), sb[si + 1].min(db[dj + 1]));
+            if hi > lo {
+                legs.push((si, dj, (hi - lo) as u32, at(hi) - at(lo)));
+            }
+        }
+    }
+    Ok(legs)
+}
+
+/// SPOTLAB: PP package 4. A layer-sliced KV transfer in flight.
+#[derive(Debug, Clone)]
+struct KvTransfer {
+    owner: Owner,
+    from: WorkerId,
+    legs: Vec<KvLeg>,
+    /// Legs (by index) still moving.
+    left: BTreeSet<usize>,
+    /// Completion records of the legs so far, folded.
+    stat: Option<FlowStat>,
+}
 /// A graph shared by the topology's workers.
 pub type SharedMemoryGraph = Arc<Mutex<MemoryGraph>>;
 
@@ -392,6 +532,11 @@ impl MemoryGraph {
             nics: BTreeMap::new(),
             externals: BTreeMap::new(),
             worker_deadlines: HashMap::new(),
+            kv_transfers: HashMap::new(),
+            kv_leg_parent: HashMap::new(),
+            kv_done: HashMap::new(),
+            kv_stats: HashMap::new(),
+            kv_ended_legs: HashMap::new(),
         }
     }
 
@@ -903,6 +1048,10 @@ impl MemoryGraph {
     /// Abandon `request`'s hand-off transfer (its decoder or its source
     /// is gone).
     pub fn cancel_handoff(&mut self, request: &str) {
+        // SPOTLAB: PP package 4. A layer-sliced hand-off cancels every leg.
+        if self.cancel_kv_transfer(request).is_some() {
+            return;
+        }
         self.flows.cancel(request);
     }
 
@@ -2817,6 +2966,10 @@ impl MemoryGraph {
     /// SPOTLAB: patch 8. Abandon decode migration flow `id`, returning the
     /// bytes it had left to send (`None` when it is not in flight).
     pub fn cancel_migration_remaining(&mut self, id: &str) -> Option<f64> {
+        // SPOTLAB: PP package 4. A layer-sliced copy: the bytes its legs had left.
+        if let Some(legs) = self.cancel_kv_transfer(id) {
+            return Some(legs.iter().map(|l| l.bytes.saturating_sub(l.moved) as f64).sum());
+        }
         if self.flows.owner_of(id) == Some(Owner::Migration) {
             self.flows.cancel_remaining(id)
         } else {
@@ -2827,6 +2980,9 @@ impl MemoryGraph {
     /// SPOTLAB: patch 8. Abandon decode migration flow `id` (no-op when it
     /// is not in flight).
     pub fn cancel_migration(&mut self, id: &str) {
+        if self.cancel_kv_transfer(id).is_some() {
+            return;
+        }
         if self.flows.owner_of(id) == Some(Owner::Migration) {
             self.flows.cancel(id);
         }
@@ -2883,6 +3039,8 @@ impl MemoryGraph {
     /// Writes that landed become resident; TTL-expired entries are dropped.
     pub fn advance(&mut self, now: f64) -> Vec<(Owner, String)> {
         let done = self.flows.advance(now);
+        // SPOTLAB: PP package 4. Legs report through their logical transfer.
+        self.absorb_kv_legs(&done);
         for (_, id) in &done {
             if let Some(fill) = self.pending_stage_fills.remove(id) {
                 let mut radix = self.radix.lock().unwrap();
@@ -2921,6 +3079,10 @@ impl MemoryGraph {
 
     pub fn take_completed(&mut self, owner: Owner) -> Option<HashSet<String>> {
         let mut completed = self.flows.take_completed(owner);
+        // SPOTLAB: PP package 4. Logical layer-sliced transfers.
+        if let Some(done) = self.kv_done.remove(&owner) {
+            completed.get_or_insert_with(HashSet::new).extend(done);
+        }
         if let Owner::Worker(worker) = owner {
             if !self.wake_workers.is_empty() && self.wake_workers.remove(&worker) {
                 completed.get_or_insert_with(HashSet::new);
@@ -2932,6 +3094,8 @@ impl MemoryGraph {
     pub fn owners_with_completions(&self) -> Vec<Owner> {
         let mut owners = self.flows.owners_with_completions();
         owners.extend(self.wake_workers.iter().copied().map(Owner::Worker));
+        // SPOTLAB: PP package 4.
+        owners.extend(self.kv_done.iter().filter(|(_, s)| !s.is_empty()).map(|(o, _)| *o));
         owners.sort_by_key(|owner| match owner {
             Owner::Worker(w) => (0, *w),
             Owner::Handoff => (1, 0),
@@ -3054,6 +3218,346 @@ pub struct EdgeTotals {
     /// Capacity of one instance, bytes/s.
     pub capacity: f64,
     pub bytes_moved: f64,
+}
+
+/// SPOTLAB: PP package 4 (docs/design/pp.md §6.3). Layer-sliced KV
+/// transport between workers whose members own contiguous layer ranges: a
+/// PP prefill stage set to a PP1 decoder (P sources sharing one ingress), a
+/// matched PP→PP migration (P corresponding pairs), and in general any
+/// layer-to-member intersection (the SpotServe reconfiguration reuses it).
+/// One logical transfer is reported once, at its last leg; legs are flows
+/// with stable child ids ([`kv_leg_id`]) in source then destination slot
+/// order, each over its source NIC egress (protocol sub-cap and total), the
+/// core, and its destination NIC ingress, with the per-pair cap. A zero-byte
+/// leg moves nothing and is not submitted; an all-zero transfer completes at
+/// once without NIC work. Both ends need shared NICs: a PP transfer has no
+/// NIC-off route.
+impl MemoryGraph {
+    /// Whether `w` is a multi-member (PP) worker of the graph.
+    pub fn is_pp_worker(&self, w: WorkerId) -> bool {
+        self.pp_members.contains_key(&w)
+    }
+
+    /// The nodes of `w`'s members in stage order (one for a PP1 worker).
+    fn kv_member_nodes(&self, w: WorkerId) -> Vec<usize> {
+        match self.pp_members.get(&w) {
+            Some(nodes) => nodes.clone(),
+            None => vec![self.node_of[w]],
+        }
+    }
+
+    /// Route and per-leg cap of a leg from `src` to `dst` node.
+    fn kv_leg_route(
+        &self,
+        src: usize,
+        dst: usize,
+        kind: KvTransferKind,
+    ) -> Result<(Path, Option<f64>), String> {
+        let nic_off = |n: usize| {
+            format!(
+                "PP KV transfer: node {n} has no shared NIC (PP transfers need NICs; \
+                 [network] handoff_protocol \"off\" is not supported with PP)"
+            )
+        };
+        let sn = self.nics.get(&src).ok_or_else(|| nic_off(src))?;
+        if !self.nics.contains_key(&dst) {
+            return Err(nic_off(dst));
+        }
+        let (proto, cap, setup) = match kind {
+            KvTransferKind::Handoff => (sn.handoff_protocol.clone(), sn.handoff_flow_cap, 0.0),
+            KvTransferKind::Migration { setup_s, cap_bytes_per_s } => (
+                sn.migration_protocol.clone().or_else(|| sn.handoff_protocol.clone()),
+                cap_bytes_per_s,
+                setup_s.max(0.0),
+            ),
+        };
+        let proto = proto.ok_or_else(|| {
+            format!("PP KV transfer: node {src}'s NIC names no hand-off or migration protocol")
+        })?;
+        let mut path = Path::default();
+        if src != dst {
+            self.nic_leg(src, Some(&proto), true, &mut path)?;
+            path.edges.extend(self.core_edge);
+            self.nic_leg(dst, Some(&proto), false, &mut path)?;
+        } else {
+            self.check_node_live(src)?;
+        }
+        path.latency += setup;
+        Ok((path, cap))
+    }
+
+    /// The legs of `spec` as logical transfer `id`, with their routes and
+    /// caps (nothing submitted).
+    pub fn plan_kv_transfer(
+        &self,
+        id: &str,
+        spec: &KvTransferSpec<'_>,
+    ) -> Result<Vec<(KvLeg, Path, Option<f64>)>, String> {
+        self.check_gpu(spec.from)?;
+        self.check_gpu(spec.to)?;
+        let (sn, dn) = (self.kv_member_nodes(spec.from), self.kv_member_nodes(spec.to));
+        if sn.len() != spec.from_layers.len() || dn.len() != spec.to_layers.len() {
+            return Err(format!(
+                "KV transfer {id}: worker {} has {} members for {} layer counts, worker {} has {} for {}",
+                spec.from,
+                sn.len(),
+                spec.from_layers.len(),
+                spec.to,
+                dn.len(),
+                spec.to_layers.len()
+            ));
+        }
+        layer_leg_plan(spec.from_layers, spec.to_layers, spec.bytes)?
+            .into_iter()
+            .map(|(i, j, layers, bytes)| {
+                let (path, cap) = self.kv_leg_route(sn[i], dn[j], spec.kind)?;
+                Ok((
+                    KvLeg {
+                        id: kv_leg_id(id, i, j),
+                        src_slot: i,
+                        dst_slot: j,
+                        src_node: sn[i],
+                        dst_node: dn[j],
+                        layers,
+                        bytes,
+                        moved: 0,
+                    },
+                    path,
+                    cap,
+                ))
+            })
+            .collect()
+    }
+
+    /// Start logical KV transfer `id` of `spec` now; returns its legs. An id
+    /// already in flight (or completed and uncollected) is an error, as is
+    /// a leg with no route; nothing is submitted then.
+    pub fn submit_kv_transfer(
+        &mut self,
+        id: &str,
+        spec: &KvTransferSpec<'_>,
+        now: f64,
+    ) -> Result<Vec<KvLeg>, String> {
+        let owner = spec.kind.owner();
+        if self.kv_transfers.contains_key(id)
+            || self.kv_done.get(&owner).is_some_and(|s| s.contains(id))
+            || self.flows.contains(id)
+        {
+            return Err(format!("KV transfer {id} is already in flight"));
+        }
+        let plan = self.plan_kv_transfer(id, spec)?;
+        if let KvTransferKind::Migration { cap_bytes_per_s: Some(c), .. } = spec.kind {
+            if !(c > 0.0) {
+                return Err(format!("KV transfer {id}: rate cap must be > 0"));
+            }
+        }
+        let deadline = self.worker_deadlines.get(&spec.from).copied();
+        let mut left = BTreeSet::new();
+        for (k, (leg, path, cap)) in plan.iter().enumerate() {
+            if leg.bytes == 0 {
+                continue;
+            }
+            self.flows
+                .try_submit_capped(leg.id.clone(), owner, path.edges.clone(), leg.bytes, path.latency, *cap, now)?;
+            self.flows.tag(&leg.id, Some(spec.from), deadline);
+            self.kv_leg_parent.insert(leg.id.clone(), id.to_string());
+            left.insert(k);
+        }
+        let legs: Vec<KvLeg> = plan.into_iter().map(|(leg, _, _)| leg).collect();
+        if left.is_empty() {
+            let mut ended = legs.clone();
+            for l in &mut ended {
+                l.moved = l.bytes;
+            }
+            self.kv_ended_legs.insert(id.to_string(), ended);
+            self.kv_done.entry(owner).or_default().insert(id.to_string());
+        } else {
+            self.kv_transfers.insert(
+                id.to_string(),
+                KvTransfer {
+                    owner,
+                    from: spec.from,
+                    legs: legs.clone(),
+                    left,
+                    stat: None,
+                },
+            );
+        }
+        Ok(legs)
+    }
+
+    /// Whether `id` is a layer-sliced transfer in flight or completed and
+    /// not yet collected.
+    pub fn is_kv_transfer(&self, id: &str) -> bool {
+        self.kv_transfers.contains_key(id) || self.kv_done.values().any(|s| s.contains(id))
+    }
+
+    /// Fold leg completions `done` (from [`Flows::advance`]) into their
+    /// logical transfers: a leg's own completion is withdrawn; the transfer's
+    /// is queued at its last leg.
+    fn absorb_kv_legs(&mut self, done: &[(Owner, String)]) {
+        if self.kv_leg_parent.is_empty() {
+            return;
+        }
+        for (owner, leg) in done {
+            let Some(id) = self.kv_leg_parent.remove(leg) else {
+                continue;
+            };
+            self.flows.take_completion(*owner, leg);
+            let stat = self.flows.take_flow_stat(leg);
+            let Some(t) = self.kv_transfers.get_mut(&id) else {
+                continue;
+            };
+            if let Some(k) = t.legs.iter().position(|l| &l.id == leg) {
+                t.left.remove(&k);
+                t.legs[k].moved = t.legs[k].bytes;
+            }
+            if let Some(s) = stat {
+                t.stat = Some(match t.stat.take() {
+                    None => s,
+                    Some(a) => fold_leg_stat(a, s),
+                });
+            }
+            if t.left.is_empty() {
+                let t = self.kv_transfers.remove(&id).expect("present");
+                if let Some(s) = t.stat {
+                    self.kv_stats.insert(id.clone(), s);
+                }
+                self.kv_ended_legs.insert(id.clone(), t.legs);
+                self.kv_done.entry(t.owner).or_default().insert(id);
+            }
+        }
+    }
+
+    /// Abandon logical KV transfer `id`: cancel its legs still moving.
+    /// Returns its legs with the bytes each moved (completed legs whole);
+    /// `None` when `id` is not a layer-sliced transfer in flight. The legs
+    /// stay readable with [`Self::take_kv_legs`] until collected.
+    pub fn cancel_kv_transfer(&mut self, id: &str) -> Option<Vec<KvLeg>> {
+        if let Some(mut t) = self.kv_transfers.remove(id) {
+            for k in std::mem::take(&mut t.left) {
+                let leg = &mut t.legs[k];
+                self.kv_leg_parent.remove(&leg.id);
+                let left = self.flows.cancel_remaining(&leg.id).unwrap_or(0.0);
+                leg.moved = leg.bytes.saturating_sub(left.round() as u64);
+            }
+            self.kv_ended_legs.insert(id.to_string(), t.legs.clone());
+            return Some(t.legs);
+        }
+        for set in self.kv_done.values_mut() {
+            if set.remove(id) {
+                self.kv_stats.remove(id);
+                return self.kv_ended_legs.get(id).cloned();
+            }
+        }
+        None
+    }
+
+    /// The legs of an ended transfer (completed, collected or cancelled),
+    /// with their moved bytes, drained.
+    pub fn take_kv_legs(&mut self, id: &str) -> Option<Vec<KvLeg>> {
+        self.kv_ended_legs.remove(id)
+    }
+
+    /// Completion record of a delivered transfer `id`, drained: a
+    /// layer-sliced transfer's folds its legs' (submitted at the first,
+    /// completed at the last; deadline met only if every leg met it, the
+    /// smallest slack, the largest slowdown); else the flow's own.
+    pub fn take_transfer_stat(&mut self, id: &str) -> Option<FlowStat> {
+        self.kv_stats.remove(id).or_else(|| self.flows.take_flow_stat(id))
+    }
+
+    /// Seconds logical transfer `spec` would take from now: its legs enter
+    /// together and share every edge with each other and the flows in
+    /// flight, which run forward with no other arrivals
+    /// ([`Flows::project_group_admission_at`]); done at its last leg. Zero
+    /// for a transfer with no bytes.
+    pub fn estimate_kv_transfer(&self, spec: &KvTransferSpec<'_>) -> Result<f64, String> {
+        let legs = self.kv_pending_legs(spec)?;
+        if legs.is_empty() {
+            return Ok(0.0);
+        }
+        let a = self.flows.project_group_admission_at(self.flows.now(), &|_| None, usize::MAX, &[legs])[0];
+        Ok(if a.end.is_finite() { a.end - self.flows.now() } else { f64::INFINITY })
+    }
+
+    fn kv_pending_legs(&self, spec: &KvTransferSpec<'_>) -> Result<Vec<PendingFlow>, String> {
+        let deadline = self.worker_deadlines.get(&spec.from).copied();
+        Ok(self
+            .plan_kv_transfer("estimate", spec)?
+            .into_iter()
+            .filter(|(leg, _, _)| leg.bytes > 0)
+            .map(|(leg, path, cap)| PendingFlow {
+                path: path.edges,
+                bytes: leg.bytes as f64,
+                latency: path.latency,
+                cap,
+                class: spec.kind.class(),
+                deadline,
+            })
+            .collect())
+    }
+
+    /// Projected admission of migration copies through a source queue of
+    /// `slots` slots ([`Self::project_migration_queue`] for layer-sliced
+    /// transfers): the in-flight logical transfers `active` (ids of
+    /// layer-sliced transfers or single flows) hold a slot each until their
+    /// last leg completes; each of `pending`, in order, enters as one group
+    /// once a slot frees. Requested at `now`.
+    pub fn project_kv_queue(
+        &self,
+        active: &[String],
+        slots: usize,
+        pending: &[KvTransferSpec<'_>],
+        now: f64,
+    ) -> Result<Vec<Admitted>, String> {
+        let groups = pending
+            .iter()
+            .map(|s| self.kv_pending_legs(s))
+            .collect::<Result<Vec<_>, String>>()?;
+        let key_of = |flow: &str| -> Option<u64> {
+            let logical = self.kv_leg_parent.get(flow).map(String::as_str).unwrap_or(flow);
+            active.iter().position(|a| a == logical).map(|k| k as u64)
+        };
+        let mut out = self.flows.project_group_admission_at(now, &key_of, slots, &groups);
+        // A zero-byte transfer completes as it enters (no legs to project).
+        for (o, g) in out.iter_mut().zip(&groups) {
+            if g.is_empty() {
+                let t = now.max(self.flows.now());
+                *o = Admitted { enter: t, flowing: t, latency_left: 0.0, end: t };
+            }
+        }
+        Ok(out)
+    }
+
+    /// The deadline-tagged source of in-flight transfer `id`'s legs.
+    pub fn kv_transfer_source(&self, id: &str) -> Option<WorkerId> {
+        self.kv_transfers.get(id).map(|t| t.from)
+    }
+}
+
+/// Fold two leg completion records of one logical transfer.
+fn fold_leg_stat(a: FlowStat, b: FlowStat) -> FlowStat {
+    let met = match (a.deadline_met, b.deadline_met) {
+        (Some(x), Some(y)) => Some(x && y),
+        (x, None) => x,
+        (None, y) => y,
+    };
+    let slack = match (a.slack_at_completion, b.slack_at_completion) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, None) => x,
+        (None, y) => y,
+    };
+    FlowStat {
+        class: a.class,
+        deadline_t: a.deadline_t.or(b.deadline_t),
+        submitted_at: a.submitted_at.min(b.submitted_at),
+        completed_at: a.completed_at.max(b.completed_at),
+        alone_s: a.alone_s.max(b.alone_s),
+        slowdown: a.slowdown.max(b.slowdown),
+        deadline_met: met,
+        slack_at_completion: slack,
+    }
 }
 
 #[cfg(test)]

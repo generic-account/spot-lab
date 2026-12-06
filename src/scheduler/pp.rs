@@ -355,6 +355,33 @@ impl Scheduler {
         self.kv_cache_manager.free_request(&mut r);
         Some(())
     }
+
+    /// SPOTLAB: PP package 4. Entries of `request_id` (any attempt) still in
+    /// flight: a request may leave the pipeline (hand-off, migration freeze)
+    /// only with none.
+    pub(crate) fn pp_entries_in_flight(&self, request_id: &str) -> u32 {
+        self.pp.as_ref().map_or(0, |p| {
+            p.inflight.iter().filter(|((id, _), _)| id == request_id).map(|(_, &n)| n).sum()
+        })
+    }
+
+    /// SPOTLAB: PP package 4. A disaggregated prefill replica: remove and
+    /// return every running request whose prefill is complete, with no
+    /// entry in flight, and which is not finished ([`Self::take_prefill_complete`]
+    /// for the pipeline). They keep their blocks until the hand-off drains.
+    pub(crate) fn take_pp_prefill_complete(&mut self) -> Vec<Request> {
+        let mut handed = Vec::new();
+        let mut i = 0;
+        while i < self.running.len() {
+            let r = &self.running[i];
+            if !r.is_prefill() && !r.is_finished() && self.pp_inflight(r) == 0 {
+                handed.push(self.running.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        handed
+    }
 }
 
 #[cfg(test)]

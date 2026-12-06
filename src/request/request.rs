@@ -80,6 +80,15 @@ pub struct Request {
     /// `None` until hand-off routing, and always `None` in aggregated mode.
     pub decode_cached_tokens: Option<u32>,
 
+    /// SPOTLAB: PP package 4 (docs/design/pp.md §6.3, vLLM 0.32 NIXL). Set
+    /// while the request is on a NIXL prefill worker: the output tokens the
+    /// client held when it entered. The prefill-side call runs with a
+    /// one-token limit, so its sampled token is internal: the request never
+    /// finishes there ([`Self::is_finished`]) and, at hand-off delivery, its
+    /// output goes back to this count and the decoder recomputes the last
+    /// input position before sampling. `None` elsewhere.
+    pub pd_base: Option<u32>,
+
     /// The prefix lookup that decided `num_cached_tokens`: when it happened
     /// and what it found where (diagnostics, `--request-csv`). Set on the
     /// first admission decision; later lookups (after a preemption or a
@@ -276,6 +285,7 @@ impl Request {
             num_output_tokens: 0,
             num_cached_tokens: 0,
             decode_cached_tokens: None,
+            pd_base: None,
             lookup: None,
             prompt_block_hashes: Vec::new(),
             prompt_local_block_hashes: Vec::new(),
@@ -354,7 +364,9 @@ impl Request {
 
     /// Whether every target output token has been generated.
     pub fn is_finished(&self) -> bool {
-        self.num_output_tokens >= self.target_output_tokens
+        // SPOTLAB: PP package 4. A NIXL prefill-side request never finishes
+        // there (its token is internal; the decoder samples the client's).
+        self.pd_base.is_none() && self.num_output_tokens >= self.target_output_tokens
     }
 
     /// Prompt plus maximum output: the context a scheduler must plan for.

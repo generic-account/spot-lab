@@ -1118,3 +1118,544 @@ fn spec_decode_estimate_prices_the_verify_pass_and_expected_commits() {
     assert_eq!(it.progress[0].num_tokens, 3, "{it:?}");
     assert!((it.iteration_time - est).abs() <= 1e-3 * est, "{} vs {est}", it.iteration_time);
 }
+
+// ----------------------------------------------------------------------
+// SPOTLAB: PP package 4 (docs/design/pp.md §6.3, §6.7). PP prefill → PP1
+// decode over NIXL, and layer-sliced PP → PP migration. Hand-calculated:
+// `model()` has 8 layers and 32,768 KV bytes per token (8 layers × K/V ×
+// 8 heads × 128 × 2 B), so a 16-token block is 524,288 B; stage layers
+// [5, 3] split it 327,680 / 196,608 B. Every NIC: 1e9 B/s total, `ip`
+// (the hand-off protocol) 5e8 B/s, zero latency; core 1e12 B/s.
+
+#[derive(Debug)]
+struct FixedT(f64);
+impl crate::compute::StepPricer for FixedT {
+    fn step_time_s(&self, _: &[crate::compute::RankBatch]) -> Result<f64, String> {
+        Ok(self.0)
+    }
+}
+
+const PP_NIC: &str =
+    "[nic]\nbandwidth = 1e9\ndefault_protocol = 'ip'\nhandoff_protocol = 'ip'\n[nic.protocols]\nip = 5e8\n";
+const BLOCK_BYTES: u64 = 524_288;
+const IP: f64 = 5e8;
+
+fn nic_cluster(num_workers: u32, step_s: f64) -> ClusterSpec {
+    let mut c = cluster(num_workers);
+    c.hardware.memory = Some(toml::from_str(PP_NIC).unwrap());
+    c.pricer = Some(std::sync::Arc::new(FixedT(step_s)));
+    c
+}
+
+fn pp_timing(stages: u32, s: &SchedulerConfig) -> PpTiming {
+    PpTiming {
+        stages,
+        depth: stages as usize,
+        hop_latency_s: 0.0,
+        hop_flow_cap: None,
+        hop_protocol: None,
+        wire_bytes_per_row: 0,
+        graph_mode: crate::config::CudaGraphMode::FullAndPiecewise,
+        capture_sizes: crate::config::default_capture_sizes(s.max_num_seqs, s.max_num_batched_tokens),
+        split: StageSplit::Equal,
+    }
+}
+
+/// PP2 prefill (traversal `t_prefill`: τ = t_prefill / 2 per stage, layers
+/// [5, 3]) → one PP1 decoder (`t_decode` per pass, `decode_seqs` sequences).
+fn pp_sched() -> SchedulerConfig {
+    SchedulerConfig { enable_chunked_prefill: true, ..scheduler(16, 512) }
+}
+
+fn pp_pd(t_prefill: f64, t_decode: f64, decode_seqs: u32) -> Engine {
+    let ps = pp_sched();
+    let topo = DisaggTopology {
+        prefill: nic_cluster(1, t_prefill),
+        decode: nic_cluster(1, t_decode),
+        kv_link_bw: Some(1e12),
+    };
+    let timing = pp_timing(2, &ps);
+    let t = Topology::from_disagg_per_pool_with_pp(&topo, model(), ps, scheduler(decode_seqs, 512), [Some(2), None])
+        .unwrap()
+        .with_pp_timing(0, timing)
+        .unwrap()
+        .with_router(&RouterConfig::RoundRobin {});
+    let mut e = Engine::new(t);
+    e.set_pool_kv_layers(0, vec![5, 3]).unwrap();
+    assert_eq!(e.handoff_connector(), HandoffConnector::Nixl);
+    e
+}
+
+fn handoffs(outs: &[StepOutcome]) -> Vec<HandoffFlow> {
+    outs.iter().flat_map(|o| o.handoffs.iter().cloned()).collect()
+}
+
+fn commits(outs: &[StepOutcome], id: &str) -> Vec<f64> {
+    outs.iter()
+        .flat_map(|o| o.committed.iter())
+        .filter(|c| c.request_id == id)
+        .flat_map(|c| std::iter::repeat(c.t_end).take(c.tokens as usize))
+        .collect()
+}
+
+fn progress_of(outs: &[StepOutcome], id: &str, pool: PoolId) -> Vec<(f64, bool, u32, u32)> {
+    outs.iter()
+        .filter_map(|o| o.iteration.as_ref())
+        .filter(|it| it.pool == pool)
+        .flat_map(|it| {
+            it.progress
+                .iter()
+                .filter(|p| p.request_id == id)
+                .map(move |p| (it.end_time, p.was_prefill, p.context_tokens, p.num_tokens))
+        })
+        .collect()
+}
+
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-9
+}
+
+/// pp.md §6.7 "Package 4 first-token fixture". B (16-token prompt, 10
+/// tokens) occupies the one-sequence decoder from its delivery at
+/// 2 + 524,288/5e8 until 2.001048576 + 10 × 0.5. A (64 tokens, arriving at
+/// 1.0) is formed when B's batch retires at 2.0 (sync V1 blocks the loop on
+/// its oldest batch), retires at 4.0 and lands at 4 + 4 × 524,288/5e8 =
+/// 4.004194304, while the decoder is busy: no client token at retirement or
+/// delivery, eligible but unscheduled until B finishes at 7.001048576. Its
+/// first decoder pass recomputes one prompt row at offset 63 and its result
+/// at 7.501048576 sets TTFT.
+fn first_token_fixture(a_tokens: u32) -> (Engine, Vec<StepOutcome>) {
+    let mut e = pp_pd(2.0, 0.5, 1);
+    e.submit(Request::new("b".into(), 0, 0.0, 16, 10));
+    e.submit(Request::new("a".into(), 0, 1.0, 64, a_tokens));
+    let outs = run(&mut e);
+    (e, outs)
+}
+
+#[test]
+fn nixl_first_token_comes_from_the_decoder_result_with_max_tokens_one() {
+    let (_, outs) = first_token_fixture(1);
+    let h = handoffs(&outs);
+    let ha = h.iter().find(|f| f.request_id == "a").unwrap();
+    assert!(near(ha.start, 4.0), "{ha:?}");
+    assert!(near(ha.end.unwrap(), 4.0 + 4.0 * BLOCK_BYTES as f64 / IP), "{ha:?}");
+    // Prefill retirement and KV delivery produce no client token.
+    let ca = commits(&outs, "a");
+    assert_eq!(ca.len(), 1, "{ca:?}");
+    let t_first = 2.0 + BLOCK_BYTES as f64 / IP + 10.0 * 0.5 + 0.5;
+    assert!(near(ca[0], t_first), "{ca:?} vs {t_first}");
+    // One decoder pass: one prompt row at offset L − 1 = 63.
+    let pa = progress_of(&outs, "a", 1);
+    assert_eq!(pa.len(), 1, "{pa:?}");
+    assert!(near(pa[0].0, t_first) && pa[0].1 && pa[0].2 == 63 && pa[0].3 == 1, "{pa:?}");
+    // Nothing for A ran on the decoder while B held it.
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+    let a = done.iter().find(|t| t.request_id == "a").unwrap();
+    assert_eq!(a.num_output_tokens, 1);
+    assert!(near(a.first_token_time, t_first) && near(a.completion_time, t_first), "{a:?}");
+    assert!(near(a.ttft(), t_first - 1.0));
+    assert!(near(a.prefill_done_time, 4.0));
+    assert!(near(a.handoff_done_time, 4.0 + 4.0 * BLOCK_BYTES as f64 / IP));
+    let b = done.iter().find(|t| t.request_id == "b").unwrap();
+    assert_eq!(b.num_output_tokens, 10);
+    // B's first token is its own decoder recompute of row 15.
+    let pb = progress_of(&outs, "b", 1);
+    assert_eq!((pb[0].1, pb[0].2, pb[0].3), (true, 15, 1));
+    assert!(near(b.first_token_time, 2.0 + BLOCK_BYTES as f64 / IP + 0.5));
+}
+
+#[test]
+fn nixl_larger_budget_streams_decoder_tokens_in_order() {
+    let (_, outs) = first_token_fixture(3);
+    let t_first = 2.0 + BLOCK_BYTES as f64 / IP + 10.0 * 0.5 + 0.5;
+    let ca = commits(&outs, "a");
+    assert_eq!(ca.len(), 3);
+    for (k, t) in ca.iter().enumerate() {
+        assert!(near(*t, t_first + 0.5 * k as f64), "{ca:?}");
+    }
+    let pa = progress_of(&outs, "a", 1);
+    let shape: Vec<(bool, u32, u32)> = pa.iter().map(|p| (p.1, p.2, p.3)).collect();
+    assert_eq!(shape, vec![(true, 63, 1), (false, 64, 1), (false, 65, 1)]);
+}
+
+/// Each prefill stage sends its own layers: legs [5/8, 3/8] of the bytes,
+/// sharing the decoder's `ip` ingress (max-min): the transfer ends at
+/// total / 5e8, not at the larger leg / 5e8.
+#[test]
+fn pp_handoff_legs_split_by_layers_and_share_the_decoder_ingress() {
+    let mut e = pp_pd(2.0, 0.5, 4);
+    e.submit(Request::new("a".into(), 0, 0.0, 64, 2));
+    let outs = run(&mut e);
+    let h = handoffs(&outs);
+    assert_eq!(h.len(), 1);
+    let f = &h[0];
+    assert_eq!(f.bytes, 4 * BLOCK_BYTES);
+    let legs: Vec<(usize, usize, u32, u64, u64)> =
+        f.legs.iter().map(|l| (l.src_slot, l.dst_slot, l.layers, l.bytes, l.moved)).collect();
+    assert_eq!(
+        legs,
+        vec![(0, 0, 5, 4 * 327_680, 4 * 327_680), (1, 0, 3, 4 * 196_608, 4 * 196_608)]
+    );
+    let (n0, n1) = (f.legs[0].src_node, f.legs[1].src_node);
+    assert_ne!(n0, n1, "stage members on their own nodes");
+    assert_eq!(f.legs[0].dst_node, f.legs[1].dst_node);
+    assert_eq!(f.legs[0].id, "a@0>0");
+    assert!(near(f.end.unwrap() - f.start, 4.0 * BLOCK_BYTES as f64 / IP), "{f:?}");
+    assert_eq!(f.outcome, Some(HandoffEnd::Delivered));
+    let est = 4.0 * BLOCK_BYTES as f64 / IP;
+    // The estimate agrees on an idle network.
+    let (p, d) = (WorkerId(0), WorkerId(1));
+    assert!(near(e.handoff_estimate_s(p, d, 4 * BLOCK_BYTES).unwrap(), est));
+}
+
+/// Blocks the decoder already holds are not sent: the first request leaves
+/// its prompt cached on the decoder; a second sharing two of its four
+/// blocks moves only the other two (split 5:3); a third sharing all four
+/// moves nothing, lands at its prefill retirement without NIC work, and the
+/// decoder still recomputes row L − 1 before sampling.
+#[test]
+fn pp_handoff_skips_the_decoders_resident_prefix_and_zero_bytes_lands_at_once() {
+    let mut e = pp_pd(2.0, 0.5, 4);
+    let with_hashes = |id: &str, at: f64, h: &[u64]| {
+        let mut r = Request::new(id.into(), 0, at, 64, 1);
+        r.prompt_block_hashes = h.to_vec();
+        r
+    };
+    e.submit(with_hashes("c", 0.0, &[1, 2, 3, 4]));
+    e.submit(with_hashes("d", 20.0, &[1, 2, 7, 8]));
+    e.submit(with_hashes("z", 40.0, &[1, 2, 3, 4]));
+    let outs = run(&mut e);
+    let h = handoffs(&outs);
+    let by = |id: &str| h.iter().find(|f| f.request_id == id).unwrap().clone();
+    assert_eq!(by("c").bytes, 4 * BLOCK_BYTES);
+    let d = by("d");
+    assert_eq!(d.bytes, 2 * BLOCK_BYTES);
+    assert_eq!(d.legs.iter().map(|l| l.bytes).collect::<Vec<_>>(), vec![2 * 327_680, 2 * 196_608]);
+    assert!(near(d.end.unwrap() - d.start, 2.0 * BLOCK_BYTES as f64 / IP));
+    let z = by("z");
+    assert_eq!(z.bytes, 0);
+    assert!(z.legs.iter().all(|l| l.bytes == 0));
+    assert_eq!(z.end, Some(z.start), "zero bytes land at once");
+    let pz = progress_of(&outs, "z", 1);
+    assert_eq!((pz[0].1, pz[0].2, pz[0].3), (true, 63, 1), "{pz:?}");
+    let cz = commits(&outs, "z");
+    assert_eq!(cz.len(), 1);
+    assert!(near(cz[0], z.start + 0.5), "{cz:?} {z:?}");
+}
+
+/// A prefill replica told to drain with a hand-off still on the wire stays
+/// draining (its KV is held for the transfer: `defer_block_free`) until the
+/// last leg lands, then retires.
+#[test]
+fn a_draining_pp_prefill_replica_waits_for_its_pending_handoff() {
+    let mut e = pp_pd(2.0, 0.5, 4);
+    e.submit(Request::new("a".into(), 0, 0.0, 64, 2));
+    let mut outs = Vec::new();
+    // Up to the hand-off start (prefill retired at 2.0).
+    while e.handoffs_in_flight() == 0 {
+        outs.push(e.step().unwrap());
+    }
+    let p = WorkerId(0);
+    let held = e.worker_free_blocks(p).unwrap();
+    e.drain_worker(0, p).unwrap();
+    assert_eq!(e.worker_state(p), Some(WorkerState::Draining));
+    let total = e.topology.pools[0].worker(0).scheduler.kv_cache_manager().total_blocks() as u64;
+    assert!(held < total, "the source still holds the KV");
+    outs.extend(run(&mut e));
+    let land = 2.0 + 4.0 * BLOCK_BYTES as f64 / IP;
+    let removed: Vec<f64> = outs
+        .iter()
+        .filter(|o| matches!(o.kind, StepKind::WorkerRemoved))
+        .map(|o| o.time)
+        .collect();
+    assert_eq!(removed.len(), 1, "{removed:?}");
+    assert!(near(removed[0], land), "{removed:?} vs {land}");
+}
+
+/// A request killed on the prefill side with its internal token sampled
+/// hands back no client output.
+#[test]
+fn a_prefill_kill_mid_handoff_returns_no_internal_token() {
+    let mut e = pp_pd(2.0, 0.5, 4);
+    e.submit(Request::new("a".into(), 0, 0.0, 64, 1));
+    while e.handoffs_in_flight() == 0 {
+        e.step().unwrap();
+    }
+    e.kill_worker(0, WorkerId(0)).unwrap();
+    let o = e.step().unwrap();
+    assert_eq!(o.failed.len(), 1);
+    let r = &o.failed[0].request;
+    assert_eq!((r.num_output_tokens, r.first_token_time, r.pd_base), (0, None, None));
+    let h = handoffs(&[o]);
+    assert_eq!(h[0].outcome, Some(HandoffEnd::SourceKilled));
+    // Partial bytes per leg, each below its size.
+    assert!(h[0].legs.iter().all(|l| l.moved <= l.bytes));
+}
+
+// --- PP → PP migration (matched PP2 → PP2 synthetic fixture) -------------
+
+/// Two PP2 replicas (layers [5, 3]) in one pool: worker 0 on nodes 0, 1 and
+/// worker 1 on nodes 2, 3. Pass time `t` (τ = t/2).
+fn pp_pair(t: f64, mode: MigrationMode) -> Engine {
+    let s = pp_sched();
+    let timing = pp_timing(2, &s);
+    let topo = Topology::aggregated_pp(nic_cluster(2, t), model(), s, 2)
+        .unwrap()
+        .with_pp_timing(0, timing)
+        .unwrap()
+        .with_router(&RouterConfig::RoundRobin {});
+    let mut e = Engine::new(topo);
+    e.set_pool_kv_layers(0, vec![5, 3]).unwrap();
+    e.set_migration_config(MigrationConfig { mode, ..MigrationConfig::default() });
+    e
+}
+
+fn pp_decode_until(e: &mut Engine, id: &str, out: u32) {
+    loop {
+        if held(e, id).is_some_and(|h| h.output_tokens >= out && !h.prefill) {
+            return;
+        }
+        e.step().unwrap();
+    }
+}
+
+/// Matched stages copy over P corresponding pairs (stage s → stage s), with
+/// no edge in common: the copy takes max(leg)/5e8 + setup, the 5-layer leg.
+#[test]
+fn pp_stop_and_copy_moves_stage_pairs_in_parallel() {
+    let mut e = pp_pair(0.02, MigrationMode::StopAndCopy);
+    e.submit(Request::new("a".into(), 0, 0.0, 64, 200));
+    pp_decode_until(&mut e, "a", 5);
+    let src = e.request_worker("a").unwrap();
+    let dst = if src == WorkerId(0) { WorkerId(1) } else { WorkerId(0) };
+    e.begin_migration("a", dst, 1).unwrap();
+    let outs = run(&mut e);
+    let ev = migs(&outs);
+    let (tf, bytes) = match ev[0].kind {
+        MigrationEventKind::Frozen { t, bytes, .. } => (t, bytes),
+        ref k => panic!("{k:?}"),
+    };
+    let MigrationEventKind::Completed { t: tc } = ev[1].kind else { panic!("{ev:?}") };
+    let legs = &ev[1].legs;
+    assert_eq!(legs.iter().map(|l| (l.src_slot, l.dst_slot)).collect::<Vec<_>>(), vec![(0, 0), (1, 1)]);
+    assert_eq!(legs.iter().map(|l| l.bytes).sum::<u64>(), bytes);
+    assert_eq!(legs[0].bytes * 3, legs[1].bytes * 5);
+    let setup = MigrationConfig::default().setup_s;
+    let expect = legs[0].bytes as f64 / IP + setup;
+    assert!(((tc - tf) - expect).abs() < 1e-9, "{} vs {expect}", tc - tf);
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+    assert_eq!(done[0].num_output_tokens, 200);
+    assert_eq!(done[0].worker, Some(dst.0));
+    assert_eq!(e.migrations_in_flight(), 0);
+}
+
+/// `two_phase`: phase 1 copies the context while the request keeps
+/// decoding on its source; the delta follows the freeze; both phases are
+/// layer-sliced over the same stage pairs.
+#[test]
+fn pp_two_phase_copies_both_phases_over_stage_pairs() {
+    let mut e = pp_pair(0.02, MigrationMode::TwoPhase);
+    e.submit(Request::new("a".into(), 0, 0.0, 600, 200));
+    pp_decode_until(&mut e, "a", 3);
+    let src = e.request_worker("a").unwrap();
+    let dst = if src == WorkerId(0) { WorkerId(1) } else { WorkerId(0) };
+    let n0 = held(&e, "a").unwrap();
+    e.begin_migration("a", dst, 2).unwrap();
+    let outs = run(&mut e);
+    let ev = migs(&outs);
+    let MigrationEventKind::Frozen { bytes, delta_bytes, .. } = ev[0].kind else { panic!("{ev:?}") };
+    assert!(delta_bytes < bytes && delta_bytes > 0, "{ev:?} {n0:?}");
+    assert!(matches!(ev[1].kind, MigrationEventKind::Completed { .. }));
+    assert_eq!(ev[1].legs.iter().map(|l| l.bytes).sum::<u64>(), delta_bytes);
+    assert_eq!(ev[1].legs.len(), 2);
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+    assert_eq!(done[0].num_output_tokens, 200);
+}
+
+/// Step until the engine clock reaches `t` (a dummy arrival there makes the
+/// event; it is dropped from the checks).
+fn step_to(e: &mut Engine, t: f64, outs: &mut Vec<StepOutcome>) {
+    e.submit(Request::new("tick".into(), 0, t, 1, 1));
+    while e.current_time() < t {
+        outs.push(e.step().unwrap());
+    }
+}
+
+fn frozen_at(e: &mut Engine, outs: &mut Vec<StepOutcome>) -> (f64, u64) {
+    loop {
+        let o = e.step().unwrap();
+        let fr = o.migrations.iter().find_map(|m| match m.kind {
+            MigrationEventKind::Frozen { t, bytes, .. } => Some((t, bytes)),
+            _ => None,
+        });
+        outs.push(o);
+        if let Some(x) = fr {
+            return x;
+        }
+    }
+}
+
+/// A failed non-first leg (the destination's stage-1 member lost, so its
+/// replica is killed) aborts the whole copy: every leg is cancelled and
+/// reports the bytes it moved (each leg alone on its own
+/// NIC pair at 5e8, so `0.1 s × 5e8` each), the request goes back to its
+/// source and finishes there, and no completion arrives later.
+#[test]
+fn pp_migration_aborts_when_a_non_first_leg_fails() {
+    let mut e = pp_pair(0.02, MigrationMode::StopAndCopy);
+    e.set_migration_config(MigrationConfig { setup_s: 0.0, ..MigrationConfig::default() });
+    e.submit(Request::new("a".into(), 0, 0.0, 6400, 50));
+    pp_decode_until(&mut e, "a", 3);
+    let src = e.request_worker("a").unwrap();
+    let dst = if src == WorkerId(0) { WorkerId(1) } else { WorkerId(0) };
+    e.begin_migration("a", dst, 3).unwrap();
+    let mut outs = Vec::new();
+    let (tf, bytes) = frozen_at(&mut e, &mut outs);
+    // Both legs need longer than 0.1 s: 3/8 of ~210 MB at 5e8 ≈ 0.16 s.
+    assert!(bytes as f64 * 3.0 / 8.0 / IP > 0.15, "{bytes}");
+    step_to(&mut e, tf + 0.1, &mut outs);
+    e.kill_worker(0, dst).unwrap();
+    outs.extend(run(&mut e));
+    let ev = migs(&outs);
+    let ab = ev
+        .iter()
+        .find(|m| matches!(m.kind, MigrationEventKind::Aborted { .. }))
+        .unwrap_or_else(|| panic!("{ev:?}"));
+    let MigrationEventKind::Aborted { reason, moved, .. } = ab.kind else { unreachable!() };
+    assert_eq!(reason, MigrationAbortReason::DestKilled);
+    assert_eq!(ab.legs.len(), 2);
+    for l in &ab.legs {
+        assert!(((l.moved as f64) - 0.1 * IP).abs() <= 2.0, "{:?}", ab.legs);
+    }
+    assert_eq!(ab.legs.iter().map(|l| l.moved).sum::<u64>(), moved);
+    assert!(!ev.iter().any(|m| matches!(m.kind, MigrationEventKind::Completed { .. })));
+    let done: Vec<&RequestTiming> = outs
+        .iter()
+        .flat_map(|o| o.completions.iter())
+        .filter(|t| t.request_id == "a")
+        .collect();
+    assert_eq!(done.len(), 1);
+    assert_eq!((done[0].num_output_tokens, done[0].worker), (50, Some(src.0)));
+}
+
+/// The same with the source's stage-1 member lost: the frozen request's KV
+/// is gone, it fails (progress kept), and every leg is cancelled.
+#[test]
+fn pp_migration_source_loss_fails_the_frozen_request_and_cancels_every_leg() {
+    let mut e = pp_pair(0.02, MigrationMode::StopAndCopy);
+    e.set_migration_config(MigrationConfig { setup_s: 0.0, ..MigrationConfig::default() });
+    e.submit(Request::new("a".into(), 0, 0.0, 6400, 50));
+    pp_decode_until(&mut e, "a", 3);
+    let src = e.request_worker("a").unwrap();
+    let dst = if src == WorkerId(0) { WorkerId(1) } else { WorkerId(0) };
+    e.begin_migration("a", dst, 5).unwrap();
+    let mut outs = Vec::new();
+    let (tf, _) = frozen_at(&mut e, &mut outs);
+    step_to(&mut e, tf + 0.05, &mut outs);
+    e.kill_worker(0, src).unwrap();
+    let o = e.step().unwrap();
+    let ab = o.migrations.iter().find(|m| m.req_id == "a").unwrap().clone();
+    assert!(matches!(
+        ab.kind,
+        MigrationEventKind::Aborted { reason: MigrationAbortReason::SourceKilled, .. }
+    ));
+    assert!(ab.legs.iter().all(|l| l.moved > 0 && l.moved < l.bytes));
+    let failed: Vec<&FailedRequest> = o.failed.iter().filter(|f| f.request.request_id == "a").collect();
+    assert_eq!(failed.len(), 1);
+    assert!(failed[0].request.num_output_tokens >= 3);
+    assert_eq!(e.memory().lock().unwrap().flows().num_in_flight(), 0);
+}
+
+/// Estimates under contention, on the transport the engine submits: a
+/// background flow shares the destination stage-0 node's `ip` ingress, so
+/// leg 0 runs at 2.5e8 and leg 1 alone at 5e8. The estimate equals the
+/// actual last-leg completion. A second copy queued behind it (one slot)
+/// is projected to enter at the first's last leg and end after its own
+/// legs; running it that way gives the same time.
+#[test]
+fn pp_kv_transfer_estimates_and_queue_projection_match_under_contention() {
+    use crate::kv_cache::{KvTransferKind, KvTransferSpec};
+    let e = pp_pair(0.02, MigrationMode::StopAndCopy);
+    let mut g = e.memory().lock().unwrap();
+    let dst_nodes = g.member_nodes(1).unwrap().to_vec();
+    let bg = g.path_via(&Endpoint::Network, &Endpoint::Node(dst_nodes[0]), Some("ip")).unwrap();
+    g.submit_external("wl:bg", bg, 1 << 40, None, 0.0).unwrap();
+    let fl = [5u32, 3];
+    let kind = KvTransferKind::Migration { setup_s: 0.0, cap_bytes_per_s: None };
+    let spec = |bytes| KvTransferSpec { from: 0, from_layers: &fl, to: 1, to_layers: &fl, bytes, kind };
+    let b1 = 80 * BLOCK_BYTES;
+    let b2 = 16 * BLOCK_BYTES;
+    let est = g.estimate_kv_transfer(&spec(b1)).unwrap();
+    let hand = b1 as f64 * 5.0 / 8.0 / 2.5e8;
+    assert!((est - hand).abs() < 1e-9, "{est} vs {hand}");
+    let legs = g.submit_kv_transfer("m1", &spec(b1), 0.0).unwrap();
+    assert_eq!(legs.iter().map(|l| (l.src_node, l.dst_node)).collect::<Vec<_>>(), vec![(0, 2), (1, 3)]);
+    // Projected: m2 enters when m1's last leg lands.
+    let q = g.project_kv_queue(&["m1".to_string()], 1, &[spec(b2)], 0.0).unwrap();
+    let m2_hand = hand + b2 as f64 * 5.0 / 8.0 / 2.5e8;
+    assert!((q[0].enter - hand).abs() < 1e-9 && (q[0].end - m2_hand).abs() < 1e-9, "{q:?}");
+    // Run it: m1 reported once, at its last leg; then m2.
+    let mut t = 0.0;
+    let mut done_m1 = None;
+    let mut reported = Vec::new();
+    while done_m1.is_none() {
+        t += g.next_completion_delay().unwrap();
+        g.advance(t);
+        if let Some(d) = g.take_completed(Owner::Migration) {
+            reported.extend(d.into_iter());
+            done_m1 = Some(t);
+        }
+    }
+    assert_eq!(reported, vec!["m1".to_string()]);
+    assert!((done_m1.unwrap() - hand).abs() < 1e-9);
+    g.submit_kv_transfer("m2", &spec(b2), t).unwrap();
+    loop {
+        t += g.next_completion_delay().unwrap();
+        g.advance(t);
+        if g.take_completed(Owner::Migration).is_some() {
+            break;
+        }
+    }
+    assert!((t - m2_hand).abs() < 1e-9, "{t} vs {m2_hand}");
+    let legs = g.take_kv_legs("m2").unwrap();
+    assert!(legs.iter().all(|l| l.moved == l.bytes));
+}
+
+/// PP transfers need NICs: a route without one is rejected, not sent over
+/// the template's core-only path.
+#[test]
+fn pp_kv_transfer_rejects_nic_off() {
+    use crate::kv_cache::{KvTransferKind, KvTransferSpec};
+    let s = pp_sched();
+    let mut c = cluster(2);
+    c.hardware.memory = None;
+    let topo = Topology::aggregated_pp(c, model(), s, 2);
+    let Ok(topo) = topo else { return };
+    let e = Engine::new(topo);
+    let g = e.memory().lock().unwrap();
+    let fl = [5u32, 3];
+    let spec = KvTransferSpec { from: 0, from_layers: &fl, to: 1, to_layers: &fl, bytes: 1, kind: KvTransferKind::Handoff };
+    let err = g.plan_kv_transfer("x", &spec).unwrap_err();
+    assert!(err.contains("NIC"), "{err}");
+}
+
+#[test]
+fn layer_leg_plan_intersects_ranges_and_apportions_bytes_exactly() {
+    use crate::kv_cache::layer_leg_plan;
+    // PP3 → PP1, uneven.
+    assert_eq!(
+        layer_leg_plan(&[27, 27, 26], &[80], 80 * 7).unwrap(),
+        vec![(0, 0, 27, 27 * 7), (1, 0, 27, 27 * 7), (2, 0, 26, 26 * 7)]
+    );
+    // Matched PP2 → PP2.
+    assert_eq!(layer_leg_plan(&[5, 3], &[5, 3], 16).unwrap(), vec![(0, 0, 5, 10), (1, 1, 3, 6)]);
+    // Mismatched: [0,5)+[5,8) → [0,4)+[4,8).
+    assert_eq!(
+        layer_leg_plan(&[5, 3], &[4, 4], 8).unwrap(),
+        vec![(0, 0, 4, 4), (0, 1, 1, 1), (1, 1, 3, 3)]
+    );
+    // Indivisible bytes still sum exactly.
+    let legs = layer_leg_plan(&[3, 3, 1], &[7], 10).unwrap();
+    assert_eq!(legs.iter().map(|l| l.3).sum::<u64>(), 10);
+    assert!(layer_leg_plan(&[5, 3], &[7], 1).is_err());
+}

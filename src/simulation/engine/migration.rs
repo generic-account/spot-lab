@@ -132,6 +132,11 @@ pub struct MigrationEvent {
     pub src: WorkerId,
     pub dst: WorkerId,
     pub kind: MigrationEventKind,
+    /// SPOTLAB: PP package 4. For a layer-sliced (PP) copy, the legs of the
+    /// flow that ended with this event (the final flow when `Completed`, the
+    /// cancelled one when `Aborted`) with the bytes each moved; empty for a
+    /// single-flow copy and for `Frozen`.
+    pub legs: Vec<crate::kv_cache::KvLeg>,
 }
 
 /// SPOTLAB: patch 8. A `begin_migration` the engine refused (nothing held).
@@ -328,6 +333,11 @@ impl Engine {
         let &(pool, slot) = self.topology.slot_of.get(&src)?;
         self.topology.slot_of.get(&dst)?;
         let key = (pool, self.topology.pools[pool].leader_of(slot));
+        // SPOTLAB: PP package 4. A layer-sliced pool projects its copies as
+        // groups of legs (one slot each, done at the last leg).
+        if let Some((layers, _)) = self.kv_transfer_layers(pool, pool) {
+            return self.project_kv_migration(key, src, dst, bytes, &layers);
+        }
         let mut active = Vec::new();
         let mut pending = Vec::new();
         for id in self.mig.queues.get(&key).map(Vec::as_slice).unwrap_or(&[]) {
@@ -349,6 +359,96 @@ impl Engine {
                 &pending,
                 cfg.setup_s,
                 cfg.flow_cap_bytes_per_s,
+                self.current_time,
+            )
+            .ok()?;
+        out.last().copied()
+    }
+
+    /// SPOTLAB: PP package 4. Start migration copy `flow` of `bytes` from
+    /// graph worker `src` to `dst` of `pool`: a layer-sliced transfer (one
+    /// leg per member pair, `rec` class, the setup latency and cap on every
+    /// leg) on a layered PP pool, else the single patch-8 flow.
+    #[allow(clippy::too_many_arguments)]
+    fn submit_migration_flow(
+        &mut self,
+        flow: &str,
+        pool: PoolId,
+        src: usize,
+        dst: usize,
+        bytes: u64,
+        cfg: MigrationConfig,
+        now: f64,
+    ) -> Result<(), String> {
+        let layers = self.kv_transfer_layers(pool, pool);
+        let mut g = self.topology.memory.lock().unwrap();
+        g.advance(now);
+        match layers {
+            Some((fl, tl)) => g
+                .submit_kv_transfer(
+                    flow,
+                    &crate::kv_cache::KvTransferSpec {
+                        from: src,
+                        from_layers: &fl,
+                        to: dst,
+                        to_layers: &tl,
+                        bytes,
+                        kind: crate::kv_cache::KvTransferKind::Migration {
+                            setup_s: cfg.setup_s,
+                            cap_bytes_per_s: cfg.flow_cap_bytes_per_s,
+                        },
+                    },
+                    now,
+                )
+                .map(|_| ()),
+            None => g.submit_migration(flow, src, dst, bytes, cfg.setup_s, cfg.flow_cap_bytes_per_s, now),
+        }
+    }
+
+    /// SPOTLAB: PP package 4. [`Self::project_migration`] on a layered PP
+    /// pool: the copies ahead in `key`'s queue that are copying hold one slot
+    /// each until their last leg lands; a phase-1-done head holds its slot
+    /// for a zero-byte delta; the new copy of `bytes` enters as one group of
+    /// legs (matched stages: one per stage pair).
+    fn project_kv_migration(
+        &self,
+        key: (PoolId, usize),
+        src: WorkerId,
+        dst: WorkerId,
+        bytes: u64,
+        layers: &[u32],
+    ) -> Option<crate::kv_cache::Admitted> {
+        use crate::kv_cache::{KvTransferKind, KvTransferSpec};
+        let cfg = self.mig.cfg;
+        let kind = KvTransferKind::Migration {
+            setup_s: cfg.setup_s,
+            cap_bytes_per_s: cfg.flow_cap_bytes_per_s,
+        };
+        let spec = |from: WorkerId, to: WorkerId, bytes: u64| KvTransferSpec {
+            from: from.0 as usize,
+            from_layers: layers,
+            to: to.0 as usize,
+            to_layers: layers,
+            bytes,
+            kind,
+        };
+        let mut active = Vec::new();
+        let mut pending = Vec::new();
+        for id in self.mig.queues.get(&key).map(Vec::as_slice).unwrap_or(&[]) {
+            let m = &self.mig.by_id[id];
+            match &m.stage {
+                Stage::Phase1 { flow, .. } | Stage::Frozen { flow, .. } => active.push(flow.clone()),
+                Stage::Queued => {}
+                Stage::Phase1Done { .. } => pending.push(spec(m.src, m.dst, 0)),
+            }
+        }
+        pending.push(spec(src, dst, bytes));
+        let g = self.topology.memory.lock().unwrap();
+        let out = g
+            .project_kv_queue(
+                &active,
+                cfg.max_concurrent_per_source.unwrap_or(usize::MAX),
+                &pending,
                 self.current_time,
             )
             .ok()?;
@@ -553,19 +653,8 @@ impl Engine {
         let flow = format!("rec:mig:{}:{}:p1", m.req_id, m.attempt);
         let (src, dst) = (m.src.0 as usize, m.dst.0 as usize);
         let cfg = self.mig.cfg;
-        let submitted = {
-            let mut g = self.topology.memory.lock().unwrap();
-            g.advance(now);
-            g.submit_migration(
-                &flow,
-                src,
-                dst,
-                bytes,
-                cfg.setup_s,
-                cfg.flow_cap_bytes_per_s,
-                now,
-            )
-        };
+        let pool = m.pool;
+        let submitted = self.submit_migration_flow(&flow, pool, src, dst, bytes, cfg, now);
         if submitted.is_err() {
             self.abort_migration(id, MigrationAbortReason::Precondition, false);
             return;
@@ -603,6 +692,7 @@ impl Engine {
             Stage::Frozen { flow, req, bytes, prior } => (Some((flow, bytes)), Some(*req), prior),
         };
         let mut moved = done;
+        let mut legs = Vec::new();
         if let Some((flow, bytes)) = flow {
             self.mig.flows.remove(&flow);
             let mut g = self.topology.memory.lock().unwrap();
@@ -610,6 +700,8 @@ impl Engine {
             // Review (low): the bytes it moved before the cancel are billed.
             let left = g.cancel_migration_remaining(&flow).unwrap_or(0.0);
             moved += bytes.saturating_sub(left.round() as u64);
+            // SPOTLAB: PP package 4. A layer-sliced copy's legs (moved bytes).
+            legs = g.take_kv_legs(&flow).unwrap_or_default();
             self.mig.flows_changed = true;
         }
         if !dst_gone && self.topology.pools[m.pool].is_live(m.dst_slot) {
@@ -631,6 +723,7 @@ impl Engine {
             src: m.src,
             dst: m.dst,
             kind: MigrationEventKind::Aborted { t: now, reason, moved },
+            legs,
         });
         self.advance_migration_queue(key);
         req
@@ -681,7 +774,16 @@ impl Engine {
                 Stage::Phase1Done { .. } => true,
                 _ => false,
             };
-            if ready {
+            // SPOTLAB: PP package 4. A pipelined source freezes a request
+            // only with none of its entries in flight.
+            let m = &self.mig.by_id[&id];
+            let in_flight = self.topology.pools[pool].worker(m.src_slot).pp.is_some()
+                && self.topology.pools[pool]
+                    .worker(m.src_slot)
+                    .scheduler
+                    .pp_entries_in_flight(&m.req_id)
+                    > 0;
+            if ready && !in_flight {
                 self.freeze_migration(id);
             }
         }
@@ -753,12 +855,8 @@ impl Engine {
         let flow = format!("rec:mig:{}:{}", req_id, m.attempt);
         let (sg, dg, dst) = (m.src.0 as usize, m.dst.0 as usize, m.dst);
         let cfg = self.mig.cfg;
-        {
-            let mut g = self.topology.memory.lock().unwrap();
-            g.advance(now);
-            g.submit_migration(&flow, sg, dg, bytes, cfg.setup_s, cfg.flow_cap_bytes_per_s, now)
-                .expect("migration flow id is unique per attempt");
-        }
+        self.submit_migration_flow(&flow, pool, sg, dg, bytes, cfg, now)
+            .expect("migration flow id is unique per attempt");
         self.mig.flows.insert(flow.clone(), id);
         self.mig.flows_changed = true;
         self.mig.by_id.get_mut(&id).unwrap().stage = Stage::Frozen {
@@ -777,6 +875,7 @@ impl Engine {
                 bytes: total,
                 delta_bytes: bytes,
             },
+            legs: Vec::new(),
         });
     }
 
@@ -788,6 +887,11 @@ impl Engine {
             let Some(id) = self.mig.flows.remove(&flow) else {
                 continue;
             };
+            // SPOTLAB: PP package 4. Phase-1 legs are collected here; the
+            // final flow's go with its `Completed` event.
+            if matches!(self.mig.by_id[&id].stage, Stage::Phase1 { .. }) {
+                self.pd_take_legs(&flow);
+            }
             match self.mig.by_id[&id].stage {
                 Stage::Phase1 { n0, bytes, .. } => {
                     let m = self.mig.by_id.get_mut(&id).unwrap();
@@ -815,9 +919,10 @@ impl Engine {
                 self.mig.queues.remove(&key);
             }
         }
-        let Stage::Frozen { req, .. } = m.stage else {
+        let Stage::Frozen { req, flow, .. } = m.stage else {
             unreachable!("delivered before its freeze")
         };
+        let legs = self.pd_take_legs(&flow);
         let mut req = *req;
         let p = &mut self.topology.pools[m.pool];
         // 1. The source lets its KV go (its hashes stay hittable there).
@@ -852,6 +957,7 @@ impl Engine {
             src: m.src,
             dst: m.dst,
             kind: MigrationEventKind::Completed { t: now },
+            legs,
         });
         self.advance_migration_queue(key);
     }
