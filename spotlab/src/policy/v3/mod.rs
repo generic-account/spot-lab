@@ -8,6 +8,8 @@
 pub mod api;
 mod opf;
 pub(crate) mod repair;
+pub mod shrink;
+pub mod spotserve;
 
 use api::{Ctx, ExecutionKey, InstanceId, RecoveryPolicy, ReplicaLost, Time};
 use repair::{resubmit_lost, Repair};
@@ -115,6 +117,8 @@ pub fn build_v3(
         "overprovision_fallback" => {
             Ok(Box::new(OverprovisionFallback::new(params.standby_weights_resident, at, params.opf)))
         }
+        "pp_shrink_restart" => Ok(Box::new(shrink::ShrinkRestart::new(at, params.shrink))),
+        "pp_spotserve" => Ok(Box::new(spotserve::SpotServe::new(at))),
         _ => Err(format!("unknown policy {name:?}")),
     }
 }
@@ -123,3 +127,5 @@ pub fn build_v3(
 mod tests;
 #[cfg(test)]
 mod opf_tests;
+#[cfg(test)]
+mod pp_tests;
