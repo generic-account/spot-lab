@@ -185,6 +185,17 @@ impl Scheduler {
         }
     }
 
+    /// Positions the scheduler plans `r` for (prompt + max output, its
+    /// visible bound), capped like `pp_context_positions` by the length stop
+    /// at `max_model_len − 1`: the preemption-free gate's footprint.
+    pub(crate) fn peak_context_positions(&self, r: &Request) -> u32 {
+        let total = r.total_tokens();
+        match self.config.max_model_len {
+            Some(m) => total.min(m.saturating_sub(1)),
+            None => total,
+        }
+    }
+
     /// vLLM `check_stop` (sched/utils.py:114-118), every runner and PP
     /// depth: a request ends once prompt + output reaches `max_model_len`
     /// (LENGTH_CAPPED): its target becomes the tokens it has.
@@ -220,6 +231,24 @@ impl Scheduler {
             pp.asynch.remove(&key(r));
         }
         self.pp_mark_freed();
+    }
+
+    /// SPOTLAB: detection delay (arch §8.9). Forget every in-flight entry
+    /// and async V2 placeholder (the worker was killed); the stage count
+    /// stays.
+    pub(crate) fn pp_reset(&mut self) {
+        if let Some(pp) = self.pp.as_mut() {
+            *pp = PpState { stages: pp.stages, ..PpState::default() };
+        }
+    }
+
+    /// Async V2 placeholders and in-flight entries outstanding, summed over
+    /// request attempts (tests).
+    #[cfg(test)]
+    pub(crate) fn pp_outstanding(&self) -> (u32, u32) {
+        self.pp.as_ref().map_or((0, 0), |pp| {
+            (pp.asynch.values().map(|a| a.placeholders).sum(), pp.inflight.values().sum())
+        })
     }
 
     /// Requests refused at submission, taken without forming a batch.

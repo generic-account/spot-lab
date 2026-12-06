@@ -1908,6 +1908,28 @@ impl KVCacheManager {
         }
     }
 
+    /// SPOTLAB: detection delay (arch §8.9). The worker was killed but stays
+    /// routable until detection: a private HBM (not in a memory graph,
+    /// whose own retirement handles that case) lets every block go, cached
+    /// prefixes and checkpoints included, keeping its capacity and the
+    /// cumulative counters. In-flight promotion and staging bookkeeping is
+    /// dropped (the transfers were abandoned).
+    pub fn release_private_hbm(&mut self) {
+        self.leader_active_tiers.clear();
+        self.leader_sources.clear();
+        self.leader_transfer_ids.clear();
+        self.staging_active.clear();
+        self.staging_transfer_ids.clear();
+        self.leader_joiners.clear();
+        self.joiner_to_leader.clear();
+        if self.memory.is_some() {
+            return;
+        }
+        let mut r = self.radix.lock().unwrap();
+        r.retire_worker(self.worker);
+        r.register_worker(self.worker, self.total_blocks, self.hbm_eviction, self.backed_first);
+    }
+
     /// `(blocks in use, references, blocks free)` — for stall diagnostics.
     pub fn ref_summary(&self) -> (usize, u64, usize) {
         let free = self.num_free_blocks();

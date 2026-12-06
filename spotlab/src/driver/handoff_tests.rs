@@ -950,3 +950,58 @@ fn shrunk_nixl_prefill_hands_off_to_a_pp1_decoder() {
     assert!(by_p["1"].as_f64().unwrap() > 0.0, "{by_p}");
     all_completed_once(&d);
 }
+
+/// Review (deferred kill, P/D): the PP2 prefill replica (spot) loses a member with zero lead at
+/// 5 s and `pp_detect_s = 30` keeps its dead worker routable until 35 s. The legacy PP1
+/// decoders run on their own spot type, killed at 10 s; their replacements launch inside the
+/// prefill's detection window. Placing a decoder validates hand-off paths from every prefill
+/// worker, and the dead one has already left the memory graph: it is skipped, so the launch
+/// succeeds, and every request completes exactly once.
+#[test]
+fn decoder_launched_while_a_pp_prefill_member_awaits_detection() {
+    let dir = tmp("pd-dead-prefill");
+    let s = Setup { nic_gbps: 100.0, protocol: "rdma", n: 120, input: 2000, dt: 0.5, prefill: (1, 1.0), env: NONE };
+    let (table, blocks) = pp2_prefill_with_p1_shrink();
+    let env = "process = { name = \"scripted\", events = [ { event_id = 1, t_s = 5.0, pool = \"t.pd|z1|spot\", \
+               severity = { kind = \"fraction\", value = 0.5 } }, { event_id = 2, t_s = 10.0, \
+               pool = \"t.dec|z1|spot\", severity = { kind = \"fraction\", value = 1.0 } } ] }";
+    let mut text = config_text(&dir, &s)
+        .replace("policy = \"drain\"", "policy = \"pp_shrink_restart\"")
+        .replace(
+            "[candidate.prefill]\ninstance_type = \"t.pd\"\ntp = 4\n",
+            "[candidate.prefill]\ninstance_type = \"t.pd\"\ntp = 8\npp = 2\nmulti_instance = \"pp\"\n",
+        )
+        .replace(
+            "[candidate.decode]\ninstance_type = \"t.pd\"\ntp = 4\nreplicas = 2\nspot_fraction = 0.0\n",
+            "[candidate.decode]\ninstance_type = \"t.dec\"\ntp = 4\nreplicas = 2\nspot_fraction = 1.0\n",
+        )
+        .replace("notice = { lead_s = 0 }", "")
+        .replace("notice = { lead_s = 2 }", "notice = { lead_s = 0 }")
+        .replace("victim = \"fraction\"", "victim = \"count\"")
+        .replace(NONE, env)
+        .replace("[engine.scheduler]", &format!("[engine.prefill]\nkv_blocks = {blocks}\n[engine.scheduler]"));
+    assert!(text.contains("t.dec"), "decode type not swapped");
+    text += &table;
+    text += "\n[policy]\npp_detect_s = 30.0\n";
+    // A second spot type for the decoders, identical to t.pd.
+    let prov = dir.join("provider.toml");
+    let p = std::fs::read_to_string(&prov).unwrap();
+    let pd = &p[p.find("[[instance_type]]\nname = \"t.pd\"").unwrap()..p.find("[[instance_type]]\nname = \"t.ip\"").unwrap()];
+    std::fs::write(&prov, p.clone() + &pd.replace("\"t.pd\"", "\"t.dec\"")).unwrap();
+    let cfg = RunConfig::from_toml_str(&text).unwrap();
+    let (d, _) = build_driver(&cfg, &dir, &RolePricers::new()).unwrap();
+    let d = d.run().unwrap().driver;
+    let killed: Vec<_> = d
+        .instances()
+        .filter(|i| i.end.is_some_and(|e| e.1 == EndKind::ProviderKill))
+        .map(|i| (i.role, i.end.unwrap().0))
+        .collect();
+    assert!(killed.contains(&(Role::Prefill, 5.0)), "{killed:?}");
+    assert!(killed.contains(&(Role::Decode, 10.0)), "{killed:?}");
+    // A decoder replacement was placed inside the prefill's detection window.
+    assert!(
+        d.instances().any(|i| i.role == Role::Decode && i.running_s.is_some_and(|t| t > 5.0 && t < 35.0)),
+        "no decoder launched in the window"
+    );
+    all_completed_once(&d);
+}
