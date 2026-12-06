@@ -71,9 +71,10 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use spotlab_core::{
-    AbortReason, Ctx, InstanceId, LifecycleState, MigrationId, MigrationKind, MigrationReport,
-    Phase, RecoveryPolicy, RequestId, Role, RunningView, Time, WorkerRef,
+    AbortReason, InstanceId, LifecycleState, MigrationId, MigrationKind, MigrationReport,
+    Phase, RequestId, Role, RunningView, Time, WorkerRef,
 };
+use spotlab_core::legacy::{Ctx, RecoveryPolicy};
 
 use super::migrate::{
     candidates, deadline_schedule_by, link_queued, pick_destination_by, prune_to_deadline_after,

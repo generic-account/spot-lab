@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use super::v3::api::{Ctx, Time};
+use spotlab_core::{Ctx, Time};
 
 pub struct TagAlloc<T> {
     next: u64,

@@ -22,10 +22,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use spotlab_core::{
-    Ctx, Cutover, ExecutionKey, InstanceId, LaunchOutcome, LaunchPurpose, LaunchRequest, LayoutId,
-    LifecycleState, PlanScope, PpFailure, PpPlan, PpReplicaView, RecoveryPolicy, ReplicaId,
+    Cutover, ExecutionKey, InstanceId, LaunchOutcome, LaunchPurpose, LaunchRequest, LayoutId,
+    LifecycleState, PlanScope, PpFailure, PpPlan, PpReplicaView, ReplicaId,
     ReplicaPlan, ReplicaState, ReplicaTarget, RequestId, Role, SlotOccupancy, SlotTarget, Time,
 };
+use spotlab_core::legacy::{Ctx, RecoveryPolicy};
 
 use super::{Drain, ReplaceAt, VllmRestart, RETRY_S};
 
