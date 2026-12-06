@@ -130,6 +130,22 @@ pub(crate) struct Worker {
     defer_passes: u32,
     /// SPOTLAB: PP. The stage pipeline of a PP worker with P > 1.
     pp: Option<PpPipe>,
+    /// SPOTLAB: detection delay (arch §8.9). Set by
+    /// [`Engine::kill_worker_deferred`]: the rank is dead but still
+    /// routable; what reaches it parks here until
+    /// [`Engine::finish_removal`].
+    dead: Option<DeadInbox>,
+}
+
+/// SPOTLAB: detection delay (arch §8.9). What a dead, still-routable rank
+/// received since its kill.
+#[derive(Default)]
+struct DeadInbox {
+    /// Requests routed to it (arrivals, resubmissions, P/D hand-offs), in
+    /// arrival order. They never run.
+    requests: Vec<Request>,
+    /// Every delivery since the kill, cancelled ones included.
+    routed: u64,
 }
 
 impl Worker {
@@ -231,6 +247,7 @@ impl Worker {
             delay_passes: 0,
             defer_passes: 0,
             pp: None,
+            dead: None,
         })
     }
 
@@ -477,6 +494,27 @@ impl WorkerPool {
                     .id();
                 let sched = &w.scheduler;
                 let mgr = sched.kv_cache_manager();
+                // SPOTLAB: detection delay (arch §8.9). A dead rank looks
+                // idle and empty: what it was given never ran.
+                if let Some(dead) = &w.dead {
+                    let remaining = |r: &Request| {
+                        r.prefill_len().saturating_sub(r.num_computed_tokens) as u64
+                    };
+                    return WorkerSignal {
+                        worker: w.id(),
+                        replica,
+                        rank: w.rank as u32,
+                        running: 0,
+                        waiting: dead.requests.len(),
+                        queued_prefill_tokens: dead.requests.iter().map(remaining).sum(),
+                        kv_util: 0.0,
+                        free_kv_tokens: mgr.total_blocks() as u64 * mgr.block_size() as u64,
+                        cached_prefix_tokens: match prefix {
+                            PrefixSignal::None => None,
+                            _ => Some(0),
+                        },
+                    };
+                }
                 WorkerSignal {
                     worker: w.id(),
                     replica,
@@ -1976,6 +2014,21 @@ impl Engine {
             self.check_draining();
             return Ok(CancelOutcome::Removed(CancelLocation::Handoff));
         }
+        // SPOTLAB: detection delay (arch §8.9). Parked on a dead rank.
+        let parked = self.topology.pools.iter().enumerate().find_map(|(p, pool)| {
+            pool.slots.iter().enumerate().find_map(|(s, w)| {
+                let d = w.as_ref()?.dead.as_ref()?;
+                let i = d.requests.iter().position(|r| r.request_id == id)?;
+                Some((p, s, i))
+            })
+        });
+        if let Some((p, s, i)) = parked {
+            let w = self.topology.pools[p].worker_mut(s);
+            w.dead.as_mut().expect("dead").requests.remove(i);
+            self.handoff_carry.remove(id);
+            self.cancelled.push(id.to_string());
+            return Ok(CancelOutcome::Removed(CancelLocation::Waiting));
+        }
         // On a worker.
         let found = self
             .topology
@@ -2431,9 +2484,125 @@ impl Engine {
     /// carries them (reason [`FailureReason::WorkerKilled`], `worker` the
     /// rank), free to be resubmitted. The router hears
     /// [`Router::on_worker_removed`] at once, and the replica's pending
-    /// events are dropped.
+    /// events are dropped. A replica already dead
+    /// ([`Engine::kill_worker_deferred`]) is removed as
+    /// [`Engine::finish_removal`] does: what was routed to it fails too.
     pub fn kill_worker(&mut self, pool: PoolId, worker: WorkerId) -> Result<(), String> {
         let leader = self.lifecycle_slot(pool, worker)?;
+        if self.topology.pools[pool].worker(leader).dead.is_some() {
+            return self.finish_removal(pool, worker).map(|_| ());
+        }
+        let queued = self.fail_replica_work(pool, leader);
+        let (replica, preemptions) = self.remove_worker(pool, leader, &queued);
+        self.push_first(EventKind::WorkerKilled {
+            pool,
+            worker: replica,
+            preemptions,
+        });
+        Ok(())
+    }
+
+    /// SPOTLAB: detection delay (arch §8.9). Kill the active replica
+    /// `worker` names (any of its ranks) now, as [`Engine::kill_worker`]
+    /// does — everything it holds fails, its hand-offs and migrations are
+    /// cancelled, its HBM leaves the memory graph and its pending events
+    /// are dropped — but keep it in its pool, `Active` and routable, until
+    /// [`Engine::finish_removal`]: the router has not noticed yet. Requests
+    /// routed to it meanwhile park in its inbox and never run; it reports
+    /// as idle and empty. The next step is a [`StepKind::Report`] whose
+    /// [`StepOutcome::failed`] carries the failures. A replica that is not
+    /// active (starting, draining) is not routable: it is killed at once
+    /// with [`Engine::kill_worker`]. Killing a dead replica does nothing.
+    pub fn kill_worker_deferred(&mut self, pool: PoolId, worker: WorkerId) -> Result<(), String> {
+        let leader = self.lifecycle_slot(pool, worker)?;
+        let w = self.topology.pools[pool].worker(leader);
+        if w.dead.is_some() {
+            return Ok(());
+        }
+        if w.state != WorkerState::Active || w.pp.is_some() {
+            return self.kill_worker(pool, worker);
+        }
+        let queued = self.fail_replica_work(pool, leader);
+        let members = self.topology.pools[pool].members_of(leader).to_vec();
+        let mut ids = Vec::with_capacity(members.len());
+        for &m in &members {
+            let w = self.topology.pools[pool].worker_mut(m);
+            w.scheduler.abandon_transfers();
+            w.dead = Some(DeadInbox::default());
+            ids.push(w.id());
+            self.worker_busy[pool][m] = false;
+            self.prefetch_armed[pool][m] = None;
+        }
+        {
+            let mut g = self.topology.memory.lock().unwrap();
+            for rank in &ids {
+                g.retire_worker(rank.0 as usize);
+            }
+        }
+        self.drop_replica_events(pool, leader, &members, &queued);
+        self.push_first(EventKind::Report);
+        Ok(())
+    }
+
+    /// SPOTLAB: detection delay (arch §8.9). The router noticed that the
+    /// replica `worker` names, killed with
+    /// [`Engine::kill_worker_deferred`], is dead: every request parked in
+    /// its ranks' inboxes fails ([`FailureReason::WorkerKilled`]) and the
+    /// replica leaves the pool as a killed one would (the next step is its
+    /// `WorkerRemoved` report). Returns how many deliveries it received
+    /// while dead.
+    pub fn finish_removal(&mut self, pool: PoolId, worker: WorkerId) -> Result<u64, String> {
+        let leader = self.lifecycle_slot(pool, worker)?;
+        if self.topology.pools[pool].worker(leader).dead.is_none() {
+            return Err(format!("finish_removal({worker}): the replica is not dead"));
+        }
+        let members = self.topology.pools[pool].members_of(leader).to_vec();
+        let mut routed = 0;
+        for &m in &members {
+            let w = self.topology.pools[pool].worker_mut(m);
+            let rank = w.id();
+            let inbox = w.dead.take().unwrap_or_default();
+            routed += inbox.routed;
+            for req in inbox.requests {
+                self.fail(req, pool, Some(rank), FailureReason::WorkerKilled);
+            }
+        }
+        let (replica, preemptions) = self.remove_worker(pool, leader, &[]);
+        self.push_first(EventKind::WorkerKilled {
+            pool,
+            worker: replica,
+            preemptions,
+        });
+        Ok(routed)
+    }
+
+    /// SPOTLAB: detection delay (arch §8.9). Requests parked on dead,
+    /// not yet removed replicas.
+    pub fn dead_parked(&self) -> usize {
+        self.topology
+            .pools
+            .iter()
+            .flat_map(|p| p.live())
+            .filter_map(|w| w.dead.as_ref())
+            .map(|d| d.requests.len())
+            .sum()
+    }
+
+    /// SPOTLAB: detection delay (arch §8.9). Whether `worker` is a rank of a
+    /// dead, not yet removed replica.
+    pub fn worker_dead(&self, worker: WorkerId) -> bool {
+        self.topology
+            .slot_of
+            .get(&worker)
+            .is_some_and(|&(p, s)| self.topology.pools[p].worker(s).dead.is_some())
+    }
+
+    /// Fail everything the replica led by `(pool, leader)` holds, as a crash
+    /// would (the body of [`Engine::kill_worker`]): passes ended by now
+    /// commit, the running one rolls back, its requests and its hand-offs
+    /// in either direction fail, its migrations end. Returns the hand-offs
+    /// still queued on its prefill passes, whose start events must go.
+    fn fail_replica_work(&mut self, pool: PoolId, leader: usize) -> Vec<String> {
         let now = self.current_time;
         // SPOTLAB: patch 11. Passes ended by now committed; the one still
         // running never does.
@@ -2551,14 +2720,7 @@ impl Engine {
                 FailureReason::WorkerKilled,
             );
         }
-        let queued: Vec<String> = queued.into_iter().map(|(id, _)| id).collect();
-        let (replica, preemptions) = self.remove_worker(pool, leader, &queued);
-        self.push_first(EventKind::WorkerKilled {
-            pool,
-            worker: replica,
-            preemptions,
-        });
-        Ok(())
+        queued.into_iter().map(|(id, _)| id).collect()
     }
 
     /// The slot of the first rank of the replica `worker` names, which must
@@ -2690,6 +2852,21 @@ impl Engine {
             self.prefetch_armed[pool][m] = None;
         }
         self.draining.retain(|&d| d != (pool, leader));
+        self.drop_replica_events(pool, leader, &members, handoffs);
+        (id, preemptions)
+    }
+
+    /// Drop the pending events of the replica led by `(pool, leader)` with
+    /// ranks `members`, and the hand-off starts of `handoffs`, so the clock
+    /// never runs on for it. Its cancelled transfers may have moved the next
+    /// drain, so the drain event is re-armed by the step's flow pump.
+    fn drop_replica_events(
+        &mut self,
+        pool: PoolId,
+        leader: usize,
+        members: &[usize],
+        handoffs: &[String],
+    ) {
         // SPOTLAB: patch 11. Settled by a kill; a drained replica has none.
         self.pending_passes
             .retain(|p| p.pool != pool || p.leader != leader);
@@ -2709,7 +2886,6 @@ impl Engine {
         });
         self.pp_batch_starts.retain(|s| !s.on(pool, leader));
         self.flow_due = None;
-        (id, preemptions)
     }
 
     fn push(&mut self, time: f64, kind: EventKind) {
@@ -3159,7 +3335,8 @@ impl Engine {
         let mut used = 0.0_f64;
         let mut total = 0.0_f64;
         for pool in &self.topology.pools {
-            for worker in pool.live() {
+            // SPOTLAB: arch §8.9. A dead replica's HBM is retired.
+            for worker in pool.live().filter(|w| w.dead.is_none()) {
                 let mgr = worker.scheduler.kv_cache_manager();
                 let u = mgr.utilization();
                 let cap = mgr.total_blocks() as f64;
@@ -3175,9 +3352,10 @@ impl Engine {
     }
 
     /// Whether there are no queued events, pending PP starts, requests,
-    /// parked handoffs or migrations.
+    /// parked handoffs, migrations or requests parked on dead replicas.
     pub fn is_idle(&self) -> bool {
         self.events.is_empty()
+            && self.dead_parked() == 0
             && !self.pp_batch_pending()
             && self.parked.is_empty()
             && self.mig.is_empty()
@@ -3476,7 +3654,11 @@ impl Engine {
         Ok(())
     }
 
-    fn deliver_to_worker(&mut self, pool_id: PoolId, worker_idx: usize, mut req: Request) {
+    fn deliver_to_worker(&mut self, pool_id: PoolId, worker_idx: usize, req: Request) {
+        // SPOTLAB: detection delay (arch §8.9). A dead rank keeps it, inert.
+        let Some(mut req) = self.park_on_dead(pool_id, worker_idx, req) else {
+            return;
+        };
         // SPOTLAB: patch 16 (spec). A request delivered with its context
         // resident (a P/D decode arrival) is padded on its first
         // speculative schedule; it carries no drafts from elsewhere.
@@ -3490,6 +3672,20 @@ impl Engine {
         worker.scheduler.add_request_at(req, self.current_time);
         self.flush_kv_events(pool_id, worker_idx);
         self.maybe_wake_worker(pool_id, worker_idx, self.current_time);
+    }
+
+    /// SPOTLAB: detection delay (arch §8.9). If `(pool, slot)` is a dead
+    /// rank, park `req` in its inbox; otherwise hand it back.
+    fn park_on_dead(&mut self, pool: PoolId, slot: usize, mut req: Request) -> Option<Request> {
+        let w = self.topology.pools[pool].worker_mut(slot);
+        let gid = w.global_id as u32;
+        let Some(dead) = w.dead.as_mut() else {
+            return Some(req);
+        };
+        req.worker = Some(gid);
+        dead.routed += 1;
+        dead.requests.push(req);
+        None
     }
 
     /// Hand `req` back unfinished in the next step's outcome.
@@ -3584,6 +3780,10 @@ impl Engine {
     /// Wake `worker`'s lockstep group (through its leader) at `when`,
     /// unless it is already busy or armed.
     fn maybe_wake_worker(&mut self, pool: PoolId, worker: usize, when: f64) {
+        // SPOTLAB: detection delay (arch §8.9). A dead rank never runs.
+        if self.topology.pools[pool].worker(worker).dead.is_some() {
+            return;
+        }
         // SPOTLAB: PP. A pipelined worker queues a formation intent.
         if self.topology.pools[pool].worker(worker).pp.is_some() {
             self.pp_wake(pool, worker);
@@ -4614,6 +4814,17 @@ impl Engine {
             self.fail(req, decode, None, FailureReason::NoWorker);
             return Ok(());
         };
+        // SPOTLAB: detection delay (arch §8.9). A dead decoder: no flow
+        // starts; the prefill worker lets the KV go (a real pull would hold
+        // it until its abort timeout) and the request waits, inert, in the
+        // decoder's inbox until the router notices.
+        if self.topology.pools[decode].worker(worker_idx).dead.is_some() {
+            self.handoff_source.remove(&id);
+            self.release_handoff_source(sp, si, &mut req);
+            let parked = self.park_on_dead(decode, worker_idx, req);
+            debug_assert!(parked.is_none());
+            return Ok(());
+        }
         let resident = self.topology.pools[decode]
             .worker(worker_idx)
             .scheduler

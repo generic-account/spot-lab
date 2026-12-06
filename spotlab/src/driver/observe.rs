@@ -464,6 +464,13 @@ impl Observer {
         }
     }
 
+    /// A deferred kill (arch §8.9) at `t`: the engine rolled back `leader`'s pass in flight, so
+    /// its busy time and occupancy end at `t`, not at the pass's scheduled end. The replica is
+    /// removed (`on_removed`) only at its detection.
+    pub fn on_killed(&mut self, leader: u32, t: f64) {
+        self.settle(leader, None, Some(t));
+    }
+
     /// `WorkerEvent::Removed` at `t`: the pass in flight is cut at `t`; the final preemption
     /// count (IL patch 17) closes the replica's preemption counter.
     pub fn on_removed(&mut self, leader: u32, t: f64, preemptions: u64) {
@@ -778,7 +785,7 @@ pub fn serving(state: &str) -> bool {
 
 /// `serving(rep_state(..))` without the `Driver` borrow and the standby check.
 fn is_serving(engine: &Engine, insts: &BTreeMap<InstanceId, Inst>, leader: u32, rep: &Rep) -> bool {
-    if rep.removed.is_some() {
+    if rep.removed.is_some() || engine.worker_dead(WorkerId(leader)) {
         return false;
     }
     if insts.get(&rep.inst).is_some_and(|i| i.noticed.is_some()) {
@@ -790,7 +797,8 @@ fn is_serving(engine: &Engine, insts: &BTreeMap<InstanceId, Inst>, leader: u32, 
 /// ts_replica `state`, first match of: ended / noticed / draining / serving / standby /
 /// starting (schemas §6.7.2).
 pub fn rep_state(d: &Driver, leader: u32, rep: &Rep) -> &'static str {
-    if rep.removed.is_some() {
+    // arch §8.9: a dead replica awaiting detection serves nothing; its instance has ended.
+    if rep.removed.is_some() || d.engine.worker_dead(WorkerId(leader)) {
         return "ended";
     }
     let inst = d.insts.get(&rep.inst);

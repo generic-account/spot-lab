@@ -62,7 +62,7 @@ impl<'a> ResolvedRun<'a> {
         let (cfg, raw, engines) =
             RunConfig::parse(text).map_err(|e| format!("{}: {e}", path.display()))?;
         let (identity, setup) = match raw {
-            Some(raw) => (RunIdentity::V2(raw), None),
+            Some(raw) => (RunIdentity::V2(without_zero_detect(raw)), None),
             None => {
                 let (ids, setup) = cfg.resolve_v3(base, &engines, &mut ContentCache::default())?;
                 (RunIdentity::V3(ids), Some(setup))
@@ -70,6 +70,27 @@ impl<'a> ResolvedRun<'a> {
         };
         Ok(Self { cfg, base, engines, identity, setup })
     }
+}
+
+/// arch §8.9: `[policy] detect_s = 0` is the default, so run.v2 ids hash the raw TOML without
+/// it (and without a `[policy]` table it leaves empty): an explicit zero leaves every id unchanged.
+pub(in crate::driver) fn without_zero_detect(mut raw: Value) -> Value {
+    let zero = raw
+        .get("policy")
+        .and_then(|p| p.get("detect_s"))
+        .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+        == Some(0.0);
+    if zero {
+        if let Some(Value::Table(p)) = raw.get_mut("policy") {
+            p.remove("detect_s");
+            if p.is_empty() {
+                if let Value::Table(t) = &mut raw {
+                    t.remove("policy");
+                }
+            }
+        }
+    }
+    raw
 }
 
 /// One invocation's verified content hashes, shared by batch entries and roles.
@@ -606,6 +627,10 @@ impl RunConfig {
                 "pp_local_reload_gbps": self.policy.pp_local_reload_gbps
                     .map(|rate| typed(rate, "pp_local_reload_gbps")).transpose()?,
             });
+        }
+        // arch §8.9: only when set (non-zero), so existing run IDs are unchanged.
+        if let Some(d) = self.policy.detect_s.filter(|&d| d != 0.0) {
+            candidate["detect_s"] = typed(d, "detect_s")?;
         }
         for (key, value) in [
             ("variant", &self.candidate.variant),

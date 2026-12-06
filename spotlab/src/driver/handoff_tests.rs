@@ -779,3 +779,57 @@ fn pd_drain_completes_after_in_flight_handoffs() {
     let i = d.instances().find(|i| i.id() == x).unwrap();
     assert_eq!(i.end, Some((t, EndKind::UserTerminate)));
 }
+
+/// arch §8.9, P/D: one spot decode instance (2 of the 4 decode replicas) is killed with zero
+/// lead at 5 s and detected at 5 + 30 = 35 s. In the window the dead decoders look idle with all
+/// KV free, so `kv_aware_decode` sends them hand-offs: no flow starts toward them, the prefill side
+/// lets the KV go, and each such request fails at 35 s, then completes after resubmission. The
+/// decode instance's life ends at 5 s.
+#[test]
+fn handoffs_to_a_dead_decoder_fail_at_detection() {
+    let dir = tmp("detect-pd");
+    let s = Setup { nic_gbps: 100.0, protocol: "rdma", n: 80, input: 4000, dt: 0.5, prefill: (2, 0.0), env: NONE };
+    let base = config(&dir, &s);
+    let mut cfg = base.clone();
+    cfg.candidate.decode.as_mut().unwrap().replicas = 4;
+    cfg.candidate.decode.as_mut().unwrap().spot_fraction = 0.5;
+    cfg.policy.detect_s = Some(30.0);
+    let env = r#"
+victim = "fraction"
+availability = "always"
+notice = { lead_s = 0 }
+process = { name = "scripted", events = [ { event_id = 1, t_s = 5.0, pool = "t.pd|z1|spot", severity = { kind = "fraction", value = 1.0 } } ] }
+"#;
+    cfg.environment = toml::from_str(env).unwrap();
+    let (d, _) = build_driver(&cfg, &dir, &RolePricers::new()).unwrap();
+    let d = d.run().unwrap().driver;
+    let killed: Vec<_> = d
+        .instances()
+        .filter(|i| i.end.is_some_and(|e| e.1 == EndKind::ProviderKill))
+        .map(|i| (i.id(), i.end.unwrap().0))
+        .collect();
+    assert_eq!(killed.len(), 1, "{killed:?}");
+    let (victim, t_k) = killed[0];
+    assert_eq!(t_k, 5.0);
+    let det = d.detection_summary().unwrap();
+    let routed = det["routed_to_dead"].as_u64().unwrap();
+    assert!(routed > 0, "{det}");
+    assert_eq!(det["failed_at_detect"].as_u64().unwrap(), routed, "{det}");
+    // No hand-off flow started toward the dead decoders in the window.
+    assert!(handoffs(&d)
+        .iter()
+        .all(|h| !(h.dst == Some(victim) && h.start > t_k && h.start < 35.0)));
+    // Every failure on the victim is at its kill or at its detection.
+    for r in d.requests() {
+        for m in r.recovery.iter().filter(|m| m.kind == "failed" && m.instance == Some(victim)) {
+            assert!(m.t == 5.0 || m.t == 35.0, "{} failed at {}", r.id, m.t);
+        }
+    }
+    let at_detect = d
+        .requests()
+        .iter()
+        .filter(|r| r.recovery.iter().any(|m| m.kind == "failed" && m.t == 35.0))
+        .count() as u64;
+    assert_eq!(at_detect, routed);
+    all_completed_once(&d);
+}

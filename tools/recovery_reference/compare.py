@@ -1,6 +1,10 @@
 """Run scripted scenarios through bin/spotlab-run and the reference model; compare field by field.
 
     python -m tools.recovery_reference.compare [--bin bin/spotlab-run] [--out DIR] [--only NAME ...]
+                                               [--detect-s 0 5 60]
+
+`--detect-s` runs every scenario once per detection delay d ([policy] detect_s, arch §8.9): d = 0
+is the scenario as written; d > 0 runs a copy with `[policy] detect_s = d`, named `<name>@d<d>`.
 
 The adapter half (`sim_*`) reads only the documented run outputs: instances.jsonl,
 instance_events.jsonl, summary.json (schemas §6.3, §6.5) and requests / ts_role parquet (§6.7.2).
@@ -16,11 +20,14 @@ from pathlib import Path
 
 from . import config as rconfig
 from .model import (CATS, FFRequest, Instance, Simulation, availability, bill, fleet_bill,
-                    request_fates)
+                    failure_times, request_fates,
+                    detection_window_rids)
 
 ROOT = Path(__file__).resolve().parents[2]
 FIX = ROOT / "tools/recovery_reference/fixtures"
 FF_SCENARIO = "s1_no_evictions"
+# Failure-free placement baseline per router (scenarios.py): the rr cases have their own.
+FF_BY_ROUTER = {"kv_aware": FF_SCENARIO, "round_robin": "s1rr_no_evictions"}
 TOL = 1e-6  # relative, money and seconds
 
 # ---------------------------------------------------------------------------------------------
@@ -195,10 +202,86 @@ def slice_request_checks(d: Diff, reqs, ref, policy):
             "status": dict(Counter(r["status"] for r in reqs))}
 
 
-def compare(name: str, sim_dir: Path, ff: list | None) -> tuple:
+def detect_variant(toml: Path, d: float, out_dir: Path) -> Path:
+    """A copy of scenario `toml` with `[policy] detect_s = d` (arch §8.9)."""
+    text = toml.read_text()
+    line = f"detect_s = {float(d)!r}\n"
+    if "\n[policy]\n" in text:
+        text = text.replace("\n[policy]\n", "\n[policy]\n" + line, 1)
+    else:
+        text = text.rstrip("\n") + "\n\n[policy]\n" + line
+    out_dir.mkdir(parents=True, exist_ok=True)
+    p = out_dir / f"{toml.stem}@d{d:g}.toml"
+    p.write_text(text)
+    return p
+
+
+def detection_checks(d: Diff, sc, ref, summ, evs, reqs, ff):
+    """Detection delay (arch §8.9): detection times, summary counters and the failed-request sets
+    at the kill and at detection, against the reference's prediction from the failure-free run."""
+    dly = sc.policy.detect_s
+    det_rows = {}
+    for e in evs:
+        if e["kind"] == "detect":
+            det_rows.setdefault(e["instance"], e)
+    if dly == 0:
+        d.add("detection", "no detect rows at d = 0", 0, len(det_rows), ok=not det_rows)
+        d.add("detection", "no summary.detection at d = 0", None, summ.get("detection"),
+              ok="detection" not in summ)
+        return
+    deferred = [i for i in ref.insts if i.detected_s is not None]
+    for i in deferred:
+        row = det_rows.get(i.id)
+        d.add(f"inst {i.id}", "detected_s", i.detected_s, None if row is None else row["t_s"])
+        if row is not None:
+            d.add(f"inst {i.id}", "detect.kill_s", i.ended_s, row["details"]["kill_s"])
+    extra = sorted(set(det_rows) - {i.id for i in deferred})
+    d.add("detection", "detect rows without a reference deferred kill", [], extra, ok=not extra)
+    sd = summ.get("detection") or {}
+    d.add("detection", "summary.deferred_kills", len(deferred), sd.get("deferred_kills"),
+          ok=sd.get("deferred_kills") == len(deferred))
+    d.add("detection", "summary.detect_s", dly, sd.get("detect_s"))
+    if ff is None or reqs is None:
+        return
+    rr = sc.router == "round_robin"
+    pred = failure_times(ff, ref.insts, sc.policy, sc.router)
+    victims = {i.id: i for i in deferred if i.purpose == "initial"}
+    got = {}
+    for r in reqs:
+        f = next((m for m in r["recovery"] if m["kind"] == "failed"), None)
+        if f is not None and f["instance"] in victims:
+            got[f'{r["copy"]}/{r["req_id"]}'] = (f["t_s"], f["instance"])
+    for v in victims.values():
+        tk, td = v.ended_s, v.detected_s
+        # by victim, not by time alone: simultaneous kills share t_k
+        ref_kill = sorted(k for k, (t, _, i) in pred.items() if i == v.id and t == tk)
+        sim_kill = sorted(k for k, (t, i) in got.items() if i == v.id and abs(t - tk) <= 1e-9)
+        d.add(f"inst {v.id}", "failed at kill (set)", len(ref_kill), len(sim_kill), ok=ref_kill == sim_kill)
+        sim_det = sorted(k for k, (t, i) in got.items() if i == v.id and abs(t - td) <= 1e-9)
+        other = sorted(k for k, (t, i) in got.items()
+                       if i == v.id and abs(t - tk) > 1e-9 and abs(t - td) > 1e-9)
+        d.add(f"inst {v.id}", "failures neither at kill nor at detection", [], other, ok=not other)
+        if rr:
+            ref_det = sorted(k for k, (t, _, i) in pred.items() if i == v.id and t == td)
+            d.add(f"inst {v.id}", "failed at detection (set, round robin)", len(ref_det), len(sim_det),
+                  ok=ref_det == sim_det)
+    if rr:
+        n_win = sum(1 for t, _, i in pred.values() if i in victims and t == victims[i].detected_s)
+        d.add("detection", "summary.routed_to_dead (round robin)", n_win, sd.get("routed_to_dead"),
+              ok=sd.get("routed_to_dead") == n_win)
+        d.add("detection", "summary.failed_at_detect (round robin)", n_win, sd.get("failed_at_detect"),
+              ok=sd.get("failed_at_detect") == n_win)
+    else:
+        ok = (sd.get("failed_at_detect") or 0) <= (sd.get("routed_to_dead") or 0)
+        d.add("detection", "failed_at_detect <= routed_to_dead", True, ok, ok=ok)
+
+
+def compare(name: str, sim_dir: Path, ff: list | None, toml: Path | None = None) -> tuple:
     rows, joins, kw, evs = sim_instances(sim_dir)
     is_trace = name.startswith("slice_")
-    sc = rconfig.load(FIX / f"{name}.toml", ROOT, sim_realized_victims(evs))
+    sc = rconfig.load(toml or FIX / f"{name}.toml", ROOT, sim_realized_victims(evs))
+    if isinstance(ff, dict):
+        ff = ff.get(sc.router)
     ref = Simulation(sc).run()
     d = Diff()
     if is_trace:
@@ -226,6 +309,10 @@ def compare(name: str, sim_dir: Path, ff: list | None) -> tuple:
                     (ri.ended_s is not None and ri.ready_s >= ri.ended_s)
                     or (ri.noticed_s is not None and ri.noticed_s <= ri.ready_s)):
                 rv = None  # never ready: killed or noticed during startup (finding D2)
+            if f_ref == "promoted_s" and rv is not None:
+                # simulator `promoted_s` is the serving join: promote action + promotion latency
+                # (recovery-gate review, finding "promoted_s"; see sim_as_reference_instances)
+                rv += ri._promotion_latency
             d.add(sc_, f_ref, rv, sv)
         d.add(sc_, "end_kind", ri.end_kind, s["end_kind"], ok=ri.end_kind == s["end_kind"])
         if ri.cause_instance is not None or s.get("cause_instance") is not None:
@@ -270,32 +357,56 @@ def compare(name: str, sim_dir: Path, ff: list | None) -> tuple:
     if is_trace and reqs is not None:
         fates_out = slice_request_checks(d, reqs, ref, sc.policy)
     elif ff is not None and reqs is not None:
-        pred = request_fates(ff, ref.insts, sc.policy)
+        pred = request_fates(ff, ref.insts, sc.policy, sc.router)
         got = sim_fates(reqs)
         # failure-free placement only covers the initial fleet; ignore later instances' requests
         keys = sorted(set(pred) | set(got))
         n_mis = n_approx_mis = 0
         mis = []
+        # Outside the reference: requests failing on a later (non-initial) instance, which it
+        # assumes gets no failure-free work (e.g. s8 at d = 60: the replacement's backlog at its
+        # kill). Not compared; counted in their own row.
+        later_ids = {i.id for i in ref.insts if i.purpose != "initial"}
+        later = {f'{r["copy"]}/{r["req_id"]}' for r in reqs
+                 if any(m["kind"] == "failed" and m.get("instance") in later_ids for m in r["recovery"])}
+        # load-aware routers: requests released in a detection window may or may not reach the
+        # dead replica, so they are approx (wherever the failure-free run placed them)
+        window = (detection_window_rids(ff, ref.insts, sc.policy)
+                  if sc.router != "round_robin" else set())
         for k in keys:
+            if k in later:
+                continue
             p = pred.get(k, (None, False))
             g = got.get(k)
             if p[0] != g:
-                if p[1]:
+                if p[1] or k in window:
                     n_approx_mis += 1
                 else:
                     n_mis += 1
-                mis.append((k, p[0], p[1], g))
-        cnt = lambda m, v: sum(1 for x in m.values() if (x[0] if isinstance(x, tuple) else x) == v)
+                mis.append((k, p[0], p[1] or k in window, g))
+        # The count rows compare exact predictions only (approx ones are counted above).
+        skip = later | window | {k for k, x in pred.items() if x[1]}
+        cnt = lambda m, v: sum(1 for k, x in m.items()
+                               if k not in skip and (x[0] if isinstance(x, tuple) else x) == v)
         for kind in ("reroute", "in_place", "recomputed_at_notice", "recomputed_at_kill"):
             d.add("requests", f"n_{kind}", cnt(pred, kind), cnt(got, kind),
                   ok=cnt(pred, kind) == cnt(got, kind))
-        n_failed_attempts = sum(sum(1 for m in r["recovery"] if m["kind"] == "failed") for r in reqs)
+        pred = {k: x for k, x in pred.items() if k not in skip}
+        n_failed_attempts = sum(sum(1 for m in r["recovery"] if m["kind"] == "failed")
+                                for r in reqs if f'{r["copy"]}/{r["req_id"]}' not in skip)
+        d.add("requests", "requests left out of counts (approx / window / later instance)",
+              len(skip), len(skip), ok=True)
+        if later:
+            d.add("requests", "requests failing on later instances (not predicted)", None, len(later), ok=True)
         d.add("requests", "failed attempts (sim) vs predicted fails",
               sum(1 for x in pred.values() if x[0].startswith("recomputed")), n_failed_attempts,
               ok=sum(1 for x in pred.values() if x[0].startswith("recomputed")) == n_failed_attempts)
+        d.add("requests", "exact request-fate mismatches", 0, n_mis, ok=n_mis == 0)
         n_not_done = sum(1 for r in reqs if r["counted"] and r["status"] != "completed")
         d.add("requests", "counted requests not completed", 0, n_not_done, ok=n_not_done == 0)
         fates_out = {"n_exact_mismatch": n_mis, "n_approx_mismatch": n_approx_mis, "mismatches": mis[:50]}
+    if not is_trace:
+        detection_checks(d, sc, ref, summ, evs, reqs, ff)
     return sc, ref, d, fates_out
 
 
@@ -314,6 +425,8 @@ def main(argv=None):
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--json", help="write the full comparison here")
     ap.add_argument("--slices", action="store_true", help="also the real-trace slices (need data/)")
+    ap.add_argument("--detect-s", nargs="*", type=float, default=[0.0],
+                    help="detection delays d ([policy] detect_s) to run every scenario with")
     a = ap.parse_args(argv)
     out = Path(a.out)
     if not (FIX / "rg.jsonl").exists():  # generated (not committed): scenarios.workload
@@ -324,13 +437,22 @@ def main(argv=None):
         names += sorted(p.stem for p in FIX.glob("slice_*.toml"))
     if a.only:
         names = [n for n in names if n in a.only]
-    run_sim(Path(a.bin), FIX / f"{FF_SCENARIO}.toml", out / FF_SCENARIO)
-    ff = ff_requests(out / FF_SCENARIO)
+    ff = {}
+    for router, base in FF_BY_ROUTER.items():
+        run_sim(Path(a.bin), FIX / f"{base}.toml", out / base)
+        ff[router] = ff_requests(out / base)
     report = {}
     worst = 0
-    for n in names:
-        run_sim(Path(a.bin), FIX / f"{n}.toml", out / n)
-        sc, ref, d, fates = compare(n, out / n, ff)
+    jobs = []
+    for dly in a.detect_s:
+        for n in names:
+            if dly == 0:
+                jobs.append((n, FIX / f"{n}.toml"))
+            elif not n.startswith("slice_"):
+                jobs.append((f"{n}@d{dly:g}", detect_variant(FIX / f"{n}.toml", dly, out / "variants")))
+    for n, toml in jobs:
+        run_sim(Path(a.bin), toml, out / n)
+        sc, ref, d, fates = compare(n, out / n, ff, toml)
         mm = d.mismatches
         worst = max(worst, len(mm))
         print(f"== {n}: {len(d.rows)} fields, {len(mm)} mismatches")
@@ -345,7 +467,8 @@ def main(argv=None):
                      "ref_instances": [{k: v for k, v in vars(i).items() if not k.startswith("_")} for i in ref.insts]}
     if a.json:
         Path(a.json).write_text(json.dumps(report, indent=1, default=str))
-    return 0
+    # Any mismatch row (including exact request-fate mismatches) fails the check.
+    return 1 if worst else 0
 
 
 if __name__ == "__main__":

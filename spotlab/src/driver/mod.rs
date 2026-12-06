@@ -43,6 +43,7 @@ pub mod buffer;
 pub mod build;
 pub mod config;
 pub mod ctx;
+mod detect;
 pub mod doubles;
 pub mod instances;
 pub mod observe;
@@ -82,6 +83,7 @@ use spotlab_core::workload::sources::{SessionFormSource, SessionRecord};
 use buffer::{Buffer, Payload, RecoveryMark, Status};
 use config::{Lifecycle, SloConfig};
 use ctx::{Action, DriverCtx};
+use detect::DetectState;
 use instances::{EndKind, Inst, NewInst, Replica, Slots, Stage};
 use observe::{ActionRow, MigInfo, Observer};
 use pp::{PpMemberKey, PpState};
@@ -265,6 +267,9 @@ pub struct DriverParams {
     pub probe_s: Option<f64>,
     /// Availability outputs (availability.md §5).
     pub avail_out: AvailOutputs,
+    /// `[policy] detect_s` (arch §8.9): router detection delay of zero-lead kills of legacy
+    /// roles, s; 0 = immediate (the legacy behaviour).
+    pub detect_s: f64,
 }
 
 /// Which availability.md §5 outputs a run writes. All off = legacy outputs.
@@ -328,6 +333,8 @@ enum Ext {
     /// A tracked drain completed (availability.md §3.5.4): `on_drained` at step 6a.
     Drained(InstanceId),
     PpRetry(PpMemberKey, u64),
+    /// The router notices a deferred zero-lead kill (arch §8.9).
+    Detect(InstanceId),
 }
 
 const C_KILL: u8 = 0;
@@ -337,6 +344,8 @@ const C_NIC: u8 = 3;
 /// Appended (availability.md §3.5.4): legacy class values and keys are unchanged.
 const C_DRAINED: u8 = 4;
 const C_PP_RETRY: u8 = 5;
+/// Detection of a deferred zero-lead kill (arch §8.9); appended, so legacy keys are unchanged.
+const C_DETECT: u8 = 6;
 
 /// Per-pool window outcome indices of `Driver::window_outcomes`.
 pub(crate) const W_OPENED: u8 = 0;
@@ -502,6 +511,8 @@ pub struct Driver {
     pp: PpState,
     /// Rebalance-owned intervals `[PrespinStarted, end)` per replacement (`None` = still owned).
     pub(crate) owned: BTreeMap<InstanceId, Vec<(Time, Option<Time>)>>,
+    /// Detection delay of legacy zero-lead kills (arch §8.9).
+    pub(crate) detect: DetectState,
 }
 
 /// `summary.fleet_mix` rebalance counter of a transition (`None`: not counted).
@@ -602,6 +613,7 @@ impl Driver {
             rebalance_counts: BTreeMap::new(),
             pp: PpState::default(),
             owned: BTreeMap::new(),
+            detect: DetectState::default(),
         };
         d.wants_drained = d.policy.as_ref().is_some_and(|p| p.wants_drained());
         if d.p.avail_out.event_digest {
@@ -1029,14 +1041,15 @@ impl Driver {
     }
 
     /// End of the refund-resolution tail: `t_end + refund horizon`, or `t_end` when no provider
-    /// kill can occur in `[t_end, t_end + horizon)`: no pending (noticed) kill and no
+    /// kill can occur in `[t_end, t_end + horizon)`: no pending (noticed) kill or detection and no
     /// environment event before `t_end + horizon` (e.g. processes `none`, `event_conditioned`
     /// once their shock has passed). Then no refund can resolve in the tail and the bills are
     /// identical without simulating it.
     fn tail_end(&self) -> Time {
         let p = &self.p;
         let full = p.t_end + self.refund_horizon();
-        let kill_pending = self.ext.values().any(|e| matches!(e, Ext::Kill(_)));
+        // A pending detection (arch §8.9) launches the replacement: the tail must reach it.
+        let kill_pending = self.ext.values().any(|e| matches!(e, Ext::Kill(_) | Ext::Detect(_)));
         let env_in_tail = self.env.peek_time().is_some_and(|t| t < full);
         if self.skip_idle_tail && !kill_pending && !env_in_tail {
             p.t_end
@@ -1569,7 +1582,9 @@ impl Driver {
         let mut out = Vec::new();
         for _ in 0..n {
             let o = self.engine.step()?;
-            if o.kind != StepKind::WorkerRemoved || o.time.total_cmp(&self.now) != Ordering::Equal
+            // A deferred kill (arch §8.9) reports its failures without a removal.
+            if !matches!(o.kind, StepKind::WorkerRemoved | StepKind::Report)
+                || o.time.total_cmp(&self.now) != Ordering::Equal
             {
                 return Err(format!(
                     "expected a kill report at {}, got {:?} at {}",
@@ -1585,9 +1600,26 @@ impl Driver {
     /// Ends an instance (provider kill or user terminate): kills its workers, records the end,
     /// frees its slot, and steps the kill reports.
     fn end_instance(&mut self, id: InstanceId, kind: EndKind) -> Result<Vec<FailedInfo>, String> {
+        self.end_instance_as(id, kind, false)
+    }
+
+    /// [`Self::end_instance`]; with `defer`, a legacy instance's active replicas die in place
+    /// until their detection (arch §8.9).
+    fn end_instance_as(
+        &mut self,
+        id: InstanceId,
+        kind: EndKind,
+        defer: bool,
+    ) -> Result<Vec<FailedInfo>, String> {
         let pp = self.is_pp_instance(id);
         let failures = if pp { self.pp_end_instance(id, kind)? } else { Vec::new() };
-        let n = if pp { 0 } else { self.kill_il_workers(id)? };
+        let n = if pp {
+            0
+        } else if defer {
+            self.kill_il_workers_deferred(id)?
+        } else {
+            self.kill_il_workers(id)?
+        };
         let now = self.now;
         let (pool, ns, slot, age, cause) = {
             let i = self.insts.get_mut(&id).unwrap();
@@ -1632,6 +1664,11 @@ impl Driver {
                     lead_zero: false,
                 });
             }
+        }
+        // Step 1b (arch §8.9): detections of deferred zero-lead kills, by instance id.
+        for id in self.detections_due(t) {
+            let k = self.detect(id)?;
+            kills.push(k);
         }
         // Step 2: pool events at t in event_id order, two phases each.
         let mut evs = Vec::new();
@@ -1850,6 +1887,11 @@ impl Driver {
         }
         // (2b) zero-lead kills, with their reports stepped now.
         for v in zero {
+            // With a detection delay (arch §8.9): on_kill waits for the detection.
+            if self.defers_kill(v) {
+                self.defer_kill(v)?;
+                continue;
+            }
             let failures = self.end_instance(v, EndKind::ProviderKill)?;
             kills.push(KillRec {
                 inst: v,

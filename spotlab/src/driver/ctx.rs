@@ -465,7 +465,7 @@ impl Ctx for DriverCtx<'_> {
 
     fn resubmit(&mut self, reqs: &[RequestId], at: Time) {
         let eligible: Vec<_> = reqs.iter().filter(|req| {
-            self.d.buf.index.get(*req).is_none_or(|&i| !self.d.pp_has_hold(i))
+            self.d.buf.index.get(*req).is_none_or(|&i| !self.d.pp_has_hold(i) && !self.d.detect_has_hold(i))
         }).cloned().collect();
         if eligible.is_empty() && !reqs.is_empty() {
             return;
