@@ -3257,15 +3257,33 @@ impl MemoryGraph {
 
     /// SPOTLAB: PP recovery (b). Route and per-flow cap of a re-shard leg (a peer weight copy or
     /// a KV layer slice) from node `src` to node `dst`: the explicit PP fabric path of a PP KV
-    /// migration leg (both NICs on the migration, else hand-off, protocol, with its sub-cap edge,
-    /// and the core edge), capped at `cap_bytes_per_s`.
+    /// migration leg (both NICs with the protocol's sub-cap edge, and the core edge), capped at
+    /// `cap_bytes_per_s`. `protocol` is the one resolved with that cap (review r3, N7); `None`
+    /// takes the NICs' migration, else hand-off, protocol.
     pub fn pp_fabric_route(
         &self,
         src: usize,
         dst: usize,
+        protocol: Option<&str>,
         cap_bytes_per_s: Option<f64>,
     ) -> Result<(Path, Option<f64>), String> {
-        self.kv_leg_route(src, dst, KvTransferKind::Migration { setup_s: 0.0, cap_bytes_per_s })
+        let Some(proto) = protocol else {
+            return self.kv_leg_route(src, dst, KvTransferKind::Migration { setup_s: 0.0, cap_bytes_per_s });
+        };
+        for n in [src, dst] {
+            if !self.nics.contains_key(&n) {
+                return Err(format!("PP re-shard leg: node {n} has no shared NIC"));
+            }
+        }
+        let mut path = Path::default();
+        if src != dst {
+            self.nic_leg(src, Some(proto), true, &mut path)?;
+            path.edges.extend(self.core_edge);
+            self.nic_leg(dst, Some(proto), false, &mut path)?;
+        } else {
+            self.check_node_live(src)?;
+        }
+        Ok((path, cap_bytes_per_s))
     }
 
     /// Route and per-leg cap of a leg from `src` to `dst` node.

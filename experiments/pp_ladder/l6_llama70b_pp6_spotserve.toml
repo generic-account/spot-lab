@@ -1,0 +1,100 @@
+# PP validation ladder, step 6 (docs/design/pp.md §6.5): option (b), pp_spotserve (a labeled
+# SpotServe-style research policy, not stock vLLM), against (a) the full restart, on step 5's
+# shape: Llama-3.1-70B BF16 PP6 over 6x g6e.2xlarge spot (one replica), isolated requests.
+# One pool event at 610 s kills one member with zero lead; replace_at = kill, remote_all,
+# pp_restart_s = 60, spotserve_init_s = 60; pp_detect_s in {0, 30} (30 exercises the hold:
+# the re-shard waits for the loss's detection before it plans).
+#   (a) vllm_restart: down from 610 s until detect + pending + boot + stage load + init.
+#   (b) pp_spotserve: at detection the 5 survivors re-shard to P' = 5 (peer weight legs, the
+#       rest from the checkpoint, KV layer slices), init 60 s and publish; the replacement
+#       boots and a second transaction restores P = 6. summary.pp.aggregated.spotserve has the
+#       transaction counts and bytes.
+# 8 runs (failure-free + kill per policy and detect_s); --outputs full.
+schema = "experiment.v3"
+name = "pp-ladder-l6-spotserve"
+model = "llama-3.1-70b"
+provider = "providers/aws.toml"
+defaults = "experiments/defaults.toml"
+
+[timing]
+backend = "vllm"
+backend_version = "0.32.0"
+precision = "bf16"
+database_mode = "SILICON"
+nextn = 0
+kv_block_size = 16
+kv_blocks = 0
+mixed_prefill = true
+prefix_caching = true
+silicon_frac_min = 0.0
+
+[workload]
+file = "experiments/pp_ladder/data/lone.c131072.jsonl"
+form = "request"
+composition = { op = "replay" }
+
+[windows]
+t_warm_s = 0
+t_end_s = 1800
+t_sess_max_s = 3600
+
+[[slo]]
+name = "interactive"
+ttft = { a_s = 2.0, b_s_per_input_token = 1.5e-4 }
+tpot_max_s = 0.1
+
+[timeouts]
+t_abandon_s = 600
+q_min = 0.0
+
+[search]
+multi_instance = "pp"
+variant = ["bf16"]
+concurrency = ["vllm_default"]
+shape_screen = { enabled = false }
+
+[search.aggregated]
+instance_types = ["g6e.2xlarge"]
+tp = [1]
+ep = [1]
+pp = [6]
+replicas = [1]
+spot_fraction = [1.0]
+standby = [0]
+policy = ["vllm_restart", "pp_spotserve"]
+replace_at = ["kill"]
+pp_detect_s = [0.0, 30.0]
+pp_restart_s = [60.0]
+pp_reload = ["remote_all"]
+spotserve_init_s = [60.0]
+
+[lifecycle]
+pending_s = ["default"]
+boot_s = ["default"]
+init_s = ["warm"]
+promotion_latency_s = ["default"]
+standby_weights_resident = [true]
+
+[network]
+weight_source_per_client_gbps = ["per_instance"]
+weight_source_aggregate_gbps = ["inf"]
+deser_gbps = ["default"]
+
+[environment]
+# One event: t_s = 610 s, one victim (lowest U) in the replica's spot pool (planner default zone).
+process = { name = "scripted", events = [{ event_id = 1, t_s = 610.0, pool = "g6e.2xlarge|us-east-1a|spot", severity = { kind = "count", value = 1 } }] }
+availability = "always"
+notice = { lead_s = 0, p_zero = 1.0 }
+discount = [0.6]
+
+[runs]
+modes = ["failure_free", "long_horizon"]
+long_horizon = { min_losses = 1, min_regime_cycles = 0 }   # one scripted loss; t_end is fixed
+seed_base = 20261201
+n_selection = 1
+n_heldout = 0
+artifacts = { requests = "none", flows = "none" }
+
+[budget]
+cpu_hours = 1
+sec_per_sim_hour = "measured"

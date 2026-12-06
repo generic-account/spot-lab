@@ -2324,12 +2324,13 @@ impl Engine {
         src: usize,
         dst: usize,
         bytes: u64,
+        protocol: Option<&str>,
         cap_bytes_per_s: Option<f64>,
     ) -> Result<(), String> {
         let now = self.current_time;
         {
             let mut g = self.topology.memory.lock().unwrap();
-            let (path, cap) = g.pp_fabric_route(src, dst, cap_bytes_per_s)?;
+            let (path, cap) = g.pp_fabric_route(src, dst, protocol, cap_bytes_per_s)?;
             g.advance(now);
             g.submit_external(id, path, bytes, cap, now)?;
         }

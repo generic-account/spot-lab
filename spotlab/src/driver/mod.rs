@@ -2280,7 +2280,8 @@ impl Driver {
             // edge); everything else the generic route.
             let submitted = match (stage.kind, &stage.src, &stage.dst) {
                 (LoadKind::ReshardWeights | LoadKind::ReshardKv, IlEndpoint::Node(a), IlEndpoint::Node(b)) => {
-                    self.engine.submit_pp_fabric_flow(&fid, *a, *b, stage.bytes, stage.cap_bytes_per_s)
+                    let proto = self.ss_flow_protocol(id);
+                    self.engine.submit_pp_fabric_flow(&fid, *a, *b, stage.bytes, proto.as_deref(), stage.cap_bytes_per_s)
                 }
                 _ => self.engine.submit_flow(&fid, stage.src, stage.dst, stage.bytes, stage.cap_bytes_per_s),
             };

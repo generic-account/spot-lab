@@ -342,7 +342,7 @@ impl Driver {
     /// epoch moved by someone else.
     /// The fence, physically: the role epoch moved, a fenced device is unavailable (noticed or
     /// ended) or was relaunched, or one of the transaction's executions stopped.
-    fn ss_fence_broken(&self, t: &SsTxn) -> bool {
+    pub(in crate::driver) fn ss_fence_broken(&self, t: &SsTxn) -> bool {
         self.pp.epochs.get(&t.role) != Some(&t.epoch)
             || t.fence.iter().any(|(id, &gen)| !self.pp_available(*id) || self.insts[id].gen != gen)
             || if t.staging {
@@ -352,24 +352,62 @@ impl Driver {
             }
     }
 
-    /// Review fix: a loss of the role still awaiting detection (a zero-lead kill, arch §8.9).
-    /// The controller cannot see it yet, so a broken fence holds the transaction (no cutover, no
-    /// publish: the dead peer never answers) and aborts at the detection, not at the kill.
-    fn ss_undetected(&self, role: Role) -> bool {
-        self.pp
-            .detections
-            .values()
-            .any(|d| d.failure.role == role && d.failure.detect_at > self.now)
-            || self
-                .pp
-                .kill_notices
-                .keys()
-                .any(|(at, id)| at.0 > self.now && self.insts.get(id).is_some_and(|i| i.role == role))
+    /// When the controller learns of `id`'s loss: at its deferred kill notice or pending
+    /// detection (a zero-lead kill, arch §8.9), else now (a notice, a known end).
+    fn ss_loss_visible_at(&self, id: InstanceId) -> Time {
+        let notice = self.pp.kill_notices.keys().filter(|(_, x)| *x == id).map(|(at, _)| at.0);
+        let detection = self.pp.detections.values().filter_map(|d| match &d.failure.cause {
+            PpFailureCause::PhysicalLoss { victims, .. } if victims.iter().any(|v| v.instance == id) => {
+                Some(d.failure.detect_at)
+            }
+            _ => None,
+        });
+        earliest_future(self.now, notice.chain(detection))
+    }
+
+    /// When an execution's stop becomes visible: its pending detection, else now.
+    fn ss_stop_visible_at(&self, key: ExecutionKey) -> Time {
+        earliest_future(
+            self.now,
+            self.pp
+                .detections
+                .values()
+                .filter(|d| d.failure.failed_execution == Some(key))
+                .map(|d| d.failure.detect_at),
+        )
+    }
+
+    /// Review r3 (N5): the earliest time the controller learns of any cause breaking the fence
+    /// (`None`: intact). Each cause has its own visibility (a dead device at its kill notice or
+    /// detection, a stopped execution at its detection, an epoch move at its loss's detection,
+    /// a notice or relaunch now): a known cause is never held behind an unrelated undetected
+    /// one, and a held transaction aborts when its own first cause becomes known.
+    fn ss_break_visible_at(&self, t: &SsTxn) -> Option<Time> {
+        let now = self.now;
+        let mut at: Option<Time> = None;
+        let mut see = |x: Time| at = Some(at.map_or(x, |a: Time| a.min(x)));
+        let cur = self.pp.epochs.get(&t.role).map_or(t.epoch.0, |e| e.0);
+        for e in (t.epoch.0 + 1)..=cur {
+            see(self.pp.epoch_visible.get(&(t.role, e)).copied().unwrap_or(now));
+        }
+        for (id, &gen) in &t.fence {
+            if !self.pp_available(*id) {
+                see(self.ss_loss_visible_at(*id));
+            } else if self.insts[id].gen != gen {
+                see(now);
+            }
+        }
+        let keys: Vec<ExecutionKey> =
+            if t.staging { t.keys.clone() } else { t.sources.iter().map(|(k, _)| *k).collect() };
+        for k in keys.into_iter().filter(|k| !self.pp_current(*k)) {
+            see(self.ss_stop_visible_at(k));
+        }
+        at
     }
 
     /// The fence is broken and the controller knows it: abort now.
     fn ss_known_broken(&self, t: &SsTxn) -> bool {
-        self.ss_fence_broken(t) && !self.ss_undetected(t.role)
+        self.ss_break_visible_at(t).is_some_and(|at| at <= self.now)
     }
 
     /// Whether the transaction needs the start phase now (quiesced freeze, or an abort).
@@ -679,7 +717,7 @@ impl Driver {
         let donors: Vec<(InstanceId, usize, rp::Held)> = self
             .insts
             .values()
-            .filter(|i| i.role == role && i.alive() && !no_reuse.contains(&i.id()))
+            .filter(|i| i.role == role && self.pp_available(i.id()) && !no_reuse.contains(&i.id()))
             .filter(|i| !retained_ids.contains(&i.id()))
             .filter_map(|i| Some((i.id(), i.node?, rp::held(stages, i.pp_resident)?)))
             .collect();
@@ -814,6 +852,30 @@ impl Driver {
                 txn.leg_donor.insert(f.id.clone(), d);
             }
         }
+    }
+
+    /// Review r3 (N2): a device's physical loss stops every re-shard leg it sources, at the
+    /// kill (the bytes moved so far are recorded and billed). The donor stays fenced (its legs
+    /// never complete), so the transaction holds until the loss is visible, then aborts.
+    pub(in crate::driver) fn pp_txn_instance_lost(&mut self, id: InstanceId) {
+        let Some(txn) = self.pp.txn.as_ref() else { return };
+        let fids: Vec<String> =
+            txn.leg_donor.iter().filter(|(_, d)| **d == id).map(|(f, _)| f.clone()).collect();
+        for fid in fids {
+            let Some(k) = self.flows.iter().rposition(|f| f.id == fid && f.end.is_none()) else { continue };
+            let rem = self.engine.cancel_flow_remaining(&fid).unwrap_or(0.0);
+            let bytes = self.flows[k].bytes;
+            self.flows[k].moved = Some(bytes - (rem.round() as u64).min(bytes));
+            self.flows[k].end = Some(self.now);
+            self.flows[k].cancelled = true;
+            self.tr(|| format!("flow_cancel:{fid}"));
+        }
+    }
+
+    /// The node-to-node protocol of `instance`'s role's re-shard legs (`None`: the NICs' own).
+    pub(in crate::driver) fn ss_flow_protocol(&self, instance: InstanceId) -> Option<String> {
+        let role = self.insts.get(&instance)?.role;
+        self.pp_spec(role).reshard.as_ref()?.flow_protocol.clone()
     }
 
     /// A re-shard leg completed: its donor leaves the fence after its last leg (review fix:
@@ -990,7 +1052,7 @@ impl Driver {
             let running = insts.iter().filter(|x| alive(&x.id())).count();
             idle += (b - a) * running.saturating_sub(attached.len()) as f64;
         }
-        let moved = |pre: &str, checkpoint: Option<bool>| -> u64 {
+        let completed = |pre: &str, checkpoint: Option<bool>| -> u64 {
             self.flows
                 .iter()
                 .filter(|f| f.id.starts_with(pre) && f.end.is_some() && !f.cancelled)
@@ -1001,9 +1063,18 @@ impl Driver {
         };
         let stats = self.pp.ss.get(&role).cloned().unwrap_or_default();
         let mut v = serde_json::to_value(&stats).expect("SsStats serializes");
-        v["kv_wire_moved_bytes"] = json!(moved("rec:ss:", None));
-        v["weight_peer_moved_bytes"] = json!(moved("wl:ss:", Some(false)));
-        v["weight_checkpoint_moved_bytes"] = json!(moved("wl:ss:", Some(true)));
+        // Cancelled legs' partial bytes (billed as transfer).
+        let partial: u64 = self
+            .flows
+            .iter()
+            .filter(|f| (f.id.starts_with("rec:ss:") || f.id.starts_with("wl:ss:")) && f.cancelled)
+            .filter(|f| self.insts.get(&f.instance).is_some_and(|x| x.role == role))
+            .filter_map(|f| f.moved)
+            .sum();
+        v["kv_wire_completed_bytes"] = json!(completed("rec:ss:", None));
+        v["weight_peer_completed_bytes"] = json!(completed("wl:ss:", Some(false)));
+        v["weight_checkpoint_completed_bytes"] = json!(completed("wl:ss:", Some(true)));
+        v["cancelled_partial_bytes"] = json!(partial);
         v["planned_replicas"] = json!(baseline);
         v["degraded_s"] = json!(degraded);
         v["idle_billed_instance_s"] = json!(idle);
@@ -1011,6 +1082,12 @@ impl Driver {
         v["cutover"] = json!("serialized");
         v
     }
+}
+
+/// The earliest of `times` after `now`, else `now` (already visible).
+fn earliest_future(now: Time, times: impl Iterator<Item = Time>) -> Time {
+    let t = times.filter(|&t| t > now).fold(f64::INFINITY, f64::min);
+    if t.is_finite() { t } else { now }
 }
 
 fn layer_counts(stages: &[PpStageInfo]) -> Vec<u32> {
