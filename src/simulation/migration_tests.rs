@@ -1321,10 +1321,10 @@ fn pp_handoff_legs_split_by_layers_and_share_the_decoder_ingress() {
 /// Blocks the decoder already holds are not sent: the first request leaves
 /// its prompt cached on the decoder; a second sharing two of its four
 /// blocks moves only the other two (split 5:3); a third sharing all four
-/// moves nothing, lands at its prefill retirement without NIC work, and the
-/// decoder still recomputes row L − 1 before sampling.
+/// still moves the last block (vLLM's local hit stops at `L − 1`,
+/// block-aligned) and the decoder recomputes row L − 1 before sampling.
 #[test]
-fn pp_handoff_skips_the_decoders_resident_prefix_and_zero_bytes_lands_at_once() {
+fn pp_handoff_skips_the_decoders_resident_prefix_but_a_full_hit_pulls_the_last_block() {
     let mut e = pp_pd(2.0, 0.5, 4);
     let with_hashes = |id: &str, at: f64, h: &[u64]| {
         let mut r = Request::new(id.into(), 0, at, 64, 1);
@@ -1342,15 +1342,18 @@ fn pp_handoff_skips_the_decoders_resident_prefix_and_zero_bytes_lands_at_once() 
     assert_eq!(d.bytes, 2 * BLOCK_BYTES);
     assert_eq!(d.legs.iter().map(|l| l.bytes).collect::<Vec<_>>(), vec![2 * 327_680, 2 * 196_608]);
     assert!(near(d.end.unwrap() - d.start, 2.0 * BLOCK_BYTES as f64 / IP));
+    // Review r3: vLLM caps the local hit at num_tokens − 1, block-aligned
+    // (48 of 64), so a full hit still pulls the last block.
     let z = by("z");
-    assert_eq!(z.bytes, 0);
-    assert!(z.legs.iter().all(|l| l.bytes == 0));
-    assert_eq!(z.end, Some(z.start), "zero bytes land at once");
+    assert_eq!(z.bytes, BLOCK_BYTES);
+    assert_eq!(z.legs.iter().map(|l| l.bytes).collect::<Vec<_>>(), vec![327_680, 196_608]);
+    let zt = BLOCK_BYTES as f64 / IP;
+    assert!(near(z.end.unwrap() - z.start, zt), "{z:?}");
     let pz = progress_of(&outs, "z", 1);
     assert_eq!((pz[0].1, pz[0].2, pz[0].3), (true, 63, 1), "{pz:?}");
     let cz = commits(&outs, "z");
     assert_eq!(cz.len(), 1);
-    assert!(near(cz[0], z.start + 0.5), "{cz:?} {z:?}");
+    assert!(near(cz[0], z.start + zt + 0.5), "{cz:?} {z:?}");
 }
 
 /// A prefill replica told to drain with a hand-off still on the wire stays
@@ -1892,4 +1895,152 @@ fn pp_two_phase_reports_phase1_legs_and_drains_its_stats() {
     let mut g = e.memory().lock().unwrap();
     assert!(g.take_transfer_stat("rec:mig:a:1:p1").is_none());
     assert!(g.take_transfer_stat("rec:mig:a:1").is_none());
+}
+
+// --- Review round 3 ---------------------------------------------------------
+
+fn hashed_req(id: &str, at: f64, h: &[u64], out: u32) -> Request {
+    let mut r = Request::new(id.into(), 0, at, h.len() as u32 * 16, out);
+    r.prompt_block_hashes = h.to_vec();
+    r
+}
+
+fn decoder_free(e: &Engine) -> (usize, usize) {
+    let (p, s) = slot(e, decoders(e)[0]);
+    let m = e.topology.pools[p].worker(s).scheduler.kv_cache_manager();
+    (m.num_free_blocks(), m.total_blocks())
+}
+
+/// Review r3 (a): a fully cached block-aligned prompt. vLLM's local hit is
+/// capped at the token count less one, block-aligned, so the hand-off still
+/// pulls the last block and the decoder holds only the first three. With
+/// every other decoder block taken, the request is admitted (its last
+/// block's copy is the one free block) and completes; a hold of all four
+/// left it no block to write.
+#[test]
+fn pp_full_hit_handoff_pulls_the_last_block_and_fits_a_full_decoder() {
+    let mut e = pp_pd(2.0, 0.5, 4);
+    e.submit(hashed_req("c", 0.0, &[1, 2, 3, 4], 1));
+    run(&mut e);
+    let (p, s) = slot(&e, decoders(&e)[0]);
+    let (_, total) = decoder_free(&e);
+    let filler = Request::new("filler".into(), 0, 0.0, (total as u32 - 4) * 16, 1);
+    assert!(e.topology.pools[p].worker_mut(s).scheduler.reserve_inbound(&filler, (total as u32 - 4) * 16));
+    let t = e.current_time() + 1.0;
+    e.submit(hashed_req("z", t, &[1, 2, 3, 4], 1));
+    let outs = run(&mut e);
+    let z = handoffs(&outs).into_iter().find(|f| f.request_id == "z").unwrap();
+    assert_eq!(z.bytes, BLOCK_BYTES, "{z:?}");
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).filter(|r| r.request_id == "z").collect();
+    assert_eq!(done.len(), 1);
+}
+
+/// Review r3 (c): the hold takes no fresh or auxiliary block. A model
+/// with per-sequence state (one aux block per sequence) holds one cached
+/// block: exactly that block leaves the free list.
+#[test]
+fn a_handoff_hold_takes_no_aux_block() {
+    let bs = 16u32;
+    let mut kv = KVCacheManager::new(64 * BLOCK_BYTES, bs, |t| t as u64 * (BLOCK_BYTES / 16), BLOCK_BYTES, true);
+    let mut c = hashed_req("c", 0.0, &[7, 9], 1);
+    kv.allocate_blocks(&mut c, 32).unwrap();
+    kv.free_request(&mut c);
+    let free = kv.num_free_blocks();
+    let mut pin = hashed_req("pin:b", 0.0, &[7, 8], 1);
+    assert!(kv.hold_resident_prefix(&mut pin, 16));
+    assert_eq!(kv.num_free_blocks(), free - 1);
+    kv.free_request(&mut pin);
+    assert_eq!(kv.num_free_blocks(), free);
+}
+
+/// Review r3 (fix 3, resumed), end to end: a NIXL prefill of a request
+/// carrying k = 3 outputs (prefill length P + k − 1 = 63, budget 63, 1 s
+/// stages) hands off when the one-token pass through its last known token
+/// retires (3), not when the 63-token chunk does (2). With depth 2 that pass
+/// is already in flight at 2; the scheduler test
+/// `a_resumed_nixl_prefill_is_complete_only_after_its_internal_sample`
+/// covers the case with nothing in flight.
+#[test]
+fn pp_resumed_request_hands_off_after_its_internal_sample() {
+    let mut ps = pp_sched();
+    ps.max_num_batched_tokens = 63;
+    let topo = DisaggTopology { prefill: nic_cluster(1, 2.0), decode: nic_cluster(1, 0.5), kv_link_bw: Some(1e12) };
+    let timing = pp_timing(2, &ps);
+    let t = Topology::from_disagg_per_pool_with_pp(&topo, model(), ps, scheduler(4, 512), [Some(2), None])
+        .unwrap()
+        .with_pp_timing(0, timing)
+        .unwrap()
+        .with_router(&RouterConfig::RoundRobin {});
+    let mut e = Engine::new(t);
+    e.set_pool_kv_layers(0, vec![5, 3]).unwrap();
+    let mut r = Request::new("r".into(), 0, 0.0, 61, 10);
+    r.num_output_tokens = 3;
+    r.first_token_time = Some(0.0);
+    e.submit(r);
+    let outs = run(&mut e);
+    let h = handoffs(&outs);
+    assert_eq!(h.len(), 1, "{h:?}");
+    assert!(near(h[0].start, 3.0), "{:?}", h[0]);
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+    assert_eq!(done[0].num_output_tokens, 10);
+}
+
+/// Review r3: a source kill mid-hand-off releases the decoder's hold.
+#[test]
+fn pp_source_kill_releases_the_decoder_hold() {
+    let mut e = pp_pd(2.0, 0.5, 4);
+    e.submit(hashed_req("c", 0.0, &[1, 2, 3, 4, 5], 1));
+    run(&mut e);
+    let t = e.current_time() + 1.0;
+    let h: Vec<u64> = [1, 2, 3, 4].into_iter().chain(100..496).collect();
+    e.submit(hashed_req("d", t, &h, 4));
+    let mut outs = Vec::new();
+    while !e.handoff_flows_in_flight().iter().any(|f| f.request_id == "d") {
+        outs.push(e.step().unwrap());
+    }
+    let (p, s) = slot(&e, decoders(&e)[0]);
+    assert!(e.topology.pools[p].worker(s).scheduler.kv_cache_manager().num_free_blocks() < decoder_free(&e).1);
+    let src = e.pool_members(0)[0].0;
+    e.kill_worker(0, src).unwrap();
+    outs.extend(run(&mut e));
+    let d = handoffs(&outs).into_iter().find(|f| f.request_id == "d").unwrap();
+    assert_eq!(d.outcome, Some(HandoffEnd::SourceKilled));
+    let (free, total) = decoder_free(&e);
+    assert_eq!(free, total, "no hold left");
+    assert!(!e.topology.pools[p].worker_mut(s).scheduler.release_handoff_pin("d"));
+}
+
+/// Review r3: PP prefill + PP1 decoder with a detection delay. The decoder
+/// is killed (detection deferred) before (`at = 1`, during the prefill) or
+/// during (`at = 2.05`) a hand-off of a prompt with a held prefix; once its
+/// removal is detected the request fails and nothing is left in flight.
+fn pp_decoder_dead_with_detect_delay(at: f64) {
+    let mut e = pp_pd(2.0, 0.5, 4);
+    e.submit(hashed_req("c", 0.0, &[1, 2, 3, 4, 5], 1));
+    run(&mut e);
+    let t0 = e.current_time() + 1.0;
+    let h: Vec<u64> = [1, 2, 3, 4].into_iter().chain(100..496).collect();
+    e.submit(hashed_req("d", t0, &h, 4));
+    let mut outs = Vec::new();
+    step_to(&mut e, t0 + at, &mut outs);
+    let dec = decoders(&e)[0];
+    let pool = e.decode_pool().unwrap();
+    e.kill_worker_deferred(pool, dec).unwrap();
+    step_to(&mut e, t0 + 5.0, &mut outs);
+    e.finish_removal(pool, dec).unwrap();
+    outs.extend(run(&mut e));
+    let failed: Vec<&FailedRequest> = outs.iter().flat_map(|o| o.failed.iter()).filter(|f| f.request.request_id == "d").collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(e.handoff_flows_in_flight().is_empty());
+    assert_eq!(e.memory().lock().unwrap().flows().num_in_flight(), 0);
+}
+
+#[test]
+fn pp_decoder_dead_before_the_handoff_with_detect_delay() {
+    pp_decoder_dead_with_detect_delay(1.0);
+}
+
+#[test]
+fn pp_decoder_dead_during_the_handoff_with_detect_delay() {
+    pp_decoder_dead_with_detect_delay(2.05);
 }

@@ -1282,7 +1282,7 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `output_tokens` | u32 | no | tokens | target output tokens |
 | `delivered_tokens` | u32 | no | tokens | delivered output tokens (completions + failure progress) |
 | `cached_tokens` | list<u32> | no | tokens | prefix-cache hit per completed or failed attempt, in order (re-routed, timed-out, censored and rejected attempts add none) |
-| `decode_cached_tokens` | u32 | yes | tokens | P/D: prompt tokens resident on the decoder at hand-off; null otherwise or if not completed |
+| `decode_cached_tokens` | u32 | yes | tokens | P/D: prompt tokens resident on the decoder at hand-off (not sent); under NIXL (PP prefill) capped at `known − 1`, block-aligned, as vLLM's local hit; null otherwise or if not completed |
 | `ttft_s` | f32 | yes | s | first committed token − release; null before a first token and for rejected |
 | `tpot_s` | f32 | yes | s | (last − first commit) / (committed − 1); completed requests with > 1 token only |
 | `max_gap_s` | f32 | yes | s | largest gap between consecutive commits (across kills); null before a first token and for rejected |

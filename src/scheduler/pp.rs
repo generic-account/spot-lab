@@ -400,7 +400,13 @@ impl Scheduler {
             let r = &self.running[i];
             // The final prompt row's batch has retired (review): the retired
             // frontier, not the scheduled one, reaches the prefill length.
-            if self.pp_retired_frontier(r) >= r.prefill_len()
+            // Review r3: a NIXL prefill call (`pd_base`) is complete once its
+            // internal sample has retired, i.e. its pass through the last
+            // known token: a resumed request's prefill length (`P + k − 1`)
+            // stops one row short of it.
+            let sampled = r.pd_base.is_none_or(|b| r.num_output_tokens > b);
+            if sampled
+                && self.pp_retired_frontier(r) >= r.prefill_len()
                 && !r.is_finished()
                 && self.pp_inflight(r) == 0
             {
@@ -970,5 +976,31 @@ mod tests {
         drain_serial(&mut s, 20.0);
         assert_eq!(s.kv_cache_manager().peek_prefix_cache(&c).hbm_tokens, 0);
         assert_eq!(s.kv_cache_manager().num_free_blocks(), 2);
+    }
+
+    /// Review r3 (fix 3, resumed): a NIXL prefill call of a request carrying
+    /// k = 3 outputs (prompt 61: prefill length P + k − 1 = 63) whose first
+    /// chunk ends exactly there and retires with nothing in flight is not yet
+    /// complete: its pass through the last known token (row 63) must sample
+    /// first.
+    #[test]
+    fn a_resumed_nixl_prefill_is_complete_only_after_its_internal_sample() {
+        let mut s = pp_scheduler(|c| c.max_num_batched_tokens = 63, 1000);
+        let mut r = req("r", 61, 10);
+        r.num_output_tokens = 3;
+        r.pd_base = Some(3);
+        assert_eq!(r.prefill_len(), 63);
+        s.add_request(r);
+        let b0 = form_submit(&mut s, 0.0);
+        assert_eq!(shape(&b0), vec![("r", 0, 63)]);
+        s.retire_pp_batch(&b0, 1.0);
+        assert!(s.take_pp_prefill_complete().is_empty(), "complete before its sample");
+        let b1 = form_submit(&mut s, 1.0);
+        assert_eq!(shape(&b1), vec![("r", 63, 1)]);
+        assert!(b1[0].samples);
+        s.retire_pp_batch(&b1, 2.0);
+        let done = s.take_pp_prefill_complete();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].num_output_tokens, 4);
     }
 }

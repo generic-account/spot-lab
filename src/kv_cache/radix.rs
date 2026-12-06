@@ -1943,6 +1943,46 @@ impl Radix {
         self.acquire_owned(w, path, held, upto, anon, publish, leader, now_seq, u32::MAX)
     }
 
+    /// SPOTLAB: PP package 4 (review r3). Hold the first `upto` blocks of
+    /// `path` on `w` by reference, every one already resident there: no
+    /// fresh or auxiliary block is taken and no hit is recorded (a hold for
+    /// an inbound hand-off is not a lookup). Returns the held copies, or
+    /// `None` (nothing held) unless every block is resident and the free
+    /// list covers those it holds from it.
+    pub fn hold_resident(&mut self, w: WorkerId, path: &Path, upto: u32) -> Option<Vec<u64>> {
+        let upto = upto.min(path.blocks);
+        let mut acc = 0;
+        for seg in &path.segs {
+            let b = upto.saturating_sub(acc).min(seg.len);
+            for pos in 0..b {
+                let hash = self.nodes[seg.node as usize].hashes[pos as usize];
+                if !self.w(w).cached.contains_key(&hash) {
+                    return None;
+                }
+            }
+            acc += seg.len;
+        }
+        let (_, hits_on_free, _) = self.acquire_cost_owned(w, path, 0, upto, u32::MAX);
+        if self.free_blocks(w) < hits_on_free {
+            return None;
+        }
+        let mut copies = Vec::with_capacity(upto as usize);
+        let mut acc = 0;
+        for seg in &path.segs {
+            let b = upto.saturating_sub(acc).min(seg.len);
+            for pos in 0..b {
+                let hash = self.nodes[seg.node as usize].hashes[pos as usize];
+                copies.push(self.hold_first_copy(w, hash));
+            }
+            if b > 0 {
+                let h = self.nodes[seg.node as usize].hbm.entry(w).or_default();
+                *h.refs.entry(b).or_insert(0) += 1;
+            }
+            acc += seg.len;
+        }
+        Some(copies)
+    }
+
     /// Positions at or beyond `own_from` need independent copies even
     /// when their hashes are already cached.
     #[allow(clippy::too_many_arguments)]

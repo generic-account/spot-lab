@@ -4820,14 +4820,25 @@ impl Engine {
         // SPOTLAB: PP package 4 (review). NIXL: the decoder holds the prefix
         // the transfer skips until it admits the request (vLLM allocates
         // its blocks before the pull), so it cannot be evicted meanwhile.
-        // One it cannot hold is sent.
-        let resident = if self.handoff_connector() == HandoffConnector::Nixl
-            && !self.topology.pools[decode]
+        // One it cannot hold is sent. Review r3: the skip is vLLM's local
+        // hit, capped at the decoder's token count less one, block-aligned
+        // (`get_computed_blocks`), so a full hit still pulls the block whose
+        // last row the decoder recomputes and the hold never covers it.
+        let nixl = self.handoff_connector() == HandoffConnector::Nixl;
+        let resident = if nixl {
+            let bs = self.topology.pools[decode].worker(worker_idx).scheduler.kv_cache_manager().block_size().max(1);
+            let known = req.num_prompt_tokens + req.pd_base.unwrap_or(req.num_output_tokens);
+            let cap = known.saturating_sub(1) / bs * bs;
+            let resident = resident.min(cap);
+            if self.topology.pools[decode]
                 .worker_mut(worker_idx)
                 .scheduler
                 .pin_handoff_prefix(&req, resident)
-        {
-            0
+            {
+                resident
+            } else {
+                0
+            }
         } else {
             resident
         };
@@ -4879,12 +4890,23 @@ impl Engine {
         self.handoff_stats.bytes_skipped += full_bytes - kv_bytes;
         let to = self.topology.pools[decode].worker(worker_idx).global_id;
         // SPOTLAB: PP package 4. A PP prefill's stages each send their layers.
-        let via_nics = if self.pd_submit_handoff(&id, (sp, from), (decode, to), kv_bytes, prefill_done_at)? {
-            true
-        } else {
-            let mut g = self.topology.memory.lock().unwrap();
-            g.submit_handoff(&id, from, to, kv_bytes, prefill_done_at)?;
-            g.handoff_via_nics(from, to)
+        // Review r3: a submission error is fatal to the run; the decoder's
+        // hold goes first so no state outlives it.
+        let submitted = match self.pd_submit_handoff(&id, (sp, from), (decode, to), kv_bytes, prefill_done_at) {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                let mut g = self.topology.memory.lock().unwrap();
+                g.submit_handoff(&id, from, to, kv_bytes, prefill_done_at)
+                    .map(|_| g.handoff_via_nics(from, to))
+            }
+            Err(e) => Err(e),
+        };
+        let via_nics = match submitted {
+            Ok(v) => v,
+            Err(e) => {
+                self.release_handoff_pin(&id, worker_idx);
+                return Err(e);
+            }
         };
         // SPOTLAB: patch 15. Open its flow record.
         self.handoff_flows.insert(
@@ -5024,6 +5046,22 @@ impl Engine {
             // The decoder recomputes the last input position and samples.
             if self.handoff_connector() == HandoffConnector::Nixl {
                 Self::pd_land_nixl(&mut req, now);
+                // Review r3: a hold given up to unblock the decoder's queue
+                // may have let the skipped prefix go; the decoder then
+                // recomputes from what is still resident (labeled
+                // approximation).
+                let skipped = req.decode_cached_tokens.unwrap_or(0);
+                if skipped > 0 {
+                    let have = self.topology.pools[decode_pool]
+                        .worker(worker_idx)
+                        .scheduler
+                        .kv_cache_manager()
+                        .hbm_prefix_tokens(&req.prompt_block_hashes)
+                        .min(skipped);
+                    if have < skipped {
+                        req.num_computed_tokens = req.num_computed_tokens.min(have);
+                    }
+                }
                 self.handoff_carry.remove(&request_id);
                 self.deliver_to_worker(decode_pool, worker_idx, req);
                 continue;
