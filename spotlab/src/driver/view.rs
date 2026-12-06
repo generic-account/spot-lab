@@ -11,18 +11,29 @@
 //!
 //! Replaces round 3's `ss_loss_visible_at` / `ss_stop_visible_at` / `ss_break_visible_at`
 //! (`pp_reshard.rs`) and the `epoch_visible` map: the reshard fence asks
-//! [`ControllerView::hidden_causes_for_instances`] instead of computing visibility times.
+//! [`ControllerView::fence_break`] (known break: abort now; hidden only:
+//! `HeldForDetection { blocked_by }`) instead of computing visibility times.
+//!
+//! Design note: the spec sketches `ControllerView` over `&Driver`. Here it wraps only
+//! `&LossPipeline` and takes the driver's real views as arguments, so it does not depend on
+//! `Driver`/`Inst`/runtime internals; `ctx.rs` builds the real views and passes them in.
 
 use std::collections::BTreeSet;
 
 use inference_lab::simulation::WorkerId;
-use spotlab_core::{InstanceId, InstanceView, ReplicaId, ReplicaState, Role, RoleEpoch, RunningView, SlotOccupancy, WorkerRef};
+use spotlab_core::{
+    ExecutionKey, InstanceId, InstanceView, ReplicaId, ReplicaState, Role, RoleEpoch, RunningView,
+    SlotOccupancy, WorkerRef,
+};
 
 use super::loss::{CauseId, HiddenInstSnapshot, HiddenReplicaSnapshot, LossPipeline};
 use shim::ReplicaView;
 
-/// WP0 stand-ins (spec §2(f)). Once WP0 lands on `origin/converge`, replace each with a
-/// `pub use spotlab_core::...` of the final type; nothing else changes.
+// ======================================================================================
+// SHIM: WP0 stand-ins (spec §2(f), rev. 2.1 final names). Once WP0 lands on
+// `origin/converge`, replace each item with `pub use spotlab_core::<Name>;` (the shapes match
+// `origin/conv-wp0`'s `spotlab-core/src/types.rs`); nothing else in `loss.rs`/`view.rs` changes.
+// ======================================================================================
 pub mod shim {
     use spotlab_core::{
         ExecutionKey, LayoutId, Market, ReplicaMember, ReplicaState, Role, SlotOccupancy, Time,
@@ -37,6 +48,9 @@ pub mod shim {
     pub type ActionId = spotlab_core::PpActionId;
     /// Final name of `PpActionOutcome` (WP0 adds `ActionError::UnavailableTarget`).
     pub type ActionOutcome = spotlab_core::PpActionOutcome;
+    /// Final name of `PpFailureCause` (WP0's `LossCause` drops the `RequestFailure` variant:
+    /// request-only failures bypass the pipeline, §3.2).
+    pub type LossCause = spotlab_core::PpFailureCause;
 
     /// Spec §2(f) `ReplicaView` (replaces the old `{ id, generation, state, members }`).
     /// WP0's version derives `Serialize`/`Deserialize`.
@@ -54,6 +68,19 @@ pub mod shim {
         pub workers: Vec<WorkerRef>,
         pub draining_since: Option<Time>,
     }
+}
+
+/// How a fence (a SpotServe txn's devices, executions and role epoch) stands in the
+/// controller's view. Replaces round 3's `ss_break_visible_at` / `ss_known_broken`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FenceBreak {
+    /// Nothing the fence covers is broken.
+    Intact,
+    /// Broken only by hidden causes: `TxnPhase::HeldForDetection { blocked_by }`; re-check at
+    /// each of their detections.
+    Hidden(BTreeSet<CauseId>),
+    /// Some break is known to the controller: abort now.
+    Known,
 }
 
 /// Masks controller reads by the pipeline's hidden causes. Callers pass the real views.
@@ -132,6 +159,29 @@ impl<'a> ControllerView<'a> {
         }
     }
 
+    /// `instance_replicas(inst)`: from the real views of every replica, the masked ones whose
+    /// (masked) slots hold `inst`, `ReplicaId` order. A hidden-dead instance keeps listing the
+    /// replicas it served before the kill.
+    pub fn instance_replicas(
+        &self,
+        inst: InstanceId,
+        reals: impl IntoIterator<Item = ReplicaView>,
+    ) -> Vec<ReplicaView> {
+        let mut out: Vec<ReplicaView> = reals
+            .into_iter()
+            .map(|v| self.replica_view(v))
+            .filter(|v| {
+                v.slots.iter().any(|o| match o {
+                    SlotOccupancy::Attached(m) => m.instance == inst,
+                    SlotOccupancy::PendingLaunch(id) => *id == inst,
+                    SlotOccupancy::Vacant => false,
+                })
+            })
+            .collect();
+        out.sort_by_key(|v| v.key.replica);
+        out
+    }
+
     /// `role_replicas(role)`: masked real views of `role`, `ReplicaId` order.
     pub fn role_replicas(
         &self,
@@ -170,6 +220,74 @@ impl<'a> ControllerView<'a> {
             .filter_map(|id| self.loss.hidden_insts.get(&id))
             .flat_map(|v| v.iter().map(|s| s.cause))
             .collect()
+    }
+
+    /// The hidden causes that invalidated execution `key` (its replica masks for `key`).
+    pub fn hidden_causes_for_execution(&self, key: ExecutionKey) -> BTreeSet<CauseId> {
+        self.loss
+            .hidden_replicas
+            .get(&key.replica)
+            .into_iter()
+            .flatten()
+            .filter(|s| s.key == key)
+            .map(|s| s.cause)
+            .collect()
+    }
+
+    /// Classifies a fence break (spec §3.3, known + hidden coexistence). The caller passes what
+    /// is physically broken: `dead` fenced instances that ended (dead, not merely noticed),
+    /// `stopped` fenced executions that are no longer current, the fence's role epoch `since`
+    /// against the real epoch `real`, and `other_known` for any break the controller sees at
+    /// once (a noticed or relaunched device, a user action). Each break is known unless a hidden
+    /// cause masks it; a known break wins, so a known cause is never held behind an unrelated
+    /// hidden one.
+    pub fn fence_break(
+        &self,
+        role: Role,
+        since: RoleEpoch,
+        real: RoleEpoch,
+        dead: impl IntoIterator<Item = InstanceId>,
+        stopped: impl IntoIterator<Item = ExecutionKey>,
+        other_known: bool,
+    ) -> FenceBreak {
+        if other_known {
+            return FenceBreak::Known;
+        }
+        let mut hidden = BTreeSet::new();
+        for id in dead {
+            let c = self.hidden_causes_for_instances([id]);
+            if c.is_empty() {
+                return FenceBreak::Known;
+            }
+            hidden.extend(c);
+        }
+        for k in stopped {
+            let c = self.hidden_causes_for_execution(k);
+            if c.is_empty() {
+                return FenceBreak::Known;
+            }
+            hidden.extend(c);
+        }
+        if real > since {
+            // Every advance `since -> real` must be masked; one unmasked advance is known.
+            let masked: Vec<&(CauseId, RoleEpoch)> = self
+                .loss
+                .hidden_epochs
+                .get(&role)
+                .into_iter()
+                .flatten()
+                .filter(|(_, prev)| *prev >= since && *prev < real)
+                .collect();
+            if (masked.len() as u64) < real.0 - since.0 {
+                return FenceBreak::Known;
+            }
+            hidden.extend(masked.into_iter().map(|e| e.0));
+        }
+        if hidden.is_empty() {
+            FenceBreak::Intact
+        } else {
+            FenceBreak::Hidden(hidden)
+        }
     }
 
     /// The hidden cause masking replica `id`, if any.
@@ -227,6 +345,7 @@ mod tests {
     use super::*;
     use crate::driver::loss::tests::{affected, det, key, lost, victim};
     use crate::driver::loss::{HeldReport, PendingDetection};
+    use super::FenceBreak;
     use spotlab_core::{
         ExecutionKey, InstanceSlot, KeyNs, LayoutId, PoolKey, LifecycleState, Market, ReplicaMember,
     };
@@ -459,5 +578,78 @@ mod tests {
         let d = p.pop_due(5.0).unwrap();
         let out = p.finish_detection(d, vec![], 0, |_, _| true);
         assert_eq!(out.reports, vec![rej]);
+    }
+
+    #[test]
+    fn instance_replicas_masked() {
+        let mut p = LossPipeline::new();
+        hidden_kill(&mut p, 1, 0, 10, 0.0, 5.0);
+        // Real: replica 0 orphaned with no slots; replica 1 serving on instance 2.
+        let mut r1 = rv(1, 0, ReplicaState::Serving, Some(11));
+        r1.slots = vec![member(2)];
+        let reals = || vec![rv(0, 1, ReplicaState::Orphaned, None), r1.clone()];
+        let v = ControllerView::new(&p);
+        let on1 = v.instance_replicas(InstanceId(1), reals());
+        assert_eq!(on1.iter().map(|r| (r.key, r.state)).collect::<Vec<_>>(), vec![(key(0, 0), ReplicaState::Serving)]);
+        assert_eq!(v.instance_replicas(InstanceId(2), reals()).len(), 1);
+        let d = p.pop_due(5.0).unwrap();
+        p.finish_detection(d, vec![], 0, |_, _| true);
+        assert!(ControllerView::new(&p).instance_replicas(InstanceId(1), reals()).is_empty());
+    }
+
+    #[test]
+    fn fence_break_known_and_hidden() {
+        let mut p = LossPipeline::new();
+        let c1 = hidden_kill(&mut p, 1, 0, 10, 0.0, 5.0);
+        let v = ControllerView::new(&p);
+        let e = RoleEpoch;
+        let ag = Role::Aggregated;
+        let none = std::iter::empty::<InstanceId>;
+        let nokeys = std::iter::empty::<ExecutionKey>;
+        assert_eq!(v.fence_break(ag, e(1), e(1), none(), nokeys(), false), FenceBreak::Intact);
+        // Fenced on A (hidden-dead), its execution stopped, epoch 0 -> 1 masked: held on c1.
+        assert_eq!(
+            v.fence_break(ag, e(0), e(1), [InstanceId(1)], [key(0, 0)], false),
+            FenceBreak::Hidden(BTreeSet::from([c1]))
+        );
+        // Fenced on B, which ended in a known loss: abort now, even alongside A.
+        assert_eq!(v.fence_break(ag, e(0), e(1), [InstanceId(1), InstanceId(2)], nokeys(), false), FenceBreak::Known);
+        // An unmasked second advance (0 -> 2 with one mask) is known.
+        assert_eq!(v.fence_break(ag, e(0), e(2), none(), nokeys(), false), FenceBreak::Known);
+        // A stopped execution nobody masks is known; so is any other known break.
+        assert_eq!(v.fence_break(ag, e(1), e(1), none(), [key(3, 0)], false), FenceBreak::Known);
+        assert_eq!(v.fence_break(ag, e(1), e(1), none(), nokeys(), true), FenceBreak::Known);
+        // At t_d the held txn's break becomes known: it aborts then.
+        let d = p.pop_due(5.0).unwrap();
+        p.finish_detection(d, vec![], 0, |_, _| true);
+        assert_eq!(
+            ControllerView::new(&p).fence_break(ag, e(0), e(1), [InstanceId(1)], [key(0, 0)], false),
+            FenceBreak::Known
+        );
+    }
+
+    #[test]
+    fn adopt_from_packed_cause_unmasks_only_that_execution() {
+        // Packed hidden cause c0 on instance 7: replicas 3 and 4, each advancing the epoch.
+        let mut p = LossPipeline::new();
+        let c0 = p.new_cause();
+        p.mask_instance(inst_snap(c0, 7, 5.0));
+        p.mask_replica(rep_snap(c0, key(3, 0), 7, 23, 0, 5.0));
+        p.mask_replica(rep_snap(c0, key(4, 0), 7, 24, 1, 5.0));
+        p.mask_epoch(Role::Aggregated, c0, RoleEpoch(0));
+        p.mask_epoch(Role::Aggregated, c0, RoleEpoch(1));
+        p.enqueue(det(c0, 0.0, 5.0, vec![victim(7)], vec![affected(3, Some(23), vec![]), affected(4, Some(24), vec![])]));
+        // An immediate cause adopts replica 4's execution.
+        let c1 = p.new_cause();
+        let a = p.adopt_execution(key(4, 0), c1).unwrap();
+        p.enqueue(PendingDetection { lead_zero: false, ..det(c1, 1.0, 0.0, vec![victim(8)], vec![a]) });
+        let v = ControllerView::new(&p);
+        assert_eq!(v.role_epoch(Role::Aggregated, RoleEpoch(2)), RoleEpoch(0));
+        assert_eq!(p.hidden_epochs[&Role::Aggregated], vec![(c0, RoleEpoch(0))]);
+        assert!(v.worker_visible_live(WorkerRef(23), false));
+        assert!(!v.worker_visible_live(WorkerRef(24), false));
+        assert_eq!(v.replica_view(rv(4, 1, ReplicaState::Orphaned, None)).key, key(4, 1));
+        assert_eq!(v.replica_view(rv(3, 1, ReplicaState::Orphaned, None)).key, key(3, 0));
+        assert_eq!(p.pending_of(c0).unwrap().affected.len(), 1);
     }
 }
