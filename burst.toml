@@ -18,7 +18,7 @@ command = "bash tools/burst/task.sh test-py"
 timeout = 14400
 # One task per worker: `task.sh run` starts its own pool of spotlab-run processes (--workers).
 parallel = 1
-data = ["spotlab-inputs"]
+data = ["spotlab-inputs", "spotlab-validation"]
 # Never upload: agent worktrees (full checkout copies), local-only dirs (also gitignored, but a
 # symlinked third_party/ or data/ is not matched by the ignore rules), results, the proposal.
 exclude = [".claude/*", "third_party", "third_party/*", "data", "data/*", "bin", "bin/*", ".venvs/*",
