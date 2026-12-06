@@ -797,3 +797,62 @@ fn pricing_manifest_uses_canonical_identity_and_omits_empty_digests() {
     assert_eq!(provider.get("pricing"), id.r.get("pricing"));
     assert!(provider.get("input_digests").is_none());
 }
+
+/// arch §8.9: `spotlab-run identity` (single and `--batch`) normalizes a run.v2 `[policy]
+/// detect_s = 0` away, as the manifest does: an explicit zero reports the same ids as no key; a
+/// non-zero value changes the run and candidate ids (not the environment id).
+#[test]
+fn identity_cli_ignores_explicit_zero_detect_s() {
+    let fixture = repo().join("tools/recovery_reference/fixtures/s3_kill0_drain.toml");
+    let plain = fs::read_to_string(&fixture).unwrap();
+    assert!(!plain.contains("[policy]"));
+    let zero = format!("{plain}\n[policy]\ndetect_s = 0.0\n");
+    let five = format!("{plain}\n[policy]\ndetect_s = 5.0\n");
+    let dir = Scratch::new("detect-zero");
+    let paths: Vec<PathBuf> = [("plain", &plain), ("zero", &zero), ("five", &five)]
+        .iter()
+        .map(|(n, t)| {
+            let p = dir.0.join(format!("{n}.toml"));
+            write(&p, t.as_bytes());
+            p
+        })
+        .collect();
+    let single = |p: &Path| -> Json {
+        let out = Command::new(env!("CARGO_BIN_EXE_spotlab-run"))
+            .arg("identity")
+            .arg(p)
+            .current_dir(repo())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let ids: Vec<Json> = paths.iter().map(|p| single(p)).collect();
+    let key = |j: &Json| (j["run_id"].clone(), j["env_id"].clone(), j["candidate_id"].clone());
+    assert_eq!(key(&ids[1]), key(&ids[0]));
+    assert_eq!(ids[1], ids[0]);
+    assert_ne!(ids[2]["run_id"], ids[0]["run_id"]);
+    assert_ne!(ids[2]["candidate_id"], ids[0]["candidate_id"]);
+    assert_eq!(ids[2]["env_id"], ids[0]["env_id"]);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_spotlab-run"))
+        .args(["identity", "--batch"])
+        .current_dir(repo())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for t in [&plain, &zero, &five] {
+        writeln!(stdin, "{}", json!({"text": t, "base": "."})).unwrap();
+    }
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let batch: Vec<Json> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(batch, ids);
+}

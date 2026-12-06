@@ -860,6 +860,8 @@ pub fn identify(text: &str, base: &Path, cache: &mut ContentCache) -> Result<Res
     let Some(raw) = raw else {
         return cfg.resolve_v3(base, &engines, cache).map(|(ids, _)| ids);
     };
+    // Same normalization as the run's manifest (arch §8.9): an explicit zero detect_s is no change.
+    let raw = without_zero_detect(raw);
     let mut input_copy = raw.clone();
     let mut inputs = BTreeMap::new();
     for (field, kind) in input_fields(&raw) {
