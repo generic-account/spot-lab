@@ -13,6 +13,7 @@ pub mod keyhash;
 pub mod provider;
 pub mod traits;
 pub mod types;
+pub mod v3;
 pub mod workload;
 
 pub use error::CoreError;

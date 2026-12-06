@@ -190,9 +190,9 @@ impl Repair {
                 SlotOccupancy::Attached(m)
                     if !preboot && self.at == ReplaceAt::Kill && noticed_alive(ctx, m.instance) =>
                 {
-                    // Replaced when the provider takes it.
-                    slots.push(SlotTarget::Use(m.instance));
-                    continue;
+                    // Replaced when the provider takes it: that loss stops this execution
+                    // again and brings the repair back here.
+                    return;
                 }
                 SlotOccupancy::Vacant if preboot => {
                     slots.push(SlotTarget::Vacant);
