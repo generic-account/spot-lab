@@ -73,7 +73,8 @@ def load(run_path: str | Path, root: str | Path, realized=None) -> Scenario:
                       float(lc.get("promotion_latency_s", 30.0)), wl,
                       bool(lc.get("standby_weights_resident", True)))
     pol_tab = run.get("policy", {})
-    policy = Policy(cand["policy"], cand.get("replace_at", "kill"), bool(pol_tab.get("od_fallback", True)))
+    policy = Policy(cand["policy"], cand.get("replace_at", "kill"), bool(pol_tab.get("od_fallback", True)),
+                    float(pol_tab.get("detect_s", 0.0)))
     events = []
     proc = env.get("process", {"name": "none"})
     if proc["name"] == "scripted":
@@ -93,5 +94,6 @@ def load(run_path: str | Path, root: str | Path, realized=None) -> Scenario:
         for eid, t, lead, vids in realized:
             events.append(PoolEvent(eid, t, fleet.pool("spot"), None, lead, vids))
     w = run["windows"]
+    router = run["engine"].get("router", {}).get("policy", "kv_aware")
     return Scenario(Path(run_path).stem, fleet, terms, startup, policy, events,
-                    float(w["t_warm_s"]), float(w["t_end_s"]))
+                    float(w["t_warm_s"]), float(w["t_end_s"]), router)

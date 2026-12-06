@@ -282,4 +282,25 @@ draft_checkpoint = "x"
             toml::from_str(&format!("{CAND}{}", SPEC.replace("eagle3", "ngram"))).unwrap();
         assert_ne!(candidate_id(&ngram), candidate_id(&spec));
     }
+
+    /// arch §8.9: an explicit `[policy] detect_s = 0` leaves the run, environment and candidate
+    /// ids unchanged, alone (the `[policy]` table goes) or beside other policy keys; a non-zero
+    /// value changes the run and candidate ids.
+    #[test]
+    fn zero_detect_s_leaves_v2_ids_unchanged() {
+        use crate::driver::config::without_zero_detect;
+        let ids = |text: &str| {
+            let raw: toml::Value = toml::from_str(text).unwrap();
+            super::legacy_ids(&without_zero_detect(raw))
+        };
+        let plain = ids(CAND);
+        assert_eq!(ids(&format!("{CAND}[policy]\ndetect_s = 0.0\n")), plain);
+        assert_eq!(ids(&format!("{CAND}[policy]\ndetect_s = 0\n")), plain);
+        let mig = format!("{CAND}[policy]\nname = \"migrate_all\"\n");
+        assert_eq!(ids(&format!("{mig}detect_s = 0.0\n")), ids(&mig));
+        let d5 = ids(&format!("{CAND}[policy]\ndetect_s = 5.0\n"));
+        assert_ne!(d5.0, plain.0);
+        assert_eq!(d5.1, plain.1);
+        assert_ne!(d5.2, plain.2);
+    }
 }

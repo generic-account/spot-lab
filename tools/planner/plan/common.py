@@ -53,14 +53,21 @@ PP_RELOAD = ("local_survivors", "remote_all")
 SHRINK_POLICIES = ("pp_shrink_restart",)
 SHRINK_PARAMS = ("pp_shrink_grace_s", "pp_restore")
 PP_RESTORE = ("drain", "restart")
+# Router detection delay of zero-lead kills of legacy roles (run [policy] detect_s, arch §8.9;
+# Rust PolicySection): read by every policy, for its legacy (non-PP) roles. A candidate whose roles
+# are all PP has none, so a non-zero value is rejected there (`pp_policy_reasons`); PP roles use
+# pp_detect_s. Zero is the default and is never written.
+DETECT_PARAMS = ("detect_s",)
 POLICY_PARAMS = {
-    "overprovision_fallback": OPF_PARAMS,
-    "vllm_restart": PP_PARAMS,
-    "pp_shrink_restart": PP_PARAMS + SHRINK_PARAMS,
-    "migrate_all": _MIGRATION_BASE,
-    "jit_hybrid": _HYBRID_BASE + ("replan_s",),
-    "admission_hybrid": _HYBRID_BASE + ("replan_s", "lambda"),
-    "oracle_admission": _HYBRID_BASE + ("replan_s", "lambda"),
+    "drain": DETECT_PARAMS,
+    "replay": DETECT_PARAMS,
+    "overprovision_fallback": OPF_PARAMS + DETECT_PARAMS,
+    "vllm_restart": PP_PARAMS + DETECT_PARAMS,
+    "pp_shrink_restart": PP_PARAMS + SHRINK_PARAMS + DETECT_PARAMS,
+    "migrate_all": _MIGRATION_BASE + DETECT_PARAMS,
+    "jit_hybrid": _HYBRID_BASE + ("replan_s",) + DETECT_PARAMS,
+    "admission_hybrid": _HYBRID_BASE + ("replan_s", "lambda") + DETECT_PARAMS,
+    "oracle_admission": _HYBRID_BASE + ("replan_s", "lambda") + DETECT_PARAMS,
 }
 
 

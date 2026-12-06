@@ -2282,3 +2282,56 @@ fn patch17_removed_carries_final_preemptions() {
         })
     );
 }
+
+// ----------------------------------------------------------------------
+// Detection delay (arch §8.9): engine accessors on a dead, not yet removed replica
+
+/// Two idle one-GPU workers; worker 0 dies in place. Of two arrivals under
+/// round robin, one parks on the dead worker (it never runs) and one runs
+/// on worker 1. While it is parked the engine is not idle, and the KV
+/// utilization is worker 1's alone (the dead HBM is retired, so the
+/// denominator is one worker, not two). A plain `kill_worker` of the dead
+/// worker fails the parked request (it is not lost) and removes it.
+#[test]
+fn dead_replica_inbox_counts_until_a_plain_kill_reports_it() {
+    let mut e = aggregated(2, 1, 16);
+    e.kill_worker_deferred(0, WorkerId(0)).unwrap();
+    let mut out = vec![e.step().unwrap()]; // the kill's report: nothing was held
+    assert!(out[0].failed.is_empty());
+    assert!(e.worker_dead(WorkerId(0)));
+    e.submit(Request::new("b".into(), 0, 0.0, 512, 32));
+    e.submit(Request::new("c".into(), 0, 0.0, 512, 32));
+    step_until(&mut e, &mut out, |e| {
+        e.dead_parked() == 1
+            && (held(e, "b") == Some(Held::Running) || held(e, "c") == Some(Held::Running))
+    });
+    let parked = if held(&e, "b") == Some(Held::Running) { "c" } else { "b" };
+    assert!(!e.is_idle());
+    let w1 = e.topology.pools[0]
+        .worker(1)
+        .scheduler
+        .kv_cache_manager()
+        .utilization();
+    assert!(w1 > 0.0);
+    assert_eq!(e.kv_cache_util(), w1);
+    // The other request finishes; only the parked one is left: not idle.
+    step_until(&mut e, &mut out, |e| e.events.is_empty() && e.aggregate_running() == 0);
+    assert_eq!(e.dead_parked(), 1);
+    assert!(!e.is_idle());
+
+    e.kill_worker(0, WorkerId(0)).unwrap();
+    assert_eq!(e.dead_parked(), 0);
+    assert!(!e.worker_dead(WorkerId(0)));
+    out.extend(run(&mut e));
+    let failed: Vec<String> = out
+        .iter()
+        .flat_map(|o| o.failed.iter().map(|f| f.request.request_id.clone()))
+        .collect();
+    assert_eq!(failed, vec![parked.to_string()]);
+    let done: Vec<String> = completions(&out)
+        .into_iter()
+        .map(|c| c.request_id)
+        .collect();
+    assert_eq!(done.len(), 1);
+    assert_ne!(done[0], parked);
+}

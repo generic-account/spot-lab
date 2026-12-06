@@ -22,6 +22,11 @@ Scope (enough for scripted scenarios whose answers are hand-computable):
   noticed time takes precedence over other categories, promotion latency billed as standby.
 * Requests: which in-flight requests are re-routed, fail (and are replayed) or finish in place,
   given each request's placement and timing in the failure-free run of the same fleet.
+* Detection delay (`[policy] detect_s` = d, arch §8.9): a zero-lead kill at t ends the instance
+  (billing, refund age) at t, but the policy reacts (replacement, standby promotion) at t + d.
+  Requests in flight on the victim fail at t; requests the router sends to the dead replica in
+  (t, t + d) fail at t + d. Which those are is predictable from the failure-free placement only
+  under a round-robin router (the routable set and the routing sequence are unchanged until t + d).
 """
 
 from __future__ import annotations
@@ -112,6 +117,7 @@ class Policy:
     name: str  # drain | replay | overprovision_fallback
     replace_at: str = "kill"  # kill | notice
     od_fallback: bool = True
+    detect_s: float = 0.0  # [policy] detect_s (arch §8.9)
 
 
 @dataclass
@@ -124,6 +130,7 @@ class Scenario:
     events: list
     t_warm: float
     t_end: float
+    router: str = "kv_aware"
 
 
 # --------------------------------------------------------------------------------------------
@@ -148,6 +155,7 @@ class Instance:
     end_kind: str = "censored"  # provider_kill | user_terminate | censored
     cause_event_id: Optional[int] = None
     cause_instance: Optional[int] = None
+    detected_s: Optional[float] = None  # deferred zero-lead kill: when the policy hears of it
 
     @property
     def serving_from(self) -> Optional[float]:
@@ -281,11 +289,22 @@ class Simulation:
                     v.noticed_s, v.deadline_s, v.cause_event_id = t, t + lead, ev.event_id
                     seq += 1
                     queue.append((t + lead, 1, "kill", (v, ev)))
-                for v in victims:
-                    self._on_notice(t, v, ev)
+                if lead > 0:  # zero-lead victims get on_kill only (arch §8.2 step 5)
+                    for v in victims:
+                        self._on_notice(t, v, ev)
             elif kind == "kill":
                 v, ev = payload
                 v.ended_s, v.end_kind = t, "provider_kill"
+                d = self.sc.policy.detect_s
+                if d > 0 and v.deadline_s == v.noticed_s:
+                    # arch §8.9: billing ends now; the policy hears of it at detection, which is
+                    # processed before pool events at its time (§8.2 step 1b).
+                    v.detected_s = t + d
+                    queue.append((t + d, -1, "detect", (v, ev)))
+                else:
+                    self._on_kill(t, v, ev)
+            elif kind == "detect":
+                v, ev = payload
                 self._on_kill(t, v, ev)
         return self
 
@@ -448,7 +467,7 @@ class FFRequest:
     done_s: Optional[float]  # absolute completion
 
 
-def request_fates(ff: list, insts, policy: Policy) -> dict:
+def request_fates(ff: list, insts, policy: Policy, router: str = "kv_aware") -> dict:
     """Predicted fate per request touched by a notice.
 
     * at the notice, requests queued (not yet scheduled) on the victim are re-routed (`reroute`);
@@ -460,8 +479,14 @@ def request_fates(ff: list, insts, policy: Policy) -> dict:
       notice lead is positive, since it may speed up once the victim's queue is re-routed).
     * zero lead: every running request fails at the kill (`recomputed_at_kill`).
 
+    * detection delay d > 0 (arch §8.9), zero lead: requests released in (t, t + d) that the
+      failure-free run placed on the victim are routed to the dead replica and fail at t + d
+      (`recomputed_at_kill`); exact under round robin, `approx` under load-aware routers.
+
     Only victims among the failure-free fleet positions are considered (later replacements are
-    assumed to receive no failure-free work; scripted scenarios keep it that way).
+    assumed to receive no failure-free work; scripted scenarios keep it that way, except that a
+    long detection delay can leave a replacement with backlog at a later kill: s8 at d = 60 has 2
+    requests failing at the replacement's kill at 700 s that this function does not predict).
     """
     fates = {}
     for v in insts:
@@ -469,7 +494,8 @@ def request_fates(ff: list, insts, policy: Policy) -> dict:
             continue
         tn, tk = v.noticed_s, v.deadline_s
         for r in ff:
-            if r.instance != v.id or r.release_s > tn:
+            # arch §8.2: the notice / kill (steps 2-5) comes before arrivals at the same t (step 7)
+            if r.instance != v.id or r.release_s >= tn:
                 continue
             if r.done_s is not None and r.done_s <= tn:
                 continue
@@ -483,4 +509,47 @@ def request_fates(ff: list, insts, policy: Policy) -> dict:
                 fates[r.rid] = ("in_place", False)
             else:
                 fates[r.rid] = ("recomputed_at_kill", True)
+        if policy.detect_s > 0 and tk == tn:
+            for r in ff:
+                if r.instance == v.id and tn <= r.release_s < tn + policy.detect_s:
+                    fates[r.rid] = ("recomputed_at_kill", router != "round_robin")
     return fates
+
+
+def detection_window_rids(ff: list, insts, policy: Policy) -> set:
+    """Requests released inside a zero-lead victim's detection window [t, t + d), wherever the
+    failure-free run placed them. Under a load-aware router any of them may be routed to the dead
+    replica (its signal looks idle-ish), so their fates are not predictable one by one."""
+    out = set()
+    if policy.detect_s <= 0:
+        return out
+    for v in insts:
+        if v.noticed_s is None or v.purpose != "initial" or v.noticed_s != v.deadline_s:
+            continue
+        t = v.deadline_s
+        out.update(r.rid for r in ff if t <= r.release_s < t + policy.detect_s)
+    return out
+
+
+def failure_times(ff: list, insts, policy: Policy, router: str = "kv_aware") -> dict:
+    """Predicted first failure per request on a zero-lead victim: {rid: (t, exact, victim id)}.
+
+    In flight (released before the kill, not done by it): the kill time, exact for every router
+    (routing is identical to the failure-free run until the kill). Released in [t_k, t_d) and
+    routed to the dead replica (d > 0; the kill is applied before arrivals at t_k, the detection
+    before arrivals at t_d): the detection time, exact under round robin only.
+    """
+    out = {}
+    for v in insts:
+        if v.noticed_s is None or v.purpose != "initial" or v.deadline_s != v.noticed_s:
+            continue
+        tk = v.deadline_s
+        td = tk + policy.detect_s
+        for r in ff:
+            if r.instance != v.id:
+                continue
+            if r.release_s < tk and not (r.done_s is not None and r.done_s <= tk):
+                out[r.rid] = (tk, True, v.id)
+            elif policy.detect_s > 0 and tk <= r.release_s < td:
+                out[r.rid] = (td, router == "round_robin", v.id)
+    return out

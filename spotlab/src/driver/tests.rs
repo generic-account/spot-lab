@@ -296,6 +296,8 @@ struct Fx {
     avail_out: AvailOutputs,
     /// Costed-window start (default 0).
     t_warm: f64,
+    /// `[policy] detect_s` (arch §8.9; default 0).
+    detect_s: f64,
 }
 
 impl Default for Fx {
@@ -333,6 +335,7 @@ impl Default for Fx {
             probe_s: None,
             avail_out: AvailOutputs::default(),
             t_warm: 0.0,
+            detect_s: 0.0,
         }
     }
 }
@@ -451,6 +454,7 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
         rec_flow_cap: None,
         probe_s: fx.probe_s,
         avail_out: fx.avail_out,
+        detect_s: fx.detect_s,
     };
     Driver::new(DriverInit {
         params,
@@ -2777,6 +2781,9 @@ mod r3;
 
 #[path = "tests_r4.rs"]
 mod r4;
+
+#[path = "tests_detect.rs"]
+mod detect_tests;
 
 mod pp_tests {
     use super::*;

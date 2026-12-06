@@ -427,7 +427,8 @@ impl Engine {
         if p.leader_of(dst_slot) == src_leader {
             return Err(pre(format!("{dst} is on {req_id}'s own replica")));
         }
-        if p.worker(dst_slot).state != super::WorkerState::Active {
+        // SPOTLAB: detection delay (arch §8.9). A dead rank is not a target.
+        if p.worker(dst_slot).state != super::WorkerState::Active || p.worker(dst_slot).dead.is_some() {
             return Err(pre(format!("{dst} is not active")));
         }
         let src_w = p.worker(src_slot);

@@ -105,7 +105,9 @@ def _member_weight_bytes(cfg: dict, role: Optional[str], weight_bytes: float) ->
 def replace_delay_s(cfg: dict, weight_bytes: float) -> float:
     """APPROXIMATION for reference statistics: seconds a killed slot stays empty = pending + boot
     + weight load (`weight_load_s`, uncontended; the slowest role's instance) + init, minus the
-    notice lead when the candidate replaces at the notice. Instance types come from the provider
+    notice lead when the candidate replaces at the notice, plus `[policy] detect_s` when the
+    notice lead is zero (arch §8.9: a zero-lead kill is replaced at its detection; applied as if
+    every role were legacy). Instance types come from the provider
     catalog; without one, deserialization runs at deser_gbps and "catalog" per-client rates are
     ignored."""
     lc = dict(RUN_LIFECYCLE_DEFAULTS, **{k: v for k, v in (cfg.get("lifecycle") or {}).items() if k in RUN_LIFECYCLE_DEFAULTS})
@@ -117,18 +119,30 @@ def replace_delay_s(cfg: dict, weight_bytes: float) -> float:
     load = max(weight_load_s(nw, r, types.get(r.get("instance_type")), _member_weight_bytes(cfg, n, weight_bytes))
                for n, r in zip(names or [None], roles))
     d = float(lc["pending_s"]) + float(lc["boot_s"]) + load + float(lc["init_s"])
+    lead = notice_lead_s(cfg)
     if cand.get("replace_at") == "notice":
-        d = max(0.0, d - notice_lead_s(cfg))
+        d = max(0.0, d - lead)
+    if lead == 0.0:
+        d += detect_s(cfg)
     return round(d, 3)
+
+
+def detect_s(cfg: dict) -> float:
+    """The run's `[policy] detect_s` (arch §8.9), 0 when absent."""
+    return float((cfg.get("policy") or {}).get("detect_s", 0.0))
 
 
 def refstats_key(cfg: dict, horizon_s: float, replace_delay: float) -> str:
     """Cache key of one reference-statistics computation: everything spotlab-refstats reads
-    (environment, the candidate's slot fleet, pool universe, provider/zone, seed) + H and D."""
+    (environment, the candidate's slot fleet, pool universe, provider/zone, seed) + H and D, and
+    `[policy] detect_s` when non-zero (keys of runs without it are unchanged)."""
     fleet = {r: cfg["candidate"][r] for r in ("aggregated", "prefill", "decode") if r in cfg["candidate"]}
-    return id_of({"environment": cfg["environment"], "fleet": fleet, "pool_universe": cfg["pool_universe"],
-                  "provider": cfg["provider"], "zone": cfg["zone"], "seed_base": cfg["seed_base"], "rep": cfg["rep"],
-                  "horizon_s": float(horizon_s), "replace_delay_s": float(replace_delay)})
+    key = {"environment": cfg["environment"], "fleet": fleet, "pool_universe": cfg["pool_universe"],
+           "provider": cfg["provider"], "zone": cfg["zone"], "seed_base": cfg["seed_base"], "rep": cfg["rep"],
+           "horizon_s": float(horizon_s), "replace_delay_s": float(replace_delay)}
+    if detect_s(cfg) != 0.0:
+        key["detect_s"] = detect_s(cfg)
+    return id_of(key)
 
 
 def ensure_refstats(cfg: dict, out: Path, opts: Options, weight_bytes: float) -> Path:

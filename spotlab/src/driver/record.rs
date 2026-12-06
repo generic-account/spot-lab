@@ -669,6 +669,10 @@ impl Driver {
         if !self.pp.epochs.is_empty() {
             s.insert("pp".into(), self.pp_summary());
         }
+        // arch §8.9: only with a detection delay.
+        if let Some(d) = self.detection_summary() {
+            s.insert("detection".into(), d);
+        }
         s.insert("slo_fail".into(), per_l(&|k| cats_json(&slo_fail[k])));
         let group_json = |g: &Group| -> Value {
             json!({ "n_counted": g.n_counted, "n_completed": g.n_completed,
