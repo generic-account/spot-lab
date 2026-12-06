@@ -20,7 +20,8 @@ from pathlib import Path
 
 from . import config as rconfig
 from .model import (CATS, FFRequest, Instance, Simulation, availability, bill, fleet_bill,
-                    failure_times, request_fates)
+                    failure_times, request_fates,
+                    detection_window_rids)
 
 ROOT = Path(__file__).resolve().parents[2]
 FIX = ROOT / "tools/recovery_reference/fixtures"
@@ -366,11 +367,21 @@ def compare(name: str, sim_dir: Path, ff: list | None, toml: Path | None = None)
                 else:
                     n_mis += 1
                 mis.append((k, p[0], p[1], g))
-        cnt = lambda m, v: sum(1 for x in m.values() if (x[0] if isinstance(x, tuple) else x) == v)
+        # load-aware routers: requests released in a detection window may or may not reach the
+        # dead replica, so the count rows leave them out on both sides (still listed above as approx)
+        skip = (detection_window_rids(ff, ref.insts, sc.policy)
+                if sc.router != "round_robin" else set())
+        cnt = lambda m, v: sum(1 for k, x in m.items()
+                               if k not in skip and (x[0] if isinstance(x, tuple) else x) == v)
         for kind in ("reroute", "in_place", "recomputed_at_notice", "recomputed_at_kill"):
             d.add("requests", f"n_{kind}", cnt(pred, kind), cnt(got, kind),
                   ok=cnt(pred, kind) == cnt(got, kind))
-        n_failed_attempts = sum(sum(1 for m in r["recovery"] if m["kind"] == "failed") for r in reqs)
+        pred = {k: x for k, x in pred.items() if k not in skip}
+        n_failed_attempts = sum(sum(1 for m in r["recovery"] if m["kind"] == "failed")
+                                for r in reqs if f'{r["copy"]}/{r["req_id"]}' not in skip)
+        if skip:
+            d.add("requests", "detection-window requests left out of counts (load-aware router)",
+                  len(skip), len(skip), ok=True)
         d.add("requests", "failed attempts (sim) vs predicted fails",
               sum(1 for x in pred.values() if x[0].startswith("recomputed")), n_failed_attempts,
               ok=sum(1 for x in pred.values() if x[0].startswith("recomputed")) == n_failed_attempts)

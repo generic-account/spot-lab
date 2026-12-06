@@ -484,7 +484,9 @@ def request_fates(ff: list, insts, policy: Policy, router: str = "kv_aware") -> 
       (`recomputed_at_kill`); exact under round robin, `approx` under load-aware routers.
 
     Only victims among the failure-free fleet positions are considered (later replacements are
-    assumed to receive no failure-free work; scripted scenarios keep it that way).
+    assumed to receive no failure-free work; scripted scenarios keep it that way, except that a
+    long detection delay can leave a replacement with backlog at a later kill: s8 at d = 60 has 2
+    requests failing at the replacement's kill at 700 s that this function does not predict).
     """
     fates = {}
     for v in insts:
@@ -511,6 +513,21 @@ def request_fates(ff: list, insts, policy: Policy, router: str = "kv_aware") -> 
                 if r.instance == v.id and tn < r.release_s < tn + policy.detect_s:
                     fates[r.rid] = ("recomputed_at_kill", router != "round_robin")
     return fates
+
+
+def detection_window_rids(ff: list, insts, policy: Policy) -> set:
+    """Requests released inside a zero-lead victim's detection window (t, t + d), wherever the
+    failure-free run placed them. Under a load-aware router any of them may be routed to the dead
+    replica (its signal looks idle-ish), so their fates are not predictable one by one."""
+    out = set()
+    if policy.detect_s <= 0:
+        return out
+    for v in insts:
+        if v.noticed_s is None or v.purpose != "initial" or v.noticed_s != v.deadline_s:
+            continue
+        t = v.deadline_s
+        out.update(r.rid for r in ff if t < r.release_s < t + policy.detect_s)
+    return out
 
 
 def failure_times(ff: list, insts, policy: Policy, router: str = "kv_aware") -> dict:
