@@ -1280,7 +1280,7 @@ def _cand_attr_frame(df: pd.DataFrame, plan, cands: Iterable[str]) -> pd.DataFra
             a = plan.attrs.loc[c]
             r = {k: a[k] for k in a.index if k in ("policy", "replace_at") or
                  (k.startswith(("aggregated_", "prefill_", "decode_")) and k.split("_", 1)[1] in _ROLE_ATTRS)}
-            if not r.get("replace_at") and r.get("policy") in ("drain", "replay", "vllm_restart", "pp_shrink_restart"):
+            if not r.get("replace_at") and r.get("policy") in ("drain", "replay", "vllm_restart", "pp_shrink_restart", "pp_spotserve"):
                 r["replace_at"] = "kill"  # ledger.candidate_columns default
         else:
             r = {}

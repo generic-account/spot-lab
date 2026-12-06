@@ -59,6 +59,9 @@ pub struct Inst {
     /// Confirmed local stage checkpoints `(layout, slot)` (PP reload; a survivor that
     /// reloaded a shrink layout keeps its planned-layout checkpoint too).
     pub(super) pp_checkpoint: BTreeSet<(spotlab_core::LayoutId, usize)>,
+    /// GPU-resident PP stage `(layout, slot)`: the last stage this instance served, kept while
+    /// it lives and cleared when a re-shard reloads it (read by `pp_spotserve` only).
+    pub(super) pp_resident: Option<(spotlab_core::LayoutId, usize)>,
     /// Launched as standby (instances.jsonl `standby`).
     pub launched_standby: bool,
     /// Currently a standby (false after promotion).
@@ -193,6 +196,7 @@ impl Inst {
             node: None,
             booted: false,
             pp_checkpoint: BTreeSet::new(),
+            pp_resident: None,
             launched_standby: n.standby,
             standby: n.standby,
             state: LifecycleState::Pending,

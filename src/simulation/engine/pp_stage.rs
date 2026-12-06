@@ -345,6 +345,9 @@ pub(crate) struct PpPipe {
     /// Per-pass tables (write-only): requests that finished with entries still in flight, and
     /// how many; those entries retire as wasted (async V2).
     finished_inflight: BTreeMap<String, u32>,
+    /// SPOTLAB: PP recovery (b), SpotServe-style re-shard (pp.md §6.5). No new batches form;
+    /// the ones in flight run on and retire (the transaction's freeze).
+    frozen: bool,
 }
 
 impl PpPipe {
@@ -359,6 +362,7 @@ impl PpPipe {
             start_queued: false,
             blocked: false,
             finished_inflight: BTreeMap::new(),
+            frozen: false,
         }
     }
 
@@ -413,6 +417,49 @@ impl Engine {
         self.pp_trace.as_mut().map(std::mem::take)
     }
 
+    /// SPOTLAB: PP recovery (b), SpotServe-style re-shard (pp.md §6.5). Stop forming batches on
+    /// the pipelined PP worker `worker` (the transaction's freeze): batches already submitted run
+    /// on and retire; [`Self::pp_quiesced`] turns true once none is in flight. Routing and
+    /// admission are the caller's to close (the driver holds the role's submissions).
+    pub fn freeze_pp_worker(&mut self, worker: WorkerId) -> Result<(), String> {
+        let &(pool, slot) = self
+            .topology
+            .slot_of
+            .get(&worker)
+            .ok_or_else(|| format!("no worker {worker} in the topology"))?;
+        let pipe = self
+            .pipe_mut(pool, slot)
+            .ok_or_else(|| format!("worker {worker} is not a live pipelined PP worker"))?;
+        pipe.frozen = true;
+        // Out of routing, as a drain is, but never removed gracefully: the caller retires it.
+        let p = &mut self.topology.pools[pool];
+        let was = p.worker(slot).state;
+        for m in p.members_of(slot).to_vec() {
+            p.worker_mut(m).state = super::WorkerState::Draining;
+        }
+        if was == super::WorkerState::Active {
+            p.refresh_routing();
+        }
+        Ok(())
+    }
+
+    /// SPOTLAB: PP recovery (b). A live worker with stage-event timing (a pipe to freeze).
+    pub fn pp_pipelined(&self, worker: WorkerId) -> bool {
+        self.topology
+            .slot_of
+            .get(&worker)
+            .is_some_and(|&(pool, slot)| self.pipe(pool, slot).is_some())
+    }
+
+    /// SPOTLAB: PP recovery (b). A frozen pipelined worker with no batch in flight.
+    pub fn pp_quiesced(&self, worker: WorkerId) -> bool {
+        self.topology
+            .slot_of
+            .get(&worker)
+            .and_then(|&(pool, slot)| self.pipe(pool, slot))
+            .is_some_and(|pipe| pipe.frozen && pipe.batches.is_empty())
+    }
+
     fn pipe(&self, pool: PoolId, slot: usize) -> Option<&PpPipe> {
         let p = &self.topology.pools[pool];
         p.is_live(slot).then(|| p.worker(slot).pp.as_ref()).flatten()
@@ -433,7 +480,7 @@ impl Engine {
         let Some(pipe) = self.pipe_mut(pool, slot) else {
             return;
         };
-        if pipe.start_queued || pipe.blocked || pipe.slots.len() >= pipe.timing.depth {
+        if pipe.start_queued || pipe.blocked || pipe.frozen || pipe.slots.len() >= pipe.timing.depth {
             return;
         }
         pipe.start_queued = true;
@@ -451,7 +498,7 @@ impl Engine {
             return Vec::new();
         };
         pipe.start_queued = false;
-        if pipe.blocked || pipe.slots.len() >= pipe.timing.depth {
+        if pipe.blocked || pipe.frozen || pipe.slots.len() >= pipe.timing.depth {
             return Vec::new();
         }
         let stages = pipe.timing.stages;

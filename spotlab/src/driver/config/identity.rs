@@ -612,7 +612,7 @@ impl RunConfig {
                 candidate["opf"] = typed(self.opf_params()?, "policy.opf")?;
             }
             "drain" | "replay" | "migrate_all" | "jit_hybrid" | "admission_hybrid"
-            | "oracle_admission" | "vllm_restart" | "pp_shrink_restart" => {
+            | "oracle_admission" | "vllm_restart" | "pp_shrink_restart" | "pp_spotserve" => {
                 let at = self.candidate.replace_at.as_deref().unwrap_or("kill");
                 at.parse::<crate::policy::ReplaceAt>()?;
                 candidate["replace_at"] = json!(at);
@@ -632,6 +632,12 @@ impl RunConfig {
             candidate["pp_shrink"] = json!({
                 "pp_shrink_grace_s": typed(self.policy.pp_shrink_grace_s.unwrap_or(0.0), "pp_shrink_grace_s")?,
                 "pp_restore": self.policy.pp_restore.unwrap_or_default(),
+            });
+        }
+        if crate::policy::reshards(policy) {
+            let restart = self.policy.pp_restart_s.unwrap_or(60.0);
+            candidate["pp_spotserve"] = json!({
+                "spotserve_init_s": typed(self.policy.spotserve_init_s.unwrap_or(restart), "spotserve_init_s")?,
             });
         }
         // arch §8.9: only when set (non-zero), so existing run IDs are unchanged.

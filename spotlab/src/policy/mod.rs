@@ -14,7 +14,10 @@ pub mod migrate;
 mod opf;
 mod pp_restart;
 mod pp_shrink;
+mod pp_spotserve;
+pub mod reshard_plan;
 pub use pp_restart::VllmRestart;
+pub use pp_spotserve::PpSpotServe;
 pub use pp_shrink::{PpRestore, PpShrinkRestart, ShrinkParams};
 pub use hybrid::{Hybrid, HybridKind};
 pub use migrate::{MigrateAll, MigrateParams, OutputSurvival, PolicyInputs};
@@ -124,6 +127,7 @@ pub fn by_name(
     match (name, r) {
         ("vllm_restart", r) => Ok(Box::new(VllmRestart::new(r.unwrap_or_default()))),
         ("pp_shrink_restart", r) => Ok(Box::new(PpShrinkRestart::new(r.unwrap_or_default(), params.shrink))),
+        ("pp_spotserve", r) => Ok(Box::new(PpSpotServe::new(r.unwrap_or_default()))),
         ("drain", r) => Ok(Box::new(Drain::new(r.unwrap_or_default()))),
         ("replay", r) => Ok(Box::new(Replay::new(r.unwrap_or_default()))),
         ("migrate_all", r) => Ok(Box::new(MigrateAll::new(
@@ -155,13 +159,24 @@ pub fn by_name(
 
 /// Whether policy `name` supports configured PP roles (pp.md §6.4–§6.5).
 pub fn supports_pp(name: &str) -> bool {
-    matches!(name, "vllm_restart" | "pp_shrink_restart")
+    matches!(name, "vllm_restart" | "pp_shrink_restart" | "pp_spotserve")
 }
 
-/// Whether policy `name` restarts PP replicas smaller on survivors (it alone reads
-/// `[[roles.<role>.pp.shrink]]` layouts).
+/// Whether policy `name` restarts PP replicas smaller on survivors (its own parameters
+/// `pp_shrink_grace_s` and `pp_restore`).
 pub fn shrinks(name: &str) -> bool {
     name == "pp_shrink_restart"
+}
+
+/// Whether policy `name` reads the prevalidated narrower layouts `[[roles.<role>.pp.shrink]]`
+/// (restart smaller on survivors, and the SpotServe-style re-shard's candidate widths).
+pub fn reads_narrower_layouts(name: &str) -> bool {
+    matches!(name, "pp_shrink_restart" | "pp_spotserve")
+}
+
+/// Whether policy `name` is the SpotServe-style role-wide re-shard (pp.md §6.5, option (b)).
+pub fn reshards(name: &str) -> bool {
+    name == "pp_spotserve"
 }
 
 /// Whether policy `name` migrates decode requests (the driver then configures IL's migration

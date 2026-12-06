@@ -30,6 +30,7 @@ impl WeightLoad {
                         src: Endpoint::External(WEIGHT_SOURCE.into()),
                         dst: Endpoint::Gpu(w.0 as usize),
                         cap_bytes_per_s,
+                        kv: false,
                     })
                     .collect();
                 (stages, deser_s)
@@ -65,6 +66,7 @@ impl WeightLoad {
                     src: source.unwrap_or_else(|| Endpoint::External(WEIGHT_SOURCE.into())),
                     dst: Endpoint::Node(node),
                     cap_bytes_per_s,
+                    kv: false,
                 }], deser_s),
             }
         };

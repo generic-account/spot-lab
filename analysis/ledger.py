@@ -36,7 +36,7 @@ def candidate_columns(cand: dict, roles: Optional[dict] = None) -> dict:
     With the `[roles]` table, include `<role>_spec` ("<method>-<nextn>" or "off").
     """
     out = {"policy": cand.get("policy"), "pd_ratio": cand.get("pd_ratio") or "",
-           "replace_at": cand.get("replace_at") or ("kill" if cand.get("policy") in ("drain", "replay", "vllm_restart", "pp_shrink_restart") else "")}
+           "replace_at": cand.get("replace_at") or ("kill" if cand.get("policy") in ("drain", "replay", "vllm_restart", "pp_shrink_restart", "pp_spotserve") else "")}
     # experiment.v3 identity keys (search-v3 §3.0); omitted at their defaults.
     out["variant"] = cand.get("variant") or ""
     out["scheduler_profile"] = cand.get("scheduler_profile") or "vllm_default"

@@ -386,10 +386,16 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
         .and_then(|mut t| {
             // PP recovery fixtures: narrower layouts keep the fixture's KV and pass timing.
             for s in &pp.shrinks {
+                // With stage timing, a variant is staged at its own width too (as in build).
+                let timing = fx.pp_timing.clone().map(|t| inference_lab::simulation::PpTiming {
+                    stages: s.stages.len() as u32,
+                    depth: s.stages.len(),
+                    ..t
+                });
                 t = t.with_pp_variant(0, inference_lab::simulation::PpVariant {
                     stages: s.stages.len() as u32,
                     kv_cache_capacity: fx.kv_blocks * model().kv_block_bytes(16),
-                    timing: None,
+                    timing,
                 })?;
             }
             Ok(t)
@@ -2883,7 +2889,7 @@ mod pp_tests {
             pp: Some(PpRoleSpec {
                 layout: LayoutId(12), gpus_per_member: 1, stages: vec![WeightLoad::Fixed { s: 3.0 }; width],
                 detect_s: 0.0, restart_s: 1.0, reload: PpReload::RemoteAll,
-                local_bytes_per_s: None, deserialize_bytes_per_s: 100.0, retain_checkpoints: false, shrinks: Vec::new(),
+                local_bytes_per_s: None, deserialize_bytes_per_s: 100.0, retain_checkpoints: false, shrinks: Vec::new(), reshard: None,
             }),
             t_end: 40.0,
             ..Fx::default()
@@ -3936,6 +3942,179 @@ mod pp_tests {
             assert_eq!(c.flows.len(), 4);
             assert_eq!([by_inst(0), by_inst(2), by_inst(3), by_inst(4)], [1, 1, 1, 1]);
             assert_eq!(c.replicas[0].view.members.len(), 4);
+        }
+    }
+
+    /// PP recovery option (b), `pp_spotserve` (pp.md §6.5 "SpotServe-style recovery").
+    mod spotserve {
+        use super::*;
+        use crate::driver::PpReshardSpec;
+        use crate::policy::PpSpotServe;
+        use spotlab_core::PpStageInfo;
+
+        struct Logged { inner: PpSpotServe, log: Arc<Mutex<PpLog>> }
+
+        impl RecoveryPolicy for Logged {
+            fn name(&self) -> &'static str { self.inner.name() }
+            fn supports_pp(&self, r: Role) -> bool { self.inner.supports_pp(r) }
+            fn on_notice(&mut self, c: &mut dyn Ctx, id: InstanceId, d: Time) { self.inner.on_notice(c, id, d) }
+            fn on_kill(&mut self, c: &mut dyn Ctx, id: InstanceId, f: &[RequestId], z: bool) { self.inner.on_kill(c, id, f, z) }
+            fn on_ready(&mut self, c: &mut dyn Ctx, id: InstanceId) { self.inner.on_ready(c, id) }
+            fn on_timer(&mut self, c: &mut dyn Ctx, tag: u64) { self.inner.on_timer(c, tag) }
+            fn on_failed(&mut self, _: &mut dyn Ctx, _: &[FailedInfo]) { self.log.lock().unwrap().legacy_failed += 1; }
+            fn on_pp_failure(&mut self, c: &mut dyn Ctx, f: &PpFailure) {
+                self.log.lock().unwrap().failure.push((c.now(), f.clone()));
+                self.inner.on_pp_failure(c, f);
+            }
+            fn on_replica_ready(&mut self, c: &mut dyn Ctx, key: ExecutionKey) {
+                self.log.lock().unwrap().ready.push((c.now(), key));
+                self.inner.on_replica_ready(c, key);
+            }
+            fn on_replica_drained(&mut self, c: &mut dyn Ctx, key: ExecutionKey) {
+                self.log.lock().unwrap().drained.push((c.now(), key));
+                self.inner.on_replica_drained(c, key);
+            }
+            fn on_pp_action(&mut self, c: &mut dyn Ctx, id: PpActionId, r: &PpActionOutcome) {
+                self.log.lock().unwrap().actions.push(r.clone());
+                self.inner.on_pp_action(c, id, r);
+            }
+        }
+
+        /// 12 decoder layers, 1000 weight bytes per layer.
+        fn info(width: usize) -> Vec<PpStageInfo> {
+            vec![PpStageInfo { layers: 12 / width as u32, weight_bytes: 12_000 / width as u64 }; width]
+        }
+
+        /// Two staged PP4 replicas (instances 0-3 and 4-7) with the prevalidated P' = 3 layout
+        /// (id 312).
+        fn fx2x4() -> Fx {
+            let mut fx = fixtures(4);
+            fx.pp_timing = Some(inference_lab::simulation::PpTiming { stages: 4, depth: 4, ..staged() });
+            fx.fleet = vec![active(Market::Spot); 8];
+            fx.net = Some((1e9, 1e9, 1e9));
+            fx.t_end = 60.0;
+            let pp = fx.pp.as_mut().unwrap();
+            pp.shrinks = vec![crate::driver::PpShrinkSpec {
+                layout: LayoutId(312),
+                stages: vec![WeightLoad::Fixed { s: 3.0 }; 3],
+            }];
+            pp.reshard = Some(PpReshardSpec {
+                init_s: 1.0,
+                stages: [(LayoutId(12), info(4)), (LayoutId(312), info(3))].into_iter().collect(),
+                member_capacity_bytes: None,
+                flow_cap_bytes_per_s: None,
+            });
+            fx
+        }
+
+        fn run(mut fx: Fx, physical: &[(u64, Time, &[u64], f64)], spotserve: bool) -> (Driver, Arc<Mutex<PpLog>>) {
+            let script = Arc::new(physical.iter().map(|&(id, _, victims, lead)| {
+                (EventId(id), (victims.iter().copied().map(InstanceId).collect(), lead))
+            }).collect());
+            fx.events = physical.iter().map(|&(id, t, _, _)| ev(id, t, spot_pool(), 1.0)).collect();
+            fx.victim = Some(Box::new(KillEvents(Arc::clone(&script))));
+            fx.notice = Some(Arc::new(KillEvents(script)));
+            let log = Arc::new(Mutex::new(PpLog::default()));
+            let policy: Box<dyn RecoveryPolicy> = if spotserve {
+                Box::new(Logged { inner: PpSpotServe::new(ReplaceAt::Kill), log: Arc::clone(&log) })
+            } else {
+                Box::new(VllmRestart::new(ReplaceAt::Kill))
+            };
+            (driver(fx, policy).run().unwrap().driver, log)
+        }
+
+        fn events(d: &Driver) -> Vec<(Time, &'static str, u64, usize, Vec<u64>)> {
+            d.pp.events.iter()
+                .map(|e| (e.time, e.transition, e.key.replica.0 as u64, e.width, e.members.iter().map(|m| m.0).collect()))
+                .collect()
+        }
+
+        fn ss(d: &Driver) -> serde_json::Value {
+            d.artifacts(false).summary["pp"]["aggregated"]["spotserve"].clone()
+        }
+
+        /// Kill -> re-shard -> publish, with KV migration, replay and restore. 2 x PP4, member 1
+        /// of replica 0 lost at 5 (detection 0): 7 devices left, so the role re-shards to
+        /// 2 x PP3 (6 devices, more than the 4 that still serve). Replica 1's decoding contexts
+        /// migrate (KV layer slices as `rec` flows, same-node slices kept); replica 0's requests
+        /// replay. The standby launched at 5 boots at 10 and the role restores 2 x PP4.
+        #[test]
+        fn kill_reshards_migrates_kv_replays_the_broken_replica_and_restores() {
+            let mut fx = fx2x4();
+            fx.reqs = vec![(0.0, 64, 40), (0.0, 64, 40), (0.0, 64, 40), (0.0, 64, 40)];
+            let (d, log) = run(fx, &[(1, 5.0, &[1], 0.0)], true);
+            let ev = events(&d);
+            let joined: Vec<_> = ev.iter().filter(|e| e.1 == "joined").map(|e| (e.0, e.2, e.3)).collect();
+            // Planned 2 x P4 at 0; then both replicas at P3; then both back at P4.
+            assert_eq!(joined.len(), 6, "{ev:?}");
+            assert_eq!(joined[..2], [(0.0, 0, 4), (0.0, 1, 4)], "{ev:?}");
+            let (t3, t4) = (joined[2].0, joined[4].0);
+            assert!(joined[2..4].iter().all(|j| j.2 == 3 && j.0 == t3), "{ev:?}");
+            assert!(joined[4..].iter().all(|j| j.2 == 4 && j.0 == t4), "{ev:?}");
+            assert!(t3 > 5.0 && t4 > 10.0 && t4 > t3, "{ev:?}");
+            // The P3 replicas use 6 distinct surviving devices.
+            let p3: BTreeSet<u64> = ev.iter().filter(|e| e.1 == "joined" && e.3 == 3).flat_map(|e| e.4.clone()).collect();
+            assert_eq!(p3.len(), 6, "{ev:?}");
+            assert!(!p3.contains(&1));
+            let s = ss(&d);
+            assert_eq!(s["reconfigurations"], json!(2), "{s}");
+            assert_eq!(s["aborted"], json!(0), "{s}");
+            assert_eq!(s["cutover"], json!("serialized"));
+            assert_eq!(s["init_s"], json!(1.0));
+            // KV: every exported byte either crossed the wire as a `rec` flow or stayed in place.
+            let rec: Vec<_> = d.flows.iter().filter(|f| f.id.starts_with("rec:ss:")).collect();
+            assert!(rec.iter().all(|f| f.class == "rec" && f.end.is_some()), "{rec:?}");
+            let rec: u64 = rec.iter().map(|f| f.bytes).sum();
+            let n = |k: &str| s[k].as_u64().unwrap();
+            let (wire, kept, exported) = (n("kv_wire_bytes"), n("kv_retained_bytes"), n("kv_exported_bytes"));
+            assert!(exported > 0 && wire > 0, "{s}");
+            assert_eq!(rec, wire, "{s}");
+            assert_eq!(wire + kept, exported, "{s}");
+            assert_eq!(s["replayed_contexts"], json!(0), "{s}");
+            assert!(n("kv_migrated_requests") >= 2, "{s}");
+            assert!(n("weight_retained_bytes") > 0, "{s}");
+            assert!(s["degraded_s"].as_f64().unwrap() > 0.0, "{s}");
+            // Replay: replica 0's requests (broken at 5) restart; replica 1's migrated ones don't.
+            let attempts: Vec<u32> = d.requests().iter().map(|r| r.attempts).collect();
+            assert_eq!(attempts.iter().filter(|&&a| a == 1).count(), 2, "{attempts:?} {ev:?}");
+            assert_eq!(log.lock().unwrap().legacy_failed, 0);
+            // One replacement, nothing idle left billed.
+            assert_eq!(d.insts.len(), 9);
+            assert!(d.insts.values().filter(|i| i.alive()).all(|i| !i.standby));
+            assert_eq!(d.replicas.iter().filter(|r| r.view.state == ReplicaState::Serving).count(), 2);
+            assert_no_dup_or_loss(&d);
+        }
+
+        /// The weight byte identity: per transaction, each target stage's bytes are retained,
+        /// copied from a peer or read from the checkpoint (2 x P3 then 2 x P4 = 48 000 bytes).
+        #[test]
+        fn every_target_weight_byte_has_one_source() {
+            let (d, _) = run(fx2x4(), &[(1, 5.0, &[1], 0.0)], true);
+            let s = ss(&d);
+            let w = |k: &str| s[k].as_u64().unwrap();
+            assert_eq!(w("weight_retained_bytes") + w("weight_peer_bytes") + w("weight_checkpoint_bytes"), 48_000, "{s}");
+            assert!(w("weight_retained_bytes") >= 12_000, "{s}");
+        }
+
+        /// A target lost during the transaction aborts it: every exported context replays, and
+        /// the role plans again. No request is lost or duplicated.
+        #[test]
+        fn loss_during_the_transaction_aborts_and_replays() {
+            let mut fx = fx2x4();
+            fx.reqs = vec![(0.0, 64, 40), (0.0, 64, 40), (0.0, 64, 40), (0.0, 64, 40)];
+            let (d, _) = run(fx, &[(1, 5.0, &[1], 0.0), (2, 6.0, &[5], 0.0)], true);
+            let s = ss(&d);
+            assert!(s["aborted"].as_u64().unwrap() >= 1, "{s} {:?}", events(&d));
+            assert_no_dup_or_loss(&d);
+        }
+
+        /// Without the policy there is no `spotserve` block.
+        #[test]
+        fn summary_block_only_with_the_policy() {
+            let mut a = fx2x4();
+            a.pp.as_mut().unwrap().reshard = None;
+            let (d, _) = run(a, &[(1, 5.0, &[1], 0.0)], false);
+            assert!(d.artifacts(false).summary["pp"]["aggregated"].get("spotserve").is_none());
         }
     }
 }

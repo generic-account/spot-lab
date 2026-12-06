@@ -87,7 +87,7 @@ use detect::DetectState;
 use instances::{EndKind, Inst, NewInst, Replica, Slots, Stage};
 use observe::{ActionRow, MigInfo, Observer};
 use pp::{PpMemberKey, PpState};
-pub use pp::{write_pp_trace, PpReload, PpRoleSpec, PpShrinkSpec, PP_TRACE_ENV};
+pub use pp::{write_pp_trace, PpReload, PpReshardSpec, PpRoleSpec, PpShrinkSpec, PP_TRACE_ENV};
 
 /// `f64` ordered by `total_cmp` (schemas §0.1), for BTreeMap keys.
 #[derive(Clone, Copy, Debug)]
@@ -183,6 +183,8 @@ struct LoadStage {
     src: IlEndpoint,
     dst: IlEndpoint,
     cap_bytes_per_s: Option<f64>,
+    /// SPOTLAB: PP recovery (b). A re-shard KV leg (`rec` class flow) rather than weights.
+    kv: bool,
 }
 
 /// Deserialization and init for these replicas on this member wait for the listed stages.
@@ -1515,6 +1517,13 @@ impl Driver {
     /// cancelled (patch 10), releasing its KV — at once, or at its worker's next pass boundary
     /// (`cancel_pending` until `StepOutcome.cancelled` reports it).
     fn end_request(&mut self, i: usize, s: Status) -> Result<(), String> {
+        // SPOTLAB: PP recovery (b). A context owned by a re-shard transaction is not in IL.
+        if self.buf.reqs[i].status == Status::InEngine && self.pp_txn_drop_context(i) {
+            self.set_final(i, s);
+            let r = &mut self.buf.reqs[i];
+            r.delivered = r.delivered.max(r.committed);
+            return Ok(());
+        }
         if self.buf.reqs[i].status == Status::InEngine {
             let id = self.buf.reqs[i].id.0.clone();
             // Run outputs v1 (read-only lookup, write-only field): where it was held.
@@ -2227,7 +2236,11 @@ impl Driver {
         });
         for (stage_index, stage) in stages.into_iter().enumerate() {
             let k = self.flows.len();
-            let fid = format!("wl:{}:{k}", id.0);
+            let (class, fid) = if stage.kv {
+                ("rec", format!("rec:ss:{}:{k}", id.0))
+            } else {
+                ("wl", format!("wl:{}:{k}", id.0))
+            };
             let src = match &stage.src {
                 IlEndpoint::External(name) => format!("external:{name}"),
                 IlEndpoint::Gpu(w) => format!("worker:{w}"),
@@ -2252,7 +2265,7 @@ impl Driver {
             self.flow_index.insert(fid.clone(), k);
             self.flows.push(FlowRec {
                 id: fid,
-                class: "wl",
+                class,
                 instance: id,
                 src,
                 dst: format!("instance:{}", id.0),

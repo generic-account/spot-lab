@@ -363,6 +363,22 @@ impl Ctx for DriverCtx<'_> {
         self.d.role_spec(role).and_then(|s| s.pp.as_ref()).map_or_else(Vec::new, |pp| pp.layouts())
     }
 
+    fn pp_layout_stages(&self, role: Role, layout: spotlab_core::LayoutId) -> Vec<spotlab_core::PpStageInfo> {
+        self.d.pp_layout_stage_info(role, layout)
+    }
+
+    fn pp_resident(&self, inst: InstanceId) -> Option<(spotlab_core::LayoutId, usize)> {
+        self.d.pp_resident_of(inst)
+    }
+
+    fn pp_replica_kv_bytes(&self, id: ReplicaId) -> u64 {
+        self.d.pp_replica_context_bytes(id)
+    }
+
+    fn pp_transaction(&self, role: Role) -> Option<spotlab_core::PpRoleTxnId> {
+        self.d.pp_txn_of(role)
+    }
+
     fn reconfigure_pp(&mut self, plan: PpPlan) -> Result<PpActionId, PpActionError> {
         let key = plan.replicas.first().and_then(|plan| match plan.target {
             ReplicaTarget::Existing(key) => Some(key),

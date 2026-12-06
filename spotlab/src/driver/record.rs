@@ -837,7 +837,7 @@ impl Driver {
         }
         Value::Object(totals.into_iter().map(|(role, totals)| {
             let spec = self.role_spec(role).unwrap().pp.as_ref().unwrap();
-            (role.to_string(), json!({
+            let mut entry = json!({
                 "orphaned_replica_s": totals.orphaned,
                 "reconfiguring_replica_s": totals.reconfiguring,
                 "serving_replica_s_by_p": totals.serving,
@@ -845,7 +845,12 @@ impl Driver {
                 "detect_s": spec.detect_s,
                 "restart_s": spec.restart_s,
                 "local_reload_bytes_per_s": spec.local_bytes_per_s,
-            }))
+            });
+            // SPOTLAB: PP recovery (b). Only `pp_spotserve` runs carry the re-shard block.
+            if let Some(r) = &spec.reshard {
+                entry["spotserve"] = self.ss_summary(role, r.init_s, spec.stages.len());
+            }
+            (role.to_string(), entry)
         }).collect())
     }
 

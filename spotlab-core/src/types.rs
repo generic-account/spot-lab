@@ -108,6 +108,14 @@ pub struct PpActionId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PpRoleTxnId(pub u64);
 
+/// One stage of a prevalidated PP layout (pp.md §6.5, SpotServe-style re-shard inputs): its
+/// decoder layer count and resident weight bytes per member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PpStageInfo {
+    pub layers: u32,
+    pub weight_bytes: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlotOccupancy {
     Vacant,

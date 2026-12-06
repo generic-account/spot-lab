@@ -1020,6 +1020,93 @@ impl Engine {
         self.advance_migration_queue(key);
     }
 
+    /// SPOTLAB: PP recovery (b), SpotServe-style re-shard (pp.md §6.5). The logical bytes of the
+    /// contexts of the decoding requests running on worker `worker` (`sequence_transfer_bytes`
+    /// at each one's computed tokens); 0 for an unknown worker.
+    pub fn worker_context_bytes(&self, worker: WorkerId) -> u64 {
+        let Some(&(pool, slot)) = self.topology.slot_of.get(&worker) else {
+            return 0;
+        };
+        let w = self.topology.pools[pool].worker(slot);
+        let mgr = w.scheduler.kv_cache_manager();
+        w.scheduler
+            .running()
+            .iter()
+            .filter(|r| !r.is_prefill() && !r.is_finished())
+            .map(|r| mgr.sequence_transfer_bytes(r.num_computed_tokens))
+            .sum()
+    }
+
+    /// SPOTLAB: PP recovery (b). Take every decoding request off the frozen, quiesced PP worker
+    /// `worker` (see [`Self::freeze_pp_worker`]) with its context, as a migration freeze does:
+    /// each comes back with the logical bytes of its context, its KV released here (as a
+    /// delivered hand-off source releases it) and the router told it left. Prefilling and
+    /// waiting requests stay and fail with the worker. The caller carries the contexts to the
+    /// new configuration ([`Self::import_pp_context`]) or replays them.
+    pub fn export_pp_contexts(&mut self, worker: WorkerId) -> Result<Vec<(Request, u64)>, String> {
+        if !self.pp_quiesced(worker) {
+            return Err(format!("worker {worker} is not a frozen, quiesced PP worker"));
+        }
+        let &(pool, slot) = self.topology.slot_of.get(&worker).expect("quiesced worker");
+        let now = self.current_time;
+        let ids: Vec<String> = self.topology.pools[pool]
+            .worker(slot)
+            .scheduler
+            .running()
+            .iter()
+            .filter(|r| !r.is_prefill() && !r.is_finished())
+            .map(|r| r.request_id.clone())
+            .collect();
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let p = &mut self.topology.pools[pool];
+            let w = p.worker_mut(slot);
+            let mut req = w.scheduler.take_running(&id).expect("listed as running");
+            let bytes = w
+                .scheduler
+                .kv_cache_manager()
+                .sequence_transfer_bytes(req.num_computed_tokens);
+            w.scheduler.release_handed_off(&mut req);
+            p.router.on_request_complete(&id, worker, now);
+            out.push((req, bytes));
+        }
+        self.flush_kv_events(pool, slot);
+        Ok(out)
+    }
+
+    /// SPOTLAB: PP recovery (b). Land an exported context on the PP worker `worker` (a new
+    /// configuration being published), as a migration delivery lands it: the request joins the
+    /// running set with blocks for its context plus one position. Refused (the request returned,
+    /// nothing held) when the worker holds `max_num_seqs` sequences or its free blocks cannot
+    /// cover the context.
+    pub fn import_pp_context(&mut self, worker: WorkerId, mut req: Request) -> Result<(), Box<Request>> {
+        let Some(&(pool, slot)) = self.topology.slot_of.get(&worker) else {
+            return Err(Box::new(req));
+        };
+        let now = self.current_time;
+        let p = &mut self.topology.pools[pool];
+        let s = &mut p.worker_mut(slot).scheduler;
+        if s.seqs_held() >= s.config().max_num_seqs as usize {
+            return Err(Box::new(req));
+        }
+        req.worker = Some(worker.0);
+        prepare_landing(&mut req);
+        let shared = req.num_computed_tokens;
+        if s
+            .kv_cache_manager_mut()
+            .allocate_blocks_sharing(&mut req, 1, shared)
+            .is_none()
+        {
+            req.worker = None;
+            return Err(Box::new(req));
+        }
+        p.router.on_routed(&req, worker, now);
+        p.worker_mut(slot).scheduler.readmit_running(req);
+        self.flush_kv_events(pool, slot);
+        self.maybe_wake_worker(pool, slot, now);
+        Ok(())
+    }
+
     /// SPOTLAB: patch 8. Replica `ranks` of `pool` is being killed (before
     /// its requests are taken): settle the migrations touching it, per the
     /// §3.1 kill-case table.

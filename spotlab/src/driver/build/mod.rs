@@ -212,6 +212,13 @@ fn build_driver_with(
     let aggregate = gbps_to_bytes(wsrc.aggregate_gbps.gbps()) * eff;
     let migrates = crate::policy::migrates(cfg.policy_name()?);
     let mut handoff = handoff_net(&cfg.network.handoff_protocol, &plans, eff, migrates)?;
+    // SPOTLAB: PP recovery (b). The re-shard's peer weight copies and KV legs take the
+    // transport's per-flow cap, resolved as for a migrating candidate (not part of `handoff`).
+    let reshard_flow_cap = if crate::policy::reshards(cfg.policy_name()?) && cfg.network.protocol_flow_cap()? {
+        handoff_net(&cfg.network.handoff_protocol, &plans, eff, true)?.cap
+    } else {
+        None
+    };
     warnings.extend(handoff.warnings.iter().cloned());
     // SPOTLAB: patch 7. Flow sharing; `handoff_flow_cap = "protocol"` (default) keeps the
     // per-flow cap patch 15 resolved for the hand-off (or migration) protocol (hand-offs over
@@ -396,6 +403,33 @@ fn build_driver_with(
                     .collect::<Result<Vec<_>, String>>()?,
                 None => Vec::new(),
             };
+            // SPOTLAB: PP recovery (b). The re-shard reads every layout's stage layers and
+            // weights, and the per-member usable HBM for its staging check.
+            let reshard = match &pp_layout {
+                Some((planned, narrower)) if crate::policy::reshards(cfg.policy_name()?) => {
+                    let info = |l: &PpLayout| {
+                        (0..l.stages.len())
+                            .map(|s| spotlab_core::PpStageInfo {
+                                layers: l.stages[s].layers(),
+                                weight_bytes: l.stage_weight_bytes(s),
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let mut stages_by = BTreeMap::new();
+                    stages_by.insert(spotlab_core::LayoutId(k as u64), info(planned));
+                    for (l, _, _) in narrower {
+                        stages_by.insert(spotlab_core::LayoutId(100 * l.stages.len() as u64 + k as u64), info(l));
+                    }
+                    let usable = (planned.usable_bytes_per_gpu - planned.workspace_bytes as f64).max(0.0);
+                    Some(crate::driver::PpReshardSpec {
+                        init_s: cfg.policy.spotserve_init_s.or(cfg.policy.pp_restart_s).unwrap_or(60.0),
+                        stages: stages_by,
+                        member_capacity_bytes: Some((usable * f64::from(planned.tp)).floor() as u64),
+                        flow_cap_bytes_per_s: reshard_flow_cap,
+                    })
+                }
+                _ => None,
+            };
             let pp_layout = pp_layout.as_ref().map(|(l, _)| l);
             pp_stage_layers.push(pp_layout.map(|l| {
                 l.stages.iter().map(|s| s.end_layer - s.first_layer).collect()
@@ -416,6 +450,7 @@ fn build_driver_with(
                 deserialize_bytes_per_s: deser_rate,
                 retain_checkpoints: cfg.network.loader == "download_then_deser",
                 shrinks,
+                reshard,
             })
         } else {
             pp_stage_layers.push(None);
@@ -1020,10 +1055,10 @@ fn pp_shrink_setup(
     if table.shrink.is_empty() {
         return Ok(Vec::new());
     }
-    if !crate::policy::shrinks(cfg.policy_name()?) {
+    if !crate::policy::reads_narrower_layouts(cfg.policy_name()?) {
         return Err(format!(
             "role {role}: [[roles.{role}.pp.shrink]] layouts need a shrink-capable policy \
-             (pp_shrink_restart)"
+             (pp_shrink_restart or pp_spotserve)"
         ));
     }
     let pl = &sched.pipeline;

@@ -1776,6 +1776,10 @@ pub struct PolicySection {
     /// `pp_shrink_restart`: how the narrower engine is replaced at `P` (`drain` | `restart`).
     #[serde(default)]
     pub pp_restore: Option<crate::policy::PpRestore>,
+    /// `pp_spotserve` (pp.md §6.5, option (b)): elapsed reconfiguration setup after the last
+    /// member's load, recorded separately from `pp_restart_s` (default: the same budget).
+    #[serde(default)]
+    pub spotserve_init_s: Option<f64>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -2195,7 +2199,7 @@ impl RunConfig {
                 )
             {
                 return Err(format!(
-                    "role {role}: PP requires vllm_restart or pp_shrink_restart, without DP-attention or speculation"
+                    "role {role}: PP requires vllm_restart, pp_shrink_restart or pp_spotserve, without DP-attention or speculation"
                 ));
             }
             if !(0.0..=1.0).contains(&r.spot_fraction) {
@@ -2274,6 +2278,21 @@ impl RunConfig {
         }
         if pp_policy.pp_shrink_grace_s.is_some_and(|s| !s.is_finite() || s < 0.0) {
             return Err("[policy] pp_shrink_grace_s must be finite and nonnegative".into());
+        }
+        if pp_policy.spotserve_init_s.is_some() && !crate::policy::reshards(name) {
+            return Err("[policy] spotserve_init_s applies only to pp_spotserve".into());
+        }
+        if pp_policy.spotserve_init_s.is_some_and(|s| !s.is_finite() || s < 0.0) {
+            return Err("[policy] spotserve_init_s must be finite and nonnegative".into());
+        }
+        if crate::policy::reshards(name) {
+            // pp.md §6.5 (b): the re-shard needs a pipelined PP role (width >= 2) and its
+            // prevalidated candidate layouts; P = 1 engines have no batch-boundary freeze.
+            for &(role, r) in &roles {
+                if self.role_uses_pp(r) && r.pp < 2 {
+                    return Err(format!("role {role}: pp_spotserve needs a PP width of at least 2"));
+                }
+            }
         }
         for a in [
             &self.runs.artifacts.requests,

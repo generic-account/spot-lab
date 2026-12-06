@@ -211,7 +211,7 @@ SESSIONS = [
 
 FLOWS = [
     Col("id", "string", False, "-", "flow id (`wl:…`, `rec:…`, `ho:<request>:<k>`)"),
-    Col("class", "dict", False, "-", " | ".join(FLOW_CLASSES) + " (rec reserved: no producer today; engine-owned migrations are not driver flows)"),
+    Col("class", "dict", False, "-", " | ".join(FLOW_CLASSES) + " (rec: pp_spotserve re-shard KV legs only; engine-owned migrations are not driver flows)"),
     Col("src", "dict", False, "-", "source endpoint (`external:weights`, `instance:<id>`)"),
     Col("dst", "dict", False, "-", "destination endpoint"),
     Col("instance", "u64", True, "-", "owning instance (hand-offs: source instance)"),
