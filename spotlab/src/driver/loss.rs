@@ -493,8 +493,9 @@ impl LossPipeline {
         still_failed: impl Fn(usize, u32) -> bool,
     ) -> DetectedLoss {
         let cause = det.cause;
-        let hidden = det.hidden();
-        if hidden {
+        // Window failures exist only on dead deferred workers (a hidden cause's, or one an
+        // immediate cause adopted), so count whenever there are any.
+        if routed_to_dead > 0 || !window.is_empty() {
             let s = self.stats_by_role.entry(det.role).or_default();
             s.routed_to_dead += routed_to_dead;
             s.failed_at_detect += window.len() as u64;
