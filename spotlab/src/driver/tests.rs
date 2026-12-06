@@ -4146,6 +4146,24 @@ mod pp_tests {
             assert_no_dup_or_loss(&d);
         }
 
+        /// Detection (pp_detect_s = 3, zero-lead kill at 5): the dead member stays inert until
+        /// 8, and the re-shard plans at detection, not at the kill; its standby launches then.
+        #[test]
+        fn reshard_waits_for_detection() {
+            let mut fx = fx2x4();
+            fx.pp.as_mut().unwrap().detect_s = 3.0;
+            fx.reqs = vec![(0.0, 64, 40), (0.0, 64, 40), (0.0, 64, 40), (0.0, 64, 40)];
+            let (d, log) = run(fx, &[(1, 5.0, &[1], 0.0)], true);
+            let ev = events(&d);
+            let planned: Vec<_> = ev.iter().filter(|e| e.1 == "planned" && e.0 > 0.0).map(|e| (e.0, e.3)).collect();
+            // Applied at 8; the cutover (`planned`) follows once the frozen worker quiesces.
+            assert!(planned[..2].iter().all(|&(t, w)| w == 3 && (8.0..9.0).contains(&t)), "{ev:?}");
+            assert_eq!(log.lock().unwrap().failure.first().map(|f| f.0), Some(8.0));
+            assert_eq!(d.insts[&InstanceId(8)].launched_s, 8.0);
+            assert_eq!(ss(&d)["reconfigurations"], json!(2), "{ev:?}");
+            assert_no_dup_or_loss(&d);
+        }
+
         /// Without the policy there is no `spotserve` block.
         #[test]
         fn summary_block_only_with_the_policy() {
