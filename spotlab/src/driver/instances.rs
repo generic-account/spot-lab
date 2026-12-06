@@ -9,7 +9,6 @@ use spotlab_core::{
     LifecycleState, Market, PhysicalInstance, PoolKey, ReplicaId, ReplicaMember, ReplicaState, Role,
     Time, Timeline,
 };
-use spotlab_core::legacy::{ReplicaView};
 
 use super::ActiveLoad;
 
@@ -87,10 +86,6 @@ impl Replica {
 
     pub fn key(&self) -> ExecutionKey {
         ExecutionKey { replica: self.id, generation: self.generation }
-    }
-
-    pub fn view(&self) -> ReplicaView {
-        ReplicaView { id: self.id, generation: self.generation, state: self.state, members: self.members.clone() }
     }
 
     pub fn invalidate(&mut self) -> (ExecutionKey, ExecutionKey) {

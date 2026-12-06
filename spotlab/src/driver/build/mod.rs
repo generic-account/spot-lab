@@ -636,7 +636,7 @@ fn build_driver_with(
         },
         max_gap_g_s: stall_g_s,
     };
-    let policy = crate::policy::by_name(
+    let policy = crate::policy::build_v3(
         &policy_name,
         &crate::policy::PolicyParams {
             standby_weights_resident: cfg.lifecycle.standby_weights_resident,

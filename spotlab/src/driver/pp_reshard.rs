@@ -935,7 +935,7 @@ impl Driver {
         self.ss_stats(role).reconfiguring_role_s += dt;
         self.submit_pending()?;
         for key in txn.keys {
-            self.dispatch(None, |p, c| p.on_replica_ready(c, key))?;
+            self.dispatch_replica_ready(key)?;
         }
         Ok(true)
     }

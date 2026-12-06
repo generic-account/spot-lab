@@ -13,7 +13,6 @@ use spotlab_core::{
 
 use super::super::view::ControllerView;
 use super::{Action, DriverCtx, LaunchAction};
-use spotlab_core::legacy::Ctx as LegacyCtx;
 
 /// A launch reserved at `reconfigure` time for slot `(replica index, slot)` of the plan.
 #[derive(Clone, Debug)]
@@ -140,35 +139,35 @@ impl spotlab_core::Ctx for DriverCtx<'_> {
     }
 
     fn planned_placement(&self, role: Role) -> Vec<((String, Market), usize)> {
-        LegacyCtx::pp_planned_placement(self, role)
+        self.base_pp_planned_placement(role)
     }
 
     fn request_progress(&self, r: &RequestId) -> Option<RequestProgress> {
-        LegacyCtx::request_progress(self, r)
+        self.base_request_progress(r)
     }
 
     fn flow_estimate_s(&self, bytes: u64, src: &Endpoint, dst: &Endpoint) -> Option<f64> {
-        LegacyCtx::flow_estimate_s(self, bytes, src, dst)
+        self.base_flow_estimate_s(bytes, src, dst)
     }
 
     fn migration_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
-        LegacyCtx::migration_estimate_s(self, bytes, src, dst)
+        self.base_migration_estimate_s(bytes, src, dst)
     }
 
     fn migration_after_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
-        LegacyCtx::migration_after_estimate_s(self, bytes, src, dst)
+        self.base_migration_after_estimate_s(bytes, src, dst)
     }
 
     fn migration_after_projection(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<(Time, f64)> {
-        LegacyCtx::migration_after_projection(self, bytes, src, dst)
+        self.base_migration_after_projection(bytes, src, dst)
     }
 
     fn migration_copying(&self, req: &RequestId) -> bool {
-        LegacyCtx::migration_copying(self, req)
+        self.base_migration_copying(req)
     }
 
     fn handoff_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
-        LegacyCtx::handoff_estimate_s(self, bytes, src, dst)
+        self.base_handoff_estimate_s(bytes, src, dst)
     }
 
     fn workers(&self, id: ReplicaId) -> Vec<WorkerRef> {
@@ -176,52 +175,52 @@ impl spotlab_core::Ctx for DriverCtx<'_> {
     }
 
     fn worker_requests(&self, w: WorkerRef) -> Vec<RunningView> {
-        let real = LegacyCtx::worker_requests(self, w);
+        let real = self.base_worker_requests(w);
         self.cv().worker_requests(w, real)
     }
 
     fn worker_free_blocks(&self, w: WorkerRef) -> Option<u64> {
-        let real = LegacyCtx::worker_free_blocks(self, w);
+        let real = self.base_worker_free_blocks(w);
         let cap = self.d.engine.worker_free_blocks(WorkerId(w.0)).unwrap_or(0);
         self.cv().worker_free_blocks(w, real, cap)
     }
 
     fn worker_free_seq_slots(&self, w: WorkerRef) -> Option<u32> {
-        let real = LegacyCtx::worker_free_seq_slots(self, w);
+        let real = self.base_worker_free_seq_slots(w);
         let cap = self.d.engine.worker_free_seq_slots(WorkerId(w.0)).unwrap_or(0);
         self.cv().worker_free_seq_slots(w, real, cap)
     }
 
     fn migration_blocks(&self, req: &RequestId) -> Option<u64> {
-        LegacyCtx::migration_blocks(self, req)
+        self.base_migration_blocks(req)
     }
 
     fn migration_bytes(&self, req: &RequestId) -> Option<u64> {
-        LegacyCtx::migration_bytes(self, req)
+        self.base_migration_bytes(req)
     }
 
     fn prefill_estimate_s(&self, tokens: u32, w: WorkerRef) -> Option<f64> {
-        LegacyCtx::prefill_estimate_s(self, tokens, w)
+        self.base_prefill_estimate_s(tokens, w)
     }
 
     fn decode_step_estimate_s(&self, w: WorkerRef) -> Option<f64> {
-        LegacyCtx::decode_step_estimate_s(self, w)
+        self.base_decode_step_estimate_s(w)
     }
 
     fn expected_commits_per_pass(&self, w: WorkerRef) -> Option<f64> {
-        LegacyCtx::expected_commits_per_pass(self, w)
+        self.base_expected_commits_per_pass(w)
     }
 
     fn worker_gpus(&self, w: WorkerRef) -> Option<u32> {
-        LegacyCtx::worker_gpus(self, w)
+        self.base_worker_gpus(w)
     }
 
     fn kv_bytes_for_tokens(&self, w: WorkerRef, tokens: u32) -> Option<u64> {
-        LegacyCtx::kv_bytes_for_tokens(self, w, tokens)
+        self.base_kv_bytes_for_tokens(w, tokens)
     }
 
     fn oracle_target_output_tokens(&self, req: &RequestId) -> Option<u32> {
-        LegacyCtx::oracle_target_output_tokens(self, req)
+        self.base_oracle_target_output_tokens(req)
     }
 
     fn reconfigure(&mut self, plan: Plan) -> Result<PlanTicket, ActionError> {
@@ -266,11 +265,11 @@ impl spotlab_core::Ctx for DriverCtx<'_> {
     }
 
     fn terminate(&mut self, inst: InstanceId) {
-        LegacyCtx::terminate(self, inst)
+        self.base_terminate(inst)
     }
 
     fn resubmit(&mut self, reqs: &[RequestId], at: Time) {
-        LegacyCtx::resubmit(self, reqs, at)
+        self.base_resubmit(reqs, at)
     }
 
     fn drop_requests(&mut self, reqs: &[RequestId]) {
@@ -281,31 +280,31 @@ impl spotlab_core::Ctx for DriverCtx<'_> {
             .cloned()
             .collect();
         if !eligible.is_empty() {
-            LegacyCtx::drop_requests(self, &eligible)
+            self.base_drop_requests(&eligible)
         }
     }
 
     fn set_timer(&mut self, t: Time, tag: u64) {
-        LegacyCtx::set_timer(self, t, tag)
+        self.base_set_timer(t, tag)
     }
 
     fn migrate(&mut self, req: &RequestId, dst: WorkerRef) -> MigrationId {
-        LegacyCtx::migrate(self, req, dst)
+        self.base_migrate(req, dst)
     }
 
     fn cancel_migration(&mut self, id: MigrationId) {
-        LegacyCtx::cancel_migration(self, id)
+        self.base_cancel_migration(id)
     }
 
     fn evict(&mut self, req: &RequestId) {
-        LegacyCtx::evict(self, req)
+        self.base_evict(req)
     }
 
     fn note(&mut self, n: PolicyNote) {
-        LegacyCtx::note(self, n)
+        self.base_note(n)
     }
 
     fn fail(&mut self, msg: String) {
-        LegacyCtx::fail(self, msg)
+        self.base_fail(msg)
     }
 }

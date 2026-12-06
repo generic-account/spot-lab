@@ -3,7 +3,7 @@
 //! open losses into causes for [`LossPipeline`] (one cause per same-time victim set, packed
 //! width-1 instances included); [`Driver::rt_detect_due`] finishes the causes due now (dead
 //! deferred workers leave the router, what was routed to them fails); the policy hears them
-//! through `legacy_api.rs`.
+//! through `callbacks.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,7 +66,7 @@ pub(crate) struct Settlement {
     /// routed to them.
     pub detecting: Option<(BTreeSet<WorkerId>, Vec<LostAttempt>)>,
     /// Detected causes waiting for dispatch (Phase 5a).
-    pub detected: Vec<DetectedLoss>,
+    pub detected: Vec<(DetectedLoss, Vec<ReplicaLost>)>,
     /// Request-only failures of replica-keyed roles (dispatched as `on_pp_failure`).
     pub request_failures: Vec<(Role, Option<ExecutionKey>, LostAttempt)>,
     /// Each failed execution's "invalidated" event row and head (slot-0) member, until its
@@ -257,10 +257,9 @@ impl Driver {
                     self.rt.role_epochs.get_mut(&l.role).unwrap().0 += 1;
                 }
                 let instance = victim_ids.first().copied();
-                let replica_api = self.replica_api(l.role);
                 for f in &l.kill_failures {
                     let r = &mut self.buf.reqs[f.req_idx];
-                    let at = if replica_api { instance.or(r.instance) } else { r.instance };
+                    let at = instance.or(r.instance);
                     r.recovery.push(RecoveryMark { t: now, kind: "failed", instance: at });
                 }
                 self.settle.failed_members.insert(key, members.clone());
@@ -356,11 +355,9 @@ impl Driver {
 
     /// Phases 1 / 5a: finishes every cause due at `t` (those of `role_filter`, if given). Dead
     /// deferred workers leave the router now; what was routed to them fails into the cause.
-    pub(super) fn rt_detect_due(&mut self, t: Time, instance_keyed_only: bool) -> Result<(), String> {
+    pub(super) fn rt_detect_due(&mut self, t: Time) -> Result<(), String> {
         loop {
-            let next = self.loss.pending.iter().find(|((at, _), d)| {
-                at.0 <= t && (!instance_keyed_only || !self.replica_api(d.role))
-            });
+            let next = self.loss.pending.iter().find(|((at, _), _)| at.0 <= t);
             let Some((&k, _)) = next else { break };
             let det = self.loss.pending.remove(&k).unwrap();
             self.rt_finish_detection(det)?;
@@ -412,38 +409,60 @@ impl Driver {
                 self.tr(|| format!("detect:{}", id.0));
             }
         }
-        self.rt_record_replica_lost(&detected);
-        self.settle.detected.push(detected);
+        let lost = self.rt_replica_lost(&detected);
+        self.settle.detected.push((detected, lost));
         Ok(())
     }
 
-    /// Fills each affected execution's "invalidated" row with its `ReplicaLost` (outputs.v3
-    /// `replica_events.failure`): the cause and the replay list as detection delivers them.
-    fn rt_record_replica_lost(&mut self, d: &DetectedLoss) {
-        for e in &d.executions {
-            let Some((row, head)) = self.settle.invalidated_rows.remove(&e.failed_key) else { continue };
-            let head_lost = head.is_some_and(|h| d.victims.iter().any(|v| v.instance == h));
-            let cause = match (d.victims.is_empty(), d.retirement) {
-                (false, _) => LossCause::PhysicalLoss { victims: d.victims.clone(), head_lost },
-                (true, Some(kind)) => LossCause::Retirement(kind),
-                (true, None) => continue,
-            };
-            let repair = Some(e.successor_key).filter(|&k| {
-                self.rt_current(k) && self.rt.replicas[k.replica.0].state == ReplicaState::Orphaned
-            });
-            let failures = e
-                .failures
-                .iter()
+    /// The `ReplicaLost` of each affected execution of a detected cause (one with
+    /// `failed_execution: None` for a standby-only loss); each also fills its execution's
+    /// "invalidated" row (outputs.v3 `replica_events.failure`).
+    fn rt_replica_lost(&mut self, d: &DetectedLoss) -> Vec<ReplicaLost> {
+        let lost_requests = |d: &Driver, fs: &[LostAttempt]| -> Vec<LostRequest> {
+            fs.iter()
                 .map(|f| LostRequest {
                     req_idx: f.req_idx,
                     id: f.id.clone(),
                     attempt: f.attempt,
-                    instance: self.buf.reqs[f.req_idx].instance,
+                    instance: d.buf.reqs[f.req_idx].instance,
                     reason: f.reason,
                     failed_at: f.failed_at,
                 })
-                .collect();
-            self.rt.events[row].failure = Some(ReplicaLost {
+                .collect()
+        };
+        let cause_of = |head_lost: bool| match (d.victims.is_empty(), d.retirement) {
+            (false, _) => Some(LossCause::PhysicalLoss { victims: d.victims.clone(), head_lost }),
+            (true, Some(kind)) => Some(LossCause::Retirement(kind)),
+            (true, None) => None,
+        };
+        let mut out = Vec::new();
+        if d.executions.is_empty() {
+            if let Some(cause) = cause_of(false) {
+                out.push(ReplicaLost {
+                    role: d.role,
+                    failed_execution: None,
+                    expected_repair: None,
+                    cause,
+                    failures: lost_requests(self, &d.unattributed),
+                    lead_zero: d.lead_zero,
+                    occurred_at: d.occurred_at,
+                    detect_at: d.detect_at,
+                });
+            }
+            return out;
+        }
+        for (n, e) in d.executions.iter().enumerate() {
+            let row = self.settle.invalidated_rows.remove(&e.failed_key);
+            let head_lost = row.and_then(|r| r.1).is_some_and(|h| d.victims.iter().any(|v| v.instance == h));
+            let Some(cause) = cause_of(head_lost) else { continue };
+            let repair = Some(e.successor_key).filter(|&k| {
+                self.rt_current(k) && self.rt.replicas[k.replica.0].state == ReplicaState::Orphaned
+            });
+            let mut failures = lost_requests(self, &e.failures);
+            if n == 0 {
+                failures.extend(lost_requests(self, &d.unattributed));
+            }
+            let lost = ReplicaLost {
                 role: d.role,
                 failed_execution: Some(e.failed_key),
                 expected_repair: repair,
@@ -452,14 +471,19 @@ impl Driver {
                 lead_zero: d.lead_zero,
                 occurred_at: d.occurred_at,
                 detect_at: d.detect_at,
-            });
+            };
+            if let Some((row, _)) = row {
+                self.rt.events[row].failure = Some(lost.clone());
+            }
+            out.push(lost);
         }
+        out
     }
 
     /// Phase 5a: pending action outcomes, then every cause due now, reach the policy.
     pub(super) fn loss_dispatch(&mut self) -> Result<(), String> {
         self.pp_dispatch_actions()?;
-        self.rt_detect_due(self.now, false)?;
-        self.dispatch_detected(false)
+        self.rt_detect_due(self.now)?;
+        self.dispatch_detected()
     }
 }

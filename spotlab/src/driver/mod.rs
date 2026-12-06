@@ -52,7 +52,7 @@ pub mod doubles;
 pub mod instances;
 pub mod observe;
 pub mod outputs;
-mod legacy_api;
+mod callbacks;
 pub mod readout;
 mod passes;
 mod pp_trace;
@@ -82,7 +82,7 @@ use spotlab_core::{
     Peek, PoolEvent, PoolKey, PpPhysicalLossKind, ProviderModel,
     ReplicaId, ReplicaMember, ReplicaState, RequestId, Role, SessionSource, Time, Timeline, VictimModel, WindowOutcome, WorkerRef,
 };
-use spotlab_core::legacy::{RecoveryPolicy, ReplicaView};
+use spotlab_core::RecoveryPolicy;
 use spotlab_core::{PolicyNote, RebalanceTransition};
 use sha2::{Digest, Sha256};
 
@@ -355,8 +355,6 @@ enum Ext {
     Timer { tag: u64, subject: Option<InstanceId> },
     /// A scheduled NIC capacity change (burst end), §8.2 step 4.
     NicCap { edges: Vec<usize>, bytes_per_s: f64 },
-    /// A tracked drain completed (availability.md §3.5.4): `on_drained` at step 6a.
-    Drained(InstanceId),
     /// A refused member launch retries (its slot's token).
     Retry(MemberKey, u64),
 }
@@ -365,8 +363,6 @@ const C_KILL: u8 = 0;
 const C_STAGE: u8 = 1;
 const C_TIMER: u8 = 2;
 const C_NIC: u8 = 3;
-/// Appended (availability.md §3.5.4): legacy class values and keys are unchanged.
-const C_DRAINED: u8 = 4;
 const C_RETRY: u8 = 5;
 
 /// Per-pool window outcome indices of `Driver::window_outcomes`.
@@ -510,12 +506,6 @@ pub struct Driver {
     pub(crate) window_outcomes: BTreeMap<PoolKey, Vec<(Time, u8)>>,
     /// `summary.event_stream`: SHA-256 of the consumed events with t < t_end, and their count.
     pub(crate) digest: Option<(Sha256, u64)>,
-    /// The policy tracks drains (`RecoveryPolicy::wants_drained`).
-    wants_drained: bool,
-    /// Instances whose drain-complete wake was pushed (at most once per instance).
-    drain_woken: BTreeSet<InstanceId>,
-    /// Woken, not yet dispatched to `on_drained`.
-    drain_queued: BTreeSet<InstanceId>,
     /// N_target(R): active instances of each role in the warm-start fleet.
     pub(crate) n_target: BTreeMap<Role, u32>,
     /// `summary.fleet_mix` rebalance counts, per role, from the policy's notes.
@@ -622,9 +612,6 @@ impl Driver {
             window_refusals: BTreeMap::new(),
             window_outcomes: BTreeMap::new(),
             digest: None,
-            wants_drained: false,
-            drain_woken: BTreeSet::new(),
-            drain_queued: BTreeSet::new(),
             n_target: BTreeMap::new(),
             rebalance_counts: BTreeMap::new(),
             rt: ReplicaRuntime::default(),
@@ -632,12 +619,20 @@ impl Driver {
             loss: loss::LossPipeline::default(),
             settle: settle::Settlement::default(),
         };
-        d.wants_drained = d.policy.as_ref().is_some_and(|p| p.wants_drained());
         if d.p.avail_out.event_digest {
             d.digest = Some((Sha256::new(), 0));
         }
+        // OPF role targets count replicas (k per packed width-1 instance; W instances per
+        // replica of a width-W role).
+        let mut members: BTreeMap<Role, u32> = BTreeMap::new();
         for f in init.fleet.iter().filter(|f| !f.standby) {
-            *d.n_target.entry(f.role).or_default() += 1;
+            *members.entry(f.role).or_default() += 1;
+        }
+        for (role, n) in members {
+            let spec = d.role_spec(role).ok_or_else(|| format!("fleet role {role} not configured"))?;
+            let width = spec.pp.as_ref().map_or(1, |pp| pp.stages.len().max(1)) as u32;
+            let k = if width == 1 { spec.replicas_per_instance as u32 } else { 1 };
+            d.n_target.insert(role, n / width * k);
         }
         if let Some(p) = d.policy.as_mut() {
             p.set_role_targets(&d.n_target);
@@ -1053,9 +1048,7 @@ impl Driver {
         let t = o.time;
         self.tr(|| format!("engine:{:?}@{t}", o.kind));
         let infos = self.absorb_outcome(o)?;
-        if !infos.is_empty() {
-            self.dispatch(None, |p, c| p.on_failed(c, &infos))?;
-        }
+        self.dispatch_request_failed(infos)?;
         self.flush_mig_reports()
     }
 
@@ -1335,7 +1328,7 @@ impl Driver {
                 .worker
                 .and_then(|w| self.rt.worker_to_exec.get(&w).map(|a| a.role))
                 .or_else(|| self.p.roles.iter().find(|r| r.il_pool == f.pool).map(|r| r.role));
-            let replica_role = role.filter(|&r| self.replica_api(r));
+            let replica_role = role;
             if replica_role.is_some() && !self.loss_accept_failure(i, f.request.submission_attempt) {
                 continue;
             }
@@ -1532,7 +1525,7 @@ impl Driver {
         self.rt.collecting = true;
         // Phase 1 (spec §3.1): detections due at t, in (detect_at, cause) order, before
         // deadline kills: dead deferred workers leave the router.
-        self.rt_detect_due(t, false)?;
+        self.rt_detect_due(t)?;
         // Phase 2a: deadline kills at t (scheduled by notices), sorted by instance id.
         while let Some((k, _)) = self.ext.first_key_value() {
             if k.0 .0 > t || k.1 != C_KILL {
@@ -1574,26 +1567,14 @@ impl Driver {
                 continue;
             }
             let deadline = i.noticed.expect("noticed").1;
-            self.tr(|| format!("on_notice:{}", id.0));
-            self.dispatch(Some(id), |p, c| p.on_notice(c, id, deadline))?;
+            self.dispatch_notice(id, deadline)?;
         }
         self.rt_finish_drains()?;
         self.loss_dispatch()?;
         self.rt_retries(t)?;
-        // Step 6a (availability.md §3.5.4): tracked drains only.
-        if self.wants_drained {
-            self.step_6a(t)?;
-        }
         // Step 6: timers.
         loop {
-            let k = if self.wants_drained {
-                // Tracked path (availability.md §3.5.4): a step-6a callback may have queued a
-                // same-t stage ahead of a due timer; select due timers by class so they still run
-                // before step 7. Same order among timers as the legacy path.
-                self.ext.keys().take_while(|k| k.0 .0 <= t).find(|k| k.1 == C_TIMER).copied()
-            } else {
-                self.ext.first_key_value().map(|(k, _)| *k).filter(|k| k.0 .0 <= t && k.1 == C_TIMER)
-            };
+            let k = self.ext.first_key_value().map(|(k, _)| *k).filter(|k| k.0 .0 <= t && k.1 == C_TIMER);
             let Some(k) = k else { break };
             let e = self.ext.remove(&k).unwrap();
             let Ext::Timer { tag, subject } = e else { unreachable!() };
@@ -1752,60 +1733,6 @@ impl Driver {
         Ok(())
     }
 
-    /// Queues the drain-complete wake of `id` at now (at most once per instance).
-    fn queue_drained(&mut self, id: InstanceId) {
-        if self.drain_woken.insert(id) {
-            self.drain_queued.insert(id);
-            let now = self.now;
-            self.ext_push(now, C_DRAINED, id.0, Ext::Drained(id));
-            self.tr(|| format!("drained:{}", id.0));
-        }
-    }
-
-    /// A tracked drain not yet woken, or woken and not yet dispatched.
-    fn tracked_drain_outstanding(&self) -> bool {
-        !self.drain_queued.is_empty()
-            || self.insts.values().any(|i| {
-                i.alive() && i.draining_since.is_some() && !self.drain_woken.contains(&i.id())
-            })
-    }
-
-    /// availability.md §3.5.4: the engine barrier, then the `on_drained` batch at t.
-    fn step_6a(&mut self, t: Time) -> Result<(), String> {
-        if self.tracked_drain_outstanding() {
-            while self.engine.next_queued_event_time() == Some(t) {
-                let o = self.engine_step()?;
-                self.now = spotlab_core::max_time(self.now, o.time);
-                self.dispatch_engine(o)?;
-            }
-        }
-        // Extract by class first: the batch is every wake due by t, removed before any callback.
-        let keys: Vec<_> = self
-            .ext
-            .keys()
-            .take_while(|k| k.0 .0 <= t)
-            .filter(|k| k.1 == C_DRAINED)
-            .copied()
-            .collect();
-        let mut batch = Vec::with_capacity(keys.len());
-        for k in keys {
-            let Some(Ext::Drained(id)) = self.ext.remove(&k) else { unreachable!() };
-            batch.push(id);
-        }
-        batch.sort();
-        batch.dedup();
-        for id in batch {
-            // Stale wakes (ended, no longer queued, already dispatched) are consumed silently.
-            let live = self.insts.get(&id).is_some_and(|i| i.alive() && i.draining_since.is_some());
-            if !self.drain_queued.remove(&id) || !live {
-                continue;
-            }
-            self.tr(|| format!("on_drained:{}", id.0));
-            self.dispatch(Some(id), |p, c| p.on_drained(c, id))?;
-        }
-        Ok(())
-    }
-
     /// Records a policy note's effect on `summary.fleet_mix` (counts, rebalance ownership).
     fn absorb_note(&mut self, n: &PolicyNote) {
         let PolicyNote::Rebalance { od, spot, transition, .. } = n else { return };
@@ -1875,8 +1802,7 @@ impl Driver {
         ready.sort();
         for id in ready {
             if self.insts[&id].alive() {
-                self.tr(|| format!("on_ready:{}", id.0));
-                self.dispatch(Some(id), |p, c| p.on_ready(c, id))?;
+                self.dispatch_standby_ready(id)?;
             }
         }
         Ok(())
@@ -2200,7 +2126,7 @@ impl Driver {
     /// `kill_workers` / `terminate` among them.
     fn dispatch<F>(&mut self, subject: Option<InstanceId>, f: F) -> Result<(), String>
     where
-        F: FnOnce(&mut dyn RecoveryPolicy, &mut dyn spotlab_core::legacy::Ctx),
+        F: FnOnce(&mut dyn RecoveryPolicy, &mut dyn spotlab_core::Ctx),
     {
         let mut f = Some(f);
         self.dispatch_dyn(subject, &mut |p, c| (f.take().expect("called once"))(p, c))
@@ -2209,7 +2135,7 @@ impl Driver {
     fn dispatch_dyn(
         &mut self,
         subject: Option<InstanceId>,
-        f: &mut dyn FnMut(&mut dyn RecoveryPolicy, &mut dyn spotlab_core::legacy::Ctx),
+        f: &mut dyn FnMut(&mut dyn RecoveryPolicy, &mut dyn spotlab_core::Ctx),
     ) -> Result<(), String> {
         let mut policy = self.policy.take().expect("policy re-entered");
         let pname = policy.name();
@@ -2236,19 +2162,14 @@ impl Driver {
         let ev = self.cause_of(subject).1;
         for a in &actions {
             let (action, n) = match a {
-                Action::Drain(_) => ("drain", None),
-                Action::KillWorkers(_) => ("kill_workers", None),
                 Action::Terminate(_) => ("terminate", None),
                 Action::Launch(_) => ("launch", None),
-                Action::Promote(_) => ("promote", None),
                 Action::Resubmit(v, _) => ("resubmit", Some(v.len() as u64)),
                 Action::Drop(v) => ("drop", Some(v.len() as u64)),
                 Action::Timer(..) => ("timer", None),
                 Action::Migrate { .. } => ("migrate", None),
                 Action::CancelMigration(_) => ("cancel_migration", None),
                 Action::Evict(_) => ("evict", None),
-                Action::ReconfigurePp(..) => ("reconfigure_pp", None),
-                Action::AssignPpStandby(..) => ("assign_pp_standby", None),
                 Action::Reconfigure(..) => ("reconfigure", None),
                 Action::DrainReplica(_) => ("drain_replica", None),
                 Action::KillReplica(_) => ("kill_workers", None),
@@ -2268,11 +2189,11 @@ impl Driver {
         }
         self.apply(actions, subject)?;
         if !self.rt.collecting {
-            // Spec §3.1 Phase 5: a kill or terminate settles now; instance-keyed roles hear
-            // its failures at once (replica-keyed roles at the next detection phase).
+            // Spec §3.1 Phase 5: a kill or terminate settles now and, unless hidden, reaches
+            // the policy at once.
             self.rt_settle_losses();
-            self.rt_detect_due(self.now, true)?;
-            self.dispatch_detected(true)?;
+            self.rt_detect_due(self.now)?;
+            self.dispatch_detected()?;
             self.pp_dispatch_actions()?;
         }
         // IL patch 8: refusals (and kill reports' migration aborts) at the same t.
@@ -2438,30 +2359,19 @@ impl Driver {
         let now = self.now;
         for a in actions {
             match a {
-                Action::Drain(id) => self.legacy_drain(id)?,
-                Action::KillWorkers(id) => self.legacy_kill_workers(id)?,
                 Action::Terminate(id) => {
                     if !self.insts[&id].alive() {
                         continue;
                     }
                     self.end_instance(id, EndKind::UserTerminate)?;
                 }
-                Action::Launch(l) => self.legacy_launch(l, subject)?,
-                Action::ReconfigurePp(id, plan) => {
-                    let result = self.apply_pp_plan(id, plan, None, subject)?;
-                    self.rt.action_results.push_back((id, result));
-                }
+                Action::Launch(l) => self.apply_launch(l, subject)?,
                 Action::Reconfigure(id, plan, launches) => {
                     let result = self.apply_pp_plan(id, plan, Some(launches), subject)?;
                     self.rt.action_results.push_back((id, result));
                 }
                 Action::DrainReplica(key) => self.rt_drain_replica(key)?,
                 Action::KillReplica(key) => self.rt_kill_execution(key)?,
-                Action::AssignPpStandby(id, assignment) => {
-                    let result = self.apply_pp_standby(id, assignment);
-                    self.rt.action_results.push_back((id, result));
-                }
-                Action::Promote(id) => self.legacy_promote(id, subject)?,
                 Action::Resubmit(idxs, at) => {
                     let at = spotlab_core::max_time(at, now);
                     for i in idxs {

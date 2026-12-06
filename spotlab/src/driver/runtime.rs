@@ -6,11 +6,11 @@
 //! attach -> activation at the start fence`. Physical boot, execution readiness and replay have
 //! separate owners so a loss can invalidate each without advancing the others. Loss and
 //! detection bookkeeping lives in `detect.rs`; the callbacks a role hears are chosen in
-//! `legacy_api.rs`.
+//! `callbacks.rs`.
 
 use spotlab_core::{
     Cutover, ExecutionKey, LaunchOutcome, LayoutId, PlanScope, PpActionError, PpActionId, PpActionOutcome,
-    PpPlan, PpReplicaView, PpRetirement, PpStandbyAssignment, ReplicaTarget, RoleEpoch, SlotOccupancy,
+    PpPlan, PpRetirement, ReplicaTarget, RoleEpoch, SlotOccupancy,
     SlotTarget,
 };
 
@@ -165,9 +165,6 @@ impl Driver {
                 return Err(format!("invalid detect_s for {}", spec.role));
             }
             let layouts = if let Some(pp) = &spec.pp {
-                if !self.policy.as_ref().unwrap().supports_pp(spec.role) {
-                    return Err(format!("policy does not support PP role {}", spec.role));
-                }
                 if spec.replicas_per_instance != 1
                     || pp.stages.is_empty()
                     || pp.gpus_per_member == 0
@@ -421,78 +418,30 @@ impl Driver {
         self.obs_register(ids[0], &[worker.0]);
         self.rt_event(key, "attached", Some(worker), ids);
     }
-
-    pub(super) fn pp_view(&self, id: ReplicaId) -> Option<PpReplicaView> {
+    /// Slot occupancy of replica `id` (spec §2(f)): attached members, pending launches and
+    /// reservations, vacant slots.
+    fn rt_slots(&self, id: ReplicaId) -> Option<Vec<SlotOccupancy>> {
         let r = self.rt.replicas.get(id.0)?;
-        let view = r.view();
         let gpus = self.rt.layout(r.role, r.layout).map_or(0, |l| l.gpus_per_member);
-        let slots = r
-            .slots
-            .iter()
-            .enumerate()
-            .map(|(slot, s)| {
-                if let Some(instance) = s.occupant {
-                    if s.attached {
-                        SlotOccupancy::Attached(ReplicaMember { instance, gpu_slots: (0..gpus).collect() })
+        Some(
+            r.slots
+                .iter()
+                .enumerate()
+                .map(|(slot, s)| {
+                    if let Some(instance) = s.occupant {
+                        if s.attached {
+                            SlotOccupancy::Attached(ReplicaMember { instance, gpu_slots: (0..gpus).collect() })
+                        } else {
+                            SlotOccupancy::PendingLaunch(instance)
+                        }
+                    } else if r.state == ReplicaState::Serving && s.launch_req.is_none() {
+                        r.members.get(slot).cloned().map_or(SlotOccupancy::Vacant, SlotOccupancy::Attached)
                     } else {
-                        SlotOccupancy::PendingLaunch(instance)
+                        SlotOccupancy::Vacant
                     }
-                } else if view.state == ReplicaState::Serving && s.launch_req.is_none() {
-                    view.members.get(slot).cloned().map_or(SlotOccupancy::Vacant, SlotOccupancy::Attached)
-                } else {
-                    SlotOccupancy::Vacant
-                }
-            })
-            .collect();
-        Some(PpReplicaView {
-            view,
-            role: r.role,
-            layout: r.layout,
-            market: r.market,
-            instance_type: self.role_spec(r.role).unwrap().instance_type.clone(),
-            slots,
-        })
-    }
-
-    /// The last attachment of `replica` that had `id` as a member, as an orphaned view.
-    pub(super) fn rt_historical_view(&self, replica: ReplicaId, id: InstanceId) -> Option<ReplicaView> {
-        self.rt
-            .worker_to_exec
-            .values()
-            .rev()
-            .find(|s| s.key.replica == replica && s.members.iter().any(|m| m.instance == id))
-            .map(|s| ReplicaView {
-                id: replica,
-                generation: s.key.generation,
-                state: ReplicaState::Orphaned,
-                members: s.members.clone(),
-            })
-    }
-
-    /// Every replica that ever had `inst` as a member, `ReplicaId` order: its current view if
-    /// `inst` is still a member, else its last attachment on `inst` (orphaned).
-    pub(super) fn rt_instance_replicas(&self, inst: InstanceId) -> Vec<ReplicaView> {
-        if !self.insts.contains_key(&inst) {
-            return Vec::new();
-        }
-        let ids: BTreeSet<ReplicaId> = self
-            .rt
-            .worker_to_exec
-            .values()
-            .filter(|a| a.members.iter().any(|m| m.instance == inst))
-            .map(|a| a.key.replica)
-            .chain(self.rt.member_to_execs.get(&inst).into_iter().flatten().map(|k| k.replica))
-            .collect();
-        ids.into_iter()
-            .filter_map(|id| {
-                let r = &self.rt.replicas[id.0];
-                if r.members.iter().any(|m| m.instance == inst) {
-                    Some(r.view())
-                } else {
-                    self.rt_historical_view(id, inst)
-                }
-            })
-            .collect()
+                })
+                .collect(),
+        )
     }
 
     /// The memory-graph endpoint of `id` for policy flows: the GPU of its width-1 replica's
@@ -573,9 +522,6 @@ impl Driver {
     /// seats; `PromoteStandby`). Without it, the legacy PP-only rules.
     fn validate_pp_plan(&self, plan: &PpPlan, revision: Option<u64>, v3: bool) -> Result<Market, PpActionError> {
         use PpActionError::*;
-        if !v3 && !self.replica_api(plan.role) {
-            return Err(Unsupported);
-        }
         if let PlanScope::RoleWide { expected, .. } = &plan.scope {
             // Role-wide plans go through `apply_pp_rolewide` (pp_spotserve only).
             return Err(if *expected != self.rt.role_epochs[&plan.role] { StaleRoleEpoch } else { Unsupported });
@@ -865,41 +811,6 @@ impl Driver {
         Ok(PpActionOutcome::Applied { keys: vec![key], transaction: None })
     }
 
-    pub(super) fn apply_pp_standby(&mut self, id: PpActionId, assignment: PpStandbyAssignment) -> PpActionOutcome {
-        use PpActionError::*;
-        let revision = self.rt.action_revision.remove(&id).flatten();
-        let PpStandbyAssignment { execution, slot, instance } = assignment;
-        if let Err(err) = self.rt_action_current(execution, revision) {
-            return PpActionOutcome::Rejected(err);
-        }
-        let r = self.replica(execution);
-        if !self.insts.get(&instance).is_some_and(|i| {
-            i.standby
-                && i.booted
-                && i.role == r.role
-                && i.phys.market == r.market
-                && self.rt_available(instance)
-                && !i.phys.weights_resident
-        }) || slot >= r.slots.len()
-        {
-            return PpActionOutcome::Rejected(InvalidPlan);
-        }
-        if !self.rt.reserved(instance).is_empty()
-            || self.rt.member_to_execs.contains_key(&instance)
-            || r.slots[slot].occupant.is_some()
-            || (!r.authorized && !r.draining)
-            || (r.state == ReplicaState::Serving
-                && r.members.get(slot).is_some_and(|m| self.rt_available(m.instance)))
-        {
-            return PpActionOutcome::Rejected(Conflict);
-        }
-        self.replica_mut(execution).revision += 1;
-        let key = MemberKey { execution, slot };
-        self.rt_reserve(key, instance);
-        self.rt_install_member(key, instance);
-        PpActionOutcome::Applied { keys: vec![execution], transaction: None }
-    }
-
     /// A plan rejected after its launches were reserved at the call: their slots are freed.
     fn rt_drop_plan_launches(&mut self, pre: Option<Vec<PlanLaunch>>) {
         for l in pre.into_iter().flatten().filter_map(|l| l.launch) {
@@ -936,7 +847,7 @@ impl Driver {
 
     /// The spec §2(f) view of replica `id` (real state; `ControllerView` masks it).
     pub(super) fn rt_replica_view(&self, id: ReplicaId) -> Option<spotlab_core::ReplicaView> {
-        let v = self.pp_view(id)?;
+        let slots = self.rt_slots(id)?;
         let r = &self.rt.replicas[id.0];
         let workers = match (r.state, r.worker) {
             (ReplicaState::Serving, Some(w)) if self.engine.worker_state(w).is_some() => vec![WorkerRef(w.0)],
@@ -944,16 +855,16 @@ impl Driver {
         };
         Some(spotlab_core::ReplicaView {
             key: r.key(),
-            role: v.role,
-            layout: v.layout,
-            market: v.market,
-            instance_type: v.instance_type,
+            role: r.role,
+            layout: r.layout,
+            market: r.market,
+            instance_type: self.role_spec(r.role).unwrap().instance_type.clone(),
             state: r.state,
-            members: v.slots.iter().filter_map(|s| match s {
+            members: slots.iter().filter_map(|s| match s {
                 SlotOccupancy::Attached(m) => Some(m.clone()),
                 _ => None,
             }).collect(),
-            slots: v.slots,
+            slots,
             workers,
             draining_since: r.draining_since,
         })
@@ -1014,25 +925,6 @@ impl Driver {
             if v.is_empty() {
                 self.rt.reservations.remove(&instance);
             }
-        }
-    }
-
-    /// Binds `k` new width-1 replicas of the planned layout to `instance`'s GPU slices (a
-    /// launched or promoted instance of a packed width-1 role), authorized to start.
-    pub(super) fn rt_bind_packed(&mut self, instance: InstanceId, init_s: Option<f64>) {
-        let (role, market) = (self.insts[&instance].role, self.insts[&instance].phys.market);
-        let k = self.role_spec(role).unwrap().replicas_per_instance;
-        let layout = self.rt.planned(role).id;
-        for _ in 0..k {
-            let key = self.rt_new_replica(role, market, layout);
-            let r = self.replica_mut(key);
-            r.state = ReplicaState::Reconfiguring;
-            r.authorized = true;
-            r.init_s_override = init_s;
-            let member = MemberKey { execution: key, slot: 0 };
-            self.rt_reserve(member, instance);
-            self.rt_event(key, "planned", None, vec![instance]);
-            self.rt_install_member(member, instance);
         }
     }
 
@@ -1199,7 +1091,7 @@ impl Driver {
         inst.set_state(self.now, LifecycleState::Standby);
         inst.ready_s = Some(self.now);
         self.event("ready_join", Some(id), None, json!({ "standby": true }));
-        self.hears_standby_ready(id).then_some(id)
+        Some(id)
     }
 
     fn rt_deserialized(&mut self, key: MemberKey, id: InstanceId) {
@@ -1465,7 +1357,8 @@ impl Driver {
         let ids = self.rt_publish(key, worker)?;
         self.rt.role_epochs.get_mut(&role).unwrap().0 += 1;
         self.submit_pending()?;
-        self.dispatch_replica_ready(key, &ids)
+        let _ = ids;
+        self.dispatch_replica_ready(key)
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1644,22 +1537,6 @@ impl Driver {
         Ok(())
     }
 
-    /// A policy `kill_workers(id)`: every execution on `id` retires; the instance stays up.
-    pub(super) fn rt_kill_workers(&mut self, id: InstanceId) -> Result<(), String> {
-        let keys = self.rt_execs_on(id);
-        for key in &keys {
-            self.rt_invalidate(*key, Some(PpRetirement::PolicyKillWorkers))?;
-        }
-        let now = self.now;
-        let i = self.insts.get_mut(&id).unwrap();
-        i.set_state(now, LifecycleState::WorkersKilled);
-        i.gen += 1;
-        let ev = i.cause_event_id;
-        self.event("kill_workers", Some(id), ev, json!({ "workers": keys.len() }));
-        self.tr(|| format!("kill_workers:{}", id.0));
-        Ok(())
-    }
-
     /// Whether `id`'s provider kill came with no notice lead.
     pub(super) fn zero_lead(&self, id: InstanceId) -> bool {
         self.insts[&id].noticed.is_some_and(|(at, deadline)| deadline <= at)
@@ -1682,7 +1559,7 @@ impl Driver {
             return Ok(());
         }
         let prev_state = self.replica(key).state;
-        let prev_slots = self.pp_view(key.replica).map(|v| v.slots).unwrap_or_default();
+        let prev_slots = self.rt_slots(key.replica).unwrap_or_default();
         let r = self.replica_mut(key);
         let (role, worker, authorized) = (r.role, r.worker.take(), r.authorized);
         r.authorized = false;
@@ -1750,7 +1627,6 @@ impl Driver {
             !keys.is_empty()
         });
         let r = self.replica(failed);
-        let role = r.role;
         let occupants: Vec<_> = r
             .slots
             .iter()
@@ -1771,10 +1647,6 @@ impl Driver {
             self.rt_unreserve(id, |m| m.execution == failed);
         }
         self.replica_mut(failed).slots.fill(MemberSlot::default());
-        if !self.replica_api(role) {
-            // Instance-keyed roles replace instances, never reuse a stopped execution.
-            return;
-        }
         for (slot, id) in occupants.into_iter().enumerate() {
             if let Some(id) = id {
                 self.rt_reserve(MemberKey { execution: successor, slot }, id);
@@ -1807,7 +1679,7 @@ impl Driver {
         }
         self.rt.dispatching_actions = true;
         while let Some((id, result)) = self.rt.action_results.pop_front() {
-            self.dispatch(None, |policy, ctx| policy.on_pp_action(ctx, id, &result))?;
+            self.dispatch(None, |policy, ctx| policy.on_action(ctx, id, &result))?;
         }
         self.rt.dispatching_actions = false;
         Ok(())

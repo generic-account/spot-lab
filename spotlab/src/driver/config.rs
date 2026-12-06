@@ -2223,12 +2223,8 @@ impl RunConfig {
                     "role {role}: overlap_schedule = true is not supported for configured PP roles"
                 ));
             }
-            if pp && (!crate::policy::supports_pp(name) || r.dp_attention || self.roles.get(&role.to_string()).is_some_and(|r| r.spec.is_some())
-                )
-            {
-                return Err(format!(
-                    "role {role}: PP requires vllm_restart, pp_shrink_restart or pp_spotserve, without DP-attention or speculation"
-                ));
+            if pp && (r.dp_attention || self.roles.get(&role.to_string()).is_some_and(|r| r.spec.is_some())) {
+                return Err(format!("role {role}: PP runs without DP-attention or speculation"));
             }
             if !(0.0..=1.0).contains(&r.spot_fraction) {
                 return Err("spot_fraction must lie in [0, 1]".into());
