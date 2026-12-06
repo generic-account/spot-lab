@@ -139,6 +139,39 @@ def saturated_rate(b: float, T_b: float, P: int, fracs: Optional[Sequence[float]
     return b / max(t + ks * x for t, ks in zip(taus, k))
 
 
+def pipeline_batches(b_mean: float, b_max: float, P: int) -> List[float]:
+    """The P in-flight batches of a saturated interval from its ts_replica ``batch_mean`` /
+    ``batch_max``: one at the largest batch seen, the other P - 1 sharing the remaining
+    P·b_mean - b_max rows (all equal when b_max is missing or P = 1)."""
+    if P <= 1 or not (b_max == b_max) or b_max <= b_mean:
+        return [b_mean] * max(P, 1)
+    rest = max(P * b_mean - b_max, 0.0) / (P - 1)
+    return [b_max] + [rest] * (P - 1)
+
+
+def saturated_rate_batches(bs: Sequence[float], T: callable, P: int, x: Optional[callable] = None,
+                           split=None) -> float:
+    """Decode tokens/s of P in-flight batches of unequal rows ``bs`` (one round = each batch
+    passes once). Two bounds on the round: each stage serves every batch once under the stage-hold
+    rule, Σ_k (τ_s(b_k) + k_s·x(b_k)); and a batch cannot re-enter stage 0 before it retires,
+    T(b_k) + (P - 1)·x(b_k) for every k (sync V1 runner: the next pass of a request needs its
+    sampled token). Rate = Σ b_k / max of both. With equal batches and k_s·x below the stage period
+    this reduces to `saturated_rate`; with unequal batches straddling a step in T (CUDA-graph
+    capture limit), the dependency bound of the larger batch binds."""
+    x = x or (lambda b: 0.0)
+    P = len(bs)
+    k = [(1 if s > 0 else 0) + (1 if s < P - 1 else 0) for s in range(P)]
+    stage = [0.0] * P
+    dep = 0.0
+    for b in bs:
+        Tb, xb = T(b), x(b)
+        taus = stage_times(Tb, *split) if split is not None else [fr * Tb for fr in stage_fracs(P)]
+        for s in range(P):
+            stage[s] += taus[s] + k[s] * xb
+        dep = max(dep, Tb + (P - 1) * xb)
+    return sum(bs) / max(max(stage), dep)
+
+
 def load_rate_gbps(per_client_gbps: float, deser_gbps_per_gpu: float, tp: int, deser_gbps: float,
                    nic_gbps: float, single_flow_gbps: float = math.inf, streams: int = 1) -> float:
     """Streaming loader rate of one member: min(per-client, single-flow × streams, deser, NIC)
@@ -168,31 +201,49 @@ def check_lone(req: pd.DataFrame, pred: Dict[str, float], tol: float = LONE_TOL,
             "pass": bool(len(r) > 0 and all(abs(v) <= tol for v in rel.values())), "timing_label": label}
 
 
-def steady_intervals(ts: pd.DataFrame, min_waiting: int = 1) -> pd.DataFrame:
+def steady_intervals(ts: pd.DataFrame, min_waiting: int = 1, decode_only: bool = False) -> pd.DataFrame:
     """ts_replica rows of a saturated steady state: serving, passes started, a non-empty waiting
-    queue (backlog), dropping the first and last such interval (ramp / drain edges)."""
+    queue (backlog), dropping the first and last such interval (ramp / drain edges).
+    ``decode_only`` then keeps only intervals with no prefill tokens (the decode bound does not
+    price the cohort-transition prefill bursts)."""
     s = ts[(ts["iters"] > 0) & (ts["waiting"].fillna(0) >= min_waiting) & ts["batch_mean"].notna()]
     s = s.sort_values("t_lo")
-    return s.iloc[1:-1] if len(s) > 2 else s.iloc[0:0]
+    s = s.iloc[1:-1] if len(s) > 2 else s.iloc[0:0]
+    if decode_only and "prefill_tokens" in s.columns:
+        s = s[s["prefill_tokens"].fillna(0) == 0]
+    return s
 
 
 def check_saturated(ts: pd.DataFrame, tb: dict, P: int, *, ctx: float, fracs: Optional[Sequence[float]] = None,
                     split=None,
-                    hop: Optional[callable] = None, tol: float = SAT_TOL, label: str = "") -> dict:
+                    hop: Optional[callable] = None, tol: float = SAT_TOL, label: str = "",
+                    decode_only: bool = False, batches: bool = False) -> dict:
     """Σ output tokens / Σ interval seconds over the steady intervals vs Σ predicted rate × dt,
     predicted per interval at that interval's mean batch (``batch_mean`` = rows per pass). Passes
     when within ``tol`` and not above the bound by more than ``tol`` (the bound b / τ_max ignores
-    prefill mixing and hop stalls, so the observation should sit at or just below it)."""
-    s = steady_intervals(ts)
+    prefill mixing and hop stalls, so the observation should sit at or just below it).
+    ``decode_only`` keeps pure-decode intervals only; ``batches`` prices each interval as P unequal
+    batches (`pipeline_batches` from ``batch_max``) with `saturated_rate_batches` (big-model shapes;
+    the 70B ladder steps keep the original form)."""
+    s = steady_intervals(ts, decode_only=decode_only)
     if not len(s):
         return {"check": "saturated", "pass": False, "why": "no steady saturated intervals", "timing_label": label}
     dt = (s["t_hi"] - s["t_lo"]).astype(float)
-    pred = np.array([saturated_rate(b, t_decode_s(tb, b, ctx), P, fracs, hop(b) if hop else 0.0, split)
-                     for b in s["batch_mean"].astype(float)])
+    if batches:
+        T = lambda b: t_decode_s(tb, b, ctx)  # noqa: E731
+        bmax = s["batch_max"].astype(float) if "batch_max" in s.columns else s["batch_mean"].astype(float)
+        pred = np.array([saturated_rate_batches(pipeline_batches(bm, bx, P), T, P, hop, split)
+                         for bm, bx in zip(s["batch_mean"].astype(float), bmax)])
+    else:
+        pred = np.array([saturated_rate(b, t_decode_s(tb, b, ctx), P, fracs, hop(b) if hop else 0.0, split)
+                         for b in s["batch_mean"].astype(float)])
     obs_rate = float(s["output_tokens"].astype(float).sum() / dt.sum())
     pred_rate = float((pred * dt).sum() / dt.sum())
     rel = _rel(obs_rate, pred_rate)
-    return {"check": "saturated", "n_intervals": int(len(s)), "batch_mean": float((s["batch_mean"] * dt).sum() / dt.sum()),
+    extra = {"batch_max": float((s["batch_max"].astype(float) * dt).sum() / dt.sum())} \
+        if batches and "batch_max" in s.columns else {}
+    return {"check": "saturated", "n_intervals": int(len(s)), **extra,
+            "batch_mean": float((s["batch_mean"] * dt).sum() / dt.sum()),
             "observed_tok_s": obs_rate, "predicted_tok_s": pred_rate, "rel_err": rel, "tol": tol,
             "pass": bool(abs(rel) <= tol), "timing_label": label}
 
@@ -536,7 +587,8 @@ def big(lone_runs, sat_runs, tables: Dict[str, dict], n_in: int = 1024, lone_ctx
         P, h = I["P"], I["hop"]
         split = run_split(I["manifest"]) if P > 1 else None
         r = check_saturated(O.load_timeseries(row.run_dir, "replica"), I["tb"], P, ctx=sat_ctx, split=split,
-                            hop=(lambda b, h=h: hop_x(h, b)) if h else None, label=I["label"])
+                            hop=(lambda b, h=h: hop_x(h, b)) if h else None, label=I["label"],
+                            decode_only=True, batches=True)
         out.append(dict(r, run_id=row.run_id, shape=I["shape"], spec=I["spec"], P=P,
                         stage_split="per_stage" if split else "equal", feasibility=feasibility(I["cfg"])))
     return out

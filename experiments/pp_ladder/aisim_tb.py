@@ -31,7 +31,9 @@ from pathlib import Path
 PREFILL = [128, 1024]
 DECODE_CTX = [384, 640, 1088]     # sat: mean of 128 + U(0, 512) = 384 (640 is the end-of-life context); lone: 1024 + ~64
 DECODE_B = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 160, 192, 224, 256]
-DECODE_B_BIG = [320, 384, 448, 512, 640, 768, 896, 1024]  # --max-batch > 256
+# --max-batch > 256. 513..576: AISim's dense decode step has a jump between 512 and 513 rows (e.g.
+# Llama-3.1-405B FP8 H100 TP8: 84.9 -> 123.9 ms), which linear interpolation must not smooth over.
+DECODE_B_BIG = [320, 384, 448, 512, 513, 520, 528, 536, 544, 576, 640, 768, 896, 1024]
 
 
 def fpm(prefill: int, n_decode: int, ctx: int) -> dict:
