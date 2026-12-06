@@ -2249,6 +2249,9 @@ impl Driver {
                 Action::Evict(_) => ("evict", None),
                 Action::ReconfigurePp(..) => ("reconfigure_pp", None),
                 Action::AssignPpStandby(..) => ("assign_pp_standby", None),
+                Action::Reconfigure(..) => ("reconfigure", None),
+                Action::DrainReplica(_) => ("drain_replica", None),
+                Action::KillReplica(_) => ("kill_workers", None),
                 // availability.md §3.5.3: notes are not `policy_action` rows.
                 Action::Note(_) => continue,
             };
@@ -2445,9 +2448,15 @@ impl Driver {
                 }
                 Action::Launch(l) => self.legacy_launch(l, subject)?,
                 Action::ReconfigurePp(id, plan) => {
-                    let result = self.apply_pp_plan(id, plan, subject)?;
+                    let result = self.apply_pp_plan(id, plan, None, subject)?;
                     self.rt.action_results.push_back((id, result));
                 }
+                Action::Reconfigure(id, plan, launches) => {
+                    let result = self.apply_pp_plan(id, plan, Some(launches), subject)?;
+                    self.rt.action_results.push_back((id, result));
+                }
+                Action::DrainReplica(key) => self.rt_drain_replica(key)?,
+                Action::KillReplica(key) => self.rt_kill_execution(key)?,
                 Action::AssignPpStandby(id, assignment) => {
                     let result = self.apply_pp_standby(id, assignment);
                     self.rt.action_results.push_back((id, result));

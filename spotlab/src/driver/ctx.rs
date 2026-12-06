@@ -22,6 +22,10 @@ use spotlab_core::{
 use super::buffer::Status;
 use super::Driver;
 
+#[path = "ctx_v3.rs"]
+mod v3;
+pub use v3::PlanLaunch;
+
 /// A launch approved by the availability model.
 #[derive(Clone, Debug)]
 pub struct LaunchAction {
@@ -61,6 +65,12 @@ pub enum Action {
     },
     CancelMigration(MigrationId),
     Evict(RequestId),
+    /// `spotlab_core::Ctx::reconfigure`: the plan and the launches reserved at the call.
+    Reconfigure(spotlab_core::ActionId, spotlab_core::Plan, Vec<PlanLaunch>),
+    /// `spotlab_core::Ctx::drain_replica`.
+    DrainReplica(spotlab_core::ExecutionKey),
+    /// `spotlab_core::Ctx::kill_workers`.
+    KillReplica(spotlab_core::ExecutionKey),
     /// A typed OPF note (availability.md §3.5.3): an `opf_note` row when applied (with
     /// `[outputs] policy_notes`); never a `policy_action` row.
     Note(PolicyNote),

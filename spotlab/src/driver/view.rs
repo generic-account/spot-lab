@@ -35,11 +35,6 @@ use shim::ReplicaView;
 // `origin/conv-wp0`'s `spotlab-core/src/types.rs`); nothing else in `loss.rs`/`view.rs` changes.
 // ======================================================================================
 pub mod shim {
-    use spotlab_core::{
-        ExecutionKey, LayoutId, Market, ReplicaMember, ReplicaState, Role, SlotOccupancy, Time,
-        WorkerRef,
-    };
-
     /// Final name of `PpPhysicalLoss`.
     pub type PhysicalLoss = spotlab_core::PpPhysicalLoss;
     /// Final name of `PpRetirement`.
@@ -52,22 +47,8 @@ pub mod shim {
     /// request-only failures bypass the pipeline, §3.2).
     pub type LossCause = spotlab_core::PpFailureCause;
 
-    /// Spec §2(f) `ReplicaView` (replaces the old `{ id, generation, state, members }`).
-    /// WP0's version derives `Serialize`/`Deserialize`.
-    #[derive(Clone, Debug, PartialEq)]
-    pub struct ReplicaView {
-        pub key: ExecutionKey,
-        pub role: Role,
-        pub layout: LayoutId,
-        pub market: Market,
-        pub instance_type: String,
-        pub state: ReplicaState,
-        pub members: Vec<ReplicaMember>,
-        pub slots: Vec<SlotOccupancy>,
-        /// Leader worker ref(s) if Serving/Draining.
-        pub workers: Vec<WorkerRef>,
-        pub draining_since: Option<Time>,
-    }
+    /// Spec §2(f) `ReplicaView`.
+    pub use spotlab_core::ReplicaView;
 }
 
 /// How a fence (a SpotServe txn's devices, executions and role epoch) stands in the

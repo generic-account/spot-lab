@@ -55,6 +55,7 @@ pub(crate) struct Replica {
     /// A stopped execution authorized to restart by a plan.
     pub authorized: bool,
     pub draining: bool,
+    pub draining_since: Option<Time>,
     /// Distinguishes actions queued together against the same slot plan.
     pub revision: u64,
     /// Coordinated init override (`spotserve_init_s`, a resident promotion's zero init).
@@ -77,6 +78,7 @@ impl Replica {
             worker: None,
             authorized: false,
             draining: false,
+            draining_since: None,
             revision: 0,
             init_s_override: None,
             in_txn: false,

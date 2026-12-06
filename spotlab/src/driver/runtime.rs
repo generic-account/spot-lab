@@ -14,6 +14,7 @@ use spotlab_core::{
     SlotTarget,
 };
 
+use super::ctx::{LaunchAction, PlanLaunch};
 use super::instances::{LayoutSpec, MemberKey, MemberSlot};
 use super::readout::{MemberRow, PipeEnd, ReplicaEventRec, RoleDetectStats, RoleReplicaSummary, RuntimeReadout};
 use super::*;
@@ -558,9 +559,21 @@ impl Driver {
         Ok(())
     }
 
-    fn validate_pp_plan(&self, plan: &PpPlan, revision: Option<u64>) -> Result<Market, PpActionError> {
+    /// The member slots of `id` left for executions other than `key`: `k` for a packed
+    /// width-1 role, else 1 (reservations and installed executions count once each).
+    fn rt_free_seats(&self, id: InstanceId, key: Option<ExecutionKey>, width: usize) -> usize {
+        let k = if width == 1 { self.role_spec(self.insts[&id].role).map_or(1, |s| s.replicas_per_instance) } else { 1 };
+        let mut others: BTreeSet<ExecutionKey> =
+            self.rt.reserved(id).iter().map(|m| m.execution).filter(|e| Some(*e) != key).collect();
+        others.extend(self.rt.member_to_execs.get(&id).into_iter().flatten().filter(|e| Some(**e) != key));
+        (k as usize).saturating_sub(others.len())
+    }
+
+    /// `v3`: a replica-keyed plan of any width (launches reserved at the call; packed width-1
+    /// seats; `PromoteStandby`). Without it, the legacy PP-only rules.
+    fn validate_pp_plan(&self, plan: &PpPlan, revision: Option<u64>, v3: bool) -> Result<Market, PpActionError> {
         use PpActionError::*;
-        if !self.replica_api(plan.role) {
+        if !v3 && !self.replica_api(plan.role) {
             return Err(Unsupported);
         }
         if let PlanScope::RoleWide { expected, .. } = &plan.scope {
@@ -625,7 +638,42 @@ impl Driver {
                     }
                     launch.market
                 }
-                SlotTarget::PromoteStandby(_) => return Err(InvalidPlan),
+                SlotTarget::PromoteStandby(_) if !v3 => return Err(InvalidPlan),
+                SlotTarget::PromoteStandby(id) => {
+                    let inst = self
+                        .insts
+                        .get(id)
+                        .filter(|i| i.role == plan.role && i.standby && i.booted && self.rt_available(*id))
+                        .ok_or(UnavailableTarget)?;
+                    if !used.insert(*id)
+                        || prior.is_some()
+                        || current.is_some_and(|old| self.rt_available(old))
+                        || self.rt_free_seats(*id, existing.map(|(k, _)| k), width) == 0
+                    {
+                        return Err(Conflict);
+                    }
+                    inst.phys.market
+                }
+                SlotTarget::KeepReservation(id) | SlotTarget::Use(id) if v3 && width == 1 => {
+                    // Packed width-1 seats: a live instance of the role with a free seat.
+                    let inst = self
+                        .insts
+                        .get(id)
+                        .filter(|i| i.role == plan.role && !i.standby && self.rt_available(*id))
+                        .ok_or(UnavailableTarget)?;
+                    let key = existing.map(|(k, _)| k);
+                    let ours = key.is_some_and(|k| {
+                        self.rt.reserved(*id).iter().any(|m| m.execution == k)
+                            || self.rt.member_to_execs.get(id).is_some_and(|s| s.contains(&k))
+                    });
+                    if !used.insert(*id)
+                        || prior.is_some_and(|other| other != *id)
+                        || (!ours && self.rt_free_seats(*id, key, width) == 0)
+                    {
+                        return Err(Conflict);
+                    }
+                    inst.phys.market
+                }
                 SlotTarget::KeepReservation(id) | SlotTarget::Use(id) => {
                     let inst = self
                         .insts
@@ -727,19 +775,27 @@ impl Driver {
         &mut self,
         id: PpActionId,
         plan: PpPlan,
+        pre: Option<Vec<PlanLaunch>>,
         subject: Option<InstanceId>,
     ) -> Result<PpActionOutcome, String> {
         if matches!(plan.scope, PlanScope::RoleWide { .. })
             && self.role_spec(plan.role).and_then(|s| s.pp.as_ref()).is_some_and(|p| p.reshard.is_some())
         {
             self.rt.action_revision.remove(&id);
+            self.rt_drop_plan_launches(pre);
             return self.apply_pp_rolewide(plan);
         }
         let revision = self.rt.action_revision.remove(&id).flatten();
-        let market = match self.validate_pp_plan(&plan, revision) {
+        let v3 = pre.is_some();
+        let market = match self.validate_pp_plan(&plan, revision, v3) {
             Ok(market) => market,
-            Err(err) => return Ok(PpActionOutcome::Rejected(err)),
+            Err(err) => {
+                self.rt_drop_plan_launches(pre);
+                return Ok(PpActionOutcome::Rejected(err));
+            }
         };
+        let mut pre: BTreeMap<usize, Option<LaunchAction>> =
+            pre.unwrap_or_default().into_iter().filter(|l| l.replica == 0).map(|l| (l.slot, l.launch)).collect();
         let target = plan.replicas.into_iter().next().unwrap();
         let key = match target.target {
             ReplicaTarget::Existing(key) => key,
@@ -760,11 +816,28 @@ impl Driver {
         for (slot, target) in target.slots.into_iter().enumerate() {
             let member = MemberKey { execution: key, slot };
             match target {
-                SlotTarget::Vacant | SlotTarget::KeepReservation(_) => {}
-                SlotTarget::PromoteStandby(_) => unreachable!("rejected when the plan was validated"),
-                SlotTarget::Use(instance) => {
-                    if stopped || !self.rt.member_to_execs.contains_key(&instance) {
+                SlotTarget::Vacant => {}
+                SlotTarget::KeepReservation(instance) => {
+                    if self.replica(key).slots[slot].occupant != Some(instance) {
+                        // A packed width-1 seat on another replica's replacement.
                         self.rt_reserve(member, instance);
+                        self.rt_install_member(member, instance);
+                    }
+                }
+                SlotTarget::PromoteStandby(instance) => self.rt_promote_into(member, instance, subject),
+                SlotTarget::Use(instance) => {
+                    let installed = self.rt.member_to_execs.get(&instance).is_some_and(|s| s.contains(&key));
+                    if stopped || (v3 && !installed) || (!v3 && !self.rt.member_to_execs.contains_key(&instance)) {
+                        self.rt_reserve(member, instance);
+                    }
+                }
+                SlotTarget::Launch(_) if v3 => {
+                    // Reserved at the call; refused launches leave the slot vacant.
+                    if let Some(Some(l)) = pre.remove(&slot) {
+                        let instance = l.id;
+                        self.rt_reserve(member, instance);
+                        self.apply_launch(l, subject)?;
+                        self.rt_install_member(member, instance);
                     }
                 }
                 SlotTarget::Launch(req) => {
@@ -825,6 +898,103 @@ impl Driver {
         self.rt_reserve(key, instance);
         self.rt_install_member(key, instance);
         PpActionOutcome::Applied { keys: vec![execution], transaction: None }
+    }
+
+    /// A plan rejected after its launches were reserved at the call: their slots are freed.
+    fn rt_drop_plan_launches(&mut self, pre: Option<Vec<PlanLaunch>>) {
+        for l in pre.into_iter().flatten().filter_map(|l| l.launch) {
+            self.slots.free(&l.pool, l.key_ns, l.slot);
+        }
+    }
+
+    /// `SlotTarget::PromoteStandby`: the booted standby becomes an active member (a resident
+    /// standby only waits out the promotion, with no init).
+    fn rt_promote_into(&mut self, member: MemberKey, id: InstanceId, subject: Option<InstanceId>) {
+        let now = self.now;
+        let resident = self.insts[&id].phys.weights_resident;
+        let (cause_inst, cause_ev) = self.cause_of(subject);
+        if self.insts[&id].standby {
+            let i = self.insts.get_mut(&id).unwrap();
+            i.standby = false;
+            i.promote_applied_s = Some(now);
+            i.promote_cause_instance = cause_inst;
+            i.promote_cause_event_id = cause_ev;
+            self.event(
+                "promote",
+                Some(id),
+                cause_ev,
+                json!({ "weights_resident": resident, "cause_instance": cause_inst.map(|c| c.0) }),
+            );
+            self.tr(|| format!("promote:{}", id.0));
+        }
+        if resident && self.replica(member.execution).slots.len() == 1 {
+            self.replica_mut(member.execution).init_s_override = Some(0.0);
+        }
+        self.rt_reserve(member, id);
+        self.rt_install_member(member, id);
+    }
+
+    /// The spec §2(f) view of replica `id` (real state; `ControllerView` masks it).
+    pub(super) fn rt_replica_view(&self, id: ReplicaId) -> Option<spotlab_core::ReplicaView> {
+        let v = self.pp_view(id)?;
+        let r = &self.rt.replicas[id.0];
+        let workers = match (r.state, r.worker) {
+            (ReplicaState::Serving, Some(w)) if self.engine.worker_state(w).is_some() => vec![WorkerRef(w.0)],
+            _ => Vec::new(),
+        };
+        Some(spotlab_core::ReplicaView {
+            key: r.key(),
+            role: v.role,
+            layout: v.layout,
+            market: v.market,
+            instance_type: v.instance_type,
+            state: r.state,
+            members: v.slots.iter().filter_map(|s| match s {
+                SlotOccupancy::Attached(m) => Some(m.clone()),
+                _ => None,
+            }).collect(),
+            slots: v.slots,
+            workers,
+            draining_since: r.draining_since,
+        })
+    }
+
+    /// Replicas whose current execution has a member slot on `inst` (installed or reserved),
+    /// `ReplicaId` order.
+    pub(super) fn rt_replicas_on(&self, inst: InstanceId) -> Vec<ReplicaId> {
+        let ids: BTreeSet<ReplicaId> = self
+            .rt
+            .member_to_execs
+            .get(&inst)
+            .into_iter()
+            .flatten()
+            .copied()
+            .chain(self.rt.reserved(inst).iter().map(|m| m.execution))
+            .filter(|k| self.rt_current(*k))
+            .map(|k| k.replica)
+            .collect();
+        ids.into_iter().collect()
+    }
+
+    /// `Ctx::kill_workers(key)`: the execution retires; its instances stay up.
+    pub(super) fn rt_kill_execution(&mut self, key: ExecutionKey) -> Result<(), String> {
+        if !self.rt_current(key) {
+            return Ok(());
+        }
+        let members: Vec<InstanceId> = self.replica(key).slots.iter().filter_map(|s| s.occupant).collect();
+        self.rt_invalidate(key, Some(PpRetirement::PolicyKillWorkers))?;
+        let now = self.now;
+        for id in members {
+            if self.insts[&id].alive() && self.rt_execs_on(id).is_empty() {
+                let i = self.insts.get_mut(&id).unwrap();
+                i.set_state(now, LifecycleState::WorkersKilled);
+                i.gen += 1;
+                let ev = i.cause_event_id;
+                self.event("kill_workers", Some(id), ev, json!({ "workers": 1 }));
+                self.tr(|| format!("kill_workers:{}", id.0));
+            }
+        }
+        Ok(())
     }
 
     fn rt_reserve(&mut self, key: MemberKey, instance: InstanceId) {
@@ -1367,7 +1537,10 @@ impl Driver {
         if draining {
             return Ok(());
         }
-        self.replica_mut(key).draining = true;
+        let now = self.now;
+        let r = self.replica_mut(key);
+        r.draining = true;
+        r.draining_since = Some(now);
         if matches!(self.engine.worker_state(worker), Some(WorkerState::Active | WorkerState::Starting)) {
             let pool = self.role_spec(role).unwrap().il_pool;
             self.engine.drain_worker(pool, worker)?;
@@ -1514,6 +1687,7 @@ impl Driver {
         let (role, worker, authorized) = (r.role, r.worker.take(), r.authorized);
         r.authorized = false;
         r.draining = false;
+        r.draining_since = None;
         let was_serving = r.state == ReplicaState::Serving;
         let members: Vec<_> = if authorized {
             r.slots.iter().map(|s| s.occupant).collect()

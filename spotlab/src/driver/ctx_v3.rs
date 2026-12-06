@@ -1,0 +1,311 @@
+//! The driver's replica-keyed [`spotlab_core::Ctx`] (convergence spec §2(f), §3.3): every read
+//! goes through [`ControllerView`], so a loss not yet detected stays hidden; actions queue as
+//! for the legacy context and apply after the callback returns. `reconfigure` evaluates launch
+//! availability at the call ([`PlanTicket::launches`]); the plan applies with those launches.
+
+use inference_lab::simulation::WorkerId;
+use spotlab_core::{
+    ActionError, Endpoint, ExecutionKey, InstanceId, InstanceView, LaunchOutcome, LaunchRequest,
+    LayoutId, Market, MigrationId, Plan, PlanScope, PlanTicket, PolicyNote, ReplicaId, ReplicaTarget,
+    ReplicaView, RequestId, RequestProgress, Role, RoleEpoch, RoleTxnId, RunningView, SlotTarget,
+    StageInfo, Time, WorkerRef,
+};
+
+use super::super::view::ControllerView;
+use super::{Action, DriverCtx, LaunchAction};
+use spotlab_core::legacy::Ctx as LegacyCtx;
+
+/// A launch reserved at `reconfigure` time for slot `(replica index, slot)` of the plan.
+#[derive(Clone, Debug)]
+pub struct PlanLaunch {
+    pub replica: usize,
+    pub slot: usize,
+    /// `None`: refused at the call (the slot stays vacant).
+    pub launch: Option<LaunchAction>,
+}
+
+impl DriverCtx<'_> {
+    fn cv(&self) -> ControllerView<'_> {
+        ControllerView::new(&self.d.loss)
+    }
+
+    fn real_replica(&self, id: ReplicaId) -> Option<ReplicaView> {
+        self.d.rt_replica_view(id)
+    }
+
+    fn visible_replica(&self, id: ReplicaId) -> Option<ReplicaView> {
+        self.real_replica(id).map(|v| self.cv().replica_view(v))
+    }
+
+    /// The visible-state checks `reconfigure` answers synchronously (spec §2(f)).
+    fn check_plan_visible(&self, plan: &Plan) -> Result<(), ActionError> {
+        if self.d.role_spec(plan.role).is_none() || plan.replicas.is_empty() {
+            return Err(ActionError::InvalidPlan);
+        }
+        if let PlanScope::RoleWide { expected, .. } = &plan.scope {
+            let real = self.d.rt.role_epochs.get(&plan.role).copied().unwrap_or(RoleEpoch(0));
+            if *expected != self.cv().role_epoch(plan.role, real) {
+                return Err(ActionError::StaleRoleEpoch);
+            }
+        }
+        for r in &plan.replicas {
+            if self.d.rt.layout(plan.role, r.layout).is_none() {
+                return Err(ActionError::InvalidPlan);
+            }
+            if let ReplicaTarget::Existing(key) = r.target {
+                let v = self.visible_replica(key.replica).ok_or(ActionError::InvalidPlan)?;
+                if v.role != plan.role {
+                    return Err(ActionError::InvalidPlan);
+                }
+                if v.key != key {
+                    return Err(ActionError::StaleGeneration);
+                }
+            }
+            for s in &r.slots {
+                if let SlotTarget::Launch(l) = s {
+                    if l.role != plan.role || l.standby || l.weights_resident {
+                        return Err(ActionError::InvalidPlan);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl spotlab_core::Ctx for DriverCtx<'_> {
+    fn now(&self) -> Time {
+        self.d.now
+    }
+
+    fn instances(&self) -> Vec<InstanceView> {
+        let all: Vec<(InstanceView, bool)> = self
+            .d
+            .insts
+            .values()
+            .filter_map(|i| self.view(i.id()).map(|v| (v, i.alive())))
+            .collect();
+        self.cv().visible_instances(all)
+    }
+
+    fn instance(&self, id: InstanceId) -> Option<InstanceView> {
+        self.view(id).map(|v| self.cv().instance_view(v))
+    }
+
+    fn replica(&self, id: ReplicaId) -> Option<ReplicaView> {
+        self.visible_replica(id)
+    }
+
+    fn role_replicas(&self, role: Role) -> Vec<ReplicaView> {
+        let reals: Vec<ReplicaView> = (0..self.d.rt.replicas.len())
+            .filter(|&i| self.d.rt.replicas[i].role == role)
+            .filter_map(|i| self.real_replica(ReplicaId(i)))
+            .collect();
+        self.cv().role_replicas(role, reals)
+    }
+
+    fn instance_replicas(&self, inst: InstanceId) -> Vec<ExecutionKey> {
+        let reals: Vec<ReplicaView> =
+            self.d.rt_replicas_on(inst).into_iter().filter_map(|id| self.real_replica(id)).collect();
+        self.cv().instance_replicas(inst, reals).into_iter().map(|v| v.key).collect()
+    }
+
+    fn role_epoch(&self, role: Role) -> RoleEpoch {
+        let real = self.d.rt.role_epochs.get(&role).copied().unwrap_or(RoleEpoch(0));
+        self.cv().role_epoch(role, real)
+    }
+
+    fn layouts(&self, role: Role) -> Vec<(LayoutId, usize)> {
+        self.d.rt.layouts.get(&role).map_or_else(Vec::new, |v| v.iter().map(|l| (l.id, l.width)).collect())
+    }
+
+    fn layout_stages(&self, role: Role, layout: LayoutId) -> Vec<StageInfo> {
+        self.d.pp_layout_stage_info(role, layout)
+    }
+
+    fn resident_stage(&self, inst: InstanceId) -> Option<(LayoutId, usize)> {
+        self.d.pp_resident_of(inst)
+    }
+
+    fn replica_kv_bytes(&self, id: ReplicaId) -> u64 {
+        if self.cv().hidden_cause_for_replica(id).is_some() {
+            // A masked replica shows its pre-loss state; its contexts are gone for real.
+            return 0;
+        }
+        self.d.pp_replica_context_bytes(id)
+    }
+
+    fn transaction(&self, role: Role) -> Option<RoleTxnId> {
+        self.d.pp_txn_of(role)
+    }
+
+    fn planned_placement(&self, role: Role) -> Vec<((String, Market), usize)> {
+        LegacyCtx::pp_planned_placement(self, role)
+    }
+
+    fn request_progress(&self, r: &RequestId) -> Option<RequestProgress> {
+        LegacyCtx::request_progress(self, r)
+    }
+
+    fn flow_estimate_s(&self, bytes: u64, src: &Endpoint, dst: &Endpoint) -> Option<f64> {
+        LegacyCtx::flow_estimate_s(self, bytes, src, dst)
+    }
+
+    fn migration_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
+        LegacyCtx::migration_estimate_s(self, bytes, src, dst)
+    }
+
+    fn migration_after_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
+        LegacyCtx::migration_after_estimate_s(self, bytes, src, dst)
+    }
+
+    fn migration_after_projection(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<(Time, f64)> {
+        LegacyCtx::migration_after_projection(self, bytes, src, dst)
+    }
+
+    fn migration_copying(&self, req: &RequestId) -> bool {
+        LegacyCtx::migration_copying(self, req)
+    }
+
+    fn handoff_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
+        LegacyCtx::handoff_estimate_s(self, bytes, src, dst)
+    }
+
+    fn workers(&self, id: ReplicaId) -> Vec<WorkerRef> {
+        self.visible_replica(id).map_or_else(Vec::new, |v| v.workers)
+    }
+
+    fn worker_requests(&self, w: WorkerRef) -> Vec<RunningView> {
+        let real = LegacyCtx::worker_requests(self, w);
+        self.cv().worker_requests(w, real)
+    }
+
+    fn worker_free_blocks(&self, w: WorkerRef) -> Option<u64> {
+        let real = LegacyCtx::worker_free_blocks(self, w);
+        let cap = self.d.engine.worker_free_blocks(WorkerId(w.0)).unwrap_or(0);
+        self.cv().worker_free_blocks(w, real, cap)
+    }
+
+    fn worker_free_seq_slots(&self, w: WorkerRef) -> Option<u32> {
+        let real = LegacyCtx::worker_free_seq_slots(self, w);
+        let cap = self.d.engine.worker_free_seq_slots(WorkerId(w.0)).unwrap_or(0);
+        self.cv().worker_free_seq_slots(w, real, cap)
+    }
+
+    fn migration_blocks(&self, req: &RequestId) -> Option<u64> {
+        LegacyCtx::migration_blocks(self, req)
+    }
+
+    fn migration_bytes(&self, req: &RequestId) -> Option<u64> {
+        LegacyCtx::migration_bytes(self, req)
+    }
+
+    fn prefill_estimate_s(&self, tokens: u32, w: WorkerRef) -> Option<f64> {
+        LegacyCtx::prefill_estimate_s(self, tokens, w)
+    }
+
+    fn decode_step_estimate_s(&self, w: WorkerRef) -> Option<f64> {
+        LegacyCtx::decode_step_estimate_s(self, w)
+    }
+
+    fn expected_commits_per_pass(&self, w: WorkerRef) -> Option<f64> {
+        LegacyCtx::expected_commits_per_pass(self, w)
+    }
+
+    fn worker_gpus(&self, w: WorkerRef) -> Option<u32> {
+        LegacyCtx::worker_gpus(self, w)
+    }
+
+    fn kv_bytes_for_tokens(&self, w: WorkerRef, tokens: u32) -> Option<u64> {
+        LegacyCtx::kv_bytes_for_tokens(self, w, tokens)
+    }
+
+    fn oracle_target_output_tokens(&self, req: &RequestId) -> Option<u32> {
+        LegacyCtx::oracle_target_output_tokens(self, req)
+    }
+
+    fn reconfigure(&mut self, plan: Plan) -> Result<PlanTicket, ActionError> {
+        self.check_plan_visible(&plan)?;
+        let mut launches = Vec::new();
+        let mut reserved = Vec::new();
+        for (r, rp) in plan.replicas.iter().enumerate() {
+            for (s, slot) in rp.slots.iter().enumerate() {
+                let SlotTarget::Launch(req) = slot else { continue };
+                let outcome = self.reserve_launch(req.clone());
+                let launch = match outcome {
+                    LaunchOutcome::Unavailable { .. } => None,
+                    _ => match self.actions.pop() {
+                        Some(Action::Launch(l)) => Some(l),
+                        _ => unreachable!("an accepted launch queues its action"),
+                    },
+                };
+                launches.push((r, s, outcome));
+                reserved.push(PlanLaunch { replica: r, slot: s, launch });
+            }
+        }
+        let first = plan.replicas.first().and_then(|p| match p.target {
+            ReplicaTarget::Existing(key) => Some(key),
+            ReplicaTarget::New => None,
+        });
+        let id = self.d.pp_action_id(first);
+        self.actions.push(Action::Reconfigure(id, plan, reserved));
+        Ok(PlanTicket { id, launches })
+    }
+
+    fn launch_standby(&mut self, mut r: LaunchRequest) -> LaunchOutcome {
+        r.standby = true;
+        self.reserve_launch(r)
+    }
+
+    fn drain_replica(&mut self, key: ExecutionKey) {
+        self.actions.push(Action::DrainReplica(key));
+    }
+
+    fn kill_workers(&mut self, key: ExecutionKey) {
+        self.actions.push(Action::KillReplica(key));
+    }
+
+    fn terminate(&mut self, inst: InstanceId) {
+        LegacyCtx::terminate(self, inst)
+    }
+
+    fn resubmit(&mut self, reqs: &[RequestId], at: Time) {
+        LegacyCtx::resubmit(self, reqs, at)
+    }
+
+    fn drop_requests(&mut self, reqs: &[RequestId]) {
+        // Ids still held for an undetected loss are skipped (that loss replays them).
+        let eligible: Vec<RequestId> = reqs
+            .iter()
+            .filter(|req| self.d.buf.index.get(*req).is_none_or(|&i| !self.d.loss_has_hold(i)))
+            .cloned()
+            .collect();
+        if !eligible.is_empty() {
+            LegacyCtx::drop_requests(self, &eligible)
+        }
+    }
+
+    fn set_timer(&mut self, t: Time, tag: u64) {
+        LegacyCtx::set_timer(self, t, tag)
+    }
+
+    fn migrate(&mut self, req: &RequestId, dst: WorkerRef) -> MigrationId {
+        LegacyCtx::migrate(self, req, dst)
+    }
+
+    fn cancel_migration(&mut self, id: MigrationId) {
+        LegacyCtx::cancel_migration(self, id)
+    }
+
+    fn evict(&mut self, req: &RequestId) {
+        LegacyCtx::evict(self, req)
+    }
+
+    fn note(&mut self, n: PolicyNote) {
+        LegacyCtx::note(self, n)
+    }
+
+    fn fail(&mut self, msg: String) {
+        LegacyCtx::fail(self, msg)
+    }
+}
