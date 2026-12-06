@@ -19,6 +19,12 @@ src=$BURST_DATA/spotlab-validation
 work=${VALIDATION_WORK:-/tmp/validation-recheck}
 njobs=${VALIDATION_JOBS:-6}
 cases=${VALIDATION_CASES:-$src/cases.tsv}   # a subset file, for smoke tests
+il_kind=${VALIDATION_IL_KIND:-}             # ff | session: run only that kind on the IL side
+# Session-form configs carry t_end_s = t_sess_max_s = max_tail_s = 1e9. Since run outputs v1 the
+# observer closes one series row per 10 s interval up to sim_end (~1e9 s here): >50 GB, SIGKILL.
+# A finite window far past every recorded completion (max 21,283 s) leaves request timing
+# unchanged (checked locally on l8-nim-h100-bf16-c1: identical requests.jsonl). 0 = keep 1e9.
+finite_window=${VALIDATION_FINITE_WINDOW:-1000000.0}
 export HUB_JOB=1 SPOTLAB_MAIN="$repo" SPOTLAB_TARGET_DIR="$CARGO_TARGET_DIR" PATH="$CARGO_HOME/bin:$PATH"
 mkdir -p "$BURST_OUT"
 [[ -f "$src/cases.tsv" ]] || { echo "error: dataset spotlab-validation missing at $src" >&2; exit 1; }
@@ -31,6 +37,10 @@ ln -s "$(readlink -f "$src/data/vendor")" "$work/data/vendor"
 find "$work/data" -type f \( -name '*.toml' -o -name 'aisim.yaml' -o -name '*.kv.json' -o -name 'scenario.json' \) \
     -exec sed -i "s#$old_stage#$work#g; s#$old_repo#$repo#g" {} +
 : > "$BURST_OUT/status.tsv"
+if [[ $finite_window != 0 ]]; then
+    find "$work/data/validation" -name run.toml -exec sed -i -E \
+        "s/^(t_end_s|t_sess_max_s|max_tail_s) = .*/\\1 = $finite_window/" {} +
+fi
 
 run_il() {  # kind, case dir (relative to $work)
     local kind=$1 dir=$work/$2 rc=0
@@ -52,9 +62,10 @@ run_aisim() {  # kind, case dir
     printf 'aisim\t%s\t%s\n' "$2" "$rc" >> "$BURST_OUT/status.tsv"
 }
 
-pool() {  # function name: one job per cases line, $njobs at a time
-    local fn=$1 kind path
+pool() {  # function name [kind]: one job per cases line (of that kind), $njobs at a time
+    local fn=$1 only=${2:-} kind path
     while IFS=$'\t' read -r kind path; do
+        [[ -z $only || $kind == "$only" ]] || continue
         while (($(jobs -rp | wc -l) >= njobs)); do wait -n || true; done
         "$fn" "$kind" "$path" &
     done < "$cases"
@@ -73,9 +84,9 @@ if [[ $what == il || $what == all ]]; then
     fi
     sha256sum bin/spotlab-run | tee "$BURST_OUT/spotlab-run.sha256"
     cp tools/burst/COMMIT "$BURST_OUT/COMMIT"
-    pool run_il
+    pool run_il "$il_kind"
     pack il
-    echo "IL side: $(grep -c $'^il\t.*\t0$' "$BURST_OUT/status.tsv") of $(wc -l < "$cases") cases ok"
+    echo "IL side: $(grep -c $'^il\t.*\t0$' "$BURST_OUT/status.tsv") cases ok (kind filter: ${il_kind:-none})"
 fi
 
 # The AISim Python wheel, built from the patched checkout of the cached environment (a copy:
@@ -85,8 +96,10 @@ build_aisim='
 venv=/tmp/validation-aisim-venv tree=/tmp/validation-aisim-src
 sha256sum "$repo"/patches/aisim-A*.patch
 rm -rf "$venv" "$tree"
-python3 -m venv "$venv"
-"$venv/bin/pip" install -q maturin
+command -v uv > /dev/null || python3 -m pip install -q --user uv
+PATH=$HOME/.local/bin:$PATH
+uv venv --python 3.12 "$venv"   # python3 -m venv fails on Colab (no ensurepip)
+uv pip install --python "$venv/bin/python" maturin pip
 cp -a "$(readlink -f "$BURST_ENV/aisim")" "$tree"
 grep -c "SpotLab A4" "$tree/crates/core/src/perfmodel/engine/mla_a4.rs"
 cd "$tree/python/aisim"
