@@ -405,10 +405,11 @@ loop:
 **Ordering at equal t:**
 
 1. Engine events (IL's `push_first` puts kill reports first).
-2. Eviction events in `event_id` order: (2a) select victims and mark them noticed; (2b) apply zero-lead kills and step the engine through their kill reports, so failed requests reach the buffer first.
+1b. Detections due at t (legacy `[policy].detect_s` > 0 only, §8.9), by instance id: finish the removal of the dead replicas and step their removal reports.
+2. Eviction events in `event_id` order: (2a) select victims and mark them noticed; (2b) apply zero-lead kills and step the engine through their kill reports, so failed requests reach the buffer first. With `detect_s` > 0 a legacy zero-lead kill is deferred instead (§8.9): no `on_kill` at t.
 3. Notice re-routes of unstarted requests, only to instances neither noticed nor killed.
 4. Ready/join events and NIC capacity changes.
-5. `on_kill` for all kills at t, then `on_notice` for noticed instances still alive (zero-lead victims get `on_kill` only).
+5. `on_kill` for all kills and detections at t, then `on_notice` for noticed instances still alive (zero-lead victims get `on_kill` only, at detection when `detect_s` > 0).
 6. Timers.
 7. Arrivals, closed-loop releases and resubmissions, submitted lazily.
 
@@ -515,6 +516,47 @@ Forward-pass collectives (TP all-reduce, intra-node EP all-to-all) stay inside t
 ### 8.8 Multi-instance replicas, PP and wide EP [DEFER]
 
 Not CORE: IL runs one batch per worker; AISim prices PP as a full traversal with a P2P op, and its replay rejects PP except SGLang disaggregated prefill. Every option needs **multi-instance replicas** (one replica on n instances; losing any kills it; the instance mapping lives in the driver). Options range from a heuristic bracket (one worker spanning n instances, run at full and at ÷pp step time; not a proven bound) to a stage-rate pipeline or faithful per-stage model. PP matters only for models exceeding one instance's HBM; every current model fits one instance (e.g. Llama-3.1-405B as FP8 TP8 on 8×H100). Drafts: `docs/design/pp.md` (PP, multi-instance replicas) and `docs/design/cp.md` (prefill context parallelism); neither is implemented. The planner refuses `multi_instance ≠ "none"`.
+
+### 8.9 Failure detection delay for legacy roles
+
+**Owner decision (Dec 5; HANDOFF §1a, pp.md §9).** Detection delay is a tunable input for every role. Legacy (non-PP) roles take `[policy].detect_s` (s, ≥ 0, default 0), modelling the router's health-check interval: a replica that dies without notice keeps receiving traffic until the router notices. PP roles keep `[policy].pp_detect_s` (pp.md §6.4). Sensitivities: 5, 60 and 300 s, **uncalibrated**. With `detect_s = 0` nothing below runs and outputs are byte-identical to the previous behaviour.
+
+**Scope.** Only **zero-lead provider kills** of legacy instances are deferred. With a positive notice the instance is already draining and out of routing when its deadline kill lands, so the controller knows the kill time and the graceful paths (§8.4) apply unchanged. User terminations and policy `kill_workers` are known to the controller and are immediate.
+
+**Timeline of a zero-lead kill at `t_k`, detected at `t_d = t_k + d`:**
+
+| | At the kill `t_k` | During `[t_k, t_d)` | At detection `t_d` |
+|---|---|---|---|
+| Instance | Ends (`end_kind = provider_kill`, `ended_s = t_k`): billing, refund age and the pool slot all end at `t_k`; its `wl:` flows are cancelled | Not alive, not exposed | — |
+| IL replica (`Engine::kill_worker_deferred`) | Passes ended by `t_k` commit, the running pass rolls back; every request it holds fails (`WorkerKilled`); hand-offs to or from it and migrations touching it are cancelled; its HBM leaves the memory graph (no peer reads, no promotions); its pending events are dropped | Still `Active` and **routable but inert**: requests routed to it are parked in an engine inbox and never run | `Engine::finish_removal`: inbox requests fail (`WorkerKilled`, failure time `t_d`); the replica leaves the pool; the router hears `on_worker_removed`; the driver orphans the replica view |
+| Requests | Failures are absorbed (status `HeldFailed`, recovery mark `failed` at `t_k`) and **held for detection**: `Ctx::resubmit` cannot claim them early | Held requests may time out or be dropped (session deadline) and then stay final | Still-held failures from `t_k`, plus the window's failures, reach the policy |
+| Policy | Nothing | Other callbacks see the instance as ended | `on_kill(inst, failed, lead_zero = true)`, then `on_failed` with the same failures (§8.2 step 5) |
+
+**Router signal of a dead replica.** The engine offers it like any routable replica, with `running = 0`, `waiting` = inbox length, `queued_prefill_tokens` = the inbox's uncomputed prompt tokens, `kv_util = 0`, all KV free and no cached prefix (its HBM is gone). Load-aware routers (`kv_aware`, `least_loaded`, `kv_aware_decode`) therefore see an idle replica and send it **extra** traffic until its inbox catches up with the live replicas' load; `round_robin` sends it exactly its share. Router-internal state (e.g. KV-event indexes) is untouched until removal. The router choice is a **sensitivity**, recorded in the run config as today.
+
+**Replacement timing.** Repair starts at detection, matching pp.md §6.4 step 2 ("start loss-triggered repair at detection"). Under `replace_at = "kill"` the replacement is launched in the `on_kill` callback at `t_d`. A zero-lead kill has no notice, so `replace_at = "notice"` also launches at `t_d`. A spot launch refused by the availability model at `t_d` retries as today.
+
+**Interaction with policies.**
+- `drain`, `replay`: zero-lead victims have nothing to drain or replay early; both replace and resubmit at `t_d`.
+- `overprovision_fallback`: standby promotion (or on-demand fallback) happens at `t_d`; the promotion latency counts from `t_d`.
+- Migration policies (`migrate_all`, `jit_hybrid`, `admission_hybrid`, `oracle_admission`): a zero-lead kill leaves no time to migrate. In-flight migrations from or to the victim are cancelled at `t_k` as in §8.4, and their requests reach the policy at `t_d`. A policy cannot target the dead instance during the window, since it is no longer alive.
+- A policy callback during the window (another kill, a timer) that resubmits requests may route them to the dead replica; they fail again at `t_d`.
+
+**P/D.** A dead prefill replica parks its window arrivals like an aggregated one. A hand-off whose decoder pick is a dead decode replica starts no flow: the prefill worker releases its KV at once (simplification: a real NIXL pull would hold the blocks until its abort timeout), and the request parks in the dead decoder's inbox and fails at `t_d` with no first token delivered (patch 1 rule). Hand-offs in flight to or from the victim at `t_k` fail at `t_k`, as today.
+
+**Timeouts in the window.** `t_abandon_s` and the max-gap timeout run as usual. A parked inbox request that times out is cancelled from the inbox at once (no failure at `t_d`). A held failure that times out becomes `TimedOut` and is not passed to the policy at `t_d`.
+
+**Outputs.**
+- `instance_events.jsonl`: one `detect` row per deferred kill at `t_d`, with details `{kill_s, detect_s, failed_at_kill, routed_to_dead, failed_at_detect}`. The `kill` row stays at `t_k`.
+- `summary.json`: `detection = {detect_s, deferred_kills, routed_to_dead, failed_at_detect}`, present only when `detect_s > 0`.
+- Per request: the `failed` recovery mark carries the failure time (`t_k` for work held at the kill, `t_d` for window arrivals).
+- `routed_to_dead` counts every request (and P/D hand-off) delivered to a dead replica during the window.
+
+**Alignment with PP (`pp_detect_s`) and deliberate differences.**
+- Same: billing and physical settlement at the loss; failed work held, then replayed and repaired at detection; held requests that time out stay final; the policy hears about the loss once, at detection.
+- Different: (1) a dead PP replica leaves routing at the loss (only the controller is late), whereas a dead legacy replica stays routable until detection (the router is late); (2) `pp_detect_s` also delays the deadline kill that follows a positive notice, while legacy `detect_s` applies to zero-lead kills only. Both differences are flagged for owner review.
+
+**Identity.** `detect_s` enters the run identity (`config/identity.rs`, planner `run_config`) only when non-zero, so existing IDs are unchanged. The planner sweeps it as a `[search]` / role-table axis, like `pp_detect_s`.
 
 ---
 
