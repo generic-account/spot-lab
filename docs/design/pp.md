@@ -275,6 +275,43 @@ Use `vllm_restart` for the baseline. vLLM detects executor failure and shuts dow
 
 **Restart smaller on survivors (per-replica P′ < P)** is an approved, separately labeled recovery option (owner, Dec 5). It is a stock-vLLM mechanism: the external controller starts a new engine at P′ on the surviving members (weights reload, KV is lost) behind the same router, so a role temporarily serves mixed shapes. It is feasible only when the model's weights and minimum KV fit on P′ members. The replica returns to P when replacements arrive, through the same restart path. It is not SpotServe and must not be labeled as such. Report time spent degraded. Planned fleets remain one shape per role.
 
+*Implementation (policy `pp_shrink_restart`, `spotlab/src/policy/pp_shrink.rs`).*
+
+- **Layouts are prevalidated.** For a shrink-policy PP candidate, the planner (`tools/planner/pp.py::shrink_layouts`) writes every narrower width P′ = P − 1, P − 2, … whose layout fits one `max_seq_len` sequence on the tightest stage under the same HBM, utilization, workspace and block size. It stops at the first misfit and writes them as `[[roles.<role>.pp.shrink]]` with `expect` values. `spotlab-run` re-resolves each one and checks it like the planned layout (`PpLayout::resolve` + `check`).
+  - A shrink layout's ID is `LayoutId(100·P′ + role index)`; the planned layout keeps `LayoutId(role index)`.
+  - The IL gets one `PpVariant` per width (its KV capacity and stage timing; P′ = 1 is a plain pass worker). A worker attached on P′ member nodes uses that variant.
+  - With no feasible P′, the policy is exactly `vllm_restart`: same events, requests and bill; a fixture asserts this.
+- **On a member loss** (detected at `pp_detect_s`; the same for a drained notice), the policy launches one replacement per vacancy as an owned, nonresident standby. These have the same role, market and pool, are billed from launch, and are not routed. It then decides between shrinking and waiting:
+  - If survivors plus booted standbys already reach P, it repairs at P.
+  - Otherwise, if a P′ = survivors layout exists, it shrinks after `pp_shrink_grace_s` (default 0: shrink at once). The grace window is for the case where a replacement would boot first; if one does, the repair runs at P instead.
+  - The shrink plan re-forms the same replica (same `ReplicaId`, next generation) on the survivors in home-slot order at the narrower layout.
+  - Every survivor reloads its re-split stage; KV is lost and in-flight requests replay with fresh KV. Then comes one coordinated `pp_restart_s` init, after which it joins at P′ behind the same router.
+- **Restore.** When the replacements have booted, the shrunk replica returns to P through the same restart path: a second reload and init, with the survivors back in their home slots and the standbys in the vacancies.
+  - `pp_restore = "drain"` (the default) withdraws the P′ replica from routing and lets admitted work finish before restarting.
+  - `"restart"` kills the P′ workers at once and replays their requests.
+- **A second loss while shrunk** shrinks again if a narrower layout fits; otherwise it waits for the standbys, as the baseline does.
+- **Reload.** Same-P members follow `pp_reload`. Stage checkpoints are tracked per (layout, slot), so a re-split stage never matches a survivor's old checkpoint and is loaded remotely (conservative). Under `local_survivors`, survivors back in their home slots at restore reload locally.
+- **Outputs.** `pp_replica_events` rows carry the actual P and `layout_id` of each execution, and `summary.pp.serving_replica_s_by_p` splits serving time by actual P (time degraded = the P′ entries). `reconfiguring_replica_s` includes both reloads.
+- **Validation.**
+  - Driver fixtures (`driver::tests::pp_tests::shrink`) are hand-calculated against the closed forms below:
+    - PP4 loses one member, (a) vs (c);
+    - an infeasible shrink equals (a);
+    - a grace longer than the boot;
+    - drain vs restart restore;
+    - a second loss while shrunk;
+    - `local_survivors` checkpoint matching.
+  - Ladder step 5 (`experiments/pp_ladder/l5_llama70b_pp6_shrink.toml`, `python -m analysis.pp_ladder step5`) runs Llama-3.1-70B BF16 PP6 → 5 on g6e.2xlarge. The brief's PP5 → 4 is infeasible under the max-context rule (§9).
+  - Closed forms under `remote_all`, with t₀ = t_kill + detect:
+    - (a): down = detect + pending + boot + W_victim / r_replacement + init.
+    - (c): shrink join = t₀ + max_i W′_i / r_i + init; standby ready = t₀ + pending + boot; drain = max(standby ready, end of work in flight then); restore join = drain + max_s W_s / r_s + init.
+    - r is min(per-client, deser, single-flow × streams, NIC), with the NIC at its burst rate within `burst_s` of launch.
+    - (a) and (c) bill the same instance-seconds.
+
+**Same-P `local_survivors` reload (labelled).** This is the `pp_reload = "local_survivors"` variant of §6.4 step 5, labelled in `summary.pp.reload`.
+- Live stages keep their slots and missing stages load remotely.
+- A survivor holding a confirmed checkpoint of the same (layout, slot) reads it from local disk or page cache at `pp_local_reload_gbps` and pays deserialization. Without such a checkpoint it falls back to the remote loader.
+- Coordinated init follows, then requests replay with fresh KV. GPU-resident reuse stays disabled.
+
 ### 6.6 PP outputs and attribution
 
 - For each PP worker, keep historical execution and ordered members keyed by `worker`. Existing `instance` and `prefill_instance` remain first-member placement fields. The PP failure record carries the failed execution, explicit cause and sorted victim/event pairs (§6.2). A request lost on B in `[A,B]` shows A as the placement representative and B as the physical cause. Nonphysical retirement has an empty physical-victim list. A provider event or transfer leg carries the actual affected instance and its event ID.
@@ -379,6 +416,11 @@ The PP1 reference bundle uses base commit `b6f6362` (recaptured for the legacy v
 | Stage timing (Dec 5) | Per-stage split by default (§3.3 A7): τ_s = (n_s/L)(T − E) + e_s with AISim's embedding (stage 0) and lm_head (last stage) ops read once per tuple; Σ τ_s = T. `stage_timing = "equal"` keeps the equal-stage split as a labeled sensitivity (byte-identical to the MVP). Sampling and CPU overheads are not AISim ops and stay out. A balanced `VLLM_PP_LAYER_PARTITION` (fewer layers on the last stage) is a real vLLM option and a candidate labeled sensitivity, not the default. Results under different modes are not pooled (`analysis.pp_exp.check_single_timing_mode`). |
 | Hops and burst credits | Use the catalog burst-to-baseline schedule. Sweep hop latency as in §3 and show audited sustained burst as a sensitivity. Revisit the default with provider credit measurements. Residual-rate pricing needs a wake-up and repricing rule for hops stalled at zero available bandwidth. |
 | Recovery scope and cost, owner decision pending | **(a)** Use labeled local disk/page-cache reload for same-P repair until a named engine qualifies for GPU-resident reuse. **(b)** Implement the labeled role-wide SpotServe policy with global `(D,P)`, Kuhn–Munkres mapping, peer weight and KV migration, staging memory and atomic routing publication. **(c)** Restart smaller on survivors (stock vLLM, P′ < P when the model fits; mixed shapes in a role are allowed after recovery). **All three are compared options** in sweeps, not one baked-in choice; build order (a), then (b) and (c). |
+| Shrink vs wait (`pp_shrink_restart`, Dec 6) | Default `pp_shrink_grace_s = 0`: shrink at detection whenever a prevalidated P′ fits the survivors, because a replacement takes pending + boot (≈ 135 s on the catalog defaults) before its load, and a shrink reload of survivors is usually shorter. A positive grace waits that long for a replacement to boot and repairs at P if one does. The parameter is a sweep axis; no outcome-based rule. |
+| Restore at P (Dec 6) | Default `pp_restore = "drain"`: restore when the replacements have booted, graceful drain of the P′ replica (admitted work finishes), then the second reload + init. `"restart"` kills the P′ workers at boot and replays (lower degraded time, more replays). Both are stock-vLLM controller actions. |
+| Shrink replacements (Dec 6) | Replacements are launched at detection as owned nonresident standbys (same role, market and pool, billed from launch, unrouted), so (a) and (c) launch the same instances at the same time and differ only in serving. Shrink layouts are `LayoutId(100·P′ + role)`; new replicas only use the planned layout. |
+| Re-split stage reload (Dec 6) | Checkpoints are per (layout, slot): a re-split stage always reloads remotely even if a survivor's disk holds an overlapping layer range (conservative; partial-range local reuse is a possible refinement). Survivors return to their home slots at restore, so `local_survivors` applies there. |
+| Ladder step 5 model choice (Dec 6) | Llama-70B BF16 PP5 → 4 is infeasible (P′ = 4's tightest stage holds ~51k tokens < 131,072), so step 5 uses PP6 → 5 (P′ = 4 is the first misfit). FP8 PP4 → 3 was not used because FP8 is a sensitivity only. |
 | Mixed-P exception | Granted (owner, Dec 5): planned fleets stay one shape per role; mixed shapes are allowed transiently after recovery (`AGENTS.md`). |
 | Output schema and attribution | Use `outputs.v2` for runs with a configured PP role. Record PP role events and `summary.pp` separately from per-instance settlement. Update docs and readers in package 2. |
 | Failure detection and head loss | Detection delay is a tunable input (owner, Dec 5). Add the same knob for legacy (non-PP) roles as a router health-check delay, default 0 so existing results are unchanged. Start with `pp_detect_s = 0` as an immediate-detection lower bound. Show 5/60/300 s as uncalibrated sensitivities and measure loss-to-notification on the pinned executor. Use a surviving external Ray head for the baseline. Require a separately parameterized, labeled scenario for colocated head loss. |

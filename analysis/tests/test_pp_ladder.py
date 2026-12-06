@@ -138,3 +138,26 @@ def test_check_identity():
     res = L.check_identity(req, other, 5.0, 5.0)
     assert not res["pass"] and res["differing_columns"] == ["tpot_s"]
     assert not L.check_identity(req, req, 5.0, 5.01)["checks"]["cost_equal"]
+
+
+def test_shrink_timeline_hand_calculation():
+    """Step 5 closed form on the l5 inputs (70B BF16 PP6 -> 5, g6e.2xlarge, lone, kill at 610 s):
+    survivors are past the NIC burst window (0.625 GB/s), the replacement within it and
+    deserialize-bound (1.1 GB/s)."""
+    wl = {"per_client_bytes_per_s": 6e9, "deser_bytes_per_s": 1.1e9, "nic_bytes_per_s": 6.25e8,
+          "nic_burst": {"burst_bytes_per_s": 2.5e9, "baseline_bytes_per_s": 6.25e8, "burst_s": 300.0}}
+    assert L.member_load_rate(24e9, wl, 5.0, -3601.0, 610.0) == 6.25e8
+    assert L.member_load_rate(24e9, wl, 5.0, 610.0, 745.0) == 1.1e9
+    assert L.member_load_rate(24e9, wl, 5.0, 610.0, 911.0) == 6.25e8
+    w6 = [24348363366, 22247017062, 22247017062, 23958326067, 23958326067, 24348363366]
+    w5 = [29482290381, 27380944077, 27380944077, 27380944077, 29482290381]
+    tl = L.shrink_timeline(t_kill=610.0, victim_slot=4, members=[0, 1, 2, 3, 4, 5],
+                           launched={i: -3601.0 for i in range(6)}, standby=6, w_full=w6, w_shrink=w5, wl=wl,
+                           sf_ip_gbps=5.0, detect_s=0.0, pending_s=15.0, boot_s=120.0, restart_s=60.0,
+                           t_drain=747.252256)
+    assert tl["t_shrink_join"] == pytest.approx(610 + 29482290381 / 6.25e8 + 60)
+    assert tl["t_standby_ready"] == 745.0
+    assert tl["a_down_s"] == pytest.approx(135 + 23958326067 / 1.1e9 + 60)
+    # Restore: survivors at the baseline NIC (largest W6 on a survivor: 24.35 GB), the standby
+    # (137 s after launch) in its burst window at the deser rate.
+    assert tl["t_restore_join"] == pytest.approx(747.252256 + 24348363366 / 6.25e8 + 60)
