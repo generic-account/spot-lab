@@ -65,6 +65,14 @@ pub(crate) fn available(ctx: &dyn Ctx, id: InstanceId) -> bool {
     })
 }
 
+/// Available and past boot (pending and booting instances cannot serve yet).
+pub(crate) fn booted(ctx: &dyn Ctx, id: InstanceId) -> bool {
+    available(ctx, id)
+        && ctx
+            .instance(id)
+            .is_some_and(|v| !matches!(v.state, LifecycleState::Pending | LifecycleState::Booting))
+}
+
 /// Alive, under notice.
 fn noticed_alive(ctx: &dyn Ctx, id: InstanceId) -> bool {
     ctx.instance(id).is_some_and(|v| {
@@ -252,7 +260,7 @@ impl Repair {
     }
 
     /// Repairs `expected` if it is still the replica's current, stopped execution.
-    fn repair(&mut self, ctx: &mut dyn Ctx, expected: ExecutionKey) {
+    pub(crate) fn repair(&mut self, ctx: &mut dyn Ctx, expected: ExecutionKey) {
         if let Some(view) = ctx.replica(expected.replica) {
             if view.key == expected && view.state == ReplicaState::Reconfiguring {
                 self.plan(ctx, &view, false);

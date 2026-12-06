@@ -7,6 +7,8 @@
 
 pub mod api;
 pub(crate) mod repair;
+pub mod shrink;
+pub mod spotserve;
 
 use api::{Ctx, ExecutionKey, InstanceId, RecoveryPolicy, ReplicaLost, Time};
 use repair::{resubmit_lost, Repair};
@@ -109,9 +111,13 @@ pub fn build_v3(
         "drain" => Ok(Box::new(Drain::new(at))),
         "vllm_restart" => Ok(Box::new(Drain::named("vllm_restart", at))),
         "replay" => Ok(Box::new(Replay::new(at))),
+        "pp_shrink_restart" => Ok(Box::new(shrink::ShrinkRestart::new(at, params.shrink))),
+        "pp_spotserve" => Ok(Box::new(spotserve::SpotServe::new(at))),
         _ => Err(format!("unknown policy {name:?}")),
     }
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod pp_tests;
