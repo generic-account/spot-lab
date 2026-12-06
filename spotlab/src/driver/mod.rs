@@ -1093,9 +1093,10 @@ impl Driver {
         let sim_end = spotlab_core::max_time(self.now, self.tail_end());
         self.obs_finish(sim_end);
         // SPOTLAB: PP package 3. Debug/gate trace of the stage-event engine.
-        let trace = self.engine.take_pp_trace();
-        if let (Some(path), Some(trace)) = (std::env::var_os(PP_TRACE_ENV), trace.as_ref()) {
-            pp::write_pp_trace(trace, std::path::Path::new(&path))?;
+        if let Some(path) = std::env::var_os(PP_TRACE_ENV) {
+            if let Some(trace) = self.engine.take_pp_trace() {
+                pp::write_pp_trace(&trace, std::path::Path::new(&path))?;
+            }
         }
         if let Some(sink) = self.pass_sink.take() {
             self.pass_files = sink.close()?;

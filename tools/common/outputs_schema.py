@@ -1458,6 +1458,9 @@ _TITLES = {
     "ts_replica": "`ts_replica.parquet` (`ts_replica.v1`): one row per (interval, replica)",
     "actions": "`actions.parquet` (`actions.v1`): one row per action",
     "pp_replica_events": "`pp_replica_events.parquet` (`pp_replica_events.v1`, v2 only): one row per PP lifecycle transition",
+    "passes": "`passes.parquet` (`passes.v1`, `--passes` only, §6.7.9): one row per engine pass",
+    "pass_entries": "`pass_entries.parquet` (`pass_entries.v1`, `--passes` only): one row per entry of a pass",
+    "pp_stages": "`pp_stages.parquet` (`pp_stages.v1`, `--passes` only): one row per stage of a retired pipelined PP pass",
 }
 
 

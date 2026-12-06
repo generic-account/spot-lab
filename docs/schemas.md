@@ -1472,6 +1472,45 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `causal_instance_ids` | list<u64> | no | - | physical loss victims, sorted |
 | `causal_event_ids` | list<u64?> | no | - | event ID paired with each victim, null for user termination |
 | `failure_json` | string | yes | - | serialized PpFailure for invalidated executions |
+
+**`passes.parquet` (`passes.v1`, `--passes` only, §6.7.9): one row per engine pass.** Row order: pass ascending (0, 1, 2, ...).
+
+| Column | Type | Null | Unit | Meaning |
+|---|---|---|---|---|
+| `pass` | u64 | no | - | pass number: 0, 1, 2, ... in report order (a pipelined PP pass at retirement, any other at its start) |
+| `pool` | u8 | no | - | IL pool of the pass |
+| `worker` | u32 | no | - | IL global worker id (leader) that ran the pass |
+| `start_s` | f64 | no | s (abs) | pass start; a pipelined PP pass: its submission |
+| `end_s` | f64 | no | s (abs) | pass end; a pipelined PP pass: its retirement (passes lost in flight with their worker are absent) |
+| `entries` | u16 | no | requests | pass_entries rows of the pass (saturates) |
+| `rows` | u32 | no | tokens | positions computed: sum of the entries' num_tokens (saturates) |
+| `pp_seq` | u64 | yes | - | pipelined PP pass: batch submission sequence on the worker; null otherwise |
+
+**`pass_entries.parquet` (`pass_entries.v1`, `--passes` only): one row per entry of a pass.** Row order: pass non-decreasing, entries in batch order.
+
+| Column | Type | Null | Unit | Meaning |
+|---|---|---|---|---|
+| `pass` | u64 | no | - | the pass (joins passes.parquet) |
+| `copy` | u32 | no | - | RequestId copy of the entry (joins requests.parquet) |
+| `req_id` | dict | no | - | file request id of the entry (joins requests.parquet) |
+| `prefill` | bool | no | - | the request was in prefill before the pass |
+| `context_tokens` | u32 | no | tokens | positions resident before the pass (prefix KV of a prefill chunk; context of a decode) |
+| `num_tokens` | u32 | no | tokens | positions computed: the prefill chunk or the decode verify width |
+| `num_output` | u16 | no | tokens | output tokens the pass produced for the entry (saturates) |
+| `dropped` | bool | no | - | pipelined PP pass: the request was cancelled or preempted while the pass was in flight (computed and priced at submission, num_output 0) |
+
+**`pp_stages.parquet` (`pp_stages.v1`, `--passes` only): one row per stage of a retired pipelined PP pass.** Row order: (pass, stage) ascending.
+
+| Column | Type | Null | Unit | Meaning |
+|---|---|---|---|---|
+| `pass` | u64 | no | - | the retired pipelined PP pass (joins passes.parquet) |
+| `stage` | u16 | no | - | pipeline stage 0..P-1 |
+| `tau_s` | f64 | no | s | planned compute time of the stage (per-stage split, else T/P) |
+| `compute_start_s` | f64 | no | s (abs) | stage compute start |
+| `compute_end_s` | f64 | no | s (abs) | stage compute end |
+| `hop_start_s` | f64 | yes | s (abs) | start of the hop out of this stage; null on the last stage |
+| `hop_end_s` | f64 | yes | s (abs) | end of that hop; null on the last stage |
+| `wire_bytes` | u64 | yes | bytes | bytes of that hop across the TP slices; null on the last stage |
 <!-- END generated -->
 
 **`sessions.parquet` and `fixed_concurrency`.** The `fixed_concurrency` client slot (§5) is not a `sessions.v2` column. The simulator keeps it in memory as `SessionRecord.slot`. Proposed `sessions.v3`: a nullable u32 `slot` column, null outside `fixed_concurrency`. Not implemented: it would change the outputs v1 contract.
@@ -1697,43 +1736,11 @@ level, the flag is never part of `run.toml`, `run_id`, planner keys or `spec_has
   `pass` numbers passes 0, 1, 2, ... in that order. A PP batch lost in flight with its worker (a
   kill) never retires and is absent from all three tables.
 
-`passes.parquet` (`passes.v1`), one row per pass, in `pass` order:
-
-| Column | Type | Null | Unit | Meaning |
-|---|---|---|---|---|
-| `pass` | u64 | no | - | 0, 1, 2, ... in report order |
-| `pool` | u8 | no | - | IL pool |
-| `worker` | u32 | no | - | IL global worker id (leader) |
-| `start_s` | f64 | no | s (abs) | pass start; a pipelined PP pass: its submission |
-| `end_s` | f64 | no | s (abs) | pass end; a pipelined PP pass: its retirement |
-| `entries` | u16 | no | requests | `pass_entries` rows of the pass (saturates) |
-| `rows` | u32 | no | tokens | positions computed: Σ `num_tokens` of the entries |
-| `pp_seq` | u64 | yes | - | pipelined PP pass: batch submission sequence on the worker; null otherwise |
-
-`pass_entries.parquet` (`pass_entries.v1`), one row per entry, `pass` non-decreasing, entries in
-batch order:
-
-| Column | Type | Null | Unit | Meaning |
-|---|---|---|---|---|
-| `pass` | u64 | no | - | joins `passes` |
-| `copy`, `req_id` | u32, dict | no | - | the request (joins `requests.parquet`) |
-| `prefill` | bool | no | - | the request was in prefill before the pass |
-| `context_tokens` | u32 | no | tokens | positions resident before the pass (prefix KV of a prefill chunk; context of a decode) |
-| `num_tokens` | u32 | no | tokens | positions computed: the prefill chunk or the decode verify width |
-| `num_output` | u16 | no | tokens | output tokens the pass produced for the entry (saturates) |
-| `dropped` | bool | no | - | pipelined PP pass: the request was cancelled or preempted while the pass was in flight (computed and priced at submission, `num_output` 0) |
-
-`pp_stages.parquet` (`pp_stages.v1`), one row per stage of each retired pipelined PP pass, in
-(`pass`, `stage`) order (no rows when no pool is pipelined):
-
-| Column | Type | Null | Unit | Meaning |
-|---|---|---|---|---|
-| `pass` | u64 | no | - | joins `passes` |
-| `stage` | u16 | no | - | 0..P−1 |
-| `tau_s` | f64 | no | s | planned compute time of the stage (per-stage split, else T/P) |
-| `compute_start_s`, `compute_end_s` | f64 | no | s (abs) | stage compute |
-| `hop_start_s`, `hop_end_s` | f64 | yes | s (abs) | the hop out of this stage; null on the last stage |
-| `wire_bytes` | u64 | yes | bytes | bytes of that hop across the TP slices; null on the last stage |
+The columns are in the generated tables of §6.7.2. `passes` has one row per pass (`pass`,
+`pool`, `worker`, `start_s`, `end_s`, `entries`, `rows`, `pp_seq`). `pass_entries` has one row
+per entry (request, prefill flag, context, tokens computed, outputs, `dropped`). `pp_stages` has P
+rows per retired pipelined PP pass (planned `tau_s`, compute and outbound hop times, `wire_bytes`)
+and is empty when no pool is pipelined. All three join on `pass`.
 
 **Size.** Measured on a 13 h Llama-3.1-70B BF16 fleet run: p5 TP4 × 6 replicas, P = 1, Mooncake
 workload, `standard` level. About 546k passes per hour (91k per replica-hour) with 7.6 entries each.
