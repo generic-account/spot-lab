@@ -213,7 +213,15 @@ def check_saturated(ts: pd.DataFrame, tb: dict, P: int, *, ctx: float, fracs: Op
     the batches in flight, and the big-model checks use the trace replay (analysis/pp_trace.py)."""
     s = steady_intervals(ts, decode_only=decode_only)
     if not len(s):
-        return {"check": "saturated", "pass": False, "why": "no steady saturated intervals", "timing_label": label}
+        why = "no steady saturated intervals"
+        if decode_only:
+            b = steady_intervals(ts)
+            pre = int(b["preemptions"].fillna(0).sum()) if "preemptions" in b.columns else 0
+            if len(b):
+                why = (f"no pure-decode steady interval: every backlogged interval (of {len(b)}) has prefill or a "
+                       f"neighbour with prefill; {pre} preemptions (KV-bound) in them, so the decode bound does "
+                       f"not apply")
+        return {"check": "saturated", "pass": False, "applicable": False, "why": why, "timing_label": label}
     dt = (s["t_hi"] - s["t_lo"]).astype(float)
     pred = np.array([saturated_rate(b, t_decode_s(tb, b, ctx), P, fracs, hop(b) if hop else 0.0, split)
                      for b in s["batch_mean"].astype(float)])

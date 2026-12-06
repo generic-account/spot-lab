@@ -153,3 +153,8 @@ def test_steady_intervals_decode_only():
         L.steady_intervals(ts.drop(columns="busy_s"), decode_only=True)
     with pytest.raises(ValueError, match="not shorter"):
         L.steady_intervals(ts.assign(busy_s=[5.0] * 6), decode_only=True)
+    # every backlogged interval has prefill nearby: not applicable (and not a pass), with the preemptions
+    kv = ts.assign(prefill_tokens=[0, 100, 0, 100, 0, 0], preemptions=[0, 2, 3, 4, 5, 0])
+    r = L.check_saturated(kv, TB, 1, ctx=640, decode_only=True)
+    assert not r["pass"] and r["applicable"] is False
+    assert "of 4" in r["why"] and "14 preemptions" in r["why"]
