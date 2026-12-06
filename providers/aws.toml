@@ -7,9 +7,14 @@
 #   - on-demand prices: data/raw/awsprice/od.json, us-east-1, Linux, shared tenancy,
 #     published 2026-11-24 (hawkFilePublicationDate 2026-11-24T23:14:17Z)
 #   - multi-zone terms (MZ0, 2026-12-06):
-#     - cross-AZ ($0.01/GB each way) & inter-region EC2/S3 transfer ($0.02/GB OUT standard US,
-#       $0.01/GB us-east-1 <-> us-east-2; inbound free; same-region S3 -> EC2 free): AWS Data
-#       Transfer / EC2 / S3 pricing (docs/design/pricing-providers_sources.md S4, S5)
+#     - cross-AZ ($0.01/GB each way): AWS Data Transfer pricing (pricing-providers_sources.md S5)
+#     - inter-region EC2 and S3 -> EC2 transfer ($0.02/GB OUT between the study regions,
+#       $0.01/GB us-east-1 <-> us-east-2; inbound free; same-region S3 -> EC2 free): EC2
+#       On-Demand pricing page, "Data Transfer" section, and S3 pricing "Data transfer" tab
+#       (docs/design/pricing-providers_sources.md S60). Verbatim-verified: use1 -> use2 $0.01,
+#       usw2 -> use1 $0.02; the other four corridors are UNVERIFIED (published pattern; pin
+#       against the AWSDataTransfer offer file, S5)
+#     - inter-region / cross-AZ latencies: ESTIMATES (UNVERIFIED), see [network]
 #     - EFA scope ("EFA traffic can't cross Availability Zones or VPCs"): AWS EFA User Guide
 #     - physical AZ IDs: AWS Availability Zone IDs docs (use1-az1..6, use2-az1..3, usw2-az1..4)
 #     - regional offerings: data/raw/awsprice/advisor.json (2026-11-30) & Capacity Blocks snapshot
@@ -41,14 +46,15 @@ action = "terminate"            # default interruption behavior; "stop" is T2
 [transfer]
 same_zone_per_gb = 0.0
 cross_zone_per_gb_each_way = 0.01
-# Inter-region EC2 transfer OUT ($/GB) by source region; destination inbound is $0.00.
-# us-east-1 <-> us-east-2 is the discounted US-East corridor ($0.01/GB); all other US pairs $0.02/GB.
-inter_region_per_gb = { "us-east-1" = 0.02, "us-east-2" = 0.02, "us-west-2" = 0.02 }
-inter_region_pair_per_gb = { "us-east-1->us-east-2" = 0.01, "us-east-2->us-east-1" = 0.01 }
-# Object-store (S3) -> EC2 weight loads: same-region free; cross-region billed OUT at source region.
+# Inter-region EC2 -> EC2 transfer OUT ($/GB), by directed corridor "<src>-><dst>"; destination
+# inbound is $0.00 (pricing-providers_sources.md S60). Only the study regions' corridors are
+# listed: any other corridor is unpriced and a run that reaches it is refused (no implicit
+# source-region default; a "<src>->*" key would declare one explicitly).
+inter_region_per_gb = { "us-east-1->us-east-2" = 0.01, "us-east-2->us-east-1" = 0.01, "us-east-1->us-west-2" = 0.02, "us-west-2->us-east-1" = 0.02, "us-east-2->us-west-2" = 0.02, "us-west-2->us-east-2" = 0.02 }
+# Object-store (S3) -> EC2 weight loads: same-region free; cross-region billed OUT at the source
+# region, same corridors and rates as EC2 (S60).
 store_same_region_per_gb = 0.0
-store_cross_region_per_gb = { "us-east-1" = 0.02, "us-east-2" = 0.02, "us-west-2" = 0.02 }
-store_cross_region_pair_per_gb = { "us-east-1->us-east-2" = 0.01, "us-east-2->us-east-1" = 0.01 }
+store_cross_region_per_gb = { "us-east-1->us-east-2" = 0.01, "us-east-2->us-east-1" = 0.01, "us-east-1->us-west-2" = 0.02, "us-west-2->us-east-1" = 0.02, "us-east-2->us-west-2" = 0.02, "us-west-2->us-east-2" = 0.02 }
 # egress: not priced in provider.v2 (no CORE flow leaves AWS)
 
 [capacity]
@@ -57,9 +63,11 @@ on_demand_guaranteed = false    # on-demand capacity not guaranteed without rese
 [network]
 # AWS EFA User Guide: "EFA traffic can't cross Availability Zones or VPCs." Cross-AZ flows force IP.
 efa_cross_zone = false
-# Reference one-way latencies (ms; ~half of typical RTTs: 1-2 ms cross-AZ, 12-15 ms use1<->use2,
-# 50-55 ms use2<->usw2, 60-70 ms use1<->usw2). Run configs override via [network.inter_zone].
-cross_az_latency_ms = 1.0
+# Reference one-way latencies (ms), ESTIMATES (UNVERIFIED; no AWS-published figure): ~half of
+# commonly reported RTTs (1-2 ms cross-AZ, 12-15 ms use1<->use2, 50-55 ms use2<->usw2,
+# 60-70 ms use1<->usw2). Not used for pricing; run configs set the simulated values in
+# [network.inter_zone]. Replace with measured RTT/2 before citing them.
+cross_az_latency_ms = 1.0       # ESTIMATE (UNVERIFIED)
 inter_region_latency_ms = { "us-east-1->us-east-2" = 7.0, "us-east-2->us-east-1" = 7.0, "us-east-1->us-west-2" = 32.0, "us-west-2->us-east-1" = 32.0, "us-east-2->us-west-2" = 26.0, "us-west-2->us-east-2" = 26.0 }
 
 # Pinned physical Availability Zone IDs for the three study regions (static across AWS accounts).

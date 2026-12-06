@@ -6,7 +6,7 @@ mode = "long_horizon"
 rep = 0
 split = "selection"
 seed_base = 20261206
-provider = { path = "providers/aws.toml", sha256 = "1f7d5610b882dad7b4421f866c48f240477fd1af0bb5328cfe15bc933b2a10a0" }
+provider = { path = "providers/aws.toml", sha256 = "ff83f66f6f81a3858e061f298135efe5c4983b31a8e208bce5ded35b7e68840e" }
 zone = "us-east-1a"
 
 [engine]

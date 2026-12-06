@@ -133,9 +133,8 @@ def legacy_ineligibility(cell, provider, *, mixed_standby_roles=()):
         return reason
     for section, keys in (("capacity", {"on_demand_guaranteed"}),
                           ("transfer", {"same_zone_per_gb", "cross_zone_per_gb_each_way",
-                                        "inter_region_per_gb", "inter_region_pair_per_gb",
-                                        "store_same_region_per_gb", "store_cross_region_per_gb",
-                                        "store_cross_region_pair_per_gb"}),
+                                        "inter_region_per_gb", "store_same_region_per_gb",
+                                        "store_cross_region_per_gb"}),
                           ("notice", {"model", "lead_s", "p_zero", "action"})):
         if reason := _unknown(provider.get(section, {}), keys, f"provider.{section}."):
             return reason

@@ -336,11 +336,9 @@ action = "terminate"            # CORE accepts only "terminate"; "stop" is T2
 same_zone_per_gb = 0.0
 cross_zone_per_gb_each_way = 0.01
 # Optional multi-zone / inter-region terms (MZ0, multizone.md §4):
-inter_region_per_gb = { "us-east-1" = 0.02, "us-east-2" = 0.02, "us-west-2" = 0.02 }
-inter_region_pair_per_gb = { "us-east-1->us-east-2" = 0.01, "us-east-2->us-east-1" = 0.01 }
+inter_region_per_gb = { "us-east-1->us-east-2" = 0.01, "us-east-1->us-west-2" = 0.02 }   # directed corridors
 store_same_region_per_gb = 0.0
-store_cross_region_per_gb = { "us-east-1" = 0.02, "us-east-2" = 0.02, "us-west-2" = 0.02 }
-store_cross_region_pair_per_gb = { "us-east-1->us-east-2" = 0.01, "us-east-2->us-east-1" = 0.01 }
+store_cross_region_per_gb = { "us-east-1->us-east-2" = 0.01, "us-east-1->us-west-2" = 0.02 }
 
 [network]                           # optional provider multi-zone network terms (MZ0)
 efa_cross_zone = false              # AWS: EFA traffic cannot cross AZs or VPCs
@@ -369,7 +367,7 @@ offered_regions = ["us-east-1", "us-east-2", "us-west-2"]          # optional: v
 - Spot prices come from the experiment's `discount` axis (or a T2 price trace).
 - **Optional fields:**
   - `on_demand_per_hour`, `burst`, `nic_protocol_cap_gbps.*`, `single_flow_gbps.*`, `weight_source_gbps`, `offered_regions` and `offered_az_ids` may be absent, meaning unknown (the driver's `"catalog"` weight source then falls back to 48 Gbps; absent offerings skip static offering checks). A type without a price is rejected at planning time.
-  - `[transfer]` optional multi-zone fields (`inter_region_per_gb`, `inter_region_pair_per_gb`, `store_same_region_per_gb`, `store_cross_region_per_gb`, `store_cross_region_pair_per_gb`) price `CrossRegion`, `StoreSameRegion`, and `StoreCrossRegion` flows (billed OUT at source region; destination inbound is free; directed pair overrides take precedence over source-region defaults). `[network]` pins EFA cross-AZ eligibility (`efa_cross_zone`) and reference one-way latencies. `[regions.<name>].az_ids` pins valid physical AZ IDs per region.
+  - `[transfer]` optional multi-zone fields (`inter_region_per_gb`, `store_same_region_per_gb`, `store_cross_region_per_gb`) price `CrossRegion`, `StoreSameRegion`, and `StoreCrossRegion` flows (billed OUT at the source region; destination inbound is free). The two cross-region maps are keyed by directed corridor `"<src>-><dst>"`; a `"<src>->*"` key explicitly declares a default for every destination of `src`. A corridor that is neither listed nor covered by a declared default is unpriced, and a run.v3 config that can reach it (home-region weight store, or `migration_scope = "allow"`) is refused at identify time. `[network]` pins EFA cross-AZ eligibility (`efa_cross_zone`) and reference one-way latencies. `[regions.<name>].az_ids` pins valid physical AZ IDs per region.
   - An optional `[capacity] on_demand_guaranteed = false` section is accepted. With `true` (e.g. an on-demand capacity reservation), the availability model never refuses an on-demand launch: a window or cap on the on-demand pool is overridden and the launch happens after `launch.on_demand.delay_s`; `launch.on_demand.p_available` or `in_spot_window.p_available` below 1 is a config error; the manifest availability record gets `on_demand_guaranteed = true`. Reservation billing (paying for unused reserved capacity) is not modelled.
   - There is no egress price: `transfer_cost(Egress)` returns None.
 - `billing.refund.causes` is the optional set of eligible causes for

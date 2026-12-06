@@ -586,6 +586,24 @@ impl RunConfig {
         Ok(Some(fit))
     }
 
+    /// run.v2 reads `process.fit` as `env.fit.v2` only: an `env.fit.v3` (wipe) fit is refused
+    /// at identify time (`multizone.md` §5) rather than later when the run is built.
+    fn reject_fit_v3_on_v2(&self, base: &Path) -> Result<(), String> {
+        let e = &self.environment;
+        let (true, Some(fp)) = (e.process.name == "regime_compound_k2", &e.process.fit) else {
+            return Ok(());
+        };
+        let path = super::resolve(base, fp);
+        let fit = FitFile::load(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+        if fit.is_v3() {
+            return Err(format!(
+                "environment.process.fit {}: an env.fit.v3 fit requires run.v3",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
     fn needs_resolved_markets(&self) -> bool {
         let e = &self.environment;
         e.process.name == "regime_compound_k2"
@@ -1374,6 +1392,8 @@ pub fn identify(text: &str, base: &Path, cache: &mut ContentCache) -> Result<Res
     let Some(raw) = raw else {
         return cfg.resolve_v3(base, &engines, cache).map(|(ids, _)| ids);
     };
+    cfg.reject_fit_v3_on_v2(base)
+        .map_err(|e| format!("config_error: {e}"))?;
     // Same normalization as the run's manifest (arch §8.9): an explicit zero detect_s is no change.
     let raw = without_zero_detect(raw);
     let mut input_copy = raw.clone();

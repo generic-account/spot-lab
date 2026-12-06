@@ -148,27 +148,66 @@ def normalized_placement(cfg: dict) -> Optional[dict]:
     }
 
 
-def load_verified_fit(fit_ref, root: Optional[Path] = None, *, data_root: Optional[Path] = None) -> dict:
-    """Load and parse a verified `process.fit` JSON (`multizone.md` §3.3, §5).
-
-    Enforces the reader contract:
-    - `env.fit.v2` + `model == "regime_compound_k2"`
-    - `env.fit.v3` + `model == "regime_compound_k2_wipe"` with `params.sev_wipe` weights in [0, 1]
-    - every other combination is refused.
-    If `fit_ref` is an `InputRef` dict `{path, sha256}`, verifies its SHA-256 before parsing.
-    """
+def _fit_path(fit_ref, root: Optional[Path], data_root: Optional[Path]) -> Path:
+    """Resolve `process.fit`: absolute as given; relative under `root`, then `data_root`. A
+    relative path found under neither is an error (as in Rust), never silently skipped."""
     raw_path = Path(input_path(fit_ref))
     if raw_path.is_absolute():
-        resolved = raw_path
-    else:
-        resolved = raw_path
-        for base in (root, data_root):
-            if base is not None and (Path(base) / raw_path).exists():
-                resolved = Path(base) / raw_path
-                break
-        else:
-            if root is not None:
-                resolved = Path(root) / raw_path
+        return raw_path
+    bases = [Path(b) for b in (root, data_root) if b is not None] or [Path.cwd()]
+    for base in bases:
+        if (base / raw_path).exists():
+            return base / raw_path
+    raise PlanError(f"environment.process.fit {raw_path}: not found under {', '.join(map(str, bases))}")
+
+
+def _fit_number(v, what: str) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        raise PlanError(f"environment.process.fit: {what} = {v!r} must be a finite number")
+    return float(v)
+
+
+SEV_MEAN_FLOOR = 0.01  # spotlab_core::env::fit::SEV_MEAN_FLOOR
+
+
+def _check_fit_params(params) -> None:
+    """Mirror of `spotlab_core::env::fit::Shape` parsing + `Shape::validate`."""
+    if not isinstance(params, dict):
+        raise PlanError("environment.process.fit: params must be a table")
+    for key in ("pi_T", "kappa", "tau_T_s", "severity"):
+        if key not in params:
+            raise PlanError(f"environment.process.fit: params.{key} is required")
+    pi_t = _fit_number(params["pi_T"], "params.pi_T")
+    if not 0.0 <= pi_t <= 1.0:
+        raise PlanError(f"environment.process.fit: params.pi_T = {pi_t} outside [0, 1]")
+    for key in ("kappa", "tau_T_s"):
+        if not _fit_number(params[key], f"params.{key}") > 0.0:
+            raise PlanError(f"environment.process.fit: params.{key} = {params[key]} must be > 0")
+    sev = params["severity"]
+    if not isinstance(sev, dict):
+        raise PlanError("environment.process.fit: params.severity must be a table")
+    for reg in ("C", "T"):
+        dist = sev.get(reg)
+        if not isinstance(dist, dict) or "mean" not in dist or "conc" not in dist:
+            raise PlanError(f"environment.process.fit: params.severity.{reg} needs mean and conc")
+        mean = _fit_number(dist["mean"], f"params.severity.{reg}.mean")
+        if not SEV_MEAN_FLOOR <= mean <= 1.0:
+            raise PlanError(f"environment.process.fit: params.severity.{reg}.mean = {mean} "
+                            f"outside [{SEV_MEAN_FLOOR}, 1]")
+        if not _fit_number(dist["conc"], f"params.severity.{reg}.conc") > 0.0:
+            raise PlanError(f"environment.process.fit: params.severity.{reg}.conc must be > 0")
+
+
+def load_verified_fit(fit_ref, root: Optional[Path] = None, *, data_root: Optional[Path] = None) -> dict:
+    """Load and parse a verified `process.fit` JSON (`multizone.md` §3.3, §5), with the same
+    reader contract as Rust `FitFile`:
+    - `env.fit.v2` + `model == "regime_compound_k2"`;
+    - `env.fit.v3` + `model == "regime_compound_k2_wipe"` with `params.sev_wipe = {C, T}` in [0, 1];
+    - every other combination is refused;
+    - `h_estimate_per_instance_day` is required and `params` validated as `Shape::validate`.
+    If `fit_ref` is an `InputRef` dict `{path, sha256}`, verifies its SHA-256 before parsing.
+    """
+    resolved = _fit_path(fit_ref, root, data_root)
     if isinstance(fit_ref, dict):
         expected = fit_ref.get("sha256")
         actual = content_id(resolved, "file")
@@ -178,6 +217,8 @@ def load_verified_fit(fit_ref, root: Optional[Path] = None, *, data_root: Option
         doc = json.loads(resolved.read_text())
     except (OSError, json.JSONDecodeError) as exc:
         raise PlanError(f"environment.process.fit {resolved}: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise PlanError(f"environment.process.fit {resolved}: not a JSON object")
     schema = doc.get("schema")
     model = doc.get("model")
     if schema == "env.fit.v2":
@@ -197,6 +238,10 @@ def load_verified_fit(fit_ref, root: Optional[Path] = None, *, data_root: Option
                 raise PlanError(f"environment.process.fit: params.sev_wipe.{reg} = {val!r} must be finite in [0, 1]")
     else:
         raise PlanError(f"environment.process.fit: unsupported schema {schema!r} (expected env.fit.v2 or env.fit.v3)")
+    if "h_estimate_per_instance_day" not in doc:
+        raise PlanError("environment.process.fit: h_estimate_per_instance_day is required")
+    _fit_number(doc["h_estimate_per_instance_day"], "h_estimate_per_instance_day")
+    _check_fit_params(doc.get("params"))
     return doc
 
 
@@ -248,17 +293,21 @@ def needs_run_v3(cfg: dict, root: Optional[Path] = None, *, data_root: Optional[
         return True
     proc = env.get("process") or {}
     if proc.get("name") == "regime_compound_k2" and "fit" in proc:
-        fit_ref = proc["fit"]
-        fit_path = Path(input_path(fit_ref))
-        # Load and verify `process.fit` whenever it exists (or is an InputRef); non-existent bare
-        # placeholder paths in synthetic failure-free/unit tests remain on run.v2 unless verified.
-        exists = fit_path.is_absolute() and fit_path.exists()
-        if not exists and not fit_path.is_absolute():
-            exists = any(b is not None and (Path(b) / fit_path).exists() for b in (root, data_root))
-        if isinstance(fit_ref, dict) or exists:
-            fit = load_verified_fit(fit_ref, root=root, data_root=data_root)
-            if fit.get("schema") == "env.fit.v3":
-                return True
+        # A declared fit is always loaded and verified (as Rust does); a missing file is an error.
+        fit = load_verified_fit(proc["fit"], root=root, data_root=data_root)
+        if fit.get("schema") == "env.fit.v3":
+            return True
+    return False
+
+
+def promote_schema(cfg: dict, root: Optional[Path] = None, *, data_root: Optional[Path] = None) -> bool:
+    """Set `cfg["schema"]` to run.v3 when `needs_run_v3`, else keep run.v2 and drop a
+    `[placement]` that normalizes to absent: Rust refuses any `[placement]` on run.v2, and
+    dropping it keeps single-zone ids identical (`multizone.md` §5). Returns whether v3."""
+    if needs_run_v3(cfg, root, data_root=data_root):
+        cfg["schema"] = "run.v3"
+        return True
+    cfg.pop("placement", None)  # needs_run_v3 is False, so any placement normalizes away
     return False
 
 
@@ -577,8 +626,7 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
         cfg["pricing"] = cell.resolved_pricing
         if rep in cell.price_starts:
             cfg["t0_utc"] = cell.price_starts[rep].isoformat()
-    if needs_run_v3(cfg, opts.root, data_root=opts.data_root):
-        cfg["schema"] = "run.v3"
+    if promote_schema(cfg, opts.root, data_root=opts.data_root):
         cfg["candidate"] = {k: v for k, v in cand.v3_table().items() if k != "policy_params"}
         if "max_tail_s" in w:
             cfg["windows"]["max_tail_s"] = float(w["max_tail_s"])

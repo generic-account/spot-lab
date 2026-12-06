@@ -310,8 +310,9 @@ pub fn resolve_placement(cfg: &RunConfig, plans: &[RolePlan]) -> Result<Resolved
         let sb_od_units = sb_od / w;
         let sb_spot_units = sb_spot / w;
         let standby_units = sb_od_units + sb_spot_units;
+        // Standby continues the active round-robin sequence (§2.1: OD, then Spot, then standby).
         for s in 0..standby_units {
-            let z = &zones[(s % k) as usize];
+            let z = &zones[((active_units + s) % k) as usize];
             let market = if s < sb_od_units {
                 Market::OnDemand
             } else {
@@ -393,7 +394,8 @@ pub fn resolve_placement(cfg: &RunConfig, plans: &[RolePlan]) -> Result<Resolved
                 builder.push(Role::Decode, &d.ty.name, z, d_market, false, g, m)?;
             }
         }
-        // Standby per role (round-robin, OD first then Spot).
+        // Standby per role: OD first then Spot, continuing each role's round-robin sequence
+        // after its `n_groups` active units (§2.1: one sequence across classes).
         for (plan, w, sb_od, sb_spot) in [
             (p, p_w, p_sb_od, p_sb_spot),
             (d, d_w, d_sb_od, d_sb_spot),
@@ -407,7 +409,7 @@ pub fn resolve_placement(cfg: &RunConfig, plans: &[RolePlan]) -> Result<Resolved
             let sb_od_units = sb_od / w;
             let sb_spot_units = sb_spot / w;
             for s in 0..(sb_od_units + sb_spot_units) {
-                let z = &zones[(s % k) as usize];
+                let z = &zones[((n_groups + s) % k) as usize];
                 let market = if s < sb_od_units {
                     Market::OnDemand
                 } else {
@@ -568,13 +570,13 @@ assign = "round_robin"
         let plans = plan_roles(&cfg, &provider.catalog).unwrap();
         let res = resolve_placement(&cfg, &plans).unwrap();
 
-        // Active targets: 2, 2, 1. Standby targets: 1, 1, 0.
+        // Active targets: 2, 2, 1. Standby continues the sequence at u=5: targets 1, 0, 1.
         assert_eq!(res.target_active_units[&(Role::Aggregated, "us-east-1a".into())], 2);
         assert_eq!(res.target_active_units[&(Role::Aggregated, "us-east-1b".into())], 2);
         assert_eq!(res.target_active_units[&(Role::Aggregated, "us-east-1c".into())], 1);
         assert_eq!(res.target_standby_units[&(Role::Aggregated, "us-east-1a".into())], 1);
-        assert_eq!(res.target_standby_units[&(Role::Aggregated, "us-east-1b".into())], 1);
-        assert_eq!(res.target_standby_units[&(Role::Aggregated, "us-east-1c".into())], 0);
+        assert_eq!(res.target_standby_units[&(Role::Aggregated, "us-east-1b".into())], 0);
+        assert_eq!(res.target_standby_units[&(Role::Aggregated, "us-east-1c".into())], 1);
 
         // Active order: OD first (u=0 -> 1a, u=1 -> 1b), then Spot (u=2 -> 1c, u=3 -> 1a, u=4 -> 1b).
         let active: Vec<_> = res.instances.iter().filter(|i| !i.standby).collect();
@@ -592,7 +594,7 @@ assign = "round_robin"
                 (4, "us-east-1b", Market::Spot),
             ]
         );
-        // Standby order: OD first (u=5 -> 1a), then Spot (u=6 -> 1b).
+        // Standby order: OD first (u=5 -> 1c), then Spot (u=6 -> 1a), continuing after the active units.
         let standby: Vec<_> = res.instances.iter().filter(|i| i.standby).collect();
         assert_eq!(
             standby
@@ -600,8 +602,8 @@ assign = "round_robin"
                 .map(|i| (i.unit_id, i.zone.as_str(), i.market))
                 .collect::<Vec<_>>(),
             vec![
-                (5, "us-east-1a", Market::OnDemand),
-                (6, "us-east-1b", Market::Spot),
+                (5, "us-east-1c", Market::OnDemand),
+                (6, "us-east-1a", Market::Spot),
             ]
         );
         // 3 zones x 2 markets = 6 pools in universe and reachable.
@@ -631,10 +633,7 @@ zones = ["us-east-1a", "us-east-1b", "us-east-1c"]
         assert!(err.contains("spread-3"), "{err}");
     }
 
-    #[test]
-    fn pd_integral_service_groups_with_pp_members() {
-        // P/D with PP2 prefill (p=2:1 ratio, 1:1 with PP2 => 2 prefill members + 1 decode per group),
-        // 3 service groups across 3 zones: prefill has 6 instances (3 replicas * PP2), decode has 3 instances.
+    fn pd_cfg(zones: &str, decode_extra: &str) -> RunConfig {
         let text = format!(
             r#"
 schema = "run.v3"
@@ -646,7 +645,7 @@ provider = {{ path = "providers/aws.toml", sha256 = "{h}" }}
 zone = "us-east-1a"
 
 [placement]
-zones = ["us-east-1a", "us-east-1b", "us-east-1c"]
+zones = {zones}
 launch = "same_zone"
 
 [engine]
@@ -684,6 +683,7 @@ instance_type = "p5.48xlarge"
 tp = 8
 replicas = 3
 spot_fraction = 0.0
+{decode_extra}
 
 [roles.prefill.pp]
 stage_layers = [16, 16]
@@ -705,7 +705,14 @@ process = {{ name = "none" }}
 "#,
             h = "0".repeat(64)
         );
-        let cfg = RunConfig::from_toml_str(&text).unwrap();
+        RunConfig::from_toml_str(&text).unwrap()
+    }
+
+    #[test]
+    fn pd_integral_service_groups_with_pp_members() {
+        // P/D with PP2 prefill (p=2:1 ratio, 1:1 with PP2 => 2 prefill members + 1 decode per group),
+        // 3 service groups across 3 zones: prefill has 6 instances (3 replicas * PP2), decode has 3 instances.
+        let cfg = pd_cfg(r#"["us-east-1a", "us-east-1b", "us-east-1c"]"#, "");
         let (provider, _) = provider_of(&cfg, repo()).unwrap();
         let plans = plan_roles(&cfg, &provider.catalog).unwrap();
         let res = resolve_placement(&cfg, &plans).unwrap();
@@ -745,6 +752,35 @@ process = {{ name = "none" }}
                 ("us-east-1c", Market::Spot),
             ]
         );
+    }
+
+    #[test]
+    fn pd_standby_continues_round_robin_after_groups() {
+        // 3 service groups over 2 zones (a, b, a); 2 decode standbys continue the sequence at
+        // position 3 (b, a) rather than restarting at zone 0.
+        let cfg = pd_cfg(r#"["us-east-1a", "us-east-1b"]"#, "standby = 2");
+        let (provider, _) = provider_of(&cfg, repo()).unwrap();
+        let plans = plan_roles(&cfg, &provider.catalog).unwrap();
+        let res = resolve_placement(&cfg, &plans).unwrap();
+        let groups: Vec<_> = res
+            .instances
+            .iter()
+            .filter(|i| i.role == Role::Decode && !i.standby)
+            .map(|i| (i.unit_id, i.zone.as_str()))
+            .collect();
+        assert_eq!(groups, vec![(0, "us-east-1a"), (1, "us-east-1b"), (2, "us-east-1a")]);
+        let standby: Vec<_> = res
+            .instances
+            .iter()
+            .filter(|i| i.standby)
+            .map(|i| (i.role, i.unit_id, i.zone.as_str()))
+            .collect();
+        assert_eq!(
+            standby,
+            vec![(Role::Decode, 3, "us-east-1b"), (Role::Decode, 4, "us-east-1a")]
+        );
+        assert_eq!(res.target_standby_units[&(Role::Decode, "us-east-1a".into())], 1);
+        assert_eq!(res.target_standby_units[&(Role::Decode, "us-east-1b".into())], 1);
     }
 
     #[test]

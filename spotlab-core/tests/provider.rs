@@ -148,6 +148,10 @@ fn loads_providers_aws_toml() {
         ),
         None
     );
+    // No implicit source-region default: an unlisted corridor out of a priced region is unpriced.
+    assert_eq!(model.transfer.inter_region_rate("us-east-1", "eu-west-1"), None);
+    assert_eq!(model.transfer.store_cross_region_rate("us-west-2", "eu-west-1"), None);
+    assert_eq!(model.transfer.inter_region_rate("us-east-2", "us-west-2"), Some(0.02));
 
     // MZ0 network terms, AZ IDs, and regional offerings.
     assert!(!model.network.efa_cross_zone);
@@ -207,6 +211,38 @@ fn rejects_bad_files() {
         "{text}\n[[instance_type]]\nname = \"p5.48xlarge\"\ngpu = \"h100_sxm\"\ngpus = 8\nhbm_gib_per_gpu = 80\nintra_node = \"nvlink\"\nnic_total_gbps = 3200\n"
     );
     assert!(ProviderSpec::from_toml_str(&dup).is_err());
+}
+
+#[test]
+fn inter_region_corridors_and_declared_defaults() {
+    let text = aws_text();
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("inter_region_per_gb = "))
+        .unwrap()
+        .to_owned();
+    // An explicitly declared "<src>->*" default covers other destinations; listed corridors win.
+    let wild = text.replacen(
+        &line,
+        "inter_region_per_gb = { \"us-east-1->us-east-2\" = 0.01, \"us-east-1->*\" = 0.02 }",
+        1,
+    );
+    let model = ProviderSpec::from_toml_str(&wild).unwrap().build(0.3).unwrap();
+    assert_eq!(model.transfer.inter_region_rate("us-east-1", "us-east-2"), Some(0.01));
+    assert_eq!(model.transfer.inter_region_rate("us-east-1", "eu-west-1"), Some(0.02));
+    assert_eq!(model.transfer.inter_region_rate("us-east-2", "us-east-1"), None);
+
+    // Keys must be directed corridors with distinct regions; "*" only as a destination.
+    for bad in [
+        "{ \"us-east-1\" = 0.02 }",
+        "{ \"*->us-east-1\" = 0.02 }",
+        "{ \"us-east-1->us-east-1\" = 0.0 }",
+        "{ \"us-east-1->us-east-2\" = -0.01 }",
+    ] {
+        let t = text.replacen(&line, &format!("inter_region_per_gb = {bad}"), 1);
+        let res = ProviderSpec::from_toml_str(&t).and_then(|s| s.build(0.3));
+        assert!(res.is_err(), "{bad}");
+    }
 }
 
 #[test]

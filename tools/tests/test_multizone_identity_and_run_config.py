@@ -104,6 +104,75 @@ def test_run_config_promotion_triggers():
         assert needs_run_v3(cfg, ROOT), f"expected run.v3 promotion for {name}"
 
 
+def test_promote_schema_drops_normalized_placement_for_run_v2():
+    from tools.planner.plan.run_config import promote_schema
+
+    base = _base_v2_cfg()
+    norm = copy.deepcopy(base)
+    norm["placement"] = {"zones": ["us-east-1a"], "launch": "same_zone", "assign": "round_robin"}
+    assert promote_schema(norm, ROOT) is False
+    assert norm["schema"] == "run.v2" and "placement" not in norm
+    # Identical to the config that never had a placement block (single-zone ids unchanged).
+    assert id_of(norm) == id_of(base)
+
+    multi = copy.deepcopy(base)
+    multi["placement"] = {"zones": ["us-east-1a", "us-east-1b"]}
+    assert promote_schema(multi, ROOT) is True
+    assert multi["schema"] == "run.v3" and multi["placement"]["zones"] == ["us-east-1a", "us-east-1b"]
+
+
+def test_run_v2_placement_parity_with_rust(binary, tmp_path):
+    """Rust refuses any [placement] on run.v2; the planner never emits one (promote_schema)."""
+    from tools.planner.plan.run_config import promote_schema
+
+    cfg = tomllib.loads((ROOT / "spotlab/tests/golden/fixtures/drain.toml").read_text())
+    cfg["placement"] = {"zones": [cfg["zone"]]}
+    raw = tmp_path / "raw.toml"
+    raw.write_text(tomli_w.dumps(cfg))
+    rust = subprocess.run([str(binary), "identity", str(raw)], cwd=ROOT, capture_output=True, text=True)
+    assert rust.returncode != 0 and "require run.v3" in (rust.stdout + rust.stderr)
+    assert promote_schema(cfg, ROOT) is False and "placement" not in cfg
+    emitted = tmp_path / "emitted.toml"
+    emitted.write_text(tomli_w.dumps(cfg))
+    subprocess.run([str(binary), "identity", str(emitted)], cwd=ROOT, check=True, capture_output=True)
+
+
+def test_load_verified_fit_matches_rust_reader(tmp_path):
+    v2 = json.loads((ROOT / FIT_V2).read_text())
+
+    def write(name, doc):
+        path = tmp_path / name
+        path.write_text(json.dumps(doc))
+        return str(path)
+
+    no_h = {k: v for k, v in v2.items() if k != "h_estimate_per_instance_day"}
+    with pytest.raises(PlanError, match="h_estimate_per_instance_day"):
+        load_verified_fit(write("no_h.json", no_h))
+    with pytest.raises(PlanError, match="h_estimate_per_instance_day"):
+        load_verified_fit(write("null_h.json", dict(v2, h_estimate_per_instance_day=None)))
+    for mutate, match in [
+        (lambda p: p.update(pi_T=1.5), "pi_T"),
+        (lambda p: p.update(kappa=0.0), "kappa"),
+        (lambda p: p.pop("tau_T_s"), "tau_T_s"),
+        (lambda p: p["severity"]["C"].update(mean=0.001), "severity.C.mean"),
+        (lambda p: p["severity"]["T"].update(conc=-1.0), "severity.T.conc"),
+        (lambda p: p.pop("severity"), "severity"),
+    ]:
+        doc = copy.deepcopy(v2)
+        mutate(doc["params"])
+        with pytest.raises(PlanError, match=match):
+            load_verified_fit(write("bad.json", doc))
+
+
+def test_missing_relative_fit_is_an_error_not_run_v2(tmp_path):
+    cfg = _base_v2_cfg()
+    cfg["environment"]["process"]["fit"] = "data/env/does_not_exist.json"
+    with pytest.raises(PlanError, match="not found"):
+        needs_run_v3(cfg, ROOT, data_root=tmp_path)
+    with pytest.raises(PlanError, match="not found"):
+        load_verified_fit("data/env/does_not_exist.json", ROOT, data_root=tmp_path)
+
+
 def test_load_verified_fit_contract_and_digest(tmp_path):
     v2 = load_verified_fit(FIT_V2, ROOT)
     assert v2["schema"] == "env.fit.v2"

@@ -145,42 +145,38 @@ pub struct TransferPricing {
     pub same_zone_per_gb: f64,
     /// Charged once on each side of a cross-zone transfer.
     pub cross_zone_per_gb_each_way: f64,
-    /// Inter-region EC2 transfer OUT rate ($/GB) keyed by source region (destination inbound is $0).
+    /// Inter-region instance-to-instance transfer rates ($/GB, billed OUT at the source;
+    /// destination inbound is $0), keyed by directed corridor `"<src>-><dst>"`. A key
+    /// `"<src>->*"` explicitly declares a default for every destination of `src`; a corridor that
+    /// is neither listed nor covered by a declared default is unpriced (`None`).
     #[serde(default)]
     pub inter_region_per_gb: BTreeMap<String, f64>,
-    /// Optional directed inter-region EC2 overrides (`"<src>-><dst>" = $/GB`), taking precedence
-    /// over `inter_region_per_gb` (e.g. AWS `us-east-1->us-east-2` discounted corridor).
-    #[serde(default)]
-    pub inter_region_pair_per_gb: BTreeMap<String, f64>,
-    /// Object-store -> EC2 transfer rate ($/GB) within the same region (AWS S3->EC2: 0.0).
+    /// Object-store -> instance transfer rate ($/GB) within the same region (AWS S3->EC2: 0.0).
     /// Absent = unknown.
     #[serde(default)]
     pub store_same_region_per_gb: Option<f64>,
-    /// Object-store -> EC2 cross-region transfer OUT rate ($/GB) keyed by source region.
+    /// Object-store -> instance cross-region rates ($/GB), keyed like `inter_region_per_gb`.
     #[serde(default)]
     pub store_cross_region_per_gb: BTreeMap<String, f64>,
-    /// Optional directed store->instance cross-region overrides (`"<src>-><dst>" = $/GB`).
-    #[serde(default)]
-    pub store_cross_region_pair_per_gb: BTreeMap<String, f64>,
 }
 
 impl TransferPricing {
-    /// Inter-region EC2 transfer rate ($/GB) from `src_region` to `dst_region` (OUT from source).
-    pub fn inter_region_rate(&self, src_region: &str, dst_region: &str) -> Option<f64> {
-        let pair = format!("{src_region}->{dst_region}");
-        self.inter_region_pair_per_gb
-            .get(&pair)
-            .or_else(|| self.inter_region_per_gb.get(src_region))
+    /// Directed corridor lookup: `"<src>-><dst>"`, else a declared `"<src>->*"` default, else
+    /// `None` (never an implicit source-region fallback).
+    fn corridor_rate(map: &BTreeMap<String, f64>, src: &str, dst: &str) -> Option<f64> {
+        map.get(&format!("{src}->{dst}"))
+            .or_else(|| map.get(&format!("{src}->*")))
             .copied()
+    }
+
+    /// Inter-region instance transfer rate ($/GB) from `src_region` to `dst_region`.
+    pub fn inter_region_rate(&self, src_region: &str, dst_region: &str) -> Option<f64> {
+        Self::corridor_rate(&self.inter_region_per_gb, src_region, dst_region)
     }
 
     /// Store -> instance cross-region transfer rate ($/GB) from `src_region` to `dst_region`.
     pub fn store_cross_region_rate(&self, src_region: &str, dst_region: &str) -> Option<f64> {
-        let pair = format!("{src_region}->{dst_region}");
-        self.store_cross_region_pair_per_gb
-            .get(&pair)
-            .or_else(|| self.store_cross_region_per_gb.get(src_region))
-            .copied()
+        Self::corridor_rate(&self.store_cross_region_per_gb, src_region, dst_region)
     }
 
     /// Total cost of moving `bytes` over `path` without region context.
@@ -475,12 +471,22 @@ fn check_opt(field: &str, v: Option<f64>) -> Result<(), CoreError> {
     v.map_or(Ok(()), |v| check_finite_nonneg(field, v))
 }
 
-fn check_region_pair(field: &str, pair: &str) -> Result<(), CoreError> {
+/// A directed `"<src>-><dst>"` key; `wildcard` also allows a declared `"<src>->*"` default.
+fn check_region_pair(field: &str, pair: &str, wildcard: bool) -> Result<(), CoreError> {
     match pair.split_once("->") {
-        Some((src, dst)) if !src.is_empty() && !dst.is_empty() && !dst.contains("->") => Ok(()),
+        Some((src, dst))
+            if !src.is_empty()
+                && src != "*"
+                && !dst.is_empty()
+                && !dst.contains("->")
+                && (wildcard || dst != "*")
+                && src != dst =>
+        {
+            Ok(())
+        }
         _ => Err(CoreError::invalid(
             field,
-            format!("expected \"<src>-><dst>\", got {pair:?}"),
+            format!("expected \"<src>-><dst>\" with distinct regions, got {pair:?}"),
         )),
     }
 }
@@ -616,41 +622,21 @@ impl ProviderSpec {
             "transfer.store_same_region_per_gb",
             self.transfer.store_same_region_per_gb,
         )?;
-        for (region, &rate) in &self.transfer.inter_region_per_gb {
-            if region.is_empty() {
-                return Err(CoreError::invalid("transfer.inter_region_per_gb", "empty region"));
+        for (field, map) in [
+            ("transfer.inter_region_per_gb", &self.transfer.inter_region_per_gb),
+            ("transfer.store_cross_region_per_gb", &self.transfer.store_cross_region_per_gb),
+        ] {
+            for (pair, &rate) in map {
+                check_region_pair(field, pair, true)?;
+                check_finite_nonneg(&format!("{field}[{pair}]"), rate)?;
             }
-            check_finite_nonneg(&format!("transfer.inter_region_per_gb[{region}]"), rate)?;
-        }
-        for (pair, &rate) in &self.transfer.inter_region_pair_per_gb {
-            check_region_pair("transfer.inter_region_pair_per_gb", pair)?;
-            check_finite_nonneg(&format!("transfer.inter_region_pair_per_gb[{pair}]"), rate)?;
-        }
-        for (region, &rate) in &self.transfer.store_cross_region_per_gb {
-            if region.is_empty() {
-                return Err(CoreError::invalid(
-                    "transfer.store_cross_region_per_gb",
-                    "empty region",
-                ));
-            }
-            check_finite_nonneg(
-                &format!("transfer.store_cross_region_per_gb[{region}]"),
-                rate,
-            )?;
-        }
-        for (pair, &rate) in &self.transfer.store_cross_region_pair_per_gb {
-            check_region_pair("transfer.store_cross_region_pair_per_gb", pair)?;
-            check_finite_nonneg(
-                &format!("transfer.store_cross_region_pair_per_gb[{pair}]"),
-                rate,
-            )?;
         }
         check_opt(
             "network.cross_az_latency_ms",
             self.network.cross_az_latency_ms,
         )?;
         for (pair, &ms) in &self.network.inter_region_latency_ms {
-            check_region_pair("network.inter_region_latency_ms", pair)?;
+            check_region_pair("network.inter_region_latency_ms", pair, false)?;
             check_finite_nonneg(&format!("network.inter_region_latency_ms[{pair}]"), ms)?;
         }
         for (region, spec) in &self.regions {

@@ -1173,4 +1173,50 @@ fn multizone_a0_fixture_and_c1_invariants() {
     // Rebase relative paths for repo().
     let err = identify(&toml::to_string(&bad_xreg).unwrap(), repo(), &mut cache).unwrap_err();
     assert!(err.contains("missing cross-region store transfer price"), "{err}");
+
+    // EC2 corridors: with per-region weight stores but cross-region migration allowed, the
+    // us-east-1 <-> eu-west-1 corridor is unpriced (aws.toml lists study-region corridors only and
+    // declares no "<src>->*" default), so the run is refused rather than billed at a fallback.
+    bad_xreg["network"]["inter_zone"]["weight_store"] = Value::String("per_region".into());
+    bad_xreg["network"]["inter_zone"]["migration_scope"] = Value::String("allow".into());
+    let err = identify(&toml::to_string(&bad_xreg).unwrap(), repo(), &mut cache).unwrap_err();
+    assert!(err.contains("missing cross-region EC2 transfer price"), "{err}");
+}
+
+#[test]
+fn run_v2_refuses_fit_v3_and_placement_at_identify() {
+    let text =
+        fs::read_to_string(repo().join("spotlab/tests/golden/fixtures/drain.toml")).unwrap();
+    let process = text
+        .lines()
+        .find(|l| l.starts_with("process = "))
+        .unwrap()
+        .to_owned();
+    let mut cache = ContentCache::default();
+    let with_fit = |fit: &str| {
+        text.replace(
+            &process,
+            &format!("process = {{ name = \"regime_compound_k2\", fit = \"{fit}\" }}"),
+        )
+    };
+    identify(
+        &with_fit("spotlab-core/tests/fixtures/env/fit_us-east-2a.json"),
+        repo(),
+        &mut cache,
+    )
+    .unwrap();
+    let err = identify(
+        &with_fit("spotlab/tests/fixtures/env/fit_v3_wipe.json"),
+        repo(),
+        &mut cache,
+    )
+    .unwrap_err();
+    assert!(err.starts_with("config_error:"), "{err}");
+    assert!(err.contains("env.fit.v3 fit requires run.v3"), "{err}");
+
+    // Planner/Rust parity rule: run.v2 carries no [placement], even one that normalizes away
+    // (the planner drops it before emitting run.v2; see test_multizone_identity_and_run_config).
+    let norm = format!("{text}\n[placement]\nzones = [\"us-east-1a\"]\n");
+    let err = identify(&norm, repo(), &mut cache).unwrap_err();
+    assert!(err.contains("require run.v3"), "{err}");
 }
