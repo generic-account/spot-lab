@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 // SPOTLAB: PP (docs/design/pp.md §3.2).
 #[path = "pp.rs"]
 mod pp;
-pub use pp::{PpEntry, PpFormed, PpRetired};
+pub use pp::{PpEntry, PpEntryOutcome, PpFormed, PpRetired};
 
 /// What became of a request offered to the staged-read path. Every arm
 /// that hands the request back must change some admission input before the

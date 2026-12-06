@@ -1519,7 +1519,7 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `context_tokens` | u32 | no | tokens | positions resident before the pass (prefix KV of a prefill chunk; context of a decode) |
 | `num_tokens` | u32 | no | tokens | positions computed: the prefill chunk or the decode verify width |
 | `num_output` | u16 | no | tokens | output tokens the pass produced for the entry (saturates) |
-| `dropped` | bool | no | - | pipelined PP pass: the request left while the pass was in flight (cancelled, preempted, or async V2: finished before a decode formed after its EOS, a wasted row); computed and priced at submission, num_output 0 |
+| `outcome` | dict | no | - | live (its attempt live at retirement; every non-PP entry) / stale (pipelined PP: the request was preempted while the entry was in flight; num_output is the sampled token still delivered, 0 or 1) / cancelled (cancelled while in flight; num_output 0) / wasted (async V2: the request finished before this decode, formed past its EOS, retired; num_output 0). Non-live entries were computed and priced at submission |
 
 **`pp_stages.parquet` (`pp_stages.v1`, `--passes` only): one row per stage of a retired pipelined PP pass.** Row order: (pass, stage) ascending.
 
@@ -1773,18 +1773,23 @@ level, the flag is never part of `run.toml`, `run_id`, planner keys or `spec_has
 
 The columns are in the generated tables of §6.7.2. `passes` has one row per pass (`pass`,
 `pool`, `worker`, `start_s`, `end_s`, `entries`, `rows`, `pp_seq`). `pass_entries` has one row
-per entry (request, prefill flag, context, tokens computed, outputs, `dropped`). `pp_stages` has P
+per entry (request, prefill flag, context, tokens computed, outputs, `outcome`). `pp_stages` has P
 rows per retired pipelined PP pass (planned `tau_s`, compute and outbound hop times, `wire_bytes`)
 and is empty when no pool is pipelined. All three join on `pass`.
 
 - **Async V2** (`runner = "async_v2"`). `passes.pp_step` is the scheduler step that formed the pass.
   Zero-row steps (empty and cleanup formations) form no batch and have no rows, so they are the
   gaps in a worker's `pp_step` sequence. A decode formed after its request's EOS (the async stop
-  rule's wasted row) retires with its request gone, as a `dropped` entry.
+  rule's wasted row) retires with its request gone, as a `wasted` entry.
+- **Entry outcome** (`pass_entries.outcome`), from the scheduler's retirement of each entry:
+  `live`; `stale` (preempted while in flight, its sampled token still delivered: `num_output` 1,
+  or 0 for a row that samples nothing); `cancelled`; `wasted`. Summed over all entries, `num_output`
+  equals the tokens delivered.
 - **Width.** `pp_stages.stages` is the P of the execution that ran the pass. A replica re-formed at
   another width (`pp_shrink_restart`) has a new execution, with its own width.
 - **Pass replay** (`analysis/pp_trace.py`). It covers one fixed-width sync V1 execution, and refuses
-  async V2 runs and width changes with an error rather than misreporting them.
+  P/D (disaggregated) runs, async V2 runs (any `runner`, global or role-scoped, or `pp_step`
+  recorded) and width changes with an error rather than misreporting them.
 
 **Size.** Measured on a 13 h Llama-3.1-70B BF16 fleet run: p5 TP4 × 6 replicas, P = 1, Mooncake
 workload, `standard` level. About 546k passes per hour (91k per replica-hour) with 7.6 entries each.
