@@ -168,7 +168,7 @@ impl Driver {
             .collect();
         let id = txn.id;
         for &(key, worker) in &txn.sources {
-            self.engine.freeze_pp_worker(worker)?;
+            self.engine.freeze_worker(worker)?;
             self.rt.replicas.get_mut(key.replica.0).unwrap().in_txn = true;
         }
         for t in &txn.targets {
@@ -382,7 +382,7 @@ impl Driver {
                 || self.ss_known_broken(t)
                 || (!t.staging
                     && !self.ss_fence_broken(t)
-                    && t.sources.iter().all(|&(_, w)| self.engine.pp_quiesced(w)))
+                    && t.sources.iter().all(|&(_, w)| self.engine.worker_quiesced(w)))
         })
     }
 
@@ -397,7 +397,7 @@ impl Driver {
         if self.ss_fence_broken(txn) {
             return Ok(false); // Held until the detection.
         }
-        if !txn.staging && txn.sources.iter().all(|&(_, w)| self.engine.pp_quiesced(w)) {
+        if !txn.staging && txn.sources.iter().all(|&(_, w)| self.engine.worker_quiesced(w)) {
             self.pp_txn_cutover()?;
             return Ok(true);
         }

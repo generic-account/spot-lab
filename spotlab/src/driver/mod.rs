@@ -53,6 +53,7 @@ pub mod instances;
 pub mod observe;
 pub mod outputs;
 mod legacy_api;
+pub mod readout;
 mod passes;
 mod pp_trace;
 mod runtime;
@@ -78,9 +79,10 @@ use spotlab_core::provider::LaunchLocation;
 use spotlab_core::{
     AbortReason, Availability, EnvironmentProcess, EventId, FailKind, FailedInfo, InstanceId,
     LifecycleState, Market, MigrationId, MigrationKind, MigrationReport, OpenLoopSource, Outcome,
-    Peek, PoolEvent, PoolKey, PpFailure, PpPhysicalLossKind, ProviderModel, RecoveryPolicy,
-    ReplicaId, ReplicaMember, ReplicaState, ReplicaView, RequestId, Role, SessionSource, Time, Timeline, VictimModel, WindowOutcome, WorkerRef,
+    Peek, PoolEvent, PoolKey, PpFailure, PpPhysicalLossKind, ProviderModel,
+    ReplicaId, ReplicaMember, ReplicaState, RequestId, Role, SessionSource, Time, Timeline, VictimModel, WindowOutcome, WorkerRef,
 };
+use spotlab_core::legacy::{RecoveryPolicy, ReplicaView};
 use spotlab_core::{PolicyNote, RebalanceTransition};
 use sha2::{Digest, Sha256};
 
@@ -886,7 +888,19 @@ impl Driver {
         }
     }
 
+    /// The run loop's wake time: now while Phase 8 work is due (spec §3.1, review B4), else
+    /// [`Self::next_external_excluding_starts`].
     fn next_external(&self) -> Option<Time> {
+        if self.rt_starts_due() {
+            return Some(self.now);
+        }
+        self.next_external_excluding_starts()
+    }
+
+    /// The earliest external event (environment, source, driver queue, buffer, timeouts,
+    /// detections), leaving out the engine's own pending starts and due activations: the
+    /// Phase 8 guard and the engine's external fence.
+    fn next_external_excluding_starts(&self) -> Option<Time> {
         let mut t: Option<Time> = None;
         let mut m = |x: Option<Time>| {
             if let Some(x) = x {
@@ -895,7 +909,7 @@ impl Driver {
         };
         m(self.env.peek_time());
         m(self.source_peek());
-        m(self.rt_next_external());
+        m(self.rt_next_external_excluding_starts());
         m(self.ext.keys().next().map(|k| k.0 .0));
         if self.gate_open() {
             m(self.buf.next_due());
@@ -904,14 +918,9 @@ impl Driver {
         t.map(|x| spotlab_core::max_time(x, self.now))
     }
 
-    /// Whether a role's IL pool has a worker taking new work, or one whose join is scheduled
-    /// (an arrival at a worker's join time is routed to it, §8.2 rule 7).
+    /// Whether a role's IL pool has a worker taking new work.
     fn pool_active(&self, pool: PoolId) -> bool {
-        self.engine
-            .pool_members(pool)
-            .iter()
-            .any(|(_, s)| *s == WorkerState::Active)
-            || self.rt.joining.iter().any(|&(p, _)| p == pool)
+        self.engine.pool_members(pool).iter().any(|(_, s)| *s == WorkerState::Active)
     }
 
     /// §8.3: the buffer holds work while the entry pool or (P/D) the decode pool has no active
@@ -928,7 +937,7 @@ impl Driver {
         let base = self.tail_end();
         // SPOTLAB: PP package 3. A cancelled request's batches still occupy compute and hops
         // (pp.md §3.3 A5): run their stage events to retirement first.
-        let pp_busy = self.engine.pp_batches_in_flight();
+        let pp_busy = self.engine.has_batches_in_flight();
         match self.workload {
             Workload::Sessions(_) => t_next > base.max(p.t_end + p.t_sess_max) && !pp_busy,
             Workload::Open(_) => {
@@ -987,7 +996,7 @@ impl Driver {
                 _ => false,
             };
             if engine_first {
-                let o = self.engine.step()?;
+                let o = self.engine_step()?;
                 self.now = spotlab_core::max_time(self.now, o.time);
                 self.dispatch_engine(o)?;
             } else {
@@ -1022,12 +1031,19 @@ impl Driver {
         self.engine.advance_to(tx);
         self.now = tx;
         self.process_external(tx)?;
+        // Phase 8: only once nothing else is due at tx.
         if self.engine.next_queued_event_time().is_none_or(|at| at > tx)
-            && self.ext.first_key_value().is_none_or(|(key, _)| key.0.0 > tx)
+            && self.next_external_excluding_starts().is_none_or(|at| at > tx)
         {
             self.rt_start_fence()?;
         }
         Ok(())
+    }
+
+    /// `Engine::step` with the external fence set first (spec §2(b) stepping rule 1).
+    fn engine_step(&mut self) -> Result<StepOutcome, String> {
+        self.engine.set_external_fence(self.next_external_excluding_starts());
+        self.engine.step()
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1235,8 +1251,7 @@ impl Driver {
             }
         }
         match o.worker_event {
-            Some(WorkerEvent::Joined { worker, .. }) => {
-                self.rt.joining.retain(|&(_, w)| w != worker);
+            Some(WorkerEvent::Joined { .. }) => {
                 self.flush_pending()?;
             }
             Some(WorkerEvent::Removed {
@@ -1459,7 +1474,7 @@ impl Driver {
     fn drain_kill_reports(&mut self, n: usize) -> Result<Vec<FailedInfo>, String> {
         let mut out = Vec::new();
         for _ in 0..n {
-            let o = self.engine.step()?;
+            let o = self.engine_step()?;
             // A deferred kill (arch §8.9) reports its failures without a removal.
             if !matches!(o.kind, StepKind::WorkerRemoved | StepKind::Report)
                 || o.time.total_cmp(&self.now) != Ordering::Equal
@@ -1756,7 +1771,7 @@ impl Driver {
     fn step_6a(&mut self, t: Time) -> Result<(), String> {
         if self.tracked_drain_outstanding() {
             while self.engine.next_queued_event_time() == Some(t) {
-                let o = self.engine.step()?;
+                let o = self.engine_step()?;
                 self.now = spotlab_core::max_time(self.now, o.time);
                 self.dispatch_engine(o)?;
             }
@@ -2182,7 +2197,7 @@ impl Driver {
     /// `kill_workers` / `terminate` among them.
     fn dispatch<F>(&mut self, subject: Option<InstanceId>, f: F) -> Result<(), String>
     where
-        F: FnOnce(&mut dyn RecoveryPolicy, &mut dyn spotlab_core::Ctx),
+        F: FnOnce(&mut dyn RecoveryPolicy, &mut dyn spotlab_core::legacy::Ctx),
     {
         let mut f = Some(f);
         self.dispatch_dyn(subject, &mut |p, c| (f.take().expect("called once"))(p, c))
@@ -2191,7 +2206,7 @@ impl Driver {
     fn dispatch_dyn(
         &mut self,
         subject: Option<InstanceId>,
-        f: &mut dyn FnMut(&mut dyn RecoveryPolicy, &mut dyn spotlab_core::Ctx),
+        f: &mut dyn FnMut(&mut dyn RecoveryPolicy, &mut dyn spotlab_core::legacy::Ctx),
     ) -> Result<(), String> {
         let mut policy = self.policy.take().expect("policy re-entered");
         let pname = policy.name();

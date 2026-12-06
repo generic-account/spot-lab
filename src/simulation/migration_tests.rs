@@ -1960,7 +1960,13 @@ fn legacy_handoff_holds_the_skipped_prefix_on_the_decoder() {
 #[test]
 fn a_landed_handoff_recomputes_a_prefix_evicted_after_its_hold_went() {
     for nixl in [false, true] {
-        let mut e = if nixl { pp_pd_small_decoder(2.0, 0.5, 8) } else { pd_with(1, 1e9, scheduler(16, 8)) };
+        let mut e = if nixl {
+            pp_pd_small_decoder(2.0, 0.5, 8)
+        } else {
+            let mut e = pd_with(1, 1e9, scheduler(16, 8));
+            e.set_handoff_connector(HandoffConnector::FirstTokenWithKv);
+            e
+        };
         assert_eq!(e.handoff_connector() == HandoffConnector::Nixl, nixl);
         e.submit(hashed_req("c", 0.0, &[1, 2], 2));
         e.submit(hashed_req("b", 20.0, &[1, 2, 3], 2));
@@ -2301,4 +2307,103 @@ fn a_prefill_shrunk_to_pp1_hands_off_in_one_leg() {
     let h = shrunk_pp3_handoff(1);
     assert_eq!(h.bytes, 4 * BLOCK_BYTES);
     assert_eq!(h.legs.iter().map(|l| (l.layers, l.bytes)).collect::<Vec<_>>(), vec![(8, 4 * BLOCK_BYTES)]);
+}
+
+/// WP3: explicit `HandoffConnector` (`Nixl` default vs `FirstTokenWithKv`
+/// opt-in) works identically at both `P = 1` and `P = 2`, independent of `pp > 1`.
+#[test]
+fn nixl_vs_first_token_with_kv_at_p1_and_p2() {
+    let make_engine = |p: u32, connector: HandoffConnector| -> Engine {
+        let mut e = if p == 2 {
+            pp_pd(2.0, 0.5, 4)
+        } else {
+            let topo = DisaggTopology {
+                prefill: nic_cluster(1, 2.0),
+                decode: nic_cluster(1, 0.5),
+                kv_link_bw: Some(1e12),
+            };
+            Engine::new(
+                Topology::from_disagg_per_pool(&topo, model(), pp_sched(), scheduler(4, 512))
+                    .unwrap()
+                    .with_router(&RouterConfig::RoundRobin {}),
+            )
+        };
+        // Default connector is Nixl at every P (not keyed on pp > 1).
+        assert_eq!(e.handoff_connector(), HandoffConnector::Nixl);
+        e.set_handoff_connector(connector);
+        assert_eq!(e.handoff_connector(), connector);
+        e
+    };
+
+    for p in [1u32, 2] {
+        // 1. Nixl: max_tokens = 1 and max_tokens = 3 both hand off; decoder
+        // recomputes row L - 1 and emits the client's first token after delivery.
+        for target_out in [1u32, 3] {
+            let mut e = make_engine(p, HandoffConnector::Nixl);
+            e.submit(Request::new("r".into(), 0, 0.0, 64, target_out));
+            let outs = run(&mut e);
+            let h = handoffs(&outs);
+            assert_eq!(h.len(), 1, "P={p} Nixl out={target_out}: must hand off");
+            assert_eq!(h[0].legs.len(), p as usize, "P={p} Nixl legs");
+            let dec = progress_of(&outs, "r", 1);
+            assert_eq!(dec.len(), target_out as usize, "P={p} Nixl dec={dec:?}");
+            // First decoder pass recomputes row 63 (was_prefill = true, 1 token).
+            assert_eq!((dec[0].1, dec[0].2, dec[0].3), (true, 63, 1), "P={p} Nixl dec={dec:?}");
+            let cs = commits(&outs, "r");
+            assert_eq!(cs.len(), target_out as usize, "P={p} Nixl commits={cs:?}");
+            let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+            assert_eq!(done.len(), 1);
+            let t = done[0];
+            assert_eq!(t.num_output_tokens, target_out);
+            assert!(
+                near(t.first_token_time, t.handoff_done_time + 0.5),
+                "P={p} Nixl: first_token {} vs handoff {} + 0.5",
+                t.first_token_time,
+                t.handoff_done_time
+            );
+            assert!(near(cs[0], t.first_token_time));
+        }
+
+        // 2. FirstTokenWithKv with max_tokens = 1: finishes on prefill, 0 hand-offs.
+        {
+            let mut e = make_engine(p, HandoffConnector::FirstTokenWithKv);
+            e.submit(Request::new("r1".into(), 0, 0.0, 64, 1));
+            let outs = run(&mut e);
+            assert!(handoffs(&outs).is_empty(), "P={p} FirstTokenWithKv out=1: no hand-off");
+            let cs = commits(&outs, "r1");
+            assert_eq!(cs.len(), 1, "P={p} FirstTokenWithKv out=1 commits={cs:?}");
+            let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+            assert_eq!(done.len(), 1);
+            assert_eq!(done[0].num_output_tokens, 1);
+            assert!(near(done[0].first_token_time, 2.0), "P={p} {:?}", done[0]);
+            assert!(near(cs[0], 2.0));
+        }
+
+        // 3. FirstTokenWithKv with max_tokens = 3: first token travels with KV
+        // and commits at delivery; decoder runs only 2 pure decode steps.
+        {
+            let mut e = make_engine(p, HandoffConnector::FirstTokenWithKv);
+            e.submit(Request::new("r3".into(), 0, 0.0, 64, 3));
+            let outs = run(&mut e);
+            let h = handoffs(&outs);
+            assert_eq!(h.len(), 1, "P={p} FirstTokenWithKv out=3");
+            assert_eq!(h[0].legs.len(), p as usize);
+            let dec = progress_of(&outs, "r3", 1);
+            assert_eq!(dec.len(), 2, "P={p} FirstTokenWithKv dec={dec:?}");
+            assert!(dec.iter().all(|d| !d.1 && d.3 == 1), "P={p} pure decode: {dec:?}");
+            let cs = commits(&outs, "r3");
+            assert_eq!(cs.len(), 3, "P={p} FirstTokenWithKv commits={cs:?}");
+            let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+            assert_eq!(done.len(), 1);
+            let t = done[0];
+            assert_eq!(t.num_output_tokens, 3);
+            assert!(
+                near(t.first_token_time, t.handoff_done_time),
+                "P={p} FirstTokenWithKv: first_token {} vs handoff {}",
+                t.first_token_time,
+                t.handoff_done_time
+            );
+            assert!(near(cs[0], t.handoff_done_time));
+        }
+    }
 }

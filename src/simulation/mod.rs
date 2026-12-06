@@ -20,7 +20,7 @@ pub mod spec;
 pub use engine::{
     Engine, EvictOutcome, FailedRequest, FailureReason, HandoffConnector, HandoffEnd, HandoffFlow, HandoffStats,
     HeldRequest, IterationInfo, MigrationAbortReason, MigrationConfig, MigrationEvent,
-    MigrationEventKind, MigrationMode, MigrationRefused, Placement, PassEntryEnd, PoolId, PpBatchRecord, PpComputeRecord, PpHopRecord, PpPassTimes, PpPoolMeta, PpRequestRecord, PpTiming, PpTrace, PpVariant, StageSplit,
+    MigrationEventKind, MigrationMode, MigrationRefused, Placement, PassEntryEnd, PoolId, PpBatchRecord, PpComputeRecord, PpHopRecord, PpPassTimes, PassStageTimes, PassEventStats, PpPoolMeta, PpRequestRecord, PpTiming, PpTrace, PpVariant, StageSplit,
     RequestProgress, RequestTiming, StepKind, StepOutcome, Topology, WorkerEvent, WorkerGauge,
     WorkerId, WorkerState,
 };
@@ -606,18 +606,15 @@ bandwidth = 1e12
         engine.submit(Request::new("a".into(), 0, 0.0, 640, 4));
         let (timings, progress) = run_until_with_progress(&mut engine, 1);
         // Exactly one prefill pass, on the prefill pool (pool 0).
-        let prefills: Vec<_> = progress.iter().filter(|p| p.2).collect();
+        let prefills: Vec<_> = progress.iter().filter(|p| p.0 == 0 && p.2).collect();
         assert_eq!(prefills.len(), 1, "{progress:?}");
-        assert_eq!(prefills[0].0, 0);
         assert_eq!(prefills[0].3, 640);
-        // Every decode-pool pass is a decode step.
-        assert!(
-            progress
-                .iter()
-                .filter(|p| p.0 == 1)
-                .all(|p| !p.2 && p.3 == 1),
-            "{progress:?}"
-        );
+        // Under default NIXL, the decoder recomputes the last prompt row (1 token),
+        // then runs 3 decode steps (1 token each).
+        let dec: Vec<_> = progress.iter().filter(|p| p.0 == 1).collect();
+        assert_eq!(dec.len(), 4, "{progress:?}");
+        assert!(dec[0].2 && dec[0].3 == 1, "{progress:?}");
+        assert!(dec[1..].iter().all(|p| !p.2 && p.3 == 1), "{progress:?}");
         assert_eq!(timings[0].num_output_tokens, 4);
     }
 
@@ -632,7 +629,7 @@ bandwidth = 1e12
             kv_link_bw: Some(kv16),
         };
         let mut engine = Engine::new(Topology::from_disagg(&topo, model, sched).unwrap());
-        // Round 1: 64-token prompt, blocks 1..4. Round 2 arrives well after
+        engine.set_handoff_connector(HandoffConnector::FirstTokenWithKv);
         // round 1 finished: same session, one more block (hashes 1..5).
         let mut r1 = Request::new("r1".into(), 0, 0.0, 64, 2);
         r1.prompt_block_hashes = (1..=4).collect();
@@ -772,9 +769,10 @@ bandwidth = 1e12
 
     #[test]
     fn decode_router_is_separate_and_kv_aware_decode_spreads_and_prefers_holders() {
-        // The prefill-side kv_aware policy has no load signal on a decode
-        // pool (decoders never prefill) and piles every hand-off onto the
-        // first decoder; kv_aware_decode weighs running sequences.
+        // The prefill-side kv_aware policy has almost no load signal on a
+        // decode pool (under default NIXL decoders only run a 1-token recompute
+        // pass, never full prefills) and piles hand-offs onto the first
+        // decoder; kv_aware_decode weighs running sequences and spreads evenly.
         let build = |decode: RouterConfig| {
             let (mut cluster, model, sched) = small_dense_parts();
             cluster.num_workers = 4;
@@ -801,7 +799,7 @@ bandwidth = 1e12
         cold(&mut kv);
         assert_eq!(
             kv.decode_router_stats().unwrap().per_worker,
-            vec![32, 0, 0, 0]
+            vec![28, 4, 0, 0]
         );
 
         let mut kd = build(RouterConfig::KvAwareDecode { load_weight: 64.0 });

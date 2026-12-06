@@ -519,11 +519,11 @@ struct EstProbe {
     log: Arc<Mutex<Vec<(String, f64, u64)>>>,
 }
 
-impl spotlab_core::RecoveryPolicy for EstProbe {
+impl spotlab_core::legacy::RecoveryPolicy for EstProbe {
     fn name(&self) -> &'static str {
         "est_probe"
     }
-    fn on_notice(&mut self, ctx: &mut dyn spotlab_core::Ctx, inst: InstanceId, _: f64) {
+    fn on_notice(&mut self, ctx: &mut dyn spotlab_core::legacy::Ctx, inst: InstanceId, _: f64) {
         use spotlab_core::Endpoint;
         let src = ctx.workers(inst)[0];
         let other = ctx.instances().into_iter().find(|v| v.id != inst).unwrap().id;
@@ -545,7 +545,7 @@ impl spotlab_core::RecoveryPolicy for EstProbe {
         self.log.lock().unwrap().push(("flow_i".into(), i, bytes));
         ctx.migrate(&r.id, dst);
     }
-    fn on_migration(&mut self, _: &mut dyn spotlab_core::Ctx, ev: &spotlab_core::MigrationReport) {
+    fn on_migration(&mut self, _: &mut dyn spotlab_core::legacy::Ctx, ev: &spotlab_core::MigrationReport) {
         let row = match ev.kind {
             spotlab_core::MigrationKind::Frozen { t, bytes, .. } => ("frozen".into(), t, bytes),
             spotlab_core::MigrationKind::Completed { t } => ("completed".into(), t, 0),
@@ -553,8 +553,8 @@ impl spotlab_core::RecoveryPolicy for EstProbe {
         };
         self.log.lock().unwrap().push(row);
     }
-    fn on_kill(&mut self, _: &mut dyn spotlab_core::Ctx, _: InstanceId, _: &[spotlab_core::RequestId], _: bool) {}
-    fn on_ready(&mut self, _: &mut dyn spotlab_core::Ctx, _: InstanceId) {}
+    fn on_kill(&mut self, _: &mut dyn spotlab_core::legacy::Ctx, _: InstanceId, _: &[spotlab_core::RequestId], _: bool) {}
+    fn on_ready(&mut self, _: &mut dyn spotlab_core::legacy::Ctx, _: InstanceId) {}
 }
 
 /// Runs [`EstProbe`] on `ty` and returns (estimate scaled to the frozen bytes + setup, actual
@@ -739,18 +739,18 @@ struct DrainPrefill {
     log: Arc<Mutex<Vec<(InstanceId, f64)>>>,
 }
 
-impl spotlab_core::RecoveryPolicy for DrainPrefill {
+impl spotlab_core::legacy::RecoveryPolicy for DrainPrefill {
     fn name(&self) -> &'static str {
         "drain_prefill"
     }
-    fn on_notice(&mut self, _: &mut dyn spotlab_core::Ctx, _: InstanceId, _: f64) {}
-    fn on_kill(&mut self, _: &mut dyn spotlab_core::Ctx, _: InstanceId, _: &[spotlab_core::RequestId], _: bool) {}
-    fn on_ready(&mut self, _: &mut dyn spotlab_core::Ctx, _: InstanceId) {}
-    fn on_timer(&mut self, ctx: &mut dyn spotlab_core::Ctx, _: u64) {
+    fn on_notice(&mut self, _: &mut dyn spotlab_core::legacy::Ctx, _: InstanceId, _: f64) {}
+    fn on_kill(&mut self, _: &mut dyn spotlab_core::legacy::Ctx, _: InstanceId, _: &[spotlab_core::RequestId], _: bool) {}
+    fn on_ready(&mut self, _: &mut dyn spotlab_core::legacy::Ctx, _: InstanceId) {}
+    fn on_timer(&mut self, ctx: &mut dyn spotlab_core::legacy::Ctx, _: u64) {
         let p = ctx.instances().into_iter().find(|v| v.slot.key_ns.role() == Role::Prefill).unwrap();
         ctx.drain(p.id);
     }
-    fn on_drained(&mut self, ctx: &mut dyn spotlab_core::Ctx, inst: InstanceId) {
+    fn on_drained(&mut self, ctx: &mut dyn spotlab_core::legacy::Ctx, inst: InstanceId) {
         self.log.lock().unwrap().push((inst, ctx.now()));
         ctx.terminate(inst);
     }

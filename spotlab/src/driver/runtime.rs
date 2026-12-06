@@ -21,13 +21,8 @@ use super::*;
 mod reshard;
 pub(super) use reshard::{SsStats, SsTxn};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PpReload {
-    RemoteAll,
-    #[default]
-    LocalSurvivors,
-}
+/// Old name of [`ReloadMode`](super::readout::ReloadMode).
+pub use super::readout::ReloadMode as PpReload;
 
 /// A resolved PP role layout (stage weights and timing from package 3): the input the
 /// runtime's [`LayoutSpec`]s of a width-`P` role are built from.
@@ -131,8 +126,6 @@ pub(crate) struct ReplicaRuntime {
     pub flows_by_donor: BTreeMap<InstanceId, BTreeSet<String>>,
     /// Attached, ready executions waiting for the start fence.
     pub pending_activations: BTreeMap<ExecutionKey, WorkerId>,
-    /// Width-1 workers whose join is scheduled but not yet reported, with their pool.
-    pub joining: BTreeSet<(PoolId, WorkerId)>,
     sources: BTreeMap<InstanceId, BTreeSet<MemberKey>>,
     #[cfg(test)]
     pub source_fixture: BTreeMap<(Role, usize), InstanceId>,
@@ -637,6 +630,7 @@ impl Driver {
                     }
                     launch.market
                 }
+                SlotTarget::PromoteStandby(_) => return Err(InvalidPlan),
                 SlotTarget::KeepReservation(id) | SlotTarget::Use(id) => {
                     let inst = self
                         .insts
@@ -696,7 +690,7 @@ impl Driver {
         for target in &plan.replicas[0].slots {
             match target {
                 SlotTarget::Vacant => {}
-                SlotTarget::KeepReservation(_) => return Err(InvalidPlan),
+                SlotTarget::KeepReservation(_) | SlotTarget::PromoteStandby(_) => return Err(InvalidPlan),
                 SlotTarget::Launch(launch) => {
                     if launch.role != plan.role
                         || launch.instance_type != instance_type
@@ -772,6 +766,7 @@ impl Driver {
             let member = MemberKey { execution: key, slot };
             match target {
                 SlotTarget::Vacant | SlotTarget::KeepReservation(_) => {}
+                SlotTarget::PromoteStandby(_) => unreachable!("rejected when the plan was validated"),
                 SlotTarget::Use(instance) => {
                     if stopped || !self.rt.member_to_execs.contains_key(&instance) {
                         self.rt_reserve(member, instance);
@@ -1171,40 +1166,28 @@ impl Driver {
     /// The engine attachment of a ready replica on `nodes` (shim until `Placement::Nodes`).
     fn place_worker(&mut self, role: Role, nodes: &[usize]) -> Result<WorkerId, String> {
         let pool = self.role_spec(role).unwrap().il_pool;
-        let placement = if self.pp_pool(role) { Placement::MemberNodes(nodes) } else { Placement::Node(nodes[0]) };
-        self.engine.add_worker_at(pool, placement, None)
-    }
-
-    /// Activates an attached worker at the start fence (shim until `Engine::activate_worker`).
-    fn engine_activate(&mut self, role: Role, worker: WorkerId) -> Result<(), String> {
-        if self.pp_pool(role) {
-            self.engine.activate_pp_worker(worker)
-        } else {
-            self.engine.join_worker_at(worker, self.now)?;
-            self.rt.joining.insert((self.role_spec(role).unwrap().il_pool, worker));
-            Ok(())
-        }
-    }
-
-    /// Whether `role`'s engine pool is a configured PP pool (engine placement shims).
-    pub(super) fn pp_pool(&self, role: Role) -> bool {
-        self.role_spec(role).is_some_and(|s| s.pp.is_some())
+        self.engine.add_worker_at(pool, Placement::Nodes(nodes), None)
     }
 
     // ---------------------------------------------------------------------------------------
     // start fence (Phase 8)
 
-    pub(super) fn rt_next_external(&self) -> Option<Time> {
-        if !self.rt.loads.is_empty()
-            || self.rt_activation_due()
-            || !self.rt.drains.is_empty()
-            || !self.rt.action_results.is_empty()
-            || self.engine.pp_batch_pending()
-            || self.pp_txn_due()
-        {
+    /// Runtime work the external phases settle at `now` (drains, action outcomes), else the
+    /// next detection. Start intents are not included (spec §3.1 Phase 8 liveness).
+    pub(super) fn rt_next_external_excluding_starts(&self) -> Option<Time> {
+        if !self.rt.drains.is_empty() || !self.rt.action_results.is_empty() {
             return Some(self.now);
         }
         self.loss_next_due()
+    }
+
+    /// Phase 8 work is due now: member loads to start, an activation or re-shard step, or an
+    /// engine start held at the fence.
+    pub(super) fn rt_starts_due(&self) -> bool {
+        !self.rt.loads.is_empty()
+            || self.rt_activation_due()
+            || self.engine.has_pending_starts()
+            || self.pp_txn_due()
     }
 
     /// A queued activation the start fence can act on now. A re-shard target waits (not due)
@@ -1256,13 +1239,16 @@ impl Driver {
                 return self.rt_activate(key, worker);
             }
         }
-        if self.p.roles.iter().any(|r| r.pp.is_some()) {
-            self.submit_pending()?;
-        }
-        // Submission can enqueue same-time IL arrivals. Drain them and any
-        // ensuing completions before starting the next PP batch.
-        if self.engine.next_queued_event_time().is_none_or(|t| t > self.now) {
-            self.engine.release_pp_batch();
+        self.submit_pending()?;
+        // Held engine starts, one at a time while nothing else is due at now (submission can
+        // enqueue same-time arrivals; they and their completions settle first).
+        while self.engine.next_queued_event_time().is_none_or(|t| t > self.now)
+            && self.next_external_excluding_starts().is_none_or(|t| t > self.now)
+        {
+            self.engine.set_external_fence(self.next_external_excluding_starts());
+            let Some(o) = self.engine.flush_next_start()? else { break };
+            self.now = spotlab_core::max_time(self.now, o.time);
+            self.dispatch_engine(o)?;
         }
         Ok(())
     }
@@ -1277,8 +1263,7 @@ impl Driver {
 
     /// The execution starts serving: members leave their reservations and serve.
     pub(super) fn rt_publish(&mut self, key: ExecutionKey, worker: WorkerId) -> Result<Vec<InstanceId>, String> {
-        let role = self.replica(key).role;
-        self.engine_activate(role, worker)?;
+        self.engine.activate_worker(worker)?;
         let r = self.replica_mut(key);
         let ids: Vec<_> = r.slots.iter().map(|s| s.occupant.unwrap()).collect();
         let layout = r.layout;
@@ -1398,7 +1383,6 @@ impl Driver {
     /// A worker left the engine: a graceful retirement of a current execution is a drain
     /// completion, settled at the next external step.
     pub(super) fn rt_worker_removed(&mut self, worker: WorkerId, killed: bool) {
-        self.rt.joining.retain(|&(_, w)| w != worker);
         let key = self.rt.worker_to_exec[&worker].key;
         if !killed && self.rt_current(key) && self.replica(key).worker == Some(worker) {
             self.rt.drains.insert(key);
@@ -1461,7 +1445,7 @@ impl Driver {
         self.cancel_load(id)?;
         self.rt_cancel_incident_flows(id)?;
         if let Some(node) = self.insts[&id].node {
-            self.engine.end_pp_node(node)?;
+            self.engine.end_node(node)?;
         }
         Ok(())
     }
@@ -1544,9 +1528,6 @@ impl Driver {
         let (_, successor) = r.invalidate();
         self.rt.pending_activations.remove(&key);
         self.rt.drains.remove(&key);
-        if let Some(w) = worker {
-            self.rt.joining.retain(|&(_, x)| x != w);
-        }
         // Keep reverse lookups until both physical phases finish. Kill reports
         // arrive synchronously and are collected under the old execution.
         self.loss_open(key, successor, role, worker, members.clone(), retirement, was_serving, prev_state, prev_slots);
