@@ -431,6 +431,10 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
     # values that spotlab-run recomputes and must match (docs/schemas.md §5, pp.md §6.1).
     for r, rc in cand.roles.items():
         if rc.is_pp:
+            if r == "prefill" and cfg["network"].get("handoff_protocol") == "off":
+                # PP package 4: NIXL legs cross the instance NICs (spotlab-run rejects "off").
+                raise PlanError(f"{cand.key}: a PP prefill hands off over the NICs; "
+                                "[network].handoff_protocol must not be \"off\"")
             pl = cand.results[r].pp
             if pl is None:
                 raise PlanError(f"{cand.key} {r}: configured PP role without a resolved stage layout")

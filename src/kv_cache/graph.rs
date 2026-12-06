@@ -475,6 +475,9 @@ struct KvTransfer {
     left: BTreeSet<usize>,
     /// Completion records of the legs so far, folded.
     stat: Option<FlowStat>,
+    /// Seconds the whole transfer would take alone at submission (its legs
+    /// sharing only with each other): the folded record's `alone_s`.
+    alone_s: f64,
 }
 /// A graph shared by the topology's workers.
 pub type SharedMemoryGraph = Arc<Mutex<MemoryGraph>>;
@@ -3346,6 +3349,20 @@ impl MemoryGraph {
             return Err(format!("KV transfer {id} is already in flight"));
         }
         let plan = self.plan_kv_transfer(id, spec)?;
+        let alone_s = self.flows.group_alone_s(
+            &plan
+                .iter()
+                .filter(|(leg, _, _)| leg.bytes > 0)
+                .map(|(leg, path, cap)| PendingFlow {
+                    path: path.edges.clone(),
+                    bytes: leg.bytes as f64,
+                    latency: path.latency,
+                    cap: *cap,
+                    class: spec.kind.class(),
+                    deadline: None,
+                })
+                .collect::<Vec<_>>(),
+        );
         if let KvTransferKind::Migration { cap_bytes_per_s: Some(c), .. } = spec.kind {
             if !(c > 0.0) {
                 return Err(format!("KV transfer {id}: rate cap must be > 0"));
@@ -3380,6 +3397,7 @@ impl MemoryGraph {
                     legs: legs.clone(),
                     left,
                     stat: None,
+                    alone_s,
                 },
             );
         }
@@ -3420,7 +3438,12 @@ impl MemoryGraph {
             }
             if t.left.is_empty() {
                 let t = self.kv_transfers.remove(&id).expect("present");
-                if let Some(s) = t.stat {
+                if let Some(mut s) = t.stat {
+                    // Slowdown against the whole transfer alone, not each
+                    // leg alone: sibling legs sharing an edge are not contention.
+                    s.alone_s = t.alone_s;
+                    let took = s.completed_at - s.submitted_at;
+                    s.slowdown = if t.alone_s > 0.0 { took / t.alone_s } else { 1.0 };
                     self.kv_stats.insert(id.clone(), s);
                 }
                 self.kv_ended_legs.insert(id.clone(), t.legs);

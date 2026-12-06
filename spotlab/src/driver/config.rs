@@ -1992,9 +1992,42 @@ impl RunConfig {
         role.multi_instance.as_deref().or(self.candidate.multi_instance.as_deref()) == Some("pp")
     }
 
+    /// SPOTLAB: PP package 4 (pp.md §6.7). P/D with a configured PP role is supported for a PP
+    /// prefill of width > 1 handing off to a non-PP decode role over NIXL (vLLM 0.32: each
+    /// prefill stage sends its own layers to the decoder): the hand-off must cross the NICs
+    /// (`handoff_protocol` not `"off"`); the driver's KV is plain. A PP decode role (PP→PP
+    /// hand-off) is package 5.
     pub(super) fn require_pp_connector(&self, roles: &[(Role, &RoleConfig)]) -> Result<(), String> {
-        if roles.len() > 1 && roles.iter().any(|(_, role)| self.role_uses_pp(role)) {
-            return Err("PP P/D requires the package 4 connector".into());
+        if roles.len() <= 1 || !roles.iter().any(|(_, role)| self.role_uses_pp(role)) {
+            return Ok(());
+        }
+        for (role, rc) in roles {
+            if !self.role_uses_pp(rc) {
+                continue;
+            }
+            match role {
+                Role::Prefill if rc.pp > 1 => {}
+                Role::Prefill => {
+                    return Err(format!(
+                        "role {role}: a configured PP prefill role of width {} has no NIXL hand-off; \
+                         use width > 1 or drop multi_instance = \"pp\"",
+                        rc.pp
+                    ))
+                }
+                _ => {
+                    return Err(format!(
+                        "role {role}: a configured PP decode role (PP→PP hand-off) is not supported yet \
+                         (pp.md §6.7: PP prefill → PP1 decode only)"
+                    ))
+                }
+            }
+        }
+        if self.network.handoff_protocol == "off" {
+            return Err(
+                "PP P/D hands off over NIXL across the instance NICs: network.handoff_protocol \
+                 must not be \"off\""
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -2155,9 +2188,9 @@ impl RunConfig {
             if r.pp == 0 || (!pp && r.pp != 1) {
                 return Err(format!("role {role}: width must be positive and PP width > 1 requires multi_instance = pp"));
             }
-            // SPOTLAB: PP package 3. Width > 1 (aggregated; P/D is package 4 and rejected by
-            // `require_pp_connector`) carries `[roles.<role>.pp]`, and `[engine].kv_blocks` is
-            // its tightest-stage block count.
+            // SPOTLAB: PP package 3. Width > 1 (aggregated, or a P/D prefill role under
+            // package 4's `require_pp_connector`) carries `[roles.<role>.pp]`, and
+            // `[engine].kv_blocks` is its tightest-stage block count.
             let table = self.roles.get(&role.to_string()).and_then(|x| x.pp.as_ref());
             if r.pp > 1 {
                 let t = table.ok_or_else(|| {

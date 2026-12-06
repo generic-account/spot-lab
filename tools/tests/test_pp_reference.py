@@ -633,3 +633,44 @@ def test_unequal_stages_saturate_at_the_slowest_stage_hold(x):
     want = max(t + k * x for t, k in zip(taus, (1, 2, 1)))
     gaps = [q - p for p, q in zip(retires(s), retires(s)[1:])][3:]
     assert gaps and gaps == pytest.approx([want] * len(gaps))
+
+
+# ---- P/D hand-off model (PP package 4, pp.md §6.7) ------------------------------------------------
+def test_pd_leg_plan_splits_by_layer_ownership_exactly():
+    from tools.pp_reference import pd as PD
+    assert PD.leg_plan([27, 27, 26], [80], 80 * 7) == [(0, 0, 27, 189), (1, 0, 27, 189), (2, 0, 26, 182)]
+    assert PD.leg_plan([5, 3], [4, 4], 8) == [(0, 0, 4, 4), (0, 1, 1, 1), (1, 1, 3, 3)]
+    assert sum(x[3] for x in PD.leg_plan([3, 3, 1], [7], 10)) == 10
+    with pytest.raises(ValueError):
+        PD.leg_plan([5, 3], [7], 1)
+
+
+def test_pd_legs_share_the_decoder_ingress_max_min():
+    """Two hand-offs of 800 B (legs 500 + 300) start together on a 100 B/s ingress: four legs at
+    25 B/s; the 300 B legs finish at 12 s, the 500 B legs then run at 50 B/s and land at 16 s.
+    One hand-off under a 60 B/s per-flow cap: 50 + 50 until the small leg ends at 6 s, then
+    60 B/s for the last 200 B: 6 + 10/3 s."""
+    from tools.pp_reference import pd as PD
+    hs = [PD.Handoff(k, 0.0, 800, PD.leg_plan([5, 3], [8], 800)) for k in "ab"]
+    PD.simulate(hs, ["s0", "s1"], ["d"], 1e9, 100.0, None)
+    assert [h.land for h in hs] == pytest.approx([16.0, 16.0])
+    h = PD.Handoff("c", 0.0, 800, PD.leg_plan([5, 3], [8], 800))
+    PD.simulate([h], ["s0", "s1"], ["d"], 1e9, 100.0, 60.0)
+    assert h.land == pytest.approx(6.0 + 10.0 / 3.0)
+
+
+def test_pd_prefix_skip_counts_resident_leading_blocks_only():
+    """x1 shares x0's first two blocks (x0 landed at 8 s, before x1 starts): two of four blocks
+    move. x2 shares all of x0's: it sends nothing and lands at its start. y's leading block is
+    not resident, so it sends all five blocks (its partial last block included)."""
+    from tools.pp_reference import pd as PD
+    reqs = [{"id": "x0", "prompt": 64, "blocks": [1, 2, 3, 4]},
+            {"id": "x1", "prompt": 64, "blocks": [1, 2, 7, 8]},
+            {"id": "x2", "prompt": 64, "blocks": [1, 2, 3, 4]},
+            {"id": "y", "prompt": 70, "blocks": [9, 2, 3, 4, 5]}]
+    retire = {"x0": 0.0, "x1": 10.0, "x2": 10.1, "y": 20.0}
+    hs = {h.id: h for h in PD.run_pd(reqs, retire, 100, [1, 1], [2], 16, ["s0", "s1"], ["d"], 50.0, 50.0, None)}
+    assert [hs[k].bytes for k in ("x0", "x1", "x2", "y")] == [400, 200, 0, 500]
+    assert hs["x0"].land == pytest.approx(8.0)
+    assert hs["x2"].land == 10.1
+    assert hs["x1"].land == pytest.approx(14.0)

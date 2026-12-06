@@ -1194,6 +1194,80 @@ impl Flows {
         out
     }
 
+    /// SPOTLAB: PP package 4. Seconds a group of legs entering together
+    /// would take with no other flow on the network: max-min shares among
+    /// the group's own legs only, on the edges' capacities now and each
+    /// leg's cap, legs leaving as they finish, after the group's latency
+    /// (the legs of one transfer share it). The grouped analogue of a single
+    /// flow's `alone_s` ([`FlowStat::alone_s`]): a logical transfer's legs
+    /// sharing an edge are not contention.
+    pub fn group_alone_s(&self, legs: &[PendingFlow]) -> f64 {
+        let latency = legs.iter().map(|l| l.latency.max(0.0)).fold(0.0, f64::max);
+        let mut left: Vec<(usize, f64)> = legs
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.bytes > DONE_EPSILON_BYTES)
+            .map(|(k, l)| (k, l.bytes))
+            .collect();
+        let mut t = 0.0;
+        while !left.is_empty() {
+            // Progressive filling over the legs still moving.
+            let mut rate: HashMap<usize, f64> = left.iter().map(|&(k, _)| (k, 0.0)).collect();
+            let mut cap_left: HashMap<EdgeId, f64> = HashMap::new();
+            for &(k, _) in &left {
+                for &e in &legs[k].path {
+                    cap_left.entry(e).or_insert(self.edges[e].capacity);
+                }
+            }
+            let mut active: Vec<usize> = left.iter().map(|&(k, _)| k).collect();
+            while !active.is_empty() {
+                let mut share = f64::INFINITY;
+                for (&e, &c) in &cap_left {
+                    let n = active.iter().filter(|&&k| legs[k].path.contains(&e)).count();
+                    if n > 0 {
+                        share = share.min(c / n as f64);
+                    }
+                }
+                for &k in &active {
+                    if let Some(c) = legs[k].cap {
+                        share = share.min(c - rate[&k]);
+                    }
+                }
+                if !share.is_finite() {
+                    // Unbounded: the remaining bytes move at once.
+                    return latency + t;
+                }
+                for &k in &active {
+                    *rate.get_mut(&k).expect("leg") += share;
+                    for e in &legs[k].path {
+                        *cap_left.get_mut(e).expect("edge") -= share;
+                    }
+                }
+                active.retain(|&k| {
+                    let capped = legs[k].cap.is_some_and(|c| rate[&k] >= c * (1.0 - 1e-12));
+                    let saturated = legs[k]
+                        .path
+                        .iter()
+                        .any(|e| cap_left[e] <= 1e-12 * self.edges[*e].capacity.max(1.0));
+                    !(capped || saturated)
+                });
+            }
+            let dt = left
+                .iter()
+                .map(|&(k, b)| if rate[&k] > 0.0 { b / rate[&k] } else { f64::INFINITY })
+                .fold(f64::INFINITY, f64::min);
+            if !dt.is_finite() {
+                return f64::INFINITY;
+            }
+            t += dt;
+            for (k, b) in left.iter_mut() {
+                *b -= rate[k] * dt;
+            }
+            left.retain(|&(k, b)| b > DONE_EPSILON_BYTES.max(1e-9 * legs[k].bytes));
+        }
+        latency + t
+    }
+
     /// SPOTLAB: PP package 4. [`Self::project_admission_at`] of *grouped*
     /// transfers: a logical transfer made of several legs (a PP KV transfer,
     /// one leg per node pair) takes one slot, all its legs enter together,

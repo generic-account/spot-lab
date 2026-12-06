@@ -138,12 +138,13 @@ impl Engine {
     /// [`Engine::start_handoff`] would use (layer-sliced legs sharing the
     /// decoder's ingress for a PP prefill), under the flows in flight.
     pub fn handoff_estimate_s(&self, from: WorkerId, to: WorkerId, bytes: u64) -> Result<f64, String> {
-        let (fp, tp) = match (self.topology.slot_of.get(&from), self.topology.slot_of.get(&to)) {
-            (Some(&(fp, _)), Some(&(tp, _))) => (fp, tp),
-            _ => return Err(format!("no live workers {from} and {to}")),
+        // Workers without a live slot keep the legacy single-flow estimate.
+        let layers = match (self.topology.slot_of.get(&from), self.topology.slot_of.get(&to)) {
+            (Some(&(fp, _)), Some(&(tp, _))) => self.kv_transfer_layers(fp, tp),
+            _ => None,
         };
         let g = self.topology.memory.lock().unwrap();
-        match self.kv_transfer_layers(fp, tp) {
+        match layers {
             Some((fl, tl)) => g.estimate_kv_transfer(&KvTransferSpec {
                 from: from.0 as usize,
                 from_layers: &fl,

@@ -1302,6 +1302,10 @@ fn pp_handoff_legs_split_by_layers_and_share_the_decoder_ingress() {
     assert_eq!(f.legs[0].id, "a@0>0");
     assert!(near(f.end.unwrap() - f.start, 4.0 * BLOCK_BYTES as f64 / IP), "{f:?}");
     assert_eq!(f.outcome, Some(HandoffEnd::Delivered));
+    // Alone on the network: the legs share the ingress only with each other,
+    // so the logical transfer's slowdown is 1 (not 8/5 against its larger
+    // leg alone).
+    assert!(near(f.slowdown.unwrap(), 1.0), "{f:?}");
     let est = 4.0 * BLOCK_BYTES as f64 / IP;
     // The estimate agrees on an idle network.
     let (p, d) = (WorkerId(0), WorkerId(1));

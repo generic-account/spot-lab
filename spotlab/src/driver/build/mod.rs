@@ -179,6 +179,8 @@ fn build_driver_with(
     let mut engines = Vec::new();
     // SPOTLAB: PP. Stage timing per role (configured PP roles with width > 1).
     let mut pp_timings: Vec<Option<PpTiming>> = Vec::new();
+    // SPOTLAB: PP package 4. Decoder layers per stage, per role (width > 1).
+    let mut pp_stage_layers: Vec<Option<Vec<u32>>> = Vec::new();
     let eff = cfg.network.transport_efficiency;
     if !(eff > 0.0 && eff <= 1.0) {
         return Err(format!("network.transport_efficiency {eff} must lie in (0, 1]"));
@@ -357,6 +359,9 @@ fn build_driver_with(
                     .collect::<Result<Vec<_>, String>>()?,
                 None => vec![load.clone()],
             };
+            pp_stage_layers.push(pp_layout.as_ref().map(|l| {
+                l.stages.iter().map(|s| s.end_layer - s.first_layer).collect()
+            }));
             if let Some(layout) = &pp_layout {
                 weight_load.last_mut().expect("this role's weight load")["pp_stage_bytes"] =
                     json!((0..layout.stages.len()).map(|s| layout.stage_weight_bytes(s)).collect::<Vec<_>>());
@@ -374,6 +379,7 @@ fn build_driver_with(
                 retain_checkpoints: cfg.network.loader == "download_then_deser",
             })
         } else {
+            pp_stage_layers.push(None);
             None
         };
         roles.push(RoleSpec {
@@ -421,16 +427,31 @@ fn build_driver_with(
             decode,
             kv_link_bw: cfg.engine.kv_link_bw,
         };
+        let mut t = Topology::from_disagg_per_pool_with_pp(
+            &topo, model.clone(), p_sched, d_sched,
+            std::array::from_fn(|k| roles[k].pp.as_ref().map(|pp| pp.stages.len() as u32)),
+        )?;
+        // SPOTLAB: PP package 4. Stage timing on each configured PP pool (width > 1).
+        for (k, timing) in std::mem::take(&mut pp_timings).into_iter().enumerate() {
+            if let Some(timing) = timing {
+                t = t.with_pp_timing(k, timing)?;
+            }
+        }
         (
-            Topology::from_disagg_per_pool_with_pp(
-                &topo, model.clone(), p_sched, d_sched,
-                std::array::from_fn(|k| roles[k].pp.as_ref().map(|pp| pp.stages.len() as u32)),
-            )?
-                .with_routers(&entry_router, &decode_router),
+            t.with_routers(&entry_router, &decode_router),
             json!({ "entry": format!("{entry_router:?}"), "decode": format!("{decode_router:?}") }),
         )
     };
     let mut engine = Engine::new(topology);
+    // SPOTLAB: PP package 4. Layer ownership of each P/D PP pool: KV hand-offs
+    // are split into one leg per stage (NIXL).
+    if roles.len() > 1 {
+        for (k, layers) in pp_stage_layers.iter().enumerate() {
+            if let Some(layers) = layers {
+                engine.set_pool_kv_layers(k, layers.clone())?;
+            }
+        }
+    }
     // SPOTLAB: PP package 3. Opt-in stage-event trace (`SPOTLAB_PP_TRACE`).
     if std::env::var_os(super::PP_TRACE_ENV).is_some() {
         engine.enable_pp_trace();
@@ -573,6 +594,14 @@ fn build_driver_with(
         probe_s,
         avail_out,
     };
+    // SPOTLAB: PP package 4. A PP prefill role hands off over NIXL (layer-sliced
+    // legs, the decoder's recomputed row sets the first token); labeled only then,
+    // so other runs' manifests are unchanged.
+    let connector = engine.handoff_connector();
+    if connector == inference_lab::simulation::HandoffConnector::Nixl {
+        handoff.info["connector"] = json!(connector.name());
+        handoff.info["kv_layers"] = json!(pp_stage_layers);
+    }
     let info = BuildInfo {
         rep_seed: seed,
         pool_universe,
