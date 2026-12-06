@@ -423,7 +423,7 @@ def _sat(row, tb, ctx: float) -> dict:
 
     I = _run_inputs(row)
     P = I["P"]
-    ts = O.load_timeseries(row.run_dir, "replica")  # one row per leader worker and interval
+    ts = O.replica_rows(O.load_timeseries(row.run_dir, "replica"))  # one row per replica and interval
     hop = run_hop(I)
     split = run_split(I["manifest"]) if P > 1 else None
     return dict(check_saturated(ts, tb, P, ctx=ctx, hop=hop, split=split, label=I["label"]), run_id=row.run_id, P=P,
@@ -456,7 +456,7 @@ def step4(kill_runs, t_kill: float = 610.0, tb: Optional[dict] = None) -> List[d
     for row in rows.itertuples():
         I = _run_inputs(row)
         cfg, t = I["cfg"], I["type"]
-        ev = O.load_pp_replica_events(row.run_dir)
+        ev = O.load_replica_events(row.run_dir)
         req = O.load_requests(row.run_dir)
         pol, lc, nw = cfg.get("policy") or {}, cfg.get("lifecycle") or {}, cfg.get("network") or {}
         pp = cfg["roles"]["aggregated"]["pp"]
@@ -601,10 +601,13 @@ def check_shrink(ev: pd.DataFrame, req: pd.DataFrame, summary: dict, insts: List
     t1, td, t2 = float(join1["t_s"]), float(drn["t_s"]), float(join2["t_s"])
     # Open intervals: the drain is the last in-flight completion (pp.md §6.5 restore = drain).
     down = ((done_at > t_kill + 1e-6) & (done_at < t1)) | ((done_at > td + 1e-6) & (done_at < t2))
-    by_p = {int(k): float(v) for k, v in (summary["pp"]["aggregated"]["serving_replica_s_by_p"] or {}).items()}
+    from tools.common.outputs_schema import role_replica_summaries
+
+    replicas = role_replica_summaries(summary)["aggregated"]
+    by_p = {int(k): float(v) for k, v in (replicas["serving_replica_s_by_p"] or {}).items() if float(v) > 0}
     want_by_p = {P - 1: exp["t_drain"] - exp["t_shrink_join"],
                  P: t_kill + (t_end - exp["t_restore_join"])}
-    reconf = float(summary["pp"]["aggregated"]["reconfiguring_replica_s"])
+    reconf = float(replicas["reconfiguring_replica_s"])
     want_reconf = (exp["t_shrink_join"] - t_kill) + (exp["t_restore_join"] - exp["t_drain"])
     checks = {
         "one_victim": len(victim) == 1 and abs(float(inv["t_s"]) - t_kill) <= 1e-6,
@@ -667,7 +670,7 @@ def _step5_run(row, t_kill: float, tb: Optional[dict]):
     wl = next(w for w in comp["weight_load"] if w["role"] == "aggregated")
     pp_info = comp["engine"][0]["pp"]
     sf_ip = float((I["type"].get("single_flow_gbps") or {}).get("ip", math.inf))
-    ev = O.load_pp_replica_events(row.run_dir)
+    ev = O.load_replica_events(row.run_dir)
     req = O.load_requests(row.run_dir)
     summary = json.loads((Path(row.run_dir) / "summary.json").read_text())
     insts = _instances(row.run_dir)
@@ -698,7 +701,10 @@ def _step5_run(row, t_kill: float, tb: Optional[dict]):
         exp = {"down_s": tl["a_down_s"], "load_s": tl["a_load_s"], "stage": vslot}
         r = check_kill(ev, req, t_kill=t_kill, expected=exp, expected_failed=want, tol_s=1e-3, tol_rel=0.0,
                        label=I["label"])
-        by_p = {int(k): float(v) for k, v in summary["pp"]["aggregated"]["serving_replica_s_by_p"].items()}
+        from tools.common.outputs_schema import role_replica_summaries
+
+        by_p = {int(k): float(v) for k, v in
+                role_replica_summaries(summary)["aggregated"]["serving_replica_s_by_p"].items() if float(v) > 0}
         ok = set(by_p) == {P} and abs(by_p[P] - (t_kill + t_end - t_kill - tl["a_down_s"])) <= 2e-3
         r["checks"]["serving_by_p"] = ok
         r["pass"] = bool(r["pass"] and ok)
@@ -831,7 +837,7 @@ def big(lone_runs, sat_runs, tables: Dict[str, dict], n_in: int = 1024, lone_ctx
     for row in rows(sat_runs):
         I = _big_inputs(row, tables)
         P, h = I["P"], I["hop"]
-        ts = O.load_timeseries(row.run_dir, "replica")
+        ts = O.replica_rows(O.load_timeseries(row.run_dir, "replica"))
         if P > 1:
             split = run_split(I["manifest"])
             if split is None:

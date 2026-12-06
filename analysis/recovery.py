@@ -205,17 +205,25 @@ def clusters_for_run(run_dir: Path) -> Optional[List[dict]]:
         else None
     )
     if isinstance(manifest, dict):
-        from tools.common.outputs_schema import PP_OUTPUTS_SCHEMA, TABLES
+        from tools.common.outputs_schema import OUTPUTS_SCHEMAS, PP_OUTPUTS_SCHEMA, V1_OUTPUTS_SCHEMA, table_file
 
-        if manifest.get("schema") == PP_OUTPUTS_SCHEMA:
+        # Replica history: every outputs.v3 run, the PP runs of outputs.v2 (none in outputs.v1).
+        schema = manifest.get("schema")
+        if schema in OUTPUTS_SCHEMAS and schema != V1_OUTPUTS_SCHEMA:
             import pyarrow.parquet as pq
 
             try:
-                name, _ = TABLES["pp_replica_events"]
+                name, _ = table_file("replica_events", schema)
                 pp_events = pq.read_table(run_dir / name, columns=[
-                    "seq", "t_s", "transition", "replica_id", "generation",
+                    "seq", "t_s", "transition", "replica_id", "generation", "p",
                     "member_ids", "causal_instance_ids",
                 ]).to_pylist()
             except (OSError, ValueError):
                 return None
+            if schema != PP_OUTPUTS_SCHEMA:
+                # outputs.v3 records every replica. A multi-instance replica (width > 1 at some
+                # point) recovers as an execution: its next generation joining. Single-instance
+                # replicas keep the instance-level rule (replacement or promotion ready).
+                wide = {e["replica_id"] for e in pp_events if e["p"] > 1}
+                pp_events = [e for e in pp_events if e["replica_id"] in wide]
     return clusters_from_instances(inst, pp_events)
