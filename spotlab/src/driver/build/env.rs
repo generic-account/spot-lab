@@ -254,6 +254,45 @@ pub(super) fn to_json<T: serde::Serialize>(v: &T) -> Result<Value, String> {
     serde_json::to_value(v).map_err(|e| e.to_string())
 }
 
+/// Applies the provider term `[capacity] on_demand_guaranteed` to built environment parts: with
+/// the term, the availability model is wrapped in [`spotlab_core::env::OnDemandGuaranteed`] (an
+/// on-demand launch is never refused; it launches after `launch.on_demand.delay_s`) and the
+/// manifest's availability record gains `on_demand_guaranteed = true`. Experiment keys that model
+/// on-demand refusal as a draw contradict the term and are errors. Without the term, nothing
+/// changes.
+pub fn apply_capacity_terms(
+    cfg: &RunConfig,
+    terms: &spotlab_core::provider::CapacityTerms,
+    parts: EnvParts,
+) -> Result<EnvParts, String> {
+    if !terms.on_demand_guaranteed {
+        return Ok(parts);
+    }
+    let od = cfg.environment.launch.as_ref().map(|l| l.on_demand).unwrap_or_default();
+    if od.params().p_available < 1.0 || od.in_spot_window.is_some_and(|w| w.p_available < 1.0) {
+        return Err("provider [capacity] on_demand_guaranteed = true: on-demand launches cannot be \
+                    refused, so environment.launch.on_demand.p_available and \
+                    in_spot_window.p_available must be 1 (or absent)"
+            .into());
+    }
+    let EnvParts {
+        env,
+        victim,
+        availability,
+        mut info,
+    } = parts;
+    info["availability"]["on_demand_guaranteed"] = json!(true);
+    Ok(EnvParts {
+        env,
+        victim,
+        availability: Box::new(spotlab_core::env::OnDemandGuaranteed {
+            inner: availability,
+            delay_s: od.params().delay_s,
+        }),
+        info,
+    })
+}
+
 /// Builds the eviction process, victim mapping and availability model of `[environment]`
 /// (see the `run.v2` docs in [`crate::driver::config`]). `universe` is the run's sorted pool universe;
 /// `fleet_pools` the warm-start fleet slots per pool (event-conditioned composition checks).

@@ -261,3 +261,36 @@ fn opf_replace_at_and_params_build() {
     assert!(ok(None, OpfParams { rebalance: Rebalance::Spothedge, ..legacy }));
     assert!(ok(None, OpfParams { od_fallback: false, ..legacy }));
 }
+
+/// Provider `[capacity] on_demand_guaranteed` (cleanup X1): without the term the parts are
+/// untouched; with it, an on-demand launch the windowed model refuses (a cap on the on-demand
+/// pool) launches, spot is unchanged, the manifest records the term, and an experiment that
+/// models on-demand refusal (V1-od `in_spot_window`) is rejected.
+#[test]
+fn on_demand_guaranteed_provider_term() {
+    use spotlab_core::provider::CapacityTerms;
+    use spotlab_core::types::{KeyNs, Role};
+    use spotlab_core::{EventId, LaunchDecision, LaunchKey, PoolEvent, Severity};
+    let cfg = fixture();
+    let od: PoolKey = "p5.48xlarge|us-east-1a|on_demand".parse().unwrap();
+    let key = |pool: &PoolKey| LaunchKey { seed: 1, pool: pool.clone(), key_ns: KeyNs::Active(Role::Aggregated), slot: 0, attempt: 0 };
+    let cap = PoolEvent { id: EventId(9), t: 10.0, pool: od.clone(), severity: Severity::CapTo(0), unavailable_s: None, shock_id: None };
+    let off = apply_capacity_terms(&cfg, &CapacityTerms::default(), env_of(&cfg).unwrap()).unwrap();
+    assert_eq!(off.info, env_of(&cfg).unwrap().info);
+    let mut a = off.availability;
+    a.on_event(&cap);
+    assert!(matches!(a.can_launch(20.0, &key(&od), 0), LaunchDecision::Unavailable { .. }));
+    let on = CapacityTerms { on_demand_guaranteed: true };
+    let g = apply_capacity_terms(&cfg, &on, env_of(&cfg).unwrap()).unwrap();
+    assert_eq!(g.info["availability"]["on_demand_guaranteed"], true);
+    let mut a = g.availability;
+    a.on_event(&cap);
+    assert_eq!(a.can_launch(20.0, &key(&od), 0), LaunchDecision::Now);
+    let t = fixture_text().replace(
+        "availability_window_start = \"event\"\n",
+        "availability_window_start = \"event\"\nlaunch = { on_demand = { in_spot_window = { p_available = 0.0 } } }\n",
+    );
+    let v1od = RunConfig::from_toml_str(&t).unwrap();
+    let err = apply_capacity_terms(&v1od, &on, env_of(&v1od).unwrap()).err().unwrap();
+    assert!(err.contains("on_demand_guaranteed"), "{err}");
+}

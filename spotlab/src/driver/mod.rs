@@ -1071,7 +1071,7 @@ impl Driver {
             .filter(|k| k.1 == C_DETECT)
             .map(|k| k.0 .0)
             .fold(f64::NEG_INFINITY, f64::max);
-        base.max(last_detect)
+        base.max(last_detect).max(self.pp_last_dead_detection())
     }
 
     /// Runs to the stop condition (arch §6.2: max(t_end + refund horizon, resolution of all

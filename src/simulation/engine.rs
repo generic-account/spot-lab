@@ -280,8 +280,6 @@ struct PoolSpec {
     /// Prevalidated narrower layouts a worker of this pool may attach with,
     /// keyed by stage count. Empty unless a shrink policy configured them.
     pp_variants: Vec<PpVariant>,
-    /// SPOTLAB: PP recovery. Set on the spec of a P = 1 shrink variant only.
-    p1_restart: bool,
 }
 
 /// SPOTLAB: PP recovery. A narrower prevalidated layout of a PP pool: a
@@ -296,14 +294,12 @@ pub struct PpVariant {
 
 impl PoolSpec {
     /// Make `w` a pipelined worker if this pool has stage timing. A P = 1
-    /// shrink variant (`p1_restart`) keeps pass timing but vLLM's async
-    /// admission and length rules (pp.md §9).
+    /// shrink variant keeps pass timing (vLLM's admission and length rules
+    /// at `max_model_len` apply to every engine, pp.md §9).
     fn install_pp(&self, w: &mut Worker) {
         if let Some(t) = &self.pp_timing {
             w.scheduler.enable_pp(t.stages);
             w.pp = Some(PpPipe::new(t.clone()));
-        } else if self.p1_restart {
-            w.scheduler.enable_async_p1();
         }
     }
 
@@ -318,7 +314,6 @@ impl PoolSpec {
         spec.pp = Some(stages);
         spec.scheduler.kv_cache_capacity = v.kv_cache_capacity;
         spec.pp_timing = v.timing.clone();
-        spec.p1_restart = stages == 1;
         spec.pp_variants.clear();
         Some(spec)
     }
@@ -652,7 +647,6 @@ impl Topology {
             pp,
             pp_timing: None,
             pp_variants: Vec::new(),
-            p1_restart: false,
         };
         let workers = Self::build_pool(&spec, &model, &memory, 0)?;
         let pool = WorkerPool::new(workers, spec, &memory.lock().unwrap());
@@ -774,7 +768,6 @@ impl Topology {
             pp: prefill_pp,
             pp_timing: None,
             pp_variants: Vec::new(),
-            p1_restart: false,
         };
         let decode = PoolSpec {
             cluster: topology.decode.clone(),
@@ -782,7 +775,6 @@ impl Topology {
             pp: decode_pp,
             pp_timing: None,
             pp_variants: Vec::new(),
-            p1_restart: false,
         };
         let p_workers = Self::build_pool(&prefill, &model, &memory, 0)?;
         let p_count = p_workers.len();
@@ -2629,13 +2621,15 @@ impl Engine {
     /// [`StepOutcome::failed`] carries the failures. A replica that is not
     /// active (starting, draining) is not routable: it is killed at once
     /// with [`Engine::kill_worker`]. Killing a dead replica does nothing.
+    /// A pipelined (PP) worker's batches in flight roll back as with
+    /// [`Engine::kill_worker`] and its pipe empties.
     pub fn kill_worker_deferred(&mut self, pool: PoolId, worker: WorkerId) -> Result<(), String> {
         let leader = self.lifecycle_slot(pool, worker)?;
         let w = self.topology.pools[pool].worker(leader);
         if w.dead.is_some() {
             return Ok(());
         }
-        if w.state != WorkerState::Active || w.pp.is_some() {
+        if w.state != WorkerState::Active {
             return self.kill_worker(pool, worker);
         }
         let queued = self.fail_replica_work(pool, leader);
@@ -2644,6 +2638,9 @@ impl Engine {
         for &m in &members {
             let w = self.topology.pools[pool].worker_mut(m);
             w.scheduler.abandon_transfers();
+            if let Some(pipe) = w.pp.as_mut() {
+                pipe.clear();
+            }
             w.dead = Some(DeadInbox::default());
             ids.push(w.id());
             self.worker_busy[pool][m] = false;
@@ -4950,30 +4947,31 @@ impl Engine {
             .kv_cache_manager()
             .hbm_prefix_tokens(&req.prompt_block_hashes)
             .min(req.num_computed_tokens);
-        // SPOTLAB: PP package 4 (review). NIXL: the decoder holds the prefix
-        // the transfer skips until it admits the request (vLLM allocates
-        // its blocks before the pull), so it cannot be evicted meanwhile.
-        // One it cannot hold is sent. Review r3: the skip is vLLM's local
-        // hit, capped at the decoder's token count less one, block-aligned
-        // (`get_computed_blocks`), so a full hit still pulls the block whose
-        // last row the decoder recomputes and the hold never covers it.
-        let nixl = self.handoff_connector() == HandoffConnector::Nixl;
-        let resident = if nixl {
+        // SPOTLAB: PP package 4 (review). The decoder holds the prefix the
+        // transfer skips until it admits the request (a real decoder
+        // allocates its blocks before the transfer), so it cannot be evicted
+        // meanwhile. One it cannot hold is sent. Cleanup w2: legacy P/D too
+        // (it skipped the prefix unheld; an eviction before landing left the
+        // transfer short of what the decoder then lacked). Review r3: NIXL's
+        // skip is vLLM's local hit, capped at the decoder's token count less
+        // one, block-aligned (`get_computed_blocks`), so a full hit still
+        // pulls the block whose last row the decoder recomputes and the hold
+        // never covers it.
+        let resident = if self.handoff_connector() == HandoffConnector::Nixl {
             let bs = self.topology.pools[decode].worker(worker_idx).scheduler.kv_cache_manager().block_size().max(1);
             let known = req.num_prompt_tokens + req.pd_base.unwrap_or(req.num_output_tokens);
-            let cap = known.saturating_sub(1) / bs * bs;
-            let resident = resident.min(cap);
-            if self.topology.pools[decode]
-                .worker_mut(worker_idx)
-                .scheduler
-                .pin_handoff_prefix(&req, resident)
-            {
-                resident
-            } else {
-                0
-            }
+            resident.min(known.saturating_sub(1) / bs * bs)
         } else {
             resident
+        };
+        let resident = if self.topology.pools[decode]
+            .worker_mut(worker_idx)
+            .scheduler
+            .pin_handoff_prefix(&req, resident)
+        {
+            resident
+        } else {
+            0
         };
         req.decode_cached_tokens = Some(resident);
         if let Some(step) = req.session.as_ref() {
@@ -5175,26 +5173,26 @@ impl Engine {
                 .locate_worker(source)
                 .ok_or_else(|| format!("hand-off source worker {source} not found"))?;
             self.release_handoff_source(sp, si, &mut req);
+            // Review r3: a hold given up to unblock the decoder's queue may
+            // have let the skipped prefix go; the decoder then recomputes
+            // from what is still resident (labeled approximation; cleanup
+            // w2: legacy P/D too).
+            let skipped = req.decode_cached_tokens.unwrap_or(0);
+            if skipped > 0 {
+                let have = self.topology.pools[decode_pool]
+                    .worker(worker_idx)
+                    .scheduler
+                    .kv_cache_manager()
+                    .hbm_prefix_tokens(&req.prompt_block_hashes)
+                    .min(skipped);
+                if have < skipped {
+                    req.num_computed_tokens = req.num_computed_tokens.min(have);
+                }
+            }
             // SPOTLAB: PP package 4. NIXL: the KV is ready; no client token.
             // The decoder recomputes the last input position and samples.
             if self.handoff_connector() == HandoffConnector::Nixl {
                 Self::pd_land_nixl(&mut req, now);
-                // Review r3: a hold given up to unblock the decoder's queue
-                // may have let the skipped prefix go; the decoder then
-                // recomputes from what is still resident (labeled
-                // approximation).
-                let skipped = req.decode_cached_tokens.unwrap_or(0);
-                if skipped > 0 {
-                    let have = self.topology.pools[decode_pool]
-                        .worker(worker_idx)
-                        .scheduler
-                        .kv_cache_manager()
-                        .hbm_prefix_tokens(&req.prompt_block_hashes)
-                        .min(skipped);
-                    if have < skipped {
-                        req.num_computed_tokens = req.num_computed_tokens.min(have);
-                    }
-                }
                 self.handoff_carry.remove(&request_id);
                 self.deliver_to_worker(decode_pool, worker_idx, req);
                 continue;

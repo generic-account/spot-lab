@@ -370,6 +370,13 @@ impl PpPipe {
         self.batches.len()
     }
 
+    /// SPOTLAB: detection delay (arch §8.9). A dead, still-routable worker
+    /// ([`Engine::kill_worker_deferred`]) keeps its pipe but never runs
+    /// again: its batches were rolled back with the kill.
+    pub(crate) fn clear(&mut self) {
+        *self = Self::new(self.timing.clone());
+    }
+
     fn batch_mut(&mut self, seq: u64) -> Option<&mut Batch> {
         self.batches.iter_mut().find(|b| b.seq == seq)
     }
@@ -1513,6 +1520,42 @@ mod tests {
         let r = &failed[0].request;
         assert_eq!(r.num_output_tokens, committed);
         assert_eq!(r.num_computed_tokens, 0);
+    }
+
+    /// Detection delay (arch §8.9) on a pipelined worker: the deferred kill
+    /// rolls back the batch in flight as `kill_worker` does and empties the
+    /// pipe; the dead worker stays routable, a request routed to it parks
+    /// and never runs, and `finish_removal` fails it and removes the worker.
+    #[test]
+    fn deferred_kill_parks_routed_requests_until_removal() {
+        let mut e = Fx::new(2, 1.0, 0.0, 64).engine();
+        e.submit(Request::new("d".into(), 0, 0.0, 64, 10));
+        let mut committed = 0;
+        while e.next_event_time().is_some_and(|t| t <= 5.0) {
+            let o = e.step().unwrap();
+            committed += o.committed.iter().map(|c| c.tokens).sum::<u32>();
+        }
+        assert_eq!(committed, 2);
+        e.kill_worker_deferred(0, WorkerId(0)).unwrap();
+        assert!(e.worker_dead(WorkerId(0)));
+        assert!(!e.pp_batches_in_flight());
+        let o = e.step().unwrap();
+        assert_eq!(o.kind, StepKind::Report);
+        assert_eq!(o.failed.len(), 1);
+        assert_eq!(o.failed[0].request.num_output_tokens, committed);
+        assert_eq!(o.failed[0].request.num_computed_tokens, 0);
+        // Routed while dead: parked, nothing runs.
+        e.submit(Request::new("late".into(), 0, 5.0, 64, 10));
+        while e.dead_parked() == 0 {
+            let o = e.step().unwrap();
+            assert!(o.committed.is_empty() && o.failed.is_empty() && o.iteration.is_none());
+        }
+        assert!(e.next_event_time().is_none());
+        assert_eq!(e.finish_removal(0, WorkerId(0)).unwrap(), 1);
+        let o = e.step().unwrap();
+        assert_eq!(o.kind, StepKind::WorkerRemoved);
+        assert_eq!(o.failed.iter().map(|f| f.request.request_id.as_str()).collect::<Vec<_>>(), vec!["late"]);
+        assert!(e.is_idle());
     }
 
     #[test]

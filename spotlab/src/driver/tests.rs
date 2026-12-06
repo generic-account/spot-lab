@@ -3456,6 +3456,44 @@ mod pp_tests {
         assert!(d.requests().iter().all(|r| r.attempts <= 2));
     }
 
+    /// arch §8.9, aligned with legacy `[policy].detect_s`: `pp_detect_s` delays only zero-lead
+    /// provider kills. A kill at a noticed deadline (lead 3 s: notice at 2, kill at 5) reaches
+    /// the policy at the kill; a zero-lead kill at 2 reaches it at 2 + 5. Meanwhile the dead
+    /// PP worker stays routable and inert: a request arriving at 3 is routed to it, parks, and
+    /// fails with the loss at the detection (7), then completes on the repaired replica.
+    #[test]
+    fn pp_detect_s_delays_only_zero_lead_kills_and_keeps_the_dead_worker_routable() {
+        for lead in [3.0, 0.0] {
+            let mut fx = fixtures(2);
+            fx.pp.as_mut().unwrap().detect_s = 5.0;
+            fx.reqs = vec![(0.0, 64, 2000), (3.0, 64, 4)];
+            fx.t_end = 200.0;
+            let (d, log) = scenario(fx, Some(ReplaceAt::Kill), &[(1, 2.0, &[1], lead)], vec![]);
+            let d = d.run().unwrap().driver;
+            assert_no_dup_or_loss(&d);
+            let log = log.lock().unwrap();
+            let physical: Vec<_> = log.failure.iter()
+                .filter(|(_, f)| matches!(f.cause, PpFailureCause::PhysicalLoss { .. })).collect();
+            assert_eq!(physical.len(), 1, "{:?}", log.failure);
+            let (t, f) = physical[0];
+            let late = &d.requests()[1];
+            if lead > 0.0 {
+                assert_eq!((*t, f.occurred_at, f.detect_at), (5.0, 5.0, 5.0));
+                assert_eq!(f.failed, vec![d.requests()[0].id.clone()]);
+                assert_eq!(late.attempts, 1);
+            } else {
+                assert_eq!((*t, f.occurred_at, f.detect_at), (7.0, 2.0, 7.0));
+                let mut want = vec![d.requests()[0].id.clone(), late.id.clone()];
+                want.sort();
+                assert_eq!(f.failed, want);
+                assert_eq!(late.attempts, 2);
+                assert!(late.recovery.iter().any(|m| m.kind == "failed" && m.t == 7.0), "{:?}", late.recovery);
+                assert!(late.first_token_t.unwrap() > 7.0);
+            }
+            assert_eq!(late.status, Status::Completed);
+        }
+    }
+
     #[test]
     fn deferred_terminate_and_kill_workers_have_distinct_causes() {
         for user in [false, true] {

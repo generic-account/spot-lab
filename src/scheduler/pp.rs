@@ -155,18 +155,6 @@ impl Scheduler {
         self.pp = Some(PpState { stages, ..PpState::default() });
     }
 
-    /// A P = 1 restart of a PP pool (pp.md §9): pass timing, no pipeline,
-    /// but under async V2 its admission refusal and length stop still apply.
-    pub(crate) fn enable_async_p1(&mut self) {
-        self.async_p1 = true;
-    }
-
-    /// Whether vLLM's async-scheduling admission and length rules apply:
-    /// a PP worker, or a P = 1 restart of one, under async V2.
-    fn async_length_rules(&self) -> bool {
-        (self.pp.is_some() || self.async_p1) && self.pp_is_async()
-    }
-
     /// Whether this scheduler runs the async V2 runner (pp.md §3.3 A8).
     pub(crate) fn pp_is_async(&self) -> bool {
         self.config.pipeline.runner() == PpRunner::AsyncV2
@@ -180,25 +168,26 @@ impl Scheduler {
             || self.pp.as_ref().is_some_and(|pp| pp.pending_free)
     }
 
-    /// Async V2 admission (vLLM input processor): a prompt of
-    /// `max_model_len` or more is refused.
+    /// vLLM admission (input processor), every runner and PP depth: with a
+    /// serving `max_model_len`, a prompt of `max_model_len` or more is
+    /// refused (pp.md §9 "Length stop at `max_model_len`").
     pub(crate) fn pp_refuses_prompt(&self, r: &Request) -> bool {
-        self.async_length_rules() && self.config.max_model_len.is_some_and(|m| r.num_prompt_tokens >= m)
+        self.config.max_model_len.is_some_and(|m| r.num_prompt_tokens >= m)
     }
 
-    /// Positions `r` computes at most: under async V2 the length stop at
-    /// `max_model_len` bounds them at `max_model_len − 1`.
+    /// Positions `r` computes at most: the length stop at `max_model_len`
+    /// bounds them at `max_model_len − 1`.
     pub(crate) fn pp_context_positions(&self, r: &Request) -> u32 {
         let planned = r.planned_positions();
         match self.config.max_model_len {
-            Some(m) if self.async_length_rules() => planned.min(m.saturating_sub(1)),
-            _ => planned,
+            Some(m) => planned.min(m.saturating_sub(1)),
+            None => planned,
         }
     }
 
-    /// Async V2: vLLM `check_stop` (sched/utils.py:114-118) also ends a
-    /// request once prompt + output reaches `max_model_len` (LENGTH_CAPPED):
-    /// its target becomes the tokens it has.
+    /// vLLM `check_stop` (sched/utils.py:114-118), every runner and PP
+    /// depth: a request ends once prompt + output reaches `max_model_len`
+    /// (LENGTH_CAPPED): its target becomes the tokens it has.
     /// Review r3: a NIXL prefill call (`pd_base`) is not stopped here: its
     /// one internal token is its whole budget (vLLM `max_tokens = 1`) and it
     /// hands off either way; the client's target stays for the decoder,
@@ -585,9 +574,7 @@ impl Scheduler {
                         a.placeholders = a.placeholders.saturating_sub(1);
                     }
                     r.num_output_tokens += 1;
-                    if asynch {
-                        Self::pp_length_stop(&self.config, r);
-                    }
+                    Self::pp_length_stop(&self.config, r);
                     r.resuming = false;
                     produced = 1;
                     out.tokens.push((e.request_id.clone(), 1));
@@ -628,9 +615,7 @@ impl Scheduler {
                     r.first_token_time = Some(now);
                 }
                 r.num_output_tokens += 1;
-                if asynch {
-                    Self::pp_length_stop(&self.config, r);
-                }
+                Self::pp_length_stop(&self.config, r);
                 out.tokens.push((e.request_id.clone(), 1));
                 out.outcomes.push(PpEntryOutcome::Stale { delivered: 1 });
                 if r.is_finished() {
@@ -1413,29 +1398,28 @@ mod tests {
         assert_eq!(s.kv_cache_manager().num_free_blocks(), 2);
     }
 
-    /// pp.md §9: a P = 1 restart of an async V2 PP pool runs without a
-    /// pipeline but keeps vLLM's async admission refusal (prompt >=
-    /// max_model_len) and length stop (prompt + output reaches it). Without
-    /// the flag (any non-PP engine) neither applies, as before.
+    /// pp.md §9 "Length stop at `max_model_len`": vLLM's admission refusal
+    /// (prompt >= max_model_len) and length stop (prompt + output reaches
+    /// it) apply to every non-pipelined engine (PP1, or a P = 1 restart of a
+    /// PP pool) under either runner. They had applied only to an async V2
+    /// P = 1 restart; a sync engine served "a" its whole 10-token trace past
+    /// max_model_len 24 and admitted "at_len".
     #[test]
-    fn async_p1_restart_keeps_the_prompt_refusal_and_length_stop() {
-        for p1 in [false, true] {
+    fn plain_engine_refuses_at_max_model_len_and_stops_there_under_both_runners() {
+        for runner in [None, Some(PpRunner::AsyncV2)] {
             let mut config = Config::test_default();
             config.scheduler.enable_chunked_prefill = true;
             config.scheduler.long_prefill_token_threshold = 0;
             config.scheduler.admission = AdmissionRule::FullSequence;
             config.scheduler.max_num_batched_tokens = 64;
             config.scheduler.max_model_len = Some(24);
-            config.scheduler.pipeline.runner = Some(PpRunner::AsyncV2);
+            config.scheduler.pipeline.runner = runner;
             let model = config.model.clone();
             let bs = config.scheduler.block_size;
             let bytes = 1000 * model.kv_block_bytes(bs);
             let state = config.model.per_sequence_state_bytes();
             let kv = KVCacheManager::new(bytes, bs, move |t| model.kv_storage_bytes(t), state, true);
             let mut s = Scheduler::new(config.scheduler, kv);
-            if p1 {
-                s.enable_async_p1();
-            }
             s.add_request(req("at_len", 24, 1));
             s.add_request(req("a", 20, 10));
             let mut done = std::collections::BTreeMap::new();
@@ -1452,14 +1436,9 @@ mod tests {
                     break;
                 }
             }
-            let want = if p1 {
-                [("a", (false, 4)), ("at_len", (true, 0))]
-            } else {
-                [("a", (false, 10)), ("at_len", (false, 1))]
-            };
             let want: std::collections::BTreeMap<String, (bool, u32)> =
-                want.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-            assert_eq!(done, want, "p1 = {p1}");
+                [("a", (false, 4)), ("at_len", (true, 0))].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+            assert_eq!(done, want, "runner = {runner:?}");
         }
     }
 
@@ -1662,10 +1641,11 @@ mod tests {
     }
 
     #[test]
-    fn sync_v1_runs_past_max_model_len_without_stalling() {
-        // Sync V1 (and PP1) never clip at max_model_len, so they cannot stall:
-        // the trace length is served (the driver's context policy filters
-        // over-limit requests in practice).
+    fn sync_v1_stops_at_max_model_len() {
+        // pp.md §9: vLLM `check_stop` ends the request once prompt + output
+        // reaches max_model_len under sync V1 too: prompt 31 of 32 leaves one
+        // token of a 2-token trace (sync V1 used to serve both), and a prompt
+        // of 32 is refused.
         let mut s = pp_scheduler(
             |c| {
                 c.max_num_batched_tokens = 64;
@@ -1674,11 +1654,13 @@ mod tests {
             100,
         );
         s.add_request(req("a", 31, 2));
+        s.add_request(req("long", 32, 1));
+        assert_eq!(s.pp_take_rejected().iter().map(|r| r.request_id.as_str()).collect::<Vec<_>>(), vec!["long"]);
         let b1 = form_submit(&mut s, 0.0);
-        s.retire_pp_batch(&b1, 1.0);
-        let b2 = form_submit(&mut s, 1.0);
-        assert_eq!(shape(&b2), vec![("a", 31, 1)]);
-        let r = s.retire_pp_batch(&b2, 2.0);
-        assert_eq!(r.completed[0].num_output_tokens, 2);
+        let r = s.retire_pp_batch(&b1, 1.0);
+        assert_eq!(r.completed.len(), 1);
+        assert_eq!(r.completed[0].num_output_tokens, 1);
+        assert!(s.running().is_empty());
+        assert!(form_submit(&mut s, 1.0).is_empty());
     }
 }

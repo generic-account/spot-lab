@@ -650,7 +650,11 @@ fn build_driver_with(
         victim,
         availability,
         info: env_info,
-    } = build_environment(cfg, base, seed, nominal_lead, &pool_universe, &fleet_pools)?;
+    } = apply_capacity_terms(
+        cfg,
+        &provider.capacity,
+        build_environment(cfg, base, seed, nominal_lead, &pool_universe, &fleet_pools)?,
+    )?;
     // availability.md §3.4 / §5: the refusal probe and `details.window` / `summary.availability`
     // exist only with `unavailable.params`; `[outputs]` flags select the rest.
     let with_params = cfg.environment.unavailable.as_ref().filter(|u| u.params.is_some());

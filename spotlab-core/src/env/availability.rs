@@ -935,10 +935,106 @@ impl Availability for Windowed {
     }
 }
 
+/// The provider term `[capacity] on_demand_guaranteed = true` (e.g. an on-demand capacity
+/// reservation) over any availability model: an on-demand launch the inner model refuses (a
+/// window or cap on the on-demand pool itself) launches anyway, at `t + delay_s` (the
+/// experiment's on-demand launch delay). Spot launches and every other call are the inner
+/// model's. The build rejects experiment keys that make on-demand refusal a modelled draw
+/// (`launch.on_demand.p_available < 1`, `in_spot_window.p_available < 1`) under this term, so
+/// the remaining refusals are pool windows and caps. Reservation billing (paying for unused
+/// reserved capacity) is not modelled.
+pub struct OnDemandGuaranteed {
+    pub inner: Box<dyn Availability>,
+    pub delay_s: f64,
+}
+
+impl Availability for OnDemandGuaranteed {
+    fn on_event(&mut self, ev: &PoolEvent) -> WindowOutcome {
+        self.inner.on_event(ev)
+    }
+
+    fn can_launch(&mut self, t: Time, key: &LaunchKey, live_in_pool: u32) -> LaunchDecision {
+        match self.inner.can_launch(t, key, live_in_pool) {
+            LaunchDecision::Unavailable { .. } if key.pool.market == Market::OnDemand => {
+                if self.delay_s > 0.0 {
+                    LaunchDecision::At(t + self.delay_s)
+                } else {
+                    LaunchDecision::Now
+                }
+            }
+            d => d,
+        }
+    }
+
+    fn validate_event(&self, ev: &PoolEvent) -> Result<(), CoreError> {
+        self.inner.validate_event(ev)
+    }
+
+    fn coverage(&self, pool: &PoolKey, sim_end: Time) -> Option<CoverageTotals> {
+        self.inner.coverage(pool, sim_end)
+    }
+
+    fn info(&self) -> serde_json::Value {
+        self.inner.info()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::{EventId, KeyNs, Role};
+
+    /// `on_demand_guaranteed`: a cap and a legacy window on the on-demand pool refuse an
+    /// on-demand launch of the bare model; under the guarantee it launches (after the on-demand
+    /// delay), while spot refusals are untouched.
+    #[test]
+    fn on_demand_guaranteed_overrides_on_demand_refusals_only() {
+        let od: PoolKey = "a|z|on_demand".parse().unwrap();
+        let sp: PoolKey = "a|z|spot".parse().unwrap();
+        let spec = WindowedSpec {
+            nominal_lead_s: 120.0,
+            window_start: WindowStart::Kill,
+            fallback: UnavailFallback::Empirical(vec![500.0]),
+            spot: LaunchParams::default(),
+            on_demand: LaunchParams::default(),
+            respect_cap: true,
+            params: None,
+            od_in_spot_window: None,
+        };
+        let mk = || {
+            let mut w = Windowed::new(spec.clone(), 9, ALL).unwrap();
+            w.on_event(&ev(&od, 1, 1000.0, Some(100.0), Severity::CapTo(0)));
+            w.on_event(&ev(&sp, 2, 1000.0, Some(100.0), Severity::Count(1)));
+            w
+        };
+        let mut bare = mk();
+        assert!(matches!(
+            bare.can_launch(1150.0, &key(&od, 0), 0),
+            LaunchDecision::Unavailable { .. }
+        ));
+        assert!(matches!(
+            bare.can_launch(5000.0, &key(&od, 0), 0),
+            LaunchDecision::Unavailable { .. }
+        ));
+        for (delay_s, want) in [
+            (0.0, LaunchDecision::Now),
+            (30.0, LaunchDecision::At(1180.0)),
+        ] {
+            let mut g = OnDemandGuaranteed {
+                inner: Box::new(mk()),
+                delay_s,
+            };
+            assert_eq!(g.can_launch(1150.0, &key(&od, 0), 0), want);
+            assert!(matches!(
+                g.can_launch(1150.0, &key(&sp, 0), 0),
+                LaunchDecision::Unavailable {
+                    reason: UnavailReason::Window,
+                    ..
+                }
+            ));
+            assert_eq!(g.can_launch(5000.0, &key(&sp, 0), 0), LaunchDecision::Now);
+        }
+    }
 
     /// Costed window covering everything (tests that do not look at coverage scopes).
     const ALL: (f64, f64) = (0.0, f64::INFINITY);

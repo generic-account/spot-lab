@@ -136,24 +136,41 @@ def load_candidates(plan: Path = DEFAULT_PLAN) -> pd.DataFrame:
     return c.set_index("candidate_key", drop=False)
 
 
-def _meta_index(runs: Path, plan: Path | None) -> dict:
+def _meta_index(runs: Path, plan: Path | None, include_sizing: bool = False) -> tuple[dict, set]:
+    """(run dir name -> index entry, run dir names to skip). Meta comes from the main plan.jsonl by
+    planner_key, as in the ledger (`analysis.ledger.rejoin_meta`): a sizing probe that coincides
+    with a main-plan run gets that run's meta. Sizing probes outside the main plan (meta stage
+    "sizing", e.g. an N_min − 1 probe) are skipped unless ``include_sizing``."""
     idx, _ = read_run_index(runs, key="dir")
+    plan_lines = []
     if plan is not None and (plan / "plan.jsonl").exists():
-        for line in (plan / "plan.jsonl").read_text().splitlines():
-            r = json.loads(line)
-            k = r.get("planner_key")
-            idx.setdefault(k, {"dir": k, "meta": r.get("meta", {}), "status": r.get("status")})
-    return idx
+        plan_lines = [json.loads(l) for l in (plan / "plan.jsonl").read_text().splitlines() if l.strip()]
+    meta = {r.get("planner_key"): r.get("meta", {}) for r in plan_lines}
+    skip = set()
+    for d, e in list(idx.items()):
+        k = e.get("planner_key")
+        if k in meta:
+            idx[d] = dict(e, meta=meta[k])
+        elif (e.get("meta") or {}).get("stage") == "sizing" and not include_sizing:
+            skip.add(d)
+    for r in plan_lines:
+        k = r.get("planner_key")
+        idx.setdefault(k, {"dir": k, "meta": r.get("meta", {}), "status": r.get("status")})
+    return idx, skip
 
 
-def load_runs(runs: Path, plan: Path = DEFAULT_PLAN, with_instances: bool = False) -> pd.DataFrame:
+def load_runs(runs: Path, plan: Path = DEFAULT_PLAN, with_instances: bool = False,
+              include_sizing: bool = False) -> pd.DataFrame:
     """One row per run directory with summary.json. Columns: meta, candidate shape, bill, SLO, hist
-    quantiles, plus the raw hist dicts (columns h_ttft, h_tpot, h_e2e, h_max_gap)."""
+    quantiles, plus the raw hist dicts (columns h_ttft, h_tpot, h_e2e, h_max_gap). Sizing probes
+    outside the main plan are excluded unless ``include_sizing`` (`_meta_index`)."""
     runs = Path(runs)
-    idx = _meta_index(runs, plan)
+    idx, skip = _meta_index(runs, plan, include_sizing)
     cands = load_candidates(plan) if (plan / "candidates.parquet").exists() else None
     rows = []
     for d in run_dirs(runs, by_summary=True):
+        if d.name in skip:
+            continue
         s = json.loads((d / "summary.json").read_text())
         cfg = read_toml(d / "run.toml", strict=True, default={})
         man = read_json(d / "manifest.json", strict=True, default={})

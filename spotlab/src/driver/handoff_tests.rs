@@ -10,7 +10,7 @@ use super::build::{build_driver, RolePricers};
 use super::buffer::Status;
 use super::config::{FloatOrInf, InfStr, RunConfig};
 use super::instances::EndKind;
-use spotlab_core::{Endpoint, InstanceId, Role};
+use spotlab_core::{InstanceId, Role};
 use super::{Driver, FlowRec, HandoffRec, WEIGHT_SOURCE};
 
 fn repo() -> PathBuf {
@@ -120,9 +120,14 @@ struct Setup<'a> {
 }
 
 fn config(dir: &Path, s: &Setup) -> RunConfig {
+    RunConfig::from_toml_str(&config_text(dir, s)).unwrap()
+}
+
+/// [`config`]'s TOML text.
+fn config_text(dir: &Path, s: &Setup) -> String {
     let prov = provider(dir, s.nic_gbps);
     let w = workload(dir, s.n, s.input, s.dt);
-    let text = format!(
+    format!(
         r#"
 schema = "run.v2"
 experiment = "handoff-test"
@@ -182,8 +187,7 @@ notice = {{ lead_s = 2 }}
         pf = s.prefill.1,
         proto = s.protocol,
         env = s.env,
-    );
-    RunConfig::from_toml_str(&text).unwrap()
+    )
 }
 
 fn build(dir: &Path, s: &Setup) -> (Driver, serde_json::Value) {
@@ -509,7 +513,7 @@ fn aggregated_migrations_contend_with_a_weight_load() {
 }
 
 /// Probe for M1: at the notice, migrates the first decode request of the noticed worker to the
-/// other instance, recording `Ctx::flow_estimate_s` of its bytes then; records the freeze (t,
+/// other instance, recording `Ctx::migration_estimate_s` of its bytes then; records the freeze (t,
 /// bytes) and completion t.
 struct EstProbe {
     log: Arc<Mutex<Vec<(String, f64, u64)>>>,
@@ -520,23 +524,25 @@ impl spotlab_core::RecoveryPolicy for EstProbe {
         "est_probe"
     }
     fn on_notice(&mut self, ctx: &mut dyn spotlab_core::Ctx, inst: InstanceId, _: f64) {
+        use spotlab_core::Endpoint;
         let src = ctx.workers(inst)[0];
-        let dst = ctx
-            .instances()
-            .into_iter()
-            .find(|v| v.id != inst)
-            .map(|v| ctx.workers(v.id)[0])
-            .unwrap();
+        let other = ctx.instances().into_iter().find(|v| v.id != inst).unwrap().id;
+        let dst = ctx.workers(other)[0];
         let r = ctx
             .worker_requests(src)
             .into_iter()
             .find(|r| r.phase == spotlab_core::Phase::Decode)
             .expect("a decoding request");
         let bytes = ctx.migration_bytes(&r.id).unwrap();
-        let est = ctx
-            .flow_estimate_s(bytes, &Endpoint::Worker(src), &Endpoint::Worker(dst))
-            .unwrap();
+        let est = ctx.migration_estimate_s(bytes, src, dst).unwrap();
         self.log.lock().unwrap().push(("est".into(), est, bytes));
+        // A generic flow between the two workers infers no migration intent: it is the flow
+        // between their instances (each resolves to its first worker's GPU).
+        let flow = |a: Endpoint, b: Endpoint| ctx.flow_estimate_s(bytes, &a, &b).unwrap();
+        let w = flow(Endpoint::Worker(src), Endpoint::Worker(dst));
+        let i = flow(Endpoint::Instance(inst), Endpoint::Instance(other));
+        self.log.lock().unwrap().push(("flow_w".into(), w, bytes));
+        self.log.lock().unwrap().push(("flow_i".into(), i, bytes));
         ctx.migrate(&r.id, dst);
     }
     fn on_migration(&mut self, _: &mut dyn spotlab_core::Ctx, ev: &spotlab_core::MigrationReport) {
@@ -564,6 +570,9 @@ fn probe_estimate(ty: &str, protocol: &str) -> (f64, f64, u64) {
     let (est, est_bytes) = (get("est").1, get("est").2);
     let (t0, bytes) = (get("frozen").1, get("frozen").2);
     let t1 = get("completed").1;
+    // Cleanup (explicit migration intent): `flow_estimate_s` between two workers is the generic
+    // flow between their instances, not a migration estimate inferred from the endpoint kinds.
+    assert_eq!(get("flow_w").1, get("flow_i").1, "{log:?}");
     let setup = crate::policy::MigrateParams::default().migration_setup_s;
     // Idle path, no NIC latency: the flow time is linear in bytes.
     (setup + est * bytes as f64 / est_bytes as f64, t1 - t0, bytes)
@@ -831,5 +840,113 @@ process = { name = "scripted", events = [ { event_id = 1, t_s = 5.0, pool = "t.p
         .filter(|r| r.recovery.iter().any(|m| m.kind == "failed" && m.t == 35.0))
         .count() as u64;
     assert_eq!(at_detect, routed);
+    all_completed_once(&d);
+}
+
+/// `[roles.prefill.pp]` for a PP2 prefill role of `t.pd` at TP 8 (a member fills its instance) with the P' = 1 shrink layout
+/// (`pp_shrink_restart`), and the prefill engine's KV blocks (its `expect`).
+fn pp2_prefill_with_p1_shrink() -> (String, u64) {
+    use inference_lab::config::{ModelSpec, PpLayout, PpLayoutInputs, PpModelInputs, Precision};
+    let model: ModelSpec = toml::from_str(
+        &std::fs::read_to_string(repo().join("catalog/models/llama-3.1-8b-instruct.toml")).unwrap(),
+    )
+    .unwrap();
+    let layout = |stages| {
+        PpLayout::resolve(
+            &model,
+            PpLayoutInputs {
+                model: PpModelInputs {
+                    vocab_size: 128_256,
+                    tie_word_embeddings: false,
+                    embedding_precision: Precision::Bf16,
+                },
+                stages,
+                tp: 8,
+                ep: 1,
+                hbm_bytes: 80 << 30,
+                gpu_memory_utilization: 0.9,
+                workspace_bytes: 2_000_000_000,
+                block_size: 64,
+                max_model_len: model.max_seq_len,
+            },
+        )
+        .unwrap()
+    };
+    let list = |v: Vec<u64>| v.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+    let expect = |l: &PpLayout| {
+        format!(
+            "kv_heads_per_rank = {}\nkv_head_copies = {}\nweight_bytes_per_rank = [{}]\n\
+             kv_bytes_per_block_per_rank = [{}]\nkv_blocks = {}\n",
+            l.kv_heads_per_rank,
+            l.kv_head_copies,
+            list(l.stages.iter().map(|s| s.weight_bytes_per_rank.round() as u64).collect()),
+            list(l.stages.iter().map(|s| s.kv_bytes_per_block_per_rank.round() as u64).collect()),
+            l.blocks,
+        )
+    };
+    let (p2, p1) = (layout(2), layout(1));
+    let table = format!(
+        "\n[roles.prefill.pp]\nstage_layers = [16, 16]\nvocab_size = 128256\n\
+         tie_word_embeddings = false\nembedding_precision = \"bf16\"\nhbm_bytes = 85899345920\n\
+         gpu_memory_utilization = 0.9\nworkspace_bytes = 2000000000\n\
+         [roles.prefill.pp.expect]\n{}[[roles.prefill.pp.shrink]]\nstage_layers = [32]\n\
+         [roles.prefill.pp.shrink.expect]\n{}",
+        expect(&p2),
+        expect(&p1),
+    );
+    (table, p2.blocks)
+}
+
+/// Test gap (review): P/D with `pp_shrink_restart`. The one PP2 prefill replica (spot) loses a
+/// member with zero lead at 5 s, restarts at P' = 1 on its survivor and keeps handing off to
+/// the PP1 decoders (on demand) over NIXL until the replacement (boot 150 s) restores P = 2.
+/// The manifest lists the shrink's layer split (`kv_layer_variants`); every request completes
+/// exactly once.
+#[test]
+fn shrunk_nixl_prefill_hands_off_to_a_pp1_decoder() {
+    let dir = tmp("pd-shrink");
+    let s = Setup { nic_gbps: 100.0, protocol: "rdma", n: 400, input: 2000, dt: 0.5, prefill: (1, 1.0), env: NONE };
+    let (table, blocks) = pp2_prefill_with_p1_shrink();
+    let env = "process = { name = \"scripted\", events = [ { event_id = 1, t_s = 5.0, pool = \"t.pd|z1|spot\", \
+               severity = { kind = \"fraction\", value = 0.5 } } ] }";
+    let text = config_text(&dir, &s)
+        .replace("policy = \"drain\"", "policy = \"pp_shrink_restart\"")
+        .replace(
+            "[candidate.prefill]\ninstance_type = \"t.pd\"\ntp = 4\n",
+            "[candidate.prefill]\ninstance_type = \"t.pd\"\ntp = 8\npp = 2\nmulti_instance = \"pp\"\n",
+        )
+        .replace("notice = { lead_s = 2 }", "notice = { lead_s = 0 }")
+        .replace("victim = \"fraction\"", "victim = \"count\"")
+        // The replacement boots after the shrink reload (about 65 s on this NIC), so P' = 1 serves.
+        .replace("boot_s = 5\n", "boot_s = 150\n")
+        .replace(NONE, env)
+        .replace("[engine.scheduler]", &format!("[engine.prefill]\nkv_blocks = {blocks}\n[engine.scheduler]"))
+        + &table;
+    let cfg = RunConfig::from_toml_str(&text).unwrap();
+    let (d, info) = build_driver(&cfg, &dir, &RolePricers::new()).unwrap();
+    let handoff = info.handoff;
+    assert_eq!(handoff["connector"], "nixl", "{handoff:#}");
+    assert_eq!(handoff["kv_layers"], serde_json::json!([[16, 16], null]));
+    assert_eq!(handoff["kv_layer_variants"], serde_json::json!([[[32]], []]));
+    let d = d.run().unwrap().driver;
+    let killed: Vec<_> = d
+        .instances()
+        .filter(|i| i.end.is_some_and(|e| e.1 == EndKind::ProviderKill))
+        .map(|i| i.id())
+        .collect();
+    assert_eq!(killed.len(), 1, "{killed:?}");
+    let joined: Vec<(f64, usize)> =
+        d.pp.events.iter().filter(|e| e.transition == "joined").map(|e| (e.time, e.width)).collect();
+    let shrunk = joined.iter().find(|j| j.1 == 1).expect("a P' = 1 join").0;
+    let restored = joined.iter().find(|j| j.1 == 2 && j.0 > shrunk).map_or(f64::INFINITY, |j| j.0);
+    // The survivor hands off as a P' = 1 NIXL prefill while shrunk.
+    let survivor: Vec<_> = handoffs(&d)
+        .into_iter()
+        .filter(|h| h.start > shrunk && h.start < restored && h.outcome == Some("delivered"))
+        .collect();
+    assert!(!survivor.is_empty(), "no hand-off from the shrunk replica: {joined:?}");
+    assert!(survivor.iter().all(|h| h.src.is_some_and(|s| !killed.contains(&s)) && h.via_nics));
+    let by_p = &d.artifacts(false).summary["pp"]["prefill"]["serving_replica_s_by_p"];
+    assert!(by_p["1"].as_f64().unwrap() > 0.0, "{by_p}");
     all_completed_once(&d);
 }
