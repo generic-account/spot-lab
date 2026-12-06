@@ -589,7 +589,9 @@ impl Driver {
                     let inst = self
                         .insts
                         .get(id)
-                        .filter(|i| i.role == plan.role && i.standby && i.booted && self.rt_available(*id))
+                        // A standby, or one an earlier plan already promoted for a packed neighbour.
+                        .filter(|i| i.role == plan.role && i.booted && self.rt_available(*id))
+                        .filter(|i| i.standby || i.promote_applied_s.is_some())
                         .ok_or(UnavailableTarget)?;
                     if !used.insert(*id)
                         || prior.is_some()
