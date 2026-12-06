@@ -17,22 +17,34 @@ impl WeightLoad {
                 cap_bytes_per_s,
                 deser_s,
             } => {
+                let count = fetches.max(1) as usize;
                 let workers = inst.workers();
-                if workers.is_empty() {
-                    return Err(format!("instance {} loads weights without a worker", inst.id()));
-                }
-                let stages: Vec<_> = workers
-                    .iter()
-                    .cycle()
-                    .take(fetches.max(1) as usize)
-                    .map(|w| LoadStage {
-                        bytes,
-                        src: Endpoint::External(WEIGHT_SOURCE.into()),
-                        dst: Endpoint::Gpu(w.0 as usize),
-                        cap_bytes_per_s,
-                        kind: LoadKind::Weights,
-                    })
-                    .collect();
+                let stages: Vec<_> = if !workers.is_empty() {
+                    workers
+                        .iter()
+                        .cycle()
+                        .take(count)
+                        .map(|w| LoadStage {
+                            bytes,
+                            src: Endpoint::External(WEIGHT_SOURCE.into()),
+                            dst: Endpoint::Gpu(w.0 as usize),
+                            cap_bytes_per_s,
+                            kind: LoadKind::Weights,
+                        })
+                        .collect()
+                } else if let Some(node) = inst.node {
+                    (0..count)
+                        .map(|_| LoadStage {
+                            bytes,
+                            src: Endpoint::External(WEIGHT_SOURCE.into()),
+                            dst: Endpoint::Node(node),
+                            cap_bytes_per_s,
+                            kind: LoadKind::Weights,
+                        })
+                        .collect()
+                } else {
+                    return Err(format!("instance {} loads weights without a worker or node", inst.id()));
+                };
                 (stages, deser_s)
             }
         };
@@ -244,4 +256,29 @@ pub fn handoff_net(
         info,
         warnings,
     })
+}
+
+/// Apply `[engine] handoff_connector` to `engine` and record the resolved
+/// connector (and any PP layer splits) in `handoff.info` for P/D runs.
+#[allow(dead_code)]
+pub(in crate::driver) fn configure_handoff_connector(
+    cfg: &RunConfig,
+    engine: &mut inference_lab::simulation::Engine,
+    handoff: &mut HandoffNet,
+    pd: bool,
+    pp_stage_layers: &[Option<Vec<u32>>],
+    pp_variant_layers: &[Vec<Vec<u32>>],
+) {
+    if !pd {
+        return;
+    }
+    let connector = cfg.engine.handoff_connector();
+    engine.set_handoff_connector(connector);
+    handoff.info["connector"] = json!(connector.name());
+    if pp_stage_layers.iter().any(Option::is_some) {
+        handoff.info["kv_layers"] = json!(pp_stage_layers);
+    }
+    if pp_variant_layers.iter().any(|v| !v.is_empty()) {
+        handoff.info["kv_layer_variants"] = json!(pp_variant_layers);
+    }
 }
