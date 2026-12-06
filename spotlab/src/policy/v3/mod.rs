@@ -6,6 +6,8 @@
 //! `vllm_restart` is `drain` under its old name.
 
 pub mod api;
+pub mod hybrid;
+pub mod migrate;
 pub(crate) mod repair;
 
 use api::{Ctx, ExecutionKey, InstanceId, RecoveryPolicy, ReplicaLost, Time};
@@ -102,16 +104,27 @@ impl RecoveryPolicy for Replay {
 pub fn build_v3(
     name: &str,
     params: &PolicyParams,
-    _inputs: &PolicyInputs,
+    inputs: &PolicyInputs,
 ) -> Result<Box<dyn RecoveryPolicy>, String> {
     let at = params.replace_at.unwrap_or_default();
     match name {
         "drain" => Ok(Box::new(Drain::new(at))),
         "vllm_restart" => Ok(Box::new(Drain::named("vllm_restart", at))),
         "replay" => Ok(Box::new(Replay::new(at))),
+        "migrate_all" => Ok(Box::new(migrate::MigrateAll::new(params.migrate.clone(), at, inputs))),
+        "jit_hybrid" | "admission_hybrid" | "oracle_admission" => {
+            let kind = match name {
+                "jit_hybrid" => hybrid::HybridKind::Jit,
+                "admission_hybrid" => hybrid::HybridKind::Admission,
+                _ => hybrid::HybridKind::Oracle,
+            };
+            Ok(Box::new(hybrid::Hybrid::new(kind, params.migrate.clone(), at, inputs)))
+        }
         _ => Err(format!("unknown policy {name:?}")),
     }
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod migrate_tests;

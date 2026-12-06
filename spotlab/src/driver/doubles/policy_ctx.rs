@@ -59,6 +59,8 @@ pub struct MockCtx {
     pub outcomes: Vec<(ActionId, ActionOutcome)>,
     pub requests: BTreeMap<WorkerRef, Vec<RunningView>>,
     pub progress: BTreeMap<RequestId, RequestProgress>,
+    /// Target output lengths, answered to `oracle_target_output_tokens`.
+    pub targets: BTreeMap<RequestId, u32>,
     staged: BTreeMap<ReplicaId, Vec<SlotOccupancy>>,
     next_inst: u64,
     next_replica: usize,
@@ -647,6 +649,9 @@ impl Ctx for MockCtx {
     }
     fn kv_bytes_for_tokens(&self, _: WorkerRef, tokens: u32) -> Option<u64> {
         Some(u64::from(tokens) * 1000)
+    }
+    fn oracle_target_output_tokens(&self, req: &RequestId) -> Option<u32> {
+        self.targets.get(req).copied()
     }
 
     fn reconfigure(&mut self, plan: Plan) -> Result<PlanTicket, ActionError> {
