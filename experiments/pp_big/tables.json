@@ -1,0 +1,15 @@
+{
+ "note": "AISim T(b) tables (experiments/pp_ladder/aisim_tb.py) by engine spec sha16, for python -m analysis.pp_ladder big",
+ "tables": {
+  "f182430c0ce2e09b": "tb_llama70b_l40s_tp4.json",
+  "680ea030659e09ac": "tb_llama405b_h100_tp8.json",
+  "99153baa45227834": "tb_llama405b_l40s_tp8.json",
+  "04d2745832d1221d": "tb_llama405b_rtx6000_tp8.json",
+  "fbddb818f8a72dc3": "tb_llama405b_fp8_h100_tp8.json",
+  "6c2198084155443d": "tb_llama405b_fp8_l40s_tp8.json",
+  "48b73303e2b72747": "tb_qwen235b_h100_tp8_ep8.json",
+  "45074947c5fe3399": "tb_qwen235b_h100_tp8_ep1.json",
+  "5f9dd9f780c42262": "tb_qwen235b_l40s_tp8_ep8.json",
+  "edb8aef595fcb983": "tb_qwen235b_l40s_tp8_ep1.json"
+ }
+}
