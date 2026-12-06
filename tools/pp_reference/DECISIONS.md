@@ -138,13 +138,24 @@ Source citations are to vLLM v0.32.0, as given in pp.md §3.3; `scheduler.py` is
 
 - **D31. `stage_split` (pp.md §3.3 A7).** Optional `{"layers": [n_s], "extras_s": [e_s]}`, one entry per stage. Stage `s` computes for `tau_s = (n_s / L)·(T − E) + e_s` with `L = Σ n_s` and `E = Σ e_s`, written from the pp.md formula. When `T < E` the stage times are `T·e_s / E` (the layers get nothing; pp.md states this pro-rata rule for injected analytic traversals). Absent: every stage takes `T/P`. Batches carry `stage_tau`; `tau` stays `T/P`. The gate driver (`gate_run.py --stage-timing`) passes the same layers (from the solved layout) and extras to both sides.
 
+## Async V2 runner
+
+- **D32. `pipeline.runner = "async_v2"` (pp.md §3.3 A8), written from the A8 text.** `Q` defaults to (and must be) `P + 1`; `pipeline.async_stop = "eos" | "max_tokens"` (default `eos`; async only). The sync runner is unchanged, and `Q = P + 1` with `runner = "sync_v1"` is the depth-only sensitivity.
+  - **Steps.** Each scheduler call (the async engine loop calls the scheduler only while requests exist) increments a step counter; batches carry `step`.
+  - **Placeholders.** An entry that samples (its end reaches `known + placeholders`) adds one placeholder to its request and sets the request's eligible step to `step + P`. The running pass schedules `known + placeholders − scheduled` new positions; it skips a request while `step < eligible_step`. The waiting pass has no step gate (the A8 text and vLLM put it in the running pass only).
+  - **Stops.** Under `eos` the output length is the stop: a decode formed for the placeholder after the final token's decode retires after the request finished, so its output is ignored and its compute, hops and KV slot are wasted. Under `max_tokens` the running pass also skips a request with placeholders once `scheduled + 2 − placeholders ≥ prompt + output` (the output length is `max_tokens`).
+  - **Delivery.** A live sampled token removes one placeholder; a stale one (A3) does not. Preemption zeroes the placeholders and keeps the eligible step.
+  - **Engine loop.** After a schedule the loop schedules again while the queue has room and (a batch was submitted or requests remain); an empty schedule is a zero-duration entry. An empty schedule with no batch in flight and no running request waiting for its step idles (only an external event can change it). Otherwise the loop pops a leading empty entry or blocks on the head batch.
+  - **Sampled-token ring.** At the end of step `s`, the batch of step `s + 1 − P` (if any and not yet retired) is marked live when one of its sampling entries belongs to a request that is running in the same attempt (not finished, cancelled or preempted). Stage 0 starts the batch of step `T` only after the live batch of step `T − P` retired. The trace's `ring_dep` is that batch's seq when it was still unretired at submission, else null (an already retired batch imposes nothing). Zero-time broadcast.
+  - **Not modelled** (A8): the 1 ms empty-step sleep, the `max_model_len` clip, caching at output arrival.
+
 ## Not modelled
 
 These are out of scope:
 - generation fences and failures;
 - replay attempts;
 - handoffs and deferred frees with KV connectors;
-- async scheduling placeholders and drop-mode stale output;
+- drop-mode stale output (async V2 placeholders are D32);
 - speculative decoding;
 - `max_num_partial_prefills`;
 - MLA and hybrid KV;

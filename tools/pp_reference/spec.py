@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 GRAPH_MODES = ("eager", "full_and_piecewise", "piecewise", "full_decode_only")
+RUNNERS = ("sync_v1", "async_v2")  # pp.md §3.3 A0 / A8 (DECISIONS.md D32)
+ASYNC_STOPS = ("eos", "max_tokens")
 
 
 @dataclass
@@ -154,6 +156,10 @@ class Spec:
     legacy_quirks: frozenset = frozenset()
     # Per-stage timing (DECISIONS.md D31); None = equal-stage split tau = T/P.
     split: StageSplit | None = None
+    # Runner (pp.md §3.3 A8, DECISIONS.md D32): sync_v1 (Q = P by default) or async_v2
+    # (Q = P + 1, output placeholders, decode every P steps, sampled-token ring).
+    runner: str = "sync_v1"
+    async_stop: str | None = None  # eos | max_tokens, async_v2 only
 
     def stage_times(self, entries) -> tuple[float, float, list[float] | None]:
         """(T, mean tau = T/P, per-stage taus or None under the equal split)."""
@@ -182,9 +188,22 @@ def _get(d: dict, key: str, default: Any = ...):
 def parse(d: dict) -> Spec:
     pipe = _get(d, "pipeline")
     P = int(_get(pipe, "P"))
-    Q = int(pipe.get("Q", P))
+    runner = pipe.get("runner", "sync_v1")
+    if runner not in RUNNERS:
+        raise ValueError(f"pipeline.runner {runner!r}: expected one of {RUNNERS}")
+    asynch = runner == "async_v2"
+    Q = int(pipe.get("Q", P + 1 if asynch else P))
     if P < 1 or Q < 1:
         raise ValueError("pipeline.P and pipeline.Q must be >= 1")
+    if asynch and Q != P + 1:
+        raise ValueError("pipeline.runner = async_v2 runs with Q = P + 1 (vLLM max_concurrent_batches)")
+    stop = pipe.get("async_stop")
+    if asynch:
+        stop = stop or "eos"
+        if stop not in ASYNC_STOPS:
+            raise ValueError(f"pipeline.async_stop {stop!r}: expected one of {ASYNC_STOPS}")
+    elif stop is not None:
+        raise ValueError("pipeline.async_stop needs runner = async_v2")
     b = _get(d, "budgets")
     inp = int(_get(b, "max_num_batched_tokens"))
     sched = b.get("max_num_scheduled_tokens")
@@ -264,6 +283,8 @@ def parse(d: dict) -> Spec:
     loop = eng.get("loop", "vllm")
     if loop not in ("vllm", "refill_on_events"):
         raise ValueError("engine.loop: expected vllm|refill_on_events")
+    if asynch and loop != "vllm":
+        raise ValueError("pipeline.runner = async_v2 needs engine.loop = vllm")
     split = None
     if d.get("stage_split") is not None:
         ss = d["stage_split"]
@@ -286,7 +307,7 @@ def parse(d: dict) -> Spec:
         prefix_caching=bool(kv.get("prefix_caching", True)),
         stage=stage, net=net, engine_loop=loop, arrivals=arrivals, clients=clients,
         long_prompt_tokens=int(d.get("long_prompt_tokens", 262_144)),
-        legacy_quirks=quirks, split=split,
+        legacy_quirks=quirks, split=split, runner=runner, async_stop=stop,
     )
 
 

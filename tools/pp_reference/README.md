@@ -20,7 +20,8 @@ The model has one scheduler, one logical KV space and a FIFO of at most `Q` queu
 ```jsonc
 {
   "case": "staggered",                      // label carried into the trace
-  "pipeline": {"P": 4, "Q": 4},             // Q defaults to P (sync V1); P+1 = async sensitivity
+  "pipeline": {"P": 4, "Q": 4},             // Q defaults to P (sync V1; P+1 = depth-only sensitivity);
+                                            // "runner": "async_v2" (Q = P+1), "async_stop": "eos"/"max_tokens" (D32)
   "budgets": {
     "max_num_batched_tokens": 2048,         // input cap
     "max_num_scheduled_tokens": null,       // null = input cap; 1 <= scheduled <= input

@@ -3,6 +3,7 @@
     python -m tools.pp_reference.gate_run --out DIR [--cases a,b,...] [--scale 1] [--seed 0]
                                           [--bin bin/spotlab-run] [--fixtures-only|--workloads-only]
                                           [--stage-timing per_stage|equal]
+                                          [--runner sync_v1|async_v2]
 
 For every case this writes BOTH inputs from one shared description:
 
@@ -38,6 +39,13 @@ Shared-input translation (every number is computed once here and written to both
   closed forms are written for equal stages; P = 3 still splits 27/27/26 layers), else for
   workload cases ``e_0 = 0.02·T_min`` and ``e_last = 0.15·T_min`` (``T_min`` = the smallest
   traversal of the case's T table), so every workload runs on unequal stages.
+* **Runner** (``--runner``, pp.md §3.3 A8, DECISIONS.md D32). Cases that do not pin
+  ``pipeline.runner`` run under the chosen runner: ``async_v2`` sets ``Q = P + 1`` and the
+  default stop (``eos``) on both sides (Rust ``runner``/``async_stop`` in the pipeline section
+  and the ``[roles.aggregated.pp]`` table). A sync spec with ``Q = P + 1`` is the depth-only
+  sensitivity (Rust ``queue_depth``). Closed forms count batches that carry useful work: a
+  batch whose every entry belongs to a request that had already finished when it retired
+  (async EOS waste) is excluded and checked separately (``wasted``).
 * **KV.** ``[engine].kv_blocks`` must equal the PP layout the Rust side recomputes from the
   model and HBM. The driver solves ``workspace_bytes`` (planner ``resolve_layout``, the same f64
   arithmetic) so the tightest stage holds exactly the spec's ``num_blocks``. The gate model's
@@ -70,6 +78,7 @@ from . import compare as C
 from . import load as load_spec
 from . import run_spec
 from . import workloads as W
+from .spec import RUNNERS
 
 REPO = Path(__file__).resolve().parents[2]
 BS = 16  # engine / hashing block size used on both sides
@@ -187,6 +196,19 @@ def stage_extras(spec: dict, P: int, T) -> list[float]:
     return ex
 
 
+def with_runner(spec: dict, runner: str) -> dict:
+    """The spec under the gate's runner unless it pins its own (``pipeline.runner``)."""
+    if runner not in RUNNERS:
+        raise ValueError(f"runner {runner!r}: one of {RUNNERS}")
+    pipe = spec["pipeline"]
+    if "runner" in pipe or runner == "sync_v1":
+        return spec
+    s = copy.deepcopy(spec)
+    s["pipeline"]["runner"] = runner
+    s["pipeline"]["Q"] = s["pipeline"]["P"] + 1
+    return s
+
+
 def shared_inputs(spec: dict, stage_timing: str = "per_stage") -> tuple[dict, dict]:
     """(reference spec, Rust parameters) from one reference-style spec."""
     if stage_timing not in STAGE_TIMINGS:
@@ -197,8 +219,13 @@ def shared_inputs(spec: dict, stage_timing: str = "per_stage") -> tuple[dict, di
     if s.get("arrivals"):
         s["arrivals"] = sorted(s["arrivals"], key=lambda a: a["t"])
     P = s["pipeline"]["P"]
-    if s["pipeline"].get("Q", P) != P:
-        raise ValueError("Rust runs sync V1 with Q = P only (PipelineSettings::queue_depth)")
+    runner = s["pipeline"].get("runner", "sync_v1")
+    Q = s["pipeline"].get("Q", P + 1 if runner == "async_v2" else P)
+    stop = s["pipeline"].get("async_stop", "eos") if runner == "async_v2" else None
+    if runner == "async_v2" and Q != P + 1:
+        raise ValueError("async_v2 runs with Q = P + 1")
+    if runner == "async_v2":
+        s["pipeline"].update(Q=Q, async_stop=stop)
     b = s["budgets"]
     b.setdefault("max_num_seqs", 256)
     b.setdefault("max_num_scheduled_tokens", None)
@@ -286,7 +313,8 @@ def shared_inputs(spec: dict, stage_timing: str = "per_stage") -> tuple[dict, di
             "fixture_model": fixture, "mode": {"eager": "none"}.get(mode, mode),
             "capture_sizes": sizes, "timeout_s": timeouts.pop() if timeouts else None,
             "longest_request": longest, "note": note, "stage_timing": stage_timing,
-            "stage_extras_s": extras}
+            "stage_extras_s": extras, "runner": runner, "async_stop": stop,
+            "queue_depth": Q if runner == "sync_v1" and Q != P else None}
     return s, rust
 
 
@@ -364,6 +392,12 @@ def write_rust_inputs(d: Path, spec: dict, rust: dict) -> Path:
         pipe.append("analytic_stage_extras_s = [" + ", ".join(repr(float(e)) for e in rust["stage_extras_s"]) + "]")
     if sched_cap is not None:
         pipe.insert(0, f"max_num_scheduled_tokens = {sched_cap}")
+    pp_runner = ""
+    if rust.get("runner", "sync_v1") != "sync_v1":
+        pipe += [f"runner = \"{rust['runner']}\"", f"async_stop = \"{rust['async_stop']}\""]
+        pp_runner = f"runner = \"{rust['runner']}\"\nasync_stop = \"{rust['async_stop']}\"\n"
+    elif rust.get("queue_depth") is not None:
+        pipe.append(f"queue_depth = {rust['queue_depth']}")
     e = lay["expect"]
     t_end = last_t + 1.0
     t_abandon = rust["timeout_s"] if rust["timeout_s"] is not None else 1e9
@@ -446,7 +480,7 @@ gpu_memory_utilization = {lay['gpu_memory_utilization']!r}
 hbm_bytes = {lay['hbm_bytes']}
 workspace_bytes = {lay['workspace_bytes']}
 stage_timing = "{rust['stage_timing']}"
-[roles.aggregated.pp.expect]
+{pp_runner}[roles.aggregated.pp.expect]
 kv_heads_per_rank = {e['kv_heads_per_rank']}
 kv_head_copies = {e['kv_head_copies']}
 weight_bytes_per_rank = {e['weight_bytes_per_rank']}
@@ -567,7 +601,9 @@ def fixtures() -> list[dict]:
               "spec": dict(_fx(P=2, cap=64, tau=0.0, blocks=10,
                                net={"hop_latency_s": 1.0, "link_rate_Bps": None},
                                arrivals=[_a("A", 0.0, 4, 1)]), case="fx_timeout_tie_zero_tau"),
-              "tie_timeout": (0, 0), "expect": {"no_tokens": ["A"], "nbatches": 1}})
+              "tie_timeout": (0, 0), "expect": {"no_tokens": ["A"], "nbatches": 1,
+                                                # A8: the placeholder decode is formed at t = 0
+                                                "async": {"nbatches": 2}}})
     # §3.3 A4 / vLLM BlockPool: a finished request's FULL output blocks are hashed, so they
     # join the LRU tail when freed (only its partial last block goes to the head). 6 blocks:
     # V caches a 2-block prefix; F (1 prompt + 1 full output + 1 partial block) finishes; N
@@ -645,6 +681,32 @@ def fixtures() -> list[dict]:
     add("fx_unequal_saturated_P3_hops", _fx(P=3, cap=4, tau=1.0, net={"hop_latency_s": 0.1, "link_rate_Bps": None},
                                             arrivals=[_a("a", 0.0, 48)], stage_extras_s=[0.0, 0.0, 0.5]),
         saturated={"after": 3}, nbatches=12)
+    # Async V2 (pp.md §3.3 A8, DECISIONS.md D32). Depth change in isolation: sync V1 at
+    # Q = P + 1 keeps sync eligibility, so the fill and the lone decode are unchanged.
+    add("fx_depth_only_q_p_plus_1", _fx(P=4, cap=4, arrivals=[_a("a", 0.0, 16, 2)],
+                                        pipeline={"P": 4, "Q": 5, "runner": "sync_v1"}),
+        retire=[4, 5, 6, 7, 11], ttft={"a": 7}, nbatches=5)
+    # Lone decode under async V2: the next decode is formed P steps later, before the previous
+    # token returns, and stage 0 waits for it (sampled-token ring): TPOT is unchanged.
+    # EOS wastes exactly one decode after the last token; max_tokens wastes none.
+    lone = dict(P=4, cap=64, tau=1.0, net={"hop_latency_s": 0.25, "link_rate_Bps": None},
+                arrivals=[_a("a", 0.0, 64, 4)])
+    add("fx_async_stop_eos", _fx(**lone, pipeline={"P": 4, "Q": 5, "runner": "async_v2",
+                                                   "async_stop": "eos"}),
+        closed_form={"P": 4, "tau": 1.0, "lam": 0.25}, nbatches=4, raw_nbatches=5,
+        wasted={"a": 1}, chained=True, steps=[1, 5, 9, 13, 17])
+    add("fx_async_stop_max_tokens", _fx(**lone, pipeline={"P": 4, "Q": 5, "runner": "async_v2",
+                                                          "async_stop": "max_tokens"}),
+        closed_form={"P": 4, "tau": 1.0, "lam": 0.25}, nbatches=4, raw_nbatches=4,
+        wasted={"a": 0}, chained=True, steps=[1, 5, 9, 13])
+    # Preemption with placeholders: 4 blocks; C is preempted while its prefill token is in
+    # flight (one placeholder) and B later mid-decode; stale tokens still arrive and both
+    # recompute from position 0 once the drain completes.
+    add("fx_async_preempt_placeholders",
+        _fx(P=2, cap=64, blocks=4, arrivals=[_a("A", 0.0, 16, 20), _a("B", 0.0, 16, 20),
+                                             _a("C", 0.0, 16, 4)],
+            pipeline={"P": 2, "Q": 3, "runner": "async_v2", "async_stop": "eos"}),
+        recomputed=["B", "C"])
     return F
 
 
@@ -659,12 +721,52 @@ def _x(tr: C.Trace, b: dict, i: int) -> float:
     return h["end"] - h["start"]
 
 
+def wasted_entries(tr: C.Trace) -> set:
+    """ids of entries of a finished request that retired after its final token (async V2 EOS
+    waste, pp.md §3.3 A8); none under sync V1."""
+    out = set()
+    for b in tr.batches:
+        for e in b["entries"]:
+            r = tr.requests.get(e["req"], {})
+            tt = r.get("token_times") or []
+            if (r.get("status") == "finished" and tt and b["retire_t"] is not None
+                    and b["retire_t"] > tt[-1]):
+                out.add(id(e))
+    return out
+
+
 def closed_form_checks(tr: C.Trace, spec: dict, exp: dict) -> list[str]:
     """pp.md closed forms on one trace; x is the trace's own hop duration (λ + residue)."""
     bad = []
+    if spec["pipeline"].get("runner") == "async_v2":  # async-specific expectations
+        exp = {**exp, **exp.get("async", {})}
     P = spec["pipeline"]["P"]
     tau = spec["stage_time"].get("tau", 0.0)
-    bs = tr.batches
+    raw = tr.batches
+    wasted = wasted_entries(tr)
+    # batches with useful work (async EOS waste excluded; every batch under sync)
+    bs = [b for b in raw if not b["entries"] or not all(id(e) in wasted for e in b["entries"])]
+    if "raw_nbatches" in exp and len(raw) != exp["raw_nbatches"]:
+        bad.append(f"raw batches {len(raw)} != {exp['raw_nbatches']}")
+    for rid, want in exp.get("wasted", {}).items():
+        got = sum(1 for b in raw for e in b["entries"] if e["req"] == rid and id(e) in wasted)
+        if got != want:
+            bad.append(f"{rid} wasted entries {got} != {want}")
+    if "steps" in exp and [b.get("step") for b in raw] != exp["steps"]:
+        bad.append(f"steps {[b.get('step') for b in raw]} != {exp['steps']}")
+    if exp.get("chained"):
+        for p, q in zip(raw, raw[1:]):
+            if not (q["submit_t"] < p["retire_t"]) or q.get("ring_dep") != p["seq"]:
+                bad.append(f"batch {q['seq']}: not formed before {p['seq']} retired / ring_dep "
+                           f"{q.get('ring_dep')}")
+            c0 = (q.get("compute") or [[None]])[0][0]
+            if c0 is not None and abs(c0 - p["retire_t"]) > 1e-9 * max(1.0, p["retire_t"]):
+                bad.append(f"batch {q['seq']}: stage 0 starts at {c0}, not at {p['seq']}'s retirement")
+    for rid in exp.get("recomputed", []):
+        # a re-admission rewinds below the frontier (to 0 or to a prefix hit)
+        spans = [(e["start"], e["start"] + e["count"]) for b in raw for e in b["entries"] if e["req"] == rid]
+        if not any(a < max(e for _, e in spans[:k]) for k, (a, _) in enumerate(spans) if k):
+            bad.append(f"{rid} never recomputed (spans {spans[:6]})")
     xs = [h["end"] - h["start"] for b in bs for h in b["hops"] if h["end"] is not None] or [0.0]
     xmax = max(xs)
 
@@ -757,12 +859,14 @@ def closed_form_checks(tr: C.Trace, spec: dict, exp: dict) -> list[str]:
 
 
 # ---- main -----------------------------------------------------------------------------------------
-def run_case(case: dict, root: Path, binary: Path, stage_timing: str = "per_stage") -> dict:
+def run_case(case: dict, root: Path, binary: Path, stage_timing: str = "per_stage",
+             runner: str = "sync_v1") -> dict:
     d = root / case["name"]
     d.mkdir(parents=True, exist_ok=True)
     rep = {"case": case["name"], "kind": case["kind"], "stage_timing": stage_timing}
     try:
-        ref_spec, rust = shared_inputs(case["spec"], stage_timing)
+        ref_spec, rust = shared_inputs(with_runner(case["spec"], runner), stage_timing)
+        rep["runner"] = rust["runner"]
     except ValueError as e:
         rep.update(status="blocked", reason=str(e))
         return rep
@@ -817,6 +921,8 @@ def main(argv=None) -> int:
     ap.add_argument("--workloads-only", action="store_true")
     ap.add_argument("--stage-timing", choices=STAGE_TIMINGS, default="per_stage",
                     help="per-stage split with shared extras (default) or the equal-stage split")
+    ap.add_argument("--runner", choices=RUNNERS, default="sync_v1",
+                    help="runner for cases that do not pin pipeline.runner (pp.md §3.3 A8)")
     a = ap.parse_args(argv)
     cases = []
     if not a.workloads_only:
@@ -837,7 +943,7 @@ def main(argv=None) -> int:
     for c in cases:
         t0 = time.time()
         try:
-            r = run_case(c, root, Path(a.bin), a.stage_timing)
+            r = run_case(c, root, Path(a.bin), a.stage_timing, a.runner)
         except Exception as e:  # keep going; record the failure
             import traceback
             r = {"case": c["name"], "kind": c["kind"], "status": "driver_error",

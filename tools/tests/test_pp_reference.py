@@ -633,3 +633,80 @@ def test_unequal_stages_saturate_at_the_slowest_stage_hold(x):
     want = max(t + k * x for t, k in zip(taus, (1, 2, 1)))
     gaps = [q - p for p, q in zip(retires(s), retires(s)[1:])][3:]
     assert gaps and gaps == pytest.approx([want] * len(gaps))
+
+
+# ---- async V2 runner (pp.md §3.3 A8, DECISIONS.md D32) ----------------------------------------
+def _async(stop="eos", P=4, **kw):
+    d = spec(P=P, Q=P + 1, **kw)
+    d["pipeline"].update(runner="async_v2", async_stop=stop)
+    return d
+
+
+@pytest.mark.parametrize("stop,n", [("eos", 5), ("max_tokens", 4)])
+def test_async_lone_decode_keeps_tpot_and_wastes_one_decode_only_at_eos(stop, n):
+    x = 0.25
+    s = run(_async(stop, cap=64, net={"hop_latency_s": x}, arrivals=[arr("a", 0.0, 64, 4)]))
+    bj = s.batches_json()
+    per = 4 * TAU + 3 * x
+    assert [b["retire_t"] for b in bj] == pytest.approx([per * (k + 1) for k in range(n)])
+    assert [b["step"] for b in bj] == [1 + 4 * k for k in range(n)]
+    assert [b["ring_dep"] for b in bj] == [None] + list(range(n - 1))
+    # each decode is formed before the previous token returns, and waits for it at stage 0
+    assert all(q["submit_t"] < p["retire_t"] and q["compute"][0][0] == pytest.approx(p["retire_t"])
+               for p, q in zip(bj, bj[1:]))
+    r = s.request_records()[0]
+    assert r["token_times"] == pytest.approx([per * (k + 1) for k in range(4)])
+    assert r["ttft"] == pytest.approx(per) and r["itl"] == pytest.approx([per] * 3)
+
+
+def test_async_depth_only_sync_q_p_plus_1_matches_sync():
+    a = [arr("a", 0.0, 16, 2), arr("b", 0.5, 6, 3)]
+    s4, s5 = run(spec(P=4, cap=4, arrivals=a)), run(spec(P=4, Q=5, cap=4, arrivals=a))
+    strip = lambda s: [(b["submit_t"], b["retire_t"], [(e["req"], e["start"], e["count"]) for e in b["entries"]])
+                       for b in s.batches_json()]
+    assert strip(s4) == strip(s5)
+
+
+def test_async_preemption_zeroes_placeholders_and_stale_tokens_still_arrive():
+    a = [arr("A", 0.0, 16, 20), arr("B", 0.0, 16, 20), arr("C", 0.0, 16, 4)]
+    seen = []
+    orig = Sim._preempt
+
+    def spy(self, r):
+        seen.append((r.id, r.placeholders, r.inflight, self.step))
+        orig(self, r)
+        assert r.placeholders == 0
+
+    Sim._preempt = spy
+    try:
+        s = run(_async(P=2, cap=64, blocks=4, bs=16, arrivals=a))
+    finally:
+        Sim._preempt = orig
+    # C preempted at step 3 while its prefill token is in flight (one placeholder)
+    assert seen[0] == ("C", 1, 1, 3)
+    assert any(rid == "B" and ph == 1 for rid, ph, _, _ in seen)
+    recs = {r["id"]: r for r in s.request_records()}
+    assert recs["C"]["token_times"][0] == pytest.approx(2.0)  # stale prefill token delivered
+    assert all(r["status"] == "finished" and r["preemptions"] >= (r["id"] != "A") for r in recs.values())
+
+
+def test_async_parse_rules():
+    d = spec(P=2)
+    d["pipeline"] = {"P": 2, "runner": "async_v2"}  # Q defaults to P + 1
+    assert parse(d).Q == 3 and parse(d).async_stop == "eos"
+    with pytest.raises(ValueError, match="Q = P \\+ 1"):
+        parse(_async(P=2) | {"pipeline": {"P": 2, "Q": 2, "runner": "async_v2"}})
+    with pytest.raises(ValueError, match="async_stop needs"):
+        parse(spec(P=2) | {"pipeline": {"P": 2, "async_stop": "eos"}})
+    with pytest.raises(ValueError, match="engine.loop"):
+        parse(_async(P=2) | {"engine": {"loop": "refill_on_events"}})
+
+
+def test_async_ring_skips_a_step_whose_samplers_finished():
+    # one-token requests: the decode formed for the placeholder after the last token is the
+    # only follower; a new request formed P steps after a finished one does not wait for it
+    s = run(_async(P=2, cap=64, arrivals=[arr("a", 0.0, 8, 1), arr("b", 10.0, 8, 1)]))
+    bj = s.batches_json()
+    b_first = next(b for b in bj if b["entries"][0]["req"] == "b")
+    assert b_first["ring_dep"] is None
+    assert b_first["compute"][0][0] == pytest.approx(10.0)
