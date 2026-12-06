@@ -1025,3 +1025,73 @@ fn sync_v1_stops_at_max_model_len() {
     assert!(form_submit(&mut s, 1.0).is_empty());
 }
 
+/// Async V2 at P = 1 (Q = 2, stagger 1 step): the next decode is formed on
+/// the placeholder while the previous pass flies; at EOS one decode is
+/// wasted, as at P >= 2.
+#[test]
+fn async_v2_at_p1_decodes_the_placeholder_the_next_step() {
+    let mut s = async_scheduler(None, 1000, 16);
+    s.opts.stages = 1;
+    s.add_request(req("a", 10, 3));
+    let b1 = form_submit(&mut s, 0.0);
+    assert_eq!(shape(&b1), vec![("a", 0, 10)]);
+    assert!(b1[0].samples && b1[0].needed);
+    // Step 2 is not gated at P = 1: it decodes the placeholder position.
+    let b2 = form_submit(&mut s, 0.0);
+    assert_eq!(shape(&b2), vec![("a", 10, 1)]);
+    assert_eq!(s.running()[0].inflight.placeholders, 2);
+    assert_eq!(s.entries_in_flight("a"), 2);
+    // Q = 2 reached: the oldest pass retires.
+    let r = s.retire_pp_batch(&b1, 1.0);
+    assert_eq!(r.tokens, vec![("a".to_string(), 1)]);
+    assert_eq!(s.retired_frontier(&s.running()[0]), 10);
+    let b3 = form_submit(&mut s, 1.0);
+    assert_eq!(shape(&b3), vec![("a", 11, 1)]);
+    s.retire_pp_batch(&b2, 2.0);
+    // EOS: the scheduler cannot foresee the stop; one more decode.
+    let b4 = form_submit(&mut s, 2.0);
+    assert_eq!(shape(&b4), vec![("a", 12, 1)]);
+    let r = s.retire_pp_batch(&b3, 3.0);
+    assert_eq!((r.completed.len(), r.completed[0].num_output_tokens), (1, 3));
+    let r = s.retire_pp_batch(&b4, 4.0);
+    assert!(r.tokens.is_empty() && r.completed.is_empty());
+    assert_eq!(r.outcomes, vec![EntryOutcome::Gone]);
+    assert!(s.running().is_empty() && s.inflight_outstanding() == (0, 0));
+}
+
+/// A worker kill rewinds every in-flight batch: scheduled frontiers fall
+/// back to the retired frontier and nothing stays in flight (sync P = 3
+/// and async P = 1).
+#[test]
+fn rewind_inflight_drops_scheduled_frontiers_to_the_retired_frontier() {
+    let mut s = pp_scheduler(|c| c.max_num_batched_tokens = 10, 1000);
+    s.opts.stages = 3;
+    s.add_request(req("a", 25, 3));
+    let b0 = form_submit(&mut s, 0.0);
+    let _b1 = form_submit(&mut s, 0.0);
+    let _b2 = form_submit(&mut s, 0.0);
+    assert_eq!(s.running()[0].num_computed_tokens, 25);
+    s.retire_pp_batch(&b0, 1.0);
+    assert_eq!(s.entries_in_flight("a"), 2);
+    s.rewind_inflight();
+    let a = &s.running()[0];
+    assert_eq!((a.num_computed_tokens, s.retired_frontier(a)), (10, 10));
+    assert_eq!(s.entries_in_flight("a"), 0);
+    assert_eq!(s.inflight_outstanding(), (0, 0));
+    // Formation resumes from the retired frontier.
+    assert_eq!(shape(&form_submit(&mut s, 1.0)), vec![("a", 10, 10)]);
+
+    let mut s = async_scheduler(None, 1000, 16);
+    s.opts.stages = 1;
+    s.add_request(req("a", 10, 3));
+    let b1 = form_submit(&mut s, 0.0);
+    let _b2 = form_submit(&mut s, 0.0);
+    s.retire_pp_batch(&b1, 1.0);
+    s.rewind_inflight();
+    let a = &s.running()[0];
+    assert_eq!((a.num_computed_tokens, a.num_output_tokens), (10, 1));
+    assert_eq!(s.inflight_outstanding(), (0, 0));
+    // The rewound decode forms again from position 10.
+    assert_eq!(shape(&form_submit(&mut s, 1.0)), vec![("a", 10, 1)]);
+}
+

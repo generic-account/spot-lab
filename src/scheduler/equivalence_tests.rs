@@ -83,6 +83,8 @@ struct P1Case {
     mml: Option<u32>,
     spec: u32,
     mix: bool,
+    /// DP-attention lockstep: a random `StepPlan` per step.
+    plans: bool,
 }
 
 fn p1_scheduler(c: &P1Case) -> Scheduler {
@@ -137,14 +139,25 @@ fn run_p1(c: P1Case) -> usize {
     let mut done_new = done_old.clone();
     let rec = |r: &Request| (r.request_id.clone(), r.num_output_tokens, r.rejected, r.first_token_time.map(f64::to_bits));
     let mut steps = 0;
+    let mut plan_rng = Rng(c.seed ^ 0x5EED);
     for step in 0..3000u32 {
         let now = f64::from(step);
+        let plan = if c.plans {
+            match plan_rng.below(4) {
+                0 => StepPlan::Auto,
+                1 => StepPlan::Prefill { admit: true },
+                2 => StepPlan::Prefill { admit: false },
+                _ => StepPlan::Decode,
+            }
+        } else {
+            StepPlan::Auto
+        };
         for (_, r) in load.iter().filter(|(at, _)| *at == step) {
             old.add_request_at(r.clone(), now);
             new.add_request_at(r.clone(), now);
         }
         // Legacy pass, as the old engine runs it.
-        let d = old.schedule_step(now, StepPlan::Auto);
+        let d = old.schedule_step(now, plan);
         done_old.extend(d.completed.iter().map(rec));
         let mut rows_old: Vec<Row> = Vec::new();
         let mut adv_old = Vec::new();
@@ -174,7 +187,7 @@ fn run_p1(c: P1Case) -> usize {
         }
 
         // Unified path at Q = 1.
-        let f = new.form_batch(now, FormOptions { plan: StepPlan::Auto, async_v2: false, stages: 1 });
+        let f = new.form_batch(now, FormOptions { plan, async_v2: false, stages: 1 });
         done_new.extend(f.rejected.iter().map(rec));
         let rows_new: Vec<Row> = f
             .entries
@@ -236,7 +249,7 @@ fn run_p1(c: P1Case) -> usize {
 #[test]
 fn p1_unified_path_matches_legacy_schedule_step() {
     let mut total = 0;
-    for seed in 0..24u64 {
+    for seed in 0..32u64 {
         let mut rng = Rng(seed * 1_000_003);
         let pick = |rng: &mut Rng, xs: &[&'static str]| xs[rng.below(xs.len() as u64) as usize];
         let c = P1Case {
@@ -251,6 +264,7 @@ fn p1_unified_path_matches_legacy_schedule_step() {
             mml: if rng.chance(25) { Some(64 + rng.below(40) as u32) } else { None },
             spec: if rng.chance(30) { 1 + rng.below(3) as u32 } else { 0 },
             mix: !rng.chance(15),
+            plans: rng.chance(25),
         };
         total += run_p1(c);
     }

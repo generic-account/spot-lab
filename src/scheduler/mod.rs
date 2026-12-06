@@ -11,4 +11,6 @@ pub use batch_types::{
 };
 pub use decision::{ScheduleDecision, ScheduledSeq};
 pub use policy::SchedulingPolicy;
-pub use scheduler::{PpEntry, PpEntryOutcome, PpFormed, PpRetired, RecomputeFn, Scheduler, StepPlan};
+pub use scheduler::{RecomputeFn, Scheduler, StepPlan};
+// CONV-DELETE (this line): the old engine's PP batch types.
+pub use scheduler::{PpEntry, PpEntryOutcome, PpFormed, PpRetired};
