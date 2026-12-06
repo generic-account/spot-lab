@@ -804,11 +804,24 @@ fn pricing_manifest_uses_canonical_identity_and_omits_empty_digests() {
 #[test]
 fn identity_cli_ignores_explicit_zero_detect_s() {
     let fixture = repo().join("tools/recovery_reference/fixtures/s3_kill0_drain.toml");
-    let plain = fs::read_to_string(&fixture).unwrap();
-    assert!(!plain.contains("[policy]"));
+    let dir = Scratch::new("detect-zero");
+    // The fixture's workload (rg.jsonl) is generated, not committed: use a small one here.
+    let wl = dir.0.join("wl.jsonl");
+    write(
+        &wl,
+        "{\"id\":\"000000\",\"arrival_s\":0.37,\"input_tokens\":2000,\"output_tokens\":2000,\"blocks\":[1,2]}\n",
+    );
+    write(
+        &dir.0.join("wl.meta.json"),
+        r#"{"schema":"workload.request.v2","source":"synthetic","block_size":512,"hash_scope":"global","max_context":131072,"context_policy":"filter_requests","duration_s":500.0}"#,
+    );
+    let plain = fs::read_to_string(&fixture).unwrap().replace(
+        "\"tools/recovery_reference/fixtures/rg.jsonl\"",
+        &format!("{:?}", wl.to_str().unwrap()),
+    );
+    assert!(plain.contains("wl.jsonl") && !plain.contains("[policy]"));
     let zero = format!("{plain}\n[policy]\ndetect_s = 0.0\n");
     let five = format!("{plain}\n[policy]\ndetect_s = 5.0\n");
-    let dir = Scratch::new("detect-zero");
     let paths: Vec<PathBuf> = [("plain", &plain), ("zero", &zero), ("five", &five)]
         .iter()
         .map(|(n, t)| {
