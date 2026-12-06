@@ -1,7 +1,7 @@
 //! `spotlab-run`: one run from a `run.v2` config (schemas §6).
 //!
 //! ```text
-//! spotlab-run [--mode run] [--outputs minimal|standard|full] <run.toml> <out_dir>
+//! spotlab-run [--mode run] [--outputs minimal|standard|full] [--passes] <run.toml> <out_dir>
 //! spotlab-run --mode ff <ff.toml> <out_dir>
 //! spotlab-run --check-cp-support <registry.toml> [match.toml]
 //! ```
@@ -18,6 +18,10 @@
 //! written after the artifacts, then `outputs.json`. The level is a CLI flag only: it never
 //! enters `run.toml`, run ids or `spec_hash`, and never changes simulation results. `--outputs`
 //! with `--mode ff` exits 2.
+//!
+//! `--passes` (off by default; like `--outputs` never in `run.toml`, run ids or `spec_hash`, and
+//! never changes results) adds the per-pass tables `passes.parquet` and `pp_stages.parquet` to
+//! the level's tables (schemas §6.7.9), listed in `outputs.json` with `"passes": true`.
 //!
 //! Paths in the config are relative to the current directory. With the `aisim` feature and
 //! `[engine].spec` set, steps are priced by AISim; otherwise by IL's roofline (labeled in the
@@ -41,7 +45,7 @@ fn peak_rss_kib() -> Option<u64> {
         .and_then(|v| v.parse().ok())
 }
 
-fn run(cfg_path: &Path, out: &Path, level: Level) -> Result<(), String> {
+fn run(cfg_path: &Path, out: &Path, level: Level, passes: bool) -> Result<(), String> {
     let wall = Instant::now();
     let text = std::fs::read_to_string(cfg_path)
         .map_err(|e| format!("read {}: {e}", cfg_path.display()))?;
@@ -54,6 +58,8 @@ fn run(cfg_path: &Path, out: &Path, level: Level) -> Result<(), String> {
         // flows.v2 lists hand-offs. Recording them never changes the simulation.
         driver.set_record_handoffs(true);
     }
+    // Per-pass tables (schemas §6.7.9); recording never changes the simulation.
+    driver.set_record_passes(passes.then_some(out))?;
     for w in &info.warnings {
         eprintln!("warning: {w}");
     }
@@ -104,7 +110,7 @@ fn run(cfg_path: &Path, out: &Path, level: Level) -> Result<(), String> {
 }
 
 const USAGE: &str =
-    "usage: spotlab-run [--mode run|ff] [--outputs minimal|standard|full] <config.toml> <out_dir>";
+    "usage: spotlab-run [--mode run|ff] [--outputs minimal|standard|full] [--passes] <config.toml> <out_dir>";
 
 #[cfg(feature = "aisim")]
 fn run_ff(cfg: &Path, out: &Path) -> Result<(), String> {
@@ -206,12 +212,17 @@ fn main() -> ExitCode {
     }
     let mut mode = "run".to_string();
     let mut outputs: Option<String> = None;
+    let mut passes = false;
     // Leading flags, in any order; each at most once.
     loop {
         match args.first().map(String::as_str) {
             Some("--mode") if args.len() >= 2 => {
                 mode = args[1].clone();
                 args.drain(..2);
+            }
+            Some("--passes") if !passes => {
+                passes = true;
+                args.drain(..1);
             }
             Some("--outputs") if args.len() >= 2 && outputs.is_none() => {
                 outputs = Some(args[1].clone());
@@ -234,9 +245,9 @@ fn main() -> ExitCode {
     };
     let (cfg, out) = (Path::new(cfg), Path::new(out));
     let result = match mode.as_str() {
-        "run" => run(cfg, out, level),
-        "ff" if outputs.is_some() => {
-            eprintln!("--outputs is not supported with --mode ff; {USAGE}");
+        "run" => run(cfg, out, level, passes),
+        "ff" if outputs.is_some() || passes => {
+            eprintln!("--outputs and --passes are not supported with --mode ff; {USAGE}");
             return ExitCode::from(2);
         }
         "ff" => run_ff(cfg, out),

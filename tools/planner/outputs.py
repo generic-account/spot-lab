@@ -50,9 +50,27 @@ def check_level(level: Optional[str]) -> Optional[str]:
     return level
 
 
-def outputs_args(level: Optional[str]) -> List[str]:
-    """`spotlab-run` arguments for ``level``: none when unset, so old binaries keep working (D2)."""
-    return [] if check_level(level) is None else ["--outputs", level]
+def outputs_args(level: Optional[str], passes: bool = False) -> List[str]:
+    """`spotlab-run` arguments for ``level``: none when unset, so old binaries keep working (D2);
+    ``--passes`` adds the per-pass tables (schemas §6.7.9; never part of any id)."""
+    return ([] if check_level(level) is None else ["--outputs", level]) + (["--passes"] if passes else [])
+
+
+def spec_passes(spec: dict) -> bool:
+    """A sweep spec's ``[outputs] passes`` switch (default false): its runs write the per-pass
+    tables. Recorded in plan.json / shapes.json only when true (existing plans stay identical)."""
+    v = (spec.get("outputs") or {}).get("passes", False)
+    if not isinstance(v, bool):
+        raise ValueError(f"[outputs] passes must be a boolean, got {v!r}")
+    return v
+
+
+def run_has_passes(run_dir: Path) -> bool:
+    """The run was written with the per-pass tables (outputs.json ``"passes": true``)."""
+    try:
+        return ((read_outputs_json(run_dir) or {}).get("passes")) is True
+    except (OSError, ValueError):
+        return False
 
 
 def frontier_level(level: Optional[str]) -> str:
@@ -367,7 +385,9 @@ def _execute(bin_path: Path, run_dir: Path, work: Path, level: str, prefixes: li
     if relocated != cfg:
         toml = work / "relocated.toml"
         toml.write_text(tomli_w.dumps(relocated))
-    cmd = [str(Path(bin_path).resolve()), *outputs_args(level), str(toml.resolve()), str(work.resolve())]
+    # A run written with the per-pass tables keeps them at the new level.
+    cmd = [str(Path(bin_path).resolve()), *outputs_args(level, run_has_passes(run_dir)), str(toml.resolve()),
+           str(work.resolve())]
     try:
         with open(work / "stderr.log", "w") as err:
             rc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=err, cwd=str(cwd), timeout=timeout_s).returncode

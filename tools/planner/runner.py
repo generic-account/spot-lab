@@ -87,6 +87,9 @@ class RunnerOptions:
     # binaries keep working; never part of run ids or spec_hash. Raising a finished run's level is
     # `backfill-outputs`, not a rerun (is_done ignores the level).
     outputs: Optional[str] = None
+    # spotlab-run --passes (per-pass tables, schemas §6.7.9): on when set here or when the plan's spec
+    # has `[outputs] passes = true` (plan.json "passes"). Never part of run ids or spec_hash.
+    passes: bool = False
 
 
 # ------------------------------------------------------------------------------ plan / index
@@ -608,6 +611,7 @@ class Runner:
         self.plan_summary = json.loads(pj.read_text())
         if self.plan_summary.get("stage") == "frontier":
             opts.outputs = OUT.frontier_level(opts.outputs)
+        opts.passes = bool(opts.passes or self.plan_summary.get("passes") is True)
         po = self.plan_summary.get("options") or {}
         self.root = _local_root(opts.root, po.get("root"), repo_root, "providers")
         self.data_root = _local_root(opts.data_root, po.get("data_root"),
@@ -691,7 +695,7 @@ class Runner:
                 toml.write_text(tomli_w.dumps(relocated))
         err_f = open(work / "stderr.log", "w")
         try:
-            proc = subprocess.Popen([str(Path(self.o.bin).resolve()), *OUT.outputs_args(self.o.outputs),
+            proc = subprocess.Popen([str(Path(self.o.bin).resolve()), *OUT.outputs_args(self.o.outputs, self.o.passes),
                                      str(toml.resolve()), str(work.resolve())],
                                     stdout=subprocess.DEVNULL, stderr=err_f, cwd=str(self.o.cwd or self.root))
         except OSError:

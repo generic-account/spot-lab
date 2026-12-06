@@ -110,6 +110,8 @@ if args[0] == "--outputs":
     if os.environ.get("FAKE_OLD"):
         print("error: unexpected argument '--outputs' found", file=sys.stderr); sys.exit(2)
     level, args = args[1], args[2:]
+if args[0] == "--passes":
+    args = args[1:]
 if os.environ.get("FAKE_IGNORE_FLAG"):
     level = None
 level = level or os.environ.get("FAKE_DEFAULT_LEVEL") or None
@@ -398,6 +400,24 @@ def test_outputs_runner_passthrough_and_level(tmp_path, fake_bin, level, monkeyp
     assert (argv[:2] == ["--outputs", level]) if level else not any(a.startswith("--") for a in argv)
     e = R.read_index(tmp_path / "runs")["pk_a"]
     assert e["status"] == "ok" and e["outputs_level"] == (level or "standard") and "outputs_warning" not in e
+
+
+@pytest.mark.parametrize("via", ["option", "plan"])
+def test_outputs_runner_passes_switch(tmp_path, fake_bin, via):
+    """`run --passes` or the plan's `passes` (spec `[outputs] passes = true`) add `--passes` after
+    the level; plan.json without it passes nothing."""
+    plan = _plan(tmp_path)
+    if via == "plan":
+        (plan / "plan.json").write_text(json.dumps({"options": {}, "passes": True}))
+    ro = R.RunnerOptions(plan_dir=plan, runs_dir=tmp_path / "runs", bin=fake_bin, poll_s=0.01,
+                         log=lambda s: None, outputs="standard", passes=via == "option")
+    R.Runner(ro).run()
+    (argv,) = _argv(tmp_path)
+    assert argv[:3] == ["--outputs", "standard", "--passes"]
+    assert OUT.outputs_args(None, True) == ["--passes"] and OUT.outputs_args("full") == ["--outputs", "full"]
+    assert OUT.spec_passes({}) is False and OUT.spec_passes({"outputs": {"passes": True}}) is True
+    with pytest.raises(ValueError, match="boolean"):
+        OUT.spec_passes({"outputs": {"passes": "yes"}})
 
 
 def test_outputs_runner_old_binary_and_ignored_flag(tmp_path, fake_bin, monkeypatch):

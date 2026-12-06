@@ -863,6 +863,56 @@ fn cli_pp2_analytic_traversal_labels_timing_and_writes_the_gate_trace() {
     }
 }
 
+/// `--passes` adds `passes.parquet`, `pass_entries.parquet` and `pp_stages.parquet` (listed in `outputs.json` with
+/// `"passes": true`) and changes nothing else: every other file is byte-identical to a run without
+/// it (timing.json holds wall times and is skipped).
+#[test]
+fn cli_passes_flag_adds_pass_tables_and_leaves_outputs_identical() {
+    let dir = tmp("pp2-passes");
+    let cfg = pp2_config(&dir, "failure_free");
+    let run = |out: &Path, passes: bool| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_spotlab-run"));
+        if passes {
+            c.arg("--passes");
+        }
+        let output = c.arg(&cfg).arg(out).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    let (plain, with) = (dir.join("plain"), dir.join("with"));
+    run(&plain, false);
+    run(&with, true);
+    let names = |d: &Path| {
+        let mut v: Vec<String> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    let mut expected = names(&plain);
+    expected.extend(["passes.parquet", "pass_entries.parquet", "pp_stages.parquet"].map(String::from));
+    expected.sort();
+    assert_eq!(names(&with), expected);
+    for n in names(&plain) {
+        if n != "timing.json" && n != "outputs.json" {
+            assert_eq!(std::fs::read(plain.join(&n)).unwrap(), std::fs::read(with.join(&n)).unwrap(), "{n} differs");
+        }
+    }
+    let mut o = json(&with.join("outputs.json"));
+    assert_eq!(o["passes"], true);
+    let tables = [("passes.parquet", "passes.v1"), ("pass_entries.parquet", "pass_entries.v1"), ("pp_stages.parquet", "pp_stages.v1")];
+    for (f, schema) in tables {
+        assert_eq!(o["files"][f]["schema"], schema);
+        assert!(o["files"][f]["rows"].as_u64().unwrap() > 0, "{f}");
+        o["files"].as_object_mut().unwrap().remove(f);
+    }
+    o.as_object_mut().unwrap().remove("passes");
+    assert_eq!(o, json(&plain.join("outputs.json")));
+    if std::env::var_os("SPOTLAB_KEEP").is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn cli_pp2_rejects_a_layout_that_does_not_match_expect() {
     let dir = tmp("pp2-expect");

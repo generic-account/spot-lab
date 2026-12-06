@@ -996,6 +996,27 @@ pub struct IterationInfo {
     pub bandwidth_util: f64,
     pub flops_util: f64,
     pub progress: Vec<RequestProgress>,
+    /// SPOTLAB: per-pass tables (schemas §6.7.9). Entries of a pipelined PP pass whose request was
+    /// cancelled or preempted while the pass was in flight: computed and priced at submission,
+    /// no output (`num_output` 0). Not in `progress`; empty for every other pass.
+    pub dropped: Vec<RequestProgress>,
+    /// SPOTLAB: per-pass tables. The stage times of a retired pipelined PP pass; `None` otherwise.
+    pub pp: Option<Box<PpPassTimes>>,
+}
+
+/// SPOTLAB: per-pass tables (schemas §6.7.9). Stage times of one retired pipelined PP batch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PpPassTimes {
+    /// Submission sequence on the worker.
+    pub seq: u64,
+    /// Planned per-stage compute times `τ_s`.
+    pub taus: Vec<f64>,
+    /// Per-stage compute `[start, end]`.
+    pub compute: Vec<(f64, f64)>,
+    /// Per-boundary hop `[start, end]` out of stage `s`.
+    pub hops: Vec<(f64, f64)>,
+    /// Bytes of each hop across the TP slices.
+    pub wire_bytes: u64,
 }
 
 /// What kind of event drove this step. Useful for drivers that want to filter
@@ -4434,6 +4455,8 @@ impl Engine {
                 bandwidth_util,
                 flops_util,
                 progress,
+                dropped: Vec::new(),
+                pp: None,
             }),
             completed,
             handed_off,

@@ -168,60 +168,25 @@ def check_lone(req: pd.DataFrame, pred: Dict[str, float], tol: float = LONE_TOL,
             "pass": bool(len(r) > 0 and all(abs(v) <= tol for v in rel.values())), "timing_label": label}
 
 
-def steady_intervals(ts: pd.DataFrame, min_waiting: int = 1, decode_only: bool = False) -> pd.DataFrame:
+def steady_intervals(ts: pd.DataFrame, min_waiting: int = 1) -> pd.DataFrame:
     """ts_replica rows of a saturated steady state: serving, passes started, a non-empty waiting
-    queue (backlog), dropping the first and last such interval (ramp / drain edges).
-
-    ``decode_only`` keeps an interval only when no pass overlapping it carries prefill tokens. A pass
-    is counted (``prefill_tokens``, ``iters``) in the interval holding its start, so a mixed pass
-    that starts in the previous interval can run into this one: an interval qualifies when it and
-    both neighbours have zero prefill tokens, which is exact while every pass is shorter than an
-    interval (checked: busy time per pass below the interval length). Missing fields are errors."""
+    queue (backlog), dropping the first and last such interval (ramp / drain edges)."""
     s = ts[(ts["iters"] > 0) & (ts["waiting"].fillna(0) >= min_waiting) & ts["batch_mean"].notna()]
     s = s.sort_values("t_lo")
-    s = s.iloc[1:-1] if len(s) > 2 else s.iloc[0:0]
-    if decode_only:
-        for c in ("prefill_tokens", "busy_s", "iters", "t_lo", "t_hi"):
-            if c not in ts.columns:
-                raise ValueError(f"ts_replica has no {c} column: cannot classify pure-decode intervals")
-        a = ts.sort_values("t_lo").reset_index(drop=True)
-        if a["prefill_tokens"].isna().any():
-            raise ValueError("ts_replica prefill_tokens has nulls: cannot classify pure-decode intervals")
-        dt = (a["t_hi"] - a["t_lo"]).astype(float)
-        it = a["iters"].astype(float)
-        longest = (a["busy_s"].astype(float) / it.where(it > 0)).max()
-        if not (longest < dt.min()):
-            raise ValueError(f"a pass ({longest} s mean) is not shorter than an interval ({dt.min()} s)")
-        pre = a["prefill_tokens"].astype(float).to_numpy()
-        clean = (pre == 0)
-        clean[1:] &= pre[:-1] == 0
-        clean[:-1] &= pre[1:] == 0
-        keep = set(a.loc[clean, "t_lo"].astype(float))
-        s = s[s["t_lo"].astype(float).isin(keep)]
-    return s
+    return s.iloc[1:-1] if len(s) > 2 else s.iloc[0:0]
 
 
 def check_saturated(ts: pd.DataFrame, tb: dict, P: int, *, ctx: float, fracs: Optional[Sequence[float]] = None,
                     split=None,
-                    hop: Optional[callable] = None, tol: float = SAT_TOL, label: str = "",
-                    decode_only: bool = False) -> dict:
+                    hop: Optional[callable] = None, tol: float = SAT_TOL, label: str = "") -> dict:
     """Σ output tokens / Σ interval seconds over the steady intervals vs Σ predicted rate × dt,
     predicted per interval at that interval's mean batch (``batch_mean`` = rows per pass). Passes
     when within ``tol`` and not above the bound by more than ``tol`` (the bound b / τ_max ignores
-    prefill mixing and hop stalls, so the observation should sit at or just below it). Exact for
-    P = 1 with ``decode_only`` (one pass at a time); for P > 1 interval aggregates cannot identify
-    the batches in flight, and the big-model checks use the trace replay (analysis/pp_trace.py)."""
-    s = steady_intervals(ts, decode_only=decode_only)
+    prefill mixing and hop stalls, so the observation should sit at or just below it). The 70B
+    ladder's interval bound; the big-model checks use the pass replay (analysis/pp_trace.py)."""
+    s = steady_intervals(ts)
     if not len(s):
-        why = "no steady saturated intervals"
-        if decode_only:
-            b = steady_intervals(ts)
-            pre = int(b["preemptions"].fillna(0).sum()) if "preemptions" in b.columns else 0
-            if len(b):
-                why = (f"no pure-decode steady interval: every backlogged interval (of {len(b)}) has prefill or a "
-                       f"neighbour with prefill; {pre} preemptions (KV-bound) in them, so the decode bound does "
-                       f"not apply")
-        return {"check": "saturated", "pass": False, "applicable": False, "why": why, "timing_label": label}
+        return {"check": "saturated", "pass": False, "why": "no steady saturated intervals", "timing_label": label}
     dt = (s["t_hi"] - s["t_lo"]).astype(float)
     pred = np.array([saturated_rate(b, t_decode_s(tb, b, ctx), P, fracs, hop(b) if hop else 0.0, split)
                      for b in s["batch_mean"].astype(float)])
@@ -345,9 +310,41 @@ def _link_gbps(t: dict, tp: int, streams: int) -> float:
     return min(float(nic), float(sf) * streams * tp)
 
 
-def _runs(runs_dir, strict: bool = False) -> pd.DataFrame:
-    """The ok runs of a runs dir. ``strict``: a missing or empty dir, or any run that is not ok,
-    is an error (the big-model checks must not pass by dropping a shape)."""
+def find_plan(runs_dir) -> Path:
+    """The plan dir a runs dir was run from: an index entry's ``plan_dir`` when it exists here, else
+    ``<parent>/plans/<name without runs_>`` (burst_big.sh), ``<parent>/plan`` or ``<runs_dir>/plan``."""
+    rd = Path(runs_dir).resolve()
+    cands = []
+    idx = rd / "index.jsonl"
+    if idx.exists():
+        cands += sorted({json.loads(l).get("plan_dir") for l in idx.read_text().splitlines() if l.strip()} - {None})
+    name = rd.name[len("runs_"):] if rd.name.startswith("runs_") else rd.name
+    cands += [rd.parent / "plans" / name, rd.parent / "plan", rd / "plan"]
+    for c in cands:
+        if (Path(c) / "plan.jsonl").is_file():
+            return Path(c)
+    raise FileNotFoundError(f"{runs_dir}: no plan dir found (tried {[str(c) for c in cands]}); the expected "
+                            f"planner keys cannot be checked")
+
+
+def check_planned_keys(runs_dir, plan_dir=None) -> dict:
+    """Every planned key of the plan has an ok run in the runs dir, and nothing else ran."""
+    plan_dir = Path(plan_dir) if plan_dir else find_plan(runs_dir)
+    lines = [json.loads(l) for l in (plan_dir / "plan.jsonl").read_text().splitlines() if l.strip()]
+    planned = {l["planner_key"] for l in lines if l.get("status") == "planned"}
+    idx = Path(runs_dir) / "index.jsonl"
+    entries = [json.loads(l) for l in idx.read_text().splitlines() if l.strip()] if idx.exists() else []
+    ok = {e.get("planner_key") for e in entries if e.get("status") == "ok"}
+    extra = {e.get("planner_key") for e in entries} - planned
+    return {"plan_dir": str(plan_dir), "planned": len(planned), "ok": len(ok & planned),
+            "missing": sorted(planned - ok), "unexpected": sorted(map(str, extra)),
+            "pass": bool(planned) and planned <= ok and not extra}
+
+
+def _runs(runs_dir, strict: bool = True) -> pd.DataFrame:
+    """The ok runs of a runs dir. ``strict`` (default): a missing or empty dir, any run that is not
+    ok, or a planned key without an ok run (or a run the plan does not list) is an error, so no
+    check passes by dropping a shape (`check_planned_keys`)."""
     from . import outputs as O
 
     if strict and not (Path(runs_dir) / "index.jsonl").exists():
@@ -360,6 +357,10 @@ def _runs(runs_dir, strict: bool = False) -> pd.DataFrame:
         if not ok.all():
             bad = rt.loc[~ok, [c for c in ("run_id", "status") if c in rt.columns]].to_dict("records")
             raise ValueError(f"{runs_dir}: runs not ok: {bad}")
+        k = check_planned_keys(runs_dir)
+        if not k["pass"]:
+            raise ValueError(f"{runs_dir}: runs do not match the plan {k['plan_dir']}: {k['ok']} ok of "
+                             f"{k['planned']} planned, missing {k['missing'][:5]}, unexpected {k['unexpected'][:5]}")
     rt = rt[ok].copy()
     rt["P"] = rt.get("aggregated_pp", pd.Series(1, index=rt.index)).fillna(1).astype(int)
     return rt
@@ -567,16 +568,16 @@ def _big_inputs(row, tables: Dict[str, dict]) -> dict:
 def big(lone_runs, sat_runs, tables: Dict[str, dict], n_in: int = 1024, lone_ctx: float = 1088.0,
         sat_ctx: float = SAT_CTX) -> List[dict]:
     """Lone and saturated checks of each big-model run (one replica, failure-free), labeled by shape,
-    with the run's feasibility figures (`feasibility`). Saturated checks: P > 1 by the trace replay
-    (analysis/pp_trace.py; the run dir needs ``pp_passes.parquet`` and ``pp_passes.priced.json``),
-    P = 1 by the pure-decode interval bound (one pass at a time). Every runs dir must exist and hold
-    only ok runs; a missing input is an error, not a skipped shape."""
+    with the run's feasibility figures (`feasibility`). Saturated checks, any P: the pass replay
+    (analysis/pp_trace.py; the run needs ``--passes`` tables and ``pp_passes.priced.json``). Every
+    runs dir must hold an ok run for each planned key (`_runs`); a missing input is an error, not a
+    skipped shape."""
     from . import outputs as O
     from . import pp_trace as PT
 
     def rows(dirs):
         dirs = [dirs] if isinstance(dirs, (str, Path)) else list(dirs or [])
-        return [r for d in dirs for r in _runs(d, strict=True).itertuples()]
+        return [r for d in dirs for r in _runs(d).itertuples()]
 
     out = []
     for row in rows(lone_runs):
@@ -596,11 +597,12 @@ def big(lone_runs, sat_runs, tables: Dict[str, dict], n_in: int = 1024, lone_ctx
             split = run_split(I["manifest"])
             if split is None:
                 raise ValueError(f"run {row.run_id}: no per-stage split in the manifest")
-            r = PT.check(PT.load_passes(row.run_dir), PT.load_priced(row.run_dir),
-                         lambda T, split=split: stage_times(T, *split), lambda n, h=h: hop_x(h, n),
-                         PT.steady_window(ts), label=I["label"])
+            st = (lambda T, split=split: stage_times(T, *split))
         else:
-            r = check_saturated(ts, I["tb"], 1, ctx=sat_ctx, label=I["label"], decode_only=True)
+            st = (lambda T: [T])
+        run = PT.load_run(row.run_dir)
+        r = PT.check(run, PT.load_priced(row.run_dir, len(run["passes"])), st, h, PT.steady_window(ts),
+                     label=I["label"])
         cfg = I["cfg"]
         seqs = ((cfg.get("engine") or {}).get("scheduler") or {}).get("max_num_seqs")
         out.append(dict(r, run_id=row.run_id, shape=I["shape"], spec=I["spec"], P=P, max_num_seqs=seqs,

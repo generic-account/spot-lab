@@ -903,6 +903,8 @@ mod tests {
             bandwidth_util: 0.0,
             flops_util: 0.0,
             progress: Vec::new(),
+            dropped: Vec::new(),
+            pp: None,
         }
     }
 

@@ -10,6 +10,7 @@ from typing import Dict, List, Optional
 
 import tomli_w
 
+from .. import outputs as OUT
 from .. import search3 as S3
 from ..feasibility import Context
 from ..ids import id_of, identity_batch, rep_seed, snapshot_inputs, split_of
@@ -397,6 +398,8 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
         "options": options_dict(opts),
         "warnings": warnings,
     }
+    if OUT.spec_passes(spec):
+        summary["passes"] = True
     if v3:
         summary.update(schema_in=S3.V3_SCHEMA, stage="main", dominance=dom_log,
                        n_shapes=len(shapes), n_shapes_feasible=sum(sh.feasible for sh in shapes),
@@ -462,6 +465,8 @@ def plan_shapes_stage(spec_path: Path, spec: dict, ctx: Context, opts: Options, 
         "options": options_dict(opts),
         "warnings": warnings,
     }
+    if OUT.spec_passes(spec):
+        doc["passes"] = True
     (out / "shapes.json").write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n")
     doc["rows"] = shape_rows
     return doc

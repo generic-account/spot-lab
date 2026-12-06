@@ -35,13 +35,13 @@ pub const COST_ATTRIBUTION: &str = "final_bill_split.v1";
 
 /// Columns of one table, in schema order.
 #[derive(Default)]
-struct Table {
+pub(super) struct Table {
     fields: Vec<Field>,
     arrays: Vec<ArrayRef>,
     dict: Vec<String>,
 }
 
-fn sat16(x: u64) -> u16 {
+pub(super) fn sat16(x: u64) -> u16 {
     x.min(u64::from(u16::MAX)) as u16
 }
 
@@ -50,67 +50,67 @@ fn sat32(x: u64) -> u32 {
 }
 
 impl Table {
-    fn col(&mut self, name: &str, nullable: bool, a: ArrayRef) {
+    pub(super) fn col(&mut self, name: &str, nullable: bool, a: ArrayRef) {
         debug_assert!(nullable || a.null_count() == 0, "{name}: nulls in a non-nullable column");
         self.fields.push(Field::new(name, a.data_type().clone(), nullable));
         self.arrays.push(a);
     }
-    fn u8(&mut self, n: &str, v: Vec<u8>) {
+    pub(super) fn u8(&mut self, n: &str, v: Vec<u8>) {
         self.col(n, false, Arc::new(UInt8Array::from(v)));
     }
-    fn u16(&mut self, n: &str, v: Vec<u16>) {
+    pub(super) fn u16(&mut self, n: &str, v: Vec<u16>) {
         self.col(n, false, Arc::new(UInt16Array::from(v)));
     }
-    fn u16n(&mut self, n: &str, v: Vec<Option<u16>>) {
+    pub(super) fn u16n(&mut self, n: &str, v: Vec<Option<u16>>) {
         self.col(n, true, Arc::new(UInt16Array::from(v)));
     }
-    fn u32(&mut self, n: &str, v: Vec<u32>) {
+    pub(super) fn u32(&mut self, n: &str, v: Vec<u32>) {
         self.col(n, false, Arc::new(UInt32Array::from(v)));
     }
-    fn u32n(&mut self, n: &str, v: Vec<Option<u32>>) {
+    pub(super) fn u32n(&mut self, n: &str, v: Vec<Option<u32>>) {
         self.col(n, true, Arc::new(UInt32Array::from(v)));
     }
-    fn u64(&mut self, n: &str, v: Vec<u64>) {
+    pub(super) fn u64(&mut self, n: &str, v: Vec<u64>) {
         self.col(n, false, Arc::new(UInt64Array::from(v)));
     }
-    fn u64n(&mut self, n: &str, v: Vec<Option<u64>>) {
+    pub(super) fn u64n(&mut self, n: &str, v: Vec<Option<u64>>) {
         self.col(n, true, Arc::new(UInt64Array::from(v)));
     }
-    fn f32(&mut self, n: &str, v: Vec<f32>) {
+    pub(super) fn f32(&mut self, n: &str, v: Vec<f32>) {
         self.col(n, false, Arc::new(Float32Array::from(v)));
     }
-    fn f32n(&mut self, n: &str, v: Vec<Option<f32>>) {
+    pub(super) fn f32n(&mut self, n: &str, v: Vec<Option<f32>>) {
         self.col(n, true, Arc::new(Float32Array::from(v)));
     }
-    fn f64(&mut self, n: &str, v: Vec<f64>) {
+    pub(super) fn f64(&mut self, n: &str, v: Vec<f64>) {
         self.col(n, false, Arc::new(Float64Array::from(v)));
     }
-    fn f64n(&mut self, n: &str, v: Vec<Option<f64>>) {
+    pub(super) fn f64n(&mut self, n: &str, v: Vec<Option<f64>>) {
         self.col(n, true, Arc::new(Float64Array::from(v)));
     }
-    fn boolean(&mut self, n: &str, v: Vec<bool>) {
+    pub(super) fn boolean(&mut self, n: &str, v: Vec<bool>) {
         self.col(n, false, Arc::new(BooleanArray::from(v)));
     }
-    fn booln(&mut self, n: &str, v: Vec<Option<bool>>) {
+    pub(super) fn booln(&mut self, n: &str, v: Vec<Option<bool>>) {
         self.col(n, true, Arc::new(BooleanArray::from(v)));
     }
-    fn string(&mut self, n: &str, v: Vec<&str>) {
+    pub(super) fn string(&mut self, n: &str, v: Vec<&str>) {
         self.col(n, false, Arc::new(StringArray::from(v)));
     }
-    fn stringn(&mut self, n: &str, v: Vec<Option<&str>>) {
+    pub(super) fn stringn(&mut self, n: &str, v: Vec<Option<&str>>) {
         self.col(n, true, Arc::new(StringArray::from(v)));
     }
     /// A `dict` column: UTF-8, dictionary-encoded in the file.
-    fn dict(&mut self, n: &str, v: Vec<&str>) {
+    pub(super) fn dict(&mut self, n: &str, v: Vec<&str>) {
         self.dict.push(n.to_string());
         self.string(n, v);
     }
-    fn dictn(&mut self, n: &str, v: Vec<Option<&str>>) {
+    pub(super) fn dictn(&mut self, n: &str, v: Vec<Option<&str>>) {
         self.dict.push(n.to_string());
         self.stringn(n, v);
     }
     /// `list<u32>` with a non-null `item` child.
-    fn list_u32(&mut self, n: &str, v: Vec<&[u32]>) {
+    pub(super) fn list_u32(&mut self, n: &str, v: Vec<&[u32]>) {
         let offsets = OffsetBuffer::<i32>::from_lengths(v.iter().map(|x| x.len()));
         let values = UInt32Array::from(v.iter().flat_map(|x| x.iter().copied()).collect::<Vec<u32>>());
         let item = Arc::new(Field::new("item", DataType::UInt32, false));
@@ -118,7 +118,7 @@ impl Table {
         self.col(n, false, Arc::new(a));
     }
 
-    fn list_u64(&mut self, name: &str, child_nullable: bool, lists: Vec<Vec<Option<u64>>>) {
+    pub(super) fn list_u64(&mut self, name: &str, child_nullable: bool, lists: Vec<Vec<Option<u64>>>) {
         let offsets = OffsetBuffer::<i32>::from_lengths(lists.iter().map(Vec::len));
         let values = UInt64Array::from(lists.into_iter().flatten().collect::<Vec<_>>());
         let item = Arc::new(Field::new("item", DataType::UInt64, child_nullable));
@@ -126,13 +126,12 @@ impl Table {
         self.col(name, false, Arc::new(array));
     }
 
-    fn rows(&self) -> usize {
+    pub(super) fn rows(&self) -> usize {
         self.arrays.first().map_or(0, |a| a.len())
     }
 
-    /// Writes the table; returns (rows, bytes).
-    fn write(self, path: &Path) -> Result<(u64, u64), String> {
-        let rows = self.rows() as u64;
+    /// The writer properties of the module doc, and the table as one batch.
+    pub(super) fn into_batch(self) -> Result<(Arc<Schema>, RecordBatch, WriterProperties), String> {
         let mut props = WriterProperties::builder()
             .set_compression(Compression::ZSTD(ZstdLevel::try_new(3).map_err(|e| e.to_string())?))
             .set_max_row_group_row_count(Some(65_536))
@@ -153,10 +152,16 @@ impl Table {
             };
         }
         let schema = Arc::new(Schema::new(self.fields));
-        let batch = RecordBatch::try_new(schema.clone(), self.arrays)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let batch = RecordBatch::try_new(schema.clone(), self.arrays).map_err(|e| e.to_string())?;
+        Ok((schema, batch, props.build()))
+    }
+
+    /// Writes the table; returns (rows, bytes).
+    fn write(self, path: &Path) -> Result<(u64, u64), String> {
+        let rows = self.rows() as u64;
+        let (schema, batch, props) = self.into_batch().map_err(|e| format!("{}: {e}", path.display()))?;
         let f = std::fs::File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-        let mut w = ArrowWriter::try_new(f, schema, Some(props.build()))
+        let mut w = ArrowWriter::try_new(f, schema, Some(props))
             .map_err(|e| format!("{}: {e}", path.display()))?;
         w.write(&batch).map_err(|e| format!("{}: {e}", path.display()))?;
         w.close().map_err(|e| format!("{}: {e}", path.display()))?;
@@ -166,7 +171,7 @@ impl Table {
 }
 
 /// `(copy, req_id)` of a runtime request id; `copy` > u32::MAX is a writer error.
-fn split_id(id: &str) -> Result<(u32, &str), String> {
+pub(super) fn split_id(id: &str) -> Result<(u32, &str), String> {
     let (c, r) = Driver::split_req(id);
     let c = c.ok_or_else(|| format!("request id {id:?} is not \"<copy>/<req_id>\""))?;
     let c = u32::try_from(c).map_err(|_| format!("request id {id:?}: copy > u32::MAX"))?;
@@ -864,6 +869,10 @@ impl Driver {
         if pp {
             put("pp_replica_events.parquet", "pp_replica_events.v1", self.pp_replica_events_table()?)?;
         }
+        // Per-pass tables (schemas §6.7.9): streamed during the run, closed at its end.
+        for (name, entry) in &self.pass_files {
+            files.insert(name.clone(), entry.clone());
+        }
         let (f, r, rep) = level.dt();
         let roles: Vec<&str> = self.active_roles().iter().map(|&k| ROLE_NAMES[k]).collect();
         let slo_names: Vec<&str> = self.p.slos.iter().map(|l| l.name.as_str()).collect();
@@ -877,6 +886,9 @@ impl Driver {
             "cost_attribution": COST_ATTRIBUTION,
             "spotlab": spotlab, "backfilled_from": Value::Null,
         });
+        if !self.pass_files.is_empty() {
+            o["passes"] = json!(true);
+        }
         // Observer anomalies (schemas §6.7.1): present only when some count is nonzero.
         if self.obs.unknown_replica > 0 {
             o["anomalies"] = json!({ "unknown_replica": self.obs.unknown_replica });

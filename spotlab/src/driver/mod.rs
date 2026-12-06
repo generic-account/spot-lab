@@ -47,6 +47,7 @@ pub mod doubles;
 pub mod instances;
 pub mod observe;
 pub mod outputs;
+mod passes;
 mod pp;
 pub mod record;
 
@@ -472,6 +473,11 @@ pub struct Driver {
     /// Record P/D hand-off flows (flows.jsonl `handoff` lines; `artifacts.flows = "full"`).
     record_handoffs: bool,
     record_kill_cause: bool,
+    /// `spotlab-run --passes` (schemas §6.7.9): the per-pass tables, streamed while the run goes.
+    /// Write-only; never changes the simulation.
+    pass_sink: Option<passes::PassSink>,
+    /// The closed per-pass tables' `outputs.json` `files` entries (empty without `--passes`).
+    pub(crate) pass_files: Vec<(String, serde_json::Value)>,
     /// Ended P/D hand-off flows (IL patch 15), in end order, when recorded.
     pub(crate) handoff_flows: Vec<HandoffRec>,
     /// Run outputs v1 recorder: write-only, never read by the simulation (observe.rs).
@@ -582,6 +588,8 @@ impl Driver {
             mig_stats: MigStats::default(),
             record_handoffs: false,
             record_kill_cause: false,
+            pass_sink: None,
+            pass_files: Vec::new(),
             handoff_flows: Vec::new(),
             obs: Observer::default(),
             window_refusals: BTreeMap::new(),
@@ -627,6 +635,14 @@ impl Driver {
     /// Record P/D hand-off flows for flows.jsonl (off by default: one line per hand-off).
     pub fn set_record_handoffs(&mut self, on: bool) {
         self.record_handoffs = on;
+    }
+
+    /// Stream every pass into `dir` (`passes.parquet`, `pass_entries.parquet`,
+    /// `pp_stages.parquet`; schemas §6.7.9), or stop recording (`None`, the default). Recording
+    /// never changes the simulation.
+    pub fn set_record_passes(&mut self, dir: Option<&std::path::Path>) -> Result<(), String> {
+        self.pass_sink = dir.map(passes::PassSink::new).transpose()?;
+        Ok(())
     }
 
     /// Recorded hand-off flows: those that ended, in end order, then those still in flight.
@@ -1064,10 +1080,12 @@ impl Driver {
         let sim_end = spotlab_core::max_time(self.now, self.tail_end());
         self.obs_finish(sim_end);
         // SPOTLAB: PP package 3. Debug/gate trace of the stage-event engine.
-        if let Some(path) = std::env::var_os(PP_TRACE_ENV) {
-            if let Some(trace) = self.engine.take_pp_trace() {
-                pp::write_pp_trace(&trace, std::path::Path::new(&path))?;
-            }
+        let trace = self.engine.take_pp_trace();
+        if let (Some(path), Some(trace)) = (std::env::var_os(PP_TRACE_ENV), trace.as_ref()) {
+            pp::write_pp_trace(trace, std::path::Path::new(&path))?;
+        }
+        if let Some(sink) = self.pass_sink.take() {
+            self.pass_files = sink.close()?;
         }
         Ok(RunOutput {
             driver: self,
@@ -1232,6 +1250,9 @@ impl Driver {
             let entry = self.obs.entry_pool == Some(it.pool);
             let pd = self.obs.pd;
             self.obs.on_pass(it);
+            if let Some(sink) = self.pass_sink.as_mut() {
+                sink.record(it)?;
+            }
             for p in &it.progress {
                 let sched = p.was_prefill && entry;
                 if p.num_output == 0 && !sched {

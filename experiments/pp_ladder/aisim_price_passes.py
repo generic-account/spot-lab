@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Price every traced pass of a PP run through the pinned AISim model (analysis/pp_trace.py, step 2).
+"""Price every pass of a run through the pinned AISim model (analysis/pp_trace.py, the pass replay).
 
-Reads ``<run_dir>/pp_passes.parquet`` (``python -m analysis.pp_trace compact``) and writes
-``<run_dir>/pp_passes.priced.json`` with ``T_ms`` per pass, in pass order: the full pp = 1
+Reads the run's per-pass tables (``spotlab-run --passes``; schemas §6.7.9) and writes
+``<run_dir>/pp_passes.priced.json`` with ``T_ms`` per pass, in report order: the full pp = 1
 traversal ``T`` of the run's (model, system, TP, EP[, GEMM quant]) tuple, taken from the T(b) table
 the tables index names for the run's engine spec (``experiments/pp_big/tables.json``). Each pass is
 encoded as ``AisimPricer::encode`` builds its ForwardPassMetrics (spotlab/src/pricer.rs): prefill
@@ -23,10 +23,8 @@ import time
 import tomllib
 from pathlib import Path
 
-import pandas as pd
-
-PASSES = "pp_passes.parquet"
-PRICED = "pp_passes.priced.json"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from analysis.pp_trace import PRICED, load_run  # noqa: E402
 
 
 def fpm(n_prefill: int, prefill_tokens: int, prefill_kv: int, n_decode: int, decode_ctx_sum: int) -> dict:
@@ -54,7 +52,7 @@ def price_run(run_dir: Path, tables: dict, systems: str) -> dict:
     mc = dict(tb["tuple"], worker_type="aggregated", estimation_mode="op_level", attention_dp=1,
               systems_paths=[str(Path(systems).resolve())])
     m = RustForwardPassPerfModel.best_available(json.dumps(mc))
-    df = pd.read_parquet(run_dir / PASSES).sort_values("seq")
+    df = load_run(run_dir)["passes"]
     keys = list(zip(df["n_prefill"], df["prefill_tokens"], df["prefill_kv"], df["n_decode"], df["decode_ctx_sum"]))
     cache: dict = {}
     t0 = time.time()
@@ -64,7 +62,7 @@ def price_run(run_dir: Path, tables: dict, systems: str) -> dict:
         if k not in cache:
             cache[k] = float(m.estimate_forward_pass_time_ms(json.dumps(fpm(*k))))
         out.append(cache[k])
-    doc = {"schema": "pp_passes.priced.v1", "spec": sha, "tuple": tb["tuple"], "seq": [int(s) for s in df["seq"]],
+    doc = {"schema": "pp_passes.priced.v1", "spec": sha, "tuple": tb["tuple"], "pass": [int(s) for s in df["pass"]],
            "T_ms": out, "distinct": len(cache),
            "source": "RustForwardPassPerfModel.best_available(tuple of the run's T(b) table); "
                      "AisimPricer::encode composition"}
