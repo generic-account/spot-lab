@@ -211,6 +211,9 @@ pub struct PpBatchRecord {
     pub pool: PoolId,
     /// The worker's global id (one per PP execution).
     pub worker_id: usize,
+    /// The worker's stage count `P` (its layout's metadata is
+    /// `PpTrace::pools[&(pool, stages)]`; a shrunk restart has fewer).
+    pub stages: u32,
     pub seq: u64,
     pub submit: f64,
     /// Mean per-stage compute time `T(b) / P` (every stage's under the
@@ -247,7 +250,8 @@ pub struct PpRequestRecord {
     pub token_times: Vec<f64>,
 }
 
-/// One traced PP pool's configuration (recorded at its first batch).
+/// One traced PP pool layout's configuration (recorded at the first batch
+/// of a worker with that stage count).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PpPoolMeta {
     pub pool: PoolId,
@@ -273,7 +277,9 @@ pub struct PpPoolMeta {
 /// The opt-in stage-event trace of every pipelined worker (pp.md §8.3 gate inputs).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct PpTrace {
-    pub pools: BTreeMap<PoolId, PpPoolMeta>,
+    /// Keyed by `(pool, P)`: a pool whose replicas restart smaller on
+    /// survivors (pp.md §6.5) has one entry per layout it ran.
+    pub pools: BTreeMap<(PoolId, u32), PpPoolMeta>,
     pub batches: Vec<PpBatchRecord>,
     pub requests: BTreeMap<String, PpRequestRecord>,
 }
@@ -556,6 +562,7 @@ impl Engine {
                     PpBatchRecord {
                         pool,
                         worker_id,
+                        stages: pipe.timing.stages,
                         seq,
                         submit: now,
                         tau,
@@ -615,7 +622,7 @@ impl Engine {
         }
         if let (Some((rec, arrivals, meta)), Some(trace)) = (record, self.pp_trace.as_mut()) {
             if let Some(meta) = meta {
-                trace.pools.entry(pool).or_insert(meta);
+                trace.pools.entry((pool, meta.stages)).or_insert(meta);
             }
             for (id, r) in arrivals {
                 trace.requests.entry(id).or_insert(r);
@@ -980,6 +987,25 @@ mod tests {
         }
 
         fn engine_with(&self, edit: impl FnOnce(&mut crate::config::SchedulerConfig)) -> Engine {
+            Engine::new(self.topology_with(edit))
+        }
+
+        /// This fixture's stage timing for scheduler `s`.
+        fn timing(&self, s: &crate::config::SchedulerConfig) -> PpTiming {
+            PpTiming {
+                stages: self.stages,
+                depth: s.pipeline.queue_depth(self.stages),
+                hop_latency_s: self.hop_latency_s,
+                hop_flow_cap: None,
+                hop_protocol: None,
+                wire_bytes_per_row: self.wire_bytes_per_row,
+                graph_mode: self.mode,
+                capture_sizes: default_capture_sizes(s.max_num_seqs, s.max_num_batched_tokens),
+                split: self.split.clone(),
+            }
+        }
+
+        fn topology_with(&self, edit: impl FnOnce(&mut crate::config::SchedulerConfig)) -> Topology {
             let base = Config::test_default();
             let mut cluster = base.cluster();
             cluster.hardware.fabric = Some(FabricConfig {
@@ -1004,22 +1030,11 @@ mod tests {
             let mut s = base.scheduler.clone();
             s.max_num_batched_tokens = self.chunk;
             edit(&mut s);
-            let timing = PpTiming {
-                stages: self.stages,
-                depth: s.pipeline.queue_depth(self.stages),
-                hop_latency_s: self.hop_latency_s,
-                hop_flow_cap: None,
-                hop_protocol: None,
-                wire_bytes_per_row: self.wire_bytes_per_row,
-                graph_mode: self.mode,
-                capture_sizes: default_capture_sizes(s.max_num_seqs, s.max_num_batched_tokens),
-                split: self.split.clone(),
-            };
-            let topo = Topology::aggregated_pp(cluster, base.model.clone(), s, self.stages)
+            let timing = self.timing(&s);
+            Topology::aggregated_pp(cluster, base.model.clone(), s, self.stages)
                 .unwrap()
                 .with_pp_timing(0, timing)
-                .unwrap();
-            Engine::new(topo)
+                .unwrap()
         }
     }
 
@@ -1131,8 +1146,8 @@ mod tests {
             assert_eq!(tokens, 4, "{stop:?}");
             assert!((out.done[0].completion_time - 4.0 * step).abs() < 1e-9, "{stop:?}");
             let trace = e.take_pp_trace().unwrap();
-            assert_eq!(trace.pools[&0].queue_depth, 5);
-            assert_eq!(trace.pools[&0].runner.as_deref(), Some("async_v2"));
+            assert_eq!(trace.pools[&(0, 4)].queue_depth, 5);
+            assert_eq!(trace.pools[&(0, 4)].runner.as_deref(), Some("async_v2"));
             // Steps 1, 5, 9, ...: one decode every P = 4 steps, each formed
             // while the previous batch is in flight and tied to it by the ring.
             let steps: Vec<u64> = trace.batches.iter().map(|b| b.step.unwrap()).collect();
@@ -1156,8 +1171,8 @@ mod tests {
         // The decode waits for the prompt's token: retires 4τ after it.
         assert!(close(&out.retire, &[4.0, 5.0, 6.0, 7.0, 11.0]), "{:?}", out.retire);
         let trace = e.take_pp_trace().unwrap();
-        assert_eq!(trace.pools[&0].queue_depth, 5);
-        assert!(trace.pools[&0].runner.is_none() && trace.batches.iter().all(|b| b.step.is_none()));
+        assert_eq!(trace.pools[&(0, 4)].queue_depth, 5);
+        assert!(trace.pools[&(0, 4)].runner.is_none() && trace.batches.iter().all(|b| b.step.is_none()));
     }
 
     #[test]
@@ -1234,6 +1249,40 @@ mod tests {
         assert!(close(&out.retire, &[1.0, 2.0]), "{:?}", out.retire);
     }
 
+    /// pp.md §6.5: a traced PP4 replica restarted at P' = 3 on its
+    /// survivors gets its own metadata record (P, Q, KV blocks), and its
+    /// batches name P = 3 (they were listed under the P = 4 record).
+    #[test]
+    fn trace_records_metadata_per_layout_after_a_shrink() {
+        let fx = Fx::new(4, 1.0, 0.0, 64);
+        let topo = fx.topology_with(|_| {});
+        let full = topo.pools[0].spec.scheduler.kv_cache_capacity;
+        let narrow = Fx::new(3, 1.0, 0.0, 64).timing(&topo.pools[0].spec.scheduler);
+        let topo = topo
+            .with_pp_variant(0, PpVariant { stages: 3, kv_cache_capacity: full / 2, timing: Some(narrow) })
+            .unwrap();
+        let mut e = Engine::new(topo);
+        e.enable_pp_trace();
+        e.submit(Request::new("a".into(), 0, 0.0, 128, 2));
+        let mut out = Out::default();
+        run(&mut e, &mut out);
+        e.kill_worker(0, WorkerId(0)).unwrap();
+        let w = e.add_worker_at(0, Placement::MemberNodes(&[1, 2, 3]), Some(0.0)).unwrap();
+        let now = e.current_time();
+        e.submit(Request::new("b".into(), 0, now, 128, 2));
+        run(&mut e, &mut out);
+        assert_eq!(out.done.len(), 2);
+        let t = e.take_pp_trace().unwrap();
+        assert_eq!(t.pools.keys().copied().collect::<Vec<_>>(), vec![(0, 3), (0, 4)]);
+        let (p3, p4) = (&t.pools[&(0, 3)], &t.pools[&(0, 4)]);
+        assert_eq!((p4.stages, p4.queue_depth), (4, 4));
+        assert_eq!((p3.stages, p3.queue_depth), (3, 3));
+        assert!(p3.kv_blocks < p4.kv_blocks, "{} vs {}", p3.kv_blocks, p4.kv_blocks);
+        let by_worker = |id: usize| t.batches.iter().filter(move |b| b.worker_id == id);
+        assert!(by_worker(0).count() > 0 && by_worker(0).all(|b| b.stages == 4));
+        assert!(by_worker(w.0 as usize).count() > 0 && by_worker(w.0 as usize).all(|b| b.stages == 3));
+    }
+
     #[test]
     fn trace_records_batches_hops_and_token_times() {
         let mut fx = Fx::new(4, 1.0, 0.0, 64);
@@ -1258,7 +1307,7 @@ mod tests {
         assert_eq!(b0.computes.len(), 4);
         assert!(b0.computes.iter().enumerate().all(|(k, c)| c.stage == k && c.end.is_some()));
         assert_eq!(b0.computes[0].start, 0.0);
-        let meta = &t.pools[&0];
+        let meta = &t.pools[&(0, 4)];
         assert_eq!((meta.stages, meta.queue_depth, meta.max_num_batched_tokens), (4, 4, 64));
         let r = &t.requests["p"];
         assert_eq!((r.prompt_tokens, r.output_tokens), (256, 2));

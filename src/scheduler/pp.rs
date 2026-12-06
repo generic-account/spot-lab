@@ -141,6 +141,18 @@ impl Scheduler {
         self.pp = Some(PpState { stages, ..PpState::default() });
     }
 
+    /// A P = 1 restart of a PP pool (pp.md §9): pass timing, no pipeline,
+    /// but under async V2 its admission refusal and length stop still apply.
+    pub(crate) fn enable_async_p1(&mut self) {
+        self.async_p1 = true;
+    }
+
+    /// Whether vLLM's async-scheduling admission and length rules apply:
+    /// a PP worker, or a P = 1 restart of one, under async V2.
+    fn async_length_rules(&self) -> bool {
+        (self.pp.is_some() || self.async_p1) && self.pp_is_async()
+    }
+
     /// Whether this scheduler runs the async V2 runner (pp.md §3.3 A8).
     pub(crate) fn pp_is_async(&self) -> bool {
         self.config.pipeline.runner() == PpRunner::AsyncV2
@@ -157,9 +169,7 @@ impl Scheduler {
     /// Async V2 admission (vLLM input processor): a prompt of
     /// `max_model_len` or more is refused.
     pub(crate) fn pp_refuses_prompt(&self, r: &Request) -> bool {
-        self.pp.is_some()
-            && self.pp_is_async()
-            && self.config.max_model_len.is_some_and(|m| r.num_prompt_tokens >= m)
+        self.async_length_rules() && self.config.max_model_len.is_some_and(|m| r.num_prompt_tokens >= m)
     }
 
     /// Positions `r` computes at most: under async V2 the length stop at
@@ -167,7 +177,7 @@ impl Scheduler {
     pub(crate) fn pp_context_positions(&self, r: &Request) -> u32 {
         let planned = r.planned_positions();
         match self.config.max_model_len {
-            Some(m) if self.pp.is_some() && self.pp_is_async() => planned.min(m.saturating_sub(1)),
+            Some(m) if self.async_length_rules() => planned.min(m.saturating_sub(1)),
             _ => planned,
         }
     }
@@ -179,7 +189,7 @@ impl Scheduler {
     /// one internal token is its whole budget (vLLM `max_tokens = 1`) and it
     /// hands off either way; the client's target stays for the decoder,
     /// which applies its own length limit.
-    fn pp_length_stop(config: &SchedulerConfig, r: &mut Request) {
+    pub(crate) fn pp_length_stop(config: &SchedulerConfig, r: &mut Request) {
         if config
             .max_model_len
             .is_some_and(|m| r.num_prompt_tokens + r.num_output_tokens >= m)
@@ -1381,6 +1391,56 @@ mod tests {
         drain_serial(&mut s, 20.0);
         assert_eq!(s.kv_cache_manager().peek_prefix_cache(&c).hbm_tokens, 0);
         assert_eq!(s.kv_cache_manager().num_free_blocks(), 2);
+    }
+
+    /// pp.md §9: a P = 1 restart of an async V2 PP pool runs without a
+    /// pipeline but keeps vLLM's async admission refusal (prompt >=
+    /// max_model_len) and length stop (prompt + output reaches it). Without
+    /// the flag (any non-PP engine) neither applies, as before.
+    #[test]
+    fn async_p1_restart_keeps_the_prompt_refusal_and_length_stop() {
+        for p1 in [false, true] {
+            let mut config = Config::test_default();
+            config.scheduler.enable_chunked_prefill = true;
+            config.scheduler.long_prefill_token_threshold = 0;
+            config.scheduler.admission = AdmissionRule::FullSequence;
+            config.scheduler.max_num_batched_tokens = 64;
+            config.scheduler.max_model_len = Some(24);
+            config.scheduler.pipeline.runner = Some(PpRunner::AsyncV2);
+            let model = config.model.clone();
+            let bs = config.scheduler.block_size;
+            let bytes = 1000 * model.kv_block_bytes(bs);
+            let state = config.model.per_sequence_state_bytes();
+            let kv = KVCacheManager::new(bytes, bs, move |t| model.kv_storage_bytes(t), state, true);
+            let mut s = Scheduler::new(config.scheduler, kv);
+            if p1 {
+                s.enable_async_p1();
+            }
+            s.add_request(req("at_len", 24, 1));
+            s.add_request(req("a", 20, 10));
+            let mut done = std::collections::BTreeMap::new();
+            for step in 0..100 {
+                let now = f64::from(step);
+                let d = s.schedule(now);
+                for r in d.completed {
+                    done.insert(r.request_id.clone(), (r.rejected, r.num_output_tokens));
+                }
+                for e in &d.batch {
+                    s.record_progress(e.idx, e.num_tokens, now + 0.5);
+                }
+                if done.len() == 2 {
+                    break;
+                }
+            }
+            let want = if p1 {
+                [("a", (false, 4)), ("at_len", (true, 0))]
+            } else {
+                [("a", (false, 10)), ("at_len", (false, 1))]
+            };
+            let want: std::collections::BTreeMap<String, (bool, u32)> =
+                want.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+            assert_eq!(done, want, "p1 = {p1}");
+        }
     }
 
     /// Review r3 (fix 3, resumed): a NIXL prefill call of a request carrying

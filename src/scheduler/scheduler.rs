@@ -133,6 +133,10 @@ pub struct Scheduler {
     spec_lookahead: u32,
     /// SPOTLAB: PP. Pipelined batch state of a PP worker with P > 1.
     pp: Option<pp::PpState>,
+    /// SPOTLAB: PP recovery (pp.md §9). A P = 1 restart of an async V2 PP
+    /// pool: no pipeline, but vLLM's async admission refusal and length stop
+    /// still apply (they are engine rules, not PP ones).
+    async_p1: bool,
     /// SPOTLAB: vLLM 0.32 `schedule()`. This step's cap on a prefill chunk:
     /// `long_prefill_token_threshold` when positive and more than one
     /// request is running or waiting, else unbounded (u32::MAX). Set once
@@ -204,6 +208,7 @@ impl Scheduler {
             spec_nextn: 0,
             spec_lookahead: 0,
             pp: None,
+            async_p1: false,
             prefill_cap: u32::MAX,
         }
     }
@@ -1537,9 +1542,14 @@ impl Scheduler {
     /// Record that running request `idx` computed `num_tokens` positions in
     /// the pass ending at `time`. Returns the output tokens it generated.
     pub fn record_progress(&mut self, idx: usize, num_tokens: u32, time: f64) -> u32 {
+        let length_stop = self.async_p1 && self.pp_is_async();
         let request = &mut self.running[idx];
         request.load_overlap_credit = 0.0;
         let produced = request.record_generated_tokens(num_tokens, time);
+        // SPOTLAB: PP recovery (pp.md §9): a P = 1 async V2 restart keeps the length stop.
+        if length_stop && produced > 0 {
+            Self::pp_length_stop(&self.config, request);
+        }
         request.last_pass = Some((time, produced));
         produced
     }
