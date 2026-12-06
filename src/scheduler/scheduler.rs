@@ -3049,7 +3049,9 @@ mod tests {
         s.add_request(step("a0"));
         let d = s.schedule(0.0);
         assert_eq!(d.batch.len(), 1);
-        apply(&mut s, &d, 0.5);
+        // Convergence: a0 finishes (and its session's re-entry clock
+        // starts) when the pass retires, at t=1.
+        apply(&mut s, &d, 1.0);
         let d = s.schedule(1.0);
         assert_eq!(d.completed.len(), 1, "a0 done at t=1");
         // Plan: re-entry at 11, transfer 2 s → fire at 9.
@@ -3673,14 +3675,17 @@ mod tests {
         apply(&mut scheduler, &d, 2.0);
         let d = scheduler.schedule(2.0);
         assert_eq!(d.batch[0].num_tokens, 1);
-        apply(&mut scheduler, &d, 3.0);
-        assert!(scheduler.running()[0].is_finished());
-        // Reaped at the next pass, blocks freed.
+        // Convergence (commit at retirement): reaped when its last pass
+        // retires, blocks freed then (the legacy pass reaped it at the next
+        // pass).
         let free_before = scheduler.kv_cache_manager().num_free_blocks();
-        let d = scheduler.schedule(3.0);
-        assert_eq!(d.completed.len(), 1);
+        let r = apply(&mut scheduler, &d, 3.0);
+        assert_eq!(r.completed.len(), 1);
+        assert!(r.completed[0].is_finished());
         assert_eq!(scheduler.num_running(), 0);
         assert!(scheduler.kv_cache_manager().num_free_blocks() > free_before);
+        let d = scheduler.schedule(3.0);
+        assert_eq!(d.completed.len(), 1, "reported at the next pass");
     }
 
     #[test]
@@ -4372,7 +4377,9 @@ mod tests {
     fn legacy_lookahead_cannot_publish_a_session_extension_hash() {
         let mut s = legacy_cached(|c| c.max_num_batched_tokens = 64, 8);
         s.set_speculation(1, 1);
-        let mut a = hashed_request("A", 31, 1, &[1, 2]);
+        // Two outputs: commit at retirement reaps a one-token request at
+        // its prefill's retirement, before its blocks can be inspected.
+        let mut a = hashed_request("A", 31, 2, &[1, 2]);
         a.session = Some(Box::new(crate::request::SessionStep {
             session: 0,
             step: 0,
