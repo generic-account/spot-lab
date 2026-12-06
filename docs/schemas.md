@@ -1775,12 +1775,13 @@ re-plans and restores its planned shape. Its runs add `summary.pp.<role>.spotser
 | `idle_billed_instance_s` | running instance-seconds of the role minus the unique live instances attached to a non-orphaned replica, integrated over time (standbys, devices left unused by a re-shard) |
 | `kv_migrated_requests`, `kv_exported_bytes` | decoding contexts exported at cutover; their full KV bytes |
 | `kv_wire_planned_bytes`, `kv_retained_planned_bytes` | of those bytes, layer slices planned as `rec` flows and slices kept on the same device |
-| `kv_wire_moved_bytes` | bytes of completed, uncancelled `rec:ss:` flows |
+| `kv_wire_completed_bytes` | bytes of completed, uncancelled `rec:ss:` flows |
 | `kv_landed_bytes` | exported KV bytes that landed on their targets at publication |
 | `replayed_contexts`, `staging_dropped_replicas` | exported contexts that replayed (did not fit, or an abort); target replicas whose contexts the staging check (HBM or layout KV capacity) dropped |
 | `weight_retained_bytes` | target stage weight bytes kept resident |
 | `weight_peer_planned_bytes`, `weight_checkpoint_planned_bytes` | target stage weight bytes planned from a peer or the checkpoint |
-| `weight_peer_moved_bytes`, `weight_checkpoint_moved_bytes` | bytes of completed, uncancelled `wl:ss:` flows from a peer node or the checkpoint |
+| `weight_peer_completed_bytes`, `weight_checkpoint_completed_bytes` | bytes of completed, uncancelled `wl:ss:` flows from a peer node or the checkpoint |
+| `cancelled_partial_bytes` | bytes moved by cancelled `wl:ss:` / `rec:ss:` legs before their cancel (an abort, a lost donor or target); billed as transfer |
 | `init_s`, `cutover` | the resolved `spotserve_init_s`; `"serialized"` (a pessimistic outage sensitivity, pp.md §9) |
 
 Runs with other policies have no `spotserve` key, so their outputs are byte-identical.

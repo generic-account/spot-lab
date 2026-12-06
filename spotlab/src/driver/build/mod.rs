@@ -437,7 +437,7 @@ fn build_driver_with(
                     // role's own type (both ends of a re-shard leg are in the role); the legs
                     // route over that protocol and take that cap.
                     let net = handoff_net(&cfg.network.handoff_protocol, &plans[k..=k], eff, true)?;
-                    let Some(flow_protocol) = net.protocol.clone() else {
+                    let Some(flow_protocol) = net.protocol.clone().or_else(|| net.migration_protocol.clone()) else {
                         return Err(format!(
                             "role {role}: pp_spotserve moves weights and KV between nodes and needs \
                              a NIC protocol (network.handoff_protocol must not be \"off\")"
