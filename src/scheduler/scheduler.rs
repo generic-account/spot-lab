@@ -1866,6 +1866,7 @@ impl Scheduler {
     pub(crate) fn tear_down_after_kill(&mut self) {
         self.inbound.clear();
         self.handoff_pins.clear();
+        self.released_handoff_skips.clear();
         self.prefetch_plans.clear();
         self.prefetches.clear();
         self.pending_prefetch_storage.clear();
