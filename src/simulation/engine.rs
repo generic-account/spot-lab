@@ -1940,12 +1940,8 @@ impl Engine {
         // On the link.
         if let Some((mut req, decode_slot)) = self.parked.remove(id) {
             self.handoff_carry.remove(id);
-            self.end_handoff_flow(id, HandoffEnd::Cancelled);
-            {
-                let mut g = self.topology.memory.lock().unwrap();
-                g.advance(now);
-                g.cancel_handoff(id);
-            }
+            self.abandon_handoff(id, HandoffEnd::Cancelled);
+            self.release_handoff_pin(id, decode_slot);
             if let Some((sp, si)) = self
                 .handoff_source
                 .remove(id)
@@ -2485,8 +2481,7 @@ impl Engine {
             bound.sort();
             for (id, rank) in bound {
                 let (mut req, _) = self.parked.remove(&id).expect("parked");
-                self.topology.memory.lock().unwrap().cancel_handoff(&id);
-                self.end_handoff_flow(&id, HandoffEnd::DestinationKilled);
+                self.abandon_handoff(&id, HandoffEnd::DestinationKilled);
                 if let Some(source) = self.handoff_source.remove(&id) {
                     if let Some((sp, si)) = self.locate_worker(source) {
                         self.release_handoff_source(sp, si, &mut req);
@@ -2525,8 +2520,8 @@ impl Engine {
         for (id, g) in leaving {
             let (req, decode_slot) = self.parked.remove(&id).expect("parked");
             self.handoff_source.remove(&id);
-            self.topology.memory.lock().unwrap().cancel_handoff(&id);
-            self.end_handoff_flow(&id, HandoffEnd::SourceKilled);
+            self.abandon_handoff(&id, HandoffEnd::SourceKilled);
+            self.release_handoff_pin(&id, decode_slot);
             if let Some(decode) = self.topology.decode_pool() {
                 let d = &mut self.topology.pools[decode];
                 if let Some(target) = d.slots[decode_slot].as_ref().map(Worker::id) {
@@ -4611,6 +4606,20 @@ impl Engine {
             .kv_cache_manager()
             .hbm_prefix_tokens(&req.prompt_block_hashes)
             .min(req.num_computed_tokens);
+        // SPOTLAB: PP package 4 (review). NIXL: the decoder holds the prefix
+        // the transfer skips until it admits the request (vLLM allocates
+        // its blocks before the pull), so it cannot be evicted meanwhile.
+        // One it cannot hold is sent.
+        let resident = if self.handoff_connector() == HandoffConnector::Nixl
+            && !self.topology.pools[decode]
+                .worker_mut(worker_idx)
+                .scheduler
+                .pin_handoff_prefix(&req, resident)
+        {
+            0
+        } else {
+            resident
+        };
         req.decode_cached_tokens = Some(resident);
         if let Some(step) = req.session.as_ref() {
             let shared = step.shared_tokens.min(req.num_computed_tokens);
@@ -4687,6 +4696,37 @@ impl Engine {
         );
         self.parked.insert(id, (req, worker_idx));
         Ok(())
+    }
+
+    /// SPOTLAB: PP package 4 (review). Abandon `id`'s hand-off now: the
+    /// graph settles to the current time first, so its legs end with the
+    /// bytes they moved until now, and then the record closes with them.
+    fn abandon_handoff(&mut self, id: &str, outcome: HandoffEnd) {
+        {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(self.current_time);
+            g.cancel_handoff(id);
+        }
+        self.end_handoff_flow(id, outcome);
+    }
+
+    /// SPOTLAB: PP package 4 (review). Decode worker `slot` lets go of the
+    /// prefix it held for `id`'s abandoned hand-off (a queue blocked on
+    /// those blocks wakes).
+    fn release_handoff_pin(&mut self, id: &str, slot: usize) {
+        let Some(decode) = self.topology.decode_pool() else {
+            return;
+        };
+        let now = self.current_time;
+        let Some(w) = self.topology.pools[decode].slots[slot].as_mut() else {
+            return;
+        };
+        if w.scheduler.release_handoff_pin(id) {
+            self.flush_kv_events(decode, slot);
+            if self.topology.pools[decode].worker(slot).scheduler.num_waiting() > 0 {
+                self.maybe_wake_worker(decode, slot, now);
+            }
+        }
     }
 
     /// SPOTLAB: patch 15. Close `id`'s hand-off flow record now.

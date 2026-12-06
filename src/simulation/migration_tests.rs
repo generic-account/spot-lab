@@ -1773,3 +1773,90 @@ fn pp_kv_transfer_with_a_colliding_leg_submits_nothing() {
     assert!(!g.is_kv_transfer("x"));
     assert_eq!(g.flows().num_in_flight(), 1);
 }
+
+/// A 400-block hand-off (prefill retires at 2; ~0.42 s alone at 5e8), cut
+/// at 2.1 by `cut`: the closed record carries both legs with the bytes they
+/// moved until 2.1 (they share the decoder's 5e8 ingress, so 0.1 × 5e8 in
+/// all), each short of its size.
+fn pp_handoff_cut_at(cut: impl FnOnce(&mut Engine)) -> HandoffFlow {
+    let mut e = pp_pd(2.0, 0.5, 4);
+    e.submit(Request::new("a".into(), 0, 0.0, 6400, 4));
+    let mut outs = Vec::new();
+    step_to(&mut e, 2.05, &mut outs);
+    assert!(e.handoff_flows_in_flight().iter().any(|f| f.request_id == "a"));
+    // A driver's clock move (no event): the graph is still at 2.05.
+    e.advance_to(2.1);
+    cut(&mut e);
+    outs.extend(run(&mut e));
+    let h: Vec<HandoffFlow> = handoffs(&outs).into_iter().filter(|f| f.request_id == "a").collect();
+    assert_eq!(h.len(), 1, "{h:?}");
+    let f = h[0].clone();
+    assert!(near(f.end.unwrap(), 2.1), "{f:?}");
+    assert_eq!(f.legs.len(), 2, "{f:?}");
+    assert!(f.legs.iter().all(|l| l.moved > 0 && l.moved < l.bytes), "{f:?}");
+    let moved: u64 = f.legs.iter().map(|l| l.moved).sum();
+    assert!(((moved as f64) - 0.1 * IP).abs() <= 2.0, "{moved} {f:?}");
+    f
+}
+
+/// Review: an explicit cancel settles the legs before closing the record.
+#[test]
+fn pp_handoff_cancel_keeps_leg_progress() {
+    let f = pp_handoff_cut_at(|e| {
+        e.cancel_request("a").unwrap();
+    });
+    assert_eq!(f.outcome, Some(HandoffEnd::Cancelled));
+}
+
+/// Review: a kill cancels the legs at the current time, not the graph's
+/// last advance (2.05 here).
+#[test]
+fn pp_handoff_kill_settles_legs_at_the_kill() {
+    let f = pp_handoff_cut_at(|e| {
+        let d = decoders(e)[0];
+        let (pool, _) = slot(e, d);
+        e.kill_worker(pool, d).unwrap();
+    });
+    assert_eq!(f.outcome, Some(HandoffEnd::DestinationKilled));
+}
+
+/// Review: the decoder holds the prefix a NIXL hand-off skips until it
+/// admits the request. "c" leaves blocks [1, 2] cached on the decoder, then
+/// "e" leaves [5, 6] (more recent). While "d" (prompt [1, 2, …]) is on the
+/// wire, the decoder fills all but two blocks: the two least recent cached
+/// blocks go. Unheld, those are d's skipped prefix; held, they are e's, and
+/// d still finds [1, 2] resident when it lands.
+#[test]
+fn pp_handoff_holds_the_skipped_prefix_on_the_decoder() {
+    let mut e = pp_pd(2.0, 0.5, 4);
+    let with_hashes = |id: &str, at: f64, h: &[u64]| {
+        let mut r = Request::new(id.into(), 0, at, h.len() as u32 * 16, 1);
+        r.prompt_block_hashes = h.to_vec();
+        r
+    };
+    e.submit(with_hashes("c", 0.0, &[1, 2]));
+    e.submit(with_hashes("e", 10.0, &[5, 6]));
+    let d_hashes: Vec<u64> = [1, 2].into_iter().chain(1000..1098).collect();
+    e.submit(with_hashes("d", 20.0, &d_hashes));
+    let mut outs = Vec::new();
+    while !e.handoff_flows_in_flight().iter().any(|f| f.request_id == "d") {
+        outs.push(e.step().unwrap());
+    }
+    let dec = decoders(&e)[0];
+    let (p, s) = slot(&e, dec);
+    let sched = &mut e.topology.pools[p].worker_mut(s).scheduler;
+    let total = sched.kv_cache_manager().total_blocks() as u32;
+    let filler = Request::new("filler".into(), 0, 20.0, (total - 2) * 16, 1);
+    assert!(sched.reserve_inbound(&filler, (total - 2) * 16));
+    assert_eq!(sched.kv_cache_manager().hbm_prefix_tokens(&d_hashes), 32, "d's prefix was evicted");
+    assert_eq!(sched.kv_cache_manager().hbm_prefix_tokens(&[5, 6]), 0);
+    assert!(sched.release_inbound("filler"));
+    outs.extend(run(&mut e));
+    let d = handoffs(&outs).into_iter().find(|f| f.request_id == "d").unwrap();
+    assert_eq!(d.bytes, 98 * BLOCK_BYTES);
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).filter(|t| t.request_id == "d").collect();
+    assert_eq!(done.len(), 1);
+    // The hold went at admission: nothing is left pinned.
+    let sched = &e.topology.pools[p].worker(s).scheduler;
+    assert_eq!(sched.kv_cache_manager().num_free_blocks(), total as usize);
+}

@@ -120,6 +120,12 @@ pub struct Scheduler {
     /// `locate`, the prefix cache and preemption. `num_computed_tokens`
     /// is the context the shell is sized for.
     inbound: Vec<Request>,
+    /// SPOTLAB: PP package 4 (review). Holds on this decoder's resident
+    /// prompt prefix for inbound NIXL hand-offs that skipped it (id: the
+    /// request's), from the hand-off's start to the request's admission:
+    /// vLLM allocates (and so references) a decode request's blocks,
+    /// prefix hits included, before it pulls.
+    handoff_pins: std::collections::HashMap<String, Request>,
     /// SPOTLAB: patch 16 (spec). Speculation depth `nextn` (0 = off) and
     /// the lookahead KV slots every pass reserves past its scheduled
     /// positions (vLLM `num_lookahead_tokens`, AISim `slot_end`).
@@ -194,6 +200,7 @@ impl Scheduler {
             gated: false,
             spare_batch: Vec::new(),
             inbound: Vec::new(),
+            handoff_pins: std::collections::HashMap::new(),
             spec_nextn: 0,
             spec_lookahead: 0,
             pp: None,
@@ -816,6 +823,9 @@ impl Scheduler {
                             computed,
                         )
                         .expect("free-block check above guarantees allocation");
+                    // SPOTLAB: PP package 4 (review). Its blocks now hold
+                    // the skipped prefix: the hand-off's hold goes.
+                    self.release_handoff_pin(&request.request_id);
                     // SPOTLAB: patch 13.
                     self.kv_cache_manager.publish_boundary_states(
                         &request,
@@ -1944,7 +1954,47 @@ impl Scheduler {
             return None;
         };
         self.kv_cache_manager.free_request(&mut req);
+        self.release_handoff_pin(request_id);
         Some(req)
+    }
+
+    /// SPOTLAB: PP package 4 (review). Hold the first `tokens` of `req`'s
+    /// prompt path, resident here, for its inbound hand-off (which skips
+    /// them) until its admission here. `false` (nothing held) when they
+    /// cannot be held.
+    pub(crate) fn pin_handoff_prefix(&mut self, req: &Request, tokens: u32) -> bool {
+        if tokens == 0 {
+            return true;
+        }
+        let mut pin = Request::new_with_target(
+            format!("pin:{}", req.request_id),
+            req.priority,
+            req.arrival_time,
+            req.num_prompt_tokens,
+            1,
+            1,
+        );
+        pin.prompt_block_hashes = req.prompt_block_hashes.clone();
+        if self.kv_cache_manager.allocate_blocks_sharing(&mut pin, tokens, tokens).is_none() {
+            return false;
+        }
+        pin.num_computed_tokens = tokens;
+        if let Some(mut old) = self.handoff_pins.insert(req.request_id.clone(), pin) {
+            self.kv_cache_manager.free_request(&mut old);
+        }
+        true
+    }
+
+    /// SPOTLAB: PP package 4 (review). Let go of `request_id`'s hand-off
+    /// hold, if any; returns whether there was one.
+    pub(crate) fn release_handoff_pin(&mut self, request_id: &str) -> bool {
+        match self.handoff_pins.remove(request_id) {
+            Some(mut pin) => {
+                self.kv_cache_manager.free_request(&mut pin);
+                true
+            }
+            None => false,
+        }
     }
 }
 
