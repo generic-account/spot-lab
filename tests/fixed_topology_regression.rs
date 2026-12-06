@@ -257,9 +257,9 @@ fn dp_attention_ranks_with_time_correction_are_unchanged() {
     let mut engine = Engine::new(topo);
     engine.set_time_correction(1.3, 0.001);
     // conv-pipe (moved): one BatchRetire per lockstep pass and same-time arrivals enter the batch
-    // formed at a retirement (stepping rules); under the compat shim the frontier advances only
-    // at retirement, so mid-pass router signals differ. Re-baseline at the conv-sched merge.
-    check("dp_attention", engine, (120, 6089928408170202575));
+    // formed at a retirement (stepping rules); re-baselined at the conv-sched merge, where the
+    // router's mid-pass signals read the scheduled frontier (advanced at formation).
+    check("dp_attention", engine, (120, 3387427614404800244));
 }
 
 #[test]
