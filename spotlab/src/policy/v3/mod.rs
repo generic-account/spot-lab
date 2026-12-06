@@ -7,6 +7,8 @@
 
 pub mod api;
 mod opf;
+pub mod hybrid;
+pub mod migrate;
 pub(crate) mod repair;
 pub mod shrink;
 pub mod spotserve;
@@ -107,7 +109,7 @@ impl RecoveryPolicy for Replay {
 pub fn build_v3(
     name: &str,
     params: &PolicyParams,
-    _inputs: &PolicyInputs,
+    inputs: &PolicyInputs,
 ) -> Result<Box<dyn RecoveryPolicy>, String> {
     let at = params.replace_at.unwrap_or_default();
     match name {
@@ -119,6 +121,15 @@ pub fn build_v3(
         }
         "pp_shrink_restart" => Ok(Box::new(shrink::ShrinkRestart::new(at, params.shrink))),
         "pp_spotserve" => Ok(Box::new(spotserve::SpotServe::new(at))),
+        "migrate_all" => Ok(Box::new(migrate::MigrateAll::new(params.migrate.clone(), at, inputs))),
+        "jit_hybrid" | "admission_hybrid" | "oracle_admission" => {
+            let kind = match name {
+                "jit_hybrid" => hybrid::HybridKind::Jit,
+                "admission_hybrid" => hybrid::HybridKind::Admission,
+                _ => hybrid::HybridKind::Oracle,
+            };
+            Ok(Box::new(hybrid::Hybrid::new(kind, params.migrate.clone(), at, inputs)))
+        }
         _ => Err(format!("unknown policy {name:?}")),
     }
 }
@@ -129,3 +140,5 @@ mod tests;
 mod opf_tests;
 #[cfg(test)]
 mod pp_tests;
+#[cfg(test)]
+mod migrate_tests;
