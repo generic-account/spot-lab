@@ -1,6 +1,7 @@
 #![allow(clippy::module_inception)]
 
 pub mod batch_types;
+pub(crate) mod compat_shim; // CONV-SHIM (conv-pipe): deleted at the conv-sched merge
 pub mod decision;
 pub mod policy;
 pub mod scheduler;
