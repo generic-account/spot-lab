@@ -37,12 +37,14 @@
 //! Async V2 (`runner = "async_v2"`, pp.md §3.3 A8): `Q = P + 1`, and every
 //! formation is a scheduler step. The loop schedules again after any
 //! formation, empty or not, while the queue has room and the step executed
-//! or requests remain (vLLM `core.py:750-758`); without requests it forms
+//! or requests remain (vLLM `core.py:750-758`); without requests (or
+//! pending finished/aborted ids, which cost one cleanup step) it forms
 //! nothing. An empty formation with nothing in flight idles unless a running
-//! request only waits for its decode step. V2's sampled-token ring: stage 0
-//! starts step `T` only after step `T − P` retired, when that step carried a
-//! sampling entry still live at the end of formation `T − 1` (zero-time
-//! broadcast, labeled).
+//! request only waits for its decode step. V2's sampled-token ring: every
+//! step consumes a slot, so stage 0 starts step `T` only after the latest
+//! unretired step `S <= T − P` retired whose batch carried a needed sampling
+//! row still live at the end of formation `S + P − 1` (zero-time broadcast,
+//! labeled).
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -533,11 +535,14 @@ impl Engine {
             let wire_bytes = pipe.timing.wire_bytes(rows);
             let tau = t / f64::from(stages);
             let taus = pipe.timing.split.stage_times(stages, t);
-            // A8: V2's sampled-token ring makes stage 0 wait for step T − P.
+            // A8: V2's sampled-token ring. Every step consumes its slot,
+            // zero-row steps included, so stage 0 waits for the latest
+            // unretired step S <= T − P with a live needed row.
             let dep = if asynch {
                 pipe.batches
                     .iter()
-                    .find(|b| b.step + u64::from(stages) == formed.step && b.ring_live)
+                    .filter(|b| b.step + u64::from(stages) <= formed.step && b.ring_live)
+                    .max_by_key(|b| b.step)
                     .map(|b| b.seq)
             } else {
                 None

@@ -287,13 +287,16 @@ impl PpRunner {
     }
 }
 
-/// SPOTLAB: what ends a request under async scheduling (pp.md §3.3 A8): the
-/// trace's output length is reached by an EOS / stop token the scheduler
-/// cannot foresee, or by `max_tokens`, which it can.
+/// SPOTLAB: what ends a request under async scheduling (pp.md §3.3 A8,
+/// revised Dec 6): the trace's output length is reached by an EOS / stop
+/// token the scheduler cannot foresee (the API length cap is vLLM's default
+/// `max_model_len − prompt`, above it), or by `max_tokens` equal to it. The
+/// length-cap skip and the `max_model_len` clip apply in both modes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AsyncStop {
-    /// The scheduler forms one more decode after the final one (wasted work).
+    /// The scheduler may form one more decode after the final one (0 or 1
+    /// wasted decode: none when the stop meets the length cap).
     #[default]
     Eos,
     /// vLLM skips the request once its in-flight decode will produce the

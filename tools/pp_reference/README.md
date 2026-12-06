@@ -27,7 +27,7 @@ The model has one scheduler, one logical KV space and a FIFO of at most `Q` queu
     "max_num_scheduled_tokens": null,       // null = input cap; 1 <= scheduled <= input
     "long_prefill_token_threshold": 0,      // applied only if > 0 and running+waiting > 1
     "max_num_seqs": 256,
-    "max_model_len": null                   // optional; longer requests are rejected
+    "max_model_len": null                   // optional; longer requests are rejected; async V2 caps/clips at it (D32)
   },
   "kv": {"num_blocks": 3250, "block_size": 16, "prefix_caching": true},
   "stage_time": {"kind": "constant", "tau": 1.0},

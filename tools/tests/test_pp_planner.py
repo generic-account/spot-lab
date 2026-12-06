@@ -792,4 +792,12 @@ def test_runner_reaches_the_pp_table_pipeline_and_identity(tmp_path):
             "timing": {}, "network": {}}
     a = S3.enumerate_shapes(spec, fixture_ctx(tmp_path), [""], ["vllm_default"])[0]
     base = S3.pp_dominance_extra(spec, a)
-    assert S3.pp_dominance_extra(dict(spec, timing={"pp_runner": "async_v2"}), a) != base
+    async_eos = S3.pp_dominance_extra(dict(spec, timing={"pp_runner": "async_v2"}), a)
+    assert async_eos != base
+    # the default spelled out is the default: explicit sync V1 keeps the pre-A8 signature,
+    # and async V2's implied stop rule equals the explicit "eos"
+    assert S3.pp_dominance_extra(dict(spec, timing={"pp_runner": "sync_v1"}), a) == base
+    assert S3.pp_dominance_extra(dict(spec, timing={"pp_runner": "async_v2", "pp_async_stop": "eos"}),
+                                 a) == async_eos
+    assert S3.pp_dominance_extra(dict(spec, timing={"pp_runner": "async_v2",
+                                                    "pp_async_stop": "max_tokens"}), a) != async_eos
