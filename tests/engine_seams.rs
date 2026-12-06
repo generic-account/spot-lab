@@ -966,6 +966,7 @@ fn disaggregated_routers_hear_their_own_side_of_each_request() {
             dec,
             vec![
                 Call::Routed(id.clone(), w, t.prefill_done_time),
+                Call::Prefilled(id.clone(), w, t.first_token_time),
                 Call::Completed(id.clone(), w, t.completion_time),
             ]
         );

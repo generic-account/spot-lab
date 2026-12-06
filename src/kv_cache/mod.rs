@@ -20,3 +20,4 @@ pub use manager::{
     BoundaryStateStats, KVCacheManager, KvEvent, PrefixCacheLookup, PrefixCacheStats,
 };
 pub use radix::{KvBytesFn, Radix, SharedRadix, Span};
+pub use transfer_types::HandoffConnector;
