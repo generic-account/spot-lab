@@ -43,7 +43,9 @@
 //! resolved per-flow cap.
 
 use inference_lab::request::Request;
-use spotlab_core::{PpFailureCause, PpRoleTxnId, PpStageInfo};
+use spotlab_core::{PpRoleTxnId, PpStageInfo};
+
+use super::view::{ControllerView, FenceBreak};
 
 use super::*;
 use crate::policy::reshard_plan as rp;
@@ -352,62 +354,25 @@ impl Driver {
             }
     }
 
-    /// When the controller learns of `id`'s loss: at its deferred kill notice or pending
-    /// detection (a zero-lead kill, arch §8.9), else now (a notice, a known end).
-    fn ss_loss_visible_at(&self, id: InstanceId) -> Time {
-        let notice = self.loss.kill_notices.keys().filter(|(_, x)| *x == id).map(|(at, _)| at.0);
-        let detection = self.loss.detections.values().filter_map(|d| match &d.failure.cause {
-            PpFailureCause::PhysicalLoss { victims, .. } if victims.iter().any(|v| v.instance == id) => {
-                Some(d.failure.detect_at)
-            }
-            _ => None,
+    /// The fence as the controller sees it (spec §3.3): broken by a known cause (abort now),
+    /// only by hidden causes (held until their detection), or intact.
+    fn ss_fence_view(&self, t: &SsTxn) -> FenceBreak {
+        let real = self.rt.role_epochs.get(&t.role).copied().unwrap_or(t.epoch);
+        let dead: Vec<InstanceId> = t.fence.keys().filter(|id| !self.insts[id].alive()).copied().collect();
+        // A noticed or relaunched device is known at once.
+        let other = t.fence.iter().any(|(id, &gen)| {
+            let i = &self.insts[id];
+            i.alive() && (i.noticed.is_some() || i.gen != gen)
         });
-        earliest_future(self.now, notice.chain(detection))
-    }
-
-    /// When an execution's stop becomes visible: its pending detection, else now.
-    fn ss_stop_visible_at(&self, key: ExecutionKey) -> Time {
-        earliest_future(
-            self.now,
-            self.loss
-                .detections
-                .values()
-                .filter(|d| d.failure.failed_execution == Some(key))
-                .map(|d| d.failure.detect_at),
-        )
-    }
-
-    /// Review r3 (N5): the earliest time the controller learns of any cause breaking the fence
-    /// (`None`: intact). Each cause has its own visibility (a dead device at its kill notice or
-    /// detection, a stopped execution at its detection, an epoch move at its loss's detection,
-    /// a notice or relaunch now): a known cause is never held behind an unrelated undetected
-    /// one, and a held transaction aborts when its own first cause becomes known.
-    fn ss_break_visible_at(&self, t: &SsTxn) -> Option<Time> {
-        let now = self.now;
-        let mut at: Option<Time> = None;
-        let mut see = |x: Time| at = Some(at.map_or(x, |a: Time| a.min(x)));
-        let cur = self.rt.role_epochs.get(&t.role).map_or(t.epoch.0, |e| e.0);
-        for e in (t.epoch.0 + 1)..=cur {
-            see(self.loss.epoch_visible.get(&(t.role, e)).copied().unwrap_or(now));
-        }
-        for (id, &gen) in &t.fence {
-            if !self.rt_available(*id) {
-                see(self.ss_loss_visible_at(*id));
-            } else if self.insts[id].gen != gen {
-                see(now);
-            }
-        }
         let keys: Vec<ExecutionKey> =
             if t.staging { t.keys.clone() } else { t.sources.iter().map(|(k, _)| *k).collect() };
-        for k in keys.into_iter().filter(|k| !self.rt_current(*k)) {
-            see(self.ss_stop_visible_at(k));
-        }
-        at
+        let stopped: Vec<ExecutionKey> = keys.into_iter().filter(|k| !self.rt_current(*k)).collect();
+        ControllerView::new(&self.loss).fence_break(t.role, t.epoch, real, dead, stopped, other)
     }
 
     /// The fence is broken and the controller knows it: abort now.
     fn ss_known_broken(&self, t: &SsTxn) -> bool {
-        self.ss_break_visible_at(t).is_some_and(|at| at <= self.now)
+        self.ss_fence_view(t) == FenceBreak::Known
     }
 
     /// Whether the transaction needs the start phase now (quiesced freeze, or an abort).
@@ -471,7 +436,7 @@ impl Driver {
         stats.aborted += 1;
         let dt = self.now - txn.started;
         self.ss_stats(txn.role).reconfiguring_role_s += dt;
-        self.loss_finish();
+        self.rt_settle_losses();
         Ok(())
     }
 
@@ -498,7 +463,18 @@ impl Driver {
         r.status = Status::HeldFailed;
         r.payload = Payload::Il(req);
         self.obs.maybe_held.insert(i);
-        self.loss_hold_failure(role, Some(from), i, FailKind::WorkerKilled, self.now);
+        let lost = super::loss::LostAttempt {
+            req_idx: i,
+            id: self.buf.reqs[i].id.clone(),
+            attempt: self.buf.reqs[i].attempts,
+            worker: Some(from),
+            reason: FailKind::WorkerKilled,
+            failed_at: self.now,
+        };
+        if let Some(lost) = self.loss_file_failure(lost) {
+            let key = self.rt.worker_to_exec.get(&from).map(|a| a.key);
+            self.settle.request_failures.push((role, key, lost));
+        }
         self.ss_stats(role).replayed_contexts += 1;
     }
 
@@ -549,7 +525,7 @@ impl Driver {
         for &(k, _) in &txn.sources {
             self.rt_invalidate(k, Some(PpRetirement::Reconfigure))?;
         }
-        self.loss_finish();
+        self.rt_settle_losses();
         // The transaction's own retirements moved the role epoch: expect the new one.
         txn.epoch = self.rt.role_epochs[&role];
         // Re-slot: release the role's reservations, then reserve per target.
@@ -1068,12 +1044,6 @@ impl Driver {
         v["cutover"] = json!("serialized");
         v
     }
-}
-
-/// The earliest of `times` after `now`, else `now` (already visible).
-fn earliest_future(now: Time, times: impl Iterator<Item = Time>) -> Time {
-    let t = times.filter(|&t| t > now).fold(f64::INFINITY, f64::min);
-    if t.is_finite() { t } else { now }
 }
 
 fn layer_counts(stages: &[PpStageInfo]) -> Vec<u32> {

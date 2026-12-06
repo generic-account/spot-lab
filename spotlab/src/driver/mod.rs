@@ -43,10 +43,10 @@ pub mod buffer;
 pub mod build;
 pub mod config;
 pub mod ctx;
-mod detect;
-#[allow(dead_code)]
+#[allow(dead_code)] // Parts serve the replica-keyed `Ctx` (Wave B).
 mod loss;
-#[allow(dead_code)]
+mod settle;
+#[allow(dead_code)] // Parts serve the replica-keyed `Ctx` (Wave B).
 mod view;
 pub mod doubles;
 pub mod instances;
@@ -78,7 +78,7 @@ use spotlab_core::provider::LaunchLocation;
 use spotlab_core::{
     AbortReason, Availability, EnvironmentProcess, EventId, FailKind, FailedInfo, InstanceId,
     LifecycleState, Market, MigrationId, MigrationKind, MigrationReport, OpenLoopSource, Outcome,
-    Peek, PoolEvent, PoolKey, PpFailure, PpPhysicalLoss, PpPhysicalLossKind, ProviderModel, RecoveryPolicy,
+    Peek, PoolEvent, PoolKey, PpFailure, PpPhysicalLossKind, ProviderModel, RecoveryPolicy,
     ReplicaId, ReplicaMember, ReplicaState, ReplicaView, RequestId, Role, SessionSource, Time, Timeline, VictimModel, WindowOutcome, WorkerRef,
 };
 use spotlab_core::{PolicyNote, RebalanceTransition};
@@ -89,11 +89,10 @@ use spotlab_core::workload::sources::{SessionFormSource, SessionRecord};
 use buffer::{Buffer, Payload, RecoveryMark, Status};
 use config::{Lifecycle, SloConfig};
 use ctx::{Action, DriverCtx};
-use detect::LossState;
 use instances::{EndKind, Inst, MemberKey, NewInst, Replica, Slots, Stage};
 use observe::{ActionRow, MigInfo, Observer};
 pub use pp_trace::{write_pp_trace, PP_TRACE_ENV};
-use runtime::{EndReport, ReplicaRuntime};
+use runtime::ReplicaRuntime;
 pub use runtime::{PpReload, PpReshardSpec, PpRoleSpec, PpShrinkSpec};
 
 /// `f64` ordered by `total_cmp` (schemas §0.1), for BTreeMap keys.
@@ -450,13 +449,6 @@ fn abort_reason(r: MigrationAbortReason) -> AbortReason {
     }
 }
 
-/// A kill processed at the current time, for step-5 dispatch.
-struct KillRec {
-    inst: InstanceId,
-    failures: Vec<FailedInfo>,
-    lead_zero: bool,
-}
-
 /// The driver.
 pub struct Driver {
     pub(crate) p: DriverParams,
@@ -530,8 +522,10 @@ pub struct Driver {
     pub(crate) rt: ReplicaRuntime,
     /// Rebalance-owned intervals `[PrespinStarted, end)` per replacement (`None` = still owned).
     pub(crate) owned: BTreeMap<InstanceId, Vec<(Time, Option<Time>)>>,
-    /// Losses and their detection (arch §8.9).
-    pub(crate) loss: LossState,
+    /// Losses and their detection (spec §2(e), arch §8.9).
+    pub(crate) loss: loss::LossPipeline,
+    /// The driver side of settlement and detection.
+    pub(crate) settle: settle::Settlement,
 }
 
 /// `summary.fleet_mix` rebalance counter of a transition (`None`: not counted).
@@ -633,7 +627,8 @@ impl Driver {
             rebalance_counts: BTreeMap::new(),
             rt: ReplicaRuntime::default(),
             owned: BTreeMap::new(),
-            loss: LossState::default(),
+            loss: loss::LossPipeline::default(),
+            settle: settle::Settlement::default(),
         };
         d.wants_drained = d.policy.as_ref().is_some_and(|p| p.wants_drained());
         if d.p.avail_out.event_digest {
@@ -954,7 +949,7 @@ impl Driver {
         let p = &self.p;
         let full = p.t_end + self.refund_horizon();
         // A pending detection (arch §8.9) launches the replacement: the tail must reach it.
-        let kill_pending = self.ext.values().any(|e| matches!(e, Ext::Kill(_))) || self.loss_pending();
+        let kill_pending = self.ext.values().any(|e| matches!(e, Ext::Kill(_))) || self.loss.has_pending();
         let env_in_tail = self.env.peek_time().is_some_and(|t| t < full);
         let base = if self.skip_idle_tail && !kill_pending && !env_in_tail {
             p.t_end
@@ -1318,13 +1313,12 @@ impl Driver {
                 .idx(&id)
                 .ok_or_else(|| format!("failure of unknown request {id}"))?;
             let inst = f.worker.and_then(|w| self.worker_instance(w));
-            // A replica-keyed role's failure is held under its execution's loss.
             let role = f
                 .worker
                 .and_then(|w| self.rt.worker_to_exec.get(&w).map(|a| a.role))
-                .or_else(|| self.p.roles.iter().find(|r| r.il_pool == f.pool).map(|r| r.role))
-                .filter(|&r| self.replica_api(r));
-            if role.is_some() && !self.loss_accept_failure(i, f.request.submission_attempt) {
+                .or_else(|| self.p.roles.iter().find(|r| r.il_pool == f.pool).map(|r| r.role));
+            let replica_role = role.filter(|&r| self.replica_api(r));
+            if replica_role.is_some() && !self.loss_accept_failure(i, f.request.submission_attempt) {
                 continue;
             }
             let r = &mut self.buf.reqs[i];
@@ -1350,15 +1344,21 @@ impl Driver {
             }
             self.obs.maybe_held.insert(i);
             self.tr(|| format!("failed:{id}"));
-            if let Some(role) = role {
-                self.loss_hold_failure(role, f.worker, i, reason, f.time);
+            let lost = loss::LostAttempt {
+                req_idx: i,
+                id: RequestId(id.clone()),
+                attempt: self.buf.reqs[i].attempts,
+                worker: f.worker,
+                reason,
+                failed_at: f.time,
+            };
+            // A kill's failures belong to its loss; a request-only failure is reported now.
+            let Some(lost) = self.loss_file_failure(lost) else { continue };
+            if let Some(role) = replica_role {
+                let key = f.worker.and_then(|w| self.rt.worker_to_exec.get(&w)).map(|a| a.key);
+                self.settle.request_failures.push((role, key, lost));
                 continue;
             }
-            self.buf.reqs[i].recovery.push(RecoveryMark {
-                t: f.time,
-                kind: "failed",
-                instance: inst,
-            });
             out.push(FailedInfo {
                 id: RequestId(id),
                 instance: inst,
@@ -1476,15 +1476,20 @@ impl Driver {
     }
 
     /// Ends an instance (provider kill or user terminate): invalidates what it serves, records
-    /// the end, frees its slot. Returns the failures of its kill (see [`EndReport`]).
-    fn end_instance(&mut self, id: InstanceId, kind: EndKind) -> Result<EndReport, String> {
+    /// the end, frees its slot. The loss settles into a cause at the next settlement.
+    fn end_instance(&mut self, id: InstanceId, kind: EndKind) -> Result<(), String> {
         self.end_instance_as(id, kind, false)
     }
 
     /// [`Self::end_instance`]; with `defer`, its serving workers die in place until their
     /// detection (arch §8.9).
-    fn end_instance_as(&mut self, id: InstanceId, kind: EndKind, defer: bool) -> Result<EndReport, String> {
-        let report = self.rt_end_instance(id, kind, defer)?;
+    fn end_instance_as(&mut self, id: InstanceId, kind: EndKind, defer: bool) -> Result<(), String> {
+        let loss_kind = match kind {
+            EndKind::ProviderKill => PpPhysicalLossKind::ProviderKill,
+            EndKind::UserTerminate => PpPhysicalLossKind::UserTerminate,
+        };
+        self.rt_note_victim(id, loss_kind, defer);
+        self.rt_end_instance(id, kind, defer)?;
         let now = self.now;
         let (pool, ns, slot, age, cause) = {
             let i = self.insts.get_mut(&id).unwrap();
@@ -1499,15 +1504,7 @@ impl Driver {
         };
         self.event(k, Some(id), ev, json!({ "age_s": age }));
         self.tr(|| format!("{k}:{}", id.0));
-        Ok(report)
-    }
-
-    /// A kill's failures as `on_kill` reports them: the instance-keyed reports, or the
-    /// replica-keyed held attempts.
-    fn kill_failures(r: EndReport) -> Vec<FailedInfo> {
-        let mut f = r.reported;
-        f.extend(r.held);
-        f
+        Ok(())
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1515,9 +1512,9 @@ impl Driver {
 
     pub(crate) fn process_external(&mut self, t: Time) -> Result<(), String> {
         self.rt.collecting = true;
-        // Phase 1 (arch §8.9): deferred kill notices due at t, by instance id (detections run
-        // before deadline kills).
-        let mut kills: Vec<KillRec> = self.loss_kill_notices_due(t)?;
+        // Phase 1 (spec §3.1): detections due at t, in (detect_at, cause) order, before
+        // deadline kills: dead deferred workers leave the router.
+        self.rt_detect_due(t, false)?;
         // Phase 2a: deadline kills at t (scheduled by notices), sorted by instance id.
         while let Some((k, _)) = self.ext.first_key_value() {
             if k.0 .0 > t || k.1 != C_KILL {
@@ -1526,8 +1523,7 @@ impl Driver {
             let (_, e) = self.ext.pop_first().unwrap();
             let Ext::Kill(id) = e else { unreachable!() };
             if self.insts[&id].alive() {
-                let failures = Self::kill_failures(self.end_instance(id, EndKind::ProviderKill)?);
-                kills.push(KillRec { inst: id, failures, lead_zero: false });
+                self.end_instance(id, EndKind::ProviderKill)?;
             }
         }
         // Phase 2b: pool events at t in event_id order, two phases each.
@@ -1538,9 +1534,9 @@ impl Driver {
         evs.sort_by_key(|e| e.id);
         let mut noticed: Vec<InstanceId> = Vec::new();
         for ev in evs {
-            self.pool_event(ev, t, &mut noticed, &mut kills)?;
+            self.pool_event(ev, t, &mut noticed)?;
         }
-        self.loss_finish();
+        self.rt_settle_losses();
         self.rt.collecting = false;
         // Phase 3: notice drains and re-routes.
         noticed.sort();
@@ -1552,19 +1548,7 @@ impl Driver {
         }
         // Phase 4: ready / join stages (+ on_ready).
         self.process_stages(t)?;
-        // Phase 5: on_kill (+ on_failed per kill), detections, then on_notice.
-        kills.sort_by_key(|k| k.inst);
-        for k in kills {
-            let ids: Vec<RequestId> = k.failures.iter().map(|f| f.id.clone()).collect();
-            let (inst, lz) = (k.inst, k.lead_zero);
-            self.tr(|| format!("on_kill:{}", inst.0));
-            self.dispatch(Some(inst), |p, c| p.on_kill(c, inst, &ids, lz))?;
-            if !k.failures.is_empty() && self.kill_reports_failures(inst) {
-                let f = k.failures;
-                self.tr(|| format!("on_failed:{}", f.len()));
-                self.dispatch(Some(inst), |p, c| p.on_failed(c, &f))?;
-            }
-        }
+        // Phase 5a: detected losses (on_kill, on_failed, on_pp_failure), then on_notice.
         self.loss_dispatch()?;
         for id in noticed {
             let i = &self.insts[&id];
@@ -1610,7 +1594,6 @@ impl Driver {
         ev: PoolEvent,
         t: Time,
         noticed: &mut Vec<InstanceId>,
-        kills: &mut Vec<KillRec>,
     ) -> Result<(), String> {
         self.consumed_pool_events += 1;
         let window = self.avail.on_event(&ev);
@@ -1696,14 +1679,8 @@ impl Driver {
         for v in zero {
             // With a detection delay (arch §8.9): the instance ends now, its workers die in
             // place, and on_kill waits for the detection.
-            if self.defers_kill(v) {
-                let mut r = self.end_instance_as(v, EndKind::ProviderKill, true)?;
-                let dead = std::mem::take(&mut r.dead);
-                self.loss_defer_kill(v, Self::kill_failures(r), dead);
-                continue;
-            }
-            let failures = Self::kill_failures(self.end_instance(v, EndKind::ProviderKill)?);
-            kills.push(KillRec { inst: v, failures, lead_zero: true });
+            let defer = self.defers_kill(v);
+            self.end_instance_as(v, EndKind::ProviderKill, defer)?;
         }
         Ok(())
     }
@@ -2268,13 +2245,13 @@ impl Driver {
                 ..Default::default()
             });
         }
-        let failures = self.apply(actions, subject)?;
-        if !failures.is_empty() {
-            self.tr(|| format!("on_failed:{}", failures.len()));
-            self.dispatch_dyn(subject, &mut |p, c| p.on_failed(c, &failures))?;
-        }
+        self.apply(actions, subject)?;
         if !self.rt.collecting {
-            self.loss_finish();
+            // Spec §3.1 Phase 5: a kill or terminate settles now; instance-keyed roles hear
+            // its failures at once (replica-keyed roles at the next detection phase).
+            self.rt_settle_losses();
+            self.rt_detect_due(self.now, true)?;
+            self.dispatch_detected(true)?;
             self.pp_dispatch_actions()?;
         }
         // IL patch 8: refusals (and kill reports' migration aborts) at the same t.
@@ -2436,21 +2413,17 @@ impl Driver {
         &mut self,
         actions: Vec<Action>,
         subject: Option<InstanceId>,
-    ) -> Result<Vec<FailedInfo>, String> {
-        let mut failures = Vec::new();
+    ) -> Result<(), String> {
         let now = self.now;
         for a in actions {
             match a {
                 Action::Drain(id) => self.legacy_drain(id)?,
-                Action::KillWorkers(id) => failures.extend(self.legacy_kill_workers(id)?),
+                Action::KillWorkers(id) => self.legacy_kill_workers(id)?,
                 Action::Terminate(id) => {
                     if !self.insts[&id].alive() {
                         continue;
                     }
-                    let report = self.end_instance(id, EndKind::UserTerminate)?;
-                    if self.kill_reports_failures(id) {
-                        failures.extend(Self::kill_failures(report));
-                    }
+                    self.end_instance(id, EndKind::UserTerminate)?;
                 }
                 Action::Launch(l) => self.legacy_launch(l, subject)?,
                 Action::ReconfigurePp(id, plan) => {
@@ -2539,7 +2512,7 @@ impl Driver {
                 }
             }
         }
-        Ok(failures)
+        Ok(())
     }
 }
 

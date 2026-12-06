@@ -1412,7 +1412,7 @@ impl Driver {
             }
             self.rt_invalidate(key, None)?;
             let successor = self.replica(key).key();
-            self.loss_finish();
+            self.rt_settle_losses();
             if let Some(att) = self.rt.worker_to_exec.values().rev().find(|s| s.key == key).cloned() {
                 self.dispatch_replica_drained(successor, &att.members)?;
             }
@@ -1445,34 +1445,17 @@ impl Driver {
 
     /// The physical end of `id` (kill or terminate): every execution it serves or sources is
     /// invalidated (with `defer`, its serving workers die in place until detection), and its
-    /// own and sourced flows are cancelled. Returns the request failures the kill reports
-    /// gave instance-keyed roles, and those it holds for replica-keyed roles.
-    pub(super) fn rt_end_instance(&mut self, id: InstanceId, kind: EndKind, defer: bool) -> Result<EndReport, String> {
-        let cause = match kind {
-            EndKind::ProviderKill => {
-                PpPhysicalLoss { instance: id, event: self.insts[&id].cause_event_id, kind: PpPhysicalLossKind::ProviderKill }
-            }
-            EndKind::UserTerminate => PpPhysicalLoss { instance: id, event: None, kind: PpPhysicalLossKind::UserTerminate },
-        };
+    /// own and sourced flows are cancelled. The victim joins every loss it caused (the
+    /// settlement makes them one cause).
+    pub(super) fn rt_end_instance(&mut self, id: InstanceId, _kind: EndKind, defer: bool) -> Result<(), String> {
         let owners = self.rt_execution_owners(id);
         if self.rt.reserved(id).iter().any(|k| !owners.contains(&k.execution)) {
             self.rt_vacate(id);
         }
-        let mut report = EndReport::default();
         for key in owners {
-            report.reported.extend(self.rt_invalidate_as(key, None, defer)?);
-            let Some(role) = self.loss.losses.get(&key).map(|l| l.role) else { continue };
-            let (replica_api, pool) = (self.replica_api(role), self.role_spec(role).unwrap().il_pool);
-            if let Some(loss) = self.loss.losses.get_mut(&key) {
-                loss.victims.insert(cause.clone());
-                if !replica_api {
-                    report.dead.extend(loss.dead.take().map(|w| (pool, w)));
-                }
-                let attempts = loss.attempts.clone();
-                report.held.extend(attempts.iter().map(|&(i, _)| {
-                    let r = &self.buf.reqs[i];
-                    FailedInfo { id: r.id.clone(), instance: r.instance, reason: FailKind::WorkerKilled, t: self.now }
-                }));
+            self.rt_invalidate_as(key, None, defer)?;
+            if let Some(loss) = self.settle.open.get_mut(&key) {
+                loss.victims.insert(id);
             }
         }
         self.cancel_load(id)?;
@@ -1480,9 +1463,7 @@ impl Driver {
         if let Some(node) = self.insts[&id].node {
             self.engine.end_pp_node(node)?;
         }
-        report.held.sort_by(|a, b| a.id.cmp(&b.id));
-        report.held.dedup_by(|a, b| a.id == b.id);
-        Ok(report)
+        Ok(())
     }
 
     /// A driver flow ended: it no longer counts against its donor.
@@ -1512,12 +1493,10 @@ impl Driver {
     }
 
     /// A policy `kill_workers(id)`: every execution on `id` retires; the instance stays up.
-    /// Returns the failures reported to instance-keyed roles.
-    pub(super) fn rt_kill_workers(&mut self, id: InstanceId) -> Result<Vec<FailedInfo>, String> {
+    pub(super) fn rt_kill_workers(&mut self, id: InstanceId) -> Result<(), String> {
         let keys = self.rt_execs_on(id);
-        let mut failures = Vec::new();
         for key in &keys {
-            failures.extend(self.rt_invalidate(*key, Some(PpRetirement::PolicyKillWorkers))?);
+            self.rt_invalidate(*key, Some(PpRetirement::PolicyKillWorkers))?;
         }
         let now = self.now;
         let i = self.insts.get_mut(&id).unwrap();
@@ -1526,7 +1505,7 @@ impl Driver {
         let ev = i.cause_event_id;
         self.event("kill_workers", Some(id), ev, json!({ "workers": keys.len() }));
         self.tr(|| format!("kill_workers:{}", id.0));
-        Ok(failures)
+        Ok(())
     }
 
     /// Whether `id`'s provider kill came with no notice lead.
@@ -1534,22 +1513,24 @@ impl Driver {
         self.insts[&id].noticed.is_some_and(|(at, deadline)| deadline <= at)
     }
 
-    pub(super) fn rt_invalidate(&mut self, key: ExecutionKey, retirement: Option<PpRetirement>) -> Result<Vec<FailedInfo>, String> {
+    pub(super) fn rt_invalidate(&mut self, key: ExecutionKey, retirement: Option<PpRetirement>) -> Result<(), String> {
         self.rt_invalidate_as(key, retirement, false)
     }
 
     /// Ends execution `key` (its successor generation becomes current); with `defer`, the
     /// serving worker dies in place (`Engine::kill_worker_deferred`) until the loss is detected
-    /// (arch §8.9). Returns failures the kill report gave an instance-keyed role.
+    /// (arch §8.9). Its kill reports are collected under its open loss.
     pub(super) fn rt_invalidate_as(
         &mut self,
         key: ExecutionKey,
         retirement: Option<PpRetirement>,
         defer: bool,
-    ) -> Result<Vec<FailedInfo>, String> {
-        if !self.rt_current(key) || self.loss.losses.contains_key(&key) {
-            return Ok(Vec::new());
+    ) -> Result<(), String> {
+        if !self.rt_current(key) || self.settle.open.contains_key(&key) {
+            return Ok(());
         }
+        let prev_state = self.replica(key).state;
+        let prev_slots = self.pp_view(key.replica).map(|v| v.slots).unwrap_or_default();
         let r = self.replica_mut(key);
         let (role, worker, authorized) = (r.role, r.worker.take(), r.authorized);
         r.authorized = false;
@@ -1568,7 +1549,7 @@ impl Driver {
         }
         // Keep reverse lookups until both physical phases finish. Kill reports
         // arrive synchronously and are collected under the old execution.
-        self.loss_open(key, successor, role, worker, members.clone(), retirement, was_serving);
+        self.loss_open(key, successor, role, worker, members.clone(), retirement, was_serving, prev_state, prev_slots);
         for id in members.into_iter().flatten() {
             // A packed instance's other replicas keep loading.
             if self.rt.member_to_execs.get(&id).is_none_or(|s| s.iter().all(|&k| k == key || !self.rt_current(k))) {
@@ -1591,7 +1572,6 @@ impl Driver {
                 self.insts.get_mut(&id).unwrap().set_state(self.now, LifecycleState::WorkersKilled);
             }
         }
-        let mut failures = Vec::new();
         if let Some(worker) = worker.filter(|&w| self.engine.worker_state(w).is_some()) {
             let pool = self.role_spec(role).unwrap().il_pool;
             if defer {
@@ -1599,13 +1579,16 @@ impl Driver {
             } else {
                 self.engine.kill_worker(pool, worker)?;
             }
-            failures = self.drain_kill_reports(1)?;
+            let reported = self.drain_kill_reports(1)?;
+            if !reported.is_empty() {
+                return Err(format!("kill of worker {worker}: failures outside its loss"));
+            }
             if self.engine.worker_dead(worker) {
                 self.obs.on_killed(worker.0, self.now);
-                self.loss.losses.get_mut(&key).unwrap().dead = Some(worker);
+                self.settle.open.get_mut(&key).unwrap().dead = Some(worker);
             }
         }
-        Ok(failures)
+        Ok(())
     }
 
     /// After loss collection: releases the failed executions' installations and re-reserves
@@ -1690,13 +1673,4 @@ impl Driver {
         let roles = self.pp_roles();
         self.rt.events.iter().filter(|e| roles.contains(&e.role)).collect()
     }
-}
-
-/// What a physical end reported: failures of instance-keyed roles' kill reports, failures held
-/// for replica-keyed roles' losses, and instance-keyed workers left dead for detection.
-#[derive(Default)]
-pub(super) struct EndReport {
-    pub reported: Vec<FailedInfo>,
-    pub held: Vec<FailedInfo>,
-    pub dead: Vec<(PoolId, WorkerId)>,
 }
