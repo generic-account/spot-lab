@@ -210,6 +210,13 @@ impl Flows {
         self.in_flight.contains_key(id)
     }
 
+    /// SPOTLAB: PP package 4 (review). Whether [`Self::try_submit_capped`]
+    /// would refuse `id` for `owner` as a duplicate (in flight, or completed
+    /// and uncollected).
+    pub fn id_taken(&self, id: &str, owner: Owner) -> bool {
+        self.in_flight.contains_key(id) || self.completed.get(&owner).is_some_and(|s| s.contains(id))
+    }
+
     pub fn now(&self) -> f64 {
         self.now
     }
@@ -1192,6 +1199,346 @@ impl Flows {
             }
         }
         out
+    }
+
+    /// SPOTLAB: PP package 4. Seconds a group of legs entering together
+    /// would take with no other flow on the network: max-min shares among
+    /// the group's own legs only, on the edges' capacities now and each
+    /// leg's cap, legs leaving as they finish. Each leg pays its own latency
+    /// first while holding its share (as [`Self::recompute_rates`] does), so
+    /// the group's end is the last leg's, never more than the group takes on
+    /// the network with nothing else there (review: adding the largest
+    /// latency to a simultaneous start overstated it). The grouped analogue
+    /// of a single flow's `alone_s` ([`FlowStat::alone_s`]): a logical
+    /// transfer's legs sharing an edge are not contention.
+    pub fn group_alone_s(&self, legs: &[PendingFlow]) -> f64 {
+        let lat = |k: usize| legs[k].latency.max(0.0);
+        let mut left: Vec<(usize, f64)> = legs
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.bytes > DONE_EPSILON_BYTES)
+            .map(|(k, l)| (k, l.bytes))
+            .collect();
+        let mut t = 0.0;
+        while !left.is_empty() {
+            let rate = self.group_rates(legs, &left);
+            // Next event: a latency paid, or a moving leg done.
+            let mut dt = f64::INFINITY;
+            for &(k, b) in &left {
+                let step = if t < lat(k) {
+                    lat(k) - t
+                } else {
+                    match rate.get(&k) {
+                        Some(&r) if r.is_infinite() => 0.0,
+                        Some(&r) if r > 0.0 => b / r,
+                        _ => f64::INFINITY,
+                    }
+                };
+                dt = dt.min(step);
+            }
+            if !dt.is_finite() {
+                return f64::INFINITY;
+            }
+            for (k, b) in left.iter_mut() {
+                if t >= lat(*k) {
+                    let r = rate.get(k).copied().unwrap_or(0.0);
+                    *b = if r.is_infinite() { 0.0 } else { *b - r * dt };
+                }
+            }
+            t += dt;
+            left.retain(|&(k, b)| t < lat(k) || b > DONE_EPSILON_BYTES.max(1e-9 * legs[k].bytes));
+        }
+        t
+    }
+
+    /// Max-min rates of the group's legs `left` among themselves (latency
+    /// payers included: they hold their shares), on the edges' capacities
+    /// and each leg's cap. Unbounded legs get `INFINITY`.
+    fn group_rates(&self, legs: &[PendingFlow], left: &[(usize, f64)]) -> HashMap<usize, f64> {
+        let mut rate: HashMap<usize, f64> = left.iter().map(|&(k, _)| (k, 0.0)).collect();
+        let mut cap_left: HashMap<EdgeId, f64> = HashMap::new();
+        for &(k, _) in left {
+            for &e in &legs[k].path {
+                cap_left.entry(e).or_insert(self.edges[e].capacity);
+            }
+        }
+        let mut active: Vec<usize> = left.iter().map(|&(k, _)| k).collect();
+        while !active.is_empty() {
+            let mut share = f64::INFINITY;
+            for (&e, &c) in &cap_left {
+                let n = active.iter().filter(|&&k| legs[k].path.contains(&e)).count();
+                if n > 0 {
+                    share = share.min(c / n as f64);
+                }
+            }
+            for &k in &active {
+                if let Some(c) = legs[k].cap {
+                    share = share.min(c - rate[&k]);
+                }
+            }
+            if !share.is_finite() {
+                for &k in &active {
+                    rate.insert(k, f64::INFINITY);
+                }
+                break;
+            }
+            for &k in &active {
+                *rate.get_mut(&k).expect("leg") += share;
+                for e in &legs[k].path {
+                    *cap_left.get_mut(e).expect("edge") -= share;
+                }
+            }
+            active.retain(|&k| {
+                let capped = legs[k].cap.is_some_and(|c| rate[&k] >= c * (1.0 - 1e-12));
+                let saturated = legs[k]
+                    .path
+                    .iter()
+                    .any(|e| cap_left[e] <= 1e-12 * self.edges[*e].capacity.max(1.0));
+                !(capped || saturated)
+            });
+        }
+        rate
+    }
+
+    /// SPOTLAB: PP package 4. [`Self::project_admission_at`] of *grouped*
+    /// transfers: a logical transfer made of several legs (a PP KV transfer,
+    /// one leg per node pair) takes one slot, all its legs enter together,
+    /// and the slot frees when its last leg completes. `pending` holds the
+    /// groups in queue order, each a list of legs; `active(id)` names the
+    /// group key of an in-flight transfer holding a slot (`None`: not one).
+    /// Returns per group: `enter` and `flowing` of its earliest leg, and the
+    /// completion (`end`) of its last leg. With one leg per group and one
+    /// in-flight flow per key this is [`Self::project_admission_at`].
+    /// With bucket events enabled each leg takes one slot (labeled
+    /// approximation: buckets are a test-only mode).
+    pub fn project_group_admission_at(
+        &self,
+        at: f64,
+        active: &dyn Fn(&str) -> Option<u64>,
+        slots: usize,
+        pending: &[Vec<PendingFlow>],
+    ) -> Vec<Admitted> {
+        let flat: Vec<PendingFlow> = pending.iter().flatten().cloned().collect();
+        let group_of: Vec<usize> = pending
+            .iter()
+            .enumerate()
+            .flat_map(|(g, legs)| std::iter::repeat(g).take(legs.len()))
+            .collect();
+        let none = Admitted {
+            enter: f64::INFINITY,
+            flowing: f64::INFINITY,
+            latency_left: 0.0,
+            end: f64::INFINITY,
+        };
+        let fold = |legs: Vec<Admitted>| -> Vec<Admitted> {
+            let mut out = vec![none; pending.len()];
+            let mut seen = vec![false; pending.len()];
+            for (k, a) in legs.into_iter().enumerate() {
+                let g = group_of[k];
+                let o = &mut out[g];
+                if !seen[g] {
+                    *o = a;
+                    seen[g] = true;
+                    continue;
+                }
+                o.enter = o.enter.min(a.enter);
+                if a.flowing < o.flowing {
+                    o.flowing = a.flowing;
+                    o.latency_left = a.latency_left;
+                }
+                o.end = o.end.max(a.end);
+            }
+            out
+        };
+        // A group with no legs (a zero-byte transfer) completes as it
+        // enters: in queue order, once a slot is free (review), holding none.
+        let entered_empty = |mut out: Vec<Admitted>, at: &[Option<f64>]| {
+            for (o, t) in out.iter_mut().zip(at) {
+                if let Some(t) = *t {
+                    *o = Admitted { enter: t, flowing: t, latency_left: 0.0, end: t };
+                }
+            }
+            out
+        };
+        if self.bucket_mode {
+            // Labeled approximation (test-only mode): an empty group enters now.
+            let legs = self.project_bucket_admission(at, &|id| active(id).is_some(), slots, &flat);
+            let t = self.now.max(at);
+            let empty: Vec<Option<f64>> = pending.iter().map(|g| g.is_empty().then_some(t)).collect();
+            return entered_empty(fold(legs), &empty);
+        }
+        let n = flat.len();
+        let groups = pending.len();
+        let slots = slots.max(1);
+        let seeds: Vec<&[EdgeId]> = flat.iter().map(|p| p.path.as_slice()).collect();
+        let mut pr = self.projection(&seeds, &|id, _| active(id).is_some());
+        self.proj_until(&mut pr, self.now, at);
+        let mut out = vec![none; n];
+        // Slots held by in-flight groups: legs left per key.
+        let mut held_keys: HashMap<u64, usize> = HashMap::new();
+        for f in pr.fl.iter().filter(|f| f.own) {
+            if let Some(k) = active(&f.id) {
+                *held_keys.entry(k).or_default() += 1;
+            }
+        }
+        let mut held = held_keys.len();
+        let mut empty_at: Vec<Option<f64>> = vec![None; groups];
+        let mut legs_left: Vec<usize> = pending.iter().map(Vec::len).collect();
+        let mut g = 0;
+        let mut k0 = 0; // first leg of group g in `flat`
+        let mut ended = 0;
+        let mut t = self.now.max(at);
+        while ended < n || g < groups {
+            while g < groups && held < slots {
+                for q in k0..k0 + pending[g].len() {
+                    let p = &flat[q];
+                    let path: Vec<EdgeId> = p.path.iter().map(|&e| pr.map[e]).collect();
+                    let alone_rate = path
+                        .iter()
+                        .map(|&e| pr.edges[e].capacity)
+                        .chain(p.cap)
+                        .fold(f64::INFINITY, f64::min);
+                    let f = ProjFlow {
+                        id: format!("{VIRTUAL_ID}{q:08}"),
+                        path,
+                        cap: p.cap,
+                        class: p.class,
+                        deadline: p.deadline,
+                        latency: p.latency.max(0.0),
+                        bytes: p.bytes.max(0.0),
+                        own: false,
+                        alone_rate,
+                        pending: Some(q),
+                    };
+                    let pos = self.fill_pos(&pr.fl, &f);
+                    pr.fl.insert(pos, f);
+                    out[q].enter = t;
+                }
+                if pending[g].is_empty() {
+                    empty_at[g] = Some(t);
+                } else {
+                    held += 1;
+                }
+                k0 += pending[g].len();
+                g += 1;
+            }
+            let rates = self.proj_rates(&pr);
+            for (f, &r) in pr.fl.iter().zip(&rates) {
+                if let Some(i) = f.pending {
+                    if out[i].flowing == f64::INFINITY && (r > 0.0 || f.bytes <= DONE_EPSILON_BYTES) {
+                        out[i].flowing = t;
+                        out[i].latency_left = f.latency;
+                    }
+                }
+            }
+            match proj_step(&mut pr.fl, &rates, t) {
+                Some((dt, done)) => {
+                    t += dt;
+                    for f in done {
+                        if f.own {
+                            if let Some(k) = active(&f.id) {
+                                if let Some(c) = held_keys.get_mut(&k) {
+                                    *c -= 1;
+                                    if *c == 0 {
+                                        held_keys.remove(&k);
+                                        held -= 1;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(i) = f.pending {
+                            if out[i].flowing == f64::INFINITY {
+                                out[i].flowing = t;
+                            }
+                            out[i].end = t;
+                            ended += 1;
+                            let gi = group_of[i];
+                            legs_left[gi] -= 1;
+                            if legs_left[gi] == 0 {
+                                held -= 1;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    // Nothing completes: everything left runs uncontended,
+                    // the remaining groups entering in order as slots free.
+                    let mut free: Vec<f64> = held_keys
+                        .keys()
+                        .map(|&k| {
+                            pr.fl
+                                .iter()
+                                .filter(|f| f.own && active(&f.id) == Some(k))
+                                .map(|f| t + f.alone_s())
+                                .fold(t, f64::max)
+                        })
+                        .collect();
+                    let mut admitted_end: HashMap<usize, f64> = HashMap::new();
+                    for f in pr.fl.iter() {
+                        if let Some(i) = f.pending {
+                            if out[i].flowing == f64::INFINITY {
+                                out[i].flowing = t;
+                                out[i].latency_left = f.latency;
+                            }
+                            out[i].end = t + f.alone_s();
+                            let e = admitted_end.entry(group_of[i]).or_insert(t);
+                            *e = e.max(out[i].end);
+                        }
+                    }
+                    free.extend(admitted_end.values().copied());
+                    free.extend(std::iter::repeat(t).take(slots.saturating_sub(held)));
+                    let mut q = k0;
+                    for (gi, legs) in pending.iter().enumerate().skip(g) {
+                        free.sort_by(f64::total_cmp);
+                        let enter = if free.is_empty() { t } else { free.remove(0) };
+                        if legs.is_empty() {
+                            empty_at[gi] = Some(enter);
+                        }
+                        let mut last = enter;
+                        for p in legs {
+                            let alone_rate = p
+                                .path
+                                .iter()
+                                .map(|&e| self.edges[e].capacity)
+                                .chain(p.cap)
+                                .fold(f64::INFINITY, f64::min);
+                            let secs = if p.bytes <= DONE_EPSILON_BYTES || alone_rate == f64::INFINITY {
+                                0.0
+                            } else if alone_rate > 0.0 {
+                                p.bytes / alone_rate
+                            } else {
+                                f64::INFINITY
+                            };
+                            out[q] = Admitted {
+                                enter,
+                                flowing: enter,
+                                latency_left: p.latency.max(0.0),
+                                end: enter + p.latency.max(0.0) + secs,
+                            };
+                            last = last.max(out[q].end);
+                            q += 1;
+                        }
+                        free.push(last);
+                    }
+                    break;
+                }
+            }
+        }
+        entered_empty(fold(out), &empty_at)
+    }
+
+    /// SPOTLAB: PP package 4. Withdraw `id`'s queued completion for
+    /// `owner` (a leg of a grouped transfer, reported once at its last leg
+    /// instead). Returns whether it was queued.
+    pub fn take_completion(&mut self, owner: Owner, id: &str) -> bool {
+        let Some(set) = self.completed.get_mut(&owner) else {
+            return false;
+        };
+        let was = set.remove(id);
+        if set.is_empty() {
+            self.completed.remove(&owner);
+        }
+        was
     }
 
     /// The in-flight transfers (with bytes or latency left) brought to
@@ -3101,3 +3448,42 @@ mod tests {
 #[cfg(test)]
 #[path = "flows/bucket_tests.rs"]
 mod bucket_tests;
+
+#[cfg(test)]
+mod group_alone_tests {
+    use super::*;
+
+    /// Review: legs with different latencies. A (no latency) and B
+    /// (latency 10) share a 10 B/s edge, 100 B each; B holds its share while
+    /// paying latency, so both run at 5: A ends at 20, B has moved 50 by
+    /// then and ends alone at 25. The alone time is 25 (not 10 + 20 = 30),
+    /// equal to the allocator's own run, so an uncontended group's slowdown
+    /// is 1, never below.
+    #[test]
+    fn group_alone_time_pays_each_legs_latency_while_holding_its_share() {
+        let mut f = Flows::new();
+        let e = f.add_edge("e", 10.0);
+        let leg = |latency: f64| PendingFlow {
+            path: vec![e],
+            bytes: 100.0,
+            latency,
+            cap: None,
+            class: FlowClass::default(),
+            deadline: None,
+        };
+        let alone = f.group_alone_s(&[leg(0.0), leg(10.0)]);
+        assert!((alone - 25.0).abs() < 1e-9, "{alone}");
+        f.submit("a".into(), Owner::External, vec![e], 100, 0.0, 0.0);
+        f.submit("b".into(), Owner::External, vec![e], 100, 10.0, 0.0);
+        let mut ends = Vec::new();
+        let mut now = 0.0;
+        while let Some(d) = f.next_completion_delay() {
+            now += d;
+            for (_, id) in f.advance(now) {
+                ends.push((id, now));
+            }
+        }
+        assert_eq!(ends.len(), 2, "{ends:?}");
+        assert!((ends[1].1 - alone).abs() < 1e-9, "{ends:?}");
+    }
+}

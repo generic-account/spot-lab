@@ -11,7 +11,8 @@ pub use flows::{
     SharingPolicy,
 };
 pub use graph::{
-    promotion_id, promotion_request, Endpoint, ExternalEndpoint, MemoryGraph, NicSide, NodeNic,
+    kv_leg_id, layer_leg_plan, promotion_id, promotion_request, Endpoint, ExternalEndpoint, KvLeg,
+    KvTransferKind, KvTransferSpec, MemoryGraph, NicSide, NodeNic,
     Path, SharedMemoryGraph, Store, StoreId, Tier, WorkerId,
 };
 pub use manager::{

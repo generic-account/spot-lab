@@ -57,6 +57,8 @@ def adapt_spotlab(records: list[dict], spec: dict | None = None) -> list[dict]:
     * request: `request_id`, `arrival`, `token_times`, `ttft`, `itl`; optionally `prompt` and
       `output_target`.
     * meta (optional): `P`, `Q`, `budgets`.
+    * handoff (P/D runs with full outputs): per-leg hand-off bytes, compared by the P/D gate
+      (``gate_run.run_pd_case``); not part of pp_trace.v1, so dropped here.
 
     Fields the trace does not carry are taken from `spec` (the shared reference spec the gate
     driver wrote for both sides) and listed in `meta.missing_fields`, so a report shows what was
@@ -79,6 +81,7 @@ def adapt_spotlab(records: list[dict], spec: dict | None = None) -> list[dict]:
         if bad:
             raise ValueError(f"spotlab adapter: unmapped record types {sorted(map(str, bad))}")
         return records
+    records = [r for r in records if r.get("kind") != "handoff"]
     bad = {r.get("kind") for r in records if "type" not in r} - {"batch", "request", "meta"}
     if bad:
         raise ValueError(f"spotlab adapter: unmapped record kinds {sorted(map(str, bad))}; "

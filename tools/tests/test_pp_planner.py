@@ -314,10 +314,13 @@ policy = ["vllm_restart"]
 """
 
 
-def test_pd_with_pp_is_gated_at_the_planner(tmp_path):
-    """P/D with a PP role (here a PP2 prefill) is rejected by spotlab-run until package 4: the PP
-    shape is infeasible with a clear reason, so no unit is sized and no candidate is runnable. The
-    reduced-ratio increment rule itself stays covered by test_pd_increment_reduced_ratio_rule."""
+def test_pd_with_pp_prefill_is_sized_and_pp_decode_is_gated(tmp_path):
+    """PP package 4 (pp.md §6.7, §7): a PP2 prefill handing off to a PP1 decoder (NIXL) is a
+    feasible pair, sized in whole allocation units by the reduced-ratio rule (PP2 prefill one
+    replica per group, decode packed two TP4 replicas per p5.48xlarge, 1:2 -> one prefill group
+    and one decode VM: two and one physical instances, max_n bounded by both roles'
+    max_instances). A PP decode role (PP->PP hand-off) is not supported: its shape is infeasible
+    with a clear reason and the pair rule rejects it too."""
     pairs = 'pd_pairs = [{ prefill = { instance_type = "g6e.12xlarge" }, decode = { instance_type = "p5.48xlarge" } }]'
     p = pp_spec(tmp_path, PD_PP.format(), search_extra=f'variant = ["bf16"]\npd_ratio = ["1:2"]\n{pairs}')
     o = opts(tmp_path / "o")
@@ -325,12 +328,23 @@ def test_pd_with_pp_is_gated_at_the_planner(tmp_path):
     ctx = P.build_context(sp, o)
     shapes, _ = P.shape_table(sp, ctx)
     pre = [s for s in shapes if s.role == "prefill" and s.rc.is_pp]
-    assert pre and all(not s.feasible and "pp_pd_unsupported:package4" in s.result.reasons for s in pre)
-    assert SZ.sizing_units(sp, shapes) == []
-    # The pair rule rejects it too (defense in depth for any caller that skips the shape gate).
-    sh = pre[0]
-    dec = next(s for s in shapes if s.role == "decode")
-    assert "pp_pd_unsupported:package4" in check_pair(sh.rc, dec.rc, sh.result, dec.result)
+    assert pre and all(s.feasible and not any(r.startswith("pp_pd_unsupported") for r in s.result.reasons)
+                       for s in pre)
+    dec = next(s for s in shapes if s.role == "decode" and s.feasible)
+    assert check_pair(pre[0].rc, dec.rc, pre[0].result, dec.result) == []
+    units = SZ.sizing_units(sp, shapes)
+    assert len(units) == 1 and units[0].kind == "pd"
+    assert S3.pd_increment(pre[0].result.layout, dec.result.layout, "1:2") == (2, 1)
+    assert units[0].max_n == min(2 // 2, 1 // 1)
+    # A PP decode role is gated at the shape and the pair.
+    p2 = pp_spec(tmp_path, PD_PP.format().replace('[search.decode]\n', '[search.decode]\npp = [2]\n', 1)
+                 .replace('instance_types = ["p5.48xlarge"]', 'instance_types = ["g6e.12xlarge"]'),
+                 search_extra='variant = ["bf16"]\npd_ratio = ["1:2"]', name="pp_dec.toml")
+    sp2 = P.load_spec(p2, ROOT)
+    shapes2, _ = P.shape_table(sp2, P.build_context(sp2, o))
+    pdec = [s for s in shapes2 if s.role == "decode" and s.rc.is_pp]
+    assert pdec and all(not s.feasible and "pp_pd_unsupported:pp_decode" in s.result.reasons for s in pdec)
+    assert "pp_pd_unsupported:pp_decode" in check_pair(pre[0].rc, pdec[0].rc, pre[0].result, pdec[0].result)
 
 
 def test_aggregated_pp_headroom_sizes_whole_groups(tmp_path):
