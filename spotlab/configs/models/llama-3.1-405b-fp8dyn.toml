@@ -1,0 +1,47 @@
+# Llama-3.1-405B, pre-quantized FP8-DYNAMIC checkpoint (RedHatAI/Meta-Llama-3.1-405B-Instruct-FP8-dynamic;
+# llm-compressor scheme FP8_DYNAMIC: FP8 E4M3 weights with one BF16 scale per output channel on
+# disk, dynamic per-token FP8 activations, no KV scheme). Planner registry variant "fp8dyn" of
+# llama-3.1-405b, the same construction as llama-3.1-70b-fp8dyn.toml. FP8 is a sensitivity,
+# reported separately from BF16 (AGENTS.md). Timing: AISim coverage label llama3.1-405b-fp8
+# (Meta checkpoint config priced with gemm_quant_mode = fp8).
+# vLLM v0.32.0 resolves `--kv-cache-dtype auto` to the model dtype for this checkpoint (no KV
+# quant algo): KV stays BF16, 516,096 B/token as the BF16 model.
+#
+# Bytes (= resident bytes = bytes fetched at launch):
+#   quantized Linear layers (q, k, v, o, gate, up, down; 126 layers; lm_head is in the
+#   llm-compressor ignore list):
+#     126 x (2 x 16384^2 + 2 x 16384 x 1024 + 3 x 16384 x 53248) = 401,646,551,040 params x 1 B
+#   unquantized BF16: embed_tokens + lm_head (untied) 2 x 128,256 x 16,384 = 4,202,692,608 and
+#     RMSNorms 126 x 2 x 16384 + 16384 = 4,145,152 -> 4,206,837,760 params x 2 B
+#   per-output-channel weight scales (BF16): 126 x (16384 + 1024 + 1024 + 16384 + 2 x 53248 + 16384)
+#     = 19,869,696 values x 2 B = 39,739,392 B
+#   total 410,099,965,952 B (~410.1 GB, vs 811.7 GB for BF16).
+# max_seq_len 131072 as the BF16 model.
+
+name = "Llama-3.1-405B-FP8-dynamic"
+hidden_dim = 16384
+max_seq_len = 131072
+attention_precision = "bf16"
+
+[[weights]]
+precision = "fp8"
+active_params = 401646551040
+resident_params = 401646551040
+
+[[weights]]
+precision = "bf16"
+active_params = 4206837760
+resident_params = 4206837760
+
+[[weights]]
+precision = "bf16"      # per-output-channel weight scales
+active_params = 19869696
+resident_params = 19869696
+
+[[layers]]
+kind = "attention"
+count = 126
+heads = 128
+head_dim = 128
+kv_heads = 8
+kv_precision = "bf16"

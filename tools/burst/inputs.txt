@@ -42,6 +42,16 @@ timing/specs/df71c99e4f51e042.bin                      # Llama-3.1-405B BF16, H1
 timing/specs/f1f18715950317c3.bin                      # Qwen3-235B-A22B BF16, L40S TP1
 timing/specs/7c35b25df5dca485.bin                      # Qwen3-235B-A22B BF16, RTX PRO 6000 TP1
 timing/specs/ad82e24cd535e5b9.bin                      # Qwen3-235B-A22B BF16, H100 TP1
+# Big-model PP shapes, one 8-GPU stage per instance (docs/design/pp-big-models.md).
+timing/specs/680ea030659e09ac.bin                      # Llama-3.1-405B BF16, H100 TP8 (p5 PP stage)
+timing/specs/99153baa45227834.bin                      # Llama-3.1-405B BF16, L40S TP8 (g6e.48xlarge PP stage)
+timing/specs/04d2745832d1221d.bin                      # Llama-3.1-405B BF16, RTX PRO 6000 TP8 (g7e.48xlarge PP stage)
+timing/specs/6c2198084155443d.bin                      # Llama-3.1-405B FP8 (dynamic), L40S TP8 (PP stage)
+timing/specs/fbddb818f8a72dc3.bin                      # Llama-3.1-405B FP8 (dynamic), H100 TP8 (legacy tuple; p5 PP stage)
+timing/specs/48b73303e2b72747.bin                      # Qwen3-235B-A22B BF16, H100 TP8 EP8 (PP stage; legacy PP1 baseline)
+timing/specs/45074947c5fe3399.bin                      # Qwen3-235B-A22B BF16, H100 TP8 EP1 (PP stage; legacy PP1 baseline)
+timing/specs/5f9dd9f780c42262.bin                      # Qwen3-235B-A22B BF16, L40S TP8 EP8
+timing/specs/edb8aef595fcb983.bin                      # Qwen3-235B-A22B BF16, L40S TP8 EP1
 # The other aliases pp_coverage.json advertises (FP8 sensitivity and survey tuples; no planner
 # registry entry yet). Listed so the staged coverage never names a spec the dataset lacks.
 timing/specs/88e916e678275c95.bin                      # Llama-3.1-70B FP8 (dynamic), L40S TP1
