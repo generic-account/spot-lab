@@ -434,11 +434,9 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
             pl = cand.results[r].pp
             if pl is None:
                 raise PlanError(f"{cand.key} {r}: configured PP role without a resolved stage layout")
-            table = pl.table()
-            # pp_shrink_restart alone reads the prevalidated narrower layouts (pp.md §6.5).
-            if cand.table.get("policy") in SHRINK_POLICIES and pl.shrinks:
-                table["shrink"] = pl.shrink_tables()
-            roles.setdefault(r, {})["pp"] = table
+            # pp_shrink_restart alone reads the prevalidated narrower layouts (pp.md §6.5); the
+            # candidate id hashes the same table (`candidates._id_table`).
+            roles.setdefault(r, {})["pp"] = pl.run_table(cand.table.get("policy") in SHRINK_POLICIES)
     if roles:
         cfg["roles"] = roles
     return cfg

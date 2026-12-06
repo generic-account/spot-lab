@@ -70,12 +70,18 @@ struct Track {
     grace_armed: bool,
     retry_armed: bool,
     restoring: bool,
+    /// Generation whose stop the driver has reported (`on_pp_failure` at detection, or
+    /// `on_replica_drained`). An orphaned replica is acted on only once its stop is reported:
+    /// a physical loss orphans it at the kill, `pp_detect_s` before the controller may know.
+    detected: Option<u64>,
 }
 
 pub struct PpShrinkRestart {
     replace_at: ReplaceAt,
     params: ShrinkParams,
     legacy: Drain,
+    /// The baseline, for replicas with no feasible narrower layout (exact delegation).
+    base: VllmRestart,
     tracks: BTreeMap<ReplicaId, Track>,
     owner: BTreeMap<InstanceId, ReplicaId>,
 }
@@ -122,6 +128,7 @@ impl PpShrinkRestart {
             replace_at,
             params,
             legacy: Drain::new(replace_at),
+            base: VllmRestart::new(replace_at),
             tracks: BTreeMap::new(),
             owner: BTreeMap::new(),
         }
@@ -141,6 +148,16 @@ impl PpShrinkRestart {
                 SlotOccupancy::Vacant => false,
             }) || v.view.members.iter().any(|m| m.instance == inst)
         })
+    }
+
+    /// Whether the driver has reported the current orphaned generation's stop (see `Track`).
+    fn detected(&self, view: &PpReplicaView) -> bool {
+        self.tracks.get(&view.view.id).and_then(|t| t.detected) == Some(view.view.generation)
+    }
+
+    /// Actionable now: serving, or stopped with the stop reported.
+    fn actionable(&self, view: &PpReplicaView) -> bool {
+        view.view.state == ReplicaState::Serving || self.detected(view)
     }
 
     fn tag(replica: ReplicaId, kind: u64) -> u64 {
@@ -200,7 +217,7 @@ impl PpShrinkRestart {
             self.maybe_restore(ctx, replica);
             return;
         }
-        if view.view.state != ReplicaState::Orphaned {
+        if view.view.state != ReplicaState::Orphaned || !self.detected(&view) {
             return;
         }
         let layouts = ctx.pp_layouts(view.role);
@@ -224,12 +241,9 @@ impl PpShrinkRestart {
         }
         let (survivors, pending): (Vec<_>, Vec<_>) =
             occupants.into_iter().partition(|&(_, id)| booted(ctx, id));
-        let ready = self.booted_standbys(ctx, replica);
-        if survivors.len() + ready.len() >= width && pending.is_empty() {
-            self.plan_full(ctx, &view, full, width, &survivors, &ready);
-            return;
-        }
         let owns = !self.tracks[&replica].standbys.is_empty();
+        // At the planned width with no replacements of ours: shrink when a narrower layout
+        // fits, else exactly the baseline (its launches, reservations and launch keys).
         if view.layout == full && (!pending.is_empty() || !owns) {
             let shrink = layouts
                 .iter()
@@ -243,6 +257,11 @@ impl PpShrinkRestart {
             }
             // No feasible narrower layout (or launches already reserved): the baseline.
             VllmRestart::plan(ctx, view, false);
+            return;
+        }
+        let ready = self.booted_standbys(ctx, replica);
+        if survivors.len() + ready.len() >= width && pending.is_empty() {
+            self.plan_full(ctx, &view, full, width, &survivors, &ready);
             return;
         }
         // Already shrunk once, or replacements already launched: shrink again when feasible,
@@ -313,10 +332,9 @@ impl PpShrinkRestart {
         for slot in slots.iter_mut().filter(|s| s.is_none()) {
             *slot = fill.next();
         }
-        for id in slots.iter().flatten() {
-            track.standbys.remove(id);
-            self.owner.remove(id);
-        }
+        // Standbys stay owned until the planned-width join (`on_replica_ready`): if this restore
+        // fails before activation the driver returns them to the standby pool, unreserved, and
+        // the next evaluation must still count them.
         let slots = slots
             .into_iter()
             .map(|s| s.map_or(SlotTarget::Vacant, SlotTarget::Use))
@@ -353,6 +371,11 @@ impl PpShrinkRestart {
         if view.view.state == ReplicaState::Serving && view.layout == full {
             return;
         }
+        // A standby already assigned to a restore is a member of that execution: its loss stops
+        // the replica and is handled at detection (`on_pp_failure`); an undetected stop waits.
+        if view.view.state == ReplicaState::Reconfiguring || !self.actionable(&view) {
+            return;
+        }
         let have = match view.view.state {
             ReplicaState::Serving => view.view.members.len(),
             _ => view
@@ -384,21 +407,27 @@ impl RecoveryPolicy for PpShrinkRestart {
             return;
         }
         if self.replace_at == ReplaceAt::Notice {
-            // Pre-boot one replacement per noticed member; the drained or failed replica
-            // then restores or shrinks with it.
-            if let Some(view) = Self::replica_of(ctx, inst) {
-                let width = ctx.pp_layouts(view.role).first().map_or(0, |&(_, w)| w);
-                let noticed = view
-                    .view
-                    .members
-                    .iter()
-                    .filter(|m| ctx.instance(m.instance).is_some_and(|v| v.notice_deadline.is_some()))
-                    .count();
-                let have = self.tracks.get(&view.view.id).map_or(0, |t| t.standbys.len());
-                let survivors = view.view.members.len().saturating_sub(noticed);
-                let needed = width.saturating_sub(survivors).max(have);
-                self.ensure_standbys(ctx, &view, needed);
+            let Some(view) = Self::replica_of(ctx, inst) else { return };
+            let layouts = ctx.pp_layouts(view.role);
+            let Some(&(full, width)) = layouts.first() else { return };
+            let noticed = view
+                .view
+                .members
+                .iter()
+                .filter(|m| ctx.instance(m.instance).is_some_and(|v| v.notice_deadline.is_some()))
+                .count();
+            let survivors = view.view.members.len().saturating_sub(noticed);
+            let have = self.tracks.get(&view.view.id).map_or(0, |t| t.standbys.len());
+            let fits = survivors > 0 && layouts.iter().any(|&(_, w)| w == survivors && w < width);
+            if view.layout == full && have == 0 && !fits {
+                // No narrower layout fits: exactly the baseline (an active replacement reserved
+                // in the noticed slot, active launch keys).
+                self.base.on_notice(ctx, inst, deadline);
+                return;
             }
+            // Pre-boot one owned standby per noticed member; the drained or failed replica
+            // then shrinks or restores with them.
+            self.ensure_standbys(ctx, &view, width.saturating_sub(survivors).max(have));
         }
     }
 
@@ -429,7 +458,9 @@ impl RecoveryPolicy for PpShrinkRestart {
                     ReplicaState::Serving => view.view.members.len(),
                     _ => view.slots.iter().filter(|s| !matches!(s, SlotOccupancy::Vacant)).count(),
                 };
-                if !(view.view.state == ReplicaState::Serving && view.view.members.len() == width) {
+                if self.actionable(&view)
+                    && !(view.view.state == ReplicaState::Serving && view.view.members.len() == width)
+                {
                     self.ensure_standbys(ctx, &view, width.saturating_sub(have));
                 }
             }
@@ -448,6 +479,7 @@ impl RecoveryPolicy for PpShrinkRestart {
     fn on_pp_failure(&mut self, ctx: &mut dyn Ctx, failure: &PpFailure) {
         if let Some(key) = failure.expected_repair {
             if ctx.pp_replica(key.replica).is_some_and(|v| v.view.generation == key.generation) {
+                self.tracks.entry(key.replica).or_default().detected = Some(key.generation);
                 self.evaluate(ctx, key.replica);
             }
         }
@@ -455,6 +487,7 @@ impl RecoveryPolicy for PpShrinkRestart {
 
     fn on_replica_drained(&mut self, ctx: &mut dyn Ctx, execution: ExecutionKey) {
         if ctx.pp_replica(execution.replica).is_some_and(|v| v.view.generation == execution.generation) {
+            self.tracks.entry(execution.replica).or_default().detected = Some(execution.generation);
             self.evaluate(ctx, execution.replica);
         }
     }
@@ -477,7 +510,7 @@ impl RecoveryPolicy for PpShrinkRestart {
                 .collect();
             for s in std::mem::take(&mut track.standbys) {
                 self.owner.remove(&s);
-                if alive_unnoticed(ctx, s) {
+                if !track.home.contains_key(&s) && alive_unnoticed(ctx, s) {
                     ctx.terminate(s);
                 }
             }

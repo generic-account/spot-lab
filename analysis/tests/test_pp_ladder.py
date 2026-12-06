@@ -161,3 +161,74 @@ def test_shrink_timeline_hand_calculation():
     # Restore: survivors at the baseline NIC (largest W6 on a survivor: 24.35 GB), the standby
     # (137 s after launch) in its burst window at the deser rate.
     assert tl["t_restore_join"] == pytest.approx(747.252256 + 24348363366 / 6.25e8 + 60)
+
+
+_WL = {"per_client_bytes_per_s": 6e9, "deser_bytes_per_s": 1.1e9, "nic_bytes_per_s": 6.25e8,
+       "nic_burst": {"burst_bytes_per_s": 2.5e9, "baseline_bytes_per_s": 6.25e8, "burst_s": 300.0}}
+_W6 = [24348363366, 22247017062, 22247017062, 23958326067, 23958326067, 24348363366]
+_W5 = [29482290381, 27380944077, 27380944077, 27380944077, 29482290381]
+
+
+def _shrink_frames(late_release=None):
+    """Synthetic (c) run on the l5 inputs, consistent with the closed form: kill of member 4 at
+    610; requests 10 (failed, replayed on the P' worker 1), 11 and 12 on worker 1, 13 on the
+    restored worker 2. ``late_release`` moves request 12's release (and admission) on worker 1."""
+    base = dict(t_kill=610.0, victim_slot=4, members=list(range(6)), launched={i: -3601.0 for i in range(6)},
+                standby=6, w_full=_W6, w_shrink=_W5, wl=_WL, sf_ip_gbps=5.0, detect_s=0.0, pending_s=15.0,
+                boot_s=120.0, restart_s=60.0)
+    t1 = L.shrink_timeline(**base)["t_shrink_join"]
+    td = 747.25
+    t2 = L.shrink_timeline(**base, t_drain=td)["t_restore_join"]
+    full, p5 = [0, 1, 2, 3, 4, 5], [0, 1, 2, 3, 5]
+    rows = [(0.0, "attached", full, [], 6, 0, 0), (0.0, "joined", full, [], 6, 0, 0),
+            (610.0, "invalidated", full, [4], 6, 0, 0), (610.0, "planned", p5, [], 5, 500, None),
+            (t1, "attached", p5, [], 5, 500, 1), (t1, "joined", p5, [], 5, 500, 1),
+            (td, "drained", p5, [], 5, 500, 1), (td, "planned", [0, 1, 2, 3, 6, 5], [], 6, 0, None),
+            (t2, "attached", [0, 1, 2, 3, 6, 5], [], 6, 0, 2), (t2, "joined", [0, 1, 2, 3, 6, 5], [], 6, 0, 2)]
+    ev = pd.DataFrame([dict(t_s=t, seq=i, transition=tr, member_ids=m, causal_instance_ids=c, p=p, layout_id=l,
+                            worker=w) for i, (t, tr, m, c, p, l, w) in enumerate(rows)])
+    # Late case: 12 is admitted on the P' worker after the drain started and finishes before 11,
+    # which ends the drain, so the drain time alone (and a released-before-boot proxy) agree.
+    r12 = late_release if late_release is not None else 720.0
+    d11, d12 = (td, r12 + 0.5) if late_release is not None else (745.5, td)
+    reqs = [("00000010", 600.0, t1 - 600.0, 736.0, 1, [{"t_s": 610.0, "kind": "failed"}]),
+            ("00000011", 660.0, t1 - 660.0, d11, 1, []),
+            ("00000012", r12, max(0.0, t1 - r12), d12, 1, []),
+            ("00000013", 780.0, t2 - 780.0, t2 + 20.0, 2, [])]
+    req = pd.DataFrame([dict(req_id=i, release_s=r, sched_s=s, e2e_s=d - r, status="completed", worker=w,
+                             recovery=m, counted=True) for i, r, s, d, w, m in reqs])
+    summary = {"pp": {"aggregated": {"serving_replica_s_by_p": {"5": td - t1, "6": 610.0 + 1800.0 - t2},
+                                     "reconfiguring_replica_s": (t1 - 610.0) + (t2 - td)}}}
+    insts = [{"id": i, "launched_s": -3601.0} for i in range(6)] + [{"id": 6, "launched_s": 610.0}]
+    cfg = {"policy": {"pp_detect_s": 0.0, "pp_restart_s": 60.0}, "lifecycle": {"pending_s": 15.0, "boot_s": 120.0}}
+    pp_info = {"weight_bytes_per_rank": _W6, "shrink": [{"weight_bytes_per_rank": _W5}]}
+    return ev, req, summary, insts, cfg, pp_info
+
+
+def test_check_shrink_pass_and_late_admission():
+    ev, req, summary, insts, cfg, pp_info = _shrink_frames()
+    kw = dict(cfg=cfg, wl=_WL, pp_info=pp_info, sf_ip_gbps=5.0, t_kill=610.0, expected_failed=["00000010"],
+              t_end=1800.0)
+    res = L.check_shrink(ev, req, summary, insts, **kw)
+    assert res["pass"], {k: v for k, v in res["checks"].items() if not v}
+    # Request 12 released (and admitted) on the P' worker after the drain started at the
+    # standby's boot (745 s): released-before-boot is no longer the proxy; it fails.
+    ev, req, summary, insts, cfg, pp_info = _shrink_frames(late_release=746.0)
+    res = L.check_shrink(ev, req, summary, insts, **kw)
+    assert not res["pass"] and not res["checks"]["no_admission_after_drain_start"]
+    assert res["checks"]["drain"]  # the drain time alone does not catch it
+
+
+def test_step5_fails_loudly_on_a_missing_or_failed_arm(monkeypatch, tmp_path):
+    from analysis import outputs as O
+
+    # A failed run is an error, not a silently dropped arm.
+    monkeypatch.setattr(O, "runs_table", lambda d: pd.DataFrame(
+        {"run_id": ["a", "b"], "status": ["ok", "failed"], "run_dir": [str(tmp_path), None], "mode": ["long_horizon"] * 2}))
+    with pytest.raises(ValueError, match="not ok"):
+        L._runs(tmp_path)
+    # No kill run at all for either policy: the arms check fails.
+    monkeypatch.setattr(O, "runs_table", lambda d: pd.DataFrame(
+        {"run_id": ["a"], "status": ["ok"], "run_dir": [str(tmp_path)], "mode": ["failure_free"]}))
+    res = L.step5(tmp_path)
+    assert [r["check"] for r in res] == ["arms"] and not res[0]["pass"]

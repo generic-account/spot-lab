@@ -18,7 +18,7 @@ from ..ids import canonical_json, id_of
 from ..layout import MarketCounts
 from ..legacy_pricing import legacy_ineligibility, read_provider
 from .common import (MIGRATION_MODES, MIGRATION_PARAMS, OPF_PARAMS, POLICY_PARAMS, PP_PARAMS, PP_POLICIES, PP_RELOAD,
-                     PP_RESTORE, SHRINK_PARAMS,
+                     PP_RESTORE, SHRINK_PARAMS, SHRINK_POLICIES,
                      Options, PlanError, REPLACE_AT, REPLACE_AT_POLICIES, _as_list, resolve)
 
 
@@ -256,7 +256,8 @@ def _id_table(table: dict, roles: Dict[str, RoleChoice], results: Optional[Dict[
     spec = {r: rc.spec for r, rc in roles.items() if rc.spec != "off"}
     if spec:
         cand["spec"] = spec
-    pp = {r: {"pp": results[r].pp.table()} for r, rc in roles.items()
+    shrink = table.get("policy") in SHRINK_POLICIES
+    pp = {r: {"pp": results[r].pp.run_table(shrink)} for r, rc in roles.items()
           if rc.is_pp and results is not None and r in results and results[r].pp is not None}
     if "policy_params" in table:
         out = {"candidate": cand, "policy": dict(table["policy_params"], name=table["policy"])}

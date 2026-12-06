@@ -3650,7 +3650,13 @@ mod pp_tests {
         }
 
         fn run(
-            mut fx: Fx, policy: Option<ShrinkParams>, physical: &[(u64, Time, &[u64], f64)],
+            fx: Fx, policy: Option<ShrinkParams>, physical: &[(u64, Time, &[u64], f64)],
+        ) -> (Driver, Arc<Mutex<PpLog>>) {
+            run_at(fx, policy, physical, ReplaceAt::Kill)
+        }
+
+        fn run_at(
+            mut fx: Fx, policy: Option<ShrinkParams>, physical: &[(u64, Time, &[u64], f64)], at: ReplaceAt,
         ) -> (Driver, Arc<Mutex<PpLog>>) {
             let script = Arc::new(physical.iter().map(|&(id, _, victims, lead)| {
                 (EventId(id), (victims.iter().copied().map(InstanceId).collect(), lead))
@@ -3660,8 +3666,8 @@ mod pp_tests {
             fx.notice = Some(Arc::new(KillEvents(script)));
             let log = Arc::new(Mutex::new(PpLog::default()));
             let inner: Box<dyn RecoveryPolicy> = match policy {
-                Some(p) => Box::new(Logged { inner: PpShrinkRestart::new(ReplaceAt::Kill, p), log: Arc::clone(&log) }),
-                None => Box::new(Logged { inner: VllmRestart::new(ReplaceAt::Kill), log: Arc::clone(&log) }),
+                Some(p) => Box::new(Logged { inner: PpShrinkRestart::new(at, p), log: Arc::clone(&log) }),
+                None => Box::new(Logged { inner: VllmRestart::new(at), log: Arc::clone(&log) }),
             };
             let d = driver(fx, inner).run().unwrap().driver;
             (d, log)
@@ -3707,23 +3713,92 @@ mod pp_tests {
             assert!(clog.lock().unwrap().actions.iter().all(|r| matches!(r, PpActionOutcome::Applied { .. })));
         }
 
-        /// No prevalidated layout for the survivor count: identical to `vllm_restart`.
+        /// Availability keyed by launch namespace: standby keys are refused until `0`, active
+        /// keys launch at once (a policy that launches in the other namespace diverges).
+        struct RefuseStandbyUntil(Time);
+
+        impl Availability for RefuseStandbyUntil {
+            fn on_event(&mut self, _: &PoolEvent) -> WindowOutcome { WindowOutcome::NotApplicable }
+            fn can_launch(&mut self, t: Time, k: &LaunchKey, _: u32) -> LaunchDecision {
+                if t >= self.0 || matches!(k.key_ns, spotlab_core::KeyNs::Active(_)) { LaunchDecision::Now } else {
+                    LaunchDecision::Unavailable { until: self.0, reason: UnavailReason::Cap, window_event: None }
+                }
+            }
+        }
+
+        /// No prevalidated layout for the survivor count: identical to `vllm_restart` (events,
+        /// summary, requests, instances and their launch namespaces), under `replace_at` kill
+        /// and notice (2 s lead), with and without namespace-keyed availability.
         #[test]
         fn infeasible_shrink_is_the_baseline() {
             for (shrinks, victims) in [(&[][..], &[1u64][..]), (&[3][..], &[1, 2][..])] {
-                let mut fa = fx4(shrinks);
-                fa.reqs = vec![(0.0, 64, 20), (2.0, 64, 20)];
-                let mut fc = fx4(shrinks);
-                fc.reqs = fa.reqs.clone();
-                let (a, _) = run(fa, None, &[(1, 5.0, victims, 0.0)]);
-                let (c, _) = run(fc, Some(ShrinkParams::default()), &[(1, 5.0, victims, 0.0)]);
-                assert_eq!(widths(&a), widths(&c));
-                assert_eq!(by_p(&a), by_p(&c));
-                let done = |d: &Driver| d.requests().iter()
-                    .map(|r| (r.id.clone(), r.attempts, r.obs.first_submit_t())).collect::<Vec<_>>();
-                assert_eq!(done(&a), done(&c));
-                assert_no_dup_or_loss(&c);
+                for (at, lead) in [(ReplaceAt::Kill, 0.0), (ReplaceAt::Notice, 2.0)] {
+                    for keyed in [false, true] {
+                        let mk = || {
+                            let mut f = fx4(shrinks);
+                            f.reqs = vec![(0.0, 64, 20), (2.0, 64, 20)];
+                            if keyed {
+                                f.availability = Some(Box::new(RefuseStandbyUntil(20.0)));
+                            }
+                            f
+                        };
+                        let (a, _) = run_at(mk(), None, &[(1, 5.0, victims, lead)], at);
+                        let (c, _) = run_at(mk(), Some(ShrinkParams::default()), &[(1, 5.0, victims, lead)], at);
+                        let case = format!("{shrinks:?} {victims:?} {at:?} keyed={keyed}");
+                        assert_eq!(widths(&a), widths(&c), "{case}");
+                        assert_eq!(by_p(&a), by_p(&c), "{case}");
+                        let done = |d: &Driver| d.requests().iter()
+                            .map(|r| (r.id.clone(), r.attempts, r.obs.first_submit_t())).collect::<Vec<_>>();
+                        assert_eq!(done(&a), done(&c), "{case}");
+                        let insts = |d: &Driver| d.insts.iter()
+                            .map(|(id, i)| (id.0, i.launched_standby, i.launched_s, i.ready_s)).collect::<Vec<_>>();
+                        assert_eq!(insts(&a), insts(&c), "{case}");
+                        assert_no_dup_or_loss(&c);
+                    }
+                }
             }
+        }
+
+        /// Review fix: a restore interrupted during init keeps the replacement standby. PP4,
+        /// member 1 lost at 5: P' = 3 joins at 9 ([0,2,3]); standby 4 boots at 10, the idle
+        /// P' = 3 drains at once, and the P = 4 restore ([0,4,2,3]) loads 10-13 and inits
+        /// 13-14. Survivor 0 dies at 13.5 (init): the restore fails, 4 returns to the standby
+        /// pool, and the repair counts it, launching one replacement (5, 13.5 -> booted 18.5),
+        /// not two; P = 4 ([4,5,2,3]) loads 18.5-21.5, inits, joins at 22.5. Six instances, no
+        /// idle billed standby left.
+        #[test]
+        fn interrupted_restore_keeps_its_standby() {
+            let (c, _) = run(fx4(&[3]), Some(ShrinkParams::default()), &[(1, 5.0, &[1], 0.0), (2, 13.5, &[0], 0.0)]);
+            assert_eq!(joined(&c), vec![(0.0, 4), (9.0, 3), (22.5, 4)], "{:?}", widths(&c));
+            assert_eq!(c.insts.len(), 6);
+            assert_eq!(c.insts[&InstanceId(5)].launched_s, 13.5);
+            let m: Vec<u64> = c.replicas[0].view.members.iter().map(|m| m.instance.0).collect();
+            assert_eq!(m, vec![4, 5, 2, 3]);
+            assert!(c.insts.values().filter(|i| i.alive()).all(|i| !i.standby),
+                "a live standby is left over: {:?}", c.insts.values().filter(|i| i.alive() && i.standby).map(|i| i.phys.id).collect::<Vec<_>>());
+            assert_no_dup_or_loss(&c);
+        }
+
+        /// Review fix: the policy acts on a loss only at its detection. PP4 with P' = 3 and 2,
+        /// pp_detect_s = 30. Member 1 lost at 5, detected at 35: shrink to [0,2,3] (load 35-38,
+        /// init, joins 39) and standby 4 launched (boots 40). Member 0 lost at 39.5, 0.5 s
+        /// before that boot, detected at 69.5. Standby 4's boot at 40 must not start a repair:
+        /// at 69.5 the replica shrinks to [2,3] (joins 73.5) and launches standby 5 (boots
+        /// 74.5); the idle P'' = 2 drains then and restores P = 4 ([4,5,2,3]) at 78.5.
+        #[test]
+        fn standby_boot_does_not_act_before_the_loss_is_detected() {
+            let mut fx = fx4(&[3, 2]);
+            fx.pp.as_mut().unwrap().detect_s = 30.0;
+            fx.t_end = 100.0;
+            let (c, log) = run(fx, Some(ShrinkParams::default()), &[(1, 5.0, &[1], 0.0), (2, 39.5, &[0], 0.0)]);
+            assert_eq!(joined(&c), vec![(0.0, 4), (39.0, 3), (73.5, 2), (78.5, 4)], "{:?}", widths(&c));
+            let planned: Vec<_> = widths(&c).into_iter().filter(|e| e.1 == "planned").map(|e| (e.0, e.2)).collect();
+            assert_eq!(planned, vec![(35.0, 3), (69.5, 2), (74.5, 4)]);
+            assert_eq!(c.insts[&InstanceId(5)].launched_s, 69.5);
+            assert_eq!(c.insts.len(), 6);
+            let failures: Vec<Time> = log.lock().unwrap().failure.iter().map(|f| f.0).collect();
+            assert_eq!(failures, vec![35.0, 69.5]);
+            assert_no_dup_or_loss(&c);
         }
 
         /// A grace period longer than the replacement's boot: the replica waits and restarts

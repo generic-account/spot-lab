@@ -299,10 +299,17 @@ def _link_gbps(t: dict, tp: int, streams: int) -> float:
 
 
 def _runs(runs_dir) -> pd.DataFrame:
+    """The runs of a ladder spec. A run that did not finish ``ok`` (or has no output) is an
+    error, never silently dropped: a check over the remaining runs would pass with an arm
+    missing."""
     from . import outputs as O
 
     rt = O.runs_table(runs_dir)
-    rt = rt[rt["status"].astype(str).eq("ok") & rt["run_dir"].notna()].copy()
+    bad = rt[~(rt["status"].astype(str).eq("ok") & rt["run_dir"].notna())]
+    if len(bad):
+        raise ValueError(f"{runs_dir}: {len(bad)} run(s) not ok: "
+                         f"{bad[['run_id', 'status']].astype(str).values.tolist()}")
+    rt = rt.copy()
     rt["P"] = rt.get("aggregated_pp", pd.Series(1, index=rt.index)).fillna(1).astype(int)
     return rt
 
@@ -494,10 +501,18 @@ def check_shrink(ev: pd.DataFrame, req: pd.DataFrame, summary: dict, insts: List
     pre = shrink_timeline(**base)
     # The drain: at the standby's boot, or the last completion of work in flight then.
     boot = pre["t_standby_ready"]
-    # Released before the boot and done after it: running on the shrunk execution (the lone
-    # workload's held replays start at the shrink join, before the boot).
-    busy = ok_done & (done_at > boot + 1e-9) & (req["release_s"].astype(float) < boot)
-    t_drain = float(done_at[busy].max()) if busy.any() else boot
+    # The drain starts at the standby's boot and ends when the work the P' engine admitted has
+    # finished. Requests served by the P' engine are those whose final attempt ran on its IL
+    # worker (`worker` of its joined row); their admission is release + sched_s (the final
+    # attempt's first schedule). None may be admitted after the drain started.
+    w1 = join1["worker"]
+    if w1 is not None and not pd.isna(w1):
+        on_p1 = ok_done & (req["worker"].astype("Int64") == int(w1)).fillna(False)
+    else:
+        on_p1 = pd.Series(False, index=req.index)
+    admit = req["release_s"].astype(float) + req["sched_s"].astype(float)
+    late = on_p1 & (admit > boot + 1e-6)
+    t_drain = max(boot, float(done_at[on_p1].max())) if on_p1.any() else boot
     exp = shrink_timeline(**base, t_drain=t_drain)
     marks = req["recovery"].apply(lambda m: any(x["kind"] == "failed" and abs(x["t_s"] - t_kill) <= 1e-6
                                                 for x in (list(m) if m is not None else [])))
@@ -516,6 +531,8 @@ def check_shrink(ev: pd.DataFrame, req: pd.DataFrame, summary: dict, insts: List
         and [int(x) for x in plan1["member_ids"]] == [m for m in members if m not in victim],
         "shrink_join": abs(t1 - exp["t_shrink_join"]) <= tol_s,
         "drain": abs(td - exp["t_drain"]) <= tol_s and td >= boot - 1e-9,
+        "no_admission_after_drain_start": not bool(late.any()),
+        "served_by_p_prime": bool(on_p1.any()),
         "restore_members": [int(x) for x in join2["member_ids"]] == [standby if m in victim else m for m in members]
         and int(join2["layout_id"]) == 0 and int(join2["p"]) == P,
         "restore_join": abs(t2 - exp["t_restore_join"]) <= tol_s,
@@ -588,6 +605,10 @@ def step5(runs_dir, t_kill: float = 610.0, tb: Optional[dict] = None) -> List[di
             r["checks"]["serving_by_p"] = ok
             r["pass"] = bool(r["pass"] and ok)
         out.append(dict(r, run_id=row.run_id, policy=pol_name))
+    arms = sorted(r["policy"] for r in out)
+    if arms != ["pp_shrink_restart", "vllm_restart"]:
+        out.append({"check": "arms", "pass": False, "observed": arms,
+                    "why": "want exactly one kill run per policy (vllm_restart, pp_shrink_restart)"})
     if {"vllm_restart", "pp_shrink_restart"} <= set(bills):
         a, c = bills["vllm_restart"], bills["pp_shrink_restart"]
         out.append({"check": "bill", "pass": abs(a[0] - c[0]) <= 1e-9 * max(1.0, a[0]) and a[1] == c[1],

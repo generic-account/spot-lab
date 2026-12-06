@@ -160,6 +160,16 @@ class PPLayout:
             },
         }
 
+    def run_table(self, shrink: bool) -> dict:
+        """The ``[roles.<role>.pp]`` table as written to the run config and hashed into the
+        candidate id: `table()`, plus ``shrink`` (`shrink_tables`) when the candidate's policy
+        reads narrower layouts and any fit (pp.md §6.5). Without shrink entries it is exactly
+        `table()`, so non-shrink ids are unchanged."""
+        t = self.table()
+        if shrink and self.shrinks:
+            t["shrink"] = self.shrink_tables()
+        return t
+
     def shrink_tables(self) -> List[dict]:
         """run config ``[[roles.<role>.pp.shrink]]``: each narrower layout's split and the
         planner's resolved values (layout inputs are the parent table's)."""
