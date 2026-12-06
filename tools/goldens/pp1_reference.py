@@ -23,7 +23,7 @@ import tomllib
 
 
 ROOT = Path.cwd()
-BASE_COMMIT = "14a890f475e8790242fbbf4452c028c157915aa7"
+BASE_COMMIT = "b6f6362ac556aa58a143d6e9d44b766bca5e2bc2"
 SCHEMA = "pp1-reference.v2"
 GOLDEN = Path("spotlab/tests/golden")
 GOLDEN_NAMES = {

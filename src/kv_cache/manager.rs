@@ -66,7 +66,59 @@ struct PromotionSources {
     /// Absolute end of the blocks actually reserved as a destination landing.
     reserved_blocks: u32,
     ranges: Vec<TierSourceRange>,
+    hashes: Vec<u64>,
+    peer_copies: HashMap<(WorkerId, u64), u64>,
     source_versions: Vec<(TierSource, u64)>,
+}
+
+impl PromotionSources {
+    fn surviving_prefix(&self, radix: &Radix) -> u32 {
+        let path = radix.resolve(&self.hashes);
+        let mut survived = 0;
+        for range in &self.ranges {
+            let count = match range.source {
+                TierSource::PeerHbm(worker) => {
+                    self.hashes[range.start as usize..range.end as usize]
+                        .iter()
+                        .take_while(|&&hash| {
+                            self.peer_copies
+                                .get(&(worker, hash))
+                                .is_some_and(|&id| radix.has_copy(worker, hash, id))
+                        })
+                        .count() as u32
+                }
+                TierSource::Store(_) => {
+                    let mut count = 0;
+                    let mut offset = 0;
+                    for seg in &path.segs {
+                        let start = range.start.saturating_sub(offset);
+                        let end = range.end.saturating_sub(offset).min(seg.len);
+                        if start < end {
+                            let present = radix.source_prefix(
+                                range.source,
+                                Span {
+                                    node: seg.node,
+                                    start,
+                                    end,
+                                },
+                            );
+                            count += present;
+                            if present < end - start {
+                                break;
+                            }
+                        }
+                        offset += seg.len;
+                    }
+                    count
+                }
+            };
+            survived += count;
+            if count < range.end - range.start {
+                break;
+            }
+        }
+        survived
+    }
 }
 
 struct PromotionGroup {
@@ -206,13 +258,6 @@ pub struct KVCacheManager {
     /// Enable prefix caching.
     enable_prefix_caching: bool,
 
-    /// SPOTLAB: PP (pp.md §3.3 A4). Hash and publish only content blocks
-    /// that are full at the scheduled frontier, as vLLM's `allocate_slots`
-    /// caches `min(computed + scheduled, num_tokens)` positions' full blocks;
-    /// a partial block stays private until full. Off (the PP1 behavior)
-    /// unless a pipelined scheduler turns it on.
-    full_blocks_only: bool,
-
     /// The pool's KV memory beyond HBM and this worker's id in it, when the
     /// deployment has tiers. Lookups, demotion and promotion transfers go
     /// through it; `None` = HBM only.
@@ -331,7 +376,6 @@ impl KVCacheManager {
             radix: Arc::new(Mutex::new(radix)),
             worker: 0,
             enable_prefix_caching,
-            full_blocks_only: false,
             memory: None,
             leader_active_tiers: HashMap::new(),
             leader_sources: HashMap::new(),
@@ -629,46 +673,40 @@ impl KVCacheManager {
         (in_path, held - in_path)
     }
 
-    /// SPOTLAB: PP. Publish only full content blocks (see `full_blocks_only`).
-    pub(crate) fn set_full_blocks_only(&mut self, on: bool) {
-        self.full_blocks_only = on;
-    }
-
-    /// SPOTLAB: PP (A4). Path blocks in `[held, target)` this request
-    /// computed itself (at or past its admission hits) that resolve to a
-    /// block another request holds live. vLLM V1 caches such a block as a
-    /// duplicate and both physical allocations stay in use, so the request
-    /// takes one anonymous block per duplicate. Legacy and PP1: none.
-    fn pp_dup_blocks(&self, r: &Radix, path: &Path, held: u32, target: u32, cached_tokens: u32) -> u32 {
-        if !self.full_blocks_only {
-            return 0;
-        }
-        let lo = held.max(cached_tokens / self.block_size.max(1));
-        let hi = target.min(path.blocks);
-        if lo >= hi {
-            return 0;
-        }
-        let (fresh, hits_on_free) = r.acquire_cost(self.worker, path, lo, hi);
-        (hi - lo).saturating_sub(fresh + hits_on_free)
+    /// SPOTLAB: pp.md §3.3 A4 (every P, legacy included). The first path
+    /// block a request computed itself: past its admission hits (or a
+    /// transferred context). Resident blocks from there on are duplicated,
+    /// not shared (vLLM V1 caches every computed copy).
+    fn own_from(&self, shared_tokens: u32) -> u32 {
+        shared_tokens / self.block_size.max(1)
     }
 
     /// For `request` grown to `total_tokens`: its in-path block target and
     /// the private blocks within the hashed range beyond it.
-    fn path_target(&self, request: &Request, total_tokens: u32, in_path_held: u32) -> (u32, u32) {
+    ///
+    /// SPOTLAB: pp.md §3.3 A4 (every P, legacy included). Only content
+    /// blocks that are full at the scheduled frontier join the hashed path,
+    /// as vLLM's `allocate_slots` caches the full blocks of
+    /// `min(computed + scheduled, num_tokens)` positions; a partial block
+    /// stays private (anonymous) until it fills.
+    fn path_target(
+        &self,
+        request: &Request,
+        slot_end: u32,
+        scheduled_end: u32,
+        in_path_held: u32,
+    ) -> (u32, u32) {
         let held_total = request.kv_blocks.len() as u32;
         let hashed = if self.enable_prefix_caching {
             request.prompt_block_hashes.len() as u32
         } else {
             0
         };
-        let in_hashed = (self.content_blocks_for_tokens(total_tokens) as u32)
+        let in_hashed = (self.content_blocks_for_tokens(slot_end) as u32)
             .max(held_total)
             .min(hashed);
-        let in_path = if self.full_blocks_only {
-            in_hashed.min((total_tokens / self.block_size.max(1)).max(in_path_held))
-        } else {
-            in_hashed
-        };
+        let publish_end = scheduled_end.min(request.num_prompt_tokens + request.num_output_tokens);
+        let in_path = in_hashed.min((publish_end / self.block_size.max(1)).max(in_path_held));
         (in_path, in_hashed - in_path)
     }
 
@@ -711,10 +749,21 @@ impl KVCacheManager {
         total_tokens: u32,
         cached_tokens: u32,
     ) -> bool {
+        self.can_reserve_to(request, total_tokens, total_tokens, cached_tokens)
+    }
+
+    pub(crate) fn can_reserve_to(
+        &self,
+        request: &Request,
+        total_tokens: u32,
+        scheduled_end: u32,
+        cached_tokens: u32,
+    ) -> bool {
         let content_target = self.content_blocks_for_tokens(total_tokens) as u32;
         let (in_path_held, anon_held) = self.content_hold_of(request);
         let held_total = request.kv_blocks.len() as u32;
-        let (in_path_target, _) = self.path_target(request, total_tokens, in_path_held);
+        let (in_path_target, _) =
+            self.path_target(request, total_tokens, scheduled_end, in_path_held);
         let anon_target = content_target.max(held_total) - in_path_target;
         let anon_new = anon_target.saturating_sub(anon_held);
         // Private blocks that fill and join the path free their anonymous block.
@@ -728,10 +777,15 @@ impl KVCacheManager {
         };
         // Path blocks not yet in the tree are fresh too.
         let missing = in_path_target.saturating_sub(path.blocks);
-        let (fresh, hits_on_free) = r.acquire_cost(self.worker, &path, in_path_held, path.blocks);
-        let dup = self.pp_dup_blocks(&r, &path, in_path_held, in_path_target, cached_tokens);
-        let needed =
-            (fresh + hits_on_free + missing + anon_new + aux_new + dup).saturating_sub(anon_freed);
+        let (fresh, hits_on_free, extras) = r.acquire_cost_owned(
+            self.worker,
+            &path,
+            in_path_held,
+            path.blocks,
+            self.own_from(cached_tokens),
+        );
+        let needed = (fresh + hits_on_free + missing + anon_new + aux_new + extras)
+            .saturating_sub(anon_freed);
         let fits = r.free_blocks(self.worker) >= needed;
         if !fits {
             r.note_pin_stall(self.worker, needed);
@@ -744,7 +798,31 @@ impl KVCacheManager {
     /// and windows). Returns the content blocks allocated by this call;
     /// `None` (and nothing allocated) if the free blocks can't cover it.
     pub fn allocate_blocks(&mut self, request: &mut Request, num_tokens: u32) -> Option<u32> {
-        self.allocate_inner(request, num_tokens, /*publish_to_hbm=*/ true, false)
+        self.allocate_with_lookahead(request, num_tokens, 0, request.num_cached_tokens)
+    }
+
+    pub(crate) fn allocate_with_lookahead(
+        &mut self,
+        request: &mut Request,
+        scheduled: u32,
+        lookahead: u32,
+        shared_tokens: u32,
+    ) -> Option<u32> {
+        self.allocate_inner(request, scheduled, lookahead, true, shared_tokens)
+    }
+
+    /// [`Self::allocate_blocks`] for a request whose first `shared_tokens`
+    /// positions arrived from elsewhere (a P/D hand-off or a decode
+    /// migration landing): path blocks there that this worker already holds
+    /// are shared by reference (the transfer skipped them), never cached as
+    /// duplicates. Duplicate accounting applies only past them.
+    pub fn allocate_blocks_sharing(
+        &mut self,
+        request: &mut Request,
+        num_tokens: u32,
+        shared_tokens: u32,
+    ) -> Option<u32> {
+        self.allocate_with_lookahead(request, num_tokens, 0, shared_tokens)
     }
 
     /// Allocate content blocks without publishing the request's hashes to
@@ -757,24 +835,28 @@ impl KVCacheManager {
         request: &mut Request,
         num_tokens: u32,
     ) -> Option<u32> {
-        self.allocate_inner(request, num_tokens, /*publish_to_hbm=*/ false, true)
+        self.allocate_inner(request, num_tokens, 0, false, 0)
     }
 
     fn allocate_inner(
         &mut self,
         request: &mut Request,
-        num_tokens: u32,
+        scheduled: u32,
+        lookahead: u32,
         publish: bool,
-        reserve: bool,
+        shared_tokens: u32,
     ) -> Option<u32> {
-        let total_tokens = request.num_computed_tokens + num_tokens;
+        let reserve = !publish;
+        let scheduled_end = request.num_computed_tokens + scheduled;
+        let total_tokens = scheduled_end + lookahead;
         let content_target = self.content_blocks_for_tokens(total_tokens) as u32;
         let (in_path_held, anon_held) = self.content_hold_of(request);
         let held_total = request.kv_blocks.len() as u32;
-        let (in_path_target, private) = self.path_target(request, total_tokens, in_path_held);
+        let (in_path_target, private) =
+            self.path_target(request, total_tokens, scheduled_end, in_path_held);
         let anon_target = content_target.max(held_total) - in_path_target;
         let anon_new = anon_target.saturating_sub(anon_held);
-        // SPOTLAB: PP (A4). Private blocks that filled: their anonymous
+        // SPOTLAB: A4. Private blocks that filled: their anonymous
         // block is returned and the full block joins the hashed path.
         let anon_freed = anon_held.saturating_sub(anon_target);
         let aux_new = if reserve {
@@ -793,7 +875,7 @@ impl KVCacheManager {
 
         let mut r = self.radix.lock().unwrap();
         if anon_freed > 0 {
-            r.release(self.worker, &Path::default(), 0, anon_freed);
+            r.release_anonymous(self.worker, anon_freed);
         }
         if in_path_target > 0 {
             let hashes = &request.prompt_block_hashes[..in_path_target as usize];
@@ -819,26 +901,21 @@ impl KVCacheManager {
             request.kv_path.segs.clear();
             request.kv_path.blocks = 0;
         }
-        let dup = if reserve {
-            0
+        let own_from = if reserve {
+            u32::MAX
         } else {
-            self.pp_dup_blocks(
-                &r,
-                &request.kv_path,
-                in_path_held,
-                in_path_target,
-                request.num_cached_tokens,
-            )
+            self.own_from(shared_tokens)
         };
-        let got = r.acquire(
+        let got = r.acquire_owned(
             self.worker,
             &request.kv_path,
             in_path_held,
             in_path_target,
-            anon_new + aux_new + dup,
+            anon_new + aux_new,
             publish,
             leader.as_deref(),
             false,
+            own_from,
         );
         let Some(got) = got else {
             if anon_freed > 0 {
@@ -862,7 +939,7 @@ impl KVCacheManager {
         let content_added = content_target.saturating_sub(held_total);
         request.kv_blocks.extend(content_added);
         request.kv_private = private;
-        request.kv_dup += dup;
+        request.kv_copies.extend(got.copies);
         request.aux_blocks.extend(aux_new);
         self.bytes_written += got.fresh_blocks as u64 * self.bytes_per_block;
         self.bytes_touched += (got.fresh_blocks + got.hits_on_free) as u64 * self.bytes_per_block;
@@ -888,55 +965,59 @@ impl KVCacheManager {
     /// A completed transfer's blocks (the first `cached_blocks` content
     /// blocks of `request`) landed in HBM: subsequent lookups see them as
     /// resident.
-    pub fn publish_transferred_blocks(&mut self, request: &mut Request, cached_blocks: usize) {
+    pub fn publish_transferred_blocks(
+        &mut self,
+        request: &mut Request,
+        cached_blocks: usize,
+    ) -> usize {
         if !self.enable_prefix_caching || request.kv_blocks.is_empty() {
-            return;
+            return cached_blocks;
         }
-        let reserved = request
-            .kv_blocks
-            .len()
-            .min(request.prompt_block_hashes.len());
-        let landed = cached_blocks.min(reserved);
+        let reserved = request.kv_copies.len();
+        let anonymous = request.kv_blocks.len() - reserved;
         let mut r = self.radix.lock().unwrap();
         if !Self::rebuild_request_path(&r, request, reserved as u32) {
             request.kv_path = r.resolve(&request.prompt_block_hashes[..reserved]);
         }
-        let made_resident = r.landed_partial(
+        let (made_resident, landed) = r.landed_partial(
             self.worker,
             &request.kv_path,
             &request.request_id,
-            reserved as u32,
-            landed as u32,
+            &request.kv_copies,
+            cached_blocks.min(reserved) as u32,
         );
         if let Some(events) = self.kv_events.as_mut() {
             record_stored(request, &made_resident, events);
         }
-        let spans = path_spans(&request.kv_path, landed as u32);
+        let spans = path_spans(&request.kv_path, landed);
+        r.release_anonymous(self.worker, anonymous as u32);
         drop(r);
-        request.kv_blocks.truncate(landed as u32);
+        request.kv_blocks.truncate(landed);
+        request.kv_copies.truncate(landed as usize);
+        request.kv_private = 0;
         request.kv_leaf = spans.last().map(|span| KvLeaf {
             node: span.node,
-            blocks: landed as u32,
+            blocks: landed,
         });
         if let Some((g, w)) = &self.memory {
             g.lock()
                 .unwrap()
                 .promoted_batch(*w, &request.request_id, &spans);
         }
+        landed as usize
     }
 
     /// Release everything `request` holds (preemption, completion or a
     /// disaggregated hand-off): auxiliary blocks and the anonymous decode
     /// tail carry no hash and are simply free again; the content path is
-    /// queued for recycling tail first, so the end of a sequence is evicted
-    /// before its beginning and what survives is always a prefix.
+    /// released in reverse request order, interleaving all physical copies.
     pub fn free_request(&mut self, request: &mut Request) {
         let (in_path, anon) = self.content_hold_of(request);
-        let aux = request.aux_blocks.len() as u32 + request.kv_dup;
+        let aux = request.aux_blocks.len() as u32;
+        let copies = std::mem::take(&mut request.kv_copies);
         request.kv_blocks.clear();
         request.aux_blocks.clear();
-        request.kv_dup = 0;
-        if in_path + anon + aux == 0 {
+        if in_path + anon + aux == 0 && copies.is_empty() {
             request.kv_leaf = None;
             request.kv_private = 0;
             return;
@@ -950,7 +1031,7 @@ impl KVCacheManager {
             request.kv_path.segs.clear();
             request.kv_path.blocks = 0;
         }
-        r.release(self.worker, &request.kv_path, in_path, anon + aux);
+        r.release_owned(self.worker, &request.kv_path, anon + aux, &copies);
         request.kv_leaf = None;
         request.kv_private = 0;
     }
@@ -1015,18 +1096,14 @@ impl KVCacheManager {
                 ..Default::default()
             };
         }
-        // Only the prompt (short of its last token, which is always
-        // computed) can be served from the cache at admission: blocks
-        // beyond it — a session's future output — must not be looked up,
-        // or a request could park to promote what it can never use.
-        // SPOTLAB: PP (A4). With P > 1 the bound is every known token short
-        // of the last (prompt plus surviving output, vLLM's num_tokens − 1):
-        // a preempted request's full output blocks are hashed and hit.
-        let known = if self.full_blocks_only {
-            request.num_prompt_tokens + request.num_output_tokens
-        } else {
-            request.num_prompt_tokens
-        };
+        // Only the known tokens short of the last (always computed) can be
+        // served from the cache at admission: blocks beyond them (a
+        // session's future output) must not be looked up, or a request
+        // could park to promote what it can never use.
+        // SPOTLAB: pp.md §3.3 A4 (every P). The bound is vLLM's
+        // `num_tokens − 1`, prompt plus surviving output: a preempted
+        // request's full output blocks are hashed and hit.
+        let known = request.num_prompt_tokens + request.num_output_tokens;
         let usable = ((known.saturating_sub(1) / self.block_size.max(1)) as usize)
             .min(request.prompt_block_hashes.len());
         let r = self.radix.lock().unwrap();
@@ -1517,7 +1594,7 @@ impl KVCacheManager {
         &mut self,
         request_id: String,
         lookup: &PrefixCacheLookup,
-        _hashes: &[u64],
+        hashes: &[u64],
         current_time: f64,
     ) {
         let mut active_transfers = 0u32;
@@ -1592,7 +1669,7 @@ impl KVCacheManager {
         }
         if active_transfers > 0 {
             let mut cursor = base_blocks;
-            let ranges = lookup
+            let ranges: Vec<_> = lookup
                 .tier_spans
                 .iter()
                 .filter_map(|item| {
@@ -1605,6 +1682,28 @@ impl KVCacheManager {
                     })
                 })
                 .collect();
+            let hashes = hashes[..reserved_blocks as usize].to_vec();
+            let peer_copies = {
+                let radix = self.radix.lock().unwrap();
+                ranges
+                    .iter()
+                    .flat_map(|range| {
+                        let radix = &radix;
+                        let peer = match range.source {
+                            TierSource::PeerHbm(worker) => Some(worker),
+                            TierSource::Store(_) => None,
+                        };
+                        hashes[range.start as usize..range.end as usize]
+                            .iter()
+                            .filter_map(move |&hash| {
+                                let worker = peer?;
+                                radix
+                                    .first_copy(worker, hash)
+                                    .map(|id| ((worker, hash), id))
+                            })
+                    })
+                    .collect()
+            };
             self.leader_active_tiers
                 .insert(request_id.clone(), active_transfers);
             self.leader_sources.insert(
@@ -1614,6 +1713,8 @@ impl KVCacheManager {
                     expected_blocks: lookup_blocks,
                     reserved_blocks,
                     ranges,
+                    hashes,
+                    peer_copies,
                     source_versions,
                 },
             );
@@ -1674,34 +1775,32 @@ impl KVCacheManager {
                 if *active == 0 {
                     self.leader_active_tiers.remove(&leader);
                     self.leader_transfer_ids.remove(&leader);
-                    let landed = self
-                        .leader_sources
-                        .remove(&leader)
-                        .map(|sources| {
-                            let source_blocks =
-                                sources.reserved_blocks.saturating_sub(sources.base_blocks);
-                            let survived = {
-                                let r = self.radix.lock().unwrap();
-                                if sources
-                                    .source_versions
-                                    .iter()
-                                    .all(|&(source, version)| r.source_version(source) == version)
-                                {
-                                    source_blocks
-                                } else {
-                                    r.source_landing_prefix(self.worker, &leader, &sources.ranges)
+                    let landed =
+                        self.leader_sources
+                            .remove(&leader)
+                            .map(|sources| {
+                                let source_blocks =
+                                    sources.reserved_blocks.saturating_sub(sources.base_blocks);
+                                let survived = {
+                                    let r = self.radix.lock().unwrap();
+                                    if sources.source_versions.iter().all(|&(source, version)| {
+                                        r.source_version(source) == version
+                                    }) {
+                                        source_blocks
+                                    } else {
+                                        sources.surviving_prefix(&r)
+                                    }
+                                };
+                                let missing = source_blocks.saturating_sub(survived);
+                                let landed = sources.expected_blocks.saturating_sub(missing);
+                                let mut g = self.memory.as_ref().unwrap().0.lock().unwrap();
+                                g.settle_source_pins();
+                                if missing > 0 {
+                                    g.record_partial_landing();
                                 }
-                            };
-                            let missing = source_blocks.saturating_sub(survived);
-                            let landed = sources.expected_blocks.saturating_sub(missing);
-                            let mut g = self.memory.as_ref().unwrap().0.lock().unwrap();
-                            g.settle_source_pins();
-                            if missing > 0 {
-                                g.record_partial_landing();
-                            }
-                            landed
-                        })
-                        .unwrap_or(0);
+                                landed
+                            })
+                            .unwrap_or(0);
                     if let Some(joiners) = self.leader_joiners.remove(&leader) {
                         for joiner in joiners {
                             self.joiner_to_leader.remove(&joiner);
@@ -1972,6 +2071,9 @@ mod tests {
         let lk = m.peek_prefix_cache(&b);
         assert_eq!((lk.hbm_tokens, lk.total_cached_tokens), (32, 32));
         assert!(!lk.needs_promotion());
+        // Admitted with those hits (else it computed blocks 0 and 1 itself
+        // and they would be duplicates, pp.md §3.3 A4).
+        b.num_cached_tokens = 32;
         assert_eq!(alloc(&mut m, &mut b, 48), 3);
         assert_eq!(
             m.num_free_blocks(),
@@ -2216,6 +2318,8 @@ mod tests {
         for _ in 0..2 {
             let mut b = create_test_request("b", 32);
             b.prompt_block_hashes = vec![1, 2];
+            // Admitted with both blocks as hits (A4: else duplicates).
+            b.num_cached_tokens = 32;
             alloc(&mut m, &mut b, 32);
             free(&mut m, &mut b);
         }
@@ -2366,6 +2470,29 @@ mod landing_tests {
         m.allocate_blocks(r, tokens).unwrap();
         m.publish_boundary_states(r, cached, cached + tokens);
         r.num_computed_tokens = cached + tokens;
+    }
+
+    #[test]
+    fn release_interleaves_duplicate_and_first_copies_in_reverse_request_order() {
+        let mut m = KVCacheManager::new(3 * 1600, 16, |t| 100 * t as u64, 0, true);
+        let mut a = hashed_request("A", &[1], 16);
+        let mut b = hashed_request("B", &[1, 2], 32);
+        // B starts computing X before A publishes it, then publishes [X', Y].
+        run_chunk(&mut m, &mut b, 0, 8);
+        run_chunk(&mut m, &mut a, 0, 16);
+        run_chunk(&mut m, &mut b, 8, 24);
+        assert_ne!(a.kv_copies[0], b.kv_copies[0]);
+        m.free_request(&mut b);
+
+        let mut unrelated = hashed_request("U", &[3], 16);
+        run_chunk(&mut m, &mut unrelated, 0, 16);
+        let probe = hashed_request("probe", &[1, 2], 33);
+        assert_eq!(
+            m.peek_prefix_cache(&probe).hbm_tokens,
+            16,
+            "Y was freed before X'"
+        );
+        assert_eq!(a.kv_blocks.len(), 1);
     }
 
     #[test]

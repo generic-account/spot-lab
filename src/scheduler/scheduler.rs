@@ -127,6 +127,11 @@ pub struct Scheduler {
     spec_lookahead: u32,
     /// SPOTLAB: PP. Pipelined batch state of a PP worker with P > 1.
     pp: Option<pp::PpState>,
+    /// SPOTLAB: vLLM 0.32 `schedule()`. This step's cap on a prefill chunk:
+    /// `long_prefill_token_threshold` when positive and more than one
+    /// request is running or waiting, else unbounded (u32::MAX). Set once
+    /// per step from [`Self::long_prefill_cap`].
+    prefill_cap: u32,
 }
 
 /// `(request, from, tokens) -> seconds`.
@@ -192,6 +197,7 @@ impl Scheduler {
             spec_nextn: 0,
             spec_lookahead: 0,
             pp: None,
+            prefill_cap: u32::MAX,
         }
     }
 
@@ -504,10 +510,11 @@ impl Scheduler {
                     .kv_cache_manager
                     .content_blocks_for_tokens(req.num_cached_tokens)
                     .min(landed_blocks as usize);
+                let cached_blocks = self
+                    .kv_cache_manager
+                    .publish_transferred_blocks(&mut req, cached_blocks);
                 req.num_cached_tokens =
                     (cached_blocks as u32).saturating_mul(self.kv_cache_manager.block_size());
-                self.kv_cache_manager
-                    .publish_transferred_blocks(&mut req, cached_blocks);
                 if self.load_overlap == LoadOverlap::Layerwise && self.promote_fill.stages() {
                     req.load_overlap_credit = req
                         .load_started_at
@@ -654,6 +661,13 @@ impl Scheduler {
 
         // Phase 0: free finished requests' blocks before any new allocation.
         self.reap_finished(current_time, &mut decision.completed);
+        // SPOTLAB: vLLM 0.32 applies the long-prefill threshold only when
+        // there is someone to starve (legacy gate L3).
+        self.prefill_cap = if self.config.enable_chunked_prefill {
+            self.long_prefill_cap()
+        } else {
+            u32::MAX
+        };
 
         // Prefetches due now start before admission competes for the
         // free blocks they land in.
@@ -744,6 +758,12 @@ impl Scheduler {
                 }
 
                 let selected_idx = self.select_next_waiting_request();
+                // SPOTLAB: A4 / L2. A resumed request's full output blocks.
+                Self::extend_output_hashes(
+                    &self.config,
+                    &self.kv_cache_manager,
+                    &mut self.waiting[selected_idx],
+                );
                 let request = &self.waiting[selected_idx];
 
                 if self.config.enable_preemption_free && !self.can_admit_without_preemption(request)
@@ -775,10 +795,12 @@ impl Scheduler {
                         break;
                     }
                     let extra = if pad { self.spec_nextn } else { 0 };
-                    if !self
-                        .kv_cache_manager
-                        .can_grow_to(request, computed + tokens_to_schedule + self.spec_lookahead)
-                    {
+                    if !self.kv_cache_manager.can_reserve_to(
+                        request,
+                        computed + tokens_to_schedule + self.spec_lookahead,
+                        computed + tokens_to_schedule,
+                        computed,
+                    ) {
                         break;
                     }
                     let mut request = self.waiting.remove(selected_idx).unwrap();
@@ -787,7 +809,12 @@ impl Scheduler {
                     // reference (they were skipped by the transfer); the
                     // rest are fresh and publish the prompt's hashes here.
                     self.kv_cache_manager
-                        .allocate_blocks(&mut request, tokens_to_schedule + self.spec_lookahead)
+                        .allocate_with_lookahead(
+                            &mut request,
+                            tokens_to_schedule,
+                            self.spec_lookahead,
+                            computed,
+                        )
                         .expect("free-block check above guarantees allocation");
                     // SPOTLAB: patch 13.
                     self.kv_cache_manager.publish_boundary_states(
@@ -884,10 +911,11 @@ impl Scheduler {
                     // but leaves no room for the rest of the prompt would
                     // sit on the KV while running requests starve (and be
                     // released and re-promoted every time one grows).
-                    if !self
-                        .kv_cache_manager
-                        .can_grow_to(request, request.num_prompt_tokens)
-                    {
+                    if !self.kv_cache_manager.can_grow_to_cached(
+                        request,
+                        request.num_prompt_tokens,
+                        cached_tokens,
+                    ) {
                         // Nothing runs and nothing is in flight, so no block
                         // will free itself: the HBM is held by other waiting
                         // requests' landed promotions. Give those up (tier
@@ -994,8 +1022,18 @@ impl Scheduler {
                 // lookahead slots must fit (AISim `allocate_native_with_slots`;
                 // a waiting request never preempts for them).
                 let slot_end = cached_tokens + tokens_to_schedule + self.spec_lookahead;
-                if !self.kv_cache_manager.can_grow_to(request, gate_tokens)
-                    || !self.kv_cache_manager.can_grow_to(request, slot_end)
+                // SPOTLAB: A4. The admission hits are shared; blocks computed
+                // past them that another request already published are
+                // duplicates (they need blocks of their own).
+                if !self
+                    .kv_cache_manager
+                    .can_grow_to_cached(request, gate_tokens, cached_tokens)
+                    || !self.kv_cache_manager.can_reserve_to(
+                        request,
+                        slot_end,
+                        chunk_end,
+                        cached_tokens,
+                    )
                 {
                     // Nothing runs and nothing is in flight, so no block will
                     // free itself: the KV is held by other waiting requests'
@@ -1041,7 +1079,12 @@ impl Scheduler {
                 self.kv_cache_manager
                     .touch_boundary_state(&request, cached_tokens);
                 self.kv_cache_manager
-                    .allocate_blocks(&mut request, tokens_to_schedule + self.spec_lookahead)
+                    .allocate_with_lookahead(
+                        &mut request,
+                        tokens_to_schedule,
+                        self.spec_lookahead,
+                        cached_tokens,
+                    )
                     .expect("free-block check above guarantees allocation");
                 self.kv_cache_manager
                     .publish_boundary_states(&request, cached_tokens, chunk_end);
@@ -1084,6 +1127,12 @@ impl Scheduler {
                 idx += 1;
                 continue;
             }
+            // SPOTLAB: A4 / L2. Hash the request's newly full output blocks.
+            Self::extend_output_hashes(
+                &self.config,
+                &self.kv_cache_manager,
+                &mut self.running[idx],
+            );
             // SPOTLAB: patch 16 (spec). A migrated request lands straight in
             // `running` (patch 8) flagged `spec_pad` (Amendment A1): its first
             // decode pass is padded to `1 + nextn` positions, no valid draft,
@@ -1144,14 +1193,17 @@ impl Scheduler {
                 continue;
             }
 
-            if blocks_needed > 0 {
-                self.kv_cache_manager
-                    .allocate_blocks(
-                        &mut self.running[idx],
-                        tokens_to_schedule + self.spec_lookahead,
-                    )
-                    .expect("free-block check above guarantees allocation");
-            }
+            // SPOTLAB: A4 / L1. Allocate even with no new block: a private
+            // (partial) block that fills this step joins the hashed path.
+            let cached = self.running[idx].num_cached_tokens;
+            self.kv_cache_manager
+                .allocate_with_lookahead(
+                    &mut self.running[idx],
+                    tokens_to_schedule,
+                    self.spec_lookahead,
+                    cached,
+                )
+                .expect("free-block check above guarantees allocation");
             // SPOTLAB: patch 16 (spec). A decode pass verifies its bonus
             // position plus the (possibly trimmed) drafts.
             let drafts = if self.running[idx].is_prefill() {
@@ -1201,19 +1253,77 @@ impl Scheduler {
     }
 
     /// Prefix tokens whose compute can be skipped for `request`: block-aligned
-    /// and short of the whole prompt, so at least the last block is computed
-    /// (a fully cached prompt still needs a forward pass for its logits, as
-    /// in vLLM).
-    fn usable_cached_tokens(&self, request: &Request, cached: u32) -> u32 {
+    /// and short of every known token, so at least the last one is computed
+    /// (a fully cached sequence still needs a forward pass for its logits).
+    /// SPOTLAB: vLLM 0.32 `max_cache_hit_length = request.num_tokens - 1`,
+    /// prompt plus surviving output for a resumed request (pp.md §3.3 A4;
+    /// legacy gate L4). Shared with the PP path.
+    pub(crate) fn usable_cached_tokens(&self, request: &Request, cached: u32) -> u32 {
         let block_size = self.config.block_size.max(1);
-        let cap = request.num_prompt_tokens.saturating_sub(1);
+        let cap = Self::known_tokens(request).saturating_sub(1);
         (cached.min(cap) / block_size) * block_size
+    }
+
+    /// SPOTLAB: vLLM 0.32 `schedule()`: the long-prefill threshold caps a
+    /// chunk only when positive and more than one request is running or
+    /// waiting ("nobody to starve" otherwise; legacy gate L3). Requests
+    /// parked on a KV load count as waiting, as vLLM keeps them in its
+    /// waiting queue. Shared with the PP path.
+    pub(crate) fn long_prefill_cap(&self) -> u32 {
+        let threshold = self.config.long_prefill_token_threshold;
+        let queued = self.running.len()
+            + self.waiting.len()
+            + self.pending_transfers.len()
+            + self.pending_storage.len();
+        if threshold > 0 && queued > 1 {
+            threshold
+        } else {
+            u32::MAX
+        }
+    }
+
+    /// Extend `r`'s block hashes over every full block of its known tokens
+    /// (pp.md §3.3 A4; legacy gate L2): as vLLM's request block hasher
+    /// covers generated tokens too, blocks past the workload's prompt hashes
+    /// get a deterministic per-request hash, so freed full output blocks
+    /// join the LRU tail and a preempted request can re-hit them. Only for
+    /// requests whose prompt is fully hashed, with prefix caching on, on a
+    /// worker without KV tiers below HBM (tier write-through and outlook
+    /// prefetch of output blocks are not modeled). Shared with the PP path.
+    pub(crate) fn extend_output_hashes(
+        config: &SchedulerConfig,
+        kv: &KVCacheManager,
+        r: &mut Request,
+    ) {
+        let bs = config.block_size.max(1);
+        if !config.enable_prefix_caching
+            || (r.prompt_block_hashes.len() as u32) < r.num_prompt_tokens / bs
+        {
+            return;
+        }
+        let want = (Self::known_tokens(r) / bs) as usize;
+        if r.prompt_block_hashes.len() >= want || kv.num_tiers() > 0 {
+            return;
+        }
+        let id = r
+            .request_id
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+        // Blocks already held anonymously that gain a hash stay private (off
+        // the hashed path) until the next allocation moves them onto it.
+        let held = r.kv_blocks.len();
+        let before = r.prompt_block_hashes.len();
+        r.kv_private += (held.min(want) - held.min(before)) as u32;
+        while r.prompt_block_hashes.len() < want {
+            let k = r.prompt_block_hashes.len() as u64;
+            r.prompt_block_hashes.push(splitmix64(id ^ splitmix64(k ^ 0x6f75_7470_7574)));
+        }
     }
 
     /// Positions to compute for `request` this step under `token_budget`,
     /// given that `computed` positions are already resident. Prefill is
     /// capped at the remaining prefill (never crossing into decode) and at
-    /// the chunked-prefill threshold; decode processes one bonus position
+    /// this step's long-prefill cap (`prefill_cap`); decode processes one bonus position
     /// plus the pending speculative draft.
     fn tokens_to_schedule_from(&self, request: &Request, computed: u32, token_budget: u32) -> u32 {
         let planned = request.planned_positions();
@@ -1223,10 +1333,7 @@ impl Scheduler {
         let mut tokens = (planned - computed).min(token_budget);
         let prefill_len = request.prefill_len();
         if computed < prefill_len {
-            tokens = tokens.min(prefill_len - computed);
-            if self.config.enable_chunked_prefill && self.config.long_prefill_token_threshold > 0 {
-                tokens = tokens.min(self.config.long_prefill_token_threshold);
-            }
+            tokens = tokens.min(prefill_len - computed).min(self.prefill_cap);
         } else {
             // `pending_draft_len` (decided last iteration; 0 if speculation
             // is off) makes the step process `1 + draft` positions, so the
@@ -1839,6 +1946,13 @@ impl Scheduler {
         self.kv_cache_manager.free_request(&mut req);
         Some(req)
     }
+}
+
+fn splitmix64(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 /// SPOTLAB: patch 10. The queue of a [`Scheduler`] a request is in.
@@ -3458,5 +3572,202 @@ mod tests {
         assert_eq!(waiting, vec!["resumed", "holding"]);
         assert_eq!(running_ids(&s), vec!["run"]);
         assert!(s.take_unstarted().is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // SPOTLAB: legacy vLLM 0.32 fixes (docs/design/reviews/legacy-vllm-fixes.md;
+    // reproducers from docs/design/reviews/legacy-gate-result.md L1-L4).
+
+    /// A legacy (non-pipelined) scheduler with prefix caching and chunked
+    /// prefill over exactly `blocks` KV blocks of 16 tokens.
+    fn legacy_cached(edit: impl FnOnce(&mut SchedulerConfig), blocks: u64) -> Scheduler {
+        let mut config = Config::test_default();
+        config.scheduler.enable_chunked_prefill = true;
+        config.scheduler.long_prefill_token_threshold = 0;
+        config.scheduler.admission = AdmissionRule::FullSequence;
+        edit(&mut config.scheduler);
+        assert_eq!(config.scheduler.block_size, 16);
+        let per_block = config.model.kv_storage_bytes(config.scheduler.block_size);
+        let kv = kv_manager(&config, blocks * per_block, true);
+        scheduler_from(config, kv)
+    }
+
+    fn hashed_request(id: &str, prompt: u32, output: u32, hashes: &[u64]) -> Request {
+        let mut r = create_test_request(id, prompt, output);
+        r.prompt_block_hashes = hashes.to_vec();
+        r
+    }
+
+    /// One engine step at `t`: schedule, then compute every scheduled entry.
+    fn legacy_step(s: &mut Scheduler, t: f64) -> Vec<(String, u32, u32)> {
+        let d = s.schedule(t);
+        let shape = d
+            .batch
+            .iter()
+            .map(|e| {
+                let r = &s.running()[e.idx];
+                (r.request_id.clone(), r.num_computed_tokens, e.num_tokens)
+            })
+            .collect();
+        apply(s, &d, t + 0.5);
+        shape
+    }
+
+    fn legacy_drain(s: &mut Scheduler, t0: f64) -> Vec<Vec<(String, u32, u32)>> {
+        let mut out = Vec::new();
+        for k in 0..10_000 {
+            if s.running().is_empty() && s.waiting().is_empty() {
+                // Reap the last finishers so their blocks are freed.
+                s.schedule(t0 + k as f64);
+                return out;
+            }
+            out.push(legacy_step(s, t0 + k as f64));
+        }
+        panic!("did not drain");
+    }
+
+    fn sh(v: &[(&str, u32, u32)]) -> Vec<(String, u32, u32)> {
+        v.iter().map(|&(a, b, c)| (a.to_string(), b, c)).collect()
+    }
+
+    #[test]
+    fn legacy_l1_a_partial_prompt_block_is_not_a_prefix_hit() {
+        // Gate fixture fx_prefix_partial_block: A and B share a 64-token
+        // prompt, threshold 10. A's first chunk leaves block 0 partial, so
+        // B (admitted in the same step) has no hit: both run in lockstep.
+        let mut s = legacy_cached(
+            |c| {
+                c.max_num_batched_tokens = 64;
+                c.long_prefill_token_threshold = 10;
+            },
+            1000,
+        );
+        s.add_request(hashed_request("A", 64, 1, &[1, 2, 3, 4]));
+        s.add_request(hashed_request("B", 64, 1, &[1, 2, 3, 4]));
+        assert_eq!(legacy_step(&mut s, 0.0), sh(&[("A", 0, 10), ("B", 0, 10)]));
+        assert_eq!(s.running()[1].num_cached_tokens, 0);
+        let rest = legacy_drain(&mut s, 1.0);
+        let steps = 1 + rest.iter().filter(|b| !b.is_empty()).count();
+        assert_eq!(steps, 7);
+        assert_eq!(s.kv_cache_manager().num_free_blocks(), 1000);
+    }
+
+    #[test]
+    fn legacy_lookahead_cannot_publish_a_session_extension_hash() {
+        let mut s = legacy_cached(|c| c.max_num_batched_tokens = 64, 8);
+        s.set_speculation(1, 1);
+        let mut a = hashed_request("A", 31, 1, &[1, 2]);
+        a.session = Some(Box::new(crate::request::SessionStep {
+            session: 0,
+            step: 0,
+            gap: 0.0,
+            shared_tokens: 0,
+            shared_prefill_tokens: 0,
+            shared_decode_tokens: 0,
+            kind: None,
+            parent_bytes_written: None,
+            reuse_distance_bytes: None,
+            parent_bytes_touched: None,
+            reuse_touched_bytes: None,
+            next_gap: None,
+            next_shared_tokens: 32,
+        }));
+        s.add_request(a);
+        assert_eq!(legacy_step(&mut s, 0.0), sh(&[("A", 0, 31)]));
+        assert_eq!(s.running()[0].kv_blocks.len(), 2);
+        let probe = hashed_request("probe", 33, 1, &[1, 2]);
+        assert_eq!(
+            s.kv_cache_manager().peek_prefix_cache(&probe).hbm_tokens,
+            16
+        );
+    }
+
+    #[test]
+    fn legacy_l1_readmission_hits_only_full_blocks() {
+        // fx_kv_pressure's mechanism: B computed 47 positions when it is
+        // preempted. Blocks 0 and 1 are full and cached; block 2 is not.
+        let mut s = legacy_cached(|c| c.max_num_batched_tokens = 47, 1000);
+        s.add_request(hashed_request("B", 64, 2, &[1, 2, 3, 4]));
+        assert_eq!(legacy_step(&mut s, 0.0), sh(&[("B", 0, 47)]));
+        let mut b = s.running.remove(0);
+        s.preempt_request(&mut b);
+        assert_eq!(s.kv_cache_manager().peek_prefix_cache(&b).hbm_tokens, 32);
+        s.waiting.push_front(b);
+        assert_eq!(legacy_step(&mut s, 1.0), sh(&[("B", 32, 32)]));
+    }
+
+    #[test]
+    fn legacy_l3_a_lone_request_is_not_clipped_by_the_threshold() {
+        // Gate fixture fx_threshold_lone: one 40-token prompt, threshold 8.
+        let mut s = legacy_cached(
+            |c| {
+                c.max_num_batched_tokens = 64;
+                c.long_prefill_token_threshold = 8;
+            },
+            1000,
+        );
+        s.add_request(create_test_request("a", 40, 2));
+        assert_eq!(legacy_step(&mut s, 0.0), sh(&[("a", 0, 40)]));
+        // With two requests the threshold applies to both.
+        let mut s = legacy_cached(
+            |c| {
+                c.max_num_batched_tokens = 64;
+                c.long_prefill_token_threshold = 8;
+            },
+            1000,
+        );
+        s.add_request(create_test_request("a", 40, 2));
+        s.add_request(create_test_request("b", 40, 2));
+        assert_eq!(legacy_step(&mut s, 0.0), sh(&[("a", 0, 8), ("b", 0, 8)]));
+    }
+
+    #[test]
+    fn legacy_l2_freed_full_output_blocks_are_hashed_and_join_the_lru_tail() {
+        // Gate fixture fx_output_block_lru (pp.md §9): 6 blocks of 16.
+        let mut s = legacy_cached(|c| c.max_num_batched_tokens = 64, 6);
+        // V: the 32-token prefix pv (2 blocks), cached after it finishes.
+        s.add_request(hashed_request("v", 32, 1, &[1, 2]));
+        legacy_drain(&mut s, 0.0);
+        // F: 1 prompt block, a full output block and a partial one. Its
+        // full output block is hashed: freed to the LRU tail, after V's.
+        s.add_request(hashed_request("f", 16, 18, &[3]));
+        legacy_drain(&mut s, 100.0);
+        // N takes 3 blocks: F's unhashed partial block, the never-used
+        // block, then the LRU head: V's second block.
+        s.add_request(hashed_request("n", 48, 1, &[4, 5, 6]));
+        legacy_drain(&mut s, 200.0);
+        // W (pv + 1 token) hits only V's first block.
+        s.add_request(hashed_request("w", 33, 1, &[1, 2]));
+        let b = legacy_drain(&mut s, 300.0);
+        assert_eq!(b[0], sh(&[("w", 16, 17)]));
+        assert_eq!(s.kv_cache_manager().num_free_blocks(), 6);
+    }
+
+    /// Run a 16-token hashed prompt to `outputs` committed tokens, preempt
+    /// it, and return the first step after re-admission.
+    fn legacy_readmit_after(outputs: u32) -> Vec<(String, u32, u32)> {
+        let mut s = legacy_cached(|c| c.max_num_batched_tokens = 64, 100);
+        s.add_request(hashed_request("a", 16, 40, &[9]));
+        let mut t = 0.0;
+        while s.running().first().is_none_or(|r| r.num_output_tokens < outputs) {
+            legacy_step(&mut s, t);
+            t += 1.0;
+        }
+        let mut a = s.running.remove(0);
+        s.preempt_request(&mut a);
+        assert_eq!(a.num_output_tokens, outputs);
+        s.waiting.push_front(a);
+        legacy_step(&mut s, t)
+    }
+
+    #[test]
+    fn legacy_l2_l4_readmission_hits_its_own_output_blocks_up_to_num_tokens_minus_one() {
+        // A preempted request re-hits its full output blocks (L2), capped at
+        // vLLM's num_tokens - 1 (L4), not prompt - 1. 36 known tokens: two
+        // full blocks hit, 4 positions computed.
+        assert_eq!(legacy_readmit_after(20), sh(&[("a", 32, 4)]));
+        // Block-aligned known length (32): the final token is excluded, so
+        // only block 0 hits and block 1 (16 positions) is recomputed.
+        assert_eq!(legacy_readmit_after(16), sh(&[("a", 16, 16)]));
     }
 }

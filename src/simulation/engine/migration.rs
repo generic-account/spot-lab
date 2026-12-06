@@ -831,11 +831,13 @@ impl Engine {
         // 3. The request lands in what the shell held.
         req.worker = Some(m.dst.0);
         prepare_landing(&mut req);
+        // The copied context shares what the destination already holds.
+        let shared = req.num_computed_tokens;
         let got = p
             .worker_mut(m.dst_slot)
             .scheduler
             .kv_cache_manager_mut()
-            .allocate_blocks(&mut req, 1);
+            .allocate_blocks_sharing(&mut req, 1, shared);
         debug_assert!(got.is_some(), "a migrated request fits its shell's blocks");
         // 4. Appended to the destination's running set.
         p.worker_mut(m.dst_slot).scheduler.readmit_running(req);

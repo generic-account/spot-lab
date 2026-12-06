@@ -567,6 +567,24 @@ def test_gate_run_rejects_empty_or_unknown_case_selection(tmp_path):
         gate_run.main(["--out", str(tmp_path), "--cases", "fx_four_chunks,typo"])
 
 
+def test_kv_keeps_every_duplicate_copy_and_evicts_only_the_recycled_one():
+    """vLLM BlockHashToBlockMap (Codex review of fb3b089, item 2): the same hash published on
+    two allocations keeps both copies; releasing the first and reusing its slot leaves the
+    second copy hittable."""
+    from tools.pp_reference.kv import KVManager
+    kv = KVManager(num_blocks=2, block_size=16)
+    a, b = kv.allocate(1), kv.allocate(1)
+    assert kv.publish(a[0], "h") is True    # first copy
+    assert kv.publish(b[0], "h") is False   # a further copy, still cached
+    assert kv.lookup(["h"]) == a            # the first inserted copy
+    kv.release(a)
+    assert kv.allocate(1) == a              # recycles A's copy (LRU head) ...
+    assert kv.lookup(["h"]) == b            # ... and B's live copy still hits
+    kv.release(b)
+    assert kv.lookup(["h"]) == b and kv.num_free == 1
+    kv.check()
+
+
 # ---- per-stage timing (pp.md §3.2; DECISIONS.md D31) ----------------------------------
 from tools.pp_reference.spec import StageSplit  # noqa: E402
 

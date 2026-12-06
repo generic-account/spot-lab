@@ -409,7 +409,12 @@ impl Flows {
     /// SPOTLAB: patch 4. Set an edge's capacity, from the last advance on
     /// (advance to the time of the change first); rates are recomputed.
     pub fn set_capacity(&mut self, edge: EdgeId, bytes_per_sec: f64) {
-        self.settle_bucket_clock();
+        if self.bucket_mode {
+            self.settle_bucket_clock();
+        } else {
+            // Attribute the lazy interval to the capacity in effect during it.
+            self.integrate(self.now);
+        }
         self.buckets.remove(&edge);
         self.edges[edge].capacity = bytes_per_sec;
         self.rates_dirty = true;
@@ -653,6 +658,18 @@ impl Flows {
     /// Recompute rates if the in-flight set changed since the last time.
     fn ensure_rates(&mut self) {
         if self.rates_dirty {
+            // SPOTLAB (B1): the fast path of `advance` moves `self.now` without
+            // settling each transfer, and `add_edge` / `mark_nic` /
+            // `cancel` / `tag` set `rates_dirty` without
+            // settling either. `next_done_at` below is `self.now + remaining /
+            // rate`, so settle every transfer to `self.now` under its old
+            // rate first; otherwise the completion is armed late by the time
+            // since the last settle (docs/design/reviews/b1/). A no-op when
+            // nothing is lazy (dt = 0), so bit-identical then.
+            if !self.bucket_mode {
+                let now = self.now;
+                self.integrate(now);
+            }
             self.recompute_rates();
             self.rates_dirty = false;
             let eps = self.done_eps();
@@ -2506,6 +2523,73 @@ mod tests {
         assert_eq!(st.class, FlowClass::Wl);
         assert!(approx(s(FlowClass::Wl).mean_slowdown().unwrap(), 3.0));
         assert!(f.take_flow_stat("wl:x").is_none());
+    }
+
+    /// SPOTLAB (B1): a rate change that does not settle progress (here a new
+    /// edge, as when a replacement node joins the graph) after a fast-path
+    /// advance must not arm the completion late. One transfer of 10 B on a
+    /// 1 B/s edge, submitted at 0, completes at 10 whatever else happens to
+    /// the graph meanwhile.
+    #[test]
+    fn b1_rate_change_after_lazy_advance_keeps_completion_time() {
+        let mut f = Flows::new();
+        let e = f.add_edge("nic", 1.0);
+        f.submit("wl:a".into(), Owner::External, vec![e], 10, 0.0, 0.0);
+        assert!(f.advance(0.0).is_empty());
+        assert!(approx(f.next_completion_delay().unwrap(), 10.0));
+        // Fast path: nothing changes, nothing completes; progress stays lazy.
+        assert!(f.advance(4.0).is_empty());
+        // A rate-dirtying change that does not settle (another node's edge).
+        let _other = f.add_edge("nic2", 5.0);
+        // The next advance recomputes rates at the old clock (4.0).
+        assert!(f.advance(5.0).is_empty());
+        assert!(
+            approx(f.next_completion_delay().unwrap(), 5.0),
+            "armed at {:?}, expected 5.0 from t = 5",
+            f.next_completion_delay()
+        );
+        assert!(f.advance(9.5).is_empty());
+        let done = f.advance(10.0);
+        assert_eq!(done, vec![(Owner::External, "wl:a".to_string())], "completes at t = 10");
+    }
+
+    #[test]
+    fn capacity_change_charges_lazy_nic_seconds_at_the_old_capacity() {
+        let mut f = Flows::new();
+        let edge = f.add_edge("nic", 1.0);
+        f.mark_nic(edge);
+        f.submit("wl:a".into(), Owner::External, vec![edge], 10, 0.0, 0.0);
+        assert!(f.advance(0.0).is_empty());
+        assert!(f.advance(4.0).is_empty());
+        assert_eq!(f.edges()[edge].bytes_moved, 0.0, "advance stayed lazy");
+
+        f.set_capacity(edge, 2.0);
+        assert_eq!(f.next_completion_delay(), Some(3.0));
+        assert_eq!(f.edges()[edge].bytes_moved, 4.0);
+        assert_eq!(f.class_stats[FlowClass::Wl.idx()].nic_seconds, 4.0);
+        assert_eq!(f.advance(7.0), vec![(Owner::External, "wl:a".to_string())]);
+        assert_eq!(f.edges()[edge].bytes_moved, 10.0);
+        assert_eq!(f.class_stats[FlowClass::Wl.idx()].nic_seconds, 7.0);
+    }
+
+    /// The same through `next_completion_delay` directly (no advance between
+    /// the change and the read): `cancel` of a sibling after a lazy advance.
+    #[test]
+    fn b1_cancel_after_lazy_advance_reads_correct_delay() {
+        let mut f = Flows::new();
+        let e = f.add_edge("nic", 2.0);
+        let x = f.add_edge("x", 100.0);
+        f.submit("wl:a".into(), Owner::External, vec![e], 10, 0.0, 0.0);
+        f.submit("wl:b".into(), Owner::External, vec![x], 1000, 0.0, 0.0);
+        assert!(f.advance(0.0).is_empty());
+        // a alone on `nic`: 2 B/s, done at 5.
+        assert!(f.advance(2.0).is_empty()); // fast path, a lazy at 0
+        f.cancel("wl:b");
+        assert!(
+            approx(f.next_completion_delay().unwrap(), 3.0),
+            "armed {:?} from t = 2, expected 3.0",
+            f.next_completion_delay()
+        );
     }
 
     /// SPOTLAB: patch 17. `class_stats_at(t)` is what a drain to `t` would
