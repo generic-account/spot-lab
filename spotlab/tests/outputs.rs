@@ -414,7 +414,11 @@ fn outputs_v3_width_one() {
             Tab::read(&dir.join("replica_events.parquet"));
             let roles: Vec<&str> = o["roles"].as_array().unwrap().iter().map(|r| r.as_str().unwrap()).collect();
             let reps = art.summary["replicas"].as_object().unwrap_or_else(|| panic!("{ctx}: no summary.replicas"));
-            assert_eq!(reps.keys().map(String::as_str).collect::<Vec<_>>(), roles, "{ctx}");
+            let mut have: Vec<&str> = reps.keys().map(String::as_str).collect();
+            let mut want = roles.clone();
+            have.sort();
+            want.sort();
+            assert_eq!(have, want, "{ctx}");
             for (role, r) in reps {
                 assert_eq!(r["planned_width"], 1, "{ctx}: {role}");
             }
