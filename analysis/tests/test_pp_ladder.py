@@ -140,6 +140,29 @@ def test_check_identity():
     assert not L.check_identity(req, req, 5.0, 5.01)["checks"]["cost_equal"]
 
 
+def test_planned_keys_strict(tmp_path):
+    """Strict run reading checks the planner keys, not counts: a missing planned key, a run the plan
+    does not list, or a failed run is an error."""
+    import json
+
+    plan, runs = tmp_path / "plans" / "x", tmp_path / "runs_x"
+    plan.mkdir(parents=True)
+    runs.mkdir()
+    (plan / "plan.jsonl").write_text("".join(json.dumps({"planner_key": k, "status": "planned"}) + "\n"
+                                             for k in ("a", "b")) + json.dumps({"planner_key": "c", "status": "skipped"}) + "\n")
+    def index(*entries):
+        (runs / "index.jsonl").write_text("".join(json.dumps({"planner_key": k, "status": st}) + "\n" for k, st in entries))
+    index(("a", "ok"), ("b", "ok"))
+    assert L.check_planned_keys(runs)["pass"] and L.find_plan(runs) == plan
+    index(("a", "ok"), ("z", "ok"))
+    k = L.check_planned_keys(runs)
+    assert not k["pass"] and k["missing"] == ["b"] and k["unexpected"] == ["z"]
+    index(("a", "ok"), ("b", "error"))
+    assert L.check_planned_keys(runs)["missing"] == ["b"]
+    with pytest.raises(FileNotFoundError, match="no plan dir"):
+        L.check_planned_keys(tmp_path / "elsewhere")
+
+
 def test_shrink_timeline_hand_calculation():
     """Step 5 closed form on the l5 inputs (70B BF16 PP6 -> 5, g6e.2xlarge, lone, kill at 610 s):
     survivors are past the NIC burst window (0.625 GB/s), the replacement within it and
@@ -244,6 +267,9 @@ def test_step5_one_successful_arm_fails(monkeypatch, tmp_path):
     its own checks. step5 must still fail (arms), and the CLI exits 1."""
     from analysis import outputs as O
 
+    # the planner-key check of strict reading is tested on its own (test_planned_keys_strict)
+    monkeypatch.setattr(L, "check_planned_keys", lambda d, p=None: {"pass": True})
+
     (tmp_path / "index.jsonl").write_text("")
     monkeypatch.setattr(O, "runs_table", lambda d: pd.DataFrame(
         {"run_id": ["c"], "status": ["ok"], "run_dir": [str(tmp_path)], "mode": ["long_horizon"]}))
@@ -257,6 +283,9 @@ def test_step5_one_successful_arm_fails(monkeypatch, tmp_path):
 
 def test_step5_fails_loudly_on_a_missing_or_failed_arm(monkeypatch, tmp_path):
     from analysis import outputs as O
+
+    # the planner-key check of strict reading is tested on its own (test_planned_keys_strict)
+    monkeypatch.setattr(L, "check_planned_keys", lambda d, p=None: {"pass": True})
 
     # No runs at all (no index): an error.
     with pytest.raises(FileNotFoundError):
@@ -272,23 +301,3 @@ def test_step5_fails_loudly_on_a_missing_or_failed_arm(monkeypatch, tmp_path):
         {"run_id": ["a"], "status": ["ok"], "run_dir": [str(tmp_path)], "mode": ["failure_free"]}))
     res = L.step5(tmp_path)
     assert [r["check"] for r in res] == ["arms"] and not res[0]["pass"]
-
-
-def test_steady_intervals_decode_only():
-    """Pure decode = no prefill in the interval nor its neighbours (a pass is counted where it starts
-    and may run into the next interval); missing fields and passes as long as an interval fail."""
-    ts = pd.DataFrame({"t_lo": [0, 1, 2, 3, 4, 5], "t_hi": [1, 2, 3, 4, 5, 6], "iters": [5] * 6, "waiting": [3] * 6,
-                       "batch_mean": [8.0] * 6, "prefill_tokens": [0, 100, 0, 0, 0, 0], "busy_s": [0.5] * 6})
-    assert list(L.steady_intervals(ts)["t_lo"]) == [1, 2, 3, 4]
-    assert list(L.steady_intervals(ts, decode_only=True)["t_lo"]) == [3, 4]
-    with pytest.raises(ValueError, match="nulls"):
-        L.steady_intervals(ts.assign(prefill_tokens=[0, None, 0, 0, 0, 0]), decode_only=True)
-    with pytest.raises(ValueError, match="no busy_s"):
-        L.steady_intervals(ts.drop(columns="busy_s"), decode_only=True)
-    with pytest.raises(ValueError, match="not shorter"):
-        L.steady_intervals(ts.assign(busy_s=[5.0] * 6), decode_only=True)
-    # every backlogged interval has prefill nearby: not applicable (and not a pass), with the preemptions
-    kv = ts.assign(prefill_tokens=[0, 100, 0, 100, 0, 0], preemptions=[0, 2, 3, 4, 5, 0])
-    r = L.check_saturated(kv, TB, 1, ctx=640, decode_only=True)
-    assert not r["pass"] and r["applicable"] is False
-    assert "of 4" in r["why"] and "14 preemptions" in r["why"]

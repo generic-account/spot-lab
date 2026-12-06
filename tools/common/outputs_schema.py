@@ -50,11 +50,17 @@ TABLES = {
     "ts_replica": ("ts_replica.parquet", "ts_replica.v1"),
     "actions": ("actions.parquet", "actions.v1"),
     "pp_replica_events": ("pp_replica_events.parquet", "pp_replica_events.v1"),
+    # Per-pass tables (§6.7.9): any level, only with `spotlab-run --passes` (outputs.json "passes").
+    "passes": ("passes.parquet", "passes.v1"),
+    "pass_entries": ("pass_entries.parquet", "pass_entries.v1"),
+    "pp_stages": ("pp_stages.parquet", "pp_stages.v1"),
 }
+PASS_TABLES = ("passes", "pass_entries", "pp_stages")
 
 
-def tables_for(level: str, workload_form: str, schema: str = OUTPUTS_SCHEMA) -> List[str]:
-    """Tables a run at `level` writes. `sessions` only for `workload_form == "session"`."""
+def tables_for(level: str, workload_form: str, schema: str = OUTPUTS_SCHEMA, passes: bool = False) -> List[str]:
+    """Tables a run at `level` writes. `sessions` only for `workload_form == "session"`; the
+    per-pass tables only with ``passes`` (`spotlab-run --passes`, outputs.json ``"passes": true``)."""
     if level not in LEVELS:
         raise ValueError(f"unknown output level {level!r}")
     out = ["actions", "ts_fleet", "ts_role"]
@@ -64,6 +70,8 @@ def tables_for(level: str, workload_form: str, schema: str = OUTPUTS_SCHEMA) -> 
         out.append("flows")
     if schema == PP_OUTPUTS_SCHEMA:
         out.append("pp_replica_events")
+    if passes:
+        out += list(PASS_TABLES)
     return out
 
 
@@ -340,10 +348,46 @@ PP_REPLICA_EVENTS = [
     Col("failure_json", "string", True, "-", "serialized PpFailure for invalidated executions"),
 ]
 
+PASSES = [
+    Col("pass", "u64", False, "-", "pass number: 0, 1, 2, ... in report order (a pipelined PP pass at retirement, any other at its start)"),
+    Col("pool", "u8", False, "-", "IL pool of the pass"),
+    Col("worker", "u32", False, "-", "IL global worker id (leader) that ran the pass"),
+    Col("start_s", "f64", False, "s (abs)", "pass start; a pipelined PP pass: its submission"),
+    Col("end_s", "f64", False, "s (abs)", "pass end; a pipelined PP pass: its retirement (passes lost in flight with their worker are absent)"),
+    Col("entries", "u16", False, "requests", "pass_entries rows of the pass (saturates)"),
+    Col("rows", "u32", False, "tokens", "positions computed: sum of the entries' num_tokens (saturates)"),
+    Col("pp_seq", "u64", True, "-", "pipelined PP pass: batch submission sequence on the worker; null otherwise"),
+    Col("pp_step", "u64", True, "-", "async V2 PP pass: the scheduler step that formed it (zero-row steps form no pass: gaps); null under sync V1 and otherwise"),
+]
+
+PASS_ENTRIES = [
+    Col("pass", "u64", False, "-", "the pass (joins passes.parquet)"),
+    Col("copy", "u32", False, "-", "RequestId copy of the entry (joins requests.parquet)"),
+    Col("req_id", "dict", False, "-", "file request id of the entry (joins requests.parquet)"),
+    Col("prefill", "bool", False, "-", "the request was in prefill before the pass"),
+    Col("context_tokens", "u32", False, "tokens", "positions resident before the pass (prefix KV of a prefill chunk; context of a decode)"),
+    Col("num_tokens", "u32", False, "tokens", "positions computed: the prefill chunk or the decode verify width"),
+    Col("num_output", "u16", False, "tokens", "output tokens the pass produced for the entry (saturates)"),
+    Col("dropped", "bool", False, "-", "pipelined PP pass: the request left while the pass was in flight (cancelled, preempted, or async V2: finished before a decode formed after its EOS, a wasted row); computed and priced at submission, num_output 0"),
+]
+
+PP_STAGES = [
+    Col("pass", "u64", False, "-", "the retired pipelined PP pass (joins passes.parquet)"),
+    Col("stage", "u16", False, "-", "pipeline stage 0..P-1"),
+    Col("stages", "u16", False, "-", "P of the execution that ran the pass (a re-formed replica, e.g. pp_shrink_restart, has its own)"),
+    Col("tau_s", "f64", False, "s", "planned compute time of the stage (per-stage split, else T/P)"),
+    Col("compute_start_s", "f64", False, "s (abs)", "stage compute start"),
+    Col("compute_end_s", "f64", False, "s (abs)", "stage compute end"),
+    Col("hop_start_s", "f64", True, "s (abs)", "start of the hop out of this stage; null on the last stage"),
+    Col("hop_end_s", "f64", True, "s (abs)", "end of that hop; null on the last stage"),
+    Col("wire_bytes", "u64", True, "bytes", "bytes of that hop across the TP slices; null on the last stage"),
+]
+
 COLUMNS: Dict[str, List[Col]] = {
     "requests": REQUESTS, "sessions": SESSIONS, "flows": FLOWS, "ts_fleet": TS_FLEET,
     "ts_role": TS_ROLE, "ts_replica": TS_REPLICA, "actions": ACTIONS,
-    "pp_replica_events": PP_REPLICA_EVENTS,
+    "pp_replica_events": PP_REPLICA_EVENTS, "passes": PASSES, "pass_entries": PASS_ENTRIES,
+    "pp_stages": PP_STAGES,
 }
 
 # Row order every writer must produce (ties never occur for the keys given).
@@ -356,6 +400,9 @@ ROW_ORDER = {
     "ts_replica": "(t_lo, worker) ascending",
     "actions": "emission order (t_s non-decreasing)",
     "pp_replica_events": "(t_s, seq) ascending",
+    "passes": "pass ascending (0, 1, 2, ...)",
+    "pass_entries": "pass non-decreasing, entries in batch order",
+    "pp_stages": "(pass, stage) ascending",
 }
 
 
@@ -571,7 +618,7 @@ def read_jsonl(path: Path) -> List[dict]:
 
 # ------------------------------------------------------------------------------ outputs.json
 # Optional outputs.json keys: `anomalies` is written only when some observer count is nonzero.
-OUTPUTS_JSON_OPTIONAL = frozenset({"anomalies"})
+OUTPUTS_JSON_OPTIONAL = frozenset({"anomalies", "passes"})
 # Observer anomaly counters (never expected; each callback is ignored and counted).
 ANOMALIES = {
     "unknown_replica": "IL pass or replica removal on a replica the observer never registered",
@@ -604,7 +651,10 @@ def validate_outputs_json(o: dict) -> List[str]:
         errs.append("outputs.json: cost_attribution")
     if o["roles"] not in (["aggregated"], ["prefill", "decode"]):
         errs.append(f"outputs.json: roles {o['roles']!r} must be [aggregated] or [prefill, decode]")
-    want = {TABLES[t][0]: TABLES[t][1] for t in tables_for(o["level"], o["workload_form"], o["schema"])}
+    if o.get("passes", False) is not True and "passes" in o:
+        errs.append("outputs.json: passes must be true when present")
+    want = {TABLES[t][0]: TABLES[t][1]
+            for t in tables_for(o["level"], o["workload_form"], o["schema"], o.get("passes") is True)}
     if set(o["files"]) != set(want):
         errs.append(f"outputs.json: files {sorted(o['files'])} != {sorted(want)}")
     for f, meta in o["files"].items():
@@ -724,6 +774,14 @@ def _check_order(table: str, d: dict) -> List[str]:
         key = list(zip(d["start_s"], d["id"]))
     elif table == "pp_replica_events":
         key = list(zip(d["t_s"], d["seq"]))
+    elif table == "pp_stages":
+        key = list(zip(d["pass"], d["stage"]))
+    elif table == "passes":
+        key = d["pass"]
+        return [] if list(key) == list(range(len(key))) else [f"{table}: rows not {ROW_ORDER[table]}"]
+    elif table == "pass_entries":
+        key = d["pass"]
+        return [] if all(a <= b for a, b in zip(key, key[1:])) else [f"{table}: rows not in {ROW_ORDER[table]}"]
     elif table == "ts_fleet":
         key = d["t_lo"]
     elif table == "ts_role":
@@ -826,7 +884,7 @@ def validate_run_dir(run_dir: Path) -> List[str]:
         errs.append("outputs.json slo_names != summary.slo keys")
     errs += validate_summary_additions(summary, slo, o["workload_form"], o["roles"])
     t: Dict[str, dict] = {}
-    for name in tables_for(o["level"], o["workload_form"], o["schema"]):
+    for name in tables_for(o["level"], o["workload_form"], o["schema"], o.get("passes") is True):
         fname, _ = TABLES[name]
         fp = run_dir / fname
         if not fp.is_file():
@@ -1402,6 +1460,9 @@ _TITLES = {
     "ts_replica": "`ts_replica.parquet` (`ts_replica.v1`): one row per (interval, replica)",
     "actions": "`actions.parquet` (`actions.v1`): one row per action",
     "pp_replica_events": "`pp_replica_events.parquet` (`pp_replica_events.v1`, v2 only): one row per PP lifecycle transition",
+    "passes": "`passes.parquet` (`passes.v1`, `--passes` only, §6.7.9): one row per engine pass",
+    "pass_entries": "`pass_entries.parquet` (`pass_entries.v1`, `--passes` only): one row per entry of a pass",
+    "pp_stages": "`pp_stages.parquet` (`pp_stages.v1`, `--passes` only): one row per stage of a retired pipelined PP pass",
 }
 
 

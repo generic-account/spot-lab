@@ -75,6 +75,9 @@ def main() -> None:
     ap.add_argument("--spec", type=Path, default=None,
                     help="compiled AISim spec of the same tuple: adds stage_extras_ms (per-stage split)")
     a = ap.parse_args()
+    for flag, v in (("--tp", a.tp), ("--moe-tp", a.moe_tp), ("--moe-ep", a.moe_ep)):
+        if v is not None and v < 1:
+            ap.error(f"{flag} must be a positive integer (got {v})")
     if a.moe_tp is not None and a.moe_ep is None:
         ap.error("--moe-tp needs --moe-ep (expert TP is set together with the stage-local EP)")
     if a.moe_ep is not None and a.tp % a.moe_ep:

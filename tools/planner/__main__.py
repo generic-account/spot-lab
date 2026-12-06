@@ -181,6 +181,9 @@ def main(argv=None) -> int:
     p.add_argument("--timeout-s", type=float, default=None)
     p.add_argument("--outputs", choices=OUT.LEVELS, help="spotlab-run --outputs level (not part of any id); "
                                                        "default: not passed (the binary's default)")
+    p.add_argument("--passes", action="store_true",
+                   help="spotlab-run --passes: per-pass tables (schemas §6.7.9; also on with the spec's "
+                        "[outputs] passes = true); not part of any id")
     p = sub.add_parser("merge-runs", help="merge the runs dirs of `run --shard` into one runs dir")
     p.add_argument("out_runs", type=Path, help="new (empty) runs dir")
     p.add_argument("src_runs", nargs="+", type=Path)
@@ -250,7 +253,8 @@ def main(argv=None) -> int:
                              mem_cap_mb=a.mem_cap_mb, default_rss_mb=a.default_rss_mb,
                              default_sec_per_sim_hour=a.default_sec_per_sim_hour, retry_errors=a.retry_errors,
                              ignore_budget=a.ignore_budget, timeout_s=a.timeout_s,
-                             root=a.root, data_root=a.data_root, shard=a.shard, only=a.only, outputs=a.outputs)
+                             root=a.root, data_root=a.data_root, shard=a.shard, only=a.only, outputs=a.outputs,
+                             passes=a.passes)
         try:
             print(json.dumps(R.Runner(ro).run(), indent=1))
         except R.BudgetExceeded as e:

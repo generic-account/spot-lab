@@ -76,6 +76,16 @@ def test_replicated_kv_heads():
     assert il.kv_bytes_per_rank(1, 8) == pytest.approx(il.kv_bytes(1) / 4)
     assert il.kv_bytes_per_rank(1, 4) == pytest.approx(il.kv_bytes(1) / 4)
     assert il.kv_bytes_per_rank(1, 2) == pytest.approx(il.kv_bytes(1) / 2)
+    # K/V projection weights replicate with the heads: 94 layers x 2 x 4096 x 128 x 2 B x (1 - 4/8).
+    assert il.kv_proj_replicated_bytes(4) == 0.0
+    assert il.kv_proj_replicated_bytes(8) == pytest.approx(94 * 2 * 4096 * 128 * 2 * 0.5)
+    assert il.weight_bytes_per_rank(8) - il.weight_bytes / 8 == pytest.approx(94 * 2 ** 20, rel=0.02)
+    # The drafter's KV follows the same rule (MTP: one layer of the target's first group).
+    from tools.planner import speculation as S
+    assert S.drafter_kv_bytes_per_rank(il, "mtp", None, 8) == pytest.approx(2 * 1 * 128 * 2)
+    assert S.drafter_kv_bytes_per_rank(il, "mtp", None, 2) == pytest.approx(2 * 2 * 128 * 2)
+    assert S.adjust_capacity(1000, 10.0, 8, 64.0, 0.0, kv_extra_rank=10.0) == 500
+    assert S.adjust_capacity(1000, 10.0, 8, 80.0, 0.0) == 500
     # Heads that neither divide nor are divided by TP stay rejected (8 KV heads, TP 3; TP 16 > 8 GPUs).
     assert "tp_not_divide_kv_heads:3∤8" in reasons(check_role(rc(tp=3, replicas=6), ctx()))
 

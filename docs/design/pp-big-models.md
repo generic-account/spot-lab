@@ -3,8 +3,9 @@
 **Status (2026-12-06).** Ten big-model PP shapes plan, run and match hand checks failure-free with one replica:
 
 - Lone requests match closed forms to within 1.2e-5.
-- Saturated runs match a trace-driven event replay of the pipeline exactly (18 runs, including the `max_num_seqs = 512` sensitivity).
-- Qwen3-235B now has a single-node PP1 baseline on p5. Its lone check passes. Its saturated run is KV-bound, so the decode-only check does not apply to it (§3).
+- Saturated runs match an event replay derived from vLLM's sync V1 Q = P rules exactly: 19 runs, 15 PP > 1 and 4 PP1, including the `max_num_seqs = 512` sensitivity. Submit, per-stage compute, hop and retirement times agree in absolute time (≤ 1.1e-13 s), and wire bytes match the model dimensions.
+- Qwen3-235B has a single-node PP1 baseline on p5. Its lone and saturated checks pass (§3).
+- Runs can write per-pass tables (`spotlab-run --passes`, schemas §6.7.9) for every pool; the replay reads them directly.
 
 **Timing label.** "vLLM 0.32-class, sync V1 Q=P, per-stage split" (pp.md §3.3), with stage-local TP/EP AISim specs from `pp_coverage.json`. FP8 (`fp8dyn`, dynamic FP8 GEMMs) is a **sensitivity** and is reported separately from BF16 (AGENTS.md). Absolute numbers are vLLM 0.32-class.
 
@@ -14,16 +15,15 @@
 |---|---|
 | Specs | `experiments/pp_big/*.toml`, from `make_specs.py`: one `_survey` (shapes stage), `_lone` and `_sat` per arm, plus the Qwen PP1 and `_seq512` arms |
 | T(b) tables | `experiments/pp_big/tb_*.json`, from `experiments/pp_ladder/aisim_tb.py`, indexed by engine spec in `tables.json` |
-| Burst driver | `experiments/pp_big/burst_big.sh`: runs every plan, traces the saturated runs, checks lone; exits nonzero on any missing or failed run |
+| Burst driver | `experiments/pp_big/burst_big.sh`: runs every plan (saturated ones with `--passes`), checks planned keys and lone; exits nonzero on any failed job, missing or unexpected run |
 | Pass pricing | `experiments/pp_ladder/aisim_price_passes.py` (AISim venv) writes `pp_passes.priced.json` per run |
 | Checks | `python -m analysis.pp_ladder big --lone … --sat … --tables experiments/pp_big/tables.json` |
 
 **Workflow.**
 
-1. Burst runs the plans and reruns each saturated PP run with `SPOTLAB_PP_TRACE`. The rerun's `requests.parquet` must equal the original's.
-2. `analysis.pp_trace` compacts the trace into `pp_passes.parquet` in the run directory.
-3. Locally, `aisim_price_passes.py` prices every pass with AISim. The burst environment has no AISim Python.
-4. `pp_ladder big` runs the checks.
+1. Burst runs the plans. Saturated runs write the per-pass tables (`planner run --passes`); there is no traced rerun.
+2. Locally, `aisim_price_passes.py` prices every pass with AISim. The burst environment has no AISim Python.
+3. `pp_ladder big` runs the checks.
 
 ## 1. What changed to make these shapes plan and run
 
@@ -33,9 +33,11 @@
   - Qwen3-235B-A22B TP8 on H100 and L40S, each at EP1 and EP8.
 
   The new `PP1_BASELINE` list registers the Qwen H100 TP8 EP1/EP8 tuples as PP1 baselines too. It is kept separate from `EXTRA`, whose hash is test-guarded. `tools/coverage/add_baseline.py` appends these rows to `coverage.json` `tuples` idempotently. Don't use `report.py` for this: it rebuilds the file from `parts-pin` only and drops entries.
-- **Replicated KV heads** (`tools/planner/feasibility.py`, `catalog.py`).
+- **Replicated KV heads** (`tools/planner/feasibility.py`, `catalog.py`, `speculation.py`).
   - The rule `tp_not_divide_kv_heads` used to reject TP > num_kv_heads. vLLM replicates KV heads when tp % num_kv_heads == 0, so the planner now allows that case.
   - Each rank then holds one KV head: `ILModel.kv_bytes_per_rank` uses max(kv_heads/tp, 1).
+  - The same rule covers weights. vLLM replicates the K/V projection weights too, so the fallback memory fit uses `ILModel.weight_bytes_per_rank(tp)`: weights/tp plus the replicated K/V share, count·2·hidden·head_dim·bytes·(1 − kv_heads/tp) per rank. For Qwen at TP8 that adds 94 MiB per rank. The drafter KV of speculative decoding uses the same per-rank rule (`drafter_kv_bytes_per_rank`) instead of dividing by TP.
+  - A/B of the shapes stage, main against this branch, over every v3 spec (f1f2_v3, frontier, the four pp_big surveys, pp_llama70b_v1 and its detect variant): 0 rows differ.
   - A/B of the shapes stage over every v3 spec: only the four Qwen PP1 rows changed, and only by losing this reason. p5 PP1 EP1 and EP8 are now feasible; g6e PP1 stays infeasible (weights).
 - **Missing spec.** The legacy H100 405B FP8-dynamic spec `fbddb818f8a72dc3` was not compiled, which blocked the p5 FP8 plan. Now compiled; the sha is verified.
 - **Registry** (`tools/planner/registry.toml`). Llama-3.1-405B gets explicit `bf16` (headline) and `fp8dyn` (sensitivity) variants. There is a new engine model `spotlab/configs/models/llama-3.1-405b-fp8dyn.toml`: FP8 weights with BF16 scales and BF16 embedding and norms, about 410 GB.
@@ -48,7 +50,7 @@
 - **T(b) tables** (`aisim_tb.py`):
   - new flags `--moe-tp/--moe-ep`, `--gemm-quant-mode` and `--max-batch`;
   - batch points to 1,024, with dense points at 513–576 because of the CUDA-graph step in §4;
-  - invalid flags are rejected: `--moe-tp` without `--moe-ep`, EP not dividing TP, moe_tp × moe_ep ≠ TP, and a `--max-batch` value not on the grid;
+  - invalid flags are rejected: non-positive `--tp`, `--moe-tp` or `--moe-ep`, `--moe-tp` without `--moe-ep`, EP not dividing TP, moe_tp × moe_ep ≠ TP, and a `--max-batch` value not on the grid;
   - the committed 70B tables reproduce bit for bit.
 - **Closed forms** (`analysis/pp_ladder.py`):
   - the TP > 1 hop model, read from the run manifest (`hop_model`, `hop_x`, `transmitted_rows`);
@@ -56,17 +58,14 @@
   - the multi-shape `big` command.
 
   Steps 2–4 of the 70B ladder keep their original forms.
-- **Saturated check by trace replay** (`analysis/pp_trace.py`). This replaces an earlier interval-level bound, which used `batch_mean` / `batch_max`. That bound could not tell which batches recur, and its max(busiest stage, slowest cycle) round missed waits where sender and receiver must both be ready. Example: PP2, alternating batches with 2 ms and 1 ms per stage and 1 ms hops. Both terms give 5 ms; the true round is 6 ms, and a unit test pins this. The replay is described in §3.
-- **Pure-decode filter.** It is no longer used for PP > 1.
-  - It remains only for the PP1 saturated check, since non-PP pools write no pass trace.
-  - It classifies by pass occupancy: an interval counts only if neither it nor either neighbour has prefill, because a pass is binned where it starts and can run into the next interval.
-  - It fails on missing or null fields, and when the longest mean pass is not shorter than an interval.
-  - When nothing survives the filter, it reports the result as not applicable, with the preemption count.
+- **Saturated check by pass replay** (`analysis/pp_trace.py`). This replaces an earlier interval-level bound, which used `batch_mean` / `batch_max`. That bound could not tell which batches recur, and its max(busiest stage, slowest cycle) round missed waits where sender and receiver must both be ready. Example: PP2, alternating batches with 2 ms and 1 ms per stage and 1 ms hops. Both terms give 5 ms; the true round is 6 ms, and a unit test pins this. The replay is described in §3.
+- **Pure-decode filter: removed.** PP1 saturated runs are checked by the same replay, so the interval filter (which could not bound the longest pass) is gone.
+- **Per-pass tables** (`spotlab-run --passes`; schemas §6.7.9). `passes`, `pass_entries` and `pp_stages` for every pool, streamed while the run goes; off by default, and every other output file stays byte-identical with it on. The engine reports each retired PP pass's per-stage compute and hop times, and the entries of requests cancelled or preempted while the pass was in flight (`dropped`), on the pass's `IterationInfo`. Sweeps turn it on with `[outputs] passes = true` or `planner run --passes`. Size for a 13 h 70B fleet run (p5 TP4 × 6): 20 B/pass, about 546k passes/h, 11 MB per simulated hour, 442 MB peak RSS (368 MB without).
 - **Loud failures.**
-  - `burst_big.sh` checks that the number of planned TOMLs equals the number of ok runs, and exits nonzero on a worker, trace or check failure.
-  - `pp_ladder big` reads runs strictly: a missing index, an empty directory or a non-ok run raises. It exits 1 unless every result passes. A not-applicable result also counts as not passing.
+  - `burst_big.sh` takes each run job's own exit status, and checks every plan's planned keys (`check_planned_keys`): every key needs an ok run and nothing else may have run.
+  - `pp_ladder` reads runs strictly in every step (big and the old steps 2–4): a missing index, an empty directory, a non-ok run, a missing planned key or an unexpected run raises. `big` exits 1 unless every result passes.
 
-No Rust scheduler or driver code was changed.
+Rust changes are write-only: the per-pass output path and the stage times on `IterationInfo`. Scheduling is unchanged (PP1 byte-identity check and the CLI test that compares runs with and without `--passes`).
 
 ## 2. Shapes and feasibility
 
@@ -102,7 +101,7 @@ The Qwen p5 PP1 KV pool comes from AISim coverage (`engine.kv_blocks`) rather th
 - 70B on g6e.12xlarge TP4 PP1 is infeasible: 41,000 KV tokens, less than one full 126,527-token Mooncake request.
 - p4d (A100) is not in the instance catalog, and AISim's A100 tables cover only vLLM 0.14. It is excluded rather than mislabeled.
 
-## 3. Measured vs predicted (burst run `4c6c91c6da5c47a5933d795bb886b025`)
+## 3. Measured vs predicted (burst run `3ab09684695a4a11813b3205b845a363`)
 
 These runs are failure-free, with one replica and the `vllm_restart` policy.
 
@@ -127,27 +126,26 @@ Here x is the hop time from the run's manifest: latency plus wire bytes over the
 
 Qwen p5 PP2 adds only the hop to PP1's lone latency.
 
-**Saturated: trace replay.** Each run uses 4,096 requests of 128 input / 512 output tokens.
+**Saturated: pass replay.** Each run uses 4,096 requests of 128 input / 512 output tokens.
 
-The check rebuilds the pipeline from the run's own pass sequence. For every pass k, the traced batch composition is priced with AISim (`aisim_price_passes.py`) to get T(k). It is split per stage as τ_s = (n_s/L)(T − E) + e_s, and each hop is priced as x(k) from the wire bytes. An event replay then reruns vLLM's sync V1 Q = P semantics:
+The check takes only the composition and order of passes from the run (scheduler composition is checked separately by the pp_reference gate). Every time is derived from the rules. For every pass k, the recorded composition is priced with AISim (`aisim_price_passes.py`) to get T(k). It is split per stage as τ_s = (n_s/L)(T − E) + e_s, and each hop is x(k) = λ + wire(k)/rate, with wire(k) computed from the model's published hidden size (2 tensors × hidden × 2 B × rows padded to vLLM's capture sizes), not read from the manifest. An event replay then reruns vLLM's sync V1 Q = P loop:
 
-- stage 0 is FIFO;
-- a stage holds a batch from the start of its inbound hop until its outbound hop ends (the last stage until compute end);
-- a hop starts when the sender has finished and the receiver is free;
-- batches retire in order, and a new batch is submitted when the batch that triggered it retires, plus any observed scheduler slack.
+- a formation is queued at the event the rule names: a retirement, or stage 0 freeing while the queue has room, or the next arrival when nothing is in flight; there is no observed trigger and no slack;
+- a request in flight cannot be scheduled again until its pass retires, except the next chunk of a non-final prefill (vLLM V1 schedules it while the previous chunk is in flight); a formation the rule cannot make is reported as a divergence;
+- stage 0 is FIFO; a stage holds a batch from the start of its inbound hop until its outbound hop ends (the last stage until compute end); a hop starts when the sender has finished and the receiver is free;
+- batches retire in order.
 
-The check compares four things:
+The check compares, in absolute time with no offset removed: submit, every stage's compute start and end, every hop's start and end, and retirement (tolerance 1e-6 s each). It also checks:
 
-- pricing: AISim T split against the trace's `stage_tau`;
-- hops;
-- the replayed output rate against the observed rate over the steady backlogged window (the first and last backlogged intervals are dropped);
-- drift of predicted against observed retire times.
+- wire bytes, exactly, against the model-dimension value;
+- order: report order is submission order (`pp_seq` = 0, 1, 2, …), retirement times do not decrease, retirement is the last stage's compute end, stage 0 never starts before submission;
+- per request: first-token and completion times against the replayed retirements, and outputs against delivered tokens;
+- pricing: AISim T split against the recorded `tau_s` (0.5%);
+- the output rate over the steady backlogged window (1%).
 
-Tolerances are 0.5% for pricing and 1% for rate and drift.
+A PP2 runner that effectively used Q = 1, a scheduler stall, a stage that ran faster than its planned τ, or wrong wire bytes all fail (unit tests in `analysis/tests/test_pp_trace.py`). This is a check of the integration (AISim pricing → per-stage split → pipeline mechanics), not an independent prediction.
 
-So mixed and prefill passes are priced as they occurred, and no pure-decode filter or batch-size assumption is needed. This is a check of the integration (AISim pricing → per-stage split → pipeline mechanics), not an independent prediction.
-
-All 18 PP > 1 runs pass exactly: pricing ≤ 2.2e-16, hops ≤ 8.4e-10, rate rel 0, drift 0. No window pass had scheduler slack. "Rows" are each decode batch's p05–p95 in the window; mixed passes are 0.8–1.8% of window passes.
+All 15 PP > 1 runs pass exactly: every absolute time ≤ 1.1e-13 s, pricing ≤ 5.2e-13, wire bytes exact, observed submit never later than the rule's, rate rel 0. "Rows" are each decode batch's p05–p95 in the window; mixed passes are 0.8–1.8% of window passes.
 
 | Shape | max_num_seqs | Rows p05–p95 | Observed = replayed tok/s |
 |---|---|---|---|
@@ -169,17 +167,16 @@ All 18 PP > 1 runs pass exactly: pricing ≤ 2.2e-16, hops ≤ 8.4e-10, rate rel
 
 These numbers differ from the round-1 table, which used a different window (pure-decode intervals only) and a different, now removed, bound. They are window rates, not peak decode rates.
 
-**Qwen p5 PP1 saturated: not applicable.** Non-PP pools write no pass trace, so PP1 falls back to the decode-only interval check. On this workload the 270,022-token pool is KV-bound:
+**Qwen p5 PP1 saturated: checked by the same replay.** With the per-pass tables, P = 1 runs get the same rule-derived replay (Q = P = 1: a pass forms when the previous one ends, or at the next arrival when idle). All four PP1 runs pass exactly. The 270,022-token pool is KV-bound on this workload, so many window passes carry re-prefill (mixed passes 34% at 1,024 seqs, 15% at 512), which the replay prices as they occurred:
 
-- at 1,024 seqs: 3,461 (EP1) and 3,505 (EP8) preemptions in the backlogged intervals, about 210 per interval, with about 650–680 sequences running;
-- at 512 seqs: 632 preemptions, about 480 running.
+| Shape | max_num_seqs | Rows p05–p95 | Observed = replayed tok/s |
+|---|---|---|---|
+| Qwen p5 EP1 PP1 | 1,024 | 486–2,670 | 10,751 |
+| Qwen p5 EP8 PP1 | 1,024 | 487–2,662 | 10,374 |
+| Qwen p5 EP1 PP1 | 512 (sens.) | 438–639 | 9,755 |
+| Qwen p5 EP8 PP1 | 512 (sens.) | 437–639 | 9,717 |
 
-Every backlogged interval has re-prefill nearby, so the decode bound does not apply. The check reports `applicable: false`, which is not a pass. The observed rates are:
-
-- 1,024 seqs: about 10.4–10.8k tok/s;
-- 512 seqs: about 9.7k tok/s.
-
-PP2 on two p5s gives about 20.4–20.5k tok/s, so it is roughly the same per instance with about 7× the KV pool. Validating PP1 saturated exactly needs a per-pass trace for non-PP pools (§5).
+PP2 on two p5s gives about 20.4–20.5k tok/s, so it is roughly the same per instance with about 7× the KV pool.
 
 ## 4. Finding: the 512-row CUDA-graph step and max_num_seqs
 
@@ -223,9 +220,7 @@ A real vLLM deployment does run batches above the capture size eagerly, so the m
   - 405B FP8 fits a single p5 at PP1 (318k KV tokens). FP8 p5 PP2 is therefore a capacity choice, not a necessity.
   - Qwen on g6e.48xlarge needs PP2 (it does not fit one L40S node), so that is the real Qwen PP case.
   - Qwen p5 PP1 fits but is KV-bound on the saturated workload. Qwen p5 PP2 versus PP1 is mostly a KV-capacity comparison.
-- **The pass trace is not a run output.**
-  - The saturated check gets it by a traced rerun, verified to reproduce `requests.parquet` exactly. That reruns each saturated run once.
-  - Smallest output addition: an outputs option that writes the compact `pp_passes.parquet` with each run. It should cover P = 1 pools too, which would also make the PP1 saturated check exact and retire the decode-only filter. That is a Rust driver change and was left out of this round.
+- **Replay scope.** The replay checks one fixed-width sync V1 execution: one replica (one pool, one worker) and failure-free runs, since a PP batch lost with its worker never retires and is absent from the per-pass tables. It refuses, with an error, async V2 runs (`runner = "async_v2"`, or `pp_step` recorded), several workers (a replaced or re-formed replica, e.g. `pp_shrink_restart`) and width changes (`pp_stages.stages`). The Rust `PpLayout` split already replicates the K/V projections (`kv_proj · kv_heads_per_rank / kv_heads` per rank), as the planner PP path does; only the planner fallback fit and the drafter KV needed the fix.
 
 ## 6. Ready for a sweep
 
@@ -235,7 +230,7 @@ A real vLLM deployment does run batches above the capture size eagerly, so the m
 | 70B BF16 g6e.12xlarge TP4 PP2 | Ready |
 | Qwen3-235B BF16 g6e.48xlarge TP8 EP1 / EP8 PP2 | Ready, with the low `measured_frac` label |
 | Qwen3-235B BF16 p5 TP8 EP1 / EP8 PP2 | Ready, with the low `measured_frac` label |
-| Qwen3-235B BF16 p5 TP8 EP1 / EP8 PP1 | Ready as the single-node baseline. Lone validated; saturated is KV-bound (not validated exactly). |
+| Qwen3-235B BF16 p5 TP8 EP1 / EP8 PP1 | Ready as the single-node baseline. Lone and saturated validated; KV-bound on the saturated workload. |
 | 405B FP8 g6e.48xlarge PP2, p5 PP2 | Ready **as a sensitivity only**. On p5, compare against FP8 PP1. |
 | `max_num_seqs = 512` variants (H100, RTX PRO 6000) | Validated; sensitivity only (§4) |
 
@@ -247,5 +242,7 @@ A real vLLM deployment does run batches above the capture size eagerly, so the m
 | `e1b408c669404528aacb26df49bd09d7` | Round 1 gate at 156193a |
 | `4c6c91c6da5c47a5933d795bb886b025` | Ladder at ef32d8a: 13 plans (5 lone, 8 sat), 31 runs ok, traced reruns identical, lone checks pass |
 | `63e211ef18fb4d3291d3e5f8422ce982` | Gate: 1,001 Python passed (13 skipped), all Rust passed, PP1 byte-identity check passed |
+| `3ab09684695a4a11813b3205b845a363` | Round 3 ladder: 13 plans, every planned key ok, saturated runs with `--passes`; 12 lone and 19 saturated (15 PP > 1, 4 PP1) checks pass |
+| `8fc7b65a2c3f40759be7c300baf7afdf` | Round 3 gate at c1ff06b: 1,014 Python passed (13 skipped), all Rust passed, PP1 byte-identity check passed |
 
 The `spotlab-inputs` dataset (sha aa6ea5ac…) was restaged with the new specs and workloads, a superset of the previous upload. Saturated passes were priced locally with the AISim venv.

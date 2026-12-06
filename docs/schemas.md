@@ -1158,7 +1158,8 @@ Design and rationale: `docs/design/outputs.md` (rev. 2).
 - `--outputs` with `--mode ff` exits 2.
 - The level is never part of `run.toml`, so it never enters `run_id`, planner keys or `spec_hash`.
 
-The planner's `run` / `size --outputs L` append the flag only when given.
+The planner's `run` / `size --outputs L` append the flag only when given. `--passes` adds the
+per-pass tables at any level (§6.7.9).
 
 | Level | Tables written (besides the always-written `summary.json`, `instances.jsonl`, `instance_events.jsonl`, `manifest.json`, `timing.json`, `outputs.json`) | Intervals (s): fleet / role / replica |
 |---|---|---|
@@ -1181,13 +1182,14 @@ Legacy `[runs].artifacts` (§6.4) is unchanged and orthogonal to the level.
 
 | Key | Meaning |
 |---|---|
-| (all) | Exactly these keys, plus the optional `anomalies`. |
+| (all) | Exactly these keys, plus the optional `anomalies` and `passes`. |
 | `workload_form` | `request` \| `session`. |
 | `roles` | The candidate's active roles: `["aggregated"]` or `["prefill", "decode"]`. `ts_role` has one row per (interval, role) for exactly these; `summary.occupancy` is keyed by them. |
 | `cost_attribution` | `final_bill_split.v1` (§6.7.3). |
 | `slo_names` | The `[[slo]]` names in config order, used for the `{L}` columns. |
 | `dt_s` | Equals the level's row in the table above; `replica` is `null` at `minimal`. |
-| `files` | Lists exactly the level's tables, with row count, byte size and schema id. |
+| `files` | Lists exactly the level's tables (plus the §6.7.9 per-pass tables with `passes`), with row count, byte size and schema id. |
+| `passes` | Optional, `true` when the run wrote the per-pass tables (`spotlab-run --passes`, §6.7.9). |
 | `backfilled_from` | `null`, or `{ "old_spotlab", "new_spotlab" }` written by `backfill-outputs`. |
 | `anomalies` | Optional, written only when nonzero: `{ "unknown_replica": n }`, observer callbacks (an IL pass or replica removal) naming a replica it never registered. They are ignored and counted, never expected; a nonzero count flags an observer/IL mismatch. |
 | Determinism | `outputs.json` is byte-deterministic. Comparisons ignore `backfilled_from` and `spotlab` (the producing binary's sha; as `manifest.json` `commits` when the shas differ). |
@@ -1491,6 +1493,47 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `causal_instance_ids` | list<u64> | no | - | physical loss victims, sorted |
 | `causal_event_ids` | list<u64?> | no | - | event ID paired with each victim, null for user termination |
 | `failure_json` | string | yes | - | serialized PpFailure for invalidated executions |
+
+**`passes.parquet` (`passes.v1`, `--passes` only, §6.7.9): one row per engine pass.** Row order: pass ascending (0, 1, 2, ...).
+
+| Column | Type | Null | Unit | Meaning |
+|---|---|---|---|---|
+| `pass` | u64 | no | - | pass number: 0, 1, 2, ... in report order (a pipelined PP pass at retirement, any other at its start) |
+| `pool` | u8 | no | - | IL pool of the pass |
+| `worker` | u32 | no | - | IL global worker id (leader) that ran the pass |
+| `start_s` | f64 | no | s (abs) | pass start; a pipelined PP pass: its submission |
+| `end_s` | f64 | no | s (abs) | pass end; a pipelined PP pass: its retirement (passes lost in flight with their worker are absent) |
+| `entries` | u16 | no | requests | pass_entries rows of the pass (saturates) |
+| `rows` | u32 | no | tokens | positions computed: sum of the entries' num_tokens (saturates) |
+| `pp_seq` | u64 | yes | - | pipelined PP pass: batch submission sequence on the worker; null otherwise |
+| `pp_step` | u64 | yes | - | async V2 PP pass: the scheduler step that formed it (zero-row steps form no pass: gaps); null under sync V1 and otherwise |
+
+**`pass_entries.parquet` (`pass_entries.v1`, `--passes` only): one row per entry of a pass.** Row order: pass non-decreasing, entries in batch order.
+
+| Column | Type | Null | Unit | Meaning |
+|---|---|---|---|---|
+| `pass` | u64 | no | - | the pass (joins passes.parquet) |
+| `copy` | u32 | no | - | RequestId copy of the entry (joins requests.parquet) |
+| `req_id` | dict | no | - | file request id of the entry (joins requests.parquet) |
+| `prefill` | bool | no | - | the request was in prefill before the pass |
+| `context_tokens` | u32 | no | tokens | positions resident before the pass (prefix KV of a prefill chunk; context of a decode) |
+| `num_tokens` | u32 | no | tokens | positions computed: the prefill chunk or the decode verify width |
+| `num_output` | u16 | no | tokens | output tokens the pass produced for the entry (saturates) |
+| `dropped` | bool | no | - | pipelined PP pass: the request left while the pass was in flight (cancelled, preempted, or async V2: finished before a decode formed after its EOS, a wasted row); computed and priced at submission, num_output 0 |
+
+**`pp_stages.parquet` (`pp_stages.v1`, `--passes` only): one row per stage of a retired pipelined PP pass.** Row order: (pass, stage) ascending.
+
+| Column | Type | Null | Unit | Meaning |
+|---|---|---|---|---|
+| `pass` | u64 | no | - | the retired pipelined PP pass (joins passes.parquet) |
+| `stage` | u16 | no | - | pipeline stage 0..P-1 |
+| `stages` | u16 | no | - | P of the execution that ran the pass (a re-formed replica, e.g. pp_shrink_restart, has its own) |
+| `tau_s` | f64 | no | s | planned compute time of the stage (per-stage split, else T/P) |
+| `compute_start_s` | f64 | no | s (abs) | stage compute start |
+| `compute_end_s` | f64 | no | s (abs) | stage compute end |
+| `hop_start_s` | f64 | yes | s (abs) | start of the hop out of this stage; null on the last stage |
+| `hop_end_s` | f64 | yes | s (abs) | end of that hop; null on the last stage |
+| `wire_bytes` | u64 | yes | bytes | bytes of that hop across the TP slices; null on the last stage |
 <!-- END generated -->
 
 **`sessions.parquet` and `fixed_concurrency`.** The `fixed_concurrency` client slot (§5) is not a `sessions.v2` column. The simulator keeps it in memory as `SessionRecord.slot`. Proposed `sessions.v3`: a nullable u32 `slot` column, null outside `fixed_concurrency`. Not implemented: it would change the outputs v1 contract.
@@ -1709,6 +1752,55 @@ restart, then reload + init). Without a feasible P′ it behaves exactly as `vll
 `pp_replica_events.p` and `layout_id` are the actual layout of each execution, and
 `summary.pp.serving_replica_s_by_p` gains the P′ entries (time degraded). Stage checkpoints are
 per (layout, slot), so `local_survivors` never reuses a survivor's checkpoint for a re-split stage.
+
+#### 6.7.9 Per-pass tables (`--passes`)
+
+`spotlab-run --passes` adds three tables at any level: every engine pass of every pool (PP and P = 1)
+with its entries and, for pipelined PP passes, its per-stage times. The flag is off by default, and
+without it the outputs are byte-identical to a run that never had it. With it, every other file
+except `timing.json` and `outputs.json` stays byte-identical (`run_cli` test). `outputs.json` then
+carries `"passes": true` and lists the three files. `--passes` with `--mode ff` exits 2. Like the
+level, the flag is never part of `run.toml`, `run_id`, planner keys or `spec_hash`.
+
+- **Planner switch.** Set `[outputs] passes = true` in a sweep spec (written to `plan.json`
+  `summary.passes` and `shapes.json`), or pass `python -m tools.planner run --passes`. Either way,
+  every run of the plan gets the flag. Backfill keeps it for runs that had it.
+- **Writing.** The tables are streamed while the run goes, in batches of 65,536 rows (one row group
+  each, the §6.7 writer properties), so memory stays bounded. Recording never changes the simulation.
+- **Report order.** A pipelined PP pass is reported when it retires; any other pass when it starts.
+  `pass` numbers passes 0, 1, 2, ... in that order. A PP batch lost in flight with its worker (a
+  kill) never retires and is absent from all three tables.
+
+The columns are in the generated tables of §6.7.2. `passes` has one row per pass (`pass`,
+`pool`, `worker`, `start_s`, `end_s`, `entries`, `rows`, `pp_seq`). `pass_entries` has one row
+per entry (request, prefill flag, context, tokens computed, outputs, `dropped`). `pp_stages` has P
+rows per retired pipelined PP pass (planned `tau_s`, compute and outbound hop times, `wire_bytes`)
+and is empty when no pool is pipelined. All three join on `pass`.
+
+- **Async V2** (`runner = "async_v2"`). `passes.pp_step` is the scheduler step that formed the pass.
+  Zero-row steps (empty and cleanup formations) form no batch and have no rows, so they are the
+  gaps in a worker's `pp_step` sequence. A decode formed after its request's EOS (the async stop
+  rule's wasted row) retires with its request gone, as a `dropped` entry.
+- **Width.** `pp_stages.stages` is the P of the execution that ran the pass. A replica re-formed at
+  another width (`pp_shrink_restart`) has a new execution, with its own width.
+- **Pass replay** (`analysis/pp_trace.py`). It covers one fixed-width sync V1 execution, and refuses
+  async V2 runs and width changes with an error rather than misreporting them.
+
+**Size.** Measured on a 13 h Llama-3.1-70B BF16 fleet run: p5 TP4 × 6 replicas, P = 1, Mooncake
+workload, `standard` level. About 546k passes per hour (91k per replica-hour) with 7.6 entries each.
+
+| | Value |
+|---|---|
+| `passes` | 11.0 B/pass; `start_s` and `end_s` are 9.2 of them |
+| `pass_entries` | 1.19 B/entry ≈ 9.0 B/pass |
+| Total | 20.0 B/pass ≈ 10.9 MB per simulated hour; 153 MB for the 14 h run (`requests.parquet`: 5.4 MB) |
+| Peak RSS | 442 MB, vs about 368 MB without the flag |
+| Write time at close | 0.5 s |
+
+A pipelined PP pool adds P rows of `pp_stages` per pass. Integer-nanosecond times would save about
+2.4 B/pass (12%), so the tables keep f64 seconds like every other table.
+
+The pass replay (`analysis/pp_trace.py`, docs/design/pp-big-models.md §3) reads these tables.
 
 ---
 

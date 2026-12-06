@@ -313,6 +313,10 @@ struct Batch {
     flops_util: f64,
     /// Index in the engine's trace, when tracing.
     trace: Option<usize>,
+    /// Per-stage compute and per-boundary hop `[start, end]` (NaN until set), reported at
+    /// retirement (`IterationInfo::pp`; write-only).
+    compute_log: Vec<(f64, f64)>,
+    hop_log: Vec<(f64, f64)>,
     /// Async V2: the scheduler step that formed this batch (0 under sync).
     step: u64,
     /// Async V2: stage 0 starts this batch only after batch `dep` retired.
@@ -595,6 +599,8 @@ impl Engine {
                 bandwidth_util: bw,
                 flops_util: fl,
                 trace: None,
+                compute_log: vec![(f64::NAN, f64::NAN); stages as usize],
+                hop_log: vec![(f64::NAN, f64::NAN); stages as usize - 1],
                 step: formed.step,
                 dep,
                 ring_live: false,
@@ -730,6 +736,7 @@ impl Engine {
             return;
         }
         b.at = At::Computing(stage);
+        b.compute_log[stage].0 = now;
         let at = now + b.taus[stage];
         if let (Some(k), Some(trace)) = (b.trace, self.pp_trace.as_mut()) {
             trace.batches[k].computes.push(PpComputeRecord { stage, start: now, end: None });
@@ -794,6 +801,7 @@ impl Engine {
         let b = pipe.batch_mut(seq).unwrap();
         b.at = At::Hopping(boundary);
         b.hop_queued = false;
+        b.hop_log[boundary].0 = now;
         if let (Some(k), Some(trace)) = (b.trace, self.pp_trace.as_mut()) {
             trace.batches[k].hops.push(PpHopRecord {
                 boundary,
@@ -815,6 +823,7 @@ impl Engine {
         pipe.holder[boundary] = None;
         let b = pipe.batch_mut(seq).expect("a hopping batch");
         debug_assert_eq!(b.at, At::Hopping(boundary));
+        b.hop_log[boundary].1 = now;
         b.at = At::Ready(boundary + 1);
         if let (Some(k), Some(trace)) = (b.trace, self.pp_trace.as_mut()) {
             if let Some(h) = trace.batches[k].hops.iter_mut().rev().find(|h| h.boundary == boundary) {
@@ -849,6 +858,9 @@ impl Engine {
             }
         }
         let pipe = self.pipe_mut(pool, slot).unwrap();
+        if let Some(b) = pipe.batch_mut(seq) {
+            b.compute_log[stage].1 = now;
+        }
         let last = pipe.holder.len() - 1;
         if stage < last {
             pipe.batch_mut(seq).expect("a computing batch").at = At::Computed(stage);
@@ -872,6 +884,7 @@ impl Engine {
         let now = self.current_time;
         let role = self.topology.role_for_pool(pool);
         let w = self.topology.pools[pool].worker_mut(slot);
+        let asynch = w.scheduler.pp_is_async();
         let mut retired = w.scheduler.retire_pp_batch(&b.entries, now);
         // SPOTLAB: PP package 4. A NIXL prefill replica's tokens are internal.
         Self::pd_strip_prefill_outputs(role, &mut retired);
@@ -914,7 +927,26 @@ impl Engine {
                 num_tokens,
                 num_output,
             })
-            .collect();
+            .collect::<Vec<RequestProgress>>();
+        // Entries whose request left while the pass was in flight: cancelled, preempted or, under
+        // async V2, finished before a decode formed after its EOS (wasted). Only then a set.
+        let dropped = if progress.len() == b.entries.len() {
+            Vec::new()
+        } else {
+            let kept: std::collections::HashSet<&str> =
+                progress.iter().map(|p| p.request_id.as_str()).collect();
+            b.entries
+                .iter()
+                .filter(|e| !kept.contains(e.request_id.as_str()))
+                .map(|e| RequestProgress {
+                    request_id: e.request_id.clone(),
+                    was_prefill: e.prefill,
+                    context_tokens: e.start,
+                    num_tokens: e.tokens,
+                    num_output: 0,
+                })
+                .collect()
+        };
         let info = IterationInfo {
             pool,
             worker: slot,
@@ -926,6 +958,15 @@ impl Engine {
             bandwidth_util: b.bandwidth_util,
             flops_util: b.flops_util,
             progress,
+            dropped,
+            pp: Some(Box::new(PpPassTimes {
+                seq: b.seq,
+                step: asynch.then_some(b.step),
+                taus: b.taus,
+                compute: b.compute_log,
+                hops: b.hop_log,
+                wire_bytes: b.wire_bytes,
+            })),
         };
         // SPOTLAB: PP package 4. Completed prefills leave for their hand-off;
         // migration heads freeze at this boundary.

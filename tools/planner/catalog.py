@@ -105,6 +105,8 @@ class ILModel:
     # Decoder layers (sum of the IL TOML's [[layers]] counts) and hidden width; PP stage layout.
     n_layers: int = 0
     hidden_dim: int = 0
+    # Bytes per attention-projection weight (the first weight stream's precision).
+    attn_weight_precision: float = 2.0
 
     def mla_kv_bytes_per_token_per_rank(self, dcp: int = 1) -> float:
         """Average rank-local bytes per logical token across a complete DCP stripe.
@@ -138,6 +140,21 @@ class ILModel:
             t = min(tokens, win) if win else tokens
             b += count * 2 * max(kvh / tp, 1.0) * hd * by * t
         return b
+
+    def kv_proj_replicated_bytes(self, tp: int) -> float:
+        """Extra weight bytes per rank when vLLM replicates KV heads (a layer with fewer KV heads
+        than ``tp`` ranks): each rank holds one head's K and V projections (hidden × head_dim
+        each) instead of a kv_heads / tp share. Qwen3-235B at TP8 (4 heads): +94 MiB per rank."""
+        b = 0.0
+        for count, kvh, hd, _by, _win in self.kv_layers:
+            if kvh < tp:
+                b += count * 2 * self.hidden_dim * hd * self.attn_weight_precision * (1.0 - kvh / tp)
+        return b
+
+    def weight_bytes_per_rank(self, tp: int) -> float:
+        """Resident weight bytes on one of ``tp`` ranks: an even share plus the replicated K/V
+        projections (`kv_proj_replicated_bytes`)."""
+        return self.weight_bytes / tp + self.kv_proj_replicated_bytes(tp)
 
 
 def load_il_model(path: Path) -> ILModel:
@@ -176,7 +193,7 @@ def load_il_model(path: Path) -> ILModel:
             if "heads" in layer:
                 heads.append(int(layer["heads"]))
     return ILModel(d.get("name", Path(path).stem), int(d["max_seq_len"]), wb, heads, kvh, experts, kvl, other,
-                   attn_wb, mla_kv, sum(int(layer.get("count", 1)) for layer in layers), hidden)
+                   attn_wb, mla_kv, sum(int(layer.get("count", 1)) for layer in layers), hidden, wprec)
 
 
 def il_gpus_per_node(root: Path, il_hw: str) -> Optional[int]:

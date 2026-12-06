@@ -116,15 +116,39 @@ def drafter_bytes(model, method: str, draft_config: Optional[dict]) -> Tuple[flo
     raise ValueError(method)
 
 
-def adjust_capacity(kv_tokens: int, per_token: float, tp: int, kv_extra: float, weights: float) -> int:
+def drafter_kv_bytes_per_rank(model, method: str, draft_config: Optional[dict], tp: int) -> float:
+    """Drafter KV bytes per token on one of ``tp`` ranks, with vLLM's KV-head replication as for
+    the target (`ILModel.kv_bytes_per_rank`): max(kv_heads / tp, 1) heads per layer."""
+    tp = max(tp, 1)
+    if method == "ngram":
+        return 0.0
+    if method == "mtp":
+        full = [g for g in model.kv_layers if not g[4]] or list(model.kv_layers)
+        if not full:
+            return 0.0
+        _, kvh, hd, by, _ = full[0]
+        return 2.0 * max(kvh / tp, 1.0) * hd * by
+    if method == "eagle3":
+        c = draft_config or {}
+        heads = int(c["num_attention_heads"])
+        kvh = int(c.get("num_key_value_heads", heads))
+        hd = int(c.get("head_dim", int(c["hidden_size"]) // heads))
+        return int(c.get("num_hidden_layers", 1)) * 2.0 * max(kvh / tp, 1.0) * hd * 2.0
+    raise ValueError(method)
+
+
+def adjust_capacity(kv_tokens: int, per_token: float, tp: int, kv_extra: float, weights: float,
+                    kv_extra_rank: Optional[float] = None) -> int:
     """KV tokens per replica once the drafter's weights take HBM and its KV rides on every token.
     `per_token` is the target's KV bytes per token on one rank's share (as the caller sized
-    `kv_tokens` with)."""
+    `kv_tokens` with); `kv_extra_rank` the drafter's on one rank (`drafter_kv_bytes_per_rank`,
+    replicated heads included), else `kv_extra / tp`."""
     if per_token <= 0:
         return kv_tokens
     tp = max(tp, 1)
     free = kv_tokens * per_token - weights / tp
-    return max(int(free / (per_token + kv_extra / tp)), 0)
+    extra = kv_extra / tp if kv_extra_rank is None else kv_extra_rank
+    return max(int(free / (per_token + extra)), 0)
 
 
 def values(search_role: dict) -> List[str]:
