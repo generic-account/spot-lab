@@ -45,6 +45,9 @@ use super::*;
 pub(crate) struct PpState {
     /// In-flight entries per `(request, attempt)`.
     inflight: HashMap<(String, u32), u32>,
+    /// SPOTLAB: PP package 4 (review). Positions in flight per `(request,
+    /// attempt)`: the scheduled frontier less these is the retired one.
+    inflight_tokens: HashMap<(String, u32), u32>,
     /// Preemptions with entries in flight per `(request, attempt)`: entries
     /// of an older epoch are stale.
     epochs: HashMap<(String, u32), u32>,
@@ -280,6 +283,7 @@ impl Scheduler {
             r.num_computed_tokens += e.tokens;
             r.last_pass.get_or_insert((now, 0));
             *pp.inflight.entry((e.request_id.clone(), e.attempt)).or_default() += 1;
+            *pp.inflight_tokens.entry((e.request_id.clone(), e.attempt)).or_default() += e.tokens;
         }
     }
 
@@ -296,6 +300,12 @@ impl Scheduler {
                 *n -= 1;
                 if *n == 0 {
                     pp.inflight.remove(&k);
+                }
+            }
+            if let Some(n) = pp.inflight_tokens.get_mut(&k) {
+                *n = n.saturating_sub(e.tokens);
+                if *n == 0 {
+                    pp.inflight_tokens.remove(&k);
                 }
             }
             let current = pp.epochs.get(&k).copied().unwrap_or(0);
@@ -354,6 +364,52 @@ impl Scheduler {
         let mut r = self.running.remove(i);
         self.kv_cache_manager.free_request(&mut r);
         Some(())
+    }
+
+    /// SPOTLAB: PP package 4. Entries of `request_id` (any attempt) still in
+    /// flight: a request may leave the pipeline (hand-off, migration freeze)
+    /// only with none.
+    pub(crate) fn pp_entries_in_flight(&self, request_id: &str) -> u32 {
+        self.pp.as_ref().map_or(0, |p| {
+            p.inflight.iter().filter(|((id, _), _)| id == request_id).map(|(_, &n)| n).sum()
+        })
+    }
+
+    /// SPOTLAB: PP package 4 (review). Running `r`'s retired frontier: the
+    /// positions whose batches have completed the final stage (the scheduled
+    /// frontier less its live entries in flight). KV is computed only up to
+    /// here.
+    pub(crate) fn pp_retired_frontier(&self, r: &Request) -> u32 {
+        let flying = self
+            .pp
+            .as_ref()
+            .and_then(|p| p.inflight_tokens.get(&key(r)))
+            .copied()
+            .unwrap_or(0);
+        r.num_computed_tokens.saturating_sub(flying)
+    }
+
+    /// SPOTLAB: PP package 4. A disaggregated prefill replica: remove and
+    /// return every running request whose prefill is complete, with no
+    /// entry in flight, and which is not finished ([`Self::take_prefill_complete`]
+    /// for the pipeline). They keep their blocks until the hand-off drains.
+    pub(crate) fn take_pp_prefill_complete(&mut self) -> Vec<Request> {
+        let mut handed = Vec::new();
+        let mut i = 0;
+        while i < self.running.len() {
+            let r = &self.running[i];
+            // The final prompt row's batch has retired (review): the retired
+            // frontier, not the scheduled one, reaches the prefill length.
+            if self.pp_retired_frontier(r) >= r.prefill_len()
+                && !r.is_finished()
+                && self.pp_inflight(r) == 0
+            {
+                handed.push(self.running.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        handed
     }
 }
 

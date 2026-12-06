@@ -417,6 +417,10 @@ impl Engine {
         }
         let stages = pipe.timing.stages;
         let tracing = self.pp_trace.is_some();
+        // SPOTLAB: PP package 4. Migration heads freeze before formation.
+        if !self.mig.is_empty() {
+            self.migration_boundary(pool, &[slot]);
+        }
         let w = self.topology.pools[pool].worker_mut(slot);
         let formed = w.scheduler.form_pp_batch(now);
         let mut submitted = false;
@@ -767,7 +771,9 @@ impl Engine {
         let now = self.current_time;
         let role = self.topology.role_for_pool(pool);
         let w = self.topology.pools[pool].worker_mut(slot);
-        let retired = w.scheduler.retire_pp_batch(&b.entries, now);
+        let mut retired = w.scheduler.retire_pp_batch(&b.entries, now);
+        // SPOTLAB: PP package 4. A NIXL prefill replica's tokens are internal.
+        Self::pd_strip_prefill_outputs(role, &mut retired);
         if !retired.prefilled.is_empty() {
             w.prefilled.extend(retired.prefilled.iter().cloned());
             w.prefilled_at = now;
@@ -846,6 +852,12 @@ impl Engine {
                 wire_bytes: b.wire_bytes,
             })),
         };
+        // SPOTLAB: PP package 4. Completed prefills leave for their hand-off;
+        // migration heads freeze at this boundary.
+        self.pd_hand_off_pp(pool, slot);
+        if !self.mig.is_empty() {
+            self.migration_boundary(pool, &[slot]);
+        }
         // The FIFO slot reopened and KV may have freed.
         self.pp_wake(pool, slot);
         self.check_draining();

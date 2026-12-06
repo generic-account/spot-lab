@@ -442,8 +442,10 @@ def check_pair(p: RoleChoice, d: RoleChoice, rp: RoleResult, rd: RoleResult) -> 
     per-role `[engine.prefill]` / `[engine.decode]` tables. KV layouts are compatible when the
     model, KV precision and block size are shared (always true here)."""
     reasons = []
-    if p.is_pp or d.is_pp:  # spotlab-run rejects P/D with PP until package 4
-        reasons.append("pp_pd_unsupported:package4")
+    # PP package 4 (pp.md §6.7): a PP prefill hands off to a PP1 decoder over NIXL, one leg per
+    # prefill stage into the decoder's NIC; a PP decode role (PP→PP hand-off) is not supported.
+    if d.is_pp:
+        reasons.append("pp_pd_unsupported:pp_decode")
     if rp.derived.get("block_size") != rd.derived.get("block_size"):
         reasons.append("pd_block_size_mismatch")
     return reasons

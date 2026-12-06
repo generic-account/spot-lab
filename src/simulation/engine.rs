@@ -33,6 +33,9 @@ pub use pp_stage::{
     PpBatchRecord, PpComputeRecord, PpHopRecord, PpPoolMeta, PpRequestRecord, PpTiming, PpTrace, StageSplit,
 };
 use pp_stage::{PpPipe, PpStart};
+// SPOTLAB: PP package 4 (docs/design/pp.md §6.3).
+mod pd;
+pub use pd::HandoffConnector;
 pub use migration::{
     MigrationAbortReason, MigrationConfig, MigrationEvent, MigrationEventKind, MigrationMode,
     HeldRequest, MigrationRefused,
@@ -1193,6 +1196,10 @@ pub struct HandoffFlow {
     pub deadline_met: Option<bool>,
     pub slack_at_completion: Option<f64>,
     pub slowdown: Option<f64>,
+    /// SPOTLAB: PP package 4. A layer-sliced (PP) hand-off's legs, one per
+    /// prefill stage, with the bytes each moved by the end; empty for a
+    /// single-flow hand-off.
+    pub legs: Vec<crate::kv_cache::KvLeg>,
 }
 
 #[derive(Debug)]
@@ -1341,6 +1348,8 @@ pub struct Engine {
     /// that ended since the previous step.
     handoff_flows: HashMap<String, HandoffFlow>,
     handoffs_ended: Vec<HandoffFlow>,
+    /// SPOTLAB: PP package 4. Layer-sliced P/D transport state.
+    pd: pd::PdState,
     /// Generation of the scheduled `FlowDrain` event and the time it is
     /// due; only the event carrying the current generation is acted on.
     flow_generation: u64,
@@ -1450,6 +1459,7 @@ impl Engine {
             handoff_source: HashMap::new(),
             handoff_flows: HashMap::new(),
             handoffs_ended: Vec::new(),
+            pd: pd::PdState::default(),
             flow_generation: 0,
             flow_due: None,
             worker_busy,
@@ -1989,12 +1999,8 @@ impl Engine {
         // On the link.
         if let Some((mut req, decode_slot)) = self.parked.remove(id) {
             self.handoff_carry.remove(id);
-            self.end_handoff_flow(id, HandoffEnd::Cancelled);
-            {
-                let mut g = self.topology.memory.lock().unwrap();
-                g.advance(now);
-                g.cancel_handoff(id);
-            }
+            self.abandon_handoff(id, HandoffEnd::Cancelled);
+            self.release_handoff_pin(id, decode_slot);
             if let Some((sp, si)) = self
                 .handoff_source
                 .remove(id)
@@ -2665,8 +2671,7 @@ impl Engine {
             bound.sort();
             for (id, rank) in bound {
                 let (mut req, _) = self.parked.remove(&id).expect("parked");
-                self.topology.memory.lock().unwrap().cancel_handoff(&id);
-                self.end_handoff_flow(&id, HandoffEnd::DestinationKilled);
+                self.abandon_handoff(&id, HandoffEnd::DestinationKilled);
                 if let Some(source) = self.handoff_source.remove(&id) {
                     if let Some((sp, si)) = self.locate_worker(source) {
                         self.release_handoff_source(sp, si, &mut req);
@@ -2705,8 +2710,8 @@ impl Engine {
         for (id, g) in leaving {
             let (req, decode_slot) = self.parked.remove(&id).expect("parked");
             self.handoff_source.remove(&id);
-            self.topology.memory.lock().unwrap().cancel_handoff(&id);
-            self.end_handoff_flow(&id, HandoffEnd::SourceKilled);
+            self.abandon_handoff(&id, HandoffEnd::SourceKilled);
+            self.release_handoff_pin(&id, decode_slot);
             if let Some(decode) = self.topology.decode_pool() {
                 let d = &mut self.topology.pools[decode];
                 if let Some(target) = d.slots[decode_slot].as_ref().map(Worker::id) {
@@ -3667,6 +3672,8 @@ impl Engine {
             req.pending_draft_len = 0;
             req.pending_round_commits = None;
         }
+        // SPOTLAB: PP package 4. A NIXL prefill call's one-token limit.
+        self.pd_prefill_entry(pool_id, &mut req);
         let worker = self.topology.pools[pool_id].worker_mut(worker_idx);
         req.worker = Some(worker.global_id as u32);
         worker.scheduler.add_request_at(req, self.current_time);
@@ -3720,6 +3727,8 @@ impl Engine {
         if let (Some(n), true) = (carried, pass_over) {
             req.num_output_tokens -= n.min(req.num_output_tokens);
         }
+        // SPOTLAB: PP package 4. A NIXL prefill-side token never reached the client.
+        Self::pd_forget_internal(&mut req);
         // SPOTLAB: patch 1. On a disaggregated topology the first token
         // travels with the KV (see `deliver_drained`): until a hand-off of
         // the request has completed, the client has received no token, even
@@ -4831,6 +4840,20 @@ impl Engine {
             .kv_cache_manager()
             .hbm_prefix_tokens(&req.prompt_block_hashes)
             .min(req.num_computed_tokens);
+        // SPOTLAB: PP package 4 (review). NIXL: the decoder holds the prefix
+        // the transfer skips until it admits the request (vLLM allocates
+        // its blocks before the pull), so it cannot be evicted meanwhile.
+        // One it cannot hold is sent.
+        let resident = if self.handoff_connector() == HandoffConnector::Nixl
+            && !self.topology.pools[decode]
+                .worker_mut(worker_idx)
+                .scheduler
+                .pin_handoff_prefix(&req, resident)
+        {
+            0
+        } else {
+            resident
+        };
         req.decode_cached_tokens = Some(resident);
         if let Some(step) = req.session.as_ref() {
             let shared = step.shared_tokens.min(req.num_computed_tokens);
@@ -4878,7 +4901,10 @@ impl Engine {
         self.handoff_stats.bytes += kv_bytes;
         self.handoff_stats.bytes_skipped += full_bytes - kv_bytes;
         let to = self.topology.pools[decode].worker(worker_idx).global_id;
-        let via_nics = {
+        // SPOTLAB: PP package 4. A PP prefill's stages each send their layers.
+        let via_nics = if self.pd_submit_handoff(&id, (sp, from), (decode, to), kv_bytes, prefill_done_at)? {
+            true
+        } else {
             let mut g = self.topology.memory.lock().unwrap();
             g.submit_handoff(&id, from, to, kv_bytes, prefill_done_at)?;
             g.handoff_via_nics(from, to)
@@ -4899,10 +4925,42 @@ impl Engine {
                 deadline_met: None,
                 slack_at_completion: None,
                 slowdown: None,
+                legs: Vec::new(),
             },
         );
         self.parked.insert(id, (req, worker_idx));
         Ok(())
+    }
+
+    /// SPOTLAB: PP package 4 (review). Abandon `id`'s hand-off now: the
+    /// graph settles to the current time first, so its legs end with the
+    /// bytes they moved until now, and then the record closes with them.
+    fn abandon_handoff(&mut self, id: &str, outcome: HandoffEnd) {
+        {
+            let mut g = self.topology.memory.lock().unwrap();
+            g.advance(self.current_time);
+            g.cancel_handoff(id);
+        }
+        self.end_handoff_flow(id, outcome);
+    }
+
+    /// SPOTLAB: PP package 4 (review). Decode worker `slot` lets go of the
+    /// prefix it held for `id`'s abandoned hand-off (a queue blocked on
+    /// those blocks wakes).
+    fn release_handoff_pin(&mut self, id: &str, slot: usize) {
+        let Some(decode) = self.topology.decode_pool() else {
+            return;
+        };
+        let now = self.current_time;
+        let Some(w) = self.topology.pools[decode].slots[slot].as_mut() else {
+            return;
+        };
+        if w.scheduler.release_handoff_pin(id) {
+            self.flush_kv_events(decode, slot);
+            if self.topology.pools[decode].worker(slot).scheduler.num_waiting() > 0 {
+                self.maybe_wake_worker(decode, slot, now);
+            }
+        }
     }
 
     /// SPOTLAB: patch 15. Close `id`'s hand-off flow record now.
@@ -4914,7 +4972,10 @@ impl Engine {
             // flow allocator's completion record (delivered hand-offs).
             let mut g = self.topology.memory.lock().unwrap();
             f.deadline_t = g.worker_deadline(f.from);
-            if let Some(s) = g.flows_mut().take_flow_stat(id) {
+            // SPOTLAB: PP package 4. A layer-sliced hand-off: its legs, and
+            // their completion records folded.
+            f.legs = g.take_kv_legs(id).unwrap_or_default();
+            if let Some(s) = g.take_transfer_stat(id) {
                 if outcome == HandoffEnd::Delivered {
                     f.deadline_t = s.deadline_t.or(f.deadline_t);
                     f.deadline_met = s.deadline_met;
@@ -4982,6 +5043,14 @@ impl Engine {
                 .locate_worker(source)
                 .ok_or_else(|| format!("hand-off source worker {source} not found"))?;
             self.release_handoff_source(sp, si, &mut req);
+            // SPOTLAB: PP package 4. NIXL: the KV is ready; no client token.
+            // The decoder recomputes the last input position and samples.
+            if self.handoff_connector() == HandoffConnector::Nixl {
+                Self::pd_land_nixl(&mut req, now);
+                self.handoff_carry.remove(&request_id);
+                self.deliver_to_worker(decode_pool, worker_idx, req);
+                continue;
+            }
             // SPOTLAB: patch 1. Only the request's first completed hand-off
             // delivers its first token. A request resubmitted after its
             // decode worker was killed re-prefills and hands off again, but

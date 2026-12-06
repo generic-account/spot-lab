@@ -338,10 +338,11 @@ def enumerate_shapes(spec: dict, ctx: Context, variants: Sequence[str], profiles
                         # One replica needs P instances: a static per-shape bound (pp.md §7).
                         res.reasons.append(f"pp_exceeds_max_instances:{rc.pp}>{int(s['max_instances'])}")
                         res.ok = False
-                    if rc.is_pp and role != "aggregated":
-                        # P/D with a PP role: spotlab-run rejects it until PP package 4, so it is
-                        # never sized or run (pp.md §7).
-                        res.reasons.append("pp_pd_unsupported:package4")
+                    if rc.is_pp and role == "decode":
+                        # PP package 4 hands a PP prefill off to a PP1 decoder (NIXL, pp.md §6.7);
+                        # a PP decode role (PP→PP hand-off) is not supported, so it is never
+                        # sized or run (pp.md §7).
+                        res.reasons.append("pp_pd_unsupported:pp_decode")
                         res.ok = False
                     out.append(Shape(role, rc, k, res))
     return out

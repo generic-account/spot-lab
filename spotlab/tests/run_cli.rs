@@ -146,7 +146,7 @@ fn cli_rejects_run_v2_pd_with_configured_pp1_prefill() {
         .unwrap();
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{err}");
-    assert!(err.contains("PP P/D requires the package 4 connector"), "{err}");
+    assert!(err.contains("configured PP prefill role of width 1 has no NIXL hand-off"), "{err}");
 }
 
 #[test]
@@ -965,4 +965,75 @@ fn cli_ff_mode_rejects_pipeline_parallelism() {
         assert!(!output.status.success(), "{err}");
         assert!(err.contains("--mode ff does not run pipeline parallelism"), "{err}");
     }
+}
+
+/// SPOTLAB: PP package 4. `pp2_config` as P/D: the PP2 role becomes the prefill role and a PP1
+/// decode role (same instance type and TP, its own KV) is added; `edit` adjusts the TOML value.
+fn pp2_pd_config(dir: &Path, edit: impl FnOnce(&mut toml::Value)) -> PathBuf {
+    let cfg = pp2_config(dir, "failure_free");
+    let mut value: toml::Value = toml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    let candidate = value["candidate"].as_table_mut().unwrap();
+    let prefill = candidate.remove("aggregated").unwrap();
+    let mut decode = prefill.clone();
+    let d = decode.as_table_mut().unwrap();
+    d.remove("pp");
+    d.remove("multi_instance");
+    candidate.insert("prefill".into(), prefill);
+    candidate.insert("decode".into(), decode);
+    let roles = value["roles"].as_table_mut().unwrap();
+    let pp = roles.remove("aggregated").unwrap();
+    roles.insert("prefill".into(), pp);
+    let engine = value["engine"].as_table_mut().unwrap();
+    let mut decode_engine = toml::value::Table::new();
+    decode_engine.insert("kv_blocks".into(), toml::Value::Integer(20000));
+    engine.insert("decode".into(), toml::Value::Table(decode_engine));
+    edit(&mut value);
+    std::fs::write(&cfg, toml::to_string(&value).unwrap()).unwrap();
+    cfg
+}
+
+fn spotlab_run(cfg: &Path, out: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_spotlab-run")).arg(cfg).arg(out).output().unwrap()
+}
+
+/// PP prefill → PP1 decode runs over NIXL (layer-sliced legs, one per prefill stage) and the
+/// manifest labels the connector; every request completes.
+#[test]
+fn cli_runs_pp2_prefill_to_pp1_decode_over_nixl() {
+    let dir = tmp("pd-pp2-nixl");
+    let cfg = pp2_pd_config(&dir, |_| {});
+    let out = dir.join("out");
+    let output = spotlab_run(&cfg, &out);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let m = json(&out.join("manifest.json"));
+    let h = &m["components"]["handoff"];
+    assert_eq!(h["connector"], "nixl", "{m:#}");
+    assert_eq!(h["kv_layers"], serde_json::json!([[16, 16], null]));
+    let s = json(&out.join("summary.json"));
+    assert_eq!(s["n_counted"], 60);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A PP prefill needs the NICs (`handoff_protocol = "off"` is rejected); a configured PP decode
+/// role (PP→PP hand-off) is not supported.
+#[test]
+fn cli_rejects_pp_pd_without_nics_or_with_a_pp_decode() {
+    let dir = tmp("pd-pp2-off");
+    let cfg = pp2_pd_config(&dir, |v| {
+        let network = v.as_table_mut().unwrap().entry("network").or_insert(toml::Value::Table(Default::default()));
+        network.as_table_mut().unwrap().insert("handoff_protocol".into(), "off".into());
+    });
+    let output = spotlab_run(&cfg, &dir.join("out"));
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{err}");
+    assert!(err.contains("handoff_protocol must not be \"off\""), "{err}");
+    let dir = tmp("pd-pp-decode");
+    let cfg = pp2_pd_config(&dir, |v| {
+        let d = v["candidate"]["decode"].as_table_mut().unwrap();
+        d.insert("multi_instance".into(), "pp".into());
+    });
+    let output = spotlab_run(&cfg, &dir.join("out"));
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{err}");
+    assert!(err.contains("configured PP decode role (PP→PP hand-off) is not supported"), "{err}");
 }

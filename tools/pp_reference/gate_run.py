@@ -471,10 +471,10 @@ def load_spec_dict(d: dict):
     return parse(d)
 
 
-def run_rust(binary: Path, cfg: Path, outdir: Path, trace: Path) -> tuple[float, str]:
+def run_rust(binary: Path, cfg: Path, outdir: Path, trace: Path, args: tuple = ()) -> tuple[float, str]:
     env = dict(os.environ, SPOTLAB_PP_TRACE=str(trace))
     t0 = time.time()
-    p = subprocess.run([str(binary), str(cfg), str(outdir)], env=env, capture_output=True, text=True)
+    p = subprocess.run([str(binary), *args, str(cfg), str(outdir)], env=env, capture_output=True, text=True)
     if p.returncode != 0:
         raise RuntimeError(f"spotlab-run failed ({p.returncode}): {p.stderr[-4000:]}")
     return time.time() - t0, p.stderr[-2000:]
@@ -805,6 +805,157 @@ def run_case(case: dict, root: Path, binary: Path, stage_timing: str = "per_stag
     return rep
 
 
+# ---- P/D hand-off fixtures (PP package 4, pp.md §6.7) ----------------------------------------------
+PD_DECODE_BLOCKS = 4000  # decoder KV (fits a g6e.4xlarge with the fixture model); nothing is evicted
+PD_TOL = 1e-6
+
+
+def pd_fixtures() -> list[dict]:
+    """P/D cases: a PP prefill (constant stage time, infinite hop link) hands off to one PP1
+    decoder over the `ip` protocol. Checked against the independent model `pd.run_pd`: every
+    request's prefill retirement (the reference sim with one output token), hand-off bytes
+    (prefix skip), per-request landing (legs under shared-ingress max-min and the per-flow cap),
+    and a first token strictly after landing (the decoder's recomputed row)."""
+    F = []
+
+    def add(name, spec):
+        spec["case"] = name
+        F.append({"name": name, "kind": "pd_fixture", "spec": spec})
+
+    # One hand-off: two 40-layer legs, each at the per-flow cap (2 x cap < the decoder ingress).
+    add("pd_lone_p2", _fx(P=2, cap=64, tau=0.25, arrivals=[_a("r0", 0.0, 256, output=4)]))
+    # Overlapping hand-offs of 3 uneven legs each (27/27/26 layers): six legs share the decoder
+    # ingress (ingress-bound, below the per-flow cap), then fewer as legs finish.
+    add("pd_overlap_p3", _fx(P=3, cap=512, tau=0.02,
+                             arrivals=[_a(f"r{i}", 0.005 * i, 4096, output=2) for i in range(4)]))
+    # Prefix skip: x1 shares the first half of x0's blocks (resident after x0 landed); x2 shares
+    # all of them, sends nothing and lands at its retirement.
+    add("pd_prefix_skip_p2", _fx(P=2, cap=128, tau=0.1, arrivals=[
+        _a("x0", 0.0, 512, output=2, prefix={"id": "x", "len": 512}),
+        _a("x1", 5.0, 512, output=2, prefix={"id": "x", "len": 256}),
+        _a("x2", 10.0, 512, output=2, prefix={"id": "x", "len": 512})]))
+    return F
+
+
+def pd_rust_toml(text: str, rust: dict) -> str:
+    """The aggregated gate run.v2 text → a P/D candidate: the PP role becomes the prefill role
+    (its pipeline table under [engine.prefill.scheduler]), a PP1 decoder on the same instance
+    type with its own KV, hand-offs over the instance NICs on `ip`, flows recorded."""
+    subs = [
+        ("[engine.scheduler.pipeline]", "[engine.prefill.scheduler.pipeline]"),
+        ("[candidate.aggregated]", "[candidate.prefill]"),
+        ("[lifecycle]", f'[candidate.decode]\ninstance_type = "{rust["instance"]}"\ntp = {rust["tp"]}\n'
+                        "replicas = 1\nspot_fraction = 0.0\nstandby = 0\n\n[lifecycle]"),
+        ("[roles.aggregated.pp]", "[roles.prefill.pp]"),
+        ("[roles.aggregated.pp.expect]", "[roles.prefill.pp.expect]"),
+        ("[network]\n", '[network]\nhandoff_protocol = "ip"\n'),
+        ('artifacts = { requests = "full" }', 'artifacts = { requests = "full", flows = "full" }'),
+        ("\n[workload]", f"\n[engine.decode]\nkv_blocks = {PD_DECODE_BLOCKS}\n\n[workload]"),
+    ]
+    for a, b in subs:
+        if text.count(a) != 1:
+            raise ValueError(f"P/D translation: {a!r} occurs {text.count(a)} times")
+        text = text.replace(a, b)
+    lines = text.split("\n")
+    for k, line in enumerate(lines):
+        if line.startswith("t_end_s = "):
+            lines[k] = f"t_end_s = {float(line.split('=')[1]) + 120.0!r}"
+    return "\n".join(lines)
+
+
+def pd_block_bytes() -> int:
+    att = [x for x in LLAMA70B["layers"] if x["kind"] == "attention"]
+    assert len(att) == 1 and att[0]["kv_precision"] == "bf16"
+    a = att[0]
+    return a["count"] * BS * a["kv_heads"] * a["head_dim"] * 2 * 2
+
+
+def run_pd_case(case: dict, root: Path, binary: Path, stage_timing: str = "per_stage") -> dict:
+    from . import pd as PD
+    import pandas as pd
+
+    d = root / case["name"]
+    d.mkdir(parents=True, exist_ok=True)
+    rep = {"case": case["name"], "kind": case["kind"], "stage_timing": stage_timing}
+    ref_spec, rust = shared_inputs(case["spec"], stage_timing)
+    # Reference prefill: one output token (NIXL: the prefill's sample is internal) → retirement.
+    pre_spec = copy.deepcopy(ref_spec)
+    for a in pre_spec["arrivals"]:
+        a["output"] = 1
+    (d / "ref_spec.json").write_text(json.dumps(pre_spec, indent=1))
+    sim = run_spec(load_spec_dict(pre_spec))
+    retire = {r["id"]: r["token_times"][0] for r in sim.request_records()}
+    cfg = write_rust_inputs(d, ref_spec, rust)
+    cfg.write_text(pd_rust_toml(cfg.read_text(), rust))
+    inst = aws_instance(rust["instance"])
+    eff = rust["eff"]
+    nic = gbps_to_bytes(inst["nic_total_gbps"]) * eff
+    flow_cap = gbps_to_bytes(inst["single_flow_gbps"]["ip"] * rust["tp"]) * eff
+    prefix_ids: dict = {}
+    reqs = [{"id": a["id"], "prompt": a["prompt"], "blocks": _blocks_for(i, a["prompt"], a.get("prefix"), prefix_ids)}
+            for i, a in enumerate(ref_spec["arrivals"])]
+    P = rust["P"]
+    src_layers = list(rust["layout"]["stage_layers"])
+    hs = PD.run_pd(reqs, retire, pd_block_bytes(), src_layers, [sum(src_layers)], BS,
+                   [f"s{k}" for k in range(P)], ["d0"], nic, nic, flow_cap)
+    rep["reference"] = [{"id": h.id, "start": h.start, "bytes": h.bytes, "land": h.land,
+                         "legs": [list(x) for x in h.legs]} for h in hs]
+    try:
+        rep["rust_wall_s"], _ = run_rust(binary, cfg, d / "rust_out", d / "rust_raw.jsonl", ("--outputs", "full"))
+    except RuntimeError as e:
+        rep.update(status="rust_error", reason=str(e), passed=False)
+        return rep
+    rq = pd.read_parquet(d / "rust_out" / "requests.parquet").set_index("req_id")
+    fl = pd.read_parquet(d / "rust_out" / "flows.parquet")
+    fl = fl[fl["class"] == "handoff"].set_index("req_id")
+    man = json.loads((d / "rust_out" / "manifest.json").read_text())["components"]["handoff"]
+    # Per-leg bytes from the trace's hand-off lines (review: not only the aggregate).
+    rust_legs = {}
+    for line in (d / "rust_raw.jsonl").read_text().splitlines():
+        rec = json.loads(line)
+        if rec.get("kind") == "handoff":
+            head, sep, tail = rec["request_id"].partition("/")
+            rust_legs[tail if sep and head.isdigit() else rec["request_id"]] = rec
+    bad = []
+    if man.get("connector") != "nixl" or man.get("kv_layers") != [src_layers, None]:
+        bad.append(f"manifest handoff {man.get('connector')} {man.get('kv_layers')}")
+
+    def near(a, b):
+        return abs(a - b) <= PD_TOL * max(1.0, abs(b))
+
+    rows = []
+    for h in hs:
+        r = rq.loc[h.id]
+        rel = float(r["release_s"])
+        rl = rust_legs.get(h.id, {}).get("legs", [])
+        got = {"retire": rel + float(r["prefill_done_s"]), "land": rel + float(r["handoff_done_s"]),
+               "first_token": rel + float(r["ttft_s"]),
+               "bytes": int(fl.loc[h.id, "bytes"]) if h.id in fl.index else 0,
+               "legs": [[g["src_slot"], g["dst_slot"], g["layers"], g["bytes"]] for g in rl],
+               "legs_moved": [g["moved"] for g in rl]}
+        rows.append({"id": h.id, **got})
+        want_legs = [list(x) for x in h.legs]
+        if got["legs"] != want_legs:
+            bad.append(f"{h.id}: legs {got['legs']} vs reference {want_legs}")
+        if got["legs_moved"] != [x[3] for x in h.legs]:
+            bad.append(f"{h.id}: legs moved {got['legs_moved']} vs sizes {[x[3] for x in h.legs]}")
+        if r["status"] != "completed":
+            bad.append(f"{h.id}: status {r['status']}")
+        if not near(got["retire"], h.start):
+            bad.append(f"{h.id}: retire {got['retire']!r} vs reference {h.start!r}")
+        if got["bytes"] != h.bytes:
+            bad.append(f"{h.id}: bytes {got['bytes']} vs reference {h.bytes}")
+        if not near(got["land"], h.land):
+            bad.append(f"{h.id}: landing {got['land']!r} vs reference {h.land!r}")
+        if not got["first_token"] > got["land"]:
+            bad.append(f"{h.id}: first token {got['first_token']!r} not after landing {got['land']!r}")
+    rep["rust"] = rows
+    rep["mismatches"] = bad
+    rep["passed"] = not bad
+    rep["status"] = "pass" if rep["passed"] else "fail"
+    return rep
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m tools.pp_reference.gate_run", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -820,7 +971,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     cases = []
     if not a.workloads_only:
-        cases += fixtures()
+        cases += fixtures() + pd_fixtures()
     if not a.fixtures_only:
         cases += workload_cases(a.scale, a.seed)
     if a.cases:
@@ -837,7 +988,8 @@ def main(argv=None) -> int:
     for c in cases:
         t0 = time.time()
         try:
-            r = run_case(c, root, Path(a.bin), a.stage_timing)
+            run = run_pd_case if c["kind"] == "pd_fixture" else run_case
+            r = run(c, root, Path(a.bin), a.stage_timing)
         except Exception as e:  # keep going; record the failure
             import traceback
             r = {"case": c["name"], "kind": c["kind"], "status": "driver_error",
@@ -856,6 +1008,8 @@ def main(argv=None) -> int:
                     line += f" {k}:p50={st['err_p50']:.3g},p95={st['err_p95']:.3g}"
                 if st.get("unmatched"):
                     line += f" {k}:unmatched={st['unmatched']}"
+        if r.get("mismatches"):
+            line += f" mismatches={r['mismatches'][:4]}"
         if r.get("closed_form") and any(r["closed_form"].values()):
             line += f" closed_form={r['closed_form']}"
         if r.get("reason"):

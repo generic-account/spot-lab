@@ -28,11 +28,16 @@ pub enum PpReload {
 /// positions]`, per-stage `compute` `[start, end]`, hops `{boundary, start, end, wire_bytes}`,
 /// retire time or null if dropped), then one `{"kind": "request", …}` line per request
 /// (arrival, `prompt`, `output_target`, committed token times, TTFT and inter-token
-/// intervals).
+/// intervals), then (PP package 4, with `--outputs full`) one `{"kind": "handoff", …}` line per
+/// recorded P/D hand-off with its per-leg bytes.
 pub const PP_TRACE_ENV: &str = "SPOTLAB_PP_TRACE";
 
 /// Write `trace` as JSONL (see [`PP_TRACE_ENV`]).
-pub fn write_pp_trace(trace: &inference_lab::simulation::PpTrace, path: &std::path::Path) -> Result<(), String> {
+pub fn write_pp_trace(
+    trace: &inference_lab::simulation::PpTrace,
+    handoffs: &[super::HandoffRec],
+    path: &std::path::Path,
+) -> Result<(), String> {
     use std::io::Write;
     let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut out = std::io::BufWriter::new(file);
@@ -76,6 +81,24 @@ pub fn write_pp_trace(trace: &inference_lab::simulation::PpTrace, path: &std::pa
             "kind": "request", "request_id": id, "arrival": r.arrival,
             "prompt": r.prompt_tokens, "output_target": r.output_tokens,
             "token_times": r.token_times, "ttft": ttft, "itl": itl,
+        }))?;
+    }
+    // SPOTLAB: PP package 4 (review). Hand-offs with their legs (the gate compares per-leg
+    // bytes); `legs` is empty for a single-flow hand-off, `moved` null while in flight.
+    for h in handoffs {
+        let done = h.end.is_some();
+        let legs: Vec<serde_json::Value> = h
+            .legs
+            .iter()
+            .map(|l| {
+                serde_json::json!({ "src_slot": l.src_slot, "dst_slot": l.dst_slot,
+                    "src_node": l.src_node, "dst_node": l.dst_node, "layers": l.layers,
+                    "bytes": l.bytes, "moved": done.then_some(l.moved) })
+            })
+            .collect();
+        line(serde_json::json!({
+            "kind": "handoff", "request_id": h.request, "start": h.start, "end": h.end,
+            "bytes": h.bytes, "outcome": h.outcome, "legs": legs,
         }))?;
     }
     out.flush().map_err(|e| e.to_string())
