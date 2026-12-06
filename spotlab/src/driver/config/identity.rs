@@ -607,6 +607,10 @@ impl RunConfig {
                     .map(|rate| typed(rate, "pp_local_reload_gbps")).transpose()?,
             });
         }
+        // arch §8.9: only when set (non-zero), so existing run IDs are unchanged.
+        if let Some(d) = self.policy.detect_s.filter(|&d| d != 0.0) {
+            candidate["detect_s"] = typed(d, "detect_s")?;
+        }
         for (key, value) in [
             ("variant", &self.candidate.variant),
             ("scheduler_profile", &self.candidate.scheduler_profile),

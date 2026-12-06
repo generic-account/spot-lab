@@ -853,6 +853,28 @@ def test_hybrid_migration_policies_take_only_their_params(tmp_path):
             P.enumerate_candidates(sb, P.build_context(sb, _opts(tmp_path)))
 
 
+# ------------------------------------------- arch §8.9: router detection delay axis (detect_s)
+def test_detect_s_axis_multiplies_legacy_policies_and_reaches_run_policy(tmp_path):
+    spec = _spec_with(tmp_path, 'policy = ["drain"]',
+                      'policy = ["drain", "replay"]\ndetect_s = [0, 5.0, 60.0]')
+    sp = P.load_spec(spec)
+    cands = [c for c in P.enumerate_candidates(sp, P.build_context(sp, _opts(tmp_path))) if c.feasible]
+    by = {p: [c for c in cands if c.table["policy"] == p] for p in ("drain", "replay")}
+    assert by["drain"] and len(by["drain"]) == len(by["replay"])
+    for p in by:
+        assert {c.table["policy_params"]["detect_s"] for c in by[p]} == {0.0, 5.0, 60.0}
+    assert len({c.key for c in cands}) == len(cands)  # in the candidate identity
+    P.plan(spec, _opts(tmp_path / "plan"))
+    cfgs = [cfg for _, cfg in _plan_cfgs(tmp_path / "plan")]
+    assert {cfg["policy"]["detect_s"] for cfg in cfgs} == {0.0, 5.0, 60.0}
+    assert all(cfg["policy"]["name"] == cfg["candidate"]["policy"] for cfg in cfgs)
+    for bad_axis in ('detect_s = [-1.0]', 'detect_s = [inf]'):
+        bad = _spec_with(tmp_path, 'policy = ["drain"]', f'policy = ["drain"]\n{bad_axis}', name="bad.toml")
+        sb = P.load_spec(bad)
+        with pytest.raises(P.PlanError, match="detect_s"):
+            P.enumerate_candidates(sb, P.build_context(sb, _opts(tmp_path)))
+
+
 # ----------------------------------------------------------------- splice copies = "auto"
 def test_splice_copies_auto(tmp_path):
     assert P.splice_copies(120.0, 600.0, 3600.0) == 35

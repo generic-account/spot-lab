@@ -49,13 +49,19 @@ OPF_PARAMS = ("rebalance", "rebalance_probe_s", "rebalance_cooldown_s", "rebalan
 PP_POLICIES = ("vllm_restart",)
 PP_PARAMS = ("pp_detect_s", "pp_restart_s", "pp_reload", "pp_local_reload_gbps")
 PP_RELOAD = ("local_survivors", "remote_all")
+# Router detection delay of zero-lead kills of legacy roles (run [policy] detect_s, arch §8.9;
+# Rust PolicySection): read by every policy that serves legacy roles. vllm_restart (PP roles) has
+# its own pp_detect_s, so the axis does not multiply its candidates.
+DETECT_PARAMS = ("detect_s",)
 POLICY_PARAMS = {
-    "overprovision_fallback": OPF_PARAMS,
+    "drain": DETECT_PARAMS,
+    "replay": DETECT_PARAMS,
+    "overprovision_fallback": OPF_PARAMS + DETECT_PARAMS,
     "vllm_restart": PP_PARAMS,
-    "migrate_all": _MIGRATION_BASE,
-    "jit_hybrid": _HYBRID_BASE + ("replan_s",),
-    "admission_hybrid": _HYBRID_BASE + ("replan_s", "lambda"),
-    "oracle_admission": _HYBRID_BASE + ("replan_s", "lambda"),
+    "migrate_all": _MIGRATION_BASE + DETECT_PARAMS,
+    "jit_hybrid": _HYBRID_BASE + ("replan_s",) + DETECT_PARAMS,
+    "admission_hybrid": _HYBRID_BASE + ("replan_s", "lambda") + DETECT_PARAMS,
+    "oracle_admission": _HYBRID_BASE + ("replan_s", "lambda") + DETECT_PARAMS,
 }
 
 

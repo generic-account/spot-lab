@@ -778,7 +778,7 @@ pub fn serving(state: &str) -> bool {
 
 /// `serving(rep_state(..))` without the `Driver` borrow and the standby check.
 fn is_serving(engine: &Engine, insts: &BTreeMap<InstanceId, Inst>, leader: u32, rep: &Rep) -> bool {
-    if rep.removed.is_some() {
+    if rep.removed.is_some() || engine.worker_dead(WorkerId(leader)) {
         return false;
     }
     if insts.get(&rep.inst).is_some_and(|i| i.noticed.is_some()) {
@@ -790,7 +790,8 @@ fn is_serving(engine: &Engine, insts: &BTreeMap<InstanceId, Inst>, leader: u32, 
 /// ts_replica `state`, first match of: ended / noticed / draining / serving / standby /
 /// starting (schemas §6.7.2).
 pub fn rep_state(d: &Driver, leader: u32, rep: &Rep) -> &'static str {
-    if rep.removed.is_some() {
+    // arch §8.9: a dead replica awaiting detection serves nothing; its instance has ended.
+    if rep.removed.is_some() || d.engine.worker_dead(WorkerId(leader)) {
         return "ended";
     }
     let inst = d.insts.get(&rep.inst);

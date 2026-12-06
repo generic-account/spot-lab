@@ -54,6 +54,8 @@
 //! scheduler_profile = "kv_derived"  # optional: omitted = vllm_default
 //!
 //! [policy]                         # optional; decode migration (docs/design/migration.md §4)
+//! # detect_s = 0.0                 # any policy: router detection delay of zero-lead kills of
+//! #                                #   legacy roles, s, finite >= 0 (arch §8.9); 0 = immediate
 //! name = "migrate_all"             # | "jit_hybrid" | "admission_hybrid" | "oracle_admission"
 //! max_concurrent_migrations_per_source = 1   # or "inf"
 //! migration_mode = "stop_and_copy" # | "two_phase"
@@ -1754,6 +1756,9 @@ impl CountOrInf {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct PolicySection {
+    /// Router detection delay of zero-lead kills of legacy roles, s (arch §8.9; default 0).
+    #[serde(default)]
+    pub detect_s: Option<f64>,
     #[serde(default)]
     pub pp_detect_s: Option<f64>,
     #[serde(default)]
@@ -2206,7 +2211,11 @@ impl RunConfig {
         {
             return Err("PP restart parameters require a configured PP role".into());
         }
-        for (key, s) in [("pp_detect_s", pp_policy.pp_detect_s), ("pp_restart_s", pp_policy.pp_restart_s)] {
+        for (key, s) in [
+            ("detect_s", pp_policy.detect_s),
+            ("pp_detect_s", pp_policy.pp_detect_s),
+            ("pp_restart_s", pp_policy.pp_restart_s),
+        ] {
             if s.is_some_and(|s| !s.is_finite() || s < 0.0) {
                 return Err(format!("[policy] {key} must be finite and nonnegative"));
             }
