@@ -15,9 +15,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use spotlab_core::{
-    AbortReason, Ctx, InstanceId, LifecycleState, MigrationKind, MigrationReport, Phase,
-    RecoveryPolicy, RequestId, Role, Time, WorkerRef,
+    AbortReason, InstanceId, LifecycleState, MigrationKind, MigrationReport, Phase,
+    RequestId, Role, Time, WorkerRef,
 };
+use spotlab_core::legacy::{Ctx, RecoveryPolicy};
 
 use super::{ReplaceAt, Replacer};
 

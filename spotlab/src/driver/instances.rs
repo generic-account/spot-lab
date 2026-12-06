@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use inference_lab::simulation::{PoolId, WorkerId};
 use spotlab_core::{
     EventId, ExecutionKey, Initiator, InstanceId, InstanceSlot, KeyNs, LaunchPurpose, LifecycleState, Market,
-    PhysicalInstance, PoolKey, ReplicaId, ReplicaState, ReplicaView, Role, Time, Timeline,
+    PhysicalInstance, PoolKey, ReplicaId, ReplicaState, Role, Time, Timeline,
 };
+use spotlab_core::legacy::{ReplicaView};
 
 use super::ActiveLoad;
 

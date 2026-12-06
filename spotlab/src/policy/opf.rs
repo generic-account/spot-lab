@@ -3,10 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use spotlab_core::{
-    Ctx, InstanceId, InstanceView, LaunchOutcome, LaunchPurpose, LaunchRequest, LifecycleState,
+    InstanceId, InstanceView, LaunchOutcome, LaunchPurpose, LaunchRequest, LifecycleState,
     Market, NoteReason, PolicyNote, ProbeDeferrals, RebalanceTransition, RecoveryOutcome,
-    RecoveryPhase, RecoveryPolicy, RequestId, Role, Time,
+    RecoveryPhase, RequestId, Role, Time,
 };
+use spotlab_core::legacy::{Ctx, RecoveryPolicy};
 
 use super::{replacement_of, OpfParams, Rebalance, ReplaceAt, RETRY_S};
 
