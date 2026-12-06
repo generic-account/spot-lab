@@ -751,7 +751,9 @@ IL also gained `[scheduler] admission` (§8.3) and `handoff_bytes` (§8.4) optio
 | Spot interrupted by AWS | No charge within the first hour; per-second after |
 | Spot stopped/terminated by us | Per-second |
 | Notice | Two-minute interruption notice, best effort; default action terminate; [T2] rebalance recommendation |
-| Transfer | Same AZ free; cross-AZ $0.01/GB each way |
+| Transfer | Same AZ free; cross-AZ $0.01/GB each way; inter-region EC2/S3 OUT $0.02/GB ($0.01/GB `us-east-1` ↔ `us-east-2`), inbound free; same-region S3 → EC2 free |
+| Multi-zone networking (MZ0) | EFA cannot cross AZs or VPCs (cross-AZ falls back to IP at 5 Gbps/flow); reference latency ~1–2 ms RTT cross-AZ, ~12–15 ms `us-east-1` ↔ `us-east-2`, ~50–55 ms `us-east-2` ↔ `us-west-2`, ~60–70 ms `us-east-1` ↔ `us-west-2`; pinned physical AZ IDs `use1-az1..6`, `use2-az1..3`, `usw2-az1..4` |
+| Regional offerings (MZ0) | `p5.48xlarge`, `p5en.48xlarge`, `g6e.*`, `g7e.*` verified in `us-east-1`/`us-east-2`/`us-west-2` (`advisor.json`); `p5e.48xlarge` in `us-east-2`/`us-west-2` only; per-AZ offerings require authenticated `describe-instance-type-offerings` (left unpinned) |
 | Single-flow limits | 5 Gbps outside a placement group; 10 inside; 25 with ENA Express |
 | Burst | "Up to" sizes burst 5–60 min from launch (e.g. g6e.xlarge 2.5 → 20 Gbps); g6e.4xlarge and up sustained |
 | p5.48xlarge | 8× H100 80 GB (NVLink); 3,200 Gbps shared by EFA and IP, IP up to 800 Gbps |

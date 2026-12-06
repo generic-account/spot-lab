@@ -1,13 +1,19 @@
 //! Run input verification and versioned identity.
 
+use super::multizone::{
+    is_rho_frac_table, AssignPolicy, CalibProtocol, LaunchPolicy, MigrationScope, RegionCoupling,
+    RhoSpec, WeightStoreMode,
+};
 use super::*;
 use crate::driver::build::{
-    canonical_json, legacy_ids, plan_roles, pool_universe_of, provider_of, RolePlan,
+    canonical_json, legacy_ids, plan_roles, provider_of, resolve_placement, RolePlan,
 };
 use serde::Serialize;
 use serde_json::{json, Value as Json};
+use spotlab_core::env::{FitFile, RegimeChainMode};
 use spotlab_core::input_id::{content_id, InputKind};
-use spotlab_core::{key_hash, KeyPart, PoolKey, ProviderModel};
+use spotlab_core::{key_hash, KeyPart, Market, PoolKey, ProviderModel};
+use std::collections::BTreeSet;
 use toml::Value;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -32,6 +38,8 @@ pub struct Resolved {
     pub run_id: String,
     pub env_id: String,
     pub candidate_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calib_key: Option<String>,
     pub inputs: BTreeMap<String, Json>,
     pub r: Json,
 }
@@ -122,6 +130,8 @@ fn input_fields(raw: &Value) -> Vec<(String, InputKind)> {
         ("environment.process.fit", File),
         ("environment.process.age_file", File),
         ("environment.unavailable.params", File),
+        ("environment.regional_outage.params", File),
+        ("environment.regional_outage.calib", File),
     ] {
         fields.push((field.into(), kind));
     }
@@ -164,6 +174,9 @@ pub(super) fn parse_v3(mut raw: Value) -> Result<RunConfig, String> {
             return Err(format!(
                 "{field} must be auto or a catalog name; use hardware_file for TOML"
             ));
+        }
+        if field == "environment.regional_outage.calib" && value.as_str() == Some("none") {
+            continue;
         }
         let input: InputRef = value
             .clone()
@@ -366,6 +379,61 @@ fn typed(value: impl Serialize, field: &str) -> Result<Json, String> {
     canonical(&value, field)
 }
 
+/// B2 calibration key (`multizone.md` §5, A.4, B.4): hashes `R_env` with `regional_outage.calib`,
+/// `region_coupling`, and `region_coupling_reuse_az` stripped, together with `pool_universe` and
+/// the pinned calibration protocol, so both M2 arms (`regional` and `independent_az`) share one
+/// calibration artifact.
+pub fn calib_key(r: &Json, protocol: &CalibProtocol) -> Result<String, String> {
+    let mut env = r["environment"].clone();
+    if let Some(obj) = env.as_object_mut() {
+        obj.remove("region_coupling");
+        obj.remove("region_coupling_reuse_az");
+        if let Some(ro) = obj.get_mut("regional_outage").and_then(Json::as_object_mut) {
+            ro.remove("calib");
+        }
+    }
+    let payload = json!({
+        "environment": env,
+        "pool_universe": r["pool_universe"],
+        "protocol": {
+            "fwer_alpha": typed(protocol.fwer_alpha, "protocol.fwer_alpha")?,
+            "measurement_window_d": [
+                typed(protocol.measurement_window_d[0], "protocol.measurement_window_d.0")?,
+                typed(protocol.measurement_window_d[1], "protocol.measurement_window_d.1")?,
+            ],
+            "seeds_cal": protocol.seeds_cal,
+            "seeds_val": protocol.seeds_val,
+            "tol_cal": typed(protocol.tol_cal, "protocol.tol_cal")?,
+            "tol_val": typed(protocol.tol_val, "protocol.tol_val")?,
+        },
+    });
+    Ok(id(&payload.to_string()))
+}
+
+/// Stable matched-fleet pairing key (`multizone.md` §5): `id_of(candidate.v3)` with `placement`
+/// replaced by `{preset, k, launch, assign}` so rotated single-AZ reps pair identically.
+pub fn matched_fleet_key(
+    r: &Json,
+    preset: &str,
+    k: u32,
+    launch: LaunchPolicy,
+    assign: AssignPolicy,
+) -> String {
+    let mut cand = candidate_identity(r);
+    let placement = json!({
+        "assign": assign,
+        "k": k,
+        "launch": launch,
+        "preset": preset,
+    });
+    if cand.get("candidate").is_some() && cand.get("roles").is_some() {
+        cand["candidate"]["placement"] = placement;
+    } else {
+        cand["placement"] = placement;
+    }
+    id(&cand.to_string())
+}
+
 fn cached_content(
     base: &Path,
     input: &Path,
@@ -446,9 +514,12 @@ impl RunConfig {
         let (r, setup) = (|| {
             let (provider, nominal_lead) = provider_of(self, base)?;
             let plans = plan_roles(self, &provider.catalog)?;
-            let pools = pool_universe_of(self, &plans)?;
+            let resolved_placement = resolve_placement(self, &plans)?;
+            let pools = resolved_placement.pools.clone();
+            let fit_file = self.load_verified_fit(base)?;
+            self.validate_multizone_resolved(&provider, &plans, &resolved_placement, &pools)?;
             let setup = RunSetup { provider, nominal_lead, plans, pools };
-            let r = self.semantic_config(engines, &setup, &inputs)?;
+            let r = self.semantic_config(engines, &setup, &inputs, fit_file.as_ref())?;
             Ok((r, setup))
         })()
         .map_err(|e: String| format!("config_error: {e}"))?;
@@ -459,10 +530,16 @@ impl RunConfig {
         if let Some(pricing) = r.get("pricing") {
             env["pricing"] = pricing.clone();
         }
+        let ck = if r["environment"].get("regional_outage").is_some() {
+            Some(calib_key(&r, &CalibProtocol::default()).map_err(|e| format!("config_error: {e}"))?)
+        } else {
+            None
+        };
         let ids = Resolved {
             run_id: id(&r.to_string()),
             env_id: id(&env.to_string()),
             candidate_id: id(&candidate_identity(&r).to_string()),
+            calib_key: ck,
             inputs,
             r,
         };
@@ -490,11 +567,222 @@ impl RunConfig {
         }))
     }
 
+    /// Loads and parses the verified `process.fit` JSON (`multizone.md` §3.3, §5) when
+    /// `process.name == "regime_compound_k2"` and `process.fit` is given, enforcing the
+    /// `env.fit.v2` / `env.fit.v3` reader contract.
+    fn load_verified_fit(&self, base: &Path) -> Result<Option<FitFile>, String> {
+        let e = &self.environment;
+        if e.process.name != "regime_compound_k2" {
+            return Ok(None);
+        }
+        let Some(fp) = &e.process.fit else {
+            if self.needs_resolved_markets() || e.shape.as_ref().and_then(|s| s.sev_wipe).is_some() {
+                return Err("regime_compound_k2 needs process.fit".into());
+            }
+            return Ok(None);
+        };
+        let path = super::resolve(base, fp);
+        let fit = FitFile::load(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+        Ok(Some(fit))
+    }
+
+    /// run.v2 reads `process.fit` as `env.fit.v2` only: an `env.fit.v3` (wipe) fit is refused
+    /// at identify time (`multizone.md` §5) rather than later when the run is built.
+    fn reject_fit_v3_on_v2(&self, base: &Path) -> Result<(), String> {
+        let e = &self.environment;
+        let (true, Some(fp)) = (e.process.name == "regime_compound_k2", &e.process.fit) else {
+            return Ok(());
+        };
+        let path = super::resolve(base, fp);
+        let fit = FitFile::load(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+        if fit.is_v3() {
+            return Err(format!(
+                "environment.process.fit {}: an env.fit.v3 fit requires run.v3",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    fn needs_resolved_markets(&self) -> bool {
+        let e = &self.environment;
+        e.process.name == "regime_compound_k2"
+            && (!e.regions.is_empty()
+                || e.rho.as_ref().is_some_and(is_rho_frac_table)
+                || e.rho_region.is_some()
+                || e.regime_chain == Some(RegimeChainMode::PerRegion))
+    }
+
+    /// Provider-, fleet- and universe-aware multizone validation (runs BEFORE normalization,
+    /// `multizone.md` §5, A.1).
+    fn validate_multizone_resolved(
+        &self,
+        provider: &ProviderModel,
+        plans: &[RolePlan],
+        resolved_placement: &crate::driver::build::ResolvedPlacement,
+        pools: &[PoolKey],
+    ) -> Result<(), String> {
+        let e = &self.environment;
+        let non_norm_placement = self
+            .placement
+            .as_ref()
+            .is_some_and(|p| !p.is_normalized_to(&self.zone));
+
+        if non_norm_placement {
+            for z in &resolved_placement.zones {
+                if !e.az_map.contains_key(z) {
+                    return Err(format!(
+                        "[placement]: zone {z:?} is missing from [environment] az_map"
+                    ));
+                }
+                if !e.regions.contains_key(z) {
+                    return Err(format!(
+                        "[placement]: zone {z:?} is missing from [environment] regions"
+                    ));
+                }
+            }
+        }
+        if !e.az_map.is_empty() {
+            for z in &resolved_placement.zones {
+                if !e.az_map.contains_key(z) {
+                    return Err(format!(
+                        "[environment.az_map]: missing zone {z:?}"
+                    ));
+                }
+            }
+            if !e.regions.is_empty() && !provider.regions.is_empty() {
+                for (z, az_id) in &e.az_map {
+                    if let Some(reg) = e.regions.get(z) {
+                        if let Some(rspec) = provider.regions.get(reg) {
+                            if !rspec.az_ids.is_empty() && !rspec.az_ids.contains(az_id) {
+                                return Err(format!(
+                                    "[environment.az_map]: AZ ID {az_id:?} for zone {z:?} is not a known AZ ID of region {reg:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !e.regions.is_empty() {
+            for z in &resolved_placement.zones {
+                if !e.regions.contains_key(z) {
+                    return Err(format!(
+                        "[environment.regions]: missing placement zone {z:?}"
+                    ));
+                }
+            }
+            if !e.regions.contains_key(&self.zone) {
+                return Err(format!(
+                    "[environment.regions]: missing top-level zone {:?}",
+                    self.zone
+                ));
+            }
+            for p in pools {
+                if p.market == Market::Spot && !e.regions.contains_key(&p.zone) {
+                    return Err(format!(
+                        "[environment.regions]: missing zone {:?} for universe spot pool {p}",
+                        p.zone
+                    ));
+                }
+            }
+        }
+
+        // Static offering compatibility (A.1, §2.1).
+        if !e.regions.is_empty() || !e.az_map.is_empty() {
+            for plan in plans {
+                for z in &resolved_placement.zones {
+                    let az_id = e.az_map.get(z).map(String::as_str);
+                    if let Some(reg) = e.regions.get(z) {
+                        if !plan.ty.is_offered_in(reg, az_id) {
+                            return Err(format!(
+                                "instance type {:?} is not offered in zone {z:?} (region {reg:?}, az_id {az_id:?})",
+                                plan.ty.name
+                            ));
+                        }
+                    } else if let Some(id) = az_id {
+                        if plan
+                            .ty
+                            .offered_az_ids
+                            .as_ref()
+                            .is_some_and(|set| !set.contains(id))
+                        {
+                            return Err(format!(
+                                "instance type {:?} is not offered in zone {z:?} (az_id {id:?})",
+                                plan.ty.name
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Every reachable cross-region path needs a price (A.1).
+        if !e.regions.is_empty() {
+            let placement_regions: BTreeSet<&str> = resolved_placement
+                .zones
+                .iter()
+                .filter_map(|z| e.regions.get(z).map(String::as_str))
+                .collect();
+            if placement_regions.len() > 1 {
+                let weight_store = self
+                    .network
+                    .inter_zone
+                    .as_ref()
+                    .map_or(WeightStoreMode::PerRegion, |iz| iz.weight_store);
+                let migration_scope = self
+                    .network
+                    .inter_zone
+                    .as_ref()
+                    .map_or(MigrationScope::SameZone, |iz| iz.migration_scope);
+                if weight_store == WeightStoreMode::HomeRegion {
+                    let home_region = e
+                        .regions
+                        .get(&self.zone)
+                        .map(String::as_str)
+                        .ok_or_else(|| {
+                            format!(
+                                "[environment.regions]: missing home zone {:?}",
+                                self.zone
+                            )
+                        })?;
+                    for &dst in &placement_regions {
+                        if dst != home_region
+                            && provider
+                                .transfer
+                                .store_cross_region_rate(home_region, dst)
+                                .is_none()
+                        {
+                            return Err(format!(
+                                "missing cross-region store transfer price for {home_region} -> {dst}"
+                            ));
+                        }
+                    }
+                }
+                if migration_scope == MigrationScope::Allow {
+                    for &src in &placement_regions {
+                        for &dst in &placement_regions {
+                            if src != dst
+                                && provider.transfer.inter_region_rate(src, dst).is_none()
+                            {
+                                return Err(format!(
+                                    "missing cross-region EC2 transfer price for {src} -> {dst}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn semantic_config(
         &self,
         engines: &BTreeMap<Role, RoleEngine>,
         setup: &RunSetup,
         inputs: &BTreeMap<String, Json>,
+        fit_file: Option<&FitFile>,
     ) -> Result<Json, String> {
         let plans = &setup.plans;
         let mut pools: Vec<_> = setup.pools
@@ -657,6 +945,15 @@ impl RunConfig {
         if !spec_labels.is_empty() {
             candidate["spec"] = json!(spec_labels);
         }
+        if let Some(p) = &self.placement {
+            if !p.is_normalized_to(&self.zone) {
+                candidate["placement"] = json!({
+                    "zones": p.zones,
+                    "launch": p.launch,
+                    "assign": p.assign,
+                });
+            }
+        }
         let mut workload = self.workload.clone();
         let c = &mut workload.composition;
         if c.op.is_empty() {
@@ -681,7 +978,7 @@ impl RunConfig {
             "survival_seed_base": self.policy.survival_seed_base.unwrap_or(self.seed_base),
             "lifecycle": typed(&self.lifecycle, "lifecycle")?,
             "network": self.resolved_network()?,
-            "environment": self.resolved_environment(inputs)?,
+            "environment": self.resolved_environment(setup, inputs, fit_file)?,
             "runs": typed(&self.runs, "runs")?,
         });
         if let Some(pricing) = &self.pricing {
@@ -745,10 +1042,29 @@ impl RunConfig {
                 typed(sharing.weights[class], "network.class_weights")?;
             resolved["class_priority"][name] = json!(sharing.priority[class]);
         }
+        if let Some(iz) = &net.inter_zone {
+            resolved["inter_zone"] = json!({
+                "same_region": {
+                    "latency_ms": typed(iz.same_region.latency_ms, "network.inter_zone.same_region.latency_ms")?,
+                    "gbps_per_direction": typed(iz.same_region.gbps_per_direction.gbps(), "network.inter_zone.same_region.gbps_per_direction")?,
+                },
+                "cross_region": {
+                    "latency_ms": typed(iz.cross_region.latency_ms, "network.inter_zone.cross_region.latency_ms")?,
+                    "gbps_per_direction": typed(iz.cross_region.gbps_per_direction.gbps(), "network.inter_zone.cross_region.gbps_per_direction")?,
+                },
+                "weight_store": iz.weight_store,
+                "migration_scope": iz.migration_scope,
+            });
+        }
         Ok(resolved)
     }
 
-    fn resolved_environment(&self, inputs: &BTreeMap<String, Json>) -> Result<Json, String> {
+    fn resolved_environment(
+        &self,
+        setup: &RunSetup,
+        inputs: &BTreeMap<String, Json>,
+        fit_file: Option<&FitFile>,
+    ) -> Result<Json, String> {
         let env = &self.environment;
         let mut resolved = typed(env, "environment")?;
         let process = &env.process;
@@ -835,21 +1151,225 @@ impl RunConfig {
             )?;
             resolved["rho"] = json!(0.0);
         }
+        let mut rho_spec = RhoSpec::Value(0.0);
         if let Some(rho) = &env.rho {
-            resolved["rho"] = match rho {
-                Value::Table(entries) => Json::Object(
-                    entries
-                        .iter()
-                        .map(|(k, v)| {
-                            Ok((
-                                k.clone(),
-                                number_or(Some(v), "max", &format!("environment.rho.{k}"))?,
-                            ))
-                        })
-                        .collect::<Result<_, String>>()?,
-                ),
-                _ => number_or(Some(rho), "max", "environment.rho")?,
-            };
+            if is_rho_frac_table(rho) {
+                let spec = RhoSpec::parse(rho, "environment.rho")?;
+                let RhoSpec::FracOfMax(f) = spec else {
+                    unreachable!("frac_of_max table")
+                };
+                resolved["rho"] = json!({"frac_of_max": typed(f, "environment.rho.frac_of_max")?});
+                rho_spec = spec;
+            } else {
+                resolved["rho"] = match rho {
+                    Value::Table(entries) => Json::Object(
+                        entries
+                            .iter()
+                            .map(|(k, v)| {
+                                Ok((
+                                    k.clone(),
+                                    number_or(Some(v), "max", &format!("environment.rho.{k}"))?,
+                                ))
+                            })
+                            .collect::<Result<_, String>>()?,
+                    ),
+                    _ => number_or(Some(rho), "max", "environment.rho")?,
+                };
+                if env.process.name == "regime_compound_k2" {
+                    rho_spec = RhoSpec::parse(rho, "environment.rho")?;
+                }
+            }
+        }
+
+        // rho_region: normalize to absent when fraction is 0 and regime_chain != per_region (§5).
+        let mut rho_region_spec = RhoSpec::Value(0.0);
+        if let Some(rr) = &env.rho_region {
+            let spec = RhoSpec::parse(rr, "environment.rho_region")?;
+            if spec.is_zero() && env.regime_chain != Some(RegimeChainMode::PerRegion) {
+                resolved
+                    .as_object_mut()
+                    .expect("environment table")
+                    .remove("rho_region");
+            } else {
+                resolved["rho_region"] = match &spec {
+                    RhoSpec::FracOfMax(f) => {
+                        json!({"frac_of_max": typed(*f, "environment.rho_region.frac_of_max")?})
+                    }
+                    RhoSpec::Value(x) => typed(*x, "environment.rho_region")?,
+                    RhoSpec::Max => json!("max"),
+                    RhoSpec::PerPool(m) => Json::Object(
+                        m.iter()
+                            .map(|(k, &v)| {
+                                Ok((k.clone(), typed(v, &format!("environment.rho_region.{k}"))?))
+                            })
+                            .collect::<Result<_, String>>()?,
+                    ),
+                };
+                rho_region_spec = spec;
+            }
+        }
+        let b1_active = env.regime_chain == Some(RegimeChainMode::PerRegion)
+            || resolved.get("rho_region").is_some();
+
+        // regional_outage: scale = 0 normalizes the entire block away AFTER InputRef verification (§5).
+        if let Some(ro) = &env.regional_outage {
+            if ro.scale == 0.0 {
+                resolved
+                    .as_object_mut()
+                    .expect("environment table")
+                    .remove("regional_outage");
+            } else {
+                let calib_json = inputs
+                    .get("environment.regional_outage.calib")
+                    .cloned()
+                    .unwrap_or_else(|| json!("none"));
+                resolved["regional_outage"] = json!({
+                    "params": inputs["environment.regional_outage.params"],
+                    "calib": calib_json,
+                    "scale": typed(ro.scale, "environment.regional_outage.scale")?,
+                    "start": ro.start,
+                });
+            }
+        }
+        let b2_active = resolved.get("regional_outage").is_some();
+
+        // region_coupling & region_coupling_reuse_az normalization (§5).
+        if !b1_active && !b2_active {
+            let obj = resolved.as_object_mut().expect("environment table");
+            obj.remove("region_coupling");
+            obj.remove("region_coupling_reuse_az");
+        } else {
+            let coupling = env.region_coupling.unwrap_or(RegionCoupling::Regional);
+            resolved["region_coupling"] = typed(coupling, "environment.region_coupling")?;
+            if env.region_coupling_reuse_az.is_empty() {
+                resolved
+                    .as_object_mut()
+                    .expect("environment table")
+                    .remove("region_coupling_reuse_az");
+            }
+        }
+
+        // shape.sev_wipe normalization (§5): {C: 0, T: 0} normalizes to absent when the fit has
+        // zero wipe (or is env.fit.v2).
+        if let Some(wipe) = env.shape.as_ref().and_then(|s| s.sev_wipe) {
+            let fit_zero_wipe = fit_file.is_none_or(|f| f.sev_wipe.is_zero());
+            if wipe.is_zero() && fit_zero_wipe {
+                if let Some(shape_obj) = resolved.get_mut("shape").and_then(Json::as_object_mut) {
+                    shape_obj.remove("sev_wipe");
+                    if shape_obj.is_empty() {
+                        resolved
+                            .as_object_mut()
+                            .expect("environment table")
+                            .remove("shape");
+                    }
+                }
+            } else {
+                resolved["shape"]["sev_wipe"] = json!({
+                    "C": typed(wipe.c, "environment.shape.sev_wipe.C")?,
+                    "T": typed(wipe.t, "environment.shape.sev_wipe.T")?,
+                });
+            }
+        }
+
+        // resolved_markets (§3.1, §5, A.1): populated for regime_compound_k2 when regional or
+        // frac_of_max market features are present (omitted for legacy single-zone runs for
+        // byte-identity).
+        if env.process.name == "regime_compound_k2"
+            && (!env.regions.is_empty() || rho_spec.is_frac_of_max() || b1_active)
+        {
+            let h_base = env
+                .h_per_instance_day
+                .or_else(|| fit_file.map(|f| f.fit.h_estimate_per_instance_day))
+                .ok_or("regime_compound_k2 needs process.fit or h_per_instance_day")?;
+            if !(h_base.is_finite() && h_base >= 0.0) {
+                return Err(format!(
+                    "environment.h_per_instance_day {h_base} must be finite and >= 0"
+                ));
+            }
+            let spot_pools: Vec<&PoolKey> = setup
+                .pools
+                .iter()
+                .filter(|p| p.market == Market::Spot)
+                .collect();
+            let mut h_of: BTreeMap<String, f64> = BTreeMap::new();
+            for p in &spot_pools {
+                let ps = p.to_string();
+                let h = env.h_by_pool.get(&ps).copied().unwrap_or(h_base);
+                if !(h.is_finite() && h >= 0.0) {
+                    return Err(format!("environment.h_by_pool[{ps}] {h} must be finite and >= 0"));
+                }
+                h_of.insert(ps, h);
+            }
+            for k in env.h_by_pool.keys() {
+                if !h_of.contains_key(k) {
+                    return Err(format!(
+                        "environment.h_by_pool: {k} is not a spot pool of pool_universe"
+                    ));
+                }
+            }
+            let h_max = h_of.values().copied().fold(0.0_f64, f64::max);
+            let h_m = env.market_h_per_instance_day.unwrap_or(h_max);
+            if !(h_m.is_finite() && h_m >= 0.0) {
+                return Err(format!(
+                    "environment.market_h_per_instance_day {h_m} must be finite and >= 0"
+                ));
+            }
+            let mut h_r_map: BTreeMap<String, f64> = BTreeMap::new();
+            for p in &spot_pools {
+                if let Some(reg) = env.regions.get(&p.zone) {
+                    let h = h_of[&p.to_string()];
+                    let entry = h_r_map.entry(reg.clone()).or_insert(0.0);
+                    if h > *entry {
+                        *entry = h;
+                    }
+                }
+            }
+            let mut rho_by_pool = serde_json::Map::new();
+            for p in &spot_pools {
+                let ps = p.to_string();
+                let h_p = h_of[&ps];
+                let rg = rho_spec.resolve_for_pool(&ps, h_p, h_m);
+                let (h_r, rr) = match env.regions.get(&p.zone) {
+                    Some(reg) => {
+                        let hr = h_r_map.get(reg).copied().unwrap_or(0.0);
+                        (hr, rho_region_spec.resolve_for_pool(&ps, h_p, hr))
+                    }
+                    None => (0.0, 0.0),
+                };
+                if !(0.0..=1.0).contains(&rg) {
+                    return Err(format!("resolved global rho[{ps}] = {rg} outside [0, 1]"));
+                }
+                if !(0.0..=1.0).contains(&rr) {
+                    return Err(format!("resolved region rho[{ps}] = {rr} outside [0, 1]"));
+                }
+                if h_p == 0.0 && (rg > 0.0 || rr > 0.0) {
+                    return Err(format!(
+                        "zero-hazard pool {ps} must have rho = 0 (got global={rg}, region={rr})"
+                    ));
+                }
+                if rg * h_m + rr * h_r > h_p * (1.0 + 1e-9) + 1e-12 {
+                    return Err(format!(
+                        "pool {ps}: rho_g*h_M + rho_r*h_R = {} exceeds h_p = {h_p}",
+                        rg * h_m + rr * h_r
+                    ));
+                }
+                rho_by_pool.insert(
+                    ps.clone(),
+                    json!({
+                        "global": typed(rg, &format!("resolved_markets.rho.{ps}.global"))?,
+                        "region": typed(rr, &format!("resolved_markets.rho.{ps}.region"))?,
+                    }),
+                );
+            }
+            let mut h_r_json = serde_json::Map::new();
+            for (reg, &hr) in &h_r_map {
+                h_r_json.insert(reg.clone(), typed(hr, &format!("resolved_markets.h_R.{reg}"))?);
+            }
+            resolved["resolved_markets"] = json!({
+                "h_M": typed(h_m, "resolved_markets.h_M")?,
+                "h_R": h_r_json,
+                "rho": rho_by_pool,
+            });
         }
         Ok(resolved)
     }
@@ -872,6 +1392,8 @@ pub fn identify(text: &str, base: &Path, cache: &mut ContentCache) -> Result<Res
     let Some(raw) = raw else {
         return cfg.resolve_v3(base, &engines, cache).map(|(ids, _)| ids);
     };
+    cfg.reject_fit_v3_on_v2(base)
+        .map_err(|e| format!("config_error: {e}"))?;
     // Same normalization as the run's manifest (arch §8.9): an explicit zero detect_s is no change.
     let raw = without_zero_detect(raw);
     let mut input_copy = raw.clone();
@@ -892,6 +1414,7 @@ pub fn identify(text: &str, base: &Path, cache: &mut ContentCache) -> Result<Res
         run_id,
         candidate_id,
         env_id,
+        calib_key: None,
         inputs,
         r: serde_json::from_str(&canonical_json(&raw)).map_err(|e| e.to_string())?,
     })

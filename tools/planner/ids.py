@@ -173,7 +173,76 @@ def input_locations(cfg: dict, *, include_overridden: bool = False) -> dict:
     for i, entry in enumerate(process.get("files") or []):
         add(f"environment.process.files.{i}.file", entry, "file", "file+sidecar")
     add("environment.unavailable.params", env.get("unavailable") or {}, "params")
+    regional = env.get("regional_outage") or {}
+    add("environment.regional_outage.params", regional, "params")
+    if "calib" in regional and regional["calib"] != "none":
+        add("environment.regional_outage.calib", regional, "calib")
     return locations
+
+
+DEFAULT_CALIB_PROTOCOL = {
+    "seeds_cal": [1001, 1200],
+    "seeds_val": [2001, 2100],
+    "measurement_window_d": [7.0, 67.0],
+    "tol_cal": 0.001,
+    "tol_val": 0.005,
+    "fwer_alpha": 0.05,
+}
+
+
+def calib_key(r: dict, protocol: dict | None = None) -> str:
+    """B2 calibration key (multizone.md §5, A.4, B.4): hashes R.environment with
+    `regional_outage.calib`, `region_coupling`, and `region_coupling_reuse_az` stripped,
+    alongside `pool_universe` and the calibration protocol. Mirrors Rust `config::calib_key`."""
+    import copy
+
+    env = copy.deepcopy(r["environment"])
+    env.pop("region_coupling", None)
+    env.pop("region_coupling_reuse_az", None)
+    ro = env.get("regional_outage")
+    if isinstance(ro, dict):
+        ro.pop("calib", None)
+    p = DEFAULT_CALIB_PROTOCOL if protocol is None else protocol
+    proto = {
+        "fwer_alpha": float(p["fwer_alpha"]),
+        "measurement_window_d": [float(p["measurement_window_d"][0]), float(p["measurement_window_d"][1])],
+        "seeds_cal": [int(p["seeds_cal"][0]), int(p["seeds_cal"][1])],
+        "seeds_val": [int(p["seeds_val"][0]), int(p["seeds_val"][1])],
+        "tol_cal": float(p["tol_cal"]),
+        "tol_val": float(p["tol_val"]),
+    }
+    return id_of({"environment": env, "pool_universe": r["pool_universe"], "protocol": proto})
+
+
+def candidate_identity(r: dict) -> dict:
+    """Run.v3 candidate projection (mirrors Rust `identity::candidate_identity`)."""
+    import copy
+
+    pp = {
+        role: {"pp": copy.deepcopy(table["pp"])}
+        for role, table in (r.get("roles") or {}).items()
+        if isinstance(table, dict) and "pp" in table
+    }
+    cand = copy.deepcopy(r["candidate"])
+    return {"candidate": cand, "roles": pp} if pp else cand
+
+
+def matched_fleet_key(
+    r: dict,
+    preset: str,
+    k: int,
+    launch: str = "same_zone",
+    assign: str = "round_robin",
+) -> str:
+    """Stable matched-fleet pairing key (multizone.md §5): `id_of(candidate.v3)` with
+    `placement` replaced by `{preset, k, launch, assign}` so rotated single-AZ reps pair."""
+    cand = candidate_identity(r)
+    replacement = {"assign": assign, "k": int(k), "launch": launch, "preset": preset}
+    if "candidate" in cand and "roles" in cand:
+        cand["candidate"]["placement"] = replacement
+    else:
+        cand["placement"] = replacement
+    return id_of(cand)
 
 
 def snapshot_inputs(cfg: dict, base, cache: dict, expected=None) -> dict:

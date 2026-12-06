@@ -56,6 +56,7 @@ pub enum RegimeChainMode {
     Shared,
     #[default]
     Independent,
+    PerRegion,
 }
 
 /// Common-shock coupling ρ_p.
@@ -419,6 +420,12 @@ impl RegimeCompound {
                     &shape,
                 ));
             }
+            RegimeChainMode::PerRegion => {
+                return Err(CoreError::invalid(
+                    "regime_chain",
+                    "per_region requires regional market support (C4)",
+                ));
+            }
         }
         let market_lam = shape.lambdas_per_s(market_h);
         let any_rho = rho_of.values().any(|&r| r > 0.0);
@@ -450,6 +457,7 @@ impl RegimeCompound {
                     ));
                     chains.len() - 1
                 }
+                RegimeChainMode::PerRegion => unreachable!("rejected above"),
             };
             let h_idio = (h - rho * market_h).max(0.0);
             let lam = shape.lambdas_per_s(h_idio);

@@ -54,8 +54,9 @@ def fake_bin(tmp_path, monkeypatch):
 
 
 def _spec(tmp_path, cpu_hours):
-    fit = {"schema": "env.fit.v2", "params": {"pi_T": 0.1, "kappa": 10.0, "tau_T_s": 1800.0,
-                                              "severity": {"C": {"mean": 0.1, "conc": 2.0}, "T": {"mean": 0.1, "conc": 2.0}}}}
+    fit = {"schema": "env.fit.v2", "model": "regime_compound_k2", "h_estimate_per_instance_day": 1.0,
+           "params": {"pi_T": 0.1, "kappa": 10.0, "tau_T_s": 1800.0,
+                      "severity": {"C": {"mean": 0.1, "conc": 2.0}, "T": {"mean": 0.1, "conc": 2.0}}}}
     (tmp_path / "fit.json").write_text(json.dumps(fit))
     text = (FAIL_SPEC.replace("FIT", str(tmp_path / "fit.json")).replace("HEADS", "[]")
             .replace('t_end_s = "auto"', "t_end_s = 18000")

@@ -374,3 +374,17 @@ def test_relocated_merge_and_diagnostic_environment(binary, tmp_path):
     assert outputs.compare_core(first / key, second / key) == []
     runner.merge_runs(tmp_path / "merged", [first, second], plan_dir=tmp_path / "plan")
     assert (tmp_path / "merged" / key / "run.toml").read_text() == text
+
+
+def test_multizone_a0_fixture_parity(binary):
+    from tools.planner.ids import calib_key, matched_fleet_key
+
+    a0 = FIXTURE["multizone_c1_vectors"]["a0_fixture"]
+    path = ROOT / a0["path"]
+    cfg = tomllib.loads(path.read_text())
+    out = json.loads(subprocess.check_output([str(binary), "identity", str(path)], cwd=ROOT, text=True))
+    assert {k: out[k] for k in ("run_id", "env_id", "candidate_id", "calib_key")} == a0["expected_ids"]
+    assert id_of(out["r"]) == out["run_id"]
+    assert calib_key(out["r"]) == out["calib_key"]
+    assert snapshot_inputs(cfg, ROOT, {}) == out["inputs"] == a0["expected_inputs"]
+    assert matched_fleet_key(out["r"], "spread3", 3) == matched_fleet_key(out["r"], "spread3", 3, "same_zone", "round_robin")

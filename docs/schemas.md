@@ -293,6 +293,10 @@ Each line is one session. Prefix identities are stored as a **per-session trie**
 
 `params` is model-specific and documented by each model implementation. Experiments override `h` and swept shape parameters.
 
+### 2.2b Pool-wipe fit parameters `env.fit.v3` (JSON)
+
+Extends `env.fit.v2` for `model = "regime_compound_k2_wipe"` (`docs/design/multizone.md` §3.3): `params` gains required `sev_wipe = { "C": w_C, "T": w_T }` with finite weights in `[0, 1]`. Reader contract: `env.fit.v2` requires `model = "regime_compound_k2"` (`w = 0`); `env.fit.v3` requires `model = "regime_compound_k2_wipe"`; every other `(schema, model)` combination is refused. The run-config process name remains `regime_compound_k2` and accepts both; `[environment] shape.sev_wipe = { C, T }` overrides the fit.
+
 ### 2.2a Availability parameters `env.availability.v3` (JSON)
 
 The episode-window input (docs/design/availability.md §4.2, the normative complete example; canonical fixture `spotlab/tests/fixtures/availability/params_v3.json`, written by `tools/env/fit_availability.py`). Rust reads (`spotlab_core::env::ParamsFileV3`): `schema` (must be `"env.availability.v3"`), `defaults` (`trigger`, `n_ref`, `overlap`, `duration`: all four required, no other keys), `sets.<name>.samples_s`, `censored_s`, `n` (must equal `len(samples_s) + len(censored_s)`; `n_censored`, when given, `len(censored_s)`), `lognormal.{mu, sigma}` (required only for sets used with `duration = "lognormal"`), and `pool_map` (ordered `{ "match": "type|zone|market", "set" }` rules, `*` per field, first match wins). Other keys are informational. Samples must be finite and ≥ 0.
@@ -331,6 +335,18 @@ action = "terminate"            # CORE accepts only "terminate"; "stop" is T2
 [transfer]
 same_zone_per_gb = 0.0
 cross_zone_per_gb_each_way = 0.01
+# Optional multi-zone / inter-region terms (MZ0, multizone.md §4):
+inter_region_per_gb = { "us-east-1->us-east-2" = 0.01, "us-east-1->us-west-2" = 0.02 }   # directed corridors
+store_same_region_per_gb = 0.0
+store_cross_region_per_gb = { "us-east-1->us-east-2" = 0.01, "us-east-1->us-west-2" = 0.02 }
+
+[network]                           # optional provider multi-zone network terms (MZ0)
+efa_cross_zone = false              # AWS: EFA traffic cannot cross AZs or VPCs
+cross_az_latency_ms = 1.0           # reference same-region cross-AZ one-way latency
+inter_region_latency_ms = { "us-east-1->us-east-2" = 7.0, "us-east-1->us-west-2" = 32.0 }
+
+[regions.us-east-1]                 # optional pinned physical AZ IDs per region (MZ0)
+az_ids = ["use1-az1", "use1-az2", "use1-az3", "use1-az4", "use1-az5", "use1-az6"]
 
 [[instance_type]]
 name = "p5.48xlarge"
@@ -344,11 +360,14 @@ burst = { baseline_gbps = 3200, burst_gbps = 3200, burst_s = 0 }   # burst_s ove
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25, rdma = 400 }
 on_demand_per_hour = 55.04
 weight_source_gbps = 48         # optional: per-client weight-source throughput (run.v2 per_client_gbps = "catalog")
+offered_regions = ["us-east-1", "us-east-2", "us-west-2"]          # optional: verified offering regions (MZ0)
+# offered_az_ids = ["use1-az4", ...]                               # optional: verified AZ IDs when queried
 ```
 
 - Spot prices come from the experiment's `discount` axis (or a T2 price trace).
 - **Optional fields:**
-  - `on_demand_per_hour`, `burst`, `nic_protocol_cap_gbps.*`, `single_flow_gbps.*` and `weight_source_gbps` may be absent, meaning unknown (the driver's `"catalog"` weight source then falls back to 48 Gbps). A type without a price is rejected at planning time.
+  - `on_demand_per_hour`, `burst`, `nic_protocol_cap_gbps.*`, `single_flow_gbps.*`, `weight_source_gbps`, `offered_regions` and `offered_az_ids` may be absent, meaning unknown (the driver's `"catalog"` weight source then falls back to 48 Gbps; absent offerings skip static offering checks). A type without a price is rejected at planning time.
+  - `[transfer]` optional multi-zone fields (`inter_region_per_gb`, `store_same_region_per_gb`, `store_cross_region_per_gb`) price `CrossRegion`, `StoreSameRegion`, and `StoreCrossRegion` flows (billed OUT at the source region; destination inbound is free). The two cross-region maps are keyed by directed corridor `"<src>-><dst>"`; a `"<src>->*"` key explicitly declares a default for every destination of `src`. A corridor that is neither listed nor covered by a declared default is unpriced, and a run.v3 config that can reach it (home-region weight store, or `migration_scope = "allow"`) is refused at identify time. `[network]` pins EFA cross-AZ eligibility (`efa_cross_zone`) and reference one-way latencies. `[regions.<name>].az_ids` pins valid physical AZ IDs per region.
   - An optional `[capacity] on_demand_guaranteed = false` section is accepted. With `true` (e.g. an on-demand capacity reservation), the availability model never refuses an on-demand launch: a window or cap on the on-demand pool is overridden and the launch happens after `launch.on_demand.delay_s`; `launch.on_demand.p_available` or `in_spot_window.p_available` below 1 is a config error; the manifest availability record gets `on_demand_guaranteed = true`. Reservation billing (paying for unused reserved capacity) is not modelled.
   - There is no egress price: `transfer_cost(Egress)` returns None.
 - `billing.refund.causes` is the optional set of eligible causes for
@@ -2130,7 +2149,7 @@ pub struct Bill { pub serving: f64, pub idle: f64, pub standby: f64, pub startup
 // A policy drain without a notice stays Serving.
 // Category mapping: Booting|LoadingWeights|Initializing -> startup; Standby -> standby; Serving -> serving;
 // WorkersKilled -> idle; any time after the notice -> noticed (precedence). Pending is unbilled.
-pub enum PathClass { SameZone, CrossZone, Egress }
+pub enum PathClass { SameZone, CrossZone, CrossRegion, StoreSameRegion, StoreCrossRegion, Egress }
 
 pub trait Pricing: Send + Sync { fn price_per_s(&self, instance_type: &str, m: Market, t: Time) -> f64; }
 pub trait BillingRules: Send + Sync {

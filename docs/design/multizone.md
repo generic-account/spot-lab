@@ -95,8 +95,11 @@ cost of correlated evictions? Today every run is single-zone (arch §13).
   group** = the reduced `pd_ratio` (p : d) in replicas, i.e. p·m_P + d·m_D physical instances with
   m = members per replica (1 without PP).
 - **Assignment** is round-robin over the ordered zones (zone i gets ⌊N/k⌋ + [i < N mod k] units).
-  On-demand first, then spot, then standby. P/D groups are integral, with markets per group. Each
+  On-demand first, then spot, then standby, as one continuing sequence (standby resumes at the
+  zone after the last active unit). P/D groups are integral, with markets per group. Each
   unit has an immutable **home zone**.
+  A P/D service group is scaled up to whole instances: the reduced ratio is multiplied by the
+  smallest factor that makes both roles' replica counts multiples of their replicas per instance.
 - **Single control** rotates by rep: rep r uses the primary region's AZ (r mod 3).
 
 ### 2.2 Routing
@@ -296,8 +299,10 @@ calibration artifact is absent (`calib = "none"`, s_p = 1), so calibration can r
 
 ## 4. Provider files
 
-`providers/aws.toml` `[transfer]` gains `inter_region_per_gb` by source region and store→instance
-terms (same-region, cross-region), pinned in MZ0. `PathClass` gains `CrossRegion`,
+`providers/aws.toml` `[transfer]` gains `inter_region_per_gb` by directed corridor
+(`"<src>-><dst>"`; a `"<src>->*"` key declares a source-wide default explicitly, and an uncovered
+corridor is unpriced and refused when reachable) and store→instance terms (same-region,
+cross-region, keyed the same way), pinned in MZ0. `PathClass` gains `CrossRegion`,
 `StoreSameRegion` and `StoreCrossRegion`.
 
 ## 5. Configuration and identity (run.v3 only)
@@ -354,6 +359,12 @@ The sample is Appendix A.0. It is committed as a parse-tested fixture.
   rotated AZ `r mod 3` on the `independent_az` arm and is stripped from `calib_key`).
 - **Byte-identity holds within a schema** (run.v2 untouched; run.v3 without new keys identical to
   main).
+- **Provider file in R.** The provider file's content hash is part of R, so any edit to
+  `providers/aws.toml` (including the MZ0 terms) changes every run.v3 `run_id` and `env_id`; this is
+  accepted (no stored run.v3 results exist).
+- **run.v2 carries no `[placement]`.** Rust refuses any `[placement]` on run.v2, even one that
+  normalizes away; the planner drops a placement that normalizes to absent before emitting run.v2,
+  so single-zone ids are unchanged. An `env.fit.v3` fit on run.v2 is refused at identify time.
 
 ## 6. Engine and driver touch points; convergence
 

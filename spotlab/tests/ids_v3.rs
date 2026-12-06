@@ -869,3 +869,354 @@ fn identity_cli_ignores_explicit_zero_detect_s() {
         .collect();
     assert_eq!(batch, ids);
 }
+
+#[test]
+fn multizone_a0_fixture_and_c1_invariants() {
+    use spotlab::driver::config::{calib_key, matched_fleet_key, AssignPolicy, CalibProtocol, LaunchPolicy};
+
+    let f = fixture();
+    let a0 = &f["multizone_c1_vectors"]["a0_fixture"];
+    let a0_path = repo().join(a0["path"].as_str().unwrap());
+    let a0_text = fs::read_to_string(&a0_path).unwrap();
+    let mut cache = ContentCache::default();
+    let id = identify(&a0_text, repo(), &mut cache).unwrap();
+
+    assert_eq!(id.run_id, a0["expected_ids"]["run_id"].as_str().unwrap());
+    assert_eq!(id.env_id, a0["expected_ids"]["env_id"].as_str().unwrap());
+    assert_eq!(
+        id.candidate_id,
+        a0["expected_ids"]["candidate_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        id.calib_key.as_deref(),
+        Some(a0["expected_ids"]["calib_key"].as_str().unwrap())
+    );
+    assert_eq!(
+        calib_key(&id.r, &CalibProtocol::default()).unwrap(),
+        id.calib_key.clone().unwrap()
+    );
+    assert_eq!(
+        id.inputs["environment.regional_outage.params"]["kind"],
+        "file"
+    );
+    assert_eq!(
+        id.inputs["environment.regional_outage.calib"]["kind"],
+        "file"
+    );
+
+    // calib_key invariance: region_coupling, region_coupling_reuse_az, and regional_outage.calib
+    // all change env_id/run_id but leave calib_key identical.
+    let indep_text = a0_text.replace(
+        "region_coupling = \"regional\"",
+        "region_coupling = \"independent_az\"\nregion_coupling_reuse_az = { \"us-east-1\" = \"us-east-1a\" }",
+    );
+    let indep = identify(&indep_text, repo(), &mut cache).unwrap();
+    assert_eq!(indep.calib_key, id.calib_key);
+    assert_ne!(indep.env_id, id.env_id);
+    assert_ne!(indep.run_id, id.run_id);
+    assert_eq!(indep.candidate_id, id.candidate_id);
+
+    let calib_none_text = a0_text.replace(
+        &format!(
+            "calib = {{ path = \"spotlab/tests/fixtures/env/regional_calib_v1.json\", sha256 = \"{}\" }}",
+            a0["expected_inputs"]["environment.regional_outage.calib"]["sha256"]
+                .as_str()
+                .unwrap()
+        ),
+        "calib = \"none\"",
+    );
+    let calib_none = identify(&calib_none_text, repo(), &mut cache).unwrap();
+    assert_eq!(calib_none.calib_key, id.calib_key);
+    assert_ne!(calib_none.env_id, id.env_id);
+    assert_eq!(calib_none.r["environment"]["regional_outage"]["calib"], "none");
+    assert!(!calib_none.inputs.contains_key("environment.regional_outage.calib"));
+
+    // Normalization: regional_outage.scale = 0 verifies InputRefs FIRST, then drops block.
+    let tampered_scale0 = a0_text
+        .replace("scale = 1.0", "scale = 0.0")
+        .replace(
+            a0["expected_inputs"]["environment.regional_outage.params"]["sha256"]
+                .as_str()
+                .unwrap(),
+            &"0".repeat(64),
+        );
+    let err = identify(&tampered_scale0, repo(), &mut cache).unwrap_err();
+    assert!(err.contains("input_digest_mismatch: environment.regional_outage.params"), "{err}");
+
+    let tampered_calib_scale0 = a0_text
+        .replace("scale = 1.0", "scale = 0.0")
+        .replace(
+            a0["expected_inputs"]["environment.regional_outage.calib"]["sha256"]
+                .as_str()
+                .unwrap(),
+            &"0".repeat(64),
+        );
+    let err = identify(&tampered_calib_scale0, repo(), &mut cache).unwrap_err();
+    assert!(err.contains("input_digest_mismatch: environment.regional_outage.calib"), "{err}");
+
+    let scale0_text = a0_text.replace("scale = 1.0", "scale = 0.0");
+    let scale0 = identify(&scale0_text, repo(), &mut cache).unwrap();
+    assert!(scale0.r["environment"].get("regional_outage").is_none());
+    assert!(scale0.calib_key.is_none());
+    let mut no_ro_val: Value = toml::from_str(&a0_text).unwrap();
+    no_ro_val["environment"]
+        .as_table_mut()
+        .unwrap()
+        .remove("regional_outage");
+    let no_ro = identify(&toml::to_string(&no_ro_val).unwrap(), repo(), &mut cache).unwrap();
+    assert_eq!(scale0.run_id, no_ro.run_id);
+    assert_eq!(scale0.env_id, no_ro.env_id);
+    assert_eq!(scale0.r, no_ro.r);
+
+    // Normalization: rho_region = { frac_of_max = 0 } (with independent) + scale = 0 drops
+    // rho_region, regional_outage, AND region_coupling.
+    let mut b1b2_off: Value = toml::from_str(&scale0_text).unwrap();
+    b1b2_off["environment"]["rho_region"] = toml::from_str("frac_of_max = 0.0").unwrap();
+    let b1b2_off_id = identify(&toml::to_string(&b1b2_off).unwrap(), repo(), &mut cache).unwrap();
+    assert!(b1b2_off_id.r["environment"].get("rho_region").is_none());
+    assert!(b1b2_off_id.r["environment"].get("region_coupling").is_none());
+    let mut b1b2_absent: Value = toml::from_str(&toml::to_string(&no_ro_val).unwrap()).unwrap();
+    let env_t = b1b2_absent["environment"].as_table_mut().unwrap();
+    env_t.remove("rho_region");
+    env_t.remove("region_coupling");
+    let b1b2_absent_id =
+        identify(&toml::to_string(&b1b2_absent).unwrap(), repo(), &mut cache).unwrap();
+    assert_eq!(b1b2_off_id.run_id, b1b2_absent_id.run_id);
+    assert_eq!(b1b2_off_id.env_id, b1b2_absent_id.env_id);
+    assert_eq!(b1b2_off_id.r, b1b2_absent_id.r);
+
+    // Non-normalization: rho_region = { frac_of_max = 0 } with regime_chain = "per_region" stays.
+    let mut per_reg = b1b2_off.clone();
+    per_reg["environment"]["regime_chain"] = Value::String("per_region".into());
+    let per_reg_id = identify(&toml::to_string(&per_reg).unwrap(), repo(), &mut cache).unwrap();
+    assert_eq!(
+        per_reg_id.r["environment"]["rho_region"],
+        json!({"frac_of_max": 0.0})
+    );
+    assert_eq!(per_reg_id.r["environment"]["region_coupling"], "regional");
+
+    // Non-normalization: rho = { frac_of_max = 0.0 } != scalar rho = 0.0.
+    let mut scalar_rho: Value = toml::from_str(&a0_text).unwrap();
+    scalar_rho["environment"]["rho"] = Value::Float(0.0);
+    let scalar_rho_id =
+        identify(&toml::to_string(&scalar_rho).unwrap(), repo(), &mut cache).unwrap();
+    assert_eq!(id.r["environment"]["rho"], json!({"frac_of_max": 0.0}));
+    assert_eq!(scalar_rho_id.r["environment"]["rho"], json!(0.0));
+    assert_ne!(id.run_id, scalar_rho_id.run_id);
+
+    // sev_wipe normalization: {C: 0, T: 0} stays on non-zero env.fit.v3, normalizes away on env.fit.v2.
+    let mut zero_wipe_v3: Value = toml::from_str(&a0_text).unwrap();
+    zero_wipe_v3["environment"]["shape"] =
+        toml::from_str("sev_wipe = { C = 0.0, T = 0.0 }").unwrap();
+    let zw_v3 = identify(&toml::to_string(&zero_wipe_v3).unwrap(), repo(), &mut cache).unwrap();
+    assert_eq!(
+        zw_v3.r["environment"]["shape"]["sev_wipe"],
+        json!({"C": 0.0, "T": 0.0})
+    );
+
+    let v2_fit_path = "spotlab-core/tests/fixtures/env/fit_us-east-2a.json";
+    let v2_sha = content_id(&repo().join(v2_fit_path), InputKind::File).unwrap();
+    let mut zero_wipe_v2: Value = toml::from_str(&a0_text).unwrap();
+    zero_wipe_v2["environment"]["process"]["fit"] = Value::Table(toml::Table::from_iter([
+        ("path".into(), Value::String(v2_fit_path.into())),
+        ("sha256".into(), Value::String(v2_sha.clone())),
+    ]));
+    zero_wipe_v2["environment"]["shape"] =
+        toml::from_str("sev_wipe = { C = 0.0, T = 0.0 }").unwrap();
+    let zw_v2 = identify(&toml::to_string(&zero_wipe_v2).unwrap(), repo(), &mut cache).unwrap();
+    assert!(zw_v2.r["environment"].get("shape").is_none());
+    let mut no_shape_v2 = zero_wipe_v2.clone();
+    no_shape_v2["environment"]
+        .as_table_mut()
+        .unwrap()
+        .remove("shape");
+    let ns_v2 = identify(&toml::to_string(&no_shape_v2).unwrap(), repo(), &mut cache).unwrap();
+    assert_eq!(zw_v2.run_id, ns_v2.run_id);
+    assert_eq!(zw_v2.env_id, ns_v2.env_id);
+
+    // Placement normal form: 1-zone [cfg.zone] normalizes to absent.
+    let root = Scratch::new("mz-norm");
+    let pd_text = materialize(&f, "pd", &[], &root.0);
+    let pd_base = identify(&pd_text, &root.0, &mut ContentCache::default()).unwrap();
+    let pd_one_zone = format!("{pd_text}\n[placement]\nzones = [\"us-east-1a\"]\nlaunch = \"same_zone\"\nassign = \"round_robin\"\n");
+    let pd_norm = identify(&pd_one_zone, &root.0, &mut ContentCache::default()).unwrap();
+    assert_eq!(pd_norm.run_id, pd_base.run_id);
+    assert_eq!(pd_norm.candidate_id, pd_base.candidate_id);
+    assert_eq!(pd_norm.r, pd_base.r);
+
+    // Validation BEFORE normalization: P/D launch != same_zone on 1-zone placement MUST be refused.
+    let pd_bad_launch = format!(
+        "{pd_text}\n[placement]\nzones = [\"us-east-1a\"]\nlaunch = \"preferred_fallback\"\n"
+    );
+    let err = identify(&pd_bad_launch, &root.0, &mut ContentCache::default()).unwrap_err();
+    assert!(err.contains("same_zone"), "{err}");
+
+    // matched_fleet_key stability across single-AZ rotations while physical candidate_id differs.
+    let mut rot_ids = Vec::new();
+    let mut rot_matched = Vec::new();
+    for az in ["us-east-1a", "us-east-1b", "us-east-1c"] {
+        let mut cfg: Value = toml::from_str(&a0_text).unwrap();
+        cfg["placement"]["zones"] = Value::Array(vec![Value::String(az.into())]);
+        let r = identify(&toml::to_string(&cfg).unwrap(), repo(), &mut cache).unwrap();
+        rot_ids.push(r.candidate_id.clone());
+        rot_matched.push(matched_fleet_key(
+            &r.r,
+            "single",
+            1,
+            LaunchPolicy::SameZone,
+            AssignPolicy::RoundRobin,
+        ));
+    }
+    assert_eq!(rot_matched[0], rot_matched[1]);
+    assert_eq!(rot_matched[1], rot_matched[2]);
+    assert_ne!(rot_ids[0], rot_ids[1]);
+    assert_ne!(rot_ids[1], rot_ids[2]);
+
+    // Validation errors (A.1).
+    // 1. shared regime_chain with regions refused.
+    let err = identify(
+        &a0_text.replace("regime_chain = \"independent\"", "regime_chain = \"shared\""),
+        repo(),
+        &mut cache,
+    )
+    .unwrap_err();
+    assert!(err.contains("shared"), "{err}");
+
+    // 2. region_coupling_reuse_az with regional refused.
+    let err = identify(
+        &a0_text.replace(
+            "region_coupling = \"regional\"",
+            "region_coupling = \"regional\"\nregion_coupling_reuse_az = { \"us-east-1\" = \"us-east-1a\" }",
+        ),
+        repo(),
+        &mut cache,
+    )
+    .unwrap_err();
+    assert!(err.contains("independent_az"), "{err}");
+
+    // 3. region_coupling_reuse_az wrong region refused.
+    let err = identify(
+        &a0_text.replace(
+            "region_coupling = \"regional\"",
+            "region_coupling = \"independent_az\"\nregion_coupling_reuse_az = { \"us-east-2\" = \"us-east-1a\" }",
+        ),
+        repo(),
+        &mut cache,
+    )
+    .unwrap_err();
+    assert!(err.contains("region_coupling_reuse_az"), "{err}");
+
+    // 4. rho_g * h_M + rho_r * h_R > h_p refused.
+    let err = identify(
+        &a0_text.replace("rho = { frac_of_max = 0.0 }", "rho = { frac_of_max = 0.6 }"),
+        repo(),
+        &mut cache,
+    )
+    .unwrap_err();
+    assert!(err.contains("exceeds h_p"), "{err}");
+
+    // 5. sev_wipe > 1 refused.
+    let err = identify(
+        &a0_text.replace("sev_wipe = { C = 0.0, T = 0.2 }", "sev_wipe = { C = 0.0, T = 1.5 }"),
+        repo(),
+        &mut cache,
+    )
+    .unwrap_err();
+    assert!(err.contains("sev_wipe"), "{err}");
+
+    // 6. Spread-3 with 2 replicas refused.
+    let err = identify(&a0_text.replace("replicas = 3", "replicas = 2"), repo(), &mut cache)
+        .unwrap_err();
+    assert!(err.contains("spread-3"), "{err}");
+
+    // 7. Missing cross-region price refused when cross-region path is reachable.
+    let mut bad_xreg: Value = toml::from_str(&a0_text).unwrap();
+    bad_xreg["environment"]["az_map"] = toml::from_str(
+        "\"us-east-1a\" = \"use1-az4\"\n\"eu-west-1a\" = \"euw1-az1\"\n\"us-east-1c\" = \"use1-az1\"",
+    )
+    .unwrap();
+    bad_xreg["environment"]["regions"] = toml::from_str(
+        "\"us-east-1a\" = \"us-east-1\"\n\"eu-west-1a\" = \"eu-west-1\"\n\"us-east-1c\" = \"us-east-1\"",
+    )
+    .unwrap();
+    bad_xreg["placement"]["zones"] = Value::Array(vec![
+        Value::String("us-east-1a".into()),
+        Value::String("eu-west-1a".into()),
+        Value::String("us-east-1c".into()),
+    ]);
+    bad_xreg["network"]["inter_zone"]["weight_store"] = Value::String("home_region".into());
+    // Also fails offering check because p5.48xlarge offered_regions = [us-east-1, us-east-2, us-west-2].
+    let err = identify(&toml::to_string(&bad_xreg).unwrap(), repo(), &mut cache).unwrap_err();
+    assert!(err.contains("not offered"), "{err}");
+
+    // Offering passes with custom provider without offered_regions / default store_cross_region_per_gb,
+    // then hits missing cross-region store price for unpriced pair us-east-1 -> eu-west-1.
+    let custom_prov = root.0.join("prov_no_xreg.toml");
+    let aws_stripped = fs::read_to_string(repo().join("providers/aws.toml"))
+        .unwrap()
+        .lines()
+        .filter(|l| {
+            !l.starts_with("offered_regions") && !l.starts_with("store_cross_region_per_gb")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    write(&custom_prov, &aws_stripped);
+    let custom_sha = content_id(&custom_prov, InputKind::File).unwrap();
+    bad_xreg["provider"] = Value::Table(toml::Table::from_iter([
+        (
+            "path".into(),
+            Value::String(custom_prov.to_str().unwrap().into()),
+        ),
+        ("sha256".into(), Value::String(custom_sha)),
+    ]));
+    // Rebase relative paths for repo().
+    let err = identify(&toml::to_string(&bad_xreg).unwrap(), repo(), &mut cache).unwrap_err();
+    assert!(err.contains("missing cross-region store transfer price"), "{err}");
+
+    // EC2 corridors: with per-region weight stores but cross-region migration allowed, the
+    // us-east-1 <-> eu-west-1 corridor is unpriced (aws.toml lists study-region corridors only and
+    // declares no "<src>->*" default), so the run is refused rather than billed at a fallback.
+    bad_xreg["network"]["inter_zone"]["weight_store"] = Value::String("per_region".into());
+    bad_xreg["network"]["inter_zone"]["migration_scope"] = Value::String("allow".into());
+    let err = identify(&toml::to_string(&bad_xreg).unwrap(), repo(), &mut cache).unwrap_err();
+    assert!(err.contains("missing cross-region EC2 transfer price"), "{err}");
+}
+
+#[test]
+fn run_v2_refuses_fit_v3_and_placement_at_identify() {
+    let text =
+        fs::read_to_string(repo().join("spotlab/tests/golden/fixtures/drain.toml")).unwrap();
+    let process = text
+        .lines()
+        .find(|l| l.starts_with("process = "))
+        .unwrap()
+        .to_owned();
+    let mut cache = ContentCache::default();
+    let with_fit = |fit: &str| {
+        text.replace(
+            &process,
+            &format!("process = {{ name = \"regime_compound_k2\", fit = \"{fit}\" }}"),
+        )
+    };
+    identify(
+        &with_fit("spotlab-core/tests/fixtures/env/fit_us-east-2a.json"),
+        repo(),
+        &mut cache,
+    )
+    .unwrap();
+    let err = identify(
+        &with_fit("spotlab/tests/fixtures/env/fit_v3_wipe.json"),
+        repo(),
+        &mut cache,
+    )
+    .unwrap_err();
+    assert!(err.starts_with("config_error:"), "{err}");
+    assert!(err.contains("env.fit.v3 fit requires run.v3"), "{err}");
+
+    // Planner/Rust parity rule: run.v2 carries no [placement], even one that normalizes away
+    // (the planner drops it before emitting run.v2; see test_multizone_identity_and_run_config).
+    let norm = format!("{text}\n[placement]\nzones = [\"us-east-1a\"]\n");
+    let err = identify(&norm, repo(), &mut cache).unwrap_err();
+    assert!(err.contains("require run.v3"), "{err}");
+}
