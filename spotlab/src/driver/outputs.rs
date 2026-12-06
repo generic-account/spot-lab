@@ -877,7 +877,7 @@ pub(crate) fn state_str(s: ReplicaState) -> &'static str {
 
 /// `replica_events.parquet` (`replica_events.v1`): every transition of every role, in emission
 /// order (`seq`).
-pub(crate) fn replica_events_table(r: &dyn RuntimeReadout) -> Result<Table, String> {
+pub(super) fn replica_events_table(r: &dyn RuntimeReadout) -> Result<Table, String> {
     let events = r.replica_events();
     let mut t = Table::default();
     t.f64("t_s", events.iter().map(|e| e.time).collect());
