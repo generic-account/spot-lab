@@ -22,6 +22,7 @@ pub use crate::router::WorkerId;
 use crate::router::{build_router, PrefixSignal, Router, RouterStats, WorkerSignal};
 use crate::scheduler::scheduler::Held;
 use crate::scheduler::{RecomputeFn, Scheduler, StepPlan};
+use crate::scheduler::compat_shim::PipeContract; // CONV-SHIM: delete at the conv-sched merge
 
 pub type PoolId = usize;
 
