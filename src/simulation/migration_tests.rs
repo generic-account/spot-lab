@@ -1270,6 +1270,48 @@ fn nixl_first_token_comes_from_the_decoder_result_with_max_tokens_one() {
     assert!(near(b.first_token_time, 2.0 + BLOCK_BYTES as f64 / IP + 0.5));
 }
 
+/// Review r5: a P' = 1 survivor of a PP2 NIXL prefill pool (the pass
+/// scheduler) replays a request that already streamed 4 tokens (prompt 61).
+/// Its prefill call computes all 65 known rows as prefill and a cold decoder
+/// pulls 5 blocks (the pipeline's hand-off); its internal sample never
+/// reaches the client, which sees only the decoder's tokens 5 and 6.
+#[test]
+fn nixl_replay_on_a_p1_survivor_sends_every_known_row_and_commits_no_internal_token() {
+    let ps = pp_sched();
+    let topo = DisaggTopology {
+        prefill: nic_cluster(1, 2.0),
+        decode: nic_cluster(1, 0.5),
+        kv_link_bw: Some(1e12),
+    };
+    let timing = pp_timing(2, &ps);
+    let cap = ps.kv_cache_capacity;
+    let t = Topology::from_disagg_per_pool_with_pp(&topo, model(), ps, scheduler(4, 512), [Some(2), None])
+        .unwrap()
+        .with_pp_timing(0, timing)
+        .unwrap()
+        .with_pp_variant(0, PpVariant { stages: 1, kv_cache_capacity: cap, timing: None })
+        .unwrap()
+        .with_router(&RouterConfig::RoundRobin {});
+    let mut e = Engine::new(t);
+    e.set_pool_kv_layers(0, vec![5, 3]).unwrap();
+    assert_eq!(e.handoff_connector(), HandoffConnector::Nixl);
+    e.kill_worker(0, WorkerId(0)).unwrap();
+    e.add_worker_at(0, Placement::MemberNodes(&[1]), Some(0.0)).unwrap();
+    let mut r = Request::new("r".into(), 0, 0.0, 61, 6);
+    r.num_output_tokens = 4;
+    r.first_token_time = Some(0.0);
+    r.handoff_done_time = Some(0.0);
+    e.submit(r);
+    let outs = run(&mut e);
+    let h = handoffs(&outs);
+    assert_eq!(h.len(), 1, "{h:?}");
+    assert_eq!(h[0].bytes, 5 * BLOCK_BYTES, "{h:?}");
+    let pre = progress_of(&outs, "r", 0);
+    assert!(pre.iter().all(|p| p.1), "every prefill-pool row is prefill: {pre:?}");
+    assert_eq!(pre.iter().map(|p| p.3).sum::<u32>(), 65, "{pre:?}");
+    assert_eq!(commits(&outs, "r").len(), 2, "only the decoder's tokens reach the client");
+}
+
 #[test]
 fn nixl_larger_budget_streams_decoder_tokens_in_order() {
     let (_, outs) = first_token_fixture(3);
