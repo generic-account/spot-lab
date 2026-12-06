@@ -865,3 +865,16 @@ def test_async_ring_scan_keeps_only_in_flight_steps():
     s = run(_async(P=2, cap=64, arrivals=[arr(f"r{i}", float(i), 8, 4) for i in range(6)]))
     assert s.by_step == {}  # every batch retired: nothing left to scan
     assert len(s.batches_json()) > 6
+
+
+@pytest.mark.parametrize("P", [1, 2])
+def test_sync_request_stops_at_max_model_len(P):
+    # D22 (revised): under sync V1 too, vLLM check_stop ends a request once prompt + output
+    # reaches max_model_len (A keeps 1 of its 2 trace tokens) and a prompt of max_model_len or
+    # more is refused; sync used to reject A (prompt + output > max_model_len).
+    s = run(spec(P=P, Q=P, cap=64, bs=16, blocks=100, budgets_extra={"max_model_len": 32},
+                 arrivals=[arr("A", 0.0, 31, 2), arr("L", 0.0, 32, 1)]))
+    recs = {r["id"]: r for r in s.request_records()}
+    assert recs["A"]["status"] == "finished" and len(recs["A"]["token_times"]) == 1
+    assert recs["A"]["length_capped"] is True
+    assert recs["L"]["status"] == "rejected"
