@@ -298,19 +298,28 @@ impl Repair {
         if let Some(failed) = lost.failed_execution {
             self.prebooted.remove(&failed);
         }
+        let gone = victims(lost);
+        // A replacement that was itself lost is no longer anyone's successor.
+        self.successor.retain(|_, next| !gone.contains(next));
         match lost.expected_repair {
-            Some(key) => self.repair(ctx, key),
+            Some(key) => {
+                // The driver vacates a lost member's slot before the policy sees the loss, so a
+                // width-1 replica's seat (the key its packed neighbours share a replacement
+                // under) comes from the loss itself.
+                let width_one = ctx.replica(key.replica).is_some_and(|v| v.slots.len() == 1);
+                if let (true, Some(&seat)) = (width_one, gone.first()) {
+                    self.seat.insert(key.replica, seat);
+                }
+                self.repair(ctx, key);
+            }
             None => {
-                for v in victims(lost) {
+                for v in gone {
                     if !self.replaced_standbys.remove(&v) {
                         self.replace_standby(ctx, v);
                     }
                 }
             }
         }
-        // A replacement that was itself lost is no longer anyone's successor.
-        let gone = victims(lost);
-        self.successor.retain(|_, next| !gone.contains(next));
     }
 
     pub(crate) fn on_replica_ready(&mut self, key: ExecutionKey) {
