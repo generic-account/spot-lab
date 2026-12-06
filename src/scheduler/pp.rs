@@ -1,3 +1,8 @@
+//! CONV-DELETE (whole file): the old engine's PP batch path, kept unchanged
+//! as the oracle for `equivalence_tests.rs`; the unified path lives in
+//! `scheduler.rs` (`form_batch` / `submit_batch` / `retire_batch`). Its tests
+//! are ported to `batch_tests.rs`.
+//!
 //! SPOTLAB: PP (docs/design/pp.md §2.2, §3.2, §3.3). Batch formation for a
 //! pipelined replica with more than one stage: vLLM 0.32 V1's one scheduler
 //! feeding a bounded FIFO of in-flight batches (sync V1, `Q = P`).
@@ -53,7 +58,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::*;
-use crate::config::{AsyncStop, PpRunner};
+use crate::config::PpRunner;
 
 /// Per-scheduler PP state.
 #[derive(Debug, Default)]
@@ -168,52 +173,6 @@ impl Scheduler {
             || self.pp.as_ref().is_some_and(|pp| pp.pending_free)
     }
 
-    /// vLLM admission (input processor), every runner and PP depth: with a
-    /// serving `max_model_len`, a prompt of `max_model_len` or more is
-    /// refused (pp.md §9 "Length stop at `max_model_len`").
-    pub(crate) fn pp_refuses_prompt(&self, r: &Request) -> bool {
-        self.config.max_model_len.is_some_and(|m| r.num_prompt_tokens >= m)
-    }
-
-    /// Positions `r` computes at most: the length stop at `max_model_len`
-    /// bounds them at `max_model_len − 1`.
-    pub(crate) fn pp_context_positions(&self, r: &Request) -> u32 {
-        let planned = r.planned_positions();
-        match self.config.max_model_len {
-            Some(m) => planned.min(m.saturating_sub(1)),
-            None => planned,
-        }
-    }
-
-    /// Positions the scheduler plans `r` for (prompt + max output, its
-    /// visible bound), capped like `pp_context_positions` by the length stop
-    /// at `max_model_len − 1`: the preemption-free gate's footprint.
-    pub(crate) fn peak_context_positions(&self, r: &Request) -> u32 {
-        let total = r.total_tokens();
-        match self.config.max_model_len {
-            Some(m) => total.min(m.saturating_sub(1)),
-            None => total,
-        }
-    }
-
-    /// vLLM `check_stop` (sched/utils.py:114-118), every runner and PP
-    /// depth: a request ends once prompt + output reaches `max_model_len`
-    /// (LENGTH_CAPPED): its target becomes the tokens it has.
-    /// Review r3: a NIXL prefill call (`pd_base`) is not stopped here: its
-    /// one internal token is its whole budget (vLLM `max_tokens = 1`) and it
-    /// hands off either way; the client's target stays for the decoder,
-    /// which applies its own length limit.
-    pub(crate) fn pp_length_stop(config: &SchedulerConfig, r: &mut Request) {
-        if config
-            .max_model_len
-            .is_some_and(|m| r.num_prompt_tokens + r.num_output_tokens >= m)
-            && !r.is_finished()
-            && r.pd_base.is_none()
-        {
-            r.target_output_tokens = r.num_output_tokens;
-        }
-    }
-
     /// Async V2: a finish or abort queues its id for the next schedule.
     fn pp_mark_freed(&mut self) {
         if self.pp_is_async() {
@@ -319,27 +278,6 @@ impl Scheduler {
         }
     }
 
-    /// Async V2: the request's output length cap (vLLM `max_tokens`): the
-    /// trace length under `async_stop = "max_tokens"`, else vLLM's default
-    /// `max_model_len − prompt` (the EOS position is the trace length, below
-    /// it); never above `max_model_len − prompt` (pp.md §3.3 A8).
-    fn pp_async_cap(&self, r: &Request) -> u64 {
-        let room = self
-            .config
-            .max_model_len
-            .map_or(u64::MAX, |m| u64::from(m.saturating_sub(r.num_prompt_tokens)));
-        let cap = match self.config.pipeline.async_stop() {
-            AsyncStop::MaxTokens => room.min(u64::from(r.max_output_tokens)),
-            AsyncStop::Eos => room,
-        };
-        // Review r3: a NIXL prefill call samples one internal token (vLLM's
-        // P/D proxy sends `max_tokens = 1`): its cap is its outputs + 1.
-        match r.pd_base {
-            Some(b) => cap.min(u64::from(b) + 1),
-            None => cap,
-        }
-    }
-
     /// Async V2 running-pass skips (vLLM `scheduler.py:660-684`): the length
     /// skip once the in-flight decode yields the cap's last token (either
     /// stop mode), and the decode stagger.
@@ -347,7 +285,7 @@ impl Scheduler {
         let a = self.pp_async_req(r);
         if a.placeholders > 0
             && (u64::from(r.num_computed_tokens) + 2).saturating_sub(u64::from(a.placeholders))
-                >= u64::from(r.num_prompt_tokens).saturating_add(self.pp_async_cap(r))
+                >= u64::from(r.num_prompt_tokens).saturating_add(self.async_cap(r))
         {
             return true;
         }
@@ -377,7 +315,7 @@ impl Scheduler {
             && !(self.pp_is_async()
                 && (prefill || r.pd_base.is_some())
                 && u64::from(last_row) + 1
-                    >= u64::from(r.num_prompt_tokens).saturating_add(self.pp_async_cap(r)));
+                    >= u64::from(r.num_prompt_tokens).saturating_add(self.async_cap(r)));
         PpEntry {
             epoch: self.pp_epoch(r),
             request_id: r.request_id.clone(),
@@ -552,6 +490,7 @@ impl Scheduler {
             debug_assert_eq!(r.request_id, e.request_id);
             r.num_computed_tokens += e.tokens;
             r.last_pass.get_or_insert((now, 0));
+            r.ran_here = true;
             *pp.inflight.entry((e.request_id.clone(), e.attempt)).or_default() += 1;
             *pp.inflight_tokens.entry((e.request_id.clone(), e.attempt)).or_default() += e.tokens;
             // A8: a sampling entry (not a non-final prefill chunk) adds a
@@ -603,7 +542,7 @@ impl Scheduler {
                         a.placeholders = a.placeholders.saturating_sub(1);
                     }
                     r.num_output_tokens += 1;
-                    Self::pp_length_stop(&self.config, r);
+                    Self::length_stop(&self.config, r);
                     r.resuming = false;
                     produced = 1;
                     out.tokens.push((e.request_id.clone(), 1));
@@ -644,7 +583,7 @@ impl Scheduler {
                     r.first_token_time = Some(now);
                 }
                 r.num_output_tokens += 1;
-                Self::pp_length_stop(&self.config, r);
+                Self::length_stop(&self.config, r);
                 out.tokens.push((e.request_id.clone(), 1));
                 out.outcomes.push(PpEntryOutcome::Stale { delivered: 1 });
                 if r.is_finished() {
