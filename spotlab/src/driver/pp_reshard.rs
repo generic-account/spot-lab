@@ -943,11 +943,7 @@ impl Driver {
     // ---- Ctx reads (pp_spotserve)
 
     pub(in crate::driver) fn pp_layout_stage_info(&self, role: Role, layout: LayoutId) -> Vec<PpStageInfo> {
-        self.role_spec(role)
-            .and_then(|s| s.pp.as_ref())
-            .and_then(|p| p.reshard.as_ref())
-            .and_then(|r| r.stages.get(&layout).cloned())
-            .unwrap_or_default()
+        self.rt.layout(role, layout).map(|l| l.stage_info.clone()).unwrap_or_default()
     }
 
     pub(in crate::driver) fn pp_resident_of(&self, id: InstanceId) -> Option<(LayoutId, usize)> {

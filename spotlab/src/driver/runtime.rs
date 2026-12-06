@@ -199,6 +199,11 @@ impl Driver {
                     local_bytes_per_s: pp.local_bytes_per_s,
                     deser_bytes_per_s: pp.deserialize_bytes_per_s,
                     retain_checkpoints: pp.retain_checkpoints,
+                    stage_info: pp
+                        .reshard
+                        .as_ref()
+                        .and_then(|r| r.stages.get(&id).cloned())
+                        .unwrap_or_default(),
                 };
                 std::iter::once(mk(pp.layout, &pp.stages))
                     .chain(pp.shrinks.iter().map(|s| mk(s.layout, &s.stages)))
@@ -214,6 +219,7 @@ impl Driver {
                     local_bytes_per_s: None,
                     deser_bytes_per_s: f64::INFINITY,
                     retain_checkpoints: false,
+                    stage_info: Vec::new(),
                 }]
             };
             self.rt.layouts.insert(spec.role, layouts);

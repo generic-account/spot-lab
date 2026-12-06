@@ -114,6 +114,8 @@ pub struct LayoutSpec {
     pub local_bytes_per_s: Option<f64>,
     pub deser_bytes_per_s: f64,
     pub retain_checkpoints: bool,
+    /// Per-member layer and weight metadata (`pp_spotserve` re-shard); empty otherwise.
+    pub stage_info: Vec<spotlab_core::PpStageInfo>,
 }
 
 /// How an instance ended (instances.jsonl `end_kind`).
