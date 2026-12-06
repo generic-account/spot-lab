@@ -1,679 +1,756 @@
-# Multi-zone placement and regional eviction coupling (design, rev. 2)
+# Multi-zone placement and regional eviction coupling (design, rev. 3)
 
-Status: **draft rev. 2.** Spec only; no code changes. Rev. 2 answers the Codex review of rev. 1
-(`8324e83`: 3 critical, 8 major, 3 minor, O1–O14 comments); every finding is answered in
-**Appendix C**. Detail that the front does not need is in Appendices A (contracts) and B (fits).
+Status: **draft rev. 3.** Spec only; no code changes. Rev. 3 answers the Codex review of rev. 2
+(`825f619`) in **Appendix D**; Appendix C keeps the rev. 1 answers. Contracts are in Appendix A,
+fitting and calibration in Appendix B.
 
-Builds on: `docs/design/env-spothedge.md` (evidence; recommendations P1–P3, P6),
-`docs/design/availability.md` (launch windows, OPF, paired inference §6.3),
-`docs/design/pricing-providers.md` (transfer terms; the ID0 identity contract of §4.0, **merged
-on main in `0207e9c`**; that file's status line predates the merge), `docs/design/frontier.md`
-(headline view), `docs/design/search-v3.md` §4 (counts), arch.md §5.2, §5.3, §8.4, §8.6, §10, §12.
+Builds on: `docs/design/env-spothedge.md` (evidence; P1–P3, P6), `docs/design/availability.md`
+(windows, OPF, paired inference §6.3), `docs/design/pricing-providers.md` §4.0 (ID0 identity,
+merged in `0207e9c`), `docs/design/frontier.md`, `docs/design/search-v3.md` §4, arch.md §5.2,
+§5.3, §8.4, §8.6, §10, §12. **Assumption:** the legacy/PP convergence design is not yet published.
+§6 states what this design assumes about it.
 
 ## 0. Goals, scope, decisions
 
 **Question.** How much does spreading whole replicas across zones, or across regions, reduce the
-cost of correlated evictions? Today every run sits in one zone (arch §13).
+cost of correlated evictions? Today every run is single-zone (arch §13).
 
 **Goals.**
-1. **(A) Multi-zone placement.** Whole replicas over a declared set of AZs, possibly in several
-   regions. P/D service is zonal. Routing spans zones. Cross-zone bytes follow one path contract
-   for routing, capacity and price. Replacement launch policy is a compared option.
-2. **(B) Three owner-approved environment changes** (env-spothedge §6): B1 region-level ρ (P1);
-   B2 region-coupled launch outages (P2); B3 a pool-wipe severity component fitted on AWS2 (P3).
-   All are **V100-informed scenario models**, not predictions for H100/B200 pools.
-3. **(C) A pre-registered experiment.** Frontier headline; one frozen primary interaction
-   contrast with a dependence-only control; static, costed stages.
+1. **(A) Multi-zone placement.** Whole replicas over pinned AZs, possibly in several regions.
+   P/D service is zonal, routing spans zones, one path contract prices and routes cross-zone
+   bytes, and replacement launch policy is a compared option.
+2. **(B) Three approved environment changes** (env-spothedge §6): B1 region-level ρ, B2
+   region-coupled launch outages, B3 pool-wipe severity. All are **V100-informed scenario models**.
+3. **(C) A pre-registered experiment.** Frontier headline. One frozen primary interaction against
+   a dependence-only control, with a variance pilot, a frozen sample size and costed stages.
 
-**Non-goals (binding, AGENTS.md).**
-- No replica, PP group or P/D service unit is split across zones.
-- **Change 4 (slow regime / age-dependent hazard, env-spothedge P4) is excluded** (not approved).
-  The flat-after-30-min hazard is a stated limitation; we do not assert the sign of any bias it
-  causes in policy comparisons (§9.5).
-- No outcome-based reductions and no adaptive search. "Correlated shocks are what hurt" is H-MZ,
-  a hypothesis (§9.1).
+**Non-goals (binding).**
+- No replica, PP group or P/D service group spans zones.
+- **Change 4 (age-dependent hazard) is excluded.** The flat hazard is a stated limitation, and the
+  sign of any bias it causes is left open.
+- Multi-zone `pp_spotserve` (re-shard) is **refused in the first release**: its replenishment and
+  peer/KV legs have no launch origin or path pricing yet.
+- No outcome-based reductions. H-MZ is a hypothesis (§9.1).
 
 ### 0.1 Decisions for the owner (recommended default first)
 
-Rev. 2 adopts the review's O-table suggestions.
-
 | # | Question | Recommended default | Alternative / sensitivity |
 |---|---|---|---|
-| O1 | Spot prices across zones (headline) | **Equal** across zones | Offering-covered, provenance-pinned per-AZ prices; any shared fallback visible per pool |
-| O2 | Hazard across zones | **Equal h_p** | Stress: 20× geometric spread with pre-declared balanced assignments of high/low h to AZs |
-| O3 | Regional outage starts (B2) | **Independent Poisson** (reference scenario) | Shock-triggered, a separate sensitivity with measured marginals |
-| O4 | Per-zone refusal when B2 is on | **Hold spot-probe refusal occupancy** where feasible (calibrated, §3.2); infeasible cells rejected and listed | Additive (occupancy rises; labelled) |
-| O5 | AWS3 tick | **195 s** | 300 s carried through rate and duration sensitivity |
-| O6 | Wipe component | **Turbulent-only** (w_C = 0), frozen w_T grid; pooled fit as sensitivity; w = 0 on the same base shape as ablation | Per-zone fits |
-| O7 | P/D replacement | **Home-zone pinning** with zone-aware entry routing | Group relocation (deferred) |
-| O8 | Cross-zone KV migration | **Same-zone only** until cross-zone transport and estimates are validated; then `allow` vs `deny` in M6 | — |
-| O9 | Weight store | **Pre-staged per region** (storage excluded, labelled) | `home_region` store, in M6 |
-| O10 | Inter-zone capacity | **Uncapped aggregate**, protocol per-flow caps, labelled | At least one finite directional cap where traffic uses the edge (M6) |
-| O11 | Client ingress | **Not modelled**; TTFT labelled server-side | Per-region ingress RTT (later) |
-| O12 | Sizing | **Reuse single-zone N_min for aggregated configs that pass the FF equivalence check**; **P/D sized per placement** | Size every placement |
-| O13 | ρ grid | **Static simplex frac_g + frac_r ≤ 1**, validated per resolved pool | — |
-| O14 | Which AZs | **Pinned, offering-compatible AZ IDs**; the single-zone control **rotates statically** over the region's AZs by rep | First-k declared zones |
-| O15 (new) | Primary sweep | **Authorize stage S0 only** (h = 10, 1× load, ≈ 1.9k runs ≈ 100 CPU-h, §9.4); later stages separately | Full grid |
+| O1 | Prices across zones | **Equal** (headline) | Offering-covered, provenance-pinned per-AZ prices; shared fallbacks visible per pool |
+| O2 | Hazard across zones | **Equal h_p** | 20× stress with the three enumerated cyclic assignments (§9.3) |
+| O3 | Outage starts | **Independent Poisson** | Shock-triggered, marginals measured |
+| O4 | Refusal occupancy with B2 on | **Held** via post-suppression thinning (§3.2) **if the S0 feasibility gate passes**; otherwise B2 runs **additive**, occupancy reported and labelled | Always additive |
+| O5 | AWS3 tick | **195 s** | 300 s for rates and durations |
+| O6 | Wipe weight in S0 | **Collector-selected w_T from the pooled excised fit** (§3.3); if unidentified, **w_T = 0.2** labelled "scenario" | Grid {0 same base, 0.2, 0.5}; per-AZ fits |
+| O7 | P/D replacement | **Home-zone pinning** with zone-aware entry routing | Group relocation (later) |
+| O8 | Cross-zone migration | **Same-zone only** until M6 validates cross-zone transport | `allow` in M6 |
+| O9 | Weight store | **Pre-staged per region** (storage excluded) | `home_region` in M6 |
+| O10 | Inter-zone capacity | **Uncapped**, protocol per-flow caps | Finite directional cap in M6, with a check that it binds |
+| O11 | Ingress | **Not modelled**; TTFT server-side | — |
+| O12 | Sizing | **Reuse single-zone N_min per shape only where FF equivalence passes for every reused preset** (each rotated single AZ, spread3, spread3_xreg); P/D sized per placement | Size each placement |
+| O13 | ρ grid | **Static simplex**, validated per resolved pool | — |
+| O14 | AZs | **Pinned AZ IDs**; single control **rotates** by rep; a **stable matched-fleet key** pairs rotations (§5) | — |
+| O15 | Authorization | **S0 only** (variance pilot + main block at the frozen count, upper bound ≈ 2.4k runs, ≈ 104–245 CPU-h, §9.4); S5 is the recommended next stage, authorized separately | — |
+| O16 (new) | Primary claim | "Spreading helps more under dependence" needs **either** endpoint to reject its materiality null after Holm; "on cost and attainment" needs **both** | Require both |
 
 ## 1. Evidence (labels: strong / moderate / weak)
 
 | Claim | Source | Strength |
 |---|---|---|
 | Same-zone follow-on 0.84–0.97 per loss tick (N = 16) | SpotHedge AWS2, reproduced (env-spothedge §3, §4.1) | strong |
-| Same-region kill co-occurrence lift median ≈ 3× (0.55–13); cross-region median ≈ 1 (0.8–1.15), **except** us-east-1 ↔ us-east-2 1.8–2.9 | AWS2/AWS3 (§4.2) | strong (direction), moderate (magnitude) |
-| ρ_region ≈ 0.5·ρ_max matches lift; no ρ matches series r or joint-empty | Model on the same footing (§5.2) | moderate |
-| All AZs of a region unobtainable 2–3× independence (AWS2 us-west-2 0.334 vs 0.17; AWS3 us-east-1 0.287 vs 0.10; us-east-2 0.194 vs 0.077); us-west-2 33× on tiny marginals | §4.3 | strong |
-| All 9 AZs unobtainable 0.79%; the product of the three regional joint fractions is ≈ 0.22% | §4.3; this review | strong: residual cross-region coupling exists |
-| 12–48% of AWS2 loss ticks take all 16 nodes; model ≤ 13% | §4.1, §5.1 | moderate (one trace, net counts, relaunching collector) |
-| Zone median gang lifetimes < 1 h to > 20 h; cross-region simultaneous preemptions rare | SkyNomad (GCP H100, paper only) | moderate (direction), weak (magnitude) |
-| Whole-replica cross-region serving with on-demand fallback is deployed practice | SkyServe §4 | moderate |
-| AWS cross-AZ EC2 transfer $0.01/GB each direction | Price List API (pricing-providers S5) | strong |
-| Same-region S3→EC2 free; cross-region S3/EC2 at the source region's inter-region rate | AWS S3 FAQ, EC2 pricing; to pin in MZ0 | moderate until pinned |
-| Per-flow 5 Gbps outside a placement group; EFA/RDMA does not cross AZs | EC2 bandwidth docs; to pin in MZ0 | moderate |
-| ASG balanced-best-effort AZ distribution and AZ rebalancing | AWS Auto Scaling docs | strong (behaviour), regional only |
+| Same-region lift median ≈ 3× (0.55–13); cross-region ≈ 1, except us-east-1 ↔ us-east-2 1.8–2.9 | AWS2/AWS3 (§4.2) | strong direction, moderate magnitude |
+| ρ_region ≈ 0.5·ρ_max matches lift; no ρ matches series r or joint-empty | §5.2 | moderate |
+| All AZs of a region unobtainable 2–3× independence; us-west-2 33× on tiny marginals | §4.3 | strong |
+| All 9 AZs unobtainable 0.79% vs ≈ 0.22% from the regional products | §4.3 | strong (residual cross-region coupling) |
+| AWS3 occupancy needed h = 641/day for us-east-1a in the rev. 1 proxy | §5.2 | strong caution on transporting B2 to h = 10 |
+| 12–48% of AWS2 loss ticks take all 16 | §4.1, §5.1 | moderate (net counts, relaunching collector) |
+| Zone lifetimes < 1 h to > 20 h; rare cross-region co-preemption | SkyNomad (paper) | moderate direction, weak magnitude |
+| Whole-replica cross-region serving with on-demand fallback | SkyServe §4 | moderate |
+| AWS cross-AZ $0.01/GB each direction | Price List API (S5) | strong |
+| Same-region S3→EC2 free; cross-region at source-region rate; 5 Gbps per flow outside placement groups; no EFA across AZs | AWS docs; pin in MZ0 | moderate until pinned |
+| ASG balanced-best-effort and AZ rebalancing | AWS Auto Scaling docs | strong (regional only) |
 
 ## 2. Placement model (A)
 
 ### 2.1 Zones, units, assignment
 
-- **Zones are pinned AZ IDs** (`use1-az4`). The account's name ↔ ID map is a scenario input
-  (`[environment] az_map`, digested). `PoolKey` strings keep zone **names** via that map, so
-  existing pool strings and price tables are unchanged. A zone must offer every role's type
-  (provider `zone_availability`; static check).
-- **Placement unit** = the smallest thing in one zone:
-  - aggregated: one instance with its `replicas_per_instance` replicas;
-  - PP: all member instances of a replica;
-  - P/D: one **service group**, the reduced integer `pd_ratio` (e.g. 1P:2D) of instances.
-- **Static assignment.** Units go round-robin over the ordered zone list: zone i gets
-  ⌊N/k⌋ + [i < N mod k]. On-demand units first from z_0, spot units continue, standby after.
-  P/D groups are integral, and markets are assigned per group. Each unit gets an immutable
-  **home zone**.
-- **Single-zone control** rotates statically: rep r uses AZ (r mod 3) of the primary region. This
-  is a pre-declared rule (O14).
+- **Zones are pinned AZ IDs.** `[environment] az_map` (name → ID) is a digested scenario input.
+  `PoolKey` strings keep zone names. Every zone must offer every role's type (static check, MZ0).
+- **Placement unit:** aggregated, one instance; PP, all members of a replica; P/D, one **service
+  group** = the reduced `pd_ratio` (p : d) in replicas, i.e. p·m_P + d·m_D physical instances with
+  m = members per replica (1 without PP).
+- **Assignment** is round-robin over the ordered zones (zone i gets ⌊N/k⌋ + [i < N mod k] units).
+  On-demand first, then spot, then standby. P/D groups are integral, with markets per group. Each
+  unit has an immutable **home zone**.
+- **Single control** rotates by rep: rep r uses the primary region's AZ (r mod 3).
 
 ### 2.2 Routing
 
-- **Aggregated.** The role router sees every worker across zones (unchanged `kv_aware`).
-- **P/D (zone-aware entry).** New and replayed requests go only to zones that have at least one
-  ready, non-noticed prefill worker **and** one decode worker. A zone is chosen by the entry
-  router's load metric over eligible zones, then local workers are chosen by the existing routers.
-  The decoder is chosen in the prefill's zone. **Race:** if no local decoder exists at hand-off
-  time, the request fails with `NoWorker`, enters the buffer with progress, and the policy
-  resubmits through entry routing; the wasted prefill is counted. Hand-off estimates use the same
-  eligibility. Zone-aware entry can change failure-free balance and cache hits, so P/D is sized
-  per placement (O12) and enters the frontier only after that.
-- **Ingress** is one global front end with no network delay (O11).
+- **Aggregated:** the role router spans zones (unchanged).
+- **P/D entry:**
+  - New and replayed requests go only to **eligible** zones: at least one ready, non-noticed
+    prefill and one decode worker. The entry router picks a zone by load, then local workers.
+  - The decoder is chosen in the prefill's zone.
+  - **Race:** no local decoder at hand-off gives `NoWorker`. The request enters the buffer with
+    progress and is resubmitted through entry routing; wasted prefill is counted.
+  - **All zones ineligible:** arrivals and resubmissions fail `NoWorker` into the buffer. The
+    driver wakes the policy (`on_service_restored`) when any zone becomes eligible, and buffered
+    work is replayed then. Abandonment timeouts apply.
+  - **Detection delay:** with `detect_s > 0`, an undetected dead worker still counts as eligible
+    (arch §8.9). Requests routed to it fail at detection.
+- **Ingress:** a global front end with no network delay (O11).
 
 ### 2.3 Replacement launch policy
 
-Driver option `launch`; policies are unchanged except that the replacement request carries the
-victim's identity.
-
-| `launch` | Probe order |
+| `launch` | Probe order (deduplicated, first occurrence kept) |
 |---|---|
 | `same_zone` (default) | [home] |
-| `preferred_fallback` | [home, then the placement's zones in declared order] |
-| `any_zone` | Zones by fewest live units of the role (ties: home first, then declared order) |
+| `preferred_fallback` | [home, placement zones in declared order] |
+| `any_zone` | zones by fewest **live + pending active** units of the role (standby and noticed excluded); ties: home, then declared order |
 
-- **Identity carried.** `LaunchRequest` gains `origin: Option<LaunchOrigin { home_zone, unit_id,
-  obligation_id }>`. `replacement_of` (`policy/mod.rs:202`) fills it from the victim. It persists
-  through notice, kill, retries, standby replenishment (a standby's home is its assigned zone)
-  and OPF obligations, fallback and rebalance (availability.md §3.5). PP member launches are
-  pinned to the replica's zone. No deficit heuristic is used.
-- **Probing.** Zones are tried in order. `can_launch` runs, and an attempt is consumed, only for
-  pools actually tried. Only the selected result is reserved, including `At(t)`. If every zone
-  refuses, the policy gets `Unavailable { until: now + probe_s }` (same finite probe contract for
-  windows and regional outages; reopening time never revealed).
-- **OPF.** Spot in the probe order, then on-demand in the home zone. Rebalance back to spot keeps
-  the obligation's home.
-- **Realism.** `preferred_fallback` approximates ASG balanced-best-effort within a region; ASG
-  then rebalances AZs, which v1 does not (no rebalance-to-home). Cross-region fallback assumes a
-  controller above regional deployments, as SkyServe has. Labelled.
+- **Origin.** `LaunchRequest.origin = {home_zone, unit_id, obligation_id}` is filled by
+  `replacement_of` from the victim and kept through notice, kill, retries, standby replenishment
+  and OPF obligations (fallback, rebalance).
+- **Probing.** An attempt is consumed only for pools tried. Only the selected result is reserved,
+  including `At(t)`. If all zones refuse: `Unavailable { until: now + probe_s }`, and the
+  reopening time is never revealed.
+- **OPF standby promotion:**
+  - Under `same_zone`, only a standby whose current zone equals the obligation's home is eligible.
+  - Under the fallback policies, standbys are eligible in probe order.
+  - Unit homes are immutable. An obligation met in another zone counts as **relocation**.
+  - The consumed standby's replenishment launches with the standby's own home.
+- **PP:** member launches are pinned to the replica's zone. `pp_restart` and `pp_shrink` stay in
+  zone. Multi-zone `pp_spotserve` is refused.
+- **Realism:** `preferred_fallback` approximates ASG within a region. There is no rebalance-to-home
+  in v1. Cross-region fallback assumes a controller above regional deployments (SkyServe).
 
 ### 2.4 Cross-zone traffic and the path contract
 
-One function resolves every transfer:
-`resolve_path(src, dst, service, protocol) -> Path { class, edges, per_flow_cap, latency_s,
-price_per_gb_out, price_per_gb_in }`. Estimates (migration planner, hand-off estimates),
-admission, and actual flow submission all call it. Contract details are in Appendix A.2.
+One function, `resolve_path(src, dst, service, protocol) -> Path`, is used by estimates,
+admission and submission (Appendix A.2).
 
 | Class | When | Default |
 |---|---|---|
-| P/D hand-off | never cross-zone (§2.2) | — |
-| Decode migration (`rec:`) | destination in another zone | **same-zone only** (O8); `allow` in M6 |
-| Weight load (`wl:`) | from the regional store; cross-region only with `home_region` | per-region store (O9) |
-| PP activations | never (members share a zone) | — |
+| P/D hand-off | never cross-zone | — |
+| Decode migration (`rec:`) | destination in another zone | same-zone only (O8) |
+| Weight load (`wl:`) | store → instance; cross-region only with `home_region` | per-region store (O9) |
+| PP activations | never | — |
 
-- **Endpoints** are instances (zone) or regional stores (region).
-- **Inter-zone links** are **directed** zone-pair edges (default uncapped, O10; finite caps in M6).
-- **Protocol.** Cross-AZ forces IP (no EFA/RDMA across AZs); per-flow caps = single-flow limit ×
-  streams. Latency applies once per flow at setup (twice for `two_phase` migration).
-- **Prices** (AWS): cross-AZ EC2↔EC2 $0.01/GB out of the source + $0.01/GB into the destination;
-  same-region store→EC2 $0; cross-region at the source region's inter-region rate. A cross-region
-  path that a run may use must have a price, or the config is refused.
-- **Accounting.** Path and price are recorded at submission. Charged bytes are the bytes moved,
-  at completion or cancellation, so removed endpoints stay attributable.
+- **Links** are directed: AZ→AZ edges, and store(R)→region(R′) edges for regional stores.
+- Cross-AZ forces IP.
+- **Charge clocks are unchanged from main** (A.2): `wl:` at submission, full bytes; `rec:` at
+  delivery or abort, bytes moved. A charge is in the cost window iff its charge time is in
+  [t_warm, t_end).
 
 ### 2.5 Prices
 
-Instance prices come from `Pricing` keyed by `PoolKey`. Headline: equal across zones (O1).
-Secondary: per-AZ `pool_constant` from pinned history, with `price_source = "shared_fallback"`
-recorded per pool where history is missing. Price reachability (`build/fleet.rs` `set_pricing`,
-today seeded from warm slots) covers **every pool a launch policy may reach**, i.e. all placement
-zones × types × markets.
+`Pricing` is keyed by `PoolKey`. Headline prices are equal (O1). Price reachability covers every
+pool a launch policy may reach: all placement zones × types × markets.
 
-### 2.6 Outputs (additive; present only with a placement)
+### 2.6 Outputs (additive, present only with a placement)
 
 | Where | Addition |
 |---|---|
-| `instances.jsonl` | `home_zone`, `region`, `unit_id`, `obligation_id` (zone = current zone, already present) |
-| `summary.per_zone` | Per zone and role: `target_units`, `ready_unit_s`, `zero_ready_s`, `target_shortfall_unit_s`, `relocated_in_unit_s` (units here whose home is elsewhere), `provider_losses`, `refusals` (by probed pool), and for P/D `ready_service_groups_s` (min of ready P and D in ratio); transfer bytes and dollars by class, attributed to the source zone (and to the destination for its inbound charge) |
-| `summary.per_region` | `zero_ready_s` per role, `outage_s` (B2 ∩ window), `refusal_occupancy` per pool |
-| `summary.placement` | Fleet-wide `zero_ready_s` per role and for P/D service; `target_shortfall_unit_s`; `relocation_unit_s` |
-| `summary.regional_outage_digest` | Versioned SHA-256 over all regional episodes with start < t_end (beside `event_stream`) |
-| `ts_zone.parquet` (`ts_zone.v1`) | Per (interval, role, zone) on the `ts_role` grid: time-averaged live, ready, pending and target units; relocated units |
-| flows | `path_class`, `service`, `protocol`, `charged_bytes`, `usd` on `rec:` and `wl:` rows |
-
-All sections have a costed-window value and a `_run` twin, as `summary.availability` does.
+| `instances.jsonl` | `home_zone`, `region`, `unit_id`, `obligation_id` |
+| `summary.per_zone` | Per role: `target_units`, `ready_unit_s`, `zero_ready_s`, `target_shortfall_unit_s` (active slots vs active target; standby slots vs standby target; noticed units count live, not ready), `relocated_in_unit_s` (active + standby units whose home is elsewhere), `provider_losses`, `refusals` (by probed pool), P/D `ready_service_groups_s`; transfer by class: source zone `out`, destination zone `in` (store reads: destination `in` only) |
+| `summary.per_region` | `zero_ready_s` per role, `outage_s`, `refusal_occupancy` per pool, `store_egress_usd` |
+| `summary.placement` | Fleet `zero_ready_s` per role and P/D service; shortfall; relocation |
+| `summary.regional_outage_digest` | SHA-256 over regional episodes with start < t_end |
+| `ts_zone.parquet` (`ts_zone.v1`) | Per (interval, role, zone) on the `ts_role` grid: time-averaged live, ready, pending, target, relocated units |
+| flows | `path_class`, `service`, `protocol`, `charge_t`, `charged_bytes`, `usd` |
 
 ## 3. Environment changes (B)
 
-All three are exogenous (arch §5.2). **CRN contract:** pairing holds across candidates and
-placements **within a fixed environment variant, pool universe and cutoff**. No draw-identity is
-claimed across environment variants: any non-zero ρ_region changes λ_idio and the event ordinals
-that key victim and window draws. Regions come from the scenario:
-`[environment] regions = { "<zone>" = "<region>" }`, required to cover the universe once present.
+All are exogenous. **CRN contract:** pairing holds within a fixed environment variant, universe
+and cutoff. No draw identity is claimed across variants, except the single-AZ stream reuse of
+§9.1, which is exact by construction. `[environment] regions` maps zones to regions.
+`[environment] region_coupling = "regional" | "independent_az"` selects the M2 arm. It applies to
+B1 and B2 and is operative whenever either is on.
 
 ### 3.1 B1: region-level ρ
 
-h_p = h_idio,p + ρ_g,p·h_M + ρ_r,p·h_R(p), with h_R the region market's hazard (default: max h_p
-over the region's pools in the universe). Each region market has its own regime chain, arrivals
-and shared uniform V; pool p receives a regional shock iff V < ρ_r,p. h_p is held fixed by
-solving λ_idio,p. Keys, ordinals and severity/window keying are in Appendix A.3.
-
-- **Chains.** `regime_chain = "independent"` (default) or the new `"per_region"` (a region's pools
-  and its market share one chain). Today's `"shared"` spans all pools and therefore couples
-  regions; it is **refused** when `regions` is set.
+- **Model.** h_p = h_idio,p + ρ_g,p·h_M + ρ_r,p·h_R(p), with h_R defaulting to the maximum h_p
+  of the region in the universe. Each region market has a chain, arrivals and a shared V; pool p
+  receives shock j iff V_j < ρ_r,p. h_p is held by solving λ_idio,p. Keys are in A.3.
+- **Chains.** `independent` (default) or `per_region`: a region's pools share the region market's
+  chain. Global `shared` is refused with `regions`. `per_region` is operative even at ρ_r = 0.
 - **Config.** `rho = { frac_of_max = x }`, `rho_region = { frac_of_max = y }`, with
-  ρ_max,p = min(1, h_p / h_level). Validation is per resolved pool: ρ_g·h_M + ρ_r·h_R ≤ h_p,
-  including explicit `market_h` and zero-hazard pools (ρ = 0 there).
-- **Grid** (static simplex, O13): frac_r ∈ {0, 0.25, **0.5**, 1 − frac_g}; frac_g ∈ {**0**, 0.1,
-  0.25}. 0.5 is a **scenario midpoint**, not a fitted value.
-- **Universe dependence.** The resolved h_R, h_M and per-pool ρ enter R's `environment` (so
-  `env_id`). One fixed universe per cell (§7.2).
-- **Tests** separate fully exposed h (analytic and long-run), realized live-exposure hazard,
-  cluster-size distribution and inter-event timing (Appendix A.5).
+  ρ_max,p = min(1, h_p / h_level). Validation per resolved pool: ρ_g·h_M + ρ_r·h_R ≤ h_p,
+  including explicit `market_h`; zero-hazard pools get ρ = 0.
+- **Grid** (static): frac_r ∈ {0, 0.25, **0.5**, 1 − frac_g}; frac_g ∈ {**0**, 0.1, 0.25}.
+  0.5 is a scenario midpoint. frac_g > 0 keeps global dependence in both M2 arms (labelled).
+- The resolved h_M, h_R and ρ by pool enter R and `env_id`. There is one universe per cell.
 
-### 3.2 B2: region-coupled launch outages
+### 3.2 B2: regional launch outages
 
-Per region, an exogenous process of **regional outages**. During an episode every spot pool of
-the region refuses launches (`UnavailReason::RegionalOutage`). Outages kill nothing. Per-pool
-windows (availability.md) stay alongside.
+- **Model.** Per region, an exogenous schedule of episodes during which every spot pool of the
+  region refuses launches (`RegionalOutage`). Outages kill nothing; per-pool windows stay.
+- **Schedule.** A pure function of keys and time (A.3), generated from −7 days (burn-in) and
+  queried by time. It advances without pool events or probes.
+- **Starts.** Poisson proposals at μ_R, suppressed inside an open episode (`no_extend`), or the
+  shock-start sensitivity.
+- **Durations.** Fitted latent lognormal (B.2); `scale` stretches them, with openers decided at
+  scale 1.
+- **Held occupancy: the adopted process (post-suppression thinning).**
+  1. Build the pool's **scale-1 accepted opener list** exactly as today's `Windowed` (trigger
+     test, then `no_extend` suppression).
+  2. Retain each accepted opener iff `keyed_uniform(["unavail_thin", pool, U(event_id)]) < s_p`.
+     A dropped opener does **not** re-enable the later triggers it suppressed.
+  3. Stretch retained openers by `scale`.
 
-- **Starts.** Reference (O3): homogeneous Poisson proposals at rate μ_R; a proposal inside an
-  open episode is suppressed (`no_extend`). Sensitivity `start = "shock"`: a regional shock opens
-  an episode with probability q; its marginals are measured, never held by formula.
-- **Durations.** Fitted latent regional durations (lognormal; Appendix B.2), **not** the raw joint
-  spells, which mix regional episodes with overlapping local refusals. Raw joint spells are a
-  sensitivity (an upper bound on regional durations).
-- **Scale.** `scale` ∈ {0, 0.5, **1**, 2} multiplies durations. Openers are decided at scale 1
-  and stretched, as `Windowed` does, so coverage nests.
-- **Start state and censoring.** The process starts at −7 days (burn-in). Fits treat spells at
-  trace ends as censored.
-- **Held target (O4).** Hold each spot pool's **probe refusal occupancy** (the fraction of time a
-  launch probe would be refused, from windows ∪ outages) at its value with B2 off, at the same
-  hazard, severity and ρ. The knob is a per-pool **trigger thinning** s_p ∈ [0, 1] on window
-  openers (an extra comparison against the existing `unavail_trigger` uniform, so openers stay
-  nested). s_p is found by an **environment-only calibration** (refstats probe observer,
-  bisection over seeds), not by formula, because B1 makes local windows dependent. If the outage
-  occupancy alone exceeds the target (a_R > u_p), the cell is **infeasible**: rejected and listed.
-- **Pinned calibration.** The planner stage `calibrate-env` writes `env.regional_calib.v1`
-  (per cell: s_p, achieved occupancy and its CI), which runs read as a verified InputRef.
-- **Reported outcome, not target:** fleet-empty time (depends on kills, retries and startup).
+  Retained sets nest in s_p on every seeded path, so refusal occupancy (the exact union of
+  window and outage intervals) is monotone and bisection is valid. This is a **different process**
+  from "fewer triggers"; it is labelled, and s_p = 1 is today's process exactly.
+- **Target.** u_p is the occupancy with B2 off at the same h, shape, ρ, scale and windows
+  (`params_v3.json` pooled set, `reference_loss`, n_ref 4).
+- **Calibration** (B.4): bisection on calibration seeds to ±0.005 absolute, then validation on
+  disjoint seeds. One s_p set is used by both M2 arms.
+- **Infeasible:** a_R > u_p, or a pool without windows whose target ≠ its outage occupancy.
+- **S0 feasibility gate** (environment-only, before S0): measure u_p at h = 10 under the central
+  environment and the fitted a_R.
+  - If every S0 pool is feasible, B2 runs held.
+  - If not, S0 runs B2 **additive** (s_p = 1), with occupancy reported and the label "regional
+    outages add refusal occupancy". O4's default changes accordingly.
+  - The gate result is written into the plan before any S0 run.
 
 ### 3.3 B3: pool-wipe severity
 
-Per regime r, severity f ~ w_r·δ₁ + (1 − w_r)·Beta(m_r, c_r). A wipe is
-`Severity::Fraction(1.0)`, which wipes the exposed pool under either victim mapper. The event
-carries `wipe: true` as provenance. **Pool wipe** (type × AZ × market): other types and on-demand
-are untouched. The rate solver uses the mixture mean m̄_r = w_r + (1 − w_r)·m_r, holding h fixed.
+- **Model.** f ~ w_r·δ₁ + (1 − w_r)·Beta(m_r, c_r). A wipe is `Severity::Fraction(1.0)` with a
+  `wipe` provenance flag. Its scope is the pool (type × AZ × market).
+- **One mixture law everywhere:** the rate solver uses m̄_r = w_r + (1 − w_r)·m_r; Python
+  `generator.py` and `model.py`, the Rust sampler (per pool and shared-shock marks), the
+  reference-loss trigger diagnostic p_trig = w + (1 − w)·E[1 − (1 − f)^4], and refstats.
+  Cross-language test vectors pin it.
+- **Keys.** `["wipe", U(n)]` and `["shock_wipe", U(j)]`, drawn only when w > 0. With the same base
+  shape, w = 0 is draw-identical.
+- **Reader contract.**
 
-- **Keys.** `["wipe", U(n)]` (and `["shock_wipe", U(j)]`) are drawn only when w_r > 0. The Beta
-  draw keeps its key, so w = 0 is draw-identical **given the same base shape**.
-- **Fit files** use a new schema, **`env.fit.v3`**, model **`regime_compound_k2_wipe`**. Today's
-  loader (`fit.rs` `FitV2::from_json_str`) rejects any schema other than `env.fit.v2` and any
-  other model, so old binaries cannot silently drop the wipe.
-- **Fit (Appendix B.1).** The compound emission is kept: ψ_r(0) = 1 and
-  ψ_r(k) = (1 − w_r)·E_Beta[(1 − f)^k] for k > 0. w_T is profiled over a **frozen grid**
-  {0, 0.05, 0.1, 0.2, 0.3, 0.5} with the base shape anchored. Excised and elapsed-time fits are
-  compared. Any LRT uses a parametric bootstrap under w = 0. Net-tick predictions are checked under
-  stated collector assumptions.
-- **Sweep.** w_T ∈ {0 (same base shape), 0.2, fitted, 0.5}; the pooled fit is a sensitivity.
+  | Fit file | Model | Accepted by |
+  |---|---|---|
+  | `env.fit.v2` | `regime_compound_k2` | old and new (w = 0) |
+  | `env.fit.v3` | `regime_compound_k2_wipe` | new only; old loader rejects the schema |
+  | other combinations | — | refused |
 
-### 3.4 Reference statistics: three observers
+  The run-config process name stays `regime_compound_k2` (driver dispatch, `build/env.rs:443`)
+  and accepts both rows. **Override:** `[environment] shape.sev_wipe = { C, T }` (a new
+  `ShapeOverrides` field beside `sev_c`, `sev_t`). Precedence: override, then fit, then 0.
+  Weights must be finite and in [0, 1].
+- **Fit (B.1).** The compound emission is exact for fixed exposure and regime within a bin. The
+  fitter uses net drops of the previous tick's live count, and regimes switch within a bin, so the
+  fit is **labelled an approximation**.
+- **Collector decision rule** (B.1), before S0: simulate the AWS2 collector at each grid w and pick
+  by a frozen distance. That choice overrides the likelihood winner; a flat curve means
+  "unidentified", and O6's fallback applies.
+- **Frozen for S0:** artifact `fit_aws2_pooled.json`, excised clock. The pooled shape and w apply
+  to every spot pool, and the experiment sets h.
 
-`spotlab-refstats` gains a `--collector` mode that runs the environment alone over the run's
-universe through the **same fleet resolution as the driver** (shared resolver, D-1). It has three
-observers, each a frozen protocol:
+### 3.4 Reference statistics: four observers
 
-| Observer | Use | Protocol |
-|---|---|---|
-| **Invariant** (fully exposed) | Tests | h_p, realized live-exposure hazard, cluster sizes, inter-event timing, outage occupancy vs analytic values |
-| **AWS2 net-count collector** | Calibration and diagnostics | N = 16 per pool, 300 s tick, net counts at ticks, relaunch at kill or at window/outage end + 150 s, trace-length horizons, censoring at ends |
-| **AWS3 probe observer** | Calibration and diagnostics | One probe per pool per 195 s tick (300 s sensitivity), obtainable = no window and no outage |
+`spotlab-refstats --collector` uses the shared fleet resolver (D-1). It accepts a config whose
+calibration artifact is absent (`calib = "none"`, s_p = 1), so calibration can run first.
 
-- `--kill-times kills.jsonl` (`refstats.kills.v1`) emits every kill:
-  `{seed, t_s, pool, zone, region, event_id, shock_id?, region_shock_id?, wipe, n_killed}`, plus
-  observer ticks. Statistic code is shared with `analysis/research/spothedge/stats.py`.
-- **Calibration vs prediction** is frozen in Appendix B.3. Bands are **diagnostics**: trace
-  uncertainty (aligned day-block resampling, block-length sensitivity) and simulated predictive
-  intervals are reported separately, never merged into a pass/fail on calibrated quantities.
-- **Regression target:** `spotlab/tests/fixtures/refstats_multizone.json` (few seeds, exact).
+| Observer | Role |
+|---|---|
+| **Invariant** (fully exposed, no recovery) | analytic h_p, cluster sizes, inter-event timing, outage occupancy at scale 1 |
+| **Refusal union** | exact interval union of windows and outages per pool (calibration target) |
+| **AWS2 collector** | N = 16 per pool, 300 s tick; relaunch at kill + 150 s, or at refusal end, retried on the 180 s probe; a kill exactly on a tick boundary belongs to the later tick; realized live-exposure hazard; net-count statistics |
+| **AWS3 probe** | one probe per pool per 195 s (300 s sensitivity), obtainable = not refused |
+
+- `--kill-times` writes `refstats.kills.v1`.
+- Calibration vs prediction is frozen in B.3. Trace uncertainty and simulated predictive intervals
+  are reported separately, as diagnostics.
+- The refstats **cache key** includes the resolved placement, universe and environment R
+  (A.1). Today's key ignores placement (`run_config.py:135`).
 
 ### 3.5 Where fits live
 
 | Artifact | Path | Git |
 |---|---|---|
 | Wipe fits | `data/env/fit_aws2_{pooled,<az>}.json` (`env.fit.v3`) | no |
-| Regional outage fit | `data/env/regional/spothedge_aws3_v1.json` (`env.regional.v1`, Appendix A.4) | no |
-| Cell calibration | `<plan>/env_calib/<cell>.json` (`env.regional_calib.v1`) | no (plan artifact) |
-| Fixtures | `spotlab/tests/fixtures/env/{fit_v3_wipe.json, regional_v1.json, regional_calib_v1.json}` | yes |
-| Fit scripts and tables | `docs/design/multizone_fit/` (scripts, `results/`), summary in `data/env/README.md` | scripts yes |
-
-All enter runs as verified InputRefs (§5), so a refit changes `env_id` and `run_id`.
+| Regional fit | `data/env/regional/spothedge_aws3_v1.json` (`env.regional.v1`) | no |
+| Cell calibration | `<plan>/env_calib/<calib_key>.json` (`env.regional_calib.v1`) | no |
+| Fixtures | `spotlab/tests/fixtures/env/{fit_v3_wipe,regional_v1,regional_calib_v1}.json`, `tools/tests/fixtures/multizone_run_v3.toml` (A.0) | yes |
+| Scripts, tables | `docs/design/multizone_fit/` | scripts yes |
 
 ## 4. Provider files
 
-`providers/aws.toml` `[transfer]` gains `inter_region_per_gb` by source region and
-`store_to_instance` terms (same-region, cross-region), pinned in MZ0 with source and date. GCP
-and Azure get theirs where pricing-providers B1/B2 list them (labelled unverified there).
-`PathClass` gains `CrossRegion`; `Path` carries the service (EC2↔EC2, store→EC2).
+`providers/aws.toml` `[transfer]` gains `inter_region_per_gb` by source region and store→instance
+terms (same-region, cross-region), pinned in MZ0. `PathClass` gains `CrossRegion`,
+`StoreSameRegion` and `StoreCrossRegion`.
 
-## 5. Configuration and identity (run.v3, ID0 on main)
+## 5. Configuration and identity (run.v3 only)
 
-**v3-only.** run.v2 refuses every new key. The planner **promotes** a run to run.v3 when any of
-these is operative: a non-normalized placement, `regions`, `rho_region`, `regional_outage`,
-`sev_wipe`, an `env.fit.v3` fit, or `[network.inter_zone]` (today promotion triggers only on
-resolved pricing or `market_mix`, `run_config.py:430`).
+The sample is Appendix A.0. It is committed as a parse-tested fixture.
 
-```toml
-[environment]
-az_map  = { "us-east-1a" = "use1-az4", "us-east-1b" = "use1-az6", "us-east-1c" = "use1-az1" }
-regions = { "us-east-1a" = "us-east-1", "us-east-1b" = "us-east-1", "us-east-1c" = "us-east-1" }
-rho = { frac_of_max = 0.0 }
-rho_region = { frac_of_max = 0.5 }
-regime_chain = "independent"                       # | "per_region"
-regional_outage = { params = { path = "…/spothedge_aws3_v1.json", sha256 = "…" }, scale = 1.0,
-                    start = "poisson", couple = "regional",   # | "independent_az" (M2 control)
-                    calib = { path = "…/env_calib/<cell>.json", sha256 = "…" } }
-[environment.process.overrides]
-sev_wipe_T = 0.2                                   # fit-level wipe comes from env.fit.v3
+- **Promotion to run.v3** happens when any of these is operative:
+  - a non-normalized placement;
+  - `az_map`, `regions` or `region_coupling`;
+  - `rho.frac_of_max` (any value);
+  - `rho_region` with a non-zero fraction;
+  - `regime_chain = "per_region"`;
+  - `regional_outage`;
+  - `shape.sev_wipe`, or an `env.fit.v3` fit;
+  - `[network.inter_zone]`.
 
-[placement]
-zones = ["us-east-1a", "us-east-1b", "us-east-1c"]
-launch = "same_zone"                               # | "preferred_fallback" | "any_zone"
-assign = "round_robin"
+  Today promotion triggers only on pricing or `market_mix` (`run_config.py:430`).
+- **Normalization** (each normal form gives the absent form's R):
 
-[network.inter_zone]
-same_region  = { latency_ms = 1.0,  gbps_per_direction = "inf" }
-cross_region = { latency_ms = 30.0, gbps_per_direction = "inf" }
-weight_store = "per_region"                        # | "home_region"
-migration_scope = "same_zone"                      # | "allow"
-```
+  | Key | Normalizes to absent when |
+  |---|---|
+  | placement | one zone equal to top-level `zone` |
+  | `rho_region.frac_of_max = 0` | and `regime_chain ≠ per_region` |
+  | `shape.sev_wipe = {C: 0, T: 0}` | and the fit has zero wipe (or is v2) |
+  | `regional_outage.scale = 0` | always (the calib reference is dropped too) |
+  | `region_coupling` | B1 and B2 both absent |
 
-- **Inputs.** `environment.regional_outage.params` and `.calib` are added to the Rust and Python
-  input inventories (pricing-providers §4.0.1) as kind `file`, verified at load, projected by
-  digest into `env_id` and `run_id`. `env.fit.v3` files use the existing `process.fit` InputRef.
-- **Candidate identity.** `candidate.v3.placement = {zones (ordered), launch, assign}` enters
-  `candidate_id` and R.
-- **Normalization.** A one-zone placement normalizes to absent only when its zone equals the
-  top-level `zone` (then `launch` and `assign` are inoperative). `sev_wipe_T = 0` normalizes to
-  absent only when the fit's own wipe is zero. `rho_region.frac_of_max = 0` normalizes to absent.
-- **Cell-level network.** `[network.inter_zone]`, `az_map` and `regions` are written **identically
-  for every run of a multi-zone cell, single-zone control included**. Compared placements share
-  them and pair within the cell.
-- **Byte-identity holds within a schema:** run.v2 configs are untouched, and run.v3 configs
-  without the new keys are byte-identical to current main (ids, manifests, outputs). No
-  cross-version claim.
-- Validation rules and the full R table are in Appendix A.1.
+  `rho.frac_of_max = x` is **not** normalized to `Value(x)`: it resolves per pool, which differs
+  when h_p differ.
+- **Identity layers.**
+  - Rust execution and deployment identity carry the **physical** ordered zones (`candidate.v3.placement`).
+  - The planner emits `meta.matched_fleet_key` = `id_of(candidate.v3 with placement replaced by
+    {preset, k, launch, assign})` and `meta.preset`. Rotated singles share it, and the ledger
+    pairs by it.
+  - The v3 final remap (`stages.py:35`) maps rebill siblings by (provisional key, resolved
+    placement, rep), so each sibling gets the candidate id of its physical placement.
+- **Inputs.** `regional_outage.params` and `.calib` are kind `file` in the Rust and Python
+  inventories, verified at load. Fits use `process.fit`.
+- **Calibration key.** `calib_key` = `id_of(canonical_json(R_env without
+  regional_outage.calib))`, plus the calibration protocol (seeds, horizon, tolerance). It is
+  computable before the artifact exists, and the artifact records it.
+- **Cell-level network.** `[network.inter_zone]`, `az_map`, `regions` and `region_coupling` are
+  identical for every run of a cell's arm.
+- **Byte-identity holds within a schema** (run.v2 untouched; run.v3 without new keys identical to
+  main).
 
-## 6. Engine and driver touch points (for the legacy/PP merge)
+## 6. Engine and driver touch points; convergence
 
-Each concern has **one owner function**, called from both paths, so the merge moves a call
-rather than logic. Typed placement, physical node location, shared fleet resolution and the
-environment-only collector land first (WP Z1, FR, RS).
+**Assumptions about the legacy/PP convergence** (design not yet published): one replica
+abstraction with ordered member placements; one launch choke point (`reserve_launch`); one
+physical node reservation path; one transfer submission path. If it differs, only the
+integration packages (L*) retarget.
 
-| ID | Location | Change |
-|---|---|---|
-| D-1 | **Shared fleet resolution**: `build/fleet.rs` (`pool_universe_of` :189, `warm_slots` :213, `set_pricing` reachability), `build/mod.rs:597` (`DriverParams.location`), `build/env.rs:23–32` (refstats fleet) | One resolver returns pools, unit → home zone, slots and the price-reachable set; build, refstats and pricing all call it |
-| D-2 | `driver/ctx.rs` `reserve_launch` (:225, pool at :239) | `resolve_zone(req.origin, role, market)` probes in policy order (§2.3); both `Ctx::launch` and `pp_launch` (`pp.rs:892`) reach it |
-| D-3 | `spotlab-core/src/types.rs` `LaunchRequest`, `InstanceView` | `origin: Option<LaunchOrigin>`; views expose `home_zone`, `unit_id` |
-| D-4 | `policy/mod.rs` `replacement_of` (:202), `policy/opf.rs` obligations (:194–326), `pp_restart.rs`, `pp_shrink.rs` | Copy origin from the victim; obligations keep it through fallback and rebalance; PP recovery stays inside the replica's zone (relocation without whole-replica semantics is refused) |
-| D-5 | **Physical node location**: IL `Engine::reserve_node` (`src/simulation/engine.rs:1854`) and `add_worker_at(pool, FreshNode)` call sites (`driver/mod.rs` `setup_fleet` :804, `apply_launch` :2690; `pp.rs` `setup_pp_fleet` :335, `pp_reserve`) | Zone fixed at reservation, before any weight-load flow |
-| D-6 | **Path contract**: `build/network.rs` (`nic_of` :93, `handoff_net` :164, load plans :10/:48), `driver/mod.rs` (`execute_load_plan` :2231, `apply_migrate` :2595), `record.rs` `transfer_charges` (:270) | Single `resolve_path`; path and charged bytes persisted at submission |
-| D-7 | `policy/migrate.rs` destination set | Filter by `migration_scope`; same-zone first under `allow` |
-| D-8 | `observe.rs`, `outputs.rs`, `record.rs` per-pool sections | §2.6 outputs, `regional_outage_digest` |
-| D-9 | `build/env.rs` `build_environment` (:299) | Region markets, outage source (`Composed(Windowed, RegionalOutage)` behind `Availability`; event time, probe retry and coverage contract of availability.md §3.4 reused), wipe |
-| E-1 | IL `Flows` (patch 19) | Node zone label; directed zone-pair edges; path insertion |
-| E-2 | IL request **eligibility** where the engine builds candidate workers (entry routing; decoder choice at `engine.rs:4947`) | Zone filter for P/D entry and decoder choice; `NoWorker` race as §2.2 |
+| ID | Location | Change | Package |
+|---|---|---|---|
+| D-1 | **Pure fleet resolver** used by `build/fleet.rs` (`pool_universe_of`, `warm_slots`, `set_pricing` reachability), `build/mod.rs:597`, refstats `build/env.rs:11–32` | Returns pools, unit → home zone, slots and the reachable set | C2 |
+| D-2 | `ctx.rs` `reserve_launch` (:225/:239), reached by `Ctx::launch` and `pp_launch` (`pp.rs:892/943`) | `resolve_zone(origin, role, market)` per §2.3 | L2 |
+| D-3 | `types.rs` `LaunchRequest`, `InstanceView` | `origin`; `home_zone`, `unit_id` | C1 (types), L2 (use) |
+| D-4 | `policy/mod.rs` `replacement_of` (:202), `opf.rs` (:194–326), `pp_restart.rs`, `pp_shrink.rs`; `pp_spotserve.rs` | Origin propagation; OPF standby eligibility; refusal for multi-zone `pp_spotserve` | L2 |
+| D-5 | IL `Engine::reserve_node` (`engine.rs:1854`) and its driver callers | Zone fixed at reservation | L1 |
+| D-6 | `build/network.rs`, `execute_load_plan`, `apply_migrate`, `record.rs` `transfer_charges` | `resolve_path`; persisted charges | L4 |
+| D-7 | `policy/migrate.rs` | `migration_scope` filter | L4 |
+| D-8 | `observe.rs`, `outputs.rs`, `record.rs` | §2.6 outputs | L5 |
+| D-9 | `build/env.rs` `build_environment` (:299, dispatch :443) | Region markets, coupling copies, outage source (`Composed(Windowed, RegionalOutage)`), thinning, wipe reader contract | **C4** |
+| E-1 | IL `Flows` | Zone labels, directed AZ and store edges, path insertion (isolated engine feature with its own tests) | C3 |
+| E-2 | IL request eligibility (entry, decoder choice at `engine.rs:4943–4947`) | Zone filter, `NoWorker` race, service-restored wakeup | L3 |
 
-**Integration gate (one test run set):** warm and pending nodes in several zones; a notice-time
-retry across zones; PP member replacement; P/D decoder loss mid-prefill; partial transfer
-cancellation with charged-bytes reconciliation.
-
-**Sequencing.** Z1, RS, EV1–EV3 and E-1/E-2 do not touch the paths the legacy/PP merge rewrites.
-D-1, D-2, D-4, D-5 and D-6 do; land them after the merge, or before it with exactly one call per
-path.
+**Integration gate:**
+- warm and pending nodes in several zones;
+- a notice-time retry across zones;
+- OPF fallback and standby promotion across zones;
+- PP member replacement (restart, shrink);
+- refusal of multi-zone `pp_spotserve`;
+- P/D decoder loss mid-prefill and the all-zones-ineligible wakeup;
+- partial transfer cancellation with charge reconciliation.
 
 ## 7. Planner
-
-### 7.1 Placement axis (experiment.v3)
 
 ```toml
 [placement]
 primary_region = "us-east-1"
-presets.single       = { zones = "rotate", over = ["us-east-1a", "us-east-1b", "us-east-1c"] }
+presets.single       = { rotate = ["us-east-1a", "us-east-1b", "us-east-1c"] }
 presets.spread2      = { zones = ["us-east-1a", "us-east-1b"] }
 presets.spread3      = { zones = ["us-east-1a", "us-east-1b", "us-east-1c"] }
 presets.spread3_xreg = { zones = ["us-east-1a", "us-east-2a", "us-west-2a"] }
-[search]
-placement = ["single", "spread3", "spread3_xreg"]      # S0; spread2 in S2
-launch = ["same_zone"]                                 # other arms only in the M4 block
 ```
 
-- **Static rules.** A preset needs ≥ k units (P/D: groups) for every role; otherwise the candidate
-  is rejected with reason `placement_units`. The **common-support panel** keeps only fleets with
-  N ≥ 3 for every preset. The full feasible frontier is reported separately.
-- Zones must be offering-compatible. `--zone` remains the home zone for specs without `[placement]`.
+- **Static rules:**
+  - every role needs ≥ k units;
+  - the matched panel keeps N ≥ 3 for all presets;
+  - zones must be offering-compatible.
+- **Universe** is the union over presets, fixed per cell, and part of the cell key (h_R depends
+  on it).
+- **Sizing (O12).**
+  - Aggregated shapes reuse single-zone N_min only after the **FF equivalence test** passes for
+    every reused preset: each rotated single AZ, spread2, spread3 and spread3_xreg. Equality means
+    `requests`, `ts_fleet` and bills equal outside zone fields, at N_min + 1 on 2 seeds.
+  - A shape that fails is sized per placement.
+  - P/D is always sized per placement.
+- **`ff_rebill`:** exact with equal prices and verified equivalence. With unequal prices, siblings
+  are billed from the destination-pool exposure of their assigned slots, or their FF arm runs
+  directly.
 
-### 7.2 Universe, CRN, sizing, re-billing
+## 8. Tests
 
-- **Universe** = the union of all presets' zones × types × markets, fixed for the cell. Pool
-  streams are universe-independent, but h_R is not (§3.1), so the universe is part of the cell key.
-- **Sizing (O12).** Aggregated: `size` at single-zone and reuse, **only after the FF equivalence
-  check** passes for that shape (single vs spread3 failure-free outputs equal outside zone fields).
-  Shapes that fail are sized per placement. P/D: sized per placement.
-- **`ff_rebill`** uses per-pool billed exposure from the run actually executed. With equal prices
-  and verified equivalence, one FF run serves all presets.
-- **Ledger columns:** `placement`, `placement_k`, `placement_regions`, `single_az`, `launch`,
-  `env_arm` (`coupled` | `independent_az`), `rho_region_frac`, `rho_global_frac`, `outage_scale`,
-  `wipe_w_T`, `zero_ready_s_<role>`, `region_zero_ready_s_<role>`, `target_shortfall_unit_s`,
-  `relocation_unit_s`, `transfer_usd_<class>`, `regional_outage_digest`.
-
-## 8. Tests and validation
-
-- **Byte-identity (gate on every merge):** goldens and the PP1 reference unchanged; run.v3 configs
-  without new keys byte-identical to main; each normalizing form (§5) gives the absent form's ids
-  and outputs; `ids_v3.json` gains vectors for the new projections and inputs.
-- **Unit and property tests:** Appendix A.5.
-- **Model diagnostics:** Appendix B.3 (frozen before fitting).
+- **Byte-identity gate on every merge:** goldens, the PP1 reference, run.v3 without new keys, and
+  every normal form of §5.
+- Unit and property tests are in A.5; diagnostics in B.3.
 
 ## 9. Experiment design (C)
 
-### 9.1 Hypothesis and controls
+### 9.1 Hypothesis and the dependence-only control
 
-**H-MZ** (a hypothesis): spreading whole replicas reduces cost per committed token more when
-zones share regional dependence than when they do not, at the same per-AZ process.
+**H-MZ** (a hypothesis): spreading reduces cost per committed token more when AZs share regional
+dependence than when they do not, at the same per-AZ process.
 
-**Dependence-only control (`couple = "independent_az"`).** Every regional stream (the region
-market chain, shock arrivals, shared uniform V, regional shock severities, and the regional outage
-schedule) is replaced by **independent per-AZ replicas with identical parameters**, keyed
-`@region:<R>@az:<zone>`. Local processes, B3, h_p, ρ fractions and per-pool trigger thinning are
-unchanged. Each AZ's marginal process (kills and refusals jointly) is therefore identical in
-distribution between arms. The invariant observer verifies this per AZ (§3.4). Only cross-AZ
-dependence changes.
+**`region_coupling = "independent_az"`:**
+- Each AZ z of region R gets a **complete copy** of R's regional process, with R's resolved rates
+  and parameter set: the market chain, shock arrivals, V, shock severities and wipe marks, the
+  outage proposals and durations, and (shock-start) the copy's raw shocks, including shocks with
+  no receiving pool.
+- Under `per_region`, z's local arrivals are modulated by **its copy's** chain.
+- All copies share the simulation clock and the −7 d burn-in.
+- Copies are namespaced `@region:<R>@az:<az_id>`: generator bases, shock ids and mark keys (A.3).
+  No id is shared between copies.
+- **Single-AZ reuse.** In rep r, the rotation AZ (r mod 3) uses R's **original** stream; the other
+  AZs use copies. With the same workload seed, the single arm is **byte-identical across the two
+  arms** (asserted), so its term drops out of the interaction's noise.
+- **Validation** (refstats, per AZ, between arms): the kill-count law per tick and per hour,
+  refusal-spell lengths, kill/refusal overlap, lagged follow-on (next tick, ±5 min); and
+  cross-AZ lift ≈ 1 in the control.
 
 ### 9.2 Primary contrast (frozen)
 
-- **Panel:** the common-support aggregated panel (§7.1), BF16, h = 10 per instance-day, 1× load,
-  central environment (frac_r 0.5, frac_g 0, outages ×1 with held occupancy, w_T fitted, equal
-  prices and hazards), `same_zone`, held-out reps only.
-- **Estimand:** Δ = mean over panel candidates c of
-  [log(C_single,c / C_spread3,c)]_coupled − [log(C_single,c / C_spread3,c)]_independent_az,
-  where C is cost per committed output token as a ratio of sums over held-out reps
-  (Σ cost / Σ committed tokens, costed window). **Positive Δ = spreading helps more under
-  dependence.**
-- **Inference:** paired by rep within each arm; delta-method t on per-rep ratio-of-sums
-  contributions (availability.md §6.3), 90% CI. **Material** only if the lower bound exceeds
-  log(1.05). Held-out reps: **12** (selection 3).
-- **Co-primary (attainment):** the same difference-in-differences on SLO attainment Q (percentage
-  points; material at 2 pp). Holm across the two at family level 0.10.
-- **Missing, infeasible, zero output.** Completeness is checked against the planned grid. A missing
-  run makes the contrast `incomplete` (no estimate). A candidate with zero committed tokens summed
-  over reps in any arm leaves the panel, counted and reported. FF-infeasible candidates never enter.
+- **Panel (S0):** 4 shapes × 3 sizes (§9.4), aggregated, BF16, h = 10, 1× load, central
+  environment, `same_zone`, held-out reps.
+- **Rep alignment:** rep r uses `seed_base + r` for the workload and environment in all four arms
+  (single and spread3 × coupled and control), rotation AZ (r mod 3), and the single-AZ reuse of §9.1.
+- **Cost:** C = Σ_r costed-window `bill.total` / Σ_r in-window `ts_fleet.committed_tokens`.
+- **Estimand (cost):** Δ = mean_c [log(C_single/C_spread3)_coupled − log(C_single/C_spread3)_control].
+  **Positive means spreading helps more under dependence.**
+- **Estimand (attainment):** Δ_Q, the same difference-in-differences on Q = n_slo / n_counted for
+  SLO **`interactive`**, in percentage points.
+- **Inference:**
+  - For candidate c and arm a, the per-rep ratio-of-sums influence is
+    φ_car = n·(cost_car/Σcost_ca − tok_car/Σtok_ca).
+  - Per rep, ψ_r = mean_c Σ_a s_a·φ_car (Δ_Q likewise, with per-rep Q differences).
+  - SE = sd(ψ)/√n; one-sided t with n − 1 df. This generalizes `contrast_log_ratio_ci`
+    (`analysis/stats.py:193`).
+- **Nulls:** H0_cost: Δ ≤ log 1.05; H0_Q: Δ_Q ≤ 2 pp. Holm over the two one-sided p-values at
+  family level 0.10 (first cutoff 0.05). The claim rule is O16. 90% intervals are descriptive.
+  The margins are practical thresholds (a 5% change in the ratio of placement benefits; a 2 pp
+  attainment interaction), not power-derived.
+- **Zero output:** candidates never leave the cost panel. If any arm of any candidate has
+  Σ tok = 0, the cost endpoint is `undefined` (reported, not tested) and Holm runs on Δ_Q alone.
+  Missing runs make the contrast `incomplete`.
+- **Power and the frozen count.**
+  - A **variance pilot** on disjoint seeds (`seed_base` 900–905, 6 reps, the four primary arms)
+    estimates sd(ψ) for both endpoints. Its runs never enter inference.
+  - The held-out count n is then frozen, **before any held-out run executes**, as the smallest
+    n ∈ {12, 16, 20, 24} giving ≥ 80% noncentral-t power at α = 0.05 for true effects of 10%
+    (cost) and 4 pp (Q).
+  - If 24 is insufficient, n = 24 and the primary is labelled underpowered.
+  - The review's conditional figures (≈ 45–49% power at n = 12 with SDs of 0.10 log and 4 pp)
+    motivate the pilot.
 
 ### 9.3 Frozen run table
 
-| ID | Contrast | Cells (all frozen) | Estimand |
+| ID | Contrast | Cells | Estimand |
 |---|---|---|---|
-| M1 | spread-k vs single, matched fleets | S0 panel, both env arms; spread2 in S2 | log cost ratio and ΔQ per preset (descriptive, CI) |
-| M2 | **Primary** (§9.2) | S0 | Δ, Δ_Q |
-| M3 | spread3 vs spread3_xreg | S0, coupled arm | log cost ratio; labelled "also changes locations and network paths" |
-| M4 | `launch` arms | spread3 and spread3_xreg × {same_zone, preferred_fallback, any_zone}, panel shapes at N_min + 1, coupled arm, h = 10, 1× | Δ cost, zero-ready time, relocation |
-| M5 | Bundled and one-at-a-time | spread3 vs single at N_min + 1: (a) bundled central vs all-off (rev. 1's comparison, now a sensitivity); (b) toggles B1 off, B2 off (occupancy held), w_T = 0 on the same base shape; frac_r {0.25, 1}; frac_g {0.1, 0.25}; outage scale {0.5, 2}; w_T {0.2, 0.5}; 300 s tick; shock-start; per-AZ prices; hazard spread | log cost ratio per toggle; no refits inside toggles |
-| M6 | Network and migration | 2 panel shapes, spread3 and spread3_xreg, `migrate_all` with `migration_scope` {same_zone, allow} × inter-zone cap {inf, 10 Gbps per direction}; plus `weight_store = home_region` at spread3_xreg; a check case asserts cross-zone bytes > 0 | transfer $, migration outcomes, Δ cost |
+| M1 | spread-k vs single, matched | S0 (spread3, xreg); spread2 in S2 | log cost ratio, ΔQ, descriptive |
+| M2 | **Primary** | S0 | Δ, Δ_Q (§9.2) |
+| M3 | spread3 vs spread3_xreg | S0, coupled | log cost ratio; labelled "also changes locations and paths" |
+| M4 | `launch` arms | spread3, xreg × 3 arms, panel at N_min + 1, coupled, h = 10, 1× | Δ cost, zero-ready, relocation |
+| M5 | (a) bundled central vs all-off; (b) one at a time: B1 off; B2 off (occupancy held per §3.2); w = 0 same base; frac_r {0.25, 1}; frac_g {0.1, 0.25}; outage scale {0.5, 2}; w {0.2, 0.5}; 300 s tick; shock start; per-AZ prices; hazard spread (O2: assignments A1 = (lo, mid, hi), A2 = (mid, hi, lo), A3 = (hi, lo, mid) over (az_a, az_b, az_c), factors (0.118, 0.527, 2.356)·h, one per rep cyclically) | spread3 vs single at N_min + 1 | log cost ratio per toggle; no refits |
+| M6 | Network/migration | 2 shapes × {spread3, xreg} × `migrate_all` {same_zone, allow} × cap {inf, 10 Gbps/direction}; `home_region` at xreg | transfer $, migration outcomes, Δ cost |
 
-- **Optimized frontiers** (each placement's best fleet chosen on selection reps by a frozen
-  selector, evaluated on held-out reps) are reported separately from matched-fleet M1–M3.
-- **Secondary:** fixed-SLO cutoffs at pre-declared bars, regret of the failure-agnostic choice
-  (placements tie failure-free; it picks single by convention), CVaR descriptive only (too few
-  tail samples for inference).
+**M6 deterministic checks** (scripted events, each separate):
+1. Cross-zone EC2 migration under `allow`: class `CrossZone`, $0.02/GB.
+2. Cross-region store read under `home_region`: class `StoreCrossRegion`.
+3. Partial cancellation: charged bytes = bytes moved < total.
+4. Finite cap: the capped flow's rate is ≤ cap and it completes later than the uncapped run.
 
-### 9.4 Costed stages (static; each authorized separately)
+- **Frontiers.** The matched panel gives matched-fleet curves only. The **full feasible
+  frontier** comes from stage S1F: all 9 BF16 shapes, loads {0.5, 1, 2}, single and spread3,
+  coupled, with a selector frozen on selection reps (lowest cost meeting q_min on `interactive`)
+  and evaluated on held-out reps.
+- **Secondary:** fixed-SLO cutoffs, failure-agnostic regret (placements tie failure-free, so it
+  picks single), CVaR descriptive.
 
-Illustrative counts with a static panel of S = 6 shapes (one per type at its smallest feasible
-TP) × 3 headroom sizes (N_min + {0, 1, 2}, N ≥ 3) = 18 candidates, spot-only, the spec's headline
-policy, 15 reps (3 + 12), 13 h horizon at 15 s per simulated hour (195 s per run). The planner
-prints exact deduplicated counts, sizing included, and a **measured** per-load cost replaces the
-coefficient before authorization.
+### 9.4 S0, pinned and costed
 
-| Stage | Content | Runs | CPU-h |
-|---|---|---:|---:|
-| **S0** | 3 presets × 2 env arms × 18 × 15 LH + 18 × 15 FF | 1,890 | ≈ 102 |
-| S1 | Loads {0.5, 2}× for S0 arms | ≈ 3,780 | ≈ 205 (+ load effect) |
-| S2 | spread2 (M1) + M4 launch block | ≈ 900 | ≈ 49 |
-| S3 | M5 toggles (≈ 14) × 2 presets × 6 candidates × 9 reps | ≈ 1,512 | ≈ 82 |
-| S4 | h ∈ {3, 30} for S0 | ≈ 3,780 | ≈ 205 |
-| S5 | M6 block | ≈ 180 | ≈ 10 |
-| S6 | P/D after per-placement sizing | after sizing | — |
+- **Shapes** (the F1/F2 BF16 set after its L40S drop, one per type at the smallest feasible TP):
+  p5.48xl TP4, p5en.48xl TP2, g7e.24xl TP4, g7e.48xl TP4.
+  - A shape not offered in all five S0 AZs is dropped before any run (MZ0).
+- **Fleet:** sizes N_min + {0, 1, 2} with N ≥ 3, giving **12 candidates**, spot 1.0, policy
+  `drain`, `replace_at = "notice"` (F1/F2's fixed policy).
+- **Workload:** `mooncake-conversation.c131072` at the F1/F2 rate (1× load), t_end 46,800 s.
+- **SLO:** `interactive`. **Outputs:** `standard`.
+- **Arms:** {single, spread3, spread3_xreg} × {coupled, control} = 6.
 
-The review's naive grid (search-v3 LH grid × 3 loads × 4 placements × 2 arms) is ≈ 70.8k runs and
-≈ 3,840 CPU-h. This staging replaces it. **Recommended: authorize S0 + S5 first** (≈ 112 CPU-h).
+| Item | Count | CPU-h at 12–28 s/sim-h (156–364 s/run) |
+|---|---:|---:|
+| Sizing (4 shapes × ≤ 4 probes × 3 selection seeds; reuse from F1/F2 where the config matches) | ≤ 48 | 2–5 |
+| FF equivalence (4 shapes × 5 placements × 2 seeds) | 40 | 2–4 |
+| B2 calibration and feasibility gate, B3 collector rule (environment-only) | — | ≤ 3 (measured) |
+| Variance pilot (4 arms × 12 × 6) | 288 | 12–29 |
+| Main LH at n = 12 / 24 (6 arms × 12 × n) | 864 / 1,728 | 37–87 / 75–175 |
+| FF baselines (12 × n) | 144 / 288 | 6–15 / 12–29 |
+| **S0 total, n = 12 / 24** | **1,384 / 2,392** | **≈ 62–143 / ≈ 107–245** |
 
-### 9.5 Labels (every figure)
+- The planner prints exact deduplicated counts per category.
+- Wall time is measured on one representative shape per arm before authorization.
+- Later stages: S1F, S1 (loads), S2 (spread2, M4), S3 (M5), S4 (h ∈ {3, 30}), S5 (M6, ≈ 180 runs),
+  S6 (P/D). Each is counted the same way and authorized separately. The naive full grid
+  (≈ 70.8k runs) is not planned.
 
-"vLLM 0.32-class" (BF16 and FP8 never mixed); "V100-informed scenarios (2022–24
-SpotHedge/SkyPilot traces)"; "flat hazard after 30 min (age dependence not modelled)";
-"TTFT server-side (ingress not modelled)"; "inter-zone capacity uncapped" (unless swept); "equal
-spot prices across zones"; "regional launch coupling absent" wherever B2 is off; "cross-region
-coupling at frac_g = 0 understates the observed all-9-AZ outage (0.79% vs 0.22%)".
+### 9.5 Labels
+
+- "vLLM 0.32-class" (BF16 and FP8 never mixed).
+- "V100-informed scenarios".
+- "Flat hazard after 30 min".
+- "TTFT server-side".
+- "Inter-zone capacity uncapped".
+- "Equal spot prices across zones".
+- "Regional launch coupling absent" (B2 off) or "regional outages add refusal occupancy" (additive).
+- "Global dependence retained" (frac_g > 0).
+- "Wipe weight unidentified, scenario value" (if applicable).
+- "Cross-region coupling at frac_g = 0 understates the all-9-AZ outage".
 
 ## 10. Work packages
 
-| WP | Scope | Depends on | Size | Group |
-|---|---|---|---|---|
-| MZ0 | Pin transfer (EC2↔EC2, store→EC2, inter-region by source), latency, per-flow and EFA limits; AZ IDs and offerings | — | S | 1 |
-| Z1 | run.v3 keys, validation, R/projections, input inventories (Rust + Python), normalization, promotion, `ids_v3.json` vectors | design approved | M | 1 |
-| FR | Shared fleet resolution (D-1), typed placement, physical node zone (D-5, E-1 label only) | Z1 | M | 2 |
-| RS | refstats `--collector`, three observers, `kills.jsonl`, shared stats, fixture | FR (resolver) | M | 2 |
-| EV1 | B1 region markets, `per_region` chain, `independent_az` keying, manifest | Z1 | M | 2 |
-| EV2 | B3: `env.fit.v3`, wipe draws, `fit_regime.py --wipe`, AWS2 fits (B.1) | Z1 | M | 2 |
-| EV3 | B2: outage source, `fit_regional.py`, `env.regional.v1`, `calibrate-env`, outage digest | Z1, RS | M–L | 2 |
-| NE | IL patch 19: directed zone-pair edges, path insertion, zone eligibility (E-1, E-2) | Z1 | M–L | 2 |
-| DR | D-2, D-3, D-4, D-6 (path contract), D-7 | FR, NE; around the legacy/PP merge | M–L | 3 |
-| OUT | D-8, validators, `analysis/outputs.py` readers | DR | S–M | 3 |
-| PL | Placement axis, rotation, common support, FF-equivalence-gated sizing reuse, ff_rebill, ledger | Z1, DR | M | 3 |
-| VAL | Appendix B.3 diagnostics report | EV1–EV3, RS | S–M | 3 |
-| EXP | Spec, M1–M6 estimators, figures, S0 count and measured cost | PL, OUT, VAL | M | 4 |
+**Core: pure config and core, no lifecycle; can land before convergence.**
 
-**Gates:** adversarial review of rev. 2; the byte-identity gate on every merge; the integration
-gate (§6); an independent semantic-merge review after groups 2 and 3; VAL before EXP; owner
-authorization per stage. **Critical path:** Z1 → FR → NE → DR → PL → EXP.
+| WP | Scope | Depends | Size |
+|---|---|---|---|
+| MZ0 | Pin transfer terms, latency, EFA, offerings, AZ IDs | — | S |
+| C1 | run.v3 keys, validation, R, inventories, normalization, promotion, `matched_fleet_key`, A.0 fixture, `ids_v3.json` vectors; `LaunchOrigin` and view types | design approved | M |
+| C2 | Pure fleet resolver (D-1), wired into build, refstats and pricing | C1 | M |
+| C3 | IL Flows directed edges and `resolve_path` (E-1, A.2), isolated tests | C1 | M |
+| C4 | Env core + **D-9**: B1 markets, `per_region`, coupling copies (A.3); B2 schedule and thinning; B3 mixture and reader contract; Python parity | C1 | L |
+| C5 | refstats `--collector`, four observers, kills output, cache key | C2; validation needs C4 | M |
+| C6 | Fits: `fit_regime.py --wipe` (B.1), `fit_regional.py` (B.2), `calibrate-env` (B.4) | C4, C5 | M |
+
+**Integration (lifecycle; after convergence, on its boundaries).**
+
+| WP | Scope | Depends | Size |
+|---|---|---|---|
+| L1 | Physical reservation zone (D-5) | C2, convergence | S–M |
+| L2 | Launch origin, `resolve_zone`, OPF standby rules, PP pinning, `pp_spotserve` refusal (D-2–D-4) | L1 | M |
+| L3 | P/D eligibility, race, wakeup (E-2) | L1 | M |
+| L4 | Transfer submission and charges via `resolve_path`, `migration_scope` (D-6, D-7) | C3, L1 | M |
+| L5 | Outputs (D-8), validators, readers | L2–L4 | S–M |
+| PL | Planner axis, rotation, matched key, remap, equivalence-gated sizing, rebill | C1, L5 | M |
+| VAL | B.3 diagnostics, coupling validation, S0 feasibility gate, B3 collector rule | C5, C6 | S–M |
+| EXP | S0 spec, pilot, frozen n, estimators, figures | PL, VAL | M |
+
+**Gates:**
+- adversarial review of rev. 3;
+- byte-identity on every merge;
+- the integration gate (§6);
+- semantic-merge review after the core and integration groups;
+- VAL before EXP;
+- owner authorization of S0.
 
 ## 11. Risks
 
-- **Collector semantics.** AWS2 counts are net, from a relaunching collector. Wipes, empty
-  fractions and lifetimes are biased in directions we cannot sign.
-- **Outage ≠ kill.** B2 only refuses launches. The `start = "shock"` sensitivity partly covers
-  regional events that also kill.
-- **Weak identification of w_T** (B.1). The frozen grid and the w = 0 ablation bound its effect.
-- **FF equivalence** may fail for some shapes (routing ties by instance order). Those shapes are
-  sized per placement.
-- **Infeasible held-occupancy cells** shrink the M5 grid. They are listed, not dropped silently.
+- **Collector semantics** (net counts, relaunches) bias wipes and occupancies in unsigned directions.
+- **B2 at h = 10** may be infeasible as held (the rev. 1 proxy needed h = 641). The gate decides,
+  with the additive fallback.
+- **w_T may be unidentified**; the scenario value is labelled.
+- **Power:** the pilot may show n = 24 is insufficient; the primary is then labelled underpowered.
+- **The convergence design may move seams;** only the L* packages retarget.
 
 ---
 
 ## Appendix A. Contracts
 
+### A.0 Sample run.v3 (parse-tested fixture)
+
+```toml
+schema = "run.v3"
+zone = "us-east-1a"
+
+[environment]
+az_map = { "us-east-1a" = "use1-az4", "us-east-1b" = "use1-az6", "us-east-1c" = "use1-az1" }
+regions = { "us-east-1a" = "us-east-1", "us-east-1b" = "us-east-1", "us-east-1c" = "us-east-1" }
+region_coupling = "regional"
+regime_chain = "independent"
+rho = { frac_of_max = 0.0 }
+rho_region = { frac_of_max = 0.5 }
+shape = { sev_wipe = { C = 0.0, T = 0.2 } }
+
+[environment.regional_outage]
+params = { path = "data/env/regional/spothedge_aws3_v1.json", sha256 = "0000000000000000000000000000000000000000000000000000000000000000" }
+calib = { path = "plan/env_calib/k.json", sha256 = "0000000000000000000000000000000000000000000000000000000000000000" }
+scale = 1.0
+start = "poisson"
+
+[placement]
+zones = ["us-east-1a", "us-east-1b", "us-east-1c"]
+launch = "same_zone"
+assign = "round_robin"
+
+[network.inter_zone]
+same_region = { latency_ms = 1.0, gbps_per_direction = "inf" }
+cross_region = { latency_ms = 30.0, gbps_per_direction = "inf" }
+weight_store = "per_region"
+migration_scope = "same_zone"
+```
+
 ### A.1 Validation and R
 
-- Zones distinct, in `az_map` and `regions`, offering-compatible; `regions` covers the universe.
-- `rho_region`, `regional_outage`, `couple`, `per_region` require `regions`. `regime_chain =
-  "shared"` with `regions` is refused.
-- `launch ≠ "same_zone"` with P/D is refused in v1 (O7). Spread-k with fewer than k units is refused.
-- A run whose reachable paths include cross-region needs a price for each (service, source region).
-- R gains `environment.{az_map, regions, rho_region, regime_chain, regional_outage{params,
-  calib, scale, start, couple}, resolved_markets{h_M, h_R by region, rho by pool}}`,
-  `candidate.placement`, `network.inter_zone`. Absent keys are omitted, and §5's normal forms apply.
-  `env_id` takes the environment and network parts; `candidate_id` takes `placement`.
+- Zones are distinct, in `az_map` and `regions`, and offering-compatible.
+- `rho_region`, `regional_outage`, `region_coupling` and `per_region` need `regions`.
+  `shared` with `regions` is refused.
+- `launch ≠ same_zone` with P/D is refused. Spread-k with fewer than k units is refused.
+  Multi-zone `pp_spotserve` is refused.
+- Every reachable cross-region path needs a price.
+- R gains:
+  - `environment.{az_map, regions, region_coupling, regime_chain, rho (frac form), rho_region,
+    shape.sev_wipe, regional_outage{params, calib, scale, start}, resolved_markets{h_M,
+    h_R by region, rho by pool}}`;
+  - `candidate.placement`;
+  - `network.inter_zone`.
+- `env_id` takes the environment and network parts; `candidate_id` takes the physical placement.
+- The refstats cache key = `id_of` over (R_env, universe, resolved placement, observer protocol).
 
 ### A.2 Path contract
 
-- `Endpoint = Instance { id, zone } | Store { region }`; `Service = Ec2Ec2 | StoreEc2`;
-  `Protocol = Ip | Rdma`.
-- `resolve_path`:
-  - same instance: intra-node;
-  - same zone: NIC → core → NIC, protocol as configured;
-  - cross-zone: protocol forced to IP, NIC → directed link(a→b) → NIC, latency `same_region` or
-    `cross_region`;
-  - store: store endpoint (per-client cap) → [cross-region link if regions differ] → NIC.
-- Per-flow cap = min(protocol single-flow limit × streams, per-client store cap, link cap).
-- **Price**: `out` charged to the source per byte moved, `in` to the destination;
-  `class ∈ {SameZone, CrossZone, CrossRegion, StoreSameRegion, StoreCrossRegion}`.
-- **Persistence**: at submission the flow row gets path, class and prices; at completion or
-  cancellation, `charged_bytes = moved bytes` and `usd`.
-- **Reconciliation**: Σ flow `usd` = `bill.transfer` = Σ in-window `ts_fleet.transfer_usd` (by
-  charge time), per class and in total.
-- **Estimates** (migration deadline planner, hand-off estimate) call `resolve_path` and use its
-  cap and latency.
+- **Endpoints:** `Instance { id, zone }`, `Store { region }`. **Services:** `Ec2Ec2`, `StoreEc2`.
+- **Routes:**
+  - same zone: NIC → core → NIC;
+  - cross-AZ: IP forced, NIC → AZ(a→b) → NIC;
+  - store: per-client cap → store(R)→region(R′) edge (aggregate per direction, default inf) when
+    R ≠ R′ → NIC.
+- **Per-flow cap** = min(single-flow limit × streams, per-client cap, directed link cap).
+- **Latency:** once per flow at setup; twice for `two_phase` migration.
+- **Charges:**
+  - `wl:` at submission, full bytes (as main; an S3 read cancelled early is over-charged,
+    labelled);
+  - `rec:` at delivery or abort, bytes moved (as main).
+  - Price: `out` to the source zone or region, `in` to the destination zone.
+  - The window rule is §2.4: no proration.
+- **Reconciliation:** run totals and window totals separately, per class and overall:
+  Σ flow `usd` = `bill.transfer` = Σ in-window `ts_fleet.transfer_usd`.
 
-### A.3 B1 keys and ordinals
+### A.3 Keys
 
 | Stream | Key |
 |---|---|
-| region market base | `B_R = key_hash(rep_seed, ["envgen", "@region:<R>"])`; streams `regime`, `arrival`, `v` |
-| independent-AZ replica (M2 control) | `key_hash(rep_seed, ["envgen", "@region:<R>@az:<zone>"])`, same streams |
-| per-pool severity of regional shock j | `key_hash(B_p, ["rshock_sev", U(j)])`; shared mode `key_hash(B_R, ["sev", U(j)])` |
-| regional shock id | `key_hash(rep_seed, ["ev", "@region:<R>", U(j)])` |
-| pool event id | unchanged: `["ev", pool, U(n)]`, n = the pool's merged ordinal over idiosyncratic, global and regional events |
-| window trigger/duration | pool-keyed by event id (default); with `shock_coupled`, keyed by the global or regional shock id |
+| region market base | `key_hash(rep_seed, ["envgen", "@region:<R>"])`; `regime`, `arrival`, `v` |
+| coupling copy base | `key_hash(rep_seed, ["envgen", "@region:<R>@az:<az_id>"])`, same streams |
+| regional shock id | `key_hash(rep_seed, ["ev", <base name>, U(j)])` with the base name of its generator |
+| per-pool regional severity / wipe | `key_hash(B_p, ["rshock_sev" / "rshock_wipe", <base name>, U(j)])` |
+| shared regional severity / wipe | `key_hash(B_gen, ["sev" / "wipe", U(j)])` |
+| outage proposals / durations | `key_hash(B_gen, ["outage_arrival"])`, `["outage_dur", U(n)]` |
+| window thinning | `["unavail_thin", pool, U(event_id)]` |
+| pool event id | unchanged `["ev", pool, U(n)]`, n = merged ordinal |
 
-- `@` names cannot collide with a `PoolKey`. The global market keeps its seeds. With ρ_region
-  absent, no region generator exists, so the stream is byte-identical.
-- All keys go in schemas §0.5 with test vectors.
+All keys go in schemas §0.5 with vectors. With B1/B2 absent no generator exists, so streams are
+byte-identical.
 
-### A.4 `env.regional.v1`
+### A.4 Files
 
-```json
-{ "schema": "env.regional.v1",
-  "source": { "dataset": "spothedge AWS3 = skypilot availability/1-node aws-02-15-2023", "tick_s": 195 },
-  "defaults": { "start": "poisson", "duration": "lognormal", "overlap": "no_extend" },
-  "sets": { "pooled": { "rate_per_day": 0.0, "lognormal": { "mu": 0.0, "sigma": 0.0 },
-                        "joint_spells_s": [], "censored_s": [], "a": 0.0, "a_ci90": [0, 0] } },
-  "region_map": [ { "match": "*", "set": "pooled" } ],
-  "calibration": { "targets": "B.3 table", "fit": "smm", "n_sim_seeds": 200 },
-  "caveats": ["V100 2023", "probe obtainability read as launch availability", "tick 195 vs 300 s"] }
-```
-
-`env.regional_calib.v1` is `{schema, cell_key, env_hash, per_pool: {<pool>: {s, occupancy_target,
-occupancy_achieved, ci90}}, infeasible: [<pool>…], seeds}`.
+- `env.regional.v1`: `{schema, source{dataset, tick_s}, defaults{start, duration, overlap}, sets{<name>:
+  {rate_per_day, lognormal{mu, sigma}, a, a_ci90, joint_spells_s, censored_s}}, region_map, fit,
+  caveats}`.
+- `env.regional_calib.v1`: `{schema, calib_key, protocol{seeds_cal, seeds_val, horizon_d,
+  tol}, per_pool{<pool>: {s, target, achieved, achieved_val, ci90}}, infeasible[], mode: held |
+  additive}`.
 
 ### A.5 Tests
 
 | Area | Test |
 |---|---|
-| Identity | Promotion; inventories; normal forms; `ids_v3.json` parity Rust/Python |
-| Assignment | Round-robin counts; markets; integral P/D groups; PP members co-located; rotation by rep |
-| Launch | Origin through notice → kill → retry → OPF fallback → rebalance; attempts only for tried pools; `At(t)` reservation; all-refused probe contract |
-| P/D routing | Entry only to eligible zones (property test); decoder always local; `NoWorker` race path |
-| Paths | Class, caps, latency per case; directed caps; cancellation charges; reconciliation |
-| B1 | Analytic and simulated h_p per grid point (2%); realized live-exposure hazard; cluster sizes; timing; `shared` refused with regions |
-| B2 | Outage occupancy vs a = μE[D]/(1 + μE[D]); calibration reaches the held occupancy within CI; infeasible detection; no kills; digest |
-| B3 | m̄ and h preserved; all-N fraction rises with w; w = 0 draw-identical on the same base shape; v2 loader rejects v3 |
-| Control | `independent_az` per-AZ marginals equal in distribution (invariant observer); cross-AZ lift ≈ 1 |
-| FF equivalence | single vs spread3 failure-free outputs equal outside zone fields, per panel shape |
-| Integration | The §6 gate |
+| Identity | Promotion list; normal forms; matched key stable across rotations; remap by placement; refstats key; A.0 parses; Rust/Python parity |
+| Assignment | Counts; markets; integral P/D groups with PP members; rotation |
+| Launch | Origin through notice/kill/retry/OPF fallback/rebalance; standby eligibility; unique probe list; attempts for tried pools only; `At(t)`; all-refused contract; `pp_spotserve` refusal |
+| P/D | Eligible-zone entry (property); local decoder; race; all-ineligible wakeup; detection delay |
+| Paths | Routes, caps, latency, directed store edge; charge clocks; window boundary; reconciliation |
+| B1 | h_p per grid point; cluster sizes and timing (invariant); realized live hazard (collector); `shared` refused |
+| B2 | Monotone occupancy in s_p on fixed seeds; bisection convergence; validation on disjoint seeds; infeasible detection; schedule independent of probes; digest |
+| B3 | Reader matrix; precedence; [0, 1] validation; mixture-law vectors (Python = Rust); h preserved; w = 0 same-base identity |
+| Coupling | Single arm byte-identical across arms; per-AZ joint law (§9.1); cross-AZ lift ≈ 1 |
+| FF equivalence | Every reused preset per shape |
+| Integration | §6 gate |
 
-## Appendix B. Fitting and diagnostics
+## Appendix B. Fitting, calibration, diagnostics
 
-### B.1 B3 wipe fit
+### B.1 B3 wipe
 
-- **Data.** AWS2 us-east-2b, us-west-2a, us-west-2c (N = 16, 300 s, ≈ 11 d each; 17/44/48 all-16
-  loss ticks), R2 fraction counts.
-- **Emission.** The existing compound `emission_table` (`tools/env/model.py:115`) with
-  g_k = exp(−λ_r·dt·(1 − ψ_r(k))), ψ_r(0) = 1, ψ_r(k) = (1 − w_r)·E_Beta[(1 − f)^k] for k ≥ 1.
-  A bin can hold zero, one or many events.
-- **Procedure.**
-  1. Anchor the base shape (π_T, κ, τ_T, Beta) at the pooled SkyPilot fit with h re-estimated per
-     AZ. Profile w_T over the frozen grid.
-  2. Repeat with the base shape free (sensitivity).
-  3. Compare **excised** (m_t = 0 bins removed) vs **elapsed-time** fits (regime clock runs through
-     empty bins).
-  4. Predict net-tick statistics (all-N fraction, next-tick follow-on) through the AWS2 collector
-     observer under relaunch delay {150, 300} s.
-- **Inference.** Profile curve and grid argmax, per AZ and pooled. An LRT against w = 0 only with a
-  parametric bootstrap (≥ 200 null simulations through the collector observer).
-- **Output.** `env.fit.v3` with `params.severity.wipe = {C: 0, T: w}`, grid profile, both clocks,
-  diagnostics. Sweep: {0 same base, 0.2, fitted, 0.5}; pooled fit as sensitivity.
+- **Data:** AWS2 (us-east-2b, us-west-2a, us-west-2c; N = 16; 300 s), net drops (R2).
+- **Emission:** `model.py` compound with ψ_r(0) = 1, ψ_r(k) = (1 − w_r)·E_Beta[(1 − f)^k] for
+  k ≥ 1; labelled an approximation (net drops, within-bin switching).
+- **Profile:** anchored base shape, frozen grid {0, 0.05, 0.1, 0.2, 0.3, 0.5}; excised and elapsed
+  clocks; per AZ and pooled. An LRT only with a parametric bootstrap.
+- **Collector decision rule** (frozen):
+  1. For each grid w, run the AWS2 collector observer (200 seeds, trace lengths).
+  2. Distance D(w) = Σ over {all-16 fraction, next-tick follow-on, multi-loss fraction} of
+     ((sim median − trace)/√(trace SE² + sim SE²))², pooled over the three AZs.
+  3. Choose argmin D. If every grid point is within D_min + 2, w is **unidentified** (O6 fallback).
+  4. The collector choice overrides the likelihood winner.
 
 ### B.2 B2 regional fit (simulated method of moments)
 
-- **Data.** AWS3 us-east-1 (4 AZs) and us-east-2 (2 AZs), 195 s tick.
-- **Parameters** per set: μ_R, lognormal (μ_D, σ_D). Local windows are as fitted today, thinned
-  by s_p to hold occupancy.
-- **Moments.** Joint all-AZ unobtainable fraction; joint spell median and p90; per-AZ unobtainable
-  fraction.
-- **Fit.** Minimize the weighted distance over a grid, through the probe observer, 200 seeds; CIs
-  by day-block bootstrap of the trace moments. Start at −7 d; censor spells at trace ends.
-  Sensitivities: raw joint spells as durations; 300 s tick.
+- **Data:** AWS3 us-east-1 (4 AZs) and us-east-2 (2), 195 s.
+- **Parameters:** μ_R and lognormal (μ_D, σ_D).
+- **Moments:** joint all-AZ unobtainable fraction; joint spell median and p90; per-AZ fraction
+  (local windows at the scenario's per-pool calibration).
+- **Procedure:** probe observer, 200 seeds; day-block bootstrap CIs; burn-in −7 d; censoring at
+  trace ends. Raw joint spells and the 300 s tick are sensitivities.
 
-### B.3 Calibration vs prediction (frozen before fitting)
+### B.3 Calibration vs prediction (frozen)
 
 | Quantity | Observer | Role |
 |---|---|---|
-| Per-AZ h (loss rate) | AWS2 collector | calibration (all) |
-| Same-region ±5 min lift | AWS2 collector (west-2 pair), AWS3 probe (transitions 1→0) | calibration of ρ midpoint only (scenario) |
-| Joint all-AZ fraction, joint spells, per-AZ occupancy (us-east-1, us-east-2) | AWS3 probe | calibration (B2) |
-| All-16 fraction | AWS2 collector | calibration (B3) |
-| AWS2 us-west-2 both-empty (0.334) | AWS2 collector | **prediction** for B2 (AWS2 reused by B1/B3: declared) |
-| Next-tick follow-on, multi-loss fraction | AWS2 collector | prediction |
-| Same-region obtainability series r; joint spell distribution beyond median/p90 | AWS3 probe | prediction |
-| Cross-region lift per pair, incl. us-east-1 ↔ us-east-2 | AWS3 probe | prediction (reported per pair, no pooled cutoff) |
-| All-9 unobtainable (0.79%) | AWS3 probe | prediction; frac_g sensitivity |
+| Per-AZ loss rate | AWS2 collector | calibration |
+| Same-region lift | AWS2 collector, AWS3 probe | scenario anchor for the ρ midpoint |
+| Joint fraction, joint spells, per-AZ fraction (us-east-1, us-east-2) | AWS3 probe | calibration (B2) |
+| All-16, next-tick, multi-loss | AWS2 collector | calibration (B3 rule) |
+| AWS2 us-west-2 both-empty 0.334 | AWS2 collector | prediction (AWS2 reuse by B3 declared) |
+| Obtainability series r; joint spell tails | AWS3 probe | prediction |
+| Cross-region lift per pair (us-east-1 ↔ us-east-2 shown) | AWS3 probe | prediction |
+| All-9 fraction 0.79% | AWS3 probe | prediction; frac_g sensitivity |
 
-- **Frozen details.** Pair sets: all AWS3 same-region pairs; all cross-region pairs listed
-  individually. Tick tolerance ±1 tick. Denominators as env-spothedge §4. Holdouts as above.
-- **Reporting.** Trace uncertainty by aligned day-block bootstrap (blocks of 1 and 3 days), and
-  simulated 5–95% predictive intervals, side by side.
+- **Frozen:** all same-region pairs; cross-region pairs individually; ±1 tick tolerance;
+  env-spothedge §4 denominators.
+- **Uncertainty:** day-block bootstrap with blocks of 1 and 3 days, shown beside the simulated
+  5–95% intervals.
+
+### B.4 B2 occupancy calibration
+
+- **Inputs:** a config with `calib = "none"`, its `calib_key`, the target u_p from a B2-off
+  environment-only run (refusal-union observer).
+- **Bisection** on s_p ∈ [0, 1]:
+  - calibration seeds 1001–1200, 60-day horizon after burn-in;
+  - stop when |occ − u_p| ≤ 0.005 or the interval < 1e-3.
+- **Validation:** seeds 2001–2100. The achieved 90% CI must contain u_p; otherwise the cell fails.
+- **Infeasible:** occupancy at s_p = 0 exceeds u_p.
+- **Feasibility gate (S0):** the same procedure at h = 10 for the five S0 AZs. Result `held` or
+  `additive` (§3.2).
+- One artifact per `calib_key`; both M2 arms read it.
 
 ## Appendix C. Answers to the Codex review of rev. 1 (`8324e83`)
 
+| # | Answer (rev. 2) | Rev. 3 status |
+|---|---|---|
+| C1 identity | Accepted: v3-only, inventories, placement identity, normalization, promotion | Completed in §5, A.0, A.1 (D5) |
+| C2 wipe likelihood | Accepted: compound ψ, `env.fit.v3` | Completed in §3.3, B.1 (D3) |
+| C3 dependence-only M2 | Accepted: `independent_az`, signed contrast | Completed in §9.1–9.2, A.3 (D2, D4) |
+| M4 B1 contract | Accepted | Copy and namespace rules in A.3 (D2) |
+| M5 B2 observable | Accepted | Thinning process, gate, key (D1) |
+| M6 refstats | Accepted | Four observers; collector owns live hazard (§3.4) |
+| M7 replacement | Accepted | Unique probes, `any_zone` counts, standby lineage (§2.3) |
+| M8 P/D | Accepted | PP group arithmetic, standby, all-ineligible (§2.1–2.3) |
+| M9 route/price | Accepted | Charge clocks, store edge, M6 checks (§2.4, A.2, §9.3) |
+| M10 estimands/budget | Accepted | Inference, pilot, frontier selector, S0 table (§9.2–9.4) |
+| M11 touch points | Accepted | Core/integration split, D-9 owner (§6, §10) |
+| m1 / m2 / m3 | Accepted | m2 counters and store attribution completed (§2.6) |
+| O1–O14 | Accepted | O2, O4, O6, O7, O10, O12, O14 completed (§0.1) |
+
+## Appendix D. Answers to the Codex review of rev. 2 (`825f619`)
+
 | # | Finding | Answer | Where |
 |---|---|---|---|
-| C1 | Identity premise stale; reuse ID0; inventories; placement in candidate and execution identity; normalization conditions; same-schema byte-identity; promotion; cell-level network constant | **Accepted.** v3-only, ID0 cited as merged. Outage params and calibration in both inventories with verified digests. Placement in `candidate_id` and R. Normalization only when the zone equals the top-level zone and the fit has zero wipe. Same-schema identity; promotion rule; cell-level `inter_zone`/`az_map`/`regions` identical across placements. The v2 route is not taken | §5, A.1 |
-| C2 | B3 per-bin likelihood wrong; old readers drop wipe; weak identification | **Accepted.** Compound emission with ψ_r(k); `env.fit.v3` + model `regime_compound_k2_wipe` (old loader rejects both); frozen grid, anchored base, excised vs elapsed, parametric bootstrap LRT, collector checks; pooled and w = 0 same-base as defined sensitivities | §3.3, B.1 |
-| C3 | M2 bundles local changes; needs dependence-only control and one frozen signed contrast | **Accepted.** `couple = "independent_az"` replicas of every regional stream incl. outages, B3 and local parameters kept, marginals verified. Primary Δ (log cost ratios, held-out, h = 10, 1×) with estimator and threshold; attainment co-primary; bundled comparison kept as M5(a) | §9.1–9.3 |
-| M4 | B1 temporal/keyed contract; shared chain couples regions; ordinal rekeying; universe-dependent h_R; `frac_of_max`; validation | **Accepted.** Midpoint labelled scenario; separate tests; key table; CRN contract stated without cross-variant identity; `shared` refused with regions, `per_region` added; resolved markets in R/env_id and one universe per cell; explicit syntax and per-pool validation incl. zero-hazard and explicit `market_h` | §3, §3.1, A.3, A.5 |
-| M5 | B2 fit vs held target refer to different observables; infeasibility; joint spells conflate local overlap; μ_R formula; start/censoring/retry | **Accepted.** Held target = probe refusal occupancy, environment-only calibration (not formula), infeasible cells rejected, shock-start measured only, fleet-empty an outcome; latent durations by SMM, raw spells as sensitivity; scale-1 openers kept; burn-in, censoring and probe contract specified | §3.2, B.2 |
-| M6 | Bands mix calibration and prediction; observers; east-1/east-2 exception; all-9 tail | **Accepted.** Three observers; frozen calibration/prediction table; trace vs predictive intervals separate; per-pair cross-region reporting; all-9 gap labelled with frac_g sensitivity; "V100-informed scenarios"; B2-off label | §3.4, §9.5, B.3 |
-| M7 | Deficit rule misplaces same_zone; carry home and obligation through lifecycle; probing contract; outputs; realism | **Accepted.** `LaunchOrigin` through notice, kill, retry, standby, OPF fallback/rebalance; PP pinned; deficit rule removed (not kept as `balanced`); attempts only for tried pools; selected-only reservation incl. `At(t)`; finite probe for outages; home vs current vs market lineage in outputs; ASG/SkyServe realism labels | §2.3, §2.6, D-3/D-4 |
-| M8 | P/D needs zone-aware admission and recovery | **Accepted.** Eligible-zone entry routing, local decoder, `NoWorker` race, estimates with same eligibility, ready service-group capacity, integral groups with markets/standby, PP relocation without whole-replica semantics refused, P/D sized per placement and gated | §2.1–2.2, §7.2, E-2 |
-| M9 | Placement alone cannot set route or price; directional caps; persistence; M6 cannot exercise as written | **Accepted.** Single `resolve_path` with endpoints, service and protocol for estimates, admission and submission; directed edges; IP across AZs; latency rule; charged bytes persisted at submission; prices required for all reachable cross-region paths; explicit M6 block with migration policy, home store, finite cap and a bytes-moved check | §2.4, A.2, M6 |
-| M10 | Frozen estimands, common support, costed matrix; rebill; reachability; ~70k-run naive grid | **Accepted.** Frozen M1–M6 table; matched vs optimized frontiers separate; common-support panel plus full frontier; FF-equivalence-gated reuse; rebill from actual exposure; reachability covers all placement pools; ratio-of-sums delta-t with 12 held-out reps; zero-output/missing rules; Holm; CVaR descriptive; staged costs S0–S6 with S0 ≈ 1.9k runs / 102 CPU-h; measured cost before authorization | §2.5, §7, §9.2–9.4 |
-| M11 | Touch points miss node reservation, PP launch, refstats fleet, outage contract, digest; D-9 unowned | **Accepted.** Zone at `reserve_node`; PP launch via `reserve_launch`; one fleet resolver shared by build, refstats and pricing; outage source reuses the availability contract; `regional_outage_digest`; integration gate; every D-item owned by a WP | §6, §10 |
-| m1 | Wipe marker and naming | **Accepted.** `Fraction(1.0)` plus `wipe` provenance; "pool wipe" throughout | §3.3 |
-| m2 | Drift and coverage definitions | **Accepted.** Drift split into target shortfall and relocation; attribution of refusals and dollars; `ts_zone` interval contract | §2.6 |
-| m3 | Remove asserted bias direction | **Accepted.** Limitation kept, direction left open | §0 |
-| O1–O14 | Review comments | **Accepted as written**: O2 balanced stress assignments; O3/O4 occupancy held where feasible; O5 300 s carried; O6 grid and pooled sensitivity; O7 pinning with zone-aware entry; O8 same-zone-only first; O9–O11 incl. a finite-cap case and server-side TTFT label; O12 P/D per placement; O13 per-pool validation; O14 pinned AZ IDs with static rotation. New O15 (authorize S0) | §0.1 |
+| D1 | **Critical.** B2 bisection invalid under `no_extend`; no S0 feasibility; calibration key circular | **Modified.** We adopt post-suppression thinning of the scale-1 accepted opener list (a labelled, different process; s = 1 is today's), which makes occupancy monotone so bisection is valid. The target is the exact refusal union; parameters, seeds, tolerance, horizon and no-window pools are pinned. Validation runs on disjoint seeds. One s set serves both M2 arms. `calib_key` comes from pre-calibration R. Refstats accepts `calib = "none"`. A measured S0 feasibility gate decides held vs additive | §3.2, §3.4, §5, A.4, B.4 |
+| D2 | Independent-AZ control must copy the joint process | **Accepted.** Copies use the original rates and set; `per_region` copies drive local arrivals; raw shocks are kept for shock-start; ids and marks are namespaced; common clock and burn-in; outage schedule independent of events. Coupling mode is on the environment. Single-AZ stream reuse is adopted and asserted byte-identical. Within-AZ joint-law validation; frac_g > 0 labelled | §3, §9.1, A.3, A.5 |
+| D3 | B3 approximation, collector rule, reader contract | **Accepted.** Labelled approximation; frozen collector decision rule overriding the likelihood winner, with an "unidentified" fallback; frozen artifact and clock; pooled-to-pool mapping; schema/model matrix; override in `environment.shape` with precedence; [0, 1] validation; one mixture law with cross-language vectors | §3.3, B.1, O6 |
+| D4 | Primary inference and power | **Accepted.** Per-rep influence averaged over the panel; frozen rep alignment; committed tokens from `ts_fleet`; SLO `interactive`; zero output keeps the panel and makes the cost endpoint `undefined`; directional nulls with Holm at 0.10; claim rule O16; variance pilot on disjoint seeds; n frozen in {12…24} before held-out runs, with an underpowered label | §9.2, §9.4, O16 |
+| D5 | Rotation key, FF remap, refstats key, promotion list, parseable sample | **Accepted.** Physical placement in execution identity plus `matched_fleet_key`; remap by placement and rep; refstats key extended; full promotion and normalization tables (incl. `az_map`, `rho.frac_of_max`, wipe, `per_region` at ρ_r = 0); A.0 is a parse-tested fixture | §5, A.0, A.1 |
+| D6 | S0 costing incomplete | **Accepted.** Shapes, workload, rate, policy, SLO and outputs pinned; sizing, equivalence, calibration, pilot, LH and FF counted separately at 12–28 s/sim-h; equivalence for every reused preset; unequal-price rebill rule; frontier from S1F with a frozen selector; O15 reconciled (S0 only) | §7, §9.3–9.4, O15 |
+| D7 | Packages vs convergence; PP re-shard; OPF standby; P/D with PP; all-ineligible | **Accepted.** Core vs integration split; convergence assumptions stated; D-9 owned by C4; multi-zone `pp_spotserve` refused; OPF standby eligibility and lineage; P/D groups in physical members; all-ineligible wakeup and detection delay; gate extended | §2, §6, §10 |
+| D8 | Charge clock, window rule, store edge, distinct M6 checks | **Accepted.** Main's clocks kept per service (byte-identity) and stated; window by charge time without proration; directed store edge; store attribution; four separate deterministic checks incl. a binding cap | §2.4, A.2, §9.3 |
+| D9 | Partial items (m2, O2, O12, O14, M6, M7) | **Accepted.** Counter definitions; enumerated O2 assignments; equivalence per reused preset; stable key; collector measures live hazard with frozen retry and tick rules; unique probe lists, `any_zone` counting, standby lineage | §2.3, §2.6, §3.4, §5, §7, §9.3 |
 
-No finding was rejected.
+No finding was rejected. D1 is answered by choosing one of the review's two options (thinning
+after building the scale-1 opener list) rather than the fixed-grid alternative.
