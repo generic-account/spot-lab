@@ -1082,3 +1082,56 @@ fn cli_rejects_pp_pd_without_nics_or_with_a_pp_decode() {
     assert!(!output.status.success(), "{err}");
     assert!(err.contains("configured PP decode role (PP→PP hand-off) is not supported"), "{err}");
 }
+
+
+/// `pp2_config` under `pp_spotserve`: one spot member of the spot PP2 replica dies with zero lead
+/// at 20 s (`pp_detect_s = 5`); `extra` is appended (e.g. a `[network]` table).
+fn pp2_spotserve_config(dir: &Path, extra: &str) -> String {
+    let cfg = pp2_config(dir, "long_horizon");
+    std::fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("policy = \"vllm_restart\"", "policy = \"pp_spotserve\"")
+        .replace(
+            "process = { name = \"none\" }",
+            "process = { name = \"scripted\", events = [ { event_id = 1, t_s = 20.0, \
+             pool = \"p5.48xlarge|us-east-1a|spot\", severity = { kind = \"fraction\", value = 0.5 } } ] }",
+        )
+        .replace("notice = { lead_s = 30 }", "notice = { lead_s = 0 }")
+        + "\n[policy]\npp_detect_s = 5.0\nspotserve_init_s = 5.0\n"
+        + extra
+}
+
+/// Review r3 (N7): `pp_spotserve` moves weights and KV over the instance NICs; a run with
+/// `handoff_protocol = "off"` is rejected at validation (it used to fail at the first peer leg).
+#[test]
+fn cli_spotserve_rejects_handoff_protocol_off() {
+    let dir = tmp("pp2-spotserve-off");
+    let text = pp2_spotserve_config(&dir, "\n[network]\nhandoff_protocol = \"off\"\n");
+    let err = spotlab::driver::config::RunConfig::from_toml_str(&text)
+        .and_then(|c| spotlab::driver::build::build_driver(&c, &dir, &Default::default()).map(|_| ()))
+        .unwrap_err();
+    assert!(err.contains("must not be \"off\""), "{err}");
+}
+
+/// End to end through `spotlab-run`: a PP2 role under `pp_spotserve` with a zero-lead kill.
+/// The run succeeds and writes `summary.pp.aggregated.spotserve` (serialized cutover, two warm
+/// replicas); the replacement restores the role by a re-shard transaction.
+#[test]
+fn cli_pp2_spotserve_zero_lead_kill() {
+    let dir = tmp("pp2-spotserve");
+    let cfg = dir.join("spotserve.toml");
+    std::fs::write(&cfg, pp2_spotserve_config(&dir, "")).unwrap();
+    let out = dir.join("out");
+    let output = Command::new(env!("CARGO_BIN_EXE_spotlab-run")).arg(&cfg).arg(&out).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let s = json(&out.join("summary.json"));
+    let ss = &s["pp"]["aggregated"]["spotserve"];
+    eprintln!("spotserve summary: {ss:#}");
+    assert_eq!(ss["cutover"], "serialized", "{ss:#}");
+    assert_eq!(ss["planned_replicas"], 2, "{ss:#}");
+    assert!(ss["reconfigurations"].as_u64().unwrap() >= 1, "{ss:#}");
+    assert_eq!(ss["aborted"], 0, "{ss:#}");
+    if std::env::var_os("SPOTLAB_KEEP").is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

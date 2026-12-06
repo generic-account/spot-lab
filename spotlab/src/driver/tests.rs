@@ -4111,6 +4111,7 @@ mod pp_tests {
                 stages: [(LayoutId(12), info(4)), (LayoutId(312), info(3))].into_iter().collect(),
                 member_capacity_bytes: None,
                 kv_capacity: BTreeMap::new(),
+                flow_protocol: None,
                 flow_cap_bytes_per_s: None,
             });
             fx
@@ -4122,7 +4123,12 @@ mod pp_tests {
         }
 
         /// [`run`] with each event's pool.
-        fn run_p(mut fx: Fx, physical: &[(u64, Time, PoolKey, &[u64], f64)], spotserve: bool) -> (Driver, Arc<Mutex<PpLog>>) {
+        fn run_p(fx: Fx, physical: &[(u64, Time, PoolKey, &[u64], f64)], spotserve: bool) -> (Driver, Arc<Mutex<PpLog>>) {
+            run_pr(fx, physical, spotserve, ReplaceAt::Kill)
+        }
+
+        /// [`run_p`] with the policy's `replace_at`.
+        fn run_pr(mut fx: Fx, physical: &[(u64, Time, PoolKey, &[u64], f64)], spotserve: bool, at: ReplaceAt) -> (Driver, Arc<Mutex<PpLog>>) {
             let script = Arc::new(physical.iter().map(|&(id, _, _, victims, lead)| {
                 (EventId(id), (victims.iter().copied().map(InstanceId).collect(), lead))
             }).collect());
@@ -4131,7 +4137,7 @@ mod pp_tests {
             fx.notice = Some(Arc::new(KillEvents(script)));
             let log = Arc::new(Mutex::new(PpLog::default()));
             let policy: Box<dyn RecoveryPolicy> = if spotserve {
-                Box::new(Logged { inner: PpSpotServe::new(ReplaceAt::Kill), log: Arc::clone(&log) })
+                Box::new(Logged { inner: PpSpotServe::new(at), log: Arc::clone(&log) })
             } else {
                 Box::new(VllmRestart::new(ReplaceAt::Kill))
             };
@@ -4185,7 +4191,7 @@ mod pp_tests {
             assert!(exported > 0 && wire > 0, "{s}");
             // No abort: every planned wire byte moved and landed.
             assert_eq!(rec, wire, "{s}");
-            assert_eq!(n("kv_wire_moved_bytes"), wire, "{s}");
+            assert_eq!(n("kv_wire_completed_bytes"), wire, "{s}");
             assert_eq!(n("kv_landed_bytes"), exported, "{s}");
             assert_eq!(wire + kept, exported, "{s}");
             assert_eq!(s["replayed_contexts"], json!(0), "{s}");
@@ -4302,6 +4308,12 @@ mod pp_tests {
             assert!(!after.is_empty(), "no replacement: {:?}", events(&b));
             assert!(after.iter().all(|&t| t >= tk + 3.0 - 1e-9), "launched before detection: {after:?} (kill {tk})");
             assert_no_dup_or_loss(&b);
+            // Review r3 (N4): no phantom: the lost standby is replaced and the role restores.
+            let mut fx = mk();
+            fx.t_end = 120.0;
+            let (c, _) = run(fx, &[(1, 5.0, &[1], 0.0), (2, tk, &[8], 0.0)], true);
+            assert!(c.insts.values().any(|i| i.launched_s >= tk + 3.0 - 1e-9), "{:?}", events(&c));
+            assert_eq!(c.replicas.iter().filter(|r| r.view.state == ReplicaState::Serving && r.view.members.len() == 4).count(), 2, "{:?}", events(&c));
         }
 
         /// Review fix (item 3): the fence covers frozen sources that are not targets. A notice on
@@ -4385,9 +4397,9 @@ mod pp_tests {
             let s = ss(&d);
             let n = |k: &str| s[k].as_u64().unwrap();
             assert!(n("aborted") >= 1, "{s}");
-            assert!(n("kv_wire_moved_bytes") <= n("kv_wire_planned_bytes"), "{s}");
-            assert!(n("weight_peer_moved_bytes") <= n("weight_peer_planned_bytes"), "{s}");
-            assert!(n("weight_checkpoint_moved_bytes") <= n("weight_checkpoint_planned_bytes"), "{s}");
+            assert!(n("kv_wire_completed_bytes") <= n("kv_wire_planned_bytes"), "{s}");
+            assert!(n("weight_peer_completed_bytes") <= n("weight_peer_planned_bytes"), "{s}");
+            assert!(n("weight_checkpoint_completed_bytes") <= n("weight_checkpoint_planned_bytes"), "{s}");
             assert!(n("kv_landed_bytes") <= n("kv_exported_bytes"), "{s}");
         }
 
@@ -4419,6 +4431,202 @@ mod pp_tests {
             assert_eq!(s["reconfigurations"], json!(2), "{s} {:?}", events(&d));
             assert!(s["kv_migrated_requests"].as_u64().unwrap() >= 2, "{s}");
             assert_no_dup_or_loss(&d);
+        }
+
+        /// Review r3 (N1): a same-width repair (2 x PP4 plus a booted spare; member 1 lost, so
+        /// replica 0 is rebuilt on the spare while replica 1 keeps serving outside the
+        /// transaction). A replica 1 member dies with zero lead (pp_detect_s = 3) while the
+        /// repair's targets initialize: the role epoch moves, the publication holds, and
+        /// activation is not due while the fence is broken, so time advances to the detection,
+        /// which aborts the transaction. (This used to livelock at the end of init.)
+        #[test]
+        fn held_publication_yields_to_detection() {
+            let mk = || {
+                let mut fx = Fx { reqs: four_reqs(), ..fx2x4() };
+                fx.pp.as_mut().unwrap().detect_s = 3.0;
+                fx.fleet.push(FleetEntry { role: Role::Aggregated, market: Market::Spot, standby: true, weights_resident: false });
+                fx
+            };
+            let (a, _) = run(mk(), &[(1, 5.0, &[1], 0.0)], true);
+            let ev = events(&a);
+            let repair = ev.iter().find(|e| e.1 == "joined" && e.0 > 5.0).unwrap_or_else(|| panic!("{ev:?}"));
+            assert_eq!(repair.3, 4, "{ev:?}");
+            // Replica 1 was not part of the transaction (no re-join).
+            assert!(!ev.iter().any(|e| e.1 == "joined" && e.0 > 5.0 && e.2 == 1), "{ev:?}");
+            let tk = repair.0 - 0.5; // inside the 1 s coordinated init
+            let (b, log) = run(mk(), &[(1, 5.0, &[1], 0.0), (2, tk, &[5], 0.0)], true);
+            let s = ss(&b);
+            assert!(s["aborted"].as_u64().unwrap() >= 1, "{s} {:?}", events(&b));
+            let retired: Vec<Time> = log.lock().unwrap().failure.iter()
+                .filter(|f| matches!(f.1.cause, PpFailureCause::Retirement(_)))
+                .map(|f| f.0)
+                .collect();
+            assert!(retired.iter().any(|&t| (t - (tk + 3.0)).abs() < 1e-9), "{retired:?} kill {tk}");
+            assert!(!events(&b).iter().any(|e| e.1 == "joined" && e.0 > tk && e.0 < tk + 3.0), "{:?}", events(&b));
+            assert_no_dup_or_loss(&b);
+        }
+
+        /// Node and instance of the donor of `f` (`node:<n>` source).
+        fn donor_of(d: &Driver, f: &FlowRec) -> Option<u64> {
+            let n: usize = f.src.strip_prefix("node:")?.parse().ok()?;
+            d.insts.values().find(|i| i.node == Some(n)).map(|i| i.id().0)
+        }
+
+        /// Review r3 (N2): a donor lost mid-leg with zero lead stops its legs at the kill (partial
+        /// bytes recorded) and stays fenced: nothing publishes before its detection, which aborts.
+        /// (The leg used to complete from the dead node and the transaction published.)
+        #[test]
+        fn dead_donor_leg_stops_and_holds_until_detection() {
+            let mk = || {
+                let mut fx = Fx { reqs: four_reqs(), ..fx2x4() };
+                fx.pp.as_mut().unwrap().detect_s = 3.0;
+                fx.net = Some((1e9, 1e6, 1e9));
+                fx.handoff_proto = Some("ip");
+                fx.t_end = 120.0;
+                fx
+            };
+            let (a, _) = run(mk(), &[(1, 5.0, &[1], 0.0)], true);
+            let ev = events(&a);
+            let p3: BTreeSet<u64> = ev.iter().filter(|e| e.1 == "joined" && e.3 == 3).flat_map(|e| e.4.clone()).collect();
+            // A KV leg whose donor is an old member the plan leaves out.
+            let leg = a.flows.iter()
+                .find(|f| f.id.starts_with("rec:ss:") && donor_of(&a, f).is_some_and(|x| x != 1 && !p3.contains(&x)))
+                .expect("a leg from the excluded member");
+            let (donor, fid) = (donor_of(&a, leg).unwrap(), leg.id.clone());
+            let tk = (leg.start + leg.end.unwrap()) / 2.0;
+            let (b, _) = run(mk(), &[(1, 5.0, &[1], 0.0), (2, tk, &[donor], 0.0)], true);
+            let f = b.flows.iter().find(|f| f.id == fid).unwrap();
+            assert!(f.cancelled && f.end == Some(tk), "{f:?}");
+            let moved = f.moved.unwrap();
+            assert!(moved > 0 && moved < f.bytes, "{f:?}");
+            let s = ss(&b);
+            assert!(s["aborted"].as_u64().unwrap() >= 1, "{s}");
+            assert!(s["cancelled_partial_bytes"].as_u64().unwrap() >= moved, "{s}");
+            assert!(!events(&b).iter().any(|e| e.1 == "joined" && e.0 > tk && e.0 < tk + 3.0), "{:?}", events(&b));
+            assert_no_dup_or_loss(&b);
+        }
+
+        /// Review r3 (N3): a noticed device is never a weight donor. One PP4 replica,
+        /// `replace_at = notice`: member 1 (the only holder of layers 3-5) is noticed at 5 (lead
+        /// 30) and member 2 dies at 6, stopping the replica. The re-shard once the replacements
+        /// boot (while 1 is still alive) reads 1's layers from the checkpoint (no leg from its
+        /// node) instead of aborting and replanning on the noticed donor.
+        #[test]
+        fn noticed_device_is_not_a_donor() {
+            let mut fx = Fx { reqs: four_reqs(), ..fx2x4() };
+            fx.fleet = vec![active(Market::Spot); 4];
+            // Member 2 dies at 6 (zero lead): the replica stops while 1 is still alive, noticed.
+            let (d, _) = run_pr(fx, &[(1, 5.0, spot_pool(), &[1], 30.0), (2, 6.0, spot_pool(), &[2], 0.0)], true, ReplaceAt::Notice);
+            let s = ss(&d);
+            assert!(s["reconfigurations"].as_u64().unwrap() >= 1, "{s} {:?}", events(&d));
+            assert_eq!(s["aborted"], json!(0), "{s}");
+            let node1 = d.insts[&InstanceId(1)].node.unwrap();
+            assert!(!d.flows.iter().any(|f| f.id.starts_with("wl:ss:") && f.src == format!("node:{node1}")
+                && f.start < 35.0), "a leg from the noticed member");
+            assert_no_dup_or_loss(&d);
+        }
+
+        /// Review r3 (N4): deficits come from the controller's ledger. Member 1 dies with zero
+        /// lead at 5 (detected at 8); member 6 is noticed at 6 (`replace_at = notice`). At 6 only
+        /// 6's replacement launches; 1's waits for its detection at 8. (Physical state used to
+        /// count 1 as gone at the notice.)
+        #[test]
+        fn deficits_wait_for_the_kill_notification() {
+            let mut fx = Fx { reqs: four_reqs(), ..fx2x4() };
+            fx.pp.as_mut().unwrap().detect_s = 3.0;
+            let (d, _) = run_pr(fx, &[(1, 5.0, spot_pool(), &[1], 0.0), (2, 6.0, spot_pool(), &[6], 30.0)], true, ReplaceAt::Notice);
+            let at = |t: f64| d.insts.values().filter(|i| i.launched_s == t).count();
+            assert_eq!(at(6.0), 1, "{:?}", d.insts.values().map(|i| i.launched_s).collect::<Vec<_>>());
+            assert_eq!(at(8.0), 1, "{:?}", d.insts.values().map(|i| i.launched_s).collect::<Vec<_>>());
+            assert_no_dup_or_loss(&d);
+        }
+
+        /// Review r3 (N4): no phantom standby. The restore's standby (8) dies with zero lead after
+        /// the restore froze the role (it was selected as a target) but before the cutover. It is
+        /// replaced at its kill notification (detection) and the role restores 2 x PP4. (It used
+        /// to stay counted as live forever: no execution failure ever named it.)
+        #[test]
+        fn standby_lost_between_freeze_and_cutover_is_replaced() {
+            let mk = || {
+                let mut fx = Fx { reqs: four_reqs(), ..fx2x4() };
+                fx.pp.as_mut().unwrap().detect_s = 3.0;
+                fx.t_end = 120.0;
+                fx
+            };
+            let (a, _) = run(mk(), &[(1, 5.0, &[1], 0.0)], true);
+            let ready = a.insts[&InstanceId(8)].ready_s.unwrap();
+            let ev = events(&a);
+            let cut = ev.iter().find(|e| e.1 == "planned" && e.3 == 4 && e.0 >= ready).unwrap_or_else(|| panic!("{ev:?}")).0;
+            assert!(cut > ready, "{ev:?} ready {ready}");
+            let tk = (ready + cut) / 2.0;
+            let (b, _) = run(mk(), &[(1, 5.0, &[1], 0.0), (2, tk, &[8], 0.0)], true);
+            assert!(b.insts.values().any(|i| (i.launched_s - (tk + 3.0)).abs() < 1e-9), "{:?}",
+                b.insts.values().map(|i| i.launched_s).collect::<Vec<_>>());
+            assert_eq!(b.replicas.iter().filter(|r| r.view.state == ReplicaState::Serving && r.view.members.len() == 4).count(), 2, "{:?}", events(&b));
+            assert_no_dup_or_loss(&b);
+        }
+
+        /// Review r3 (N5): a known cause aborts at once, not behind an unrelated undetected loss.
+        /// Loss of 1 at 5 is detected at 8 (pp_detect_s = 3) and the role re-shards; at 8.1 the
+        /// idle booting standby dies with zero lead (detected at 11.1), and at 8.2 a frozen source
+        /// (member 0) is noticed: the transaction aborts at 8.2.
+        #[test]
+        fn known_notice_aborts_despite_an_unrelated_undetected_loss() {
+            let mut fx = Fx { reqs: four_reqs(), ..fx2x4() };
+            fx.pp.as_mut().unwrap().detect_s = 3.0;
+            let (d, log) = run(fx, &[(1, 5.0, &[1], 0.0), (2, 8.1, &[8], 0.0), (3, 8.2, &[0], 30.0)], true);
+            assert!(ss(&d)["aborted"].as_u64().unwrap() >= 1, "{}", ss(&d));
+            let first = log.lock().unwrap().failure.iter()
+                .filter(|f| matches!(f.1.cause, PpFailureCause::Retirement(_)) && f.0 > 8.0)
+                .map(|f| f.0)
+                .fold(f64::INFINITY, f64::min);
+            assert_eq!(first, 8.2, "{:?}", events(&d));
+            assert_no_dup_or_loss(&d);
+        }
+
+        /// Refuses spot launches before `0`.
+        struct RefuseSpot(f64);
+        impl spotlab_core::Availability for RefuseSpot {
+            fn on_event(&mut self, _: &PoolEvent) -> spotlab_core::WindowOutcome { spotlab_core::WindowOutcome::NotApplicable }
+            fn can_launch(&mut self, t: Time, key: &LaunchKey, _: u32) -> LaunchDecision {
+                if key.pool.market == Market::Spot && t < self.0 {
+                    LaunchDecision::Unavailable { until: self.0, reason: UnavailReason::Cap, window_event: None }
+                } else {
+                    LaunchDecision::Now
+                }
+            }
+        }
+
+        /// Review r3 (N6): a spot refusal does not starve the on-demand group. Both groups lose a
+        /// member at 5; spot launches are refused until 100. The on-demand replacement launches
+        /// at 5, the spot one at 100.
+        #[test]
+        fn spot_refusal_does_not_block_on_demand() {
+            let mut fx = Fx { reqs: four_reqs(), ..fx2x4() };
+            fx.fleet = [vec![active(Market::Spot); 4], vec![active(Market::OnDemand); 4]].concat();
+            fx.availability = Some(Box::new(RefuseSpot(100.0)));
+            fx.t_end = 150.0;
+            let (d, _) = run_p(fx, &[(1, 5.0, spot_pool(), &[1], 0.0), (2, 5.0, od_pool(), &[5], 0.0)], true);
+            let launched: Vec<(Time, Market)> = d.insts.values().filter(|i| i.launched_s > 0.0)
+                .map(|i| (i.launched_s, i.phys.market)).collect();
+            assert!(launched.contains(&(5.0, Market::OnDemand)), "{launched:?}");
+            assert!(launched.iter().any(|&(t, m)| m == Market::Spot && t >= 100.0), "{launched:?}");
+            assert_no_dup_or_loss(&d);
+        }
+
+        /// Review r3 (N7): re-shard legs route over the protocol resolved with their cap, not the
+        /// NICs' hand-off protocol. The NICs name `rdma` (1e9 B/s), the spec `ip` (sub-cap 1e7).
+        #[test]
+        fn reshard_legs_use_the_resolved_protocol() {
+            let mut fx = Fx { reqs: four_reqs(), ..fx2x4() };
+            fx.net = Some((1e9, 1e7, 1e9));
+            fx.t_end = 200.0;
+            fx.pp.as_mut().unwrap().reshard.as_mut().unwrap().flow_protocol = Some("ip".into());
+            let (d, _) = run(fx, &[(1, 5.0, &[1], 0.0)], true);
+            let rec: Vec<_> = d.flows.iter().filter(|f| f.id.starts_with("rec:ss:") && f.end.is_some() && f.bytes > 0).collect();
+            assert!(!rec.is_empty());
+            let rate = rec.iter().map(|f| f.bytes as f64 / (f.end.unwrap() - f.start)).fold(0.0, f64::max);
+            assert!(rate <= 1e7 * (1.0 + 1e-6), "{rate}");
         }
 
         /// Without the policy there is no `spotserve` block.

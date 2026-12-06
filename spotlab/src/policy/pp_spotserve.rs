@@ -17,11 +17,13 @@
 //!   wait, billed, until a later transaction uses them. A restore re-shards once every owned
 //!   standby has booted; the role counts as restored only when every group serves its planned
 //!   devices at the planned layout.
-//! - It acts only on what the controller knows: a physical loss after its detection
-//!   (`pp_detect_s`), a drain once it finished. An idle owned standby's loss is replaced at once
-//!   (the controller sees its own idle instance die); a standby already placed in an execution
-//!   is a member, and its loss is handled at that execution's detection. Any orphaned execution
-//!   whose stop has not been detected blocks planning.
+//! - It acts only on what the controller knows (review r3, N4): deficits come from a
+//!   controller-visible ledger, the role's devices the policy has seen (warm fleet, replica
+//!   views, its own launches) minus those it was told are going (a notice, the kill callback,
+//!   which the driver delivers at detection for a zero-lead kill, or its own termination), never
+//!   from physical instance state. Planning waits while a device the ledger still counts is
+//!   physically gone (its notification is pending), and while any orphaned execution's stop is
+//!   undetected. Refused launches retry per group (N6).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -48,15 +50,15 @@ struct RoleTrack {
     standbys: BTreeMap<InstanceId, Place>,
     /// Stopped executions whose stop the controller knows (detected loss, drain, our retirement).
     known: BTreeSet<ExecutionKey>,
-    /// Review fix: placed devices (execution members, transaction targets) killed with zero lead
-    /// whose loss is not detected yet. They still count as live in their group: replenishment
-    /// waits for the typed detection callback (`on_pp_failure`) naming them.
-    undetected: BTreeMap<InstanceId, Place>,
-    /// Devices whose physical loss a detection callback reported.
-    detected: BTreeSet<InstanceId>,
-    /// Devices the transaction in flight places (its targets).
-    targets: BTreeSet<InstanceId>,
-    retry_armed: bool,
+    /// The loss ledger (review r3, N4): every role device the controller has seen, by group.
+    roster: BTreeMap<InstanceId, Place>,
+    /// Ledger devices the controller was told are going: noticed, killed (the kill callback),
+    /// or terminated by this policy.
+    gone: BTreeSet<InstanceId>,
+    /// Per-group launch retry deadlines after a refusal (N6).
+    retry_at: BTreeMap<Place, Time>,
+    /// The earliest retry timer armed (if any).
+    timer_at: Option<Time>,
 }
 
 pub struct PpSpotServe {
@@ -99,28 +101,61 @@ impl PpSpotServe {
         if t.planned.is_empty() {
             t.planned = ctx.pp_planned_placement(role).into_iter().collect();
         }
+        // The ledger learns every device it can see (instances, replica members and slots): a
+        // device that ended before the policy first looked is still on a replica view.
+        let mut seen: Vec<InstanceId> = ctx
+            .instances()
+            .into_iter()
+            .filter(|v| v.slot.key_ns.role() == role)
+            .map(|v| v.id)
+            .collect();
+        for v in ctx.pp_role_replicas(role) {
+            seen.extend(v.view.members.iter().map(|m| m.instance));
+            seen.extend(v.slots.iter().filter_map(|s| match s {
+                SlotOccupancy::PendingLaunch(i) => Some(*i),
+                SlotOccupancy::Attached(m) => Some(m.instance),
+                SlotOccupancy::Vacant => None,
+            }));
+        }
+        for id in seen {
+            if !t.roster.contains_key(&id) {
+                if let Some(v) = ctx.instance(id) {
+                    t.roster.insert(id, (v.slot.pool.zone.clone(), v.market));
+                }
+            }
+        }
         t
     }
 
-    /// Live devices per planned group: available role instances there that this policy does not
-    /// own, plus the available owned standbys launched for the group.
-    fn live_by_group(&self, ctx: &dyn Ctx, role: Role) -> BTreeMap<Place, usize> {
+    /// Live devices per planned group by the ledger: seen and not reported going (booting
+    /// standbys included). Physical state is not consulted (review r3, N4).
+    fn live_by_group(&self, role: Role) -> BTreeMap<Place, usize> {
         let track = &self.roles[&role];
         let mut live: BTreeMap<Place, usize> = BTreeMap::new();
-        for v in ctx.instances() {
-            if v.slot.key_ns.role() != role || !available(ctx, v.id) {
-                continue;
+        for (id, place) in &track.roster {
+            if !track.gone.contains(id) {
+                *live.entry(place.clone()).or_default() += 1;
             }
-            let place = match track.standbys.get(&v.id) {
-                Some(p) => p.clone(),
-                None => (v.slot.pool.zone.clone(), v.market),
-            };
-            *live.entry(place).or_default() += 1;
-        }
-        for place in track.undetected.values() {
-            *live.entry(place.clone()).or_default() += 1;
         }
         live
+    }
+
+    /// A ledger device the controller still counts but that is physically gone: its
+    /// notification is pending, so the controller's view is not settled yet.
+    fn unsettled(&self, ctx: &dyn Ctx, role: Role) -> bool {
+        let track = &self.roles[&role];
+        track.roster.keys().any(|&id| !track.gone.contains(&id) && !available(ctx, id))
+    }
+
+    /// The device is going, as reported to the controller.
+    fn mark_gone(&mut self, ctx: &dyn Ctx, role: Role, inst: InstanceId) {
+        let t = self.track(ctx, role);
+        if !t.roster.contains_key(&inst) {
+            if let Some(v) = ctx.instance(inst) {
+                t.roster.insert(inst, (v.slot.pool.zone.clone(), v.market));
+            }
+        }
+        t.gone.insert(inst);
     }
 
     /// Launch owned standbys until every planned (zone, market) group's live devices (booting
@@ -128,7 +163,8 @@ impl PpSpotServe {
     fn ensure_standbys(&mut self, ctx: &mut dyn Ctx, role: Role) {
         self.track(ctx, role);
         let Some(proto) = ctx.pp_role_replicas(role).into_iter().next() else { return };
-        let live = self.live_by_group(ctx, role);
+        let live = self.live_by_group(role);
+        let now = ctx.now();
         let track = self.roles.get_mut(&role).unwrap();
         let deficits: Vec<(Place, usize)> = track
             .planned
@@ -136,7 +172,13 @@ impl PpSpotServe {
             .map(|(g, &n)| (g.clone(), n.saturating_sub(live.get(g).copied().unwrap_or(0))))
             .filter(|d| d.1 > 0)
             .collect();
-        'groups: for (place, mut deficit) in deficits {
+        // Every group with a deficit is tried; a refused group waits for its own retry deadline
+        // and never blocks another group (review r3, N6).
+        for (place, mut deficit) in deficits {
+            if track.retry_at.get(&place).is_some_and(|&at| at > now) {
+                continue;
+            }
+            track.retry_at.remove(&place);
             while deficit > 0 {
                 let req = LaunchRequest {
                     role,
@@ -149,19 +191,23 @@ impl PpSpotServe {
                 match ctx.launch(req) {
                     LaunchOutcome::Launched(s) | LaunchOutcome::Scheduled { id: s, .. } => {
                         track.standbys.insert(s, place.clone());
+                        track.roster.insert(s, place.clone());
                         self.owner.insert(s, role);
                         deficit -= 1;
                     }
                     LaunchOutcome::Unavailable { until } => {
-                        if !track.retry_armed {
-                            track.retry_armed = true;
-                            let now = ctx.now();
-                            let at = if until.is_finite() && until > now { until } else { now + RETRY_S };
-                            ctx.set_timer(at, TAG_BASE | role_tag(role));
-                        }
-                        break 'groups;
+                        let at = if until.is_finite() && until > now { until } else { now + RETRY_S };
+                        track.retry_at.insert(place.clone(), at);
+                        break;
                     }
                 }
+            }
+        }
+        // One role timer at the earliest outstanding group deadline.
+        if let Some(&first) = track.retry_at.values().min_by(|a, b| a.total_cmp(b)) {
+            if track.timer_at.is_none_or(|t| first < t) {
+                track.timer_at = Some(first);
+                ctx.set_timer(first, TAG_BASE | role_tag(role));
             }
         }
     }
@@ -183,13 +229,10 @@ impl PpSpotServe {
         self.roles[&role].planned.iter().all(|(g, &n)| serving.get(g).copied().unwrap_or(0) >= n)
     }
 
-    /// Whether `inst` is placed: a target of the role's transaction in flight, or in one of its
-    /// executions the controller has not seen stop (a member or reserved slot).
+    /// Whether `inst` is placed in one of the role's executions the controller has not seen
+    /// stop (a member or reserved slot).
     fn in_execution(&self, ctx: &dyn Ctx, role: Role, inst: InstanceId) -> bool {
         let track = self.roles.get(&role);
-        if ctx.pp_transaction(role).is_some() && track.is_some_and(|t| t.targets.contains(&inst)) {
-            return true;
-        }
         ctx.pp_role_replicas(role).iter().any(|v| {
             let key = ExecutionKey { replica: v.view.id, generation: v.view.generation };
             (v.view.state != ReplicaState::Orphaned || track.is_some_and(|t| !t.known.contains(&key)))
@@ -209,6 +252,10 @@ impl PpSpotServe {
         }
         let Some(epoch) = ctx.pp_role_epoch(role) else { return };
         self.track(ctx, role);
+        // A loss whose notification is pending: plan on a settled view only (N4).
+        if self.unsettled(ctx, role) {
+            return;
+        }
         let views = ctx.pp_role_replicas(role);
         let known = &self.roles[&role].known;
         let mut serving = 0;
@@ -239,10 +286,12 @@ impl PpSpotServe {
         let layouts = ctx.pp_layouts(role);
         let stages: BTreeMap<_, _> =
             layouts.iter().map(|&(l, _)| (l, ctx.pp_layout_stages(role, l))).collect();
-        let devices: Vec<Device> = ctx
-            .instances()
-            .into_iter()
-            .filter(|v| v.slot.key_ns.role() == role && booted(ctx, v.id))
+        let track = &self.roles[&role];
+        let devices: Vec<Device> = track
+            .roster
+            .keys()
+            .filter(|id| !track.gone.contains(id) && booted(ctx, **id))
+            .filter_map(|&id| ctx.instance(id))
             .map(|v| Device {
                 id: v.id,
                 zone: v.slot.pool.zone.clone(),
@@ -292,8 +341,6 @@ impl PpSpotServe {
                 slots: r.devices.iter().map(|&d| SlotTarget::Use(d)).collect(),
             })
             .collect();
-        self.roles.get_mut(&role).unwrap().targets =
-            choice.replicas.iter().flat_map(|r| r.devices.iter().copied()).collect();
         let _ = ctx.reconfigure_pp(PpPlan {
             role,
             scope: PlanScope::RoleWide { expected: epoch, retire: choice.retire.clone() },
@@ -353,7 +400,7 @@ impl RecoveryPolicy for PpSpotServe {
             self.legacy.on_notice(ctx, inst, deadline);
             return;
         };
-        self.track(ctx, role);
+        self.mark_gone(ctx, role, inst);
         // The driver drains the noticed member's replica; with `replace_at = "notice"` its
         // replacement boots meanwhile (a noticed device no longer counts as live). An idle owned
         // standby's notice is replaced at once; one placed in an execution is a member.
@@ -366,25 +413,16 @@ impl RecoveryPolicy for PpSpotServe {
         }
     }
 
-    /// A physical kill. An idle device (an unplaced owned standby, or a fleet device no plan
-    /// uses) is replaced now: no execution detects it. A placed device's loss waits for its
-    /// execution's detection (review fix); with zero lead it counts as live until then.
+    /// The controller's kill notification (the driver delivers a zero-lead kill's at its
+    /// detection, before the execution's `on_pp_failure`): the device leaves the ledger and its
+    /// group's deficit is replenished, whether it was placed or idle (N4).
     fn on_kill(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, failures: &[RequestId], lead_zero: bool) {
         let Some(role) = role_of(ctx, inst) else {
             self.legacy.on_kill(ctx, inst, failures, lead_zero);
             return;
         };
-        self.track(ctx, role);
-        let placed = self.in_execution(ctx, role, inst);
-        if placed && lead_zero && !self.roles[&role].detected.contains(&inst) {
-            let place = self.roles[&role].standbys.get(&inst).cloned().or_else(|| {
-                ctx.instance(inst).map(|v| (v.slot.pool.zone.clone(), v.market))
-            });
-            if let Some(place) = place {
-                self.roles.get_mut(&role).unwrap().undetected.insert(inst, place);
-            }
-        }
-        self.lost(ctx, inst, !placed);
+        self.mark_gone(ctx, role, inst);
+        self.lost(ctx, inst, true);
     }
 
     fn on_timer(&mut self, ctx: &mut dyn Ctx, tag: u64) {
@@ -398,7 +436,7 @@ impl RecoveryPolicy for PpSpotServe {
             _ => Role::Decode,
         };
         if let Some(t) = self.roles.get_mut(&role) {
-            t.retry_armed = false;
+            t.timer_at = None;
         }
         self.ensure_standbys(ctx, role);
         self.evaluate(ctx, role);
@@ -422,12 +460,6 @@ impl RecoveryPolicy for PpSpotServe {
         }
         if let Some(key) = failure.failed_execution {
             track.known.insert(key);
-        }
-        if let PpFailureCause::PhysicalLoss { victims, .. } = &failure.cause {
-            for v in victims {
-                track.undetected.remove(&v.instance);
-                track.detected.insert(v.instance);
-            }
         }
         // Retirements by a transaction (its cutover, or an abort) need no new standbys; an abort
         // leaves no transaction behind, so plan again.
@@ -461,6 +493,7 @@ impl RecoveryPolicy for PpSpotServe {
             for s in std::mem::take(&mut track.standbys).into_keys() {
                 self.owner.remove(&s);
                 if !members.contains(&s) && available(ctx, s) {
+                    track.gone.insert(s);
                     ctx.terminate(s);
                 }
             }
