@@ -134,4 +134,16 @@ PP_STAGE = [
     ("qwen3-235b-a22b-fp8", "l40s", "vllm", 4, 4, "survey"),
     ("qwen3.5-397b-a17b", "l40s", "vllm", 1, 1, "survey"),
     ("deepseek-v4-flash-fp8", "rtx_pro_6000_server", "vllm", 1, 1, "survey"),
+    # Multi-GPU PP shapes, one 8-GPU stage per instance at TP = 8 (docs/design/pp-big-models.md):
+    # Llama-3.1-405B BF16 on p5 / g6e.48xlarge / g7e.48xlarge, its FP8-dynamic sensitivity on
+    # g6e.48xlarge (p5 TP8 FP8 has a usable legacy tuple), and Qwen3-235B-A22B BF16 with
+    # stage-local EP = TP = 8 (pp.md §4) and EP disabled (EP = 1) on p5 / g6e.48xlarge.
+    ("llama3.1-405b", "h100_sxm", "vllm", 8, 1, "pp_big"),
+    ("llama3.1-405b", "l40s", "vllm", 8, 1, "pp_big"),
+    ("llama3.1-405b", "rtx_pro_6000_server", "vllm", 8, 1, "pp_big"),
+    ("llama3.1-405b-fp8", "l40s", "vllm", 8, 1, "pp_big"),
+    ("qwen3-235b-a22b", "h100_sxm", "vllm", 8, 8, "pp_big"),
+    ("qwen3-235b-a22b", "h100_sxm", "vllm", 8, 1, "pp_big"),
+    ("qwen3-235b-a22b", "l40s", "vllm", 8, 8, "pp_big"),
+    ("qwen3-235b-a22b", "l40s", "vllm", 8, 1, "pp_big"),
 ]

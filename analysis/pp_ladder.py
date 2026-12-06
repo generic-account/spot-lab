@@ -20,6 +20,17 @@ T < E, as in the engine. Equal: τ_s = T/P. A run whose manifest has no PP timin
   t + d + pending + boot + W_s / r_load + pp_restart_s (`expected_downtime_s`), where W_s is the
   replacement's stage weight bytes and r_load = min(per-client, single-flow × streams, deser, NIC).
 
+* **Big models / multi-GPU stages** (`big`, docs/design/pp-big-models.md). The same closed forms
+  per run, with the AISim table picked by the run's engine spec (``--tables`` index) and the hop
+  taken from the run's manifest and the catalog as spotlab-run prices it: x = λ + rows_tx ×
+  wire_bytes_per_row / r, rows_tx = the padded CUDA-graph descriptor (`transmitted_rows`), r =
+  min(NIC side cap: sustained NIC total ∧ the hop protocol's sub-cap (EFA RDMA where the catalog
+  has one, else IP), flow cap = per-stream × streams × TP) × transport efficiency. At TP > 1 each
+  rank sends its 1/TP slice on its own NCCL pair: the flow cap scales with TP and
+  wire_bytes_per_row sums the slices (pp.md §3.2, §3.3 A6). The receive-side TP all-gather is
+  zero-time (pp.md §3.2, labeled). MoE stages need nothing extra: T(b) is AISim's at the
+  stage-local EP.
+
 Each ``check_*`` returns a dict with ``pass`` (bool), the observed and predicted values, the
 tolerance and ``timing_label``; the CLI exits 1 when any check fails. Inputs are the frames of
 the existing readers (`analysis.outputs`), and the AISim step-time table written by
@@ -407,6 +418,130 @@ def step4(kill_runs, t_kill: float = 610.0, tb: Optional[dict] = None) -> List[d
     return out
 
 
+# ------------------------------------------------------------------------------ big models (TP > 1, MoE)
+def transmitted_rows(mode: Optional[str], sizes: Sequence[int], rows: int) -> int:
+    """Rows a stage sends for ``rows`` scheduled tokens (Rust `config::pipeline::transmitted_rows`):
+    the smallest capture size >= rows on a CUDA-graph hit, the scheduled rows when eager (graphs
+    off, or more rows than the largest capture size)."""
+    if not mode or str(mode).lower() == "none":
+        return int(rows)
+    return int(next((int(s) for s in sizes if int(s) >= rows), int(rows)))
+
+
+def nic_side_gbps(t: dict, protocol: Optional[str]) -> float:
+    """One NIC side's capacity for a PP hop: the sustained NIC total (the burst baseline when the
+    catalog has a burst schedule: initial fleets start past the burst window) and, when the hop
+    runs on a protocol with a catalog sub-cap, that sub-cap."""
+    total = float(t.get("nic_total_gbps", math.inf))
+    b = t.get("burst") or {}
+    if "baseline_gbps" in b:
+        total = min(total, float(b["baseline_gbps"]))
+    cap = (t.get("nic_protocol_cap_gbps") or {}).get(protocol) if protocol else None
+    return min(total, float(cap)) if cap is not None else total
+
+
+def manifest_hop(manifest: Optional[dict], role: str = "aggregated") -> Optional[dict]:
+    """The PP timing spotlab-run resolved for ``role`` (manifest ``components.engine[].pp.timing``)."""
+    for e in ((manifest or {}).get("components") or {}).get("engine") or []:
+        if e.get("role") == role and (e.get("pp") or {}).get("timing"):
+            return e["pp"]["timing"]
+    return None
+
+
+def hop_model(cfg: dict, manifest: Optional[dict], t: dict, role: str = "aggregated") -> dict:
+    """Hop parameters of one PP role: latency, wire bytes per row and CUDA-graph padding from the
+    manifest; rate = min(NIC side cap × transport efficiency, the manifest's flow cap, which
+    already carries the efficiency)."""
+    tm = manifest_hop(manifest, role)
+    if tm is None:
+        raise ValueError("run manifest has no PP timing for role " + role)
+    eff = float((cfg.get("network") or {}).get("transport_efficiency", 1.0))
+    nic = nic_side_gbps(t, tm.get("hop_protocol")) * 1e9 / 8.0 * eff
+    flow = tm.get("hop_flow_cap_bytes_per_s")
+    rate = min(nic, float(flow)) if flow is not None else nic
+    return {"latency_s": float(tm["hop_latency_s"]), "rate_Bps": rate, "nic_Bps": nic, "flow_cap_Bps": flow,
+            "wire_bytes_per_row": int(tm["wire_bytes_per_row"]), "graph_mode": tm.get("cudagraph_mode"),
+            "capture_sizes": [int(x) for x in tm.get("cudagraph_capture_sizes") or []],
+            "protocol": tm.get("hop_protocol"), "streams": tm.get("hop_streams")}
+
+
+def hop_x(h: dict, rows: float) -> float:
+    """One hop of ``rows`` scheduled tokens under `hop_model` ``h`` (rows rounded up, then padded)."""
+    n = transmitted_rows(h["graph_mode"], h["capture_sizes"], int(math.ceil(rows - 1e-9)))
+    return h["latency_s"] + n * h["wire_bytes_per_row"] / h["rate_Bps"]
+
+
+def load_tables(index_path) -> Dict[str, dict]:
+    """``{spec_sha16: pp_ladder.tb.v1 table}`` from an index JSON ``{"tables": {sha16: path}}``
+    (paths relative to the index)."""
+    ip = Path(index_path)
+    idx = json.loads(ip.read_text())
+    return {sha: load_tb(ip.parent / rel) for sha, rel in idx["tables"].items()}
+
+
+def _spec_sha16(cfg: dict) -> str:
+    return Path(str((cfg.get("engine") or {}).get("spec", ""))).stem[:16]
+
+
+def feasibility(cfg: dict, role: str = "aggregated") -> dict:
+    """Per-rank memory and KV capacity of a PP run config (``[roles.<role>.pp]``, which spotlab-run
+    recomputes and must match at load)."""
+    pp = cfg["roles"][role]["pp"]
+    ex = pp["expect"]
+    bs = int(((cfg.get("engine") or {}).get("scheduler") or {}).get("block_size", 16))
+    return {"stage_layers": list(pp["stage_layers"]), "hbm_bytes_per_gpu": int(pp["hbm_bytes"]),
+            "gpu_memory_utilization": float(pp["gpu_memory_utilization"]),
+            "weight_gb_per_rank": [round(w / 1e9, 3) for w in ex["weight_bytes_per_rank"]],
+            "kv_heads_per_rank": int(ex["kv_heads_per_rank"]), "kv_head_copies": int(ex["kv_head_copies"]),
+            "kv_blocks": int(ex["kv_blocks"]), "kv_tokens": int(ex["kv_blocks"]) * bs}
+
+
+def _big_inputs(row, tables: Dict[str, dict]) -> dict:
+    cfg = _cfg(row.run_dir)
+    cand = cfg["candidate"]["aggregated"]
+    t = _provider_type(cfg, cand["instance_type"])
+    manifest = read_manifest(row.run_dir)
+    sha = _spec_sha16(cfg)
+    if sha not in tables:
+        raise KeyError(f"run {row.run_id}: no T(b) table for engine spec {sha} (see the --tables index)")
+    P = int(cand.get("pp", 1))
+    variant = (cfg.get("candidate") or {}).get("variant")
+    return {"cfg": cfg, "manifest": manifest, "tb": tables[sha], "spec": sha, "type": t, "P": P,
+            "shape": f"{cand['instance_type']} TP{cand['tp']} EP{cand.get('ep', 1)} PP{P}" + (f" {variant}" if variant else ""),
+            "hop": hop_model(cfg, manifest, t) if P > 1 else None, "label": timing_label(cfg, manifest)}
+
+
+def big(lone_runs, sat_runs, tables: Dict[str, dict], n_in: int = 1024, lone_ctx: float = 1088.0,
+        sat_ctx: float = SAT_CTX) -> List[dict]:
+    """Lone and saturated checks of each big-model PP run (one replica, failure-free), labeled by
+    shape, with the run's feasibility figures (`feasibility`)."""
+    from . import outputs as O
+
+    def rows(dirs):
+        dirs = [dirs] if isinstance(dirs, (str, Path)) else list(dirs or [])
+        return [r for d in dirs for r in _runs(d).itertuples()]
+
+    out = []
+    for row in rows(lone_runs):
+        I = _big_inputs(row, tables)
+        P, h, tb = I["P"], I["hop"], I["tb"]
+        xp = hop_x(h, n_in) if h else 0.0
+        xd = hop_x(h, 1) if h else 0.0
+        pred = lone_closed_form(t_prefill_s(tb, n_in), t_decode_s(tb, 1, lone_ctx), P, xp, xd)
+        r = check_lone(O.load_requests(row.run_dir), pred, label=I["label"])
+        out.append(dict(r, run_id=row.run_id, shape=I["shape"], spec=I["spec"], P=P, x_prefill_s=xp,
+                        x_decode_s=xd, hop=h, feasibility=feasibility(I["cfg"])))
+    for row in rows(sat_runs):
+        I = _big_inputs(row, tables)
+        P, h = I["P"], I["hop"]
+        split = run_split(I["manifest"]) if P > 1 else None
+        r = check_saturated(O.load_timeseries(row.run_dir, "replica"), I["tb"], P, ctx=sat_ctx, split=split,
+                            hop=(lambda b, h=h: hop_x(h, b)) if h else None, label=I["label"])
+        out.append(dict(r, run_id=row.run_id, shape=I["shape"], spec=I["spec"], P=P,
+                        stage_split="per_stage" if split else "equal", feasibility=feasibility(I["cfg"])))
+    return out
+
+
 def main(argv: Optional[Iterable[str]] = None) -> int:
     import argparse
 
@@ -421,6 +556,10 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     p.add_argument("--kill", required=True, help="runs dir of l4_llama70b_pp5_kill")
     p.add_argument("--t-kill", type=float, default=610.0)
     p.add_argument("--tb", default=None, help="pp_ladder.tb.v1 JSON for the 70B tuple (in-flight set)")
+    p = sub.add_parser("big", help="big-model / multi-GPU-stage PP shapes (docs/design/pp-big-models.md)")
+    p.add_argument("--lone", nargs="*", default=[], help="runs dirs of the *_lone specs (any number of shapes)")
+    p.add_argument("--sat", nargs="*", default=[], help="runs dirs of the *_sat specs")
+    p.add_argument("--tables", required=True, help="index JSON {tables: {spec_sha16: tb.json}} (experiments/pp_big)")
     p = sub.add_parser("step1")
     p.add_argument("--legacy", required=True, help="spotlab-run output dir of the legacy TP1 run")
     p.add_argument("--pp1", required=True, help="output dir of the same config with multi_instance = \"pp\"")
@@ -430,6 +569,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
 
         cost = lambda d: float(json.loads((Path(d) / "summary.json").read_text())["bill"]["total"])  # noqa: E731
         res = [check_identity(O.load_requests(a.legacy), O.load_requests(a.pp1), cost(a.legacy), cost(a.pp1))]
+    elif a.step == "big":
+        res = big(a.lone, a.sat, load_tables(a.tables))
     elif a.step == "step4":
         res = step4(a.kill, a.t_kill, load_tb(a.tb) if a.tb else None)
     else:
