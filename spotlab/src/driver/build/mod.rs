@@ -183,6 +183,9 @@ fn build_driver_with(
     let mut pp_stage_layers: Vec<Option<Vec<u32>>> = Vec::new();
     // SPOTLAB: PP recovery. Prevalidated narrower layouts per role (shrink policy only).
     let mut pp_variants: Vec<Vec<inference_lab::simulation::PpVariant>> = Vec::new();
+    // SPOTLAB: PP package 4 (review r3). Decoder layers per stage of each of those
+    // narrower layouts, per role: a worker restarted smaller hands off by its own.
+    let mut pp_variant_layers: Vec<Vec<Vec<u32>>> = Vec::new();
     let eff = cfg.network.transport_efficiency;
     if !(eff > 0.0 && eff <= 1.0) {
         return Err(format!("network.transport_efficiency {eff} must lie in (0, 1]"));
@@ -353,6 +356,9 @@ fn build_driver_with(
             }
             engines.last_mut().expect("this role's engine entry")["pp"] = info;
             pp_timings.push(Some(timing));
+            pp_variant_layers.push(shrinks.iter().map(|(l, _, _)| {
+                l.stages.iter().map(|s| s.end_layer - s.first_layer).collect()
+            }).collect());
             pp_variants.push(shrinks.iter().map(|(l, t, _)| inference_lab::simulation::PpVariant {
                 stages: l.stages.len() as u32,
                 kv_cache_capacity: l.kv_cache_capacity,
@@ -362,6 +368,7 @@ fn build_driver_with(
         } else {
             pp_timings.push(None);
             pp_variants.push(Vec::new());
+            pp_variant_layers.push(Vec::new());
             None
         };
         let pp = if cfg.role_uses_pp(rc) {
@@ -487,6 +494,11 @@ fn build_driver_with(
         for (k, layers) in pp_stage_layers.iter().enumerate() {
             if let Some(layers) = layers {
                 engine.set_pool_kv_layers(k, layers.clone())?;
+                // Review r3: then each narrower layout of more than one stage
+                // (width 1 owns every layer on its one member).
+                for v in pp_variant_layers[k].iter().filter(|v| v.len() > 1) {
+                    engine.set_pool_kv_layers(k, v.clone())?;
+                }
             }
         }
     }
@@ -644,6 +656,10 @@ fn build_driver_with(
     if connector == inference_lab::simulation::HandoffConnector::Nixl {
         handoff.info["connector"] = json!(connector.name());
         handoff.info["kv_layers"] = json!(pp_stage_layers);
+        // Review r3: only with shrink variants, so other manifests are unchanged.
+        if pp_variant_layers.iter().any(|v| !v.is_empty()) {
+            handoff.info["kv_layer_variants"] = json!(pp_variant_layers);
+        }
     }
     let info = BuildInfo {
         rep_seed: seed,

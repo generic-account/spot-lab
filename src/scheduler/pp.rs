@@ -175,11 +175,16 @@ impl Scheduler {
     /// Async V2: vLLM `check_stop` (sched/utils.py:114-118) also ends a
     /// request once prompt + output reaches `max_model_len` (LENGTH_CAPPED):
     /// its target becomes the tokens it has.
+    /// Review r3: a NIXL prefill call (`pd_base`) is not stopped here: its
+    /// one internal token is its whole budget (vLLM `max_tokens = 1`) and it
+    /// hands off either way; the client's target stays for the decoder,
+    /// which applies its own length limit.
     fn pp_length_stop(config: &SchedulerConfig, r: &mut Request) {
         if config
             .max_model_len
             .is_some_and(|m| r.num_prompt_tokens + r.num_output_tokens >= m)
             && !r.is_finished()
+            && r.pd_base.is_none()
         {
             r.target_output_tokens = r.num_output_tokens;
         }
@@ -281,9 +286,15 @@ impl Scheduler {
             .config
             .max_model_len
             .map_or(u64::MAX, |m| u64::from(m.saturating_sub(r.num_prompt_tokens)));
-        match self.config.pipeline.async_stop() {
+        let cap = match self.config.pipeline.async_stop() {
             AsyncStop::MaxTokens => room.min(u64::from(r.max_output_tokens)),
             AsyncStop::Eos => room,
+        };
+        // Review r3: a NIXL prefill call samples one internal token (vLLM's
+        // P/D proxy sends `max_tokens = 1`): its cap is its outputs + 1.
+        match r.pd_base {
+            Some(b) => cap.min(u64::from(b) + 1),
+            None => cap,
         }
     }
 
@@ -313,10 +324,17 @@ impl Scheduler {
         let samples = r.num_computed_tokens + tokens >= Self::known_tokens(r) + self.pp_async_req(r).placeholders;
         // A8 need-sampled mask (vLLM pp_utils.py:38-52): a final prefill row
         // whose one token reaches the length cap is not read back.
+        // Review r3: a NIXL prefill call's sampling row is its last known
+        // token (its prompt in vLLM, client outputs included), whose one
+        // token is its cap's last.
+        let last_row = match r.pd_base {
+            Some(_) => Self::known_tokens(r),
+            None => r.prefill_len(),
+        };
         let needed = samples
             && !(self.pp_is_async()
-                && prefill
-                && u64::from(r.prefill_len()) + 1
+                && (prefill || r.pd_base.is_some())
+                && u64::from(last_row) + 1
                     >= u64::from(r.num_prompt_tokens).saturating_add(self.pp_async_cap(r)));
         PpEntry {
             epoch: self.pp_epoch(r),
@@ -659,7 +677,15 @@ impl Scheduler {
                 && !r.is_finished()
                 && self.pp_inflight(r) == 0
             {
-                handed.push(self.running.remove(i));
+                let r = self.running.remove(i);
+                // Review r3: it leaves this scheduler, as a finish does: its
+                // async state goes and (async V2) its id rides the next
+                // schedule's cleanup.
+                if let Some(pp) = self.pp.as_mut() {
+                    pp.asynch.remove(&key(&r));
+                }
+                self.pp_mark_freed();
+                handed.push(r);
             } else {
                 i += 1;
             }
@@ -744,6 +770,45 @@ mod tests {
             },
             blocks,
         )
+    }
+
+    /// Review r3 (semantic merge, item 2): an async V2 NIXL prefill call
+    /// (`pd_base`) has a budget of its one internal token. Its final prompt
+    /// row is not a needed sampler, its placeholder never schedules an extra
+    /// row (step 3 would decode position 20 under the client's budget), and
+    /// its hand-off drops its async state and queues the cleanup step.
+    #[test]
+    fn async_v2_nixl_prefill_samples_once_and_hands_off_clean() {
+        let mut s = async_scheduler(None, 1000, 64);
+        let mut a = req("a", 20, 5);
+        a.pd_base = Some(0);
+        s.add_request(a);
+        let b1 = form_submit(&mut s, 0.0);
+        assert_eq!(shape(&b1), vec![("a", 0, 20)]);
+        assert!(b1[0].samples && !b1[0].needed);
+        assert!(form_submit(&mut s, 0.0).is_empty()); // step 2: gated
+        assert!(form_submit(&mut s, 0.0).is_empty(), "no extra row before the hand-off");
+        s.retire_pp_batch(&b1, 1.0);
+        let done = s.take_pp_prefill_complete();
+        assert_eq!(done.len(), 1);
+        assert_eq!((done[0].num_output_tokens, done[0].target_output_tokens), (1, 5));
+        assert!(s.pp.as_ref().unwrap().asynch.is_empty(), "async state dropped");
+        assert!(s.pp_has_requests(), "its id rides a cleanup step");
+    }
+
+    /// Review r3: the internal sample reaching `max_model_len` does not
+    /// overwrite the client's target (the decoder owns the length limit).
+    #[test]
+    fn async_v2_nixl_prefill_at_max_model_len_keeps_the_client_target() {
+        let mut s = async_mml(None, 1000, 64, 16);
+        let mut a = req("a", 15, 3);
+        a.pd_base = Some(0);
+        s.add_request(a);
+        let b1 = form_submit(&mut s, 0.0);
+        s.retire_pp_batch(&b1, 1.0);
+        let done = s.take_pp_prefill_complete();
+        assert_eq!(done.len(), 1);
+        assert_eq!((done[0].num_output_tokens, done[0].target_output_tokens), (1, 3));
     }
 
     #[test]

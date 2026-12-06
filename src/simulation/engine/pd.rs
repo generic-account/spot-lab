@@ -53,16 +53,20 @@ impl HandoffConnector {
 #[derive(Debug, Default)]
 pub(crate) struct PdState {
     /// Decoder layers per member (stage order) of each configured PP pool's
-    /// workers ([`Engine::set_pool_kv_layers`]).
-    kv_layers: HashMap<PoolId, Vec<u32>>,
+    /// workers, one layout per width: the configured one first, then any
+    /// shrink variant's ([`Engine::set_pool_kv_layers`]).
+    kv_layers: HashMap<PoolId, Vec<Vec<u32>>>,
 }
 
 impl Engine {
-    /// SPOTLAB: PP package 4. Declare that every worker of PP `pool` owns
-    /// `layers[s]` decoder layers on its member `s` (stage order, vLLM
-    /// `get_pp_indices`): KV transfers to and from it are split by layer
-    /// ownership, one leg per member pair. The pool must be configured with
-    /// `layers.len()` stages.
+    /// SPOTLAB: PP package 4. Declare that a worker of PP `pool` running
+    /// `layers.len()` stages owns `layers[s]` decoder layers on its member
+    /// `s` (stage order, vLLM `get_pp_indices`): KV transfers to and from it
+    /// are split by layer ownership, one leg per member pair. Call it first
+    /// with the configured width, then (review r3, PP recovery) once per
+    /// prevalidated narrower variant of more than one stage; a width-1
+    /// variant owns every layer on its one member. Each layout covers the
+    /// same layers.
     pub fn set_pool_kv_layers(&mut self, pool: PoolId, layers: Vec<u32>) -> Result<(), String> {
         let spec = &self
             .topology
@@ -70,15 +74,36 @@ impl Engine {
             .get(pool)
             .ok_or_else(|| format!("no pool {pool}"))?
             .spec;
-        if spec.pp != Some(layers.len() as u32) || layers.len() < 2 || layers.contains(&0) {
+        let width = layers.len() as u32;
+        let known = self.pd.kv_layers.get(&pool);
+        let width_ok = match known {
+            None => spec.pp == Some(width),
+            Some(_) => spec.pp_variants.iter().any(|v| v.stages == width),
+        };
+        if !width_ok || layers.len() < 2 || layers.contains(&0) {
             return Err(format!(
                 "pool {pool}: KV layer ownership {layers:?} needs one positive count per stage of a \
-                 configured PP pool with more than one stage (configured {:?})",
+                 configured PP pool with more than one stage, the configured width first and then \
+                 its variants' (configured {:?})",
                 spec.pp
             ));
         }
-        self.pd.kv_layers.insert(pool, layers);
+        if let Some(set) = known {
+            let total = set[0].iter().sum::<u32>();
+            if layers.iter().sum::<u32>() != total || set.iter().any(|l| l.len() == layers.len()) {
+                return Err(format!(
+                    "pool {pool}: variant KV layers {layers:?} must cover the same {total} layers once per width"
+                ));
+            }
+        }
+        self.pd.kv_layers.entry(pool).or_default().push(layers);
         Ok(())
+    }
+
+    /// SPOTLAB: PP package 4 (review r3). The registered layer layouts of
+    /// `pool`, configured width first.
+    pub fn pool_kv_layers(&self, pool: PoolId) -> Option<&[Vec<u32>]> {
+        self.pd.kv_layers.get(&pool).map(Vec::as_slice)
     }
 
     /// SPOTLAB: PP package 4. The connector the prefill → decode hand-offs
@@ -94,17 +119,26 @@ impl Engine {
         }
     }
 
-    /// Layer ownership of a transfer from a `from` pool worker to a `to`
-    /// pool worker: `None` when neither is a layered PP pool (the legacy
-    /// single-flow route), else per-member layers, a one-member side owning
-    /// them all.
-    pub(super) fn kv_transfer_layers(&self, from: PoolId, to: PoolId) -> Option<(Vec<u32>, Vec<u32>)> {
-        let (a, b) = (self.pd.kv_layers.get(&from), self.pd.kv_layers.get(&to));
-        let total = a.or(b)?.iter().sum::<u32>();
-        Some((
-            a.cloned().unwrap_or_else(|| vec![total]),
-            b.cloned().unwrap_or_else(|| vec![total]),
-        ))
+    /// Layer ownership of a transfer from graph worker `from` of pool
+    /// `from.0` to graph worker `to` of pool `to.0`: `None` when neither is
+    /// a layered PP pool (the legacy single-flow route), else per-member
+    /// layers. Review r3: each side's layout is its worker's actual width
+    /// (members in the graph), so a worker restarted smaller on survivors
+    /// uses its variant's layers; a one-member side owns them all.
+    pub(super) fn kv_transfer_layers(
+        &self,
+        (fp, from): (PoolId, usize),
+        (tp, to): (PoolId, usize),
+    ) -> Option<(Vec<u32>, Vec<u32>)> {
+        let (a, b) = (self.pd.kv_layers.get(&fp), self.pd.kv_layers.get(&tp));
+        let total = a.or(b)?[0].iter().sum::<u32>();
+        let g = self.topology.memory.lock().unwrap();
+        let pick = |set: Option<&Vec<Vec<u32>>>, w: usize| -> Vec<u32> {
+            let n = g.kv_member_count(w);
+            set.and_then(|s| s.iter().find(|l| l.len() == n).cloned())
+                .unwrap_or_else(|| if n <= 1 { vec![total] } else { a.or(b).unwrap()[0].clone() })
+        };
+        Some((pick(a, from), pick(b, to)))
     }
 
     /// Start hand-off `id` of `bytes` from `(sp, from)` to `(decode, to)` on
@@ -118,7 +152,7 @@ impl Engine {
         bytes: u64,
         now: f64,
     ) -> Result<bool, String> {
-        let Some((from_layers, to_layers)) = self.kv_transfer_layers(sp, decode) else {
+        let Some((from_layers, to_layers)) = self.kv_transfer_layers((sp, from), (decode, to)) else {
             return Ok(false);
         };
         let spec = KvTransferSpec {
@@ -140,7 +174,9 @@ impl Engine {
     pub fn handoff_estimate_s(&self, from: WorkerId, to: WorkerId, bytes: u64) -> Result<f64, String> {
         // Workers without a live slot keep the legacy single-flow estimate.
         let layers = match (self.topology.slot_of.get(&from), self.topology.slot_of.get(&to)) {
-            (Some(&(fp, _)), Some(&(tp, _))) => self.kv_transfer_layers(fp, tp),
+            (Some(&(fp, _)), Some(&(tp, _))) => {
+                self.kv_transfer_layers((fp, from.0 as usize), (tp, to.0 as usize))
+            }
             _ => None,
         };
         let g = self.topology.memory.lock().unwrap();
