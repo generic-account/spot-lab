@@ -495,13 +495,6 @@ impl Request {
             .unwrap_or(self.prompt_block_hashes[n])
     }
 
-    /// Forget the request's last pass, so nothing of it can be taken back later (its tokens
-    /// are settled). The one way code outside this file clears that state.
-    #[allow(dead_code)] // `engine/pd.rs` switches to it with the KV-transport work
-    pub(crate) fn clear_pass_state(&mut self) {
-        self.last_pass = None;
-    }
-
     /// The worker holding this request is gone at `now`, and its KV with
     /// it: the request holds nothing anywhere. A pass still running at
     /// `now` never finished, so the tokens it was producing are taken back
@@ -554,6 +547,7 @@ impl Request {
     /// Clear per-pass bookkeeping for writers outside this file (a NIXL
     /// landing in `pd.rs`). Convergence: the only pass state left is the old
     /// engine's `last_pass`; once that is deleted this is a no-op.
+    #[allow(dead_code)] // `engine/pd.rs` switches to it with the KV-transport work
     pub(crate) fn clear_pass_state(&mut self) {
         self.last_pass = None; // CONV-DELETE (body becomes empty)
     }
