@@ -10,6 +10,7 @@ pub mod env;
 pub mod input_id;
 pub mod error;
 pub mod keyhash;
+pub mod legacy;
 pub mod provider;
 pub mod traits;
 pub mod types;
@@ -28,4 +29,13 @@ pub use traits::{
     VictimModel,
 };
 pub use types::*;
+// Old names of renamed types, and the types only the legacy traits use, until the driver and
+// the policies move to the replica-keyed contract (docs/design/convergence.md §2). The legacy
+// `Ctx`, `RecoveryPolicy` and `ReplicaView` are NOT re-exported here: import them from
+// `spotlab_core::legacy`.
+pub use legacy::{
+    PpActionError, PpActionId, PpActionOutcome, PpFailure, PpFailureCause, PpPhysicalLoss,
+    PpPhysicalLossKind, PpPlan, PpReplicaView, PpRetirement, PpRoleTxnId, PpStageInfo,
+    PpStandbyAssignment,
+};
 pub use workload::{BlockPath, Release, SessionTrie};

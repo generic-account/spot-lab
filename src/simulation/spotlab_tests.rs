@@ -160,6 +160,7 @@ fn ids<'a>(reqs: impl IntoIterator<Item = &'a Request>) -> Vec<String> {
 fn p1_decode_kill_keeps_the_delivered_first_token() {
     let fresh = || {
         let mut e = disagg(1, 2, 1e10, 16);
+        e.set_handoff_connector(HandoffConnector::FirstTokenWithKv);
         e.submit(Request::new("a".into(), 0, 0.0, 512, 32));
         e
     };
@@ -207,6 +208,7 @@ fn p1_decode_kill_keeps_the_delivered_first_token() {
 #[test]
 fn p1_prefill_kill_mid_handoff_forgets_the_undelivered_first_token() {
     let mut e = disagg(2, 1, 5e8, 16);
+    e.set_handoff_connector(HandoffConnector::FirstTokenWithKv);
     e.submit(Request::new("a".into(), 0, 0.0, 512, 8));
     while e.handoffs_in_flight() == 0 {
         e.step().unwrap();
@@ -924,6 +926,7 @@ fn p11_a_rolled_back_pass_commits_nothing() {
 #[test]
 fn p11_first_token_commits_with_the_handoff() {
     let mut e = disagg(1, 1, 1e9, 16);
+    e.set_handoff_connector(HandoffConnector::FirstTokenWithKv);
     e.submit(Request::new("a".into(), 0, 0.0, 512, 16));
     let outcomes = run(&mut e);
     let done = completions(&outcomes);
@@ -1580,7 +1583,8 @@ fn p15_nic_handoff_is_capped_and_recorded() {
     assert_eq!(f.bytes, e.handoff_stats().bytes);
     let end = f.end.unwrap();
     assert!(close(end - f.start, f.bytes as f64 / 1e8), "{f:?}");
-    assert!(close(end, done[0].first_token_time));
+    assert!(close(end, done[0].handoff_done_time));
+    assert!(done[0].first_token_time > end, "default NIXL emits first token on decoder");
     assert!(e.handoff_flows_in_flight().is_empty());
 }
 
@@ -1982,6 +1986,7 @@ fn p16_lookahead_slots_are_held() {
 #[test]
 fn p16_pd_arrival_is_padded() {
     let mut e = disagg(1, 1, 1e12, 16);
+    e.set_handoff_connector(HandoffConnector::FirstTokenWithKv);
     let decode = e.topology.decode_pool().unwrap();
     e.enable_speculative_on(decode, spec_fixed(2, vec![1.0, 1.0]), 3, 2)
         .unwrap();

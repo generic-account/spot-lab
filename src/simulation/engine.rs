@@ -1381,8 +1381,8 @@ pub enum Placement<'a> {
     Node(usize),
     /// Ordered live nodes of a configured PP pool, one free stage each.
     MemberNodes(&'a [usize]),
-    /// Convergence §2(b): the replica's nodes in stage order. One node is [`Placement::Node`]
-    /// on a legacy pool and a one-member layout on a PP pool; more are member nodes.
+    /// The member nodes of one replica of any width `W = nodes.len() >= 1` (convergence.md
+    /// §2b): one node is [`Placement::Node`], two or more are [`Placement::MemberNodes`].
     Nodes(&'a [usize]),
 }
 
@@ -1807,18 +1807,22 @@ impl Engine {
             .ok_or_else(|| format!("pool {pool} has no NIC template"))?;
         let mut graph = self.topology.memory.lock().unwrap();
         if p.spec.pp.is_some() {
+            #[allow(deprecated)]
             return Ok(graph.reserve_pp_node(pool, nic));
         }
-        let node = graph.add_nic_node(nic);
+        let node = graph.reserve_node(pool, nic);
         self.reserved_nodes.insert(node, pool);
         Ok(node)
     }
 
-    /// End the physical instance on a PP node. The caller cancels incident
-    /// transfers and retires its worker first. The node ID and NIC accounting
-    /// remain available, and subsequent routes or capacity updates fail.
+    /// End the physical instance on `node`. The caller cancels incident
+    /// transfers and retires every worker on `node` first. The node ID and NIC
+    /// edges remain for read-only estimates while rejecting new placement,
+    /// routes, flow submission, and capacity updates.
     pub fn end_node(&mut self, node: usize) -> Result<(), String> {
-        self.topology.memory.lock().unwrap().end_pp_node(node)
+        self.topology.memory.lock().unwrap().end_node(node)?;
+        self.reserved_nodes.remove(&node);
+        Ok(())
     }
 
     /// Deprecated alias of [`Self::end_node`].
@@ -1873,7 +1877,7 @@ impl Engine {
                     1,
                 )?;
                 spec.install_pipe(&mut worker);
-                graph.attach_pp_worker(&spec.cluster, nodes);
+                graph.attach_worker(pool, &spec.cluster, nodes)?;
                 worker
             };
             return Ok(self.register_starting_workers(pool, vec![worker], None, ready_at));
@@ -1887,6 +1891,9 @@ impl Engine {
                 let ranks = p.spec.cluster.kv_ranks().max(1) as usize;
                 let per_node = p.spec.cluster.graph_workers_per_node();
                 let g = self.topology.memory.lock().unwrap();
+                if g.node_live(n) == Some(false) {
+                    return Err(format!("node {n} is dead"));
+                }
                 let on_node = |w: &Worker| g.node_of(w.global_id) == n;
                 let mine = p.live().filter(|w| on_node(w)).count();
                 let foreign = self
@@ -1969,7 +1976,7 @@ impl Engine {
         }
         let graph = self.topology.memory.lock().unwrap();
         if !graph.member_nodes(worker.0 as usize).is_some_and(|nodes| {
-            nodes.iter().all(|&node| graph.pp_node_live(node) == Some(true))
+            nodes.iter().all(|&node| graph.node_live(node) == Some(true))
         }) {
             return Err(format!("worker {worker} has a dead PP member"));
         }
@@ -4170,19 +4177,11 @@ impl Engine {
         self.handoff_stats.bytes += kv_bytes;
         self.handoff_stats.bytes_skipped += full_bytes - kv_bytes;
         let to = self.topology.pools[decode].worker(worker_idx).global_id;
-        // SPOTLAB: PP package 4. A PP prefill's stages each send their layers.
-        // Review r3: a submission error is fatal to the run; the decoder's
-        // hold goes first so no state outlives it.
-        let submitted = match self.pd_submit_handoff(&id, (sp, from), (decode, to), kv_bytes, prefill_done_at) {
-            Ok(true) => Ok(true),
-            Ok(false) => {
-                let mut g = self.topology.memory.lock().unwrap();
-                g.submit_handoff(&id, from, to, kv_bytes, prefill_done_at)
-                    .map(|_| g.handoff_via_nics(from, to))
-            }
-            Err(e) => Err(e),
-        };
-        let via_nics = match submitted {
+        // SPOTLAB: PP package 4 & convergence WP3. Every P/D hand-off goes
+        // through the unified KV transport (`submit_kv_transfer`). Review r3:
+        // a submission error is fatal to the run; the decoder's hold goes
+        // first so no state outlives it.
+        let via_nics = match self.pd_submit_handoff(&id, (sp, from), (decode, to), kv_bytes, prefill_done_at) {
             Ok(v) => v,
             Err(e) => {
                 self.release_handoff_pin(&id, worker_idx);
@@ -4840,15 +4839,15 @@ mod tests {
         assert_eq!(graph.pp_node_live(1), Some(false));
         assert_eq!(graph.next_node(), 3);
         assert_eq!(graph.nic(1).unwrap().tx.total, tx);
-        assert!(graph.estimate_flow(&Endpoint::Network, &Endpoint::Node(1), 1, None).is_err());
+        assert!(graph.estimate_flow(&Endpoint::Network, &Endpoint::Node(1), 1, None).unwrap().is_finite());
         assert!(graph.submit_external("dead-node", dead_node_path, 1, None, 0.0).is_err());
         assert!(graph.submit_external("stale-src", cached_src, 1, None, 0.0).is_err());
         assert!(graph.submit_external("stale-dst", cached_dst, 1, None, 0.0).is_err());
         graph.submit_external("survivor", survivor_path, 1, None, 0.0).unwrap();
         assert!(graph.submit_handoff("handoff", 0, 1, 1, 0.0).is_err());
         assert!(graph.submit_migration("migration", 0, 1, 1, 0.0, None, 0.0).is_err());
-        assert!(graph.estimate_handoff(0, 1, 1).is_err());
-        assert!(graph.estimate_migration(0, 1, 1, None, None).is_err());
+        assert!(graph.estimate_handoff(0, 1, 1).unwrap().is_finite());
+        assert!(graph.estimate_migration(0, 1, 1, None, None).unwrap().is_finite());
     }
 
     #[test]

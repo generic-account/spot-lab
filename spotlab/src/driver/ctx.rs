@@ -9,10 +9,10 @@ use inference_lab::kv_cache::Endpoint as IlEndpoint;
 use inference_lab::simulation::WorkerId;
 use serde_json::json;
 use spotlab_core::{
-    Ctx, Endpoint, InstanceId, InstanceView, KeyNs, LaunchDecision, LaunchKey, LaunchOutcome,
-    LaunchPurpose, LaunchRequest, Market, MigrationId, Phase, PolicyNote, PoolKey, ReplicaView,
-    RequestId, RequestProgress, Role, RunningView, Time, UnavailReason, WorkerRef,
+    Endpoint, InstanceId, InstanceView, KeyNs, LaunchDecision, LaunchKey, LaunchOutcome,
+    LaunchPurpose, LaunchRequest, Market, MigrationId, Phase, PolicyNote, PoolKey, RequestId, RequestProgress, Role, RunningView, Time, UnavailReason, WorkerRef,
 };
+use spotlab_core::legacy::{Ctx, ReplicaView};
 
 use spotlab_core::{
     PpActionError, PpActionId, PpPlan, PpReplicaView, PpStandbyAssignment,

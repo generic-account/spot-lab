@@ -12,10 +12,11 @@ use inference_lab::config::{
 use inference_lab::scheduler::SchedulingPolicy;
 use inference_lab::simulation::{Engine, Topology};
 use spotlab_core::{
-    BlockPath, Ctx, EventId, FailKind, FailedInfo, InstanceId, InstanceSlot, LifecycleState,
-    Market, Notice, NoticeModel, PoolEvent, PoolKey, ProviderSpec, RecoveryPolicy, Release,
+    BlockPath, EventId, FailKind, FailedInfo, InstanceId, InstanceSlot, LifecycleState,
+    Market, Notice, NoticeModel, PoolEvent, PoolKey, ProviderSpec, Release,
     RequestId, Role, Severity, Time, UnitId,
 };
+use spotlab_core::legacy::{Ctx, RecoveryPolicy};
 
 use super::buffer::Status;
 use super::config::{Lifecycle, SloConfig, TtftSlo};
@@ -1987,14 +1988,14 @@ fn ctx_flow_estimate_uses_the_memory_graph() {
     let mut d = driver(f, Box::new(Drain::default()));
     let ctx = ctx::DriverCtx::new(&mut d, None);
     let src = spotlab_core::Endpoint::External(WEIGHT_SOURCE.into());
-    let est = spotlab_core::Ctx::flow_estimate_s(
+    let est = spotlab_core::legacy::Ctx::flow_estimate_s(
         &ctx,
         10_000_000_000,
         &src,
         &spotlab_core::Endpoint::Instance(InstanceId(0)),
     );
     assert!(close(est.unwrap(), 2.0), "{est:?}");
-    let none = spotlab_core::Ctx::flow_estimate_s(
+    let none = spotlab_core::legacy::Ctx::flow_estimate_s(
         &ctx,
         1,
         &src,

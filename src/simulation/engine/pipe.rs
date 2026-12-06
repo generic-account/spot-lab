@@ -578,6 +578,11 @@ impl Engine {
         self.external_fence = t_ext;
     }
 
+    /// The fence last set by [`Self::set_external_fence`].
+    pub fn external_fence(&self) -> Option<f64> {
+        self.external_fence
+    }
+
     pub fn has_pending_starts(&self) -> bool {
         !self.pending_starts.is_empty()
     }
@@ -1702,7 +1707,7 @@ impl Engine {
             let g = self.topology.memory.lock().unwrap();
             let nodes = g.member_nodes(gid).ok_or_else(|| format!("PP worker {gid} has no member nodes"))?;
             let (from, to) = (nodes[boundary], nodes[boundary + 1]);
-            if g.pp_node_live(from) != Some(true) || g.pp_node_live(to) != Some(true) {
+            if g.node_live(from) != Some(true) || g.node_live(to) != Some(true) {
                 // The driver removes a worker with a dead member before any start.
                 return Ok(());
             }
