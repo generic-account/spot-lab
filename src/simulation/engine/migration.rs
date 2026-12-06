@@ -342,8 +342,8 @@ impl Engine {
         let key = (pool, self.topology.pools[pool].leader_of(slot));
         // SPOTLAB: PP package 4. A layer-sliced pool projects its copies as
         // groups of legs (one slot each, done at the last leg).
-        if let Some((layers, _)) = self.kv_transfer_layers(pool, pool) {
-            return self.project_kv_migration(key, src, dst, bytes, &layers);
+        if self.kv_transfer_layers((pool, src.0 as usize), (pool, dst.0 as usize)).is_some() {
+            return self.project_kv_migration(key, pool, src, dst, bytes);
         }
         let mut active = Vec::new();
         let mut pending = Vec::new();
@@ -387,7 +387,7 @@ impl Engine {
         cfg: MigrationConfig,
         now: f64,
     ) -> Result<(), String> {
-        let layers = self.kv_transfer_layers(pool, pool);
+        let layers = self.kv_transfer_layers((pool, src), (pool, dst));
         let mut g = self.topology.memory.lock().unwrap();
         g.advance(now);
         match layers {
@@ -420,10 +420,10 @@ impl Engine {
     fn project_kv_migration(
         &self,
         key: (PoolId, usize),
+        pool: PoolId,
         src: WorkerId,
         dst: WorkerId,
         bytes: u64,
-        layers: &[u32],
     ) -> Option<crate::kv_cache::Admitted> {
         use crate::kv_cache::{KvTransferKind, KvTransferSpec};
         let cfg = self.mig.cfg;
@@ -431,25 +431,33 @@ impl Engine {
             setup_s: cfg.setup_s,
             cap_bytes_per_s: cfg.flow_cap_bytes_per_s,
         };
-        let spec = |from: WorkerId, to: WorkerId, bytes: u64| KvTransferSpec {
-            from: from.0 as usize,
-            from_layers: layers,
-            to: to.0 as usize,
-            to_layers: layers,
-            bytes,
-            kind,
+        // Review r3: each copy's layers are its endpoints' actual layouts.
+        let plan = |from: WorkerId, to: WorkerId, bytes: u64| {
+            let (fl, tl) = self.kv_transfer_layers((pool, from.0 as usize), (pool, to.0 as usize))?;
+            Some((from, to, bytes, fl, tl))
         };
         let mut active = Vec::new();
-        let mut pending = Vec::new();
+        let mut planned = Vec::new();
         for id in self.mig.queues.get(&key).map(Vec::as_slice).unwrap_or(&[]) {
             let m = &self.mig.by_id[id];
             match &m.stage {
                 Stage::Phase1 { flow, .. } | Stage::Frozen { flow, .. } => active.push(flow.clone()),
                 Stage::Queued => {}
-                Stage::Phase1Done { .. } => pending.push(spec(m.src, m.dst, 0)),
+                Stage::Phase1Done { .. } => planned.push(plan(m.src, m.dst, 0)?),
             }
         }
-        pending.push(spec(src, dst, bytes));
+        planned.push(plan(src, dst, bytes)?);
+        let pending: Vec<KvTransferSpec<'_>> = planned
+            .iter()
+            .map(|(from, to, bytes, fl, tl)| KvTransferSpec {
+                from: from.0 as usize,
+                from_layers: fl,
+                to: to.0 as usize,
+                to_layers: tl,
+                bytes: *bytes,
+                kind,
+            })
+            .collect();
         let g = self.topology.memory.lock().unwrap();
         let out = g
             .project_kv_queue(
@@ -541,7 +549,8 @@ impl Engine {
         // SPOTLAB: PP package 4 (review). A layer-sliced copy needs a route
         // for every leg: refuse now rather than fail at the freeze, after
         // the request has left its source.
-        if let Some((fl, tl)) = self.kv_transfer_layers(pool, pool) {
+        let src_g = p.worker(src_slot).id().0 as usize;
+        if let Some((fl, tl)) = self.kv_transfer_layers((pool, src_g), (pool, dst.0 as usize)) {
             let cfg = self.mig.cfg;
             let spec = crate::kv_cache::KvTransferSpec {
                 from: p.worker(src_slot).id().0 as usize,

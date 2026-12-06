@@ -665,8 +665,11 @@ def test_pd_legs_share_the_decoder_ingress_max_min():
 
 def test_pd_prefix_skip_counts_resident_leading_blocks_only():
     """x1 shares x0's first two blocks (x0 landed at 8 s, before x1 starts): two of four blocks
-    move. x2 shares all of x0's: it sends nothing and lands at its start. y's leading block is
-    not resident, so it sends all five blocks (its partial last block included)."""
+    move. x2 shares all of x0's but still sends its last block (vLLM's local hit stops at
+    num_tokens − 1, block-aligned): from 10.1 its two 50-byte legs share the 50 B/s ingress with
+    x1's at 12.5 each and land at 14.1; x1's legs (47.5 left each) then run at 25 and land at 16.
+    y's leading block is not resident, so it sends all five blocks (its partial last block
+    included)."""
     from tools.pp_reference import pd as PD
     reqs = [{"id": "x0", "prompt": 64, "blocks": [1, 2, 3, 4]},
             {"id": "x1", "prompt": 64, "blocks": [1, 2, 7, 8]},
@@ -674,10 +677,10 @@ def test_pd_prefix_skip_counts_resident_leading_blocks_only():
             {"id": "y", "prompt": 70, "blocks": [9, 2, 3, 4, 5]}]
     retire = {"x0": 0.0, "x1": 10.0, "x2": 10.1, "y": 20.0}
     hs = {h.id: h for h in PD.run_pd(reqs, retire, 100, [1, 1], [2], 16, ["s0", "s1"], ["d"], 50.0, 50.0, None)}
-    assert [hs[k].bytes for k in ("x0", "x1", "x2", "y")] == [400, 200, 0, 500]
+    assert [hs[k].bytes for k in ("x0", "x1", "x2", "y")] == [400, 200, 100, 500]
     assert hs["x0"].land == pytest.approx(8.0)
-    assert hs["x2"].land == 10.1
-    assert hs["x1"].land == pytest.approx(14.0)
+    assert hs["x2"].land == pytest.approx(14.1)
+    assert hs["x1"].land == pytest.approx(16.0)
 
 # ---- async V2 runner (pp.md §3.3 A8, DECISIONS.md D32) ----------------------------------------
 def _async(stop="eos", P=4, **kw):

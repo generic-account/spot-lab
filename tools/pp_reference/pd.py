@@ -8,8 +8,9 @@ A PP prefill replica hands each finished prompt to a PP1 decoder over NIXL (vLLM
   ``floor(B·b/L) − floor(B·a/L)``, so legs sum to ``B`` exactly (the contract in
   docs/schemas.md).
 * **Prefix skip.** Blocks the decoder already holds when the hand-off starts are not sent:
-  ``B = (prompt blocks − resident prompt blocks) × KV bytes per block``. A hand-off of zero
-  bytes lands when it starts.
+  ``B = (prompt blocks − resident prompt blocks) × KV bytes per block``. As vLLM's local prefix
+  hit stops at ``num_tokens − 1``, block-aligned, at most ``(prompt − 1) // block_size`` leading
+  blocks are skipped: a fully resident block-aligned prompt still sends its last block.
 * **Network.** Legs are fluid flows. Each crosses its source node's NIC egress and the decoder
   node's NIC ingress (each a capacity resource) and is capped at the per-flow hand-off cap.
   Rates are max-min fair (progressive filling) and are recomputed at every start and completion.
@@ -164,7 +165,7 @@ def run_pd(requests: list[dict], retire: dict, block_bytes: int, src_layers: lis
                 q = by_id[p.id]
                 resident |= set(q["blocks"][: q["prompt"] // block_size])
         hit = 0
-        for b in r["blocks"][: r["prompt"] // block_size]:
+        for b in r["blocks"][: (r["prompt"] - 1) // block_size]:
             if b not in resident:
                 break
             hit += 1

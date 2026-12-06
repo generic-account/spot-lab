@@ -1007,6 +1007,36 @@ impl KVCacheManager {
         landed as usize
     }
 
+    /// SPOTLAB: PP package 4 (review r3). Hold the first `tokens` (full
+    /// blocks) of `pin`'s prompt path, all resident here, by reference
+    /// ([`crate::kv_cache::radix::Radix::hold_resident`]: no fresh or
+    /// auxiliary block, no hit recorded). [`Self::free_request`] lets go.
+    /// `false` (nothing held) when any of them is not resident.
+    pub(crate) fn hold_resident_prefix(&mut self, pin: &mut Request, tokens: u32) -> bool {
+        let blocks = (tokens / self.block_size.max(1)).min(pin.prompt_block_hashes.len() as u32);
+        if blocks == 0 {
+            return true;
+        }
+        if !self.enable_prefix_caching {
+            return false;
+        }
+        let mut r = self.radix.lock().unwrap();
+        let path = r.resolve(&pin.prompt_block_hashes[..blocks as usize]);
+        if path.blocks < blocks {
+            return false;
+        }
+        let Some(copies) = r.hold_resident(self.worker, &path, blocks) else {
+            return false;
+        };
+        drop(r);
+        pin.kv_path = path;
+        pin.kv_leaf = None;
+        pin.kv_private = 0;
+        pin.kv_copies = copies;
+        pin.kv_blocks.extend(blocks);
+        true
+    }
+
     /// Release everything `request` holds (preemption, completion or a
     /// disaggregated hand-off): auxiliary blocks and the anonymous decode
     /// tail carry no hash and are simply free again; the content path is
@@ -2291,6 +2321,31 @@ mod tests {
         s.prompt_block_hashes = vec![1, 2, 3];
         alloc(&mut m, &mut s, 48);
         assert!((graph.lock().unwrap().flows().bytes_submitted_write - 3.0 * 1600.0).abs() < 1e-9);
+    }
+
+    /// Review r3: a hand-off hold is by reference and records no HBM hit, so
+    /// under `selective { min_hits = 2 }` one real hit after a hold writes
+    /// nothing (counting the hold made it the second hit).
+    #[test]
+    fn a_handoff_hold_is_not_an_hbm_hit() {
+        let graph = MemoryGraph::private_with(1, &[("host", 100, 1e9)], 16, Arc::new(|t| 100 * t as u64))
+            .with_policies(WritePolicy::Selective { min_hits: 2 }, EvictionPolicy::Fifo {})
+            .shared_handle();
+        let mut m = KVCacheManager::new(4 * 16 * 100, 16, |t| 100 * t as u64, 0, true).with_memory(graph.clone(), 0);
+        let mut a = create_test_request("a", 32);
+        a.prompt_block_hashes = vec![1, 2];
+        alloc(&mut m, &mut a, 32);
+        free(&mut m, &mut a);
+        let mut pin = create_test_request("pin:b", 32);
+        pin.prompt_block_hashes = vec![1, 2];
+        assert!(m.hold_resident_prefix(&mut pin, 32));
+        m.free_request(&mut pin);
+        let mut b = create_test_request("b", 32);
+        b.prompt_block_hashes = vec![1, 2];
+        b.num_cached_tokens = 32;
+        alloc(&mut m, &mut b, 32);
+        free(&mut m, &mut b);
+        assert_eq!(graph.lock().unwrap().flows().bytes_submitted_write, 0.0);
     }
 
     #[test]
