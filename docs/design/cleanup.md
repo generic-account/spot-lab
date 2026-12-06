@@ -1,5 +1,7 @@
 # Simplification pass (Dec 2026)
 
+Status (2026-12-06): **complete.** The waves and the bug list merged, and the deferred-items follow-ups landed (see the Status section at the end). A second simplification pass, converging the legacy and PP paths, is in design (`docs/design/convergence.md`, not yet on main).
+
 This plan comes from three read-only surveys of `cc54910`: Rust, Python, and the seams for multi-instance replicas and clouds. The full reports are in the hub logs for jobs 9634bb62, f7a9481a and a52d71c8.
 
 **Goals:**

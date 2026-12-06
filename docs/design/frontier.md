@@ -1,5 +1,7 @@
 # Load frontiers
 
+Status (2026-12-06): **implemented** (planner load-sweep stage `tools/planner/plan/frontier.py`, `fixed_concurrency`). It is the headline view (owner decision, Dec 6). No frontier sweep has been run yet. Spec: `experiments/frontier_llama70b_bf16.toml`.
+
 A frontier holds the model, deployment and measurement window fixed while varying offered load.
 Plan every feasible shape in the declared search space using the normal planner checks and engine
 defaults. Each retained fleet and recovery policy gets a load curve. Keep BF16 and FP8 results

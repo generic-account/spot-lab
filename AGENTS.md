@@ -44,7 +44,7 @@ SpotLab is a CPU-only, trace-driven simulator for the economics of LLM inference
 - **Inputs are swappable, not architecture.**
   - Workloads, eviction traces, models and prices are inputs behind generic schemas.
   - The eviction process, victim mapping, availability, notice and provider/billing models are pluggable, to support sensitivity analysis. AWS is one provider implementation.
-- **Timing comes from AISim's calibrated predictor** (pinned 8d4c500a + patch A1, data `aisim-data@c231f32b`, vLLM 0.32.0).
+- **Timing comes from AISim's calibrated predictor** (pinned 8d4c500a + patches A1 and A4, data `aisim-data@c231f32b`, vLLM 0.32.0).
   - It is a timing model, not something we fit.
   - Consistency with AISim replay checks the integration.
   - Independent accuracy is checked against published benchmarks: about 7% median throughput error vs vLLM; TTFT is optimistic because we model compute only.

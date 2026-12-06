@@ -15,7 +15,7 @@
 | **[CORE]** | Needed for the course report (Dec 4–11, 2026) |
 | **[T2]** | If time allows before the report |
 | **[T3]** | After the course |
-| **[DEFER]** | Decision deferred (§8.8) |
+| **[DEFER]** | Decision deferred |
 | **[UP]** | Exists upstream in IL at the pinned commit |
 | **[PATCH n]** | IL patch n (§11.2) |
 | **[AIS]** | Reused from AISim / AIConfigurator (AIC) |
@@ -26,7 +26,7 @@ Pinned upstreams:
 | Project | Commit | License |
 |---|---|---|
 | Inference Lab | `b4782585a9e3c416b391f563d8f789e7d927d928` (fork base) | MIT |
-| AISim | `8d4c500a1c618b0259ab494a07ee4ae4a47b758b`, fetched and patched (A1) by `tools/fetch_aisim.sh`; the Python SDK at the same commit compiles timing specs | Apache-2.0 (one bundled DeepSeek config file is MIT) |
+| AISim | `8d4c500a1c618b0259ab494a07ee4ae4a47b758b`, fetched and patched (A1, A4) by `tools/fetch_aisim.sh`; the Python SDK at the same commit compiles timing specs | Apache-2.0 (one bundled DeepSeek config file is MIT) |
 | AIConfigurator | `6cd6f9686ab7de6e8fb28171d6e350ee0aa4ed39` (`systems/` tables, secondary op data, §12.5) | Apache-2.0 |
 
 ## Glossary
@@ -70,7 +70,7 @@ Unchanged: the cost-per-useful-output objective (replays excluded), billing rule
 - 1-GPU and multi-GPU instances as offered by the provider catalog.
 - P/D disaggregated or aggregated deployments. Each role has its own instance type, TP, EP, DP-attention, replica count, market mix, standby count, speculation setting and recovery policy.
 - Dense and **MoE** models; EP is searched within an instance (§8.7). The model is **fixed per experiment**; engine variants (precision) are a candidate axis (§10.2).
-- Every replica fits within one instance (multi-instance replicas: §8.8).
+- A replica is one instance or, for models that do not fit one cheap instance, a pipeline of P instances, one stage per instance (§8.8). Within a role every replica has the same shape.
 - Open-loop request workloads and closed-loop session (agentic) workloads, through generic adapters (§5.1).
 - Pluggable eviction processes, victim mappings and availability models (§5.2).
 - Notices and kills, replay, P/D hand-offs under notice, replacement weight loading on a shared flow network, decode migration [T2], speculative decoding [T2].
@@ -98,10 +98,12 @@ Every CORE component feeds one of these. Workloads are named by role (open-loop 
 | F1 | **Break-even map.** Cost per SLO-satisfying unit vs. per-instance hazard (log-swept), one curve per spot fraction / standby / policy, with the all-on-demand line; shaded refunded share | §6, §7, policies |
 | F2 | **Regret of the failure-agnostic choice** (§7.3) vs. hazard and burstiness at matched hazard, plus Pareto fronts at two hazards | enumerator, §6, §7 |
 | F3 | **Event severity and the network.** Marginal cost, TTFT/max-gap impact and recovery duration per event vs. victim count k × NIC tier × weight-source throughput × workload role | event-conditioned runs, flows |
-| F4 | **Policy comparison.** Drain vs. Replay vs. Overprovision+fallback (T2: migration) across regimes, including a stress regime where drain fails | policies |
+| F4 | **Policy comparison.** Drain vs. Replay vs. Overprovision+fallback vs. migration across regimes, including a stress regime where drain fails; for pipeline-parallel roles, the recovery options of §8.8 | policies |
 | F5 | **Validation.** Invariants; AISim consistency; independent benchmark points; first-order vs. direct agreement in the overlap band | §9 |
 | F6 | **Real-history case studies** under replayed eviction traces, plus a held-out predictive check of the fitted environment model | §5.2, §12.2–12.3 |
 | F7 | **Robustness.** Whether F2's decision and regret sign hold across alternative victim mappings, notice lengths, refund rules and availability models | §5.2, §5.3, §7.4 |
+
+**Headline view (owner decision, Dec 6).** The load frontier is the headline: model, deployment and window fixed, offered load varied (`docs/design/frontier.md`; example graphs in `docs/design/headline-examples.md`). Cost per SLO-satisfying request at pre-declared SLO cutoffs is a secondary read-out. F1 and F2 keep their definitions above and are read at those cutoffs. The sweeps behind F1–F4, F6 and F7 have not been run on the current engine yet (HANDOFF §3); only F5 validation and pipeline demos exist.
 
 ---
 
@@ -186,7 +188,7 @@ flowchart LR
 
 | ID | Artifact | Contents |
 |---|---|---|
-| O1 | Run directory (`docs/schemas.md` §6) | `run.toml`, `manifest.json`, `summary.json`, `timing.json`, `instances.jsonl`, `instance_events.jsonl`, and opt-in `requests` / `sessions` / `flows` `.jsonl.zst` |
+| O1 | Run directory (`docs/schemas.md` §6) | `run.toml`, `manifest.json`, `summary.json`, `timing.json`, `instances.jsonl`, `instance_events.jsonl`, and opt-in `requests` / `sessions` / `flows` `.jsonl.zst`. With `--outputs minimal\|standard\|full` (default `standard`) also Parquet per-request, time-series and action tables plus `outputs.json` (outputs.v1; outputs.v2 when a PP role is configured). The point is to record once and analyse many times (`docs/design/outputs.md`, `docs/schemas.md` §6.7). `--passes` adds per-pass tables |
 | O2 | Ledger (`analysis/ledger.py`) | One row per (candidate, cell, seed, mode): itemized costed-window bill, units counted, $/SLO-unit, Q, work-weighted completion, latency quantiles, refunded share, realized hazard, ΔC_k for event-conditioned pairs; status `ok` / `infeasible(reason)` (failure-free only, §10.1) / `error` |
 | O3 | Figures F1–F7 and the validation report | §3, §9 |
 
@@ -222,9 +224,9 @@ flowchart LR
 
 | Component | Contract | Implemented | T2 |
 |---|---|---|---|
-| **Eviction process** | Exogenous; pure function of (spec, seed); reports its stationary hazard for a reference fleet | trace replay; regime-switching compound model (§12.3); Poisson; event-conditioned (k victims at t₀); scripted | Hawkes, renewal, block bootstrap, age-dependent |
+| **Eviction process** | Exogenous; pure function of (spec, seed); reports its stationary hazard for a reference fleet | trace replay; regime-switching compound model (§12.3); Poisson; event-conditioned (k victims at t₀); scripted | Hawkes, renewal, block bootstrap, a pool-wipe severity component, region-level ρ (multi-zone placement). Age-dependent hazard is not approved (owner, Dec 6; `docs/design/env-spothedge.md` §6) |
 | **Victim mapping** | Given a pool event and our live, exposed instances, returns victims; declares its CRN keying; reports realized hazard. Exposure starts at `running`; noticed instances are not re-selected. | `fraction` (hit iff U < f); `count` (d victims, lowest U first) | oldest/newest-first, age-dependent |
-| **Availability** | Decides when a replacement can launch, and on-demand fallback availability/delay; draws keyed per event and launch | per-event unavailability windows (start at the event, default, or at the kill); always-available | spot/on-demand coupling |
+| **Availability** | Decides when a replacement can launch, and on-demand fallback availability/delay; draws keyed per event and launch | trace-fitted episode windows (`env.availability.v3`, fitted by `tools/env/fit_availability.py`) with a nested scale bracket; refused launches and the overprovision-and-fallback recovery obligations (`docs/design/availability.md`); always-available. Implemented; not yet used in a sweep | spot/on-demand coupling; region-coupled outages |
 
 **CRN keying:** U is keyed by `(seed, pool, role, slot_within_role, event_id)`. Slots are assigned in launch order within (pool, role); a replacement takes the lowest free slot; standby keeps its key after promotion. Each candidate's marginal is exact; coupling degrades as fleets diverge (measured, §9).
 
@@ -241,9 +243,10 @@ flowchart LR
 | Billing | Pure function (timeline, termination initiator, costed window) → itemized bill: granularity, minimums, refunds, censoring |
 | Notice | Lead-time distribution (including zero) and deadline action; draws keyed by `(seed, event_id, pool, role, slot)` |
 | Transfer pricing | $/byte by path class |
-| Capacity terms | On-demand availability semantics; [T2] reservations |
+| Capacity terms | On-demand availability semantics (`on_demand_guaranteed`); [T2] reservations |
+| Price inputs | Spot price series as pinned input files (`prices.spot.v1`), with the pricing clock separate from instance age. Merged: trace pricing with its start-selection planner step, the typed run.v3 identity that pins every input by content, and NIC token-bucket events inside IL (not yet wired into the driver). Designed only: price-cap kills, commitments, reservations and other providers (`docs/design/pricing-providers.md`). F1/F2 v3 stays on the legacy configuration (constant discount, run.v2 ids) |
 
-Termination initiator is `provider` iff the kill comes from the eviction process; everything else is `user`. A policy that terminates a noticed instance early is billed as user-initiated and forfeits the refund (unit-tested). AWS is the one implementation (§12.4).
+Termination initiator is `provider` iff the kill comes from the eviction process; everything else is `user`. A policy that terminates a noticed instance early is billed as user-initiated and forfeits the refund (unit-tested). AWS is the one implementation (§12.4). Terms-only GCP, Azure and Nebius providers are planned on the run.v3 identity; a provider needs launchable evidence before it is modelled (`docs/design/providers_audit.md`).
 
 ### 5.4 Timing model (`StepPricer`)
 
@@ -487,9 +490,9 @@ pending (unbilled) → running (billed) → boot (const) → weight load (flow) 
 
 | Class | Status | Note |
 |---|---|---|
-| P/D KV hand-off | done (patch 15) | With `handoff_protocol` ≠ `"off"` (default `"auto"`: RDMA if every role's type has an RDMA sub-cap, else IP), a hand-off between instances crosses source NIC egress, the core and destination ingress, capped per flow. Same-node hand-offs stay intra-node. A PP prefill (PP package 4, pp.md §6.7) hands off over NIXL: one leg per prefill stage carrying its own layers' KV (bytes split by layer ownership), all into the decoder's NIC (shared ingress, max-min), blocks the decoder holds skipped up to vLLM's local-hit limit (`known − 1`, block-aligned, so a full hit still pulls its last block) and held there by reference until admission (released if the decoder's queue head is stuck); the transfer lands at its last leg and the decoder's recompute of the last prompt row gives the first token. `"off"` is rejected with a PP prefill. |
+| P/D KV hand-off | done (patch 15) | With `handoff_protocol` ≠ `"off"` (default `"auto"`: RDMA if every role's type has an RDMA sub-cap, else IP), a hand-off between instances crosses source NIC egress, the core and destination ingress, capped per flow. Same-node hand-offs stay intra-node. A PP prefill (pp.md §6.7) hands off over NIXL: one leg per prefill stage carrying its own layers' KV (bytes split by layer ownership), all into the decoder's NIC (shared ingress, max-min), blocks the decoder holds skipped up to vLLM's local-hit limit (`known − 1`, block-aligned, so a full hit still pulls its last block) and held there by reference until admission (released if the decoder's queue head is stuck); the transfer lands at its last leg and the decoder's recompute of the last prompt row gives the first token. `"off"` is rejected with a PP prefill. |
 | Weight loading (`wl:`) | done | |
-| Decode migration (`rec:`) | done (patch 8) | §8.4. Between layered PP workers (engine API, PP package 4) a copy is one leg per stage pair; the driver still rejects migrating policies on PP roles. |
+| Decode migration (`rec:`) | done (patch 8) | §8.4. Between layered PP workers (engine API) a copy is one leg per stage pair; the driver still rejects migrating policies on PP roles. |
 | Offload tiers | [UP] | |
 | PP activations | not flows | AIC's PP compilation includes the P2P op; flows would double-count |
 
@@ -511,15 +514,35 @@ Forward-pass collectives (TP all-reduce, intra-node EP all-to-all) stay inside t
 - IL supports `ep` dividing `tp`, per-stream expert routing and DP-attention [UP]; AISim has MoE builders, dispatch/combine ops and EP.
 - Within one instance: EP is searched over the spec's list (or the divisors of TP); dense models use EP 1, and an EP without a coverage tuple is infeasible (coverage has EP ∈ {1, TP}). Feasibility checks weights + workspace + KV fit, EP divides TP, experts divide EP, and coverage.
 - **DP-attention** (patch 2b): `dp_attention = [false, true]` per role; per-rank pricing and KV domains; a replica's ranks die together. Feasibility needs tp ≥ 2, fits per-rank KV using the model TOML's real per-token bytes, and uses the TP-attention coverage tuple of the same (tp, ep) as a proxy (spec `<sha>.adp<tp>.bin`).
-- [DEFER] Wide (cross-node) EP needs multi-instance replicas (§8.8).
+- [DEFER] Wide (cross-node) EP needs multi-instance replicas, which now exist (§8.8), but nothing couples EP across stages yet. EP is stage-local.
 
-### 8.8 Multi-instance replicas, PP and wide EP [DEFER]
+### 8.8 Multi-instance replicas and pipeline parallelism
 
-Not CORE: IL runs one batch per worker; AISim prices PP as a full traversal with a P2P op, and its replay rejects PP except SGLang disaggregated prefill. Every option needs **multi-instance replicas** (one replica on n instances; losing any kills it; the instance mapping lives in the driver). Options range from a heuristic bracket (one worker spanning n instances, run at full and at ÷pp step time; not a proven bound) to a stage-rate pipeline or faithful per-stage model. PP matters only for models exceeding one instance's HBM; every current model fits one instance (e.g. Llama-3.1-405B as FP8 TP8 on 8×H100). Drafts: `docs/design/pp.md` (PP, multi-instance replicas) and `docs/design/cp.md` (prefill context parallelism); neither is implemented. The planner refuses `multi_instance ≠ "none"`.
+A replica can span P instances, one pipeline stage per instance, each stage running TP equal to the instance's GPU count. This serves models whose weights exceed one cheap instance (Llama-3.1-70B on 1-GPU instances, Llama-3.1-405B, Qwen3-235B-A22B). Losing any member kills the replica. The detailed design, with its decision log in §9, is `docs/design/pp.md`; big-model coverage is `docs/design/pp-big-models.md`; the first experiment is `docs/design/pp-exp1.md`. This section summarizes what is built.
+
+- **Membership and ownership.** The driver owns physical nodes and replica membership: which instances form which replica, readiness, joins, and attribution of a loss to a replica. Billing stays per instance. Runs with a configured PP role write outputs.v2, which adds PP role events and a `summary.pp` block next to per-instance settlement.
+- **Timing: stage events.** IL runs one pipelined worker per replica. A batch occupies each stage in turn, and hops between stages are real transfers priced on the catalog link. A stage's time is its layer share of AISim's PP1 pass time for the same batch (a stage-local TP/EP compute spec); by default the split is per stage, with the embedding and lm_head costs on the end stages. An equal-stage split is available as a labeled sensitivity. Results under different timing modes or runners are never pooled.
+- **Runners.** The synchronous vLLM 0.32 V1 runner (queue depth P) is the default and headline mode. The asynchronous V2 runner (sampled-token ring, zero-row cleanup steps, output-arrival caching) is a labeled comparison.
+- **P/D with PP.** A PP prefill hands its KV to a PP1 decoder over NIXL: one transfer leg per prefill stage, each carrying that stage's layers. The first token comes from the decoder, as in vLLM.
+- **KV transport between PP layouts.** Copies between layered workers go as one group of legs per stage pair. The engine supports it, and `pp_spotserve` uses it. The driver still rejects the migration and hybrid policies on PP roles.
+- **Recovery options.** These are compared options, not one baked-in choice (`[policy]` per role):
+  - **(a) `vllm_restart`.** The stock vLLM baseline: restart the whole replica at full width, reloading every stage and running coordinated init.
+  - **(c) `pp_shrink_restart`.** Restart the replica smaller (P' < P) on its surviving members, a stock-vLLM mechanism, then restore the full width when the replacements boot. `pp_shrink_grace_s` and `pp_restore` are sweep axes. A role may serve mixed shapes only transiently after a recovery, and the time spent degraded is reported.
+  - **(b) `pp_spotserve`.** A SpotServe-style role-wide re-shard: one transaction per role chooses a new `(D, P)` layout, maps devices to stages to retain weights and KV, moves the rest peer to peer, and publishes once. It is labeled a research system. Its cutover is serialized (sources retire before targets load, because IL places one PP worker per node), which is a pessimistic outage sensitivity. **It is not yet fit for comparing policies:** its round-3 fixes are still in progress (HANDOFF §3).
+- **Detection delay.** `[policy].pp_detect_s` (default 0) delays the controller's reaction to a zero-lead loss. The legacy equivalent for non-PP roles is §8.9. Billing and physical settlement happen at the loss; repair starts at detection.
+- **Memory.** Every deployment serves the model's full `max_seq_len`, so the tightest stage must hold one full sequence (a vLLM startup check). This sets the smallest feasible P: for example Llama-3.1-70B BF16 on 1-GPU L40S needs P ≥ 5.
+- **Big models.** Ten PP shapes for Llama-3.1-405B (BF16 headline, FP8 dynamic as a sensitivity) and Qwen3-235B-A22B (EP inside each stage; single-node PP1 baseline on p5) plan and run, with stage-local AISim specs. KV-head and K/V-weight replication when TP exceeds the KV heads follows vLLM.
+- **Per-pass tables.** `spotlab-run --passes` writes one row per engine pass (outputs schema §6.7.9). An independent replay derived from vLLM's sync V1 rules reads them and agrees with the engine exactly on the 19 saturated runs checked.
+- **Validation.** The stage-event gate (a standalone reference scheduler), the PP1 byte-identity guard against legacy results, closed forms for lone and saturated runs, and a scripted-eviction ladder (restart and shrink) all pass. See pp.md §8 and pp-exp1.md §7.
+
+**Not built or not validated:**
+- Wide (cross-node) EP across stages, and CP combined with PP.
+- Overprovision-and-fallback on PP roles (it needs replica-aware deficits), and mixed on-demand and spot members within one replica.
+- Real-hardware PP measurement: nothing here has been compared with a real PP deployment. The gate checks implementation consistency under shared assumptions (§13).
 
 ### 8.9 Failure detection delay for legacy roles
 
-**Owner decision (Dec 5; HANDOFF §1a, pp.md §9).** Detection delay is a tunable input for every role. Legacy (non-PP) roles take `[policy].detect_s` (s, ≥ 0, default 0), modelling the router's health-check interval: a replica that dies without notice keeps receiving traffic until the router notices. PP roles keep `[policy].pp_detect_s` (pp.md §6.4). Sensitivities: 5, 60 and 300 s, **uncalibrated; real routers may retry or circuit-break earlier** (a failed connection or a 5xx can take a replica out of rotation before the health check does). With `detect_s = 0` nothing below runs and outputs are byte-identical to the previous behaviour.
+**Owner decision (Dec 5; pp.md §9).** Detection delay is a tunable input for every role. Legacy (non-PP) roles take `[policy].detect_s` (s, ≥ 0, default 0), modelling the router's health-check interval: a replica that dies without notice keeps receiving traffic until the router notices. PP roles keep `[policy].pp_detect_s` (pp.md §6.4). Sensitivities: 5, 60 and 300 s, **uncalibrated; real routers may retry or circuit-break earlier** (a failed connection or a 5xx can take a replica out of rotation before the health check does). With `detect_s = 0` nothing below runs and outputs are byte-identical to the previous behaviour.
 
 **Scope.** Only **zero-lead provider kills** of legacy instances are deferred. With a positive notice the instance is already draining and out of routing when its deadline kill lands, so the controller knows the kill time and the graceful paths (§8.4) apply unchanged. User terminations and policy `kill_workers` are known to the controller and are immediate.
 
@@ -592,10 +615,11 @@ Results are in `data/validation/*/report.md` and `data/validation/SUMMARY.md`.
 **Static** (per shape, before any fleet product):
 
 - Per GPU: resident weights / TP (IL `resident_weight_bytes`, DP-attention aware) + workspace + one maximal unit's KV must fit HBM; drafter weights and KV count when speculating.
-- TP divides heads and GPUs per instance; EP divides TP and the experts divide EP.
+- TP divides the attention heads and the GPUs per instance. When TP exceeds the KV heads and is a multiple of them, KV heads are replicated as in vLLM, and per-rank weights and KV count the replicas. EP divides TP and the experts divide EP.
 - A coverage tuple exists (extrapolation beyond measured ranges is labeled via `measured_frac`, not rejected; `silicon_frac_min` is a sensitivity filter), with mixed-ops support if chunked-prefill mixing is on.
 - Types exist in the catalog; P/D KV layouts (block size, KV dtype, variant) agree.
-- **Packing:** each instance hosts GPUs / TP replicas; instances = replicas ÷ that (an integer); spot instances = round(spot fraction × instances); standby counts instances.
+- **Pipeline parallelism (`multi_instance = "pp"`, `pp` axis):** a PP shape has P ≥ 2 stages, one per instance, with TP equal to the instance's GPU count (a static scope rule, the multi-node practice vLLM documents). P cannot exceed the layer count. The tightest stage must fit its weights, workspace and one full `max_seq_len` sequence of KV, so P has a model- and type-specific minimum. Stage-local AISim specs must exist (`pp_coverage.json`; `measured_frac` labels extrapolation), and the instance needs a NIC for the hops. P/D with a PP prefill must use NIXL into a PP1 decoder. Restart and re-shard layouts are validated up front under the same rules. Details: `docs/design/pp.md` §7.
+- **Packing:** each instance hosts GPUs / TP replicas; a PP replica occupies P whole instances (placement group), and market counts are in physical instances; instances = replicas ÷ that (an integer); spot instances = round(spot fraction × instances); standby counts instances.
 
 **Runtime:** `Infeasible(reason)` is decided **only in failure-free runs** (OOM, or unstable: queued work at t_end > 10% of window arrivals and still growing). Failure-induced inability to serve is a valid outcome, never infeasible. `Error` is a bug.
 
@@ -614,10 +638,11 @@ Results are in `data/validation/*/report.md` and `data/validation/SUMMARY.md`.
 
 - **Engine defaults:** `[timing] max_num_seqs` / `max_batched_tokens` default to `"vllm_default"`: vLLM `get_batch_defaults` at the experiment's `backend_version`, by per-GPU tier from the registry (e.g. v0.32.0: B200 16384/1024; H100, H200, RTX PRO 6000 8192/1024; L40S 2048/256), per DP rank, with the MoE batched-DP 256 rule. `concurrency = "kv_derived"` (`scheduler_profile`) is a sensitivity only. Absent `chunk_size` means chunk = token budget; `prefix_caching` is honored.
 - **Variants (precision):** `[search].variant` (e.g. `bf16`, `fp8dyn` headline; `fp8` sensitivity) selects a registry checkpoint, coverage tuple, IL TOML (resident = fetched bytes) and KV dtype; candidate-level, so P/D roles share it. `init_s` is assumed equal across variants.
-- **Shapes:** shape = (type, tp, ep, pp, dp_attention, variant, scheduler profile, spec); `tp` may be per-type. Each shape is checked once (`shapes.parquet` lists all rejection reasons). The only shape reduction is **exact dominance**: same GPU, count, parallelism, variant, NIC and weight-source rate, cheaper on-demand and spot, with equal per-type hazard.
-- **Fleet sizing by headroom:** `fleet = { mode = "headroom" }`. `size` runs failure-free probes (same `run_config`, seeds, t_end and pool universe as the main plan, so they are reused) and finds per SLO N_min = the smallest evaluated N whose pooled selection-seed Q ≥ q_min with N − 1 failing. The grid is N_min + {+0, +1, +2} (× 1.25 / × 1.5 at headline cells only), bounded by `max_instances`; `on_demand_base = "n_min"` puts the headroom on spot. P/D pairs (`pd_pairs = "same_type"` or explicit) scale both roles by one k per ratio; spot fraction is coupled across roles by default. c_F at the largest headroom label is flagged.
+- **Shapes:** shape = (type, tp, ep, pp, dp_attention, variant, scheduler profile, spec); `tp` and `pp` may be per-type tables. `pp` is a role-level axis (omitted means 1; `"all"` requests every width up to the layer count) and needs `[search].multi_instance = "pp"`; PP shapes carry their layout, timing mode and runner in the candidate identity. Each shape is checked once (`shapes.parquet` lists all rejection reasons). The only shape reduction is **exact dominance**: same GPU, count, parallelism, variant, NIC and weight-source rate, cheaper on-demand and spot, with equal per-type hazard.
+- **Fleet sizing by headroom:** `fleet = { mode = "headroom" }`. `size` runs failure-free probes (same `run_config`, seeds, t_end and pool universe as the main plan, so they are reused) and finds per SLO N_min = the smallest evaluated N whose pooled selection-seed Q ≥ q_min with N − 1 failing. The grid is N_min + {+0, +1, +2} (× 1.25 / × 1.5 at headline cells only), bounded by `max_instances`; `on_demand_base = "n_min"` puts the headroom on spot. P/D pairs (`pd_pairs = "same_type"` or explicit) scale both roles by one k per ratio; spot fraction is coupled across roles by default. For PP roles the unit is a whole placement group: one added replica costs P instances, and a P/D pair is scaled in coprime replica ratios so both roles stay whole. c_F at the largest headroom label is flagged.
 - **Staging and provenance:** `plan --stage shapes` freezes shapes, cells, pool universe and t_end; `size` writes `sizing.json` (hashes, commits, `spotlab-run` sha256, every probe); `plan --stage main --sizing` refuses any mismatch. The ledger re-joins meta by planner key and drops sizing probes outside the main plan.
 - **Tractability levers:** `ff_rebill` plans one failure-free run per serving-equivalent group and re-bills siblings (spot fraction, policy) in `analysis/ff_rebill.py`; `policy_scope` runs the full policy axis only at headline cells; reduction kinds `keep_first = "headroom"`, `fix = "variant"`, `drop_types`, `fix_policies`.
+- **Frontier stage:** a `[frontier]` table adds a load-sweep stage that gives each retained fleet and policy a load curve (`docs/design/frontier.md`). It is the headline view (owner, Dec 6).
 - **Deferred:** the failure-free shape screen (`shape_screen` accepts only `enabled = false`; the selection-bias analysis and prune-safety certificate are in the design's Appendix A).
 - **Other axes:** speculation (`[search.<role>] spec = ["off", "mtp-1", …]`, searched only where the model and coverage support it; acceptance is a sensitivity under `[speculation]`), migration-policy parameters, flow sharing and `handoff_protocol` as `[network]` axes.
 
@@ -662,7 +687,7 @@ networks_project/              fork of doublewordai/inference-lab (remote `upstr
 | 6 | `Engine::memory()` accessor | done |
 | 7 | Flow classes, deadlines and sharing modes (§8.6) | done |
 | 8 | Decode migration (§8.4), `evict_request`, `sequence_transfer_bytes`, amendment A1 | done |
-| 9 | Multi-instance replicas + PP (§8.8) | [DEFER] |
+| 9 | Multi-instance replicas + PP (§8.8): stage-event pipelined worker, per-stage layer ownership and KV layouts, layered NIXL hand-off and PP→PP KV transport, deferred kills, per-pass tables | done |
 | 10 | `cancel_request(id)` anywhere in IL, releasing KV (`CancelOutcome::{Removed, Deferred}`) | done |
 | 11 | `StepOutcome.committed` per committed pass (TPOT, max gap, T_gap) | done |
 | 12 | Resume after preemption recomputes prompt + output and samples in the same pass (vLLM 0.32) | done |
@@ -673,6 +698,7 @@ networks_project/              fork of doublewordai/inference-lab (remote `upstr
 | 17 | Read-only observer accessors (`docs/design/outputs.md` §8): `Engine::worker_gauges`, `Engine::flow_class_stats_at` / `Flows::class_stats_at` (no drain), `WorkerEvent::Removed.preemptions`. Consumed only by the driver's run-outputs observer (`spotlab/src/driver/observe.rs`, written after each clock step, never read by the simulation); overhead measured by `tools/bench/outputs_overhead.py` | done |
 | 18 | NIC token buckets in IL `Flows`: lazy credits, depletion/resume events, and bucket-aware admission and completion projections (pricing-providers.md §C3, R2a). | IL only, R6 wiring pending |
 | A1 | AISim: public `iteration_dispatch()` / `IterationDispatch`, `mixed_ops_supported()`, `nextn()` (`patches/aisim-A1.patch`) | done |
+| A4 | AISim: MLA mixed-pass routing by op variant, vLLM per-row partition and module-head fix, from the context-parallelism groundwork (`patches/aisim-A4.patch`, applied by `tools/fetch_aisim.sh`; `docs/design/cp_a4_impact.md`). Its routing part applies to every MLA spec | done |
 
 IL also gained `[scheduler] admission` (§8.3) and `handoff_bytes` (§8.4) options. The run manifest's `il_patches` lists the patches the driver records.
 
@@ -685,12 +711,12 @@ IL also gained `[scheduler] admission` (§8.3) and `handoff_bytes` (§8.4) optio
 | 2 | Patch 5; driver, clock loop, buffer, windows, recorders; provider model and billing tests | done |
 | 3 | Patch 4, weight loading, NIC model; environment components; workload adapters and composition; event-conditioned harness | done |
 | 4 | Policies; enumerator and feasibility; sweep runner with budget rule | done |
-| — | §8.8 decision point: none / A / A then B | DEFER |
+| 6.6 | Multi-instance replicas and PP (§8.8): membership, stage-event timing, sync and async runners, P/D transport, recovery options, big models, planner axis | done |
 | 5 | Estimators, regret/Pareto/CVaR, robustness, F1–F7 | done |
 | — | *cut-line: below is T2* | |
 | 6 | Patches 2b, 7, 8, 15, 16; `migrate_all`; search v3 | done |
 | 6.5 | Simplification and review pass: (a) one-off tooling to `tools/archive/`, `spotlab-ff` folded into `spotlab-run --mode ff`, deprecated `weight_source_gbps` alias dropped, `driver/build` and `tools/planner/plan` split by concern; (b) independent review of the merged batch; (c) this document condensed | (a), (c) done |
-| 7 | Remaining T2: stratified windows; SpotServe-lite; Hawkes / renewal / bootstrap / age-dependent environments; workload resampling and rate modulation; `compact`; NIC token bucket; peer loading; early notice signal; two zones; S2; S3; other victim mappings; availability coupling; reservations | T2 |
+| 7 | Remaining T2: stratified windows; Hawkes / renewal / bootstrap environments; workload resampling and rate modulation; `compact`; wiring NIC token buckets into the driver; early notice signal; multi-zone placement with region-level correlation (designed); S2; S3; other victim mappings; availability coupling; reservations and commitments; terms-only GCP / Azure / Nebius providers. **Dropped (owner, Dec 6):** peer weight loading, KV tiers, and an age-dependent hazard (not approved). SpotServe-style re-sharding is built (§8.8) | T2 |
 | 9 | README rewrite (end of project): what SpotLab is, architecture sketch, quick start (build via `tools/cargo_shared.sh`, data, plan/run/report), course report and key results, validation status, attribution to Inference Lab, AISim and the data sources, upstream licenses | CORE (final) |
 
 ---
@@ -736,7 +762,7 @@ IL also gained `[scheduler] admission` (§8.3) and `handoff_bytes` (§8.4) optio
 
 - **Op data:** AISim's pinned dataset `ai-dynamo/aisim-data@c231f32b` (vLLM 0.32.0, SGLang 0.5.23, TRT-LLM 1.4.0rc2), used offline via `AISIM_OP_LATENCY_LOCAL`; the AIC `systems/` tables are secondary.
 - **Measured ranges** stop at prefill context 16,384 and decode KV 65,535 tokens (batch ≤ 8) on every GPU; beyond that timing is extrapolated and labeled (§13). Long-context tables for DeepSeek-V4-Flash extend to a 524k prefill prefix and 1M decode KV at batch 1.
-- **Models in use** (registry `tools/planner/registry.toml`, IL TOMLs in `spotlab/configs/models/`): Llama-3.1-8B and -70B (70B with `bf16`, `fp8dyn` and `fp8` variants), gpt-oss-120b (MoE), Qwen3.5-27B (long context), DeepSeek-V4-Flash-FP8 (MoE, 1M context, one MTP head). Qwen3-235B-A22B-FP8 is a DP-attention validation tuple. Coverage: `data/coverage/coverage.md`.
+- **Models in use** (registry `tools/planner/registry.toml`, IL TOMLs in `spotlab/configs/models/`): Llama-3.1-8B and -70B (70B with `bf16`, `fp8dyn` and `fp8` variants), gpt-oss-120b (MoE), Qwen3.5-27B (long context), DeepSeek-V4-Flash-FP8 (MoE, 1M context, one MTP head). Qwen3-235B-A22B-FP8 is a DP-attention validation tuple. **PP models** (`docs/design/pp-big-models.md`): Llama-3.1-405B (`bf16` headline, `fp8dyn` sensitivity; FP8 fits one p5 at PP1, so PP2 there is a capacity choice) and Qwen3-235B-A22B BF16 (TP8 with EP1 or EP8 inside each stage, with a single-node PP1 baseline on p5), plus Llama-3.1-70B on small instances. PP shapes covered: 405B BF16 on g7e.48xlarge PP2, p5 PP2 and g6e.48xlarge PP3; 405B FP8 on g6e.48xlarge and p5 PP2; 70B BF16 on g6e.12xlarge TP4 PP2 and on 1-GPU g6e.2xlarge P ≥ 5; Qwen3-235B on g6e.48xlarge and p5 PP2. These are labeled with a low `measured_frac` where coverage is extrapolated. Coverage: `data/coverage/coverage.md`.
 - **Caveats:** IL's DeepSeek-V4 KV per token differs from AISim's and is reconciled per validation run; sliding-window and hybrid models need per-model KV accounting checks; TRT-LLM on PCIe GPUs is avoided.
 - **Validation points:** cited published points in `data/coverage/validation_points.json` and `tools/validation/bench/points.json`.
 
@@ -762,10 +788,19 @@ IL also gained `[scheduler] admission` (§8.3) and `handoff_bytes` (§8.4) optio
 - Max-min fairness is optimistic relative to real transport (sensitivity run); `weighted` / `strict_priority` sharing is idealized on AWS.
 - Price-taker assumption: our launches do not affect pool capacity; spot prices are constant at a swept discount.
 - Storage, registry and object-store request costs are excluded.
-- One zone, replicas within one instance, static fleets.
+- One zone. Multi-zone placement (whole replicas per zone; region-level correlation and availability) is designed, not built (`docs/design/env-spothedge.md`, `docs/design/multizone.md`). Fleets are static.
+- **Pipeline parallelism (pp.md §9):**
+  - No real-hardware PP measurement exists. The stage-event gate and the pass replay check the implementation against vLLM's rules under shared assumptions; they are not independent accuracy checks.
+  - The pass replay covers one fixed-width sync V1 replica in failure-free runs. It refuses async V2 runs, re-formed replicas and width changes. Failures are checked by scripted ladder cases, not by replay.
+  - Not modelled: the receive-side all-gather on each hop, sampling and CPU overheads, async scheduling's lookahead on a P' = 1 restart, and a colocated head-node loss. Hops are priced at the catalog link rate (the sustained rate once burst credit is gone); activations are not network flows.
+  - Recovery option (b), `pp_spotserve`, is a research-labelled policy with a serialized cutover (a pessimistic outage sensitivity) and is not yet fit for policy comparison. Migration and hybrid policies and overprovision-and-fallback are rejected on PP roles.
+  - Every shape serves the model's full `max_seq_len`; there are no reduced-context variants. Same-market PP groups only. Wide EP and CP are not combined with PP.
+  - FP8 PP results (405B `fp8dyn`) are a sensitivity, reported apart from BF16.
 
 ---
 
 ## 14. History
 
-Revision 1 (October) was the course proposal's architecture. Revisions 2–4 followed adversarial reviews (modeling soundness, source verification, internal consistency): they replaced roofline with calibrated AISim timing, made long-horizon direct simulation primary with a rigorous first-order estimator for low hazard, added the closed-loop agentic workload with idle-gap and abandonment rules, brought MoE and EP into scope, and made workloads, environment and provider terms pluggable behind contracts (rev 4). Rev 4.1–4.6 recorded the build: step-0 coverage (pinned AISim dataset; PP not needed), the data adapters and environment fit, patches 1–6, 10–12 and A1 with `AisimPricer` verified bit-exact, the first failure-free validation, and the switch to vLLM ≥ 0.19 full-sequence admission after which the failure-free check agrees with AISim replay within ±0.15% on every aggregate. Later waves merged the driver, policies, planner and analysis pipeline, per-role P/D engines, NIC hand-offs (patch 15), DP-attention (2b), state checkpoints (13), flow sharing (7), decode migration (8), speculative decoding (16) and search v3; step 6.5 then archived one-off tooling, folded `spotlab-ff` into `spotlab-run --mode ff`, dropped deprecated config aliases, split the largest modules and condensed this document. The full log is in git history.
+Revision 1 (October) was the course proposal's architecture. Revisions 2–4 followed adversarial reviews (modeling soundness, source verification, internal consistency): they replaced roofline with calibrated AISim timing, made long-horizon direct simulation primary with a rigorous first-order estimator for low hazard, added the closed-loop agentic workload with idle-gap and abandonment rules, brought MoE and EP into scope, and made workloads, environment and provider terms pluggable behind contracts (rev 4). Rev 4.1–4.6 recorded the build: step-0 coverage (pinned AISim dataset; PP not needed), the data adapters and environment fit, patches 1–6, 10–12 and A1 with `AisimPricer` verified bit-exact, the first failure-free validation, and the switch to vLLM ≥ 0.19 full-sequence admission after which the failure-free check agrees with AISim replay within ±0.15% on every aggregate. Later waves merged the driver, policies, planner and analysis pipeline, per-role P/D engines, NIC hand-offs (patch 15), DP-attention (2b), state checkpoints (13), flow sharing (7), decode migration (8), speculative decoding (16) and search v3; step 6.5 then archived one-off tooling, folded `spotlab-ff` into `spotlab-run --mode ff`, dropped deprecated config aliases, split the largest modules and condensed this document.
+
+**December 4–6** added the biggest block since search v3. Multi-instance replicas and pipeline parallelism went in end to end (§8.8): replica membership, stage-event timing, the sync V1 and async V2 runners, NIXL hand-off from a PP prefill, PP→PP KV transport, and the three recovery options (vLLM restart, shrink-and-restore, and a SpotServe-style re-shard that is still being fixed), with a configurable detection delay and per-pass tables. The same days brought 405B and Qwen3-235B enablement, and a gate that compared the legacy path with vLLM and led to four legacy fixes (partial-block prefix publication, hashed output blocks, the long-prefill threshold for a lone request, the prompt−1 hit cap), after which the PP1 byte-identity reference was recaptured. Cleanup rounds (waves R, P, X and M, plus follow-ups) deduplicated helpers and made seams for multi-instance replicas and other clouds. The availability model (trace-fitted launch windows with a bracket, and overprovision-and-fallback recovery obligations), frontier mode and the run-outputs layer (v1 tables, v2 for PP roles) were built. The run.v3 identity (ID0, commit `0207e9c`) and the first pricing steps (trace pricing, price-start selection, NIC token-bucket events in IL) landed, along with the groundwork for context parallelism (an AISim patch A4 for MLA, Kimi artifacts and per-row CP pricing). Owner decisions in the period: the load frontier is the headline view (Dec 6); recovery strategies are compared options; multi-zone placement is wanted; KV tiers and peer weight loading are dropped; an age-dependent hazard is not approved; the rest of context parallelism is parked. The full log is in git history.

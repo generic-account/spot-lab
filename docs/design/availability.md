@@ -1,6 +1,6 @@
 # Design: spot launch unavailability after eviction events
 
-Status: **draft rev. 7.**
+Status (2026-12-06): **implemented; the spec text is draft rev. 7.** The core model, config, driver, outputs, overprovision-and-fallback recovery, consistency tool, fit tool, planner and analysis work packages (R1–R6, P1–P3, §7) are all merged. No availability experiment spec exists yet, so the runs of §6 have not been run. Spec-only wording below predates the code.
 - It answers the G0 round-6 review (Gemini, of 87eebec: 0 critical, 4 major, 2 minor findings) in **Appendix F**.
 - Appendices A–E keep the earlier rounds' answers.
 - Spec only; no simulation code changes.

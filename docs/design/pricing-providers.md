@@ -1,11 +1,11 @@
 # Pricing, providers and NIC token buckets (design, rev. 5)
 
-Status: **design, not implemented. Appendices A, B and C answer the Codex reviews of rev. 1, rev. 2 and rev. 3; Appendix D answers the Gemini review of rev. 4. Rev. 4 also folds in the W0/P2 provider audit (`docs/design/providers_audit.md` §7, F1–F8).**
-- **Done or running (cleared in rounds 2–3):** **P1** (price ingestion; merged, its coverage contract is schemas §3.2), **W0/P2** (provider audit; merged), **P3a** (narrow legacy dominance guard), **P3c** as a standalone legacy-preserving planner change with the per-resolved-cell contract of §4.3, **R1**'s independent pricing-clock vectors and legacy cause plumbing, and (round 4) **R2a**, the IL bucket event rules against their own tests.
+Status (2026-12-06): **partly implemented; the rest is design only.** Appendices A, B and C answer the Codex reviews of rev. 1, rev. 2 and rev. 3; Appendix D answers the Gemini review of rev. 4. Rev. 4 also folds in the W0/P2 provider audit (`docs/design/providers_audit.md` §7, F1–F8). The text below is still rev. 5 and has not been revised for what was built.
+- **Merged on main (checked against the code and git log):** **P1** (price ingestion; its coverage contract is schemas §3.2), **W0/P2** (provider audit), **P3a** (narrow legacy dominance guard), **P3c** (planner rebill eligibility), **ID0** (the run.v3 input identity and loader, `0207e9c`, with `spotlab-run identity`), **R1** (the pricing trait and clocks: `PoolConstant` and `Trace` runtimes, price vs instance-age clock, `kill_cause` and `refund.causes` plumbing), **P3b** (planner trace start selection) and **R2a** (IL patch 18, NIC token-bucket event rules inside `Flows`; not wired into the driver).
 - **Open decisions from the audit (defaults taken, owner may override):** D-W0-1 (GCP history: not pulled; the gcloud credentials belong to agent-hub), D-W0-2 (Azure Resource Graph rows: none, no subscription), D-W0-3 (Nebius collector: not started). See Part 7, Q11–Q13.
-- **Held until gate G-ID** (the identity, planner-reuse, coverage and reconciliation contract of §4.0, §A1.2, §A1.6 and §4.2; round 4 passed everything except §4.0 and its fixture, which rev. 5 rewrites): trace-pricing integration, commitments, reservations, provider runtime behaviour and IL patch 18 integration (§5).
+- **Not built (design only):** R-RES (reservations and Capacity Blocks), R5a (price-cap lifecycle and price-kill causes), R3 (commitment settlement), R4 (extras and transfer paths), R5b (provider.v3 runtime and the GCP, Azure and Nebius terms TOMLs), R6 (driver wiring of the NIC bucket, `nic_burst_model`, outputs v2 for it), P4 (analysis readers), the F7-paired experiment and the provider-panel spec. The gate that held these, G-ID, is cleared by ID0's merge; the terms-only providers are next on the owner's plan (HANDOFF §3).
 - **F1/F2 v3 stays on its legacy configuration** (run.v2, global `discount`, schedule burst model, raw-TOML ids). Nothing here changes those runs or their ids.
-Covers HANDOFF §3 item 5 ("AWS pricing accuracy") and the owner's request for a provider survey.
+Covers the "AWS pricing accuracy" item of HANDOFF §3 and the owner's request for a provider survey.
 
 Reads with: `AGENTS.md`, `arch.md` §5.3 / §8.6 / §12.4, `docs/schemas.md` §3, §5, §6.2, §6.7.3,
 `spotlab-core/src/provider/{billing,pricing,mod}.rs`, `spotlab/src/driver/{mod.rs,build/network.rs,record.rs}`,
@@ -131,7 +131,7 @@ bit-identical (D2). `gross()` inherits the change, so `final_bill_split.v1` stay
 
 The zone dimension already exists in `PoolKey`, but `Pricing` receives only the type. Extend the
 signature to take the `PoolKey` (type | zone | market), replacing (type, market) everywhere
-(mechanical). Cross-zone placement (HANDOFF §3.6) then needs nothing more.
+(mechanical). Cross-zone placement (HANDOFF §3, multi-zone) then needs nothing more here.
 
 ### A1.3a Two clocks: price and instance age (rev. 2)
 

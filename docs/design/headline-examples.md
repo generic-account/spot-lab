@@ -1,6 +1,6 @@
 # Headline-view examples: cutoff curves vs load frontier (exploratory)
 
-Example figures for the owner's choice of SpotLab's headline view. Nothing here is a published result. No recommendation is made.
+Example figures for the owner's choice of SpotLab's headline view. Nothing here is a published result. No recommendation is made. **The owner chose the frontier view as the headline on 2026-12-06**; cutoff numbers are secondary read-outs.
 
 - **Script:** `analysis/research/headline_examples.py` (`cutoff` and `frontier` subcommands). It is read-only over run directories and changes no simulator or planner code.
 - **Figures:** `docs/design/headline-examples/*.png` (2x scale).

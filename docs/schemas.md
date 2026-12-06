@@ -8,7 +8,7 @@ Status: **v3, revised after adversarial review rounds 1 and 2.**
 |---|---|
 | §0, §1.1, §1.2, §1.4 (request form), §4, §6.6 (validation), `StepPricer` / `RankBatch` | **FROZEN** |
 | §1.3 (session form), §2 (environment), §3 (provider), §5, §6, §7 | **FROZEN** at build step 2 (2026-12-01), after two review rounds and implementation in `spotlab-core` |
-| §6.7 (run outputs v1) | Draft for G0 review (2026-12-03); source of truth `tools/common/outputs_schema.py` |
+| §6.7 (run outputs v1/v2) | Implemented; source of truth `tools/common/outputs_schema.py` |
 
 Changes to any part go through coordinator review. Implementation-driven clarifications are recorded in §9. Round-2 fixes are already applied. This document makes `arch.md` §5 and §8.1 concrete enough for parallel implementation:
 
