@@ -1976,8 +1976,11 @@ fn p16_lookahead_slots_are_held() {
             .first()
             .is_some_and(|r| r.num_output_tokens >= 2)
     });
-    let r = &e.topology.pools[0].worker(0).scheduler.running()[0];
-    assert_eq!(r.num_computed_tokens, 29);
+    // The retirement step forms the next pass, which advances the scheduled
+    // frontier: the committed (retired) frontier is the one checked.
+    let s = &e.topology.pools[0].worker(0).scheduler;
+    let r = &s.running()[0];
+    assert_eq!(s.retired_frontier(r), 29);
     assert_eq!(r.kv_blocks.len(), 3);
 }
 

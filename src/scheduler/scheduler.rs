@@ -3,6 +3,10 @@ use super::batch_types::{
     RetiredBatch, SpecCommit,
 };
 use super::policy::SchedulingPolicy;
+
+/// `next_eligible_step` of a request held out of formation for a migration
+/// freeze ([`Scheduler::hold_for_freeze`]).
+const FREEZE_HOLD: u64 = u64::MAX;
 use crate::config::{
     AdmissionRule, AsyncStop, LoadOverlap, PpRunner, PrefetchPolicy, PromoteFill,
     SchedulerConfig, SourcePolicy, StoragePrefetchPolicy,
@@ -1564,7 +1568,27 @@ impl Scheduler {
     pub(crate) fn any_step_gated(&self) -> bool {
         self.running
             .iter()
-            .any(|r| r.inflight.next_eligible_step > self.step)
+            .any(|r| r.inflight.next_eligible_step > self.step && r.inflight.next_eligible_step != FREEZE_HOLD)
+    }
+
+    /// Async V2: keep running `request_id` out of every formation until
+    /// [`Self::release_freeze_hold`], so its entries in flight drain and a
+    /// migration can freeze it (convergence stepping rule 5). A no-op for
+    /// the synchronous runners, which never schedule a request with an
+    /// entry in flight.
+    pub(crate) fn hold_for_freeze(&mut self, request_id: &str) {
+        if let Some(r) = self.running.iter_mut().find(|r| r.request_id == request_id) {
+            r.inflight.next_eligible_step = FREEZE_HOLD;
+        }
+    }
+
+    /// Undo [`Self::hold_for_freeze`] (an aborted migration): eligible now.
+    pub(crate) fn release_freeze_hold(&mut self, request_id: &str) {
+        if let Some(r) = self.running.iter_mut().find(|r| r.request_id == request_id) {
+            if r.inflight.next_eligible_step == FREEZE_HOLD {
+                r.inflight.next_eligible_step = self.step;
+            }
+        }
     }
 
     /// Requests refused at submission, taken without forming a batch.

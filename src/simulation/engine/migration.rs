@@ -680,6 +680,9 @@ impl Engine {
         let now = self.current_time;
         let m = self.mig.by_id.remove(&id)?;
         self.mig.by_req.remove(&m.req_id);
+        if let Some(w) = self.topology.pools.get_mut(m.pool).and_then(|p| p.slots.get_mut(m.src_slot)).and_then(Option::as_mut) {
+            w.scheduler.release_freeze_hold(&m.req_id);
+        }
         let key = (m.pool, m.src_leader);
         if let Some(q) = self.mig.queues.get_mut(&key) {
             q.retain(|&x| x != id);
@@ -788,6 +791,11 @@ impl Engine {
                 > 0;
             if ready && !in_flight {
                 self.freeze_migration(id);
+            } else if ready {
+                // Async V2 schedules a request's next decode before its last
+                // retires: hold it out of formation so its entries drain.
+                let (src, req_id) = (m.src_slot, m.req_id.clone());
+                self.topology.pools[pool].worker_mut(src).scheduler.hold_for_freeze(&req_id);
             }
         }
     }

@@ -768,9 +768,6 @@ bandwidth = 1e12
         );
     }
 
-    // Needs conv-sched: the prefill-side router's load signal (`queued_prefill_tokens`) reads the
-    // frontier mid-pass; the compat shim advances it only at retirement, so a decoder's 1-token
-    // NIXL recompute pass counts as load while in flight and the pile-up below disappears.
     #[test]
     fn decode_router_is_separate_and_kv_aware_decode_spreads_and_prefers_holders() {
         // The prefill-side kv_aware policy has almost no load signal on a
@@ -801,9 +798,12 @@ bandwidth = 1e12
         };
         let mut kv = build(RouterConfig::KvAware { load_weight: 1.0 });
         cold(&mut kv);
+        // Moved at the conv-sched merge ([28, 4, 0, 0] before): commit at retirement and
+        // retirement-time hand-off emission change when the 1-token recompute is visible to the
+        // load signal; kv_aware still piles onto the first decoders.
         assert_eq!(
             kv.decode_router_stats().unwrap().per_worker,
-            vec![28, 4, 0, 0]
+            vec![16, 15, 1, 0]
         );
 
         let mut kd = build(RouterConfig::KvAwareDecode { load_weight: 64.0 });
