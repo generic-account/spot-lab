@@ -582,10 +582,11 @@ def _param_eq(a, b) -> bool:
 
 def policy_matches(entry, table: dict) -> bool:
     """Whether a `fix_policies` entry selects a candidate table (see `_check_fix_policies`). A
-    parameter the candidate does not carry (its policy is not swept along that axis) matches."""
+    parameter the candidate does not carry (its policy is not swept along that axis) matches,
+    except `detect_s`: the planner omits its default 0 (arch §8.9), so a candidate without it has 0."""
     if isinstance(entry, str):
         return entry in (policy_label(table), policy_label(table, params=True))
     if entry.get("policy") != policy_label(table):
         return False
-    pp = table.get("policy_params") or {}
+    pp = dict({"detect_s": 0.0}, **(table.get("policy_params") or {}))
     return all(_param_eq(pp[k], v) for k, v in entry.items() if k != "policy" and k in pp)

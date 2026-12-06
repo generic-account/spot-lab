@@ -46,8 +46,9 @@ def ev(eid, t, unavailable_s=None, count=None):
 
 
 def run_toml(name, about, *, policy="drain", replace_at=None, spot_fraction=0.34, standby=0,
-             standby_market="spot", lead_s=120, events=(), policy_sec=""):
+             standby_market="spot", lead_s=120, events=(), policy_sec="", router=None):
     ra = "" if replace_at is None else f'replace_at = "{replace_at}"\n'
+    rt = "" if router is None else f'[engine.router]\npolicy = "{router}"\n'
     sb = "" if not standby else f'standby = {standby}\nstandby_market = "{standby_market}"\n'
     if events:
         proc = 'process = { name = "scripted", events = [ ' + ", ".join(events) + " ] }"
@@ -73,7 +74,7 @@ max_num_seqs = 64
 enable_chunked_prefill = true
 block_size = 64
 policy = "fcfs"
-
+{rt}
 [workload]
 file = "{REL}/rg.jsonl"
 form = "request"
@@ -151,6 +152,19 @@ SCENARIOS = {
                                     events=[ev(5, 100.0), ev(6, 130.0, count=1)]),
     "s8_post_window_refund": dict(about="replacement killed after t_end (700 s) inside its first hour",
                                   lead_s=0, events=[ev(5, 100.0), ev(6, 700.0)]),
+    # Detection delay (arch §8.9). Round robin makes the requests routed to a dead replica during
+    # the detection window predictable from the failure-free run (the routable set and the routing
+    # sequence are unchanged until detection): s1rr is their failure-free baseline.
+    "s1rr_no_evictions": dict(about="no evictions, round-robin router (failure-free baseline of the rr cases)",
+                              router="round_robin"),
+    "s3rr_kill0_drain": dict(about="one spot kill with zero notice, drain, round-robin router", lead_s=0,
+                             events=[ev(5, 100.0)], router="round_robin"),
+    "s4rr_corr2_kill0": dict(about="two spot instances killed at the same instant with zero notice, drain, "
+                             "round-robin router (simultaneous deferred kills)", spot_fraction=0.67, lead_s=0,
+                             events=[ev(5, 100.0)], router="round_robin"),
+    "s6z_standby_promote_kill0": dict(about="OPF, one on-demand standby promoted at a zero-notice kill",
+                                      policy="overprovision_fallback", standby=1, standby_market="on_demand",
+                                      lead_s=0, events=[ev(5, 100.0)], router="round_robin"),
 }
 
 

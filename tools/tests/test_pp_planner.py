@@ -801,3 +801,22 @@ def test_runner_reaches_the_pp_table_pipeline_and_identity(tmp_path):
                                  a) == async_eos
     assert S3.pp_dominance_extra(dict(spec, timing={"pp_runner": "async_v2",
                                                     "pp_async_stop": "max_tokens"}), a) != async_eos
+
+
+def test_detect_s_axis_needs_a_legacy_role(tmp_path):
+    """arch §8.9: vllm_restart takes the legacy detect_s axis for its legacy (non-PP) roles. A PP3
+    candidate has no legacy role, so its non-zero value is rejected and only its d = 0 candidate
+    (no detect_s written) is feasible; a width-one (legacy) candidate is never rejected for it
+    (here it fails for other reasons: PP1 does not fit, PP parameters need a PP role)."""
+    p = pp_spec(tmp_path, agg(pp="[1, 3]", extra=f"{DETECT}\ndetect_s = [0.0, 5.0]"))
+    sp = P.load_spec(p, ROOT)
+    ctx = P.build_context(sp, opts(tmp_path / "o"))
+    cands = P.enumerate_candidates(sp, ctx)
+    det = lambda c: (c.table.get("policy_params") or {}).get("detect_s", 0.0)
+    why = "policy:detect_s_without_legacy_role"
+    pp3 = [c for c in cands if c.roles["aggregated"].is_pp]
+    legacy = [c for c in cands if not c.roles["aggregated"].is_pp]
+    assert pp3 and legacy and {det(c) for c in legacy} == {0.0, 5.0}
+    assert {det(c) for c in pp3 if c.feasible} == {0.0}
+    assert all((why in c.reasons) == (det(c) == 5.0) for c in pp3)
+    assert not any(why in c.reasons for c in legacy)
