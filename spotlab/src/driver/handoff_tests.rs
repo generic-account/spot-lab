@@ -843,7 +843,7 @@ process = { name = "scripted", events = [ { event_id = 1, t_s = 5.0, pool = "t.p
     all_completed_once(&d);
 }
 
-/// `[roles.prefill.pp]` for a PP2 prefill role of `t.pd` at TP 4 with the P' = 1 shrink layout
+/// `[roles.prefill.pp]` for a PP2 prefill role of `t.pd` at TP 8 (a member fills its instance) with the P' = 1 shrink layout
 /// (`pp_shrink_restart`), and the prefill engine's KV blocks (its `expect`).
 fn pp2_prefill_with_p1_shrink() -> (String, u64) {
     use inference_lab::config::{ModelSpec, PpLayout, PpLayoutInputs, PpModelInputs, Precision};
@@ -861,7 +861,7 @@ fn pp2_prefill_with_p1_shrink() -> (String, u64) {
                     embedding_precision: Precision::Bf16,
                 },
                 stages,
-                tp: 4,
+                tp: 8,
                 ep: 1,
                 hbm_bytes: 80 << 30,
                 gpu_memory_utilization: 0.9,
@@ -899,13 +899,13 @@ fn pp2_prefill_with_p1_shrink() -> (String, u64) {
 
 /// Test gap (review): P/D with `pp_shrink_restart`. The one PP2 prefill replica (spot) loses a
 /// member with zero lead at 5 s, restarts at P' = 1 on its survivor and keeps handing off to
-/// the PP1 decoders (on demand) over NIXL until the replacement boots and P = 2 is restored.
+/// the PP1 decoders (on demand) over NIXL until the replacement (boot 150 s) restores P = 2.
 /// The manifest lists the shrink's layer split (`kv_layer_variants`); every request completes
 /// exactly once.
 #[test]
 fn shrunk_nixl_prefill_hands_off_to_a_pp1_decoder() {
     let dir = tmp("pd-shrink");
-    let s = Setup { nic_gbps: 100.0, protocol: "rdma", n: 120, input: 2000, dt: 0.5, prefill: (1, 1.0), env: NONE };
+    let s = Setup { nic_gbps: 100.0, protocol: "rdma", n: 400, input: 2000, dt: 0.5, prefill: (1, 1.0), env: NONE };
     let (table, blocks) = pp2_prefill_with_p1_shrink();
     let env = "process = { name = \"scripted\", events = [ { event_id = 1, t_s = 5.0, pool = \"t.pd|z1|spot\", \
                severity = { kind = \"fraction\", value = 0.5 } } ] }";
@@ -913,9 +913,12 @@ fn shrunk_nixl_prefill_hands_off_to_a_pp1_decoder() {
         .replace("policy = \"drain\"", "policy = \"pp_shrink_restart\"")
         .replace(
             "[candidate.prefill]\ninstance_type = \"t.pd\"\ntp = 4\n",
-            "[candidate.prefill]\ninstance_type = \"t.pd\"\ntp = 4\npp = 2\nmulti_instance = \"pp\"\n",
+            "[candidate.prefill]\ninstance_type = \"t.pd\"\ntp = 8\npp = 2\nmulti_instance = \"pp\"\n",
         )
         .replace("notice = { lead_s = 2 }", "notice = { lead_s = 0 }")
+        .replace("victim = \"fraction\"", "victim = \"count\"")
+        // The replacement boots after the shrink reload (about 65 s on this NIC), so P' = 1 serves.
+        .replace("boot_s = 5\n", "boot_s = 150\n")
         .replace(NONE, env)
         .replace("[engine.scheduler]", &format!("[engine.prefill]\nkv_blocks = {blocks}\n[engine.scheduler]"))
         + &table;
