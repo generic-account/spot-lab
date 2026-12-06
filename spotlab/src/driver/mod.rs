@@ -44,6 +44,10 @@ pub mod build;
 pub mod config;
 pub mod ctx;
 mod detect;
+#[allow(dead_code)]
+mod loss;
+#[allow(dead_code)]
+mod view;
 pub mod doubles;
 pub mod instances;
 pub mod observe;
