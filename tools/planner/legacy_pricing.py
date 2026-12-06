@@ -35,10 +35,10 @@ _SEARCH_ROLE = _POLICY | frozenset("""
 instance_types tp ep pp dp_attention replicas spot_fraction standby standby_market spec
 fleet max_instances on_demand_base
 """.split())
-_PROVIDER = frozenset("schema name as_of billing notice transfer capacity instance_type".split())
+_PROVIDER = frozenset("schema name as_of billing notice transfer capacity network regions instance_type".split())
 _TYPE = frozenset("""
 name gpu gpus hbm_gib_per_gpu intra_node nic_total_gbps nic_protocol_cap_gbps burst single_flow_gbps
-on_demand_per_hour weight_source_gbps
+on_demand_per_hour weight_source_gbps offered_regions offered_az_ids
 """.split())
 _ROLE = frozenset("""
 instance_type tp ep pp dp_attention replicas replicas_per_instance spot_fraction standby standby_market
@@ -132,10 +132,15 @@ def legacy_ineligibility(cell, provider, *, mixed_standby_roles=()):
     if reason := _unknown(refund, {"kind", "horizon_s"}, "provider.billing.refund."):
         return reason
     for section, keys in (("capacity", {"on_demand_guaranteed"}),
-                          ("transfer", {"same_zone_per_gb", "cross_zone_per_gb_each_way"}),
+                          ("transfer", {"same_zone_per_gb", "cross_zone_per_gb_each_way",
+                                        "inter_region_per_gb", "inter_region_pair_per_gb",
+                                        "store_same_region_per_gb", "store_cross_region_per_gb",
+                                        "store_cross_region_pair_per_gb"}),
                           ("notice", {"model", "lead_s", "p_zero", "action"})):
         if reason := _unknown(provider.get(section, {}), keys, f"provider.{section}."):
             return reason
+    if float(provider.get("transfer", {}).get("store_same_region_per_gb", 0.0)) != 0.0:
+        return "provider.transfer.store_same_region_per_gb changes single-zone weight-load billing"
     # The legacy proof assumes the AWS terms: with the guarantee the driver never refuses an on-demand launch.
     if provider.get("capacity", {}).get("on_demand_guaranteed", False):
         return "provider.capacity.on_demand_guaranteed changes launch eligibility"

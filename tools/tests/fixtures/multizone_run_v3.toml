@@ -1,0 +1,90 @@
+# Sample run.v3 multi-zone fixture (docs/design/multizone.md rev. 4, Appendix A.0).
+# Parse-tested and identity-verified in Rust and Python.
+schema = "run.v3"
+experiment = "multizone-a0"
+mode = "long_horizon"
+rep = 0
+split = "selection"
+seed_base = 20261206
+provider = { path = "providers/aws.toml", sha256 = "1f7d5610b882dad7b4421f866c48f240477fd1af0bb5328cfe15bc933b2a10a0" }
+zone = "us-east-1a"
+
+[engine]
+model = { path = "catalog/models/llama-3.1-8b-instruct.toml", sha256 = "c51454ea3ecefb1e14554d6b0fcb10d14162beb407e78f352e7d8ef98d9e48d5" }
+hardware = "h100"
+kv_blocks = 20000
+[engine.scheduler]
+max_num_batched_tokens = 8192
+max_num_seqs = 64
+enable_chunked_prefill = true
+block_size = 64
+policy = "fcfs"
+
+[workload]
+file = { path = "spotlab/tests/golden/fixtures/w.jsonl", sha256 = "6a808e6c9646dd5b59a53084eec315bee5f4c48d48ce8c1f21f719ad9c5ba4cc" }
+form = "request"
+composition = { op = "replay" }
+
+[windows]
+t_warm_s = 0.0
+t_end_s = 90.0
+
+[[slo]]
+name = "interactive"
+ttft = { a_s = 2.0, b_s_per_input_token = 1e-4 }
+tpot_max_s = 0.1
+max_gap_g_s = 2.0
+
+[timeouts]
+t_abandon_s = 600.0
+
+[candidate]
+policy = "drain"
+replace_at = "notice"
+[candidate.aggregated]
+instance_type = "p5.48xlarge"
+tp = 8
+replicas = 3
+spot_fraction = 1.0
+
+[placement]
+zones = ["us-east-1a", "us-east-1b", "us-east-1c"]
+launch = "same_zone"
+assign = "round_robin"
+
+[lifecycle]
+boot_s = 10.0
+init_s = 5.0
+promotion_latency_s = 3.0
+
+[network.inter_zone]
+same_region = { latency_ms = 1.0, gbps_per_direction = "inf" }
+cross_region = { latency_ms = 30.0, gbps_per_direction = "inf" }
+weight_store = "per_region"
+migration_scope = "same_zone"
+
+[environment]
+victim = "fraction"
+availability = "windowed"
+notice = { lead_s = 120.0 }
+discount = 0.6
+process = { name = "regime_compound_k2", fit = { path = "spotlab/tests/fixtures/env/fit_v3_wipe.json", sha256 = "24751350cfd106e54e08d0362124bcea8bbb7d1e6f6c56d5912a1cdb0a8c07cc" } }
+h_per_instance_day = 10.0
+az_map = { "us-east-1a" = "use1-az4", "us-east-1b" = "use1-az6", "us-east-1c" = "use1-az1" }
+regions = { "us-east-1a" = "us-east-1", "us-east-1b" = "us-east-1", "us-east-1c" = "us-east-1" }
+region_coupling = "regional"
+# On independent_az control runs, the planner also sets:
+# region_coupling_reuse_az = { "us-east-1" = "us-east-1a" }
+regime_chain = "independent"
+rho = { frac_of_max = 0.0 }
+rho_region = { frac_of_max = 0.5 }
+shape = { sev_wipe = { C = 0.0, T = 0.2 } }
+
+[environment.regional_outage]
+params = { path = "spotlab/tests/fixtures/env/regional_v1.json", sha256 = "65bfd92097f94823faa2c3259de75730bfb315b00af45276b182351e1a9aab88" }
+calib = { path = "spotlab/tests/fixtures/env/regional_calib_v1.json", sha256 = "c56a063b7913473a8ead4cdaa026e5152016d492fd463c409fdb3b99a3d51034" }
+scale = 1.0
+start = "poisson"
+
+[runs]
+artifacts = { requests = "none", flows = "none" }

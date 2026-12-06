@@ -33,8 +33,8 @@
    "v3_toml": "# Golden fixture \"pd\": P/D: spot prefill, on-demand decode, KV hand-offs over the NICs\n# docs/design/outputs.md §8 (WP G); written by tools/goldens/make_fixtures.py.\nschema = \"run.v3\"\nexperiment = \"golden\"\nmode = \"long_horizon\"\nrep = 1\nseed_base = 7\nprovider = { path = \"providers/aws.toml\", sha256 = \"{{content_id}}\" }\nzone = \"us-east-1a\"\n\n[engine]\nmodel = { path = \"catalog/models/llama-3.1-8b-instruct.toml\", sha256 = \"{{content_id}}\" }\nhardware = \"h100\"\nkv_blocks = 20000\n[engine.scheduler]\nmax_num_batched_tokens = 8192\nmax_num_seqs = 64\nenable_chunked_prefill = true\nblock_size = 64\npolicy = \"fcfs\"\n\n[workload]\nfile = { path = \"spotlab/tests/golden/fixtures/w.jsonl\", sha256 = \"{{content_id}}\" }\nform = \"request\"\ncomposition = { op = \"replay\" }\n\n[windows]\nt_warm_s = 0\nt_end_s = 90\n\n[[slo]]\nname = \"interactive\"\nttft = { a_s = 2.0, b_s_per_input_token = 1e-4 }\ntpot_max_s = 0.1\nmax_gap_g_s = 2.0\n\n[timeouts]\nt_abandon_s = 600\n\n[candidate]\npolicy = \"drain\"\npd_ratio = \"1:1\"\n[candidate.prefill]\ninstance_type = \"p5.48xlarge\"\ntp = 4\nreplicas = 2\nspot_fraction = 1.0\n[candidate.decode]\ninstance_type = \"p5.48xlarge\"\ntp = 4\nreplicas = 2\nspot_fraction = 0.0\n\n[lifecycle]\nboot_s = 10\ninit_s = 5\npromotion_latency_s = 3\n\n[runs]\nartifacts = { requests = \"full\", flows = \"full\" }\n\n[environment]\nvictim = \"fraction\"\nnotice = { lead_s = 30 }\ndiscount = 0.6\navailability = \"windowed\"\nprocess = { name = \"scripted\", events = [ { event_id = 5, t_s = 20.0, pool = \"p5.48xlarge|us-east-1a|spot\", severity = { kind = \"fraction\", value = 1.0 } } ] }\n",
    "parse_scope": "run",
    "expected_ids": {
-    "run_id": "85370066e02410e6",
-    "env_id": "cc2d23e8c2bb012d",
+    "run_id": "acc18977e702380a",
+    "env_id": "3125bb9d98d74126",
     "candidate_id": "73283bdf1ecb97b3"
    }
   },
@@ -45,8 +45,8 @@
    "parse_scope": "run",
    "why": "the only mode that accepts [pair] (manifest.rs:133)",
    "expected_ids": {
-    "run_id": "bec40733b14a1e51",
-    "env_id": "5d4125e06fb8576b",
+    "run_id": "dc91c0eb1b3e12ee",
+    "env_id": "a72287bc5d0c1c5a",
     "candidate_id": "a26b17e8a3a72832"
    }
   }
@@ -124,8 +124,8 @@
    "parse_scope": "run",
    "note": "Both roles override [engine].hardware (§4.0.1 precedence). p5en.48xlarge is H200 (providers/aws.toml). Pools are in the default pool_universe (spot and on-demand of each role's type). t_offset_s puts the first trace events inside [0, 90) s.",
    "expected_ids": {
-    "run_id": "85275507a02e9961",
-    "env_id": "94a6ccbe78bae4ea",
+    "run_id": "c9dc9897366e73ca",
+    "env_id": "849d5c67b1d69d7b",
     "candidate_id": "646fb15873c755a9"
    }
   },
@@ -152,8 +152,8 @@
    "parse_scope": "identity",
    "note": "Synthetic spec and systems tree: parse + `spotlab-run identity` only (the spec is not a real AISim spec, so the run itself is not executed).",
    "expected_ids": {
-    "run_id": "257b1f4d9d2a3d53",
-    "env_id": "cc2d23e8c2bb012d",
+    "run_id": "cb42b06ed7545cb1",
+    "env_id": "3125bb9d98d74126",
     "candidate_id": "73283bdf1ecb97b3"
    }
   }
@@ -178,7 +178,7 @@
  "input_content_ids_at_rev5": {
   "providers/aws.toml": {
    "kind": "file",
-   "sha256": "d0d47e1a4c921c179f72092d8e2676289bb4fa58fba26d821b147bc0f98226c1"
+   "sha256": "1f7d5610b882dad7b4421f866c48f240477fd1af0bb5328cfe15bc933b2a10a0"
   },
   "catalog/models/llama-3.1-8b-instruct.toml": {
    "kind": "file",
@@ -235,8 +235,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "c51c54c6c74fd966",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "cf25cf50b5ad657a",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -260,8 +260,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "84d1ec822591e00a",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "e3ba5d64252968a9",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -286,8 +286,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "3a58292f11db4b59",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "b567552bce433f36",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -309,8 +309,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "d0a6f07e50d2c7db",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "f34d596079bb8e4c",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -333,8 +333,8 @@
     },
     "why": "grouping: reps share env_id and candidate_id",
     "expected_ids": {
-     "run_id": "47a8b5e499d353de",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "e0151aa4cfbb3cc6",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -357,8 +357,8 @@
     },
     "why": "survival_seed_base is not in candidate.v3 (§4.0.3)",
     "expected_ids": {
-     "run_id": "4efe1b43a5169d65",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "dfd3c68a97c80065",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -381,8 +381,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "df5298dbeff5d8e3",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "6d648169e16c1d47",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -404,8 +404,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "b290cd6448bb4ed0",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "cd8c94ea9c2fdbd4",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -431,8 +431,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "efed8a669dcbd7b1",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "f5be1e6b8d5469c2",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -456,8 +456,8 @@
     },
     "why": "[pair] is accepted only in mode event_conditioned (manifest.rs:133)",
     "expected_ids": {
-     "run_id": "3be8672296a99fe1",
-     "env_id": "5d4125e06fb8576b",
+     "run_id": "93e6a3e9e0d6dbd5",
+     "env_id": "a72287bc5d0c1c5a",
      "candidate_id": "a26b17e8a3a72832"
     }
    },
@@ -480,8 +480,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "06c3498087665cac",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "b5060ea82bee3104",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -504,8 +504,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "ea20ca5b2da7517a",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "842262474a5c3f68",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -529,8 +529,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "bcda84dbeebbefb0",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "71418e5e3d6b887a",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -554,8 +554,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "13e77ed8776dfca0",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "44cf0ca94fefa869",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -576,8 +576,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "5ced1d9940112847",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "fb0bf7c0afa0fb3a",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -598,8 +598,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "79b91ee93850783a",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "519076792ac97401",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -620,8 +620,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "697d1851dd38a4c1",
-     "env_id": "472c1144d915ff1d",
+     "run_id": "a8d352f708215563",
+     "env_id": "292c1558595dba3b",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -644,8 +644,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "8bb8aaeb9c8d8d78",
-     "env_id": "695287dedc78412f",
+     "run_id": "3cb3d1d05a2d2c26",
+     "env_id": "e3bfe013766b38ce",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -668,8 +668,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "b702c15bfc9b0756",
-     "env_id": "06fe4f6f7e5a84e9",
+     "run_id": "b65510284cbdd9d3",
+     "env_id": "ae4847e29e5cc93e",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -690,8 +690,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "6466d79efdc2b98d",
-     "env_id": "94a6ccbe78bae4ea",
+     "run_id": "d27f99aef9026396",
+     "env_id": "849d5c67b1d69d7b",
      "candidate_id": "646fb15873c755a9"
     }
    },
@@ -712,8 +712,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "a513a2e8c6848b17",
-     "env_id": "7c06937351b7caab",
+     "run_id": "894af9ebcc1d40b6",
+     "env_id": "7ae00be0f6a50b2c",
      "candidate_id": "646fb15873c755a9"
     }
    },
@@ -734,8 +734,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "c89465cd63c60d6a",
-     "env_id": "b366e5d6e5895f67",
+     "run_id": "dd183501ce24ca9f",
+     "env_id": "5d63d98906723080",
      "candidate_id": "646fb15873c755a9"
     }
    },
@@ -759,8 +759,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "fc3d6535d43b0bfe",
-     "env_id": "573b7499de0e27b1",
+     "run_id": "0ff713d74c71a231",
+     "env_id": "187eebcc5e925b7b",
      "candidate_id": "646fb15873c755a9"
     }
    },
@@ -781,8 +781,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "4c3cc4b6d460a1b2",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "8711607bb06ef902",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -804,8 +804,8 @@
     },
     "why": "Any file, opened by the pricer or not (§4.0.1 full-manifest verification). Also: a plan made before the edit is refused at resume (plan_stale), and its run.toml fails at load with input_digest_mismatch: engine.systems.",
     "expected_ids": {
-     "run_id": "c1b91df31ffd753c",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "e7a03751dadb19eb",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -825,8 +825,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "7db81e7715ce16d7",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "f4d2771cf8f11668",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -849,8 +849,8 @@
      "candidate_id": "changes"
     },
     "expected_ids": {
-     "run_id": "308a9b32c0a0852a",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "923044d48338f642",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "5f318430ae1c4b78"
     }
    },
@@ -873,8 +873,8 @@
      "candidate_id": "changes"
     },
     "expected_ids": {
-     "run_id": "cea509bef269b8b5",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "95d475ac0e5004e9",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "2044b84df52db43e"
     }
    },
@@ -899,8 +899,8 @@
     },
     "why": "grouping: candidates differing in markets share env_id",
     "expected_ids": {
-     "run_id": "b0512f7ce3bcfa68",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "f6ffbff99e3293b7",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "a6a25aae1c7fcdc8"
     }
    },
@@ -924,8 +924,8 @@
      "candidate_id": "changes"
     },
     "expected_ids": {
-     "run_id": "e43b2416b12a31f3",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "7befef4076a4d62b",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "5fdec03394678e96"
     }
    },
@@ -949,8 +949,8 @@
     },
     "why": "FloatOrInf: TOML inf literal; non-default (default 0.0)",
     "expected_ids": {
-     "run_id": "b93ed3ece295b451",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "1ddde87a6481a305",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "16c1dd5973abeac3"
     }
    }
@@ -972,8 +972,8 @@
     },
     "why": "every input moved under a new root and every InputRef.path rewritten; content unchanged",
     "expected_ids": {
-     "run_id": "85275507a02e9961",
-     "env_id": "94a6ccbe78bae4ea",
+     "run_id": "c9dc9897366e73ca",
+     "env_id": "849d5c67b1d69d7b",
      "candidate_id": "646fb15873c755a9"
     }
    },
@@ -1013,8 +1013,8 @@
     },
     "why": "MigrateParams::default (policy/migrate.rs:107), materialized for every policy",
     "expected_ids": {
-     "run_id": "85370066e02410e6",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "acc18977e702380a",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -1038,8 +1038,8 @@
     },
     "why": "policy drain: replace_at default kill (policy/mod.rs:65)",
     "expected_ids": {
-     "run_id": "85370066e02410e6",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "acc18977e702380a",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -1070,8 +1070,8 @@
     },
     "why": "candidate.v3 policy = RunConfig::policy_name() (config.rs:1481)",
     "expected_ids": {
-     "run_id": "85370066e02410e6",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "acc18977e702380a",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -1095,8 +1095,8 @@
     },
     "why": "Timeouts::t_gap_s default +inf; serialized as \"inf\" (§4.0.2 rule 3)",
     "expected_ids": {
-     "run_id": "85370066e02410e6",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "acc18977e702380a",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -1130,8 +1130,8 @@
     },
     "why": "IL SchedulerConfig defaults (src/config/scheduler.rs)",
     "expected_ids": {
-     "run_id": "85370066e02410e6",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "acc18977e702380a",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -1169,8 +1169,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "85370066e02410e6",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "acc18977e702380a",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -1194,8 +1194,8 @@
     },
     "why": "float field: TOML 90 and 90.0 both serialize as 90.0",
     "expected_ids": {
-     "run_id": "85370066e02410e6",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "acc18977e702380a",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -1214,8 +1214,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "85370066e02410e6",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "acc18977e702380a",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -1241,8 +1241,8 @@
     },
     "why": "default = spot and on_demand of each role's type; a set, sorted",
     "expected_ids": {
-     "run_id": "85370066e02410e6",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "acc18977e702380a",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -1395,8 +1395,8 @@
     },
     "why": "decode: p5.48xlarge (8 GPUs), tp 4, 2 replicas -> 2 replicas per instance -> n = 1 active instance; spot_fraction 0 -> 1 on_demand",
     "expected_ids": {
-     "run_id": "85370066e02410e6",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "acc18977e702380a",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -1430,8 +1430,8 @@
     },
     "compare_to": "standby_one",
     "expected_ids": {
-     "run_id": "e43b2416b12a31f3",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "7befef4076a4d62b",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "5fdec03394678e96"
     }
    },
@@ -1454,8 +1454,8 @@
     },
     "why": "both roles set hardware_file, so [engine].hardware is never used",
     "expected_ids": {
-     "run_id": "85275507a02e9961",
-     "env_id": "94a6ccbe78bae4ea",
+     "run_id": "c9dc9897366e73ca",
+     "env_id": "849d5c67b1d69d7b",
      "candidate_id": "646fb15873c755a9"
     }
    },
@@ -1478,8 +1478,8 @@
      "candidate_id": "same"
     },
     "expected_ids": {
-     "run_id": "85370066e02410e6",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "acc18977e702380a",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "73283bdf1ecb97b3"
     }
    },
@@ -1503,8 +1503,8 @@
     },
     "compare_to": "policy_lambda_inf_literal",
     "expected_ids": {
-     "run_id": "b93ed3ece295b451",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "1ddde87a6481a305",
+     "env_id": "3125bb9d98d74126",
      "candidate_id": "16c1dd5973abeac3"
     }
    }
@@ -2225,5 +2225,56 @@
    "canonical": "{\"market_mix\":[{\"count\":1,\"market\":\"on_demand\",\"slot\":\"active\"},{\"count\":1,\"market\":\"spot\",\"slot\":\"active\"},{\"count\":1,\"market\":\"spot\",\"slot\":\"standby\"}]}",
    "id_of": "c161ec023c2d8f1d"
   }
- ]
+ ],
+ "multizone_c1_vectors": {
+  "a0_fixture": {
+   "path": "tools/tests/fixtures/multizone_run_v3.toml",
+   "expected_ids": {
+    "run_id": "0c2095c5a24b8679",
+    "env_id": "8ebc0d53b44c96fe",
+    "candidate_id": "fa4e5302e6a4a892",
+    "calib_key": "490a62a01f976a43"
+   },
+   "expected_inputs": {
+    "engine.model": {
+     "kind": "file",
+     "sha256": "c51454ea3ecefb1e14554d6b0fcb10d14162beb407e78f352e7d8ef98d9e48d5"
+    },
+    "environment.process.fit": {
+     "kind": "file",
+     "sha256": "24751350cfd106e54e08d0362124bcea8bbb7d1e6f6c56d5912a1cdb0a8c07cc"
+    },
+    "environment.regional_outage.calib": {
+     "kind": "file",
+     "sha256": "c56a063b7913473a8ead4cdaa026e5152016d492fd463c409fdb3b99a3d51034"
+    },
+    "environment.regional_outage.params": {
+     "kind": "file",
+     "sha256": "65bfd92097f94823faa2c3259de75730bfb315b00af45276b182351e1a9aab88"
+    },
+    "provider": {
+     "kind": "file",
+     "sha256": "1f7d5610b882dad7b4421f866c48f240477fd1af0bb5328cfe15bc933b2a10a0"
+    },
+    "workload.file": {
+     "kind": "file+sidecar",
+     "sha256": "6a808e6c9646dd5b59a53084eec315bee5f4c48d48ce8c1f21f719ad9c5ba4cc"
+    }
+   }
+  },
+  "invariants": [
+   "placement_single_zone_normalizes_to_absent",
+   "rho_region_zero_independent_normalizes_to_absent",
+   "rho_region_zero_per_region_retained",
+   "sev_wipe_zero_on_v2_normalizes_to_absent",
+   "sev_wipe_zero_on_nonzero_v3_retained",
+   "regional_outage_scale_zero_verifies_inputs_then_normalizes",
+   "region_coupling_normalizes_when_b1_b2_absent",
+   "region_coupling_reuse_az_empty_normalizes_to_absent",
+   "rho_frac_of_max_zero_not_normalized_to_scalar",
+   "calib_key_invariant_to_coupling_reuse_az_and_calib_ref",
+   "matched_fleet_key_stable_across_az_rotations",
+   "validation_runs_before_normalization"
+  ]
+ }
 }

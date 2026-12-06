@@ -13,7 +13,7 @@ import tomli_w
 from .. import outputs as OUT
 from .. import search3 as S3
 from ..feasibility import Context
-from ..ids import id_of, identity_batch, rep_seed, snapshot_inputs, split_of
+from ..ids import canonical_json, id_of, identity_batch, matched_fleet_key, rep_seed, snapshot_inputs, split_of
 from ..legacy_pricing import read_provider, rebill_eligible
 from .common import MODES, Options, PlanError, load_spec, options_dict, spec_hash
 from .candidates import Candidate, build_context, enumerate_candidates, shape_table
@@ -21,13 +21,19 @@ from .reduction import apply_reduction, dedup_on_demand, ff_rebill_groups
 from .cells import Cell, burstiness_B, expand_cells, mark_headline, refund_horizon_s, resolve_t_end, robustness_cells
 from .frontier import Frontier
 from .pricing import resolve_pricing
-from .run_config import HAZARD_FREE_PROCESSES, PlannedRun, ec_k_set, ec_t0, ensure_refstats, pd_per_instance_note, pin_run_inputs, run_config
+from .run_config import (HAZARD_FREE_PROCESSES, PlannedRun, ec_k_set, ec_t0, ensure_refstats,
+                         normalized_placement, pd_per_instance_note, pin_run_inputs, run_config)
 
 
 def _merge_ff_eligibility(meta: dict, other: dict) -> None:
     if meta.get("ff_rebill_eligible") is False or other.get("ff_rebill_eligible") is False:
         meta["ff_rebill_eligible"] = False
         meta.pop("ff_siblings", None)
+
+
+def _placement_remap_key(cfg: dict) -> Optional[str]:
+    p = normalized_placement(cfg)
+    return None if p is None else canonical_json(p)
 
 
 def resolve_run_identities(runs: Dict[str, PlannedRun], opts: Options) -> None:
@@ -38,14 +44,26 @@ def resolve_run_identities(runs: Dict[str, PlannedRun], opts: Options) -> None:
     if semantic:
         configs = [{k: v for k, v in r.config.items() if not k.startswith("_")} for r in semantic]
         resolved = identity_batch(configs, opts.spotlab_bin or opts.root / "bin/spotlab-run", opts.root)
-        # Resolve synthetic discount siblings with the same authoritative IDs as
-        # their real runs in the observed-price arms.
-        candidate_ids = {r.meta["candidate_key"]: ids["candidate_id"]
-                         for r, ids in zip(semantic, resolved, strict=True) if "candidate_key" in r.meta}
+        # Resolve synthetic discount siblings by (provisional key, resolved placement, rep) so
+        # each sibling gets the candidate id of its physical placement (multizone.md §5).
+        candidate_ids = {}
+        candidate_ids_by_placement = {}
+        for r, ids in zip(semantic, resolved, strict=True):
+            if "candidate_key" in r.meta:
+                prov = r.meta["candidate_key"]
+                pkey = _placement_remap_key(r.config)
+                rep = r.config.get("rep")
+                candidate_ids[prov] = ids["candidate_id"]
+                candidate_ids_by_placement[(prov, pkey, rep)] = ids["candidate_id"]
         for r in semantic:
             if r.config.get("pricing") == {"model": "discount"}:
+                pkey = _placement_remap_key(r.config)
+                rep = r.config.get("rep")
                 for sibling in r.meta.get("ff_siblings", []):
-                    sibling["candidate_key"] = candidate_ids[sibling["candidate_key"]]
+                    prov = sibling["candidate_key"]
+                    sibling["candidate_key"] = candidate_ids_by_placement.get(
+                        (prov, pkey, rep), candidate_ids[prov]
+                    )
             del runs[r.planner_key]
         for r, ids in zip(semantic, resolved, strict=True):
             key = ids["run_id"]
@@ -58,6 +76,16 @@ def resolve_run_identities(runs: Dict[str, PlannedRun], opts: Options) -> None:
             else:
                 r.planner_key = r.meta["planner_key"] = key
                 r.meta["candidate_key"] = ids["candidate_id"]
+                if "preset" in r.meta:
+                    p = r.config.get("placement") or {}
+                    zones = p.get("zones") or [r.config.get("zone")]
+                    r.meta["matched_fleet_key"] = matched_fleet_key(
+                        ids["r"],
+                        r.meta["preset"],
+                        len(zones),
+                        p.get("launch", "same_zone"),
+                        p.get("assign", "round_robin"),
+                    )
                 r.inputs = ids["inputs"]
                 runs[key] = r
     for r in runs.values():

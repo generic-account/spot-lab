@@ -31,7 +31,9 @@ pub use avail_params::{
 };
 pub use conditioned::{ec_age, ec_event_id, ec_pick_composition, ec_t0, EventConditioned};
 pub use fit::{
-    FitV2, SeverityByRegime, SeverityDist, Shape, ShapeOverrides, DAY_S, SEV_MEAN_FLOOR,
+    FitFile, FitV2, SeverityByRegime, SeverityDist, Shape, ShapeOverrides, WipeByRegime, DAY_S,
+    FIT_SCHEMA, FIT_SCHEMA_V3, MODEL_REGIME_COMPOUND_K2, MODEL_REGIME_COMPOUND_K2_WIPE,
+    SEV_MEAN_FLOOR,
 };
 pub use reference::reference_stats;
 pub use regime::{RegimeChainMode, RegimeCompound, RegimeCompoundSpec, Rho};

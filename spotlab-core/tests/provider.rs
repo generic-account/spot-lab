@@ -90,6 +90,80 @@ fn loads_providers_aws_toml() {
     assert_eq!(model.transfer.cost_usd(gb, PathClass::SameZone), Some(0.0));
     assert!((model.transfer.cost_usd(gb, PathClass::CrossZone).unwrap() - 0.02).abs() < 1e-12);
     assert_eq!(model.transfer.cost_usd(gb, PathClass::Egress), None);
+
+    // MZ0 transfer terms: inter-region EC2 and S3 -> EC2 (same-region free; cross-region OUT).
+    assert_eq!(model.transfer.cost_usd(gb, PathClass::StoreSameRegion), Some(0.0));
+    assert!(
+        (model
+            .transfer
+            .cost_usd_for_regions(gb, PathClass::CrossRegion, Some("us-east-1"), Some("us-east-2"))
+            .unwrap()
+            - 0.01)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (model
+            .transfer
+            .cost_usd_for_regions(gb, PathClass::CrossRegion, Some("us-east-1"), Some("us-west-2"))
+            .unwrap()
+            - 0.02)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (model
+            .transfer
+            .cost_usd_for_regions(
+                gb,
+                PathClass::StoreCrossRegion,
+                Some("us-east-1"),
+                Some("us-west-2"),
+            )
+            .unwrap()
+            - 0.02)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (model
+            .transfer
+            .cost_usd_for_regions(
+                gb,
+                PathClass::StoreCrossRegion,
+                Some("us-east-1"),
+                Some("us-east-2"),
+            )
+            .unwrap()
+            - 0.01)
+            .abs()
+            < 1e-12
+    );
+    assert_eq!(
+        model.transfer.cost_usd_for_regions(
+            gb,
+            PathClass::CrossRegion,
+            Some("eu-west-1"),
+            Some("us-east-1"),
+        ),
+        None
+    );
+
+    // MZ0 network terms, AZ IDs, and regional offerings.
+    assert!(!model.network.efa_cross_zone);
+    assert_eq!(model.network.cross_az_latency_ms, Some(1.0));
+    assert_eq!(model.regions["us-east-1"].az_ids.len(), 6);
+    assert_eq!(model.regions["us-east-2"].az_ids.len(), 3);
+    assert_eq!(model.regions["us-west-2"].az_ids.len(), 4);
+    for s0_type in ["p5.48xlarge", "p5en.48xlarge", "g7e.24xlarge", "g7e.48xlarge"] {
+        let ty = model.catalog.instance_type(s0_type).unwrap();
+        for reg in ["us-east-1", "us-east-2", "us-west-2"] {
+            assert!(ty.is_offered_in(reg, None), "{s0_type} in {reg}");
+        }
+    }
+    let p5e = model.catalog.instance_type("p5e.48xlarge").unwrap();
+    assert!(!p5e.is_offered_in("us-east-1", None));
+    assert!(p5e.is_offered_in("us-east-2", None));
 }
 
 #[test]

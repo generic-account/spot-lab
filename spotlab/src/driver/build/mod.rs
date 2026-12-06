@@ -55,6 +55,7 @@ mod fleet;
 mod hardware;
 mod manifest;
 mod network;
+pub mod placement;
 mod workload;
 
 pub use engine::*;
@@ -63,6 +64,7 @@ pub use fleet::*;
 pub use hardware::*;
 pub use manifest::*;
 pub use network::*;
+pub use placement::*;
 pub(crate) use workload::open_request_file;
 use workload::*;
 

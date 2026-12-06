@@ -1,0 +1,34 @@
+{
+  "schema": "env.fit.v3",
+  "model": "regime_compound_k2_wipe",
+  "fitted_on": [
+    "synthetic:aws2_fixture"
+  ],
+  "params": {
+    "pi_T": 0.1,
+    "kappa": 8.0,
+    "tau_T_s": 21600.0,
+    "severity": {
+      "C": {
+        "mean": 0.3,
+        "conc": 4.0
+      },
+      "T": {
+        "mean": 0.5,
+        "conc": 2.0
+      }
+    },
+    "sev_wipe": {
+      "C": 0.0,
+      "T": 0.2
+    },
+    "unavailable": {
+      "dist": "none",
+      "samples_s": []
+    }
+  },
+  "m0_mode": "excise",
+  "h_estimate_per_instance_day": 10.0,
+  "h_by_source": {},
+  "notes": "Synthetic env.fit.v3 fixture for multizone C1/B3 tests (docs/design/multizone.md §3.3, §3.5)."
+}

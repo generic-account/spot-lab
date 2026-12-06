@@ -132,16 +132,161 @@ def detect_s(cfg: dict) -> float:
     return float((cfg.get("policy") or {}).get("detect_s", 0.0))
 
 
-def refstats_key(cfg: dict, horizon_s: float, replace_delay: float) -> str:
+def normalized_placement(cfg: dict) -> Optional[dict]:
+    """Normalized `[placement]` table, or `None` when absent or equal to `[cfg['zone']]`
+    (`multizone.md` §5)."""
+    p = cfg.get("placement")
+    if not isinstance(p, dict):
+        return None
+    zones = list(p.get("zones") or [])
+    if len(zones) == 1 and zones[0] == cfg.get("zone"):
+        return None
+    return {
+        "zones": zones,
+        "launch": p.get("launch", "same_zone"),
+        "assign": p.get("assign", "round_robin"),
+    }
+
+
+def load_verified_fit(fit_ref, root: Optional[Path] = None, *, data_root: Optional[Path] = None) -> dict:
+    """Load and parse a verified `process.fit` JSON (`multizone.md` §3.3, §5).
+
+    Enforces the reader contract:
+    - `env.fit.v2` + `model == "regime_compound_k2"`
+    - `env.fit.v3` + `model == "regime_compound_k2_wipe"` with `params.sev_wipe` weights in [0, 1]
+    - every other combination is refused.
+    If `fit_ref` is an `InputRef` dict `{path, sha256}`, verifies its SHA-256 before parsing.
+    """
+    raw_path = Path(input_path(fit_ref))
+    if raw_path.is_absolute():
+        resolved = raw_path
+    else:
+        resolved = raw_path
+        for base in (root, data_root):
+            if base is not None and (Path(base) / raw_path).exists():
+                resolved = Path(base) / raw_path
+                break
+        else:
+            if root is not None:
+                resolved = Path(root) / raw_path
+    if isinstance(fit_ref, dict):
+        expected = fit_ref.get("sha256")
+        actual = content_id(resolved, "file")
+        if actual != expected:
+            raise PlanError(f"input_digest_mismatch: environment.process.fit ({resolved})")
+    try:
+        doc = json.loads(resolved.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PlanError(f"environment.process.fit {resolved}: {exc}") from exc
+    schema = doc.get("schema")
+    model = doc.get("model")
+    if schema == "env.fit.v2":
+        if model != "regime_compound_k2":
+            raise PlanError(f"environment.process.fit: env.fit.v2 requires model regime_compound_k2 (got {model!r})")
+    elif schema == "env.fit.v3":
+        if model != "regime_compound_k2_wipe":
+            raise PlanError(
+                f"environment.process.fit: env.fit.v3 requires model regime_compound_k2_wipe (got {model!r})"
+            )
+        wipe = (doc.get("params") or {}).get("sev_wipe")
+        if not isinstance(wipe, dict) or set(wipe.keys()) != {"C", "T"}:
+            raise PlanError("environment.process.fit: env.fit.v3 requires params.sev_wipe = {C, T}")
+        for reg in ("C", "T"):
+            val = wipe[reg]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or not (0.0 <= float(val) <= 1.0):
+                raise PlanError(f"environment.process.fit: params.sev_wipe.{reg} = {val!r} must be finite in [0, 1]")
+    else:
+        raise PlanError(f"environment.process.fit: unsupported schema {schema!r} (expected env.fit.v2 or env.fit.v3)")
+    return doc
+
+
+def _rho_region_nonzero(rho_region) -> bool:
+    if rho_region is None:
+        return False
+    if isinstance(rho_region, str):
+        return rho_region == "max"
+    if isinstance(rho_region, (int, float)) and not isinstance(rho_region, bool):
+        return float(rho_region) != 0.0
+    if isinstance(rho_region, dict):
+        if "frac_of_max" in rho_region:
+            return float(rho_region["frac_of_max"]) != 0.0
+        return any(float(v) != 0.0 for v in rho_region.values())
+    return True
+
+
+def needs_run_v3(cfg: dict, root: Optional[Path] = None, *, data_root: Optional[Path] = None) -> bool:
+    """Whether `cfg` promotes to `run.v3` (`multizone.md` §5, pricing-providers §4.0).
+
+    Triggers on pricing, `market_mix`, non-normalized `[placement]`, `az_map`, `regions`,
+    `region_coupling`, `region_coupling_reuse_az`, `rho.frac_of_max` (any value), non-zero
+    `rho_region`, `regime_chain = "per_region"`, `regional_outage`, `shape.sev_wipe`, an
+    `env.fit.v3` fit file, or `[network.inter_zone]`.
+    """
+    if cfg.get("pricing") is not None:
+        return True
+    cand = cfg.get("candidate") or {}
+    if any("market_mix" in (cand.get(r) or {}) for r in ("aggregated", "prefill", "decode")):
+        return True
+    if normalized_placement(cfg) is not None:
+        return True
+    if "inter_zone" in (cfg.get("network") or {}):
+        return True
+    env = cfg.get("environment") or {}
+    if env.get("az_map") or env.get("regions") or env.get("region_coupling") is not None or env.get("region_coupling_reuse_az"):
+        return True
+    rho = env.get("rho")
+    if isinstance(rho, dict) and "frac_of_max" in rho:
+        return True
+    if _rho_region_nonzero(env.get("rho_region")):
+        return True
+    if env.get("regime_chain") == "per_region":
+        return True
+    if env.get("regional_outage") is not None:
+        return True
+    shape = env.get("shape")
+    if isinstance(shape, dict) and "sev_wipe" in shape:
+        return True
+    proc = env.get("process") or {}
+    if proc.get("name") == "regime_compound_k2" and "fit" in proc:
+        fit_ref = proc["fit"]
+        fit_path = Path(input_path(fit_ref))
+        # Load and verify `process.fit` whenever it exists (or is an InputRef); non-existent bare
+        # placeholder paths in synthetic failure-free/unit tests remain on run.v2 unless verified.
+        exists = fit_path.is_absolute() and fit_path.exists()
+        if not exists and not fit_path.is_absolute():
+            exists = any(b is not None and (Path(b) / fit_path).exists() for b in (root, data_root))
+        if isinstance(fit_ref, dict) or exists:
+            fit = load_verified_fit(fit_ref, root=root, data_root=data_root)
+            if fit.get("schema") == "env.fit.v3":
+                return True
+    return False
+
+
+def refstats_key(
+    cfg: dict,
+    horizon_s: float,
+    replace_delay: float,
+    *,
+    r_env: Optional[dict] = None,
+    observer: Optional[dict] = None,
+) -> str:
     """Cache key of one reference-statistics computation: everything spotlab-refstats reads
     (environment, the candidate's slot fleet, pool universe, provider/zone, seed) + H and D, and
-    `[policy] detect_s` when non-zero (keys of runs without it are unchanged)."""
+    `[policy] detect_s` when non-zero; extended with resolved placement, `R_env`, and observer
+    protocol when present (keys of runs without multizone fields are unchanged; multizone.md A.1)."""
     fleet = {r: cfg["candidate"][r] for r in ("aggregated", "prefill", "decode") if r in cfg["candidate"]}
     key = {"environment": cfg["environment"], "fleet": fleet, "pool_universe": cfg["pool_universe"],
            "provider": cfg["provider"], "zone": cfg["zone"], "seed_base": cfg["seed_base"], "rep": cfg["rep"],
            "horizon_s": float(horizon_s), "replace_delay_s": float(replace_delay)}
     if detect_s(cfg) != 0.0:
         key["detect_s"] = detect_s(cfg)
+    placement = normalized_placement(cfg)
+    if placement is not None:
+        key["placement"] = placement
+    if r_env is not None:
+        key["r_env"] = r_env
+    if observer is not None:
+        key["observer"] = observer
     return id_of(key)
 
 
@@ -432,7 +577,7 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
         cfg["pricing"] = cell.resolved_pricing
         if rep in cell.price_starts:
             cfg["t0_utc"] = cell.price_starts[rep].isoformat()
-    if cell.resolved_pricing is not None or any("market_mix" in cand.table[r] for r in cand.roles):
+    if needs_run_v3(cfg, opts.root, data_root=opts.data_root):
         cfg["schema"] = "run.v3"
         cfg["candidate"] = {k: v for k, v in cand.v3_table().items() if k != "policy_params"}
         if "max_tail_s" in w:

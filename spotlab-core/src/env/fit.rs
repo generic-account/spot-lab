@@ -62,6 +62,35 @@ pub struct SeverityByRegime {
     pub t: SeverityDist,
 }
 
+/// Pool-wipe mixture weight per regime (`env.fit.v3` and `[environment] shape.sev_wipe`,
+/// multizone.md §3.3): `f ~ w_r * delta_1 + (1 - w_r) * Beta(m_r, c_r)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WipeByRegime {
+    #[serde(rename = "C")]
+    pub c: f64,
+    #[serde(rename = "T")]
+    pub t: f64,
+}
+
+impl WipeByRegime {
+    pub fn is_zero(&self) -> bool {
+        self.c == 0.0 && self.t == 0.0
+    }
+
+    pub fn validate(&self, field: &str) -> Result<(), CoreError> {
+        for (name, v) in [("C", self.c), ("T", self.t)] {
+            if !(v.is_finite() && (0.0..=1.0).contains(&v)) {
+                return Err(CoreError::invalid(
+                    format!("{field}.{name}"),
+                    format!("{v} must be finite and in [0, 1]"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Unavailability part of the fitted params.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UnavailableParams {
@@ -96,6 +125,9 @@ pub struct ShapeOverrides {
     pub sev_t: Option<SeverityDist>,
     /// Sets both regimes' severity mean (concentrations kept).
     pub sev_mean: Option<f64>,
+    /// Overrides per-regime pool-wipe weights (`{ C, T }`, multizone.md §3.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sev_wipe: Option<WipeByRegime>,
 }
 
 impl Shape {
@@ -208,7 +240,78 @@ pub struct FitV2 {
 }
 
 pub const FIT_SCHEMA: &str = "env.fit.v2";
+pub const FIT_SCHEMA_V3: &str = "env.fit.v3";
 pub const MODEL_REGIME_COMPOUND_K2: &str = "regime_compound_k2";
+pub const MODEL_REGIME_COMPOUND_K2_WIPE: &str = "regime_compound_k2_wipe";
+
+/// Parsed `env.fit.v2` or `env.fit.v3` file enforcing the multizone.md §3.3 reader contract:
+/// - `env.fit.v2` + `regime_compound_k2` -> accepted with `sev_wipe = { C: 0, T: 0 }`;
+/// - `env.fit.v3` + `regime_compound_k2_wipe` -> accepted with required `params.sev_wipe` in `[0, 1]`;
+/// - every other (schema, model) combination -> refused.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FitFile {
+    pub fit: FitV2,
+    pub sev_wipe: WipeByRegime,
+}
+
+impl FitFile {
+    pub fn is_v3(&self) -> bool {
+        self.fit.schema == FIT_SCHEMA_V3
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, CoreError> {
+        let v: serde_json::Value = serde_json::from_str(s)
+            .map_err(|e| CoreError::parse("env.fit JSON", "", e.to_string()))?;
+        let schema = v
+            .get("schema")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_owned();
+        match schema.as_str() {
+            FIT_SCHEMA => {
+                let fit = FitV2::from_json_str(s)?;
+                Ok(FitFile {
+                    fit,
+                    sev_wipe: WipeByRegime::default(),
+                })
+            }
+            FIT_SCHEMA_V3 => {
+                let sev_wipe_val = v
+                    .get("params")
+                    .and_then(|p| p.get("sev_wipe"))
+                    .ok_or_else(|| {
+                        CoreError::invalid("params.sev_wipe", "required in env.fit.v3")
+                    })?
+                    .clone();
+                let sev_wipe: WipeByRegime = serde_json::from_value(sev_wipe_val)
+                    .map_err(|e| CoreError::parse("params.sev_wipe", "", e.to_string()))?;
+                sev_wipe.validate("params.sev_wipe")?;
+                let fit: FitV2 = serde_json::from_value(v)
+                    .map_err(|e| CoreError::parse("env.fit.v3 JSON", "", e.to_string()))?;
+                if fit.model != MODEL_REGIME_COMPOUND_K2_WIPE {
+                    return Err(CoreError::UnknownImpl {
+                        component: "env.fit.model",
+                        name: fit.model,
+                    });
+                }
+                fit.params.validate()?;
+                Ok(FitFile { fit, sev_wipe })
+            }
+            _ => Err(CoreError::Schema {
+                expected: "env.fit.v2 or env.fit.v3",
+                found: schema,
+            }),
+        }
+    }
+
+    pub fn load(path: &Path) -> Result<Self, CoreError> {
+        let s = std::fs::read_to_string(path).map_err(|source| CoreError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        Self::from_json_str(&s)
+    }
+}
 
 impl FitV2 {
     pub fn from_json_str(s: &str) -> Result<Self, CoreError> {
@@ -260,5 +363,44 @@ mod tests {
         let err = toml::from_str::<ShapeOverrides>("pi_T = 0.2").unwrap_err();
         assert!(err.to_string().contains("unknown field"), "{err}");
         assert!(serde_json::from_str::<ShapeOverrides>(r#"{"tau_t": 10}"#).is_err());
+
+        let wipe: ShapeOverrides =
+            toml::from_str("sev_wipe = { C = 0.0, T = 0.2 }").unwrap();
+        assert_eq!(wipe.sev_wipe, Some(WipeByRegime { c: 0.0, t: 0.2 }));
+    }
+
+    #[test]
+    fn fit_file_reader_contract_matrix() {
+        let base_params = r#""pi_T":0.1,"kappa":8.0,"tau_T_s":21600.0,"severity":{"C":{"mean":0.3,"conc":4.0},"T":{"mean":0.5,"conc":2.0}}"#;
+        let v2_ok = format!(
+            r#"{{"schema":"env.fit.v2","model":"regime_compound_k2","params":{{{base_params}}},"h_estimate_per_instance_day":10.0}}"#
+        );
+        let v3_ok = format!(
+            r#"{{"schema":"env.fit.v3","model":"regime_compound_k2_wipe","params":{{{base_params},"sev_wipe":{{"C":0.0,"T":0.2}}}},"h_estimate_per_instance_day":10.0}}"#
+        );
+        let v2_bad_model = v2_ok.replace("regime_compound_k2", "regime_compound_k2_wipe");
+        let v3_bad_model = v3_ok.replace("regime_compound_k2_wipe", "regime_compound_k2");
+        let v3_no_wipe = format!(
+            r#"{{"schema":"env.fit.v3","model":"regime_compound_k2_wipe","params":{{{base_params}}},"h_estimate_per_instance_day":10.0}}"#
+        );
+        let v3_oob_wipe = v3_ok.replace(r#""T":0.2"#, r#""T":1.5"#);
+
+        // Old loader accepts v2 only; rejects v3.
+        assert!(FitV2::from_json_str(&v2_ok).is_ok());
+        assert!(FitV2::from_json_str(&v3_ok).is_err());
+
+        // New loader accepts v2 (w = 0) and v3 (with sev_wipe in [0, 1]); refuses all mismatches.
+        let f2 = FitFile::from_json_str(&v2_ok).unwrap();
+        assert!(!f2.is_v3());
+        assert!(f2.sev_wipe.is_zero());
+
+        let f3 = FitFile::from_json_str(&v3_ok).unwrap();
+        assert!(f3.is_v3());
+        assert_eq!(f3.sev_wipe, WipeByRegime { c: 0.0, t: 0.2 });
+
+        assert!(FitFile::from_json_str(&v2_bad_model).is_err());
+        assert!(FitFile::from_json_str(&v3_bad_model).is_err());
+        assert!(FitFile::from_json_str(&v3_no_wipe).is_err());
+        assert!(FitFile::from_json_str(&v3_oob_wipe).is_err());
     }
 }
