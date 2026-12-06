@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, HashMap};
 use super::{CancelLocation, CancelOutcome, Engine, EventKind, FailureReason, PoolId, WorkerId};
 use crate::request::Request;
 use crate::scheduler::scheduler::Held;
+use crate::scheduler::compat_shim::PipeContract; // CONV-SHIM: delete at the conv-sched merge
 
 /// SPOTLAB: patch 8. How a migration copies the KV (§3.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -683,13 +684,12 @@ impl Engine {
         // SPOTLAB: PP package 4 (review). A pipelined source has computed KV
         // only up to its retired frontier: rows of batches still in flight
         // are copied by the delta.
-        let pp = w.pp.is_some();
         let Some(n0) = w
             .scheduler
             .running()
             .iter()
             .find(|r| r.request_id == m.req_id)
-            .map(|r| if pp { w.scheduler.pp_retired_frontier(r) } else { r.num_computed_tokens })
+            .map(|r| w.scheduler.retired_frontier(r))
         else {
             // Not running (preempted): the next boundary aborts it.
             return;
@@ -820,15 +820,14 @@ impl Engine {
                 Stage::Phase1Done { .. } => true,
                 _ => false,
             };
-            // SPOTLAB: PP package 4. A pipelined source freezes a request
-            // only with none of its entries in flight.
+            // Convergence stepping rule 5: a source freezes a request only
+            // with none of its entries in flight (every P, every Q).
             let m = &self.mig.by_id[&id];
-            let in_flight = self.topology.pools[pool].worker(m.src_slot).pp.is_some()
-                && self.topology.pools[pool]
-                    .worker(m.src_slot)
-                    .scheduler
-                    .pp_entries_in_flight(&m.req_id)
-                    > 0;
+            let in_flight = self.topology.pools[pool]
+                .worker(m.src_slot)
+                .scheduler
+                .entries_in_flight(&m.req_id)
+                > 0;
             if ready && !in_flight {
                 self.freeze_migration(id);
             }
@@ -863,6 +862,8 @@ impl Engine {
             self.abort_migration(id, MigrationAbortReason::NoCapacity, false);
             return;
         }
+        // An overlap scheduler's deferred first token goes out (and commits) now.
+        self.pipe_release_first_token(pool, src_slot, &req_id);
         let p = &mut self.topology.pools[pool];
         let w = p.worker_mut(src_slot);
         let src = w.id();
@@ -870,12 +871,6 @@ impl Engine {
             .scheduler
             .take_running(&req_id)
             .expect("a head freezes while running");
-        // An overlap scheduler's deferred first token goes out now.
-        if let Some(k) = w.overlap_first_tokens.iter().position(|r| *r == req_id) {
-            w.overlap_first_tokens.remove(k);
-            w.prefilled.retain(|r| *r != req_id);
-            p.router.on_prefill_complete(&req_id, src, now);
-        }
         let mgr = p.worker(src_slot).scheduler.kv_cache_manager();
         let (bytes, total, prior) = match self.mig.by_id[&id].stage {
             Stage::Phase1Done { n0, bytes: b1 } => {
@@ -1181,8 +1176,9 @@ impl Engine {
     /// | Where | What happens |
     /// |---|---|
     /// | pending arrival, waiting, staging, refused | removed now (its KV freed); the failure surfaces in the next step at the current time |
-    /// | running, promoting | at its worker's next pass boundary, like a cancel; the pass in flight never commits for it |
-    /// | queued hand-off, hand-off, frozen migration | `Err`: too late |
+    /// | running | removed now, like a cancel (convergence §2(b)); its entries in flight commit nothing |
+    /// | promoting | once its promotion lands, like a cancel |
+    /// | hand-off, frozen migration | `Err`: too late |
     ///
     /// A queued (not frozen) migration of the request is withdrawn
     /// (`Policy`) first.
@@ -1190,7 +1186,7 @@ impl Engine {
         if self.cancelling.contains_key(id) {
             return Err(format!("request {id} is already being cancelled or evicted"));
         }
-        if self.queued_handoffs.contains_key(id) || self.parked.contains_key(id) {
+        if self.parked.contains_key(id) {
             return Err(format!("request {id} is in a hand-off: too late to evict"));
         }
         if let Some(&mig) = self.mig.by_req.get(id) {
@@ -1239,15 +1235,9 @@ impl Engine {
             Held::Staging => CancelLocation::Staging,
             Held::Refused => CancelLocation::Refused,
         };
-        if matches!(held, Held::Running | Held::Promoting) {
+        if held == Held::Promoting {
             self.cancelling.insert(id.to_string(), Some((pool, slot)));
             self.mig.evicting.insert(id.to_string(), now);
-            for p in self.pending_passes.iter_mut().filter(|p| p.t_end > now) {
-                p.tokens.retain(|(r, _)| r != id);
-            }
-            if held == Held::Running {
-                self.maybe_wake_worker(pool, slot, now);
-            }
             return Ok(CancelOutcome::Deferred(location));
         }
         let w = self.topology.pools[pool].worker_mut(slot);
@@ -1256,6 +1246,13 @@ impl Engine {
             .scheduler
             .cancel_request(id, now)
             .ok_or_else(|| format!("request {id} could not be removed"))?;
+        if held == Held::Running {
+            // Its async V2 state goes as with a cancel (the abort rides the next step).
+            w.scheduler.after_waiting_cancel(&req);
+            if w.scheduler.is_async_v2() {
+                self.pipe_wake(pool, slot);
+            }
+        }
         self.forget_removed(pool, slot, &req, true, false);
         self.fail(req, pool, Some(rank), FailureReason::Evicted);
         self.push_first(EventKind::Report);

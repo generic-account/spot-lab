@@ -195,7 +195,10 @@ impl PipeContract for Scheduler {
     }
 
     fn cancel_running(&mut self, request_id: &str) -> Option<()> {
-        self.pp_cancel_running(request_id)
+        // A running request is in no transfer queue, so `now` is never read.
+        let r = self.cancel_request(request_id, 0.0)?;
+        self.pp_forget_cancelled(&r);
+        Some(())
     }
 
     fn take_handoff_ready(&mut self) -> Vec<Request> {

@@ -980,16 +980,21 @@ fn worker_requests_hide_a_request_being_evicted() {
     assert!(e.worker_transfer_bytes(w, 1000).unwrap() > e.worker_transfer_bytes(w, 100).unwrap());
 }
 
-/// A request whose prefill pass runs with its hand-off queued is too late
-/// to evict.
+/// A request whose prefill pass is running is evicted now (convergence §2(b): its hand-off would
+/// only start at the batch's retirement); one on the link is too late.
 #[test]
-fn evicting_a_queued_handoff_is_an_error() {
+fn evicting_a_running_prefill_removes_it_now() {
     let mut e = pd(1e9);
     e.submit(Request::new("a".into(), 0, 0.0, 1000, 30));
-    while !e.queued_handoffs.contains_key("a") {
+    while !e.has_batches_in_flight() {
         e.step().unwrap();
     }
-    assert!(e.evict_request("a").is_err());
+    // Moved expectation (conv-pipe): was `Err` (queued hand-off); the queued state is gone.
+    assert_eq!(e.evict_request("a"), Ok(CancelOutcome::Removed(CancelLocation::Running)));
+    while e.handoffs_in_flight() == 0 && e.next_event_time().is_some() {
+        e.step().unwrap();
+    }
+    assert_eq!(e.handoff_stats().transfers, 0);
 }
 
 // ----------------------------------------------------------------------

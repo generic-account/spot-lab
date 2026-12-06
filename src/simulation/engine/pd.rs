@@ -26,7 +26,6 @@
 
 use super::*;
 use crate::kv_cache::{KvLeg, KvTransferKind, KvTransferSpec};
-use crate::scheduler::PpRetired;
 
 /// SPOTLAB: PP package 4. The prefill → decode KV connector's semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -201,35 +200,6 @@ impl Engine {
             && req.pd_base.is_none()
         {
             req.pd_base = Some(req.num_output_tokens);
-        }
-    }
-
-    /// A retired batch of a NIXL prefill pool commits nothing to the client:
-    /// its sampled tokens are internal and its first tokens are reported as
-    /// the hand-offs start.
-    pub(super) fn pd_strip_prefill_outputs(role: PoolRole, retired: &mut PpRetired) {
-        if matches!(role, PoolRole::DisaggPrefill) {
-            retired.tokens.clear();
-            retired.prefilled.clear();
-        }
-    }
-
-    /// After a retirement on PP prefill replica `(pool, slot)`: every
-    /// request whose prefill is complete leaves the pipeline, holding its
-    /// blocks, and its hand-off starts now.
-    pub(super) fn pd_hand_off_pp(&mut self, pool: PoolId, slot: usize) {
-        if !matches!(self.topology.role_for_pool(pool), PoolRole::DisaggPrefill) {
-            return;
-        }
-        let now = self.current_time;
-        let w = self.topology.pools[pool].worker_mut(slot);
-        let gid = w.global_id;
-        let handed = w.scheduler.take_pp_prefill_complete();
-        for req in handed {
-            let id = req.request_id.clone();
-            self.handoff_source.insert(id.clone(), gid);
-            self.queued_handoffs.insert(id.clone(), req);
-            self.push(now, EventKind::HandoffStart(id));
         }
     }
 

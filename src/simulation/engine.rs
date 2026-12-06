@@ -27,12 +27,14 @@ pub type PoolId = usize;
 
 // SPOTLAB: patch 8
 mod migration;
-// SPOTLAB: PP (docs/design/pp.md §3.2).
-mod pp_stage;
-pub use pp_stage::{
-    PpBatchRecord, PpComputeRecord, PpHopRecord, PpPoolMeta, PpRequestRecord, PpTiming, PpTrace, StageSplit,
+// Convergence §2(b): one batch executor per replica leader (docs/design/pp.md §3.2 at P >= 2).
+mod pipe;
+pub use pipe::{
+    PassEventStats, PassStageTimes, PipeConfig, PpBatchRecord, PpComputeRecord, PpHopRecord, PpPassTimes,
+    PpPoolMeta, PpRequestRecord, PpTiming, PpTrace, QueueMode, StageSplit, StageTiming, Timeline,
 };
-use pp_stage::{PpPipe, PpStart};
+pub(crate) use pipe::StartIntent;
+use pipe::BatchPipe;
 // SPOTLAB: PP package 4 (docs/design/pp.md §6.3).
 mod pd;
 pub use pd::HandoffConnector;
@@ -118,21 +120,14 @@ pub(crate) struct Worker {
     joined: bool,
     /// A `WorkerRetire` event is pending for this draining worker.
     retiring: bool,
-    /// Requests whose first token the worker's last iteration produced,
-    /// reported to the router when that iteration ends, and that end.
-    prefilled: Vec<String>,
-    prefilled_at: f64,
-    /// Under an overlap scheduler, the requests whose first token the last
-    /// iteration produced: the client sees it when the next one ends.
-    overlap_first_tokens: Vec<String>,
     /// A DP replica leader's prefill-delayer count: passes run while some
     /// ranks had prefill to start and others did not.
     delay_passes: u32,
     /// A DP replica leader's passes left in a long prompt's decode interval
     /// (`SchedulerConfig::long_prefill_decode_interval`): no rank prefills.
     defer_passes: u32,
-    /// SPOTLAB: PP. The stage pipeline of a PP worker with P > 1.
-    pp: Option<PpPipe>,
+    /// The replica's batch executor (convergence §2(b)), on its leader (rank 0) only.
+    pipe: Option<BatchPipe>,
     /// SPOTLAB: detection delay (arch §8.9). Set by
     /// [`Engine::kill_worker_deferred`]: the rank is dead but still
     /// routable; what reaches it parks here until
@@ -244,12 +239,9 @@ impl Worker {
             state: WorkerState::Active,
             joined: true,
             retiring: false,
-            prefilled: Vec::new(),
-            prefilled_at: 0.0,
-            overlap_first_tokens: Vec::new(),
             delay_passes: 0,
             defer_passes: 0,
-            pp: None,
+            pipe: None,
             dead: None,
         })
     }
@@ -293,14 +285,39 @@ pub struct PpVariant {
 }
 
 impl PoolSpec {
-    /// Make `w` a pipelined worker if this pool has stage timing. A P = 1
-    /// shrink variant keeps pass timing (vLLM's admission and length rules
-    /// at `max_model_len` apply to every engine, pp.md §9).
-    fn install_pp(&self, w: &mut Worker) {
+    /// The executor configuration of this pool's replicas: stage timing if the pool has it
+    /// (P >= 2), else one pass per batch. A P = 1 shrink variant keeps pass timing (vLLM's
+    /// admission and length rules at `max_model_len` apply to every engine, pp.md §9).
+    fn pipe_config(&self) -> PipeConfig {
+        let asynch = self.scheduler.pipeline.runner() == crate::config::PpRunner::AsyncV2;
+        let mode = |asynch: bool| {
+            if asynch {
+                QueueMode::AsyncV2 { stop: self.scheduler.pipeline.async_stop() }
+            } else {
+                QueueMode::Sync
+            }
+        };
+        match &self.pp_timing {
+            Some(t) => PipeConfig {
+                timeline: Timeline::Stages(t.stage_timing()),
+                queue_depth: t.depth,
+                mode: mode(asynch),
+            },
+            None => {
+                // CONV-SHIM: P = 1 async V2 needs the unified scheduler (conv-sched).
+                let asynch = asynch && crate::scheduler::compat_shim::P1_ASYNC_V2;
+                PipeConfig { timeline: Timeline::Pass, queue_depth: if asynch { 2 } else { 1 }, mode: mode(asynch) }
+            }
+        }
+    }
+
+    /// Give `w` its executor if it leads a replica (rank 0); a pipelined (P >= 2) worker's
+    /// scheduler runs the pipelined path.
+    fn install_pipe(&self, w: &mut Worker) {
         if let Some(t) = &self.pp_timing {
             w.scheduler.enable_pp(t.stages);
-            w.pp = Some(PpPipe::new(t.clone()));
         }
+        w.pipe = (w.rank == 0).then(|| BatchPipe::new(self.pipe_config()));
     }
 
     /// The spec a PP worker on `stages` member nodes is built from: this
@@ -701,7 +718,7 @@ impl Topology {
         let mut workers = Vec::with_capacity(n * ranks);
         for w in 0..n {
             for r in 0..ranks {
-                workers.push(Worker::new(
+                let mut worker = Worker::new(
                     cluster,
                     model.clone(),
                     spec.scheduler.clone(),
@@ -709,7 +726,9 @@ impl Topology {
                     first_id + w * ranks + r,
                     r,
                     ranks,
-                )?);
+                )?;
+                spec.install_pipe(&mut worker);
+                workers.push(worker);
             }
         }
         Ok(workers)
@@ -912,7 +931,7 @@ impl Topology {
         p.spec.pp_timing = Some(timing);
         let spec = p.spec.clone();
         for w in p.slots.iter_mut().flatten() {
-            spec.install_pp(w);
+            spec.install_pipe(w);
         }
         Ok(self)
     }
@@ -954,44 +973,34 @@ impl Topology {
 #[derive(Debug)]
 enum EventKind {
     Arrival(Box<Request>),
-    WorkerReady {
-        pool: PoolId,
-        worker: usize,
-    },
-    PpBatchStart {
-        pool: PoolId,
-        worker: usize,
-    },
-    /// SPOTLAB: PP. A released hop intent: start the hop of batch `seq`
-    /// out of stage `boundary` at the settled NIC caps.
-    PpHopStart {
+    /// `Timeline::Pass`: batch `seq` of the replica led by `worker` retires.
+    BatchRetire {
         pool: PoolId,
         worker: usize,
         seq: u64,
-        boundary: usize,
     },
-    /// SPOTLAB: PP. A released compute intent: stage `stage` starts
-    /// computing batch `seq`.
-    PpComputeStart {
+    /// `Timeline::Stages`: stage `stage` finished computing batch `seq`.
+    StageDone {
         pool: PoolId,
         worker: usize,
         seq: u64,
         stage: usize,
     },
-    /// SPOTLAB: PP. Stage `stage` finished computing batch `seq`.
-    PpStageDone {
-        pool: PoolId,
-        worker: usize,
-        seq: u64,
-        stage: usize,
-    },
-    /// SPOTLAB: PP. The hop of batch `seq` out of stage `boundary` finished.
-    PpHopDone {
+    /// `Timeline::Stages`: the hop of batch `seq` out of stage `boundary` finished.
+    HopDone {
         pool: PoolId,
         worker: usize,
         seq: u64,
         boundary: usize,
     },
+    /// An armed re-wake of the replica led by `worker` (stepping rule 3: a DP replica's spin,
+    /// a preempt-only formation). Not counted in [`PassEventStats`].
+    WorkerWake {
+        pool: PoolId,
+        worker: usize,
+    },
+    /// Deprecated `release_pp_batch`: run one pending start at this time.
+    FlushStart,
     /// The next transfer on the memory graph (a hand-off or a tier
     /// promotion) is due to complete under the rates in force when it was
     /// scheduled. `generation` invalidates events made stale by a later
@@ -999,14 +1008,8 @@ enum EventKind {
     FlowDrain {
         generation: u64,
     },
-    /// A request's prefill finishes at this instant on the P pool: pick its
-    /// decode worker and put its KV on the hand-off link. Its own event (not
-    /// done inside the iteration that produced it) so the link is advanced
-    /// to a time no later than any transfer's pending drain event. The
-    /// request waits in `Engine::queued_handoffs`.
-    HandoffStart(String),
     /// A worker's next prefetch plan is due: wake it if idle. Its own
-    /// event (not a `WorkerReady` armed ahead of time) so an idle worker
+    /// event (not a wake armed ahead of time) so an idle worker
     /// still wakes for arrivals in between.
     PrefetchDue {
         pool: PoolId,
@@ -1108,8 +1111,9 @@ pub struct IterationInfo {
     /// cancelled or preempted while the pass was in flight: computed and priced at submission,
     /// no output (`num_output` 0). Not in `progress`; empty for every other pass.
     pub dropped: Vec<(RequestProgress, PassEntryEnd)>,
-    /// SPOTLAB: per-pass tables. The stage times of a retired pipelined PP pass; `None` otherwise.
-    pub pp: Option<Box<PpPassTimes>>,
+    /// SPOTLAB: per-pass tables. The stage times of the retired batch: always for a pipelined
+    /// (P >= 2) pass; for P = 1 when [`Engine::set_record_pass_stages`] is on (one stage, no hops).
+    pub stages: Option<Box<PassStageTimes>>,
 }
 
 /// SPOTLAB: per-pass tables (schemas §6.7.9). How an entry of a retired pipelined PP pass ended
@@ -1123,24 +1127,6 @@ pub enum PassEntryEnd {
     Cancelled,
     /// Async V2: its request finished (EOS) before this decode, formed past the stop, retired.
     Wasted,
-}
-
-/// SPOTLAB: per-pass tables (schemas §6.7.9). Stage times of one retired pipelined PP batch.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PpPassTimes {
-    /// Submission sequence on the worker.
-    pub seq: u64,
-    /// Async V2: the scheduler step that formed the batch (`None` under sync V1). Zero-row steps
-    /// form no batch, so they are the gaps in the steps of a worker's passes.
-    pub step: Option<u64>,
-    /// Planned per-stage compute times `τ_s`.
-    pub taus: Vec<f64>,
-    /// Per-stage compute `[start, end]`.
-    pub compute: Vec<(f64, f64)>,
-    /// Per-boundary hop `[start, end]` out of stage `s`.
-    pub hops: Vec<(f64, f64)>,
-    /// Bytes of each hop across the TP slices.
-    pub wire_bytes: u64,
 }
 
 /// What kind of event drove this step. Useful for drivers that want to filter
@@ -1382,22 +1368,6 @@ pub struct CommittedTokens {
     pub t_end: f64,
 }
 
-/// SPOTLAB: patch 11. The output tokens a pass of the group led by
-/// `(pool, leader)` produces, held until the pass ends (or a kill rolls
-/// them back).
-#[derive(Debug)]
-struct PendingPass {
-    pool: PoolId,
-    leader: usize,
-    t_end: f64,
-    /// `(request id, tokens)` per request that produced output.
-    tokens: Vec<(String, u32)>,
-    /// An overlap scheduler's deferred first token: produced by a pass
-    /// that already ended, so a kill does not take it back (it commits at
-    /// the kill instead).
-    produced: bool,
-}
-
 /// SPOTLAB: patch 3. Where [`Engine::add_worker_at`] puts a new replica's
 /// GPUs in the memory graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1411,6 +1381,9 @@ pub enum Placement<'a> {
     Node(usize),
     /// Ordered live nodes of a configured PP pool, one free stage each.
     MemberNodes(&'a [usize]),
+    /// Convergence §2(b): the replica's nodes in stage order. One node is [`Placement::Node`]
+    /// on a legacy pool and a one-member layout on a PP pool; more are member nodes.
+    Nodes(&'a [usize]),
 }
 
 pub struct Engine {
@@ -1418,9 +1391,6 @@ pub struct Engine {
     /// Worker-independent NIC nodes and the pools allowed to place workers on them.
     reserved_nodes: HashMap<usize, PoolId>,
     events: BinaryHeap<TimedEvent>,
-    /// Requests whose prefill pass on the P pool is under way, to start
-    /// their hand-off when it ends (their `HandoffStart`).
-    queued_handoffs: HashMap<String, Request>,
     /// Requests that finished prefill on the P pool and are mid-handoff over
     /// the link, with the decode worker (slot) each was routed to when the
     /// transfer began.
@@ -1437,11 +1407,15 @@ pub struct Engine {
     /// due; only the event carrying the current generation is acted on.
     flow_generation: u64,
     flow_due: Option<f64>,
-    /// `worker_busy[pool][worker]` is true iff an evaluation for that
-    /// worker is currently scheduled in the queue.
-    worker_busy: Vec<Vec<bool>>,
-    /// PP evaluations eligible after the current time's queued events.
-    pp_batch_starts: VecDeque<PpStart>,
+    /// Settled starts (Form / stage compute / hop) waiting for the driver's flush, FIFO
+    /// (convergence §2(b) stepping rules).
+    pending_starts: VecDeque<StartIntent>,
+    /// Stepping rule 1: the earliest pending external event time (`None` = +∞).
+    external_fence: Option<f64>,
+    /// Perf-gate counters.
+    pass_stats: PassEventStats,
+    /// Report `IterationInfo::stages` for P = 1 passes too.
+    record_pass_stages: bool,
     /// SPOTLAB: PP. Opt-in stage-event trace ([`Engine::enable_pp_trace`]).
     pp_trace: Option<PpTrace>,
     /// Per worker: the time of its armed `PrefetchDue` event, if any.
@@ -1472,12 +1446,7 @@ pub struct Engine {
     /// Draining workers `(pool, slot)`, checked after every step for
     /// having nothing left.
     draining: Vec<(PoolId, usize)>,
-    /// Buffers every iteration fills and empties, kept so a step allocates
-    /// only what it hands back.
-    scratch: IterationScratch,
-    /// SPOTLAB: patch 11. Passes whose tokens have not committed yet, and
-    /// tokens committed since the last step.
-    pending_passes: Vec<PendingPass>,
+    /// SPOTLAB: patch 11. Tokens committed since the last step.
     committed: Vec<CommittedTokens>,
     /// SPOTLAB: patch 10. Cancellations waiting for a pass boundary: the
     /// request and where it is (`None` for a queued hand-off); and the
@@ -1493,38 +1462,10 @@ pub struct Engine {
     mig: migration::MigrationState,
 }
 
-/// Per-iteration working buffers (see [`Engine::run_iteration`]); empty
-/// between steps.
-#[derive(Default)]
-struct IterationScratch {
-    /// The stepping group's members, for [`Engine::handle_worker_ready`].
-    group: Vec<usize>,
-    /// The same, for [`Engine::run_iteration`].
-    members: Vec<usize>,
-    /// `(member, index into its running set, tokens)` per batch entry.
-    entries: Vec<(usize, usize, u32)>,
-    active_members: Vec<usize>,
-    /// Verify width (decode) or chunk (prefill) per batch entry.
-    cost_tokens: Vec<u32>,
-    was_prefill: Vec<bool>,
-    round_commits: Vec<Option<u32>>,
-    accepted_extra: Vec<u32>,
-    draft_widths: Vec<u32>,
-    /// Decode requests per member, in member order.
-    decode_counts: Vec<usize>,
-    draft_plans: Vec<DraftPlan>,
-    plans: Vec<(u32, Option<u32>)>,
-    /// SPOTLAB: patch 16 (spec). Per batch entry: positions past the known
-    /// sequence, valid drafts, and output tokens before the pass.
-    spec_work: Vec<(u32, u32, u32)>,
-}
-
 impl Engine {
     pub fn new(topology: Topology) -> Self {
-        let mut worker_busy = Vec::with_capacity(topology.pools.len());
         let mut prefetch_armed = Vec::with_capacity(topology.pools.len());
         for pool in &topology.pools {
-            worker_busy.push(vec![false; pool.slots.len()]);
             prefetch_armed.push(vec![None; pool.slots.len()]);
         }
         let pool_batch_acc = vec![(0.0_f64, 0.0_f64); topology.pools.len()];
@@ -1537,7 +1478,6 @@ impl Engine {
             topology,
             reserved_nodes: HashMap::new(),
             events: BinaryHeap::new(),
-            queued_handoffs: HashMap::new(),
             parked: HashMap::new(),
             handoff_source: HashMap::new(),
             handoff_flows: HashMap::new(),
@@ -1545,8 +1485,10 @@ impl Engine {
             pd: pd::PdState::default(),
             flow_generation: 0,
             flow_due: None,
-            worker_busy,
-            pp_batch_starts: VecDeque::new(),
+            pending_starts: VecDeque::new(),
+            external_fence: None,
+            pass_stats: PassEventStats::default(),
+            record_pass_stages: false,
             pp_trace: None,
             prefetch_armed,
             handoff_stats: HandoffStats::default(),
@@ -1560,8 +1502,6 @@ impl Engine {
             failed: Vec::new(),
             completed: Vec::new(),
             draining: Vec::new(),
-            scratch: IterationScratch::default(),
-            pending_passes: Vec::new(),
             committed: Vec::new(),
             cancelling: HashMap::new(),
             cancelled: Vec::new(),
@@ -1735,17 +1675,17 @@ impl Engine {
         }
     }
 
-    /// Time of the next standalone step, including eligible PP batch starts.
+    /// Time of the next standalone step, including pending starts (due now).
     pub fn next_event_time(&self) -> Option<f64> {
         let queued = self.next_queued_event_time();
-        if self.pp_batch_pending() && queued.is_none_or(|at| at > self.current_time) {
+        if self.has_pending_starts() && queued.is_none_or(|at| at > self.current_time) {
             return Some(self.current_time);
         }
         queued
     }
 
-    /// Time of the next heap event. A driver with external events uses this
-    /// until it can release pending PP starts with [`Self::release_pp_batch`].
+    /// Time of the next heap event (excluding pending starts). A driver with external events
+    /// uses this until it can flush pending starts with [`Self::flush_next_start`].
     pub fn next_queued_event_time(&self) -> Option<f64> {
         self.events.peek().map(|e| e.time)
     }
@@ -1869,8 +1809,13 @@ impl Engine {
     /// End the physical instance on a PP node. The caller cancels incident
     /// transfers and retires its worker first. The node ID and NIC accounting
     /// remain available, and subsequent routes or capacity updates fail.
-    pub fn end_pp_node(&mut self, node: usize) -> Result<(), String> {
+    pub fn end_node(&mut self, node: usize) -> Result<(), String> {
         self.topology.memory.lock().unwrap().end_pp_node(node)
+    }
+
+    /// Deprecated alias of [`Self::end_node`].
+    pub fn end_pp_node(&mut self, node: usize) -> Result<(), String> {
+        self.end_node(node)
     }
 
     /// SPOTLAB: patch 3. [`Self::add_worker`] with explicit placement and an
@@ -1891,6 +1836,12 @@ impl Engine {
             .pools
             .get(pool)
             .ok_or_else(|| format!("no pool {pool}"))?;
+        let placement = match placement {
+            Placement::Nodes([]) => return Err(format!("pool {pool}: an empty node placement")),
+            Placement::Nodes(&[n]) if p.spec.pp.is_none() => Placement::Node(n),
+            Placement::Nodes(nodes) => Placement::MemberNodes(nodes),
+            other => other,
+        };
         if let Some(stages) = p.spec.pp {
             let Placement::MemberNodes(nodes) = placement else {
                 return Err(format!("PP pool {pool} requires explicit member-node placement"));
@@ -1913,14 +1864,14 @@ impl Engine {
                     0,
                     1,
                 )?;
-                spec.install_pp(&mut worker);
+                spec.install_pipe(&mut worker);
                 graph.attach_pp_worker(&spec.cluster, nodes);
                 worker
             };
             return Ok(self.register_starting_workers(pool, vec![worker], None, ready_at));
         }
         let start = match placement {
-            Placement::MemberNodes(_) => {
+            Placement::MemberNodes(_) | Placement::Nodes(_) => {
                 return Err(format!("pool {pool} is not configured for PP"));
             }
             Placement::FreshNode => None,
@@ -1985,14 +1936,28 @@ impl Engine {
         Ok(())
     }
 
-    /// Publish a PP worker at the driver's start fence, after the physical
-    /// events and NIC updates at the current engine timestamp have settled.
+    /// Deprecated alias of [`Self::activate_worker`] for a PP worker.
     pub fn activate_pp_worker(&mut self, worker: WorkerId) -> Result<(), String> {
+        let &(pool, _) = self.topology.slot_of.get(&worker)
+            .ok_or_else(|| format!("no worker {worker} in the topology"))?;
+        if self.topology.pools[pool].spec.pp.is_none() {
+            return Err(format!("worker {worker} is not a PP worker"));
+        }
+        self.activate_worker(worker)
+    }
+
+    /// Publish a starting worker now, at the driver's start fence, after the physical events
+    /// and NIC updates at the current engine timestamp have settled. A PP worker needs every
+    /// member node live.
+    pub fn activate_worker(&mut self, worker: WorkerId) -> Result<(), String> {
         let &(pool, slot) = self.topology.slot_of.get(&worker)
             .ok_or_else(|| format!("no worker {worker} in the topology"))?;
         let p = &self.topology.pools[pool];
         if p.spec.pp.is_none() {
-            return Err(format!("worker {worker} is not a PP worker"));
+            let leader = p.leader_of(slot);
+            self.join_worker(pool, leader)
+                .ok_or_else(|| format!("worker {worker} is not Starting"))?;
+            return Ok(());
         }
         let graph = self.topology.memory.lock().unwrap();
         if !graph.member_nodes(worker.0 as usize).is_some_and(|nodes| {
@@ -2080,11 +2045,6 @@ impl Engine {
             self.cancelled.push(id.to_string());
             return Ok(CancelOutcome::Removed(CancelLocation::Arrival));
         }
-        // A prefill pass running, its hand-off queued behind it.
-        if self.queued_handoffs.contains_key(id) {
-            self.cancelling.insert(id.to_string(), None);
-            return Ok(CancelOutcome::Deferred(CancelLocation::QueuedHandoff));
-        }
         // On the link.
         if let Some((mut req, decode_slot)) = self.parked.remove(id) {
             self.handoff_carry.remove(id);
@@ -2147,31 +2107,26 @@ impl Engine {
             Held::Staging => CancelLocation::Staging,
             Held::Refused => CancelLocation::Refused,
         };
-        // SPOTLAB: PP. A pipelined worker drops the attempt now: its
-        // in-flight entries keep their timing and KV pins but commit nothing.
-        if held == Held::Running && self.topology.pools[pool].worker(slot).pp.is_some() {
+        // Convergence §2(b): a running request is dropped now at every P: its entries in
+        // flight keep their timing but commit nothing (`EntryOutcome::Gone` at retirement).
+        if held == Held::Running {
             let w = self.topology.pools[pool].worker_mut(slot);
             w.scheduler
-                .pp_cancel_running(id)
+                .cancel_running(id)
                 .ok_or_else(|| format!("request {id} could not be removed"))?;
-            let asynch = w.scheduler.pp_is_async();
+            let asynch = w.scheduler.is_async_v2();
+            self.pipe_forget(pool, slot, id);
             self.forget_removed_id(pool, slot, id, true, true);
             if asynch {
                 // pp.md §3.3 A8: the abort id rides the next (cleanup) step.
-                self.pp_wake(pool, slot);
+                self.pipe_wake(pool, slot);
             }
             self.check_draining();
             return Ok(CancelOutcome::Removed(location));
         }
-        if matches!(held, Held::Running | Held::Promoting) {
+        // Parked on an HBM promotion: it leaves once the promotion lands.
+        if held == Held::Promoting {
             self.cancelling.insert(id.to_string(), Some((pool, slot)));
-            // The pass in flight never commits for it.
-            for p in self.pending_passes.iter_mut().filter(|p| p.t_end > now) {
-                p.tokens.retain(|(r, _)| r != id);
-            }
-            if held == Held::Running {
-                self.maybe_wake_worker(pool, slot, now);
-            }
             return Ok(CancelOutcome::Deferred(location));
         }
         let w = self.topology.pools[pool].worker_mut(slot);
@@ -2179,12 +2134,14 @@ impl Engine {
             .scheduler
             .cancel_request(id, now)
             .ok_or_else(|| format!("request {id} could not be removed"))?;
-        if held == Held::Waiting && w.pp.is_some() {
+        let stages = self.pipe(pool, self.topology.pools[pool].leader_of(slot)).is_some_and(BatchPipe::is_stages);
+        let w = self.topology.pools[pool].worker_mut(slot);
+        if held == Held::Waiting && stages {
             // SPOTLAB: PP. Drop its async state; the abort id rides the
             // next (cleanup) step under async V2 (pp.md §3.3 A8).
-            w.scheduler.pp_forget_cancelled(&req);
-            if w.scheduler.pp_is_async() {
-                self.pp_wake(pool, slot);
+            w.scheduler.after_waiting_cancel(&req);
+            if w.scheduler.is_async_v2() {
+                self.pipe_wake(pool, slot);
             }
         }
         self.forget_removed(pool, slot, &req, true, true);
@@ -2256,12 +2213,8 @@ impl Engine {
         let p = &mut self.topology.pools[pool];
         let w = p.worker_mut(slot);
         let rank = w.id();
-        w.prefilled.retain(|r| r != id);
-        w.overlap_first_tokens.retain(|r| r != id);
         p.router.on_request_complete(id, rank, now);
-        for pass in self.pending_passes.iter_mut().filter(|p| p.t_end > now) {
-            pass.tokens.retain(|(r, _)| r != id);
-        }
+        self.pipe_forget(pool, slot, id);
         self.flush_kv_events(pool, slot);
         let sched = &self.topology.pools[pool].worker(slot).scheduler;
         if wake && (sched.num_waiting() > 0 || sched.num_running() > 0) {
@@ -2565,7 +2518,6 @@ impl Engine {
             p.slots.push(Some(w));
             p.group_of.push(group);
             p.router_stats.per_worker.push(0);
-            self.worker_busy[pool].push(false);
             self.prefetch_armed[pool].push(None);
             if matches!(role, PoolRole::DisaggDecode) {
                 self.reusable_kv_by_decode_worker
@@ -2629,8 +2581,8 @@ impl Engine {
         if self.topology.pools[pool].worker(leader).dead.is_some() {
             return self.finish_removal(pool, worker).map(|_| ());
         }
-        let queued = self.fail_replica_work(pool, leader);
-        let (replica, preemptions) = self.remove_worker(pool, leader, &queued);
+        self.fail_replica_work(pool, leader);
+        let (replica, preemptions) = self.remove_worker(pool, leader);
         self.push_first(EventKind::WorkerKilled {
             pool,
             worker: replica,
@@ -2661,7 +2613,7 @@ impl Engine {
         if w.state != WorkerState::Active {
             return self.kill_worker(pool, worker);
         }
-        let queued = self.fail_replica_work(pool, leader);
+        self.fail_replica_work(pool, leader);
         let members = self.topology.pools[pool].members_of(leader).to_vec();
         let mut ids = Vec::with_capacity(members.len());
         for &m in &members {
@@ -2670,12 +2622,8 @@ impl Engine {
             // Its private KV and batch state go now; the id, the router's
             // view and the counters stay until `finish_removal`.
             w.scheduler.tear_down_after_kill();
-            if let Some(pipe) = w.pp.as_mut() {
-                pipe.clear();
-            }
             w.dead = Some(DeadInbox::default());
             ids.push(w.id());
-            self.worker_busy[pool][m] = false;
             self.prefetch_armed[pool][m] = None;
         }
         {
@@ -2684,7 +2632,7 @@ impl Engine {
                 g.retire_worker(rank.0 as usize);
             }
         }
-        self.drop_replica_events(pool, leader, &members, &queued);
+        self.drop_replica_events(pool, leader, &members);
         self.push_first(EventKind::Report);
         Ok(())
     }
@@ -2712,7 +2660,7 @@ impl Engine {
                 self.fail(req, pool, Some(rank), FailureReason::WorkerKilled);
             }
         }
-        let (replica, preemptions) = self.remove_worker(pool, leader, &[]);
+        let (replica, preemptions) = self.remove_worker(pool, leader);
         self.push_first(EventKind::WorkerKilled {
             pool,
             worker: replica,
@@ -2743,15 +2691,15 @@ impl Engine {
     }
 
     /// Fail everything the replica led by `(pool, leader)` holds, as a crash
-    /// would (the body of [`Engine::kill_worker`]): passes ended by now
-    /// commit, the running one rolls back, its requests and its hand-offs
-    /// in either direction fail, its migrations end. Returns the hand-offs
-    /// still queued on its prefill passes, whose start events must go.
-    fn fail_replica_work(&mut self, pool: PoolId, leader: usize) -> Vec<String> {
+    /// would (the body of [`Engine::kill_worker`]): batches retired by now
+    /// committed, the ones in flight are dropped (requests rewound to their
+    /// retired frontier), its requests and its hand-offs in either direction
+    /// fail, its migrations end. Stepping rule 6: SGLang overlap first tokens
+    /// already produced commit at the kill.
+    fn fail_replica_work(&mut self, pool: PoolId, leader: usize) {
         let now = self.current_time;
-        // SPOTLAB: patch 11. Passes ended by now committed; the one still
-        // running never does.
-        self.settle_passes(pool, leader, true);
+        self.pipe_on_kill(pool, leader);
+        self.pending_starts.retain(|s| !s.on(pool, leader));
         let members = self.topology.pools[pool].members_of(leader).to_vec();
         let ranks: Vec<WorkerId> = members
             .iter()
@@ -2760,16 +2708,16 @@ impl Engine {
         // SPOTLAB: patch 8. Migrations touching its ranks first.
         self.migrations_on_kill(pool, &ranks);
         for (&m, &rank) in members.iter().zip(&ranks) {
-            // First tokens of an iteration that ended by now were produced.
-            self.report_first_tokens(pool, m);
             let scheduler = &mut self.topology.pools[pool].worker_mut(m).scheduler;
             scheduler.abandon_transfers();
+            // Batches in flight are dropped: back to the retired frontier.
+            scheduler.rewind_inflight();
             let held = scheduler.take_all_requests();
-            for mut req in held {
-                // A request whose last pass ended by now finished (or was
-                // refused) before the kill, its completion merely not yet
-                // collected: it completes. The rest fail.
-                let finished = req.is_finished() && req.last_pass.is_none_or(|(end, _)| end <= now);
+            for req in held {
+                // A request that finished (or was refused) before the kill,
+                // its completion merely not yet collected: it completes. The
+                // rest fail.
+                let finished = req.is_finished();
                 // SPOTLAB: patch 10. One being cancelled is gone either way
                 // (patch 8: one being evicted fails, as evicted).
                 if !self.mig.evicting.contains_key(&req.request_id)
@@ -2783,7 +2731,6 @@ impl Engine {
                     if self.mig.evicting.remove(&req.request_id).is_some() {
                         self.cancelling.remove(&req.request_id);
                     }
-                    req.last_pass = None;
                     self.topology.pools[pool].router.on_request_complete(
                         &req.request_id,
                         rank,
@@ -2820,24 +2767,6 @@ impl Engine {
             }
         }
         let from_ranks = |g: usize| ranks.contains(&WorkerId(g as u32));
-        // Hand-offs queued on its prefill passes: those passes never end.
-        let mut queued: Vec<(String, usize)> = self
-            .handoff_source
-            .iter()
-            .filter(|&(id, &g)| from_ranks(g) && self.queued_handoffs.contains_key(id))
-            .map(|(id, &g)| (id.clone(), g))
-            .collect();
-        queued.sort();
-        for (id, g) in &queued {
-            let req = self.queued_handoffs.remove(id).expect("queued");
-            self.handoff_source.remove(id);
-            self.fail(
-                req,
-                pool,
-                Some(WorkerId(*g as u32)),
-                FailureReason::WorkerKilled,
-            );
-        }
         // Hand-offs leaving its ranks: the KV they carry is gone.
         let mut leaving: Vec<(String, usize)> = self
             .handoff_source
@@ -2864,7 +2793,6 @@ impl Engine {
                 FailureReason::WorkerKilled,
             );
         }
-        queued.into_iter().map(|(id, _)| id).collect()
     }
 
     /// The slot of the first rank of the replica `worker` names, which must
@@ -2909,8 +2837,8 @@ impl Engine {
             let w = p.worker(m);
             let gid = w.global_id;
             w.scheduler.is_drained()
-                // SPOTLAB: PP. No submitted batch in flight.
-                && w.pp.as_ref().is_none_or(|p| p.in_flight() == 0)
+                // No submitted batch in flight.
+                && w.pipe.as_ref().is_none_or(|p| p.in_flight() == 0)
                 // SPOTLAB: patch 8. Its KV is still being copied out.
                 && !self.mig.frozen_from(w.id())
                 && !(decode && self.parked.values().any(|&(_, s)| s == m))
@@ -2940,7 +2868,7 @@ impl Engine {
             self.topology.pools[pool].worker_mut(leader).retiring = false;
             return None;
         }
-        let (worker, preemptions) = self.remove_worker(pool, leader, &[]);
+        let (worker, preemptions) = self.remove_worker(pool, leader);
         Some(WorkerEvent::Removed {
             pool,
             worker,
@@ -2952,17 +2880,12 @@ impl Engine {
     /// Take the replica led by `(pool, leader)` out of the topology: its
     /// ranks' state is dropped, their HBM leaves the memory graph's tree,
     /// and the router hears the replica left (if it had heard it joined).
-    /// Its pending events go too — and the hand-off starts of `handoffs` —
-    /// so the clock never runs on for a replica that is gone. Its cancelled
+    /// Its pending events and starts go too, so the clock never runs on for
+    /// a replica that is gone. Its cancelled
     /// transfers may have moved the next drain, so the drain event is
     /// re-armed by the step's flow pump. Returns the replica's id and
     /// (SPOTLAB: patch 17) its final preemption count.
-    fn remove_worker(
-        &mut self,
-        pool: PoolId,
-        leader: usize,
-        handoffs: &[String],
-    ) -> (WorkerId, u64) {
+    fn remove_worker(&mut self, pool: PoolId, leader: usize) -> (WorkerId, u64) {
         let now = self.current_time;
         let p = &mut self.topology.pools[pool];
         let members = p.members_of(leader).to_vec();
@@ -2992,43 +2915,30 @@ impl Engine {
             self.topology.slot_of.remove(rank);
         }
         for &m in &members {
-            self.worker_busy[pool][m] = false;
             self.prefetch_armed[pool][m] = None;
         }
         self.draining.retain(|&d| d != (pool, leader));
-        self.drop_replica_events(pool, leader, &members, handoffs);
+        self.drop_replica_events(pool, leader, &members);
         (id, preemptions)
     }
 
-    /// Drop the pending events of the replica led by `(pool, leader)` with
-    /// ranks `members`, and the hand-off starts of `handoffs`, so the clock
-    /// never runs on for it. Its cancelled transfers may have moved the next
-    /// drain, so the drain event is re-armed by the step's flow pump.
-    fn drop_replica_events(
-        &mut self,
-        pool: PoolId,
-        leader: usize,
-        members: &[usize],
-        handoffs: &[String],
-    ) {
-        // SPOTLAB: patch 11. Settled by a kill; a drained replica has none.
-        self.pending_passes
-            .retain(|p| p.pool != pool || p.leader != leader);
+    /// Drop the pending events and starts of the replica led by
+    /// `(pool, leader)` with ranks `members`, so the clock never runs on for
+    /// it. Its cancelled transfers may have moved the next drain, so the
+    /// drain event is re-armed by the step's flow pump.
+    fn drop_replica_events(&mut self, pool: PoolId, leader: usize, members: &[usize]) {
         self.events.retain(|e| match &e.kind {
-            EventKind::WorkerReady { pool: p, worker: w }
-            | EventKind::PpBatchStart { pool: p, worker: w }
+            EventKind::BatchRetire { pool: p, worker: w, .. }
+            | EventKind::StageDone { pool: p, worker: w, .. }
+            | EventKind::HopDone { pool: p, worker: w, .. }
+            | EventKind::WorkerWake { pool: p, worker: w }
             | EventKind::PrefetchDue { pool: p, worker: w }
             | EventKind::WorkerJoin { pool: p, worker: w }
-            | EventKind::WorkerRetire { pool: p, worker: w }
-            | EventKind::PpHopStart { pool: p, worker: w, .. }
-            | EventKind::PpComputeStart { pool: p, worker: w, .. }
-            | EventKind::PpStageDone { pool: p, worker: w, .. }
-            | EventKind::PpHopDone { pool: p, worker: w, .. } => *p != pool || !members.contains(w),
-            EventKind::HandoffStart(id) => !handoffs.contains(id),
+            | EventKind::WorkerRetire { pool: p, worker: w } => *p != pool || !members.contains(w),
             EventKind::FlowDrain { .. } => false,
             _ => true,
         });
-        self.pp_batch_starts.retain(|s| !s.on(pool, leader));
+        self.pending_starts.retain(|s| !s.on(pool, leader));
         self.flow_due = None;
     }
 
@@ -3136,14 +3046,14 @@ impl Engine {
                     "\n  refs: {held} blocks referenced ({refs} refs), {free} free; held by (running, waiting, parked, prefetches) = {by_queue:?}"
                 ));
                 out.push_str(&format!(
-                    "\n  pool {p} worker {i} (gid {}): running {}, waiting {}, parked {}, free {}/{} blocks, busy {}; parked[0] {:?}; waiting[0] {:?}",
+                    "\n  pool {p} worker {i} (gid {}): running {}, waiting {}, parked {}, free {}/{} blocks, in flight {}; parked[0] {:?}; waiting[0] {:?}",
                     w.global_id,
                     s.num_running(),
                     s.num_waiting(),
                     parked.len(),
                     mgr.num_free_blocks(),
                     mgr.total_blocks(),
-                    self.worker_busy[p][pool.leader_of(i)],
+                    pool.worker(pool.leader_of(i)).pipe.as_ref().map_or(0, BatchPipe::in_flight),
                     first_parked,
                     first_waiting
                 ));
@@ -3500,20 +3410,21 @@ impl Engine {
     pub fn is_idle(&self) -> bool {
         self.events.is_empty()
             && self.dead_parked() == 0
-            && !self.pp_batch_pending()
+            && !self.has_pending_starts()
             && self.parked.is_empty()
             && self.mig.is_empty()
             && self.aggregate_running() == 0
             && self.aggregate_waiting() == 0
     }
 
-    /// Process the next event, releasing a PP start if the queued events at
-    /// the current time have settled. Returns any completed requests.
+    /// Process the next event. Stepping rule 2: before popping, run one pending start when no
+    /// heap event is due at the current time and the external fence is past it. Returns any
+    /// completed requests.
     pub fn step(&mut self) -> Result<StepOutcome, String> {
-        if self.pp_batch_pending()
-            && self.next_queued_event_time().is_none_or(|at| at > self.current_time)
-        {
-            self.release_pp_batch();
+        if self.self_flush_ok() {
+            let now = self.current_time;
+            self.run_next_start()?;
+            return self.finish_step(StepOutcome::new(now, StepKind::Iteration));
         }
         let ev = self.events.pop().ok_or_else(|| {
             format!(
@@ -3533,7 +3444,7 @@ impl Engine {
         self.current_time = ev.time;
 
         let now = self.current_time;
-        let mut outcome = match ev.kind {
+        let outcome = match ev.kind {
             EventKind::Arrival(mut req) => {
                 if let Some(step) = &mut req.session {
                     if let Some(at_parent) = step.parent_bytes_written {
@@ -3548,34 +3459,25 @@ impl Engine {
                 self.handle_arrival(*req)?;
                 StepOutcome::new(now, StepKind::Arrival)
             }
-            EventKind::WorkerReady { pool, worker } | EventKind::PpBatchStart { pool, worker } => {
-                let start = matches!(ev.kind, EventKind::PpBatchStart { .. });
-                let (iteration, completions) = self.handle_worker_ready(pool, worker, start);
-                StepOutcome {
-                    iteration,
-                    completions,
-                    ..StepOutcome::new(now, StepKind::Iteration)
-                }
-            }
-            EventKind::PpHopStart { pool, worker, seq, boundary } => {
-                self.pp_start_hop(pool, worker, seq, boundary)?;
+            EventKind::BatchRetire { pool, worker, seq } => StepOutcome {
+                iteration: self.pass_retire(pool, worker, seq)?,
+                ..StepOutcome::new(now, StepKind::Iteration)
+            },
+            EventKind::StageDone { pool, worker, seq, stage } => StepOutcome {
+                iteration: self.stage_done(pool, worker, seq, stage)?,
+                ..StepOutcome::new(now, StepKind::Iteration)
+            },
+            EventKind::HopDone { pool, worker, seq, boundary } => {
+                self.stage_hop_done(pool, worker, seq, boundary);
                 StepOutcome::new(now, StepKind::Iteration)
             }
-            EventKind::PpHopDone { pool, worker, seq, boundary } => {
-                self.pp_hop_done(pool, worker, seq, boundary);
+            EventKind::WorkerWake { pool, worker } => {
+                self.worker_wake(pool, worker)?;
                 StepOutcome::new(now, StepKind::Iteration)
             }
-            EventKind::PpComputeStart { pool, worker, seq, stage } => {
-                self.pp_start_compute(pool, worker, seq, stage);
+            EventKind::FlushStart => {
+                self.run_next_start()?;
                 StepOutcome::new(now, StepKind::Iteration)
-            }
-            EventKind::PpStageDone { pool, worker, seq, stage } => {
-                let (iteration, completions) = self.pp_stage_done(pool, worker, seq, stage);
-                StepOutcome {
-                    iteration,
-                    completions,
-                    ..StepOutcome::new(now, StepKind::Iteration)
-                }
             }
             EventKind::FlowDrain { generation } => {
                 if generation == self.flow_generation {
@@ -3589,26 +3491,6 @@ impl Engine {
                     self.maybe_wake_worker(pool, worker, now);
                 }
                 StepOutcome::new(now, StepKind::PrefetchDue)
-            }
-            EventKind::HandoffStart(id) => {
-                let mut req = self
-                    .queued_handoffs
-                    .remove(&id)
-                    .ok_or_else(|| format!("hand-off of {id} was never queued"))?;
-                // SPOTLAB: patch 10. A cancelled request's prefill pass is
-                // over: its source lets the KV go instead of sending it.
-                if self.cancelling.remove(&id).is_some() {
-                    self.handoff_carry.remove(&id);
-                    let source = self.handoff_source.remove(&id);
-                    if let Some((sp, si)) = source.and_then(|g| self.locate_worker(g)) {
-                        self.release_handoff_source(sp, si, &mut req);
-                        self.flush_kv_events(sp, si);
-                    }
-                    self.cancelled.push(id);
-                } else {
-                    self.start_handoff(req)?;
-                }
-                StepOutcome::new(now, StepKind::HandoffStart)
             }
             EventKind::WorkerJoin { pool, worker } => StepOutcome {
                 worker_event: self.join_worker(pool, worker),
@@ -3633,6 +3515,13 @@ impl Engine {
                 ..StepOutcome::new(now, StepKind::WorkerRemoved)
             },
         };
+        self.finish_step(outcome)
+    }
+
+    /// Close a step: whatever it did, move the memory graph's transfers to now, hand finished
+    /// hand-offs to their decode workers, wake workers with finished promotions, re-arm the
+    /// drain event, and collect what the step produced.
+    pub(super) fn finish_step(&mut self, mut outcome: StepOutcome) -> Result<StepOutcome, String> {
         // Whatever the event was, move the memory graph's transfers to now,
         // hand finished hand-offs to their decode workers, wake workers with
         // finished promotions, and re-arm the drain event.
@@ -3857,13 +3746,10 @@ impl Engine {
             return;
         }
         // SPOTLAB: patch 12. Tokens sampled on the prefill side whose
-        // hand-off never completed never reached the client. A pass still
-        // running is rolled back by `lose_worker` itself.
-        let pass_over = req
-            .last_pass
-            .is_none_or(|(end, _)| end <= self.current_time);
+        // hand-off never completed never reached the client (carried tokens
+        // are counted at retirement only).
         req.lose_worker(self.current_time);
-        if let (Some(n), true) = (carried, pass_over) {
+        if let Some(n) = carried {
             req.num_output_tokens -= n.min(req.num_output_tokens);
         }
         // SPOTLAB: PP package 4. A NIXL prefill-side token never reached the client.
@@ -3890,22 +3776,6 @@ impl Engine {
         });
     }
 
-    /// Tell the router of the first tokens `slot`'s last iteration
-    /// produced, if that iteration has ended by now; forget them either
-    /// way.
-    fn report_first_tokens(&mut self, pool: PoolId, slot: usize) {
-        let now = self.current_time;
-        let WorkerPool { slots, router, .. } = &mut self.topology.pools[pool];
-        let w = slots[slot].as_mut().expect("a live worker");
-        let id = w.id();
-        let ended = w.prefilled_at <= now;
-        for request_id in w.prefilled.drain(..) {
-            if ended {
-                router.on_prefill_complete(&request_id, id, now);
-            }
-        }
-    }
-
     /// Report `slot`'s recorded prefix-cache changes to its pool's router.
     fn flush_kv_events(&mut self, pool: PoolId, slot: usize) {
         let now = self.current_time;
@@ -3925,258 +3795,25 @@ impl Engine {
         }
     }
 
-    /// Wake `worker`'s lockstep group (through its leader) at `when`,
-    /// unless it is already busy or armed.
-    fn maybe_wake_worker(&mut self, pool: PoolId, worker: usize, when: f64) {
-        // SPOTLAB: detection delay (arch §8.9). A dead rank never runs.
-        if self.topology.pools[pool].worker(worker).dead.is_some() {
-            return;
-        }
-        // SPOTLAB: PP. A pipelined worker queues a formation intent.
-        if self.topology.pools[pool].worker(worker).pp.is_some() {
-            self.pp_wake(pool, worker);
-            return;
-        }
-        let leader = self.topology.pools[pool].leader_of(worker);
-        if !self.worker_busy[pool][leader] {
-            self.worker_busy[pool][leader] = true;
-            self.push(
-                when,
-                EventKind::WorkerReady {
-                    pool,
-                    worker: leader,
-                },
-            );
-        }
+    /// Wake `worker`'s replica (through its leader's executor): it forms a batch once the
+    /// pending start is flushed, unless it is busy, blocked, frozen or already woken.
+    fn maybe_wake_worker(&mut self, pool: PoolId, worker: usize, _when: f64) {
+        self.pipe_wake(pool, worker);
     }
 
-    /// SPOTLAB: PP. Whether any live pipelined worker has a submitted batch
-    /// still in flight (e.g. a cancelled request's, A5): its stage events
-    /// must run to retirement before the run may end.
-    pub fn pp_batches_in_flight(&self) -> bool {
-        self.topology
-            .pools
-            .iter()
-            .any(|p| p.live().any(|w| w.pp.as_ref().is_some_and(|pp| pp.in_flight() > 0)))
-    }
-
-    pub fn pp_batch_pending(&self) -> bool {
-        !self.pp_batch_starts.is_empty()
-    }
-
-    /// Release one fixed-timing PP batch evaluation after settling external
-    /// events at the current time. Step again before releasing another one.
-    pub fn release_pp_batch(&mut self) {
-        match self.pp_batch_starts.pop_front() {
-            Some(PpStart::Batch(pool, worker)) => {
-                self.push(self.current_time, EventKind::PpBatchStart { pool, worker })
-            }
-            Some(PpStart::Hop { pool, worker, seq, boundary }) => self.push(
-                self.current_time,
-                EventKind::PpHopStart { pool, worker, seq, boundary },
-            ),
-            Some(PpStart::Compute { pool, worker, seq, stage }) => self.push(
-                self.current_time,
-                EventKind::PpComputeStart { pool, worker, seq, stage },
-            ),
-            None => {}
-        }
-    }
-
-    fn handle_worker_ready(
-        &mut self,
-        pool: PoolId,
-        worker: usize,
-        start: bool,
-    ) -> (Option<IterationInfo>, Vec<RequestTiming>) {
-        // `WorkerReady` fires at the END of the worker's prior iteration (or
-        // at t=0 when the worker first wakes). Mark idle and re-evaluate.
-        self.worker_busy[pool][worker] = false;
-        if !self.topology.pools[pool].is_live(worker) {
-            return (None, Vec::new());
-        }
-        // SPOTLAB: PP. A pipelined worker forms batches on its own intents.
-        if self.topology.pools[pool].worker(worker).pp.is_some() {
-            if start {
-                return (None, self.pp_submit(pool, worker));
-            }
-            self.pp_wake(pool, worker);
-            return (None, Vec::new());
-        }
+    /// Arm each member's next prefetch plan as its own event, so it fires whether or not the
+    /// replica is busy then. Requests parked on a KV promotion need no timer: the memory
+    /// graph's `FlowDrain` wakes the replica when the transfer completes.
+    fn arm_prefetch(&mut self, pool: PoolId, members: &[usize]) {
         let now = self.current_time;
-        let role = self.topology.role_for_pool(pool);
-        let mut members = std::mem::take(&mut self.scratch.group);
-        members.clear();
-        members.extend_from_slice(self.topology.pools[pool].members_of(worker));
-        // The group is at its boundary now: a wake of this leader from the
-        // boundary work below (a migration abort advancing the source queue)
-        // is this very evaluation. Absorb it, or a second `WorkerReady`
-        // chain would run overlapping passes on one group.
-        self.worker_busy[pool][worker] = true;
-        // SPOTLAB: patch 10. A pass boundary: cancelled requests leave.
-        if !self.cancelling.is_empty() {
-            self.remove_cancelled(pool, &members);
-        }
-        // SPOTLAB: patch 8. Then migration freezes, before the schedule.
-        if !self.mig.is_empty() {
-            self.migration_boundary(pool, &members);
-        }
-        self.worker_busy[pool][worker] = false;
-
-        if self.topology.pools[pool].spec.pp.is_some() && !start {
-            // Commit the prior pass and publish its completions. Leave
-            // retained and waiting requests with the scheduler until the
-            // driver settles member losses, notices and cancellations.
-            let mut completed = Vec::new();
-            for &m in &members {
-                let w = self.topology.pools[pool].worker_mut(m);
-                w.scheduler.reap_finished(now, &mut completed);
-                self.report_first_tokens(pool, m);
-                self.flush_kv_events(pool, m);
-            }
-            self.settle_passes(pool, worker, false);
-            let timings = self.finish_worker_requests(pool, role, now, completed);
-            self.scratch.group = members;
-            self.worker_busy[pool][worker] = true;
-            self.pp_batch_starts.push_back(PpStart::Batch(pool, worker));
-            return (None, timings);
-        }
-
-        // Under an overlap scheduler the previous iteration's first tokens
-        // wait for this iteration (below); the rest are out now.
-        let any_overlapped = members.iter().any(|&m| {
-            !self.topology.pools[pool]
-                .worker(m)
-                .overlap_first_tokens
-                .is_empty()
-        });
-        let overlapped: Vec<(usize, Vec<String>)> = if any_overlapped {
-            members
-                .iter()
-                .map(|&m| {
-                    let w = self.topology.pools[pool].worker_mut(m);
-                    let ids = std::mem::take(&mut w.overlap_first_tokens);
-                    w.prefilled.retain(|id| !ids.contains(id));
-                    (m, ids)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        // First tokens the previous iteration produced: it ends now.
-        for &m in &members {
-            self.report_first_tokens(pool, m);
-        }
-
-        // SPOTLAB: patch 8. Preemptions while holding an inbound shell.
-        let shell_preemptions = (!self.mig.is_empty()
-            && self.mig.shells_on(pool, &members))
-        .then(|| self.group_preemptions(pool, &members));
-        let outcome = self.run_iteration(pool, worker, role, now);
-        if let Some(before) = shell_preemptions {
-            self.mig.dst_preemptions += self.group_preemptions(pool, &members) - before;
-        }
-        // An overlap scheduler emits the last iteration's first tokens once
-        // it has launched this one, which a busy engine has done when this
-        // one ends; an idle engine emits them now.
-        let next_end = outcome.iteration.as_ref().map(|i| i.end_time);
-        for (m, ids) in overlapped {
-            if ids.is_empty() {
-                continue;
-            }
-            let w = self.topology.pools[pool].worker_mut(m);
-            match next_end {
-                Some(end) => {
-                    for id in &ids {
-                        w.scheduler.defer_first_token(id, end);
-                    }
-                    // SPOTLAB: patch 11. The first token commits when the
-                    // client sees it.
-                    for id in &ids {
-                        self.defer_commit(pool, worker, id, end);
-                    }
-                    let w = self.topology.pools[pool].worker_mut(m);
-                    w.prefilled.extend(ids);
-                    w.prefilled_at = end;
-                }
-                None => {
-                    let gid = WorkerId(w.global_id as u32);
-                    let router = &mut self.topology.pools[pool].router;
-                    for id in ids {
-                        router.on_prefill_complete(&id, gid, now);
-                    }
-                }
-            }
-        }
-
-        // Completions from `schedule()` finished at the end of the *previous*
-        // iteration, i.e. `now`. Handoffs finished prefill in the iter that
-        // ran *during* this step, so they start at `end_time`: each gets its
-        // own event there (queued before this worker's next `WorkerReady`,
-        // so it fires first at that instant).
-        let timings = self.finish_worker_requests(pool, role, now, outcome.completed);
-        // The schedules' allocations and evictions happened now too.
-        for &m in &members {
-            self.flush_kv_events(pool, m);
-        }
-        let handoff_time = outcome
-            .iteration
-            .as_ref()
-            .map(|i| i.end_time)
-            .unwrap_or(now);
-        for (source, req) in outcome.handed_off {
-            let id = req.request_id.clone();
-            self.handoff_source.insert(id.clone(), source);
-            self.queued_handoffs.insert(id.clone(), req);
-            self.push(handoff_time, EventKind::HandoffStart(id));
-        }
-        if let Some(end) = outcome
-            .iteration
-            .as_ref()
-            .map(|i| i.end_time)
-            .or(outcome.spin_until)
-        {
-            self.worker_busy[pool][worker] = true;
-            self.push(end, EventKind::WorkerReady { pool, worker });
-        } else if outcome.preempted {
-            // The scheduler preempted but ran nothing (e.g. every runner was
-            // preempted, which also blocks admission for the step). State
-            // changed, so re-arm immediately; otherwise the worker only
-            // wakes on a new arrival and the engine can stall with work
-            // queued. This can't loop at one timestamp: a preempt-only pass
-            // empties `running`, and the re-run either schedules something
-            // or preempts nothing.
-            let p = &self.topology.pools[pool];
-            let has_work = p.members_of(worker).iter().any(|&m| {
-                let sch = &p.worker(m).scheduler;
-                sch.num_running() > 0 || sch.num_waiting() > 0
-            });
-            if has_work {
-                self.maybe_wake_worker(pool, worker, now);
-            }
-        }
-        // Requests parked on a KV promotion need no timer: the memory
-        // graph's `FlowDrain` wakes this group when the transfer completes.
-        // Arm each member's next prefetch plan as its own event, so it
-        // fires whether or not the group is busy then.
-        for &m in &members {
-            if let Some(t) = self.topology.pools[pool]
-                .worker(m)
-                .scheduler
-                .next_prefetch_at()
-            {
+        for &m in members {
+            if let Some(t) = self.topology.pools[pool].worker(m).scheduler.next_prefetch_at() {
                 if t > now && self.prefetch_armed[pool][m] != Some(t) {
                     self.prefetch_armed[pool][m] = Some(t);
                     self.push(t, EventKind::PrefetchDue { pool, worker: m });
                 }
             }
         }
-        self.scratch.group = members;
-        // SPOTLAB: patch 11. The previous pass ended now: its tokens commit.
-        if !start {
-            self.settle_passes(pool, worker, false);
-        }
-        (outcome.iteration, timings)
     }
 
     fn finish_worker_requests(
@@ -4207,64 +3844,6 @@ impl Engine {
             .iter()
             .map(|&m| self.topology.pools[pool].worker(m).scheduler.num_preemptions())
             .sum()
-    }
-
-    /// SPOTLAB: patch 11. Commit the tokens of the passes of the group led
-    /// by `(pool, leader)` that ended by now. With `killed` (the group is
-    /// gone), take back the rest, as [`Request::lose_worker`] does, except
-    /// an overlap scheduler's deferred first tokens: produced by a pass
-    /// that ended, they commit at the kill.
-    fn settle_passes(&mut self, pool: PoolId, leader: usize, killed: bool) {
-        let now = self.current_time;
-        let mut i = 0;
-        while i < self.pending_passes.len() {
-            let p = &self.pending_passes[i];
-            if p.pool != pool || p.leader != leader || (p.t_end > now && !killed) {
-                i += 1;
-                continue;
-            }
-            let p = self.pending_passes.remove(i);
-            let at = if p.t_end <= now {
-                p.t_end
-            } else if p.produced {
-                now
-            } else {
-                continue;
-            };
-            self.committed
-                .extend(
-                    p.tokens
-                        .into_iter()
-                        .map(|(request_id, tokens)| CommittedTokens {
-                            request_id,
-                            tokens,
-                            t_end: at,
-                        }),
-                );
-        }
-    }
-
-    /// SPOTLAB: patch 11. Under an overlap scheduler, `id`'s first token,
-    /// produced by the group's pass that ended now, reaches the client at
-    /// `at` (see [`Scheduler::defer_first_token`]): commit it then.
-    fn defer_commit(&mut self, pool: PoolId, leader: usize, id: &str, at: f64) {
-        let now = self.current_time;
-        for p in self.pending_passes.iter_mut() {
-            if p.pool != pool || p.leader != leader || p.t_end > now {
-                continue;
-            }
-            if let Some(k) = p.tokens.iter().position(|(r, _)| r == id) {
-                let (request_id, tokens) = p.tokens.remove(k);
-                self.pending_passes.push(PendingPass {
-                    pool,
-                    leader,
-                    t_end: at,
-                    tokens: vec![(request_id, tokens)],
-                    produced: true,
-                });
-                return;
-            }
-        }
     }
 
     /// The step kinds a DP replica tries, in order, for its next lockstep
@@ -4326,497 +3905,6 @@ impl Engine {
             vec![StepPlan::Prefill { admit: !hold }, StepPlan::Decode],
             hold,
         )
-    }
-
-    /// One iteration of `worker`'s lockstep group (a whole replica, or the
-    /// `tp` ranks of a DP-attention replica stepped together). Members with
-    /// no local work or queued transfer completion are skipped;
-    /// the remaining schedules form a union batch priced on the replica-wide
-    /// roofline, plus — with more than one rank — the attention skew: the
-    /// slowest rank's own-GPU attention time over the mean rank's, since
-    /// the ranks meet at every layer's FFN collective.
-    fn run_iteration(
-        &mut self,
-        pool: PoolId,
-        worker: usize,
-        role: PoolRole,
-        now: f64,
-    ) -> RunIterationOutcome {
-        let mut scratch = std::mem::take(&mut self.scratch);
-        let outcome = self.run_iteration_in(&mut scratch, pool, worker, role, now);
-        self.scratch = scratch;
-        outcome
-    }
-
-    fn run_iteration_in(
-        &mut self,
-        scratch: &mut IterationScratch,
-        pool: PoolId,
-        worker: usize,
-        role: PoolRole,
-        now: f64,
-    ) -> RunIterationOutcome {
-        let IterationScratch {
-            members,
-            entries,
-            active_members,
-            cost_tokens,
-            was_prefill,
-            round_commits,
-            accepted_extra,
-            draft_widths,
-            decode_counts,
-            draft_plans,
-            plans,
-            spec_work,
-            ..
-        } = scratch;
-        let correction = self.time_correction;
-        members.clear();
-        members.extend_from_slice(self.topology.pools[pool].members_of(worker));
-        let members = &*members;
-        let grouped = members.len() > 1;
-
-        // Every member's schedule used to advance the shared graph before
-        // collecting its own completions. Advance once up front so a
-        // completion landing exactly at `now` is visible before deciding an
-        // otherwise-empty rank can be skipped; inspect without draining so
-        // the live rank's schedule remains the sole collector.
-        let completed_owners = if grouped {
-            let mut graph = self.topology.memory.lock().unwrap();
-            graph.advance(now);
-            graph.owners_with_completions()
-        } else {
-            Vec::new()
-        };
-
-        // Schedule each live member; the batch is the union, each entry
-        // tagged with its member and index into that member's running set.
-        let mut completed = Vec::new();
-        let mut preempted = false;
-        entries.clear();
-        active_members.clear();
-        // A DP replica without mixed batches runs one kind of step on every
-        // rank (SGLang under speculation: a rank's prefill idles the rest).
-        let replica_plans = grouped
-            && !self.topology.pools[pool]
-                .worker(worker)
-                .scheduler
-                .mixes_prefill_with_decode();
-        let (step_plans, spins) = if replica_plans {
-            self.replica_step_plans(pool, worker, members)
-        } else {
-            (vec![StepPlan::Auto], false)
-        };
-        for plan in step_plans {
-            for &m in members {
-                let w = self.topology.pools[pool].worker_mut(m);
-                if grouped && w.can_skip_schedule(now, &completed_owners) {
-                    continue;
-                }
-                let decision = w.scheduler.schedule_step(now, plan);
-                if !decision.batch.is_empty() {
-                    active_members.push(m);
-                }
-                completed.extend(decision.completed);
-                preempted |= decision.num_preempted > 0;
-                entries.extend(decision.batch.iter().map(|s| (m, s.idx, s.num_tokens)));
-                w.scheduler.recycle_batch(decision.batch);
-            }
-            if !entries.is_empty() {
-                break;
-            }
-        }
-        if entries.is_empty() {
-            let idle_pass_s = self.topology.pools[pool]
-                .worker(worker)
-                .scheduler
-                .config()
-                .idle_pass_s;
-            return RunIterationOutcome {
-                iteration: None,
-                completed,
-                handed_off: Vec::new(),
-                preempted,
-                spin_until: (spins && idle_pass_s > 0.0).then_some(now + idle_pass_s),
-            };
-        }
-        let batch_size = entries.len();
-
-        // Capture per-request progress (and was_prefill) before mutating.
-        let mut progress = Vec::with_capacity(batch_size);
-        round_commits.clear();
-        spec_work.clear();
-        {
-            let ws = &self.topology.pools[pool];
-            for &(m, idx, tokens) in entries.iter() {
-                let req = &ws.worker(m).scheduler.running()[idx];
-                progress.push(RequestProgress {
-                    request_id: req.request_id.clone(),
-                    was_prefill: req.is_prefill(),
-                    context_tokens: req.num_computed_tokens,
-                    num_tokens: tokens,
-                    num_output: 0,
-                });
-                round_commits.push(req.pending_round_commits);
-                // SPOTLAB: patch 16 (spec).
-                spec_work.push((
-                    req.spec_extra.min(tokens),
-                    req.spec_valid_drafts,
-                    req.num_output_tokens,
-                ));
-            }
-        }
-
-        // Speculative decoding (vLLM-faithful). Each decode request's draft
-        // length was decided at the END of the previous iteration and stored
-        // as `pending_draft_len`; the scheduler has already reserved a
-        // `1 + draft` verify pass in the token budget and KV (trimming `draft`
-        // to fit if capacity was tight), which is exactly what the batch's
-        // `num_tokens` now carries. So here we only realise the *outcome*:
-        // how many of the reserved draft tokens are accepted, and advance by
-        // `accepted + 1`. The verify pass itself (`1 + draft` tokens) is the
-        // cost. Prefill and chunked-prefill continuations (was_prefill) are
-        // never speculated. Under DP-attention the batch is every rank's, each
-        // request verified on its own rank within the lockstep step.
-        // Verify width per request.
-        cost_tokens.clear();
-        cost_tokens.extend(entries.iter().map(|e| e.2));
-        accepted_extra.clear();
-        accepted_extra.resize(batch_size, 0);
-        draft_widths.clear(); // decode sequences only
-        if let Some(spec) = &self.spec[pool] {
-            for j in 0..batch_size {
-                if progress[j].was_prefill {
-                    continue;
-                }
-                // SPOTLAB: patch 16 (spec). Only valid drafts (trimmed to
-                // the budget; none when padded) can be accepted, drawn
-                // keyed by position.
-                let (_, valid, n_out) = spec_work[j];
-                draft_widths.push(cost_tokens[j].saturating_sub(1));
-                accepted_extra[j] =
-                    spec.verify_accepted(&progress[j].request_id, n_out, valid, round_commits[j]);
-            }
-        }
-
-        let (mut iter_time, calibrated, bandwidth_util, flops_util) = {
-            let ws = &self.topology.pools[pool];
-            let batch_refs: Vec<&Request> = entries
-                .iter()
-                .map(|&(m, idx, _)| &ws.worker(m).scheduler.running()[idx])
-                .collect();
-            was_prefill.clear();
-            was_prefill.extend(progress.iter().map(|p| p.was_prefill));
-            let ce = &ws.worker(worker).compute_engine;
-            // SPOTLAB: patch 2b. A step pricer prices a DP-attention
-            // replica's pass from each rank's own batch (`members` are the
-            // ranks in rank order), idle ranks included.
-            let rank_of: Vec<usize> = if grouped && ce.pricer().is_some() {
-                entries
-                    .iter()
-                    .map(|e| {
-                        members
-                            .iter()
-                            .position(|&m| m == e.0)
-                            .expect("a batch entry's member is in its group")
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let ranks = (!rank_of.is_empty()).then_some((rank_of.as_slice(), members.len()));
-            let (mut t, calibrated, bw_util, fl_util) = Self::price_step(
-                self.spec[pool].as_ref(),
-                ce,
-                &batch_refs,
-                cost_tokens,
-                was_prefill,
-                correction,
-                ranks,
-            );
-            if grouped && !calibrated {
-                // Attention skew across the ranks: max own-GPU attention
-                // time minus the mean the union pricing already charged.
-                // Empty ranks contribute exactly zero. The common one-live-
-                // rank case can reuse the union vectors and avoid building
-                // and filtering one pair of vectors per replica rank.
-                let (max, sum) = if active_members.len() == 1 {
-                    let attention = ce.attention_seconds_on_one_gpu(&batch_refs, cost_tokens);
-                    (attention, attention)
-                } else {
-                    let mut max = 0.0_f64;
-                    let mut sum = 0.0_f64;
-                    for &m in active_members.iter() {
-                        let refs: Vec<&Request> = entries
-                            .iter()
-                            .filter(|e| e.0 == m)
-                            .map(|&(_, idx, _)| &ws.worker(m).scheduler.running()[idx])
-                            .collect();
-                        let toks: Vec<u32> =
-                            entries.iter().filter(|e| e.0 == m).map(|e| e.2).collect();
-                        let attention = ce.attention_seconds_on_one_gpu(&refs, &toks);
-                        max = max.max(attention);
-                        sum += attention;
-                    }
-                    (max, sum)
-                };
-                let mean = sum / members.len() as f64;
-                t += (max - mean).max(0.0);
-            }
-            // A DP replica's prefill step that a captured graph can run:
-            // pure prefill, no rank over the graph's size.
-            if let Some(lin) = ce
-                .linear_step_cost()
-                .filter(|l| l.graph_prefill_max_tokens > 0 && ce.pricer().is_none())
-            {
-                if grouped && calibrated && was_prefill.iter().all(|&p| p) {
-                    let per_member = |m: usize| -> u32 {
-                        entries.iter().filter(|e| e.0 == m).map(|e| e.2).sum()
-                    };
-                    if members
-                        .iter()
-                        .all(|&m| per_member(m) <= lin.graph_prefill_max_tokens)
-                    {
-                        // Never below what the step had left after any load
-                        // overlap credit.
-                        t = (t + lin.t0p_graph - lin.t0p).max(t.min(lin.t0 + lin.t0p_graph));
-                    }
-                }
-            }
-            (t, calibrated, bw_util, fl_util)
-        };
-        if let Some(spec) = &mut self.spec[pool] {
-            let ce = &self.topology.pools[pool].worker(worker).compute_engine;
-            // Drafter overhead on roofline-priced speculated steps, for the
-            // whole batch on the replica's GPUs (every rank's drafts, under
-            // DP-attention, as the verify is priced). Table- and fit-priced
-            // steps skip this — the measured wall gap already embodies the
-            // full engine step, drafter included.
-            if !calibrated && draft_widths.iter().any(|&d| d > 0) {
-                let peak = ce.bf16_peak_flops();
-                let bw = ce.mem_bandwidth();
-                iter_time += spec.drafter_seconds(draft_widths, peak, bw, iter_time);
-            }
-            // Constrained-GatedAggregate per-switch stall: a width change
-            // decided at the end of the previous round costs the engine a
-            // rebuild on the first round executed at the new width.
-            iter_time += spec.take_pending_switch_cost((pool, worker));
-        }
-        let end_time = now + iter_time;
-
-        // SPOTLAB: patch 11. The output this pass produces, committed when
-        // it ends.
-        let mut pass_tokens: Vec<(String, u32)> = Vec::new();
-        for (j, &(m, idx, tokens)) in entries.iter().enumerate() {
-            // Decode: advance by the verified tokens (bonus + accepted), NOT
-            // the verify width (`num_tokens` = 1 + draft, the cost). Prefill
-            // (including chunked continuations and recompute after
-            // preemption): advance by the scheduled chunk.
-            // SPOTLAB: patch 16 (spec). Positions past the known sequence
-            // (drafts, padding) never advance a pass by themselves; a decode
-            // commits its bonus token plus the accepted drafts, capped at
-            // the output still to produce.
-            let (extra, _, n_out) = spec_work[j];
-            let w = self.topology.pools[pool].worker_mut(m);
-            let adv = if progress[j].was_prefill {
-                tokens - extra
-            } else {
-                let req = &w.scheduler.running()[idx];
-                let mut target = req.target_output_tokens;
-                // vLLM truncates accepted tokens at the length limit
-                // (`check_stop`): never commit past `max_model_len` (the
-                // NIXL prefill call is exempt, as in `pp_length_stop`). The
-                // verify stays priced at its scheduled width.
-                if let (Some(m), None) = (w.scheduler.config().max_model_len, req.pd_base) {
-                    target = target.min(m.saturating_sub(req.num_prompt_tokens));
-                }
-                (tokens - extra + accepted_extra[j]).min(target.saturating_sub(n_out).max(1))
-            };
-            progress[j].num_output = w.scheduler.record_progress(idx, adv, end_time);
-            // SPOTLAB: patch 11. A prefill pool's first token travels with
-            // the hand-off (committed by `deliver_drained`), unless the
-            // request ends here.
-            if progress[j].num_output > 0
-                && (!matches!(role, PoolRole::DisaggPrefill)
-                    || w.scheduler.running()[idx].is_finished())
-            {
-                pass_tokens.push((progress[j].request_id.clone(), progress[j].num_output));
-            } else if progress[j].num_output > 0
-                && w.scheduler.running()[idx].handoff_done_time.is_some()
-            {
-                // SPOTLAB: patch 12. A resubmitted request already streaming
-                // (an earlier hand-off delivered) sampled a token in a
-                // resumed recompute on the prefill pool: it reaches the
-                // client with this hand-off.
-                *self
-                    .handoff_carry
-                    .entry(progress[j].request_id.clone())
-                    .or_default() += progress[j].num_output;
-            }
-            // A first token: the router hears of it when the pass ends. A
-            // prefill pool's hand-offs report theirs as they leave.
-            if progress[j].was_prefill && progress[j].num_output > 0 {
-                let req = &w.scheduler.running()[idx];
-                if !matches!(role, PoolRole::DisaggPrefill) || req.is_finished() {
-                    let id = req.request_id.clone();
-                    if w.scheduler.overlap_schedule() && !req.is_finished() {
-                        w.overlap_first_tokens.push(id.clone());
-                    }
-                    w.prefilled.push(id);
-                    w.prefilled_at = end_time;
-                }
-            }
-        }
-
-        if !pass_tokens.is_empty() {
-            self.pending_passes.push(PendingPass {
-                pool,
-                leader: worker,
-                t_end: end_time,
-                tokens: pass_tokens,
-                produced: false,
-            });
-        }
-
-        // A chunk of a long prompt with chunks left: no rank prefills for the
-        // decode interval that follows.
-        if replica_plans {
-            let p = &self.topology.pools[pool];
-            let config = p.worker(worker).scheduler.config();
-            let (interval, min) = (
-                config.long_prefill_decode_interval,
-                config.long_prefill_min_tokens,
-            );
-            if interval > 0
-                && entries
-                    .iter()
-                    .zip(progress.iter())
-                    .any(|(&(m, idx, _), done)| {
-                        let req = &p.worker(m).scheduler.running()[idx];
-                        done.was_prefill && req.is_prefill() && req.num_prompt_tokens >= min
-                    })
-            {
-                self.topology.pools[pool].worker_mut(worker).defer_passes = interval;
-            }
-        }
-
-        let mut handed_off = Vec::new();
-        if matches!(role, PoolRole::DisaggPrefill) {
-            // Anything whose prefill is now complete leaves its worker via
-            // the link; its KV stays allocated here until the transfer
-            // drains (`deliver_drained`).
-            for &m in members {
-                let w = self.topology.pools[pool].worker_mut(m);
-                let gid = w.global_id;
-                handed_off.extend(
-                    w.scheduler
-                        .take_prefill_complete()
-                        .into_iter()
-                        .map(|r| (gid, r)),
-                );
-            }
-        }
-
-        // Decide the decode batch's draft depth for its NEXT step. Drafting
-        // happens here, at the end of the step -- the one instant when the
-        // drafter is about to run AND the carry-over decode set is known.
-        // The next scheduler pass reads `pending_draft_len` and reserves
-        // `1 + draft` of budget + KV.
-        //
-        // Under DP-attention the decode set is every rank's, member by
-        // member: the replica drafts and verifies them in one lockstep step,
-        // so its depths are planned over the whole batch and handed back to
-        // each rank for its own requests.
-        if let Some(spec) = &mut self.spec[pool] {
-            let p = &self.topology.pools[pool];
-            // The decode set, member by member, and how many each holds.
-            let mut dec: Vec<&Request> = Vec::new();
-            decode_counts.clear();
-            for &m in members {
-                let before = dec.len();
-                dec.extend(
-                    p.worker(m)
-                        .scheduler
-                        .running()
-                        .iter()
-                        .filter(|r| !r.is_prefill() && !r.is_finished()),
-                );
-                decode_counts.push(dec.len() - before);
-            }
-            let w = p.worker(worker);
-            // The measured table's KV-length correction (0 without a table
-            // or ref_seq_len): width-independent, but it moves the argmax.
-            let kv_delta = match (spec.ref_seq_len(), spec.measured_cost()) {
-                (Some(ref_len), Some(_)) => {
-                    w.compute_engine.kv_read_seq_delta_seconds(&dec, ref_len)
-                }
-                _ => 0.0,
-            };
-            // Analytic verify cost of the decode sub-batch at width 1 + g,
-            // through the real roofline (MoE-coupon- and MLA-aware), and
-            // across DP-attention ranks the attention skew the step will
-            // pay. Prefill is deliberately not priced in: the mandatory
-            // prefill is proportional to committed output, so it cancels in
-            // the argmax, and routing prefill tokens through the cost model
-            // trips the MoE coupon (verify looks free).
-            let ce = &w.compute_engine;
-            let mut rest = dec.as_slice();
-            let part_refs: Vec<&[&Request]> = decode_counts
-                .iter()
-                .map(|&count| {
-                    let (part, others) = rest.split_at(count);
-                    rest = others;
-                    part
-                })
-                .collect();
-            let roofline = |g: u32| lockstep_verify_seconds(ce, &part_refs, g + 1);
-            let costs = PlanCosts {
-                roofline: &roofline,
-                kv_delta,
-                peak: ce.bf16_peak_flops(),
-                bw: ce.mem_bandwidth(),
-            };
-            spec.plan_into((pool, worker), &dec, &costs, end_time, draft_plans);
-            plans.clear();
-            plans.extend(draft_plans.iter().map(|p| (p.draft_len, Some(p.commits))));
-            let mut rest = plans.as_slice();
-            for (&m, &count) in members.iter().zip(decode_counts.iter()) {
-                let (mine, others) = rest.split_at(count);
-                self.topology.pools[pool]
-                    .worker_mut(m)
-                    .scheduler
-                    .set_draft_plans(mine);
-                rest = others;
-            }
-        }
-
-        // Time-weighted batch accumulator.
-        let dt = (end_time - now).max(0.0);
-        let acc = &mut self.pool_batch_acc[pool];
-        acc.0 += batch_size as f64 * dt;
-        acc.1 += dt;
-
-        RunIterationOutcome {
-            preempted,
-            spin_until: None,
-            iteration: Some(IterationInfo {
-                pool,
-                worker,
-                worker_id: self.topology.pools[pool].worker(worker).id(),
-                start_time: now,
-                end_time,
-                iteration_time: iter_time,
-                batch_size,
-                bandwidth_util,
-                flops_util,
-                progress,
-                dropped: Vec::new(),
-                pp: None,
-            }),
-            completed,
-            handed_off,
-        }
     }
 
     /// Wall-clock time of a step, plus utilisation figures.
@@ -5473,21 +4561,6 @@ fn lockstep_verify_seconds(ce: &ComputeEngine, parts: &[&[&Request]], width: u32
         seconds += (max - sum / parts.len() as f64).max(0.0);
     }
     seconds
-}
-
-struct RunIterationOutcome {
-    iteration: Option<IterationInfo>,
-    completed: Vec<Request>,
-    /// Requests whose prefill finished, with the memory-graph id of the
-    /// worker they leave.
-    handed_off: Vec<(usize, Request)>,
-    /// The scheduler preempted at least one request this pass. Relevant when
-    /// `iteration` is `None`: state changed even though nothing ran, so the
-    /// worker must be re-armed rather than left to wait for a new arrival.
-    preempted: bool,
-    /// A DP replica's pass that ran nothing but held prompts back: it ends
-    /// then, and the replica passes again.
-    spin_until: Option<f64>,
 }
 
 #[cfg(test)]

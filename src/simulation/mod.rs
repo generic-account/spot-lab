@@ -21,6 +21,7 @@ pub use engine::{
     Engine, EvictOutcome, FailedRequest, FailureReason, HandoffConnector, HandoffEnd, HandoffFlow, HandoffStats,
     HeldRequest, IterationInfo, MigrationAbortReason, MigrationConfig, MigrationEvent,
     MigrationEventKind, MigrationMode, MigrationRefused, Placement, PassEntryEnd, PoolId, PpBatchRecord, PpComputeRecord, PpHopRecord, PpPassTimes, PpPoolMeta, PpRequestRecord, PpTiming, PpTrace, PpVariant, StageSplit,
+    PassEventStats, PassStageTimes, PipeConfig, QueueMode, StageTiming, Timeline,
     RequestProgress, RequestTiming, StepKind, StepOutcome, Topology, WorkerEvent, WorkerGauge,
     WorkerId, WorkerState,
 };

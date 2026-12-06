@@ -1066,8 +1066,8 @@ fn p10_a_kill_completes_a_deferred_cancellation() {
 }
 
 /// On the link: the transfer is cancelled and both ends let go. With the
-/// prefill pass still running: the source lets the KV go when it ends,
-/// and no hand-off starts.
+/// prefill pass still running: the request is dropped now (convergence
+/// §2(b): cancel is free-now at every P), and no hand-off starts.
 #[test]
 fn p10_cancel_mid_handoff_and_with_the_handoff_queued() {
     let mut e = disagg(1, 1, 5e8, 16);
@@ -1089,10 +1089,12 @@ fn p10_cancel_mid_handoff_and_with_the_handoff_queued() {
     let mut e = disagg(1, 1, 5e8, 16);
     e.submit(Request::new("a".into(), 0, 0.0, 512, 16));
     let mut out = Vec::new();
-    step_until(&mut e, &mut out, |e| e.queued_handoffs.contains_key("a"));
+    step_until(&mut e, &mut out, |e| e.has_batches_in_flight());
+    // Moved expectation (conv-pipe): a running prefill is removed now, not deferred to a
+    // queued hand-off (hand-offs start at retirement; the queued state is gone).
     assert_eq!(
         e.cancel_request("a"),
-        Ok(CancelOutcome::Deferred(CancelLocation::QueuedHandoff))
+        Ok(CancelOutcome::Removed(CancelLocation::Running))
     );
     out.extend(run(&mut e));
     assert!(completions(&out).is_empty());
