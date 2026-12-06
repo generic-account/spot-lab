@@ -4111,6 +4111,7 @@ mod pp_tests {
                 stages: [(LayoutId(12), info(4)), (LayoutId(312), info(3))].into_iter().collect(),
                 member_capacity_bytes: None,
                 kv_capacity: BTreeMap::new(),
+                flow_protocol: None,
                 flow_cap_bytes_per_s: None,
             });
             fx
@@ -4185,7 +4186,7 @@ mod pp_tests {
             assert!(exported > 0 && wire > 0, "{s}");
             // No abort: every planned wire byte moved and landed.
             assert_eq!(rec, wire, "{s}");
-            assert_eq!(n("kv_wire_moved_bytes"), wire, "{s}");
+            assert_eq!(n("kv_wire_completed_bytes"), wire, "{s}");
             assert_eq!(n("kv_landed_bytes"), exported, "{s}");
             assert_eq!(wire + kept, exported, "{s}");
             assert_eq!(s["replayed_contexts"], json!(0), "{s}");
@@ -4385,9 +4386,9 @@ mod pp_tests {
             let s = ss(&d);
             let n = |k: &str| s[k].as_u64().unwrap();
             assert!(n("aborted") >= 1, "{s}");
-            assert!(n("kv_wire_moved_bytes") <= n("kv_wire_planned_bytes"), "{s}");
-            assert!(n("weight_peer_moved_bytes") <= n("weight_peer_planned_bytes"), "{s}");
-            assert!(n("weight_checkpoint_moved_bytes") <= n("weight_checkpoint_planned_bytes"), "{s}");
+            assert!(n("kv_wire_completed_bytes") <= n("kv_wire_planned_bytes"), "{s}");
+            assert!(n("weight_peer_completed_bytes") <= n("weight_peer_planned_bytes"), "{s}");
+            assert!(n("weight_checkpoint_completed_bytes") <= n("weight_checkpoint_planned_bytes"), "{s}");
             assert!(n("kv_landed_bytes") <= n("kv_exported_bytes"), "{s}");
         }
 

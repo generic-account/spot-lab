@@ -433,18 +433,23 @@ fn build_driver_with(
                         kv_capacity.insert(id, l.kv_cache_capacity);
                     }
                     let usable = (planned.usable_bytes_per_gpu - planned.workspace_bytes as f64).max(0.0);
-                    // Review fix: the per-flow cap of this role's transport alone (not resolved
-                    // across both P/D roles).
-                    let flow_cap = if cfg.network.protocol_flow_cap()? {
-                        handoff_net(&cfg.network.handoff_protocol, &plans[k..=k], eff, true)?.cap
-                    } else {
-                        None
+                    // Review r3 (N7): one protocol and per-flow cap pair, resolved for this
+                    // role's own type (both ends of a re-shard leg are in the role); the legs
+                    // route over that protocol and take that cap.
+                    let net = handoff_net(&cfg.network.handoff_protocol, &plans[k..=k], eff, true)?;
+                    let Some(flow_protocol) = net.protocol.clone() else {
+                        return Err(format!(
+                            "role {role}: pp_spotserve moves weights and KV between nodes and needs \
+                             a NIC protocol (network.handoff_protocol must not be \"off\")"
+                        ));
                     };
+                    let flow_cap = if cfg.network.protocol_flow_cap()? { net.cap } else { None };
                     Some(crate::driver::PpReshardSpec {
                         init_s: cfg.policy.spotserve_init_s.or(cfg.policy.pp_restart_s).unwrap_or(60.0),
                         stages: stages_by,
                         member_capacity_bytes: Some((usable * f64::from(planned.tp)).floor() as u64),
                         kv_capacity,
+                        flow_protocol: Some(flow_protocol),
                         flow_cap_bytes_per_s: flow_cap,
                     })
                 }

@@ -2291,6 +2291,11 @@ impl RunConfig {
             if !has_pp {
                 return Err("pp_spotserve requires a configured PP role (width >= 2)".into());
             }
+            // Review r3 (N7): re-shard legs cross the instance NICs on a named protocol.
+            if self.network.handoff_protocol == "off" {
+                return Err("pp_spotserve moves weights and KV between nodes: \
+                            network.handoff_protocol must not be \"off\"".into());
+            }
             // pp.md §6.5 (b): the re-shard needs a pipelined PP role (width >= 2) and its
             // prevalidated candidate layouts; P = 1 engines have no batch-boundary freeze.
             for &(role, r) in &roles {

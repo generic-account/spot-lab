@@ -139,6 +139,9 @@ pub struct PpReshardSpec {
     /// Usable HBM per member (`(HBM × utilization − workspace) × TP`) for the staging check;
     /// `None` leaves staging unchecked (fixtures).
     pub member_capacity_bytes: Option<u64>,
+    /// The NIC protocol of node-to-node re-shard legs, resolved with `flow_cap_bytes_per_s`
+    /// (`None`: the NICs' migration, else hand-off, protocol).
+    pub flow_protocol: Option<String>,
     /// KV capacity (logical bytes) of each layout's engine: a target's contexts must fit.
     pub kv_capacity: BTreeMap<LayoutId, u64>,
     /// Per-flow cap of peer weight copies and KV legs (the transport's single-flow limit × TP).
@@ -277,6 +280,9 @@ pub(super) struct PpState {
     /// (arch §8.9, as legacy `[policy].detect_s`): keyed by detection time, with the failures
     /// reported at the kill.
     pub(super) kill_notices: BTreeMap<(OrdF64, InstanceId), Vec<FailedInfo>>,
+    /// SPOTLAB: PP recovery (b), review r3 N5. When a loss's role epoch advance becomes
+    /// visible to the controller (its detection); advances not listed are visible at once.
+    pub(super) epoch_visible: BTreeMap<(Role, u64), Time>,
     /// The failed execution whose dead worker is being removed at its detection, and the
     /// attempts routed to that worker while it was dead.
     detecting: Option<(ExecutionKey, Vec<Attempt>)>,
@@ -1289,7 +1295,12 @@ impl Driver {
         let txn = |k: &ExecutionKey| self.pp.groups.get(&k.replica).is_some_and(|g| g.txn);
         self.pp.activations.keys().any(|k| !txn(k))
             || self.pp.txn.as_ref().is_some_and(|t| {
-                t.staging && !t.keys.is_empty() && t.keys.iter().all(|k| self.pp.activations.contains_key(k))
+                // Review r3 (N1): a held transaction (broken fence) never publishes, so its
+                // targets are not due; time advances to the detection that aborts it.
+                t.staging
+                    && !t.keys.is_empty()
+                    && t.keys.iter().all(|k| self.pp.activations.contains_key(k))
+                    && !self.ss_fence_broken(t)
             })
     }
 
@@ -1560,6 +1571,7 @@ impl Driver {
             }
         }
         self.cancel_load(id)?;
+        self.pp_txn_instance_lost(id);
         if let Some(node) = self.insts[&id].node {
             self.engine.end_pp_node(node)?;
         }
@@ -1814,6 +1826,10 @@ impl Driver {
                 occurred_at: self.now,
                 detect_at: self.now + detect_s,
             };
+            if loss.was_serving && detect_s > 0.0 {
+                let e = self.pp.epochs[&loss.role].0;
+                self.pp.epoch_visible.insert((loss.role, e), failure.detect_at);
+            }
             self.pp_event(
                 loss.failed,
                 "invalidated",
