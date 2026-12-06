@@ -34,7 +34,7 @@ use spotlab_core::{
     ReplicaState, RequestId, Role, RoleEpoch, SlotOccupancy, Time,
 };
 
-use super::view::shim::{ActionId, ActionOutcome, PhysicalLoss, RetirementKind};
+use super::view::shim::{ActionId, ActionOutcome, LossCause, PhysicalLoss, RetirementKind};
 use super::OrdF64;
 
 /// One loss event: a physical settlement (possibly several victims, e.g. a mixed-lead PP
@@ -159,6 +159,9 @@ pub struct DetectedExecution {
     pub dead_worker: Option<WorkerId>,
     /// Replay order (§3.2): kill-time attempts still held for this cause, then window failures.
     pub failures: Vec<LostAttempt>,
+    /// How many leading entries of `failures` are kill-time failures (the rest arrived in the
+    /// detection window).
+    pub at_kill: usize,
 }
 
 /// What a detection delivers to the policy (Phase 1 -> Phase 5a).
@@ -183,9 +186,28 @@ pub struct DetectedLoss {
     pub reports: Vec<HeldReport>,
 }
 
+impl DetectedLoss {
+    /// `ReplicaLost::cause` for this loss: the physical victims, else the retirement kind.
+    /// `head_lost` (a PP head member among the victims) is the runtime's to say.
+    pub fn loss_cause(&self, head_lost: bool) -> Option<LossCause> {
+        if !self.victims.is_empty() {
+            Some(LossCause::PhysicalLoss { victims: self.victims.clone(), head_lost })
+        } else {
+            self.retirement.map(LossCause::Retirement)
+        }
+    }
+
+    /// Kill-time failures reported at this detection (`summary`/event field `failed_at_kill`).
+    pub fn failed_at_kill(&self) -> usize {
+        self.executions.iter().map(|e| e.at_kill).sum()
+    }
+}
+
 /// The mixed-lead rule (spec §7.8): a cause is deferred iff `detect_s > 0` and every victim
 /// member had zero notice lead. Returns the detection delay. No victims (a retirement) =
-/// immediate.
+/// immediate. Pass one flag per victim dying at this `t`: `kind == ProviderKill && zero lead`
+/// (a `UserTerminate` victim is known to the controller, so it counts as `false`, as in
+/// today's `pp_finish_losses`). Victims dying at different times are separate causes.
 pub fn detect_delay(detect_s: f64, victim_lead_zero: impl IntoIterator<Item = bool>) -> f64 {
     let mut any = false;
     for z in victim_lead_zero {
@@ -210,8 +232,12 @@ pub struct LossPipeline {
     /// Per-cause holds, respected by both `Ctx::resubmit` and `Ctx::drop_requests`.
     pub holds: BTreeSet<HoldKey>,
     pub holds_by_req: BTreeMap<(usize, u32), BTreeSet<CauseId>>,
-    /// Masks per object, oldest cause first (a later cause's snapshot is the state after the
-    /// earlier cause, so unmasking the earlier one reveals exactly that).
+    /// Masks per object, oldest cause first. The spec keeps one snapshot per key; in practice
+    /// an instance dies once and a replica execution fails once (a later cause hitting an
+    /// already-invalidated execution attaches nothing, or adopts it), so these hold one entry.
+    /// A `Vec` is kept so that a second mask on the same key can never overwrite the first:
+    /// the view shows the oldest (the state before any hidden loss), and unmasking the older
+    /// cause reveals exactly the later snapshot (the state between the two losses).
     pub hidden_insts: BTreeMap<InstanceId, Vec<HiddenInstSnapshot>>,
     pub hidden_replicas: BTreeMap<ReplicaId, Vec<HiddenReplicaSnapshot>>,
     pub hidden_epochs: BTreeMap<Role, Vec<(CauseId, RoleEpoch)>>,
@@ -459,18 +485,31 @@ impl LossPipeline {
                 self.hidden_workers.remove(&w);
             }
         }
+        // The execution's role-epoch advance becomes known with it: drop the earlier cause's
+        // epoch mask recorded for this execution (matched by its snapshot's pre-advance epoch;
+        // a packed cause masks one advance per serving execution). Without a snapshot, drop the
+        // cause's epoch masks once it has no execution left.
+        let mut prev_epoch = None;
         if let Some(v) = self.hidden_replicas.get_mut(&key.replica) {
-            v.retain(|s| !(s.cause == from && s.key == key));
+            if let Some(at) = v.iter().position(|s| s.cause == from && s.key == key) {
+                prev_epoch = Some(v.remove(at).prev_role_epoch);
+            }
             if v.is_empty() {
                 self.hidden_replicas.remove(&key.replica);
             }
         }
-        if none_left {
-            if let Some(v) = self.hidden_epochs.get_mut(&role) {
-                v.retain(|s| s.0 != from);
-                if v.is_empty() {
-                    self.hidden_epochs.remove(&role);
+        if let Some(v) = self.hidden_epochs.get_mut(&role) {
+            match prev_epoch {
+                Some(e) => {
+                    if let Some(at) = v.iter().position(|s| *s == (from, e)) {
+                        v.remove(at);
+                    }
                 }
+                None if none_left => v.retain(|s| s.0 != from),
+                None => {}
+            }
+            if v.is_empty() {
+                self.hidden_epochs.remove(&role);
             }
         }
         Some(a)
@@ -503,18 +542,22 @@ impl LossPipeline {
         let mut executions: Vec<DetectedExecution> = det
             .affected
             .into_iter()
-            .map(|a| DetectedExecution {
-                failed_key: a.failed_key,
-                successor_key: a.successor_key,
-                dead_worker: a.dead_worker,
-                failures: a
+            .map(|a| {
+                let failures: Vec<LostAttempt> = a
                     .kill_failures
                     .into_iter()
                     .filter(|f| {
                         self.holds_for(cause, f.req_idx, f.attempt)
                             && still_failed(f.req_idx, f.attempt)
                     })
-                    .collect(),
+                    .collect();
+                DetectedExecution {
+                    failed_key: a.failed_key,
+                    successor_key: a.successor_key,
+                    dead_worker: a.dead_worker,
+                    at_kill: failures.len(),
+                    failures,
+                }
             })
             .collect();
         let mut unattributed = Vec::new();
@@ -653,7 +696,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn mixed_lead_is_immediate() {
+    fn mixed_lead_same_t_is_immediate() {
         assert_eq!(detect_delay(5.0, [true, true]), 5.0);
         assert_eq!(detect_delay(5.0, [true, false, true]), 0.0);
         assert_eq!(detect_delay(0.0, [true]), 0.0);
@@ -672,7 +715,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn holds_per_cause_two_causes() {
+    fn per_cause_holds_two_causes_resubmit_drop_skip() {
         let mut p = LossPipeline::new();
         let (c0, c1) = (p.new_cause(), p.new_cause());
         p.enqueue(det(c0, 0.0, 5.0, vec![victim(1)], vec![affected(0, Some(10), vec![lost(7, 1, Some(10), 0.0)])]));
@@ -714,7 +757,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn timeout_while_held_is_omitted() {
+    fn timeout_while_held_omitted_at_detection() {
         let mut p = LossPipeline::new();
         let c = p.new_cause();
         let kills = vec![lost(1, 0, Some(3), 0.0), lost(2, 0, Some(3), 0.0), lost(3, 0, Some(3), 0.0)];
@@ -730,7 +773,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn standby_only_loss() {
+    fn standby_only_loss_reports_no_execution() {
         let mut p = LossPipeline::new();
         let c = p.new_cause();
         p.enqueue(det(c, 0.0, 4.0, vec![victim(9)], vec![]));
@@ -779,7 +822,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn b5_held_report_count_released_at_detection() {
+    fn b5_held_reports_released_at_detection_in_issue_order() {
         use spotlab_core::{PpActionError, PpActionId, PpActionOutcome};
         let mut p = LossPipeline::new();
         let (c0, c1) = (p.new_cause(), p.new_cause());
