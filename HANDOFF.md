@@ -66,7 +66,7 @@ SpotLab is a CPU-only, trace-driven simulator. It answers: *what does it really 
    - packages 4 (P/D KV transport, NIXL first token) and 5 (recovery options a, b, c);
    - a simplification pass over the new PP code;
    - bigger-model enablement;
-   - deferred cleanup items: B9 research reader includes sizing probes; provider `on_demand_guaranteed` terms; OPF counts deficits by instance; policy endpoints infer migration intent.
+   - deferred cleanup items: done in cleanup w2 (`pp-cleanup-w2`) except OPF counting deficits by instance, which needs replica-aware deficits through `Ctx` (a PP recovery design item; `docs/design/cleanup.md`).
 
 **Owner decisions and queue, Dec 5 evening:**
 - **Fix all legacy-vs-vLLM divergences** (approved). The legacy gate found L1–L4 (`docs/design/reviews/legacy-gate-result.md`):

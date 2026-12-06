@@ -279,6 +279,9 @@ def write_legacy_inputs(d: Path, spec: dict, lines: list[dict], b_in: int) -> Pa
     b = spec["budgets"]
     blocks = spec["kv"]["num_blocks"]
     max_len = max(blocks * BS, spec.get("source", {}).get("max_context", 0))
+    # The reference serves at the legacy run's max_model_len (its max_seq_len): both refuse a
+    # prompt of it or more and stop a request there (DECISIONS.md D22).
+    b["max_model_len"] = max_len
     (d / "model.toml").write_text(model_toml(max_len))
     (d / "hw.toml").write_text(hw_toml(spec["profile"]))
     if "clients" in spec:
@@ -514,8 +517,8 @@ def run_case(spec: dict, root: Path, binary: Path) -> dict:
     except ValueError as e:
         rep.update(status="blocked", reason=str(e))
         return rep
-    (d / "ref_spec.json").write_text(json.dumps(ref_spec))
     cfg = write_legacy_inputs(d, ref_spec, lines, b_in)
+    (d / "ref_spec.json").write_text(json.dumps(ref_spec))
     rep["ref_wall_s"], ref_reqs, ref_summary = run_reference(ref_spec, d / "ref.jsonl")
     rep["ref_summary"] = {k: ref_summary.get(k) for k in ("num_batches", "finished", "cancelled",
                                                            "rejected", "preemptions")}

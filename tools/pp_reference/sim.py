@@ -20,8 +20,8 @@ Async V2 runner (§3.3 A8, `pipeline.runner = "async_v2"`, DECISIONS.md D32): ev
 for P steps. The length cap (max_tokens: the trace length under `async_stop =
 "max_tokens"`, else max_model_len - prompt) always applies: a request whose decode in
 flight yields the cap-th token is skipped, and positions are clipped at max_model_len - 1;
-a request stops once prompt + output reaches max_model_len (vLLM check_stop), and a prompt
-of max_model_len or more is refused; an earlier stop (EOS: the trace length) wastes the
+a request stops once prompt + output reaches max_model_len (vLLM check_stop; both runners,
+D22), and a prompt of max_model_len or more is refused (both runners); an earlier stop (EOS: the trace length) wastes the
 decode already formed. After any
 schedule the loop schedules again while the queue has room and the step executed or
 requests remain; a finish or abort adds one cleanup step. A live sampled token of a
@@ -231,11 +231,12 @@ class Sim:
         self.reqs[r.id] = r
         total = r.prompt + r.max_out
         mml = self.spec.max_model_len
-        if self.asynch and mml is not None:
-            # A8: vLLM refuses a prompt of max_model_len or more and length-caps the rest
+        if mml is not None:
+            # vLLM refuses a prompt of max_model_len or more and length-caps the rest, under
+            # either runner (D22 revised; pp.md §9 "Length stop at max_model_len")
             bad = r.prompt >= mml or self.kv.blocks_for(min(total, mml)) > self.kv.num_blocks
         else:
-            bad = (mml is not None and total > mml) or self.kv.blocks_for(total) > self.kv.num_blocks
+            bad = self.kv.blocks_for(total) > self.kv.num_blocks
         if bad:
             r.state = "rejected"
             self._log("reject", r)
@@ -503,9 +504,8 @@ class Sim:
     def _deliver(self, r: Req) -> None:
         r.out_times.append(self.now)
         mml = self.spec.max_model_len
-        if len(r.out_times) >= r.max_out or (
-                self.asynch and mml is not None and r.prompt + len(r.out_times) >= mml):
-            # A8: vLLM check_stop also ends a request at max_model_len (LENGTH_CAPPED)
+        if len(r.out_times) >= r.max_out or (mml is not None and r.prompt + len(r.out_times) >= mml):
+            # vLLM check_stop also ends a request at max_model_len (LENGTH_CAPPED), either runner
             r.length_capped = len(r.out_times) < r.max_out
             self._finish(r, "finished")
             self._log("finish", r)

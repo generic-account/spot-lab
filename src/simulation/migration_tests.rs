@@ -1914,6 +1914,41 @@ fn pp_handoff_holds_the_skipped_prefix_on_the_decoder() {
     assert_eq!(sched.kv_cache_manager().num_free_blocks(), total as usize);
 }
 
+/// Cleanup w2: the legacy (non-NIXL) hand-off holds the prefix it skips
+/// too. Same scenario as `pp_handoff_holds_the_skipped_prefix_on_the_decoder`
+/// on a plain P/D pair with a slow link: unheld, the decoder evicted d's
+/// cached [1, 2] while d was on the wire, though the transfer had skipped
+/// them; held, it evicts e's [5, 6] and d lands on its resident prefix.
+#[test]
+fn legacy_handoff_holds_the_skipped_prefix_on_the_decoder() {
+    let mut e = pd_with(1, 1e9, scheduler(16, 256));
+    e.submit(hashed_req("c", 0.0, &[1, 2], 2));
+    e.submit(hashed_req("e", 10.0, &[5, 6], 2));
+    let d_hashes: Vec<u64> = [1, 2].into_iter().chain(1000..1098).collect();
+    e.submit(hashed_req("d", 20.0, &d_hashes, 2));
+    let mut outs = Vec::new();
+    while !e.handoff_flows_in_flight().iter().any(|f| f.request_id == "d") {
+        outs.push(e.step().unwrap());
+    }
+    let dec = decoders(&e)[0];
+    let (p, s) = slot(&e, dec);
+    let sched = &mut e.topology.pools[p].worker_mut(s).scheduler;
+    let total = sched.kv_cache_manager().total_blocks() as u32;
+    let filler = Request::new("filler".into(), 0, 20.0, (total - 2) * 16, 1);
+    assert!(sched.reserve_inbound(&filler, (total - 2) * 16));
+    assert_eq!(sched.kv_cache_manager().hbm_prefix_tokens(&d_hashes), 32, "d's prefix was evicted");
+    assert_eq!(sched.kv_cache_manager().hbm_prefix_tokens(&[5, 6]), 0);
+    assert!(sched.release_inbound("filler"));
+    outs.extend(run(&mut e));
+    let done: Vec<&RequestTiming> =
+        outs.iter().flat_map(|o| o.completions.iter()).filter(|t| t.request_id == "d").collect();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].decode_cached_tokens, Some(32));
+    // The hold went at admission: nothing is left pinned.
+    let sched = &e.topology.pools[p].worker(s).scheduler;
+    assert_eq!(sched.kv_cache_manager().num_free_blocks(), total as usize);
+}
+
 /// Review: a completed two-phase PP copy reports its phase-1 legs on the
 /// `Completed` event (they sum to the phase-1 bytes) and leaves no folded
 /// completion record behind in the graph for either phase.
