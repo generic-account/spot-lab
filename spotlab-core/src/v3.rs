@@ -18,7 +18,7 @@ pub use crate::types::{
     PpRetirement as RetirementKind, PpRoleTxnId as RoleTxnId, PpStageInfo as StageInfo,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ReplicaView {
     pub key: ExecutionKey,
     pub role: Role,
