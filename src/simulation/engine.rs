@@ -262,7 +262,7 @@ impl PoolSpec {
     /// Make `w` a pipelined worker if this pool has stage timing.
     fn install_pp(&self, w: &mut Worker) {
         if let Some(t) = &self.pp_timing {
-            w.scheduler.enable_pp();
+            w.scheduler.enable_pp(t.stages);
             w.pp = Some(PpPipe::new(t.clone()));
         }
     }

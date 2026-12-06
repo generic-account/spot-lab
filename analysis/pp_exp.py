@@ -45,6 +45,7 @@ from .stats import paired_diff_ci, paired_log_ratio_ci
 
 ENGINE_LABEL = "vLLM 0.32-class"
 PP_RUNNER_DEFAULT = "sync V1 Q=P"
+PP_RUNNER_ASYNC = "async V2 Q=P+1"  # pp.md §3.3 A8: stock Model Runner V2 + async scheduling
 SPLIT_EQUAL = "equal-stage split"
 SPLIT_PER_STAGE = "per-stage split"
 ROLES = ("aggregated", "prefill", "decode")
@@ -76,6 +77,37 @@ def manifest_stage_split(manifest: Optional[dict], role: str) -> Optional[dict]:
     return None
 
 
+def manifest_runner(manifest: Optional[dict], role: str) -> Optional[str]:
+    """The runner label spotlab-run resolved for ``role`` (``components.engine[].pp.timing``,
+    pp.md §3.3 A8): `PP_RUNNER_ASYNC` (plus ``, stop=<rule>``) when it recorded
+    ``runner_mode = "async_v2"``, ``"sync V1 Q=<depth>"`` for the depth-only sync sensitivity,
+    `PP_RUNNER_DEFAULT` for any other recorded PP timing, None without one."""
+    for e in ((manifest or {}).get("components") or {}).get("engine") or []:
+        if e.get("role") != role:
+            continue
+        timing = (e.get("pp") or {}).get("timing")
+        if not timing:
+            continue
+        if timing.get("runner_mode") == "async_v2":
+            stop = timing.get("async_stop")
+            return PP_RUNNER_ASYNC + (f", stop={stop}" if stop else "")
+        if "depth-only" in str(timing.get("runner", "")):
+            return f"sync V1 Q={timing.get('queue_depth')}"
+        return PP_RUNNER_DEFAULT
+    return None
+
+
+def _config_runner(pipe: dict) -> str:
+    """The runner label from a run config's ``[engine.scheduler.pipeline]`` (no manifest)."""
+    runner = pipe.get("runner", "sync_v1")
+    if runner == "async_v2":
+        return f"{PP_RUNNER_ASYNC}, stop={pipe.get('async_stop', 'eos')}"
+    if runner in ("sync_v1", PP_RUNNER_DEFAULT):
+        depth = pipe.get("queue_depth", pipe.get("depth"))
+        return PP_RUNNER_DEFAULT if depth is None else f"sync V1 Q={depth}"
+    return str(runner)
+
+
 def timing_mode(cfg: dict, manifest: Optional[dict] = None) -> Dict[str, str]:
     """Runner and stage-split labels of a run's PP roles ({} for legacy-only runs).
 
@@ -83,8 +115,9 @@ def timing_mode(cfg: dict, manifest: Optional[dict] = None) -> Dict[str, str]:
     manifest PP timing entry (historical outputs, or a config alone) it is inferred from the run
     config: an explicit ``[roles.<role>.pp]`` ``stage_timing`` / ``stage_time_mode`` value, any
     other per-stage key means "per-stage split", none means the equal split τ = T(b)/P (what
-    historical outputs ran). The runner is ``[engine.scheduler.pipeline].runner`` when present
-    (e.g. an async V2 mode), else the pinned default, sync V1 with Q = P."""
+    historical outputs ran). The runner is the one the manifest recorded (`manifest_runner`:
+    ``timing.runner_mode = "async_v2"`` is async V2 with Q = P + 1); without one, the run config's
+    ``[engine.scheduler.pipeline].runner``; else the pinned default, sync V1 with Q = P."""
     out = {}
     for role, rt in (cfg.get("roles") or {}).items():
         pp = (rt or {}).get("pp")
@@ -100,10 +133,7 @@ def timing_mode(cfg: dict, manifest: Optional[dict] = None) -> Dict[str, str]:
             mode = SPLIT_EQUAL
         elif mode in ("per_stage", "per-stage"):
             mode = SPLIT_PER_STAGE
-        runner = pipe.get("runner", PP_RUNNER_DEFAULT)
-        depth = pipe.get("depth")
-        if depth is not None and str(runner) == PP_RUNNER_DEFAULT:
-            runner = f"sync V1 Q={depth}"
+        runner = manifest_runner(manifest, role) or _config_runner(pipe)
         out[role] = f"{runner}, {mode}"
     return out
 

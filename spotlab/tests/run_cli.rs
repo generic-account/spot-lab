@@ -816,6 +816,38 @@ fn cli_pp2_equal_stage_timing_keeps_the_legacy_manifest() {
     }
 }
 
+/// pp.md §3.3 A8: `runner = "async_v2"` resolves `Q = P + 1`, labels the manifest, and must
+/// match the planner's `[roles.<role>.pp].runner` record (absent = sync V1).
+#[test]
+fn cli_pp2_async_v2_runner_labels_the_manifest_and_must_match_the_table() {
+    let dir = tmp("pp2-async");
+    let cfg = pp2_config(&dir, "failure_free");
+    let text = std::fs::read_to_string(&cfg).unwrap() + "\n[engine.scheduler.pipeline]\nrunner = \"async_v2\"\n";
+    std::fs::write(&cfg, &text).unwrap();
+    let out = dir.join("out");
+    let output = Command::new(env!("CARGO_BIN_EXE_spotlab-run")).arg(&cfg).arg(&out).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("runner"), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = text.replace(
+        "workspace_bytes = 2000000000\n[roles.aggregated.pp.expect]",
+        "workspace_bytes = 2000000000\nrunner = \"async_v2\"\n[roles.aggregated.pp.expect]",
+    );
+    std::fs::write(&cfg, &text).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_spotlab-run")).arg(&cfg).arg(&out).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let m = json(&out.join("manifest.json"));
+    let timing = &m["components"]["engine"][0]["pp"]["timing"];
+    assert_eq!(timing["queue_depth"], 3, "{m:#}");
+    assert_eq!(timing["runner_mode"], "async_v2", "{m:#}");
+    assert_eq!(timing["async_stop"], "eos", "{m:#}");
+    assert!(timing["runner"].as_str().unwrap().starts_with("async V2, Q = P + 1 = 3"), "{m:#}");
+    let s = json(&out.join("summary.json"));
+    assert_eq!(s["n_counted"], 60);
+    if std::env::var_os("SPOTLAB_KEEP").is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn cli_pp2_analytic_traversal_labels_timing_and_writes_the_gate_trace() {
     let dir = tmp("pp2-analytic");

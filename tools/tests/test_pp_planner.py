@@ -764,3 +764,32 @@ def test_stage_timing_reaches_the_pp_table_pipeline_and_identity(tmp_path):
             "timing": {}, "network": {}}
     a = S3.enumerate_shapes(spec, fixture_ctx(tmp_path), [""], ["vllm_default"])[0]
     assert S3.pp_dominance_extra(dict(spec, timing={"stage_timing": "equal"}), a) != S3.pp_dominance_extra(spec, a)
+
+
+def test_runner_reaches_the_pp_table_pipeline_and_identity(tmp_path):
+    """pp.md §3.3 A8: [timing].pp_runner = "async_v2" is recorded (with its stop rule) in
+    [roles.<role>.pp] and [engine.scheduler.pipeline], changes the candidate id and the PP
+    dominance signature; the sync default leaves tables, ids and signatures unchanged."""
+    (k0, c0), *_ = _plan_pp(tmp_path / "d")
+    assert "runner" not in c0["roles"]["aggregated"]["pp"]
+    (ks, cs), *_ = _plan_pp(tmp_path / "s", timing_extra='pp_runner = "sync_v1"')
+    assert ks == k0 and cs["roles"] == c0["roles"] and "pipeline" not in cs["engine"]["scheduler"]
+    (k1, c1), *_ = _plan_pp(tmp_path / "a", timing_extra='pp_runner = "async_v2"')
+    assert c1["roles"]["aggregated"]["pp"]["runner"] == "async_v2"
+    assert c1["roles"]["aggregated"]["pp"]["async_stop"] == "eos"
+    assert c1["engine"]["scheduler"]["pipeline"] == {"runner": "async_v2", "async_stop": "eos"}
+    assert k1 != k0
+    (k2, c2), *_ = _plan_pp(tmp_path / "m", timing_extra='pp_runner = "async_v2"\npp_async_stop = "max_tokens"')
+    assert c2["engine"]["scheduler"]["pipeline"]["async_stop"] == "max_tokens" and k2 not in (k0, k1)
+    from tools.planner.plan.run_config import pipeline_section
+
+    with pytest.raises(P.PlanError, match="pp_runner"):
+        pipeline_section({"pp_runner": "fancy"})
+    with pytest.raises(P.PlanError, match="pp_async_stop"):
+        pipeline_section({"pp_async_stop": "eos"})
+    spec = {"search": {"multi_instance": "pp", "aggregated": {"instance_types": ["g6e.2xlarge"],
+                                                              "tp": [1], "ep": [1], "pp": [16]}},
+            "timing": {}, "network": {}}
+    a = S3.enumerate_shapes(spec, fixture_ctx(tmp_path), [""], ["vllm_default"])[0]
+    base = S3.pp_dominance_extra(spec, a)
+    assert S3.pp_dominance_extra(dict(spec, timing={"pp_runner": "async_v2"}), a) != base

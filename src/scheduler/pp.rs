@@ -33,12 +33,21 @@
 //! * Cancellation frees the blocks at once (§3.3 A5); in-flight entries
 //!   keep their timing and their outputs are ignored.
 //!
+//! * Async V2 (`runner = "async_v2"`, §3.3 A8): every formation is one
+//!   scheduler step. A request's sampling entry adds an output placeholder
+//!   and makes it eligible again `P` steps later, so its next decode (the
+//!   placeholder position) is formed before the sampled token returns; with
+//!   `async_stop = "max_tokens"` a request whose in-flight decode yields its
+//!   last token is skipped, with EOS (default) one more decode is formed and
+//!   wasted. Preemption zeroes the placeholders; the eligible step stays.
+//!
 //! PP pools are HBM-only and run without speculation, DP-attention or the
 //! overlap scheduler (rejected at configuration).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::*;
+use crate::config::{AsyncStop, PpRunner};
 
 /// Per-scheduler PP state.
 #[derive(Debug, Default)]
@@ -48,6 +57,21 @@ pub(crate) struct PpState {
     /// Preemptions with entries in flight per `(request, attempt)`: entries
     /// of an older epoch are stale.
     epochs: HashMap<(String, u32), u32>,
+    /// Stages `P` (the async decode stagger).
+    stages: u32,
+    /// Async V2: scheduler steps formed so far (vLLM `current_step`).
+    step: u64,
+    /// Async V2 per-`(request, attempt)` state.
+    asynch: HashMap<(String, u32), AsyncReq>,
+}
+
+/// Async V2 state of one request attempt (pp.md §3.3 A8).
+#[derive(Debug, Default, Clone, Copy)]
+struct AsyncReq {
+    /// vLLM `num_output_placeholders`: sampled tokens not yet returned.
+    placeholders: u32,
+    /// vLLM `next_decode_eligible_step`.
+    next_eligible: u64,
 }
 
 /// One request's share of a submitted batch: `tokens` positions from
@@ -74,6 +98,8 @@ pub struct PpFormed {
     /// Requests refused at submission (context larger than the KV cache).
     pub completed: Vec<Request>,
     pub preempted: usize,
+    /// Async V2: this formation's scheduler step (0 under sync V1).
+    pub step: u64,
 }
 
 /// What a batch's retirement committed.
@@ -94,9 +120,64 @@ fn key(r: &Request) -> (String, u32) {
 }
 
 impl Scheduler {
-    /// Make this a pipelined (P > 1) PP scheduler.
-    pub(crate) fn enable_pp(&mut self) {
-        self.pp = Some(PpState::default());
+    /// Make this a pipelined PP scheduler of `stages` (> 1) stages.
+    pub(crate) fn enable_pp(&mut self, stages: u32) {
+        self.pp = Some(PpState { stages, ..PpState::default() });
+    }
+
+    /// Whether this scheduler runs the async V2 runner (pp.md §3.3 A8).
+    pub(crate) fn pp_is_async(&self) -> bool {
+        self.config.pipeline.runner() == PpRunner::AsyncV2
+    }
+
+    /// vLLM `has_requests()`: anything running or waiting.
+    pub(crate) fn pp_has_requests(&self) -> bool {
+        !self.running.is_empty() || !self.waiting.is_empty()
+    }
+
+    /// Requests refused at submission, taken without forming a batch.
+    pub(crate) fn pp_take_rejected(&mut self) -> Vec<Request> {
+        std::mem::take(&mut self.rejected)
+    }
+
+    fn pp_async_req(&self, r: &Request) -> AsyncReq {
+        self.pp
+            .as_ref()
+            .and_then(|p| p.asynch.get(&key(r)))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Async V2: whether a running request waits for its decode step
+    /// (`current_step < next_decode_eligible_step`) after the formation at
+    /// `step`, so stepping the engine alone will make it eligible.
+    pub(crate) fn pp_any_step_gated(&self) -> bool {
+        let Some(pp) = self.pp.as_ref() else {
+            return false;
+        };
+        self.running
+            .iter()
+            .any(|r| pp.asynch.get(&key(r)).is_some_and(|a| a.next_eligible > pp.step))
+    }
+
+    /// Async V2: whether any of a batch's sampling entries still belongs to a
+    /// live attempt (running, not preempted since): vLLM's sampled-token ring
+    /// skips a step whose sampling rows were all freed (pp.md §3.3 A8).
+    pub(crate) fn pp_any_sampler_live(&self, entries: &[PpEntry]) -> bool {
+        let running: HashSet<(&str, u32)> = self
+            .running
+            .iter()
+            .map(|r| (r.request_id.as_str(), r.submission_attempt))
+            .collect();
+        entries.iter().any(|e| {
+            e.samples
+                && running.contains(&(e.request_id.as_str(), e.attempt))
+                && self
+                    .pp
+                    .as_ref()
+                    .map_or(0, |pp| pp.epochs.get(&(e.request_id.clone(), e.attempt)).copied().unwrap_or(0))
+                    == e.epoch
+        })
     }
 
     fn pp_inflight(&self, r: &Request) -> u32 {
@@ -107,13 +188,29 @@ impl Scheduler {
             .unwrap_or(0)
     }
 
-    /// New positions `r` may compute now: its known tokens past the
-    /// scheduled frontier (0 once finished or awaiting a sampled token).
-    fn pp_new_tokens(r: &Request) -> u32 {
+    /// New positions `r` may compute now: its known tokens (plus its output
+    /// placeholders under async V2) past the scheduled frontier (0 once
+    /// finished or, sync, awaiting a sampled token).
+    fn pp_new_tokens(&self, r: &Request) -> u32 {
         if r.is_finished() {
             return 0;
         }
-        Self::known_tokens(r).saturating_sub(r.num_computed_tokens)
+        (Self::known_tokens(r) + self.pp_async_req(r).placeholders).saturating_sub(r.num_computed_tokens)
+    }
+
+    /// Async V2 running-pass skips (vLLM `scheduler.py:660-684`): the
+    /// `max_tokens` skip once the in-flight decode yields the last token
+    /// (`async_stop = "max_tokens"` only), and the decode stagger.
+    fn pp_async_skip(&self, r: &Request, step: u64) -> bool {
+        let a = self.pp_async_req(r);
+        if a.placeholders > 0
+            && self.config.pipeline.async_stop() == AsyncStop::MaxTokens
+            && i64::from(r.num_computed_tokens) + 2 - i64::from(a.placeholders)
+                >= i64::from(r.num_prompt_tokens) + i64::from(r.max_output_tokens)
+        {
+            return true;
+        }
+        step < a.next_eligible
     }
 
     fn pp_epoch(&self, r: &Request) -> u32 {
@@ -131,7 +228,7 @@ impl Scheduler {
             start: r.num_computed_tokens,
             tokens,
             prefill: r.is_prefill(),
-            samples: r.num_computed_tokens + tokens >= Self::known_tokens(r),
+            samples: r.num_computed_tokens + tokens >= Self::known_tokens(r) + self.pp_async_req(r).placeholders,
         }
     }
 
@@ -167,13 +264,24 @@ impl Scheduler {
             .unwrap_or(batched)
             .min(batched);
         let cap = self.long_prefill_cap();
+        // Async V2: every formation is one scheduler step (A8).
+        let asynch = self.pp_is_async();
+        if asynch {
+            let pp = self.pp.as_mut().expect("a PP scheduler");
+            pp.step += 1;
+            out.step = pp.step;
+        }
 
         // Running requests first, in order; one with nothing eligible (its
         // work in flight) is skipped (A2).
         let mut idx = 0;
         'running: while idx < self.running.len() && budget > 0 {
             Self::extend_output_hashes(&self.config, &self.kv_cache_manager, &mut self.running[idx]);
-            let tokens = Self::pp_new_tokens(&self.running[idx]).min(budget).min(cap);
+            if asynch && self.pp_async_skip(&self.running[idx], out.step) {
+                idx += 1;
+                continue;
+            }
+            let tokens = self.pp_new_tokens(&self.running[idx]).min(budget).min(cap);
             if tokens == 0 {
                 idx += 1;
                 continue;
@@ -192,6 +300,10 @@ impl Scheduler {
                 if self.pp_inflight(&victim) > 0 {
                     let k = key(&victim);
                     *self.pp.as_mut().unwrap().epochs.entry(k).or_default() += 1;
+                }
+                // A8: placeholders are zeroed; the eligible step stays.
+                if let Some(a) = self.pp.as_mut().unwrap().asynch.get_mut(&key(&victim)) {
+                    a.placeholders = 0;
                 }
                 self.preempt_request(&mut victim);
                 self.waiting.push_front(victim);
@@ -273,6 +385,7 @@ impl Scheduler {
     /// Submit the formed batch: advance each request's scheduled frontier
     /// and count its entry in flight until it retires.
     pub(crate) fn submit_pp_batch(&mut self, entries: &[(usize, PpEntry)], now: f64) {
+        let asynch = self.pp_is_async();
         let pp = self.pp.as_mut().expect("a PP scheduler");
         for (idx, e) in entries {
             let r = &mut self.running[*idx];
@@ -280,6 +393,13 @@ impl Scheduler {
             r.num_computed_tokens += e.tokens;
             r.last_pass.get_or_insert((now, 0));
             *pp.inflight.entry((e.request_id.clone(), e.attempt)).or_default() += 1;
+            // A8: a sampling entry (not a non-final prefill chunk) adds a
+            // placeholder and staggers the request's next decode by P steps.
+            if asynch && e.samples {
+                let a = pp.asynch.entry((e.request_id.clone(), e.attempt)).or_default();
+                a.placeholders += 1;
+                a.next_eligible = pp.step + u64::from(pp.stages);
+            }
         }
     }
 
@@ -309,6 +429,9 @@ impl Scheduler {
                 if e.samples && !r.is_finished() {
                     if r.num_output_tokens == 0 && r.first_token_time.is_none() {
                         r.first_token_time = Some(now);
+                    }
+                    if let Some(a) = pp.asynch.get_mut(&k) {
+                        a.placeholders = a.placeholders.saturating_sub(1);
                     }
                     r.num_output_tokens += 1;
                     r.resuming = false;
@@ -344,6 +467,11 @@ impl Scheduler {
             }
         }
         self.reap_finished(now, &mut out.completed);
+        if let Some(pp) = self.pp.as_mut() {
+            for r in &out.completed {
+                pp.asynch.remove(&key(r));
+            }
+        }
         out
     }
 
@@ -353,6 +481,9 @@ impl Scheduler {
         let i = self.running.iter().position(|r| r.request_id == request_id)?;
         let mut r = self.running.remove(i);
         self.kv_cache_manager.free_request(&mut r);
+        if let Some(pp) = self.pp.as_mut() {
+            pp.asynch.remove(&key(&r));
+        }
         Some(())
     }
 }
@@ -375,7 +506,7 @@ mod tests {
         let state = config.model.per_sequence_state_bytes();
         let kv = KVCacheManager::new(bytes, bs, move |t| model.kv_storage_bytes(t), state, true);
         let mut s = Scheduler::new(config.scheduler, kv);
-        s.enable_pp();
+        s.enable_pp(2);
         s
     }
 
@@ -422,6 +553,97 @@ mod tests {
         let r = s.retire_pp_batch(&d, 5.0);
         assert_eq!(r.completed.len(), 1);
         assert_eq!(r.completed[0].num_output_tokens, 3);
+    }
+
+    fn async_scheduler(stop: Option<AsyncStop>, blocks: u64, cap: u32) -> Scheduler {
+        pp_scheduler(
+            |c| {
+                c.max_num_batched_tokens = cap;
+                c.pipeline.runner = Some(PpRunner::AsyncV2);
+                c.pipeline.async_stop = stop;
+            },
+            blocks,
+        )
+    }
+
+    #[test]
+    fn async_v2_decodes_the_placeholder_every_p_steps_and_wastes_one_at_eos() {
+        // pp.md §3.3 A8 at P = 2: step 1 prefills and samples; step 2 is
+        // gated (2 < 1 + P); step 3 decodes the placeholder position before
+        // token 1 returns.
+        let mut s = async_scheduler(None, 1000, 16);
+        s.add_request(req("a", 10, 2));
+        let b1 = form_submit(&mut s, 0.0);
+        assert_eq!(shape(&b1), vec![("a", 0, 10)]);
+        assert!(b1[0].samples && b1[0].prefill);
+        let f = s.form_pp_batch(0.0);
+        assert!(f.entries.is_empty() && f.step == 2);
+        assert!(s.pp_any_step_gated());
+        let b3 = form_submit(&mut s, 0.0);
+        assert_eq!(shape(&b3), vec![("a", 10, 1)]);
+        assert!(b3[0].samples && !b3[0].prefill);
+        assert_eq!(s.pp_async_req(&s.running()[0]).placeholders, 2);
+        assert!(s.pp_any_sampler_live(&b1));
+        let r = s.retire_pp_batch(&b1, 1.0);
+        assert_eq!(r.tokens, vec![("a".to_string(), 1)]);
+        assert!(s.form_pp_batch(1.0).entries.is_empty()); // step 4: gated
+        // Step 5, EOS: the scheduler cannot foresee the stop; one more decode.
+        let b5 = form_submit(&mut s, 1.0);
+        assert_eq!(shape(&b5), vec![("a", 11, 1)]);
+        let r = s.retire_pp_batch(&b3, 2.0);
+        assert_eq!((r.completed.len(), r.completed[0].num_output_tokens), (1, 2));
+        assert!(!s.pp_any_sampler_live(&b5));
+        // The wasted decode's output is ignored.
+        let r = s.retire_pp_batch(&b5, 3.0);
+        assert!(r.tokens.is_empty() && r.completed.is_empty() && r.progress.is_empty());
+        assert!(s.running().is_empty() && s.pp.as_ref().unwrap().asynch.is_empty());
+    }
+
+    #[test]
+    fn async_v2_max_tokens_skips_once_the_in_flight_decode_yields_the_last_token() {
+        // vLLM scheduler.py:660-678: computed + 2 − placeholders ≥ prompt +
+        // max_tokens skips the request; nothing is wasted.
+        let mut s = async_scheduler(Some(AsyncStop::MaxTokens), 1000, 16);
+        s.add_request(req("a", 10, 2));
+        let b1 = form_submit(&mut s, 0.0);
+        assert!(form_submit(&mut s, 0.0).is_empty());
+        let b3 = form_submit(&mut s, 0.0);
+        s.retire_pp_batch(&b1, 1.0);
+        assert!(form_submit(&mut s, 1.0).is_empty()); // step 4: gated
+        assert!(form_submit(&mut s, 1.0).is_empty()); // step 5: max_tokens skip
+        let r = s.retire_pp_batch(&b3, 2.0);
+        assert_eq!(r.completed[0].num_output_tokens, 2);
+    }
+
+    #[test]
+    fn async_v2_preemption_zeroes_placeholders_and_stale_tokens_still_arrive() {
+        // Block size 16, 3 blocks. "a" (16 + 20 out) and "b" (15 + 3 out)
+        // prefill together; at step 5 b's placeholder position 16 needs a
+        // block: b is the FCFS tail and the request being grown, so it is
+        // preempted with its step-3 decode in flight (A3 + A8).
+        let mut s = async_scheduler(None, 3, 64);
+        s.add_request(req("a", 16, 20));
+        s.add_request(req("b", 15, 3));
+        let b1 = form_submit(&mut s, 0.0);
+        assert_eq!(shape(&b1), vec![("a", 0, 16), ("b", 0, 15)]);
+        assert!(form_submit(&mut s, 0.0).is_empty());
+        let b3 = form_submit(&mut s, 0.0);
+        assert_eq!(shape(&b3), vec![("a", 16, 1), ("b", 15, 1)]);
+        s.retire_pp_batch(&b1, 1.0);
+        assert!(form_submit(&mut s, 1.0).is_empty());
+        let f = s.form_pp_batch(1.0);
+        assert_eq!(f.preempted, 1);
+        assert_eq!(shape(&f.entries.iter().map(|e| e.1.clone()).collect::<Vec<_>>()), vec![("a", 17, 1)]);
+        s.submit_pp_batch(&f.entries, 1.0);
+        let b = &s.waiting()[0];
+        assert_eq!((b.request_id.as_str(), b.num_computed_tokens, b.num_output_tokens), ("b", 0, 1));
+        assert_eq!(s.pp_async_req(b).placeholders, 0);
+        // b's stale decode delivers token 2 (no progress); a's live one counts.
+        let r = s.retire_pp_batch(&b3, 2.0);
+        assert_eq!(r.tokens, vec![("a".to_string(), 1), ("b".to_string(), 1)]);
+        assert_eq!(r.progress.len(), 1);
+        assert_eq!(s.waiting()[0].num_output_tokens, 2);
+        assert_eq!(s.pp_async_req(&s.running()[0]).placeholders, 1);
     }
 
     #[test]

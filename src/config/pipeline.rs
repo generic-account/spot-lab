@@ -75,6 +75,15 @@ pub struct PpRoleTable {
     /// `[engine.scheduler.pipeline] stage_timing`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_timing: Option<StageTiming>,
+    /// The planner's record of a non-default runner (pp.md §3.3 A8; absent =
+    /// `sync_v1`); when present it must equal the role's resolved
+    /// `[engine.scheduler.pipeline] runner`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<PpRunner>,
+    /// The planner's record of an async runner's stop rule; when present it
+    /// must equal the resolved `[engine.scheduler.pipeline] async_stop`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub async_stop: Option<AsyncStop>,
     pub expect: PpExpect,
 }
 
@@ -238,6 +247,67 @@ pub struct PipelineSettings {
     /// AISim's embedding / `lm_head` ops. Unset = zero extras.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analytic_stage_extras_s: Option<Vec<f64>>,
+    /// The model runner and scheduling mode (pp.md §3.3 A0, A8); unset =
+    /// [`PpRunner::SyncV1`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<PpRunner>,
+    /// `async_v2` only: how a request's trace output length stops it
+    /// (pp.md §3.3 A8); unset = [`AsyncStop::Eos`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub async_stop: Option<AsyncStop>,
+    /// Gate/debug, `sync_v1` only: the batch queue depth `Q >= P` in place of
+    /// `P` (the §8.3 depth-only sensitivity at `Q = P + 1`, labeled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_depth: Option<u32>,
+}
+
+/// SPOTLAB: PP runner mode (pp.md §3.3 A0, A8).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PpRunner {
+    /// vLLM 0.32 V1 model runner with sync scheduling
+    /// (`VLLM_USE_V2_MODEL_RUNNER=0`): `Q = P`; a decode waits for its
+    /// sampled token's retirement.
+    #[default]
+    SyncV1,
+    /// Stock vLLM 0.32: Model Runner V2 with async scheduling. `Q = P + 1`;
+    /// output placeholders; a request decodes again `P` scheduler steps after
+    /// its last sampling entry, before that token returns; stage 0 waits for
+    /// the sampled-token broadcast of the step `P` earlier.
+    AsyncV2,
+}
+
+impl PpRunner {
+    /// The config spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SyncV1 => "sync_v1",
+            Self::AsyncV2 => "async_v2",
+        }
+    }
+}
+
+/// SPOTLAB: what ends a request under async scheduling (pp.md §3.3 A8): the
+/// trace's output length is reached by an EOS / stop token the scheduler
+/// cannot foresee, or by `max_tokens`, which it can.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsyncStop {
+    /// The scheduler forms one more decode after the final one (wasted work).
+    #[default]
+    Eos,
+    /// vLLM skips the request once its in-flight decode will produce the
+    /// last token (`scheduler.py:660-678`): no waste.
+    MaxTokens,
+}
+
+impl AsyncStop {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Eos => "eos",
+            Self::MaxTokens => "max_tokens",
+        }
+    }
 }
 
 /// SPOTLAB: PP stage timing (pp.md §3.2). The split of a batch's full
@@ -282,10 +352,23 @@ impl PipelineSettings {
         self.cudagraph_mode.unwrap_or_default()
     }
 
-    /// Batch queue depth for `stages` stages: sync V1, `Q = P` (pp.md §3.3 A0;
-    /// stock async V2 with `Q = P + 1` is a follow-up mode).
+    /// The resolved runner.
+    pub fn runner(&self) -> PpRunner {
+        self.runner.unwrap_or_default()
+    }
+
+    /// The resolved async stop rule.
+    pub fn async_stop(&self) -> AsyncStop {
+        self.async_stop.unwrap_or_default()
+    }
+
+    /// Batch queue depth for `stages` stages (pp.md §3.3 A0, A8): sync V1
+    /// `Q = P` (or the gate/debug `queue_depth`), async V2 `Q = P + 1`.
     pub fn queue_depth(&self, stages: u32) -> usize {
-        stages as usize
+        match self.runner() {
+            PpRunner::SyncV1 => self.queue_depth.unwrap_or(stages) as usize,
+            PpRunner::AsyncV2 => stages as usize + 1,
+        }
     }
 
     /// The resolved capture sizes, ascending.
@@ -321,6 +404,15 @@ impl PipelineSettings {
             if extras.is_empty() || !extras.iter().all(|e| e.is_finite() && *e >= 0.0) {
                 return Err("[scheduler.pipeline] analytic_stage_extras_s: one finite value >= 0 per stage".into());
             }
+        }
+        if self.async_stop.is_some() && self.runner() != PpRunner::AsyncV2 {
+            return Err("[scheduler.pipeline] async_stop needs runner = \"async_v2\"".into());
+        }
+        if self.queue_depth.is_some() && self.runner() != PpRunner::SyncV1 {
+            return Err("[scheduler.pipeline] queue_depth (gate/debug) needs runner = \"sync_v1\"".into());
+        }
+        if self.queue_depth == Some(0) {
+            return Err("[scheduler.pipeline] queue_depth must be positive".into());
         }
         if let Some(sizes) = &self.cudagraph_capture_sizes {
             if sizes.is_empty() || sizes.contains(&0) {

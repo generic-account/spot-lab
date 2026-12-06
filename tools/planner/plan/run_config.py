@@ -235,7 +235,7 @@ def scheduler_section(tm: dict, block_size: int, derived: Optional[dict] = None,
 # [timing] knobs written to `[engine.scheduler.pipeline]` of a configured PP role (package 3,
 # docs/schemas.md "PP stage timing and memory"); absent keys keep the pinned vLLM 0.32 defaults.
 PIPELINE_KEYS = ("max_num_scheduled_tokens", "cudagraph_mode", "cudagraph_capture_sizes", "analytic_traversal_s",
-                 "stage_timing", "analytic_stage_extras_s")
+                 "stage_timing", "analytic_stage_extras_s", "pp_runner", "pp_async_stop")
 CUDAGRAPH_MODES = ("full_and_piecewise", "piecewise", "none")
 
 
@@ -280,6 +280,15 @@ def pipeline_section(tm: dict) -> dict:
                                                      or e < 0 for e in ex):
             raise PlanError("[timing].analytic_stage_extras_s: one seconds value >= 0 per stage")
         out["analytic_stage_extras_s"] = [float(e) for e in ex]
+    if "pp_runner" in tm or "pp_async_stop" in tm:  # pp.md §3.3 A8; unset = sync_v1 in Rust too
+        from ..pp import async_stop_of, runner_of
+        try:
+            runner, stop = runner_of(tm), async_stop_of(tm)
+        except ValueError as e:
+            raise PlanError(str(e)) from e
+        if runner != "sync_v1":
+            out["runner"] = runner
+            out["async_stop"] = stop
     return out
 
 
