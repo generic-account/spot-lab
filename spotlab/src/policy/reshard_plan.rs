@@ -2,23 +2,45 @@
 //! inference"): pick one uniform `(D, P)` for a role among its prevalidated layouts, then map
 //! devices to stage positions with Kuhn–Munkres, maximizing retained weight and KV bytes.
 //!
-//! Restricted search (pp.md §9 "SpotServe re-shard choice"): no offline service table or arrival
-//! rate. The configuration that serves on the most devices wins (`D·P`, capped at the planned
-//! device count); ties go to the wider layout (the planned one first). Width-1 layouts are not
-//! candidates (a P = 1 engine runs the pass path, which has no batch-boundary freeze).
+//! **Width choice: a utilization heuristic** (pp.md §9 "SpotServe (D,P) objective"). There is no
+//! offline service table or arrival rate yet, so this is not the paper's latency/throughput
+//! objective. The configuration that serves on the most devices wins, with each `(zone, market)`
+//! group capped at its planned device count; ties go to the wider layout (the planned one
+//! first). A tie such as `2×PP3` vs `3×PP2` says nothing about which serves the workload better.
+//! Width-1 layouts are not candidates (a P = 1 engine runs the pass path, with no batch-boundary
+//! freeze).
 //!
-//! Whole replicas per zone and market: each `(zone, market)` group of devices forms
-//! `⌊n_g / P⌋` replicas on its own devices only, and matching runs per group. Matching crosses
-//! old replica boundaries within a group. Ties break by instance id: among maximum-reuse
-//! mappings, lower instance ids are used first and paired with earlier positions.
+//! Whole replicas per zone and market: each `(zone, market)` group of devices forms at most
+//! `⌊min(n_g, planned_g) / P⌋` replicas on its own devices, and matching runs per group. Matching
+//! crosses old replica boundaries within a group.
+//!
+//! **Byte map** (shared with the driver's staging check and transfer plans): embedding, each
+//! decoder layer and lm_head are stable units across layouts ([`PpStageInfo`]). A device
+//! retains the units of its target stage it already holds; the rest come from a peer holding
+//! them or the checkpoint ([`supply`]).
+//!
+//! **Mapping objective, lexicographic by weight scaling** (checked arithmetic):
+//! 1. retained weight + KV bytes (summed over positions);
+//! 2. positions kept in place: a member of the target's context source staying at the same slot
+//!    of the same layout (so unchanged healthy replicas are left as they are);
+//! 3. ties by instance id: the set of used devices minimizing the sum of their id ranks (with
+//!    equal everything else, the lowest ids), then maximizing `Σ rank × position` (lower ids at
+//!    earlier positions; a sum rule, not a lexicographic order of positions).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use spotlab_core::{ExecutionKey, InstanceId, LayoutId, Market, PpStageInfo};
 
+/// Largest weight [`kuhn_munkres`] accepts: costs, the forbidden-pair cost and the potentials
+/// stay far inside `i128`.
+pub const KM_MAX_WEIGHT: u128 = 1 << 100;
+
 /// Maximum-weight assignment of `w.len()` rows to distinct columns (`rows ≤ cols`), by the
-/// Hungarian algorithm with potentials (O(rows² · cols)). `None` marks a forbidden pair.
-/// Returns the column of each row; `None` when some row has no allowed column left.
+/// Hungarian algorithm with potentials (O(rows² · cols)). `None` marks a forbidden pair. Returns
+/// the column of each row: some maximum-weight assignment, deterministic for a given matrix
+/// (it breaks no ties of its own; callers encode tie rules in the weights). `None` when some row
+/// has no allowed column left, the shape is invalid, or a weight exceeds [`KM_MAX_WEIGHT`] or
+/// the matrix is too large for exact `i128` arithmetic.
 pub fn kuhn_munkres(w: &[Vec<Option<u128>>]) -> Option<Vec<usize>> {
     let n = w.len();
     if n == 0 {
@@ -29,8 +51,12 @@ pub fn kuhn_munkres(w: &[Vec<Option<u128>>]) -> Option<Vec<usize>> {
         return None;
     }
     let top = w.iter().flatten().flatten().copied().max().unwrap_or(0);
+    if top > KM_MAX_WEIGHT || n > 1 << 12 {
+        return None;
+    }
     // Minimize cost = top − w; a forbidden pair costs more than any complete allowed mapping.
-    let forbid: i128 = (top as i128 + 1) * (n as i128 + 1);
+    // top ≤ 2¹⁰⁰ and n ≤ 2¹²: forbid ≤ 2¹¹³ and every potential stays below n · forbid ≤ 2¹²⁵.
+    let forbid: i128 = (top as i128 + 1).checked_mul(n as i128 + 1)?;
     let cost = |i: usize, j: usize| -> i128 { w[i][j].map_or(forbid, |x| (top - x) as i128) };
     // 1-indexed e-maxx formulation: p[j] = row matched to column j (0 = none).
     let inf = i128::MAX / 4;
@@ -148,7 +174,7 @@ impl Choice {
 }
 
 /// Layer range `[a, b)` of `slot` in `stages`.
-fn range(stages: &[PpStageInfo], slot: usize) -> (u32, u32) {
+pub fn range(stages: &[PpStageInfo], slot: usize) -> (u32, u32) {
     let a: u32 = stages[..slot].iter().map(|s| s.layers).sum();
     (a, a + stages[slot].layers)
 }
@@ -157,17 +183,49 @@ fn overlap((a, b): (u32, u32), (c, d): (u32, u32)) -> u32 {
     b.min(d).saturating_sub(a.max(c))
 }
 
-/// Bytes of layers `[x, y)` within stage `slot` of `stages` (exact integer split, so a stage's
-/// pieces sum to its bytes).
-pub fn stage_bytes(stages: &[PpStageInfo], slot: usize, (x, y): (u32, u32)) -> u64 {
+/// Bytes of decoder layers `[x, y)` within stage `slot` of `stages`: the stage's layer bytes
+/// (weights less embedding and lm_head), split exactly so a stage's pieces sum to them.
+pub fn layer_bytes(stages: &[PpStageInfo], slot: usize, (x, y): (u32, u32)) -> u64 {
     let (a, b) = range(stages, slot);
+    let s = &stages[slot];
     let n = u128::from(b - a);
-    let w = u128::from(stages[slot].weight_bytes);
-    if n == 0 {
+    if n == 0 || y <= x {
         return 0;
     }
-    let at = |l: u32| (w * u128::from(l.clamp(a, b) - a) / n) as u64;
+    let body = u128::from(s.weight_bytes.saturating_sub(s.embed_bytes + s.head_bytes));
+    let at = |l: u32| (body * u128::from(l.clamp(a, b) - a) / n) as u64;
     at(y) - at(x)
+}
+
+/// The weight units a device holds: decoder layers `[a, b)`, the embedding, the lm_head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held {
+    pub layers: (u32, u32),
+    pub embed: bool,
+    pub head: bool,
+}
+
+/// What a device holding stage `(layout, slot)` holds (`None` if the layout is unknown).
+pub fn held(layouts: &BTreeMap<LayoutId, Vec<PpStageInfo>>, resident: Option<(LayoutId, usize)>) -> Option<Held> {
+    let (l, s) = resident?;
+    let st = layouts.get(&l)?;
+    (s < st.len()).then(|| Held { layers: range(st, s), embed: s == 0, head: s + 1 == st.len() })
+}
+
+/// Retained weight bytes if a device holding `own` takes stage `slot` of `layout`: the target
+/// stage's units it already holds, priced by the target layout's byte map.
+pub fn retained(layouts: &BTreeMap<LayoutId, Vec<PpStageInfo>>, own: Option<Held>, layout: LayoutId, slot: usize) -> u64 {
+    let (Some(h), Some(st)) = (own, layouts.get(&layout)) else { return 0 };
+    let t = range(st, slot);
+    let (x, y) = (h.layers.0.max(t.0), h.layers.1.min(t.1));
+    let mut b = if y > x { layer_bytes(st, slot, (x, y)) } else { 0 };
+    if slot == 0 && h.embed {
+        b += st[slot].embed_bytes;
+    }
+    if slot + 1 == st.len() && h.head {
+        b += st[slot].head_bytes;
+    }
+    b
 }
 
 /// Retained weight bytes if `device` takes stage `slot` of `layout`.
@@ -177,17 +235,90 @@ pub fn weight_reuse(
     layout: LayoutId,
     slot: usize,
 ) -> u64 {
-    let Some((old, old_slot)) = resident else { return 0 };
-    let (Some(o), Some(n)) = (layouts.get(&old), layouts.get(&layout)) else { return 0 };
-    if old_slot >= o.len() {
-        return 0;
+    retained(layouts, held(layouts, resident), layout, slot)
+}
+
+/// Where a target stage's weight bytes come from (they sum to the stage's `weight_bytes`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Supply {
+    pub retained: u64,
+    /// Peer copies by donor, in donor id order.
+    pub peers: Vec<(InstanceId, u64)>,
+    pub checkpoint: u64,
+}
+
+/// The transfer plan of stage `slot` of `layout` on a device holding `own`: retained units stay;
+/// each missing decoder layer comes from the donor whose held range reaches furthest from it
+/// (then the lowest id), the embedding and lm_head from the lowest-id donor holding them; the
+/// rest from the checkpoint. Donors exclude the device itself.
+pub fn supply(
+    layouts: &BTreeMap<LayoutId, Vec<PpStageInfo>>,
+    layout: LayoutId,
+    slot: usize,
+    own: Option<Held>,
+    donors: &[(InstanceId, Held)],
+) -> Supply {
+    let st = &layouts[&layout];
+    let (a, b) = range(st, slot);
+    let mut donors: Vec<(InstanceId, Held)> = donors.to_vec();
+    donors.sort_by_key(|d| d.0);
+    let mut out = Supply { retained: retained(layouts, own, layout, slot), ..Supply::default() };
+    let mut peers: BTreeMap<InstanceId, u64> = BTreeMap::new();
+    // Missing layer ranges.
+    let mut missing = Vec::new();
+    match own.map(|h| (h.layers.0.max(a), h.layers.1.min(b))).filter(|(x, y)| y > x) {
+        Some((x, y)) => {
+            if x > a {
+                missing.push((a, x));
+            }
+            if b > y {
+                missing.push((y, b));
+            }
+        }
+        None => missing.push((a, b)),
     }
-    let (r, t) = (range(o, old_slot), range(n, slot));
-    let (x, y) = (r.0.max(t.0), r.1.min(t.1));
-    if y <= x {
-        return 0;
+    for (lo, hi) in missing {
+        let mut x = lo;
+        while x < hi {
+            let best = donors
+                .iter()
+                .filter(|c| c.1.layers.0 <= x && x < c.1.layers.1)
+                .max_by(|p, q| p.1.layers.1.cmp(&q.1.layers.1).then(q.0.cmp(&p.0)));
+            match best {
+                Some(&(id, h)) => {
+                    let y = h.layers.1.min(hi);
+                    *peers.entry(id).or_default() += layer_bytes(st, slot, (x, y));
+                    x = y;
+                }
+                None => {
+                    // To the next layer some donor covers.
+                    let y = donors
+                        .iter()
+                        .filter(|c| c.1.layers.0 > x)
+                        .map(|c| c.1.layers.0)
+                        .min()
+                        .unwrap_or(hi)
+                        .min(hi);
+                    out.checkpoint += layer_bytes(st, slot, (x, y));
+                    x = y;
+                }
+            }
+        }
     }
-    stage_bytes(n, slot, (x, y))
+    let mut unit = |need: bool, have: bool, bytes: u64, holds: fn(&Held) -> bool| {
+        if !need || have || bytes == 0 {
+            return;
+        }
+        match donors.iter().find(|d| holds(&d.1)) {
+            Some(d) => *peers.entry(d.0).or_default() += bytes,
+            None => out.checkpoint += bytes,
+        }
+    };
+    let last = slot + 1 == st.len();
+    unit(slot == 0, own.is_some_and(|h| h.embed), st[slot].embed_bytes, |h| h.embed);
+    unit(last, own.is_some_and(|h| h.head), st[slot].head_bytes, |h| h.head);
+    out.peers = peers.into_iter().filter(|p| p.1 > 0).collect();
+    out
 }
 
 /// Retained KV bytes if a device at `old_slot` of `source` takes stage `slot` of `layout` in the
@@ -210,11 +341,12 @@ fn kv_reuse(
 
 /// Plan the role: the best `(D, P)` over `layouts` (planned first, then narrower, as
 /// [`spotlab_core::Ctx::pp_layouts`] lists them) for `devices`, with targets and mapping.
-/// `None` when no layout of width ≥ 2 fits one replica.
+/// `planned` is the planned device count per `(zone, market)` (the warm fleet's replica
+/// members); a group never serves on more. `None` when no layout of width ≥ 2 fits one replica.
 pub fn plan(
     layouts: &[(LayoutId, usize)],
     stages: &BTreeMap<LayoutId, Vec<PpStageInfo>>,
-    planned_devices: usize,
+    planned: &BTreeMap<(String, Market), usize>,
     devices: &[Device],
     old: &[OldReplica],
 ) -> Option<Choice> {
@@ -224,19 +356,15 @@ pub fn plan(
     for d in &devices {
         groups.entry((d.zone.clone(), d.market)).or_default().push(d.clone());
     }
-    // (D, P): the most devices serving (at most the planned count), then the wider layout.
+    // (D, P): the most devices serving (each group at most its planned count), then the wider
+    // layout.
     let (layout, width, per_group) = layouts
         .iter()
         .filter(|&&(l, w)| w >= 2 && stages.get(&l).is_some_and(|s| s.len() == w))
         .filter_map(|&(l, w)| {
-            let mut left = planned_devices / w;
             let per: Vec<usize> = groups
-                .values()
-                .map(|g| {
-                    let k = (g.len() / w).min(left);
-                    left -= k;
-                    k
-                })
+                .iter()
+                .map(|(k, g)| g.len().min(planned.get(k).copied().unwrap_or(0)) / w)
                 .collect();
             let d: usize = per.iter().sum();
             (d > 0).then_some((l, w, per, d * w))
@@ -277,33 +405,37 @@ pub fn plan(
                 None => targets.push((Target::New, None)),
             }
         }
-        // Kuhn–Munkres over (target, stage) positions × this group's devices.
+        // Kuhn–Munkres over (target, stage) positions × this group's devices; weight =
+        // reuse · s2 + kept · s1 + tie (module docs), all checked.
         let n = group.len();
         let rows = d * width;
-        let tie_use = (rows * n + 1) as u128;
-        let scale = (tie_use * n as u128 + (rows * n) as u128) * rows as u128 + 1;
+        let (n_, rows_) = (n as u128, rows as u128);
+        // Σ over rows of i·row ≤ (n − 1) · rows² / 2 < tie_use.
+        let tie_use = n_.checked_mul(rows_)?.checked_mul(rows_)? + 1;
+        let s1 = rows_.checked_mul(n_)?.checked_mul(tie_use)?.checked_add(n_ * rows_ * rows_ + 1)?;
+        let s2 = s1.checked_mul(rows_ + 1)?;
         let slot_in = |src: &OldReplica, id: InstanceId| src.members.iter().position(|&m| m == id);
         let mut reuse = vec![vec![0u128; n]; rows];
-        let w: Vec<Vec<Option<u128>>> = (0..rows)
-            .map(|row| {
-                let (t, slot) = (row / width, row % width);
-                (0..n)
-                    .map(|i| {
-                        let dev = &group[i];
-                        let mut r = u128::from(weight_reuse(stages, dev.resident, layout, slot));
-                        if let Some(src) = targets[t].1 {
-                            if let Some(old_slot) = slot_in(src, dev.id) {
-                                r += u128::from(kv_reuse(stages, src, old_slot, layout, slot));
-                            }
-                        }
-                        reuse[row][i] = r;
-                        // Ties: prefer lower ids (usage), then lower ids on earlier positions.
-                        let tie = tie_use * (n - 1 - i) as u128 + (i * row) as u128;
-                        Some(r * scale + tie)
-                    })
-                    .collect()
-            })
-            .collect();
+        let mut w: Vec<Vec<Option<u128>>> = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let (t, slot) = (row / width, row % width);
+            let mut line = Vec::with_capacity(n);
+            for i in 0..n {
+                let dev = &group[i];
+                let mut r = u128::from(weight_reuse(stages, dev.resident, layout, slot));
+                let mut kept = 0u128;
+                if let Some(src) = targets[t].1 {
+                    if let Some(old_slot) = slot_in(src, dev.id) {
+                        r += u128::from(kv_reuse(stages, src, old_slot, layout, slot));
+                        kept = u128::from(src.layout == layout && old_slot == slot);
+                    }
+                }
+                reuse[row][i] = r;
+                let tie = tie_use * (n - 1 - i) as u128 + (i * row) as u128;
+                line.push(Some(r.checked_mul(s2)?.checked_add(kept * s1 + tie)?));
+            }
+            w.push(line);
+        }
         let cols = kuhn_munkres(&w)?;
         for (t, (target, src)) in targets.into_iter().enumerate() {
             let rows_t = t * width..(t + 1) * width;
@@ -327,7 +459,12 @@ mod tests {
     use spotlab_core::ReplicaId;
 
     fn st(layers: &[u32]) -> Vec<PpStageInfo> {
-        layers.iter().map(|&l| PpStageInfo { layers: l, weight_bytes: u64::from(l) * 100 }).collect()
+        layers.iter().map(|&l| PpStageInfo { layers: l, weight_bytes: u64::from(l) * 100, ..Default::default() }).collect()
+    }
+
+    /// Planned devices per zone (spot market).
+    fn pl(z: &[(&str, usize)]) -> BTreeMap<(String, Market), usize> {
+        z.iter().map(|&(zone, n)| ((zone.to_string(), Market::Spot), n)).collect()
     }
 
     fn key(r: usize, g: u64) -> ExecutionKey {
@@ -386,7 +523,7 @@ mod tests {
                 place: Some(("z".into(), Market::Spot)),
             },
         ];
-        let c = plan(&layouts, &stages, 8, &devices, &old).unwrap();
+        let c = plan(&layouts, &stages, &pl(&[("z", 8)]), &devices, &old).unwrap();
         assert_eq!((c.layout, c.width, c.devices_used()), (LayoutId(300), 3, 6));
         assert!(c.retire.is_empty());
         let a = &c.replicas[0];
@@ -457,14 +594,14 @@ mod tests {
         let layouts = [(LayoutId(0), 2)];
         let stages: BTreeMap<_, _> = [(LayoutId(0), st(&[4, 4]))].into_iter().collect();
         let devices: Vec<Device> = [9, 3, 7, 5].into_iter().map(|id| dev(id, "z", None)).collect();
-        let c = plan(&layouts, &stages, 2, &devices, &[]).unwrap();
+        let c = plan(&layouts, &stages, &pl(&[("z", 2)]), &devices, &[]).unwrap();
         assert_eq!(c.replicas.len(), 1);
         assert_eq!(c.replicas[0].target, Target::New);
         assert_eq!(c.replicas[0].devices, vec![InstanceId(3), InstanceId(5)]);
         // Deterministic whatever the input order.
         let mut rev = devices.clone();
         rev.reverse();
-        assert_eq!(plan(&layouts, &stages, 2, &rev, &[]), Some(c));
+        assert_eq!(plan(&layouts, &stages, &pl(&[("z", 2)]), &rev, &[]), Some(c));
     }
 
     /// Whole replicas per zone: 3 devices in zone a and 3 in zone b cannot form two PP3
@@ -484,7 +621,7 @@ mod tests {
             dev(6, "b", None),
             dev(7, "b", None),
         ];
-        let c = plan(&layouts, &stages, 6, &devices, &[]).unwrap();
+        let c = plan(&layouts, &stages, &pl(&[("a", 3), ("b", 3)]), &devices, &[]).unwrap();
         assert_eq!(c.replicas.len(), 2);
         for r in &c.replicas {
             let zones: BTreeSet<_> = r
@@ -511,8 +648,112 @@ mod tests {
                 .into_iter()
                 .collect();
         let devices: Vec<Device> = (0..4).map(|id| dev(id, "z", None)).collect();
-        assert_eq!(plan(&layouts, &stages, 8, &devices, &[]).unwrap().width, 4);
+        assert_eq!(plan(&layouts, &stages, &pl(&[("z", 8)]), &devices, &[]).unwrap().width, 4);
         let one = vec![dev(0, "z", None)];
-        assert_eq!(plan(&layouts, &stages, 8, &one, &[]), None);
+        assert_eq!(plan(&layouts, &stages, &pl(&[("z", 8)]), &one, &[]), None);
+    }
+
+    /// Review fix (byte identities): 80 layers, PP4 -> PP3, embedding on stage 0 and lm_head on
+    /// the last stage. A device holding old stage 0 ([0, 20) + embedding) taking new stage 0
+    /// ([0, 27) + embedding) retains 20 layers and the whole embedding; the donor of layers
+    /// [20, 40) supplies the 7 missing layers only, never embedding bytes it does not hold.
+    #[test]
+    fn eighty_layers_pp4_to_pp3_prices_embedding_by_its_holder() {
+        let (l, e) = (100u64, 5_000u64);
+        let stage = |layers: u32, embed: bool, head: bool| PpStageInfo {
+            layers,
+            weight_bytes: u64::from(layers) * l + if embed { e } else { 0 } + if head { e } else { 0 },
+            embed_bytes: if embed { e } else { 0 },
+            head_bytes: if head { e } else { 0 },
+        };
+        let stages: BTreeMap<_, _> = [
+            (LayoutId(0), vec![stage(20, true, false), stage(20, false, false), stage(20, false, false), stage(20, false, true)]),
+            (LayoutId(300), vec![stage(27, true, false), stage(27, false, false), stage(26, false, true)]),
+        ]
+        .into_iter()
+        .collect();
+        let own = held(&stages, Some((LayoutId(0), 0)));
+        assert_eq!(weight_reuse(&stages, Some((LayoutId(0), 0)), LayoutId(300), 0), 20 * l + e);
+        let donors: Vec<(InstanceId, Held)> = (1..4)
+            .map(|s| (InstanceId(s as u64), held(&stages, Some((LayoutId(0), s))).unwrap()))
+            .collect();
+        let s0 = supply(&stages, LayoutId(300), 0, own, &donors);
+        assert_eq!(s0, Supply { retained: 20 * l + e, peers: vec![(InstanceId(1), 7 * l)], checkpoint: 0 });
+        // New last stage [54, 80) + lm_head on a fresh device: layers from the holders of
+        // [40, 60) and [60, 80), the lm_head from the old last stage's holder.
+        let s2 = supply(&stages, LayoutId(300), 2, None, &donors);
+        assert_eq!(s2, Supply { retained: 0, peers: vec![(InstanceId(2), 6 * l), (InstanceId(3), 20 * l + e)], checkpoint: 0 });
+        // Without a holder the embedding is read from the checkpoint.
+        let s0 = supply(&stages, LayoutId(300), 0, None, &donors[1..]);
+        assert_eq!(s0.checkpoint, 27 * l + e);
+        for (slot, st) in stages[&LayoutId(300)].iter().enumerate() {
+            let s = supply(&stages, LayoutId(300), slot, None, &donors);
+            assert_eq!(s.retained + s.checkpoint + s.peers.iter().map(|p| p.1).sum::<u64>(), st.weight_bytes);
+        }
+    }
+
+    /// Review fix (placement): each (zone, market) group serves at most its planned devices.
+    /// Planned 4 spot + 4 on-demand; 3 spot and 8 on-demand devices left. Two PP4 replicas on
+    /// on-demand would exceed its planned 4: the plan is 2 x PP3, one per market.
+    #[test]
+    fn groups_are_capped_at_their_planned_devices() {
+        let layouts = [(LayoutId(0), 4), (LayoutId(300), 3)];
+        let stages: BTreeMap<_, _> =
+            [(LayoutId(0), st(&[2; 4])), (LayoutId(300), st(&[3, 3, 2]))].into_iter().collect();
+        let mut devices: Vec<Device> = (0..3).map(|id| dev(id, "z", None)).collect();
+        devices.extend((10..18).map(|id| Device { market: Market::OnDemand, ..dev(id, "z", None) }));
+        let planned: BTreeMap<_, _> =
+            [(("z".to_string(), Market::Spot), 4), (("z".to_string(), Market::OnDemand), 4)].into_iter().collect();
+        let c = plan(&layouts, &stages, &planned, &devices, &[]).unwrap();
+        assert_eq!((c.width, c.replicas.len()), (3, 2));
+        let markets: BTreeSet<_> = c.replicas.iter().map(|r| r.market).collect();
+        assert_eq!(markets.len(), 2);
+        // Back at 4 spot devices: the planned 2 x PP4, one per market.
+        devices.push(dev(3, "z", None));
+        let c = plan(&layouts, &stages, &planned, &devices, &[]).unwrap();
+        assert_eq!((c.width, c.replicas.len()), (4, 2));
+        assert_eq!(c.replicas.iter().map(|r| r.market).collect::<BTreeSet<_>>().len(), 2);
+    }
+
+    /// Review fix (secondary objective): at equal reuse an unchanged healthy replica keeps its
+    /// members in place. Healthy A = [5, 6] (no contexts), broken B's survivor 1 also holds stage
+    /// 0, and fresh device 7. By id ties alone, 1 would take A's stage 0 and freeze A.
+    #[test]
+    fn healthy_replicas_stay_in_place() {
+        let layouts = [(LayoutId(0), 2)];
+        let stages: BTreeMap<_, _> = [(LayoutId(0), st(&[4, 4]))].into_iter().collect();
+        let devices =
+            vec![dev(1, "z", Some((0, 0))), dev(5, "z", Some((0, 0))), dev(6, "z", Some((0, 1))), dev(7, "z", None)];
+        let old = vec![
+            OldReplica {
+                key: key(0, 0),
+                intact: true,
+                layout: LayoutId(0),
+                members: vec![InstanceId(5), InstanceId(6)],
+                kv_bytes: 0,
+                place: Some(("z".into(), Market::Spot)),
+            },
+            OldReplica {
+                key: key(1, 1),
+                intact: false,
+                layout: LayoutId(0),
+                members: Vec::new(),
+                kv_bytes: 0,
+                place: Some(("z".into(), Market::Spot)),
+            },
+        ];
+        let c = plan(&layouts, &stages, &pl(&[("z", 4)]), &devices, &old).unwrap();
+        let a = c.replicas.iter().find(|r| r.target == Target::Existing(key(0, 0))).unwrap();
+        assert_eq!(a.devices, vec![InstanceId(5), InstanceId(6)]);
+        let b = c.replicas.iter().find(|r| r.target == Target::Existing(key(1, 1))).unwrap();
+        assert_eq!(b.devices, vec![InstanceId(1), InstanceId(7)]);
+    }
+
+    /// Weights beyond the documented bound are refused, not wrapped.
+    #[test]
+    fn kuhn_munkres_refuses_oversized_weights() {
+        assert_eq!(kuhn_munkres(&[vec![Some(KM_MAX_WEIGHT)]]), Some(vec![0]));
+        assert_eq!(kuhn_munkres(&[vec![Some(KM_MAX_WEIGHT + 1)]]), None);
+        assert_eq!(kuhn_munkres(&[vec![Some(u128::MAX), Some(0)]]), None);
     }
 }

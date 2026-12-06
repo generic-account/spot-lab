@@ -971,3 +971,22 @@ def test_detect_s_axis_needs_a_legacy_role(tmp_path):
     assert {det(c) for c in pp3 if c.feasible} == {0.0}
     assert all((why in c.reasons) == (det(c) == 5.0) for c in pp3)
     assert not any(why in c.reasons for c in legacy)
+
+
+def test_spotserve_needs_a_pp_role_and_unreplicated_kv_heads():
+    """Review fix: pp_spotserve on a run without a PP role is rejected (the Rust config refuses
+    it), and so is a PP role with replicated KV heads (the Rust build has no validated re-shard
+    mapping for them)."""
+    from types import SimpleNamespace as NS
+
+    from tools.planner.plan.candidates import pp_policy_reasons
+
+    pol = {"policy": "pp_spotserve"}
+    legacy = {"aggregated": NS(is_pp=False)}
+    assert pp_policy_reasons(pol, legacy) == ["policy:pp_spotserve_without_pp_role"]
+    assert pp_policy_reasons({"policy": "vllm_restart"}, legacy) == []
+    pp = {"aggregated": NS(is_pp=True)}
+    res = lambda copies: {"aggregated": NS(pp=NS(kv_head_copies=copies))}
+    assert pp_policy_reasons(pol, pp, res(1)) == []
+    assert pp_policy_reasons(pol, pp, res(2)) == ["aggregated:pp_spotserve_replicated_kv_heads"]
+    assert pp_policy_reasons({"policy": "pp_shrink_restart"}, pp, res(2)) == []

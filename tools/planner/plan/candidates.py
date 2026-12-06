@@ -231,11 +231,21 @@ def _policy_tables(search: dict, roles: List[str], *, availability: bool = False
     return out
 
 
-def pp_policy_reasons(pol: dict, rcs: Dict[str, RoleChoice]) -> List[str]:
-    """Candidate-level PP engine/policy rules (Rust RunConfig::validate_engines): a configured
-    PP role needs a PP-capable policy (vllm_restart); PP restart parameters need a PP role."""
+def pp_policy_reasons(pol: dict, rcs: Dict[str, RoleChoice],
+                      results: Optional[Dict[str, RoleResult]] = None) -> List[str]:
+    """Candidate-level PP engine/policy rules (Rust RunConfig::validate_engines and build): a
+    configured PP role needs a PP-capable policy (vllm_restart); PP restart parameters need a PP
+    role; pp_spotserve needs a PP role and (Rust build) no replicated KV heads."""
     out = [f"{r}:pp_policy:{pol['policy']}" for r, rc in rcs.items()
            if rc.is_pp and pol["policy"] not in PP_POLICIES]
+    if pol["policy"] == "pp_spotserve":
+        if not any(rc.is_pp for rc in rcs.values()):
+            out.append("policy:pp_spotserve_without_pp_role")
+        # pp.md §9: no validated re-shard mapping for replicated KV heads (narrower layouts
+        # share the planned TP, hence its copy count).
+        out += [f"{r}:pp_spotserve_replicated_kv_heads" for r, rc in rcs.items()
+                if rc.is_pp and results is not None and r in results and results[r].pp is not None
+                and results[r].pp.kv_head_copies > 1]
     if not any(rc.is_pp for rc in rcs.values()) and set(pol.get("policy_params") or {}) & set(PP_PARAMS + SHRINK_PARAMS + SPOTSERVE_PARAMS):
         out.append("policy:pp_params_without_pp_role")
     # detect_s applies to legacy roles only (arch §8.9)
@@ -457,7 +467,7 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
         ex = {"variant": first.variant, "scheduler_profile": first.scheduler_profile or VLLM_DEFAULT,
               **{f"{r}_shape_key": sh.key for r, sh in shs.items()}, **extra}
         for pol in policies:
-            pr = pp_policy_reasons(pol, rcs)
+            pr = pp_policy_reasons(pol, rcs, rr)
             table = dict(pol, **cx)
             for r, rc in rcs.items():
                 table[r] = rc.table()

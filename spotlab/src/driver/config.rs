@@ -2286,6 +2286,11 @@ impl RunConfig {
             return Err("[policy] spotserve_init_s must be finite and nonnegative".into());
         }
         if crate::policy::reshards(name) {
+            // Review fix: a run with no PP role has nothing to re-shard (the policy would
+            // silently fall back to the non-PP recovery path).
+            if !has_pp {
+                return Err("pp_spotserve requires a configured PP role (width >= 2)".into());
+            }
             // pp.md §6.5 (b): the re-shard needs a pipelined PP role (width >= 2) and its
             // prevalidated candidate layouts; P = 1 engines have no batch-boundary freeze.
             for &(role, r) in &roles {

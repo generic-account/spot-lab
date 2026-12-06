@@ -118,7 +118,13 @@ fn cluster_nic(n: u32, nic: Option<(f64, f64)>) -> ClusterSpec {
 
 /// [`cluster_nic`]; with `handoff` worker-to-worker KV copies cross both NICs over RDMA.
 fn cluster_nic_h(n: u32, nic: Option<(f64, f64)>, handoff: bool) -> ClusterSpec {
-    let h = if handoff { "handoff_protocol = \"rdma\"\n" } else { "" };
+    cluster_nic_p(n, nic, handoff.then_some("rdma"))
+}
+
+/// [`cluster_nic`]; with `handoff = Some(p)` worker-to-worker KV copies cross both NICs over
+/// protocol `p` (`ip` takes the IP sub-cap, `rdma` the NIC total).
+fn cluster_nic_p(n: u32, nic: Option<(f64, f64)>, handoff: Option<&str>) -> ClusterSpec {
+    let h = handoff.map_or(String::new(), |p| format!("handoff_protocol = \"{p}\"\n"));
     let nic = nic.map_or(String::new(), |(total, ip)| {
         format!("[hardware.memory.nic]\nbandwidth = {total:e}\nprotocols = {{ ip = {ip:e}, rdma = {total:e} }}\n{h}")
     });
@@ -288,6 +294,10 @@ struct Fx {
     nic_handoff: bool,
     /// KV blocks per worker (default 2048).
     kv_blocks: u64,
+    /// PP fixtures: the hand-off protocol `nic_handoff` names (default `rdma`).
+    handoff_proto: Option<&'static str>,
+    /// PP fixtures: `[scheduler.pipeline] runner` (default sync V1).
+    pp_runner: Option<inference_lab::config::PpRunner>,
     /// Replaces `AlwaysAvailable`.
     availability: Option<Box<dyn spotlab_core::Availability>>,
     /// availability.md §3.4 refusal probe (`None` = the true window end).
@@ -331,6 +341,8 @@ impl Default for Fx {
             victim: None,
             nic_handoff: false,
             kv_blocks: 2048,
+            handoff_proto: None,
+            pp_runner: None,
             availability: None,
             probe_s: None,
             avail_out: AvailOutputs::default(),
@@ -373,7 +385,11 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
     sched.kv_cache_capacity = fx.kv_blocks * model().kv_block_bytes(16);
     let topology = if let Some(pp) = &fx.pp {
         let width = pp.stages.len() as u32;
-        let mut cluster = cluster_nic(n_active / width, Some(fx.net.map_or((1e9, 1e9), |(t, ip, _)| (t, ip))));
+        let handoff = fx.nic_handoff.then(|| fx.handoff_proto.unwrap_or("rdma"));
+        let mut cluster = cluster_nic_p(n_active / width, Some(fx.net.map_or((1e9, 1e9), |(t, ip, _)| (t, ip))), handoff);
+        if let Some(r) = fx.pp_runner {
+            sched.pipeline.runner = Some(r);
+        }
         cluster.pricer = Some(Arc::new(PpFixedStep(fx.pp_traversal_s)));
         match fx.pp_timing.clone() {
             Some(timing) => {
@@ -4020,7 +4036,7 @@ mod pp_tests {
 
         /// 12 decoder layers, 1000 weight bytes per layer.
         fn info(width: usize) -> Vec<PpStageInfo> {
-            vec![PpStageInfo { layers: 12 / width as u32, weight_bytes: 12_000 / width as u64 }; width]
+            vec![PpStageInfo { layers: 12 / width as u32, weight_bytes: 12_000 / width as u64, ..Default::default() }; width]
         }
 
         /// Two staged PP4 replicas (instances 0-3 and 4-7) with the prevalidated P' = 3 layout
@@ -4031,6 +4047,7 @@ mod pp_tests {
             fx.fleet = vec![active(Market::Spot); 8];
             fx.net = Some((1e9, 1e9, 1e9));
             fx.t_end = 60.0;
+            fx.nic_handoff = true;
             let pp = fx.pp.as_mut().unwrap();
             pp.shrinks = vec![crate::driver::PpShrinkSpec {
                 layout: LayoutId(312),
@@ -4040,16 +4057,23 @@ mod pp_tests {
                 init_s: 1.0,
                 stages: [(LayoutId(12), info(4)), (LayoutId(312), info(3))].into_iter().collect(),
                 member_capacity_bytes: None,
+                kv_capacity: BTreeMap::new(),
                 flow_cap_bytes_per_s: None,
             });
             fx
         }
 
-        fn run(mut fx: Fx, physical: &[(u64, Time, &[u64], f64)], spotserve: bool) -> (Driver, Arc<Mutex<PpLog>>) {
-            let script = Arc::new(physical.iter().map(|&(id, _, victims, lead)| {
+        fn run(fx: Fx, physical: &[(u64, Time, &[u64], f64)], spotserve: bool) -> (Driver, Arc<Mutex<PpLog>>) {
+            let physical: Vec<_> = physical.iter().map(|&(id, t, v, lead)| (id, t, spot_pool(), v, lead)).collect();
+            run_p(fx, &physical, spotserve)
+        }
+
+        /// [`run`] with each event's pool.
+        fn run_p(mut fx: Fx, physical: &[(u64, Time, PoolKey, &[u64], f64)], spotserve: bool) -> (Driver, Arc<Mutex<PpLog>>) {
+            let script = Arc::new(physical.iter().map(|&(id, _, _, victims, lead)| {
                 (EventId(id), (victims.iter().copied().map(InstanceId).collect(), lead))
             }).collect());
-            fx.events = physical.iter().map(|&(id, t, _, _)| ev(id, t, spot_pool(), 1.0)).collect();
+            fx.events = physical.iter().map(|&(id, t, ref pool, _, _)| ev(id, t, pool.clone(), 1.0)).collect();
             fx.victim = Some(Box::new(KillEvents(Arc::clone(&script))));
             fx.notice = Some(Arc::new(KillEvents(script)));
             let log = Arc::new(Mutex::new(PpLog::default()));
@@ -4104,9 +4128,12 @@ mod pp_tests {
             assert!(rec.iter().all(|f| f.class == "rec" && f.end.is_some()), "{rec:?}");
             let rec: u64 = rec.iter().map(|f| f.bytes).sum();
             let n = |k: &str| s[k].as_u64().unwrap();
-            let (wire, kept, exported) = (n("kv_wire_bytes"), n("kv_retained_bytes"), n("kv_exported_bytes"));
+            let (wire, kept, exported) = (n("kv_wire_planned_bytes"), n("kv_retained_planned_bytes"), n("kv_exported_bytes"));
             assert!(exported > 0 && wire > 0, "{s}");
+            // No abort: every planned wire byte moved and landed.
             assert_eq!(rec, wire, "{s}");
+            assert_eq!(n("kv_wire_moved_bytes"), wire, "{s}");
+            assert_eq!(n("kv_landed_bytes"), exported, "{s}");
             assert_eq!(wire + kept, exported, "{s}");
             assert_eq!(s["replayed_contexts"], json!(0), "{s}");
             assert!(n("kv_migrated_requests") >= 2, "{s}");
@@ -4130,7 +4157,7 @@ mod pp_tests {
             let (d, _) = run(fx2x4(), &[(1, 5.0, &[1], 0.0)], true);
             let s = ss(&d);
             let w = |k: &str| s[k].as_u64().unwrap();
-            assert_eq!(w("weight_retained_bytes") + w("weight_peer_bytes") + w("weight_checkpoint_bytes"), 48_000, "{s}");
+            assert_eq!(w("weight_retained_bytes") + w("weight_peer_planned_bytes") + w("weight_checkpoint_planned_bytes"), 48_000, "{s}");
             assert!(w("weight_retained_bytes") >= 12_000, "{s}");
         }
 
@@ -4161,6 +4188,183 @@ mod pp_tests {
             assert_eq!(log.lock().unwrap().failure.first().map(|f| f.0), Some(8.0));
             assert_eq!(d.insts[&InstanceId(8)].launched_s, 8.0);
             assert_eq!(ss(&d)["reconfigurations"], json!(2), "{ev:?}");
+            assert_no_dup_or_loss(&d);
+        }
+
+        fn four_reqs() -> Vec<(f64, u32, u32)> {
+            vec![(0.0, 64, 40), (0.0, 64, 40), (0.0, 64, 40), (0.0, 64, 40)]
+        }
+
+        /// Time of the last `joined` at width `w`.
+        fn last_join(d: &Driver, w: usize) -> Time {
+            events(d).iter().filter(|e| e.1 == "joined" && e.3 == w).map(|e| e.0).fold(f64::NAN, f64::max)
+        }
+
+        /// Review fix (item 1): replenishment is per (zone, market) group. A spot PP4 and an
+        /// on-demand PP4 replica; an on-demand member dies. The replacement launches on demand
+        /// (it used to launch in the first replica's market, spot), and the role restores the
+        /// planned layout and placement: one PP4 replica per market.
+        #[test]
+        fn groups_replenish_in_their_own_market_and_restore_the_planned_placement() {
+            let mut fx = fx2x4();
+            fx.fleet = [vec![active(Market::Spot); 4], vec![active(Market::OnDemand); 4]].concat();
+            fx.reqs = four_reqs();
+            let (d, _) = run_p(fx, &[(1, 5.0, od_pool(), &[5], 0.0)], true);
+            let launched: Vec<_> = d.insts.values().filter(|i| i.launched_s > 0.0).collect();
+            assert!(!launched.is_empty());
+            assert!(launched.iter().all(|i| i.phys.market == Market::OnDemand), "{:?}",
+                launched.iter().map(|i| (i.phys.id.0, i.phys.market)).collect::<Vec<_>>());
+            let serving: Vec<_> = d.replicas.iter().filter(|r| r.view.state == ReplicaState::Serving).collect();
+            assert_eq!(serving.len(), 2, "{:?}", events(&d));
+            let mut markets: Vec<Market> = serving.iter().map(|r| {
+                assert_eq!(r.view.members.len(), 4);
+                let m: BTreeSet<_> = r.view.members.iter().map(|m| d.insts[&m.instance].phys.market).collect();
+                assert_eq!(m.len(), 1, "a replica mixes markets: {m:?}");
+                *m.iter().next().unwrap()
+            }).collect();
+            markets.sort();
+            assert_eq!(markets, [Market::Spot, Market::OnDemand].into_iter().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>());
+            assert!(d.insts.values().filter(|i| i.alive()).all(|i| !i.standby));
+            assert_no_dup_or_loss(&d);
+        }
+
+        /// Review fix (item 2): an owned standby already attached to the restore transaction
+        /// (an execution target) that dies with zero lead is an execution loss: its replacement
+        /// waits for detection (pp_detect_s = 3), not the kill.
+        #[test]
+        fn attached_standby_loss_waits_for_detection() {
+            let mk = || {
+                let mut fx = fx2x4();
+                fx.pp.as_mut().unwrap().detect_s = 3.0;
+                fx.reqs = four_reqs();
+                fx
+            };
+            let (a, _) = run(mk(), &[(1, 5.0, &[1], 0.0)], true);
+            let standby = &a.insts[&InstanceId(8)];
+            let (ready, t4) = (standby.ready_s.unwrap(), last_join(&a, 4));
+            assert!(t4 > ready, "{:?}", events(&a));
+            let tk = (ready + t4) / 2.0;
+            let (b, _) = run(mk(), &[(1, 5.0, &[1], 0.0), (2, tk, &[8], 0.0)], true);
+            let after: Vec<Time> = b.insts.values().map(|i| i.launched_s).filter(|&t| t >= tk).collect();
+            assert!(!after.is_empty(), "no replacement: {:?}", events(&b));
+            assert!(after.iter().all(|&t| t >= tk + 3.0 - 1e-9), "launched before detection: {after:?} (kill {tk})");
+            assert_no_dup_or_loss(&b);
+        }
+
+        /// Review fix (item 3): the fence covers frozen sources that are not targets. A notice on
+        /// the survivor the 2 x PP3 plan leaves out (a frozen source while the role quiesces)
+        /// aborts the transaction. Its later kill (an idle device) is replaced at once, and the
+        /// role still restores 2 x PP4.
+        #[test]
+        fn notice_on_an_excluded_frozen_source_aborts() {
+            let (a, _) = run(Fx { reqs: four_reqs(), ..fx2x4() }, &[(1, 5.0, &[1], 0.0)], true);
+            assert_eq!(ss(&a)["aborted"], json!(0));
+            let ev = events(&a);
+            let p3: BTreeSet<u64> = ev.iter().filter(|e| e.1 == "joined" && e.3 == 3).flat_map(|e| e.4.clone()).collect();
+            let left: Vec<u64> = (0..8).filter(|x| *x != 1 && !p3.contains(x)).collect();
+            assert_eq!(left.len(), 1, "{p3:?}");
+            // The cutover (`planned` at width 3) ends the quiesce.
+            let cut = ev.iter().find(|e| e.1 == "planned" && e.3 == 3).unwrap().0;
+            assert!(cut > 5.0, "{ev:?}");
+            let mut fx = Fx { reqs: four_reqs(), ..fx2x4() };
+            fx.t_end = 120.0;
+            let (b, _) = run(fx, &[(1, 5.0, &[1], 0.0), (2, (5.0 + cut) / 2.0, &[left[0]], 30.0)], true);
+            assert!(ss(&b)["aborted"].as_u64().unwrap() >= 1, "{} {:?}", ss(&b), events(&b));
+            assert_eq!(b.replicas.iter().filter(|r| r.view.state == ReplicaState::Serving && r.view.members.len() == 4).count(), 2, "{:?}", events(&b));
+            assert_no_dup_or_loss(&b);
+        }
+
+        /// Review fix (item 4): a target whose contexts exceed its layout's KV capacity drops the
+        /// replica's staging (its contexts replay instead of migrating).
+        #[test]
+        fn staging_respects_the_target_kv_capacity() {
+            let mut fx = Fx { reqs: four_reqs(), ..fx2x4() };
+            let spec = fx.pp.as_mut().unwrap().reshard.as_mut().unwrap();
+            spec.kv_capacity = [(LayoutId(12), 1), (LayoutId(312), 1)].into_iter().collect();
+            let (d, _) = run(fx, &[(1, 5.0, &[1], 0.0)], true);
+            let s = ss(&d);
+            assert!(s["staging_dropped_replicas"].as_u64().unwrap() >= 1, "{s}");
+            assert_eq!(s["kv_migrated_requests"], json!(0), "{s}");
+            assert_eq!(s["kv_wire_planned_bytes"], json!(0), "{s}");
+            assert_no_dup_or_loss(&d);
+        }
+
+        /// Review fix (item 6): re-shard KV legs take the PP fabric path with the hand-off
+        /// protocol's sub-cap. Over `ip` (sub-cap 1e7 B/s) they run far slower than over `rdma`
+        /// (the 1e9 B/s NIC total); on the generic node route both ran at the NIC total.
+        #[test]
+        fn reshard_legs_take_the_protocol_sub_cap() {
+            let mk = |proto| {
+                let mut fx = Fx { reqs: four_reqs(), ..fx2x4() };
+                fx.net = Some((1e9, 1e7, 1e9));
+                fx.handoff_proto = Some(proto);
+                fx.t_end = 200.0;
+                run(fx, &[(1, 5.0, &[1], 0.0)], true).0
+            };
+            let rate = |d: &Driver| {
+                let rec: Vec<_> = d.flows.iter().filter(|f| f.id.starts_with("rec:ss:") && f.end.is_some() && f.bytes > 0).collect();
+                assert!(!rec.is_empty());
+                rec.iter().map(|f| f.bytes as f64 / (f.end.unwrap() - f.start)).fold(0.0, f64::max)
+            };
+            let (fast, slow) = (rate(&mk("rdma")), rate(&mk("ip")));
+            assert!(slow <= 1e7 * (1.0 + 1e-6), "{slow}");
+            assert!(fast > 10.0 * slow, "{fast} vs {slow}");
+        }
+
+        /// Review fix (item 7): the degraded time is measured against the warm fleet (2 full
+        /// replicas): it ends at the restore (it used to count every `planned` transition, so it
+        /// never ended). Moved and landed bytes never exceed the planned and exported ones.
+        #[test]
+        fn degraded_time_ends_at_the_restore() {
+            let (d, _) = run(Fx { reqs: four_reqs(), ..fx2x4() }, &[(1, 5.0, &[1], 0.0)], true);
+            let s = ss(&d);
+            let t4 = last_join(&d, 4);
+            assert_eq!(s["planned_replicas"], json!(2), "{s}");
+            assert!((s["degraded_s"].as_f64().unwrap() - (t4 - 5.0)).abs() < 1e-9, "{s} restore {t4}");
+            let idle = s["idle_billed_instance_s"].as_f64().unwrap();
+            assert!(idle >= 0.0 && idle < 9.0 * 60.0, "{s}");
+        }
+
+        /// Abort accounting (item 7): after an abort, the moved bytes are the completed legs only.
+        #[test]
+        fn aborted_transfers_report_moved_at_most_planned() {
+            let (d, _) = run(Fx { reqs: four_reqs(), ..fx2x4() }, &[(1, 5.0, &[1], 0.0), (2, 6.0, &[5], 0.0)], true);
+            let s = ss(&d);
+            let n = |k: &str| s[k].as_u64().unwrap();
+            assert!(n("aborted") >= 1, "{s}");
+            assert!(n("kv_wire_moved_bytes") <= n("kv_wire_planned_bytes"), "{s}");
+            assert!(n("weight_peer_moved_bytes") <= n("weight_peer_planned_bytes"), "{s}");
+            assert!(n("weight_checkpoint_moved_bytes") <= n("weight_checkpoint_planned_bytes"), "{s}");
+            assert!(n("kv_landed_bytes") <= n("kv_exported_bytes"), "{s}");
+        }
+
+        /// Review gap (item 9): a second loss during staging with a nonzero detection delay. The
+        /// first loss is detected at 8; the second (a target, zero lead at 8.5) aborts the
+        /// transaction, and its replacement waits for its own detection at 11.5.
+        #[test]
+        fn second_loss_during_staging_with_detection_delay() {
+            let mut fx = Fx { reqs: four_reqs(), ..fx2x4() };
+            fx.pp.as_mut().unwrap().detect_s = 3.0;
+            let (d, log) = run(fx, &[(1, 5.0, &[1], 0.0), (2, 8.5, &[5], 0.0)], true);
+            let failures: Vec<Time> = log.lock().unwrap().failure.iter().map(|f| f.0).collect();
+            assert!(failures.contains(&8.0) && failures.contains(&11.5), "{failures:?}");
+            let launched: Vec<Time> = d.insts.values().map(|i| i.launched_s).filter(|&t| t > 0.0).collect();
+            assert!(launched.iter().all(|&t| t == 8.0 || t >= 11.5), "{launched:?}");
+            assert_no_dup_or_loss(&d);
+        }
+
+        /// Review gap (item 9): async V2 (queue depth P + 1) with several entries in flight at the
+        /// freeze: they retire before export, and every request completes once.
+        #[test]
+        fn async_v2_with_several_entries_in_flight_at_freeze() {
+            let mut fx = fx2x4();
+            fx.pp_runner = Some(inference_lab::config::PpRunner::AsyncV2);
+            fx.pp_timing = Some(inference_lab::simulation::PpTiming { stages: 4, depth: 5, ..staged() });
+            fx.reqs = (0..12).map(|i| (0.1 * f64::from(i), 64, 40)).collect();
+            let (d, _) = run(fx, &[(1, 5.0, &[1], 0.0)], true);
+            let s = ss(&d);
+            assert_eq!(s["reconfigurations"], json!(2), "{s} {:?}", events(&d));
+            assert!(s["kv_migrated_requests"].as_u64().unwrap() >= 2, "{s}");
             assert_no_dup_or_loss(&d);
         }
 

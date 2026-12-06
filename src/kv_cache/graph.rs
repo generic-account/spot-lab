@@ -3255,6 +3255,19 @@ impl MemoryGraph {
         }
     }
 
+    /// SPOTLAB: PP recovery (b). Route and per-flow cap of a re-shard leg (a peer weight copy or
+    /// a KV layer slice) from node `src` to node `dst`: the explicit PP fabric path of a PP KV
+    /// migration leg (both NICs on the migration, else hand-off, protocol, with its sub-cap edge,
+    /// and the core edge), capped at `cap_bytes_per_s`.
+    pub fn pp_fabric_route(
+        &self,
+        src: usize,
+        dst: usize,
+        cap_bytes_per_s: Option<f64>,
+    ) -> Result<(Path, Option<f64>), String> {
+        self.kv_leg_route(src, dst, KvTransferKind::Migration { setup_s: 0.0, cap_bytes_per_s })
+    }
+
     /// Route and per-leg cap of a leg from `src` to `dst` node.
     fn kv_leg_route(
         &self,

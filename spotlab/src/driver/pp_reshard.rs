@@ -22,19 +22,31 @@
 //! 3. **Publish** once every target is ready: all activate in one step, the epoch advances,
 //!    exported contexts land on their targets (a context that does not fit replays), and ready
 //!    callbacks follow.
-//! 4. **Abort** on any loss or notice of a target, donor or frozen source before publication:
-//!    every execution of the transaction retires, every exported context replays, and the policy
-//!    plans again (from detection).
+//! 4. **Abort** (the fence): any loss, notice or physical replacement of a device the transaction
+//!    depends on before publication (before cutover: the frozen sources' members and the
+//!    targets; after it: the targets and every donor with a leg still in flight; a donor leaves
+//!    the fence once its last leg completes), or any change of the role epoch other than the
+//!    transaction's own retirements: every execution of the transaction retires, every exported
+//!    context replays, and the policy plans again (from detection).
 //!
-//! Staging (pp.md §6.5 "staging capacity"): per device, old resident weights + fetched weights
-//! + held old KV + incoming KV must fit its usable HBM. Over it, the device's targets and sources
+//! Staging (pp.md §6.5 "staging capacity"; estimated, pp.md §9): per device, old resident
+//! weights + fetched weights + held old KV + incoming KV must fit its usable HBM, and each
+//! target's contexts must fit its layout's KV capacity. Over it, the device's targets and sources
 //! drop their contexts (replay); still over, it frees its old weights first (no reuse, no donor).
+//! Exported contexts are held as request state and a byte count, not as transaction-owned KV
+//! extents, so their residency and capacity during the cutover are estimates. Replicated KV heads
+//! (`kv_head_copies > 1`) are rejected at build time.
+//!
+//! Byte map: [`rp::supply`] (shared with the policy's matching) decides each target stage's
+//! retained, peer and checkpoint bytes per stable unit (embedding, decoder layer, lm_head). Peer
+//! copies and KV slices take the PP fabric path (protocol sub-cap and core edge) at the role's
+//! resolved per-flow cap.
 
 use inference_lab::request::Request;
 use spotlab_core::{PpRoleTxnId, PpStageInfo};
 
 use super::*;
-use crate::policy::reshard_plan::stage_bytes;
+use crate::policy::reshard_plan as rp;
 
 #[derive(Clone, Debug)]
 pub(in crate::driver) struct SsTarget {
@@ -61,7 +73,9 @@ struct SsLeg {
     bytes: u64,
     src: IlEndpoint,
     cap: Option<f64>,
-    kv: bool,
+    kind: LoadKind,
+    /// The device read from (a peer weight copy or a KV slice), `None` for the checkpoint.
+    donor: Option<InstanceId>,
 }
 
 /// One member's re-shard load: its legs and the checkpoint share of its stage bytes.
@@ -88,6 +102,13 @@ pub(in crate::driver) struct SsTxn {
     pub(in crate::driver) keys: Vec<ExecutionKey>,
     contexts: Vec<SsContext>,
     loads: BTreeMap<PpMemberKey, SsLoad>,
+    /// The role epoch the transaction expects (updated after its own retirements).
+    epoch: RoleEpoch,
+    /// Fenced devices and their physical generations (module docs, step 4).
+    fence: BTreeMap<InstanceId, u64>,
+    /// Legs in flight per donor, and each submitted leg flow's donor.
+    donor_legs: BTreeMap<InstanceId, usize>,
+    leg_donor: BTreeMap<String, InstanceId>,
 }
 
 /// `summary.pp.<role>.spotserve` (docs/schemas.md §6.7).
@@ -97,19 +118,23 @@ pub(in crate::driver) struct SsStats {
     pub aborted: u64,
     /// Role-seconds from a transaction's apply to its publication or abort.
     pub reconfiguring_role_s: f64,
+    /// Contexts imported on their targets at publication, and their bytes.
     pub kv_migrated_requests: u64,
+    pub kv_landed_bytes: u64,
     /// Bytes of the exported contexts (each sequence's full KV, all layers).
     pub kv_exported_bytes: u64,
-    /// KV bytes on the wire (`rec` legs) and kept in place (same-node layer slices).
-    pub kv_wire_bytes: u64,
-    pub kv_retained_bytes: u64,
+    /// Planned at cutover: KV slices to send (`rec` legs) and to keep on their device.
+    pub kv_wire_planned_bytes: u64,
+    pub kv_retained_planned_bytes: u64,
     /// Exported contexts that replayed (did not fit their target, or an abort).
     pub replayed_contexts: u64,
     /// Targets whose contexts the staging check dropped (they replay).
     pub staging_dropped_replicas: u64,
+    /// Planned at cutover: target weight bytes kept resident, copied from a peer, read from
+    /// the checkpoint.
     pub weight_retained_bytes: u64,
-    pub weight_peer_bytes: u64,
-    pub weight_checkpoint_bytes: u64,
+    pub weight_peer_planned_bytes: u64,
+    pub weight_checkpoint_planned_bytes: u64,
 }
 
 impl Driver {
@@ -282,6 +307,18 @@ impl Driver {
             .collect();
         let id = PpRoleTxnId(self.pp.next_txn);
         self.pp.next_txn += 1;
+        // Fence: the frozen sources' members and the targets' devices.
+        let mut fence = BTreeMap::new();
+        for &(k, _) in &sources {
+            for m in &self.replicas[k.replica.0].view.members {
+                fence.insert(m.instance, self.insts[&m.instance].gen);
+            }
+        }
+        for t in &targets {
+            for &d in &t.devices {
+                fence.insert(d, self.insts[&d].gen);
+            }
+        }
         Ok(SsTxn {
             id,
             role,
@@ -294,14 +331,50 @@ impl Driver {
             keys: Vec::new(),
             contexts: Vec::new(),
             loads: BTreeMap::new(),
+            epoch: self.pp.epochs[&role],
+            fence,
+            donor_legs: BTreeMap::new(),
+            leg_donor: BTreeMap::new(),
         })
+    }
+
+    /// The fence (module docs, step 4): a fenced device lost, noticed or replaced, or the role
+    /// epoch moved by someone else.
+    /// The fence, physically: the role epoch moved, a fenced device is unavailable (noticed or
+    /// ended) or was relaunched, or one of the transaction's executions stopped.
+    fn ss_fence_broken(&self, t: &SsTxn) -> bool {
+        self.pp.epochs.get(&t.role) != Some(&t.epoch)
+            || t.fence.iter().any(|(id, &gen)| !self.pp_available(*id) || self.insts[id].gen != gen)
+            || if t.staging {
+                t.keys.iter().any(|k| !self.pp_current(*k))
+            } else {
+                t.sources.iter().any(|(k, _)| !self.pp_current(*k))
+            }
+    }
+
+    /// Review fix: a loss of the role still awaiting detection (a zero-lead kill, arch §8.9).
+    /// The controller cannot see it yet, so a broken fence holds the transaction (no cutover, no
+    /// publish: the dead peer never answers) and aborts at the detection, not at the kill.
+    fn ss_undetected(&self, role: Role) -> bool {
+        self.pp
+            .detections
+            .values()
+            .any(|d| d.failure.role == role && d.failure.detect_at > self.now)
+    }
+
+    /// The fence is broken and the controller knows it: abort now.
+    fn ss_known_broken(&self, t: &SsTxn) -> bool {
+        self.ss_fence_broken(t) && !self.ss_undetected(t.role)
     }
 
     /// Whether the transaction needs the start phase now (quiesced freeze, or an abort).
     pub(in crate::driver) fn pp_txn_due(&self) -> bool {
         self.pp.txn.as_ref().is_some_and(|t| {
             t.abort
-                || (!t.staging && t.sources.iter().all(|&(_, w)| self.engine.pp_quiesced(w)))
+                || self.ss_known_broken(t)
+                || (!t.staging
+                    && !self.ss_fence_broken(t)
+                    && t.sources.iter().all(|&(_, w)| self.engine.pp_quiesced(w)))
         })
     }
 
@@ -309,9 +382,12 @@ impl Driver {
     /// Returns whether it acted (the caller settles the resulting retirements first).
     pub(in crate::driver) fn pp_txn_step(&mut self) -> Result<bool, String> {
         let Some(txn) = &self.pp.txn else { return Ok(false) };
-        if txn.abort {
+        if txn.abort || self.ss_known_broken(txn) {
             self.pp_txn_abort()?;
             return Ok(true);
+        }
+        if self.ss_fence_broken(txn) {
+            return Ok(false); // Held until the detection.
         }
         if !txn.staging && txn.sources.iter().all(|&(_, w)| self.engine.pp_quiesced(w)) {
             self.pp_txn_cutover()?;
@@ -323,13 +399,7 @@ impl Driver {
     /// After loss collection: a loss that touched the transaction breaks it.
     pub(in crate::driver) fn pp_txn_check_abort(&mut self) {
         let broken = match &self.pp.txn {
-            Some(t) if !t.abort => {
-                if t.staging {
-                    t.keys.iter().any(|k| !self.pp_current(*k))
-                } else {
-                    t.sources.iter().any(|(k, _)| !self.pp_current(*k))
-                }
-            }
+            Some(t) if !t.abort => self.ss_known_broken(t),
             _ => false,
         };
         if broken {
@@ -402,7 +472,7 @@ impl Driver {
         let role = txn.role;
         // Targets must still be usable (an idle device can end without touching any execution).
         let ok = txn.targets.iter().flat_map(|t| &t.devices).all(|&d| self.pp_available(d) && self.insts[&d].booted);
-        if !ok {
+        if !ok || self.ss_fence_broken(&txn) {
             txn.abort = true;
             self.pp.txn = Some(txn);
             return self.pp_txn_abort();
@@ -437,6 +507,8 @@ impl Driver {
             self.pp_invalidate(k, Some(PpRetirement::Reconfigure))?;
         }
         self.pp_finish_losses();
+        // The transaction's own retirements moved the role epoch: expect the new one.
+        txn.epoch = self.pp.epochs[&role];
         // Re-slot: release the role's reservations, then reserve per target.
         let affected: BTreeSet<ReplicaId> = txn
             .targets
@@ -474,14 +546,17 @@ impl Driver {
         }
         txn.keys = keys;
         txn.loads = self.ss_transfers(&txn, &old_members, &kv_ok, &no_reuse);
-        // Donors are dependencies of the members they feed until those loads finish.
-        for (member, load) in &txn.loads {
-            for leg in &load.legs {
-                if let IlEndpoint::Node(node) = leg.src {
-                    if let Some(donor) = self.insts.values().find(|i| i.node == Some(node) && i.alive()).map(|i| i.id()) {
-                        self.pp.sources.entry(donor).or_default().insert(*member);
-                    }
-                }
+        // Fence from here: the targets, and each donor until its last leg completes.
+        txn.fence = txn
+            .targets
+            .iter()
+            .flat_map(|t| t.devices.iter().copied())
+            .map(|d| (d, self.insts[&d].gen))
+            .collect();
+        for leg in txn.loads.values().flat_map(|l| &l.legs).filter(|l| l.bytes > 0) {
+            if let Some(d) = leg.donor {
+                *txn.donor_legs.entry(d).or_default() += 1;
+                txn.fence.insert(d, self.insts[&d].gen);
             }
         }
         let dropped = kv_ok.iter().zip(&txn.targets).filter(|(ok, t)| !**ok && t.source.is_some()).count();
@@ -505,6 +580,15 @@ impl Driver {
     ) -> (Vec<bool>, BTreeSet<InstanceId>) {
         let spec = self.ss_spec(txn.role);
         let mut kv_ok: Vec<bool> = txn.targets.iter().map(|t| t.source.is_some()).collect();
+        // Destination: a target's contexts must fit its layout's KV capacity.
+        for (t, target) in txn.targets.iter().enumerate() {
+            let cap = spec.kv_capacity.get(&target.layout).copied();
+            if let (Some(src), Some(cap)) = (target.source, cap) {
+                if ctx_bytes.get(&src).copied().unwrap_or(0) > cap {
+                    kv_ok[t] = false;
+                }
+            }
+        }
         let mut no_reuse = BTreeSet::new();
         let Some(cap) = spec.member_capacity_bytes else { return (kv_ok, no_reuse) };
         let stages = &spec.stages;
@@ -567,8 +651,8 @@ impl Driver {
         (kv_ok, no_reuse)
     }
 
-    /// Per-member load legs: retained layers stay, missing ones come from a peer that holds
-    /// them (widest reach, then lowest instance id) or the checkpoint; KV legs per old member.
+    /// Per-member load legs by the shared byte map ([`rp::supply`]): retained units stay,
+    /// missing ones come from a peer that holds them or the checkpoint; KV legs per old member.
     fn ss_transfers(
         &mut self,
         txn: &SsTxn,
@@ -587,18 +671,14 @@ impl Driver {
             .flat_map(|(r, _)| self.replicas[r.0].view.members.iter().map(|m| m.instance))
             .collect();
         // Donors: alive role devices holding a resident stage, not serving elsewhere.
-        let donors: Vec<(InstanceId, usize, (u32, u32))> = self
+        let donors: Vec<(InstanceId, usize, rp::Held)> = self
             .insts
             .values()
-            .filter(|i| i.role == role && i.alive() && i.node.is_some() && !no_reuse.contains(&i.id()))
+            .filter(|i| i.role == role && i.alive() && !no_reuse.contains(&i.id()))
             .filter(|i| !retained_ids.contains(&i.id()))
-            .filter_map(|i| {
-                let (l, s) = i.pp_resident?;
-                let st = stages.get(&l)?;
-                let a: u32 = st[..s].iter().map(|x| x.layers).sum();
-                Some((i.id(), i.node.unwrap(), (a, a + st[s].layers)))
-            })
+            .filter_map(|i| Some((i.id(), i.node?, rp::held(stages, i.pp_resident)?)))
             .collect();
+        let node_of: BTreeMap<InstanceId, usize> = donors.iter().map(|d| (d.0, d.1)).collect();
         let mut out = BTreeMap::new();
         let mut stats = SsStats::default();
         for (t, target) in txn.targets.iter().enumerate() {
@@ -606,72 +686,38 @@ impl Driver {
             let key = txn.keys[t];
             for (s, &d) in target.devices.iter().enumerate() {
                 let member = PpMemberKey { execution: key, slot: s };
-                let a: u32 = st[..s].iter().map(|x| x.layers).sum();
-                let (a, b) = (a, a + st[s].layers);
-                // Retained: the device's own resident layers within [a, b).
-                let own = (!no_reuse.contains(&d))
-                    .then(|| donors.iter().find(|x| x.0 == d).map(|x| x.2))
-                    .flatten()
-                    .map(|(x, y)| (x.max(a), y.min(b)))
-                    .filter(|(x, y)| y > x);
-                let mut missing = Vec::new();
-                match own {
-                    Some((x, y)) => {
-                        stats.weight_retained_bytes += stage_bytes(st, s, (x, y));
-                        if x > a {
-                            missing.push((a, x));
-                        }
-                        if b > y {
-                            missing.push((y, b));
-                        }
-                    }
-                    None => missing.push((a, b)),
-                }
+                let own = donors.iter().find(|x| x.0 == d).map(|x| x.2);
+                let others: Vec<(InstanceId, rp::Held)> =
+                    donors.iter().filter(|x| x.0 != d).map(|x| (x.0, x.2)).collect();
+                let sup = rp::supply(stages, target.layout, s, own, &others);
+                stats.weight_retained_bytes += sup.retained;
                 let mut load = SsLoad::default();
-                let mut ckpt = 0u64;
-                let mut peer: BTreeMap<(u64, usize), u64> = BTreeMap::new();
-                for (lo, hi) in missing {
-                    let mut x = lo;
-                    while x < hi {
-                        let best = donors
-                            .iter()
-                            .filter(|c| c.0 != d && c.2 .0 <= x && x < c.2 .1)
-                            .max_by(|p, q| p.2 .1.cmp(&q.2 .1).then(q.0.cmp(&p.0)));
-                        match best {
-                            Some(&(id, node, (_, reach))) => {
-                                let y = reach.min(hi);
-                                *peer.entry((id.0, node)).or_default() += stage_bytes(st, s, (x, y));
-                                x = y;
-                            }
-                            None => {
-                                // To the next layer some donor covers.
-                                let y = donors
-                                    .iter()
-                                    .filter(|c| c.0 != d && c.2 .0 > x)
-                                    .map(|c| c.2 .0)
-                                    .min()
-                                    .unwrap_or(hi)
-                                    .min(hi);
-                                ckpt += stage_bytes(st, s, (x, y));
-                                x = y;
-                            }
-                        }
-                    }
+                for (id, bytes) in sup.peers {
+                    stats.weight_peer_planned_bytes += bytes;
+                    load.legs.push(SsLeg {
+                        bytes,
+                        src: IlEndpoint::Node(node_of[&id]),
+                        cap: spec.flow_cap_bytes_per_s,
+                        kind: LoadKind::ReshardWeights,
+                        donor: Some(id),
+                    });
                 }
-                for ((_, node), bytes) in peer {
-                    stats.weight_peer_bytes += bytes;
-                    load.legs.push(SsLeg { bytes, src: IlEndpoint::Node(node), cap: spec.flow_cap_bytes_per_s, kv: false });
-                }
-                if ckpt > 0 {
-                    stats.weight_checkpoint_bytes += ckpt;
+                if sup.checkpoint > 0 {
+                    stats.weight_checkpoint_planned_bytes += sup.checkpoint;
                     let cap = match self.pp_spec(role).layout_stages(target.layout).and_then(|w| w.get(s)) {
                         Some(WeightLoad::Flow { cap_bytes_per_s, .. }) => *cap_bytes_per_s,
                         _ => None,
                     };
-                    load.legs.push(SsLeg { bytes: ckpt, src: IlEndpoint::External(WEIGHT_SOURCE.into()), cap, kv: false });
+                    load.legs.push(SsLeg {
+                        bytes: sup.checkpoint,
+                        src: IlEndpoint::External(WEIGHT_SOURCE.into()),
+                        cap,
+                        kind: LoadKind::ReshardWeights,
+                        donor: None,
+                    });
                 }
                 load.checkpoint_frac = if st[s].weight_bytes > 0 {
-                    ckpt as f64 / st[s].weight_bytes as f64
+                    sup.checkpoint as f64 / st[s].weight_bytes as f64
                 } else {
                     0.0
                 };
@@ -682,40 +728,46 @@ impl Driver {
             let (old_layout, members) = &old[&src];
             let from = layer_counts(&stages[old_layout]);
             let to = layer_counts(st);
-            let mut per: BTreeMap<(usize, usize), u64> = BTreeMap::new();
+            let mut per: BTreeMap<(usize, InstanceId), u64> = BTreeMap::new();
             for c in txn.contexts.iter().filter(|c| c.target == t) {
                 let Ok(legs) = inference_lab::kv_cache::graph::layer_leg_plan(&from, &to, c.bytes) else { continue };
                 for (i, j, _, b) in legs {
                     if members[i] == target.devices[j] {
-                        stats.kv_retained_bytes += b;
+                        stats.kv_retained_planned_bytes += b;
                     } else {
-                        *per.entry((j, self.insts[&members[i]].node.unwrap())).or_default() += b;
+                        *per.entry((j, members[i])).or_default() += b;
                     }
                 }
             }
-            for ((j, node), bytes) in per {
-                stats.kv_wire_bytes += bytes;
-                out.entry(PpMemberKey { execution: key, slot: j })
-                    .or_insert_with(SsLoad::default)
-                    .legs
-                    .push(SsLeg { bytes, src: IlEndpoint::Node(node), cap: spec.flow_cap_bytes_per_s, kv: true });
+            for ((j, donor), bytes) in per {
+                if bytes == 0 {
+                    continue;
+                }
+                stats.kv_wire_planned_bytes += bytes;
+                out.entry(PpMemberKey { execution: key, slot: j }).or_insert_with(SsLoad::default).legs.push(SsLeg {
+                    bytes,
+                    src: IlEndpoint::Node(self.insts[&donor].node.unwrap()),
+                    cap: spec.flow_cap_bytes_per_s,
+                    kind: LoadKind::ReshardKv,
+                    donor: Some(donor),
+                });
             }
         }
         let s = self.ss_stats(role);
         s.weight_retained_bytes += stats.weight_retained_bytes;
-        s.weight_peer_bytes += stats.weight_peer_bytes;
-        s.weight_checkpoint_bytes += stats.weight_checkpoint_bytes;
-        s.kv_retained_bytes += stats.kv_retained_bytes;
-        s.kv_wire_bytes += stats.kv_wire_bytes;
+        s.weight_peer_planned_bytes += stats.weight_peer_planned_bytes;
+        s.weight_checkpoint_planned_bytes += stats.weight_checkpoint_planned_bytes;
+        s.kv_retained_planned_bytes += stats.kv_retained_planned_bytes;
+        s.kv_wire_planned_bytes += stats.kv_wire_planned_bytes;
         out
     }
 
-    /// The load plan of a re-shard target member, if `key` is one.
+    /// The load plan of a re-shard target member, if `key` is one, with each stage's donor.
     pub(in crate::driver) fn pp_txn_load_plan(
         &mut self,
         key: PpMemberKey,
         instance: InstanceId,
-    ) -> Result<Option<LoadPlan>, String> {
+    ) -> Result<Option<(LoadPlan, Vec<Option<InstanceId>>)>, String> {
         let Some(load) = self.pp.txn.as_ref().filter(|t| t.staging).and_then(|t| t.loads.get(&key)).cloned() else {
             return Ok(None);
         };
@@ -729,27 +781,59 @@ impl Driver {
         };
         // The device's old weights are being replaced: no longer a resident stage.
         self.insts.get_mut(&instance).unwrap().pp_resident = None;
-        let stages: Vec<LoadStage> = load
-            .legs
+        let legs: Vec<SsLeg> = load.legs.into_iter().filter(|l| l.bytes > 0).collect();
+        let donors = legs.iter().map(|l| l.donor).collect();
+        let stages: Vec<LoadStage> = legs
             .into_iter()
-            .filter(|l| l.bytes > 0)
-            .map(|l| LoadStage { bytes: l.bytes, src: l.src, dst: IlEndpoint::Node(node), cap_bytes_per_s: l.cap, kv: l.kv })
+            .map(|l| LoadStage { bytes: l.bytes, src: l.src, dst: IlEndpoint::Node(node), cap_bytes_per_s: l.cap, kind: l.kind })
             .collect();
-        Ok(Some(LoadPlan {
-            readiness: LoadReadiness {
-                pp: Some(key),
-                required_stages: (0..stages.len()).collect(),
-                replicas: vec![key.execution.replica],
-                deser_s: deser * load.checkpoint_frac,
+        Ok(Some((
+            LoadPlan {
+                readiness: LoadReadiness {
+                    pp: Some(key),
+                    required_stages: (0..stages.len()).collect(),
+                    replicas: vec![key.execution.replica],
+                    deser_s: deser * load.checkpoint_frac,
+                },
+                stages,
             },
-            stages,
-        }))
+            donors,
+        )))
+    }
+
+    /// The flows `first..` were just submitted for a re-shard member's `donors` legs.
+    pub(in crate::driver) fn pp_txn_register_legs(&mut self, first: usize, donors: Vec<Option<InstanceId>>) {
+        let Some(txn) = self.pp.txn.as_mut() else { return };
+        for (j, d) in donors.into_iter().enumerate() {
+            if let (Some(d), Some(f)) = (d, self.flows.get(first + j)) {
+                txn.leg_donor.insert(f.id.clone(), d);
+            }
+        }
+    }
+
+    /// A re-shard leg completed: its donor leaves the fence after its last leg (review fix:
+    /// per leg, not per member).
+    pub(in crate::driver) fn pp_txn_leg_done(&mut self, fid: &str) {
+        let Some(txn) = self.pp.txn.as_mut() else { return };
+        let Some(d) = txn.leg_donor.remove(fid) else { return };
+        let Some(n) = txn.donor_legs.get_mut(&d) else { return };
+        *n -= 1;
+        if *n == 0 {
+            txn.donor_legs.remove(&d);
+            if !txn.targets.iter().any(|t| t.devices.contains(&d)) {
+                txn.fence.remove(&d);
+            }
+        }
     }
 
     /// Publish once every target is ready: one activation step, one epoch advance, contexts
     /// land, then ready callbacks. Returns whether it published.
     pub(in crate::driver) fn pp_txn_publish(&mut self) -> Result<bool, String> {
         let Some(txn) = self.pp.txn.as_ref().filter(|t| t.staging && !t.abort) else { return Ok(false) };
+        // Revalidated here; a broken fence aborts at the next start phase.
+        if self.ss_fence_broken(txn) {
+            return Ok(false);
+        }
         for &key in &txn.keys {
             let Some(&worker) = self.pp.activations.get(&key) else { return Ok(false) };
             if !self.pp_current(key) || self.pp.groups[&key.replica].worker != Some(worker) {
@@ -809,7 +893,9 @@ impl Driver {
             match self.engine.import_pp_context(worker, req) {
                 Ok(()) => {
                     self.buf.reqs[i].instance = Some(first);
-                    self.ss_stats(role).kv_migrated_requests += 1;
+                    let stats = self.ss_stats(role);
+                    stats.kv_migrated_requests += 1;
+                    stats.kv_landed_bytes += bytes;
                 }
                 Err(req) => self.ss_replay(role, SsContext { i, req: *req, bytes, target, from }),
             }
@@ -852,46 +938,70 @@ impl Driver {
     }
 
     /// summary.json `pp.<role>.spotserve` (docs/schemas.md §6.7). Window `[t_warm, t_end]`.
-    /// `degraded_s`: role time with fewer than the planned number of replicas serving at the
-    /// planned width. `idle_billed_instance_s`: running instance-seconds of the role not attached
-    /// to any replica execution (standbys booting or waiting, devices a re-shard left unused).
+    /// `degraded_s`: role time with fewer replicas serving at the planned width than the warm
+    /// fleet had. `idle_billed_instance_s`: billed (running) instance-seconds of the role not
+    /// attached to a live replica execution, counting each live attached device once.
+    /// `*_moved_bytes`: bytes of re-shard legs that completed (cancelled legs excluded).
     pub(in crate::driver) fn ss_summary(&self, role: Role, init_s: f64, planned_width: usize) -> serde_json::Value {
         let (t0, t1) = (self.p.t_warm, self.p.t_end);
-        let clip = |a: f64, b: f64| (b.min(t1) - a.max(t0)).max(0.0);
+        let baseline = self.pp.warm.get(&role).map_or(0, |w| w.0);
         let events: Vec<_> = self.pp.events.iter().filter(|e| e.role == role).collect();
-        let planned = events.iter().filter(|e| e.transition == "planned").count();
-        let mut state: BTreeMap<ReplicaId, (ReplicaState, usize)> = BTreeMap::new();
-        let mut members: BTreeMap<ReplicaId, usize> = BTreeMap::new();
-        let (mut degraded, mut member_s) = (0.0, 0.0);
-        let mut i = 0;
-        while i < events.len() {
-            let t = events[i].time;
-            while i < events.len() && events[i].time == t {
-                let e = events[i];
-                state.insert(e.key.replica, (e.state, e.width));
-                members.insert(e.key.replica, e.members.len());
-                i += 1;
+        let insts: Vec<_> = self.insts.values().filter(|x| x.role == role).collect();
+        let span = |x: &Inst| x.phys.timeline.running_at.map(|a| (a, x.end.map_or(f64::INFINITY, |e| e.0)));
+        // Breakpoints: replica events and instance billing edges.
+        let mut cuts: Vec<f64> = vec![t0, t1];
+        cuts.extend(events.iter().map(|e| e.time));
+        for x in &insts {
+            if let Some((a, b)) = span(x) {
+                cuts.extend([a, b]);
             }
-            let next = events.get(i).map_or(t1, |e| e.time);
-            let full = state
-                .values()
-                .filter(|(s, w)| *s == ReplicaState::Serving && *w == planned_width)
-                .count();
-            if full < planned {
-                degraded += clip(t, next);
-            }
-            member_s += clip(t, next) * members.values().sum::<usize>() as f64;
         }
-        let running_s: f64 = self
-            .insts
-            .values()
-            .filter(|x| x.role == role)
-            .filter_map(|x| x.running_s.map(|a| clip(a, x.end.map_or(t1, |e| e.0))))
-            .sum();
+        cuts.retain(|t| t.is_finite() && (t0..=t1).contains(t));
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup();
+        let (mut degraded, mut idle) = (0.0, 0.0);
+        let mut state: BTreeMap<ReplicaId, (ReplicaState, usize, &[InstanceId])> = BTreeMap::new();
+        let mut e = 0;
+        for w in cuts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            while e < events.len() && events[e].time <= a {
+                let ev = events[e];
+                state.insert(ev.key.replica, (ev.state, ev.width, &ev.members));
+                e += 1;
+            }
+            let full = state.values().filter(|(s, w, _)| *s == ReplicaState::Serving && *w == planned_width).count();
+            if full < baseline {
+                degraded += b - a;
+            }
+            let alive = |id: &InstanceId| {
+                self.insts.get(id).and_then(|x| span(x)).is_some_and(|(s, end)| s <= a && a < end)
+            };
+            let attached: BTreeSet<InstanceId> = state
+                .values()
+                .filter(|(s, _, _)| *s != ReplicaState::Orphaned)
+                .flat_map(|(_, _, m)| m.iter().copied())
+                .filter(alive)
+                .collect();
+            let running = insts.iter().filter(|x| alive(&x.id())).count();
+            idle += (b - a) * running.saturating_sub(attached.len()) as f64;
+        }
+        let moved = |pre: &str, checkpoint: Option<bool>| -> u64 {
+            self.flows
+                .iter()
+                .filter(|f| f.id.starts_with(pre) && f.end.is_some() && !f.cancelled)
+                .filter(|f| self.insts.get(&f.instance).is_some_and(|x| x.role == role))
+                .filter(|f| checkpoint.is_none_or(|c| f.src.starts_with("external:") == c))
+                .map(|f| f.bytes)
+                .sum()
+        };
         let stats = self.pp.ss.get(&role).cloned().unwrap_or_default();
         let mut v = serde_json::to_value(&stats).expect("SsStats serializes");
+        v["kv_wire_moved_bytes"] = json!(moved("rec:ss:", None));
+        v["weight_peer_moved_bytes"] = json!(moved("wl:ss:", Some(false)));
+        v["weight_checkpoint_moved_bytes"] = json!(moved("wl:ss:", Some(true)));
+        v["planned_replicas"] = json!(baseline);
         v["degraded_s"] = json!(degraded);
-        v["idle_billed_instance_s"] = json!((running_s - member_s).max(0.0));
+        v["idle_billed_instance_s"] = json!(idle);
         v["init_s"] = json!(init_s);
         v["cutover"] = json!("serialized");
         v

@@ -574,6 +574,10 @@ pub struct PpLayout {
     /// Wire bytes per transmitted row at a stage boundary, summed over the
     /// TP ranks' slices.
     pub wire_bytes_per_row: u64,
+    /// SPOTLAB: PP recovery (b). Whole-model embedding bytes (the lm_head is as large); stage 0
+    /// and the last stage each hold one over their TP ranks. Not serialized (outputs unchanged).
+    #[serde(skip)]
+    pub embed_bytes: f64,
 }
 
 impl PpLayout {
@@ -719,6 +723,7 @@ impl PpLayout {
             kv_cache_capacity: blocks * logical_block_bytes,
             block_size: inputs.block_size,
             wire_bytes_per_row,
+            embed_bytes: embed,
         })
     }
 

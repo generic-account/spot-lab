@@ -210,15 +210,11 @@ fn build_driver_with(
     );
     let wsrc = cfg.network.weight_source();
     let aggregate = gbps_to_bytes(wsrc.aggregate_gbps.gbps()) * eff;
-    let migrates = crate::policy::migrates(cfg.policy_name()?);
+    // SPOTLAB: PP recovery (b). A re-sharding aggregated candidate moves KV between nodes too:
+    // its NICs name a migration protocol as a migrating candidate's do (the PP fabric path).
+    let reshards = crate::policy::reshards(cfg.policy_name()?);
+    let migrates = crate::policy::migrates(cfg.policy_name()?) || reshards;
     let mut handoff = handoff_net(&cfg.network.handoff_protocol, &plans, eff, migrates)?;
-    // SPOTLAB: PP recovery (b). The re-shard's peer weight copies and KV legs take the
-    // transport's per-flow cap, resolved as for a migrating candidate (not part of `handoff`).
-    let reshard_flow_cap = if crate::policy::reshards(cfg.policy_name()?) && cfg.network.protocol_flow_cap()? {
-        handoff_net(&cfg.network.handoff_protocol, &plans, eff, true)?.cap
-    } else {
-        None
-    };
     warnings.extend(handoff.warnings.iter().cloned());
     // SPOTLAB: patch 7. Flow sharing; `handoff_flow_cap = "protocol"` (default) keeps the
     // per-flow cap patch 15 resolved for the hand-off (or migration) protocol (hand-offs over
@@ -406,26 +402,50 @@ fn build_driver_with(
             // SPOTLAB: PP recovery (b). The re-shard reads every layout's stage layers and
             // weights, and the per-member usable HBM for its staging check.
             let reshard = match &pp_layout {
-                Some((planned, narrower)) if crate::policy::reshards(cfg.policy_name()?) => {
+                Some((planned, narrower)) if reshards => {
+                    // Review fix: no validated stage mapping for replicated KV heads yet (their
+                    // physical footprint is `kv_head_copies` × the logical bytes staged).
+                    if let Some(l) = std::iter::once(planned).chain(narrower.iter().map(|n| &n.0)).find(|l| l.kv_head_copies > 1) {
+                        return Err(format!(
+                            "role {role}: pp_spotserve does not support replicated KV heads \
+                             ({} copies per head at TP {}); no validated re-shard mapping yet",
+                            l.kv_head_copies, l.tp
+                        ));
+                    }
+                    let embed = planned.embed_bytes.round() as u64;
                     let info = |l: &PpLayout| {
                         (0..l.stages.len())
                             .map(|s| spotlab_core::PpStageInfo {
                                 layers: l.stages[s].layers(),
                                 weight_bytes: l.stage_weight_bytes(s),
+                                embed_bytes: if l.stages[s].embedding { embed } else { 0 },
+                                head_bytes: if l.stages[s].lm_head { embed } else { 0 },
                             })
                             .collect::<Vec<_>>()
                     };
                     let mut stages_by = BTreeMap::new();
+                    let mut kv_capacity = BTreeMap::new();
                     stages_by.insert(spotlab_core::LayoutId(k as u64), info(planned));
+                    kv_capacity.insert(spotlab_core::LayoutId(k as u64), planned.kv_cache_capacity);
                     for (l, _, _) in narrower {
-                        stages_by.insert(spotlab_core::LayoutId(100 * l.stages.len() as u64 + k as u64), info(l));
+                        let id = spotlab_core::LayoutId(100 * l.stages.len() as u64 + k as u64);
+                        stages_by.insert(id, info(l));
+                        kv_capacity.insert(id, l.kv_cache_capacity);
                     }
                     let usable = (planned.usable_bytes_per_gpu - planned.workspace_bytes as f64).max(0.0);
+                    // Review fix: the per-flow cap of this role's transport alone (not resolved
+                    // across both P/D roles).
+                    let flow_cap = if cfg.network.protocol_flow_cap()? {
+                        handoff_net(&cfg.network.handoff_protocol, &plans[k..=k], eff, true)?.cap
+                    } else {
+                        None
+                    };
                     Some(crate::driver::PpReshardSpec {
                         init_s: cfg.policy.spotserve_init_s.or(cfg.policy.pp_restart_s).unwrap_or(60.0),
                         stages: stages_by,
                         member_capacity_bytes: Some((usable * f64::from(planned.tp)).floor() as u64),
-                        flow_cap_bytes_per_s: reshard_flow_cap,
+                        kv_capacity,
+                        flow_cap_bytes_per_s: flow_cap,
                     })
                 }
                 _ => None,

@@ -379,6 +379,10 @@ impl Ctx for DriverCtx<'_> {
         self.d.pp_txn_of(role)
     }
 
+    fn pp_planned_placement(&self, role: Role) -> Vec<((String, spotlab_core::Market), usize)> {
+        self.d.pp.warm.get(&role).map_or_else(Vec::new, |w| w.1.iter().map(|(k, &n)| (k.clone(), n)).collect())
+    }
+
     fn reconfigure_pp(&mut self, plan: PpPlan) -> Result<PpActionId, PpActionError> {
         let key = plan.replicas.first().and_then(|plan| match plan.target {
             ReplicaTarget::Existing(key) => Some(key),

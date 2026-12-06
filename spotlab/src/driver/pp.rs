@@ -139,6 +139,8 @@ pub struct PpReshardSpec {
     /// Usable HBM per member (`(HBM × utilization − workspace) × TP`) for the staging check;
     /// `None` leaves staging unchecked (fixtures).
     pub member_capacity_bytes: Option<u64>,
+    /// KV capacity (logical bytes) of each layout's engine: a target's contexts must fit.
+    pub kv_capacity: BTreeMap<LayoutId, u64>,
     /// Per-flow cap of peer weight copies and KV legs (the transport's single-flow limit × TP).
     pub flow_cap_bytes_per_s: Option<f64>,
 }
@@ -235,8 +237,8 @@ struct Losses {
     dead: Option<WorkerId>,
 }
 
-struct Detection {
-    failure: PpFailure,
+pub(super) struct Detection {
+    pub(super) failure: PpFailure,
     attempts: Vec<Attempt>,
     /// The dead, still-routable worker the router notices at this detection.
     dead: Option<WorkerId>,
@@ -270,7 +272,7 @@ pub(super) struct PpState {
     holds: BTreeSet<Attempt>,
     vacancies: BTreeSet<PpMemberKey>,
     next_detection: u64,
-    detections: BTreeMap<(OrdF64, Option<ExecutionKey>, u64), Detection>,
+    pub(super) detections: BTreeMap<(OrdF64, Option<ExecutionKey>, u64), Detection>,
     /// The failed execution whose dead worker is being removed at its detection, and the
     /// attempts routed to that worker while it was dead.
     detecting: Option<(ExecutionKey, Vec<Attempt>)>,
@@ -288,6 +290,9 @@ pub(super) struct PpState {
     next_txn: u64,
     /// SPOTLAB: PP recovery (b). Re-shard totals by role (`summary.pp.<role>.spotserve`).
     pub(super) ss: BTreeMap<Role, SsStats>,
+    /// The warm fleet per PP role: its replica count and member devices per (zone, market)
+    /// (`pp_spotserve`'s planned placement and the `spotserve` summary baseline).
+    pub(super) warm: BTreeMap<Role, (usize, BTreeMap<(String, Market), usize>)>,
 }
 
 impl Driver {
@@ -396,6 +401,12 @@ impl Driver {
                 .ok_or_else(|| format!("PP worker {worker} has no ordered member nodes"))?
                 .to_vec();
             let key = self.pp_create(spec.role, market);
+            let warm = self.pp.warm.entry(spec.role).or_default();
+            warm.0 += 1;
+            for id in instances {
+                let zone = self.insts[id].phys.slot.pool.zone.clone();
+                *warm.1.entry((zone, market)).or_default() += 1;
+            }
             for (slot, (&id, node)) in instances.iter().zip(nodes).enumerate() {
                 let inst = self.insts.get_mut(&id).unwrap();
                 inst.node = Some(node);
@@ -1172,11 +1183,14 @@ impl Driver {
         slot.attached = true;
         slot.physical_gen = Some(gen);
         let (role, group_layout) = (group.role, group.layout);
-        if let Some(plan) = self.pp_txn_load_plan(key, instance)? {
+        if let Some((plan, donors)) = self.pp_txn_load_plan(key, instance)? {
             if plan.stages.is_empty() {
                 self.pp_finish_source_read(key);
             }
-            return self.execute_load_plan(instance, self.now, plan);
+            let first = self.flows.len();
+            self.execute_load_plan(instance, self.now, plan)?;
+            self.pp_txn_register_legs(first, donors);
+            return Ok(());
         }
         let layout = self.pp_spec(role);
         // A survivor reloads locally only from a confirmed checkpoint of this exact stage of

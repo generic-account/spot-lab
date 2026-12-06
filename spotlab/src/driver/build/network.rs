@@ -3,7 +3,7 @@
 use inference_lab::kv_cache::Endpoint;
 
 use super::*;
-use crate::driver::{instances::Inst, LoadPlan, LoadReadiness, LoadStage, PpMemberKey, WEIGHT_SOURCE};
+use crate::driver::{instances::Inst, LoadKind, LoadPlan, LoadReadiness, LoadStage, PpMemberKey, WEIGHT_SOURCE};
 
 impl WeightLoad {
     /// Resolve the current loaders for the one-member replica layout.
@@ -30,7 +30,7 @@ impl WeightLoad {
                         src: Endpoint::External(WEIGHT_SOURCE.into()),
                         dst: Endpoint::Gpu(w.0 as usize),
                         cap_bytes_per_s,
-                        kv: false,
+                        kind: LoadKind::Weights,
                     })
                     .collect();
                 (stages, deser_s)
@@ -66,7 +66,7 @@ impl WeightLoad {
                     src: source.unwrap_or_else(|| Endpoint::External(WEIGHT_SOURCE.into())),
                     dst: Endpoint::Node(node),
                     cap_bytes_per_s,
-                    kv: false,
+                    kind: LoadKind::Weights,
                 }], deser_s),
             }
         };

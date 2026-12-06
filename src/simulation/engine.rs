@@ -2315,6 +2315,28 @@ impl Engine {
         Ok(())
     }
 
+    /// SPOTLAB: PP recovery (b). Start the driver flow `id` from node `src` to node `dst` over
+    /// the PP fabric path ([`MemoryGraph::pp_fabric_route`]): protocol sub-cap and core edge
+    /// included, unlike the generic node route of [`Self::submit_flow`].
+    pub fn submit_pp_fabric_flow(
+        &mut self,
+        id: &str,
+        src: usize,
+        dst: usize,
+        bytes: u64,
+        cap_bytes_per_s: Option<f64>,
+    ) -> Result<(), String> {
+        let now = self.current_time;
+        {
+            let mut g = self.topology.memory.lock().unwrap();
+            let (path, cap) = g.pp_fabric_route(src, dst, cap_bytes_per_s)?;
+            g.advance(now);
+            g.submit_external(id, path, bytes, cap, now)?;
+        }
+        self.rearm_flows();
+        Ok(())
+    }
+
     /// SPOTLAB: patch 4. Abandon the driver flow `id` now; the others are
     /// reallocated. An error if no such driver flow is in flight (unknown,
     /// completed, or already cancelled).

@@ -950,3 +950,49 @@ fn shrunk_nixl_prefill_hands_off_to_a_pp1_decoder() {
     assert!(by_p["1"].as_f64().unwrap() > 0.0, "{by_p}");
     all_completed_once(&d);
 }
+
+
+/// Review gap (pp_spotserve, item 9): NIXL P/D with a re-sharding PP prefill role. Two PP2
+/// prefill replicas (spot, 4 instances) hand off to PP1 decoders (on demand) over NIXL while one
+/// prefill member dies with zero lead at 5 s under steady traffic: the role re-shards on its
+/// three survivors (the final prefill batches retire at the cutover; their hand-offs deliver or
+/// replay) and restores two PP2 replicas when the replacement boots. Built through the run
+/// config, so the build's re-shard spec (byte map, per-role cap, KV capacity) is exercised.
+#[test]
+fn spotserve_nixl_prefill_reshards_under_handoff_traffic() {
+    let dir = tmp("pd-spotserve");
+    let s = Setup { nic_gbps: 100.0, protocol: "rdma", n: 400, input: 2000, dt: 0.25, prefill: (2, 1.0), env: NONE };
+    let (table, blocks) = pp2_prefill_with_p1_shrink();
+    let env = "process = { name = \"scripted\", events = [ { event_id = 1, t_s = 5.0, pool = \"t.pd|z1|spot\", \
+               severity = { kind = \"fraction\", value = 0.25 } } ] }";
+    let text = config_text(&dir, &s)
+        .replace("policy = \"drain\"", "policy = \"pp_spotserve\"")
+        .replace(
+            "[candidate.prefill]\ninstance_type = \"t.pd\"\ntp = 4\n",
+            "[candidate.prefill]\ninstance_type = \"t.pd\"\ntp = 8\npp = 2\nmulti_instance = \"pp\"\n",
+        )
+        .replace("notice = { lead_s = 2 }", "notice = { lead_s = 0 }")
+        .replace("victim = \"fraction\"", "victim = \"count\"")
+        .replace(NONE, env)
+        .replace("[engine.scheduler]", &format!("[engine.prefill]\nkv_blocks = {blocks}\n[engine.scheduler]"))
+        + &table;
+    let cfg = RunConfig::from_toml_str(&text).unwrap();
+    let (d, info) = build_driver(&cfg, &dir, &RolePricers::new()).unwrap();
+    assert_eq!(info.handoff["connector"], "nixl", "{:#}", info.handoff);
+    let d = d.run().unwrap().driver;
+    let killed = d.instances().filter(|i| i.end.is_some_and(|e| e.1 == EndKind::ProviderKill)).count();
+    assert_eq!(killed, 1);
+    let ss = &d.artifacts(false).summary["pp"]["prefill"]["spotserve"];
+    assert!(ss["reconfigurations"].as_u64().unwrap() >= 1, "{ss:#}");
+    assert_eq!(ss["planned_replicas"], serde_json::json!(2), "{ss:#}");
+    let joined: Vec<(f64, usize)> =
+        d.pp.events.iter().filter(|e| e.transition == "joined").map(|e| (e.time, e.width)).collect();
+    assert!(joined.iter().any(|j| j.0 > 5.0 && j.1 == 1), "no re-shard to P' = 1: {joined:?}");
+    // Hand-offs after the re-shard come from survivors and cross the NICs.
+    let delivered: Vec<_> = handoffs(&d)
+        .into_iter()
+        .filter(|h| h.start > 5.0 && h.outcome == Some("delivered"))
+        .collect();
+    assert!(!delivered.is_empty() && delivered.iter().all(|h| h.via_nics), "{joined:?}");
+    all_completed_once(&d);
+}

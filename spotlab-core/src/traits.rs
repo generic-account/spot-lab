@@ -192,6 +192,8 @@ pub trait Ctx {
     fn pp_replica_kv_bytes(&self, _id: ReplicaId) -> u64 { 0 }
     /// The role-wide transaction in flight for `role`, if any.
     fn pp_transaction(&self, _role: Role) -> Option<PpRoleTxnId> { None }
+    /// The warm fleet's replica members of `role` per (zone, market) (its planned placement).
+    fn pp_planned_placement(&self, _role: Role) -> Vec<((String, crate::types::Market), usize)> { Vec::new() }
 
     fn now(&self) -> Time;
     /// Owned, sorted by id.
