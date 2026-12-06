@@ -76,10 +76,6 @@ fn transitions(m: &MockCtx) -> Vec<RebalanceTransition> {
         .collect()
 }
 
-fn count<F: Fn(&Act) -> bool>(m: &MockCtx, f: F) -> usize {
-    m.log.iter().filter(|a| f(a)).count()
-}
-
 #[test]
 fn builds_by_name() {
     let params = PolicyParams { standby_weights_resident: true, opf: hedge(), ..PolicyParams::default() };
@@ -124,7 +120,7 @@ fn standby_promoted_at_the_notice_carries_through_the_loss() {
     assert!(standby_launches(&m).is_empty(), "the victim is still alive");
     m.now = 120.0;
     m.kill(&mut p, inst, &[]);
-    assert_eq!(m.slot_targets()[1..], [SlotTarget::KeepReservation(sb)]);
+    assert_eq!(m.slot_targets().split_off(1), [SlotTarget::KeepReservation(sb)]);
     assert_eq!(standby_launches(&m).len(), 1, "exactly one replenishment");
     assert!(launch_targets(&m).is_empty());
     m.activate(&mut p, r);
@@ -269,7 +265,7 @@ fn wide_replica_replaced_at_the_notice_keeps_the_survivor() {
     let next = m.launched()[0];
     m.now = 120.0;
     m.kill(&mut p, ms[1], &[]);
-    assert_eq!(m.slot_targets()[3..], [SlotTarget::Use(ms[0]), SlotTarget::KeepReservation(next), SlotTarget::Use(ms[2])]);
+    assert_eq!(m.slot_targets().split_off(3), [SlotTarget::Use(ms[0]), SlotTarget::KeepReservation(next), SlotTarget::Use(ms[2])]);
     assert_eq!(m.launched().len(), 1);
     m.activate(&mut p, r);
 }
@@ -308,7 +304,7 @@ fn packed_w1_standby_promotion_binds_k_replicas_on_one_inst() {
     );
     m.now = 120.0;
     m.kill(&mut p, inst, &[]);
-    assert_eq!(m.slot_targets()[3..], [SlotTarget::KeepReservation(sb); 3]);
+    assert_eq!(m.slot_targets().split_off(3), vec![SlotTarget::KeepReservation(sb); 3]);
     assert_eq!(standby_launches(&m).len(), 1, "one replenishment for the k losses");
     assert!(launch_targets(&m).is_empty());
     for r in &rs {

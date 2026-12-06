@@ -897,7 +897,7 @@ impl RecoveryPolicy for OverprovisionFallback {
             let done: Vec<InstanceId> = self
                 .swap
                 .iter()
-                .filter(|(o, r)| here.contains(r) && !self.fb.contains_key(o) && ctx.instance_replicas(**o).is_empty())
+                .filter(|(o, r)| here.contains(*r) && !self.fb.contains_key(*o) && ctx.instance_replicas(**o).is_empty())
                 .map(|(o, _)| *o)
                 .collect();
             for o in done {
