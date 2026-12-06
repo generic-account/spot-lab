@@ -391,6 +391,7 @@ burst = {{ baseline_gbps = 3200, burst_gbps = 3200, burst_s = 0 }}
 single_flow_gbps = {{ ip = 5, ip_placement_group = 10, ip_ena_express = 25, rdma = 400 }}
 on_demand_per_hour = {price}
 weight_source_gbps = 48
+offered_regions = ["us-east-1", "us-east-2", "us-west-2"]
 """.format(nic=3200 if nic_same else 1600, price=50.0 if cheaper else 60.0)
     p = tmp_path / "prov.toml"
     p.write_text(text + twin)
