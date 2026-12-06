@@ -205,11 +205,16 @@ struct Losses {
     victims: BTreeSet<PpPhysicalLoss>,
     attempts: Vec<Attempt>,
     was_serving: bool,
+    /// Detection delay (arch §8.9): the worker killed in place by a zero-lead provider kill,
+    /// still routable until its detection.
+    dead: Option<WorkerId>,
 }
 
 struct Detection {
     failure: PpFailure,
     attempts: Vec<Attempt>,
+    /// The dead, still-routable worker the router notices at this detection.
+    dead: Option<WorkerId>,
 }
 
 pub(super) struct ReplicaEvent {
@@ -241,6 +246,9 @@ pub(super) struct PpState {
     vacancies: BTreeSet<PpMemberKey>,
     next_detection: u64,
     detections: BTreeMap<(OrdF64, Option<ExecutionKey>, u64), Detection>,
+    /// The failed execution whose dead worker is being removed at its detection, and the
+    /// attempts routed to that worker while it was dead.
+    detecting: Option<(ExecutionKey, Vec<Attempt>)>,
     drains: BTreeSet<ExecutionKey>,
     loads: BTreeSet<MemberIntent>,
     activations: BTreeMap<ExecutionKey, WorkerId>,
@@ -1148,6 +1156,17 @@ impl Driver {
         self.execute_load_plan(instance, self.now, plan)
     }
 
+    /// The latest pending detection that removes a dead, still-routable worker (arch §8.9): as
+    /// for legacy roles, the run reaches it so what was routed there resolves.
+    pub(super) fn pp_last_dead_detection(&self) -> Time {
+        self.pp
+            .detections
+            .iter()
+            .filter(|(_, d)| d.dead.is_some())
+            .map(|(k, _)| k.0 .0)
+            .fold(f64::NEG_INFINITY, f64::max)
+    }
+
     pub(super) fn pp_next_external(&self) -> Option<Time> {
         if !self.pp.loads.is_empty()
             || !self.pp.activations.is_empty()
@@ -1277,6 +1296,16 @@ impl Driver {
         let key = worker.and_then(|w| self.pp.history.get(&w)).map(|s| s.key);
         if let Some(loss) = key.and_then(|k| self.pp.losses.get_mut(&k)) {
             loss.attempts.push(attempt);
+        } else if let Some((_, routed)) =
+            self.pp.detecting.as_mut().filter(|(k, _)| Some(*k) == key)
+        {
+            // Routed to a dead worker (arch §8.9): fails with its detected loss.
+            request.recovery.push(RecoveryMark {
+                t: at,
+                kind: "failed",
+                instance: request.instance,
+            });
+            routed.push(attempt);
         } else {
             request.recovery.push(RecoveryMark {
                 t: at,
@@ -1295,6 +1324,7 @@ impl Driver {
                     detect_at: at,
                 },
                 vec![attempt],
+                None,
             );
         }
     }
@@ -1367,6 +1397,10 @@ impl Driver {
                 kind: PpPhysicalLossKind::UserTerminate,
             },
         };
+        // arch §8.9, as for legacy roles: only a zero-lead provider kill waits for detection
+        // (a noticed instance's controller knows its deadline), and the dead worker stays
+        // routable until then.
+        let zero_lead = matches!(kind, EndKind::ProviderKill) && self.pp_zero_lead(id);
         let owners = self.pp_execution_owners(id);
         // A serving execution and its replacement slot are independent owners.
         if self
@@ -1379,7 +1413,9 @@ impl Driver {
         }
         let mut failures = Vec::new();
         for key in owners {
-            self.pp_invalidate(key, None)?;
+            let role = self.pp.groups[&key.replica].role;
+            let defer = zero_lead && self.pp_spec(role).detect_s > 0.0;
+            self.pp_invalidate_as(key, None, defer)?;
             if let Some(loss) = self.pp.losses.get_mut(&key) {
                 loss.victims.insert(cause.clone());
                 failures.extend(loss.attempts.iter().map(|&(i, _)| {
@@ -1429,10 +1465,26 @@ impl Driver {
         Ok(())
     }
 
+    /// Whether `id`'s provider kill came with no notice lead.
+    fn pp_zero_lead(&self, id: InstanceId) -> bool {
+        self.insts[&id].noticed.is_some_and(|(at, deadline)| deadline <= at)
+    }
+
     fn pp_invalidate(
         &mut self,
         key: ExecutionKey,
         retirement: Option<PpRetirement>,
+    ) -> Result<(), String> {
+        self.pp_invalidate_as(key, retirement, false)
+    }
+
+    /// [`Self::pp_invalidate`]; with `defer`, the serving worker dies in place
+    /// (`Engine::kill_worker_deferred`) until the loss is detected (arch §8.9).
+    fn pp_invalidate_as(
+        &mut self,
+        key: ExecutionKey,
+        retirement: Option<PpRetirement>,
+        defer: bool,
     ) -> Result<(), String> {
         if !self.pp_current(key) || self.pp.losses.contains_key(&key) {
             return Ok(());
@@ -1471,6 +1523,7 @@ impl Driver {
                 victims: BTreeSet::new(),
                 attempts: Vec::new(),
                 was_serving,
+                dead: None,
             },
         );
         for id in members.into_iter().flatten() {
@@ -1489,13 +1542,43 @@ impl Driver {
         }
         if let Some(worker) = worker.filter(|&w| self.engine.worker_state(w).is_some()) {
             let pool = self.role_spec(role).unwrap().il_pool;
-            self.engine.kill_worker(pool, worker)?;
+            if defer {
+                self.engine.kill_worker_deferred(pool, worker)?;
+            } else {
+                self.engine.kill_worker(pool, worker)?;
+            }
             let infos = self.drain_kill_reports(1)?;
             if !infos.is_empty() {
                 return Err("legacy request failure during PP worker retirement".into());
             }
+            if self.engine.worker_dead(worker) {
+                self.obs.on_killed(worker.0, self.now);
+                self.pp.losses.get_mut(&key).unwrap().dead = Some(worker);
+            }
         }
         Ok(())
+    }
+
+    /// arch §8.9: the router notices the dead worker of `key`'s detected loss. What was routed
+    /// to it while dead fails now; returns those attempts.
+    fn pp_finish_removal(
+        &mut self,
+        key: ExecutionKey,
+        role: Role,
+        worker: WorkerId,
+    ) -> Result<Vec<Attempt>, String> {
+        if !self.engine.worker_dead(worker) {
+            return Ok(Vec::new());
+        }
+        let pool = self.role_spec(role).unwrap().il_pool;
+        self.pp.detecting = Some((key, Vec::new()));
+        self.engine.finish_removal(pool, worker)?;
+        let infos = self.drain_kill_reports(1)?;
+        let (_, attempts) = self.pp.detecting.take().unwrap();
+        if !infos.is_empty() {
+            return Err("legacy request failure during PP worker removal".into());
+        }
+        Ok(attempts)
     }
 
     pub(super) fn pp_finish_losses(&mut self) {
@@ -1564,11 +1647,12 @@ impl Driver {
                 self.pp_event(loss.failed, "drained", loss.worker, members, None);
                 continue;
             };
+            // arch §8.9: only zero-lead provider kills wait for detection.
             let detect_s = match &cause {
                 PpFailureCause::PhysicalLoss { victims, .. }
-                    if victims
-                        .iter()
-                        .all(|v| v.kind == PpPhysicalLossKind::ProviderKill) =>
+                    if victims.iter().all(|v| {
+                        v.kind == PpPhysicalLossKind::ProviderKill && self.pp_zero_lead(v.instance)
+                    }) =>
                 {
                     self.pp_spec(loss.role).detect_s
                 }
@@ -1607,7 +1691,7 @@ impl Driver {
                 members,
                 Some(failure.clone()),
             );
-            self.pp_queue_detection(failure, attempts);
+            self.pp_queue_detection(failure, attempts, loss.dead);
         }
         for member in std::mem::take(&mut self.pp.vacancies) {
             if self.pp_current(member.execution) {
@@ -1619,12 +1703,21 @@ impl Driver {
         }
     }
 
-    fn pp_queue_detection(&mut self, failure: PpFailure, attempts: Vec<Attempt>) {
+    fn pp_queue_detection(
+        &mut self,
+        failure: PpFailure,
+        attempts: Vec<Attempt>,
+        dead: Option<WorkerId>,
+    ) {
         let seq = self.pp.next_detection;
         self.pp.next_detection += 1;
         self.pp.detections.insert(
             (OrdF64(failure.detect_at), failure.failed_execution, seq),
-            Detection { failure, attempts },
+            Detection {
+                failure,
+                attempts,
+                dead,
+            },
         );
     }
 
@@ -1652,9 +1745,19 @@ impl Driver {
                 _,
                 Detection {
                     mut failure,
-                    attempts,
+                    mut attempts,
+                    dead,
                 },
             ) = self.pp.detections.pop_first().unwrap();
+            if let (Some(worker), Some(key)) = (dead, failure.failed_execution) {
+                let routed = self.pp_finish_removal(key, failure.role, worker)?;
+                failure
+                    .failed
+                    .extend(routed.iter().map(|&(i, _)| self.buf.reqs[i].id.clone()));
+                failure.failed.sort();
+                failure.failed.dedup();
+                attempts.extend(routed);
+            }
             for (i, attempt) in attempts {
                 let r = &self.buf.reqs[i];
                 if self.pp.holds.remove(&(i, attempt))
