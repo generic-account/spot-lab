@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use super::session::{Outlook, SessionStep};
 use crate::kv_cache::radix::Path;
+use crate::scheduler::InflightState;
 
 pub type BlockId = u32;
 
@@ -193,6 +196,7 @@ pub struct Request {
     /// output tokens it produced. The engine applies a pass's progress when
     /// the pass starts, so until that end time comes the tokens are not yet
     /// produced (see [`Request::lose_worker`]).
+    // CONV-DELETE (old engine's `PendingPass` path only).
     pub(crate) last_pass: Option<(f64, u32)>,
 
     /// SPOTLAB: patch 12. Resuming after a preemption with output already
@@ -219,8 +223,23 @@ pub struct Request {
     /// SPOTLAB: patch 16 (spec). Of the positions scheduled for the pass in
     /// flight: those past the known sequence (valid drafts plus padding),
     /// and of those the drafts verification may accept.
+    // CONV-DELETE (legacy `schedule_step` scratch; the new path carries
+    // these in `BatchEntry::spec`).
     pub(crate) spec_extra: u32,
     pub(crate) spec_valid_drafts: u32,
+
+    /// Convergence §2(a): `request_id` as a shared string, cloned into every
+    /// `BatchEntry` without allocating. Kept equal to `request_id` by the
+    /// scheduler's key interning (`Scheduler::intern`).
+    pub(crate) rid: Arc<str>,
+    /// Convergence §2(a): this attempt's in-flight batch state on its
+    /// current scheduler (interned key, submitted-unretired entries and
+    /// positions, preemption epoch, async V2 placeholders and stagger).
+    pub(crate) inflight: InflightState,
+    /// Convergence: a batch of this attempt was submitted on its scheduler
+    /// (cleared by [`Self::lose_worker`]). Replaces `last_pass.is_some()` in
+    /// `Scheduler::take_unstarted`.
+    pub(crate) ran_here: bool,
 }
 
 /// What a request holds of its worker's KV: a block count. Blocks are
@@ -273,7 +292,11 @@ impl Request {
         target_output_tokens: u32,
     ) -> Self {
         let max_output_tokens = max_output_tokens.max(1);
+        let rid: Arc<str> = Arc::from(request_id.as_str());
         Self {
+            rid,
+            inflight: InflightState::default(),
+            ran_here: false,
             request_id,
             submission_attempt: 0,
             priority,
@@ -401,19 +424,24 @@ impl Request {
     /// decode, 0 mid-prefill or during recompute).
     pub fn record_generated_tokens(&mut self, num_new_tokens: u32, current_time: f64) -> u32 {
         self.num_computed_tokens += num_new_tokens;
-        if self.num_computed_tokens < self.num_prompt_tokens {
+        self.commit_through(self.num_computed_tokens, current_time)
+    }
+
+    /// Commit-at-retirement core of [`Self::record_generated_tokens`]: the
+    /// positions up to `computed` are now retired (their pass ended at
+    /// `current_time`); record the output tokens they produced and return
+    /// how many. Leaves `num_computed_tokens` (the scheduled frontier) alone.
+    pub(crate) fn commit_through(&mut self, computed: u32, current_time: f64) -> u32 {
+        if computed < self.num_prompt_tokens {
             return 0;
         }
         // SPOTLAB: patch 12. The resume pass is complete once every known
         // token is resident; the formula below then yields its sampled
         // token (computed = prompt + output - 1 holds again).
-        if self.resuming
-            && self.num_computed_tokens >= self.num_prompt_tokens + self.num_output_tokens
-        {
+        if self.resuming && computed >= self.num_prompt_tokens + self.num_output_tokens {
             self.resuming = false;
         }
-        let output =
-            (self.num_computed_tokens - self.num_prompt_tokens + 1).min(self.max_output_tokens);
+        let output = (computed - self.num_prompt_tokens + 1).min(self.max_output_tokens);
         if output <= self.num_output_tokens {
             return 0;
         }
@@ -474,7 +502,13 @@ impl Request {
     /// produced before survive, so a resubmitted request re-prefills its
     /// prompt plus the tokens already generated and carries on decoding
     /// (request migration), its first token time the one the client saw.
+    ///
+    /// Convergence (commit at retirement): outputs and `first_token_time`
+    /// hold only retired tokens, so the `last_pass` take-back below never
+    /// fires on the new path. CONV-DELETE at integration: drop the
+    /// `last_pass` block and the `now` argument (spec §2(a): `lose_worker()`).
     pub fn lose_worker(&mut self, now: f64) {
+        // CONV-DELETE begin
         if let Some((end, produced)) = self.last_pass.take() {
             if end > now {
                 self.num_output_tokens -= produced.min(self.num_output_tokens);
@@ -483,8 +517,11 @@ impl Request {
                 }
             }
         }
+        // CONV-DELETE end
         self.num_computed_tokens = 0;
         self.num_cached_tokens = 0;
+        self.inflight = InflightState::default();
+        self.ran_here = false;
         // SPOTLAB: patch 12. A resubmission re-prefills as a fresh attempt.
         self.resuming = false;
         self.kv_blocks.clear();
@@ -524,8 +561,16 @@ impl Request {
 
     /// Preempt: the resident KV is discarded and must be recomputed on resume.
     /// The caller frees `kv_blocks`.
+    ///
+    /// Convergence §2(a): with batches of this attempt in flight, the
+    /// preemption epoch moves on (their outputs come back stale); async V2
+    /// placeholders are zeroed; in-flight counts and the eligible step stay.
     pub fn preempt(&mut self) {
         self.num_preemptions += 1;
+        if self.inflight.entries > 0 {
+            self.inflight.preempt_epoch += 1;
+        }
+        self.inflight.placeholders = 0;
         // SPOTLAB: patch 12.
         self.resuming = self.num_output_tokens > 0 && !self.is_finished();
         self.num_computed_tokens = 0;
