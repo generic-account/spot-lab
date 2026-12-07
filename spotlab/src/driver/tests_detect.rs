@@ -1,4 +1,6 @@
-//! Detection delay of zero-lead kills of legacy roles (arch §8.9), hand-calculated.
+//! Detection delay of zero-lead kills of width-1 roles (arch §8.9), hand-calculated. Ported to
+//! the replica-keyed traits: one `on_replica_lost` at `t_d` carries the kill-time and window
+//! failures (it replaces the legacy `on_kill` + `on_failed` pair).
 //!
 //! Fixture: round-robin router, lifecycle pending 0 + boot 5 + load 3 + init 5 = 13 s, so a
 //! replacement launched at t is ready at t + 13. One zero-lead event kills the spot instance 0
@@ -15,6 +17,10 @@ fn fx(fleet: Vec<FleetEntry>, reqs: Vec<(f64, u32, u32)>, detect_s: f64) -> Fx {
         detect_s,
         ..Fx::default()
     }
+}
+
+fn kinds(d: &Driver, inst: u64) -> Vec<(f64, &'static str)> {
+    d.instance_events().iter().filter(|e| e.instance == Some(InstanceId(inst))).map(|e| (e.t, e.kind)).collect()
 }
 
 fn req_at(d: &Driver, t: f64) -> &buffer::LReq {
@@ -37,7 +43,7 @@ fn detection(d: &Driver) -> serde_json::Value {
 /// lifetime (and so its bill) ends at the kill.
 #[test]
 fn lone_request_in_flight_at_kill_reaches_policy_at_detection() {
-    let (pol, log) = logged(Drain::default(), false);
+    let (pol, log) = logged(drain(), false);
     let out = driver(fx(vec![active(Market::Spot)], vec![(0.0, 64, 2000)], 5.0), pol)
         .run()
         .unwrap();
@@ -47,9 +53,9 @@ fn lone_request_in_flight_at_kill_reaches_policy_at_detection() {
     let r = req_at(d, 0.0);
     assert_eq!(marks(r, "failed"), vec![1.0]);
     let log = log.lock().unwrap();
-    let k = log.iter().position(|s| s.starts_with("on_kill:")).unwrap();
-    assert_eq!(log[k], "on_kill:0:true:1@6", "{log:?}");
-    assert_eq!(log[k + 1], "on_failed:1:Some(WorkerKilled)@6", "{log:?}");
+    let k = log.iter().position(|s| s.starts_with("on_lost:")).unwrap();
+    assert_eq!(log[k], "on_lost:0:true:1@6", "{log:?}");
+    assert!(!log.iter().any(|s| s.starts_with("on_failed")), "{log:?}");
     let i0 = d.instances().find(|i| i.id() == InstanceId(0)).unwrap();
     assert_eq!(i0.end.map(|e| e.0), Some(1.0));
     let det = detection(d);
@@ -67,7 +73,7 @@ fn lone_request_in_flight_at_kill_reaches_policy_at_detection() {
 /// hears both at 6.
 #[test]
 fn arrival_during_window_fails_at_detection() {
-    let (pol, log) = logged(Drain::default(), false);
+    let (pol, log) = logged(drain(), false);
     let reqs = vec![(0.0, 64, 2000), (2.0, 64, 2000), (3.0, 64, 2000), (4.0, 64, 2000)];
     let out = driver(fx(vec![active(Market::Spot), active(Market::OnDemand)], reqs, 5.0), pol)
         .run()
@@ -80,9 +86,8 @@ fn arrival_during_window_fails_at_detection() {
     let c = req_at(d, 3.0);
     assert_eq!(c.recovery.iter().find(|m| m.kind == "failed").unwrap().instance, Some(InstanceId(0)));
     let log = log.lock().unwrap();
-    assert!(log.contains(&"on_kill:0:true:2@6".to_string()), "{log:?}");
-    assert!(log.contains(&"on_failed:2:Some(WorkerKilled)@6".to_string()), "{log:?}");
-    assert!(!log.iter().any(|s| s.starts_with("on_kill") && !s.ends_with("@6")), "{log:?}");
+    assert!(log.contains(&"on_lost:0:true:2@6".to_string()), "{log:?}");
+    assert!(!log.iter().any(|s| s.starts_with("on_lost") && !s.ends_with("@6")), "{log:?}");
     let det = detection(d);
     assert_eq!(det["routed_to_dead"], 1);
     assert_eq!(det["failed_at_detect"], 1);
@@ -93,10 +98,10 @@ fn arrival_during_window_fails_at_detection() {
 /// Timeouts inside the window [1, 61): A (in flight at the kill, first token delivered) is held
 /// and its gap timeout (last commit + 5 < 61) ends it; B@2 is parked on the dead replica and
 /// abandons at 2 + 10 = 12, leaving the inbox at once. At 61 nothing is left for the policy:
-/// `on_kill` reports no failures and `on_failed` is not called.
+/// `on_replica_lost` reports no failures and `on_request_failed` is not called.
 #[test]
 fn timeouts_during_window_stay_final() {
-    let (pol, log) = logged(Drain::default(), false);
+    let (pol, log) = logged(drain(), false);
     let mut f = fx(vec![active(Market::Spot)], vec![(0.0, 64, 2000), (2.0, 64, 2000)], 60.0);
     f.t_abandon = 10.0;
     f.t_gap = 5.0;
@@ -112,7 +117,7 @@ fn timeouts_during_window_stay_final() {
     assert_eq!(b.final_t, Some(12.0));
     assert!(marks(b, "failed").is_empty());
     let log = log.lock().unwrap();
-    assert!(log.contains(&"on_kill:0:true:0@61".to_string()), "{log:?}");
+    assert!(log.contains(&"on_lost:0:true:0@61".to_string()), "{log:?}");
     assert!(!log.iter().any(|s| s.starts_with("on_failed")), "{log:?}");
     let det = detection(d);
     assert_eq!(det["routed_to_dead"], 1);
@@ -121,10 +126,11 @@ fn timeouts_during_window_stay_final() {
     assert_engine_empty(d);
 }
 
-/// `detect_s = 0` keeps the immediate path: no detect rows, no summary key, on_kill at the kill.
+/// `detect_s = 0` keeps the immediate path: no detect rows, no summary key, on_replica_lost at
+/// the kill.
 #[test]
 fn zero_detect_s_is_the_immediate_path() {
-    let (pol, log) = logged(Drain::default(), false);
+    let (pol, log) = logged(drain(), false);
     let out = driver(fx(vec![active(Market::Spot)], vec![(0.0, 64, 2000)], 0.0), pol)
         .run()
         .unwrap();
@@ -132,27 +138,17 @@ fn zero_detect_s_is_the_immediate_path() {
     assert_eq!(kinds(d, 0), vec![(1.0, "notice"), (1.0, "kill")]);
     assert_eq!(kinds(d, 1), vec![(1.0, "launch"), (14.0, "ready_join")]);
     assert!(crate::driver::outputs::detection_summary(&crate::driver::readout::RuntimeReadout::detect_stats(d)).is_none());
-    assert!(log.lock().unwrap().contains(&"on_kill:0:true:1@1".to_string()));
+    assert!(log.lock().unwrap().contains(&"on_lost:0:true:1@1".to_string()));
 }
 
 /// At t = 1 one event hits both spot instances: instance 0 (slot 0) with zero lead, deferred to
-/// t_d = 6; instance 1 with a 120 s notice. `on_notice(1)` at 1 tries to resubmit the request
-/// held since instance 0's kill: the hold makes that a no-op, and the request is resubmitted only
-/// from `on_failed` at its detection, 6, to the on-demand instance 2.
-struct EagerResubmit;
-impl RecoveryPolicy for EagerResubmit {
-    fn name(&self) -> &'static str {
-        "eager"
-    }
-    fn on_notice(&mut self, ctx: &mut dyn Ctx, _: InstanceId, _: Time) {
-        ctx.resubmit(&[RequestId("0/00000000".into())], ctx.now());
-    }
-    fn on_kill(&mut self, _: &mut dyn Ctx, _: InstanceId, _: &[RequestId], _: bool) {}
-    fn on_failed(&mut self, ctx: &mut dyn Ctx, failed: &[FailedInfo]) {
-        let ids: Vec<_> = failed.iter().map(|f| f.id.clone()).collect();
-        ctx.resubmit(&ids, ctx.now());
-    }
-    fn on_ready(&mut self, _: &mut dyn Ctx, _: InstanceId) {}
+/// t_d = 6; instance 1 with a 120 s notice. `on_member_notice(1)` at 1 tries to resubmit the
+/// request held since instance 0's kill: the hold makes that a no-op (§3.2), and the request is
+/// resubmitted only from `on_replica_lost` at its detection, 6, to the on-demand instance 2.
+fn eager_resubmit() -> Script {
+    Script::new("eager")
+        .on_notice(|ctx, _, _, _| ctx.resubmit(&[RequestId("0/00000000".into())], ctx.now()))
+        .on_lost(|ctx, lost| resubmit_now(ctx, lost_ids(lost)))
 }
 
 #[test]
@@ -160,7 +156,7 @@ fn held_failure_is_not_resubmitted_before_detection() {
     let fleet = vec![active(Market::Spot), active(Market::Spot), active(Market::OnDemand)];
     let mut f = fx(fleet, vec![(0.0, 64, 2000)], 5.0);
     f.notice = Some(Arc::new(LeadBySlot));
-    let out = driver(f, Box::new(EagerResubmit)).run().unwrap();
+    let out = driver(f, eager_resubmit().boxed()).run().unwrap();
     let r = req_at(&out.driver, 0.0);
     assert_eq!(r.id.0, "0/00000000");
     assert_eq!(marks(r, "failed"), vec![1.0], "{:?}", r.recovery);
@@ -175,7 +171,7 @@ fn held_failure_is_not_resubmitted_before_detection() {
 /// not the rolled-back pass's scheduled end.
 #[test]
 fn killed_pass_is_cut_at_the_kill_not_at_detection() {
-    let (pol, _log) = logged(Drain::default(), false);
+    let (pol, _log) = logged(drain(), false);
     let mut f = fx(vec![active(Market::Spot)], vec![(0.0, 64, 2000)], 60.0);
     f.t_gap = 5.0;
     let out = driver(f, pol).run().unwrap();
@@ -191,7 +187,7 @@ fn killed_pass_is_cut_at_the_kill_not_at_detection() {
 /// must run and launch the replacement. (Without it the run stopped at 700.)
 #[test]
 fn pending_detection_keeps_the_idle_tail() {
-    let (pol, log) = logged(Drain::default(), false);
+    let (pol, log) = logged(drain(), false);
     let mut f = fx(vec![active(Market::Spot)], vec![(0.0, 64, 200)], 60.0);
     f.t_end = 600.0;
     f.events = vec![ev(1, 700.0, spot_pool(), 1.0)];
@@ -201,7 +197,7 @@ fn pending_detection_keeps_the_idle_tail() {
     // Nothing is pending after the detection, so the idle tail ends before the replacement is
     // ready (773): only its launch is in the run.
     assert_eq!(kinds(d, 1), vec![(760.0, "launch")]);
-    assert!(log.lock().unwrap().contains(&"on_kill:0:true:0@760".to_string()));
+    assert!(log.lock().unwrap().contains(&"on_lost:0:true:0@760".to_string()));
     assert!(out.sim_end >= 760.0, "{}", out.sim_end);
 }
 
@@ -210,7 +206,7 @@ fn pending_detection_keeps_the_idle_tail() {
 /// detection at 4250 > 4200: it must still run (and launch the replacement at 4250).
 #[test]
 fn detection_past_the_refund_horizon_is_processed() {
-    let (pol, log) = logged(Drain::default(), false);
+    let (pol, log) = logged(drain(), false);
     let mut f = fx(vec![active(Market::Spot)], vec![(0.0, 64, 200)], 60.0);
     f.t_end = 600.0;
     f.events = vec![ev(1, 4190.0, spot_pool(), 1.0)];
@@ -218,7 +214,7 @@ fn detection_past_the_refund_horizon_is_processed() {
     let d = &out.driver;
     assert_eq!(kinds(d, 0), vec![(4190.0, "notice"), (4190.0, "kill"), (4250.0, "detect")]);
     assert_eq!(kinds(d, 1), vec![(4250.0, "launch")]);
-    assert!(log.lock().unwrap().contains(&"on_kill:0:true:0@4250".to_string()));
+    assert!(log.lock().unwrap().contains(&"on_lost:0:true:0@4250".to_string()));
 }
 
 /// An arrival exactly at the kill time (t = 1). Round robin over [worker 0 (spot), worker 1
@@ -231,7 +227,7 @@ fn arrival_at_the_kill_time_is_not_in_flight() {
     let reqs = || vec![(0.0, 64, 2000), (0.5, 64, 2000), (1.0, 64, 2000)];
     let fleet = || vec![active(Market::Spot), active(Market::OnDemand)];
     for (dly, c_fails) in [(5.0, vec![6.0]), (0.0, vec![])] {
-        let (pol, _log) = logged(Drain::default(), false);
+        let (pol, _log) = logged(drain(), false);
         let out = driver(fx(fleet(), reqs(), dly), pol).run().unwrap();
         let d = &out.driver;
         assert_eq!(marks(req_at(d, 0.0), "failed"), vec![1.0], "d = {dly}");
@@ -254,7 +250,7 @@ fn arrival_at_the_kill_time_is_not_in_flight() {
 /// slot is worker 0, so r4 parks there and fails at its detection, 6.
 #[test]
 fn notice_reroute_can_land_on_an_undetected_dead_replica() {
-    let (pol, _log) = logged(Drain::default(), false);
+    let (pol, _log) = logged(drain(), false);
     let fleet = vec![active(Market::Spot), active(Market::Spot), active(Market::OnDemand)];
     let mut f = fx(fleet, (0..6).map(|_| (0.0, 64, 2000)).collect(), 5.0);
     f.notice = Some(Arc::new(LeadBySlot));
