@@ -901,14 +901,18 @@ impl Driver {
                 }
             }
         }
-        if stopped {
+        // A stopped replica starts rebuilding once a slot has an occupant or a driver-retried
+        // launch; a plan with nothing to build (every slot vacant) leaves it orphaned, so its
+        // policy can plan it again.
+        let builds = stopped && self.replica(key).slots.iter().any(|s| s.occupant.is_some() || s.launch_req.is_some());
+        if builds {
             let r = self.replica_mut(key);
             r.state = ReplicaState::Reconfiguring;
             r.authorized = true;
         }
         let members = self.replica(key).slots.iter().filter_map(|s| s.occupant).collect();
         self.rt_event(key, "planned", None, members);
-        if stopped {
+        if builds {
             self.rt_authorize(key);
         }
         Ok(Ok(key))

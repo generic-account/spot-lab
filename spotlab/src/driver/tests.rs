@@ -3289,8 +3289,11 @@ fn tie_timeout_while_held_for_detection() {
     let (t, lost) = l.iter().find(|(_, x)| x.failed_execution.is_some_and(|k| k.replica.0 == 0)).unwrap();
     assert_eq!(*t, 5.5);
     let status = |id: &str| d.requests().iter().find(|r| r.id.0 == id).unwrap().status;
-    assert_eq!(status("0/00000000"), Status::TimedOut);
-    assert_eq!(status("0/00000002"), Status::TimedOut);
+    let story = |id: &str| -> Vec<&String> {
+        d.trace.iter().filter(|s| s.contains(id) || s.starts_with("kill") || s.starts_with("defer_kill") || s.starts_with("on_replica_lost")).collect()
+    };
+    assert_eq!(status("0/00000000"), Status::TimedOut, "{:#?}", story("0/00000000"));
+    assert_eq!(status("0/00000002"), Status::TimedOut, "{:#?}", story("0/00000002"));
     let ids: Vec<&str> = lost.failures.iter().map(|f| f.id.0.as_str()).collect();
     assert!(!ids.contains(&"0/00000000") && !ids.contains(&"0/00000002"), "{ids:?}");
     assert!(ids.contains(&"0/00000004"), "the live held request is replayed: {ids:?}");
