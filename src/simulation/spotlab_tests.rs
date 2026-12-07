@@ -190,7 +190,7 @@ fn p1_decode_kill_keeps_the_delivered_first_token() {
         .iter()
         .filter_map(|o| o.iteration.as_ref())
         .flat_map(|it| it.progress.iter())
-        .filter(|p| p.request_id == "a")
+        .filter(|p| &*p.request_id == "a")
         .map(|p| p.num_output)
         .sum();
     assert_eq!(after, 32 - delivered, "no token produced twice");
@@ -817,7 +817,7 @@ fn committed(outcomes: &[StepOutcome]) -> HashMap<String, Vec<CommittedTokens>> 
     for o in outcomes {
         for c in &o.committed {
             assert!(c.t_end <= o.time + 1e-12, "reported once the pass is over");
-            by.entry(c.request_id.clone()).or_default().push(c.clone());
+            by.entry(c.request_id.to_string()).or_default().push(c.clone());
         }
     }
     by
@@ -1155,7 +1155,7 @@ bandwidth = 1e8
     assert!(out
         .iter()
         .filter_map(|o| o.iteration.as_ref())
-        .all(|i| i.progress.iter().all(|p| p.request_id != "b")));
+        .all(|i| i.progress.iter().all(|p| &*p.request_id != "b")));
     assert_eq!(kv_in_use(&e), 0);
 }
 
@@ -1692,7 +1692,7 @@ fn p12_a_resume_samples_the_next_token_in_its_recompute_pass() {
         let produced: u32 = iterations(&outcomes)
             .iter()
             .flat_map(|i| i.progress.iter())
-            .filter(|p| p.request_id == t.request_id)
+            .filter(|p| &*p.request_id == t.request_id)
             .map(|p| p.num_output)
             .sum();
         assert_eq!(produced, 128, "no token produced twice");
@@ -1702,7 +1702,7 @@ fn p12_a_resume_samples_the_next_token_in_its_recompute_pass() {
     let resumes: Vec<&RequestProgress> = iterations(&outcomes)
         .into_iter()
         .flat_map(|i| i.progress.iter())
-        .filter(|p| &p.request_id == id && p.was_prefill && p.num_output > 0)
+        .filter(|p| *p.request_id == **id && p.was_prefill && p.num_output > 0)
         .skip(1)
         .collect();
     assert!(!resumes.is_empty(), "the recompute pass samples");

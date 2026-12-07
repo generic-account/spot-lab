@@ -1480,7 +1480,7 @@ fn dp_ranks_verify_their_own_drafts_in_the_lockstep_step() {
             .iter()
             .map(|p| {
                 done.iter()
-                    .find(|t| t.request_id == p.request_id)
+                    .find(|t| t.request_id == *p.request_id)
                     .unwrap()
                     .worker
             })
@@ -1495,7 +1495,7 @@ fn dp_ranks_verify_their_own_drafts_in_the_lockstep_step() {
             if p.num_tokens == 4 {
                 verifies += 1;
                 advanced += p.num_output;
-                let on = done.iter().find(|t| t.request_id == p.request_id).unwrap();
+                let on = done.iter().find(|t| t.request_id == *p.request_id).unwrap();
                 drafting_ranks.insert(on.worker.unwrap());
             }
         }
@@ -1614,7 +1614,7 @@ fn killing_a_speculating_dp_replica_unwinds_its_verify_passes() {
             .iter()
             .filter(|it| it.end_time <= killed_at)
             .flat_map(|it| &it.progress)
-            .filter(|p| p.request_id == f.request.request_id)
+            .filter(|p| *p.request_id == *f.request.request_id)
             .map(|p| p.num_output)
             .sum();
         assert!(iterations.iter().all(|it| it.end_time <= killed_at));

@@ -597,17 +597,40 @@ fn relifetime<'a, 'b>(mut v: Vec<&'a Request>) -> Vec<&'b Request> {
     v.into_iter().map(|_| unreachable!("emptied")).collect()
 }
 
+/// A replica's member slots: one (no allocation) or a recycled list.
+enum MemberList {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl std::ops::Deref for MemberList {
+    type Target = [usize];
+    fn deref(&self) -> &[usize] {
+        match self {
+            MemberList::One(m) => std::slice::from_ref(m),
+            MemberList::Many(v) => v,
+        }
+    }
+}
+
 impl Engine {
     /// `leader`'s replica members, in a recycled buffer ([`Self::put_members`] it back).
-    fn take_members(&mut self, pool: PoolId, leader: usize) -> Vec<usize> {
-        let mut m = self.scratch.members.pop().unwrap_or_default();
-        m.clear();
-        m.extend_from_slice(self.topology.pools[pool].members_of(leader));
-        m
+    fn take_members(&mut self, pool: PoolId, leader: usize) -> MemberList {
+        match self.topology.pools[pool].members_of(leader) {
+            [one] => MemberList::One(*one),
+            many => {
+                let mut m = self.scratch.members.pop().unwrap_or_default();
+                m.clear();
+                m.extend_from_slice(many);
+                MemberList::Many(m)
+            }
+        }
     }
 
-    fn put_members(&mut self, m: Vec<usize>) {
-        self.scratch.members.push(m);
+    fn put_members(&mut self, m: MemberList) {
+        if let MemberList::Many(v) = m {
+            self.scratch.members.push(v);
+        }
     }
 }
 
@@ -1454,7 +1477,7 @@ impl Engine {
             prefilled.extend(r.prefilled.drain(..).map(|id| (m, id)));
             completed.append(&mut r.completed);
             progress.extend(r.progress.drain(..).map(|(id, was_prefill, start, tokens, out)| RequestProgress {
-                request_id: String::from(&*id),
+                request_id: id,
                 was_prefill,
                 context_tokens: start,
                 num_tokens: tokens,
@@ -1523,11 +1546,17 @@ impl Engine {
             }
         }
         self.committed.extend(committed.iter().map(|(_, id, n)| CommittedTokens {
-            request_id: String::from(&**id),
+            request_id: Arc::clone(id),
             tokens: *n,
             t_end: now,
         }));
-        let retired_completed: Vec<String> = completed.iter().map(|r| r.request_id.clone()).collect();
+        // Only another batch still in flight can carry entries of a request completed now.
+        let others_in_flight = self.pipe(pool, leader).is_some_and(|p| !p.batches.is_empty());
+        let retired_completed: Vec<String> = if others_in_flight {
+            completed.iter().map(|r| r.request_id.clone()).collect()
+        } else {
+            Vec::new()
+        };
         if !completed.is_empty() {
             let timings = self.finish_worker_requests(pool, role, now, std::mem::take(completed));
             self.completed.extend(timings);
@@ -1548,7 +1577,7 @@ impl Engine {
                 };
                 dropped.push((
                     RequestProgress {
-                        request_id: String::from(&*e.request_id),
+                        request_id: Arc::clone(&e.request_id),
                         was_prefill: e.prefill,
                         context_tokens: e.start,
                         num_tokens: e.tokens,
@@ -1601,7 +1630,7 @@ impl Engine {
                     done.was_prefill
                         && members.iter().any(|&m| {
                             p.worker(m).scheduler.running().iter().any(|r| {
-                                r.request_id == done.request_id && r.is_prefill() && r.num_prompt_tokens >= min
+                                *r.request_id == *done.request_id && r.is_prefill() && r.num_prompt_tokens >= min
                             })
                         })
                 })
@@ -1707,7 +1736,7 @@ impl Engine {
     /// Commit `id`'s deferred first token now and tell the router.
     fn commit_first_token(&mut self, pool: PoolId, member: usize, id: &str, n: u32) {
         let now = self.current_time;
-        self.committed.push(CommittedTokens { request_id: id.to_string(), tokens: n, t_end: now });
+        self.committed.push(CommittedTokens { request_id: Arc::from(id), tokens: n, t_end: now });
         if self.topology.pools[pool].is_live(member) {
             let gid = self.topology.pools[pool].worker(member).id();
             self.topology.pools[pool].router.on_prefill_complete(id, gid, now);
@@ -1737,7 +1766,7 @@ impl Engine {
         pipe.clear();
         let now = self.current_time;
         for (_, id, n) in deferred {
-            self.committed.push(CommittedTokens { request_id: id, tokens: n, t_end: now });
+            self.committed.push(CommittedTokens { request_id: id.into(), tokens: n, t_end: now });
         }
     }
 
@@ -1795,7 +1824,7 @@ impl Engine {
             .map(|e| {
                 (
                     RequestProgress {
-                        request_id: e.request_id.to_string(),
+                        request_id: Arc::clone(&e.request_id),
                         was_prefill: e.prefill,
                         context_tokens: e.start,
                         num_tokens: e.tokens,

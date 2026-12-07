@@ -465,7 +465,7 @@ mod tests {
             let out = engine.step().unwrap();
             if let Some(it) = &out.iteration {
                 for p in &it.progress {
-                    progress.push((it.pool, p.request_id.clone(), p.was_prefill, p.num_tokens));
+                    progress.push((it.pool, p.request_id.to_string(), p.was_prefill, p.num_tokens));
                 }
             }
             done.extend(out.completions);

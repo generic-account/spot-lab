@@ -170,7 +170,7 @@ fn free_blocks(e: &Engine, w: WorkerId) -> u64 {
 fn committed(outs: &[StepOutcome], id: &str) -> u32 {
     outs.iter()
         .flat_map(|o| o.committed.iter())
-        .filter(|c| c.request_id == id)
+        .filter(|c| &*c.request_id == id)
         .map(|c| c.tokens)
         .sum()
 }
@@ -216,7 +216,7 @@ fn stop_and_copy_resumes_without_recompute_and_pauses_bytes_over_rate() {
         .filter_map(|o| o.iteration.as_ref())
         .filter(|it| it.start_time >= tf)
         .flat_map(|it| it.progress.iter())
-        .filter(|p| p.request_id == "a" && p.was_prefill)
+        .filter(|p| &*p.request_id == "a" && p.was_prefill)
         .count();
     assert_eq!(prefill_after, 0);
     let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
@@ -229,7 +229,7 @@ fn stop_and_copy_resumes_without_recompute_and_pauses_bytes_over_rate() {
     let commits: Vec<f64> = outs
         .iter()
         .flat_map(|o| o.committed.iter())
-        .filter(|c| c.request_id == "a")
+        .filter(|c| &*c.request_id == "a")
         .map(|c| c.t_end)
         .collect();
     let last_src = commits.iter().copied().filter(|&t| t <= tf).fold(f64::MIN, f64::max);
@@ -555,7 +555,7 @@ fn destination_killed_while_frozen_readmits_on_the_source() {
         .iter()
         .filter_map(|o| o.iteration.as_ref())
         .flat_map(|it| it.progress.iter())
-        .filter(|p| p.request_id == "a" && p.was_prefill)
+        .filter(|p| &*p.request_id == "a" && p.was_prefill)
         .count();
     assert_eq!(prefills, 0);
 }
@@ -1086,7 +1086,7 @@ fn spec_a1_shell_covers_the_padded_pass_and_the_landing_is_padded() {
         .filter_map(|o| o.iteration.as_ref())
         .filter(|it| it.start_time >= tf && it.worker_id == dst)
         .flat_map(|it| it.progress.iter())
-        .find(|p| p.request_id == "a")
+        .find(|p| &*p.request_id == "a")
         .expect("a decodes on the destination");
     assert!(!first.was_prefill);
     assert_eq!((first.num_tokens, first.num_output), (3, 1), "padded landing");
@@ -1215,7 +1215,7 @@ fn handoffs(outs: &[StepOutcome]) -> Vec<HandoffFlow> {
 fn commits(outs: &[StepOutcome], id: &str) -> Vec<f64> {
     outs.iter()
         .flat_map(|o| o.committed.iter())
-        .filter(|c| c.request_id == id)
+        .filter(|c| &*c.request_id == id)
         .flat_map(|c| std::iter::repeat(c.t_end).take(c.tokens as usize))
         .collect()
 }
@@ -1227,7 +1227,7 @@ fn progress_of(outs: &[StepOutcome], id: &str, pool: PoolId) -> Vec<(f64, bool, 
         .flat_map(|it| {
             it.progress
                 .iter()
-                .filter(|p| p.request_id == id)
+                .filter(|p| &*p.request_id == id)
                 .map(move |p| (it.end_time, p.was_prefill, p.context_tokens, p.num_tokens))
         })
         .collect()
@@ -2006,7 +2006,7 @@ fn a_landed_handoff_recomputes_a_prefix_evicted_after_its_hold_went() {
             .filter_map(|o| o.iteration.as_ref())
             .filter(|it| it.pool == p)
             .flat_map(|it| it.progress.iter())
-            .find(|r| r.request_id == "b")
+            .find(|r| &*r.request_id == "b")
             .expect("b runs on the decoder");
         // The whole prompt is recomputed (unfixed: 1 position at 48 / 47).
         assert_eq!((b_first.context_tokens, b_first.num_tokens), (0, 48), "nixl={nixl}");
@@ -2354,7 +2354,7 @@ fn async_p1_migration_waits_for_inflight_entries() {
         .filter_map(|o| o.iteration.as_ref())
         .filter(|it| it.worker_id == src && it.end_time > tf)
         .flat_map(|it| it.progress.iter())
-        .filter(|p| p.request_id == "a")
+        .filter(|p| &*p.request_id == "a")
         .count();
     assert_eq!(src_after, 0, "no entry of a retires on the source after the freeze");
     let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();

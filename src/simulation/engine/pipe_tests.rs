@@ -257,7 +257,7 @@ fn async_v2_pass_entries_carry_stale_deliveries_and_wasted_rows() {
     }
     assert_eq!(committed, 23, "{ends:?}");
     assert_eq!(out_sum, committed, "{ends:?}");
-    assert!(ends.iter().any(|(id, k, n)| id == "b" && *k == PassEntryEnd::Stale && *n == 1), "{ends:?}");
+    assert!(ends.iter().any(|(id, k, n)| &**id == "b" && *k == PassEntryEnd::Stale && *n == 1), "{ends:?}");
     assert!(ends.iter().any(|(_, k, n)| *k == PassEntryEnd::Wasted && *n == 0), "{ends:?}");
     assert!(ends.iter().all(|(_, k, _)| *k != PassEntryEnd::Cancelled), "{ends:?}");
 }
@@ -861,7 +861,7 @@ fn boundary_hooks_run_at_q2_with_a_batch_in_flight() {
     run(&mut e, &mut out);
     assert_eq!(out.done.len(), 1);
     assert_eq!(out.done[0].request_id, "a");
-    assert!(out.committed.iter().all(|c| c.request_id != "b" || c.t_end <= 2.5));
+    assert!(out.committed.iter().all(|c| &*c.request_id != "b" || c.t_end <= 2.5));
 }
 
 /// Decision 2 with DP-attention: spec acceptance drawn at formation, committed at retirement on
@@ -924,7 +924,7 @@ fn sglang_overlap_first_tokens_commit_at_a_kill() {
         at_kill.extend(e.step().unwrap().committed);
     }
     assert_eq!(at_kill.len(), 1, "{at_kill:?}");
-    assert_eq!((at_kill[0].request_id.as_str(), at_kill[0].tokens), ("a", 1));
+    assert_eq!((at_kill[0].request_id.as_ref(), at_kill[0].tokens), ("a", 1));
     assert!((at_kill[0].t_end - 1.5).abs() < 1e-12);
 }
 
@@ -1002,7 +1002,7 @@ fn a_kill_reports_the_computing_pass_cut_at_the_kill() {
     assert_eq!((it.start_time, it.end_time, it.iteration_time), (2.0, 2.5, 0.5));
     assert!(it.progress.is_empty());
     assert_eq!(it.dropped.len(), 1);
-    assert_eq!((it.dropped[0].0.request_id.as_str(), it.dropped[0].0.num_output), ("a", 0));
+    assert_eq!((it.dropped[0].0.request_id.as_ref(), it.dropped[0].0.num_output), ("a", 0));
     assert_eq!(it.dropped[0].1, PassEntryEnd::Killed);
     assert_eq!(it.stages.as_ref().unwrap().compute, vec![(2.0, 2.5)]);
     assert_eq!(e.pass_event_stats(), before);

@@ -1067,7 +1067,7 @@ impl Ord for TimedEvent {
 /// Per-request progress yielded by a worker iteration.
 #[derive(Debug, Clone)]
 pub struct RequestProgress {
-    pub request_id: String,
+    pub request_id: std::sync::Arc<str>,
     /// Whether the request was in prefill phase BEFORE this iteration ran.
     pub was_prefill: bool,
     /// Positions resident before the iteration: with `num_tokens`, the
@@ -1357,7 +1357,7 @@ pub enum CancelOutcome {
 /// request's [`Request::num_output_tokens`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CommittedTokens {
-    pub request_id: String,
+    pub request_id: std::sync::Arc<str>,
     pub tokens: u32,
     pub t_end: f64,
 }
@@ -4359,7 +4359,7 @@ impl Engine {
                 // SPOTLAB: patch 11. The first token commits with the KV.
                 if req.num_output_tokens > 0 {
                     self.committed.push(CommittedTokens {
-                        request_id: request_id.clone(),
+                        request_id: request_id.as_str().into(),
                         tokens: req.num_output_tokens,
                         t_end: now,
                     });
@@ -4367,7 +4367,7 @@ impl Engine {
             } else if let Some(tokens) = self.handoff_carry.remove(&request_id) {
                 // SPOTLAB: patch 12. Tokens sampled on the prefill side.
                 self.committed.push(CommittedTokens {
-                    request_id: request_id.clone(),
+                    request_id: request_id.as_str().into(),
                     tokens,
                     t_end: now,
                 });
