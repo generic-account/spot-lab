@@ -1028,7 +1028,6 @@ fn decoder_launched_while_a_pp_prefill_member_awaits_detection() {
 /// replicas serve again. Built through the run config, so the build's re-shard spec (byte map,
 /// per-role cap, KV capacity) is exercised.
 #[test]
-#[ignore = "converge bug: SpotServe prefill makes no reconfiguration after the kill (reconfigurations = 0)"]
 fn spotserve_nixl_prefill_reshards_under_handoff_traffic() {
     let dir = tmp("pd-spotserve");
     let s = Setup { nic_gbps: 100.0, protocol: "rdma", n: 400, input: 2000, dt: 0.25, prefill: (2, 1.0), env: NONE };
