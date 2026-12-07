@@ -619,7 +619,6 @@ fn prebooted_repair_loads_once_before_after_or_at_authorization() {
 }
 
 #[test]
-#[ignore = "converge bug (runtime): the re-assigned standby (PromoteStandby after the first assignment aborted) is never promoted; instance 0 stays standby"]
 fn aborted_standby_assignment_can_be_reused_for_pp_load_and_init() {
     let mut fx = fixtures(2);
     let mut spare = standby(Market::Spot);
@@ -690,7 +689,6 @@ fn step(d: &Driver, worker_event: Option<WorkerEvent>, failed: Vec<FailedRequest
 }
 
 #[test]
-#[ignore = "converge: the scenario names the hidden successor key(1) at t=3, before detection at 7; under spec visibility that is StaleGeneration. Needs a scenario decision (lead)"]
 fn replay_hold_survives_duplicate_deferred_resubmit_timeout_and_superseding_generation() {
     let mut fx = fixtures(2);
     fx.fleet.extend(vec![active(Market::OnDemand); 2]);
@@ -698,9 +696,15 @@ fn replay_hold_survives_duplicate_deferred_resubmit_timeout_and_superseding_gene
     fx.reqs = vec![(0.0, 64, 10), (0.0, 64, 10), (0.1, 64, 10)];
     fx.max_num_seqs = 1;
     fx.t_abandon = 4.0;
-    let repair = plan(ReplicaTarget::Existing(key(1)), vec![SlotTarget::KeepReservation(InstanceId(0)), launch()]);
+    // converge (spec visibility): before the detection at 7 the policy sees only the masked
+    // replica (key(0), both members), so it names no hidden successor. It terminates the
+    // survivor at 3 (the loss then expects no repair); after the detection it repairs the now
+    // visible key(1) (launches 4 and 5) and terminating launch 4 supersedes that generation.
+    let repair = plan(ReplicaTarget::Existing(key(1)), vec![launch(), launch()]);
     let (mut d, log) = scenario(fx, None, &[(1, 2.0, &[1], 0.0)], vec![
-        (3.0, Command::Plans(vec![repair])), (4.0, Command::Terminate(InstanceId(4))),
+        (3.0, Command::Terminate(InstanceId(0))),
+        (7.5, Command::Plans(vec![repair])),
+        (7.75, Command::Terminate(InstanceId(4))),
     ]);
     before(&mut d, 3.0);
     let held: Vec<_> = d.requests().iter().enumerate().filter(|(_, r)| r.status == Status::HeldFailed)
@@ -713,7 +717,7 @@ fn replay_hold_survives_duplicate_deferred_resubmit_timeout_and_superseding_gene
     before(&mut d, 8.0);
     assert_eq!(d.rt.replicas[0].generation, 2);
     assert!(log.lock().unwrap().failure.iter().any(|(t, f)| *t == 7.0
-        && f.failed_execution == Some(key(0)) && f.expected_repair.is_none()));
+        && f.failed_execution == Some(key(0)) && f.expected_repair.is_none()), "{:?}", log.lock().unwrap().failure);
     d.dispatch_engine(step(&d, None, vec![duplicate])).unwrap();
     let d = d.run().unwrap().driver;
     assert!(d.requests().iter().any(|r| r.status == Status::TimedOut && r.attempts == 1));
@@ -830,7 +834,6 @@ fn workerless_request_report_replays_without_membership_repair() {
 }
 
 #[test]
-#[ignore = "converge bug (runtime plan validation): a second identical repair plan for the same execution at the same t is Applied, not Rejected(StaleGeneration)"]
 fn competing_deferred_plans_reject_stale_without_double_reserving() {
     let mut fx = fixtures(2);
     fx.fleet.clear();

@@ -373,8 +373,14 @@ fn opf_commits_drains_and_fences_timeout() {
         d.insts[&InstanceId(1)].end,
         Some((43.0, EndKind::UserTerminate))
     );
-    assert!(pos(&d.trace, "on_drained:1") < pos(&d.trace, "terminate:1"));
-    assert!(pos(&d.trace, "terminate:1") < pos(&d.trace, "timer:1"));
+    // converge: the drain completes in the engine at 43 and `on_replica_drained` follows at
+    // that same t (replica-keyed trace); the drain-timeout timer (the last timer) fires later,
+    // fenced.
+    let drained = pos(&d.trace, "on_replica_drained:0");
+    assert!(pos(&d.trace, "engine:WorkerRemoved@43") < drained);
+    assert!(drained < pos(&d.trace, "terminate:1"));
+    let last_timer = d.trace.iter().rposition(|s| s.starts_with("timer:")).unwrap();
+    assert!(pos(&d.trace, "terminate:1") < last_timer);
 }
 
 fn check_abandoned(lead: Time) {
