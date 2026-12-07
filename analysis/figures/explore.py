@@ -259,8 +259,29 @@ def aligned_data(req, fleet, role, events, window=WINDOW):
                 lo, hi = np.searchsorted(starts, anchor["t_s"] + np.asarray(window))
                 aligned = O.event_aligned(samples.iloc[lo:hi], anchor.to_frame().T, kind=kind, window=window)
                 if not aligned.empty:
+                    aligned = _carry_last_level(aligned, window)
                     parts.append(aligned.assign(event_kind=kind, event_idx=idx, provider_event_id=anchor["event_id"]))
     return pd.concat(parts, ignore_index=True).rename(columns={"run_id": KEY}) if parts else pd.DataFrame()
+
+
+def _carry_last_level(aligned, window):
+    """Per grid, the last interval's level carried to its end (clipped to the window's end):
+    a drained run's final row spans its frozen rest (longer than Δ), so a point at its
+    ``t_lo`` alone would cut the plotted line short. The carried point is a zero-length row
+    at that time (``t_lo == t_hi``, ``carried``)."""
+    aligned = aligned.assign(carried=False)
+    tails = []
+    for _, rows in aligned.groupby("grid", sort=False):
+        last = rows.loc[rows["t_lo"].idxmax()]
+        end = min(float(last["t_hi"]), float(last["event_t"]) + window[1])
+        if end > float(last["t_lo"]):
+            tails.append(last.copy())
+            tails[-1]["t_lo"] = tails[-1]["t_hi"] = end
+            tails[-1]["t_rel"] = end - float(last["event_t"])
+            tails[-1]["carried"] = True
+    if not tails:
+        return aligned
+    return pd.concat([aligned, pd.DataFrame(tails)], ignore_index=True)
 
 
 def recovery_data(events):

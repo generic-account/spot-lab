@@ -299,7 +299,7 @@ impl Driver {
         causes
     }
 
-    fn validate_rolewide(&mut self, plan: &Plan) -> Result<ReshardTxn, ActionError> {
+    pub(in crate::driver) fn validate_rolewide(&mut self, plan: &Plan) -> Result<ReshardTxn, ActionError> {
         use ActionError::*;
         let PlanScope::RoleWide { expected, retire } = &plan.scope else { return Err(InvalidPlan) };
         let role = plan.role;
@@ -316,8 +316,14 @@ impl Driver {
             return Err(InvalidPlan);
         }
         let spec = self.ss_spec(role);
-        let groups: Vec<ReplicaId> =
-            self.rt.replicas.iter().filter(|g| g.role == role).map(|g| g.id).collect();
+        // A retired replica is terminal: it is not part of the role any more.
+        let groups: Vec<ReplicaId> = self
+            .rt
+            .replicas
+            .iter()
+            .filter(|g| g.role == role && g.state != ReplicaState::Retired)
+            .map(|g| g.id)
+            .collect();
         for r in &groups {
             let g = &self.rt.replicas[r.0];
             if g.authorized || g.draining || self.rt.replicas[r.0].state == ReplicaState::Reconfiguring {
@@ -337,6 +343,9 @@ impl Driver {
         {
             if !self.rt_current(key) || self.rt.replicas[key.replica.0].role != role {
                 return Err(StaleGeneration);
+            }
+            if self.rt.replicas[key.replica.0].state == ReplicaState::Retired {
+                return Err(InvalidPlan);
             }
             if !named.insert(key.replica) {
                 return Err(InvalidPlan);

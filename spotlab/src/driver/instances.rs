@@ -161,7 +161,9 @@ pub struct Inst {
     /// Cause of the standby promotion (the instance whose loss it covers, and its event).
     pub promote_cause_instance: Option<InstanceId>,
     pub promote_cause_event_id: Option<EventId>,
-    pub(super) load: Option<ActiveLoad>,
+    /// The weight loads in flight, one per load plan (a packed instance's members may start
+    /// theirs at different times).
+    pub(super) loads: Vec<ActiveLoad>,
     /// Bumped to invalidate scheduled lifecycle stages (kill, notice during startup).
     pub gen: u64,
     /// Time a policy `drain` was first applied to the live instance (availability.md §3.5.4);
@@ -280,7 +282,7 @@ impl Inst {
             cause_instance: None,
             promote_cause_instance: None,
             promote_cause_event_id: None,
-            load: None,
+            loads: Vec::new(),
             gen: 0,
             draining_since: None,
             promote_applied_s: None,

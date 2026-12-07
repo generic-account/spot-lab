@@ -776,3 +776,60 @@ fn tie_mixed_lead_loss_on_pp_replica() {
     assert_eq!(l.detect_at, 5.0, "{l:?}");
     assert_eq!(loss_subject(l), "0,1", "{l:?}");
 }
+
+/// A retired replica is terminal for role-wide plans too: a plan naming it is invalid (it
+/// would be staged back to `reconfiguring`), and a plan enumerating only the live replicas is
+/// complete (the retired one is not counted).
+#[test]
+fn rolewide_plans_exclude_retired_replicas() {
+    use spotlab_core::{ActionError, Cutover, Plan, PlanScope, ReplicaPlan, ReplicaTarget, SlotTarget};
+    let mut fx = fx2x4();
+    fx.t_end = 10.0;
+    let (mut d, _) = run(fx, &[], true);
+    assert!(d.rt.replicas.iter().all(|r| r.state == ReplicaState::Serving));
+    d.rt.replicas[1].state = ReplicaState::Retired;
+    let expected = d.rt.role_epochs[&Role::Aggregated];
+    let rp = |d: &Driver, r: usize, ids: std::ops::Range<u64>| ReplicaPlan {
+        target: ReplicaTarget::Existing(d.rt.replicas[r].key()),
+        layout: LayoutId(12),
+        slots: ids.map(|i| SlotTarget::Use(InstanceId(i))).collect(),
+    };
+    let plan = |replicas| Plan {
+        role: Role::Aggregated,
+        scope: PlanScope::RoleWide { expected, retire: Vec::new() },
+        cutover: Cutover::AtBatchBoundary,
+        replicas,
+    };
+    let named = plan(vec![rp(&d, 0, 0..4), rp(&d, 1, 4..8)]);
+    assert_eq!(d.validate_rolewide(&named).err(), Some(ActionError::InvalidPlan));
+    let live = plan(vec![rp(&d, 0, 4..8)]);
+    let r = d.validate_rolewide(&live);
+    assert!(r.is_ok(), "{:?}", r.err());
+}
+
+/// SpotServe: replacement standbys reserved for the restore transaction are counted by the
+/// replica being rebuilt (`replicas_starting`), not also as hostable standbys. Replica 1's four
+/// members die at 5; four standbys launch and the role restores 2 x PP4 through them. No row
+/// counts more replicas than the role plans (2) plus what its unassigned standbys could host.
+#[test]
+fn reshard_standbys_are_not_counted_twice() {
+    let mut fx = fx2x4();
+    fx.reqs = four_reqs();
+    fx.t_end = 120.0;
+    let script = Arc::new([(EventId(1), (vec![InstanceId(4), InstanceId(5), InstanceId(6), InstanceId(7)], 0.0))].into_iter().collect());
+    fx.events = vec![ev(1, 5.0, spot_pool(), 1.0)];
+    fx.victim = Some(Box::new(KillEvents(Arc::clone(&script))));
+    fx.notice = Some(Arc::new(KillEvents(script)));
+    let (policy, _, _) = recorded(SpotServe::new(ReplaceAt::Kill), false);
+    let mut d = driver(fx, policy);
+    d.set_outputs_level(super::observe::Level::Full);
+    let d = d.run().unwrap().driver;
+    let restored = d.rt.replicas.iter().filter(|r| r.state == ReplicaState::Serving && r.members.len() == 4).count();
+    assert_eq!(restored, 2, "{:?}", events(&d));
+    assert!(d.insts.values().any(|i| i.launched_s > 0.0 && i.ready_s.is_some()));
+    let rows: Vec<_> = d.obs.role_rows.iter().map(|r| (r.t_lo, r.gauge[0].replicas_serving, r.gauge[0].replicas_starting, r.gauge[0].replicas_standby)).collect();
+    assert!(rows.iter().any(|r| r.2 > 0), "{rows:?}");
+    for r in &rows {
+        assert!(r.1 + r.2 + r.3 <= 2, "{r:?}\n{rows:?}");
+    }
+}

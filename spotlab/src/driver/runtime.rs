@@ -1173,7 +1173,7 @@ impl Driver {
                 self.schedule_stage(id, Stage::InitDone, at, Vec::new());
             }
             Stage::InitDone if warm_standby => {
-                self.insts.get_mut(&id).unwrap().load = None;
+                self.insts.get_mut(&id).unwrap().loads.clear();
                 return Ok(self.rt_standby_ready(id));
             }
             Stage::LoadDone | Stage::InitDone => {
@@ -1231,7 +1231,10 @@ impl Driver {
             return Ok(());
         }
         slot.ready = true;
-        self.insts.get_mut(&id).unwrap().load = None;
+        // Its load is done (a preloaded member's plan named the slot under an earlier
+        // generation); a packed neighbour's load on the instance goes on.
+        let same = |m: &MemberKey| m.execution.replica == key.execution.replica && m.slot == key.slot;
+        self.insts.get_mut(&id).unwrap().loads.retain(|l| !l.readiness.members.iter().any(same));
         self.rt_attach_if_ready(key.execution)
     }
 
@@ -1523,7 +1526,7 @@ impl Driver {
         if i.state != LifecycleState::Serving {
             i.gen += 1;
         }
-        if i.load.is_some() {
+        if !i.loads.is_empty() {
             self.cancel_load(id)?;
         }
         if starting {
@@ -1563,12 +1566,14 @@ impl Driver {
         }
     }
 
-    /// Drops every reservation of execution `key` and empties its slots.
+    /// Drops every reservation of execution `key` and empties its slots; a weight load its
+    /// members started on a released instance (a staged replacement) is cancelled.
     fn rt_release_seats(&mut self, key: ExecutionKey) {
         let reserved: Vec<InstanceId> =
             self.rt.reservations.iter().filter(|(_, v)| v.iter().any(|m| m.execution == key)).map(|(&i, _)| i).collect();
         for id in reserved {
             self.rt_unreserve(id, |m| m.execution == key);
+            self.cancel_loads_where(id, |ms| ms.iter().all(|m| m.execution.replica == key.replica));
         }
         self.replica_mut(key).slots.fill(MemberSlot::default());
     }

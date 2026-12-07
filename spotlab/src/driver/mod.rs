@@ -1970,10 +1970,11 @@ impl Driver {
         }
         let members = readiness.members.clone();
         let immediate = readiness.required_stages.is_empty().then(|| t + readiness.deser_s);
-        self.insts.get_mut(&id).unwrap().load = Some(ActiveLoad {
-            readiness,
-            pending: vec![None; stages.len()],
-        });
+        let li = {
+            let loads = &mut self.insts.get_mut(&id).unwrap().loads;
+            loads.push(ActiveLoad { readiness, pending: vec![None; stages.len()] });
+            loads.len() - 1
+        };
         for (stage_index, stage) in stages.into_iter().enumerate() {
             let k = self.flows.len();
             let (class, fid) = match stage.kind {
@@ -2021,7 +2022,7 @@ impl Driver {
                 stat: None,
                 moved: None,
             });
-            self.insts.get_mut(&id).unwrap().load.as_mut().unwrap().pending[stage_index] = Some(k);
+            self.insts.get_mut(&id).unwrap().loads[li].pending[stage_index] = Some(k);
         }
         if let Some(at) = immediate {
             self.schedule_stage(id, Stage::LoadDone, at, members);
@@ -2051,8 +2052,11 @@ impl Driver {
         self.rt_txn_leg_done(fid);
         self.rt_flow_done(fid);
         let i = self.insts.get_mut(&id).unwrap();
-        let Some(load) = i.load.as_mut() else { return Ok(()) };
-        let Some(stage) = load.pending.iter().position(|&flow| flow == Some(k)) else {
+        let Some((load, stage)) = i
+            .loads
+            .iter_mut()
+            .find_map(|l| l.pending.iter().position(|&flow| flow == Some(k)).map(|s| (l, s)))
+        else {
             return Ok(());
         };
         load.pending[stage] = None;
@@ -2070,8 +2074,17 @@ impl Driver {
 
     /// Cancels `id`'s weight-load flows still in flight (notice or kill during loading).
     fn cancel_load(&mut self, id: InstanceId) -> Result<(), String> {
-        let Some(load) = self.insts.get_mut(&id).unwrap().load.take() else { return Ok(()) };
-        for k in load.pending.into_iter().flatten() {
+        self.cancel_loads_where(id, |_| true);
+        Ok(())
+    }
+
+    /// Cancels the weight loads of `id` whose plan `f` selects (by its members), with their
+    /// flows still in flight.
+    fn cancel_loads_where(&mut self, id: InstanceId, f: impl Fn(&[MemberKey]) -> bool) {
+        let loads = std::mem::take(&mut self.insts.get_mut(&id).unwrap().loads);
+        let (gone, kept): (Vec<_>, Vec<_>) = loads.into_iter().partition(|l| f(&l.readiness.members));
+        self.insts.get_mut(&id).unwrap().loads = kept;
+        for k in gone.into_iter().flat_map(|l| l.pending).flatten() {
             if self.flows[k].end.is_none() {
                 let fid = self.flows[k].id.clone();
                 // An error means it finished in the graph and awaits its report: all bytes moved.
@@ -2083,7 +2096,6 @@ impl Driver {
                 self.tr(|| format!("flow_cancel:{fid}"));
             }
         }
-        Ok(())
     }
 
     /// Event-conditioned runs: a victim of the injected shock gets a refund age drawn from the
