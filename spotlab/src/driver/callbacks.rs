@@ -70,6 +70,8 @@ impl Driver {
             for lost in losts {
                 if let Some(key) = lost.failed_execution {
                     self.tr(|| format!("on_replica_lost:{}", key.replica.0));
+                } else if let Some(key) = lost.expected_repair {
+                    self.tr(|| format!("on_replica_lost:seat:{}", key.replica.0));
                 } else {
                     self.tr(|| "on_replica_lost:standby".to_string());
                 }

@@ -125,6 +125,8 @@ pub(crate) struct ReplicaRuntime {
     /// Each target replica's revision at the call (`None` for a new replica), plan order.
     action_revision: BTreeMap<PpActionId, Vec<Option<u64>>>,
     pub action_results: VecDeque<(PpActionId, PpActionOutcome)>,
+    /// A plan → the earlier plan of the same callback it superseded (which gets its outcome).
+    pub superseded: BTreeMap<PpActionId, PpActionId>,
     dispatching_actions: bool,
     pub collecting: bool,
     pub events: Vec<ReplicaEventRec>,
@@ -804,8 +806,14 @@ impl Driver {
                 return Ok(Err(err));
             }
         };
+        let pre_list = pre.unwrap_or_default();
+        let refused: BTreeMap<usize, Time> = pre_list
+            .iter()
+            .filter(|l| l.replica == 0)
+            .filter_map(|l| l.refused_until.map(|u| (l.slot, u)))
+            .collect();
         let mut pre: BTreeMap<usize, Option<LaunchAction>> =
-            pre.unwrap_or_default().into_iter().filter(|l| l.replica == 0).map(|l| (l.slot, l.launch)).collect();
+            pre_list.into_iter().filter(|l| l.replica == 0).map(|l| (l.slot, l.launch)).collect();
         let target = plan.replicas.into_iter().next().unwrap();
         let key = match target.target {
             ReplicaTarget::Existing(key) => key,
@@ -844,13 +852,21 @@ impl Driver {
                         self.rt_reserve(member, instance);
                     }
                 }
-                SlotTarget::Launch(_) if v3 => {
-                    // Reserved at the call; refused launches leave the slot vacant.
+                SlotTarget::Launch(req) if v3 => {
+                    // Reserved at the call. A refused launch leaves the slot vacant; on a stopped
+                    // replica (rebuilding now) the driver retries it at its `until`.
                     if let Some(Some(l)) = pre.remove(&slot) {
                         let instance = l.id;
                         self.rt_reserve(member, instance);
                         self.apply_launch(l, subject)?;
                         self.rt_install_member(member, instance);
+                    } else if let (true, Some(&until)) = (stopped, refused.get(&slot)) {
+                        let placement = self.replica(key).members.get(slot).map(|m| m.instance);
+                        let entry = &mut self.replica_mut(key).slots[slot];
+                        entry.launch_req = Some(req);
+                        entry.retry = None;
+                        entry.launch_subject = entry.launch_subject.or(placement).or(subject);
+                        self.rt_schedule_retry(member, until);
                     }
                 }
                 SlotTarget::Launch(req) => {
@@ -976,24 +992,24 @@ impl Driver {
         }));
         members.sort();
         members.dedup();
+        members.retain(|id| self.insts[id].alive());
+        // Per execution: the event and trace always, ahead of the kill reports.
+        for &id in &members {
+            let ev = self.insts[&id].cause_event_id;
+            self.event("kill_workers", Some(id), ev, json!({ "workers": 1 }));
+            self.tr(|| format!("kill_workers:{}", id.0));
+        }
         self.rt_invalidate(key, Some(PpRetirement::PolicyKillWorkers))?;
         let now = self.now;
         for id in members {
-            if !self.insts[&id].alive() {
-                continue;
-            }
-            // Per execution: the event and trace always; the instance is WorkersKilled once
-            // no execution still serving or starting is installed on it (stopped successors
-            // only keep their seat).
+            // WorkersKilled once no execution still serving or starting is installed on it
+            // (stopped successors only keep their seat).
             let busy = self.rt_execs_on(id).into_iter().any(|k| self.replica(k).state != ReplicaState::Orphaned);
             let i = self.insts.get_mut(&id).unwrap();
             if !busy && i.state != LifecycleState::WorkersKilled {
                 i.set_state(now, LifecycleState::WorkersKilled);
                 i.gen += 1;
             }
-            let ev = i.cause_event_id;
-            self.event("kill_workers", Some(id), ev, json!({ "workers": 1 }));
-            self.tr(|| format!("kill_workers:{}", id.0));
         }
         Ok(())
     }

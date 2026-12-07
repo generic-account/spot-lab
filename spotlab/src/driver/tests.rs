@@ -3254,9 +3254,11 @@ fn packed_w1_standby_promotion_binds_k_replicas_on_one_inst() {
             _ => None,
         })
         .collect();
-    assert_eq!(ready_on_2, vec![0, 1], "{:?}", log.lock().unwrap());
+    // Make-before-break: the promotion seats two new replicas (4, 5) on the standby while the
+    // noticed replicas 0 and 1 drain.
+    assert_eq!(ready_on_2, vec![4, 5], "{:?}", log.lock().unwrap());
     let c = ctx::DriverCtx::new(&mut d, None);
-    for r in [0, 1] {
+    for r in [4, 5] {
         let v = Ctx::replica(&c, spotlab_core::ReplicaId(r)).unwrap();
         assert_eq!(v.members.iter().map(|m| m.instance).collect::<Vec<_>>(), vec![InstanceId(2)], "{v:?}");
     }

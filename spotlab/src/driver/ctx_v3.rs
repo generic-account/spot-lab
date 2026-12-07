@@ -11,6 +11,10 @@ use spotlab_core::{
     StageInfo, Time, WorkerRef,
 };
 
+use std::collections::BTreeMap;
+
+use spotlab_core::ReplicaPlan;
+
 use super::super::view::ControllerView;
 use super::{Action, DriverCtx, LaunchAction};
 
@@ -21,6 +25,8 @@ pub struct PlanLaunch {
     pub slot: usize,
     /// `None`: refused at the call (the slot stays vacant).
     pub launch: Option<LaunchAction>,
+    /// A refused launch's `until`: the driver retries it then on a stopped replica's rebuild.
+    pub refused_until: Option<Time>,
 }
 
 impl DriverCtx<'_> {
@@ -305,12 +311,59 @@ impl spotlab_core::Ctx for DriverCtx<'_> {
         #[cfg(test)]
         eprintln!("DBG t={} reconfigure {plan:?} visible={:?}", self.d.now, self.check_plan_visible(&plan));
         self.check_plan_visible(&plan)?;
+        let mut plan = plan;
+        // A later plan of this callback for the same replica supersedes an earlier one not yet
+        // applied (e.g. an on-demand follow-up for a refused spot slot): the earlier plan's
+        // launches the new one keeps a reservation on carry over, the rest are freed, and the
+        // earlier plan's ticket gets the new plan's outcome.
+        let mut carried: BTreeMap<(usize, usize), LaunchAction> = BTreeMap::new();
+        let mut superseded = None;
+        if let [ReplicaPlan { target: ReplicaTarget::Existing(key), .. }] = plan.replicas.as_slice() {
+            let key = *key;
+            let earlier = self.actions.iter().rposition(|a| {
+                matches!(a, Action::Reconfigure(_, p, _)
+                    if matches!(p.replicas.as_slice(), [r] if r.target == ReplicaTarget::Existing(key)))
+            });
+            if let Some(pos) = earlier {
+                let Action::Reconfigure(old_id, _, old_launches) = self.actions.remove(pos) else { unreachable!() };
+                let mut old: BTreeMap<InstanceId, LaunchAction> =
+                    old_launches.into_iter().filter_map(|l| l.launch).map(|l| (l.id, l)).collect();
+                for (r, rp) in plan.replicas.iter_mut().enumerate() {
+                    for (s, slot) in rp.slots.iter_mut().enumerate() {
+                        let SlotTarget::KeepReservation(id) = *slot else { continue };
+                        if let Some(l) = old.remove(&id) {
+                            *slot = SlotTarget::Launch(LaunchRequest {
+                                role: l.role,
+                                instance_type: l.pool.instance_type.clone(),
+                                market: l.market,
+                                standby: false,
+                                weights_resident: l.weights_resident,
+                                purpose: l.purpose,
+                            });
+                            carried.insert((r, s), l);
+                        }
+                    }
+                }
+                for l in old.into_values() {
+                    self.d.slots.free(&l.pool, l.key_ns, l.slot);
+                }
+                superseded = Some(old_id);
+            }
+        }
         let mut launches = Vec::new();
         let mut reserved = Vec::new();
         for (r, rp) in plan.replicas.iter().enumerate() {
             for (s, slot) in rp.slots.iter().enumerate() {
+                if let Some(l) = carried.remove(&(r, s)) {
+                    reserved.push(PlanLaunch { replica: r, slot: s, launch: Some(l), refused_until: None });
+                    continue;
+                }
                 let SlotTarget::Launch(req) = slot else { continue };
                 let outcome = self.reserve_launch(req.clone());
+                let refused_until = match outcome {
+                    LaunchOutcome::Unavailable { until } => Some(until),
+                    _ => None,
+                };
                 let launch = match outcome {
                     LaunchOutcome::Unavailable { .. } => None,
                     _ => match self.actions.pop() {
@@ -319,7 +372,7 @@ impl spotlab_core::Ctx for DriverCtx<'_> {
                     },
                 };
                 launches.push((r, s, outcome));
-                reserved.push(PlanLaunch { replica: r, slot: s, launch });
+                reserved.push(PlanLaunch { replica: r, slot: s, launch, refused_until });
             }
         }
         let keys: Vec<Option<ExecutionKey>> = plan
@@ -331,6 +384,9 @@ impl spotlab_core::Ctx for DriverCtx<'_> {
             })
             .collect();
         let id = self.d.pp_action_id(&keys);
+        if let Some(old) = superseded {
+            self.d.rt.superseded.insert(id, old);
+        }
         self.actions.push(Action::Reconfigure(id, plan, reserved));
         Ok(PlanTicket { id, launches })
     }
