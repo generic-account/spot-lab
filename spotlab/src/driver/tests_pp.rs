@@ -1111,19 +1111,18 @@ mod shrink {
     /// Review fix: a restore interrupted during init keeps the replacement standby. PP4,
     /// member 1 lost at 5: P' = 3 joins at 9 ([0,2,3]); standby 4 boots at 10, the idle
     /// P' = 3 drains at once, and the P = 4 restore ([0,4,2,3]) loads 10-13 and inits
-    /// 13-14. Survivor 0 dies at 13.5 (init): the restore fails, 4 returns to the standby
-    /// pool, and the repair counts it, launching one replacement (5, 13.5 -> booted 18.5),
-    /// not two; P = 4 ([4,5,2,3]) loads 18.5-21.5, inits, joins at 22.5. Six instances, no
-    /// idle billed standby left.
+    /// 13-14. Survivor 0 dies at 13.5 (init): the restore fails, 4 stays reserved on its
+    /// slot (1) of the stopped replica, and the repair counts it as a replacement, launching
+    /// one more (5, 13.5 -> booted 18.5), not two; P = 4 ([5,4,2,3]: 5 takes the vacant slot
+    /// 0) loads 18.5-21.5, inits, joins at 22.5. Six instances, no idle billed standby left.
     #[test]
-    #[ignore = "converge: policy fix (WP6 ShrinkRestart): the interrupted restore shrinks to 3 again instead of restoring P=4 with its kept standby"]
     fn interrupted_restore_keeps_its_standby() {
         let (c, _) = run(fx4(&[3]), Some(ShrinkParams::default()), &[(1, 5.0, &[1], 0.0), (2, 13.5, &[0], 0.0)]);
         assert_eq!(joined(&c), vec![(0.0, 4), (9.0, 3), (22.5, 4)], "{:?}", widths(&c));
         assert_eq!(c.insts.len(), 6);
         assert_eq!(c.insts[&InstanceId(5)].launched_s, 13.5);
         let m: Vec<u64> = c.rt.replicas[0].members.iter().map(|m| m.instance.0).collect();
-        assert_eq!(m, vec![4, 5, 2, 3]);
+        assert_eq!(m, vec![5, 4, 2, 3]);
         assert!(c.insts.values().filter(|i| i.alive()).all(|i| !i.standby),
             "a live standby is left over: {:?}", c.insts.values().filter(|i| i.alive() && i.standby).map(|i| i.phys.id).collect::<Vec<_>>());
         assert_no_dup_or_loss(&c);
@@ -1248,7 +1247,6 @@ mod shrink {
     /// detection (15) the replica, with survivors 0 and 3 (2 is noticed), shrinks to P' = 2
     /// and launches the second standby (5) then; P' = 2 joins at 19, P = 4 at 24.
     #[test]
-    #[ignore = "converge: policy fix (WP6 ShrinkRestart): the noticed member's replacement launches at detection (15), not at its notice (7)"]
     fn notice_before_detection_counts_only_known_losses() {
         let mut fx = fx4(&[3, 2]);
         fx.detect_s = 10.0;
