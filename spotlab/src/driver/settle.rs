@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use inference_lab::simulation::WorkerId;
 use serde_json::json;
 use spotlab_core::{
-    ExecutionKey, InstanceId, LifecycleState, LossCause, LostRequest, PpPhysicalLossKind, ReplicaLost, ReplicaState,
+    ExecutionKey, InstanceId, LifecycleState, LossCause, LostRequest, PhysicalLoss, PpPhysicalLossKind, RetirementKind, ReplicaLost, ReplicaState,
     Role, SlotOccupancy, Time,
 };
 
@@ -19,7 +19,6 @@ use super::loss::{
     detect_delay, AffectedExecution, DetectedLoss, HiddenInstSnapshot, HiddenReplicaSnapshot, LostAttempt,
     PendingDetection,
 };
-use super::view::shim::{PhysicalLoss, RetirementKind};
 use super::Driver;
 
 /// An execution ended while its physical phases (kill reports) are still being collected.

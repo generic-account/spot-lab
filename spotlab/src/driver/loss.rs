@@ -30,11 +30,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use inference_lab::simulation::WorkerId;
 use serde::Serialize;
 use spotlab_core::{
-    ExecutionKey, FailKind, InstanceId, LifecycleState, MigrationReport, ReplicaId,
+    ActionId, ActionOutcome, LossCause, PhysicalLoss, RetirementKind, ExecutionKey, FailKind, InstanceId, LifecycleState, MigrationReport, ReplicaId,
     ReplicaState, RequestId, Role, RoleEpoch, SlotOccupancy, Time,
 };
 
-use super::view::shim::{ActionId, ActionOutcome, LossCause, PhysicalLoss, RetirementKind};
 use super::OrdF64;
 
 /// One loss event: a physical settlement (possibly several victims, e.g. a mixed-lead PP
