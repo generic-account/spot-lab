@@ -436,6 +436,15 @@ impl Driver {
                         }
                     } else if r.state == ReplicaState::Serving && s.launch_req.is_none() {
                         r.members.get(slot).cloned().map_or(SlotOccupancy::Vacant, SlotOccupancy::Attached)
+                    } else if let Some(m) = r.members.get(slot).filter(|m| {
+                        // A stopped replica's noticed member that is still alive stays visible
+                        // (the policy waits for its loss or replaces it now); its kill then
+                        // names this replica as the repair target (`Victim.seated`).
+                        r.state == ReplicaState::Orphaned
+                            && s.launch_req.is_none()
+                            && self.insts.get(&m.instance).is_some_and(|i| i.alive() && i.noticed.is_some() && !i.standby)
+                    }) {
+                        SlotOccupancy::Attached(m.clone())
                     } else {
                         SlotOccupancy::Vacant
                     }
@@ -548,7 +557,9 @@ impl Driver {
                 if r.role != plan.role {
                     return Err(InvalidPlan);
                 }
-                if r.authorized || (r.state == ReplicaState::Serving && !r.draining) {
+                // v3 `WhenStopped` plans on a serving replica are staged (its seats reserved,
+                // authorized when it stops), as for a draining one; legacy PP plans conflict.
+                if r.authorized || (r.state == ReplicaState::Serving && !r.draining && !v3) {
                     return Err(Conflict);
                 }
                 if r.layout != target.layout {
@@ -894,18 +905,36 @@ impl Driver {
         if !self.rt_current(key) {
             return Ok(());
         }
-        let members: Vec<InstanceId> = self.replica(key).slots.iter().filter_map(|s| s.occupant).collect();
+        // Only members actually on their instance (installed, attached or loading): a
+        // PendingLaunch reservation of a plan just issued has no workers to kill.
+        let members: Vec<InstanceId> = self
+            .replica(key)
+            .slots
+            .iter()
+            .filter_map(|s| {
+                let id = s.occupant?;
+                let installed = self.rt.member_to_execs.get(&id).is_some_and(|e| e.contains(&key));
+                (installed || s.attached || s.loading || s.loaded).then_some(id)
+            })
+            .collect();
         self.rt_invalidate(key, Some(PpRetirement::PolicyKillWorkers))?;
         let now = self.now;
         for id in members {
-            if self.insts[&id].alive() && self.rt_execs_on(id).is_empty() {
-                let i = self.insts.get_mut(&id).unwrap();
+            if !self.insts[&id].alive() {
+                continue;
+            }
+            // Per execution: the event and trace always; the instance is WorkersKilled once
+            // no execution still serving or starting is installed on it (stopped successors
+            // only keep their seat).
+            let busy = self.rt_execs_on(id).into_iter().any(|k| self.replica(k).state != ReplicaState::Orphaned);
+            let i = self.insts.get_mut(&id).unwrap();
+            if !busy && i.state != LifecycleState::WorkersKilled {
                 i.set_state(now, LifecycleState::WorkersKilled);
                 i.gen += 1;
-                let ev = i.cause_event_id;
-                self.event("kill_workers", Some(id), ev, json!({ "workers": 1 }));
-                self.tr(|| format!("kill_workers:{}", id.0));
             }
+            let ev = i.cause_event_id;
+            self.event("kill_workers", Some(id), ev, json!({ "workers": 1 }));
+            self.tr(|| format!("kill_workers:{}", id.0));
         }
         Ok(())
     }
@@ -1246,6 +1275,7 @@ impl Driver {
         !self.rt.loads.is_empty()
             || self.rt_activation_due()
             || self.engine.has_pending_starts()
+            || self.pp_entry_submit_due()
             || self.rt_txn_due()
     }
 
@@ -1255,6 +1285,19 @@ impl Driver {
         let txn = |k: &ExecutionKey| self.rt.replicas.get(k.replica.0).is_some_and(|r| r.in_txn);
         self.rt.pending_activations.keys().any(|k| !txn(k))
             || self.rt_txn_publish_due()
+    }
+
+    /// Phase 8 bookkeeping, for the run loop's livelock report.
+    pub(super) fn rt_debug_state(&self) -> String {
+        format!(
+            "loads={} pending_activations={} activation_due={} txn_due={} drains={} action_results={}",
+            self.rt.loads.len(),
+            self.rt.pending_activations.len(),
+            self.rt_activation_due(),
+            self.rt_txn_due(),
+            self.rt.drains.len(),
+            self.rt.action_results.len(),
+        )
     }
 
     /// Phase 8: loads, re-shard steps, activations, then the engine's pending start.

@@ -10,16 +10,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use inference_lab::simulation::WorkerId;
 use serde_json::json;
 use spotlab_core::{
-    ExecutionKey, InstanceId, LifecycleState, LossCause, LostRequest, PpPhysicalLossKind, ReplicaLost, ReplicaState,
+    ExecutionKey, InstanceId, LifecycleState, LossCause, LostRequest, PhysicalLoss, PpPhysicalLossKind, RetirementKind, ReplicaId, ReplicaLost, ReplicaState,
     Role, SlotOccupancy, Time,
 };
 
 use super::buffer::{RecoveryMark, Status};
 use super::loss::{
-    detect_delay, AffectedExecution, DetectedLoss, HiddenInstSnapshot, HiddenReplicaSnapshot, LostAttempt,
+    detect_delay, AffectedExecution, CauseId, DetectedLoss, HiddenInstSnapshot, HiddenReplicaSnapshot, LostAttempt,
     PendingDetection,
 };
-use super::view::shim::{PhysicalLoss, RetirementKind};
 use super::Driver;
 
 /// An execution ended while its physical phases (kill reports) are still being collected.
@@ -51,6 +50,9 @@ pub(crate) struct Victim {
     pub prev_noticed: Option<(Time, Time)>,
     pub prev_standby: bool,
     pub prev_draining_since: Option<Time>,
+    /// Stopped replicas with a member slot reserved on this instance (no execution of theirs
+    /// dies with it): their loss still names them as the repair target.
+    pub seated: Vec<ReplicaId>,
 }
 
 /// Settlement and detection state around [`LossPipeline`] (driver side).
@@ -72,6 +74,8 @@ pub(crate) struct Settlement {
     /// Each failed execution's "invalidated" event row and head (slot-0) member, until its
     /// detection fills the row's `ReplicaLost`.
     pub invalidated_rows: BTreeMap<ExecutionKey, (usize, Option<InstanceId>)>,
+    /// Stopped replicas seated on the victims of a cause with no failed execution.
+    pub seated: BTreeMap<CauseId, Vec<ReplicaId>>,
 }
 
 impl Driver {
@@ -97,6 +101,23 @@ impl Driver {
             prev_noticed: i.noticed,
             prev_standby: i.standby,
             prev_draining_since: i.draining_since,
+            // Every non-Serving current replica with a seat on the victim, whatever the
+            // seat's state (reserved, attached, loading, loaded or installed).
+            seated: {
+                let installed = self.rt.member_to_execs.get(&id);
+                self.rt
+                    .replicas
+                    .iter()
+                    .filter(|r| r.state != ReplicaState::Serving)
+                    .filter(|r| {
+                        r.slots.iter().any(|s| s.occupant == Some(id))
+                            || (r.state == ReplicaState::Orphaned && r.members.iter().any(|m| m.instance == id))
+                            || installed.is_some_and(|e| e.contains(&r.key()))
+                            || self.rt.reserved(id).iter().any(|m| m.execution == r.key())
+                    })
+                    .map(|r| r.key().replica)
+                    .collect()
+            },
         };
         if kind == PpPhysicalLossKind::ProviderKill {
             self.settle.lead_zero.insert(id, lead_zero);
@@ -229,6 +250,14 @@ impl Driver {
                 detect_delay(self.role_detect_s(role), vs.iter().map(|v| v.deferred))
             };
             let cause = self.loss.new_cause();
+            if losses.is_empty() {
+                let mut seated: Vec<ReplicaId> = vs.iter().flat_map(|v| v.seated.iter().copied()).collect();
+                seated.sort();
+                seated.dedup();
+                if !seated.is_empty() {
+                    self.settle.seated.insert(cause, seated);
+                }
+            }
             let now = self.now;
             let detect_at = now + delay;
             let hidden = detect_at > now;
@@ -439,13 +468,26 @@ impl Driver {
         };
         let mut out = Vec::new();
         if d.executions.is_empty() {
-            if let Some(cause) = cause_of(false) {
+            let Some(cause) = cause_of(false) else { return out };
+            // A lost seat of a stopped replica: one report per such replica (ReplicaId order)
+            // with it as the repair target; else a standby loss.
+            let targets: Vec<Option<ExecutionKey>> = match self.settle.seated.remove(&d.cause) {
+                Some(ids) => ids
+                    .into_iter()
+                    .map(|r| self.rt.replicas[r.0].key())
+                    .filter(|&k| self.rt.replicas[k.replica.0].state != ReplicaState::Serving)
+                    .map(Some)
+                    .collect(),
+                None => Vec::new(),
+            };
+            let targets = if targets.is_empty() { vec![None] } else { targets };
+            for (n, repair) in targets.into_iter().enumerate() {
                 out.push(ReplicaLost {
                     role: d.role,
                     failed_execution: None,
-                    expected_repair: None,
-                    cause,
-                    failures: lost_requests(self, &d.unattributed),
+                    expected_repair: repair,
+                    cause: cause.clone(),
+                    failures: if n == 0 { lost_requests(self, &d.unattributed) } else { Vec::new() },
                     lead_zero: d.lead_zero,
                     occurred_at: d.occurred_at,
                     detect_at: d.detect_at,

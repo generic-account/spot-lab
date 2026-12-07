@@ -295,7 +295,7 @@ fn stale_role_epoch_rejection_replans() {
     m.replicas = before;
     let v = m.replicas.get_mut(&r1).unwrap();
     v.key.generation += 1;
-    v.state = ReplicaState::Reconfiguring;
+    v.state = ReplicaState::Orphaned;
     v.workers.clear();
     for s in v.slots.iter_mut() {
         if matches!(s, SlotOccupancy::Attached(mm) if mm.instance == lost) {

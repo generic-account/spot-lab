@@ -61,8 +61,7 @@ pub mod record;
 
 #[cfg(test)]
 mod tests;
-// TODO(WP4 test port, C): gated until ported to the replica-keyed `RecoveryPolicy`.
-#[cfg(any())]
+#[cfg(test)]
 mod handoff_tests;
 
 use std::cmp::Ordering;
@@ -908,10 +907,22 @@ impl Driver {
         m(self.rt_next_external_excluding_starts());
         m(self.ext.keys().next().map(|k| k.0 .0));
         if self.gate_open() {
-            m(self.buf.next_due());
+            // A PP entry pool submits at the start fence (Phase 8): due work there is a start.
+            let due = self.buf.next_due();
+            m(if self.pp_entry() { due.filter(|&d| d > self.now) } else { due });
         }
         m(self.buf.next_timeout());
         t.map(|x| spotlab_core::max_time(x, self.now))
+    }
+
+    /// The entry pool is a PP role's: its pending requests submit in Phase 8.
+    fn pp_entry(&self) -> bool {
+        self.p.roles.iter().any(|role| role.il_pool == self.engine.entry_pool() && role.pp.is_some())
+    }
+
+    /// Buffered work a PP entry pool submits at the start fence now.
+    pub(super) fn pp_entry_submit_due(&self) -> bool {
+        self.pp_entry() && self.gate_open() && self.buf.next_due().is_some_and(|d| d <= self.now)
     }
 
     /// Whether a role's IL pool has a worker taking new work.
@@ -970,6 +981,8 @@ impl Driver {
     /// Runs to the stop condition (arch §6.2: max(t_end + refund horizon, resolution of all
     /// counted work), capped at `t_end + max_tail`).
     pub fn run(mut self) -> Result<RunOutput, String> {
+        // Livelock guard: external steps at one time without the clock advancing.
+        let (mut last_tx, mut same_t) = (f64::NEG_INFINITY, 0u64);
         loop {
             let t_ext = self.next_external();
             // PP starts are released by the external phase after tie-time
@@ -996,7 +1009,16 @@ impl Driver {
                 self.now = spotlab_core::max_time(self.now, o.time);
                 self.dispatch_engine(o)?;
             } else {
-                self.external_step(t_ext.expect("external time"))?;
+                let tx = t_ext.expect("external time");
+                if tx == last_tx {
+                    same_t += 1;
+                    if same_t > 100_000 {
+                        return Err(self.livelock_report(tx));
+                    }
+                } else {
+                    (last_tx, same_t) = (tx, 0);
+                }
+                self.external_step(tx)?;
             }
         }
         let sim_end = spotlab_core::max_time(self.now, self.tail_end());
@@ -1034,6 +1056,29 @@ impl Driver {
             self.rt_start_fence()?;
         }
         Ok(())
+    }
+
+    /// What keeps the run loop at `t` (the livelock guard's error).
+    fn livelock_report(&self, t: Time) -> String {
+        format!(
+            "driver livelock at t={t}: starts_due={} {} engine_pending_starts={} pp_entry_submit_due={} \
+             env={:?} source={:?} buf_due={:?} gate_open={} buf_timeout={:?} \
+             loss_due={:?} detected={} request_failures={} ext_head={:?} engine_next={:?}",
+            self.rt_starts_due(),
+            self.rt_debug_state(),
+            self.engine.has_pending_starts(),
+            self.pp_entry_submit_due(),
+            self.env.peek_time(),
+            self.source_peek(),
+            self.buf.next_due(),
+            self.gate_open(),
+            self.buf.next_timeout(),
+            self.loss_next_due(),
+            self.settle.detected.len(),
+            self.settle.request_failures.len(),
+            self.ext.first_key_value().map(|(k, _)| (k.0 .0, k.1)),
+            self.engine.next_queued_event_time(),
+        )
     }
 
     /// `Engine::step` with the external fence set first (spec §2(b) stepping rule 1).
@@ -2064,7 +2109,7 @@ impl Driver {
     /// Submits every pending request due by now, if the gate is open (lazily, at the current
     /// time; ties by (due, insertion)).
     fn flush_pending(&mut self) -> Result<(), String> {
-        if self.p.roles.iter().any(|role| role.il_pool == self.engine.entry_pool() && role.pp.is_some()) {
+        if self.pp_entry() {
             return Ok(());
         }
         self.submit_pending()

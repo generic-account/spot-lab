@@ -163,7 +163,9 @@ fn refusal_without_a_time_retries_after_the_default_delay() {
     let mut p = Drain::new(ReplaceAt::Kill);
     m.unavailable.insert(Market::Spot, f64::INFINITY);
     m.kill(&mut p, fleet[0].1, &[]);
-    assert_eq!(m.timers.iter().map(|t| t.0).collect::<Vec<_>>(), [60.0]);
+    // The applied plan leaves the slot vacant; the driver retries the launch itself.
+    assert!(m.timers.is_empty());
+    assert_eq!(m.driver_retries.iter().map(|t| t.0).collect::<Vec<_>>(), [60.0]);
     m.unavailable.clear();
     m.fire_timers(&mut p, 60.0);
     assert_eq!(m.launched().len(), 1);

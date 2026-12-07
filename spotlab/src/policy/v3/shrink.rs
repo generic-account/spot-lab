@@ -208,7 +208,7 @@ impl ShrinkRestart {
             return;
         }
         let track = self.tracks.entry(replica).or_default();
-        if view.state != ReplicaState::Reconfiguring || track.stopped != Some(view.key) {
+        if view.state != ReplicaState::Orphaned || track.stopped != Some(view.key) {
             return;
         }
         let occupants = occupants(&view);
@@ -337,7 +337,7 @@ impl ShrinkRestart {
         let have = match view.state {
             ReplicaState::Serving if view.layout == full => return,
             ReplicaState::Serving => view.members.iter().filter(|m| available(&*ctx, m.instance)).count(),
-            ReplicaState::Reconfiguring if stopped == Some(view.key) => {
+            ReplicaState::Orphaned if stopped == Some(view.key) => {
                 occupants(&view).iter().filter(|&&(_, id)| available(&*ctx, id)).count()
             }
             // A planned execution: a member's loss stops it and comes back through

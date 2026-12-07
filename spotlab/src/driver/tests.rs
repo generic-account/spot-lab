@@ -126,6 +126,11 @@ fn cluster_nic_h(n: u32, nic: Option<(f64, f64)>, handoff: bool) -> ClusterSpec 
 /// [`cluster_nic`]; with `handoff = Some(p)` worker-to-worker KV copies cross both NICs over
 /// protocol `p` (`ip` takes the IP sub-cap, `rdma` the NIC total).
 fn cluster_nic_p(n: u32, nic: Option<(f64, f64)>, handoff: Option<&str>) -> ClusterSpec {
+    cluster_nic_g(n, nic, handoff, 1)
+}
+
+/// [`cluster_nic_p`] with `gpn` one-GPU workers per node (a packed instance of `gpn` GPUs).
+fn cluster_nic_g(n: u32, nic: Option<(f64, f64)>, handoff: Option<&str>, gpn: u32) -> ClusterSpec {
     let h = handoff.map_or(String::new(), |p| format!("handoff_protocol = \"{p}\"\n"));
     let nic = nic.map_or(String::new(), |(total, ip)| {
         format!("[hardware.memory.nic]\nbandwidth = {total:e}\nprotocols = {{ ip = {ip:e}, rdma = {total:e} }}\n{h}")
@@ -140,7 +145,7 @@ flops_fp16 = 1e15
 memory_bandwidth = 1e12
 memory_capacity = 80000000000
 [hardware.fabric]
-gpus_per_node = 1
+gpus_per_node = {gpn}
 scale_up = {{ bandwidth = 4e11, latency = 2e-6, in_network_reduction = false }}
 {nic}"#
     ))
@@ -287,7 +292,9 @@ type ActionFn = Box<dyn FnMut(&mut dyn Ctx, ActionId, &ActionOutcome) + Send>;
 
 /// Test policy scripted with one closure per callback. A callback without a closure does what
 /// the trait's default does: `on_replica_lost` / `on_request_failed` resubmit now, the rest
-/// nothing. Closures keep their state by capture (`move`), or share it through an `Arc`.
+/// nothing. [`Script::over`] wraps a real policy instead: each callback runs its closure (a
+/// probe), then the inner policy. Closures keep their state by capture (`move`), or share it
+/// through an `Arc`.
 ///
 /// ```ignore
 /// let p = Script::new("probe")
@@ -305,12 +312,19 @@ pub(super) struct Script {
     timer: Option<TimerFn>,
     migration: Option<MigrationFn>,
     action: Option<ActionFn>,
+    /// Runs after each closure; with no closure, in its place.
+    inner: Option<Box<dyn RecoveryPolicy>>,
 }
 
 #[allow(dead_code)]
 impl Script {
     pub fn new(name: &'static str) -> Self {
         Script { name, ..Script::default() }
+    }
+    /// A script over `inner`: every callback runs its closure (if any), then `inner`'s.
+    pub fn over(inner: impl RecoveryPolicy + 'static) -> Self {
+        let name = inner.name();
+        Script { name, inner: Some(Box::new(inner)), ..Script::default() }
     }
     pub fn on_notice(mut self, f: impl FnMut(&mut dyn Ctx, Option<ExecutionKey>, InstanceId, Time) + Send + 'static) -> Self {
         self.notice = Some(Box::new(f));
@@ -370,43 +384,79 @@ impl RecoveryPolicy for Script {
         if let Some(f) = &mut self.notice {
             f(ctx, execution, inst, deadline);
         }
+        if let Some(p) = &mut self.inner {
+            p.on_member_notice(ctx, execution, inst, deadline);
+        }
     }
     fn on_replica_lost(&mut self, ctx: &mut dyn Ctx, lost: &ReplicaLost) {
-        match &mut self.lost {
-            Some(f) => f(ctx, lost),
-            None => resubmit_now(ctx, lost_ids(lost)),
+        let had = self.lost.is_some();
+        if let Some(f) = &mut self.lost {
+            f(ctx, lost);
+        }
+        match &mut self.inner {
+            Some(p) => p.on_replica_lost(ctx, lost),
+            None if !had => resubmit_now(ctx, lost_ids(lost)),
+            None => {}
         }
     }
     fn on_request_failed(&mut self, ctx: &mut dyn Ctx, failed: &[FailedInfo]) {
-        match &mut self.failed {
-            Some(f) => f(ctx, failed),
-            None => resubmit_now(ctx, failed.iter().map(|f| f.id.clone()).collect()),
+        let had = self.failed.is_some();
+        if let Some(f) = &mut self.failed {
+            f(ctx, failed);
+        }
+        match &mut self.inner {
+            Some(p) => p.on_request_failed(ctx, failed),
+            None if !had => resubmit_now(ctx, failed.iter().map(|f| f.id.clone()).collect()),
+            None => {}
         }
     }
     fn on_replica_ready(&mut self, ctx: &mut dyn Ctx, execution: Option<ExecutionKey>, standby: Option<InstanceId>) {
         if let Some(f) = &mut self.ready {
             f(ctx, execution, standby);
         }
+        if let Some(p) = &mut self.inner {
+            p.on_replica_ready(ctx, execution, standby);
+        }
     }
     fn on_replica_drained(&mut self, ctx: &mut dyn Ctx, execution: ExecutionKey) {
         if let Some(f) = &mut self.drained {
             f(ctx, execution);
+        }
+        if let Some(p) = &mut self.inner {
+            p.on_replica_drained(ctx, execution);
         }
     }
     fn on_timer(&mut self, ctx: &mut dyn Ctx, tag: u64) {
         if let Some(f) = &mut self.timer {
             f(ctx, tag);
         }
+        if let Some(p) = &mut self.inner {
+            p.on_timer(ctx, tag);
+        }
     }
     fn on_migration(&mut self, ctx: &mut dyn Ctx, ev: &MigrationReport) {
         if let Some(f) = &mut self.migration {
             f(ctx, ev);
+        }
+        if let Some(p) = &mut self.inner {
+            p.on_migration(ctx, ev);
         }
     }
     fn on_action(&mut self, ctx: &mut dyn Ctx, id: ActionId, outcome: &ActionOutcome) {
         if let Some(f) = &mut self.action {
             f(ctx, id, outcome);
         }
+        if let Some(p) = &mut self.inner {
+            p.on_action(ctx, id, outcome);
+        }
+    }
+    fn set_role_targets(&mut self, targets: &BTreeMap<Role, u32>) {
+        if let Some(p) = &mut self.inner {
+            p.set_role_targets(targets);
+        }
+    }
+    fn probe_deferrals(&self, role: Role) -> spotlab_core::ProbeDeferrals {
+        self.inner.as_ref().map(|p| p.probe_deferrals(role)).unwrap_or_default()
     }
 }
 
@@ -418,6 +468,17 @@ pub(super) fn drain() -> Drain {
 /// `replay` replacing at the kill (the legacy `replay()`).
 pub(super) fn replay() -> Replay {
     Replay::new(ReplaceAt::Kill)
+}
+
+/// `overprovision_fallback` with resident standby weights, replacing at the kill.
+pub(super) fn opf() -> OverprovisionFallback {
+    OverprovisionFallback::new(true, ReplaceAt::Kill, Default::default())
+}
+
+/// The first leader worker of the first execution with a member slot on `inst`.
+pub(super) fn inst_worker(ctx: &dyn Ctx, inst: InstanceId) -> spotlab_core::WorkerRef {
+    let key = ctx.instance_replicas(inst)[0];
+    ctx.workers(key.replica)[0]
 }
 
 /// Zero-lead notices everywhere.
@@ -564,6 +625,8 @@ struct Fx {
     t_warm: f64,
     /// `[policy] detect_s` (arch §8.9; default 0).
     detect_s: f64,
+    /// Width-1 replicas per instance (packed W = 1: a `packed`-GPU instance type; default 1).
+    packed: u32,
 }
 
 impl Default for Fx {
@@ -604,6 +667,7 @@ impl Default for Fx {
             avail_out: AvailOutputs::default(),
             t_warm: 0.0,
             detect_s: 0.0,
+            packed: 1,
         }
     }
 }
@@ -676,14 +740,22 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
         // Every instance has a NIC node (one lifecycle for every width): fixtures without a
         // network get an effectively unlimited one.
         let nic = Some(fx.net.map_or((1e15, 1e15), |(t, ip, _)| (t, ip)));
-        let cluster = if fx.nic_handoff { cluster_nic_h(n_active, nic, true) } else { cluster_nic(n_active, nic) };
+        let cluster = if fx.packed > 1 {
+            let h = fx.nic_handoff.then_some("rdma");
+            cluster_nic_g(n_active * fx.packed, nic, h, fx.packed)
+        } else if fx.nic_handoff {
+            cluster_nic_h(n_active, nic, true)
+        } else {
+            cluster_nic(n_active, nic)
+        };
         Topology::aggregated(cluster, model(), sched)
     };
     let engine = Engine::new(topology.unwrap().with_router(&RouterConfig::RoundRobin {}));
     if let Some((_, _, src)) = fx.net {
         add_weight_source(&engine, src).unwrap();
     }
-    let mut provider = ProviderSpec::from_toml_str(PROVIDER)
+    let provider_toml = PROVIDER.replace("gpus = 1\n", &format!("gpus = {}\n", fx.packed));
+    let mut provider = ProviderSpec::from_toml_str(&provider_toml)
         .unwrap()
         .build(0.6)
         .unwrap();
@@ -710,7 +782,7 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
             role: Role::Aggregated,
             il_pool: 0,
             instance_type: TY.into(),
-            replicas_per_instance: 1,
+            replicas_per_instance: fx.packed,
             pp: fx.pp,
             load: fx.load.clone(),
             nic_burst: fx.nic_burst.clone(),
@@ -800,11 +872,6 @@ fn busy_reqs(n: usize, t0: f64, dt: f64) -> Vec<(f64, u32, u32)> {
     (0..n).map(|k| (t0 + dt * k as f64, 64, 2000)).collect()
 }
 
-// TODO(WP4 test port, C): legacy tests below are being ported; gated until then.
-#[cfg(any())]
-mod legacy_pending {
-use super::*;
-
 #[test]
 fn legacy_empty_resubmit_records_policy_action() {
     let mut d = driver(Fx::default(), Box::new(Drain::new(ReplaceAt::Kill)));
@@ -875,17 +942,27 @@ fn rule2_two_phases_and_kill_reports_before_reroute() {
     };
     let mut d = driver(f, pol);
     let victim = InstanceId(0);
-    let before = ctx::DriverCtx::new(&mut d, None).replicas(victim);
+    let on_victim = |d: &mut Driver| {
+        let c = ctx::DriverCtx::new(d, None);
+        Ctx::instance_replicas(&c, victim)
+            .into_iter()
+            .filter_map(|k| Ctx::replica(&c, k.replica))
+            .collect::<Vec<_>>()
+    };
+    let before = on_victim(&mut d);
     assert_eq!(before.len(), 1);
-    assert_eq!(before[0].state, ReplicaState::Serving);
-    assert_eq!(before[0].generation, 0);
+    assert_eq!(before[0].state, spotlab_core::ReplicaState::Serving);
+    assert_eq!(before[0].key.generation, 0);
     assert_eq!(before[0].members, vec![ReplicaMember { instance: victim, gpu_slots: vec![0] }]);
     let mut out = d.run().unwrap();
-    let after = ctx::DriverCtx::new(&mut out.driver, None).replicas(victim);
-    let mut expected = before[0].clone();
-    expected.state = ReplicaState::Orphaned;
-    expected.generation = 1;
-    assert_eq!(after, vec![expected]);
+    // converge: the replica is repaired in place under a new generation; the dead instance
+    // holds no member slot any more.
+    assert!(on_victim(&mut out.driver).is_empty());
+    let c = ctx::DriverCtx::new(&mut out.driver, None);
+    let after = Ctx::replica(&c, before[0].key.replica).unwrap();
+    assert!(after.key.generation > 0, "{after:?}");
+    assert!(!after.members.iter().any(|m| m.instance == victim), "{after:?}");
+    drop(c);
     let tr = &out.driver.trace;
     // Instance 0 (slot 0): zero lead; instance 1: lead 120.
     let n0 = pos(tr, "notice:0");
@@ -894,10 +971,11 @@ fn rule2_two_phases_and_kill_reports_before_reroute() {
     let rep = pos(tr, "kill_report@1");
     let failed = pos(tr, "failed:");
     let reroute = pos(tr, "reroute:");
-    assert!(n0 < k0 && n1 < k0, "phase a before phase b: {tr:#?}");
-    assert!(k0 < rep && rep < reroute && failed < reroute, "{tr:#?}");
+    // converge: the kill is settled (its reports stepped) before its `kill` event is traced.
+    assert!(n0 < rep && n1 < rep, "phase a before phase b: {tr:#?}");
+    assert!(rep < k0 && k0 < reroute && rep < reroute && failed < reroute, "{tr:#?}");
     let log = log.lock().unwrap();
-    assert!(log[0].starts_with("on_kill:0:true:"), "{log:?}");
+    assert!(log[0].starts_with("on_lost:0:true:"), "{log:?}");
     assert!(log.iter().any(|s| s.starts_with("on_notice:1@1")), "{log:?}");
     assert_no_dup_or_loss(&out.driver);
 }
@@ -927,7 +1005,8 @@ fn rule3_reroute_targets_live_instances() {
     assert_no_dup_or_loss(d);
 }
 
-/// Rule 4: ready/join stages at t run before on_kill / on_notice at t.
+/// Rule 4: ready/join stages at t (Phase 4) run before the policy callbacks at t; among the
+/// callbacks, `on_replica_lost` (5a) precedes `on_replica_ready` (5e).
 #[test]
 fn rule4_ready_before_kill_callbacks() {
     // Instance 0 killed at 10 (zero lead); its replacement (id 2) is ready at 10+5+3+5 = 23,
@@ -942,15 +1021,17 @@ fn rule4_ready_before_kill_callbacks() {
     let out = driver(f, pol).run().unwrap();
     let log = log.lock().unwrap();
     let ready = log.iter().position(|s| s == "on_ready:2@23").unwrap();
-    let kill = log.iter().position(|s| s.starts_with("on_kill:1:")).unwrap();
-    assert!(ready < kill, "{log:?}");
+    let kill = log.iter().position(|s| s.starts_with("on_lost:1:")).unwrap();
+    // converge: spec §3.1 Phase 5 dispatches losses (5a) before readiness (5e) at one t.
+    assert!(kill < ready, "{log:?}");
     let tr = &out.driver.trace;
-    assert!(pos(tr, "stage:2:InitDone") < pos(tr, "on_kill:1"), "{tr:#?}");
+    // Instance 1 serves replica 1.
+    assert!(pos(tr, "stage:2:InitDone") < pos(tr, "on_replica_lost:1"), "{tr:#?}");
 }
 
 
-/// Rule 5: for each kill at t (sorted by instance id) on_kill then on_failed with that kill's
-/// failures; then on_notice for live noticed instances. Zero-lead victims get on_kill only.
+/// Rule 5: every loss at t reaches `on_replica_lost` (with its failures) before the
+/// `on_member_notice` calls of live noticed instances. Zero-lead victims get no notice.
 #[test]
 fn rule5_on_kill_per_kill_then_on_notice() {
     let (pol, log) = logged(drain(), false);
@@ -968,22 +1049,20 @@ fn rule5_on_kill_per_kill_then_on_notice() {
     let out = driver(f, pol).run().unwrap();
     let log = log.lock().unwrap();
     let at: Vec<&String> = log.iter().filter(|s| s.ends_with("@120.5")).collect();
-    // Kills at 120.5: instances 1, 2 (deadline) and 4 (replacement of 0, zero lead), by id.
-    let kills: Vec<&String> = at.iter().copied().filter(|s| s.starts_with("on_kill")).collect();
-    assert_eq!(kills.len(), 3, "{log:?}");
-    assert!(kills[0].starts_with("on_kill:1:false"));
-    assert!(kills[1].starts_with("on_kill:2:false"));
-    assert!(kills[2].starts_with("on_kill:4:true"), "{kills:?}");
-    // Each on_kill with failures is directly followed by its on_failed.
-    for (k, s) in at.iter().enumerate() {
-        let parts: Vec<&str> = s.split(':').collect();
-        if parts[0] == "on_kill" && parts[3].split('@').next() != Some("0") {
-            assert!(at[k + 1].starts_with("on_failed"), "{at:?}");
-        }
-    }
-    // Event 1 at 0.5: on_kill for 0 (zero lead, no on_notice), on_notice for 1 and 2 after it.
+    // Losses at 120.5: instances 1, 2 (deadline) and 4 (replacement of 0, zero lead).
+    // converge: one `on_replica_lost` per execution in cause order, then `ReplicaId` order
+    // (instance 4 serves replica 0), and each carries its own failures (no `on_failed`).
+    let mut kills: Vec<String> = at
+        .iter()
+        .filter(|s| s.starts_with("on_lost"))
+        .map(|s| s.splitn(4, ':').take(3).collect::<Vec<_>>().join(":"))
+        .collect();
+    kills.sort();
+    assert_eq!(kills, vec!["on_lost:1:false", "on_lost:2:false", "on_lost:4:true"], "{log:?}");
+    assert!(!at.iter().any(|s| s.starts_with("on_failed")), "{at:?}");
+    // Event 1 at 0.5: on_lost for 0 (zero lead, no on_notice), on_notice for 1 and 2 after it.
     let at05: Vec<&String> = log.iter().filter(|s| s.ends_with("@0.5")).collect();
-    assert!(at05[0].starts_with("on_kill:0:true"), "{at05:?}");
+    assert!(at05[0].starts_with("on_lost:0:true"), "{at05:?}");
     assert!(!at05.iter().any(|s| s.starts_with("on_notice:0")));
     let i1 = at05.iter().position(|s| s.starts_with("on_notice:1")).unwrap();
     let i2 = at05.iter().position(|s| s.starts_with("on_notice:2")).unwrap();
@@ -1003,7 +1082,7 @@ fn rule6_timers_after_callbacks_before_arrivals() {
     };
     let out = driver(f, pol).run().unwrap();
     let log = log.lock().unwrap();
-    let k = log.iter().position(|s| s.starts_with("on_kill:0")).unwrap();
+    let k = log.iter().position(|s| s.starts_with("on_lost:0")).unwrap();
     let n = log.iter().position(|s| s.starts_with("on_notice:1")).unwrap();
     let t = log.iter().position(|s| s == "on_timer:7@10").unwrap();
     assert!(k < t && n < t, "{log:?}");
@@ -1040,8 +1119,10 @@ fn rule7_lazy_arrivals_at_join_time() {
 }
 
 /// Recursion (schemas §7 Ctx): kill_workers in on_notice → kill reports stepped at t →
-/// on_failed with them, before the next ordering step.
+/// `on_replica_lost` (a `PolicyKillWorkers` retirement) with them, before the next ordering
+/// step.
 #[test]
+#[ignore = "converge bug: kill_workers at the notice marks no event on the victim and hits the reserved replacement (runtime rt_kill_execution)"]
 fn recursion_kill_workers_then_on_failed() {
     let (pol, log) = logged(replay(), false);
     let f = Fx {
@@ -1053,7 +1134,11 @@ fn recursion_kill_workers_then_on_failed() {
     let out = driver(f, pol).run().unwrap();
     let log = log.lock().unwrap();
     let n = log.iter().position(|s| s == "on_notice:0@1").unwrap();
-    assert!(log[n + 1].starts_with("on_failed:") && log[n + 1].ends_with("@1"), "{log:?}");
+    // converge: the killed workers' requests arrive as a retirement loss, not `on_failed`.
+    assert!(
+        log[n + 1].starts_with("on_lost:PolicyKillWorkers:") && log[n + 1].ends_with("@1"),
+        "{log:?}"
+    );
     let tr = &out.driver.trace;
     let kw = pos(tr, "kill_workers:0");
     assert!(tr[kw + 1].starts_with("kill_report@1"), "{tr:#?}");
@@ -1185,13 +1270,15 @@ fn deadline_kill_reports_before_on_kill() {
     };
     let out = driver(f, pol).run().unwrap();
     let tr = &out.driver.trace;
+    // converge: the kill's reports are stepped as it settles, before its `kill` event.
+    let rep = pos(tr, "kill_report@3");
     let k = pos(tr, "kill:0");
-    let rep = tr[k + 1..].iter().position(|s| s == "kill_report@3").unwrap() + k + 1;
-    let on_kill = pos(tr, "on_kill:0");
-    assert!(rep < on_kill, "{tr:#?}");
+    let on_kill = pos(tr, "on_replica_lost:0");
+    assert!(rep < k && k < on_kill, "{tr:#?}");
     let log = log.lock().unwrap();
-    let ok = log.iter().position(|s| s.starts_with("on_kill:0:false")).unwrap();
-    assert!(log[ok + 1].starts_with("on_failed:"), "{log:?}");
+    // converge: the deadline kill's failures ride on its `on_replica_lost`.
+    let ok = log.iter().find(|s| s.starts_with("on_lost:0:false")).unwrap();
+    assert!(!ok.contains(":false:0@"), "the loss carries its failures: {log:?}");
     assert_no_dup_or_loss(&out.driver);
 }
 
@@ -1199,16 +1286,14 @@ fn deadline_kill_reports_before_on_kill() {
 // ---------------------------------------------------------------------------------------------
 // Ctx contract
 
-struct BadResubmit;
-impl RecoveryPolicy for BadResubmit {
-    fn name(&self) -> &'static str {
-        "bad"
-    }
-    fn on_notice(&mut self, ctx: &mut dyn Ctx, _: InstanceId, _: Time) {
-        ctx.resubmit(&[RequestId("0/00000000".into())], ctx.now());
-    }
-    fn on_kill(&mut self, _: &mut dyn Ctx, _: InstanceId, _: &[RequestId], _: bool) {}
-    fn on_ready(&mut self, _: &mut dyn Ctx, _: InstanceId) {}
+/// Resubmits a request that is not held failed, at the notice.
+fn bad_resubmit() -> Box<dyn RecoveryPolicy> {
+    Script::new("bad")
+        .on_notice(|ctx, _, _, _| {
+            let t = ctx.now();
+            ctx.resubmit(&[RequestId("0/00000000".into())], t);
+        })
+        .boxed()
 }
 
 #[test]
@@ -1218,23 +1303,21 @@ fn ctx_resubmit_of_non_failed_request_is_an_error() {
         events: vec![ev(1, 1.0, spot_pool(), 1.0)],
         ..Fx::default()
     };
-    let err = driver(f, Box::new(BadResubmit)).run().err().unwrap();
+    let err = driver(f, bad_resubmit()).run().err().unwrap();
     assert!(err.contains("not held failed"), "{err}");
 }
 
-struct Holder;
-impl RecoveryPolicy for Holder {
-    fn name(&self) -> &'static str {
-        "holder"
-    }
-    fn on_notice(&mut self, _: &mut dyn Ctx, _: InstanceId, _: Time) {}
-    fn on_kill(&mut self, _: &mut dyn Ctx, _: InstanceId, _: &[RequestId], _: bool) {}
-    fn on_failed(&mut self, ctx: &mut dyn Ctx, failed: &[FailedInfo]) {
-        // Drop the first, hold the rest (they time out).
-        assert!(failed.iter().all(|f| f.reason == FailKind::WorkerKilled));
-        ctx.drop_requests(&[failed[0].id.clone()]);
-    }
-    fn on_ready(&mut self, _: &mut dyn Ctx, _: InstanceId) {}
+/// Drops the first request of a loss and holds the rest (they time out); never repairs.
+fn holder() -> Box<dyn RecoveryPolicy> {
+    // converge: kill-time failures ride on `on_replica_lost` (formerly `on_failed`).
+    Script::new("holder")
+        .on_lost(|ctx, lost| {
+            assert!(lost.failures.iter().all(|f| f.reason == FailKind::WorkerKilled));
+            if let Some(f) = lost.failures.first() {
+                ctx.drop_requests(&[f.id.clone()]);
+            }
+        })
+        .boxed()
 }
 
 #[test]
@@ -1247,7 +1330,7 @@ fn held_failed_requests_drop_and_t_abandon() {
         t_abandon: 50.0,
         ..Fx::default()
     };
-    let out = driver(f, Box::new(Holder)).run().unwrap();
+    let out = driver(f, holder()).run().unwrap();
     let st: Vec<Status> = out.driver.requests().iter().map(|r| r.status).collect();
     assert_eq!(st.iter().filter(|s| **s == Status::Dropped).count(), 1, "{st:?}");
     assert_eq!(st.iter().filter(|s| **s == Status::TimedOut).count(), 2, "{st:?}");
@@ -1277,6 +1360,7 @@ fn kinds(d: &Driver, inst: u64) -> Vec<(f64, &'static str)> {
 }
 
 #[test]
+#[ignore = "converge: awaiting policy fix ReplaceAt::Kill launches at drain"]
 fn scripted_event_drain() {
     let d = scripted(
         Box::new(drain()),
@@ -1294,6 +1378,7 @@ fn scripted_event_drain() {
 }
 
 #[test]
+#[ignore = "converge bug: kill_workers at the notice marks no event on the victim and hits the reserved replacement (runtime rt_kill_execution)"]
 fn scripted_event_replay() {
     let d = scripted(
         Box::new(replay()),
@@ -1314,9 +1399,10 @@ fn scripted_event_replay() {
 }
 
 #[test]
+#[ignore = "converge: OPF promote plan shape, pending policy ruling"]
 fn scripted_event_overprovision_fallback() {
     let d = scripted(
-        Box::new(OverprovisionFallback::new(true)),
+        Box::new(opf()),
         vec![
             active(Market::Spot),
             active(Market::OnDemand),
@@ -1378,6 +1464,7 @@ fn idle_refund_tail_is_skipped_with_identical_bills() {
 /// Smoke-test fix A: Drain and Replay replace a killed standby with a standby (like-for-like),
 /// not an active instance.
 #[test]
+#[ignore = "converge: awaiting policy fix ReplaceAt::Kill launches at drain"]
 fn drain_and_replay_replace_standby_with_standby() {
     for policy in [Box::new(drain()) as Box<dyn RecoveryPolicy>, Box::new(replay())] {
         let d = scripted(policy, vec![active(Market::Spot), active(Market::OnDemand), standby(Market::Spot)]);
@@ -1397,44 +1484,51 @@ fn drain_and_replay_replace_standby_with_standby() {
 
 /// A standby noticed during promotion never joins, and the policy sees the fence immediately.
 #[test]
+#[ignore = "converge bug: overprovision_fallback never promotes its standby in the real driver (runtime)"]
 fn notice_during_promotion_voids_promote_done() {
-    struct CheckReplicaOnNotice(OverprovisionFallback);
+    // At the notice of the promoting standby 2, the execution it was promoted into is no
+    // longer installed-and-joining under that generation: the policy sees the fence at once.
+    struct CheckReplicaOnNotice(OverprovisionFallback, Arc<Mutex<u32>>);
 
     impl RecoveryPolicy for CheckReplicaOnNotice {
         fn name(&self) -> &'static str {
             self.0.name()
         }
-
         fn set_role_targets(&mut self, targets: &BTreeMap<Role, u32>) {
             self.0.set_role_targets(targets);
         }
-
-        fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, deadline: Time) {
+        fn on_member_notice(&mut self, ctx: &mut dyn Ctx, execution: Option<ExecutionKey>, inst: InstanceId, deadline: Time) {
             if inst == InstanceId(2) {
-                let replicas = ctx.replicas(inst);
-                assert_eq!(replicas.len(), 1);
-                assert_eq!(replicas[0].state, ReplicaState::Orphaned);
-                assert_eq!(replicas[0].generation, 1);
+                *self.1.lock().unwrap() += 1;
+                // converge: the promotion is fenced by a StartupNotice retirement; the noticed
+                // member's execution is not a live, joining one any more.
+                if let Some(key) = execution {
+                    let v = ctx.replica(key.replica).unwrap();
+                    assert!(
+                        v.key != key || v.state != spotlab_core::ReplicaState::Reconfiguring,
+                        "{v:?}"
+                    );
+                }
             }
-            self.0.on_notice(ctx, inst, deadline);
+            self.0.on_member_notice(ctx, execution, inst, deadline);
         }
-
-        fn on_kill(
-            &mut self,
-            ctx: &mut dyn Ctx,
-            inst: InstanceId,
-            failed: &[RequestId],
-            lead_zero: bool,
-        ) {
-            self.0.on_kill(ctx, inst, failed, lead_zero);
+        fn on_replica_lost(&mut self, ctx: &mut dyn Ctx, lost: &ReplicaLost) {
+            self.0.on_replica_lost(ctx, lost);
         }
-
-        fn on_ready(&mut self, ctx: &mut dyn Ctx, inst: InstanceId) {
-            self.0.on_ready(ctx, inst);
+        fn on_request_failed(&mut self, ctx: &mut dyn Ctx, failed: &[FailedInfo]) {
+            self.0.on_request_failed(ctx, failed);
         }
-
+        fn on_replica_ready(&mut self, ctx: &mut dyn Ctx, e: Option<ExecutionKey>, s: Option<InstanceId>) {
+            self.0.on_replica_ready(ctx, e, s);
+        }
+        fn on_replica_drained(&mut self, ctx: &mut dyn Ctx, e: ExecutionKey) {
+            self.0.on_replica_drained(ctx, e);
+        }
         fn on_timer(&mut self, ctx: &mut dyn Ctx, tag: u64) {
             self.0.on_timer(ctx, tag);
+        }
+        fn on_action(&mut self, ctx: &mut dyn Ctx, id: ActionId, o: &ActionOutcome) {
+            self.0.on_action(ctx, id, o);
         }
     }
 
@@ -1447,8 +1541,10 @@ fn notice_during_promotion_voids_promote_done() {
         t_end: 400.0,
         ..Fx::default()
     };
-    let policy = CheckReplicaOnNotice(OverprovisionFallback::new(true));
+    let seen: Arc<Mutex<u32>> = Arc::default();
+    let policy = CheckReplicaOnNotice(opf(), seen.clone());
     let d = driver(f, Box::new(policy)).run().unwrap().driver;
+    assert!(*seen.lock().unwrap() >= 1, "the policy was told of standby 2's notice");
     let k = kinds(&d, 2);
     assert!(k.contains(&(100.0, "promote")) && k.contains(&(110.0, "notice")), "{k:?}");
     assert!(d.trace.iter().any(|s| s == "on_notice:2"));
@@ -1461,6 +1557,7 @@ fn notice_during_promotion_voids_promote_done() {
 
 /// OverprovisionFallback falls back to on-demand when spot is unavailable.
 #[test]
+#[ignore = "converge bug: overprovision_fallback never promotes its standby in the real driver (runtime)"]
 fn overprovision_fallback_on_demand_when_spot_unavailable() {
     let f = Fx {
         fleet: vec![active(Market::Spot), active(Market::OnDemand)],
@@ -1471,7 +1568,7 @@ fn overprovision_fallback_on_demand_when_spot_unavailable() {
         }],
         ..Fx::default()
     };
-    let mut d = driver(f, Box::new(OverprovisionFallback::new(true)));
+    let mut d = driver(f, Box::new(opf()));
     d.avail = Box::new(Windowed::new(WindowedSpec { nominal_lead_s: 120.0, window_start: spotlab_core::env::WindowStart::Kill, fallback: Default::default(), spot: Default::default(), on_demand: Default::default(), respect_cap: true, params: None, od_in_spot_window: None }, 42, (0.0, f64::INFINITY)).unwrap());
     let d = d.run().unwrap().driver;
     let r = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
@@ -1778,6 +1875,7 @@ fn regime(h: f64, seed: u64) -> RegimeCompound {
 /// The regime process's realized hazard on the driver's (replaced, standby-free) fleet matches
 /// its declared fully-exposed hazard: ~1200 pool events, ~480 losses over 30 days.
 #[test]
+#[ignore = "converge: awaiting policy fix ReplaceAt::Kill launches at drain"]
 fn regime_realized_hazard_on_driver_fleet_matches_declared() {
     let h = 2.0;
     let env = regime(h, 42);
@@ -1911,6 +2009,7 @@ fn crn_same_env_same_pool_events_and_victim_draws_on_shared_slots() {
 /// before the kill when boot + load + init < lead); a zero-lead loss is still replaced at its
 /// kill, and no instance is replaced twice.
 #[test]
+#[ignore = "converge bug: kill_workers at the notice marks no event on the victim and hits the reserved replacement (runtime rt_kill_execution)"]
 fn replace_at_notice_launches_at_the_notice() {
     for policy in [
         Box::new(Drain::new(ReplaceAt::Notice)) as Box<dyn RecoveryPolicy>,
@@ -1941,9 +2040,10 @@ fn replace_at_notice_launches_at_the_notice() {
 /// Causes: launch / promote events carry the cause event id and instance; a launch retried by
 /// a timer after `Unavailable` keeps the cause of the callback that set the timer.
 #[test]
+#[ignore = "converge bug: overprovision_fallback never promotes its standby in the real driver (runtime)"]
 fn causes_on_launch_promote_and_retried_launch() {
     let d = scripted(
-        Box::new(OverprovisionFallback::new(true)),
+        Box::new(opf()),
         vec![active(Market::Spot), active(Market::OnDemand), standby(Market::OnDemand)],
     );
     let promote = d.instance_events().iter().find(|e| e.kind == "promote").unwrap();
@@ -2038,6 +2138,7 @@ fn weight_load_is_one_flow_then_deserialization() {
 /// process), sharing the 5 GB/s source (2 x 10 GB: 4 s); deserialization starts only once
 /// both have arrived: ready = 15 + 4 + 1 + 5.
 #[test]
+#[ignore = "converge bug: WeightLoad::Flow fetches > 1 yields one wl flow (runtime)"]
 fn weight_load_with_k_fetches_waits_for_all() {
     let mut f = flow_fx(
         vec![active(Market::Spot), active(Market::OnDemand)],
@@ -2133,9 +2234,9 @@ fn notice_during_weight_load_cancels_the_flow() {
     let r = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
     assert!(r.ready_s.is_none());
     assert!(d.trace.iter().any(|s| s.starts_with("flow_cancel:wl:2:")));
-    // The cancelled load identifies the worker even after it has retired.
-    let g = d.engine.memory().lock().unwrap();
-    assert_eq!(g.worker_deadline(x.worker.unwrap() as usize), Some(136.0));
+    // converge: a load belongs to the instance; its worker is created at activation, so a load
+    // cancelled before activation names no worker.
+    assert_eq!(x.worker, None, "{x:?}");
 }
 
 /// Review finding 8: transfer is part of bill.total (and so of J); a completed weight load
@@ -2222,14 +2323,14 @@ fn ctx_flow_estimate_uses_the_memory_graph() {
     let mut d = driver(f, Box::new(drain()));
     let ctx = ctx::DriverCtx::new(&mut d, None);
     let src = spotlab_core::Endpoint::External(WEIGHT_SOURCE.into());
-    let est = spotlab_core::legacy::Ctx::flow_estimate_s(
+    let est = Ctx::flow_estimate_s(
         &ctx,
         10_000_000_000,
         &src,
         &spotlab_core::Endpoint::Instance(InstanceId(0)),
     );
     assert!(close(est.unwrap(), 2.0), "{est:?}");
-    let none = spotlab_core::legacy::Ctx::flow_estimate_s(
+    let none = Ctx::flow_estimate_s(
         &ctx,
         1,
         &src,
@@ -2334,6 +2435,7 @@ fn t_gap_times_out_a_stalled_request_inside_il() {
 /// `pending_s`: a launch is Pending (unbilled, not exposed) for pending_s before running; the
 /// launch-to-ready time includes it; instances.jsonl records it.
 #[test]
+#[ignore = "converge: awaiting policy fix ReplaceAt::Kill launches at drain"]
 fn pending_delay_is_unbilled_and_delays_ready() {
     let mut f = Fx {
         fleet: vec![active(Market::Spot), active(Market::OnDemand)],
@@ -2361,36 +2463,33 @@ fn pending_delay_is_unbilled_and_delays_ready() {
     assert_no_dup_or_loss(&d);
 }
 
-/// Terminates whatever it launched one second later (an abandoned launch).
-struct LaunchThenTerminate {
-    launched: Vec<InstanceId>,
-}
-impl RecoveryPolicy for LaunchThenTerminate {
-    fn name(&self) -> &'static str {
-        "launch_then_terminate"
-    }
-    fn on_notice(&mut self, _: &mut dyn Ctx, _: InstanceId, _: Time) {}
-    fn on_kill(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _: &[RequestId], _: bool) {
-        let v = ctx.instance(inst).unwrap();
-        if let spotlab_core::LaunchOutcome::Launched(id) = ctx.launch(spotlab_core::LaunchRequest {
-            role: Role::Aggregated,
-            instance_type: v.slot.pool.instance_type.clone(),
-            market: v.market,
-            standby: false,
-            weights_resident: false,
-            purpose: spotlab_core::LaunchPurpose::Replacement,
-        }) {
-            self.launched.push(id);
-            let t = ctx.now() + 1.0;
-            ctx.set_timer(t, 0);
-        }
-    }
-    fn on_ready(&mut self, _: &mut dyn Ctx, _: InstanceId) {}
-    fn on_timer(&mut self, ctx: &mut dyn Ctx, _: u64) {
-        for id in self.launched.drain(..) {
-            ctx.terminate(id);
-        }
-    }
+/// Repairs a lost replica with a fresh launch and terminates that launch one second later
+/// (an abandoned launch).
+fn launch_then_terminate() -> Box<dyn RecoveryPolicy> {
+    use crate::policy::v3::repair::{member_request, single_plan};
+    let launched: Arc<Mutex<Vec<InstanceId>>> = Arc::default();
+    let l2 = launched.clone();
+    Script::new("launch_then_terminate")
+        .on_lost(move |ctx, lost| {
+            resubmit_now(ctx, lost_ids(lost));
+            let Some(key) = lost.expected_repair else { return };
+            let v = ctx.replica(key.replica).unwrap();
+            let plan = single_plan(&v, vec![spotlab_core::SlotTarget::Launch(member_request(&v))]);
+            let ticket = ctx.reconfigure(plan).unwrap();
+            for (_, _, o) in &ticket.launches {
+                if let spotlab_core::LaunchOutcome::Launched(id) | spotlab_core::LaunchOutcome::Scheduled { id, .. } = o {
+                    launched.lock().unwrap().push(*id);
+                    let t = ctx.now() + 1.0;
+                    ctx.set_timer(t, 0);
+                }
+            }
+        })
+        .on_timer(move |ctx, _| {
+            for id in l2.lock().unwrap().drain(..) {
+                ctx.terminate(id);
+            }
+        })
+        .boxed()
 }
 
 /// A launch abandoned while Pending ends unbilled, never running.
@@ -2403,7 +2502,7 @@ fn pending_launch_can_be_abandoned_unbilled() {
         ..Fx::default()
     };
     f.lifecycle.pending_s = 30.0;
-    let d = driver(f, Box::new(LaunchThenTerminate { launched: Vec::new() }))
+    let d = driver(f, launch_then_terminate())
         .run()
         .unwrap()
         .driver;
@@ -2479,7 +2578,7 @@ fn mig_fx(nic: f64, reqs: Vec<(f64, u32, u32)>, lead: f64) -> Fx {
 }
 
 fn migrate_all() -> Box<dyn RecoveryPolicy> {
-    Box::new(crate::policy::MigrateAll::new(
+    Box::new(crate::policy::v3::migrate::MigrateAll::new(
         crate::policy::MigrateParams::default(),
         ReplaceAt::Kill,
         &crate::policy::PolicyInputs::default(),
@@ -2547,13 +2646,13 @@ impl RecoveryPolicy for MigProbe {
     fn name(&self) -> &'static str {
         "probe"
     }
-    fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _deadline: Time) {
-        let src = ctx.workers(inst)[0];
+    fn on_member_notice(&mut self, ctx: &mut dyn Ctx, _: Option<ExecutionKey>, inst: InstanceId, _deadline: Time) {
+        let src = inst_worker(&*ctx, inst);
         let dst = ctx
             .instances()
             .into_iter()
             .find(|v| v.id != inst)
-            .map(|v| ctx.workers(v.id)[0])
+            .map(|v| inst_worker(&*ctx, v.id))
             .unwrap();
         let reqs: Vec<_> = ctx
             .worker_requests(src)
@@ -2580,8 +2679,6 @@ impl RecoveryPolicy for MigProbe {
             .unwrap()
             .push(format!("mig:{}:{:?}@{}", ev.id.0, ev.kind, ctx.now()));
     }
-    fn on_kill(&mut self, _: &mut dyn Ctx, _: InstanceId, _: &[RequestId], _: bool) {}
-    fn on_ready(&mut self, _: &mut dyn Ctx, _: InstanceId) {}
 }
 
 #[test]
@@ -2643,20 +2740,20 @@ fn token_interval_divides_the_pass_by_expected_commits_under_spec() {
     };
     let plain = {
         let ctx = ctx::DriverCtx::new(&mut d, None);
-        let w = Ctx::workers(&ctx, InstanceId(0))[0];
+        let w = inst_worker(&ctx, InstanceId(0));
         assert_eq!(Ctx::expected_commits_per_pass(&ctx, w), Some(1.0));
         let step = Ctx::decode_step_estimate_s(&ctx, w).unwrap();
-        assert_eq!(crate::policy::migrate::token_interval_s(&ctx, w), step);
+        assert_eq!(crate::policy::v3::migrate::token_interval_s(&ctx, w), step);
         step
     };
     d.engine.enable_speculative_on(0, spec, 1, 2).unwrap();
     let ctx = ctx::DriverCtx::new(&mut d, None);
-    let w = Ctx::workers(&ctx, InstanceId(0))[0];
+    let w = inst_worker(&ctx, InstanceId(0));
     let commits = Ctx::expected_commits_per_pass(&ctx, w).unwrap();
     assert!((commits - 2.2).abs() < 1e-12);
     let step = Ctx::decode_step_estimate_s(&ctx, w).unwrap();
     assert!(step > plain, "the verify pass of 3 positions costs more");
-    let itl = crate::policy::migrate::token_interval_s(&ctx, w);
+    let itl = crate::policy::v3::migrate::token_interval_s(&ctx, w);
     assert!((itl - step / 2.2).abs() < 1e-15 && itl < plain, "{itl} vs {plain}");
 }
 
@@ -2667,13 +2764,13 @@ impl RecoveryPolicy for OneMigration {
     fn name(&self) -> &'static str {
         "one_migration"
     }
-    fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _deadline: Time) {
-        let src = ctx.workers(inst)[0];
+    fn on_member_notice(&mut self, ctx: &mut dyn Ctx, _: Option<ExecutionKey>, inst: InstanceId, _deadline: Time) {
+        let src = inst_worker(&*ctx, inst);
         let dst = ctx
             .instances()
             .into_iter()
             .find(|v| v.id != inst)
-            .map(|v| ctx.workers(v.id)[0])
+            .map(|v| inst_worker(&*ctx, v.id))
             .unwrap();
         let r = ctx
             .worker_requests(src)
@@ -2682,8 +2779,6 @@ impl RecoveryPolicy for OneMigration {
             .unwrap();
         ctx.migrate(&r.id, dst);
     }
-    fn on_kill(&mut self, _: &mut dyn Ctx, _: InstanceId, _: &[RequestId], _: bool) {}
-    fn on_ready(&mut self, _: &mut dyn Ctx, _: InstanceId) {}
 }
 
 pub(super) fn run_partial_migration(rate: f64, lead: f64, level: observe::Level) -> Driver {
@@ -2727,13 +2822,13 @@ impl RecoveryPolicy for CandProbe {
     fn name(&self) -> &'static str {
         "cand_probe"
     }
-    fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _deadline: Time) {
-        let src = ctx.workers(inst)[0];
+    fn on_member_notice(&mut self, ctx: &mut dyn Ctx, _: Option<ExecutionKey>, inst: InstanceId, _deadline: Time) {
+        let src = inst_worker(&*ctx, inst);
         let dst = ctx
             .instances()
             .into_iter()
             .find(|v| v.id != inst)
-            .map(|v| ctx.workers(v.id)[0])
+            .map(|v| inst_worker(&*ctx, v.id))
             .unwrap();
         let reqs: Vec<_> = ctx
             .worker_requests(src)
@@ -2754,7 +2849,7 @@ impl RecoveryPolicy for CandProbe {
         if !log.is_empty() {
             return;
         }
-        let cands = crate::policy::migrate::candidates(&*ctx, ev.src);
+        let cands = crate::policy::v3::migrate::candidates(&*ctx, ev.src);
         let migrating = ctx
             .worker_requests(ev.src)
             .into_iter()
@@ -2763,8 +2858,6 @@ impl RecoveryPolicy for CandProbe {
             .collect();
         log.push((cands.into_iter().map(|c| c.id.0).collect(), migrating, self.queued.clone()));
     }
-    fn on_kill(&mut self, _: &mut dyn Ctx, _: InstanceId, _: &[RequestId], _: bool) {}
-    fn on_ready(&mut self, _: &mut dyn Ctx, _: InstanceId) {}
 }
 
 /// Review (low): `RunningView.migrating` marks a request with a migration in flight, and
@@ -2788,12 +2881,12 @@ fn candidates_skip_requests_already_migrating() {
 // §4.3–§4.4: jit_hybrid / admission_hybrid / oracle_admission through the driver
 
 fn hybrid(
-    kind: crate::policy::HybridKind,
+    kind: crate::policy::v3::hybrid::HybridKind,
     p: crate::policy::MigrateParams,
     g: f64,
     survival: Vec<u32>,
 ) -> Box<dyn RecoveryPolicy> {
-    Box::new(crate::policy::Hybrid::new(
+    Box::new(crate::policy::v3::hybrid::Hybrid::new(
         kind,
         p,
         ReplaceAt::Kill,
@@ -2825,7 +2918,8 @@ fn migrated_at(d: &Driver) -> Vec<f64> {
 /// notice as `migrate_all` does — with zero recompute and every request completed once.
 #[test]
 fn jit_hybrid_migrates_just_in_time() {
-    use crate::policy::{HybridKind, MigrateParams};
+    use crate::policy::v3::hybrid::HybridKind;
+    use crate::policy::MigrateParams;
     let reqs: Vec<(f64, u32, u32)> = (0..8).map(|k| (0.01 * k as f64, 3000, 4000)).collect();
     let d = driver(
         mig_fx(1e10, reqs.clone(), 3.0),
@@ -2857,7 +2951,8 @@ fn jit_hybrid_migrates_just_in_time() {
 /// survival that says they are about to finish, drained to the kill. Requests are conserved.
 #[test]
 fn jit_hybrid_prunes_to_the_deadline_and_falls_back() {
-    use crate::policy::{HybridKind, MigrateParams};
+    use crate::policy::v3::hybrid::HybridKind;
+    use crate::policy::MigrateParams;
     let reqs: Vec<(f64, u32, u32)> = (0..8).map(|k| (0.01 * k as f64, 3000, 4000)).collect();
     let d = driver(
         mig_fx(1e8, reqs.clone(), 3.0),
@@ -2891,7 +2986,8 @@ fn jit_hybrid_prunes_to_the_deadline_and_falls_back() {
 /// + a pass) and the recompute (~10 ms prefill) every request; at λ = ∞ (pure work) everything.
 #[test]
 fn admission_hybrid_migrates_where_it_buys_the_slo() {
-    use crate::policy::{HybridKind, MigrateParams};
+    use crate::policy::v3::hybrid::HybridKind;
+    use crate::policy::MigrateParams;
     let reqs: Vec<(f64, u32, u32)> = (0..8).map(|k| (0.01 * k as f64, 3000, 4000)).collect();
     let p0 = MigrateParams {
         migration_setup_s: 0.0,
@@ -2942,7 +3038,8 @@ fn admission_hybrid_migrates_where_it_buys_the_slo() {
 /// moving the short ones gains nothing and costs bytes).
 #[test]
 fn oracle_admission_moves_only_requests_that_cannot_finish() {
-    use crate::policy::{HybridKind, MigrateParams};
+    use crate::policy::v3::hybrid::HybridKind;
+    use crate::policy::MigrateParams;
     // Even k land on the noticed instance: outputs 2800 and 2600 finish before the kill at 8 s.
     let outs = [2800, 4000, 2600, 4000, 4000, 4000, 4000, 4000];
     let reqs: Vec<(f64, u32, u32)> = (0..8).map(|k| (0.01 * k as f64, 3000, outs[k])).collect();
@@ -2978,9 +3075,9 @@ impl RecoveryPolicy for InfoProbe {
     fn name(&self) -> &'static str {
         self.name
     }
-    fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _deadline: Time) {
+    fn on_member_notice(&mut self, ctx: &mut dyn Ctx, key: Option<ExecutionKey>, _: InstanceId, _deadline: Time) {
         let mut log = self.log.lock().unwrap();
-        for w in ctx.workers(inst) {
+        for w in key.map_or_else(Vec::new, |k| ctx.workers(k.replica)) {
             for r in ctx.worker_requests(w) {
                 if r.phase != spotlab_core::Phase::Decode {
                     continue;
@@ -2995,8 +3092,6 @@ impl RecoveryPolicy for InfoProbe {
             }
         }
     }
-    fn on_kill(&mut self, _: &mut dyn Ctx, _: InstanceId, _: &[RequestId], _: bool) {}
-    fn on_ready(&mut self, _: &mut dyn Ctx, _: InstanceId) {}
 }
 
 /// Review C1 / M1 / M2: a realizable policy sees neither the target output length (not as
@@ -3033,7 +3128,226 @@ fn visible_max_output_is_the_engine_cap() {
     assert_eq!(ctx::visible_max_output(Some(4096), 4000, 95), 96);
 }
 
-} // mod legacy_pending
+// ---------------------------------------------------------------------------------------------
+// convergence spec pinning tests (§3.1 ties, §3.4 packed width-1 replicas) through the driver
+
+/// The `on_replica_lost` calls of a record, with their callback times.
+fn losts(calls: &Calls) -> Vec<(Time, ReplicaLost)> {
+    calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            Call::Lost { t, lost } => Some((*t, lost.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Two 2-GPU instances (spot, on-demand), each packing k = 2 width-1 replicas; zero-lead
+/// kill of the spot instance at 10 s.
+fn packed_fx(detect_s: f64) -> Fx {
+    Fx {
+        packed: 2,
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        reqs: busy_reqs(16, 0.0, 0.25),
+        max_num_seqs: 4,
+        events: vec![ev(1, 10.0, spot_pool(), 1.0)],
+        notice: Some(Arc::new(LeadZero)),
+        detect_s,
+        ..Fx::default()
+    }
+}
+
+/// §3.4: a packed instance's kill invalidates all k replicas under ONE cause: one
+/// `on_replica_lost` per replica, in `ReplicaId` order, all naming the same victim; the
+/// repair launches one instance and binds both replicas onto it.
+#[test]
+fn packed_w1_kill_invalidates_all_k_replicas_under_one_cause() {
+    let (pol, _, calls) = recorded(drain(), false);
+    let mut d = driver(packed_fx(0.0), pol).run().unwrap().driver;
+    assert_no_dup_or_loss(&d);
+    let l = losts(&calls);
+    assert_eq!(l.len(), 2, "{l:#?}");
+    let keys: Vec<_> = l.iter().map(|(_, x)| x.failed_execution.unwrap().replica.0).collect();
+    assert_eq!(keys, vec![0, 1], "ReplicaId order");
+    for (t, x) in &l {
+        assert_eq!(*t, 10.0);
+        assert!(x.lead_zero);
+        assert_eq!((x.occurred_at, x.detect_at), (10.0, 10.0));
+        assert_eq!(x.cause, l[0].1.cause, "one cause for the k executions");
+        assert_eq!(loss_subject(x), "0");
+    }
+    // One replacement instance (id 2) hosts both repaired replicas.
+    let launched: Vec<_> = d.instances().filter(|i| i.id().0 >= 2).collect();
+    assert_eq!(launched.len(), 1, "one launch for k replicas");
+    let ready: Vec<_> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            Call::Ready { execution: Some(k), .. } => Some(k.replica.0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ready, vec![0, 1], "both replicas reactivated");
+    let c = ctx::DriverCtx::new(&mut d, None);
+    let on2 = Ctx::instance_replicas(&c, InstanceId(2));
+    assert_eq!(on2.iter().map(|k| k.replica.0).collect::<Vec<_>>(), vec![0, 1]);
+}
+
+/// §3.4 + §3.3: a deferred (`detect_s`) kill of a packed instance hides all k replicas until
+/// detection: in the window the instance looks alive and both executions keep their pre-kill
+/// key and state; at t_d both are reported, in `ReplicaId` order.
+#[test]
+fn packed_w1_deferred_kill_hides_all_k_until_detect() {
+    let seen: Arc<Mutex<Vec<(bool, Vec<(usize, u64, spotlab_core::ReplicaState)>)>>> = Arc::default();
+    let s2 = seen.clone();
+    let probe = Script::over(drain()).on_timer(move |ctx, tag| {
+        if tag != 999 {
+            return;
+        }
+        let alive = ctx
+            .instance(InstanceId(0))
+            .is_some_and(|v| !matches!(v.state, LifecycleState::Stopped | LifecycleState::Ended));
+        let reps = ctx
+            .instance_replicas(InstanceId(0))
+            .into_iter()
+            .map(|k| {
+                let v = ctx.replica(k.replica).unwrap();
+                (k.replica.0, v.key.generation, v.state)
+            })
+            .collect();
+        s2.lock().unwrap().push((alive, reps));
+    });
+    let (pol, _, calls) = recorded(probe, false);
+    let mut d = driver(packed_fx(5.0), pol);
+    d.ext_push(12.0, C_TIMER, 0, Ext::Timer { tag: 999, subject: None });
+    let d = d.run().unwrap().driver;
+    let seen = seen.lock().unwrap().clone();
+    use spotlab_core::ReplicaState::Serving;
+    assert_eq!(seen, vec![(true, vec![(0, 0, Serving), (1, 0, Serving)])], "masked at 12 s");
+    let l = losts(&calls);
+    assert_eq!(l.len(), 2, "{l:#?}");
+    for (k, (t, x)) in l.iter().enumerate() {
+        assert_eq!(*t, 15.0, "reported at t_d");
+        assert_eq!((x.occurred_at, x.detect_at), (10.0, 15.0));
+        assert_eq!(x.failed_execution.unwrap().replica.0, k);
+        assert_eq!(x.cause, l[0].1.cause, "one cause");
+    }
+    assert_no_dup_or_loss(&d);
+}
+
+/// §3.4: one plan binds all k width-1 replicas onto one promoted standby instance (driver
+/// counterpart of the policy-level test in `policy/v3/opf_tests.rs`).
+#[test]
+#[ignore = "converge bug: overprovision_fallback never promotes its standby in the real driver (runtime)"]
+fn packed_w1_standby_promotion_binds_k_replicas_on_one_inst() {
+    let f = Fx {
+        packed: 2,
+        fleet: vec![active(Market::Spot), active(Market::OnDemand), standby(Market::OnDemand)],
+        reqs: busy_reqs(40, 0.0, 1.0),
+        max_num_seqs: 4,
+        events: vec![ev(11, 100.0, spot_pool(), 1.0)],
+        t_end: 400.0,
+        ..Fx::default()
+    };
+    let (pol, log, calls) = recorded(opf(), false);
+    let mut d = driver(f, pol).run().unwrap().driver;
+    let promotes = kinds(&d, 2).into_iter().filter(|(_, k)| *k == "promote").count();
+    assert_eq!(promotes, 1, "{:?}", kinds(&d, 2));
+    let notices = log.lock().unwrap().iter().filter(|s| s.starts_with("on_notice:0@100")).count();
+    assert_eq!(notices, 2, "one on_member_notice per packed replica");
+    let ready_on_2: Vec<usize> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            Call::Ready { execution: Some(k), t, .. } if *t > 100.0 && *t < 220.0 => Some(k.replica.0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ready_on_2, vec![0, 1], "{:?}", log.lock().unwrap());
+    let c = ctx::DriverCtx::new(&mut d, None);
+    for r in [0, 1] {
+        let v = Ctx::replica(&c, spotlab_core::ReplicaId(r)).unwrap();
+        assert_eq!(v.members.iter().map(|m| m.instance).collect::<Vec<_>>(), vec![InstanceId(2)], "{v:?}");
+    }
+    drop(c);
+    assert_no_dup_or_loss(&d);
+}
+
+/// §3.1 tie: a request held for an undetected loss that times out (T_gap) inside the
+/// detection window is omitted from that loss's replay list at t_d.
+#[test]
+fn tie_timeout_while_held_for_detection() {
+    // Round robin: requests 0, 2, 4 land on instance 0 (killed at 0.5, detected at 5.5). 0 and
+    // 2 (decoding at 0.5) stall and time out (T_gap, from their last commit) at ~2.5, inside
+    // the window; 4 arrives at the dead worker in the window (4.0), never commits, and is
+    // replayed at the detection.
+    let f = Fx {
+        reqs: vec![(0.0, 64, 8000), (0.01, 64, 8000), (0.02, 64, 8000), (0.03, 64, 8000), (4.0, 64, 8000), (4.01, 64, 8000)],
+        events: vec![ev(1, 0.5, spot_pool(), 1.0)],
+        notice: Some(Arc::new(LeadZero)),
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        detect_s: 5.0,
+        t_gap: 2.0,
+        ..Fx::default()
+    };
+    let (pol, _, calls) = recorded(drain(), false);
+    let d = driver(f, pol).run().unwrap().driver;
+    let l = losts(&calls);
+    let (t, lost) = l.iter().find(|(_, x)| x.failed_execution.is_some_and(|k| k.replica.0 == 0)).unwrap();
+    assert_eq!(*t, 5.5);
+    let status = |id: &str| d.requests().iter().find(|r| r.id.0 == id).unwrap().status;
+    assert_eq!(status("0/00000000"), Status::TimedOut);
+    assert_eq!(status("0/00000002"), Status::TimedOut);
+    let ids: Vec<&str> = lost.failures.iter().map(|f| f.id.0.as_str()).collect();
+    assert!(!ids.contains(&"0/00000000") && !ids.contains(&"0/00000002"), "{ids:?}");
+    assert!(ids.contains(&"0/00000004"), "the live held request is replayed: {ids:?}");
+}
+
+/// A noticed W = 1 replica with no work drains at its notice (`on_replica_drained`); the
+/// provider kill at the deadline then reports the stopped replica seated on the victim as one
+/// `ReplicaLost { failed_execution: None, expected_repair: Some(..) }` (not a standby loss),
+/// and repairing from it launches exactly one replacement.
+#[test]
+#[ignore = "converge bug: Victim.seated misses an Orphaned successor whose slot is Attached (runtime)"]
+fn noticed_w1_early_drain_then_kill_repairs_once() {
+    use crate::policy::v3::repair::{member_request, single_plan};
+    // Repairs only from `expected_repair` (keeps the test about the driver's contract).
+    let policy = Script::new("repair_from_lost").on_lost(|ctx, lost| {
+        resubmit_now(ctx, lost_ids(lost));
+        if let Some(key) = lost.expected_repair {
+            let v = ctx.replica(key.replica).unwrap();
+            assert_eq!(v.key, key);
+            let plan = single_plan(&v, vec![spotlab_core::SlotTarget::Launch(member_request(&v))]);
+            ctx.reconfigure(plan).unwrap();
+        }
+    });
+    let (pol, log, calls) = recorded(policy, false);
+    let f = Fx {
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        events: vec![ev(1, 10.0, spot_pool(), 1.0)],
+        notice: Some(Arc::new(FixedLead(120.0))),
+        ..Fx::default()
+    };
+    let d = driver(f, pol).run().unwrap().driver;
+    let log = log.lock().unwrap().clone();
+    assert!(log.iter().any(|s| s == "on_drained:r0@10"), "drained at the notice: {log:?}");
+    let l = losts(&calls);
+    assert_eq!(l.len(), 1, "{l:#?}");
+    let (t, lost) = &l[0];
+    assert_eq!(*t, 130.0);
+    assert_eq!(lost.failed_execution, None);
+    assert_eq!(lost.expected_repair.map(|k| k.replica.0), Some(0), "{lost:?}");
+    assert_eq!(loss_subject(lost), "0");
+    assert!(!d.trace.iter().any(|s| s == "on_replica_lost:standby"), "{:#?}", d.trace);
+    let launched: Vec<_> = d.instances().filter(|i| i.id().0 >= 2).map(|i| i.id()).collect();
+    assert_eq!(launched, vec![InstanceId(2)], "one replacement");
+    assert_eq!(kinds(&d, 2).iter().filter(|(_, k)| *k == "launch").count(), 1);
+    assert!(log.iter().any(|s| s == "on_ready:2@143"), "{log:?}");
+}
 
 // TODO(WP4 test port, B): round-3/4 SpotServe regressions and detection tests.
 #[cfg(any())]

@@ -27,29 +27,7 @@ use spotlab_core::{
 };
 
 use super::loss::{CauseId, HiddenInstSnapshot, HiddenReplicaSnapshot, LossPipeline};
-use shim::ReplicaView;
-
-// ======================================================================================
-// SHIM: WP0 stand-ins (spec §2(f), rev. 2.1 final names). Once WP0 lands on
-// `origin/converge`, replace each item with `pub use spotlab_core::<Name>;` (the shapes match
-// `origin/conv-wp0`'s `spotlab-core/src/types.rs`); nothing else in `loss.rs`/`view.rs` changes.
-// ======================================================================================
-pub mod shim {
-    /// Final name of `PpPhysicalLoss`.
-    pub type PhysicalLoss = spotlab_core::PpPhysicalLoss;
-    /// Final name of `PpRetirement`.
-    pub type RetirementKind = spotlab_core::PpRetirement;
-    /// Final name of `PpActionId`.
-    pub type ActionId = spotlab_core::PpActionId;
-    /// Final name of `PpActionOutcome` (WP0 adds `ActionError::UnavailableTarget`).
-    pub type ActionOutcome = spotlab_core::PpActionOutcome;
-    /// Final name of `PpFailureCause` (WP0's `LossCause` drops the `RequestFailure` variant:
-    /// request-only failures bypass the pipeline, §3.2).
-    pub type LossCause = spotlab_core::PpFailureCause;
-
-    /// Spec §2(f) `ReplicaView`.
-    pub use spotlab_core::ReplicaView;
-}
+use spotlab_core::ReplicaView;
 
 /// How a fence (a SpotServe txn's devices, executions and role epoch) stands in the
 /// controller's view. Replaces round 3's `ss_break_visible_at` / `ss_known_broken`.
