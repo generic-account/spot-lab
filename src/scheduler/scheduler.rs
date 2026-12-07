@@ -1606,10 +1606,19 @@ impl Scheduler {
     }
 
     /// Undo [`Self::hold_for_freeze`] (an aborted migration): eligible now.
+    /// The request may have left `running` since the hold (preempted back
+    /// to `waiting` with its decode in flight): its hold goes too, or a
+    /// readmission whose chunk samples no token stays held forever.
     pub(crate) fn release_freeze_hold(&mut self, request_id: &str) {
-        if let Some(r) = self.running.iter_mut().find(|r| r.request_id == request_id) {
+        let step = self.step;
+        for r in self
+            .running
+            .iter_mut()
+            .chain(self.waiting.iter_mut())
+            .filter(|r| r.request_id == request_id)
+        {
             if r.inflight.next_eligible_step == FREEZE_HOLD {
-                r.inflight.next_eligible_step = self.step;
+                r.inflight.next_eligible_step = step;
             }
         }
     }
