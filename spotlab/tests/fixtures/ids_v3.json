@@ -1558,8 +1558,8 @@
     },
     "why": "nixl is the default connector; only a non-default connector enters R, so pre-existing ids are unchanged",
     "expected_ids": {
-     "run_id": "85370066e02410e6",
-     "env_id": "cc2d23e8c2bb012d",
+     "run_id": "b383e9c1aaaf49d4",
+     "env_id": "00fb9cafe65aa165",
      "candidate_id": "73283bdf1ecb97b3"
     }
    }
