@@ -1,0 +1,138 @@
+schema = "run.v2"
+experiment = "pr2-pp"
+mode = "long_horizon"
+rep = 0
+split = "selection"
+seed_base = 20261201
+provider = "@ROOT@/providers/aws.toml"
+zone = "us-east-1a"
+pool_universe = [
+    "g6e.2xlarge|us-east-1a|on_demand",
+    "g6e.2xlarge|us-east-1a|spot",
+]
+slo = [
+    { name = "interactive", ttft = { a_s = 2.0, b_s_per_input_token = 0.00015 }, tpot_max_s = 0.1 },
+]
+
+[engine]
+model = "@ROOT@/spotlab/configs/models/llama-3.1-70b.toml"
+hardware = "auto"
+kv_blocks = 10526
+spec = "@ROOT@/data/timing/specs/49f728cd6b1b7f15.bin"
+systems = "@ROOT@/data/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f"
+
+[engine.scheduler]
+max_num_batched_tokens = 2048
+max_num_seqs = 256
+policy = "fcfs"
+enable_chunked_prefill = true
+long_prefill_token_threshold = 0
+mix_prefill_with_decode = true
+block_size = 16
+
+[workload]
+file = "@ROOT@/data/workloads/mooncake-conversation.c131072.jsonl"
+form = "request"
+
+[workload.composition]
+op = "splice"
+copies = 3
+random_offset = true
+ns_mode = "per_copy"
+
+[windows]
+t_warm_s = 3600.0
+t_end_s = 7200.0
+t_sess_max_s = 3600.0
+
+[timeouts]
+t_abandon_s = 600.0
+q_min = 0.95
+
+[candidate]
+policy = "vllm_restart"
+replace_at = "kill"
+
+[candidate.aggregated]
+instance_type = "g6e.2xlarge"
+tp = 1
+ep = 1
+replicas = 8
+spot_fraction = 1.0
+standby = 0
+pp = 5
+multi_instance = "pp"
+
+[lifecycle]
+pending_s = 15.0
+boot_s = 120.0
+init_s = 60.0
+promotion_latency_s = 5.0
+standby_weights_resident = true
+
+[network]
+deser_gbps = 34.4
+handoff_protocol = "auto"
+
+[network.weight_source]
+per_client_gbps = "catalog"
+aggregate_gbps = "inf"
+
+[environment]
+h_per_instance_day = 10.0
+victim = "fraction"
+availability = "windowed"
+discount = 0.6
+
+[environment.process]
+name = "regime_compound_k2"
+fit = "@ROOT@/data/env/fit_pooled.json"
+
+[environment.notice]
+lead_s = 120.0
+p_zero = 0.0
+
+[runs.artifacts]
+requests = "none"
+flows = "none"
+
+[policy]
+pp_detect_s = 0.0
+pp_reload = "local_survivors"
+pp_restart_s = 60.0
+name = "vllm_restart"
+
+[roles.aggregated.pp]
+stage_layers = [
+    16,
+    16,
+    16,
+    16,
+    16,
+]
+vocab_size = 128256
+tie_word_embeddings = false
+embedding_precision = "bf16"
+gpu_memory_utilization = 0.9
+hbm_bytes = 47244640256
+workspace_bytes = 2000000000
+stage_timing = "per_stage"
+
+[roles.aggregated.pp.expect]
+kv_heads_per_rank = 8
+kv_head_copies = 1
+weight_bytes_per_rank = [
+    29482290381,
+    27380944077,
+    27380944077,
+    27380944077,
+    29482290381,
+]
+kv_bytes_per_block_per_rank = [
+    1048576,
+    1048576,
+    1048576,
+    1048576,
+    1048576,
+]
+kv_blocks = 10526

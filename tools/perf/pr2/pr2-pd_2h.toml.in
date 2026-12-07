@@ -1,0 +1,113 @@
+schema = "run.v2"
+experiment = "pr2-pd"
+mode = "long_horizon"
+rep = 2
+split = "heldout"
+seed_base = 20261201
+provider = "@ROOT@/providers/aws.toml"
+zone = "us-east-1a"
+pool_universe = [
+    "g6e.48xlarge|us-east-1a|on_demand",
+    "g6e.48xlarge|us-east-1a|spot",
+    "g7e.24xlarge|us-east-1a|on_demand",
+    "g7e.24xlarge|us-east-1a|spot",
+    "g7e.48xlarge|us-east-1a|on_demand",
+    "g7e.48xlarge|us-east-1a|spot",
+    "p5.48xlarge|us-east-1a|on_demand",
+    "p5.48xlarge|us-east-1a|spot",
+    "p5en.48xlarge|us-east-1a|on_demand",
+    "p5en.48xlarge|us-east-1a|spot",
+]
+slo = [
+    { name = "interactive", ttft = { a_s = 2.0, b_s_per_input_token = 0.00015 }, tpot_max_s = 0.1 },
+    { name = "relaxed", ttft = { a_s = 10.0, b_s_per_input_token = 0.0003 }, tpot_max_s = 0.2 },
+]
+
+[engine]
+model = "@ROOT@/spotlab/configs/models/llama-3.1-70b.toml"
+hardware = "auto"
+kv_blocks = 23161
+spec = "@ROOT@/data/timing/specs/02a27454843415a7.bin"
+systems = "@ROOT@/data/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f"
+
+[engine.scheduler]
+max_num_batched_tokens = 8192
+max_num_seqs = 1024
+policy = "fcfs"
+enable_chunked_prefill = true
+long_prefill_token_threshold = 0
+mix_prefill_with_decode = true
+block_size = 16
+
+[workload]
+file = "@ROOT@/data/workloads/mooncake-conversation.c131072.jsonl"
+form = "request"
+
+[workload.composition]
+op = "splice"
+copies = 15
+random_offset = true
+ns_mode = "per_copy"
+
+[windows]
+t_warm_s = 3600.0
+t_end_s = 7200.0
+t_sess_max_s = 3600.0
+
+[timeouts]
+t_abandon_s = 600.0
+q_min = 0.95
+
+[candidate]
+policy = "drain"
+replace_at = "notice"
+pd_ratio = "1:3"
+
+[candidate.prefill]
+instance_type = "p5en.48xlarge"
+tp = 2
+ep = 1
+replicas = 4
+spot_fraction = 1.0
+standby = 0
+
+[candidate.decode]
+instance_type = "p5en.48xlarge"
+tp = 2
+ep = 1
+replicas = 12
+spot_fraction = 0.6666666666666666
+standby = 0
+
+[lifecycle]
+pending_s = 15.0
+boot_s = 120.0
+init_s = 60.0
+promotion_latency_s = 5.0
+standby_weights_resident = true
+
+[network]
+deser_gbps = 40.0
+handoff_protocol = "auto"
+
+[network.weight_source]
+per_client_gbps = 48.0
+aggregate_gbps = "inf"
+
+[environment]
+h_per_instance_day = 10.0
+victim = "fraction"
+availability = "windowed"
+discount = 0.6
+
+[environment.process]
+name = "regime_compound_k2"
+fit = "@ROOT@/data/env/fit_pooled.json"
+
+[environment.notice]
+lead_s = 120.0
+p_zero = 0.0
+
+[runs.artifacts]
+requests = "none"
+flows = "none"
