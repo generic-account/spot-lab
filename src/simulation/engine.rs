@@ -613,7 +613,49 @@ pub struct Topology {
     pub(crate) memory: SharedMemoryGraph,
     model: ModelSpec,
     /// Pool and slot of every live worker.
-    slot_of: HashMap<WorkerId, (PoolId, usize)>,
+    slot_of: SlotMap,
+}
+
+/// Pool and slot of every live worker, indexed by [`WorkerId`] (worker ids
+/// are dense memory-graph ids): a `HashMap<WorkerId, (PoolId, usize)>`
+/// without the hashing, on the per-event lookup path.
+#[derive(Debug, Default)]
+pub(crate) struct SlotMap(Vec<Option<(PoolId, usize)>>);
+
+impl SlotMap {
+    #[inline]
+    pub(crate) fn get(&self, w: &WorkerId) -> Option<&(PoolId, usize)> {
+        self.0.get(w.0 as usize).and_then(Option::as_ref)
+    }
+
+    pub(crate) fn insert(&mut self, w: WorkerId, at: (PoolId, usize)) {
+        let i = w.0 as usize;
+        if i >= self.0.len() {
+            self.0.resize(i + 1, None);
+        }
+        self.0[i] = Some(at);
+    }
+
+    pub(crate) fn remove(&mut self, w: &WorkerId) -> Option<(PoolId, usize)> {
+        self.0.get_mut(w.0 as usize).and_then(Option::take)
+    }
+}
+
+impl FromIterator<(WorkerId, (PoolId, usize))> for SlotMap {
+    fn from_iter<I: IntoIterator<Item = (WorkerId, (PoolId, usize))>>(it: I) -> Self {
+        let mut m = SlotMap::default();
+        for (w, at) in it {
+            m.insert(w, at);
+        }
+        m
+    }
+}
+
+impl std::ops::Index<&WorkerId> for SlotMap {
+    type Output = (PoolId, usize);
+    fn index(&self, w: &WorkerId) -> &(PoolId, usize) {
+        self.get(w).expect("no live worker with this id")
+    }
 }
 
 impl Topology {
@@ -3083,6 +3125,16 @@ impl Engine {
     /// its DP ranks. Read-only: no event, RNG or lazy state moves.
     pub fn worker_gauges(&self) -> Vec<WorkerGauge> {
         let mut out = Vec::new();
+        self.for_each_worker_gauge(|g, _, _| out.push(*g));
+        out
+    }
+
+    /// [`Self::worker_gauges`] without the allocation, in the same order:
+    /// calls `f(gauge, state, dead)` per live replica, with the state and
+    /// [`Self::worker_dead`] flag of its leader (what
+    /// [`Self::worker_state`] / [`Self::worker_dead`] would return for
+    /// `gauge.leader`).
+    pub fn for_each_worker_gauge(&self, mut f: impl FnMut(&WorkerGauge, WorkerState, bool)) {
         for (pool, p) in self.topology.pools.iter().enumerate() {
             for group in p.groups.iter().filter(|g| p.is_live(g[0])) {
                 let mut g = WorkerGauge {
@@ -3106,10 +3158,10 @@ impl Engine {
                     g.kv_total_blocks += total;
                     g.preemptions += s.num_preemptions();
                 }
-                out.push(g);
+                let l = p.worker(group[0]);
+                f(&g, l.state, l.dead.is_some());
             }
         }
-        out
     }
 
     /// SPOTLAB: patch 17. [`Self::flow_class_stats`] as a drain of the

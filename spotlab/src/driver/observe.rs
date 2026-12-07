@@ -672,17 +672,17 @@ impl Observer {
             return;
         }
         let dt = b - a;
-        for g in engine.worker_gauges() {
-            let leader = g.leader.0;
-            let Some(rep) = self.reps.get(&leader) else { continue };
-            if !is_serving(engine, insts, leader, rep) {
-                continue;
+        let (reps, occ) = (&self.reps, &mut self.occ);
+        engine.for_each_worker_gauge(|g, state, dead| {
+            let Some(rep) = reps.get(&g.leader.0) else { return };
+            if !is_serving(insts, rep, state, dead) {
+                return;
             }
-            let o = &mut self.occ[rep.role];
+            let o = &mut occ[rep.role];
             o.running_s[count_bucket(u64::from(g.running))] += dt;
             o.waiting_s[count_bucket(u64::from(g.waiting))] += dt;
-            o.kv_s[kv_bucket(kv_util(&g))] += dt;
-        }
+            o.kv_s[kv_bucket(kv_util(g))] += dt;
+        });
     }
 
     fn close_fleet(&mut self, d: &Driver, b: f64) {
@@ -900,15 +900,17 @@ pub fn serving(state: &str) -> bool {
     matches!(state, "serving" | "noticed" | "draining")
 }
 
-/// `serving(rep_state(..))` without the `Driver` borrow and the standby check.
-fn is_serving(engine: &Engine, insts: &BTreeMap<InstanceId, Inst>, leader: u32, rep: &Rep) -> bool {
-    if rep.removed.is_some() || engine.worker_dead(WorkerId(leader)) {
+/// `serving(rep_state(..))` of a live replica with leader `state` and `dead` flag (as
+/// [`Engine::for_each_worker_gauge`] reports them), without the `Driver` borrow, the engine
+/// lookups and the standby check.
+fn is_serving(insts: &BTreeMap<InstanceId, Inst>, rep: &Rep, state: WorkerState, dead: bool) -> bool {
+    if rep.removed.is_some() || dead {
         return false;
     }
     if insts.get(&rep.inst).is_some_and(|i| i.noticed.is_some()) {
         return true;
     }
-    matches!(engine.worker_state(WorkerId(leader)), Some(WorkerState::Draining | WorkerState::Active))
+    matches!(state, WorkerState::Draining | WorkerState::Active)
 }
 
 /// ts_replica `state`, first match of: ended / noticed / draining / serving / standby /
