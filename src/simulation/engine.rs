@@ -613,7 +613,8 @@ pub struct Topology {
     pub(crate) memory: SharedMemoryGraph,
     model: ModelSpec,
     /// Pool and slot of every live worker.
-    slot_of: HashMap<WorkerId, (PoolId, usize)>,
+    /// SPOTLAB: perf. Fx hash: lookups only, never iterated (hot via `worker_state`).
+    slot_of: rustc_hash::FxHashMap<WorkerId, (PoolId, usize)>,
 }
 
 impl Topology {
