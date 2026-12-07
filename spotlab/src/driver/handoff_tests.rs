@@ -672,7 +672,6 @@ fn migrate_all_prunes_two_sources_against_the_shared_nic() {
 /// NIC every request still completes exactly once, every migration issued lands (none is cut
 /// by the kill), and each policy reports its own name.
 #[test]
-#[ignore = "converge bug?: v3 jit_hybrid cancels one migration (aborted policy=1) under lambda=inf; reported to driver lead"]
 fn hybrid_policies_build_from_run_config_and_conserve_requests() {
     let dir = tmp("hybrid-build");
     for name in ["jit_hybrid", "admission_hybrid", "oracle_admission"] {
