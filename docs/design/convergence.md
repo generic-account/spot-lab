@@ -15,7 +15,7 @@ Deviations from the design below, decided during integration:
 - **OPF make-before-break.** A ready standby promoted for a noticed serving replica takes over before the old execution stops; the replaced replica drains and retires and is never repaired.
 - **`ReplaceAt::Kill` holds a noticed-alive member.** Under `replace_at = "kill"`, a repair that finds a noticed member still alive keeps it and replaces it only when the provider kill arrives.
 - **`replay_hold` deleted.** Under the replica-keyed visibility no visible action can supersede the hidden successor while the hold lasts, so its test scenario cannot arise; the test was removed.
-- **`tests_r3` stays gated.** The availability round-3 driver tests are still built on the legacy `Tracker` policy and remain `#[cfg(any())]`-gated in `spotlab/src/driver/tests.rs`, with a TODO list of the uncovered tests.
+- **`tests_r3` ported.** The availability round-3 driver tests run on the replica-keyed API (`spotlab/src/driver/tests_r3.rs`). Three legacy drain-lifecycle tests have no v3 counterpart; the file ends with the reason for each. The scripted outputs-fixture policy pre-spins a standby and promotes it (make-before-break), as OPF does.
 
 ---
 
