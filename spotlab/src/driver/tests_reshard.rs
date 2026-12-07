@@ -539,9 +539,9 @@ fn noticed_device_is_not_a_donor() {
 fn deficits_wait_for_the_kill_notification() {
     let mut fx = Fx { reqs: four_reqs(), ..fx2x4() };
     fx.detect_s = 3.0;
-    let (d, _) = run_pr(fx, &[(1, 5.0, spot_pool(), &[1], 0.0), (2, 6.0, spot_pool(), &[6], 30.0)], true, ReplaceAt::Notice);
+    let (d, calls) = run_pr(fx, &[(1, 5.0, spot_pool(), &[1], 0.0), (2, 6.0, spot_pool(), &[6], 30.0)], true, ReplaceAt::Notice);
     let at = |t: f64| d.insts.values().filter(|i| i.launched_s == t).count();
-    assert_eq!(at(6.0), 1, "{:?}", d.insts.values().map(|i| i.launched_s).collect::<Vec<_>>());
+    assert_eq!(at(6.0), 1, "{:?} {:?}", d.insts.values().map(|i| i.launched_s).collect::<Vec<_>>(), calls.lock().unwrap());
     assert_eq!(at(8.0), 1, "{:?}", d.insts.values().map(|i| i.launched_s).collect::<Vec<_>>());
     assert_no_dup_or_loss(&d);
 }

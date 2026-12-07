@@ -8,7 +8,7 @@ use super::*;
 use inference_lab::request::Request;
 use spotlab_core::{
     ActionError, Cutover, LaunchDecision, LaunchKey, LaunchRequest, LayoutId, PhysicalLossKind, Plan,
-    PlanScope, ReplicaPlan, ReplicaState, ReplicaTarget, RetirementKind, SlotTarget, UnavailReason,
+    PlanScope, ReplicaPlan, ReplicaTarget, RetirementKind, SlotTarget, UnavailReason,
 };
 
 /// Request ids of a loss's failures, in replay order.
