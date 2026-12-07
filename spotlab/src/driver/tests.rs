@@ -3677,6 +3677,44 @@ fn policy_drain_writes_a_drain_row() {
     assert!(drains[0].details["replica"].is_u64() && drains[0].details["generation"] == 0, "{:?}", drains[0]);
 }
 
+
+/// A packed neighbour that stops before its instance's kill is still repaired (notice 10, kill
+/// 15). Replica A of the noticed packed instance finishes its short request and drains at the
+/// notice (orphaned, awaiting the kill); replica B serves long requests until the kill ends its
+/// execution. The kill reports both (B's failed execution, then A as a stopped seated replica)
+/// and the one replacement instance hosts both. Before the fix A was reported only when the
+/// cause ended no execution, so it stayed orphaned for the rest of the run.
+#[test]
+fn packed_neighbour_drained_before_the_kill_is_repaired() {
+    let (pol, _, calls) = recorded(Drain::new(ReplaceAt::Kill), false);
+    let mut f = packed_fx(0.0);
+    f.notice = Some(Arc::new(FixedLead(5.0)));
+    f.reqs = vec![(0.0, 64, 8), (0.0, 64, 8000), (0.0, 64, 8000), (0.0, 64, 8000)];
+    f.t_end = 200.0;
+    let mut d = driver(f, pol).run().unwrap().driver;
+    let stops: Vec<(usize, &str, Time)> = d
+        .rt
+        .events
+        .iter()
+        .filter(|e| e.members.contains(&InstanceId(0)) && matches!(e.transition, "drained" | "invalidated"))
+        .map(|e| (e.key.replica.0, e.transition, e.time))
+        .collect();
+    assert!(stops.iter().any(|s| s.1 == "drained" && s.2 < 15.0), "one replica stops before the kill: {stops:?}");
+    assert!(stops.iter().any(|s| s.1 == "invalidated" && close(s.2, 15.0)), "the other dies at the kill: {stops:?}");
+    let l = losts(&calls);
+    assert_eq!(l.len(), 2, "{l:#?}");
+    assert!(l[0].1.failed_execution.is_some() && l[1].1.failed_execution.is_none(), "{l:#?}");
+    assert_eq!(loss_subject(&l[0].1), loss_subject(&l[1].1), "the same victim");
+    assert_eq!(l[1].1.expected_repair.unwrap().replica.0, stops.iter().find(|s| s.1 == "drained").unwrap().0);
+    let launched: Vec<_> = d.instances().filter(|i| i.id().0 >= 2).collect();
+    assert_eq!(launched.len(), 1, "one launch for both replicas");
+    let c = ctx::DriverCtx::new(&mut d, None);
+    assert_eq!(Ctx::instance_replicas(&c, InstanceId(2)).len(), 2);
+    drop(c);
+    assert!(d.rt.replicas.iter().all(|r| r.state == spotlab_core::ReplicaState::Serving));
+    assert_no_dup_or_loss(&d);
+}
+
 // Deleted (converge): tests_pp's replay_hold_survives_duplicate_deferred_resubmit_timeout_and_
 // superseding_generation. Under v3 visibility no visible action can supersede the hidden
 // successor while the hold lasts (before detection the policy sees only the masked execution;

@@ -250,13 +250,18 @@ impl Driver {
                 detect_delay(self.role_detect_s(role), vs.iter().map(|v| v.deferred))
             };
             let cause = self.loss.new_cause();
-            if losses.is_empty() {
-                let mut seated: Vec<ReplicaId> = vs.iter().flat_map(|v| v.seated.iter().copied()).collect();
-                seated.sort();
-                seated.dedup();
-                if !seated.is_empty() {
-                    self.settle.seated.insert(cause, seated);
-                }
+            // Stopped replicas seated on a victim (other than the executions this cause ends):
+            // each is told of the loss as its repair target, whether or not the cause also ends
+            // a serving execution (a packed neighbour that drained before its instance's kill).
+            let mut seated: Vec<ReplicaId> = vs
+                .iter()
+                .flat_map(|v| v.seated.iter().copied())
+                .filter(|r| !losses.iter().any(|(k, _)| k.replica == *r))
+                .collect();
+            seated.sort();
+            seated.dedup();
+            if !seated.is_empty() {
+                self.settle.seated.insert(cause, seated);
             }
             let now = self.now;
             let detect_at = now + delay;
@@ -474,19 +479,20 @@ impl Driver {
             (true, None) => None,
         };
         let mut out = Vec::new();
+        // A lost seat of a stopped replica: one report per such replica (ReplicaId order) with
+        // it as the repair target, after the failed executions' reports.
+        let seated: Vec<ExecutionKey> = match self.settle.seated.remove(&d.cause) {
+            Some(ids) => ids
+                .into_iter()
+                .map(|r| self.rt.replicas[r.0].key())
+                .filter(|&k| self.rt.replicas[k.replica.0].state == ReplicaState::Orphaned)
+                .collect(),
+            None => Vec::new(),
+        };
         if d.executions.is_empty() {
             let Some(cause) = cause_of(false) else { return out };
-            // A lost seat of a stopped replica: one report per such replica (ReplicaId order)
-            // with it as the repair target; else a standby loss.
-            let targets: Vec<Option<ExecutionKey>> = match self.settle.seated.remove(&d.cause) {
-                Some(ids) => ids
-                    .into_iter()
-                    .map(|r| self.rt.replicas[r.0].key())
-                    .filter(|&k| self.rt.replicas[k.replica.0].state != ReplicaState::Serving)
-                    .map(Some)
-                    .collect(),
-                None => Vec::new(),
-            };
+            // Else a standby loss.
+            let targets: Vec<Option<ExecutionKey>> = seated.into_iter().map(Some).collect();
             let targets = if targets.is_empty() { vec![None] } else { targets };
             for (n, repair) in targets.into_iter().enumerate() {
                 out.push(ReplicaLost {
@@ -527,6 +533,20 @@ impl Driver {
                 self.rt.events[row].failure = Some(lost.clone());
             }
             out.push(lost);
+        }
+        if let Some(cause) = cause_of(false) {
+            for key in seated {
+                out.push(ReplicaLost {
+                    role: d.role,
+                    failed_execution: None,
+                    expected_repair: Some(key),
+                    cause: cause.clone(),
+                    failures: Vec::new(),
+                    lead_zero: d.lead_zero,
+                    occurred_at: d.occurred_at,
+                    detect_at: d.detect_at,
+                });
+            }
         }
         out
     }
