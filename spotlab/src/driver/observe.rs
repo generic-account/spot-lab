@@ -119,7 +119,7 @@ impl Grid {
     }
 
     fn next(&self) -> f64 {
-        let mut b = self.k_next as f64 * self.dt;
+        let mut b = if self.k_next == u64::MAX { f64::INFINITY } else { self.k_next as f64 * self.dt };
         for &c in &self.cuts {
             if c > self.lo && c < b {
                 b = c;
@@ -128,9 +128,15 @@ impl Grid {
         b
     }
 
+    /// Stops the `k·dt` boundaries: from here on only the cut points (and `sim_end`) close
+    /// intervals.
+    fn freeze(&mut self) {
+        self.k_next = u64::MAX;
+    }
+
     fn advance(&mut self, b: f64) {
         self.lo = b;
-        while self.k_next as f64 * self.dt <= self.lo {
+        while self.k_next != u64::MAX && self.k_next as f64 * self.dt <= self.lo {
             self.k_next += 1;
         }
     }
@@ -613,9 +619,24 @@ impl Observer {
     }
 
     /// Ends the series at `sim_end` (the last interval closed, holding events at `sim_end`).
-    pub fn finish(&mut self, d: &Driver, sim_end: f64) {
+    ///
+    /// `drained_at`: the run drained at that time (no event could occur any more; arch §6.2).
+    /// Its state is frozen from then on, so the `k·Δ` grid stops there: the interval holding
+    /// the last event runs on to the next cut point (`t_warm`, `t_end`) or `sim_end`. A far
+    /// `t_end` then costs at most three rows per series, not one per Δ, and the series still
+    /// cover `[0, sim_end]` (window integrals and cost columns are unchanged).
+    pub fn finish(&mut self, d: &Driver, sim_end: f64, drained_at: Option<f64>) {
         let mut sample: Option<Sample> = None;
         self.integrate(&d.engine, &d.insts, d.now, sim_end);
+        if let Some(t) = drained_at {
+            // Boundaries at or before the last event are already closed (`obs_tick`).
+            self.close_upto(d, t, true, &mut sample);
+            self.g_fleet.freeze();
+            self.g_role.freeze();
+            if let Some(g) = &mut self.g_rep {
+                g.freeze();
+            }
+        }
         self.close_upto(d, sim_end, false, &mut sample);
         let leaders: Vec<u32> = self.reps.keys().copied().collect();
         for l in leaders {
@@ -977,9 +998,9 @@ impl Driver {
         }
     }
 
-    pub(crate) fn obs_finish(&mut self, sim_end: Time) {
+    pub(crate) fn obs_finish(&mut self, sim_end: Time, drained_at: Option<Time>) {
         let mut o = std::mem::take(&mut self.obs);
-        o.finish(self, sim_end);
+        o.finish(self, sim_end, drained_at);
         self.obs = o;
     }
 

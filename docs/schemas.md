@@ -1567,6 +1567,7 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 
 **Boundaries:**
 - The boundaries are {k·Δ for k = 0, 1, …, with k·Δ ≤ sim_end} ∪ {t_warm, t_end, sim_end}, sorted, computed as `k as f64 * Δ` (no accumulation).
+- A drained run (arch §6.2) has no k·Δ boundary after its last event: the interval holding that event runs on to the next of t_warm, t_end and sim_end, and the frozen rest is cut only at those. Rows are then not all Δ long; weight by `t_hi − t_lo`.
 - Each row covers the half-open interval [`t_lo`, `t_hi`). The last interval ends at `sim_end` and is closed.
 - The first interval starts at 0. Intervals are contiguous.
 - `ts_role` and `ts_replica` use their own Δ, with the same cut points.

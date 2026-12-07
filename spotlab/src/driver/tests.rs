@@ -1745,6 +1745,126 @@ fn fixed_concurrency_same_instant_refill_churn_fails_the_run() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Codex review of the drained-run fix, finding 1: with one client whose first turn can never
+/// fit (rejected at t = 0 on every refill), the churn guard stops the refills and both queues
+/// empty. No T_abandon check is left to wake the loop (T_abandon is infinite here, and resolved
+/// requests drop theirs), so the fault must be read when the loop ends, not only at the next
+/// source pull.
+#[test]
+fn fixed_concurrency_churn_fault_fails_a_drained_run() {
+    use spotlab_core::workload::sources::{
+        SessionComposition, SessionFile, SessionFormSource, Window,
+    };
+    let dir = std::env::temp_dir().join(format!("spotlab-drv-fcdrain-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = Arc::new(SessionFile::open(&session_file(&dir)).unwrap());
+    let src = SessionFormSource::new(
+        file,
+        SessionComposition::FixedConcurrency {
+            n: 1,
+            horizon_s: Some(500.0),
+        },
+        42,
+        Window::new(0.0, 1000.0),
+    )
+    .unwrap();
+    // Two KV blocks (32 tokens): every turn (>= 64 input tokens) is refused at admission.
+    let mut d = driver(Fx { kv_blocks: 2, ..Fx::default() }, Box::new(drain()));
+    d.workload = Workload::Sessions(Box::new(src));
+    let e = match d.run() {
+        Ok(out) => panic!(
+            "the churn guard tripped; the run must fail (ended Ok at {} with {} requests)",
+            out.sim_end,
+            out.driver.requests().len()
+        ),
+        Err(e) => e,
+    };
+    assert!(e.contains("fixed_concurrency"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression (validation recheck, Dec 6: far session windows ran out of memory). With
+/// t_end, T_sess_max, max_tail and T_abandon all 1e9 (as the validation harness writes them),
+/// resolved requests kept their T_abandon checks scheduled, so the clock ran to ~1e9, and the
+/// observer wrote one row per Δ up to `sim_end >= t_end`. Now a resolved request drops its
+/// check, the run drains at its last event, and the series stop subdividing there: a few rows,
+/// the same requests as a near window, and the bill still covers the whole costed window.
+#[test]
+fn far_window_session_run_has_bounded_series() {
+    use spotlab_core::workload::sources::{
+        SessionComposition, SessionFile, SessionFormSource, Window,
+    };
+    let dir = std::env::temp_dir().join(format!("spotlab-drv-farwin-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = Arc::new(SessionFile::open(&session_file(&dir)).unwrap());
+    let run = |t_end: f64| {
+        let src = SessionFormSource::new(
+            file.clone(),
+            SessionComposition::Replay,
+            42,
+            Window::new(0.0, t_end),
+        )
+        .unwrap();
+        let mut d = driver(
+            Fx {
+                t_end,
+                t_abandon: 1e9,
+                fleet: vec![active(Market::OnDemand)],
+                ..Fx::default()
+            },
+            Box::new(drain()),
+        );
+        d.p.t_sess_max = 1e9;
+        d.p.max_tail = 1e9;
+        d.workload = Workload::Sessions(Box::new(src));
+        let out = d.run().unwrap();
+        let d = out.driver;
+        let last = d.requests().iter().filter_map(|r| r.completion_t).fold(0.0, f64::max);
+        let rows = (d.obs.fleet_rows.len(), d.obs.role_rows.len(), d.obs.rep_rows.len());
+        let tail = d.obs.fleet_rows.last().map(|r| (r.t_lo, r.t_hi));
+        let a = d.artifacts_with(true, true);
+        (out.sim_end, last, rows, tail, a)
+    };
+    let (end, last, (fleet, role, rep), tail, far) = run(1e9);
+    assert_eq!(far.requests.len(), 6);
+    assert_eq!(far.summary["turns_counted"], 6);
+    assert!(last > 0.0 && last < 100.0, "last completion {last}");
+    // sim_end keeps its meaning (the stop condition), but the frozen rest is one interval.
+    assert_eq!(end, 1e9);
+    let max_rows = (last / 10.0).ceil() as usize + 2;
+    assert!(fleet <= max_rows && role <= max_rows && rep <= max_rows, "{fleet} {role} {rep} rows");
+    let (lo, hi) = tail.unwrap();
+    assert!(lo <= last && hi == end, "last fleet row [{lo}, {hi}]");
+    // Same requests as a near window; the bill scales with t_end (the idle rest is billed).
+    let (_, _, _, _, near) = run(1e6);
+    assert_eq!(
+        serde_json::to_string(&far.requests).unwrap(),
+        serde_json::to_string(&near.requests).unwrap()
+    );
+    let total = |a: &crate::driver::record::Artifacts| a.summary["bill"]["total"].as_f64().unwrap();
+    let ratio = total(&far) / total(&near);
+    assert!((ratio - 1000.0).abs() < 1.0, "bill ratio {ratio}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Codex review of the drained-run fix, finding 2 (fixture; asserted in outputs.rs): one
+/// on-demand replica, costed window [10, 100); a request that completes well before t_warm and
+/// an oversized one rejected at t = 0. The run drains within the first second.
+pub(super) fn run_drained_before_warm() -> Driver {
+    let mut d = driver(
+        Fx {
+            fleet: vec![active(Market::OnDemand)],
+            reqs: vec![(0.0, 64, 4), (0.0, 40_000, 4)],
+            t_warm: 10.0,
+            t_end: 100.0,
+            ..Fx::default()
+        },
+        Box::new(drain()),
+    );
+    d.set_outputs_level(observe::Level::Full);
+    d.run().unwrap().driver
+}
+
 // ---------------------------------------------------------------------------------------------
 // spotlab_core::env through the driver: trace replay, realized hazard, CRN
 

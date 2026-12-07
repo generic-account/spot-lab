@@ -979,8 +979,11 @@ impl Driver {
     }
 
     /// Runs to the stop condition (arch §6.2: max(t_end + refund horizon, resolution of all
-    /// counted work), capped at `t_end + max_tail`).
+    /// counted work), capped at `t_end + max_tail`), or until no event can occur any more.
     pub fn run(mut self) -> Result<RunOutput, String> {
+        // No event can occur any more (no arrival or release, environment event, timer, flow
+        // or engine event): the state is frozen from `now` on (arch §6.2 "Drained run").
+        let mut drained = false;
         // Livelock guard: external steps at one time without the clock advancing.
         let (mut last_tx, mut same_t) = (f64::NEG_INFINITY, 0u64);
         // Second guard: loop iterations of any kind (engine or external) at one time.
@@ -994,7 +997,10 @@ impl Driver {
             // completions, losses and notices have settled.
             let t_eng = self.engine.next_queued_event_time();
             let t_next = match (t_ext, t_eng) {
-                (None, None) => break,
+                (None, None) => {
+                    drained = true;
+                    break;
+                }
                 (Some(a), None) | (None, Some(a)) => a,
                 (Some(a), Some(b)) => spotlab_core::min_time(a, b),
             };
@@ -1035,8 +1041,17 @@ impl Driver {
                 self.external_step(tx)?;
             }
         }
+        // A source fault is otherwise read only when the source is next pulled; a run whose
+        // queues emptied right after the fault (e.g. the `fixed_concurrency` churn guard
+        // stopping refills) must still fail.
+        if let Workload::Sessions(s) = &self.workload {
+            if let Some(e) = s.fault() {
+                return Err(e);
+            }
+        }
         let sim_end = spotlab_core::max_time(self.now, self.tail_end());
-        self.obs_finish(sim_end);
+        // A drained run's series stop subdividing at its last event (observe.rs `finish`).
+        self.obs_finish(sim_end, drained.then_some(self.now));
         // SPOTLAB: PP package 3. Debug/gate trace of the stage-event engine.
         if let Some(path) = std::env::var_os(PP_TRACE_ENV) {
             if let Some(trace) = self.engine.take_pp_trace() {
@@ -1480,6 +1495,7 @@ impl Driver {
             self.buf.unschedule(i);
         }
         self.buf.set_gap_deadline(i, None);
+        self.buf.clear_abandon(i);
         let now = self.now;
         let r = &mut self.buf.reqs[i];
         r.status = s;
@@ -2107,6 +2123,7 @@ impl Driver {
                 self.buf.reqs[i].gap_deadline = None;
             } else {
                 self.buf.abandon.remove(&key);
+                self.buf.reqs[i].abandon_deadline = None;
                 if self.buf.has_first_token(i, dl) {
                     continue;
                 }

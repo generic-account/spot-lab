@@ -1142,9 +1142,58 @@ mod readout_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::driver::{tests::run_partial_migration, FlowRec};
+    use crate::driver::{tests::{run_drained_before_warm, run_partial_migration}, FlowRec};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use spotlab_core::provider::BYTES_PER_GB;
+
+    /// Codex review of the drained-run fix, finding 2: a run that drains before t_warm still
+    /// has in-window intervals (the series cover [0, sim_end] with sim_end >= t_end), so the
+    /// role cost columns sum to the bill (the idle window [10, 100) is billed and settled), and
+    /// a request rejected at t = 0 is counted in the fleet arrivals.
+    #[test]
+    fn a_run_drained_before_t_warm_keeps_its_costs_and_arrivals() {
+        let d = run_drained_before_warm();
+        let reqs = d.requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs.iter().all(|r| r.final_t.is_some_and(|t| t < 10.0)), "drained before t_warm");
+        assert!(reqs.iter().any(|r| r.status == crate::driver::buffer::Status::Rejected && r.final_t == Some(0.0)));
+        let sim_end = d.obs.sim_end.unwrap();
+        assert_eq!(sim_end, 100.0);
+        // The frozen rest is cut only at t_warm and t_end.
+        let iv: Vec<(f64, f64)> = d.obs.role_rows.iter().map(|r| (r.t_lo, r.t_hi)).collect();
+        assert!(iv.len() <= 3, "{iv:?}");
+        assert_eq!(iv.last(), Some(&(10.0, 100.0)), "{iv:?}");
+        // Review finding 3 (recovery reference): the ts_role replica-seconds over the window
+        // include the frozen rest, as the summary occupancy does.
+        let replica_s: f64 = d
+            .obs
+            .role_rows
+            .iter()
+            .map(|r| r.gauge[0].replicas_serving as f64 * (r.t_hi.min(100.0) - r.t_lo.max(10.0)).max(0.0))
+            .sum();
+        assert_eq!(replica_s, 90.0);
+        let costs = d.role_costs();
+        // In-window rows carry the bill (gross plus settlement); earlier rows only gross.
+        let ts: f64 = costs
+            .iter()
+            .zip(&iv)
+            .filter(|(_, &(lo, hi))| 10.0 <= lo && hi <= 100.0)
+            .flat_map(|(r, _)| r.iter())
+            .map(|c| c[..5].iter().sum::<f64>() - c[5])
+            .sum();
+        let bill = d.artifacts(false).summary["bill"]["total"].as_f64().unwrap();
+        assert!(bill > 0.0 && (ts - bill).abs() < 1e-9 * bill, "ts_role costs {ts} vs bill {bill}");
+        let path = std::env::temp_dir().join(format!("spotlab-drained-{}.parquet", std::process::id()));
+        let (_, masks) = d.req_ok_masks();
+        d.ts_fleet_table(&masks).write(&path).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let batch = ParquetRecordBatchReaderBuilder::try_new(file).unwrap().build().unwrap().next().unwrap().unwrap();
+        std::fs::remove_file(path).unwrap();
+        let col = |name| batch.column_by_name(name).unwrap().as_any().downcast_ref::<UInt32Array>().unwrap().values().iter().map(|&x| u64::from(x)).sum::<u64>();
+        assert_eq!(col("arrivals"), 2);
+        assert_eq!(col("rejected"), 1);
+        assert_eq!(col("completions"), 1);
+    }
 
     #[test]
     fn transfer_charges_agree_across_billing_views() {
