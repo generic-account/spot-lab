@@ -881,7 +881,8 @@ impl Driver {
     }
 
     /// The run loop's wake time: now while Phase 8 work is due (spec §3.1, review B4), else
-    /// [`Self::next_external_excluding_starts`].
+    /// [`Self::next_external_excluding_starts`]. `run` inlines it to reuse the fence query.
+    #[cfg(test)]
     fn next_external(&self) -> Option<Time> {
         if self.rt_starts_due() {
             return Some(self.now);
@@ -924,7 +925,7 @@ impl Driver {
 
     /// Whether a role's IL pool has a worker taking new work.
     fn pool_active(&self, pool: PoolId) -> bool {
-        self.engine.pool_members(pool).iter().any(|(_, s)| *s == WorkerState::Active)
+        self.engine.pool_has_active(pool)
     }
 
     /// §8.3: the buffer holds work while the entry pool or (P/D) the decode pool has no active
@@ -965,8 +966,8 @@ impl Driver {
         let full = p.t_end + self.refund_horizon();
         // A pending detection (arch §8.9) launches the replacement: the tail must reach it.
         let kill_pending = self.ext.values().any(|e| matches!(e, Ext::Kill(_))) || self.loss.has_pending();
-        let env_in_tail = self.env.peek_time().is_some_and(|t| t < full);
-        let base = if self.skip_idle_tail && !kill_pending && !env_in_tail {
+        let env_in_tail = || self.env.peek_time().is_some_and(|t| t < full);
+        let base = if self.skip_idle_tail && !kill_pending && !env_in_tail() {
             p.t_end
         } else {
             full
@@ -985,7 +986,10 @@ impl Driver {
         // Second guard: loop iterations of any kind (engine or external) at one time.
         let (mut last_any, mut same_any) = (f64::NEG_INFINITY, 0u64);
         loop {
-            let t_ext = self.next_external();
+            // One query per step: the wake time and the engine's external fence (no state
+            // changes in between; `obs_tick` only writes the observer).
+            let fence = self.next_external_excluding_starts();
+            let t_ext = if self.rt_starts_due() { Some(self.now) } else { fence };
             // PP starts are released by the external phase after tie-time
             // completions, losses and notices have settled.
             let t_eng = self.engine.next_queued_event_time();
@@ -1014,7 +1018,8 @@ impl Driver {
                 _ => false,
             };
             if engine_first {
-                let o = self.engine_step()?;
+                self.engine.set_external_fence(fence);
+                let o = self.engine.step()?;
                 self.now = spotlab_core::max_time(self.now, o.time);
                 self.dispatch_engine(o)?;
             } else {

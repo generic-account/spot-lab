@@ -1361,10 +1361,16 @@ impl Driver {
         self.submit_pending()?;
         // Held engine starts, one at a time while nothing else is due at now (submission can
         // enqueue same-time arrivals; they and their completions settle first).
-        while self.engine.next_queued_event_time().is_none_or(|t| t > self.now)
-            && self.next_external_excluding_starts().is_none_or(|t| t > self.now)
-        {
-            self.engine.set_external_fence(self.next_external_excluding_starts());
+        loop {
+            if !self.engine.next_queued_event_time().is_none_or(|t| t > self.now) {
+                break;
+            }
+            // One query for the guard and the fence (nothing changes in between).
+            let fence = self.next_external_excluding_starts();
+            if !fence.is_none_or(|t| t > self.now) {
+                break;
+            }
+            self.engine.set_external_fence(fence);
             let Some(o) = self.engine.flush_next_start()? else { break };
             self.now = spotlab_core::max_time(self.now, o.time);
             self.dispatch_engine(o)?;
