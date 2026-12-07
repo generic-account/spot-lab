@@ -19,9 +19,9 @@ use super::instances::{LayoutSpec, MemberKey, MemberSlot};
 use super::readout::{MemberRow, PipeEnd, ReplicaEventRec, RoleDetectStats, RoleReplicaSummary, RuntimeReadout};
 use super::*;
 
-#[path = "pp_reshard.rs"]
+#[path = "reshard.rs"]
 mod reshard;
-pub(super) use reshard::{SsStats, SsTxn};
+pub(super) use reshard::{ReshardStats, ReshardTxn};
 
 /// Old name of [`ReloadMode`](super::readout::ReloadMode).
 pub use super::readout::ReloadMode as PpReload;
@@ -128,10 +128,10 @@ pub(crate) struct ReplicaRuntime {
     pub collecting: bool,
     pub events: Vec<ReplicaEventRec>,
     /// SPOTLAB: PP recovery (b). The in-flight role-wide re-shard (one per run: one role).
-    pub(super) txn: Option<SsTxn>,
+    pub(super) txn: Option<ReshardTxn>,
     next_txn: u64,
     /// SPOTLAB: PP recovery (b). Re-shard totals by role (`summary.pp.<role>.spotserve`).
-    pub(super) ss: BTreeMap<Role, SsStats>,
+    pub(super) ss: BTreeMap<Role, ReshardStats>,
     /// The warm fleet per PP role: its replica count and member devices per (zone, market)
     /// (`pp_spotserve`'s planned placement and the `spotserve` summary baseline).
     pub(super) warm: BTreeMap<Role, (usize, BTreeMap<(String, Market), usize>)>,
@@ -523,7 +523,7 @@ impl Driver {
     fn validate_pp_plan(&self, plan: &PpPlan, revision: Option<u64>, v3: bool) -> Result<Market, PpActionError> {
         use PpActionError::*;
         if let PlanScope::RoleWide { expected, .. } = &plan.scope {
-            // Role-wide plans go through `apply_pp_rolewide` (pp_spotserve only).
+            // Role-wide plans go through `apply_rolewide` (pp_spotserve only).
             return Err(if *expected != self.rt.role_epochs[&plan.role] { StaleRoleEpoch } else { Unsupported });
         }
         if plan.cutover != Cutover::WhenStopped {
@@ -725,13 +725,13 @@ impl Driver {
         plan: PpPlan,
         pre: Option<Vec<PlanLaunch>>,
         subject: Option<InstanceId>,
-    ) -> Result<PpActionOutcome, String> {
+    ) -> Result<Option<PpActionOutcome>, String> {
         if matches!(plan.scope, PlanScope::RoleWide { .. })
             && self.role_spec(plan.role).and_then(|s| s.pp.as_ref()).is_some_and(|p| p.reshard.is_some())
         {
             self.rt.action_revision.remove(&id);
             self.rt_drop_plan_launches(pre);
-            return self.apply_pp_rolewide(plan);
+            return self.apply_rolewide(id, plan);
         }
         let revision = self.rt.action_revision.remove(&id).flatten();
         let v3 = pre.is_some();
@@ -739,7 +739,7 @@ impl Driver {
             Ok(market) => market,
             Err(err) => {
                 self.rt_drop_plan_launches(pre);
-                return Ok(PpActionOutcome::Rejected(err));
+                return Ok(Some(PpActionOutcome::Rejected(err)));
             }
         };
         let mut pre: BTreeMap<usize, Option<LaunchAction>> =
@@ -810,7 +810,7 @@ impl Driver {
         if stopped {
             self.rt_authorize(key);
         }
-        Ok(PpActionOutcome::Applied { keys: vec![key], transaction: None })
+        Ok(Some(PpActionOutcome::Applied { keys: vec![key], transaction: None }))
     }
 
     /// A plan rejected after its launches were reserved at the call: their slots are freed.
@@ -1173,13 +1173,13 @@ impl Driver {
             slot.physical_gen = Some(gen);
         }
         if let [key] = members.as_slice() {
-            if let Some((plan, donors)) = self.pp_txn_load_plan(*key, instance)? {
+            if let Some((plan, donors)) = self.rt_txn_load_plan(*key, instance)? {
                 if plan.stages.is_empty() {
                     self.rt_finish_source_read(&members);
                 }
                 let first = self.flows.len();
                 self.execute_load_plan(instance, self.now, plan)?;
-                self.pp_txn_register_legs(first, donors);
+                self.rt_txn_register_legs(first, donors);
                 return Ok(());
             }
         }
@@ -1246,7 +1246,7 @@ impl Driver {
         !self.rt.loads.is_empty()
             || self.rt_activation_due()
             || self.engine.has_pending_starts()
-            || self.pp_txn_due()
+            || self.rt_txn_due()
     }
 
     /// A queued activation the start fence can act on now. A re-shard target waits (not due)
@@ -1254,14 +1254,7 @@ impl Driver {
     fn rt_activation_due(&self) -> bool {
         let txn = |k: &ExecutionKey| self.rt.replicas.get(k.replica.0).is_some_and(|r| r.in_txn);
         self.rt.pending_activations.keys().any(|k| !txn(k))
-            || self.rt.txn.as_ref().is_some_and(|t| {
-                // Review r3 (N1): a held transaction (broken fence) never publishes, so its
-                // targets are not due; time advances to the detection that aborts it.
-                t.staging
-                    && !t.keys.is_empty()
-                    && t.keys.iter().all(|k| self.rt.pending_activations.contains_key(k))
-                    && !self.ss_fence_broken(t)
-            })
+            || self.rt_txn_publish_due()
     }
 
     /// Phase 8: loads, re-shard steps, activations, then the engine's pending start.
@@ -1271,7 +1264,7 @@ impl Driver {
         if self.loss_detection_due(self.now) || !self.rt.drains.is_empty() || !self.rt.action_results.is_empty() {
             return Ok(());
         }
-        if self.pp_txn_step()? {
+        if self.rt_txn_step()? {
             return Ok(());
         }
         while let Some(intent) = self.rt.loads.pop_first() {
@@ -1282,7 +1275,7 @@ impl Driver {
                 return Ok(());
             }
         }
-        if self.pp_txn_publish()? {
+        if self.rt_txn_publish()? {
             return Ok(());
         }
         // Re-shard targets publish together (above); others activate one at a time.
@@ -1718,7 +1711,7 @@ impl RuntimeReadout for Driver {
             detect_s: self.role_detect_s(role),
             init_s: planned.init_s,
             reload: planned.reload,
-            spotserve: reshard.map(|r| self.ss_summary(role, r.init_s, planned.width)),
+            spotserve: reshard.map(|r| self.reshard_summary(role, r.init_s, planned.width)),
             ..Default::default()
         };
         super::outputs::integrate_replica_events(&self.rt.events, role, self.p.t_warm, end.min(self.p.t_end), &mut s);

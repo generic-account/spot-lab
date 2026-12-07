@@ -1405,7 +1405,7 @@ impl Driver {
     /// (`cancel_pending` until `StepOutcome.cancelled` reports it).
     fn end_request(&mut self, i: usize, s: Status) -> Result<(), String> {
         // SPOTLAB: PP recovery (b). A context owned by a re-shard transaction is not in IL.
-        if self.buf.reqs[i].status == Status::InEngine && self.pp_txn_drop_context(i) {
+        if self.buf.reqs[i].status == Status::InEngine && self.rt_txn_drop_context(i) {
             self.set_final(i, s);
             let r = &mut self.buf.reqs[i];
             r.delivered = r.delivered.max(r.committed);
@@ -1888,7 +1888,7 @@ impl Driver {
             // edge); everything else the generic route.
             let submitted = match (stage.kind, &stage.src, &stage.dst) {
                 (LoadKind::ReshardWeights | LoadKind::ReshardKv, IlEndpoint::Node(a), IlEndpoint::Node(b)) => {
-                    let proto = self.ss_flow_protocol(id);
+                    let proto = self.reshard_flow_protocol(id);
                     self.engine.submit_pp_fabric_flow(&fid, *a, *b, stage.bytes, proto.as_deref(), stage.cap_bytes_per_s)
                 }
                 _ => self.engine.submit_flow(&fid, stage.src, stage.dst, stage.bytes, stage.cap_bytes_per_s),
@@ -1941,7 +1941,7 @@ impl Driver {
         self.flows[k].stat = stat;
         let id = self.flows[k].instance;
         self.tr(|| format!("flow_done:{fid}"));
-        self.pp_txn_leg_done(fid);
+        self.rt_txn_leg_done(fid);
         self.rt_flow_done(fid);
         let i = self.insts.get_mut(&id).unwrap();
         let Some(load) = i.load.as_mut() else { return Ok(()) };
@@ -2370,8 +2370,10 @@ impl Driver {
                 }
                 Action::Launch(l) => self.apply_launch(l, subject)?,
                 Action::Reconfigure(id, plan, launches) => {
-                    let result = self.apply_pp_plan(id, plan, Some(launches), subject)?;
-                    self.rt.action_results.push_back((id, result));
+                    // `None`: the outcome is held for a hidden cause (spec §3.3, B5).
+                    if let Some(result) = self.apply_pp_plan(id, plan, Some(launches), subject)? {
+                        self.rt.action_results.push_back((id, result));
+                    }
                 }
                 Action::DrainReplica(key) => self.rt_drain_replica(key)?,
                 Action::KillReplica(key) => self.rt_kill_execution(key)?,
