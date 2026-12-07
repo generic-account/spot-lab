@@ -16,6 +16,15 @@ Deviations from the design below, decided during integration:
 - **`ReplaceAt::Kill` holds a noticed-alive member.** Under `replace_at = "kill"`, a repair that finds a noticed member still alive keeps it and replaces it only when the provider kill arrives.
 - **`replay_hold` deleted.** Under the replica-keyed visibility no visible action can supersede the hidden successor while the hold lasts, so its test scenario cannot arise; the test was removed.
 - **`tests_r3` ported.** The availability round-3 driver tests run on the replica-keyed API (`spotlab/src/driver/tests_r3.rs`). Three legacy drain-lifecycle tests have no v3 counterpart; the file ends with the reason for each. The scripted outputs-fixture policy pre-spins a standby and promotes it (make-before-break), as OPF does.
+- **PP1 reference recheck (Dec 7).** `pp1_reference.py check` was not recaptured after convergence. Rebuilding `b6f6362` reproduces the reference exactly. The converge merge `d29cf8a` moves 406 artifacts; main `c7bf18f` moves the same plus fin-obs's 94 listed drained-run series (the perf merges move nothing). Classes and reasons:
+  - **Format (every case):** manifest gains `components.handoff.{connector,kv_layers}`; new `replica_events.parquet`; `ts_replica` gains `replica_id`/`member_slot`; summary gains `replicas.<role>`; `outputs.json` schema and file sizes follow.
+  - **Replica-keyed actions:** `policy_action` rows now say `reconfigure`/`drain_replica`/`kill_workers` per replica (rows 1→2, 1→4, …; `drain` swaps `launch` for `reconfigure`).
+  - **No pre-created workers:** a replacement's worker exists only from its join, so weight-load flows have `worker = null`, `il_workers` lists only joined workers, and `ts_replica` has no rows for starting replicas.
+  - **Tracked drains:** a drained replica's instance shows as `inst_workers_killed` until the kill (was `inst_serving`).
+  - **Commit-at-retirement:** a pass spanning a kill commits no tokens (`output_tokens` −7 on `drain`, −14 on `replay`, one per resubmitted request); `replay` writes `kill_workers` per worker (6→7 events).
+  - **`pd`:** NIXL connector default and emit-at-retirement hand-offs (requests, flows and series move).
+  - **Float summation order:** last-digit changes in `busy_s` and `bill.noticed`.
+  - **Not yet explained (findings, blocking the recapture):** (1) `nic_burst` (`drain`, `replace_at = "notice"`, a replica still draining at the kill): the replacement now boots at 20 s but starts its weight load only at the kill (50 s), because its single-replica plan cuts over when the old execution stops; it joins at 80.7 s instead of 59.2 s, and the fixture no longer exercises the NIC burst-to-baseline step it exists for. `drain_notice` hides this because its replicas drain within 4 s. (2) `ts_role.replicas_starting` is 0 in every run: a replica being rebuilt is in state `reconfiguring`, which no `ts_role` gauge counts (`replicas_standby` is 0 by design: standbys are unassigned instances).
 
 ---
 
