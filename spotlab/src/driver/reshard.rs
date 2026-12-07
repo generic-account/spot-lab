@@ -600,7 +600,7 @@ impl Driver {
         if r.status != Status::InEngine || r.attempts != req.submission_attempt {
             return;
         }
-        req.lose_worker(self.now);
+        req.lose_worker();
         let r = &mut self.buf.reqs[i];
         r.delivered = req.num_output_tokens;
         r.first_token_t = req.first_token_time;

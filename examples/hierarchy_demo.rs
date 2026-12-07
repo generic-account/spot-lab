@@ -118,12 +118,12 @@ fn run_for_batch(num_concurrent: usize, share_prefix: bool) -> Vec<f64> {
     // out of pending_transfers (its transfer has completed).
     let dt = 0.01;
     let mut t = 0.0;
-    let _ = scheduler.schedule(t);
+    let _ = scheduler.run_pass_at(t);
     let mut completion_times = vec![None; num_concurrent];
     let mut was_in_pending = vec![false; num_concurrent];
     while completion_times.iter().any(|c| c.is_none()) && t < 60.0 {
         t += dt;
-        let _ = scheduler.schedule(t);
+        let _ = scheduler.run_pass_at(t);
         for (i, slot) in completion_times.iter_mut().enumerate() {
             if slot.is_some() {
                 continue;

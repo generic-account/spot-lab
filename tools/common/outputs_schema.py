@@ -176,7 +176,7 @@ ENUMS = {
     ("actions", "kind"): ACTION_KINDS,
     ("actions", "action"): POLICY_ACTIONS,
     ("actions", "reason"): ABORT_REASONS + ("notice",),
-    ("pass_entries", "outcome"): ("live", "stale", "cancelled", "wasted"),
+    ("pass_entries", "outcome"): ("live", "stale", "cancelled", "wasted", "killed"),
 }
 
 # slo_fail_<L> bits. Requests: TTFT > bound, TPOT > TPOT_max, max gap > g, not completed (then
@@ -444,7 +444,7 @@ PASS_ENTRIES = [
     Col("context_tokens", "u32", False, "tokens", "positions resident before the pass (prefix KV of a prefill chunk; context of a decode)"),
     Col("num_tokens", "u32", False, "tokens", "positions computed: the prefill chunk or the decode verify width"),
     Col("num_output", "u16", False, "tokens", "output tokens the pass produced for the entry (saturates)"),
-    Col("outcome", "dict", False, "-", "live (its attempt live at retirement) | stale (the request was preempted while the entry was in flight; num_output is the sampled token still delivered, 0 or 1) | cancelled (cancelled while in flight; num_output 0) | wasted (async V2: the request finished before this decode, formed past its EOS, retired; num_output 0). Non-live entries were computed and priced at submission"),
+    Col("outcome", "dict", False, "-", "live (its attempt live at retirement) | stale (the request was preempted while the entry was in flight; num_output is the sampled token still delivered, 0 or 1) | cancelled (cancelled while in flight; num_output 0) | wasted (async V2: the request finished before this decode, formed past its EOS, retired; num_output 0) | killed (its replica was killed while the pass computed: the pass row is cut at the kill, `end` = kill time; num_output 0). Non-live entries were computed and priced at submission"),
 ]
 
 PASS_STAGES = [

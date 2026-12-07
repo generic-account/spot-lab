@@ -20,7 +20,8 @@ pub mod spec;
 pub use engine::{
     Engine, EvictOutcome, FailedRequest, FailureReason, HandoffConnector, HandoffEnd, HandoffFlow, HandoffStats,
     HeldRequest, IterationInfo, MigrationAbortReason, MigrationConfig, MigrationEvent,
-    MigrationEventKind, MigrationMode, MigrationRefused, Placement, PassEntryEnd, PoolId, PpBatchRecord, PpComputeRecord, PpHopRecord, PpPassTimes, PassStageTimes, PassEventStats, PpPoolMeta, PpRequestRecord, PpTiming, PpTrace, PpVariant, StageSplit,
+    MigrationEventKind, MigrationMode, MigrationRefused, Placement, PassEntryEnd, PoolId, PpBatchRecord, PpComputeRecord, PpHopRecord, PpPassTimes, PpPoolMeta, PpRequestRecord, PpTiming, PpTrace, PpVariant, StageSplit,
+    PassEventStats, PassStageTimes, PipeConfig, QueueMode, StageTiming, Timeline,
     RequestProgress, RequestTiming, StepKind, StepOutcome, Topology, WorkerEvent, WorkerGauge,
     WorkerId, WorkerState,
 };
@@ -464,7 +465,7 @@ mod tests {
             let out = engine.step().unwrap();
             if let Some(it) = &out.iteration {
                 for p in &it.progress {
-                    progress.push((it.pool, p.request_id.clone(), p.was_prefill, p.num_tokens));
+                    progress.push((it.pool, p.request_id.to_string(), p.was_prefill, p.num_tokens));
                 }
             }
             done.extend(out.completions);
@@ -797,9 +798,14 @@ bandwidth = 1e12
         };
         let mut kv = build(RouterConfig::KvAware { load_weight: 1.0 });
         cold(&mut kv);
+        // Moved ([28, 4, 0, 0] before) by WP3's NIXL default at P = 1 (was first-token-with-KV):
+        // a delivered request now waits on its decoder with 1 recompute token left
+        // (`queued_prefill_tokens` = 1) until the in-flight decode pass retires; hand-offs land
+        // every 1 ms, so decoder 0 shows load 1 at every other routing and kv_aware alternates
+        // 0/1. It still piles onto the first decoders.
         assert_eq!(
             kv.decode_router_stats().unwrap().per_worker,
-            vec![28, 4, 0, 0]
+            vec![16, 15, 1, 0]
         );
 
         let mut kd = build(RouterConfig::KvAwareDecode { load_weight: 64.0 });

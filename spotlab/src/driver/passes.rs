@@ -162,6 +162,7 @@ impl PassSink {
             PassEntryEnd::Stale => "stale",
             PassEntryEnd::Cancelled => "cancelled",
             PassEntryEnd::Wasted => "wasted",
+            PassEntryEnd::Killed => "killed",
         };
         let flagged = it.progress.iter().map(|x| (x, "live")).chain(it.dropped.iter().map(|(x, k)| (x, end(*k))));
         for (x, outcome) in flagged {

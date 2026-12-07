@@ -255,7 +255,7 @@ pub fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     }
 
     let mut done: Vec<Done> = Vec::with_capacity(submitted);
-    let mut last_emit: HashMap<String, f64> = HashMap::new();
+    let mut last_emit: HashMap<std::sync::Arc<str>, f64> = HashMap::new();
     let mut itl: Vec<f64> = Vec::new();
     let mut iterations = 0u64;
     let mut busy_s = 0.0;
@@ -295,7 +295,7 @@ pub fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
             let finished: std::collections::HashSet<&str> =
                 o.completions.iter().map(|c| c.request_id.as_str()).collect();
             for p in it.progress.iter().filter(|p| !p.was_prefill) {
-                let terminal = finished.contains(p.request_id.as_str());
+                let terminal = finished.contains(&*p.request_id);
                 if !terminal {
                     acc_tokens += u64::from(p.num_output);
                     acc_passes += 1;
@@ -336,7 +336,7 @@ pub fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
             ));
         }
         for c in o.completions {
-            last_emit.remove(&c.request_id);
+            last_emit.remove(c.request_id.as_str());
             let line = *line_of
                 .get(&c.request_id)
                 .ok_or_else(|| format!("unknown completion {}", c.request_id))?;
