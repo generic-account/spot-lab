@@ -3277,20 +3277,21 @@ fn packed_w1_standby_promotion_binds_k_replicas_on_one_inst() {
     assert_no_dup_or_loss(&d);
 }
 
-/// §3.1 tie: a request held for an undetected loss that times out (T_abandon) inside the
+/// §3.1 tie: a request held for an undetected loss that times out (T_gap) inside the
 /// detection window is omitted from that loss's replay list at t_d.
 #[test]
 fn tie_timeout_while_held_for_detection() {
     // Round robin: requests 0, 2, 4 land on instance 0 (killed at 0.5, detected at 5.5). 0 and
-    // 2 (released at ~0, still decoding at 0.5) abandon at ~2, inside the window; 4 arrives at
-    // the dead worker in the window (4.0) and abandons at 6.0, after the detection.
+    // 2 (decoding at 0.5) stall and time out (T_gap, from their last commit) at ~2.5, inside
+    // the window; 4 arrives at the dead worker in the window (4.0), never commits, and is
+    // replayed at the detection.
     let f = Fx {
         reqs: vec![(0.0, 64, 8000), (0.01, 64, 8000), (0.02, 64, 8000), (0.03, 64, 8000), (4.0, 64, 8000), (4.01, 64, 8000)],
         events: vec![ev(1, 0.5, spot_pool(), 1.0)],
         notice: Some(Arc::new(LeadZero)),
         fleet: vec![active(Market::Spot), active(Market::OnDemand)],
         detect_s: 5.0,
-        t_abandon: 2.0,
+        t_gap: 2.0,
         ..Fx::default()
     };
     let (pol, _, calls) = recorded(drain(), false);
