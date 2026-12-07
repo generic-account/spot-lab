@@ -1,0 +1,18 @@
+# Use V1 for the eligibility check. The failure-free projection strips the
+# windowed settings, but P3c requires direct runs for their serving siblings.
+[environment]
+availability = "windowed"
+
+[environment.unavailable]
+scale = 1.0
+
+[runs]
+modes = ["failure_free"]
+
+[variants.spot.search.aggregated]
+spot_fraction = [0.25, 0.5, 0.058823529411764705, 0.5294117647058824, 1.0]
+
+[variants.comparator.search.aggregated]
+spot_fraction = [0.0]
+policy = ["drain"]
+standby = [0]

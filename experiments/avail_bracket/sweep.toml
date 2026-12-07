@@ -1,0 +1,11 @@
+command = "bash experiments/avail_bracket/worker.sh {block} {shard} 8"
+
+[[tasks]]
+block = "stage1"
+shard = "0/3"
+[[tasks]]
+block = "stage1"
+shard = "1/3"
+[[tasks]]
+block = "stage1"
+shard = "2/3"

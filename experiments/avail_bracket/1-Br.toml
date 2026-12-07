@@ -1,0 +1,9 @@
+[search]
+replace_at = "kill"
+
+[search.aggregated]
+policy = ["overprovision_fallback"]
+standby = [1]
+
+[environment]
+availability = "always"

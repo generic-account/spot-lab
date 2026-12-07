@@ -1,0 +1,14 @@
+# Selection remains frozen. plan.py retains only reps 9–12.
+[runs]
+n_heldout = 10
+
+[variants.spot.runs]
+modes = ["long_horizon"]
+
+[variants.comparator.runs]
+modes = ["failure_free"]
+
+[variants.comparator.search.aggregated]
+spot_fraction = [0.0]
+policy = ["drain"]
+standby = [0]
