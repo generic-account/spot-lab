@@ -111,6 +111,7 @@ impl Driver {
                     .filter(|r| r.state != ReplicaState::Serving)
                     .filter(|r| {
                         r.slots.iter().any(|s| s.occupant == Some(id))
+                            || (r.state == ReplicaState::Orphaned && r.members.iter().any(|m| m.instance == id))
                             || installed.is_some_and(|e| e.contains(&r.key()))
                             || self.rt.reserved(id).iter().any(|m| m.execution == r.key())
                     })

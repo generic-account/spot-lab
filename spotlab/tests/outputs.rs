@@ -91,7 +91,8 @@ struct Tab {
 impl Tab {
     fn read(p: &Path) -> Tab {
         let f = std::fs::File::open(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-        let r = ParquetRecordBatchReaderBuilder::try_new(f).unwrap().build().unwrap();
+        // One batch per file (the default batch is 1,024 rows; fixtures stay far below this).
+        let r = ParquetRecordBatchReaderBuilder::try_new(f).unwrap().with_batch_size(1 << 20).build().unwrap();
         let batches: Vec<RecordBatch> = r.map(|b| b.unwrap()).collect();
         let schema = batches.first().map(|b| b.schema());
         let batch = match schema {
@@ -148,7 +149,7 @@ fn arrow_select_concat(schema: &arrow_schema::SchemaRef, bs: &[RecordBatch]) -> 
     if bs.len() == 1 {
         return bs[0].clone();
     }
-    // Row groups hold ≤ 65,536 rows; the fixtures never need more than one batch per file.
+    // `read` asks for one batch of up to 2^20 rows; the fixtures never need more.
     panic!("{} batches for schema {schema:?}: extend the test reader", bs.len());
 }
 
