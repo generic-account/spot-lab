@@ -1197,7 +1197,7 @@ impl Driver {
             }
             Stage::InitDone if warm_standby => {
                 self.insts.get_mut(&id).unwrap().load = None;
-                self.rt_standby_ready(id);
+                return Ok(self.rt_standby_ready(id));
             }
             Stage::LoadDone | Stage::InitDone => {
                 for &key in members {
