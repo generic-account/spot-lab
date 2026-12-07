@@ -1985,10 +1985,10 @@
   },
   "replicas": {
     "aggregated": {
-      "degraded_replica_s": 142.3764748073914,
+      "degraded_replica_s": 6.0,
       "detect_s": 0.0,
       "init_s": 5.0,
-      "orphaned_replica_s": 136.3764748073914,
+      "orphaned_replica_s": 0.0,
       "planned_width": 1,
       "reconfiguring_replica_s": 6.0,
       "reload": "remote_all",
