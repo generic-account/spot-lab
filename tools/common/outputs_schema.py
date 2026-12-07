@@ -274,7 +274,7 @@ FLOWS = [
     Col("src", "dict", False, "-", "source endpoint (`external:weights`, `instance:<id>`)"),
     Col("dst", "dict", False, "-", "destination endpoint"),
     Col("instance", "u64", True, "-", "owning instance (hand-offs: source instance)"),
-    Col("worker", "u32", True, "-", "leader worker (weight loads: the replica being loaded; hand-offs: destination)"),
+    Col("worker", "u32", True, "-", "leader worker (hand-offs: destination; null for weight loads, whose worker exists only from the join)"),
     Col("src_worker", "u32", True, "-", "hand-offs: source leader worker"),
     Col("dst_instance", "u64", True, "-", "hand-offs: destination instance"),
     Col("copy", "u32", True, "-", "hand-offs: request copy index"),

@@ -1,5 +1,11 @@
 //! WP R3 (availability.md rev. 7, §7 R3 row): refusal probes and details, drain completion
 //! (§3.5.4), typed notes, `summary.{availability, fleet_mix, event_stream, subwindows}` (§5).
+//!
+//! Ported to the replica-keyed policy API (docs/design/convergence.md §2f): a drain is
+//! `drain_replica(execution)`, its completion `on_replica_drained(successor)` (always delivered;
+//! the legacy `wants_drained` opt-in is gone), and an active launch or a standby promotion is a
+//! `reconfigure` plan. Legacy scenarios without a v3 counterpart are listed, with the reason
+//! and the covering test, at the end of this file.
 
 use std::collections::BTreeMap;
 
@@ -7,8 +13,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use spotlab_core::env::{DurationDist, Trigger, WindowParams, WindowStart};
 use spotlab_core::{
-    LaunchDecision, LaunchKey, LaunchOutcome, LaunchPurpose, LaunchRequest, NoteReason, PolicyNote, RebalanceTransition,
-    RecoveryOutcome, RecoveryPhase, WindowOutcome,
+    Cutover, LaunchDecision, LaunchKey, LaunchOutcome, LaunchPurpose, LaunchRequest, NoteReason, Plan, PlanScope,
+    PlanTicket, PolicyNote, RebalanceTransition, RecoveryOutcome, RecoveryPhase, ReplicaId, ReplicaPlan,
+    ReplicaTarget, SlotTarget, WindowOutcome,
 };
 
 use super::*;
@@ -16,47 +23,101 @@ use super::*;
 // ---------------------------------------------------------------------------------------------
 // fixtures
 
-/// A scripted policy for driver mechanics: drains, terminates, launches and notes at timers,
-/// drains at `on_ready`, and (with `track`) terminates on `on_drained`.
+fn req(m: Market, purpose: LaunchPurpose) -> LaunchRequest {
+    LaunchRequest {
+        role: Role::Aggregated,
+        instance_type: TY.into(),
+        market: m,
+        standby: false,
+        weights_resident: false,
+        purpose,
+    }
+}
+
+/// A plan creating one new width-1 replica in the planned layout, its slot `slot`.
+fn new_replica(ctx: &dyn Ctx, slot: SlotTarget) -> Plan {
+    let layout = ctx.layouts(Role::Aggregated)[0].0;
+    Plan {
+        role: Role::Aggregated,
+        scope: PlanScope::Single,
+        cutover: Cutover::WhenStopped,
+        replicas: vec![ReplicaPlan { target: ReplicaTarget::New, layout, slots: vec![slot] }],
+    }
+}
+
+/// The instance a plan's first launch got (launched or scheduled).
+fn launched(ticket: &PlanTicket) -> Option<InstanceId> {
+    match ticket.launches.first()?.2 {
+        LaunchOutcome::Launched(id) | LaunchOutcome::Scheduled { id, .. } => Some(id),
+        LaunchOutcome::Unavailable { .. } => None,
+    }
+}
+
+/// The (width-1) instance of replica `r`, as the policy sees it.
+fn member(ctx: &dyn Ctx, r: ReplicaId) -> Option<InstanceId> {
+    ctx.replica(r)?.members.first().map(|m| m.instance)
+}
+
+/// A scripted policy for driver mechanics: drains, terminates, launches and kills workers at
+/// timers, drains at the first execution `on_replica_ready`, and terminates on
+/// `on_replica_drained`. Drains are of the executions on the named instances; log lines name
+/// instances (a drained replica through the drain that named it).
 #[derive(Default)]
 struct Tracker {
-    track: bool,
     log: Log,
-    /// Timer tag → instances to drain.
+    /// Timer tag → instances whose executions to drain.
     timer_drains: BTreeMap<u64, Vec<u64>>,
+    /// Timer tag → instances whose executions' workers to kill.
     timer_worker_kills: BTreeMap<u64, Vec<u64>>,
     /// Timer tag → instances to terminate.
     timer_terminates: BTreeMap<u64, Vec<u64>>,
-    /// Timer tag → standbys to promote (after that timer's drains).
-    timer_promotes: BTreeMap<u64, Vec<u64>>,
-    /// Timer tag → an active launch in this market.
+    /// Timer tag → an active launch (a new replica) in this market.
     timer_launch: BTreeMap<u64, Market>,
-    /// Drained at the first `on_ready`, followed by `set_timer(now, 99)`.
+    /// Drained at the first execution `on_replica_ready`, followed by `set_timer(now, 99)`.
     ready_drains: Vec<u64>,
-    /// `on_drained(a)` also terminates these.
+    /// `on_replica_drained` for instance `a` also terminates these.
     drained_terminates: BTreeMap<u64, Vec<u64>>,
     /// Timer tag that calls `set_timer(NaN)` / `fail`.
     nan_timer: Option<u64>,
     fail_timer: Option<u64>,
-    /// `on_drained` also launches an on-demand instance, then arms `set_timer(now, 98)`.
+    /// `on_replica_drained` also launches an on-demand replica, then arms `set_timer(now, 98)`.
     drained_launch_timer: bool,
-    /// `on_drained` leaves the instance alive (no terminate).
+    /// `on_replica_drained` leaves the instance alive (no terminate).
     drained_keep: bool,
     ready_done: bool,
+    /// Replica → the instance whose execution the policy drained.
+    drained_of: BTreeMap<ReplicaId, InstanceId>,
+    /// Instance → the execution keys the policy drained there (worker kills reuse them).
+    drained_keys: BTreeMap<InstanceId, Vec<ExecutionKey>>,
+}
+
+impl Tracker {
+    fn drain(&mut self, ctx: &mut dyn Ctx, inst: InstanceId) {
+        for key in ctx.instance_replicas(inst) {
+            self.drained_of.insert(key.replica, inst);
+            self.drained_keys.entry(inst).or_default().push(key);
+            ctx.drain_replica(key);
+        }
+    }
 }
 
 impl RecoveryPolicy for Tracker {
     fn name(&self) -> &'static str {
         "tracker"
     }
-    fn on_notice(&mut self, _: &mut dyn Ctx, _: InstanceId, _: Time) {}
-    fn on_kill(&mut self, _: &mut dyn Ctx, _: InstanceId, _: &[RequestId], _: bool) {}
-    fn on_ready(&mut self, ctx: &mut dyn Ctx, inst: InstanceId) {
+    fn on_member_notice(&mut self, _: &mut dyn Ctx, _: Option<ExecutionKey>, _: InstanceId, _: Time) {}
+    fn on_replica_lost(&mut self, ctx: &mut dyn Ctx, lost: &ReplicaLost) {
+        let r = lost.failed_execution.map_or("-".to_string(), |k| k.replica.0.to_string());
+        self.log.lock().unwrap().push(format!("on_lost:{r}@{}", ctx.now()));
+        resubmit_now(ctx, lost_ids(lost));
+    }
+    fn on_replica_ready(&mut self, ctx: &mut dyn Ctx, key: Option<ExecutionKey>, standby: Option<InstanceId>) {
+        let inst = key.and_then(|k| member(ctx, k.replica)).or(standby).unwrap();
         self.log.lock().unwrap().push(format!("on_ready:{}@{}", inst.0, ctx.now()));
-        if !self.ready_done && !self.ready_drains.is_empty() {
+        if key.is_some() && !self.ready_done && !self.ready_drains.is_empty() {
             self.ready_done = true;
-            for &i in &self.ready_drains {
-                ctx.drain(InstanceId(i));
+            for i in self.ready_drains.clone() {
+                self.drain(ctx, InstanceId(i));
             }
             let now = ctx.now();
             ctx.set_timer(now, 99);
@@ -64,27 +125,22 @@ impl RecoveryPolicy for Tracker {
     }
     fn on_timer(&mut self, ctx: &mut dyn Ctx, tag: u64) {
         self.log.lock().unwrap().push(format!("on_timer:{tag}@{}", ctx.now()));
-        for &i in self.timer_drains.get(&tag).into_iter().flatten() {
-            ctx.drain(InstanceId(i));
+        for i in self.timer_drains.get(&tag).cloned().into_iter().flatten() {
+            self.drain(ctx, InstanceId(i));
         }
         for &i in self.timer_worker_kills.get(&tag).into_iter().flatten() {
-            ctx.kill_workers(InstanceId(i));
+            let inst = InstanceId(i);
+            let keys = self.drained_keys.get(&inst).cloned().unwrap_or_else(|| ctx.instance_replicas(inst));
+            for key in keys {
+                ctx.kill_workers(key);
+            }
         }
         for &i in self.timer_terminates.get(&tag).into_iter().flatten() {
             ctx.terminate(InstanceId(i));
         }
-        for &i in self.timer_promotes.get(&tag).into_iter().flatten() {
-            ctx.promote_standby(InstanceId(i));
-        }
         if let Some(&m) = self.timer_launch.get(&tag) {
-            ctx.launch(LaunchRequest {
-                role: Role::Aggregated,
-                instance_type: TY.into(),
-                market: m,
-                standby: false,
-                weights_resident: false,
-                purpose: LaunchPurpose::Replacement,
-            });
+            let plan = new_replica(ctx, SlotTarget::Launch(req(m, LaunchPurpose::Replacement)));
+            ctx.reconfigure(plan).unwrap();
         }
         if self.nan_timer == Some(tag) {
             ctx.set_timer(f64::NAN, 5);
@@ -93,10 +149,12 @@ impl RecoveryPolicy for Tracker {
             ctx.fail("boom".into());
         }
     }
-    fn on_drained(&mut self, ctx: &mut dyn Ctx, inst: InstanceId) {
+    fn on_replica_drained(&mut self, ctx: &mut dyn Ctx, successor: ExecutionKey) {
+        let inst = self.drained_of[&successor.replica];
         self.log.lock().unwrap().push(format!("on_drained:{}@{}", inst.0, ctx.now()));
-        let v = ctx.instance(inst).unwrap();
-        assert!(v.draining_since.is_some(), "view exposes draining_since");
+        let v = ctx.replica(successor.replica).unwrap();
+        assert_eq!(v.key, successor, "the view shows the successor execution");
+        assert!(v.draining_since.is_none(), "the successor is not draining");
         if !self.drained_keep {
             ctx.terminate(inst);
         }
@@ -104,20 +162,11 @@ impl RecoveryPolicy for Tracker {
             ctx.terminate(InstanceId(i));
         }
         if self.drained_launch_timer {
-            ctx.launch(LaunchRequest {
-                role: Role::Aggregated,
-                instance_type: TY.into(),
-                market: Market::OnDemand,
-                standby: false,
-                weights_resident: false,
-                purpose: LaunchPurpose::Replacement,
-            });
+            let plan = new_replica(ctx, SlotTarget::Launch(req(Market::OnDemand, LaunchPurpose::Replacement)));
+            ctx.reconfigure(plan).unwrap();
             let now = ctx.now();
             ctx.set_timer(now, 98);
         }
-    }
-    fn wants_drained(&self) -> bool {
-        self.track
     }
     fn set_role_targets(&mut self, targets: &BTreeMap<Role, u32>) {
         self.log.lock().unwrap().push(format!("targets:{targets:?}"));
@@ -212,7 +261,7 @@ fn probe_fx(probe: Option<f64>) -> Fx {
 /// the opener and the namespace.
 #[test]
 fn refusals_probe_every_180_s_with_details() {
-    let d = driver(probe_fx(Some(180.0)), Box::<Drain>::default()).run().unwrap().driver;
+    let d = driver(probe_fx(Some(180.0)), Box::new(drain())).run().unwrap().driver;
     let ts: Vec<f64> = rows(&d, "launch_unavailable").iter().map(|e| e.t).collect();
     assert_eq!(ts, vec![220.0, 400.0, 580.0, 760.0, 940.0, 1120.0]);
     for e in rows(&d, "launch_unavailable") {
@@ -227,7 +276,7 @@ fn refusals_probe_every_180_s_with_details() {
     assert_eq!(launches, vec![1300.0]);
     // Review minor: without `unavailable.params` the refusal rows keep the legacy keys only.
     let legacy = Fx { avail_out: AvailOutputs::default(), ..probe_fx(None) };
-    let l = driver(legacy, Box::<Drain>::default()).run().unwrap().driver;
+    let l = driver(legacy, Box::new(drain())).run().unwrap().driver;
     let keys: Vec<Vec<String>> =
         rows(&l, "launch_unavailable").iter().map(|e| e.details.as_object().unwrap().keys().cloned().collect()).collect();
     assert!(!keys.is_empty());
@@ -248,7 +297,7 @@ fn refusals_probe_every_180_s_with_details() {
     assert_eq!(keys(&a.summary["availability"]["per_pool"]), keys(&a.summary["per_pool"]));
     assert!(keys(&a.summary["per_pool"]).iter().any(|k| k.ends_with("|on_demand")));
     // ... also with an explicit pool universe that omits the instantiated on-demand market.
-    let mut d = driver(probe_fx(Some(180.0)), Box::<Drain>::default());
+    let mut d = driver(probe_fx(Some(180.0)), Box::new(drain()));
     d.p.pool_universe = vec![spot_pool()];
     let a = d.run().unwrap().driver.artifacts(false);
     assert_eq!(keys(&a.summary["availability"]["per_pool"]), keys(&a.summary["per_pool"]));
@@ -257,7 +306,7 @@ fn refusals_probe_every_180_s_with_details() {
     let od = &a.summary["availability"]["per_pool"][od_pool().to_string()];
     assert_eq!(od["events_run"], 0);
     // The oracle: the true end, one refusal, the launch at 1220.
-    let d = driver(probe_fx(None), Box::<Drain>::default()).run().unwrap().driver;
+    let d = driver(probe_fx(None), Box::new(drain())).run().unwrap().driver;
     let r = rows(&d, "launch_unavailable");
     assert_eq!(r.len(), 1);
     assert_eq!(f(&r[0].details["retry_at_s"]), 1220.0);
@@ -271,7 +320,7 @@ fn refusals_probe_every_180_s_with_details() {
 fn refusal_reasons() {
     let mut fx = probe_fx(Some(180.0));
     fx.availability = Some(windowed(Trigger::EveryEvent, one_k(), Some(0.0)));
-    let d = driver(fx, Box::new(OverprovisionFallback::new(true))).run().unwrap().driver;
+    let d = driver(fx, Box::new(opf())).run().unwrap().driver;
     let r = rows(&d, "launch_unavailable");
     assert_eq!(r[0].details["reason"], "window");
     assert_eq!(r[1].details["reason"], "od_in_spot_window");
@@ -334,8 +383,8 @@ fn window_details_are_common_random_numbers() {
         let d = driver(fx, p).run().unwrap().driver;
         d.events.iter().filter(|e| e.kind == "pool_event").map(|e| e.details["window"].clone()).collect::<Vec<_>>()
     };
-    let a = run(vec![active(Market::Spot), active(Market::OnDemand)], Box::<Drain>::default());
-    let b = run(vec![active(Market::Spot), active(Market::Spot), active(Market::Spot)], Box::<Replay>::default());
+    let a = run(vec![active(Market::Spot), active(Market::OnDemand)], Box::new(drain()));
+    let b = run(vec![active(Market::Spot), active(Market::Spot), active(Market::Spot)], Box::new(replay()));
     assert_eq!(a.len(), 12);
     assert_eq!(a, b);
     let kinds: std::collections::BTreeSet<_> = a.iter().map(|w| w["outcome"].as_str().unwrap().to_string()).collect();
@@ -366,14 +415,14 @@ fn set_timer_nan_and_fail_are_policy_errors() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// drain completion (§3.5.4)
+// drain completion (§3.5.4; v3: `drain_replica` → `on_replica_drained(successor)`)
 
-/// Test 1: a busy instance drained at a timer retires when its last request completes (an engine
-/// step, no external event then): `on_drained` and the terminate happen at that t, once.
+/// Test 1: a busy execution drained at a timer retires when its last request completes (an
+/// engine step, no external event then): `on_replica_drained` and the terminate happen at that
+/// t, once.
 #[test]
 fn drained_isolated_retirement() {
     let (p, log) = tracker(|t| {
-        t.track = true;
         t.timer_drains.insert(1, vec![0]);
     });
     let mut d = driver(Fx { reqs: busy_reqs(6, 0.0, 0.2), ..Fx::default() }, p);
@@ -391,22 +440,22 @@ fn drained_isolated_retirement() {
         .filter_map(|r| r.completion_t)
         .fold(f64::NEG_INFINITY, f64::max);
     assert!(last > 1.0, "instance 0 still had work at the drain");
-    assert!(t >= last, "on_drained at {t} before its last completion {last}");
+    assert!(t >= last, "on_replica_drained at {t} before its last completion {last}");
     let i0 = d.instances().find(|i| i.id() == InstanceId(0)).unwrap();
     assert_eq!(i0.end, Some((t, EndKind::UserTerminate)));
     // No external event at t: the wake came from the engine step.
     assert!(!log.iter().any(|s| s.starts_with("on_timer:") && s.ends_with(&format!("@{t}"))));
-    assert!(pos(&d.trace, "drained:0") < pos(&d.trace, "on_drained:0"));
+    // A graceful retirement is not a loss.
+    assert!(!log.iter().any(|s| s.starts_with("on_lost:0")), "{log:#?}");
 }
 
-/// Test 2 and the step-6a batch: `on_ready` at t drains three idle instances and arms a timer at
-/// t. The barrier absorbs the retirements, so both live completions are dispatched at t before
-/// the timer, once each; the third, terminated by the first `on_drained`, is a stale wake
-/// consumed without a callback.
+/// Test 2 and the step-6a batch: `on_replica_ready` at t drains three idle executions and arms
+/// a timer at t. Both live completions are dispatched at t before the timer, once each; the
+/// third instance, terminated by the first `on_replica_drained`, ends as a loss (its drain
+/// never completes).
 #[test]
 fn drained_during_external_step_before_same_t_timer() {
     let (p, log) = tracker(|t| {
-        t.track = true;
         t.timer_launch.insert(1, Market::OnDemand);
         t.ready_drains = vec![0, 1, 2];
         t.drained_terminates.insert(0, vec![2]);
@@ -429,16 +478,15 @@ fn drained_during_external_step_before_same_t_timer() {
         let i = d.instances().find(|i| i.id() == InstanceId(id)).unwrap();
         assert_eq!(i.end, Some((14.0, EndKind::UserTerminate)));
     }
-    assert!(d.ext.is_empty() || d.ext.keys().all(|k| k.1 != C_DRAINED));
 }
 
-/// Review M1: an `on_drained` callback that launches with zero pending and boot delays (a same-t stage
-/// key ahead of the timer class) and arms a timer at t: the due timer still runs in that pass,
-/// before the new instance's first stage and before step 7.
+/// Review M1: an `on_replica_drained` callback that launches with zero pending and boot delays
+/// (a same-t stage) and arms a timer at t: the timer still runs at t. v3 phase order
+/// (convergence.md §3.1): the new instance's same-t stage (phase 4) precedes the timer
+/// (phase 6); the stages after t follow it.
 #[test]
 fn drained_callback_stage_does_not_defer_due_timer() {
     let (p, log) = tracker(|t| {
-        t.track = true;
         t.timer_drains.insert(1, vec![0]);
         t.drained_launch_timer = true;
     });
@@ -449,18 +497,19 @@ fn drained_callback_stage_does_not_defer_due_timer() {
     let log = lines(&log);
     assert!(at(&log, "on_drained:0@1") < at(&log, "on_timer:98@1"), "{log:#?}");
     let new = d.instances().map(|i| i.id().0).max().unwrap();
-    let stage = d.trace.iter().position(|s| s.starts_with(&format!("stage:{new}:"))).expect("stage");
-    assert!(pos(&d.trace, "timer:98") < stage, "{:#?}", d.trace);
+    let timer = pos(&d.trace, "timer:98");
+    assert!(pos(&d.trace, &format!("stage:{new}:BootDone")) < timer, "{:#?}", d.trace);
+    assert!(timer < pos(&d.trace, &format!("stage:{new}:LoadDone")), "{:#?}", d.trace);
 }
 
-/// Review M2: a tracked drain fences startup. A pending launch (no replica yet) and a booting
-/// one are drained; `on_drained` keeps both alive. Their pending stages are void: the pending
-/// one never gets replicas, neither ever joins, and each completion is reported once.
+/// Review M2, v3: draining an execution that is still starting up (its member pending or
+/// booting) fences it. The build is invalidated as a startup retirement (`on_replica_lost`, not
+/// `on_replica_drained`). The instance stays alive (a reservation the successor may reuse): it
+/// may finish launching and booting, but never loads, initializes or joins.
 #[test]
 fn drained_fences_pending_and_starting_launches() {
     for (pending_s, drain_t) in [(10.0, 2.0), (0.0, 3.0)] {
         let (p, log) = tracker(|t| {
-            t.track = true;
             t.drained_keep = true;
             t.timer_launch.insert(1, Market::OnDemand);
             t.timer_drains.insert(2, vec![2]);
@@ -472,77 +521,24 @@ fn drained_fences_pending_and_starting_launches() {
         timer(&mut d, drain_t, 2);
         let d = d.run().unwrap().driver;
         let log = lines(&log);
-        let ds: Vec<&String> = log.iter().filter(|s| s.starts_with("on_drained:")).collect();
-        assert_eq!(ds.len(), 1, "{log:#?}");
+        assert!(!log.iter().any(|s| s.starts_with("on_drained:")), "{log:#?}");
+        assert!(log.contains(&format!("on_lost:2@{drain_t}")), "{log:#?}");
         assert!(!log.iter().any(|s| s.starts_with("on_ready:2")), "{log:#?}");
         let i2 = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
         let workers = d.inst_workers(i2.id());
         assert!(i2.end.is_none() && workers.is_empty(), "{workers:?}");
-        if pending_s > 0.0 {
-            assert!(!d.trace.iter().any(|s| s.starts_with("stage:2:")), "{:#?}", d.trace);
-            assert_eq!(ds[0], &format!("on_drained:2@{drain_t}"));
+        for stage in ["stage:2:LoadDone", "stage:2:InitDone"] {
+            assert!(!d.trace.iter().any(|s| s == stage), "{:#?}", d.trace);
         }
         assert!(!d.trace.iter().any(|s| s.starts_with("joined:")));
     }
 }
 
-/// Confirmation review M1: a tracked drain is terminal except for terminate. Promoting a drained
-/// standby (resident: PromoteDone would join retired replicas; nonresident: a weight load for no
-/// worker) or one drained earlier in the same callback is a policy error, with no new stage.
-#[test]
-fn drained_standby_cannot_be_promoted() {
-    for (resident, same_callback) in [(true, false), (false, false), (true, true), (false, true)] {
-        let (p, log) = tracker(|t| {
-            t.track = true;
-            t.drained_keep = true;
-            t.timer_drains.insert(1, vec![1]);
-            t.timer_promotes.insert(if same_callback { 1 } else { 2 }, vec![1]);
-        });
-        let sb = FleetEntry { weights_resident: resident, ..standby(Market::Spot) };
-        let fx = Fx {
-            fleet: vec![active(Market::Spot), sb],
-            lifecycle: Lifecycle { standby_weights_resident: resident, ..Fx::default().lifecycle },
-            ..Fx::default()
-        };
-        let mut d = driver(fx, p);
-        timer(&mut d, 20.0, 1);
-        timer(&mut d, 30.0, 2);
-        let e = d.run().err().unwrap_or_else(|| panic!("promotion accepted (resident {resident})"));
-        assert!(e.starts_with("policy error: promote_standby(1)") && e.contains("draining"), "{e}");
-        if !same_callback {
-            assert!(lines(&log).iter().any(|s| s.starts_with("on_drained:1@20")), "{:#?}", lines(&log));
-        }
-    }
-}
-
-/// R4 follow-up: reject worker kills on draining and drained instances, including when the
-/// drain is buffered earlier in the same callback.
-#[test]
-fn tracked_draining_or_drained_workers_cannot_be_killed() {
-    for (same_callback, busy) in [(true, false), (false, false), (false, true)] {
-        let (p, log) = tracker(|t| {
-            t.track = true;
-            t.drained_keep = true;
-            t.timer_drains.insert(1, vec![0]);
-            t.timer_worker_kills.insert(if same_callback { 1 } else { 2 }, vec![0]);
-        });
-        let reqs = if busy { busy_reqs(6, 0.0, 0.2) } else { vec![] };
-        let mut d = driver(Fx { reqs, ..Fx::default() }, p);
-        timer(&mut d, 1.0, 1);
-        timer(&mut d, 1.001, 2);
-        let err = d.run().err().expect("worker kill rejected");
-        assert!(err.starts_with("policy error: kill_workers(0)") && err.contains("draining"), "{err}");
-        if !same_callback {
-            assert_eq!(lines(&log).iter().any(|s| s.starts_with("on_drained:0")), !busy);
-        }
-    }
-}
-
-/// Test 4: a terminate (`killed: true`) of a draining instance never yields `on_drained`.
+/// Test 4: a terminate of a draining instance never yields `on_replica_drained`: the execution
+/// ends as a loss.
 #[test]
 fn drained_never_after_a_kill() {
     let (p, log) = tracker(|t| {
-        t.track = true;
         t.timer_drains.insert(1, vec![0]);
         t.timer_terminates.insert(2, vec![0]);
     });
@@ -550,37 +546,35 @@ fn drained_never_after_a_kill() {
     timer(&mut d, 1.0, 1);
     timer(&mut d, 1.5, 2);
     let d = d.run().unwrap().driver;
-    assert!(!lines(&log).iter().any(|s| s.starts_with("on_drained")));
-    assert!(!d.trace.iter().any(|s| s.starts_with("drained:")));
+    let log = lines(&log);
+    assert!(!log.iter().any(|s| s.starts_with("on_drained")), "{log:#?}");
+    assert!(!d.trace.iter().any(|s| s.starts_with("on_replica_drained:")));
+    assert!(log.contains(&"on_lost:0@1.5".to_string()), "{log:#?}");
+    assert_no_dup_or_loss(&d);
 }
 
-/// Test 5: without tracked drains (the policy does not opt in) the driver adds nothing: no wake,
-/// no barrier, no `on_drained` (the goldens pin byte identity of every legacy output).
+/// R4 follow-up, v3: a worker kill of a draining execution ends it as a loss (the OPF drain
+/// timeout relies on this); once the drain has completed, the old key is stale and the kill a
+/// no-op.
 #[test]
-fn drained_legacy_untracked_adds_nothing() {
-    let run = |track: bool| {
+fn draining_workers_killed_end_as_a_loss_and_drained_keys_are_stale() {
+    for (gap, busy) in [(0.0, true), (0.001, true), (0.001, false)] {
         let (p, log) = tracker(|t| {
-            t.track = track;
+            t.drained_keep = true;
             t.timer_drains.insert(1, vec![0]);
+            t.timer_worker_kills.insert(if gap == 0.0 { 1 } else { 2 }, vec![0]);
         });
-        let mut d = driver(Fx { reqs: busy_reqs(6, 0.0, 0.2), ..Fx::default() }, p);
+        let reqs = if busy { busy_reqs(6, 0.0, 0.2) } else { vec![] };
+        let mut d = driver(Fx { reqs, ..Fx::default() }, p);
         timer(&mut d, 1.0, 1);
-        (d.run().unwrap().driver, lines(&log))
-    };
-    let (d, log) = run(false);
-    assert!(!log.iter().any(|s| s.starts_with("on_drained")));
-    assert!(!d.trace.iter().any(|s| s.starts_with("drained:") || s.starts_with("on_drained:")));
-    // The instance keeps running (no terminate) and every request completes.
-    assert!(d.instances().find(|i| i.id() == InstanceId(0)).unwrap().end.is_none());
-    assert_no_dup_or_loss(&d);
-    // Tracking changes only the added lines and what the callback does.
-    let (t, _) = run(true);
-    let strip = |v: &[String]| -> Vec<String> {
-        v.iter().filter(|s| !s.starts_with("drained:") && !s.starts_with("on_drained:")).cloned().collect()
-    };
-    let (a, b) = (strip(&d.trace), strip(&t.trace));
-    let n = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    assert!(n > 0 && b.len() > n);
+        timer(&mut d, 1.0 + gap, 2);
+        let d = d.run().unwrap().driver;
+        let log = lines(&log);
+        let drained = log.iter().any(|s| s.starts_with("on_drained:0"));
+        let lost = log.iter().any(|s| s.starts_with("on_lost:0"));
+        assert_eq!((drained, lost), (!busy, busy), "{log:#?}");
+        assert_no_dup_or_loss(&d);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -601,49 +595,44 @@ impl spotlab_core::Availability for SpotLater {
     }
 }
 
-/// Launches (immediate and scheduled), promotes, drains and terminates at timer 1, noting each
+/// Launches (scheduled and immediate), promotes, drains and terminates at timer 1, noting each
 /// right after its action.
 struct Noter;
 impl RecoveryPolicy for Noter {
     fn name(&self) -> &'static str {
         "noter"
     }
-    fn on_notice(&mut self, _: &mut dyn Ctx, _: InstanceId, _: Time) {}
-    fn on_kill(&mut self, _: &mut dyn Ctx, _: InstanceId, _: &[RequestId], _: bool) {}
-    fn on_ready(&mut self, _: &mut dyn Ctx, _: InstanceId) {}
+    fn on_member_notice(&mut self, _: &mut dyn Ctx, _: Option<ExecutionKey>, _: InstanceId, _: Time) {}
     fn on_timer(&mut self, ctx: &mut dyn Ctx, _: u64) {
-        let req = |m: Market, p: LaunchPurpose| LaunchRequest {
-            role: Role::Aggregated,
-            instance_type: TY.into(),
-            market: m,
-            standby: false,
-            weights_resident: false,
-            purpose: p,
-        };
-        let LaunchOutcome::Scheduled { id: r, .. } = ctx.launch(req(Market::Spot, LaunchPurpose::Rebalance)) else {
-            panic!("scheduled")
-        };
+        let spot = new_replica(ctx, SlotTarget::Launch(req(Market::Spot, LaunchPurpose::Rebalance)));
+        let ticket = ctx.reconfigure(spot).unwrap();
+        assert!(matches!(ticket.launches[0].2, LaunchOutcome::Scheduled { .. }), "{ticket:?}");
+        let r = launched(&ticket).unwrap();
         ctx.note(PolicyNote::Rebalance {
             od: InstanceId(0),
             spot: Some(r),
             transition: RebalanceTransition::PrespinStarted,
             reason: NoteReason::None,
         });
-        let LaunchOutcome::Launched(o) = ctx.launch(req(Market::OnDemand, LaunchPurpose::Fallback)) else {
-            panic!("launched")
-        };
+        let od = new_replica(ctx, SlotTarget::Launch(req(Market::OnDemand, LaunchPurpose::Fallback)));
+        let ticket = ctx.reconfigure(od).unwrap();
+        assert!(matches!(ticket.launches[0].2, LaunchOutcome::Launched(_)), "{ticket:?}");
+        let o = launched(&ticket).unwrap();
         ctx.note(PolicyNote::Recovery {
             victim: InstanceId(1),
             phase: RecoveryPhase::Retry,
             outcome: RecoveryOutcome::Launched { inst: o, market: Market::OnDemand },
         });
-        ctx.promote_standby(InstanceId(2));
+        let promote = new_replica(ctx, SlotTarget::PromoteStandby(InstanceId(2)));
+        ctx.reconfigure(promote).unwrap();
         ctx.note(PolicyNote::Recovery {
             victim: InstanceId(1),
             phase: RecoveryPhase::Notice,
             outcome: RecoveryOutcome::Promoted { standby: InstanceId(2) },
         });
-        ctx.drain(InstanceId(0));
+        for key in ctx.instance_replicas(InstanceId(0)) {
+            ctx.drain_replica(key);
+        }
         ctx.note(PolicyNote::Rebalance {
             od: InstanceId(0),
             spot: Some(r),
@@ -675,14 +664,19 @@ fn note_rows_follow_their_action_rows() {
     let notes: Vec<usize> = (0..ev.len()).filter(|&k| ev[k]["kind"] == "opf_note").collect();
     assert_eq!(notes.len(), 5);
     let before: Vec<&str> = notes.iter().map(|&k| ev[k - 1]["kind"].as_str().unwrap()).collect();
-    assert_eq!(before, vec!["launch_scheduled", "launch", "promote", "drain", "terminate"]);
+    // v3: `drain_replica` is a replica action and writes no `instance_events` row (its
+    // `policy_action` row is below; the retirement is a `replica_events` row), so the
+    // `committed` note follows the previous note.
+    assert_eq!(before, vec!["launch_scheduled", "launch", "promote", "opf_note", "terminate"]);
     assert_eq!(ev[notes[0]]["details"]["transition"], "prespin_started");
     assert_eq!(ev[notes[1]]["details"]["outcome"], "launched");
     assert_eq!(ev[notes[1]]["details"]["market"], "on_demand");
     assert_eq!(ev[notes[4]]["details"]["at"], 190.0);
     assert_eq!(ev[notes[0]]["instance"], 0);
     // Not policy_action rows (5 actions + 5 notes → 5 rows).
-    assert_eq!(d.obs.actions.iter().filter(|r| r.kind == "policy_action").count(), 5);
+    let acts: Vec<&str> =
+        d.obs.actions.iter().filter(|r| r.kind == "policy_action" && r.t == 10.0).filter_map(|r| r.action).collect();
+    assert_eq!(acts, vec!["reconfigure", "reconfigure", "reconfigure", "drain_replica", "terminate"]);
     // fleet_mix counts the transitions; purpose in instances.jsonl.
     let rb = &a.summary["fleet_mix"]["aggregated"]["rebalance"];
     assert_eq!((rb["prespin_started"].as_u64(), rb["committed"].as_u64()), (Some(1), Some(1)));
@@ -717,7 +711,7 @@ fn spot_share_excludes_noticed_instances() {
         avail_out: AvailOutputs { fleet_mix: true, subwindow_s: Some(200.0), ..Default::default() },
         ..Fx::default()
     };
-    let d = driver(fx, Box::<Drain>::default()).run().unwrap().driver;
+    let d = driver(fx, Box::new(drain())).run().unwrap().driver;
     let a = d.artifacts(false);
     let m = &a.summary["fleet_mix"]["aggregated"];
     let num = 2.0 * 100.0 + 2.0 * 167.0;
@@ -780,7 +774,7 @@ fn event_digest_equal_across_used_pools() {
             avail_out: AvailOutputs { event_digest: true, ..Default::default() },
             ..Fx::default()
         };
-        let mut d = driver(fx, Box::<Drain>::default());
+        let mut d = driver(fx, Box::new(drain()));
         d.skip_idle_tail = false;
         d.run().unwrap().driver.artifacts(false)
     };
@@ -821,7 +815,7 @@ fn subwindow_boundary_bills_by_hand() {
         avail_out: AvailOutputs { subwindow_s: Some(120.0), ..Default::default() },
         ..Fx::default()
     };
-    let mut d = driver(fx, Box::<Drain>::default()).run().unwrap().driver;
+    let mut d = driver(fx, Box::new(drain())).run().unwrap().driver;
     // Instance 2: launched at 100, killed at 130; instance 3 from 130 on.
     let i2 = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
     assert_eq!(i2.end, Some((130.0, EndKind::ProviderKill)));
@@ -883,34 +877,40 @@ fn subwindow_boundary_bills_by_hand() {
 // outputs fixture (availability.md §4.0 (i); R3 owns `tests/fixtures/avail_outputs_v1/`)
 
 /// A miniature of the OPF rebalance flow (WP R4's semantics, scripted here only to exercise the
-/// outputs): refused spot replacement → on-demand fallback; a probe 600 s later re-launches spot
-/// (refused while the window lasts, `until = now + 180`); at its readiness the fallback is
-/// drained and terminated on `on_drained`. Every step is noted.
+/// outputs): refused spot repair → on-demand fallback; a probe 600 s later pre-spins a spot
+/// standby (refused while the window lasts, `until = now + 180`); at its readiness it is
+/// promoted into a new replica, the fallback's execution is drained and its instance terminated
+/// on `on_replica_drained`. Every step is noted. A retired replica is never repaired.
 #[derive(Default)]
 struct MiniOpf {
+    /// Pre-spun spot instance → the fallback it replaces.
     owner: BTreeMap<InstanceId, InstanceId>,
-}
-
-impl MiniOpf {
-    fn req(m: Market, p: LaunchPurpose) -> LaunchRequest {
-        LaunchRequest {
-            role: Role::Aggregated,
-            instance_type: TY.into(),
-            market: m,
-            standby: false,
-            weights_resident: false,
-            purpose: p,
-        }
-    }
+    /// Drained replica → its fallback instance.
+    draining: BTreeMap<ReplicaId, InstanceId>,
+    /// Replicas retired by a rebalance: never repaired (terminating the drained fallback
+    /// vacates their successor's seat, a loss of its own).
+    retired: std::collections::BTreeSet<ReplicaId>,
 }
 
 impl RecoveryPolicy for MiniOpf {
     fn name(&self) -> &'static str {
         "mini_opf"
     }
-    fn on_notice(&mut self, _: &mut dyn Ctx, _: InstanceId, _: Time) {}
-    fn on_kill(&mut self, ctx: &mut dyn Ctx, v: InstanceId, _: &[RequestId], _: bool) {
-        if let LaunchOutcome::Launched(r) = ctx.launch(Self::req(Market::Spot, LaunchPurpose::Replacement)) {
+    fn on_member_notice(&mut self, _: &mut dyn Ctx, _: Option<ExecutionKey>, _: InstanceId, _: Time) {}
+    fn on_replica_lost(&mut self, ctx: &mut dyn Ctx, lost: &ReplicaLost) {
+        resubmit_now(ctx, lost_ids(lost));
+        let Some(key) = lost.expected_repair else { return };
+        if self.retired.contains(&key.replica) {
+            return;
+        }
+        let LossCause::PhysicalLoss { victims, .. } = &lost.cause else { return };
+        let v = victims[0].instance;
+        let view = ctx.replica(key.replica).unwrap();
+        let plan = |m: Market, p: LaunchPurpose| {
+            crate::policy::repair::single_plan(&view, vec![SlotTarget::Launch(req(m, p))])
+        };
+        let ticket = ctx.reconfigure(plan(Market::Spot, LaunchPurpose::Replacement)).unwrap();
+        if let LaunchOutcome::Launched(r) = ticket.launches[0].2 {
             ctx.note(PolicyNote::Recovery {
                 victim: v,
                 phase: RecoveryPhase::Kill,
@@ -918,7 +918,8 @@ impl RecoveryPolicy for MiniOpf {
             });
             return;
         }
-        if let LaunchOutcome::Launched(o) = ctx.launch(Self::req(Market::OnDemand, LaunchPurpose::Fallback)) {
+        let ticket = ctx.reconfigure(plan(Market::OnDemand, LaunchPurpose::Fallback)).unwrap();
+        if let LaunchOutcome::Launched(o) = ticket.launches[0].2 {
             ctx.note(PolicyNote::Recovery {
                 victim: v,
                 phase: RecoveryPhase::Kill,
@@ -936,7 +937,8 @@ impl RecoveryPolicy for MiniOpf {
     }
     fn on_timer(&mut self, ctx: &mut dyn Ctx, tag: u64) {
         let o = InstanceId(tag);
-        match ctx.launch(Self::req(Market::Spot, LaunchPurpose::Rebalance)) {
+        let standby = LaunchRequest { standby: true, weights_resident: true, ..req(Market::Spot, LaunchPurpose::Rebalance) };
+        match ctx.launch_standby(standby) {
             LaunchOutcome::Launched(r) | LaunchOutcome::Scheduled { id: r, .. } => {
                 self.owner.insert(r, o);
                 ctx.note(PolicyNote::Rebalance {
@@ -949,9 +951,16 @@ impl RecoveryPolicy for MiniOpf {
             LaunchOutcome::Unavailable { until } => ctx.set_timer(until, tag),
         }
     }
-    fn on_ready(&mut self, ctx: &mut dyn Ctx, r: InstanceId) {
+    fn on_replica_ready(&mut self, ctx: &mut dyn Ctx, _: Option<ExecutionKey>, standby: Option<InstanceId>) {
+        let Some(r) = standby else { return };
         if let Some(o) = self.owner.remove(&r) {
-            ctx.drain(o);
+            // Make-before-break: the standby serves as a new replica; the fallback drains.
+            ctx.reconfigure(new_replica(ctx, SlotTarget::PromoteStandby(r))).unwrap();
+            for k in ctx.instance_replicas(o) {
+                self.draining.insert(k.replica, o);
+                self.retired.insert(k.replica);
+                ctx.drain_replica(k);
+            }
             ctx.note(PolicyNote::Rebalance {
                 od: o,
                 spot: Some(r),
@@ -960,7 +969,8 @@ impl RecoveryPolicy for MiniOpf {
             });
         }
     }
-    fn on_drained(&mut self, ctx: &mut dyn Ctx, o: InstanceId) {
+    fn on_replica_drained(&mut self, ctx: &mut dyn Ctx, successor: ExecutionKey) {
+        let Some(o) = self.draining.remove(&successor.replica) else { return };
         ctx.terminate(o);
         ctx.note(PolicyNote::Rebalance {
             od: o,
@@ -968,9 +978,6 @@ impl RecoveryPolicy for MiniOpf {
             transition: RebalanceTransition::Drained,
             reason: NoteReason::None,
         });
-    }
-    fn wants_drained(&self) -> bool {
-        true
     }
 }
 
@@ -1001,7 +1008,7 @@ fn subwindow_bounds_are_exact_in_floating_point() {
         avail_out: AvailOutputs { subwindow_s: Some(0.1), ..Default::default() },
         ..Fx::default()
     };
-    let d = driver(fx, Box::<Drain>::default()).run().unwrap().driver;
+    let d = driver(fx, Box::new(drain())).run().unwrap().driver;
     let s = d.artifacts(false).summary;
     let items = s["subwindows"]["items"].as_array().unwrap().clone();
     assert_eq!(items.len(), 5);
@@ -1029,7 +1036,7 @@ fn daily_attribution_is_the_pre_r3_arithmetic() {
         avail_out: AvailOutputs { subwindow_s: Some(86400.0), ..Default::default() },
         ..Fx::default()
     };
-    let s = driver(fx, Box::<Drain>::default()).run().unwrap().driver.artifacts(false).summary;
+    let s = driver(fx, Box::new(drain())).run().unwrap().driver.artifacts(false).summary;
     assert_eq!(s["n_counted"], 1);
     let daily: Vec<u64> = s["daily"].as_array().unwrap().iter().map(|d| d["n_counted"].as_u64().unwrap()).collect();
     assert_eq!(daily, vec![0, 1, 0]);
@@ -1133,7 +1140,8 @@ fn avail_outputs_fixture_is_current() {
     let (a, _) = fixture_run();
     let s = &a.summary;
     let kinds: Vec<&str> = a.instance_events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
-    for k in ["pool_event", "launch_unavailable", "opf_note", "drain", "terminate", "launch"] {
+    // No `drain` row: a policy `drain_replica` is a replica action (`replica_events`).
+    for k in ["pool_event", "launch_unavailable", "opf_note", "terminate", "launch"] {
         assert!(kinds.contains(&k), "{k} missing: {kinds:?}");
     }
     let rb = &s["fleet_mix"]["aggregated"]["rebalance"];
@@ -1151,3 +1159,19 @@ fn avail_outputs_fixture_is_current() {
     let h: String = Sha256::digest(stream.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(s["event_stream"]["sha256"], h.as_str());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Legacy scenarios not ported (converge), with the reason:
+//
+// - drained_standby_cannot_be_promoted: `drain_replica` takes an `ExecutionKey` and an
+//   unassigned standby has none, so a drained standby cannot exist; a drained execution's
+//   instance is a plain live instance afterwards (its execution retired, the successor vacant),
+//   and assigning it goes through `reconfigure`'s visible-target check
+//   (`ActionError::UnavailableTarget`), not a drain-specific guard.
+// - tracked_draining_or_drained_workers_cannot_be_killed: v3 deliberately allows
+//   `kill_workers` on a draining execution (OPF's drain timeout kills the workers:
+//   policy::opf_tests::spothedge_drain_timeout_kills_the_workers_and_terminates). Replaced by
+//   `draining_workers_killed_end_as_a_loss_and_drained_keys_are_stale` above.
+// - drained_legacy_untracked_adds_nothing: there are no untracked drains in v3 (the
+//   `wants_drained` opt-in is gone; every completed `drain_replica` reaches
+//   `on_replica_drained`), so the byte-identity of the untracked path has nothing to protect.

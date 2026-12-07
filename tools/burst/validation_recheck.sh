@@ -41,6 +41,9 @@ if [[ $finite_window != 0 ]]; then
     find "$work/data/validation" -name run.toml -exec sed -i -E \
         "s/^(t_end_s|t_sess_max_s|max_tail_s) = .*/\\1 = $finite_window/" {} +
 fi
+# Optional: a script that edits the staged configs (run with $work as its argument), to rerun a
+# corrected case without re-staging the dataset (docs/validation-recheck-dec6.md, "Refreshed").
+if [[ -n "${VALIDATION_PATCH:-}" ]]; then bash "$VALIDATION_PATCH" "$work"; fi
 
 run_il() {  # kind, case dir (relative to $work)
     local kind=$1 dir=$work/$2 rc=0

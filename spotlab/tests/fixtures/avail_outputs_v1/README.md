@@ -30,9 +30,10 @@ which also checks targeted mutations relative to these values). `tools/tests/tes
   - `probe_s` 180;
   - every `[outputs]` flag on, with `subwindow_s` 1000, so there are 3 sub-windows.
 - **Policy:** `MiniOpf`, a scripted test policy. It is not WP R4's OPF; it exists to exercise every R3 output path.
-  - On a kill it launches a spot replacement. If that is refused, it launches an on-demand `fallback` (note `fallback_created`) and sets a timer for now + 600.
-  - On that timer it pre-spins a spot `rebalance` instance (note `prespin_started`); if refused, it retries at the probe time.
-  - On ready it drains the fallback (note `committed`). On drained it terminates the fallback (note `drained`).
+  - It is written against the replica-keyed policy API (convergence). On a replica loss it repairs the replica with a spot launch. If that is refused, it repairs it with an on-demand `fallback` (note `fallback_created`) and sets a timer for now + 600.
+  - On that timer it pre-spins a spot `rebalance` standby (note `prespin_started`); if refused, it retries at the probe time.
+  - When the standby is ready it promotes it into a new replica (make-before-break) and drains the fallback's execution (note `committed`). On `on_replica_drained` it terminates the fallback (note `drained`). It never repairs the retired replica, so that replica counts as orphaned in `summary.replicas` until the end of the run.
+  - A policy drain is a replica action, so there is no `drain` row in `instance_events.jsonl`. A note emitted from `on_replica_drained` of an execution none of whose members was noticed has `event_id` null (that callback then has no subject instance).
 - **Events:**
 
   | id | t | Event | Outcome |

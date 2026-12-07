@@ -161,10 +161,52 @@ All 81 points were re-run, including the 27 closed-loop scenarios that hit the b
 - **Options to run it later:** a GCE worker; or a local run in `.venvs/aisim` (where the
   recorded replays ran), once A4 is in that environment's wheel.
 
+## Refreshed cases (Dec 7)
+
+Both stale cases were stale *inputs*, not simulator discrepancies. They were corrected and the IL
+side was re-run on the converged engine; no GPU, vLLM or AISim run was needed (the AISim side is
+the recorded replay, whose inputs did not change).
+
+| Case | Correction | Recorded TTFT / TPOT / E2E / E2E p99 | Now | Exact | Hit AISim / IL |
+|---|---|---|---|---:|---|
+| `d3-1rep-t600-x3-retain0` | IL model → `spec/deepseek-v4-flash-fp8.state-retain0.toml`, matching AISim's `retention_interval = 0` | −18.3 / −12.6 / −14.4 / −15.4% | 0.00 / 0.00 / 0.00 / 0.00% | 100% | 7.3 / 7.3% |
+| `x1-agentx4-1rep` | `run_kv_blocks` 6914 → 28418, AISim's pool | −95.7 / −41.7 / −51.5 / −31.3% | −34.4 / −15.1 / −17.2 / −5.0% | 16.8% | 60.0 / 72.9% |
+| `x1-agentx4-1rep-p13` | the same `run_kv_blocks` correction | −34.4 / −15.1 / −17.2 / −5.0% (only through the workaround) | unchanged | 16.8% | 60.0 / 72.9% |
+
+- **d3-retain0** is now bit-exact, like its matched control `d3-…-retain0-p13`, which was rerun
+  in the same task (also 100% exact; its record, −0.12%, predates the Dec 5–6 KV fixes).
+- **x1's remaining gap is a known workload-lowering difference, not a timing one**
+  (`data/validation/ff-dsv4-…-tp8/report-p13.md`): AISim's weka lowering re-issues fresh hash
+  ids for re-sent content, so AISim reuses fewer prefix tokens (60.0% vs 72.9%), and DSV4 state
+  churn amplifies the difference. It stays listed as a known AgentX gap, with x0, x3 and x4.
+- **Run:** burst `ffa612ddd2584623b58a849b6b7fb91d` (Colab), `spotlab-run` sha256 `70caf318…c5fec`,
+  built from main `c7f7319` plus the ported `tests_r3` (no simulator change).
+- **Records:** in `data/validation/ff-dsv4-flash-fp8-h100-vllm-tp8/<case>/`, `params.json`,
+  `il.toml` / `run.toml`, `il/`, `comparison.{json,md}` and `validation.jsonl` are the refreshed
+  ones; the stale files are kept next to them as `*.stale-dec7*`, and `params.json` carries a
+  `refreshed` note.
+
+**Procedure** (re-runnable; no re-staging needed):
+
+1. `tools/burst/validation_refresh_patch.sh` holds the corrections. `validation_recheck.sh`
+   applies it to its working copy of the staged cases when `VALIDATION_PATCH` names it.
+2. Run the IL side of the subset on a burst worker, from a stamped checkout:
+
+   ```
+   grep -E 'd3-1rep-t600-x3-retain0|x1-agentx4-1rep' "$BURST_DATA/spotlab-validation/cases.tsv" > cases.tsv
+   VALIDATION_CASES=cases.tsv VALIDATION_PATCH=tools/burst/validation_refresh_patch.sh \
+       bash tools/burst/validation_recheck.sh il
+   ```
+
+   (Build `bin/spotlab-run` first, or let the script build it.)
+3. Join each case with `ff_compare.py join` / `agentx_join.py` against the recorded `aisim/`
+   replay, as `validation_recheck_join.py` does, after applying the same patch to the staged
+   case directories.
+4. For a fresh staging (`validation_recheck_stage.py`), apply the corrections to the cases'
+   `params.json` instead (`il_model`, `run_kv_blocks`); the refreshed records already carry them.
+
 ## Follow-ups
 
 1. Fix the observer bug, or give `agentx_prepare.py` and `bench.py prepare` finite windows.
-2. Refresh two stale cases:
-   - x1 `run_kv_blocks` → 28418;
-   - point `d3-retain0`'s `il_model` at the retain-0 spec.
+2. ~~Refresh two stale cases~~: done Dec 7 (above).
 3. Optional: run AISim's A4 replay where the cgroup guard passes.

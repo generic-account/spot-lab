@@ -193,8 +193,12 @@ def test_review_m5_instances_match_record_rs(fx):
                     b["launched_s"] < (a["ended_s"] if a["ended_s"] is not None else float("inf")):
                 assert a["slot"] != b["slot"], (a["id"], b["id"])
     assert by[1]["pool"] == by[2]["pool"] and by[1]["slot"] != by[2]["slot"]
-    att = [e["details"]["attempt"] for e in evs if e["kind"] == "launch_unavailable"]
-    assert att == list(range(len(att)))
+    att = {}
+    for e in evs:
+        if e["kind"] == "launch_unavailable":
+            d = e["details"]
+            att.setdefault((d["pool"], d["key_ns"], d["slot"]), []).append(d["attempt"])
+    assert att and all(a == list(range(len(a))) for a in att.values()), att
 
 
 def test_legacy_runs_without_availability_blocks_still_validate():

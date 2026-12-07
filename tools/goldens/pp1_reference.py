@@ -46,8 +46,9 @@ COVERAGE = {
 
 # Artifacts moved on purpose since the reference was captured, each with its reason. `check`
 # lists them as explained instead of failing on them; a recapture drops the entry. Every other
-# artifact must still match byte for byte. (The convergence moves are not listed: they await
-# the recapture on the converged engine, convergence.md §5.)
+# artifact must still match byte for byte. (The convergence moves are not listed: they are
+# attributed in convergence.md "As built", PP1 reference recheck, and await a recapture on main
+# once its two open findings are decided.)
 EXPECTED_MOVES = [
     {
         "change": "drained-run series (branch fin-obs; arch.md 6.2, schemas 6.7.3)",

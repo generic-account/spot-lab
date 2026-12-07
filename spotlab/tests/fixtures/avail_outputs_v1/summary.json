@@ -45,8 +45,8 @@
     "idle": 0.0,
     "noticed": 0.04800000000000001,
     "refunded": 0.0,
-    "serving": 4.9388,
-    "standby": 0.0,
+    "serving": 4.9268,
+    "standby": 0.012000000000000002,
     "startup": 0.0182,
     "total": 5.005,
     "transfer": 0.0
@@ -76,7 +76,7 @@
     "aggregated": {
       "deficit_s": 120.0,
       "od_fallback_instance_s": 1333.0,
-      "realized_spot_share": 0.2636782001022669,
+      "realized_spot_share": 0.25989378105191024,
       "rebalance": {
         "abandoned": 0,
         "adopted_as_recovery": 0,
@@ -100,7 +100,7 @@
           "deficit_s": 0.0,
           "k": 1,
           "od_fallback_instance_s": 503.0,
-          "realized_spot_share": 0.2485
+          "realized_spot_share": 0.23705583756345178
         },
         {
           "deficit_s": 0.0,
@@ -1669,7 +1669,7 @@
           1.0
         ],
         "replica_s": [
-          5867.0000000002565,
+          5837.000000000286,
           0.0,
           0.0,
           0.0,
@@ -1698,7 +1698,7 @@
           null
         ],
         "replica_s": [
-          5808.04264164211,
+          5778.0426416420805,
           58.957358358515414,
           0.0,
           0.0,
@@ -1729,7 +1729,7 @@
           null
         ],
         "replica_s": [
-          5867.0000000002565,
+          5837.000000000286,
           0.0,
           0.0,
           0.0,
@@ -1760,23 +1760,25 @@
   },
   "replicas": {
     "aggregated": {
-      "degraded_replica_s": 0.0,
+      "degraded_replica_s": 1660.0,
       "detect_s": 0.0,
       "init_s": 5.0,
-      "orphaned_replica_s": 0.0,
+      "orphaned_replica_s": 1617.0,
       "planned_width": 1,
-      "reconfiguring_replica_s": 0.0,
+      "reconfiguring_replica_s": 43.0,
       "reload": "remote_all",
-      "serving_replica_s_by_p": {}
+      "serving_replica_s_by_p": {
+        "1": 5837.0
+      }
     }
   },
   "router": {
     "aggregated": {
       "per_worker": [
         3,
-        78,
+        79,
         33,
-        36
+        35
       ],
       "prefix_available": 0,
       "prefix_forgone": 0,
@@ -1835,8 +1837,8 @@
           "idle": 0.0,
           "noticed": 0.0,
           "refunded": 0.0,
-          "serving": 1.7018000000000002,
-          "standby": 0.0,
+          "serving": 1.6898000000000002,
+          "standby": 0.012000000000000002,
           "startup": 0.0052000000000000015,
           "total": 1.707,
           "transfer": 0.0
