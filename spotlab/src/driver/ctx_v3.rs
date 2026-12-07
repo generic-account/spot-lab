@@ -104,8 +104,13 @@ impl spotlab_core::Ctx for DriverCtx<'_> {
     }
 
     fn instance_replicas(&self, inst: InstanceId) -> Vec<ExecutionKey> {
-        let reals: Vec<ReplicaView> =
-            self.d.rt_replicas_on(inst).into_iter().filter_map(|id| self.real_replica(id)).collect();
+        // Every replica of the role: a hidden-dead instance shows its pre-kill replicas, which
+        // the real seating no longer lists (`ControllerView` filters by the visible slots).
+        let Some(role) = self.d.insts.get(&inst).map(|i| i.role) else { return Vec::new() };
+        let reals: Vec<ReplicaView> = (0..self.d.rt.replicas.len())
+            .filter(|&i| self.d.rt.replicas[i].role == role)
+            .filter_map(|i| self.real_replica(ReplicaId(i)))
+            .collect();
         self.cv().instance_replicas(inst, reals).into_iter().map(|v| v.key).collect()
     }
 

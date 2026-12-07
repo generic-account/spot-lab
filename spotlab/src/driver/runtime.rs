@@ -1253,6 +1253,7 @@ impl Driver {
         !self.rt.loads.is_empty()
             || self.rt_activation_due()
             || self.engine.has_pending_starts()
+            || self.pp_entry_submit_due()
             || self.rt_txn_due()
     }
 
