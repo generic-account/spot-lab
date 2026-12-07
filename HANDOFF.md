@@ -22,7 +22,14 @@ SpotLab is a CPU-only, trace-driven simulator. It answers: *what does it really 
 
 ## 1. Current state (as of 2026-12-07)
 
-**Main is green and converged.** Everything below is merged and pushed unless it says otherwise. No sweep has been run on the current engine: the owner put finishing work and performance ahead of the sweeps (§3).
+**The simulator is done.** Main is converged and green, and everything below is merged and pushed unless it says otherwise.
+
+- **Final gate passed on `3e79f7d`** (fin-recov): Rust and Python suites green, and AISim consistency unchanged across the 52 validation cases. The last simulator merge, fin-recov2 (`1e1c6ea`, review fixes), then passed its suite (Rust 1197, pytest 1095) with no golden moved and the PP1 guard matching.
+- **Performance round 1 is complete:** R1-0, R1-1, R1-3, R1-K and R1-2 merged, about 40–45% fewer instructions per run (`docs/design/perf-survey-r2.md` §3.3). A Codex review found no output change. The owner ended performance work: there is no round 2.
+- **No sweep has been run on the current engine.** Sweeps and figures are next (§3).
+- **Known minor risks** (accepted, not fixed):
+  - Under `detect_s` > 0, a replica that stops inside the detection window can show its new execution's seat vacant before detection (arch.md §8.9, "Hidden kills of staged seats").
+  - The zone grouping of the `replicas_standby` gauge has no multi-zone fixture (runs are single-zone today).
 
 | Layer | State |
 |---|---|
@@ -31,15 +38,16 @@ SpotLab is a CPU-only, trace-driven simulator. It answers: *what does it really 
 | **Workloads** (`spotlab-core`, `tools/adapters`) | Mooncake open loop (splice); AgentX closed-loop sessions at 128k / 262k / 1M. |
 | **Environment** (`spotlab-core/src/env`, `tools/env`) | Trace replay (SkyPilot/SpotServe), fitted regime-switching model with common shocks, pluggable victim/availability/notice models, reference statistics (`spotlab-refstats`). **Availability model:** trace-fitted launch-unavailability windows with a nested scale bracket, refused launches, overprovision-and-fallback obligations and rebalance (`docs/design/availability.md`; fit tool `tools/env/fit_availability.py`; analysis rules in `analysis/avail_*.py`); its round-3 driver tests run on the converged API. No availability experiment has been run. **Multi-zone:** MZ0 + C1 merged (provider transfer terms and latencies, the run.v3 multi-zone config and identity, a pure placement resolver; `docs/design/multizone.md`). Runs still place every fleet in one zone: the remaining packages (fleet wiring C2, IL zone paths C3, the environment packages C4–C6, VAL, planner and experiment) are deferred (§3). |
 | **Provider and pricing** (`spotlab-core/src/provider`, `providers/aws.toml`) | **AWS is the only provider** (owner, Dec 7). Per-second billing, 60 s minimum, first-hour refund, constant spot discount, transfer pricing (multi-zone terms since MZ0), evidence-based lifecycle constants, `on_demand_guaranteed`. Merged from the pricing design: price ingestion, the provider audit, trace pricing with its clocks and kill-cause plumbing, planner start selection and the legacy dominance guard, the run.v3 input identity (ID0, `0207e9c`; `spotlab-run identity`), and token-bucket events inside IL. Not built: price-cap kills, commitments, reservations, driver wiring of buckets. The terms-only GCP / Azure / Nebius providers are deferred; their design stays in `docs/design/pricing-providers.md` Part B and `providers_audit.md`. |
-| **Driver and policies** (`spotlab/src/driver`, `spotlab/src/policy`) | One replica runtime for every width (`driver/runtime.rs`, `ReplicaRuntime`), one loss → detection → policy pipeline (`driver/loss.rs`) and `ControllerView` (`driver/view.rs`, hides undetected losses). Policies are replica-keyed (`on_member_notice`, `on_replica_lost` with `ReplicaLost`, `on_replica_ready`, `on_replica_drained`, `on_timer`, `on_action`; membership changes through `reconfigure(Plan)`; built by `policy::build`): drain (alias `vllm_restart`), replay, overprovision_fallback × `replace_at` (kill or notice); `migrate_all`, `jit_hybrid`, `admission_hybrid`, `oracle_admission`. The legacy instance-keyed policies and `spotlab_core::legacy` are deleted. Per-role engines; hardware derived from the catalog. Detection delay: one `[policy].detect_s` for every role (`pp_detect_s` is an alias). **PP recovery options:** (a) `vllm_restart`, (c) `pp_shrink_restart`, (b) `pp_spotserve` (research-labelled, serialized cutover; round-3 fixes merged Dec 6, `e0d595b`). Migration, hybrid and OPF policies are width-generic and accepted on PP roles but untested there. |
+| **Driver and policies** (`spotlab/src/driver`, `spotlab/src/policy`) | One replica runtime for every width (`driver/runtime.rs`, `ReplicaRuntime`), one loss → detection → policy pipeline (`driver/loss.rs`, `LossPipeline`) and `ControllerView` (`driver/view.rs`, hides undetected losses, including kills of staged seats). Replica states `serving`, `reconfiguring`, `orphaned` and the terminal `retired` (`Ctx::retire_replica`, used by OPF's make-before-break swap). Staged replacements load before the cutover; an instance keeps one weight-load record per load plan, so concurrent loads on one instance coexist. Policies are replica-keyed (`on_member_notice`, `on_replica_lost` with `ReplicaLost`, `on_replica_ready`, `on_replica_drained`, `on_timer`, `on_action`; membership changes through `reconfigure(Plan)`; built by `policy::build`): drain (alias `vllm_restart`), replay, overprovision_fallback × `replace_at` (kill or notice); `migrate_all`, `jit_hybrid`, `admission_hybrid`, `oracle_admission`. The legacy instance-keyed policies and `spotlab_core::legacy` are deleted. Per-role engines; hardware derived from the catalog. Detection delay: one `[policy].detect_s` for every role (`pp_detect_s` is an alias). **PP recovery options:** (a) `vllm_restart`, (c) `pp_shrink_restart`, (b) `pp_spotserve` (research-labelled, serialized cutover; round-3 fixes merged Dec 6, `e0d595b`). Migration, hybrid and OPF policies are width-generic and accepted on PP roles but untested there. |
 | **Planner** (`tools/planner`) | Search v3: shapes → sizing → main. vLLM batch tiers; precision variants; per-type TP and PP; headroom fleets sized in whole placement groups; `ff_rebill`; static reduction rules; speculation and migration axes; frontier (load-sweep) stage; availability axes. PP feasibility covers stage memory at full `max_seq_len`, EP and KV-head rules, and stage-local coverage. |
 | **PP models** (`docs/design/pp.md`, `pp-big-models.md`, `pp-exp1.md`) | Llama-70B on small instances, Llama-405B (BF16 headline, FP8 sensitivity) and Qwen3-235B (EP inside stages). Validated by the stage-event gate, the PP1 byte-identity guard, a pass replay (19 saturated runs agree exactly) and the scripted-eviction ladder. No real-hardware PP measurement yet. The first PP experiment (`pp-exp1`) has its ladder done and its sweep not run. |
 | **Run outputs** (`spotlab/src/driver/{observe,outputs,passes}.rs`, `tools/planner/outputs.py`, `analysis/outputs.py`) | `outputs.v3` for every run: Parquet per-request / time-series / actions / `replica_events` tables, `summary.replicas.<role>` and (with `detect_s` > 0) `summary.detection`, plus `outputs.json`, at `spotlab-run --outputs minimal\|standard\|full` (default `standard`; not in any id). `--passes` adds per-pass tables at every width (`passes`, `pass_entries`, `pass_stages`). Analysis still reads on-disk `outputs.v1` / `outputs.v2` directories in the v3 shape. Contract: `docs/schemas.md` §6.7, `tools/common/outputs_schema.py`. Goldens (`spotlab/tests/golden/`) guard bit-identical simulation; re-baselined for the convergence (`fc0afd9`, one reason per fixture in its commit message). Planner `--outputs`, `merge-runs` level upgrade, `backfill-outputs`; overhead bench `tools/bench/outputs_overhead.py` (`docs/burst.md` §4a). |
-| **Analysis** (`analysis/`) | Long-horizon and first-order estimators, regret, CVaR, Pareto, recovery time, F1–F7 figures, Markdown report, TTFT-overhead sensitivity, availability and PP analyses (`avail_*`, `pp_exp`, `pp_ladder`). The headline figure set is designed on branch `fig-design` (`docs/design/figures-headline.md`, a proposal with prototypes). |
+| **Analysis** (`analysis/`) | Long-horizon and first-order estimators, regret, CVaR, Pareto, recovery time, F1–F7 figures, Markdown report, TTFT-overhead sensitivity, availability and PP analyses (`avail_*`, `pp_exp`, `pp_ladder`). Event-aligned plots carry the last level to the window end (drained runs). The headline figure set is specified in `docs/design/figures-headline.md`, with layout prototypes in `docs/design/fig-prototypes/` (merged; a proposal for the owner). |
 | **Context parallelism** (`docs/design/cp.md`) | The first slice's groundwork is merged (AISim A4, Kimi-K2.5 artifacts, `cp_support` loaders, exact per-row CP pricing, DP pass reporting). The rest is parked (owner, Dec 6). |
-| **Performance** (`docs/design/perf-survey.md`; round-2 survey of the converged engine on branch `perf-r2`, `docs/design/perf-survey-r2.md`) | Round 1 in progress. Merged: R1-0 (the convergence P = 1 regression: allocation-free pool check, one fence query per step), R1-1 (exact pass memo in front of AISim), R1-2 (request-id index on `FxHashMap`), R1-K (KV radix: inline first copy, one lookup per release, HBM residency bitset, LRU free queue) and R1-3 (observer per-event work). In flight: R1-9. Every item is behaviour-preserving, guarded by the goldens and the PP1 reference. |
+| **Performance** (`docs/design/perf-survey.md`, `docs/design/perf-survey-r2.md`) | **Done** (owner ended perf work, Dec 7). Round 1 merged R1-0 (the convergence P = 1 regression: allocation-free pool check, one fence query per step), R1-1 (exact pass memo in front of AISim), R1-2 (request-id index on `FxHashMap`), R1-K (KV radix: inline first copy, one lookup per release, HBM residency bitset, LRU free queue) and R1-3 (observer per-event work): about 40–45% fewer instructions per run. Every item is behaviour-preserving, guarded by the goldens and the PP1 reference; Codex found no output change. R1-9 (LTO/PGO) and round 2 are not planned. |
 
-**Guards you should run after engine changes:**
+**Gates and guards** (only if the engine changes again):
+- **Gates on burst workers:** `tools/burst/gates/README.md` (`quick`, `qperf`, `final`, `full` grids: suite, callgrind instruction counts, AISim consistency join).
 - **PP1 byte-identity:** `tools/goldens/pp1_reference.py check tools/goldens/pp1_reference.json`, base `b501d60`. It covers 16 CLI fixtures at three output levels plus 18 planner TOMLs and IDs. Run it on a burst worker with `$BURST_ENV/venv/bin/python` after building `bin/spotlab-run` (on a worker, `bash tools/burst/task.sh test-py --co -q tools/tests/__no_such_test__.py` builds `bin/` without running tests). It was recaptured on Dec 7 after the convergence and the PP1 recheck fixes; every difference against the previous base `b6f6362` is attributed in `docs/design/convergence.md` "As built".
 - **Goldens:** `spotlab/tests/golden.rs::golden_reproduces`.
 - **PP gates:** the stage-event gate and the ladder (`docs/design/reviews/pp-gate-result.md`, `pp-exp1.md` §7).
@@ -49,13 +57,14 @@ SpotLab is a CPU-only, trace-driven simulator. It answers: *what does it really 
 - **Dec 7:**
   - **AWS is the only provider.** GCP, Azure and Nebius are deferred; their designs stay.
   - **Multi-zone stops after MZ0 + C1.** The rest (C2–C6, VAL, planner, experiment) is deferred, not cancelled; `docs/design/multizone.md` keeps its design.
-  - **Order of work:** finishing items and performance first, then the sweeps, with the load frontier as the headline. The figure spec is on branch `fig-design` (`docs/design/figures-headline.md`).
+  - **No further performance work.** Round 1 is the last.
+  - **Order of work:** finishing items (done) and performance (done), then the sweeps, with the load frontier as the headline. The figure spec is `docs/design/figures-headline.md`.
 - **Headline = load frontier** (Dec 6). Cutoff numbers are secondary read-outs at pre-declared bars (example graphs: `docs/design/headline-examples.md`). The q_min objective still drives headroom sizing. Keep the stage-1 (br-stage1) results.
 - **Recovery strategies are compared options** (Dec 5): (a) full-size restart, (b) SpotServe-style role-wide re-shard, labeled a research system, (c) restart smaller on survivors. Mixed shapes in a role only transiently after recovery. Detection delay is tunable for all roles. Validate PP on Llama-70B first, then bigger models.
 - **Age-dependent hazard** (env-spothedge change 4) is not approved.
 - **Context parallelism:** slice-1 groundwork merged, the rest parked.
 - **Legacy-vs-vLLM divergences fixed** (L1–L4, B1; done Dec 5–6).
-- **Performance engineering before sweeps** (two rounds). AGENTS.md deprioritizes adaptive search because of noise and requires reduction rules to be static and pre-declared. Any smarter-search proposal must respect that or go to the owner as a rule change.
+- **Performance engineering before sweeps** (Dec 5; ended after round 1 on Dec 7). AGENTS.md deprioritizes adaptive search because of noise and requires reduction rules to be static and pre-declared. Any smarter-search proposal must respect that or go to the owner as a rule change.
 - Stage-1 plot redo stays deferred.
 
 **Capacity (as of Dec 5; recheck):**
@@ -86,23 +95,20 @@ SpotLab is a CPU-only, trace-driven simulator. It answers: *what does it really 
 
 ## 3. Next steps, in priority order (owner's plan, Dec 7)
 
-1. **Finishing items for "simulator done" (in progress).**
-   - Branch `fin-items`: the availability round-3 driver tests ported to the converged API, the two stale validation cases refreshed, the PP1 reference recheck, and this docs sync.
-   - Merged separately: the drained-run fix (fin-obs), which lists its PP1 moves in the guard.
-   - Branch `fin-recov`: the PP1 recheck findings fixed (staged replacements load before the cutover, `ts_role` starting/standby gauges, `retired` replicas after a make-before-break swap, policy `drain` rows, and a drained packed neighbour repaired with its instance's kill), and the PP1 reference recaptured (§1, PP1 byte-identity).
-2. **Performance round 1 (in progress)**, then round 2.
-   - Round 1 merged R1-0, R1-1, R1-2, R1-K and R1-3 (§1, Performance); R1-9 is in flight.
-   - Round 2 follows the survey of the converged engine (`docs/design/perf-survey-r2.md`, branch `perf-r2`) and sweep efficiency (reuse and caching of shared runs, sharding, cheaper sizing), which may change what runs but never what a run computes.
-3. **Then the sweeps, with the frontier as headline**, on burst workers (`docs/burst.md`). The figure set is specified in `docs/design/figures-headline.md` (branch `fig-design`).
-   - **Frontier sweep:** `experiments/frontier_llama70b_bf16.toml` (`docs/design/frontier.md`). Run after the Dec 5 analysis-audit fixes (`docs/design/reviews/results-audit-dec5.md`). The q_min objective still drives headroom sizing and gives the secondary cutoff read-outs.
+The simulator is done (§1). Finishing items and performance are closed; the owner decided on Dec 7: AWS only, multi-zone deferred after MZ0 + C1, no further performance work.
+
+1. **Sweeps plus figures: discuss the plan with the owner first.** Sweeps run on burst workers (`docs/burst.md`); the headline is the load frontier.
+   - **Figure spec:** `docs/design/figures-headline.md`, with layout prototypes in `docs/design/fig-prototypes/`.
+   - **Frontier sweep:** `experiments/frontier_llama70b_bf16.toml` (`docs/design/frontier.md`). The q_min objective still drives headroom sizing and gives the secondary cutoff read-outs.
    - **F1/F2 v3 sweep** (§6): `experiments/f1f2_v3_llama70b_bf16.toml`. Pick the output level (`task.sh run ... --outputs L`, `docs/burst.md` §4a); the default `standard` keeps per-request and 10 s series data for later analyses. It tests the "correlated shocks hurt" hypothesis.
    - **Low-hazard / event-conditioned follow-up:** cheap, and its estimator bugs are fixed.
-   - **F3/F4 migration and network sweep:** migrate vs recompute vs drain across hazard, NIC tier, sharing mode, notice length; Mooncake and AgentX/DeepSeek-V4. The smarter migration policies `jit_hybrid`, `admission_hybrid`, `oracle_admission` are implemented (`docs/design/migration.md` §4; readings in `spotlab/src/policy/hybrid.rs`).
-   - **PP experiment 1** (`docs/design/pp-exp1.md`; Llama-70B on cheap PP replicas vs single instances, with detection-delay sensitivity). Its ladder passed; run the sweep with a settled recovery option (b) and the timing mode the sweep uses.
+   - **F3/F4 migration and network sweep:** migrate vs recompute vs drain across hazard, NIC tier, sharing mode, notice length; Mooncake and AgentX/DeepSeek-V4. The smarter migration policies `jit_hybrid`, `admission_hybrid`, `oracle_admission` are implemented (`docs/design/migration.md` §4).
+   - **PP experiment 1** (`docs/design/pp-exp1.md`; Llama-70B on cheap PP replicas vs single instances, with detection-delay sensitivity). Its ladder passed.
    - **Big-model PP arms** (`pp-big-models.md` §6 lists the ready shapes) and the **DeepSeek-V4 aggregated sweep** (~171 CPU-h). FP8-dynamic Llama is a separate later experiment.
-   - **Availability experiment:** the model is built; its pre-declared runs and decision rule are in `availability.md` §6.
-4. **Real-hardware PP test on AWS.** It would give the first independent check of PP timing and recovery. Needs the owner's spend confirmation first.
-5. **Then the report and README.**
+   - **Availability:** the Stage-1 experiment (br-stage1; kept per the owner) is in `experiments/avail_bracket/` (specs, `RUNBOOK.md`, curve scripts). The model's pre-declared runs and decision rule are in `availability.md` §6.
+   - **Gates** for any engine change made along the way: `tools/burst/gates/README.md`.
+2. **Real-hardware PP test on AWS.** It would give the first independent check of PP timing and recovery. Needs the owner's spend confirmation first.
+3. **Then the report and README.**
    - Write the report (window Dec 4–11; the owner does not want the deadline to drive scope).
    - Rewrite `README.md` (it is still Inference Lab's), keeping upstream attribution.
 
@@ -112,6 +118,7 @@ SpotLab is a CPU-only, trace-driven simulator. It answers: *what does it really 
 - **AWS pricing beyond what is merged** (price-cap kills, commitments, reservations, bucket wiring): `pricing-providers.md`.
 - **Prefill and decode CP:** groundwork merged, the rest parked. CP is Hopper-only and MLA-only in vLLM.
 - **Stage-1 plot redo.**
+- **Performance round 2** (sweep efficiency; `docs/design/perf-survey-r2.md` §4) and R1-9 (LTO/PGO): ended by the owner (Dec 7).
 - **Re-parallelization and degraded fleets** beyond the SpotServe-style policy.
 - **Heterogeneous P/D experiments:** the mechanism exists; no experiment planned.
 

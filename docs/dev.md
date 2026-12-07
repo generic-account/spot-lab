@@ -24,6 +24,12 @@ Everything works from a plain checkout at any path; nothing here needs the agent
 - **Inside agent-hub jobs** (`$HUB_JOB` set, or `.hub/job.json` at the worktree root): the main checkout is read-only, so the script never touches `<main>/.sccache` or the slot locks. If the hub supplied a `RUSTC_WRAPPER` (its validated per-job sccache), the script keeps it. Otherwise it runs plain cargo into `<worktree>/target-sim`. The hub's per-project job cap bounds the load, and heavy builds still go to burst.
 - **Fallback:** if sccache is not installed the script warns and uses the legacy scheme (shared `target-shared/`, global lock, clean on worktree switch).
 
+## Tests and gates
+
+- Quick local checks while iterating: `tools/cargo_shared.sh check` and targeted tests (`tools/cargo_shared.sh test --profile sim -p <crate> <filter>`, `.venvs/tools/bin/python -m pytest -q <path>`). The full commands are in AGENTS.md ("Build and run").
+- **Gating a change** (full suites, callgrind instruction counts against the parent commit, AISim consistency): use the gate grids in `tools/burst/gates/` (`quick`, `qperf`, `final`, `full`; see `tools/burst/gates/README.md`). They run on burst workers (`docs/burst.md`). Without burst, run the same suites locally with the AGENTS.md commands.
+- After engine changes also run the PP1 byte-identity guard and the goldens (HANDOFF.md §1, "Gates and guards").
+
 ## Python
 
 - Tools venv: `.venvs/tools`. AISim venv: `.venvs/aisim`. Both are gitignored.
