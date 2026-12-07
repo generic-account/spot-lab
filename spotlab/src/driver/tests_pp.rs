@@ -213,7 +213,7 @@ fn before(d: &mut Driver, until: Time) {
 }
 
 fn victims(f: &ReplicaLost) -> Vec<(u64, Option<u64>, PhysicalLossKind)> {
-    let LossCause::PhysicalLoss { victims, head_lost: false } = &f.cause else { panic!("{f:?}") };
+    let LossCause::PhysicalLoss { victims, .. } = &f.cause else { panic!("{f:?}") };
     victims.iter().map(|v| (v.instance.0, v.event.map(|e| e.0), v.kind)).collect()
 }
 

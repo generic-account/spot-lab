@@ -749,7 +749,8 @@ fn reshard_never_picks_noticed_donor() {
 /// the replica, at 5, `lead_zero = false`, naming both victims.
 #[test]
 fn tie_mixed_lead_loss_on_pp_replica() {
-    let mut fx = fixtures(2);
+    // A long request keeps the noticed replica's drain open until the deadline.
+    let mut fx = Fx { reqs: vec![(0.0, 64, 100_000)], ..fixtures(2) };
     fx.detect_s = 3.0;
     let script: Arc<KillScript> = Arc::new(
         [(EventId(1), (vec![InstanceId(1)], 2.0)), (EventId(2), (vec![InstanceId(0)], 0.0))].into_iter().collect(),
@@ -768,7 +769,7 @@ fn tie_mixed_lead_loss_on_pp_replica() {
             _ => None,
         })
         .collect();
-    assert_eq!(lost.len(), 1, "{lost:#?}");
+    assert_eq!(lost.len(), 1, "{:#?}", calls.lock().unwrap());
     let (t, l) = &lost[0];
     assert_eq!(*t, 5.0, "{l:?}");
     assert!(!l.lead_zero, "{l:?}");
