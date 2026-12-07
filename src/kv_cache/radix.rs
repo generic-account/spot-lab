@@ -5,6 +5,8 @@
 
 use crate::config::{EvictionPolicy, HbmEviction};
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+use std::collections::hash_map::Entry;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -216,7 +218,8 @@ struct CachedBlock {
     node: NodeId,
     pos: u32,
     /// In publication order. Cache hits always use the first surviving copy.
-    copies: Vec<BlockCopy>,
+    /// Almost every block has exactly one copy, kept inline.
+    copies: SmallVec<[BlockCopy; 1]>,
 }
 
 #[derive(Debug)]
@@ -631,36 +634,52 @@ impl Radix {
 
     fn hold_first_copy(&mut self, w: WorkerId, hash: u64) -> u64 {
         let m = self.wm(w);
-        let copy = &mut m.cached.get_mut(&hash).expect("resident block").copies[0];
+        let block = m.cached.get_mut(&hash).expect("resident block");
+        Self::hold_block(&mut m.order, block, hash)
+    }
+
+    /// Take one reference on `block`'s first copy, leaving the free order.
+    fn hold_block(
+        order: &mut BTreeSet<(u64, u64, u64, u64)>,
+        block: &mut CachedBlock,
+        hash: u64,
+    ) -> u64 {
+        let copy = &mut block.copies[0];
         if let Some((key, seq)) = copy.free.take() {
-            m.order.remove(&(key, seq, hash, copy.id));
+            order.remove(&(key, seq, hash, copy.id));
         }
         copy.refs += 1;
         copy.id
     }
 
     fn release_copy(&mut self, w: WorkerId, hash: u64, id: u64) {
-        let (node, pos) = {
-            let block = &self.w(w).cached[&hash];
-            (block.node, block.pos)
+        assert!(self.release_held(w, hash, id), "held copy");
+    }
+
+    /// Drop one reference on published copy `id` of `hash`, entering the
+    /// free order when it reaches zero. `false` (nothing changed) when `w`
+    /// has no such published copy.
+    fn release_held(&mut self, w: WorkerId, hash: u64, id: u64) -> bool {
+        let m = self.workers[w].as_mut().expect("registered worker");
+        let Some(block) = m.cached.get_mut(&hash) else {
+            return false;
         };
-        let key = if matches!(self.w(w).policy, HbmEviction::Outlook {}) {
-            self.nodes[node as usize].outlook_key_at(pos).0
-        } else {
-            0
+        let (node, pos) = (block.node, block.pos);
+        let Some(copy) = block.copies.iter_mut().find(|copy| copy.id == id) else {
+            return false;
         };
-        let m = self.wm(w);
-        let copies = &mut m.cached.get_mut(&hash).unwrap().copies;
-        let copy = copies
-            .iter_mut()
-            .find(|copy| copy.id == id)
-            .expect("held copy");
         copy.refs = copy.refs.checked_sub(1).expect("releasing a held copy");
         if copy.refs == 0 {
+            let key = if matches!(m.policy, HbmEviction::Outlook {}) {
+                self.nodes[node as usize].outlook_key_at(pos).0
+            } else {
+                0
+            };
             m.seq += 1;
             copy.free = Some((key, m.seq));
             m.order.insert((key, m.seq, hash, copy.id));
         }
+        true
     }
 
     fn new_copy(&mut self, w: WorkerId) -> BlockCopy {
@@ -680,7 +699,7 @@ impl Radix {
         let block = m.cached.entry(hash).or_insert_with(|| CachedBlock {
             node,
             pos,
-            copies: Vec::new(),
+            copies: SmallVec::new(),
         });
         let first = block.copies.is_empty();
         block.copies.push(copy);
@@ -1903,17 +1922,18 @@ impl Radix {
         let mut hits_on_free = 0;
         let mut extras = 0;
         let mut acc = 0;
+        let m = self.w(w);
         for seg in &path.segs {
             let node = &self.nodes[seg.node as usize];
             for pos in held.saturating_sub(acc)..upto.saturating_sub(acc).min(seg.len) {
                 let hash = node.hashes[pos as usize];
-                if let Some(block) = self.w(w).cached.get(&hash) {
+                if let Some(block) = m.cached.get(&hash) {
                     if acc + pos >= own_from {
                         extras += 1;
                     } else {
                         hits_on_free += u32::from(block.copies[0].refs == 0);
                     }
-                } else if acc + pos >= own_from || !self.w(w).landing_copies.contains_key(&hash) {
+                } else if acc + pos >= own_from || !m.landing_copies.contains_key(&hash) {
                     fresh += 1;
                 }
             }
@@ -2017,18 +2037,15 @@ impl Radix {
         for seg in &path.segs {
             let a = held.saturating_sub(acc).min(seg.len);
             let b = upto.saturating_sub(acc).min(seg.len);
+            let hashes = &self.nodes[seg.node as usize].hashes;
+            let m = self.workers[w].as_mut().expect("registered worker");
             for pos in a..b {
-                let node = &self.nodes[seg.node as usize];
-                let hash = node.hashes[pos as usize];
-                if self.w(w).cached.contains_key(&hash) && acc + pos < own_from {
-                    out.copies.push(self.hold_first_copy(w, hash));
+                let hash = hashes[pos as usize];
+                let shared = acc + pos < own_from;
+                if let Some(block) = m.cached.get_mut(&hash).filter(|_| shared) {
+                    out.copies.push(Self::hold_block(&mut m.order, block, hash));
                     Self::extend_span(&mut hit_spans, seg.node, pos);
-                } else if let Some(copy) = self
-                    .wm(w)
-                    .landing_copies
-                    .get_mut(&hash)
-                    .filter(|_| acc + pos < own_from)
-                {
+                } else if let Some(copy) = m.landing_copies.get_mut(&hash).filter(|_| shared) {
                     copy.refs += 1;
                     out.copies.push(copy.id);
                 } else {
@@ -2152,7 +2169,7 @@ impl Radix {
         let mut need = n - blank;
         while need > 0 {
             let m = self.w(w);
-            let content = m.order.first().copied();
+            let first = m.order.first().copied();
             let content = if m.backed_first {
                 m.order
                     .iter()
@@ -2172,9 +2189,9 @@ impl Radix {
                             RadixTier::PeerHbm(_) => false,
                         })
                     })
-                    .or(content)
+                    .or(first)
             } else {
-                content
+                first
             };
             if let Some(&(key, seq, hash)) = m.state_order.first() {
                 if content.is_none_or(|e| (key, seq) < (e.0, e.1)) {
@@ -2191,15 +2208,21 @@ impl Radix {
             let entry = content.expect("checked available capacity");
             let (_, _, hash, id) = entry;
             let m = self.wm(w);
-            m.order.remove(&entry);
+            if Some(entry) == first {
+                m.order.pop_first();
+            } else {
+                m.order.remove(&entry);
+            }
             m.source_version = m.source_version.wrapping_add(1);
-            let block = m.cached.get_mut(&hash).unwrap();
-            block.copies.retain(|copy| copy.id != id);
+            let Entry::Occupied(mut block) = m.cached.entry(hash) else {
+                unreachable!("ordered copy of a cached block");
+            };
+            block.get_mut().copies.retain(|copy| copy.id != id);
             need -= 1;
-            if !block.copies.is_empty() {
+            if !block.get().copies.is_empty() {
                 continue;
             }
-            let CachedBlock { node, pos, .. } = m.cached.remove(&hash).unwrap();
+            let CachedBlock { node, pos, .. } = block.remove();
             let n = &mut self.nodes[node as usize];
             let h = n.hbm.get_mut(&w).unwrap();
             h.resident.remove(&pos);
@@ -2260,15 +2283,15 @@ impl Radix {
             for pos in (start..end).rev() {
                 let hash = self.nodes[seg.node as usize].hashes[pos as usize];
                 let id = copies[(acc + pos) as usize];
-                if self.has_copy(w, hash, id) {
-                    self.release_copy(w, hash, id);
-                } else if let Some(copy) = self
+                if !self.release_held(w, hash, id) {
+                    if let Some(copy) = self
                     .wm(w)
                     .landing_copies
                     .get_mut(&hash)
                     .filter(|copy| copy.id == id)
-                {
-                    copy.refs = copy.refs.checked_sub(1).expect("releasing a held landing");
+                    {
+                        copy.refs = copy.refs.checked_sub(1).expect("releasing a held landing");
+                    }
                 }
             }
             let h = self.nodes[seg.node as usize].hbm.entry(w).or_default();
