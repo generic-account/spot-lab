@@ -894,7 +894,18 @@ impl Driver {
         if !self.rt_current(key) {
             return Ok(());
         }
-        let members: Vec<InstanceId> = self.replica(key).slots.iter().filter_map(|s| s.occupant).collect();
+        // Only members actually on their instance (installed, attached or loading): a
+        // PendingLaunch reservation of a plan just issued has no workers to kill.
+        let members: Vec<InstanceId> = self
+            .replica(key)
+            .slots
+            .iter()
+            .filter_map(|s| {
+                let id = s.occupant?;
+                let installed = self.rt.member_to_execs.get(&id).is_some_and(|e| e.contains(&key));
+                (installed || s.attached || s.loading || s.loaded).then_some(id)
+            })
+            .collect();
         self.rt_invalidate(key, Some(PpRetirement::PolicyKillWorkers))?;
         let now = self.now;
         for id in members {

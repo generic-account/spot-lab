@@ -101,13 +101,22 @@ impl Driver {
             prev_noticed: i.noticed,
             prev_standby: i.standby,
             prev_draining_since: i.draining_since,
-            seated: self
-                .rt
-                .reserved(id)
-                .iter()
-                .filter(|m| self.rt_current(m.execution) && self.rt.replicas[m.execution.replica.0].state != ReplicaState::Serving)
-                .map(|m| m.execution.replica)
-                .collect(),
+            // Every non-Serving current replica with a seat on the victim, whatever the
+            // seat's state (reserved, attached, loading, loaded or installed).
+            seated: {
+                let installed = self.rt.member_to_execs.get(&id);
+                self.rt
+                    .replicas
+                    .iter()
+                    .filter(|r| r.state != ReplicaState::Serving)
+                    .filter(|r| {
+                        r.slots.iter().any(|s| s.occupant == Some(id))
+                            || installed.is_some_and(|e| e.contains(&r.key()))
+                            || self.rt.reserved(id).iter().any(|m| m.execution == r.key())
+                    })
+                    .map(|r| r.key().replica)
+                    .collect()
+            },
         };
         if kind == PpPhysicalLossKind::ProviderKill {
             self.settle.lead_zero.insert(id, lead_zero);
