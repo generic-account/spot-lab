@@ -211,6 +211,9 @@ pub struct OverprovisionFallback {
     dismissed: BTreeSet<InstanceId>,
     /// Instances whose notice was handled (k notice calls for a packed instance).
     noticed: BTreeSet<InstanceId>,
+    /// Noticed members per replica: the victims of a stopped replica whose view no longer
+    /// shows its old placement (a drained replica awaiting its noticed member's loss).
+    noticed_by: BTreeMap<ReplicaId, BTreeSet<InstanceId>>,
     /// Instances whose loss was handled (k loss calls for a packed instance).
     dead: BTreeSet<InstanceId>,
     retrying: BTreeSet<ReplicaId>,
@@ -233,6 +236,7 @@ impl OverprovisionFallback {
             swap: BTreeMap::new(),
             dismissed: BTreeSet::new(),
             noticed: BTreeSet::new(),
+            noticed_by: BTreeMap::new(),
             dead: BTreeSet::new(),
             retrying: BTreeSet::new(),
             targets: BTreeMap::new(),
@@ -380,8 +384,13 @@ impl OverprovisionFallback {
         if pool.is_empty() && view.slots.len() == 1 {
             pool.extend(fresh.iter().copied().find(|x| !in_slots.contains(x)));
         }
-        let mut pool = pool.into_iter();
         let replica = view.key.replica;
+        if pool.is_empty() {
+            // A stopped replica's view may have dropped its old placement: its noticed members
+            // still name the victims of its vacant slots.
+            pool.extend(self.noticed_by.get(&replica).into_iter().flatten().filter(|x| !in_slots.contains(x)));
+        }
+        let mut pool = pool.into_iter();
         view.slots
             .iter()
             .enumerate()
@@ -429,6 +438,11 @@ impl OverprovisionFallback {
             return Pick::Target(self.keep(ctx, x, x0, occ, round));
         }
         let alive = noticed_alive(ctx, x);
+        if alive && mode == Mode::Loss && !serving && self.replace_at == ReplaceAt::Kill {
+            // Stopped (drained) before its noticed member's loss: replaced at that loss, which
+            // reports this execution again (`expected_repair`). No plan until then.
+            return Pick::Pending;
+        }
         let now_ok = match mode {
             Mode::Notice(s) => x == s,
             Mode::Retry(s) => x == s || !serving,
@@ -845,7 +859,10 @@ impl RecoveryPolicy for OverprovisionFallback {
         self.deferrals.get(&role).copied().unwrap_or_default()
     }
 
-    fn on_member_notice(&mut self, ctx: &mut dyn Ctx, _execution: Option<ExecutionKey>, inst: InstanceId, _deadline: Time) {
+    fn on_member_notice(&mut self, ctx: &mut dyn Ctx, execution: Option<ExecutionKey>, inst: InstanceId, _deadline: Time) {
+        if let Some(key) = execution {
+            self.noticed_by.entry(key.replica).or_default().insert(inst);
+        }
         if !self.noticed.insert(inst) {
             return;
         }
@@ -897,6 +914,7 @@ impl RecoveryPolicy for OverprovisionFallback {
             let here: BTreeSet<InstanceId> = view.slots.iter().filter_map(occupant).collect();
             self.obligations.retain(|_, o| !(o.dead && o.successor().is_some_and(|s| here.contains(&s))));
             self.seats.retain(|(r, _), _| *r != key.replica);
+            self.noticed_by.remove(&key.replica);
             self.retrying.remove(&key.replica);
             let done: Vec<InstanceId> = self
                 .swap

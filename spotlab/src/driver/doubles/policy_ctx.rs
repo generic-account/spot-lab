@@ -68,6 +68,11 @@ pub struct MockCtx {
     retired: BTreeSet<ReplicaId>,
     /// The driver's retries of refused plan launches: `(time, replica, slot, request)`.
     pub driver_retries: Vec<(Time, ReplicaId, usize, LaunchRequest)>,
+    /// The real driver's view of a stopped planned-fleet replica: its attached slots read
+    /// vacant (reservations stay), while its old members still map to it for later losses.
+    pub stopped_view_vacates: bool,
+    /// Old members of stopped replicas (with `stopped_view_vacates`).
+    orphan_on: BTreeMap<ReplicaId, BTreeSet<InstanceId>>,
     next_inst: u64,
     next_replica: usize,
     next_worker: u32,
@@ -191,7 +196,11 @@ impl MockCtx {
         self.replicas
             .values()
             .filter(|r| !self.retired.contains(&r.key.replica))
-            .filter(|r| r.slots.iter().any(|s| slot_instance(s) == Some(inst)))
+            .filter(|r| {
+                r.slots.iter().any(|s| slot_instance(s) == Some(inst))
+                    || (r.state == ReplicaState::Orphaned
+                        && self.orphan_on.get(&r.key.replica).is_some_and(|m| m.contains(&inst)))
+            })
             .map(|r| r.key.replica)
             .collect()
     }
@@ -272,6 +281,7 @@ impl MockCtx {
                         v.slots = slots;
                         v.layout = rp.layout;
                         v.state = ReplicaState::Reconfiguring;
+                        self.orphan_on.remove(&key.replica);
                     }
                     keys.push(key);
                 }
@@ -356,6 +366,19 @@ impl MockCtx {
         for s in v.slots.iter_mut() {
             if gone.is_some() && slot_instance(s) == gone {
                 *s = SlotOccupancy::Vacant;
+            }
+        }
+        if self.stopped_view_vacates {
+            let old = self.orphan_on.entry(r).or_default();
+            for s in v.slots.iter_mut() {
+                if let SlotOccupancy::Attached(m) = s {
+                    old.insert(m.instance);
+                    *s = SlotOccupancy::Vacant;
+                }
+            }
+            v.members.clear();
+            if let Some(g) = gone {
+                old.remove(&g);
             }
         }
         (failed, v.key)
