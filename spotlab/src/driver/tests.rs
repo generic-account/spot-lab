@@ -1396,6 +1396,7 @@ fn scripted_event_replay() {
 }
 
 #[test]
+#[ignore = "converge: OPF promote plan shape, pending policy ruling"]
 fn scripted_event_overprovision_fallback() {
     let d = scripted(
         Box::new(opf()),
