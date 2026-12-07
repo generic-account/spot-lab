@@ -12,9 +12,9 @@
       "wall_s": 0.19
     },
     "drain": {
-      "bytes": 61371,
-      "source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
-      "wall_s": 0.16
+      "bytes": 61410,
+      "source_commit": "cce9c28722864954ff328f4a8dff7f0051a0ab6d",
+      "wall_s": 0.17
     },
     "drain_notice": {
       "bytes": 60766,
@@ -128,6 +128,14 @@
       "previous_source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
       "reason": "Retired-by-swap replicas (fin-recov finding 3): OPF retires the replica its make-before-break promotion supersedes (Ctx::retire_replica, state retired), so summary.replicas stops counting it as orphaned (orphaned 136.38 -> 0, degraded 142.38 -> 6.0), and the noticed instance kill at 50 is an unassigned loss (trace: on_replica_lost:standby, not seat:0). Single-fixture capture; no other simulated value moved.",
       "source_commit": "3f7eb6049f85401cddb9f965bc0cf5e3cc130594"
+    },
+    {
+      "moved": [
+        "drain"
+      ],
+      "previous_source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
+      "reason": "Stopped seated replicas reported with the executions their cause ends (fin-recov): the packed replica that drained at 20 before its instance's kill at 22 is now repaired with its neighbour, so the replacement hosts both workers again (instance 2 il_workers [4,5], as at b6f6362; orphaned 70 -> 2, router gains the sixth worker). Single-fixture capture; no other simulated value moved.",
+      "source_commit": "cce9c28722864954ff328f4a8dff7f0051a0ab6d"
     }
   ],
   "schema": "golden.v1",
