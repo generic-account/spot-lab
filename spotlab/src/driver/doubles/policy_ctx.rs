@@ -17,6 +17,8 @@ use crate::policy::v3::api::{
 pub enum Act {
     Reconfigure(Plan, Result<PlanTicket, ActionError>),
     LaunchStandby(LaunchRequest, LaunchOutcome),
+    /// The driver's own retry of a plan's refused `Launch` slot (no policy callback).
+    DriverRetry(LaunchRequest, LaunchOutcome),
     Drain(ExecutionKey),
     KillWorkers(ExecutionKey),
     Terminate(InstanceId),
@@ -62,6 +64,10 @@ pub struct MockCtx {
     /// Target output lengths, answered to `oracle_target_output_tokens`.
     pub targets: BTreeMap<RequestId, u32>,
     staged: BTreeMap<ReplicaId, Vec<SlotOccupancy>>,
+    /// Replicas a role-wide plan retired (orphaned for good, off every instance).
+    retired: BTreeSet<ReplicaId>,
+    /// The driver's retries of refused plan launches: `(time, replica, slot, request)`.
+    pub driver_retries: Vec<(Time, ReplicaId, usize, LaunchRequest)>,
     next_inst: u64,
     next_replica: usize,
     next_worker: u32,
@@ -184,7 +190,7 @@ impl MockCtx {
     fn replicas_on(&self, inst: InstanceId) -> Vec<ReplicaId> {
         self.replicas
             .values()
-            .filter(|r| r.state != ReplicaState::Orphaned)
+            .filter(|r| !self.retired.contains(&r.key.replica))
             .filter(|r| r.slots.iter().any(|s| slot_instance(s) == Some(inst)))
             .map(|r| r.key.replica)
             .collect()
@@ -222,11 +228,15 @@ impl MockCtx {
         let mut keys = Vec::new();
         for (ri, rp) in plan.replicas.iter().enumerate() {
             let mut slots = Vec::new();
+            let mut refused = Vec::new();
             for (si, target) in rp.slots.iter().enumerate() {
                 slots.push(match target {
                     SlotTarget::Vacant => SlotOccupancy::Vacant,
                     SlotTarget::Launch(req) => {
                         let out = self.try_launch(req);
+                        if let LaunchOutcome::Unavailable { until } = out {
+                            refused.push((si, req.clone(), until));
+                        }
                         let slot = launched_id(&out).map_or(SlotOccupancy::Vacant, SlotOccupancy::PendingLaunch);
                         launches.push((ri, si, out));
                         slot
@@ -257,8 +267,11 @@ impl MockCtx {
                     if v.state == ReplicaState::Serving {
                         self.staged.insert(key.replica, slots);
                     } else {
+                        // An orphaned execution starts rebuilding (pp.md §6.2), vacant slots
+                        // and all: the driver retries their refused launches itself.
                         v.slots = slots;
                         v.layout = rp.layout;
+                        v.state = ReplicaState::Reconfiguring;
                     }
                     keys.push(key);
                 }
@@ -288,6 +301,11 @@ impl MockCtx {
                     keys.push(key);
                 }
             }
+            let replica = keys.last().unwrap().replica;
+            for (si, req, until) in refused {
+                let at = if until.is_finite() && until > self.now { until } else { self.now + 60.0 };
+                self.driver_retries.push((at, replica, si, req));
+            }
         }
         let mut transaction = None;
         if let PlanScope::RoleWide { retire, .. } = &plan.scope {
@@ -295,6 +313,7 @@ impl MockCtx {
                 if let Some(v) = self.replicas.get_mut(&k.replica) {
                     v.state = ReplicaState::Orphaned;
                     v.workers.clear();
+                    self.retired.insert(k.replica);
                 }
             }
             self.epochs.entry(plan.role).or_default().0 += 1;
@@ -327,7 +346,8 @@ impl MockCtx {
         let v = self.replicas.get_mut(&r).unwrap();
         let failed = v.key;
         v.key.generation += 1;
-        v.state = ReplicaState::Reconfiguring;
+        // Lost or stopped: orphaned, awaiting repair (pp.md §6.2).
+        v.state = ReplicaState::Orphaned;
         v.workers.clear();
         v.draining_since = None;
         if let Some(s) = staged {
@@ -462,10 +482,21 @@ impl MockCtx {
         p.on_replica_ready(self, None, Some(inst));
     }
 
-    /// Advances to `until`, firing due timers in `(time, tag)` order.
+    /// Advances to `until`, firing due timers in `(time, tag)` order. The driver's own launch
+    /// retries due at the same time run first.
     pub fn fire_timers(&mut self, p: &mut dyn RecoveryPolicy, until: Time) {
         loop {
             self.timers.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            self.driver_retries.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let policy_t = self.timers.first().map(|t| t.0);
+            if let Some(&(t, ..)) = self.driver_retries.first() {
+                if t <= until && policy_t.is_none_or(|pt| t <= pt) {
+                    let (t, r, si, req) = self.driver_retries.remove(0);
+                    self.now = self.now.max(t);
+                    self.driver_retry(r, si, req);
+                    continue;
+                }
+            }
             match self.timers.first().copied() {
                 Some((t, tag)) if t <= until => {
                     self.timers.remove(0);
@@ -476,6 +507,38 @@ impl MockCtx {
             }
         }
         self.now = self.now.max(until);
+    }
+
+    /// Retries a refused plan launch while its execution still awaits it (a staged plan, or a
+    /// replica being rebuilt); a loss in between orphans the execution and drops the retry.
+    fn driver_retry(&mut self, r: ReplicaId, si: usize, req: LaunchRequest) {
+        let live = self.staged.contains_key(&r)
+            || self.replicas.get(&r).is_some_and(|v| v.state == ReplicaState::Reconfiguring);
+        let vacant = |slots: Option<&Vec<SlotOccupancy>>| slots.and_then(|s| s.get(si)) == Some(&SlotOccupancy::Vacant);
+        let slots_vacant = if self.staged.contains_key(&r) {
+            vacant(self.staged.get(&r))
+        } else {
+            vacant(self.replicas.get(&r).map(|v| &v.slots))
+        };
+        if !live || !slots_vacant {
+            return;
+        }
+        let out = self.try_launch(&req);
+        self.log.push(Act::DriverRetry(req.clone(), out.clone()));
+        match out {
+            LaunchOutcome::Unavailable { until } => {
+                let at = if until.is_finite() && until > self.now { until } else { self.now + 60.0 };
+                self.driver_retries.push((at, r, si, req));
+            }
+            o => {
+                let id = launched_id(&o).unwrap();
+                let slots = match self.staged.get_mut(&r) {
+                    Some(s) => s,
+                    None => &mut self.replicas.get_mut(&r).unwrap().slots,
+                };
+                slots[si] = SlotOccupancy::PendingLaunch(id);
+            }
+        }
     }
 
     pub fn deliver_outcomes(&mut self, p: &mut dyn RecoveryPolicy) {
@@ -507,7 +570,7 @@ impl MockCtx {
         for a in &self.log {
             match a {
                 Act::Reconfigure(_, Ok(t)) => out.extend(t.launches.iter().filter_map(|l| launched_id(&l.2))),
-                Act::LaunchStandby(_, o) => out.extend(launched_id(o)),
+                Act::LaunchStandby(_, o) | Act::DriverRetry(_, o) => out.extend(launched_id(o)),
                 _ => {}
             }
         }
@@ -526,7 +589,9 @@ impl MockCtx {
                         }
                     }
                 }
-                Act::LaunchStandby(req, o) => out.push((req.market, launched_id(o).is_some())),
+                Act::LaunchStandby(req, o) | Act::DriverRetry(req, o) => {
+                    out.push((req.market, launched_id(o).is_some()))
+                }
                 _ => {}
             }
         }

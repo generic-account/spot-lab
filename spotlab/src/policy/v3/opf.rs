@@ -501,7 +501,11 @@ impl OverprovisionFallback {
             let mut role = None;
             for &key in &keys {
                 let Some(view) = ctx.replica(key.replica) else { continue };
-                if view.key != key || view.state == ReplicaState::Orphaned {
+                // Serving (staged at a notice) or orphaned (awaiting repair); a replica being
+                // rebuilt already has its plan, unless this call made it (an on-demand
+                // follow-up for a refused spot slot).
+                let rebuilding = view.state == ReplicaState::Reconfiguring && !last.contains_key(&key.replica);
+                if view.key != key || rebuilding {
                     continue;
                 }
                 let occ = self.occupants(&view, fresh);
@@ -955,7 +959,7 @@ impl RecoveryPolicy for OverprovisionFallback {
             Some(Timer::Replica(r)) => {
                 self.retrying.remove(&r);
                 if let Some(view) = ctx.replica(r) {
-                    if view.state == ReplicaState::Reconfiguring {
+                    if view.state == ReplicaState::Orphaned {
                         self.plan(ctx, &[view.key], Mode::Loss, &[]);
                     }
                 }
