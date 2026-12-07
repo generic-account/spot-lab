@@ -3044,7 +3044,6 @@ mod r3;
 #[path = "tests_r4.rs"]
 mod r4;
 
-#[cfg(any())]
 #[path = "tests_detect.rs"]
 mod detect_tests;
 
