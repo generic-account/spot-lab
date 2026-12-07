@@ -1736,6 +1736,15 @@ impl Engine {
         })
     }
 
+    /// Whether `pool` has a replica in [`WorkerState::Active`]: the same answer as testing
+    /// [`Self::pool_members`], without building the list.
+    pub fn pool_has_active(&self, pool: PoolId) -> bool {
+        self.topology
+            .pools
+            .get(pool)
+            .is_some_and(|p| p.replicas().any(|w| w.state == WorkerState::Active))
+    }
+
     /// The ranks of the replica `worker` belongs to (`worker` may name any
     /// of them), in rank order: consecutive ids from the replica's own, one
     /// id for a replica without DP-attention. Each rank is routed to, and

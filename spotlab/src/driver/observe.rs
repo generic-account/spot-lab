@@ -501,6 +501,12 @@ impl Observer {
     /// The part of a pass `[start, end)` before the series' open interval goes to the closed
     /// intervals it covers; the rest is settled as the open intervals close.
     fn backfill_busy(&mut self, leader: u32, role: usize, start: f64, end: f64) {
+        // No closed interval to update. The `settled` marks below would be raised to `lo`, but
+        // only this pass and later ones (all starting at or after `start >= lo`) read them, as
+        // `start.max(settled)`, so skipping them changes nothing.
+        if start >= self.g_role.lo && self.g_rep.as_ref().is_none_or(|g| start >= g.lo) {
+            return;
+        }
         let lo = self.g_role.lo;
         if start < lo {
             for row in self.role_rows.iter_mut().filter(|r| r.t_hi > start && r.t_lo < end.min(lo)) {
