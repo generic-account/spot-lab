@@ -24,7 +24,7 @@ spotlab-core = { path = "../spotlab-core" }
 # Repo-relative so any checkout path works. Worktrees get a third_party symlink to the main checkout,
 # and tools/cargo_shared.sh sets SCCACHE_BASEDIRS so cache keys don't depend on the checkout path.
 aisim-core = { path = "../third_party/aisim/crates/core", optional = true, default-features = false }
-# The pricer's pass memo; already in Cargo.lock via inference-lab.
+# Fast deterministic hashing (pricer pass memo, driver request-id index; never iterated); already in Cargo.lock via inference-lab.
 rustc-hash = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
