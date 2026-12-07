@@ -266,6 +266,62 @@ fn async_v2_preemption_zeroes_placeholders_and_stale_tokens_still_arrive() {
     assert_eq!(s.running()[0].inflight.placeholders, 1);
 }
 
+/// Review F1 (async migration strands a request): a migration head held
+/// for its freeze while its decode is in flight is preempted to `waiting`
+/// by another request's growth in the same formation; the migration aborts
+/// and releases the hold. The release must reach the waiting request, or a
+/// readmission whose chunk samples no token leaves it held (skipped by
+/// every later formation) forever.
+#[test]
+fn async_v2_aborted_freeze_hold_reaches_a_preempted_request() {
+    // Block size 16, 3 blocks. "a" (15 + 3 out) and "b" (16 + 3 out)
+    // prefill together; b's step-3 decode (position 16) takes the last
+    // block. b is then held for a freeze; at step 5 a's position 16 needs
+    // a block and FCFS preempts b (the tail) with its decode in flight.
+    let mut s = async_scheduler(None, 3, 64);
+    s.add_request(req("a", 15, 3));
+    s.add_request(req("b", 16, 3));
+    let b1 = form_submit(&mut s, 0.0);
+    assert_eq!(shape(&b1), vec![("a", 0, 15), ("b", 0, 16)]);
+    assert!(form_submit(&mut s, 0.0).is_empty());
+    let b3 = form_submit(&mut s, 0.0);
+    assert_eq!(shape(&b3), vec![("a", 15, 1), ("b", 16, 1)]);
+    s.hold_for_freeze("b");
+    s.retire_pp_batch(&b1, 1.0);
+    assert!(form_submit(&mut s, 1.0).is_empty()); // step 4: a gated, b held
+    let f = s.form_pp_batch(1.0);
+    assert_eq!(f.preempted, 1);
+    assert_eq!(shape(&f.entries.iter().map(|e| e.1.clone()).collect::<Vec<_>>()), vec![("a", 16, 1)]);
+    s.submit_pp_batch(&f.entries, 1.0);
+    let b5: Vec<BatchEntry> = f.entries.into_iter().map(|(_, e)| e).collect();
+    assert_eq!(s.waiting()[0].request_id, "b");
+    assert_eq!(s.waiting()[0].inflight.next_eligible_step, FREEZE_HOLD);
+    // The migration aborts (preempted): its hold goes with it.
+    s.release_freeze_hold("b");
+    assert_ne!(s.waiting()[0].inflight.next_eligible_step, FREEZE_HOLD);
+    // A one-token budget: b's readmission chunk samples no token.
+    s.s.config.max_num_batched_tokens = 1;
+    let mut fly: std::collections::VecDeque<Vec<BatchEntry>> = vec![b3, b5].into();
+    let mut done: Vec<(String, u32)> = Vec::new();
+    let mut t = 2.0;
+    for _ in 0..200 {
+        if done.len() == 2 {
+            break;
+        }
+        let b = form_submit(&mut s, t);
+        if !b.is_empty() {
+            fly.push_back(b);
+        }
+        if let Some(front) = fly.pop_front() {
+            let r = s.retire_pp_batch(&front, t + 0.5);
+            done.extend(r.completed.iter().map(|q| (q.request_id.clone(), q.num_output_tokens)));
+        }
+        t += 1.0;
+    }
+    done.sort();
+    assert_eq!(done, vec![("a".to_string(), 3), ("b".to_string(), 3)]);
+}
+
 #[test]
 fn three_prompts_share_a_ten_token_cap_and_carry_positions_over() {
     // pp.md §8.3: P = 2, cap 10, three prompts with 6 eligible tokens each.
