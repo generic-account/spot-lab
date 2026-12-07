@@ -265,7 +265,7 @@ impl Driver {
             .iter()
             .flat_map(|r| &r.slots)
             .filter_map(|s| match s {
-                SlotTarget::Use(id) => Some(*id),
+                SlotTarget::Use(id) | SlotTarget::PromoteStandby(id) => Some(*id),
                 _ => None,
             })
             .collect();
@@ -357,8 +357,17 @@ impl Driver {
             }
             let mut devices = Vec::new();
             for s in &r.slots {
-                let SlotTarget::Use(id) = s else { return Err(InvalidPlan) };
+                // A booted device of the role; an owned standby is named `PromoteStandby` (it is
+                // promoted at publication).
+                let (id, promote) = match s {
+                    SlotTarget::Use(id) => (id, false),
+                    SlotTarget::PromoteStandby(id) => (id, true),
+                    _ => return Err(InvalidPlan),
+                };
                 let inst = self.insts.get(id).ok_or(InvalidPlan)?;
+                if promote && !inst.standby {
+                    return Err(InvalidPlan);
+                }
                 if inst.role != role || !inst.booted || !self.rt_available(*id) || !used.insert(*id) {
                     return Err(InvalidPlan);
                 }
