@@ -917,7 +917,17 @@ impl Driver {
                 .filter(|i| i.role == role)
                 .flat_map(|i| self.fleet_segments(i))
                 .collect();
+            // `n_target` counts replicas (k per packed width-1 instance, one per W instances
+            // of a width-W replica): weigh each instance's cover in the same unit.
             let n = f64::from(self.n_target.get(&role).copied().unwrap_or(0));
+            let per_inst = self.role_spec(role).map_or(1.0, |spec| {
+                let width = spec.pp.as_ref().map_or(1, |pp| pp.stages.len().max(1));
+                if width == 1 {
+                    f64::from(spec.replicas_per_instance.max(1))
+                } else {
+                    1.0 / width as f64
+                }
+            });
             let measure = |lo: Time, hi: Time| -> Value {
                 let len = |f: &dyn Fn(&FleetSeg) -> bool| -> f64 {
                     // Fold from +0.0: an empty f64 `sum()` is -0.0.
@@ -925,7 +935,8 @@ impl Driver {
                 };
                 let den = len(&|s| s.serving);
                 let num = len(&|s| s.serving && s.spot);
-                let cover: Vec<(f64, f64)> = segs.iter().filter(|s| s.deficit).map(|s| (s.a, s.b)).collect();
+                let cover: Vec<(f64, f64, f64)> =
+                    segs.iter().filter(|s| s.deficit).map(|s| (s.a, s.b, per_inst)).collect();
                 json!({
                     "realized_spot_share": if den > 0.0 { json!(num / den) } else { Value::Null },
                     "od_fallback_instance_s": len(&|s| s.fallback),
@@ -1283,30 +1294,31 @@ struct FleetSeg {
     fallback: bool,
 }
 
-/// ∫_{lo}^{hi} max(0, n − #{segments covering t}) dt.
-pub(crate) fn integrate_deficit(n: f64, segs: &[(f64, f64)], lo: Time, hi: Time) -> f64 {
+/// ∫_{lo}^{hi} max(0, n − Σ{weight of the segments `(a, b, weight)` covering t}) dt.
+pub(crate) fn integrate_deficit(n: f64, segs: &[(f64, f64, f64)], lo: Time, hi: Time) -> f64 {
     if hi <= lo {
         return 0.0;
     }
-    let mut ev: Vec<(f64, i64)> = Vec::new();
-    for &(a, b) in segs {
+    // (time, ends before starts at a tie, signed weight)
+    let mut ev: Vec<(f64, i8, f64)> = Vec::new();
+    for &(a, b, w) in segs {
         let (a, b) = (a.max(lo), b.min(hi));
         if b > a {
-            ev.push((a, 1));
-            ev.push((b, -1));
+            ev.push((a, 1, w));
+            ev.push((b, -1, -w));
         }
     }
     ev.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
-    let (mut t, mut c, mut acc) = (lo, 0i64, 0.0);
-    for (x, d) in ev {
+    let (mut t, mut c, mut acc) = (lo, 0.0f64, 0.0);
+    for (x, _, d) in ev {
         if x > t {
-            acc += (n - c as f64).max(0.0) * (x - t);
+            acc += (n - c).max(0.0) * (x - t);
             t = x;
         }
         c += d;
     }
     if hi > t {
-        acc += (n - c as f64).max(0.0) * (hi - t);
+        acc += (n - c).max(0.0) * (hi - t);
     }
     acc
 }

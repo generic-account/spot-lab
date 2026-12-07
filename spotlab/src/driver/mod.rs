@@ -1116,6 +1116,13 @@ impl Driver {
         self.mig_dispatching = true;
         let mut res = Ok(());
         while let Some(r) = self.mig_reports.pop_front() {
+            // Spec §3.3 (review B5): an abort caused by a hidden loss (a dead source or
+            // destination, or a request held by an undetected cause) waits for its detection.
+            let causes = self.mig_hidden_causes(&r);
+            let Some(r) = self.loss.hold_report(causes, loss::HeldReport::Migration(r)) else {
+                continue;
+            };
+            let loss::HeldReport::Migration(r) = r else { unreachable!() };
             let subject = self.worker_instance(WorkerId(r.src.0));
             self.tr(|| format!("on_migration:{}:{:?}", r.id.0, r.kind));
             res = self.dispatch(subject, |p, c| p.on_migration(c, &r));
@@ -1125,6 +1132,29 @@ impl Driver {
         }
         self.mig_dispatching = false;
         res
+    }
+
+    /// The hidden causes behind an aborted migration's report: those of a dead deferred source
+    /// or destination worker (or its instance), and those holding the request's failure. Empty
+    /// for a non-abort or when nothing hidden is involved (`hold_report` keeps only hidden ones).
+    fn mig_hidden_causes(&self, r: &MigrationReport) -> BTreeSet<loss::CauseId> {
+        let mut out = BTreeSet::new();
+        if !matches!(r.kind, MigrationKind::Aborted { .. }) || self.loss.hidden_causes.is_empty() {
+            return out;
+        }
+        let view = view::ControllerView::new(&self.loss);
+        for w in [r.src, r.dst] {
+            if let Some(&c) = self.loss.hidden_workers.get(&WorkerId(w.0)) {
+                out.insert(c);
+            }
+            if let Some(id) = self.worker_instance(WorkerId(w.0)) {
+                out.extend(view.hidden_causes_for_instances([id]));
+            }
+        }
+        if let Some(i) = self.buf.idx(&r.req.0) {
+            out.extend(self.loss.holds_by_req.range((i, 0)..=(i, u32::MAX)).flat_map(|(_, s)| s.iter().copied()));
+        }
+        out
     }
 
     /// IL patch 8: records one engine migration event and queues its report.
@@ -1563,7 +1593,12 @@ impl Driver {
             let age = i.phys.timeline.age_at_end();
             (i.pool().clone(), i.key_ns(), i.phys.slot.slot, age, i.cause_event_id)
         };
-        self.slots.free(&pool, ns, slot);
+        // Spec §3.3 / §7 choice 3: a deferred kill keeps its CRN slot until its cause is
+        // detected (the settlement frees it now if the cause turns out immediate), so a repair
+        // during `[t_k, t_d)` neither collides with it nor recycles its key.
+        if !defer {
+            self.slots.free(&pool, ns, slot);
+        }
         let (k, ev) = match kind {
             EndKind::ProviderKill => ("kill", cause),
             EndKind::UserTerminate => ("terminate", None),
@@ -2269,8 +2304,16 @@ impl Driver {
             .worker_instance(WorkerId(dst.0))
             .and_then(|id| self.insts.get(&id))
             .is_some_and(|d| d.alive() && d.noticed.is_none());
+        // A destination killed by a still-hidden loss looks live to the policy (spec §3.3): the
+        // copy aborts on connect as `DestKilled`, and that report is held until detection.
+        let dst_hidden_dead = view::ControllerView::new(&self.loss).is_worker_hidden_dead(dst)
+            || self
+                .worker_instance(WorkerId(dst.0))
+                .is_some_and(|id| view::ControllerView::new(&self.loss).is_inst_hidden_dead(id));
         let refused = if !in_engine {
             Some((AbortReason::Precondition, format!("{req} is not in the engine")))
+        } else if dst_hidden_dead {
+            Some((AbortReason::DestKilled, format!("{dst} died (not yet detected)")))
         } else if !dst_ok {
             Some((AbortReason::Precondition, format!("{dst} is on a noticed or ended instance")))
         } else {

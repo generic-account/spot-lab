@@ -275,3 +275,142 @@ fn notice_reroute_can_land_on_an_undetected_dead_replica() {
     assert_eq!(det["failed_at_detect"], 1);
     assert_no_dup_or_loss(d);
 }
+
+/// Notice lead by pool: spot zero (a deferred kill under `detect_s > 0`), on-demand 50 s.
+struct LeadByPool;
+impl NoticeModel for LeadByPool {
+    fn notice(&self, ev: &PoolEvent, _: &InstanceSlot, _: u64) -> Notice {
+        Notice {
+            lead_s: if ev.pool == spot_pool() { 0.0 } else { 50.0 },
+            action: spotlab_core::DeadlineAction::Terminate,
+            early_signal_s: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum MigEv {
+    Lost(Time),
+    Mig(u64, spotlab_core::MigrationKind, Time),
+}
+
+/// At the on-demand notice (5) migrates one decode request to the spot instance's worker and,
+/// from a timer at 5.5 (after that instance's hidden kill at 5.5), a second one.
+struct MigToHidden {
+    log: Arc<Mutex<Vec<MigEv>>>,
+    dst: Option<spotlab_core::WorkerRef>,
+    second: Option<RequestId>,
+}
+
+impl RecoveryPolicy for MigToHidden {
+    fn name(&self) -> &'static str {
+        "mig_to_hidden"
+    }
+    fn on_member_notice(&mut self, ctx: &mut dyn Ctx, _: Option<ExecutionKey>, inst: InstanceId, _: Time) {
+        if self.dst.is_some() {
+            return;
+        }
+        let src = inst_worker(&*ctx, inst);
+        let dst = ctx
+            .instances()
+            .into_iter()
+            .find(|v| v.id != inst)
+            .map(|v| inst_worker(&*ctx, v.id))
+            .unwrap();
+        let reqs: Vec<_> = ctx
+            .worker_requests(src)
+            .into_iter()
+            .filter(|r| r.phase == spotlab_core::Phase::Decode)
+            .collect();
+        assert!(reqs.len() >= 2, "{reqs:?}");
+        ctx.migrate(&reqs[0].id, dst);
+        self.dst = Some(dst);
+        self.second = Some(reqs[1].id.clone());
+        ctx.set_timer(5.5, 1);
+    }
+    fn on_timer(&mut self, ctx: &mut dyn Ctx, _: u64) {
+        ctx.migrate(self.second.as_ref().unwrap(), self.dst.unwrap());
+    }
+    fn on_replica_lost(&mut self, ctx: &mut dyn Ctx, lost: &ReplicaLost) {
+        self.log.lock().unwrap().push(MigEv::Lost(ctx.now()));
+        let ids: Vec<_> = lost.failures.iter().map(|f| f.id.clone()).collect();
+        ctx.drop_requests(&ids);
+    }
+    fn on_request_failed(&mut self, ctx: &mut dyn Ctx, failed: &[FailedInfo]) {
+        let ids: Vec<_> = failed.iter().map(|f| f.id.clone()).collect();
+        ctx.drop_requests(&ids);
+    }
+    fn on_migration(&mut self, ctx: &mut dyn Ctx, ev: &MigrationReport) {
+        self.log.lock().unwrap().push(MigEv::Mig(ev.id.0, ev.kind.clone(), ctx.now()));
+    }
+}
+
+/// Review finding 4 (spec §3.3): migration reports caused by a hidden kill wait for its
+/// detection. Fleet: on-demand (noticed at 5, 50 s lead) and spot (zero-lead kill at 5.5,
+/// detect_s = 20, so t_d = 25.5). Migration 0 (begun at 5, a ~1 s copy at 1e8 B/s) is in
+/// flight when its destination dies; migration 1 is issued at 5.5 to the masked destination.
+/// Both abort `DestKilled`, and both reports reach `on_migration` at 25.5, after
+/// `on_replica_lost` (before the fix: at 5.5, the second as an immediate `Precondition`).
+#[test]
+fn migration_reports_of_a_hidden_dest_kill_wait_for_detection() {
+    let log: Arc<Mutex<Vec<MigEv>>> = Arc::default();
+    let f = Fx {
+        fleet: vec![active(Market::OnDemand), active(Market::Spot)],
+        events: vec![ev(1, 5.0, od_pool(), 1.0), ev(2, 5.5, spot_pool(), 1.0)],
+        reqs: (0..8).map(|k| (0.01 * k as f64, 3000, 4000)).collect(),
+        t_end: 100.0,
+        net: Some((1e8, 1e8, 1e12)),
+        nic_handoff: true,
+        notice: Some(Arc::new(LeadByPool)),
+        kv_blocks: 4096,
+        detect_s: 20.0,
+        ..Fx::default()
+    };
+    let p = MigToHidden { log: log.clone(), dst: None, second: None };
+    driver(f, Box::new(p)).run().unwrap();
+    let log = log.lock().unwrap().clone();
+    let lost_at = log
+        .iter()
+        .position(|e| *e == MigEv::Lost(25.5))
+        .unwrap_or_else(|| panic!("no on_replica_lost at t_d: {log:?}"));
+    let aborts: Vec<(usize, u64, spotlab_core::AbortReason, Time)> = log
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| match e {
+            MigEv::Mig(id, spotlab_core::MigrationKind::Aborted { reason, .. }, now) => {
+                Some((i, *id, *reason, *now))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(aborts.iter().map(|a| a.1).collect::<Vec<_>>(), vec![0, 1], "{log:?}");
+    for (i, _, reason, now) in aborts {
+        assert_eq!(reason, spotlab_core::AbortReason::DestKilled, "{log:?}");
+        assert_eq!(now, 25.5, "held until detection: {log:?}");
+        assert!(i > lost_at, "after on_replica_lost: {log:?}");
+    }
+}
+
+/// Review finding 6 (spec §3.3 / §7 choice 3): a hidden kill keeps its CRN slot until
+/// detection. Spot slot 0 dies with zero lead at 1 (t_d = 6); spot slot 1 is noticed at 1 and
+/// replaced at the notice: the replacement takes slot 2, not the hidden victim's slot 0. The
+/// victim's own replacement, launched at its detection, reuses slot 0.
+#[test]
+fn hidden_kill_keeps_its_crn_slot_until_detection() {
+    let fleet = vec![active(Market::Spot), active(Market::Spot), active(Market::OnDemand)];
+    let mut f = fx(fleet, vec![(0.0, 64, 2000)], 5.0);
+    f.notice = Some(Arc::new(LeadBySlot));
+    let d = driver(f, Box::new(Drain::new(ReplaceAt::Notice))).run().unwrap().driver;
+    let replacement_of = |victim: u64| {
+        d.instances()
+            .find(|i| i.cause_instance == Some(InstanceId(victim)))
+            .unwrap_or_else(|| panic!("no replacement of instance {victim}"))
+    };
+    let r1 = replacement_of(1);
+    assert_eq!(kinds(&d, r1.id().0)[0], (1.0, "launch"));
+    assert_eq!(r1.phys.market, Market::Spot);
+    assert_eq!(r1.phys.slot.slot, 2, "slot 0 is held by the undetected victim");
+    let r0 = replacement_of(0);
+    assert_eq!(kinds(&d, r0.id().0)[0], (6.0, "launch"));
+    assert_eq!(r0.phys.slot.slot, 0, "freed at detection");
+}

@@ -3340,6 +3340,47 @@ fn noticed_w1_early_drain_then_kill_repairs_once() {
     assert!(log.iter().any(|s| s == "on_ready:2@143"), "{log:?}");
 }
 
+/// Review finding 8: `fleet_mix.deficit_s` counts replicas against the replica target. Two
+/// healthy packed instances (k = 2 width-1 replicas each) with no event: N_target = 4 replicas
+/// and 4 are covered the whole window, so no deficit (before the fix: 2 instances against 4,
+/// a deficit of 2 × t_end).
+#[test]
+fn packed_fleet_mix_has_no_deficit_when_failure_free() {
+    let f = Fx {
+        packed: 2,
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        reqs: busy_reqs(16, 0.0, 0.25),
+        max_num_seqs: 4,
+        t_end: 100.0,
+        avail_out: AvailOutputs { fleet_mix: true, ..Default::default() },
+        ..Fx::default()
+    };
+    let d = driver(f, Box::new(drain())).run().unwrap().driver;
+    assert_eq!(d.n_target.get(&Role::Aggregated), Some(&4));
+    let m = &d.artifacts(false).summary["fleet_mix"]["aggregated"];
+    assert_eq!(m["deficit_s"].as_f64(), Some(0.0), "{m}");
+    assert_no_dup_or_loss(&d);
+}
+
+/// Regression (e56fb5e): an open-loop `P = 1` run stops at its tail end, not at the end of its
+/// trace. Arrivals continue every second to 1199 past t_end = 200 (uncounted); with no event
+/// the idle refund tail is skipped, so the run ends once the counted work resolves, shortly
+/// after 200 (before the fix, a `P = 1` batch always in flight held the run to the trace end).
+#[test]
+fn open_loop_p1_stops_at_the_tail_end_not_the_trace_end() {
+    let f = Fx {
+        fleet: vec![active(Market::OnDemand), active(Market::OnDemand)],
+        reqs: (0..1200).map(|k| (k as f64, 64, 200)).collect(),
+        t_end: 200.0,
+        ..Fx::default()
+    };
+    let out = driver(f, Box::new(drain())).run().unwrap();
+    assert!(out.sim_end >= 200.0 && out.sim_end < 260.0, "sim_end {}", out.sim_end);
+    let counted: Vec<_> = out.driver.requests().iter().filter(|r| r.counted).collect();
+    assert_eq!(counted.len(), 200);
+    assert!(counted.iter().all(|r| r.status == Status::Completed));
+}
+
 // TODO(converge test port): tests_r3 holds availability round-3 tests (no SpotServe
 // scenarios; those live in tests_reshard.rs). It is built on the legacy instance-keyed
 // `Tracker` policy and is still unported. Uncovered: policy_gets_role_targets_at_construction,

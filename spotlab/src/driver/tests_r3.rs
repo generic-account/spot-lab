@@ -755,9 +755,9 @@ fn spot_share_null_at_zero_capacity() {
 fn deficit_integral_clips_and_floors() {
     use crate::driver::record::integrate_deficit;
     assert_eq!(integrate_deficit(2.0, &[], 0.0, 10.0), 20.0);
-    assert_eq!(integrate_deficit(1.0, &[(-5.0, 4.0), (2.0, 20.0), (3.0, 6.0)], 0.0, 10.0), 0.0);
-    assert_eq!(integrate_deficit(2.0, &[(2.0, 4.0)], 0.0, 10.0), 2.0 * 8.0 + 2.0);
-    assert_eq!(integrate_deficit(2.0, &[(0.0, 10.0)], 5.0, 5.0), 0.0);
+    assert_eq!(integrate_deficit(1.0, &[(-5.0, 4.0, 1.0), (2.0, 20.0, 1.0), (3.0, 6.0, 1.0)], 0.0, 10.0), 0.0);
+    assert_eq!(integrate_deficit(2.0, &[(2.0, 4.0, 1.0)], 0.0, 10.0), 2.0 * 8.0 + 2.0);
+    assert_eq!(integrate_deficit(2.0, &[(0.0, 10.0, 1.0)], 5.0, 5.0), 0.0);
 }
 
 // ---------------------------------------------------------------------------------------------
